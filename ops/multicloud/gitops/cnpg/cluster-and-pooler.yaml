@@ -14,6 +14,10 @@ spec:
   enableSuperuserAccess: false
   storage:
     size: 50Gi
+  affinity:
+    enablePodAntiAffinity: true
+    topologyKey: topology.kubernetes.io/zone
+    podAntiAffinityType: required
   postgresql:
     parameters:
       max_connections: "200"
@@ -73,6 +77,13 @@ spec:
       ignore_startup_parameters: "extra_float_digits"
   template:
     spec:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              cnpg.io/poolerName: arkhe-postgres-pooler-rw
       containers:
         - name: pgbouncer
           resources:

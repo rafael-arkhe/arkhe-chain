@@ -16,6 +16,7 @@ from check_architecture import (  # noqa: E402
     check_migration_manifest,
     check_migration_prefixes,
     check_preflight_verifier,
+    derive_rust_members,
     discover_migration_dirs,
     function_body,
     has_active_waiver,
@@ -48,9 +49,10 @@ class ArchitectureBoundariesTests(unittest.TestCase):
         component_ids = {c["id"] for c in arch["components"]}
         self.assertEqual(len(component_ids), len(arch["components"]))
 
-        # Every active node_package and skeleton_member belongs to a registered component path or prefix.
+        # config/architecture.json must not duplicate rust_members; derive them from architecture-registry.toml.
+        self.assertNotIn("rust_members", arch)
         comp_paths = [c["path"] for c in arch["components"]]
-        for member in arch["rust_members"] + arch["node_packages"]:
+        for member in derive_rust_members(ROOT) + arch["node_packages"]:
             self.assertTrue(
                 any(member == cp or member.startswith(cp + "/") for cp in comp_paths),
                 f"unmapped workspace entry in components: {member}",

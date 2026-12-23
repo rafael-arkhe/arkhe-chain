@@ -322,35 +322,27 @@ def test_stylus_gate_client_eth_call_decodes_verify_transition_invariants_return
         seed=19,
     )
 
-    class _FakeResp:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_args):
-            return False
-
-        def read(self) -> bytes:
-            payload = projector.last_stylus_payload
-            assert payload is not None
-            encoded_return = abi_encode(
-                ["bool", "uint8", "uint64", "bytes32", "bytes32"],
-                [
-                    True,
-                    0,
-                    payload.declared_delta_norm_fp,
-                    payload.model_hash_after,
-                    payload.signing_digest,
-                ],
-            )
-            return json.dumps(
-                {"jsonrpc": "2.0", "id": 1, "result": "0x" + encoded_return.hex()}
-            ).encode("utf-8")
-
-    def _fake_urlopen(req, timeout=10.0):
+    def _fake_fetch_bounded_json(req, *, timeout_secs=15.0, **_kwargs):
+        del timeout_secs
         seen_requests.append(json.loads(req.data.decode("utf-8")))
-        return _FakeResp()
+        payload = projector.last_stylus_payload
+        assert payload is not None
+        encoded_return = abi_encode(
+            ["bool", "uint8", "uint64", "bytes32", "bytes32"],
+            [
+                True,
+                0,
+                payload.declared_delta_norm_fp,
+                payload.model_hash_after,
+                payload.signing_digest,
+            ],
+        )
+        return {"jsonrpc": "2.0", "id": 1, "result": "0x" + encoded_return.hex()}
 
-    with patch("arkhe_runtime.stylus_gate.urllib_request.urlopen", side_effect=_fake_urlopen):
+    with patch(
+        "arkhe_runtime.stylus_gate.fetch_bounded_json",
+        side_effect=_fake_fetch_bounded_json,
+    ):
         res = projector.propose_and_apply(
             np.array([0.2, 0.3, 0.4, 0.5]), proposal_id="eth-call-step", reward=0.5
         )

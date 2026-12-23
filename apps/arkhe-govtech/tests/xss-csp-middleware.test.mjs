@@ -138,7 +138,7 @@ test('G4/G10/G11/G14: middleware.ts emite nonce 32-hex distinto, CSP estrito sem
   }
 });
 
-test('G4/G11: next.config.mjs remove CSP estático em /:path*, configura Reporting-Endpoints e aplica hash SHA-256 exato em /govtech/offline.html', async () => {
+test('G4/G11: next.config.mjs remove CSP estático e CSP-Report-Only duplicado em /:path*, configura Reporting-Endpoints e aplica hash SHA-256 exato em /govtech/offline.html', async () => {
   const nextConfigPath = path.join(APP_ROOT, 'next.config.mjs');
   const nextConfigSource = fs.readFileSync(nextConfigPath, 'utf8');
   const { default: nextConfig } = await import(pathToFileURL(nextConfigPath).href);
@@ -153,12 +153,13 @@ test('G4/G11: next.config.mjs remove CSP estático em /:path*, configura Reporti
     false,
     'next.config.mjs não deve definir cabeçalho estático Content-Security-Policy para /:path*',
   );
+  assert.equal(
+    catchAllHeaders.has('Content-Security-Policy-Report-Only'),
+    false,
+    'next.config.mjs não deve duplicar Content-Security-Policy-Report-Only em /:path* (fonte única em middleware.ts)',
+  );
   assert.equal(catchAllHeaders.get('X-Content-Type-Options'), 'nosniff');
   assert.equal(catchAllHeaders.get('Reporting-Endpoints'), 'csp-endpoint="/api/csp-report"');
-  assert.match(
-    catchAllHeaders.get('Content-Security-Policy-Report-Only') || '',
-    /require-trusted-types-for\s+'script';\s*trusted-types\s+nextjs\s+nextjs#bundler;\s*report-to\s+csp-endpoint/,
-  );
 
   assert.doesNotMatch(
     nextConfigSource,

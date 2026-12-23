@@ -1,5 +1,5 @@
 import type { Metadata } from 'next';
-import { PageTitle } from '@/components/ui';
+import { PageTitle, PublicMain } from '@/components/ui';
 import { E02Verifier } from '@/components/e02-verifier';
 
 export const metadata: Metadata = {
@@ -10,14 +10,9 @@ export const metadata: Metadata = {
 
 export default function Page() {
   return (
-    <>
-      <a className="skip" href="#conteudo">
-        Pular para o conteúdo
-      </a>
-      <main id="conteudo" tabIndex={-1} className="e02-page">
-        <PageTitle eyebrow="EVIDÊNCIA / COMPROMISSO E02" title="Verifique o compromisso, não a promessa" />
-        <E02Verifier />
-      </main>
-    </>
+    <PublicMain className="e02-page">
+      <PageTitle eyebrow="EVIDÊNCIA / COMPROMISSO E02" title="Verifique o compromisso, não a promessa" />
+      <E02Verifier />
+    </PublicMain>
   );
 }

@@ -26,6 +26,8 @@ import {
 import {
   api,
   buildInviteRegistrationLink,
+  readValidatedPemFile,
+  resetFormFileInput,
   resolveCredentialsTab,
   signLocally,
   type CredentialsTab,
@@ -634,23 +636,23 @@ function CredentialsContent() {
                         className="panel credential-review"
                         onSubmit={event => {
                           event.preventDefault();
-                          const form = event.currentTarget,
-                            file = new FormData(form).get('governanceKey') as File;
+                          const form = event.currentTarget;
+                          const file = new FormData(form).get('governanceKey') as File | null;
                           void operation(async () => {
-                            if (file.size > 2048)
-                              throw new Error('Selecione uma chave Ed25519 PKCS#8 PEM válida.');
-                            const challenge = await api<{ statement: string }>(
-                              `credentials/requests/${reviewing.id}/challenge`,
-                            );
-                            const signature = await signLocally(
-                              await file.text(),
-                              challenge.statement,
-                            );
-                            await api(`credentials/requests/${reviewing.id}/approve`, { signature });
-                            setSelected('');
-                            setSuccess(
-                              'Credencial ativada com assinatura da governança. A identidade já pode acessar o ambiente.',
-                            );
+                            try {
+                              const pem = await readValidatedPemFile(file);
+                              const challenge = await api<{ statement: string }>(
+                                `credentials/requests/${reviewing.id}/challenge`,
+                              );
+                              const signature = await signLocally(pem, challenge.statement);
+                              await api(`credentials/requests/${reviewing.id}/approve`, { signature });
+                              setSelected('');
+                              setSuccess(
+                                'Credencial ativada com assinatura da governança. A identidade já pode acessar o ambiente.',
+                              );
+                            } finally {
+                              resetFormFileInput(form, 'governanceKey');
+                            }
                           });
                         }}
                       >

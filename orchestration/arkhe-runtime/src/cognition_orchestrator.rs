@@ -1323,10 +1323,7 @@ where
         let docs: Vec<Document> = request
             .documents
             .iter()
-            .map(|d| Document {
-                id: d.id.clone(),
-                text: d.text.clone(),
-            })
+            .map(|d| Document::new(d.id.clone(), d.text.clone()))
             .collect();
         let index =
             Bm25Index::new(docs, 1.5, 0.75).map_err(CognitiveOrchestrationError::EngineRejected)?;

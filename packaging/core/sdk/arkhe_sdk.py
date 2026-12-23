@@ -3,10 +3,13 @@
 A verdict is not an effect and not a payment. Gate 1 is a record outside this module.
 """
 
+import ipaddress
 import json
+import math
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -14,6 +17,125 @@ _SDK_DIR = str(Path(__file__).resolve().parent)
 if _SDK_DIR not in sys.path:
     sys.path.insert(0, _SDK_DIR)
 from arkhe_l10n import resolve_locale, t  # noqa: E402
+
+_DEFAULT_TIMEOUT_SECS = 15.0
+_DEFAULT_MAX_RESPONSE_BYTES = 2_097_152
+_ALLOWED_SCHEMES = frozenset({"http", "https"})
+_BLOCKED_METADATA_HOSTS = frozenset(
+    {
+        "169.254.169.254",
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata.azure.internal",
+        "instance-data",
+    }
+)
+_BLOCKED_METADATA_IPS = frozenset(
+    {
+        ipaddress.ip_address("169.254.169.254"),
+        ipaddress.ip_address("fd00:ec2::254"),
+    }
+)
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Bloqueia redirecionamentos 3xx para evitar vazamento de `Authorization: Bearer` e SSRF."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        del req, msg, headers, newurl
+        if fp is not None:
+            fp.close()
+        raise ValueError(
+            f"FAIL_CLOSED: redirecionamento HTTP {code} bloqueado para proteger credenciais"
+        )
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        del req, msg, headers
+        if fp is not None:
+            fp.close()
+        raise ValueError(
+            f"FAIL_CLOSED: redirecionamento HTTP {code} bloqueado para proteger credenciais"
+        )
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+def _validate_egress_url(url, *, allow_loopback_http=True):
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("FAIL_CLOSED: URL de egress ausente ou vazia")
+    if any(ch in url for ch in ("\r", "\n", "\x00")):
+        raise ValueError("FAIL_CLOSED: URL de egress contém caracteres de controle")
+
+    parsed = urllib.parse.urlsplit(url)
+    scheme = parsed.scheme.lower()
+    if scheme not in _ALLOWED_SCHEMES:
+        raise ValueError(f"FAIL_CLOSED: esquema de URL não permitido: {parsed.scheme!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("FAIL_CLOSED: credenciais embutidas na URL são proibidas")
+
+    raw_host = parsed.hostname
+    if not raw_host:
+        raise ValueError("FAIL_CLOSED: URL de egress sem hostname válido")
+
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"FAIL_CLOSED: porta inválida na URL de egress: {exc}") from exc
+
+    host = raw_host.rstrip(".").lower()
+    if host in _BLOCKED_METADATA_HOSTS:
+        raise ValueError(f"FAIL_CLOSED: destino de metadata/link-local bloqueado: {raw_host!r}")
+
+    ip = None
+    try:
+        parsed_ip = ipaddress.ip_address(host)
+        ip = (
+            parsed_ip.ipv4_mapped
+            if isinstance(parsed_ip, ipaddress.IPv6Address) and parsed_ip.ipv4_mapped is not None
+            else parsed_ip
+        )
+    except ValueError:
+        ip = None
+
+    if ip is not None and (
+        ip in _BLOCKED_METADATA_IPS or ip.is_link_local or ip.is_unspecified or ip.is_multicast
+    ):
+        raise ValueError(f"FAIL_CLOSED: endereço IP bloqueado para egress: {raw_host!r}")
+
+    is_loopback = (
+        host == "localhost" or host.endswith(".localhost") or (ip is not None and ip.is_loopback)
+    )
+    if scheme == "http" and not (allow_loopback_http and is_loopback):
+        raise ValueError(
+            f"FAIL_CLOSED: HTTP em texto claro fora de loopback é proibido: {raw_host!r}"
+        )
+    return url
+
+
+def _read_bounded_bytes(stream, *, max_bytes=_DEFAULT_MAX_RESPONSE_BYTES):
+    if max_bytes <= 0:
+        raise ValueError("FAIL_CLOSED: max_bytes deve ser estritamente positivo")
+    data = stream.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"FAIL_CLOSED: resposta HTTP excedeu o limite máximo de {max_bytes} bytes")
+    return data
+
+
+def _safe_urlopen_json(
+    request,
+    *,
+    timeout_secs=_DEFAULT_TIMEOUT_SECS,
+    max_bytes=_DEFAULT_MAX_RESPONSE_BYTES,
+    allow_loopback_http=True,
+):
+    if not math.isfinite(timeout_secs) or timeout_secs <= 0:
+        raise ValueError("FAIL_CLOSED: timeout_secs deve ser finito e positivo")
+    _validate_egress_url(request.full_url, allow_loopback_http=allow_loopback_http)
+    opener = urllib.request.build_opener(_NoRedirectHandler)
+    with opener.open(request, timeout=timeout_secs) as response:
+        raw = _read_bounded_bytes(response, max_bytes=max_bytes)
+    return json.loads(raw.decode("utf-8"))
+
 
 _OPTIONAL_BINDING_KEYS = (
     "subject_sha256",
@@ -55,10 +177,9 @@ def verify_http(base_url, receipt, trust, expect_purpose, accept_language=None, 
         },
     )
     try:
-        with urllib.request.urlopen(request) as response:
-            return json.loads(response.read().decode())
+        return _safe_urlopen_json(request)
     except urllib.error.HTTPError as exc:
-        raw = exc.read().decode("utf-8", errors="replace").strip()
+        raw = _read_bounded_bytes(exc).decode("utf-8", errors="replace").strip()
         code = None
         detail = raw or str(exc.reason)
         if raw:
@@ -83,8 +204,7 @@ def list_billing_plans(base_url):
         base_url.rstrip("/") + "/v1/billing/plans",
         method="GET",
     )
-    with urllib.request.urlopen(request) as response:
-        return json.loads(response.read().decode())
+    return _safe_urlopen_json(request)
 
 
 def get_billing_account(base_url, bearer_token):
@@ -93,8 +213,7 @@ def get_billing_account(base_url, bearer_token):
         headers={"authorization": f"Bearer {bearer_token}"},
         method="GET",
     )
-    with urllib.request.urlopen(request) as response:
-        return json.loads(response.read().decode())
+    return _safe_urlopen_json(request)
 
 
 def create_checkout_session(
@@ -121,8 +240,7 @@ def create_checkout_session(
         },
         method="POST",
     )
-    with urllib.request.urlopen(request) as response:
-        return json.loads(response.read().decode())
+    return _safe_urlopen_json(request)
 
 
 def create_portal_session(base_url, bearer_token, return_url):
@@ -136,8 +254,7 @@ def create_portal_session(base_url, bearer_token, return_url):
         },
         method="POST",
     )
-    with urllib.request.urlopen(request) as response:
-        return json.loads(response.read().decode())
+    return _safe_urlopen_json(request)
 
 
 def verify_mcp(binary, receipt, trust, expect_purpose, **bindings):

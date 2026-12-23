@@ -143,19 +143,20 @@ describe('C2paTabComponent', () => {
     expect(cardA.textContent).toContain('c2pa.actions');
     expect(cardA.textContent).toContain('stds.schema-org.CreativeWork');
 
-    // Toggle assertions accordion closed and open
-    const toggleBtn = el.querySelector('[data-testid="c2pa-assertions-toggle-A"]') as HTMLButtonElement;
-    const assertionsPanel = el.querySelector('[data-testid="c2pa-assertions-list-A"]') as HTMLElement;
-    expect(toggleBtn.getAttribute('aria-expanded')).toBe('true');
-    expect(toggleBtn.getAttribute('aria-controls')).toBe('c2pa-assertions-panel-A');
-    expect(assertionsPanel).toBeTruthy();
-    expect(assertionsPanel.getAttribute('id')).toBe('c2pa-assertions-panel-A');
+    // Toggle assertions native <details>/<summary> closed and open
+    const toggleSummary = el.querySelector('[data-testid="c2pa-assertions-toggle-A"]') as HTMLElement;
+    expect(toggleSummary.tagName).toBe('SUMMARY');
+    expect(toggleSummary.hasAttribute('aria-expanded')).toBe(false);
+    expect(toggleSummary.hasAttribute('aria-controls')).toBe(false);
+    const detailsEl = toggleSummary.closest('details') as HTMLDetailsElement;
+    expect(detailsEl).toBeTruthy();
+    expect(detailsEl.open).toBe(true);
+    expect(el.querySelector('[data-testid="c2pa-assertions-list-A"]')).toBeTruthy();
 
-    toggleBtn.click();
+    toggleSummary.click();
     fixture.detectChanges();
-    expect(toggleBtn.getAttribute('aria-expanded')).toBe('false');
-    expect(toggleBtn.getAttribute('aria-controls')).toBeNull();
-    expect(el.querySelector('[data-testid="c2pa-assertions-list-A"]')).toBeNull();
+    expect(detailsEl.open).toBe(false);
+    expect(el.querySelector('[data-testid="c2pa-assertions-list-A"]')).toBeTruthy();
 
     // Target B has null manifestDetail: must render explicit missing-manifest state with ZERO hardcoded certificates
     const cardB = el.querySelector('[data-testid="c2pa-card-B"]') as HTMLElement;

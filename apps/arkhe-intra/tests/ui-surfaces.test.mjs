@@ -100,7 +100,7 @@ test('UI surfaces: shared design system, isolated surfaces, redirects, and offli
 
   const pixPage = readFileSync(join(root, 'app/verificar/pix/page.tsx'), 'utf8');
   const pixVerifier = readFileSync(join(root, 'components/pix-verifier.tsx'), 'utf8');
-  assert.ok(pixPage.includes('<main id="conteudo"'), '/verificar/pix must wrap content in <main id="conteudo">');
+  assert.ok(pixPage.includes('<PublicMain className="e02-page">'), '/verificar/pix must wrap content in <PublicMain className="e02-page">');
   assert.equal(pixVerifier.includes('<main'), false, 'PixVerifier must remain a section to avoid nested <main> landmarks');
 
   const benchResult = readFileSync(join(root, 'components/bench-result.tsx'), 'utf8');
@@ -161,8 +161,8 @@ test('WCAG 2.2: high-contrast input borders, visible focus rings, AppLauncher me
   assert.match(appLauncher, /\.current\?\.focus\(\)/, 'AppLauncher must restore focus on Escape');
 
   const pixPage = readFileSync(join(root, 'app/verificar/pix/page.tsx'), 'utf8');
-  assert.ok(pixPage.includes('<main id="conteudo" tabIndex={-1} className="e02-page">'), '/verificar/pix must render a single <main id="conteudo" tabIndex={-1} className="e02-page"> landmark');
-  assert.equal((pixPage.match(/<main\b/g) || []).length, 1, '/verificar/pix must render exactly one <main>');
+  assert.ok(pixPage.includes('<PublicMain className="e02-page">'), '/verificar/pix must render via <PublicMain className="e02-page"> landmark wrapper');
+  assert.equal((pixPage.match(/<main\b/g) || []).length, 0, '/verificar/pix must not duplicate <main> outside PublicMain');
 
   const pixVerifier = readFileSync(join(root, 'components/pix-verifier.tsx'), 'utf8');
   assert.equal(pixVerifier.includes('<main'), false, 'PixVerifier must not render <main> to avoid nested landmarks');
@@ -997,9 +997,17 @@ test('WCAG 2.2 offline surfaces: contrast, control borders, focus-visible ring, 
     'WCAG 2.2 SC 1.3.1: <footer> must appear as a top-level landmark outside <main>',
   );
 
-  // 5. SC 1.4.11 GovTech offline parity (#5c6e52 border, >= 3.0:1)
+  // 5. SC 1.4.11 GovTech offline parity (#5c6e52 border, >= 3.0:1) e fonte canônica automatizada no prebuild
+  const canonicalGovOfflinePath = 'apps/arkhe-govtech/public/govtech/offline.html';
+  const intraPkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+  const prebuildScript = intraPkg.scripts?.prebuild ?? '';
+  assert.ok(
+    prebuildScript.includes('../arkhe-govtech/public/govtech/offline.html') &&
+      prebuildScript.includes('public/govtech/offline.html'),
+    `apps/arkhe-intra/package.json must define scripts.prebuild syncing from canonical source ${canonicalGovOfflinePath}`,
+  );
   const intraGovOffline = readFileSync(join(root, 'public/govtech/offline.html'), 'utf8');
-  const govtechOffline = readFileSync(join(repoRoot, 'apps/arkhe-govtech/public/govtech/offline.html'), 'utf8');
+  const govtechOffline = readFileSync(join(repoRoot, canonicalGovOfflinePath), 'utf8');
   assert.equal(
     intraGovOffline.includes('#bbcdb0'),
     false,
@@ -1013,12 +1021,12 @@ test('WCAG 2.2 offline surfaces: contrast, control borders, focus-visible ring, 
   assert.match(
     govtechOffline,
     /input,button\{[^}]*border:1px solid #5c6e52/i,
-    'apps/arkhe-govtech/public/govtech/offline.html must set input,button border to #5c6e52',
+    `${canonicalGovOfflinePath} must set input,button border to #5c6e52`,
   );
   assert.equal(
     intraGovOffline,
     govtechOffline,
-    'apps/arkhe-intra/public/govtech/offline.html must match apps/arkhe-govtech/public/govtech/offline.html',
+    `apps/arkhe-intra/public/govtech/offline.html must match canonical source ${canonicalGovOfflinePath}`,
   );
   const govBorderRatio = contrastRatio('#5c6e52', '#fcfdfb');
   assert.ok(
@@ -1916,5 +1924,171 @@ test('DocumentDetail validates PEM via readValidatedPemFile before challenge and
     'formulário Firmar assinatura deve delegar assinatura para submitSignedTransition',
   );
 });
+
+test('PEM signing forms validate with readValidatedPemFile before /challenge and reset file input on failure', async () => {
+  // 1. Contrato puro: readValidatedPemFile rejeita null/undefined sem TypeError e resetFormFileInput aceita ownerKey/governanceKey
+  await assert.rejects(
+    () => readValidatedPemFile(null),
+    (err) => err instanceof Error && err.message === PEM_KEY_MAX_BYTES_ERROR,
+    'readValidatedPemFile(null) deve rejeitar com PEM_KEY_MAX_BYTES_ERROR sem lançar TypeError',
+  );
+  await assert.rejects(
+    () => readValidatedPemFile(undefined),
+    (err) => err instanceof Error && err.message === PEM_KEY_MAX_BYTES_ERROR,
+    'readValidatedPemFile(undefined) deve rejeitar com PEM_KEY_MAX_BYTES_ERROR sem lançar TypeError',
+  );
+
+  for (const fieldName of ['ownerKey', 'governanceKey']) {
+    const input = { value: `C:\\fakepath\\${fieldName}.pem` };
+    let queriedSelector = '';
+    const cleared = resetFormFileInput(
+      {
+        querySelector(selector) {
+          queriedSelector = selector;
+          return selector === `input[type="file"][name="${fieldName}"]` ? input : null;
+        },
+      },
+      fieldName,
+    );
+    assert.equal(cleared, true, `resetFormFileInput deve limpar o campo ${fieldName}`);
+    assert.equal(queriedSelector, `input[type="file"][name="${fieldName}"]`);
+    assert.equal(input.value, '', `resetFormFileInput deve zerar input.value para ${fieldName}`);
+  }
+
+  // 2. Todos os 3 arquivos consumidores devem importar os helpers canônicos e remover validação manual file.size > 2048 / signLocally(await file.text())
+  const consumerFiles = [
+    { relPath: 'components/account-management.tsx', label: 'AccountManagement' },
+    { relPath: 'app/equipe/page.tsx', label: '/equipe' },
+    { relPath: 'app/credenciais/page.tsx', label: '/credenciais' },
+  ];
+
+  const sources = new Map();
+  for (const { relPath, label } of consumerFiles) {
+    const src = readFileSync(join(root, relPath), 'utf8');
+    sources.set(relPath, src);
+    assert.match(
+      src,
+      /import\s*\{[^}]*\breadValidatedPemFile\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+      `${label} (${relPath}) deve importar readValidatedPemFile de @/lib/client`,
+    );
+    assert.match(
+      src,
+      /import\s*\{[^}]*\bresetFormFileInput\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+      `${label} (${relPath}) deve importar resetFormFileInput de @/lib/client`,
+    );
+    assert.equal(
+      /file\.size\s*>\s*2048/.test(src),
+      false,
+      `${label} (${relPath}) não deve manter validação manual file.size > 2048`,
+    );
+    assert.equal(
+      /signLocally\s*\(\s*await\s+file\.text\s*\(\s*\)/.test(src),
+      false,
+      `${label} (${relPath}) não deve chamar signLocally(await file.text(), ...) diretamente`,
+    );
+  }
+
+  // 3. Verificação por formulário (5 formulários PEM): readValidatedPemFile(file) antes de /challenge e resetFormFileInput em catch/finally
+  const pemForms = [
+    {
+      label: 'AccountManagement (revogação/recuperação de conta)',
+      relPath: 'components/account-management.tsx',
+      fieldName: 'ownerKey',
+      challengeToken: 'accounts/${selected}/challenge',
+    },
+    {
+      label: '/equipe (reatribuição de papel)',
+      relPath: 'app/equipe/page.tsx',
+      fieldName: 'governanceKey',
+      challengeToken: 'team/members/${selectedMember.id}/role-challenge',
+    },
+    {
+      label: '/equipe (revogação e recuperação de conta)',
+      relPath: 'app/equipe/page.tsx',
+      fieldName: 'ownerKey',
+      challengeToken: 'accounts/${selectedMember.id}/challenge',
+    },
+    {
+      label: '/equipe (ativação de credencial)',
+      relPath: 'app/equipe/page.tsx',
+      fieldName: 'governanceKey',
+      challengeToken: 'credentials/requests/${reviewingActivation.id}/challenge',
+    },
+    {
+      label: '/credenciais (ativação de credencial)',
+      relPath: 'app/credenciais/page.tsx',
+      fieldName: 'governanceKey',
+      challengeToken: 'credentials/requests/${reviewing.id}/challenge',
+    },
+  ];
+
+  for (const formSpec of pemForms) {
+    const src = sources.get(formSpec.relPath);
+    const challengeIdx = src.indexOf(formSpec.challengeToken);
+    assert.ok(
+      challengeIdx !== -1,
+      `${formSpec.label}: esperado endpoint de challenge ${formSpec.challengeToken} em ${formSpec.relPath}`,
+    );
+
+    const formStartIdx = src.lastIndexOf('<form', challengeIdx);
+    const formEndIdx = src.indexOf('</form>', challengeIdx);
+    assert.ok(
+      formStartIdx !== -1 && formEndIdx !== -1,
+      `${formSpec.label}: não foi possível delimitar o bloco <form>...</form> em ${formSpec.relPath}`,
+    );
+    const formBlock = src.slice(formStartIdx, formEndIdx);
+
+    const readPemIdx = formBlock.indexOf('await readValidatedPemFile(file)');
+    const blockChallengeIdx = formBlock.indexOf(formSpec.challengeToken);
+    assert.ok(
+      readPemIdx !== -1,
+      `${formSpec.label}: deve validar a chave com await readValidatedPemFile(file)`,
+    );
+    assert.ok(
+      readPemIdx < blockChallengeIdx,
+      `${formSpec.label}: deve executar await readValidatedPemFile(file) antes de chamar ${formSpec.challengeToken}`,
+    );
+    assert.match(
+      formBlock,
+      /signLocally\s*\(\s*pem\s*,\s*challenge\.statement\s*\)/,
+      `${formSpec.label}: deve assinar usando o conteúdo pem validado por readValidatedPemFile`,
+    );
+    assert.match(
+      formBlock,
+      new RegExp(`(?:catch\\s*\\([^)]*\\)|finally)\\s*\\{[\\s\\S]*?resetFormFileInput\\(form,\\s*['"]${formSpec.fieldName}['"]\\)`),
+      `${formSpec.label}: deve limpar o input ${formSpec.fieldName} via resetFormFileInput(form, '${formSpec.fieldName}') em catch/finally`,
+    );
+  }
+});
+
+test('test_desenvolvimento_and_avaliacoes_disable_pem_file_inputs_while_busy', () => {
+  const devSrc = readFileSync(join(root, 'app/desenvolvimento/page.tsx'), 'utf8');
+  const avalSrc = readFileSync(join(root, 'app/avaliacoes/page.tsx'), 'utf8');
+
+  // /desenvolvimento: #development-key e #native-preview-key devem aplicar disabled={busy}
+  assert.match(
+    devSrc,
+    /<input\b[^>]*id="development-key"[^>]*type="file"[^>]*disabled=\{busy\}/,
+    'app/desenvolvimento/page.tsx deve desabilitar #development-key com disabled={busy}',
+  );
+  assert.match(
+    devSrc,
+    /<input\b[^>]*id="native-preview-key"[^>]*type="file"[^>]*disabled=\{busy\}/,
+    'app/desenvolvimento/page.tsx deve desabilitar #native-preview-key com disabled={busy}',
+  );
+
+  // /avaliacoes: #evaluation-key e #roleplay-n1-key devem aplicar disabled={disabled}
+  assert.match(
+    avalSrc,
+    /<input[^>]*id="evaluation-key"[^>]*type="file"[^>]*accept="\.pem"[^>]*disabled=\{disabled\}[^>]*\/>/,
+    'app/avaliacoes/page.tsx deve desabilitar #evaluation-key com disabled={disabled}',
+  );
+  assert.match(
+    avalSrc,
+    /<input[^>]*id="roleplay-n1-key"[^>]*type="file"[^>]*accept="\.pem"[^>]*disabled=\{disabled\}[^>]*\/>/,
+    'app/avaliacoes/page.tsx deve desabilitar #roleplay-n1-key com disabled={disabled}',
+  );
+});
+
 
 

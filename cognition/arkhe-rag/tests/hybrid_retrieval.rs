@@ -115,10 +115,7 @@ fn corpus() -> Vec<Document> {
         ("empty", ""),
     ]
     .into_iter()
-    .map(|(id, text)| Document {
-        id: id.into(),
-        text: text.into(),
-    })
+    .map(|(id, text)| Document::new(id, text))
     .collect()
 }
 
@@ -146,16 +143,7 @@ fn bm25_synthetic_recall_at_one_and_tokenization() {
 
 #[test]
 fn bm25_formula_parameters_and_stable_identity() {
-    let docs = vec![
-        Document {
-            id: "b".into(),
-            text: "x x".into(),
-        },
-        Document {
-            id: "a".into(),
-            text: "x".into(),
-        },
-    ];
+    let docs = vec![Document::new("b", "x x"), Document::new("a", "x")];
     let index = Bm25Index::new(docs.clone(), 1.2, 0.0).unwrap();
     for extreme in [f64::MAX, f64::MIN_POSITIVE, f64::from_bits(1)] {
         assert!(Bm25Index::new(docs.clone(), extreme, 0.75)
@@ -205,46 +193,46 @@ fn calibrated_reranker_beats_raw_rrf_on_adversarial_distractors() {
     // vários documentos, enquanto os documentos verdadeiramente relevantes contêm termos
     // discriminativos raros e bigramas exatos da consulta.
     let docs = vec![
-        Document {
-            id: "rel-pay".into(),
-            text: "Política de pagamentos Pix exige aprovação humana obrigatória acima do limiar operacional.".into(),
-        },
-        Document {
-            id: "dist-pay".into(),
-            text: "Política do sistema de dados e execução registra pagamentos pagamentos pagamentos internos sem contexto financeiro detalhado nem trilha de auditoria externa ou revisão operacional complementar.".into(),
-        },
-        Document {
-            id: "rel-pqc".into(),
-            text: "Recibos AFiR utilizam assinatura pós-quântica ML-DSA-65 conforme FIPS 204.".into(),
-        },
-        Document {
-            id: "dist-pqc".into(),
-            text: "Política do sistema de dados e execução descreve recibos recibos recibos genéricos de logs e filas distribuídas sem mencionar primitivas criptográficas padronizadas.".into(),
-        },
-        Document {
-            id: "rel-lgpd".into(),
-            text: "Exportação de dados pessoais sob LGPD exige consentimento explícito e revogável.".into(),
-        },
-        Document {
-            id: "dist-lgpd".into(),
-            text: "Política do sistema de dados e execução trata exportação exportação exportação de métricas operacionais internas de telemetria sem escopo regulatório.".into(),
-        },
-        Document {
-            id: "rel-mmr".into(),
-            text: "Inclusão de chunks verificáveis é ancorada em raiz MMR autenticada por checkpoint assinado.".into(),
-        },
-        Document {
-            id: "dist-mmr".into(),
-            text: "Política do sistema de dados e execução mantém chunks chunks chunks temporários em cache volátil de desenvolvimento local sem compromisso criptográfico.".into(),
-        },
-        Document {
-            id: "bg-1".into(),
-            text: "Política do sistema de dados e execução define janelas de manutenção semanal.".into(),
-        },
-        Document {
-            id: "bg-2".into(),
-            text: "Política do sistema de dados e execução padroniza formatos de telemetria.".into(),
-        },
+        Document::new(
+            "rel-pay",
+            "Política de pagamentos Pix exige aprovação humana obrigatória acima do limiar operacional.",
+        ),
+        Document::new(
+            "dist-pay",
+            "Política do sistema de dados e execução registra pagamentos pagamentos pagamentos internos sem contexto financeiro detalhado nem trilha de auditoria externa ou revisão operacional complementar.",
+        ),
+        Document::new(
+            "rel-pqc",
+            "Recibos AFiR utilizam assinatura pós-quântica ML-DSA-65 conforme FIPS 204.",
+        ),
+        Document::new(
+            "dist-pqc",
+            "Política do sistema de dados e execução descreve recibos recibos recibos genéricos de logs e filas distribuídas sem mencionar primitivas criptográficas padronizadas.",
+        ),
+        Document::new(
+            "rel-lgpd",
+            "Exportação de dados pessoais sob LGPD exige consentimento explícito e revogável.",
+        ),
+        Document::new(
+            "dist-lgpd",
+            "Política do sistema de dados e execução trata exportação exportação exportação de métricas operacionais internas de telemetria sem escopo regulatório.",
+        ),
+        Document::new(
+            "rel-mmr",
+            "Inclusão de chunks verificáveis é ancorada em raiz MMR autenticada por checkpoint assinado.",
+        ),
+        Document::new(
+            "dist-mmr",
+            "Política do sistema de dados e execução mantém chunks chunks chunks temporários em cache volátil de desenvolvimento local sem compromisso criptográfico.",
+        ),
+        Document::new(
+            "bg-1",
+            "Política do sistema de dados e execução define janelas de manutenção semanal.",
+        ),
+        Document::new(
+            "bg-2",
+            "Política do sistema de dados e execução padroniza formatos de telemetria.",
+        ),
     ];
 
     let index = Bm25Index::new(docs, 1.2, 0.75).unwrap();
@@ -524,4 +512,668 @@ fn onnx_reranker_scores_query_document_pairs() {
             &index
         ))
         .is_err());
+}
+
+#[test]
+fn hybrid_retrieval_excludes_expired_tombstoned_and_redacts_pii_chunks() {
+    use arkhe_rag::{
+        ChunkRetentionMetadata, LgpdTombstoneStore, TenantChaffGuard, TenantIngestionPolicy,
+        TombstoneRegistry, REDACTED_CNPJ_PLACEHOLDER, REDACTED_CPF_PLACEHOLDER,
+        REDACTED_EMAIL_PLACEHOLDER, REDACTED_PHONE_PLACEHOLDER,
+    };
+
+    let now_ms = 1_760_000_000_000_u64;
+
+    let mut docs = vec![
+        Document::with_retention(
+            "doc-active",
+            "Relatorio financeiro auditoria aprovacao titular CPF 123.456.789-00 empresa CNPJ 12.345.678/0001-95 contato maria.silva@exemplo.com.br telefone (11) 98765-4321.",
+            ChunkRetentionMetadata::default()
+                .with_expires_at_ms(now_ms + 60_000)
+                .with_legal_basis("consentimento")
+                .with_subject_id("titular-ativo"),
+        ),
+        Document::with_retention(
+            "doc-expired",
+            "Relatorio financeiro auditoria historico expirado sujeito a descarte obrigatorio LGPD.",
+            ChunkRetentionMetadata::default()
+                .with_expires_at_ms(now_ms)
+                .with_legal_basis("execucao_contrato")
+                .with_subject_id("titular-expirado"),
+        ),
+        Document::with_retention(
+            "doc-tombstoned-id",
+            "Relatorio financeiro auditoria marcado com tombstone direto por identificador do documento.",
+            ChunkRetentionMetadata::default()
+                .with_expires_at_ms(now_ms + 120_000)
+                .with_legal_basis("consentimento")
+                .with_subject_id("titular-preservado"),
+        ),
+        Document::with_retention(
+            "doc-tombstoned-subject",
+            "Relatorio financeiro auditoria vinculado a titular que exerceu eliminacao LGPD art 18 VI.",
+            ChunkRetentionMetadata::default()
+                .with_legal_basis("consentimento")
+                .with_subject_id("titular-revogado"),
+        ),
+    ];
+
+    // 1. Admissão via TenantChaffGuard redige PII brasileira de forma determinística e emite recibo.
+    let policy = TenantIngestionPolicy::default();
+    let mut guard = TenantChaffGuard::new(policy.clone()).unwrap();
+    let report = guard
+        .admit_documents("tenant-lgpd", &mut docs)
+        .expect("lote LGPD deve ser admitido apos redacao");
+    assert_eq!(report.admitted_chunks, 4);
+    assert_eq!(report.pii_redaction.cpf_redacted, 1);
+    assert_eq!(report.pii_redaction.cnpj_redacted, 1);
+    assert_eq!(report.pii_redaction.email_redacted, 1);
+    assert_eq!(report.pii_redaction.phone_redacted, 1);
+    assert_eq!(report.pii_redaction.total_redacted(), 4);
+
+    let active_text = &docs[0].text;
+    assert!(!active_text.contains("123.456.789-00"));
+    assert!(!active_text.contains("12.345.678/0001-95"));
+    assert!(!active_text.contains("maria.silva@exemplo.com.br"));
+    assert!(!active_text.contains("(11) 98765-4321"));
+    assert!(active_text.contains(REDACTED_CPF_PLACEHOLDER));
+    assert!(active_text.contains(REDACTED_CNPJ_PLACEHOLDER));
+    assert!(active_text.contains(REDACTED_EMAIL_PLACEHOLDER));
+    assert!(active_text.contains(REDACTED_PHONE_PLACEHOLDER));
+
+    // 2. Indexação via Bm25Index::new_for_tenant também garante redação automática de PII.
+    let tenant_index = Bm25Index::new_for_tenant(
+        "tenant-lgpd-direct",
+        vec![Document::new(
+            "direct-1",
+            "Atendimento titular CPF 987.654.321-10 e-mail joao@empresa.com.br telefone +55 21 99876-5432.",
+        )],
+        1.2,
+        0.75,
+        &policy,
+    )
+    .expect("indexacao por tenant deve redigir PII");
+    let indexed_direct = tenant_index.document("direct-1").unwrap();
+    assert!(!indexed_direct.text.contains("987.654.321-10"));
+    assert!(!indexed_direct.text.contains("joao@empresa.com.br"));
+    assert!(!indexed_direct.text.contains("+55 21 99876-5432"));
+
+    // 3. Filtro fail-closed em HybridRetriever::retrieve_at exclui expirados e tombstones antes do RRF.
+    let index = Bm25Index::new(docs, 1.2, 0.75).unwrap();
+    let hybrid = HybridRetriever::new(index, 60, 10).unwrap();
+    let mut tombstones = TombstoneRegistry::new();
+    tombstones.tombstone_document("doc-tombstoned-id");
+    tombstones.tombstone_subject("titular-revogado");
+
+    let hits = hybrid
+        .retrieve_at(
+            "relatorio financeiro auditoria",
+            Ok(ids(&[
+                "doc-expired",
+                "doc-tombstoned-id",
+                "doc-tombstoned-subject",
+                "doc-active",
+            ])),
+            now_ms,
+            &tombstones,
+        )
+        .expect("retrieve_at deve filtrar expirados e tombstones sem falhar");
+
+    let hit_ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+    assert_eq!(
+        hit_ids,
+        vec!["doc-active"],
+        "chunks expirados ou com tombstone por doc_id/subject_id nunca devem ser retornados"
+    );
+
+    // Verifica que o chunk recuperado não expõe PII em texto claro.
+    let retrieved_doc = hybrid.lexical.document(&hits[0].id).unwrap();
+    assert!(!retrieved_doc.text.contains("123.456.789-00"));
+    assert!(!retrieved_doc.text.contains("maria.silva@exemplo.com.br"));
+
+    // 4. Fail-closed: ao avançar o relógio além do TTL, doc-active também é excluído.
+    let expired_hits = hybrid
+        .retrieve_at(
+            "relatorio financeiro auditoria",
+            Ok(ids(&["doc-active"])),
+            now_ms + 60_000,
+            &tombstones,
+        )
+        .expect("retrieve_at apos expiracao deve retornar lista vazia");
+    assert!(expired_hits.is_empty());
+
+    // 5. Fail-closed: ID desconhecido no ranker denso continua sendo rejeitado.
+    assert!(hybrid
+        .retrieve_at(
+            "relatorio financeiro auditoria",
+            Ok(ids(&["doc-desconhecido"])),
+            now_ms,
+            &tombstones,
+        )
+        .is_err());
+}
+
+#[cfg(feature = "cross-encoder-onnx")]
+#[test]
+fn onnx_reranker_async_does_not_block_single_thread_tokio_runtime() {
+    use arkhe_rag::onnx_reranker::build_canonical_cross_encoder_reranker;
+    use arkhe_rag::retrieval::AsyncReranker;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use std::time::Duration;
+
+    let index = Arc::new(Bm25Index::new(corpus(), 1.2, 0.75).unwrap());
+    let reranker = Arc::new(build_canonical_cross_encoder_reranker().expect("reranker ONNX"));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("runtime tokio current_thread");
+
+    rt.block_on(async move {
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let ticks_bg = Arc::clone(&ticks);
+        let ticker = tokio::spawn(async move {
+            for _ in 0..5 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                ticks_bg.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let hits = vec![
+            Hit {
+                id: "logs".into(),
+                score: 0.02,
+            },
+            Hit {
+                id: "pay".into(),
+                score: 0.01,
+            },
+        ];
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let r = Arc::clone(&reranker);
+            let idx = Arc::clone(&index);
+            let h = hits.clone();
+            handles.push(tokio::spawn(async move {
+                r.rerank_async("pagamento aprovação", h, &idx).await
+            }));
+        }
+
+        for handle in handles {
+            let ranked = handle
+                .await
+                .expect("task rerank_async não deve entrar em pânico")
+                .expect("rerank_async ONNX deve suceder");
+            assert_eq!(ranked[0].id, "pay");
+            assert!(ranked[0].score > ranked[1].score);
+        }
+
+        ticker.await.expect("task de timer irmã deve concluir");
+        assert_eq!(ticks.load(Ordering::SeqCst), 5);
+    });
+}
+
+#[test]
+fn cross_encoder_http_reranker_reuses_keep_alive_connection_and_nonblocking_async() {
+    use arkhe_rag::retrieval::{
+        AsyncReranker, CrossEncoderHttpReranker, CrossEncoderResponse, CrossEncoderScoredDoc,
+    };
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    };
+    use std::thread;
+    use std::time::Duration;
+
+    let index = Bm25Index::new(corpus(), 1.2, 0.75).unwrap();
+    let hits = vec![
+        Hit {
+            id: "logs".into(),
+            score: 0.02,
+        },
+        Hit {
+            id: "pay".into(),
+            score: 0.01,
+        },
+    ];
+
+    // 1. Reutilização de conexão HTTP/1.1 keep-alive (accept() == 1 para 4 consultas sync + async).
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accept_count = Arc::new(AtomicUsize::new(0));
+    let accept_count_srv = Arc::clone(&accept_count);
+
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        accept_count_srv.fetch_add(1, Ordering::SeqCst);
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut writer = stream;
+
+        let payload = serde_json::to_string(&CrossEncoderResponse {
+            results: vec![
+                CrossEncoderScoredDoc {
+                    id: "pay".into(),
+                    score: 0.91,
+                },
+                CrossEncoderScoredDoc {
+                    id: "logs".into(),
+                    score: 0.14,
+                },
+            ],
+        })
+        .unwrap();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{payload}",
+            payload.len()
+        );
+
+        for _ in 0..4 {
+            let mut content_len = 0usize;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).unwrap();
+                assert!(n > 0, "cliente fechou conexão keep-alive antes do esperado");
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        content_len = v.trim().parse().unwrap();
+                    }
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            reader.read_exact(&mut body).unwrap();
+            writer.write_all(resp.as_bytes()).unwrap();
+            writer.flush().unwrap();
+        }
+    });
+
+    let reranker =
+        CrossEncoderHttpReranker::new(format!("http://{addr}/rerank"), Duration::from_secs(2))
+            .unwrap();
+
+    // 2 consultas síncronas
+    for _ in 0..2 {
+        let ranked = reranker
+            .rerank("pagamento aprovação", hits.clone(), &index)
+            .unwrap();
+        assert_eq!(ranked[0].id, "pay");
+    }
+
+    // 2 consultas assíncronas reutilizando a mesma conexão do pool
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        for _ in 0..2 {
+            let ranked = reranker
+                .rerank_async("pagamento aprovação", hits.clone(), &index)
+                .await
+                .unwrap();
+            assert_eq!(ranked[0].id, "pay");
+        }
+    });
+
+    server.join().unwrap();
+    assert_eq!(
+        accept_count.load(Ordering::SeqCst),
+        1,
+        "CrossEncoderHttpReranker deve reutilizar uma única conexão TCP via keep-alive"
+    );
+
+    // 2. Runtime Tokio single-thread (`current_thread`): timer irmão dispara antes de rerank_async
+    //    lento terminar, comprovando execução fora da thread worker via spawn_blocking.
+    let slow_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let slow_addr = slow_listener.local_addr().unwrap();
+    let slow_server = thread::spawn(move || {
+        let (mut stream, _) = slow_listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = stream.read(&mut buf);
+        thread::sleep(Duration::from_millis(80));
+        let payload = serde_json::to_string(&CrossEncoderResponse {
+            results: vec![
+                CrossEncoderScoredDoc {
+                    id: "pay".into(),
+                    score: 0.95,
+                },
+                CrossEncoderScoredDoc {
+                    id: "logs".into(),
+                    score: 0.10,
+                },
+            ],
+        })
+        .unwrap();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+        stream.write_all(resp.as_bytes()).unwrap();
+    });
+
+    let slow_reranker =
+        CrossEncoderHttpReranker::new(format!("http://{slow_addr}/rerank"), Duration::from_secs(2))
+            .unwrap();
+    let timer_fired_before_rerank = Arc::new(AtomicBool::new(false));
+    let timer_flag = Arc::clone(&timer_fired_before_rerank);
+
+    rt.block_on(async {
+        let rerank_done = Arc::new(AtomicBool::new(false));
+        let rerank_done_timer = Arc::clone(&rerank_done);
+        let timer_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            if !rerank_done_timer.load(Ordering::SeqCst) {
+                timer_flag.store(true, Ordering::SeqCst);
+            }
+        });
+
+        let ranked = slow_reranker
+            .rerank_async("pagamento aprovação", hits.clone(), &index)
+            .await
+            .unwrap();
+        rerank_done.store(true, Ordering::SeqCst);
+        timer_task.await.unwrap();
+        assert_eq!(ranked[0].id, "pay");
+    });
+    slow_server.join().unwrap();
+    assert!(
+        timer_fired_before_rerank.load(Ordering::SeqCst),
+        "rerank_async não pode bloquear timers/tasks irmãs em runtime Tokio current_thread"
+    );
+
+    // 3. Recuperação transparente quando o servidor fecha uma conexão idle do pool.
+    let stale_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let stale_addr = stale_listener.local_addr().unwrap();
+    let stale_accepts = Arc::new(AtomicUsize::new(0));
+    let stale_accepts_srv = Arc::clone(&stale_accepts);
+    let stale_server = thread::spawn(move || {
+        let payload = serde_json::to_string(&CrossEncoderResponse {
+            results: vec![
+                CrossEncoderScoredDoc {
+                    id: "pay".into(),
+                    score: 0.88,
+                },
+                CrossEncoderScoredDoc {
+                    id: "logs".into(),
+                    score: 0.22,
+                },
+            ],
+        })
+        .unwrap();
+        // Responde anunciando keep-alive, mas fecha o socket logo depois; na segunda chamada o
+        // cliente deve detectar EOF/reset na conexão idle e reconectar automaticamente.
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{payload}",
+            payload.len()
+        );
+        for _ in 0..2 {
+            let (mut stream, _) = stale_listener.accept().unwrap();
+            stale_accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            stream.write_all(resp.as_bytes()).unwrap();
+            drop(stream);
+        }
+    });
+
+    let stale_reranker = CrossEncoderHttpReranker::new(
+        format!("http://{stale_addr}/rerank"),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let r1 = stale_reranker
+        .rerank("pagamento aprovação", hits.clone(), &index)
+        .unwrap();
+    let r2 = stale_reranker
+        .rerank("pagamento aprovação", hits, &index)
+        .unwrap();
+    stale_server.join().unwrap();
+    assert_eq!(r1[0].id, "pay");
+    assert_eq!(r2[0].id, "pay");
+    assert_eq!(stale_accepts.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn tenant_chaff_guard_admit_texts_atomic_rollback_with_large_history() {
+    use arkhe_rag::{ChaffRejectionReason, TenantChaffGuard, TenantIngestionPolicy};
+
+    let policy = TenantIngestionPolicy {
+        max_chunks_per_window: 2_000,
+        max_duplicate_chunks: 1,
+        min_shannon_entropy_bits: 2.5,
+        min_chars_for_entropy: 24,
+        min_lexical_density: 0.35,
+        min_tokens_for_density: 8,
+    };
+    let mut guard = TenantChaffGuard::new(policy).unwrap();
+
+    // Popula histórico grande (1.000 chunks únicos) no tenant.
+    let history: Vec<String> = (0..1_000)
+        .map(|i| {
+            format!(
+                "Registro auditável #{i:04} de liquidação Pix com recibo AFiR e prova MMR verificável no bloco {i}."
+            )
+        })
+        .collect();
+    let history_refs: Vec<&str> = history.iter().map(String::as_str).collect();
+    let initial = guard
+        .admit_texts("tenant-delta", history_refs)
+        .expect("histórico inicial legítimo deve ser admitido");
+    assert_eq!(initial.admitted_chunks, 1_000);
+    assert_eq!(initial.unique_content_hashes, 1_000);
+
+    // Lote misto: 3 chunks válidos novos + 1 chunk duplicado do histórico no final.
+    let valid_new = [
+        "Auditoria complementar alfa-901 confirma integridade de checkpoint assinado Ed25519.",
+        "Auditoria complementar beta-902 valida política fail-closed de retenção LGPD.",
+        "Auditoria complementar gama-903 verifica âncora criptográfica de recibo pós-quântico.",
+    ];
+    let mixed_batch = [
+        valid_new[0],
+        valid_new[1],
+        valid_new[2],
+        history[500].as_str(), // duplicata exata do histórico -> deve rejeitar o lote inteiro
+    ];
+    let err = guard
+        .admit_texts("tenant-delta", mixed_batch)
+        .expect_err("lote com duplicata no final deve falhar atomicamente");
+    assert_eq!(err.reason, ChaffRejectionReason::DuplicateFlood);
+
+    // Rollback atômico: nenhum dos 3 chunks válidos do lote rejeitado pode ter sido commitado.
+    // Reenviá-los agora (com max_duplicate_chunks == 1) deve suceder sem colisão!
+    let retry_report = guard
+        .admit_texts("tenant-delta", valid_new)
+        .expect("rollback atômico deve preservar estado intacto para reenvio legítimo");
+    assert_eq!(retry_report.admitted_chunks, 3);
+    assert_eq!(retry_report.unique_content_hashes, 1_003);
+}
+
+#[cfg(feature = "cross-encoder-onnx")]
+#[test]
+fn onnx_reranker_async_offloads_inference_without_blocking_tokio_executor() {
+    use arkhe_rag::onnx_reranker::build_canonical_cross_encoder_reranker;
+    use arkhe_rag::retrieval::AsyncReranker;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let mut docs = corpus();
+    for i in 0..24 {
+        docs.push(Document::new(
+            format!("bg-{i}"),
+            format!(
+                "Registro operacional auxiliar numero {i} sobre telemetria e auditoria periodica."
+            ),
+        ));
+    }
+    let index = Bm25Index::new(docs, 1.2, 0.75).unwrap();
+    let reranker = build_canonical_cross_encoder_reranker().expect("carregar reranker ONNX");
+
+    let mut hits: Vec<Hit> = (0..24)
+        .map(|i| Hit {
+            id: format!("bg-{i}"),
+            score: 0.5,
+        })
+        .collect();
+    hits.push(Hit {
+        id: "pay".into(),
+        score: 0.01,
+    });
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime tokio single-thread");
+
+    let (ranked, ticks_during_rerank) = rt.block_on(async {
+        let done = Arc::new(AtomicBool::new(false));
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let done_clone = Arc::clone(&done);
+        let ticks_clone = Arc::clone(&ticks);
+
+        let ticker = tokio::spawn(async move {
+            while !done_clone.load(Ordering::Acquire) {
+                ticks_clone.fetch_add(1, Ordering::AcqRel);
+                tokio::task::yield_now().await;
+            }
+        });
+
+        let mut last_ranked = Vec::new();
+        for _ in 0..4 {
+            last_ranked = reranker
+                .rerank_async("pagamento aprovação", hits.clone(), &index)
+                .await
+                .expect("rerank_async ONNX deve suceder sem bloquear worker Tokio");
+        }
+
+        done.store(true, Ordering::Release);
+        ticker.await.expect("tarefa concorrente no executor Tokio");
+        (last_ranked, ticks.load(Ordering::Acquire))
+    });
+
+    assert!(
+        ticks_during_rerank > 0,
+        "rerank_async deve liberar a thread worker do Tokio via spawn_blocking (ticks={ticks_during_rerank})"
+    );
+    assert_eq!(ranked[0].id, "pay");
+    assert!(ranked.iter().all(|h| h.score.is_finite()));
+}
+
+#[test]
+fn tenant_chaff_guard_delta_staging_rolls_back_atomically_across_batches() {
+    use arkhe_rag::retrieval::{ChaffRejectionReason, TenantChaffGuard, TenantIngestionPolicy};
+
+    let policy = TenantIngestionPolicy {
+        max_chunks_per_window: 5,
+        max_duplicate_chunks: 1,
+        ..TenantIngestionPolicy::default()
+    };
+    let mut guard = TenantChaffGuard::new(policy).unwrap();
+
+    // 1. Admissão inicial constrói histórico no tenant.
+    let initial = guard
+        .admit_texts(
+            "tenant-delta",
+            [
+                "Política de pagamentos Pix exige aprovação humana obrigatória acima do limiar.",
+                "Recibos AFiR utilizam assinatura pós-quântica ML-DSA-65 conforme FIPS 204.",
+            ],
+        )
+        .expect("lote inicial válido deve ser admitido");
+    assert_eq!(initial.admitted_chunks, 2);
+    assert_eq!(initial.unique_content_hashes, 2);
+
+    // 2. Lote misto com item válido seguido de duplicata do lote anterior deve falhar fechado
+    //    e fazer rollback atômico (sem vazar o item válido para o estado do tenant).
+    let staged_valid = "Inclusão de chunks verificáveis é ancorada em raiz MMR autenticada.";
+    let dup_err = guard
+        .admit_texts(
+            "tenant-delta",
+            [
+                staged_valid,
+                "Política de pagamentos Pix exige aprovação humana obrigatória acima do limiar.",
+            ],
+        )
+        .unwrap_err();
+    assert_eq!(dup_err.reason, ChaffRejectionReason::DuplicateFlood);
+
+    // 3. Lote misto com item válido seguido de quase-duplicata também deve fazer rollback atômico.
+    let near_err = guard
+        .admit_texts(
+            "tenant-delta",
+            [
+                staged_valid,
+                "RECIBOS   AFiR, utilizam assinatura pós-quântica ML-DSA-65 conforme FIPS 204!!!",
+            ],
+        )
+        .unwrap_err();
+    assert_eq!(near_err.reason, ChaffRejectionReason::NearDuplicateFlood);
+
+    // 4. Lote misto com item válido seguido de chaff de baixa entropia deve fazer rollback atômico.
+    let chaff_err = guard
+        .admit_texts(
+            "tenant-delta",
+            [staged_valid, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+        )
+        .unwrap_err();
+    assert_eq!(chaff_err.reason, ChaffRejectionReason::LowEntropyChaff);
+
+    // 5. Como os lotes rejeitados sofreram rollback atômico, `staged_valid` ainda não consta
+    //    no histórico e a cota restante da janela permanece intacta (2 usados de 5).
+    let admitted_after_rollback = guard
+        .admit_texts(
+            "tenant-delta",
+            [
+                staged_valid,
+                "Exportação de dados pessoais sob LGPD exige consentimento explícito revogável.",
+                "Monitoramento Prometheus SOC detecta anomalias de latência e saturação.",
+            ],
+        )
+        .expect("lote válido após rollbacks deve ser admitido integralmente");
+    assert_eq!(admitted_after_rollback.admitted_chunks, 3);
+    assert_eq!(admitted_after_rollback.unique_content_hashes, 5);
+
+    // 6. Janela agora está exatamente cheia (5/5): próximo lote deve estourar cota.
+    let quota_err = guard
+        .admit_texts(
+            "tenant-delta",
+            ["Sexto documento técnico distinto que excede a cota configurada da janela."],
+        )
+        .unwrap_err();
+    assert_eq!(quota_err.reason, ChaffRejectionReason::WindowQuotaExceeded);
+
+    // 7. Acumulação entre lotes quando max_duplicate_chunks = 2: 2ª cópia passa, 3ª falha.
+    let multi_dup_policy = TenantIngestionPolicy {
+        max_chunks_per_window: 10,
+        max_duplicate_chunks: 2,
+        ..TenantIngestionPolicy::default()
+    };
+    let mut multi_guard = TenantChaffGuard::new(multi_dup_policy).unwrap();
+    let repeated = "Auditoria contínua de integridade criptográfica para pipelines RAG.";
+    multi_guard.admit_texts("tenant-dup2", [repeated]).unwrap();
+    multi_guard.admit_texts("tenant-dup2", [repeated]).unwrap();
+    let third_err = multi_guard
+        .admit_texts(
+            "tenant-dup2",
+            [
+                "Documento inédito descartado pelo rollback da terceira cópia.",
+                repeated,
+            ],
+        )
+        .unwrap_err();
+    assert_eq!(third_err.reason, ChaffRejectionReason::DuplicateFlood);
+    // O documento inédito do lote rejeitado ainda pode ser admitido depois.
+    let recovered = multi_guard
+        .admit_texts(
+            "tenant-dup2",
+            ["Documento inédito descartado pelo rollback da terceira cópia."],
+        )
+        .unwrap();
+    assert_eq!(recovered.admitted_chunks, 1);
+    assert_eq!(recovered.unique_content_hashes, 2);
 }

@@ -1020,9 +1020,7 @@ function AuditTrail() {
                           type="button"
                           className="button secondary"
                           aria-expanded={manualSignJobId === job.id}
-                          aria-controls={
-                            manualSignJobId === job.id ? `auditoria-sign-box-${job.id}` : undefined
-                          }
+                          aria-controls={manualSignJobId === job.id ? `auditoria-sign-box-${job.id}` : undefined}
                           onClick={() => {
                             setExportError('');
                             setExportNotice('');
