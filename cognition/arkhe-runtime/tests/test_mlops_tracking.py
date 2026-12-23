@@ -1973,4 +1973,3 @@ def test_mlops_drift_gate_enforces_algorithm_card_ece_conformal_and_derives_epis
     )
     assert proc_bad_card.returncode == 1
     assert "FAIL_CLOSED:" in proc_bad_card.stderr
-

@@ -711,6 +711,41 @@ class ExperimentTracker(Protocol):
         ...
 
 
+_EPISTEMIC_STATE_RANK: Mapping[EpistemicState, int] = {
+    EpistemicState.UNVERIFIED: 0,
+    EpistemicState.EMPIRICALLY_VALIDATED: 1,
+    EpistemicState.FORMALLY_VERIFIED: 2,
+}
+
+_SELF_DECLARED_EPISTEMIC_TAG_KEYS: tuple[str, ...] = (
+    "epistemic_state",
+    "arkhe.epistemic_state",
+)
+
+
+def _derive_epistemic_state(
+    canonical_record: Mapping[str, Any],
+    *,
+    passed_artifact_checks: bool,
+) -> EpistemicState:
+    """Deriva `EpistemicState` exclusivamente dos artefatos verificados no registro (AACA-I9)."""
+    if not passed_artifact_checks:
+        return EpistemicState.UNVERIFIED
+
+    artifact_digests = canonical_record.get("artifact_digests", {})
+    has_card = canonical_record.get("algorithm_card_digest") is not None
+    has_formal_proof = (
+        isinstance(artifact_digests, Mapping) and "formal_proof_digest" in artifact_digests
+    )
+    if has_card and has_formal_proof:
+        return EpistemicState.FORMALLY_VERIFIED
+
+    if canonical_record.get("calibration_shift_evidence_digest") is not None:
+        return EpistemicState.EMPIRICALLY_VALIDATED
+
+    return EpistemicState.UNVERIFIED
+
+
 def evaluate_drift_envelope(
     record: EvalRunRecord,
     envelope: DriftEnvelope,
@@ -791,6 +826,54 @@ def evaluate_drift_envelope(
         elif cost_usd > max_cost:
             reasons.append("cost_per_request_exceeds_envelope")
 
+    if canonical_envelope["require_algorithm_card_digest"]:
+        if canonical_record.get("algorithm_card_digest") is None:
+            reasons.append("missing_algorithm_card_digest")
+            has_missing = True
+
+    max_ece = canonical_envelope["max_ece"]
+    if max_ece is not None:
+        ece = metrics.get("ece")
+        if ece is None:
+            reasons.append("missing_ece")
+            has_missing = True
+        elif ece < 0.0 or ece > 1.0:
+            reasons.append("invalid_ece_range")
+            has_missing = True
+        elif ece > max_ece + 1e-12:
+            reasons.append("ece_exceeds_envelope")
+
+    min_conformal_coverage = canonical_envelope["min_conformal_coverage_under_shift"]
+    if min_conformal_coverage is not None:
+        conformal_coverage = metrics.get("conformal_coverage_under_shift")
+        if conformal_coverage is None:
+            reasons.append("missing_conformal_coverage_under_shift")
+            has_missing = True
+        elif conformal_coverage < 0.0 or conformal_coverage > 1.0:
+            reasons.append("invalid_conformal_coverage_under_shift_range")
+            has_missing = True
+        elif conformal_coverage + 1e-12 < min_conformal_coverage:
+            reasons.append("conformal_coverage_under_shift_below_envelope")
+
+    derived_state = _derive_epistemic_state(
+        canonical_record,
+        passed_artifact_checks=not reasons,
+    )
+
+    tags: dict[str, str] = canonical_record["tags"]
+    for tag_key in _SELF_DECLARED_EPISTEMIC_TAG_KEYS:
+        if tag_key in tags:
+            raw_claimed = tags[tag_key].strip()
+            try:
+                claimed_state = EpistemicState(raw_claimed)
+            except ValueError:
+                reasons.append("self_declared_epistemic_state_invalid")
+                has_missing = True
+                continue
+            if _EPISTEMIC_STATE_RANK[claimed_state] > _EPISTEMIC_STATE_RANK[derived_state]:
+                reasons.append("self_declared_epistemic_state_exceeds_derived")
+                has_missing = True
+
     if not reasons:
         status = DriftVerdictStatus.PASS
         passed = True
@@ -816,6 +899,7 @@ def evaluate_drift_envelope(
         observed_metrics=dict(metrics),
         envelope_digest=envelope_digest,
         checked_at=effective_checked_at,
+        derived_epistemic_state=derived_state.value,
     ).verify_fail_closed()
 
 
