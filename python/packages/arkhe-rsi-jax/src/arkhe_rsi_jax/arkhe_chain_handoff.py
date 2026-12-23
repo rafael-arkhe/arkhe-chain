@@ -12,14 +12,11 @@ Todos os digests utilizam BLAKE3 (64 caracteres hexadecimais minúsculos), e o
 from __future__ import annotations
 
 import argparse
-import ipaddress
 import json
 import math
 import os
 import sys
-import urllib.error
 import urllib.parse
-import urllib.request
 from collections.abc import Collection, Mapping
 from pathlib import Path
 from typing import Any
@@ -315,51 +312,20 @@ def load_and_validate_worker_execution_record(path: str | Path) -> dict[str, Any
 
 
 MAX_HANDOFF_RESPONSE_BYTES: int = 2 * 1024 * 1024
-_LINK_LOCAL_V4 = ipaddress.ip_network("169.254.0.0/16")
-_LINK_LOCAL_V6 = ipaddress.ip_network("fe80::/10")
-_BLOCKED_METADATA_HOSTS = frozenset({"metadata.google.internal", "metadata.goog"})
 
 
 class HandoffSubmissionError(RuntimeError):
     """Erro disparado ao submeter ``WorkerExecutionRecord`` via HTTP ao ``arkhe-runtime``."""
 
 
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Handler HTTP fail-closed que bloqueia redirecionamentos 3xx sem vazar credenciais."""
-
-    def redirect_request(
-        self,
-        req: urllib.request.Request,
-        fp: Any,
-        code: int,
-        msg: str,
-        headers: Any,
-        newurl: str,
-    ) -> None:
-        raise urllib.error.HTTPError(
-            req.full_url,
-            code,
-            f"Redirecionamento HTTP {code} bloqueado (fail-closed)",
-            headers,
-            fp,
-        )
-
-
-def _read_bounded_response(
-    stream: Any,
-    *,
-    max_bytes: int = MAX_HANDOFF_RESPONSE_BYTES,
-    allow_truncate: bool = False,
-) -> bytes:
-    """Lê no máximo ``max_bytes`` de um stream HTTP, falhando fechado se exceder o limite."""
-    raw = stream.read(max_bytes + 1)
-    if len(raw) > max_bytes:
-        if allow_truncate:
-            return raw[:max_bytes]
+def _load_http_egress() -> Any:
+    try:
+        from arkhe_runtime import http_egress
+    except ImportError as exc:
         raise HandoffSubmissionError(
-            f"FAIL_CLOSED: resposta do arkhe-runtime excedeu o limite de {max_bytes} bytes."
-        )
-    return raw
+            "FAIL_CLOSED: helper HTTP compartilhado arkhe_runtime.http_egress indisponível."
+        ) from exc
+    return http_egress
 
 
 def validate_runtime_url(runtime_url: str) -> str:
@@ -371,51 +337,21 @@ def validate_runtime_url(runtime_url: str) -> str:
         raise HandoffSubmissionError("FAIL_CLOSED: runtime_url deve ser uma URL HTTP(S) não vazia.")
 
     parsed = urllib.parse.urlsplit(cleaned)
-    scheme = parsed.scheme.lower()
-    if scheme not in {"http", "https"}:
-        raise HandoffSubmissionError(
-            "FAIL_CLOSED: esquema de URL não permitido para runtime_url "
-            "(somente https:// ou http:// em loopback)."
-        )
-    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+    if "@" in parsed.netloc:
         raise HandoffSubmissionError(
             "FAIL_CLOSED: credenciais embutidas em runtime_url são proibidas."
         )
     if parsed.query or parsed.fragment:
         raise HandoffSubmissionError("FAIL_CLOSED: runtime_url não pode conter query ou fragmento.")
-    try:
-        _ = parsed.port
-    except ValueError as exc:
-        raise HandoffSubmissionError("FAIL_CLOSED: porta inválida em runtime_url.") from exc
-
     hostname = (parsed.hostname or "").rstrip(".").lower()
-    if not hostname:
-        raise HandoffSubmissionError("FAIL_CLOSED: host ausente em runtime_url.")
-    if hostname in _BLOCKED_METADATA_HOSTS or hostname.endswith(".metadata.google.internal"):
+    if hostname.endswith(".metadata.google.internal"):
         raise HandoffSubmissionError("FAIL_CLOSED: host de metadados bloqueado em runtime_url.")
 
-    host_for_ip = hostname.split("%", 1)[0]
+    http_egress = _load_http_egress()
     try:
-        ip_obj = ipaddress.ip_address(host_for_ip)
-    except ValueError:
-        is_loopback = hostname == "localhost"
-    else:
-        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
-            ip_obj = ip_obj.ipv4_mapped
-        if (
-            (isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _LINK_LOCAL_V4)
-            or (isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj in _LINK_LOCAL_V6)
-            or ip_obj.is_link_local
-        ):
-            raise HandoffSubmissionError(
-                "FAIL_CLOSED: endereço link-local/metadados bloqueado em runtime_url."
-            )
-        is_loopback = ip_obj.is_loopback
-
-    if scheme == "http" and not is_loopback:
-        raise HandoffSubmissionError(
-            "FAIL_CLOSED: HTTP sem TLS é permitido apenas em loopback (localhost/127.0.0.0/8/::1)."
-        )
+        http_egress.validate_egress_url(cleaned, allow_loopback_http=True)
+    except http_egress.HttpEgressError as exc:
+        raise HandoffSubmissionError(f"FAIL_CLOSED: runtime_url inválida: {exc}") from exc
     return cleaned
 
 
@@ -429,67 +365,41 @@ def submit_worker_execution_record(
     """Valida e envia um ``WorkerExecutionRecord`` para ``POST /v1/cognition/handoff``.
 
     Opera em modo fail-closed: o registro é validado por
-    ``validate_worker_execution_record`` antes de qualquer chamada de rede.
+    ``validate_worker_execution_record`` antes de qualquer chamada de rede, e o
+    transporte HTTP delega exclusivamente ao helper compartilhado
+    ``arkhe_runtime.http_egress.post_bounded_json_object``.
     """
     validate_worker_execution_record(record)
     base = validate_runtime_url(runtime_url)
 
+    http_egress = _load_http_egress()
     endpoint = f"{base}/v1/cognition/handoff"
     payload = rsi_evidence.canonical_json_bytes(record)
-    headers = {
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-    }
+    headers: dict[str, str] | None = None
     if token and token.strip():
-        headers["Authorization"] = f"Bearer {token.strip()}"
+        headers = {"Authorization": f"Bearer {token.strip()}"}
 
-    req = urllib.request.Request(endpoint, data=payload, headers=headers, method="POST")
-    opener = urllib.request.build_opener(_NoRedirectHandler())
     try:
-        with opener.open(req, timeout=timeout_secs) as resp:
-            status = getattr(resp, "status", 200)
-            body = _read_bounded_response(
-                resp,
-                max_bytes=MAX_HANDOFF_RESPONSE_BYTES,
-            ).decode("utf-8")
-    except urllib.error.HTTPError as exc:
-        try:
-            if exc.fp is not None:
-                detail = _read_bounded_response(
-                    exc.fp,
-                    max_bytes=MAX_HANDOFF_RESPONSE_BYTES,
-                    allow_truncate=True,
-                ).decode("utf-8", errors="replace")
-            else:
-                detail = str(exc)
-        finally:
-            exc.close()
-        raise HandoffSubmissionError(
-            f"arkhe-runtime rejeitou POST /v1/cognition/handoff (HTTP {exc.code}): {detail}"
-        ) from exc
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        reason = getattr(exc, "reason", exc)
-        raise HandoffSubmissionError(
-            f"falha de transporte ao conectar em {endpoint}: {reason}"
-        ) from exc
-    except UnicodeDecodeError as exc:
-        raise HandoffSubmissionError(
-            f"FAIL_CLOSED: resposta UTF-8 inválida de {endpoint}: {exc}"
-        ) from exc
-
-    if not (200 <= status < 300):
-        raise HandoffSubmissionError(
-            f"arkhe-runtime retornou status inesperado HTTP {status}: {body}"
+        return http_egress.post_bounded_json_object(
+            endpoint,
+            payload,
+            headers=headers,
+            timeout_secs=timeout_secs,
+            max_bytes=MAX_HANDOFF_RESPONSE_BYTES,
+            allow_loopback_http=True,
         )
-
-    try:
-        parsed = json.loads(body)
-    except json.JSONDecodeError as exc:
-        raise HandoffSubmissionError(f"resposta JSON inválida de {endpoint}: {exc}") from exc
-
-    if not isinstance(parsed, dict):
-        raise HandoffSubmissionError("resposta do arkhe-runtime deve ser um objeto JSON.")
-    return parsed
+    except http_egress.HttpStatusError as exc:
+        raise HandoffSubmissionError(
+            f"arkhe-runtime rejeitou POST /v1/cognition/handoff (HTTP {exc.status_code}): {exc.detail}"
+        ) from exc
+    except http_egress.HttpTransportUnavailableError as exc:
+        raise HandoffSubmissionError(
+            f"falha de transporte ao conectar em {endpoint}: {exc}"
+        ) from exc
+    except http_egress.HttpEgressError as exc:
+        raise HandoffSubmissionError(
+            f"FAIL_CLOSED: violação de egress HTTP em {endpoint}: {exc}"
+        ) from exc
 
 
 def submit_worker_execution_record_file(

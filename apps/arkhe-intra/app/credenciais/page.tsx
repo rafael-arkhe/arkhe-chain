@@ -611,6 +611,7 @@ function CredentialsContent() {
                         <button
                           key={row.id}
                           type="button"
+                          aria-pressed={selected === row.id}
                           className={
                             'credential-request-item ' + (selected === row.id ? 'selected' : '')
                           }

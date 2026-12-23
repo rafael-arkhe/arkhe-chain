@@ -305,3 +305,80 @@ def test_http_runtime_bridge_fails_closed_on_invalid_key_or_outage() -> None:
     finally:
         oversized_server.shutdown()
         oversized_server.server_close()
+
+
+@pytest.mark.parametrize(
+    "unsafe_url",
+    [
+        "file:///etc/passwd",
+        "http://169.254.169.254/latest/meta-data",
+        "https://169.254.169.254/latest/meta-data",
+        "http://[::ffff:169.254.169.254]/latest/meta-data",
+        "http://example.com",
+        "https://user:secret@example.com",
+    ],
+)
+def test_http_runtime_bridge_rejects_unsafe_egress_urls(unsafe_url: str) -> None:
+    """Consumidor deve falhar fechado em URLs inseguras/SSRF via `arkhe_runtime.http_egress`."""
+    with pytest.raises(GovernanceError, match="FAIL_CLOSED"):
+        HttpRuntimeBridge(unsafe_url, delegation_key=DELEGATION_KEY)
+
+
+def test_http_runtime_bridge_blocks_redirects_and_oversized_responses() -> None:
+    """Consumidor deve bloquear redirecionamento 302 e resposta acima do limite de bytes."""
+    from arkhe_runtime.http_egress import DEFAULT_MAX_RESPONSE_BYTES
+
+    redirect_hits: list[str] = []
+
+    class EgressTrapHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            del format, args
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            if self.path == "/redirect/v1/work":
+                self.send_response(302)
+                self.send_header(
+                    "Location",
+                    f"http://127.0.0.1:{self.server.server_port}/should-not-follow",  # type: ignore[attr-defined]
+                )
+                self.end_headers()
+                return
+            if self.path == "/should-not-follow":
+                redirect_hits.append(self.path)
+                body = b'{"formal_verdict":"OK","record_hash":"' + (b"a" * 64) + b'"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path == "/oversized/v1/work":
+                body = b'{"pad":"' + (b"x" * (DEFAULT_MAX_RESPONSE_BYTES + 64)) + b'"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), EgressTrapHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    base = f"http://{host}:{port}"
+    try:
+        redirect_bridge = HttpRuntimeBridge(f"{base}/redirect", delegation_key=DELEGATION_KEY)
+        with pytest.raises(GovernanceError, match="302"):
+            redirect_bridge.submit_work({"cpu_usage": 10.0}, external_goal="redirect-trap")
+        assert redirect_hits == []
+
+        oversized_bridge = HttpRuntimeBridge(f"{base}/oversized", delegation_key=DELEGATION_KEY)
+        with pytest.raises(GovernanceError, match="limite máximo"):
+            oversized_bridge.submit_work({"cpu_usage": 10.0}, external_goal="oversized-trap")
+    finally:
+        server.shutdown()
+        server.server_close()
