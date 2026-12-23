@@ -455,7 +455,7 @@ class EpistemicStateBridgeProtocol(Protocol):
 
 @runtime_checkable
 class SeamS5ActionGateBinder(Protocol):
-    """Protocolo do Seam S5 (`D -> E`) que vincula `AacaCompetenceReceiptRef` ao `ActionGate`."""
+    """Protocolo fail-closed do Seam S5 (`D -> E`) que vincula `AacaCompetenceReceiptRef` ao `ActionGate`."""
 
     def bind_action_gate(
         self,
@@ -465,13 +465,25 @@ class SeamS5ActionGateBinder(Protocol):
         algorithm_id: str | None = None,
         require_signed_finality_receipt: bool = False,
     ) -> SeamS5BindingVerdict:
-        """Valida em modo fail-closed se o recibo AACA autoriza execução sob o nível `L0–L5`."""
+        """Valida em modo fail-closed se o recibo AACA autoriza execução sob o nível `L0–L5`.
+
+        Contrato fail-closed:
+        - `L5` é absorvente: nunca admite execução autônoma, rejeitando com
+          `REASON_REJECTED_CONTAINMENT_L5_ABSORBING`.
+        - Quando `algorithm_id` é solicitado pelo chamador, exige correspondência exata
+          (`receipt_ref.algorithm_id == algorithm_id`), rejeitando com
+          `REASON_REJECTED_ALGORITHM_MISMATCH` inclusive quando `receipt_ref.algorithm_id is None`.
+        - Para contenção efetiva `>= L2`, `require_signed_finality_receipt=True` ou
+          `derived_epistemic_state` em `(BOUNDED_VERIFIED, FORMALLY_VERIFIED)`, exige
+          `signed_finality_receipt_digest` presente, válido em SHA-256 e não zerado
+          (rejeitando com `REASON_REJECTED_MISSING_FINALITY_RECEIPT`).
+        """
         ...
 
 
 @runtime_checkable
 class SeamS6EffectLedgerReconciler(Protocol):
-    """Protocolo do Seam S6 (`E -> B`) para reconciliação pós-efeito no `Effect Ledger v1`."""
+    """Protocolo fail-closed do Seam S6 (`E -> B`) para reconciliação pós-efeito no `Effect Ledger v1`."""
 
     def reconcile_effect(
         self,
@@ -484,7 +496,16 @@ class SeamS6EffectLedgerReconciler(Protocol):
         invalidated_card_digests: frozenset[str] = frozenset(),
         compensate_on_divergence: bool = False,
     ) -> SeamS6ReconciliationRecord:
-        """Detecta divergência de digests ou invalidação do cartão algorítmico pós-efeito."""
+        """Verifica divergência de digests, ausência de digests observados ou invalidação pós-efeito.
+
+        Contrato fail-closed:
+        - Exige ambos `observed_algorithm_card_digest` e `observed_gate_verdicts_digest`
+          fornecidos (não-`None`) e coincidentes para emitir `RECONCILED` / `Commit`.
+        - Quando qualquer digest observado está ausente (`None`), emite
+          `SeamS6ReconciliationStatus.MISSING_OBSERVED_DIGESTS` com `reconciled=False`,
+          `requires_hold=True` e `recommended_ledger_state` igual a `Compensate` ou
+          `RECONCILIATION_REQUIRED`.
+        """
         ...
 
 
@@ -641,7 +662,6 @@ class DefaultSeamS5ActionGateBinder:
                 gate_verdicts_digest=receipt_ref.gate_verdicts_digest,
                 receipt_ref_digest=ref_digest,
             )
-
         if req_algo is not None and receipt_ref.algorithm_id != req_algo:
             return SeamS5BindingVerdict(
                 admitted=False,
@@ -669,6 +689,11 @@ class DefaultSeamS5ActionGateBinder:
         requires_finality = (
             require_signed_finality_receipt
             or CONTAINMENT_LEVEL_ORDER[effective_level] >= CONTAINMENT_LEVEL_ORDER["L2"]
+            or receipt_ref.derived_epistemic_state
+            in (
+                AacaEpistemicState.BOUNDED_VERIFIED,
+                AacaEpistemicState.FORMALLY_VERIFIED,
+            )
         )
         if requires_finality:
             finality_digest = receipt_ref.signed_finality_receipt_digest
@@ -687,6 +712,7 @@ class DefaultSeamS5ActionGateBinder:
                 validate_aaca_digest_hex(
                     finality_digest,
                     field_name="signed_finality_receipt_digest",
+                    invariant="AACA-S5",
                 )
             except AacaOperationalSeamError:
                 return SeamS5BindingVerdict(
@@ -763,6 +789,12 @@ class DefaultSeamS6EffectLedgerReconciler:
                 observed_gate_verdicts_digest=observed_gate_verdicts_digest,
             )
 
+        card_non_str = observed_algorithm_card_digest is not None and not isinstance(
+            observed_algorithm_card_digest, str
+        )
+        verdicts_non_str = observed_gate_verdicts_digest is not None and not isinstance(
+            observed_gate_verdicts_digest, str
+        )
         obs_card = (
             observed_algorithm_card_digest.strip().lower()
             if isinstance(observed_algorithm_card_digest, str)
@@ -776,8 +808,10 @@ class DefaultSeamS6EffectLedgerReconciler:
             else None
         )
 
-        card_diverged = obs_card is not None and obs_card != expected_card
-        verdicts_diverged = obs_verdicts is not None and obs_verdicts != expected_verdicts
+        card_diverged = card_non_str or (obs_card is not None and obs_card != expected_card)
+        verdicts_diverged = verdicts_non_str or (
+            obs_verdicts is not None and obs_verdicts != expected_verdicts
+        )
         if card_diverged or verdicts_diverged:
             parts: list[str] = []
             if card_diverged:
