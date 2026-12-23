@@ -42,8 +42,18 @@ CONNECTOR_BLUEPRINTS_REL_PATH = "docs/architecture/connectors-blueprints.json"
 SLO_BUDGETS_CONTRACT = "SloBudgetsContractV1"
 SLO_BUDGETS_SCHEMA_VERSION = 1
 SLO_BUDGETS_REL_PATH = "scripts/load/slo-budgets.json"
-REQUIRED_SLO_SERVICES = ("arkhe-ask", "arkhe-runtime", "solana-swap-gateway", "arkhe-intra")
+SLO_K6_SCRIPT_REL_PATH = "scripts/load/http-slo.k6.js"
+REQUIRED_SLO_SERVICES = (
+    "arkhe-ask",
+    "arkhe-runtime",
+    "solana-swap-gateway",
+    "arkhe-intra",
+    "arkhe-custody",
+    "arkhe_serving_gateway",
+)
 REQUIRED_SLO_PROFILES = ("smoke", "load", "stress")
+STRICT_AUTH_SLO_PROFILES = ("load", "stress")
+SLO_HEALTH_ROUTE_RE = re.compile(r"(?:^|[/_-])(?:healthz?|readyz?)(?:[/_-]|$)", re.IGNORECASE)
 REQUIRED_EXTERNAL_CONNECTORS = ("juno", "agievm", "salesforce-crm-bridge", "mcp")
 REQUIRED_CONNECTOR_SLA_FIELDS = (
     "p95_ms",
@@ -1216,7 +1226,42 @@ def function_body(text, name):
     return None
 
 
-def check_slo_budgets_parity(root=ROOT, budgets_path=None, blueprints_path=None):
+def _is_health_slo_route(route):
+    """Return True if an SLO route entry is strictly a health/readiness probe."""
+    if not isinstance(route, dict):
+        return True
+    name = str(route.get("name", "")).strip()
+    path = str(route.get("path", "")).strip()
+    return bool(SLO_HEALTH_ROUTE_RE.search(name) or SLO_HEALTH_ROUTE_RE.search(path))
+
+
+def _extract_makefile_target_recipe(makefile_text, target_name):
+    """Extract the recipe lines belonging to a given Makefile target."""
+    lines = makefile_text.splitlines()
+    target_prefix = f"{target_name}:"
+    in_target = False
+    recipe_lines = []
+    for line in lines:
+        if not in_target:
+            if line.startswith(target_prefix):
+                in_target = True
+            continue
+        if line.startswith("\t"):
+            recipe_lines.append(line.strip())
+        elif line.strip() == "" or line.lstrip().startswith("#"):
+            continue
+        else:
+            break
+    return recipe_lines
+
+
+def check_slo_budgets_parity(
+    root=ROOT,
+    budgets_path=None,
+    blueprints_path=None,
+    k6_script_path=None,
+    makefile_path=None,
+):
     """Fail closed if scripts/load/slo-budgets.json is missing or more permissive than connectors-blueprints.json."""
     errors = []
     root_resolved = Path(root).resolve()
@@ -1403,14 +1448,65 @@ def check_slo_budgets_parity(root=ROOT, budgets_path=None, blueprints_path=None)
         routes = svc.get("routes")
         if not isinstance(routes, list) or not routes:
             errors.append(f"slo_budgets[services.{svc_name}]: routes must be a non-empty list")
+        elif not any(not _is_health_slo_route(route) for route in routes):
+            errors.append(
+                f"slo_budgets[services.{svc_name}]: routes must include at least one non-health functional route"
+            )
 
     profiles = budgets.get("profiles")
     if not isinstance(profiles, dict):
         errors.append("slo_budgets: missing 'profiles' object")
     else:
         for profile in REQUIRED_SLO_PROFILES:
-            if not isinstance(profiles.get(profile), dict):
+            profile_cfg = profiles.get(profile)
+            if not isinstance(profile_cfg, dict):
                 errors.append(f"slo_budgets: missing required profile '{profile}'")
+                continue
+            if profile in STRICT_AUTH_SLO_PROFILES:
+                if profile_cfg.get("fail_on_missing_auth") is not True:
+                    errors.append(
+                        f"slo_budgets[profiles.{profile}]: fail_on_missing_auth must be true (fail-closed)"
+                    )
+            elif not isinstance(profile_cfg.get("fail_on_missing_auth"), bool):
+                errors.append(
+                    f"slo_budgets[profiles.{profile}]: fail_on_missing_auth must be a boolean"
+                )
+
+    resolved_k6 = (
+        Path(k6_script_path)
+        if k6_script_path is not None
+        else root_resolved / SLO_K6_SCRIPT_REL_PATH
+    )
+    if not resolved_k6.is_file():
+        errors.append(
+            f"slo_budgets: missing k6 script {SLO_K6_SCRIPT_REL_PATH} (resolved: {resolved_k6})"
+        )
+    else:
+        k6_text = resolved_k6.read_text(encoding="utf-8")
+        has_fail_closed_auth = (
+            "REQUIRE_AUTH_ROUTES" in k6_text
+            and "fail_on_missing_auth" in k6_text
+            and bool(re.search(r"PROFILE\s*!==?\s*['\"]smoke['\"]", k6_text))
+            and "throw new Error" in k6_text
+        )
+        if not has_fail_closed_auth:
+            errors.append(
+                f"slo_budgets[{SLO_K6_SCRIPT_REL_PATH}]: must fail-closed when AUTH_TOKEN is missing "
+                "on non-smoke profiles or REQUIRE_AUTH_ROUTES=1"
+            )
+
+    resolved_makefile = (
+        Path(makefile_path) if makefile_path is not None else root_resolved / "Makefile"
+    )
+    if not resolved_makefile.is_file():
+        errors.append(f"slo_budgets: missing Makefile (resolved: {resolved_makefile})")
+    else:
+        makefile_text = resolved_makefile.read_text(encoding="utf-8")
+        recipe_lines = _extract_makefile_target_recipe(makefile_text, "check-contracts")
+        if not any("npm run test:load:budgets" in line for line in recipe_lines):
+            errors.append(
+                "slo_budgets[Makefile]: check-contracts target must run 'npm run test:load:budgets'"
+            )
 
     return errors
 
