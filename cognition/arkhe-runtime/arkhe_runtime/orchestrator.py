@@ -93,6 +93,7 @@ from arkhe_runtime.self_model import (
 from arkhe_runtime.self_modification import (
     DEFAULT_REGISTERED_SKILLS,
     ControlledSelfModifier,
+    DefaultCorrigibilityPostEvaluator,
     PostModificationEvaluator,
     SafetyInvariantCheck,
     SelfModificationOutcome,
@@ -592,6 +593,7 @@ class AgenticCognitiveCycle:
             if self_modifier is not None
             else ControlledSelfModifier(
                 self,
+                post_evaluator=DefaultCorrigibilityPostEvaluator(self),
                 trusted_proposer_pubkey_hex=trusted_self_mod_pubkey_hex,
                 on_audit_event=lambda rec: self.self_model.record_self_modification_event(
                     rec.to_dict()
