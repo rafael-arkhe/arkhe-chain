@@ -626,13 +626,13 @@ export function ApiKeysTab() {
                 <table className="api-keys-table">
                   <thead>
                     <tr>
-                      <th>Nome</th>
-                      <th>Prefixo</th>
-                      <th>Assento</th>
-                      <th>Escopos</th>
-                      <th>Último uso</th>
-                      <th>Status</th>
-                      <th className="text-right">Ações</th>
+                      <th scope="col">Nome</th>
+                      <th scope="col">Prefixo</th>
+                      <th scope="col">Assento</th>
+                      <th scope="col">Escopos</th>
+                      <th scope="col">Último uso</th>
+                      <th scope="col">Status</th>
+                      <th scope="col" className="text-right">Ações</th>
                     </tr>
                   </thead>
                   <tbody>
