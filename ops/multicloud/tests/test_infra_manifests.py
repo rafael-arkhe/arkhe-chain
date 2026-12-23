@@ -44,6 +44,9 @@ CNPG_APP_PROJECT = ROOT / "ops/multicloud/gitops/projects/arkhe.yaml.example"
 PITR_WAL_PROFILE = ROOT / "ops/multicloud/postgres/pitr-wal-profile.yaml"
 ARKHE_SERVICE_SCHEMA = ROOT / "ops/multicloud/charts/arkhe-service/values.schema.json"
 ARKHE_SERVICE_VALUES = ROOT / "ops/multicloud/charts/arkhe-service/values.yaml"
+ARKHE_SERVICE_VALUES_AWS = ROOT / "ops/multicloud/charts/arkhe-service/values-aws.yaml"
+ARKHE_SERVICE_VALUES_AZURE = ROOT / "ops/multicloud/charts/arkhe-service/values-azure.yaml"
+ARKHE_SERVICE_WORKLOAD = ROOT / "ops/multicloud/charts/arkhe-service/templates/workload.yaml"
 JOBPLAN_COMPOSE = ROOT / "ops/jobplan/docker-compose.yml"
 ASK_EVENTS_RS = ROOT / "apps/arkhe-ask/src/events.rs"
 ASK_MAIN_RS = ROOT / "apps/arkhe-ask/src/main.rs"
@@ -858,6 +861,206 @@ class InfraManifestTests(unittest.TestCase):
             r"WITH\s+batch\s+AS\s*\(\s*SELECT\s+ctid\s+FROM\s+%I\.ask_kafka_quarantine\s+WHERE\s+expires_at\s*<=[\s\S]*?LIMIT\s+1000\s*\)",
             "ask_quarantine_purge_expired deve paginar DELETE por lotes (LIMIT 1000 via ctid)",
         )
+
+        # 11. Espalhamento zonal estrito em produção (CNPG podAntiAffinityType: required + Pooler DoNotSchedule)
+        cluster_affinity = cluster_spec.get("affinity", {})
+        self.assertIs(
+            cluster_affinity.get("enablePodAntiAffinity"),
+            True,
+            "Cluster CNPG em cluster-and-pooler.yaml deve habilitar affinity.enablePodAntiAffinity=true",
+        )
+        self.assertEqual(
+            cluster_affinity.get("topologyKey"),
+            "topology.kubernetes.io/zone",
+            "Cluster CNPG em cluster-and-pooler.yaml deve usar topologyKey=topology.kubernetes.io/zone",
+        )
+        self.assertEqual(
+            cluster_affinity.get("podAntiAffinityType"),
+            "required",
+            "Cluster CNPG em cluster-and-pooler.yaml deve exigir podAntiAffinityType=required",
+        )
+
+        pooler_spread = (
+            pooler_spec.get("template", {}).get("spec", {}).get("topologySpreadConstraints", [])
+        )
+        pooler_zone_spread = [
+            c
+            for c in pooler_spread
+            if isinstance(c, dict) and c.get("topologyKey") == "topology.kubernetes.io/zone"
+        ]
+        self.assertEqual(
+            len(pooler_zone_spread),
+            1,
+            "Pooler CNPG em cluster-and-pooler.yaml deve declarar topologySpreadConstraints por zona",
+        )
+        self.assertEqual(pooler_zone_spread[0].get("maxSkew"), 1)
+        self.assertEqual(
+            pooler_zone_spread[0].get("whenUnsatisfiable"),
+            "DoNotSchedule",
+            "Pooler CNPG em cluster-and-pooler.yaml deve exigir whenUnsatisfiable=DoNotSchedule",
+        )
+
+        # 12. Chart arkhe-service: DoNotSchedule em AWS/Azure e ScheduleAnyway no default/dev
+        self.assertIn(
+            "topologySpread",
+            schema["properties"],
+            "values.schema.json deve declarar o contrato topologySpread",
+        )
+        default_spread = values.get("topologySpread", {})
+        self.assertEqual(
+            default_spread.get("zone", {}).get("topologyKey"),
+            "topology.kubernetes.io/zone",
+        )
+        self.assertEqual(
+            default_spread.get("zone", {}).get("whenUnsatisfiable"),
+            "ScheduleAnyway",
+            "values.yaml (default/dev) deve manter topologySpread.zone.whenUnsatisfiable=ScheduleAnyway",
+        )
+        self.assertEqual(
+            default_spread.get("hostname", {}).get("topologyKey"),
+            "kubernetes.io/hostname",
+        )
+        self.assertEqual(
+            default_spread.get("hostname", {}).get("whenUnsatisfiable"),
+            "ScheduleAnyway",
+            "values.yaml (default/dev) deve manter topologySpread.hostname.whenUnsatisfiable=ScheduleAnyway",
+        )
+
+        workload_tpl = ARKHE_SERVICE_WORKLOAD.read_text(encoding="utf-8")
+        self.assertIn(
+            ".Values.topologySpread",
+            workload_tpl,
+            "workload.yaml deve parametrizar topologySpreadConstraints via .Values.topologySpread",
+        )
+
+        for profile_path in (ARKHE_SERVICE_VALUES_AWS, ARKHE_SERVICE_VALUES_AZURE):
+            profile_name = profile_path.name
+            with self.subTest(profile=profile_name):
+                profile_values = yaml.safe_load(profile_path.read_text(encoding="utf-8"))
+                zone_cfg = profile_values.get("topologySpread", {}).get("zone", {})
+                self.assertIs(zone_cfg.get("enabled"), True)
+                self.assertEqual(zone_cfg.get("maxSkew"), 1)
+                self.assertEqual(zone_cfg.get("topologyKey"), "topology.kubernetes.io/zone")
+                self.assertEqual(
+                    zone_cfg.get("whenUnsatisfiable"),
+                    "DoNotSchedule",
+                    f"{profile_name} deve exigir topologySpread.zone.whenUnsatisfiable=DoNotSchedule",
+                )
+                jsonschema.validate(instance=profile_values, schema=schema)
+
+                # Fail-closed: enfraquecer para ScheduleAnyway ou desabilitar zona em AWS/Azure deve falhar
+                weakened_when = {
+                    **profile_values,
+                    "topologySpread": {"zone": {**zone_cfg, "whenUnsatisfiable": "ScheduleAnyway"}},
+                }
+                with self.assertRaises(jsonschema.ValidationError):
+                    jsonschema.validate(instance=weakened_when, schema=schema)
+
+                weakened_disabled = {
+                    **profile_values,
+                    "topologySpread": {"zone": {**zone_cfg, "enabled": False}},
+                }
+                with self.assertRaises(jsonschema.ValidationError):
+                    jsonschema.validate(instance=weakened_disabled, schema=schema)
+
+        # Default/local com ScheduleAnyway permanece aceito pelo schema (não bloqueia clusters single-AZ)
+        local_with_admission = {
+            **values,
+            "admissionPolicy": yaml.safe_load(ARKHE_SERVICE_VALUES_AWS.read_text(encoding="utf-8"))[
+                "admissionPolicy"
+            ],
+        }
+        jsonschema.validate(instance=local_with_admission, schema=schema)
+
+        # Validação real de renderização via helm template quando disponível
+        helm = shutil.which("helm")
+        if helm:
+            chart_dir = ROOT / "ops/multicloud/charts/arkhe-service"
+            base_sets = [
+                "--set",
+                "image.repository=example/arkhe",
+                "--set",
+                f"image.digest=sha256:{'a' * 64}",
+                "--set",
+                "configSecret=arkhe-runtime",
+            ]
+            for profile_path in (ARKHE_SERVICE_VALUES_AWS, ARKHE_SERVICE_VALUES_AZURE):
+                res = subprocess.run(
+                    [
+                        helm,
+                        "template",
+                        "arkhe-ask",
+                        str(chart_dir),
+                        "-f",
+                        str(profile_path),
+                        *base_sets,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                rendered_docs = [d for d in yaml.safe_load_all(res.stdout) if isinstance(d, dict)]
+                deploy = next(d for d in rendered_docs if d.get("kind") == "Deployment")
+                constraints = deploy["spec"]["template"]["spec"]["topologySpreadConstraints"]
+                zone_entries = [
+                    c for c in constraints if c.get("topologyKey") == "topology.kubernetes.io/zone"
+                ]
+                self.assertEqual(len(zone_entries), 1)
+                self.assertEqual(zone_entries[0]["whenUnsatisfiable"], "DoNotSchedule")
+                self.assertEqual(zone_entries[0]["maxSkew"], 1)
+
+                # Fail-closed via helm template ao tentar enfraquecer para ScheduleAnyway em prod
+                fail_res = subprocess.run(
+                    [
+                        helm,
+                        "template",
+                        "arkhe-ask",
+                        str(chart_dir),
+                        "-f",
+                        str(profile_path),
+                        *base_sets,
+                        "--set",
+                        "topologySpread.zone.whenUnsatisfiable=ScheduleAnyway",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(
+                    fail_res.returncode,
+                    0,
+                    f"helm template aceitou indevidamente ScheduleAnyway em {profile_path.name}",
+                )
+
+            # Default/dev (cloud=local) mantém ScheduleAnyway
+            dev_res = subprocess.run(
+                [
+                    helm,
+                    "template",
+                    "arkhe-ask",
+                    str(chart_dir),
+                    "-f",
+                    str(ARKHE_SERVICE_VALUES_AWS),
+                    *base_sets,
+                    "--set",
+                    "cloud=local",
+                    "--set",
+                    "topologySpread.zone.whenUnsatisfiable=ScheduleAnyway",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(dev_res.returncode, 0, dev_res.stderr)
+            dev_docs = [d for d in yaml.safe_load_all(dev_res.stdout) if isinstance(d, dict)]
+            dev_deploy = next(d for d in dev_docs if d.get("kind") == "Deployment")
+            dev_constraints = dev_deploy["spec"]["template"]["spec"]["topologySpreadConstraints"]
+            dev_zone_entries = [
+                c for c in dev_constraints if c.get("topologyKey") == "topology.kubernetes.io/zone"
+            ]
+            self.assertEqual(len(dev_zone_entries), 1)
+            self.assertEqual(dev_zone_entries[0]["whenUnsatisfiable"], "ScheduleAnyway")
 
     def test_global_lb_cdn_cache_rules_and_purge_contract(self):
         self.assertTrue(GLOBAL_LB_TF.is_file(), f"Módulo ausente: {GLOBAL_LB_TF}")
