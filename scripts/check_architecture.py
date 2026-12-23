@@ -10,6 +10,8 @@ import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+CANONICAL_REPO_NAME = "rafael-arkhe/arkhe-chain"
+REGISTRY_REL_PATH = "architecture-registry.toml"
 PREFLIGHT_VERSION_RE = re.compile(r"Arkhe Preflight v(\d+)")
 VERSIONED_PREFLIGHT_SCRIPT_RE = re.compile(r"^arkhe_preflight_v\d+\.py$")
 ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -1511,6 +1513,167 @@ def check_slo_budgets_parity(
     return errors
 
 
+def _path_within_any(rel_path, prefixes):
+    """Return True if normalized POSIX path equals or sits underneath any prefix."""
+    norm = Path(rel_path).as_posix().rstrip("/")
+    return any(norm == prefix or norm.startswith(prefix + "/") for prefix in prefixes)
+
+
+def _load_registry_workspace_spec(root=ROOT, repo_name=CANONICAL_REPO_NAME):
+    """Load canonical workspace root and exception prefixes from architecture-registry.toml."""
+    root_resolved = Path(root).resolve()
+    registry_path = root_resolved / REGISTRY_REL_PATH
+    if not registry_path.is_file():
+        raise ValueError(f"missing canonical registry: {REGISTRY_REL_PATH}")
+    try:
+        registry = tomllib.loads(registry_path.read_text(encoding="utf-8"))
+    except tomllib.TOMLDecodeError as exc:
+        raise ValueError(f"invalid {REGISTRY_REL_PATH}: {exc}") from exc
+
+    workspaces = registry.get("workspaces")
+    if not isinstance(workspaces, dict) or repo_name not in workspaces:
+        raise ValueError(f'{REGISTRY_REL_PATH} missing [workspaces."{repo_name}"]')
+    ws_entry = workspaces[repo_name]
+    if not isinstance(ws_entry, dict):
+        raise ValueError(f'{REGISTRY_REL_PATH} [workspaces."{repo_name}"] must be a table')
+
+    raw_ws_root = ws_entry.get("root")
+    if not isinstance(raw_ws_root, str) or not raw_ws_root.strip():
+        raise ValueError(f'{REGISTRY_REL_PATH} [workspaces."{repo_name}"] missing non-empty root')
+    rel_ws_root = Path(raw_ws_root.strip())
+    if rel_ws_root.is_absolute() or ".." in rel_ws_root.parts:
+        raise ValueError(
+            f'{REGISTRY_REL_PATH} [workspaces."{repo_name}"].root invalid: {raw_ws_root!r}'
+        )
+    ws_dir = (root_resolved / rel_ws_root).resolve()
+    if not ws_dir.is_relative_to(root_resolved):
+        raise ValueError(f"{REGISTRY_REL_PATH} workspace root escapes repository: {raw_ws_root!r}")
+
+    manifest_path = ws_dir / "Cargo.toml"
+    if not manifest_path.is_file():
+        raise ValueError(
+            f"{REGISTRY_REL_PATH} workspace manifest missing: {manifest_path.relative_to(root_resolved).as_posix()}"
+        )
+
+    exceptions = set()
+    for item in ws_entry.get("exceptions", []):
+        if isinstance(item, dict) and isinstance(item.get("path"), str) and item["path"].strip():
+            exceptions.add(Path(item["path"].strip()).as_posix().rstrip("/"))
+
+    return registry, manifest_path, sorted(exceptions)
+
+
+def derive_rust_members(root=ROOT, repo_name=CANONICAL_REPO_NAME):
+    """Derive canonical active Rust workspace members from architecture-registry.toml."""
+    _registry, manifest_path, exceptions = _load_registry_workspace_spec(root, repo_name=repo_name)
+    try:
+        cargo_data = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+    except tomllib.TOMLDecodeError as exc:
+        raise ValueError(f"invalid {manifest_path.name}: {exc}") from exc
+
+    workspace = cargo_data.get("workspace")
+    if not isinstance(workspace, dict) or not isinstance(workspace.get("members"), list):
+        raise ValueError(f"{manifest_path.name} missing [workspace].members list")
+
+    members = []
+    seen = set()
+    for raw_member in workspace["members"]:
+        if not isinstance(raw_member, str) or not raw_member.strip():
+            raise ValueError(
+                f"{manifest_path.name} contains invalid workspace member: {raw_member!r}"
+            )
+        norm = Path(raw_member.strip()).as_posix().rstrip("/")
+        if norm in seen:
+            raise ValueError(f"{manifest_path.name} contains duplicate workspace member: {norm}")
+        seen.add(norm)
+        if not _path_within_any(norm, exceptions):
+            members.append(norm)
+    return members
+
+
+def check_rust_members_against_registry(
+    root=ROOT,
+    architecture=None,
+    workspace=None,
+    repo_name=CANONICAL_REPO_NAME,
+):
+    """Validate that config/architecture.json does not duplicate rust_members and Cargo.toml matches architecture-registry.toml."""
+    errors = []
+    root_resolved = Path(root).resolve()
+
+    if architecture is None:
+        arch_path = root_resolved / "config/architecture.json"
+        if not arch_path.is_file():
+            return ["missing config/architecture.json"]
+        try:
+            architecture = json.loads(arch_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            return [f"invalid config/architecture.json: {exc}"]
+
+    if isinstance(architecture, dict) and "rust_members" in architecture:
+        errors.append(
+            "config/architecture.json must not duplicate 'rust_members'; "
+            "derive active Rust crates from architecture-registry.toml instead"
+        )
+
+    try:
+        registry, manifest_path, exceptions = _load_registry_workspace_spec(
+            root_resolved, repo_name=repo_name
+        )
+    except ValueError as exc:
+        errors.append(str(exc))
+        return errors
+
+    if workspace is None:
+        try:
+            cargo_data = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+        except tomllib.TOMLDecodeError as exc:
+            errors.append(f"invalid {manifest_path.name}: {exc}")
+            return errors
+        workspace = cargo_data.get("workspace")
+
+    if not isinstance(workspace, dict) or not isinstance(workspace.get("members"), list):
+        errors.append("Cargo.toml missing [workspace].members list")
+        return errors
+
+    raw_members = workspace["members"]
+    if len(raw_members) != len(set(raw_members)):
+        errors.append("duplicate entries in Cargo.toml [workspace].members")
+
+    member_set = set()
+    for member in raw_members:
+        if not isinstance(member, str) or not member.strip():
+            errors.append(f"invalid Cargo.toml [workspace].members entry: {member!r}")
+            continue
+        norm = Path(member.strip()).as_posix().rstrip("/")
+        member_set.add(norm)
+        if _path_within_any(norm, exceptions):
+            errors.append(
+                f"Cargo.toml [workspace].members includes path exempted in {REGISTRY_REL_PATH}: {norm}"
+            )
+
+    for section in ("reserved_crates", "transversal_crates", "domain_crates"):
+        entries = registry.get(section, {})
+        if not isinstance(entries, dict):
+            continue
+        for crate_name, entry in entries.items():
+            if not isinstance(entry, dict) or entry.get("owner_repo") != repo_name:
+                continue
+            canonical_path = entry.get("canonical_path")
+            if not isinstance(canonical_path, str) or not canonical_path.strip():
+                continue
+            norm_path = Path(canonical_path.strip()).as_posix().rstrip("/")
+            if _path_within_any(norm_path, exceptions):
+                continue
+            if norm_path not in member_set:
+                errors.append(
+                    f"canonical crate {section}.{crate_name} ({norm_path}) from {REGISTRY_REL_PATH} "
+                    "is missing from Cargo.toml [workspace].members"
+                )
+
+    return errors
+
+
 def main():
     architecture = json.loads((ROOT / "config/architecture.json").read_text())
     workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
@@ -1522,9 +1685,8 @@ def main():
         if not ok:
             errors.append(message)
 
-    check(
-        workspace["members"] == architecture["rust_members"],
-        "Rust workspace differs from architecture registry",
+    errors.extend(
+        check_rust_members_against_registry(ROOT, architecture=architecture, workspace=workspace)
     )
     skeleton = architecture.get("skeleton_members", [])
     check(

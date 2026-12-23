@@ -8,8 +8,6 @@ novos componentes no workspace unificado e no registro arquitetural canônico:
 - Crates Rust:
   - `Cargo.toml`: adiciona o caminho em `[workspace].members` (e opcionalmente em
     `[workspace.dependencies]`).
-  - `config/architecture.json`: adiciona o caminho em `rust_members` mantendo paridade
-    exata de ordem com `[workspace].members`.
   - `architecture-registry.toml`: adiciona entrada em `[domain_crates.<crate>]` ou
     `[reserved_crates.<crate>]`.
 - Pacotes Python:
@@ -17,7 +15,7 @@ novos componentes no workspace unificado e no registro arquitetural canônico:
     `[tool.uv.workspace].members` e `[tool.uv.sources]`.
   - `architecture-registry.toml`: adiciona entrada em `[reserved_python_packages.<pacote>]`.
 
-Usa apenas a biblioteca padrão do Python 3.11+ (`tomllib`, `json`) e valida o TOML/JSON resultante
+Usa apenas a biblioteca padrão do Python 3.11+ (`tomllib`) e valida o TOML resultante
 antes de gravar qualquer alteração (modo fail-closed).
 """
 
@@ -173,62 +171,6 @@ def _write_validated_toml(path: Path, new_content: str, *, dry_run: bool) -> Non
         path.write_text(new_content, encoding="utf-8")
 
 
-def _prepare_architecture_json_rust_member(
-    repo_root: Path,
-    rel_path: str,
-    updated_workspace_members: list[str],
-) -> tuple[Path, str]:
-    """Prepara e valida (fail-closed) a inserção de `rel_path` em `config/architecture.json`."""
-    arch_path = repo_root / "config" / "architecture.json"
-    if not arch_path.is_file():
-        raise RegistrationError(
-            f"FAIL_CLOSED: arquivo config/architecture.json ausente em {arch_path}."
-        )
-    try:
-        arch_data = json.loads(arch_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        raise RegistrationError(
-            f"FAIL_CLOSED: config/architecture.json contém JSON inválido ({arch_path}): {exc}"
-        ) from exc
-
-    if not isinstance(arch_data, dict):
-        raise RegistrationError(
-            f"FAIL_CLOSED: raiz de config/architecture.json deve ser objeto JSON ({arch_path})."
-        )
-    rust_members = arch_data.get("rust_members")
-    if not isinstance(rust_members, list) or not all(
-        isinstance(item, str) for item in rust_members
-    ):
-        raise RegistrationError(
-            "FAIL_CLOSED: campo `rust_members` em config/architecture.json deve ser lista de strings."
-        )
-    if rel_path in rust_members:
-        raise RegistrationError(
-            f"FAIL_CLOSED: caminho '{rel_path}' já está registrado em `rust_members` "
-            "de config/architecture.json."
-        )
-
-    insert_idx = updated_workspace_members.index(rel_path)
-    if insert_idx > 0 and updated_workspace_members[insert_idx - 1] in rust_members:
-        target_idx = rust_members.index(updated_workspace_members[insert_idx - 1]) + 1
-    else:
-        target_idx = min(insert_idx, len(rust_members))
-    rust_members.insert(target_idx, rel_path)
-
-    serialized = json.dumps(arch_data, indent=2, ensure_ascii=False) + "\n"
-    try:
-        parsed_back = json.loads(serialized)
-    except json.JSONDecodeError as exc:
-        raise RegistrationError(
-            f"FAIL_CLOSED: a atualização gerou JSON inválido para {arch_path}: {exc}"
-        ) from exc
-    if not isinstance(parsed_back, dict) or rel_path not in parsed_back.get("rust_members", []):
-        raise RegistrationError(
-            f"FAIL_CLOSED: falha ao validar `rust_members` atualizado em {arch_path}."
-        )
-    return arch_path, serialized
-
-
 def _insert_into_toml_array(
     text: str,
     *,
@@ -375,7 +317,7 @@ def register_rust_crate(
     register_registry: bool = True,
     dry_run: bool = False,
 ) -> RegistrationResult:
-    """Registra um novo crate Rust em `Cargo.toml`, `config/architecture.json` e `architecture-registry.toml`."""
+    """Registra um novo crate Rust em `Cargo.toml` e `architecture-registry.toml`."""
     if not RUST_CRATE_RE.match(crate_name):
         raise RegistrationError(
             f"FAIL_CLOSED: nome de crate Rust inválido: {crate_name!r} "
@@ -435,14 +377,8 @@ def register_rust_crate(
             raise RegistrationError(
                 f"FAIL_CLOSED: falha ao validar [workspace].members atualizado em {root_cargo}."
             )
-        arch_path, updated_arch = _prepare_architecture_json_rust_member(
-            repo_root,
-            rel_path,
-            [str(m) for m in updated_members],
-        )
         pending_writes.append((root_cargo, updated_cargo))
-        pending_writes.append((arch_path, updated_arch))
-        updated_files.extend(["Cargo.toml", "config/architecture.json"])
+        updated_files.append("Cargo.toml")
 
     applied_section: str | None = None
     if register_registry:
@@ -630,8 +566,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Registra automaticamente novos crates Rust ou pacotes Python em "
-            "Cargo.toml / config/architecture.json / pyproject.toml e "
-            "architecture-registry.toml (fail-closed)."
+            "Cargo.toml / pyproject.toml e architecture-registry.toml (fail-closed)."
         )
     )
     sub = parser.add_subparsers(dest="command", required=True)
