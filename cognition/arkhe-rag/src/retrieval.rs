@@ -419,6 +419,59 @@ struct TenantChaffWindow {
     near_dup_hashes: BTreeMap<[u8; 32], usize>,
 }
 
+/// Delta incremental `O(|batch|)` para staging atômico de admissão antes do commit
+/// em [`TenantChaffWindow`], evitando clonar os mapas históricos `O(H)` a cada lote.
+#[derive(Debug, Default)]
+struct BatchAdmissionDelta {
+    admitted_chunks: usize,
+    content_hashes: BTreeMap<[u8; 32], usize>,
+    near_dup_hashes: BTreeMap<[u8; 32], usize>,
+}
+
+impl BatchAdmissionDelta {
+    fn stage_content_hash(
+        &mut self,
+        existing: Option<&TenantChaffWindow>,
+        hash: [u8; 32],
+    ) -> usize {
+        let base = existing
+            .and_then(|w| w.content_hashes.get(&hash))
+            .copied()
+            .unwrap_or(0);
+        let delta = self.content_hashes.entry(hash).or_insert(0);
+        *delta += 1;
+        base.saturating_add(*delta)
+    }
+
+    fn stage_near_dup_hash(
+        &mut self,
+        existing: Option<&TenantChaffWindow>,
+        hash: [u8; 32],
+    ) -> usize {
+        let base = existing
+            .and_then(|w| w.near_dup_hashes.get(&hash))
+            .copied()
+            .unwrap_or(0);
+        let delta = self.near_dup_hashes.entry(hash).or_insert(0);
+        *delta += 1;
+        base.saturating_add(*delta)
+    }
+
+    fn record_admitted(&mut self) {
+        self.admitted_chunks += 1;
+    }
+
+    fn commit_into(self, window: &mut TenantChaffWindow) {
+        window.admitted_count += self.admitted_chunks;
+        for (hash, delta) in self.content_hashes {
+            *window.content_hashes.entry(hash).or_insert(0) += delta;
+        }
+        for (hash, delta) in self.near_dup_hashes {
+            *window.near_dup_hashes.entry(hash).or_insert(0) += delta;
+        }
+    }
+}
+
 /// Guarda determinística de ingestão/recuperação anti-chaff e anti-duplicação por tenant.
 #[derive(Debug)]
 pub struct TenantChaffGuard {
@@ -470,23 +523,23 @@ impl TenantChaffGuard {
         }
 
         let batch: Vec<&'a str> = texts.into_iter().collect();
-        let existing = self.tenants.entry(trimmed_tenant.to_string()).or_default();
+        let existing = self.tenants.get(trimmed_tenant);
+        let existing_admitted = existing.map_or(0, |w| w.admitted_count);
 
-        if existing.admitted_count.saturating_add(batch.len()) > self.policy.max_chunks_per_window {
+        if existing_admitted.saturating_add(batch.len()) > self.policy.max_chunks_per_window {
             return Err(record_chaff_rejection(
                 trimmed_tenant,
                 ChaffRejectionReason::WindowQuotaExceeded,
                 format!(
                     "cota de ingestão da janela ({}) excedida (atual={}, lote={})",
                     self.policy.max_chunks_per_window,
-                    existing.admitted_count,
+                    existing_admitted,
                     batch.len()
                 ),
             ));
         }
 
-        let mut staged_content = existing.content_hashes.clone();
-        let mut staged_near = existing.near_dup_hashes.clone();
+        let mut delta = BatchAdmissionDelta::default();
 
         for text in &batch {
             let trimmed = text.trim();
@@ -521,9 +574,8 @@ impl TenantChaffGuard {
             }
 
             let content_hash = normalized_content_hash(trimmed);
-            let dup_count = staged_content.entry(content_hash).or_insert(0);
-            *dup_count += 1;
-            if *dup_count > self.policy.max_duplicate_chunks {
+            let dup_count = delta.stage_content_hash(existing, content_hash);
+            if dup_count > self.policy.max_duplicate_chunks {
                 return Err(record_chaff_rejection(
                     trimmed_tenant,
                     ChaffRejectionReason::DuplicateFlood,
@@ -535,9 +587,8 @@ impl TenantChaffGuard {
             }
 
             if let Some(near_hash) = near_duplicate_signature(&tokens) {
-                let near_count = staged_near.entry(near_hash).or_insert(0);
-                *near_count += 1;
-                if *near_count > self.policy.max_duplicate_chunks {
+                let near_count = delta.stage_near_dup_hash(existing, near_hash);
+                if near_count > self.policy.max_duplicate_chunks {
                     return Err(record_chaff_rejection(
                         trimmed_tenant,
                         ChaffRejectionReason::NearDuplicateFlood,
@@ -548,16 +599,17 @@ impl TenantChaffGuard {
                     ));
                 }
             }
+
+            delta.record_admitted();
         }
 
-        existing.admitted_count += batch.len();
-        existing.content_hashes = staged_content;
-        existing.near_dup_hashes = staged_near;
+        let window = self.tenants.entry(trimmed_tenant.to_string()).or_default();
+        delta.commit_into(window);
 
         Ok(ChaffGuardReport {
             tenant: trimmed_tenant.to_string(),
             admitted_chunks: batch.len(),
-            unique_content_hashes: existing.content_hashes.len(),
+            unique_content_hashes: window.content_hashes.len(),
         })
     }
 

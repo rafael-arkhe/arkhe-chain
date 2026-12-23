@@ -44,6 +44,7 @@ CNPG_APP_PROJECT = ROOT / "ops/multicloud/gitops/projects/arkhe.yaml.example"
 PITR_WAL_PROFILE = ROOT / "ops/multicloud/postgres/pitr-wal-profile.yaml"
 ARKHE_SERVICE_SCHEMA = ROOT / "ops/multicloud/charts/arkhe-service/values.schema.json"
 ARKHE_SERVICE_VALUES = ROOT / "ops/multicloud/charts/arkhe-service/values.yaml"
+ARKHE_SERVICE_WORKLOAD = ROOT / "ops/multicloud/charts/arkhe-service/templates/workload.yaml"
 JOBPLAN_COMPOSE = ROOT / "ops/jobplan/docker-compose.yml"
 ASK_EVENTS_RS = ROOT / "apps/arkhe-ask/src/events.rs"
 ASK_MAIN_RS = ROOT / "apps/arkhe-ask/src/main.rs"
@@ -673,6 +674,24 @@ class InfraManifestTests(unittest.TestCase):
         self.assertIn("s3Credentials", barman)
         self.assertEqual(barman.get("wal", {}).get("compression"), "gzip")
 
+        # 2b. Distribuição multi-AZ obrigatória no Cluster CNPG (topology.kubernetes.io/zone)
+        cluster_affinity = cluster_spec.get("affinity", {})
+        self.assertIs(
+            cluster_affinity.get("enablePodAntiAffinity"),
+            True,
+            "Cluster/arkhe-postgres deve habilitar spec.affinity.enablePodAntiAffinity: true",
+        )
+        self.assertEqual(
+            cluster_affinity.get("topologyKey"),
+            "topology.kubernetes.io/zone",
+            "Cluster/arkhe-postgres deve distribuir réplicas por topology.kubernetes.io/zone",
+        )
+        self.assertEqual(
+            cluster_affinity.get("podAntiAffinityType"),
+            "preferred",
+            "Cluster/arkhe-postgres deve declarar podAntiAffinityType: preferred",
+        )
+
         # 3. ScheduledBackup vinculado ao Cluster via barmanObjectStore
         sched = by_kind["ScheduledBackup"]
         self.assertEqual(sched.get("apiVersion"), "postgresql.cnpg.io/v1")
@@ -695,6 +714,52 @@ class InfraManifestTests(unittest.TestCase):
         self.assertEqual(pgbouncer.get("poolMode"), "transaction")
         self.assertIn("max_client_conn", pgbouncer.get("parameters", {}))
         self.assertIn("default_pool_size", pgbouncer.get("parameters", {}))
+
+        # 4b. Distribuição multi-AZ obrigatória no Pooler CNPG (topologySpreadConstraints por zona)
+        pooler_spreads = (
+            pooler_spec.get("template", {}).get("spec", {}).get("topologySpreadConstraints", [])
+        )
+        pooler_zone_spreads = [
+            constraint
+            for constraint in pooler_spreads
+            if isinstance(constraint, dict)
+            and constraint.get("topologyKey") == "topology.kubernetes.io/zone"
+        ]
+        self.assertGreaterEqual(
+            len(pooler_zone_spreads),
+            1,
+            "Pooler/arkhe-postgres-pooler-rw deve definir topologySpreadConstraints por topology.kubernetes.io/zone",
+        )
+        pooler_zone = pooler_zone_spreads[0]
+        self.assertEqual(pooler_zone.get("maxSkew"), 1)
+        self.assertEqual(pooler_zone.get("whenUnsatisfiable"), "ScheduleAnyway")
+        self.assertEqual(
+            pooler_zone.get("labelSelector", {}).get("matchLabels"),
+            {"cnpg.io/poolerName": "arkhe-postgres-pooler-rw"},
+        )
+
+        # 4c. Distribuição multi-AZ obrigatória no chart arkhe-service (workload.yaml + values.schema.json)
+        workload_tpl = ARKHE_SERVICE_WORKLOAD.read_text(encoding="utf-8")
+        self.assertIn(
+            "topologyKey: topology.kubernetes.io/zone",
+            workload_tpl,
+            "ops/multicloud/charts/arkhe-service/templates/workload.yaml deve definir spread por topology.kubernetes.io/zone",
+        )
+        self.assertIn(
+            'whenUnsatisfiable: {{ .Values.zoneSpreadWhenUnsatisfiable | default "ScheduleAnyway" }}',
+            workload_tpl,
+            "workload.yaml deve parametrizar whenUnsatisfiable via .Values.zoneSpreadWhenUnsatisfiable com default ScheduleAnyway",
+        )
+        self.assertIn(
+            "topologyKey: kubernetes.io/hostname",
+            workload_tpl,
+            "workload.yaml deve manter spread secundário por kubernetes.io/hostname",
+        )
+        self.assertLess(
+            workload_tpl.index("topologyKey: topology.kubernetes.io/zone"),
+            workload_tpl.index("topologyKey: kubernetes.io/hostname"),
+            "Spread por topology.kubernetes.io/zone deve preceder kubernetes.io/hostname em workload.yaml",
+        )
 
         # 5. Overlay Azure Blob PITR via azureCredentials
         azure_overlay = yaml.safe_load(CNPG_AZURE_OVERLAY.read_text(encoding="utf-8"))
@@ -744,6 +809,21 @@ class InfraManifestTests(unittest.TestCase):
 
         # 7. Schema Helm e values.yaml preservam contrato CNPG fail-closed (pgvector PG16 + archive_timeout 60s)
         schema = json.loads(ARKHE_SERVICE_SCHEMA.read_text(encoding="utf-8"))
+        zone_spread_schema = schema["properties"].get("zoneSpreadWhenUnsatisfiable")
+        self.assertIsInstance(
+            zone_spread_schema,
+            dict,
+            "values.schema.json deve expor propriedade opcional zoneSpreadWhenUnsatisfiable",
+        )
+        self.assertEqual(
+            set(zone_spread_schema.get("enum", [])),
+            {"ScheduleAnyway", "DoNotSchedule"},
+        )
+        self.assertEqual(zone_spread_schema.get("default"), "ScheduleAnyway")
+        jsonschema.validate(instance="ScheduleAnyway", schema=zone_spread_schema)
+        jsonschema.validate(instance="DoNotSchedule", schema=zone_spread_schema)
+        with self.assertRaises(jsonschema.ValidationError):
+            jsonschema.validate(instance="InvalidPolicy", schema=zone_spread_schema)
         cnpg_schema = schema["properties"]["cnpg"]
         then_clause = cnpg_schema["allOf"][0]["then"]
         self.assertEqual(then_clause["properties"]["instances"]["minimum"], 2)

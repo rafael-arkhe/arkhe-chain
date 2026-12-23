@@ -4,6 +4,11 @@
   "type": "object",
   "required": ["admissionPolicy"],
   "properties": {
+    "zoneSpreadWhenUnsatisfiable": {
+      "type": "string",
+      "enum": ["ScheduleAnyway", "DoNotSchedule"],
+      "default": "ScheduleAnyway"
+    },
     "autoscaling": {
       "type": "object",
       "additionalProperties": false,

@@ -38,7 +38,7 @@
   --surface-btn-success: #0d2b28;
   --surface-btn-success-hover: #003824;
   --fg-btn-success: #4edea3;
-  --border-btn-success: #0f766e;
+  --border-btn-success: #2dd4bf;
   --surface-btn-danger: #2c1419;
   --surface-btn-danger-hover: #2c1419;
   --fg-btn-danger: #fda4af;
@@ -46,7 +46,7 @@
   --surface-btn-evidence: #162442;
   --surface-btn-evidence-hover: #232c42;
   --fg-btn-evidence: #67e8f9;
-  --border-btn-evidence: #0e7490;
+  --border-btn-evidence: #22d3ee;
 
   /* Semantic kbd hints */
   --surface-kbd: #09090b;
