@@ -63,6 +63,8 @@
     "i18n:check": "node packages/i18n-kit/bin/arkhe-i18n.mjs check",
     "i18n:migrate": "node packages/i18n-kit/bin/arkhe-i18n.mjs migrate --write",
     "i18n:test": "node --test packages/i18n-kit/tests/*.test.mjs",
+    "test:seo": "node --test tests/seo-metadata.test.mjs",
+    "check:lhci": "lhci autorun --config=.lighthouserc.json",
     "slop:gate": "node packages/tokens/scripts/slop-gate.mjs --all-apps"
   },
   "//": "i18n:* scripts require `npm ci --prefix packages/i18n-kit` (or `pnpm run i18n:install`) first because packages/i18n-kit is excluded from pnpm-workspace.yaml."
