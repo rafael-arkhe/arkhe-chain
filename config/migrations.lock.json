@@ -66,14 +66,35 @@
     },
     "arkhe-ritual": {
       "directory": "integration/arkhe-ritual/migrations",
-      "rls_roles": [],
-      "rls_tables": [],
+      "rls_roles": [
+        "arkhe_ritual_app",
+        "arkhe_ritual_worker",
+        "arkhe_ritual_admin"
+      ],
+      "rls_tables": [
+        "ritual_control",
+        "ritual_policies",
+        "ritual_destination_keys",
+        "ritual_fee_accounts",
+        "ritual_challenges",
+        "ritual_effects",
+        "ritual_authorizations",
+        "ritual_outbox",
+        "ritual_fee_ledger",
+        "ritual_attempts",
+        "ritual_destination_receipts",
+        "ritual_log_leaves",
+        "ritual_stripe_requests",
+        "ritual_tenant_mmr_state",
+        "ritual_log_mmr_nodes"
+      ],
       "rls_exempt_tables": [],
       "append_only_roles": [],
       "migrations": {
         "20261201000001_ritual.sql": "e92b5f967a184422ddb10300afdff621ec0f36254d0a36a2c9351b5dd8eafbca",
         "20261201000002_stripe_test.sql": "b8e6da3b7a9cc61ceecd207590a7217fdef7c1d821b37e57b80ab45febf3252a",
-        "20261219000003_tenant_mmr_state.sql": "09e8a8609e117fbba705b34e47ea0235406617ccd3a208ecf80c005eb37820f1"
+        "20261219000003_tenant_mmr_state.sql": "09e8a8609e117fbba705b34e47ea0235406617ccd3a208ecf80c005eb37820f1",
+        "20261220000004_ritual_rls_and_roles.sql": "17ff0b278323ca8088b04efc27d9fe4123d8e8f02ea6830d48207bff0979b45e"
       }
     },
     "cloud-billing": {
@@ -108,7 +129,8 @@
         "20261216000008_revoke_public_definer_execute.sql": "c172f3660b699dba6cfe16534569177aa4a074162d80bb56f764f638e356f619",
         "20261216000009_revoked_tokens_tenant_pk.sql": "7c393db68b9908985d4ffbb29e4ce675a34021361ebafe2d8c476b901c77a300",
         "20261216000010_batch_billing_helpers.sql": "1712dfb2692568de3769c934017fcce0e18862f03c6b5018488bd566858f9ccc",
-        "20261217000010_revoked_tokens_hydration_and_global.sql": "dfead7cdcb32d2c19eb7ac1ab63cb692c6564fd248b9eca92ca30d5312fc5e8b"
+        "20261217000010_revoked_tokens_hydration_and_global.sql": "dfead7cdcb32d2c19eb7ac1ab63cb692c6564fd248b9eca92ca30d5312fc5e8b",
+        "20261217000011_quota_alert_discovery.sql": "7d6b6d50c06c14b1c3dfe36e26c4b003a987c4b4f65f5d7fb6dc61754b661eea"
       }
     },
     "storage-sql": {

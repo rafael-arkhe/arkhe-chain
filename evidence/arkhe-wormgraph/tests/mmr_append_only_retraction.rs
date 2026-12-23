@@ -41,7 +41,8 @@ fn rejects_retroactive_leaf_mutation_and_chains_retraction_event() {
     assert_eq!(size_before, 3);
     assert!(wg.verify_chain().is_ok());
 
-    // Captura snapshot somente leitura da folha histórica alvo e sua prova de inclusão original.
+    // Captura snapshot somente leitura de todas as folhas históricas antes da retratação (OD-23).
+    let nodes_before = wg.nodes().to_vec();
     let original_node_1 = wg.nodes()[1].clone();
     let proof_h1_before = wg
         .generate_proof(1)
@@ -120,9 +121,11 @@ fn rejects_retroactive_leaf_mutation_and_chains_retraction_event() {
     assert_eq!(retraction.parent_hash, h2);
     assert_eq!(retraction.reason, reason);
     assert_eq!(retraction.timestamp, 4_000);
-    assert_eq!(wg.len(), 4);
+    assert_eq!(wg.len(), size_before + 1);
+    assert_eq!(wg.nodes().len(), size_before + 1);
 
-    // Folha histórica original permanece 100% imutável no grafo.
+    // Prefixo completo de folhas históricas permanece 100% imutável bit-a-bit no grafo (OD-23).
+    assert_eq!(&wg.nodes()[..size_before], nodes_before.as_slice());
     assert_eq!(wg.nodes()[1], original_node_1);
     assert_eq!(wg.nodes()[1].record_hash, h1);
     assert_eq!(wg.nodes()[1].payload, b"evidencia-alvo-1");

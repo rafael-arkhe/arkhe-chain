@@ -6,6 +6,11 @@ import { AccountManagement, type RoleChangePrefill } from '@/components/account-
 import { ApiKeysTab } from '@/components/api-keys-tab';
 import { ApiTokensPanel } from '@/components/api-tokens-panel';
 import { ConfirmDialog } from '@/components/confirm-dialog';
+import {
+  PemKeyFileInput,
+  withValidatedPemKey,
+  type PemKeyFileInputHandle,
+} from '@/components/pem-key-file-input';
 import { Suspense, useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -26,8 +31,6 @@ import {
 import {
   api,
   buildInviteRegistrationLink,
-  readValidatedPemFile,
-  resetFormFileInput,
   resolveCredentialsTab,
   signLocally,
   type CredentialsTab,
@@ -153,6 +156,7 @@ function CredentialsContent() {
   const confirmFallbackRef = useRef<HTMLElement | null>(null);
   const invitationsHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const activationsHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const governanceKeyInputRef = useRef<PemKeyFileInputHandle | null>(null);
   const pending = overview.data?.requests.filter(row => row.status === 'pending') || [];
   const invitations = overview.data?.invitations || [];
   const reviewing = pending.find(row => row.id === selected);
@@ -636,23 +640,20 @@ function CredentialsContent() {
                         className="panel credential-review"
                         onSubmit={event => {
                           event.preventDefault();
-                          const form = event.currentTarget;
-                          const file = new FormData(form).get('governanceKey') as File | null;
                           void operation(async () => {
-                            try {
-                              const pem = await readValidatedPemFile(file);
+                            await withValidatedPemKey(governanceKeyInputRef.current, async pem => {
                               const challenge = await api<{ statement: string }>(
                                 `credentials/requests/${reviewing.id}/challenge`,
                               );
                               const signature = await signLocally(pem, challenge.statement);
-                              await api(`credentials/requests/${reviewing.id}/approve`, { signature });
+                              await api(`credentials/requests/${reviewing.id}/approve`, {
+                                signature,
+                              });
                               setSelected('');
                               setSuccess(
                                 'Credencial ativada com assinatura da governança. A identidade já pode acessar o ambiente.',
                               );
-                            } finally {
-                              resetFormFileInput(form, 'governanceKey');
-                            }
+                            });
                           });
                         }}
                       >
@@ -684,16 +685,13 @@ function CredentialsContent() {
                           Confira a identidade e o fingerprint por um canal independente antes de
                           ativar. A assinatura vincula esta pessoa, este papel e esta chave.
                         </Notice>
-                        <label>
-                          Sua chave de governança Ed25519 (.pem)
-                          <input
-                            type="file"
-                            accept=".pem"
-                            name="governanceKey"
-                            required
-                            disabled={busy}
-                          />
-                        </label>
+                        <PemKeyFileInput
+                          ref={governanceKeyInputRef}
+                          label="Sua chave de governança Ed25519 (.pem)"
+                          name="governanceKey"
+                          required
+                          disabled={busy}
+                        />
                         <label className="checkbox">
                           <input type="checkbox" required disabled={busy} />
                           Conferi a identidade, o papel e a chave pública e autorizo esta ativação.

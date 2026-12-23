@@ -2,14 +2,15 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arkhe_afir::verifier::{
-    AfirReplayGuard, AfirVerifier, ReplayPolicy, VerificationError as AfirVerificationError,
+    AfirReplayGuard, AfirReplaySnapshot, AfirVerifier, ReplayPolicy,
+    VerificationError as AfirVerificationError,
 };
 use arkhe_afir::AfirReceipt;
 use arkhe_core::Digest32;
 use arkhe_crypto::MlDsa65PublicKey;
 use arkhe_spice::{
-    InferenceChain, TeeQuote, TeeQuoteVerifier, TeeVerificationError, TeeVerifierBackend,
-    VerifiedTeeAttestation, ZkmlError, ZkmlProof, ZkmlVerifier,
+    InferenceChain, InferenceChainError, TeeQuote, TeeQuoteVerifier, TeeVerificationError,
+    TeeVerifierBackend, VerifiedTeeAttestation, ZkmlError, ZkmlProof, ZkmlVerifier,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -105,6 +106,17 @@ pub enum RoutingError {
         expected_chain_len: usize,
         actual_chain_len: usize,
     },
+
+    #[error("Estado persistido da InferenceChain corrompido ou adulterado: {0}")]
+    CorruptedPersistedChain(#[from] InferenceChainError),
+}
+
+/// Estado persistível do [`SemanticInferenceRouter`] combinando os passos da `InferenceChain`
+/// e o instantâneo de nonces vistos do [`AfirReplayGuard`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouterPersistedState {
+    pub chain: InferenceChain,
+    pub replay_snapshot: AfirReplaySnapshot,
 }
 
 /// Snapshot leve de estado e verificadores compartilhados capturado na fase 1
@@ -560,6 +572,54 @@ impl SemanticInferenceRouter {
     pub fn chain_snapshot(&self) -> (Digest32, usize) {
         let state = self.read_state();
         (state.chain.compute_root(), state.chain.len())
+    }
+
+    /// Exporta atomicamente a `InferenceChain` e o instantâneo de nonces do `AfirReplayGuard`
+    /// sob a mesma trava compartilhada de leitura para persistência durável.
+    pub fn export_persisted_state(&self) -> RouterPersistedState {
+        let state = self.read_state();
+        RouterPersistedState {
+            chain: state.chain.clone(),
+            replay_snapshot: state
+                .replay_guard
+                .as_ref()
+                .map(AfirReplayGuard::snapshot)
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Restaura `InferenceChain` e `AfirReplaySnapshot` em modo fail-closed durante a
+    /// inicialização do roteador.
+    ///
+    /// Valida `state.chain.verify_steps_integrity()` antes de aplicar qualquer mutação;
+    /// caso a cadeia esteja corrompida, retorna [`RoutingError::CorruptedPersistedChain`].
+    pub fn restore_persisted_state(
+        self,
+        state: RouterPersistedState,
+    ) -> Result<Self, RoutingError> {
+        self.replace_persisted_state(state)?;
+        Ok(self)
+    }
+
+    /// Substitui atomicamente `InferenceChain` e `AfirReplayGuard` por `state` em modo
+    /// fail-closed (validando `verify_steps_integrity()` antes de mutar o estado em memória).
+    pub fn replace_persisted_state(&self, state: RouterPersistedState) -> Result<(), RoutingError> {
+        state.chain.verify_steps_integrity()?;
+
+        let mut locked = self.write_state();
+        locked.chain = state.chain;
+
+        if let Some(existing_guard) = locked.replay_guard.as_ref() {
+            let mut restored_guard = AfirReplayGuard::new(existing_guard.policy().clone());
+            restored_guard.merge_snapshot(&state.replay_snapshot);
+            locked.replay_guard = Some(restored_guard);
+        } else if !state.replay_snapshot.sessions.is_empty() {
+            let mut restored_guard = AfirReplayGuard::new(ReplayPolicy::default());
+            restored_guard.merge_snapshot(&state.replay_snapshot);
+            locked.replay_guard = Some(restored_guard);
+        }
+
+        Ok(())
     }
 }
 
@@ -2704,5 +2764,107 @@ mod tests {
         assert_eq!(zk_env.route, ProvenanceRoute::ZkmlCertified);
         assert_eq!(router.chain_len(), 2);
         assert_eq!(zk_env.inference_root, router.current_inference_root());
+    }
+
+    #[test]
+    fn export_and_restore_persisted_state_preserves_chain_and_blocks_afir_replay() {
+        let signer = AfirSigner::new(MlDsa65KeyPair::generate());
+        let policy = ReplayPolicy::new(16, 16, 60, 10);
+        let router = SemanticInferenceRouter::new()
+            .with_trusted_afir_keys(vec![signer.public_key().clone()])
+            .with_replay_policy_and_clock(policy.clone(), || TEST_TS);
+
+        let in_d = arkhe_core::hash_blake3(b"persist-in-1");
+        let out_d = arkhe_core::hash_blake3(b"persist-out-1");
+        let receipt = make_valid_afir_receipt(&router, &signer, "sess-persist", in_d, out_d);
+        let expected_root = receipt.inference_root;
+
+        router
+            .route_inference(
+                "sess-persist",
+                in_d,
+                out_d,
+                AttestationProof::Afir(receipt.clone()),
+            )
+            .expect("recibo inicial deve rotear");
+
+        let persisted = router.export_persisted_state();
+        assert_eq!(persisted.chain.len(), 1);
+        assert_eq!(
+            persisted
+                .replay_snapshot
+                .sessions
+                .get("sess-persist")
+                .map(Vec::as_slice),
+            Some(&[TEST_NONCE][..])
+        );
+
+        // Restaura em uma nova instância de roteador (simulando reinício do processo).
+        let restored = SemanticInferenceRouter::new()
+            .with_trusted_afir_keys(vec![signer.public_key().clone()])
+            .with_replay_policy_and_clock(policy, || TEST_TS)
+            .restore_persisted_state(persisted)
+            .expect("estado íntegro deve ser restaurado");
+
+        assert_eq!(restored.chain_len(), 1);
+        assert_eq!(restored.current_inference_root(), expected_root);
+
+        // Novo recibo vinculado à nova raiz mas reutilizando o mesmo nonce deve falhar por ReplayedNonce.
+        let next_root = restored.preview_next_root(in_d, out_d);
+        let replayed_nonce_receipt = signer
+            .issue_receipt(
+                "sess-persist",
+                2,
+                TEST_TS,
+                TEST_NONCE,
+                "bafk2-blake3-llama3-weights",
+                in_d,
+                out_d,
+                next_root,
+            )
+            .expect("emitir recibo com nonce reutilizado");
+
+        let err = restored
+            .route_inference(
+                "sess-persist",
+                in_d,
+                out_d,
+                AttestationProof::Afir(replayed_nonce_receipt),
+            )
+            .expect_err("nonce restaurado deve bloquear replay");
+        assert!(matches!(
+            err,
+            RoutingError::AfirVerification(AfirVerificationError::ReplayedNonce { ref session_id })
+                if session_id == "sess-persist"
+        ));
+        assert_eq!(restored.chain_len(), 1);
+    }
+
+    #[test]
+    fn restore_persisted_state_rejects_corrupted_chain_fail_closed() {
+        let mut chain = InferenceChain::new();
+        chain.append_step(
+            arkhe_core::hash_blake3(b"corrupt-in"),
+            arkhe_core::hash_blake3(b"corrupt-out"),
+        );
+
+        // Adultera o step_hash via serialização JSON para simular corrupção em disco.
+        let mut json = serde_json::to_value(&chain).expect("serializar chain");
+        json["steps"][0]["step_hash"] = serde_json::to_value(Digest32::ZERO).unwrap();
+        let corrupted_chain: InferenceChain =
+            serde_json::from_value(json).expect("desserializar chain adulterada");
+
+        let err =
+            match SemanticInferenceRouter::new().restore_persisted_state(RouterPersistedState {
+                chain: corrupted_chain,
+                replay_snapshot: AfirReplaySnapshot::default(),
+            }) {
+                Ok(_) => panic!("cadeia adulterada deve falhar fechado na restauração"),
+                Err(err) => err,
+            };
+        assert!(matches!(
+            err,
+            RoutingError::CorruptedPersistedChain(InferenceChainError::StepHashMismatch { .. })
+        ));
     }
 }

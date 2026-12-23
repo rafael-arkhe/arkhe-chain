@@ -573,27 +573,32 @@ class ServiceTemplatesTests(unittest.TestCase):
                 f"(atual: {prereqs})",
             )
 
-        self.assertIn(
-            "RELEASE_TIER ?= commercial_ga",
+        self.assertRegex(
             makefile_content,
-            "Makefile deve declarar `RELEASE_TIER ?= commercial_ga` ao lado de `DEPLOY_CONFIRM ?= 0`",
+            r"(?m)^RELEASE_TIER\s*\?=\s*commercial_ga\s*$",
+            "Makefile deve declarar `RELEASE_TIER ?= commercial_ga` como padrão fail-closed",
         )
 
         _, deploy_recipe = targets["deploy"]
         self.assertNotIn(
             "RELEASE_LEDGER_VERIFIED",
             deploy_recipe,
-            "`deploy` não deve aceitar bypass auto-declarado `RELEASE_LEDGER_VERIFIED`",
+            "`deploy` não pode aceitar bypass booleano auto-declarado `RELEASE_LEDGER_VERIFIED`",
         )
         self.assertIn(
             "scripts/verify_release_evidence.py",
             deploy_recipe,
-            "`deploy` deve invocar `scripts/verify_release_evidence.py`",
+            "`deploy` deve invocar `scripts/verify_release_evidence.py` para validar o release ledger",
         )
         self.assertIn(
             "--evaluate-release-train",
             deploy_recipe,
-            "`deploy` deve executar `--evaluate-release-train` em modo fail-closed",
+            "`deploy` deve executar `verify_release_evidence.py --evaluate-release-train` em modo fail-closed",
+        )
+        self.assertIn(
+            "--tier",
+            deploy_recipe,
+            "`deploy` deve repassar `--tier` (`commercial_ga` ou `technical_preview`) ao verificador",
         )
         self.assertIn(
             "RELEASE_TIER",
@@ -778,36 +783,75 @@ class ServiceTemplatesTests(unittest.TestCase):
         assert make_bin is not None
 
         env_with_legacy_bypass = {**os.environ, "RELEASE_LEDGER_VERIFIED": "1"}
-        for tier in ("commercial_ga", "technical_preview"):
-            with self.subTest(tier=tier):
+        cases = (
+            (
+                "commercial_ga",
+                [
+                    make_bin,
+                    "-f",
+                    str(MAKEFILE_PATH),
+                    "-o",
+                    "verify",
+                    "deploy",
+                    "DEPLOY_CONFIRM=1",
+                    "RELEASE_TIER=commercial_ga",
+                    "RELEASE_TAG=v0.0.0",
+                ],
+                None,
+            ),
+            (
+                "commercial_ga_with_legacy_env_bypass",
+                [
+                    make_bin,
+                    "-f",
+                    str(MAKEFILE_PATH),
+                    "-o",
+                    "verify",
+                    "deploy",
+                    "DEPLOY_CONFIRM=1",
+                    "RELEASE_LEDGER_VERIFIED=1",
+                    "RELEASE_TIER=commercial_ga",
+                    "RELEASE_TAG=v0.0.0",
+                ],
+                env_with_legacy_bypass,
+            ),
+            (
+                "technical_preview",
+                [
+                    make_bin,
+                    "-f",
+                    str(MAKEFILE_PATH),
+                    "-o",
+                    "verify",
+                    "deploy",
+                    "DEPLOY_CONFIRM=1",
+                    "RELEASE_TIER=technical_preview",
+                    "RELEASE_TAG=v0.0.0",
+                ],
+                env_with_legacy_bypass,
+            ),
+        )
+        for label, cmd, env in cases:
+            with self.subTest(case=label):
                 result = subprocess.run(
-                    [
-                        make_bin,
-                        "-f",
-                        str(MAKEFILE_PATH),
-                        "-o",
-                        "verify",
-                        "deploy",
-                        "DEPLOY_CONFIRM=1",
-                        f"RELEASE_TIER={tier}",
-                        "RELEASE_TAG=v0.0.0",
-                    ],
+                    cmd,
                     cwd=REPO_ROOT,
-                    env=env_with_legacy_bypass,
+                    env=env,
                     check=False,
                     capture_output=True,
                     text=True,
                 )
-                combined_output = f"{result.stdout}\n{result.stderr}"
                 self.assertNotEqual(
                     result.returncode,
                     0,
-                    f"`make deploy` com RELEASE_TIER={tier} deve falhar fechado quando evidence/release-ledger/ não tem bundles assinados",
+                    f"`make deploy` ({label}) deve falhar fechado sem bundles em evidence/release-ledger/",
                 )
+                combined_output = f"{result.stdout}\n{result.stderr}"
                 self.assertIn(
                     "RELEASE_GATE_MISSING_M1",
                     combined_output,
-                    f"`make deploy` com RELEASE_TIER={tier} deve emitir RELEASE_GATE_MISSING_M1 via scripts/verify_release_evidence.py (saída: {combined_output})",
+                    f"`make deploy` ({label}) deve emitir RELEASE_GATE_MISSING_M1 via "
+                    f"scripts/verify_release_evidence.py; saída obtida:\n{combined_output}",
                 )
 
 
