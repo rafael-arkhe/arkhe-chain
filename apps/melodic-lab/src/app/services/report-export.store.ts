@@ -12,6 +12,7 @@ export interface SavedReportEntry {
 
 export interface ReportExportStoreContract {
   readonly busy: Signal<boolean>;
+  readonly downloadingId: Signal<string | null>;
   readonly loadingHistory: Signal<boolean>;
   readonly history: Signal<SavedReportEntry[]>;
   readonly historyError: Signal<boolean>;
@@ -31,6 +32,7 @@ export class ReportExportStore implements ReportExportStoreContract {
   protected readonly pipeline = inject(PipelineService);
 
   readonly busy: WritableSignal<boolean> = signal(false);
+  readonly downloadingId: WritableSignal<string | null> = signal(null);
   readonly loadingHistory: WritableSignal<boolean> = signal(false);
   readonly history: WritableSignal<SavedReportEntry[]> = signal([]);
   readonly historyError: WritableSignal<boolean> = signal(false);
