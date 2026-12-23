@@ -2,24 +2,7 @@
   "schemaVersion": "1.0.0",
   "glossaryVersion": "1.0.0",
   "entries": [
-    "html-lang:apps/melodic-lab/src/app/app.html",
-    "html-lang:apps/preflight/src/app/app.html",
     "html-lang:packaging/skills/claims-ledger-workspace/review-iteration-1.html",
-    "html-lang:packaging/skills/claims-ledger-workspace/review-iteration-2.html",
-    "pt-pt-term:docs/evidence/2026-10-23-e02-devnet-smoke/README.md:artefactos",
-    "pt-pt-term:docs/evidence/2026-10-23-e02-devnet-smoke/README.md:ficheiros",
-    "pt-pt-term:docs/evidence/2026-10-23-e02-hashtree/README.md:ficheiro",
-    "pt-pt-term:docs/evidence/2026-10-23-e02-hashtree/README.md:ficheiros",
-    "pt-pt-term:docs/evidence/2026-10-23-kya-release/README.md:ficheiros",
-    "pt-pt-term:docs/evidence/2026-10-23-kya-release/README.md:registado",
-    "pt-pt-term:docs/evidence/2026-10-23-kya-status-gates/README.md:ficheiros",
-    "pt-pt-term:docs/evidence/2026-10-24-m3-m20/README.md:artefacto",
-    "pt-pt-term:docs/evidence/2026-10-24-m3-m20/README.md:artefactos",
-    "pt-pt-term:docs/evidence/2026-10-24-m3-m20/README.md:controlo",
-    "pt-pt-term:docs/evidence/2026-10-24-m3-m20/README.md:ecrã",
-    "pt-pt-term:docs/evidence/remote-ci/e02-40091638278/README.md:artefacto",
-    "pt-pt-term:docs/evidence/remote-ci/e02-40091638278/README.md:artefactos",
-    "pt-pt-term:docs/evidence/remote-ci/e02-40091638278/README.md:ecrã",
-    "pt-pt-term:docs/evidence/remote-ci/e02-40091638278/README.md:ficheiros"
+    "html-lang:packaging/skills/claims-ledger-workspace/review-iteration-2.html"
   ]
 }

@@ -82,6 +82,24 @@ groups:
           mttd_target: "5m"
           mttr_target: "30m"
 
+      - alert: ArkheSocIndicatorRemovalDetected
+        expr: increase(falco_events_total{rule="Arkhe Audit Log or Evidence Tampering"}[5m]) >= 1
+        for: 0m
+        labels:
+          severity: critical
+          soc: "true"
+          siem: falco
+          category: defense_evasion
+          mitre_atlas_tactic: defense_evasion
+          mitre_atlas_technique: indicator_removal
+          pager: oncall-soc
+        annotations:
+          summary: "Remoção ou adulteração de logs de auditoria/evidências detectada em container Arkhe ({{ $labels.k8s_ns_name }}/{{ $labels.k8s_pod_name }})"
+          description: "Falco detectou remoção, truncamento ou adulteração de logs de auditoria, arquivos WAL, bancos SQLite de testemunha ou evidências V1/H5 (Arkhe Audit Log or Evidence Tampering) nos últimos 5 minutos. Acionar contenção imediata TRACE L4 -> L5 (PB-IR-06), preservar snapshot/memória e verificar integridade V1/H5."
+          runbook_url: "ops/runbooks/ir-playbooks.md#ArkheSocIndicatorRemovalDetected"
+          mttd_target: "5m"
+          mttr_target: "30m"
+
       - alert: ArkheSocFalcoExporterDown
         expr: up{job="falco-exporter"} == 0
         for: 2m
@@ -247,3 +265,41 @@ groups:
           mttr_slo: "2h"
           mttd_target: "15m"
           mttr_target: "2h"
+
+      - alert: ArkheSocAiGatewayScrapeDown
+        expr: up{job="arkhe-serving-gateway"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          soc: "true"
+          siem: arkhe-serving-gateway
+          category: telemetry-blindspot
+          pager: oncall-soc
+          mitre_atlas: AML.T0029
+        annotations:
+          summary: "Alvo de métricas arkhe-serving-gateway indisponível ({{ $labels.instance }})"
+          description: "O alvo Prometheus arkhe-serving-gateway está fora do ar há mais de 2 minutos, criando ponto cego na detecção de Cost Harvesting e DoS de IA (MITRE ATLAS AML.T0029)."
+          runbook_url: "ops/runbooks/ir-playbooks.md#ArkheSocAiDenialOfServiceSaturation"
+          mttd_slo: "5m"
+          mttr_slo: "30m"
+          mttd_target: "5m"
+          mttr_target: "30m"
+
+      - alert: ArkheSocArkheAskScrapeDown
+        expr: up{job="arkhe-ask"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          soc: "true"
+          siem: arkhe-rag
+          category: telemetry-blindspot
+          pager: oncall-soc
+          mitre_atlas: AML.T0043
+        annotations:
+          summary: "Alvo de métricas arkhe-ask indisponível ({{ $labels.instance }})"
+          description: "O alvo Prometheus arkhe-ask está fora do ar há mais de 2 minutos, criando ponto cego na detecção de RAG Chaff Poisoning (MITRE ATLAS AML.T0043)."
+          runbook_url: "ops/runbooks/ir-playbooks.md#ArkheSocRagChaffPoisoningSpike"
+          mttd_slo: "5m"
+          mttr_slo: "30m"
+          mttd_target: "5m"
+          mttr_target: "30m"

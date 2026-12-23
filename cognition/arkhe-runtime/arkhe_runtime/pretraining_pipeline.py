@@ -35,13 +35,11 @@ from arkhe_runtime.experiment_contract import (
 from arkhe_runtime.finetuning_pipeline import (
     DEFAULT_MIN_OOD_F6_SCORE,
     FineTuningPipelineError,
-    FineTuningPromotionBundle,
     verify_finetuning_promotion_bundle,
+    verify_finetuning_promotion_bundle_signature,
 )
 from arkhe_runtime.independent_assurance import (
-    FineTuningPromotionBundle as AdapterFineTuningPromotionBundle,
-)
-from arkhe_runtime.independent_assurance import (
+    FineTuningPromotionBundle,
     PretrainingPromotionBundle,
     PretrainingPromotionError,
     PretrainingPromotionGate,
@@ -1095,13 +1093,13 @@ class PretrainingModelRegistry:
                     expected_weights_sha256=pin_record.weights_sha256,
                     expected_f1_dataset_blake3=pinned_manifest.dataset_manifest_blake3,
                     expected_dvc_manifest_sha256=expected_dvc_manifest_sha256,
+                    expected_tokenizer_digest=pinned_manifest.tokenizer_digest,
                     min_ood_f6_score=min_ood_f6_score,
                     require_signature=True,
                 )
                 effective_promotion_bundle = promotion_bundle.to_pretraining_promotion_bundle(
                     shard_report_digest=pinned_manifest.shard_report_digest,
                     mup_evidence_digest=pinned_manifest.mup_coordinate_digest,
-                    tokenizer_digest=pinned_manifest.tokenizer_digest,
                 )
             except FineTuningPipelineError as exc:
                 raise ModelRegistryLifecycleError(
@@ -1345,9 +1343,11 @@ class PretrainingModelRegistry:
         *,
         adapter_artifact: FineTuningAdapterArtifact,
         f1_finetune_dataset_manifest: FineTuningDatasetManifestF1,
-        promotion_bundle: AdapterFineTuningPromotionBundle,
+        promotion_bundle: FineTuningPromotionBundle,
         actor_id: str,
         adapter_bytes: bytes | None = None,
+        aibom_document: AibomDocument | None = None,
+        require_aibom: bool = True,
         gate_kwargs: Mapping[str, Any] | None = None,
         now: int | None = None,
     ) -> FineTunedAdapterPromotionRecord:
@@ -1417,7 +1417,7 @@ class PretrainingModelRegistry:
                 reason=exc.reason,
             ) from exc
 
-        if not isinstance(promotion_bundle, AdapterFineTuningPromotionBundle):
+        if not isinstance(promotion_bundle, FineTuningPromotionBundle):
             raise ModelRegistryLifecycleError(
                 "INV-ARKHE-09: promote_finetuned_adapter exige FineTuningPromotionBundle válido.",
                 reason="missing_promotion_bundle",
@@ -1502,6 +1502,51 @@ class PretrainingModelRegistry:
                 invariant=MODEL_ARTIFACT_INVARIANT,
             )
 
+        # Portão A1/GOV3/GOV4 (Ring 0–6 v7): exige AIBOM válido e verificação offline H5 -> V2.
+        verified_aibom_digest: str | None = None
+        if require_aibom and aibom_document is None:
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09: promote_finetuned_adapter exige AibomDocument (A1/GOV3) "
+                "verificado offline em H5 -> V2.",
+                reason="aibom_document_required",
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            )
+        if aibom_document is not None:
+            if not isinstance(aibom_document, AibomDocument):
+                raise ModelRegistryLifecycleError(
+                    "INV-ARKHE-09: aibom_document deve ser instância válida de AibomDocument.",
+                    reason="invalid_aibom_document",
+                    invariant=MODEL_ARTIFACT_INVARIANT,
+                )
+            try:
+                verified_aibom_digest = aibom_document.verify_offline(
+                    expected_model_id=adapter_artifact.adapter_id.strip(),
+                    expected_weights_sha256=adapter_artifact.adapter_sha256,
+                    require_consumed_fs_state=True,
+                )
+            except ModelArtifactManifestError as exc:
+                raise ModelRegistryLifecycleError(
+                    "INV-ARKHE-09: promote_finetuned_adapter bloqueado na validação offline "
+                    f"do AIBOM (H5 -> V2) — {exc}",
+                    reason=exc.reason,
+                    invariant=MODEL_ARTIFACT_INVARIANT,
+                ) from exc
+
+        # Portão Ed25519 (INV-ARKHE-09): exige assinatura criptográfica válida e confiável no bundle.
+        try:
+            verify_finetuning_promotion_bundle_signature(
+                promotion_bundle,
+                key_registry=self._key_registry,
+            )
+        except FineTuningPipelineError as exc:
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09: promote_finetuned_adapter bloqueado na verificação de "
+                f"assinatura Ed25519 do bundle — {exc}",
+                reason=exc.reason,
+                reasons=exc.reasons,
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            ) from exc
+
         effective_now = int(time.time()) if now is None else int(now)
         extra_kwargs = dict(gate_kwargs) if gate_kwargs is not None else {}
         for reserved in (
@@ -1545,6 +1590,7 @@ class PretrainingModelRegistry:
             promoted_at=effective_now,
             promoted_by=actor_id.strip(),
             global_agi_validated=False,
+            aibom_digest=verified_aibom_digest,
         )
         self._adapter_artifacts[clean_adapter_id] = adapter_artifact
         if adapter_bytes is not None:
@@ -1607,6 +1653,7 @@ class FineTunedAdapterPromotionRecord:
     promoted_at: int
     promoted_by: str
     global_agi_validated: bool = False
+    aibom_digest: str | None = None
 
 
 __all__ = [

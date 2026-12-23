@@ -1,10 +1,8 @@
-"""Testes consumidores de persistência, continuidade e tombstone LGPD (M3–M6 / SS-I9..SS-I16 / OD-23).
+"""Testes consumidores de persistência transacional, continuidade entre sessões e tombstones LGPD.
 
-Valida em modo fail-closed:
-- Atomicidade transacional e recuperação determinística após crash parcial (`SS-I9..SS-I12`, `TM-09..TM-13`);
-- Continuidade de estado entre sessões com verificação integral de snapshot (`SS-I13..SS-I15`, `TM-11`, `TM-14`);
-- Tombstone LGPD (`OD-23` / `SS-I16` / `TM-15`) via crypto-shredding por titular + `RetractionEvent`
-  estritamente append-only sem mutação retroativa das folhas MMR (`ADR-022` / `evidence/arkhe-wormgraph`).
+Cobre `M3`–`M6` (`SS-I9..SS-I16`), mitigações `TM-09..TM-15` e `OD-23` em
+`EpisodicMemoryWormGraphAdapter`, preservando rigorosamente a imutabilidade append-only
+das folhas MMR (`evidence/arkhe-wormgraph` / `ADR-022`).
 """
 
 from __future__ import annotations
@@ -17,6 +15,7 @@ from pathlib import Path
 import pytest
 from arkhe_runtime.action_gate_client import ActionGateClient, LocalActionGateSimulator
 from arkhe_runtime.episodic_memory import (
+    RETRACTION_PAYLOAD_DOMAIN,
     ZERO_BYTES32_HEX,
     ContinuityReplayToken,
     EpisodicMemoryAdapter,
@@ -29,9 +28,10 @@ from arkhe_runtime.episodic_memory import (
 )
 
 
-def _anchor_sample_receipts(
+def _seed_anchored_receipts(
     count: int = 3,
 ) -> tuple[LocalActionGateSimulator, EpisodicMemoryAdapter, list[str]]:
+    """Cria uma cadeia local determinística de recibos `ReceiptAnchored` válidos."""
     sim = LocalActionGateSimulator()
     client = ActionGateClient(executor=sim.execute)
     memory = EpisodicMemoryAdapter(
@@ -39,285 +39,385 @@ def _anchor_sample_receipts(
         policy_epoch=7,
         safety_plane_epoch=3,
     )
-    telemetry = {
-        "cpu_usage": 30.0,
-        "network_latency": 20.0,
-        "active_connections": 100.0,
-        "memory_usage": 40.0,
+    nominal_telemetry = {
+        "cpu_usage": 35.0,
+        "network_latency": 25.0,
+        "active_connections": 150.0,
+        "memory_usage": 45.0,
     }
     receipt_hashes: list[str] = []
     for idx in range(1, count + 1):
-        action = f"ACTION_STEP_{idx}"
-        res = client.execute_action(
-            action=action,
-            goal="CONTINUITY_CHECK",
+        receipt = client.execute_action(
+            action=f"ACTION_{idx}",
+            goal="CONTINUITY_TEST",
             anchor="NOMINAL_ACTIVE",
-            telemetry=telemetry,
+            telemetry=nominal_telemetry,
             step_index=idx,
         )
-        assert res.approved
+        assert receipt.approved
         memory.record_local_metadata(
-            res.receipt_hash,
-            action=action,
-            goal="CONTINUITY_CHECK",
+            receipt.receipt_hash,
+            action=f"ACTION_{idx}",
+            goal="CONTINUITY_TEST",
             anchor_state="NOMINAL_ACTIVE",
             outcome="APPROVED",
-            reward=0.8,
+            reward=1.0,
         )
-        receipt_hashes.append(res.receipt_hash)
+        receipt_hashes.append(receipt.receipt_hash)
     return sim, memory, receipt_hashes
 
 
 def test_m3_m6_atomic_snapshot_replay_and_lgpd_tombstone_preserve_mmr_immutability(
     tmp_path: Path,
 ) -> None:
-    """Teste consumidor obrigatório (M3–M6, SS-I9..SS-I16, TM-09..TM-15, OD-23)."""
-    storage_dir = tmp_path / "wormgraph-continuity"
-    sim, memory, receipt_hashes = _anchor_sample_receipts(count=3)
-    wormgraph = EpisodicMemoryWormGraphAdapter(memory, storage_dir=storage_dir)
+    """Teste consumidor obrigatório para `SS-I9..SS-I16`, `TM-09..TM-15` e `OD-23`.
 
-    # (a) Atomicidade transacional e recovery determinístico após crash parcial (SS-I9..SS-I12, TM-09..TM-13)
-    anchor_1 = wormgraph.commit_snapshot_anchor(
-        session_id="sess-001",
-        state_projection={"phase": "M3", "step": 1, "active_goal": "CONTINUITY_CHECK"},
+    Verifica:
+    (a) atomicidade transacional e recovery determinístico após crash parcial (`SS-I9..SS-I12`, `TM-09..TM-12`);
+    (b) continuidade de estado entre sessões com verificação de integridade de snapshot (`SS-I13..SS-I15`);
+    (c) tombstone LGPD (`OD-23` / `SS-I16`) invalida leitura do payload PII após destruição de chave
+        mantendo a prova de consistência append-only intacta.
+    """
+    storage_dir = tmp_path / "wormgraph_state"
+    replay_secret = b"arkhe-softspace2-replay-secret-32b"
+    sim, memory, receipt_hashes = _seed_anchored_receipts(count=3)
+    target_hash = receipt_hashes[1]
+
+    wg_s1 = EpisodicMemoryWormGraphAdapter(
+        memory,
+        verify=True,
+        storage_dir=storage_dir,
+        session_id="session-alpha",
+        replay_secret=replay_secret,
     )
+
+    # ------------------------------------------------------------------
+    # (a) M3–M4: Atomicidade transacional e recovery após crash parcial
+    # ------------------------------------------------------------------
+    anchor_1 = wg_s1.commit_atomic_snapshot(timestamp_unix=1_000)
     assert isinstance(anchor_1, SnapshotAnchor)
     assert anchor_1.anchor_seq == 1
+    assert anchor_1.wal_seq == 1
     assert anchor_1.mmr_leaf_count == 3
     assert anchor_1.mmr_root == compute_mmr_root(receipt_hashes)
-    assert anchor_1.prev_snapshot_id == ZERO_BYTES32_HEX
+    assert anchor_1.policy_epoch == 7
+    assert anchor_1.safety_plane_epoch == 3
 
-    # Simula crash parcial após WAL sem atomic replace de commit.anchor (órfão não pode ser promovido)
-    with pytest.raises(PersistenceContinuityError) as crash_after_wal:
-        wormgraph.commit_snapshot_anchor(
-            session_id="sess-001",
-            state_projection={"phase": "M3", "step": 2, "orphan": True},
-            simulate_crash_stage="after_wal",
-        )
-    assert "CRASH" in crash_after_wal.value.code
+    # Simula três pontos críticos de crash parcial; nenhum pode corromper nem promover órfãos (TM-05, TM-13).
+    for crash_stage in (
+        "torn_wal_frame",
+        "after_wal_before_anchor",
+        "after_temp_before_rename",
+    ):
+        with pytest.raises(PersistenceContinuityError):
+            wg_s1.commit_atomic_snapshot(
+                timestamp_unix=1_100,
+                simulate_crash_stage=crash_stage,
+            )
+        recovered = wg_s1.recover_from_crash()
+        assert recovered == anchor_1
+        assert not (storage_dir / "commit.anchor.tmp").exists()
 
-    # Simula crash com frame WAL rasgado (torn write)
-    with pytest.raises(PersistenceContinuityError) as crash_torn:
-        wormgraph.commit_snapshot_anchor(
-            session_id="sess-001",
-            state_projection={"phase": "M3", "step": 3, "torn": True},
-            simulate_crash_stage="torn_wal",
-        )
-    assert "CRASH" in crash_torn.value.code
+    # Após recovery determinístico, um novo commit avança atomicamente para anchor_seq=2.
+    pii_commitment = wg_s1.store_subject_pii_payload(
+        receipt_hash=target_hash,
+        subject_id="titular-cpf-00011122233",
+        pii_payload={"nome": "Maria Silva", "cpf": "000.111.222-33"},
+        timestamp_unix=1_200,
+    )
+    assert pii_commitment.startswith("0x") and len(pii_commitment) == 66
+    # Antes do tombstone, leitura do payload PII do titular funciona com verificação de AAD.
+    assert wg_s1.read_subject_pii_payload(
+        receipt_hash=target_hash,
+        subject_id="titular-cpf-00011122233",
+    ) == {"nome": "Maria Silva", "cpf": "000.111.222-33"}
 
-    # Nova instância recupera deterministicamente no ponto de linearização (anchor_1) sem promover órfãos
-    recovered_wg = EpisodicMemoryWormGraphAdapter(memory, storage_dir=storage_dir)
-    recovered_anchor = recovered_wg.recover_from_storage()
-    assert recovered_anchor is not None
-    assert recovered_anchor == anchor_1
-    assert recovered_wg.last_committed_seq == 1
-    assert recovered_wg.last_valid_frame_seq >= recovered_wg.last_committed_seq
+    # Verifica que nenhum arquivo persistido contém PII em texto claro.
+    anchor_2 = wg_s1.commit_atomic_snapshot(timestamp_unix=1_250)
+    assert anchor_2.anchor_seq == 2
+    assert anchor_2.prev_anchor_hash == anchor_1.anchor_hash
+    for persisted in storage_dir.rglob("*"):
+        if persisted.is_file():
+            raw = persisted.read_bytes()
+            assert b"Maria Silva" not in raw
+            assert b"000.111.222-33" not in raw
 
-    # (b) Continuidade de estado entre sessões com verificação integral de snapshot (SS-I13..SS-I15)
-    token = recovered_wg.issue_continuity_token(session_id="sess-002")
+    # ------------------------------------------------------------------
+    # (b) M5: Continuidade entre sessões com token autenticado + integridade de snapshot
+    # ------------------------------------------------------------------
+    token = wg_s1.issue_continuity_replay_token(
+        target_session_id="session-beta",
+        now_unix=1_300,
+        ttl_secs=120,
+    )
     assert isinstance(token, ContinuityReplayToken)
-    assert token.last_committed_seq == 1
-    assert token.snapshot_anchor == anchor_1
+    assert token.anchor_seq == anchor_2.anchor_seq
+    assert token.anchor_hash == anchor_2.anchor_hash
 
-    session_2_wg = EpisodicMemoryWormGraphAdapter(memory, storage_dir=storage_dir)
-    resumed_anchor = session_2_wg.resume_session(
-        token,
-        expected_policy_epoch=7,
-        expected_safety_plane_epoch=3,
+    wg_s2 = EpisodicMemoryWormGraphAdapter(
+        memory,
+        verify=True,
+        storage_dir=storage_dir,
+        session_id="session-beta",
+        replay_secret=replay_secret,
     )
-    assert resumed_anchor == anchor_1
 
-    # Token adulterado ou com deriva de epoch falha em modo fail-closed (TM-09 / TM-11 / TM-14)
-    tampered_token = replace(
-        token,
-        snapshot_anchor=replace(token.snapshot_anchor, state_root=keccak256_hex(b"poisoned")),
-    )
+    # Rejeições fail-closed de token inválido: sessão errada, MAC adulterado e TTL expirado.
     with pytest.raises(PersistenceContinuityError):
-        session_2_wg.resume_session(tampered_token)
-
+        wg_s2.resume_session_with_replay_token(token, session_id="session-wrong", now_unix=1_310)
     with pytest.raises(PersistenceContinuityError):
-        session_2_wg.resume_session(token, expected_policy_epoch=8)
+        wg_s2.resume_session_with_replay_token(
+            replace(token, token_mac="0x" + ("ff" * 32)),
+            session_id="session-beta",
+            now_unix=1_310,
+        )
+    with pytest.raises(PersistenceContinuityError):
+        wg_s2.resume_session_with_replay_token(token, session_id="session-beta", now_unix=1_500)
 
-    # (c) Tombstone LGPD (OD-23 / SS-I16) via crypto-shredding + RetractionEvent append-only
-    subject_id = "titular-cpf-00011122233"
-    target_hash = receipt_hashes[1]
-    commitment = session_2_wg.record_subject_pii_payload(
-        target_hash,
-        subject_id=subject_id,
-        pii_payload={"nome": "Maria Silva", "cpf": "000.111.222-33", "canal": "ouvidoria"},
-        consent_scope="atendimento_n1_art7_i",
+    # Retomada válida preserva continuidade determinística do snapshot e dos payloads cifrados.
+    resumed_anchor = wg_s2.resume_session_with_replay_token(
+        token,
+        session_id="session-beta",
+        now_unix=1_310,
     )
-    assert commitment.startswith("0x") and len(commitment) == 66
+    assert resumed_anchor == anchor_2
+    assert wg_s2.session_id == "session-beta"
+    assert wg_s2.read_subject_pii_payload(
+        receipt_hash=target_hash,
+        subject_id="titular-cpf-00011122233",
+    ) == {"nome": "Maria Silva", "cpf": "000.111.222-33"}
 
-    # Antes do tombstone, a leitura autenticada do payload PII funciona e não altera folhas MMR
-    decrypted = session_2_wg.read_subject_pii_payload(target_hash, subject_id=subject_id)
-    assert decrypted["nome"] == "Maria Silva"
-    assert session_2_wg.verify_append_only_consistency(3, anchor_1.mmr_root)
+    # Reuso do mesmo token (replay) deve falhar em modo fail-closed.
+    with pytest.raises(PersistenceContinuityError):
+        wg_s2.resume_session_with_replay_token(token, session_id="session-beta", now_unix=1_315)
 
-    # Nenhum PII em texto claro pode aparecer em disco nos arquivos de persistência
-    for persisted_file in storage_dir.iterdir():
-        if persisted_file.is_file():
-            raw_text = persisted_file.read_text(encoding="utf-8", errors="ignore")
-            assert "Maria Silva" not in raw_text
-            assert "000.111.222-33" not in raw_text
+    # ------------------------------------------------------------------
+    # (c) M6 / OD-23: Tombstone LGPD via crypto-shredding + RetractionEvent append-only
+    # ------------------------------------------------------------------
+    leaves_before = wg_s2.leaf_hashes()
+    mmr_root_before = wg_s2.current_mmr_root()
+    assert leaves_before == tuple(receipt_hashes)
+    assert len(leaves_before) == 3
 
-    # Executa tombstone LGPD: destrói chave do titular e anexa RetractionEvent sem mutar folha 1
-    tombstone = session_2_wg.tombstone_subject_lgpd(
-        subject_id=subject_id,
-        reason="LGPD_ART_18_VI_ELIMINACAO_SOLICITADA_PELO_TITULAR",
-        target_receipt_hashes=(target_hash,),
-        at_seq=4,
+    # Entradas inválidas ou retroativas devem falhar em modo fail-closed sem alterar o MMR.
+    with pytest.raises(PersistenceContinuityError):
+        wg_s2.apply_lgpd_tombstone(
+            target_record_hash=ZERO_BYTES32_HEX,
+            subject_id="titular-cpf-00011122233",
+            reason="lgpd art. 18",
+            timestamp_unix=2_000,
+        )
+    with pytest.raises(PersistenceContinuityError):
+        wg_s2.apply_lgpd_tombstone(
+            target_record_hash=keccak256_hex(b"folha-inexistente"),
+            subject_id="titular-cpf-00011122233",
+            reason="lgpd art. 18",
+            timestamp_unix=2_000,
+        )
+    with pytest.raises(PersistenceContinuityError):
+        wg_s2.apply_lgpd_tombstone(
+            target_record_hash=target_hash,
+            subject_id="titular-cpf-00011122233",
+            reason="   ",
+            timestamp_unix=2_000,
+        )
+    with pytest.raises(PersistenceContinuityError):
+        wg_s2.apply_lgpd_tombstone(
+            target_record_hash=target_hash,
+            subject_id="titular-cpf-00011122233",
+            reason="timestamp retroativo",
+            timestamp_unix=1_199,
+        )
+    assert wg_s2.leaf_hashes() == leaves_before
+    assert wg_s2.current_mmr_root() == mmr_root_before
+
+    # Aplica tombstone LGPD válido (OD-23 / SS-I16):
+    # - destrói a DEK do titular (crypto-shredding);
+    # - anexa RetractionEvent canônico sem mutar folhas históricas.
+    reason = "LGPD Art. 18 VI: eliminacao solicitada pelo titular"
+    tombstone = wg_s2.apply_lgpd_tombstone(
+        target_record_hash=target_hash,
+        subject_id="titular-cpf-00011122233",
+        reason=reason,
+        timestamp_unix=2_000,
     )
     assert isinstance(tombstone, LgpdTombstoneRecord)
-    assert tombstone.target_record_hashes == (target_hash,)
-    assert tombstone.leaf_count_before == 3
-    assert tombstone.leaf_count_after == 4
-    assert tombstone.mmr_root_before == anchor_1.mmr_root
-    assert tombstone.mmr_root_after != anchor_1.mmr_root
-    assert tombstone.parent_hash == receipt_hashes[-1]
-    assert session_2_wg.is_subject_shredded(subject_id)
-    assert session_2_wg.is_retracted(target_hash)
+    assert tombstone.target_record_hash == target_hash
+    assert tombstone.target_leaf_index == 1
+    assert tombstone.retraction_leaf_index == 3
+    assert tombstone.parent_hash == receipt_hashes[2]
+    assert tombstone.key_shredded is True
+    assert len(tombstone.shredded_key_fingerprint) == 64
+    assert tombstone.mmr_root_before == mmr_root_before
+    assert tombstone.mmr_root_after != mmr_root_before
+    assert bytes.fromhex(tombstone.retraction_payload_hex).startswith(RETRACTION_PAYLOAD_DOMAIN)
 
-    # Leitura do payload PII falha em modo fail-closed após destruição da chave
-    with pytest.raises(PersistenceContinuityError):
-        session_2_wg.read_subject_pii_payload(target_hash, subject_id=subject_id)
+    # Folhas históricas permanecem 100% imutáveis e a nova folha é estritamente append-only.
+    leaves_after = wg_s2.leaf_hashes()
+    assert len(leaves_after) == 4
+    assert leaves_after[:3] == leaves_before
+    assert leaves_after[3] == tombstone.tombstone_hash
+    assert compute_mmr_root(leaves_after[:3]) == mmr_root_before
+    assert compute_mmr_root(leaves_after) == tombstone.mmr_root_after
+    assert wg_s2.is_retracted(target_hash) is True
+    assert wg_s2.is_retracted(receipt_hashes[0]) is False
+    assert wg_s2.verify_append_only_consistency(
+        previous_leaf_count=3,
+        previous_mmr_root=mmr_root_before,
+    )
+    # Raiz histórica adulterada falha na verificação de consistência append-only.
+    assert not wg_s2.verify_append_only_consistency(
+        previous_leaf_count=3,
+        previous_mmr_root=keccak256_hex(b"raiz-forjada"),
+    )
 
-    # Nova gravação para titular já destruído também falha em modo fail-closed
-    with pytest.raises(PersistenceContinuityError):
-        session_2_wg.record_subject_pii_payload(
-            receipt_hashes[2],
-            subject_id=subject_id,
-            pii_payload={"nome": "Maria Silva"},
-            consent_scope="atendimento_n1_art7_i",
+    # Leitura do payload PII após destruição da chave falha em modo fail-closed.
+    with pytest.raises(PersistenceContinuityError, match="LGPD_TOMBSTONE_SHREDDED"):
+        wg_s2.read_subject_pii_payload(
+            receipt_hash=target_hash,
+            subject_id="titular-cpf-00011122233",
         )
 
-    # Prova de consistência append-only M -> N (3 -> 4) permanece intacta e folha histórica preservada
-    assert session_2_wg.verify_append_only_consistency(
-        tombstone.leaf_count_before,
-        tombstone.mmr_root_before,
-        leaf_count_after=tombstone.leaf_count_after,
-        mmr_root_after=tombstone.mmr_root_after,
-    )
+    # Persistência do tombstone sobrevive a novo snapshot e nova instância (reopen).
+    anchor_3 = wg_s2.commit_atomic_snapshot(timestamp_unix=2_050)
+    assert anchor_3.anchor_seq == 3
+    assert anchor_3.mmr_leaf_count == 4
+    assert anchor_3.mmr_root == tombstone.mmr_root_after
 
-    # Persiste snapshot pós-tombstone e valida em uma terceira sessão fresca (Session 3)
-    anchor_2 = session_2_wg.commit_snapshot_anchor(
-        session_id="sess-002",
-        state_projection={"phase": "M6", "step": 2, "tombstones": 1},
+    wg_s3 = EpisodicMemoryWormGraphAdapter(
+        memory,
+        verify=True,
+        storage_dir=storage_dir,
+        session_id="session-gamma",
+        replay_secret=replay_secret,
     )
+    recovered_3 = wg_s3.recover_from_crash()
+    assert recovered_3 == anchor_3
+    assert wg_s3.is_retracted(target_hash) is True
+    assert wg_s3.verify_append_only_consistency(
+        previous_leaf_count=3,
+        previous_mmr_root=mmr_root_before,
+    )
+    with pytest.raises(PersistenceContinuityError, match="LGPD_TOMBSTONE_SHREDDED"):
+        wg_s3.read_subject_pii_payload(
+            receipt_hash=target_hash,
+            subject_id="titular-cpf-00011122233",
+        )
+
+
+def test_poisoned_snapshot_rollback_and_symlink_fail_closed(tmp_path: Path) -> None:
+    """Valida mitigações `TM-01`, `TM-02` e `TM-09` (rollback, symlink e checkpoint envenenado)."""
+    storage_dir = tmp_path / "wormgraph_hardened"
+    _, memory, _ = _seed_anchored_receipts(count=2)
+
+    wg = EpisodicMemoryWormGraphAdapter(
+        memory,
+        verify=True,
+        storage_dir=storage_dir,
+        session_id="session-sec",
+        replay_secret=b"secret-sec-32-bytes-key-material",
+    )
+    anchor_1 = wg.commit_atomic_snapshot(timestamp_unix=1_000)
+    anchor_1_bytes = (storage_dir / "commit.anchor").read_bytes()
+    anchor_2 = wg.commit_atomic_snapshot(timestamp_unix=1_100)
     assert anchor_2.anchor_seq == 2
-    assert anchor_2.prev_snapshot_id == anchor_1.snapshot_id
-    assert anchor_2.mmr_leaf_count == 4
-    assert anchor_2.mmr_root == tombstone.mmr_root_after
-    assert anchor_2.retraction_count == 1
 
-    token_3 = session_2_wg.issue_continuity_token(session_id="sess-003")
-    session_3_wg = EpisodicMemoryWormGraphAdapter(memory, storage_dir=storage_dir)
-    assert session_3_wg.resume_session(token_3) == anchor_2
-    assert session_3_wg.is_subject_shredded(subject_id)
-    assert session_3_wg.is_retracted(target_hash)
-    with pytest.raises(PersistenceContinuityError):
-        session_3_wg.read_subject_pii_payload(target_hash, subject_id=subject_id)
-    assert session_3_wg.verify_append_only_consistency(
-        3,
-        anchor_1.mmr_root,
-        leaf_count_after=4,
-        mmr_root_after=anchor_2.mmr_root,
+    # TM-01: Rollback de commit.anchor para versão anterior deve falhar em modo fail-closed.
+    (storage_dir / "commit.anchor").write_bytes(anchor_1_bytes)
+    with pytest.raises(PersistenceContinuityError, match="ROLLBACK"):
+        wg.recover_from_crash()
+
+    # Restaura anchor_2 e envenena state_root (TM-09).
+    poisoned = json.loads(
+        (storage_dir / "anchor_history.log").read_text(encoding="utf-8").splitlines()[-1]
+    )
+    poisoned["state_root"] = keccak256_hex(b"state-root-envenenado")
+    (storage_dir / "commit.anchor").write_text(json.dumps(poisoned), encoding="utf-8")
+    with pytest.raises(PersistenceContinuityError, match="POISONED|HASH_MISMATCH|INTEGRITY"):
+        wg.recover_from_crash()
+
+    # TM-02: Substituição de commit.anchor por symlink externo deve falhar em modo fail-closed.
+    outside_file = tmp_path / "outside.anchor"
+    outside_file.write_bytes(anchor_1_bytes)
+    anchor_path = storage_dir / "commit.anchor"
+    anchor_path.unlink()
+    os.symlink(outside_file, anchor_path)
+    with pytest.raises(PersistenceContinuityError, match="SYMLINK"):
+        wg.recover_from_crash()
+    assert anchor_1.anchor_seq == 1
+
+
+def test_epoch_drift_shredded_reinsert_and_symlink_storage_dir_fail_closed(tmp_path: Path) -> None:
+    """Valida deriva de epoch na retomada (TM-11/TM-14), bloqueio pós-shredding (OD-23) e storage_dir symlink (TM-02)."""
+    storage_dir = tmp_path / "wormgraph_extra_guards"
+    replay_secret = b"arkhe-softspace2-extra-secret-32"
+    sim, memory, receipt_hashes = _seed_anchored_receipts(count=2)
+
+    wg_s1 = EpisodicMemoryWormGraphAdapter(
+        memory,
+        verify=True,
+        storage_dir=storage_dir,
+        session_id="session-epoch-1",
+        replay_secret=replay_secret,
+    )
+    wg_s1.commit_atomic_snapshot(timestamp_unix=1_000)
+    token = wg_s1.issue_continuity_replay_token(
+        target_session_id="session-epoch-2",
+        now_unix=1_050,
+        ttl_secs=120,
     )
 
-    # Raiz histórica adulterada falha na prova de consistência (proteção contra mutação retroativa)
-    with pytest.raises(PersistenceContinuityError):
-        session_3_wg.verify_append_only_consistency(
-            3,
-            keccak256_hex(b"forged-historical-root"),
-            leaf_count_after=4,
-            mmr_root_after=anchor_2.mmr_root,
+    # TM-11/TM-14: deriva de policy_epoch na sessão de destino deve falhar em modo fail-closed.
+    drifted_memory = EpisodicMemoryAdapter(
+        transport=sim.rpc_transport,
+        policy_epoch=8,
+        safety_plane_epoch=3,
+    )
+    wg_drifted = EpisodicMemoryWormGraphAdapter(
+        drifted_memory,
+        verify=True,
+        storage_dir=storage_dir,
+        session_id="session-epoch-2",
+        replay_secret=replay_secret,
+    )
+    with pytest.raises(PersistenceContinuityError, match="EPOCH_DRIFT"):
+        wg_drifted.resume_session_with_replay_token(
+            token,
+            session_id="session-epoch-2",
+            now_unix=1_060,
         )
 
+    # OD-23: nova gravação de PII para titular já submetido a crypto-shredding deve falhar em modo fail-closed.
+    subject_id = "titular-shred-guard-001"
+    wg_s1.store_subject_pii_payload(
+        receipt_hash=receipt_hashes[0],
+        subject_id=subject_id,
+        pii_payload={"nome": "Ana Souza"},
+        timestamp_unix=1_100,
+    )
+    wg_s1.apply_lgpd_tombstone(
+        target_record_hash=receipt_hashes[0],
+        subject_id=subject_id,
+        reason="LGPD Art. 18 VI: eliminacao irreversivel",
+        timestamp_unix=1_200,
+    )
+    with pytest.raises(PersistenceContinuityError, match="LGPD_TOMBSTONE_SHREDDED"):
+        wg_s1.store_subject_pii_payload(
+            receipt_hash=receipt_hashes[1],
+            subject_id=subject_id,
+            pii_payload={"nome": "Ana Souza"},
+            timestamp_unix=1_250,
+        )
 
-def test_poisoned_checkpoint_rollback_and_symlink_fail_closed(tmp_path: Path) -> None:
-    """Verifica mitigações TM-01, TM-02, TM-09 e TM-12 em modo fail-closed."""
-    storage_dir = tmp_path / "secure-store"
-    _, memory, _ = _anchor_sample_receipts(count=2)
-    wg = EpisodicMemoryWormGraphAdapter(memory, storage_dir=storage_dir)
-
-    a1 = wg.commit_snapshot_anchor(session_id="s1", state_projection={"k": 1})
-    assert a1.anchor_seq == 1
-    a2 = wg.commit_snapshot_anchor(session_id="s1", state_projection={"k": 2})
-    assert a2.anchor_seq == 2
-    assert a2.prev_snapshot_id == a1.snapshot_id
-
-    # TM-01 / TM-12: rollback de commit.anchor para anchor_seq anterior deve falhar
-    anchor_path = storage_dir / "commit.anchor"
-    original_a2_bytes = anchor_path.read_text(encoding="utf-8")
-    history_lines = (storage_dir / "anchor_history.jsonl").read_text(encoding="utf-8").splitlines()
-    anchor_path.write_text(history_lines[0], encoding="utf-8")
-
-    wg_rollback = EpisodicMemoryWormGraphAdapter(memory, storage_dir=storage_dir)
-    with pytest.raises(PersistenceContinuityError):
-        wg_rollback.recover_from_storage()
-
-    # TM-09: checkpoint envenenado (state_root adulterado) deve falhar
-    poisoned_payload = json.loads(original_a2_bytes)
-    poisoned_payload["state_root"] = keccak256_hex(b"tampered-state-root")
-    anchor_path.write_text(json.dumps(poisoned_payload), encoding="utf-8")
-    wg_poison = EpisodicMemoryWormGraphAdapter(memory, storage_dir=storage_dir)
-    with pytest.raises(PersistenceContinuityError):
-        wg_poison.recover_from_storage()
-
-    # Restaura commit.anchor válido para verificar TM-02 (symlink)
-    anchor_path.write_text(original_a2_bytes, encoding="utf-8")
-    symlink_dir = tmp_path / "symlink-store"
+    # TM-02: diretório storage_dir apontando para symlink deve falhar em modo fail-closed.
+    symlink_dir = tmp_path / "wormgraph_symlink_dir"
     os.symlink(storage_dir, symlink_dir)
-    wg_symlink = EpisodicMemoryWormGraphAdapter(memory, storage_dir=symlink_dir)
-    with pytest.raises(PersistenceContinuityError):
-        wg_symlink.recover_from_storage()
-
-
-def test_tombstone_rejects_invalid_and_retroactive_requests_without_mutating_mmr(
-    tmp_path: Path,
-) -> None:
-    """Garante paridade fail-closed com `MmrWormGraph::append_retraction`."""
-    storage_dir = tmp_path / "retraction-validation"
-    _, memory, receipt_hashes = _anchor_sample_receipts(count=2)
-    wg = EpisodicMemoryWormGraphAdapter(memory, storage_dir=storage_dir)
-    anchor = wg.commit_snapshot_anchor(session_id="s-val", state_projection={"step": 1})
-
-    # Alvo zerado
-    with pytest.raises(PersistenceContinuityError):
-        wg.tombstone_subject_lgpd(
-            subject_id="titular-1",
-            reason="LGPD_ART_18_VI",
-            target_receipt_hashes=(ZERO_BYTES32_HEX,),
-            at_seq=5,
-        )
-
-    # Alvo inexistente
-    with pytest.raises(PersistenceContinuityError):
-        wg.tombstone_subject_lgpd(
-            subject_id="titular-1",
-            reason="LGPD_ART_18_VI",
-            target_receipt_hashes=(keccak256_hex(b"non-existent-leaf"),),
-            at_seq=5,
-        )
-
-    # Justificativa vazia
-    with pytest.raises(PersistenceContinuityError):
-        wg.tombstone_subject_lgpd(
-            subject_id="titular-1",
-            reason="   ",
-            target_receipt_hashes=(receipt_hashes[0],),
-            at_seq=5,
-        )
-
-    # Sequência retroativa (< sequence do alvo)
-    with pytest.raises(PersistenceContinuityError):
-        wg.tombstone_subject_lgpd(
-            subject_id="titular-1",
-            reason="LGPD_ART_18_VI",
-            target_receipt_hashes=(receipt_hashes[1],),
-            at_seq=1,
-        )
-
-    # Nenhuma folha ou retratação foi mutada/adicionada após falhas
-    assert wg.retractions == ()
-    assert wg.verify_append_only_consistency(2, anchor.mmr_root)
+    wg_symlink = EpisodicMemoryWormGraphAdapter(
+        memory,
+        verify=True,
+        storage_dir=symlink_dir,
+        session_id="session-symlink",
+        replay_secret=replay_secret,
+    )
+    with pytest.raises(PersistenceContinuityError, match="SYMLINK"):
+        wg_symlink.recover_from_crash()

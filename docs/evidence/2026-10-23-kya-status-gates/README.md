@@ -38,5 +38,5 @@ O `max_snapshot_age_seconds` é escolhido pelo consumidor. A idade parte do
 não um `checked_at` de uma fonte cadastral externa. Não se acrescentou um campo
 do emissor que possa relaxar a política do consumidor.
 
-O freeze E02 manteve os 101 ficheiros. Não houve consulta a credenciais reais,
+O freeze E02 manteve os 101 arquivos. Não houve consulta a credenciais reais,
 instalação do KYA Brasil, download/execução de modelos, TEE ou envio ao Rekor.

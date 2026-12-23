@@ -3,7 +3,7 @@
 Resultado: `VERIFIED` no CLI local usando `dataset.json`, `anchor.json` e
 `ref.json`. As duas transações são reais; as folhas permanecem `synthetic-poc`.
 Publisher de chave única para PoC, sem quórum. Não é evidência mainnet nem
-declaração de veracidade dos artefactos.
+declaração de veracidade dos artefatos.
 
 - Publisher: `Bws6Zes8RJGgApCWk8gSYbToF9YGD3h8imwrtNLbhsjj`.
 - Root: `54cb6260ac34ce27eacf23d44e1a2d13842c38cd564d969cb81e17e96f5a7ef9`.
@@ -29,7 +29,7 @@ Os recibos foram recolhidos por `getTransaction` em
 assinado antes da ancoragem. Preservar os bytes; não voltar a formatá-lo.
 As fixtures anteriores da UI continuam sintéticas e não foram substituídas.
 
-Na ronda de conformidade posterior, os mesmos três ficheiros foram novamente
+Na ronda de conformidade posterior, os mesmos três arquivos foram novamente
 verificados em Node e no motor browser com resultado `VERIFIED`. O verificador
 passou a incluir `observation_warning`: não autentica os recibos RPC e depende
 do canal de observação para a fidelidade on-chain. `verification.json` preserva

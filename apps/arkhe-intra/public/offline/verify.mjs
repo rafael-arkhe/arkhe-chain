@@ -474,6 +474,85 @@ async function verifyAuditBundleV1(bundle, trust, wasm) {
   };
 }
 
+export const OFFLINE_EVIDENCE_MAX_BYTES = 16 * 1024 * 1024;
+export const OFFLINE_TRUST_MAX_BYTES = 65536;
+
+function formatByteLimit(maxBytes) {
+  if (maxBytes >= 1024 * 1024) return `${Math.round(maxBytes / (1024 * 1024))} MiB`;
+  if (maxBytes >= 1024) return `${Math.round(maxBytes / 1024)} KiB`;
+  return `${maxBytes} bytes`;
+}
+
+export async function parseOfflineJsonFile(file, label = 'Arquivo JSON', maxBytes = OFFLINE_EVIDENCE_MAX_BYTES) {
+  const safeLabel = typeof label === 'string' && label.trim() ? label.trim() : 'Arquivo JSON';
+  if (!file) {
+    throw new Error(`${safeLabel}: nenhum arquivo selecionado.`);
+  }
+  if (typeof file.size === 'number' && file.size <= 0) {
+    throw new Error(`${safeLabel}: arquivo vazio. Selecione um arquivo JSON válido.`);
+  }
+  if (typeof maxBytes === 'number' && maxBytes > 0 && typeof file.size === 'number' && file.size > maxBytes) {
+    throw new Error(`${safeLabel}: arquivo excede o limite de tamanho (${formatByteLimit(maxBytes)}).`);
+  }
+  if (typeof file.text !== 'function') {
+    throw new Error(`${safeLabel}: não foi possível ler o conteúdo do arquivo.`);
+  }
+  const rawText = await file.text();
+  if (typeof rawText !== 'string' || !rawText.trim()) {
+    throw new Error(`${safeLabel}: arquivo vazio. Selecione um arquivo JSON válido.`);
+  }
+  if (typeof maxBytes === 'number' && maxBytes > 0 && encode(rawText).byteLength > maxBytes) {
+    throw new Error(`${safeLabel}: arquivo excede o limite de tamanho (${formatByteLimit(maxBytes)}).`);
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    throw new Error(`${safeLabel}: JSON inválido ou corrompido. Verifique o arquivo selecionado.`);
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`${safeLabel}: o conteúdo JSON deve ser um objeto válido.`);
+  }
+  return parsed;
+}
+
+export function describeOfflineVerdictStatus(result) {
+  const verdict = result?.verdict;
+  if (verdict === 'FAIL') {
+    return {
+      state: 'error',
+      message: 'Falha criptográfica detectada (veredito FAIL). Integridade, continuidade ou assinatura não conferem; não confie neste pacote.',
+      guidance: null,
+    };
+  }
+  if (verdict === 'PASS') {
+    return {
+      state: 'done',
+      message: 'Conferência concluída com veredito PASS. Integridade e assinaturas conferem com a raiz de confiança fornecida.',
+      guidance: null,
+    };
+  }
+  if (verdict === 'INCONCLUSIVE' && result?.signatures === 'INCONCLUSIVE') {
+    return {
+      state: 'done',
+      message: 'Conferência concluída com veredito INCONCLUSIVE. Observe a orientação abaixo.',
+      guidance: 'Veredito INCONCLUSIVE: para obter PASS, o pacote precisa de assinatura Ed25519 válida e do arquivo trust.json obtido por canal independente (com chave ativa e autorizada).',
+    };
+  }
+  if (verdict === 'INCONCLUSIVE') {
+    return {
+      state: 'done',
+      message: 'Conferência concluída com veredito INCONCLUSIVE. Observe o escopo de cada resultado.',
+      guidance: null,
+    };
+  }
+  return {
+    state: 'error',
+    message: 'Veredito desconhecido ou incompleto. Repita a conferência com um pacote válido.',
+    guidance: null,
+  };
+}
+
 export async function verifyBundle(bundle, trust, wasm) {
   if (bundle?.format === 'arkhe-intra/audit-bundle/v1') return verifyAuditBundleV1(bundle, trust, wasm);
   if (!bundle?.document || !Array.isArray(bundle.document.signatures)) throw new Error('Formato de evidência desconhecido.');

@@ -1438,6 +1438,9 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
         == expected_dvc_manifest
     )
     assert stub_mlflow.logged_metrics[-1]["ood_score"] == 0.88
+    assert "latency_p99_ms" not in stub_mlflow.logged_metrics[-1]
+    assert "embedding_drift_psi" not in stub_mlflow.logged_metrics[-1]
+    assert stub_mlflow.logged_metrics[-1]["shard_execution_elapsed_ms"] >= 0.0
     assert stub_mlflow.logged_tags[-1]["arkhe.eval_gate_status"] == "independent_pass"
     assert stub_mlflow.logged_tags[-1]["arkhe.ray_backend"] == "ray"
 

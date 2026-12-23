@@ -14,7 +14,7 @@ import {
   History,
   AlertTriangle,
 } from 'lucide-react';
-import { api, ApiError, signLocally } from '@/lib/client';
+import { api, ApiError, readValidatedPemFile, resetFormFileInput, signLocally } from '@/lib/client';
 import {
   clearLocalDraft,
   clearStaleDocumentDrafts,
@@ -84,6 +84,54 @@ export function DocumentDetail({ id, receipt = false }: { id: string; receipt?: 
     } finally {
       setBusy(false);
     }
+  }
+
+  async function submitSignedTransition(
+    form: HTMLFormElement,
+    options: {
+      action: string;
+      reason?: string;
+      onSuccess: () => void;
+    },
+  ) {
+    const key = new FormData(form).get('privateKey') as File | null;
+    await operation(async () => {
+      try {
+        const pem = await readValidatedPemFile(key);
+        const challengePayload =
+          options.reason !== undefined
+            ? { action: options.action, reason: options.reason }
+            : { action: options.action };
+        const challenge = await api<{
+          statement: string;
+          digest: string;
+          revision: number;
+          reasonDigest?: string;
+        }>(`documents/${id}/challenge`, challengePayload);
+        const signature = await signLocally(pem, challenge.statement);
+        const transitionPayload =
+          options.reason !== undefined
+            ? {
+                action: options.action,
+                reason: options.reason,
+                signature,
+                digest: challenge.digest,
+                revision: challenge.revision,
+              }
+            : {
+                action: options.action,
+                signature,
+                digest: challenge.digest,
+                revision: challenge.revision,
+              };
+        await api(`documents/${id}/transition`, transitionPayload);
+        form.reset();
+        options.onSuccess();
+      } catch (err) {
+        resetFormFileInput(form, 'privateKey');
+        throw err;
+      }
+    });
   }
 
   if (doc.isPending) return <LoadingCards />;
@@ -599,22 +647,10 @@ export function DocumentDetail({ id, receipt = false }: { id: string; receipt?: 
                   aria-labelledby="tab-approve"
                   onSubmit={event => {
                     event.preventDefault();
-                    const form = event.currentTarget;
-                    const key = new FormData(form).get('privateKey') as File;
-                    void operation(async () => {
-                      const challenge = await api<{ statement: string; digest: string; revision: number }>(
-                        `documents/${id}/challenge`,
-                        { action: forwardAction },
-                      );
-                      const signature = await signLocally(await key.text(), challenge.statement);
-                      await api(`documents/${id}/transition`, {
-                        action: forwardAction,
-                        signature,
-                        digest: challenge.digest,
-                        revision: challenge.revision,
-                      });
-                      form.reset();
-                      setSuccess('Assinatura validada. A transição foi registrada na trilha local.');
+                    void submitSignedTransition(event.currentTarget, {
+                      action: forwardAction,
+                      onSuccess: () =>
+                        setSuccess('Assinatura validada. A transição foi registrada na trilha local.'),
                     });
                   }}
                 >
@@ -639,28 +675,14 @@ export function DocumentDetail({ id, receipt = false }: { id: string; receipt?: 
                   aria-labelledby="tab-request-changes"
                   onSubmit={event => {
                     event.preventDefault();
-                    const form = event.currentTarget;
-                    const key = new FormData(form).get('privateKey') as File;
-                    const trimmed = reason.trim();
-                    void operation(async () => {
-                      const challenge = await api<{
-                        statement: string;
-                        digest: string;
-                        revision: number;
-                        reasonDigest: string;
-                      }>(`documents/${id}/challenge`, { action: 'request_changes', reason: trimmed });
-                      const signature = await signLocally(await key.text(), challenge.statement);
-                      await api(`documents/${id}/transition`, {
-                        action: 'request_changes',
-                        reason: trimmed,
-                        signature,
-                        digest: challenge.digest,
-                        revision: challenge.revision,
-                      });
-                      form.reset();
-                      setReason('');
-                      setDecisionTab('approve');
-                      setSuccess('Devolução assinada. O documento retornou para ajustes do autor.');
+                    void submitSignedTransition(event.currentTarget, {
+                      action: 'request_changes',
+                      reason: reason.trim(),
+                      onSuccess: () => {
+                        setReason('');
+                        setDecisionTab('approve');
+                        setSuccess('Devolução assinada. O documento retornou para ajustes do autor.');
+                      },
                     });
                   }}
                 >
@@ -703,22 +725,10 @@ export function DocumentDetail({ id, receipt = false }: { id: string; receipt?: 
               aria-busy={busy}
               onSubmit={event => {
                 event.preventDefault();
-                const form = event.currentTarget;
-                const key = new FormData(form).get('privateKey') as File;
-                void operation(async () => {
-                  const challenge = await api<{ statement: string; digest: string; revision: number }>(
-                    `documents/${id}/challenge`,
-                    { action: forwardAction },
-                  );
-                  const signature = await signLocally(await key.text(), challenge.statement);
-                  await api(`documents/${id}/transition`, {
-                    action: forwardAction,
-                    signature,
-                    digest: challenge.digest,
-                    revision: challenge.revision,
-                  });
-                  form.reset();
-                  setSuccess('Assinatura validada. A transição foi registrada na trilha local.');
+                void submitSignedTransition(event.currentTarget, {
+                  action: forwardAction,
+                  onSuccess: () =>
+                    setSuccess('Assinatura validada. A transição foi registrada na trilha local.'),
                 });
               }}
             >
@@ -766,6 +776,7 @@ export function DocumentDetail({ id, receipt = false }: { id: string; receipt?: 
               description="A tentativa anterior pode ter sido recebida. Importe o recibo completo; uma nova escrita não será repetida automaticamente."
               label="Recibo Rekor JSON"
               submitLabel="Validar recibo"
+              busyLabel="Validando recibo..."
               busy={busy}
               onSubmitReceipt={receiptPayload =>
                 operation(async () => {

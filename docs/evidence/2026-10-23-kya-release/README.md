@@ -7,21 +7,21 @@ atestado de identidade jurídica. Não há release GitHub hospedada.
 ## Correção preservada no histórico
 
 A primeira tag v0.1.0 omitiu `src/bin` devido ao ignore global do publicador.
-Os testes locais tinham esses ficheiros, mas o clone público revelou o defeito.
+Os testes locais tinham esses arquivos, mas o clone público revelou o defeito.
 O log está em `public-rust-v0.1.0-failed.txt` e a publicação inicial em
 `publication-v0.1.0-incomplete.json`. A tag não foi movida/regravada.
 
-A v0.1.1 inclui os dois ficheiros, declaração explícita do binário e verificação
+A v0.1.1 inclui os dois arquivos, declaração explícita do binário e verificação
 de componentes obrigatórios no manifest. O empacotamento conferiu ainda todos
-os ficheiros locais de fontes contra a lista Git, para não repetir a omissão.
+os arquivos locais de fontes contra a lista Git, para não repetir a omissão.
 
 ## Evidência da v0.1.1
 
 - `publication.json`: refs, root/evento Hashtree, hash do manifest, cleanup e escopo.
 - `public-clone-v0.1.1.txt`: clone com cache Hashtree novo, sem chave do publicador,
   156 objetos Git recuperados; aviso de orçamento do índice não impediu a recuperação.
-- `public-manifest-v0.1.1.txt`: 106 ficheiros listados conferidos e zero dependências
-  por caminho externo. O manifest não inclui a si próprio; Git tem 107 ficheiros.
+- `public-manifest-v0.1.1.txt`: 106 arquivos listados conferidos e zero dependências
+  por caminho externo. O manifest não inclui a si próprio; Git tem 107 arquivos.
 - `public-rust-v0.1.1.txt`: **32 testes** passados no clone público.
 - `public-wasm-v0.1.1.txt`: **9 casos** nativo/WASM passados.
 - `public-anchor-v0.1.1.txt`: **13 testes** passados sem sockets.
@@ -53,7 +53,7 @@ node --import ./tests/deny-network.mjs --test anchor/anchor.test.mjs
 Requer o helper git-remote-htree e as versões de runtime do README da release.
 
 Não se publicou o workspace inteiro, chave privada, state file operacional ou
-dados da contraparte indicada. O candidato ao piloto foi registado apenas em
+dados da contraparte indicada. O candidato ao piloto foi registrado apenas em
 `ops/local`, sem contacto ou alegação de aceite. Permanecem pendentes identidade
 real, TEE, modelo real validado, estado live, consumidor com aceite e VERIFIED
 de produção. As observações de disponibilidade são desta ronda, sem SLA futuro.

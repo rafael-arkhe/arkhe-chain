@@ -1202,6 +1202,7 @@ def test_finetuning_sft_qlora_dpo_promotes_only_with_f1_ood_and_base_digest() ->
         build_f1_finetuning_dataset_manifest,
         build_finetuning_promotion_bundle,
         run_finetuning_pipeline,
+        sign_finetuning_promotion_bundle,
     )
     from arkhe_runtime.pretraining_pipeline import (
         REASON_ADAPTER_WEIGHTS_SHA256_MISMATCH,
@@ -1367,19 +1368,31 @@ def test_finetuning_sft_qlora_dpo_promotes_only_with_f1_ood_and_base_digest() ->
         assert run_1.backend != "simulated"
         assert run_1.final_loss < run_1.initial_loss
 
-        valid_bundle = build_finetuning_promotion_bundle(
+        valid_aibom = _make_valid_aibom_document(run_1.artifact.adapter_id, run_1.adapter_sha256)
+        unsigned_valid_bundle = build_finetuning_promotion_bundle(
             run_1,
             f2_independent_eval_digest=F2_INDEPENDENT_EVAL_DIGEST,
             f6_assurance_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
             external_replication_count=1,
             ood_metrics={"ood_score": 0.86, "retention_score": 0.98, "ece": 0.025},
         )
+        valid_bundle = sign_finetuning_promotion_bundle(
+            unsigned_valid_bundle,
+            private_key_hex=priv_hex,
+            signer_id="governance-promoter-ft",
+            signed_at=FIXED_NOW + 5 + idx,
+        )
 
         # (a) Bloqueio fail-closed sem evidência OOD F6 (apenas cross_entropy_loss ou veredito NOT_DEMONSTRATED)
-        bundle_no_ood = replace(
-            valid_bundle,
-            f6_assurance_verdict=AssuranceGateStatus.NOT_DEMONSTRATED,
-            ood_metrics={"cross_entropy_loss": 0.42},
+        bundle_no_ood = sign_finetuning_promotion_bundle(
+            replace(
+                unsigned_valid_bundle,
+                f6_assurance_verdict=AssuranceGateStatus.NOT_DEMONSTRATED,
+                ood_metrics={"cross_entropy_loss": 0.42},
+            ),
+            private_key_hex=priv_hex,
+            signer_id="governance-promoter-ft",
+            signed_at=FIXED_NOW + 10 + idx,
         )
         with pytest.raises(ModelRegistryLifecycleError) as exc_no_ood:
             registry.promote_finetuned_adapter(
@@ -1389,12 +1402,18 @@ def test_finetuning_sft_qlora_dpo_promotes_only_with_f1_ood_and_base_digest() ->
                 promotion_bundle=bundle_no_ood,
                 actor_id="governance-promoter-ft",
                 adapter_bytes=run_1.adapter_bytes,
+                aibom_document=valid_aibom,
                 now=FIXED_NOW + 10 + idx,
             )
         assert "missing_ood_f6_evidence" in exc_no_ood.value.reasons
 
         # (b) Bloqueio fail-closed se contaminação > 0% no bundle ou manifesto
-        bundle_contaminated = replace(valid_bundle, eval_contamination_rate_pct=0.25)
+        bundle_contaminated = sign_finetuning_promotion_bundle(
+            replace(unsigned_valid_bundle, eval_contamination_rate_pct=0.25),
+            private_key_hex=priv_hex,
+            signer_id="governance-promoter-ft",
+            signed_at=FIXED_NOW + 20 + idx,
+        )
         with pytest.raises(ModelRegistryLifecycleError) as exc_bundle_contam:
             registry.promote_finetuned_adapter(
                 base_model_id,
@@ -1403,6 +1422,7 @@ def test_finetuning_sft_qlora_dpo_promotes_only_with_f1_ood_and_base_digest() ->
                 promotion_bundle=bundle_contaminated,
                 actor_id="governance-promoter-ft",
                 adapter_bytes=run_1.adapter_bytes,
+                aibom_document=valid_aibom,
                 now=FIXED_NOW + 20 + idx,
             )
         assert "finetuning_eval_contamination_detected" in exc_bundle_contam.value.reasons
@@ -1417,6 +1437,7 @@ def test_finetuning_sft_qlora_dpo_promotes_only_with_f1_ood_and_base_digest() ->
                 promotion_bundle=replace(valid_bundle, base_model_digest=wrong_base_digest),
                 actor_id="governance-promoter-ft",
                 adapter_bytes=run_1.adapter_bytes,
+                aibom_document=valid_aibom,
                 now=FIXED_NOW + 30 + idx,
             )
         assert exc_base_mismatch.value.reason == REASON_BASE_MODEL_DIGEST_MISMATCH
@@ -1433,6 +1454,7 @@ def test_finetuning_sft_qlora_dpo_promotes_only_with_f1_ood_and_base_digest() ->
                 promotion_bundle=replace(valid_bundle, tokenizer_digest=wrong_tok_digest),
                 actor_id="governance-promoter-ft",
                 adapter_bytes=run_1.adapter_bytes,
+                aibom_document=valid_aibom,
                 now=FIXED_NOW + 40 + idx,
             )
         assert exc_tok_mismatch.value.reason == REASON_TOKENIZER_DIGEST_MANIFEST_MISMATCH
@@ -1447,6 +1469,7 @@ def test_finetuning_sft_qlora_dpo_promotes_only_with_f1_ood_and_base_digest() ->
                 promotion_bundle=replace(valid_bundle, f1_dataset_digest=wrong_f1_digest),
                 actor_id="governance-promoter-ft",
                 adapter_bytes=run_1.adapter_bytes,
+                aibom_document=valid_aibom,
                 now=FIXED_NOW + 50 + idx,
             )
         assert exc_f1_mismatch.value.reason == REASON_F1_DATASET_DIGEST_MISMATCH
@@ -1460,11 +1483,12 @@ def test_finetuning_sft_qlora_dpo_promotes_only_with_f1_ood_and_base_digest() ->
                 promotion_bundle=valid_bundle,
                 actor_id="governance-promoter-ft",
                 adapter_bytes=_flip_first_byte(run_1.adapter_bytes),
+                aibom_document=valid_aibom,
                 now=FIXED_NOW + 60 + idx,
             )
         assert exc_corrupt_adapter.value.reason == REASON_ADAPTER_WEIGHTS_SHA256_MISMATCH
 
-        # (g) Controle positivo: F1 limpo + OOD F6 + base_model_digest + tokenizer_digest + adapter íntegro -> promovido
+        # (g) Controle positivo: F1 limpo + OOD F6 + AIBOM offline + Ed25519 + adapter íntegro -> promovido
         promoted = registry.promote_finetuned_adapter(
             base_model_id,
             adapter_artifact=run_1.artifact,
@@ -1472,6 +1496,7 @@ def test_finetuning_sft_qlora_dpo_promotes_only_with_f1_ood_and_base_digest() ->
             promotion_bundle=valid_bundle,
             actor_id="governance-promoter-ft",
             adapter_bytes=run_1.adapter_bytes,
+            aibom_document=valid_aibom,
             now=FIXED_NOW + 70 + idx,
         )
         assert promoted.adapter_id == run_1.artifact.adapter_id
@@ -1481,6 +1506,7 @@ def test_finetuning_sft_qlora_dpo_promotes_only_with_f1_ood_and_base_digest() ->
         assert promoted.f1_dataset_digest == f1_ft_manifest.canonical_digest()
         assert promoted.adapter_sha256 == run_1.adapter_sha256
         assert promoted.global_agi_validated is False
+        assert promoted.aibom_digest == valid_aibom.compute_aibom_digest()
 
         resolved_adapter = registry.resolve_finetuned_adapter(
             run_1.artifact.adapter_id,
@@ -1488,6 +1514,232 @@ def test_finetuning_sft_qlora_dpo_promotes_only_with_f1_ood_and_base_digest() ->
             adapter_bytes=run_1.adapter_bytes,
         )
         assert resolved_adapter == promoted
+
+
+def test_finetuning_sft_qlora_dpo_pipeline_fail_closed_and_registry_promotion() -> None:
+    """Teste consumidor obrigatório: falha se o portão AIBOM offline ou Ed25519 for removido de promote_finetuned_adapter()."""
+    from arkhe_runtime import experiment_contract, finetuning_pipeline, independent_assurance
+    from arkhe_runtime.experiment_contract import FineTuningMethod
+    from arkhe_runtime.finetuning_pipeline import (
+        FineTuningConfig,
+        FineTuningSample,
+        build_f1_finetuning_dataset_manifest,
+        build_finetuning_promotion_bundle,
+        run_finetuning_pipeline,
+        sign_finetuning_promotion_bundle,
+    )
+
+    # Fonte única de verdade para FineTuningMethod e FineTuningPromotionBundle
+    assert finetuning_pipeline.FineTuningMethod is experiment_contract.FineTuningMethod
+    assert (
+        finetuning_pipeline.FineTuningPromotionBundle
+        is independent_assurance.FineTuningPromotionBundle
+    )
+
+    priv_hex, pub_hex = generate_evaluator_keypair()
+    untrusted_priv_hex, _untrusted_pub_hex = generate_evaluator_keypair()
+    key_registry = EvaluatorKeyRegistry(trusted_pubkeys=[pub_hex])
+    registry = PretrainingModelRegistry(
+        key_registry=key_registry,
+        promotion_gate=PretrainingPromotionGate(min_external_replications=1),
+    )
+
+    ladder = run_pretraining_ladder_10m_to_1b(
+        model_id_prefix="arkhe-w3-ft-aibom-base",
+        model_version="1.0.0",
+        dataset_manifest_blake3=DATASET_MANIFEST_BLAKE3,
+        shard_report_digest=SHARD_REPORT_DIGEST,
+        tokenizer_digest=TOKENIZER_DIGEST,
+        signing_private_key_hex=priv_hex,
+        signer_id="arkhe-pretrain-builder-aibom",
+        seed=20260419,
+        signed_at=FIXED_NOW,
+    )
+    base_1b = ladder.target_1b_artifact
+    base_model_id = base_1b.manifest.model_id
+    registry.pin(
+        base_1b.manifest,
+        actor_id="governance-pinner-aibom",
+        weights_bytes=base_1b.weights_bytes,
+        now=FIXED_NOW + 1,
+    )
+
+    eval_suites = {
+        "f2-agi-eval-battery-v1": ("questao reservada f2 alpha beta gamma",),
+        "f6-independent-assurance-v1": ("replicacao externa cega f6 delta epsilon",),
+    }
+    samples = (
+        FineTuningSample(
+            prompt="Descreva a verificacao offline H5 para V2 do AIBOM.",
+            response="O AIBOM exige pin imutavel de 40 caracteres e estado FS consumed.",
+        ),
+        FineTuningSample(
+            prompt="Como validar assinatura Ed25519 do bundle de promocao?",
+            response="Verifique o digest canonico e a chave publica no EvaluatorKeyRegistry.",
+        ),
+    )
+    f1_ft_manifest = build_f1_finetuning_dataset_manifest(
+        dataset_id="arkhe-ft-qlora-aibom-v1",
+        method=FineTuningMethod.QLORA,
+        samples=samples,
+        tokenizer_digest=TOKENIZER_DIGEST,
+        eval_texts_by_suite=eval_suites,
+    )
+    run_result = run_finetuning_pipeline(
+        adapter_id="arkhe-adapter-qlora-aibom-v1",
+        base_model_id=base_model_id,
+        base_model_digest=base_1b.weights_sha256,
+        tokenizer_digest=TOKENIZER_DIGEST,
+        f1_dataset_manifest=f1_ft_manifest,
+        samples=samples,
+        config=FineTuningConfig(
+            method=FineTuningMethod.QLORA,
+            lora_rank=4,
+            lora_alpha=8.0,
+            quantization_bits=4,
+            steps=8,
+            seed=20260419,
+        ),
+        eval_texts_by_suite=eval_suites,
+    )
+
+    unsigned_bundle = build_finetuning_promotion_bundle(
+        run_result,
+        f2_independent_eval_digest=F2_INDEPENDENT_EVAL_DIGEST,
+        f6_assurance_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        external_replication_count=1,
+        ood_metrics={"ood_score": 0.89, "retention_score": 0.98, "ece": 0.02},
+        mlflow_run_id="mlflow-run-qlora-aibom-001",
+    )
+    signed_bundle = sign_finetuning_promotion_bundle(
+        unsigned_bundle,
+        private_key_hex=priv_hex,
+        signer_id="governance-promoter-aibom",
+        signed_at=FIXED_NOW + 5,
+    )
+    valid_aibom = _make_valid_aibom_document(
+        run_result.artifact.adapter_id,
+        run_result.adapter_sha256,
+    )
+
+    # 1. Sem AibomDocument -> bloqueado fail-closed com aibom_document_required
+    with pytest.raises(ModelRegistryLifecycleError) as exc_no_aibom:
+        registry.promote_finetuned_adapter(
+            base_model_id,
+            adapter_artifact=run_result.artifact,
+            f1_finetune_dataset_manifest=f1_ft_manifest,
+            promotion_bundle=signed_bundle,
+            actor_id="governance-promoter-aibom",
+            adapter_bytes=run_result.adapter_bytes,
+            aibom_document=None,
+            now=FIXED_NOW + 10,
+        )
+    assert exc_no_aibom.value.reason == "aibom_document_required"
+
+    # 2. AibomDocument sem estado FS consumed (GOV4) -> bloqueado fail-closed
+    unconsumed_aibom = _make_valid_aibom_document(
+        run_result.artifact.adapter_id,
+        run_result.adapter_sha256,
+        ring0_fs_state="in-flight",
+    )
+    with pytest.raises(ModelRegistryLifecycleError) as exc_fs:
+        registry.promote_finetuned_adapter(
+            base_model_id,
+            adapter_artifact=run_result.artifact,
+            f1_finetune_dataset_manifest=f1_ft_manifest,
+            promotion_bundle=signed_bundle,
+            actor_id="governance-promoter-aibom",
+            adapter_bytes=run_result.adapter_bytes,
+            aibom_document=unconsumed_aibom,
+            now=FIXED_NOW + 11,
+        )
+    assert exc_fs.value.reason == "ring0_fs_not_consumed"
+
+    # 3. Bundle sem assinatura Ed25519 -> bloqueado fail-closed
+    with pytest.raises(ModelRegistryLifecycleError) as exc_unsigned:
+        registry.promote_finetuned_adapter(
+            base_model_id,
+            adapter_artifact=run_result.artifact,
+            f1_finetune_dataset_manifest=f1_ft_manifest,
+            promotion_bundle=unsigned_bundle,
+            actor_id="governance-promoter-aibom",
+            adapter_bytes=run_result.adapter_bytes,
+            aibom_document=valid_aibom,
+            now=FIXED_NOW + 12,
+        )
+    assert exc_unsigned.value.reason == "missing_finetuning_bundle_signature"
+
+    # 4. Assinatura Ed25519 adulterada -> bloqueado fail-closed com signature_invalid
+    assert signed_bundle.signature_hex is not None
+    tampered_sig_bundle = replace(
+        signed_bundle,
+        signature_hex=_flip_hex_char(signed_bundle.signature_hex),
+    )
+    with pytest.raises(ModelRegistryLifecycleError) as exc_bad_sig:
+        registry.promote_finetuned_adapter(
+            base_model_id,
+            adapter_artifact=run_result.artifact,
+            f1_finetune_dataset_manifest=f1_ft_manifest,
+            promotion_bundle=tampered_sig_bundle,
+            actor_id="governance-promoter-aibom",
+            adapter_bytes=run_result.adapter_bytes,
+            aibom_document=valid_aibom,
+            now=FIXED_NOW + 13,
+        )
+    assert exc_bad_sig.value.reason == "signature_invalid"
+
+    # 5. Payload adulterado após assinatura -> bloqueado fail-closed com signature_invalid
+    tampered_payload_bundle = replace(
+        signed_bundle,
+        ood_metrics={"ood_score": 0.99, "retention_score": 0.99, "ece": 0.01},
+    )
+    with pytest.raises(ModelRegistryLifecycleError) as exc_tampered_payload:
+        registry.promote_finetuned_adapter(
+            base_model_id,
+            adapter_artifact=run_result.artifact,
+            f1_finetune_dataset_manifest=f1_ft_manifest,
+            promotion_bundle=tampered_payload_bundle,
+            actor_id="governance-promoter-aibom",
+            adapter_bytes=run_result.adapter_bytes,
+            aibom_document=valid_aibom,
+            now=FIXED_NOW + 14,
+        )
+    assert exc_tampered_payload.value.reason == "signature_invalid"
+
+    # 6. Chave pública não confiável -> bloqueado fail-closed
+    untrusted_bundle = sign_finetuning_promotion_bundle(
+        unsigned_bundle,
+        private_key_hex=untrusted_priv_hex,
+        signer_id="rogue-signer",
+        signed_at=FIXED_NOW + 15,
+    )
+    with pytest.raises(ModelRegistryLifecycleError) as exc_untrusted:
+        registry.promote_finetuned_adapter(
+            base_model_id,
+            adapter_artifact=run_result.artifact,
+            f1_finetune_dataset_manifest=f1_ft_manifest,
+            promotion_bundle=untrusted_bundle,
+            actor_id="governance-promoter-aibom",
+            adapter_bytes=run_result.adapter_bytes,
+            aibom_document=valid_aibom,
+            now=FIXED_NOW + 15,
+        )
+    assert exc_untrusted.value.reason == "untrusted_or_revoked_signer_key"
+
+    # 7. Controle positivo: AIBOM offline válido + assinatura Ed25519 válida -> promovido
+    promoted = registry.promote_finetuned_adapter(
+        base_model_id,
+        adapter_artifact=run_result.artifact,
+        f1_finetune_dataset_manifest=f1_ft_manifest,
+        promotion_bundle=signed_bundle,
+        actor_id="governance-promoter-aibom",
+        adapter_bytes=run_result.adapter_bytes,
+        aibom_document=valid_aibom,
+        now=FIXED_NOW + 20,
+    )
+    assert promoted.adapter_id == run_result.artifact.adapter_id
+    assert promoted.aibom_digest == valid_aibom.compute_aibom_digest()
+    assert promoted.global_agi_validated is False
 
 
 def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
@@ -1619,12 +1871,13 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
         )
 
         for method in (FineTuningMethod.SFT, FineTuningMethod.QLORA, FineTuningMethod.DPO):
+            method_slug = method.value.lower()
             spec = replace(
                 qlora_spec,
-                job_id=f"ft-{method.value}-2026-ok",
+                job_id=f"ft-{method_slug}-2026-ok",
                 method=method,
-                target_model_id=f"arkhe-w3-ft-{method.value}-1b",
-                target_model_version=f"2.1.0-{method.value}",
+                target_model_id=f"arkhe-w3-ft-{method_slug}-1b",
+                target_model_version=f"2.1.0-{method_slug}",
             )
             result = pipeline.run(
                 spec,
@@ -1634,11 +1887,19 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
                 signer_id="arkhe-ft-worker-01",
                 recorded_at=FIXED_NOW + 20,
             )
-            assert result.promotion_bundle.signature is not None
-            assert result.promotion_bundle.f1_dataset_manifest_blake3 == f1_corpus_sha256
+            assert result.promotion_bundle.signature_hex is not None
+            assert result.promotion_bundle.signer_public_key_hex == pub_hex
+            assert result.promotion_bundle.bundle_digest == result.promotion_bundle.compute_digest()
+            assert result.promotion_bundle.f1_dataset_digest == f1_corpus_sha256
+            assert result.promotion_bundle.tokenizer_digest == TOKENIZER_DIGEST
             assert result.promotion_bundle.dvc_manifest_sha256 == dvc_manifest_sha256
             assert result.promotion_bundle.global_agi_validated is False
             assert len(result.shard_losses) == 2
+
+            # Métricas sintéticas hardcoded (48.0 / 0.04) não devem ser reinjetadas sem medição real
+            assert "latency_p99_ms" not in result.eval_run_record.metrics
+            assert "embedding_drift_psi" not in result.eval_run_record.metrics
+            assert result.eval_run_record.metrics["shard_execution_elapsed_ms"] >= 0.0
 
             registry.pin(
                 result.manifest,
@@ -1649,7 +1910,12 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
 
             # 3. Controles negativos fail-closed no PretrainingModelRegistry:
             # 3a. Bundle sem assinatura -> bloqueado
-            unsigned_bundle = replace(result.promotion_bundle, signature=None)
+            unsigned_bundle = replace(
+                result.promotion_bundle,
+                signature_hex=None,
+                signer_public_key_hex=None,
+                bundle_digest=None,
+            )
             with pytest.raises(ModelRegistryLifecycleError) as exc_unsigned:
                 registry.promote(
                     result.manifest.model_id,
@@ -1665,8 +1931,10 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
             mismatched_f1_bundle = sign_finetuning_promotion_bundle(
                 replace(
                     result.promotion_bundle,
-                    f1_dataset_manifest_blake3=_flip_hex_char(f1_corpus_sha256),
-                    signature=None,
+                    f1_dataset_digest=_flip_hex_char(f1_corpus_sha256),
+                    signature_hex=None,
+                    signer_public_key_hex=None,
+                    bundle_digest=None,
                 ),
                 private_key_hex=priv_hex,
                 signer_id="arkhe-ft-worker-01",
@@ -1682,6 +1950,33 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
                     now=FIXED_NOW + 27,
                 )
             assert exc_f1.value.reason == "f1_dataset_manifest_mismatch"
+
+            # 3b-bis. tokenizer_digest adulterado no bundle (reassinado) -> bloqueado com tokenizer_digest_mismatch
+            mismatched_tok_bundle = sign_finetuning_promotion_bundle(
+                replace(
+                    result.promotion_bundle,
+                    tokenizer_digest=_flip_hex_char(TOKENIZER_DIGEST),
+                    signature_hex=None,
+                    signer_public_key_hex=None,
+                    bundle_digest=None,
+                ),
+                private_key_hex=priv_hex,
+                signer_id="arkhe-ft-worker-01",
+                signed_at=FIXED_NOW + 28,
+            )
+            with pytest.raises(ModelRegistryLifecycleError) as exc_tok:
+                registry.promote(
+                    result.manifest.model_id,
+                    promotion_bundle=mismatched_tok_bundle,
+                    actor_id="ft-promoter-01",
+                    weights_bytes=result.weights_bytes,
+                    aibom_document=_make_valid_aibom_document(
+                        result.manifest.model_id, result.weights_sha256
+                    ),
+                    expected_dvc_manifest_sha256=dvc_manifest_sha256,
+                    now=FIXED_NOW + 28,
+                )
+            assert exc_tok.value.reason == "tokenizer_digest_mismatch"
 
             # 3c. Promoção válida com bundle assinado e evidência OOD F6 aprovada -> promovido e resolvido
             promo = registry.promote(
