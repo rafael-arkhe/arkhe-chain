@@ -1984,6 +1984,11 @@ async fn outbox_saga_partial_indexes_cover_claim_and_compensation_queries() {
         "definição inesperada de ask_verified_saga_compensation_idx: {compensation_def}"
     );
 
+    assert!(
+        find_index("ask_verified_claimable_idx").is_none(),
+        "índice parcial legado ask_verified_claimable_idx deve ter sido removido na fase contract da migração 018: {indexes:?}"
+    );
+
     let claimable_custody_def =
         find_index("ask_verified_claimable_custody_idx").unwrap_or_else(|| {
             panic!("índice parcial ask_verified_claimable_custody_idx ausente: {indexes:?}")
