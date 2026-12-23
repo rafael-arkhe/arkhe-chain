@@ -725,3 +725,43 @@ test('test_govtech_evidence_filters_csv_sanitization_and_copy_code_consumer', ()
   );
 });
 
+test('test_govtech_forms_disable_file_inputs_and_cancel_buttons_while_busy', () => {
+  const formsSrc = readFileSync(resolve(root, 'components/govtech-forms.tsx'), 'utf8');
+  const newCaseStart = formsSrc.indexOf('export function GovNewCase');
+  const policyStart = formsSrc.indexOf('export function GovPolicy');
+  const reviewStart = formsSrc.indexOf('export function GovReview');
+
+  assert.ok(
+    newCaseStart !== -1 && policyStart > newCaseStart && reviewStart > policyStart,
+    'GovNewCase, GovPolicy e GovReview devem existir em components/govtech-forms.tsx',
+  );
+
+  const govNewCaseSrc = formsSrc.slice(newCaseStart, policyStart);
+  const govReviewSrc = formsSrc.slice(reviewStart);
+
+  // GovNewCase: botão "Cancelar e voltar", input de arquivo fonte e botão "Cancelar" devem aplicar disabled={busy}
+  assert.match(
+    govNewCaseSrc,
+    /<button[^>]*className="gov-link gov-back"[^>]*disabled=\{busy\}[^>]*onClick=\{cancel\}[^>]*>[\s\S]*?Cancelar e voltar<\/button>/,
+    'GovNewCase deve desabilitar o botão "Cancelar e voltar" com disabled={busy}',
+  );
+  assert.match(
+    govNewCaseSrc,
+    /<input[^>]*type="file"[^>]*aria-label="Documento-fonte"[^>]*disabled=\{busy\}[^>]*onChange=\{onSourceFileChange\}[^>]*\/>/,
+    'GovNewCase deve desabilitar o input de arquivo Documento-fonte com disabled={busy}',
+  );
+  assert.match(
+    govNewCaseSrc,
+    /<button[^>]*type="button"[^>]*className="gov-secondary"[^>]*disabled=\{busy\}[^>]*onClick=\{cancel\}[^>]*>Cancelar<\/button>/,
+    'GovNewCase deve desabilitar o botão "Cancelar" de ações do formulário com disabled={busy}',
+  );
+
+  // GovReview: input de chave privada .pem deve aplicar disabled={busy}
+  assert.match(
+    govReviewSrc,
+    /<input[^>]*type="file"[^>]*accept="\.pem"[^>]*disabled=\{busy\}[^>]*onChange=\{onKeyFileChange\}[^>]*\/>/,
+    'GovReview deve desabilitar o input de chave privada .pem com disabled={busy}',
+  );
+});
+
+

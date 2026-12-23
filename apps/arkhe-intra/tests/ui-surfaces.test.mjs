@@ -1917,4 +1917,34 @@ test('DocumentDetail validates PEM via readValidatedPemFile before challenge and
   );
 });
 
+test('test_desenvolvimento_and_avaliacoes_disable_pem_file_inputs_while_busy', () => {
+  const devSrc = readFileSync(join(root, 'app/desenvolvimento/page.tsx'), 'utf8');
+  const avalSrc = readFileSync(join(root, 'app/avaliacoes/page.tsx'), 'utf8');
+
+  // /desenvolvimento: #development-key e #native-preview-key devem aplicar disabled={busy}
+  assert.match(
+    devSrc,
+    /<input\b[^>]*id="development-key"[^>]*type="file"[^>]*disabled=\{busy\}/,
+    'app/desenvolvimento/page.tsx deve desabilitar #development-key com disabled={busy}',
+  );
+  assert.match(
+    devSrc,
+    /<input\b[^>]*id="native-preview-key"[^>]*type="file"[^>]*disabled=\{busy\}/,
+    'app/desenvolvimento/page.tsx deve desabilitar #native-preview-key com disabled={busy}',
+  );
+
+  // /avaliacoes: #evaluation-key e #roleplay-n1-key devem aplicar disabled={disabled}
+  assert.match(
+    avalSrc,
+    /<input[^>]*id="evaluation-key"[^>]*type="file"[^>]*accept="\.pem"[^>]*disabled=\{disabled\}[^>]*\/>/,
+    'app/avaliacoes/page.tsx deve desabilitar #evaluation-key com disabled={disabled}',
+  );
+  assert.match(
+    avalSrc,
+    /<input[^>]*id="roleplay-n1-key"[^>]*type="file"[^>]*accept="\.pem"[^>]*disabled=\{disabled\}[^>]*\/>/,
+    'app/avaliacoes/page.tsx deve desabilitar #roleplay-n1-key com disabled={disabled}',
+  );
+});
+
+
 
