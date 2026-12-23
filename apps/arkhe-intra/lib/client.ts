@@ -167,6 +167,12 @@ export function buildRecoveryLink(origin: string, token: string): string {
   return `${normalizedOrigin}/recuperar#token=${encodeURIComponent(normalizedToken)}`;
 }
 
+export function buildCertificateExportHref(id: string): string {
+  const normalizedId = id.trim();
+  if (!normalizedId) return '';
+  return `/api/documents/${encodeURIComponent(normalizedId)}/export`;
+}
+
 export function extractInviteTokenFromHash(hash: string | null | undefined): string | null {
   if (!hash) return null;
   const trimmed = hash.startsWith('#') ? hash.slice(1) : hash;
