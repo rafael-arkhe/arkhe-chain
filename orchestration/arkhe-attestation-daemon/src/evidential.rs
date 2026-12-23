@@ -409,7 +409,6 @@ impl AnchorPersistence for FileAnchorStore {
                 ));
             }
         }
-
         Ok(anchor_ref)
     }
 

@@ -388,10 +388,12 @@ export function SolanaSwapVerifier() {
           ref={(el) => {
             tabRefs.current[0] = el;
           }}
+          id="swap-tab-evaluate"
           type="button"
           role="tab"
           tabIndex={tab === 'evaluate' ? 0 : -1}
           aria-selected={tab === 'evaluate'}
+          aria-controls="swap-tabpanel-evaluate"
           className={tab === 'evaluate' ? 'button' : 'button secondary'}
           onClick={() => selectTab('evaluate')}
           onKeyDown={(event) => handleTabKeyDown(event, 0)}
@@ -402,10 +404,12 @@ export function SolanaSwapVerifier() {
           ref={(el) => {
             tabRefs.current[1] = el;
           }}
+          id="swap-tab-reconcile"
           type="button"
           role="tab"
           tabIndex={tab === 'reconcile' ? 0 : -1}
           aria-selected={tab === 'reconcile'}
+          aria-controls="swap-tabpanel-reconcile"
           className={tab === 'reconcile' ? 'button' : 'button secondary'}
           onClick={() => selectTab('reconcile')}
           onKeyDown={(event) => handleTabKeyDown(event, 1)}
@@ -416,10 +420,12 @@ export function SolanaSwapVerifier() {
           ref={(el) => {
             tabRefs.current[2] = el;
           }}
+          id="swap-tab-gateway"
           type="button"
           role="tab"
           tabIndex={tab === 'gateway' ? 0 : -1}
           aria-selected={tab === 'gateway'}
+          aria-controls="swap-tabpanel-gateway"
           className={tab === 'gateway' ? 'button' : 'button secondary'}
           onClick={() => selectTab('gateway')}
           onKeyDown={(event) => handleTabKeyDown(event, 2)}
@@ -433,7 +439,7 @@ export function SolanaSwapVerifier() {
       </p>
 
       {tab === 'evaluate' ? (
-        <>
+        <div role="tabpanel" id="swap-tabpanel-evaluate" aria-labelledby="swap-tab-evaluate" tabIndex={0}>
           <label htmlFor="swap-compile-json">
             (Opcional) Pedido de compilação MessageV0 JSON (payer, recentBlockhash, swapInstructionsPayload, addressLookupTables)
           </label>
@@ -480,11 +486,11 @@ export function SolanaSwapVerifier() {
               Avaliar política no núcleo Rust/WASM
             </button>
           </div>
-        </>
+        </div>
       ) : null}
 
       {tab === 'reconcile' ? (
-        <>
+        <div role="tabpanel" id="swap-tabpanel-reconcile" aria-labelledby="swap-tab-reconcile" tabIndex={0}>
           <label htmlFor="swap-reconcile-json">
             Payload de reconciliação JSON (policy, authorizedSha256, authorizedBlake3, evidence)
           </label>
@@ -501,11 +507,11 @@ export function SolanaSwapVerifier() {
               Reconciliar confirmação on-chain (WASM)
             </button>
           </div>
-        </>
+        </div>
       ) : null}
 
       {tab === 'gateway' ? (
-        <>
+        <div role="tabpanel" id="swap-tabpanel-gateway" aria-labelledby="swap-tab-gateway" tabIndex={0}>
           <div className="page-actions">
             <button type="button" className="button" disabled={busy} onClick={() => void callGateway('health')}>
               Saúde e Contadores
@@ -578,7 +584,7 @@ export function SolanaSwapVerifier() {
               Verificar Bundle no Gateway
             </button>
           </div>
-        </>
+        </div>
       ) : null}
 
       {busy ? <p role="status">Processando…</p> : null}
