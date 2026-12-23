@@ -112,6 +112,10 @@ SELECT tenant_id, threshold_percent, channel, destination, \
        last_triggered_cycle, last_triggered_at, plan_tier, current_units \
 FROM arkhe_batch_eval_quota_alerts($1, $2, $3)";
 
+pub const SQL_LIST_QUOTA_ALERT_TENANTS: &str = "\
+SELECT tenant_id \
+FROM arkhe_list_quota_alert_tenants($1)";
+
 pub const SQL_SELECT_UNSENT_METER_EVENTS: &str = "\
 SELECT tenant_id, seat, idempotency_key, receipt_id, overall, units, recorded_at, stripe_usage_record_id \
 FROM billing_meter_events \
@@ -1669,6 +1673,19 @@ pub async fn pg_batch_get_tenant_entitlements(
     Ok(out)
 }
 
+/// Discover distinct `tenant_id`s with enabled `billing_quota_alerts` rules
+/// using the controlled `SECURITY DEFINER` function `arkhe_list_quota_alert_tenants`.
+pub async fn pg_list_quota_alert_tenants(
+    pool: &PgPool,
+    limit: i32,
+) -> Result<Vec<String>, sqlx::Error> {
+    let rows = sqlx::query(SQL_LIST_QUOTA_ALERT_TENANTS)
+        .bind(limit)
+        .fetch_all(pool)
+        .await?;
+    Ok(rows.into_iter().map(|r| r.get("tenant_id")).collect())
+}
+
 /// Batch-fetch enabled quota alert rules, plan tiers, and summed cycle usage totals
 /// for `tenant_ids` in chunks of at most [`BATCH_TENANT_CHUNK_SIZE`] via
 /// `arkhe_batch_eval_quota_alerts`.
@@ -2970,11 +2987,7 @@ fn validate_alert_destination(channel: &str, destination: &str) -> Result<(), &'
             Ok(())
         }
         "webhook" => {
-            let parsed = reqwest::Url::parse(dest)
-                .map_err(|_| "valid http(s) URL destination is required for webhook alerts")?;
-            if !matches!(parsed.scheme(), "https" | "http") || !parsed.origin().is_tuple() {
-                return Err("webhook destination must use https or http with a valid host");
-            }
+            crate::meter_worker::validate_webhook_url_static(dest)?;
             Ok(())
         }
         _ => Err("unsupported alert channel; expected 'email' or 'webhook'"),
@@ -3072,6 +3085,16 @@ pub async fn billing_put_alerts_http(
             .into_response();
     }
 
+    let email_relay_configured = state
+        .cloud
+        .alert_email_relay_url
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|v| !v.is_empty())
+        || std::env::var("ARKHE_ALERT_EMAIL_RELAY_URL")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+
     let mut seen_pcts = HashSet::new();
     let mut validated: Vec<QuotaAlertRule> = Vec::with_capacity(input.thresholds.len());
     for item in input.thresholds {
@@ -3095,6 +3118,15 @@ pub async fn billing_put_alerts_http(
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({"error": "channel must be 'email' or 'webhook'"})),
+            )
+                .into_response();
+        }
+        if channel == "email" && !email_relay_configured {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": "email alert channel is not available because ARKHE_ALERT_EMAIL_RELAY_URL is not configured"
+                })),
             )
                 .into_response();
         }
