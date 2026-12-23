@@ -1334,6 +1334,14 @@ class RuntimeBridge(Protocol):
         ...
 
 
+MAX_RUNTIME_RESPONSE_BYTES: int = 2 * 1024 * 1024
+
+
+def validate_runtime_base_url(base_url: str) -> str:
+    """Valida e normaliza a URL base do `arkhe-runtime` em modo fail-closed."""
+    raise NotImplementedError("validate_runtime_base_url ainda não implementado")
+
+
 class HttpRuntimeBridge:
     """Adaptador HTTP fail-closed apontando para `/v1/work` e `/v1/cognition/handoff` do `arkhe-runtime`."""
 

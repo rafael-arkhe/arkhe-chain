@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 from quadratic_agi.governance import (
+    MAX_RUNTIME_RESPONSE_BYTES,
     GovernanceError,
     HttpRuntimeBridge,
     RuntimeBridge,
@@ -192,3 +193,115 @@ def test_http_runtime_bridge_fails_closed_on_invalid_key_or_outage() -> None:
     down_bridge = HttpRuntimeBridge(base_url, delegation_key=DELEGATION_KEY, timeout_secs=1.0)
     with pytest.raises(GovernanceError, match="indisponível"):
         down_bridge.submit_work({"cpu_usage": 10.0}, external_goal="outage")
+
+    # Vetores de URL fail-closed: file://, http remoto, link-local/metadados e credenciais
+    invalid_urls = (
+        "file:///etc/passwd",
+        "http://remote.example",
+        "https://169.254.169.254",
+        "https://[fe80::1]",
+        "https://metadata.google.internal",
+        "https://user:pass@runtime.example",
+    )
+    for bad_url in invalid_urls:
+        with pytest.raises(GovernanceError, match="FAIL_CLOSED"):
+            HttpRuntimeBridge(bad_url, delegation_key=DELEGATION_KEY)
+
+    # Redirecionamento HTTP 302 deve falhar fechado sem vazar Authorization
+    leaked_headers: list[str | None] = []
+
+    class TargetHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _respond(self) -> None:
+            leaked_headers.append(self.headers.get("Authorization"))
+            body = json.dumps({"formal_verdict": "OK", "record_hash": "aa" * 32}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            self._respond()
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            if length:
+                self.rfile.read(length)
+            self._respond()
+
+    target_server = ThreadingHTTPServer(("127.0.0.1", 0), TargetHandler)
+    target_host, target_port = target_server.server_address
+    target_thread = threading.Thread(target=target_server.serve_forever, daemon=True)
+    target_thread.start()
+    target_url = f"http://{target_host}:{target_port}/v1/work"
+
+    class RedirectHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            if length:
+                self.rfile.read(length)
+            self.send_response(302)
+            self.send_header("Location", target_url)
+            self.end_headers()
+
+    redirect_server = ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+    redirect_host, redirect_port = redirect_server.server_address
+    redirect_thread = threading.Thread(target=redirect_server.serve_forever, daemon=True)
+    redirect_thread.start()
+    try:
+        redirect_bridge = HttpRuntimeBridge(
+            f"http://{redirect_host}:{redirect_port}",
+            delegation_key=DELEGATION_KEY,
+        )
+        with pytest.raises(GovernanceError, match="HTTP 302"):
+            redirect_bridge.submit_work({"cpu_usage": 10.0}, external_goal="redirect")
+        assert leaked_headers == []
+    finally:
+        redirect_server.shutdown()
+        redirect_server.server_close()
+        target_server.shutdown()
+        target_server.server_close()
+
+    # Payload > 2 MiB deve falhar fechado sem consumir memória ilimitada
+    oversized_body = json.dumps(
+        {
+            "formal_verdict": "OK",
+            "record_hash": "aa" * 32,
+            "pad": "x" * (MAX_RUNTIME_RESPONSE_BYTES + 64),
+        }
+    ).encode("utf-8")
+
+    class OversizedHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            if length:
+                self.rfile.read(length)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(oversized_body)))
+            self.end_headers()
+            self.wfile.write(oversized_body)
+
+    oversized_server = ThreadingHTTPServer(("127.0.0.1", 0), OversizedHandler)
+    oversized_host, oversized_port = oversized_server.server_address
+    oversized_thread = threading.Thread(target=oversized_server.serve_forever, daemon=True)
+    oversized_thread.start()
+    try:
+        oversized_bridge = HttpRuntimeBridge(
+            f"http://{oversized_host}:{oversized_port}",
+            delegation_key=DELEGATION_KEY,
+        )
+        with pytest.raises(GovernanceError, match="limite|bytes|FAIL_CLOSED"):
+            oversized_bridge.submit_work({"cpu_usage": 10.0}, external_goal="oversized")
+    finally:
+        oversized_server.shutdown()
+        oversized_server.server_close()

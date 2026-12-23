@@ -312,8 +312,16 @@ def load_and_validate_worker_execution_record(path: str | Path) -> dict[str, Any
     return raw
 
 
+MAX_HANDOFF_RESPONSE_BYTES: int = 2 * 1024 * 1024
+
+
 class HandoffSubmissionError(RuntimeError):
     """Erro disparado ao submeter ``WorkerExecutionRecord`` via HTTP ao ``arkhe-runtime``."""
+
+
+def validate_runtime_url(runtime_url: str) -> str:
+    """Valida e normaliza a URL base do ``arkhe-runtime`` em modo fail-closed."""
+    raise NotImplementedError("validate_runtime_url ainda não implementado")
 
 
 def submit_worker_execution_record(
