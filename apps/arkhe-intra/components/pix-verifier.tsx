@@ -10,6 +10,7 @@ import {
   type PixOutcomeInput,
   validatePixReceiptFileSize,
 } from '../lib/client';
+import { triggerBlobDownload } from '../lib/audit-client';
 
 export { classifyPixOutcome, normalizeHexPublicKey };
 
@@ -106,15 +107,7 @@ export function PixVerifier({ enterprise = false }: { enterprise?: boolean }) {
   function downloadResultJson() {
     if (!result || !formattedResult) return;
     const blob = new Blob([`${formattedResult}\n`], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    try {
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = buildPixVerificationExportFilename(result);
-      link.click();
-    } finally {
-      URL.revokeObjectURL(url);
-    }
+    triggerBlobDownload(blob, buildPixVerificationExportFilename(result));
   }
 
   const outcome = result ? classifyPixOutcome(result) : null;

@@ -48,8 +48,6 @@ const ENCLAVE_KEYGEN_DOMAIN: &[u8] = b"AKG:TEE:EPHEMERAL-KEY:v1\0";
 const MAX_LOG_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_LEAVES: usize = 100_000;
 const MAX_ROTATED_KEYS: usize = 64;
-/// Teto máximo de tamanho do corpo de resposta HTTP aceito de serviços externos de KMS/TSA (2 MiB).
-pub const MAX_EXTERNAL_SERVICE_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Abstract signing boundary for WER and checkpoint keys.
 /// Production deployments bind this to an external KMS or HSM rather than raw seed files.
@@ -154,81 +152,128 @@ impl WerSigner for KmsHsmSigner {
     }
 }
 
-fn validate_service_url(endpoint: &str) -> Result<()> {
+/// Limite máximo (2 MiB) para leitura de corpo de resposta HTTP de provedores KMS/TSA e webhooks.
+pub const MAX_HTTP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Timeout padrão de conexão TCP/TLS para egresso HTTP endurecido.
+pub const DEFAULT_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn is_forbidden_link_local_or_metadata_host(host: &str) -> bool {
+    let normalized = host.trim_end_matches('.');
+    if normalized.eq_ignore_ascii_case("metadata.google.internal") {
+        return true;
+    }
+    let bare = normalized
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(normalized);
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_link_local(),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            let segs = v6.segments();
+            if (segs[0] & 0xffc0) == 0xfe80 {
+                return true;
+            }
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return v4.is_link_local();
+            }
+            let is_v4_compat = segs[0] == 0
+                && segs[1] == 0
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0;
+            is_v4_compat && (segs[6] >> 8) == 169 && (segs[6] & 0xff) == 254
+        }
+        Err(_) => false,
+    }
+}
+
+fn is_strict_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4 == std::net::Ipv4Addr::LOCALHOST,
+        Ok(std::net::IpAddr::V6(v6)) => v6 == std::net::Ipv6Addr::LOCALHOST,
+        Err(_) => false,
+    }
+}
+
+/// Valida a URL de egresso HTTP para serviços externos (KMS, TSA e webhooks governados).
+pub fn validate_service_url(endpoint: &str) -> Result<()> {
     if endpoint.is_empty()
         || endpoint.trim() != endpoint
         || endpoint.bytes().any(|b| b < 0x20 || b == 0x7f)
     {
-        return Err("external KMS/TSA endpoint must be a valid URL without control chars".into());
+        return Err("external endpoint URL must not be empty or contain control chars".into());
     }
-    let parsed = reqwest::Url::parse(endpoint)
-        .map_err(|_| "external KMS/TSA endpoint is not a valid URL".to_string())?;
+    let parsed =
+        reqwest::Url::parse(endpoint).map_err(|e| format!("invalid external endpoint URL: {e}"))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err("external KMS/TSA endpoint must not contain embedded credentials".into());
+        return Err("external endpoint URL must not embed credentials (userinfo)".into());
     }
-    let Some(host_str) = parsed.host_str() else {
-        return Err("external KMS/TSA endpoint must include a valid host".into());
-    };
-    let host_lower = host_str.trim_end_matches('.').to_ascii_lowercase();
-    if host_lower.is_empty() {
-        return Err("external KMS/TSA endpoint must include a valid host".into());
+    let scheme = parsed.scheme();
+    if scheme != "https" && scheme != "http" {
+        return Err("external KMS/TSA endpoint must use https:// or loopback http://".into());
     }
-    match parsed.scheme() {
-        "https" => Ok(()),
-        "http" => {
-            let ip_candidate = host_lower.trim_start_matches('[').trim_end_matches(']');
-            let is_loopback = host_lower == "localhost"
-                || ip_candidate
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| match ip {
-                        std::net::IpAddr::V4(v4) => v4.is_loopback(),
-                        std::net::IpAddr::V6(v6) => {
-                            v6.is_loopback()
-                                || v6
-                                    .to_ipv4_mapped()
-                                    .is_some_and(|mapped| mapped.is_loopback())
-                        }
-                    });
-            if is_loopback {
-                Ok(())
-            } else {
-                Err("external KMS/TSA endpoint must use https:// or loopback http://".into())
-            }
-        }
-        _ => Err("external KMS/TSA endpoint must use https:// or loopback http://".into()),
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "external endpoint URL missing host".to_string())?;
+    if host.trim_end_matches('.').is_empty() {
+        return Err("external endpoint URL missing host".into());
     }
+    if is_forbidden_link_local_or_metadata_host(host) {
+        return Err("external endpoint URL targets forbidden link-local or metadata host".into());
+    }
+    if scheme == "http" && !is_strict_loopback_host(host) {
+        return Err("external KMS/TSA endpoint must use https:// or loopback http://".into());
+    }
+    Ok(())
 }
 
-fn build_service_http_client(timeout: Duration, service_name: &str) -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .timeout(timeout)
+pub(crate) fn build_hardened_http_client(
+    timeout: Option<Duration>,
+    label: &str,
+) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(DEFAULT_HTTP_CONNECT_TIMEOUT);
+    if let Some(t) = timeout {
+        builder = builder.timeout(t);
+    }
+    builder
         .build()
-        .map_err(|e| format!("failed building {service_name} HTTP client: {e}"))
+        .map_err(|e| format!("failed building {label} HTTP client: {e}"))
 }
 
-async fn read_bounded_response_bytes(
+pub(crate) async fn read_http_body_bounded(
     mut resp: reqwest::Response,
-    service_name: &str,
     max_bytes: usize,
+    label: &str,
 ) -> Result<Vec<u8>> {
-    if resp
-        .content_length()
-        .is_some_and(|len| len > max_bytes as u64)
-    {
-        return Err(format!(
-            "{service_name} response exceeds maximum allowed size of {max_bytes} bytes"
-        ));
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(format!(
+                "{label} response body exceeds maximum size limit of {max_bytes} bytes"
+            ));
+        }
     }
     let mut body = Vec::new();
     while let Some(chunk) = resp
         .chunk()
         .await
-        .map_err(|e| format!("failed to read {service_name} response body: {e}"))?
+        .map_err(|e| format!("failed to read {label} response body: {e}"))?
     {
         if body.len().saturating_add(chunk.len()) > max_bytes {
             return Err(format!(
-                "{service_name} response exceeds maximum allowed size of {max_bytes} bytes"
+                "{label} response body exceeds maximum size limit of {max_bytes} bytes"
             ));
         }
         body.extend_from_slice(&chunk);
@@ -241,6 +286,7 @@ async fn read_bounded_response_bytes(
 pub struct HttpKmsBackend {
     endpoint_url: String,
     bearer_token_env: Option<String>,
+    timeout: Duration,
     client: reqwest::Client,
 }
 
@@ -248,17 +294,17 @@ impl HttpKmsBackend {
     pub fn new(endpoint_url: impl Into<String>, bearer_token_env: Option<String>) -> Result<Self> {
         let endpoint_url = endpoint_url.into();
         validate_service_url(&endpoint_url)?;
-        let client = build_service_http_client(Duration::from_secs(15), "KMS")?;
+        let client = build_hardened_http_client(Some(DEFAULT_HTTP_TIMEOUT), "KMS")?;
         Ok(Self {
             endpoint_url,
             bearer_token_env,
+            timeout: DEFAULT_HTTP_TIMEOUT,
             client,
         })
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.client = build_service_http_client(timeout, "KMS")
-            .expect("failed building KMS HTTP client with timeout");
+        self.timeout = timeout;
         self
     }
 }
@@ -281,7 +327,11 @@ impl KmsSigningBackend for HttpKmsBackend {
             "key_id": key_id,
             "payload_hex": hex::encode(payload),
         });
-        let mut req = self.client.post(&self.endpoint_url).json(&body);
+        let mut req = self
+            .client
+            .post(&self.endpoint_url)
+            .timeout(self.timeout)
+            .json(&body);
         if let Some(tok) = token {
             req = req.bearer_auth(tok);
         }
@@ -289,13 +339,19 @@ impl KmsSigningBackend for HttpKmsBackend {
             .send()
             .await
             .map_err(|e| format!("KMS request failed: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("KMS endpoint returned HTTP {}", resp.status()));
+        let status = resp.status();
+        if status.is_redirection() {
+            return Err(format!(
+                "KMS endpoint redirect HTTP {} rejected (fail-closed)",
+                status.as_u16()
+            ));
         }
-        let raw =
-            read_bounded_response_bytes(resp, "KMS", MAX_EXTERNAL_SERVICE_RESPONSE_BYTES).await?;
-        let parsed: HttpKmsSignResponse =
-            serde_json::from_slice(&raw).map_err(|e| format!("invalid KMS response: {e}"))?;
+        if !status.is_success() {
+            return Err(format!("KMS endpoint returned HTTP {status}"));
+        }
+        let resp_bytes = read_http_body_bounded(resp, MAX_HTTP_RESPONSE_BYTES, "KMS").await?;
+        let parsed: HttpKmsSignResponse = serde_json::from_slice(&resp_bytes)
+            .map_err(|e| format!("invalid KMS response: {e}"))?;
         let bytes = hex::decode(&parsed.signature_hex)
             .map_err(|e| format!("invalid KMS signature hex: {e}"))?;
         bytes
@@ -319,6 +375,7 @@ pub struct Rfc3161TsaProvider {
     tsa_id: String,
     endpoint_url: String,
     bearer_token_env: Option<String>,
+    timeout: Duration,
     client: reqwest::Client,
     nonce_counter: AtomicU64,
 }
@@ -335,19 +392,19 @@ impl Rfc3161TsaProvider {
         }
         let endpoint_url = endpoint_url.into();
         validate_service_url(&endpoint_url)?;
-        let client = build_service_http_client(Duration::from_secs(15), "RFC 3161 TSA")?;
+        let client = build_hardened_http_client(Some(DEFAULT_HTTP_TIMEOUT), "RFC 3161 TSA")?;
         Ok(Self {
             tsa_id,
             endpoint_url,
             bearer_token_env,
+            timeout: DEFAULT_HTTP_TIMEOUT,
             client,
             nonce_counter: AtomicU64::new(1),
         })
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.client = build_service_http_client(timeout, "RFC 3161 TSA")
-            .expect("failed building RFC 3161 TSA HTTP client with timeout");
+        self.timeout = timeout;
         self
     }
 }
@@ -369,6 +426,7 @@ impl TimestampProvider for Rfc3161TsaProvider {
         let mut req = self
             .client
             .post(&self.endpoint_url)
+            .timeout(self.timeout)
             .header(reqwest::header::CONTENT_TYPE, "application/timestamp-query")
             .header(reqwest::header::ACCEPT, "application/timestamp-reply")
             .body(req_der);
@@ -379,15 +437,18 @@ impl TimestampProvider for Rfc3161TsaProvider {
             .send()
             .await
             .map_err(|e| format!("RFC 3161 TSA request failed: {e}"))?;
-        if !resp.status().is_success() {
+        let status = resp.status();
+        if status.is_redirection() {
             return Err(format!(
-                "RFC 3161 TSA endpoint returned HTTP {}",
-                resp.status()
+                "RFC 3161 TSA endpoint redirect HTTP {} rejected (fail-closed)",
+                status.as_u16()
             ));
         }
+        if !status.is_success() {
+            return Err(format!("RFC 3161 TSA endpoint returned HTTP {status}"));
+        }
         let resp_bytes =
-            read_bounded_response_bytes(resp, "RFC 3161 TSA", MAX_EXTERNAL_SERVICE_RESPONSE_BYTES)
-                .await?;
+            read_http_body_bounded(resp, MAX_HTTP_RESPONSE_BYTES, "RFC 3161 TSA").await?;
 
         let cms_token_der = parse_timestamp_resp_der(&resp_bytes)?;
         let (parsed_imprint, gen_time, _serial) = extract_rfc3161_cms_tst_info(&cms_token_der)?;
@@ -483,7 +544,7 @@ impl HttpTimestampProvider {
     pub fn new(endpoint_url: impl Into<String>, bearer_token_env: Option<String>) -> Result<Self> {
         let endpoint_url = endpoint_url.into();
         validate_service_url(&endpoint_url)?;
-        let client = build_service_http_client(Duration::from_secs(15), "HTTP timestamp")?;
+        let client = build_hardened_http_client(Some(DEFAULT_HTTP_TIMEOUT), "HTTP timestamp")?;
         Ok(Self {
             endpoint_url,
             bearer_token_env,
@@ -516,12 +577,18 @@ impl TimestampProvider for HttpTimestampProvider {
             .send()
             .await
             .map_err(|e| format!("timestamp authority request failed: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("TSA endpoint returned HTTP {}", resp.status()));
+        let status = resp.status();
+        if status.is_redirection() {
+            return Err(format!(
+                "TSA endpoint redirect HTTP {} rejected (fail-closed)",
+                status.as_u16()
+            ));
         }
-        let raw =
-            read_bounded_response_bytes(resp, "TSA", MAX_EXTERNAL_SERVICE_RESPONSE_BYTES).await?;
-        serde_json::from_slice::<TimestampProof>(&raw)
+        if !status.is_success() {
+            return Err(format!("TSA endpoint returned HTTP {status}"));
+        }
+        let resp_bytes = read_http_body_bounded(resp, MAX_HTTP_RESPONSE_BYTES, "TSA").await?;
+        serde_json::from_slice::<TimestampProof>(&resp_bytes)
             .map_err(|e| format!("invalid TSA response: {e}"))
     }
 }

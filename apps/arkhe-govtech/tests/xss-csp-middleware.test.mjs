@@ -13,6 +13,14 @@ import {
   flushPendingReports,
   readPersistedSummaries,
 } from '../../arkhe-intra/lib/csp-report.mjs';
+import {
+  OFFLINE_VERIFIER_CONTRACT,
+  OFFLINE_VERIFIER_STATES,
+} from '../lib/govtech-tabs.ts';
+import {
+  initOfflineVerifier,
+  verifyOfflineBundleText,
+} from '../public/govtech/offline-verifier.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_ROOT = path.resolve(__dirname, '..');
@@ -138,7 +146,7 @@ test('G4/G10/G11/G14: middleware.ts emite nonce 32-hex distinto, CSP estrito sem
   }
 });
 
-test('G4/G11: next.config.mjs remove CSP estático e CSP-Report-Only duplicado em /:path*, configura Reporting-Endpoints e aplica hash SHA-256 exato em /govtech/offline.html', async () => {
+test('G4/G11: next.config.mjs remove CSP estático e CSP-Report-Only duplicado em /:path*, configura Reporting-Endpoints e aplica script-src self em /govtech/offline.html', async () => {
   const nextConfigPath = path.join(APP_ROOT, 'next.config.mjs');
   const nextConfigSource = fs.readFileSync(nextConfigPath, 'utf8');
   const { default: nextConfig } = await import(pathToFileURL(nextConfigPath).href);
@@ -167,20 +175,32 @@ test('G4/G11: next.config.mjs remove CSP estático e CSP-Report-Only duplicado e
     'next.config.mjs não deve emitir script-src unsafe-inline em nenhuma rota',
   );
 
-  // Calcula o hash SHA-256 exato do bloco <script> em public/govtech/offline.html
+  // Verifica que public/govtech/offline.html não possui <script> inline e carrega /govtech/offline-verifier.js sob 'self'
   const offlineHtmlPath = path.join(APP_ROOT, 'public', 'govtech', 'offline.html');
   const offlineHtml = fs.readFileSync(offlineHtmlPath, 'utf8');
-  const scriptMatch = offlineHtml.match(/<script>([\s\S]*?)<\/script>/);
-  assert.ok(scriptMatch, 'public/govtech/offline.html deve conter bloco <script>');
-  const expectedHash = `'sha256-${crypto.createHash('sha256').update(scriptMatch[1], 'utf8').digest('base64')}'`;
+  assert.doesNotMatch(
+    offlineHtml,
+    /<script(?![^>]*\bsrc=)[^>]*>[\s\S]*?<\/script>/i,
+    'public/govtech/offline.html não deve conter bloco <script> inline',
+  );
+  assert.match(
+    offlineHtml,
+    /<script\s+type="module"\s+src="\/govtech\/offline-verifier\.js"><\/script>/,
+    'public/govtech/offline.html deve carregar /govtech/offline-verifier.js como módulo externo',
+  );
+  assert.match(
+    offlineHtml,
+    /<button[^>]*id="verify"[^>]*aria-busy="false"/,
+    'public/govtech/offline.html deve declarar aria-busy no botão #verify',
+  );
 
   const offlineRule = rules.find(r => r.source === '/govtech/offline.html');
   assert.ok(offlineRule, 'next.config.mjs deve definir regra para /govtech/offline.html');
   const offlineHeaders = new Map(offlineRule.headers.map(h => [h.key, h.value]));
   const offlineCsp = offlineHeaders.get('Content-Security-Policy') || '';
   assert.ok(
-    offlineCsp.includes(`script-src ${expectedHash}`),
-    `/govtech/offline.html CSP deve permitir apenas o hash exato ${expectedHash}, obtido: ${offlineCsp}`,
+    /(?:^|;\s*)script-src\s+'self'(?:\s*;|$)/.test(offlineCsp),
+    `/govtech/offline.html CSP deve permitir apenas script-src 'self', obtido: ${offlineCsp}`,
   );
   assert.equal(
     /script-src[^;]*'unsafe-inline'/.test(offlineCsp),
@@ -194,13 +214,106 @@ test('G4/G11: next.config.mjs remove CSP estático e CSP-Report-Only duplicado e
   assert.ok(metaCspMatch, 'public/govtech/offline.html deve conter meta Content-Security-Policy');
   const metaCsp = metaCspMatch[1];
   assert.ok(
-    metaCsp.includes(`script-src ${expectedHash}`),
-    `meta CSP de offline.html deve usar o hash exato ${expectedHash}, obtido: ${metaCsp}`,
+    /(?:^|;\s*)script-src\s+'self'(?:\s*;|$)/.test(metaCsp),
+    `meta CSP de offline.html deve permitir apenas script-src 'self', obtido: ${metaCsp}`,
   );
   assert.equal(
     /script-src[^;]*'unsafe-inline'/.test(metaCsp),
     false,
     `meta CSP de offline.html não pode usar script-src 'unsafe-inline': ${metaCsp}`,
+  );
+});
+
+test('offline-verifier.js: verifyOfflineBundleText valida arquivo vazio, JSON inválido e cadeia SHA-256 com erros sanitizados em pt-BR', async () => {
+  // 1) Arquivo vazio ou apenas espaços deve falhar em pt-BR
+  for (const emptyInput of ['', '   ', '\n\t  ', null, undefined]) {
+    await assert.rejects(
+      () => verifyOfflineBundleText(emptyInput),
+      err => {
+        assert.match(err.message, /vazio/i);
+        assert.doesNotMatch(err.message, /Unexpected|JSON\.parse|SyntaxError/i);
+        return true;
+      },
+    );
+  }
+
+  // 2) JSON inválido deve falhar com mensagem sanitizada em pt-BR (sem SyntaxError cru)
+  for (const invalidJson of ['{invalido', '{"a": }', 'nao-e-json', '{']) {
+    await assert.rejects(
+      () => verifyOfflineBundleText(invalidJson),
+      err => {
+        assert.match(err.message, /Pacote JSON inválido/i);
+        assert.doesNotMatch(err.message, /Unexpected|SyntaxError|position/i);
+        return true;
+      },
+    );
+  }
+
+  // 3) JSON válido que não é objeto na raiz deve falhar em pt-BR
+  for (const nonObject of ['[]', 'null', '123', '"texto"']) {
+    await assert.rejects(
+      () => verifyOfflineBundleText(nonObject),
+      err => {
+        assert.match(err.message, /objeto na raiz/i);
+        return true;
+      },
+    );
+  }
+
+  // 4) Pacote sintético válido verifica cadeia SHA-256 e rejeita checkpoint divergente
+  const sha256 = value => crypto.createHash('sha256').update(value, 'utf8').digest('hex');
+  const proposal = {
+    id: 'case-offline-01',
+    agency: 'inovacao',
+    kind: 'despesa',
+    title: 'Contrato de teste offline',
+    reference: 'OFF-001',
+    body: 'Verificação determinística local.',
+    items: [{ label: 'Item 1', amount: 1000 }],
+    sourceDigest: sha256('fonte-offline'),
+    authorId: 'author-1',
+    status: 'draft',
+  };
+  proposal.digest = sha256(
+    JSON.stringify({
+      domain: 'arkhe-govtech/proposal/v1',
+      id: proposal.id,
+      agency: proposal.agency,
+      kind: proposal.kind,
+      title: proposal.title,
+      reference: proposal.reference,
+      body: proposal.body,
+      items: proposal.items,
+      sourceDigest: proposal.sourceDigest,
+      authorId: proposal.authorId,
+    }),
+  );
+  const payload = JSON.stringify({
+    caseId: proposal.id,
+    action: 'created',
+    status: 'draft',
+    proposalDigest: proposal.digest,
+    caseDigest: sha256(JSON.stringify(proposal)),
+  });
+  const previous = '0'.repeat(64);
+  const hash = sha256(`${previous}\n${payload}`);
+  const bundle = {
+    format: 'arkhe-govtech/local-evidence/v1',
+    checkpoint: hash,
+    events: [{ seq: 1, previous, payload, hash }],
+    case: proposal,
+  };
+  const rawBundle = JSON.stringify(bundle);
+
+  const verified = await verifyOfflineBundleText(rawBundle, hash);
+  assert.equal(verified.valid, true);
+  assert.equal(verified.events, 1);
+  assert.equal(verified.status, 'draft');
+  assert.equal(verified.proposalDigest, proposal.digest);
+
+  await assert.rejects(
+    () => verifyOfflineBundleText(rawBundle, 'f'.repeat(64)),
+    /Checkpoint divergente\./,
   );
 });
 
@@ -279,5 +392,178 @@ test('POST /api/csp-report responde 204 (application/csp-report), 415 (applicati
     if (prevDir === undefined) delete process.env.ARKHE_INTRA_DATA_DIR;
     else process.env.ARKHE_INTRA_DATA_DIR = prevDir;
     fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+function createMockElement(initialAttrs = {}) {
+  const attrs = new Map(Object.entries(initialAttrs));
+  const listeners = new Map();
+  return {
+    className: '',
+    textContent: '',
+    disabled: false,
+    files: [],
+    value: '',
+    addEventListener(type, handler) {
+      listeners.set(type, handler);
+    },
+    getListener(type) {
+      return listeners.get(type) ?? null;
+    },
+    setAttribute(name, value) {
+      attrs.set(name, String(value));
+    },
+    getAttribute(name) {
+      return attrs.has(name) ? attrs.get(name) : null;
+    },
+    removeAttribute(name) {
+      attrs.delete(name);
+    },
+  };
+}
+
+test('Verificador offline (offline.html + offline-verifier.js): contrato de estados, validação prévia em pt-BR sem SyntaxError, role="alert" e restauração de disabled/aria-busy em finally', async () => {
+  assert.deepEqual(OFFLINE_VERIFIER_STATES, [
+    'idle',
+    'verifying',
+    'verified',
+    'invalid_input',
+    'parse_error',
+  ]);
+  assert.equal(OFFLINE_VERIFIER_CONTRACT.minFileBytes, 1);
+  assert.equal(OFFLINE_VERIFIER_CONTRACT.maxFileBytes, 8388608);
+
+  const offlineHtmlPath = path.join(APP_ROOT, 'public', 'govtech', 'offline.html');
+  const offlineHtml = fs.readFileSync(offlineHtmlPath, 'utf8');
+
+  // Marcação inicial de acessibilidade e estado
+  assert.match(
+    offlineHtml,
+    /<button id="verify"[^>]*aria-busy="false"[^>]*>/,
+    'Botão #verify deve iniciar com aria-busy="false"',
+  );
+  assert.match(
+    offlineHtml,
+    /<output id="result"[^>]*role="status"[^>]*aria-live="polite"[^>]*aria-atomic="true"[^>]*data-state="idle"[^>]*>/,
+    'Região #result deve iniciar com role="status", aria-live="polite", aria-atomic="true" e data-state="idle"',
+  );
+
+  // Execução de initOfflineVerifier em DOM simulado
+  const verifyBtn = createMockElement({ 'aria-busy': 'false' });
+  const resultEl = createMockElement({
+    role: 'status',
+    'aria-live': 'polite',
+    'aria-atomic': 'true',
+    'data-state': 'idle',
+  });
+  const fileInput = createMockElement();
+  const checkpointInput = createMockElement();
+  const mockDocument = {
+    querySelector(selector) {
+      if (selector === '#verify') return verifyBtn;
+      if (selector === '#result') return resultEl;
+      if (selector === '#file') return fileInput;
+      if (selector === '#checkpoint') return checkpointInput;
+      return null;
+    },
+  };
+
+  initOfflineVerifier(mockDocument);
+  const onClick = verifyBtn.getListener('click');
+  assert.equal(typeof onClick, 'function', 'initOfflineVerifier deve registrar listener click em #verify');
+
+  // Caso 1: Arquivo vazio (0 bytes) -> rejeita antes de file.text(), role="alert", restaura botão
+  let emptyTextCalled = false;
+  fileInput.files = [
+    {
+      size: 0,
+      text: async () => {
+        emptyTextCalled = true;
+        return '';
+      },
+    },
+  ];
+  await onClick();
+  assert.equal(emptyTextCalled, false, 'Arquivo de 0 bytes não deve invocar file.text()');
+  assert.equal(resultEl.className, 'bad');
+  assert.equal(resultEl.getAttribute('role'), OFFLINE_VERIFIER_CONTRACT.errorRole);
+  assert.equal(resultEl.getAttribute('aria-live'), OFFLINE_VERIFIER_CONTRACT.errorLive);
+  assert.equal(resultEl.getAttribute('data-state'), 'invalid_input');
+  assert.match(resultEl.textContent, /vazio/i);
+  assert.doesNotMatch(resultEl.textContent, /SyntaxError|Unexpected token|Unexpected end/i);
+  assert.equal(verifyBtn.disabled, false, 'Botão deve ser reabilitado em finally após arquivo vazio');
+  assert.equal(verifyBtn.getAttribute('aria-busy'), 'false', 'aria-busy deve retornar a false em finally');
+
+  // Caso 2: Arquivo maior que 8 MiB -> rejeita antes de file.text(), role="alert", restaura botão
+  let largeTextCalled = false;
+  fileInput.files = [
+    {
+      size: OFFLINE_VERIFIER_CONTRACT.maxFileBytes + 1,
+      text: async () => {
+        largeTextCalled = true;
+        return '{}';
+      },
+    },
+  ];
+  await onClick();
+  assert.equal(largeTextCalled, false, 'Arquivo > 8 MiB não deve invocar file.text()');
+  assert.equal(resultEl.className, 'bad');
+  assert.equal(resultEl.getAttribute('role'), OFFLINE_VERIFIER_CONTRACT.errorRole);
+  assert.equal(resultEl.getAttribute('data-state'), 'invalid_input');
+  assert.match(resultEl.textContent, /8 MiB/);
+  assert.equal(verifyBtn.disabled, false);
+  assert.equal(verifyBtn.getAttribute('aria-busy'), 'false');
+
+  // Caso 3: JSON truncado com verificação do estado intermediário (disabled + aria-busy="true") e restauração em finally
+  let resolveTruncated;
+  fileInput.files = [
+    {
+      size: 11,
+      text: () =>
+        new Promise(resolve => {
+          resolveTruncated = resolve;
+        }),
+    },
+  ];
+  const pendingRun = onClick();
+  assert.equal(verifyBtn.disabled, true, 'Botão #verify deve ficar disabled durante verificação');
+  assert.equal(
+    verifyBtn.getAttribute('aria-busy'),
+    'true',
+    'Botão #verify deve expor aria-busy="true" durante verificação',
+  );
+  assert.equal(resultEl.getAttribute('role'), OFFLINE_VERIFIER_CONTRACT.statusRole);
+  assert.equal(resultEl.getAttribute('data-state'), 'verifying');
+
+  resolveTruncated('{"format":');
+  await pendingRun;
+
+  assert.equal(resultEl.className, 'bad');
+  assert.equal(resultEl.getAttribute('role'), OFFLINE_VERIFIER_CONTRACT.errorRole);
+  assert.equal(resultEl.getAttribute('aria-live'), OFFLINE_VERIFIER_CONTRACT.errorLive);
+  assert.equal(resultEl.getAttribute('data-state'), 'parse_error');
+  assert.match(resultEl.textContent, /JSON inválido/i);
+  assert.doesNotMatch(
+    resultEl.textContent,
+    /SyntaxError|Unexpected token|Unexpected end/i,
+    'Mensagem de erro não pode vazar SyntaxError/Unexpected token bruto do motor JS',
+  );
+  assert.equal(verifyBtn.disabled, false, 'Botão deve ser reabilitado em finally após JSON truncado');
+  assert.equal(
+    verifyBtn.getAttribute('aria-busy'),
+    'false',
+    'aria-busy deve retornar a false em finally após JSON truncado',
+  );
+
+  // Caso 4: JSON com raiz não-objeto (array/null) -> invalid_input em pt-BR com role="alert"
+  for (const nonObject of ['null', '[]']) {
+    fileInput.files = [{ size: nonObject.length, text: async () => nonObject }];
+    await onClick();
+    assert.equal(resultEl.className, 'bad');
+    assert.equal(resultEl.getAttribute('role'), OFFLINE_VERIFIER_CONTRACT.errorRole);
+    assert.equal(resultEl.getAttribute('data-state'), 'invalid_input');
+    assert.match(resultEl.textContent, /objeto na raiz/i);
+    assert.equal(verifyBtn.disabled, false);
+    assert.equal(verifyBtn.getAttribute('aria-busy'), 'false');
   }
 });

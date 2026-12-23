@@ -14,8 +14,10 @@ use serde_json::json;
 use std::path::Path;
 use std::time::Duration;
 
-/// Teto máximo de tamanho do corpo de resposta HTTP aceito de webhooks de capacidade (2 MiB).
-pub const MAX_WEBHOOK_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+use crate::portable_wer::{build_hardened_http_client, read_http_body_bounded};
+pub use crate::portable_wer::{
+    validate_service_url, DEFAULT_HTTP_CONNECT_TIMEOUT, MAX_HTTP_RESPONSE_BYTES,
+};
 
 /// Host-configured target for a single allowlisted capability.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,9 +83,8 @@ impl AllowlistedCapabilitiesConfig {
                 url, timeout_ms, ..
             } = &entry.target
             {
-                validate_webhook_url(url).map_err(|reason| {
-                    format!("capability {:?} url invalid: {reason}", entry.intent_type)
-                })?;
+                validate_service_url(url)
+                    .map_err(|e| format!("capability {:?} invalid url: {e}", entry.intent_type))?;
                 if *timeout_ms == 0 || *timeout_ms > 300_000 {
                     return Err(format!(
                         "capability {:?} timeout_ms must be between 1 and 300000",
@@ -115,7 +116,7 @@ pub struct AllowlistedCapabilityExecutor {
 impl AllowlistedCapabilityExecutor {
     pub fn new(config: AllowlistedCapabilitiesConfig) -> Result<Self, String> {
         config.validate()?;
-        let http_client = build_webhook_http_client()?;
+        let http_client = build_hardened_http_client(None, "webhook")?;
         Ok(Self {
             config,
             agi_gate: AgiGateBinding::embedded_wasm(),
@@ -240,82 +241,6 @@ impl arkhe_kernel::broker::CapabilityExecutor for AllowlistedCapabilityExecutor 
     }
 }
 
-fn validate_webhook_url(url: &str) -> Result<(), String> {
-    if url.is_empty() || url.trim() != url || url.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return Err("must be a valid URL without control chars".into());
-    }
-    let parsed = reqwest::Url::parse(url).map_err(|_| "malformed URL".to_string())?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err("must not contain embedded credentials".into());
-    }
-    let Some(host_str) = parsed.host_str() else {
-        return Err("must include a valid host".into());
-    };
-    let host_lower = host_str.trim_end_matches('.').to_ascii_lowercase();
-    if host_lower.is_empty() {
-        return Err("must include a valid host".into());
-    }
-    match parsed.scheme() {
-        "https" => Ok(()),
-        "http" => {
-            let ip_candidate = host_lower.trim_start_matches('[').trim_end_matches(']');
-            let is_loopback = host_lower == "localhost"
-                || ip_candidate
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| match ip {
-                        std::net::IpAddr::V4(v4) => v4.is_loopback(),
-                        std::net::IpAddr::V6(v6) => {
-                            v6.is_loopback()
-                                || v6
-                                    .to_ipv4_mapped()
-                                    .is_some_and(|mapped| mapped.is_loopback())
-                        }
-                    });
-            if is_loopback {
-                Ok(())
-            } else {
-                Err("must use https:// or loopback http://".into())
-            }
-        }
-        _ => Err("must use https:// or loopback http://".into()),
-    }
-}
-
-fn build_webhook_http_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| format!("failed to build webhook http client: {e}"))
-}
-
-async fn read_bounded_webhook_response(
-    mut resp: reqwest::Response,
-    max_bytes: usize,
-) -> Result<Vec<u8>, String> {
-    if resp
-        .content_length()
-        .is_some_and(|len| len > max_bytes as u64)
-    {
-        return Err(format!(
-            "upstream capability response exceeds maximum allowed size of {max_bytes} bytes"
-        ));
-    }
-    let mut body = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| format!("upstream capability response read failed: {e}"))?
-    {
-        if body.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(format!(
-                "upstream capability response exceeds maximum allowed size of {max_bytes} bytes"
-            ));
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
-}
-
 async fn dispatch_http_webhook_async(
     client: &reqwest::Client,
     url: &str,
@@ -325,6 +250,7 @@ async fn dispatch_http_webhook_async(
     operation_id_hex: &str,
     action_input: &[u8],
 ) -> Result<Vec<u8>, String> {
+    validate_service_url(url).map_err(|e| format!("upstream capability invalid url: {e}"))?;
     let payload = json!({
         "operation_id": operation_id_hex,
         "intent_digest": intent.digest().to_hex(),
@@ -348,7 +274,13 @@ async fn dispatch_http_webhook_async(
         .await
         .map_err(|e| format!("upstream capability dispatch failed: {e}"))?;
     let status = resp.status();
-    let body = read_bounded_webhook_response(resp, MAX_WEBHOOK_RESPONSE_BYTES).await?;
+    if status.is_redirection() {
+        return Err(format!(
+            "upstream capability redirect HTTP {} rejected (fail-closed)",
+            status.as_u16()
+        ));
+    }
+    let body = read_http_body_bounded(resp, MAX_HTTP_RESPONSE_BYTES, "upstream capability").await?;
     if !status.is_success() {
         return Err(format!(
             "upstream capability returned HTTP {}: {}",
@@ -380,7 +312,7 @@ fn dispatch_http_webhook(
             .build()
             .map_err(|e| format!("failed to build webhook runtime: {e}"))?;
         rt.block_on(async move {
-            let client = build_webhook_http_client()?;
+            let client = build_hardened_http_client(None, "webhook")?;
             dispatch_http_webhook_async(
                 &client,
                 &url,
