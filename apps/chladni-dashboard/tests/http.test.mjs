@@ -3,21 +3,21 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {createRequire} from 'node:module';
-import {mkdtempSync,writeFileSync,rmSync,readFileSync,mkdirSync} from 'node:fs';
+import {mkdtempSync,writeFileSync,rmSync,readFileSync,mkdirSync,statSync,promises as fsPromises} from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {copyResponse} from '../public/dashboard.js';
 const require=createRequire(import.meta.url);
-const {createDashboardServer,integrationHealth,CSP}=require('../dashboard-http.cjs');
+const {createDashboardServer,integrationHealth,CSP,ASSETS,ASSET_BUDGET_BYTES,ASSET_TOTAL_BUDGET_BYTES}=require('../dashboard-http.cjs');
 test('HTTP serves v27 with CSP, no inline handlers, no arbitrary paths or mutation routes',async(t)=>{
  const readCounts=new Map();
- const countedReadFileSync=(filePath)=>{
+ const countedReadFile=async(filePath)=>{
   const key=path.basename(filePath);
   readCounts.set(key,(readCounts.get(key)||0)+1);
-  return readFileSync(filePath);
+  return fsPromises.readFile(filePath);
  };
- const server=createDashboardServer({readFileSync:countedReadFileSync});await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));t.after(()=>new Promise(resolve=>server.close(resolve)));
+ const server=createDashboardServer({readFile:countedReadFile});await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));t.after(()=>new Promise(resolve=>server.close(resolve)));
  const url=`http://127.0.0.1:${server.address().port}`;
  const response=await fetch(url);const html=await response.text();assert.equal(response.status,200);assert.ok(html.includes('v27.0'));assert.ok(!html.includes('onclick='));
  const etag=response.headers.get('etag');assert.match(etag||'',/^"[a-f0-9]{16}"$/);
@@ -339,4 +339,90 @@ test('bundle budget gate passes for public/ and fails closed when budget is exce
  assert.notEqual(failRun.status, 0, 'budget gate must fail when an asset exceeds its raw budget');
  assert.match(failRun.stderr, /\[check:bundle-budget\] FALHA/);
  assert.match(failRun.stderr, /dashboard\.js excede o limite bruto/);
+});
+test('static dashboard assets stay within explicit byte budgets and dashboard-http avoids fs.readFileSync', () => {
+ const uniqueAssets = [...new Set(Object.values(ASSETS))];
+ const publicDir = new URL('../public/', import.meta.url);
+ let totalBytes = 0;
+ for (const asset of uniqueAssets) {
+  const budget = ASSET_BUDGET_BYTES[asset];
+  assert.ok(Number.isInteger(budget) && budget > 0, `expected explicit byte budget for ${asset}`);
+  const size = statSync(new URL(asset, publicDir)).size;
+  assert.ok(size <= budget, `asset ${asset} (${size} B) exceeds budget (${budget} B)`);
+  totalBytes += size;
+ }
+ assert.ok(
+  Number.isInteger(ASSET_TOTAL_BUDGET_BYTES) && totalBytes <= ASSET_TOTAL_BUDGET_BYTES,
+  `total static assets (${totalBytes} B) exceed total budget (${ASSET_TOTAL_BUDGET_BYTES} B)`,
+ );
+ const httpSource = readFileSync(new URL('../dashboard-http.cjs', import.meta.url), 'utf8');
+ assert.ok(!httpSource.includes('readFileSync'), 'dashboard-http.cjs must not use blocking fs.readFileSync');
+ assert.ok(httpSource.includes('fs.promises.readFile'), 'dashboard-http.cjs must use async fs.promises.readFile');
+ assert.ok(httpSource.includes('Promise.allSettled'), 'integrationHealth must parallelize probes with Promise.allSettled');
+});
+test('integrationHealth probes legacy and kernel concurrently and /api/kernel-health skips legacy probe', async (t) => {
+ const directory = mkdtempSync(path.join(tmpdir(), 'arkhe-dashboard-parallel-'));
+ const cfg = path.join(directory, 'live.json');
+ const token = 'b'.repeat(64);
+ writeFileSync(cfg, JSON.stringify({ token }));
+ t.after(() => rmSync(directory, { recursive: true, force: true }));
+
+ // Deterministic concurrency barrier: both probes must enter fetchImpl before either resolves.
+ let inFlight = 0;
+ let maxInFlight = 0;
+ const releaseResolvers = [];
+ const barrierFetch = async (url) => {
+  inFlight += 1;
+  maxInFlight = Math.max(maxInFlight, inFlight);
+  if (inFlight < 2) {
+   await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`sequential waterfall detected at ${url}`)), 500);
+    releaseResolvers.push(() => {
+     clearTimeout(timer);
+     resolve();
+    });
+   });
+  } else {
+   while (releaseResolvers.length > 0) releaseResolvers.shift()();
+  }
+  inFlight -= 1;
+  return { ok: true };
+ };
+
+ const parallelHealth = await integrationHealth({ kernelConfigPath: cfg, fetchImpl: barrierFetch });
+ assert.equal(maxInFlight, 2, 'legacy and kernel probes must run in parallel');
+ assert.equal(parallelHealth.legacy.status, 'reachable');
+ assert.equal(parallelHealth.kernel.status, 'healthy');
+
+ // kernelOnly: true skips legacy HTTP probe completely
+ const kernelOnlyUrls = [];
+ const kernelOnlyHealth = await integrationHealth({
+  kernelConfigPath: cfg,
+  kernelOnly: true,
+  fetchImpl: async (url) => {
+   kernelOnlyUrls.push(url);
+   return { ok: true };
+  },
+ });
+ assert.deepEqual(kernelOnlyUrls, ['http://127.0.0.1:8788/health']);
+ assert.equal(kernelOnlyHealth.kernel.status, 'healthy');
+ assert.equal(kernelOnlyHealth.legacy.status, 'unavailable');
+
+ // /api/kernel-health route must invoke integrationHealth with kernelOnly: true
+ const routeUrls = [];
+ const server = createDashboardServer({
+  kernelConfigPath: cfg,
+  fetchImpl: async (url) => {
+   routeUrls.push(url);
+   return { ok: true };
+  },
+ });
+ await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+ t.after(() => new Promise((resolve) => server.close(resolve)));
+
+ const res = await fetch(`http://127.0.0.1:${server.address().port}/api/kernel-health`);
+ assert.equal(res.status, 200);
+ const body = await res.json();
+ assert.deepEqual(body, { status: 'healthy', authority: 'none', verification: 'not_performed' });
+ assert.deepEqual(routeUrls, ['http://127.0.0.1:8788/health']);
 });

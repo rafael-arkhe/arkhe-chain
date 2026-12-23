@@ -3,6 +3,17 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const ASSETS = {'/':'index.html','/dashboard':'index.html','/index.html':'index.html','/dashboard.js':'dashboard.js','/dashboard.css':'dashboard.css','/protocol.js':'protocol.js','/a11y.js':'a11y.js','/event-filter.mjs':'event-filter.mjs','/three.min.js':'three.min.js','/i18n/pt-BR.json':'i18n/pt-BR.json'};
+const ASSET_BUDGET_BYTES = Object.freeze({
+  'index.html': 32 * 1024,
+  'dashboard.js': 130 * 1024,
+  'dashboard.css': 48 * 1024,
+  'protocol.js': 48 * 1024,
+  'a11y.js': 24 * 1024,
+  'event-filter.mjs': 12 * 1024,
+  'three.min.js': 650 * 1024,
+  'i18n/pt-BR.json': 32 * 1024,
+});
+const ASSET_TOTAL_BUDGET_BYTES = 950 * 1024;
 const TYPES = {'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.mjs':'text/javascript; charset=utf-8','.css':'text/css; charset=utf-8','.json':'application/json; charset=utf-8'};
 const CSP = "default-src 'self'; script-src 'self'; script-src-attr 'none'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws://localhost:7474 ws://127.0.0.1:7474 ws://[::1]:7474; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'";
 /** Contrato de cache estático em memória e revalidação condicional via ETag/304. */
@@ -42,25 +53,26 @@ function matchesIfNoneMatch(headerValue, etag) {
   });
 }
 /**
- * Pré-carrega os ativos estáticos em memória uma única vez por arquivo,
- * retornando um cache imutável indexado por rota.
+ * Pré-carrega os ativos estáticos em memória de forma assíncrona uma única vez
+ * por arquivo, retornando um cache imutável indexado por rota.
  * @param {string} publicDir
- * @param {(filePath: string) => Buffer} [readFile]
- * @returns {Map<string, Readonly<{body: Buffer, contentType: string, etag: string}>>}
+ * @param {(filePath: string) => Promise<Buffer>} [readFile]
+ * @returns {Promise<Map<string, Readonly<{body: Buffer, contentType: string, etag: string}>>>}
  */
-function loadStaticAssetCache(publicDir, readFile = fs.readFileSync) {
+async function loadStaticAssetCache(publicDir, readFile = fs.promises.readFile) {
   const byFile = new Map();
   const byRoute = new Map();
-  for (const [route, file] of Object.entries(ASSETS)) {
-    if (!byFile.has(file)) {
-      try {
-        const body = readFile(path.join(publicDir, file));
-        const contentType = TYPES[path.extname(file)] || 'application/octet-stream';
-        byFile.set(file, Object.freeze({ body, contentType, etag: computeEtag(body) }));
-      } catch {
-        byFile.set(file, null);
-      }
+  const uniqueFiles = [...new Set(Object.values(ASSETS))];
+  await Promise.all(uniqueFiles.map(async (file) => {
+    try {
+      const body = await readFile(path.join(publicDir, file));
+      const contentType = TYPES[path.extname(file)] || 'application/octet-stream';
+      byFile.set(file, Object.freeze({ body, contentType, etag: computeEtag(body) }));
+    } catch {
+      byFile.set(file, null);
     }
+  }));
+  for (const [route, file] of Object.entries(ASSETS)) {
     const entry = byFile.get(file);
     if (entry) byRoute.set(route, entry);
   }
@@ -77,7 +89,7 @@ function loadStaticAssetCache(publicDir, readFile = fs.readFileSync) {
  * @typedef {Object} DashboardServerOptions
  * @property {string} [publicDir]
  * @property {boolean|Map<string, {body: Buffer, contentType: string, etag: string}>} [staticCache=true]
- * @property {(filePath: string) => Buffer} [readFileSync]
+ * @property {(filePath: string) => Promise<Buffer>} [readFile]
  * @property {string} [kernelConfigPath]
  * @property {typeof globalThis.fetch} [fetchImpl]
  * @property {() => unknown} [legacyHealth]
@@ -92,13 +104,15 @@ async function integrationHealth({kernelConfigPath, fetchImpl=globalThis.fetch, 
   const probes = [];
   if (!kernelOnly) {
     probes.push((async () => {
-      if (legacyHealth) {
-        legacyHealth();
-        result.legacy.status = 'reachable';
-      } else {
-        const response = await fetchImpl('http://127.0.0.1:7473/health', { signal: AbortSignal.timeout(1200) });
-        if (response.ok) result.legacy.status = 'reachable';
-      }
+      try {
+        if (legacyHealth) {
+          legacyHealth();
+          result.legacy.status = 'reachable';
+        } else {
+          const response = await fetchImpl('http://127.0.0.1:7473/health', { signal: AbortSignal.timeout(1200) });
+          if (response.ok) result.legacy.status = 'reachable';
+        }
+      } catch {}
     })());
   }
   if (!kernelConfigPath && legacyHealth) {
@@ -114,8 +128,7 @@ async function integrationHealth({kernelConfigPath, fetchImpl=globalThis.fetch, 
         result.kernel.status = 'observer_unavailable';
       }
     })());
-  }
-  if (kernelConfigPath) {
+  } else if (kernelConfigPath) {
     probes.push((async () => {
       try {
         const cfg = JSON.parse(await fs.promises.readFile(kernelConfigPath, 'utf8'));
@@ -135,12 +148,30 @@ async function integrationHealth({kernelConfigPath, fetchImpl=globalThis.fetch, 
  */
 function createDashboardServer(options={}) {
   const publicDir=options.publicDir||path.join(__dirname,'public');
-  const readFile=typeof options.readFileSync==='function'?options.readFileSync:fs.readFileSync;
-  const assetCache=options.staticCache instanceof Map
-    ? options.staticCache
-    : options.staticCache===false
-      ? null
-      : loadStaticAssetCache(publicDir,readFile);
+  const readFile=typeof options.readFile==='function'?options.readFile:fs.promises.readFile;
+  const preloadedCache=options.staticCache instanceof Map?options.staticCache:null;
+  const cacheEnabled=options.staticCache!==false&&!preloadedCache;
+  const cachedByFile=new Map();
+  async function resolveStaticAsset(route,file){
+    if(preloadedCache)return preloadedCache.get(route)||null;
+    if(!cacheEnabled){
+      try{
+        const body=await readFile(path.join(publicDir,file));
+        return Object.freeze({body,contentType:TYPES[path.extname(file)]||'application/octet-stream',etag:computeEtag(body)});
+      }catch{
+        return null;
+      }
+    }
+    let pending=cachedByFile.get(file);
+    if(!pending){
+      pending=Promise.resolve()
+        .then(()=>readFile(path.join(publicDir,file)))
+        .then((body)=>Object.freeze({body,contentType:TYPES[path.extname(file)]||'application/octet-stream',etag:computeEtag(body)}))
+        .catch(()=>{cachedByFile.delete(file);return null;});
+      cachedByFile.set(file,pending);
+    }
+    return pending;
+  }
   return http.createServer(async(req,res)=>{
     const headers={'Content-Security-Policy':CSP,'X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','Cache-Control':'no-store','X-Frame-Options':'DENY'};
     function send(status,type,body,extraHeaders){res.writeHead(status,{...headers,...extraHeaders,'Content-Type':type});res.end(req.method==='HEAD'?'':body);}
@@ -152,17 +183,7 @@ function createDashboardServer(options={}) {
     if(url.pathname==='/api/integration-health')return send(200,'application/json',JSON.stringify(await integrationHealth(options)));
     if(url.pathname==='/health')return send(200,'application/json',JSON.stringify({status:'ok',version:'27.0',authority:'none'}));
     const file=ASSETS[url.pathname];if(!file)return send(404,'text/plain','Not found');
-    let entry;
-    if(assetCache){
-      entry=assetCache.get(url.pathname);
-    }else{
-      try{
-        const body=await fs.promises.readFile(path.join(publicDir,file));
-        entry={body,contentType:TYPES[path.extname(file)]||'application/octet-stream',etag:computeEtag(body)};
-      }catch{
-        entry=null;
-      }
-    }
+    const entry=await resolveStaticAsset(url.pathname,file);
     if(!entry)return send(503,'text/plain','Dashboard asset unavailable');
     if(matchesIfNoneMatch(req.headers['if-none-match'],entry.etag)){
       res.writeHead(STATIC_CACHE_CONTRACT.notModifiedStatus,{...headers,'Cache-Control':STATIC_CACHE_CONTRACT.staticCacheControl,ETag:entry.etag});
@@ -172,4 +193,4 @@ function createDashboardServer(options={}) {
     send(200,entry.contentType,entry.body,{'Cache-Control':STATIC_CACHE_CONTRACT.staticCacheControl,ETag:entry.etag});
   });
 }
-module.exports={createDashboardServer,integrationHealth,allowedHost,CSP,ASSETS,STATIC_CACHE_CONTRACT,loadStaticAssetCache,computeEtag,matchesIfNoneMatch};
+module.exports={createDashboardServer,integrationHealth,allowedHost,CSP,ASSETS,ASSET_BUDGET_BYTES,ASSET_TOTAL_BUDGET_BYTES,STATIC_CACHE_CONTRACT,loadStaticAssetCache,computeEtag,matchesIfNoneMatch};
