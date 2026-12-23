@@ -173,7 +173,7 @@ cnpg:
   enabled: false
   clusterName: arkhe-postgres
   instances: 3
-  imageName: ghcr.io/tensorchord/cloudnative-pgvector:16.4-0.8.0
+  imageName: ghcr.io/cloudnative-pg/postgresql:16.15@sha256:34cd4159d07b3410a1b29da35072e2e927a0905e717a61afa3814624a2e8859a
   postgresql:
     parameters:
       archive_timeout: "60s"
