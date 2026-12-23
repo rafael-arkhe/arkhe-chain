@@ -27,6 +27,7 @@ REJECTED_MISSING_TEE_ATTESTATION = "REJECTED_MISSING_TEE_ATTESTATION"
 REJECTED_INVALID_TEE_ATTESTATION = "REJECTED_INVALID_TEE_ATTESTATION"
 REJECTED_UNSUPPORTED_PROOF_SCHEME = "REJECTED_UNSUPPORTED_PROOF_SCHEME"
 REJECTED_INVALID_PROOF = "REJECTED_INVALID_PROOF"
+REJECTED_INCOMPLETE_TRUSTED_BASE_MANIFEST = "REJECTED_INCOMPLETE_TRUSTED_BASE_MANIFEST"
 
 
 class ProofSchemeId(str, Enum):
@@ -105,11 +106,48 @@ class WavsSgxTeeAttestation:
 
 
 @dataclass(frozen=True)
+class TrustedBaseManifest:
+    """Manifesto explícito da base confiável (Trusted Base) delegado ao kernel nativo."""
+
+    source_hash: str
+    binary_hash: str
+    compiler_version: str
+    axioms_manifest_hash: str
+    enclave_measurement_hex: str
+
+    def is_complete(self) -> bool:
+        native = _require_native()
+        return bool(
+            native.validate_trusted_base_manifest(
+                self.source_hash,
+                self.binary_hash,
+                self.compiler_version,
+                self.axioms_manifest_hash,
+                self.enclave_measurement_hex,
+            )
+        )
+
+    def digest(self) -> bytes:
+        native = _require_native()
+        return bytes(
+            native.trusted_base_manifest_digest(
+                self.source_hash,
+                self.binary_hash,
+                self.compiler_version,
+                self.axioms_manifest_hash,
+                self.enclave_measurement_hex,
+            )
+        )
+
+
+@dataclass(frozen=True)
 class CoAttestedProofBundle:
     """Pacote duplo (prova ZK/PQ + co-atestação TEE WAVS/SGX) para submissão on-chain."""
 
     model_id: str
     action_digest: bytes
+    workload_id: bytes
+    trusted_base_manifest: TrustedBaseManifest
     envelope: SchemeProofEnvelope
     tee_attestation: WavsSgxTeeAttestation | None
 
@@ -122,8 +160,35 @@ def derive_co_attestation_report_data(
     """Deriva `report_data` de 64 bytes delegando para `arkhe_tee::co_attestation` via `arkhe-native`."""
     scheme_str = scheme_id.value if isinstance(scheme_id, ProofSchemeId) else str(scheme_id)
     native = _require_native()
+    return bytes(native.derive_co_attestation_report_data(scheme_str, action_digest, proof_digest))
+
+
+def derive_co_attestation_report_data_v1(
+    scheme_id: ProofSchemeId | str,
+    action_digest: bytes,
+    proof_digest: bytes,
+) -> bytes:
+    """Deriva `report_data` legado V1 (BLAKE3) de 64 bytes via `arkhe-native`."""
+    scheme_str = scheme_id.value if isinstance(scheme_id, ProofSchemeId) else str(scheme_id)
+    native = _require_native()
     return bytes(
-        native.derive_co_attestation_report_data(scheme_str, action_digest, proof_digest)
+        native.derive_co_attestation_report_data_v1(scheme_str, action_digest, proof_digest)
+    )
+
+
+def derive_co_attestation_report_data_with_workload(
+    scheme_id: ProofSchemeId | str,
+    action_digest: bytes,
+    proof_digest: bytes,
+    workload_id: bytes,
+) -> bytes:
+    """Deriva `report_data` canônico V2 (SHA-256) com `workload_id` de 32 bytes via `arkhe-native`."""
+    scheme_str = scheme_id.value if isinstance(scheme_id, ProofSchemeId) else str(scheme_id)
+    native = _require_native()
+    return bytes(
+        native.derive_co_attestation_report_data_with_workload(
+            scheme_str, action_digest, proof_digest, workload_id
+        )
     )
 
 
@@ -220,6 +285,8 @@ class MultiSchemeProverRelayer:
         enclave_measurement_hex: str,
         attestor_id: str,
         issued_at_secs: int,
+        workload_id: bytes,
+        trusted_base_manifest: TrustedBaseManifest,
     ) -> CoAttestedProofBundle:
         envelope = SchemeProofEnvelope(
             proof_scheme_id=scheme_id,
@@ -231,9 +298,7 @@ class MultiSchemeProverRelayer:
             scheme_id, action_digest, envelope.proof_digest()
         )
         secret = self._attestor_secrets[attestor_id]
-        sig = _sign_tee_attestation(
-            secret, enclave_measurement_hex, report_data, issued_at_secs
-        )
+        sig = _sign_tee_attestation(secret, enclave_measurement_hex, report_data, issued_at_secs)
         tee = WavsSgxTeeAttestation(
             enclave_measurement_hex=enclave_measurement_hex.lower(),
             report_data=report_data,
@@ -244,13 +309,13 @@ class MultiSchemeProverRelayer:
         return CoAttestedProofBundle(
             model_id=model_id,
             action_digest=action_digest,
+            workload_id=workload_id,
+            trusted_base_manifest=trusted_base_manifest,
             envelope=envelope,
             tee_attestation=tee,
         )
 
-    def verify_bundle(
-        self, bundle: CoAttestedProofBundle, now_secs: int
-    ) -> tuple[bool, str]:
+    def verify_bundle(self, bundle: CoAttestedProofBundle, now_secs: int) -> tuple[bool, str]:
         scheme_id = bundle.envelope.proof_scheme_id
         bound = self._model_bindings.get(bundle.model_id)
         if bound is not None and bound != scheme_id:
@@ -310,12 +375,16 @@ __all__ = [
     "ProofSchemePolicy",
     "ProofSchemeStatus",
     "REJECTED_DEPRECATED_PROOF_SCHEME",
+    "REJECTED_INCOMPLETE_TRUSTED_BASE_MANIFEST",
     "REJECTED_INVALID_PROOF",
     "REJECTED_INVALID_TEE_ATTESTATION",
     "REJECTED_MISSING_TEE_ATTESTATION",
     "REJECTED_UNSUPPORTED_PROOF_SCHEME",
     "SchemeProofEnvelope",
+    "TrustedBaseManifest",
     "WavsSgxTeeAttestation",
     "derive_co_attestation_report_data",
+    "derive_co_attestation_report_data_v1",
     "derive_co_attestation_report_data_with_domain",
+    "derive_co_attestation_report_data_with_workload",
 ]
