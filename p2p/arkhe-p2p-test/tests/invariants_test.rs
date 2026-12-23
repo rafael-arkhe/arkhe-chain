@@ -692,8 +692,18 @@ fn test_invariant_i10_disjoint_worker_validator_roles() {
 fn test_committed_policy_files_enforced() {
     let flags_cfg =
         FeatureFlagPolicyChecker::validate_toml_file(&fixture_path("policies/flags.toml"))
-            .expect("policies/flags.toml must pass I-T06");
+            .expect("policies/flags.toml must pass I-T06 and M-S19–M-S21");
     assert!(!flags_cfg.features.is_empty());
+    assert!(!flags_cfg.cohorts.is_empty());
+    assert!(!flags_cfg.grants.is_empty());
+    assert!(flags_cfg
+        .grants
+        .iter()
+        .all(|grant| grant.expires_at.is_some()));
+    assert!(flags_cfg
+        .features
+        .values()
+        .all(|flag| flag.owner.is_some() && flag.expiry.is_some()));
 
     let release_policy =
         ReleasePolicyChecker::validate_toml_file(&fixture_path("policies/release.toml"))
