@@ -42,11 +42,117 @@ export interface TriggerBlobDownloadOptions {
   readonly revokeDelayMs?: number;
 }
 
+function isOptionsBag(
+  value: BlobDownloadEnv | TriggerBlobDownloadOptions | undefined,
+): value is TriggerBlobDownloadOptions {
+  if (!value || typeof value !== "object") return false;
+  return "env" in value || "revokeDelayMs" in value;
+}
+
+function detachAnchor(
+  link: BlobDownloadAnchor,
+  doc: NonNullable<BlobDownloadEnv["document"]>,
+): void {
+  if (typeof link.remove === "function") {
+    link.remove();
+    return;
+  }
+  if (link.parentNode && typeof link.parentNode.removeChild === "function") {
+    link.parentNode.removeChild(link);
+    return;
+  }
+  if (doc.body && typeof doc.body.removeChild === "function") {
+    doc.body.removeChild(link);
+  }
+}
+
 export function triggerBlobDownload(
-  _content: BlobDownloadContent,
-  _mimeType: string,
-  _filename: string,
-  _envOrOptions?: BlobDownloadEnv | TriggerBlobDownloadOptions,
+  content: BlobDownloadContent,
+  mimeType: string,
+  filename: string,
+  envOrOptions?: BlobDownloadEnv | TriggerBlobDownloadOptions,
 ): boolean {
-  throw new Error("NOT_IMPLEMENTED: triggerBlobDownload");
+  const options = isOptionsBag(envOrOptions) ? envOrOptions : undefined;
+  const env: BlobDownloadEnv =
+    options?.env ??
+    (options
+      ? (globalThis as unknown as BlobDownloadEnv)
+      : (envOrOptions as BlobDownloadEnv | undefined)) ??
+    (globalThis as unknown as BlobDownloadEnv);
+
+  const UrlApi = env?.URL;
+  const BlobCtor = env?.Blob;
+  const doc = env?.document;
+
+  if (
+    !UrlApi ||
+    typeof UrlApi.createObjectURL !== "function" ||
+    typeof UrlApi.revokeObjectURL !== "function" ||
+    !doc ||
+    typeof doc.createElement !== "function"
+  ) {
+    return false;
+  }
+
+  let blob: Blob;
+  if (typeof BlobCtor === "function" && content instanceof BlobCtor) {
+    blob = content;
+  } else if (typeof Blob !== "undefined" && content instanceof Blob) {
+    blob = content;
+  } else {
+    if (typeof BlobCtor !== "function") {
+      return false;
+    }
+    blob = new BlobCtor([content], mimeType ? { type: mimeType } : undefined);
+  }
+
+  const delayMs =
+    typeof options?.revokeDelayMs === "number" &&
+    Number.isFinite(options.revokeDelayMs) &&
+    options.revokeDelayMs >= 0
+      ? options.revokeDelayMs
+      : DEFAULT_BLOB_REVOKE_DELAY_MS;
+
+  const objectUrl = UrlApi.createObjectURL(blob);
+  const scheduleRevoke = (): void => {
+    const scheduleTimeout =
+      typeof env.setTimeout === "function"
+        ? env.setTimeout.bind(env)
+        : typeof globalThis.setTimeout === "function"
+          ? globalThis.setTimeout.bind(globalThis)
+          : null;
+    if (scheduleTimeout) {
+      const timer = scheduleTimeout(() => {
+        UrlApi.revokeObjectURL(objectUrl);
+      }, delayMs);
+      if (
+        timer &&
+        typeof (timer as { unref?: () => void }).unref === "function"
+      ) {
+        (timer as { unref: () => void }).unref();
+      }
+      return;
+    }
+    queueMicrotask(() => {
+      UrlApi.revokeObjectURL(objectUrl);
+    });
+  };
+
+  let link: BlobDownloadAnchor | null = null;
+  try {
+    link = doc.createElement("a");
+    link.href = objectUrl;
+    link.download = filename;
+    if (link.style) {
+      link.style.display = "none";
+    }
+    doc.body?.appendChild(link);
+    link.click();
+    return true;
+  } finally {
+    if (link) {
+      detachAnchor(link, doc);
+    }
+    scheduleRevoke();
+  }
 }

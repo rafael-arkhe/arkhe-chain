@@ -405,24 +405,4 @@ export function buildAuditJson(rows = [], exportedAt = new Date().toISOString())
   return JSON.stringify(payload, null, 2);
 }
 
-export function triggerBlobDownload(content, mimeType, filename, env = globalThis) {
-  const UrlApi = env.URL;
-  const BlobCtor = env.Blob;
-  const doc = env.document;
-  if (!UrlApi || !BlobCtor || !doc) return false;
-
-  const blob = new BlobCtor([content], { type: mimeType });
-  const objectUrl = UrlApi.createObjectURL(blob);
-  try {
-    const link = doc.createElement('a');
-    link.href = objectUrl;
-    link.download = filename;
-    link.style.display = 'none';
-    doc.body?.appendChild(link);
-    link.click();
-    link.remove?.();
-    return true;
-  } finally {
-    UrlApi.revokeObjectURL(objectUrl);
-  }
-}
+export { triggerBlobDownload } from '@arkhe/offline-web-policy/blob-download';

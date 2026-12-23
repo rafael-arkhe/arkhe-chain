@@ -3,6 +3,7 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { triggerBlobDownload } from '@arkhe/offline-web-policy/blob-download';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -705,17 +706,9 @@ function FaturamentoPageContent() {
   }
 
   function handleExportInvoicesCsv() {
-    if (filteredInvoices.length === 0 || typeof window === 'undefined') return;
+    if (filteredInvoices.length === 0) return;
     const csv = formatInvoicesCsv(filteredInvoices);
-    const blob = new Blob([`\uFEFF${csv}`], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `faturas-${selectedCycle}.csv`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
+    triggerBlobDownload(`\uFEFF${csv}`, 'text/csv;charset=utf-8;', `faturas-${selectedCycle}.csv`);
   }
 
   async function handleStartCheckout(planTier: string) {

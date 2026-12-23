@@ -1,4 +1,5 @@
 import {Injectable} from '@angular/core';
+import {triggerBlobDownload as triggerSharedBlobDownload} from '@arkhe/offline-web-policy/blob-download';
 import {ArkheLedger, PreflightVerificationReport} from '../models/arkhe.types';
 import {AudioComparativeMetricsView} from '../models/tab-views.types';
 
@@ -80,7 +81,7 @@ export class ReportExportService {
     const slug = sanitizeFileSlug(ctx.ledger.target_a.title);
     const fileName = `arkhe_preflight_report_${slug}_v${ctx.appVersion}.json`;
     const json = this.serializeJsonReport(ctx);
-    this.triggerBlobDownload(json, fileName, 'application/json;charset=utf-8');
+    triggerSharedBlobDownload(json, 'application/json;charset=utf-8', fileName);
     return fileName;
   }
 
@@ -142,7 +143,7 @@ export class ReportExportService {
     const slug = sanitizeFileSlug(ctx.ledger.target_a.title);
     const fileName = `arkhe_preflight_report_${slug}_v${ctx.appVersion}.csv`;
     const csv = this.serializeCsvReport(ctx);
-    this.triggerBlobDownload(csv, fileName, 'text/csv;charset=utf-8');
+    triggerSharedBlobDownload(csv, 'text/csv;charset=utf-8', fileName);
     return fileName;
   }
 
@@ -202,7 +203,7 @@ export class ReportExportService {
     fileName: string,
   ): void {
     const blob = format === 'json' ? this.createJsonBlob(report) : this.createCsvBlob(report);
-    this.triggerRawBlobDownload(blob, fileName);
+    triggerSharedBlobDownload(blob, blob.type, fileName);
   }
 
   buildPrintableReportFragment(ctx: ReportExportContext): DocumentFragment {
@@ -362,27 +363,5 @@ export class ReportExportService {
 
     window.addEventListener('afterprint', cleanup);
     window.print();
-  }
-
-  private triggerBlobDownload(content: string, fileName: string, mimeType: string): void {
-    if (typeof document === 'undefined' || typeof URL === 'undefined') {
-      return;
-    }
-    const blob = new Blob([content], {type: mimeType});
-    this.triggerRawBlobDownload(blob, fileName);
-  }
-
-  private triggerRawBlobDownload(blob: Blob, fileName: string): void {
-    if (typeof document === 'undefined' || typeof URL === 'undefined') {
-      return;
-    }
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement('a');
-    anchor.setAttribute('href', url);
-    anchor.setAttribute('download', fileName);
-    document.body.appendChild(anchor);
-    anchor.click();
-    anchor.remove();
-    URL.revokeObjectURL(url);
   }
 }

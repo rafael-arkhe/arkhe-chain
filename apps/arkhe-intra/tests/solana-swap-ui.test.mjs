@@ -398,13 +398,17 @@ test('SolanaSwapVerifier sincroniza URL, trata teclado no tablist e oferece Copy
   assert.equal(comp.includes('handleTabKeyDown'), false, 'manual handleTabKeyDown must be removed in favor of Radix Tabs');
   assert.equal(comp.includes('tabRefs'), false, 'manual tabRefs must be removed in favor of Radix Tabs');
 
-  // 3. Ações de copiar (CopyButton) e exportar .json (Blob + createObjectURL + revokeObjectURL)
+  // 3. Ações de copiar (CopyButton) e exportar .json (triggerBlobDownload compartilhado)
   assert.ok(comp.includes("from './copy-button'"), 'SolanaSwapVerifier must reuse CopyButton from ./copy-button');
   assert.ok(comp.includes('<CopyButton'), 'verified result must render CopyButton');
   assert.ok(comp.includes('Baixar JSON'), 'verified result must render Baixar JSON button');
-  assert.ok(comp.includes('new Blob('), 'JSON export must build a Blob');
-  assert.ok(comp.includes('URL.createObjectURL('), 'JSON export must create an object URL');
-  assert.ok(comp.includes('URL.revokeObjectURL('), 'JSON export must revoke the object URL');
+  assert.ok(
+    comp.includes("from '@arkhe/offline-web-policy/blob-download'"),
+    'JSON export must import shared triggerBlobDownload from @arkhe/offline-web-policy/blob-download',
+  );
+  assert.ok(comp.includes('triggerBlobDownload('), 'JSON export must delegate to shared triggerBlobDownload');
+  assert.equal(comp.includes('URL.createObjectURL('), false, 'JSON export must not duplicate inline URL.createObjectURL');
+  assert.equal(comp.includes('URL.revokeObjectURL('), false, 'JSON export must not revoke object URL inline');
   assert.ok(
     comp.includes('buildSolanaSwapExportFilename(receiptId)'),
     'JSON export must derive filename via buildSolanaSwapExportFilename(receiptId)',
