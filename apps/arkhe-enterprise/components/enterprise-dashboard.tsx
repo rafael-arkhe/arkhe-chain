@@ -143,12 +143,15 @@ function EvidenceDialog({
             type="button"
             className="ent-text-link"
             aria-expanded={technical}
+            aria-controls={technical ? `ent-technical-json-${document.id}` : undefined}
             onClick={() => setTechnical(value => !value)}
           >
             {technical ? 'Ocultar' : 'Mostrar'} resultado técnico JSON
           </button>
           {technical ? (
-            <pre aria-label="Resultado da verificação">{JSON.stringify(query.data, null, 2)}</pre>
+            <pre id={`ent-technical-json-${document.id}`} aria-label="Resultado da verificação">
+              {JSON.stringify(query.data, null, 2)}
+            </pre>
           ) : null}
         </>
       )}

@@ -222,6 +222,7 @@ import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
                       type="button"
                       [attr.data-testid]="'c2pa-assertions-toggle-' + card.target"
                       [attr.aria-expanded]="card.assertionsExpanded"
+                      [attr.aria-controls]="card.assertionsExpanded ? 'c2pa-assertions-panel-' + card.target : null"
                       (click)="toggleAssertions(card.target)"
                       class="w-full px-4 py-2.5 flex items-center justify-between text-left hover:bg-slate-900/80 focus:outline-none focus:ring-2 focus:ring-inset focus:ring-cyan-400 transition-colors cursor-pointer">
                       <span class="text-xs font-semibold text-slate-200">
@@ -237,6 +238,7 @@ import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
 
                     @if (card.assertionsExpanded) {
                       <div
+                        [id]="'c2pa-assertions-panel-' + card.target"
                         [attr.data-testid]="'c2pa-assertions-list-' + card.target"
                         class="border-t border-slate-800 divide-y divide-slate-800/80">
                         @if (manifest.assertions.length === 0) {
