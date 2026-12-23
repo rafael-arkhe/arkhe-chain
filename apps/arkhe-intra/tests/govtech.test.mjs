@@ -136,45 +136,80 @@ test('GovTech: authenticated, signed, durable local workflow',async t=>{
   const execOther=await action(other,'owner','execute');assert.equal(execOther.status,200,execOther.value.error);
   assert.equal(execOther.value.status,'executed');
  });
+ await t.test('rejects raw CPF/email in gov_cases payload',async()=>{
+  const casesBefore=db().prepare('SELECT COUNT(*) AS n FROM gov_cases').get().n;
+  const eventsBefore=db().prepare('SELECT COUNT(*) AS n FROM gov_events').get().n;
+  const piiPayloads=[
+   {title:'Solicitação do cidadão 123.456.789-01'},
+   {reference:'CPF-123.456.789-01'},
+   {body:'Atendimento referente ao CPF 123.456.789-01 no protocolo local.'},
+   {body:'Atendimento referente ao titular 52998224725 no protocolo local.'},
+   {body:'Atendimento com CPF 12345678901 no protocolo local.'},
+   {items:[{label:'Reembolso titular 123.456.789-01',amount:1000}]},
+   {title:'Contato cidadao.teste@exemplo.gov.br para triagem'},
+   {body:'Enviar comprovante para cidadao.teste@exemplo.gov.br após conferência.'},
+   {items:[{label:'Notificação cidadao@exemplo.gov.br',amount:1000}]},
+  ];
+  for(const override of piiPayloads){
+   const res=await request('govtech/cases','author',{...proposal,...override});
+   assert.equal(res.status,400,`esperado HTTP 400 para payload com PII: ${JSON.stringify(override)}`);
+  }
+  assert.equal(db().prepare('SELECT COUNT(*) AS n FROM gov_cases').get().n,casesBefore);
+  assert.equal(db().prepare('SELECT COUNT(*) AS n FROM gov_events').get().n,eventsBefore);
+  // Também bloqueia CPF/e-mail em plano de piloto sem alterar schema append-only de gov_events
+  const currentPlan=(await request('govtech','owner')).value.pilot;
+  assert.equal((await request('govtech/pilot','owner',{...currentPlan,owner:'titular@exemplo.gov.br'})).status,400);
+  assert.equal((await request('govtech/pilot','owner',{...currentPlan,notes:'Contato CPF 123.456.789-01'})).status,400);
+  const cols=db().prepare('PRAGMA table_info(gov_events)').all().map(col=>col.name);
+  assert.deepEqual(cols,['seq','case_id','payload','previous','hash']);
+  assert.throws(()=>db().exec("DELETE FROM gov_events"),/append only/);
+ });
 });
 
-test('GovTech: redacts PII before append-only persistence and enforces retention boundary',async()=>{
+test('GovTech: blocks explicit CPF/email fail-closed, redacts residual PII and enforces retention boundary',async()=>{
  assert.equal(govtechRetentionPolicy.policyStatus,'enforced');
  const rawCpf='123.456.789-01';
  const rawCnpj='12.345.678/0001-99';
  const rawEmail='titular.lgpd@exemplo.gov.br';
  const rawPhone='(11) 98765-4321';
 
+ // CPF e e-mail explícitos são bloqueados fail-closed (HTTP 400) na entrada
+ assert.equal((await request('govtech/cases','author',{...proposal,title:`Atendimento cidadão CPF ${rawCpf}`})).status,400);
+ assert.equal((await request('govtech/cases','author',{...proposal,body:`Contato do titular ${rawEmail} para retorno.`})).status,400);
+
+ // CNPJ e telefone residuais são redigidos antes da persistência append-only
  const created=await request('govtech/cases','author',{
   ...proposal,
-  title:`Atendimento cidadão CPF ${rawCpf}`,
+  title:`Atendimento fornecedor ${rawCnpj}`,
   reference:`PROC-${rawCnpj}`,
-  body:`Contato do titular ${rawEmail} telefone ${rawPhone} com CPF ${rawCpf} e CNPJ ${rawCnpj}.`,
-  items:[{label:`Reembolso titular ${rawEmail} tel ${rawPhone}`,amount:15000}],
+  body:`Contato comercial telefone ${rawPhone} com CNPJ ${rawCnpj} para conferência.`,
+  items:[{label:`Reembolso fornecedor ${rawCnpj} tel ${rawPhone}`,amount:15000}],
   retentionDays:30,
  });
  assert.equal(created.status,201,created.value.error);
  const piiCase=created.value;
 
- assert.ok(piiCase.title.includes('[REDACTED_CPF]'));
+ assert.ok(piiCase.title.includes('[REDACTED_CNPJ]'));
  assert.ok(piiCase.reference.includes('[REDACTED_CNPJ]'));
- assert.ok(piiCase.body.includes('[REDACTED_EMAIL]'));
+ assert.ok(piiCase.body.includes('[REDACTED_CNPJ]'));
  assert.ok(piiCase.body.includes('[REDACTED_PHONE]'));
- assert.ok(piiCase.items[0].label.includes('[REDACTED_EMAIL]'));
+ assert.ok(piiCase.items[0].label.includes('[REDACTED_CNPJ]'));
  assert.ok(piiCase.items[0].label.includes('[REDACTED_PHONE]'));
  assert.ok(piiCase.expiresAt);
  assert.match(piiCase.subjectPseudonym,/^sub_[a-f0-9]{32}$/);
 
- // Submete e rejeita com PII no motivo para validar redação em gov_events
+ // Submete e valida bloqueio fail-closed de CPF/e-mail e redação de telefone/CNPJ na rejeição
  const submitted=await action(piiCase,'author','submit');
  assert.equal(submitted.status,200,submitted.value.error);
+ assert.equal((await action(submitted.value,'reviewer','reject',{
+  reason:`Devolvido ao contato ${rawEmail} CPF ${rawCpf}.`,
+ })).status,400);
  const rejected=await action(submitted.value,'reviewer','reject',{
-  reason:`Devolvido ao contato ${rawEmail} / ${rawPhone} CPF ${rawCpf}.`,
+  reason:`Devolvido ao fornecedor ${rawCnpj} telefone ${rawPhone}.`,
  });
  assert.equal(rejected.status,200,rejected.value.error);
- assert.ok(rejected.value.rejection.includes('[REDACTED_EMAIL]'));
+ assert.ok(rejected.value.rejection.includes('[REDACTED_CNPJ]'));
  assert.ok(rejected.value.rejection.includes('[REDACTED_PHONE]'));
- assert.ok(rejected.value.rejection.includes('[REDACTED_CPF]'));
 
  // Nenhum dado pessoal bruto pode existir em gov_cases, gov_journal ou gov_events
  const rawCaseRow=db().prepare('SELECT value, expires_at FROM gov_cases WHERE id=?').get(piiCase.id);
