@@ -18,6 +18,32 @@ spec:
       targetPort: monitor
       protocol: TCP
 ---
+apiVersion: v1
+kind: Service
+metadata:
+  name: arkhe-nats-headless
+  namespace: arkhe-verify-cloud
+  labels:
+    app: arkhe-nats
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app: arkhe-nats
+  ports:
+    - name: client
+      port: 4222
+      targetPort: client
+      protocol: TCP
+    - name: cluster
+      port: 6222
+      targetPort: cluster
+      protocol: TCP
+    - name: monitor
+      port: 8222
+      targetPort: monitor
+      protocol: TCP
+---
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -26,8 +52,9 @@ metadata:
   labels:
     app: arkhe-nats
 spec:
-  serviceName: arkhe-nats
-  replicas: 1
+  serviceName: arkhe-nats-headless
+  podManagementPolicy: Parallel
+  replicas: 3
   selector:
     matchLabels:
       app: arkhe-nats
@@ -48,6 +75,13 @@ spec:
         fsGroup: 65534
         seccompProfile:
           type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: arkhe-nats
       containers:
         - name: nats
           image: nats:2.10-alpine@sha256:b83efabe3e7def1e0a4a31ec6e078999bb17c80363f881df35edc70fcb6bb927
@@ -56,9 +90,15 @@ spec:
             - "--store_dir=/data/jetstream"
             - "--http_port=8222"
             - "--port=4222"
+            - "--cluster_name=arkhe-nats"
+            - "--cluster=nats://0.0.0.0:6222"
+            - "--routes=nats://arkhe-nats-0.arkhe-nats-headless.arkhe-verify-cloud.svc.cluster.local:6222,nats://arkhe-nats-1.arkhe-nats-headless.arkhe-verify-cloud.svc.cluster.local:6222,nats://arkhe-nats-2.arkhe-nats-headless.arkhe-verify-cloud.svc.cluster.local:6222"
           ports:
             - name: client
               containerPort: 4222
+              protocol: TCP
+            - name: cluster
+              containerPort: 6222
               protocol: TCP
             - name: monitor
               containerPort: 8222
@@ -99,6 +139,19 @@ spec:
           requests:
             storage: 10Gi
 ---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: arkhe-nats
+  namespace: arkhe-verify-cloud
+  labels:
+    app: arkhe-nats
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: arkhe-nats
+---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -116,12 +169,16 @@ spec:
         - podSelector:
             matchLabels:
               app: arkhe-verify-api
-        - podSelector:
-            matchLabels:
-              app: arkhe-billing-api
       ports:
         - protocol: TCP
           port: 4222
+    - from:
+        - podSelector:
+            matchLabels:
+              app: arkhe-nats
+      ports:
+        - protocol: TCP
+          port: 6222
     - from:
         - namespaceSelector:
             matchLabels:
@@ -130,6 +187,13 @@ spec:
         - protocol: TCP
           port: 8222
   egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: arkhe-nats
+      ports:
+        - protocol: TCP
+          port: 6222
     - to:
         - namespaceSelector: {}
           podSelector:

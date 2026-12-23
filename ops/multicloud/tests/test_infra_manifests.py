@@ -3238,7 +3238,144 @@ class InfraManifestTests(unittest.TestCase):
             "networkpolicy.yaml deve restringir egress de DB ao Pooler (cnpg.io/poolerName: arkhe-postgres-pooler-rw, TCP 6432)",
         )
 
-        # 4. validate_cloud_manifests.py executa sem falhas
+        # 4. NATS JetStream HA (3 réplicas, headless DNS, porta 6222, PDB minAvailable: 2,
+        # spread zonal, sem arkhe-billing-api) e ausência de conflito spec.replicas vs HPA
+        nats_path = cloud_dir / "nats-jetstream.yaml"
+        hpa_pdb_path = cloud_dir / "hpa-pdb.yaml"
+        for path in (nats_path, hpa_pdb_path):
+            self.assertTrue(
+                path.is_file(), f"Arquivo obrigatório ausente: {path.relative_to(ROOT)}"
+            )
+            self.assertNotIn(
+                b"\r\n",
+                path.read_bytes(),
+                f"Arquivo contém terminadores CRLF: {path.relative_to(ROOT)}",
+            )
+
+        self.assertNotIn(
+            "replicas",
+            deploy.get("spec", {}),
+            "deployment.yaml não deve fixar spec.replicas quando hpa-pdb.yaml define HPA para arkhe-verify-api",
+        )
+        hpa_docs = [
+            doc
+            for doc in yaml.safe_load_all(hpa_pdb_path.read_text(encoding="utf-8"))
+            if isinstance(doc, dict)
+        ]
+        hpa = next((d for d in hpa_docs if d.get("kind") == "HorizontalPodAutoscaler"), None)
+        self.assertIsNotNone(hpa, "hpa-pdb.yaml deve declarar HorizontalPodAutoscaler")
+        self.assertEqual(
+            hpa.get("spec", {}).get("scaleTargetRef", {}).get("name"),
+            "arkhe-verify-api",
+        )
+
+        val_spec = importlib.util.spec_from_file_location(
+            "validate_cloud_manifests_contract", validator_path
+        )
+        self.assertIsNotNone(val_spec)
+        self.assertIsNotNone(val_spec.loader)
+        val_mod = importlib.util.module_from_spec(val_spec)
+        sys.modules[val_spec.name] = val_mod
+        try:
+            val_spec.loader.exec_module(val_mod)
+        finally:
+            sys.modules.pop(val_spec.name, None)
+
+        self.assertEqual(
+            val_mod.check_nats_jetstream_ha(nats_path),
+            [],
+            "nats-jetstream.yaml deve atender ao contrato HA de 3 nós",
+        )
+        self.assertEqual(
+            val_mod.check_deployment_hpa_replicas_conflict(deploy_path, hpa_pdb_path),
+            [],
+            "deployment.yaml não deve conflitar com HorizontalPodAutoscaler em hpa-pdb.yaml",
+        )
+
+        # Testes negativos/consumidor (fail-closed) para regressões de HA e HPA
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            base_nats_docs = [
+                doc
+                for doc in yaml.safe_load_all(nats_path.read_text(encoding="utf-8"))
+                if isinstance(doc, dict)
+            ]
+
+            def _write_yaml_docs(target: Path, docs_list: list[dict]) -> Path:
+                target.write_text(
+                    yaml.safe_dump_all(docs_list, sort_keys=False),
+                    encoding="utf-8",
+                )
+                return target
+
+            with self.subTest("nats_replicas_lt_3_fails"):
+                mutated = yaml.safe_load_all(nats_path.read_text(encoding="utf-8"))
+                mutated_docs = [d for d in mutated if isinstance(d, dict)]
+                for d in mutated_docs:
+                    if d.get("kind") == "StatefulSet":
+                        d["spec"]["replicas"] = 1
+                errs = val_mod.check_nats_jetstream_ha(
+                    _write_yaml_docs(tmp / "nats-low-replicas.yaml", mutated_docs)
+                )
+                self.assertTrue(
+                    any("replicas" in e for e in errs),
+                    f"Esperado erro para replicas < 3, obtido: {errs}",
+                )
+
+            with self.subTest("nats_missing_pdb_fails"):
+                no_pdb = [d for d in base_nats_docs if d.get("kind") != "PodDisruptionBudget"]
+                errs = val_mod.check_nats_jetstream_ha(
+                    _write_yaml_docs(tmp / "nats-no-pdb.yaml", no_pdb)
+                )
+                self.assertTrue(
+                    any("PodDisruptionBudget" in e for e in errs),
+                    f"Esperado erro sem PodDisruptionBudget, obtido: {errs}",
+                )
+
+            with self.subTest("nats_missing_zone_spread_fails"):
+                mutated_docs = [
+                    d
+                    for d in yaml.safe_load_all(nats_path.read_text(encoding="utf-8"))
+                    if isinstance(d, dict)
+                ]
+                for d in mutated_docs:
+                    if d.get("kind") == "StatefulSet":
+                        d["spec"]["template"]["spec"].pop("topologySpreadConstraints", None)
+                errs = val_mod.check_nats_jetstream_ha(
+                    _write_yaml_docs(tmp / "nats-no-spread.yaml", mutated_docs)
+                )
+                self.assertTrue(
+                    any("topologySpreadConstraints" in e for e in errs),
+                    f"Esperado erro sem topologySpreadConstraints zonal, obtido: {errs}",
+                )
+
+            with self.subTest("nats_retired_billing_api_fails"):
+                mutated_text = nats_path.read_text(encoding="utf-8") + "\n# arkhe-billing-api\n"
+                retired_path = tmp / "nats-billing.yaml"
+                retired_path.write_text(mutated_text, encoding="utf-8")
+                errs = val_mod.check_nats_jetstream_ha(retired_path)
+                self.assertTrue(
+                    any("arkhe-billing-api" in e for e in errs),
+                    f"Esperado erro ao referenciar arkhe-billing-api, obtido: {errs}",
+                )
+
+            with self.subTest("deployment_reintroducing_replicas_with_hpa_fails"):
+                mutated_deploy = yaml.safe_load(deploy_path.read_text(encoding="utf-8"))
+                mutated_deploy["spec"]["replicas"] = 3
+                conflict_deploy_path = tmp / "deployment-conflict.yaml"
+                conflict_deploy_path.write_text(
+                    yaml.safe_dump(mutated_deploy, sort_keys=False),
+                    encoding="utf-8",
+                )
+                errs = val_mod.check_deployment_hpa_replicas_conflict(
+                    conflict_deploy_path, hpa_pdb_path
+                )
+                self.assertTrue(
+                    any("spec.replicas" in e for e in errs),
+                    f"Esperado erro ao reintroduzir spec.replicas com HPA ativo, obtido: {errs}",
+                )
+
+        # 5. validate_cloud_manifests.py executa sem falhas
         val_res = subprocess.run(
             [sys.executable, "-B", str(validator_path)],
             capture_output=True,
