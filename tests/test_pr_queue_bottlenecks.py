@@ -6,6 +6,7 @@ import json
 import subprocess
 import sys
 import tempfile
+import tomllib
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -1011,3 +1012,24 @@ def test_collect_github_queue_fetches_files_and_recent_merged_prs(monkeypatch: o
     assert report.ranked_bottlenecks[0].number == 1698
     assert report.ranked_bottlenecks[0].superseded_by == (1682,)
     assert "SUPERSEDED_BY_MERGED_PR" in report.ranked_bottlenecks[0].bottlenecks
+
+
+def test_default_repos_covers_architecture_registry_repositories() -> None:
+    """Garante que DEFAULT_REPOS cobre todos os repositórios canônicos de architecture-registry.toml."""
+    registry_path = ROOT / "architecture-registry.toml"
+    with registry_path.open("rb") as fh:
+        registry = tomllib.load(fh)
+
+    repositories_section = registry.get("repositories", {})
+    registry_repos = {
+        entry["repo"]
+        for entry in repositories_section.values()
+        if isinstance(entry, dict) and isinstance(entry.get("repo"), str)
+    }
+
+    assert "rafael-arkhe/arkhe-solana" in registry_repos
+    missing = sorted(registry_repos - set(auditor.DEFAULT_REPOS))
+    assert not missing, (
+        f"pr_queue_bottlenecks.DEFAULT_REPOS omite repositórios canônicos de "
+        f"architecture-registry.toml: {missing}"
+    )
