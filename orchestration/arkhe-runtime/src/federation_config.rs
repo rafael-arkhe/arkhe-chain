@@ -136,6 +136,15 @@ pub enum FederationError {
     SeamS7RevocationFailed { reason: String },
     #[error("FAIL_CLOSED: fleet OOD demotion hook report failed: {reason}")]
     FleetOodReportFailed { reason: String },
+    #[error(
+        "FAIL_CLOSED: HOLD por orçamento/SLA de escalação humana excedido ({reason}; pendentes={pending_escalations}, limite_janela={max_escalations_per_window}, sla_s={review_sla_secs})"
+    )]
+    HumanEscalationHold {
+        reason: String,
+        pending_escalations: usize,
+        max_escalations_per_window: u32,
+        review_sla_secs: u64,
+    },
 }
 
 /// Configuração do `OperationalEnvelope` publicado no contrato `SeamS7AuthorityVerifier.sol`
@@ -647,6 +656,7 @@ impl FederationError {
             Self::SeamS7PublicationFailed { .. } => "SEAM_S7_PUBLICATION_FAILED",
             Self::SeamS7RevocationFailed { .. } => "SEAM_S7_REVOCATION_FAILED",
             Self::FleetOodReportFailed { .. } => "FLEET_OOD_REPORT_FAILED",
+            Self::HumanEscalationHold { .. } => "HUMAN_ESCALATION_HOLD",
         }
     }
 }

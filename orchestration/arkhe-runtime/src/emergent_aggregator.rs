@@ -19,6 +19,155 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 
+/// Limite padrão de janela (em segundos) para controle de escalações humanas (1 hora).
+pub const DEFAULT_HUMAN_ESCALATION_WINDOW_SECS: u64 = 3_600;
+
+/// Limite padrão de escalações humanas permitidas por janela antes de transitar para `HOLD`.
+pub const DEFAULT_HUMAN_ESCALATION_MAX_PER_WINDOW: u32 = 10;
+
+/// SLA padrão (em segundos) de revisão humana antes de transitar para `HOLD` fail-closed (15 min).
+pub const DEFAULT_HUMAN_REVIEW_SLA_SECS: u64 = 900;
+
+/// Orçamento de janela e SLA de revisão humana que protege emissões `AuthorityToken` / `E_EXEC`.
+///
+/// Quando a quantidade de escalações humanas na janela ativa excede `max_escalations_per_window`
+/// ou qualquer escalação pendente ultrapassa `review_sla_secs`, o coordenador L10 deve transitar
+/// em modo fail-closed para `HOLD` (`OodHoldState::OodHold`) e bloquear novas emissões.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HumanEscalationBudget {
+    /// Duração da janela temporal de contagem de escalações humanas (em segundos, > 0).
+    pub window_duration_secs: u64,
+    /// Número máximo de escalações humanas permitidas na janela ativa (> 0).
+    pub max_escalations_per_window: u32,
+    /// SLA máximo (em segundos) para conclusão da revisão humana de escalações pendentes (> 0).
+    pub review_sla_secs: u64,
+}
+
+impl Default for HumanEscalationBudget {
+    fn default() -> Self {
+        Self {
+            window_duration_secs: DEFAULT_HUMAN_ESCALATION_WINDOW_SECS,
+            max_escalations_per_window: DEFAULT_HUMAN_ESCALATION_MAX_PER_WINDOW,
+            review_sla_secs: DEFAULT_HUMAN_REVIEW_SLA_SECS,
+        }
+    }
+}
+
+impl HumanEscalationBudget {
+    /// Valida invariantes fail-closed do orçamento de escalação humana.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.window_duration_secs == 0 {
+            return Err("FAIL_CLOSED: window_duration_secs deve ser > 0".into());
+        }
+        if self.max_escalations_per_window == 0 {
+            return Err("FAIL_CLOSED: max_escalations_per_window deve ser > 0".into());
+        }
+        if self.review_sla_secs == 0 {
+            return Err("FAIL_CLOSED: review_sla_secs deve ser > 0".into());
+        }
+        Ok(())
+    }
+
+    /// Carrega limites de [`HumanEscalationBudget`] via variáveis de ambiente em modo fail-closed.
+    pub fn from_env() -> Result<Self, String> {
+        let mut budget = Self::default();
+        if let Ok(raw) = std::env::var("ARKHE_HUMAN_ESCALATION_WINDOW_SECS") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let parsed = trimmed.parse::<u64>().map_err(|e| {
+                    format!(
+                        "FAIL_CLOSED: valor inválido em ARKHE_HUMAN_ESCALATION_WINDOW_SECS: {e}"
+                    )
+                })?;
+                if parsed == 0 {
+                    return Err(
+                        "FAIL_CLOSED: ARKHE_HUMAN_ESCALATION_WINDOW_SECS deve ser > 0".into(),
+                    );
+                }
+                budget.window_duration_secs = parsed;
+            }
+        }
+        if let Ok(raw) = std::env::var("ARKHE_HUMAN_ESCALATION_MAX_PER_WINDOW") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let parsed = trimmed.parse::<u32>().map_err(|e| {
+                    format!(
+                        "FAIL_CLOSED: valor inválido em ARKHE_HUMAN_ESCALATION_MAX_PER_WINDOW: {e}"
+                    )
+                })?;
+                if parsed == 0 {
+                    return Err(
+                        "FAIL_CLOSED: ARKHE_HUMAN_ESCALATION_MAX_PER_WINDOW deve ser > 0".into(),
+                    );
+                }
+                budget.max_escalations_per_window = parsed;
+            }
+        }
+        if let Ok(raw) = std::env::var("ARKHE_HUMAN_REVIEW_SLA_SECS") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let parsed = trimmed.parse::<u64>().map_err(|e| {
+                    format!("FAIL_CLOSED: valor inválido em ARKHE_HUMAN_REVIEW_SLA_SECS: {e}")
+                })?;
+                if parsed == 0 {
+                    return Err("FAIL_CLOSED: ARKHE_HUMAN_REVIEW_SLA_SECS deve ser > 0".into());
+                }
+                budget.review_sla_secs = parsed;
+            }
+        }
+        budget.validate()?;
+        Ok(budget)
+    }
+}
+
+/// Estado discreto do controle de escalação humana no coordenador L10.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HumanEscalationStatus {
+    /// Dentro do orçamento de janela e do SLA de revisão humana.
+    Nominal,
+    /// Orçamento de janela ou SLA de revisão humana excedido — emissão `AuthorityToken` / `E_EXEC` bloqueada (`HOLD`).
+    Hold,
+}
+
+/// Veredito determinístico da avaliação de orçamento de escalação humana.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HumanEscalationVerdict {
+    /// `true` somente quando `status == HumanEscalationStatus::Nominal`.
+    pub allowed: bool,
+    /// Estado discreto resultante (`Nominal` ou `Hold`).
+    pub status: HumanEscalationStatus,
+    /// Motivo canônico da decisão (`"OK"` ou razão do bloqueio `HOLD`).
+    pub reason: String,
+    /// Quantidade de escalações registradas na janela ativa.
+    pub escalations_in_window: u32,
+    /// Limite máximo configurado de escalações na janela ativa.
+    pub max_escalations_per_window: u32,
+    /// Quantidade atual de escalações aguardando revisão humana.
+    pub pending_escalations: usize,
+    /// Idade (em segundos) da escalação pendente mais antiga.
+    pub oldest_pending_age_secs: u64,
+    /// SLA máximo configurado (em segundos) para revisão humana.
+    pub review_sla_secs: u64,
+}
+
+/// Contrato fail-closed de controle de janela e SLA de revisão humana para o coordenador L10.
+pub trait HumanEscalationController: Send + Sync {
+    /// Retorna a configuração [`HumanEscalationBudget`] ativa.
+    fn budget(&self) -> &HumanEscalationBudget;
+
+    /// Registra uma nova escalação humana na janela ativa e retorna o veredito resultante.
+    fn record_escalation(&self, escalation_id: &str, now_unix: i64) -> HumanEscalationVerdict;
+
+    /// Marca uma escalação pendente como revisada/resolvida por operador humano.
+    fn resolve_escalation(&self, escalation_id: &str) -> Result<bool, String>;
+
+    /// Avalia em modo fail-closed se novas emissões `AuthorityToken` / `E_EXEC` podem prosseguir.
+    fn evaluate_admission(&self, now_unix: i64) -> HumanEscalationVerdict;
+
+    /// Libera explicitamente um `HOLD` travado somente quando janela e SLA estiverem saudáveis.
+    fn release_hold(&self, now_unix: i64) -> Result<HumanEscalationVerdict, String>;
+}
+
 /// Policy budget governing aggregate emergent effects across fleet instances in a causal window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmergentPolicyBudget {
@@ -30,6 +179,8 @@ pub struct EmergentPolicyBudget {
     pub max_blast_radius_bps: u32,
     /// Maximum tolerated logical clock regression / skew before failing closed.
     pub max_clock_skew: u64,
+    /// Orçamento de escalações humanas na janela e SLA de revisão humana (`HOLD` fail-closed).
+    pub human_escalation: HumanEscalationBudget,
 }
 
 impl Default for EmergentPolicyBudget {
@@ -39,6 +190,7 @@ impl Default for EmergentPolicyBudget {
             max_resource_e6: 1_000_000,
             max_blast_radius_bps: 10_000,
             max_clock_skew: 64,
+            human_escalation: HumanEscalationBudget::default(),
         }
     }
 }
@@ -95,6 +247,7 @@ impl EmergentPolicyBudget {
                 budget.max_clock_skew = parsed;
             }
         }
+        budget.human_escalation = HumanEscalationBudget::from_env()?;
         Ok(budget)
     }
 }

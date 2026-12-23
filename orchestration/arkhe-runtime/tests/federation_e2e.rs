@@ -2025,6 +2025,7 @@ async fn federated_work_blocks_fail_closed_on_emergent_effect_violation() {
         max_resource_e6: 1_500_000,
         max_blast_radius_bps: 6_000,
         max_clock_skew: 64,
+        ..EmergentPolicyBudget::default()
     }));
     let heavy_profile = EffectProfile {
         risk_cost_e6: 900_000,
@@ -2773,6 +2774,7 @@ async fn runtime_binary_wires_quarantine_fanout_and_durable_audit() {
         max_resource_e6: 1_000_000,
         max_blast_radius_bps: 5_000,
         max_clock_skew: 64,
+        ..EmergentPolicyBudget::default()
     };
     let shared_agg = Arc::new(FleetEmergentEffectAggregator::new(shared_budget.clone()));
     let coord_b = FederationCoordinator::try_new_production(cfg_b, Some(shared_agg.clone()))
