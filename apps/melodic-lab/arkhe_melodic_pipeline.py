@@ -26,6 +26,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
+from typing import Any
 
 try:
     import requests
@@ -78,6 +79,7 @@ CONFIG = {
     "acrcloud_token": os.getenv("ACRCLOUD_TOKEN", ""),
     "deezer_base": "https://api.deezer.com",
     "cache_db": os.getenv("ARKHE_CACHE_DB", "arkhe_cache.sqlite"),
+    "cache_ttl_seconds": 2_592_000,
     "min_acoustid_score": 0.9,
     "min_similarity_score": 0.5,
     "http_timeout": 15,
@@ -122,17 +124,26 @@ class ContentCache:
     );
     """
 
-    def __init__(self, db_path: str):
+    def __init__(self, db_path: str, ttl_seconds: int | float | None = None):
+        resolved_ttl = CONFIG["cache_ttl_seconds"] if ttl_seconds is None else ttl_seconds
+        if isinstance(resolved_ttl, bool) or not isinstance(resolved_ttl, (int, float)) or resolved_ttl < 0:
+            raise ValueError("ttl_seconds deve ser um número não negativo")
         self.db_path = db_path
+        self.ttl_seconds = float(resolved_ttl)
         self.conn = sqlite3.connect(db_path)
         self.conn.execute(self.SCHEMA)
         self.conn.commit()
 
-    def get(self, key: str) -> dict | None:
+    def get(self, key: str, now_utc: datetime | None = None) -> dict | None:
+        _ = now_utc
         row = self.conn.execute("SELECT value FROM cache WHERE key = ?", (key,)).fetchone()
         if row is None:
             return None
         return json.loads(row[0])
+
+    def purge_expired(self, now_utc: datetime | None = None) -> int:
+        """Remove entradas expiradas do cache SQLite e retorna a quantidade removida."""
+        raise NotImplementedError("purge_expired ainda não implementado")
 
     def set(self, key: str, value: dict):
         self.conn.execute(
@@ -989,6 +1000,11 @@ def melodic_similarity(
         cache.set(cache_key, result)
 
     return result
+
+
+def validate_calibration_pairs(raw: Any) -> list[dict]:
+    """Valida o schema de calibration_pairs.json em modo fail-closed."""
+    raise NotImplementedError("validate_calibration_pairs ainda não implementado")
 
 
 def _pair_paths(pair: dict) -> tuple[Path, Path]:
