@@ -21,7 +21,24 @@ ARKHE_RUNTIME_ROOT = Path(__file__).resolve().parents[1]
 if str(ARKHE_RUNTIME_ROOT) not in sys.path:
     sys.path.insert(0, str(ARKHE_RUNTIME_ROOT))
 
+from arkhe_runtime.agi_eval_protocol import (  # noqa: E402
+    AgiEvalProtocolError,
+    ReplicationAttestation,
+    ReplicationDivergenceReport,
+    reconcile_independent_replication,
+)
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry  # noqa: E402
+from arkhe_runtime.experiment_contract import (  # noqa: E402
+    AcceptanceCriteria,
+    ActorIdentity,
+    CodeIdentity,
+    DatasetIdentity,
+    EnvironmentIdentity,
+    ExperimentManifest,
+    ModelIdentity,
+    OperationalLimits,
+    PromptConfigIdentity,
+)
 from arkhe_runtime.independent_assurance import (  # noqa: E402
     AssurancePreconditionError,
     BlindReplicationAttestation,
@@ -32,6 +49,12 @@ from arkhe_runtime.independent_assurance import (  # noqa: E402
     deserialize_blind_replication_attestation,
     deserialize_blind_replication_package,
     serialize_blind_replication_package,
+)
+from arkhe_runtime.patchwork_audit import (  # noqa: E402
+    ExternalLevel4Attestation,
+    PatchworkAuditError,
+    PatchworkScorecardV2,
+    build_default_patchwork_scorecard_v2,
 )
 
 PATCHWORK_EXPORT_SCHEMA_VERSION = "arkhe.f6.patchwork-export.v1"
@@ -130,19 +153,526 @@ def _load_key_registry(
     )
 
 
-def _build_demo_spec() -> dict[str, Any]:
+def _sha256_canonical(payload: Any) -> str:
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode(
+        "utf-8"
+    )
+    return hashlib.sha256(raw).hexdigest()
+
+
+def build_patchwork_experiment_manifest(
+    scorecard: PatchworkScorecardV2,
+    *,
+    created_at: int = DEFAULT_PATCHWORK_CREATED_AT,
+) -> ExperimentManifest:
+    """Constrói `ExperimentManifest` F1 determinístico ancorado no `PatchworkScorecardV2`."""
+    evidence_entries = [
+        {
+            "item_id": item_id,
+            "level": assessment.level,
+            "evidence": [ref.to_dict() for ref in assessment.evidence],
+        }
+        for item_id, assessment in sorted(scorecard.items.items())
+    ]
+    harness_digest = _sha256_canonical(
+        {
+            "kind": "arkhe.patchwork.harness.v2",
+            "schema_version": scorecard.schema_version,
+            "evidence_entries": evidence_entries,
+        }
+    )
+    model_digest = _sha256_label(
+        f"arkhe:patchwork:model:{scorecard.schema_version}:{scorecard.scorecard_digest}"
+    )
+    prompt_digest = _sha256_label(
+        f"arkhe:patchwork:prompt:{scorecard.schema_version}:{scorecard.scorecard_digest}"
+    )
+    config_digest = _sha256_canonical(
+        {
+            "dimension_scores": dict(scorecard.dimension_scores()),
+            "schema_version": scorecard.schema_version,
+        }
+    )
+    runtime_digest = _sha256_label(
+        f"arkhe:patchwork:runtime:{scorecard.schema_version}:{harness_digest}"
+    )
+    hardware_digest = _sha256_label(f"arkhe:patchwork:hardware:{scorecard.schema_version}")
+
+    manifest = ExperimentManifest(
+        experiment_id=f"patchwork-v2-{scorecard.scorecard_digest[:12]}",
+        model=ModelIdentity(
+            model_id="arkhe-patchwork-v2-scorecard",
+            model_digest=model_digest,
+            version="2.0",
+        ),
+        code=CodeIdentity(
+            repo="rafael-arkhe/arkhe-chain",
+            commit_sha=scorecard.scorecard_digest[:40],
+            code_digest=harness_digest,
+        ),
+        prompt_config=PromptConfigIdentity(
+            prompt_digest=prompt_digest,
+            config_digest=config_digest,
+            tools=("blind_replication_cli", "patchwork_audit", "agi_eval_protocol"),
+            parameters={"scorecard_schema_version": scorecard.schema_version},
+        ),
+        dataset=DatasetIdentity(
+            dataset_id=scorecard.schema_version,
+            dataset_digest=scorecard.scorecard_digest,
+            split="patchwork_level4_audit",
+            seeds=(20261222,),
+        ),
+        environment=EnvironmentIdentity(
+            runtime_digest=runtime_digest,
+            hardware_spec="deterministic-offline-verifier",
+            hardware_digest=hardware_digest,
+            limits=OperationalLimits(
+                max_budget_usd=5.0,
+                max_wall_time_secs=240.0,
+                checkpoint_policy="mandatory_pre_promotion",
+                rollback_policy="atomic_verifiable_to_frozen_baseline",
+                authorization_scope=("offline-patchwork-audit",),
+            ),
+        ),
+        executor=ActorIdentity(
+            actor_id="patchwork-internal-executor",
+            role="executor",
+            version="2.0",
+            credential_id="cred-patchwork-internal-executor",
+            process_id="proc-patchwork-internal-executor",
+        ),
+        evaluator=ActorIdentity(
+            actor_id="patchwork-internal-evaluator",
+            role="evaluator",
+            version="2.0",
+            credential_id="cred-patchwork-internal-evaluator",
+            process_id="proc-patchwork-internal-evaluator",
+        ),
+        criteria=AcceptanceCriteria(
+            protocol_id=PATCHWORK_VERIFY_LEVEL4_SCHEMA_VERSION,
+            protocol_version="2.0",
+            approval_conditions=(
+                "patchwork_scorecard_digest_match",
+                "external_ed25519_coi_zero",
+                "replication_divergence_reconciled",
+            ),
+            refutation_conditions=(
+                "package_digest_mismatch",
+                "third_party_coi_organization_collision",
+                "replication_divergence_detected",
+            ),
+            declared_scope="bounded_patchwork_level4_audit_not_global_agi",
+            allows_global_agi_claim=False,
+            grants_execution_authority=False,
+        ),
+        created_at=created_at,
+    )
+    manifest.validate()
+    return manifest
+
+
+def build_patchwork_replication_package(
+    scorecard: PatchworkScorecardV2,
+    *,
+    created_at: int = DEFAULT_PATCHWORK_CREATED_AT,
+    internal_organizations: Sequence[str] = (),
+    internal_actor_ids: Sequence[str] = (),
+    internal_credential_ids: Sequence[str] = (),
+    internal_process_ids: Sequence[str] = (),
+    internal_pubkeys: Sequence[str] = (),
+) -> BlindReplicationPackage:
+    """Constrói `BlindReplicationPackage` determinístico vinculado ao `scorecard_digest`."""
+    manifest = build_patchwork_experiment_manifest(scorecard, created_at=created_at)
+    cost_hash = _sha256_canonical(
+        {
+            "kind": "arkhe.patchwork.cost.v2",
+            "dimension_scores": dict(scorecard.dimension_scores()),
+            "scorecard_digest": scorecard.scorecard_digest,
+        }
+    )
+    merged_orgs = tuple(
+        sorted(
+            {
+                *(org.strip().lower() for org in DEFAULT_PATCHWORK_INTERNAL_ORGS if org.strip()),
+                *(org.strip().lower() for org in internal_organizations if org.strip()),
+            }
+        )
+    )
+    return build_blind_replication_package(
+        manifest=manifest,
+        cost_hash=cost_hash,
+        bundle_digest=scorecard.scorecard_digest,
+        experiment_id=manifest.experiment_id,
+        dataset_id=scorecard.schema_version,
+        internal_organizations=merged_orgs,
+        internal_actor_ids=internal_actor_ids,
+        internal_credential_ids=internal_credential_ids,
+        internal_process_ids=internal_process_ids,
+        internal_pubkeys=internal_pubkeys,
+        created_at=created_at,
+    )
+
+
+def _serialize_divergence_report(report: ReplicationDivergenceReport) -> dict[str, Any]:
     return {
-        "bundle_digest": _sha256_label("arkhe:blind-replication:demo:bundle:v1"),
-        "cost_hash": _sha256_label("arkhe:blind-replication:demo:cost:v1"),
-        "created_at": 1_760_200_000,
-        "dataset_id": "arkhe-blind-replication-demo-v1",
-        "dependency_root_digest": _sha256_label("arkhe:blind-replication:demo:dep-root:v1"),
-        "experiment_id": "exp-blind-replication-demo-001",
-        "harness_hash": _sha256_label("arkhe:blind-replication:demo:harness:v1"),
-        "internal_organizations": ["arkhe internal research"],
-        "manifest_digest": _sha256_label("arkhe:blind-replication:demo:manifest:v1"),
-        "model_hash": _sha256_label("arkhe:blind-replication:demo:model:v1"),
-        "seeds_hash": _sha256_label("arkhe:blind-replication:demo:seeds:v1"),
+        "cost_divergences": [
+            {
+                "abs_delta": d.abs_delta,
+                "dimension": d.dimension,
+                "max_relative_tolerance": d.max_relative_tolerance,
+                "reason": d.reason,
+                "reference_value": d.reference_value,
+                "relative_delta": d.relative_delta,
+                "replicated_value": d.replicated_value,
+            }
+            for d in report.cost_divergences
+        ],
+        "field_divergences": [
+            {
+                "field_name": d.field_name,
+                "reason": d.reason,
+                "reference_value": d.reference_value,
+                "replicated_value": d.replicated_value,
+            }
+            for d in report.field_divergences
+        ],
+        "independent_valid": bool(report.independent_valid),
+        "reasons": list(report.reasons),
+        "reconciled": bool(report.reconciled),
+        "replication_id": report.replication_id,
+        "report_digest": report.report_digest,
+        "seed_divergences": [
+            {
+                "abs_delta": d.abs_delta,
+                "metric": d.metric,
+                "reason": d.reason,
+                "reference_value": d.reference_value,
+                "replicated_value": d.replicated_value,
+                "seed": d.seed,
+                "tolerance": d.tolerance,
+            }
+            for d in report.seed_divergences
+        ],
+        "seeds_compared": list(report.seeds_compared),
+    }
+
+
+def _empty_failed_divergence_report(
+    *,
+    reason: str,
+    replication_id: str | None = None,
+) -> dict[str, Any]:
+    payload = {
+        "cost_divergences": [],
+        "field_divergences": [
+            {
+                "field_name": "replication",
+                "reason": reason,
+                "reference_value": "valid_patchwork_level4_audit",
+                "replicated_value": None,
+            }
+        ],
+        "independent_valid": False,
+        "reasons": [reason],
+        "reconciled": False,
+        "replication_id": replication_id,
+        "seed_divergences": [],
+        "seeds_compared": [],
+    }
+    payload["report_digest"] = _sha256_canonical(payload)
+    return payload
+
+
+def _load_seed_metrics_file(path: Path, *, label: str) -> dict[str, dict[str, float]]:
+    data = _load_json_object(path, label=label)
+    if not data:
+        return {}
+    if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in data.values()):
+        return {"default": {str(k): float(v) for k, v in data.items()}}
+    parsed: dict[str, dict[str, float]] = {}
+    for seed_key, metrics in data.items():
+        if not isinstance(metrics, Mapping):
+            raise AssurancePreconditionError(
+                f"F6: entrada '{seed_key}' em {label} deve ser mapeamento de métricas numéricas.",
+                reason=f"invalid_{label}_payload",
+            )
+        seed_map: dict[str, float] = {}
+        for metric_name, val in metrics.items():
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                raise AssurancePreconditionError(
+                    f"F6: métrica '{metric_name}' em {label} deve ser numérica.",
+                    reason=f"invalid_{label}_metric",
+                )
+            seed_map[str(metric_name)] = float(val)
+        parsed[str(seed_key)] = seed_map
+    return parsed
+
+
+def export_patchwork_package_from_args(
+    args: argparse.Namespace,
+) -> tuple[BlindReplicationPackage, PatchworkScorecardV2]:
+    """Constrói `BlindReplicationPackage` determinístico ancorado no `PatchworkScorecardV2`."""
+    repo_root = Path(args.repo_root).resolve() if args.repo_root else None
+    scorecard = build_default_patchwork_scorecard_v2(repo_root=repo_root)
+    created_at = args.created_at if args.created_at is not None else DEFAULT_PATCHWORK_CREATED_AT
+    package = build_patchwork_replication_package(
+        scorecard,
+        created_at=created_at,
+        internal_organizations=args.internal_org or (),
+        internal_actor_ids=args.internal_actor_id or (),
+        internal_credential_ids=args.internal_credential_id or (),
+        internal_process_ids=args.internal_process_id or (),
+        internal_pubkeys=args.internal_pubkey or (),
+    )
+    return package, scorecard
+
+
+def verify_patchwork_level4_from_args(args: argparse.Namespace) -> dict[str, Any]:
+    """Executa verificação offline fail-closed de auditoria Patchwork nível 4 via CLI."""
+    effective_now = args.now if args.now is not None else 0
+    repo_root = Path(args.repo_root).resolve() if args.repo_root else None
+
+    try:
+        scorecard = build_default_patchwork_scorecard_v2(repo_root=repo_root)
+    except PatchworkAuditError as exc:
+        return {
+            "bundle_digest": "",
+            "computed_package_digest": "",
+            "dimension_scores": {},
+            "divergence_report": _empty_failed_divergence_report(reason=exc.reason),
+            "evaluator_id": None,
+            "global_agi_validated": False,
+            "meets_patchwork_candidate_criteria": False,
+            "package_digest": "",
+            "passed": False,
+            "reasons": [exc.reason],
+            "replication_id": None,
+            "schema_version": PATCHWORK_VERIFY_LEVEL4_SCHEMA_VERSION,
+            "scorecard_digest": "",
+            "verified_at": effective_now,
+        }
+
+    scorecard_digest = scorecard.scorecard_digest
+    candidate_criteria_met = scorecard.meets_patchwork_candidate_criteria()
+    dimension_scores = dict(scorecard.dimension_scores())
+
+    def _fail_report(
+        *,
+        reasons: Sequence[str],
+        bundle_digest: str = "",
+        package_digest: str = "",
+        computed_package_digest: str = "",
+        replication_id: str | None = None,
+        evaluator_id: str | None = None,
+        divergence_report: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        dedup = list(dict.fromkeys(reasons))
+        primary_reason = dedup[0] if dedup else "patchwork_level4_verification_failed"
+        return {
+            "bundle_digest": bundle_digest,
+            "computed_package_digest": computed_package_digest,
+            "dimension_scores": dimension_scores,
+            "divergence_report": (
+                divergence_report
+                if divergence_report is not None
+                else _empty_failed_divergence_report(
+                    reason=primary_reason,
+                    replication_id=replication_id,
+                )
+            ),
+            "evaluator_id": evaluator_id,
+            "global_agi_validated": False,
+            "meets_patchwork_candidate_criteria": candidate_criteria_met,
+            "package_digest": package_digest,
+            "passed": False,
+            "reasons": dedup,
+            "replication_id": replication_id,
+            "schema_version": PATCHWORK_VERIFY_LEVEL4_SCHEMA_VERSION,
+            "scorecard_digest": scorecard_digest,
+            "verified_at": effective_now,
+        }
+
+    package_path = Path(args.package)
+    try:
+        raw_bytes = package_path.read_bytes()
+    except OSError as exc:
+        return _fail_report(reasons=(f"package_read_error:{exc.__class__.__name__}",))
+
+    try:
+        package = deserialize_blind_replication_package(raw_bytes)
+    except AssurancePreconditionError as exc:
+        return _fail_report(reasons=(exc.reason,))
+
+    manifest = build_patchwork_experiment_manifest(scorecard, created_at=package.created_at)
+
+    attestation: BlindReplicationAttestation | None = None
+    if args.attestation is not None:
+        try:
+            att_data = _load_json_object(Path(args.attestation), label="attestation")
+            attestation = deserialize_blind_replication_attestation(att_data)
+        except AssurancePreconditionError as exc:
+            return _fail_report(
+                reasons=(exc.reason,),
+                bundle_digest=package.bundle_digest,
+                package_digest=package.package_digest,
+                computed_package_digest=package.compute_digest(),
+            )
+
+    try:
+        external_registry = _load_key_registry(
+            registry_path=Path(args.external_registry) if args.external_registry else None,
+            inline_pubkeys=args.external_pubkey or (),
+            label="external_registry",
+        )
+        internal_registry = _load_key_registry(
+            registry_path=Path(args.internal_registry) if args.internal_registry else None,
+            inline_pubkeys=args.internal_pubkey or (),
+            label="internal_registry",
+        )
+        ref_seed_metrics = (
+            _load_seed_metrics_file(Path(args.reference_metrics), label="reference_metrics")
+            if args.reference_metrics
+            else None
+        )
+        rep_seed_metrics_override = (
+            _load_seed_metrics_file(Path(args.replicated_metrics), label="replicated_metrics")
+            if args.replicated_metrics
+            else None
+        )
+    except AssurancePreconditionError as exc:
+        return _fail_report(
+            reasons=(exc.reason,),
+            bundle_digest=package.bundle_digest,
+            package_digest=package.package_digest,
+            computed_package_digest=package.compute_digest(),
+            replication_id=attestation.replication_id if attestation is not None else None,
+            evaluator_id=attestation.evaluator.evaluator_id if attestation is not None else None,
+        )
+
+    combined_internal_orgs = tuple(
+        sorted(
+            {
+                *(org.strip().lower() for org in DEFAULT_PATCHWORK_INTERNAL_ORGS if org.strip()),
+                *(org.strip().lower() for org in (args.internal_org or ()) if org.strip()),
+            }
+        )
+    )
+
+    verifier = OfflineBlindReplicationPackageVerifier()
+    pkg_result = verifier.verify_package(
+        package,
+        attestation=attestation,
+        external_key_registry=external_registry,
+        internal_key_registry=internal_registry,
+        internal_organizations=combined_internal_orgs,
+        expected_manifest_digest=manifest.artifact_digest(),
+        expected_harness_hash=manifest.code.code_digest,
+        coi_zero_certified=bool(args.coi_zero_certified),
+        coi_disclosures=args.coi_disclosure or (),
+        isolated_environment=bool(args.isolated_environment),
+        now=args.now,
+    )
+
+    reasons: list[str] = list(pkg_result.reasons)
+
+    if package.bundle_digest.strip().lower() != scorecard_digest:
+        reasons.append("patchwork_scorecard_digest_mismatch")
+
+    if attestation is not None:
+        if attestation.replicated_bundle_digest.strip().lower() != scorecard_digest:
+            reasons.append("attestation_scorecard_digest_mismatch")
+        if external_registry is not None:
+            level4_att = ExternalLevel4Attestation(
+                attestation_id=attestation.replication_id,
+                auditor_org=attestation.evaluator.organization,
+                level=4,
+                key_id=attestation.evaluator.pubkey_hex,
+                replicated_scorecard_digest=attestation.replicated_bundle_digest,
+                blind_replication_package=package,
+                blind_replication_attestation=attestation,
+                external_key_registry=external_registry,
+                internal_key_registry=internal_registry,
+                internal_organizations=combined_internal_orgs,
+                coi_zero_certified=bool(args.coi_zero_certified),
+                coi_disclosures=tuple(str(item) for item in (args.coi_disclosure or ())),
+                isolated_environment=bool(args.isolated_environment),
+                verified_at=args.now,
+            )
+            if not level4_att.is_valid_for(scorecard_digest, verifier=verifier, now=args.now):
+                if not reasons:
+                    reasons.append("external_level4_attestation_invalid")
+
+    rep_attestation: ReplicationAttestation | None = None
+    if attestation is not None:
+        if rep_seed_metrics_override is not None:
+            effective_rep_seeds: Mapping[int | str, Mapping[str, float]] = rep_seed_metrics_override
+        elif ref_seed_metrics is not None:
+            effective_rep_seeds = {"default": dict(attestation.replicated_metrics)}
+        else:
+            effective_rep_seeds = {}
+        rep_attestation = ReplicationAttestation(
+            replication_id=attestation.replication_id,
+            external_evaluator_id=attestation.evaluator.evaluator_id,
+            external_credential_id=attestation.evaluator.credential_id,
+            external_process_id=attestation.evaluator.process_id,
+            replicated_artifact_digest=attestation.replicated_artifact_digest,
+            replicated_dependency_root_digest=attestation.replicated_dependency_root_digest,
+            replicated_at=attestation.replicated_at,
+            independent_external_f6_complete=bool(pkg_result.passed),
+            replicated_seed_metrics=effective_rep_seeds,
+            replicated_fields={
+                "bundle_digest": attestation.replicated_bundle_digest.strip().lower(),
+                "schema_version": package.dataset_id.strip(),
+                "scorecard_digest": attestation.replicated_bundle_digest.strip().lower(),
+            },
+        )
+
+    try:
+        divergence = reconcile_independent_replication(
+            manifest,
+            rep_attestation,
+            reference_seed_metrics=ref_seed_metrics,
+            reference_fields={
+                "bundle_digest": scorecard_digest,
+                "schema_version": scorecard.schema_version,
+                "scorecard_digest": scorecard_digest,
+            },
+            metric_abs_tolerance=args.metric_tolerance,
+            cost_rel_tolerance=args.cost_tolerance,
+        )
+    except AgiEvalProtocolError as exc:
+        return _fail_report(
+            reasons=(*reasons, exc.reason),
+            bundle_digest=package.bundle_digest,
+            package_digest=package.package_digest,
+            computed_package_digest=package.compute_digest(),
+            replication_id=pkg_result.replication_id,
+            evaluator_id=pkg_result.evaluator_id,
+        )
+
+    if not divergence.reconciled:
+        reasons.append("replication_divergence_detected")
+        reasons.extend(divergence.reasons)
+
+    dedup_reasons = list(dict.fromkeys(reasons))
+    passed = len(dedup_reasons) == 0 and bool(pkg_result.passed) and bool(divergence.reconciled)
+    global_agi_validated = bool(passed and candidate_criteria_met)
+
+    return {
+        "bundle_digest": package.bundle_digest,
+        "computed_package_digest": pkg_result.computed_package_digest,
+        "dimension_scores": dimension_scores,
+        "divergence_report": _serialize_divergence_report(divergence),
+        "evaluator_id": pkg_result.evaluator_id,
+        "global_agi_validated": global_agi_validated,
+        "meets_patchwork_candidate_criteria": candidate_criteria_met,
+        "package_digest": pkg_result.package_digest,
+        "passed": passed,
+        "reasons": dedup_reasons,
+        "replication_id": pkg_result.replication_id,
+        "schema_version": PATCHWORK_VERIFY_LEVEL4_SCHEMA_VERSION,
+        "scorecard_digest": scorecard_digest,
+        "verified_at": pkg_result.verified_at,
     }
 
 
@@ -150,7 +680,8 @@ def export_package_from_args(args: argparse.Namespace) -> BlindReplicationPackag
     """Constrói `BlindReplicationPackage` determinístico a partir dos argumentos do CLI."""
     spec: dict[str, Any] = {}
     if args.demo_fixture:
-        spec.update(_build_demo_spec())
+        scorecard = build_default_patchwork_scorecard_v2()
+        spec.update(build_patchwork_replication_package(scorecard).canonical_payload())
     if args.input_spec is not None:
         spec.update(_load_json_object(Path(args.input_spec), label="input_spec"))
 
@@ -580,10 +1111,46 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0 if result.passed else 1
 
     if args.command == "export-patchwork":
-        raise NotImplementedError("export-patchwork contract stub (aguardando Commit 2)")
+        try:
+            package, scorecard = export_patchwork_package_from_args(args)
+        except (AssurancePreconditionError, PatchworkAuditError) as exc:
+            error_payload = {
+                "bundle_digest": "",
+                "detail": str(exc),
+                "exported": False,
+                "global_agi_validated": False,
+                "reason": exc.reason,
+                "schema_version": PATCHWORK_EXPORT_SCHEMA_VERSION,
+                "scorecard_digest": "",
+            }
+            print(json.dumps(error_payload, sort_keys=True, indent=2, ensure_ascii=False))
+            return 1
+        payload_bytes = serialize_blind_replication_package(package)
+        if args.output is not None:
+            out_path = Path(args.output)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_bytes(payload_bytes)
+            summary = {
+                "bundle_digest": package.bundle_digest,
+                "dimension_scores": dict(scorecard.dimension_scores()),
+                "exported": True,
+                "global_agi_validated": False,
+                "meets_patchwork_candidate_criteria": scorecard.meets_patchwork_candidate_criteria(),
+                "output": str(out_path),
+                "package_digest": package.package_digest,
+                "package_version": package.package_version,
+                "schema_version": PATCHWORK_EXPORT_SCHEMA_VERSION,
+                "scorecard_digest": scorecard.scorecard_digest,
+            }
+            print(json.dumps(summary, sort_keys=True, indent=2, ensure_ascii=False))
+        else:
+            sys.stdout.write(payload_bytes.decode("utf-8"))
+        return 0
 
     if args.command == "verify-patchwork-level4":
-        raise NotImplementedError("verify-patchwork-level4 contract stub (aguardando Commit 2)")
+        report = verify_patchwork_level4_from_args(args)
+        print(json.dumps(report, sort_keys=True, indent=2, ensure_ascii=False))
+        return 0 if report["passed"] else 1
 
     return 2
 
