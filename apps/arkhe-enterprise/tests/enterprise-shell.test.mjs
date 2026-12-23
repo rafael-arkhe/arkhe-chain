@@ -5,6 +5,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  MAX_ICP_PEM_BYTES,
   MAX_REPRESENTATION_CERT_PEM_BYTES,
   MAX_REPRESENTATION_KEY_PEM_BYTES,
   PROFILE_PREFERENCE_STORAGE_KEY,
@@ -12,9 +13,11 @@ import {
   executeRepresentationFlow,
   filterEnterpriseProfiles,
   formatProfileStatusNote,
+  mergeIntermediateFiles,
   mergeIntermediatePems,
   persistProfilePreference,
   validateCertificatePemFile,
+  validatePemChainDraft,
   validatePrivateKeyPemFile,
   validateRepresentationPemInputs,
 } from '../lib/onboarding-draft.ts';
@@ -501,6 +504,215 @@ test('Arkhe Enterprise EvidenceDialog separates PASS, FAIL, and INCONCLUSIVE ver
     false,
     'EvidenceDialog must not hardcode inconclusive copy across FAIL and INCONCLUSIVE branches',
   );
+});
+
+test('validatePemChainDraft valida contagem de blocos, ordem leaf -> intermediários e status de prontidão', () => {
+  const leafPem = '-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----';
+  const inter1Pem = '-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8B\n-----END CERTIFICATE-----';
+  const inter2Pem = '-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8C\n-----END CERTIFICATE-----';
+
+  // Estado vazio aguarda certificado titular (leaf) e bloqueia prontidão.
+  const empty = validatePemChainDraft({ leaf: null, intermediates: [] });
+  assert.equal(empty.ready, false);
+  assert.equal(empty.status, 'empty');
+  assert.equal(empty.blockCount, 0);
+  assert.equal(empty.leafBlockCount, 0);
+  assert.equal(empty.intermediateBlockCount, 0);
+  assert.equal(empty.certificatePem, null);
+  assert.deepEqual(empty.intermediatePems, []);
+  assert.match(empty.statusLabel, /Aguardando certificado ICP-Brasil/i);
+
+  // Intermediários sem titular (leaf) resultam em cadeia inválida.
+  const noLeaf = validatePemChainDraft({
+    leaf: null,
+    intermediates: [{ name: 'ac-inter1.pem', sizeBytes: inter1Pem.length, pem: inter1Pem }],
+  });
+  assert.equal(noLeaf.ready, false);
+  assert.equal(noLeaf.status, 'invalid');
+  assert.equal(noLeaf.blockCount, 1);
+  assert.match(noLeaf.orderSummary, /Titular \(leaf\): ausente → Intermediário 1: ac-inter1\.pem/);
+
+  // PEM malformado, truncado, chave privada ou acima de 64 KiB são rejeitados fail-closed.
+  const malformed = validatePemChainDraft({
+    leaf: { name: 'invalido.pem', sizeBytes: 42, pem: '-----BEGIN CERTIFICATE-----\nTRUNCADO' },
+    intermediates: [],
+  });
+  assert.equal(malformed.ready, false);
+  assert.equal(malformed.status, 'invalid');
+  assert.equal(malformed.blockCount, 0);
+  assert.equal(malformed.certificatePem, null);
+
+  const privateKeyAttempt = validatePemChainDraft({
+    leaf: {
+      name: 'chave.pem',
+      sizeBytes: 64,
+      pem: '-----BEGIN PRIVATE KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END PRIVATE KEY-----',
+    },
+    intermediates: [],
+  });
+  assert.equal(privateKeyAttempt.ready, false);
+  assert.equal(privateKeyAttempt.status, 'invalid');
+  assert.match(privateKeyAttempt.errors[0] ?? '', /chaves privadas/i);
+
+  const oversized = validatePemChainDraft({
+    leaf: { name: 'grande.pem', sizeBytes: MAX_ICP_PEM_BYTES + 1, pem: leafPem },
+    intermediates: [],
+  });
+  assert.equal(oversized.ready, false);
+  assert.equal(oversized.status, 'invalid');
+  assert.match(oversized.errors[0] ?? '', /64 KiB/);
+
+  // Titular (leaf) com múltiplos blocos exige separação no campo de intermediários.
+  const multiBlockLeaf = validatePemChainDraft({
+    leaf: { name: 'bundle.pem', sizeBytes: 200, pem: `${leafPem}\n${inter1Pem}` },
+    intermediates: [],
+  });
+  assert.equal(multiBlockLeaf.ready, false);
+  assert.equal(multiBlockLeaf.status, 'invalid');
+  assert.equal(multiBlockLeaf.leafBlockCount, 2);
+  assert.match(multiBlockLeaf.errors[0] ?? '', /exatamente 1 bloco PEM CERTIFICATE/i);
+
+  // Intermediário idêntico ao titular (leaf) é rejeitado.
+  const duplicateLeafAsInter = validatePemChainDraft({
+    leaf: { name: 'titular.pem', sizeBytes: leafPem.length, pem: leafPem },
+    intermediates: [{ name: 'copia.pem', sizeBytes: leafPem.length, pem: leafPem }],
+  });
+  assert.equal(duplicateLeafAsInter.ready, false);
+  assert.equal(duplicateLeafAsInter.status, 'invalid');
+  assert.match(duplicateLeafAsInter.errors[0] ?? '', /repete o certificado titular/i);
+
+  // Cadeia válida: leaf + 2 intermediários (um com 2 blocos) preserva ordem leaf -> intermediários.
+  const validChain = validatePemChainDraft({
+    leaf: { name: 'titular.pem', sizeBytes: leafPem.length, pem: leafPem },
+    intermediates: [
+      { name: 'ac-inter1.pem', sizeBytes: inter1Pem.length, pem: inter1Pem },
+      { name: 'ac-inter2.pem', sizeBytes: inter2Pem.length, pem: inter2Pem },
+    ],
+  });
+  assert.equal(validChain.ready, true);
+  assert.equal(validChain.status, 'ready');
+  assert.equal(validChain.blockCount, 3);
+  assert.equal(validChain.leafBlockCount, 1);
+  assert.equal(validChain.intermediateBlockCount, 2);
+  assert.deepEqual(
+    validChain.chainOrder.map(entry => ({ role: entry.role, name: entry.name, orderIndex: entry.orderIndex })),
+    [
+      { role: 'leaf', name: 'titular.pem', orderIndex: 0 },
+      { role: 'intermediate', name: 'ac-inter1.pem', orderIndex: 1 },
+      { role: 'intermediate', name: 'ac-inter2.pem', orderIndex: 2 },
+    ],
+  );
+  assert.equal(
+    validChain.orderSummary,
+    'Titular (leaf): titular.pem → Intermediário 1: ac-inter1.pem → Intermediário 2: ac-inter2.pem',
+  );
+  assert.equal(validChain.certificatePem, leafPem);
+  assert.deepEqual(validChain.intermediatePems, [inter1Pem, inter2Pem]);
+
+  // mergeIntermediateFiles preserva acúmulo entre seleções sucessivas e deduplica arquivo idêntico.
+  const f1 = { name: 'ac-inter1.pem', size: 100, lastModified: 1 };
+  const f2 = { name: 'ac-inter2.pem', size: 120, lastModified: 2 };
+  const afterFirst = mergeIntermediateFiles([], [f1]);
+  const afterSecond = mergeIntermediateFiles(afterFirst, [f1, f2]);
+  assert.deepEqual(
+    afterSecond.map(item => item.name),
+    ['ac-inter1.pem', 'ac-inter2.pem'],
+  );
+  const afterRemoveFirst = afterSecond.filter((_, idx) => idx !== 0);
+  assert.deepEqual(
+    afterRemoveFirst.map(item => item.name),
+    ['ac-inter2.pem'],
+  );
+});
+
+test('RepresentationDeclaration bloqueia assinatura até cadeia PEM válida, evita fetch em PEM inválido e acumula intermediários', () => {
+  const source = readFileSync(join(root, 'components/enterprise-representation.tsx'), 'utf8');
+
+  // Lógica legada inline substituída pelo contrato puro validatePemChainDraft.
+  assert.equal(
+    source.includes("includes('-----BEGIN CERTIFICATE-----')"),
+    false,
+    'enterprise-representation.tsx must delete legacy inline BEGIN CERTIFICATE check',
+  );
+  assert.equal(
+    source.includes('onSelect={selected => setIntermediateFiles(selected)}'),
+    false,
+    'enterprise-representation.tsx must not overwrite intermediateFiles on new selections',
+  );
+
+  // Acúmulo cumulativo de intermediários e card visual de pré-validação (blocos, ordem, prontidão).
+  assert.match(
+    source,
+    /setIntermediateFiles\(current => mergeIntermediatePems\(current, selected\)\)/,
+    'enterprise-representation.tsx must accumulate intermediates via mergeIntermediatePems',
+  );
+  assert.match(
+    source,
+    /const pemChain = validatePemChainDraft\(pemDraft\);/,
+    'enterprise-representation.tsx must derive pemChain via validatePemChainDraft',
+  );
+  assert.match(
+    source,
+    /Pré-validação da cadeia PEM/,
+    'enterprise-representation.tsx must render the PEM chain pre-validation card',
+  );
+  assert.match(
+    source,
+    /Blocos PEM detectados/,
+    'enterprise-representation.tsx must display PEM block count in the summary card',
+  );
+  assert.match(
+    source,
+    /Ordem \(leaf → intermediários\)/,
+    'enterprise-representation.tsx must display leaf -> intermediates order in the summary card',
+  );
+
+  // Gate pré-challenge: botão desabilitado até pemChain.ready e validação executada antes de challenge.
+  assert.match(
+    source,
+    /disabled=\{busy \|\| readingPem \|\| !pemChain\.ready\}/,
+    'Challenge submit button must stay disabled until pemChain.ready is true',
+  );
+  const validateIdx = source.indexOf('const validatedChain = validatePemChainDraft(');
+  const challengeIdx = source.indexOf("'enterprise/representation/challenge'");
+  assert.ok(validateIdx !== -1, 'record() must validate PEM chain via validatePemChainDraft');
+  assert.ok(challengeIdx !== -1, 'record() must request enterprise/representation/challenge');
+  assert.ok(
+    validateIdx < challengeIdx,
+    'PEM chain validation must execute before calling enterprise/representation/challenge (zero fetch on invalid PEM)',
+  );
+
+  // Simulação de consumidor: zero chamadas fetch quando PEM é inválido e preservação cumulativa de intermediários.
+  let fetchCalls = 0;
+  const invokeChallengeIfReady = draft => {
+    const check = validatePemChainDraft(draft);
+    if (!check.ready) return { blocked: true, check };
+    fetchCalls += 1;
+    return { blocked: false, check };
+  };
+
+  const invalidOutcome = invokeChallengeIfReady({
+    leaf: { name: 'quebrado.pem', sizeBytes: 24, pem: 'NAO-E-UM-PEM' },
+    intermediates: [],
+  });
+  assert.equal(invalidOutcome.blocked, true);
+  assert.equal(fetchCalls, 0);
+
+  const leafPem = '-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----';
+  const inter1Pem = '-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8B\n-----END CERTIFICATE-----';
+  const inter2Pem = '-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8C\n-----END CERTIFICATE-----';
+
+  let accumulated = mergeIntermediateFiles([], [{ name: 'inter-1.pem', size: inter1Pem.length, pem: inter1Pem }]);
+  accumulated = mergeIntermediateFiles(accumulated, [{ name: 'inter-2.pem', size: inter2Pem.length, pem: inter2Pem }]);
+  assert.equal(accumulated.length, 2);
+
+  const validOutcome = invokeChallengeIfReady({
+    leaf: { name: 'leaf.pem', sizeBytes: leafPem.length, pem: leafPem },
+    intermediates: accumulated.map(item => ({ name: item.name, sizeBytes: item.size, pem: item.pem })),
+  });
+  assert.equal(validOutcome.blocked, false);
+  assert.equal(validOutcome.check.blockCount, 3);
+  assert.equal(fetchCalls, 1);
 });
 
 test('mergeIntermediatePems acumula e deduplica intermediários preservando ordem até remoção explícita', () => {
