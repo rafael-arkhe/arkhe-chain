@@ -458,3 +458,90 @@ test('validateAuditGovernancePemFile enforces 2 KiB limit and auditoria page res
     );
   }
 });
+
+test('test_auditoria_copy_query_link_handles_clipboard_failure_and_cleans_timers', async () => {
+  const {
+    CLIPBOARD_UNAVAILABLE_ERROR,
+    CLIPBOARD_WRITE_ERROR,
+    copyTextToClipboard,
+  } = await import('../lib/client.ts');
+
+  // 1. Simula navigator.clipboard = undefined e writeText rejeitado sem rejeição não tratada
+  const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  try {
+    Object.defineProperty(globalThis, 'navigator', {
+      value: { clipboard: undefined },
+      configurable: true,
+    });
+    assert.deepEqual(await copyTextToClipboard('/auditoria?page=2'), {
+      ok: false,
+      error: CLIPBOARD_UNAVAILABLE_ERROR,
+    });
+
+    Object.defineProperty(globalThis, 'navigator', {
+      value: {
+        clipboard: {
+          async writeText() {
+            throw new Error('NotAllowedError');
+          },
+        },
+      },
+      configurable: true,
+    });
+    assert.deepEqual(await copyTextToClipboard('/auditoria?page=2'), {
+      ok: false,
+      error: CLIPBOARD_WRITE_ERROR,
+    });
+  } finally {
+    if (originalNavigator) {
+      Object.defineProperty(globalThis, 'navigator', originalNavigator);
+    } else {
+      delete globalThis.navigator;
+    }
+  }
+
+  // 2. Contrato consumidor em app/auditoria/page.tsx
+  const pageSource = readFileSync(new URL('../app/auditoria/page.tsx', import.meta.url), 'utf8');
+  assert.match(
+    pageSource,
+    /import\s*\{[^}]*\bcopyTextToClipboard\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+    'app/auditoria/page.tsx deve importar copyTextToClipboard de @/lib/client',
+  );
+  assert.equal(
+    pageSource.includes('navigator.clipboard'),
+    false,
+    'app/auditoria/page.tsx não deve chamar navigator.clipboard diretamente',
+  );
+
+  const handlerMatch = pageSource.match(
+    /async function handleCopyQueryLink\s*\(\)\s*\{([\s\S]*?)\n  \}/,
+  );
+  assert.ok(handlerMatch, 'handleCopyQueryLink deve existir em app/auditoria/page.tsx');
+  const handlerBody = handlerMatch[1];
+
+  assert.match(
+    handlerBody,
+    /const\s+result\s*=\s*await\s+copyTextToClipboard\(\s*fullUrl\s*\);/,
+    'handleCopyQueryLink deve usar copyTextToClipboard(fullUrl)',
+  );
+  assert.match(
+    handlerBody,
+    /if\s*\(\s*result\.ok\s*\)[\s\S]*?setLinkCopyError\(['"]['"]\)[\s\S]*?setLinkCopied\(\s*true\s*\)/,
+    'handleCopyQueryLink deve limpar linkCopyError e marcar linkCopied = true no sucesso',
+  );
+  assert.match(
+    handlerBody,
+    /else\s*\{[\s\S]*?setLinkCopied\(\s*false\s*\)[\s\S]*?setLinkCopyError\(/,
+    'handleCopyQueryLink deve resetar linkCopied = false e exibir erro amigável em pt-BR quando a cópia falhar',
+  );
+  assert.match(
+    pageSource,
+    /useEffect\(\(\)\s*=>\s*\{[\s\S]*?return\s*\(\)\s*=>\s*\{[\s\S]*?clearTimeout\(\s*copyLinkTimerRef\.current\s*\)/,
+    'app/auditoria/page.tsx deve limpar copyLinkTimerRef.current no useEffect de desmontagem',
+  );
+  assert.match(
+    pageSource,
+    /\{linkCopyError\s*\?\s*<Notice error>\{linkCopyError\}<\/Notice>\s*:\s*null\}/,
+    'app/auditoria/page.tsx deve exibir linkCopyError em Notice error amigável em pt-BR',
+  );
+});
