@@ -16,8 +16,6 @@ para as famílias F3, F4 e F5 em `rafael-arkhe/arkhe-chain`:
 
 from __future__ import annotations
 
-import hashlib
-import json
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -26,6 +24,8 @@ from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
+
+from arkhe_runtime.experiment_contract import sha256_jcs_canonical
 
 AACA_GATES_AG5_AG7_SCHEMA_VERSION = "arkhe.aaca-gates-ag5-ag7.v1"
 
@@ -354,14 +354,7 @@ def _is_finite_number(value: Any) -> bool:
 
 def _canonical_digest(payload: Mapping[str, Any]) -> str:
     """Calcula SHA-256 canônico fail-closed (`UTF-8 -> NFC -> JCS` / RFC 8785) sem fallback `default=str`."""
-    serialized = json.dumps(
-        payload,
-        sort_keys=True,
-        separators=(",", ":"),
-        allow_nan=False,
-        default=str,
-    ).encode("utf-8")
-    return hashlib.sha256(serialized).hexdigest()
+    return sha256_jcs_canonical(payload)
 
 
 def _build_verdict(
