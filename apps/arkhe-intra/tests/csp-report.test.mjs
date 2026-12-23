@@ -20,7 +20,9 @@ import {
   evaluatePersistedPromotionWindow,
   evaluatePromotionWindow,
   flushPendingReports,
+  ingestCspPayload,
   normalizeCspReportPayload,
+  openCspDb,
   persistSummaryRecord,
   pruneExpiredCspReports,
   readPersistedSummaries,
@@ -683,12 +685,19 @@ test('pruneExpiredCspReports: expurga deterministicamente csp_report_summaries e
     assert.equal(readPersistedSummaries({ dataDir }).length, 2);
 
     const purged = pruneExpiredCspReports({ dataDir, now: tPurge });
-    assert.equal(purged.purgedAt, tPurge);
-    assert.equal(purged.retentionDays, CSP_RETENTION_DAYS);
+    assert.equal(purged.scope, 'csp-reports');
+    assert.equal(purged.policyStatus, 'enforced');
+    assert.equal(purged.executedAtMs, tPurge);
     assert.equal(purged.cutoffMs, t0);
-    assert.equal(purged.summaries, 1);
-    assert.equal(purged.days, 1);
     assert.equal(purged.totalDeleted, 2);
+    assert.deepEqual(
+      purged.tables.map((t) => [t.table, t.deleted]),
+      [
+        ['csp_report_days', 1],
+        ['csp_report_summaries', 1],
+      ],
+    );
+    assert.match(purged.digest, /^[a-f0-9]{64}$/);
 
     const remaining = readPersistedSummaries({ dataDir });
     assert.equal(remaining.length, 1);
@@ -706,11 +715,13 @@ test('pruneExpiredCspReports: expurga deterministicamente csp_report_summaries e
 
     // Ingestão posterior além da retenção do registro recente também dispara poda determinística
     const tFuture = tRecent + (CSP_RETENTION_DAYS + 1) * DAY_MS;
-    persistSummaryRecord(
+    ingestCspPayload(
       {
-        'effective-directive': 'img-src',
-        'blocked-uri': 'https://future-tracker.example/pixel.png',
-        'document-uri': `${SELF_ORIGIN}/futuro`,
+        'csp-report': {
+          'effective-directive': 'img-src',
+          'blocked-uri': 'https://future-tracker.example/pixel.png',
+          'document-uri': `${SELF_ORIGIN}/futuro`,
+        },
       },
       SELF_ORIGIN,
       { dataDir, now: tFuture },
@@ -718,6 +729,77 @@ test('pruneExpiredCspReports: expurga deterministicamente csp_report_summaries e
     const afterFutureIngest = readPersistedSummaries({ dataDir });
     assert.equal(afterFutureIngest.length, 1);
     assert.equal(afterFutureIngest[0].blockedTarget, 'https://future-tracker.example');
+  } finally {
+    closeCspReportStore(dataDir);
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('pruneExpiredCspReports remove dias e sumários além da janela de retenção', () => {
+  const dataDir = makeTempDataDir('arkhe-csp-prune-');
+  const nowIso = '2026-12-31T12:00:00.000Z';
+  const nowMs = Date.parse(nowIso);
+  const oldDay45 = nowMs - 45 * DAY_MS;
+  const oldDay31 = nowMs - 31 * DAY_MS;
+  const recentDay29 = nowMs - 29 * DAY_MS;
+  const recentToday = nowMs;
+
+  try {
+    for (const [ts, host] of [
+      [oldDay45, 'https://expired-45.example/a.js'],
+      [oldDay31, 'https://expired-31.example/b.js'],
+      [recentDay29, 'https://recent-29.example/c.js'],
+      [recentToday, 'https://recent-0.example/d.js'],
+    ]) {
+      persistSummaryRecord(
+        {
+          'effective-directive': 'script-src',
+          'blocked-uri': host,
+          'document-uri': `${SELF_ORIGIN}/assistente`,
+        },
+        SELF_ORIGIN,
+        { dataDir, now: ts },
+      );
+    }
+
+    const db = openCspDb(dataDir);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM csp_report_summaries').get().n, 4);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM csp_report_days').get().n, 4);
+
+    assert.throws(() => pruneExpiredCspReports(db, 0, nowIso), RangeError);
+    assert.throws(() => pruneExpiredCspReports(db, -5, nowIso), RangeError);
+
+    const receipt = pruneExpiredCspReports(db, 30, nowIso);
+    assert.equal(receipt.scope, 'csp-reports');
+    assert.equal(receipt.policyStatus, 'enforced');
+    assert.equal(receipt.cutoffDay, '2026-12-01');
+    assert.equal(receipt.totalDeleted, 4);
+    assert.deepEqual(
+      receipt.tables.map((t) => [t.table, t.deleted]),
+      [
+        ['csp_report_days', 2],
+        ['csp_report_summaries', 2],
+      ],
+    );
+    assert.match(receipt.digest, /^[a-f0-9]{64}$/);
+
+    const remainingSummaries = readPersistedSummaries({ dataDir });
+    assert.equal(remainingSummaries.length, 2);
+    assert.deepEqual(
+      remainingSummaries.map((r) => r.blockedTarget),
+      ['https://recent-29.example', 'https://recent-0.example'],
+    );
+    const remainingDays = db
+      .prepare('SELECT day FROM csp_report_days ORDER BY day ASC')
+      .all()
+      .map((r) => r.day);
+    assert.deepEqual(remainingDays, ['2026-12-02', '2026-12-31']);
+
+    // Nova execução sobre os mesmos dados é idempotente e determinística
+    const secondReceipt = pruneExpiredCspReports(db, 30, nowIso);
+    const thirdReceipt = pruneExpiredCspReports(db, 30, nowIso);
+    assert.equal(secondReceipt.totalDeleted, 0);
+    assert.equal(secondReceipt.digest, thirdReceipt.digest);
   } finally {
     closeCspReportStore(dataDir);
     rmSync(dataDir, { recursive: true, force: true });

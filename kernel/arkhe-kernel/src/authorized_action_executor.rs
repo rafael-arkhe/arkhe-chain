@@ -27,8 +27,8 @@ pub use crate::journal_sink::{
 };
 use crate::kill_switch_model::{evaluate_kill_switch, ObservedKillSwitch};
 pub use crate::kill_switch_shm::{
-    kill_switch_shm_path_for_db, update_cross_process_kill_switch, KillSwitchShm,
-    KillSwitchShmError,
+    kill_switch_shm_path_for_db, pack_epoch_state, unpack_epoch_state,
+    update_cross_process_kill_switch, KillSwitchPageReader, KillSwitchShm, KillSwitchShmError,
 };
 #[cfg(unix)]
 pub use crate::mcu_unix_transport::UnixSocketMcuServer;

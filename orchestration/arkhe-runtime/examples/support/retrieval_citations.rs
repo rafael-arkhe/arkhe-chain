@@ -99,10 +99,7 @@ fn verify(input: Input) -> Result<Value, String> {
         let index = Bm25Index::new(
             evidence
                 .iter()
-                .map(|e| Document {
-                    id: e.id.to_string(),
-                    text: e.text.to_string(),
-                })
+                .map(|e| Document::new(e.id, e.text))
                 .collect(),
             1.2,
             0.75,

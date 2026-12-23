@@ -15,6 +15,12 @@ RUST_BUILDER_FROM_RE = re.compile(
     r"^\s*FROM\s+(?:--\S+\s+)*(?:docker\.io/library/)?rust:([^\s@]+)",
     re.IGNORECASE,
 )
+IMAGE_LINE_RE = re.compile(r"^\s*(?:-\s*)?image:\s*(.*)$")
+IMAGE_DIGEST_RE = re.compile(r"@sha256:[a-f0-9]{64}$")
+PINNED_IMAGE_MANIFESTS = (
+    "deployment.yaml",
+    "nats-jetstream.yaml",
+)
 CONTAINER_TOOLCHAIN_FILES = (
     "packaging/core/deploy/Dockerfile",
     "packaging/sandbox/Containerfile",
@@ -201,6 +207,43 @@ def check_compose_initdb(compose_path: Path) -> list[str]:
                     f"{compose_path.name} initdb SQL in {source_rel} missing required definition: {required_symbol}"
                 )
 
+    return errors
+
+
+def check_pinned_manifest_images(manifest_path: Path) -> list[str]:
+    """Fail closed if any container image in a manifest lacks an immutable @sha256:<64-hex> digest."""
+    errors: list[str] = []
+    if not manifest_path.is_file():
+        return [f"missing manifest for image digest check: {manifest_path.name}"]
+
+    found_images = 0
+    for lineno, raw_line in enumerate(
+        manifest_path.read_text(encoding="utf-8").splitlines(),
+        start=1,
+    ):
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        match = IMAGE_LINE_RE.match(raw_line)
+        if not match:
+            continue
+        found_images += 1
+        image_ref = match.group(1).strip()
+        if image_ref and image_ref[0] in ("'", '"'):
+            quote = image_ref[0]
+            end_idx = image_ref.find(quote, 1)
+            if end_idx != -1:
+                image_ref = image_ref[1:end_idx]
+        else:
+            image_ref = image_ref.split(" #", 1)[0].strip()
+        if not IMAGE_DIGEST_RE.search(image_ref):
+            errors.append(
+                f"{manifest_path.name}:{lineno} image must be pinned with immutable "
+                f"@sha256:<64-hex> digest (got: {image_ref!r})"
+            )
+
+    if found_images == 0:
+        errors.append(f"{manifest_path.name} missing container image declaration")
     return errors
 
 
@@ -444,6 +487,9 @@ def main() -> int:
         for key in sorted(set(actual_checksums) & set(expected_cloud)):
             if actual_checksums[key] != expected_cloud[key]:
                 errors.append(f"cloud migration checksum drift: {CLOUD_MIGRATIONS_REL}/{key}")
+
+    for manifest_name in PINNED_IMAGE_MANIFESTS:
+        errors.extend(check_pinned_manifest_images(CLOUD_DIR / manifest_name))
 
     errors.extend(check_compose_initdb(CLOUD_DIR.parent / "compose.yaml"))
     errors.extend(check_container_rust_toolchain_parity(REPO_ROOT))

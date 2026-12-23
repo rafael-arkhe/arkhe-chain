@@ -2,7 +2,13 @@
 import { useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Info, Search, ShieldAlert } from 'lucide-react';
-import { api, buildRecoveryLink, signLocally } from '@/lib/client';
+import {
+  api,
+  buildRecoveryLink,
+  readValidatedPemFile,
+  resetFormFileInput,
+  signLocally,
+} from '@/lib/client';
 import { CopyButton, Empty, Notice } from './ui';
 import { SlideOverDialog } from './slide-over-dialog';
 import { resolveDefaultAccountAction } from '@/lib/governance-action';
@@ -177,11 +183,11 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
           <table className="directory-table">
             <thead>
               <tr>
-                <th>Nome</th>
-                <th>Papel</th>
-                <th>Status</th>
-                <th>Fingerprint BLAKE3</th>
-                <th className="text-right">Ações</th>
+                <th scope="col">Nome</th>
+                <th scope="col">Papel</th>
+                <th scope="col">Status</th>
+                <th scope="col">Fingerprint BLAKE3</th>
+                <th scope="col" className="text-right">Ações</th>
               </tr>
             </thead>
             <tbody>
@@ -216,7 +222,7 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
                         </code>
                         <CopyButton
                           value={account.fingerprint}
-                          className="directory-copy-btn"
+                          className="arkhe-control-btn arkhe-control-btn--icon"
                           ariaLabel={`Copiar fingerprint BLAKE3 de ${account.name}`}
                           title="Copiar fingerprint completo"
                           copiedAnnouncement={`Fingerprint BLAKE3 de ${account.name} copiado.`}
@@ -341,20 +347,18 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
             onSubmit={async event => {
               event.preventDefault();
               const form = event.currentTarget;
-              const file = new FormData(form).get('ownerKey') as File;
+              const file = new FormData(form).get('ownerKey') as File | null;
               setBusy(true);
               setError('');
               setSuccess('');
               setToken('');
               try {
-                if (!file || file.size > 2048) {
-                  throw new Error('Selecione sua chave Ed25519 PKCS#8 PEM.');
-                }
+                const pem = await readValidatedPemFile(file);
                 const challenge = await api<{ id: string; statement: string }>(
                   `accounts/${selected}/challenge`,
                   { action, ...(action === 'approve-recovery' ? { requestId } : {}) },
                 );
-                const signature = await signLocally(await file.text(), challenge.statement);
+                const signature = await signLocally(pem, challenge.statement);
                 const result = await api<{ token?: string }>(
                   `accounts/${selected}/execute`,
                   { challengeId: challenge.id, signature },
@@ -380,6 +384,7 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
               } catch (cause) {
                 setError((cause as Error).message);
               } finally {
+                resetFormFileInput(form, 'ownerKey');
                 setBusy(false);
               }
             }}

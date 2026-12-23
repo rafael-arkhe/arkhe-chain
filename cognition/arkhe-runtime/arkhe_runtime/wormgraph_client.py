@@ -13,9 +13,9 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 from urllib.error import URLError
 from urllib.parse import urlencode
-from urllib.request import urlopen
 
 from arkhe_runtime.episodic_memory import ZERO_BYTES32_HEX, AnchoredReceipt, keccak256_hex
+from arkhe_runtime.http_egress import fetch_bounded_json
 
 VALID_HUMAN_DECISION_TYPES: frozenset[str] = frozenset(
     {"APPROVE", "EDIT_AND_APPROVE", "ESCALATE", "REJECT"}
@@ -246,9 +246,7 @@ class HttpWormGraphClient:
             params["causal_parent"] = causal_parent
         url = f"{self.base_url}/v1/wormgraph/receipts?{urlencode(params)}"
         try:
-            with urlopen(url, timeout=self.timeout_secs) as resp:
-                raw = resp.read().decode("utf-8")
-            data = json.loads(raw)
+            data = fetch_bounded_json(url, timeout_secs=self.timeout_secs)
             items = data.get("receipts", data) if isinstance(data, dict) else data
             if not isinstance(items, list):
                 self.last_error = "malformed WormGraph response payload"
@@ -285,9 +283,7 @@ class HttpWormGraphClient:
             params["attendant_id"] = attendant_id
         url = f"{self.base_url}/v1/wormgraph/receipts?{urlencode(params)}"
         try:
-            with urlopen(url, timeout=self.timeout_secs) as resp:
-                raw = resp.read().decode("utf-8")
-            data = json.loads(raw)
+            data = fetch_bounded_json(url, timeout_secs=self.timeout_secs)
             items = data.get("receipts", data) if isinstance(data, dict) else data
             if not isinstance(items, list):
                 self.last_error = "malformed WormGraph response payload"

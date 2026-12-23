@@ -1,4 +1,4 @@
-import { ChangeDetectionStrategy, Component, inject, signal } from '@angular/core';
+import { ChangeDetectionStrategy, Component, computed, inject, signal } from '@angular/core';
 import { MatIconModule } from '@angular/material/icon';
 import { buildYoutubeSearchQuery, TargetMetadata } from '../models/pipeline.model';
 import { PipelineService } from '../services/pipeline.service';
@@ -49,22 +49,61 @@ import { AccessibleTextInput } from '../shared/accessible-form-controls';
           wrapperClass="w-full"
           leadingIcon="search"
           [value]="searchQuery()"
-          (valueChange)="searchQuery.set($event)"
-          (enterPressed)="openCustomSearch()"
+          (valueChange)="onSearchQueryChange($event)"
+          (enterPressed)="onSearchEnter()"
           accent="rose"
           extraClass="font-mono"
           [placeholder]="'Buscar faixa ou artista no YouTube Music (ex.: ' + session.targetA.artist + ' ' + session.targetA.title + ' vs ' + session.targetB.artist + ' ' + session.targetB.title + ')...'"
         />
 
-        <button
-          type="button"
-          (click)="openCustomSearch()"
+        <a
+          [href]="customSearchUrl()"
+          target="_blank"
+          rel="noopener noreferrer"
+          (click)="dismissBlockedSearchNotice()"
           class="w-full sm:w-auto px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-mono text-xs font-bold transition flex items-center justify-center gap-1.5 shrink-0 shadow-lg shadow-rose-600/20"
         >
           <mat-icon class="text-sm" svgIcon="open_in_new"></mat-icon>
           <span>Buscar no YT Music</span>
-        </button>
+        </a>
       </div>
+
+      @if (blockedSearchUrl(); as fallbackUrl) {
+        <div
+          role="status"
+          aria-live="polite"
+          class="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+        >
+          <div class="flex items-start gap-2">
+            <mat-icon class="text-amber-400 text-base shrink-0 mt-0.5" aria-hidden="true" svgIcon="warning_amber"></mat-icon>
+            <p class="leading-relaxed">
+              O navegador bloqueou o pop-up de busca automática. Abra o link alternativo abaixo no YouTube Music:
+            </p>
+          </div>
+
+          <div class="flex items-center gap-2 shrink-0">
+            <a
+              [href]="fallbackUrl"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-100 font-mono text-xs font-bold border border-amber-500/30 transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
+            >
+              <span>Abrir busca no YT Music</span>
+              <mat-icon class="text-xs" aria-hidden="true" svgIcon="open_in_new"></mat-icon>
+            </a>
+
+            <button
+              type="button"
+              (click)="dismissBlockedSearchNotice()"
+              aria-label="Dispensar aviso de pop-up bloqueado"
+              class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800 font-mono text-xs transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
+            >
+              <mat-icon class="text-sm" aria-hidden="true" svgIcon="close"></mat-icon>
+              <span>Dispensar</span>
+            </button>
+          </div>
+        </div>
+      }
 
       <!-- Dual Cards: Real Recordings Comparison -->
       <div class="grid grid-cols-1 md:grid-cols-2 gap-4 font-mono text-xs">
@@ -223,6 +262,18 @@ import { AccessibleTextInput } from '../shared/accessible-form-controls';
 export class YoutubeMusicExplorer {
   readonly pipeline = inject(PipelineService);
   readonly searchQuery = signal<string>('');
+  readonly blockedSearchUrl = signal<string | null>(null);
+  readonly popupBlocked = computed(() => this.blockedSearchUrl() !== null);
+  readonly customSearchUrl = computed(() => {
+    const raw =
+      this.searchQuery().trim() ||
+      `${this.targetA().artist} ${this.targetA().title} vs ${this.targetB().artist} ${this.targetB().title}`;
+    return this.getDynamicYtMusicUrl(raw);
+  });
+
+  dismissBlockedSearchNotice(): void {
+    this.blockedSearchUrl.set(null);
+  }
 
   targetA() {
     return this.pipeline.activeSession().targetA;
@@ -257,11 +308,20 @@ export class YoutubeMusicExplorer {
     return `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`;
   }
 
-  openCustomSearch(): void {
-    const raw = this.searchQuery().trim() || `${this.targetA().artist} ${this.targetA().title} vs ${this.targetB().artist} ${this.targetB().title}`;
-    const query = encodeURIComponent(raw);
-    if (query) {
-      window.open(`https://music.youtube.com/search?q=${query}`, '_blank');
+  onSearchQueryChange(value: string): void {
+    this.searchQuery.set(value);
+    if (this.blockedSearchUrl() !== null) {
+      this.blockedSearchUrl.set(null);
     }
+  }
+
+  onSearchEnter(): void {
+    const url = this.customSearchUrl();
+    const opened = window.open(url, '_blank', 'noopener,noreferrer');
+    if (opened === null) {
+      this.blockedSearchUrl.set(url);
+      return;
+    }
+    this.blockedSearchUrl.set(null);
   }
 }

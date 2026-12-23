@@ -19,6 +19,7 @@ import pytest
 from arkhe_serving_gateway import (
     ArkheAskCitationVerifier,
     ArkheNativeCitationVerifier,
+    AsyncInferenceJobRequest,
     CanaryRegistry,
     CitationGateMode,
     ContainmentLevel,
@@ -28,6 +29,7 @@ from arkhe_serving_gateway import (
     ExecutionState,
     FinalitySinkState,
     GatewayConfig,
+    IdempotencyConflictError,
     InMemoryJobQueue,
     JobStatus,
     PiperStreamingTtsAdapter,
@@ -35,6 +37,7 @@ from arkhe_serving_gateway import (
     ReceiptEpochHeader,
     RedisJobQueue,
     ServingBackend,
+    ServingStreamRequest,
     StreamEventType,
     SyntheticProvenanceTag,
     TranscriptChunk,
@@ -2488,3 +2491,247 @@ def test_voice_tts_rejects_unapproved_voice_deepfake_and_tags_synthetic_provenan
 
     asyncio.run(_direct_adapter_checks())
     asyncio.run(mock_client.aclose())
+
+
+def test_jobs_idempotency_redis_and_memory_tenant_scoped_and_conflict_409() -> None:
+    """Valida idempotência tenant-scoped com header Idempotency-Key e 409 Conflict em InMemoryJobQueue e RedisJobQueue."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(200, content=_vllm_sse_bytes(["Resposta verificada."]))
+
+    class FakeRedisIdempotency:
+        def __init__(self) -> None:
+            self.store: dict[str, str] = {}
+            self.lists: dict[str, list[str]] = {}
+
+        async def set(
+            self,
+            key: str,
+            value: str,
+            ex: int | None = None,
+            nx: bool = False,
+        ) -> bool:
+            del ex
+            if nx and key in self.store:
+                return False
+            self.store[key] = value
+            return True
+
+        async def rpush(self, queue_name: str, value: str) -> None:
+            self.lists.setdefault(queue_name, []).append(value)
+
+        async def get(self, key: str) -> str | None:
+            return self.store.get(key)
+
+        async def ping(self) -> bool:
+            return True
+
+    async def _run() -> None:
+        mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+        # 1) InMemoryJobQueue via POST /v1/serving/jobs com cabeçalho Idempotency-Key.
+        mem_queue = InMemoryJobQueue()
+        mem_app = create_serving_gateway_app(
+            GatewayConfig(
+                vllm_base_url="http://vllm.local",
+                citation_gate_mode=CitationGateMode.ARKHE_NATIVE,
+                allow_insecure_unauthenticated=True,
+            ),
+            upstream_client=mock_client,
+            verifier=ArkheNativeCitationVerifier(),
+            job_queue=mem_queue,
+            run_background_worker=False,
+        )
+        base_payload_a = {
+            "queue_name": "arkhe.serving.batch",
+            "priority": 6,
+            "request": {
+                "tenant_id": "tenant-alpha",
+                "model": "qwen2.5",
+                "backend": "vllm",
+                "prompt": "Resumo determinístico",
+                "evidence": [{"id": "ev-1", "text": "Resposta verificada."}],
+            },
+        }
+        divergent_payload_a = {
+            "queue_name": "arkhe.serving.batch",
+            "priority": 6,
+            "request": {
+                "tenant_id": "tenant-alpha",
+                "model": "qwen2.5",
+                "backend": "vllm",
+                "prompt": "Prompt divergente com mesma chave",
+                "evidence": [{"id": "ev-1", "text": "Resposta verificada."}],
+            },
+        }
+        payload_b_same_key = {
+            "queue_name": "arkhe.serving.batch",
+            "priority": 6,
+            "request": {
+                "tenant_id": "tenant-beta",
+                "model": "qwen2.5",
+                "backend": "vllm",
+                "prompt": "Resumo determinístico",
+                "evidence": [{"id": "ev-1", "text": "Resposta verificada."}],
+            },
+        }
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=mem_app), base_url="http://gateway.test"
+        ) as client:
+            first_mem = await client.post(
+                "/v1/serving/jobs",
+                headers={"Idempotency-Key": "idem-shared-key"},
+                json=base_payload_a,
+            )
+            assert first_mem.status_code == 202
+            first_mem_job_id = first_mem.json()["job_id"]
+
+            # Replay idêntico do mesmo tenant (inclusive enviando chave no corpo) devolve mesmo job_id.
+            replay_mem = await client.post(
+                "/v1/serving/jobs",
+                headers={"Idempotency-Key": "idem-shared-key"},
+                json={**base_payload_a, "idempotency_key": "idem-shared-key"},
+            )
+            assert replay_mem.status_code == 202
+            assert replay_mem.json()["job_id"] == first_mem_job_id
+
+            # Outro tenant com a mesma chave NÃO pode colidir nem herdar o job_id de tenant-alpha.
+            other_tenant_mem = await client.post(
+                "/v1/serving/jobs",
+                headers={"Idempotency-Key": "idem-shared-key"},
+                json=payload_b_same_key,
+            )
+            assert other_tenant_mem.status_code == 202
+            assert other_tenant_mem.json()["job_id"] != first_mem_job_id
+
+            # Mesmo tenant + mesma chave + payload divergente => 409 Conflict fail-closed.
+            conflict_mem = await client.post(
+                "/v1/serving/jobs",
+                headers={"Idempotency-Key": "idem-shared-key"},
+                json=divergent_payload_a,
+            )
+            assert conflict_mem.status_code == 409
+            assert conflict_mem.json()["error"] == "idempotency_conflict"
+            assert conflict_mem.json()["fail_closed"] is True
+
+            # Divergência entre header Idempotency-Key e corpo idempotency_key => 409 Conflict.
+            mismatch_header_body = await client.post(
+                "/v1/serving/jobs",
+                headers={"Idempotency-Key": "idem-header-only"},
+                json={**base_payload_a, "idempotency_key": "idem-body-other"},
+            )
+            assert mismatch_header_body.status_code == 409
+            assert mismatch_header_body.json()["fail_closed"] is True
+
+        # 2) RedisJobQueue via POST /v1/serving/jobs com cabeçalho Idempotency-Key.
+        fake_redis = FakeRedisIdempotency()
+        dispatched: list[tuple[str, dict[str, Any]]] = []
+
+        def fake_celery_send_task(name: str, **kwargs: Any) -> str:
+            dispatched.append((name, kwargs))
+            return f"celery-task-{len(dispatched)}"
+
+        redis_queue = RedisJobQueue(
+            "redis://127.0.0.1:6379/0",
+            redis_client=fake_redis,
+            celery_dispatcher=fake_celery_send_task,
+        )
+        redis_app = create_serving_gateway_app(
+            GatewayConfig(
+                vllm_base_url="http://vllm.local",
+                allow_insecure_unauthenticated=True,
+            ),
+            upstream_client=mock_client,
+            verifier=ArkheNativeCitationVerifier(),
+            job_queue=redis_queue,
+            run_background_worker=False,
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=redis_app), base_url="http://gateway.test"
+        ) as client:
+            first_redis = await client.post(
+                "/v1/serving/jobs",
+                headers={"Idempotency-Key": "idem-redis-1"},
+                json=base_payload_a,
+            )
+            assert first_redis.status_code == 202
+            first_redis_job_id = first_redis.json()["job_id"]
+            assert len(dispatched) == 1
+            assert len(fake_redis.lists["arkhe.serving.batch"]) == 1
+
+            # Verifica que Redis persistiu registro de idempotência com tenant_id, idempotency_key e payload_sha256.
+            idem_entries = [
+                json.loads(val) for key, val in fake_redis.store.items() if ":idem:" in key
+            ]
+            assert len(idem_entries) == 1
+            assert idem_entries[0]["tenant_id"] == "tenant-alpha"
+            assert idem_entries[0]["idempotency_key"] == "idem-redis-1"
+            assert len(idem_entries[0]["payload_sha256"]) == 64
+            assert idem_entries[0]["job_id"] == first_redis_job_id
+
+            # Replay idêntico retorna o mesmo job_id sem novo rpush nem novo despacho Celery.
+            replay_redis = await client.post(
+                "/v1/serving/jobs",
+                headers={"Idempotency-Key": "idem-redis-1"},
+                json=base_payload_a,
+            )
+            assert replay_redis.status_code == 202
+            assert replay_redis.json()["job_id"] == first_redis_job_id
+            assert len(dispatched) == 1
+            assert len(fake_redis.lists["arkhe.serving.batch"]) == 1
+
+            # Outro tenant com a mesma chave cria job independente no Redis.
+            other_tenant_redis = await client.post(
+                "/v1/serving/jobs",
+                headers={"Idempotency-Key": "idem-redis-1"},
+                json=payload_b_same_key,
+            )
+            assert other_tenant_redis.status_code == 202
+            assert other_tenant_redis.json()["job_id"] != first_redis_job_id
+            assert len(dispatched) == 2
+            assert len(fake_redis.lists["arkhe.serving.batch"]) == 2
+
+            # Mesmo tenant + mesma chave + payload divergente => 409 Conflict sem novo enfileiramento.
+            conflict_redis = await client.post(
+                "/v1/serving/jobs",
+                headers={"Idempotency-Key": "idem-redis-1"},
+                json=divergent_payload_a,
+            )
+            assert conflict_redis.status_code == 409
+            assert conflict_redis.json()["error"] == "idempotency_conflict"
+            assert conflict_redis.json()["fail_closed"] is True
+            assert len(dispatched) == 2
+            assert len(fake_redis.lists["arkhe.serving.batch"]) == 2
+
+        # 3) Verifica diretamente que ambas as filas levantam IdempotencyConflictError em divergência.
+        req_direct_1 = AsyncInferenceJobRequest(
+            idempotency_key="direct-key",
+            request=ServingStreamRequest(
+                tenant_id="tenant-direct",
+                model="qwen2.5",
+                prompt="Payload original",
+            ),
+        )
+        req_direct_2 = AsyncInferenceJobRequest(
+            idempotency_key="direct-key",
+            request=ServingStreamRequest(
+                tenant_id="tenant-direct",
+                model="qwen2.5",
+                prompt="Payload alterado",
+            ),
+        )
+        await mem_queue.enqueue(req_direct_1)
+        with pytest.raises(IdempotencyConflictError) as exc_mem:
+            await mem_queue.enqueue(req_direct_2)
+        assert exc_mem.value.http_status == 409
+
+        await redis_queue.enqueue(req_direct_1)
+        with pytest.raises(IdempotencyConflictError) as exc_redis:
+            await redis_queue.enqueue(req_direct_2)
+        assert exc_redis.value.http_status == 409
+
+        await mock_client.aclose()
+
+    asyncio.run(_run())

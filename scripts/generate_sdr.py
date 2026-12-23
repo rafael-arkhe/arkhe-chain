@@ -13,6 +13,11 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
+try:
+    from check_architecture import derive_rust_members
+except ImportError:
+    from scripts.check_architecture import derive_rust_members
+
 ROOT = Path(__file__).resolve().parents[1]
 REPORT = ROOT / "docs" / "SDR-001-CONSOLIDATED.md"
 EVIDENCE = ROOT / "docs" / "evidence"
@@ -108,7 +113,7 @@ def build(now):
     add(f"| Achados registrados | {len(findings)} |")
     for state, count in state_counts.items():
         add(f"| Achados em `{cell(state)}` | {count} |")
-    add(f"| Crates Rust registrados | {len(architecture.get('rust_members', []))} |")
+    add(f"| Crates Rust registrados | {len(derive_rust_members(ROOT))} |")
     add(f"| Pacotes Node registrados | {len(architecture.get('node_packages', []))} |")
     add(f"| Capacidades registradas | {len(capability_items)} |")
     add(f"| Itens da coorte E01 | {len(cohort_items)} |")
@@ -239,7 +244,7 @@ def snapshot(now, report):
             "capabilities_by_status": tally(capability_items, "status"),
             "cohort_items": len(cohort_items),
             "cohort_pending": len([item for item in cohort_items if item.get("state") != "DONE"]),
-            "rust_members": len(architecture.get("rust_members", [])),
+            "rust_members": len(derive_rust_members(ROOT)),
             "node_packages": len(architecture.get("node_packages", [])),
             "evidence_directories": len(evidence_directories()),
         },

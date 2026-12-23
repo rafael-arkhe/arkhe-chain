@@ -46,6 +46,7 @@ from .contracts import (
     FsHandoffState,
     GroundedDocumentResult,
     GroundedRegion,
+    IdempotencyConflictError,
     JobStatus,
     QueueUnavailableError,
     QuotaDecision,
@@ -1487,18 +1488,42 @@ class UpstreamInferenceProxy:
         return cleaned, [fallback_region]
 
 
+def _canonical_job_payload_sha256(job_request: AsyncInferenceJobRequest) -> str:
+    """Calcula SHA-256 canônico determinístico do payload do job (excluindo idempotency_key)."""
+    canonical_payload = job_request.model_dump(mode="json", exclude={"idempotency_key"})
+    serialized = json.dumps(
+        canonical_payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(serialized).hexdigest()
+
+
 class InMemoryJobQueue:
     """Fila assíncrona determinística em memória para desenvolvimento local e testes."""
 
     def __init__(self) -> None:
         self._records: dict[str, AsyncJobRecord] = {}
-        self._idempotency: dict[str, str] = {}
+        self._idempotency: dict[tuple[str, str], tuple[str, str]] = {}
 
     async def enqueue(self, job_request: AsyncInferenceJobRequest) -> AsyncJobRecord:
-        if job_request.idempotency_key:
-            existing_id = self._idempotency.get(job_request.idempotency_key)
-            if existing_id and existing_id in self._records:
-                return self._records[existing_id]
+        idem_key = (job_request.idempotency_key or "").strip() or None
+        tenant_id = job_request.request.tenant_id
+        payload_sha256: str | None = None
+        if idem_key is not None:
+            payload_sha256 = _canonical_job_payload_sha256(job_request)
+            scope_key = (tenant_id, idem_key)
+            existing = self._idempotency.get(scope_key)
+            if existing is not None:
+                existing_id, existing_sha256 = existing
+                if existing_sha256 != payload_sha256:
+                    raise IdempotencyConflictError(
+                        "idempotency_conflict",
+                        "Chave de idempotência já utilizada para este tenant com payload divergente.",
+                    )
+                if existing_id in self._records:
+                    return self._records[existing_id]
 
         job_id = f"job-{uuid.uuid4().hex[:16]}"
         record = AsyncJobRecord(
@@ -1507,11 +1532,11 @@ class InMemoryJobQueue:
             status=JobStatus.QUEUED,
             backend=job_request.request.backend,
             model=job_request.request.model,
-            tenant_id=job_request.request.tenant_id,
+            tenant_id=tenant_id,
         )
         self._records[job_id] = record
-        if job_request.idempotency_key:
-            self._idempotency[job_request.idempotency_key] = job_id
+        if idem_key is not None and payload_sha256 is not None:
+            self._idempotency[(tenant_id, idem_key)] = (job_id, payload_sha256)
         return record
 
     async def get(self, job_id: str) -> AsyncJobRecord | None:
@@ -1569,8 +1594,45 @@ class RedisJobQueue:
                 payload["tracestate"] = tracestate
         return json.dumps(payload, ensure_ascii=False)
 
+    def _idempotency_redis_key(self, tenant_id: str, idempotency_key: str) -> str:
+        scope_digest = hashlib.sha256(
+            json.dumps(
+                [tenant_id, idempotency_key],
+                separators=(",", ":"),
+                ensure_ascii=False,
+            ).encode("utf-8")
+        ).hexdigest()
+        return f"{self._key_prefix}idem:{scope_digest}"
+
+    async def _resolve_existing_idempotency(
+        self,
+        raw_idem: str,
+        *,
+        tenant_id: str,
+        payload_sha256: str,
+    ) -> AsyncJobRecord | None:
+        parsed = json.loads(raw_idem)
+        if not isinstance(parsed, dict):
+            raise QueueUnavailableError(
+                "redis_idempotency_corrupted",
+                "Registro de idempotência corrompido no Redis.",
+            )
+        if parsed.get("tenant_id") != tenant_id or parsed.get("payload_sha256") != payload_sha256:
+            raise IdempotencyConflictError(
+                "idempotency_conflict",
+                "Chave de idempotência já utilizada para este tenant com payload divergente.",
+            )
+        existing_job_id = parsed.get("job_id")
+        if isinstance(existing_job_id, str) and existing_job_id:
+            return await self.get(existing_job_id)
+        return None
+
     async def enqueue(self, job_request: AsyncInferenceJobRequest) -> AsyncJobRecord:
         client = self._get_redis()
+        idem_key = (job_request.idempotency_key or "").strip() or None
+        tenant_id = job_request.request.tenant_id
+        idem_redis_key: str | None = None
+        payload_sha256: str | None = None
         job_id = f"job-{uuid.uuid4().hex[:16]}"
         celery_task_id: str | None = None
         traceparent = get_current_traceparent()
@@ -1581,7 +1643,7 @@ class RedisJobQueue:
             status=JobStatus.QUEUED,
             backend=job_request.request.backend,
             model=job_request.request.model,
-            tenant_id=job_request.request.tenant_id,
+            tenant_id=tenant_id,
         )
         queue_envelope: dict[str, Any] = {"job_id": job_id}
         if traceparent is not None:
@@ -1589,11 +1651,61 @@ class RedisJobQueue:
             if tracestate is not None:
                 queue_envelope["tracestate"] = tracestate
         try:
+            if idem_key is not None:
+                payload_sha256 = _canonical_job_payload_sha256(job_request)
+                idem_redis_key = self._idempotency_redis_key(tenant_id, idem_key)
+                raw_idem = await client.get(idem_redis_key)
+                if raw_idem is not None:
+                    existing_record = await self._resolve_existing_idempotency(
+                        raw_idem,
+                        tenant_id=tenant_id,
+                        payload_sha256=payload_sha256,
+                    )
+                    if existing_record is not None:
+                        return existing_record
+
             await client.set(
                 f"{self._key_prefix}{job_id}",
                 self._serialize_redis_record(record),
                 ex=self._ttl_seconds,
             )
+
+            if idem_key is not None and idem_redis_key is not None and payload_sha256 is not None:
+                idem_value = json.dumps(
+                    {
+                        "tenant_id": tenant_id,
+                        "idempotency_key": idem_key,
+                        "payload_sha256": payload_sha256,
+                        "job_id": job_id,
+                    },
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                )
+                try:
+                    claimed = await client.set(
+                        idem_redis_key,
+                        idem_value,
+                        ex=self._ttl_seconds,
+                        nx=True,
+                    )
+                except TypeError:
+                    await client.set(
+                        idem_redis_key,
+                        idem_value,
+                        ex=self._ttl_seconds,
+                    )
+                    claimed = True
+                if not claimed:
+                    winner_raw = await client.get(idem_redis_key)
+                    if winner_raw is not None:
+                        winner_record = await self._resolve_existing_idempotency(
+                            winner_raw,
+                            tenant_id=tenant_id,
+                            payload_sha256=payload_sha256,
+                        )
+                        if winner_record is not None:
+                            return winner_record
+
             await client.rpush(
                 job_request.queue_name,
                 json.dumps(queue_envelope, ensure_ascii=False),
@@ -1623,6 +1735,8 @@ class RedisJobQueue:
                     self._serialize_redis_record(record),
                     ex=self._ttl_seconds,
                 )
+        except (IdempotencyConflictError, QueueUnavailableError):
+            raise
         except Exception as exc:
             raise QueueUnavailableError(
                 "redis_enqueue_failed",
@@ -3219,6 +3333,7 @@ def create_serving_gateway_app(
     quota_guard = _TenantQuotaGuard(cfg.to_tenant_budget_policy())
     metrics = metrics_registry if metrics_registry is not None else ServingMetricsRegistry()
     background_tasks: set[asyncio.Task[Any]] = set()
+    started_background_jobs: set[str] = set()
 
     app = FastAPI(
         title="Arkhe FastAPI Serving Gateway",
@@ -4504,9 +4619,50 @@ def create_serving_gateway_app(
         job_request: AsyncInferenceJobRequest,
         request: Request,
         authorization: str | None = Header(default=None),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     ) -> Any:
         del request
         _enforce_auth(authorization)
+
+        header_idem_key: str | None = None
+        if idempotency_key is not None:
+            cleaned_header = idempotency_key.strip()
+            if not cleaned_header or len(cleaned_header) > 128:
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        "Cabeçalho Idempotency-Key inválido "
+                        "(deve conter entre 1 e 128 caracteres não vazios)."
+                    ),
+                )
+            header_idem_key = cleaned_header
+
+        body_idem_key = (job_request.idempotency_key or "").strip() or None
+        if (
+            header_idem_key is not None
+            and body_idem_key is not None
+            and header_idem_key != body_idem_key
+        ):
+            log_event(
+                "job_idempotency_conflict",
+                level="WARNING",
+                route="/v1/serving/jobs",
+                error_code="idempotency_key_mismatch",
+                status_code=409,
+            )
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "error": "idempotency_key_mismatch",
+                    "detail": (
+                        "Cabeçalho Idempotency-Key diverge de idempotency_key "
+                        "no corpo da requisição."
+                    ),
+                    "fail_closed": True,
+                },
+            )
+        resolved_idempotency_key = header_idem_key or body_idem_key
+
         decision, reservation_id = quota_guard.reserve_job(
             job_request.request.tenant_id,
             job_request.request.effective_query(),
@@ -4520,10 +4676,32 @@ def create_serving_gateway_app(
             if decision.effective_max_tokens < job_request.request.max_tokens
             else job_request.request
         )
-        effective_job_request = job_request.model_copy(update={"request": effective_req})
+        effective_job_request = job_request.model_copy(
+            update={
+                "request": effective_req,
+                "idempotency_key": resolved_idempotency_key,
+            }
+        )
 
         try:
             record = await active_queue.enqueue(effective_job_request)
+        except IdempotencyConflictError as exc:
+            quota_guard.settle(reservation_id, refund_all=True)
+            log_event(
+                "job_idempotency_conflict",
+                level="WARNING",
+                route="/v1/serving/jobs",
+                error_code=exc.error_code,
+                status_code=exc.http_status,
+            )
+            return JSONResponse(
+                status_code=exc.http_status,
+                content={
+                    "error": exc.error_code,
+                    "detail": exc.detail,
+                    "fail_closed": True,
+                },
+            )
         except QueueUnavailableError as exc:
             quota_guard.settle(reservation_id, refund_all=True)
             metrics.inc_upstream_error(backend="redis", error_code=exc.error_code)
@@ -4557,11 +4735,15 @@ def create_serving_gateway_app(
         )
 
         if run_background_worker and isinstance(active_queue, InMemoryJobQueue):
-            task = asyncio.create_task(
-                _run_job_worker(record.job_id, effective_req, reservation_id)
-            )
-            background_tasks.add(task)
-            task.add_done_callback(background_tasks.discard)
+            if record.job_id not in started_background_jobs:
+                started_background_jobs.add(record.job_id)
+                task = asyncio.create_task(
+                    _run_job_worker(record.job_id, effective_req, reservation_id)
+                )
+                background_tasks.add(task)
+                task.add_done_callback(background_tasks.discard)
+            else:
+                quota_guard.settle(reservation_id, refund_all=True)
 
         return AsyncJobEnqueueResponse(
             job_id=record.job_id,

@@ -182,14 +182,15 @@ test('Arkhe Enterprise onboarding and representation move focus instead of dropp
   );
 });
 
-test('Arkhe Enterprise enforces XSS-Gate dynamic CSP in middleware.ts and Trusted Types Report-Only in next.config.mjs', () => {
+test('Arkhe Enterprise enforces XSS-Gate dynamic CSP and Trusted Types Report-Only exclusively in middleware.ts', () => {
   const nextConfig = readFileSync(join(root, 'next.config.mjs'), 'utf8');
   const middleware = readFileSync(join(root, 'middleware.ts'), 'utf8');
   assert.doesNotMatch(nextConfig, /key:\s*['"]Content-Security-Policy['"]/);
+  assert.doesNotMatch(nextConfig, /key:\s*['"]Content-Security-Policy-Report-Only['"]/);
   assert.match(nextConfig, /Reporting-Endpoints/);
-  assert.match(nextConfig, /Content-Security-Policy-Report-Only/);
+  assert.match(middleware, /Content-Security-Policy-Report-Only/);
   assert.match(
-    nextConfig,
+    middleware,
     /require-trusted-types-for 'script'; trusted-types nextjs nextjs#bundler; report-to csp-endpoint/,
   );
   assert.match(middleware, /script-src-attr 'none'/);

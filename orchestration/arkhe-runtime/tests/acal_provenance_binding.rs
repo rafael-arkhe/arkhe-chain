@@ -1,9 +1,6 @@
 //! Teste de integração ponta a ponta da vinculação criptográfica:
 //! ACAL -> `WormGraph` MMR canônico -> `work-authorization` -> recibo `AFiR` ML-DSA-65.
 
-use std::path::PathBuf;
-use std::time::Duration;
-
 use arkhe_afir::{AcalEvidenceBinding, AcalReceiptError, AfirSigner, AfirVerifier};
 use arkhe_cognition_bridge::{
     AcalProvenance, AcalTauLabel, BridgeConfig, PythonCognitionBridge, TelemetryInput,
@@ -204,16 +201,6 @@ fn sample_telemetry() -> TelemetryInput {
     }
 }
 
-fn deterministic_fallback_bridge() -> PythonCognitionBridge {
-    PythonCognitionBridge::new(BridgeConfig {
-        python_bin: PathBuf::from("/nonexistent/python-for-deterministic-fallback"),
-        runtime_dir: PathBuf::from("/nonexistent"),
-        wall_timeout: Duration::from_secs(1),
-        cpu_limit_secs: 1,
-        ..BridgeConfig::default()
-    })
-}
-
 #[tokio::test]
 async fn work_authorization_links_canonical_acal_mmr_leaf_and_rejects_unbound_confirmado() {
     let intent = sample_non_protected_intent();
@@ -231,17 +218,17 @@ async fn work_authorization_links_canonical_acal_mmr_leaf_and_rejects_unbound_co
     let wormgraph = WormGraph::new();
     let monitor = AcalMonitorService::new();
 
-    // 1. Executa avaliação cognitiva + monitoramento ACAL no runtime.
+    // 1. Executa avaliação cognitiva + monitoramento ACAL no runtime (fail-closed via ARKHE_PYTHON_BIN).
     let eval = runtime
         .evaluate_cognitive_proposal_async_with_monitor(
-            deterministic_fallback_bridge(),
+            PythonCognitionBridge::new(BridgeConfig::default()),
             intent.clone(),
             sample_telemetry(),
             policy.clone(),
             &monitor,
         )
         .await
-        .expect("avaliação cognitiva com fallback determinístico deve suceder");
+        .expect("avaliação cognitiva via ponte Python fail-closed deve suceder");
 
     // 2. Persiste KIND_COGNITIVE_PROPOSAL, KIND_ACAL_OBSERVATION e work-authorization no WormGraph MMR.
     let next_state = arkhe_kernel::agi_gate::AgiStateMetrics {

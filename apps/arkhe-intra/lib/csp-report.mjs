@@ -1,30 +1,41 @@
 import { mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import {
+  DEFAULT_CSP_RETENTION_DAYS,
+  createRetentionPolicy,
+  normalizeNowMs,
+  purgeExpiredRecords,
+} from './lgpd-retention.mjs';
 
+export { DEFAULT_CSP_RETENTION_DAYS };
 export const DEDUP_WINDOW_MS = 10 * 60 * 1000;
 export const MAX_SUMMARY_PATTERNS_PER_DAY = 512;
 export const LOW_VOLUME_THRESHOLD = 5;
 export const PROMOTION_WINDOW_DAYS = 7;
-export const CSP_RETENTION_DAYS = 30;
+export const CSP_RETENTION_DAYS = DEFAULT_CSP_RETENTION_DAYS;
 export const DAY_MS = 24 * 60 * 60 * 1000;
 export const MAX_CSP_REPORT_BYTES = 64 * 1024;
 export const MAX_REPORTS_PER_BATCH = 64;
 
-/**
- * Contrato de retorno do expurgo determinístico por TTL em `csp_report_summaries`
- * e `csp_report_days`.
- *
- * @typedef {{
- *   purgedAt: number,
- *   retentionDays: number,
- *   cutoffMs: number,
- *   cutoffDay: string,
- *   summaries: number,
- *   days: number,
- *   totalDeleted: number,
- * }} CspPurgeResult
- */
+export const cspRetentionPolicies = Object.freeze([
+  createRetentionPolicy({
+    id: 'csp-report-summaries-ttl',
+    scope: 'csp-reports',
+    table: 'csp_report_summaries',
+    policyStatus: 'enforced',
+    strategy: 'delete',
+    retentionDays: DEFAULT_CSP_RETENTION_DAYS,
+  }),
+  createRetentionPolicy({
+    id: 'csp-report-days-ttl',
+    scope: 'csp-reports',
+    table: 'csp_report_days',
+    policyStatus: 'enforced',
+    strategy: 'delete',
+    retentionDays: DEFAULT_CSP_RETENTION_DAYS,
+  }),
+]);
 
 const EXTENSION_SCHEMES = [
   'chrome-extension://',
@@ -378,7 +389,7 @@ export function resolveCspDataDir(dataDir) {
   return resolve(process.cwd(), 'ops/local/intra');
 }
 
-function openCspDb(dataDir) {
+export function openCspDb(dataDir) {
   const dir = resolveCspDataDir(dataDir);
   const existing = dbPool.get(dir);
   if (existing) return existing;
@@ -435,65 +446,6 @@ export function closeCspReportStore(dataDir) {
   }
 }
 
-function resolveRetentionDays(retentionDays) {
-  return typeof retentionDays === 'number' && Number.isFinite(retentionDays) && retentionDays > 0
-    ? Math.trunc(retentionDays)
-    : CSP_RETENTION_DAYS;
-}
-
-function pruneCspTables(db, now, retentionDays) {
-  const daysWindow = resolveRetentionDays(retentionDays);
-  const cutoffMs = now - daysWindow * DAY_MS;
-  const cutoffDay = utcDayOf(cutoffMs);
-  const summaries = Number(
-    db
-      .prepare('DELETE FROM csp_report_summaries WHERE last_seen <= ? OR day < ?')
-      .run(cutoffMs, cutoffDay).changes,
-  );
-  const days = Number(
-    db
-      .prepare('DELETE FROM csp_report_days WHERE last_observed_at <= ? OR day < ?')
-      .run(cutoffMs, cutoffDay).changes,
-  );
-  return {
-    purgedAt: now,
-    retentionDays: daysWindow,
-    cutoffMs,
-    cutoffDay,
-    summaries,
-    days,
-    totalDeleted: summaries + days,
-  };
-}
-
-/**
- * Expurga deterministicamente registros vencidos em `csp_report_summaries` e `csp_report_days`
- * segundo a janela de retenção (`CSP_RETENTION_DAYS` por padrão).
- *
- * @param {{ dataDir?: string, now?: number, retentionDays?: number }} [options]
- * @returns {CspPurgeResult}
- */
-export function pruneExpiredCspReports(options = {}) {
-  const now =
-    typeof options.now === 'number' && Number.isFinite(options.now)
-      ? Math.trunc(options.now)
-      : Date.now();
-  const db = openCspDb(options.dataDir);
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    const result = pruneCspTables(db, now, options.retentionDays);
-    db.exec('COMMIT');
-    return result;
-  } catch (error) {
-    try {
-      db.exec('ROLLBACK');
-    } catch {
-      // ignora erro de rollback se a transação já foi encerrada
-    }
-    throw error;
-  }
-}
-
 export function persistSummaryRecord(report, selfOrigin, options = {}) {
   const now = typeof options.now === 'number' ? options.now : Date.now();
   const maxPatternsPerDay =
@@ -512,8 +464,6 @@ export function persistSummaryRecord(report, selfOrigin, options = {}) {
 
   db.exec('BEGIN IMMEDIATE');
   try {
-    pruneCspTables(db, now, options.retentionDays);
-
     db.prepare(
       `INSERT INTO csp_report_meta(key, value) VALUES ('collection_started_at', ?)
        ON CONFLICT(key) DO NOTHING`,
@@ -623,11 +573,78 @@ export function persistSummaryRecord(report, selfOrigin, options = {}) {
   }
 }
 
+export function pruneExpiredCspReports(
+  dbOrOptions,
+  retentionDays,
+  nowIso,
+) {
+  const isOptionsObject =
+    dbOrOptions !== null &&
+    typeof dbOrOptions === 'object' &&
+    typeof dbOrOptions.prepare !== 'function' &&
+    retentionDays === undefined;
+
+  const effectiveRetentionDays = isOptionsObject
+    ? (dbOrOptions.retentionDays ?? CSP_RETENTION_DAYS)
+    : (retentionDays ?? DEFAULT_CSP_RETENTION_DAYS);
+
+  if (
+    typeof effectiveRetentionDays !== 'number' ||
+    !Number.isFinite(effectiveRetentionDays) ||
+    effectiveRetentionDays <= 0
+  ) {
+    throw new RangeError('retentionDays deve ser um número positivo.');
+  }
+
+  const effectiveNow = isOptionsObject
+    ? (dbOrOptions.now ?? nowIso ?? Date.now())
+    : (nowIso ?? new Date().toISOString());
+  const nowMs = normalizeNowMs(effectiveNow);
+  const cutoffMs = nowMs - Math.trunc(effectiveRetentionDays * DAY_MS);
+  const cutoffDay = utcDayOf(cutoffMs);
+  const db =
+    dbOrOptions && typeof dbOrOptions.prepare === 'function'
+      ? dbOrOptions
+      : typeof dbOrOptions === 'string'
+        ? openCspDb(dbOrOptions)
+        : openCspDb(dbOrOptions?.dataDir);
+
+  return purgeExpiredRecords(db, {
+    scope: 'csp-reports',
+    policyStatus: 'enforced',
+    nowMs,
+    cutoffMs,
+    cutoffDay,
+    targets: [
+      {
+        table: 'csp_report_summaries',
+        whereSql: 'day < ? OR last_seen <= ?',
+        params: [cutoffDay, cutoffMs],
+        skipIfMissing: true,
+      },
+      {
+        table: 'csp_report_days',
+        whereSql: 'day < ? OR last_observed_at <= ?',
+        params: [cutoffDay, cutoffMs],
+        skipIfMissing: true,
+      },
+    ],
+  });
+}
+
 export function ingestCspPayload(raw, selfOrigin, options = {}) {
   const entries = normalizeCspReportPayload(raw);
   const results = [];
   for (const entry of entries) {
     results.push(persistSummaryRecord(entry, selfOrigin, options));
+  }
+  if (entries.length > 0 && options.prune !== false) {
+    const now = typeof options.now === 'number' ? options.now : Date.now();
+    pruneExpiredCspReports(
+      openCspDb(options.dataDir),
+      options.retentionDays ?? DEFAULT_CSP_RETENTION_DAYS,
+      new Date(now).toISOString(),
+    );
   }
   return results;
 }

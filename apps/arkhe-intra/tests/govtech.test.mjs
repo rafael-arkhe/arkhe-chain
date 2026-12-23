@@ -11,6 +11,7 @@ const cwd=fileURLToPath(new URL('..',import.meta.url));
 execFileSync(process.execPath,['scripts/setup.mjs'],{cwd,env:process.env,stdio:'pipe'});
 const {handle}=await import('../lib/http.mjs');
 const {db}=await import('../lib/store.mjs');
+const {purgeExpiredGovTechRecords,govtechRetentionPolicy}=await import('../lib/govtech.mjs');
 const {verifyGovBundle}=await import('../public/govtech/verify.mjs');
 const credentials=JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR,'credentials.json')));
 const cookies={},origin='http://127.0.0.1:3003';
@@ -163,4 +164,106 @@ test('GovTech: authenticated, signed, durable local workflow',async t=>{
   assert.deepEqual(cols,['seq','case_id','payload','previous','hash']);
   assert.throws(()=>db().exec("DELETE FROM gov_events"),/append only/);
  });
+});
+
+test('GovTech: blocks explicit CPF/email fail-closed, redacts residual PII and enforces retention boundary',async()=>{
+ assert.equal(govtechRetentionPolicy.policyStatus,'enforced');
+ const rawCpf='123.456.789-01';
+ const rawCnpj='12.345.678/0001-99';
+ const rawEmail='titular.lgpd@exemplo.gov.br';
+ const rawPhone='(11) 98765-4321';
+
+ // CPF e e-mail explícitos são bloqueados fail-closed (HTTP 400) na entrada
+ assert.equal((await request('govtech/cases','author',{...proposal,title:`Atendimento cidadão CPF ${rawCpf}`})).status,400);
+ assert.equal((await request('govtech/cases','author',{...proposal,body:`Contato do titular ${rawEmail} para retorno.`})).status,400);
+
+ // CNPJ e telefone residuais são redigidos antes da persistência append-only
+ const created=await request('govtech/cases','author',{
+  ...proposal,
+  title:`Atendimento fornecedor ${rawCnpj}`,
+  reference:`PROC-${rawCnpj}`,
+  body:`Contato comercial telefone ${rawPhone} com CNPJ ${rawCnpj} para conferência.`,
+  items:[{label:`Reembolso fornecedor ${rawCnpj} tel ${rawPhone}`,amount:15000}],
+  retentionDays:30,
+ });
+ assert.equal(created.status,201,created.value.error);
+ const piiCase=created.value;
+
+ assert.ok(piiCase.title.includes('[REDACTED_CNPJ]'));
+ assert.ok(piiCase.reference.includes('[REDACTED_CNPJ]'));
+ assert.ok(piiCase.body.includes('[REDACTED_CNPJ]'));
+ assert.ok(piiCase.body.includes('[REDACTED_PHONE]'));
+ assert.ok(piiCase.items[0].label.includes('[REDACTED_CNPJ]'));
+ assert.ok(piiCase.items[0].label.includes('[REDACTED_PHONE]'));
+ assert.ok(piiCase.expiresAt);
+ assert.match(piiCase.subjectPseudonym,/^sub_[a-f0-9]{32}$/);
+
+ // Submete e valida bloqueio fail-closed de CPF/e-mail e redação de telefone/CNPJ na rejeição
+ const submitted=await action(piiCase,'author','submit');
+ assert.equal(submitted.status,200,submitted.value.error);
+ assert.equal((await action(submitted.value,'reviewer','reject',{
+  reason:`Devolvido ao contato ${rawEmail} CPF ${rawCpf}.`,
+ })).status,400);
+ const rejected=await action(submitted.value,'reviewer','reject',{
+  reason:`Devolvido ao fornecedor ${rawCnpj} telefone ${rawPhone}.`,
+ });
+ assert.equal(rejected.status,200,rejected.value.error);
+ assert.ok(rejected.value.rejection.includes('[REDACTED_CNPJ]'));
+ assert.ok(rejected.value.rejection.includes('[REDACTED_PHONE]'));
+
+ // Nenhum dado pessoal bruto pode existir em gov_cases, gov_journal ou gov_events
+ const rawCaseRow=db().prepare('SELECT value, expires_at FROM gov_cases WHERE id=?').get(piiCase.id);
+ assert.ok(Number.isSafeInteger(rawCaseRow.expires_at));
+ const eventRows=db().prepare('SELECT payload FROM gov_events WHERE case_id=?').all(piiCase.id);
+ const journalRows=db().prepare('SELECT value FROM gov_journal').all();
+ const persistedBlob=[
+  rawCaseRow.value,
+  ...eventRows.map(r=>r.payload),
+  ...journalRows.map(r=>r.value),
+ ].join('\n');
+ for(const pii of [rawCpf,rawCnpj,rawEmail,rawPhone]){
+  assert.equal(persistedBlob.includes(pii),false,`PII bruto vazou para persistência: ${pii}`);
+ }
+
+ // Cadeia de evidências continua verificável antes da expiração
+ const exported=await request(`govtech/cases/${piiCase.id}/export`,'reviewer');
+ assert.equal(exported.status,200);
+ assert.equal((await verifyGovBundle(exported.value,exported.value.checkpoint)).valid,true);
+
+ // Chave pseudonimizada existe antes da expiração
+ const keyBefore=db().prepare('SELECT * FROM gov_subject_keys WHERE case_id=?').get(piiCase.id);
+ assert.ok(keyBefore);
+ assert.equal(keyBefore.subject_pseudonym,piiCase.subjectPseudonym);
+
+ // Cria um segundo caso com retenção mais longa para confirmar que não expira prematuramente
+ const activeCreated=await request('govtech/cases','author',{...proposal,reference:'ACTIVE-2026/099',retentionDays:365});
+ assert.equal(activeCreated.status,201);
+
+ // Executa purga após a janela de retenção de 30 dias do primeiro caso
+ const afterRetentionMs=rawCaseRow.expires_at+1000;
+ const receipt=purgeExpiredGovTechRecords(db(),afterRetentionMs);
+ assert.equal(receipt.scope,'govtech');
+ assert.equal(receipt.policyStatus,'enforced');
+ assert.equal(receipt.totalAnonymized,1);
+ assert.equal(receipt.totalShredded,1);
+ assert.match(receipt.digest,/^[a-f0-9]{64}$/);
+
+ // Crypto-shredding destruiu a chave do titular expirado e preservou a do caso ativo
+ assert.equal(db().prepare('SELECT * FROM gov_subject_keys WHERE case_id=?').get(piiCase.id),undefined);
+ assert.ok(db().prepare('SELECT * FROM gov_subject_keys WHERE case_id=?').get(activeCreated.value.id));
+
+ // Caso expirado foi anonimizado; triggers append-only e integridade da cadeia foram preservados
+ const afterCase=JSON.parse(db().prepare('SELECT value FROM gov_cases WHERE id=?').get(piiCase.id).value);
+ assert.equal(afterCase.anonymized,true);
+ assert.equal(afterCase.title,'[ANONYMIZED]');
+ assert.equal(afterCase.body,'[ANONYMIZED]');
+ assert.equal(afterCase.authorId,piiCase.subjectPseudonym);
+
+ const stateAfter=await request('govtech','owner');
+ assert.equal(stateAfter.status,200);
+ assert.equal(stateAfter.value.integrity,true);
+ const retentionEvents=db().prepare("SELECT payload FROM gov_events WHERE json_extract(payload,'$.action')='retention-enforced'").all();
+ assert.equal(retentionEvents.length,1);
+ assert.equal(JSON.parse(retentionEvents[0].payload).receiptDigest,receipt.digest);
+ assert.throws(()=>db().exec("DELETE FROM gov_events"),/append only/);
 });

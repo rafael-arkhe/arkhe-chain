@@ -2,37 +2,67 @@ import { createHash, randomUUID } from 'node:crypto';
 import { db, transaction } from './store.mjs';
 import { verifySignature } from './crypto.mjs';
 import { externalRelease, qualifications } from './govtech-gates.mjs';
+import {
+  DAY_MS,
+  DEFAULT_GOVTECH_RETENTION_DAYS,
+  RETENTION_POLICY_VERSION,
+  buildPurgeReceipt,
+  createRetentionPolicy,
+  deriveSubjectPseudonym,
+  generateSubjectKeyMaterial,
+  normalizeNowMs,
+  redactPiiText,
+  redactPiiValue,
+} from './lgpd-retention.mjs';
 /**
  * Contrato de bloqueio fail-closed na entrada de `govtech.mjs`: padrões explícitos
  * de CPF ou e-mail são rejeitados com HTTP 400 sem alterar o schema append-only de `gov_events`.
  */
 export const GOVTECH_PII_GUARD_STATUS = 400;
+export const govtechRetentionPolicy = createRetentionPolicy({
+  id: 'govtech-cases-crypto-shred',
+  scope: 'govtech',
+  table: 'gov_cases',
+  policyStatus: 'enforced',
+  strategy: 'crypto-shred-anonymize',
+  retentionDays: DEFAULT_GOVTECH_RETENTION_DAYS,
+});
 const fail = (ok, status, message) => { if (!ok) throw Object.assign(new Error(message), { status }); };
 const hash = value => createHash('sha256').update(value).digest('hex');
 const zero = '0'.repeat(64);
 export const agencies = [{ id:'administracao', name:'Secretaria de Administração', short:'SEAD' }, { id:'fazenda', name:'Secretaria da Fazenda', short:'SEFAZ' }, { id:'inovacao', name:'Secretaria de Ciência e Tecnologia', short:'SECTI' }];
 export const kinds = [{ id:'despesa', name:'Liquidação de despesa', target:'SIAFE · simulador' }, { id:'licitacao', name:'Triagem de licitação', target:'e-GP · simulador' }, { id:'atendimento', name:'Atendimento ao cidadão', target:'gov.br · simulador' }];
 const elevated = user => ['owner','reviewer'].includes(user.role);
-function init() {
-  db().exec(`CREATE TABLE IF NOT EXISTS gov_config(id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL);
+function init(connection = db()) {
+  connection.exec(`CREATE TABLE IF NOT EXISTS gov_config(id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS gov_pilot(id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS gov_cases(id TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS gov_cases(id TEXT PRIMARY KEY, value TEXT NOT NULL, expires_at INTEGER);
+    CREATE TABLE IF NOT EXISTS gov_subject_keys(case_id TEXT PRIMARY KEY REFERENCES gov_cases(id), subject_pseudonym TEXT NOT NULL, key_material TEXT NOT NULL, created_at TEXT NOT NULL, expires_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS gov_journal(operation_id TEXT PRIMARY KEY, case_id TEXT NOT NULL UNIQUE REFERENCES gov_cases(id), value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS gov_events(seq INTEGER PRIMARY KEY AUTOINCREMENT, case_id TEXT NOT NULL, payload TEXT NOT NULL, previous TEXT NOT NULL, hash TEXT NOT NULL);
     CREATE TRIGGER IF NOT EXISTS gov_event_no_update BEFORE UPDATE ON gov_events BEGIN SELECT RAISE(ABORT,'append only'); END;
     CREATE TRIGGER IF NOT EXISTS gov_event_no_delete BEFORE DELETE ON gov_events BEGIN SELECT RAISE(ABORT,'append only'); END;`);
+  const caseColumns = new Set(connection.prepare('PRAGMA table_info(gov_cases)').all().map(col => col.name));
+  if (!caseColumns.has('expires_at')) {
+    connection.exec('ALTER TABLE gov_cases ADD COLUMN expires_at INTEGER');
+  }
+  connection.exec(`CREATE INDEX IF NOT EXISTS gov_cases_expires_at ON gov_cases(expires_at);
+    CREATE INDEX IF NOT EXISTS gov_subject_keys_expires_at ON gov_subject_keys(expires_at);`);
   const value = { revision:1, stopped:false, policies:agencies.map(a => ({ agency:a.id, limit:10000000, humanAbove:500000, maxItems:256 })) };
-  db().prepare('INSERT OR IGNORE INTO gov_config VALUES(1,?)').run(JSON.stringify(value));
-  db().prepare('INSERT OR IGNORE INTO gov_pilot VALUES(1,?)').run(JSON.stringify({revision:1,owner:'',targetDate:'',notes:'',controls:['problem','identity','connector','data','recovery'].map(id=>({id,state:'pending',evidence:''}))}));
+  connection.prepare('INSERT OR IGNORE INTO gov_config VALUES(1,?)').run(JSON.stringify(value));
+  connection.prepare('INSERT OR IGNORE INTO gov_pilot VALUES(1,?)').run(JSON.stringify({revision:1,owner:'',targetDate:'',notes:'',controls:['problem','identity','connector','data','recovery'].map(id=>({id,state:'pending',evidence:''}))}));
 }
 const config = () => JSON.parse(db().prepare('SELECT value FROM gov_config WHERE id=1').get().value);
-const save = c => db().prepare('INSERT INTO gov_cases VALUES(?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').run(c.id,JSON.stringify(c));
+const save = (c, expiresAtMs = c.expiresAt ? Date.parse(c.expiresAt) : null, connection = db()) =>
+  connection.prepare('INSERT INTO gov_cases(id,value,expires_at) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value, expires_at=COALESCE(excluded.expires_at, gov_cases.expires_at)')
+    .run(c.id, JSON.stringify(c), Number.isFinite(expiresAtMs) ? expiresAtMs : null);
 const all = () => db().prepare('SELECT value FROM gov_cases ORDER BY rowid DESC').all().map(r=>JSON.parse(r.value));
 function read(user,id) { const c=all().find(c=>c.id===id); fail(c && (elevated(user)||c.authorId===user.id),404,'Processo não encontrado.'); return c; }
-function append(user,action,c,payload={}) {
-  const previous=db().prepare('SELECT hash FROM gov_events ORDER BY seq DESC LIMIT 1').get()?.hash||zero;
-  const value=JSON.stringify({domain:'arkhe-govtech/event/v1',at:new Date().toISOString(),actor:user.id,action,caseId:c?.id||null,caseDigest:c?hash(JSON.stringify(c)):null,...payload});
-  db().prepare('INSERT INTO gov_events(case_id,payload,previous,hash) VALUES(?,?,?,?)').run(c?.id||'',value,previous,hash(previous+'\n'+value));
+function append(user,action,c,payload={},connection=db()) {
+  const previous=connection.prepare('SELECT hash FROM gov_events ORDER BY seq DESC LIMIT 1').get()?.hash||zero;
+  const sanitizedPayload=redactPiiValue(payload);
+  const value=JSON.stringify({domain:'arkhe-govtech/event/v1',at:new Date().toISOString(),actor:user.id,action,caseId:c?.id||null,caseDigest:c?hash(JSON.stringify(c)):null,...sanitizedPayload});
+  connection.prepare('INSERT INTO gov_events(case_id,payload,previous,hash) VALUES(?,?,?,?)').run(c?.id||'',value,previous,hash(previous+'\n'+value));
 }
 const commitment = c => hash(JSON.stringify({ domain:'arkhe-govtech/proposal/v1',id:c.id,agency:c.agency,kind:c.kind,title:c.title,reference:c.reference,body:c.body,items:c.items,sourceDigest:c.sourceDigest,authorId:c.authorId }));
 function validate(user,c,cfg=config()) {
@@ -89,8 +119,8 @@ export function govPilot(user,input) {
     rejectExplicitPii(input.notes,'observações');
     fail(typeof input.targetDate==='string'&&(input.targetDate===''||(/^\d{4}-\d{2}-\d{2}$/.test(input.targetDate)&&!Number.isNaN(Date.parse(input.targetDate))&&new Date(input.targetDate).toISOString().slice(0,10)===input.targetDate)),400,'Data inválida.');
     fail(Array.isArray(input.controls)&&input.controls.length===5,400,'Informe os cinco controles.');
-    const controls=old.controls.map(({id})=>{const matches=input.controls.filter(c=>c?.id===id);fail(matches.length===1,400,'Controle ausente ou duplicado.');const c=matches[0];fail(['pending','progress','documented'].includes(c.state)&&typeof c.evidence==='string'&&c.evidence.length<=1500,400,'Controle inválido.');rejectExplicitPii(c.evidence,'evidência');fail(c.state!=='documented'||c.evidence.trim().length>=15,400,'Controle documentado exige referência de evidência.');return {id,state:c.state,evidence:c.evidence.trim()};});
-    const value={revision:old.revision+1,owner:input.owner.trim(),targetDate:input.targetDate,notes:input.notes.trim(),controls,updatedAt:new Date().toISOString(),updatedBy:user.id};
+    const controls=old.controls.map(({id})=>{const matches=input.controls.filter(c=>c?.id===id);fail(matches.length===1,400,'Controle ausente ou duplicado.');const c=matches[0];fail(['pending','progress','documented'].includes(c.state)&&typeof c.evidence==='string'&&c.evidence.length<=1500,400,'Controle inválido.');rejectExplicitPii(c.evidence,'evidência');fail(c.state!=='documented'||c.evidence.trim().length>=15,400,'Controle documentado exige referência de evidência.');return {id,state:c.state,evidence:redactPiiText(c.evidence.trim()).text};});
+    const value={revision:old.revision+1,owner:redactPiiText(input.owner.trim()).text,targetDate:input.targetDate,notes:redactPiiText(input.notes.trim()).text,controls,updatedAt:new Date().toISOString(),updatedBy:user.id};
     db().prepare('UPDATE gov_pilot SET value=? WHERE id=1').run(JSON.stringify(value));append(user,'pilot-updated',null,{revision:value.revision});return value;
   });
 }
@@ -98,11 +128,22 @@ export function govCreate(user,input) {
   init(); fail(['owner','author'].includes(user.role),403,'A criação exige autoria ou governança.');
   fail(agencies.some(a=>a.id===input.agency)&&kinds.some(k=>k.id===input.kind),400,'Órgão ou modalidade inválidos.');
   fail(Array.isArray(input.items)&&input.items.length>0&&input.items.length<=256,400,'Informe de 1 a 256 itens.');
-  const items=input.items.map(i=>{fail(i&&Number.isSafeInteger(i.amount)&&i.amount>=0&&i.amount<=100000000,400,'Valores devem ser centavos inteiros não negativos.');return {label:text(i.label,1,120,'descrição do item'),amount:i.amount};});
+  const items=input.items.map(i=>{fail(i&&Number.isSafeInteger(i.amount)&&i.amount>=0&&i.amount<=100000000,400,'Valores devem ser centavos inteiros não negativos.');return {label:redactPiiText(text(i.label,1,120,'descrição do item')).text,amount:i.amount};});
   fail(Number.isSafeInteger(items.reduce((s,i)=>s+i.amount,0)),400,'Soma fora do domínio permitido.');
-  const c={id:randomUUID(),agency:input.agency,kind:input.kind,title:text(input.title,4,180,'título'),reference:text(input.reference,3,100,'referência'),body:text(input.body,10,12000,'justificativa'),sourceDigest:text(input.sourceDigest,64,64,'SHA-256 da fonte',{allowPii:true}),items,authorId:user.id,createdAt:new Date().toISOString(),revision:1,status:'draft',review:null,receipt:null};
+  const nowMs=Date.now();
+  const retentionDays=input.retentionDays===undefined?DEFAULT_GOVTECH_RETENTION_DAYS:Number(input.retentionDays);
+  fail(Number.isInteger(retentionDays)&&retentionDays>=1&&retentionDays<=3650,400,'Prazo de retenção inválido.');
+  const expiresAtMs=nowMs+retentionDays*DAY_MS;
+  const keyMaterial=generateSubjectKeyMaterial();
+  const subjectPseudonym=deriveSubjectPseudonym(keyMaterial,user.id);
+  const c={id:randomUUID(),agency:input.agency,kind:input.kind,title:redactPiiText(text(input.title,4,180,'título')).text,reference:redactPiiText(text(input.reference,3,100,'referência')).text,body:redactPiiText(text(input.body,10,12000,'justificativa')).text,sourceDigest:text(input.sourceDigest,64,64,'SHA-256 da fonte',{allowPii:true}),items,authorId:user.id,subjectPseudonym,createdAt:new Date(nowMs).toISOString(),expiresAt:new Date(expiresAtMs).toISOString(),revision:1,status:'draft',review:null,receipt:null};
   fail(/^[a-f0-9]{64}$/.test(c.sourceDigest),400,'Digest da fonte inválido.');c.digest=commitment(c);
-  return transaction(()=>{save(c);append(user,'created',c,{proposalDigest:c.digest});return c;});
+  return transaction(()=>{
+    save(c,expiresAtMs);
+    db().prepare('INSERT INTO gov_subject_keys(case_id,subject_pseudonym,key_material,created_at,expires_at) VALUES(?,?,?,?,?)').run(c.id,subjectPseudonym,keyMaterial,c.createdAt,expiresAtMs);
+    append(user,'created',c,{proposalDigest:c.digest,subjectPseudonym,expiresAt:c.expiresAt});
+    return c;
+  });
 }
 export function govSettings(user,input) {
   init(); fail(user.role==='owner',403,'Configuração exige governança.');
@@ -141,7 +182,7 @@ export function govAction(user,id,input) {
       c.review={statement:input.statement,signature:input.signature,publicKey:user.publicKey,reviewer:user.id,at:new Date().toISOString()};c.proof=proof;c.status='authorized';
     } else if(input.action==='reject') {
       fail(elevated(user)&&user.id!==c.authorId&&c.status==='review',403,'Rejeição exige revisão independente.');
-      c.rejection=text(input.reason,5,1000,'motivo');c.status='rejected';
+      c.rejection=redactPiiText(text(input.reason,5,1000,'motivo')).text;c.status='rejected';
     } else if(input.action==='execute') {
       fail(user.role==='owner',403,'Execução exige governança.');
       if(c.status==='executed') return c;
@@ -151,7 +192,7 @@ export function govAction(user,id,input) {
       const release=externalRelease();
       fail(release.released===false,409,'Efeito externo não habilitado.');
       const operationId=hash('arkhe-govtech/operation/v1\n'+c.id+'\n'+c.digest);
-      c.receipt={domain:'arkhe-govtech/synthetic-receipt/v1',operationId,caseId:c.id,proposalDigest:c.digest,policyDigest:proof.policyDigest,target:kinds.find(k=>k.id===c.kind).target,total:proof.total,at:new Date().toISOString(),externalEffect:release.released};
+      c.receipt=redactPiiValue({domain:'arkhe-govtech/synthetic-receipt/v1',operationId,caseId:c.id,proposalDigest:c.digest,policyDigest:proof.policyDigest,target:kinds.find(k=>k.id===c.kind).target,total:proof.total,at:new Date().toISOString(),externalEffect:release.released});
       db().prepare('INSERT INTO gov_journal VALUES(?,?,?)').run(operationId,c.id,JSON.stringify(c.receipt));c.status='executed';
     } else if(input.action==='resubmit') {
       fail(user.id===c.authorId||user.role==='owner',403,'Somente o autor ou a governança pode solicitar nova revisão.');fail(['revalidation_required','authorized'].includes(c.status),409,'Estado inválido para nova revisão.');c.review=null;c.proof=validate(user,c);c.status='review';
@@ -165,4 +206,86 @@ export function govExport(user,id) {
   fail(elevated(user),403,'Exportação da cadeia exige revisão ou governança.');
   const events=db().prepare('SELECT seq,payload,previous,hash FROM gov_events ORDER BY seq').all();
   return {format:'arkhe-govtech/local-evidence/v1',exportedAt:new Date().toISOString(),case:c,policy:config(),events,checkpoint:events.at(-1)?.hash||zero,externalAnchor:false,warning:'Cadeia SHA-256 local. Retenha o checkpoint em canal independente. Não é WER canônico, MMR, PCO Rust, ICP-Brasil ou prova de ato público.'};
+}
+export function purgeExpiredGovTechRecords(connection = db(), nowMs = Date.now()) {
+  init(connection);
+  const now = normalizeNowMs(nowMs);
+  const nowIso = new Date(now).toISOString();
+  const manageTx = !connection.isTransaction;
+  if (manageTx) connection.exec('BEGIN IMMEDIATE');
+  try {
+    const expiredRows = connection
+      .prepare('SELECT id, value, expires_at FROM gov_cases WHERE expires_at IS NOT NULL AND expires_at <= ?')
+      .all(now);
+
+    let anonymized = 0;
+    const anonymizedCaseIds = [];
+    for (const row of expiredRows) {
+      const record = JSON.parse(row.value);
+      if (record.anonymized === true) continue;
+      const anonymizedCase = {
+        ...record,
+        title: '[ANONYMIZED]',
+        reference: '[ANONYMIZED]',
+        body: '[ANONYMIZED]',
+        authorId: record.subjectPseudonym || '[ANONYMIZED]',
+        items: Array.isArray(record.items)
+          ? record.items.map((item) => ({ ...item, label: '[ANONYMIZED]' }))
+          : [],
+        rejection: record.rejection ? '[ANONYMIZED]' : null,
+        anonymized: true,
+        anonymizedAt: nowIso,
+      };
+      save(anonymizedCase, row.expires_at, connection);
+      anonymized += 1;
+      anonymizedCaseIds.push(record.id);
+    }
+
+    const shredResult = connection
+      .prepare('DELETE FROM gov_subject_keys WHERE expires_at <= ?')
+      .run(now);
+    const shredded = Number(shredResult?.changes ?? 0);
+
+    const receipt = buildPurgeReceipt({
+      scope: 'govtech',
+      policyStatus: 'enforced',
+      policyVersion: RETENTION_POLICY_VERSION,
+      nowMs: now,
+      cutoffMs: now,
+      tables: [
+        { table: 'gov_cases', strategy: 'crypto-shred-anonymize', deleted: 0, anonymized, shredded: 0 },
+        { table: 'gov_subject_keys', strategy: 'crypto-shred-anonymize', deleted: 0, anonymized: 0, shredded },
+      ],
+    });
+
+    if (anonymized > 0 || shredded > 0) {
+      append(
+        { id: 'system:lgpd-retention' },
+        'retention-enforced',
+        null,
+        {
+          policyStatus: 'enforced',
+          strategy: 'crypto-shred-anonymize',
+          anonymizedCount: anonymized,
+          shreddedCount: shredded,
+          caseIds: anonymizedCaseIds.sort(),
+          receiptDigest: receipt.digest,
+          executedAtIso: nowIso,
+        },
+        connection,
+      );
+    }
+
+    if (manageTx) connection.exec('COMMIT');
+    return receipt;
+  } catch (error) {
+    if (manageTx && connection.isTransaction) {
+      try {
+        connection.exec('ROLLBACK');
+      } catch {
+        // ignora erro de rollback se a transação já foi encerrada
+      }
+    }
+    throw error;
+  }
 }

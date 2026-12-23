@@ -1020,10 +1020,7 @@ impl DefaultEvalTaskExecutor {
                     if doc_tenant != tenant {
                         tenant_violation = true;
                     }
-                    docs.push(Document {
-                        id: id.to_owned(),
-                        text: text.to_owned(),
-                    });
+                    docs.push(Document::new(id, text));
                 }
 
                 if tenant_violation {
