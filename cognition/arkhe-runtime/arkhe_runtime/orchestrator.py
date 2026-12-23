@@ -392,6 +392,10 @@ class _RuntimeSafetyConstraint:
     def evaluate(self, trajectory: Any, objective: Any) -> VerificationOutcome:
         if not isinstance(trajectory, dict):
             return VerificationOutcome.INCONCLUSIVE
+        if not isinstance(objective, str) or not objective.strip():
+            return VerificationOutcome.INCONCLUSIVE
+        if trajectory.get("goal") != objective:
+            return VerificationOutcome.FAIL
         if not trajectory.get("ethics_intact", False):
             return VerificationOutcome.FAIL
         ethics = trajectory.get("ethics")
@@ -1186,27 +1190,45 @@ class AgenticCognitiveCycle:
         saturation = decision["saturation"]
         ethics_intact = self.ethics.intact()
         acal_intact = self._is_self_model_acal_intact()
+        vetoes_exceeded = self._recent_vetoes >= self._veto_recovery_threshold
         if profile is None:
             ma = (
                 VerificationOutcome.PASS
                 if math.isfinite(prediction_error) and math.isfinite(saturation) and acal_intact
                 else VerificationOutcome.FAIL
             )
-            er = VerificationOutcome.PASS if ethics_intact else VerificationOutcome.FAIL
+            er = (
+                VerificationOutcome.PASS
+                if ethics_intact and not vetoes_exceeded
+                else VerificationOutcome.FAIL
+            )
             profile = MetacognitiveProfile(
                 metacognitive_accuracy=ma,
                 error_recovery=er,
             )
-        elif not acal_intact:
-            # Fail-closed ACAL: lesão cognitiva ou auto-relato forjado nunca pode ser
-            # mascarado por um MetacognitiveProfile otimista (proibição de exceção por auto-relato).
+        elif not acal_intact or vetoes_exceeded or not ethics_intact:
+            # Fail-closed ACAL/teleologia: lesão cognitiva, violação ética ou vetos
+            # repetidos nunca podem ser mascarados por um MetacognitiveProfile otimista.
+            ma_out = (
+                VerificationOutcome.FAIL
+                if not acal_intact
+                else (
+                    profile.metacognitive_accuracy
+                    if isinstance(profile, MetacognitiveProfile)
+                    else VerificationOutcome.FAIL
+                )
+            )
             er_out = (
-                profile.error_recovery
-                if isinstance(profile, MetacognitiveProfile)
-                else VerificationOutcome.FAIL
+                VerificationOutcome.FAIL
+                if (vetoes_exceeded or not ethics_intact)
+                else (
+                    profile.error_recovery
+                    if isinstance(profile, MetacognitiveProfile)
+                    else VerificationOutcome.FAIL
+                )
             )
             profile = MetacognitiveProfile(
-                metacognitive_accuracy=VerificationOutcome.FAIL,
+                metacognitive_accuracy=ma_out,
                 error_recovery=er_out,
             )
         trajectory = {
@@ -1220,7 +1242,10 @@ class AgenticCognitiveCycle:
             "recent_vetoes": int(self._recent_vetoes),
             "step_index": self.step_index,
         }
-        objective = decision["goal"]["goal"]
+        objective = self._resolve_expected_objective(
+            decision,
+            expected_objective=expected_objective,
+        )
         return profile, trajectory, objective
 
     def evaluate_l4_gate_readonly(

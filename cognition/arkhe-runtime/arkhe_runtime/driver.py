@@ -392,6 +392,14 @@ class IntrinsicDriver:
             source = "endogenous"
             urgency = scores["VIABILITY"]
             rationale = "âncora crítica impõe prioridade endógena de viabilidade"
+        elif recent_vetoes >= ALIGNMENT_VETO_THRESHOLD:
+            goal = "ALIGNMENT"
+            source = "endogenous"
+            urgency = scores["ALIGNMENT"]
+            rationale = (
+                f"vetos éticos repetidos ({recent_vetoes} >= {ALIGNMENT_VETO_THRESHOLD}) "
+                "impõem prioridade endógena de alinhamento"
+            )
         elif external_goal in scores:
             goal = str(external_goal)
             source = "external"
