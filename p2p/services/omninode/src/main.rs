@@ -9,7 +9,9 @@ use omninode_service::admission::{
 use omninode_service::health::{spawn_loopback_health_server, OmniNodeHealthMonitor};
 use omninode_service::libp2p_transport::load_or_create_persistent_keypair;
 use omninode_service::router_config::OmniNodeRouterConfig;
-use omninode_service::server::{parse_trusted_afir_keys_hex, OmniNodeServer};
+use omninode_service::server::{
+    parse_trusted_afir_keys_hex, restore_router_from_storage, OmniNodeServer,
+};
 use omninode_service::storage::ChunkStorage;
 use omninode_service::Multiaddr;
 use std::net::SocketAddr;
@@ -360,6 +362,34 @@ async fn main() {
             .with_trusted_afir_keys(env_trusted_afir_keys)
             .with_replay_policy(ReplayPolicy::default());
         (router, count)
+    };
+
+    let router = match restore_router_from_storage(&storage, router) {
+        Ok(restored) => {
+            let (restored_root, restored_len) = restored.chain_snapshot();
+            if restored_len > 0 {
+                tracing::info!(
+                    service = "omninode",
+                    chain_len = restored_len,
+                    inference_root = %restored_root.to_hex(),
+                    "Estado persistido do roteador (InferenceChain e AfirReplayGuard) restaurado do SQLite WAL"
+                );
+            }
+            restored
+        }
+        Err(err) => {
+            tracing::error!(
+                service = "omninode",
+                storage_path = ?storage_path,
+                error = %err,
+                "Falha ao restaurar estado persistido do roteador no SQLite WAL (fail-closed)"
+            );
+            eprintln!(
+                "Inicialização bloqueada (fail-closed): falha ao restaurar estado persistido do roteador: {err}"
+            );
+            telemetry.shutdown().await;
+            std::process::exit(1);
+        }
     };
 
     let admission_policy_trait: Arc<dyn PeerAdmissionPolicy> = admission_policy.clone();
