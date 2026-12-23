@@ -844,7 +844,7 @@ test('particionamento multi-app: originFilter e appScope isolam telemetria e jan
       enterpriseOrigin,
       {
         dataDir,
-        now: t0 + 60_000,
+        now: t0,
         appScope: 'arkhe-enterprise',
       },
     );
