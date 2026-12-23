@@ -976,23 +976,23 @@ function FaturamentoPageContent() {
 
       {checkoutError ? <Notice error>{checkoutError}</Notice> : null}
 
-      {plansQuery.isPending ? (
-        <LoadingCards />
-      ) : plansQuery.isError ? (
-        <Notice error>
-          {plansQuery.error instanceof Error
-            ? plansQuery.error.message
-            : 'Não foi possível carregar o catálogo de planos comerciais.'}
-        </Notice>
-      ) : plansData?.mode === 'offline-bypass' && plans.length === 0 ? (
-        <Notice>
-          Modo local sem gateway de faturamento configurado (offline-bypass). A ancoragem local
-          permanece liberada neste ambiente.
-        </Notice>
-      ) : plans.length === 0 ? (
-        <Notice>Nenhum plano comercial disponível no momento.</Notice>
-      ) : (
-        <div className="billing-plan-grid">
+      <QueryPanelState
+        isPending={plansQuery.isPending}
+        isError={plansQuery.isError}
+        error={plansQuery.error}
+        errorMessage="Não foi possível carregar o catálogo de planos comerciais."
+        onRetry={() => void plansQuery.refetch()}
+        retryDisabled={plansQuery.isFetching}
+      >
+        {plansData?.mode === 'offline-bypass' && plans.length === 0 ? (
+          <Notice>
+            Modo local sem gateway de faturamento configurado (offline-bypass). A ancoragem local
+            permanece liberada neste ambiente.
+          </Notice>
+        ) : plans.length === 0 ? (
+          <Notice>Nenhum plano comercial disponível no momento.</Notice>
+        ) : (
+          <div className="billing-plan-grid">
           {plans.map(plan => {
             const tierKey = plan.tier.toLowerCase();
             const meta = PLAN_PRESENTATION[tierKey];
@@ -1044,8 +1044,9 @@ function FaturamentoPageContent() {
               </article>
             );
           })}
-        </div>
-      )}
+          </div>
+        )}
+      </QueryPanelState>
     </section>
   );
 

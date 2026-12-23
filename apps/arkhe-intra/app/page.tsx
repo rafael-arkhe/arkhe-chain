@@ -19,7 +19,7 @@ import {
 import { api } from '@/lib/client';
 import type { Dashboard, User } from '@/lib/types';
 import { canAccessRoute, stateNames } from '@/lib/types';
-import { Badge, Empty, LoadingCards, Notice } from '@/components/ui';
+import { Badge, Empty, LoadingCards, QueryPanelState } from '@/components/ui';
 import { DocumentCard } from '@/components/document-list';
 
 export default function Home() {
@@ -123,7 +123,14 @@ export default function Home() {
         </div>
       </div>
 
-      {dashboard.error ? <Notice error>{dashboard.error.message}</Notice> : null}
+      <QueryPanelState
+        isPending={false}
+        isError={Boolean(dashboard.error)}
+        error={dashboard.error}
+        errorMessage="Não foi possível carregar o resumo do ambiente."
+        onRetry={() => void dashboard.refetch()}
+        retryDisabled={dashboard.isFetching}
+      />
 
       {showOnboarding ? (
         <section className="panel onboarding-panel" aria-labelledby="owner-onboarding-heading">
