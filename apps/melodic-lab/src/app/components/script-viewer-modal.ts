@@ -1,6 +1,7 @@
 import {
   ChangeDetectionStrategy,
   Component,
+  DestroyRef,
   ElementRef,
   afterNextRender,
   computed,
@@ -18,6 +19,7 @@ import {
   AsyncStatusState,
   DeferredPanelSkeleton,
 } from '../shared/async-state-primitives';
+import { createClipboardFeedbackController } from '../utils/clipboard-feedback';
 
 export const SCRIPT_VIEWER_DIALOG_TITLE_ID = 'script-viewer-dialog-title';
 
@@ -162,6 +164,7 @@ export class ScriptViewerModal {
   readonly pipeline = inject(PipelineService);
   readonly dialogRef = inject(NativeDialogRef<void>);
   private readonly liveAnnouncer = inject(ArkheLiveAnnouncerService);
+  private readonly clipboardFeedback = createClipboardFeedbackController(inject(DestroyRef));
   readonly titleId = SCRIPT_VIEWER_DIALOG_TITLE_ID;
   readonly copied = signal<boolean>(false);
   readonly statusMessage = signal<string>('');
@@ -239,18 +242,19 @@ export class ScriptViewerModal {
 
   async copyCode(): Promise<void> {
     if (!this.canCopy()) return;
+    this.clipboardFeedback.cancel();
     this.copyError.set(null);
     try {
-      if (!navigator.clipboard?.writeText) {
-        throw new Error('Clipboard API indisponível');
-      }
-      await navigator.clipboard.writeText(this.pythonCode());
+      await this.clipboardFeedback.writeText(this.pythonCode());
+      if (this.clipboardFeedback.isDestroyed()) return;
       this.copied.set(true);
       const message = 'Script copiado para a área de transferência.';
       this.statusMessage.set(message);
       this.liveAnnouncer.announce(message, 'polite');
-      setTimeout(() => this.copied.set(false), 2000);
+      this.clipboardFeedback.schedule(() => this.copied.set(false));
     } catch {
+      this.clipboardFeedback.cancel();
+      if (this.clipboardFeedback.isDestroyed()) return;
       this.copied.set(false);
       const errorMessage =
         'Não foi possível copiar o script. Verifique as permissões da área de transferência.';
