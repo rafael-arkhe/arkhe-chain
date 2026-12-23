@@ -216,7 +216,7 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
                         </code>
                         <CopyButton
                           value={account.fingerprint}
-                          className="directory-copy-btn"
+                          className="arkhe-control-btn arkhe-control-btn--icon"
                           ariaLabel={`Copiar fingerprint BLAKE3 de ${account.name}`}
                           title="Copiar fingerprint completo"
                           copiedAnnouncement={`Fingerprint BLAKE3 de ${account.name} copiado.`}

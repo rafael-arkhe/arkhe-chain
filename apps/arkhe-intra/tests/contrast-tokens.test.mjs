@@ -730,3 +730,83 @@ test('WCAG 2.2 SC 1.4.11 & 2.5.8: base.css defines contracted .arkhe-control-btn
     );
   }
 });
+
+test('WCAG 2.2 SC 1.4.11 & 2.5.8: page CSS removes duplicate button rules, fixes .auditoria-format-option border, and enforces >= 24px on .billing-toggle', () => {
+  const auditoriaRules = parseTopLevelRules(
+    readFileSync(join(root, 'app/auditoria.css'), 'utf8'),
+  );
+  const equipeRules = parseTopLevelRules(
+    readFileSync(join(root, 'app/equipe.css'), 'utf8'),
+  );
+
+  // Duplicated per-page button rules must be deleted (consolidated onto .arkhe-control-btn)
+  for (const [file, rules, prefix] of [
+    ['billing.css', billingRules, '.billing-alert-remove-btn'],
+    ['equipe.css', equipeRules, '.equipe-action-btn'],
+    ['credentials.css', credentialsRules, '.directory-copy-btn'],
+  ]) {
+    const leftover = [...rules.keys()].filter(sel => sel.includes(prefix));
+    assert.deepEqual(
+      leftover,
+      [],
+      `${file} must not retain duplicated ${prefix} rules (found: ${leftover.join(', ')})`,
+    );
+  }
+
+  // SC 1.4.11: .auditoria-format-option uses var(--arkhe-input-border) and meets >= 3:1
+  const formatOptionRule = auditoriaRules.get('.auditoria-format-option');
+  assert.ok(formatOptionRule, 'auditoria.css must define .auditoria-format-option');
+  const formatBorderDecl = extractBorderColor(formatOptionRule.get('border'));
+  assert.equal(
+    formatBorderDecl,
+    'var(--arkhe-input-border)',
+    `.auditoria-format-option border must use var(--arkhe-input-border), got "${formatOptionRule.get('border')}"`,
+  );
+  const lightFormatBorder = resolveColor(formatBorderDecl, lightTokens);
+  for (const surface of ['#ffffff', '#f5f8ff']) {
+    const ratio = contrastRatio(lightFormatBorder, surface);
+    assert.ok(
+      ratio >= 3.0,
+      `.auditoria-format-option (light) border ${lightFormatBorder} vs ${surface} must be >= 3:1, got ${ratio.toFixed(2)}:1`,
+    );
+  }
+  const darkFormatBorder = resolveColor(formatBorderDecl, darkTokens);
+  const darkSurface = resolveColor('var(--arkhe-surface-lowest)', darkTokens);
+  assert.ok(
+    contrastRatio(darkFormatBorder, darkSurface) >= 3.0,
+    `.auditoria-format-option (dark) border ${darkFormatBorder} vs ${darkSurface} must be >= 3:1`,
+  );
+
+  // SC 2.5.8: .billing-toggle and .billing-toggle input must be >= 24x24 CSS px
+  const toggleWrapRule = billingRules.get('.billing-toggle');
+  const toggleInputRule = billingRules.get('.billing-toggle input');
+  assert.ok(toggleWrapRule, 'billing.css must define .billing-toggle');
+  assert.ok(toggleInputRule, 'billing.css must define .billing-toggle input');
+
+  assert.ok(
+    parsePx(toggleWrapRule.get('min-height')) >= 24,
+    `.billing-toggle min-height must be >= 24px (SC 2.5.8), got "${toggleWrapRule.get('min-height')}"`,
+  );
+  assert.ok(
+    parsePx(toggleInputRule.get('height')) >= 24,
+    `.billing-toggle input height must be >= 24px (SC 2.5.8), got "${toggleInputRule.get('height')}"`,
+  );
+  assert.ok(
+    parsePx(toggleInputRule.get('width')) >= 24,
+    `.billing-toggle input width must be >= 24px (SC 2.5.8), got "${toggleInputRule.get('width')}"`,
+  );
+
+  // Consumer TSX files must adopt .arkhe-control-btn primitives and drop legacy class names
+  const faturamentoSrc = readFileSync(join(root, 'app/faturamento/page.tsx'), 'utf8');
+  assert.equal(faturamentoSrc.includes('billing-alert-remove-btn'), false, 'faturamento/page.tsx must not reference billing-alert-remove-btn');
+  assert.ok(faturamentoSrc.includes('arkhe-control-btn arkhe-control-btn--danger'), 'faturamento/page.tsx must use arkhe-control-btn arkhe-control-btn--danger');
+
+  const equipeSrc = readFileSync(join(root, 'app/equipe/page.tsx'), 'utf8');
+  assert.equal(equipeSrc.includes('equipe-action-btn'), false, 'equipe/page.tsx must not reference equipe-action-btn');
+  assert.ok(equipeSrc.includes('className="arkhe-control-btn"'), 'equipe/page.tsx must use arkhe-control-btn');
+  assert.ok(equipeSrc.includes('arkhe-control-btn arkhe-control-btn--danger'), 'equipe/page.tsx must use arkhe-control-btn arkhe-control-btn--danger');
+
+  const accountMgmtSrc = readFileSync(join(root, 'components/account-management.tsx'), 'utf8');
+  assert.equal(accountMgmtSrc.includes('directory-copy-btn'), false, 'account-management.tsx must not reference directory-copy-btn');
+  assert.ok(accountMgmtSrc.includes('arkhe-control-btn arkhe-control-btn--icon'), 'account-management.tsx must use arkhe-control-btn arkhe-control-btn--icon');
+});

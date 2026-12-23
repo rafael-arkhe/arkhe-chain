@@ -1210,7 +1210,7 @@ function EquipeContent() {
                   <div className="equipe-pagination-btns">
                     <button
                       type="button"
-                      className="equipe-action-btn"
+                      className="arkhe-control-btn"
                       disabled={memberPage <= 1}
                       onClick={() => setMemberPage(p => Math.max(1, p - 1))}
                     >
@@ -1218,7 +1218,7 @@ function EquipeContent() {
                     </button>
                     <button
                       type="button"
-                      className="equipe-action-btn"
+                      className="arkhe-control-btn"
                       disabled={memberPage >= (membersQuery.data?.totalPages ?? 1)}
                       onClick={() => setMemberPage(p => p + 1)}
                     >
@@ -1653,7 +1653,7 @@ function EquipeContent() {
                               {inv.status === 'pending' ? (
                                 <button
                                   type="button"
-                                  className="equipe-action-btn danger"
+                                  className="arkhe-control-btn arkhe-control-btn--danger"
                                   aria-haspopup="dialog"
                                   disabled={busy}
                                   onClick={event => {
@@ -1674,7 +1674,7 @@ function EquipeContent() {
                               {inv.status !== 'consumed' ? (
                                 <button
                                   type="button"
-                                  className="equipe-action-btn"
+                                  className="arkhe-control-btn"
                                   disabled={busy}
                                   onClick={event => {
                                     lastBatchTriggerRef.current = event.currentTarget;
@@ -1712,7 +1712,7 @@ function EquipeContent() {
                   <div className="equipe-pagination-btns">
                     <button
                       type="button"
-                      className="equipe-action-btn"
+                      className="arkhe-control-btn"
                       disabled={invitePage <= 1}
                       onClick={() => setInvitePage(p => Math.max(1, p - 1))}
                     >
@@ -1720,7 +1720,7 @@ function EquipeContent() {
                     </button>
                     <button
                       type="button"
-                      className="equipe-action-btn"
+                      className="arkhe-control-btn"
                       disabled={invitePage >= (invitationsQuery.data?.totalPages ?? 1)}
                       onClick={() => setInvitePage(p => p + 1)}
                     >
