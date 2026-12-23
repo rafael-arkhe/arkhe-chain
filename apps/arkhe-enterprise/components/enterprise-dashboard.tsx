@@ -68,6 +68,10 @@ function EvidenceDialog({
     };
   }, []);
 
+  const verdict = describeEvidenceVerdict(
+    typeof query.data?.verdict === 'string' ? query.data.verdict : undefined,
+  );
+
   return (
     <dialog
       ref={dialog}
@@ -123,18 +127,19 @@ function EvidenceDialog({
         <>
           <div className="ent-proof-summary">
             <span className="ent-label">CONFERÊNCIA LOCAL</span>
-            <strong className={query.data?.verdict === 'PASS' ? 'ent-positive' : ''}>
-              {query.data?.verdict === 'PASS'
-                ? 'Verificações concluídas'
-                : query.data?.verdict === 'FAIL'
-                  ? 'Falha na verificação'
-                  : 'Verificação inconclusiva'}
-            </strong>
-            <p>
-              {query.data?.verdict === 'PASS'
-                ? 'Os critérios de conteúdo, estado, assinaturas e recibo foram atendidos no escopo local.'
-                : 'Consulte os critérios abaixo. Um resultado inconclusivo não comprova a validade da evidência.'}
-            </p>
+            <div
+              className={
+                verdict.tone === 'error'
+                  ? `ent-proof-verdict ${verdict.className ?? 'ent-alert'}`
+                  : 'ent-proof-verdict'
+              }
+              role={verdict.role}
+            >
+              <strong className={verdict.tone === 'positive' ? verdict.className : undefined}>
+                {verdict.title}
+              </strong>
+              <p>{verdict.description}</p>
+            </div>
             {[
               ['integrity', 'Integridade do conteúdo'],
               ['state', 'Transições de estado'],
