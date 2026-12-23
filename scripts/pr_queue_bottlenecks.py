@@ -18,7 +18,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -29,6 +29,7 @@ STALE_WARN_HOURS: int = 48
 STALE_CRIT_HOURS: int = 168
 CONFLICT_RATIO_WARN: float = 0.25
 CONFLICT_RATIO_TARGET: float = 0.15
+DUPLICATE_FILE_OVERLAP_THRESHOLD: float = 0.60
 
 # Rótulo não destrutivo aplicado em PRs conflitantes (opt-in)
 NEEDS_REBASE_LABEL: str = "needs-rebase"
@@ -38,12 +39,16 @@ BOTTLENECK_CONFLICTING: str = "CONFLICTING"
 BOTTLENECK_STALE_GT_48H: str = "STALE_GT_48H"
 BOTTLENECK_STALE_GT_7D: str = "STALE_GT_7D"
 BOTTLENECK_CI_INFRA_BLOCKED: str = "CI_INFRA_BLOCKED"
+BOTTLENECK_EMPTY_PR: str = "EMPTY_PR"
+BOTTLENECK_DUPLICATE_OPEN_PR: str = "DUPLICATE_OPEN_PR"
 
 ALL_BOTTLENECK_STATES: tuple[str, ...] = (
     BOTTLENECK_CONFLICTING,
     BOTTLENECK_STALE_GT_48H,
     BOTTLENECK_STALE_GT_7D,
     BOTTLENECK_CI_INFRA_BLOCKED,
+    BOTTLENECK_EMPTY_PR,
+    BOTTLENECK_DUPLICATE_OPEN_PR,
 )
 
 # Alertas de SLA
@@ -84,6 +89,8 @@ class PrQueueEntry:
     severity_score: int = 0
     recommended_action: str = "nenhuma"
     needs_rebase_label: bool = False
+    changed_files: int | None = None
+    duplicate_of: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serializa a entrada em dicionário JSON determinístico."""
@@ -106,6 +113,8 @@ class RepoQueueSummary:
     ci_infra_blocked_prs: int
     conflict_ratio: float
     conflict_ratio_alert: bool
+    empty_prs: int = 0
+    duplicate_open_prs: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """Serializa o resumo por repositório em dicionário JSON."""
@@ -126,6 +135,8 @@ class PrQueueReport:
     conflict_ratio: float
     conflict_ratio_alert: bool
     conflict_ratio_below_target: bool
+    total_empty_prs: int = 0
+    total_duplicate_open_prs: int = 0
     sla_thresholds: dict[str, int | float] = field(
         default_factory=lambda: {
             "conflict_alert_hours": CONFLICT_ALERT_HOURS,
@@ -133,6 +144,7 @@ class PrQueueReport:
             "stale_crit_hours": STALE_CRIT_HOURS,
             "conflict_ratio_warn": CONFLICT_RATIO_WARN,
             "conflict_ratio_target": CONFLICT_RATIO_TARGET,
+            "duplicate_file_overlap_threshold": DUPLICATE_FILE_OVERLAP_THRESHOLD,
         }
     )
     repo_summaries: tuple[RepoQueueSummary, ...] = ()
@@ -149,6 +161,8 @@ class PrQueueReport:
             "total_stale_gt_48h_prs": self.total_stale_gt_48h_prs,
             "total_stale_gt_7d_prs": self.total_stale_gt_7d_prs,
             "total_ci_infra_blocked_prs": self.total_ci_infra_blocked_prs,
+            "total_empty_prs": self.total_empty_prs,
+            "total_duplicate_open_prs": self.total_duplicate_open_prs,
             "conflict_ratio": self.conflict_ratio,
             "conflict_ratio_alert": self.conflict_ratio_alert,
             "conflict_ratio_below_target": self.conflict_ratio_below_target,
@@ -731,22 +745,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.apply_label:
             token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
             labeled = apply_needs_rebase_labels(report, token=token, dry_run=args.dry_run)
-            report = PrQueueReport(
-                generated_at=report.generated_at,
-                repos=report.repos,
-                total_open_prs=report.total_open_prs,
-                total_conflicting_prs=report.total_conflicting_prs,
-                total_stale_gt_48h_prs=report.total_stale_gt_48h_prs,
-                total_stale_gt_7d_prs=report.total_stale_gt_7d_prs,
-                total_ci_infra_blocked_prs=report.total_ci_infra_blocked_prs,
-                conflict_ratio=report.conflict_ratio,
-                conflict_ratio_alert=report.conflict_ratio_alert,
-                conflict_ratio_below_target=report.conflict_ratio_below_target,
-                sla_thresholds=report.sla_thresholds,
-                repo_summaries=report.repo_summaries,
-                ranked_bottlenecks=report.ranked_bottlenecks,
-                labeled_prs=tuple(labeled),
-            )
+            report = replace(report, labeled_prs=tuple(labeled))
 
         report_json = json.dumps(report.to_dict(), indent=2, ensure_ascii=False)
         if args.output_json is not None:
