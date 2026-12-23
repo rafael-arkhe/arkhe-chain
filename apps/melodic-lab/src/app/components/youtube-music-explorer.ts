@@ -49,22 +49,29 @@ import { AccessibleTextInput } from '../shared/accessible-form-controls';
           wrapperClass="w-full"
           leadingIcon="search"
           [value]="searchQuery()"
-          (valueChange)="searchQuery.set($event)"
-          (enterPressed)="openCustomSearch()"
+          (valueChange)="onSearchQueryChange($event)"
+          (enterPressed)="onSearchEnter()"
           accent="rose"
           extraClass="font-mono"
           [placeholder]="'Buscar faixa ou artista no YouTube Music (ex.: ' + session.targetA.artist + ' ' + session.targetA.title + ' vs ' + session.targetB.artist + ' ' + session.targetB.title + ')...'"
         />
 
-        <button
-          type="button"
-          (click)="openCustomSearch()"
+        <a
+          [href]="customSearchUrl()"
+          target="_blank"
+          rel="noopener noreferrer"
+          (click)="popupBlocked.set(false)"
           class="w-full sm:w-auto px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-mono text-xs font-bold transition flex items-center justify-center gap-1.5 shrink-0 shadow-lg shadow-rose-600/20"
         >
           <mat-icon class="text-sm" svgIcon="open_in_new"></mat-icon>
           <span>Buscar no YT Music</span>
-        </button>
+        </a>
       </div>
+      @if (popupBlocked()) {
+        <p role="status" class="text-xs text-amber-300 font-mono px-1">
+          O navegador bloqueou a abertura automática do pop-up. Utilize o link "Buscar no YT Music" acima para abrir a busca em uma nova aba.
+        </p>
+      }
 
       <!-- Dual Cards: Real Recordings Comparison -->
       <div class="grid grid-cols-1 md:grid-cols-2 gap-4 font-mono text-xs">
@@ -223,6 +230,7 @@ import { AccessibleTextInput } from '../shared/accessible-form-controls';
 export class YoutubeMusicExplorer {
   readonly pipeline = inject(PipelineService);
   readonly searchQuery = signal<string>('');
+  readonly popupBlocked = signal<boolean>(false);
   readonly customSearchUrl = computed(() => {
     const raw =
       this.searchQuery().trim() ||
@@ -263,11 +271,15 @@ export class YoutubeMusicExplorer {
     return `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`;
   }
 
-  openCustomSearch(): void {
-    const raw = this.searchQuery().trim() || `${this.targetA().artist} ${this.targetA().title} vs ${this.targetB().artist} ${this.targetB().title}`;
-    const query = encodeURIComponent(raw);
-    if (query) {
-      window.open(`https://music.youtube.com/search?q=${query}`, '_blank');
+  onSearchQueryChange(value: string): void {
+    this.searchQuery.set(value);
+    if (this.popupBlocked()) {
+      this.popupBlocked.set(false);
     }
+  }
+
+  onSearchEnter(): void {
+    const opened = window.open(this.customSearchUrl(), '_blank', 'noopener,noreferrer');
+    this.popupBlocked.set(opened === null);
   }
 }
