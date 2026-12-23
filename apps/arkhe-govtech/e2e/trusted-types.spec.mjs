@@ -1,5 +1,24 @@
 import { test, expect } from '@playwright/test';
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { loginAs } from './helpers.mjs';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const APP_ROOT = resolve(__dirname, '..');
+/**
+ * Contrato do artefato `test-results/trusted-types-evidence.json` emitido pela
+ * suíte E2E de @arkhe/govtech para composição da promoção em 3 fontes
+ * independentes (`static_gate`, `e2e_playwright`, `telemetry_7d`):
+ * - `schema`: `'arkhe-govtech/trusted-types-e2e/v1'`
+ * - `app`: `'arkhe-govtech'`
+ * - `hydration_violations`: `0`
+ * - `isolated_worlds.without_tt`: `0`
+ */
+const EVIDENCE_SCHEMA = 'arkhe-govtech/trusted-types-e2e/v1';
+const EVIDENCE_PATH =
+  process.env.ARKHE_TT_EVIDENCE_PATH ||
+  resolve(APP_ROOT, 'test-results', 'trusted-types-evidence.json');
 
 const REQUIRED_POLICIES = ['nextjs', 'nextjs#bundler'];
 const GOVTECH_ROUTES = ['/', '/?tab=policies', '/?tab=evidence', '/?tab=cases'];
@@ -306,6 +325,22 @@ test.describe('Arkhe GovTech — Trusted Types na hidratação, fonte única CSP
         crossRealmProbe.withoutTt,
         'Nenhum sink ou realm isolado pode escapar da política Trusted Types (withoutTt === 0)',
       ).toBe(0);
+
+      expect(
+        existsSync(EVIDENCE_PATH),
+        `Artefato de evidência Trusted Types deve ser gravado em ${EVIDENCE_PATH}`,
+      ).toBe(true);
+      const persistedEvidence = JSON.parse(readFileSync(EVIDENCE_PATH, 'utf8'));
+      expect(persistedEvidence.schema).toBe(EVIDENCE_SCHEMA);
+      expect(persistedEvidence.app).toBe('arkhe-govtech');
+      expect(persistedEvidence.browser).toBe('chromium');
+      expect(persistedEvidence.routes_checked).toEqual(GOVTECH_ROUTES);
+      expect(persistedEvidence.hydration_violations).toBe(0);
+      expect(persistedEvidence.isolated_worlds.iframe_about_blank_probed).toBe(true);
+      expect(persistedEvidence.isolated_worlds.inner_html_blocked).toBe(true);
+      expect(persistedEvidence.isolated_worlds.script_text_blocked).toBe(true);
+      expect(persistedEvidence.isolated_worlds.worker_plain_string_blocked).toBe(true);
+      expect(persistedEvidence.isolated_worlds.without_tt).toBe(0);
     }
   });
 });

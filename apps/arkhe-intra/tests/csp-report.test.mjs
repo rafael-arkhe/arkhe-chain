@@ -805,3 +805,125 @@ test('pruneExpiredCspReports remove dias e sumários além da janela de retenç�
     rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test('particionamento multi-app: originFilter e appScope isolam telemetria e janela de promoção de 7 dias no mesmo SQLite', () => {
+  const dataDir = makeTempDataDir('arkhe-csp-partition-');
+  const enterpriseOrigin = 'https://enterprise.arkhe.local';
+  const govtechOrigin = 'https://govtech.arkhe.local';
+  const uninitializedOrigin = 'https://novo.arkhe.local';
+  const t0 = Date.UTC(2026, 11, 1, 0, 0, 0);
+  const tDay7 = t0 + 7 * DAY_MS;
+
+  try {
+    // 7 dias limpos (apenas ruído de extensão) para arkhe-govtech
+    for (let dayOffset = 0; dayOffset < 7; dayOffset++) {
+      persistSummaryRecord(
+        {
+          'effective-directive': 'script-src',
+          'blocked-uri': 'inline',
+          'source-file': 'chrome-extension://govtech-ext/content.js',
+          'document-uri': `${govtechOrigin}/?tab=cases&day=${dayOffset}`,
+        },
+        govtechOrigin,
+        {
+          dataDir,
+          now: t0 + dayOffset * DAY_MS + 60_000,
+          appScope: 'arkhe-govtech',
+        },
+      );
+    }
+
+    // Janela de 7 dias para arkhe-enterprise com violação LEGITIMATE_FIRST_PARTY
+    persistSummaryRecord(
+      {
+        'effective-directive': 'script-src',
+        'blocked-uri': 'inline',
+        'source-file': 'chrome-extension://enterprise-ext/content.js',
+        'document-uri': `${enterpriseOrigin}/`,
+      },
+      enterpriseOrigin,
+      {
+        dataDir,
+        now: t0 + 60_000,
+        appScope: 'arkhe-enterprise',
+      },
+    );
+    persistSummaryRecord(
+      {
+        'effective-directive': 'require-trusted-types-for',
+        'blocked-uri': 'trusted-types-sink',
+        'source-file': `${enterpriseOrigin}/_next/static/chunks/app.js`,
+        'document-uri': `${enterpriseOrigin}/onboarding`,
+      },
+      enterpriseOrigin,
+      {
+        dataDir,
+        now: t0 + 3 * DAY_MS,
+        appScope: 'arkhe-enterprise',
+      },
+    );
+
+    closeCspReportStore(dataDir);
+
+    // 1) Leitura particionada por originFilter não mistura registros entre apps
+    const govtechRows = readPersistedSummaries({ dataDir, originFilter: govtechOrigin });
+    assert.equal(govtechRows.length, 7);
+    assert.ok(govtechRows.every((r) => r.origin === govtechOrigin));
+    assert.ok(govtechRows.every((r) => r.appScope === 'arkhe-govtech'));
+
+    const enterpriseRows = readPersistedSummaries({ dataDir, originFilter: enterpriseOrigin });
+    assert.equal(enterpriseRows.length, 2);
+    assert.ok(enterpriseRows.every((r) => r.origin === enterpriseOrigin));
+    assert.ok(enterpriseRows.every((r) => r.appScope === 'arkhe-enterprise'));
+
+    // 2) Avaliação por originFilter mantém govtech elegível e bloqueia enterprise
+    const govtechEval = evaluatePersistedPromotionWindow({
+      dataDir,
+      originFilter: govtechOrigin,
+      now: tDay7,
+    });
+    assert.equal(govtechEval.eligible, true);
+    assert.equal(govtechEval.reason, 'ELIGIBLE_FOR_ENFORCEMENT');
+    assert.equal(govtechEval.violations_legitimate, 0);
+
+    const enterpriseEval = evaluatePersistedPromotionWindow({
+      dataDir,
+      originFilter: enterpriseOrigin,
+      now: tDay7,
+    });
+    assert.equal(enterpriseEval.eligible, false);
+    assert.equal(enterpriseEval.reason, 'LEGITIMATE_VIOLATIONS_PRESENT');
+    assert.equal(enterpriseEval.violations_legitimate, 1);
+
+    // 3) Avaliação por appScope reproduz o mesmo isolamento
+    const govtechScopeEval = evaluatePersistedPromotionWindow({
+      dataDir,
+      appScope: 'arkhe-govtech',
+      now: tDay7,
+    });
+    assert.equal(govtechScopeEval.eligible, true);
+    assert.equal(govtechScopeEval.reason, 'ELIGIBLE_FOR_ENFORCEMENT');
+
+    const enterpriseScopeEval = evaluatePersistedPromotionWindow({
+      dataDir,
+      appScope: 'arkhe-enterprise',
+      now: tDay7,
+    });
+    assert.equal(enterpriseScopeEval.eligible, false);
+    assert.equal(enterpriseScopeEval.reason, 'LEGITIMATE_VIOLATIONS_PRESENT');
+
+    // 4) Origem sem histórico próprio falha fechada (não herda janela global de outro app)
+    const emptyOriginEval = evaluatePersistedPromotionWindow({
+      dataDir,
+      originFilter: uninitializedOrigin,
+      now: tDay7,
+    });
+    assert.equal(emptyOriginEval.eligible, false);
+    assert.equal(emptyOriginEval.reason, 'INSUFFICIENT_OBSERVATION_WINDOW');
+    assert.equal(emptyOriginEval.violations_legitimate, 0);
+  } finally {
+    closeCspReportStore(dataDir);
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
