@@ -385,10 +385,10 @@ impl<S: ChunkStore> InvariantRetriever<S> {
             if chunk.tenant_id.trim().is_empty() || chunk.text.len() > 1_048_576 {
                 return Err("invalid tenant or chunk exceeds 1 MiB".into());
             }
-            tenants.entry(chunk.tenant_id).or_default().push(Document {
-                id: chunk.id,
-                text: chunk.text,
-            });
+            tenants
+                .entry(chunk.tenant_id)
+                .or_default()
+                .push(Document::new(chunk.id, chunk.text));
         }
         let mut snapshots = BTreeMap::new();
         for (tenant, documents) in tenants {

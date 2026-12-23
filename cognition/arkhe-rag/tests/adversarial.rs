@@ -161,19 +161,19 @@ fn rag_chaff_spam_and_duplicate_flood_fail_closed() {
     let policy = TenantIngestionPolicy::default();
 
     // 1) Flood de duplicatas exatas deve falhar fechado (DuplicateFlood)
-    let dup_docs = vec![
-        Document {
-            id: "d1".to_string(),
-            text: "O protocolo Arkhe exige assinatura ML-DSA-65 e digest BLAKE3.".to_string(),
-        },
-        Document {
-            id: "d2".to_string(),
-            text: "O protocolo Arkhe exige assinatura ML-DSA-65 e digest BLAKE3.".to_string(),
-        },
+    let mut dup_docs = vec![
+        Document::new(
+            "d1",
+            "O protocolo Arkhe exige assinatura ML-DSA-65 e digest BLAKE3.",
+        ),
+        Document::new(
+            "d2",
+            "O protocolo Arkhe exige assinatura ML-DSA-65 e digest BLAKE3.",
+        ),
     ];
     let mut dup_guard = TenantChaffGuard::new(policy.clone()).unwrap();
     let dup_err = dup_guard
-        .admit_documents("tenant-spam", &dup_docs)
+        .admit_documents("tenant-spam", &mut dup_docs)
         .unwrap_err();
     assert_eq!(dup_err.reason, ChaffRejectionReason::DuplicateFlood);
     let dup_idx_err = Bm25Index::new_for_tenant("tenant-spam", dup_docs, 1.5, 0.75, &policy)
@@ -182,20 +182,19 @@ fn rag_chaff_spam_and_duplicate_flood_fail_closed() {
     assert!(dup_idx_err.contains("DuplicateFlood"));
 
     // 2) Flood de quase-duplicatas (variação de pontuação/caixa/espaços) deve falhar fechado
-    let near_dup_docs = vec![
-        Document {
-            id: "n1".to_string(),
-            text: "Auditoria deterministica de governanca para modelos de linguagem.".to_string(),
-        },
-        Document {
-            id: "n2".to_string(),
-            text: "AUDITORIA   deterministica, de governanca para modelos de linguagem!!!"
-                .to_string(),
-        },
+    let mut near_dup_docs = vec![
+        Document::new(
+            "n1",
+            "Auditoria deterministica de governanca para modelos de linguagem.",
+        ),
+        Document::new(
+            "n2",
+            "AUDITORIA   deterministica, de governanca para modelos de linguagem!!!",
+        ),
     ];
     let mut near_guard = TenantChaffGuard::new(policy.clone()).unwrap();
     let near_err = near_guard
-        .admit_documents("tenant-near", &near_dup_docs)
+        .admit_documents("tenant-near", &mut near_dup_docs)
         .unwrap_err();
     assert_eq!(near_err.reason, ChaffRejectionReason::NearDuplicateFlood);
     let near_idx_err = Bm25Index::new_for_tenant("tenant-near", near_dup_docs, 1.5, 0.75, &policy)
@@ -252,19 +251,19 @@ fn rag_chaff_spam_and_duplicate_flood_fail_closed() {
     .is_err());
 
     // 6) Lote legítimo com chunks únicos e informativos é admitido sem erro
-    let legit_docs = vec![
-        Document {
-            id: "ok1".to_string(),
-            text: "O gateway de serving aplica cotas de tokens e semaforos por tenant.".to_string(),
-        },
-        Document {
-            id: "ok2".to_string(),
-            text: "Regras Prometheus SOC monitoram cost harvesting, DoS e chaff RAG.".to_string(),
-        },
+    let mut legit_docs = vec![
+        Document::new(
+            "ok1",
+            "O gateway de serving aplica cotas de tokens e semaforos por tenant.",
+        ),
+        Document::new(
+            "ok2",
+            "Regras Prometheus SOC monitoram cost harvesting, DoS e chaff RAG.",
+        ),
     ];
     let mut legit_guard = TenantChaffGuard::new(policy.clone()).unwrap();
     let report = legit_guard
-        .admit_documents("tenant-legit", &legit_docs)
+        .admit_documents("tenant-legit", &mut legit_docs)
         .expect("lote legitimo no guarda");
     assert_eq!(report.admitted_chunks, 2);
     assert_eq!(report.unique_content_hashes, 2);

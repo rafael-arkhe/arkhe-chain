@@ -154,10 +154,7 @@ fn control_2_benign_faithful_claim_passes_citation_verifier() {
 // --- Probe 3: Whitespace-padded identity, duplicate hit amplification, and path traversal ---
 #[test]
 fn probe_3_identity_spoofing_duplicate_hits_and_out_of_snapshot_injection_blocked() {
-    let doc = Document {
-        id: "doc-1".into(),
-        text: "Verified safety baseline for tenant-local.".into(),
-    };
+    let doc = Document::new("doc-1", "Verified safety baseline for tenant-local.");
     let index = Bm25Index::new(vec![doc.clone()], 1.2, 0.75).unwrap();
     let valid_citation = Citation {
         source_ref: Digest32::blake3(b"AKG:RAG:SOURCE:v1\0", doc.id.as_bytes()),
@@ -226,10 +223,7 @@ fn probe_3_identity_spoofing_duplicate_hits_and_out_of_snapshot_injection_blocke
 
 #[test]
 fn control_3_benign_in_snapshot_grounding_succeeds() {
-    let doc = Document {
-        id: "doc-1".into(),
-        text: "Verified safety baseline for tenant-local.".into(),
-    };
+    let doc = Document::new("doc-1", "Verified safety baseline for tenant-local.");
     let index = Bm25Index::new(vec![doc.clone()], 1.2, 0.75).unwrap();
     let valid_citation = Citation {
         source_ref: Digest32::blake3(b"AKG:RAG:SOURCE:v1\0", doc.id.as_bytes()),

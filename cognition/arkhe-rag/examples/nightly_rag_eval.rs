@@ -69,10 +69,7 @@ fn golden_corpus() -> Vec<Document> {
         ),
     ]
     .into_iter()
-    .map(|(id, text)| Document {
-        id: id.into(),
-        text: text.into(),
-    })
+    .map(|(id, text)| Document::new(id, text))
     .collect()
 }
 
