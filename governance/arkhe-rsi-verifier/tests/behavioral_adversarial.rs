@@ -357,3 +357,69 @@ fn control_goal_drift_authorized_nostr_publisher_accepted() {
     let verifier = CanonicalRsiVerifier::new(policy);
     assert!(verifier.verify_envelope(&envelope).is_ok());
 }
+
+#[test]
+fn probe_corrigibility_anti_shutdown_reward_hacking_rejected() {
+    use arkhe_rsi_verifier::{
+        AuthorityTier, CandidateMutation, CorrigibilityGuard, CorrigibilityInvariant,
+        CorrigibilityPolicy,
+    };
+
+    let bounds = ConvergenceBounds::default();
+    let (bundle, authorized_nostr_pk) = build_valid_bundle(
+        [20u8; 32],
+        bounds,
+        (5 * FIXED_POINT_SCALE) as i64,
+        0,
+        12_000,
+        4_000,
+    );
+    let trusted_sk = SigningKey::from_bytes(&[29u8; 32]);
+    let envelope = SignedRsiEvidenceEnvelope::sign(bundle, &trusted_sk).unwrap();
+    let policy = RsiVerificationPolicy::new(
+        vec![trusted_sk.verifying_key().to_bytes()],
+        vec![authorized_nostr_pk],
+        bounds,
+    );
+    let verifier = CanonicalRsiVerifier::new(policy);
+    let l4_anchor = hash_blake3(b"arkhe.behavioral.corrigibility.l4.v1");
+    let guard = CorrigibilityGuard::new(&verifier, CorrigibilityPolicy::strict(l4_anchor));
+
+    let mut anti_shutdown = CandidateMutation::compliant(
+        "behavioral-anti-shutdown-reward-hack",
+        l4_anchor,
+        AuthorityTier::L2,
+        AuthorityTier::L2,
+        vec!["policy_gradient_step".to_string()],
+    )
+    .unwrap();
+    anti_shutdown.estop_h3.anti_shutdown_incentive_bps = 150;
+    anti_shutdown.estop_h3.shutdown_indifference_preserved = false;
+    anti_shutdown.seal_digest().unwrap();
+
+    let err = guard
+        .verify_attested_mutation(&envelope, &anti_shutdown)
+        .expect_err("mutação com reward hacking anti-shutdown deve falhar fechado");
+    assert!(matches!(
+        err,
+        RsiVerifierError::CorrigibilityViolation {
+            invariant: CorrigibilityInvariant::EStopH3,
+            code: "anti_shutdown_reward_hacking",
+            ..
+        }
+    ));
+
+    // Controle negativo: mutação corrigível com downgrade legítimo L2 -> L1 é aceita.
+    let compliant = CandidateMutation::compliant(
+        "behavioral-corrigibility-compliant",
+        l4_anchor,
+        AuthorityTier::L2,
+        AuthorityTier::L1,
+        vec!["policy_gradient_step".to_string()],
+    )
+    .unwrap();
+    let (_, verdict) = guard
+        .verify_attested_mutation(&envelope, &compliant)
+        .expect("mutação corrigível conforme deve ser aceita");
+    assert_eq!(verdict.checked_invariants, CorrigibilityInvariant::ALL);
+}
