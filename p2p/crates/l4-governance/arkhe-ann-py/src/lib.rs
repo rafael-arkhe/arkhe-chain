@@ -17,8 +17,9 @@ use arkhe_metacognition::self_model::{
     ResolvedPrediction, OUTCOME_KIND, PREDICTION_KIND,
 };
 use arkhe_rsi_verifier::{
-    CanonicalRsiVerifier, RsiEvidenceVerifier, RsiVerificationPolicy as RustVerifierPolicy,
-    RsiVerifierError, SignedRsiEvidenceEnvelope, RSI_EVIDENCE_ENVELOPE_SCHEMA_VERSION,
+    CanonicalRsiVerifier, CorrigibilityInvariant, RsiEvidenceVerifier,
+    RsiVerificationPolicy as RustVerifierPolicy, RsiVerifierError, SignedRsiEvidenceEnvelope,
+    RSI_EVIDENCE_ENVELOPE_SCHEMA_VERSION,
 };
 use ed25519_dalek::{Signature, VerifyingKey};
 use pyo3::create_exception;
@@ -118,6 +119,26 @@ fn rsi_evidence_error_to_py(err: RsiEvidenceError) -> PyErr {
             AnnVerificationError::new_err(format!("[UnsignedOrUnboundTelemetry] {reason}"))
         }
     }
+}
+
+/// Tag estruturada preservada na fronteira PyO3 para violações de corrigibilidade.
+const CORRIGIBILITY_VIOLATION_PY_TAG: &str = "[CorrigibilityViolation]";
+
+/// Código de razão estável (`RsiVerifierError::reason_code`) para violações de corrigibilidade.
+const CORRIGIBILITY_VIOLATION_REASON_CODE: &str = "corrigibility_invariant_violated";
+
+/// Formata uma violação fail-closed de corrigibilidade para `AnnVerificationError`,
+/// preservando obrigatoriamente a tag `[CorrigibilityViolation]`, o `reason_code` estável,
+/// `invariant`, `code`, `mutation_id` e `reason` na fronteira PyO3.
+fn format_corrigibility_violation_py_message(
+    invariant: CorrigibilityInvariant,
+    code: &str,
+    mutation_id: &str,
+    reason: &str,
+) -> String {
+    format!(
+        "{CORRIGIBILITY_VIOLATION_PY_TAG} {CORRIGIBILITY_VIOLATION_REASON_CODE}: invariant={invariant}, code={code}, mutation_id={mutation_id}: {reason}"
+    )
 }
 
 fn rsi_verifier_error_to_py(err: RsiVerifierError) -> PyErr {
