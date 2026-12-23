@@ -57,10 +57,14 @@ REASON_REJECTED_EXPIRED_EVIDENCE: str = "REJECTED_EXPIRED_EVIDENCE"
 REASON_REJECTED_SELF_APPROVAL: str = "REJECTED_SELF_APPROVAL"
 REASON_REJECTED_TAU_DISCIPLINE: str = "REJECTED_TAU_DISCIPLINE"
 REASON_REJECTED_GATE_FAILED: str = "REJECTED_GATE_FAILED"
+REASON_REJECTED_LEAKAGE: str = "REJECTED_LEAKAGE"
 
 _TAINTED_PROOF_PATTERN: re.Pattern[str] = re.compile(r"\b(?:sorry|admit)\b", re.IGNORECASE)
 _ALLOWED_PROVENANCES: frozenset[str] = frozenset(
     {"in_memory_simulation", "verified_artifact", "hardware_attested"}
+)
+_ALLOWED_SPLIT_STRATEGIES: frozenset[str] = frozenset(
+    {"temporal", "grouped", "temporal_grouped"}
 )
 
 
@@ -475,6 +479,35 @@ class SignedGateEvidence:
         payload = self.signing_payload()
         payload["signature_hex"] = _require_hex(self.signature_hex, 128, "signature_hex")
         return sha256_jcs_canonical(payload)
+
+
+@dataclass(frozen=True)
+class DataSplitAuditEvidence:
+    """Contrato imutável de auditoria de isolamento de split e escopo de ajuste (Gate A-G0)."""
+
+    split_strategy: str
+    train_max_ts: int | float | None
+    eval_min_ts: int | float | None
+    group_overlap_count: int
+    fit_scope: str
+    dataset_manifest_sha256: str
+
+    def to_metrics(self) -> dict[str, float | int | str]:
+        """Serializa os metadados de split para inclusão assinada em `SignedGateEvidence.metrics`."""
+        metrics: dict[str, float | int | str] = {
+            "dataset_manifest_sha256": self.dataset_manifest_sha256,
+            "fit_scope": self.fit_scope,
+            "group_overlap_count": self.group_overlap_count,
+            "split_strategy": self.split_strategy,
+        }
+        if self.train_max_ts is not None:
+            metrics["train_max_ts"] = self.train_max_ts
+        if self.eval_min_ts is not None:
+            metrics["eval_min_ts"] = self.eval_min_ts
+        return metrics
+
+
+SplitLeakageContract = DataSplitAuditEvidence
 
 
 @dataclass(frozen=True)
