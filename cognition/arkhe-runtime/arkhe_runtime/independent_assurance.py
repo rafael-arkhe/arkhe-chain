@@ -5836,6 +5836,83 @@ def _normalize_sha256_hex(value: Any) -> str | None:
     return cleaned
 
 
+def _validate_aaca_bundle_fields(
+    *,
+    algorithm_card_digest: str | None,
+    algorithm_id: str | None,
+    derived_epistemic_state: str | None,
+    epistemic_derivation_digest: str | None,
+    expected_algorithm_card_digest: str | None = None,
+    expected_algorithm_id: str | None = None,
+    expected_derived_epistemic_state: str | None = None,
+    expected_epistemic_derivation_digest: str | None = None,
+) -> list[str]:
+    """Valida em modo fail-closed o vínculo AACA (`AlgorithmCardV1` A19–A22 + Seam S4)."""
+    aaca_reasons: list[str] = []
+
+    norm_card_digest = _normalize_sha256_hex(algorithm_card_digest)
+    if norm_card_digest is None:
+        aaca_reasons.append(REASON_MISSING_ALGORITHM_CARD_V1)
+
+    clean_algo_id = algorithm_id.strip().upper() if isinstance(algorithm_id, str) else ""
+    if not clean_algo_id:
+        aaca_reasons.append(REASON_MISSING_ALGORITHM_CARD_V1)
+    elif clean_algo_id not in ALLOWED_NEURAL_PROMOTION_ALGORITHM_IDS:
+        aaca_reasons.append(REASON_INVALID_NEURAL_ALGORITHM_ID)
+
+    clean_state = (
+        derived_epistemic_state.strip().upper() if isinstance(derived_epistemic_state, str) else ""
+    )
+    if clean_state not in ALLOWED_PROMOTION_DERIVED_EPISTEMIC_STATES:
+        aaca_reasons.append(REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE)
+
+    norm_derivation_digest = _normalize_sha256_hex(epistemic_derivation_digest)
+    if norm_derivation_digest is None:
+        aaca_reasons.append(REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE)
+
+    if expected_algorithm_card_digest is not None:
+        norm_expected_card = _normalize_sha256_hex(expected_algorithm_card_digest)
+        if (
+            norm_expected_card is None
+            or norm_card_digest is None
+            or not hmac.compare_digest(norm_expected_card, norm_card_digest)
+        ):
+            aaca_reasons.append(REASON_ALGORITHM_CARD_DIGEST_MISMATCH)
+
+    if expected_algorithm_id is not None:
+        clean_expected_algo = (
+            expected_algorithm_id.strip().upper() if isinstance(expected_algorithm_id, str) else ""
+        )
+        if (
+            clean_expected_algo not in ALLOWED_NEURAL_PROMOTION_ALGORITHM_IDS
+            or clean_algo_id != clean_expected_algo
+        ):
+            aaca_reasons.append(REASON_INVALID_NEURAL_ALGORITHM_ID)
+
+    if expected_derived_epistemic_state is not None:
+        clean_expected_state = (
+            expected_derived_epistemic_state.strip().upper()
+            if isinstance(expected_derived_epistemic_state, str)
+            else ""
+        )
+        if (
+            clean_expected_state not in ALLOWED_PROMOTION_DERIVED_EPISTEMIC_STATES
+            or clean_state != clean_expected_state
+        ):
+            aaca_reasons.append(REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE)
+
+    if expected_epistemic_derivation_digest is not None:
+        norm_expected_deriv = _normalize_sha256_hex(expected_epistemic_derivation_digest)
+        if (
+            norm_expected_deriv is None
+            or norm_derivation_digest is None
+            or not hmac.compare_digest(norm_expected_deriv, norm_derivation_digest)
+        ):
+            aaca_reasons.append(REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE)
+
+    return aaca_reasons
+
+
 def verify_pretraining_promotion_eligibility(
     bundle: PretrainingPromotionBundle,
     *,
@@ -5851,6 +5928,10 @@ def verify_pretraining_promotion_eligibility(
     numeric_tolerance: NumericTolerancePolicy = DEFAULT_PRETRAINING_METRIC_TOLERANCE,
     requested_global_agi_claim: bool = False,
     min_external_replications: int = DEFAULT_MIN_BLIND_REPLICATIONS,
+    expected_algorithm_card_digest: str | None = None,
+    expected_algorithm_id: str | None = None,
+    expected_derived_epistemic_state: str | None = None,
+    expected_epistemic_derivation_digest: str | None = None,
     now: int | None = None,
 ) -> PretrainingPromotionDecision:
     """Verifica em modo fail-closed a elegibilidade de promoção F1/F2/F4/F6 -> `ModelRegistry`.
@@ -5973,6 +6054,19 @@ def verify_pretraining_promotion_eligibility(
         tokenizer_digest = _normalize_sha256_hex(raw_tokenizer_digest)
         if tokenizer_digest is None:
             reasons.append("invalid_tokenizer_digest")
+
+    reasons.extend(
+        _validate_aaca_bundle_fields(
+            algorithm_card_digest=bundle.algorithm_card_digest,
+            algorithm_id=bundle.algorithm_id,
+            derived_epistemic_state=bundle.derived_epistemic_state,
+            epistemic_derivation_digest=bundle.epistemic_derivation_digest,
+            expected_algorithm_card_digest=expected_algorithm_card_digest,
+            expected_algorithm_id=expected_algorithm_id,
+            expected_derived_epistemic_state=expected_derived_epistemic_state,
+            expected_epistemic_derivation_digest=expected_epistemic_derivation_digest,
+        )
+    )
 
     if (
         shard_report is not None
@@ -6348,6 +6442,10 @@ class PretrainingPromotionGate:
         reference_metrics: Mapping[str, float] | None = None,
         numeric_tolerance: NumericTolerancePolicy | None = None,
         requested_global_agi_claim: bool = False,
+        expected_algorithm_card_digest: str | None = None,
+        expected_algorithm_id: str | None = None,
+        expected_derived_epistemic_state: str | None = None,
+        expected_epistemic_derivation_digest: str | None = None,
         now: int | None = None,
     ) -> PretrainingPromotionDecision:
         return verify_pretraining_promotion_eligibility(
@@ -6366,6 +6464,10 @@ class PretrainingPromotionGate:
             ),
             requested_global_agi_claim=requested_global_agi_claim,
             min_external_replications=self._min_external_replications,
+            expected_algorithm_card_digest=expected_algorithm_card_digest,
+            expected_algorithm_id=expected_algorithm_id,
+            expected_derived_epistemic_state=expected_derived_epistemic_state,
+            expected_epistemic_derivation_digest=expected_epistemic_derivation_digest,
             now=now,
         )
 
@@ -6384,6 +6486,10 @@ class PretrainingPromotionGate:
         reference_metrics: Mapping[str, float] | None = None,
         numeric_tolerance: NumericTolerancePolicy | None = None,
         requested_global_agi_claim: bool = False,
+        expected_algorithm_card_digest: str | None = None,
+        expected_algorithm_id: str | None = None,
+        expected_derived_epistemic_state: str | None = None,
+        expected_epistemic_derivation_digest: str | None = None,
         now: int | None = None,
     ) -> PretrainingPromotionDecision:
         decision = self.evaluate(
@@ -6399,6 +6505,10 @@ class PretrainingPromotionGate:
             reference_metrics=reference_metrics,
             numeric_tolerance=numeric_tolerance,
             requested_global_agi_claim=requested_global_agi_claim,
+            expected_algorithm_card_digest=expected_algorithm_card_digest,
+            expected_algorithm_id=expected_algorithm_id,
+            expected_derived_epistemic_state=expected_derived_epistemic_state,
+            expected_epistemic_derivation_digest=expected_epistemic_derivation_digest,
             now=now,
         )
         if not decision.eligible:
@@ -6428,6 +6538,10 @@ class PretrainingPromotionGate:
         reference_metrics: Mapping[str, float] | None = None,
         numeric_tolerance: NumericTolerancePolicy | None = None,
         requested_global_agi_claim: bool = False,
+        expected_algorithm_card_digest: str | None = None,
+        expected_algorithm_id: str | None = None,
+        expected_derived_epistemic_state: str | None = None,
+        expected_epistemic_derivation_digest: str | None = None,
         now: int | None = None,
     ) -> PretrainingPromotionDecision:
         """Executa o portão fail-closed levantando `PretrainingPromotionError` em caso de rejeição."""
@@ -6444,6 +6558,10 @@ class PretrainingPromotionGate:
             reference_metrics=reference_metrics,
             numeric_tolerance=numeric_tolerance,
             requested_global_agi_claim=requested_global_agi_claim,
+            expected_algorithm_card_digest=expected_algorithm_card_digest,
+            expected_algorithm_id=expected_algorithm_id,
+            expected_derived_epistemic_state=expected_derived_epistemic_state,
+            expected_epistemic_derivation_digest=expected_epistemic_derivation_digest,
             now=now,
         )
 
@@ -6459,6 +6577,10 @@ class PretrainingPromotionGate:
         f2_verdict: BatteryVerdict | None = None,
         f6_decision: ValidationGateDecision | None = None,
         requested_global_agi_claim: bool = False,
+        expected_algorithm_card_digest: str | None = None,
+        expected_algorithm_id: str | None = None,
+        expected_derived_epistemic_state: str | None = None,
+        expected_epistemic_derivation_digest: str | None = None,
         now: int | None = None,
     ) -> PretrainingPromotionDecision:
         """Avalia em modo fail-closed um `FineTuningPromotionBundle` (SFT/QLoRA/DPO)."""
@@ -6473,6 +6595,10 @@ class PretrainingPromotionGate:
             f6_decision=f6_decision,
             requested_global_agi_claim=requested_global_agi_claim,
             min_external_replications=self._min_external_replications,
+            expected_algorithm_card_digest=expected_algorithm_card_digest,
+            expected_algorithm_id=expected_algorithm_id,
+            expected_derived_epistemic_state=expected_derived_epistemic_state,
+            expected_epistemic_derivation_digest=expected_epistemic_derivation_digest,
             now=now,
         )
 
@@ -6488,6 +6614,10 @@ class PretrainingPromotionGate:
         f2_verdict: BatteryVerdict | None = None,
         f6_decision: ValidationGateDecision | None = None,
         requested_global_agi_claim: bool = False,
+        expected_algorithm_card_digest: str | None = None,
+        expected_algorithm_id: str | None = None,
+        expected_derived_epistemic_state: str | None = None,
+        expected_epistemic_derivation_digest: str | None = None,
         now: int | None = None,
     ) -> PretrainingPromotionDecision:
         """Exige aprovação fail-closed do `FineTuningPromotionBundle` ou levanta `PretrainingPromotionError`."""
@@ -6501,6 +6631,10 @@ class PretrainingPromotionGate:
             f2_verdict=f2_verdict,
             f6_decision=f6_decision,
             requested_global_agi_claim=requested_global_agi_claim,
+            expected_algorithm_card_digest=expected_algorithm_card_digest,
+            expected_algorithm_id=expected_algorithm_id,
+            expected_derived_epistemic_state=expected_derived_epistemic_state,
+            expected_epistemic_derivation_digest=expected_epistemic_derivation_digest,
             now=now,
         )
         if not decision.eligible:
@@ -6694,6 +6828,10 @@ def verify_finetuning_promotion_eligibility(
     f6_decision: ValidationGateDecision | None = None,
     requested_global_agi_claim: bool = False,
     min_external_replications: int = DEFAULT_MIN_BLIND_REPLICATIONS,
+    expected_algorithm_card_digest: str | None = None,
+    expected_algorithm_id: str | None = None,
+    expected_derived_epistemic_state: str | None = None,
+    expected_epistemic_derivation_digest: str | None = None,
     now: int | None = None,
 ) -> PretrainingPromotionDecision:
     """Verifica em modo fail-closed a elegibilidade de promoção de adaptador SFT/QLoRA/DPO."""
@@ -6782,6 +6920,19 @@ def verify_finetuning_promotion_eligibility(
     if not f6_approved:
         reasons.append("missing_ood_f6_evidence")
         reasons.append("f6_assurance_verdict_not_approved")
+
+    reasons.extend(
+        _validate_aaca_bundle_fields(
+            algorithm_card_digest=bundle.algorithm_card_digest,
+            algorithm_id=bundle.algorithm_id,
+            derived_epistemic_state=bundle.derived_epistemic_state,
+            epistemic_derivation_digest=bundle.epistemic_derivation_digest,
+            expected_algorithm_card_digest=expected_algorithm_card_digest,
+            expected_algorithm_id=expected_algorithm_id,
+            expected_derived_epistemic_state=expected_derived_epistemic_state,
+            expected_epistemic_derivation_digest=expected_epistemic_derivation_digest,
+        )
+    )
 
     if (
         isinstance(bundle.external_replication_count, bool)
