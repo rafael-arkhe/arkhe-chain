@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import arkhe_native
 import pytest
 from arkhe_attestation.co_attestation import (
     APPROVED,
@@ -21,7 +22,7 @@ from arkhe_attestation.co_attestation import (
     ProofSchemePolicy,
     ProofSchemeStatus,
     TrustedBaseManifest,
-    derive_co_attestation_report_data,
+    derive_co_attestation_report_data_v1,
     derive_co_attestation_report_data_with_domain,
     derive_co_attestation_report_data_with_workload,
 )
@@ -58,7 +59,7 @@ def test_deterministic_test_vectors_match_report_data_derivation() -> None:
         assert vec["image_id_hex"] and not set(vec["image_id_hex"]) <= {"0"}
         action_digest = bytes.fromhex(vec["action_digest_hex"])
         proof_digest = bytes.fromhex(vec["proof_digest_blake3_hex"])
-        rd = derive_co_attestation_report_data(scheme, action_digest, proof_digest)
+        rd = derive_co_attestation_report_data_v1(scheme, action_digest, proof_digest)
         assert rd.hex() == vec["expected_tee_report_data_hex"]
         assert rd[32:] == b"\x00" * 32
 
@@ -253,6 +254,7 @@ def test_staged_bls12_381_cutover_sunset_and_dual_factor_tee_drill() -> None:
 def test_relayer_v2_rejects_workload_substitution_and_incomplete_trusted_base_manifest() -> None:
     """Relayer V2 vincula workload_id e TrustedBaseManifest e rejeita adulterações fail-closed."""
     assert CO_ATTESTATION_DOMAIN == CO_ATTESTATION_DOMAIN_V2
+    assert arkhe_native.CO_ATTESTATION_DOMAIN == CO_ATTESTATION_DOMAIN_V2
     assert VALID_TRUSTED_BASE_MANIFEST.is_complete() is True
     assert len(VALID_TRUSTED_BASE_MANIFEST.digest()) == 32
 

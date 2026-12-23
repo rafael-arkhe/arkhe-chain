@@ -19,6 +19,7 @@ use arkhe_metacognition::{
 };
 use arkhe_tee::co_attestation::{
     derive_co_attestation_report_data_v1 as rust_derive_co_attestation_report_data_v1,
+    derive_co_attestation_report_data_v2 as rust_derive_co_attestation_report_data_v2,
     derive_co_attestation_report_data_with_domain as rust_derive_co_attestation_report_data_with_domain,
     derive_co_attestation_report_data_with_workload_bytes as rust_derive_co_attestation_report_data_with_workload_bytes,
     ProofSchemeId as RustProofSchemeId, ProofSchemePolicy as RustProofSchemePolicy,
@@ -1405,7 +1406,7 @@ fn derive_co_attestation_report_data<'py>(
         RustProofSchemeId::from_str(scheme_id).map_err(|e| PyValueError::new_err(e.to_string()))?;
     let action = parse_hash32(action_digest, "action_digest")?;
     let proof = parse_hash32(proof_digest, "proof_digest")?;
-    let rd = rust_derive_co_attestation_report_data_v1(scheme, &action, &proof);
+    let rd = rust_derive_co_attestation_report_data_v2(scheme, &action, &proof);
     Ok(PyBytes::new(py, &rd))
 }
 
@@ -1602,7 +1603,7 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     // arkhe-tee co-attestation
     m.add(
         "CO_ATTESTATION_DOMAIN",
-        PyBytes::new(py, CO_ATTESTATION_DOMAIN_V1),
+        PyBytes::new(py, CO_ATTESTATION_DOMAIN_V2),
     )?;
     m.add(
         "CO_ATTESTATION_DOMAIN_V1",
