@@ -45,10 +45,12 @@ from arkhe_runtime.experiment_contract import (
 if TYPE_CHECKING:
     from arkhe_runtime.experiment_contract import ExperimentManifest
     from arkhe_runtime.independent_assurance import PretrainingPromotionBundle
+    from arkhe_runtime.softspace2_governance import CryptoSignatureLabel
 
 MODEL_ARTIFACT_MANIFEST_SCHEMA_VERSION = "arkhe.w3.model-artifact-manifest.v1"
 MODEL_ARTIFACT_SIGNATURE_DOMAIN = b"ARKHE:MODEL:ARTIFACT:MANIFEST:v1\x00"
 MODEL_ARTIFACT_SIGNATURE_ALGORITHM = "Ed25519"
+MODEL_ARTIFACT_SIGNATURE_LABEL = "CLASSICAL_ED25519"
 MODEL_ARTIFACT_INVARIANT = "INV-ARKHE-09"
 
 AIBOM_SCHEMA_VERSION = "arkhe.aibom.v1"
@@ -404,6 +406,7 @@ class ArtifactProvenanceBlock:
     signed_at: int
     manifest_digest: str
     signature_domain: str = MODEL_ARTIFACT_SIGNATURE_DOMAIN.decode("ascii").rstrip("\x00")
+    signature_label: str | CryptoSignatureLabel = MODEL_ARTIFACT_SIGNATURE_LABEL
 
     def to_canonical_dict(self) -> dict[str, Any]:
         """Valida estruturalmente e serializa o bloco de assinatura/proveniência."""
@@ -487,6 +490,7 @@ class ModelArtifactManifest:
     provenance: ArtifactProvenanceBlock | None = None
     harness: HarnessArtifactBlock | None = None
     schema_version: str = MODEL_ARTIFACT_MANIFEST_SCHEMA_VERSION
+    signature_label: str | CryptoSignatureLabel = MODEL_ARTIFACT_SIGNATURE_LABEL
 
     def canonical_unsigned_payload(self) -> dict[str, Any]:
         """Valida e serializa a carga canônica determinística sem o bloco de assinatura."""
@@ -1098,6 +1102,7 @@ __all__ = [
     "MODEL_ARTIFACT_MANIFEST_SCHEMA_VERSION",
     "MODEL_ARTIFACT_SIGNATURE_ALGORITHM",
     "MODEL_ARTIFACT_SIGNATURE_DOMAIN",
+    "MODEL_ARTIFACT_SIGNATURE_LABEL",
     "REQUIRED_ATTENTION_TYPE",
     "REQUIRED_QAT_TERNARY_LEVELS",
     "RING0_FS_ESCALATION_CHAIN",
