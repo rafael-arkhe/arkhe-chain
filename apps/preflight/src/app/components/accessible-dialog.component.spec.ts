@@ -55,6 +55,12 @@ describe('AccessibleDialogComponent', () => {
 
       const closeButton = dialog.querySelector('button[aria-label="Fechar detalhes"]') as HTMLButtonElement;
       expect(closeButton).toBeTruthy();
+      expect(closeButton.classList.contains('inline-flex')).toBe(true);
+      expect(closeButton.classList.contains('items-center')).toBe(true);
+      expect(closeButton.classList.contains('justify-center')).toBe(true);
+      expect(closeButton.classList.contains('min-w-6')).toBe(true);
+      expect(closeButton.classList.contains('min-h-6')).toBe(true);
+      expect(closeButton.classList.contains('preflight-target-min')).toBe(true);
       expect(closeButton.querySelector('mat-icon')?.getAttribute('aria-hidden')).toBe('true');
 
       // CDK focus trap anchors are attached around the dialog element
