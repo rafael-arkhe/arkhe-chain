@@ -5,6 +5,7 @@
 //! desacoplando o sink de PSP (`Stripe` e `Pix Automático / MED 2.0`)
 //! antes da conexão de webhooks reais.
 
+use crate::saas_governance::{PricingBootConfig, PricingGateDecision};
 use crate::{is_hex64, valid_id};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -18,8 +19,14 @@ use std::sync::Mutex;
 pub const CHARGE_CANDIDATE_ACT_SCHEMA: &str = "arkhe-charge-candidate-act/v1";
 /// Schema do token criptográfico de uso único (`SINGLE_USE`).
 pub const CHARGE_SINGLE_USE_SCHEMA: &str = "arkhe-charge-single-use/v1";
-/// Schema do recibo selado `V1/H5`.
+/// Schema único versionado do recibo selado `V1/H5`.
 pub const CHARGE_RECEIPT_V1_H5_SCHEMA: &str = "arkhe-charge-receipt-v1-h5/v1";
+/// Schema da especificação JSON canônica para verificação externa independente (Passo 5).
+pub const CHARGE_RECEIPT_EXTERNAL_VERIFIER_SPEC_SCHEMA: &str =
+    "arkhe-charge-receipt-verifier-spec/v1";
+/// Schema do veredito JSON *fail-closed* emitido pelo verificador externo independente.
+pub const CHARGE_RECEIPT_EXTERNAL_VERDICT_SCHEMA: &str =
+    "arkhe-charge-receipt-verification-verdict/v1";
 
 /// Valor canônico do Walking Skeleton "Cobrar R$ 1,00" em centavos (inteiro exato).
 pub const WALKING_SKELETON_AMOUNT_MINOR: i64 = 100;
@@ -32,11 +39,16 @@ pub const RING6_CANONICAL_ESCALATION_PATH: &str =
 /// Rota canônica de reconciliação `V1/H5`.
 pub const V1_H5_RECONCILIATION_ROUTE: &str = "FS -> R6 -> H5 + L5 + V1";
 
-const DOMAIN_CANDIDATE_ACT: &[u8] = b"ARKHE:CHARGE:CANDIDATE_ACT:v1\0";
-const DOMAIN_SINGLE_USE: &[u8] = b"ARKHE:CHARGE:SINGLE_USE:v1\0";
-const DOMAIN_V1_LOG: &[u8] = b"ARKHE:CHARGE:V1_LOG:v1\0";
-const DOMAIN_H5_ANCHOR: &[u8] = b"ARKHE:CHARGE:H5_ANCHOR:v1\0";
-const DOMAIN_RECEIPT_V1_H5: &[u8] = b"ARKHE:CHARGE:RECEIPT_V1_H5:v1\0";
+/// Separador de domínio canônico para digest do `Candidate Act`.
+pub const DOMAIN_CANDIDATE_ACT: &[u8] = b"ARKHE:CHARGE:CANDIDATE_ACT:v1\0";
+/// Separador de domínio canônico para assinatura Ed25519 do token `SINGLE_USE`.
+pub const DOMAIN_SINGLE_USE: &[u8] = b"ARKHE:CHARGE:SINGLE_USE:v1\0";
+/// Separador de domínio canônico para digest do log imutável `V1`.
+pub const DOMAIN_V1_LOG: &[u8] = b"ARKHE:CHARGE:V1_LOG:v1\0";
+/// Separador de domínio canônico para digest da âncora `H5`.
+pub const DOMAIN_H5_ANCHOR: &[u8] = b"ARKHE:CHARGE:H5_ANCHOR:v1\0";
+/// Separador de domínio canônico para digest final do recibo `V1/H5`.
+pub const DOMAIN_RECEIPT_V1_H5: &[u8] = b"ARKHE:CHARGE:RECEIPT_V1_H5:v1\0";
 
 /// Trilho de liquidação do PSP suportado pelo Walking Skeleton.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -119,6 +131,8 @@ pub struct ChargeCandidateAct {
     pub safety_plane_epoch: u64,
     /// Carimbo de tempo Unix determinístico (segundos).
     pub created_at_unix: i64,
+    /// Pré-condição obrigatória de plano, coorte e grandfathering emitida por `saas_governance` (Passo 2).
+    pub pricing_gate: PricingGateDecision,
     /// Política obrigatória quando `psp_rail == PspRail::PixAutomaticoMed2`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub med2_policy: Option<Med2DisputePolicy>,
@@ -135,6 +149,7 @@ impl ChargeCandidateAct {
         policy_epoch: u64,
         safety_plane_epoch: u64,
         created_at_unix: i64,
+        pricing_gate: PricingGateDecision,
         med2_policy: Option<Med2DisputePolicy>,
     ) -> Self {
         Self {
@@ -148,6 +163,7 @@ impl ChargeCandidateAct {
             policy_epoch,
             safety_plane_epoch,
             created_at_unix,
+            pricing_gate,
             med2_policy,
         }
     }
@@ -227,6 +243,7 @@ impl ChargeCandidateAct {
             "currency": self.currency,
             "med2_policy": self.med2_policy,
             "policy_epoch": self.policy_epoch,
+            "pricing_gate": self.pricing_gate,
             "psp_rail": self.psp_rail.as_str(),
             "purpose_digest_sha256": self.purpose_digest_sha256,
             "safety_plane_epoch": self.safety_plane_epoch,
@@ -442,7 +459,44 @@ pub enum G0GateDecision {
     Deny { code: String, reason: String },
 }
 
-/// Recibo determinístico selado `V1/H5` com atestação `Ring 6` e decisão `G0`.
+/// Especificação JSON canônica para verificação externa independente do recibo `V1/H5` (Passo 5).
+///
+/// Define de forma determinística os campos ordenados lexicograficamente, os separadores de domínio,
+/// os algoritmos criptográficos (`SHA-256` e `Ed25519`) e o contrato *fail-closed* de saída.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalReceiptVerificationSpec {
+    pub schema: String,
+    pub receipt_schema: String,
+    pub canonical_json_rules: String,
+    pub hash_algorithm: String,
+    pub signature_algorithm: String,
+    pub domain_candidate_act: String,
+    pub domain_single_use: String,
+    pub domain_v1_log: String,
+    pub domain_h5_anchor: String,
+    pub domain_receipt_v1_h5: String,
+    pub receipt_digest_fields: Vec<String>,
+    pub fail_closed_output_schema: String,
+    pub fail_closed_exit_code_on_error: i32,
+}
+
+/// Formato de saída JSON *fail-closed* do verificador externo independente de recibos `V1/H5`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalVerificationVerdict {
+    pub schema: String,
+    /// `"PASS"` somente quando todas as invariantes passam; caso contrário `"FAIL_CLOSED"`.
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_schema: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_digest_sha256: Option<String>,
+    pub checks_passed: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+/// Recibo determinístico selado `V1/H5` com atestação `Ring 6`, decisão `PricingGateDecision` e decisão `G0`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ChargeReceiptV1H5 {
@@ -454,6 +508,7 @@ pub struct ChargeReceiptV1H5 {
     pub psp_rail: PspRail,
     pub amount_minor: i64,
     pub currency: String,
+    pub pricing_gate: PricingGateDecision,
     pub settlement: PspSettlementProof,
     pub fs_state: FinalitySinkState,
     /// Digest imutável do registro no log `V1`.
@@ -468,6 +523,39 @@ pub struct ChargeReceiptV1H5 {
 }
 
 impl ChargeReceiptV1H5 {
+    /// Retorna a especificação JSON canônica para verificação externa independente (Passo 5).
+    pub fn external_verification_spec() -> ExternalReceiptVerificationSpec {
+        ExternalReceiptVerificationSpec {
+            schema: CHARGE_RECEIPT_EXTERNAL_VERIFIER_SPEC_SCHEMA.to_string(),
+            receipt_schema: CHARGE_RECEIPT_V1_H5_SCHEMA.to_string(),
+            canonical_json_rules: "compact_utf8_sorted_keys_no_whitespace".to_string(),
+            hash_algorithm: "SHA-256".to_string(),
+            signature_algorithm: "Ed25519".to_string(),
+            domain_candidate_act: "ARKHE:CHARGE:CANDIDATE_ACT:v1\\0".to_string(),
+            domain_single_use: "ARKHE:CHARGE:SINGLE_USE:v1\\0".to_string(),
+            domain_v1_log: "ARKHE:CHARGE:V1_LOG:v1\\0".to_string(),
+            domain_h5_anchor: "ARKHE:CHARGE:H5_ANCHOR:v1\\0".to_string(),
+            domain_receipt_v1_h5: "ARKHE:CHARGE:RECEIPT_V1_H5:v1\\0".to_string(),
+            receipt_digest_fields: vec![
+                "amount_minor".to_string(),
+                "candidate_act_digest".to_string(),
+                "currency".to_string(),
+                "fs_state".to_string(),
+                "h5_anchor_digest".to_string(),
+                "issued_at_unix".to_string(),
+                "pricing_gate".to_string(),
+                "psp_rail".to_string(),
+                "ring6".to_string(),
+                "schema".to_string(),
+                "settlement".to_string(),
+                "single_use_nonce_hex".to_string(),
+                "tenant_id".to_string(),
+                "v1_log_digest".to_string(),
+            ],
+            fail_closed_output_schema: CHARGE_RECEIPT_EXTERNAL_VERDICT_SCHEMA.to_string(),
+            fail_closed_exit_code_on_error: 1,
+        }
+    }
     /// Deriva o digest canônico do registro no log imutável `V1`.
     pub fn compute_v1_log_digest(
         candidate_act_digest: &str,
@@ -511,6 +599,7 @@ impl ChargeReceiptV1H5 {
             "fs_state": self.fs_state,
             "h5_anchor_digest": self.h5_anchor_digest,
             "issued_at_unix": self.issued_at_unix,
+            "pricing_gate": self.pricing_gate,
             "psp_rail": self.psp_rail.as_str(),
             "ring6": self.ring6,
             "schema": self.schema,
@@ -615,6 +704,7 @@ pub enum ChargeError {
         message: String,
     },
     SettlementMismatch(String),
+    PricingGateRejected(String),
     ReceiptIntegrityFailure(String),
 }
 
@@ -675,6 +765,9 @@ impl fmt::Display for ChargeError {
             ),
             Self::SettlementMismatch(msg) => {
                 write!(f, "FAIL_CLOSED: prova de liquidação divergente do Candidate Act: {msg}")
+            }
+            Self::PricingGateRejected(msg) => {
+                write!(f, "FAIL_CLOSED: portão de pricing/coorte/grandfathering recusou cobrança: {msg}")
             }
             Self::ReceiptIntegrityFailure(msg) => {
                 write!(f, "FAIL_CLOSED: integridade do recibo V1/H5 violada: {msg}")
@@ -813,6 +906,8 @@ impl Ring6PolicyContext {
 pub struct DeterministicChargeEngine {
     verifying_key: VerifyingKey,
     policy: Ring6PolicyContext,
+    #[allow(dead_code)]
+    pricing_config: Option<PricingBootConfig>,
     replay_guard: SingleUseReplayGuard,
     v1_journal: Mutex<Vec<ChargeReceiptV1H5>>,
 }
@@ -822,9 +917,16 @@ impl DeterministicChargeEngine {
         Self {
             verifying_key,
             policy,
+            pricing_config: None,
             replay_guard: SingleUseReplayGuard::new(),
             v1_journal: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Associa uma configuração de boot `PricingBootConfig` (`saas_governance`) ao motor.
+    pub fn with_pricing_config(mut self, pricing_config: PricingBootConfig) -> Self {
+        self.pricing_config = Some(pricing_config);
+        self
     }
 
     /// Retorna uma cópia imutável do diário `V1` de recibos selados.
@@ -934,6 +1036,7 @@ impl DeterministicChargeEngine {
             psp_rail: act.psp_rail,
             amount_minor: act.amount_minor,
             currency: act.currency.clone(),
+            pricing_gate: act.pricing_gate.clone(),
             settlement,
             fs_state: FinalitySinkState::Consumed,
             v1_log_digest,
@@ -1209,6 +1312,19 @@ mod tests {
         }
     }
 
+    fn test_pricing_gate(tenant_id: &str, evaluated_at_unix: i64) -> PricingGateDecision {
+        PricingGateDecision::allowed(
+            tenant_id,
+            "starter",
+            "cohort-2026-q4-br",
+            "pb-2026-v1",
+            WALKING_SKELETON_CURRENCY,
+            WALKING_SKELETON_AMOUNT_MINOR,
+            false,
+            evaluated_at_unix,
+        )
+    }
+
     #[test]
     fn deterministic_cobrar_1_real_produces_identical_v1_h5_receipts_for_same_inputs() {
         let sk = test_signing_key();
@@ -1223,6 +1339,7 @@ mod tests {
             7,
             3,
             now - 5,
+            test_pricing_gate("tenant-br-01", now - 5),
             Some(pix_med2_policy()),
         );
         let token = SingleUseChargeToken::issue(
@@ -1272,6 +1389,7 @@ mod tests {
             2,
             2,
             now - 5,
+            test_pricing_gate("tenant-br-02", now - 5),
             None,
         );
         let nonce = "fedcba9876543210fedcba9876543210";
@@ -1335,6 +1453,7 @@ mod tests {
             5,
             4,
             now - 1,
+            test_pricing_gate("tenant-br-03", now - 1),
             None,
         );
         let token = SingleUseChargeToken::issue(

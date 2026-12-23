@@ -14,6 +14,8 @@ use std::fmt;
 
 /// Identificador de esquema para artefatos de governança SaaS.
 pub const SAAS_GOVERNANCE_SCHEMA: &str = "arkhe-saas-governance/v1";
+/// Identificador de esquema para decisão pré-condicional de pricing/coorte/grandfathering.
+pub const PRICING_GATE_DECISION_SCHEMA: &str = "arkhe-pricing-gate-decision/v1";
 
 const BPS_SCALE: i128 = 10_000;
 const MONTHS_PER_YEAR: i128 = 12;
@@ -1057,4 +1059,93 @@ pub fn resolve_effective_entitlements(
         active_grant_ids,
         expired_grant_ids,
     })
+}
+
+/// Veredito do portão de pricing, plano, coorte e grandfathering (`saas_governance`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PricingGateVerdict {
+    /// Cobrança autorizada segundo política contínua de plano, coorte e grandfathering.
+    Allowed,
+    /// Cobrança negada em modo *fail-closed* por divergência de plano, coorte, moeda ou valor.
+    Denied,
+}
+
+/// Decisão pré-condicional obrigatória de pricing/coorte/grandfathering emitida por `saas_governance`.
+///
+/// Vincula o [`crate::charge_skeleton::ChargeCandidateAct`] (Passo 2) à política contínua de
+/// plano, coorte e grandfathering antes de qualquer execução no PSP.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PricingGateDecision {
+    pub schema: String,
+    pub verdict: PricingGateVerdict,
+    pub tenant_id: String,
+    pub plan_tier: String,
+    pub cohort_id: String,
+    pub price_book_version: String,
+    pub currency: String,
+    pub authorized_amount_minor: i64,
+    pub grandfathered: bool,
+    pub evaluated_at_unix: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub denial_reason: Option<String>,
+}
+
+impl PricingGateDecision {
+    /// Construtor de contrato para uma decisão autorizada a partir de parâmetros canônicos.
+    #[allow(clippy::too_many_arguments)]
+    pub fn allowed(
+        tenant_id: impl Into<String>,
+        plan_tier: impl Into<String>,
+        cohort_id: impl Into<String>,
+        price_book_version: impl Into<String>,
+        currency: impl Into<String>,
+        authorized_amount_minor: i64,
+        grandfathered: bool,
+        evaluated_at_unix: i64,
+    ) -> Self {
+        Self {
+            schema: PRICING_GATE_DECISION_SCHEMA.to_string(),
+            verdict: PricingGateVerdict::Allowed,
+            tenant_id: tenant_id.into(),
+            plan_tier: plan_tier.into(),
+            cohort_id: cohort_id.into(),
+            price_book_version: price_book_version.into(),
+            currency: currency.into(),
+            authorized_amount_minor,
+            grandfathered,
+            evaluated_at_unix,
+            denial_reason: None,
+        }
+    }
+
+    /// Valida invariantes estruturais da decisão de pricing (implementação fail-closed no Commit 2).
+    pub fn validate(&self) -> Result<(), SaasGovernanceError> {
+        if self.schema != PRICING_GATE_DECISION_SCHEMA {
+            return Err(SaasGovernanceError::InvalidCohortPolicy(format!(
+                "schema de PricingGateDecision desconhecido: '{}'",
+                self.schema
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Avalia fail-closed o portão de pricing/plano/coorte/grandfathering antes do `Candidate Act`.
+///
+/// Contrato de interface definido no Commit 1; validação completa conectada no Commit 2.
+pub fn evaluate_pricing_gate(
+    _config: &PricingBootConfig,
+    _tenant_id: &str,
+    _cohort_id: &str,
+    _requested_plan_tier: &str,
+    _requested_amount_minor: i64,
+    _requested_currency: &str,
+    _now: DateTime<Utc>,
+) -> Result<PricingGateDecision, SaasGovernanceError> {
+    Err(SaasGovernanceError::InvalidCohortPolicy(
+        "evaluate_pricing_gate: contrato definido no Commit 1, pendente de implementação"
+            .to_string(),
+    ))
 }

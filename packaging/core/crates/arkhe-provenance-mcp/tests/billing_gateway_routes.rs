@@ -440,8 +440,8 @@ async fn billing_put_alerts_rejects_unconfigured_email_and_private_webhook_urls(
 fn test_cobrar_1_real_simulated_sink_e2e() {
     use arkhe_platform::{
         ChargeCandidateAct, ChargeError, DeterministicChargeEngine, FinalitySinkState,
-        G0GateDecision, Med2DisputePolicy, PspRail, Ring6PolicyContext, Ring6Verdict,
-        SimulatedPixAutomaticoMed2Sink, SimulatedStripeSink, SingleUseChargeToken,
+        G0GateDecision, Med2DisputePolicy, PricingGateDecision, PspRail, Ring6PolicyContext,
+        Ring6Verdict, SimulatedPixAutomaticoMed2Sink, SimulatedStripeSink, SingleUseChargeToken,
         RING6_CANONICAL_ESCALATION_PATH, V1_H5_RECONCILIATION_ROUTE, WALKING_SKELETON_AMOUNT_MINOR,
         WALKING_SKELETON_CURRENCY,
     };
@@ -459,6 +459,16 @@ fn test_cobrar_1_real_simulated_sink_e2e() {
 
     // 1. Trilho Stripe simulado: "Cobrar R$ 1,00" (100 centavos BRL) com falha transitória inicial.
     let stripe_sink = SimulatedStripeSink::with_transient_failures(1);
+    let pricing_gate = PricingGateDecision::allowed(
+        "org-acme-br",
+        "starter",
+        "cohort-2026-q4-br",
+        "pb-2026-v1",
+        WALKING_SKELETON_CURRENCY,
+        WALKING_SKELETON_AMOUNT_MINOR,
+        false,
+        now - 5,
+    );
     let stripe_act = ChargeCandidateAct::cobrar_1_real(
         "act-cobrar-1-real-stripe",
         "org-acme-br",
@@ -467,6 +477,7 @@ fn test_cobrar_1_real_simulated_sink_e2e() {
         11,
         5,
         now - 5,
+        pricing_gate.clone(),
         None,
     );
     let stripe_nonce = "11111111111111111111111111111111";
@@ -567,6 +578,7 @@ fn test_cobrar_1_real_simulated_sink_e2e() {
         11,
         5,
         now + 3,
+        pricing_gate,
         Some(Med2DisputePolicy {
             mandate_id: "mandato-acme-br-001".to_string(),
             med2_enabled: true,
