@@ -25,6 +25,7 @@ except ImportError:  # pragma: no cover - allows stdlib-only gate/perception imp
 
 from arkhe_runtime.softspace2_kv_lifecycle import Softspace2KvLifecycleController
 from arkhe_runtime.softspace2_phase0 import (
+    CANONICAL_SOFTSPACE2_CONTRACT_RELPATH,
     PHASE0_OD_IDS,
     CapacitySpecification,
     CapacityUnit,
@@ -36,10 +37,14 @@ from arkhe_runtime.softspace2_phase0 import (
     Phase0FreezeError,
     Phase0FreezeEvaluation,
     Phase0FreezeEvaluator,
+    compute_decision_evidence_sha256,
+    default_contract_path,
+    load_phase0_contract_decisions,
 )
 
 __all__ = [
     "AgenticCognitiveCycle",
+    "CANONICAL_SOFTSPACE2_CONTRACT_RELPATH",
     "M7GovernanceGate",
     "RetrievedMemoryTaintGuard",
     "Softspace2KvLifecycleController",
@@ -54,4 +59,7 @@ __all__ = [
     "Phase0FreezeError",
     "Phase0FreezeEvaluation",
     "Phase0FreezeEvaluator",
+    "compute_decision_evidence_sha256",
+    "default_contract_path",
+    "load_phase0_contract_decisions",
 ]
