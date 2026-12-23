@@ -18,6 +18,7 @@ pub mod billing;
 pub mod broker;
 pub mod cloud_auth;
 pub mod customer_sla;
+pub mod saas_governance;
 pub mod telemetry;
 
 pub use billing::{
@@ -45,6 +46,13 @@ pub use cloud_auth::{
 };
 pub use customer_sla::{
     CustomerSlaReport, CustomerSlaSpec, CUSTOMER_SLA_REPORT_SCHEMA, CUSTOMER_SLA_SPEC_SCHEMA,
+};
+pub use saas_governance::{
+    resolve_effective_entitlements, validate_pricing_boot_config, CacPaybackInput,
+    CacPaybackReport, CohortPricingPolicy, ContributionMarginInput, EffectiveEntitlements,
+    ExpiringGrant, LtvCacInput, LtvCacReport, LtvMethod, MetricDefinitionVersion, MrrArrReport,
+    OwnedExpiringFlag, PricingBootConfig, PricingFlagDomain, RetentionCohortInput, RetentionReport,
+    SaasGovernanceError, SaasMetricsRegistry, SAAS_GOVERNANCE_SCHEMA,
 };
 
 pub const CALLER_TOKEN_SCHEMA: &str = "arkhe-caller-token/v1";
