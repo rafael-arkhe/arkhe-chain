@@ -8,9 +8,14 @@ import sys
 import tomllib
 from pathlib import Path
 
+import yaml
+
 CLOUD_DIR = Path(__file__).resolve().parent
 REPO_ROOT = CLOUD_DIR.parents[3]
 CLOUD_MIGRATIONS_REL = "packaging/core/deploy/cloud/migrations"
+IMAGE_DIGEST_RE = re.compile(r"@sha256:[a-f0-9]{64}$")
+WORKLOAD_KINDS = {"Deployment", "Rollout", "StatefulSet", "DaemonSet", "Job", "CronJob", "Pod"}
+PINNED_IMAGE_MANIFESTS = ("deployment.yaml", "nats-jetstream.yaml")
 RUST_BUILDER_FROM_RE = re.compile(
     r"^\s*FROM\s+(?:--\S+\s+)*(?:docker\.io/library/)?rust:([^\s@]+)",
     re.IGNORECASE,
@@ -225,6 +230,51 @@ def parse_ingress_routes(ingress_text: str) -> dict[str, tuple[str, str]]:
             routes[current_path] = (current_type or "", svc)
             in_service = False
     return routes
+
+
+def check_pinned_container_images(cloud_dir: Path = CLOUD_DIR) -> list[str]:
+    """Fail closed if any container in cloud workload manifests omits an immutable @sha256: digest."""
+    errors: list[str] = []
+    for manifest_name in PINNED_IMAGE_MANIFESTS:
+        manifest_path = cloud_dir / manifest_name
+        if not manifest_path.is_file():
+            errors.append(f"missing manifest for image digest check: {manifest_name}")
+            continue
+        docs = [
+            doc
+            for doc in yaml.safe_load_all(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(doc, dict)
+        ]
+        found_containers = 0
+        for doc in docs:
+            kind = doc.get("kind")
+            if kind not in WORKLOAD_KINDS:
+                continue
+            spec = doc.get("spec") or {}
+            if kind == "CronJob":
+                pod_spec = (spec.get("jobTemplate") or {}).get("spec", {}).get("template", {}).get(
+                    "spec"
+                ) or {}
+            elif kind == "Pod":
+                pod_spec = spec
+            else:
+                pod_spec = (spec.get("template") or {}).get("spec") or {}
+
+            for field in ("containers", "initContainers"):
+                for container in pod_spec.get(field) or []:
+                    if not isinstance(container, dict):
+                        continue
+                    found_containers += 1
+                    cname = container.get("name", "<unnamed>")
+                    image = str(container.get("image") or "")
+                    if not IMAGE_DIGEST_RE.search(image):
+                        errors.append(
+                            f"{manifest_name} ({kind} container {cname!r}) must pin image by immutable "
+                            f"@sha256:<64-hex> digest, got {image!r}"
+                        )
+        if found_containers == 0:
+            errors.append(f"{manifest_name} declared no workload containers for image digest check")
+    return errors
 
 
 def main() -> int:
@@ -445,6 +495,7 @@ def main() -> int:
             if actual_checksums[key] != expected_cloud[key]:
                 errors.append(f"cloud migration checksum drift: {CLOUD_MIGRATIONS_REL}/{key}")
 
+    errors.extend(check_pinned_container_images(CLOUD_DIR))
     errors.extend(check_compose_initdb(CLOUD_DIR.parent / "compose.yaml"))
     errors.extend(check_container_rust_toolchain_parity(REPO_ROOT))
 

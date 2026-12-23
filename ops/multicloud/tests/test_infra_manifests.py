@@ -1718,6 +1718,9 @@ class InfraManifestTests(unittest.TestCase):
 
         k8s_rego = KUBERNETES_REGO.read_text(encoding="utf-8")
         for required_k8s_token in (
+            "RayCluster",
+            "headGroupSpec",
+            "workerGroupSpecs",
             "runAsNonRoot",
             "readOnlyRootFilesystem",
             "allowPrivilegeEscalation",
@@ -1752,6 +1755,26 @@ class InfraManifestTests(unittest.TestCase):
             multicloud_wf,
             "multicloud-validate.yml deve validar templates Helm renderizados com --namespace kubernetes",
         )
+        k8s_conftest_match = re.search(
+            r"conftest test -p ops/multicloud/policies --namespace kubernetes(?P<args>(?:[^\n]*\\\n)*[^\n]*)",
+            multicloud_wf,
+        )
+        self.assertIsNotNone(
+            k8s_conftest_match,
+            "multicloud-validate.yml deve declarar comando 'conftest test -p ops/multicloud/policies --namespace kubernetes'",
+        )
+        k8s_conftest_args = k8s_conftest_match.group("args")
+        for required_k8s_target in (
+            "/tmp/arkhe-ray-cpu.yaml",
+            "/tmp/arkhe-ray-gpu.yaml",
+            "packaging/core/deploy/cloud/deployment.yaml",
+            "packaging/core/deploy/cloud/nats-jetstream.yaml",
+        ):
+            self.assertIn(
+                required_k8s_target,
+                k8s_conftest_args,
+                f"multicloud-validate.yml deve incluir {required_k8s_target} no comando 'conftest test --namespace kubernetes'",
+            )
         self.assertIn(
             "sha256sum -c",
             multicloud_wf,
@@ -1938,6 +1961,170 @@ class InfraManifestTests(unittest.TestCase):
                 k8s_bad.returncode,
                 0,
                 "conftest test (kubernetes) deve rejeitar Deployment sem runAsNonRoot, readOnlyRootFilesystem ou digest @sha256:",
+            )
+
+            # Caso positivo RayCluster (head e worker conformes)
+            valid_ray = tmp_path / "valid-raycluster.yaml"
+            valid_ray.write_text(
+                "\n".join(
+                    [
+                        "apiVersion: ray.io/v1",
+                        "kind: RayCluster",
+                        "metadata:",
+                        "  name: arkhe-ray-cluster",
+                        "spec:",
+                        "  headGroupSpec:",
+                        "    template:",
+                        "      spec:",
+                        "        securityContext:",
+                        "          runAsNonRoot: true",
+                        "        containers:",
+                        "          - name: ray-head",
+                        "            image: rayproject/ray@sha256:" + "a" * 64,
+                        "            securityContext:",
+                        "              allowPrivilegeEscalation: false",
+                        "              readOnlyRootFilesystem: true",
+                        "              capabilities:",
+                        "                drop:",
+                        "                  - ALL",
+                        "  workerGroupSpecs:",
+                        "    - groupName: gpu-workers",
+                        "      template:",
+                        "        spec:",
+                        "          securityContext:",
+                        "            runAsNonRoot: true",
+                        "          containers:",
+                        "            - name: ray-worker",
+                        "              image: rayproject/ray@sha256:" + "a" * 64,
+                        "              securityContext:",
+                        "                allowPrivilegeEscalation: false",
+                        "                readOnlyRootFilesystem: true",
+                        "                capabilities:",
+                        "                  drop:",
+                        "                    - ALL",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+                newline="\n",
+            )
+            ray_ok = subprocess.run(
+                [
+                    conftest_bin,
+                    "test",
+                    "-p",
+                    str(MULTICLOUD_POLICIES_DIR),
+                    "--namespace",
+                    "kubernetes",
+                    str(valid_ray),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                ray_ok.returncode,
+                0,
+                f"conftest test (kubernetes) rejeitou RayCluster conforme:\n{ray_ok.stdout}\n{ray_ok.stderr}",
+            )
+
+            # Caso negativo RayCluster: head conforme, mas worker sem runAsNonRoot e com tag mutável
+            bad_ray = tmp_path / "bad-raycluster.yaml"
+            bad_ray.write_text(
+                "\n".join(
+                    [
+                        "apiVersion: ray.io/v1",
+                        "kind: RayCluster",
+                        "metadata:",
+                        "  name: arkhe-ray-insecure",
+                        "spec:",
+                        "  headGroupSpec:",
+                        "    template:",
+                        "      spec:",
+                        "        securityContext:",
+                        "          runAsNonRoot: true",
+                        "        containers:",
+                        "          - name: ray-head",
+                        "            image: rayproject/ray@sha256:" + "a" * 64,
+                        "            securityContext:",
+                        "              allowPrivilegeEscalation: false",
+                        "              readOnlyRootFilesystem: true",
+                        "              capabilities:",
+                        "                drop:",
+                        "                  - ALL",
+                        "  workerGroupSpecs:",
+                        "    - groupName: gpu-workers",
+                        "      template:",
+                        "        spec:",
+                        "          containers:",
+                        "            - name: ray-worker",
+                        "              image: rayproject/ray:2.40.0-py311-gpu",
+                        "              securityContext:",
+                        "                allowPrivilegeEscalation: false",
+                        "                readOnlyRootFilesystem: true",
+                        "                capabilities:",
+                        "                  drop:",
+                        "                    - ALL",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+                newline="\n",
+            )
+            ray_bad = subprocess.run(
+                [
+                    conftest_bin,
+                    "test",
+                    "-p",
+                    str(MULTICLOUD_POLICIES_DIR),
+                    "--namespace",
+                    "kubernetes",
+                    str(bad_ray),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(
+                ray_bad.returncode,
+                0,
+                "conftest test (kubernetes) deve rejeitar RayCluster com worker sem runAsNonRoot e sem digest @sha256:",
+            )
+            ray_bad_output = ray_bad.stdout + ray_bad.stderr
+            self.assertIn(
+                "runAsNonRoot",
+                ray_bad_output,
+                f"conftest deve reportar violação de runAsNonRoot no worker do RayCluster:\n{ray_bad_output}",
+            )
+            self.assertIn(
+                "@sha256:",
+                ray_bad_output,
+                f"conftest deve reportar violação de digest @sha256: no worker do RayCluster:\n{ray_bad_output}",
+            )
+
+            # Manifestos reais em packaging/core/deploy/cloud/ devem passar conftest em modo fail-closed
+            cloud_targets = [
+                str(ROOT / "packaging/core/deploy/cloud/deployment.yaml"),
+                str(ROOT / "packaging/core/deploy/cloud/nats-jetstream.yaml"),
+            ]
+            cloud_ok = subprocess.run(
+                [
+                    conftest_bin,
+                    "test",
+                    "-p",
+                    str(MULTICLOUD_POLICIES_DIR),
+                    "--namespace",
+                    "kubernetes",
+                    *cloud_targets,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                cloud_ok.returncode,
+                0,
+                f"conftest test (kubernetes) falhou nos manifestos cloud:\n{cloud_ok.stdout}\n{cloud_ok.stderr}",
             )
 
     def test_argocd_appproject_whitelists_all_arkhe_service_kinds(self):
