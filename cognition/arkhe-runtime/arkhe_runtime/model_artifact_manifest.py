@@ -45,10 +45,12 @@ from arkhe_runtime.experiment_contract import (
 if TYPE_CHECKING:
     from arkhe_runtime.experiment_contract import ExperimentManifest
     from arkhe_runtime.independent_assurance import PretrainingPromotionBundle
+    from arkhe_runtime.softspace2_governance import CryptoSignatureLabel
 
 MODEL_ARTIFACT_MANIFEST_SCHEMA_VERSION = "arkhe.w3.model-artifact-manifest.v1"
 MODEL_ARTIFACT_SIGNATURE_DOMAIN = b"ARKHE:MODEL:ARTIFACT:MANIFEST:v1\x00"
 MODEL_ARTIFACT_SIGNATURE_ALGORITHM = "Ed25519"
+MODEL_ARTIFACT_SIGNATURE_LABEL = "CLASSICAL_ED25519"
 MODEL_ARTIFACT_INVARIANT = "INV-ARKHE-09"
 
 AIBOM_SCHEMA_VERSION = "arkhe.aibom.v1"
@@ -221,6 +223,38 @@ def _require_bool(value: Any, field_name: str) -> bool:
             reason=f"invalid_{field_name}",
         )
     return value
+
+
+def _require_ed25519_signature_label(value: Any, field_name: str = "signature_label") -> str:
+    """Valida em modo fail-closed (`SS-I18`) que o manifesto Ed25519 usa `CLASSICAL_ED25519`."""
+    from arkhe_runtime.softspace2_governance import CryptoSignatureLabel
+
+    parsed: CryptoSignatureLabel | None = None
+    if isinstance(value, CryptoSignatureLabel):
+        parsed = value
+    elif isinstance(value, str):
+        normalized = value.strip().upper()
+        for member in CryptoSignatureLabel:
+            if member.value == normalized:
+                parsed = member
+                break
+    if parsed is None:
+        raise ModelArtifactManifestError(
+            f"Rótulo criptográfico inválido em '{field_name}': {value!r}.",
+            reason="invalid_signature_label",
+        )
+    if parsed.is_pqc:
+        raise ModelArtifactManifestError(
+            f"Manifesto Ed25519 não pode ser rotulado como PQC ({parsed.value}); "
+            f"esperado '{MODEL_ARTIFACT_SIGNATURE_LABEL}'.",
+            reason="ed25519_mislabeled_as_pqc",
+        )
+    if parsed is not CryptoSignatureLabel.CLASSICAL_ED25519:
+        raise ModelArtifactManifestError(
+            f"Rótulo criptográfico incompatível com Ed25519: {parsed.value!r}.",
+            reason="invalid_signature_label",
+        )
+    return parsed.value
 
 
 def compute_weights_sha256(weights_bytes: bytes) -> str:
@@ -404,6 +438,7 @@ class ArtifactProvenanceBlock:
     signed_at: int
     manifest_digest: str
     signature_domain: str = MODEL_ARTIFACT_SIGNATURE_DOMAIN.decode("ascii").rstrip("\x00")
+    signature_label: str | CryptoSignatureLabel = MODEL_ARTIFACT_SIGNATURE_LABEL
 
     def to_canonical_dict(self) -> dict[str, Any]:
         """Valida estruturalmente e serializa o bloco de assinatura/proveniência."""
@@ -427,11 +462,13 @@ class ArtifactProvenanceBlock:
                 f"recebido {self.signature_domain!r}.",
                 reason="invalid_signature_domain",
             )
+        signature_label = _require_ed25519_signature_label(self.signature_label)
         return {
             "algorithm": self.algorithm,
             "manifest_digest": manifest_digest,
             "signature_domain": self.signature_domain,
             "signature_hex": signature_hex,
+            "signature_label": signature_label,
             "signed_at": signed_at,
             "signer_id": signer_id,
             "signer_pubkey_hex": signer_pubkey_hex,
@@ -487,6 +524,7 @@ class ModelArtifactManifest:
     provenance: ArtifactProvenanceBlock | None = None
     harness: HarnessArtifactBlock | None = None
     schema_version: str = MODEL_ARTIFACT_MANIFEST_SCHEMA_VERSION
+    signature_label: str | CryptoSignatureLabel = MODEL_ARTIFACT_SIGNATURE_LABEL
 
     def canonical_unsigned_payload(self) -> dict[str, Any]:
         """Valida e serializa a carga canônica determinística sem o bloco de assinatura."""
@@ -536,6 +574,7 @@ class ModelArtifactManifest:
             self.tokenizer_digest, "tokenizer_digest", length=64
         )
         seed = _require_strict_non_neg_int(self.seed, "seed")
+        signature_label = _require_ed25519_signature_label(self.signature_label)
         payload: dict[str, Any] = {
             "arch_contract_digest": arch_contract_digest,
             "architecture": self.architecture.to_canonical_dict(),
@@ -548,6 +587,7 @@ class ModelArtifactManifest:
             "schema_version": self.schema_version,
             "seed": seed,
             "shard_report_digest": shard_report_digest,
+            "signature_label": signature_label,
             "tokenizer_digest": tokenizer_digest,
             "weights_sha256": weights_sha256,
         }
@@ -610,6 +650,7 @@ def sign_model_artifact_manifest(
         signature_hex=signature_hex,
         signed_at=effective_signed_at,
         manifest_digest=manifest_digest,
+        signature_label=MODEL_ARTIFACT_SIGNATURE_LABEL,
     )
     return replace(manifest, provenance=provenance)
 
@@ -666,6 +707,12 @@ def verify_model_artifact_manifest(
         )
 
     prov_dict = manifest.provenance.to_canonical_dict()
+    if prov_dict["signature_label"] != MODEL_ARTIFACT_SIGNATURE_LABEL:
+        raise ModelArtifactManifestError(
+            f"Rótulo criptográfico inválido no bloco de proveniência: "
+            f"{prov_dict['signature_label']!r}.",
+            reason="invalid_signature_label",
+        )
     if prov_dict["manifest_digest"] != computed_digest:
         raise ModelArtifactManifestError(
             "manifest_digest no bloco de proveniência diverge do digest canônico do manifesto.",
@@ -1098,6 +1145,7 @@ __all__ = [
     "MODEL_ARTIFACT_MANIFEST_SCHEMA_VERSION",
     "MODEL_ARTIFACT_SIGNATURE_ALGORITHM",
     "MODEL_ARTIFACT_SIGNATURE_DOMAIN",
+    "MODEL_ARTIFACT_SIGNATURE_LABEL",
     "REQUIRED_ATTENTION_TYPE",
     "REQUIRED_QAT_TERNARY_LEVELS",
     "RING0_FS_ESCALATION_CHAIN",

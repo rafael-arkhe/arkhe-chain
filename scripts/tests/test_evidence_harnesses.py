@@ -646,5 +646,78 @@ class EvidenceHarnessesTests(unittest.TestCase):
             self.assertEqual(rc_syn, 1)
 
 
+class SourceManifestMetadataTests(unittest.TestCase):
+    """Testes stdlib-only para `scripts/source_manifest.py --emit-metadata` (`SS-I18`)."""
+
+    def test_emit_metadata_writes_manifest_signature_metadata_json_and_stdout(self) -> None:
+        import contextlib
+        import io
+
+        import source_manifest as sm
+
+        with tempfile.TemporaryDirectory() as td:
+            workspace = Path(td) / "workspace"
+            workspace.mkdir(parents=True)
+            doc = workspace / "README.md"
+            doc.write_text("# Documento canônico\n", encoding="utf-8")
+            meta_file = Path(td) / "metadata.json"
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                sm.main(
+                    [
+                        "--root",
+                        str(workspace),
+                        "--write",
+                        "--emit-metadata",
+                        str(meta_file),
+                    ]
+                )
+            self.assertTrue(meta_file.is_file())
+            payload = json.loads(meta_file.read_text(encoding="utf-8"))
+            self.assertEqual(
+                set(payload.keys()),
+                {"manifest_digest_sha256", "signature_label", "algorithm", "claimed_pqc"},
+            )
+            self.assertEqual(payload["signature_label"], "CLASSICAL_ED25519")
+            self.assertEqual(payload["algorithm"], "ed25519")
+            self.assertIs(payload["claimed_pqc"], False)
+            self.assertEqual(
+                payload["manifest_digest_sha256"],
+                sm.digest(workspace / "MANIFEST.sha256"),
+            )
+
+            # Emissão direta em stdout (sem caminho explícito)
+            stdout_buf = io.StringIO()
+            stderr_buf = io.StringIO()
+            with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+                sm.main(["--root", str(workspace), "--emit-metadata"])
+            stdout_payload = json.loads(stdout_buf.getvalue())
+            self.assertEqual(stdout_payload, payload)
+
+    def test_emit_metadata_rejects_ed25519_mislabeled_as_pqc_fail_closed(self) -> None:
+        import source_manifest as sm
+
+        with tempfile.TemporaryDirectory() as td:
+            workspace = Path(td) / "workspace"
+            workspace.mkdir(parents=True)
+            (workspace / "artifact.txt").write_text("conteudo\n", encoding="utf-8")
+            sm.main(["--root", str(workspace), "--write"])
+
+            with self.assertRaises(SystemExit) as ctx:
+                sm.main(
+                    [
+                        "--root",
+                        str(workspace),
+                        "--emit-metadata",
+                        "--signature-label",
+                        "PQC_FIPS_204_ML_DSA",
+                        "--algorithm",
+                        "ed25519",
+                    ]
+                )
+            self.assertIn("ed25519_mislabeled_as_pqc", str(ctx.exception))
+
+
 if __name__ == "__main__":
     unittest.main()
