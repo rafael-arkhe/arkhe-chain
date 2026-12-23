@@ -18,6 +18,7 @@ use arkhe_verify_core::pipeline_receipt::{
     AgiPipelineReceiptBundle, EXECUTION_RECEIPT_ENVELOPE_DOMAIN, KIND_COGNITIVE_PROPOSAL,
     KIND_EXECUTION_RECEIPT, KIND_FORMAL_VERDICT, KIND_WORK_AUTHORIZATION,
 };
+use arkhe_wormgraph::WormGraph;
 
 pub mod acal_monitor;
 pub mod ap2_role_connector;
@@ -352,7 +353,7 @@ impl<R: PolicyResolver> Runtime<R> {
                 "worker record does not bind this WorkIntent".into(),
             ));
         }
-        let authorization_ref = match self.gate.authorize(intent, Some(record), policy) {
+        let _authorization_ref = match self.gate.authorize(intent, Some(record), policy) {
             AuthorizationDecision::Allow { authorization_ref } => authorization_ref,
             AuthorizationDecision::Reject { reason } => {
                 return Err(WorkCommitError::Rejected(reason))
@@ -362,14 +363,13 @@ impl<R: PolicyResolver> Runtime<R> {
             .commit_work(
                 intent,
                 record,
-                EvidenceEnvelope {
-                    record_hash: authorization_ref,
-                    kind: "work-authorization".into(),
-                    subject: intent.digest(),
-                    payload_digest: record.digest(),
-                    policy_digest: Some(policy.policy_digest),
-                    causal_parents: record.evidence_refs.clone(),
-                },
+                WormGraph::build_canonical_envelope(
+                    KIND_WORK_AUTHORIZATION,
+                    intent.digest(),
+                    record.digest(),
+                    Some(policy.policy_digest),
+                    record.evidence_refs.clone(),
+                ),
             )
             .await
             .map_err(WorkCommitError::Storage)
@@ -392,7 +392,7 @@ impl<R: PolicyResolver> Runtime<R> {
                 "worker record does not bind this WorkIntent".into(),
             ));
         }
-        let authorization_ref =
+        let _authorization_ref =
             match self
                 .gate
                 .authorize_with_metrics(intent, Some(record), policy, metrics)
@@ -406,14 +406,13 @@ impl<R: PolicyResolver> Runtime<R> {
             .commit_work(
                 intent,
                 record,
-                EvidenceEnvelope {
-                    record_hash: authorization_ref,
-                    kind: "work-authorization".into(),
-                    subject: intent.digest(),
-                    payload_digest: record.digest(),
-                    policy_digest: Some(policy.policy_digest),
-                    causal_parents: record.evidence_refs.clone(),
-                },
+                WormGraph::build_canonical_envelope(
+                    KIND_WORK_AUTHORIZATION,
+                    intent.digest(),
+                    record.digest(),
+                    Some(policy.policy_digest),
+                    record.evidence_refs.clone(),
+                ),
             )
             .await
             .map_err(WorkCommitError::Storage)
@@ -439,7 +438,7 @@ impl<R: PolicyResolver> Runtime<R> {
                 "admitted authorization path is for protected intents".into(),
             ));
         }
-        let authorization_ref = match self
+        let _authorization_ref = match self
             .authorize_protected_work(
                 store,
                 intent,
@@ -457,7 +456,7 @@ impl<R: PolicyResolver> Runtime<R> {
                 return Err(WorkCommitError::Rejected(reason));
             }
         };
-        let mut causal_parents = vec![record.digest()];
+        let mut causal_parents = vec![intent.analysis_record().unwrap_or_else(|_| record.digest())];
         if let Some(human) = human_review {
             let h = human.attestation.digest();
             if !causal_parents.contains(&h) {
@@ -465,14 +464,13 @@ impl<R: PolicyResolver> Runtime<R> {
             }
         }
         store
-            .append_verified(EvidenceEnvelope {
-                record_hash: authorization_ref,
-                kind: "work-authorization".into(),
-                subject: intent.digest(),
-                payload_digest: record.digest(),
-                policy_digest: Some(policy.policy_digest),
+            .append_verified(WormGraph::build_canonical_envelope(
+                KIND_WORK_AUTHORIZATION,
+                intent.digest(),
+                record.digest(),
+                Some(policy.policy_digest),
                 causal_parents,
-            })
+            ))
             .await
             .map_err(WorkCommitError::Storage)
     }
@@ -525,14 +523,13 @@ impl<R: PolicyResolver> Runtime<R> {
                 )
                 .await?;
 
-            let cognitive_envelope = EvidenceEnvelope {
-                record_hash: evaluation.proposal.proposal_digest,
-                kind: KIND_COGNITIVE_PROPOSAL.into(),
-                subject: intent.digest(),
-                payload_digest: evaluation.record.digest(),
-                policy_digest: Some(policy.policy_digest),
-                causal_parents: evaluation.record.evidence_refs.clone(),
-            };
+            let cognitive_envelope = WormGraph::build_canonical_envelope(
+                KIND_COGNITIVE_PROPOSAL,
+                intent.digest(),
+                evaluation.record.digest(),
+                Some(policy.policy_digest),
+                evaluation.record.evidence_refs.clone(),
+            );
             store
                 .append_verified(cognitive_envelope.clone())
                 .await
@@ -584,16 +581,16 @@ impl<R: PolicyResolver> Runtime<R> {
             state,
             verdict,
         };
-        let formal_hash = formal_record.digest();
+        let formal_payload_hash = formal_record.digest();
         let formal_parents: Vec<Digest32> = cognitive_proposal_hash.into_iter().collect();
-        let formal_envelope = EvidenceEnvelope {
-            record_hash: formal_hash,
-            kind: KIND_FORMAL_VERDICT.into(),
-            subject: intent.digest(),
-            payload_digest: formal_hash,
-            policy_digest: Some(policy.policy_digest),
-            causal_parents: formal_parents,
-        };
+        let formal_envelope = WormGraph::build_canonical_envelope(
+            KIND_FORMAL_VERDICT,
+            intent.digest(),
+            formal_payload_hash,
+            Some(policy.policy_digest),
+            formal_parents,
+        );
+        let formal_hash = formal_envelope.record_hash;
         store
             .append_verified(formal_envelope.clone())
             .await
@@ -622,7 +619,7 @@ impl<R: PolicyResolver> Runtime<R> {
         {
             AuthorizationDecision::Allow { authorization_ref } => authorization_ref,
             AuthorizationDecision::Reject { reason } => {
-                let denial_hash = Digest32::blake3(
+                let denial_payload_hash = Digest32::blake3(
                     b"AKG:RUNTIME:CONTAINMENT_DENIAL:v1\0",
                     format!(
                         "{}:{}:{}",
@@ -632,16 +629,15 @@ impl<R: PolicyResolver> Runtime<R> {
                     )
                     .as_bytes(),
                 );
-                let _ = store
-                    .append_verified(EvidenceEnvelope {
-                        record_hash: denial_hash,
-                        kind: "containment-denial".into(),
-                        subject: intent.digest(),
-                        payload_digest: effective_record.digest(),
-                        policy_digest: Some(policy.policy_digest),
-                        causal_parents: vec![formal_hash],
-                    })
-                    .await;
+                let denial_envelope = WormGraph::build_canonical_envelope(
+                    "containment-denial",
+                    intent.digest(),
+                    denial_payload_hash,
+                    Some(policy.policy_digest),
+                    vec![formal_hash],
+                );
+                let denial_hash = denial_envelope.record_hash;
+                let _ = store.append_verified(denial_envelope).await;
                 return Err(GovernedPipelineError::ContainmentRejected {
                     reason,
                     denial_envelope_hash: denial_hash,
@@ -650,21 +646,26 @@ impl<R: PolicyResolver> Runtime<R> {
         };
 
         // Layer 4: Atomic provenance commit for work-authorization causally linked to formal-verdict.
-        let mut authz_parents = vec![formal_hash, effective_record.digest()];
+        let analysis_parent = intent
+            .analysis_record()
+            .unwrap_or_else(|_| effective_record.digest());
+        let mut authz_parents = vec![formal_hash];
+        if !authz_parents.contains(&analysis_parent) {
+            authz_parents.push(analysis_parent);
+        }
         if let Some(human) = human_review {
             let h = human.attestation.digest();
             if !authz_parents.contains(&h) {
                 authz_parents.push(h);
             }
         }
-        let authz_envelope = EvidenceEnvelope {
-            record_hash: authorization_ref,
-            kind: KIND_WORK_AUTHORIZATION.into(),
-            subject: intent.digest(),
-            payload_digest: effective_record.digest(),
-            policy_digest: Some(policy.policy_digest),
-            causal_parents: authz_parents,
-        };
+        let authz_envelope = WormGraph::build_canonical_envelope(
+            KIND_WORK_AUTHORIZATION,
+            intent.digest(),
+            effective_record.digest(),
+            Some(policy.policy_digest),
+            authz_parents,
+        );
         let work_authorization_hash = store
             .commit_protected_authorization(intent, authz_envelope.clone())
             .await
@@ -712,16 +713,16 @@ impl<R: PolicyResolver> Runtime<R> {
                     }
                 };
 
-                let exec_receipt_hash =
+                let exec_payload_hash =
                     Digest32::blake3(EXECUTION_RECEIPT_ENVELOPE_DOMAIN, &exec_receipt_bytes);
-                let exec_envelope = EvidenceEnvelope {
-                    record_hash: exec_receipt_hash,
-                    kind: KIND_EXECUTION_RECEIPT.into(),
-                    subject: intent.digest(),
-                    payload_digest: exec_receipt_hash,
-                    policy_digest: Some(policy.policy_digest),
-                    causal_parents: vec![authorization_ref],
-                };
+                let exec_envelope = WormGraph::build_canonical_envelope(
+                    KIND_EXECUTION_RECEIPT,
+                    intent.digest(),
+                    exec_payload_hash,
+                    Some(policy.policy_digest),
+                    vec![work_authorization_hash],
+                );
+                let exec_receipt_hash = exec_envelope.record_hash;
                 store
                     .append_verified(exec_envelope.clone())
                     .await
