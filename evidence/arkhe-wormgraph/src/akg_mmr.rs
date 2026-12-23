@@ -95,7 +95,10 @@ impl std::error::Error for RetractionError {}
 #[derive(Debug, Default)]
 pub struct MmrWormGraph {
     nodes: Vec<AuditNode>,
+    #[cfg(not(kani))]
     mmr: Mmr,
+    #[cfg(kani)]
+    mmr_leaves: Vec<[u8; 32]>,
     retractions: Vec<RetractionEvent>,
 }
 
@@ -103,7 +106,10 @@ impl MmrWormGraph {
     pub fn new() -> Self {
         Self {
             nodes: Vec::new(),
+            #[cfg(not(kani))]
             mmr: Mmr::new(),
+            #[cfg(kani)]
+            mmr_leaves: Vec::new(),
             retractions: Vec::new(),
         }
     }
@@ -131,24 +137,47 @@ impl MmrWormGraph {
         payload: &[u8],
         timestamp: u64,
     ) -> [u8; 32] {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(b"AKG-WORMGRAPH-NODE-v2:");
-        match parent {
-            Some(p) => {
-                hasher.update(&[1u8]);
-                hasher.update(&p);
+        #[cfg(not(kani))]
+        {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(b"AKG-WORMGRAPH-NODE-v2:");
+            match parent {
+                Some(p) => {
+                    hasher.update(&[1u8]);
+                    hasher.update(&p);
+                }
+                None => {
+                    hasher.update(&[0u8]);
+                }
             }
-            None => {
-                hasher.update(&[0u8]);
-            }
+            let wi_bytes = workload_identity.canonical_bytes();
+            hasher.update(&(wi_bytes.len() as u64).to_le_bytes());
+            hasher.update(&wi_bytes);
+            hasher.update(&timestamp.to_le_bytes());
+            hasher.update(&(payload.len() as u64).to_le_bytes());
+            hasher.update(payload);
+            *hasher.finalize().as_bytes()
         }
-        let wi_bytes = workload_identity.canonical_bytes();
-        hasher.update(&(wi_bytes.len() as u64).to_le_bytes());
-        hasher.update(&wi_bytes);
-        hasher.update(&timestamp.to_le_bytes());
-        hasher.update(&(payload.len() as u64).to_le_bytes());
-        hasher.update(payload);
-        *hasher.finalize().as_bytes()
+        #[cfg(kani)]
+        {
+            let mut hasher = arkhe_core::digest::KaniHasher::new(b"AKG-WORMGRAPH-NODE-v2:");
+            match parent {
+                Some(p) => {
+                    hasher.update(&[1u8]);
+                    hasher.update(&p);
+                }
+                None => {
+                    hasher.update(&[0u8]);
+                }
+            }
+            let wi_bytes = workload_identity.canonical_bytes();
+            hasher.update(&(wi_bytes.len() as u64).to_le_bytes());
+            hasher.update(&wi_bytes);
+            hasher.update(&timestamp.to_le_bytes());
+            hasher.update(&(payload.len() as u64).to_le_bytes());
+            hasher.update(payload);
+            hasher.finalize().0
+        }
     }
 
     /// Anexa um registro causal vinculado a uma [`WorkloadIdentity`] validada em modo fail-closed
@@ -169,7 +198,10 @@ impl MmrWormGraph {
             payload,
             timestamp,
         });
+        #[cfg(not(kani))]
         self.mmr.append(record_hash);
+        #[cfg(kani)]
+        self.mmr_leaves.push(record_hash);
         Ok(record_hash)
     }
 
@@ -244,18 +276,33 @@ impl MmrWormGraph {
     }
 
     /// Retorna a raiz `AKG-MMR-v2` atual (bagging de picos).
+    #[cfg(not(kani))]
     pub fn root(&self) -> [u8; 32] {
         self.mmr.root()
     }
 
     /// Retorna o número de folhas comprometidas no MMR.
     pub fn len(&self) -> usize {
-        self.mmr.len()
+        #[cfg(not(kani))]
+        {
+            self.mmr.len()
+        }
+        #[cfg(kani)]
+        {
+            self.mmr_leaves.len()
+        }
     }
 
     /// Retorna `true` se nenhuma folha foi comprometida.
     pub fn is_empty(&self) -> bool {
-        self.mmr.is_empty()
+        #[cfg(not(kani))]
+        {
+            self.mmr.is_empty()
+        }
+        #[cfg(kani)]
+        {
+            self.mmr_leaves.is_empty()
+        }
     }
 
     /// Retorna os nós causais registrados.
@@ -264,11 +311,13 @@ impl MmrWormGraph {
     }
 
     /// Gera prova de inclusão O(log N) `AKG-MMR-v2` para `leaf_index`.
+    #[cfg(not(kani))]
     pub fn generate_proof(&self, leaf_index: usize) -> Result<InclusionProof, MmrError> {
         self.mmr.generate_proof(leaf_index)
     }
 
     /// Gera prova de consistência M-para-N `AKG-MMR-v2` a partir de `old_size`.
+    #[cfg(not(kani))]
     pub fn generate_consistency_proof(
         &self,
         old_size: usize,
@@ -278,6 +327,7 @@ impl MmrWormGraph {
 
     /// Verifica a integridade causal de todos os nós, suas identidades de workload e suas
     /// provas de inclusão contra a raiz atual.
+    #[cfg(not(kani))]
     pub fn verify_chain(&self) -> Result<(), String> {
         if self.nodes.len() != self.mmr.len() {
             return Err(format!(
@@ -596,5 +646,137 @@ mod tests {
             wg_invalid.is_empty(),
             "rejeições fail-closed não podem inserir folhas no MMR"
         );
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    fn kani_workload(tag: u8) -> WorkloadIdentity {
+        let mut bin = [0x11u8; 32];
+        bin[0] = tag.saturating_add(1);
+        let mut quote = [0x22u8; 32];
+        quote[0] = tag.saturating_add(1);
+        WorkloadIdentity {
+            workload_id: "spiffe://arkhe.local/ns/mmr/sa/w".into(),
+            binary_digest: Digest32(bin),
+            model_digest: None,
+            attestation_kind: WorkloadAttestationKind::Tee,
+            attestation_quote_digest: Digest32(quote),
+        }
+    }
+
+    /// Contrato formal Kani (OD-23): `RetractionEvent` nunca muta ou remove folhas
+    /// anteriores do `AKG-MMR-v2` (`len_after == len_before + 1` e prefixo preservado bit-a-bit).
+    #[kani::proof]
+    fn retraction_event_preserves_mmr_leaf_prefix_and_increments_len() {
+        let initial_leaves: usize = kani::any();
+        kani::assume((1..=3).contains(&initial_leaves));
+
+        let mut wg = MmrWormGraph::new();
+        let mut prev_ts: u64 = 1;
+        let mut i = 0;
+        while i < initial_leaves {
+            let delta: u64 = kani::any();
+            kani::assume(delta <= 100);
+            let ts = prev_ts + delta;
+            let b0: u8 = kani::any();
+            let b1: u8 = kani::any();
+            wg.append(kani_workload(i as u8), vec![b0, b1], ts)
+                .expect("append inicial válido");
+            prev_ts = ts;
+            i += 1;
+        }
+
+        let target_idx: usize = kani::any();
+        kani::assume(target_idx < initial_leaves);
+
+        let len_before = wg.len();
+        assert_eq!(len_before, initial_leaves);
+        assert_eq!(wg.nodes().len(), len_before);
+
+        let target_hash = wg.nodes()[target_idx].record_hash;
+        let target_ts = wg.nodes()[target_idx].timestamp;
+        let tip_before = wg.nodes()[len_before - 1].record_hash;
+
+        // Snapshot bit-a-bit das folhas e metadados anteriores à retratação.
+        let mut leaves_before = [[0u8; 32]; 3];
+        let mut parents_before: [Option<[u8; 32]>; 3] = [None; 3];
+        let mut timestamps_before = [0u64; 3];
+        let mut payloads_before = [[0u8; 2]; 3];
+        let mut j = 0;
+        while j < len_before {
+            leaves_before[j] = wg.mmr_leaves[j];
+            assert_eq!(wg.nodes()[j].record_hash, leaves_before[j]);
+            parents_before[j] = wg.nodes()[j].parent_hash;
+            timestamps_before[j] = wg.nodes()[j].timestamp;
+            payloads_before[j] = [wg.nodes()[j].payload[0], wg.nodes()[j].payload[1]];
+            j += 1;
+        }
+
+        let retraction_ts: u64 = kani::any();
+        kani::assume(retraction_ts >= target_ts);
+
+        let event = wg
+            .append_retraction(kani_workload(9), target_hash, "od23", retraction_ts)
+            .expect("append_retraction válido deve anexar nova folha");
+
+        let len_after = wg.len();
+        assert_eq!(len_after, len_before + 1);
+        assert_eq!(wg.nodes().len(), len_before + 1);
+        assert_eq!(event.target_leaf_index, target_idx);
+        assert_eq!(event.retraction_leaf_index, len_before);
+        assert_eq!(event.parent_hash, tip_before);
+        assert_eq!(wg.mmr_leaves[len_before], event.record_hash);
+        assert_eq!(wg.nodes()[len_before].record_hash, event.record_hash);
+        assert_eq!(wg.nodes()[len_before].parent_hash, Some(tip_before));
+
+        // Prefixo de folhas anteriores preservado bit-a-bit sem mutação ou remoção.
+        let mut k = 0;
+        while k < len_before {
+            assert_eq!(wg.mmr_leaves[k], leaves_before[k]);
+            assert_eq!(wg.nodes()[k].record_hash, leaves_before[k]);
+            assert_eq!(wg.nodes()[k].parent_hash, parents_before[k]);
+            assert_eq!(wg.nodes()[k].timestamp, timestamps_before[k]);
+            assert_eq!(wg.nodes()[k].payload.len(), 2);
+            assert_eq!(wg.nodes()[k].payload[0], payloads_before[k][0]);
+            assert_eq!(wg.nodes()[k].payload[1], payloads_before[k][1]);
+            k += 1;
+        }
+    }
+
+    /// Contrato formal Kani fail-closed: qualquer tentativa inválida de `append_retraction`
+    /// falha sem alterar `len()` nem mutar qualquer folha histórica do `AKG-MMR-v2`.
+    #[kani::proof]
+    fn rejected_retraction_leaves_mmr_unchanged() {
+        let mut wg = MmrWormGraph::new();
+        let h0 = wg
+            .append(kani_workload(0), vec![0xAA, 0xBB], 100)
+            .expect("append 0");
+        let len_before = wg.len();
+        let leaf_before = wg.mmr_leaves[0];
+
+        let failure_mode: u8 = kani::any();
+        kani::assume(failure_mode < 5);
+
+        let res = match failure_mode {
+            0 => wg.append_retraction(kani_workload(1), [0u8; 32], "r", 200),
+            1 => wg.append_retraction(kani_workload(1), [0xFFu8; 32], "r", 200),
+            2 => wg.append_retraction(kani_workload(1), h0, "   ", 200),
+            3 => wg.append_retraction(kani_workload(1), h0, "r", 99),
+            _ => {
+                let mut invalid_wi = kani_workload(1);
+                invalid_wi.workload_id = String::new();
+                wg.append_retraction(invalid_wi, h0, "r", 200)
+            }
+        };
+
+        assert!(res.is_err());
+        assert_eq!(wg.len(), len_before);
+        assert_eq!(wg.nodes().len(), len_before);
+        assert_eq!(wg.mmr_leaves[0], leaf_before);
+        assert_eq!(wg.nodes()[0].record_hash, leaf_before);
+        assert!(wg.retractions().is_empty());
     }
 }

@@ -1015,21 +1015,28 @@ def test_collect_github_queue_fetches_files_and_recent_merged_prs(monkeypatch: o
 
 
 def test_default_repos_covers_architecture_registry_repositories() -> None:
-    """Garante que DEFAULT_REPOS cobre todos os repositórios canônicos de architecture-registry.toml."""
+    """Garante que DEFAULT_REPOS cobre todos os repositórios de architecture-registry.toml."""
     registry_path = ROOT / "architecture-registry.toml"
-    with registry_path.open("rb") as fh:
-        registry = tomllib.load(fh)
-
-    repositories_section = registry.get("repositories", {})
-    registry_repos = {
+    registry = tomllib.loads(registry_path.read_text(encoding="utf-8"))
+    registered_repos = {
         entry["repo"]
-        for entry in repositories_section.values()
+        for entry in registry.get("repositories", {}).values()
         if isinstance(entry, dict) and isinstance(entry.get("repo"), str)
     }
 
-    assert "rafael-arkhe/arkhe-solana" in registry_repos
-    missing = sorted(registry_repos - set(auditor.DEFAULT_REPOS))
+    assert "rafael-arkhe/arkhe-solana" in registered_repos
+    assert len(auditor.DEFAULT_REPOS) == len(set(auditor.DEFAULT_REPOS))
+
+    missing = registered_repos - set(auditor.DEFAULT_REPOS)
     assert not missing, (
-        f"pr_queue_bottlenecks.DEFAULT_REPOS omite repositórios canônicos de "
-        f"architecture-registry.toml: {missing}"
+        f"DEFAULT_REPOS omite repositórios registrados em architecture-registry.toml: "
+        f"{sorted(missing)}"
     )
+
+    report = auditor.analyze_queue_snapshot(
+        [],
+        now=datetime(2026, 12, 22, 19, 4, tzinfo=UTC),
+    )
+    summarized_repos = {summary.repo for summary in report.repo_summaries}
+    assert "rafael-arkhe/arkhe-solana" in summarized_repos
+    assert registered_repos.issubset(summarized_repos)
