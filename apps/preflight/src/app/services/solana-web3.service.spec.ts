@@ -178,4 +178,44 @@ describe('Solana: real signatures and no synthetic success', () => {
     expect((caught as SolanaProxyError).status).toBe(200);
     expect((caught as Error).message).toContain('resposta não-JSON');
   });
+
+  it('tracks walletState().airdropping during requestAirdrop, blocks duplicate calls, and resets on error', async () => {
+    sessionStorage.clear();
+    const service = new SolanaWeb3Service();
+    const pubkey = base58Encode(new Uint8Array(32).fill(7));
+    const sig = base58Encode(new Uint8Array(64).fill(9));
+    service.walletState.update(s => ({ ...s, connected: true, publicKey: pubkey }));
+
+    expect(service.walletState().airdropping).toBe(false);
+
+    let resolveAirdrop!: (value: string) => void;
+    const airdropPending = new Promise<string>(resolve => {
+      resolveAirdrop = resolve;
+    });
+
+    vi.spyOn(service, 'callRpc').mockImplementation(async method => {
+      if (method === 'requestAirdrop') return airdropPending as never;
+      if (method === 'getSignatureStatuses') {
+        return { value: [{ err: null, confirmationStatus: 'finalized' }] } as never;
+      }
+      if (method === 'getBalance') return { value: 1_000_000_000 } as never;
+      throw new Error('Unexpected method ' + method);
+    });
+
+    const firstCall = service.requestAirdrop();
+    expect(service.walletState().airdropping).toBe(true);
+
+    // Concurrent duplicate airdrop must be rejected while in progress
+    await expect(service.requestAirdrop()).rejects.toThrow('Airdrop já está em andamento.');
+
+    resolveAirdrop(sig);
+    expect(await firstCall).toBe(sig);
+    expect(service.walletState().airdropping).toBe(false);
+    expect(service.walletState().balanceLamports).toBe(1_000_000_000);
+
+    // Error path must also reset airdropping to false
+    vi.spyOn(service, 'callRpc').mockRejectedValueOnce(new Error('faucet rate limit'));
+    await expect(service.requestAirdrop()).rejects.toThrow('faucet rate limit');
+    expect(service.walletState().airdropping).toBe(false);
+  });
 });

@@ -1672,7 +1672,7 @@ function FaturamentoPageContent() {
                             </label>
                             <button
                               type="button"
-                              className="billing-alert-remove-btn"
+                              className="arkhe-control-btn arkhe-control-btn--danger"
                               aria-label={`Remover limite de ${row.thresholdPercent}%`}
                               disabled={alertsDisabled}
                               onClick={() => handleRemoveAlertRow(row.clientId)}

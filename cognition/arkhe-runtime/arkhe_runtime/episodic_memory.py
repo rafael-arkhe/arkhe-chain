@@ -31,6 +31,8 @@ except ImportError:  # pragma: no cover - plataformas sem fcntl
 if TYPE_CHECKING:
     from arkhe_runtime.wormgraph_client import AnchoredEpisode
 
+from arkhe_runtime.http_egress import fetch_bounded_json
+
 ZERO_BYTES32_HEX = "0x" + ("00" * 32)
 RECEIPT_ANCHORED_EVENT_SIGNATURE = "ReceiptAnchored(bytes32,bytes32,bytes32,bytes32,uint64,bytes32)"
 
@@ -822,8 +824,7 @@ def _default_json_rpc(
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=timeout_secs) as resp:
-        body = json.loads(resp.read().decode("utf-8"))
+    body = fetch_bounded_json(req, timeout_secs=timeout_secs)
     if "error" in body and body["error"] is not None:
         raise RuntimeError(f"erro JSON-RPC em {method}: {body['error']}")
     return body.get("result")

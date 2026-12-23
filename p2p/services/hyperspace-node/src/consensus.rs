@@ -991,6 +991,25 @@ impl MysticetiConsensusEngine {
         key_provider: Arc<dyn ValidatorKeyProvider>,
         transport_key_provider: Arc<dyn TransportKeyProvider>,
     ) -> Result<Self, ConsensusStateError> {
+        Self::open_with_key_providers_and_validators(
+            node_id,
+            state_path,
+            key_provider,
+            transport_key_provider,
+            None,
+        )
+    }
+
+    /// Abre o motor de consenso apoiado por SQLite WAL durável em `state_path` com provedores
+    /// externos para a chave ML-DSA-65 de validador, chave Ed25519 de transporte P2P e comitê
+    /// Mysticeti explícito opcional de validadores L1 (`validators`).
+    pub fn open_with_key_providers_and_validators(
+        node_id: String,
+        state_path: impl AsRef<Path>,
+        key_provider: Arc<dyn ValidatorKeyProvider>,
+        transport_key_provider: Arc<dyn TransportKeyProvider>,
+        validators: Option<BTreeMap<String, MlDsa65PublicKey>>,
+    ) -> Result<Self, ConsensusStateError> {
         let store = Arc::new(SqliteConsensusStateStore::open(state_path)?);
         let signing_key = transport_key_provider
             .load_or_create_transport_key(&node_id)
@@ -999,7 +1018,7 @@ impl MysticetiConsensusEngine {
             node_id,
             signing_key,
             AfirReplayPolicy::default(),
-            None,
+            validators,
             store,
             key_provider,
         )
@@ -1078,6 +1097,11 @@ impl MysticetiConsensusEngine {
                         KeystoreError::CommitteeMismatch { node_id }.to_string(),
                     ));
                 }
+            }
+            if !snapshot.committee.is_empty() && snapshot.committee != explicit {
+                return Err(ConsensusStateError::Persistence(
+                    KeystoreError::CommitteeMismatch { node_id }.to_string(),
+                ));
             }
             state_store.save_committee(&explicit)?;
             explicit
@@ -5013,5 +5037,75 @@ mod tests {
             .validate_handshake(&over_budget, now)
             .expect_err("após os 2 tokens legítimos, próximo handshake deve atingir RateLimited");
         assert!(matches!(over_err, HandshakeError::RateLimited));
+    }
+
+    #[test]
+    fn test_open_with_key_providers_and_validators_loads_committee_and_enforces_match() {
+        let dir = std::env::temp_dir().join(format!(
+            "arkhe-hyperspace-committee-ctor-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_path = dir.join("state.db");
+
+        let local_kp = MlDsa65KeyPair::generate();
+        let remote_kp = MlDsa65KeyPair::generate();
+        let wrong_kp = MlDsa65KeyPair::generate();
+
+        let val_provider = Arc::new(FileValidatorKeyProvider::new(default_validator_key_path(
+            &state_path,
+        )));
+        val_provider
+            .save_keypair(&local_kp)
+            .expect("salvar chave ML-DSA-65 local");
+        let transport_provider: Arc<dyn TransportKeyProvider> = Arc::new(
+            FileTransportKeyProvider::new(default_transport_key_path(&state_path)),
+        );
+
+        let mut committee = BTreeMap::new();
+        committee.insert("val-local".to_string(), local_kp.public.clone());
+        committee.insert("val-remote".to_string(), remote_kp.public.clone());
+
+        let engine = MysticetiConsensusEngine::open_with_key_providers_and_validators(
+            "val-local".to_string(),
+            &state_path,
+            val_provider.clone(),
+            transport_provider.clone(),
+            Some(committee),
+        )
+        .expect("abrir motor com comitê explícito compatível");
+
+        // Bloco DAG assinado pelo validador remoto deve ser aceito pelo DAG do motor.
+        let remote_block = DagBlock::new_signed(1, "val-remote".into(), vec![], b"p", &remote_kp);
+        engine
+            .dag
+            .lock()
+            .unwrap()
+            .insert_block(remote_block)
+            .expect("bloco de validador remoto do comitê deve ser aceito");
+
+        // Comitê com chave divergente para val-local deve falhar fechado (CommitteeMismatch).
+        let mut mismatched = BTreeMap::new();
+        mismatched.insert("val-local".to_string(), wrong_kp.public.clone());
+        mismatched.insert("val-remote".to_string(), remote_kp.public.clone());
+        let err = MysticetiConsensusEngine::open_with_key_providers_and_validators(
+            "val-local".to_string(),
+            &state_path,
+            val_provider,
+            transport_provider,
+            Some(mismatched),
+        )
+        .err()
+        .expect("divergência entre chave local e comitê deve falhar fechado");
+        assert!(
+            err.to_string().contains("diverge do comitê"),
+            "erro esperado de divergência de comitê, obtido: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

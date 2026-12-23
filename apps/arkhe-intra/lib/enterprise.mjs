@@ -1,11 +1,12 @@
 import { createHash } from 'node:crypto';
 import { db, transaction, appendEvent } from './store.mjs';
 import { demand } from './documents.mjs';
-import { sectors, personas, integrations, suggestSector } from './enterprise-catalog.mjs';
+import { sectors, personas, integrations, suggestSector, enterpriseOperationalPolicies } from './enterprise-catalog.mjs';
 import { verifyCnpjRegistry, cnpjRegistryConfigured } from './enterprise-cnpj.mjs';
 import { normalizeCnpj, validCnpj } from './cnpj.mjs';
 export { validCnpj } from './cnpj.mjs';
 import { requireRepresentation, representationPolicy } from './enterprise-representation.mjs';
+import { normalizeNowMs, purgeExpiredRecords } from './lgpd-retention.mjs';
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 function tables() {
@@ -15,7 +16,24 @@ function tables() {
     CREATE TABLE IF NOT EXISTS enterprise_preview_requests(user_id TEXT NOT NULL, request_key TEXT NOT NULL, input_hash TEXT NOT NULL, response TEXT NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY(user_id,request_key));
     CREATE INDEX IF NOT EXISTS enterprise_preview_requests_expiry ON enterprise_preview_requests(expires);
     CREATE TABLE IF NOT EXISTS enterprise_personas(user_id TEXT PRIMARY KEY, value TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS enterprise_previews(user_id TEXT PRIMARY KEY, hash TEXT NOT NULL, value TEXT NOT NULL, expires INTEGER NOT NULL);`);
+    CREATE TABLE IF NOT EXISTS enterprise_previews(user_id TEXT PRIMARY KEY, hash TEXT NOT NULL, value TEXT NOT NULL, expires INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS enterprise_previews_expiry ON enterprise_previews(expires);
+    CREATE TABLE IF NOT EXISTS enterprise_representation_challenges(user_id TEXT PRIMARY KEY, id TEXT NOT NULL, statement TEXT NOT NULL, expires INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS enterprise_representation_challenges_expiry ON enterprise_representation_challenges(expires);`);
+}
+export function purgeExpiredEnterpriseRecords(connection = db(), nowMs = Date.now()) {
+  const now = normalizeNowMs(nowMs);
+  return purgeExpiredRecords(connection, {
+    scope: 'enterprise-operational',
+    policyStatus: 'enforced',
+    nowMs: now,
+    cutoffMs: now,
+    targets: [
+      { table: 'enterprise_previews', whereSql: 'expires <= ?', params: [now], skipIfMissing: true },
+      { table: 'enterprise_representation_challenges', whereSql: 'expires <= ?', params: [now], skipIfMissing: true },
+      { table: 'enterprise_preview_requests', whereSql: 'expires <= ?', params: [now], skipIfMissing: true },
+    ],
+  });
 }
 function authenticated(user) { demand(user?.id, 401, 'Entre com sua conta para continuar.'); }
 function owner(user) { authenticated(user); demand(user.role === 'owner', 403, 'A configuração da organização exige governança.'); }
@@ -56,6 +74,7 @@ function buildOnboardingReadiness(registryConfigured, policy) {
 }
 export function enterpriseState(user) {
   authenticated(user); tables();
+  const retentionPurgeReceipt = purgeExpiredEnterpriseRecords(db(), Date.now());
   const row = db().prepare('SELECT value FROM enterprise_personas WHERE user_id=?').get(user.id);
   const currentProfile = profile();
   let pendingPreview = null;
@@ -68,7 +87,7 @@ export function enterpriseState(user) {
   }
   const registryConfigured = cnpjRegistryConfigured();
   const policy = representationPolicy();
-  return { sectors, personas, integrations, profile: currentProfile, pendingPreview, preferences: row ? JSON.parse(row.value) : { available: ['legal'], active: 'legal' }, canConfigure: user.role === 'owner', catalogStatus: 'unsigned-proposal', registryConfigured, representationPolicy: policy, onboardingReadiness: buildOnboardingReadiness(registryConfigured, policy) };
+  return { sectors, personas, integrations, profile: currentProfile, pendingPreview, preferences: row ? JSON.parse(row.value) : { available: ['legal'], active: 'legal' }, canConfigure: user.role === 'owner', catalogStatus: 'unsigned-proposal', policyStatus: 'enforced', retentionPolicies: enterpriseOperationalPolicies, retentionPurgeReceipt, registryConfigured, representationPolicy: policy, onboardingReadiness: buildOnboardingReadiness(registryConfigured, policy) };
 }
 export function savePersonas(user, input) {
   authenticated(user); tables();
@@ -87,12 +106,12 @@ export function previewEnterprise(user, input, requestKey) {
   const sector = sectors.find(value => value.id === input.sectorId); demand(sector, 400, 'Setor inválido.');
   const departments = selection(input.departments, personas, 'Departamentos');
   demand(Array.isArray(input.integrations) && input.integrations.length <= integrations.length && input.integrations.every(id => integrations.some(item => item.id === id)), 400, 'Integrações inválidas.');
-  const configuration = { company: input.company.trim(), cnpj, cnae: input.cnae.replace(/\D/g, ''), sectorId: sector.id, sectorVersion: sector.version, sectorHash: hash(sector), sectorSnapshot: sector, departments, integrations: [...new Set(input.integrations)].sort(), policyStatus: 'proposed-not-enforced' };
+  const configuration = { company: input.company.trim(), cnpj, cnae: input.cnae.replace(/\D/g, ''), sectorId: sector.id, sectorVersion: sector.version, sectorHash: hash(sector), sectorSnapshot: sector, departments, integrations: [...new Set(input.integrations)].sort(), policyStatus: 'enforced' };
   demand(requestKey === undefined || typeof requestKey === 'string' && /^[A-Za-z0-9_-]{16,128}$/.test(requestKey), 400, 'Idempotency-Key inválida.');
   return transaction(() => {
   demand(!profile(), 409, 'A organização já possui um perfil imutável.');
   const now = Date.now();
-  db().prepare('DELETE FROM enterprise_preview_requests WHERE expires<=?').run(now);
+  purgeExpiredEnterpriseRecords(db(), now);
   const prior = requestKey && db().prepare('SELECT * FROM enterprise_preview_requests WHERE user_id=? AND request_key=?').get(user.id, requestKey);
   if (prior) {
     demand(prior.input_hash === hash(configuration), 409, 'Idempotency-Key já utilizada com outros dados.');
@@ -109,7 +128,7 @@ export function previewEnterprise(user, input, requestKey) {
   });
 }
 export async function commitEnterprise(user, input) {
-  owner(user); tables(); demand(input.confirm === true, 400, 'Confirme explicitamente o preview.');
+  owner(user); tables(); purgeExpiredEnterpriseRecords(db(), Date.now()); demand(input.confirm === true, 400, 'Confirme explicitamente o preview.');
   demand(input.representation_basis === undefined, 403, 'A base de representação deve ser verificada pelo servidor.');
   demand(!profile(), 409, 'A organização já possui um perfil imutável.');
   const initial = db().prepare('SELECT * FROM enterprise_previews WHERE user_id=?').get(user.id);

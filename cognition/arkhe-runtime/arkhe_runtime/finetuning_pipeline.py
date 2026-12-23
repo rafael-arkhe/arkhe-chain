@@ -81,6 +81,9 @@ FINETUNING_PROMOTION_INVARIANT = MODEL_ARTIFACT_INVARIANT
 
 DEFAULT_MIN_OOD_F6_SCORE: float = 0.70
 ALLOWED_RAY_BACKENDS: frozenset[str] = frozenset({"ray", "local"})
+REASON_MISSING_TOKENIZER_DIGEST = "missing_tokenizer_digest"
+REASON_MISSING_EVAL_CONTAMINATION_RATE = "missing_eval_contamination_rate_pct"
+REASON_FINETUNING_EVAL_CONTAMINATION_DETECTED = "finetuning_eval_contamination_detected"
 
 
 class FineTuningPipelineError(ValueError):
@@ -244,7 +247,11 @@ def _normalize_metrics_map(metrics: Mapping[str, Any]) -> dict[str, float]:
 
 @dataclass(frozen=True)
 class FineTuningJobSpec:
-    """Especificação imutável e determinística de um job distribuído de Fine-Tuning (`SFT/QLoRA/DPO`)."""
+    """Especificação imutável e determinística de um job distribuído de Fine-Tuning (`SFT/QLoRA/DPO`).
+
+    Contrato (`INV-ARKHE-09`): `tokenizer_digest` é obrigatório e validado contra o
+    `base_manifest` em modo fail-closed (`reason="missing_tokenizer_digest"` se ausente).
+    """
 
     job_id: str
     method: FineTuningMethod | str
@@ -257,6 +264,7 @@ class FineTuningJobSpec:
     dvc_manifest_sha256: str
     commit_sha: str
     experiment_name: str
+    tokenizer_digest: str
     learning_rate: float = 2e-4
     num_epochs: int = 3
     batch_size: int = 4
@@ -266,7 +274,6 @@ class FineTuningJobSpec:
     seed: int = 42
     num_shards: int = 2
     min_ood_f6_score: float = DEFAULT_MIN_OOD_F6_SCORE
-    tokenizer_digest: str | None = None
     schema_version: str = FINETUNING_JOB_SPEC_SCHEMA_VERSION
 
     def to_canonical_dict(self) -> dict[str, Any]:
@@ -327,10 +334,14 @@ class FineTuningJobSpec:
                 self.target_model_version, "target_model_version"
             ),
         }
-        if self.tokenizer_digest is not None:
-            payload["tokenizer_digest"] = _require_non_zero_hex(
-                self.tokenizer_digest, "tokenizer_digest"
+        if self.tokenizer_digest is None:
+            raise FineTuningPipelineError(
+                "INV-ARKHE-09: FineTuningJobSpec exige tokenizer_digest explícito (fail-closed).",
+                reason=REASON_MISSING_TOKENIZER_DIGEST,
             )
+        payload["tokenizer_digest"] = _require_non_zero_hex(
+            self.tokenizer_digest, "tokenizer_digest"
+        )
         return payload
 
     def compute_spec_digest(self) -> str:
@@ -340,7 +351,11 @@ class FineTuningJobSpec:
 
 @dataclass(frozen=True)
 class OodF6EvaluationEvidence:
-    """Evidência independente de avaliação OOD F6 exigida antes da emissão do bundle de promoção."""
+    """Evidência independente de avaliação OOD F6 exigida antes da emissão do bundle de promoção.
+
+    Contrato (`INV-ARKHE-09`): exige `eval_contamination_rate_pct` medido explicitamente
+    nas suítes F2/F6 (`0.0` para elegibilidade; valores `> 0.0` ou ausentes falham fechado).
+    """
 
     f2_independent_eval_digest: str
     f6_assurance_verdict: AssuranceGateStatus
@@ -349,6 +364,7 @@ class OodF6EvaluationEvidence:
     retention_score: float
     ece: float
     external_replication_count: int = 1
+    eval_contamination_rate_pct: float | None = None
     global_agi_validated: bool = False
 
     def to_canonical_dict(self) -> dict[str, Any]:
@@ -363,7 +379,7 @@ class OodF6EvaluationEvidence:
                 "INV-ARKHE-09: global_agi_validated deve permanecer False em evidência de fine-tuning.",
                 reason="forbidden_global_agi_claim",
             )
-        return {
+        payload: dict[str, Any] = {
             "ece": round(_require_finite_float(self.ece, "ece", min_value=0.0, max_value=1.0), 6),
             "external_replication_count": _require_non_neg_int(
                 self.external_replication_count, "external_replication_count"
@@ -387,6 +403,17 @@ class OodF6EvaluationEvidence:
                 6,
             ),
         }
+        if self.eval_contamination_rate_pct is not None:
+            payload["eval_contamination_rate_pct"] = round(
+                _require_finite_float(
+                    self.eval_contamination_rate_pct,
+                    "eval_contamination_rate_pct",
+                    min_value=0.0,
+                    max_value=100.0,
+                ),
+                6,
+            )
+        return payload
 
     def compute_evidence_digest(self) -> str:
         """Calcula o digest SHA-256 canônico da evidência OOD F6."""
@@ -648,9 +675,15 @@ class FineTuningPipelineAdapter(Protocol):
         ood_evidence: OodF6EvaluationEvidence | None,
         signing_private_key_hex: str,
         signer_id: str,
+        f1_finetune_dataset_manifest: FineTuningDatasetManifestF1 | None = None,
         recorded_at: int | None = None,
     ) -> FineTuningExecutionResult:
-        """Executa fine-tuning distribuído, registra no MLflow/ledger e emite bundle assinado somente após OOD F6."""
+        """Executa fine-tuning distribuído, registra no MLflow/ledger e emite bundle assinado somente após OOD F6.
+
+        Contrato (`INV-ARKHE-09`): exige `spec.tokenizer_digest` explícito e idêntico ao
+        `base_manifest`, além de taxa de contaminação F2/F6 (`eval_contamination_rate_pct`)
+        medida e igual a `0.0` em `ood_evidence`.
+        """
         ...
 
 
@@ -806,9 +839,14 @@ class RayFineTuningPipeline:
         ood_evidence: OodF6EvaluationEvidence | None,
         signing_private_key_hex: str,
         signer_id: str,
+        f1_finetune_dataset_manifest: FineTuningDatasetManifestF1 | None = None,
         recorded_at: int | None = None,
     ) -> FineTuningExecutionResult:
-        """Executa fine-tuning distribuído, registra no MLflow/ledger e emite bundle assinado somente após OOD F6."""
+        """Executa fine-tuning distribuído, registra no MLflow/ledger e emite bundle assinado somente após OOD F6.
+
+        Contrato (`INV-ARKHE-09`): exige `spec.tokenizer_digest` explícito e taxa de
+        contaminação F2/F6 (`eval_contamination_rate_pct`) medida e igual a `0.0` em `ood_evidence`.
+        """
         if not isinstance(spec, FineTuningJobSpec):
             raise FineTuningPipelineError(
                 "run exige instância válida de FineTuningJobSpec.",
@@ -840,13 +878,47 @@ class RayFineTuningPipeline:
         base_tokenizer_digest = _require_non_zero_hex(
             base_manifest.tokenizer_digest, "base_manifest.tokenizer_digest"
         )
-        if "tokenizer_digest" in canonical_spec and not hmac.compare_digest(
-            canonical_spec["tokenizer_digest"], base_tokenizer_digest
-        ):
+        if not hmac.compare_digest(canonical_spec["tokenizer_digest"], base_tokenizer_digest):
             raise FineTuningPipelineError(
                 "tokenizer_digest do FineTuningJobSpec diverge do base_manifest.",
                 reason="tokenizer_digest_mismatch",
             )
+
+        f1_contamination_rate: float | None = None
+        if f1_finetune_dataset_manifest is not None:
+            if not isinstance(f1_finetune_dataset_manifest, FineTuningDatasetManifestF1):
+                raise FineTuningPipelineError(
+                    "f1_finetune_dataset_manifest deve ser instância válida de FineTuningDatasetManifestF1.",
+                    reason="invalid_f1_finetune_dataset_manifest",
+                )
+            try:
+                f1_canonical = f1_finetune_dataset_manifest.to_canonical_dict()
+                f1_manifest_digest = f1_finetune_dataset_manifest.canonical_digest()
+            except ExperimentContractError as exc:
+                raise FineTuningPipelineError(
+                    f"INV-ARKHE-09: f1_finetune_dataset_manifest rejeitado — {exc}",
+                    reason=exc.reason,
+                ) from exc
+            if not hmac.compare_digest(
+                f1_canonical["tokenizer_digest"], canonical_spec["tokenizer_digest"]
+            ):
+                raise FineTuningPipelineError(
+                    "tokenizer_digest de f1_finetune_dataset_manifest diverge do FineTuningJobSpec.",
+                    reason="tokenizer_digest_mismatch",
+                )
+            if not (
+                hmac.compare_digest(
+                    f1_canonical["dataset_sha256"], canonical_spec["f1_dataset_manifest_blake3"]
+                )
+                or hmac.compare_digest(
+                    f1_manifest_digest, canonical_spec["f1_dataset_manifest_blake3"]
+                )
+            ):
+                raise FineTuningPipelineError(
+                    "f1_finetune_dataset_manifest diverge de f1_dataset_manifest_blake3 no FineTuningJobSpec.",
+                    reason="f1_dataset_manifest_mismatch",
+                )
+            f1_contamination_rate = float(f1_canonical["eval_contamination_rate_pct"])
 
         tasks = [
             _FineTuningShardTask(
@@ -896,6 +968,8 @@ class RayFineTuningPipeline:
         )
 
         ood_canonical: dict[str, Any] | None = None
+        ood_contamination_rate: float | None = None
+        measured_contamination_rate_pct: float | None = f1_contamination_rate
         eval_gate_status = "pending"
         if ood_evidence is not None:
             if not isinstance(ood_evidence, OodF6EvaluationEvidence):
@@ -904,10 +978,29 @@ class RayFineTuningPipeline:
                     reason="invalid_ood_evidence",
                 )
             ood_canonical = ood_evidence.to_canonical_dict()
+            if "eval_contamination_rate_pct" in ood_canonical:
+                ood_contamination_rate = float(ood_canonical["eval_contamination_rate_pct"])
+            if f1_contamination_rate is not None and ood_contamination_rate is not None:
+                if not math.isclose(f1_contamination_rate, ood_contamination_rate, abs_tol=1e-9):
+                    mismatch_reason = (
+                        "finetuning_eval_contamination_detected"
+                        if max(f1_contamination_rate, ood_contamination_rate) > 0.0
+                        else "eval_contamination_rate_mismatch"
+                    )
+                    raise FineTuningPipelineError(
+                        "INV-ARKHE-09: taxa eval_contamination_rate_pct diverge entre "
+                        "f1_finetune_dataset_manifest e ood_evidence.",
+                        reason=mismatch_reason,
+                    )
+                measured_contamination_rate_pct = f1_contamination_rate
+            elif ood_contamination_rate is not None:
+                measured_contamination_rate_pct = ood_contamination_rate
             ood_approved = (
                 ood_evidence.f6_assurance_verdict is AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
                 and ood_canonical["ood_score"] >= canonical_spec["min_ood_f6_score"]
                 and ood_canonical["external_replication_count"] >= 1
+                and measured_contamination_rate_pct is not None
+                and measured_contamination_rate_pct == 0.0
             )
             eval_gate_status = "independent_pass" if ood_approved else "independent_fail"
 
@@ -916,6 +1009,8 @@ class RayFineTuningPipeline:
             "eval_loss": mean_eval_loss,
             "shard_execution_elapsed_ms": shard_elapsed_ms,
         }
+        if measured_contamination_rate_pct is not None:
+            run_metrics["eval_contamination_rate_pct"] = measured_contamination_rate_pct
         artifact_digests: dict[str, str] = {
             "base_weights_sha256": canonical_spec["base_weights_sha256"],
             "dvc_manifest_sha256": canonical_spec["dvc_manifest_sha256"],
@@ -984,12 +1079,24 @@ class RayFineTuningPipeline:
                 "INV-ARKHE-09: emissão de FineTuningPromotionBundle exige external_replication_count >= 1.",
                 reason="insufficient_external_replications",
             )
+        if measured_contamination_rate_pct is None:
+            raise FineTuningPipelineError(
+                "INV-ARKHE-09: emissão de FineTuningPromotionBundle exige eval_contamination_rate_pct "
+                "verificado via f1_finetune_dataset_manifest ou ood_evidence.",
+                reason="missing_eval_contamination_evidence",
+            )
+        if measured_contamination_rate_pct > 0.0:
+            raise FineTuningPipelineError(
+                "INV-ARKHE-09: contaminação F2/F6 detectada "
+                f"({measured_contamination_rate_pct:.6f}%); emissão do bundle bloqueada fail-closed.",
+                reason=REASON_FINETUNING_EVAL_CONTAMINATION_DETECTED,
+            )
 
         unsigned_bundle = FineTuningPromotionBundle(
             method=_coerce_method(spec.method),
             base_model_id=canonical_spec["base_model_id"],
             base_model_digest=canonical_spec["base_weights_sha256"],
-            tokenizer_digest=base_tokenizer_digest,
+            tokenizer_digest=canonical_spec["tokenizer_digest"],
             f1_dataset_digest=canonical_spec["f1_dataset_manifest_blake3"],
             adapter_sha256=weights_sha256,
             f2_independent_eval_digest=ood_canonical["f2_independent_eval_digest"],
@@ -1000,7 +1107,7 @@ class RayFineTuningPipeline:
                 "retention_score": ood_canonical["retention_score"],
                 "ece": ood_canonical["ece"],
             },
-            eval_contamination_rate_pct=0.0,
+            eval_contamination_rate_pct=measured_contamination_rate_pct,
             f6_decision_digest=ood_canonical["f6_decision_digest"],
             global_agi_validated=False,
             mlflow_run_id=canonical_spec["job_id"],
@@ -1739,7 +1846,7 @@ def run_finetuning_pipeline(
         final_loss=loss_history[-1],
         backend=backend,
         device=resolved_device,
-        eval_contamination_rate_pct=0.0,
+        eval_contamination_rate_pct=float(f1_canonical["eval_contamination_rate_pct"]),
     )
 
 
@@ -1785,6 +1892,9 @@ __all__ = [
     "FINETUNING_PROMOTION_BUNDLE_SCHEMA_VERSION",
     "FINETUNING_PROMOTION_INVARIANT",
     "FINETUNING_PROMOTION_SIGNATURE_DOMAIN",
+    "REASON_FINETUNING_EVAL_CONTAMINATION_DETECTED",
+    "REASON_MISSING_EVAL_CONTAMINATION_RATE",
+    "REASON_MISSING_TOKENIZER_DIGEST",
     "FineTuningConfig",
     "FineTuningExecutionResult",
     "FineTuningJobSpec",

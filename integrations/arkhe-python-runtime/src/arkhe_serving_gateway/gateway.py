@@ -1494,12 +1494,8 @@ class UpstreamInferenceProxy:
 
 
 def _compute_job_payload_sha256(job_request: AsyncInferenceJobRequest) -> str:
-    """Calcula SHA-256 canônico do payload do job (excluindo `idempotency_key`)."""
-    canonical_payload = {
-        "queue_name": job_request.queue_name,
-        "priority": job_request.priority,
-        "request": job_request.request.model_dump(mode="json"),
-    }
+    """Calcula SHA-256 canônico determinístico do payload do job (excluindo `idempotency_key`)."""
+    canonical_payload = job_request.model_dump(mode="json", exclude={"idempotency_key"})
     encoded = json.dumps(
         canonical_payload,
         sort_keys=True,
@@ -1627,7 +1623,12 @@ class RedisJobQueue:
         try:
             if idem_redis_key is not None:
                 idem_entry = json.dumps(
-                    {"job_id": job_id, "payload_sha256": payload_sha256},
+                    {
+                        "tenant_id": tenant_id,
+                        "idempotency_key": raw_key,
+                        "job_id": job_id,
+                        "payload_sha256": payload_sha256,
+                    },
                     separators=(",", ":"),
                     ensure_ascii=False,
                 )
@@ -1645,9 +1646,17 @@ class RedisJobQueue:
                             "Falha transitória ao resolver chave de idempotência no Redis.",
                         )
                     existing_meta = json.loads(existing_raw)
+                    if not isinstance(existing_meta, dict):
+                        raise QueueUnavailableError(
+                            "redis_idempotency_corrupted",
+                            "Registro de idempotência corrompido no Redis.",
+                        )
+                    existing_tenant = existing_meta.get("tenant_id")
                     existing_sha256 = str(existing_meta.get("payload_sha256", ""))
                     existing_job_id = str(existing_meta.get("job_id", ""))
-                    if not hmac.compare_digest(existing_sha256, payload_sha256):
+                    if (
+                        existing_tenant is not None and existing_tenant != tenant_id
+                    ) or not hmac.compare_digest(existing_sha256, payload_sha256):
                         raise IdempotencyConflictError()
                     existing_record = await self.get(existing_job_id)
                     if existing_record is not None:
@@ -1660,6 +1669,7 @@ class RedisJobQueue:
                 self._serialize_redis_record(record),
                 ex=self._ttl_seconds,
             )
+
             await client.rpush(
                 job_request.queue_name,
                 json.dumps(queue_envelope, ensure_ascii=False),
@@ -4721,7 +4731,7 @@ def create_serving_gateway_app(
         body_key = (job_request.idempotency_key or "").strip() or None
         if header_key is not None and body_key is not None and header_key != body_key:
             raise IdempotencyConflictError(
-                "Cabeçalho Idempotency-Key diverge de idempotency_key no corpo da requisição."
+                detail="Cabeçalho Idempotency-Key diverge de idempotency_key no corpo da requisição."
             )
         resolved_key = header_key or body_key
 

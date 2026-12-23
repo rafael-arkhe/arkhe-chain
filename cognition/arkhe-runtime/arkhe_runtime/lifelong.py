@@ -52,6 +52,7 @@ from arkhe_runtime.gate import (
     SelfImprovementProposal,
     compute_weights_hash,
 )
+from arkhe_runtime.http_egress import fetch_bounded_json
 from arkhe_runtime.perception import l2_normalize
 from arkhe_runtime.stylus_gate import (
     PreregisteredAblationGate,
@@ -572,8 +573,7 @@ class MetacognitiveGateSubmissionAdapter:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib_request.urlopen(req, timeout=15) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        return fetch_bounded_json(req, timeout_secs=15.0)
 
     def submit_transition(
         self,

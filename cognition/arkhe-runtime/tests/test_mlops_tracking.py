@@ -1363,6 +1363,22 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
         mlflow_module=stub_mlflow,
     )
 
+    # FineTuningJobSpec sem tokenizer_digest obrigatório -> rejeitado fail-closed
+    with pytest.raises(TypeError):
+        FineTuningJobSpec(  # type: ignore[call-arg]
+            job_id="ft-dpo-mlflow-missing-tok",
+            method=FineTuningMethod.DPO,
+            base_model_id=base_manifest.model_id,
+            target_model_id="arkhe-10m-bitllm-dpo",
+            target_model_version="v0.2.0-dpo",
+            base_weights_sha256=base_manifest.weights_sha256,
+            f1_dataset_manifest_blake3=f1_dataset_sha256,
+            f1_experiment_hash=_hex64("c"),
+            dvc_manifest_sha256=expected_dvc_manifest,
+            commit_sha=COMMIT_SHA,
+            experiment_name="arkhe-ray-dpo-tracking",
+        )
+
     spec = FineTuningJobSpec(
         job_id="ft-dpo-mlflow-001",
         method=FineTuningMethod.DPO,
@@ -1375,6 +1391,7 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
         dvc_manifest_sha256=expected_dvc_manifest,
         commit_sha=COMMIT_SHA,
         experiment_name="arkhe-ray-dpo-tracking",
+        tokenizer_digest=base_manifest.tokenizer_digest,
         learning_rate=1e-4,
         num_epochs=2,
         batch_size=4,
@@ -1403,6 +1420,7 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
                     retention_score=0.95,
                     ece=0.05,
                     external_replication_count=1,
+                    eval_contamination_rate_pct=0.0,
                 ),
                 signing_private_key_hex=priv_hex,
                 signer_id="arkhe-ft-signer",
@@ -1411,7 +1429,51 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
         assert exc_no_ood.value.reason == "ood_f6_score_below_threshold"
         assert stub_mlflow.logged_tags[-1]["arkhe.eval_gate_status"] == "independent_fail"
 
-        # Com OOD F6 aprovado -> executa no stub Ray, registra MLflow/ledger e promove no ModelRegistry
+        # Sem taxa medida de contaminação -> bloqueado fail-closed
+        with pytest.raises(FineTuningPipelineError) as exc_missing_contam:
+            pipeline.run(
+                spec,
+                base_manifest=base_manifest,
+                ood_evidence=OodF6EvaluationEvidence(
+                    f2_independent_eval_digest=_hex64("f"),
+                    f6_assurance_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+                    f6_decision_digest=_hex64("a"),
+                    ood_score=0.88,
+                    retention_score=0.98,
+                    ece=0.02,
+                    external_replication_count=1,
+                ),
+                signing_private_key_hex=priv_hex,
+                signer_id="arkhe-ft-signer",
+                recorded_at=RECORDED_AT + 7,
+            )
+        assert exc_missing_contam.value.reason == "missing_eval_contamination_evidence"
+        assert stub_mlflow.logged_tags[-1]["arkhe.eval_gate_status"] == "independent_fail"
+
+        # Com taxa medida de contaminação > 0.0 -> bloqueado fail-closed
+        with pytest.raises(FineTuningPipelineError) as exc_contaminated:
+            pipeline.run(
+                spec,
+                base_manifest=base_manifest,
+                ood_evidence=OodF6EvaluationEvidence(
+                    f2_independent_eval_digest=_hex64("f"),
+                    f6_assurance_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+                    f6_decision_digest=_hex64("a"),
+                    ood_score=0.88,
+                    retention_score=0.98,
+                    ece=0.02,
+                    external_replication_count=1,
+                    eval_contamination_rate_pct=0.5,
+                ),
+                signing_private_key_hex=priv_hex,
+                signer_id="arkhe-ft-signer",
+                recorded_at=RECORDED_AT + 8,
+            )
+        assert exc_contaminated.value.reason == "finetuning_eval_contamination_detected"
+        assert stub_mlflow.logged_tags[-1]["arkhe.eval_gate_status"] == "independent_fail"
+        assert stub_mlflow.logged_metrics[-1]["eval_contamination_rate_pct"] == 0.5
+
+        # Com OOD F6 aprovado e contaminação verificada == 0.0 -> executa no stub Ray, registra MLflow/ledger e promove
         result = pipeline.run(
             spec,
             base_manifest=base_manifest,
@@ -1423,6 +1485,7 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
                 retention_score=0.98,
                 ece=0.02,
                 external_replication_count=1,
+                eval_contamination_rate_pct=0.0,
             ),
             signing_private_key_hex=priv_hex,
             signer_id="arkhe-ft-signer",
@@ -1431,6 +1494,7 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
 
     assert stub_ray.remote_calls >= 2
     assert result.ray_backend == "ray"
+    assert result.promotion_bundle.eval_contamination_rate_pct == 0.0
     assert stub_mlflow.experiment_name == "arkhe-ray-dpo-tracking"
     assert stub_mlflow.logged_params[-1]["dataset_manifest_blake3"] == f1_dataset_sha256
     assert (
@@ -1438,6 +1502,7 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
         == expected_dvc_manifest
     )
     assert stub_mlflow.logged_metrics[-1]["ood_score"] == 0.88
+    assert stub_mlflow.logged_metrics[-1]["eval_contamination_rate_pct"] == 0.0
     assert "latency_p99_ms" not in stub_mlflow.logged_metrics[-1]
     assert "embedding_drift_psi" not in stub_mlflow.logged_metrics[-1]
     assert stub_mlflow.logged_metrics[-1]["shard_execution_elapsed_ms"] >= 0.0

@@ -18,6 +18,9 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent
 MAKEFILE_PATH = REPO_ROOT / "Makefile"
+WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "openapi-contracts.yml"
+CI_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+PRECOMMIT_CONFIG_PATH = REPO_ROOT / ".pre-commit-config.yaml"
 ASK_SPEC_REL = "apps/arkhe-ask/openapi.json"
 CUSTODY_SPEC_REL = "apps/arkhe-custody/openapi.json"
 SERVING_SPEC_REL = "integrations/arkhe-python-runtime/openapi.json"
@@ -132,11 +135,123 @@ def test_openapi_breaking_gate_blocks_removed_route_and_required_request_field()
         )
 
 
+def _extract_yaml_job_block(workflow_text: str, job_id: str) -> str | None:
+    """Extrai o bloco YAML de um job sob `jobs:` em um workflow GitHub Actions."""
+    lines = workflow_text.splitlines()
+    start_idx: int | None = None
+    for idx, line in enumerate(lines):
+        if line == f"  {job_id}:":
+            start_idx = idx
+            break
+    if start_idx is None:
+        return None
+    end_idx = len(lines)
+    for idx in range(start_idx + 1, len(lines)):
+        line = lines[idx]
+        if re.match(r"^  [A-Za-z0-9_-]+:\s*$", line) or (line and not line.startswith(" ")):
+            end_idx = idx
+            break
+    return "\n".join(lines[start_idx:end_idx])
+
+
+def _extract_precommit_hook_block(precommit_text: str, hook_id: str) -> str | None:
+    """Extrai o bloco YAML de um hook específico em `.pre-commit-config.yaml`."""
+    lines = precommit_text.splitlines()
+    start_idx: int | None = None
+    hook_indent = 0
+    for idx, line in enumerate(lines):
+        stripped = line.lstrip(" ")
+        if stripped == f"- id: {hook_id}":
+            start_idx = idx
+            hook_indent = len(line) - len(stripped)
+            break
+    if start_idx is None:
+        return None
+    end_idx = len(lines)
+    for idx in range(start_idx + 1, len(lines)):
+        line = lines[idx]
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if indent <= hook_indent:
+            end_idx = idx
+            break
+    return "\n".join(lines[start_idx:end_idx])
+
+
+def test_openapi_breaking_gate_wired_in_ci_and_precommit() -> None:
+    """Garante acoplamento fail-closed de `check_openapi_breaking.py --check-breaking` no CI e pre-commit."""
+    # 1. Job `openapi-contracts` em `.github/workflows/ci.yml`.
+    ci_text = CI_WORKFLOW_PATH.read_text(encoding="utf-8")
+    job_block = _extract_yaml_job_block(ci_text, "openapi-contracts")
+    assert job_block is not None, (
+        "Job `openapi-contracts` não encontrado em `.github/workflows/ci.yml`."
+    )
+    assert re.search(r"^\s+contents:\s*read\b", job_block, re.MULTILINE), (
+        "Job `openapi-contracts` deve declarar `permissions: contents: read`."
+    )
+    assert not re.search(r"^\s+continue-on-error:\s*true\b", job_block, re.MULTILINE), (
+        "Job `openapi-contracts` não pode usar `continue-on-error: true`."
+    )
+    assert re.search(r"actions/checkout@[0-9a-f]{40}\b", job_block), (
+        "Job `openapi-contracts` deve fixar `actions/checkout` por commit SHA de 40 caracteres."
+    )
+    assert "scripts/check_openapi_breaking.py" in job_block, (
+        "Job `openapi-contracts` deve invocar `scripts/check_openapi_breaking.py`."
+    )
+    assert "--check-breaking" in job_block, (
+        "Job `openapi-contracts` deve passar `--check-breaking` ao gate OpenAPI."
+    )
+    assert "scripts/tests/test_check_openapi_breaking.py" in job_block, (
+        "Job `openapi-contracts` deve executar `scripts/tests/test_check_openapi_breaking.py`."
+    )
+
+    aggregator_block = _extract_yaml_job_block(ci_text, "ci-evidence-gate")
+    assert aggregator_block is not None and "- openapi-contracts" in aggregator_block, (
+        "Job `openapi-contracts` deve estar conectado ao agregador fail-closed `ci-evidence-gate`."
+    )
+
+    # 2. Hook local `openapi-breaking-check` em `.pre-commit-config.yaml`.
+    precommit_text = PRECOMMIT_CONFIG_PATH.read_text(encoding="utf-8")
+    hook_block = _extract_precommit_hook_block(precommit_text, "openapi-breaking-check")
+    assert hook_block is not None, (
+        "Hook local `openapi-breaking-check` não encontrado em `.pre-commit-config.yaml`."
+    )
+    assert not re.search(r"^\s+continue-on-error:\s*true\b", hook_block, re.MULTILINE), (
+        "Hook `openapi-breaking-check` não pode usar `continue-on-error: true`."
+    )
+    assert re.search(
+        r"^\s+entry:\s*.*scripts/check_openapi_breaking\.py\s+.*--check-breaking\b",
+        hook_block,
+        re.MULTILINE,
+    ), (
+        "Hook `openapi-breaking-check` deve executar `scripts/check_openapi_breaking.py` "
+        "com `--check-breaking`."
+    )
+    files_match = re.search(r"^\s+files:\s*['\"]?([^'\"\n]+)['\"]?", hook_block, re.MULTILINE)
+    assert files_match is not None, (
+        "Hook `openapi-breaking-check` deve declarar filtro `files: openapi\\.json$`."
+    )
+    files_pattern = files_match.group(1).strip()
+    assert r"openapi\.json$" in files_pattern, (
+        f"Filtro `files` de `openapi-breaking-check` deve conter `openapi\\.json$`, obtido: {files_pattern!r}"
+    )
+    assert re.search(files_pattern, ASK_SPEC_REL) and re.search(files_pattern, CUSTODY_SPEC_REL), (
+        f"Filtro `files` ({files_pattern!r}) deve casar com `{ASK_SPEC_REL}` e `{CUSTODY_SPEC_REL}`."
+    )
+    assert re.search(r"^\s+pass_filenames:\s*false\b", hook_block, re.MULTILINE), (
+        "Hook `openapi-breaking-check` deve definir `pass_filenames: false`."
+    )
+
+
 class CheckOpenApiBreakingTest(unittest.TestCase):
     """Testes unitários e de integração do verificador de compatibilidade OpenAPI 3.1."""
 
     def test_openapi_breaking_gate_blocks_removed_route_and_required_request_field(self) -> None:
         test_openapi_breaking_gate_blocks_removed_route_and_required_request_field()
+
+    def test_openapi_breaking_gate_wired_in_ci_and_precommit(self) -> None:
+        test_openapi_breaking_gate_wired_in_ci_and_precommit()
 
     def test_blocks_removed_method_and_required_request_param(self) -> None:
         base_doc = _load_real_spec(CUSTODY_SPEC_REL)
@@ -335,6 +450,126 @@ class CheckOpenApiBreakingTest(unittest.TestCase):
 def test_default_specs_include_serving_gateway() -> None:
     """Função de nível de módulo para compatibilidade com pytest/unittest."""
     CheckOpenApiBreakingTest("test_default_specs_include_serving_gateway").run()
+
+
+class TestCheckOpenApiBreaking(unittest.TestCase):
+    """Testes de contrato para o workflow dedicado `.github/workflows/openapi-contracts.yml` e CLI `--base-ref`."""
+
+    def test_openapi_contracts_workflow_present(self) -> None:
+        """Falha se `.github/workflows/openapi-contracts.yml` ausente ou fora do contrato fail-closed."""
+        self.assertTrue(
+            WORKFLOW_PATH.is_file(),
+            msg=f"Workflow dedicado não encontrado: {WORKFLOW_PATH}",
+        )
+        content = WORKFLOW_PATH.read_text(encoding="utf-8")
+
+        # 1. Gatilhos por `paths` cobrindo contratos OpenAPI e o próprio verificador.
+        self.assertRegex(
+            content,
+            r"(?ms)^on:\s*.*?\bpull_request:\s*.*?\bpaths:\s*.*?['\"]?\*\*/openapi\.json['\"]?",
+            msg="Workflow deve acionar em pull_request com path '**/openapi.json'.",
+        )
+        self.assertIn(
+            "scripts/check_openapi_breaking.py",
+            content,
+            msg="Workflow deve incluir 'scripts/check_openapi_breaking.py' nos paths e/ou execução.",
+        )
+
+        # 2. Privilégio mínimo: `permissions:` com `contents: read` e nenhuma permissão `: write`.
+        self.assertRegex(
+            content,
+            r"(?ms)^permissions:\s*\n\s+contents:\s*read\b",
+            msg="Workflow deve declarar `permissions: contents: read`.",
+        )
+        self.assertNotRegex(
+            content,
+            r"(?m)^\s+[a-z0-9-]+:\s*write\b",
+            msg="Workflow de contratos OpenAPI não pode solicitar permissões `write`.",
+        )
+
+        # 3. `concurrency.group` único e `cancel-in-progress`.
+        self.assertRegex(
+            content,
+            r"(?ms)^concurrency:\s*\n\s+group:\s*\S+",
+            msg="Workflow deve declarar `concurrency.group` único.",
+        )
+
+        # 4. Actions externas pinadas por SHA-40.
+        uses_refs = re.findall(r"(?m)^\s*-?\s*uses:\s*([^\s#]+)", content)
+        self.assertTrue(uses_refs, msg="Workflow deve declarar steps `uses:` pinados por SHA.")
+        for ref in uses_refs:
+            self.assertRegex(
+                ref,
+                r"@[0-9a-f]{40}$",
+                msg=f"Action `{ref}` deve estar pinada por SHA de 40 caracteres.",
+            )
+
+        # 5. Invocação obrigatória de `--check-breaking` com `--base-ref` e `github.base_ref || 'main'`.
+        self.assertIn(
+            "scripts/check_openapi_breaking.py",
+            content,
+            msg="Workflow deve invocar `scripts/check_openapi_breaking.py`.",
+        )
+        self.assertIn(
+            "--check-breaking",
+            content,
+            msg="Workflow deve passar `--check-breaking` para `scripts/check_openapi_breaking.py`.",
+        )
+        self.assertIn(
+            "--base-ref",
+            content,
+            msg="Workflow deve passar `--base-ref` para `scripts/check_openapi_breaking.py`.",
+        )
+        self.assertIn(
+            "origin/${{ github.base_ref || 'main' }}",
+            content,
+            msg="Workflow deve resolver a referência base como `origin/${{ github.base_ref || 'main' }}`.",
+        )
+
+        # 6. Fail-closed: ausência de `continue-on-error: true`.
+        self.assertNotRegex(
+            content,
+            r"(?mi)\bcontinue-on-error\s*:\s*true\b",
+            msg="Workflow não pode mascarar falhas com `continue-on-error: true`.",
+        )
+
+    def test_cli_supports_default_base_ref_and_explicit_base_ref_flag(self) -> None:
+        """Verifica suporte a `--check-breaking` (padrão `origin/main`) e `--check-breaking --base-ref <ref>`."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo_dir, base_sha = _init_openapi_git_fixture(Path(tmpdir))
+            _git(repo_dir, "update-ref", "refs/remotes/origin/main", base_sha)
+
+            # 1. `--check-breaking` sem valor posicional usa `origin/main` por padrão.
+            rc_default, stdout_default, stderr_default = _run_main(
+                ["--check-breaking", "--repo-root", str(repo_dir)]
+            )
+            self.assertEqual(rc_default, 0, msg=stderr_default)
+            payload_default = json.loads(stdout_default)
+            self.assertEqual(payload_default["status"], "ok")
+            self.assertEqual(payload_default["base_ref"], "origin/main")
+
+            # 2. `--check-breaking --base-ref <ref>` aceita referência explícita.
+            rc_flag, stdout_flag, stderr_flag = _run_main(
+                ["--check-breaking", "--base-ref", base_sha, "--repo-root", str(repo_dir)]
+            )
+            self.assertEqual(rc_flag, 0, msg=stderr_flag)
+            payload_flag = json.loads(stdout_flag)
+            self.assertEqual(payload_flag["status"], "ok")
+            self.assertEqual(payload_flag["base_ref"], base_sha)
+
+            # 3. Referências conflitantes (`--check-breaking ref1 --base-ref ref2`) falham fechado.
+            with self.assertRaises(SystemExit) as ctx:
+                _run_main(
+                    [
+                        "--check-breaking",
+                        base_sha,
+                        "--base-ref",
+                        "origin/main",
+                        "--repo-root",
+                        str(repo_dir),
+                    ]
+                )
+            self.assertNotEqual(ctx.exception.code, 0)
 
 
 if __name__ == "__main__":

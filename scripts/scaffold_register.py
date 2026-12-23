@@ -154,14 +154,19 @@ def resolve_min_rev(repo_root: Path, explicit_rev: str | None) -> str:
     return rev
 
 
-def _write_validated_toml(path: Path, new_content: str, *, dry_run: bool) -> None:
-    """Valida sintaxe/unicidade TOML com `tomllib.loads` antes de gravar."""
+def _validate_toml(path: Path, new_content: str) -> dict[str, object]:
+    """Valida sintaxe/unicidade TOML com `tomllib.loads` (modo fail-closed)."""
     try:
-        tomllib.loads(new_content)
+        return tomllib.loads(new_content)
     except tomllib.TOMLDecodeError as exc:
         raise RegistrationError(
             f"FAIL_CLOSED: a atualização gerou TOML inválido para {path}: {exc}"
         ) from exc
+
+
+def _write_validated_toml(path: Path, new_content: str, *, dry_run: bool) -> None:
+    """Valida sintaxe/unicidade TOML com `tomllib.loads` antes de gravar."""
+    _validate_toml(path, new_content)
     if not dry_run:
         path.write_text(new_content, encoding="utf-8")
 
@@ -333,6 +338,7 @@ def register_rust_crate(
             f"FAIL_CLOSED: manifesto Cargo.toml ausente no crate gerado: {crate_manifest}"
         )
 
+    pending_writes: list[tuple[Path, str]] = []
     updated_files: list[str] = []
 
     if register_workspace:
@@ -365,7 +371,13 @@ def register_rust_crate(
                 section_header="workspace.dependencies",
                 assignment_line=f"{crate_name} = {{ path = {_toml_str(rel_path)} }}",
             )
-        _write_validated_toml(root_cargo, updated_cargo, dry_run=dry_run)
+        validated_cargo = _validate_toml(root_cargo, updated_cargo)
+        updated_members = validated_cargo.get("workspace", {}).get("members", [])
+        if not isinstance(updated_members, list) or rel_path not in updated_members:
+            raise RegistrationError(
+                f"FAIL_CLOSED: falha ao validar [workspace].members atualizado em {root_cargo}."
+            )
+        pending_writes.append((root_cargo, updated_cargo))
         updated_files.append("Cargo.toml")
 
     applied_section: str | None = None
@@ -396,9 +408,14 @@ def register_rust_crate(
 
         sep = "\n" if registry_text.endswith("\n") else "\n\n"
         updated_registry = f"{registry_text}{sep}{entry_block}"
-        _write_validated_toml(registry_path, updated_registry, dry_run=dry_run)
+        _validate_toml(registry_path, updated_registry)
+        pending_writes.append((registry_path, updated_registry))
         updated_files.append("architecture-registry.toml")
         applied_section = registry_section
+
+    if not dry_run:
+        for target_path, content in pending_writes:
+            target_path.write_text(content, encoding="utf-8")
 
     return RegistrationResult(
         kind="rust",

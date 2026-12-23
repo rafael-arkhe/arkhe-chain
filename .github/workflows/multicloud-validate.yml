@@ -367,8 +367,8 @@ jobs:
           set -euo pipefail
           ray_chart=ops/multicloud/charts/arkhe-ray-cluster
           # Perfil CPU padrão: deve renderizar RayCluster sem nvidia.com/gpu
-          helm lint "$ray_chart"
-          helm template arkhe-ray-cluster "$ray_chart" > /tmp/arkhe-ray-cpu.yaml
+          helm lint "$ray_chart" --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+          helm template arkhe-ray-cluster "$ray_chart" --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa > /tmp/arkhe-ray-cpu.yaml
           grep -q "apiVersion: ray.io/v1" /tmp/arkhe-ray-cpu.yaml
           grep -q "kind: RayCluster" /tmp/arkhe-ray-cpu.yaml
           if grep -q "nvidia.com/gpu" /tmp/arkhe-ray-cpu.yaml; then
@@ -376,8 +376,8 @@ jobs:
             exit 1
           fi
           # Perfil GPU dedicado: --set worker.gpuCount=1 deve renderizar RayCluster com nvidia.com/gpu: "1"
-          helm lint "$ray_chart" --set worker.gpuCount=1
-          helm template arkhe-ray-cluster "$ray_chart" --set worker.gpuCount=1 > /tmp/arkhe-ray-gpu.yaml
+          helm lint "$ray_chart" --set worker.gpuCount=1 --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+          helm template arkhe-ray-cluster "$ray_chart" --set worker.gpuCount=1 --set image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa > /tmp/arkhe-ray-gpu.yaml
           grep -q "apiVersion: ray.io/v1" /tmp/arkhe-ray-gpu.yaml
           grep -q "kind: RayCluster" /tmp/arkhe-ray-gpu.yaml
           grep -q 'nvidia.com/gpu: "1"' /tmp/arkhe-ray-gpu.yaml
@@ -431,7 +431,11 @@ jobs:
             ops/multicloud/infra/environments/*/main.tf
           conftest test -p ops/multicloud/policies --namespace kubernetes \
             /tmp/arkhe-aws-*.yaml \
-            /tmp/arkhe-azure-*.yaml
+            /tmp/arkhe-azure-*.yaml \
+            /tmp/arkhe-ray-cpu.yaml \
+            /tmp/arkhe-ray-gpu.yaml \
+            packaging/core/deploy/cloud/deployment.yaml \
+            packaging/core/deploy/cloud/nats-jetstream.yaml
 
   kind-admission:
     name: kind-sigstore-admission

@@ -794,6 +794,54 @@
         }
       ]
     },
+    "topologySpread": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "zone": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "maxSkew": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "topologyKey": {
+              "type": "string",
+              "const": "topology.kubernetes.io/zone"
+            },
+            "whenUnsatisfiable": {
+              "type": "string",
+              "enum": ["DoNotSchedule", "ScheduleAnyway"]
+            }
+          }
+        },
+        "hostname": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "maxSkew": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "topologyKey": {
+              "type": "string",
+              "const": "kubernetes.io/hostname"
+            },
+            "whenUnsatisfiable": {
+              "type": "string",
+              "enum": ["DoNotSchedule", "ScheduleAnyway"]
+            }
+          }
+        }
+      }
+    },
     "cnpg": {
       "type": "object",
       "additionalProperties": false,
@@ -838,6 +886,23 @@
             },
             "storageClass": {
               "type": "string"
+            }
+          }
+        },
+        "affinity": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enablePodAntiAffinity": {
+              "type": "boolean"
+            },
+            "topologyKey": {
+              "type": "string",
+              "minLength": 1
+            },
+            "podAntiAffinityType": {
+              "type": "string",
+              "enum": ["preferred", "required"]
             }
           }
         },
@@ -987,5 +1052,61 @@
         }
       ]
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "cloud": {
+            "enum": ["aws", "azure"]
+          }
+        },
+        "required": ["cloud"],
+        "not": {
+          "properties": {
+            "admissionPolicy": {
+              "properties": {
+                "environment": {
+                  "pattern": "^staging-"
+                }
+              },
+              "required": ["environment"]
+            }
+          },
+          "required": ["admissionPolicy"]
+        }
+      },
+      "then": {
+        "required": ["topologySpread"],
+        "properties": {
+          "topologySpread": {
+            "type": "object",
+            "required": ["zone"],
+            "properties": {
+              "zone": {
+                "type": "object",
+                "required": ["enabled", "maxSkew", "topologyKey", "whenUnsatisfiable"],
+                "properties": {
+                  "enabled": {
+                    "const": true
+                  },
+                  "maxSkew": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 1
+                  },
+                  "topologyKey": {
+                    "const": "topology.kubernetes.io/zone"
+                  },
+                  "whenUnsatisfiable": {
+                    "const": "DoNotSchedule"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
 }

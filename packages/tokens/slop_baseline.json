@@ -1,5 +1,5 @@
 {
-  "commit": "7d4979926",
+  "commit": "159e93529",
   "target": "apps/arkhe-intra",
   "note": "Frozen ratchet baseline across all 6 web apps. Default `slop:gate` fails on any net-new regression (current > baseline). Baseline may only move down.",
   "metrics": {
@@ -9,11 +9,11 @@
     "app_banned_palette_hits": 0,
     "hardcoded": 412,
     "distinct_uncontracted_hex": 133,
-    "micro_text": 194,
+    "micro_text": 166,
     "dim_text": 0,
     "gradient_text": 0,
     "radius_scales_max": 11,
-    "off_scale_spacing": 246,
+    "off_scale_spacing": 221,
     "transition_all": 0,
     "layout_animations": 0,
     "interactive_divs": 0,
@@ -25,18 +25,18 @@
   },
   "targets": {
     "apps/arkhe-intra": {
-      "commit": "7d4979926",
+      "commit": "159e93529",
       "metrics": {
         "dtcg_banned_palette_inventory": 0,
         "dtcg_banned_semantic_refs": 0,
         "app_banned_palette_hits": 0,
         "hardcoded": 412,
         "distinct_uncontracted_hex": 133,
-        "micro_text": 194,
+        "micro_text": 166,
         "dim_text": 0,
         "gradient_text": 0,
         "radius_scales_max": 11,
-        "off_scale_spacing": 246,
+        "off_scale_spacing": 221,
         "transition_all": 0,
         "layout_animations": 0,
         "interactive_divs": 0,

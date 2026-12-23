@@ -48,6 +48,7 @@ test('Express SSR server wires strict offline Content-Security-Policy headers', 
     const response = await fetch(`http://127.0.0.1:${port}/health-check`);
     assert.equal(response.status, 200);
     assert.equal(response.headers.get('cache-control'), 'no-store');
+    assert.equal(response.headers.get('vary'), 'Cookie, Authorization');
     const cspHeader = response.headers.get('content-security-policy');
     assert.ok(cspHeader, 'Expected Content-Security-Policy header on HTTP response');
     assert.doesNotMatch(cspHeader, /fonts\.googleapis\.com|fonts\.gstatic\.com/i);

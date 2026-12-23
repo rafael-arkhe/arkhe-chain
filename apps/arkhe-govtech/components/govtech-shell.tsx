@@ -4,13 +4,72 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Landmark, LogOut, ShieldCheck } from 'lucide-react';
 import {
-  ArkheFooter,
-  ArkheTopbar,
+  AppLauncher,
   resolveSurfaceUrls,
-  userInitials,
+  type ArkheSurfaceId,
+  type SurfaceUrlOverrides,
 } from '@arkhe/ui';
 import { api } from '@intra/lib/client';
 import type { User } from '@intra/lib/types';
+
+function userInitials(name: string): string {
+  return name
+    .trim()
+    .split(/\s+/)
+    .slice(0, 2)
+    .map(part => part[0]?.toUpperCase() ?? '')
+    .join('');
+}
+
+function ArkheTopbar({
+  currentSurface,
+  brandTitle,
+  brandHref = '/',
+  brandIcon,
+  rightSlot,
+  surfaceUrls,
+}: {
+  currentSurface: ArkheSurfaceId;
+  brandTitle: string;
+  brandHref?: string;
+  brandIcon: ReactNode;
+  rightSlot?: ReactNode;
+  surfaceUrls?: SurfaceUrlOverrides;
+}) {
+  return (
+    <header className="arkhe-topbar">
+      <div className="arkhe-topbar-inner">
+        <div className="arkhe-topbar-left">
+          <AppLauncher current={currentSurface} urls={surfaceUrls} />
+          <a className="arkhe-brand" href={brandHref}>
+            <span className="arkhe-brand-badge" aria-hidden="true">
+              {brandIcon}
+            </span>
+            <span className="arkhe-brand-title">{brandTitle}</span>
+          </a>
+        </div>
+        {rightSlot ? <div className="arkhe-topbar-right">{rightSlot}</div> : null}
+      </div>
+    </header>
+  );
+}
+
+function ArkheFooter({
+  left,
+  right,
+}: {
+  left: ReactNode;
+  right?: ReactNode;
+}) {
+  return (
+    <footer className="arkhe-footer">
+      <div className="arkhe-footer-inner">
+        <span>{left}</span>
+        {right ? <span>{right}</span> : null}
+      </div>
+    </footer>
+  );
+}
 
 const roleLabels: Record<string, string> = {
   owner: 'Governança',
@@ -23,6 +82,7 @@ export function GovtechShell({ children }: { children: ReactNode }) {
   const [logoutError, setLogoutError] = useState('');
   const userQuery = useQuery<User>({ queryKey: ['me'], queryFn: () => api<User>('me') });
   const surfaces = resolveSurfaceUrls();
+  const govtechUrl = surfaces.govtech ?? '/';
 
   useEffect(() => {
     if (userQuery.isError) {
@@ -35,7 +95,7 @@ export function GovtechShell({ children }: { children: ReactNode }) {
     try {
       await api('logout', {});
       queryClient.clear();
-      window.location.assign(`${surfaces.core}/login?next=${encodeURIComponent(surfaces.govtech)}`);
+      window.location.assign(`${surfaces.core}/login?next=${encodeURIComponent(govtechUrl)}`);
     } catch {
       setLogoutError('Não foi possível encerrar a sessão. Tente novamente.');
     }
@@ -60,7 +120,7 @@ export function GovtechShell({ children }: { children: ReactNode }) {
           <p>Entre com sua conta Arkhe para acessar operações públicas verificáveis.</p>
           <a
             className="gov-primary"
-            href={`${surfaces.core}/login?next=${encodeURIComponent(surfaces.govtech)}`}
+            href={`${surfaces.core}/login?next=${encodeURIComponent(govtechUrl)}`}
           >
             Entrar pelo Arkhe Core
           </a>

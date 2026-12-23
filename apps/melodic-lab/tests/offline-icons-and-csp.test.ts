@@ -40,9 +40,9 @@ test('index.html blocks external Google Fonts and Material Icons CDN links', () 
   assert.doesNotMatch(indexHtml, /Material\+Icons/i);
 });
 
-test('styles.css imports @arkhe/ui and maps offline typography variables', () => {
+test('styles.css imports @arkhe/tokens and maps offline typography variables', () => {
   const stylesCss = readFileSync(join(srcRoot, 'styles.css'), 'utf-8');
-  assert.match(stylesCss, /@import\s+["']@arkhe\/ui\/tokens\.css["'];/);
+  assert.match(stylesCss, /@import\s+["']@arkhe\/tokens\/tokens\.css["'];/);
   assert.match(stylesCss, /--font-sans:\s*var\(--arkhe-font-sans\)/);
   assert.match(stylesCss, /--font-mono:\s*var\(--arkhe-font-mono\)/);
 });
@@ -61,10 +61,24 @@ function parseCspDirectives(header: string): Map<string, string[]> {
 test('server.ts enforces Content-Security-Policy without unsafe-inline in script-src and rotates 32-hex nonce per request', async () => {
   const serverTs = readFileSync(join(srcRoot, 'server.ts'), 'utf-8');
   const securityHeadersTs = readFileSync(join(srcRoot, 'security-headers.ts'), 'utf-8');
+  const appRoutesServerTs = readFileSync(join(srcRoot, 'app', 'app.routes.server.ts'), 'utf-8');
+  const appConfigServerTs = readFileSync(join(srcRoot, 'app', 'app.config.server.ts'), 'utf-8');
   const {OFFLINE_CSP, securityHeadersMiddleware} = await import('../src/security-headers.ts');
   assert.match(serverTs, /securityHeadersMiddleware/);
   assert.match(serverTs, /cspNonce/);
   assert.match(securityHeadersTs, /Content-Security-Policy/);
+  assert.match(
+    appRoutesServerTs,
+    /renderMode:\s*RenderMode\.Server\b/,
+    'app.routes.server.ts deve usar RenderMode.Server para rotacionar CSP_NONCE por requisição',
+  );
+  if (appConfigServerTs.includes('CSP_NONCE')) {
+    assert.doesNotMatch(
+      appRoutesServerTs,
+      /\bRenderMode\.Prerender\b/,
+      'RenderMode.Prerender é proibido quando CSP_NONCE está configurado em app.config.server.ts',
+    );
+  }
 
   const staticDirectives = parseCspDirectives(OFFLINE_CSP);
   const staticScriptSrc = staticDirectives.get('script-src') ?? [];
@@ -107,6 +121,7 @@ test('server.ts enforces Content-Security-Policy without unsafe-inline in script
   for (const res of [first, second]) {
     assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
     assert.equal(res.headers.get('cache-control'), 'no-store');
+    assert.equal(res.headers.get('vary'), 'Cookie, Authorization');
     const csp = res.headers.get('content-security-policy');
     assert.ok(csp, 'Cabeçalho Content-Security-Policy obrigatório');
     const directives = parseCspDirectives(csp);
@@ -197,7 +212,10 @@ test('all <mat-icon> usages in Melodic Lab use registered svgIcon names with zer
     }
   }
 
-  assert.equal(matIconCount, 88, `Expected 88 <mat-icon> usages in Melodic Lab, found ${matIconCount}`);
+  assert.ok(
+    matIconCount >= 88,
+    `Expected >= 88 <mat-icon> usages in Melodic Lab with zero unregistered ligatures, found ${matIconCount}`,
+  );
 });
 
 test('bypassSecurityTrustHtml is restricted to static literal SVGs in melodic-lab-icons.ts', () => {

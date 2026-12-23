@@ -1952,7 +1952,7 @@ async fn contract_openapi_parity() {
     )
     .expect("CustodyCommitRequest must match OpenAPI requestBody schema");
 
-    // 1. Unauthorized commit -> 401 ErrorBody
+    // 1. Unauthorized commit -> 401 ProblemDetails (application/problem+json)
     let unauth_resp = app
         .clone()
         .oneshot(
@@ -1964,6 +1964,13 @@ async fn contract_openapi_parity() {
         .await
         .unwrap();
     assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        unauth_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/problem+json")
+    );
     let unauth_json: Value =
         serde_json::from_slice(&unauth_resp.into_body().collect().await.unwrap().to_bytes())
             .unwrap();
@@ -2016,7 +2023,7 @@ async fn contract_openapi_parity() {
         .expect("consumer MultiRailCustodyBundle deserialization");
     assert_eq!(parsed_bundle.receipt_id, parsed_commit.receipt_id);
 
-    // 4. GET /v1/custody/proofs/missing -> 404 ErrorBody
+    // 4. GET /v1/custody/proofs/missing -> 404 ProblemDetails (application/problem+json)
     let miss_resp = app
         .clone()
         .oneshot(
@@ -2029,6 +2036,13 @@ async fn contract_openapi_parity() {
         .await
         .unwrap();
     assert_eq!(miss_resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        miss_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/problem+json")
+    );
     let miss_json: Value =
         serde_json::from_slice(&miss_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_custody_response_schema(

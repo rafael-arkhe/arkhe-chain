@@ -217,48 +217,44 @@ import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
                   </div>
 
                   <!-- Collapsible Assertions Accordion -->
-                  <div class="rounded-xl bg-slate-950/80 border border-slate-800 overflow-hidden">
-                    <button
-                      type="button"
+                  <details
+                    open
+                    class="group/assertions rounded-xl bg-slate-950/80 border border-slate-800 overflow-hidden">
+                    <summary
                       [attr.data-testid]="'c2pa-assertions-toggle-' + card.target"
-                      [attr.aria-expanded]="card.assertionsExpanded"
-                      (click)="toggleAssertions(card.target)"
-                      class="w-full px-4 py-2.5 flex items-center justify-between text-left hover:bg-slate-900/80 focus:outline-none focus:ring-2 focus:ring-inset focus:ring-cyan-400 transition-colors cursor-pointer">
+                      class="w-full px-4 py-2.5 flex items-center justify-between text-left hover:bg-slate-900/80 focus:outline-none focus:ring-2 focus:ring-inset focus:ring-cyan-400 transition-colors cursor-pointer list-none">
                       <span class="text-xs font-semibold text-slate-200">
                         Asserções C2PA ({{ manifest.assertions.length }})
                       </span>
                       <mat-icon
-                        class="text-base text-slate-300 transition-transform duration-150"
-                        [class.rotate-180]="card.assertionsExpanded"
+                        class="text-base text-slate-300 transition-transform duration-150 group-open/assertions:rotate-180"
                         aria-hidden="true"
                         svgIcon="expand_more">
                       </mat-icon>
-                    </button>
+                    </summary>
 
-                    @if (card.assertionsExpanded) {
-                      <div
-                        [attr.data-testid]="'c2pa-assertions-list-' + card.target"
-                        class="border-t border-slate-800 divide-y divide-slate-800/80">
-                        @if (manifest.assertions.length === 0) {
-                          <div class="px-4 py-3 text-xs text-slate-400">
-                            Nenhuma asserção declarada neste manifesto.
-                          </div>
-                        } @else {
-                          @for (assertion of manifest.assertions; track assertion.label + '-' + $index) {
-                            <details class="group">
-                              <summary class="px-4 py-2.5 flex items-center justify-between gap-2 cursor-pointer hover:bg-slate-900/50 list-none">
-                                <code class="text-xs font-mono text-cyan-300 break-all">{{ assertion.label }}</code>
-                                <span class="text-[11px] text-slate-300 truncate max-w-[220px]">
-                                  {{ summarizeAssertion(assertion) }}
-                                </span>
-                              </summary>
-                              <pre class="px-4 pb-3 pt-1 text-[11px] font-mono text-slate-300 bg-slate-950 overflow-x-auto">{{ formatAssertionData(assertion.data) }}</pre>
-                            </details>
-                          }
+                    <div
+                      [attr.data-testid]="'c2pa-assertions-list-' + card.target"
+                      class="border-t border-slate-800 divide-y divide-slate-800/80">
+                      @if (manifest.assertions.length === 0) {
+                        <div class="px-4 py-3 text-xs text-slate-400">
+                          Nenhuma asserção declarada neste manifesto.
+                        </div>
+                      } @else {
+                        @for (assertion of manifest.assertions; track assertion.label + '-' + $index) {
+                          <details class="group">
+                            <summary class="px-4 py-2.5 flex items-center justify-between gap-2 cursor-pointer hover:bg-slate-900/50 list-none">
+                              <code class="text-xs font-mono text-cyan-300 break-all">{{ assertion.label }}</code>
+                              <span class="text-[11px] text-slate-300 truncate max-w-[220px]">
+                                {{ summarizeAssertion(assertion) }}
+                              </span>
+                            </summary>
+                            <pre class="px-4 pb-3 pt-1 text-[11px] font-mono text-slate-300 bg-slate-950 overflow-x-auto">{{ formatAssertionData(assertion.data) }}</pre>
+                          </details>
                         }
-                      </div>
-                    }
-                  </div>
+                      }
+                    </div>
+                  </details>
                 </div>
               } @else if (card.inspectState === 'unavailable') {
                 <!-- Backend Unavailable State -->
@@ -455,8 +451,6 @@ export class C2paTabComponent {
   readonly toggleTrust = output<'A' | 'B'>();
   readonly dismissBackendNotice = output<void>();
 
-  readonly assertionsExpandedA = signal<boolean>(true);
-  readonly assertionsExpandedB = signal<boolean>(true);
   readonly expandedAssertions = signal<Set<number>>(new Set());
 
   readonly statusA = computed<C2paVerifiedStatus>(
@@ -501,7 +495,6 @@ export class C2paTabComponent {
       inspectState: this.inspectStateA(),
       source: this.audioASource(),
       fileName: this.audioAName(),
-      assertionsExpanded: this.assertionsExpandedA(),
       detailExpanded: this.c2paStore.expandedTargetDetail() === 'A',
     },
     {
@@ -513,7 +506,6 @@ export class C2paTabComponent {
       inspectState: this.inspectStateB(),
       source: this.audioBSource(),
       fileName: this.audioBName(),
-      assertionsExpanded: this.assertionsExpandedB(),
       detailExpanded: this.c2paStore.expandedTargetDetail() === 'B',
     },
   ]);
@@ -523,11 +515,6 @@ export class C2paTabComponent {
       const expanded = this.c2paStore.expandedTargetDetail();
       const pendingFocus = this.c2paStore.pendingExternalFocusTarget();
       if (!expanded) return;
-      if (expanded === 'A') {
-        this.assertionsExpandedA.set(true);
-      } else {
-        this.assertionsExpandedB.set(true);
-      }
       if (pendingFocus === expanded && typeof document !== 'undefined') {
         this.c2paStore.clearExternalFocusTarget();
         queueMicrotask(() => {
@@ -554,14 +541,6 @@ export class C2paTabComponent {
     const source = target === 'A' ? this.audioASource() : this.audioBSource();
     if (source === 'local') return;
     this.toggleTrust.emit(target);
-  }
-
-  toggleAssertions(target: 'A' | 'B'): void {
-    if (target === 'A') {
-      this.assertionsExpandedA.update(v => !v);
-    } else {
-      this.assertionsExpandedB.update(v => !v);
-    }
   }
 
   inspectStateLabel(state: C2paInspectState): string {

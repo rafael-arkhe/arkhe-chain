@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from arkhe_runtime.eval_receipt import canonical_json_bytes, sha256_canonical
+from arkhe_runtime.http_egress import HttpEgressError, fetch_bounded_bytes, read_bounded_bytes
 from arkhe_runtime.model_artifact_manifest import (
     HarnessArtifactBlock,
     ModelArtifactManifest,
@@ -1311,12 +1312,17 @@ class MlflowHttpTracker:
 
         req = urllib.request.Request(url, data=body, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
-                raw = resp.read().decode("utf-8")
-                data = json.loads(raw) if raw.strip() else {}
-                return int(resp.status), data
+            status, raw_bytes = fetch_bounded_bytes(req, timeout_secs=self.timeout_seconds)
+            raw = raw_bytes.decode("utf-8")
+            data = json.loads(raw) if raw.strip() else {}
+            return status, data
         except urllib.error.HTTPError as exc:
-            err_body = exc.read().decode("utf-8", errors="replace")
+            try:
+                err_body = read_bounded_bytes(exc).decode("utf-8", errors="replace")
+            except HttpEgressError as egress_exc:
+                raise MlflowTrackingError(
+                    f"Resposta de erro HTTP {exc.code} do MLflow excedeu limite de leitura em {method} {path}: {egress_exc}"
+                ) from egress_exc
             if exc.code == 404:
                 try:
                     return 404, json.loads(err_body)
@@ -1325,7 +1331,13 @@ class MlflowHttpTracker:
             raise MlflowTrackingError(
                 f"Servidor MLflow retornou HTTP {exc.code} em {method} {path}: {err_body}"
             ) from exc
-        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+        except (
+            urllib.error.URLError,
+            TimeoutError,
+            OSError,
+            json.JSONDecodeError,
+            HttpEgressError,
+        ) as exc:
             raise MlflowTrackingError(
                 f"Falha de comunicação HTTP com MLflow em {method} {url}: {exc}"
             ) from exc
@@ -1335,9 +1347,9 @@ class MlflowHttpTracker:
         url = f"{self.tracking_uri}/health"
         req = urllib.request.Request(url, method="GET")
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
-                return int(resp.status) == 200
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            status, _ = fetch_bounded_bytes(req, timeout_secs=self.timeout_seconds)
+            return status == 200
+        except (urllib.error.URLError, TimeoutError, OSError, HttpEgressError) as exc:
             raise MlflowTrackingError(f"Healthcheck do MLflow falhou em {url}: {exc}") from exc
 
     def ensure_experiment(self, name: str) -> str:

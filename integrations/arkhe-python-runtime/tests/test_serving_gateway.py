@@ -21,6 +21,7 @@ from arkhe_serving_gateway import (
     PROBLEM_JSON_CONTENT_TYPE,
     ArkheAskCitationVerifier,
     ArkheNativeCitationVerifier,
+    AsyncInferenceJobRequest,
     CanaryRegistry,
     CitationGateMode,
     ContainmentLevel,
@@ -30,6 +31,7 @@ from arkhe_serving_gateway import (
     ExecutionState,
     FinalitySinkState,
     GatewayConfig,
+    IdempotencyConflictError,
     InMemoryJobQueue,
     JobStatus,
     PiperStreamingTtsAdapter,
@@ -38,6 +40,7 @@ from arkhe_serving_gateway import (
     ReceiptEpochHeader,
     RedisJobQueue,
     ServingBackend,
+    ServingStreamRequest,
     StreamEventType,
     SyntheticProvenanceTag,
     TranscriptChunk,
@@ -2571,7 +2574,12 @@ def test_jobs_idempotency_redis_and_memory_tenant_scoped_and_conflict_409() -> N
             payload["idempotency_key"] = body_key
         return payload
 
-    async def _exercise_queue(queue: Any, *, fake_redis: FakeIdempotentRedis | None = None) -> None:
+    async def _exercise_queue(
+        queue: Any,
+        *,
+        fake_redis: FakeIdempotentRedis | None = None,
+        dispatched: list[tuple[str, dict[str, Any]]] | None = None,
+    ) -> None:
         mock_client = httpx.AsyncClient(
             transport=httpx.MockTransport(
                 lambda _req: httpx.Response(200, content=_vllm_sse_bytes(["Usa BLAKE3."]))
@@ -2600,11 +2608,11 @@ def test_jobs_idempotency_redis_and_memory_tenant_scoped_and_conflict_409() -> N
             assert r1.status_code == 202
             job_id_alpha = r1.json()["job_id"]
 
-            # 2) Replay idêntico (mesmo tenant + mesma chave + mesmo payload) retorna o mesmo job_id.
+            # 2) Replay idêntico (mesmo tenant + mesma chave + mesmo payload, inclusive no corpo) retorna o mesmo job_id.
             r2 = await client.post(
                 "/v1/serving/jobs",
                 headers={"Idempotency-Key": "idem-shared-key"},
-                json=_job_payload("tenant-alpha", "Resumo A"),
+                json=_job_payload("tenant-alpha", "Resumo A", body_key="idem-shared-key"),
             )
             assert r2.status_code == 202
             assert r2.json()["job_id"] == job_id_alpha
@@ -2649,22 +2657,62 @@ def test_jobs_idempotency_redis_and_memory_tenant_scoped_and_conflict_409() -> N
                 assert alpha_idem_key in fake_redis.store
                 assert beta_idem_key in fake_redis.store
                 alpha_meta = json.loads(fake_redis.store[alpha_idem_key])
+                assert alpha_meta["tenant_id"] == "tenant-alpha"
+                assert alpha_meta["idempotency_key"] == "idem-shared-key"
                 assert alpha_meta["job_id"] == job_id_alpha
                 assert len(alpha_meta["payload_sha256"]) == 64
                 assert fake_redis.ttls[alpha_idem_key] == 3600
                 # Apenas 2 jobs enfileirados (alpha + beta), sem duplicar no replay nem no 409.
                 assert len(fake_redis.lists.get("arkhe.serving.idem", [])) == 2
+            if dispatched is not None:
+                assert len(dispatched) == 2
 
         await mock_client.aclose()
 
     async def _run() -> None:
-        await _exercise_queue(InMemoryJobQueue())
+        mem_queue = InMemoryJobQueue()
+        await _exercise_queue(mem_queue)
+
         fake_redis = FakeIdempotentRedis()
+        dispatched: list[tuple[str, dict[str, Any]]] = []
+
+        def fake_celery_send_task(name: str, **kwargs: Any) -> str:
+            dispatched.append((name, kwargs))
+            return f"celery-task-{len(dispatched)}"
+
         redis_queue = RedisJobQueue(
             "redis://127.0.0.1:6379/0",
             redis_client=fake_redis,
+            celery_dispatcher=fake_celery_send_task,
         )
-        await _exercise_queue(redis_queue, fake_redis=fake_redis)
+        await _exercise_queue(redis_queue, fake_redis=fake_redis, dispatched=dispatched)
+
+        # Verifica diretamente que ambas as filas levantam IdempotencyConflictError em divergência.
+        req_direct_1 = AsyncInferenceJobRequest(
+            idempotency_key="direct-key",
+            request=ServingStreamRequest(
+                tenant_id="tenant-direct",
+                model="qwen2.5",
+                prompt="Payload original",
+            ),
+        )
+        req_direct_2 = AsyncInferenceJobRequest(
+            idempotency_key="direct-key",
+            request=ServingStreamRequest(
+                tenant_id="tenant-direct",
+                model="qwen2.5",
+                prompt="Payload alterado",
+            ),
+        )
+        await mem_queue.enqueue(req_direct_1)
+        with pytest.raises(IdempotencyConflictError) as exc_mem:
+            await mem_queue.enqueue(req_direct_2)
+        assert exc_mem.value.http_status == 409
+
+        await redis_queue.enqueue(req_direct_1)
+        with pytest.raises(IdempotencyConflictError) as exc_redis:
+            await redis_queue.enqueue(req_direct_2)
+        assert exc_redis.value.http_status == 409
 
     asyncio.run(_run())
 

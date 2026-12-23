@@ -48,6 +48,7 @@ from arkhe_runtime.agievm_ablation_contract import (
     WormGraphCheckpointPayload,
 )
 from arkhe_runtime.episodic_memory import keccak256
+from arkhe_runtime.http_egress import fetch_bounded_json
 from arkhe_runtime.self_model import SelfModel
 
 FIXED_SCALE: int = 1_000_000
@@ -1520,8 +1521,7 @@ class StylusGateClient:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib_request.urlopen(req, timeout=self.timeout_secs) as resp:
-            parsed = json.loads(resp.read().decode("utf-8"))
+        parsed = fetch_bounded_json(req, timeout_secs=self.timeout_secs)
         if "error" in parsed:
             raise RuntimeError(f"Erro RPC ao invocar StylusMetacognitiveGate: {parsed['error']}")
         if "result" not in parsed or not isinstance(parsed["result"], str):

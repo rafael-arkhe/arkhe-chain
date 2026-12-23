@@ -358,18 +358,6 @@ class ServingGatewayError(Exception):
         self.http_status = http_status
 
 
-class IdempotencyConflictError(ServingGatewayError):
-    """Erro 409 levantado quando a chave de idempotência é reutilizada com payload divergente."""
-
-    def __init__(
-        self,
-        detail: str = "Chave de idempotência já utilizada com payload divergente.",
-        *,
-        error_code: str = "idempotency_conflict",
-    ) -> None:
-        super().__init__(error_code=error_code, detail=detail, http_status=409)
-
-
 class CitationGateRejectedError(ServingGatewayError):
     """Erro 422 levantado quando o gate de citações recusa afirmação sem suporte."""
 
@@ -389,6 +377,17 @@ class QueueUnavailableError(ServingGatewayError):
 
     def __init__(self, error_code: str, detail: str) -> None:
         super().__init__(error_code=error_code, detail=detail, http_status=503)
+
+
+class IdempotencyConflictError(ServingGatewayError):
+    """Erro 409 levantado quando a mesma chave de idempotência é reutilizada com payload divergente."""
+
+    def __init__(
+        self,
+        error_code: str = "idempotency_conflict",
+        detail: str = "Chave de idempotência já utilizada para este tenant com payload divergente.",
+    ) -> None:
+        super().__init__(error_code=error_code, detail=detail, http_status=409)
 
 
 class ExecutionState(str, Enum):
