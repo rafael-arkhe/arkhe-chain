@@ -25,11 +25,8 @@ use arkhe_safety_mcu_stm32h7_hal::{
     Stm32h7MmioContactorGpio, Stm32h7MmioFlashSector, Stm32h7MmioTim2,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
-use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
-
-type HmacSha256 = Hmac<Sha256>;
 
 /// Versão do protocolo de autenticação de sessão rápida da MCU (`CG-1`, `AAE-6`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,25 +65,25 @@ pub const MCU_SESSION_CLIENT_HANDSHAKE_DOMAIN_V3: &[u8] = b"AKG:MCU:SESSION:CLIE
 /// Domínio criptográfico de vinculação do recibo Ed25519 da MCU no handshake X25519 (v3).
 pub const MCU_SESSION_ESTABLISH_RECEIPT_DOMAIN_V3: &[u8] = b"AKG:MCU:SESSION:ESTABLISH:v3\0";
 
-/// Domínio criptográfico de derivação da chave direcional de requisições da sessão MCU v2 (`CG-1`, `AAE-6`).
-pub const MCU_SESSION_REQ_KEY_DOMAIN: &[u8] = b"AKG:MCU:SESSION:REQ:v2\0";
+/// Domínio criptográfico canônico de derivação da chave direcional de requisições da sessão MCU (`v3` = `BLAKE3` keyed MAC).
+pub const MCU_SESSION_REQ_KEY_DOMAIN: &[u8] = MCU_SESSION_REQ_KEY_DOMAIN_V3;
 
-/// Domínio criptográfico de derivação da chave direcional de recibos da sessão MCU v2 (`CG-1`, `AAE-6`).
-pub const MCU_SESSION_RCPT_KEY_DOMAIN: &[u8] = b"AKG:MCU:SESSION:RCPT:v2\0";
+/// Domínio criptográfico canônico de derivação da chave direcional de recibos da sessão MCU (`v3` = `BLAKE3` keyed MAC).
+pub const MCU_SESSION_RCPT_KEY_DOMAIN: &[u8] = MCU_SESSION_RCPT_KEY_DOMAIN_V3;
 
-/// Domínio criptográfico de vinculação da chave efêmera do cliente no `ProceedToken` Ed25519.
-pub const MCU_SESSION_CLIENT_HANDSHAKE_DOMAIN: &[u8] = b"AKG:MCU:SESSION:CLIENT:v2\0";
+/// Domínio criptográfico canônico de vinculação da chave efêmera do cliente no `ProceedToken` Ed25519 (`v3`).
+pub const MCU_SESSION_CLIENT_HANDSHAKE_DOMAIN: &[u8] = MCU_SESSION_CLIENT_HANDSHAKE_DOMAIN_V3;
 
-/// Domínio criptográfico de vinculação do recibo Ed25519 da MCU no handshake X25519.
-pub const MCU_SESSION_ESTABLISH_RECEIPT_DOMAIN: &[u8] = b"AKG:MCU:SESSION:ESTABLISH:v2\0";
+/// Domínio criptográfico canônico de vinculação do recibo Ed25519 da MCU no handshake X25519 (`v3`).
+pub const MCU_SESSION_ESTABLISH_RECEIPT_DOMAIN: &[u8] = MCU_SESSION_ESTABLISH_RECEIPT_DOMAIN_V3;
 
-/// Domínio interno de derivação da chave efêmera X25519 da MCU (`#![no_std]`, sem alocação).
-const MCU_SESSION_EPH_SECRET_DOMAIN: &[u8] = b"AKG:MCU:SESSION:EPH:v2\0";
+/// Domínio interno de derivação da chave efêmera X25519 da MCU (`#![no_std]`, sem alocação, `v3`).
+const MCU_SESSION_EPH_SECRET_DOMAIN: &[u8] = b"AKG:MCU:SESSION:EPH:v3\0";
 
 /// TTL máximo permitido para uma sessão rápida autenticada da MCU (60 segundos).
 pub const MCU_SESSION_MAX_TTL_MS: u64 = 60_000;
 
-/// Chaves direcionais HMAC-SHA256 derivadas do acordo efêmero X25519 autenticado em Ed25519 (`CG-1`).
+/// Chaves direcionais `BLAKE3` keyed MAC (v3) derivadas do acordo efêmero X25519 autenticado em Ed25519 (`CG-1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct McuSessionKeys {
     pub req_key: [u8; 32],
@@ -144,8 +141,8 @@ pub fn compute_mcu_session_receipt_digest(
     hasher.finalize().into()
 }
 
-/// Deriva chaves direcionais `(req_key, rcpt_key)` com HMAC-SHA256 a partir do segredo
-/// compartilhado X25519 e do contexto autenticado do handshake Ed25519.
+/// Deriva chaves direcionais `(req_key, rcpt_key)` com `BLAKE3` keyed MAC (protocolo v3) a partir
+/// do segredo compartilhado X25519 e do contexto autenticado do handshake Ed25519.
 ///
 /// Retorna `None` se `shared_secret` for nulo (ponto X25519 de ordem baixa).
 pub fn derive_mcu_session_keys(
@@ -161,31 +158,31 @@ pub fn derive_mcu_session_keys(
         return None;
     }
 
-    let mut req_mac = <HmacSha256 as Mac>::new_from_slice(shared_secret).ok()?;
-    req_mac.update(MCU_SESSION_REQ_KEY_DOMAIN);
-    req_mac.update(governance_vk.as_bytes());
-    req_mac.update(mcu_vk.as_bytes());
-    req_mac.update(client_eph_pk);
-    req_mac.update(mcu_eph_pk);
-    req_mac.update(&session_id.to_le_bytes());
-    req_mac.update(&expires_at_ms.to_le_bytes());
-    let req_key: [u8; 32] = req_mac.finalize().into_bytes().into();
+    let mut req_hasher = blake3::Hasher::new_keyed(shared_secret);
+    req_hasher.update(MCU_SESSION_REQ_KEY_DOMAIN);
+    req_hasher.update(governance_vk.as_bytes());
+    req_hasher.update(mcu_vk.as_bytes());
+    req_hasher.update(client_eph_pk);
+    req_hasher.update(mcu_eph_pk);
+    req_hasher.update(&session_id.to_le_bytes());
+    req_hasher.update(&expires_at_ms.to_le_bytes());
+    let req_key: [u8; 32] = *req_hasher.finalize().as_bytes();
 
-    let mut rcpt_mac = <HmacSha256 as Mac>::new_from_slice(shared_secret).ok()?;
-    rcpt_mac.update(MCU_SESSION_RCPT_KEY_DOMAIN);
-    rcpt_mac.update(governance_vk.as_bytes());
-    rcpt_mac.update(mcu_vk.as_bytes());
-    rcpt_mac.update(client_eph_pk);
-    rcpt_mac.update(mcu_eph_pk);
-    rcpt_mac.update(&session_id.to_le_bytes());
-    rcpt_mac.update(&expires_at_ms.to_le_bytes());
-    let rcpt_key: [u8; 32] = rcpt_mac.finalize().into_bytes().into();
+    let mut rcpt_hasher = blake3::Hasher::new_keyed(shared_secret);
+    rcpt_hasher.update(MCU_SESSION_RCPT_KEY_DOMAIN);
+    rcpt_hasher.update(governance_vk.as_bytes());
+    rcpt_hasher.update(mcu_vk.as_bytes());
+    rcpt_hasher.update(client_eph_pk);
+    rcpt_hasher.update(mcu_eph_pk);
+    rcpt_hasher.update(&session_id.to_le_bytes());
+    rcpt_hasher.update(&expires_at_ms.to_le_bytes());
+    let rcpt_key: [u8; 32] = *rcpt_hasher.finalize().as_bytes();
 
     Some(McuSessionKeys { req_key, rcpt_key })
 }
 
-/// Calcula o MAC HMAC-SHA256 sob `req_key` para uma requisição de atuação de 33 DOF,
-/// serializando todas as 33 juntas de `requested_joints` em little-endian.
+/// Calcula o MAC `BLAKE3` keyed de passagem única (v3) sob `req_key` para uma requisição de
+/// atuação de 33 DOF, serializando todas as 33 juntas de `requested_joints` em little-endian.
 pub fn compute_mcu_session_request_mac(
     req_key: &[u8; 32],
     session_id: u64,
@@ -193,19 +190,18 @@ pub fn compute_mcu_session_request_mac(
     intent_digest: &[u8; 32],
     requested_joints: &[JointActuationCommand; DOF_COUNT],
 ) -> [u8; 32] {
-    let mut mac =
-        <HmacSha256 as Mac>::new_from_slice(req_key).expect("HMAC-SHA256 aceita chave de 32 bytes");
+    let mut hasher = blake3::Hasher::new_keyed(req_key);
     let mut header = [0u8; 23 + 8 + 8 + 32];
     header[0..23].copy_from_slice(MCU_SESSION_REQ_KEY_DOMAIN);
     header[23..31].copy_from_slice(&session_id.to_le_bytes());
     header[31..39].copy_from_slice(&seq.to_le_bytes());
     header[39..71].copy_from_slice(intent_digest);
-    mac.update(&header);
+    hasher.update(&header);
 
     let mut joints_buf = [0u8; 1 + DOF_COUNT * 26];
     let len = encode_sparse_joints_canonical(requested_joints, &mut joints_buf);
-    mac.update(&joints_buf[..len]);
-    mac.finalize().into_bytes().into()
+    hasher.update(&joints_buf[..len]);
+    *hasher.finalize().as_bytes()
 }
 
 /// Codifica de forma canônica, compacta e 100% injetiva todas as 33 juntas:
@@ -237,33 +233,20 @@ fn encode_sparse_joints_canonical(
     cursor
 }
 
-/// Calcula o autenticador HMAC-SHA256 de 64 bytes do `EtherCatMailboxReceipt` sob `rcpt_key`.
+/// Calcula o autenticador `BLAKE3` keyed XOF de 64 bytes em passagem única (v3) do
+/// `EtherCatMailboxReceipt` sob `rcpt_key`.
 pub fn compute_mcu_session_receipt_mac(
     rcpt_key: &[u8; 32],
     session_id: u64,
     receipt: &EtherCatMailboxReceipt,
 ) -> [u8; 64] {
     let msg = receipt.signing_message();
-    let session_bytes = session_id.to_le_bytes();
-    let mut base = <HmacSha256 as Mac>::new_from_slice(rcpt_key)
-        .expect("HMAC-SHA256 aceita chave de 32 bytes");
-    base.update(MCU_SESSION_RCPT_KEY_DOMAIN);
-
-    let mut h1 = base;
-    h1.update(&[0x01u8]);
-    h1.update(&session_bytes);
-    h1.update(&msg);
-    let tag1: [u8; 32] = h1.finalize().into_bytes().into();
-
-    let mut h2 = Sha256::new();
-    h2.update([0x02u8]);
-    h2.update(session_bytes);
-    h2.update(tag1);
-    let tag2: [u8; 32] = h2.finalize().into();
-
+    let mut hasher = blake3::Hasher::new_keyed(rcpt_key);
+    hasher.update(MCU_SESSION_RCPT_KEY_DOMAIN);
+    hasher.update(&session_id.to_le_bytes());
+    hasher.update(&msg);
     let mut out = [0u8; 64];
-    out[..32].copy_from_slice(&tag1);
-    out[32..].copy_from_slice(&tag2);
+    hasher.finalize_xof().fill(&mut out);
     out
 }
 
@@ -276,49 +259,40 @@ fn ct_eq_32_bytes(a: &[u8; 32], b: &[u8; 32]) -> bool {
     diff == 0
 }
 
-/// Estado HMAC-SHA256 pré-inicializado para uma sessão autenticada da MCU.
+/// Estado `BLAKE3` keyed MAC (v3) compacto (72 bytes) para uma sessão autenticada da MCU.
 ///
-/// Elimina o custo repetitivo de derivação de `ipad`/`opad` e prefixos de domínio
-/// no caminho quente de 1 kHz mantendo saída bit-a-bit idêntica a
-/// [`compute_mcu_session_request_mac`] e [`compute_mcu_session_receipt_mac`].
+/// Evita clonar `blake3::Hasher` (~1,9 KiB) no caminho quente de 1 kHz, executando
+/// autenticação de requisição (32B) e recibo (64B XOF) em passagem única com saída
+/// bit-a-bit idêntica a [`compute_mcu_session_request_mac`] e
+/// [`compute_mcu_session_receipt_mac`].
 #[derive(Clone)]
 pub struct McuSessionMacState {
     session_id: u64,
-    req_base: HmacSha256,
-    rcpt_tag1_base: HmacSha256,
+    req_key: [u8; 32],
+    rcpt_key: [u8; 32],
 }
 
 impl core::fmt::Debug for McuSessionMacState {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("McuSessionMacState")
             .field("session_id", &self.session_id)
+            .field("protocol_version", &MCU_SESSION_PROTOCOL_VERSION)
             .finish_non_exhaustive()
     }
 }
 
 impl McuSessionMacState {
-    /// Constrói os estados HMAC-SHA256 pré-chaveados a partir de `session_id` e [`McuSessionKeys`].
+    /// Constrói o estado `BLAKE3` keyed compacto a partir de `session_id` e [`McuSessionKeys`].
+    #[inline]
     pub fn new(session_id: u64, keys: &McuSessionKeys) -> Self {
-        let session_bytes = session_id.to_le_bytes();
-        let mut req_base = <HmacSha256 as Mac>::new_from_slice(&keys.req_key)
-            .expect("HMAC-SHA256 aceita chave de 32 bytes");
-        req_base.update(MCU_SESSION_REQ_KEY_DOMAIN);
-        req_base.update(&session_bytes);
-
-        let mut rcpt_tag1_base = <HmacSha256 as Mac>::new_from_slice(&keys.rcpt_key)
-            .expect("HMAC-SHA256 aceita chave de 32 bytes");
-        rcpt_tag1_base.update(MCU_SESSION_RCPT_KEY_DOMAIN);
-        rcpt_tag1_base.update(&[0x01u8]);
-        rcpt_tag1_base.update(&session_bytes);
-
         Self {
             session_id,
-            req_base,
-            rcpt_tag1_base,
+            req_key: keys.req_key,
+            rcpt_key: keys.rcpt_key,
         }
     }
 
-    /// Calcula o MAC HMAC-SHA256 de requisição de 33 DOF reaproveitando o estado `req_base`.
+    /// Calcula o MAC `BLAKE3` keyed de requisição de 33 DOF em passagem única.
     #[inline]
     pub fn compute_request_mac(
         &self,
@@ -326,39 +300,20 @@ impl McuSessionMacState {
         intent_digest: &[u8; 32],
         requested_joints: &[JointActuationCommand; DOF_COUNT],
     ) -> [u8; 32] {
-        let mut mac = self.req_base.clone();
-        let mut tail = [0u8; 8 + 32];
-        tail[0..8].copy_from_slice(&seq.to_le_bytes());
-        tail[8..40].copy_from_slice(intent_digest);
-        mac.update(&tail);
-
-        let mut joints_buf = [0u8; 1 + DOF_COUNT * 26];
-        let len = encode_sparse_joints_canonical(requested_joints, &mut joints_buf);
-        mac.update(&joints_buf[..len]);
-        mac.finalize().into_bytes().into()
+        compute_mcu_session_request_mac(
+            &self.req_key,
+            self.session_id,
+            seq,
+            intent_digest,
+            requested_joints,
+        )
     }
 
-    /// Calcula o autenticador HMAC-SHA256 de 64 bytes do `EtherCatMailboxReceipt`
-    /// reaproveitando `rcpt_tag1_base` para `tag1` (HMAC-SHA256) e derivando `tag2`
-    /// via `SHA-256(0x02 || session_id || tag1)` em 1 bloco.
+    /// Calcula o autenticador `BLAKE3` keyed XOF de 64 bytes do `EtherCatMailboxReceipt`
+    /// em passagem única.
     #[inline]
     pub fn compute_receipt_mac(&self, receipt: &EtherCatMailboxReceipt) -> [u8; 64] {
-        let msg = receipt.signing_message();
-
-        let mut h1 = self.rcpt_tag1_base.clone();
-        h1.update(&msg);
-        let tag1: [u8; 32] = h1.finalize().into_bytes().into();
-
-        let mut h2 = Sha256::new();
-        h2.update([0x02u8]);
-        h2.update(self.session_id.to_le_bytes());
-        h2.update(tag1);
-        let tag2: [u8; 32] = h2.finalize().into();
-
-        let mut out = [0u8; 64];
-        out[..32].copy_from_slice(&tag1);
-        out[32..].copy_from_slice(&tag2);
-        out
+        compute_mcu_session_receipt_mac(&self.rcpt_key, self.session_id, receipt)
     }
 }
 
@@ -1285,15 +1240,14 @@ impl<
         self.cycle_seq = self.cycle_seq.saturating_add(1);
         let session_id = self.cycle_seq;
 
-        let mut eph_mac = <HmacSha256 as Mac>::new_from_slice(&self.mcu_signing_key.to_bytes())
-            .expect("HMAC-SHA256 aceita chave de 32 bytes");
-        eph_mac.update(MCU_SESSION_EPH_SECRET_DOMAIN);
-        eph_mac.update(&session_id.to_le_bytes());
-        eph_mac.update(&now_ms.to_le_bytes());
-        eph_mac.update(&token.nonce.to_le_bytes());
-        eph_mac.update(&client_eph_pk);
-        eph_mac.update(&frame.intent_digest);
-        let mcu_eph_sk: [u8; 32] = eph_mac.finalize().into_bytes().into();
+        let mut eph_hasher = blake3::Hasher::new_keyed(&self.mcu_signing_key.to_bytes());
+        eph_hasher.update(MCU_SESSION_EPH_SECRET_DOMAIN);
+        eph_hasher.update(&session_id.to_le_bytes());
+        eph_hasher.update(&now_ms.to_le_bytes());
+        eph_hasher.update(&token.nonce.to_le_bytes());
+        eph_hasher.update(&client_eph_pk);
+        eph_hasher.update(&frame.intent_digest);
+        let mcu_eph_sk: [u8; 32] = *eph_hasher.finalize().as_bytes();
         let mcu_eph_pk = x25519_public_key_from_secret(&mcu_eph_sk);
 
         let Some(shared_secret) = x25519_shared_secret(&mcu_eph_sk, &client_eph_pk) else {
@@ -2077,5 +2031,65 @@ mod tests {
         assert!(matches!(err, McuCommandError::DualChannelTorqueRejected(_)));
         assert_eq!(out[0].torque_nm, 0.0);
         assert!(!mcu.is_contactor_energized());
+    }
+
+    #[test]
+    fn v3_blake3_mac_state_matches_standalone_and_enforces_domain_separation() {
+        assert_eq!(
+            MCU_SESSION_PROTOCOL_VERSION,
+            McuSessionProtocolVersion::V3Blake3KeyedMac
+        );
+        assert_eq!(MCU_SESSION_PROTOCOL_VERSION.as_u8(), 3);
+
+        let keys = McuSessionKeys {
+            req_key: [0x11; 32],
+            rcpt_key: [0x22; 32],
+        };
+        let session_id = 42u64;
+        let seq = 7u64;
+        let intent_digest = [0xAB; 32];
+        let mut joints = [JointActuationCommand::default(); DOF_COUNT];
+        joints[0].joint_index = 0;
+        joints[0].torque_nm = 12.5;
+        joints[3].joint_index = 3;
+        joints[3].velocity_radps = 1.75;
+
+        let state = McuSessionMacState::new(session_id, &keys);
+        let req_mac_state = state.compute_request_mac(seq, &intent_digest, &joints);
+        let req_mac_standalone = compute_mcu_session_request_mac(
+            &keys.req_key,
+            session_id,
+            seq,
+            &intent_digest,
+            &joints,
+        );
+        assert_eq!(req_mac_state, req_mac_standalone);
+
+        // Chave de recibo não pode forjar MAC de requisição (separação direcional).
+        let wrong_dir_mac = compute_mcu_session_request_mac(
+            &keys.rcpt_key,
+            session_id,
+            seq,
+            &intent_digest,
+            &joints,
+        );
+        assert_ne!(req_mac_state, wrong_dir_mac);
+
+        let receipt = EtherCatMailboxReceipt {
+            cycle_seq: 99,
+            mcu_uptime_ms: 1_234,
+            intent_digest,
+            stage: WatchdogStage::Nominal,
+            estop_tripped: false,
+            contactor_energized: true,
+            clamped_joints_count: 1,
+            actuation_permitted: true,
+            mcu_signature: [0u8; 64],
+        };
+        let rcpt_mac_state = state.compute_receipt_mac(&receipt);
+        let rcpt_mac_standalone =
+            compute_mcu_session_receipt_mac(&keys.rcpt_key, session_id, &receipt);
+        assert_eq!(rcpt_mac_state, rcpt_mac_standalone);
+        assert_ne!(&rcpt_mac_state[..32], &rcpt_mac_state[32..]);
     }
 }

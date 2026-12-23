@@ -1,13 +1,15 @@
 //! Página compartilhada de 64 bytes para espelhamento cross-process do kill switch global.
 //!
-//! Mantém `#![deny(unsafe_code)]` usando `pread`/`pwrite` (`FileExt::read_exact_at` /
-//! `write_all_at`) em arquivo compartilhado de 64 bytes (`MAGIC + versão + estado + epoch +
-//! updated_at_ns + CRC32C`), permitindo leitura `O(1)` lock-free no Gate 0 de
+//! Usa mapeamento compartilhado somente-leitura (`mmap(MAP_SHARED, PROT_READ)`) isolado
+//! em [`crate::kill_switch_mmap`] com leitura atômica zero-syscall de 64 bits
+//! (`epoch || state` e cache line completa de 8 palavras `AtomicU64` + validação `CRC32C`),
+//! permitindo leitura `O(1)` lock-free e sem syscalls no Gate 0 de
 //! `AuthorizedActionExecutor::execute` e acionamento imediato por processos supervisores
 //! externos em conjunto com SQLite em `PRAGMA locking_mode = NORMAL`.
 
 use crate::authorized_action_executor::crc32c;
 use crate::broker_sqlite::{AuthenticatedOperator, GlobalKillSwitchState};
+use crate::kill_switch_mmap::MappedKillSwitchPage;
 use crate::kill_switch_model::{evaluate_kill_switch, ObservedKillSwitch};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::fs::{File, OpenOptions};
@@ -98,24 +100,11 @@ fn write_page_at(file: &File, buf: &[u8; KS_SHM_PAGE_BYTES]) -> std::io::Result<
     file.write_all_at(buf, 0)
 }
 
-#[cfg(unix)]
-fn read_page_at(file: &File, buf: &mut [u8; KS_SHM_PAGE_BYTES]) -> std::io::Result<()> {
-    use std::os::unix::fs::FileExt;
-    file.read_exact_at(buf, 0)
-}
-
 #[cfg(not(unix))]
 fn write_page_at(mut file: &File, buf: &[u8; KS_SHM_PAGE_BYTES]) -> std::io::Result<()> {
     use std::io::{Seek, SeekFrom, Write};
     file.seek(SeekFrom::Start(0))?;
     file.write_all(buf)
-}
-
-#[cfg(not(unix))]
-fn read_page_at(mut file: &File, buf: &mut [u8; KS_SHM_PAGE_BYTES]) -> std::io::Result<()> {
-    use std::io::{Read, Seek, SeekFrom};
-    file.seek(SeekFrom::Start(0))?;
-    file.read_exact(buf)
 }
 
 fn is_monotonic_transition_allowed(
@@ -162,8 +151,21 @@ fn encode_page(state: u8, epoch: u64, updated_at_ns: i64) -> [u8; KS_SHM_PAGE_BY
     buf[12] = state;
     buf[16..24].copy_from_slice(&epoch.to_le_bytes());
     buf[24..32].copy_from_slice(&updated_at_ns.to_le_bytes());
+    if let Some(packed) = pack_epoch_state(state, epoch) {
+        buf[KS_SHM_PACKED_OFFSET..KS_SHM_PACKED_OFFSET + 8].copy_from_slice(&packed.to_le_bytes());
+    }
     let checksum = crc32c(&buf[0..60]);
     buf[60..64].copy_from_slice(&checksum.to_le_bytes());
+    buf
+}
+
+#[inline]
+fn words_to_page_bytes(words: &[u64; KS_SHM_PAGE_WORDS]) -> [u8; KS_SHM_PAGE_BYTES] {
+    let mut buf = [0u8; KS_SHM_PAGE_BYTES];
+    for (idx, word) in words.iter().enumerate() {
+        let start = idx * 8;
+        buf[start..start + 8].copy_from_slice(&word.to_le_bytes());
+    }
     buf
 }
 
@@ -190,13 +192,26 @@ fn decode_page(buf: &[u8; KS_SHM_PAGE_BYTES]) -> Result<(u8, u64, i64), String> 
     }
     let epoch = u64::from_le_bytes(buf[16..24].try_into().unwrap());
     let updated_at_ns = i64::from_le_bytes(buf[24..32].try_into().unwrap());
+    let packed = u64::from_le_bytes(
+        buf[KS_SHM_PACKED_OFFSET..KS_SHM_PACKED_OFFSET + 8]
+            .try_into()
+            .unwrap(),
+    );
+    if packed != 0 && unpack_epoch_state(packed) != Some((state, epoch)) {
+        return Err(
+            "palavra atômica empacotada (epoch || state) inconsistente na página compartilhada do kill switch"
+                .into(),
+        );
+    }
     Ok((state, epoch, updated_at_ns))
 }
 
-/// Espelho compartilhado de 64 bytes (`kill_switch_state`, `epoch`, `CRC32C`) entre processos.
+/// Espelho compartilhado de 64 bytes (`kill_switch_state`, `epoch`, `CRC32C`) entre processos,
+/// lido em espaço de usuário sem syscalls via página mapeada (`MappedKillSwitchPage`).
 pub struct KillSwitchShm {
     path: PathBuf,
     file: File,
+    page: MappedKillSwitchPage,
 }
 
 impl KillSwitchShm {
@@ -232,35 +247,35 @@ impl KillSwitchShm {
             )
         })?;
 
-        let shm = Self { path, file };
-        {
-            let _lock = FileLockGuard::acquire(&shm.file).map_err(|e| e.to_string())?;
-            let meta_len = shm
-                .file
+        let page = {
+            let _lock = FileLockGuard::acquire(&file).map_err(|e| e.to_string())?;
+            let meta_len = file
                 .metadata()
                 .map_err(|e| {
                     format!("falha ao inspecionar metadados da página do kill switch: {e}")
                 })?
                 .len();
             if meta_len == 0 {
-                shm.file
-                    .set_len(KS_SHM_PAGE_BYTES as u64)
+                file.set_len(KS_SHM_PAGE_BYTES as u64)
                     .map_err(|e| format!("falha ao alocar página de 64B do kill switch: {e}"))?;
-                let page = encode_page(initial_state, initial_epoch, initial_updated_at_ns);
-                write_page_at(&shm.file, &page).map_err(|e| {
+                let page_bytes = encode_page(initial_state, initial_epoch, initial_updated_at_ns);
+                write_page_at(&file, &page_bytes).map_err(|e| {
                     format!("falha ao gravar página compartilhada do kill switch: {e}")
                 })?;
-                shm.file.sync_data().map_err(|e| {
+                file.sync_data().map_err(|e| {
                     format!("falha no fdatasync da página compartilhada do kill switch: {e}")
                 })?;
+                MappedKillSwitchPage::map_readonly(&file).map_err(|e| {
+                    format!("falha ao mapear página compartilhada do kill switch: {e}")
+                })?
             } else {
                 if meta_len < KS_SHM_PAGE_BYTES as u64 {
                     return Err("página compartilhada do kill switch truncada (< 64 bytes)".into());
                 }
-                let mut buf = [0u8; KS_SHM_PAGE_BYTES];
-                read_page_at(&shm.file, &mut buf).map_err(|e| {
-                    format!("falha de leitura na página compartilhada do kill switch: {e}")
+                let mapped = MappedKillSwitchPage::map_readonly(&file).map_err(|e| {
+                    format!("falha ao mapear página compartilhada do kill switch: {e}")
                 })?;
+                let buf = words_to_page_bytes(&mapped.read_page_words());
                 let (existing_state, existing_epoch, _) = decode_page(&buf)?;
                 if is_monotonic_transition_allowed(
                     existing_state,
@@ -269,17 +284,19 @@ impl KillSwitchShm {
                     initial_epoch,
                 ) && (initial_epoch > existing_epoch || initial_state != existing_state)
                 {
-                    let page = encode_page(initial_state, initial_epoch, initial_updated_at_ns);
-                    write_page_at(&shm.file, &page).map_err(|e| {
+                    let page_bytes =
+                        encode_page(initial_state, initial_epoch, initial_updated_at_ns);
+                    write_page_at(&file, &page_bytes).map_err(|e| {
                         format!("falha ao gravar página compartilhada do kill switch: {e}")
                     })?;
-                    shm.file.sync_data().map_err(|e| {
+                    file.sync_data().map_err(|e| {
                         format!("falha no fdatasync da página compartilhada do kill switch: {e}")
                     })?;
                 }
+                mapped
             }
-        }
-        Ok(shm)
+        };
+        Ok(Self { path, file, page })
     }
 
     /// Abre uma página compartilhada existente sem reinicializar o conteúdo.
@@ -295,7 +312,10 @@ impl KillSwitchShm {
                     path.display()
                 )
             })?;
-        let shm = Self { path, file };
+        let page = MappedKillSwitchPage::map_readonly(&file).map_err(|e| {
+            format!("falha ao mapear página compartilhada existente do kill switch: {e}")
+        })?;
+        let shm = Self { path, file, page };
         let _ = shm.read_state()?;
         Ok(shm)
     }
@@ -304,27 +324,28 @@ impl KillSwitchShm {
         &self.path
     }
 
-    /// Leitura `O(1)` lock-free em espaço de usuário via `pread` com validação CRC32C.
+    /// Retorna o leitor zero-syscall subjacente ([`KillSwitchPageReader`]).
+    #[inline]
+    pub fn page_reader(&self) -> &dyn KillSwitchPageReader {
+        &self.page
+    }
+
+    /// Leitura `O(1)` lock-free e zero-syscall em espaço de usuário via página mapeada
+    /// (`AtomicU64::load(Acquire)`) com validação `CRC32C` e consistência da palavra `epoch || state`.
     ///
     /// Retenta brevemente até 3 vezes em caso de escrita concorrente cross-process
     /// antes de falhar fechado (`Err`).
     #[inline]
     pub fn read_state(&self) -> Result<(u8, u64), String> {
-        let mut buf = [0u8; KS_SHM_PAGE_BYTES];
         let mut last_err = String::new();
         for _ in 0..3 {
-            match read_page_at(&self.file, &mut buf) {
-                Ok(()) => match decode_page(&buf) {
-                    Ok((state, epoch, _updated_at_ns)) => return Ok((state, epoch)),
-                    Err(e) => {
-                        last_err = e;
-                        std::hint::spin_loop();
-                    }
-                },
+            let words = self.page.read_page_words();
+            let buf = words_to_page_bytes(&words);
+            match decode_page(&buf) {
+                Ok((state, epoch, _updated_at_ns)) => return Ok((state, epoch)),
                 Err(e) => {
-                    return Err(format!(
-                        "falha de leitura na página compartilhada do kill switch: {e}"
-                    ));
+                    last_err = e;
+                    std::hint::spin_loop();
                 }
             }
         }
@@ -346,14 +367,8 @@ impl KillSwitchShm {
             )));
         }
         let _lock = FileLockGuard::acquire(&self.file)?;
-        let mut current_buf = [0u8; KS_SHM_PAGE_BYTES];
-        read_page_at(&self.file, &mut current_buf).map_err(|e| {
-            KillSwitchShmError::Io(format!(
-                "falha ao ler página compartilhada do kill switch antes da escrita: {e}"
-            ))
-        })?;
-        let (current_state, current_epoch, _) =
-            decode_page(&current_buf).map_err(KillSwitchShmError::Corrupted)?;
+        let (current_state, current_epoch) =
+            self.read_state().map_err(KillSwitchShmError::Corrupted)?;
         if !is_monotonic_transition_allowed(current_state, current_epoch, state, epoch) {
             return Err(KillSwitchShmError::StaleEpochRejected {
                 current_epoch,
@@ -544,6 +559,46 @@ mod tests {
         shm.write_state_monotonic(KS_SHM_DISENGAGED, 11, 14_000)
             .expect("disengage com epoch estritamente maior deve ser aceito");
         assert_eq!(shm.read_state().unwrap(), (KS_SHM_DISENGAGED, 11));
+        assert_eq!(
+            unpack_epoch_state(shm.page_reader().read_packed_epoch_state()),
+            Some((KS_SHM_DISENGAGED, 11))
+        );
+
+        let _ = std::fs::remove_file(&shm_path);
+    }
+
+    #[test]
+    fn mapped_page_observes_external_writer_and_rejects_packed_mismatch() {
+        let shm_path = temp_shm_path("mmap-external");
+        let reader_shm = KillSwitchShm::open_or_init(&shm_path, KS_SHM_DISENGAGED, 1, 1_000)
+            .expect("abertura inicial do SHM");
+        let writer_shm = KillSwitchShm::open_existing(&shm_path).expect("abertura externa do SHM");
+
+        writer_shm
+            .write_state_monotonic(KS_SHM_ENGAGED, 2, 2_000)
+            .expect("escrita externa monotônica");
+        assert_eq!(
+            reader_shm.read_state().unwrap(),
+            (KS_SHM_ENGAGED, 2),
+            "leitura zero-syscall via mmap deve refletir escrita externa imediatamente"
+        );
+        assert_eq!(
+            unpack_epoch_state(reader_shm.page_reader().read_packed_epoch_state()),
+            Some((KS_SHM_ENGAGED, 2))
+        );
+
+        // Página com palavra empacotada inconsistente (mas CRC32C válido) deve falhar fechado.
+        let mut tampered = encode_page(KS_SHM_DISENGAGED, 3, 3_000);
+        let forged_packed = pack_epoch_state(KS_SHM_ENGAGED, 99).unwrap();
+        tampered[KS_SHM_PACKED_OFFSET..KS_SHM_PACKED_OFFSET + 8]
+            .copy_from_slice(&forged_packed.to_le_bytes());
+        let crc = crc32c(&tampered[0..60]);
+        tampered[60..64].copy_from_slice(&crc.to_le_bytes());
+        write_page_at(&writer_shm.file, &tampered).unwrap();
+        assert!(
+            reader_shm.read_state().is_err(),
+            "divergência entre palavra empacotada (epoch || state) e cabeçalho deve falhar fechado"
+        );
 
         let _ = std::fs::remove_file(&shm_path);
     }
