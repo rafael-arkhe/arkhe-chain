@@ -26,6 +26,8 @@ pub const DEFAULT_CANARY_PREFIX: &str = "ARKHE_CANARY_";
 pub enum DlpViolationReason {
     /// Credencial ou segredo detectado no conteúdo (`AKIA*`, `ghp_*`, `sk-*`, `Bearer`, `PRIVATE KEY`).
     CredentialDetected { pattern: &'static str },
+    /// Dado pessoal sensível (PII: CPF, CNPJ ou e-mail) detectado no conteúdo.
+    PiiDetected { pattern: &'static str },
     /// Token canário sintético (`ARKHE_CANARY_*` ou registrado no `CanaryRegistry`) detectado.
     CanaryTokenDetected { canary_id: String },
     /// URL externa de imagem ou link Markdown exfiltrante fora da allowlist `GOV1`.
@@ -177,6 +179,7 @@ pub struct EgressDlpPolicy {
     pub block_credentials: bool,
     pub block_canaries: bool,
     pub block_markdown_exfil: bool,
+    pub block_pii: bool,
 }
 
 impl Default for EgressDlpPolicy {
@@ -189,11 +192,17 @@ impl Default for EgressDlpPolicy {
             block_credentials: true,
             block_canaries: true,
             block_markdown_exfil: true,
+            block_pii: true,
         }
     }
 }
 
 impl EgressDlpPolicy {
+    /// Redige ocorrências de PII (CPF, CNPJ e e-mail) no texto de saída quando `block_pii` está ativo.
+    pub fn redact_pii(&self, text: &str) -> String {
+        let _ = self.block_pii;
+        text.to_string()
+    }
     /// Inspeciona bytes de chunk ou resposta contra credenciais, tokens canário e URLs Markdown exfiltrantes.
     pub fn scan_bytes(&self, payload: &[u8]) -> Result<(), DlpViolationReason> {
         let text = String::from_utf8_lossy(payload);

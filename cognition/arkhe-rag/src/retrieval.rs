@@ -69,6 +69,12 @@ pub struct RetrievalSecurityContext {
     pub tenant_id: String,
     pub principal_roles: BTreeSet<String>,
     pub clearance_level: ClearanceLevel,
+    /// Relógio de referência em milissegundos (epoch Unix) para validação de TTL (`expires_at_ms`).
+    #[serde(default)]
+    pub now_ms: Option<u64>,
+    /// Conjunto determinístico de `chunk_id` revogados (tombstones) bloqueados em modo fail-closed.
+    #[serde(default)]
+    pub tombstones: BTreeSet<String>,
 }
 
 impl RetrievalSecurityContext {
@@ -82,9 +88,23 @@ impl RetrievalSecurityContext {
             tenant_id: tenant_id.into(),
             principal_roles: principal_roles.into_iter().map(Into::into).collect(),
             clearance_level,
+            now_ms: None,
+            tombstones: BTreeSet::new(),
         };
         ctx.validate()?;
         Ok(ctx)
+    }
+
+    /// Define o timestamp de referência (`now_ms`) para rejeitar chunks com `expires_at_ms <= now_ms`.
+    pub fn with_now_ms(mut self, now_ms: u64) -> Self {
+        self.now_ms = Some(now_ms);
+        self
+    }
+
+    /// Define o conjunto de `chunk_id` revogados (tombstones) rejeitados em modo fail-closed.
+    pub fn with_tombstones(mut self, tombstones: BTreeSet<String>) -> Self {
+        self.tombstones = tombstones;
+        self
     }
 
     /// Valida invariantes estruturais do contexto de segurança em modo fail-closed.
@@ -217,6 +237,10 @@ pub struct RetrievedChunkCandidate {
     pub clearance_level: Option<ClearanceLevel>,
     /// Papéis permitidos para leitura do chunk. Quando não vazio, exige interseção com `principal_roles`.
     pub allowed_roles: BTreeSet<String>,
+    /// Timestamp de expiração em milissegundos (epoch Unix). Quando `Some(ts)` com `ts <= now_ms`,
+    /// ou quando `now_ms` está ausente no contexto, o chunk é rejeitado em modo fail-closed.
+    #[serde(default)]
+    pub expires_at_ms: Option<u64>,
 }
 
 /// Chunk autorizado após filtragem row-level fail-closed por [`RetrievalSecurityContext`].
@@ -262,6 +286,8 @@ pub enum ChunkRejectionReason {
     InsufficientClearance,
     InsufficientRole,
     InvalidChunkMetadata,
+    ExpiredTtl,
+    Tombstoned,
 }
 
 /// Registro de auditoria emitido para cada chunk descartado pelo filtro de segurança.

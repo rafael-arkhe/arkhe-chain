@@ -310,6 +310,7 @@ fn rag_retrieval_denies_cross_tenant_and_insufficient_clearance_chunks() {
             tenant_id: Some("tenant-alpha".into()),
             clearance_level: Some(ClearanceLevel::Public),
             allowed_roles: BTreeSet::new(),
+            expires_at_ms: None,
         },
         // 2) Chunk legítimo com papel exigido presente em principal_roles
         RetrievedChunkCandidate {
@@ -319,6 +320,7 @@ fn rag_retrieval_denies_cross_tenant_and_insufficient_clearance_chunks() {
             tenant_id: Some("tenant-alpha".into()),
             clearance_level: Some(ClearanceLevel::Internal),
             allowed_roles: BTreeSet::from(["analyst".to_string()]),
+            expires_at_ms: None,
         },
         // 3) Cross-tenant: tenant distinto deve ser descartado fail-closed
         RetrievedChunkCandidate {
@@ -328,6 +330,7 @@ fn rag_retrieval_denies_cross_tenant_and_insufficient_clearance_chunks() {
             tenant_id: Some("tenant-beta".into()),
             clearance_level: Some(ClearanceLevel::Public),
             allowed_roles: BTreeSet::new(),
+            expires_at_ms: None,
         },
         // 4) Sem tenant_id (None) deve ser descartado fail-closed
         RetrievedChunkCandidate {
@@ -337,6 +340,7 @@ fn rag_retrieval_denies_cross_tenant_and_insufficient_clearance_chunks() {
             tenant_id: None,
             clearance_level: Some(ClearanceLevel::Public),
             allowed_roles: BTreeSet::new(),
+            expires_at_ms: None,
         },
         // 5) Com tenant_id vazio/espaços deve ser descartado fail-closed
         RetrievedChunkCandidate {
@@ -346,6 +350,7 @@ fn rag_retrieval_denies_cross_tenant_and_insufficient_clearance_chunks() {
             tenant_id: Some("   ".into()),
             clearance_level: Some(ClearanceLevel::Public),
             allowed_roles: BTreeSet::new(),
+            expires_at_ms: None,
         },
         // 6) Clearance acima do nível do contexto (Confidential > Internal) deve ser descartado
         RetrievedChunkCandidate {
@@ -355,6 +360,7 @@ fn rag_retrieval_denies_cross_tenant_and_insufficient_clearance_chunks() {
             tenant_id: Some("tenant-alpha".into()),
             clearance_level: Some(ClearanceLevel::Confidential),
             allowed_roles: BTreeSet::new(),
+            expires_at_ms: None,
         },
         // 7) Sem clearance_level (None) deve ser descartado fail-closed
         RetrievedChunkCandidate {
@@ -364,6 +370,7 @@ fn rag_retrieval_denies_cross_tenant_and_insufficient_clearance_chunks() {
             tenant_id: Some("tenant-alpha".into()),
             clearance_level: None,
             allowed_roles: BTreeSet::new(),
+            expires_at_ms: None,
         },
         // 8) Papel restrito incompatível com principal_roles deve ser descartado
         RetrievedChunkCandidate {
@@ -373,6 +380,7 @@ fn rag_retrieval_denies_cross_tenant_and_insufficient_clearance_chunks() {
             tenant_id: Some("tenant-alpha".into()),
             clearance_level: Some(ClearanceLevel::Internal),
             allowed_roles: BTreeSet::from(["legal-admin".to_string()]),
+            expires_at_ms: None,
         },
         // 9) Score não finito deve ser descartado fail-closed
         RetrievedChunkCandidate {
@@ -382,6 +390,7 @@ fn rag_retrieval_denies_cross_tenant_and_insufficient_clearance_chunks() {
             tenant_id: Some("tenant-alpha".into()),
             clearance_level: Some(ClearanceLevel::Public),
             allowed_roles: BTreeSet::new(),
+            expires_at_ms: None,
         },
     ];
 
@@ -432,6 +441,8 @@ fn rag_retrieval_denies_cross_tenant_and_insufficient_clearance_chunks() {
         tenant_id: "   ".into(),
         principal_roles: BTreeSet::from(["analyst".to_string()]),
         clearance_level: ClearanceLevel::Public,
+        now_ms: None,
+        tombstones: BTreeSet::new(),
     };
     assert_eq!(
         filter_authorized_chunks(&empty_tenant_ctx, &candidates).unwrap_err(),
@@ -447,6 +458,8 @@ fn rag_retrieval_denies_cross_tenant_and_insufficient_clearance_chunks() {
         tenant_id: "tenant-alpha".into(),
         principal_roles: BTreeSet::from([" ".to_string()]),
         clearance_level: ClearanceLevel::Public,
+        now_ms: None,
+        tombstones: BTreeSet::new(),
     };
     assert_eq!(
         filter_authorized_chunks(&invalid_role_ctx, &candidates).unwrap_err(),
