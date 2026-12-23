@@ -29,7 +29,7 @@
             "name": "Idempotency-Key",
             "in": "header",
             "required": false,
-            "description": "Optional client-generated idempotency key (1..=128 ASCII chars) enabling deterministic persisted replay and 409 Conflict detection on payload mismatch.",
+            "description": "Optional client-generated idempotency key (1..=128 ASCII printable non-whitespace chars) enabling deterministic persisted replay and 409 Conflict detection on payload mismatch.",
             "schema": {
               "type": "string",
               "minLength": 1,
@@ -59,7 +59,7 @@
             }
           },
           "400": {
-            "description": "Invalid digest, mismatched MMR root, or invalid snapshot checkpoint",
+            "description": "Invalid digest, mismatched MMR root, invalid Idempotency-Key, or invalid snapshot checkpoint",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -88,8 +88,18 @@
               }
             }
           },
+          "422": {
+            "description": "Offline cryptographic verification failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
           "503": {
-            "description": "External KMS, TSA, storage, or anchoring rail unavailable",
+            "description": "External KMS, TSA, revocation, storage, or anchoring rail unavailable",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -205,6 +215,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Custody storage dependency unavailable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           }
         }
       }
@@ -284,6 +304,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "External anchoring rail or storage dependency unavailable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           }
         }
       }
@@ -355,6 +385,16 @@
           },
           "404": {
             "description": "Custody proof not found for tenant",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "KMS signing or storage dependency unavailable",
             "content": {
               "application/problem+json": {
                 "schema": {

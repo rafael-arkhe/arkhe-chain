@@ -11,7 +11,13 @@ import tomllib
 import unittest
 from pathlib import Path
 
-from scripts import check_architecture_registry, dev_doctor, scaffold, scaffold_register
+from scripts import (
+    check_architecture,
+    check_architecture_registry,
+    dev_doctor,
+    scaffold,
+    scaffold_register,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FAKE_SHA = "a" * 40
@@ -53,7 +59,7 @@ class TestScaffoldRegisterRust(unittest.TestCase):
             self.assertEqual(result.kind, "rust")
             self.assertEqual(
                 result.updated_files,
-                ["Cargo.toml", "config/architecture.json", "architecture-registry.toml"],
+                ["Cargo.toml", "architecture-registry.toml"],
             )
             self.assertEqual(result.registry_section, "domain_crates")
 
@@ -66,7 +72,7 @@ class TestScaffoldRegisterRust(unittest.TestCase):
             arch_data = json.loads(
                 (repo / "config" / "architecture.json").read_text(encoding="utf-8")
             )
-            self.assertIn("integration/arkhe-sample-bridge", arch_data["rust_members"])
+            self.assertNotIn("rust_members", arch_data)
 
             # O architecture-registry.toml resultante deve passar no validador oficial!
             reg_data = check_architecture_registry.load_registry(
@@ -135,7 +141,7 @@ class TestScaffoldRegisterRust(unittest.TestCase):
             self.assertTrue(result.dry_run)
             self.assertEqual(
                 result.updated_files,
-                ["Cargo.toml", "config/architecture.json", "architecture-registry.toml"],
+                ["Cargo.toml", "architecture-registry.toml"],
             )
             self.assertEqual((repo / "Cargo.toml").read_text(encoding="utf-8"), before_cargo)
             self.assertEqual(
@@ -152,6 +158,7 @@ class TestScaffoldRegisterRust(unittest.TestCase):
     ) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = _make_fake_repo(Path(td))
+            before_arch = (repo / "config" / "architecture.json").read_text(encoding="utf-8")
             crate_dir = repo / "integration" / "arkhe-sync-sample"
             crate_dir.mkdir(parents=True)
             (crate_dir / "Cargo.toml").write_text(
@@ -163,7 +170,7 @@ class TestScaffoldRegisterRust(unittest.TestCase):
                 repo_root=repo,
                 crate_name="arkhe-sync-sample",
                 canonical_path="integration/arkhe-sync-sample",
-                description="Crate de teste para paridade com config/architecture.json",
+                description="Crate de teste para paridade com architecture-registry.toml",
                 layer="integration",
                 registry_section="domain_crates",
                 min_rev=FAKE_SHA,
@@ -171,31 +178,38 @@ class TestScaffoldRegisterRust(unittest.TestCase):
 
             self.assertEqual(
                 result.updated_files,
-                ["Cargo.toml", "config/architecture.json", "architecture-registry.toml"],
+                ["Cargo.toml", "architecture-registry.toml"],
             )
 
             cargo_data = tomllib.loads((repo / "Cargo.toml").read_text(encoding="utf-8"))
             arch_data = json.loads(
                 (repo / "config" / "architecture.json").read_text(encoding="utf-8")
             )
-            self.assertIn("integration/arkhe-sync-sample", arch_data["rust_members"])
-            self.assertEqual(cargo_data["workspace"]["members"], arch_data["rust_members"])
+            self.assertNotIn("rust_members", arch_data)
+            self.assertEqual(
+                (repo / "config" / "architecture.json").read_text(encoding="utf-8"),
+                before_arch,
+            )
+            derived = check_architecture.derive_rust_members(repo)
+            self.assertIn("integration/arkhe-sync-sample", derived)
+            self.assertEqual(cargo_data["workspace"]["members"], derived)
+            self.assertEqual(check_architecture.check_rust_members_against_registry(repo), [])
 
-            # Fail-closed quando config/architecture.json contém JSON inválido (sem mutar Cargo.toml)
+            # Fail-closed quando architecture-registry.toml contém TOML inválido (sem mutar Cargo.toml)
             before_cargo = (repo / "Cargo.toml").read_text(encoding="utf-8")
-            (repo / "config" / "architecture.json").write_text("{json invalido", encoding="utf-8")
-            bad_crate_dir = repo / "integration" / "arkhe-bad-json"
+            (repo / "architecture-registry.toml").write_text("[toml invalido", encoding="utf-8")
+            bad_crate_dir = repo / "integration" / "arkhe-bad-toml"
             bad_crate_dir.mkdir(parents=True)
             (bad_crate_dir / "Cargo.toml").write_text(
-                '[package]\nname = "arkhe-bad-json"\nversion = "0.1.0"\nedition = "2021"\n',
+                '[package]\nname = "arkhe-bad-toml"\nversion = "0.1.0"\nedition = "2021"\n',
                 encoding="utf-8",
             )
-            with self.assertRaises(scaffold_register.RegistrationError):
+            with self.assertRaises((scaffold_register.RegistrationError, tomllib.TOMLDecodeError)):
                 scaffold_register.register_rust_crate(
                     repo_root=repo,
-                    crate_name="arkhe-bad-json",
-                    canonical_path="integration/arkhe-bad-json",
-                    description="Deve falhar fechado com JSON corrompido",
+                    crate_name="arkhe-bad-toml",
+                    canonical_path="integration/arkhe-bad-toml",
+                    description="Deve falhar fechado com TOML corrompido",
                     layer="integration",
                     min_rev=FAKE_SHA,
                 )

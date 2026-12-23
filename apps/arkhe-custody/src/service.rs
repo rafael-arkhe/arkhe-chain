@@ -1054,11 +1054,14 @@ fn error_response(err: CustodyError) -> Response {
             "invalid_request",
             "Requisição de custódia inválida.",
         ),
-        CustodyError::SnapshotCheckpoint(_) => ProblemDetails::new(
-            StatusCode::BAD_REQUEST,
-            "invalid_snapshot_checkpoint",
-            "Falha na verificação do checkpoint assinado de snapshot.",
-        ),
+        CustodyError::SnapshotCheckpoint(internal) => {
+            tracing::warn!(error = %internal, "falha na verificação do checkpoint assinado de snapshot");
+            ProblemDetails::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_snapshot_checkpoint",
+                "Falha na verificação do checkpoint assinado de snapshot.",
+            )
+        }
         CustodyError::NotFound(_) => ProblemDetails::new(
             StatusCode::NOT_FOUND,
             "proof_not_found",
@@ -1069,11 +1072,14 @@ fn error_response(err: CustodyError) -> Response {
             "idempotency_key_conflict",
             "Idempotency-Key já utilizada com payload divergente.",
         ),
-        CustodyError::Verification(_) => ProblemDetails::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "verification_failed",
-            "Falha na verificação criptográfica offline da prova de custódia.",
-        ),
+        CustodyError::Verification(internal) => {
+            tracing::warn!(error = %internal, "falha na verificação criptográfica offline da prova de custódia");
+            ProblemDetails::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "verification_failed",
+                "Falha na verificação criptográfica offline da prova de custódia.",
+            )
+        }
         CustodyError::Kms(internal) => {
             tracing::error!(error = %internal, "falha interna no trilho KMS de custódia");
             ProblemDetails::new(
@@ -1214,11 +1220,11 @@ fn extract_idempotency_key_header(headers: &HeaderMap) -> Result<Option<String>,
         .into_response());
     };
     let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed.len() > 128 {
+    if trimmed.is_empty() || trimmed.len() > 128 || !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
         return Err(ProblemDetails::new(
             StatusCode::BAD_REQUEST,
             "invalid_idempotency_key",
-            "Cabeçalho Idempotency-Key deve ter entre 1 e 128 caracteres.",
+            "Cabeçalho Idempotency-Key deve ter entre 1 e 128 caracteres ASCII imprimíveis sem espaços.",
         )
         .into_response());
     }

@@ -1,7 +1,14 @@
 import { mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import {
+  DEFAULT_CSP_RETENTION_DAYS,
+  createRetentionPolicy,
+  normalizeNowMs,
+  purgeExpiredRecords,
+} from './lgpd-retention.mjs';
 
+export { DEFAULT_CSP_RETENTION_DAYS };
 export const DEDUP_WINDOW_MS = 10 * 60 * 1000;
 export const MAX_SUMMARY_PATTERNS_PER_DAY = 512;
 export const LOW_VOLUME_THRESHOLD = 5;
@@ -9,6 +16,25 @@ export const PROMOTION_WINDOW_DAYS = 7;
 export const DAY_MS = 24 * 60 * 60 * 1000;
 export const MAX_CSP_REPORT_BYTES = 64 * 1024;
 export const MAX_REPORTS_PER_BATCH = 64;
+
+export const cspRetentionPolicies = Object.freeze([
+  createRetentionPolicy({
+    id: 'csp-report-summaries-ttl',
+    scope: 'csp-reports',
+    table: 'csp_report_summaries',
+    policyStatus: 'enforced',
+    strategy: 'delete',
+    retentionDays: DEFAULT_CSP_RETENTION_DAYS,
+  }),
+  createRetentionPolicy({
+    id: 'csp-report-days-ttl',
+    scope: 'csp-reports',
+    table: 'csp_report_days',
+    policyStatus: 'enforced',
+    strategy: 'delete',
+    retentionDays: DEFAULT_CSP_RETENTION_DAYS,
+  }),
+]);
 
 const EXTENSION_SCHEMES = [
   'chrome-extension://',
@@ -362,7 +388,7 @@ export function resolveCspDataDir(dataDir) {
   return resolve(process.cwd(), 'ops/local/intra');
 }
 
-function openCspDb(dataDir) {
+export function openCspDb(dataDir) {
   const dir = resolveCspDataDir(dataDir);
   const existing = dbPool.get(dir);
   if (existing) return existing;
@@ -546,11 +572,60 @@ export function persistSummaryRecord(report, selfOrigin, options = {}) {
   }
 }
 
+export function pruneExpiredCspReports(
+  dbOrOptions,
+  retentionDays = DEFAULT_CSP_RETENTION_DAYS,
+  nowIso = new Date().toISOString(),
+) {
+  if (typeof retentionDays !== 'number' || !Number.isFinite(retentionDays) || retentionDays <= 0) {
+    throw new RangeError('retentionDays deve ser um número positivo.');
+  }
+  const nowMs = normalizeNowMs(nowIso);
+  const cutoffMs = nowMs - Math.trunc(retentionDays * DAY_MS);
+  const cutoffDay = utcDayOf(cutoffMs);
+  const db =
+    dbOrOptions && typeof dbOrOptions.prepare === 'function'
+      ? dbOrOptions
+      : typeof dbOrOptions === 'string'
+        ? openCspDb(dbOrOptions)
+        : openCspDb(dbOrOptions?.dataDir);
+
+  return purgeExpiredRecords(db, {
+    scope: 'csp-reports',
+    policyStatus: 'enforced',
+    nowMs,
+    cutoffMs,
+    cutoffDay,
+    targets: [
+      {
+        table: 'csp_report_summaries',
+        whereSql: 'day < ? OR last_seen < ?',
+        params: [cutoffDay, cutoffMs],
+        skipIfMissing: true,
+      },
+      {
+        table: 'csp_report_days',
+        whereSql: 'day < ?',
+        params: [cutoffDay],
+        skipIfMissing: true,
+      },
+    ],
+  });
+}
+
 export function ingestCspPayload(raw, selfOrigin, options = {}) {
   const entries = normalizeCspReportPayload(raw);
   const results = [];
   for (const entry of entries) {
     results.push(persistSummaryRecord(entry, selfOrigin, options));
+  }
+  if (entries.length > 0 && options.prune !== false) {
+    const now = typeof options.now === 'number' ? options.now : Date.now();
+    pruneExpiredCspReports(
+      openCspDb(options.dataDir),
+      options.retentionDays ?? DEFAULT_CSP_RETENTION_DAYS,
+      new Date(now).toISOString(),
+    );
   }
   return results;
 }

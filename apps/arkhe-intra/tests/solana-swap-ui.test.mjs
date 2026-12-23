@@ -262,12 +262,14 @@ test('test_solana_swap_verifier_handles_non_json_error_and_stale_tab_race', asyn
   assert.match(comp, /seq !== requestSeqRef\.current/, 'stale responses from previous tab/request must be ignored');
   assert.ok(comp.includes("'AbortError'"), 'aborted fetch errors must be ignored cleanly');
 
-  // 6. Semântica acessível WAI-ARIA tablist / tab / aria-selected nos 3 botões de aba
-  assert.ok(comp.includes('role="tablist"'), 'tab container must expose role="tablist"');
-  assert.equal((comp.match(/role="tab"/g) || []).length, 3, 'all 3 tab buttons must expose role="tab"');
-  assert.ok(comp.includes("aria-selected={tab === 'evaluate'}"), 'evaluate tab must expose aria-selected');
-  assert.ok(comp.includes("aria-selected={tab === 'reconcile'}"), 'reconcile tab must expose aria-selected');
-  assert.ok(comp.includes("aria-selected={tab === 'gateway'}"), 'gateway tab must expose aria-selected');
+  // 6. Semântica acessível WAI-ARIA via @radix-ui/react-tabs (Tabs.Root / Tabs.List / Tabs.Trigger / Tabs.Content)
+  assert.ok(comp.includes('@radix-ui/react-tabs'), 'SolanaSwapVerifier must import @radix-ui/react-tabs');
+  assert.ok(comp.includes('<Tabs.Root'), 'tab container must render <Tabs.Root>');
+  assert.ok(comp.includes('<Tabs.List'), 'tab list must render <Tabs.List>');
+  assert.equal((comp.match(/<Tabs\.Trigger\b/g) || []).length, 3, 'all 3 tabs must render <Tabs.Trigger>');
+  assert.equal((comp.match(/<Tabs\.Content\b/g) || []).length, 3, 'all 3 tab panels must render <Tabs.Content>');
+  assert.equal(comp.includes('role="tablist"'), false, 'manual role="tablist" must be removed in favor of Tabs.List');
+  assert.equal(comp.includes('role="tab"'), false, 'manual role="tab" must be removed in favor of Tabs.Trigger');
 });
 
 function loadSolanaSwapQueryHelpers(compSource) {
@@ -367,46 +369,34 @@ test('SolanaSwapVerifier sincroniza URL, trata teclado no tablist e oferece Copy
   assert.ok(comp.includes('buildSolanaSwapQuery('), 'SolanaSwapVerifier must serialize query state with buildSolanaSwapQuery');
   assert.ok(page.includes('<Suspense'), 'page.tsx must wrap SolanaSwapVerifier in <Suspense> for useSearchParams');
 
-  // 2. Navegação por teclado e relação programática WAI-ARIA Tabs (WCAG 2.2 SC 1.3.1 / 4.1.2)
-  assert.ok(comp.includes('role="tablist"'), 'SolanaSwapVerifier must declare role="tablist"');
-  assert.ok(comp.includes("'ArrowLeft'"), 'tablist must handle ArrowLeft key');
-  assert.ok(comp.includes("'ArrowRight'"), 'tablist must handle ArrowRight key');
-  assert.ok(comp.includes("'Home'"), 'tablist must handle Home key');
-  assert.ok(comp.includes("'End'"), 'tablist must handle End key');
-  assert.ok(comp.includes('onKeyDown='), 'tab buttons must attach onKeyDown handler');
-
-  const tabButtons = comp.match(/<button\b[\s\S]*?<\/button>/g) ?? [];
-  const divOpenTags = comp.match(/<div\b[^>]*>/g) ?? [];
-
-  for (const tabName of ['evaluate', 'reconcile', 'gateway']) {
-    const tabId = `swap-tab-${tabName}`;
-    const panelId = `swap-tabpanel-${tabName}`;
-
-    const tabButton = tabButtons.find((btn) => btn.includes(`id="${tabId}"`));
-    assert.ok(tabButton, `${tabName} tab button must declare id="${tabId}"`);
-    assert.ok(tabButton.includes('role="tab"'), `${tabName} tab button must declare role="tab"`);
-    assert.ok(
-      tabButton.includes(`aria-controls="${panelId}"`),
-      `${tabName} tab button must declare aria-controls="${panelId}"`,
+  // 2. Semântica WAI-ARIA e navegação por teclado delegadas a @radix-ui/react-tabs (WCAG 2.2 SC 1.3.1 / 4.1.2)
+  assert.ok(comp.includes("from '@radix-ui/react-tabs'"), 'SolanaSwapVerifier must import @radix-ui/react-tabs');
+  assert.match(
+    comp,
+    /<Tabs\.Root\s+value=\{tab\}\s+onValueChange=\{/,
+    'Tabs.Root must be controlled via value={tab} and onValueChange',
+  );
+  assert.match(
+    comp,
+    /<Tabs\.List[^>]*aria-label="Modos do verificador Solana Swap"/,
+    'Tabs.List must declare accessible aria-label',
+  );
+  for (const tabValue of ['evaluate', 'reconcile', 'gateway']) {
+    assert.match(
+      comp,
+      new RegExp(`<Tabs\\.Trigger[\\s\\S]*?value="${tabValue}"`),
+      `Tabs.Trigger must be rendered for value="${tabValue}"`,
     );
-    assert.ok(
-      tabButton.includes(`aria-selected={tab === '${tabName}'}`),
-      `${tabName} tab button must expose aria-selected`,
+    assert.match(
+      comp,
+      new RegExp(`<Tabs\\.Content\\s+value="${tabValue}"`),
+      `Tabs.Content (role="tabpanel") must be rendered for value="${tabValue}"`,
     );
-    assert.ok(
-      tabButton.includes(`tabIndex={tab === '${tabName}' ? 0 : -1}`),
-      `${tabName} tab button must use roving tabIndex`,
-    );
-
-    const tabPanelTag = divOpenTags.find((tag) => tag.includes(`id="${panelId}"`));
-    assert.ok(tabPanelTag, `${tabName} tab content must declare id="${panelId}"`);
-    assert.ok(tabPanelTag.includes('role="tabpanel"'), `${tabName} tabpanel must declare role="tabpanel"`);
-    assert.ok(
-      tabPanelTag.includes(`aria-labelledby="${tabId}"`),
-      `${tabName} tabpanel must declare aria-labelledby="${tabId}"`,
-    );
-    assert.ok(tabPanelTag.includes('tabIndex={0}'), `${tabName} tabpanel must declare tabIndex={0}`);
   }
+  assert.equal(comp.includes('role="tablist"'), false, 'orphaned manual role="tablist" must not remain');
+  assert.equal(comp.includes('role="tab"'), false, 'orphaned manual role="tab" must not remain');
+  assert.equal(comp.includes('handleTabKeyDown'), false, 'manual handleTabKeyDown must be removed in favor of Radix Tabs');
+  assert.equal(comp.includes('tabRefs'), false, 'manual tabRefs must be removed in favor of Radix Tabs');
 
   // 3. Ações de copiar (CopyButton) e exportar .json (Blob + createObjectURL + revokeObjectURL)
   assert.ok(comp.includes("from './copy-button'"), 'SolanaSwapVerifier must reuse CopyButton from ./copy-button');

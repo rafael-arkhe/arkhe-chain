@@ -130,28 +130,32 @@ export const CANONICAL_EXAMPLE_SOLANA_SIGNATURE =
                 <button
                   type="button"
                   (click)="requestAirdrop.emit()"
-                  class="flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl bg-teal-600/20 hover:bg-teal-600/30 text-teal-200 border preflight-control-border text-xs font-semibold cursor-pointer">
-                  <mat-icon class="text-sm" aria-hidden="true" svgIcon="savings"></mat-icon>
-                  <span>+1 SOL Airdrop</span>
+                  [disabled]="resolvedWallet().airdropping"
+                  class="flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl bg-teal-600/20 hover:bg-teal-600/30 text-teal-200 border preflight-control-border text-xs font-semibold cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">
+                  <mat-icon class="text-sm" aria-hidden="true" [svgIcon]="resolvedWallet().airdropping ? 'hourglass_top' : 'savings'"></mat-icon>
+                  <span>{{ resolvedWallet().airdropping ? 'Solicitando airdrop…' : '+1 SOL Airdrop' }}</span>
                 </button>
                 <button
                   type="button"
                   (click)="disconnectWallet.emit()"
-                  class="px-3 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium cursor-pointer">
+                  [disabled]="resolvedWallet().airdropping"
+                  class="px-3 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">
                   Desconectar
                 </button>
               } @else {
                 <button
                   type="button"
                   (click)="connectWallet.emit()"
-                  class="flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl bg-teal-700 hover:bg-teal-600 text-white text-xs font-bold shadow-md cursor-pointer">
+                  [disabled]="resolvedWallet().connecting"
+                  class="flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl bg-teal-700 hover:bg-teal-600 text-white text-xs font-bold shadow-md cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">
                   <mat-icon class="text-sm" aria-hidden="true" svgIcon="account_balance_wallet"></mat-icon>
                   <span>Conectar Phantom</span>
                 </button>
                 <button
                   type="button"
                   (click)="generateEphemeralWallet.emit()"
-                  class="flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium border preflight-control-border cursor-pointer">
+                  [disabled]="resolvedWallet().connecting"
+                  class="flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium border preflight-control-border cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">
                   <mat-icon class="text-sm" aria-hidden="true" svgIcon="key"></mat-icon>
                   <span>Gerar Carteira Devnet</span>
                 </button>

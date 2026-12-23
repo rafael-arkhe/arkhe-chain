@@ -18,6 +18,7 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent
 MAKEFILE_PATH = REPO_ROOT / "Makefile"
+WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "openapi-contracts.yml"
 CI_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 PRECOMMIT_CONFIG_PATH = REPO_ROOT / ".pre-commit-config.yaml"
 ASK_SPEC_REL = "apps/arkhe-ask/openapi.json"
@@ -463,6 +464,126 @@ class CheckOpenApiBreakingTest(unittest.TestCase):
         self.assertEqual(payload["status"], "ok")
         self.assertEqual(payload["specs_checked"], 4)
         self.assertEqual(payload["breaking_changes"], [])
+
+
+class TestCheckOpenApiBreaking(unittest.TestCase):
+    """Testes de contrato para o workflow dedicado `.github/workflows/openapi-contracts.yml` e CLI `--base-ref`."""
+
+    def test_openapi_contracts_workflow_present(self) -> None:
+        """Falha se `.github/workflows/openapi-contracts.yml` ausente ou fora do contrato fail-closed."""
+        self.assertTrue(
+            WORKFLOW_PATH.is_file(),
+            msg=f"Workflow dedicado não encontrado: {WORKFLOW_PATH}",
+        )
+        content = WORKFLOW_PATH.read_text(encoding="utf-8")
+
+        # 1. Gatilhos por `paths` cobrindo contratos OpenAPI e o próprio verificador.
+        self.assertRegex(
+            content,
+            r"(?ms)^on:\s*.*?\bpull_request:\s*.*?\bpaths:\s*.*?['\"]?\*\*/openapi\.json['\"]?",
+            msg="Workflow deve acionar em pull_request com path '**/openapi.json'.",
+        )
+        self.assertIn(
+            "scripts/check_openapi_breaking.py",
+            content,
+            msg="Workflow deve incluir 'scripts/check_openapi_breaking.py' nos paths e/ou execução.",
+        )
+
+        # 2. Privilégio mínimo: `permissions:` com `contents: read` e nenhuma permissão `: write`.
+        self.assertRegex(
+            content,
+            r"(?ms)^permissions:\s*\n\s+contents:\s*read\b",
+            msg="Workflow deve declarar `permissions: contents: read`.",
+        )
+        self.assertNotRegex(
+            content,
+            r"(?m)^\s+[a-z0-9-]+:\s*write\b",
+            msg="Workflow de contratos OpenAPI não pode solicitar permissões `write`.",
+        )
+
+        # 3. `concurrency.group` único e `cancel-in-progress`.
+        self.assertRegex(
+            content,
+            r"(?ms)^concurrency:\s*\n\s+group:\s*\S+",
+            msg="Workflow deve declarar `concurrency.group` único.",
+        )
+
+        # 4. Actions externas pinadas por SHA-40.
+        uses_refs = re.findall(r"(?m)^\s*-?\s*uses:\s*([^\s#]+)", content)
+        self.assertTrue(uses_refs, msg="Workflow deve declarar steps `uses:` pinados por SHA.")
+        for ref in uses_refs:
+            self.assertRegex(
+                ref,
+                r"@[0-9a-f]{40}$",
+                msg=f"Action `{ref}` deve estar pinada por SHA de 40 caracteres.",
+            )
+
+        # 5. Invocação obrigatória de `--check-breaking` com `--base-ref` e `github.base_ref || 'main'`.
+        self.assertIn(
+            "scripts/check_openapi_breaking.py",
+            content,
+            msg="Workflow deve invocar `scripts/check_openapi_breaking.py`.",
+        )
+        self.assertIn(
+            "--check-breaking",
+            content,
+            msg="Workflow deve passar `--check-breaking` para `scripts/check_openapi_breaking.py`.",
+        )
+        self.assertIn(
+            "--base-ref",
+            content,
+            msg="Workflow deve passar `--base-ref` para `scripts/check_openapi_breaking.py`.",
+        )
+        self.assertIn(
+            "origin/${{ github.base_ref || 'main' }}",
+            content,
+            msg="Workflow deve resolver a referência base como `origin/${{ github.base_ref || 'main' }}`.",
+        )
+
+        # 6. Fail-closed: ausência de `continue-on-error: true`.
+        self.assertNotRegex(
+            content,
+            r"(?mi)\bcontinue-on-error\s*:\s*true\b",
+            msg="Workflow não pode mascarar falhas com `continue-on-error: true`.",
+        )
+
+    def test_cli_supports_default_base_ref_and_explicit_base_ref_flag(self) -> None:
+        """Verifica suporte a `--check-breaking` (padrão `origin/main`) e `--check-breaking --base-ref <ref>`."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo_dir, base_sha = _init_openapi_git_fixture(Path(tmpdir))
+            _git(repo_dir, "update-ref", "refs/remotes/origin/main", base_sha)
+
+            # 1. `--check-breaking` sem valor posicional usa `origin/main` por padrão.
+            rc_default, stdout_default, stderr_default = _run_main(
+                ["--check-breaking", "--repo-root", str(repo_dir)]
+            )
+            self.assertEqual(rc_default, 0, msg=stderr_default)
+            payload_default = json.loads(stdout_default)
+            self.assertEqual(payload_default["status"], "ok")
+            self.assertEqual(payload_default["base_ref"], "origin/main")
+
+            # 2. `--check-breaking --base-ref <ref>` aceita referência explícita.
+            rc_flag, stdout_flag, stderr_flag = _run_main(
+                ["--check-breaking", "--base-ref", base_sha, "--repo-root", str(repo_dir)]
+            )
+            self.assertEqual(rc_flag, 0, msg=stderr_flag)
+            payload_flag = json.loads(stdout_flag)
+            self.assertEqual(payload_flag["status"], "ok")
+            self.assertEqual(payload_flag["base_ref"], base_sha)
+
+            # 3. Referências conflitantes (`--check-breaking ref1 --base-ref ref2`) falham fechado.
+            with self.assertRaises(SystemExit) as ctx:
+                _run_main(
+                    [
+                        "--check-breaking",
+                        base_sha,
+                        "--base-ref",
+                        "origin/main",
+                        "--repo-root",
+                        str(repo_dir),
+                    ]
+                )
+            self.assertNotEqual(ctx.exception.code, 0)
 
 
 if __name__ == "__main__":

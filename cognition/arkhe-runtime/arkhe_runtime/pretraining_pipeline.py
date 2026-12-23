@@ -1348,15 +1348,13 @@ class PretrainingModelRegistry:
         actor_id: str,
         adapter_bytes: bytes | None = None,
         aibom_document: AibomDocument | None = None,
-        require_aibom: bool = True,
         gate_kwargs: Mapping[str, Any] | None = None,
         now: int | None = None,
     ) -> FineTunedAdapterPromotionRecord:
         """Promove adaptador SFT/QLoRA/DPO fail-closed vinculado a um modelo base pinado.
 
-        Contrato (`INV-ARKHE-09`, `A1/GOV3/GOV4`): `require_aibom=False` é proibido
-        (falha fechada com `reason="aibom_bypass_forbidden"`) e a validação offline
-        de `AibomDocument` (`H5 -> V2`) é incondicional.
+        Contrato (`INV-ARKHE-09`, `A1/GOV3/GOV4`): não existe parâmetro de bypass
+        `require_aibom` e a validação offline de `AibomDocument` (`H5 -> V2`) é incondicional.
         """
         if not isinstance(actor_id, str) or not actor_id.strip():
             raise ModelRegistryLifecycleError(
@@ -1508,14 +1506,7 @@ class PretrainingModelRegistry:
                 invariant=MODEL_ARTIFACT_INVARIANT,
             )
 
-        # Portão A1/GOV3/GOV4 (Ring 0–6 v7): exige AIBOM válido e verificação offline H5 -> V2.
-        if require_aibom is not True:
-            raise ModelRegistryLifecycleError(
-                "INV-ARKHE-09: bypass de AIBOM (require_aibom=False) é proibido em "
-                "promote_finetuned_adapter.",
-                reason=REASON_AIBOM_BYPASS_FORBIDDEN,
-                invariant=MODEL_ARTIFACT_INVARIANT,
-            )
+        # Portão A1/GOV3/GOV4 (Ring 0–6 v7): exige AIBOM válido e verificação offline H5 -> V2 (sem bypass).
         if aibom_document is None:
             raise ModelRegistryLifecycleError(
                 "INV-ARKHE-09: promote_finetuned_adapter exige AibomDocument (A1/GOV3) "

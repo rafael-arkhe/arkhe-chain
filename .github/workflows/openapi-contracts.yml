@@ -1,0 +1,52 @@
+name: Contratos OpenAPI
+
+on:
+  pull_request:
+    paths:
+      - "**/openapi.json"
+      - "scripts/check_openapi_breaking.py"
+      - ".github/workflows/openapi-contracts.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "**/openapi.json"
+      - "scripts/check_openapi_breaking.py"
+      - ".github/workflows/openapi-contracts.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: openapi-contracts-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  openapi-breaking-gate:
+    name: Verificar compatibilidade retroativa OpenAPI 3.1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout do repositório com histórico completo para diff de base_ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Configurar Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Executar gate de compatibilidade retroativa OpenAPI 3.1
+        env:
+          BASE_REF: origin/${{ github.base_ref || 'main' }}
+          ALLOW_BREAKING: ${{ contains(github.event.pull_request.labels.*.name, 'contract-breaking-approved') }}
+        run: |
+          set -euo pipefail
+          if [ "${ALLOW_BREAKING}" = "true" ]; then
+            python3 scripts/check_openapi_breaking.py --check-breaking --base-ref "${BASE_REF}" --allow-breaking
+          else
+            python3 scripts/check_openapi_breaking.py --check-breaking --base-ref "${BASE_REF}"
+          fi

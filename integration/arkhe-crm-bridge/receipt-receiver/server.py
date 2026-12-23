@@ -20,6 +20,7 @@ import argparse
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -28,6 +29,7 @@ import secrets
 import sqlite3
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
@@ -54,6 +56,64 @@ def _b64url_encode(raw: bytes) -> str:
 def _b64url_decode(encoded: str) -> bytes:
     padding = "=" * (-len(encoded) % 4)
     return base64.urlsafe_b64decode(encoded + padding)
+
+
+_BLOCKED_METADATA_HOSTS = frozenset({"metadata.google.internal", "metadata.goog", "instance-data"})
+
+
+def validate_webhook_url(url: str) -> str:
+    """Validate dead-letter webhook URL against SSRF, link-local/metadata targets, and embedded credentials."""
+    cleaned = url.strip()
+    if not cleaned:
+        raise ValueError("Webhook URL must not be empty.")
+    parsed = urllib.parse.urlsplit(cleaned)
+    if parsed.scheme not in {"http", "https"}:
+        raise ValueError(f"Unsupported webhook URL scheme: {parsed.scheme!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Webhook URL must not contain embedded credentials.")
+    host = parsed.hostname
+    if not host:
+        raise ValueError("Webhook URL must include a hostname.")
+
+    host_clean = host.rstrip(".").lower()
+    if host_clean in _BLOCKED_METADATA_HOSTS:
+        raise ValueError(f"Webhook URL targets blocked metadata host: {host!r}")
+
+    is_loopback = False
+    try:
+        ip = ipaddress.ip_address(host_clean)
+    except ValueError:
+        is_loopback = host_clean == "localhost"
+    else:
+        mapped = getattr(ip, "ipv4_mapped", None)
+        if (
+            ip.is_link_local
+            or ip.is_unspecified
+            or ip.is_multicast
+            or (
+                mapped is not None
+                and (mapped.is_link_local or mapped.is_unspecified or mapped.is_multicast)
+            )
+        ):
+            raise ValueError(f"Webhook URL targets blocked link-local or reserved IP: {ip}")
+        is_loopback = ip.is_loopback or (mapped is not None and mapped.is_loopback)
+
+    if not is_loopback and parsed.scheme != "https":
+        raise ValueError("Non-loopback webhook URLs must use https://.")
+    return cleaned
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Fail-closed redirect handler that blocks all HTTP 3xx webhook redirects."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"HTTP redirects are disabled for webhook egress ({code})",
+            headers,
+            fp,
+        )
 
 
 @dataclass
@@ -103,6 +163,12 @@ def load_vault_config(
     if len(secret_str) < 32:
         raise ValueError("Token signing_secret must be at least 32 characters.")
 
+    resolved_webhook_url = (
+        dead_letter_webhook_url or str(raw_vault.get("dead_letter_webhook_url", ""))
+    ).strip()
+    if resolved_webhook_url:
+        resolved_webhook_url = validate_webhook_url(resolved_webhook_url)
+
     return ReceiverConfig(
         db_path=db_path,
         signing_secret=secret_str.encode("utf-8"),
@@ -110,8 +176,7 @@ def load_vault_config(
         issuer=str(raw_vault.get("issuer", "https://receipts.arkhe.internal")),
         audience=str(raw_vault.get("audience", "arkhe-crm-receipt-receiver")),
         token_ttl_seconds=int(raw_vault.get("token_ttl_seconds", 300)),
-        dead_letter_webhook_url=dead_letter_webhook_url
-        or str(raw_vault.get("dead_letter_webhook_url", "")),
+        dead_letter_webhook_url=resolved_webhook_url,
     )
 
 
@@ -396,6 +461,18 @@ class ReceiptReceiverApp:
         if len(parts) != 3:
             self.metrics.inc_oauth_failure()
             raise PermissionError("malformed_token")
+        try:
+            header = json.loads(_b64url_decode(parts[0]).decode("utf-8"))
+        except Exception:
+            self.metrics.inc_oauth_failure()
+            raise PermissionError("invalid_header")
+        if (
+            not isinstance(header, dict)
+            or header.get("alg") != "HS256"
+            or header.get("typ") not in (None, "JWT")
+        ):
+            self.metrics.inc_oauth_failure()
+            raise PermissionError("invalid_header")
         signing_input = f"{parts[0]}.{parts[1]}"
         expected_sig = hmac.new(
             self.config.signing_secret, signing_input.encode("ascii"), hashlib.sha256
@@ -413,13 +490,38 @@ class ReceiptReceiverApp:
         except Exception:
             self.metrics.inc_oauth_failure()
             raise PermissionError("invalid_claims")
+        if not isinstance(payload, dict):
+            self.metrics.inc_oauth_failure()
+            raise PermissionError("invalid_claims")
         now = int(time.time())
         if payload.get("iss") != self.config.issuer or payload.get("aud") != self.config.audience:
             self.metrics.inc_oauth_failure()
             raise PermissionError("invalid_audience")
-        if int(payload.get("exp", 0)) <= now:
+        raw_exp = payload.get("exp")
+        if isinstance(raw_exp, bool) or raw_exp is None:
+            self.metrics.inc_oauth_failure()
+            raise PermissionError("invalid_claims")
+        try:
+            exp = int(raw_exp)
+        except (TypeError, ValueError):
+            self.metrics.inc_oauth_failure()
+            raise PermissionError("invalid_claims")
+        if exp <= now:
             self.metrics.inc_oauth_failure()
             raise PermissionError("token_expired")
+        if "nbf" in payload and payload["nbf"] is not None:
+            raw_nbf = payload["nbf"]
+            if isinstance(raw_nbf, bool):
+                self.metrics.inc_oauth_failure()
+                raise PermissionError("invalid_claims")
+            try:
+                nbf = int(raw_nbf)
+            except (TypeError, ValueError):
+                self.metrics.inc_oauth_failure()
+                raise PermissionError("invalid_claims")
+            if nbf > now:
+                self.metrics.inc_oauth_failure()
+                raise PermissionError("token_not_yet_valid")
         token_scopes = set(str(payload.get("scope", "")).split())
         if REQUIRED_SCOPE not in token_scopes:
             self.metrics.inc_oauth_failure()
@@ -488,14 +590,21 @@ class ReceiptReceiverApp:
         if self.alert_sink is not None:
             self.alert_sink(alert)
         elif self.config.dead_letter_webhook_url:
+            try:
+                webhook_url = validate_webhook_url(self.config.dead_letter_webhook_url)
+            except ValueError:
+                self.logger.error("dead_letter_webhook_invalid_url category=%s", category)
+                return
             req = urllib.request.Request(
-                self.config.dead_letter_webhook_url,
+                webhook_url,
                 data=json.dumps(alert).encode("utf-8"),
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
+            opener = urllib.request.build_opener(_NoRedirectHandler())
             try:
-                urllib.request.urlopen(req, timeout=5).close()
+                with opener.open(req, timeout=5):
+                    pass
             except Exception:
                 self.logger.error("dead_letter_webhook_delivery_failed category=%s", category)
 
@@ -544,7 +653,17 @@ def make_handler(app: ReceiptReceiverApp):
 
         def do_POST(self) -> None:
             start = time.monotonic()
-            length = int(self.headers.get("Content-Length", "0"))
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                app.metrics.inc_rejected("invalid_content_length")
+                self._send_json(
+                    400,
+                    {"error": "invalid_content_length"},
+                    self.path,
+                    start,
+                )
+                return
             if length <= 0 or length > MAX_BODY_BYTES:
                 app.metrics.inc_rejected("payload_size")
                 self._send_json(
