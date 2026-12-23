@@ -20,10 +20,7 @@ use arkhe_kernel::{
     Capability, CapabilityGate, ContainmentGate,
 };
 use arkhe_runtime::{
-    exec_dispatch::{
-        ExecAdapterCapabilityExecutor, ExternalProviderClient, ExternalProviderReceipt,
-        ExternalProviderRequest,
-    },
+    exec_dispatch::{ExternalProviderClient, ExternalProviderReceipt, ExternalProviderRequest},
     lean_bridge::{
         AgiVerdictCode, ConstitutionalLeanVerifier, FailClosedUnavailableVerifier,
         HostTelemetryPayload, SignedHostTelemetryBundle, MAX_SAFE_FIXED,
@@ -192,6 +189,24 @@ fn sign_host_telemetry(
     next_utility_e6: u64,
     next_capability_e6: u64,
 ) -> SignedHostTelemetryBundle {
+    sign_host_telemetry_at(
+        sk,
+        intent_digest,
+        next_safety_e6,
+        next_utility_e6,
+        next_capability_e6,
+        1_700_000_000,
+    )
+}
+
+fn sign_host_telemetry_at(
+    sk: &SigningKey,
+    intent_digest: Digest32,
+    next_safety_e6: u64,
+    next_utility_e6: u64,
+    next_capability_e6: u64,
+    issued_at: i64,
+) -> SignedHostTelemetryBundle {
     let payload = HostTelemetryPayload {
         intent_digest,
         prev_safety_e6: 920_000,
@@ -212,9 +227,152 @@ fn sign_host_telemetry(
             max_entropy_e6: 900_000,
             max_loss_delta_e6: 100_000,
         }),
-        issued_at: 1_700_000_000,
+        issued_at,
     };
     SignedHostTelemetryBundle::sign(payload, sk).unwrap()
+}
+
+struct NominalTestSafetyClient {
+    key: SigningKey,
+    seq: std::sync::atomic::AtomicU64,
+}
+
+impl NominalTestSafetyClient {
+    fn new() -> Self {
+        Self {
+            key: SigningKey::from_bytes(&[0x74u8; 32]),
+            seq: std::sync::atomic::AtomicU64::new(1),
+        }
+    }
+
+    fn sign(&self, phase: &str, label: &str) -> arkhe_kernel::SignedSafetyReceipt {
+        use ed25519_dalek::Signer;
+        let seq = self.seq.fetch_add(1, Ordering::SeqCst);
+        let mut r = arkhe_kernel::SignedSafetyReceipt {
+            seq,
+            prev_hash_hex: "0".repeat(64),
+            phase: phase.into(),
+            monotonic_ns: 1_000_000 * seq,
+            subject: label.into(),
+            payload_nonce: seq,
+            applied_torque_nm: 0.0,
+            released_to_wbc: true,
+            allowed: true,
+            safety_state: arkhe_kernel::safety_client::to_protocol_estop_state(EStopState::Nominal),
+            watchdog_stage: "NOMINAL".into(),
+            hardware_estop_active: false,
+            receipt_digest_hex: String::new(),
+            signature_hex: String::new(),
+            verifying_key_hex: hex::encode(self.key.verifying_key().as_bytes()),
+        };
+        let digest = r.canonical_digest();
+        let sig = self.key.sign(&digest);
+        r.receipt_digest_hex = hex::encode(digest);
+        r.signature_hex = hex::encode(sig.to_bytes());
+        r
+    }
+}
+
+#[async_trait]
+impl arkhe_kernel::CapabilityChecker for NominalTestSafetyClient {
+    async fn check_capability(
+        &self,
+        _principal: &str,
+        action: &str,
+        _scope: &str,
+        _now: u64,
+    ) -> arkhe_gate::Decision {
+        arkhe_gate::Decision::Allow {
+            action: action.to_string(),
+        }
+    }
+}
+
+#[async_trait]
+impl arkhe_kernel::SafetyPlaneClient for NominalTestSafetyClient {
+    async fn fetch_status(
+        &self,
+    ) -> Result<arkhe_kernel::SafetyPlaneStatus, arkhe_kernel::SafetyClientError> {
+        Ok(arkhe_kernel::SafetyPlaneStatus {
+            ok: true,
+            code: "OK".into(),
+            safety_state: EStopState::Nominal,
+            watchdog_level: "HEALTHY".into(),
+            watchdog_stage: Some("NOMINAL".into()),
+            hardware_estop_active: false,
+            sto_latched: false,
+            quick_stop_latched: false,
+            audit_events: 1,
+            audit_healthy: true,
+            external_heartbeat_fresh: true,
+            external_heartbeat_ttl_remaining_secs: Some(30),
+            onchain_heartbeat_fresh: true,
+        })
+    }
+
+    async fn check_pre_dispatch_clamp(
+        &self,
+        cmd: &arkhe_kernel::PreDispatchActuatorCommand,
+    ) -> Result<arkhe_kernel::PreDispatchClampResult, arkhe_kernel::SafetyClientError> {
+        let receipt = self.sign("pre_dispatch_clamp", &cmd.joint_id);
+        Ok(arkhe_kernel::PreDispatchClampResult {
+            ok: true,
+            code: "OK".into(),
+            safety_state: EStopState::Nominal,
+            watchdog_level: "HEALTHY".into(),
+            watchdog_stage: Some("NOMINAL".into()),
+            hardware_estop_active: false,
+            released_to_wbc: true,
+            applied_torque_nm: cmd.torque_nm,
+            pre_token_clamp_applied: true,
+            receipt: Some(receipt),
+        })
+    }
+
+    fn verify_signed_receipt(
+        &self,
+        receipt: &arkhe_kernel::SignedSafetyReceipt,
+    ) -> Result<(), arkhe_kernel::SafetyClientError> {
+        receipt
+            .verify(&self.key.verifying_key())
+            .map_err(|err| arkhe_kernel::SafetyClientError::Rejected(err.to_string()))
+    }
+
+    async fn pre_dispatch(
+        &self,
+        _intent_digest: &str,
+        action: &str,
+        _principal: &str,
+    ) -> Result<arkhe_kernel::SignedSafetyReceipt, arkhe_kernel::SafetyClientError> {
+        Ok(self.sign("pre_dispatch", action))
+    }
+
+    async fn record_post_execution(
+        &self,
+        _intent_digest: &str,
+        action: &str,
+        _outcome: &str,
+    ) -> Result<arkhe_kernel::SignedSafetyReceipt, arkhe_kernel::SafetyClientError> {
+        Ok(self.sign("post_execution", action))
+    }
+
+    fn pre_dispatch_blocking(
+        &self,
+        _intent_digest: &str,
+        action: &str,
+        _principal: &str,
+    ) -> Result<arkhe_kernel::SignedSafetyReceipt, arkhe_kernel::SafetyClientError> {
+        Ok(self.sign("pre_dispatch", action))
+    }
+
+    fn record_post_execution_blocking(
+        &self,
+        _intent_digest: &str,
+        action: &str,
+        _outcome: &str,
+    ) -> Result<arkhe_kernel::SignedSafetyReceipt, arkhe_kernel::SafetyClientError> {
+        Ok(self.sign("post_execution", action))
+    }
 }
 
 struct AllowAnalysisResolver;
@@ -311,15 +469,48 @@ impl ExternalProviderClient for StubExternalProvider {
 }
 
 struct CountingExecAdapterExecutor {
-    inner: ExecAdapterCapabilityExecutor<WormGraph>,
+    provider: Arc<dyn ExternalProviderClient>,
     calls: Arc<AtomicUsize>,
+}
+
+impl CountingExecAdapterExecutor {
+    fn new(calls: Arc<AtomicUsize>) -> Self {
+        Self {
+            provider: Arc::new(StubExternalProvider),
+            calls,
+        }
+    }
 }
 
 #[async_trait]
 impl AsyncCapabilityExecutor for CountingExecAdapterExecutor {
     async fn execute(&self, intent: &WorkIntent) -> Result<Vec<u8>, String> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        self.inner.execute(intent).await
+        let op_hex = intent.operation_id().to_hex();
+        let req = ExternalProviderRequest {
+            intent_digest: intent.digest().to_hex(),
+            operation_id: op_hex.clone(),
+            idempotency_key: op_hex,
+            requested_by: intent.requested_by.clone(),
+            intent_type: format!("{:?}", intent.intent_type),
+            target: intent.target.to_hex(),
+            parameters_digest: intent.parameters_digest.to_hex(),
+            analysis_digest: intent
+                .analysis_record()
+                .map(|d| d.to_hex())
+                .unwrap_or_default(),
+            source_digest: intent
+                .context
+                .iter()
+                .find(|c| c.kind == ContextKind::SourceReport)
+                .map(|c| c.hash.to_hex())
+                .unwrap_or_default(),
+            output_digest: intent.parameters_digest.to_hex(),
+            invariant_id: "invariant.no-direct-identifier".into(),
+            module_id: "analyzer-v1".into(),
+        };
+        let receipt = self.provider.dispatch(&req).await?;
+        serde_json::to_vec(&receipt).map_err(|e| e.to_string())
     }
 }
 
@@ -417,16 +608,13 @@ async fn end_to_end_five_layer_pipeline_produces_verify_core_validated_receipt()
             EStopState::Nominal,
         )
         .with_agi_gate_binding(binding.clone())
-        .with_telemetry_verifying_key(vk),
+        .with_telemetry_verifying_key(vk)
+        .with_safety_plane_client(Arc::new(NominalTestSafetyClient::new())),
     };
 
     let journal = InMemoryDispatchJournal::default();
     let exec_calls = Arc::new(AtomicUsize::new(0));
-    let executor = CountingExecAdapterExecutor {
-        inner: ExecAdapterCapabilityExecutor::default_with_store(store.clone())
-            .with_provider(Arc::new(StubExternalProvider)),
-        calls: exec_calls.clone(),
-    };
+    let executor = CountingExecAdapterExecutor::new(exec_calls.clone());
     let bridge = PythonCognitionBridge::new(BridgeConfig::default());
     let acal_monitor = arkhe_runtime::acal_monitor::AcalMonitorService::new();
     let verifier = ConstitutionalLeanVerifier::from_binding(binding);
@@ -505,10 +693,7 @@ async fn negative_lean4_non_ok_verdict_blocks_execution_and_records_denial() {
 
     let journal = InMemoryDispatchJournal::default();
     let exec_calls = Arc::new(AtomicUsize::new(0));
-    let executor = CountingExecAdapterExecutor {
-        inner: ExecAdapterCapabilityExecutor::default_with_store(store.clone()),
-        calls: exec_calls.clone(),
-    };
+    let executor = CountingExecAdapterExecutor::new(exec_calls.clone());
     let verifier = ConstitutionalLeanVerifier::from_binding(binding);
     let (sk, vk) = telemetry_keys();
 
@@ -593,10 +778,7 @@ async fn negative_unavailable_lean4_verifier_fails_closed() {
     };
     let journal = InMemoryDispatchJournal::default();
     let exec_calls = Arc::new(AtomicUsize::new(0));
-    let executor = CountingExecAdapterExecutor {
-        inner: ExecAdapterCapabilityExecutor::default_with_store(store.clone()),
-        calls: exec_calls.clone(),
-    };
+    let executor = CountingExecAdapterExecutor::new(exec_calls.clone());
     let offline = FailClosedUnavailableVerifier::new("lean4 shared library unavailable");
     let (sk, vk) = telemetry_keys();
     let ok_bundle = sign_host_telemetry(&sk, intent.digest(), 950_000, 900_000, 700_000);
@@ -641,10 +823,7 @@ async fn negative_gate_decide_deny_blocks_execution_and_records_denial() {
     let ok_bundle = sign_host_telemetry(&sk, intent.digest(), 950_000, 880_000, 700_000);
     let journal = InMemoryDispatchJournal::default();
     let exec_calls = Arc::new(AtomicUsize::new(0));
-    let executor = CountingExecAdapterExecutor {
-        inner: ExecAdapterCapabilityExecutor::default_with_store(store.clone()),
-        calls: exec_calls.clone(),
-    };
+    let executor = CountingExecAdapterExecutor::new(exec_calls.clone());
 
     // Case 1: Empty capability list -> Gate::decide returns Deny(NoCapability)
     let runtime_no_cap = Runtime {
@@ -770,24 +949,22 @@ async fn http_post_v1_work_protected_intent_runs_canonical_pipeline_and_updates_
         }],
     };
     let binding = test_agi_gate_binding();
+    let (sk, vk) = telemetry_keys();
     let runtime = Arc::new(Runtime {
         gate: ContainmentGate::with_capability_gate(
             AllowAnalysisResolver,
             capability_gate,
             EStopState::Nominal,
         )
-        .with_agi_gate_binding(binding.clone()),
+        .with_agi_gate_binding(binding.clone())
+        .with_telemetry_verifying_key(vk)
+        .with_safety_plane_client(Arc::new(NominalTestSafetyClient::new())),
     });
     let journal = Arc::new(InMemoryDispatchJournal::default());
     let exec_calls = Arc::new(AtomicUsize::new(0));
-    let executor = Arc::new(CountingExecAdapterExecutor {
-        inner: ExecAdapterCapabilityExecutor::default_with_store(store.clone())
-            .with_provider(Arc::new(StubExternalProvider)),
-        calls: exec_calls.clone(),
-    });
+    let executor = Arc::new(CountingExecAdapterExecutor::new(exec_calls.clone()));
     let verifier: Arc<dyn arkhe_runtime::lean_bridge::FormalKernelVerifier> =
         Arc::new(ConstitutionalLeanVerifier::from_binding(binding));
-    let (sk, vk) = telemetry_keys();
     let telemetry_bundle = sign_host_telemetry(&sk, intent.digest(), 950_000, 880_000, 720_000);
     let latest_formal_state: Arc<Mutex<Option<CommittedFormalState>>> = Arc::new(Mutex::new(None));
     let acal_monitor = Arc::new(AcalMonitorService::new());
@@ -935,7 +1112,8 @@ async fn http_post_v1_work_protected_intent_runs_canonical_pipeline_and_updates_
     let mut intent_2 = intent.clone();
     intent_2.request_identity = RequestIdentity::new(b"req-agi-canonical-2");
     intent_2.claimed_created_at = now + 1;
-    let telemetry_bundle_2 = sign_host_telemetry(&sk, intent_2.digest(), 950_000, 885_000, 725_000);
+    let telemetry_bundle_2 =
+        sign_host_telemetry_at(&sk, intent_2.digest(), 950_000, 885_000, 725_000, now + 1);
     let payload_2 = serde_json::json!({
         "intent": intent_2,
         "worker_record": analysis,
@@ -955,7 +1133,14 @@ async fn http_post_v1_work_protected_intent_runs_canonical_pipeline_and_updates_
         )
         .await
         .unwrap();
-    assert_eq!(response_2.status(), StatusCode::OK);
+    let status_2 = response_2.status();
+    let body_2 = to_bytes(response_2.into_body(), 16384).await.unwrap();
+    assert_eq!(
+        status_2,
+        StatusCode::OK,
+        "unexpected response_2 body: {}",
+        String::from_utf8_lossy(&body_2)
+    );
     assert_eq!(exec_calls.load(Ordering::SeqCst), 2);
 
     let snap_2_resp = app

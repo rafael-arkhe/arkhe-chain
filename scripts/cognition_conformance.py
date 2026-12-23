@@ -497,7 +497,19 @@ def main() -> int:
         [cargo, "build", "-p", "arkhe-python-bridge", "--locked"], cwd=root, env=bridge_env
     )
     subprocess.check_call(
-        [cargo, "test", "-p", "arkhe-runtime", "--test", "cognition_conformance", "--locked"],
+        [
+            cargo,
+            "test",
+            "-p",
+            "arkhe-runtime",
+            "--test",
+            "cognition_conformance",
+            "--test",
+            "canonical_agi_pipeline",
+            "--test",
+            "acal_provenance_binding",
+            "--locked",
+        ],
         cwd=root,
         env=bridge_env,
     )
