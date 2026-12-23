@@ -6,9 +6,10 @@ use arkhe_core::{
 use arkhe_runtime::portable_wer::{
     append, append_with_signer, append_worm, append_worm_production, read_log, read_log_verified,
     validate_seal_tee_production_env, HttpKmsBackend, HttpTimestampProvider, InMemoryEd25519Signer,
-    InMemoryPortableWerIndex, KmsHsmSigner, PortableWerIndex, ReplicatedWormObjectStore,
-    Rfc3161TsaProvider, TeeEnclaveSigner, TimestampProvider, WerSigner, WerTrust, WormObjectStore,
-    WormProductionSealContext, WormSealContext,
+    InMemoryPortableWerIndex, KmsHsmSigner, KmsSigningBackend, PortableWerIndex,
+    ReplicatedWormObjectStore, Rfc3161TsaProvider, TeeEnclaveSigner, TimestampProvider, WerSigner,
+    WerTrust, WormObjectStore, WormProductionSealContext, WormSealContext,
+    MAX_EXTERNAL_SERVICE_RESPONSE_BYTES,
 };
 use arkhe_verify_core::{
     mmr::Mmr,
@@ -866,6 +867,8 @@ async fn http_kms_and_timestamp_providers_run_on_current_thread_and_reuse_connec
     let kms_key_arc = Arc::new(kms_key);
     let tsa_leaf_for_rfc = tsa_leaf_der.clone();
     let tsa_leaf_for_http = tsa_leaf_der;
+    let secret_redirect_hits = Arc::new(AtomicUsize::new(0));
+    let secret_redirect_hits_route = Arc::clone(&secret_redirect_hits);
 
     let app = Router::new()
         .route(
@@ -930,6 +933,35 @@ async fn http_kms_and_timestamp_providers_run_on_current_thread_and_reuse_connec
                         }),
                     )
                 }
+            }),
+        )
+        .route(
+            "/redirect-to-secret",
+            post(|| async {
+                (
+                    StatusCode::TEMPORARY_REDIRECT,
+                    [(axum::http::header::LOCATION, "/secret-sink")],
+                )
+            }),
+        )
+        .route(
+            "/secret-sink",
+            post(move || {
+                let hits = Arc::clone(&secret_redirect_hits_route);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({ "signature_hex": "00".repeat(64) })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/oversized",
+            post(|| async {
+                let oversized = vec![b'x'; MAX_EXTERNAL_SERVICE_RESPONSE_BYTES + 1];
+                (StatusCode::OK, oversized)
             }),
         );
 
@@ -1016,6 +1048,115 @@ async fn http_kms_and_timestamp_providers_run_on_current_thread_and_reuse_connec
         accepted_connections.load(Ordering::SeqCst),
         3,
         "HttpTimestampProvider must reuse 1 keep-alive TCP connection across 3 sequential requests"
+    );
+
+    // 4. Strict URL validation via reqwest::Url::parse rejects prefix-bypass, credentials, and non-HTTP(S) schemes.
+    for invalid_url in [
+        "http://localhost.evil.com/kms",
+        "http://127.0.0.1.evil.com/kms",
+        "https://user:pass@kms.example.com/sign",
+        "ftp://kms.example.com/sign",
+        "https://",
+        "http://169.254.169.254/latest/meta-data",
+    ] {
+        assert!(
+            HttpKmsBackend::new(invalid_url, None).is_err(),
+            "HttpKmsBackend must reject invalid/bypass URL: {invalid_url}"
+        );
+        assert!(
+            Rfc3161TsaProvider::new("rfc-tsa@1", invalid_url, None).is_err(),
+            "Rfc3161TsaProvider must reject invalid/bypass URL: {invalid_url}"
+        );
+        assert!(
+            HttpTimestampProvider::new(invalid_url, None).is_err(),
+            "HttpTimestampProvider must reject invalid/bypass URL: {invalid_url}"
+        );
+    }
+
+    // 5. Policy::none() blocks HTTP 307 redirects on default and with_timeout clients without hitting /secret-sink.
+    let redirect_url = format!("http://{addr}/redirect-to-secret");
+    let kms_redirect_default = HttpKmsBackend::new(redirect_url.clone(), None).unwrap();
+    let kms_redirect_err = kms_redirect_default
+        .sign_payload("kms-redirect-key", &[0x55u8; 32])
+        .await
+        .unwrap_err();
+    assert!(
+        kms_redirect_err.contains("307"),
+        "HttpKmsBackend (default) must fail on 307 redirect without following: {kms_redirect_err}"
+    );
+    let kms_redirect_timeout = HttpKmsBackend::new(redirect_url.clone(), None)
+        .unwrap()
+        .with_timeout(Duration::from_secs(5));
+    let kms_redirect_timeout_err = kms_redirect_timeout
+        .sign_payload("kms-redirect-key", &[0x55u8; 32])
+        .await
+        .unwrap_err();
+    assert!(
+        kms_redirect_timeout_err.contains("307"),
+        "HttpKmsBackend (with_timeout) must preserve Policy::none() and fail on 307: {kms_redirect_timeout_err}"
+    );
+    let rfc_redirect_default =
+        Rfc3161TsaProvider::new("rfc-tsa@1", redirect_url.clone(), None).unwrap();
+    let rfc_redirect_err = rfc_redirect_default
+        .timestamp_checkpoint(&cp)
+        .await
+        .unwrap_err();
+    assert!(
+        rfc_redirect_err.contains("307"),
+        "Rfc3161TsaProvider (default) must fail on 307 redirect without following: {rfc_redirect_err}"
+    );
+    let rfc_redirect_timeout = Rfc3161TsaProvider::new("rfc-tsa@1", redirect_url.clone(), None)
+        .unwrap()
+        .with_timeout(Duration::from_secs(5));
+    let rfc_redirect_timeout_err = rfc_redirect_timeout
+        .timestamp_checkpoint(&cp)
+        .await
+        .unwrap_err();
+    assert!(
+        rfc_redirect_timeout_err.contains("307"),
+        "Rfc3161TsaProvider (with_timeout) must preserve Policy::none() and fail on 307: {rfc_redirect_timeout_err}"
+    );
+    let http_tsa_redirect = HttpTimestampProvider::new(redirect_url, None).unwrap();
+    let http_tsa_redirect_err = http_tsa_redirect
+        .timestamp_checkpoint(&cp)
+        .await
+        .unwrap_err();
+    assert!(
+        http_tsa_redirect_err.contains("307"),
+        "HttpTimestampProvider must fail on 307 redirect without following: {http_tsa_redirect_err}"
+    );
+    assert_eq!(
+        secret_redirect_hits.load(Ordering::SeqCst),
+        0,
+        "Policy::none() must prevent any KMS/TSA client from following redirects to /secret-sink"
+    );
+
+    // 6. 2 MiB response cap rejects oversized bodies deterministically across all 3 clients.
+    assert_eq!(MAX_EXTERNAL_SERVICE_RESPONSE_BYTES, 2 * 1024 * 1024);
+    let oversized_url = format!("http://{addr}/oversized");
+    let kms_oversized = HttpKmsBackend::new(oversized_url.clone(), None).unwrap();
+    let kms_oversized_err = kms_oversized
+        .sign_payload("kms-oversized-key", &[0x77u8; 32])
+        .await
+        .unwrap_err();
+    assert!(
+        kms_oversized_err.contains("exceeds maximum allowed size"),
+        "HttpKmsBackend must reject responses > 2 MiB: {kms_oversized_err}"
+    );
+    let rfc_oversized = Rfc3161TsaProvider::new("rfc-tsa@1", oversized_url.clone(), None).unwrap();
+    let rfc_oversized_err = rfc_oversized.timestamp_checkpoint(&cp).await.unwrap_err();
+    assert!(
+        rfc_oversized_err.contains("exceeds maximum allowed size"),
+        "Rfc3161TsaProvider must reject responses > 2 MiB: {rfc_oversized_err}"
+    );
+    let http_tsa_oversized = HttpTimestampProvider::new(oversized_url, None).unwrap();
+    let http_tsa_oversized_err = http_tsa_oversized
+        .timestamp_checkpoint(&cp)
+        .await
+        .unwrap_err();
+    assert!(
+        http_tsa_oversized_err.contains("exceeds maximum allowed size"),
+        "HttpTimestampProvider must reject responses > 2 MiB: {http_tsa_oversized_err}"
     );
 
     proxy_server.abort();

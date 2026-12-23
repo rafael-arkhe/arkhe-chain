@@ -48,6 +48,8 @@ const ENCLAVE_KEYGEN_DOMAIN: &[u8] = b"AKG:TEE:EPHEMERAL-KEY:v1\0";
 const MAX_LOG_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_LEAVES: usize = 100_000;
 const MAX_ROTATED_KEYS: usize = 64;
+/// Teto máximo de tamanho do corpo de resposta HTTP aceito de serviços externos de KMS/TSA (2 MiB).
+pub const MAX_EXTERNAL_SERVICE_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Abstract signing boundary for WER and checkpoint keys.
 /// Production deployments bind this to an external KMS or HSM rather than raw seed files.
