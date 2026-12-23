@@ -163,6 +163,12 @@ def load_vault_config(
     if len(secret_str) < 32:
         raise ValueError("Token signing_secret must be at least 32 characters.")
 
+    resolved_webhook_url = (
+        dead_letter_webhook_url or str(raw_vault.get("dead_letter_webhook_url", ""))
+    ).strip()
+    if resolved_webhook_url:
+        resolved_webhook_url = validate_webhook_url(resolved_webhook_url)
+
     return ReceiverConfig(
         db_path=db_path,
         signing_secret=secret_str.encode("utf-8"),
@@ -170,8 +176,7 @@ def load_vault_config(
         issuer=str(raw_vault.get("issuer", "https://receipts.arkhe.internal")),
         audience=str(raw_vault.get("audience", "arkhe-crm-receipt-receiver")),
         token_ttl_seconds=int(raw_vault.get("token_ttl_seconds", 300)),
-        dead_letter_webhook_url=dead_letter_webhook_url
-        or str(raw_vault.get("dead_letter_webhook_url", "")),
+        dead_letter_webhook_url=resolved_webhook_url,
     )
 
 
@@ -456,6 +461,18 @@ class ReceiptReceiverApp:
         if len(parts) != 3:
             self.metrics.inc_oauth_failure()
             raise PermissionError("malformed_token")
+        try:
+            header = json.loads(_b64url_decode(parts[0]).decode("utf-8"))
+        except Exception:
+            self.metrics.inc_oauth_failure()
+            raise PermissionError("invalid_header")
+        if (
+            not isinstance(header, dict)
+            or header.get("alg") != "HS256"
+            or header.get("typ") not in (None, "JWT")
+        ):
+            self.metrics.inc_oauth_failure()
+            raise PermissionError("invalid_header")
         signing_input = f"{parts[0]}.{parts[1]}"
         expected_sig = hmac.new(
             self.config.signing_secret, signing_input.encode("ascii"), hashlib.sha256
@@ -473,13 +490,38 @@ class ReceiptReceiverApp:
         except Exception:
             self.metrics.inc_oauth_failure()
             raise PermissionError("invalid_claims")
+        if not isinstance(payload, dict):
+            self.metrics.inc_oauth_failure()
+            raise PermissionError("invalid_claims")
         now = int(time.time())
         if payload.get("iss") != self.config.issuer or payload.get("aud") != self.config.audience:
             self.metrics.inc_oauth_failure()
             raise PermissionError("invalid_audience")
-        if int(payload.get("exp", 0)) <= now:
+        raw_exp = payload.get("exp")
+        if isinstance(raw_exp, bool) or raw_exp is None:
+            self.metrics.inc_oauth_failure()
+            raise PermissionError("invalid_claims")
+        try:
+            exp = int(raw_exp)
+        except (TypeError, ValueError):
+            self.metrics.inc_oauth_failure()
+            raise PermissionError("invalid_claims")
+        if exp <= now:
             self.metrics.inc_oauth_failure()
             raise PermissionError("token_expired")
+        if "nbf" in payload and payload["nbf"] is not None:
+            raw_nbf = payload["nbf"]
+            if isinstance(raw_nbf, bool):
+                self.metrics.inc_oauth_failure()
+                raise PermissionError("invalid_claims")
+            try:
+                nbf = int(raw_nbf)
+            except (TypeError, ValueError):
+                self.metrics.inc_oauth_failure()
+                raise PermissionError("invalid_claims")
+            if nbf > now:
+                self.metrics.inc_oauth_failure()
+                raise PermissionError("token_not_yet_valid")
         token_scopes = set(str(payload.get("scope", "")).split())
         if REQUIRED_SCOPE not in token_scopes:
             self.metrics.inc_oauth_failure()
@@ -548,14 +590,21 @@ class ReceiptReceiverApp:
         if self.alert_sink is not None:
             self.alert_sink(alert)
         elif self.config.dead_letter_webhook_url:
+            try:
+                webhook_url = validate_webhook_url(self.config.dead_letter_webhook_url)
+            except ValueError:
+                self.logger.error("dead_letter_webhook_invalid_url category=%s", category)
+                return
             req = urllib.request.Request(
-                self.config.dead_letter_webhook_url,
+                webhook_url,
                 data=json.dumps(alert).encode("utf-8"),
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
+            opener = urllib.request.build_opener(_NoRedirectHandler())
             try:
-                urllib.request.urlopen(req, timeout=5).close()
+                with opener.open(req, timeout=5):
+                    pass
             except Exception:
                 self.logger.error("dead_letter_webhook_delivery_failed category=%s", category)
 
@@ -604,7 +653,17 @@ def make_handler(app: ReceiptReceiverApp):
 
         def do_POST(self) -> None:
             start = time.monotonic()
-            length = int(self.headers.get("Content-Length", "0"))
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                app.metrics.inc_rejected("invalid_content_length")
+                self._send_json(
+                    400,
+                    {"error": "invalid_content_length"},
+                    self.path,
+                    start,
+                )
+                return
             if length <= 0 or length > MAX_BODY_BYTES:
                 app.metrics.inc_rejected("payload_size")
                 self._send_json(

@@ -165,14 +165,10 @@ impl OllamaLlmProvider {
         })
     }
 
-    /// Constrói o adapter envolvendo um [`OllamaClient`] já inicializado.
-    pub fn from_client(client: OllamaClient) -> Self {
-        let stream_client = build_streaming_http_client(client.config().timeout_seconds)
-            .unwrap_or_else(|_| reqwest::Client::new());
-        Self {
-            client,
-            stream_client,
-        }
+    /// Constrói o adapter envolvendo um [`OllamaClient`] já inicializado com cliente
+    /// HTTP de streaming endurecido (fail-closed, sem fallback silencioso).
+    pub fn from_client(client: OllamaClient) -> Result<Self, String> {
+        Self::try_from_client(client)
     }
 
     /// Retorna referência ao cliente `arkhe-ollama` subjacente.
@@ -649,4 +645,53 @@ where
 /// Seleciona o provedor LLM a partir das variáveis de ambiente do processo.
 pub fn select_llm_from_env() -> (Box<dyn LlmProvider>, Option<Arc<dyn Embedder>>) {
     select_llm_with_env(|key| std::env::var(key).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn ollama_from_client_returns_ok_with_hardened_streaming_client() {
+        let cfg = OllamaConfig {
+            base_url: "http://127.0.0.1:11434".into(),
+            model: "qwen2.5:7b".into(),
+            model_digest: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+            timeout_seconds: 15,
+            context_tokens: 4096,
+            max_output_tokens: 512,
+        };
+        let client = OllamaClient::new(cfg).expect("OllamaClient válido deve inicializar");
+        let provider = OllamaLlmProvider::from_client(client)
+            .expect("from_client deve inicializar cliente HTTP endurecido sem fallback");
+        assert_eq!(provider.client().config().model, "qwen2.5:7b");
+    }
+
+    #[tokio::test]
+    async fn streaming_http_client_does_not_follow_redirects() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+
+        let client = build_streaming_http_client(5).expect("cliente de streaming endurecido");
+        let resp = client
+            .get(format!("http://{addr}/api/chat"))
+            .send()
+            .await
+            .expect("resposta 302 deve retornar sem seguir redirecionamento");
+        assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
+        server.abort();
+    }
 }

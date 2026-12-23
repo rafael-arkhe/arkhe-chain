@@ -142,7 +142,6 @@ pub fn build_hardened_http_client() -> Result<Client, EvmHubError> {
         .map_err(EvmHubError::Transport)
 }
 
-#[allow(dead_code)]
 async fn read_json_bounded(response: Response, max_bytes: usize) -> Result<Value, EvmHubError> {
     let status = response.status();
     if status.is_redirection() {
@@ -240,12 +239,13 @@ impl EvmGovernanceHubClient {
     }
 
     /// Cria uma nova instância do cliente único apontando para `rpc_url` e os endereços do hub EVM.
+    ///
+    /// # Panics
+    /// Entra em pânico (fail-closed) se `rpc_url` for inválida/bloqueada ou se o cliente HTTP
+    /// endurecido não puder ser construído. Prefira [`Self::try_new`] para tratamento de erro.
     pub fn new(rpc_url: impl Into<String>, addresses: EvmHubAddresses) -> Self {
-        Self {
-            rpc_url: rpc_url.into(),
-            addresses,
-            http: Client::new(),
-        }
+        Self::try_new(rpc_url, addresses)
+            .expect("URL RPC inválida ou falha ao inicializar cliente HTTP endurecido")
     }
 
     /// Retorna os endereços configurados do hub EVM.
@@ -261,15 +261,8 @@ impl EvmGovernanceHubClient {
             "method": method,
             "params": params,
         });
-        let resp: Value = self
-            .http
-            .post(&self.rpc_url)
-            .json(&payload)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+        let response = self.http.post(&self.rpc_url).json(&payload).send().await?;
+        let resp = read_json_bounded(response, MAX_RPC_RESPONSE_BYTES).await?;
 
         if let Some(err) = resp.get("error") {
             let code = err.get("code").and_then(Value::as_i64).unwrap_or(-32000);
@@ -563,14 +556,13 @@ impl SolanaMmrRelayer {
     }
 
     /// Cria um novo relayer apontando para `solana_rpc_url` e o programa `arkhe-verify`.
+    ///
+    /// # Panics
+    /// Entra em pânico (fail-closed) se `solana_rpc_url` for inválida/bloqueada ou se o cliente
+    /// HTTP endurecido não puder ser construído. Prefira [`Self::try_new`] para tratamento de erro.
     pub fn new(solana_rpc_url: impl Into<String>, authority_pubkey: impl Into<String>) -> Self {
-        Self {
-            solana_rpc_url: solana_rpc_url.into(),
-            program_id: ARKHE_VERIFY_PROGRAM_ID.to_string(),
-            authority_pubkey: authority_pubkey.into(),
-            last_relayed_leaf_count: 0,
-            http: Client::new(),
-        }
+        Self::try_new(solana_rpc_url, authority_pubkey)
+            .expect("URL Solana RPC inválida ou falha ao inicializar cliente HTTP endurecido")
     }
 
     /// Retorna a última contagem de folhas ancorada com sucesso na Solana.
@@ -633,15 +625,13 @@ impl SolanaMmrRelayer {
             }]
         });
 
-        let resp: Value = self
+        let response = self
             .http
             .post(&self.solana_rpc_url)
             .json(&rpc_body)
             .send()
-            .await?
-            .error_for_status()?
-            .json()
             .await?;
+        let resp = read_json_bounded(response, MAX_RPC_RESPONSE_BYTES).await?;
 
         if let Some(err) = resp.get("error") {
             let code = err.get("code").and_then(Value::as_i64).unwrap_or(-32000);
@@ -772,5 +762,29 @@ mod tests {
             relayer.build_instruction(&regressed),
             Err(EvmHubError::InvalidCheckpoint(_))
         ));
+    }
+
+    #[test]
+    fn validate_rpc_url_rejects_credentials_link_local_and_bad_schemes() {
+        assert!(validate_rpc_url("http://127.0.0.1:8545").is_ok());
+        assert!(validate_rpc_url("https://rpc.arkhe.example/v1").is_ok());
+
+        for bad in [
+            "",
+            "file:///etc/passwd",
+            "ftp://rpc.arkhe.example",
+            "http://user:pass@127.0.0.1:8545",
+            "https://token@rpc.arkhe.example",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[fe80::1]:8545",
+            "http://[::ffff:169.254.169.254]/latest/meta-data/",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://0.0.0.0:8545",
+        ] {
+            assert!(
+                matches!(validate_rpc_url(bad), Err(EvmHubError::InvalidUrl(_))),
+                "URL deveria ter sido rejeitada: {bad}"
+            );
+        }
     }
 }
