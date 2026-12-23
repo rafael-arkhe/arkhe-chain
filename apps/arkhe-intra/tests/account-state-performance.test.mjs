@@ -5,6 +5,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createServer } from 'node:http';
 import { createHash, generateKeyPairSync, randomBytes, scryptSync, sign } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 
@@ -16,7 +17,8 @@ execFileSync(process.execPath, [fileURLToPath(new URL('../scripts/setup.mjs', im
 });
 
 const { db, transaction } = await import('../lib/store.mjs');
-const { accounts, login, session } = await import('../lib/auth.mjs');
+const { accounts, AUTH_SWEEP_INTERVAL_MS, login, session } = await import('../lib/auth.mjs');
+const { handle } = await import('../lib/http.mjs');
 const { stateHash } = await import('../lib/account-state.mjs');
 const { verifySignature, verifySignatureCount } = await import('../lib/crypto.mjs');
 
@@ -381,4 +383,177 @@ test('concurrent async login() calls keep the event loop responsive and atomical
   const subject = sha256('login:' + targetEmail);
   const row = db().prepare('SELECT count FROM login_attempts WHERE subject=?').get(subject);
   assert.equal(row?.count, 5, 'tentativas concorrentes inválidas não podem sofrer lost update');
+});
+
+async function withRealIntraServer(fn) {
+  const server = createServer(async (req, res) => {
+    try {
+      const url = new URL(req.url || '/', `http://127.0.0.1:${server.address().port}`);
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const bodyBuf = chunks.length ? Buffer.concat(chunks) : undefined;
+      const headers = new Headers();
+      for (const [k, v] of Object.entries(req.headers)) {
+        if (Array.isArray(v)) headers.set(k, v.join(', '));
+        else if (v !== undefined) headers.set(k, v);
+      }
+      const webReq = new Request(url.toString(), {
+        method: req.method,
+        headers,
+        ...(bodyBuf && req.method !== 'GET' && req.method !== 'HEAD' ? { body: bodyBuf } : {}),
+      });
+      const segments = url.pathname.replace(/^\/api\/?/, '').split('/').filter(Boolean);
+      const webRes = await handle(webReq, segments);
+      res.statusCode = webRes.status;
+      webRes.headers.forEach((value, key) => res.setHeader(key, value));
+      res.end(Buffer.from(await webRes.arrayBuffer()));
+    } catch (err) {
+      res.statusCode = 500;
+      res.end(String(err));
+    }
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const prevOrigin = process.env.ARKHE_INTRA_ORIGIN;
+  process.env.ARKHE_INTRA_ORIGIN = baseUrl;
+  try {
+    await fn(baseUrl);
+  } finally {
+    if (prevOrigin === undefined) delete process.env.ARKHE_INTRA_ORIGIN;
+    else process.env.ARKHE_INTRA_ORIGIN = prevOrigin;
+    await new Promise(resolve => server.close(resolve));
+  }
+}
+
+test('POST /api/login does not block concurrent /api/health timer ticks on the event loop', async () => {
+  assert.equal(AUTH_SWEEP_INTERVAL_MS, 60_000);
+  const authorCred = credentials.find(c => c.email === 'author@arkhe.local');
+  db().exec('DELETE FROM login_attempts');
+
+  await withRealIntraServer(async baseUrl => {
+    // Warm up one login so initial connection sweep and account cache are settled.
+    const warm = await fetch(`${baseUrl}/api/login`, {
+      method: 'POST',
+      headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: ownerCred.email, password: ownerCred.password }),
+    });
+    assert.equal(warm.status, 200);
+
+    // Measure event-loop timer ticks and concurrent /api/health latency during a burst of POST /api/login calls.
+    const tickIntervalMs = 10;
+    let tickCount = 0;
+    let maxTickLagMs = 0;
+    let lastTickAt = performance.now();
+    const timer = setInterval(() => {
+      const now = performance.now();
+      const lag = Math.max(0, now - lastTickAt - tickIntervalMs);
+      if (lag > maxTickLagMs) maxTickLagMs = lag;
+      lastTickAt = now;
+      tickCount += 1;
+    }, tickIntervalMs);
+
+    let healthDurations = [];
+    let loginResponses = [];
+    try {
+      const loginBurst = Array.from({ length: 8 }, () =>
+        fetch(`${baseUrl}/api/login`, {
+          method: 'POST',
+          headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: ownerCred.email, password: ownerCred.password }),
+        }),
+      );
+
+      // Fire /api/health probes staggered during the login burst to verify non-blocking responsiveness.
+      const healthProbes = Promise.all(
+        [0, 15, 30, 45].map(
+          delayMs =>
+            new Promise((resolve, reject) => {
+              setTimeout(async () => {
+                try {
+                  const start = performance.now();
+                  const res = await fetch(`${baseUrl}/api/health`);
+                  const durationMs = performance.now() - start;
+                  const payload = await res.json();
+                  assert.equal(res.status, 200);
+                  assert.equal(payload.status, 'ok');
+                  resolve(durationMs);
+                } catch (err) {
+                  reject(err);
+                }
+              }, delayMs);
+            }),
+        ),
+      );
+
+      [loginResponses, healthDurations] = await Promise.all([Promise.all(loginBurst), healthProbes]);
+    } finally {
+      clearInterval(timer);
+    }
+
+    for (const res of loginResponses) {
+      assert.equal(res.status, 200);
+      assert.match(res.headers.get('set-cookie') || '', /arkhe_session=[a-f0-9]{64}/);
+      const user = await res.json();
+      assert.equal(user.id, 'owner');
+    }
+
+    const maxHealthMs = Math.max(...healthDurations);
+    console.log(
+      JSON.stringify({
+        benchmark: 'async_login_burst_8_concurrent',
+        tickCount,
+        maxTickLagMs: Number(maxTickLagMs.toFixed(2)),
+        maxHealthMs: Number(maxHealthMs.toFixed(2)),
+      }),
+    );
+    assert.ok(tickCount >= 2, `expected event loop timer ticks during login burst, got ${tickCount}`);
+    assert.ok(maxTickLagMs < 80, `expected event loop max tick lag < 80ms during login burst, got ${maxTickLagMs}ms`);
+    assert.ok(maxHealthMs < 100, `expected /api/health to respond in < 100ms during login burst, got ${maxHealthMs}ms`);
+
+    // Verify 401 and 429 lockout behavior through POST /api/login matches synchronous login().
+    for (let i = 0; i < 10; i++) {
+      const bad = await fetch(`${baseUrl}/api/login`, {
+        method: 'POST',
+        headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: authorCred.email, password: 'wrong-password-2026' }),
+      });
+      assert.equal(bad.status, 401);
+    }
+    const locked = await fetch(`${baseUrl}/api/login`, {
+      method: 'POST',
+      headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: authorCred.email, password: authorCred.password }),
+    });
+    assert.equal(locked.status, 429);
+
+    // Other accounts remain unaffected by author's lockout.
+    const otherOk = await fetch(`${baseUrl}/api/login`, {
+      method: 'POST',
+      headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: ownerCred.email, password: ownerCred.password }),
+    });
+    assert.equal(otherOk.status, 200);
+  });
+
+  // Verify expiration sweeps are throttled to at most once per AUTH_SWEEP_INTERVAL_MS per connection.
+  const conn = db();
+  const expiredSubject = sha256('login:expired-sweep-probe@example.test');
+  const expiredToken = 'a'.repeat(64);
+  const expiredHash = sha256(expiredToken);
+  conn.prepare('INSERT OR REPLACE INTO login_attempts(subject, count, until_ms) VALUES(?,?,?)').run(expiredSubject, 3, Date.now() - 10_000);
+  conn.prepare('INSERT OR REPLACE INTO sessions(hash, user_id, expires) VALUES(?,?,?)').run(expiredHash, 'owner', Date.now() - 10_000);
+
+  // Within the 60s window since the previous sweep, login must not execute opportunistic expiry DELETEs.
+  const authResult = await login(ownerCred.email, ownerCred.password);
+  assert.equal(authResult.user.id, 'owner');
+  assert.ok(conn.prepare('SELECT subject FROM login_attempts WHERE subject=?').get(expiredSubject), 'expired login_attempts row should be retained within sweep throttle window');
+  assert.ok(conn.prepare('SELECT hash FROM sessions WHERE hash=?').get(expiredHash), 'expired sessions row should be retained within sweep throttle window');
+  // Expired session must still fail closed on lookup.
+  assert.equal(session(expiredToken), null);
+
+  // Clean up synthetic rows.
+  conn.prepare('DELETE FROM login_attempts WHERE subject=?').run(expiredSubject);
+  conn.prepare('DELETE FROM sessions WHERE hash=?').run(expiredHash);
+  conn.exec('DELETE FROM login_attempts');
 });
