@@ -1555,6 +1555,12 @@ class AgenticCognitiveCycle:
         `mutate` updates the curiosity heads. A paired ablation leaves it false
         so the baseline state stays fixed. Saturation is read from telemetry
         and does not depend on the latent.
+
+        Contrato fail-closed Softspace² (`SS-I5`/`SS-I6`/`SS-I7`/`TM-02`/`TM-06`):
+        quando `security_context is not None` ou `retrieval_candidates is not None`
+        e `self.kv_controller is None`, levanta `KvLifecycleError` imediatamente em
+        vez de ignorar silenciosamente. Quando ambos são `None`, mantém
+        compatibilidade com ciclos sem `kv_controller`.
         """
         if mutate:
             containment = self._check_containment(latch_on_failure=True, require_gate=False)
