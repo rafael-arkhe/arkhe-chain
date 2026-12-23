@@ -38,6 +38,7 @@ jobs:
             scripts/check_python_undefined_names.py \
             scripts/sync_constitutional_invariants.py \
             scripts/check_ci_ignored_tests.py \
+            scripts/check_nist_ai_rmf_matrix.py \
             tools/scripts/check_repo_hygiene.py; do
             python3 "$script" --help > /dev/null
           done
@@ -59,6 +60,8 @@ jobs:
             ops/multicloud/tests/test_admission_policy.py -v
       - name: Verify release gate manifest and docs/STATUS.md drift
         run: python3 scripts/check_release_gates.py --check
+      - name: Verify NIST AI RMF 1.0 & AI 600-1 governance matrix
+        run: python3 scripts/check_nist_ai_rmf_matrix.py
       - name: Verify canonical architecture registry and isolated zkVM guest manifest
         run: |
           python3 -c 'import pathlib, tomllib; tomllib.loads(pathlib.Path("p2p/crates/common/arkhe-zkvm-guest/Cargo.toml").read_text(encoding="utf-8"))'
