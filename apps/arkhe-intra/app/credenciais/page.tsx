@@ -350,11 +350,11 @@ function CredentialsContent() {
                     <table className="directory-table">
                       <thead>
                         <tr>
-                          <th>E-mail</th>
-                          <th>Papel</th>
-                          <th>Status</th>
-                          <th>Validade</th>
-                          <th className="text-right">Ações</th>
+                          <th scope="col">E-mail</th>
+                          <th scope="col">Papel</th>
+                          <th scope="col">Status</th>
+                          <th scope="col">Validade</th>
+                          <th scope="col" className="text-right">Ações</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -745,10 +745,10 @@ function CredentialsContent() {
                       <table>
                         <thead>
                           <tr>
-                            <th>Identidade</th>
-                            <th>Papel</th>
-                            <th>Decisão</th>
-                            <th>Data</th>
+                            <th scope="col">Identidade</th>
+                            <th scope="col">Papel</th>
+                            <th scope="col">Decisão</th>
+                            <th scope="col">Data</th>
                           </tr>
                         </thead>
                         <tbody>

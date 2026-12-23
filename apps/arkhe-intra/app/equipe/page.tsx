@@ -1135,10 +1135,10 @@ function EquipeContent() {
                   <table className="equipe-table">
                     <thead>
                       <tr>
-                        <th>Nome</th>
-                        <th>Papel</th>
-                        <th>Status</th>
-                        <th>Fingerprint BLAKE3</th>
+                        <th scope="col">Nome</th>
+                        <th scope="col">Papel</th>
+                        <th scope="col">Status</th>
+                        <th scope="col">Fingerprint BLAKE3</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -1152,6 +1152,7 @@ function EquipeContent() {
                                 className="equipe-member-trigger"
                                 aria-haspopup="dialog"
                                 aria-expanded={isSelected}
+                                aria-controls={isSelected ? 'equipe-member-dialog' : undefined}
                                 onClick={event => {
                                   lastMemberTriggerRef.current = event.currentTarget;
                                   const memberRecoveryCount =
@@ -1218,7 +1219,7 @@ function EquipeContent() {
                   <div className="equipe-pagination-btns">
                     <button
                       type="button"
-                      className="equipe-action-btn"
+                      className="arkhe-control-btn"
                       disabled={memberPage <= 1}
                       onClick={() => setMemberPage(p => Math.max(1, p - 1))}
                     >
@@ -1226,7 +1227,7 @@ function EquipeContent() {
                     </button>
                     <button
                       type="button"
-                      className="equipe-action-btn"
+                      className="arkhe-control-btn"
                       disabled={memberPage >= (membersQuery.data?.totalPages ?? 1)}
                       onClick={() => setMemberPage(p => p + 1)}
                     >
@@ -1608,12 +1609,12 @@ function EquipeContent() {
                   <table className="equipe-table">
                     <thead>
                       <tr>
-                        <th>E-mail</th>
-                        <th>Papel</th>
-                        <th>Status</th>
-                        <th>Emitido em</th>
-                        <th>Detalhes</th>
-                        <th>Ações</th>
+                        <th scope="col">E-mail</th>
+                        <th scope="col">Papel</th>
+                        <th scope="col">Status</th>
+                        <th scope="col">Emitido em</th>
+                        <th scope="col">Detalhes</th>
+                        <th scope="col">Ações</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -1657,7 +1658,7 @@ function EquipeContent() {
                               {inv.status === 'pending' ? (
                                 <button
                                   type="button"
-                                  className="equipe-action-btn danger"
+                                  className="arkhe-control-btn arkhe-control-btn--danger"
                                   aria-haspopup="dialog"
                                   disabled={busy}
                                   onClick={event => {
@@ -1678,7 +1679,7 @@ function EquipeContent() {
                               {inv.status !== 'consumed' ? (
                                 <button
                                   type="button"
-                                  className="equipe-action-btn"
+                                  className="arkhe-control-btn"
                                   disabled={busy}
                                   onClick={event => {
                                     lastBatchTriggerRef.current = event.currentTarget;
@@ -1716,7 +1717,7 @@ function EquipeContent() {
                   <div className="equipe-pagination-btns">
                     <button
                       type="button"
-                      className="equipe-action-btn"
+                      className="arkhe-control-btn"
                       disabled={invitePage <= 1}
                       onClick={() => setInvitePage(p => Math.max(1, p - 1))}
                     >
@@ -1724,7 +1725,7 @@ function EquipeContent() {
                     </button>
                     <button
                       type="button"
-                      className="equipe-action-btn"
+                      className="arkhe-control-btn"
                       disabled={invitePage >= (invitationsQuery.data?.totalPages ?? 1)}
                       onClick={() => setInvitePage(p => p + 1)}
                     >
@@ -1895,10 +1896,10 @@ function EquipeContent() {
                   <table>
                     <thead>
                       <tr>
-                        <th>Identidade</th>
-                        <th>Papel</th>
-                        <th>Decisão</th>
-                        <th>Data</th>
+                        <th scope="col">Identidade</th>
+                        <th scope="col">Papel</th>
+                        <th scope="col">Decisão</th>
+                        <th scope="col">Data</th>
                       </tr>
                     </thead>
                     <tbody>

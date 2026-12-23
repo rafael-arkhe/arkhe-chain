@@ -96,6 +96,7 @@ REASON_BASE_MODEL_DIGEST_MISMATCH = "base_model_digest_mismatch"
 REASON_F1_DATASET_DIGEST_MISMATCH = "f1_dataset_digest_mismatch"
 REASON_ADAPTER_WEIGHTS_SHA256_MISMATCH = "adapter_weights_sha256_mismatch"
 REASON_FINETUNING_EVAL_CONTAMINATION_DETECTED = "finetuning_eval_contamination_detected"
+REASON_AIBOM_BYPASS_FORBIDDEN = "aibom_bypass_forbidden"
 
 _MUON_WEIGHT_NAMES: frozenset[str] = frozenset({"w_q", "w_k", "w_v", "w_o", "w_1", "w_2"})
 _ADAMW_WEIGHT_NAMES: frozenset[str] = frozenset(
@@ -1351,7 +1352,12 @@ class PretrainingModelRegistry:
         gate_kwargs: Mapping[str, Any] | None = None,
         now: int | None = None,
     ) -> FineTunedAdapterPromotionRecord:
-        """Promove adaptador SFT/QLoRA/DPO fail-closed vinculado a um modelo base pinado."""
+        """Promove adaptador SFT/QLoRA/DPO fail-closed vinculado a um modelo base pinado.
+
+        Contrato (`INV-ARKHE-09`, `A1/GOV3/GOV4`): `require_aibom=False` é proibido
+        (falha fechada com `reason="aibom_bypass_forbidden"`) e a validação offline
+        de `AibomDocument` (`H5 -> V2`) é incondicional.
+        """
         if not isinstance(actor_id, str) or not actor_id.strip():
             raise ModelRegistryLifecycleError(
                 "actor_id obrigatório para promoção de adaptador no ModelRegistry.",
@@ -1503,34 +1509,39 @@ class PretrainingModelRegistry:
             )
 
         # Portão A1/GOV3/GOV4 (Ring 0–6 v7): exige AIBOM válido e verificação offline H5 -> V2.
-        verified_aibom_digest: str | None = None
-        if require_aibom and aibom_document is None:
+        if require_aibom is not True:
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09: bypass de AIBOM (require_aibom=False) é proibido em "
+                "promote_finetuned_adapter.",
+                reason=REASON_AIBOM_BYPASS_FORBIDDEN,
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            )
+        if aibom_document is None:
             raise ModelRegistryLifecycleError(
                 "INV-ARKHE-09: promote_finetuned_adapter exige AibomDocument (A1/GOV3) "
                 "verificado offline em H5 -> V2.",
                 reason="aibom_document_required",
                 invariant=MODEL_ARTIFACT_INVARIANT,
             )
-        if aibom_document is not None:
-            if not isinstance(aibom_document, AibomDocument):
-                raise ModelRegistryLifecycleError(
-                    "INV-ARKHE-09: aibom_document deve ser instância válida de AibomDocument.",
-                    reason="invalid_aibom_document",
-                    invariant=MODEL_ARTIFACT_INVARIANT,
-                )
-            try:
-                verified_aibom_digest = aibom_document.verify_offline(
-                    expected_model_id=adapter_artifact.adapter_id.strip(),
-                    expected_weights_sha256=adapter_artifact.adapter_sha256,
-                    require_consumed_fs_state=True,
-                )
-            except ModelArtifactManifestError as exc:
-                raise ModelRegistryLifecycleError(
-                    "INV-ARKHE-09: promote_finetuned_adapter bloqueado na validação offline "
-                    f"do AIBOM (H5 -> V2) — {exc}",
-                    reason=exc.reason,
-                    invariant=MODEL_ARTIFACT_INVARIANT,
-                ) from exc
+        if not isinstance(aibom_document, AibomDocument):
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09: aibom_document deve ser instância válida de AibomDocument.",
+                reason="invalid_aibom_document",
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            )
+        try:
+            verified_aibom_digest = aibom_document.verify_offline(
+                expected_model_id=adapter_artifact.adapter_id.strip(),
+                expected_weights_sha256=adapter_artifact.adapter_sha256,
+                require_consumed_fs_state=True,
+            )
+        except ModelArtifactManifestError as exc:
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09: promote_finetuned_adapter bloqueado na validação offline "
+                f"do AIBOM (H5 -> V2) — {exc}",
+                reason=exc.reason,
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            ) from exc
 
         # Portão Ed25519 (INV-ARKHE-09): exige assinatura criptográfica válida e confiável no bundle.
         try:
@@ -1663,6 +1674,7 @@ __all__ = [
     "QAT_SCHEME_LABEL",
     "QAT_WEIGHT_BITS",
     "REASON_ADAPTER_WEIGHTS_SHA256_MISMATCH",
+    "REASON_AIBOM_BYPASS_FORBIDDEN",
     "REASON_BASE_MODEL_DIGEST_MISMATCH",
     "REASON_F1_DATASET_DIGEST_MISMATCH",
     "REASON_FINETUNING_EVAL_CONTAMINATION_DETECTED",

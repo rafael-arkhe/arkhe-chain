@@ -1,4 +1,33 @@
-// Product proposals, not legal claims or enforced runtime policies.
+import { createRetentionPolicy } from './lgpd-retention.mjs';
+
+export const enterpriseOperationalPolicies = Object.freeze([
+  createRetentionPolicy({
+    id: 'enterprise-previews-ttl',
+    scope: 'enterprise-operational',
+    table: 'enterprise_previews',
+    policyStatus: 'enforced',
+    strategy: 'delete',
+    ttlMs: 15 * 60 * 1000,
+  }),
+  createRetentionPolicy({
+    id: 'enterprise-preview-requests-ttl',
+    scope: 'enterprise-operational',
+    table: 'enterprise_preview_requests',
+    policyStatus: 'enforced',
+    strategy: 'delete',
+    ttlMs: 15 * 60 * 1000,
+  }),
+  createRetentionPolicy({
+    id: 'enterprise-representation-challenges-ttl',
+    scope: 'enterprise-operational',
+    table: 'enterprise_representation_challenges',
+    policyStatus: 'enforced',
+    strategy: 'delete',
+    ttlMs: 10 * 60 * 1000,
+  }),
+]);
+
+// Sector rows remain product proposals; operational retention tables above are enforced at runtime.
 const sectorRows = [
   ['generic', 'Genérico / Não classificado', [], 'A definir', 'A definir', 'A definir', 'Fluxo documental existente', null, []],
   ['finance', 'Financeiro / Bancário', ['64', '66'], '10 anos', 'HSM dedicado + e-CNPJ', '5 min', 'Acima de R$ 50 mil', 500, ['e_cnpj', 'bacen_audit', 'reconciliation', 'aml_check']],

@@ -100,7 +100,7 @@ test('UI surfaces: shared design system, isolated surfaces, redirects, and offli
 
   const pixPage = readFileSync(join(root, 'app/verificar/pix/page.tsx'), 'utf8');
   const pixVerifier = readFileSync(join(root, 'components/pix-verifier.tsx'), 'utf8');
-  assert.ok(pixPage.includes('<main id="conteudo"'), '/verificar/pix must wrap content in <main id="conteudo">');
+  assert.ok(pixPage.includes('<PublicMain className="e02-page">'), '/verificar/pix must wrap content in <PublicMain className="e02-page">');
   assert.equal(pixVerifier.includes('<main'), false, 'PixVerifier must remain a section to avoid nested <main> landmarks');
 
   const benchResult = readFileSync(join(root, 'components/bench-result.tsx'), 'utf8');
@@ -161,8 +161,8 @@ test('WCAG 2.2: high-contrast input borders, visible focus rings, AppLauncher me
   assert.match(appLauncher, /\.current\?\.focus\(\)/, 'AppLauncher must restore focus on Escape');
 
   const pixPage = readFileSync(join(root, 'app/verificar/pix/page.tsx'), 'utf8');
-  assert.ok(pixPage.includes('<main id="conteudo" tabIndex={-1} className="e02-page">'), '/verificar/pix must render a single <main id="conteudo" tabIndex={-1} className="e02-page"> landmark');
-  assert.equal((pixPage.match(/<main\b/g) || []).length, 1, '/verificar/pix must render exactly one <main>');
+  assert.ok(pixPage.includes('<PublicMain className="e02-page">'), '/verificar/pix must render via <PublicMain className="e02-page"> landmark wrapper');
+  assert.equal((pixPage.match(/<main\b/g) || []).length, 0, '/verificar/pix must not duplicate <main> outside PublicMain');
 
   const pixVerifier = readFileSync(join(root, 'components/pix-verifier.tsx'), 'utf8');
   assert.equal(pixVerifier.includes('<main'), false, 'PixVerifier must not render <main> to avoid nested landmarks');
@@ -997,9 +997,17 @@ test('WCAG 2.2 offline surfaces: contrast, control borders, focus-visible ring, 
     'WCAG 2.2 SC 1.3.1: <footer> must appear as a top-level landmark outside <main>',
   );
 
-  // 5. SC 1.4.11 GovTech offline parity (#5c6e52 border, >= 3.0:1)
+  // 5. SC 1.4.11 GovTech offline parity (#5c6e52 border, >= 3.0:1) e fonte canônica automatizada no prebuild
+  const canonicalGovOfflinePath = 'apps/arkhe-govtech/public/govtech/offline.html';
+  const intraPkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+  const prebuildScript = intraPkg.scripts?.prebuild ?? '';
+  assert.ok(
+    prebuildScript.includes('../arkhe-govtech/public/govtech/offline.html') &&
+      prebuildScript.includes('public/govtech/offline.html'),
+    `apps/arkhe-intra/package.json must define scripts.prebuild syncing from canonical source ${canonicalGovOfflinePath}`,
+  );
   const intraGovOffline = readFileSync(join(root, 'public/govtech/offline.html'), 'utf8');
-  const govtechOffline = readFileSync(join(repoRoot, 'apps/arkhe-govtech/public/govtech/offline.html'), 'utf8');
+  const govtechOffline = readFileSync(join(repoRoot, canonicalGovOfflinePath), 'utf8');
   assert.equal(
     intraGovOffline.includes('#bbcdb0'),
     false,
@@ -1013,12 +1021,12 @@ test('WCAG 2.2 offline surfaces: contrast, control borders, focus-visible ring, 
   assert.match(
     govtechOffline,
     /input,button\{[^}]*border:1px solid #5c6e52/i,
-    'apps/arkhe-govtech/public/govtech/offline.html must set input,button border to #5c6e52',
+    `${canonicalGovOfflinePath} must set input,button border to #5c6e52`,
   );
   assert.equal(
     intraGovOffline,
     govtechOffline,
-    'apps/arkhe-intra/public/govtech/offline.html must match apps/arkhe-govtech/public/govtech/offline.html',
+    `apps/arkhe-intra/public/govtech/offline.html must match canonical source ${canonicalGovOfflinePath}`,
   );
   const govBorderRatio = contrastRatio('#5c6e52', '#fcfdfb');
   assert.ok(
@@ -1918,6 +1926,34 @@ test('DocumentDetail validates PEM via readValidatedPemFile before challenge and
 });
 
 test('PemKeyFileInput enforces readValidatedPemFile and resets on error across governance forms', async () => {
+  // 0. Contrato puro de readValidatedPemFile(null/undefined) e resetFormFileInput para ownerKey/governanceKey
+  await assert.rejects(
+    () => readValidatedPemFile(null),
+    (err) => err instanceof Error && err.message === PEM_KEY_MAX_BYTES_ERROR,
+    'readValidatedPemFile(null) deve rejeitar com PEM_KEY_MAX_BYTES_ERROR sem lançar TypeError',
+  );
+  await assert.rejects(
+    () => readValidatedPemFile(undefined),
+    (err) => err instanceof Error && err.message === PEM_KEY_MAX_BYTES_ERROR,
+    'readValidatedPemFile(undefined) deve rejeitar com PEM_KEY_MAX_BYTES_ERROR sem lançar TypeError',
+  );
+  for (const fieldName of ['ownerKey', 'governanceKey']) {
+    const input = { value: `C:\\fakepath\\${fieldName}.pem` };
+    let queriedSelector = '';
+    const cleared = resetFormFileInput(
+      {
+        querySelector(selector) {
+          queriedSelector = selector;
+          return selector === `input[type="file"][name="${fieldName}"]` ? input : null;
+        },
+      },
+      fieldName,
+    );
+    assert.equal(cleared, true, `resetFormFileInput deve limpar o campo ${fieldName}`);
+    assert.equal(queriedSelector, `input[type="file"][name="${fieldName}"]`);
+    assert.equal(input.value, '', `resetFormFileInput deve zerar input.value para ${fieldName}`);
+  }
+
   const pemInputPath = join(root, 'components/pem-key-file-input.tsx');
   assert.equal(
     existsSync(pemInputPath),
@@ -2160,5 +2196,4 @@ test('PemKeyFileInput enforces readValidatedPemFile and resets on error across g
     }
   }
 });
-
 

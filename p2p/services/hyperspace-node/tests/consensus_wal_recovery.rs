@@ -10,7 +10,7 @@ use hyperspace_node_service::consensus::{
     MysticetiConsensusEngine, PeerEndpoint, SelfImprovementProposal,
 };
 use hyperspace_node_service::handshake::{write_handshake_v2, P2pHandshakeV2};
-use hyperspace_node_service::keystore::default_transport_key_path;
+use hyperspace_node_service::keystore::{default_transport_key_path, VALIDATOR_KEY_HEX_ENV};
 use hyperspace_node_service::p2p::{
     read_frame, sign_frame, write_frame, AfirReplaySnapshot, AnchorPayload, HyperspaceMessage,
     HyperspaceResponse, MmrAnchorCommitment, P2pError,
@@ -609,6 +609,197 @@ async fn hyperspace_binary_persists_ed25519_identity_and_accepts_bootstrapped_pe
         malformed_manifest_status.code(),
         Some(1),
         "manifesto malformado deve abortar startup com código 1"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+async fn send_signed_message(
+    bind_addr: SocketAddr,
+    sender_id: &str,
+    sender_sk: &SigningKey,
+    msg: &HyperspaceMessage,
+    now_secs: u64,
+) -> Result<HyperspaceResponse, P2pError> {
+    let mut stream = TcpStream::connect(bind_addr).await?;
+    let _ = stream.set_nodelay(true);
+    let handshake = P2pHandshakeV2::new_signed_random(sender_sk, now_secs);
+    write_handshake_v2(&mut stream, &handshake).await?;
+
+    let payload = serde_json::to_vec(msg)?;
+    let frame = sign_frame(sender_id, sender_sk, payload, now_secs);
+    write_frame(&mut stream, &frame).await?;
+
+    let resp_frame = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut stream))
+        .await
+        .map_err(|_| P2pError::Timeout {
+            operation: "read",
+            elapsed: Duration::from_secs(5),
+        })??;
+    let resp: HyperspaceResponse = serde_json::from_slice(&resp_frame.payload)?;
+    Ok(resp)
+}
+
+#[tokio::test]
+async fn hyperspace_binary_accepts_multinode_dag_block_broadcast_from_bootstrapped_committee() {
+    let dir = unique_temp_dir("multinode-validators-e2e");
+    let state_path = dir.join("hyperspace_state.db");
+    let bootstrap_path = dir.join("bootstrap.json");
+
+    let local_validator_kp = MlDsa65KeyPair::generate();
+    let remote_validator_kp = MlDsa65KeyPair::generate();
+    let wrong_local_validator_kp = MlDsa65KeyPair::generate();
+    let remote_peer_sk = SigningKey::generate(&mut OsRng);
+    let afir_kp = MlDsa65KeyPair::generate();
+    let afir_pubkey = afir_kp.public.clone();
+
+    let manifest = serde_json::json!({
+        "peers": [
+            {
+                "node_id": "val-remote-b",
+                "addr": "127.0.0.1:19998",
+                "pubkey_hex": hex::encode(remote_peer_sk.verifying_key().to_bytes())
+            }
+        ],
+        "trusted_afir_keys": [
+            hex::encode(&afir_pubkey.key_bytes)
+        ],
+        "validators": {
+            "node-local-a": hex::encode(&local_validator_kp.public.key_bytes),
+            "val-remote-b": hex::encode(&remote_validator_kp.public.key_bytes)
+        }
+    });
+    std::fs::write(
+        &bootstrap_path,
+        serde_json::to_vec_pretty(&manifest).expect("serializar manifesto de bootstrap"),
+    )
+    .expect("gravar manifesto de bootstrap");
+
+    let local_validator_secret_hex = hex::encode(local_validator_kp.to_private_bytes());
+    let wrong_local_validator_secret_hex = hex::encode(wrong_local_validator_kp.to_private_bytes());
+    let bin = env!("CARGO_BIN_EXE_hyperspace-node-service");
+
+    // 1. Inicia o binário real com comitê de 2 validadores no manifesto de bootstrap.
+    let bind_addr = free_loopback_addr();
+    let health_addr = free_loopback_addr();
+    let mut child = Command::new(bin)
+        .env("HYPERSPACE_NODE_ID", "node-local-a")
+        .env("HYPERSPACE_BIND_ADDR", bind_addr.to_string())
+        .env("HYPERSPACE_HEALTH_ADDR", health_addr.to_string())
+        .env("HYPERSPACE_STATE_PATH", &state_path)
+        .env(VALIDATOR_KEY_HEX_ENV, &local_validator_secret_hex)
+        .env(BOOTSTRAP_CONFIG_PATH_ENV, &bootstrap_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("iniciar binário hyperspace-node-service com comitê multi-nó");
+
+    wait_until_ready(health_addr).await;
+
+    // 2. Envia DagBlockBroadcast assinado por val-remote-b (ML-DSA-65 + transporte Ed25519)
+    // e verifica HyperspaceResponse::Ack (sem suporte a validators, falha com UntrustedValidator).
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("relógio do sistema após UNIX_EPOCH")
+        .as_secs();
+    let afir_signer = AfirSigner::new(afir_kp);
+    let afir_receipt = afir_signer
+        .issue_receipt(
+            "session-multinode-1",
+            1,
+            now_secs,
+            [9u8; 16],
+            "bafk2-blake3-model-multinode",
+            arkhe_core::hash_blake3(b"input-multinode"),
+            arkhe_core::hash_blake3(b"output-multinode"),
+            arkhe_core::hash_blake3(b"root-multinode-1"),
+        )
+        .expect("gerar recibo AFiR");
+    let anchor_payload = AnchorPayload::AfirReceipt(Box::new(afir_receipt));
+    let anchor_bytes = serde_json::to_vec(&anchor_payload).expect("serializar AnchorPayload");
+    let remote_block = DagBlock::new_signed(
+        1,
+        "val-remote-b".into(),
+        vec![],
+        &anchor_bytes,
+        &remote_validator_kp,
+    );
+    let expected_block_hash = remote_block.block_hash;
+
+    let broadcast_msg = HyperspaceMessage::DagBlockBroadcast {
+        block: remote_block,
+        anchor: anchor_payload,
+        replay_snapshot: AfirReplaySnapshot::default(),
+    };
+    let resp = send_signed_message(
+        bind_addr,
+        "val-remote-b",
+        &remote_peer_sk,
+        &broadcast_msg,
+        now_secs,
+    )
+    .await
+    .expect("enviar DagBlockBroadcast do validador remoto B");
+    assert!(
+        matches!(
+            resp,
+            HyperspaceResponse::Ack { block_hash, round: 1 } if block_hash == expected_block_hash
+        ),
+        "esperado HyperspaceResponse::Ack para bloco assinado por val-remote-b, obtido: {resp:?}"
+    );
+
+    stop_child_gracefully(&mut child).await;
+
+    // 3. Rejeição fail-closed (exit code != 0) quando o manifesto de bootstrap diverge do
+    // dag_committee já persistido em HYPERSPACE_STATE_PATH.
+    let divergent_committee_path = dir.join("bootstrap_divergent_committee.json");
+    let third_validator_kp = MlDsa65KeyPair::generate();
+    let divergent_manifest = serde_json::json!({
+        "validators": {
+            "node-local-a": hex::encode(&local_validator_kp.public.key_bytes),
+            "val-remote-c": hex::encode(&third_validator_kp.public.key_bytes)
+        }
+    });
+    std::fs::write(
+        &divergent_committee_path,
+        serde_json::to_vec_pretty(&divergent_manifest)
+            .expect("serializar manifesto de comitê divergente"),
+    )
+    .expect("gravar manifesto de comitê divergente");
+
+    let persisted_mismatch_status = Command::new(bin)
+        .env("HYPERSPACE_NODE_ID", "node-local-a")
+        .env("HYPERSPACE_BIND_ADDR", free_loopback_addr().to_string())
+        .env("HYPERSPACE_HEALTH_ADDR", free_loopback_addr().to_string())
+        .env("HYPERSPACE_STATE_PATH", &state_path)
+        .env(VALIDATOR_KEY_HEX_ENV, &local_validator_secret_hex)
+        .env(BOOTSTRAP_CONFIG_PATH_ENV, &divergent_committee_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("executar binário com comitê divergente do dag_committee persistido");
+    assert!(
+        !persisted_mismatch_status.success(),
+        "manifesto com validators divergente do dag_committee persistido deve abortar (exit code != 0)"
+    );
+
+    // 4. Rejeição fail-closed (exit code != 0) quando a chave ML-DSA-65 local diverge da
+    // entrada do nó local no campo validators do manifesto.
+    let mismatch_state_path = dir.join("hyperspace_mismatch.db");
+    let local_key_mismatch_status = Command::new(bin)
+        .env("HYPERSPACE_NODE_ID", "node-local-a")
+        .env("HYPERSPACE_BIND_ADDR", free_loopback_addr().to_string())
+        .env("HYPERSPACE_HEALTH_ADDR", free_loopback_addr().to_string())
+        .env("HYPERSPACE_STATE_PATH", &mismatch_state_path)
+        .env(VALIDATOR_KEY_HEX_ENV, &wrong_local_validator_secret_hex)
+        .env(BOOTSTRAP_CONFIG_PATH_ENV, &bootstrap_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("executar binário com chave ML-DSA-65 local divergente de validators");
+    assert!(
+        !local_key_mismatch_status.success(),
+        "chave ML-DSA-65 local divergente do campo validators deve abortar startup (exit code != 0)"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
