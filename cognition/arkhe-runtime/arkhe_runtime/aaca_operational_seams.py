@@ -26,6 +26,13 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Literal, Protocol, runtime_checkable
 
+from arkhe_runtime.aaca_gates import (
+    AacaEpistemicState as GateAacaEpistemicState,
+)
+from arkhe_runtime.aaca_gates import (
+    EpistemicStateDerivation,
+)
+
 AACA_OPERATIONAL_SEAMS_VERSION = "arkhe.aaca.operational-seams.v1"
 AACA_RECEIPT_REF_DOMAIN = b"ARKHE:AACA:COMPETENCE_RECEIPT_REF:v1\x00"
 
@@ -361,6 +368,30 @@ class SeamS6ReconciliationRecord:
     gate_verdicts_digest: str | None = None
     observed_algorithm_card_digest: str | None = None
     observed_gate_verdicts_digest: str | None = None
+
+
+@runtime_checkable
+class EpistemicStateBridgeProtocol(Protocol):
+    """Protocolo adaptador fail-closed do Seam S4 -> S5 para tradução de `epistemic_state`.
+
+    Traduz estados derivados no plano de gates (`aaca_gates.AacaEpistemicState`) para o
+    vocabulário operacional consumido pelo Seam S5 (`aaca_operational_seams.AacaEpistemicState`),
+    rejeitando em modo fail-closed qualquer estado desconhecido, não mapeado ou fora do contrato.
+    """
+
+    def translate(
+        self,
+        source_state: GateAacaEpistemicState | AacaEpistemicState | str,
+    ) -> AacaEpistemicState:
+        """Traduz `source_state` para `aaca_operational_seams.AacaEpistemicState` em modo fail-closed."""
+        ...
+
+    def translate_derivation(
+        self,
+        derivation: EpistemicStateDerivation,
+    ) -> AacaEpistemicState:
+        """Traduz o estado derivado de um `EpistemicStateDerivation` (Seam S4) em modo fail-closed."""
+        ...
 
 
 @runtime_checkable
