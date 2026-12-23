@@ -3,12 +3,17 @@
 //!
 //! Falha imediatamente se `ProblemDetails`, sanitização de erros internos
 //! (`Kms`/`Tsa`/`Rekor`/`Bitcoin`/`Storage`) ou o replay/conflito `409` de
-//! `Idempotency-Key` forem removidos.
+//! `Idempotency-Key` (sem fan-out duplicado nos trilhos KMS/TSA/Rekor/Bitcoin)
+//! forem removidos.
 
-use arkhe_custody::bundle::{CustodyCommitRequest, CustodyCommitResponse};
+use arkhe_chain::{
+    btc_op_return, synthetic_witness_for_digest, AnchorProof, RekorInclusionWitness,
+};
+use arkhe_custody::bundle::{BitcoinAnchorReceipt, CustodyCommitRequest, CustodyCommitResponse};
 use arkhe_custody::revocation::{RevocationCollateral, RevocationFetcher};
 use arkhe_custody::service::{
-    build_router, CustodyAppState, CustodyService, KmsCheckpointSigner, TsaClient,
+    build_router, BitcoinRail, CustodyAppState, CustodyService, KmsCheckpointSigner, RekorRail,
+    TsaClient,
 };
 use arkhe_custody::store::InMemoryCustodyStore;
 use arkhe_custody::CustodyError;
@@ -22,14 +27,17 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use ed25519_dalek::{Signer as _, SigningKey};
 use http_body_util::BodyExt;
 use serde_json::Value;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tower::ServiceExt;
+
+const INTERNAL_SECRET_SENTINEL: &str =
+    "KMS HSM panic: hsm_pin=998877 pg_password=secret_pg_pass postgres://custody_admin:TOP_SECRET_PASS@10.0.42.9:5432/prod";
 
 struct CountingKmsSigner {
     sk: SigningKey,
     calls: Arc<AtomicUsize>,
-    fail_with_secret: Option<String>,
+    fail_next: Arc<AtomicBool>,
 }
 
 #[async_trait]
@@ -39,8 +47,8 @@ impl KmsCheckpointSigner for CountingKmsSigner {
         commitment: &[u8; 32],
     ) -> Result<(String, String), CustodyError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        if let Some(ref secret_err) = self.fail_with_secret {
-            return Err(CustodyError::Kms(secret_err.clone()));
+        if self.fail_next.swap(false, Ordering::SeqCst) {
+            return Err(CustodyError::Kms(INTERNAL_SECRET_SENTINEL.to_string()));
         }
         let sig = self.sk.sign(commitment);
         Ok((STANDARD.encode(sig.to_bytes()), "kms-idem-key-1".into()))
@@ -72,6 +80,52 @@ impl RevocationFetcher for NoopRevocationFetcher {
             ocsp_responses_der_b64: Vec::new(),
             captured_at_unix: 1_770_000_000,
             source_urls: Vec::new(),
+        })
+    }
+}
+
+struct CountingRekorRail {
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl RekorRail for CountingRekorRail {
+    async fn anchor_digest(
+        &self,
+        commitment: &[u8; 32],
+    ) -> Result<RekorInclusionWitness, CustodyError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let mut witness = synthetic_witness_for_digest(commitment);
+        witness.log_index = 42;
+        Ok(witness)
+    }
+}
+
+struct CountingBitcoinRail {
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl BitcoinRail for CountingBitcoinRail {
+    async fn anchor_digest(
+        &self,
+        commitment: &[u8; 32],
+    ) -> Result<BitcoinAnchorReceipt, CustodyError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let op_return = btc_op_return(commitment);
+        let proof = AnchorProof {
+            raw_tx: vec![0x02, 0x00, 0x00, 0x00],
+            txid: [0xab; 32],
+            merkle_branch: Vec::new(),
+            tx_index: 0,
+            headers: vec![[0x01; 80]],
+            confirmations: 3,
+        };
+        Ok(BitcoinAnchorReceipt {
+            txid: proof.txid_display_hex(),
+            op_return_hex: hex::encode(op_return),
+            broadcast: true,
+            proof,
         })
     }
 }
@@ -113,33 +167,46 @@ fn assert_rfc9457_problem(
             .starts_with("application/problem+json"),
         "esperado Content-Type application/problem+json, obtido: {ct}"
     );
+    let obj = body
+        .as_object()
+        .expect("payload ProblemDetails deve ser um objeto JSON");
     assert!(
-        body["type"].as_str().is_some_and(|s| !s.is_empty()),
+        obj.get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty()),
         "ProblemDetails.type ausente ou vazio: {body}"
     );
     assert!(
-        body["title"].as_str().is_some_and(|s| !s.is_empty()),
+        obj.get("title")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty()),
         "ProblemDetails.title ausente ou vazio: {body}"
     );
     assert_eq!(
-        body["status"].as_u64(),
+        obj.get("status").and_then(Value::as_u64),
         Some(expected_status.as_u16() as u64),
         "ProblemDetails.status divergente: {body}"
     );
     assert!(
-        body["detail"].as_str().is_some_and(|s| !s.is_empty()),
+        obj.get("detail")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty()),
         "ProblemDetails.detail ausente ou vazio: {body}"
     );
     assert_eq!(
-        body["code"].as_str(),
+        obj.get("code").and_then(Value::as_str),
         Some(expected_code),
         "ProblemDetails.code divergente: {body}"
+    );
+    assert!(
+        !obj.contains_key("error"),
+        "campo legado ErrorBody 'error' deve ser removido em favor de ProblemDetails: {body}"
     );
 }
 
 #[tokio::test]
 async fn custody_commit_replays_idempotently_and_returns_rfc9457_errors() {
-    // 0. Contrato OpenAPI 3.1 declara Idempotency-Key, 503 (sem 502), 409 e ProblemDetails (sem ErrorBody).
+    // 0. Contrato OpenAPI 3.1 declara Idempotency-Key (opcional), 503 (sem 502), 409, 422 e ProblemDetails (sem ErrorBody).
     let openapi_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("openapi.json");
     let doc: Value = serde_json::from_slice(&std::fs::read(&openapi_path).unwrap()).unwrap();
     assert!(
@@ -151,23 +218,27 @@ async fn custody_commit_replays_idempotently_and_returns_rfc9457_errors() {
         "schema legado ErrorBody deve ser removido de apps/arkhe-custody/openapi.json"
     );
     let commit_op = &doc["paths"]["/v1/custody/commit"]["post"];
-    let has_idem_header = commit_op["parameters"].as_array().is_some_and(|params| {
-        params.iter().any(|p| {
-            p["in"] == "header"
-                && p["name"]
-                    .as_str()
-                    .is_some_and(|n| n.eq_ignore_ascii_case("Idempotency-Key"))
+    let idem_param = commit_op["parameters"]
+        .as_array()
+        .and_then(|params| {
+            params.iter().find(|p| {
+                p["in"] == "header"
+                    && p["name"]
+                        .as_str()
+                        .is_some_and(|n| n.eq_ignore_ascii_case("Idempotency-Key"))
+            })
         })
-    });
-    assert!(
-        has_idem_header,
-        "POST /v1/custody/commit deve declarar parâmetro de cabeçalho Idempotency-Key"
+        .expect("POST /v1/custody/commit deve declarar parâmetro de cabeçalho Idempotency-Key");
+    assert_eq!(
+        idem_param["required"],
+        Value::Bool(false),
+        "Idempotency-Key deve ser opcional para retrocompatibilidade"
     );
     assert!(
         commit_op["responses"].get("502").is_none(),
         "POST /v1/custody/commit não deve mais declarar 502 (corrigido para 503)"
     );
-    for status in ["400", "401", "409", "503"] {
+    for status in ["400", "401", "409", "422", "503"] {
         assert_eq!(
             commit_op["responses"][status]["content"]["application/problem+json"]["schema"]["$ref"],
             "#/components/schemas/ProblemDetails",
@@ -179,24 +250,31 @@ async fn custody_commit_replays_idempotently_and_returns_rfc9457_errors() {
     let snapshot_trust =
         SnapshotCheckpointTrust::single_key("snap-key-1", snapshot_sk.verifying_key().to_bytes());
     let kms_calls = Arc::new(AtomicUsize::new(0));
+    let kms_fail_next = Arc::new(AtomicBool::new(true));
     let tsa_calls = Arc::new(AtomicUsize::new(0));
+    let rekor_calls = Arc::new(AtomicUsize::new(0));
+    let bitcoin_calls = Arc::new(AtomicUsize::new(0));
 
     let service = Arc::new(
         CustodyService::new(
             Arc::new(InMemoryCustodyStore::new()),
-            snapshot_trust.clone(),
+            snapshot_trust,
             Arc::new(CountingKmsSigner {
                 sk: SigningKey::from_bytes(&[0x31; 32]),
                 calls: Arc::clone(&kms_calls),
-                fail_with_secret: None,
+                fail_next: Arc::clone(&kms_fail_next),
             }),
             Arc::new(StubTsaClient {
                 calls: Arc::clone(&tsa_calls),
             }),
             Vec::new(),
             Arc::new(NoopRevocationFetcher),
-            None,
-            None,
+            Some(Arc::new(CountingRekorRail {
+                calls: Arc::clone(&rekor_calls),
+            })),
+            Some(Arc::new(CountingBitcoinRail {
+                calls: Arc::clone(&bitcoin_calls),
+            })),
         )
         .with_verify_tsa_on_commit(false),
     );
@@ -208,7 +286,109 @@ async fn custody_commit_replays_idempotently_and_returns_rfc9457_errors() {
     let req_payload_1 = make_signed_commit_request(&snapshot_sk, 0x22);
     let req_json_1 = serde_json::to_string(&req_payload_1).unwrap();
 
-    // 1. Primeira chamada com Idempotency-Key -> 201 Created, KMS/TSA executados 1 vez.
+    // 1. 401 Unauthorized -> RFC 9457 ProblemDetails
+    let resp_401 = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/custody/commit")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(req_json_1.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_401.status(), StatusCode::UNAUTHORIZED);
+    let ct_401 = resp_401
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let body_401: Value =
+        serde_json::from_slice(&resp_401.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_rfc9457_problem(
+        ct_401.as_deref(),
+        &body_401,
+        StatusCode::UNAUTHORIZED,
+        "unauthorized",
+    );
+
+    // 2. Cabeçalho Idempotency-Key vazio/com espaços -> 400 Bad Request RFC 9457
+    for bad_key in ["   ", "bad key with spaces"] {
+        let resp_400 = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/custody/commit")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, "Bearer custody-secret-token")
+                    .header("x-tenant-id", "tenant-idem")
+                    .header("Idempotency-Key", bad_key)
+                    .body(Body::from(req_json_1.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_400.status(), StatusCode::BAD_REQUEST);
+        let ct_400 = resp_400
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let body_400: Value =
+            serde_json::from_slice(&resp_400.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_rfc9457_problem(
+            ct_400.as_deref(),
+            &body_400,
+            StatusCode::BAD_REQUEST,
+            "invalid_idempotency_key",
+        );
+    }
+
+    // 3. 503 Service Unavailable (KMS falhando com segredo interno) -> RFC 9457 sem vazamento
+    //    e SEM envenenar a persistência de idempotência para retentativa subsequente.
+    let resp_503 = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/custody/commit")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer custody-secret-token")
+                .header("x-tenant-id", "tenant-idem")
+                .header("Idempotency-Key", "idem-custody-001")
+                .body(Body::from(req_json_1.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_503.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let ct_503 = resp_503
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let bytes_503 = resp_503.into_body().collect().await.unwrap().to_bytes();
+    let raw_503 = String::from_utf8_lossy(&bytes_503);
+    let body_503: Value = serde_json::from_slice(&bytes_503).unwrap();
+    assert_rfc9457_problem(
+        ct_503.as_deref(),
+        &body_503,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "kms_unavailable",
+    );
+    assert!(
+        !raw_503.contains("hsm_pin")
+            && !raw_503.contains("998877")
+            && !raw_503.contains("secret_pg_pass")
+            && !raw_503.contains("TOP_SECRET_PASS"),
+        "CustodyError::Kms não pode vazar detalhes internos de KMS/HSM: {raw_503}"
+    );
+
+    // Reseta contadores após a tentativa transitória falha para medir o replay idempotente exato.
+    kms_calls.store(0, Ordering::SeqCst);
+    tsa_calls.store(0, Ordering::SeqCst);
+    rekor_calls.store(0, Ordering::SeqCst);
+    bitcoin_calls.store(0, Ordering::SeqCst);
+
+    // 4. Primeira chamada bem-sucedida com Idempotency-Key -> 201 Created, KMS/TSA/Rekor/Bitcoin executados 1x.
     let resp_1 = app
         .clone()
         .oneshot(
@@ -227,8 +407,10 @@ async fn custody_commit_replays_idempotently_and_returns_rfc9457_errors() {
         serde_json::from_slice(&resp_1.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(kms_calls.load(Ordering::SeqCst), 1);
     assert_eq!(tsa_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(rekor_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(bitcoin_calls.load(Ordering::SeqCst), 1);
 
-    // 2. Reenvio com MESMA Idempotency-Key e MESMO payload -> replay determinístico sem rechamar KMS/TSA.
+    // 5. Reenvio com MESMA Idempotency-Key e MESMO payload -> replay determinístico sem rechamar nenhum trilho.
     let resp_2 = app
         .clone()
         .oneshot(
@@ -246,12 +428,8 @@ async fn custody_commit_replays_idempotently_and_returns_rfc9457_errors() {
     let commit_2: CustodyCommitResponse =
         serde_json::from_slice(&resp_2.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(
-        commit_2.receipt_id, commit_1.receipt_id,
-        "replay idempotente deve retornar exatamente o mesmo receipt_id persistido"
-    );
-    assert_eq!(
-        commit_2.commitment_digest_hex, commit_1.commitment_digest_hex,
-        "replay idempotente deve retornar o mesmo commitment_digest_hex"
+        commit_2, commit_1,
+        "replay idempotente deve retornar exatamente o mesmo CustodyCommitResponse persistido"
     );
     assert_eq!(
         kms_calls.load(Ordering::SeqCst),
@@ -263,8 +441,18 @@ async fn custody_commit_replays_idempotently_and_returns_rfc9457_errors() {
         1,
         "replay idempotente não pode invocar TSA novamente"
     );
+    assert_eq!(
+        rekor_calls.load(Ordering::SeqCst),
+        1,
+        "replay idempotente não pode invocar Rekor novamente"
+    );
+    assert_eq!(
+        bitcoin_calls.load(Ordering::SeqCst),
+        1,
+        "replay idempotente não pode invocar Bitcoin novamente"
+    );
 
-    // 3. Reuso da MESMA Idempotency-Key com PAYLOAD DIFERENTE -> 409 Conflict RFC 9457.
+    // 6. Reuso da MESMA Idempotency-Key com PAYLOAD DIFERENTE -> 409 Conflict RFC 9457, zero novo fan-out.
     let req_payload_conflict = make_signed_commit_request(&snapshot_sk, 0x33);
     let resp_409 = app
         .clone()
@@ -296,89 +484,7 @@ async fn custody_commit_replays_idempotently_and_returns_rfc9457_errors() {
         "idempotency_key_conflict",
     );
     assert_eq!(kms_calls.load(Ordering::SeqCst), 1);
-
-    // 4. 401 Unauthorized -> RFC 9457 ProblemDetails
-    let resp_401 = app
-        .clone()
-        .oneshot(
-            Request::post("/v1/custody/commit")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(serde_json::to_string(&req_payload_1).unwrap()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp_401.status(), StatusCode::UNAUTHORIZED);
-    let ct_401 = resp_401
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned);
-    let body_401: Value =
-        serde_json::from_slice(&resp_401.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_rfc9457_problem(
-        ct_401.as_deref(),
-        &body_401,
-        StatusCode::UNAUTHORIZED,
-        "unauthorized",
-    );
-
-    // 5. 503 Service Unavailable (KMS falhando com segredo interno) -> RFC 9457 sem vazamento
-    let failing_service = Arc::new(
-        CustodyService::new(
-            Arc::new(InMemoryCustodyStore::new()),
-            snapshot_trust,
-            Arc::new(CountingKmsSigner {
-                sk: SigningKey::from_bytes(&[0x31; 32]),
-                calls: Arc::new(AtomicUsize::new(0)),
-                fail_with_secret: Some(
-                    "KMS HSM panic: hsm_pin=998877 pg_password=secret_pg_pass".into(),
-                ),
-            }),
-            Arc::new(StubTsaClient {
-                calls: Arc::new(AtomicUsize::new(0)),
-            }),
-            Vec::new(),
-            Arc::new(NoopRevocationFetcher),
-            None,
-            None,
-        )
-        .with_verify_tsa_on_commit(false),
-    );
-    let failing_app = build_router(Arc::new(CustodyAppState {
-        service: failing_service,
-        bearer_token: "custody-secret-token".into(),
-    }));
-    let resp_503 = failing_app
-        .oneshot(
-            Request::post("/v1/custody/commit")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header(header::AUTHORIZATION, "Bearer custody-secret-token")
-                .header("x-tenant-id", "tenant-idem")
-                .body(Body::from(serde_json::to_string(&req_payload_1).unwrap()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp_503.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let ct_503 = resp_503
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned);
-    let bytes_503 = resp_503.into_body().collect().await.unwrap().to_bytes();
-    let raw_503 = String::from_utf8_lossy(&bytes_503);
-    let body_503: Value = serde_json::from_slice(&bytes_503).unwrap();
-    assert_rfc9457_problem(
-        ct_503.as_deref(),
-        &body_503,
-        StatusCode::SERVICE_UNAVAILABLE,
-        "kms_unavailable",
-    );
-    assert!(
-        !raw_503.contains("hsm_pin")
-            && !raw_503.contains("998877")
-            && !raw_503.contains("secret_pg_pass"),
-        "CustodyError::Kms não pode vazar detalhes internos de KMS/HSM: {raw_503}"
-    );
+    assert_eq!(tsa_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(rekor_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(bitcoin_calls.load(Ordering::SeqCst), 1);
 }

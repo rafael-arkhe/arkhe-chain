@@ -47,9 +47,12 @@ pub use controller::{
     compute_mcu_session_receipt_mac, compute_mcu_session_request_mac, derive_mcu_session_keys,
     x25519_public_key_from_secret, x25519_shared_secret, CycleOutcome, FastSessionSnapshot,
     McuCommandError, McuEstablishedSession, McuSessionKeys, McuSessionMacState,
-    SafetyMcuController, DEFAULT_AUDIT_RING_CAPACITY, MCU_SESSION_CLIENT_HANDSHAKE_DOMAIN,
-    MCU_SESSION_ESTABLISH_RECEIPT_DOMAIN, MCU_SESSION_MAX_TTL_MS, MCU_SESSION_RCPT_KEY_DOMAIN,
-    MCU_SESSION_REQ_KEY_DOMAIN, REJECTED_WATCHDOG_DE_ENERGIZED,
+    McuSessionProtocolVersion, SafetyMcuController, DEFAULT_AUDIT_RING_CAPACITY,
+    MCU_SESSION_CLIENT_HANDSHAKE_DOMAIN, MCU_SESSION_CLIENT_HANDSHAKE_DOMAIN_V3,
+    MCU_SESSION_ESTABLISH_RECEIPT_DOMAIN, MCU_SESSION_ESTABLISH_RECEIPT_DOMAIN_V3,
+    MCU_SESSION_MAX_TTL_MS, MCU_SESSION_PROTOCOL_VERSION, MCU_SESSION_RCPT_KEY_DOMAIN,
+    MCU_SESSION_RCPT_KEY_DOMAIN_V3, MCU_SESSION_REQ_KEY_DOMAIN, MCU_SESSION_REQ_KEY_DOMAIN_V3,
+    REJECTED_WATCHDOG_DE_ENERGIZED,
 };
 pub use hal::{EStopContactorRelay, HardwareTimer, NonVolatileFlash};
 pub use protocol::{

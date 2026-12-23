@@ -154,11 +154,12 @@ async fn ensure_vector(pool: &sqlx::PgPool) {
     static READY: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
     READY
         .get_or_init(|| async {
-            let (installed,): (bool,) =
-                sqlx::query_as("SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname = 'vector')")
-                    .fetch_one(pool)
-                    .await
-                    .unwrap();
+            let (installed,): (bool,) = sqlx::query_as(
+                "SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname = 'vector')",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
             if !installed {
                 sqlx::query("CREATE EXTENSION IF NOT EXISTS vector")
                     .execute(pool)
@@ -506,17 +507,25 @@ async fn pgvector_local_search_setting_does_not_leak() {
     for commit in [true, false] {
         use sqlx::Acquire;
         let mut tx = conn.begin().await.unwrap();
-        let value = if baseline == "100" { "101" } else { "100" };
-        sqlx::query("SELECT set_config('hnsw.ef_search', $1, true)")
-            .bind(value)
-            .execute(&mut *tx)
-            .await
-            .unwrap();
-        let (actual,): (String,) = sqlx::query_as("SHOW hnsw.ef_search")
-            .fetch_one(&mut *tx)
-            .await
-            .unwrap();
-        assert_eq!(actual, value);
+        let target_ef: u32 = if baseline == "100" { 101 } else { 100 };
+        let configured =
+            PgVectorStore::new(store.pool().clone(), Arc::new(FixedEmbedder { dim: 1536 }))
+                .with_search_config(
+                    arkhe_ask::providers::pgvector::PgVectorSearchConfig::new(target_ef)
+                        .unwrap()
+                        .with_iterative_scan(
+                            arkhe_ask::providers::pgvector::IterativeScanMode::StrictOrder,
+                        ),
+                );
+        configured.apply_search_settings(&mut tx).await.unwrap();
+        let (actual_ef, actual_scan): (String, String) = sqlx::query_as(
+            "SELECT current_setting('hnsw.ef_search'), current_setting('hnsw.iterative_scan')",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(actual_ef, target_ef.to_string());
+        assert_eq!(actual_scan, "strict_order");
         if commit {
             tx.commit().await.unwrap();
         } else {
@@ -531,13 +540,57 @@ async fn pgvector_local_search_setting_does_not_leak() {
                 .unwrap();
         assert_eq!(restored, (pid, baseline.clone()));
     }
+    // Valida também begin_tenant_search (app.tenant_id + hnsw.iterative_scan + hnsw.ef_search
+    // aplicados atomicamente em chamada única e sem vazamento após commit/rollback).
+    drop(conn);
+    let target_ef: u32 = if baseline == "100" { 101 } else { 100 };
+    let configured =
+        PgVectorStore::new(store.pool().clone(), Arc::new(FixedEmbedder { dim: 1536 }))
+            .with_search_config(
+                arkhe_ask::providers::pgvector::PgVectorSearchConfig::new(target_ef)
+                    .unwrap()
+                    .with_iterative_scan(
+                        arkhe_ask::providers::pgvector::IterativeScanMode::StrictOrder,
+                    ),
+            );
+    for commit in [true, false] {
+        let mut tx = configured.begin_tenant_search("demo-tenant").await.unwrap();
+        let (tenant, ef, scan): (String, String, String) = sqlx::query_as(
+            "SELECT current_setting('app.tenant_id'), \
+                    current_setting('hnsw.ef_search'), \
+                    current_setting('hnsw.iterative_scan')",
+        )
+        .fetch_one(tx.conn())
+        .await
+        .unwrap();
+        assert_eq!(tenant, "demo-tenant");
+        assert_eq!(ef, target_ef.to_string());
+        assert_eq!(scan, "strict_order");
+        if commit {
+            tx.commit().await.unwrap();
+        } else {
+            tx.rollback().await.unwrap();
+        }
+        let mut reacquired = pool.acquire().await.unwrap();
+        let (after_pid, after_ef, after_tenant): (i32, String, Option<String>) = sqlx::query_as(
+            "SELECT pg_backend_pid(), \
+                    current_setting('hnsw.ef_search'), \
+                    NULLIF(current_setting('app.tenant_id', true), '')",
+        )
+        .fetch_one(&mut *reacquired)
+        .await
+        .unwrap();
+        assert_eq!(
+            (after_pid, after_ef, after_tenant),
+            (pid, baseline.clone(), None)
+        );
+    }
     // Inspect the second session as well.
     let (other,): (String,) = sqlx::query_as("SHOW hnsw.ef_search")
         .fetch_one(&mut *held)
         .await
         .unwrap();
     assert_eq!(other, baseline);
-    drop(conn);
     drop(held);
     cleanup_shared(&store, admin, schema).await;
 }

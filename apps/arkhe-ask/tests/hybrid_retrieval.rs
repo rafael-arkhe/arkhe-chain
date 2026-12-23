@@ -287,7 +287,8 @@ async fn pipeline_enforces_signed_snapshot_checkpoint_before_trusting_mmr_root()
 fn test_pgvector_hnsw_ef_search_bound_and_applied() {
     use arkhe_ask::pipeline::Embedder;
     use arkhe_ask::providers::pgvector::{
-        PgVectorSearchConfig, PgVectorStore, CHUNKS_PARTITION_ROW_THRESHOLD,
+        PgVectorSearchConfig, PgVectorStore, APPLY_SEARCH_SETTINGS_SQL,
+        APPLY_TENANT_AND_SEARCH_SETTINGS_SQL, CHUNKS_PARTITION_ROW_THRESHOLD,
         DEFAULT_HNSW_EF_SEARCH, ENV_PGVECTOR_EF_SEARCH, MAX_HNSW_EF_SEARCH, MIN_HNSW_EF_SEARCH,
     };
     use std::sync::{Arc, Mutex};
@@ -389,6 +390,35 @@ fn test_pgvector_hnsw_ef_search_bound_and_applied() {
         .contains("DROP INDEX CONCURRENTLY IF EXISTS ask_verified_outbox_claimable_idx"));
     assert!(drop_columns.contains("DROP COLUMN IF EXISTS lease_expires_at"));
     assert!(drop_columns.contains("DROP COLUMN IF EXISTS lease_owner"));
+
+    // Verificação do contrato de consolidação em chamada única `SELECT set_config(..., true)`
+    // (sem múltiplos statements separados por `;` e sem interpolação `SET LOCAL`).
+    assert!(
+        !APPLY_SEARCH_SETTINGS_SQL.contains(';'),
+        "APPLY_SEARCH_SETTINGS_SQL deve ser um único statement SQL: {APPLY_SEARCH_SETTINGS_SQL}"
+    );
+    assert!(
+        !APPLY_SEARCH_SETTINGS_SQL.contains("SET LOCAL"),
+        "APPLY_SEARCH_SETTINGS_SQL não deve usar SET LOCAL interpolado: {APPLY_SEARCH_SETTINGS_SQL}"
+    );
+    assert!(
+        APPLY_SEARCH_SETTINGS_SQL.contains("set_config('hnsw.iterative_scan', $1, true)")
+            && APPLY_SEARCH_SETTINGS_SQL.contains("set_config('hnsw.ef_search', $2, true)"),
+        "APPLY_SEARCH_SETTINGS_SQL deve aplicar ambos parâmetros HNSW localmente: {APPLY_SEARCH_SETTINGS_SQL}"
+    );
+
+    assert!(
+        !APPLY_TENANT_AND_SEARCH_SETTINGS_SQL.contains(';'),
+        "APPLY_TENANT_AND_SEARCH_SETTINGS_SQL deve ser um único statement SQL"
+    );
+    assert!(
+        APPLY_TENANT_AND_SEARCH_SETTINGS_SQL.contains("set_config('app.tenant_id', $1, true)")
+            && APPLY_TENANT_AND_SEARCH_SETTINGS_SQL
+                .contains("set_config('hnsw.iterative_scan', $2, true)")
+            && APPLY_TENANT_AND_SEARCH_SETTINGS_SQL
+                .contains("set_config('hnsw.ef_search', $3, true)"),
+        "APPLY_TENANT_AND_SEARCH_SETTINGS_SQL deve consolidar tenant e HNSW em um único round-trip: {APPLY_TENANT_AND_SEARCH_SETTINGS_SQL}"
+    );
 }
 
 #[tokio::test]
@@ -697,169 +727,163 @@ async fn multi_hit_retrieval_produces_distinct_verified_mmr_proofs_against_singl
     assert!(empty.evidence.is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn http_cross_encoder_reuses_pooled_connection_without_blocking_tokio() {
     use arkhe_ask::providers::invariant::ReqwestCrossEncoderTransport;
     use arkhe_rag::retrieval::{
         CrossEncoderHttpReranker, CrossEncoderRequest, CrossEncoderResponse, CrossEncoderScoredDoc,
     };
+    use axum::{http::HeaderMap, routing::post, Json, Router};
     use std::sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     };
     use std::time::Duration;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let accepted_connections = Arc::new(AtomicUsize::new(0));
-    let requests_served = Arc::new(AtomicUsize::new(0));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    struct CountingTcpListener {
+        inner: tokio::net::TcpListener,
+        accepts: Arc<AtomicUsize>,
+    }
 
-    let server_accepted = Arc::clone(&accepted_connections);
-    let server_requests = Arc::clone(&requests_served);
-    let server_handle = tokio::spawn(async move {
-        loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                break;
-            };
-            server_accepted.fetch_add(1, Ordering::SeqCst);
-            let req_counter = Arc::clone(&server_requests);
-            tokio::spawn(async move {
-                let mut buf = Vec::with_capacity(4096);
-                let mut tmp = [0u8; 2048];
-                loop {
-                    let header_end = loop {
-                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                            break Some(pos + 4);
-                        }
-                        match stream.read(&mut tmp).await {
-                            Ok(0) | Err(_) => break None,
-                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
-                        }
-                    };
-                    let Some(header_end) = header_end else {
-                        break;
-                    };
-                    let header_str = std::str::from_utf8(&buf[..header_end]).unwrap();
-                    assert!(
-                        header_str
-                            .lines()
-                            .any(|l| l.eq_ignore_ascii_case("authorization: bearer test-ce-token")),
-                        "cabeçalho Bearer esperado na requisição do cross-encoder: {header_str}"
-                    );
-                    let content_len: usize = header_str
-                        .lines()
-                        .find_map(|line| {
-                            let (name, val) = line.split_once(':')?;
-                            name.eq_ignore_ascii_case("content-length")
-                                .then(|| val.trim().parse::<usize>().ok())
-                                .flatten()
-                        })
-                        .unwrap_or(0);
-                    while buf.len() < header_end + content_len {
-                        match stream.read(&mut tmp).await {
-                            Ok(0) | Err(_) => return,
-                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
-                        }
+    impl axum::serve::Listener for CountingTcpListener {
+        type Io = tokio::net::TcpStream;
+        type Addr = std::net::SocketAddr;
+
+        async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+            loop {
+                match self.inner.accept().await {
+                    Ok(conn) => {
+                        self.accepts.fetch_add(1, Ordering::SeqCst);
+                        return conn;
                     }
-                    let body = &buf[header_end..header_end + content_len];
-                    let ce_req: CrossEncoderRequest = serde_json::from_slice(body).unwrap();
-                    buf.drain(..header_end + content_len);
+                    Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+                }
+            }
+        }
 
-                    // Atraso assíncrono curto para comprovar que o runtime current_thread
-                    // continua progredindo outras tarefas enquanto o reranker aguarda HTTP.
-                    tokio::time::sleep(Duration::from_millis(30)).await;
+        fn local_addr(&self) -> std::io::Result<Self::Addr> {
+            self.inner.local_addr()
+        }
+    }
+
+    let tcp_accepts = Arc::new(AtomicUsize::new(0));
+    let http_requests = Arc::new(AtomicUsize::new(0));
+    let req_counter = Arc::clone(&http_requests);
+
+    let app = Router::new().route(
+        "/score",
+        post(
+            move |headers: HeaderMap, Json(req): Json<CrossEncoderRequest>| {
+                let req_counter = Arc::clone(&req_counter);
+                async move {
+                    assert_eq!(
+                        headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok()),
+                        Some("Bearer test-ce-token"),
+                        "cabeçalho Bearer esperado na requisição do cross-encoder"
+                    );
                     req_counter.fetch_add(1, Ordering::SeqCst);
-
-                    let results = ce_req
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let results = req
                         .documents
                         .into_iter()
                         .map(|doc| {
-                            let score = if doc.id == "pay" { 0.95 } else { 0.05 };
+                            let score = if doc.id == "logs" { 0.99 } else { 0.10 };
                             CrossEncoderScoredDoc { id: doc.id, score }
                         })
                         .collect();
-                    let resp_body = serde_json::to_vec(&CrossEncoderResponse { results }).unwrap();
-                    let head = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
-                        resp_body.len()
-                    );
-                    if stream.write_all(head.as_bytes()).await.is_err()
-                        || stream.write_all(&resp_body).await.is_err()
-                        || stream.flush().await.is_err()
-                    {
-                        break;
-                    }
+                    Json(CrossEncoderResponse { results })
                 }
-            });
-        }
+            },
+        ),
+    );
+
+    let raw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = raw_listener.local_addr().unwrap();
+    let listener = CountingTcpListener {
+        inner: raw_listener,
+        accepts: Arc::clone(&tcp_accepts),
+    };
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
     });
 
     let endpoint = format!("http://{addr}/score");
     let transport = Arc::new(
         ReqwestCrossEncoderTransport::new_with_policy(
             endpoint.clone(),
-            Duration::from_secs(2),
+            Duration::from_secs(5),
             Some("test-ce-token".into()),
             true,
         )
         .unwrap(),
     );
     let reranker = Arc::new(
-        CrossEncoderHttpReranker::new(endpoint, Duration::from_secs(2))
+        CrossEncoderHttpReranker::new(endpoint, Duration::from_secs(5))
             .unwrap()
             .with_transport(transport),
     );
-
     let snapshot = corpus();
-    // Dense coloca "logs" antes de "pay"; o cross-encoder HTTP deve reordenar "pay" primeiro.
     let retriever =
-        store(Ok(vec![snapshot[1].clone(), snapshot[0].clone()])).with_reranker(reranker);
+        Arc::new(store(Ok(vec![snapshot[0].clone(), snapshot[1].clone()])).with_reranker(reranker));
     let root = retriever.snapshot_root("a").unwrap();
 
-    // Verifica que tarefas assíncronas no runtime current_thread continuam executando
-    // durante a chamada HTTP do reranker (sem bloquear a thread de worker do Tokio).
-    let stop_ticker = Arc::new(AtomicBool::new(false));
-    let async_ticks = Arc::new(AtomicUsize::new(0));
-    let ticker_stop = Arc::clone(&stop_ticker);
-    let ticker_count = Arc::clone(&async_ticks);
-    let ticker = tokio::spawn(async move {
-        while !ticker_stop.load(Ordering::SeqCst) {
-            ticker_count.fetch_add(1, Ordering::SeqCst);
+    // Fase 1: 5 chamadas sequenciais devem reutilizar a mesma conexão TCP keep-alive do pool.
+    for _ in 0..5 {
+        let batch = retriever
+            .retrieve_evidenced("a", "pagamentos logs", 2)
+            .await
+            .unwrap();
+        assert_eq!(batch.chunks[0].id, "logs");
+        assert!(batch.evidence[0].verify("a", &root));
+    }
+    assert_eq!(http_requests.load(Ordering::SeqCst), 5);
+    assert_eq!(
+        tcp_accepts.load(Ordering::SeqCst),
+        1,
+        "cliente HTTP pooled deve reutilizar 1 única conexão TCP keep-alive em chamadas sequenciais"
+    );
+
+    // Fase 2: chamadas concorrentes em runtime current_thread não podem causar starvation em tasks irmãs.
+    let done = Arc::new(AtomicBool::new(false));
+    let sibling_ticks = Arc::new(AtomicUsize::new(0));
+    let done_flag = Arc::clone(&done);
+    let ticks_counter = Arc::clone(&sibling_ticks);
+    let sibling = tokio::spawn(async move {
+        while !done_flag.load(Ordering::SeqCst) {
+            ticks_counter.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     });
 
-    for _ in 0..3 {
-        let batch = tokio::time::timeout(
-            Duration::from_secs(2),
-            retriever.retrieve_evidenced("a", "Pagamentos exigem aprovação humana?", 1),
-        )
-        .await
-        .expect("reranking HTTP não deve bloquear o runtime Tokio current_thread")
-        .unwrap();
-        assert_eq!(batch.chunks.len(), 1);
-        assert_eq!(batch.chunks[0].id, "pay");
-        assert_eq!(batch.evidence.len(), 1);
+    let (r1, r2, r3, r4) = tokio::try_join!(
+        retriever.retrieve_evidenced("a", "pagamentos logs", 2),
+        retriever.retrieve_evidenced("a", "pagamentos logs", 2),
+        retriever.retrieve_evidenced("a", "pagamentos logs", 2),
+        retriever.retrieve_evidenced("a", "pagamentos logs", 2),
+    )
+    .unwrap();
+    done.store(true, Ordering::SeqCst);
+    sibling.await.unwrap();
+
+    for batch in [r1, r2, r3, r4] {
+        assert_eq!(batch.chunks[0].id, "logs");
         assert!(batch.evidence[0].verify("a", &root));
     }
-
-    stop_ticker.store(true, Ordering::SeqCst);
-    ticker.await.unwrap();
-    server_handle.abort();
-
     assert!(
-        async_ticks.load(Ordering::SeqCst) >= 2,
-        "runtime Tokio current_thread ficou bloqueado durante o reranking HTTP"
+        sibling_ticks.load(Ordering::SeqCst) >= 3,
+        "task Tokio irmã sofreu starvation durante reranking HTTP (ticks={})",
+        sibling_ticks.load(Ordering::SeqCst)
     );
-    assert_eq!(
-        requests_served.load(Ordering::SeqCst),
-        3,
-        "esperadas exatamente 3 chamadas ao cross-encoder HTTP"
+
+    let total_reqs = http_requests.load(Ordering::SeqCst);
+    let total_accepts = tcp_accepts.load(Ordering::SeqCst);
+    assert_eq!(total_reqs, 9);
+    assert!(
+        total_accepts < total_reqs,
+        "pool HTTP deveria reutilizar conexões TCP (accepts={total_accepts}, requests={total_reqs})"
     );
-    assert_eq!(
-        accepted_connections.load(Ordering::SeqCst),
-        1,
-        "transporte HTTP pooled deve reutilizar a mesma conexão TCP keep-alive entre chamadas"
-    );
+
+    server.abort();
 }

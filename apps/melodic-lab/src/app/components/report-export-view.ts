@@ -86,9 +86,9 @@ import { PreflightVerificationCard, buildAudioPath, sanitizeForFilename } from '
               <table data-testid="provenance-hash-table" class="w-full text-left border-collapse font-mono text-xs">
                 <thead>
                   <tr class="border-b border-slate-800 bg-slate-900/70 text-[10px] text-slate-400">
-                    <th class="py-2 px-3">Alvo</th>
-                    <th class="py-2 px-3">Áudio SHA-256</th>
-                    <th class="py-2 px-3">MIDI SHA-256</th>
+                    <th scope="col" class="py-2 px-3">Alvo</th>
+                    <th scope="col" class="py-2 px-3">Áudio SHA-256</th>
+                    <th scope="col" class="py-2 px-3">MIDI SHA-256</th>
                   </tr>
                 </thead>
                 <tbody class="divide-y divide-slate-800/80">

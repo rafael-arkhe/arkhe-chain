@@ -311,14 +311,31 @@ test('all dark and light interactive control border tokens meet or exceed WCAG 2
     ['--border-btn', '--bg-card'],
     ['--border-btn', '--surface-btn'],
     ['--border-btn-danger', '--bg-card'],
+    ['--border-btn-danger', '--surface-btn-danger'],
     ['--border-btn-success', '--bg-card'],
+    ['--border-btn-success', '--surface-btn-success'],
     ['--border-btn-evidence', '--bg-card'],
+    ['--border-btn-evidence', '--surface-btn-evidence'],
     ['--border-header-ctrl', '--bg-header-start'],
     ['--border-hi', '--bg-card'],
     ['--border-hi', '--bg-deep'],
   ];
 
   for (const [themeName, tokens] of [['dark', dark], ['light', light]]) {
+    const buttonBorderTokens = Object.keys(tokens).filter((name) => /^--border-btn(?:-[a-z0-9-]+)?$/.test(name));
+    assert.ok(buttonBorderTokens.length >= 4, `Expected at least 4 --border-btn* tokens in ${themeName} theme`);
+    for (const borderToken of buttonBorderTokens) {
+      const surfaceToken = borderToken.replace(/^--border-btn/, '--surface-btn');
+      for (const bgToken of [surfaceToken, '--bg-card']) {
+        assert.ok(tokens[bgToken], `Missing ${themeName} surface token ${bgToken} for ${borderToken}`);
+        const ratio = contrastRatio(tokens[borderToken], tokens[bgToken]);
+        assert.ok(
+          ratio >= 3.0,
+          `${themeName} non-text contrast failure for ${borderToken} (${tokens[borderToken]}) on ${bgToken} (${tokens[bgToken]}): ${ratio.toFixed(2)}:1 < 3.0:1 (WCAG 2.2 SC 1.4.11)`
+        );
+      }
+    }
+
     for (const [borderToken, surfaceToken] of borderPairs) {
       assert.ok(tokens[borderToken], `Missing ${themeName} border token ${borderToken}`);
       assert.ok(tokens[surfaceToken], `Missing ${themeName} surface token ${surfaceToken}`);

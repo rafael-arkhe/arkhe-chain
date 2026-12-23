@@ -2,6 +2,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use arkhe_core::Digest32;
+use arkhe_crypto::{MlDsa65PublicKey, MLDSA65_PUBLIC_KEY_LEN};
 use arkhe_inference_router::{
     verify_prepared_async, AttestationProof, RoutedInferenceEnvelope, SemanticInferenceRouter,
 };
@@ -26,6 +27,39 @@ pub const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 
 /// Capacidade padrão do canal limitado `mpsc` do ator de commit.
 const DEFAULT_COMMIT_CHANNEL_CAPACITY: usize = 256;
+
+/// Faz o parsing fail-closed de uma lista separada por vírgulas de chaves públicas
+/// ML-DSA-65 (FIPS 204, 1952 bytes / 3904 caracteres hex por chave).
+///
+/// Retorna `Ok(Vec::new())` quando `raw` está vazia ou contém apenas espaços em branco.
+/// Qualquer entrada vazia entre vírgulas, hexadecimal inválido ou comprimento diferente
+/// de [`MLDSA65_PUBLIC_KEY_LEN`] retorna erro fatal.
+pub fn parse_trusted_afir_keys_hex(raw: &str) -> Result<Vec<MlDsa65PublicKey>, String> {
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut keys = Vec::new();
+    for (idx, part) in raw.split(',').enumerate() {
+        let entry = part.trim();
+        if entry.is_empty() {
+            return Err(format!(
+                "OMNINODE_TRUSTED_AFIR_KEYS_HEX contém entrada vazia na posição {idx}"
+            ));
+        }
+        let bytes = hex::decode(entry).map_err(|err| {
+            format!("OMNINODE_TRUSTED_AFIR_KEYS_HEX contém hex inválido na posição {idx}: {err}")
+        })?;
+        if bytes.len() != MLDSA65_PUBLIC_KEY_LEN {
+            return Err(format!(
+                "OMNINODE_TRUSTED_AFIR_KEYS_HEX chave na posição {idx} tem {} bytes; esperado exatamente {MLDSA65_PUBLIC_KEY_LEN} bytes (ML-DSA-65)",
+                bytes.len()
+            ));
+        }
+        keys.push(MlDsa65PublicKey { key_bytes: bytes });
+    }
+    Ok(keys)
+}
 
 fn default_max_concurrent_verifications() -> usize {
     std::thread::available_parallelism()
@@ -1195,5 +1229,45 @@ mod tests {
 
         let _ = shutdown_tx.send(());
         server_task.await.expect("server join").expect("clean exit");
+    }
+
+    #[test]
+    fn parse_trusted_afir_keys_hex_handles_empty_and_multiple_valid_keys() {
+        assert!(parse_trusted_afir_keys_hex("").unwrap().is_empty());
+        assert!(parse_trusted_afir_keys_hex("   \t\n  ").unwrap().is_empty());
+
+        let kp1 = MlDsa65KeyPair::generate();
+        let kp2 = MlDsa65KeyPair::generate();
+        let hex1 = hex::encode(&kp1.public.key_bytes);
+        let hex2 = hex::encode(&kp2.public.key_bytes);
+
+        let single = parse_trusted_afir_keys_hex(&hex1).expect("chave única válida");
+        assert_eq!(single, vec![kp1.public.clone()]);
+
+        let multi = parse_trusted_afir_keys_hex(&format!("  {hex1} , {hex2}  "))
+            .expect("múltiplas chaves válidas separadas por vírgula");
+        assert_eq!(multi, vec![kp1.public, kp2.public]);
+    }
+
+    #[test]
+    fn parse_trusted_afir_keys_hex_rejects_malformed_entries_fail_closed() {
+        let valid_hex = hex::encode(&MlDsa65KeyPair::generate().public.key_bytes);
+
+        // Segmentos vazios
+        assert!(parse_trusted_afir_keys_hex(",").is_err());
+        assert!(parse_trusted_afir_keys_hex(&format!("{valid_hex},")).is_err());
+        assert!(parse_trusted_afir_keys_hex(&format!(",{valid_hex}")).is_err());
+        assert!(parse_trusted_afir_keys_hex(&format!("{valid_hex},,{valid_hex}")).is_err());
+
+        // Hex inválido
+        assert!(parse_trusted_afir_keys_hex("zzzz").is_err());
+        assert!(parse_trusted_afir_keys_hex(&format!("{valid_hex},not-hex")).is_err());
+
+        // Comprimento incorreto (diferente de 1952 bytes)
+        assert!(parse_trusted_afir_keys_hex("deadbeef").is_err());
+        let short_hex = hex::encode(vec![0xaa; MLDSA65_PUBLIC_KEY_LEN - 1]);
+        assert!(parse_trusted_afir_keys_hex(&short_hex).is_err());
+        let long_hex = hex::encode(vec![0xbb; MLDSA65_PUBLIC_KEY_LEN + 1]);
+        assert!(parse_trusted_afir_keys_hex(&long_hex).is_err());
     }
 }

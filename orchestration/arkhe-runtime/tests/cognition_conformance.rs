@@ -192,15 +192,7 @@ fn real_modules_and_containment_rejections() {
     let (obs, perception) = arkhe_perception::observe(b"observation", Some(intent.digest()));
     // RAG determinístico com índice BM25 e isolamento por tenant.
     let doc_text = "runbook publish containment verification";
-    let index = Bm25Index::new(
-        vec![Document {
-            id: "doc-publish-1".into(),
-            text: doc_text.into(),
-        }],
-        1.5,
-        0.75,
-    )
-    .unwrap();
+    let index = Bm25Index::new(vec![Document::new("doc-publish-1", doc_text)], 1.5, 0.75).unwrap();
     let hits = index.search("publish containment", 1);
     let citation = arkhe_rag::Citation {
         source_ref: Digest32::blake3(b"AKG:RAG:SOURCE:v1\0", b"doc-publish-1"),

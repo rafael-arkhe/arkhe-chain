@@ -36,12 +36,38 @@ template:
       runAsGroup: 65534
       fsGroup: 65534
       seccompProfile: { type: RuntimeDefault }
+    {{- $spread := .Values.topologySpread | default dict }}
+    {{- $zoneSpread := $spread.zone | default dict }}
+    {{- $hostSpread := $spread.hostname | default dict }}
+    {{- $zoneEnabled := true }}
+    {{- if hasKey $zoneSpread "enabled" }}{{- $zoneEnabled = $zoneSpread.enabled }}{{- end }}
+    {{- $hostEnabled := true }}
+    {{- if hasKey $hostSpread "enabled" }}{{- $hostEnabled = $hostSpread.enabled }}{{- end }}
+    {{- $zoneWhen := default "ScheduleAnyway" $zoneSpread.whenUnsatisfiable }}
+    {{- $hostWhen := default "ScheduleAnyway" $hostSpread.whenUnsatisfiable }}
+    {{- if and (ne $zoneWhen "DoNotSchedule") (ne $zoneWhen "ScheduleAnyway") }}
+    {{- fail (printf "topologySpread.zone.whenUnsatisfiable must be DoNotSchedule or ScheduleAnyway (got %q)" $zoneWhen) }}
+    {{- end }}
+    {{- if and (ne $hostWhen "DoNotSchedule") (ne $hostWhen "ScheduleAnyway") }}
+    {{- fail (printf "topologySpread.hostname.whenUnsatisfiable must be DoNotSchedule or ScheduleAnyway (got %q)" $hostWhen) }}
+    {{- end }}
+    {{- if or $zoneEnabled $hostEnabled }}
     topologySpreadConstraints:
-      - maxSkew: 1
-        topologyKey: kubernetes.io/hostname
-        whenUnsatisfiable: ScheduleAnyway
+      {{- if $zoneEnabled }}
+      - maxSkew: {{ default 1 $zoneSpread.maxSkew }}
+        topologyKey: {{ default "topology.kubernetes.io/zone" $zoneSpread.topologyKey }}
+        whenUnsatisfiable: {{ $zoneWhen }}
         labelSelector:
           matchLabels: { app.kubernetes.io/name: {{ $name }} }
+      {{- end }}
+      {{- if $hostEnabled }}
+      - maxSkew: {{ default 1 $hostSpread.maxSkew }}
+        topologyKey: {{ default "kubernetes.io/hostname" $hostSpread.topologyKey }}
+        whenUnsatisfiable: {{ $hostWhen }}
+        labelSelector:
+          matchLabels: { app.kubernetes.io/name: {{ $name }} }
+      {{- end }}
+    {{- end }}
     containers:
       - name: service
         image: {{ printf "%s@%s" $repository $digest | quote }}

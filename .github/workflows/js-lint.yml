@@ -51,7 +51,7 @@ jobs:
       package_manager: pnpm
       node_version: "24"
       install_command: pnpm install --frozen-lockfile --filter @arkhe/melodic-lab...
-      lint_command: pnpm --filter @arkhe/melodic-lab lint
+      lint_command: pnpm --filter @arkhe/melodic-lab lint && pnpm --filter @arkhe/melodic-lab test:api
 
   preflight-ng-lint:
     name: Angular ESLint (apps/preflight)
@@ -61,7 +61,7 @@ jobs:
       package_manager: pnpm
       node_version: "24"
       install_command: pnpm install --frozen-lockfile --filter @arkhe/preflight-ui...
-      lint_command: pnpm --filter @arkhe/preflight-ui lint
+      lint_command: pnpm --filter @arkhe/preflight-ui lint && pnpm --filter @arkhe/preflight-ui test:api
 
   enterprise-typecheck:
     name: TypeScript Typecheck (apps/arkhe-enterprise)

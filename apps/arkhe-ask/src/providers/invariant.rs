@@ -25,8 +25,8 @@ fn cross_encoder_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
     RUNTIME
         .get_or_init(|| {
             tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(1)
-                .thread_name("arkhe-cross-encoder-http")
+                .worker_threads(2)
+                .thread_name("arkhe-reranker-http")
                 .enable_all()
                 .build()
                 .map_err(|e| format!("falha ao inicializar runtime HTTP do cross-encoder: {e}"))
@@ -35,13 +35,41 @@ fn cross_encoder_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
         .map_err(Clone::clone)
 }
 
-/// Transporte HTTP/HTTPS baseado em `reqwest::Client` com pool de conexões
-/// inicializado na construção e política fail-closed de egress (`SafeEgressResolver` +
-/// `Policy::none()`).
+async fn send_cross_encoder_request(
+    client: &reqwest::Client,
+    endpoint: &str,
+    allow_loopback: bool,
+    bearer_token: Option<&str>,
+    request: &CrossEncoderRequest,
+) -> Result<CrossEncoderResponse, String> {
+    let validated = crate::validate_outbound_url(endpoint, allow_loopback)
+        .map_err(|e| format!("ARKHE_RERANKER_URL rejeitada: {e}"))?;
+    let mut req = client.post(validated).json(request);
+    if let Some(token) = bearer_token {
+        req = req.bearer_auth(token);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("falha ao chamar cross-encoder HTTP: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "cross-encoder HTTP retornou status {}",
+            resp.status()
+        ));
+    }
+    resp.json::<CrossEncoderResponse>()
+        .await
+        .map_err(|e| format!("JSON inválido retornado pelo cross-encoder HTTP: {e}"))
+}
+
+/// Transporte HTTP/HTTPS com cliente `reqwest::Client` assíncrono/pooled compartilhado,
+/// endurecido contra SSRF (`SafeEgressResolver` + `Policy::none()`).
 pub struct ReqwestCrossEncoderTransport {
     endpoint: String,
     timeout: Duration,
     bearer_token: Option<String>,
+    allow_loopback: bool,
     client: reqwest::Client,
 }
 
@@ -60,7 +88,7 @@ impl ReqwestCrossEncoderTransport {
     }
 
     /// Constrói transporte HTTP do cross-encoder com política explícita de egress
-    /// (`SafeEgressResolver` + `Policy::none()`) e cliente HTTP pooled inicializado uma única vez.
+    /// (`SafeEgressResolver` + `Policy::none()`) e pool de conexões persistente.
     pub fn new_with_policy(
         endpoint: impl Into<String>,
         timeout: Duration,
@@ -80,56 +108,86 @@ impl ReqwestCrossEncoderTransport {
             endpoint: validated.to_string(),
             timeout,
             bearer_token,
+            allow_loopback,
             client,
         })
     }
 
-    /// Define se o resolvedor/validador anti-SSRF permite loopback (apenas dev/teste),
-    /// reconstruindo o cliente HTTP pooled com a nova política de egress.
-    pub fn with_allow_loopback(self, allow_loopback: bool) -> Result<Self, String> {
-        Self::new_with_policy(
-            self.endpoint,
-            self.timeout,
-            self.bearer_token,
+    /// Constrói transporte HTTP reutilizando um `reqwest::Client` já configurado com pool persistente.
+    pub fn with_client(
+        endpoint: impl Into<String>,
+        timeout: Duration,
+        bearer_token: Option<String>,
+        allow_loopback: bool,
+        client: reqwest::Client,
+    ) -> Result<Self, String> {
+        let endpoint = endpoint.into().trim().to_string();
+        crate::validate_outbound_url(&endpoint, allow_loopback)
+            .map_err(|e| format!("ARKHE_RERANKER_URL rejeitada: {e}"))?;
+        Ok(Self {
+            endpoint,
+            timeout,
+            bearer_token,
             allow_loopback,
+            client,
+        })
+    }
+
+    /// Retorna referência ao cliente HTTP pooled compartilhado.
+    pub fn client(&self) -> &reqwest::Client {
+        &self.client
+    }
+
+    /// Define se o resolvedor/validador anti-SSRF permite loopback (apenas dev/teste),
+    /// reconstruindo o cliente HTTP pooled quando a política muda.
+    pub fn with_allow_loopback(mut self, allow_loopback: bool) -> Self {
+        if self.allow_loopback != allow_loopback {
+            self.allow_loopback = allow_loopback;
+            if let Ok(client) = crate::build_egress_client(self.timeout, allow_loopback, None) {
+                self.client = client;
+            }
+        }
+        self
+    }
+
+    /// Executa a chamada HTTP do cross-encoder de forma assíncrona sobre o cliente pooled compartilhado.
+    pub async fn score_async(
+        &self,
+        request: &CrossEncoderRequest,
+    ) -> Result<CrossEncoderResponse, String> {
+        send_cross_encoder_request(
+            &self.client,
+            &self.endpoint,
+            self.allow_loopback,
+            self.bearer_token.as_deref(),
+            request,
         )
+        .await
     }
 }
 
 impl CrossEncoderTransport for ReqwestCrossEncoderTransport {
     fn score(&self, request: &CrossEncoderRequest) -> Result<CrossEncoderResponse, String> {
-        let rt = cross_encoder_runtime()?;
         let client = self.client.clone();
         let endpoint = self.endpoint.clone();
+        let allow_loopback = self.allow_loopback;
         let bearer_token = self.bearer_token.clone();
         let payload = request.clone();
+        let rt = cross_encoder_runtime()?;
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         rt.spawn(async move {
-            let result = async {
-                let mut req = client.post(&endpoint).json(&payload);
-                if let Some(token) = bearer_token {
-                    req = req.bearer_auth(token);
-                }
-                let resp = req
-                    .send()
-                    .await
-                    .map_err(|e| format!("falha ao chamar cross-encoder HTTP: {e}"))?;
-                if !resp.status().is_success() {
-                    return Err(format!(
-                        "cross-encoder HTTP retornou status {}",
-                        resp.status()
-                    ));
-                }
-                resp.json::<CrossEncoderResponse>()
-                    .await
-                    .map_err(|e| format!("JSON inválido retornado pelo cross-encoder HTTP: {e}"))
-            }
+            let result = send_cross_encoder_request(
+                &client,
+                &endpoint,
+                allow_loopback,
+                bearer_token.as_deref(),
+                &payload,
+            )
             .await;
             let _ = tx.send(result);
         });
-        rx.recv().map_err(|_| {
-            "tarefa de chamada do cross-encoder HTTP foi encerrada inesperadamente".to_string()
-        })?
+        rx.recv()
+            .map_err(|_| "tarefa HTTP do cross-encoder foi cancelada".to_string())?
     }
 }
 
@@ -297,7 +355,7 @@ fn build_chunk_evidence(
 }
 
 struct TenantSnapshot {
-    retriever: Arc<HybridRetriever>,
+    retriever: HybridRetriever,
     leaf_count: usize,
     mmr: Mmr,
     content_digests: Vec<Digest32>,
@@ -308,7 +366,7 @@ struct TenantSnapshot {
 
 pub struct InvariantRetriever<S> {
     dense: S,
-    snapshots: BTreeMap<String, TenantSnapshot>,
+    snapshots: BTreeMap<String, Arc<TenantSnapshot>>,
     reranker: Arc<dyn Reranker>,
 }
 
@@ -331,10 +389,10 @@ impl<S: ChunkStore> InvariantRetriever<S> {
             if chunk.tenant_id.trim().is_empty() || chunk.text.len() > 1_048_576 {
                 return Err("invalid tenant or chunk exceeds 1 MiB".into());
             }
-            tenants.entry(chunk.tenant_id).or_default().push(Document {
-                id: chunk.id,
-                text: chunk.text,
-            });
+            tenants
+                .entry(chunk.tenant_id)
+                .or_default()
+                .push(Document::new(chunk.id, chunk.text));
         }
         let mut snapshots = BTreeMap::new();
         for (tenant, documents) in tenants {
@@ -357,15 +415,15 @@ impl<S: ChunkStore> InvariantRetriever<S> {
             let root = mmr.root();
             snapshots.insert(
                 tenant,
-                TenantSnapshot {
-                    retriever: Arc::new(HybridRetriever::new(index, rrf_constant, candidates)?),
+                Arc::new(TenantSnapshot {
+                    retriever: HybridRetriever::new(index, rrf_constant, candidates)?,
                     leaf_count,
                     mmr,
                     content_digests,
                     positions,
                     root,
                     checkpoint: None,
-                },
+                }),
             );
         }
         Ok(Self {
@@ -392,6 +450,8 @@ impl<S: ChunkStore> InvariantRetriever<S> {
             let cp = checkpoints
                 .get(tenant)
                 .ok_or_else(|| format!("missing signed snapshot checkpoint for tenant {tenant}"))?;
+            let snapshot = Arc::get_mut(snapshot)
+                .ok_or_else(|| "snapshot compartilhado não pode ser mutado".to_string())?;
             cp.verify(tenant, &snapshot.root, Some(snapshot.leaf_count), trust)?;
             snapshot.checkpoint = Some(cp.clone());
         }
@@ -410,6 +470,24 @@ impl<S: ChunkStore> InvariantRetriever<S> {
         self.snapshots
             .get(tenant)
             .and_then(|s| s.checkpoint.as_ref())
+    }
+
+    /// Isola o estágio de reranking via `tokio::task::spawn_blocking` para nunca
+    /// bloquear workers assíncronos do runtime Tokio durante chamadas HTTP ou CPU.
+    async fn rerank_isolated(
+        &self,
+        snapshot: &Arc<TenantSnapshot>,
+        query: &str,
+        fused: Vec<Hit>,
+    ) -> Result<Vec<Hit>, String> {
+        let reranker = Arc::clone(&self.reranker);
+        let snapshot = Arc::clone(snapshot);
+        let query_owned = query.to_string();
+        tokio::task::spawn_blocking(move || {
+            reranker.rerank(&query_owned, fused, &snapshot.retriever.lexical)
+        })
+        .await
+        .map_err(|e| format!("tarefa de reranking falhou: {e}"))?
     }
 
     async fn search(&self, tenant: &str, query: &str, k: usize) -> Result<RetrievalBatch, String> {
@@ -456,14 +534,7 @@ impl<S: ChunkStore> InvariantRetriever<S> {
         }
         let dense_ids = dense.map(|chunks| chunks.into_iter().map(|c| c.id).collect());
         let fused = snapshot.retriever.retrieve(query, dense_ids)?;
-        let reranker = Arc::clone(&self.reranker);
-        let retriever = Arc::clone(&snapshot.retriever);
-        let query_owned = query.to_string();
-        let mut ranked = tokio::task::spawn_blocking(move || {
-            reranker.rerank(&query_owned, fused, &retriever.lexical)
-        })
-        .await
-        .map_err(|e| format!("falha na tarefa de reranking: {e}"))??;
+        let mut ranked = self.rerank_isolated(snapshot, query, fused).await?;
         ranked.truncate(k);
         if ranked.is_empty() {
             return Ok(batch);

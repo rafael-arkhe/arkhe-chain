@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
+import * as Tabs from '@radix-ui/react-tabs';
 import { CopyButton } from './copy-button';
 import { Notice } from './ui';
 
@@ -154,8 +155,6 @@ export function buildSolanaSwapExportFilename(receiptId?: string | null): string
   return sanitized ? `solana-swap-recibo-${sanitized}.json` : 'solana-swap-resultado.json';
 }
 
-const TAB_ORDER: readonly SolanaSwapTab[] = ['evaluate', 'reconcile', 'gateway'];
-
 export function SolanaSwapVerifier() {
   const router = useRouter();
   const pathname = usePathname() || '/verificar/solana-swap';
@@ -183,7 +182,6 @@ export function SolanaSwapVerifier() {
 
   const abortControllerRef = useRef<AbortController | null>(null);
   const requestSeqRef = useRef(0);
-  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   useEffect(() => {
     setTab(queryState.tab);
@@ -230,22 +228,15 @@ export function SolanaSwapVerifier() {
     syncUrlQuery(nextTab, receiptId);
   }
 
+  function handleTabChange(nextValue: string) {
+    const nextTab = normalizeSolanaSwapTab(nextValue);
+    if (!nextTab) return;
+    selectTab(nextTab);
+  }
+
   function handleReceiptIdChange(nextValue: string) {
     setReceiptId(nextValue);
     syncUrlQuery(tab, nextValue);
-  }
-
-  function handleTabKeyDown(event: React.KeyboardEvent<HTMLButtonElement>, index: number) {
-    let nextIndex: number | null = null;
-    if (event.key === 'ArrowRight') nextIndex = (index + 1) % TAB_ORDER.length;
-    else if (event.key === 'ArrowLeft') nextIndex = (index - 1 + TAB_ORDER.length) % TAB_ORDER.length;
-    else if (event.key === 'Home') nextIndex = 0;
-    else if (event.key === 'End') nextIndex = TAB_ORDER.length - 1;
-    if (nextIndex !== null) {
-      event.preventDefault();
-      selectTab(TAB_ORDER[nextIndex]);
-      tabRefs.current[nextIndex]?.focus();
-    }
   }
 
   const formattedResult = useMemo(() => (result ? JSON.stringify(result, null, 2) : ''), [result]);
@@ -383,57 +374,33 @@ export function SolanaSwapVerifier() {
 
   return (
     <section className="panel pix-panel">
-      <div className="page-actions" role="tablist" aria-label="Modos do verificador Solana Swap">
-        <button
-          ref={(el) => {
-            tabRefs.current[0] = el;
-          }}
-          type="button"
-          role="tab"
-          tabIndex={tab === 'evaluate' ? 0 : -1}
-          aria-selected={tab === 'evaluate'}
-          className={tab === 'evaluate' ? 'button' : 'button secondary'}
-          onClick={() => selectTab('evaluate')}
-          onKeyDown={(event) => handleTabKeyDown(event, 0)}
-        >
-          1. Compilar &amp; Avaliar MessageV0 (WASM)
-        </button>
-        <button
-          ref={(el) => {
-            tabRefs.current[1] = el;
-          }}
-          type="button"
-          role="tab"
-          tabIndex={tab === 'reconcile' ? 0 : -1}
-          aria-selected={tab === 'reconcile'}
-          className={tab === 'reconcile' ? 'button' : 'button secondary'}
-          onClick={() => selectTab('reconcile')}
-          onKeyDown={(event) => handleTabKeyDown(event, 1)}
-        >
-          2. Reconciliação On-Chain (Evidência #3)
-        </button>
-        <button
-          ref={(el) => {
-            tabRefs.current[2] = el;
-          }}
-          type="button"
-          role="tab"
-          tabIndex={tab === 'gateway' ? 0 : -1}
-          aria-selected={tab === 'gateway'}
-          className={tab === 'gateway' ? 'button' : 'button secondary'}
-          onClick={() => selectTab('gateway')}
-          onKeyDown={(event) => handleTabKeyDown(event, 2)}
-        >
-          3. Gateway /v1/solana/swap/*
-        </button>
-      </div>
+      <Tabs.Root value={tab} onValueChange={handleTabChange}>
+        <Tabs.List className="page-actions" aria-label="Modos do verificador Solana Swap">
+          <Tabs.Trigger
+            value="evaluate"
+            className={tab === 'evaluate' ? 'button' : 'button secondary'}
+          >
+            1. Compilar &amp; Avaliar MessageV0 (WASM)
+          </Tabs.Trigger>
+          <Tabs.Trigger
+            value="reconcile"
+            className={tab === 'reconcile' ? 'button' : 'button secondary'}
+          >
+            2. Reconciliação On-Chain (Evidência #3)
+          </Tabs.Trigger>
+          <Tabs.Trigger
+            value="gateway"
+            className={tab === 'gateway' ? 'button' : 'button secondary'}
+          >
+            3. Gateway /v1/solana/swap/*
+          </Tabs.Trigger>
+        </Tabs.List>
 
-      <p>
-        Modo estritamente <strong>dry-run / verificação offline</strong>: zero assinaturas reais de carteira e zero transmissões em rede.
-      </p>
+        <p>
+          Modo estritamente <strong>dry-run / verificação offline</strong>: zero assinaturas reais de carteira e zero transmissões em rede.
+        </p>
 
-      {tab === 'evaluate' ? (
-        <>
+        <Tabs.Content value="evaluate">
           <label htmlFor="swap-compile-json">
             (Opcional) Pedido de compilação MessageV0 JSON (payer, recentBlockhash, swapInstructionsPayload, addressLookupTables)
           </label>
@@ -480,11 +447,9 @@ export function SolanaSwapVerifier() {
               Avaliar política no núcleo Rust/WASM
             </button>
           </div>
-        </>
-      ) : null}
+        </Tabs.Content>
 
-      {tab === 'reconcile' ? (
-        <>
+        <Tabs.Content value="reconcile">
           <label htmlFor="swap-reconcile-json">
             Payload de reconciliação JSON (policy, authorizedSha256, authorizedBlake3, evidence)
           </label>
@@ -501,11 +466,9 @@ export function SolanaSwapVerifier() {
               Reconciliar confirmação on-chain (WASM)
             </button>
           </div>
-        </>
-      ) : null}
+        </Tabs.Content>
 
-      {tab === 'gateway' ? (
-        <>
+        <Tabs.Content value="gateway">
           <div className="page-actions">
             <button type="button" className="button" disabled={busy} onClick={() => void callGateway('health')}>
               Saúde e Contadores
@@ -578,8 +541,8 @@ export function SolanaSwapVerifier() {
               Verificar Bundle no Gateway
             </button>
           </div>
-        </>
-      ) : null}
+        </Tabs.Content>
+      </Tabs.Root>
 
       {busy ? <p role="status">Processando…</p> : null}
       {error ? <Notice error>{error}</Notice> : null}

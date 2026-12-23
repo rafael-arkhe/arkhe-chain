@@ -109,12 +109,17 @@ test('G4/G10/G11/G14: middleware.ts emite nonce 32-hex distinto, CSP estrito sem
   }
 });
 
-test('G4/G11: next.config.mjs remove CSP estático com unsafe-inline, mantém nosniff e configura Reporting-Endpoints', () => {
+test('G4/G11: next.config.mjs remove CSP estático e CSP-Report-Only duplicado, mantém nosniff e configura Reporting-Endpoints', () => {
   const nextConfig = fs.readFileSync(path.join(APP_ROOT, 'next.config.mjs'), 'utf8');
   assert.doesNotMatch(
     nextConfig,
     /key:\s*['"]Content-Security-Policy['"]/,
     'next.config.mjs não deve definir cabeçalho estático Content-Security-Policy',
+  );
+  assert.doesNotMatch(
+    nextConfig,
+    /key:\s*['"]Content-Security-Policy-Report-Only['"]/,
+    'next.config.mjs não deve duplicar Content-Security-Policy-Report-Only (fonte única em middleware.ts)',
   );
   assert.doesNotMatch(
     nextConfig,
@@ -125,10 +130,6 @@ test('G4/G11: next.config.mjs remove CSP estático com unsafe-inline, mantém no
   assert.match(
     nextConfig,
     /key:\s*['"]Reporting-Endpoints['"][\s\S]*?value:\s*['"]csp-endpoint="\/api\/csp-report"['"]/,
-  );
-  assert.match(
-    nextConfig,
-    /key:\s*['"]Content-Security-Policy-Report-Only['"][\s\S]*?report-to csp-endpoint/,
   );
 });
 
