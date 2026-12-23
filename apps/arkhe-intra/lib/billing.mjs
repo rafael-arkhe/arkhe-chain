@@ -5,6 +5,148 @@ function check(ok, status, message) {
   if (!ok) throw Object.assign(new Error(message), { status });
 }
 
+export const MAX_UPSTREAM_RESPONSE_BYTES = 1_048_576;
+
+function isBlockedMetadataOrLinkLocalHost(rawHost) {
+  const host = String(rawHost || '').trim().replace(/\.+$/, '').toLowerCase();
+  if (!host) return true;
+  if (
+    host === 'metadata.google.internal' ||
+    host === 'metadata.goog' ||
+    host === 'instance-data'
+  ) {
+    return true;
+  }
+  const ip = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+  if (ip.startsWith('::ffff:')) {
+    const mapped = ip.slice('::ffff:'.length);
+    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(mapped)) {
+      return isBlockedMetadataOrLinkLocalHost(mapped);
+    }
+    const hexParts = mapped.split(':');
+    if (hexParts.length === 2) {
+      const hi = parseInt(hexParts[0], 16);
+      const lo = parseInt(hexParts[1], 16);
+      if (Number.isFinite(hi) && Number.isFinite(lo)) {
+        const ipv4 = `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
+        return isBlockedMetadataOrLinkLocalHost(ipv4);
+      }
+    }
+    return true;
+  }
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+  if (v4) {
+    const [a, b] = [Number(v4[1]), Number(v4[2])];
+    if (a === 169 && b === 254) return true;
+    return false;
+  }
+  if (ip.includes(':')) {
+    if (ip === 'fd00:ec2::254') return true;
+    const firstHextet = parseInt(ip.split(':')[0] || '0', 16);
+    if (Number.isFinite(firstHextet) && (firstHextet & 0xffc0) === 0xfe80) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Valida uma URL base de egresso upstream com proteção anti-SSRF, bloqueando
+ * credenciais embutidas, query/fragment, metadados/link-local e HTTP fora de loopback.
+ * @param {unknown} raw
+ * @param {string} [label]
+ * @returns {string}
+ */
+export function validateUpstreamBaseUrl(raw, label = 'ARKHE_BILLING_GATEWAY_URL') {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  check(
+    Boolean(trimmed) && !/[\x00-\x1f\x7f]/.test(trimmed),
+    503,
+    `Configure ${label} com uma URL válida no servidor.`,
+  );
+  check(
+    !trimmed.includes('?') && !trimmed.includes('#'),
+    503,
+    `${label} não pode conter query string nem fragmento.`,
+  );
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    check(false, 503, `Configure ${label} com uma URL válida no servidor.`);
+  }
+  check(
+    !parsed.username && !parsed.password,
+    503,
+    `${label} não permite credenciais embutidas na URL.`,
+  );
+  check(
+    !parsed.search && !parsed.hash,
+    503,
+    `${label} não pode conter query string nem fragmento.`,
+  );
+  const host = parsed.hostname.replace(/\.+$/, '').toLowerCase();
+  check(Boolean(host), 503, `Configure ${label} com um host válido no servidor.`);
+  const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1';
+  check(
+    parsed.protocol === 'https:' || (parsed.protocol === 'http:' && isLoopback),
+    503,
+    `${label} deve usar HTTPS (HTTP permitido apenas para loopback local).`,
+  );
+  check(
+    !isBlockedMetadataOrLinkLocalHost(host),
+    503,
+    `${label} rejeitada por proteção SSRF (endereço de metadados ou link-local).`,
+  );
+  return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
+}
+
+/**
+ * Lê um corpo JSON de resposta HTTP impondo teto estrito de bytes e cancelando
+ * o stream imediatamente caso o limite seja excedido.
+ * @param {Response} response
+ * @param {number} [maxBytes]
+ * @returns {Promise<any>}
+ */
+export async function readBoundedJson(response, maxBytes = MAX_UPSTREAM_RESPONSE_BYTES) {
+  const contentLength = response?.headers?.get?.('content-length');
+  if (contentLength !== null && contentLength !== undefined) {
+    const declared = Number(contentLength);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      await response.body?.cancel?.();
+      throw Object.assign(
+        new Error('Resposta do serviço upstream excedeu o limite máximo permitido.'),
+        { status: 502, code: 'UPSTREAM_RESPONSE_TOO_LARGE' },
+      );
+    }
+  }
+  const reader = response?.body?.getReader?.();
+  if (!reader) return null;
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel();
+      throw Object.assign(
+        new Error('Resposta do serviço upstream excedeu o limite máximo permitido.'),
+        { status: 502, code: 'UPSTREAM_RESPONSE_TOO_LARGE' },
+      );
+    }
+    chunks.push(value);
+  }
+  if (total === 0) return null;
+  const text = Buffer.concat(chunks, total).toString('utf8').trim();
+  if (!text) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
 function optionalTenantId() {
   const id = process.env.ARKHE_BILLING_TENANT_ID?.trim();
   return id && /^[a-zA-Z0-9_-]{1,100}$/.test(id) ? id : null;
