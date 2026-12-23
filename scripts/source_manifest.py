@@ -9,7 +9,27 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
-PRUNE = {"target", "node_modules", "__pycache__", "dist", "pkg", ".git", ".angular", ".venv"}
+PRUNE = {
+    "target",
+    "node_modules",
+    "__pycache__",
+    "dist",
+    "pkg",
+    ".git",
+    ".angular",
+    ".venv",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".mypy_cache",
+    ".hypothesis",
+}
+PRUNE_SUFFIXES = (".egg-info",)
+
+
+def is_pruned_dir(dirname: str) -> bool:
+    """Retorna True para diretórios efêmeros de build/cache excluídos do manifesto."""
+    return dirname in PRUNE or any(dirname.endswith(suffix) for suffix in PRUNE_SUFFIXES)
+
 
 CLASSICAL_ED25519_LABEL = "CLASSICAL_ED25519"
 PQC_FIPS_204_ML_DSA_LABEL = "PQC_FIPS_204_ML_DSA"
@@ -54,7 +74,7 @@ def files(root, *, exclude: Path | None = None):
         dirs[:] = [
             d
             for d in dirs
-            if d not in PRUNE
+            if not is_pruned_dir(d)
             and (Path(folder) / d) != ROOT / "ops/local"
             and (Path(folder) / d) != Path(root) / "ops/local"
         ]

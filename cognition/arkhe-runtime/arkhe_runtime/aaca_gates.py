@@ -64,6 +64,8 @@ _ALLOWED_PROVENANCES: frozenset[str] = frozenset(
     {"in_memory_simulation", "verified_artifact", "hardware_attested"}
 )
 _ALLOWED_SPLIT_STRATEGIES: frozenset[str] = frozenset({"temporal", "grouped", "temporal_grouped"})
+_TEMPORAL_SPLIT_STRATEGIES: frozenset[str] = frozenset({"temporal", "temporal_grouped"})
+_REQUIRED_FIT_SCOPE: str = "train_only"
 
 
 class AacaGateId(str, Enum):
@@ -218,19 +220,19 @@ def _require_finite_float(
     return round(fval, 6)
 
 
-def _normalize_metrics(metrics: Mapping[str, float | str]) -> dict[str, float | int | str]:
+def _normalize_metrics(metrics: Mapping[str, Any]) -> dict[str, float | str | None]:
     if not isinstance(metrics, Mapping):
         raise AacaGateError(
-            "metrics deve ser um mapeamento de métricas numéricas finitas ou metadados textuais.",
+            "metrics deve ser um mapeamento de métricas e metadados auditáveis.",
             reason="invalid_metrics",
         )
-    normalized: dict[str, float | int | str] = {}
+    normalized: dict[str, float | str | None] = {}
     for key, val in sorted(metrics.items()):
         clean_key = _require_non_empty_str(key, "metric_key")
-        if isinstance(val, str):
-            normalized[clean_key] = val.strip()
-        elif isinstance(val, int) and not isinstance(val, bool):
-            normalized[clean_key] = int(val)
+        if val is None:
+            normalized[clean_key] = None
+        elif isinstance(val, str):
+            normalized[clean_key] = val
         else:
             normalized[clean_key] = _require_finite_float(val, f"metrics.{clean_key}")
     return normalized
@@ -406,7 +408,7 @@ class SignedGateEvidence:
     outcome: AacaGateVerdict
     dependency_root_digest: str
     artifact_digest: str
-    metrics: Mapping[str, float | str]
+    metrics: Mapping[str, Any]
     evaluated_at: int
     evaluator_id: str
     executor_id: str
@@ -486,7 +488,7 @@ class SignedGateEvidence:
 
 @dataclass(frozen=True)
 class DataSplitAuditEvidence:
-    """Contrato imutável de auditoria de isolamento de split e escopo de ajuste (Gate A-G0)."""
+    """Evidência auditável de isolamento de split (temporal/por grupo) e escopo de ajuste (`A-G0`)."""
 
     split_strategy: str
     train_max_ts: int | float | None
@@ -495,19 +497,16 @@ class DataSplitAuditEvidence:
     fit_scope: str
     dataset_manifest_sha256: str
 
-    def to_metrics(self) -> dict[str, float | int | str]:
-        """Serializa os metadados de split para inclusão assinada em `SignedGateEvidence.metrics`."""
-        metrics: dict[str, float | int | str] = {
+    def to_metrics(self) -> dict[str, int | float | str | None]:
+        """Serializa os metadados de auditoria de split para `SignedGateEvidence.metrics`."""
+        return {
             "dataset_manifest_sha256": self.dataset_manifest_sha256,
+            "eval_min_ts": self.eval_min_ts,
             "fit_scope": self.fit_scope,
             "group_overlap_count": self.group_overlap_count,
             "split_strategy": self.split_strategy,
+            "train_max_ts": self.train_max_ts,
         }
-        if self.train_max_ts is not None:
-            metrics["train_max_ts"] = self.train_max_ts
-        if self.eval_min_ts is not None:
-            metrics["eval_min_ts"] = self.eval_min_ts
-        return metrics
 
 
 SplitLeakageContract = DataSplitAuditEvidence
@@ -589,7 +588,7 @@ def sign_gate_evidence(
     outcome: AacaGateVerdict,
     dependency_root_digest: str,
     artifact_digest: str,
-    metrics: Mapping[str, float | str],
+    metrics: Mapping[str, Any],
     evaluated_at: int,
     evaluator_id: str,
     executor_id: str,
@@ -833,85 +832,76 @@ def _verify_containment_receipt(
     return len(deduped) == 0, deduped
 
 
-def validate_ag0_split_evidence(
-    evidence: DataSplitAuditEvidence | Mapping[str, Any] | None,
-) -> tuple[bool, tuple[str, ...]]:
-    """Valida fail-closed o contrato de isolamento de split e escopo de ajuste do Gate A-G0.
+def _is_finite_number(value: Any) -> bool:
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and math.isfinite(float(value))
+    )
 
-    Regras obrigatórias:
-    (a) `group_overlap_count == 0` (inteiro exato, rejeitando booleanos e frações);
-    (b) para `split_strategy` temporal (`"temporal"` ou `"temporal_grouped"`),
-        `train_max_ts <= eval_min_ts` com ambos finitos;
-    (c) `fit_scope == "train_only"`;
-    (d) `dataset_manifest_sha256` em hexadecimal minúsculo de 64 caracteres não-zero.
+
+def validate_ag0_split_evidence(
+    split_evidence: DataSplitAuditEvidence | Mapping[str, Any] | None,
+) -> tuple[bool, tuple[str, ...]]:
+    """Valida fail-closed os metadados de split e anti-vazamento do gate `A-G0`.
+
+    Rejeita com `REASON_REJECTED_LEAKAGE` se qualquer invariante falhar:
+    - `split_strategy` ausente ou fora de `{"temporal", "grouped", "temporal_grouped"}`;
+    - `group_overlap_count != 0` (ou tipo não inteiro/não finito);
+    - para `split_strategy` temporal, `train_max_ts` ou `eval_min_ts` ausente/inválido ou
+      `train_max_ts > eval_min_ts`;
+    - `fit_scope != "train_only"`;
+    - `dataset_manifest_sha256` não for hexadecimal minúsculo de 64 caracteres não-zero.
     """
-    if isinstance(evidence, DataSplitAuditEvidence):
-        split_strategy: Any = evidence.split_strategy
-        train_max_ts: Any = evidence.train_max_ts
-        eval_min_ts: Any = evidence.eval_min_ts
-        group_overlap_count: Any = evidence.group_overlap_count
-        fit_scope: Any = evidence.fit_scope
-        dataset_manifest_sha256: Any = evidence.dataset_manifest_sha256
-    elif isinstance(evidence, Mapping):
+    if isinstance(split_evidence, DataSplitAuditEvidence):
+        split_strategy: Any = split_evidence.split_strategy
+        train_max_ts: Any = split_evidence.train_max_ts
+        eval_min_ts: Any = split_evidence.eval_min_ts
+        group_overlap_count: Any = split_evidence.group_overlap_count
+        fit_scope: Any = split_evidence.fit_scope
+        dataset_manifest_sha256: Any = split_evidence.dataset_manifest_sha256
+    elif isinstance(split_evidence, Mapping):
         required_keys = (
             "split_strategy",
             "group_overlap_count",
             "fit_scope",
             "dataset_manifest_sha256",
         )
-        if any(key not in evidence for key in required_keys):
+        if any(key not in split_evidence for key in required_keys):
             return False, (REASON_REJECTED_LEAKAGE,)
-        split_strategy = evidence.get("split_strategy")
-        train_max_ts = evidence.get("train_max_ts")
-        eval_min_ts = evidence.get("eval_min_ts")
-        group_overlap_count = evidence.get("group_overlap_count")
-        fit_scope = evidence.get("fit_scope")
-        dataset_manifest_sha256 = evidence.get("dataset_manifest_sha256")
+        split_strategy = split_evidence.get("split_strategy")
+        train_max_ts = split_evidence.get("train_max_ts")
+        eval_min_ts = split_evidence.get("eval_min_ts")
+        group_overlap_count = split_evidence.get("group_overlap_count")
+        fit_scope = split_evidence.get("fit_scope")
+        dataset_manifest_sha256 = split_evidence.get("dataset_manifest_sha256")
     else:
         return False, (REASON_REJECTED_LEAKAGE,)
 
-    if not isinstance(split_strategy, str):
-        return False, (REASON_REJECTED_LEAKAGE,)
-    clean_strategy = split_strategy.strip()
-    if clean_strategy not in _ALLOWED_SPLIT_STRATEGIES:
+    if not isinstance(split_strategy, str) or split_strategy not in _ALLOWED_SPLIT_STRATEGIES:
         return False, (REASON_REJECTED_LEAKAGE,)
 
-    # (a) Sobreposição de grupos deve ser estritamente zero.
-    if isinstance(group_overlap_count, bool) or not isinstance(group_overlap_count, (int, float)):
-        return False, (REASON_REJECTED_LEAKAGE,)
-    if isinstance(group_overlap_count, float):
-        if not math.isfinite(group_overlap_count) or not group_overlap_count.is_integer():
-            return False, (REASON_REJECTED_LEAKAGE,)
-        overlap_int = int(group_overlap_count)
-    else:
-        overlap_int = group_overlap_count
-    if overlap_int != 0:
+    if (
+        not _is_finite_number(group_overlap_count)
+        or not float(group_overlap_count).is_integer()
+        or int(group_overlap_count) != 0
+    ):
         return False, (REASON_REJECTED_LEAKAGE,)
 
-    # (b) Para estratégia temporal, exige `train_max_ts <= eval_min_ts` com valores finitos.
-    def _is_valid_finite_ts(val: Any) -> bool:
-        return (
-            not isinstance(val, bool)
-            and isinstance(val, (int, float))
-            and math.isfinite(float(val))
-        )
-
-    if clean_strategy in {"temporal", "temporal_grouped"}:
-        if not _is_valid_finite_ts(train_max_ts) or not _is_valid_finite_ts(eval_min_ts):
+    if split_strategy in _TEMPORAL_SPLIT_STRATEGIES:
+        if not _is_finite_number(train_max_ts) or not _is_finite_number(eval_min_ts):
             return False, (REASON_REJECTED_LEAKAGE,)
         if float(train_max_ts) > float(eval_min_ts):
             return False, (REASON_REJECTED_LEAKAGE,)
     else:
-        if train_max_ts is not None and not _is_valid_finite_ts(train_max_ts):
+        if train_max_ts is not None and not _is_finite_number(train_max_ts):
             return False, (REASON_REJECTED_LEAKAGE,)
-        if eval_min_ts is not None and not _is_valid_finite_ts(eval_min_ts):
+        if eval_min_ts is not None and not _is_finite_number(eval_min_ts):
             return False, (REASON_REJECTED_LEAKAGE,)
 
-    # (c) Escopo de ajuste/normalização restrito exclusivamente ao conjunto de treino.
-    if not isinstance(fit_scope, str) or fit_scope.strip() != "train_only":
+    if not isinstance(fit_scope, str) or fit_scope != _REQUIRED_FIT_SCOPE:
         return False, (REASON_REJECTED_LEAKAGE,)
 
-    # (d) Manifesto do dataset com SHA-256 hex-64 minúsculo não-zero.
     if not _is_valid_hex(dataset_manifest_sha256, 64, disallow_all_zero=True):
         return False, (REASON_REJECTED_LEAKAGE,)
 
