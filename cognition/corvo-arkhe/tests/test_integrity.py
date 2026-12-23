@@ -19,8 +19,12 @@ sys.path.insert(0, os.path.join(ROOT, "pipeline"))
 sys.path.insert(0, os.path.join(ROOT, "loader"))
 
 import attest  # noqa: E402
+import pytest  # noqa: E402
+import run_all  # noqa: E402
 from arkhe_attestation.bundle import compute_ovb_mmr_root, sign_ovb_bundle  # noqa: E402
 from arkhe_native import generate_ed25519_keypair  # noqa: E402
+
+import contracts  # noqa: E402
 
 OUT = os.path.join(ROOT, "out")
 OVB_PATH = os.path.join(OUT, "attest", "ovb.json")
@@ -278,6 +282,93 @@ def main():
             print(f"  FALHOU: {f}")
         return 1
     return 0
+
+
+def test_wormgraph_integrity_suite():
+    """Executa a suíte existente de integridade WormGraph/OVB via pytest."""
+    _passed.clear()
+    _failed.clear()
+    assert main() == 0
+
+
+def test_pipeline_schema_pii_redaction_and_chained_lineage(tmp_path, monkeypatch):
+    """Valida redação LGPD de PII, schema fail-closed em attest.run() e linhagem encadeada."""
+    # 1. Fail-closed quando nenhum corpus é informado (sem fallback hardcoded Windows)
+    monkeypatch.delenv("CORVO_CORPUS_PATH", raising=False)
+    with pytest.raises((ValueError, SystemExit)):
+        run_all.resolve_corpus_path([])
+
+    # 2. Pipeline completo com corpus contendo CPF, CNPJ, e-mail e telefone
+    cpf_raw = "123.456.789-01"
+    cnpj_raw = "12.345.678/0001-99"
+    email_raw = "rafael.teste@arkhe.org.br"
+    phone_raw = "+55 (11) 98765-4321"
+
+    corpus_path = tmp_path / "corpus.md"
+    corpus_lines = [
+        f"eu estou construindo o arkhe para transparencia publica e meu cpf e {cpf_raw}",
+        f"eu acho q o cnpj {cnpj_raw} entra no contrato publico de auditoria da plataforma",
+        f"eu prefiro contato pelo email {email_raw} ou telefone {phone_raw} na pratica",
+        "eu trabalho com contratos publicos e transparencia no arkhe govtech todos os dias",
+        "eu acho q na pratica auditoria verificavel precisa de trilha criptografica completa",
+        "kkkkk",
+        "eu tenho consulta no medico amanha de manha sobre saude e exame de rotina",
+    ]
+    corpus_path.write_text("\n".join(corpus_lines) + "\n", encoding="utf-8")
+
+    out_dir = tmp_path / "out"
+    manifest = run_all.run_pipeline(str(corpus_path), str(out_dir))
+
+    # 3. Validar ausência de PII bruto em normalized.jsonl e conformidade com NormalizedLineRecord
+    norm_path = out_dir / "corpus" / "normalized.jsonl"
+    assert norm_path.is_file()
+    norm_text = norm_path.read_text(encoding="utf-8")
+    for sensitive in (cpf_raw, cnpj_raw, email_raw, phone_raw):
+        assert sensitive not in norm_text, f"PII vazou para normalized.jsonl: {sensitive}"
+    assert "[REDACTED_CPF]" in norm_text
+    assert "[REDACTED_CNPJ]" in norm_text
+    assert "[REDACTED_EMAIL]" in norm_text
+    assert "[REDACTED_PHONE]" in norm_text
+
+    norm_rows = [json.loads(line) for line in norm_text.splitlines() if line.strip()]
+    assert len(norm_rows) >= 5
+    for row in norm_rows:
+        validated = contracts.NormalizedLineRecord.from_dict(row)
+        assert validated.to_dict() == row
+
+    # 4. Validar out/lineage_manifest.json encadeando todos os 6 estágios
+    manifest_path = out_dir / "lineage_manifest.json"
+    assert manifest_path.is_file()
+    manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    parsed_manifest = contracts.PipelineLineageManifest.from_dict(manifest_data)
+    assert manifest_data == manifest.to_dict()
+
+    expected_stages = ["normalize", "atoms", "lexicon", "reasoning", "persona", "attest"]
+    assert [s.stage for s in parsed_manifest.stages] == expected_stages
+    assert parsed_manifest.stages[0].parent_stage_sha256 is None
+    assert parsed_manifest.stages[0].pii_redacted_count == 4
+    for prev_stage, curr_stage in zip(parsed_manifest.stages, parsed_manifest.stages[1:]):
+        assert curr_stage.parent_stage_sha256 == prev_stage.output_sha256
+
+    # 5. Validar fail-closed em attest.run() para registro malformado em atoms.jsonl
+    bad_out = tmp_path / "bad_out"
+    bad_mem = bad_out / "memory"
+    bad_mem.mkdir(parents=True)
+    malformed_atom = {
+        "atom_id": "bad-01",
+        "kind": "analysis",
+        "claim": "registro com veredito invalido",
+        "verdict": "Maybe",
+        "reject_reason": None,
+        "support": [1],
+    }
+    (bad_mem / "atoms.jsonl").write_text(
+        json.dumps(malformed_atom, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    (bad_mem / "atoms.restricted.jsonl").write_text("", encoding="utf-8")
+
+    with pytest.raises(contracts.SchemaValidationError):
+        attest.run(str(bad_out))
 
 
 if __name__ == "__main__":
