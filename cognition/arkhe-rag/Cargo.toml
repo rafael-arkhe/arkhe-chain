@@ -15,6 +15,7 @@ serde_json.workspace = true
 sha2.workspace = true
 hex.workspace = true
 tokio = { workspace = true, features = ["rt"] }
+unicode-normalization = "0.1"
 llguidance = "1.2"
 # C++ binding: server target only, behind a feature so the default build
 # (and WASM) never needs CMake/C++. Compilation budget guard against

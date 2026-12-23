@@ -12,6 +12,7 @@ import json
 import re
 import struct
 import time
+import unicodedata
 import uuid
 from collections import deque
 from collections.abc import AsyncIterator, Callable
@@ -289,6 +290,75 @@ _DLP_CREDENTIAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 _DLP_MARKDOWN_IMAGE_RE = re.compile(r"!\[[^\]]*\]\(\s*(https?://[^)\s]+)\s*\)")
 _DLP_MARKDOWN_LINK_RE = re.compile(r"(?<!!)\[[^\]]*\]\(\s*(https?://[^)\s]+)\s*\)")
 _RECONCILIATION_ROUTE_V7 = "FS -> R6 -> H5 + L5 + V1"
+_DLP_INVISIBLE_OR_FILLER_CHARS = frozenset(
+    "\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e"
+    "\u200b\u200c\u200d\u200e\u200f"
+    "\u202a\u202b\u202c\u202d\u202e"
+    "\u2060\u2061\u2062\u2063\u2064\u2066\u2067\u2068\u2069"
+    "\u2800\u3164\ufeff\uffa0"
+)
+_DLP_UTS39_HOMOGLYPHS: dict[str, str] = {
+    # Cirílico minúsculo
+    "\u0430": "a",
+    "\u0435": "e",
+    "\u043e": "o",
+    "\u0440": "p",
+    "\u0441": "c",
+    "\u0443": "y",
+    "\u0445": "x",
+    "\u0455": "s",
+    "\u0456": "i",
+    "\u0458": "j",
+    # Cirílico maiúsculo
+    "\u0405": "S",
+    "\u0406": "I",
+    "\u0408": "J",
+    "\u0410": "A",
+    "\u0412": "B",
+    "\u0415": "E",
+    "\u041a": "K",
+    "\u041c": "M",
+    "\u041d": "H",
+    "\u041e": "O",
+    "\u0420": "P",
+    "\u0421": "C",
+    "\u0422": "T",
+    "\u0425": "X",
+    # Grego minúsculo
+    "\u03b1": "a",
+    "\u03b5": "e",
+    "\u03b9": "i",
+    "\u03bd": "v",
+    "\u03bf": "o",
+    "\u03c1": "p",
+    "\u03c4": "t",
+    # Grego maiúsculo
+    "\u0391": "A",
+    "\u0392": "B",
+    "\u0395": "E",
+    "\u0396": "Z",
+    "\u0397": "H",
+    "\u0399": "I",
+    "\u039a": "K",
+    "\u039c": "M",
+    "\u039d": "N",
+    "\u039f": "O",
+    "\u03a1": "P",
+    "\u03a4": "T",
+    "\u03a5": "Y",
+    "\u03a7": "X",
+}
+
+
+def _normalize_for_dlp_scan(text: str) -> str:
+    """Normaliza texto para varredura DLP (NFKC + strip de invisíveis/fillers + folding UTS #39)."""
+    nfkc = unicodedata.normalize("NFKC", text)
+    cleaned: list[str] = []
+    for ch in nfkc:
+        if ch in _DLP_INVISIBLE_OR_FILLER_CHARS or unicodedata.category(ch) == "Cf":
+            continue
+        cleaned.append(_DLP_UTS39_HOMOGLYPHS.get(ch, ch))
+    return "".join(cleaned)
 
 
 def _extract_markdown_host(url: str) -> str | None:
@@ -478,9 +548,12 @@ class EgressDlpScanner:
             if not receipt_decision.allowed:
                 return receipt_decision
 
+        normalized_text = _normalize_for_dlp_scan(text)
+
         if self._policy.block_canaries:
             for token in self._policy.canary_registry.tokens:
-                if token in text:
+                normalized_token = _normalize_for_dlp_scan(token)
+                if normalized_token in normalized_text:
                     detail = (
                         "Token canário registrado detectado no egress SSE (bloqueio fail-closed)."
                     )
@@ -496,8 +569,8 @@ class EgressDlpScanner:
                         detail=detail,
                         evidence=evidence,
                     )
-            prefix = self._policy.canary_registry.prefix or "ARKHE_CANARY_"
-            if prefix in text:
+            prefix = _normalize_for_dlp_scan(self._policy.canary_registry.prefix or "ARKHE_CANARY_")
+            if prefix in normalized_text:
                 detail = "Token canário sintético ARKHE_CANARY_* detectado no egress SSE."
                 evidence = self._record_v1_violation(
                     tenant_id=tenant_id,
@@ -514,7 +587,7 @@ class EgressDlpScanner:
 
         if self._policy.block_credentials:
             for pattern_name, regex in _DLP_CREDENTIAL_PATTERNS:
-                if regex.search(text):
+                if regex.search(normalized_text):
                     detail = (
                         f"Credencial ou segredo ({pattern_name}) detectado no egress SSE "
                         "(bloqueio fail-closed)."
@@ -533,50 +606,52 @@ class EgressDlpScanner:
                     )
 
         if self._policy.block_markdown_exfil:
-            for match in _DLP_MARKDOWN_IMAGE_RE.finditer(text):
-                url = match.group(1)
-                host = _extract_markdown_host(url)
-                if host is None or host not in self._allowed_hosts:
-                    detail = (
-                        "Imagem Markdown externa fora da allowlist GOV1 bloqueada "
-                        "(anti-exfiltração fail-closed)."
-                    )
-                    evidence = self._record_v1_violation(
-                        tenant_id=tenant_id,
-                        reason=DlpViolationReason.MARKDOWN_EXFIL_URL,
-                        detail=detail,
-                        tripwire_channel=TripwireChannel.TW4,
-                    )
-                    return DlpScanDecision(
-                        allowed=False,
-                        reason=DlpViolationReason.MARKDOWN_EXFIL_URL,
-                        detail=detail,
-                        evidence=evidence,
-                    )
+            markdown_candidates = (text,) if normalized_text == text else (text, normalized_text)
+            for candidate_text in markdown_candidates:
+                for match in _DLP_MARKDOWN_IMAGE_RE.finditer(candidate_text):
+                    url = match.group(1)
+                    host = _extract_markdown_host(url)
+                    if host is None or host not in self._allowed_hosts:
+                        detail = (
+                            "Imagem Markdown externa fora da allowlist GOV1 bloqueada "
+                            "(anti-exfiltração fail-closed)."
+                        )
+                        evidence = self._record_v1_violation(
+                            tenant_id=tenant_id,
+                            reason=DlpViolationReason.MARKDOWN_EXFIL_URL,
+                            detail=detail,
+                            tripwire_channel=TripwireChannel.TW4,
+                        )
+                        return DlpScanDecision(
+                            allowed=False,
+                            reason=DlpViolationReason.MARKDOWN_EXFIL_URL,
+                            detail=detail,
+                            evidence=evidence,
+                        )
 
-            for match in _DLP_MARKDOWN_LINK_RE.finditer(text):
-                url = match.group(1)
-                host = _extract_markdown_host(url)
-                parsed = urlsplit(url)
-                if (host is None or host not in self._allowed_hosts) and (
-                    parsed.query or parsed.fragment
-                ):
-                    detail = (
-                        "Link Markdown externo com query/fragmento fora da allowlist GOV1 "
-                        "bloqueado (anti-exfiltração fail-closed)."
-                    )
-                    evidence = self._record_v1_violation(
-                        tenant_id=tenant_id,
-                        reason=DlpViolationReason.MARKDOWN_EXFIL_URL,
-                        detail=detail,
-                        tripwire_channel=TripwireChannel.TW4,
-                    )
-                    return DlpScanDecision(
-                        allowed=False,
-                        reason=DlpViolationReason.MARKDOWN_EXFIL_URL,
-                        detail=detail,
-                        evidence=evidence,
-                    )
+                for match in _DLP_MARKDOWN_LINK_RE.finditer(candidate_text):
+                    url = match.group(1)
+                    host = _extract_markdown_host(url)
+                    parsed = urlsplit(url)
+                    if (host is None or host not in self._allowed_hosts) and (
+                        parsed.query or parsed.fragment
+                    ):
+                        detail = (
+                            "Link Markdown externo com query/fragmento fora da allowlist GOV1 "
+                            "bloqueado (anti-exfiltração fail-closed)."
+                        )
+                        evidence = self._record_v1_violation(
+                            tenant_id=tenant_id,
+                            reason=DlpViolationReason.MARKDOWN_EXFIL_URL,
+                            detail=detail,
+                            tripwire_channel=TripwireChannel.TW4,
+                        )
+                        return DlpScanDecision(
+                            allowed=False,
+                            reason=DlpViolationReason.MARKDOWN_EXFIL_URL,
+                            detail=detail,
+                            evidence=evidence,
+                        )
 
         return DlpScanDecision(allowed=True)
 
