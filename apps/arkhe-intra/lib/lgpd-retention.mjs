@@ -578,12 +578,89 @@ export function purgeExpiredIntraIdentityRecords(connection, nowMs = Date.now())
     throw new TypeError('Conexão SQLite válida é obrigatória para purgeExpiredIntraIdentityRecords.');
   }
   const now = normalizeNowMs(nowMs);
-  return buildPurgeReceipt({
-    scope: 'intra-identity',
-    policyStatus: 'enforced',
-    policyVersion: RETENTION_POLICY_VERSION,
-    nowMs: now,
-    cutoffMs: now,
-    tables: [],
-  });
+  const policyByTable = new Map(INTRA_IDENTITY_RETENTION_POLICIES.map((policy) => [policy.table, policy]));
+  const requestTtlMs = policyByTable.get('credential_requests')?.ttlMs ?? DEFAULT_INTRA_REQUEST_RETENTION_DAYS * DAY_MS;
+  const auditExportJobTtlMs =
+    policyByTable.get('audit_export_jobs')?.ttlMs ?? DEFAULT_INTRA_AUDIT_EXPORT_JOB_RETENTION_DAYS * DAY_MS;
+  const requestCutoffIso = new Date(Math.max(0, now - requestTtlMs)).toISOString();
+  const auditExportJobCutoffMs = Math.max(0, now - auditExportJobTtlMs);
+
+  const manageTx = !connection.isTransaction;
+  if (manageTx) connection.exec('BEGIN IMMEDIATE');
+  try {
+    if (tableExists(connection, 'credential_invitations')) {
+      connection
+        .prepare(
+          "UPDATE credential_invitations SET status = 'expired' WHERE status = 'pending' AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at <= ?",
+        )
+        .run(now);
+    }
+
+    const receipt = purgeExpiredRecords(connection, {
+      scope: 'intra-identity',
+      policyStatus: 'enforced',
+      policyVersion: RETENTION_POLICY_VERSION,
+      nowMs: now,
+      cutoffMs: now,
+      targets: [
+        {
+          table: 'credential_requests',
+          strategy: 'delete',
+          whereSql:
+            "status IN ('rejected','approved') AND (EXISTS (SELECT 1 FROM credential_invitations ci WHERE ci.id = credential_requests.invitation_id AND ci.expires_at <= ?) OR COALESCE(reviewed_at, created_at) <= ?)",
+          params: [now, requestCutoffIso],
+          skipIfMissing: true,
+        },
+        {
+          table: 'credential_invitations',
+          strategy: 'delete',
+          whereSql:
+            "status IN ('expired','revoked','consumed') AND expires_at <= ? AND NOT EXISTS (SELECT 1 FROM credential_requests cr WHERE cr.invitation_id = credential_invitations.id)",
+          params: [now],
+          skipIfMissing: true,
+        },
+        {
+          table: 'account_actions',
+          strategy: 'delete',
+          whereSql: 'expires <= ?',
+          params: [now],
+          skipIfMissing: true,
+        },
+        {
+          table: 'account_recovery_requests',
+          strategy: 'delete',
+          whereSql:
+            "status != 'pending' AND (NOT EXISTS (SELECT 1 FROM account_recovery_grants g WHERE g.id = account_recovery_requests.grant_id) OR EXISTS (SELECT 1 FROM account_recovery_grants g WHERE g.id = account_recovery_requests.grant_id AND g.expires <= ?))",
+          params: [now],
+          skipIfMissing: true,
+        },
+        {
+          table: 'account_recovery_grants',
+          strategy: 'delete',
+          whereSql: 'expires <= ?',
+          params: [now],
+          skipIfMissing: true,
+        },
+        {
+          table: 'audit_export_jobs',
+          strategy: 'delete',
+          whereSql: "status IN ('expired','failed','ready') AND expires_at <= ?",
+          params: [auditExportJobCutoffMs],
+          skipIfMissing: true,
+        },
+      ],
+    });
+
+    if (manageTx) connection.exec('COMMIT');
+    return receipt;
+  } catch (error) {
+    if (manageTx && connection.isTransaction) {
+      try {
+        connection.exec('ROLLBACK');
+      } catch {
+        // ignora erro de rollback se a transação já foi encerrada
+      }
+    }
+    throw error;
+  }
 }

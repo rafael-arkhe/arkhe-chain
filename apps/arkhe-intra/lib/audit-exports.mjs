@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import {
   chmodSync,
+  createReadStream,
   existsSync,
   mkdirSync,
   openSync,
+  readSync,
   writeSync,
   closeSync,
   readFileSync,
@@ -13,8 +15,9 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
+import { Readable } from 'node:stream';
 import { local } from './paths.mjs';
-import { digest, verifySignature } from './crypto.mjs';
+import { createDigestHasher, digest, verifySignature } from './crypto.mjs';
 import {
   db,
   transaction,
@@ -24,6 +27,11 @@ import {
   queryEventsChunk,
 } from './store.mjs';
 import { demand, Fault } from './documents.mjs';
+import {
+  purgeExpiredIntraIdentityRecords,
+  redactPiiText,
+  redactPiiValue,
+} from './lgpd-retention.mjs';
 
 export const AUDIT_EXPORT_TTL_MS = 24 * 60 * 60 * 1000;
 export const AUDIT_EXPORT_FORMATS = new Set(['csv', 'jsonl', 'bundle-json']);
@@ -153,13 +161,16 @@ export function cleanupExpiredAuditExports(nowMs = Date.now()) {
   const expired = connection
     .prepare('SELECT id, file_path FROM audit_export_jobs WHERE expires_at <= ? AND file_path IS NOT NULL')
     .all(nowMs);
-  if (expired.length === 0) return 0;
-  const clearPath = connection.prepare('UPDATE audit_export_jobs SET file_path = NULL WHERE id = ?');
-  for (const row of expired) {
-    unlinkSafe(row.file_path);
-    clearPath.run(row.id);
+  if (expired.length > 0) {
+    const clearPath = connection.prepare('UPDATE audit_export_jobs SET file_path = NULL WHERE id = ?');
+    for (const row of expired) {
+      unlinkSafe(row.file_path);
+      clearPath.run(row.id);
+    }
   }
-  return expired.length;
+  const receipt = purgeExpiredIntraIdentityRecords(connection, nowMs);
+  const purgedJobRows = receipt.tables.find(entry => entry.table === 'audit_export_jobs')?.deleted ?? 0;
+  return expired.length + purgedJobRows;
 }
 
 function ensureInitialized() {
@@ -242,13 +253,35 @@ function nextTick() {
   return new Promise(resolveImmediate => setImmediate(resolveImmediate));
 }
 
+function prepareExportedEvent(item, redactPii) {
+  if (!redactPii) {
+    return {
+      event: item.event,
+      value: item.value,
+    };
+  }
+  const rawEvent = item.event ?? {};
+  const redactedEvent = {
+    ...rawEvent,
+    ...(typeof rawEvent.actor === 'string' ? { actor: redactPiiText(rawEvent.actor).text } : {}),
+    ...(typeof rawEvent.documentId === 'string' ? { documentId: redactPiiText(rawEvent.documentId).text } : {}),
+    ...(rawEvent.details !== undefined ? { details: redactPiiValue(rawEvent.details) } : {}),
+  };
+  return {
+    event: redactedEvent,
+    value: JSON.stringify(redactedEvent),
+  };
+}
+
 async function runExportJob(row) {
   const connection = db();
   const startedAt = new Date().toISOString();
   const filters = JSON.parse(row.filters_json);
+  const redactPii = Boolean(row.redact_pii);
   const ext = formatExtension(row.format);
   const dir = exportDirectory();
   const tempPath = join(dir, `${row.id}.${ext}.tmp`);
+  const eventsTempPath = join(dir, `${row.id}.${ext}.events.tmp`);
   const finalPath = join(dir, `${row.id}.${ext}`);
 
   connection
@@ -256,6 +289,7 @@ async function runExportJob(row) {
     .run(startedAt, row.id);
 
   let fd = null;
+  let eventsFd = null;
   try {
     let afterSeq = 0;
     let processed = 0;
@@ -263,9 +297,18 @@ async function runExportJob(row) {
     if (row.format === 'csv' || row.format === 'jsonl') {
       fd = openSync(tempPath, 'w', 0o600);
       chmodSync(tempPath, 0o600);
+      const hasher = createDigestHasher();
+      let fileSize = 0;
+      const writeHashedChunk = text => {
+        const chunkBytes = Buffer.from(text, 'utf8');
+        if (chunkBytes.length === 0) return;
+        writeSync(fd, chunkBytes);
+        hasher.update(chunkBytes);
+        fileSize += chunkBytes.length;
+      };
+
       if (row.format === 'csv') {
-        writeSync(
-          fd,
+        writeHashedChunk(
           formatCsvRow([
             'seq',
             'at',
@@ -290,18 +333,19 @@ async function runExportJob(row) {
 
         let buffer = '';
         for (const item of chunk) {
-          const actionLabel = auditActionLabel(item.event.action);
+          const { event } = prepareExportedEvent(item, redactPii);
+          const actionLabel = auditActionLabel(event.action);
           if (row.format === 'csv') {
             buffer += formatCsvRow([
               item.seq,
-              item.event.at ?? '',
-              item.event.actor ?? '',
-              item.event.action ?? '',
+              event.at ?? '',
+              event.actor ?? '',
+              event.action ?? '',
               actionLabel,
-              item.event.documentId ?? '',
+              event.documentId ?? '',
               item.previous,
               item.hash,
-              JSON.stringify(item.event.details ?? {}),
+              JSON.stringify(event.details ?? {}),
             ]);
           } else {
             buffer +=
@@ -310,13 +354,13 @@ async function runExportJob(row) {
                 previous: item.previous,
                 hash: item.hash,
                 actionLabel,
-                event: item.event,
+                event,
               }) + '\n';
           }
           afterSeq = item.seq;
           processed += 1;
         }
-        writeSync(fd, buffer);
+        writeHashedChunk(buffer);
         connection
           .prepare('UPDATE audit_export_jobs SET processed_rows = ? WHERE id = ?')
           .run(processed, row.id);
@@ -327,19 +371,33 @@ async function runExportJob(row) {
       renameSync(tempPath, finalPath);
       chmodSync(finalPath, 0o600);
 
-      const content = readFileSync(finalPath);
-      const fileDigest = digest(content);
+      const fileDigest = hasher.digestHex();
       const completedAt = new Date().toISOString();
       connection
         .prepare(
           "UPDATE audit_export_jobs SET status = 'ready', row_count = ?, processed_rows = ?, file_path = ?, file_size = ?, digest = ?, completed_at = ? WHERE id = ?",
         )
-        .run(processed, processed, finalPath, content.length, fileDigest, completedAt, row.id);
+        .run(processed, processed, finalPath, fileSize, fileDigest, completedAt, row.id);
       return;
     }
 
-    // bundle-json: arkhe-intra/audit-bundle/v1
-    const exportedEvents = [];
+    // bundle-json: arkhe-intra/audit-bundle/v1 (streaming O(1) RAM)
+    eventsFd = openSync(eventsTempPath, 'w', 0o600);
+    chmodSync(eventsTempPath, 0o600);
+    const eventsHasher = createDigestHasher();
+    const writeEventsChunk = text => {
+      const chunkBytes = Buffer.from(text, 'utf8');
+      if (chunkBytes.length === 0) return;
+      writeSync(eventsFd, chunkBytes);
+      eventsHasher.update(chunkBytes);
+    };
+
+    writeEventsChunk('[');
+    let first = null;
+    let last = null;
+    let prevSeq = null;
+    let contiguous = !hasActiveFilter(filters);
+
     for (;;) {
       const chunk = queryEventsChunk(filters, {
         afterSeq,
@@ -347,48 +405,56 @@ async function runExportJob(row) {
         limit: CHUNK_SIZE,
       });
       if (chunk.length === 0) break;
+
+      let buffer = '';
       for (const item of chunk) {
-        exportedEvents.push({
+        const { event, value } = prepareExportedEvent(item, redactPii);
+        const exportedEntry = {
           seq: item.seq,
           previous: item.previous,
           hash: item.hash,
-          value: item.value,
-          actionLabel: auditActionLabel(item.event.action),
-          event: item.event,
-        });
+          value,
+          actionLabel: auditActionLabel(event.action),
+          event,
+        };
+        if (first === null) {
+          first = { seq: item.seq, previous: item.previous };
+        }
+        if (contiguous && prevSeq !== null && item.seq !== prevSeq + 1) {
+          contiguous = false;
+        }
+        prevSeq = item.seq;
+        last = { seq: item.seq, hash: item.hash };
+
+        if (processed > 0) buffer += ',';
+        buffer += JSON.stringify(exportedEntry);
         afterSeq = item.seq;
         processed += 1;
       }
+      writeEventsChunk(buffer);
       connection
         .prepare('UPDATE audit_export_jobs SET processed_rows = ? WHERE id = ?')
         .run(processed, row.id);
       await nextTick();
     }
+    writeEventsChunk(']');
+    closeSync(eventsFd);
+    eventsFd = null;
 
     const headRow =
       row.snapshot_seq > 0
         ? connection.prepare('SELECT seq, hash FROM events WHERE seq <= ? ORDER BY seq DESC LIMIT 1').get(row.snapshot_seq)
         : null;
-    const first = exportedEvents[0] ?? null;
-    const last = exportedEvents.at(-1) ?? null;
-    let contiguous = !hasActiveFilter(filters);
-    if (contiguous && exportedEvents.length > 1) {
-      for (let i = 1; i < exportedEvents.length; i++) {
-        if (exportedEvents[i].seq !== exportedEvents[i - 1].seq + 1) {
-          contiguous = false;
-          break;
-        }
-      }
-    }
 
-    const eventsDigest = digest(JSON.stringify(exportedEvents));
+    const eventsDigest = eventsHasher.digestHex();
     const manifest = {
       domain: AUDIT_BUNDLE_MANIFEST_DOMAIN,
       jobId: row.id,
       exportedAt: row.created_at,
       exportedBy: row.created_by,
       filters,
-      eventCount: exportedEvents.length,
+      ...(redactPii ? { redactedPii: true } : {}),
+      eventCount: processed,
       chain: {
         genesisHash: GENESIS_HASH,
         firstSeq: first ? first.seq : null,
@@ -402,30 +468,54 @@ async function runExportJob(row) {
       eventsDigest,
     };
     const manifestDigest = digest(JSON.stringify(manifest));
-    const bundle = {
-      format: AUDIT_BUNDLE_FORMAT,
-      manifest,
-      manifestDigest,
-      events: exportedEvents,
-      signature: null,
-      scope:
-        'Pacote verificável de auditoria local (BLAKE3 + assinatura opcional Ed25519). Não comprova ancoragem externa ou ausência de truncamento após o último evento sem raiz externa confiável.',
+    const scopeText =
+      'Pacote verificável de auditoria local (BLAKE3 + assinatura opcional Ed25519). Não comprova ancoragem externa ou ausência de truncamento após o último evento sem raiz externa confiável.';
+
+    fd = openSync(tempPath, 'w', 0o600);
+    chmodSync(tempPath, 0o600);
+    let fileSize = 0;
+    const writeBundleChunk = chunk => {
+      const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
+      if (bytes.length === 0) return;
+      writeSync(fd, bytes);
+      fileSize += bytes.length;
     };
 
-    const payload = JSON.stringify(bundle, null, 2);
-    writeFileSync(tempPath, payload, { mode: 0o600 });
-    chmodSync(tempPath, 0o600);
+    writeBundleChunk(
+      `{"format":${JSON.stringify(AUDIT_BUNDLE_FORMAT)},"manifest":${JSON.stringify(manifest)},"manifestDigest":${JSON.stringify(manifestDigest)},"events":`,
+    );
+
+    eventsFd = openSync(eventsTempPath, 'r');
+    const copyBuf = Buffer.allocUnsafe(64 * 1024);
+    for (;;) {
+      const bytesRead = readSync(eventsFd, copyBuf, 0, copyBuf.length, null);
+      if (bytesRead === 0) break;
+      writeBundleChunk(copyBuf.subarray(0, bytesRead));
+    }
+    closeSync(eventsFd);
+    eventsFd = null;
+    unlinkSafe(eventsTempPath);
+
+    writeBundleChunk(`,"signature":null,"scope":${JSON.stringify(scopeText)}}\n`);
+    closeSync(fd);
+    fd = null;
     renameSync(tempPath, finalPath);
     chmodSync(finalPath, 0o600);
 
-    const size = statSync(finalPath).size;
     const completedAt = new Date().toISOString();
     connection
       .prepare(
         "UPDATE audit_export_jobs SET status = 'ready', row_count = ?, processed_rows = ?, file_path = ?, file_size = ?, digest = ?, completed_at = ? WHERE id = ?",
       )
-      .run(exportedEvents.length, exportedEvents.length, finalPath, size, manifestDigest, completedAt, row.id);
+      .run(processed, processed, finalPath, fileSize, manifestDigest, completedAt, row.id);
   } catch (error) {
+    if (eventsFd !== null) {
+      try {
+        closeSync(eventsFd);
+      } catch {
+        // Ignore close errors.
+      }
+    }
     if (fd !== null) {
       try {
         closeSync(fd);
@@ -433,6 +523,7 @@ async function runExportJob(row) {
         // Ignore close errors.
       }
     }
+    unlinkSafe(eventsTempPath);
     unlinkSafe(tempPath);
     unlinkSafe(finalPath);
     connection
@@ -625,9 +716,12 @@ export function readAuditExportDownload(user, id, options = {}) {
       : row.format === 'jsonl'
         ? 'application/x-ndjson; charset=utf-8'
         : 'application/json; charset=utf-8';
-  const body = readFileSync(safePath);
+  const useStream = options?.stream !== false;
+  const size = statSync(safePath).size;
+  const body = useStream ? Readable.toWeb(createReadStream(safePath)) : readFileSync(safePath);
   return {
     body,
+    size,
     contentType,
     fileName: row.file_name || buildFileName(row.id, row.format, row.created_at),
   };
