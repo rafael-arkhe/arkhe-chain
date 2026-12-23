@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, VecDeque},
     fs::{File, OpenOptions},
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
@@ -877,5 +877,355 @@ impl EmergentEffectAggregator for FleetEmergentEffectAggregator {
             blast_radius_budget_bps: self.budget.max_blast_radius_bps,
             contributing_instances: instances.into_iter().collect(),
         })
+    }
+}
+
+/// Tolerância máxima de regressão de relógio (em segundos) antes de falhar fechado em `HOLD`.
+const MAX_HUMAN_ESCALATION_CLOCK_REGRESSION_SECS: i64 = 60;
+
+#[derive(Default)]
+struct HumanEscalationWindowState {
+    window_events: VecDeque<i64>,
+    pending: HashMap<String, i64>,
+    last_observed_unix: Option<i64>,
+    hold_latched: bool,
+    hold_reason: Option<String>,
+}
+
+/// Controlador fail-closed de janela e SLA de revisão humana para o coordenador L10.
+///
+/// Estende o controle de orçamento por janela de `EmergentPolicyBudget`: quando o volume de
+/// escalações humanas dentro da janela ativa excede `max_escalations_per_window` ou quando
+/// qualquer escalação pendente ultrapassa `review_sla_secs`, trava o estado em `HOLD` e bloqueia
+/// novas emissões de `AuthorityToken` / `E_EXEC`.
+pub struct HumanEscalationWindowTracker {
+    budget: HumanEscalationBudget,
+    state: Mutex<HumanEscalationWindowState>,
+}
+
+impl HumanEscalationWindowTracker {
+    /// Cria um novo controlador de orçamento de escalação humana.
+    #[must_use]
+    pub fn new(budget: HumanEscalationBudget) -> Self {
+        Self {
+            budget,
+            state: Mutex::new(HumanEscalationWindowState::default()),
+        }
+    }
+
+    fn build_hold_verdict(
+        &self,
+        reason: String,
+        st: &HumanEscalationWindowState,
+        now_unix: i64,
+    ) -> HumanEscalationVerdict {
+        let oldest_pending_age_secs = Self::oldest_pending_age_secs(&st.pending, now_unix);
+        HumanEscalationVerdict {
+            allowed: false,
+            status: HumanEscalationStatus::Hold,
+            reason,
+            escalations_in_window: u32::try_from(st.window_events.len()).unwrap_or(u32::MAX),
+            max_escalations_per_window: self.budget.max_escalations_per_window,
+            pending_escalations: st.pending.len(),
+            oldest_pending_age_secs,
+            review_sla_secs: self.budget.review_sla_secs,
+        }
+    }
+
+    fn evict_expired_window_events(&self, st: &mut HumanEscalationWindowState, now_unix: i64) {
+        let window_secs = self.budget.window_duration_secs;
+        while let Some(&oldest_ts) = st.window_events.front() {
+            let age = now_unix.saturating_sub(oldest_ts);
+            if age >= 0 && (age as u64) >= window_secs {
+                st.window_events.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn oldest_pending_age_secs(pending: &HashMap<String, i64>, now_unix: i64) -> u64 {
+        pending
+            .values()
+            .map(|&created_at| now_unix.saturating_sub(created_at).max(0) as u64)
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn evaluate_locked(
+        &self,
+        st: &mut HumanEscalationWindowState,
+        now_unix: i64,
+    ) -> HumanEscalationVerdict {
+        if let Err(err) = self.budget.validate() {
+            st.hold_latched = true;
+            st.hold_reason = Some(format!("invalid_human_escalation_budget_config:{err}"));
+            return self.build_hold_verdict(
+                st.hold_reason
+                    .clone()
+                    .unwrap_or_else(|| "invalid_human_escalation_budget_config".into()),
+                st,
+                now_unix,
+            );
+        }
+        if now_unix < 0 {
+            st.hold_latched = true;
+            st.hold_reason = Some(format!("negative_unix_timestamp:{now_unix}"));
+            return self.build_hold_verdict(
+                st.hold_reason
+                    .clone()
+                    .unwrap_or_else(|| "negative_unix_timestamp".into()),
+                st,
+                now_unix,
+            );
+        }
+        if let Some(last) = st.last_observed_unix {
+            if last.saturating_sub(now_unix) > MAX_HUMAN_ESCALATION_CLOCK_REGRESSION_SECS {
+                st.hold_latched = true;
+                st.hold_reason = Some(format!(
+                    "human_escalation_clock_regression:now={now_unix}<last={last}"
+                ));
+                return self.build_hold_verdict(
+                    st.hold_reason
+                        .clone()
+                        .unwrap_or_else(|| "human_escalation_clock_regression".into()),
+                    st,
+                    now_unix,
+                );
+            }
+        }
+        st.last_observed_unix = Some(
+            st.last_observed_unix
+                .map_or(now_unix, |last| last.max(now_unix)),
+        );
+        self.evict_expired_window_events(st, now_unix);
+
+        let escalations_in_window = u32::try_from(st.window_events.len()).unwrap_or(u32::MAX);
+        let oldest_pending_age_secs = Self::oldest_pending_age_secs(&st.pending, now_unix);
+
+        if !st.pending.is_empty() && oldest_pending_age_secs > self.budget.review_sla_secs {
+            let reason = format!(
+                "human_review_sla_exceeded:oldest_age_s={oldest_pending_age_secs}>sla_s={}",
+                self.budget.review_sla_secs
+            );
+            st.hold_latched = true;
+            st.hold_reason = Some(reason.clone());
+            return self.build_hold_verdict(reason, st, now_unix);
+        }
+
+        if escalations_in_window > self.budget.max_escalations_per_window {
+            let reason = format!(
+                "human_escalation_window_budget_exceeded:count={escalations_in_window}>max={}",
+                self.budget.max_escalations_per_window
+            );
+            st.hold_latched = true;
+            st.hold_reason = Some(reason.clone());
+            return self.build_hold_verdict(reason, st, now_unix);
+        }
+
+        if st.hold_latched {
+            let reason = st
+                .hold_reason
+                .clone()
+                .unwrap_or_else(|| "human_escalation_hold_latched".into());
+            return self.build_hold_verdict(reason, st, now_unix);
+        }
+
+        HumanEscalationVerdict {
+            allowed: true,
+            status: HumanEscalationStatus::Nominal,
+            reason: "OK".into(),
+            escalations_in_window,
+            max_escalations_per_window: self.budget.max_escalations_per_window,
+            pending_escalations: st.pending.len(),
+            oldest_pending_age_secs,
+            review_sla_secs: self.budget.review_sla_secs,
+        }
+    }
+}
+
+impl HumanEscalationController for HumanEscalationWindowTracker {
+    fn budget(&self) -> &HumanEscalationBudget {
+        &self.budget
+    }
+
+    fn record_escalation(&self, escalation_id: &str, now_unix: i64) -> HumanEscalationVerdict {
+        let Ok(mut st) = self.state.lock() else {
+            return HumanEscalationVerdict {
+                allowed: false,
+                status: HumanEscalationStatus::Hold,
+                reason: "FAIL_CLOSED: human escalation tracker lock poisoned".into(),
+                escalations_in_window: 0,
+                max_escalations_per_window: self.budget.max_escalations_per_window,
+                pending_escalations: 0,
+                oldest_pending_age_secs: 0,
+                review_sla_secs: self.budget.review_sla_secs,
+            };
+        };
+
+        let trimmed = escalation_id.trim();
+        if trimmed.is_empty() {
+            st.hold_latched = true;
+            st.hold_reason = Some("invalid_escalation_id".into());
+            return self.build_hold_verdict("invalid_escalation_id".into(), &st, now_unix);
+        }
+
+        if now_unix >= 0 {
+            st.window_events.push_back(now_unix);
+            // Preserva o timestamp original em duplicatas para impedir reset artificial do SLA.
+            st.pending.entry(trimmed.to_owned()).or_insert(now_unix);
+        }
+        self.evaluate_locked(&mut st, now_unix)
+    }
+
+    fn resolve_escalation(&self, escalation_id: &str) -> Result<bool, String> {
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| "FAIL_CLOSED: human escalation tracker lock poisoned".to_string())?;
+        Ok(st.pending.remove(escalation_id.trim()).is_some())
+    }
+
+    fn evaluate_admission(&self, now_unix: i64) -> HumanEscalationVerdict {
+        let Ok(mut st) = self.state.lock() else {
+            return HumanEscalationVerdict {
+                allowed: false,
+                status: HumanEscalationStatus::Hold,
+                reason: "FAIL_CLOSED: human escalation tracker lock poisoned".into(),
+                escalations_in_window: 0,
+                max_escalations_per_window: self.budget.max_escalations_per_window,
+                pending_escalations: 0,
+                oldest_pending_age_secs: 0,
+                review_sla_secs: self.budget.review_sla_secs,
+            };
+        };
+        self.evaluate_locked(&mut st, now_unix)
+    }
+
+    fn release_hold(&self, now_unix: i64) -> Result<HumanEscalationVerdict, String> {
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| "FAIL_CLOSED: human escalation tracker lock poisoned".to_string())?;
+        self.budget.validate()?;
+        if now_unix < 0 {
+            return Err(format!("FAIL_CLOSED: negative_unix_timestamp:{now_unix}"));
+        }
+        self.evict_expired_window_events(&mut st, now_unix);
+        let escalations_in_window = u32::try_from(st.window_events.len()).unwrap_or(u32::MAX);
+        let oldest_pending_age_secs = Self::oldest_pending_age_secs(&st.pending, now_unix);
+        if !st.pending.is_empty() && oldest_pending_age_secs > self.budget.review_sla_secs {
+            return Err(format!(
+                "FAIL_CLOSED: não é possível liberar HOLD com SLA de revisão humana excedido ({oldest_pending_age_secs}s > {}s)",
+                self.budget.review_sla_secs
+            ));
+        }
+        if escalations_in_window > self.budget.max_escalations_per_window {
+            return Err(format!(
+                "FAIL_CLOSED: não é possível liberar HOLD com orçamento de janela excedido ({escalations_in_window} > {})",
+                self.budget.max_escalations_per_window
+            ));
+        }
+        st.hold_latched = false;
+        st.hold_reason = None;
+        Ok(self.evaluate_locked(&mut st, now_unix))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn human_escalation_window_budget_transitions_to_hold_and_recovers_after_window() {
+        let tracker = HumanEscalationWindowTracker::new(HumanEscalationBudget {
+            window_duration_secs: 100,
+            max_escalations_per_window: 2,
+            review_sla_secs: 60,
+        });
+
+        let v0 = tracker.evaluate_admission(1_000);
+        assert!(v0.allowed);
+        assert_eq!(v0.status, HumanEscalationStatus::Nominal);
+
+        let v1 = tracker.record_escalation("esc-1", 1_010);
+        assert!(v1.allowed);
+        assert_eq!(v1.escalations_in_window, 1);
+
+        let v2 = tracker.record_escalation("esc-2", 1_020);
+        assert!(v2.allowed);
+        assert_eq!(v2.escalations_in_window, 2);
+
+        // 3ª escalação dentro da mesma janela estoura max_escalations_per_window=2 -> HOLD.
+        let v3 = tracker.record_escalation("esc-3", 1_030);
+        assert!(!v3.allowed);
+        assert_eq!(v3.status, HumanEscalationStatus::Hold);
+        assert!(v3
+            .reason
+            .contains("human_escalation_window_budget_exceeded"));
+
+        // Resolver pendências sem esperar a janela não permite liberar HOLD antes do vencimento.
+        assert!(tracker.resolve_escalation("esc-1").unwrap());
+        assert!(tracker.resolve_escalation("esc-2").unwrap());
+        assert!(tracker.resolve_escalation("esc-3").unwrap());
+        assert!(tracker.release_hold(1_040).is_err());
+
+        // Após a janela expirar, release_hold explícito restaura Nominal.
+        let released = tracker.release_hold(1_200).unwrap();
+        assert!(released.allowed);
+        assert_eq!(released.status, HumanEscalationStatus::Nominal);
+    }
+
+    #[test]
+    fn human_escalation_sla_breach_latches_hold_until_resolved_and_released() {
+        let tracker = HumanEscalationWindowTracker::new(HumanEscalationBudget {
+            window_duration_secs: 300,
+            max_escalations_per_window: 5,
+            review_sla_secs: 60,
+        });
+
+        let v1 = tracker.record_escalation("esc-sla-1", 1_000);
+        assert!(v1.allowed);
+
+        // Dentro do SLA (60s): continua Nominal.
+        let within = tracker.evaluate_admission(1_060);
+        assert!(within.allowed);
+
+        // Acima do SLA (61s): transita para HOLD fail-closed.
+        let breached = tracker.evaluate_admission(1_061);
+        assert!(!breached.allowed);
+        assert_eq!(breached.status, HumanEscalationStatus::Hold);
+        assert!(breached.reason.contains("human_review_sla_exceeded"));
+        assert_eq!(breached.oldest_pending_age_secs, 61);
+
+        // Sem resolver a pendência, release_hold falha fechado.
+        assert!(tracker.release_hold(1_062).is_err());
+
+        // Após revisão humana e liberação explícita, retorna a Nominal.
+        assert!(tracker.resolve_escalation("esc-sla-1").unwrap());
+        let released = tracker.release_hold(1_065).unwrap();
+        assert!(released.allowed);
+        assert_eq!(released.status, HumanEscalationStatus::Nominal);
+    }
+
+    #[test]
+    fn human_escalation_degenerate_config_and_clock_regression_fail_closed() {
+        let bad = HumanEscalationWindowTracker::new(HumanEscalationBudget {
+            window_duration_secs: 0,
+            max_escalations_per_window: 2,
+            review_sla_secs: 60,
+        });
+        let v_bad = bad.evaluate_admission(1_000);
+        assert!(!v_bad.allowed);
+        assert_eq!(v_bad.status, HumanEscalationStatus::Hold);
+
+        let tracker = HumanEscalationWindowTracker::new(HumanEscalationBudget::default());
+        assert!(tracker.evaluate_admission(2_000).allowed);
+        let v_regress = tracker.evaluate_admission(1_900);
+        assert!(!v_regress.allowed);
+        assert_eq!(v_regress.status, HumanEscalationStatus::Hold);
+        assert!(v_regress
+            .reason
+            .contains("human_escalation_clock_regression"));
     }
 }

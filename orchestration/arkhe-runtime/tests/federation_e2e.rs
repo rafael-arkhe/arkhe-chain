@@ -5610,3 +5610,170 @@ async fn test_seam_s7_cascade_revocation_survives_runtime_restart() {
     rpc_server.abort();
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn l10_coordinator_transitions_to_hold_on_human_escalation_window_budget_exhaustion() {
+    use arkhe_runtime::federation::{HumanEscalationBudget, HumanEscalationStatus};
+
+    let (cfg, gateway_key, _, _, _, _) = spawn_mesh(false, false).await;
+    let coord = FederationCoordinator::try_new(cfg)
+        .expect("coordenador L10 deve inicializar")
+        .with_human_escalation_budget(HumanEscalationBudget {
+            window_duration_secs: 300,
+            max_escalations_per_window: 2,
+            review_sla_secs: 120,
+        });
+
+    let gate = test_gate();
+    let store = InMemoryEvidenceStore::default();
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let executor = CountingExecutor {
+        calls: exec_calls.clone(),
+    };
+    let policy = PolicyBinding {
+        policy_id: "fed-policy-v1".into(),
+        version: 1,
+        policy_digest: Digest32([0x55; 32]),
+    };
+
+    let telemetry_sk = test_telemetry_signing_key();
+    let telemetry_vk = telemetry_sk.verifying_key();
+
+    // 1. Execução nominal dentro do orçamento emite AuthorityToken e executa E_EXEC.
+    let intent_1 = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    let telemetry_1 = signed_host_telemetry(&intent_1, &telemetry_sk);
+    let outcome_1 = coord
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            intent_1,
+            &telemetry_1,
+            &telemetry_vk,
+        )
+        .await
+        .expect("execução dentro do orçamento de escalação deve suceder");
+    assert!(!outcome_1.authority_token.token_id.is_empty());
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
+
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+
+    // 2. Duas escalações dentro do teto da janela (max=2) mantêm estado Nominal.
+    assert!(coord.record_human_escalation("esc-win-1", now_unix).allowed);
+    assert!(coord.record_human_escalation("esc-win-2", now_unix).allowed);
+
+    // 3. Terceira escalação estoura o orçamento de janela -> transição fail-closed para HOLD.
+    let verdict = coord.record_human_escalation("esc-win-3", now_unix);
+    assert!(!verdict.allowed);
+    assert_eq!(verdict.status, HumanEscalationStatus::Hold);
+    assert!(verdict
+        .reason
+        .contains("human_escalation_window_budget_exceeded"));
+
+    // 4. Nova emissão de AuthorityToken / E_EXEC é bloqueada fail-closed e persiste HOLD L10.
+    let mut intent_2 = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    intent_2.request_identity = vec![0x91u8; 32];
+    sign_work_intent(&mut intent_2, &gateway_key);
+    let telemetry_2 = signed_host_telemetry(&intent_2, &telemetry_sk);
+    let err = coord
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            intent_2,
+            &telemetry_2,
+            &telemetry_vk,
+        )
+        .await
+        .expect_err("estouro do orçamento de escalação humana deve bloquear AuthorityToken/E_EXEC");
+    assert_eq!(err.error_code(), "HUMAN_ESCALATION_HOLD");
+    assert!(
+        matches!(err, FederationError::HumanEscalationHold { .. }),
+        "erro esperado: HumanEscalationHold, obtido: {err:?}"
+    );
+    assert_eq!(
+        exec_calls.load(Ordering::SeqCst),
+        1,
+        "nenhum E_EXEC adicional pode ocorrer após transição para HOLD"
+    );
+
+    let active_hold = coord
+        .active_quarantine(now_unix)
+        .expect("transição para HOLD deve ser persistida no QuarantineLedgerStore");
+    assert_eq!(active_hold.ood_hold_state, OodHoldState::OodHold as i32);
+    assert!(active_hold.reason.contains("human_escalation_hold:"));
+}
+
+#[tokio::test]
+async fn l10_coordinator_transitions_to_hold_on_human_review_sla_exceeded() {
+    use arkhe_runtime::federation::HumanEscalationBudget;
+
+    let (cfg, gateway_key, _, _, _, _) = spawn_mesh(false, false).await;
+    let coord = FederationCoordinator::try_new(cfg)
+        .expect("coordenador L10 deve inicializar")
+        .with_human_escalation_budget(HumanEscalationBudget {
+            window_duration_secs: 300,
+            max_escalations_per_window: 5,
+            review_sla_secs: 60,
+        });
+
+    let gate = test_gate();
+    let store = InMemoryEvidenceStore::default();
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let executor = CountingExecutor {
+        calls: exec_calls.clone(),
+    };
+    let policy = PolicyBinding {
+        policy_id: "fed-policy-v1".into(),
+        version: 1,
+        policy_digest: Digest32([0x55; 32]),
+    };
+
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+
+    // Registra uma escalação pendente há 120s (excedendo review_sla_secs = 60s sem revisão humana).
+    let recorded = coord.record_human_escalation("esc-sla-overdue", now_unix - 120);
+    assert!(recorded.allowed);
+
+    // Ao tentar emitir novo AuthorityToken / E_EXEC, o SLA vencido dispara HOLD fail-closed.
+    let telemetry_sk = test_telemetry_signing_key();
+    let telemetry_vk = telemetry_sk.verifying_key();
+    let intent = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    let telemetry = signed_host_telemetry(&intent, &telemetry_sk);
+    let err = coord
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            intent,
+            &telemetry,
+            &telemetry_vk,
+        )
+        .await
+        .expect_err("SLA de revisão humana excedido deve bloquear AuthorityToken/E_EXEC");
+    assert_eq!(err.error_code(), "HUMAN_ESCALATION_HOLD");
+    assert!(
+        err.to_string().contains("human_review_sla_exceeded"),
+        "mensagem deve apontar estouro do SLA de revisão humana: {err}"
+    );
+    assert_eq!(
+        exec_calls.load(Ordering::SeqCst),
+        0,
+        "nenhuma execução E_EXEC pode ser despachada com SLA vencido"
+    );
+
+    let active_hold = coord
+        .active_quarantine(now_unix)
+        .expect("HOLD por SLA vencido deve ser persistido no QuarantineLedgerStore");
+    assert_eq!(active_hold.ood_hold_state, OodHoldState::OodHold as i32);
+    assert!(active_hold.reason.contains("human_review_sla_exceeded"));
+}

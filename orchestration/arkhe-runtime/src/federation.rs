@@ -17,8 +17,12 @@ pub use crate::effect_ledger::{
     QuarantineLedgerStore, QuarantineOrderSnapshot,
 };
 use crate::emergent_aggregator::{
-    CorrelatedAuditSink, EmergentEffectAggregator, EmergentPolicyBudget,
-    FleetEmergentEffectAggregator, InMemoryCorrelatedAuditSink, NdjsonCorrelatedAuditSink,
+    CorrelatedAuditSink, EmergentEffectAggregator, FleetEmergentEffectAggregator,
+    InMemoryCorrelatedAuditSink, NdjsonCorrelatedAuditSink,
+};
+pub use crate::emergent_aggregator::{
+    EmergentPolicyBudget, HumanEscalationBudget, HumanEscalationController, HumanEscalationStatus,
+    HumanEscalationVerdict, HumanEscalationWindowTracker,
 };
 use crate::evm_governance_hub::{
     EvmGovernanceHubClient, EvmHubAddresses, FleetOodDemotionReporter,
@@ -184,6 +188,7 @@ pub struct FederationCoordinator {
     round_counter: AtomicU64,
     audit_sink: Arc<dyn CorrelatedAuditSink>,
     emergent_aggregator: Arc<dyn EmergentEffectAggregator>,
+    human_escalation_controller: Arc<dyn HumanEscalationController>,
     acal_monitor: Arc<dyn AcalMonitor>,
     instance_calibration_errors_e6: Mutex<HashMap<String, u64>>,
     max_acal_calibration_error_e6: u64,
@@ -305,12 +310,18 @@ impl FederationCoordinator {
         let local_workload_identity = default_runtime_workload_identity(&config.instance_id);
         let trusted_workloads = vec![local_workload_identity.clone()];
 
+        let emergent_policy_budget = config.emergent_policy_budget.clone();
+        let human_escalation_budget = emergent_policy_budget.human_escalation.clone();
+
         Ok(Self {
             config,
             round_counter: AtomicU64::new(1),
             audit_sink: Arc::new(InMemoryCorrelatedAuditSink::new()),
             emergent_aggregator: Arc::new(FleetEmergentEffectAggregator::new(
-                EmergentPolicyBudget::default(),
+                emergent_policy_budget,
+            )),
+            human_escalation_controller: Arc::new(HumanEscalationWindowTracker::new(
+                human_escalation_budget,
             )),
             acal_monitor: Arc::new(AcalMonitorService::new()),
             instance_calibration_errors_e6: Mutex::new(HashMap::new()),
@@ -901,6 +912,142 @@ impl FederationCoordinator {
     ) -> Self {
         self.emergent_aggregator = aggregator;
         self
+    }
+
+    /// Configura o [`HumanEscalationBudget`] fail-closed do coordenador L10.
+    #[must_use]
+    pub fn with_human_escalation_budget(mut self, budget: HumanEscalationBudget) -> Self {
+        self.human_escalation_controller = Arc::new(HumanEscalationWindowTracker::new(budget));
+        self
+    }
+
+    /// Injeta um [`HumanEscalationController`] compartilhado entre instâncias do coordenador L10.
+    #[must_use]
+    pub fn with_human_escalation_controller(
+        mut self,
+        controller: Arc<dyn HumanEscalationController>,
+    ) -> Self {
+        self.human_escalation_controller = controller;
+        self
+    }
+
+    /// Registra uma escalação humana na janela ativa do coordenador L10 e retorna o veredito.
+    #[must_use]
+    pub fn record_human_escalation(
+        &self,
+        escalation_id: &str,
+        now_unix: i64,
+    ) -> HumanEscalationVerdict {
+        self.human_escalation_controller
+            .record_escalation(escalation_id, now_unix)
+    }
+
+    /// Marca uma escalação humana pendente como revisada/resolvida.
+    pub fn resolve_human_escalation(&self, escalation_id: &str) -> Result<bool, String> {
+        self.human_escalation_controller
+            .resolve_escalation(escalation_id)
+    }
+
+    /// Avalia o estado atual do orçamento de janela e SLA de revisão humana.
+    #[must_use]
+    pub fn evaluate_human_escalation_budget(&self, now_unix: i64) -> HumanEscalationVerdict {
+        self.human_escalation_controller
+            .evaluate_admission(now_unix)
+    }
+
+    /// Libera explicitamente o `HOLD` de escalação humana quando janela e SLA estiverem saudáveis.
+    pub fn release_human_escalation_hold(
+        &self,
+        now_unix: i64,
+    ) -> Result<HumanEscalationVerdict, String> {
+        self.human_escalation_controller.release_hold(now_unix)
+    }
+
+    async fn enforce_human_escalation_budget<S: EvidenceCommitter>(
+        &self,
+        store: &S,
+        correlation_id: &str,
+        intent_digest: [u8; 32],
+        policy_digest: Digest32,
+        now_unix: i64,
+    ) -> Result<(), FederationError> {
+        let verdict = self
+            .human_escalation_controller
+            .evaluate_admission(now_unix);
+        if verdict.allowed && verdict.status == HumanEscalationStatus::Nominal {
+            return Ok(());
+        }
+
+        let hold_reason = format!("human_escalation_hold:{}", verdict.reason);
+        let mut order = NetworkQuarantineOrder {
+            protocol_version: PROTOCOL_VERSION.into(),
+            order_id: format!("human-esc-hold-{}", Uuid::new_v4()),
+            issuer_hub_id: self.config.instance_id.clone(),
+            region_id: self.config.region_id.clone(),
+            reason: hold_reason.clone(),
+            coherence_score_e6: 0,
+            threshold_e6: 1_000_000,
+            issued_at_unix: now_unix,
+            expires_at_unix: now_unix.saturating_add(verdict.review_sla_secs.max(300) as i64),
+            attestations: vec![],
+            canonical_digest: Vec::new(),
+            signer_public_key: Vec::new(),
+            signature: Vec::new(),
+            ood_hold_state: OodHoldState::OodHold as i32,
+        };
+        let order_digest = sign_quarantine_order(&mut order, &self.config.runtime_signing_key);
+        let snapshot = quarantine_order_to_snapshot(&order);
+        let _ = self
+            .quarantine_ledger
+            .append_batch_async(vec![
+                QuarantineLedgerOp::Prepare {
+                    order: snapshot,
+                    required_peer_hub_ids: Vec::new(),
+                    now_unix,
+                },
+                QuarantineLedgerOp::Transition {
+                    order_id: order.order_id.clone(),
+                    to_state: EffectLedgerState::Execute,
+                    pending_peer_hub_ids: Vec::new(),
+                    acked_peer_hub_ids: Vec::new(),
+                    receipt_digest: None,
+                    reason: None,
+                    now_unix,
+                },
+                QuarantineLedgerOp::Transition {
+                    order_id: order.order_id.clone(),
+                    to_state: EffectLedgerState::ReconciliationRequired,
+                    pending_peer_hub_ids: Vec::new(),
+                    acked_peer_hub_ids: Vec::new(),
+                    receipt_digest: None,
+                    reason: Some(hold_reason),
+                    now_unix,
+                },
+            ])
+            .await;
+        let ood_epoch =
+            u64::try_from(order.issued_at_unix.max(0)).unwrap_or(0) / FLEET_OOD_EPOCH_WINDOW_SECS;
+        let _ = self
+            .report_fleet_ood_shift_if_configured(&order.order_id, order_digest, ood_epoch)
+            .await;
+
+        let err = FederationError::HumanEscalationHold {
+            reason: verdict.reason,
+            pending_escalations: verdict.pending_escalations,
+            max_escalations_per_window: verdict.max_escalations_per_window,
+            review_sla_secs: verdict.review_sla_secs,
+        };
+        self.record_block(
+            store,
+            correlation_id,
+            intent_digest,
+            policy_digest,
+            "human_escalation_budget",
+            err.error_code(),
+            &err.to_string(),
+        )
+        .await;
+        Err(err)
     }
 
     /// Injeta um [`AcalMonitor`] avaliado em modo fail-closed antes de assinar `AuthorityToken`.
@@ -1703,6 +1850,20 @@ impl FederationCoordinator {
             }
         }
 
+        // Layer 0b: Fail-closed HumanEscalationBudget check (transita para HOLD antes de AuthorityToken / E_EXEC).
+        {
+            let fallback_digest =
+                Digest32::blake3(b"AKG:FEDERATION:FALLBACK:v1\0", intent.prompt.as_bytes()).0;
+            self.enforce_human_escalation_budget(
+                store,
+                &correlation_id,
+                fallback_digest,
+                policy.policy_digest,
+                now_unix,
+            )
+            .await?;
+        }
+
         // Layer 1: Validate protocol version, canonical BLAKE3 digest, and Ed25519 signature.
         let intent_digest = match verify_work_intent(&intent, &self.config.gateway_verifying_key) {
             Ok(d) => d,
@@ -2407,6 +2568,16 @@ impl FederationCoordinator {
                 return Err(err);
             }
         };
+
+        // Layer 4b: Revalidação fail-closed de HumanEscalationBudget imediatamente antes de emitir AuthorityToken.
+        self.enforce_human_escalation_budget(
+            store,
+            &correlation_id,
+            intent_digest,
+            policy.policy_digest,
+            current_unix_secs(),
+        )
+        .await?;
 
         // Layer 4: Emit typed AuthorityToken conditioned on approved lean4-ffi FormalVerdict + CommitCertificate,
         // then authorize via ContainmentGate and commit provenance.
