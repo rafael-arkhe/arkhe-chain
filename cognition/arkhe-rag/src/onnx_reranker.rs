@@ -9,7 +9,7 @@ use ort::environment::Environment;
 use ort::session::Session;
 use ort::value::Tensor;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::retrieval::{
     normalize_sha256_hex, tokenize, AsyncReranker, Bm25Index, Hit, PinnedRerankerModel, Reranker,
@@ -44,7 +44,7 @@ enum OnnxInputMode {
 
 /// Reranker cross-encoder local executado via ONNX Runtime (`ort`) sobre artefato pinado por SHA-256.
 pub struct OnnxCrossEncoderReranker {
-    session: Mutex<Session>,
+    session: Arc<Mutex<Session>>,
     model_sha256: String,
     input_mode: OnnxInputMode,
     max_seq_len: usize,
@@ -115,7 +115,7 @@ impl OnnxCrossEncoderReranker {
         };
 
         Ok(Self {
-            session: Mutex::new(session),
+            session: Arc::new(Mutex::new(session)),
             model_sha256: verified_sha256,
             input_mode,
             max_seq_len,

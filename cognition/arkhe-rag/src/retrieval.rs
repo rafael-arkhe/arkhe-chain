@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Comprimento padrão máximo de sequência para modelos cross-encoder.
@@ -417,6 +417,47 @@ struct TenantChaffWindow {
     admitted_count: usize,
     content_hashes: BTreeMap<[u8; 32], usize>,
     near_dup_hashes: BTreeMap<[u8; 32], usize>,
+}
+
+/// Delta de admissão em estágio (`O(|batch|)`) aplicado atomicamente a [`TenantChaffWindow`]
+/// apenas quando todos os chunks do lote passam pelas validações anti-chaff e anti-duplicação.
+#[allow(dead_code)]
+#[derive(Debug, Default)]
+struct TenantChaffAdmissionDelta {
+    admitted_count: usize,
+    content_hash_increments: BTreeMap<[u8; 32], usize>,
+    near_dup_hash_increments: BTreeMap<[u8; 32], usize>,
+}
+
+#[allow(dead_code)]
+impl TenantChaffAdmissionDelta {
+    fn stage_content_hash(&mut self, window: Option<&TenantChaffWindow>, hash: [u8; 32]) -> usize {
+        let delta = self.content_hash_increments.entry(hash).or_insert(0);
+        *delta += 1;
+        window
+            .and_then(|w| w.content_hashes.get(&hash).copied())
+            .unwrap_or(0)
+            + *delta
+    }
+
+    fn stage_near_dup_hash(&mut self, window: Option<&TenantChaffWindow>, hash: [u8; 32]) -> usize {
+        let delta = self.near_dup_hash_increments.entry(hash).or_insert(0);
+        *delta += 1;
+        window
+            .and_then(|w| w.near_dup_hashes.get(&hash).copied())
+            .unwrap_or(0)
+            + *delta
+    }
+
+    fn apply_to(self, window: &mut TenantChaffWindow) {
+        window.admitted_count += self.admitted_count;
+        for (hash, inc) in self.content_hash_increments {
+            *window.content_hashes.entry(hash).or_insert(0) += inc;
+        }
+        for (hash, inc) in self.near_dup_hash_increments {
+            *window.near_dup_hashes.entry(hash).or_insert(0) += inc;
+        }
+    }
 }
 
 /// Guarda determinística de ingestão/recuperação anti-chaff e anti-duplicação por tenant.
@@ -983,6 +1024,37 @@ pub trait CrossEncoderTransport: Send + Sync {
     fn score(&self, request: &CrossEncoderRequest) -> Result<CrossEncoderResponse, String>;
 }
 
+/// Pool limitado de conexões TCP HTTP/1.1 keep-alive reutilizáveis para [`CrossEncoderHttpReranker`].
+#[allow(dead_code)]
+struct KeepAliveHttpPool {
+    idle: Mutex<Vec<TcpStream>>,
+    max_idle: usize,
+}
+
+#[allow(dead_code)]
+impl KeepAliveHttpPool {
+    const DEFAULT_MAX_IDLE: usize = 8;
+
+    fn new(max_idle: usize) -> Self {
+        Self {
+            idle: Mutex::new(Vec::new()),
+            max_idle: max_idle.max(1),
+        }
+    }
+
+    fn take(&self) -> Option<TcpStream> {
+        self.idle.lock().ok()?.pop()
+    }
+
+    fn put(&self, stream: TcpStream) {
+        if let Ok(mut guard) = self.idle.lock() {
+            if guard.len() < self.max_idle {
+                guard.push(stream);
+            }
+        }
+    }
+}
+
 /// Reranker HTTP opcional para serviços cross-encoder.
 ///
 /// Por padrão opera em modo **fail-closed** (`fallback: None`): qualquer erro de rede,
@@ -996,6 +1068,8 @@ pub struct CrossEncoderHttpReranker {
     bearer_token: Option<String>,
     transport: Option<Arc<dyn CrossEncoderTransport>>,
     fallback: Option<Arc<dyn Reranker>>,
+    #[allow(dead_code)]
+    pool: Arc<KeepAliveHttpPool>,
 }
 
 impl CrossEncoderHttpReranker {
@@ -1015,6 +1089,7 @@ impl CrossEncoderHttpReranker {
             bearer_token: None,
             transport: None,
             fallback: None,
+            pool: Arc::new(KeepAliveHttpPool::new(KeepAliveHttpPool::DEFAULT_MAX_IDLE)),
         })
     }
 
@@ -1209,6 +1284,18 @@ impl Reranker for CrossEncoderHttpReranker {
                 None => Err(err),
             },
         }
+    }
+}
+
+#[async_trait]
+impl AsyncReranker for CrossEncoderHttpReranker {
+    async fn rerank_async(
+        &self,
+        query: &str,
+        hits: Vec<Hit>,
+        index: &Bm25Index,
+    ) -> Result<Vec<Hit>, String> {
+        self.rerank(query, hits, index)
     }
 }
 
