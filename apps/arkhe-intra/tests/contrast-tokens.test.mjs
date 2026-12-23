@@ -608,3 +608,154 @@ test('WCAG 2.2 SC 1.4.11: .draft-template-pill and .billing-segmented borders us
     );
   }
 });
+
+function parsePxValue(rawValue, context) {
+  assert.ok(rawValue, `${context} must declare a pixel dimension`);
+  const match = rawValue.trim().match(/^(\d+(?:\.\d+)?)px$/i);
+  assert.ok(match, `${context} must be declared in px, got "${rawValue}"`);
+  return Number(match[1]);
+}
+
+test('WCAG 2.2 SC 1.4.11: billing/auditoria/equipe/credentials borders >= 3:1', () => {
+  const auditoriaRules = parseTopLevelRules(
+    readFileSync(join(root, 'app/auditoria.css'), 'utf8'),
+  );
+  const equipeRules = parseTopLevelRules(
+    readFileSync(join(root, 'app/equipe.css'), 'utf8'),
+  );
+
+  const borderCases = [
+    {
+      file: 'billing.css',
+      rules: billingRules,
+      selector: '.billing-alert-remove-btn',
+      prop: 'border',
+      expectedToken: 'var(--arkhe-input-border)',
+      lightSurfaces: ['#ffffff'],
+      darkSurfaces: ['var(--arkhe-surface-lowest)'],
+    },
+    {
+      file: 'billing.css',
+      rules: billingRules,
+      selector: '.billing-alert-remove-btn:hover:not(:disabled)',
+      prop: 'border-color',
+      expectedToken: 'var(--arkhe-fail)',
+      lightSurfaces: ['#fef2f2', '#ffffff'],
+      darkSurfaces: ['var(--arkhe-fail-bg)', 'var(--arkhe-surface-lowest)'],
+    },
+    {
+      file: 'auditoria.css',
+      rules: auditoriaRules,
+      selector: '.auditoria-format-option',
+      prop: 'border',
+      expectedToken: 'var(--arkhe-input-border)',
+      lightSurfaces: ['#ffffff', '#f5f8ff'],
+      darkSurfaces: ['var(--arkhe-surface-lowest)'],
+    },
+    {
+      file: 'equipe.css',
+      rules: equipeRules,
+      selector: '.equipe-action-btn',
+      prop: 'border',
+      expectedToken: 'var(--arkhe-input-border)',
+      lightSurfaces: ['#ffffff', '#f2f4fa'],
+      darkSurfaces: ['var(--arkhe-surface-lowest)'],
+    },
+    {
+      file: 'equipe.css',
+      rules: equipeRules,
+      selector: '.equipe-action-btn.danger',
+      prop: 'border-color',
+      expectedToken: 'var(--arkhe-fail)',
+      lightSurfaces: ['#ffffff', '#ffdad6'],
+      darkSurfaces: ['var(--arkhe-fail-bg)', 'var(--arkhe-surface-lowest)'],
+    },
+    {
+      file: 'credentials.css',
+      rules: credentialsRules,
+      selector: '.directory-copy-btn:hover',
+      prop: 'border-color',
+      expectedToken: 'var(--arkhe-input-border)',
+      lightSurfaces: ['#eef2fb', '#ffffff'],
+      darkSurfaces: ['var(--arkhe-surface-lowest)'],
+    },
+  ];
+
+  for (const item of borderCases) {
+    const rule = item.rules.get(item.selector);
+    assert.ok(rule, `${item.file} must define ${item.selector}`);
+
+    const rawDecl = rule.get(item.prop);
+    assert.ok(rawDecl, `${item.file} ${item.selector} must declare ${item.prop}`);
+
+    const borderColorDecl =
+      item.prop === 'border' ? extractBorderColor(rawDecl) : rawDecl.trim();
+    assert.equal(
+      borderColorDecl,
+      item.expectedToken,
+      `${item.file} ${item.selector} ${item.prop} must use ${item.expectedToken}, got "${rawDecl}"`,
+    );
+
+    const lightBorderHex = resolveColor(borderColorDecl, lightTokens);
+    for (const surface of item.lightSurfaces) {
+      const surfaceHex = resolveColor(surface, lightTokens);
+      const ratio = contrastRatio(lightBorderHex, surfaceHex);
+      assert.ok(
+        ratio >= 3.0,
+        `${item.selector} (light) border ${lightBorderHex} vs ${surface} (${surfaceHex}) must be >= 3:1, got ${ratio.toFixed(2)}:1`,
+      );
+    }
+
+    const darkBorderHex = resolveColor(borderColorDecl, darkTokens);
+    for (const surface of item.darkSurfaces) {
+      const surfaceHex = resolveColor(surface, darkTokens);
+      const ratio = contrastRatio(darkBorderHex, surfaceHex);
+      assert.ok(
+        ratio >= 3.0,
+        `${item.selector} (dark) border ${darkBorderHex} vs ${surface} (${surfaceHex}) must be >= 3:1, got ${ratio.toFixed(2)}:1`,
+      );
+    }
+  }
+});
+
+test('WCAG 2.2 SC 2.5.8: .billing-toggle target height >= 24px', () => {
+  const toggleLabelRule = billingRules.get('.billing-toggle');
+  const toggleInputRule = billingRules.get('.billing-toggle input');
+  const toggleThumbRule = billingRules.get('.billing-toggle input::after');
+
+  assert.ok(toggleLabelRule, 'billing.css must define .billing-toggle');
+  assert.ok(toggleInputRule, 'billing.css must define .billing-toggle input');
+  assert.ok(toggleThumbRule, 'billing.css must define .billing-toggle input::after');
+
+  const labelMinHeight = parsePxValue(
+    toggleLabelRule.get('min-height'),
+    '.billing-toggle min-height',
+  );
+  assert.ok(
+    labelMinHeight >= 24,
+    `.billing-toggle min-height must be >= 24px (WCAG 2.2 SC 2.5.8), got ${labelMinHeight}px`,
+  );
+
+  const inputWidth = parsePxValue(toggleInputRule.get('width'), '.billing-toggle input width');
+  const inputHeight = parsePxValue(toggleInputRule.get('height'), '.billing-toggle input height');
+  assert.ok(
+    inputWidth >= 24,
+    `.billing-toggle input width must be >= 24px (WCAG 2.2 SC 2.5.8), got ${inputWidth}px`,
+  );
+  assert.ok(
+    inputHeight >= 24,
+    `.billing-toggle input height must be >= 24px (WCAG 2.2 SC 2.5.8), got ${inputHeight}px`,
+  );
+
+  const thumbHeight = parsePxValue(
+    toggleThumbRule.get('height'),
+    '.billing-toggle input::after height',
+  );
+  const thumbTop = parsePxValue(toggleThumbRule.get('top'), '.billing-toggle input::after top');
+  const expectedTop = (inputHeight - 2 - thumbHeight) / 2;
+  assert.equal(
+    thumbTop,
+    expectedTop,
+    `.billing-toggle input::after top must vertically center ${thumbHeight}px thumb in ${inputHeight}px track (expected ${expectedTop}px, got ${thumbTop}px)`,
+  );
+});
