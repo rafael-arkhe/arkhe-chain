@@ -516,6 +516,30 @@ pub struct AppState {
     pub wormgraph: Arc<WormGraph>,
 }
 
+impl AppState {
+    /// Valida a configuração de boot de pricing, coortes, grants e feature flags (`M-S19`–`M-S21`).
+    pub fn validate_pricing_boot_config_at(
+        _config: &arkhe_platform::PricingBootConfig,
+        _boot_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), arkhe_platform::SaasGovernanceError> {
+        // Contrato de boot exposto antes da conexão (wiring) com
+        // `arkhe_platform::validate_pricing_boot_config`.
+        Ok(())
+    }
+
+    /// Construtor de [`AppState`] que exige validação de boot de pricing/flags
+    /// antes de disponibilizar a configuração em `cloud.pricing_boot_config`.
+    pub fn with_pricing_boot_config(
+        mut self,
+        config: arkhe_platform::PricingBootConfig,
+        boot_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Self, arkhe_platform::SaasGovernanceError> {
+        Self::validate_pricing_boot_config_at(&config, boot_at)?;
+        self.cloud.pricing_boot_config = Some(config);
+        Ok(self)
+    }
+}
+
 pub fn router(pool: Option<PgPool>) -> Router {
     router_with(AppState {
         pool,

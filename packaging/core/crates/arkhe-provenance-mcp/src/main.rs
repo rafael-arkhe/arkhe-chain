@@ -770,6 +770,7 @@ async fn main() -> anyhow::Result<()> {
                         quota_alerts,
                         alert_email_relay_url,
                         billing_ledger,
+                        pricing_boot_config: None,
                         enforce_billing_status,
                         api_keys,
                         metrics: std::sync::Arc::clone(&metrics),
