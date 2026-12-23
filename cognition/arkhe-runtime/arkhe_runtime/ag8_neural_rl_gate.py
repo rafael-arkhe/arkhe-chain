@@ -16,6 +16,8 @@ Ancora os invariantes transversais da Arquitetura de Competência Algorítmica (
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -491,6 +493,593 @@ class Ag8NeuralRlGateProtocol(Protocol):
         ...
 
 
+def compute_ag8_decision_digest(
+    *,
+    algorithm_id: Ag8AlgorithmId,
+    family: Ag8AlgorithmFamily,
+    model_id: str,
+    status: Ag8GateStatus,
+    derived_epistemic_state: Ag8EpistemicState,
+    invariants_checked: tuple[str, ...],
+    reason_codes: tuple[str, ...],
+    artifact_hash: str | None = None,
+) -> str:
+    """Computa digest SHA-256 determinístico e separado por domínio para o veredito `A-G8`."""
+    payload = {
+        "domain": AG8_DECISION_DIGEST_DOMAIN,
+        "schema_version": AG8_SCHEMA_VERSION,
+        "gate_id": AG8_GATE_ID,
+        "algorithm_id": algorithm_id.value,
+        "family": family.value,
+        "model_id": model_id,
+        "status": status.value,
+        "derived_epistemic_state": derived_epistemic_state.value,
+        "invariants_checked": list(invariants_checked),
+        "reason_codes": list(reason_codes),
+        "artifact_hash": (artifact_hash or "").strip().lower(),
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def _has_valid_scope(
+    *,
+    property_id: str,
+    assumptions: tuple[str, ...],
+    artifact_hash: str,
+) -> bool:
+    """Valida o Seam `S2`: `property_id`, `assumptions` não vazias e `artifact_hash` SHA-256."""
+    if not isinstance(property_id, str) or not property_id.strip():
+        return False
+    if not assumptions or any(
+        not isinstance(item, str) or not item.strip() for item in assumptions
+    ):
+        return False
+    return _is_valid_sha256_hex(artifact_hash)
+
+
+def _has_non_empty_formal_proof_ref(formal_proof_ref: str | None) -> bool:
+    """Retorna True se houver referência não vazia a prova formal."""
+    return isinstance(formal_proof_ref, str) and bool(formal_proof_ref.strip())
+
+
+class Ag8NeuralRlGate:
+    """Portão fail-closed `A-G8` para admissão de modelos neurais e Deep RL (`A19–A23`).
+
+    Enforça:
+    - `A19` (NN): `NeuralVerificationArtifact` com `TORCHLEAN_VJP` ou `CROWN_LIRPA`;
+    - `A20` (CNN) e qualquer modelo robusto: `RobustnessVanillaGapReport` explícito e
+      aritmeticamente consistente (`AACA-I5`, `REJECTED_HIDDEN_ROBUSTNESS_COST`);
+    - `A21` (RNN): `RnnLongSequenceMemoryReport` acima do horizonte e limiar mínimos;
+    - `A22` (Transformer): `NeuralVerificationArtifact` com interpretação abstrata
+      parametrizada da atenção (`PARAMETERIZED_ATTENTION_ABSTRACT_INTERPRETATION`);
+    - `A23` (Deep RL): `RlPolicyVerification` formal ou probabilística stepwise/multi-step
+      antes de deploy (`AACA-I7`, `REJECTED_UNVERIFIED_POLICY`);
+    - Bloqueio de admissões baseadas apenas em acurácia limpa (`REJECTED_CLEAN_ACCURACY_ONLY`),
+      bloqueio de inferência entre gates (`AACA-I12`) e derivação automática de
+      `epistemic_state` (`AACA-I9`).
+    """
+
+    def __init__(
+        self,
+        *,
+        vanilla_gap_tolerance: Decimal = DEFAULT_VANILLA_GAP_TOLERANCE,
+        min_rnn_sequence_length: int = DEFAULT_MIN_RNN_SEQUENCE_LENGTH,
+        min_rnn_retention_accuracy: Decimal = DEFAULT_MIN_RNN_RETENTION_ACCURACY,
+        min_rl_probabilistic_safety: Decimal = DEFAULT_MIN_RL_PROBABILISTIC_SAFETY,
+    ) -> None:
+        tol = _coerce_decimal(vanilla_gap_tolerance, field_name="vanilla_gap_tolerance")
+        if tol < Decimal("0"):
+            raise Ag8GateError(
+                "vanilla_gap_tolerance não pode ser negativo.",
+                reason="invalid_vanilla_gap_tolerance",
+            )
+        if isinstance(min_rnn_sequence_length, bool) or min_rnn_sequence_length <= 0:
+            raise Ag8GateError(
+                "min_rnn_sequence_length deve ser um inteiro positivo.",
+                reason="invalid_min_rnn_sequence_length",
+            )
+        rnn_acc = _coerce_decimal(
+            min_rnn_retention_accuracy,
+            field_name="min_rnn_retention_accuracy",
+        )
+        if rnn_acc <= Decimal("0") or rnn_acc > Decimal("1"):
+            raise Ag8GateError(
+                "min_rnn_retention_accuracy deve estar no intervalo (0, 1].",
+                reason="out_of_range_min_rnn_retention_accuracy",
+            )
+        rl_prob = _coerce_decimal(
+            min_rl_probabilistic_safety,
+            field_name="min_rl_probabilistic_safety",
+        )
+        if rl_prob <= Decimal("0") or rl_prob > Decimal("1"):
+            raise Ag8GateError(
+                "min_rl_probabilistic_safety deve estar no intervalo (0, 1].",
+                reason="out_of_range_min_rl_probabilistic_safety",
+            )
+
+        self.vanilla_gap_tolerance = tol
+        self.min_rnn_sequence_length = min_rnn_sequence_length
+        self.min_rnn_retention_accuracy = rnn_acc
+        self.min_rl_probabilistic_safety = rl_prob
+
+    def _build_verdict(
+        self,
+        submission: Ag8ModelSubmission,
+        *,
+        admitted: bool,
+        status: Ag8GateStatus,
+        invariants_checked: tuple[str, ...],
+        derived_epistemic_state: Ag8EpistemicState,
+        reason_codes: tuple[str, ...],
+        detail: str,
+        artifact_hash: str | None = None,
+    ) -> Ag8GateVerdict:
+        digest = compute_ag8_decision_digest(
+            algorithm_id=submission.algorithm_id,
+            family=submission.family,
+            model_id=submission.model_id,
+            status=status,
+            derived_epistemic_state=derived_epistemic_state,
+            invariants_checked=invariants_checked,
+            reason_codes=reason_codes,
+            artifact_hash=artifact_hash,
+        )
+        return Ag8GateVerdict(
+            admitted=admitted,
+            status=status,
+            algorithm_id=submission.algorithm_id,
+            family=submission.family,
+            model_id=submission.model_id,
+            invariants_checked=invariants_checked,
+            derived_epistemic_state=derived_epistemic_state,
+            reason_codes=reason_codes,
+            detail=detail,
+            decision_digest_sha256=digest,
+        )
+
+    def _invariants_for(self, submission: Ag8ModelSubmission) -> tuple[str, ...]:
+        invariants: list[str] = ["AACA-I9", "AACA-I12", "SEAM-S2"]
+        if submission.algorithm_id is Ag8AlgorithmId.A23_DEEP_RL:
+            invariants.append("AACA-I7")
+        else:
+            invariants.append("AACA-I6")
+            if submission.algorithm_id is Ag8AlgorithmId.A20_CNN or submission.is_robust_model:
+                invariants.append("AACA-I5")
+            if submission.algorithm_id is Ag8AlgorithmId.A21_RNN:
+                invariants.append("A21-RNN-LONG-MEMORY")
+        return tuple(invariants)
+
+    def _validate_neural_artifact(
+        self,
+        algorithm_id: Ag8AlgorithmId,
+        artifact: NeuralVerificationArtifact,
+    ) -> tuple[Ag8GateStatus, tuple[str, ...], str] | None:
+        if not _has_valid_scope(
+            property_id=artifact.property_id,
+            assumptions=artifact.assumptions,
+            artifact_hash=artifact.artifact_hash,
+        ) or not (isinstance(artifact.verifier_version, str) and artifact.verifier_version.strip()):
+            return (
+                Ag8GateStatus.REJECTED_UNSCOPED_PROOF,
+                ("REJECTED_UNSCOPED_PROOF", "SEAM-S2"),
+                "Artefato neural sem escopo completo (property_id, assumptions, verifier_version e artifact_hash SHA-256).",
+            )
+
+        if not artifact.verified:
+            return (
+                Ag8GateStatus.REJECTED_INVALID_VERIFICATION_ARTIFACT,
+                ("REJECTED_INVALID_VERIFICATION_ARTIFACT", "AACA-I6", "artifact_not_verified"),
+                "Artefato neural não foi marcado como verificado.",
+            )
+
+        if algorithm_id is Ag8AlgorithmId.A19_NEURAL_NETWORK and artifact.method not in (
+            NeuralVerificationMethod.TORCHLEAN_VJP,
+            NeuralVerificationMethod.CROWN_LIRPA,
+        ):
+            return (
+                Ag8GateStatus.REJECTED_INVALID_VERIFICATION_ARTIFACT,
+                ("REJECTED_INVALID_VERIFICATION_ARTIFACT", "AACA-I6", "unsupported_method_for_a19"),
+                "A19 (NN) exige verification_artifact TorchLean VJP ou CROWN-LiRPA.",
+            )
+
+        if (
+            algorithm_id is Ag8AlgorithmId.A22_TRANSFORMER
+            and artifact.method
+            is not NeuralVerificationMethod.PARAMETERIZED_ATTENTION_ABSTRACT_INTERPRETATION
+        ):
+            return (
+                Ag8GateStatus.REJECTED_INVALID_VERIFICATION_ARTIFACT,
+                (
+                    "REJECTED_INVALID_VERIFICATION_ARTIFACT",
+                    "AACA-I6",
+                    "a22_requires_attention_abstract_interpretation",
+                ),
+                "A22 (Transformer) exige interpretação abstrata parametrizada da atenção.",
+            )
+
+        if artifact.method is NeuralVerificationMethod.TORCHLEAN_VJP:
+            if artifact.vjp_soundness_bound is None or artifact.vjp_soundness_bound < Decimal("0"):
+                return (
+                    Ag8GateStatus.REJECTED_INVALID_VERIFICATION_ARTIFACT,
+                    (
+                        "REJECTED_INVALID_VERIFICATION_ARTIFACT",
+                        "AACA-I6",
+                        "missing_vjp_soundness_bound",
+                    ),
+                    "Artefato TorchLean VJP exige vjp_soundness_bound >= 0.",
+                )
+        elif artifact.method is NeuralVerificationMethod.CROWN_LIRPA:
+            if artifact.crown_lirpa_epsilon is None or artifact.crown_lirpa_epsilon <= Decimal("0"):
+                return (
+                    Ag8GateStatus.REJECTED_INVALID_VERIFICATION_ARTIFACT,
+                    (
+                        "REJECTED_INVALID_VERIFICATION_ARTIFACT",
+                        "AACA-I6",
+                        "missing_crown_lirpa_epsilon",
+                    ),
+                    "Artefato CROWN-LiRPA exige crown_lirpa_epsilon > 0.",
+                )
+        elif (
+            artifact.method
+            is NeuralVerificationMethod.PARAMETERIZED_ATTENTION_ABSTRACT_INTERPRETATION
+        ):
+            if (
+                artifact.attention_head_count is None
+                or artifact.attention_head_count < 1
+                or artifact.attention_perturbation_radius is None
+                or artifact.attention_perturbation_radius <= Decimal("0")
+                or artifact.max_attention_drift is None
+                or artifact.max_attention_drift < Decimal("0")
+            ):
+                return (
+                    Ag8GateStatus.REJECTED_INVALID_VERIFICATION_ARTIFACT,
+                    (
+                        "REJECTED_INVALID_VERIFICATION_ARTIFACT",
+                        "AACA-I6",
+                        "incomplete_attention_abstract_interpretation",
+                    ),
+                    "Interpretação abstrata da atenção exige attention_head_count >= 1, "
+                    "attention_perturbation_radius > 0 e max_attention_drift >= 0.",
+                )
+            if artifact.max_allowed_attention_drift is not None and (
+                artifact.max_allowed_attention_drift < Decimal("0")
+                or artifact.max_attention_drift > artifact.max_allowed_attention_drift
+            ):
+                return (
+                    Ag8GateStatus.REJECTED_INVALID_VERIFICATION_ARTIFACT,
+                    (
+                        "REJECTED_INVALID_VERIFICATION_ARTIFACT",
+                        "AACA-I6",
+                        "attention_drift_exceeded",
+                    ),
+                    "max_attention_drift excede max_allowed_attention_drift.",
+                )
+
+        return None
+
+    def _evaluate_deep_rl(
+        self,
+        submission: Ag8ModelSubmission,
+        invariants_checked: tuple[str, ...],
+    ) -> Ag8GateVerdict:
+        rl = submission.rl_verification
+        if rl is None:
+            reasons = ["REJECTED_UNVERIFIED_POLICY", "AACA-I7"]
+            if submission.clean_accuracy is not None:
+                reasons.append("REJECTED_CLEAN_ACCURACY_ONLY")
+            return self._build_verdict(
+                submission,
+                admitted=False,
+                status=Ag8GateStatus.REJECTED_UNVERIFIED_POLICY,
+                invariants_checked=invariants_checked,
+                derived_epistemic_state=Ag8EpistemicState.REJECTED,
+                reason_codes=tuple(reasons),
+                detail="Política Deep RL (A23) rejeitada: rl_verification obrigatório antes de deploy.",
+            )
+
+        if not _has_valid_scope(
+            property_id=rl.safety_property_id,
+            assumptions=rl.assumptions,
+            artifact_hash=rl.artifact_hash,
+        ):
+            return self._build_verdict(
+                submission,
+                admitted=False,
+                status=Ag8GateStatus.REJECTED_UNSCOPED_PROOF,
+                invariants_checked=invariants_checked,
+                derived_epistemic_state=Ag8EpistemicState.REJECTED,
+                reason_codes=("REJECTED_UNSCOPED_PROOF", "SEAM-S2", "AACA-I7"),
+                detail="Verificação de política RL sem escopo válido (safety_property_id, assumptions, artifact_hash SHA-256).",
+                artifact_hash=rl.artifact_hash,
+            )
+
+        if (
+            rl.mode
+            in (RlVerificationMode.FORMAL_MULTI_STEP, RlVerificationMode.PROBABILISTIC_MULTI_STEP)
+            and rl.horizon_steps < 2
+        ):
+            return self._build_verdict(
+                submission,
+                admitted=False,
+                status=Ag8GateStatus.REJECTED_UNVERIFIED_POLICY,
+                invariants_checked=invariants_checked,
+                derived_epistemic_state=Ag8EpistemicState.REJECTED,
+                reason_codes=(
+                    "REJECTED_UNVERIFIED_POLICY",
+                    "AACA-I7",
+                    "multi_step_requires_horizon_ge_2",
+                ),
+                detail="Verificação multi-step de política RL exige horizon_steps >= 2.",
+                artifact_hash=rl.artifact_hash,
+            )
+
+        if not rl.verified or rl.counterexample_found:
+            return self._build_verdict(
+                submission,
+                admitted=False,
+                status=Ag8GateStatus.REJECTED_UNVERIFIED_POLICY,
+                invariants_checked=invariants_checked,
+                derived_epistemic_state=Ag8EpistemicState.REJECTED,
+                reason_codes=(
+                    "REJECTED_UNVERIFIED_POLICY",
+                    "AACA-I7",
+                    "counterexample_found" if rl.counterexample_found else "policy_not_verified",
+                ),
+                detail="Política Deep RL não verificada ou com contraexemplo de segurança.",
+                artifact_hash=rl.artifact_hash,
+            )
+
+        if rl.mode in (
+            RlVerificationMode.PROBABILISTIC_STEPWISE,
+            RlVerificationMode.PROBABILISTIC_MULTI_STEP,
+        ):
+            required_prob = max(rl.min_required_probability, self.min_rl_probabilistic_safety)
+            if (
+                rl.safety_satisfaction_probability is None
+                or rl.safety_satisfaction_probability < required_prob
+            ):
+                return self._build_verdict(
+                    submission,
+                    admitted=False,
+                    status=Ag8GateStatus.REJECTED_UNVERIFIED_POLICY,
+                    invariants_checked=invariants_checked,
+                    derived_epistemic_state=Ag8EpistemicState.REJECTED,
+                    reason_codes=(
+                        "REJECTED_UNVERIFIED_POLICY",
+                        "AACA-I7",
+                        "probabilistic_safety_below_threshold",
+                    ),
+                    detail=(
+                        "Probabilidade de satisfação de segurança da política RL abaixo do "
+                        f"limiar mínimo ({required_prob})."
+                    ),
+                    artifact_hash=rl.artifact_hash,
+                )
+            derived_state = Ag8EpistemicState.PROBABILISTICALLY_VERIFIED
+        else:
+            if not _has_non_empty_formal_proof_ref(rl.formal_proof_ref):
+                return self._build_verdict(
+                    submission,
+                    admitted=False,
+                    status=Ag8GateStatus.REJECTED_UNVERIFIED_POLICY,
+                    invariants_checked=invariants_checked,
+                    derived_epistemic_state=Ag8EpistemicState.REJECTED,
+                    reason_codes=(
+                        "REJECTED_UNVERIFIED_POLICY",
+                        "AACA-I7",
+                        "missing_formal_proof_ref",
+                    ),
+                    detail="Verificação formal de política RL exige formal_proof_ref.",
+                    artifact_hash=rl.artifact_hash,
+                )
+            derived_state = Ag8EpistemicState.FORMALLY_VERIFIED
+
+        if (
+            submission.claimed_epistemic_state is Ag8EpistemicState.FORMALLY_VERIFIED
+            and derived_state is not Ag8EpistemicState.FORMALLY_VERIFIED
+        ):
+            return self._build_verdict(
+                submission,
+                admitted=False,
+                status=Ag8GateStatus.REJECTED_UNLABELED_CLAIM,
+                invariants_checked=invariants_checked,
+                derived_epistemic_state=Ag8EpistemicState.REJECTED,
+                reason_codes=("REJECTED_UNLABELED_CLAIM", "AACA-I9"),
+                detail="Reivindicação manual FORMALLY_VERIFIED sem prova formal correspondente.",
+                artifact_hash=rl.artifact_hash,
+            )
+
+        return self._build_verdict(
+            submission,
+            admitted=True,
+            status=Ag8GateStatus.ADMITTED,
+            invariants_checked=invariants_checked,
+            derived_epistemic_state=derived_state,
+            reason_codes=("ADMITTED_A_G8", "AACA-I7"),
+            detail="Política Deep RL (A23) verificada e admitida pelo gate A-G8.",
+            artifact_hash=rl.artifact_hash,
+        )
+
+    def evaluate(self, submission: Ag8ModelSubmission) -> Ag8GateVerdict:
+        """Avalia submissão `A19–A23` sob o gate `A-G8` em modo estritamente fail-closed."""
+        if not isinstance(submission, Ag8ModelSubmission):
+            raise Ag8GateError(
+                "submission deve ser uma instância de Ag8ModelSubmission.",
+                reason="invalid_submission",
+            )
+
+        invariants_checked = self._invariants_for(submission)
+
+        # AACA-I12: nenhum gate pode ser aprovado por inferência de outro gate
+        if isinstance(submission.inferred_from_gate, str) and submission.inferred_from_gate.strip():
+            return self._build_verdict(
+                submission,
+                admitted=False,
+                status=Ag8GateStatus.REJECTED_GATE_INFERENCE,
+                invariants_checked=invariants_checked,
+                derived_epistemic_state=Ag8EpistemicState.REJECTED,
+                reason_codes=("REJECTED_GATE_INFERENCE", "AACA-I12"),
+                detail=(
+                    "Aprovação por inferência a partir do gate "
+                    f"'{submission.inferred_from_gate.strip()}' é proibida (AACA-I12)."
+                ),
+            )
+
+        # A23 (Deep RL — F7)
+        if submission.algorithm_id is Ag8AlgorithmId.A23_DEEP_RL:
+            return self._evaluate_deep_rl(submission, invariants_checked)
+
+        # AACA-I5 (A20 CNN / qualquer modelo robusto): vanilla_gap obrigatório
+        if submission.is_robust_model:
+            gap_report = submission.vanilla_gap_report
+            if gap_report is None or not gap_report.explicitly_reported:
+                reasons = ["REJECTED_HIDDEN_ROBUSTNESS_COST", "AACA-I5"]
+                if (
+                    submission.clean_accuracy is not None
+                    and submission.verification_artifact is None
+                ):
+                    reasons.append("REJECTED_CLEAN_ACCURACY_ONLY")
+                return self._build_verdict(
+                    submission,
+                    admitted=False,
+                    status=Ag8GateStatus.REJECTED_HIDDEN_ROBUSTNESS_COST,
+                    invariants_checked=invariants_checked,
+                    derived_epistemic_state=Ag8EpistemicState.REJECTED,
+                    reason_codes=tuple(reasons),
+                    detail="Modelo robusto rejeitado: relato explícito de vanilla_gap é obrigatório (AACA-I5).",
+                )
+            expected_gap = gap_report.robust_clean_accuracy - gap_report.vanilla_clean_accuracy
+            if abs(gap_report.vanilla_gap - expected_gap) > self.vanilla_gap_tolerance:
+                return self._build_verdict(
+                    submission,
+                    admitted=False,
+                    status=Ag8GateStatus.REJECTED_HIDDEN_ROBUSTNESS_COST,
+                    invariants_checked=invariants_checked,
+                    derived_epistemic_state=Ag8EpistemicState.REJECTED,
+                    reason_codes=(
+                        "REJECTED_HIDDEN_ROBUSTNESS_COST",
+                        "AACA-I5",
+                        "vanilla_gap_arithmetic_mismatch",
+                    ),
+                    detail=(
+                        f"vanilla_gap reportado ({gap_report.vanilla_gap}) diverge de "
+                        f"robust_clean_accuracy - vanilla_clean_accuracy ({expected_gap})."
+                    ),
+                )
+
+        # AACA-I6 (A19–A22): artefato verification_artifact obrigatório
+        artifact = submission.verification_artifact
+        if artifact is None:
+            if submission.clean_accuracy is not None:
+                return self._build_verdict(
+                    submission,
+                    admitted=False,
+                    status=Ag8GateStatus.REJECTED_CLEAN_ACCURACY_ONLY,
+                    invariants_checked=invariants_checked,
+                    derived_epistemic_state=Ag8EpistemicState.REJECTED,
+                    reason_codes=(
+                        "REJECTED_CLEAN_ACCURACY_ONLY",
+                        "REJECTED_MISSING_VERIFICATION_ARTIFACT",
+                        "AACA-I6",
+                    ),
+                    detail="Admissão baseada apenas em acurácia limpa é proibida; verification_artifact é obrigatório.",
+                )
+            return self._build_verdict(
+                submission,
+                admitted=False,
+                status=Ag8GateStatus.REJECTED_MISSING_VERIFICATION_ARTIFACT,
+                invariants_checked=invariants_checked,
+                derived_epistemic_state=Ag8EpistemicState.REJECTED,
+                reason_codes=("REJECTED_MISSING_VERIFICATION_ARTIFACT", "AACA-I6"),
+                detail="verification_artifact obrigatório para todo modelo neural (AACA-I6).",
+            )
+
+        artifact_error = self._validate_neural_artifact(submission.algorithm_id, artifact)
+        if artifact_error is not None:
+            err_status, err_reasons, err_detail = artifact_error
+            return self._build_verdict(
+                submission,
+                admitted=False,
+                status=err_status,
+                invariants_checked=invariants_checked,
+                derived_epistemic_state=Ag8EpistemicState.REJECTED,
+                reason_codes=err_reasons,
+                detail=err_detail,
+                artifact_hash=artifact.artifact_hash,
+            )
+
+        # A21 (RNN): teste de retenção de memória em sequência longa obrigatório
+        if submission.algorithm_id is Ag8AlgorithmId.A21_RNN:
+            mem = submission.rnn_memory_report
+            if mem is None:
+                return self._build_verdict(
+                    submission,
+                    admitted=False,
+                    status=Ag8GateStatus.REJECTED_RNN_MEMORY_RETENTION_FAILURE,
+                    invariants_checked=invariants_checked,
+                    derived_epistemic_state=Ag8EpistemicState.REJECTED,
+                    reason_codes=(
+                        "REJECTED_RNN_MEMORY_RETENTION_FAILURE",
+                        "A21-RNN-LONG-MEMORY",
+                        "missing_rnn_memory_report",
+                    ),
+                    detail="A21 (RNN) exige rnn_memory_report de retenção em sequência longa.",
+                    artifact_hash=artifact.artifact_hash,
+                )
+            req_len = max(mem.min_required_sequence_length, self.min_rnn_sequence_length)
+            req_ret = max(mem.min_retention_threshold, self.min_rnn_retention_accuracy)
+            if not mem.passed or mem.sequence_length < req_len or mem.retention_accuracy < req_ret:
+                return self._build_verdict(
+                    submission,
+                    admitted=False,
+                    status=Ag8GateStatus.REJECTED_RNN_MEMORY_RETENTION_FAILURE,
+                    invariants_checked=invariants_checked,
+                    derived_epistemic_state=Ag8EpistemicState.REJECTED,
+                    reason_codes=(
+                        "REJECTED_RNN_MEMORY_RETENTION_FAILURE",
+                        "A21-RNN-LONG-MEMORY",
+                    ),
+                    detail=(
+                        "Falha na retenção de memória longa da RNN "
+                        f"(seq={mem.sequence_length}/{req_len}, acc={mem.retention_accuracy}/{req_ret})."
+                    ),
+                    artifact_hash=artifact.artifact_hash,
+                )
+
+        # AACA-I9: derivar epistemic_state a partir do artefato verificado
+        derived_state = (
+            Ag8EpistemicState.FORMALLY_VERIFIED
+            if _has_non_empty_formal_proof_ref(artifact.formal_proof_ref)
+            else Ag8EpistemicState.EMPIRICALLY_BOUNDED
+        )
+        if (
+            submission.claimed_epistemic_state is Ag8EpistemicState.FORMALLY_VERIFIED
+            and derived_state is not Ag8EpistemicState.FORMALLY_VERIFIED
+        ):
+            return self._build_verdict(
+                submission,
+                admitted=False,
+                status=Ag8GateStatus.REJECTED_UNLABELED_CLAIM,
+                invariants_checked=invariants_checked,
+                derived_epistemic_state=Ag8EpistemicState.REJECTED,
+                reason_codes=("REJECTED_UNLABELED_CLAIM", "AACA-I9"),
+                detail="Reivindicação FORMALLY_VERIFIED sem formal_proof_ref no artefato.",
+                artifact_hash=artifact.artifact_hash,
+            )
+
+        return self._build_verdict(
+            submission,
+            admitted=True,
+            status=Ag8GateStatus.ADMITTED,
+            invariants_checked=invariants_checked,
+            derived_epistemic_state=derived_state,
+            reason_codes=("ADMITTED_A_G8", "AACA-I6"),
+            detail=f"Modelo {submission.algorithm_id.value} verificado e admitido pelo gate A-G8.",
+            artifact_hash=artifact.artifact_hash,
+        )
+
+
 __all__ = [
     "AG8_DECISION_DIGEST_DOMAIN",
     "AG8_GATE_ID",
@@ -506,6 +1095,7 @@ __all__ = [
     "Ag8GateStatus",
     "Ag8GateVerdict",
     "Ag8ModelSubmission",
+    "Ag8NeuralRlGate",
     "Ag8NeuralRlGateProtocol",
     "NeuralVerificationArtifact",
     "NeuralVerificationMethod",
@@ -514,4 +1104,5 @@ __all__ = [
     "RnnLongSequenceMemoryReport",
     "RobustnessVanillaGapReport",
     "_is_valid_sha256_hex",
+    "compute_ag8_decision_digest",
 ]
