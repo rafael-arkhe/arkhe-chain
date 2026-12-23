@@ -10,6 +10,7 @@ use std::fs::{File, OpenOptions};
 use std::future::Future;
 use std::io::{BufRead, BufReader as StdBufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
@@ -286,7 +287,6 @@ pub trait AnchorPersistence: Send + Sync {
 }
 
 /// Linha JSONL tipada de registro de âncora gravada por [`FileAnchorStore`].
-#[allow(dead_code)]
 #[derive(Debug, Serialize)]
 struct AnchorRecordLine<'a> {
     record_hash: &'a str,
@@ -299,11 +299,16 @@ struct AnchorRecordLine<'a> {
 #[derive(Debug, Clone)]
 pub struct FileAnchorStore {
     path: PathBuf,
+    initialized: Arc<AtomicBool>,
 }
 
 impl FileAnchorStore {
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        let initialized = path.is_file();
+        Self {
+            path,
+            initialized: Arc::new(AtomicBool::new(initialized)),
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -318,47 +323,60 @@ impl AnchorPersistence for FileAnchorStore {
         mmr_root: Digest32,
         leaf_index: usize,
     ) -> Result<String, String> {
-        if let Some(parent) = self.path.parent() {
-            if !parent.as_os_str().is_empty() && !parent.exists() {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    format!(
-                        "falha ao criar diretório de âncora '{}': {e}",
-                        parent.display()
-                    )
-                })?;
+        let already_initialized = self.initialized.load(Ordering::Acquire);
+        let mut created_now = false;
+        if !already_initialized {
+            if let Some(parent) = self.path.parent() {
+                if !parent.as_os_str().is_empty() && !parent.exists() {
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        format!(
+                            "falha ao criar diretório de âncora '{}': {e}",
+                            parent.display()
+                        )
+                    })?;
+                }
             }
+            created_now = !self.path.exists();
         }
-        let existed = self.path.exists();
+
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.path)
             .map_err(|e| format!("falha ao abrir âncora '{}': {e}", self.path.display()))?;
+
+        let record_hash_hex = record_hash.to_hex();
+        let mmr_root_hex = mmr_root.to_hex();
         let anchor_ref = format!(
             "file-anchor:{}:{}:{}",
             self.path.display(),
             leaf_index,
-            mmr_root.to_hex()
+            mmr_root_hex
         );
-        let line = serde_json::json!({
-            "record_hash": record_hash.to_hex(),
-            "mmr_root": mmr_root.to_hex(),
-            "leaf_index": leaf_index,
-            "anchor_ref": anchor_ref,
-        });
-        let serialized = serde_json::to_string(&line)
+        let record = AnchorRecordLine {
+            record_hash: &record_hash_hex,
+            mmr_root: &mmr_root_hex,
+            leaf_index,
+            anchor_ref: &anchor_ref,
+        };
+        let mut encoded = serde_json::to_vec(&record)
             .map_err(|e| format!("falha ao serializar registro de âncora: {e}"))?;
-        file.write_all(serialized.as_bytes())
-            .and_then(|_| file.write_all(b"\n"))
+        encoded.push(b'\n');
+
+        file.write_all(&encoded)
             .and_then(|_| file.sync_all())
             .map_err(|e| format!("falha ao gravar âncora '{}': {e}", self.path.display()))?;
-        if !existed {
+
+        if created_now {
             sync_parent_dir(&self.path).map_err(|e| {
                 format!(
                     "falha ao sincronizar diretório pai da âncora '{}': {e}",
                     self.path.display()
                 )
             })?;
+        }
+        if !already_initialized {
+            self.initialized.store(true, Ordering::Release);
         }
         Ok(anchor_ref)
     }
