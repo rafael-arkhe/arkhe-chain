@@ -453,6 +453,126 @@ tests:
 
   - interval: 1m
     input_series:
+      # Backlog de outbox PostgreSQL moderado (> 100 e <= 1000) sustentado por > 10m dispara warning, não critical
+      - series: 'arkhe_outbox_pending_rows{service="arkhe-ask"}'
+        values: '250x15'
+
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: ArkheAskOutboxBacklogHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              slo: outbox-backlog
+              service: arkhe-ask
+              service_name: arkhe-ask
+              pager: oncall-sre
+            exp_annotations:
+              summary: "Backlog elevado no outbox PostgreSQL do arkhe-ask (> 100 por 10m)"
+              description: "O gauge arkhe_outbox_pending_rows permaneceu acima de 100 linhas pendentes por >10m, indicando atraso no relay do outbox PostgreSQL (ask_verified_outbox) para o Kafka em arkhe-ask."
+              runbook_url: "ops/runbooks/slo-alerts.md#arkheaskoutboxbackloghigh"
+
+  - interval: 1m
+    input_series:
+      # Backlog de outbox PostgreSQL crítico (> 1000) sustentado por > 5m dispara critical (antes dos 10m de warning)
+      - series: 'arkhe_outbox_pending_rows{service="arkhe-ask"}'
+        values: '1500x10'
+
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: ArkheAskOutboxBacklogHigh
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              slo: outbox-backlog
+              service: arkhe-ask
+              service_name: arkhe-ask
+              pager: oncall-sre
+            exp_annotations:
+              summary: "Backlog crítico no outbox PostgreSQL do arkhe-ask (> 1000 por 5m)"
+              description: "O gauge arkhe_outbox_pending_rows superou 1000 linhas pendentes por >5m, indicando acúmulo crítico no relay do outbox PostgreSQL (ask_verified_outbox) em arkhe-ask."
+              runbook_url: "ops/runbooks/slo-alerts.md#arkheaskoutboxbackloghigh"
+
+  - interval: 1m
+    input_series:
+      # Backlog de outbox PostgreSQL no limiar exato (100): não deve disparar
+      - series: 'arkhe_outbox_pending_rows{service="arkhe-ask"}'
+        values: '100x15'
+
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: ArkheAskOutboxBacklogHigh
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      # Lag agregado do consumidor Kafka (> 500) sustentado por > 10m dispara warning
+      - series: 'arkhe_kafka_consumer_offset_lag{service="arkhe-ask"}'
+        values: '750x15'
+
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: ArkheAskKafkaConsumerLagHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              slo: kafka-consumer-lag
+              service: arkhe-ask
+              service_name: arkhe-ask
+              pager: oncall-sre
+            exp_annotations:
+              summary: "Lag elevado no consumidor Kafka do arkhe-ask (> 500 offsets por 10m)"
+              description: "O gauge arkhe_kafka_consumer_offset_lag permaneceu acima de 500 offsets por >10m, indicando atraso sustentado do consumidor Kafka em relação ao high watermark das partições no arkhe-ask."
+              runbook_url: "ops/runbooks/slo-alerts.md#arkheaskkafkaconsumerlaghigh"
+
+  - interval: 1m
+    input_series:
+      # Lag agregado do consumidor Kafka no limiar exato (500): não deve disparar
+      - series: 'arkhe_kafka_consumer_offset_lag{service="arkhe-ask"}'
+        values: '500x15'
+
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: ArkheAskKafkaConsumerLagHigh
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      # Pico de publicações na DLQ Kafka (>= 5 em 15m) sustentado por > 5m dispara warning
+      - series: 'arkhe_kafka_dlq_published_total{service="arkhe-ask",reason="invalid_payload"}'
+        values: '0+1x20'
+
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: ArkheAskKafkaDlqSpike
+        exp_alerts:
+          - exp_labels:
+              reason: invalid_payload
+              severity: warning
+              slo: kafka-dlq
+              service: arkhe-ask
+              service_name: arkhe-ask
+              pager: oncall-sre
+            exp_annotations:
+              summary: "Pico de mensagens publicadas na DLQ Kafka do arkhe-ask (reason=invalid_payload)"
+              description: "O consumidor Kafka do arkhe-ask publicou >=5 mensagens em arkhe_kafka_dlq_published_total nos últimos 15m (sustentado por >5m) para reason=invalid_payload. Correlacione com arkhe_kafka_poison_pills_total e arkhe_kafka_quarantine_rows."
+              runbook_url: "ops/runbooks/slo-alerts.md#arkheaskkafkadlqspike"
+
+  - interval: 1m
+    input_series:
+      # Publicações na DLQ Kafka abaixo do limiar (< 5 em 15m) e contador histórico constante: não deve disparar
+      - series: 'arkhe_kafka_dlq_published_total{service="arkhe-ask",reason="invalid_payload"}'
+        values: '0x15 1 2 3x10'
+      - series: 'arkhe_kafka_dlq_published_total{service="arkhe-ask",reason="schema_mismatch"}'
+        values: '10x26'
+
+    alert_rule_test:
+      - eval_time: 24m
+        alertname: ArkheAskKafkaDlqSpike
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
       # Queima rápida de disponibilidade no serving gateway: 5% de 503 sustentado por > 1h (50x > 14.4x)
       - series: 'arkhe_serving_requests_total{method="POST",route="/v1/serving/stream",status_code="200"}'
         values: '0+95x70'
@@ -712,6 +832,40 @@ tests:
     alert_rule_test:
       - eval_time: 10m
         alertname: ArkheProvenancePostgresObservationsUnavailable
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      # Falhas recorrentes na entrega de alertas de cota (>= 3 em 15m) sustentadas por > 5m disparam warning
+      - series: 'arkhe_billing_quota_alerts_failed_total{service="arkhe-provenance-mcp"}'
+        values: '0+1x20'
+
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: ArkheProvenanceQuotaAlertDeliveryFailed
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              slo: provenance-mcp-quota-alerts
+              service: arkhe-provenance-mcp
+              service_name: arkhe-provenance-mcp
+              pager: oncall-sre
+            exp_annotations:
+              summary: "Falhas recorrentes na entrega de alertas de cota do arkhe-provenance-mcp"
+              description: "O arkhe-provenance-mcp acumulou >=3 falhas em arkhe_billing_quota_alerts_failed_total nos últimos 15m (sustentado por >5m), impedindo a notificação de tenants sobre limiares de cota de uso."
+              runbook_url: "ops/runbooks/slo-alerts.md#arkheprovenancequotaalertdeliveryfailed"
+
+  - interval: 1m
+    input_series:
+      # Falhas de entrega de alertas de cota abaixo do limiar (< 3 em 15m) ou sem novos incrementos: não deve disparar
+      - series: 'arkhe_billing_quota_alerts_failed_total{service="arkhe-provenance-mcp"}'
+        values: '0x15 1 2x10'
+      - series: 'arkhe_billing_quota_alerts_triggered_total{service="arkhe-provenance-mcp"}'
+        values: '0+10x26'
+
+    alert_rule_test:
+      - eval_time: 24m
+        alertname: ArkheProvenanceQuotaAlertDeliveryFailed
         exp_alerts: []
 
 
