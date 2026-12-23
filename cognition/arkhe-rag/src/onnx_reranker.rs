@@ -156,7 +156,7 @@ impl OnnxCrossEncoderReranker {
             docs.push(document.text.as_str());
         }
         let scores = self.score_pairs(query, &docs)?;
-        apply_scores_to_hits(hits, scores)
+        rank_hits_with_scores(hits, scores)
     }
 }
 
@@ -224,7 +224,7 @@ fn score_pairs_with_session(
     Ok(scores)
 }
 
-fn apply_scores_to_hits(hits: Vec<Hit>, scores: Vec<f64>) -> Result<Vec<Hit>, RerankerError> {
+fn rank_hits_with_scores(hits: Vec<Hit>, scores: Vec<f64>) -> Result<Vec<Hit>, RerankerError> {
     let mut ranked: Vec<(usize, Hit)> = hits
         .into_iter()
         .zip(scores)
@@ -279,23 +279,33 @@ impl AsyncReranker for OnnxCrossEncoderReranker {
         for hit in &hits {
             let document = index
                 .document(&hit.id)
-                .ok_or_else(|| RerankerError::UnknownDocument(hit.id.clone()).to_string())?;
+                .ok_or_else(|| String::from(RerankerError::UnknownDocument(hit.id.clone())))?;
             docs.push(document.text.clone());
         }
+
         let session = Arc::clone(&self.session);
         let input_mode = self.input_mode.clone();
         let max_seq_len = self.max_seq_len;
-        let query_owned = query.to_string();
+        let query_owned = query.to_owned();
 
-        let scores = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             let doc_refs: Vec<&str> = docs.iter().map(String::as_str).collect();
-            score_pairs_with_session(&session, &input_mode, max_seq_len, &query_owned, &doc_refs)
+            let scores = score_pairs_with_session(
+                &session,
+                &input_mode,
+                max_seq_len,
+                &query_owned,
+                &doc_refs,
+            )?;
+            rank_hits_with_scores(hits, scores)
         })
         .await
-        .map_err(|err| format!("falha ao executar inferência ONNX em spawn_blocking: {err}"))?
-        .map_err(String::from)?;
-
-        apply_scores_to_hits(hits, scores).map_err(String::from)
+        .map_err(|err| {
+            String::from(RerankerError::Inference(format!(
+                "falha na tarefa blocking de inferência ONNX: {err}"
+            )))
+        })?
+        .map_err(String::from)
     }
 }
 

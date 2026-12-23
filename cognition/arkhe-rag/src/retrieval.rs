@@ -419,41 +419,55 @@ struct TenantChaffWindow {
     near_dup_hashes: BTreeMap<[u8; 32], usize>,
 }
 
-/// Delta de admissão em estágio (`O(|batch|)`) aplicado atomicamente a [`TenantChaffWindow`]
-/// apenas quando todos os chunks do lote passam pelas validações anti-chaff e anti-duplicação.
+/// Delta incremental `O(|batch|)` para staging atômico de admissão antes do commit
+/// em [`TenantChaffWindow`], evitando clonar os mapas históricos `O(H)` a cada lote.
 #[derive(Debug, Default)]
-struct TenantChaffAdmissionDelta {
-    admitted_count: usize,
-    content_hash_increments: BTreeMap<[u8; 32], usize>,
-    near_dup_hash_increments: BTreeMap<[u8; 32], usize>,
+struct BatchAdmissionDelta {
+    admitted_chunks: usize,
+    content_hashes: BTreeMap<[u8; 32], usize>,
+    near_dup_hashes: BTreeMap<[u8; 32], usize>,
 }
 
-impl TenantChaffAdmissionDelta {
-    fn stage_content_hash(&mut self, window: Option<&TenantChaffWindow>, hash: [u8; 32]) -> usize {
-        let delta = self.content_hash_increments.entry(hash).or_insert(0);
+impl BatchAdmissionDelta {
+    fn stage_content_hash(
+        &mut self,
+        existing: Option<&TenantChaffWindow>,
+        hash: [u8; 32],
+    ) -> usize {
+        let base = existing
+            .and_then(|w| w.content_hashes.get(&hash))
+            .copied()
+            .unwrap_or(0);
+        let delta = self.content_hashes.entry(hash).or_insert(0);
         *delta += 1;
-        window
-            .and_then(|w| w.content_hashes.get(&hash).copied())
-            .unwrap_or(0)
-            + *delta
+        base.saturating_add(*delta)
     }
 
-    fn stage_near_dup_hash(&mut self, window: Option<&TenantChaffWindow>, hash: [u8; 32]) -> usize {
-        let delta = self.near_dup_hash_increments.entry(hash).or_insert(0);
+    fn stage_near_dup_hash(
+        &mut self,
+        existing: Option<&TenantChaffWindow>,
+        hash: [u8; 32],
+    ) -> usize {
+        let base = existing
+            .and_then(|w| w.near_dup_hashes.get(&hash))
+            .copied()
+            .unwrap_or(0);
+        let delta = self.near_dup_hashes.entry(hash).or_insert(0);
         *delta += 1;
-        window
-            .and_then(|w| w.near_dup_hashes.get(&hash).copied())
-            .unwrap_or(0)
-            + *delta
+        base.saturating_add(*delta)
     }
 
-    fn apply_to(self, window: &mut TenantChaffWindow) {
-        window.admitted_count += self.admitted_count;
-        for (hash, inc) in self.content_hash_increments {
-            *window.content_hashes.entry(hash).or_insert(0) += inc;
+    fn record_admitted(&mut self) {
+        self.admitted_chunks += 1;
+    }
+
+    fn commit_into(self, window: &mut TenantChaffWindow) {
+        window.admitted_count += self.admitted_chunks;
+        for (hash, delta) in self.content_hashes {
+            *window.content_hashes.entry(hash).or_insert(0) += delta;
         }
-        for (hash, inc) in self.near_dup_hash_increments {
-            *window.near_dup_hashes.entry(hash).or_insert(0) += inc;
+        for (hash, delta) in self.near_dup_hashes {
+            *window.near_dup_hashes.entry(hash).or_insert(0) += delta;
         }
     }
 }
@@ -510,22 +524,22 @@ impl TenantChaffGuard {
 
         let batch: Vec<&'a str> = texts.into_iter().collect();
         let existing = self.tenants.get(trimmed_tenant);
-        let current_admitted = existing.map_or(0, |w| w.admitted_count);
+        let existing_admitted = existing.map_or(0, |w| w.admitted_count);
 
-        if current_admitted.saturating_add(batch.len()) > self.policy.max_chunks_per_window {
+        if existing_admitted.saturating_add(batch.len()) > self.policy.max_chunks_per_window {
             return Err(record_chaff_rejection(
                 trimmed_tenant,
                 ChaffRejectionReason::WindowQuotaExceeded,
                 format!(
                     "cota de ingestão da janela ({}) excedida (atual={}, lote={})",
                     self.policy.max_chunks_per_window,
-                    current_admitted,
+                    existing_admitted,
                     batch.len()
                 ),
             ));
         }
 
-        let mut delta = TenantChaffAdmissionDelta::default();
+        let mut delta = BatchAdmissionDelta::default();
 
         for text in &batch {
             let trimmed = text.trim();
@@ -585,11 +599,12 @@ impl TenantChaffGuard {
                     ));
                 }
             }
+
+            delta.record_admitted();
         }
 
-        delta.admitted_count = batch.len();
         let window = self.tenants.entry(trimmed_tenant.to_string()).or_default();
-        delta.apply_to(window);
+        delta.commit_into(window);
 
         Ok(ChaffGuardReport {
             tenant: trimmed_tenant.to_string(),

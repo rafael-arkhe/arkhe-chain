@@ -1,4 +1,5 @@
 replicaCount: 3
+zoneSpreadWhenUnsatisfiable: ScheduleAnyway
 autoscaling:
   enabled: false
   minReplicas: 2

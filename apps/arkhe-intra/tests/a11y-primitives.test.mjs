@@ -493,3 +493,211 @@ test('Skip-link targets in shell.tsx, verificar/pix/page.tsx, and registro/page.
     );
   }
 });
+
+test('Simple disclosures use native <details>/<summary> and stateful/modal controls bind aria-controls to matching ids (WCAG 2.2 SC 4.1.2 / 1.3.1)', () => {
+  // 1. arkhe-enterprise EvidenceDialog technical JSON disclosure uses native <details>/<summary>
+  const enterpriseDashboard = stripComments(
+    readFileSync(join(repoRoot, 'apps/arkhe-enterprise/components/enterprise-dashboard.tsx'), 'utf8'),
+  );
+  assert.equal(
+    /useState\s*\(\s*false\s*\)/.test(enterpriseDashboard) && /\bsetTechnical\b/.test(enterpriseDashboard),
+    false,
+    'enterprise-dashboard.tsx must remove manual technical toggle state in favor of native <details>/<summary>',
+  );
+  assert.equal(
+    enterpriseDashboard.includes('aria-expanded={technical}'),
+    false,
+    'enterprise-dashboard.tsx must not use manual aria-expanded={technical} on simple JSON disclosure',
+  );
+  assert.match(
+    enterpriseDashboard,
+    /<details\b[^>]*>[\s\S]*?<summary\b[^>]*className="ent-text-link"[^>]*>[\s\S]*?<\/summary>[\s\S]*?<pre\s+aria-label="Resultado da verificação">/,
+    'enterprise-dashboard.tsx must wrap technical JSON <pre> in native <details>/<summary className="ent-text-link">',
+  );
+
+  // 2. preflight C2paTabComponent assertions accordion uses native <details>/<summary> with preserved data-testid
+  const c2paTab = stripComments(
+    readFileSync(join(repoRoot, 'apps/preflight/src/app/components/c2pa-tab.component.ts'), 'utf8'),
+  );
+  assert.equal(
+    /\bassertionsExpanded[AB]\b/.test(c2paTab),
+    false,
+    'c2pa-tab.component.ts must remove manual assertionsExpandedA/B signals',
+  );
+  assert.equal(
+    c2paTab.includes('toggleAssertions('),
+    false,
+    'c2pa-tab.component.ts must remove manual toggleAssertions() handler',
+  );
+  assert.equal(
+    c2paTab.includes('[attr.aria-expanded]="card.assertionsExpanded"'),
+    false,
+    'c2pa-tab.component.ts must not use manual aria-expanded on assertions disclosure',
+  );
+  assert.match(
+    c2paTab,
+    /<details\b[^>]*>[\s\S]*?<summary\b[^>]*\[attr\.data-testid\]="'c2pa-assertions-toggle-' \+ card\.target"[^>]*>[\s\S]*?<\/summary>[\s\S]*?\[attr\.data-testid\]="'c2pa-assertions-list-' \+ card\.target"/,
+    'c2pa-tab.component.ts must render assertions disclosure with native <details>/<summary> preserving data-testid hooks',
+  );
+
+  // 3. arkhe-intra auditoria Ed25519 manual sign toggle binds aria-controls -> .auditoria-sign-box id
+  const auditoriaPage = stripComments(readFileSync(join(root, 'app/auditoria/page.tsx'), 'utf8'));
+  assert.match(
+    auditoriaPage,
+    /<button\b[^>]*aria-expanded=\{manualSignJobId === job\.id\}[^>]*aria-controls=\{manualSignJobId === job\.id \? `auditoria-sign-box-\$\{job\.id\}` : undefined\}/,
+    'auditoria/page.tsx sign toggle button must bind aria-controls to auditoria-sign-box-${job.id} when expanded',
+  );
+  assert.match(
+    auditoriaPage,
+    /<div\s+id=\{`auditoria-sign-box-\$\{job\.id\}`\}\s+className="auditoria-sign-box">/,
+    'auditoria/page.tsx .auditoria-sign-box must expose matching id={`auditoria-sign-box-${job.id}`}',
+  );
+
+  // 4. arkhe-intra equipe member row trigger binds aria-controls -> equipe-member-dialog
+  const equipePage = stripComments(readFileSync(join(root, 'app/equipe/page.tsx'), 'utf8'));
+  assert.match(
+    equipePage,
+    /<button\b[^>]*className="equipe-member-trigger"[^>]*aria-haspopup="dialog"[^>]*aria-expanded=\{isSelected\}[^>]*aria-controls=\{isSelected \? 'equipe-member-dialog' : undefined\}/,
+    'equipe/page.tsx .equipe-member-trigger must bind aria-controls to equipe-member-dialog when selected',
+  );
+  assert.match(
+    equipePage,
+    /<SlideOverDialog[\s\S]*?id="equipe-member-dialog"/,
+    'equipe/page.tsx SlideOverDialog must expose id="equipe-member-dialog"',
+  );
+});
+
+function collectSourceFiles(dir, extensions) {
+  const results = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (
+      entry.name === 'node_modules' ||
+      entry.name === '.next' ||
+      entry.name === 'dist' ||
+      entry.name === 'tests'
+    ) {
+      continue;
+    }
+    const fullPath = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...collectSourceFiles(fullPath, extensions));
+    } else if (
+      extensions.some((ext) => entry.name.endsWith(ext)) &&
+      !entry.name.endsWith('.spec.ts') &&
+      !entry.name.endsWith('.test.ts') &&
+      !entry.name.endsWith('.test.tsx')
+    ) {
+      results.push(fullPath);
+    }
+  }
+  return results;
+}
+
+test('Every <th> across arkhe-intra, arkhe-govtech, preflight, and melodic-lab declares explicit scope (WCAG 2.2 SC 1.3.1)', () => {
+  const scanRoots = [
+    { dir: join(repoRoot, 'apps/arkhe-intra'), extensions: ['.tsx'] },
+    { dir: join(repoRoot, 'apps/arkhe-govtech'), extensions: ['.tsx'] },
+    { dir: join(repoRoot, 'apps/preflight/src'), extensions: ['.ts', '.html'] },
+    { dir: join(repoRoot, 'apps/melodic-lab/src'), extensions: ['.ts', '.html'] },
+  ];
+
+  const violations = [];
+  let totalThCount = 0;
+
+  for (const { dir, extensions } of scanRoots) {
+    for (const filePath of collectSourceFiles(dir, extensions)) {
+      const source = stripComments(readFileSync(filePath, 'utf8'));
+      const thTags = extractOpeningTags(source, 'th');
+      for (const tag of thTags) {
+        totalThCount += 1;
+        const relPath = filePath.slice(repoRoot.length + 1);
+        const normalized = tag.replace(/\s+/g, ' ');
+        const hasColSpan = /\bcolSpan\s*=|\bcolspan\s*=/i.test(tag);
+        if (hasColSpan) {
+          if (!/\bscope\s*=\s*["']colgroup["']/.test(tag)) {
+            violations.push(`${relPath}: missing scope="colgroup" on ${normalized}`);
+          }
+        } else if (!/\bscope\s*=\s*["'](?:col|colgroup|row)["']/.test(tag)) {
+          violations.push(`${relPath}: missing scope="col|colgroup|row" on ${normalized}`);
+        }
+      }
+    }
+  }
+
+  assert.ok(totalThCount >= 50, `Expected at least 50 <th> headers across the four apps, found ${totalThCount}`);
+  assert.deepEqual(
+    violations,
+    [],
+    `Found <th> elements missing explicit WCAG 2.2 SC 1.3.1 scope attribute:\n${violations.join('\n')}`,
+  );
+
+  const comparator = stripComments(readFileSync(join(root, 'components/revision-comparator.tsx'), 'utf8'));
+  const colgroupHeaders = extractOpeningTags(comparator, 'th').filter(
+    (tag) => /\bcolSpan\s*=\s*\{\s*3\s*\}/.test(tag) && /\bscope\s*=\s*["']colgroup["']/.test(tag),
+  );
+  assert.equal(
+    colgroupHeaders.length,
+    2,
+    'revision-comparator.tsx side-by-side table must declare scope="colgroup" on both <th colSpan={3}> headers (SC 1.3.1)',
+  );
+});
+
+test('Every publicAccess route in shell.tsx that renders <main> provides a skip-link and focusable target (WCAG 2.2 SC 2.4.1)', () => {
+  const shell = stripComments(readFileSync(join(root, 'components/shell.tsx'), 'utf8'));
+  const publicAccessMatch = shell.match(/const\s+publicAccess\s*=([\s\S]*?);/);
+  assert.ok(publicAccessMatch, 'shell.tsx must define publicAccess routes');
+
+  const routes = [...publicAccessMatch[1].matchAll(/pathname\s*===\s*['"](\/[^'"]+)['"]/g)].map(
+    (match) => match[1],
+  );
+  assert.ok(routes.includes('/recuperar'), 'publicAccess must include /recuperar');
+  assert.ok(routes.includes('/verificar/e02'), 'publicAccess must include /verificar/e02');
+  assert.ok(routes.includes('/registro'), 'publicAccess must include /registro');
+
+  for (const route of routes) {
+    const relPath = `app${route}/page.tsx`;
+    const source = stripComments(readFileSync(join(root, relPath), 'utf8'));
+    const mainTags = extractOpeningTags(source, 'main');
+    if (mainTags.length === 0) {
+      assert.notEqual(route, '/recuperar', '/recuperar/page.tsx must render <main>');
+      assert.notEqual(route, '/verificar/e02', '/verificar/e02/page.tsx must render <main>');
+      continue;
+    }
+
+    assert.equal(mainTags.length, 1, `${relPath} must render exactly one <main> landmark`);
+
+    if (route === '/registro') {
+      assert.match(
+        source,
+        /<a\b[^>]*\bclassName\s*=\s*["']skip["'][^>]*\bhref\s*=\s*["']#registration-content["']/,
+        `${relPath} must render <a className="skip" href="#registration-content"> (SC 2.4.1)`,
+      );
+      const targets = extractOpeningTags(source, 'section').filter((tag) =>
+        /\bid\s*=\s*["']registration-content["']/.test(tag),
+      );
+      assert.equal(targets.length, 1, `${relPath} must render #registration-content target`);
+      assert.match(
+        targets[0],
+        /\btabIndex\s*=\s*\{\s*-1\s*\}/,
+        `${relPath} #registration-content target must declare tabIndex={-1} (SC 2.4.1)`,
+      );
+      continue;
+    }
+
+    assert.match(
+      source,
+      /<a\b[^>]*\bclassName\s*=\s*["']skip["'][^>]*\bhref\s*=\s*["']#conteudo["']/,
+      `${relPath} must render <a className="skip" href="#conteudo"> (SC 2.4.1)`,
+    );
+    assert.match(
+      mainTags[0],
+      /\bid\s*=\s*["']conteudo["']/,
+      `${relPath} <main> must declare id="conteudo" (SC 2.4.1)`,
+    );
+    assert.match(
+      mainTags[0],
+      /\btabIndex\s*=\s*\{\s*-1\s*\}/,
+      `${relPath} <main id="conteudo"> must declare tabIndex={-1} (SC 2.4.1)`,
+    );
+  }
+});

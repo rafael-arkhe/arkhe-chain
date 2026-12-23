@@ -1,0 +1,53 @@
+/* =====================================================================
+   Arkhe-Intra — Primitivas compartilhadas de controle (WCAG 2.2)
+   SC 1.4.11 (Non-text Contrast >= 3:1) e SC 2.5.8 (Target Size >= 24px)
+   ===================================================================== */
+
+.arkhe-control-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: 32px;
+  min-width: 32px;
+  padding: 4px 12px;
+  border: 1px solid var(--arkhe-input-border);
+  border-radius: var(--radius-md);
+  background: var(--arkhe-surface-lowest);
+  color: var(--arkhe-on-surface);
+  font-size: var(--craft-font-size-min, 13px);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.arkhe-control-btn:hover:not(:disabled) {
+  background: var(--arkhe-surface-low);
+  border-color: var(--arkhe-input-border);
+}
+
+.arkhe-control-btn:focus-visible {
+  outline: 3px solid var(--arkhe-focus-ring);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 2px var(--arkhe-focus-halo);
+}
+
+.arkhe-control-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.arkhe-control-btn--icon {
+  width: 32px;
+  height: 32px;
+  padding: 0;
+}
+
+.arkhe-control-btn--danger {
+  border-color: var(--arkhe-fail);
+  color: var(--arkhe-fail);
+}
+
+.arkhe-control-btn--danger:hover:not(:disabled) {
+  background: var(--arkhe-fail-bg);
+  border-color: var(--arkhe-fail);
+}

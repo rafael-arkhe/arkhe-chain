@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "next dev --hostname 127.0.0.1 --port 3003",
+    "prebuild": "node -e \"const fs=require('node:fs');fs.mkdirSync('public/govtech',{recursive:true});fs.copyFileSync('../arkhe-govtech/public/govtech/offline.html','public/govtech/offline.html')\"",
     "build": "node scripts/build.mjs && node scripts/check-bundle-budget.mjs",
     "check:bundle-budget": "node scripts/check-bundle-budget.mjs",
     "start": "next start --hostname 127.0.0.1 --port 3003",
