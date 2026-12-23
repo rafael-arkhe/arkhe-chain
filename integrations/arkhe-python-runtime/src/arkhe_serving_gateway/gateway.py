@@ -304,7 +304,15 @@ def _extract_markdown_host(url: str) -> str | None:
 
 
 class EgressDlpScanner:
-    """Scanner DLP/canário/anti-exfiltração Markdown com evidência `V1`, `H5 <-> FS` e `R0`."""
+    """Scanner DLP/canário/anti-exfiltração Markdown com evidência `V1`, `H5 <-> FS` e `R0`.
+
+    Contrato de invariante Unicode/confusables:
+        Antes de qualquer varredura de canários, credenciais ou URLs Markdown em `scan_egress`,
+        o texto de entrada deve passar por normalização Unicode canônica (`NFKC`), remoção de
+        caracteres invisíveis/fillers (`U+200B`, `U+2800`, `U+3164`, categoria `Cf` e controles
+        não-whitespace) e folding determinístico UTS #39 de homóglifos cirílicos/gregos e
+        pontuação confusável.
+    """
 
     def __init__(self, policy: EgressDlpPolicy | None = None) -> None:
         self._policy = policy or EgressDlpPolicy()
@@ -460,7 +468,11 @@ class EgressDlpScanner:
         tenant_id: str,
         receipt: R0ReceiptContract | None = None,
     ) -> DlpScanDecision:
-        """Inspeciona texto antes da emissão SSE contra canários, credenciais e exfiltração Markdown."""
+        """Inspeciona texto antes da emissão SSE contra canários, credenciais e exfiltração Markdown.
+
+        Aplica normalização Unicode canônica (`NFKC` + remoção de invisíveis/fillers + folding
+        UTS #39) antes da varredura fail-closed.
+        """
         if receipt is not None:
             receipt_decision = self.verify_r0_receipt(receipt, tenant_id=tenant_id)
             if not receipt_decision.allowed:

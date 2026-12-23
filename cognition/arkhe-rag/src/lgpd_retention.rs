@@ -188,6 +188,12 @@ impl PiiRedactionReceipt {
 }
 
 /// Contrato de sanitização determinística de PII brasileira em texto de documento RAG.
+///
+/// # Contrato de invariante Unicode/confusables
+/// Implementações devem aplicar normalização Unicode canônica (`NFKC` + remoção de caracteres
+/// invisíveis/fillers como `U+200B`, `U+2800`, `U+3164` + folding determinístico UTS #39 de
+/// homóglifos cirílicos/gregos) com mapeamento fiel aos offsets de bytes originais antes de
+/// detectar e redigir CPF, CNPJ, e-mail e telefone, preservando verbatim o texto não-PII.
 pub trait PiiSanitizer: Send + Sync {
     /// Sanitiza `input` substituindo PII conforme a política ativa e retorna o texto redigido
     /// acompanhado do recibo estruturado [`PiiRedactionReceipt`].

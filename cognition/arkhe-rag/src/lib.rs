@@ -176,6 +176,13 @@ impl CanaryRegistry {
 }
 
 /// Política fail-closed de DLP, canários, anti-exfiltração Markdown (`GOV1`) e dual-epoch (`R0`).
+///
+/// # Contrato de invariante Unicode/confusables
+/// Toda varredura (`scan_bytes`) e redação (`redact_pii`) nesta fronteira de egresso deve aplicar
+/// previamente normalização Unicode canônica (`NFKC`), remoção de caracteres invisíveis/fillers
+/// (`U+200B`, `U+2800`, `U+3164`, formatadores `Cf` e controles não-whitespace) e folding
+/// determinístico UTS #39 de homóglifos cirílicos/gregos e pontuação confusável, garantindo que
+/// ofuscações Unicode não contornem a detecção de credenciais, canários, PII ou URLs Markdown.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EgressDlpPolicy {
     pub policy_epoch: u64,
@@ -204,7 +211,8 @@ impl Default for EgressDlpPolicy {
 }
 
 impl EgressDlpPolicy {
-    /// Redige ocorrências de PII (CPF, CNPJ e e-mail) no texto de saída quando `block_pii` está ativo.
+    /// Redige ocorrências de PII (CPF, CNPJ e e-mail) no texto de saída quando `block_pii` está ativo,
+    /// incluindo variantes ofuscadas por fullwidth (`NFKC`), caracteres invisíveis/fillers ou homóglifos UTS #39.
     pub fn redact_pii(&self, text: &str) -> String {
         if !self.block_pii {
             return text.to_string();
@@ -224,7 +232,8 @@ impl EgressDlpPolicy {
         out
     }
 
-    /// Inspeciona bytes de chunk ou resposta contra credenciais, PII (CPF/CNPJ/e-mail), tokens canário e URLs Markdown exfiltrantes.
+    /// Inspeciona bytes de chunk ou resposta contra credenciais, PII (CPF/CNPJ/e-mail), tokens canário e URLs Markdown exfiltrantes,
+    /// após normalização Unicode canônica (`NFKC` + remoção de invisíveis/fillers + folding UTS #39).
     pub fn scan_bytes(&self, payload: &[u8]) -> Result<(), DlpViolationReason> {
         let text = String::from_utf8_lossy(payload);
 
