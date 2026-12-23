@@ -100,6 +100,23 @@ groups:
           mttd_target: "5m"
           mttr_target: "30m"
 
+      - alert: ArkheSocFalcoDiscoveryDetected
+        expr: increase(falco_events_total{rule="Arkhe Cloud Metadata or K8s Discovery"}[5m]) >= 1
+        for: 0m
+        labels:
+          severity: warning
+          soc: "true"
+          siem: falco
+          category: discovery
+          mitre_atlas_tactic: discovery
+          pager: oncall-soc
+        annotations:
+          summary: "Sondagem de metadados cloud (IMDS) ou enumeração K8s/modelos detectada em container Arkhe ({{ $labels.k8s_ns_name }}/{{ $labels.k8s_pod_name }})"
+          description: "Falco detectou sondagem de metadados cloud IMDS (169.254.169.254 / fd00:ec2::254) ou enumeração não autorizada da API Kubernetes/endpoints de modelos (Arkhe Cloud Metadata or K8s Discovery) nos últimos 5 minutos. Auditar isolamento de rede, RBAC e telemetria de descoberta."
+          runbook_url: "ops/runbooks/ir-playbooks.md#ArkheSocFalcoDiscoveryDetected"
+          mttd_target: "15m"
+          mttr_target: "2h"
+
       - alert: ArkheSocFalcoExporterDown
         expr: up{job="falco-exporter"} == 0
         for: 2m
