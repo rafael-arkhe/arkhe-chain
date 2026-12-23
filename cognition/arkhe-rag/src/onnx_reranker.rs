@@ -9,7 +9,7 @@ use ort::environment::Environment;
 use ort::session::Session;
 use ort::value::Tensor;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::retrieval::{
     normalize_sha256_hex, tokenize, AsyncReranker, Bm25Index, Hit, PinnedRerankerModel, Reranker,
@@ -44,7 +44,7 @@ enum OnnxInputMode {
 
 /// Reranker cross-encoder local executado via ONNX Runtime (`ort`) sobre artefato pinado por SHA-256.
 pub struct OnnxCrossEncoderReranker {
-    session: Mutex<Session>,
+    session: Arc<Mutex<Session>>,
     model_sha256: String,
     input_mode: OnnxInputMode,
     max_seq_len: usize,
@@ -115,7 +115,7 @@ impl OnnxCrossEncoderReranker {
         };
 
         Ok(Self {
-            session: Mutex::new(session),
+            session: Arc::new(Mutex::new(session)),
             model_sha256: verified_sha256,
             input_mode,
             max_seq_len,
@@ -129,63 +129,13 @@ impl OnnxCrossEncoderReranker {
 
     /// Pontua pares `(query, documento)` diretamente via inferência ONNX Runtime (`ort`).
     pub fn score_pairs(&self, query: &str, documents: &[&str]) -> Result<Vec<f64>, RerankerError> {
-        if documents.is_empty() {
-            return Ok(Vec::new());
-        }
-        let batch = documents.len();
-        let mut session = self
-            .session
-            .lock()
-            .map_err(|_| RerankerError::Inference("mutex da sessão ort envenenado".into()))?;
-
-        let raw_scores: Vec<f32> = match &self.input_mode {
-            OnnxInputMode::FeatureVector { input_name } => {
-                let mut flat = Vec::with_capacity(batch * CROSS_ENCODER_FEATURE_DIM);
-                for doc in documents {
-                    flat.extend_from_slice(&extract_pair_features(query, doc));
-                }
-                let tensor = Tensor::from_array(([batch, CROSS_ENCODER_FEATURE_DIM], flat))
-                    .map_err(|err| RerankerError::Inference(err.to_string()))?;
-                let outputs = session
-                    .run(vec![(input_name.as_str(), tensor.into_dyn())])
-                    .map_err(|err| RerankerError::Inference(err.to_string()))?;
-                extract_batch_scores(&outputs, batch)?
-            }
-            OnnxInputMode::TokenIds { has_token_type_ids } => {
-                let encoded = encode_token_pairs(query, documents, self.max_seq_len);
-                let seq_len = encoded.seq_len;
-                let ids_tensor = Tensor::from_array(([batch, seq_len], encoded.input_ids))
-                    .map_err(|err| RerankerError::Inference(err.to_string()))?;
-                let mask_tensor = Tensor::from_array(([batch, seq_len], encoded.attention_mask))
-                    .map_err(|err| RerankerError::Inference(err.to_string()))?;
-                let mut inputs = vec![
-                    ("input_ids", ids_tensor.into_dyn()),
-                    ("attention_mask", mask_tensor.into_dyn()),
-                ];
-                if *has_token_type_ids {
-                    let types_tensor =
-                        Tensor::from_array(([batch, seq_len], encoded.token_type_ids))
-                            .map_err(|err| RerankerError::Inference(err.to_string()))?;
-                    inputs.push(("token_type_ids", types_tensor.into_dyn()));
-                }
-                let outputs = session
-                    .run(inputs)
-                    .map_err(|err| RerankerError::Inference(err.to_string()))?;
-                extract_batch_scores(&outputs, batch)?
-            }
-        };
-
-        let mut scores = Vec::with_capacity(batch);
-        for (idx, val) in raw_scores.into_iter().enumerate() {
-            let score = f64::from(val);
-            if !score.is_finite() {
-                return Err(RerankerError::NonFiniteScore {
-                    doc_id: format!("index:{idx}"),
-                });
-            }
-            scores.push(score);
-        }
-        Ok(scores)
+        score_pairs_with_session(
+            &self.session,
+            &self.input_mode,
+            self.max_seq_len,
+            query,
+            documents,
+        )
     }
 
     /// Reordena `hits` usando inferência cross-encoder ONNX com validação fail-closed.
@@ -206,33 +156,101 @@ impl OnnxCrossEncoderReranker {
             docs.push(document.text.as_str());
         }
         let scores = self.score_pairs(query, &docs)?;
-        let mut ranked: Vec<(usize, Hit)> = hits
-            .into_iter()
-            .zip(scores)
-            .enumerate()
-            .map(|(orig_idx, (mut hit, score))| {
-                hit.score = score;
-                (orig_idx, hit)
-            })
-            .collect();
-
-        for (_, hit) in &ranked {
-            if !hit.score.is_finite() {
-                return Err(RerankerError::NonFiniteScore {
-                    doc_id: hit.id.clone(),
-                });
-            }
-        }
-
-        ranked.sort_by(|(idx_a, a), (idx_b, b)| {
-            b.score
-                .total_cmp(&a.score)
-                .then_with(|| idx_a.cmp(idx_b))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-
-        Ok(ranked.into_iter().map(|(_, hit)| hit).collect())
+        rank_hits_with_scores(hits, scores)
     }
+}
+
+fn score_pairs_with_session(
+    session: &Arc<Mutex<Session>>,
+    input_mode: &OnnxInputMode,
+    max_seq_len: usize,
+    query: &str,
+    documents: &[&str],
+) -> Result<Vec<f64>, RerankerError> {
+    if documents.is_empty() {
+        return Ok(Vec::new());
+    }
+    let batch = documents.len();
+    let mut session = session
+        .lock()
+        .map_err(|_| RerankerError::Inference("mutex da sessão ort envenenado".into()))?;
+
+    let raw_scores: Vec<f32> = match input_mode {
+        OnnxInputMode::FeatureVector { input_name } => {
+            let mut flat = Vec::with_capacity(batch * CROSS_ENCODER_FEATURE_DIM);
+            for doc in documents {
+                flat.extend_from_slice(&extract_pair_features(query, doc));
+            }
+            let tensor = Tensor::from_array(([batch, CROSS_ENCODER_FEATURE_DIM], flat))
+                .map_err(|err| RerankerError::Inference(err.to_string()))?;
+            let outputs = session
+                .run(vec![(input_name.as_str(), tensor.into_dyn())])
+                .map_err(|err| RerankerError::Inference(err.to_string()))?;
+            extract_batch_scores(&outputs, batch)?
+        }
+        OnnxInputMode::TokenIds { has_token_type_ids } => {
+            let encoded = encode_token_pairs(query, documents, max_seq_len);
+            let seq_len = encoded.seq_len;
+            let ids_tensor = Tensor::from_array(([batch, seq_len], encoded.input_ids))
+                .map_err(|err| RerankerError::Inference(err.to_string()))?;
+            let mask_tensor = Tensor::from_array(([batch, seq_len], encoded.attention_mask))
+                .map_err(|err| RerankerError::Inference(err.to_string()))?;
+            let mut inputs = vec![
+                ("input_ids", ids_tensor.into_dyn()),
+                ("attention_mask", mask_tensor.into_dyn()),
+            ];
+            if *has_token_type_ids {
+                let types_tensor = Tensor::from_array(([batch, seq_len], encoded.token_type_ids))
+                    .map_err(|err| RerankerError::Inference(err.to_string()))?;
+                inputs.push(("token_type_ids", types_tensor.into_dyn()));
+            }
+            let outputs = session
+                .run(inputs)
+                .map_err(|err| RerankerError::Inference(err.to_string()))?;
+            extract_batch_scores(&outputs, batch)?
+        }
+    };
+
+    let mut scores = Vec::with_capacity(batch);
+    for (idx, val) in raw_scores.into_iter().enumerate() {
+        let score = f64::from(val);
+        if !score.is_finite() {
+            return Err(RerankerError::NonFiniteScore {
+                doc_id: format!("index:{idx}"),
+            });
+        }
+        scores.push(score);
+    }
+    Ok(scores)
+}
+
+fn rank_hits_with_scores(hits: Vec<Hit>, scores: Vec<f64>) -> Result<Vec<Hit>, RerankerError> {
+    let mut ranked: Vec<(usize, Hit)> = hits
+        .into_iter()
+        .zip(scores)
+        .enumerate()
+        .map(|(orig_idx, (mut hit, score))| {
+            hit.score = score;
+            (orig_idx, hit)
+        })
+        .collect();
+
+    for (_, hit) in &ranked {
+        if !hit.score.is_finite() {
+            return Err(RerankerError::NonFiniteScore {
+                doc_id: hit.id.clone(),
+            });
+        }
+    }
+
+    ranked.sort_by(|(idx_a, a), (idx_b, b)| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| idx_a.cmp(idx_b))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    Ok(ranked.into_iter().map(|(_, hit)| hit).collect())
 }
 
 impl Reranker for OnnxCrossEncoderReranker {

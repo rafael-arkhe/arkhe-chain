@@ -419,6 +419,61 @@ struct TenantChaffWindow {
     near_dup_hashes: BTreeMap<[u8; 32], usize>,
 }
 
+/// Delta incremental `O(|batch|)` para staging atômico de admissão antes do commit
+/// em [`TenantChaffWindow`], evitando clonar os mapas históricos `O(H)` a cada lote.
+#[derive(Debug, Default)]
+#[allow(dead_code)]
+struct BatchAdmissionDelta {
+    admitted_chunks: usize,
+    content_hashes: BTreeMap<[u8; 32], usize>,
+    near_dup_hashes: BTreeMap<[u8; 32], usize>,
+}
+
+#[allow(dead_code)]
+impl BatchAdmissionDelta {
+    fn stage_content_hash(
+        &mut self,
+        existing: Option<&TenantChaffWindow>,
+        hash: [u8; 32],
+    ) -> usize {
+        let base = existing
+            .and_then(|w| w.content_hashes.get(&hash))
+            .copied()
+            .unwrap_or(0);
+        let delta = self.content_hashes.entry(hash).or_insert(0);
+        *delta += 1;
+        base.saturating_add(*delta)
+    }
+
+    fn stage_near_dup_hash(
+        &mut self,
+        existing: Option<&TenantChaffWindow>,
+        hash: [u8; 32],
+    ) -> usize {
+        let base = existing
+            .and_then(|w| w.near_dup_hashes.get(&hash))
+            .copied()
+            .unwrap_or(0);
+        let delta = self.near_dup_hashes.entry(hash).or_insert(0);
+        *delta += 1;
+        base.saturating_add(*delta)
+    }
+
+    fn record_admitted(&mut self) {
+        self.admitted_chunks += 1;
+    }
+
+    fn commit_into(self, window: &mut TenantChaffWindow) {
+        window.admitted_count += self.admitted_chunks;
+        for (hash, delta) in self.content_hashes {
+            *window.content_hashes.entry(hash).or_insert(0) += delta;
+        }
+        for (hash, delta) in self.near_dup_hashes {
+            *window.near_dup_hashes.entry(hash).or_insert(0) += delta;
+        }
+    }
+}
+
 /// Guarda determinística de ingestão/recuperação anti-chaff e anti-duplicação por tenant.
 #[derive(Debug)]
 pub struct TenantChaffGuard {
