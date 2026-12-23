@@ -505,6 +505,8 @@ def main() -> int:
             "--test",
             "cognition_conformance",
             "--test",
+            "acal_metrics_e2e",
+            "--test",
             "canonical_agi_pipeline",
             "--test",
             "acal_provenance_binding",
