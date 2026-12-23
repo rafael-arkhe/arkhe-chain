@@ -34,7 +34,8 @@ from arkhe_runtime.independent_assurance import (
 )
 
 PATCHWORK_CHECKLIST_VERSION = "arkhe.patchwork.agi.v2.0"
-PATCHWORK_CHECKLIST_SPEC_ID = "ARKHE-PATCHWORK-AGI-CHECKLIST-v2-2026-12-20"
+CANONICAL_PATCHWORK_V2_SPEC_ID = "ARKHE-PATCHWORK-AGI-CHECKLIST-v2-2026-12-20"
+PATCHWORK_CHECKLIST_SPEC_ID = CANONICAL_PATCHWORK_V2_SPEC_ID
 
 # Partição canônica das 8 dimensões A–H: 5 + 5 + 4 + 5 + 4 + 4 + 5 + 4 = 36 itens.
 PATCHWORK_V2_DIMENSION_WEIGHTS: Mapping[str, int] = MappingProxyType(
@@ -1113,3 +1114,12 @@ def build_default_patchwork_scorecard_v2(
     if repo_root is not None:
         scorecard.verify_executable_evidence(repo_root)
     return scorecard
+
+
+def verify_patchwork_scorecard_gate(
+    repo_root: Path,
+    *,
+    scorecard: PatchworkScorecardV2 | None = None,
+) -> PatchworkScorecardV2:
+    """Portão fail-closed da taxonomia canônica e scorecard Patchwork AGI v2.0."""
+    raise NotImplementedError("verify_patchwork_scorecard_gate pendente de implementação")
