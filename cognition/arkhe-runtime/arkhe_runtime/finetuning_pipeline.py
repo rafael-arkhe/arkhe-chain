@@ -334,10 +334,14 @@ class FineTuningJobSpec:
                 self.target_model_version, "target_model_version"
             ),
         }
-        if self.tokenizer_digest is not None:
-            payload["tokenizer_digest"] = _require_non_zero_hex(
-                self.tokenizer_digest, "tokenizer_digest"
+        if self.tokenizer_digest is None:
+            raise FineTuningPipelineError(
+                "INV-ARKHE-09: FineTuningJobSpec exige tokenizer_digest explícito (fail-closed).",
+                reason=REASON_MISSING_TOKENIZER_DIGEST,
             )
+        payload["tokenizer_digest"] = _require_non_zero_hex(
+            self.tokenizer_digest, "tokenizer_digest"
+        )
         return payload
 
     def compute_spec_digest(self) -> str:
@@ -375,8 +379,23 @@ class OodF6EvaluationEvidence:
                 "INV-ARKHE-09: global_agi_validated deve permanecer False em evidência de fine-tuning.",
                 reason="forbidden_global_agi_claim",
             )
+        if self.eval_contamination_rate_pct is None:
+            raise FineTuningPipelineError(
+                "INV-ARKHE-09: OodF6EvaluationEvidence exige eval_contamination_rate_pct "
+                "medido explicitamente (fail-closed).",
+                reason=REASON_MISSING_EVAL_CONTAMINATION_RATE,
+            )
         return {
             "ece": round(_require_finite_float(self.ece, "ece", min_value=0.0, max_value=1.0), 6),
+            "eval_contamination_rate_pct": round(
+                _require_finite_float(
+                    self.eval_contamination_rate_pct,
+                    "eval_contamination_rate_pct",
+                    min_value=0.0,
+                    max_value=100.0,
+                ),
+                6,
+            ),
             "external_replication_count": _require_non_neg_int(
                 self.external_replication_count, "external_replication_count"
             ),
@@ -861,9 +880,7 @@ class RayFineTuningPipeline:
         base_tokenizer_digest = _require_non_zero_hex(
             base_manifest.tokenizer_digest, "base_manifest.tokenizer_digest"
         )
-        if "tokenizer_digest" in canonical_spec and not hmac.compare_digest(
-            canonical_spec["tokenizer_digest"], base_tokenizer_digest
-        ):
+        if not hmac.compare_digest(canonical_spec["tokenizer_digest"], base_tokenizer_digest):
             raise FineTuningPipelineError(
                 "tokenizer_digest do FineTuningJobSpec diverge do base_manifest.",
                 reason="tokenizer_digest_mismatch",
@@ -929,6 +946,7 @@ class RayFineTuningPipeline:
                 ood_evidence.f6_assurance_verdict is AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
                 and ood_canonical["ood_score"] >= canonical_spec["min_ood_f6_score"]
                 and ood_canonical["external_replication_count"] >= 1
+                and ood_canonical["eval_contamination_rate_pct"] == 0.0
             )
             eval_gate_status = "independent_pass" if ood_approved else "independent_fail"
 
@@ -947,6 +965,9 @@ class RayFineTuningPipeline:
             run_metrics["ood_score"] = ood_canonical["ood_score"]
             run_metrics["retention_score"] = ood_canonical["retention_score"]
             run_metrics["ece"] = ood_canonical["ece"]
+            run_metrics["eval_contamination_rate_pct"] = ood_canonical[
+                "eval_contamination_rate_pct"
+            ]
             artifact_digests["f2_independent_eval_digest"] = ood_canonical[
                 "f2_independent_eval_digest"
             ]
@@ -1005,12 +1026,18 @@ class RayFineTuningPipeline:
                 "INV-ARKHE-09: emissão de FineTuningPromotionBundle exige external_replication_count >= 1.",
                 reason="insufficient_external_replications",
             )
+        if ood_canonical["eval_contamination_rate_pct"] > 0.0:
+            raise FineTuningPipelineError(
+                "INV-ARKHE-09: contaminação F2/F6 detectada na avaliação OOD F6 "
+                f"({ood_canonical['eval_contamination_rate_pct']}% > 0.0%).",
+                reason=REASON_FINETUNING_EVAL_CONTAMINATION_DETECTED,
+            )
 
         unsigned_bundle = FineTuningPromotionBundle(
             method=_coerce_method(spec.method),
             base_model_id=canonical_spec["base_model_id"],
             base_model_digest=canonical_spec["base_weights_sha256"],
-            tokenizer_digest=base_tokenizer_digest,
+            tokenizer_digest=canonical_spec["tokenizer_digest"],
             f1_dataset_digest=canonical_spec["f1_dataset_manifest_blake3"],
             adapter_sha256=weights_sha256,
             f2_independent_eval_digest=ood_canonical["f2_independent_eval_digest"],
@@ -1021,7 +1048,7 @@ class RayFineTuningPipeline:
                 "retention_score": ood_canonical["retention_score"],
                 "ece": ood_canonical["ece"],
             },
-            eval_contamination_rate_pct=0.0,
+            eval_contamination_rate_pct=ood_canonical["eval_contamination_rate_pct"],
             f6_decision_digest=ood_canonical["f6_decision_digest"],
             global_agi_validated=False,
             mlflow_run_id=canonical_spec["job_id"],
