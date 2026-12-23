@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import tomllib
 import unittest
 from pathlib import Path
@@ -33,18 +34,24 @@ def _load_min_rust_version(toolchain_path: Path = RUST_TOOLCHAIN_FILE) -> tuple[
 
 MIN_RUST_VERSION = _load_min_rust_version()
 
-NONROOT_DOCKERFILES = (
-    "ops/runtime/Dockerfile",
-    "ops/mcp/Dockerfile",
-    "ops/health-agent/Dockerfile",
-    "ops/solana-swap-firewall/Dockerfile.gateway",
-    "deploy/federation/Dockerfile.arkhe-runtime",
-    "testnet/docker/Dockerfile",
-    "packaging/core/deploy/Dockerfile",
-    "apps/arkhe-ask/Dockerfile",
-    "apps/arkhe-intra/Dockerfile",
-    "python/packages/quadratic-agi/Dockerfile",
-)
+EXCLUDED_DOCKERFILE_DIR_PARTS = frozenset({"target", "node_modules", ".git"})
+# Snapshots históricos de auditoria com hashes SHA-256 imutáveis em manifestos de evidência.
+EXCLUDED_DOCKERFILE_PREFIXES: tuple[tuple[str, ...], ...] = (("docs", "evidence"),)
+
+
+def _discover_dockerfiles(root: Path = ROOT) -> tuple[str, ...]:
+    """Descobre dinamicamente todos os Dockerfiles do repositório, excluindo diretórios ignorados."""
+    discovered: list[str] = []
+    for path in sorted(root.rglob("Dockerfile*")):
+        if not path.is_file():
+            continue
+        rel_parts = path.relative_to(root).parts
+        if any(part in EXCLUDED_DOCKERFILE_DIR_PARTS for part in rel_parts):
+            continue
+        if any(rel_parts[: len(prefix)] == prefix for prefix in EXCLUDED_DOCKERFILE_PREFIXES):
+            continue
+        discovered.append(path.relative_to(root).as_posix())
+    return tuple(discovered)
 
 
 def _join_dockerfile_continuations(content: str) -> list[str]:
@@ -215,7 +222,10 @@ class ContainerHardeningTests(unittest.TestCase):
         self.assertIn("fetch(", mcp_hc)
         self.assertIn("http://127.0.0.1:8787/readyz", mcp_hc)
 
-        for rel_path in NONROOT_DOCKERFILES:
+        dockerfiles = _discover_dockerfiles()
+        self.assertTrue(dockerfiles, "Nenhum Dockerfile descoberto no repositório.")
+
+        for rel_path in dockerfiles:
             df_path = ROOT / rel_path
             self.assertTrue(df_path.is_file(), f"Dockerfile esperado não encontrado: {rel_path}")
             stages = _split_dockerfile_stages(df_path.read_text(encoding="utf-8"))
@@ -227,7 +237,10 @@ class ContainerHardeningTests(unittest.TestCase):
             )
 
     def test_cargo_build_dockerfiles_use_locked_and_modern_rust(self) -> None:
-        for rel_path in NONROOT_DOCKERFILES:
+        dockerfiles = _discover_dockerfiles()
+        self.assertTrue(dockerfiles, "Nenhum Dockerfile descoberto no repositório.")
+
+        for rel_path in dockerfiles:
             df_path = ROOT / rel_path
             stages = _split_dockerfile_stages(df_path.read_text(encoding="utf-8"))
 
@@ -260,7 +273,10 @@ class ContainerHardeningTests(unittest.TestCase):
                     )
 
     def test_dockerfiles_use_lf_line_endings(self) -> None:
-        for rel_path in NONROOT_DOCKERFILES:
+        dockerfiles = _discover_dockerfiles()
+        self.assertTrue(dockerfiles, "Nenhum Dockerfile descoberto no repositório.")
+
+        for rel_path in dockerfiles:
             with self.subTest(dockerfile=rel_path):
                 df_path = ROOT / rel_path
                 self.assertTrue(
@@ -272,6 +288,40 @@ class ContainerHardeningTests(unittest.TestCase):
                     raw_bytes,
                     f"{rel_path} deve usar finais de linha LF (sem CRLF).",
                 )
+
+    def test_discover_dockerfiles_excludes_ignored_dirs_and_finds_repo_dockerfiles(self) -> None:
+        discovered = _discover_dockerfiles()
+        self.assertIn(
+            "integration/arkhe-crm-bridge/receipt-receiver/deploy/Dockerfile",
+            discovered,
+        )
+        self.assertIn(
+            "kernel/arkhe-chain/testnet/docker/Dockerfile",
+            discovered,
+        )
+        self.assertFalse(
+            any(path.startswith("docs/evidence/") for path in discovered),
+            "Snapshots históricos em docs/evidence/ não devem ser incluídos na descoberta.",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            for rel in (
+                "services/app/Dockerfile",
+                "services/app/Dockerfile.worker",
+                "target/debug/Dockerfile",
+                "web/node_modules/pkg/Dockerfile",
+                ".git/hooks/Dockerfile",
+                "docs/evidence/2026-10-24-sample/Dockerfile",
+            ):
+                file_path = tmp_root / rel
+                file_path.parent.mkdir(parents=True, exist_ok=True)
+                file_path.write_text("FROM scratch\n", encoding="utf-8")
+
+            self.assertEqual(
+                _discover_dockerfiles(tmp_root),
+                ("services/app/Dockerfile", "services/app/Dockerfile.worker"),
+            )
 
     def test_docker_compose_config_validates_when_docker_available(self) -> None:
         docker = shutil.which("docker")
