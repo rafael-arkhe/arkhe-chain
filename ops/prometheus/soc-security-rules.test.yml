@@ -459,3 +459,71 @@ tests:
       - eval_time: 6m
         alertname: ArkheSocRagChaffPoisoningSpike
         exp_alerts: []
+
+  # Cenário positivo: alertas de ponto cego MITRE ATLAS (up == 0 por >= 2m)
+  - interval: 1m
+    input_series:
+      - series: 'up{job="arkhe-serving-gateway",instance="arkhe-serving-gateway:8000"}'
+        values: '1 0 0 0 0 0 0'
+      - series: 'up{job="arkhe-ask",instance="arkhe-ask:3000"}'
+        values: '1 0 0 0 0 0 0'
+
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: ArkheSocAiGatewayScrapeDown
+        exp_alerts:
+          - exp_labels:
+              job: arkhe-serving-gateway
+              instance: "arkhe-serving-gateway:8000"
+              severity: critical
+              soc: "true"
+              siem: arkhe-serving-gateway
+              category: telemetry-blindspot
+              pager: oncall-soc
+              mitre_atlas: AML.T0029
+            exp_annotations:
+              summary: "Alvo de métricas arkhe-serving-gateway indisponível (arkhe-serving-gateway:8000)"
+              description: "O alvo Prometheus arkhe-serving-gateway está fora do ar há mais de 2 minutos, criando ponto cego na detecção de Cost Harvesting e DoS de IA (MITRE ATLAS AML.T0029)."
+              runbook_url: "ops/runbooks/ir-playbooks.md#ArkheSocAiDenialOfServiceSaturation"
+              mttd_slo: "5m"
+              mttr_slo: "30m"
+              mttd_target: "5m"
+              mttr_target: "30m"
+
+      - eval_time: 4m
+        alertname: ArkheSocArkheAskScrapeDown
+        exp_alerts:
+          - exp_labels:
+              job: arkhe-ask
+              instance: "arkhe-ask:3000"
+              severity: critical
+              soc: "true"
+              siem: arkhe-rag
+              category: telemetry-blindspot
+              pager: oncall-soc
+              mitre_atlas: AML.T0043
+            exp_annotations:
+              summary: "Alvo de métricas arkhe-ask indisponível (arkhe-ask:3000)"
+              description: "O alvo Prometheus arkhe-ask está fora do ar há mais de 2 minutos, criando ponto cego na detecção de RAG Chaff Poisoning (MITRE ATLAS AML.T0043)."
+              runbook_url: "ops/runbooks/ir-playbooks.md#ArkheSocRagChaffPoisoningSpike"
+              mttd_slo: "5m"
+              mttr_slo: "30m"
+              mttd_target: "5m"
+              mttr_target: "30m"
+
+  # Cenário negativo: queda transitória < 2m nos alvos MITRE ATLAS não deve disparar
+  - interval: 1m
+    input_series:
+      - series: 'up{job="arkhe-serving-gateway",instance="arkhe-serving-gateway:8000"}'
+        values: '1 0 1 1 1 1 1 1'
+      - series: 'up{job="arkhe-ask",instance="arkhe-ask:3000"}'
+        values: '1 0 1 1 1 1 1 1'
+
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: ArkheSocAiGatewayScrapeDown
+        exp_alerts: []
+
+      - eval_time: 6m
+        alertname: ArkheSocArkheAskScrapeDown
+        exp_alerts: []
