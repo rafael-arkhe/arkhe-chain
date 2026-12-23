@@ -18,13 +18,16 @@ use arkhe_metacognition::{
     REJECTED_UNVERIFIED_FORGETTING,
 };
 use arkhe_tee::co_attestation::{
-    derive_co_attestation_report_data_v1 as rust_derive_co_attestation_report_data,
+    derive_co_attestation_report_data_v1 as rust_derive_co_attestation_report_data_v1,
+    derive_co_attestation_report_data_v2 as rust_derive_co_attestation_report_data_v2,
     derive_co_attestation_report_data_with_domain as rust_derive_co_attestation_report_data_with_domain,
+    derive_co_attestation_report_data_with_workload_bytes as rust_derive_co_attestation_report_data_with_workload_bytes,
     ProofSchemeId as RustProofSchemeId, ProofSchemePolicy as RustProofSchemePolicy,
-    ProofSchemeStatus as RustProofSchemeStatus, APPROVED as CO_ATTESTATION_APPROVED,
-    CO_ATTESTATION_DOMAIN_V1, CO_ATTESTATION_DOMAIN_V2, PQ_STARK_DOMAIN,
-    REJECTED_DEPRECATED_PROOF_SCHEME, REJECTED_INVALID_PROOF, REJECTED_INVALID_TEE_ATTESTATION,
-    REJECTED_MISSING_TEE_ATTESTATION, REJECTED_UNSUPPORTED_PROOF_SCHEME,
+    ProofSchemeStatus as RustProofSchemeStatus, TrustedBaseManifest as RustTrustedBaseManifest,
+    APPROVED as CO_ATTESTATION_APPROVED, CO_ATTESTATION_DOMAIN_V1, CO_ATTESTATION_DOMAIN_V2,
+    PQ_STARK_DOMAIN, REJECTED_DEPRECATED_PROOF_SCHEME, REJECTED_INVALID_PROOF,
+    REJECTED_INVALID_TEE_ATTESTATION, REJECTED_MISSING_TEE_ATTESTATION,
+    REJECTED_UNSUPPORTED_PROOF_SCHEME,
 };
 use arkhe_verify_core::attestation::{self, AttestationRecord};
 use arkhe_verify_core::mmr::{
@@ -1403,7 +1406,44 @@ fn derive_co_attestation_report_data<'py>(
         RustProofSchemeId::from_str(scheme_id).map_err(|e| PyValueError::new_err(e.to_string()))?;
     let action = parse_hash32(action_digest, "action_digest")?;
     let proof = parse_hash32(proof_digest, "proof_digest")?;
-    let rd = rust_derive_co_attestation_report_data(scheme, &action, &proof);
+    let rd = rust_derive_co_attestation_report_data_v2(scheme, &action, &proof);
+    Ok(PyBytes::new(py, &rd))
+}
+
+#[pyfunction]
+fn derive_co_attestation_report_data_v1<'py>(
+    py: Python<'py>,
+    scheme_id: &str,
+    action_digest: &[u8],
+    proof_digest: &[u8],
+) -> PyResult<Bound<'py, PyBytes>> {
+    let scheme =
+        RustProofSchemeId::from_str(scheme_id).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let action = parse_hash32(action_digest, "action_digest")?;
+    let proof = parse_hash32(proof_digest, "proof_digest")?;
+    let rd = rust_derive_co_attestation_report_data_v1(scheme, &action, &proof);
+    Ok(PyBytes::new(py, &rd))
+}
+
+#[pyfunction]
+fn derive_co_attestation_report_data_with_workload<'py>(
+    py: Python<'py>,
+    scheme_id: &str,
+    action_digest: &[u8],
+    proof_digest: &[u8],
+    workload_id: &[u8],
+) -> PyResult<Bound<'py, PyBytes>> {
+    let scheme =
+        RustProofSchemeId::from_str(scheme_id).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let action = parse_hash32(action_digest, "action_digest")?;
+    let proof = parse_hash32(proof_digest, "proof_digest")?;
+    let workload = parse_hash32(workload_id, "workload_id")?;
+    let rd = rust_derive_co_attestation_report_data_with_workload_bytes(
+        scheme.as_tag().as_bytes(),
+        &action,
+        &proof,
+        &workload,
+    );
     Ok(PyBytes::new(py, &rd))
 }
 
@@ -1415,12 +1455,55 @@ fn derive_co_attestation_report_data_with_domain<'py>(
     action_digest: &[u8],
     proof_digest: &[u8],
 ) -> PyResult<Bound<'py, PyBytes>> {
+    if domain == CO_ATTESTATION_DOMAIN_V2 {
+        return Err(PyValueError::new_err(
+            "CO_ATTESTATION_DOMAIN_V2 exige SHA-256 com workload_id via derive_co_attestation_report_data_with_workload",
+        ));
+    }
     let scheme =
         RustProofSchemeId::from_str(scheme_id).map_err(|e| PyValueError::new_err(e.to_string()))?;
     let action = parse_hash32(action_digest, "action_digest")?;
     let proof = parse_hash32(proof_digest, "proof_digest")?;
     let rd = rust_derive_co_attestation_report_data_with_domain(domain, scheme, &action, &proof);
     Ok(PyBytes::new(py, &rd))
+}
+
+#[pyfunction]
+fn trusted_base_manifest_digest<'py>(
+    py: Python<'py>,
+    source_hash: &str,
+    binary_hash: &str,
+    compiler_version: &str,
+    axioms_manifest_hash: &str,
+    enclave_measurement_hex: &str,
+) -> Bound<'py, PyBytes> {
+    let manifest = RustTrustedBaseManifest {
+        source_hash: source_hash.to_string(),
+        binary_hash: binary_hash.to_string(),
+        compiler_version: compiler_version.to_string(),
+        axioms_manifest_hash: axioms_manifest_hash.to_string(),
+        enclave_measurement_hex: enclave_measurement_hex.to_string(),
+    };
+    let digest = manifest.digest();
+    PyBytes::new(py, digest.as_bytes())
+}
+
+#[pyfunction]
+fn validate_trusted_base_manifest(
+    source_hash: &str,
+    binary_hash: &str,
+    compiler_version: &str,
+    axioms_manifest_hash: &str,
+    enclave_measurement_hex: &str,
+) -> bool {
+    let manifest = RustTrustedBaseManifest {
+        source_hash: source_hash.to_string(),
+        binary_hash: binary_hash.to_string(),
+        compiler_version: compiler_version.to_string(),
+        axioms_manifest_hash: axioms_manifest_hash.to_string(),
+        enclave_measurement_hex: enclave_measurement_hex.to_string(),
+    };
+    manifest.is_complete()
 }
 
 #[pyfunction]
@@ -1520,7 +1603,7 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     // arkhe-tee co-attestation
     m.add(
         "CO_ATTESTATION_DOMAIN",
-        PyBytes::new(py, CO_ATTESTATION_DOMAIN_V1),
+        PyBytes::new(py, CO_ATTESTATION_DOMAIN_V2),
     )?;
     m.add(
         "CO_ATTESTATION_DOMAIN_V1",
@@ -1550,10 +1633,17 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     m.add("REJECTED_INVALID_PROOF", REJECTED_INVALID_PROOF)?;
     m.add_function(wrap_pyfunction!(derive_co_attestation_report_data, m)?)?;
+    m.add_function(wrap_pyfunction!(derive_co_attestation_report_data_v1, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        derive_co_attestation_report_data_with_workload,
+        m
+    )?)?;
     m.add_function(wrap_pyfunction!(
         derive_co_attestation_report_data_with_domain,
         m
     )?)?;
+    m.add_function(wrap_pyfunction!(trusted_base_manifest_digest, m)?)?;
+    m.add_function(wrap_pyfunction!(validate_trusted_base_manifest, m)?)?;
     m.add_function(wrap_pyfunction!(validate_proof_scheme_policy, m)?)?;
     m.add_function(wrap_pyfunction!(evaluate_proof_scheme_policy, m)?)?;
 
