@@ -282,3 +282,86 @@ def test_m7_manifest_rejects_path_traversal_and_forecast_as_evidence(tmp_path: P
     with pytest.raises(EvidenceTransitionError) as forecast_exc:
         gate.promote(EvidenceState.SOURCE_CHECKED, artifact=forecast_artifact)
     assert forecast_exc.value.reason == "forecast_forbidden_as_evidence"
+
+
+def test_m7_manifest_enforces_fips204_context_and_rejects_ml_dsa_eth_variants(
+    tmp_path: Path,
+) -> None:
+    """Valida contexto FIPS 204, bloqueio de variantes ML_DSA_*_ETH e proibição de ops/local."""
+    root_dir, manifest_path, manifest_digest = _write_sealed_workspace(tmp_path / "pqc-checks")
+    check = TamperEvidentManifestCheck(require_pqc=True)
+
+    # Contexto FIPS 204 válido (não vazio e <= 255 bytes) passa
+    valid_ctx = ManifestSignatureMetadata(
+        signature_label=CryptoSignatureLabel.PQC_FIPS_204_ML_DSA,
+        algorithm="ML-DSA-65",
+        claimed_pqc=True,
+        signature_hex="ef" * 3309,
+        manifest_digest_sha256=manifest_digest,
+        fips204_context="arkhe-evidential-v2",
+    )
+    res_ok = check.verify_manifest_file(
+        root_dir,
+        manifest_path=manifest_path,
+        signature_metadata=valid_ctx,
+    )
+    assert res_ok.valid is True
+
+    # Contexto FIPS 204 vazio ou acima de 255 bytes falha fechado
+    for bad_ctx in ("", "   ", "a" * 256):
+        bad_meta = ManifestSignatureMetadata(
+            signature_label=CryptoSignatureLabel.PQC_FIPS_204_ML_DSA,
+            algorithm="ML-DSA-65",
+            claimed_pqc=True,
+            signature_hex="ef" * 3309,
+            manifest_digest_sha256=manifest_digest,
+            fips204_context=bad_ctx,
+        )
+        res_bad = check.verify_manifest_file(
+            root_dir,
+            manifest_path=manifest_path,
+            signature_metadata=bad_meta,
+        )
+        assert res_bad.valid is False
+        assert "invalid_fips204_context" in res_bad.reasons
+
+    # Variante ML_DSA_*_ETH proibida falha fechado (paridade com arkhe-pqc-core)
+    eth_meta = ManifestSignatureMetadata(
+        signature_label=CryptoSignatureLabel.PQC_FIPS_204_ML_DSA,
+        algorithm="ML_DSA_65_ETH",
+        claimed_pqc=True,
+        signature_hex="ef" * 3309,
+        manifest_digest_sha256=manifest_digest,
+        fips204_context="arkhe-evidential-v2",
+    )
+    res_eth = check.verify_manifest_file(
+        root_dir,
+        manifest_path=manifest_path,
+        signature_metadata=eth_meta,
+    )
+    assert res_eth.valid is False
+    assert "forbidden_ml_dsa_eth_variant" in res_eth.reasons
+
+    # Entrada em ops/local no MANIFEST.sha256 falha fechado (ADR-021)
+    ops_local = root_dir / "ops" / "local"
+    ops_local.mkdir(parents=True)
+    secret_file = ops_local / "creds.json"
+    secret_file.write_text('{"token": "secret"}\n', encoding="utf-8")
+    ops_manifest = root_dir / "MANIFEST_OPS_LOCAL.sha256"
+    ops_manifest.write_text(
+        f"{_sha256_hex(secret_file.read_bytes())}  ops/local/creds.json\n",
+        encoding="utf-8",
+    )
+    res_ops = check.verify_manifest_file(
+        root_dir,
+        manifest_path=ops_manifest,
+        signature_metadata=ManifestSignatureMetadata(
+            signature_label=CryptoSignatureLabel.PQC_FIPS_204_ML_DSA,
+            algorithm="ML-DSA-65",
+            claimed_pqc=True,
+            signature_hex="ef" * 3309,
+            fips204_context="arkhe-evidential-v2",
+        ),
+    )
+    assert res_ops.valid is False
+    assert "local_credentials_in_manifest" in res_ops.reasons
