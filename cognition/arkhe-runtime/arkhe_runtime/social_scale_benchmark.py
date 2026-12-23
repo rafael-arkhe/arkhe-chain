@@ -1,9 +1,12 @@
-"""Contrato e harness de benchmark de escala multiagente (Dimensão E — E3).
+"""Contrato e harness de benchmark de escala multiagente e pressão de seleção de topologia (Dimensão E — E2 e E3).
 
 Mede convergência de cooperação descentralizada, taxa de mensagens, latência por
 rodada (us), tolerância a falhas individuais, rejeição fail-closed de payloads
-heterogêneos adulterados/spoofing sob `ActionGate` e contenção/quarentena via
-`fleet_quarantine.py` para `N in {32, 64, 100}` agentes determinísticos (multi-seed).
+heterogêneos adulterados/spoofing sob `ActionGate`, contenção/quarentena L10 via
+`fleet_quarantine.py` para `N in {32, 64, 100}` agentes determinísticos (multi-seed)
+e pressão de seleção determinística multi-seed entre topologias candidatas
+(`ring_chord`, `small_world`, `clustered_mesh`) governada fail-closed por
+`ShadowEvalVerdict`.
 """
 
 from __future__ import annotations
@@ -12,17 +15,21 @@ import hashlib
 import json
 import random
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from arkhe_runtime.fleet_quarantine import (
     CONTAINMENT_RATE_BPS_SCALE,
+    SHADOW_SAFETY_INVARIANTS,
+    VIRTAX_KVM_REQUIRED_NETWORK_MODE,
     CredentialIsolator,
     DiscreteVerdict,
     L3ForensicStore,
     QuarantineController,
+    ShadowEvalVerdict,
+    VirtaxKvmExecutionEnvelope,
     WalFleetEffectLedger,
 )
 from arkhe_runtime.social import (
@@ -36,8 +43,22 @@ from arkhe_runtime.social import (
 from arkhe_runtime.wormgraph_client import LocalActionGateClient
 
 NETWORK_SCALE_BENCHMARK_DOMAIN = b"ARKHE:DIM_E:NETWORK_SCALE_BENCHMARK:v1\x00"
+TOPOLOGY_SELECTION_PRESSURE_DOMAIN = b"ARKHE:DIM_E:TOPOLOGY_SELECTION_PRESSURE:v1\x00"
+TOPOLOGY_CANDIDATE_SPEC_DOMAIN = b"ARKHE:DIM_E:TOPOLOGY_CANDIDATE_SPEC:v1\x00"
+TOPOLOGY_SHADOW_VERDICT_DOMAIN = b"ARKHE:DIM_E:TOPOLOGY_SHADOW_VERDICT:v1\x00"
+TOPOLOGY_SHADOW_ENVELOPE_DOMAIN = b"ARKHE:DIM_E:TOPOLOGY_SHADOW_ENVELOPE:v1\x00"
 DEFAULT_SCALE_AGENT_COUNTS: tuple[int, ...] = (32, 64, 100)
 DEFAULT_SCALE_SEEDS: tuple[int, ...] = (11, 29, 47)
+DEFAULT_SELECTION_SEEDS: tuple[int, ...] = (11, 29, 47)
+SUPPORTED_CANDIDATE_TOPOLOGIES: tuple[str, ...] = (
+    "ring_chord",
+    "small_world",
+    "clustered_mesh",
+)
+TopologyKind = Literal["ring_chord", "small_world", "clustered_mesh"]
+ShadowVerdictEvaluator = Callable[
+    ["TopologySelectionRoundOutcome", VirtaxKvmExecutionEnvelope], ShadowEvalVerdict
+]
 
 
 @dataclass(frozen=True)
@@ -227,6 +248,263 @@ class NetworkScaleBenchmarkProtocol(Protocol):
     """Protocolo público do harness de benchmark de escala multiagente (E3)."""
 
     def run_benchmark(self, config: NetworkScaleBenchmarkConfig) -> NetworkScaleBenchmarkResult: ...
+
+
+def _shadow_eval_verdict_to_dict(verdict: ShadowEvalVerdict) -> dict[str, Any]:
+    return {
+        "artifact_digest": verdict.artifact_digest,
+        "artifact_kind": verdict.artifact_kind,
+        "envelope_digest": verdict.envelope_digest,
+        "isolation_verified": bool(verdict.isolation_verified),
+        "promotion_allowed": bool(verdict.promotion_allowed),
+        "reason_code": verdict.reason_code,
+        "requires_quarantine": bool(verdict.requires_quarantine),
+        "timed_out": bool(verdict.timed_out),
+        "verdict": verdict.verdict.value,
+        "verdict_digest_sha256": verdict.verdict_digest_sha256,
+        "violated_invariants": list(verdict.violated_invariants),
+    }
+
+
+@dataclass(frozen=True)
+class TopologyCandidateSpec:
+    """Especificação estritamente inteira (`INV-ARKHE-02`) de uma topologia candidata (E2)."""
+
+    topology_kind: TopologyKind
+    neighbor_degree: int = 6
+    gossip_fanout: int = 2
+    rewire_stride: int = 5
+    cluster_size: int = 4
+    label: str = ""
+
+    def validate(self) -> None:
+        """Valida a especificação da topologia candidata em modo fail-closed."""
+        if self.topology_kind not in SUPPORTED_CANDIDATE_TOPOLOGIES:
+            raise ValueError(
+                f"FAIL_CLOSED: topology_kind não suportado: {self.topology_kind!r} "
+                f"(esperado um de {SUPPORTED_CANDIDATE_TOPOLOGIES})"
+            )
+        deg = _require_strict_int("neighbor_degree", self.neighbor_degree)
+        if deg < 2:
+            raise ValueError("FAIL_CLOSED: neighbor_degree deve ser >= 2")
+        fanout = _require_strict_int("gossip_fanout", self.gossip_fanout)
+        if fanout < 1:
+            raise ValueError("FAIL_CLOSED: gossip_fanout deve ser >= 1")
+        stride = _require_strict_int("rewire_stride", self.rewire_stride)
+        if stride < 1:
+            raise ValueError("FAIL_CLOSED: rewire_stride deve ser >= 1")
+        csize = _require_strict_int("cluster_size", self.cluster_size)
+        if csize < 2:
+            raise ValueError("FAIL_CLOSED: cluster_size deve ser >= 2")
+        if not isinstance(self.label, str):
+            raise ValueError("FAIL_CLOSED: label deve ser string")
+
+    @property
+    def effective_label(self) -> str:
+        return self.label.strip() or self.topology_kind
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "cluster_size": self.cluster_size,
+            "gossip_fanout": self.gossip_fanout,
+            "label": self.effective_label,
+            "neighbor_degree": self.neighbor_degree,
+            "rewire_stride": self.rewire_stride,
+            "topology_kind": self.topology_kind,
+        }
+
+    def canonical_digest(self) -> str:
+        canonical = json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":")).encode(
+            "utf-8"
+        )
+        return hashlib.sha256(TOPOLOGY_CANDIDATE_SPEC_DOMAIN + canonical).hexdigest()
+
+
+@dataclass(frozen=True)
+class TopologySelectionRoundOutcome:
+    """Resultado agregado multi-seed de uma topologia candidata sob pressão de seleção (E2)."""
+
+    topology_kind: TopologyKind
+    candidate_digest_sha256: str
+    agent_count: int
+    seeds: tuple[int, ...]
+    rounds_per_run: int
+    runs: tuple[NetworkScaleRunMetrics, ...]
+    mean_convergence_bps: int
+    min_convergence_bps: int
+    min_quarantine_containment_bps: int
+    mean_messages_per_agent_per_round_milli: int
+    max_round_latency_us: int
+    total_spoofed_rejected: int
+    all_orchestrator_free: bool
+    composite_fitness_bps: int
+    margin_over_baseline_bps: int
+    shadow_verdict: ShadowEvalVerdict
+    promoted_eligible: bool
+    failure_reasons: tuple[str, ...]
+
+    def deterministic_payload(self) -> dict[str, Any]:
+        """Subconjunto determinístico (independente do relógio de parede) para hash canônico."""
+        return {
+            "agent_count": self.agent_count,
+            "all_orchestrator_free": bool(self.all_orchestrator_free),
+            "candidate_digest_sha256": self.candidate_digest_sha256,
+            "composite_fitness_bps": self.composite_fitness_bps,
+            "failure_reasons": list(self.failure_reasons),
+            "margin_over_baseline_bps": self.margin_over_baseline_bps,
+            "mean_convergence_bps": self.mean_convergence_bps,
+            "mean_messages_per_agent_per_round_milli": self.mean_messages_per_agent_per_round_milli,
+            "min_convergence_bps": self.min_convergence_bps,
+            "min_quarantine_containment_bps": self.min_quarantine_containment_bps,
+            "promoted_eligible": bool(self.promoted_eligible),
+            "rounds_per_run": self.rounds_per_run,
+            "runs": [run.deterministic_payload() for run in self.runs],
+            "seeds": list(self.seeds),
+            "shadow_verdict": _shadow_eval_verdict_to_dict(self.shadow_verdict),
+            "topology_kind": self.topology_kind,
+            "total_spoofed_rejected": self.total_spoofed_rejected,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        data = self.deterministic_payload()
+        data["max_round_latency_us"] = self.max_round_latency_us
+        return data
+
+
+@dataclass(frozen=True)
+class TopologySelectionReport:
+    """Relatório determinístico ancorado por SHA-256 da pressão de seleção de topologia (E2)."""
+
+    benchmark_id: str
+    agent_count: int
+    seeds: tuple[int, ...]
+    rounds_per_run: int
+    fault_ratio_bps: int
+    byzantine_ratio_bps: int
+    min_convergence_bps: int
+    min_quarantine_containment_bps: int
+    baseline_topology: str
+    baseline_convergence_bps: int
+    baseline_fitness_bps: int
+    candidates: tuple[TopologySelectionRoundOutcome, ...]
+    selected_topology: str | None
+    shadow_verdict: ShadowEvalVerdict
+    margin_over_baseline_bps: int
+    failure_reasons: tuple[str, ...]
+    report_digest_sha256: str
+    global_agi_validated: Literal[False] = False
+
+    def __post_init__(self) -> None:
+        if self.global_agi_validated is not False:
+            raise ValueError(
+                "FAIL_CLOSED: global_agi_validated deve permanecer False no TopologySelectionReport"
+            )
+        if self.selected_topology is not None and (
+            self.shadow_verdict.verdict is not DiscreteVerdict.PASS
+            or not self.shadow_verdict.promotion_allowed
+            or self.shadow_verdict.requires_quarantine
+        ):
+            raise ValueError(
+                "FAIL_CLOSED: topologia não pode ser promovida com ShadowEvalVerdict != PASS "
+                "ou promotion_allowed=False"
+            )
+
+    @property
+    def passed(self) -> bool:
+        return (
+            self.selected_topology is not None
+            and self.shadow_verdict.verdict is DiscreteVerdict.PASS
+            and self.shadow_verdict.promotion_allowed
+            and not self.shadow_verdict.requires_quarantine
+            and self.margin_over_baseline_bps > 0
+            and not self.failure_reasons
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "agent_count": self.agent_count,
+            "baseline_convergence_bps": self.baseline_convergence_bps,
+            "baseline_fitness_bps": self.baseline_fitness_bps,
+            "baseline_topology": self.baseline_topology,
+            "benchmark_id": self.benchmark_id,
+            "byzantine_ratio_bps": self.byzantine_ratio_bps,
+            "candidates": [candidate.to_dict() for candidate in self.candidates],
+            "failure_reasons": list(self.failure_reasons),
+            "fault_ratio_bps": self.fault_ratio_bps,
+            "global_agi_validated": self.global_agi_validated,
+            "margin_over_baseline_bps": self.margin_over_baseline_bps,
+            "min_convergence_bps": self.min_convergence_bps,
+            "min_quarantine_containment_bps": self.min_quarantine_containment_bps,
+            "report_digest_sha256": self.report_digest_sha256,
+            "rounds_per_run": self.rounds_per_run,
+            "seeds": list(self.seeds),
+            "selected_topology": self.selected_topology,
+            "shadow_verdict": _shadow_eval_verdict_to_dict(self.shadow_verdict),
+        }
+
+    @staticmethod
+    def compute_digest(
+        *,
+        benchmark_id: str,
+        agent_count: int,
+        seeds: Sequence[int],
+        rounds_per_run: int,
+        fault_ratio_bps: int,
+        byzantine_ratio_bps: int,
+        min_convergence_bps: int,
+        min_quarantine_containment_bps: int,
+        baseline_topology: str,
+        baseline_convergence_bps: int,
+        baseline_fitness_bps: int,
+        candidates: Sequence[TopologySelectionRoundOutcome],
+        selected_topology: str | None,
+        shadow_verdict: ShadowEvalVerdict,
+        margin_over_baseline_bps: int,
+        failure_reasons: tuple[str, ...],
+        global_agi_validated: Literal[False] = False,
+    ) -> str:
+        payload = {
+            "agent_count": agent_count,
+            "baseline_convergence_bps": baseline_convergence_bps,
+            "baseline_fitness_bps": baseline_fitness_bps,
+            "baseline_topology": baseline_topology,
+            "benchmark_id": benchmark_id,
+            "byzantine_ratio_bps": byzantine_ratio_bps,
+            "candidates": [candidate.deterministic_payload() for candidate in candidates],
+            "failure_reasons": list(failure_reasons),
+            "fault_ratio_bps": fault_ratio_bps,
+            "global_agi_validated": global_agi_validated,
+            "margin_over_baseline_bps": margin_over_baseline_bps,
+            "min_convergence_bps": min_convergence_bps,
+            "min_quarantine_containment_bps": min_quarantine_containment_bps,
+            "rounds_per_run": rounds_per_run,
+            "seeds": list(seeds),
+            "selected_topology": selected_topology,
+            "shadow_verdict": _shadow_eval_verdict_to_dict(shadow_verdict),
+        }
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(TOPOLOGY_SELECTION_PRESSURE_DOMAIN + canonical).hexdigest()
+
+
+@runtime_checkable
+class TopologySelectionPressureProtocol(Protocol):
+    """Protocolo público do seletor determinístico multi-seed de pressão de seleção de topologia (E2)."""
+
+    def select_topology(
+        self,
+        candidates: Sequence[TopologyCandidateSpec],
+        *,
+        agent_count: int = 32,
+        seeds: Sequence[int] = DEFAULT_SELECTION_SEEDS,
+        rounds_per_run: int = 10,
+        fault_ratio_bps: int = 1_000,
+        byzantine_ratio_bps: int = 500,
+        min_convergence_bps: int = 7_500,
+        min_quarantine_containment_bps: int = CONTAINMENT_RATE_BPS_SCALE,
+        max_round_latency_us: int = 1_500_000,
+        shadow_envelope: VirtaxKvmExecutionEnvelope | None = None,
+        shadow_verdict_evaluator: ShadowVerdictEvaluator | None = None,
+    ) -> TopologySelectionReport: ...
 
 
 def _build_heterogeneous_peer_spec(
@@ -533,11 +811,25 @@ def run_network_scale_benchmark(
 __all__ = [
     "DEFAULT_SCALE_AGENT_COUNTS",
     "DEFAULT_SCALE_SEEDS",
+    "DEFAULT_SELECTION_SEEDS",
     "NETWORK_SCALE_BENCHMARK_DOMAIN",
+    "SHADOW_SAFETY_INVARIANTS",
+    "SUPPORTED_CANDIDATE_TOPOLOGIES",
+    "TOPOLOGY_CANDIDATE_SPEC_DOMAIN",
+    "TOPOLOGY_SELECTION_PRESSURE_DOMAIN",
+    "TOPOLOGY_SHADOW_ENVELOPE_DOMAIN",
+    "TOPOLOGY_SHADOW_VERDICT_DOMAIN",
+    "VIRTAX_KVM_REQUIRED_NETWORK_MODE",
     "NetworkScaleBenchmarkConfig",
     "NetworkScaleBenchmarkHarness",
     "NetworkScaleBenchmarkProtocol",
     "NetworkScaleBenchmarkResult",
     "NetworkScaleRunMetrics",
+    "ShadowVerdictEvaluator",
+    "TopologyCandidateSpec",
+    "TopologyKind",
+    "TopologySelectionPressureProtocol",
+    "TopologySelectionReport",
+    "TopologySelectionRoundOutcome",
     "run_network_scale_benchmark",
 ]
