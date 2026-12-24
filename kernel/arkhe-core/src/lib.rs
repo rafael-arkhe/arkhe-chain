@@ -10,6 +10,7 @@ pub mod formal_proof;
 pub mod match_summary;
 pub mod measurement;
 pub mod output_proof;
+pub mod photonic;
 pub mod release;
 pub mod release_index;
 pub mod review;
