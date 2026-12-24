@@ -454,3 +454,586 @@ async fn bonsai_http_backend_completes_proving_flow() {
     assert_eq!(proof.proof_bytes.len(), 260);
     assert_eq!(&proof.proof_bytes[..4], &RISC0_GROTH16_SELECTOR);
 }
+
+#[cfg(feature = "bonsai")]
+#[tokio::test]
+async fn test_bonsai_client_enforces_presigned_host_allowlist_and_egress_guards() {
+    use arkhe_zkvm_prover::MAX_BONSAI_RESPONSE_BYTES;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let batch = build_sdk_settlement_batch();
+    let prover_preflight = EmbeddedZkvmProver::new(ProverConfig::local()).unwrap();
+    let expected_journal = prover_preflight
+        .preflight(&GuestRequest::SettlementBatch(batch.clone()))
+        .unwrap();
+
+    // Helper que inicia um listener armadilha para garantir 0 requisições indevidas.
+    async fn spawn_trap_server() -> (std::net::SocketAddr, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+        (addr, hits)
+    }
+
+    // 1. presigned_host_allowlist rejeita host não listado para PUT de input e PUT de imagem ELF.
+    {
+        let (trap_addr, trap_hits) = spawn_trap_server().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{api_addr}");
+        let presigned_url = format!("http://{trap_addr}/put-input");
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or_default();
+                let (status, body) = if first_line.starts_with("GET /images/upload/") {
+                    ("204 No Content", String::new())
+                } else if first_line.starts_with("GET /inputs/upload") {
+                    (
+                        "200 OK",
+                        serde_json::json!({ "url": presigned_url, "uuid": "inp-blocked" })
+                            .to_string(),
+                    )
+                } else {
+                    ("404 Not Found", String::new())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let cfg = ProverConfig::bonsai(&base_url, "test-api-key")
+            .with_presigned_host_allowlist(["uploads.bonsai.example"]);
+        let prover = EmbeddedZkvmProver::new(cfg).unwrap();
+        let err = prover
+            .prove_settlement_batch(batch.clone())
+            .await
+            .expect_err("PUT pré-assinado para host fora da allowlist deve falhar fail-closed");
+        assert!(
+            matches!(err, ProverError::BonsaiHttp(_)),
+            "esperado ProverError::BonsaiHttp para host fora da allowlist, obtido: {err:?}"
+        );
+        server.await.unwrap();
+        assert_eq!(
+            trap_hits.load(Ordering::SeqCst),
+            0,
+            "cliente Bonsai não pode enviar PUT para host fora da presigned_host_allowlist"
+        );
+    }
+
+    // 2. presigned_host_allowlist vazia (`Some(vec![])`) bloqueia PUT de imagem ELF (fail-closed).
+    {
+        let (trap_addr, trap_hits) = spawn_trap_server().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{api_addr}");
+        let presigned_img_url = format!("http://{trap_addr}/put-elf");
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let _ = socket.read(&mut buf).await.unwrap();
+            let body = serde_json::json!({ "url": presigned_img_url }).to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        });
+
+        let cfg = ProverConfig::bonsai(&base_url, "test-api-key")
+            .with_presigned_host_allowlist(Vec::<String>::new());
+        let prover = EmbeddedZkvmProver::new(cfg).unwrap();
+        let err = prover
+            .prove_settlement_batch(batch.clone())
+            .await
+            .expect_err("presigned_host_allowlist vazia deve bloquear PUT de imagem fail-closed");
+        assert!(matches!(err, ProverError::BonsaiHttp(_)));
+        server.await.unwrap();
+        assert_eq!(
+            trap_hits.load(Ordering::SeqCst),
+            0,
+            "allowlist vazia não pode enviar PUT de imagem"
+        );
+    }
+
+    // 3. Anti-SSRF bloqueia metadata de nuvem, IP privado, HTTP em texto claro externo, file:// e porta loopback distinta sem allowlist.
+    let (trap_addr, trap_hits) = spawn_trap_server().await;
+    let ssrf_targets = [
+        "http://169.254.169.254/latest/meta-data/".to_string(),
+        "https://10.0.0.1/upload".to_string(),
+        "http://uploads.example.com/put".to_string(),
+        "file:///etc/passwd".to_string(),
+        format!("http://{trap_addr}/internal-admin"),
+    ];
+    for target in ssrf_targets {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{api_addr}");
+        let target_bg = target.clone();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or_default();
+                let (status, body) = if first_line.starts_with("GET /images/upload/") {
+                    ("204 No Content", String::new())
+                } else {
+                    (
+                        "200 OK",
+                        serde_json::json!({ "url": target_bg, "uuid": "inp-ssrf" }).to_string(),
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let cfg = ProverConfig::bonsai(&base_url, "test-api-key");
+        let prover = EmbeddedZkvmProver::new(cfg).unwrap();
+        let err = prover
+            .prove_settlement_batch(batch.clone())
+            .await
+            .expect_err(&format!(
+                "URL pré-assinada bloqueada por anti-SSRF deveria falhar: {target}"
+            ));
+        assert!(
+            matches!(err, ProverError::BonsaiHttp(_)),
+            "esperado ProverError::BonsaiHttp para alvo SSRF {target}, obtido: {err:?}"
+        );
+        server.await.unwrap();
+    }
+    assert_eq!(
+        trap_hits.load(Ordering::SeqCst),
+        0,
+        "anti-SSRF não pode permitir PUT em porta loopback distinta sem allowlist"
+    );
+
+    // 4. Policy::none() impede seguir redirecionamento HTTP 302 para outro destino.
+    {
+        let (redirect_trap_addr, redirect_hits) = spawn_trap_server().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{api_addr}");
+        let redirect_location = format!("http://{redirect_trap_addr}/secret");
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let _ = socket.read(&mut buf).await.unwrap();
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {redirect_location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        });
+
+        let cfg = ProverConfig::bonsai(&base_url, "test-api-key");
+        let prover = EmbeddedZkvmProver::new(cfg).unwrap();
+        let err = prover
+            .prove_settlement_batch(batch.clone())
+            .await
+            .expect_err("redirecionamento 302 deve ser rejeitado por Policy::none()");
+        assert!(matches!(err, ProverError::BonsaiHttp(_)));
+        server.await.unwrap();
+        assert_eq!(
+            redirect_hits.load(Ordering::SeqCst),
+            0,
+            "Policy::none() não pode seguir redirecionamento 302"
+        );
+    }
+
+    // 5. Teto de bytes rejeita resposta JSON acima de MAX_BONSAI_RESPONSE_BYTES.
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{api_addr}");
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or_default();
+                if first_line.starts_with("GET /images/upload/") {
+                    let resp =
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                } else {
+                    let oversized_padding = "a".repeat(MAX_BONSAI_RESPONSE_BYTES + 128);
+                    let body = format!(
+                        "{{\"url\":\"http://127.0.0.1:1/put\",\"uuid\":\"{oversized_padding}\"}}"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let cfg = ProverConfig::bonsai(&base_url, "test-api-key");
+        let prover = EmbeddedZkvmProver::new(cfg).unwrap();
+        let err = prover
+            .prove_settlement_batch(batch.clone())
+            .await
+            .expect_err("resposta JSON acima de MAX_BONSAI_RESPONSE_BYTES deve falhar fail-closed");
+        assert!(matches!(err, ProverError::BonsaiHttp(_)));
+        server.await.unwrap();
+    }
+
+    // 6. Caminho positivo: host explicitamente autorizado na presigned_host_allowlist completa o fluxo.
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{api_addr}");
+        let base_for_server = base_url.clone();
+        let journal_for_server = expected_journal.clone();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..7 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 65536];
+                let n = socket.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or_default();
+                let (status, body) = if first_line.starts_with("GET /images/upload/") {
+                    ("204 No Content", String::new())
+                } else if first_line.starts_with("GET /inputs/upload") {
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "url": format!("{base_for_server}/put-input"),
+                            "uuid": "inp-allowed"
+                        })
+                        .to_string(),
+                    )
+                } else if first_line.starts_with("PUT /put-input") {
+                    ("200 OK", String::new())
+                } else if first_line.starts_with("POST /sessions/create") {
+                    (
+                        "200 OK",
+                        serde_json::json!({ "uuid": "sess-allowed" }).to_string(),
+                    )
+                } else if first_line.starts_with("GET /sessions/status/sess-allowed") {
+                    (
+                        "200 OK",
+                        serde_json::json!({ "status": "SUCCEEDED" }).to_string(),
+                    )
+                } else if first_line.starts_with("POST /snark/create") {
+                    (
+                        "200 OK",
+                        serde_json::json!({ "uuid": "snark-allowed" }).to_string(),
+                    )
+                } else if first_line.starts_with("GET /snark/status/snark-allowed") {
+                    let word = vec![1u8; 32];
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "status": "SUCCEEDED",
+                            "output": {
+                                "snark": {
+                                    "a": [word, word],
+                                    "b": [[word, word], [word, word]],
+                                    "c": [word, word]
+                                },
+                                "journal": journal_for_server
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    ("404 Not Found", String::new())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let mut cfg = ProverConfig::bonsai(&base_url, "test-api-key")
+            .with_presigned_host_allowlist(["127.0.0.1"]);
+        if let arkhe_zkvm_prover::ProverBackend::Bonsai {
+            ref mut poll_interval_ms,
+            ..
+        } = cfg.backend
+        {
+            *poll_interval_ms = 10;
+        }
+        let prover = EmbeddedZkvmProver::new(cfg).unwrap();
+        let proof = prover
+            .prove_settlement_batch(batch)
+            .await
+            .expect("host explicitamente autorizado na presigned_host_allowlist deve passar");
+        server.await.unwrap();
+        assert_eq!(proof.public_values, expected_journal);
+    }
+}
+
+#[cfg(feature = "bonsai")]
+#[tokio::test]
+async fn test_bonsai_client_rejects_ssrf_presigned_url_302_and_oversized_body() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let batch = build_sdk_settlement_batch();
+
+    // 1. Endpoint api_url inválido/SSRF deve falhar fail-closed antes de qualquer conexão.
+    for bad_api_url in [
+        "",
+        "http://api.bonsai.xyz",
+        "https://169.254.169.254",
+        "https://[fe80::1]",
+        "https://10.0.0.1",
+        "https://172.16.0.1",
+        "https://192.168.1.10",
+        "https://[::ffff:169.254.169.254]",
+        "https://user:pass@api.bonsai.xyz",
+        "ftp://api.bonsai.xyz",
+    ] {
+        let prover = EmbeddedZkvmProver::new(ProverConfig::bonsai(bad_api_url, "secret-key"))
+            .expect("construção do provador deve suceder");
+        let err = prover
+            .prove_settlement_batch(batch.clone())
+            .await
+            .expect_err(&format!(
+                "api_url maliciosa '{bad_api_url}' deve ser rejeitada fail-closed"
+            ));
+        assert!(
+            matches!(err, ProverError::InvalidConfig(_)),
+            "esperado InvalidConfig para '{bad_api_url}', obtido: {err:?}"
+        );
+    }
+
+    // 2. HTTP 302 nunca pode encaminhar x-api-key para outro destino (Policy::none()).
+    {
+        let redirect_target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_target_addr = redirect_target_listener.local_addr().unwrap();
+        let leaked_hits = Arc::new(AtomicUsize::new(0));
+        let leaked_hits_server = Arc::clone(&leaked_hits);
+
+        let target_task = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = redirect_target_listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                leaked_hits_server.fetch_add(1, Ordering::SeqCst);
+                let _ = socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let mock_server = tokio::spawn(async move {
+            let (mut socket, _) = mock_listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{redirect_target_addr}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        });
+
+        let prover = EmbeddedZkvmProver::new(ProverConfig::bonsai(
+            format!("http://{mock_addr}"),
+            "top-secret-bonsai-key",
+        ))
+        .unwrap();
+        let err = prover
+            .prove_settlement_batch(batch.clone())
+            .await
+            .expect_err("redirecionamento HTTP 302 deve ser rejeitado fail-closed");
+        assert!(
+            matches!(err, ProverError::BonsaiHttp(_)),
+            "esperado BonsaiHttp em 302, obtido: {err:?}"
+        );
+
+        mock_server.await.unwrap();
+        target_task.abort();
+        assert_eq!(
+            leaked_hits.load(Ordering::SeqCst),
+            0,
+            "x-api-key não pode ser encaminhada após redirecionamento HTTP 302"
+        );
+    }
+
+    // 3. URLs pré-assinadas SSRF (upload.url em images/upload e input_upload.url em inputs/upload)
+    //    devem falhar fail-closed antes de qualquer PUT.
+    {
+        let malicious_presigned_urls = [
+            "__LOOPBACK_WITH_CREDS__",
+            "http://169.254.169.254/latest/meta-data/",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://[fe80::1]/upload",
+            "https://10.0.0.1/upload",
+            "https://user:pass@s3.example.com/object",
+            "http://example.com/upload",
+        ];
+
+        for (idx, bad_presigned) in malicious_presigned_urls.iter().enumerate() {
+            // Alterna entre testar upload.url (images/upload) e input_upload.url (inputs/upload).
+            let test_image_upload = idx % 2 == 0;
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let put_hits = Arc::new(AtomicUsize::new(0));
+            let put_hits_server = Arc::clone(&put_hits);
+            let bad_url_for_server = if *bad_presigned == "__LOOPBACK_WITH_CREDS__" {
+                format!("http://user:pass@{addr}/put-should-not-run")
+            } else {
+                (*bad_presigned).to_string()
+            };
+
+            let server = tokio::spawn(async move {
+                let max_reqs = if test_image_upload { 1 } else { 2 };
+                for _ in 0..max_reqs {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut buf = vec![0u8; 8192];
+                    let n = socket.read(&mut buf).await.unwrap();
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or_default();
+
+                    if first_line.starts_with("PUT ") {
+                        put_hits_server.fetch_add(1, Ordering::SeqCst);
+                    }
+
+                    let (status, body) = if first_line.starts_with("GET /images/upload/") {
+                        if test_image_upload {
+                            (
+                                "200 OK",
+                                serde_json::json!({
+                                    "url": bad_url_for_server,
+                                    "uuid": "img-bad"
+                                })
+                                .to_string(),
+                            )
+                        } else {
+                            ("204 No Content", String::new())
+                        }
+                    } else if first_line.starts_with("GET /inputs/upload") {
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "url": bad_url_for_server,
+                                "uuid": "inp-bad"
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        ("404 Not Found", String::new())
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                }
+            });
+
+            let prover =
+                EmbeddedZkvmProver::new(ProverConfig::bonsai(format!("http://{addr}"), "test-key"))
+                    .unwrap();
+            let err = prover
+                .prove_settlement_batch(batch.clone())
+                .await
+                .expect_err(&format!(
+                    "URL pré-assinada maliciosa '{bad_presigned}' deve falhar fail-closed"
+                ));
+            assert!(
+                matches!(err, ProverError::BonsaiHttp(_)),
+                "esperado BonsaiHttp para URL pré-assinada '{bad_presigned}', obtido: {err:?}"
+            );
+
+            server.await.unwrap();
+            assert_eq!(
+                put_hits.load(Ordering::SeqCst),
+                0,
+                "nenhum PUT deve ser emitido para URL pré-assinada rejeitada"
+            );
+        }
+    }
+
+    // 4. Resposta JSON > 4 MiB deve ser rejeitada fail-closed (com e sem Content-Length).
+    for use_content_length in [true, false] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            // 1a requisição: GET /images/upload -> 204 No Content
+            let (mut socket1, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = socket1.read(&mut buf).await;
+            let _ = socket1
+                .write_all(
+                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+
+            // 2a requisição: GET /inputs/upload -> corpo JSON > 4 MiB
+            let (mut socket2, _) = listener.accept().await.unwrap();
+            let _ = socket2.read(&mut buf).await;
+            let oversized_padding = "a".repeat(4 * 1024 * 1024 + 64);
+            let body =
+                format!(r#"{{"url":"http://{addr}/put-input","uuid":"{oversized_padding}"}}"#);
+            let header = if use_content_length {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+            } else {
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            };
+            let _ = socket2.write_all(header.as_bytes()).await;
+            let _ = socket2.write_all(body.as_bytes()).await;
+        });
+
+        let prover =
+            EmbeddedZkvmProver::new(ProverConfig::bonsai(format!("http://{addr}"), "test-key"))
+                .unwrap();
+        let err = prover
+            .prove_settlement_batch(batch.clone())
+            .await
+            .expect_err("resposta Bonsai > 4 MiB deve ser rejeitada fail-closed");
+        assert!(
+            matches!(err, ProverError::BonsaiHttp(_)),
+            "esperado BonsaiHttp para corpo > 4 MiB (content_length={use_content_length}), obtido: {err:?}"
+        );
+
+        server.await.unwrap();
+    }
+}

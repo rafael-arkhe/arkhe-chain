@@ -2,8 +2,8 @@
 import { useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Info, Search, ShieldAlert } from 'lucide-react';
-import { api, buildRecoveryLink, signLocally } from '@/lib/client';
-import { CopyButton, Empty, Notice } from './ui';
+import { api, buildRecoveryLink, formatUiError, signLocally } from '@/lib/client';
+import { CopyButton, Empty, Notice, QueryPanelState } from './ui';
 import { SlideOverDialog } from './slide-over-dialog';
 import {
   PemKeyFileInput,
@@ -167,18 +167,18 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
         </label>
       </div>
 
-      {overview.error ? <Notice error>{overview.error.message}</Notice> : null}
       {error ? <Notice error>{error}</Notice> : null}
       {success ? <Notice>{success}</Notice> : null}
 
-      {overview.isPending ? (
-        <div className="directory-state">
-          <p className="thinking" role="status">
-            <span className="spinner" />
-            Carregando diretório da equipe…
-          </p>
-        </div>
-      ) : filteredAccounts.length ? (
+      <QueryPanelState
+        isPending={overview.isPending}
+        isError={Boolean(overview.error)}
+        error={overview.error}
+        errorMessage="Não foi possível carregar o diretório da equipe."
+        onRetry={() => void overview.refetch()}
+        retryDisabled={overview.isFetching}
+      >
+        {filteredAccounts.length ? (
         <div className="table-wrap directory-table-wrap">
           <table className="directory-table">
             <thead>
@@ -311,7 +311,8 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
             ) : null}
           </Empty>
         </div>
-      )}
+        )}
+      </QueryPanelState>
 
       <SlideOverDialog
         id="directory-action-dialog"
@@ -382,7 +383,12 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
                   }
                 });
               } catch (cause) {
-                setError((cause as Error).message);
+                setError(
+                  formatUiError(
+                    cause,
+                    'Não foi possível executar a ação de governança na conta.',
+                  ),
+                );
               } finally {
                 setBusy(false);
               }

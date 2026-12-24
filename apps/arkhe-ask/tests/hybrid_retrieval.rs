@@ -733,9 +733,10 @@ async fn multi_hit_retrieval_produces_distinct_verified_mmr_proofs_against_singl
 
 #[tokio::test(flavor = "current_thread")]
 async fn http_cross_encoder_reuses_pooled_connection_without_blocking_tokio() {
-    use arkhe_ask::providers::invariant::ReqwestCrossEncoderTransport;
+    use arkhe_ask::providers::invariant::{CrossEncoderRuntimeError, ReqwestCrossEncoderTransport};
     use arkhe_rag::retrieval::{
-        CrossEncoderHttpReranker, CrossEncoderRequest, CrossEncoderResponse, CrossEncoderScoredDoc,
+        AsyncCrossEncoderTransport, CrossEncoderHttpReranker, CrossEncoderRequest,
+        CrossEncoderResponse, CrossEncoderScoredDoc, CrossEncoderTransport,
     };
     use axum::{http::HeaderMap, routing::post, Json, Router};
     use std::sync::{
@@ -826,7 +827,7 @@ async fn http_cross_encoder_reuses_pooled_connection_without_blocking_tokio() {
     let reranker = Arc::new(
         CrossEncoderHttpReranker::new(endpoint, Duration::from_secs(5))
             .unwrap()
-            .with_transport(transport),
+            .with_async_transport(Arc::clone(&transport) as Arc<dyn AsyncCrossEncoderTransport>),
     );
     let snapshot = corpus();
     let retriever =
@@ -888,6 +889,358 @@ async fn http_cross_encoder_reuses_pooled_connection_without_blocking_tokio() {
         total_accepts < total_reqs,
         "pool HTTP deveria reutilizar conexões TCP (accepts={total_accepts}, requests={total_reqs})"
     );
+    // Fase 3: nenhum runtime secundário `arkhe-reranker-http` pode ser instanciado,
+    // e chamadas fora de um runtime Tokio devem falhar fechado explicitamente.
+    #[cfg(target_os = "linux")]
+    {
+        let mut secondary_threads = Vec::new();
+        for entry in std::fs::read_dir("/proc/self/task").unwrap().flatten() {
+            if let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) {
+                let name = comm.trim();
+                if name.starts_with("arkhe-reranker") {
+                    secondary_threads.push(name.to_string());
+                }
+            }
+        }
+        assert!(
+            secondary_threads.is_empty(),
+            "nenhuma thread do runtime secundário arkhe-reranker-http pode existir: {secondary_threads:?}"
+        );
+    }
+
+    let transport_outside_tokio = Arc::clone(&transport);
+    let outside_err = std::thread::spawn(move || {
+        transport_outside_tokio.score(&CrossEncoderRequest {
+            query: "pagamentos".to_string(),
+            documents: vec![],
+        })
+    })
+    .join()
+    .unwrap()
+    .expect_err("score fora de runtime Tokio deve falhar fechado sem criar runtime secundário");
+    assert_eq!(
+        outside_err,
+        CrossEncoderRuntimeError::MissingTokioHandle.to_string()
+    );
 
     server.abort();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn invariant_retriever_concurrent_async_cross_encoder_never_uses_sync_or_secondary_runtime() {
+    use arkhe_ask::providers::invariant::ReqwestCrossEncoderTransport;
+    use arkhe_rag::retrieval::{
+        AsyncCrossEncoderTransport, CrossEncoderHttpReranker, CrossEncoderRequest,
+        CrossEncoderResponse, CrossEncoderScoredDoc, CrossEncoderTransport,
+    };
+    use axum::{routing::post, Json, Router};
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    };
+    use std::time::Duration;
+
+    struct ForbidSyncTransport {
+        sync_calls: Arc<AtomicUsize>,
+    }
+
+    impl CrossEncoderTransport for ForbidSyncTransport {
+        fn score(&self, _request: &CrossEncoderRequest) -> Result<CrossEncoderResponse, String> {
+            self.sync_calls.fetch_add(1, Ordering::SeqCst);
+            panic!("InvariantRetriever assíncrono não pode cair no transporte síncrono");
+        }
+    }
+
+    struct CountingAsyncTransport {
+        inner: ReqwestCrossEncoderTransport,
+        async_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl AsyncCrossEncoderTransport for CountingAsyncTransport {
+        async fn score_async(
+            &self,
+            request: &CrossEncoderRequest,
+        ) -> Result<CrossEncoderResponse, String> {
+            self.async_calls.fetch_add(1, Ordering::SeqCst);
+            <ReqwestCrossEncoderTransport as AsyncCrossEncoderTransport>::score_async(
+                &self.inner,
+                request,
+            )
+            .await
+        }
+    }
+
+    let app = Router::new().route(
+        "/score",
+        post(|Json(req): Json<CrossEncoderRequest>| async move {
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            let results = req
+                .documents
+                .into_iter()
+                .map(|doc| CrossEncoderScoredDoc {
+                    score: if doc.id == "logs" { 0.97 } else { 0.11 },
+                    id: doc.id,
+                })
+                .collect();
+            Json(CrossEncoderResponse { results })
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let endpoint = format!("http://{addr}/score");
+    let sync_calls = Arc::new(AtomicUsize::new(0));
+    let async_calls = Arc::new(AtomicUsize::new(0));
+    let reqwest_transport = ReqwestCrossEncoderTransport::new_with_policy(
+        endpoint.clone(),
+        Duration::from_secs(5),
+        None,
+        true,
+    )
+    .unwrap();
+    let reranker = Arc::new(
+        CrossEncoderHttpReranker::new(endpoint, Duration::from_secs(5))
+            .unwrap()
+            .with_transport(Arc::new(ForbidSyncTransport {
+                sync_calls: Arc::clone(&sync_calls),
+            }))
+            .with_async_transport(Arc::new(CountingAsyncTransport {
+                inner: reqwest_transport,
+                async_calls: Arc::clone(&async_calls),
+            })),
+    );
+
+    let snapshot = corpus();
+    let retriever =
+        Arc::new(store(Ok(vec![snapshot[0].clone(), snapshot[1].clone()])).with_reranker(reranker));
+    let root = retriever.snapshot_root("a").unwrap();
+
+    let done = Arc::new(AtomicBool::new(false));
+    let sibling_ticks = Arc::new(AtomicUsize::new(0));
+    let done_flag = Arc::clone(&done);
+    let ticks_counter = Arc::clone(&sibling_ticks);
+    let sibling = tokio::spawn(async move {
+        while !done_flag.load(Ordering::SeqCst) {
+            ticks_counter.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+
+    let (b1, b2, b3, b4, b5, b6) = tokio::try_join!(
+        retriever.retrieve_evidenced("a", "pagamentos logs", 2),
+        retriever.retrieve_evidenced("a", "pagamentos logs", 2),
+        retriever.retrieve_evidenced("a", "pagamentos logs", 2),
+        retriever.retrieve_evidenced("a", "pagamentos logs", 2),
+        retriever.retrieve_evidenced("a", "pagamentos logs", 2),
+        retriever.retrieve_evidenced("a", "pagamentos logs", 2),
+    )
+    .unwrap();
+    done.store(true, Ordering::SeqCst);
+    sibling.await.unwrap();
+
+    for batch in [b1, b2, b3, b4, b5, b6] {
+        assert_eq!(batch.chunks[0].id, "logs");
+        assert!(batch.evidence[0].verify("a", &root));
+    }
+    assert_eq!(
+        sync_calls.load(Ordering::SeqCst),
+        0,
+        "transporte síncrono não pode ser chamado no caminho assíncrono"
+    );
+    assert_eq!(
+        async_calls.load(Ordering::SeqCst),
+        6,
+        "todas as 6 chamadas concorrentes devem usar AsyncCrossEncoderTransport"
+    );
+    assert!(
+        sibling_ticks.load(Ordering::SeqCst) >= 3,
+        "task Tokio irmã não deve sofrer bloqueio durante chamadas concorrentes"
+    );
+    #[cfg(target_os = "linux")]
+    {
+        let mut secondary_threads = Vec::new();
+        for entry in std::fs::read_dir("/proc/self/task").unwrap().flatten() {
+            if let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) {
+                let name = comm.trim();
+                if name.starts_with("arkhe-reranker") {
+                    secondary_threads.push(name.to_string());
+                }
+            }
+        }
+        assert!(
+            secondary_threads.is_empty(),
+            "nenhuma thread do runtime secundário arkhe-reranker-http pode existir: {secondary_threads:?}"
+        );
+    }
+
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reqwest_cross_encoder_propagates_w3c_traceparent_across_runtime() {
+    use arkhe_ask::providers::invariant::ReqwestCrossEncoderTransport;
+    use arkhe_rag::retrieval::{
+        CrossEncoderDocument, CrossEncoderRequest, CrossEncoderResponse, CrossEncoderScoredDoc,
+        CrossEncoderTransport,
+    };
+    use axum::{http::HeaderMap, routing::post, Json, Router};
+    use opentelemetry::{global, trace::TracerProvider as _};
+    use opentelemetry_sdk::propagation::TraceContextPropagator;
+    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tracing::instrument::WithSubscriber;
+    use tracing::Instrument;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    global::set_text_map_propagator(TraceContextPropagator::new());
+    let span_exporter = InMemorySpanExporter::default();
+    let tracer_provider = SdkTracerProvider::builder()
+        .with_simple_exporter(span_exporter)
+        .build();
+    let subscriber = tracing_subscriber::registry()
+        .with(tracing_opentelemetry::layer().with_tracer(tracer_provider.tracer("cross-encoder")));
+
+    let expected_trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let expected_tracestate = "arkhe=cross-encoder-w3c";
+
+    type CapturedW3cHeaders = Arc<Mutex<Vec<(Option<String>, Option<String>)>>>;
+    let captured_headers: CapturedW3cHeaders = Arc::new(Mutex::new(Vec::new()));
+    let captured_state = Arc::clone(&captured_headers);
+
+    let app = Router::new().route(
+        "/score",
+        post(
+            move |headers: HeaderMap, Json(req): Json<CrossEncoderRequest>| {
+                let captured = Arc::clone(&captured_state);
+                async move {
+                    let tp = headers
+                        .get("traceparent")
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToOwned::to_owned);
+                    let ts = headers
+                        .get("tracestate")
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToOwned::to_owned);
+                    captured.lock().unwrap().push((tp, ts));
+                    let results = req
+                        .documents
+                        .into_iter()
+                        .map(|doc| CrossEncoderScoredDoc {
+                            id: doc.id,
+                            score: 0.95,
+                        })
+                        .collect();
+                    Json(CrossEncoderResponse { results })
+                }
+            },
+        ),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let endpoint = format!("http://{addr}/score");
+    let transport = Arc::new(
+        ReqwestCrossEncoderTransport::new_with_policy(endpoint, Duration::from_secs(5), None, true)
+            .unwrap(),
+    );
+    let payload = CrossEncoderRequest {
+        query: "pagamentos exigem aprovação".to_string(),
+        documents: vec![CrossEncoderDocument {
+            id: "pay".to_string(),
+            text: "Pagamentos exigem aprovação humana.".to_string(),
+        }],
+    };
+
+    async {
+        let mut incoming = HashMap::new();
+        incoming.insert(
+            "traceparent".to_string(),
+            format!("00-{expected_trace_id}-00f067aa0ba902b7-01"),
+        );
+        incoming.insert("tracestate".to_string(), expected_tracestate.to_string());
+        let span = tracing::info_span!("ask.cross_encoder.w3c");
+        arkhe_telemetry::restore_parent(&span, &incoming);
+
+        // 1. Chamada assíncrona (score_async) dentro do span OTel ativo.
+        let async_resp = transport
+            .score_async(&payload)
+            .instrument(span.clone())
+            .await
+            .unwrap();
+        assert_eq!(async_resp.results.len(), 1);
+
+        // 2. Chamada síncrona via `spawn_blocking` (CrossEncoderTransport::score) dentro do mesmo span.
+        let dispatch = tracing::dispatcher::get_default(|d| d.clone());
+        let span_for_blocking = span.clone();
+        let transport_for_blocking = Arc::clone(&transport);
+        let payload_for_blocking = payload.clone();
+        let sync_resp = tokio::task::spawn_blocking(move || {
+            tracing::dispatcher::with_default(&dispatch, || {
+                span_for_blocking.in_scope(|| transport_for_blocking.score(&payload_for_blocking))
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(sync_resp.results.len(), 1);
+    }
+    .with_subscriber(subscriber)
+    .await;
+
+    server.abort();
+    tracer_provider.shutdown().unwrap();
+
+    let seen = captured_headers.lock().unwrap().clone();
+    assert_eq!(
+        seen.len(),
+        2,
+        "esperadas 2 requisições ao mock cross-encoder (score_async + score)"
+    );
+
+    for (idx, (label, (tp, ts))) in ["score_async", "score"]
+        .into_iter()
+        .zip(seen.into_iter())
+        .enumerate()
+    {
+        let traceparent = tp.unwrap_or_else(|| {
+            panic!("chamada #{idx} ({label}) deve enviar cabeçalho W3C traceparent")
+        });
+        let parts: Vec<&str> = traceparent.split('-').collect();
+        assert_eq!(
+            parts.len(),
+            4,
+            "traceparent inválido em {label}: {traceparent}"
+        );
+        assert_eq!(parts[0], "00", "versão W3C inesperada em {label}");
+        assert_eq!(
+            parts[1], expected_trace_id,
+            "trace_id divergente em {label}: {traceparent}"
+        );
+        assert_eq!(parts[2].len(), 16, "span_id inválido em {label}");
+        assert_ne!(
+            parts[2], "0000000000000000",
+            "span_id zerado em {label}: {traceparent}"
+        );
+        assert!(
+            parts[2].chars().all(|c| c.is_ascii_hexdigit()),
+            "span_id não-hex em {label}: {traceparent}"
+        );
+        assert_eq!(parts[3].len(), 2, "trace-flags inválido em {label}");
+        assert_eq!(
+            ts.as_deref(),
+            Some(expected_tracestate),
+            "tracestate divergente em {label}"
+        );
+    }
 }

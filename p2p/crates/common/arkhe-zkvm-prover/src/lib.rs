@@ -36,6 +36,9 @@ use tokio::sync::Semaphore;
 /// Maximum serialized CBOR guest request size accepted by the prover and guest (8 MiB).
 pub const MAX_GUEST_INPUT_BYTES: usize = 8 * 1024 * 1024;
 
+/// Teto máximo de bytes aceito em respostas JSON do endpoint remoto Bonsai (1 MiB).
+pub const MAX_BONSAI_RESPONSE_BYTES: usize = 1024 * 1024;
+
 /// Default per-process maximum concurrent active Groth16 proofs.
 pub const DEFAULT_MAX_CONCURRENT_PROOFS: usize = 1;
 
@@ -151,6 +154,13 @@ pub struct ProverConfig {
     pub backend: ProverBackend,
     /// Per-process concurrency limit enforced by a Tokio semaphore (default `1`).
     pub max_concurrent_proofs: usize,
+    /// Lista opcional de hosts autorizados para destinos de `PUT` pré-assinados do Bonsai.
+    ///
+    /// Quando configurada (`Some`), apenas URLs pré-assinadas cujo host normalizado corresponda a
+    /// uma entrada exata (ex.: `s3.us-west-2.amazonaws.com`) ou wildcard de subdomínio
+    /// (ex.: `*.s3.amazonaws.com`) são aceitas. Uma lista vazia (`Some(vec![])`) bloqueia todos os
+    /// `PUT` pré-assinados (fail-closed).
+    pub presigned_host_allowlist: Option<Vec<String>>,
 }
 
 impl ProverConfig {
@@ -161,6 +171,7 @@ impl ProverConfig {
                 segment_limit_po2: Some(20),
             },
             max_concurrent_proofs: DEFAULT_MAX_CONCURRENT_PROOFS,
+            presigned_host_allowlist: None,
         }
     }
 
@@ -174,6 +185,7 @@ impl ProverConfig {
                 timeout_secs: 600,
             },
             max_concurrent_proofs: DEFAULT_MAX_CONCURRENT_PROOFS,
+            presigned_host_allowlist: None,
         }
     }
 
@@ -183,11 +195,22 @@ impl ProverConfig {
         self
     }
 
+    /// Define explicitamente a lista de hosts permitidos para URLs `PUT` pré-assinadas do Bonsai.
+    pub fn with_presigned_host_allowlist<I, S>(mut self, allowlist: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.presigned_host_allowlist = Some(allowlist.into_iter().map(Into::into).collect());
+        self
+    }
+
     /// Loads configuration from standard service environment variables:
     /// - `ARKHE_ZKVM_PROVER_BACKEND`: `"local"` (default) or `"bonsai"`
     /// - `ARKHE_ZKVM_MAX_CONCURRENT_PROOFS`: positive integer (default `1`)
     /// - `ARKHE_ZKVM_SEGMENT_LIMIT_PO2`: optional u32 for local backend
     /// - `BONSAI_API_URL`, `BONSAI_API_KEY`, `BONSAI_POLL_INTERVAL_MS`, `BONSAI_TIMEOUT_SECS`
+    /// - `BONSAI_PRESIGNED_HOST_ALLOWLIST`: lista separada por vírgulas de hosts permitidos para `PUT` pré-assinados
     pub fn from_env() -> Result<Self, ProverError> {
         let max_concurrent_proofs = match std::env::var("ARKHE_ZKVM_MAX_CONCURRENT_PROOFS") {
             Ok(raw) => {
@@ -263,9 +286,28 @@ impl ProverConfig {
             }
         };
 
+        let presigned_host_allowlist = match std::env::var("BONSAI_PRESIGNED_HOST_ALLOWLIST") {
+            Ok(raw) => {
+                let entries: Vec<String> = raw
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|entry| !entry.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect();
+                if entries.is_empty() {
+                    return Err(ProverError::InvalidConfig(
+                        "BONSAI_PRESIGNED_HOST_ALLOWLIST definida, mas vazia".into(),
+                    ));
+                }
+                Some(entries)
+            }
+            Err(_) => None,
+        };
+
         Ok(Self {
             backend,
             max_concurrent_proofs,
+            presigned_host_allowlist,
         })
     }
 }
@@ -509,6 +551,7 @@ impl EmbeddedZkvmProver {
                         api_key,
                         *poll_interval_ms,
                         *timeout_secs,
+                        self.config.presigned_host_allowlist.as_deref(),
                         input_frame,
                         expected_workload_id,
                         expected_public_values,

@@ -3271,6 +3271,115 @@ def test_asm_transition_emits_verifiable_receipt():
     assert len(cycle.asm_receipt_history) == 1
 
 
+def test_cycle_decide_invokes_working_memory_asm_without_destructive_delete():
+    """Guardrail 1 (ASM-G1..G3): decide() aciona WorkingMemoryAsmEngine sem deleção destrutiva."""
+    from arkhe_runtime.episodic_memory import (
+        AsmLifecycleState,
+        AsmPolicyProtocol,
+        AsmStateError,
+        AsmTransitionKind,
+        WorkingMemoryAsmEngine,
+    )
+
+    asm = WorkingMemoryAsmEngine(
+        max_active_slots=2,
+        uncertainty_retention_threshold=0.55,
+        backprop_decay=0.5,
+    )
+    assert isinstance(asm, AsmPolicyProtocol)
+
+    cycle = AgenticCognitiveCycle(
+        allow_simulation_fallback=True,
+        asm_controller=asm,
+    )
+
+    # 1. mutate=False avalia ASM sem efeitos colaterais persistentes.
+    preview = cycle.decide(NOMINAL, mutate=False)
+    assert preview["asm_working_memory"].mutated is False
+    assert preview["asm_working_memory"].non_destructive is True
+    assert len(preview["asm_candidate_acts"]) >= 1
+    assert len(asm.active_slots()) == 0
+    assert len(asm.retired_slots()) == 0
+
+    # 2. Múltiplas chamadas mutate=True excedem max_active_slots=2 e aposentam sem deletar.
+    admitted_ids: list[str] = []
+    high_uncertainty_telemetry = {
+        "cpu_usage": 30.0,
+        "network_latency": 190.0,
+        "active_connections": 200,
+        "memory_usage": 40.0,
+    }
+    telemetry_sequence = [NOMINAL, high_uncertainty_telemetry, NOMINAL]
+    for idx, telem in enumerate(telemetry_sequence):
+        cycle.step_index = idx
+        decision = cycle.decide(telem, mutate=True)
+        asm_result = decision["asm_working_memory"]
+        assert asm_result.mutated is True
+        assert asm_result.non_destructive is True
+        assert asm_result.admitted_slot is not None
+        admitted_ids.append(asm_result.admitted_slot.slot_id)
+        for act in decision["asm_candidate_acts"]:
+            assert act.non_destructive is True
+            assert act.receipt_hash.startswith("0x")
+            assert len(act.receipt_hash) == 66
+
+    # Capacidade ativa respeitada, slot excedente aposentado sem deleção destrutiva.
+    assert len(asm.active_slots()) == 2
+    assert len(asm.retired_slots()) == 1
+    for sid in admitted_ids:
+        slot = asm.get_slot(sid)
+        assert slot is not None, f"slot {sid} não pode ser deletado destrutivamente"
+        assert slot.provenance_hash.startswith("0x")
+
+    retired_slot = asm.retired_slots()[0]
+    assert retired_slot.state == AsmLifecycleState.RETIRED
+    assert retired_slot.retired_reason == "working_memory_capacity_non_destructive_retire"
+    assert any(
+        act.transition == AsmTransitionKind.RETIRE
+        and retired_slot.slot_id in act.target_slot_ids
+        and act.non_destructive
+        for act in asm.candidate_acts()
+    )
+
+    # Slot de alta latência deve ter sido retido explicitamente sob incerteza.
+    uncertain_slot = asm.get_slot(admitted_ids[1])
+    assert uncertain_slot is not None
+    assert uncertain_slot.state == AsmLifecycleState.UNCERTAIN_RETAINED
+
+    # 3. Retropropagação de relevância para predecessor causal.
+    parent_before = asm.get_slot(admitted_ids[1]).relevance  # type: ignore[union-attr]
+    bp_acts = asm.backpropagate_relevance(
+        admitted_ids[2],
+        0.2,
+        reason="confirmed_cycle_utility",
+    )
+    assert len(bp_acts) >= 1
+    assert all(act.transition == AsmTransitionKind.BACKPROPAGATE_RELEVANCE for act in bp_acts)
+    parent_after = asm.get_slot(admitted_ids[1]).relevance  # type: ignore[union-attr]
+    assert parent_after > parent_before
+
+    # 4. Compressão com proveniência aposenta originais sem deleção.
+    active_ids = [s.slot_id for s in asm.active_slots()]
+    compressed, comp_acts = asm.compress(
+        active_ids,
+        summary_slot_id="wm:compressed:summary-1",
+        summary_content="Resumo auditável do contexto ativo",
+        step_index=3,
+    )
+    assert compressed.state == AsmLifecycleState.COMPRESSED
+    assert compressed.source_slot_ids == tuple(active_ids)
+    assert compressed.provenance_hash.startswith("0x")
+    assert any(act.transition == AsmTransitionKind.COMPRESS for act in comp_acts)
+    for sid in active_ids:
+        archived = asm.get_slot(sid)
+        assert archived is not None
+        assert archived.state == AsmLifecycleState.RETIRED
+
+    # 5. Deleção destrutiva explícita falha fechado.
+    with pytest.raises(AsmStateError, match="DESTRUCTIVE_DELETE_FORBIDDEN"):
+        asm.delete(admitted_ids[0])
+
+
 def test_cycle_decide_invokes_asm_without_destructive_delete():
     from arkhe_runtime.autonomous_state_manager import (
         AsmDecisionKind,

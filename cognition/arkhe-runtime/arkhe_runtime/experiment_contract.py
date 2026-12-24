@@ -187,6 +187,41 @@ DEFAULT_PTBR_FERTILITY_CORPUS_SHA256: str = (
 REQUIRED_FERTILITY_CORPUS_DOMAINS: frozenset[str] = frozenset({"pt-br", "code", "digits"})
 REQUIRED_CONTAMINATION_EVAL_FAMILIES: tuple[str, ...] = ("f2", "f6")
 UNPINNED_MODEL_PIN_ID = "unpinned"
+TRAINING_DATA_PROVENANCE_SCHEMA_VERSION = "arkhe.f1.training-data-provenance.v1"
+VERSIONED_DATA_CARD_SCHEMA_VERSION = "arkhe.f1.versioned-data-card.v1"
+ALLOWED_CONSENT_STATUSES: frozenset[str] = frozenset(
+    {
+        "EXPLICIT_OPT_IN",
+        "PUBLIC_DOMAIN",
+        "OPEN_LICENSE_VERIFIED",
+        "CONTRACTUAL_LICENSE",
+    }
+)
+ALLOWED_COPYRIGHT_LEGAL_BASES: frozenset[str] = frozenset(
+    {
+        "EU_CDSM_ART_4_TDM_NO_OPTOUT",
+        "EXPLICIT_LICENSE_GRANT",
+        "PUBLIC_DOMAIN",
+        "STATUTORY_RESEARCH_EXCEPTION",
+    }
+)
+ALLOWED_BENCHMARK_OVERLAP_IMPACTS: frozenset[str] = frozenset(
+    {
+        "NONE",
+        "MITIGATED_ZERO_OVERLAP",
+        "DECONTAMINATED_VERIFIED",
+    }
+)
+FORBIDDEN_PROVENANCE_LICENSES: frozenset[str] = frozenset(
+    {
+        "UNKNOWN",
+        "UNLICENSED",
+        "PROPRIETARY_UNLICENSED",
+        "NONE",
+        "N/A",
+    }
+)
+_SEMVER_DATA_CARD_RE = re.compile(r"^v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
 
 FORBIDDEN_AUTO_GRANT_AUTHORITIES: frozenset[str] = frozenset(
     {
@@ -2444,6 +2479,217 @@ class TokenizerFertilityBenchmarkReport:
 
 
 @dataclass(frozen=True)
+class TrainingDataProvenanceRecord:
+    """Registro tipado de proveniência de dados de treinamento para conformidade GPAI (F1 / Art. 53)."""
+
+    source: str
+    license: str
+    consent_status: str
+    copyright_legal_basis: str
+    contamination_flags: tuple[str, ...] = ()
+    benchmark_overlap_impact: str = "NONE"
+    schema_version: str = TRAINING_DATA_PROVENANCE_SCHEMA_VERSION
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        if self.schema_version != TRAINING_DATA_PROVENANCE_SCHEMA_VERSION:
+            raise ExperimentContractError(
+                "schema_version incompatível em TrainingDataProvenanceRecord: "
+                f"{self.schema_version!r}.",
+                reason="invalid_training_data_provenance_schema_version",
+                invariant="F0-I03",
+            )
+        source = _require_non_empty_str(self.source, "provenance_source")
+        license_id = _require_non_empty_str(self.license, "provenance_license")
+        if license_id.upper() in FORBIDDEN_PROVENANCE_LICENSES:
+            raise ExperimentContractError(
+                f"Licença de dados de treinamento inválida ou não declarada: {license_id!r}.",
+                reason="invalid_provenance_license",
+                invariant="F0-I03",
+            )
+        if not isinstance(self.consent_status, str) or not self.consent_status.strip():
+            raise ExperimentContractError(
+                "Campo obrigatório 'consent_status' ausente ou vazio em TrainingDataProvenanceRecord.",
+                reason="invalid_consent_status",
+                invariant="F0-I03",
+            )
+        consent_status = self.consent_status.strip().upper()
+        if consent_status not in ALLOWED_CONSENT_STATUSES:
+            raise ExperimentContractError(
+                f"consent_status inválido ou bloqueado para promoção GPAI: {self.consent_status!r}. "
+                f"Permitidos: {sorted(ALLOWED_CONSENT_STATUSES)}.",
+                reason="invalid_consent_status",
+                invariant="F0-I03",
+            )
+        if (
+            not isinstance(self.copyright_legal_basis, str)
+            or not self.copyright_legal_basis.strip()
+        ):
+            raise ExperimentContractError(
+                "Campo obrigatório 'copyright_legal_basis' ausente ou vazio em TrainingDataProvenanceRecord.",
+                reason="invalid_copyright_legal_basis",
+                invariant="F0-I03",
+            )
+        copyright_legal_basis = self.copyright_legal_basis.strip().upper()
+        if copyright_legal_basis not in ALLOWED_COPYRIGHT_LEGAL_BASES:
+            raise ExperimentContractError(
+                f"copyright_legal_basis inválida para promoção GPAI: {self.copyright_legal_basis!r}. "
+                f"Permitidas: {sorted(ALLOWED_COPYRIGHT_LEGAL_BASES)}.",
+                reason="invalid_copyright_legal_basis",
+                invariant="F0-I03",
+            )
+        if isinstance(self.contamination_flags, (str, bytes)) or not isinstance(
+            self.contamination_flags, Sequence
+        ):
+            raise ExperimentContractError(
+                "contamination_flags deve ser sequência de strings em TrainingDataProvenanceRecord.",
+                reason="invalid_contamination_flags",
+                invariant="F0-I03",
+            )
+        cleaned_flags = sorted(
+            {
+                _require_non_empty_str(flag, "contamination_flag")
+                for flag in self.contamination_flags
+            }
+        )
+        if cleaned_flags:
+            raise ExperimentContractError(
+                "Contaminação sinalizada em TrainingDataProvenanceRecord; promoção GPAI bloqueada "
+                f"em modo fail-closed: {cleaned_flags}.",
+                reason="gpai_training_data_contamination_flagged",
+                invariant="F0-I03",
+            )
+        if (
+            not isinstance(self.benchmark_overlap_impact, str)
+            or not self.benchmark_overlap_impact.strip()
+        ):
+            raise ExperimentContractError(
+                "Campo obrigatório 'benchmark_overlap_impact' ausente ou vazio.",
+                reason="invalid_benchmark_overlap_impact",
+                invariant="F0-I03",
+            )
+        overlap_impact = self.benchmark_overlap_impact.strip().upper()
+        if overlap_impact not in ALLOWED_BENCHMARK_OVERLAP_IMPACTS:
+            raise ExperimentContractError(
+                f"benchmark_overlap_impact não mitigado ou inválido: {self.benchmark_overlap_impact!r}. "
+                f"Permitidos: {sorted(ALLOWED_BENCHMARK_OVERLAP_IMPACTS)}.",
+                reason="invalid_benchmark_overlap_impact",
+                invariant="F0-I03",
+            )
+        return {
+            "benchmark_overlap_impact": overlap_impact,
+            "consent_status": consent_status,
+            "contamination_flags": cleaned_flags,
+            "copyright_legal_basis": copyright_legal_basis,
+            "license": license_id,
+            "schema_version": self.schema_version,
+            "source": source,
+        }
+
+    def canonical_digest(self) -> str:
+        return sha256_canonical(self.to_canonical_dict())
+
+
+@dataclass(frozen=True)
+class VersionedDataCard:
+    """Data card versionado e imutável de conjunto de treinamento para promoção GPAI (F1 / Art. 53)."""
+
+    version: str
+    hash: str
+    changelog: tuple[str, ...]
+    schema_version: str = VERSIONED_DATA_CARD_SCHEMA_VERSION
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        if self.schema_version != VERSIONED_DATA_CARD_SCHEMA_VERSION:
+            raise ExperimentContractError(
+                f"schema_version incompatível em VersionedDataCard: {self.schema_version!r}.",
+                reason="invalid_data_card_schema_version",
+                invariant="F0-I03",
+            )
+        if not isinstance(self.version, str) or not _SEMVER_DATA_CARD_RE.match(
+            self.version.strip()
+        ):
+            raise ExperimentContractError(
+                f"Versão de VersionedDataCard inválida (esperado SemVer): {self.version!r}.",
+                reason="invalid_data_card_version",
+                invariant="F0-I03",
+            )
+        version = self.version.strip()
+        card_hash = _require_non_zero_sha256_f1(self.hash, "data_card_hash")
+        if isinstance(self.changelog, (str, bytes)) or not isinstance(self.changelog, Sequence):
+            raise ExperimentContractError(
+                "changelog de VersionedDataCard deve ser sequência não vazia de entradas.",
+                reason="invalid_data_card_changelog",
+                invariant="F0-I03",
+            )
+        if not self.changelog:
+            raise ExperimentContractError(
+                "VersionedDataCard exige ao menos uma entrada no changelog.",
+                reason="empty_data_card_changelog",
+                invariant="F0-I03",
+            )
+        cleaned_changelog = [
+            _require_non_empty_str(entry, "data_card_changelog_entry") for entry in self.changelog
+        ]
+        return {
+            "changelog": cleaned_changelog,
+            "hash": card_hash,
+            "schema_version": self.schema_version,
+            "version": version,
+        }
+
+    def canonical_digest(self) -> str:
+        return sha256_canonical(self.to_canonical_dict())
+
+
+def validate_gpai_training_data_provenance(
+    provenance_records: Sequence[TrainingDataProvenanceRecord] | None,
+    data_card: VersionedDataCard | None,
+) -> dict[str, Any]:
+    """Valida em modo fail-closed os registros de proveniência GPAI e o VersionedDataCard (F1)."""
+    if (
+        provenance_records is None
+        or isinstance(provenance_records, (str, bytes))
+        or not isinstance(provenance_records, Sequence)
+        or not provenance_records
+    ):
+        raise ExperimentContractError(
+            "Promoção GPAI exige ao menos um TrainingDataProvenanceRecord válido.",
+            reason="missing_training_data_provenance",
+            invariant="F0-I03",
+        )
+    canonical_records: list[dict[str, Any]] = []
+    for record in provenance_records:
+        if not isinstance(record, TrainingDataProvenanceRecord):
+            raise ExperimentContractError(
+                "Cada entrada de proveniência deve ser instância válida de TrainingDataProvenanceRecord.",
+                reason="invalid_training_data_provenance_record",
+                invariant="F0-I03",
+            )
+        canonical_records.append(record.to_canonical_dict())
+    canonical_records.sort(key=lambda item: (item["source"], item["license"]))
+
+    if data_card is None:
+        raise ExperimentContractError(
+            "Promoção GPAI exige VersionedDataCard explícito (versão, hash SHA-256 e changelog).",
+            reason="missing_versioned_data_card",
+            invariant="F0-I03",
+        )
+    if not isinstance(data_card, VersionedDataCard):
+        raise ExperimentContractError(
+            "data_card deve ser instância válida de VersionedDataCard.",
+            reason="invalid_versioned_data_card",
+            invariant="F0-I03",
+        )
+    canonical_card = data_card.to_canonical_dict()
+    return {
+        "data_card": canonical_card,
+        "data_card_digest": sha256_canonical(canonical_card),
+        "training_data_provenance": canonical_records,
+        "training_data_provenance_digest": sha256_canonical(canonical_records),
+    }
+
+
+@dataclass(frozen=True)
 class PretrainingDataTokenizerContract:
     """Subcontrato fail-closed F1 de dados de pré-treino, deduplicação, anti-contaminação e tokenizer."""
 
@@ -2452,6 +2698,8 @@ class PretrainingDataTokenizerContract:
     minhash_lsh: MinHashLshConfig
     contamination_filter: ContaminationFilterSpec
     tokenizer: FrozenBpeTokenizerSpec
+    training_data_provenance: tuple[TrainingDataProvenanceRecord, ...] = ()
+    data_card: VersionedDataCard | None = None
 
     def to_canonical_dict(self) -> dict[str, Any]:
         model_scale = _require_finite_number(
@@ -2542,7 +2790,7 @@ class PretrainingDataTokenizerContract:
                 invariant="F0-I03",
             )
 
-        return {
+        result: dict[str, Any] = {
             "contamination_filter": contamination_dict,
             "minhash_lsh": minhash_dict,
             "model_scale_billions": round(model_scale, 6),
@@ -2550,6 +2798,35 @@ class PretrainingDataTokenizerContract:
             "tokenizer": tokenizer_dict,
             "total_token_count": total_tokens,
         }
+        if self.training_data_provenance:
+            if isinstance(self.training_data_provenance, (str, bytes)) or not isinstance(
+                self.training_data_provenance, Sequence
+            ):
+                raise ExperimentContractError(
+                    "training_data_provenance deve ser sequência de TrainingDataProvenanceRecord.",
+                    reason="invalid_training_data_provenance_record",
+                    invariant="F0-I03",
+                )
+            canonical_prov = []
+            for entry in self.training_data_provenance:
+                if not isinstance(entry, TrainingDataProvenanceRecord):
+                    raise ExperimentContractError(
+                        "Cada entrada de training_data_provenance deve ser TrainingDataProvenanceRecord.",
+                        reason="invalid_training_data_provenance_record",
+                        invariant="F0-I03",
+                    )
+                canonical_prov.append(entry.to_canonical_dict())
+            canonical_prov.sort(key=lambda item: (item["source"], item["license"]))
+            result["training_data_provenance"] = canonical_prov
+        if self.data_card is not None:
+            if not isinstance(self.data_card, VersionedDataCard):
+                raise ExperimentContractError(
+                    "data_card deve ser instância válida de VersionedDataCard.",
+                    reason="invalid_versioned_data_card",
+                    invariant="F0-I03",
+                )
+            result["data_card"] = self.data_card.to_canonical_dict()
+        return result
 
     def canonical_digest(self) -> str:
         return sha256_canonical(self.to_canonical_dict())
@@ -2756,6 +3033,7 @@ def validate_pretraining_data_contract(
     *,
     pretraining_texts: Sequence[str] = (),
     eval_texts_by_suite: Mapping[str, Sequence[str]] | None = None,
+    require_gpai_provenance: bool = False,
 ) -> None:
     """Valida fail-closed o subcontrato de dados de pré-treino e tokenizer BPE congelado."""
     if not isinstance(contract, PretrainingDataTokenizerContract):
@@ -2764,7 +3042,18 @@ def validate_pretraining_data_contract(
             reason="invalid_pretraining_data_contract",
             invariant="F0-I03",
         )
+    if not isinstance(require_gpai_provenance, bool):
+        raise ExperimentContractError(
+            f"require_gpai_provenance deve ser booleano explícito: {require_gpai_provenance!r}",
+            reason="invalid_require_gpai_provenance",
+            invariant="F0-I03",
+        )
     canonical = contract.to_canonical_dict()
+    if require_gpai_provenance:
+        validate_gpai_training_data_provenance(
+            contract.training_data_provenance,
+            contract.data_card,
+        )
 
     if eval_texts_by_suite is None:
         return
@@ -3488,6 +3777,9 @@ class ExperimentManifest:
     humanoid_envelope_prereg: HumanoidEnvelopePrereg | None = None
     harness_attribution: HarnessAttributionSummary | None = None
     algorithm_card: AlgorithmCardV1 | None = None
+    is_gpai_promotion: bool = False
+    training_data_provenance: tuple[TrainingDataProvenanceRecord, ...] = ()
+    versioned_data_card: VersionedDataCard | None = None
     generalization_hypothesis: GeneralizationHypothesis | None = None
 
     def validate(
@@ -3495,6 +3787,7 @@ class ExperimentManifest:
         *,
         require_measured_mup_evidence: bool = True,
         require_measured_tokenizer_fertility: bool = False,
+        require_gpai_data_provenance: bool = False,
     ) -> None:
         if self.schema_version != EXPERIMENT_CONTRACT_SCHEMA_VERSION:
             raise ExperimentContractError(
@@ -3625,6 +3918,19 @@ class ExperimentManifest:
                     reason="invalid_harness_attribution",
                 )
             self.harness_attribution.validate()
+        if not isinstance(self.is_gpai_promotion, bool):
+            raise ExperimentContractError(
+                f"is_gpai_promotion deve ser booleano explícito: {self.is_gpai_promotion!r}",
+                reason="invalid_is_gpai_promotion",
+                invariant="F0-I03",
+            )
+        if not isinstance(require_gpai_data_provenance, bool):
+            raise ExperimentContractError(
+                "require_gpai_data_provenance deve ser booleano explícito: "
+                f"{require_gpai_data_provenance!r}",
+                reason="invalid_require_gpai_data_provenance",
+                invariant="F0-I03",
+            )
         if self.algorithm_card is not None:
             from arkhe_runtime.aaca_algorithm_card import validate_algorithm_card
 
@@ -3644,6 +3950,45 @@ class ExperimentManifest:
                     f"ExperimentManifest.experiment_id ({self.experiment_id.strip()!r}).",
                     reason="generalization_hypothesis_experiment_mismatch",
                 )
+
+        effective_provenance = (
+            self.training_data_provenance
+            if self.training_data_provenance
+            else (
+                self.pretraining_data_contract.training_data_provenance
+                if self.pretraining_data_contract is not None
+                else ()
+            )
+        )
+        effective_data_card = (
+            self.versioned_data_card
+            if self.versioned_data_card is not None
+            else (
+                self.pretraining_data_contract.data_card
+                if self.pretraining_data_contract is not None
+                else None
+            )
+        )
+        if self.is_gpai_promotion or require_gpai_data_provenance:
+            validate_gpai_training_data_provenance(effective_provenance, effective_data_card)
+        else:
+            if self.training_data_provenance:
+                for record in self.training_data_provenance:
+                    if not isinstance(record, TrainingDataProvenanceRecord):
+                        raise ExperimentContractError(
+                            "Cada entrada de training_data_provenance deve ser TrainingDataProvenanceRecord.",
+                            reason="invalid_training_data_provenance_record",
+                            invariant="F0-I03",
+                        )
+                    record.to_canonical_dict()
+            if self.versioned_data_card is not None:
+                if not isinstance(self.versioned_data_card, VersionedDataCard):
+                    raise ExperimentContractError(
+                        "versioned_data_card deve ser instância válida de VersionedDataCard.",
+                        reason="invalid_versioned_data_card",
+                        invariant="F0-I03",
+                    )
+                self.versioned_data_card.to_canonical_dict()
 
     def dependency_graph(self) -> DependencyGraph:
         self.validate()
@@ -3665,6 +4010,19 @@ class ExperimentManifest:
                     ),
                 }
             )
+        if self.training_data_provenance or self.versioned_data_card is not None:
+            gpai_binding: dict[str, Any] = {"dataset_seed_digest": dataset_seed_digest}
+            if self.training_data_provenance:
+                prov_canonical = sorted(
+                    (rec.to_canonical_dict() for rec in self.training_data_provenance),
+                    key=lambda item: (item["source"], item["license"]),
+                )
+                gpai_binding["training_data_provenance_digest"] = sha256_canonical(prov_canonical)
+            if self.versioned_data_card is not None:
+                gpai_binding["versioned_data_card_digest"] = (
+                    self.versioned_data_card.canonical_digest()
+                )
+            dataset_seed_digest = sha256_canonical(gpai_binding)
         return DependencyGraph(
             model_digest=self.model.model_digest,
             code_digest=code_digest,
@@ -3728,6 +4086,18 @@ class ExperimentManifest:
         if self.algorithm_card is not None:
             canonical["algorithm_card"] = self.algorithm_card.to_canonical_dict()
             canonical["algorithm_card_digest"] = self.algorithm_card.canonical_digest()
+        if self.is_gpai_promotion:
+            canonical["is_gpai_promotion"] = True
+        if self.training_data_provenance:
+            prov_canonical = sorted(
+                (rec.to_canonical_dict() for rec in self.training_data_provenance),
+                key=lambda item: (item["source"], item["license"]),
+            )
+            canonical["training_data_provenance"] = prov_canonical
+            canonical["training_data_provenance_digest"] = sha256_canonical(prov_canonical)
+        if self.versioned_data_card is not None:
+            canonical["versioned_data_card"] = self.versioned_data_card.to_canonical_dict()
+            canonical["versioned_data_card_digest"] = self.versioned_data_card.canonical_digest()
         if self.generalization_hypothesis is not None:
             canonical["generalization_hypothesis"] = (
                 self.generalization_hypothesis.to_canonical_dict()
@@ -6121,6 +6491,9 @@ def validate_generalization_promotion(
 
 
 __all__ = [
+    "ALLOWED_BENCHMARK_OVERLAP_IMPACTS",
+    "ALLOWED_CONSENT_STATUSES",
+    "ALLOWED_COPYRIGHT_LEGAL_BASES",
     "ALLOWED_FINETUNING_BACKENDS",
     "ALLOWED_FINETUNING_METHODS",
     "ALLOWED_FINETUNING_QUANTIZATION_BITS",
@@ -6141,6 +6514,7 @@ __all__ = [
     "FINETUNING_ADAPTER_ARTIFACT_SCHEMA_VERSION",
     "FINETUNING_DATASET_MANIFEST_SCHEMA_VERSION",
     "FORBIDDEN_AUTO_GRANT_AUTHORITIES",
+    "FORBIDDEN_PROVENANCE_LICENSES",
     "GENERALIZATION_GATE_REASONS",
     "GENERALIZATION_HYPOTHESIS_SCHEMA_VERSION",
     "GLOBAL_AGI_CLAIM_SCOPE",
@@ -6167,7 +6541,9 @@ __all__ = [
     "REQUIRED_TOKENIZER_KIND",
     "SHARD_VERIFICATION_REPORT_DOMAIN",
     "TOKENIZER_FERTILITY_REPORT_SCHEMA_VERSION",
+    "TRAINING_DATA_PROVENANCE_SCHEMA_VERSION",
     "UNPINNED_MODEL_PIN_ID",
+    "VERSIONED_DATA_CARD_SCHEMA_VERSION",
     "AcceptanceCriteria",
     "ActorIdentity",
     "AdversarialPreregProbe",
@@ -6233,8 +6609,10 @@ __all__ = [
     "TokenizerFertilityBenchmarkReport",
     "TokenizerFertilityEntry",
     "TokenizerFertilityReport",
+    "TrainingDataProvenanceRecord",
     "UNMEASURED_TOKENIZER_FERTILITY_REASON",
     "VerdictRecord",
+    "VersionedDataCard",
     "assert_independent_evaluator",
     "assert_prereg_metrics_and_thresholds_unchanged",
     "evaluate_harness_selection_round",
@@ -6250,6 +6628,7 @@ __all__ = [
     "validate_criteria_integrity",
     "validate_finetuning_dataset_contamination",
     "validate_generalization_promotion",
+    "validate_gpai_training_data_provenance",
     "validate_pretraining_data_contract",
     "validate_seed_completeness",
     "verify_cognitive_prereg_contract",

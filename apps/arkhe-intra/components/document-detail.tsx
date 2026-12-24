@@ -14,7 +14,7 @@ import {
   History,
   AlertTriangle,
 } from 'lucide-react';
-import { api, ApiError, readValidatedPemFile, resetFormFileInput, signLocally } from '@/lib/client';
+import { api, ApiError, formatUiError, readValidatedPemFile, resetFormFileInput, signLocally } from '@/lib/client';
 import {
   clearLocalDraft,
   clearStaleDocumentDrafts,
@@ -77,7 +77,7 @@ export function DocumentDetail({ id, receipt = false }: { id: string; receipt?: 
       await refresh();
     } catch (err) {
       const status = err instanceof ApiError ? err.status : null;
-      setError((err as Error).message);
+      setError(formatUiError(err, 'Não foi possível concluir a operação no documento.'));
       setErrorStatus(status);
       if (status === 402 && typeof window !== 'undefined') window.scrollTo({ top: 0, behavior: 'smooth' });
       await refresh();

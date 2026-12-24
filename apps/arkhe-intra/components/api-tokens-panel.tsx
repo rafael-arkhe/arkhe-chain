@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Copy, Eye, EyeOff, KeyRound, RefreshCw } from 'lucide-react';
-import { api, copyTextToClipboard } from '@/lib/client';
+import { api, copyTextToClipboard, formatUiError } from '@/lib/client';
 import {
   applyOptimisticTokenMint,
   applyOptimisticTokenRevoke,
@@ -168,7 +168,7 @@ export function ApiTokensPanel() {
       );
       await queryClient.invalidateQueries({ queryKey: TOKENS_LIST_QUERY_KEY });
     } catch (cause) {
-      setError((cause as Error).message);
+      setError(formatUiError(cause, 'Não foi possível emitir o token de API.'));
     } finally {
       setBusy(false);
     }
@@ -215,7 +215,7 @@ export function ApiTokensPanel() {
       await queryClient.invalidateQueries({ queryKey: TOKENS_LIST_QUERY_KEY });
       return true;
     } catch (cause) {
-      const message = (cause as Error).message;
+      const message = formatUiError(cause, 'Não foi possível revogar o token de API.');
       setRevokeConfirmError(message);
       setError(message);
       return false;

@@ -1748,6 +1748,8 @@ class ModelPromotionRecord:
     expressivity_class: str | None = None
     permutation_composition_classification: str | None = None
     negative_benchmark_digest: str | None = None
+    generalization_hypothesis_digest: str | None = None
+    generalization_gate_passed: bool = False
 
 
 @dataclass(frozen=True)
@@ -1791,6 +1793,8 @@ class ModelRegistryLifecycleAdapter(Protocol):
         algorithm_card: Any | None = None,
         gate_evidence_bundle: Any | None = None,
         negative_benchmark_report: NegativeBenchmarkReport | None = None,
+        generalization_gate_report: Any | None = None,
+        claim_registry: Any | None = None,
         gate_kwargs: Mapping[str, Any] | None = None,
         now: int | None = None,
     ) -> ModelPromotionRecord:

@@ -27,12 +27,21 @@ import {
   api,
   buildInviteRegistrationLink,
   formatIssuedInvitesBulkCopy,
+  formatUiError,
   parseBulkInviteInput,
   signLocally,
   type BulkInviteRow,
 } from '@/lib/client';
 import { canAccessRoute, type User } from '@/lib/types';
-import { CopyButton, Digest, Empty, LoadingCards, Notice, PageTitle } from '@/components/ui';
+import {
+  CopyButton,
+  Digest,
+  Empty,
+  LoadingCards,
+  Notice,
+  PageTitle,
+  QueryPanelState,
+} from '@/components/ui';
 import { SlideOverDialog } from '@/components/slide-over-dialog';
 import { ConfirmDialog } from '@/components/confirm-dialog';
 import {
@@ -426,7 +435,7 @@ function EquipeContent() {
       await task();
       await refreshAll();
     } catch (cause) {
-      const message = (cause as Error).message;
+      const message = formatUiError(cause, 'Não foi possível concluir a operação de equipe.');
       if (scope === 'member') {
         setMemberDrawerError(message);
       } else if (scope === 'batch') {
@@ -455,7 +464,7 @@ function EquipeContent() {
       setConfirmAction(null);
       await refreshAll();
     } catch (cause) {
-      setConfirmError((cause as Error).message);
+      setConfirmError(formatUiError(cause, 'Não foi possível concluir a ação selecionada.'));
     } finally {
       setBusy(false);
     }
@@ -605,8 +614,10 @@ function EquipeContent() {
       setSuccess(message);
       announce(message);
     } catch (cause) {
-      const message =
-        (cause as Error).message || 'Não foi possível exportar o diretório de membros em CSV.';
+      const message = formatUiError(
+        cause,
+        'Não foi possível exportar o diretório de membros em CSV.',
+      );
       setError(message);
       announce(message);
     } finally {
@@ -1124,11 +1135,15 @@ function EquipeContent() {
               </button>
             </div>
 
-            {membersQuery.isPending ? (
-              <LoadingCards />
-            ) : membersQuery.error ? (
-              <Notice error>{membersQuery.error.message}</Notice>
-            ) : membersList.length === 0 ? (
+            <QueryPanelState
+              isPending={membersQuery.isPending}
+              isError={Boolean(membersQuery.error)}
+              error={membersQuery.error}
+              errorMessage="Não foi possível carregar o diretório de membros."
+              onRetry={() => void membersQuery.refetch()}
+              retryDisabled={membersQuery.isFetching}
+            >
+              {membersList.length === 0 ? (
               <div className="panel">
                 <Empty title="Nenhum membro encontrado">
                   <p>Ajuste os filtros de busca ou convide novas pessoas em lote.</p>
@@ -1241,7 +1256,8 @@ function EquipeContent() {
                   </div>
                 </div>
               </div>
-            )}
+              )}
+            </QueryPanelState>
           </section>
 
           {/* Right-hand Slide-over Member Inspection Dialog */}
@@ -1598,11 +1614,15 @@ function EquipeContent() {
               </select>
             </div>
 
-            {invitationsQuery.isPending ? (
-              <LoadingCards />
-            ) : invitationsQuery.error ? (
-              <Notice error>{invitationsQuery.error.message}</Notice>
-            ) : (invitationsQuery.data?.invitations.length ?? 0) === 0 ? (
+            <QueryPanelState
+              isPending={invitationsQuery.isPending}
+              isError={Boolean(invitationsQuery.error)}
+              error={invitationsQuery.error}
+              errorMessage="Não foi possível carregar os convites."
+              onRetry={() => void invitationsQuery.refetch()}
+              retryDisabled={invitationsQuery.isFetching}
+            >
+              {(invitationsQuery.data?.invitations.length ?? 0) === 0 ? (
               <div className="panel">
                 <Empty title="Nenhum convite registrado">
                   <p>Use “Convidar em lote” para emitir códigos de registro de uso único.</p>
@@ -1739,7 +1759,8 @@ function EquipeContent() {
                   </div>
                 </div>
               </div>
-            )}
+              )}
+            </QueryPanelState>
           </div>
         </div>
       ) : null}
@@ -1755,11 +1776,15 @@ function EquipeContent() {
               </h2>
               <span>{pendingActivations.length} pendentes</span>
             </div>
-            {credentialsQuery.isPending ? (
-              <LoadingCards />
-            ) : credentialsQuery.error ? (
-              <Notice error>{credentialsQuery.error.message}</Notice>
-            ) : pendingActivations.length ? (
+            <QueryPanelState
+              isPending={credentialsQuery.isPending}
+              isError={Boolean(credentialsQuery.error)}
+              error={credentialsQuery.error}
+              errorMessage="Não foi possível carregar as solicitações de ativação."
+              onRetry={() => void credentialsQuery.refetch()}
+              retryDisabled={credentialsQuery.isFetching}
+            >
+              {pendingActivations.length ? (
               <div className="credential-review-grid">
                 <div className="credential-request-list">
                   {pendingActivations.map(row => (
@@ -1892,7 +1917,8 @@ function EquipeContent() {
                   </p>
                 </Empty>
               </div>
-            )}
+              )}
+            </QueryPanelState>
 
             {credentialsQuery.data?.requests.some(row => row.status !== 'pending') ? (
               <details className="panel credential-history">

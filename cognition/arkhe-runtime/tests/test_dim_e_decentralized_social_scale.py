@@ -1246,3 +1246,323 @@ def test_d09_c01_patchwork_audit_consumer_verifies_ablation_and_fails_on_bypass(
     with pytest.raises(PatchworkAuditError) as exc_digest:
         verify_d09_c01_coordination_ablation_evidence(bad_digest)
     assert exc_digest.value.reason == "d09_c01_manifest_digest_mismatch"
+
+
+def test_px_c001_c_abi_airlock_asan_ubsan_provenance_execution_id_and_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """PX-INTEROP-001 / PX-C-001: compila e exercita a fronteira C ABI real sob ASan/UBSan (PX-I03/I04/I05/I06)."""
+    import hashlib
+    import shutil
+    import struct
+
+    from arkhe_runtime.social_scale_benchmark import (
+        PX_C_ABI_CONTRACT_VERSION,
+        PX_C_EPISTEMIC_ROLE,
+        PX_C_ERR_BUDGET_INVARIANT,
+        PX_C_ERR_FIELD_OUT_OF_RANGE,
+        PX_C_ERR_INVALID_ABI_VERSION,
+        PX_C_ERR_INVALID_EXECUTION_ID,
+        PX_C_ERR_INVALID_MAGIC,
+        PX_C_ERR_INVALID_RESERVED,
+        PX_C_ERR_LENGTH_MISMATCH,
+        PX_C_ERR_TRUNCATED_PAYLOAD,
+        PX_C_STATUS_OK,
+        PX_C_SUBSTRATE_ID,
+        PX_INTEROP_ID,
+        PxCAbiAirlock,
+        PxCAbiAirlockProtocol,
+        PxCAbiBoundaryRequest,
+        decode_px_c_abi_response,
+        encode_px_c_abi_request,
+        validate_language_substrate_card,
+    )
+
+    airlock = PxCAbiAirlock.compile_and_create(work_dir=tmp_path / "px_build")
+    assert isinstance(airlock, PxCAbiAirlockProtocol)
+
+    # PX-I04: LanguageSubstrateCard com compilador real, flags ASan/UBSan e SHA-256 real do binário.
+    card = airlock.substrate_card
+    assert card.interop_id == PX_INTEROP_ID == "PX-INTEROP-001"
+    assert card.substrate_id == PX_C_SUBSTRATE_ID == "PX-C-001"
+    assert card.language == "c"
+    assert card.abi_contract_version == PX_C_ABI_CONTRACT_VERSION == "arkhe.px.c.abi.v1"
+    assert card.epistemic_role == PX_C_EPISTEMIC_ROLE
+    assert card.compiler_name in {"gcc", "clang"}
+    assert len(card.compiler_version) > 0
+    assert "-fsanitize=address,undefined" in card.compile_flags
+    assert set(card.sanitizers_enabled) >= {"address", "undefined"}
+    assert card.card_digest_sha256 == card.recompute_digest()
+
+    binary_path = Path(card.target_path)
+    assert binary_path.is_file()
+    real_sha = hashlib.sha256(binary_path.read_bytes()).hexdigest()
+    assert card.binary_sha256 == real_sha
+    validate_language_substrate_card(card, verify_binary_on_disk=True)
+
+    # PX-I04 (negativo): digest adulterado ou ausência de ASan/UBSan falha fechado.
+    bad_san_card = replace(
+        card,
+        compile_flags=("-std=c11", "-O2"),
+        sanitizers_enabled=(),
+    )
+    bad_san_card = replace(bad_san_card, card_digest_sha256=bad_san_card.recompute_digest())
+    with pytest.raises(ValueError, match="sanitizer obrigatório ausente"):
+        validate_language_substrate_card(bad_san_card, verify_binary_on_disk=True)
+
+    tampered_copy = tmp_path / "tampered_bin"
+    shutil.copy2(binary_path, tampered_copy)
+    with tampered_copy.open("ab") as handle:
+        handle.write(b"\x00")
+    tampered_card = replace(card, target_path=str(tampered_copy))
+    tampered_card = replace(tampered_card, card_digest_sha256=tampered_card.recompute_digest())
+    with pytest.raises(ValueError, match="adulteração detectada no binário"):
+        validate_language_substrate_card(tampered_card, verify_binary_on_disk=True)
+
+    # PX-I03: preservação exata de execution_id através da fronteira C ABI.
+    req = PxCAbiBoundaryRequest(
+        execution_id="px-c-001:AACA-D09-EXP-001:s11:collective",
+        condition="collective",
+        seed=11,
+        budget_b=40,
+        budget_allocated=40,
+        budget_spent=40,
+        coordination_calls=17,
+        execution_calls=23,
+        score_bps=4_769,
+        messages_attempted=17,
+        messages_delivered=17,
+        messages_dropped=0,
+        delivery_rate_bps=10_000,
+    )
+    res = airlock.verify_d09_condition(req)
+    assert res.status_code == PX_C_STATUS_OK
+    assert res.execution_id_preserved is True
+    assert res.request_execution_id == req.execution_id
+    assert res.response_execution_id == req.execution_id
+    assert len(res.boundary_tag_hex) == 16
+
+    # Determinismo da tag de fronteira sob mesma entrada.
+    res_repeat = airlock.verify_d09_condition(req)
+    assert res_repeat.boundary_tag_hex == res.boundary_tag_hex
+
+    # PX-I03 (negativo): execution_id vazio ou acima de 64 bytes falha fechado.
+    with pytest.raises(ValueError, match="PX-I03"):
+        encode_px_c_abi_request(replace(req, execution_id=""))
+    with pytest.raises(ValueError, match="PX-I03"):
+        encode_px_c_abi_request(replace(req, execution_id="x" * 65))
+
+    # PX-I05 / PX-I06: ponteiros nulos, buffers insuficientes e payloads malformados/truncados
+    # rejeitados fail-closed sob ASan/UBSan com zero avisos/erros.
+    assert airlock.run_abi_guard_selftest() is True
+    assert airlock.probe_malformed_rejection() is True
+
+    valid_wire = encode_px_c_abi_request(req)
+    malformed_cases: tuple[tuple[str, bytes, int], ...] = (
+        ("empty_payload", b"", PX_C_ERR_TRUNCATED_PAYLOAD),
+        ("truncated_body", valid_wire[:-3], PX_C_ERR_TRUNCATED_PAYLOAD),
+        ("bad_magic", b"NOPE" + valid_wire[4:], PX_C_ERR_INVALID_MAGIC),
+        (
+            "bad_version",
+            valid_wire[:4] + struct.pack("!H", 2) + valid_wire[6:],
+            PX_C_ERR_INVALID_ABI_VERSION,
+        ),
+        (
+            "nonzero_reserved",
+            valid_wire[:10] + struct.pack("!H", 1) + valid_wire[12:],
+            PX_C_ERR_INVALID_RESERVED,
+        ),
+        ("trailing_garbage", valid_wire + b"\xaa", PX_C_ERR_LENGTH_MISMATCH),
+        (
+            "bad_exec_id_byte",
+            valid_wire[:-1] + b"\x00",
+            PX_C_ERR_INVALID_EXECUTION_ID,
+        ),
+        (
+            "budget_invariant_violation",
+            encode_px_c_abi_request(replace(req, budget_spent=41)),
+            PX_C_ERR_BUDGET_INVARIANT,
+        ),
+        (
+            "score_out_of_range",
+            encode_px_c_abi_request(replace(req, score_bps=10_001)),
+            PX_C_ERR_FIELD_OUT_OF_RANGE,
+        ),
+        (
+            "messages_overflow_attempted",
+            encode_px_c_abi_request(replace(req, messages_dropped=5)),
+            PX_C_ERR_FIELD_OUT_OF_RANGE,
+        ),
+    )
+    for label, wire_payload, expected_err in malformed_cases:
+        rc, raw_resp, stderr_text = airlock.invoke_raw(wire_payload)
+        assert stderr_text == "", f"ASan/UBSan emitiu stderr inesperado em {label}: {stderr_text!r}"
+        _ver, status_code, tag_hex, resp_exec_id = decode_px_c_abi_response(raw_resp)
+        assert rc == expected_err, f"rc inesperado em {label}: {rc} != {expected_err}"
+        assert status_code == expected_err, f"status inesperado em {label}: {status_code}"
+        assert tag_hex == "0" * 16
+        assert resp_exec_id == ""
+
+
+def test_px_c001_d09_c01_patchwork_audit_consumer_verifies_substrate_and_fails_on_bypass(
+    tmp_path: Path,
+) -> None:
+    """Consumidor integrado D09-C01 + PX-C-001 em patchwork_audit: falha se airlock, proveniência ou PX-I03/I05 forem contornados."""
+    import json
+    import os
+    import subprocess
+    import sys
+
+    from arkhe_runtime.patchwork_audit import (
+        PatchworkAuditError,
+        verify_d09_c01_coordination_ablation_evidence,
+    )
+    from arkhe_runtime.social_scale_benchmark import (
+        CoordinationAblationConfig,
+        PxCAbiAirlock,
+        run_coordination_ablation_experiment,
+    )
+
+    cfg = CoordinationAblationConfig(
+        code_version="px-c-001-consumer-sha",
+        seeds=(11, 29, 47),
+        budget_b=60,
+        agent_count=8,
+        ablation_mode="drop_messages",
+        ablation_drop_rate_bps=7_500,
+    )
+    pure_manifest = run_coordination_ablation_experiment(cfg)
+    airlock = PxCAbiAirlock.compile_and_create(work_dir=tmp_path / "px_d09_build")
+    coupled_manifest = run_coordination_ablation_experiment(cfg, c_abi_airlock=airlock)
+
+    # Separação epistêmica (Competência != Substrato != Evidência): o airlock C ABI nunca
+    # altera scores, deltas nem a classificação empírica observada de D09-C01.
+    assert coupled_manifest.c_best_individual_bps == pure_manifest.c_best_individual_bps
+    assert coupled_manifest.c_collective_bps == pure_manifest.c_collective_bps
+    assert coupled_manifest.c_collective_degraded_bps == pure_manifest.c_collective_degraded_bps
+    assert coupled_manifest.delta_c_coord_bps == pure_manifest.delta_c_coord_bps
+    assert coupled_manifest.delta_c_ablation_bps == pure_manifest.delta_c_ablation_bps
+    assert coupled_manifest.observed_outcome == pure_manifest.observed_outcome
+
+    assert coupled_manifest.px_c_abi_attestation is not None
+    summary = verify_d09_c01_coordination_ablation_evidence(
+        coupled_manifest,
+        require_c_abi_substrate=True,
+    )
+    assert summary["verified"] is True
+    assert summary["c_abi_substrate_verified"] is True
+    assert summary["px_c001_substrate"]["verified"] is True
+    assert summary["px_c001_substrate"]["envelopes_verified"] == 9  # 3 seeds * 3 condições
+    assert summary["px_c001_substrate"]["execution_ids_preserved"] is True
+    assert summary["px_c001_substrate"]["malformed_probe_rejected"] is True
+    assert summary["px_c001_substrate"]["abi_guard_selftest_passed"] is True
+    assert summary["px_c001_substrate"]["epistemic_separation_preserved"] is True
+
+    # Controle negativo 1: airlock C ABI removido/omitido quando exigido -> falha fechado.
+    with pytest.raises(PatchworkAuditError) as exc_missing:
+        verify_d09_c01_coordination_ablation_evidence(
+            pure_manifest,
+            require_c_abi_substrate=True,
+        )
+    assert exc_missing.value.reason == "px_c001_missing_substrate_attestation"
+
+    # Controle negativo 2: flags ASan/UBSan removidas do LanguageSubstrateCard -> falha fechado.
+    base_att = coupled_manifest.px_c_abi_attestation
+    no_san_card = replace(
+        base_att.substrate_card,
+        compile_flags=("-std=c11", "-O2"),
+        sanitizers_enabled=(),
+    )
+    no_san_card = replace(no_san_card, card_digest_sha256=no_san_card.recompute_digest())
+    no_san_att = replace(base_att, substrate_card=no_san_card)
+    no_san_att = replace(no_san_att, attestation_digest_sha256=no_san_att.recompute_digest())
+    no_san_manifest = replace(coupled_manifest, px_c_abi_attestation=no_san_att)
+    no_san_manifest = replace(
+        no_san_manifest, manifest_digest_sha256=no_san_manifest.recompute_digest()
+    )
+    with pytest.raises(PatchworkAuditError) as exc_san:
+        verify_d09_c01_coordination_ablation_evidence(
+            no_san_manifest,
+            require_c_abi_substrate=True,
+        )
+    assert exc_san.value.reason == "px_c001_missing_required_sanitizers"
+
+    # Controle negativo 3: execution_id divergiu na fronteira C ABI (PX-I03) -> falha fechado.
+    bad_env = replace(base_att.verified_envelopes[0], response_execution_id="forged-exec-id")
+    bad_exec_att = replace(
+        base_att,
+        verified_envelopes=(bad_env, *base_att.verified_envelopes[1:]),
+    )
+    bad_exec_att = replace(bad_exec_att, attestation_digest_sha256=bad_exec_att.recompute_digest())
+    bad_exec_manifest = replace(coupled_manifest, px_c_abi_attestation=bad_exec_att)
+    bad_exec_manifest = replace(
+        bad_exec_manifest, manifest_digest_sha256=bad_exec_manifest.recompute_digest()
+    )
+    with pytest.raises(PatchworkAuditError) as exc_exec:
+        verify_d09_c01_coordination_ablation_evidence(
+            bad_exec_manifest,
+            require_c_abi_substrate=True,
+        )
+    assert exc_exec.value.reason == "px_c001_execution_id_mismatch"
+
+    # Controle negativo 4: rejeição fail-closed de payloads malformados contornada -> falha fechado.
+    bypassed_probe_att = replace(base_att, malformed_probe_rejected=False)
+    bypassed_probe_att = replace(
+        bypassed_probe_att,
+        attestation_digest_sha256=bypassed_probe_att.recompute_digest(),
+    )
+    bypassed_probe_manifest = replace(coupled_manifest, px_c_abi_attestation=bypassed_probe_att)
+    bypassed_probe_manifest = replace(
+        bypassed_probe_manifest,
+        manifest_digest_sha256=bypassed_probe_manifest.recompute_digest(),
+    )
+    with pytest.raises(PatchworkAuditError) as exc_probe:
+        verify_d09_c01_coordination_ablation_evidence(
+            bypassed_probe_manifest,
+            require_c_abi_substrate=True,
+        )
+    assert exc_probe.value.reason == "px_c001_malformed_probe_not_verified"
+
+    # Controle negativo 5: adulteração do binário compilado em disco -> falha fechado (PX-I04).
+    with Path(base_att.substrate_card.target_path).open("ab") as handle:
+        handle.write(b"\x90")
+    with pytest.raises(PatchworkAuditError) as exc_bin:
+        verify_d09_c01_coordination_ablation_evidence(
+            coupled_manifest,
+            require_c_abi_substrate=True,
+        )
+    assert exc_bin.value.reason == "px_c001_binary_digest_mismatch"
+
+    # Verifica CLI com `--with-c-abi-airlock` acoplado ao D09-C01.
+    repo_root = Path(__file__).resolve().parents[3]
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(repo_root / "cognition" / "arkhe-runtime")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "arkhe_runtime.social_scale_benchmark",
+            "--experiment",
+            "d09-c01",
+            "--budget",
+            "40",
+            "--seeds",
+            "11,29",
+            "--code-version",
+            "cli-px-c001-sha",
+            "--with-c-abi-airlock",
+            "--canonical",
+        ],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"CLI d09-c01 --with-c-abi-airlock falhou: {proc.stderr!r}"
+    cli_payload = json.loads(proc.stdout)
+    assert cli_payload["px_c_abi_attestation"]["interop_id"] == "PX-INTEROP-001"
+    assert cli_payload["px_c_abi_attestation"]["substrate_id"] == "PX-C-001"
+    assert cli_payload["px_c_abi_attestation"]["execution_ids_preserved"] is True
+    assert cli_payload["px_c_abi_attestation"]["malformed_probe_rejected"] is True
+    assert len(cli_payload["px_c_abi_attestation"]["substrate_card"]["binary_sha256"]) == 64

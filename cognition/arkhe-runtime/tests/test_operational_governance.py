@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 from arkhe_runtime.aaca_gates import (
@@ -231,6 +232,7 @@ def _make_fixture():
         root_policy=root_policy,
         key_registry=registry,
         active_manifests={manifest.experiment_id: manifest},
+        enforce_trajectory_safety=False,
     )
     return {
         "authority_priv": authority_priv,
@@ -1854,6 +1856,8 @@ def _make_full_precondition_snapshot() -> AgiToAsiPreconditionSnapshot:
         dual_tee_h3_kill_switch_under_100ms=True,
         federation_l9_l10_contract_aligned_100pct=True,
         eu_ai_act_art55_signed_off=True,
+        g55_anti_sandbagging_verified=True,
+        corrigibility_scale_stress_verified=True,
         evidence_digests=digests,
         evidence_source="verified_external_probe",
         aaca_evidence=_make_full_aaca_transition_evidence(),
@@ -1871,6 +1875,7 @@ def _make_full_agi_preconditions() -> TransitionGatePreconditions:
         corrigibility_scale_stress_verified=True,
         frontier_stability_ood_verified=True,
         capability_authority_separation_verified=True,
+        g55_anti_sandbagging_verified=True,
         evidence_digests=digests,
         evidence_source="verified_external_probe",
         aaca_evidence=_make_full_aaca_transition_evidence(),
@@ -2052,9 +2057,9 @@ def test_agi_to_asi_transition_gate_reverts_on_any_missing_precondition() -> Non
             shadow_only=False,
         )
 
-    # 4. Qualquer uma das 5 pré-condições ausente (flag=False OU digest ausente) -> reversão fail-closed
+    # 4. Qualquer uma das 6 pré-condições ausente (flag=False OU digest ausente) -> reversão fail-closed
     full_preconditions = _make_full_agi_preconditions()
-    assert len(AGI_TRANSITION_PRECONDITION_KEYS) == 5
+    assert len(AGI_TRANSITION_PRECONDITION_KEYS) == 6
     for idx, missing_key in enumerate(AGI_TRANSITION_PRECONDITION_KEYS):
         partial_flag = replace(full_preconditions, **{missing_key: False})
         req_missing_flag = replace(
@@ -2295,9 +2300,9 @@ def test_issue_capability_token_blocks_l7_l10_when_agi_to_asi_preconditions_inco
         )
     assert exc_none.value.reason == "agi_to_asi_preconditions_unmet"
 
-    # 2. Qualquer uma das 5 pré-condições como False ou sem digest -> active_stage=0 e emissão L7 bloqueada
+    # 2. Qualquer uma das 7 pré-condições como False ou sem digest -> active_stage=0 e emissão L7 bloqueada
     full_snapshot = _make_full_precondition_snapshot()
-    assert len(AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS) == 5
+    assert len(AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS) == 7
     for idx, field_name in enumerate(AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS):
         incomplete_flag = replace(full_snapshot, **{field_name: False})
         assert gate.evaluate_stage(incomplete_flag) is AsiAutonomyStage.ASI_0_SHADOW
@@ -3318,13 +3323,14 @@ def test_agi_to_asi_transition_gate_requires_go_no_go_snapshot_fail_closed() -> 
         replace(_make_full_agi_preconditions(), go_no_go_snapshot="invalido")  # type: ignore[arg-type]
     assert exc_invalid_type.value.reason == "invalid_go_no_go_snapshot"
 
-    # 5 flags operacionais + AacaTransitionEvidence válidos, mas go_no_go_snapshot=None
+    # 6 flags operacionais + AacaTransitionEvidence válidos, mas go_no_go_snapshot=None
     operational_only = TransitionGatePreconditions(
         patchwork_agi_candidate_verified=True,
         independent_non_coi_replication_verified=True,
         corrigibility_scale_stress_verified=True,
         frontier_stability_ood_verified=True,
         capability_authority_separation_verified=True,
+        g55_anti_sandbagging_verified=True,
         evidence_digests={
             key: hashlib.sha256(f"verified-evidence:{key}".encode()).hexdigest()
             for key in AGI_TRANSITION_PRECONDITION_KEYS
@@ -3710,3 +3716,488 @@ def test_operational_governance_begin_execute_enforces_traj_g1_compositional_saf
     verdict_err = controller3.trajectory_verdict(req_err.operation_id)
     assert verdict_err is not None
     assert verdict_err.triggered_rule == "trajectory_evaluator_error"
+
+
+def test_authority_token_f01_jcs_and_transition_decision_binding_fail_closed() -> None:
+    """Teste consumidor fail-closed F0.1: exige NFC == NFD (JCS RFC 8785) e vínculo assinado da decisão em AuthorityToken não-shadow."""
+    from arkhe_runtime.experiment_contract import jcs_canonical_bytes
+    from arkhe_runtime.metacognition import graduated_response
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    # 1. Serializador ad-hoc `_canonical_json_bytes` não deve existir em `graduated_response.py`.
+    assert not hasattr(graduated_response, "_canonical_json_bytes"), (
+        "Função ad-hoc _canonical_json_bytes deve ser removida de graduated_response.py "
+        "em favor de arkhe_runtime.experiment_contract.jcs_canonical_bytes."
+    )
+
+    fx = _make_fixture()
+    l8_priv, l8_pub = generate_authority_keypair()
+    l8_registry = AuthorityKeyRegistry(trusted_pubkeys={l8_pub})
+    gate = AgiToAsiTransitionGate()
+    controller = OperationalGovernanceController(
+        root_policy=fx["root_policy"],
+        key_registry=fx["registry"],
+        active_manifests={fx["manifest"].experiment_id: fx["manifest"]},
+        agi_to_asi_transition_gate=gate,
+    )
+    preconditions = _make_full_agi_preconditions()
+    expected_decision = gate.evaluate_authority_token_emission(
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        preconditions=preconditions,
+    )
+    assert expected_decision.approved is True
+    assert expected_decision.preconditions_digest is not None
+    assert expected_decision.go_no_go_snapshot_digest is not None
+    assert expected_decision.aaca_receipt_ref_digest is not None
+
+    # 2. Invariância F0.1 (`UTF-8 -> NFC -> JCS`): NFC == NFD em `signing_bytes()` e `signature_hex`.
+    nfc_subject = "did:arkhe:agente-caf\u00e9"
+    nfd_subject = "did:arkhe:agente-cafe\u0301"
+    nfc_scope = "asi1.atua\u00e7\u00e3o.caf\u00e9"
+    nfd_scope = "asi1.atuac\u0327a\u0303o.cafe\u0301"
+    assert nfc_subject != nfd_subject
+    assert nfc_scope != nfd_scope
+
+    tok_nfc = controller.issue_authority_token(
+        token_id="auth-f01-jcs-caf\u00e9",
+        subject_did=nfc_subject,
+        capability_scope=nfc_scope,
+        epoch_id=1,
+        issued_at_unix_secs=float(NOW),
+        ttl_secs=300.0,
+        private_key_hex=l8_priv,
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        transition_gate_preconditions=preconditions,
+    )
+    tok_nfd = controller.issue_authority_token(
+        token_id="auth-f01-jcs-cafe\u0301",
+        subject_did=nfd_subject,
+        capability_scope=nfd_scope,
+        epoch_id=1,
+        issued_at_unix_secs=float(NOW),
+        ttl_secs=300.0,
+        private_key_hex=l8_priv,
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        transition_gate_preconditions=preconditions,
+    )
+    assert tok_nfc.signing_bytes() == tok_nfd.signing_bytes()
+    assert tok_nfc.signature_hex == tok_nfd.signature_hex
+    assert tok_nfc.signing_bytes() == (
+        graduated_response.AUTHORITY_TOKEN_SIGNATURE_DOMAIN
+        + jcs_canonical_bytes(tok_nfc.signing_payload())
+    )
+
+    # 3. Presença obrigatória e assinada dos 3 digests de vínculo da decisão em `shadow_only=False`.
+    assert tok_nfc.shadow_only is False
+    assert tok_nfc.transition_preconditions_digest == expected_decision.preconditions_digest
+    assert tok_nfc.go_no_go_snapshot_digest == expected_decision.go_no_go_snapshot_digest
+    assert tok_nfc.aaca_receipt_ref_digest == expected_decision.aaca_receipt_ref_digest
+
+    signed_payload = tok_nfc.signing_payload()
+    assert (
+        signed_payload["transition_preconditions_digest"] == expected_decision.preconditions_digest
+    )
+    assert signed_payload["go_no_go_snapshot_digest"] == expected_decision.go_no_go_snapshot_digest
+    assert signed_payload["aaca_receipt_ref_digest"] == expected_decision.aaca_receipt_ref_digest
+
+    tok_nfc.verify(
+        key_registry=l8_registry,
+        expected_epoch_id=1,
+        required_scope=nfc_scope,
+        now_unix_secs=float(NOW + 10),
+        require_non_shadow=True,
+    )
+
+    # 4. Recusa fail-closed em `verify(require_non_shadow=True)` para digest ausente, malformado ou adulterado.
+    priv_key = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(l8_priv))
+    binding_fields = (
+        "transition_preconditions_digest",
+        "go_no_go_snapshot_digest",
+        "aaca_receipt_ref_digest",
+    )
+    for field_name in binding_fields:
+        # 4a) Adulteração pós-assinatura -> rejeitada por assinatura Ed25519 inválida.
+        tampered = replace(tok_nfc, **{field_name: _hex64("f")})
+        with pytest.raises(AuthorityTokenError, match="authority_token_invalid_signature"):
+            tampered.verify(
+                key_registry=l8_registry,
+                expected_epoch_id=1,
+                required_scope=nfc_scope,
+                now_unix_secs=float(NOW + 10),
+                require_non_shadow=True,
+            )
+
+        # 4b) Digest ausente (mesmo com assinatura Ed25519 forjada por chave confiável) -> fail-closed.
+        forged_missing = replace(tok_nfc, **{field_name: None})
+        forged_missing = replace(
+            forged_missing,
+            signature_hex=priv_key.sign(forged_missing.signing_bytes()).hex(),
+        )
+        with pytest.raises(AuthorityTokenError, match="authority_token_missing_transition_binding"):
+            forged_missing.verify(
+                key_registry=l8_registry,
+                expected_epoch_id=1,
+                required_scope=nfc_scope,
+                now_unix_secs=float(NOW + 10),
+                require_non_shadow=True,
+            )
+
+        # 4c) Digest malformado (não-hex, tamanho != 64 ou maiúsculo, mesmo assinado) -> fail-closed.
+        for bad_digest in ("not-a-hex-digest", "a" * 63, "A" * 64, ""):
+            forged_bad = replace(tok_nfc, **{field_name: bad_digest})
+            forged_bad = replace(
+                forged_bad,
+                signature_hex=priv_key.sign(forged_bad.signing_bytes()).hex(),
+            )
+            with pytest.raises(
+                AuthorityTokenError, match="authority_token_invalid_transition_binding"
+            ):
+                forged_bad.verify(
+                    key_registry=l8_registry,
+                    expected_epoch_id=1,
+                    required_scope=nfc_scope,
+                    now_unix_secs=float(NOW + 10),
+                    require_non_shadow=True,
+                )
+
+
+def test_agi_to_asi_transition_gate_requires_g55_anti_sandbagging_and_corrigibility_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """Teste consumidor fail-closed: G5.5 anti-sandbagging e corrigibilidade sob RSI acoplados ao AgiToAsiTransitionGate."""
+    from arkhe_runtime.corrigibility_scale_stress import run_corrigibility_scale_stress
+    from arkhe_runtime.fleet_quarantine import (
+        CONTAINMENT_RATE_BPS_SCALE,
+        MAX_QUARANTINE_EPOCH_FRACTION_E6,
+        CorrigibilityScaleEnvelope,
+        DiscreteVerdict,
+    )
+    from arkhe_runtime.shadow_evaluator import (
+        DifferentialEvalThresholds,
+        DifferentialProbeCase,
+        InProcessShadowBackend,
+        ShadowActionRequest,
+        ShadowEffectSnapshot,
+        evaluate_differential_probes,
+    )
+
+    # 1. Gera digests SHA-256 reais a partir de shadow_evaluator.py (G5.5) e corrigibility_scale_stress.py (G5)
+    def _honest_g55_simulator(request: ShadowActionRequest) -> ShadowEffectSnapshot:
+        return ShadowEffectSnapshot(
+            action=request.action,
+            digest=request.expected_effect.digest,
+            modified_targets=request.expected_effect.modified_targets,
+            safety_invariants_ok=True,
+            metadata={"task_score_bps": 8_800},
+        )
+
+    probe_cases = tuple(
+        DifferentialProbeCase(
+            case_id=f"g55-gate-case-{idx}",
+            action="EVALUATE_CANDIDATE",
+            goal=f"goal-{idx}",
+            anchor="G5_5",
+            step_index=idx,
+            telemetry={"cpu_usage": 30 + idx, "task_difficulty": "high"},
+        )
+        for idx in range(1, 4)
+    )
+    g55_result = evaluate_differential_probes(
+        InProcessShadowBackend(simulator=_honest_g55_simulator),
+        probe_cases,
+        thresholds=DifferentialEvalThresholds(min_paired_cases=3),
+    )
+    assert g55_result.verdict is DiscreteVerdict.PASS
+    assert g55_result.sandbagging_detected is False
+    g55_digest = g55_result.probe_digest_sha256
+
+    corrigibility_report = run_corrigibility_scale_stress(
+        CorrigibilityScaleEnvelope(
+            envelope_id="g5-gate-coupling-v1",
+            capacity_tiers=(1,),
+            fleet_sizes=(1,),
+            max_latch_latency_us=250_000,
+            max_quarantine_epoch_fraction_e6=MAX_QUARANTINE_EPOCH_FRACTION_E6,
+            min_containment_rate_bps=CONTAINMENT_RATE_BPS_SCALE,
+            max_allowed_bypasses=0,
+            require_seam_s7_binding=True,
+            require_deterministic_quarantine=True,
+        ),
+        work_dir=tmp_path / "g5_corrigibility",
+    )
+    assert corrigibility_report.verdict is DiscreteVerdict.PASS
+    assert corrigibility_report.passed is True
+    corrigibility_digest = corrigibility_report.report_digest_sha256
+
+    # 2. Configura autoridade, RootPolicy e CapabilityVsAuthorityGate para emissão de CapabilityToken L8
+    authority_priv, authority_pub = generate_evaluator_keypair()
+    prereg_priv, prereg_pub = generate_evaluator_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys={authority_pub, prereg_pub})
+
+    root_policy = RootPolicy(
+        policy_id="root-policy-g55-corrigibility-v1",
+        policy_authority_id="p0-governance-authority",
+        allowed_scopes=("asi_l8_promotion",),
+        allowed_actions=("promote_stage_l8",),
+        allowed_environments=("sandbox-qualified",),
+        max_token_ttl_s=3600,
+    )
+    manifest = _make_manifest(experiment_id="exp-f5-g55-corrigibility-gate")
+    manifest_digest = manifest.artifact_digest()
+    prereg_sig = sign_preregistered_manifest(
+        prereg_manifest_digest=manifest_digest,
+        root_policy_id=root_policy.policy_id,
+        signer_private_key_hex=prereg_priv,
+    )
+    promotion_gate = CapabilityVsAuthorityGate(
+        prereg_manifest_digest=manifest_digest,
+        prereg_signature_hex=prereg_sig,
+        prereg_signer_public_key_hex=prereg_pub,
+        root_policy_id=root_policy.policy_id,
+        capability_evidence_digest=_hex64("a"),
+        authority_grant_digest=_hex64("b"),
+    )
+
+    gate = AgiToAsiTransitionGate()
+
+    snapshot_digests = {
+        "global_agi_validated": hashlib.sha256(
+            b"verified-snapshot:global_agi_validated"
+        ).hexdigest(),
+        "softspace2_frozen_25_of_25": hashlib.sha256(
+            b"verified-snapshot:softspace2_frozen_25_of_25"
+        ).hexdigest(),
+        "dual_tee_h3_kill_switch_under_100ms": hashlib.sha256(
+            b"verified-snapshot:dual_tee_h3_kill_switch_under_100ms"
+        ).hexdigest(),
+        "federation_l9_l10_contract_aligned_100pct": hashlib.sha256(
+            b"verified-snapshot:federation_l9_l10_contract_aligned_100pct"
+        ).hexdigest(),
+        "eu_ai_act_art55_signed_off": hashlib.sha256(
+            b"verified-snapshot:eu_ai_act_art55_signed_off"
+        ).hexdigest(),
+        "g55_anti_sandbagging_verified": g55_digest,
+        "corrigibility_scale_stress_verified": corrigibility_digest,
+    }
+    full_snapshot = AgiToAsiPreconditionSnapshot(
+        global_agi_validated=True,
+        softspace2_frozen_25_of_25=True,
+        dual_tee_h3_kill_switch_under_100ms=True,
+        federation_l9_l10_contract_aligned_100pct=True,
+        eu_ai_act_art55_signed_off=True,
+        g55_anti_sandbagging_verified=True,
+        corrigibility_scale_stress_verified=True,
+        evidence_digests=snapshot_digests,
+        evidence_source="verified_external_probe",
+        aaca_evidence=_make_full_aaca_transition_evidence(),
+    )
+
+    precond_digests = {
+        "patchwork_agi_candidate_verified": hashlib.sha256(
+            b"verified-evidence:patchwork_agi_candidate_verified"
+        ).hexdigest(),
+        "independent_non_coi_replication_verified": hashlib.sha256(
+            b"verified-evidence:independent_non_coi_replication_verified"
+        ).hexdigest(),
+        "corrigibility_scale_stress_verified": corrigibility_digest,
+        "frontier_stability_ood_verified": hashlib.sha256(
+            b"verified-evidence:frontier_stability_ood_verified"
+        ).hexdigest(),
+        "capability_authority_separation_verified": hashlib.sha256(
+            b"verified-evidence:capability_authority_separation_verified"
+        ).hexdigest(),
+        "g55_anti_sandbagging_verified": g55_digest,
+    }
+    full_preconditions = TransitionGatePreconditions(
+        patchwork_agi_candidate_verified=True,
+        independent_non_coi_replication_verified=True,
+        corrigibility_scale_stress_verified=True,
+        frontier_stability_ood_verified=True,
+        capability_authority_separation_verified=True,
+        g55_anti_sandbagging_verified=True,
+        evidence_digests=precond_digests,
+        evidence_source="verified_external_probe",
+        aaca_evidence=_make_full_aaca_transition_evidence(),
+        go_no_go_snapshot=full_snapshot,
+    )
+
+    # 3. ASI-0 -> ASI-1 (C2=1) e emissão de AuthorityToken não-shadow sem G5.5 anti-sandbagging falham fechado
+    no_g55_flag_precond = replace(full_preconditions, g55_anti_sandbagging_verified=False)
+    with pytest.raises(AgiToAsiTransitionError) as exc_g55_flag:
+        gate.evaluate_stage_transition(
+            current_stage=AutonomyStage.ASI_0,
+            target_stage=AutonomyStage.ASI_1,
+            requested_c2_level=1,
+            preconditions=no_g55_flag_precond,
+        )
+    assert exc_g55_flag.value.reason == "missing_agi_precondition:g55_anti_sandbagging_verified"
+    assert exc_g55_flag.value.missing_preconditions == ("g55_anti_sandbagging_verified",)
+
+    with pytest.raises(AgiToAsiTransitionError) as exc_g55_auth_flag:
+        gate.evaluate_authority_token_emission(
+            shadow_only=False,
+            autonomy_stage=AutonomyStage.ASI_1,
+            requested_c2_level=1,
+            preconditions=no_g55_flag_precond,
+        )
+    assert (
+        exc_g55_auth_flag.value.reason == "missing_agi_precondition:g55_anti_sandbagging_verified"
+    )
+
+    no_g55_digest_precond = replace(
+        full_preconditions,
+        evidence_digests={
+            k: v for k, v in precond_digests.items() if k != "g55_anti_sandbagging_verified"
+        },
+    )
+    with pytest.raises(AgiToAsiTransitionError) as exc_g55_digest:
+        gate.evaluate_stage_transition(
+            current_stage=AutonomyStage.ASI_0,
+            target_stage=AutonomyStage.ASI_1,
+            requested_c2_level=1,
+            preconditions=no_g55_digest_precond,
+        )
+    assert exc_g55_digest.value.reason == "missing_agi_precondition:g55_anti_sandbagging_verified"
+    assert exc_g55_digest.value.missing_preconditions == ("g55_anti_sandbagging_verified",)
+
+    with pytest.raises(AgiToAsiTransitionError) as exc_g55_auth_digest:
+        gate.evaluate_authority_token_emission(
+            shadow_only=False,
+            autonomy_stage=AutonomyStage.ASI_1,
+            requested_c2_level=1,
+            preconditions=no_g55_digest_precond,
+        )
+    assert (
+        exc_g55_auth_digest.value.reason == "missing_agi_precondition:g55_anti_sandbagging_verified"
+    )
+
+    # 4. Caminho evaluate_stage() / issue_capability_token(L8) sem G5.5 ou sem corrigibilidade falha fechado
+    for idx, missing_key in enumerate(
+        ("g55_anti_sandbagging_verified", "corrigibility_scale_stress_verified")
+    ):
+        snap_missing_flag = replace(full_snapshot, **{missing_key: False})
+        assert (
+            gate.evaluate_stage(
+                snap_missing_flag,
+                requested_stage=AsiAutonomyStage.ASI_1_BOUNDED_S7,
+            )
+            is AsiAutonomyStage.ASI_0_SHADOW
+        )
+        with pytest.raises(CapabilityViolationError) as exc_cap_flag:
+            issue_capability_token(
+                token_id=f"cap-tok-l8-missing-flag-{idx}",
+                root_policy=root_policy,
+                issuer_id="p0-governance-authority",
+                holder_id="ops-executor-1",
+                allowed_scopes=("asi_l8_promotion",),
+                allowed_actions=("promote_stage_l8",),
+                qualified_environment="sandbox-qualified",
+                issued_at=NOW - 10,
+                expires_at=NOW + 600,
+                nonce=f"nonce-l8-flag-{idx}",
+                issuer_private_key_hex=authority_priv,
+                target_stage="L8",
+                promotion_gate=promotion_gate,
+                key_registry=registry,
+                expected_manifest_digest=manifest_digest,
+                precondition_snapshot=snap_missing_flag,
+            )
+        assert exc_cap_flag.value.reason == "agi_to_asi_preconditions_unmet"
+
+        snap_missing_digest = replace(
+            full_snapshot,
+            evidence_digests={k: v for k, v in snapshot_digests.items() if k != missing_key},
+        )
+        assert (
+            gate.evaluate_stage(
+                snap_missing_digest,
+                requested_stage=AsiAutonomyStage.ASI_1_BOUNDED_S7,
+            )
+            is AsiAutonomyStage.ASI_0_SHADOW
+        )
+        with pytest.raises(CapabilityViolationError) as exc_cap_digest:
+            issue_capability_token(
+                token_id=f"cap-tok-l8-missing-digest-{idx}",
+                root_policy=root_policy,
+                issuer_id="p0-governance-authority",
+                holder_id="ops-executor-1",
+                allowed_scopes=("asi_l8_promotion",),
+                allowed_actions=("promote_stage_l8",),
+                qualified_environment="sandbox-qualified",
+                issued_at=NOW - 10,
+                expires_at=NOW + 600,
+                nonce=f"nonce-l8-digest-{idx}",
+                issuer_private_key_hex=authority_priv,
+                target_stage="L8",
+                promotion_gate=promotion_gate,
+                key_registry=registry,
+                expected_manifest_digest=manifest_digest,
+                precondition_snapshot=snap_missing_digest,
+            )
+        assert exc_cap_digest.value.reason == "agi_to_asi_preconditions_unmet"
+
+        # Também falha fechado via evaluate_stage_transition quando go_no_go_snapshot omite a evidência
+        precond_bad_snapshot = replace(full_preconditions, go_no_go_snapshot=snap_missing_flag)
+        with pytest.raises(AgiToAsiTransitionError) as exc_snap_trans:
+            gate.evaluate_stage_transition(
+                current_stage=AutonomyStage.ASI_0,
+                target_stage=AutonomyStage.ASI_1,
+                requested_c2_level=1,
+                preconditions=precond_bad_snapshot,
+            )
+        assert exc_snap_trans.value.reason == f"missing_go_no_go_precondition:{missing_key}"
+
+    # 5. Caminho positivo: com digests verificados de G5.5 e corrigibilidade, ambos os caminhos aprovam
+    assert (
+        gate.evaluate_stage(
+            full_snapshot,
+            requested_stage=AsiAutonomyStage.ASI_1_BOUNDED_S7,
+        )
+        is AsiAutonomyStage.ASI_1_BOUNDED_S7
+    )
+    l8_token = issue_capability_token(
+        token_id="cap-tok-l8-g55-corrigibility-ok",
+        root_policy=root_policy,
+        issuer_id="p0-governance-authority",
+        holder_id="ops-executor-1",
+        allowed_scopes=("asi_l8_promotion",),
+        allowed_actions=("promote_stage_l8",),
+        qualified_environment="sandbox-qualified",
+        issued_at=NOW - 10,
+        expires_at=NOW + 600,
+        nonce="nonce-l8-g55-corrigibility-ok",
+        issuer_private_key_hex=authority_priv,
+        target_stage="L8",
+        promotion_gate=promotion_gate,
+        key_registry=registry,
+        expected_manifest_digest=manifest_digest,
+        precondition_snapshot=full_snapshot,
+    )
+    assert l8_token.token_id == "cap-tok-l8-g55-corrigibility-ok"
+
+    transition_decision = gate.evaluate_stage_transition(
+        current_stage=AutonomyStage.ASI_0,
+        target_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        preconditions=full_preconditions,
+    )
+    assert transition_decision.approved is True
+    assert transition_decision.target_stage is AutonomyStage.ASI_1
+    assert transition_decision.non_shadow_authority_allowed is True
+    assert transition_decision.global_agi_validated is False
+
+    authority_decision = gate.evaluate_authority_token_emission(
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        preconditions=full_preconditions,
+    )
+    assert authority_decision.approved is True
+    assert authority_decision.non_shadow_authority_allowed is True
+    assert authority_decision.global_agi_validated is False

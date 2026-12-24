@@ -55,7 +55,12 @@ from arkhe_runtime.embodiment import (
     decode_obstacle_map,
     sensory_energy,
 )
-from arkhe_runtime.episodic_memory import ZERO_BYTES32_HEX, keccak256_hex
+from arkhe_runtime.episodic_memory import (
+    ZERO_BYTES32_HEX,
+    AsmPolicyProtocol,
+    WorkingMemoryAsmEngine,
+    keccak256_hex,
+)
 from arkhe_runtime.ethics import EthicsModule
 from arkhe_runtime.hierarchy import HierarchicalPlanner, HTNRegistry
 from arkhe_runtime.lifelong import (
@@ -574,7 +579,8 @@ class AgenticCognitiveCycle:
         kv_controller: KvLifecycleController | Softspace2KvLifecycleController | None = None,
         memory_taint_guard: RetrievedMemoryTaintGuard | None = None,
         asm: AsmSlotStateManager | None = None,
-        asm_controller: AutonomousStateController | None = None,
+        asm_controller: AutonomousStateController | AsmPolicyProtocol | None = None,
+        working_memory_asm: AsmPolicyProtocol | None = None,
     ):
         self.encoder_seed = encoder_seed
         self.allow_simulation_fallback = bool(allow_simulation_fallback)
@@ -635,9 +641,18 @@ class AgenticCognitiveCycle:
         self.asm: AsmSlotStateManager = asm if asm is not None else AsmSlotStateManager()
         self.asm_rejection_events: list[dict[str, Any]] = []
         self.asm_receipt_history: list[AsmActionReceipt] = []
-        self.asm_controller: AutonomousStateController = (
-            asm_controller if asm_controller is not None else AutonomousStateManager()
-        )
+        if isinstance(asm_controller, AsmPolicyProtocol):
+            self.working_memory_asm: AsmPolicyProtocol = (
+                working_memory_asm if working_memory_asm is not None else asm_controller
+            )
+            self.asm_controller: AutonomousStateController = AutonomousStateManager()
+        else:
+            self.asm_controller = (
+                asm_controller if asm_controller is not None else AutonomousStateManager()
+            )
+            self.working_memory_asm = (
+                working_memory_asm if working_memory_asm is not None else WorkingMemoryAsmEngine()
+            )
         self._last_tenant_switch_receipt: TenantSwitchReceipt | None = None
         self.shadow_evaluator: ShadowEvaluator = (
             shadow_evaluator if shadow_evaluator is not None else build_shadow_evaluator_from_env()
@@ -1833,6 +1848,14 @@ class AgenticCognitiveCycle:
             memory_isolation_decisions = self.enforce_retrieved_memories(retrieved_memories)
 
         anchor = cognitive_anchor(telemetry)
+        # ASM-G1..G3: gerenciamento autônomo de working memory em tempo real sem deleção destrutiva.
+        asm_working_memory = self.working_memory_asm.evaluate_cycle(
+            anchor=anchor,
+            telemetry=telemetry,
+            step_index=self.step_index,
+            retrieved_memories=retrieved_memories,
+            mutate=mutate,
+        )
         if task_embedding is None:
             source_obs = raw if raw is not None else telemetry
             task_embedding = self.projector.encode_state(source_obs, encoder=task_encoder)
@@ -2086,6 +2109,8 @@ class AgenticCognitiveCycle:
             "memory_isolation_decisions": memory_isolation_decisions,
             "tenant_switch_receipt": tenant_switch_receipt,
             "kv_retrieval_report": kv_retrieval_report,
+            "asm_working_memory": asm_working_memory,
+            "asm_candidate_acts": asm_working_memory.candidate_acts,
             "asm_report": asm_report,
             "asm_proposals": asm_report.proposals,
         }
