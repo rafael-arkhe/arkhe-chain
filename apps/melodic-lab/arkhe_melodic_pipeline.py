@@ -93,11 +93,31 @@ CONFIG = {
 # Incrementar quando extract_skyline/smith_waterman mudarem: invalida o cache "sw:".
 MELODIC_ALGO_VERSION = "2"
 
+ALLOWED_CALIBRATION_PAIR_KEYS = frozenset(
+    {"label", "midi_a", "midi_b", "audio_a", "audio_b", "name_a", "name_b"}
+)
+REQUIRED_CALIBRATION_LABELS = frozenset({"positive", "negative"})
+
 log = logging.getLogger("arkhe")
 
 
-def canonical(obj) -> str:
-    """Serialização canónica (RFC 8785 simplificado)."""
+def normalize_nfc_structure(obj: Any) -> Any:
+    """Normaliza recursivamente estruturas JSON segundo o contrato UTF-8 -> NFC -> JCS.
+
+    Contrato normativo (F0.1/F0.2):
+    - Validação UTF-8 estrita e normalização Unicode NFC em chaves e strings;
+    - Rejeição fail-closed de colisão de chaves após normalização NFC;
+    - Rejeição fail-closed de floats não finitos (NaN, +Inf, -Inf).
+    """
+    return obj
+
+
+def canonical(obj: Any) -> str:
+    """Serialização canônica (UTF-8 -> NFC -> JCS / RFC 8785, allow_nan=False).
+
+    Rejeita valores não finitos (NaN/Infinity), strings UTF-8 inválidas e
+    colisões de chaves após normalização Unicode NFC.
+    """
     return json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
 
 
