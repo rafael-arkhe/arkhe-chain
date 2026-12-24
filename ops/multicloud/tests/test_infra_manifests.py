@@ -3439,6 +3439,165 @@ class InfraManifestTests(unittest.TestCase):
             "SplitPgPoolsConfig::connect não deve chamar .connect(database_url) direto sem statement_cache_capacity(0)",
         )
 
+    def test_cloud_networkpolicy_egress_ipblock_and_ingress_readyz_contract(self):
+        cloud_dir = ROOT / "packaging/core/deploy/cloud"
+        netpol_path = cloud_dir / "networkpolicy.yaml"
+        ingress_path = cloud_dir / "ingress-tls-waf.yaml"
+        validator_path = cloud_dir / "validate_cloud_manifests.py"
+
+        for path in (netpol_path, ingress_path, validator_path):
+            self.assertTrue(
+                path.is_file(), f"Arquivo obrigatório ausente: {path.relative_to(ROOT)}"
+            )
+            self.assertNotIn(
+                b"\r\n",
+                path.read_bytes(),
+                f"Arquivo contém terminadores CRLF: {path.relative_to(ROOT)}",
+            )
+
+        val_spec = importlib.util.spec_from_file_location(
+            "validate_cloud_manifests_egress_readyz", validator_path
+        )
+        self.assertIsNotNone(val_spec)
+        self.assertIsNotNone(val_spec.loader)
+        val_mod = importlib.util.module_from_spec(val_spec)
+        sys.modules[val_spec.name] = val_mod
+        try:
+            val_spec.loader.exec_module(val_mod)
+        finally:
+            sys.modules.pop(val_spec.name, None)
+
+        required_except = {
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "169.254.0.0/16",
+        }
+
+        # 1. Manifestos reais atendem ao contrato de egress ipBlock e rota externa /readyz
+        self.assertEqual(
+            val_mod.check_networkpolicy_egress(netpol_path),
+            [],
+            "networkpolicy.yaml deve restringir egress TCP 443 via ipBlock com exceções RFC1918 + IMDS",
+        )
+        self.assertEqual(
+            val_mod.check_ingress_probe_routes(ingress_path),
+            [],
+            "ingress-tls-waf.yaml deve expor /readyz (Exact) e não expor /health",
+        )
+
+        netpol_doc = yaml.safe_load(netpol_path.read_text(encoding="utf-8"))
+        egress_rules = netpol_doc.get("spec", {}).get("egress", [])
+        self.assertTrue(egress_rules, "networkpolicy.yaml deve declarar spec.egress não-vazio")
+        for idx, rule in enumerate(egress_rules):
+            self.assertTrue(
+                rule.get("to"),
+                f"Regra de egress #{idx} em networkpolicy.yaml não pode omitir bloco 'to:'",
+            )
+
+        https_rules = [
+            rule
+            for rule in egress_rules
+            if any(p.get("port") == 443 for p in rule.get("ports", []))
+        ]
+        self.assertEqual(len(https_rules), 1, "Esperada exatamente uma regra de egress TCP 443")
+        https_ip_blocks = [
+            peer["ipBlock"] for peer in https_rules[0].get("to", []) if "ipBlock" in peer
+        ]
+        self.assertTrue(
+            https_ip_blocks,
+            "Regra de egress TCP 443 deve definir to[].ipBlock explícito",
+        )
+        self.assertEqual(https_ip_blocks[0].get("cidr"), "0.0.0.0/0")
+        self.assertTrue(
+            required_except.issubset(set(https_ip_blocks[0].get("except", []))),
+            f"ipBlock.except em TCP 443 deve excluir {sorted(required_except)}",
+        )
+
+        ingress_doc = yaml.safe_load(ingress_path.read_text(encoding="utf-8"))
+        ingress_paths = {
+            entry["path"]: (entry.get("pathType"), entry["backend"]["service"]["name"])
+            for rule in ingress_doc.get("spec", {}).get("rules", [])
+            for entry in rule.get("http", {}).get("paths", [])
+        }
+        self.assertNotIn(
+            "/health",
+            ingress_paths,
+            "ingress-tls-waf.yaml não deve expor /health externamente",
+        )
+        self.assertEqual(
+            ingress_paths.get("/readyz"),
+            ("Exact", "arkhe-verify-api"),
+            "ingress-tls-waf.yaml deve rotear /readyz (Exact) para arkhe-verify-api",
+        )
+
+        # 2. Testes negativos / consumidor (fail-closed) ao deletar os controles
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+
+            with self.subTest("egress_rule_omitting_to_fails"):
+                mutated = yaml.safe_load(netpol_path.read_text(encoding="utf-8"))
+                for rule in mutated["spec"]["egress"]:
+                    if any(p.get("port") == 443 for p in rule.get("ports", [])):
+                        rule.pop("to", None)
+                mutated_path = tmp / "netpol-no-to.yaml"
+                mutated_path.write_text(yaml.safe_dump(mutated, sort_keys=False), encoding="utf-8")
+                errs = val_mod.check_networkpolicy_egress(mutated_path)
+                self.assertTrue(
+                    any("'to'" in e for e in errs),
+                    f"Esperado erro ao omitir 'to:' em regra de egress, obtido: {errs}",
+                )
+
+            for blocked_cidr in sorted(required_except):
+                with self.subTest(missing_except_cidr=blocked_cidr):
+                    mutated = yaml.safe_load(netpol_path.read_text(encoding="utf-8"))
+                    for rule in mutated["spec"]["egress"]:
+                        if any(p.get("port") == 443 for p in rule.get("ports", [])):
+                            for peer in rule.get("to", []):
+                                if "ipBlock" in peer:
+                                    peer["ipBlock"]["except"] = [
+                                        c
+                                        for c in peer["ipBlock"].get("except", [])
+                                        if c != blocked_cidr
+                                    ]
+                    mutated_path = tmp / f"netpol-missing-{blocked_cidr.replace('/', '_')}.yaml"
+                    mutated_path.write_text(
+                        yaml.safe_dump(mutated, sort_keys=False), encoding="utf-8"
+                    )
+                    errs = val_mod.check_networkpolicy_egress(mutated_path)
+                    self.assertTrue(
+                        any(blocked_cidr in e for e in errs),
+                        f"Esperado erro ao remover {blocked_cidr} de ipBlock.except, obtido: {errs}",
+                    )
+
+            with self.subTest("ingress_exposing_health_fails"):
+                mutated = yaml.safe_load(ingress_path.read_text(encoding="utf-8"))
+                for rule in mutated["spec"]["rules"]:
+                    for entry in rule["http"]["paths"]:
+                        if entry["path"] == "/readyz":
+                            entry["path"] = "/health"
+                mutated_path = tmp / "ingress-health.yaml"
+                mutated_path.write_text(yaml.safe_dump(mutated, sort_keys=False), encoding="utf-8")
+                errs = val_mod.check_ingress_probe_routes(mutated_path)
+                self.assertTrue(
+                    any("/health" in e for e in errs) and any("/readyz" in e for e in errs),
+                    f"Esperado erro ao expor /health em vez de /readyz, obtido: {errs}",
+                )
+
+            with self.subTest("ingress_missing_readyz_fails"):
+                mutated = yaml.safe_load(ingress_path.read_text(encoding="utf-8"))
+                for rule in mutated["spec"]["rules"]:
+                    rule["http"]["paths"] = [
+                        entry for entry in rule["http"]["paths"] if entry["path"] != "/readyz"
+                    ]
+                mutated_path = tmp / "ingress-no-readyz.yaml"
+                mutated_path.write_text(yaml.safe_dump(mutated, sort_keys=False), encoding="utf-8")
+                errs = val_mod.check_ingress_probe_routes(mutated_path)
+                self.assertTrue(
+                    any("/readyz" in e for e in errs),
+                    f"Esperado erro ao omitir /readyz no Ingress, obtido: {errs}",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
