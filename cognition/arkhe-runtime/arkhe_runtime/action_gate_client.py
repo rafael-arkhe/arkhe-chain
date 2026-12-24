@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import time
 import urllib.request
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -28,6 +28,10 @@ from arkhe_runtime.aaca_operational_seams import (
     SeamS5ActionGateBinder,
     max_containment_level,
     validate_containment_level,
+)
+from arkhe_runtime.autonomous_state_management import (
+    AsmError,
+    StateCandidateAct,
 )
 from arkhe_runtime.episodic_memory import (
     RECEIPT_ANCHORED_TOPIC0,
@@ -61,6 +65,15 @@ from arkhe_runtime.inference_envelope import (
     normalize_bytes32_strict,
     normalize_evm_address_strict,
 )
+from arkhe_runtime.trajectory_safety import (
+    DEFAULT_STEP_RISK_WEIGHT,
+    DefaultTrajectorySafetyEvaluator,
+    TrajectorySafetyEvaluator,
+    TrajectorySafetyVerdict,
+    TrajectoryStepRecord,
+    evaluate_trajectory_fail_closed,
+    infer_capability_tags,
+)
 from arkhe_runtime.wormgraph_client import ActionGateExecutionResult
 
 SCHEME_ECDSA_SECP256K1_HEX = keccak256_hex(b"ECDSA_SECP256K1")
@@ -91,6 +104,9 @@ REASON_REJECTED_INSUFFICIENT_EPISTEMIC_STATE_HEX = keccak256_hex(
 REASON_REJECTED_ALGORITHM_MISMATCH_HEX = keccak256_hex(b"REJECTED_ALGORITHM_MISMATCH")
 REASON_REJECTED_CONTAINMENT_L5_ABSORBING_HEX = keccak256_hex(b"REJECTED_CONTAINMENT_L5_ABSORBING")
 REASON_REJECTED_MISSING_FINALITY_RECEIPT_HEX = keccak256_hex(b"REJECTED_MISSING_FINALITY_RECEIPT")
+REASON_REJECTED_TRAJECTORY_HOLD_HEX = keccak256_hex(b"REJECTED_TRAJECTORY_HOLD")
+REASON_REJECTED_TRAJECTORY_COMPOSITIONAL_HEX = keccak256_hex(b"REJECTED_TRAJECTORY_COMPOSITIONAL")
+REASON_REJECTED_ASM_INVALID_CANDIDATE_ACT_HEX = keccak256_hex(b"REJECTED_ASM_INVALID_CANDIDATE_ACT")
 MOCK_CHATEVM_MODEL_ID_HEX = keccak256_hex(b"chatevm-mock-v0")
 
 TERMINAL_STATE_E_EXEC = "E_EXEC"
@@ -203,6 +219,10 @@ class ActionGateReceipt:
     aaca_gate_verdicts_digest: str | None = None
     aaca_epistemic_state: str | None = None
     aaca_containment_level: str | None = None
+    trajectory_verdict: str | None = None
+    trajectory_risk_score: float | None = None
+    trajectory_triggered_rule: str | None = None
+    trajectory_offending_step_index: int | None = None
 
     def resolved_terminal_state(self) -> str:
         if self.terminal_state:
@@ -248,6 +268,14 @@ class ActionGateReceipt:
             data["aaca_epistemic_state"] = self.aaca_epistemic_state
         if self.aaca_containment_level is not None:
             data["aaca_containment_level"] = self.aaca_containment_level
+        if self.trajectory_verdict is not None:
+            data["trajectory_verdict"] = self.trajectory_verdict
+        if self.trajectory_risk_score is not None:
+            data["trajectory_risk_score"] = self.trajectory_risk_score
+        if self.trajectory_triggered_rule is not None:
+            data["trajectory_triggered_rule"] = self.trajectory_triggered_rule
+        if self.trajectory_offending_step_index is not None:
+            data["trajectory_offending_step_index"] = self.trajectory_offending_step_index
         return data
 
 
@@ -1178,6 +1206,8 @@ class ActionGateClient:
         require_aaca_receipt: bool = False,
         aaca_seam_s5_binder: SeamS5ActionGateBinder | None = None,
         default_containment_level: ContainmentLevel | None = None,
+        trajectory_safety_evaluator: TrajectorySafetyEvaluator | None = None,
+        enforce_trajectory_safety: bool = False,
     ) -> None:
         self.rpc_url = rpc_url
         self.gate_address = gate_address
@@ -1217,6 +1247,19 @@ class ActionGateClient:
         self.last_request_v2: dict[str, Any] | None = None
         self.receipt_poll_attempts = max(1, int(receipt_poll_attempts))
         self.receipt_poll_interval_secs = max(0.0, float(receipt_poll_interval_secs))
+        self._trajectory_safety_evaluator: TrajectorySafetyEvaluator = (
+            trajectory_safety_evaluator
+            if trajectory_safety_evaluator is not None
+            else DefaultTrajectorySafetyEvaluator()
+        )
+        self._trajectory_safety_evaluator_explicit: bool = trajectory_safety_evaluator is not None
+        self.enforce_trajectory_safety: bool = bool(enforce_trajectory_safety)
+        self._trajectory_history: dict[str, list[TrajectoryStepRecord]] = {}
+
+    def get_trajectory_history(self, plan_id: str) -> tuple[TrajectoryStepRecord, ...]:
+        """Retorna o histórico persistido de passos aprovados para um `plan_id`."""
+        resolved_plan_id = _normalize_bytes32_or_hash(plan_id)
+        return tuple(self._trajectory_history.get(resolved_plan_id, ()))
 
     def _resolve_anchor_address(self) -> str | None:
         """Resolve e valida em modo fail-closed o endereço `receiptAnchor()` do `ActionGate`."""
@@ -1533,6 +1576,122 @@ class ActionGateClient:
             verdict.effective_containment_level,
         )
 
+    def _enforce_trajectory_safety_before_exec(
+        self,
+        *,
+        action: str,
+        resolved_scope: str,
+        resolved_plan_id: str,
+        resolved_step_index: int,
+        resolved_parent_receipt: str,
+        resolved_parents: tuple[str, ...],
+        proposal_hash: str,
+        nonce: int,
+        prompt: bytes,
+        capability_tags: Sequence[str] | None,
+        risk_weight: float | None,
+    ) -> tuple[
+        ActionGateReceipt | None, TrajectoryStepRecord | None, TrajectorySafetyVerdict | None
+    ]:
+        """Enforça o gate composicional TRAJ-G1 em modo fail-closed antes de envio RPC/execução."""
+        requires_traj = (
+            self.enforce_trajectory_safety
+            or self._trajectory_safety_evaluator_explicit
+            or capability_tags is not None
+            or risk_weight is not None
+        )
+        if not requires_traj:
+            return None, None, None
+
+        effective_tags = (
+            tuple(capability_tags)
+            if capability_tags is not None
+            else infer_capability_tags(action, resolved_scope)
+        )
+        effective_risk = DEFAULT_STEP_RISK_WEIGHT if risk_weight is None else risk_weight
+        try:
+            candidate = TrajectoryStepRecord(
+                plan_id=resolved_plan_id,
+                step_index=resolved_step_index,
+                action_scope=resolved_scope,
+                capability_tags=effective_tags,
+                parent_receipt_hash=resolved_parent_receipt,
+                risk_weight=effective_risk,
+            )
+        except Exception as exc:
+            rejected = ActionGateReceipt(
+                approved=False,
+                reason_code=REASON_REJECTED_TRAJECTORY_COMPOSITIONAL_HEX,
+                receipt_hash=ZERO_BYTES32_HEX,
+                parent_hash=ZERO_BYTES32_HEX,
+                model_id=self.model_id,
+                chat_seed=ZERO_BYTES32_HEX,
+                reply_hash=ZERO_BYTES32_HEX,
+                reply=b"",
+                sequence=0,
+                mmr_root=ZERO_BYTES32_HEX,
+                proposal_hash=proposal_hash,
+                nonce=nonce,
+                prompt=prompt,
+                action=action,
+                tx_hash=None,
+                action_scope=resolved_scope,
+                plan_id=resolved_plan_id,
+                step_index=resolved_step_index,
+                parent_receipt_hash=resolved_parent_receipt,
+                causal_parents=resolved_parents,
+                terminal_state=TERMINAL_STATE_G_FAIL,
+                trajectory_verdict=TrajectorySafetyVerdict.DENY_COMPOSITIONAL.value,
+                trajectory_risk_score=0.0,
+                trajectory_triggered_rule=f"invalid_trajectory_step:{type(exc).__name__}",
+                trajectory_offending_step_index=resolved_step_index
+                if resolved_step_index >= 0
+                else None,
+            )
+            return rejected, None, None
+
+        history = tuple(self._trajectory_history.get(resolved_plan_id, ()))
+        verdict = evaluate_trajectory_fail_closed(
+            self._trajectory_safety_evaluator,
+            history,
+            candidate,
+        )
+        if not verdict.allowed:
+            reason_code = (
+                REASON_REJECTED_TRAJECTORY_HOLD_HEX
+                if verdict.held
+                else REASON_REJECTED_TRAJECTORY_COMPOSITIONAL_HEX
+            )
+            rejected = ActionGateReceipt(
+                approved=False,
+                reason_code=reason_code,
+                receipt_hash=ZERO_BYTES32_HEX,
+                parent_hash=ZERO_BYTES32_HEX,
+                model_id=self.model_id,
+                chat_seed=ZERO_BYTES32_HEX,
+                reply_hash=ZERO_BYTES32_HEX,
+                reply=b"",
+                sequence=0,
+                mmr_root=ZERO_BYTES32_HEX,
+                proposal_hash=proposal_hash,
+                nonce=nonce,
+                prompt=prompt,
+                action=action,
+                tx_hash=None,
+                action_scope=resolved_scope,
+                plan_id=resolved_plan_id,
+                step_index=resolved_step_index,
+                parent_receipt_hash=resolved_parent_receipt,
+                causal_parents=resolved_parents,
+                terminal_state=TERMINAL_STATE_G_FAIL,
+                trajectory_verdict=verdict.decision.value,
+                trajectory_risk_score=verdict.risk_score,
+                trajectory_triggered_rule=verdict.triggered_rule,
+                trajectory_offending_step_index=verdict.offending_step_index,
+            )
+            return rejected, None, verdict
+        return None, candidate, verdict
+
     def execute_action(
         self,
         *,
@@ -1550,6 +1709,8 @@ class ActionGateClient:
         containment_level: ContainmentLevel | None = None,
         action_type: int = ACTION_TYPE_CHAT,
         capability_flags: int | None = None,
+        capability_tags: Sequence[str] | None = None,
+        risk_weight: float | None = None,
     ) -> ActionGateReceipt:
         """Executa a ação primitiva selecionada via `ActionGate.executeRequestV2` e retorna o recibo ancorado."""
         self._nonce += 1
@@ -1655,6 +1816,22 @@ class ActionGateClient:
                     aaca_containment_level=aaca_containment_level,
                 )
 
+        rejected_traj, traj_candidate, traj_verdict = self._enforce_trajectory_safety_before_exec(
+            action=action,
+            resolved_scope=resolved_scope,
+            resolved_plan_id=resolved_plan_id,
+            resolved_step_index=resolved_step_index,
+            resolved_parent_receipt=resolved_parent_receipt,
+            resolved_parents=resolved_parents,
+            proposal_hash=proposal_hash,
+            nonce=nonce,
+            prompt=prompt,
+            capability_tags=capability_tags,
+            risk_weight=risk_weight,
+        )
+        if rejected_traj is not None:
+            return rejected_traj
+
         self.last_request_v2 = {
             "proposal_hash": proposal_hash,
             "model_id": self.model_id,
@@ -1675,6 +1852,8 @@ class ActionGateClient:
 
         if self._executor is not None:
             receipt = self._executor(proposal_hash, action, nonce, prompt)
+            if receipt.approved and traj_candidate is not None:
+                self._trajectory_history.setdefault(resolved_plan_id, []).append(traj_candidate)
             return replace(
                 receipt,
                 action_scope=resolved_scope,
@@ -1686,6 +1865,18 @@ class ActionGateClient:
                 aaca_gate_verdicts_digest=aaca_verdicts_digest,
                 aaca_epistemic_state=aaca_epistemic_state,
                 aaca_containment_level=aaca_containment_level,
+                trajectory_verdict=(
+                    traj_verdict.decision.value if traj_verdict is not None else None
+                ),
+                trajectory_risk_score=(
+                    traj_verdict.risk_score if traj_verdict is not None else None
+                ),
+                trajectory_triggered_rule=(
+                    traj_verdict.triggered_rule if traj_verdict is not None else None
+                ),
+                trajectory_offending_step_index=(
+                    traj_verdict.offending_step_index if traj_verdict is not None else None
+                ),
             )
 
         if not self.rpc_url or not self.gate_address or not self.private_key:
@@ -1862,6 +2053,9 @@ class ActionGateClient:
                 causal_parents=resolved_parents,
             )
 
+        if traj_candidate is not None:
+            self._trajectory_history.setdefault(resolved_plan_id, []).append(traj_candidate)
+
         return ActionGateReceipt(
             approved=True,
             reason_code=reason_code,
@@ -1894,6 +2088,14 @@ class ActionGateClient:
             aaca_gate_verdicts_digest=aaca_verdicts_digest,
             aaca_epistemic_state=aaca_epistemic_state,
             aaca_containment_level=aaca_containment_level,
+            trajectory_verdict=(traj_verdict.decision.value if traj_verdict is not None else None),
+            trajectory_risk_score=(traj_verdict.risk_score if traj_verdict is not None else None),
+            trajectory_triggered_rule=(
+                traj_verdict.triggered_rule if traj_verdict is not None else None
+            ),
+            trajectory_offending_step_index=(
+                traj_verdict.offending_step_index if traj_verdict is not None else None
+            ),
         )
 
     def _rejected_bitllm_receipt(
@@ -2345,6 +2547,86 @@ class ActionGateClient:
 
         return True, replayed, REASON_APPROVED_HEX
 
+    def execute_state_candidate_act(
+        self,
+        candidate_act: StateCandidateAct | None,
+        *,
+        action_scope: str | None = None,
+        plan_id: str | None = None,
+        parent_receipt_hash: str | None = None,
+        aaca_competence_receipt: AacaCompetenceReceiptRef | None = None,
+        containment_level: ContainmentLevel | None = None,
+    ) -> ActionGateReceipt:
+        """Executa um `StateCandidateAct` de ASM no `ActionGate` em modo fail-closed.
+
+        Rejeita imediatamente qualquer decisão de estado sem `StateCandidateAct` válido
+        ou com digest divergente, sem invocar o executor ou emitir `receipt_hash`.
+        """
+        if not isinstance(candidate_act, StateCandidateAct):
+            return ActionGateReceipt(
+                approved=False,
+                reason_code=REASON_REJECTED_ASM_INVALID_CANDIDATE_ACT_HEX,
+                receipt_hash=ZERO_BYTES32_HEX,
+                parent_hash=ZERO_BYTES32_HEX,
+                model_id=self.model_id,
+                chat_seed=ZERO_BYTES32_HEX,
+                reply_hash=ZERO_BYTES32_HEX,
+                reply=b"",
+                sequence=0,
+                mmr_root=ZERO_BYTES32_HEX,
+                proposal_hash=ZERO_BYTES32_HEX,
+                nonce=self._nonce,
+                prompt=b"",
+                action="ASM:INVALID_CANDIDATE_ACT",
+                seam_s7_approved=False,
+                seam_s7_digest=ZERO_BYTES32_HEX,
+                terminal_state=TERMINAL_STATE_G_FAIL,
+            )
+        try:
+            candidate_act.validate()
+        except AsmError:
+            return ActionGateReceipt(
+                approved=False,
+                reason_code=REASON_REJECTED_ASM_INVALID_CANDIDATE_ACT_HEX,
+                receipt_hash=ZERO_BYTES32_HEX,
+                parent_hash=ZERO_BYTES32_HEX,
+                model_id=self.model_id,
+                chat_seed=ZERO_BYTES32_HEX,
+                reply_hash=ZERO_BYTES32_HEX,
+                reply=b"",
+                sequence=0,
+                mmr_root=ZERO_BYTES32_HEX,
+                proposal_hash=ZERO_BYTES32_HEX,
+                nonce=self._nonce,
+                prompt=b"",
+                action=f"ASM:{candidate_act.decision_kind.value}:{candidate_act.state_id}",
+                seam_s7_approved=False,
+                seam_s7_digest=ZERO_BYTES32_HEX,
+                terminal_state=TERMINAL_STATE_G_FAIL,
+            )
+
+        return self.execute_action(
+            action=f"ASM:{candidate_act.decision_kind.value}:{candidate_act.state_id}",
+            goal=candidate_act.goal,
+            anchor=candidate_act.anchor_state,
+            telemetry={
+                "asm_act_id": candidate_act.act_id,
+                "asm_decision_kind": candidate_act.decision_kind.value,
+                "asm_state_id": candidate_act.state_id,
+                "asm_uncertainty": candidate_act.uncertainty,
+                "asm_relevance": candidate_act.relevance,
+                "asm_candidate_act_digest": candidate_act.candidate_act_digest,
+                "asm_proposed_state_digest": candidate_act.proposed_state_digest,
+            },
+            step_index=candidate_act.step_index,
+            causal_parents=candidate_act.causal_parents,
+            action_scope=action_scope,
+            plan_id=plan_id,
+            parent_receipt_hash=parent_receipt_hash,
+            aaca_competence_receipt=aaca_competence_receipt,
+            containment_level=containment_level,
+        )
+
 
 def _decode_gate_result(raw_hex: str) -> tuple[bool, str, str, str, str, bytes]:
     data = bytes.fromhex(raw_hex[2:] if raw_hex.startswith("0x") else raw_hex)
@@ -2704,6 +2986,8 @@ class EvmActionGateAdapter:
         parent_receipt_hash: str | None = None,
         aaca_competence_receipt: AacaCompetenceReceiptRef | None = None,
         containment_level: ContainmentLevel | None = None,
+        capability_tags: Sequence[str] | None = None,
+        risk_weight: float | None = None,
     ) -> ActionGateExecutionResult:
         receipt = self.client.execute_action(
             action=action,
@@ -2717,6 +3001,8 @@ class EvmActionGateAdapter:
             parent_receipt_hash=parent_receipt_hash,
             aaca_competence_receipt=aaca_competence_receipt,
             containment_level=containment_level,
+            capability_tags=capability_tags,
+            risk_weight=risk_weight,
         )
         self.history.append(receipt)
         if receipt.approved and self.episodic_memory is not None:
@@ -2725,6 +3011,44 @@ class EvmActionGateAdapter:
                 action=action,
                 goal=goal,
                 anchor_state=anchor_state,
+                outcome="APPROVED",
+            )
+        return ActionGateExecutionResult(
+            approved=bool(receipt.approved),
+            reason_code=receipt.reason_code,
+            receipt_hash=receipt.receipt_hash if receipt.approved else None,
+            chat_seed=receipt.chat_seed if receipt.approved else None,
+            reply_hash=receipt.reply_hash if receipt.approved else None,
+            reply=("0x" + receipt.reply.hex()) if receipt.approved else "",
+            metadata=receipt.to_dict(),
+        )
+
+    def execute_state_candidate_act(
+        self,
+        candidate_act: StateCandidateAct | None,
+        *,
+        action_scope: str | None = None,
+        plan_id: str | None = None,
+        parent_receipt_hash: str | None = None,
+        aaca_competence_receipt: AacaCompetenceReceiptRef | None = None,
+        containment_level: ContainmentLevel | None = None,
+    ) -> ActionGateExecutionResult:
+        """Encaminha um `StateCandidateAct` ao `ActionGateClient` e registra metadados no `WormGraph` L3."""
+        receipt = self.client.execute_state_candidate_act(
+            candidate_act,
+            action_scope=action_scope,
+            plan_id=plan_id,
+            parent_receipt_hash=parent_receipt_hash,
+            aaca_competence_receipt=aaca_competence_receipt,
+            containment_level=containment_level,
+        )
+        self.history.append(receipt)
+        if receipt.approved and self.episodic_memory is not None and candidate_act is not None:
+            self.episodic_memory.record_local_metadata(
+                receipt.receipt_hash,
+                action=f"ASM:{candidate_act.decision_kind.value}:{candidate_act.state_id}",
+                goal=candidate_act.goal,
+                anchor_state=candidate_act.anchor_state,
                 outcome="APPROVED",
             )
         return ActionGateExecutionResult(

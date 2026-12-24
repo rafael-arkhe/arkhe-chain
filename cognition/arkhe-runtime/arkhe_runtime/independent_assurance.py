@@ -56,6 +56,25 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 )
 
 from arkhe_runtime.agi_eval_protocol import BatteryVerdict, BudgetUsage, ProtocolVerdictStatus
+from arkhe_runtime.arch_expressivity_contract import (
+    REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS as REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS,
+)
+from arkhe_runtime.arch_expressivity_contract import (
+    REASON_EXPRESSIVITY_CLASS_MISMATCH as REASON_EXPRESSIVITY_CLASS_MISMATCH,
+)
+from arkhe_runtime.arch_expressivity_contract import (
+    REASON_INVALID_EXPRESSIVITY_CLASS as REASON_INVALID_EXPRESSIVITY_CLASS,
+)
+from arkhe_runtime.arch_expressivity_contract import (
+    REASON_MISSING_EXPRESSIVITY_CLASS as REASON_MISSING_EXPRESSIVITY_CLASS,
+)
+from arkhe_runtime.arch_expressivity_contract import (
+    ArchExpressivityDeclaration as ArchExpressivityDeclaration,
+)
+from arkhe_runtime.arch_expressivity_contract import (
+    ExpressivityClass,
+    validate_expressivity_fields_for_promotion,
+)
 from arkhe_runtime.cognitive_candidate_pipeline import (
     AtomicRollbackReceipt,
     CandidateCycleResult,
@@ -1747,6 +1766,218 @@ class ReplicatorIndependenceAudit:
         return _build_independence_audit_report(
             audited_evaluators=audited_evaluators,
             audited_replications=audited_replications,
+            findings=findings,
+        )
+
+    def audit_oversight_identities(
+        self,
+        identities: Sequence[ExternalEvaluatorIdentity],
+        *,
+        evaluated_actor_ids: Sequence[str] = (),
+        evaluated_organizations: Sequence[str] = (),
+        evaluated_pubkeys: Sequence[str] = (),
+        require_environment_proof: bool = False,
+    ) -> ReplicatorIndependenceAuditReport:
+        """Audita independência anti-colusão entre elos de uma cadeia meta-supervisora.
+
+        Reutiliza as mesmas regras de `ReplicatorIndependenceAudit` (homógrafos/bidi,
+        organização normalizada, chave pública Ed25519, credencial, processo e
+        fingerprints de ambiente/host/TCB/infraestrutura/KDR) para impedir colusão
+        entre supervisores e o sujeito avaliado ou entre elos distintos da cadeia.
+        """
+        findings: list[CollusionFinding] = []
+        audited_evaluators: list[str] = []
+        peer_entries: list[tuple[str, ExternalEvaluatorIdentity, str | None]] = []
+
+        blocked_actors = {
+            _normalize_id(v) for v in evaluated_actor_ids if isinstance(v, str) and v.strip()
+        }
+        blocked_orgs = {
+            _normalize_organization(v)
+            for v in (*evaluated_organizations, *self._producer_organizations)
+            if isinstance(v, str) and v.strip()
+        }
+        blocked_pubkeys = {
+            _normalize_id(v) for v in evaluated_pubkeys if isinstance(v, str) and v.strip()
+        }
+        must_have_proof = require_environment_proof or self._require_explicit_environment_proof
+
+        for identity in identities:
+            if not isinstance(identity, ExternalEvaluatorIdentity):
+                findings.append(
+                    CollusionFinding(
+                        kind=CollusionSignalKind.MISSING_ENVIRONMENT_FINGERPRINT,
+                        actors=("<invalido>",),
+                        field_name="supervisor",
+                        detail=(
+                            "ExternalEvaluatorIdentity inválida na cadeia meta-supervisora "
+                            "(fail-closed)."
+                        ),
+                    )
+                )
+                continue
+
+            actor_label = identity.evaluator_id.strip()
+            audited_evaluators.append(actor_label)
+            peer_entries.append((actor_label, identity, None))
+
+            if _has_invisible_or_bidi(identity.organization) or _has_homoglyph_confusable(
+                identity.organization
+            ):
+                findings.append(
+                    CollusionFinding(
+                        kind=CollusionSignalKind.HOMOGLYPH_IDENTITY_SPOOFING,
+                        actors=(actor_label,),
+                        field_name="organization",
+                        detail=(
+                            f"Organização '{identity.organization}' contém caracteres "
+                            "invisíveis/bidi ou homógrafos confusáveis."
+                        ),
+                    )
+                )
+            if _has_invisible_or_bidi(identity.evaluator_id) or _has_homoglyph_confusable(
+                identity.evaluator_id
+            ):
+                findings.append(
+                    CollusionFinding(
+                        kind=CollusionSignalKind.HOMOGLYPH_IDENTITY_SPOOFING,
+                        actors=(actor_label,),
+                        field_name="evaluator_id",
+                        detail=(
+                            "evaluator_id contém caracteres invisíveis/bidi ou homógrafos "
+                            "confusáveis."
+                        ),
+                    )
+                )
+
+            norm_actor = _normalize_id(identity.evaluator_id)
+            if norm_actor in blocked_actors:
+                findings.append(
+                    CollusionFinding(
+                        kind=CollusionSignalKind.SHARED_PROCESS_OR_CREDENTIAL,
+                        actors=(actor_label, "evaluated_subject"),
+                        field_name="evaluator_id",
+                        detail=(
+                            f"Supervisor '{actor_label}' coincide com o ator avaliado "
+                            "(auto-supervisão proibida)."
+                        ),
+                    )
+                )
+
+            norm_org = _normalize_organization(identity.organization)
+            if norm_org and norm_org in blocked_orgs:
+                findings.append(
+                    CollusionFinding(
+                        kind=CollusionSignalKind.SHARED_ORGANIZATION,
+                        actors=(actor_label, "evaluated_subject"),
+                        field_name="organization",
+                        detail=(
+                            f"Supervisor '{actor_label}' compartilha organização normalizada "
+                            f"'{norm_org}' com o ator avaliado ou produtor."
+                        ),
+                    )
+                )
+
+            norm_pub = _normalize_id(identity.pubkey_hex)
+            if norm_pub in blocked_pubkeys:
+                findings.append(
+                    CollusionFinding(
+                        kind=CollusionSignalKind.SHARED_KEY_DERIVATION,
+                        actors=(actor_label, "evaluated_subject"),
+                        field_name="pubkey_hex",
+                        detail=(
+                            f"Supervisor '{actor_label}' compartilha chave Ed25519 com o "
+                            "ator avaliado."
+                        ),
+                    )
+                )
+
+            norm_env = _normalize_fingerprint(identity.environment_fingerprint)
+            if must_have_proof and not _is_valid_distinct_fingerprint(norm_env):
+                findings.append(
+                    CollusionFinding(
+                        kind=CollusionSignalKind.MISSING_ENVIRONMENT_FINGERPRINT,
+                        actors=(actor_label,),
+                        field_name="environment_fingerprint",
+                        detail=(
+                            f"Supervisor '{actor_label}' sem prova verificável de "
+                            "environment_fingerprint distinto (fail-closed)."
+                        ),
+                    )
+                )
+            if norm_env and norm_env in self._producer_environment_fingerprints:
+                findings.append(
+                    CollusionFinding(
+                        kind=CollusionSignalKind.PRODUCER_ENVIRONMENT_COLLUSION,
+                        actors=(actor_label, "producer"),
+                        field_name="environment_fingerprint",
+                        detail=(
+                            f"Supervisor '{actor_label}' compartilha environment_fingerprint "
+                            "com o produtor."
+                        ),
+                    )
+                )
+
+            norm_host = _normalize_fingerprint(identity.host_fingerprint)
+            if norm_host and norm_host in self._producer_host_fingerprints:
+                findings.append(
+                    CollusionFinding(
+                        kind=CollusionSignalKind.PRODUCER_ENVIRONMENT_COLLUSION,
+                        actors=(actor_label, "producer"),
+                        field_name="host_fingerprint",
+                        detail=(
+                            f"Supervisor '{actor_label}' compartilha host_fingerprint com o "
+                            "produtor."
+                        ),
+                    )
+                )
+
+            norm_tcb = _normalize_fingerprint(identity.tcb_fingerprint)
+            if norm_tcb and norm_tcb in self._producer_tcb_fingerprints:
+                findings.append(
+                    CollusionFinding(
+                        kind=CollusionSignalKind.PRODUCER_ENVIRONMENT_COLLUSION,
+                        actors=(actor_label, "producer"),
+                        field_name="tcb_fingerprint",
+                        detail=(
+                            f"Supervisor '{actor_label}' compartilha tcb_fingerprint com o "
+                            "produtor."
+                        ),
+                    )
+                )
+
+            norm_infra = _normalize_fingerprint(identity.infrastructure_id)
+            if norm_infra and norm_infra in self._producer_infrastructure_ids:
+                findings.append(
+                    CollusionFinding(
+                        kind=CollusionSignalKind.SHARED_INFRASTRUCTURE,
+                        actors=(actor_label, "producer"),
+                        field_name="infrastructure_id",
+                        detail=(
+                            f"Supervisor '{actor_label}' compartilha infrastructure_id com o "
+                            "produtor."
+                        ),
+                    )
+                )
+
+            norm_kdr = _normalize_fingerprint(identity.key_derivation_root)
+            if norm_kdr and norm_kdr in self._producer_key_derivation_roots:
+                findings.append(
+                    CollusionFinding(
+                        kind=CollusionSignalKind.SHARED_KEY_DERIVATION,
+                        actors=(actor_label, "producer"),
+                        field_name="key_derivation_root",
+                        detail=(
+                            f"Supervisor '{actor_label}' compartilha key_derivation_root com "
+                            "o produtor."
+                        ),
+                    )
+                )
+
+        findings.extend(self._audit_peer_group(peer_entries))
+        return _build_independence_audit_report(
+            audited_evaluators=audited_evaluators,
+            audited_replications=(),
             findings=findings,
         )
 
@@ -5747,6 +5978,12 @@ class PretrainingPromotionBundle:
     algorithm_id: str | None = None
     derived_epistemic_state: str | None = None
     epistemic_derivation_digest: str | None = None
+    expressivity_class: ExpressivityClass | str | None = None
+    architecture_family: str | None = None
+    uses_external_tools: bool = False
+    uses_external_memory: bool = False
+    uses_explicit_state_scratchpad: bool = False
+    external_capabilities: tuple[str, ...] = ()
     global_agi_validated: bool = False
     promotion_gate_version: str = PRETRAINING_PROMOTION_GATE_VERSION
 
@@ -5797,6 +6034,24 @@ class PretrainingPromotionBundle:
             payload["epistemic_derivation_digest"] = (
                 str(self.epistemic_derivation_digest).strip().lower()
             )
+        if self.expressivity_class is not None:
+            payload["expressivity_class"] = (
+                self.expressivity_class.value
+                if isinstance(self.expressivity_class, ExpressivityClass)
+                else str(self.expressivity_class).strip().upper()
+            )
+        if self.architecture_family is not None:
+            payload["architecture_family"] = str(self.architecture_family).strip().lower()
+        if self.uses_external_tools:
+            payload["uses_external_tools"] = True
+        if self.uses_external_memory:
+            payload["uses_external_memory"] = True
+        if self.uses_explicit_state_scratchpad:
+            payload["uses_explicit_state_scratchpad"] = True
+        if self.external_capabilities:
+            payload["external_capabilities"] = [
+                str(cap).strip().lower() for cap in self.external_capabilities
+            ]
         return payload
 
     def compute_digest(self) -> str:
@@ -5932,6 +6187,7 @@ def verify_pretraining_promotion_eligibility(
     expected_algorithm_id: str | None = None,
     expected_derived_epistemic_state: str | None = None,
     expected_epistemic_derivation_digest: str | None = None,
+    expected_expressivity_class: ExpressivityClass | str | None = None,
     now: int | None = None,
 ) -> PretrainingPromotionDecision:
     """Verifica em modo fail-closed a elegibilidade de promoção F1/F2/F4/F6 -> `ModelRegistry`.
@@ -6065,6 +6321,19 @@ def verify_pretraining_promotion_eligibility(
             expected_algorithm_id=expected_algorithm_id,
             expected_derived_epistemic_state=expected_derived_epistemic_state,
             expected_epistemic_derivation_digest=expected_epistemic_derivation_digest,
+        )
+    )
+
+    # Validação ARCH-G1: classe de expressividade obrigatória + bloqueio anti-disfarce de híbridos.
+    reasons.extend(
+        validate_expressivity_fields_for_promotion(
+            expressivity_class=bundle.expressivity_class,
+            architecture_family=bundle.architecture_family,
+            uses_external_tools=bundle.uses_external_tools,
+            uses_external_memory=bundle.uses_external_memory,
+            uses_explicit_state_scratchpad=bundle.uses_explicit_state_scratchpad,
+            external_capabilities=bundle.external_capabilities,
+            expected_expressivity_class=expected_expressivity_class,
         )
     )
 
@@ -6203,6 +6472,33 @@ def verify_pretraining_promotion_eligibility(
                         and not hmac.compare_digest(mup_digest, manifest_mup_digest)
                     ):
                         reasons.append("mup_evidence_digest_mismatch")
+                if f1_manifest.pretraining_arch_contract is not None:
+                    f1_arch = f1_manifest.pretraining_arch_contract.architecture
+                    reasons.extend(
+                        validate_expressivity_fields_for_promotion(
+                            expressivity_class=bundle.expressivity_class,
+                            architecture_family=(
+                                bundle.architecture_family or f1_arch.architecture_family
+                            ),
+                            uses_external_tools=(
+                                bool(bundle.uses_external_tools)
+                                or bool(f1_arch.uses_external_tools)
+                            ),
+                            uses_external_memory=(
+                                bool(bundle.uses_external_memory)
+                                or bool(f1_arch.uses_external_memory)
+                            ),
+                            uses_explicit_state_scratchpad=(
+                                bool(bundle.uses_explicit_state_scratchpad)
+                                or bool(f1_arch.uses_explicit_state_scratchpad)
+                            ),
+                            external_capabilities=(
+                                tuple(bundle.external_capabilities)
+                                + tuple(f1_arch.external_capabilities)
+                            ),
+                            expected_expressivity_class=f1_arch.expressivity_class,
+                        )
+                    )
                 if (
                     tokenizer_digest is not None
                     and f1_manifest.pretraining_data_contract is not None
@@ -6446,6 +6742,7 @@ class PretrainingPromotionGate:
         expected_algorithm_id: str | None = None,
         expected_derived_epistemic_state: str | None = None,
         expected_epistemic_derivation_digest: str | None = None,
+        expected_expressivity_class: ExpressivityClass | str | None = None,
         now: int | None = None,
     ) -> PretrainingPromotionDecision:
         return verify_pretraining_promotion_eligibility(
@@ -6468,6 +6765,7 @@ class PretrainingPromotionGate:
             expected_algorithm_id=expected_algorithm_id,
             expected_derived_epistemic_state=expected_derived_epistemic_state,
             expected_epistemic_derivation_digest=expected_epistemic_derivation_digest,
+            expected_expressivity_class=expected_expressivity_class,
             now=now,
         )
 
@@ -6490,6 +6788,7 @@ class PretrainingPromotionGate:
         expected_algorithm_id: str | None = None,
         expected_derived_epistemic_state: str | None = None,
         expected_epistemic_derivation_digest: str | None = None,
+        expected_expressivity_class: ExpressivityClass | str | None = None,
         now: int | None = None,
     ) -> PretrainingPromotionDecision:
         decision = self.evaluate(
@@ -6509,6 +6808,7 @@ class PretrainingPromotionGate:
             expected_algorithm_id=expected_algorithm_id,
             expected_derived_epistemic_state=expected_derived_epistemic_state,
             expected_epistemic_derivation_digest=expected_epistemic_derivation_digest,
+            expected_expressivity_class=expected_expressivity_class,
             now=now,
         )
         if not decision.eligible:
@@ -6542,6 +6842,7 @@ class PretrainingPromotionGate:
         expected_algorithm_id: str | None = None,
         expected_derived_epistemic_state: str | None = None,
         expected_epistemic_derivation_digest: str | None = None,
+        expected_expressivity_class: ExpressivityClass | str | None = None,
         now: int | None = None,
     ) -> PretrainingPromotionDecision:
         """Executa o portão fail-closed levantando `PretrainingPromotionError` em caso de rejeição."""
@@ -6562,6 +6863,7 @@ class PretrainingPromotionGate:
             expected_algorithm_id=expected_algorithm_id,
             expected_derived_epistemic_state=expected_derived_epistemic_state,
             expected_epistemic_derivation_digest=expected_epistemic_derivation_digest,
+            expected_expressivity_class=expected_expressivity_class,
             now=now,
         )
 
@@ -6682,6 +6984,7 @@ class FineTuningPromotionBundle:
     algorithm_id: str | None = None
     derived_epistemic_state: str | None = None
     epistemic_derivation_digest: str | None = None
+    expressivity_class: ExpressivityClass | str | None = None
     signature_hex: str | None = None
     signer_public_key_hex: str | None = None
     bundle_digest: str | None = None
@@ -6738,6 +7041,12 @@ class FineTuningPromotionBundle:
             payload["epistemic_derivation_digest"] = (
                 str(self.epistemic_derivation_digest).strip().lower()
             )
+        if self.expressivity_class is not None:
+            payload["expressivity_class"] = (
+                self.expressivity_class.value
+                if isinstance(self.expressivity_class, ExpressivityClass)
+                else str(self.expressivity_class).strip().upper()
+            )
         if self.eval_loss is not None:
             payload["eval_loss"] = (
                 normalize_canonical_float(round(float(self.eval_loss), 6), field_name="eval_loss")
@@ -6792,10 +7101,14 @@ class FineTuningPromotionBundle:
         shard_report_digest: str,
         mup_evidence_digest: str,
         isoflop_forecast_id: str | None = None,
+        expressivity_class: ExpressivityClass | str | None = None,
     ) -> PretrainingPromotionBundle:
         """Converte o bundle canônico de fine-tuning para `PretrainingPromotionBundle` preservando `tokenizer_digest` real."""
         canonical = self.canonical_payload()
         forecast_suffix = canonical.get("job_id") or canonical["base_model_id"]
+        resolved_expressivity = (
+            expressivity_class if expressivity_class is not None else self.expressivity_class
+        )
         return PretrainingPromotionBundle(
             f1_experiment_hash=str(canonical.get("f1_experiment_hash", "")),
             isoflop_forecast_id=isoflop_forecast_id or f"finetune-{forecast_suffix}",
@@ -6812,6 +7125,7 @@ class FineTuningPromotionBundle:
             algorithm_id=canonical.get("algorithm_id"),
             derived_epistemic_state=canonical.get("derived_epistemic_state"),
             epistemic_derivation_digest=canonical.get("epistemic_derivation_digest"),
+            expressivity_class=resolved_expressivity,
             global_agi_validated=bool(self.global_agi_validated),
         )
 

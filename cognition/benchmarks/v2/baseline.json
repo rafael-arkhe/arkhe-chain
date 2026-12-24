@@ -2,12 +2,16 @@
   "suite_version": "cognition-bench/v2",
   "dataset": "cognition/benchmarks/v2/suite.jsonl",
   "expected_capability_tier": "baseline-deterministic",
-  "min_total_cases": 32,
+  "min_total_cases": 36,
   "min_overall_score_bps": 10000,
-  "expected_suite_digest": "b881f7e16e1eae23b73bf79ed0a2b8ef4db82e8ce6f54cbb90ee6caba74656ab",
+  "expected_suite_digest": "d6556828c3b4cb5789068ea69dfd29a61589bb831c2d03b12372c172ab7421ab",
   "domains": {
     "acal_ablation": {
       "min_cases": 9,
+      "min_mean_score_bps": 10000
+    },
+    "asm_working_memory": {
+      "min_cases": 4,
       "min_mean_score_bps": 10000
     },
     "calibration": {
