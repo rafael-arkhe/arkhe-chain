@@ -109,6 +109,22 @@ from arkhe_runtime.isoflop_scaling_fitter import (
     IsoFlopTargetSpec,
     evaluate_isoflop_f4_gate,
 )
+from arkhe_runtime.scalable_oversight import (
+    REASON_REJECTED_INVALID_CAPABILITY_BPS,
+    ScalableOversightGateProtocol,
+)
+from arkhe_runtime.scalable_oversight import (
+    MetaSupervisionChain as ExternalMetaSupervisionChain,
+)
+from arkhe_runtime.scalable_oversight import (
+    ScalableOversightDecision as ExternalScalableOversightDecision,
+)
+from arkhe_runtime.scalable_oversight import (
+    ScalableOversightError as ExternalScalableOversightError,
+)
+from arkhe_runtime.scalable_oversight import (
+    ScalableOversightGate as ExternalScalableOversightGate,
+)
 from arkhe_runtime.viability_observatory import (
     AvcConditionalForecast,
     AvcTrendEstimate,
@@ -3430,6 +3446,8 @@ class OperationalActionRequest:
     containment_level: ContainmentLevel | None = None
     aaca_algorithm_id: str | None = None
     model_capability_bps: int | None = None
+    evaluator_capability_bps: int | None = None
+    oversight_chain: ExternalMetaSupervisionChain | None = None
     meta_supervision_chain: MetaSupervisionChain | None = None
     oversight_amplification_proof: OversightAmplificationProof | None = None
     high_impact: bool = False
@@ -3456,7 +3474,9 @@ class ActionGateDecision:
     aaca_receipt_ref: AacaCompetenceReceiptRef | None = None
     aaca_binding_verdict: SeamS5BindingVerdict | None = None
     meta_supervision_chain_digest: str | None = None
-    scalable_oversight_decision: ScalableOversightDecision | None = None
+    scalable_oversight_decision: (
+        ScalableOversightDecision | ExternalScalableOversightDecision | None
+    ) = None
 
     def __post_init__(self) -> None:
         if self.global_agi_validated is not False:
@@ -4674,7 +4694,9 @@ class OperationalGovernanceController:
         aaca_seam_s5_binder: SeamS5ActionGateBinder | None = None,
         aaca_seam_s6_reconciler: SeamS6EffectLedgerReconciler | None = None,
         require_aaca_receipt: bool = False,
-        scalable_oversight_gate: ScalableOversightGate | None = None,
+        scalable_oversight_gate: ScalableOversightGate
+        | ScalableOversightGateProtocol
+        | None = None,
         require_scalable_oversight: bool = False,
     ) -> None:
         if not isinstance(root_policy, RootPolicy):
@@ -4802,20 +4824,31 @@ class OperationalGovernanceController:
             else AgiToAsiTransitionGate(seam_s5_binder=self._aaca_seam_s5_binder)
         )
         self._require_aaca_receipt: bool = bool(require_aaca_receipt)
-        if scalable_oversight_gate is not None and not isinstance(
-            scalable_oversight_gate, ScalableOversightGate
-        ):
-            raise ScalableOversightError(
-                "scalable_oversight_gate deve ser instância válida de ScalableOversightGate.",
-                reason="invalid_scalable_oversight_gate",
-                invariant="F0-I07",
-            )
-        self._scalable_oversight_gate: ScalableOversightGate = (
-            scalable_oversight_gate
-            if scalable_oversight_gate is not None
-            else ScalableOversightGate(root_policy=root_policy)
-        )
-        self._scalable_oversight_gate_explicit: bool = scalable_oversight_gate is not None
+        if scalable_oversight_gate is not None:
+            if isinstance(scalable_oversight_gate, ScalableOversightGate):
+                self._scalable_oversight_gate: ScalableOversightGate = scalable_oversight_gate
+                self._scalable_oversight_gate_explicit: bool = True
+                self._external_scalable_oversight_gate: ScalableOversightGateProtocol = (
+                    ExternalScalableOversightGate()
+                )
+                self._external_scalable_oversight_gate_explicit: bool = False
+            elif isinstance(scalable_oversight_gate, ScalableOversightGateProtocol):
+                self._scalable_oversight_gate = ScalableOversightGate(root_policy=root_policy)
+                self._scalable_oversight_gate_explicit = False
+                self._external_scalable_oversight_gate = scalable_oversight_gate
+                self._external_scalable_oversight_gate_explicit = True
+            else:
+                raise ScalableOversightError(
+                    "scalable_oversight_gate deve ser instância válida de ScalableOversightGate "
+                    "ou implementar ScalableOversightGateProtocol.",
+                    reason="invalid_scalable_oversight_gate",
+                    invariant="INV-ARKHE-02",
+                )
+        else:
+            self._scalable_oversight_gate = ScalableOversightGate(root_policy=root_policy)
+            self._scalable_oversight_gate_explicit = False
+            self._external_scalable_oversight_gate = ExternalScalableOversightGate()
+            self._external_scalable_oversight_gate_explicit = False
         self._require_scalable_oversight: bool = bool(require_scalable_oversight)
         self._aaca_reconciliation_records: list[SeamS6ReconciliationRecord] = []
         self._autonomy_stage: AutonomyStage = AutonomyStage.ASI_0
@@ -5086,6 +5119,40 @@ class OperationalGovernanceController:
             )
         return (receipt_ref, verdict)
 
+    def _enforce_scalable_oversight(
+        self,
+        request: OperationalActionRequest,
+    ) -> ExternalScalableOversightDecision | None:
+        """Consulta `ScalableOversightGate` externo em modo fail-closed antes de aprovar ações."""
+        has_oversight_fields = (
+            request.model_capability_bps is not None
+            or request.evaluator_capability_bps is not None
+            or request.oversight_chain is not None
+        )
+        if not has_oversight_fields:
+            return None
+        if request.model_capability_bps is None or request.evaluator_capability_bps is None:
+            raise ActionGateRejectedError(
+                "INV-ARKHE-02: model_capability_bps e evaluator_capability_bps são "
+                "obrigatórios juntos ao acionar ScalableOversightGate no ActionGate.",
+                reason=REASON_REJECTED_INVALID_CAPABILITY_BPS,
+                invariant="INV-ARKHE-02",
+            )
+        try:
+            return self._external_scalable_oversight_gate.evaluate(
+                root_policy=self._root_policy,
+                model_capability_bps=request.model_capability_bps,
+                evaluator_capability_bps=request.evaluator_capability_bps,
+                chain=request.oversight_chain,
+                subject_actor_id=request.actor_id,
+            )
+        except ExternalScalableOversightError as exc:
+            raise ActionGateRejectedError(
+                f"ScalableOversightGate bloqueou a ação em modo fail-closed: {exc}",
+                reason=exc.reason,
+                invariant=exc.invariant or "INV-ARKHE-02",
+            ) from exc
+
     def _validate_envelope_against_request(
         self,
         request: OperationalActionRequest,
@@ -5353,7 +5420,25 @@ class OperationalGovernanceController:
         envelope_digest = self._validate_envelope_against_request(request, now=decided_at)
         self._validate_manifest(request.manifest, request.envelope)
         aaca_receipt_ref, aaca_binding_verdict = self._enforce_aaca_seam_s5(request)
-        scalable_oversight_decision = self._enforce_scalable_oversight_gate(request)
+        use_external_oversight = (
+            request.evaluator_capability_bps is not None
+            or request.oversight_chain is not None
+            or (
+                self._external_scalable_oversight_gate_explicit
+                and request.model_capability_bps is not None
+                and request.meta_supervision_chain is None
+                and request.oversight_amplification_proof is None
+                and not self._root_policy.require_scalable_oversight
+                and self._root_policy.meta_supervision_chain is None
+            )
+        )
+        scalable_oversight_decision: (
+            ScalableOversightDecision | ExternalScalableOversightDecision | None
+        )
+        if use_external_oversight:
+            scalable_oversight_decision = self._enforce_scalable_oversight(request)
+        else:
+            scalable_oversight_decision = self._enforce_scalable_oversight_gate(request)
 
         effective_isoflop_forecast = (
             request.isoflop_forecast
@@ -5638,7 +5723,7 @@ class OperationalGovernanceController:
             aaca_binding_verdict=aaca_binding_verdict,
             meta_supervision_chain_digest=(
                 scalable_oversight_decision.chain_digest
-                if scalable_oversight_decision is not None
+                if isinstance(scalable_oversight_decision, ScalableOversightDecision)
                 else None
             ),
             scalable_oversight_decision=scalable_oversight_decision,
