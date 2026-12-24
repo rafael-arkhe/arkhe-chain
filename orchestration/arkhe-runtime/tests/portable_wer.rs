@@ -1532,3 +1532,125 @@ async fn http_kms_and_tsa_providers_propagate_w3c_trace_headers() {
 
     server.abort();
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn shared_http_egress_contract_enforces_url_policy_no_redirects_and_bounded_body() {
+    use arkhe_runtime::portable_wer::{
+        build_hardened_http_client, read_http_body_bounded, validate_service_url_with_policy,
+    };
+    use axum::{
+        http::{header, StatusCode},
+        routing::get,
+        Router,
+    };
+    use std::time::Duration;
+
+    // Quando allow_loopback_http == false, somente https:// público válido é aceito.
+    assert!(validate_service_url_with_policy("https://provider.example/v1/execute", false).is_ok());
+    for rejected_no_loopback in [
+        "http://127.0.0.1:8080/execute",
+        "http://localhost:8080/execute",
+        "http://[::1]:8080/execute",
+        "http://localhost.evil.com/execute",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://[fe80::1]/execute",
+        "https://[::ffff:169.254.169.254]/execute",
+        "https://metadata.google.internal/computeMetadata/v1/",
+        "https://user:pass@provider.example/execute",
+        "ftp://provider.example/execute",
+        "",
+    ] {
+        assert!(
+            validate_service_url_with_policy(rejected_no_loopback, false).is_err(),
+            "validate_service_url_with_policy(..., false) deve rejeitar {rejected_no_loopback}"
+        );
+    }
+
+    // Quando allow_loopback_http == true, loopback estrito é aceito mas SSRF/spoofing continua bloqueado.
+    for accepted_loopback in [
+        "http://127.0.0.1:8080/execute",
+        "http://localhost:8080/execute",
+        "http://[::1]:8080/execute",
+        "https://provider.example/execute",
+    ] {
+        assert!(
+            validate_service_url_with_policy(accepted_loopback, true).is_ok(),
+            "validate_service_url_with_policy(..., true) deve aceitar {accepted_loopback}"
+        );
+    }
+    for rejected_loopback in [
+        "http://localhost.evil.com/execute",
+        "http://127.0.0.2:8080/execute",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://user:pass@127.0.0.1:8080/execute",
+    ] {
+        assert!(
+            validate_service_url_with_policy(rejected_loopback, true).is_err(),
+            "validate_service_url_with_policy(..., true) deve rejeitar {rejected_loopback}"
+        );
+    }
+
+    let app = Router::new()
+        .route("/ok", get(|| async { (StatusCode::OK, "ok-payload") }))
+        .route(
+            "/redirect",
+            get(|| async {
+                (
+                    StatusCode::FOUND,
+                    [(header::LOCATION, "/ok")],
+                    "redirecting",
+                )
+            }),
+        )
+        .route(
+            "/oversized",
+            get(|| async { (StatusCode::OK, vec![b'x'; 256]) }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = build_hardened_http_client(Some(Duration::from_secs(5)), "contract-test")
+        .expect("build_hardened_http_client deve construir cliente endurecido");
+
+    // Redirect 3xx não é seguido automaticamente (fail-closed no consumidor).
+    let redirect_resp = client
+        .get(format!("http://{addr}/redirect"))
+        .send()
+        .await
+        .expect("requisição de redirect deve retornar 302 diretamente");
+    assert!(
+        redirect_resp.status().is_redirection(),
+        "cliente endurecido não deve seguir redirect 3xx"
+    );
+
+    // Leitura limitada aceita corpo dentro do teto.
+    let ok_resp = client
+        .get(format!("http://{addr}/ok"))
+        .send()
+        .await
+        .expect("requisição /ok");
+    let ok_bytes = read_http_body_bounded(ok_resp, 64, "contract-test")
+        .await
+        .expect("corpo dentro do limite deve ser aceito");
+    assert_eq!(ok_bytes, b"ok-payload");
+
+    // Leitura limitada rejeita corpo acima do teto.
+    let big_resp = client
+        .get(format!("http://{addr}/oversized"))
+        .send()
+        .await
+        .expect("requisição /oversized");
+    let big_err = read_http_body_bounded(big_resp, 64, "contract-test")
+        .await
+        .expect_err("corpo acima do limite deve falhar fechado");
+    assert!(
+        big_err.contains("exceeds maximum size limit"),
+        "erro inesperado para corpo excessivo: {big_err}"
+    );
+
+    server.abort();
+}

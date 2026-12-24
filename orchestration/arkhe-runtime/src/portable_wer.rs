@@ -206,8 +206,10 @@ fn is_strict_loopback_host(host: &str) -> bool {
     }
 }
 
-/// Valida a URL de egresso HTTP para serviços externos (KMS, TSA e webhooks governados).
-pub fn validate_service_url(endpoint: &str) -> Result<()> {
+/// Valida a URL de egresso HTTP para serviços externos (KMS, TSA, provedores e webhooks governados),
+/// exigindo `https://` ou (quando `allow_loopback_http == true`) `http://` estritamente em loopback,
+/// rejeitando credenciais embutidas (userinfo), endereços link-local e endpoints de metadados cloud.
+pub fn validate_service_url_with_policy(endpoint: &str, allow_loopback_http: bool) -> Result<()> {
     let trimmed = endpoint.trim();
     if trimmed.is_empty() {
         return Err("external endpoint URL must not be empty".into());
@@ -227,13 +229,24 @@ pub fn validate_service_url(endpoint: &str) -> Result<()> {
     if is_forbidden_link_local_or_metadata_host(host) {
         return Err("external endpoint URL targets forbidden link-local or metadata host".into());
     }
-    if scheme == "http" && !is_strict_loopback_host(host) {
-        return Err("external KMS/TSA endpoint must use https:// or loopback http://".into());
+    if scheme == "http" && (!allow_loopback_http || !is_strict_loopback_host(host)) {
+        return Err(if allow_loopback_http {
+            "external KMS/TSA endpoint must use https:// or loopback http://".into()
+        } else {
+            "external endpoint must use https:// (raw http:// rejected)".into()
+        });
     }
     Ok(())
 }
 
-pub(crate) fn build_hardened_http_client(
+/// Valida a URL de egresso HTTP para serviços externos (KMS, TSA e webhooks governados).
+pub fn validate_service_url(endpoint: &str) -> Result<()> {
+    validate_service_url_with_policy(endpoint, true)
+}
+
+/// Constrói um cliente HTTP endurecido com redirecionamentos 3xx desabilitados (`Policy::none`)
+/// e timeout explícito de conexão TCP/TLS.
+pub fn build_hardened_http_client(
     timeout: Option<Duration>,
     label: &str,
 ) -> Result<reqwest::Client> {
@@ -248,7 +261,9 @@ pub(crate) fn build_hardened_http_client(
         .map_err(|e| format!("failed building {label} HTTP client: {e}"))
 }
 
-pub(crate) async fn read_http_body_bounded(
+/// Lê o corpo de uma resposta HTTP respeitando um limite máximo estrito de bytes (fail-closed),
+/// rejeitando tanto cabeçalhos `Content-Length` excessivos quanto streams em chunks acima de `max_bytes`.
+pub async fn read_http_body_bounded(
     mut resp: reqwest::Response,
     max_bytes: usize,
     label: &str,
