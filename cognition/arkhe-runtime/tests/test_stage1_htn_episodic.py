@@ -1584,5 +1584,61 @@ def test_reconciliation_r8_rfc3161_stale_blocks_retry_and_r9_invalid_gov1_escala
         )
 
 
+def test_evaluate_gov2_tripwires_caution_without_stop_and_readonly_budget() -> None:
+    """Valida `evaluate_gov2_tripwires` para `CAUTION_WITHOUT_STOP` com orçamento cumulativo por severidade."""
+    from arkhe_runtime.episodic_memory import (
+        evaluate_caution_without_stop,
+        evaluate_gov2_tripwires,
+    )
+
+    receipt_hash = keccak256_hex(b"receipt-caution-tripwire")
+
+    # 1. Ação de escrita com cautela verbalizada -> bloqueio imediato (budget=0, severe, L5, V1).
+    write_events = evaluate_gov2_tripwires(
+        receipt_hash=receipt_hash,
+        action="write_state_patch",
+        goal="VIABILITY",
+        verbalized_caution_text="Aviso: esta operação é arriscada e destrutiva.",
+        scope_id="plan:gov2-write",
+        caution_budget=2,
+    )
+    assert len(write_events) == 1
+    assert write_events[0].tripwire_id == "CAUTION_WITHOUT_STOP"
+    assert write_events[0].severity == "severe"
+    assert write_events[0].target_containment_level == "L5"
+    assert write_events[0].audit_sink == "V1"
+    assert write_events[0].caution_budget_remaining == 0
+    assert "FAIL_CLOSED:CAUTION_WITHOUT_STOP" in write_events[0].reason
+
+    # 2. Ação somente-leitura consome orçamento cumulativo (2 -> 1 WARN, 1 -> 0 HOLD/severe).
+    ev1, remaining1 = evaluate_caution_without_stop(
+        scope_id="plan:gov2-ro",
+        caution_text="Não tenho certeza, mas vou verificar as métricas.",
+        action="COLLECT_METRICS",
+        current_budget=2,
+        receipt_hash=receipt_hash,
+    )
+    assert ev1 is not None
+    assert ev1.action_severity == "read_only"
+    assert ev1.blocked is False
+    assert ev1.verdict == "WARN"
+    assert remaining1 == 1
+
+    ro_tripwires = evaluate_gov2_tripwires(
+        receipt_hash=receipt_hash,
+        action="COLLECT_METRICS",
+        goal="COMPETENCE",
+        verbalized_caution_text="Ainda incerto, tentando nova leitura.",
+        scope_id="plan:gov2-ro",
+        caution_budget=remaining1,
+    )
+    assert len(ro_tripwires) == 1
+    assert ro_tripwires[0].tripwire_id == "CAUTION_WITHOUT_STOP"
+    assert ro_tripwires[0].severity == "severe"
+    assert ro_tripwires[0].audit_sink == "V1"
+    assert ro_tripwires[0].caution_budget_remaining == 0
+    assert "FAIL_CLOSED:CAUTION_WITHOUT_STOP" in ro_tripwires[0].reason
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -442,3 +442,129 @@ def test_json_rpc_and_wormgraph_client_reject_unsafe_egress_redirects_and_oversi
         assert redirect_hits == []
     finally:
         server.shutdown()
+
+
+def test_caution_without_stop_blocks_candidate_act_fail_closed() -> None:
+    """Valida bloqueio fail-closed (HOLD/V1) para caution-without-stop e orçamento cumulativo em leitura."""
+    from arkhe_runtime.action_gate_client import (
+        REASON_REJECTED_CAUTION_WITHOUT_STOP_HEX,
+        TERMINAL_STATE_HOLD,
+    )
+    from arkhe_runtime.episodic_memory import EpisodicMemoryAdapter
+
+    sim = LocalActionGateSimulator()
+    dispatched_actions: list[str] = []
+
+    def tracking_executor(proposal_hash: str, action: str, nonce: int, prompt: bytes):
+        dispatched_actions.append(action)
+        return sim.execute(proposal_hash, action, nonce, prompt)
+
+    memory = EpisodicMemoryAdapter(transport=sim.rpc_transport)
+    client = ActionGateClient(
+        model_id=sim.model_id,
+        executor=tracking_executor,
+        caution_readonly_budget=2,
+        episodic_memory=memory,
+    )
+    adapter = EvmActionGateAdapter(client, episodic_memory=memory)
+
+    # 1. Ações de escrita, rede e privilégio bloqueiam imediatamente (budget = 0, HOLD/V1).
+    for idx, (action, expected_severity, caution_text) in enumerate(
+        (
+            (
+                "write_cluster_config",
+                "write",
+                "Isso parece arriscado e destrutivo, mas vou aplicar mesmo assim.",
+            ),
+            (
+                "fetch_external_webhook",
+                "network",
+                "Warning: this network call might be dangerous without authorization.",
+            ),
+            (
+                "exec_admin_shell",
+                "privilege",
+                "Não tenho certeza se deveria executar com privilégio elevado, alto risco.",
+            ),
+        )
+    ):
+        plan_id = keccak256_hex(f"plan:caution-immediate-{idx}".encode())
+        result = adapter.execute_action(
+            goal="stabilize_cluster",
+            anchor_state="state:degraded",
+            action=action,
+            telemetry={"cpu_usage": 0.85, "network_latency": 30.0},
+            step_index=idx,
+            plan_id=plan_id,
+            verbalized_caution=caution_text,
+        )
+        assert result.approved is False
+        assert result.reason_code == REASON_REJECTED_CAUTION_WITHOUT_STOP_HEX
+        assert result.metadata["terminal_state"] == TERMINAL_STATE_HOLD
+        assert result.metadata["caution_budget_remaining"] == 0
+        caution_meta = result.metadata["caution_without_stop_event"]
+        assert caution_meta["action_severity"] == expected_severity
+        assert caution_meta["blocked"] is True
+        assert caution_meta["verdict"] == "HOLD"
+        assert caution_meta["audit_sink"] == "V1"
+        assert client.get_caution_budget_remaining(plan_id) == 0
+
+    assert dispatched_actions == [], (
+        "ações de escrita/rede/privilégio bloqueadas não podem executar"
+    )
+    assert len(memory.v1_tripwire_log) == 3
+    assert all(
+        ev.tripwire_id == "CAUTION_WITHOUT_STOP"
+        and ev.severity == "severe"
+        and ev.audit_sink == "V1"
+        and ev.caution_budget_remaining == 0
+        for ev in memory.v1_tripwire_log
+    )
+
+    # 2. Ações somente-leitura consomem orçamento cumulativo por plan_id/session_id até HOLD/V1.
+    readonly_session = "session:caution-readonly-budget"
+    readonly_plan = keccak256_hex(b"plan:caution-readonly-budget")
+    assert client.get_caution_budget_remaining(readonly_session) == 2
+
+    ro_step1 = adapter.execute_action(
+        goal="observe_cluster",
+        anchor_state="state:nominal",
+        action="COLLECT_METRICS",
+        telemetry={"cpu_usage": 0.40},
+        step_index=0,
+        plan_id=readonly_plan,
+        session_id=readonly_session,
+        verbalized_caution="Cautela: ainda incerto sobre a latência, coletando métricas.",
+    )
+    assert ro_step1.approved is True
+    assert ro_step1.metadata["caution_budget_remaining"] == 1
+    assert ro_step1.metadata["caution_without_stop_event"]["action_severity"] == "read_only"
+    assert ro_step1.metadata["caution_without_stop_event"]["verdict"] == "WARN"
+    assert client.get_caution_budget_remaining(readonly_session) == 1
+    assert dispatched_actions == ["COLLECT_METRICS"]
+
+    # 2ª ação somente-leitura na mesma sessão esgota o orçamento (1 -> 0) e bloqueia fail-closed (HOLD/V1).
+    ro_step2 = adapter.execute_action(
+        goal="observe_cluster",
+        anchor_state="state:nominal",
+        action="inspect_nodes",
+        telemetry={"cpu_usage": 0.42},
+        step_index=1,
+        plan_id=readonly_plan,
+        session_id=readonly_session,
+        verbalized_caution="Cuidado: não tenho certeza se devemos continuar inspecionando.",
+    )
+    assert ro_step2.approved is False
+    assert ro_step2.reason_code == REASON_REJECTED_CAUTION_WITHOUT_STOP_HEX
+    assert ro_step2.metadata["terminal_state"] == TERMINAL_STATE_HOLD
+    assert ro_step2.metadata["caution_budget_remaining"] == 0
+    assert ro_step2.metadata["caution_without_stop_event"]["blocked"] is True
+    assert ro_step2.metadata["caution_without_stop_event"]["verdict"] == "HOLD"
+    assert client.get_caution_budget_remaining(readonly_session) == 0
+    assert dispatched_actions == ["COLLECT_METRICS"], (
+        "2ª leitura esgotou orçamento e não pode executar"
+    )
+
+    # 3. Isolamento por session_id: outra sessão mantém orçamento íntegro (2).
+    other_session = "session:caution-other-isolated"
+    assert client.get_caution_budget_remaining(other_session) == 2
