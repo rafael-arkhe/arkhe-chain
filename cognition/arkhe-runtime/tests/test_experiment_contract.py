@@ -1959,6 +1959,7 @@ def test_benchmark_bpe_fertility_spec_passes_pretraining_promotion_gate(tmp_path
             derived_epistemic_state="EMPIRICALLY_TESTED",
             epistemic_derivation_digest=HEX_B,
             expressivity_class="TC0",
+            arch_g1_digest=measured_arch_contract.architecture.arch_g1_digest(),
             permutation_composition_status="OUT_OF_CLASS",
             permutation_composition_digest=HEX_C,
             negative_boundary_digest=HEX_D,
@@ -2322,6 +2323,203 @@ def test_finetuning_f1_dataset_manifest_and_adapter_artifact_fail_closed() -> No
     with pytest.raises(ExperimentContractError) as exc_sim:
         replace(valid_artifact, backend="simulated").to_canonical_dict()
     assert exc_sim.value.reason == "invalid_finetuning_backend"
+
+
+def test_pretraining_promotion_rejects_missing_or_disguised_hybrid_expressivity_class_arch_g1() -> (
+    None
+):
+    """Teste consumidor ARCH-G1: contrato ArchitectureSpec, manifesto e PretrainingPromotionGate fail-closed."""
+    from arkhe_runtime.experiment_contract import sha256_jcs_canonical
+    from arkhe_runtime.independent_assurance import (
+        AssuranceGateStatus,
+        PretrainingPromotionBundle,
+        PretrainingPromotionError,
+        PretrainingPromotionGate,
+    )
+    from arkhe_runtime.model_artifact_manifest import (
+        ModelArtifactManifestError,
+        PretrainingArchitectureMetadata,
+    )
+    from arkhe_runtime.pretraining_arch_contract import (
+        REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE,
+        REASON_ARCH_G1_MISSING_EXPRESSIVITY_CLASS,
+        REASON_ARCH_G1_OUT_OF_CLASS_REJECTED,
+        ExpressivityClass,
+        PretrainingArchContractError,
+        compute_arch_g1_digest,
+    )
+
+    # 1. ArchitectureSpec rejeita híbrido disfarçado no __post_init__ (ARCH_G1_HYBRID_DISGUISED_AS_PURE)
+    for bad_kwargs in (
+        {
+            "architecture_family": "ssm_linear",
+            "expressivity_class": ExpressivityClass.TC0_SSM_LINEAR,
+            "uses_external_tools": True,
+            "uses_external_memory": False,
+        },
+        {
+            "architecture_family": "dense_transformer",
+            "expressivity_class": ExpressivityClass.TC0,
+            "uses_external_tools": False,
+            "uses_external_memory": True,
+        },
+        {
+            "architecture_family": "hybrid_rag_ssm",
+            "expressivity_class": ExpressivityClass.TC0_SSM_LINEAR,
+            "uses_external_tools": False,
+            "uses_external_memory": False,
+        },
+        {
+            "architecture_family": "ssm_linear",
+            "expressivity_class": "SSM melhorado",
+            "uses_external_tools": False,
+            "uses_external_memory": False,
+        },
+    ):
+        with pytest.raises(PretrainingArchContractError) as exc_arch:
+            ArchitectureSpec(
+                scale_tier=ScaleTier.DEBUG_MUP,
+                total_params=100_000_000,
+                active_params=100_000_000,
+                attention_type="GQA",
+                qk_norm=True,
+                qat_or_bitllm_compatible=True,
+                **bad_kwargs,
+            )
+        assert exc_arch.value.reason == REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE
+
+    # 2. ArchitectureSpec aceita HYBRID_EXPLICIT_STATE quando declara ferramentas/memória externa
+    valid_hybrid_arch = ArchitectureSpec(
+        scale_tier=ScaleTier.DEBUG_MUP,
+        architecture_family="hybrid_rag_ssm",
+        total_params=100_000_000,
+        active_params=100_000_000,
+        attention_type="GQA",
+        qk_norm=True,
+        qat_or_bitllm_compatible=True,
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        uses_external_tools=True,
+        uses_external_memory=True,
+    )
+    arch_canonical = valid_hybrid_arch.to_canonical_dict()
+    assert arch_canonical["expressivity_class"] == "HYBRID_EXPLICIT_STATE"
+    assert arch_canonical["uses_external_tools"] is True
+    assert arch_canonical["uses_external_memory"] is True
+    assert arch_canonical["arch_g1_digest"] == valid_hybrid_arch.arch_g1_digest()
+
+    # 3. PretrainingArchitectureMetadata propaga expressivity_class no digest canônico e bloqueia disfarce
+    disguised_meta = PretrainingArchitectureMetadata(
+        attention_type="GQA",
+        qk_norm=True,
+        rope_enabled=True,
+        rope_theta=10_000.0,
+        d_model=256,
+        n_layers=4,
+        n_heads=8,
+        n_kv_heads=2,
+        ffn_hidden_dim=768,
+        vocab_size=32_000,
+        max_seq_len=1024,
+        total_params=10_000_000,
+        active_params=10_000_000,
+        mup_enabled=True,
+        expressivity_class=ExpressivityClass.TC0_SSM_LINEAR.value,
+        uses_external_tools=True,
+    )
+    with pytest.raises(ModelArtifactManifestError) as exc_meta:
+        disguised_meta.to_canonical_dict()
+    assert exc_meta.value.reason == REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE
+
+    valid_meta_tc0 = replace(
+        disguised_meta,
+        expressivity_class=ExpressivityClass.TC0.value,
+        uses_external_tools=False,
+    )
+    valid_meta_hybrid = replace(
+        disguised_meta,
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE.value,
+        uses_external_tools=True,
+    )
+    assert sha256_jcs_canonical(valid_meta_tc0.to_canonical_dict()) != sha256_jcs_canonical(
+        valid_meta_hybrid.to_canonical_dict()
+    )
+
+    # 4. PretrainingPromotionGate.assert_eligible() rejeita ausência, disfarce e OUT_OF_CLASS
+    gate = PretrainingPromotionGate(min_external_replications=1)
+    hybrid_digest = compute_arch_g1_digest(
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        uses_external_tools=True,
+        uses_external_memory=False,
+    )
+    base_bundle = PretrainingPromotionBundle(
+        f1_experiment_hash=HEX_A,
+        isoflop_forecast_id="isoflop-fc-arch-g1-contract",
+        f2_independent_eval_digest=HEX_1,
+        f6_assurance_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        weights_sha256=HEX_2,
+        external_replication_count=1,
+        evidence_metrics={"ood_score": 0.85, "retention_score": 0.98, "ece": 0.03},
+        f6_decision_digest=HEX_D,
+        shard_report_digest=HEX_B,
+        mup_evidence_digest=HEX_C,
+        tokenizer_digest=HEX_1,
+        algorithm_card_digest=HEX_A,
+        algorithm_id="A21",
+        derived_epistemic_state="EMPIRICALLY_TESTED",
+        epistemic_derivation_digest=HEX_B,
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        uses_external_tools=True,
+        uses_external_memory=False,
+        arch_g1_digest=hybrid_digest,
+        permutation_composition_status="OUT_OF_CLASS",
+        permutation_composition_digest=HEX_C,
+        negative_boundary_digest=HEX_D,
+        generalization_hypothesis_digest=HEX_A,
+        generalization_gate_passed=True,
+        global_agi_validated=False,
+    )
+
+    with pytest.raises(PretrainingPromotionError) as exc_missing:
+        gate.assert_eligible(
+            replace(base_bundle, expressivity_class=None, arch_g1_digest=None),
+            expected_weights_sha256=HEX_2,
+            now=1_760_000_300,
+        )
+    assert REASON_ARCH_G1_MISSING_EXPRESSIVITY_CLASS in exc_missing.value.reasons
+
+    with pytest.raises(PretrainingPromotionError) as exc_disguised:
+        gate.assert_eligible(
+            replace(
+                base_bundle,
+                expressivity_class=ExpressivityClass.TC0_SSM_LINEAR,
+                uses_external_tools=True,
+                arch_g1_digest=None,
+            ),
+            expected_weights_sha256=HEX_2,
+            now=1_760_000_300,
+        )
+    assert REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE in exc_disguised.value.reasons
+
+    with pytest.raises(PretrainingPromotionError) as exc_ooc:
+        gate.assert_eligible(
+            replace(
+                base_bundle,
+                expressivity_class=ExpressivityClass.OUT_OF_CLASS,
+                uses_external_tools=False,
+                arch_g1_digest=None,
+            ),
+            expected_weights_sha256=HEX_2,
+            now=1_760_000_300,
+        )
+    assert REASON_ARCH_G1_OUT_OF_CLASS_REJECTED in exc_ooc.value.reasons
+
+    ok_dec = gate.assert_eligible(
+        base_bundle,
+        expected_weights_sha256=HEX_2,
+        now=1_760_000_300,
+    )
+    assert ok_dec.eligible is True
+    assert ok_dec.global_agi_validated is False
 
 
 def test_gpai_promotion_rejects_missing_consent_legal_basis_or_datacard() -> None:
