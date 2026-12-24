@@ -1049,6 +1049,7 @@ fn rejects_co_attestation_bundle_missing_trusted_base_manifest() {
         public_inputs: vec![Digest32::from([0x01u8; 32]), Digest32::from([0x02u8; 32])],
     };
     let action_digest = Digest32::from([0x55u8; 32]);
+    let workload_id = Digest32::from([0x33u8; 32]);
     let valid_manifest = TrustedBaseManifest {
         source_hash: "11".repeat(32),
         binary_hash: "22".repeat(32),
@@ -1060,6 +1061,7 @@ fn rejects_co_attestation_bundle_missing_trusted_base_manifest() {
     let bundle = build_co_attestation_bundle(
         envelope.clone(),
         action_digest,
+        workload_id,
         valid_manifest.clone(),
         1_800_000_000,
     );
@@ -1149,6 +1151,7 @@ fn rejects_co_attestation_bundle_missing_trusted_base_manifest() {
             let incomplete_bundle = build_co_attestation_bundle(
                 envelope.clone(),
                 action_digest,
+                workload_id,
                 incomplete_manifest,
                 1_800_000_000,
             );
