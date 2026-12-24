@@ -53,7 +53,7 @@ a54a4af5ea372fc3a016398d984e62788e45620d360c65ad44577587486322b6  crates/arkhe-v
 48273b070b025cf124d3ac0207be998a1e81cd16a9ad811a6cd60cb0a251ba7f  crates/arkhe-verify-core/src/absence.rs
 cdcf960580f24421ec571e8cd5b6745240f89e7b2c5eca18f6901723871bd978  crates/arkhe-verify-core/src/action_proof.rs
 8904124c69b06a33b3799e89f5e6db88e1478dfa0a1d2b1f4e96bc78727a7725  crates/arkhe-verify-core/src/afir.rs
-91b7f798cf22a3d07160bc67a4e97624854da88bd994b7d7a98211b7c2e2ffaf  crates/arkhe-verify-core/src/agi_invariants.rs
+e00e565771d32ccee20663e11e462194de831d22b84542691504828a3e9afefe  crates/arkhe-verify-core/src/agi_invariants.rs
 4dcce68e109d942ccdb0b029207b101a37b4b9780158a187453aece7f0da7397  crates/arkhe-verify-core/src/agi_params.rs
 8d9f4150a6ca9559e330ec0db037945555b146529f68f7e20c97c4a267731e3f  crates/arkhe-verify-core/src/aid/jcs.rs
 368fafca5c1b59baabdf6db08d7649156578af7cff96ae759fe71704f24d59c3  crates/arkhe-verify-core/src/aid/merkle.rs
@@ -61,7 +61,7 @@ cdcf960580f24421ec571e8cd5b6745240f89e7b2c5eca18f6901723871bd978  crates/arkhe-v
 d2a187ad1acc7d01742f860bf8fa6d27d4feebe6c565921df7add646b4d5e411  crates/arkhe-verify-core/src/aid/types.rs
 efb7b15073de35456e0789fefffeb53201c5f213fed6a40136dcbabb77a6ef85  crates/arkhe-verify-core/src/aid/verify.rs
 fe449ae9f5609d1b047ba6f75e4f6d679f09ebfc1580c62fe6c3e16f9e36f4f7  crates/arkhe-verify-core/src/anchor_attestation.rs
-9d8e925f466f0652d0ce9df9b886ffaa91355c22f5e0422f949da0876f76fa5e  crates/arkhe-verify-core/src/attestation.rs
+27f6d7568291ddebc4aceae79fbc78efbcbd70bd26f5dfb9ab29a2b7be4b8eb2  crates/arkhe-verify-core/src/attestation.rs
 18a5f0310cadb977547fc1656387ae9c04c8f6b8befaeb4f2417bb012ab09142  crates/arkhe-verify-core/src/budget_pco.rs
 cd79db5d23980b77e200d5a3f47915dceb5ab48ed6f9e3cdee36601cf05dfb92  crates/arkhe-verify-core/src/c2pa/claim.rs
 f4b84de19293a7216f23408cd573c9c4d21954a288e1eafc680004da6b0662a8  crates/arkhe-verify-core/src/c2pa/cose.rs

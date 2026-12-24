@@ -175,6 +175,13 @@ jobs:
         run: >-
           python scripts/record_gate.py formal-detinfer-measure-j --
           python formal/proof/detinfer/test_measure_J.py
+      - name: Verify Softspace2 contract (SS-I19 fail-closed)
+        env:
+          PYTHONPATH: cognition/arkhe-runtime
+        run: >-
+          python3 scripts/record_gate.py formal-softspace2-contract --
+          python3 scripts/verify_softspace2_contract.py --json --strict
+          --out "${ARKHE_EVIDENCE_DIR}/softspace2_contract_verification.json"
       - name: Upload Python formal proof artifacts
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
