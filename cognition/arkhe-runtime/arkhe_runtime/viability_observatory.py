@@ -61,6 +61,7 @@ from arkhe_runtime.experiment_contract import (
     MeasurementRecord,
     PreregMetricBinding,
     PreregMetricDriftError,
+    sha256_jcs_canonical,
     verify_measurement,
 )
 from arkhe_runtime.isoflop_scaling_fitter import (
@@ -93,6 +94,14 @@ from arkhe_runtime.isoflop_scaling_fitter import (
 )
 
 AVC_OBSERVATORY_VERSION = "arkhe.f4.avc-viability-observatory.v1"
+POL_G2_SCHEMA_VERSION = "arkhe.pol-g2.economic-regime.v1"
+POL_G2_EVIDENCE_SCHEMA = "arkhe-evidence-political-economy-regime/v1"
+POL_G2_REQUIRED_DIMENSIONS: tuple[str, ...] = (
+    "adoption",
+    "employment",
+    "wages",
+    "concentration",
+)
 LATENCY_BUDGET_POLICY_VERSION = "arkhe.f4.latency-budget-policy.v1"
 FRONTIER_STABILITY_CERTIFICATE_VERSION = "arkhe.f4.frontier-stability-certificate.v1"
 PREREG_SCHEMA_DRIFT_EVENT_TYPE = "prereg_schema_drift"
@@ -170,6 +179,16 @@ class RegimeStatus(str, Enum):
     REGIME_SHIFT_DETECTED = "REGIME_SHIFT_DETECTED"
     RECALIBRATION_REQUIRED = "RECALIBRATION_REQUIRED"
     INSUFFICIENT_DATA = "INSUFFICIENT_DATA"
+
+
+class EconomicRegimeKind(str, Enum):
+    """Classificação empírica determinística do regime econômico observado (POL-G2)."""
+
+    BASELINE_STABLE = "BASELINE_STABLE"
+    DIFFUSION_AUGMENTATION = "DIFFUSION_AUGMENTATION"
+    DISPLACEMENT_TRANSITION = "DISPLACEMENT_TRANSITION"
+    CONCENTRATION_SHOCK = "CONCENTRATION_SHOCK"
+    INDETERMINATE = "INDETERMINATE"
 
 
 class ForecastAdmissibility(str, Enum):
@@ -284,6 +303,112 @@ class IsoFlopGateError(AvcObservatoryError):
         invariant: str = "F0-I08",
     ) -> None:
         super().__init__(message, reason=reason, invariant=invariant)
+
+
+class PoliticalEconomyRegimeError(AvcObservatoryError):
+    """Rejeição fail-closed do gate POL-G2 (Identificação de Regime Econômico)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "pol_g2_economic_regime_violation",
+        invariant: str = "F0-I08",
+    ) -> None:
+        super().__init__(message, reason=reason, invariant=invariant)
+
+
+@dataclass(frozen=True)
+class MeasurementInstrument:
+    """Declaração explícita e obrigatória do instrumento empírico de medição (POL-G2)."""
+
+    instrument_id: str
+    source_uri: str
+    methodology: str
+    cadence_days: int
+    unit: str
+    uncertainty_bps: int
+    collection_window_utc: str
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna representação canônica determinística do instrumento de medição."""
+        return {
+            "cadence_days": int(self.cadence_days),
+            "collection_window_utc": self.collection_window_utc,
+            "instrument_id": self.instrument_id,
+            "methodology": self.methodology,
+            "source_uri": self.source_uri,
+            "uncertainty_bps": int(self.uncertainty_bps),
+            "unit": self.unit,
+        }
+
+
+@dataclass(frozen=True)
+class EconomicRegimeObservation:
+    """Observação empírica fail-closed de regime econômico nas 4 dimensões POL-G2 (F0-I08)."""
+
+    observation_id: str
+    regime_kind: EconomicRegimeKind
+    adoption: float
+    employment: float
+    wages: float
+    concentration: float
+    instrument: MeasurementInstrument
+    observed_at_utc: str
+    observation_digest: str
+    schema_version: str = POL_G2_SCHEMA_VERSION
+    artifact_kind: Literal["measurement"] = ArtifactKind.MEASUREMENT.value
+    counts_as_forecast: Literal[False] = False
+    can_grant_authority: Literal[False] = False
+    source_artifact_digests: tuple[str, ...] = ()
+
+    @property
+    def dimensions(self) -> dict[str, float]:
+        """Retorna o mapa fechado das 4 dimensões econômicas obrigatórias."""
+        return {
+            "adoption": round(float(self.adoption), 6),
+            "employment": round(float(self.employment), 6),
+            "wages": round(float(self.wages), 6),
+            "concentration": round(float(self.concentration), 6),
+        }
+
+    def to_canonical_payload(self) -> dict[str, Any]:
+        """Retorna payload canônico determinístico sem `observation_digest`."""
+        return {
+            "artifact_kind": self.artifact_kind,
+            "can_grant_authority": bool(self.can_grant_authority),
+            "counts_as_forecast": bool(self.counts_as_forecast),
+            "dimensions": self.dimensions,
+            "measurement_instrument": self.instrument.to_canonical_dict(),
+            "observation_id": self.observation_id,
+            "observed_at_utc": self.observed_at_utc,
+            "regime_kind": self.regime_kind.value,
+            "schema_version": self.schema_version,
+            "source_artifact_digests": list(self.source_artifact_digests),
+        }
+
+    def compute_digest(self) -> str:
+        """Calcula o digest SHA-256 canônico via `UTF-8 -> NFC -> RFC 8785 JCS`."""
+        return sha256_jcs_canonical(self.to_canonical_payload())
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna representação canônica completa incluindo `observation_digest`."""
+        payload = self.to_canonical_payload()
+        payload["observation_digest"] = self.observation_digest
+        return payload
+
+
+def identify_economic_regime_pol_g2(
+    *,
+    observation_id: str,
+    dimensions: Mapping[str, float] | Any,
+    instrument: MeasurementInstrument | None,
+    observed_at_utc: str,
+    artifact_kind: ArtifactKind | str = ArtifactKind.MEASUREMENT,
+    source_artifacts: Sequence[Any] = (),
+) -> EconomicRegimeObservation:
+    """Identifica o regime econômico observado em modo fail-closed (POL-G2, F0-I08)."""
+    raise NotImplementedError("identify_economic_regime_pol_g2 será implementado no Commit 2.")
 
 
 @dataclass(frozen=True)
@@ -4413,6 +4538,9 @@ __all__ = [
     "ISOFLOP_REQUIRED_RUNG_PARAMS",
     "ISOFLOP_SCALING_FITTER_VERSION",
     "LATENCY_BUDGET_POLICY_VERSION",
+    "POL_G2_EVIDENCE_SCHEMA",
+    "POL_G2_REQUIRED_DIMENSIONS",
+    "POL_G2_SCHEMA_VERSION",
     "PREREG_SCHEMA_DRIFT_EVENT_TYPE",
     "REQUIRED_ISOFLOP_LADDER_SCALES_M",
     "TARGET_RUN_LADDER_GATE_MIN_PARAMS",
@@ -4425,6 +4553,8 @@ __all__ = [
     "AvcViabilityObservatory",
     "BacktestStepResult",
     "ContinualEfficiencyMetric",
+    "EconomicRegimeKind",
+    "EconomicRegimeObservation",
     "EligibleAvcObservation",
     "ForecastAdmissibility",
     "ForecastMisuseError",
@@ -4450,6 +4580,8 @@ __all__ = [
     "LatencyBudgetBreachError",
     "LatencyBudgetCheckResult",
     "LatencyBudgetPolicy",
+    "MeasurementInstrument",
+    "PoliticalEconomyRegimeError",
     "PreregMetricBinding",
     "PreregMetricDriftError",
     "PreregSchemaBreachEvent",
@@ -4469,6 +4601,7 @@ __all__ = [
     "fit_isoflop_rung_optimum",
     "fit_isoflop_scaling_and_emit_forecast",
     "guard_forecast_against_misuse",
+    "identify_economic_regime_pol_g2",
     "normalize_avc_proxies",
     "run_causal_backtest",
     "sign_isoflop_exception",
