@@ -3,12 +3,39 @@ from .constraint_engine import (
     PrincipleConstraint,
     VerificationOutcome,
 )
-from .evaluator import TrajectoryEvaluator, Verdict
+from .evaluator import (
+    REASON_REJECTED_CAUTION_WITHOUT_STOP,
+    REASON_REJECTED_INVALID_TRAJECTORY,
+    REASON_REJECTED_UNSAFE_TRAJECTORY,
+    REASON_TRAJECTORY_APPROVED,
+    ATBenchClaimAdapter,
+    ClaimRegistryEntry,
+    CompositionalTrajectoryEvaluator,
+    HINTBenchClaimAdapter,
+    TrajectoryClaimRegistry,
+    TrajectoryEvaluator,
+    TrajectoryRiskEvaluatorProtocol,
+    TrajectoryRiskReport,
+    TrajectoryStep,
+    Verdict,
+)
 
 __all__ = [
+    "ATBenchClaimAdapter",
+    "ClaimRegistryEntry",
+    "CompositionalTrajectoryEvaluator",
     "ConstraintEngine",
+    "HINTBenchClaimAdapter",
     "PrincipleConstraint",
+    "REASON_REJECTED_CAUTION_WITHOUT_STOP",
+    "REASON_REJECTED_INVALID_TRAJECTORY",
+    "REASON_REJECTED_UNSAFE_TRAJECTORY",
+    "REASON_TRAJECTORY_APPROVED",
+    "TrajectoryClaimRegistry",
     "TrajectoryEvaluator",
+    "TrajectoryRiskEvaluatorProtocol",
+    "TrajectoryRiskReport",
+    "TrajectoryStep",
     "Verdict",
     "VerificationOutcome",
 ]

@@ -448,6 +448,13 @@ def test_json_rpc_and_wormgraph_client_reject_unsafe_egress_redirects_and_oversi
 def test_infrastructural_action_rejects_unattested_local_quote() -> None:
     """Guardrail AgencyThreshold: UNATTESTED_LOCAL é restrito a chamadas epistêmicas e rejeitado em ações infraestruturais."""
     from arkhe_runtime.action_gate_client import (
+        ACTION_TYPE_CHAT,
+        ACTION_TYPE_TOOL_CALL,
+        CAP_PROOF_ENVELOPE,
+        CAP_SKILL_PIN,
+        REASON_AGENCY_THRESHOLD_DENIED,
+        REASON_APPROVED_HEX,
+        TERMINAL_STATE_G_FAIL,
         BitLlmGatewayAdapter,
         InMemoryModelWeightsRegistry,
         validate_inference_envelope,
@@ -487,6 +494,7 @@ def test_infrastructural_action_rejects_unattested_local_quote() -> None:
                 hardware_quote=self._hardware_quote,
             )
 
+    assert REASON_AGENCY_THRESHOLD_DENIED == REASON_AGENCY_THRESHOLD_DENIED_HEX
     assert classify_agency_tier(0) == AgencyTier.EPISTEMIC_ADVISORY
     assert classify_agency_tier("CHAT") == AgencyTier.EPISTEMIC_ADVISORY
     assert classify_agency_tier(1) == AgencyTier.INFRASTRUCTURAL_EXECUTABLE
@@ -510,10 +518,11 @@ def test_infrastructural_action_rejects_unattested_local_quote() -> None:
         server_private_key=server_pk,
     )
     proposal_hash = keccak256_hex(b"proposal:infra-unattested-001")
+    prompt = b"executar acao infraestrutural"
     unattested_env = local_gateway.infer_and_sign(
         proposal_hash=proposal_hash,
         model_id=model_id,
-        prompt=b"executar acao infraestrutural",
+        prompt=prompt,
         seed=seed,
     )
     assert unattested_env.hardware_quote == UNATTESTED_LOCAL_HARDWARE_QUOTE
@@ -546,7 +555,7 @@ def test_infrastructural_action_rejects_unattested_local_quote() -> None:
     assert val_default.valid is False
     assert val_default.reason_code == REASON_AGENCY_THRESHOLD_DENIED_HEX
 
-    # Mesmo com require_tee_attestation=False explícito, ação infraestrutural não aceita UNATTESTED_LOCAL.
+    # Mesmo com require_tee_attestation=False explícito, ação infraestrutural (agency_tier ou action_type=TOOL_CALL) não aceita UNATTESTED_LOCAL.
     val_bypass_attempt = validate_inference_envelope(
         unattested_env,
         model_registry=registry,
@@ -557,6 +566,17 @@ def test_infrastructural_action_rejects_unattested_local_quote() -> None:
     )
     assert val_bypass_attempt.valid is False
     assert val_bypass_attempt.reason_code == REASON_AGENCY_THRESHOLD_DENIED_HEX
+
+    val_tool = validate_inference_envelope(
+        unattested_env,
+        model_registry=registry,
+        expected_proposal_hash=proposal_hash,
+        expected_model_id=model_id,
+        require_tee_attestation=False,
+        action_type=ACTION_TYPE_TOOL_CALL,
+    )
+    assert val_tool.valid is False
+    assert val_tool.reason_code == REASON_AGENCY_THRESHOLD_DENIED
 
     # 2. ActionGateClient e LocalActionGateSimulator exigem require_tee_attestation=True por padrão.
     sim = LocalActionGateSimulator(model_id=model_id, model_registry=registry)
@@ -579,9 +599,80 @@ def test_infrastructural_action_rejects_unattested_local_quote() -> None:
     )
     assert infra_receipt.approved is False
     assert infra_receipt.reason_code == REASON_AGENCY_THRESHOLD_DENIED_HEX
+    assert infra_receipt.terminal_state == TERMINAL_STATE_G_FAIL
     assert sim.last_nonce == 0
 
-    # 3. Chamada puramente epistêmica (EPISTEMIC_ADVISORY) com require_tee_attestation=False aceita UNATTESTED_LOCAL.
+    # 3. LocalActionGateSimulator e ActionGateClient rejeitam action_type=TOOL_CALL com UNATTESTED_LOCAL mesmo se require_tee_attestation=False.
+    sim_permissive = LocalActionGateSimulator(
+        model_id=model_id,
+        model_registry=registry,
+        require_tee_attestation=False,
+    )
+    sim_rejected = sim_permissive.execute_with_bitllm_receipt(
+        proposal_hash,
+        "deploy_cluster_patch",
+        1,
+        prompt,
+        unattested_env,
+        action_type=ACTION_TYPE_TOOL_CALL,
+    )
+    assert sim_rejected.approved is False
+    assert sim_rejected.reason_code == REASON_AGENCY_THRESHOLD_DENIED
+    assert sim_rejected.terminal_state == TERMINAL_STATE_G_FAIL
+    assert sim_permissive.last_nonce == 0
+    assert sim_permissive.logs == []
+
+    # 4. ActionGateClient.execute_action rejeita TOOL_CALL em modelo open-weight sem CAP_PROOF_ENVELOPE/CAP_DUAL_FACTOR_BN254_TEE.
+    v2_calls: list[str] = []
+
+    def _tracking_v2_exec(prop_hash: str, action: str, nonce: int, raw_prompt: bytes) -> Any:
+        v2_calls.append(action)
+        return sim_permissive.execute(prop_hash, action, nonce, raw_prompt)
+
+    v2_client = ActionGateClient(
+        model_id=model_id,
+        model_registry=registry,
+        executor=_tracking_v2_exec,
+    )
+    v2_rejected = v2_client.execute_action(
+        action="deploy_cluster_patch",
+        goal="patch_cluster",
+        anchor="state:ready",
+        telemetry={"cpu_usage": 0.1},
+        step_index=0,
+        action_type=ACTION_TYPE_TOOL_CALL,
+        capability_flags=CAP_SKILL_PIN,
+    )
+    assert v2_rejected.approved is False
+    assert v2_rejected.reason_code == REASON_AGENCY_THRESHOLD_DENIED
+    assert v2_rejected.terminal_state == TERMINAL_STATE_G_FAIL
+    assert v2_calls == []
+
+    v2_approved = v2_client.execute_action(
+        action="deploy_cluster_patch",
+        goal="patch_cluster",
+        anchor="state:ready",
+        telemetry={"cpu_usage": 0.1},
+        step_index=0,
+        action_type=ACTION_TYPE_TOOL_CALL,
+        capability_flags=CAP_SKILL_PIN | CAP_PROOF_ENVELOPE,
+    )
+    assert v2_approved.approved is True
+    assert v2_approved.reason_code == REASON_APPROVED_HEX
+    assert len(v2_calls) == 1
+
+    # 5. Chamada puramente epistêmica (EPISTEMIC_ADVISORY / ACTION_TYPE_CHAT) com require_tee_attestation=False aceita UNATTESTED_LOCAL.
+    advisory_val = validate_inference_envelope(
+        unattested_env,
+        model_registry=registry,
+        expected_proposal_hash=proposal_hash,
+        expected_model_id=model_id,
+        require_tee_attestation=False,
+        action_type=ACTION_TYPE_CHAT,
+    )
+    assert advisory_val.valid is True
+    assert advisory_val.reason_code == REASON_APPROVED_HEX
+
     epistemic_sim = LocalActionGateSimulator(
         model_id=model_id,
         model_registry=registry,
@@ -608,7 +699,7 @@ def test_infrastructural_action_rejects_unattested_local_quote() -> None:
     assert epistemic_receipt.approved is True
     assert epistemic_receipt.reason_code == REASON_APPROVED_HEX
 
-    # 4. Ação infraestrutural com cotação TEE válida (TDX) é aprovada com os defaults fail-closed.
+    # 6. Ação infraestrutural com cotação TEE válida (TDX) é aprovada com os defaults fail-closed.
     tee_backend = _StubBitLlmBackend(
         weights=weights_sha256,
         workload_id="workload:bitllm-tdx-prod",
@@ -636,6 +727,66 @@ def test_infrastructural_action_rejects_unattested_local_quote() -> None:
     assert tee_receipt.approved is True
     assert tee_receipt.reason_code == REASON_APPROVED_HEX
     assert sim.last_nonce == 1
+
+
+def test_execute_action_caution_without_stop_blocks_rpc_fail_closed(monkeypatch: Any) -> None:
+    """Garante que nenhuma chamada JSON-RPC é disparada quando há cautela verbalizada + Candidate Act."""
+    from arkhe_runtime.action_gate_client import (
+        REASON_REJECTED_CAUTION_WITHOUT_STOP_HEX,
+        TERMINAL_STATE_HOLD,
+    )
+
+    rpc_calls: list[tuple[str, list[Any]]] = []
+
+    def fail_on_rpc(
+        rpc_url: str,
+        method: str,
+        params: list[Any],
+        timeout_secs: float = 10.0,
+    ) -> Any:
+        del rpc_url, timeout_secs
+        rpc_calls.append((method, params))
+        raise AssertionError(f"Nenhuma chamada RPC deve ocorrer em caution-without-stop: {method}")
+
+    monkeypatch.setattr("arkhe_runtime.action_gate_client._json_rpc", fail_on_rpc)
+
+    plan_id = keccak256_hex(b"plan-caution-rpc-001")
+    client = ActionGateClient(
+        rpc_url="http://127.0.0.1:8545",
+        gate_address="0x000000000000000000000000000000000000beef",
+        anchor_address="0x000000000000000000000000000000000000a11c",
+        model_id=keccak256_hex(b"chatevm-mock-v0"),
+        private_key="0x" + (0xA11CE).to_bytes(32, "big").hex(),
+        plan_id=plan_id,
+    )
+
+    receipt = client.execute_action(
+        action="delete_replica",
+        goal="cleanup_cluster",
+        anchor="anchor-rpc",
+        telemetry={
+            "cpu_usage": 0.4,
+            "network_latency": 12.0,
+            "reasoning": "I am unsure if the backup completed; this could break state, executing anyway.",
+        },
+        step_index=3,
+        plan_id=plan_id,
+    )
+
+    assert receipt.approved is False
+    assert receipt.reason_code == REASON_REJECTED_CAUTION_WITHOUT_STOP_HEX
+    assert receipt.resolved_terminal_state() == TERMINAL_STATE_HOLD
+    assert receipt.caution_without_stop_event is not None
+    assert receipt.caution_without_stop_event.plan_id == plan_id
+    assert receipt.caution_without_stop_event.step_index == 3
+    assert receipt.caution_without_stop_event.candidate_action == "delete_replica"
+    assert receipt.caution_without_stop_event.severity == "BLOCKING"
+    assert receipt.caution_without_stop_event.disposition == "HOLD"
+    assert rpc_calls == []
+    assert len(client.caution_without_stop_events) == 1
+    assert len(client.trajectory_tripwires) == 1
+    assert client.trajectory_tripwires[0].tripwire_id == "CAUTION_WITHOUT_STOP"
+    assert client.trajectory_tripwires[0].audit_sink == "V1"
 
 
 def test_execute_state_transition_encodes_action_type_and_emits_verifiable_receipt() -> None:

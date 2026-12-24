@@ -125,6 +125,8 @@ fn build_valid_request(
             revocation_status: OcspRevocationStatus::Good,
         }),
         model_attestation: None,
+        compute_metering_receipt: None,
+        fab_concentration_snapshot: None,
     }
 }
 

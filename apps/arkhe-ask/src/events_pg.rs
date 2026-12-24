@@ -1131,36 +1131,14 @@ impl PgProofJournal {
                 .await
                 .map_err(ConsumeRecordError::Transient)?;
             let mut all_envelopes = already_envelopes;
-            for (event, payload_json) in new_events.iter().zip(new_payloads.iter()) {
-                let envelope = event
-                    .envelope()
-                    .map_err(|e| ConsumeRecordError::Permanent {
-                        reason: PoisonPillReason::InvalidEvent,
-                        detail: e,
-                    })?;
-                let env_json = serde_json::to_value(&envelope)
-                    .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
-                let result = sqlx::query(
-                    "INSERT INTO ask_proof_anchors(event_id,payload,envelope) \
-                     VALUES($1,$2,$3) \
-                     ON CONFLICT(event_id) DO UPDATE SET event_id=EXCLUDED.event_id \
-                     WHERE ask_proof_anchors.payload=EXCLUDED.payload \
-                       AND ask_proof_anchors.envelope=EXCLUDED.envelope",
-                )
-                .bind(&event.event_id)
-                .bind(payload_json)
-                .bind(env_json)
-                .execute(tx.conn())
-                .await
-                .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
-                if result.rows_affected() != 1 {
-                    return Err(ConsumeRecordError::Permanent {
-                        reason: PoisonPillReason::AnchorCollision,
-                        detail: "anchor id collision".into(),
-                    });
-                }
-                all_envelopes.push(envelope);
-            }
+            let mut executor = PgTxAnchorBatchExecutor(tx.conn());
+            let inserted_envelopes = Self::insert_plain_anchors_batch_with_executor(
+                &mut executor,
+                &new_events,
+                &new_payloads,
+            )
+            .await?;
+            all_envelopes.extend(inserted_envelopes);
             let cursor_res = sqlx::query(
                 "UPDATE ask_kafka_cursors SET next_offset = $2 \
                  WHERE topic = $1 AND partition = $3 AND next_offset = $4",
@@ -1239,57 +1217,18 @@ impl PgProofJournal {
                 continue;
             }
 
-            let batch = CustodyAnchorBatchColumns::from_sealed_batch(
-                &new_events,
-                &new_payloads,
-                sealed_batch,
-            )
-            .map_err(ConsumeRecordError::Transient)?;
-            let returned: Vec<(
-                String,
-                sqlx::types::chrono::DateTime<sqlx::types::chrono::Utc>,
-            )> = sqlx::query_as(INSERT_CUSTODY_ANCHORS_BATCH_SQL)
-                .bind(&policy_hex)
-                .bind(&batch.event_ids)
-                .bind(&batch.payloads)
-                .bind(&batch.envelopes)
-                .bind(&batch.custody_proofs)
-                .bind(&batch.leaf_counts)
-                .bind(&batch.batch_checkpoint_ids)
-                .fetch_all(tx.conn())
-                .await
-                .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
-            if returned.len() != batch.len() {
-                return Err(ConsumeRecordError::Permanent {
-                    reason: PoisonPillReason::AnchorCollision,
-                    detail: "anchor id collision".into(),
-                });
-            }
-            let anchored_by_id: HashMap<
-                String,
-                sqlx::types::chrono::DateTime<sqlx::types::chrono::Utc>,
-            > = returned.into_iter().collect();
-            let committed_frontier = if let Some(candidate) = batch.frontier_candidate {
-                let anchored_at = anchored_by_id
-                    .get(&candidate.event_id)
-                    .copied()
-                    .ok_or_else(|| ConsumeRecordError::Permanent {
-                        reason: PoisonPillReason::AnchorCollision,
-                        detail: "anchor id collision".into(),
-                    })?;
-                Some(
-                    AnchorFrontier::from_checkpoint(
-                        candidate.event_id,
-                        anchored_at,
-                        &candidate.checkpoint,
-                    )
-                    .map_err(ConsumeRecordError::Transient)?,
-                )
-            } else {
-                None
-            };
             let mut all_envelopes = already_envelopes.clone();
-            all_envelopes.extend(batch.committed_envelopes);
+            let mut executor = PgTxAnchorBatchExecutor(tx.conn());
+            let (inserted_envelopes, committed_frontier) =
+                Self::insert_custody_anchors_batch_with_executor(
+                    &mut executor,
+                    &policy_hex,
+                    &new_events,
+                    &new_payloads,
+                    sealed_batch,
+                )
+                .await?;
+            all_envelopes.extend(inserted_envelopes);
 
             let cursor_res = sqlx::query(
                 "UPDATE ask_kafka_cursors SET next_offset = $2 \
@@ -1751,6 +1690,209 @@ impl ProofJournal for PgProofJournal {
         }
         tx.commit().await?;
         Ok(())
+    }
+}
+
+/// Linha retornada pela inserção em lote em `ask_proof_anchors`.
+pub type AnchoredEventRow = (
+    String,
+    sqlx::types::chrono::DateTime<sqlx::types::chrono::Utc>,
+);
+
+/// Consulta SQL em lote para ancoragem de provas em modo simples em uma única instrução `UNNEST`.
+pub const INSERT_PLAIN_ANCHORS_BATCH_SQL: &str =
+    "INSERT INTO ask_proof_anchors(event_id, payload, envelope) \
+     SELECT u.event_id, u.payload, u.envelope \
+     FROM UNNEST($1::text[], $2::jsonb[], $3::jsonb[]) AS u(event_id, payload, envelope) \
+     ON CONFLICT(event_id) DO UPDATE SET event_id = EXCLUDED.event_id \
+     WHERE ask_proof_anchors.payload = EXCLUDED.payload \
+       AND ask_proof_anchors.envelope = EXCLUDED.envelope \
+     RETURNING event_id, anchored_at";
+
+/// Contrato de execução SQL para inserção em lote de âncoras de prova em `ask_proof_anchors`.
+#[async_trait]
+pub trait AnchorBatchSqlExecutor: Send {
+    async fn execute_insert_plain_anchors_batch(
+        &mut self,
+        sql: &'static str,
+        event_ids: &[String],
+        payloads: &[serde_json::Value],
+        envelopes: &[serde_json::Value],
+    ) -> Result<Vec<AnchoredEventRow>, String>;
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_insert_custody_anchors_batch(
+        &mut self,
+        sql: &'static str,
+        policy_digest: &str,
+        event_ids: &[String],
+        payloads: &[serde_json::Value],
+        envelopes: &[serde_json::Value],
+        custody_proofs: &[serde_json::Value],
+        leaf_counts: &[i64],
+        batch_checkpoint_ids: &[String],
+    ) -> Result<Vec<AnchoredEventRow>, String>;
+}
+
+struct PgTxAnchorBatchExecutor<'a>(&'a mut sqlx::PgConnection);
+
+#[async_trait]
+impl AnchorBatchSqlExecutor for PgTxAnchorBatchExecutor<'_> {
+    async fn execute_insert_plain_anchors_batch(
+        &mut self,
+        sql: &'static str,
+        event_ids: &[String],
+        payloads: &[serde_json::Value],
+        envelopes: &[serde_json::Value],
+    ) -> Result<Vec<AnchoredEventRow>, String> {
+        sqlx::query_as(sql)
+            .bind(event_ids)
+            .bind(payloads)
+            .bind(envelopes)
+            .fetch_all(&mut *self.0)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn execute_insert_custody_anchors_batch(
+        &mut self,
+        sql: &'static str,
+        policy_digest: &str,
+        event_ids: &[String],
+        payloads: &[serde_json::Value],
+        envelopes: &[serde_json::Value],
+        custody_proofs: &[serde_json::Value],
+        leaf_counts: &[i64],
+        batch_checkpoint_ids: &[String],
+    ) -> Result<Vec<AnchoredEventRow>, String> {
+        sqlx::query_as(sql)
+            .bind(policy_digest)
+            .bind(event_ids)
+            .bind(payloads)
+            .bind(envelopes)
+            .bind(custody_proofs)
+            .bind(leaf_counts)
+            .bind(batch_checkpoint_ids)
+            .fetch_all(&mut *self.0)
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+impl PgProofJournal {
+    /// Insere um lote de âncoras em modo simples em uma única instrução `INSERT ... SELECT ... FROM UNNEST`.
+    /// Falha de forma fechada com [`PoisonPillReason::AnchorCollision`] se o número de linhas retornadas for menor que `events.len()`.
+    pub async fn insert_plain_anchors_batch_with_executor(
+        executor: &mut dyn AnchorBatchSqlExecutor,
+        events: &[VerifiedEvent],
+        payloads: &[serde_json::Value],
+    ) -> Result<Vec<EvidenceEnvelope>, ConsumeRecordError> {
+        if events.is_empty() {
+            return Ok(Vec::new());
+        }
+        if events.len() != payloads.len() {
+            return Err(ConsumeRecordError::Transient(
+                "mismatched plain anchor batch lengths".into(),
+            ));
+        }
+
+        let mut event_ids = Vec::with_capacity(events.len());
+        let mut envelopes = Vec::with_capacity(events.len());
+        let mut envelope_values = Vec::with_capacity(events.len());
+        for event in events {
+            let envelope = event
+                .envelope()
+                .map_err(|e| ConsumeRecordError::Permanent {
+                    reason: PoisonPillReason::InvalidEvent,
+                    detail: e,
+                })?;
+            let env_json = serde_json::to_value(&envelope)
+                .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
+            event_ids.push(event.event_id.clone());
+            envelopes.push(envelope);
+            envelope_values.push(env_json);
+        }
+
+        let returned = executor
+            .execute_insert_plain_anchors_batch(
+                INSERT_PLAIN_ANCHORS_BATCH_SQL,
+                &event_ids,
+                payloads,
+                &envelope_values,
+            )
+            .await
+            .map_err(ConsumeRecordError::Transient)?;
+
+        if returned.len() < events.len() {
+            return Err(ConsumeRecordError::Permanent {
+                reason: PoisonPillReason::AnchorCollision,
+                detail: "anchor id collision".into(),
+            });
+        }
+
+        Ok(envelopes)
+    }
+
+    /// Insere um lote de âncoras com custódia em uma única instrução `INSERT ... SELECT ... FROM UNNEST`,
+    /// derivando `committed_frontier` a partir do `anchored_at` da última folha do lote.
+    /// Falha de forma fechada com [`PoisonPillReason::AnchorCollision`] se o número de linhas retornadas divergir de `events.len()`.
+    pub async fn insert_custody_anchors_batch_with_executor(
+        executor: &mut dyn AnchorBatchSqlExecutor,
+        policy_hex: &str,
+        events: &[VerifiedEvent],
+        payloads: &[serde_json::Value],
+        sealed_batch: Vec<(EvidenceEnvelope, AskAnchorCustodyProof)>,
+    ) -> Result<(Vec<EvidenceEnvelope>, Option<AnchorFrontier>), ConsumeRecordError> {
+        if events.is_empty() {
+            return Ok((Vec::new(), None));
+        }
+
+        let batch = CustodyAnchorBatchColumns::from_sealed_batch(events, payloads, sealed_batch)
+            .map_err(ConsumeRecordError::Transient)?;
+
+        let returned = executor
+            .execute_insert_custody_anchors_batch(
+                INSERT_CUSTODY_ANCHORS_BATCH_SQL,
+                policy_hex,
+                &batch.event_ids,
+                &batch.payloads,
+                &batch.envelopes,
+                &batch.custody_proofs,
+                &batch.leaf_counts,
+                &batch.batch_checkpoint_ids,
+            )
+            .await
+            .map_err(ConsumeRecordError::Transient)?;
+
+        if returned.len() != batch.len() {
+            return Err(ConsumeRecordError::Permanent {
+                reason: PoisonPillReason::AnchorCollision,
+                detail: "anchor id collision".into(),
+            });
+        }
+
+        let committed_frontier = if let Some(candidate) = batch.frontier_candidate {
+            let anchored_at = returned
+                .iter()
+                .find(|(event_id, _)| event_id == &candidate.event_id)
+                .map(|(_, anchored_at)| *anchored_at)
+                .ok_or_else(|| ConsumeRecordError::Permanent {
+                    reason: PoisonPillReason::AnchorCollision,
+                    detail: "anchor id collision".into(),
+                })?;
+            Some(
+                AnchorFrontier::from_checkpoint(
+                    candidate.event_id,
+                    anchored_at,
+                    &candidate.checkpoint,
+                )
+                .map_err(ConsumeRecordError::Transient)?,
+            )
+        } else {
+            None
+        };
+
+        Ok((batch.committed_envelopes, committed_frontier))
     }
 }
 
