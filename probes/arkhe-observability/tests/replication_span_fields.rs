@@ -201,3 +201,110 @@ fn rejects_invalid_replication_context_fail_closed() {
     };
     assert!(health_probe_span("arkhe-runtime", "readiness", &forged).is_err());
 }
+
+#[test]
+fn pol_g1_snapshot_rejects_unlisted_region_or_out_of_range_bps() {
+    use arkhe_observability::{
+        compute_pol_g1_hhi_bps, record_pol_g1_snapshot, PolG1MetricSnapshot, PolG1ValidationError,
+        POL_G1_HHI_BPS_METRIC, POL_G1_SNAPSHOT_REJECTIONS_TOTAL_METRIC,
+        POL_G1_TOP_SHARE_BPS_METRIC,
+    };
+
+    let valid = PolG1MetricSnapshot {
+        region: "BR".to_string(),
+        sector: "CNAE-6201".to_string(),
+        market_hhi_bps: compute_pol_g1_hhi_bps(&[5_000, 3_000, 2_000])
+            .expect("HHI de mercado deve calcular em inteiros bps"),
+        compute_hhi_bps: compute_pol_g1_hhi_bps(&[7_000, 3_000])
+            .expect("HHI de compute deve calcular em inteiros bps"),
+        data_hhi_bps: compute_pol_g1_hhi_bps(&[4_000, 4_000, 2_000])
+            .expect("HHI de dados deve calcular em inteiros bps"),
+        bargaining_power_hhi_bps: compute_pol_g1_hhi_bps(&[6_000, 4_000])
+            .expect("HHI de poder de barganha deve calcular em inteiros bps"),
+        market_top_share_bps: 5_000,
+        compute_top_share_bps: 7_000,
+        data_top_share_bps: 4_000,
+        bargaining_power_top_share_bps: 6_000,
+    };
+
+    record_pol_g1_snapshot("arkhe-pol-g1-test-svc", &valid)
+        .expect("snapshot POL-G1 com região/setor na allowlist e bps válidos deve ser aceito");
+
+    // Região fora da allowlist deve falhar fechado e nunca vazar para rótulos Prometheus.
+    let mut unlisted_region = valid.clone();
+    unlisted_region.region = "tenant-secret-region-999".to_string();
+    assert_eq!(
+        record_pol_g1_snapshot("arkhe-pol-g1-test-svc", &unlisted_region),
+        Err(PolG1ValidationError::UnlistedRegion {
+            region: "tenant-secret-region-999".to_string(),
+        })
+    );
+
+    // Setor fora da allowlist deve falhar fechado e nunca vazar para rótulos Prometheus.
+    let mut unlisted_sector = valid.clone();
+    unlisted_sector.sector = "unlisted-sector-xyz".to_string();
+    assert_eq!(
+        record_pol_g1_snapshot("arkhe-pol-g1-test-svc", &unlisted_sector),
+        Err(PolG1ValidationError::UnlistedSector {
+            sector: "unlisted-sector-xyz".to_string(),
+        })
+    );
+
+    // Valor em bps acima de 10_000 deve falhar fechado.
+    let mut out_of_range_hhi = valid.clone();
+    out_of_range_hhi.compute_hhi_bps = 10_001;
+    assert_eq!(
+        record_pol_g1_snapshot("arkhe-pol-g1-test-svc", &out_of_range_hhi),
+        Err(PolG1ValidationError::OutOfRangeBps {
+            field: "compute_hhi_bps",
+            value: 10_001,
+        })
+    );
+
+    let mut out_of_range_top_share = valid.clone();
+    out_of_range_top_share.bargaining_power_top_share_bps = 10_001;
+    assert_eq!(
+        record_pol_g1_snapshot("arkhe-pol-g1-test-svc", &out_of_range_top_share),
+        Err(PolG1ValidationError::OutOfRangeBps {
+            field: "bargaining_power_top_share_bps",
+            value: 10_001,
+        })
+    );
+
+    // Códigos não segmentados ("global", "na") e slugs livres ("ai_foundation") devem falhar fechado.
+    for forbidden_region in ["global", "GLOBAL", "na", "NA", "001", "br"] {
+        let mut bad = valid.clone();
+        bad.region = forbidden_region.to_string();
+        assert_eq!(
+            record_pol_g1_snapshot("arkhe-pol-g1-test-svc", &bad),
+            Err(PolG1ValidationError::UnlistedRegion {
+                region: forbidden_region.to_string(),
+            })
+        );
+    }
+    for forbidden_sector in ["ai_foundation", "cloud_compute", "global", "na"] {
+        let mut bad = valid.clone();
+        bad.sector = forbidden_sector.to_string();
+        assert_eq!(
+            record_pol_g1_snapshot("arkhe-pol-g1-test-svc", &bad),
+            Err(PolG1ValidationError::UnlistedSector {
+                sector: forbidden_sector.to_string(),
+            })
+        );
+    }
+
+    let metrics_text = render_metrics();
+    assert!(metrics_text.contains(POL_G1_HHI_BPS_METRIC));
+    assert!(metrics_text.contains(POL_G1_TOP_SHARE_BPS_METRIC));
+    assert!(metrics_text.contains(POL_G1_SNAPSHOT_REJECTIONS_TOTAL_METRIC));
+    assert!(metrics_text.contains("region=\"BR\""));
+    assert!(metrics_text.contains("sector=\"CNAE-6201\""));
+    assert!(
+        !metrics_text.contains("tenant-secret-region-999"),
+        "região rejeitada não pode vazar para métricas Prometheus"
+    );
+    assert!(
+        !metrics_text.contains("unlisted-sector-xyz"),
+        "setor rejeitado não pode vazar para métricas Prometheus"
+    );
+}

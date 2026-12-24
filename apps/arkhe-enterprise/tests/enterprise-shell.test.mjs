@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -16,6 +16,7 @@ import {
   mergeIntermediateFiles,
   mergeIntermediatePems,
   persistProfilePreference,
+  resolveEvidenceDialogViewState,
   validateCertificatePemFile,
   validatePemChainDraft,
   validatePrivateKeyPemFile,
@@ -673,9 +674,9 @@ test('RepresentationDeclaration bloqueia assinatura até cadeia PEM válida, evi
     /disabled=\{busy \|\| readingPem \|\| !pemChain\.ready\}/,
     'Challenge submit button must stay disabled until pemChain.ready is true',
   );
-  const validateIdx = source.indexOf('const validatedChain = validatePemChainDraft(');
+  const validateIdx = source.indexOf('if (!pemChain.ready || !pemChain.certificatePem)');
   const challengeIdx = source.indexOf("'enterprise/representation/challenge'");
-  assert.ok(validateIdx !== -1, 'record() must validate PEM chain via validatePemChainDraft');
+  assert.ok(validateIdx !== -1, 'record() must verify validated pemChain before challenge');
   assert.ok(challengeIdx !== -1, 'record() must request enterprise/representation/challenge');
   assert.ok(
     validateIdx < challengeIdx,
@@ -1065,5 +1066,243 @@ test('test_enterprise_onboarding_disables_inputs_while_busy', () => {
     step5Src,
     /<input[^<]*type="checkbox"[^<]*checked=\{confirmed\}[^<]*disabled=\{busy\}[^<]*\/>/,
     'Etapa 5 deve aplicar disabled={busy} no checkbox de confirmação final',
+  );
+});
+
+test('perfis disables department fieldset while saving', () => {
+  const perfisSource = readFileSync(join(root, 'app/perfis/page.tsx'), 'utf8');
+
+  assert.equal(
+    perfisSource.includes('<fieldset className="ent-fieldset">'),
+    false,
+    'app/perfis/page.tsx não deve renderizar <fieldset className="ent-fieldset"> sem disabled={saving}',
+  );
+  assert.match(
+    perfisSource,
+    /<fieldset\b[^>]*\bclassName="ent-fieldset"[^>]*\bdisabled=\{saving\}[^>]*>/,
+    'app/perfis/page.tsx deve aplicar disabled={saving} em <fieldset className="ent-fieldset">',
+  );
+});
+
+test('validatePemChainDraft e bloco .ent-pem-* cumprem contrato anti-slop (sem travessão, font-size >= 13px e grade de 4px)', () => {
+  const invalidDraft = validatePemChainDraft({
+    leaf: { name: 'invalido.pem', sizeBytes: 12, pem: 'NAO-E-UM-PEM' },
+    intermediates: [],
+  });
+  assert.equal(invalidDraft.status, 'invalid');
+  assert.ok(
+    invalidDraft.statusLabel.includes('Cadeia PEM inválida'),
+    'statusLabel inválido deve preservar "Cadeia PEM inválida" para compatibilidade com E2E',
+  );
+  assert.equal(
+    invalidDraft.statusLabel.includes('\u2014'),
+    false,
+    'statusLabel inválido não pode conter travessão Unicode em_dash (SLOP-I26)',
+  );
+
+  const a11yCss = readFileSync(join(root, 'app/enterprise-a11y.css'), 'utf8');
+  const pemBlockMatches = [...a11yCss.matchAll(/\.ent-pem-[^{]*\{([^}]*)\}/g)];
+  assert.ok(pemBlockMatches.length > 0, 'enterprise-a11y.css deve definir regras .ent-pem-*');
+
+  for (const match of pemBlockMatches) {
+    const ruleText = match[0];
+    const body = match[1];
+
+    for (const fontMatch of body.matchAll(/font-size\s*:\s*(\d+(?:\.\d+)?)px\b/g)) {
+      const sizePx = Number(fontMatch[1]);
+      assert.ok(
+        sizePx >= 13,
+        `Regra ${ruleText.split('{')[0].trim()} usa micro-texto font-size: ${sizePx}px (< 13px)`,
+      );
+    }
+
+    for (const spacingMatch of body.matchAll(
+      /(?:padding(?:-(?:top|right|bottom|left))?|margin(?:-(?:top|right|bottom|left))?|(?:row-|column-)?gap)\s*:\s*([^;]+);/g,
+    )) {
+      const value = spacingMatch[1];
+      for (const pxMatch of value.matchAll(/(\d+(?:\.\d+)?)px\b/g)) {
+        const px = Number(pxMatch[1]);
+        assert.equal(
+          px % 4,
+          0,
+          `Regra ${ruleText.split('{')[0].trim()} usa espaçamento fora da grade de 4px: ${spacingMatch[0].trim()}`,
+        );
+      }
+    }
+  }
+});
+
+test('resolveEvidenceDialogViewState cobre transições loading, error, refetching e ready', () => {
+  // Carregamento inicial (pendente, buscando ou aguardando).
+  assert.equal(
+    resolveEvidenceDialogViewState({ isPending: true, isFetching: true, isError: false }),
+    'loading',
+  );
+  assert.equal(
+    resolveEvidenceDialogViewState({ isPending: true, isFetching: false, isError: false }),
+    'loading',
+  );
+
+  // Falha estabilizada (isError && !isFetching).
+  assert.equal(
+    resolveEvidenceDialogViewState({ isPending: false, isFetching: false, isError: true }),
+    'error',
+  );
+
+  // Nova tentativa (refetch) a partir de erro ou de dados carregados exibe loading.
+  assert.equal(
+    resolveEvidenceDialogViewState({ isPending: false, isFetching: true, isError: true }),
+    'loading',
+  );
+  assert.equal(
+    resolveEvidenceDialogViewState({ isPending: false, isFetching: true, isError: false }),
+    'loading',
+  );
+
+  // Dados prontos e sem revalidação em curso.
+  assert.equal(
+    resolveEvidenceDialogViewState({ isPending: false, isFetching: false, isError: false }),
+    'ready',
+  );
+});
+
+test('Arkhe Enterprise EvidenceDialog exposes inline retry action and loading state on refetch', () => {
+  const dashboardSource = readFileSync(join(root, 'components/enterprise-dashboard.tsx'), 'utf8');
+  assert.match(
+    dashboardSource,
+    /export\s*\{[\s\S]*resolveEvidenceDialogViewState[\s\S]*\}/,
+    'enterprise-dashboard.tsx must re-export resolveEvidenceDialogViewState',
+  );
+
+  const dialogSection = dashboardSource.slice(
+    dashboardSource.indexOf('function EvidenceDialog'),
+    dashboardSource.indexOf('export function EnterpriseDashboard'),
+  );
+
+  // Ternário legado deve ter sido removido (delete first, then add).
+  assert.equal(
+    dialogSection.includes('query.isPending ?'),
+    false,
+    'EvidenceDialog must remove legacy query.isPending ternary',
+  );
+  assert.equal(
+    dialogSection.includes('query.isError ?'),
+    false,
+    'EvidenceDialog must remove legacy query.isError ternary',
+  );
+
+  // Contrato puro de exibição conectado ao EvidenceDialog.
+  assert.match(
+    dialogSection,
+    /resolveEvidenceDialogViewState\(query\)/,
+    'EvidenceDialog must derive viewState via resolveEvidenceDialogViewState(query)',
+  );
+  assert.match(
+    dialogSection,
+    /viewState === 'loading'\s*\?\s*\(\s*<p role="status">Verificando evidências…<\/p>/,
+    'EvidenceDialog must render accessible loading status for both initial load and refetch',
+  );
+  assert.match(
+    dialogSection,
+    /viewState === 'error'\s*\?\s*\(\s*<div role="alert" className="ent-alert">/,
+    'EvidenceDialog must render an accessible role="alert" container in the error branch',
+  );
+  assert.match(
+    dialogSection,
+    /<button[\s\S]*?type="button"[\s\S]*?className="ent-button secondary"[\s\S]*?disabled=\{query\.isFetching\}[\s\S]*?onClick=\{\(\) => void query\.refetch\(\)\}[\s\S]*?>\s*Tentar novamente\s*<\/button>/,
+    'EvidenceDialog error branch must expose inline "Tentar novamente" button bound to query.refetch() and disabled={query.isFetching}',
+  );
+  assert.match(
+    dialogSection,
+    /onCancel=\{close\}/,
+    'EvidenceDialog must preserve onCancel={close} accessibility behavior',
+  );
+
+  // Simulação de consumidor: falha -> refetch (loading) -> sucesso (ready).
+  const states = [
+    { isPending: true, isFetching: true, isError: false },
+    { isPending: false, isFetching: false, isError: true },
+    { isPending: false, isFetching: true, isError: true },
+    { isPending: false, isFetching: false, isError: false },
+  ];
+  assert.deepEqual(
+    states.map(state => resolveEvidenceDialogViewState(state)),
+    ['loading', 'error', 'loading', 'ready'],
+  );
+});
+
+function collectSourceFiles(dir) {
+  const results = [];
+  if (!existsSync(dir)) return results;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const fullPath = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...collectSourceFiles(fullPath));
+    } else if (/\.(tsx|jsx|html)$/i.test(entry.name)) {
+      results.push(fullPath);
+    }
+  }
+  return results;
+}
+
+function findGenericElementsWithProhibitedAriaLabel(source) {
+  const violations = [];
+  const tagPattern = /<(div|span)(?=[\s>/])/g;
+  let match;
+  while ((match = tagPattern.exec(source)) !== null) {
+    const start = match.index;
+    let i = start + match[0].length;
+    let braceDepth = 0;
+    let quote = null;
+    while (i < source.length) {
+      const ch = source[i];
+      if (quote) {
+        if (ch === '\\') {
+          i += 2;
+          continue;
+        }
+        if (ch === quote) quote = null;
+      } else if (ch === '"' || ch === "'" || ch === '`') {
+        quote = ch;
+      } else if (ch === '{') {
+        braceDepth += 1;
+      } else if (ch === '}') {
+        braceDepth = Math.max(0, braceDepth - 1);
+      } else if (ch === '>' && braceDepth === 0) {
+        break;
+      }
+      i += 1;
+    }
+    const openTag = source.slice(start, i + 1);
+    const hasAriaName = /\baria-label(?:ledby)?\s*=/.test(openTag);
+    const hasExplicitRole = /\brole\s*=/.test(openTag);
+    if (hasAriaName && !hasExplicitRole) {
+      const line = source.slice(0, start).split('\n').length;
+      violations.push({ line, tag: match[1], openTag: openTag.replace(/\s+/g, ' ').trim() });
+    }
+  }
+  return violations;
+}
+
+test('no generic <div>/<span> with aria-label or aria-labelledby without explicit role', () => {
+  const files = [
+    ...collectSourceFiles(join(root, 'app')),
+    ...collectSourceFiles(join(root, 'components')),
+  ];
+  assert.ok(files.length > 0, 'Deve localizar arquivos TSX/JSX em app/ e components/');
+
+  const violations = [];
+  for (const filePath of files) {
+    const content = readFileSync(filePath, 'utf8');
+    const relPath = filePath.slice(root.length + 1);
+    for (const hit of findGenericElementsWithProhibitedAriaLabel(content)) {
+      violations.push(`${relPath}:${hit.line} — ${hit.openTag}`);
+    }
+  }
+
+  assert.deepEqual(
+    violations,
+    [],
+    `WCAG 2.2 SC 4.1.2 / WAI-ARIA 1.2 (#generic) aria-prohibited-attr: elementos <div>/<span> sem role explícito não podem usar aria-label/aria-labelledby:\n${violations.join('\n')}`,
   );
 });

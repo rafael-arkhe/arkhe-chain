@@ -29,7 +29,7 @@ import {
 import { computeRevisionDiff } from '@/lib/revision-diff.mjs';
 import type { User, Document, DraftStorageScope, LocalDocumentDraft } from '@/lib/types';
 import { stateNames } from '@/lib/types';
-import { PageTitle, Badge, Digest, Notice, LoadingCards } from './ui';
+import { PageTitle, Badge, Digest, Notice, QueryPanelState } from './ui';
 import { RevisionComparator } from './revision-comparator';
 import { JsonReceiptFileInput } from './json-receipt-file-input';
 
@@ -134,8 +134,20 @@ export function DocumentDetail({ id, receipt = false }: { id: string; receipt?: 
     });
   }
 
-  if (doc.isPending) return <LoadingCards />;
-  if (!doc.data) return <Notice error>{doc.error?.message || 'Documento não encontrado.'}</Notice>;
+  if (doc.isPending || !doc.data) {
+    return (
+      <QueryPanelState
+        isPending={doc.isPending}
+        isError={!doc.data}
+        error={doc.error}
+        errorMessage="Documento não encontrado."
+        onRetry={() => void doc.refetch()}
+        retryDisabled={doc.isFetching}
+        fallbackHref="/documentos"
+        fallbackLabel="Voltar para documentos"
+      />
+    );
+  }
 
   const d = doc.data;
   const u = user.data;

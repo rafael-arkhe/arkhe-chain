@@ -1939,6 +1939,11 @@ def test_benchmark_bpe_fertility_spec_passes_pretraining_promotion_gate(tmp_path
             shard_report_digest=shard_report.report_digest,
             mup_evidence_digest=measured_mup_spec.evidence_digest,
             tokenizer_digest=tok_spec.frozen_sha256,
+            algorithm_card_digest=HEX_A,
+            algorithm_id="A21",
+            derived_epistemic_state="EMPIRICALLY_TESTED",
+            epistemic_derivation_digest=HEX_B,
+            expressivity_class="TC0",
             global_agi_validated=False,
         )
         gate = PretrainingPromotionGate(min_external_replications=1)
@@ -2180,6 +2185,56 @@ def test_mup_and_isoflop_contracts_separate_numeric_tolerance_from_exact_digest(
         )
     assert exc_iso_digest.value.reason == "isoflop_empirical_report_digest_mismatch"
 
+    # 3. Paridade exata JCS (RFC 8785) em CoordinateCheckEvidence e PretrainingArchitectureOptimizerContract
+    from arkhe_runtime.experiment_contract import sha256_jcs_canonical
+    from arkhe_runtime.mup_coordinate_check import (
+        ADAMW_PROXY_PARAM_GROUPS,
+        MUON_PROXY_PARAM_GROUPS,
+    )
+    from arkhe_runtime.pretraining_arch_contract import (
+        REQUIRED_LR_SCHEDULE,
+        REQUIRED_MASTER_ACCUMULATOR_DTYPE,
+        ArchitectureSpec,
+        NumericPrecisionSpec,
+        OptimizerPartitionSpec,
+        PretrainingArchitectureOptimizerContract,
+        ScaleTier,
+    )
+
+    assert mup_spec.evidence.canonical_digest() == sha256_jcs_canonical(
+        mup_spec.evidence.to_canonical_dict()
+    )
+    arch_contract = PretrainingArchitectureOptimizerContract(
+        architecture=ArchitectureSpec(
+            scale_tier=ScaleTier.DEBUG_MUP,
+            architecture_family="dense_transformer",
+            total_params=50_000_000,
+            active_params=50_000_000,
+            attention_type="GQA",
+            qk_norm=True,
+            qat_or_bitllm_compatible=True,
+            mup_enabled=True,
+            router_z_loss_coeff=0.0,
+        ),
+        mup_coordinate_check=mup_spec,
+        optimizer_partition=OptimizerPartitionSpec(
+            lr_schedule=REQUIRED_LR_SCHEDULE,
+            warmup_steps=10,
+            stable_steps=50,
+            decay_steps=10,
+            muon_param_groups=MUON_PROXY_PARAM_GROUPS,
+            adamw_param_groups=ADAMW_PROXY_PARAM_GROUPS,
+        ),
+        numeric_precision=NumericPrecisionSpec(
+            compute_dtype="BF16",
+            master_accumulator_dtype=REQUIRED_MASTER_ACCUMULATOR_DTYPE,
+            z_loss_coeff=1e-4,
+        ),
+    )
+    assert arch_contract.contract_digest() == sha256_jcs_canonical(
+        arch_contract.to_canonical_dict()
+    )
+
 
 def test_finetuning_f1_dataset_manifest_and_adapter_artifact_fail_closed() -> None:
     """Valida invariantes fail-closed de FineTuningDatasetManifestF1 e FineTuningAdapterArtifact."""
@@ -2247,3 +2302,67 @@ def test_finetuning_f1_dataset_manifest_and_adapter_artifact_fail_closed() -> No
     with pytest.raises(ExperimentContractError) as exc_sim:
         replace(valid_artifact, backend="simulated").to_canonical_dict()
     assert exc_sim.value.reason == "invalid_finetuning_backend"
+
+
+def test_f1_arch_expressivity_contract_rejects_missing_or_disguised_hybrid_arch_g1() -> None:
+    """ARCH-G1: ArchitectureSpec e ArchExpressivityDeclaration bloqueiam expressivity_class ausente ou híbrido disfarçado."""
+    from arkhe_runtime.arch_expressivity_contract import (
+        REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS,
+        REASON_INVALID_EXPRESSIVITY_CLASS,
+        REASON_MISSING_EXPRESSIVITY_CLASS,
+        ArchExpressivityContractError,
+        ArchExpressivityDeclaration,
+        ExpressivityClass,
+        validate_arch_expressivity_declaration,
+    )
+
+    base_arch = ArchitectureSpec(
+        scale_tier=ScaleTier.LOCAL_FIRST,
+        architecture_family="dense_transformer",
+        total_params=3_000_000_000,
+        active_params=3_000_000_000,
+        attention_type="GQA",
+        qk_norm=True,
+        qat_or_bitllm_compatible=True,
+        mup_enabled=True,
+        expressivity_class=ExpressivityClass.TC0,
+    )
+    canonical = base_arch.to_canonical_dict()
+    assert canonical["expressivity_class"] == "TC0"
+    assert canonical["uses_external_tools"] is False
+
+    # Ausente -> falha fechado
+    with pytest.raises(PretrainingArchContractError) as exc_missing:
+        replace(base_arch, expressivity_class=None).to_canonical_dict()
+    assert exc_missing.value.reason == REASON_MISSING_EXPRESSIVITY_CLASS
+
+    # Inválido -> falha fechado
+    with pytest.raises(PretrainingArchContractError) as exc_invalid:
+        replace(base_arch, expressivity_class="SUPER_TC0").to_canonical_dict()
+    assert exc_invalid.value.reason == REASON_INVALID_EXPRESSIVITY_CLASS
+
+    # Híbrido disfarçado como TC0 -> falha fechado
+    with pytest.raises(PretrainingArchContractError) as exc_disguised:
+        replace(base_arch, uses_external_tools=True).to_canonical_dict()
+    assert exc_disguised.value.reason == REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS
+
+    with pytest.raises(ArchExpressivityContractError) as exc_decl:
+        validate_arch_expressivity_declaration(
+            ArchExpressivityDeclaration(
+                expressivity_class=ExpressivityClass.NC1,
+                architecture_family="rag_transformer",
+            )
+        )
+    assert exc_decl.value.reason == REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS
+
+    # Híbrido declarado explicitamente como HYBRID_EXPLICIT_STATE -> aceito
+    hybrid_arch = replace(
+        base_arch,
+        architecture_family="hybrid_tool_transformer",
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        uses_external_tools=True,
+        external_capabilities=("code_sandbox",),
+    )
+    hybrid_canonical = hybrid_arch.to_canonical_dict()
+    assert hybrid_canonical["expressivity_class"] == "HYBRID_EXPLICIT_STATE"
+    assert hybrid_canonical["external_capabilities"] == ["code_sandbox"]

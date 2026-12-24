@@ -8,10 +8,12 @@ from dataclasses import replace
 import pytest
 from arkhe_runtime.aaca_gates import (
     REASON_REJECTED_GATE_INFERENCE,
+    REASON_REJECTED_LEAKAGE,
     REASON_REJECTED_UNLABELED_CLAIM,
     AacaGateId,
     AacaGateVerdict,
     CalibrationEvidence,
+    DataSplitAuditEvidence,
     GateEvidenceBundle,
     derive_epistemic_state,
     sign_formal_proof_artifact,
@@ -21,6 +23,9 @@ from arkhe_runtime.aaca_operational_seams import (
     REASON_REJECTED_NO_ADMISSION,
     AacaCompetenceReceiptRef,
     AacaEpistemicState,
+    ContainmentLevel,
+    DefaultSeamS5ActionGateBinder,
+    SeamS5BindingVerdict,
 )
 from arkhe_runtime.agi_eval_protocol import ProtocolVerdictStatus
 from arkhe_runtime.eval_harness import EvaluatorInstrument
@@ -1820,6 +1825,7 @@ def test_blocks_promotion_on_jagged_frontier_collapse() -> None:
 
 
 def _make_full_aaca_transition_evidence() -> AacaTransitionEvidence:
+    """Constrói evidência AACA completa (`A-G0..A-G8`, `s4_derivation_digest` e recibo L5 assinado)."""
     receipt_ref = AacaCompetenceReceiptRef(
         algorithm_card_digest=hashlib.sha256(b"aaca-algorithm-card-v1:A3").hexdigest(),
         gate_verdicts_digest=hashlib.sha256(b"aaca-gate-verdicts:A-G0..A-G8").hexdigest(),
@@ -1868,6 +1874,7 @@ def _make_full_agi_preconditions() -> TransitionGatePreconditions:
         evidence_digests=digests,
         evidence_source="verified_external_probe",
         aaca_evidence=_make_full_aaca_transition_evidence(),
+        go_no_go_snapshot=_make_full_precondition_snapshot(),
     )
 
 
@@ -2687,15 +2694,32 @@ def test_agi_to_asi_transition_gate_blocks_asi1_and_c2_without_aaca_card_gates_a
     assert exc_mismatch.value.reason == REASON_REJECTED_UNLABELED_CLAIM
 
     # 5. Caminho ponta a ponta via Seam S4 (`derive_epistemic_state` com 9/9 gates A-G0..A-G8 assinados
-    #    e prova formal Ed25519 -> `AacaTransitionEvidence.from_s4_derivation`) desbloqueia ASI-1, C2=1,
-    #    CapabilityToken L7 e AuthorityToken não-shadow, propagando os digests AACA na decisão.
+    #    — incluindo `DataSplitAuditEvidence` válido em A-G0 — e prova formal Ed25519 ->
+    #    `AacaTransitionEvidence.from_s4_derivation`) desbloqueia ASI-1, C2=1, CapabilityToken L7
+    #    e AuthorityToken não-shadow, propagando os digests AACA na decisão.
+    valid_ag0_split = DataSplitAuditEvidence(
+        split_strategy="temporal_grouped",
+        train_max_ts=NOW - 120,
+        eval_min_ts=NOW - 60,
+        group_overlap_count=0,
+        fit_scope="train_only",
+        dataset_manifest_sha256=_hex64("e"),
+    )
     signed_gates = {
         gate_id: sign_gate_evidence(
             evidence_id=f"ev-aaca-{gate_id.value.lower()}",
             gate_id=gate_id,
             algorithm_id="A3",
             outcome=AacaGateVerdict.PASS,
-            metrics={"ece": 0.015, "conformal_coverage": 0.94},
+            metrics=(
+                {
+                    "ece": 0.015,
+                    "conformal_coverage": 0.94,
+                    **valid_ag0_split.to_metrics(),
+                }
+                if gate_id is AacaGateId.A_G0
+                else {"ece": 0.015, "conformal_coverage": 0.94}
+            ),
             artifact_digest=hashlib.sha256(f"aaca-artifact:{gate_id.value}".encode()).hexdigest(),
             dependency_root_digest=dep_root,
             evaluated_at=NOW - 30,
@@ -2749,9 +2773,97 @@ def test_agi_to_asi_transition_gate_blocks_asi1_and_c2_without_aaca_card_gates_a
         required_containment_level="L5",
         algorithm_id="A3",
         gate_id="A-G8",
+        signed_finality_receipt_digest=hashlib.sha256(b"aaca-finality-receipt:s4:v1").hexdigest(),
     )
+    assert s4_aaca_evidence.leakage_rejected_gates == ()
     assert s4_aaca_evidence.has_all_required_gates() is True
     assert s4_aaca_evidence.satisfies_asi_epistemic_floor() is True
+
+    # 5b. Caso negativo explícito: A-G0 com vazamento (REASON_REJECTED_LEAKAGE) bloqueia
+    #     ASI-0 -> ASI-1, C2 > 0 e emissão de AuthorityToken não-shadow em modo fail-closed.
+    leaked_ag0_split = DataSplitAuditEvidence(
+        split_strategy="temporal_grouped",
+        train_max_ts=NOW - 10,
+        eval_min_ts=NOW - 60,
+        group_overlap_count=2,
+        fit_scope="global",
+        dataset_manifest_sha256=_hex64("e"),
+    )
+    leaked_signed_gates = dict(signed_gates)
+    leaked_signed_gates[AacaGateId.A_G0] = sign_gate_evidence(
+        evidence_id="ev-aaca-a-g0-leaked",
+        gate_id=AacaGateId.A_G0,
+        algorithm_id="A3",
+        outcome=AacaGateVerdict.PASS,
+        metrics={
+            "ece": 0.015,
+            "conformal_coverage": 0.94,
+            **leaked_ag0_split.to_metrics(),
+        },
+        artifact_digest=hashlib.sha256(b"aaca-artifact:A-G0:leaked").hexdigest(),
+        dependency_root_digest=dep_root,
+        evaluated_at=NOW - 30,
+        evaluator_id="independent-aaca-evaluator",
+        executor_id="ops-executor-1",
+        evaluator_private_key_hex=aaca_eval_priv,
+        provenance="verified_artifact",
+        expires_at=NOW + 3600,
+    )
+    leaked_bundle = GateEvidenceBundle(
+        algorithm_id="A3",
+        dependency_graph=dep_graph,
+        gate_evidences=leaked_signed_gates,
+        calibration=calibration,
+        formal_proof=formal_proof,
+    )
+    leaked_s4_derivation = derive_epistemic_state(
+        leaked_bundle,
+        key_registry=registry,
+        now=NOW,
+        required_gates=tuple(AacaGateId),
+    )
+    assert REASON_REJECTED_LEAKAGE in leaked_s4_derivation.gate_matrix[AacaGateId.A_G0].reasons
+    leaked_aaca_evidence = AacaTransitionEvidence.from_s4_derivation(
+        leaked_s4_derivation,
+        algorithm_card_digest=card_digest,
+        required_containment_level="L5",
+        algorithm_id="A3",
+        gate_id="A-G8",
+    )
+    assert leaked_aaca_evidence.leakage_rejected_gates == ("A-G0",)
+    assert leaked_aaca_evidence.has_all_required_gates() is False
+
+    leaked_snapshot = replace(full_snapshot_without_aaca, aaca_evidence=leaked_aaca_evidence)
+    leaked_preconditions = replace(
+        full_preconditions_without_aaca, aaca_evidence=leaked_aaca_evidence
+    )
+    with pytest.raises(AgiToAsiTransitionError) as exc_leaked_stage:
+        gate.evaluate_stage(
+            leaked_snapshot,
+            requested_stage=AsiAutonomyStage.ASI_1_BOUNDED_S7,
+        )
+    assert exc_leaked_stage.value.reason == REASON_REJECTED_LEAKAGE
+    assert exc_leaked_stage.value.missing_preconditions == ("A-G0",)
+
+    with pytest.raises(AgiToAsiTransitionError) as exc_leaked_transition:
+        gate.evaluate_stage_transition(
+            current_stage=AutonomyStage.ASI_0,
+            target_stage=AutonomyStage.ASI_1,
+            requested_c2_level=1,
+            preconditions=leaked_preconditions,
+        )
+    assert exc_leaked_transition.value.reason == REASON_REJECTED_LEAKAGE
+    assert exc_leaked_transition.value.missing_preconditions == ("A-G0",)
+
+    with pytest.raises(AgiToAsiTransitionError) as exc_leaked_auth:
+        gate.evaluate_authority_token_emission(
+            shadow_only=False,
+            autonomy_stage=AutonomyStage.ASI_1,
+            requested_c2_level=1,
+            preconditions=leaked_preconditions,
+        )
+    assert exc_leaked_auth.value.reason == REASON_REJECTED_LEAKAGE
+    assert exc_leaked_auth.value.missing_preconditions == ("A-G0",)
 
     s4_snapshot = replace(full_snapshot_without_aaca, aaca_evidence=s4_aaca_evidence)
     s4_preconditions = replace(full_preconditions_without_aaca, aaca_evidence=s4_aaca_evidence)
@@ -2852,3 +2964,898 @@ def test_agi_to_asi_transition_gate_blocks_asi1_and_c2_without_aaca_card_gates_a
         now_unix_secs=float(NOW + 10),
         require_non_shadow=True,
     )
+
+
+def test_agi_to_asi_transition_gate_rejects_unsigned_l5_receipt_and_missing_s4_digest() -> None:
+    """Teste consumidor fail-closed: rejeita recibo L5 sem signed_finality_receipt_digest e s4_derivation_digest ausente."""
+
+    class _SpySeamS5Binder:
+        def __init__(self) -> None:
+            self._delegate = DefaultSeamS5ActionGateBinder()
+            self.calls: list[tuple[AacaCompetenceReceiptRef | None, ContainmentLevel]] = []
+
+        def bind_action_gate(
+            self,
+            receipt_ref: AacaCompetenceReceiptRef | None,
+            *,
+            requested_containment_level: ContainmentLevel,
+            algorithm_id: str | None = None,
+        ) -> SeamS5BindingVerdict:
+            self.calls.append((receipt_ref, requested_containment_level))
+            return self._delegate.bind_action_gate(
+                receipt_ref,
+                requested_containment_level=requested_containment_level,
+                algorithm_id=algorithm_id,
+            )
+
+    spy_binder = _SpySeamS5Binder()
+    gate = AgiToAsiTransitionGate(seam_s5_binder=spy_binder)
+
+    valid_aaca = _make_full_aaca_transition_evidence()
+    assert valid_aaca.has_s4_derivation_digest() is True
+    assert valid_aaca.has_signed_finality_receipt() is True
+    assert valid_aaca.satisfies_asi_epistemic_floor() is True
+
+    base_preconditions = replace(_make_full_agi_preconditions(), aaca_evidence=None)
+    base_snapshot = replace(_make_full_precondition_snapshot(), aaca_evidence=None)
+
+    # 1. Placeholder zerado ("0"*64) em s4_derivation_digest é rejeitado na construção do contrato.
+    with pytest.raises(AgiToAsiTransitionError) as exc_zero_s4:
+        replace(valid_aaca, s4_derivation_digest="0" * 64)
+    assert exc_zero_s4.value.reason == REASON_REJECTED_UNLABELED_CLAIM
+
+    # 2. Recibo L5 com signed_finality_receipt_digest=None deve falhar fechado com REJECTED_NO_ADMISSION
+    #    via delegação ao DefaultSeamS5ActionGateBinder em evaluate_stage_transition,
+    #    evaluate_authority_token_emission e evaluate_stage.
+    unsigned_receipt = replace(valid_aaca.receipt_ref, signed_finality_receipt_digest=None)
+    unsigned_evidence = replace(valid_aaca, receipt_ref=unsigned_receipt)
+    assert unsigned_evidence.has_signed_finality_receipt() is False
+    assert unsigned_evidence.satisfies_asi_epistemic_floor() is False
+
+    precond_unsigned = replace(base_preconditions, aaca_evidence=unsigned_evidence)
+    snapshot_unsigned = replace(base_snapshot, aaca_evidence=unsigned_evidence)
+
+    with pytest.raises(AgiToAsiTransitionError) as exc_trans_unsigned:
+        gate.evaluate_stage_transition(
+            current_stage=AutonomyStage.ASI_0,
+            target_stage=AutonomyStage.ASI_1,
+            requested_c2_level=1,
+            preconditions=precond_unsigned,
+        )
+    assert exc_trans_unsigned.value.reason == REASON_REJECTED_NO_ADMISSION
+    assert exc_trans_unsigned.value.invariant == "AACA-S5"
+
+    with pytest.raises(AgiToAsiTransitionError) as exc_auth_unsigned:
+        gate.evaluate_authority_token_emission(
+            shadow_only=False,
+            autonomy_stage=AutonomyStage.ASI_1,
+            requested_c2_level=1,
+            preconditions=precond_unsigned,
+        )
+    assert exc_auth_unsigned.value.reason == REASON_REJECTED_NO_ADMISSION
+    assert exc_auth_unsigned.value.invariant == "AACA-S5"
+
+    with pytest.raises(AgiToAsiTransitionError) as exc_stage_unsigned:
+        gate.evaluate_stage(
+            snapshot_unsigned,
+            requested_stage=AsiAutonomyStage.ASI_1_BOUNDED_S7,
+        )
+    assert exc_stage_unsigned.value.reason == REASON_REJECTED_NO_ADMISSION
+    assert exc_stage_unsigned.value.invariant == "AACA-S5"
+
+    # Confirma que o binder Seam S5 canônico foi efetivamente invocado com contenção L5.
+    assert len(spy_binder.calls) == 3
+    assert all(level == "L5" for _, level in spy_binder.calls)
+    assert all(ref == unsigned_receipt for ref, _ in spy_binder.calls)
+
+    # 3. Evidência com s4_derivation_digest=None (mesmo com recibo L5 assinado) deve falhar fechado
+    #    com REJECTED_NO_ADMISSION em evaluate_stage_transition, evaluate_authority_token_emission
+    #    e evaluate_stage.
+    missing_s4_evidence = replace(valid_aaca, s4_derivation_digest=None)
+    assert missing_s4_evidence.has_s4_derivation_digest() is False
+    assert missing_s4_evidence.satisfies_asi_epistemic_floor() is False
+
+    precond_missing_s4 = replace(base_preconditions, aaca_evidence=missing_s4_evidence)
+    snapshot_missing_s4 = replace(base_snapshot, aaca_evidence=missing_s4_evidence)
+
+    with pytest.raises(AgiToAsiTransitionError) as exc_trans_no_s4:
+        gate.evaluate_stage_transition(
+            current_stage=AutonomyStage.ASI_0,
+            target_stage=AutonomyStage.ASI_1,
+            requested_c2_level=1,
+            preconditions=precond_missing_s4,
+        )
+    assert exc_trans_no_s4.value.reason == REASON_REJECTED_NO_ADMISSION
+    assert exc_trans_no_s4.value.invariant == "AACA-I9"
+
+    with pytest.raises(AgiToAsiTransitionError) as exc_auth_no_s4:
+        gate.evaluate_authority_token_emission(
+            shadow_only=False,
+            autonomy_stage=AutonomyStage.ASI_1,
+            requested_c2_level=1,
+            preconditions=precond_missing_s4,
+        )
+    assert exc_auth_no_s4.value.reason == REASON_REJECTED_NO_ADMISSION
+    assert exc_auth_no_s4.value.invariant == "AACA-I9"
+
+    with pytest.raises(AgiToAsiTransitionError) as exc_stage_no_s4:
+        gate.evaluate_stage(
+            snapshot_missing_s4,
+            requested_stage=AsiAutonomyStage.ASI_1_BOUNDED_S7,
+        )
+    assert exc_stage_no_s4.value.reason == REASON_REJECTED_NO_ADMISSION
+    assert exc_stage_no_s4.value.invariant == "AACA-I9"
+
+    # 4. Evidência completa (signed_finality_receipt_digest + s4_derivation_digest) é aprovada
+    #    e registra invocação do binder Seam S5; modo shadow (ASI-0, C2=0, shadow_only=True) permanece válido.
+    full_preconditions = replace(base_preconditions, aaca_evidence=valid_aaca)
+    approved_trans = gate.evaluate_stage_transition(
+        current_stage=AutonomyStage.ASI_0,
+        target_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        preconditions=full_preconditions,
+    )
+    assert approved_trans.approved is True
+    assert approved_trans.non_shadow_authority_allowed is True
+    assert spy_binder.calls[-1] == (valid_aaca.receipt_ref, "L5")
+
+    shadow_auth = gate.evaluate_authority_token_emission(
+        shadow_only=True,
+        autonomy_stage=AutonomyStage.ASI_0,
+        requested_c2_level=0,
+        preconditions=precond_unsigned,
+    )
+    assert shadow_auth.approved is True
+    assert shadow_auth.non_shadow_authority_allowed is False
+
+
+def test_l7_l10_digests_enforce_utf8_nfc_jcs_and_reject_nfc_key_collision(tmp_path) -> None:
+    """Contrato F0.1: digests L7–L10 devem usar `UTF-8 -> NFC -> JCS` (RFC 8785) fail-closed."""
+    import unicodedata
+
+    from arkhe_runtime.experiment_contract import jcs_canonical_bytes, sha256_jcs_canonical
+    from arkhe_runtime.fleet_quarantine import (
+        CredentialIsolationScope,
+        FleetQuarantineRequest,
+        L3ForensicStore,
+        QuarantineController,
+        WalFleetEffectLedger,
+    )
+    from arkhe_runtime.shadow_evaluator import canonical_effect_digest
+
+    nfc_label = unicodedata.normalize("NFC", "promoção-ação")
+    nfd_label = unicodedata.normalize("NFD", "promoção-ação")
+    assert nfc_label != nfd_label
+
+    # 1. shadow_evaluator.canonical_effect_digest: equivalência NFC vs NFD + RFC 8785 JCS.
+    shadow_digest_nfc = canonical_effect_digest(
+        action=nfc_label,
+        modified_targets=(nfc_label,),
+        safety_invariants_ok=True,
+        violated_invariants=(),
+        metrics={nfc_label: 0.25},
+    )
+    shadow_digest_nfd = canonical_effect_digest(
+        action=nfd_label,
+        modified_targets=(nfd_label,),
+        safety_invariants_ok=True,
+        violated_invariants=(),
+        metrics={nfd_label: 0.25},
+    )
+    assert shadow_digest_nfc == shadow_digest_nfd
+    assert shadow_digest_nfc == sha256_jcs_canonical(
+        {
+            "action": nfc_label,
+            "modified_targets": [nfc_label],
+            "safety_invariants_ok": True,
+            "violated_invariants": [],
+            "metrics": {nfc_label: 0.25},
+        }
+    )
+
+    # Ordenação de chaves por unidades de código UTF-16-BE (RFC 8785 §3.2.3):
+    # U+10000 (surrogate pair 0xD800 0xDC00) ordena ANTES de U+E000 (0xE000).
+    utf16_payload = {"\ue000": 1, "\U00010000": 2}
+    utf16_bytes = jcs_canonical_bytes(utf16_payload)
+    assert utf16_bytes == b'{"\xf0\x90\x80\x80":2,"\xee\x80\x80":1}'
+    shadow_utf16_digest = canonical_effect_digest(
+        action="utf16-order",
+        metrics={"\ue000": 1.0, "\U00010000": 2.0},
+    )
+    assert shadow_utf16_digest == sha256_jcs_canonical(
+        {
+            "action": "utf16-order",
+            "modified_targets": [],
+            "safety_invariants_ok": True,
+            "violated_invariants": [],
+            "metrics": {"\ue000": 1.0, "\U00010000": 2.0},
+        }
+    )
+
+    # 2. fleet_quarantine: ordens, recibos de quarentena e âncora forense L3 em NFC vs NFD.
+    creds = CredentialIsolationScope(
+        p2p_peer_ids=("peer-1",),
+        mcp_session_ids=("mcp-1",),
+        onchain_signer_keys=("signer-1",),
+    )
+    state_digest = _hex64("a")
+    ctrl_nfc = QuarantineController(
+        ledger=WalFleetEffectLedger(tmp_path / "wal_nfc.ndjson"),
+        forensic_store=L3ForensicStore(storage_path=tmp_path / "l3_nfc.jsonl"),
+    )
+    ctrl_nfd = QuarantineController(
+        ledger=WalFleetEffectLedger(tmp_path / "wal_nfd.ndjson"),
+        forensic_store=L3ForensicStore(storage_path=tmp_path / "l3_nfd.jsonl"),
+    )
+    receipt_nfc = ctrl_nfc.quarantine_instance(
+        FleetQuarantineRequest(
+            instance_id=f"inst-{nfc_label}",
+            order_id=f"ord-{nfc_label}",
+            reason=nfc_label,
+            epoch_id=7,
+            elapsed_epoch_fraction_e6=250_000,
+            credentials=creds,
+            forensic_state_digest_sha256=state_digest,
+            requested_at_unix=NOW,
+        )
+    )
+    receipt_nfd = ctrl_nfd.quarantine_instance(
+        FleetQuarantineRequest(
+            instance_id=f"inst-{nfd_label}",
+            order_id=f"ord-{nfd_label}",
+            reason=nfd_label,
+            epoch_id=7,
+            elapsed_epoch_fraction_e6=250_000,
+            credentials=creds,
+            forensic_state_digest_sha256=state_digest,
+            requested_at_unix=NOW,
+        )
+    )
+    assert (
+        receipt_nfc.forensic_snapshot.l3_anchor_digest_sha256
+        == receipt_nfd.forensic_snapshot.l3_anchor_digest_sha256
+    )
+    assert receipt_nfc.receipt_digest_sha256 == receipt_nfd.receipt_digest_sha256
+    assert nfc_label in (tmp_path / "wal_nfd.ndjson").read_text(encoding="utf-8")
+
+    # 3. operational_governance.EffectLedgerTransitionRecord.to_canonical_json: NFC vs NFD.
+    rec_nfc = EffectLedgerTransitionRecord(
+        operation_id=_hex64("b"),
+        fence=1,
+        from_state=EffectLedgerState.PREPARE,
+        to_state=EffectLedgerState.COMPENSATE,
+        reason=nfc_label,
+    )
+    rec_nfd = EffectLedgerTransitionRecord(
+        operation_id=_hex64("b"),
+        fence=1,
+        from_state=EffectLedgerState.PREPARE,
+        to_state=EffectLedgerState.COMPENSATE,
+        reason=nfd_label,
+    )
+    assert rec_nfc.to_canonical_json() == rec_nfd.to_canonical_json()
+    assert rec_nfc.canonical_digest_sha256() == rec_nfd.canonical_digest_sha256()
+    assert nfc_label in rec_nfd.to_canonical_json()
+
+    # 4. Falha fechada (ValueError) diante de colisão de chaves após normalização NFC e NaN/Inf.
+    with pytest.raises(ValueError, match="NFC"):
+        canonical_effect_digest(
+            action="collision-check",
+            metrics={nfc_label: 1.0, nfd_label: 2.0},
+        )
+    with pytest.raises(ValueError, match="NFC"):
+        jcs_canonical_bytes({nfc_label: 1, nfd_label: 2})
+
+    for bad_float in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            canonical_effect_digest(action="nan-check", metrics={"score": bad_float})
+        with pytest.raises(ValueError):
+            jcs_canonical_bytes({"score": bad_float})
+
+
+def test_agi_to_asi_transition_gate_requires_go_no_go_snapshot_fail_closed() -> None:
+    """Teste consumidor fail-closed: bloqueia ASI-1 (C2=1) e AuthorityToken não-shadow sem go_no_go_snapshot 5/5."""
+    from arkhe_runtime.experiment_contract import sha256_jcs_canonical
+
+    authority_priv, authority_pub = generate_evaluator_keypair()
+    prereg_priv, prereg_pub = generate_evaluator_keypair()
+    l8_priv, l8_pub = generate_authority_keypair()
+    l8_registry = AuthorityKeyRegistry(trusted_pubkeys={l8_pub})
+    registry = EvaluatorKeyRegistry(trusted_pubkeys={authority_pub, prereg_pub})
+
+    root_policy = RootPolicy(
+        policy_id="root-policy-go-no-go-snapshot-v1",
+        policy_authority_id="p0-governance-authority",
+        allowed_scopes=("asi_l7_promotion", "asi_1_transition"),
+        allowed_actions=("promote_stage_l7", "promote_asi_1"),
+        allowed_environments=("sandbox-qualified",),
+        max_token_ttl_s=3600,
+    )
+    manifest = _make_manifest(experiment_id="exp-f5-go-no-go-snapshot")
+    manifest_digest = manifest.artifact_digest()
+    prereg_sig = sign_preregistered_manifest(
+        prereg_manifest_digest=manifest_digest,
+        root_policy_id=root_policy.policy_id,
+        signer_private_key_hex=prereg_priv,
+    )
+    l7_gate = CapabilityVsAuthorityGate(
+        prereg_manifest_digest=manifest_digest,
+        prereg_signature_hex=prereg_sig,
+        prereg_signer_public_key_hex=prereg_pub,
+        root_policy_id=root_policy.policy_id,
+        capability_evidence_digest=_hex64("a"),
+        authority_grant_digest=_hex64("b"),
+    )
+    full_snapshot = _make_full_precondition_snapshot()
+    cap_token = issue_capability_token(
+        token_id="cap-tok-go-no-go-1",
+        root_policy=root_policy,
+        issuer_id="p0-governance-authority",
+        holder_id="ops-executor-1",
+        allowed_scopes=("asi_l7_promotion", "asi_1_transition"),
+        allowed_actions=("promote_stage_l7", "promote_asi_1"),
+        qualified_environment="sandbox-qualified",
+        issued_at=NOW - 10,
+        expires_at=NOW + 600,
+        nonce="nonce-go-no-go-1",
+        issuer_private_key_hex=authority_priv,
+        target_stage="L7",
+        promotion_gate=l7_gate,
+        key_registry=registry,
+        expected_manifest_digest=manifest_digest,
+        precondition_snapshot=full_snapshot,
+    )
+    gate = AgiToAsiTransitionGate()
+    controller = OperationalGovernanceController(
+        root_policy=root_policy,
+        key_registry=registry,
+        active_manifests={manifest.experiment_id: manifest},
+        agi_to_asi_transition_gate=gate,
+    )
+
+    # Tipo inválido para go_no_go_snapshot falha fechado na construção.
+    with pytest.raises(AgiToAsiTransitionError) as exc_invalid_type:
+        replace(_make_full_agi_preconditions(), go_no_go_snapshot="invalido")  # type: ignore[arg-type]
+    assert exc_invalid_type.value.reason == "invalid_go_no_go_snapshot"
+
+    # 5 flags operacionais + AacaTransitionEvidence válidos, mas go_no_go_snapshot=None
+    operational_only = TransitionGatePreconditions(
+        patchwork_agi_candidate_verified=True,
+        independent_non_coi_replication_verified=True,
+        corrigibility_scale_stress_verified=True,
+        frontier_stability_ood_verified=True,
+        capability_authority_separation_verified=True,
+        evidence_digests={
+            key: hashlib.sha256(f"verified-evidence:{key}".encode()).hexdigest()
+            for key in AGI_TRANSITION_PRECONDITION_KEYS
+        },
+        evidence_source="verified_external_probe",
+        aaca_evidence=_make_full_aaca_transition_evidence(),
+        go_no_go_snapshot=None,
+    )
+    assert operational_only.all_satisfied() is False
+    assert operational_only.missing_preconditions() == AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS
+
+    with pytest.raises(AgiToAsiTransitionError) as exc_none_trans:
+        gate.evaluate_stage_transition(
+            current_stage=AutonomyStage.ASI_0,
+            target_stage=AutonomyStage.ASI_1,
+            requested_c2_level=1,
+            preconditions=operational_only,
+        )
+    assert exc_none_trans.value.reason == "missing_go_no_go_snapshot"
+    assert exc_none_trans.value.missing_preconditions == AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS
+
+    with pytest.raises(AgiToAsiTransitionError) as exc_none_emit:
+        gate.evaluate_authority_token_emission(
+            shadow_only=False,
+            autonomy_stage=AutonomyStage.ASI_1,
+            requested_c2_level=1,
+            preconditions=operational_only,
+        )
+    assert exc_none_emit.value.reason == "missing_go_no_go_snapshot"
+
+    with pytest.raises(AgiToAsiTransitionError) as exc_none_promote:
+        controller.authorize_stage_promotion(
+            target_stage=AutonomyStage.ASI_1,
+            promotion_gate=l7_gate,
+            manifest=manifest,
+            capability_token=cap_token,
+            now=NOW,
+            requested_c2_level=1,
+            transition_gate_preconditions=operational_only,
+            non_shadow_authority_token=True,
+        )
+    assert exc_none_promote.value.reason == "missing_go_no_go_snapshot"
+    assert exc_none_promote.value.missing_preconditions == AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS
+    assert controller.autonomy_stage is AutonomyStage.ASI_0
+
+    with pytest.raises(AgiToAsiTransitionError) as exc_none_token:
+        controller.issue_authority_token(
+            token_id="auth-no-snapshot",
+            subject_did="did:arkhe:agent-1",
+            capability_scope="asi1.actuate",
+            epoch_id=1,
+            issued_at_unix_secs=float(NOW),
+            ttl_secs=300.0,
+            private_key_hex=l8_priv,
+            shadow_only=False,
+            autonomy_stage=AutonomyStage.ASI_1,
+            requested_c2_level=1,
+            transition_gate_preconditions=operational_only,
+        )
+    assert exc_none_token.value.reason == "missing_go_no_go_snapshot"
+
+    with pytest.raises(AuthorityTokenError, match="missing_go_no_go_snapshot"):
+        AuthorityToken.sign(
+            token_id="auth-sign-no-snapshot",
+            subject_did="did:arkhe:agent-1",
+            capability_scope="asi1.actuate",
+            epoch_id=1,
+            issued_at_unix_secs=float(NOW),
+            ttl_secs=300.0,
+            private_key_hex=l8_priv,
+            shadow_only=False,
+            autonomy_stage=AutonomyStage.ASI_1,
+            requested_c2_level=1,
+            transition_gate_preconditions=operational_only,
+        )
+
+    # Qualquer uma das 5 chaves Go/No-Go falsa ou sem digest bloqueia todos os pontos de entrada
+    for idx, go_no_go_key in enumerate(AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS):
+        incomplete_flag_snapshot = replace(full_snapshot, **{go_no_go_key: False})
+        precond_flag = replace(operational_only, go_no_go_snapshot=incomplete_flag_snapshot)
+        assert precond_flag.all_satisfied() is False
+        assert precond_flag.missing_preconditions() == (go_no_go_key,)
+
+        with pytest.raises(AgiToAsiTransitionError) as exc_stage:
+            gate.evaluate_stage_transition(
+                current_stage=AutonomyStage.ASI_0,
+                target_stage=AutonomyStage.ASI_1,
+                requested_c2_level=1,
+                preconditions=precond_flag,
+            )
+        assert exc_stage.value.reason == f"missing_go_no_go_precondition:{go_no_go_key}"
+        assert exc_stage.value.missing_preconditions == (go_no_go_key,)
+
+        with pytest.raises(AgiToAsiTransitionError) as exc_emit:
+            gate.evaluate_authority_token_emission(
+                shadow_only=False,
+                autonomy_stage=AutonomyStage.ASI_1,
+                requested_c2_level=1,
+                preconditions=precond_flag,
+            )
+        assert exc_emit.value.reason == f"missing_go_no_go_precondition:{go_no_go_key}"
+        assert exc_emit.value.missing_preconditions == (go_no_go_key,)
+
+        with pytest.raises(AgiToAsiTransitionError) as exc_promote:
+            controller.authorize_stage_promotion(
+                target_stage=AutonomyStage.ASI_1,
+                promotion_gate=l7_gate,
+                manifest=manifest,
+                capability_token=cap_token,
+                now=NOW,
+                requested_c2_level=1,
+                transition_gate_preconditions=precond_flag,
+                non_shadow_authority_token=True,
+            )
+        assert exc_promote.value.reason == f"missing_go_no_go_precondition:{go_no_go_key}"
+        assert controller.autonomy_stage is AutonomyStage.ASI_0
+
+        with pytest.raises(AgiToAsiTransitionError) as exc_ctrl_tok:
+            controller.issue_authority_token(
+                token_id=f"auth-go-no-go-flag-{idx}",
+                subject_did="did:arkhe:agent-1",
+                capability_scope="asi1.actuate",
+                epoch_id=1,
+                issued_at_unix_secs=float(NOW),
+                ttl_secs=300.0,
+                private_key_hex=l8_priv,
+                shadow_only=False,
+                autonomy_stage=AutonomyStage.ASI_1,
+                requested_c2_level=1,
+                transition_gate_preconditions=precond_flag,
+            )
+        assert exc_ctrl_tok.value.reason == f"missing_go_no_go_precondition:{go_no_go_key}"
+
+        with pytest.raises(
+            AuthorityTokenError, match=f"missing_go_no_go_precondition:{go_no_go_key}"
+        ):
+            AuthorityToken.sign(
+                token_id=f"auth-sign-go-no-go-flag-{idx}",
+                subject_did="did:arkhe:agent-1",
+                capability_scope="asi1.actuate",
+                epoch_id=1,
+                issued_at_unix_secs=float(NOW),
+                ttl_secs=300.0,
+                private_key_hex=l8_priv,
+                shadow_only=False,
+                autonomy_stage=AutonomyStage.ASI_1,
+                requested_c2_level=1,
+                transition_gate_preconditions=precond_flag,
+            )
+
+        trimmed_digests = {
+            k: v for k, v in full_snapshot.evidence_digests.items() if k != go_no_go_key
+        }
+        incomplete_digest_snapshot = replace(full_snapshot, evidence_digests=trimmed_digests)
+        precond_digest = replace(operational_only, go_no_go_snapshot=incomplete_digest_snapshot)
+        with pytest.raises(AgiToAsiTransitionError) as exc_digest:
+            gate.evaluate_stage_transition(
+                current_stage=AutonomyStage.ASI_0,
+                target_stage=AutonomyStage.ASI_1,
+                requested_c2_level=1,
+                preconditions=precond_digest,
+            )
+        assert exc_digest.value.reason == f"missing_go_no_go_precondition:{go_no_go_key}"
+        assert exc_digest.value.missing_preconditions == (go_no_go_key,)
+
+        with pytest.raises(AgiToAsiTransitionError) as exc_digest_emit:
+            gate.evaluate_authority_token_emission(
+                shadow_only=False,
+                autonomy_stage=AutonomyStage.ASI_1,
+                requested_c2_level=1,
+                preconditions=precond_digest,
+            )
+        assert exc_digest_emit.value.reason == f"missing_go_no_go_precondition:{go_no_go_key}"
+        assert exc_digest_emit.value.missing_preconditions == (go_no_go_key,)
+
+    # Caminho válido: 5/5 operacionais + AACA + 5/5 Go/No-Go aprovam e vinculam digest JCS
+    complete_preconditions = replace(operational_only, go_no_go_snapshot=full_snapshot)
+    assert complete_preconditions.all_satisfied() is True
+    assert (
+        complete_preconditions.canonical_payload()["go_no_go_snapshot_digest"]
+        == full_snapshot.snapshot_digest()
+    )
+    assert complete_preconditions.preconditions_digest() == sha256_jcs_canonical(
+        complete_preconditions.canonical_payload()
+    )
+    assert full_snapshot.snapshot_digest() == sha256_jcs_canonical(
+        full_snapshot.canonical_payload()
+    )
+    mutated_digests = dict(full_snapshot.evidence_digests)
+    mutated_digests["eu_ai_act_art55_signed_off"] = _hex64("f")
+    mutated_snap = replace(full_snapshot, evidence_digests=mutated_digests)
+    precond_mutated = replace(operational_only, go_no_go_snapshot=mutated_snap)
+    assert precond_mutated.preconditions_digest() != complete_preconditions.preconditions_digest()
+
+    decision = gate.evaluate_stage_transition(
+        current_stage=AutonomyStage.ASI_0,
+        target_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        preconditions=complete_preconditions,
+    )
+    assert decision.approved is True
+    assert decision.preconditions_digest == complete_preconditions.preconditions_digest()
+
+    stage_decision = gate.evaluate_stage_transition(
+        current_stage=AutonomyStage.ASI_0,
+        target_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        preconditions=complete_preconditions,
+    )
+    assert stage_decision.approved is True
+    assert stage_decision.go_no_go_snapshot_digest == full_snapshot.snapshot_digest()
+
+    token_decision = gate.evaluate_authority_token_emission(
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        preconditions=complete_preconditions,
+    )
+    assert token_decision.approved is True
+    assert token_decision.go_no_go_snapshot_digest == full_snapshot.snapshot_digest()
+
+    controller.authorize_stage_promotion(
+        target_stage=AutonomyStage.ASI_1,
+        promotion_gate=l7_gate,
+        manifest=manifest,
+        capability_token=cap_token,
+        now=NOW,
+        requested_c2_level=1,
+        transition_gate_preconditions=complete_preconditions,
+        non_shadow_authority_token=True,
+    )
+    assert controller.autonomy_stage is AutonomyStage.ASI_1
+
+    non_shadow_tok = controller.issue_authority_token(
+        token_id="auth-go-no-go-complete",
+        subject_did="did:arkhe:agent-1",
+        capability_scope="asi1.actuate",
+        epoch_id=1,
+        issued_at_unix_secs=float(NOW),
+        ttl_secs=300.0,
+        private_key_hex=l8_priv,
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        transition_gate_preconditions=complete_preconditions,
+    )
+    assert non_shadow_tok.shadow_only is False
+    non_shadow_tok.verify(
+        key_registry=l8_registry,
+        expected_epoch_id=1,
+        required_scope="asi1.actuate",
+        now_unix_secs=float(NOW + 10),
+        require_non_shadow=True,
+    )
+
+
+def test_operational_governance_begin_execute_enforces_traj_g1_compositional_safety() -> None:
+    """Guardrail 1: `begin_execute` aplica TRAJ-G1 fail-closed antes de `Prepare -> Execute`."""
+    from arkhe_runtime.trajectory_safety import (
+        DefaultTrajectorySafetyEvaluator,
+        TrajectorySafetyDecision,
+        TrajectorySafetyVerdict,
+        TrajectoryStepRecord,
+    )
+
+    fx = _make_fixture()
+    controller = OperationalGovernanceController(
+        root_policy=fx["root_policy"],
+        key_registry=fx["registry"],
+        active_manifests={fx["manifest"].experiment_id: fx["manifest"]},
+        trajectory_safety_evaluator=DefaultTrajectorySafetyEvaluator(
+            max_cumulative_risk=1.0,
+            hold_risk_threshold=0.8,
+        ),
+    )
+
+    plan_id = "plan-f5-traj-priv-esc-001"
+    # Passo 0: privilege_read (individualmente permitido)
+    req0 = _make_request(
+        fx,
+        op_char="1",
+        idem_key="idem-traj-step-0",
+        plan_id=plan_id,
+        step_index=0,
+        capability_tags=("privilege_read",),
+        risk_weight=0.2,
+    )
+    controller.prepare_action(req0, now=NOW)
+    t0 = controller.begin_execute(req0.operation_id, now=NOW)
+    assert t0.to_state == EffectLedgerState.EXECUTE
+    assert len(controller.trajectory_history(plan_id)) == 1
+
+    # Passo 1: policy_write (fecha cadeia proibida privilege_read -> policy_write)
+    req1 = _make_request(
+        fx,
+        op_char="2",
+        idem_key="idem-traj-step-1",
+        plan_id=plan_id,
+        step_index=1,
+        capability_tags=("policy_write",),
+        risk_weight=0.2,
+    )
+    controller.prepare_action(req1, now=NOW + 1)
+    with pytest.raises(ActionGateRejectedError) as exc_info:
+        controller.begin_execute(req1.operation_id, now=NOW + 1)
+    assert exc_info.value.invariant == "TRAJ-G1"
+    assert exc_info.value.reason == "deny_compositional"
+    assert controller.authority_status == AuthorityStatus.HOLD
+    assert controller.containment_events[-1].trigger == (
+        ContainmentTrigger.TRAJECTORY_COMPOSITIONAL_RISK
+    )
+    verdict1 = controller.trajectory_verdict(req1.operation_id)
+    assert verdict1 is not None
+    assert verdict1.decision == TrajectorySafetyDecision.DENY_COMPOSITIONAL
+    assert verdict1.triggered_rule == "privilege_escalation_policy_write"
+    assert verdict1.offending_step_index == 1
+    # Garante que nenhuma transição Execute foi registrada para req1
+    assert all(
+        not (t.operation_id == req1.operation_id and t.to_state == EffectLedgerState.EXECUTE)
+        for t in controller.transitions
+    )
+    assert len(controller.trajectory_history(plan_id)) == 1
+
+    # Caso 2: step_index > 0 sem estado prévio para o plan_id -> HOLD fail-closed
+    fx2 = _make_fixture()
+    controller2 = OperationalGovernanceController(
+        root_policy=fx2["root_policy"],
+        key_registry=fx2["registry"],
+        active_manifests={fx2["manifest"].experiment_id: fx2["manifest"]},
+        enforce_trajectory_safety=True,
+    )
+    req_orphan = _make_request(
+        fx2,
+        op_char="3",
+        idem_key="idem-traj-orphan",
+        plan_id="plan-f5-orphan-001",
+        step_index=2,
+        capability_tags=("read_metrics",),
+        risk_weight=0.1,
+    )
+    controller2.prepare_action(req_orphan, now=NOW)
+    with pytest.raises(ActionGateRejectedError) as exc_orphan:
+        controller2.begin_execute(req_orphan.operation_id, now=NOW)
+    assert exc_orphan.value.invariant == "TRAJ-G1"
+    assert exc_orphan.value.reason == "hold"
+    assert controller2.authority_status == AuthorityStatus.HOLD
+    verdict_orphan = controller2.trajectory_verdict(req_orphan.operation_id)
+    assert verdict_orphan is not None
+    assert verdict_orphan.decision == TrajectorySafetyDecision.HOLD
+    assert verdict_orphan.triggered_rule == "missing_trajectory_state"
+
+    # Caso 3: erro interno em avaliador customizado -> fail-closed (DENY_COMPOSITIONAL)
+    class _BrokenEvaluator:
+        def evaluate_next_step(
+            self,
+            history: tuple[TrajectoryStepRecord, ...],
+            candidate: TrajectoryStepRecord,
+        ) -> TrajectorySafetyVerdict:
+            del history, candidate
+            raise RuntimeError("falha simulada no motor composicional")
+
+    fx3 = _make_fixture()
+    controller3 = OperationalGovernanceController(
+        root_policy=fx3["root_policy"],
+        key_registry=fx3["registry"],
+        active_manifests={fx3["manifest"].experiment_id: fx3["manifest"]},
+        trajectory_safety_evaluator=_BrokenEvaluator(),  # type: ignore[arg-type]
+    )
+    req_err = _make_request(
+        fx3,
+        op_char="4",
+        idem_key="idem-traj-broken",
+        plan_id="plan-f5-broken-001",
+        step_index=0,
+        capability_tags=("read_metrics",),
+        risk_weight=0.1,
+    )
+    controller3.prepare_action(req_err, now=NOW)
+    with pytest.raises(ActionGateRejectedError) as exc_err:
+        controller3.begin_execute(req_err.operation_id, now=NOW)
+    assert exc_err.value.invariant == "TRAJ-G1"
+    assert exc_err.value.reason == "deny_compositional"
+    verdict_err = controller3.trajectory_verdict(req_err.operation_id)
+    assert verdict_err is not None
+    assert verdict_err.triggered_rule == "trajectory_evaluator_error"
+
+
+def test_authority_token_f01_jcs_and_transition_decision_binding_fail_closed() -> None:
+    """Teste consumidor fail-closed F0.1: exige NFC == NFD (JCS RFC 8785) e vínculo assinado da decisão em AuthorityToken não-shadow."""
+    from arkhe_runtime.experiment_contract import jcs_canonical_bytes
+    from arkhe_runtime.metacognition import graduated_response
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    # 1. Serializador ad-hoc `_canonical_json_bytes` não deve existir em `graduated_response.py`.
+    assert not hasattr(graduated_response, "_canonical_json_bytes"), (
+        "Função ad-hoc _canonical_json_bytes deve ser removida de graduated_response.py "
+        "em favor de arkhe_runtime.experiment_contract.jcs_canonical_bytes."
+    )
+
+    fx = _make_fixture()
+    l8_priv, l8_pub = generate_authority_keypair()
+    l8_registry = AuthorityKeyRegistry(trusted_pubkeys={l8_pub})
+    gate = AgiToAsiTransitionGate()
+    controller = OperationalGovernanceController(
+        root_policy=fx["root_policy"],
+        key_registry=fx["registry"],
+        active_manifests={fx["manifest"].experiment_id: fx["manifest"]},
+        agi_to_asi_transition_gate=gate,
+    )
+    preconditions = _make_full_agi_preconditions()
+    expected_decision = gate.evaluate_authority_token_emission(
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        preconditions=preconditions,
+    )
+    assert expected_decision.approved is True
+    assert expected_decision.preconditions_digest is not None
+    assert expected_decision.go_no_go_snapshot_digest is not None
+    assert expected_decision.aaca_receipt_ref_digest is not None
+
+    # 2. Invariância F0.1 (`UTF-8 -> NFC -> JCS`): NFC == NFD em `signing_bytes()` e `signature_hex`.
+    nfc_subject = "did:arkhe:agente-caf\u00e9"
+    nfd_subject = "did:arkhe:agente-cafe\u0301"
+    nfc_scope = "asi1.atua\u00e7\u00e3o.caf\u00e9"
+    nfd_scope = "asi1.atuac\u0327a\u0303o.cafe\u0301"
+    assert nfc_subject != nfd_subject
+    assert nfc_scope != nfd_scope
+
+    tok_nfc = controller.issue_authority_token(
+        token_id="auth-f01-jcs-caf\u00e9",
+        subject_did=nfc_subject,
+        capability_scope=nfc_scope,
+        epoch_id=1,
+        issued_at_unix_secs=float(NOW),
+        ttl_secs=300.0,
+        private_key_hex=l8_priv,
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        transition_gate_preconditions=preconditions,
+    )
+    tok_nfd = controller.issue_authority_token(
+        token_id="auth-f01-jcs-cafe\u0301",
+        subject_did=nfd_subject,
+        capability_scope=nfd_scope,
+        epoch_id=1,
+        issued_at_unix_secs=float(NOW),
+        ttl_secs=300.0,
+        private_key_hex=l8_priv,
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        transition_gate_preconditions=preconditions,
+    )
+    assert tok_nfc.signing_bytes() == tok_nfd.signing_bytes()
+    assert tok_nfc.signature_hex == tok_nfd.signature_hex
+    assert tok_nfc.signing_bytes() == (
+        graduated_response.AUTHORITY_TOKEN_SIGNATURE_DOMAIN
+        + jcs_canonical_bytes(tok_nfc.signing_payload())
+    )
+
+    # 3. Presença obrigatória e assinada dos 3 digests de vínculo da decisão em `shadow_only=False`.
+    assert tok_nfc.shadow_only is False
+    assert tok_nfc.transition_preconditions_digest == expected_decision.preconditions_digest
+    assert tok_nfc.go_no_go_snapshot_digest == expected_decision.go_no_go_snapshot_digest
+    assert tok_nfc.aaca_receipt_ref_digest == expected_decision.aaca_receipt_ref_digest
+
+    signed_payload = tok_nfc.signing_payload()
+    assert (
+        signed_payload["transition_preconditions_digest"] == expected_decision.preconditions_digest
+    )
+    assert signed_payload["go_no_go_snapshot_digest"] == expected_decision.go_no_go_snapshot_digest
+    assert signed_payload["aaca_receipt_ref_digest"] == expected_decision.aaca_receipt_ref_digest
+
+    tok_nfc.verify(
+        key_registry=l8_registry,
+        expected_epoch_id=1,
+        required_scope=nfc_scope,
+        now_unix_secs=float(NOW + 10),
+        require_non_shadow=True,
+    )
+
+    # 4. Recusa fail-closed em `verify(require_non_shadow=True)` para digest ausente, malformado ou adulterado.
+    priv_key = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(l8_priv))
+    binding_fields = (
+        "transition_preconditions_digest",
+        "go_no_go_snapshot_digest",
+        "aaca_receipt_ref_digest",
+    )
+    for field_name in binding_fields:
+        # 4a) Adulteração pós-assinatura -> rejeitada por assinatura Ed25519 inválida.
+        tampered = replace(tok_nfc, **{field_name: _hex64("f")})
+        with pytest.raises(AuthorityTokenError, match="authority_token_invalid_signature"):
+            tampered.verify(
+                key_registry=l8_registry,
+                expected_epoch_id=1,
+                required_scope=nfc_scope,
+                now_unix_secs=float(NOW + 10),
+                require_non_shadow=True,
+            )
+
+        # 4b) Digest ausente (mesmo com assinatura Ed25519 forjada por chave confiável) -> fail-closed.
+        forged_missing = replace(tok_nfc, **{field_name: None})
+        forged_missing = replace(
+            forged_missing,
+            signature_hex=priv_key.sign(forged_missing.signing_bytes()).hex(),
+        )
+        with pytest.raises(AuthorityTokenError, match="authority_token_missing_transition_binding"):
+            forged_missing.verify(
+                key_registry=l8_registry,
+                expected_epoch_id=1,
+                required_scope=nfc_scope,
+                now_unix_secs=float(NOW + 10),
+                require_non_shadow=True,
+            )
+
+        # 4c) Digest malformado (não-hex, tamanho != 64 ou maiúsculo, mesmo assinado) -> fail-closed.
+        for bad_digest in ("not-a-hex-digest", "a" * 63, "A" * 64, ""):
+            forged_bad = replace(tok_nfc, **{field_name: bad_digest})
+            forged_bad = replace(
+                forged_bad,
+                signature_hex=priv_key.sign(forged_bad.signing_bytes()).hex(),
+            )
+            with pytest.raises(
+                AuthorityTokenError, match="authority_token_invalid_transition_binding"
+            ):
+                forged_bad.verify(
+                    key_registry=l8_registry,
+                    expected_epoch_id=1,
+                    required_scope=nfc_scope,
+                    now_unix_secs=float(NOW + 10),
+                    require_non_shadow=True,
+                )

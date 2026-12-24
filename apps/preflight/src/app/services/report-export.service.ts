@@ -1,10 +1,14 @@
 import {Injectable} from '@angular/core';
+import {
+  DEFAULT_BLOB_REVOKE_DELAY_MS,
+  triggerBlobDownload as triggerSharedBlobDownload,
+} from '@arkhe/offline-web-policy/blob-download';
 import {ArkheLedger, PreflightVerificationReport} from '../models/arkhe.types';
 import {AudioComparativeMetricsView} from '../models/tab-views.types';
 
 export type ReportExportFormat = 'json' | 'csv';
 
-export const DEFAULT_BLOB_REVOKE_DELAY_MS = 1000;
+export {DEFAULT_BLOB_REVOKE_DELAY_MS};
 
 export interface BlobDownloadOptions {
   revokeDelayMs?: number;
@@ -86,7 +90,7 @@ export class ReportExportService {
     const slug = sanitizeFileSlug(ctx.ledger.target_a.title);
     const fileName = `arkhe_preflight_report_${slug}_v${ctx.appVersion}.json`;
     const json = this.serializeJsonReport(ctx);
-    this.triggerBlobDownload(json, fileName, 'application/json;charset=utf-8');
+    triggerSharedBlobDownload(json, 'application/json;charset=utf-8', fileName);
     return fileName;
   }
 
@@ -148,7 +152,7 @@ export class ReportExportService {
     const slug = sanitizeFileSlug(ctx.ledger.target_a.title);
     const fileName = `arkhe_preflight_report_${slug}_v${ctx.appVersion}.csv`;
     const csv = this.serializeCsvReport(ctx);
-    this.triggerBlobDownload(csv, fileName, 'text/csv;charset=utf-8');
+    triggerSharedBlobDownload(csv, 'text/csv;charset=utf-8', fileName);
     return fileName;
   }
 
@@ -208,7 +212,7 @@ export class ReportExportService {
     fileName: string,
   ): void {
     const blob = format === 'json' ? this.createJsonBlob(report) : this.createCsvBlob(report);
-    this.triggerRawBlobDownload(blob, fileName);
+    triggerSharedBlobDownload(blob, blob.type, fileName);
   }
 
   buildPrintableReportFragment(ctx: ReportExportContext): DocumentFragment {
@@ -370,44 +374,21 @@ export class ReportExportService {
     window.print();
   }
 
+  downloadJson(content: string, fileName: string, options: BlobDownloadOptions = {}): void {
+    triggerSharedBlobDownload(
+      content,
+      'application/json;charset=utf-8',
+      fileName,
+      options.revokeDelayMs !== undefined ? {revokeDelayMs: options.revokeDelayMs} : undefined,
+    );
+  }
+
   downloadBlob(blob: Blob, fileName: string, options: BlobDownloadOptions = {}): void {
-    this.triggerRawBlobDownload(blob, fileName, options);
-  }
-
-  private triggerBlobDownload(content: string, fileName: string, mimeType: string): void {
-    if (typeof document === 'undefined' || typeof URL === 'undefined') {
-      return;
-    }
-    const blob = new Blob([content], {type: mimeType});
-    this.downloadBlob(blob, fileName);
-  }
-
-  private triggerRawBlobDownload(
-    blob: Blob,
-    fileName: string,
-    options: BlobDownloadOptions = {},
-  ): void {
-    if (typeof document === 'undefined' || typeof URL === 'undefined') {
-      return;
-    }
-    const delayMs =
-      typeof options.revokeDelayMs === 'number' &&
-      Number.isFinite(options.revokeDelayMs) &&
-      options.revokeDelayMs >= 0
-        ? options.revokeDelayMs
-        : DEFAULT_BLOB_REVOKE_DELAY_MS;
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement('a');
-    try {
-      anchor.setAttribute('href', url);
-      anchor.setAttribute('download', fileName);
-      document.body.appendChild(anchor);
-      anchor.click();
-    } finally {
-      anchor.remove();
-      globalThis.setTimeout(() => {
-        URL.revokeObjectURL(url);
-      }, delayMs);
-    }
+    triggerSharedBlobDownload(
+      blob,
+      blob.type,
+      fileName,
+      options.revokeDelayMs !== undefined ? {revokeDelayMs: options.revokeDelayMs} : undefined,
+    );
   }
 }

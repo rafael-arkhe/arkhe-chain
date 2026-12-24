@@ -2,22 +2,19 @@
 import Link from 'next/link';
 import { useEffect, useState } from 'react';
 import { api, extractInviteTokenFromHash, validateRecoveryPasswordPair } from '@/lib/client';
-import {
-  generateRegistrationKey,
-  importRegistrationKey,
-  downloadPrivateKey,
-  signPossession,
-  type LocalSigningKey,
-} from '@/lib/credential-keys';
+import { downloadPrivateKey, signPossession } from '@/lib/credential-keys';
+import { useLocalSigningKey } from '@/lib/use-local-signing-key';
 import { Notice, PasswordField, PublicMain } from '@/components/ui';
 
 export default function Recovery() {
   const [token, setToken] = useState('');
-  const [key, setKey] = useState<LocalSigningKey | null>(null);
   const [saved, setSaved] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
+  const signingKey = useLocalSigningKey();
+  const activeError = error || signingKey.error;
+  const isBusy = busy || signingKey.busy;
 
   useEffect(() => {
     const hashToken = extractInviteTokenFromHash(window.location.hash);
@@ -34,20 +31,16 @@ export default function Recovery() {
           Use o código entregue pela governança. Registre sua nova senha e prove posse da chave que
           passará a assinar suas decisões.
         </p>
-        {error ? <Notice error>{error}</Notice> : null}
+        {activeError ? <Notice error>{activeError}</Notice> : null}
         {success ? <Notice>{success}</Notice> : null}
         <button
           className="button secondary"
           type="button"
-          disabled={busy}
+          disabled={isBusy}
           onClick={async () => {
-            try {
-              setKey(await generateRegistrationKey());
-              setSaved(false);
-              setError('');
-            } catch (cause) {
-              setError((cause as Error).message);
-            }
+            setError('');
+            setSaved(false);
+            await signingKey.generate();
           }}
         >
           Gerar nova chave Ed25519
@@ -57,42 +50,37 @@ export default function Recovery() {
           <input
             type="file"
             accept=".pem"
-            disabled={busy}
+            disabled={isBusy}
             onChange={async event => {
               const file = event.target.files?.[0];
               if (!file) return;
+              setError('');
               try {
-                if (file.size > 2048) throw Error('Arquivo de chave muito grande.');
-                setKey(await importRegistrationKey(await file.text()));
-                setSaved(true);
-                setError('');
-              } catch (cause) {
-                setKey(null);
-                setSaved(false);
-                setError((cause as Error).message);
+                const imported = await signingKey.importFile(file);
+                setSaved(Boolean(imported));
               } finally {
                 event.target.value = '';
               }
             }}
           />
         </label>
-        {key?.privatePem ? (
+        {signingKey.privatePem ? (
           <button
             className="button secondary"
             type="button"
-            disabled={busy}
+            disabled={isBusy}
             onClick={() => {
-              downloadPrivateKey(key.privatePem!);
+              downloadPrivateKey(signingKey.privatePem);
               setSaved(true);
             }}
           >
             Baixar e guardar a nova chave privada
           </button>
         ) : null}
-        {key ? (
+        {signingKey.publicKey ? (
           <label>
             Chave pública
-            <textarea readOnly rows={3} value={key.publicKey} />
+            <textarea readOnly rows={3} value={signingKey.publicKey} />
           </label>
         ) : null}
         <form
@@ -104,7 +92,7 @@ export default function Recovery() {
             setError('');
             setSuccess('');
             try {
-              if (!key || !saved) {
+              if (!signingKey.key || !saved) {
                 throw Error(
                   'Importe uma chave ou gere e guarde a nova chave antes de continuar.',
                 );
@@ -128,18 +116,18 @@ export default function Recovery() {
                 targetId: grant.targetId,
                 revision: grant.revision,
                 challenge: grant.challenge,
-                publicKey: key.publicKey,
+                publicKey: signingKey.publicKey,
               });
-              const signature = await signPossession(key.key, statement);
+              const signature = await signPossession(signingKey.key, statement);
               await api('recovery/request', {
                 token: submittedToken,
                 password,
-                publicKey: key.publicKey,
+                publicKey: signingKey.publicKey,
                 signature,
               });
               form.reset();
               setToken('');
-              setKey(null);
+              signingKey.reset();
               setSaved(false);
               setSuccess(
                 'Solicitação enviada. Aguarde a governança conferir sua identidade e aprovar a recuperação.',
@@ -151,7 +139,7 @@ export default function Recovery() {
             }
           }}
         >
-          <fieldset disabled={busy}>
+          <fieldset disabled={isBusy}>
             <label>
               Código de recuperação
               <input
@@ -190,7 +178,7 @@ export default function Recovery() {
                 autoComplete: 'new-password',
               }}
             />
-            <button className="button" disabled={busy || !key || !saved}>
+            <button className="button" disabled={isBusy || !signingKey.key || !saved}>
               {busy ? 'Enviando…' : 'Solicitar recuperação'}
             </button>
           </fieldset>

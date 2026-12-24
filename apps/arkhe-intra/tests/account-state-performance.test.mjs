@@ -17,7 +17,7 @@ execFileSync(process.execPath, [fileURLToPath(new URL('../scripts/setup.mjs', im
 });
 
 const { db, transaction } = await import('../lib/store.mjs');
-const { accounts, AUTH_SWEEP_INTERVAL_MS, login, loginAsync, session } = await import('../lib/auth.mjs');
+const { accounts, AUTH_SWEEP_INTERVAL_MS, login, session } = await import('../lib/auth.mjs');
 const { handle } = await import('../lib/http.mjs');
 const { stateHash } = await import('../lib/account-state.mjs');
 const { verifySignature, verifySignatureCount } = await import('../lib/crypto.mjs');
@@ -95,7 +95,7 @@ test('verifySignature caches valid Ed25519 keys and rejects malformed or non-Ed2
   assert.equal(verifySignature(payload, sig, rsaPem), false);
 });
 
-test('benchmark: 500 steady-state session() calls with 50 enrolled accounts and 200 lifecycle rows run zero Ed25519 verifications', () => {
+test('benchmark: 500 steady-state session() calls with 50 enrolled accounts and 200 lifecycle rows run zero Ed25519 verifications', async () => {
   const enrolled = [];
   for (let i = 0; i < 50; i++) {
     enrolled.push(
@@ -130,7 +130,7 @@ test('benchmark: 500 steady-state session() calls with 50 enrolled accounts and 
     }
   }
 
-  const { token } = login(ownerCred.email, ownerCred.password);
+  const { token } = await login(ownerCred.email, ownerCred.password);
 
   // Warm cache
   const warmUser = session(token);
@@ -165,7 +165,7 @@ test('benchmark: 500 steady-state session() calls with 50 enrolled accounts and 
   assert.ok(medianMs < 5, `expected steady-state median latency < 5ms, got ${medianMs}ms`);
 });
 
-test('incremental revocation and recovery verify only newly appended lifecycle rows and preserve keyHistory', () => {
+test('incremental revocation and recovery verify only newly appended lifecycle rows and preserve keyHistory', async () => {
   const target = enrollAccount({
     id: 'inc-user-1',
     email: 'inc-user-1@example.test',
@@ -174,7 +174,7 @@ test('incremental revocation and recovery verify only newly appended lifecycle r
     password: 'InitialPassword2026!',
   });
 
-  const loggedIn = login(target.email, target.password);
+  const loggedIn = await login(target.email, target.password);
   assert.equal(session(loggedIn.token)?.id, target.id);
 
   // Append 1 revocation row: only 1 Ed25519 verification should run
@@ -205,7 +205,7 @@ test('incremental revocation and recovery verify only newly appended lifecycle r
     action: 'approve-recovery',
     payloadObj: { action: 'recover', publicKey: newKey, salt: newSalt, passwordHash: newPasswordHash },
   });
-  const recoveredLogin = login(target.email, newPassword);
+  const recoveredLogin = await login(target.email, newPassword);
   assert.equal(recoveredLogin.user.id, target.id);
   assert.equal(recoveredLogin.user.publicKey, newKey);
   assert.equal(verifySignatureCount() - countBeforeRecover, 1);
@@ -232,8 +232,8 @@ test('accounts() returns defensive clones so caller mutations cannot corrupt cac
   assert.equal(fresh.keyHistory[0].status, 'revoked');
 });
 
-test('rolled-back transactions never advance or corrupt the cached watermark', () => {
-  const { token } = login(ownerCred.email, ownerCred.password);
+test('rolled-back transactions never advance or corrupt the cached watermark', async () => {
+  const { token } = await login(ownerCred.email, ownerCred.password);
   assert.equal(session(token)?.id, 'owner');
   const beforeCount = accounts().length;
 
@@ -315,7 +315,7 @@ test('tampered lifecycle append is rejected and shrunk lifecycle table resets ca
   assert.equal(verifySignatureCount() - verificationsBefore, 0);
 });
 
-test('in-process edits to accounts.json trigger full cache rebuild and duplicate emails preserve first-match order', () => {
+test('in-process edits to accounts.json trigger full cache rebuild and duplicate emails preserve first-match order', async () => {
   const accountsFile = join(dataDir, 'accounts.json');
   const originalRaw = readFileSync(accountsFile, 'utf8');
   const bootstrap = JSON.parse(originalRaw);
@@ -330,16 +330,59 @@ test('in-process edits to accounts.json trigger full cache rebuild and duplicate
   ];
   writeFileSync(accountsFile, JSON.stringify(updated, null, 2));
 
-  const secondLogin = login('second-author@arkhe.local', authorCred.password);
+  const secondLogin = await login('second-author@arkhe.local', authorCred.password);
   assert.equal(secondLogin.user.id, 'second-author');
 
   // Duplicate email must resolve to the first matching account ('author'), not 'dup-author'
-  const firstMatchLogin = login(author.email, authorCred.password);
+  const firstMatchLogin = await login(author.email, authorCred.password);
   assert.equal(firstMatchLogin.user.id, 'author');
 
   // Restore original accounts.json
   writeFileSync(accountsFile, originalRaw);
   assert.equal(accounts().some(u => u.id === 'second-author'), false);
+});
+
+test('concurrent async login() calls keep the event loop responsive and atomically track failed attempts', async () => {
+  db().exec('DELETE FROM login_attempts');
+
+  // 1. Concorrência de logins válidos: o event loop precisa executar timers
+  // enquanto o scrypt assíncrono roda no threadpool da libuv (falha se usar scryptSync).
+  let timerRanBeforeLoginsSettled = false;
+  let settled = false;
+  const pendingLogins = Promise.all(
+    Array.from({ length: 6 }, () => login(ownerCred.email, ownerCred.password)),
+  ).then(results => {
+    settled = true;
+    return results;
+  });
+  const probeTimer = setTimeout(() => {
+    if (!settled) timerRanBeforeLoginsSettled = true;
+  }, 0);
+  const results = await pendingLogins;
+  clearTimeout(probeTimer);
+
+  assert.equal(
+    timerRanBeforeLoginsSettled,
+    true,
+    'login() deve executar scrypt de forma assíncrona sem bloquear o event loop',
+  );
+  const tokens = new Set(results.map(item => item.token));
+  assert.equal(tokens.size, 6, 'cada login concorrente deve emitir um token de sessão distinto');
+  for (const item of results) {
+    assert.equal(item.user.id, 'owner');
+    assert.equal(session(item.token)?.id, 'owner');
+  }
+
+  // 2. Concorrência de logins inválidos: o contador em login_attempts deve ser
+  // incrementado atomicamente sem perda de atualizações (sem lost update).
+  const targetEmail = 'concurrent-fail@example.test';
+  const failures = await Promise.allSettled(
+    Array.from({ length: 5 }, () => login(targetEmail, 'wrong-password-concurrent')),
+  );
+  assert.equal(failures.every(item => item.status === 'rejected' && item.reason?.status === 401), true);
+  const subject = sha256('login:' + targetEmail);
+  const row = db().prepare('SELECT count FROM login_attempts WHERE subject=?').get(subject);
+  assert.equal(row?.count, 5, 'tentativas concorrentes inválidas não podem sofrer lost update');
 });
 
 async function withRealIntraServer(fn) {
@@ -496,14 +539,18 @@ test('POST /api/login does not block concurrent /api/health timer ticks on the e
   // Verify expiration sweeps are throttled to at most once per AUTH_SWEEP_INTERVAL_MS per connection.
   const conn = db();
   const expiredSubject = sha256('login:expired-sweep-probe@example.test');
+  const ownerSubject = sha256(`login:${ownerCred.email}`);
   const expiredToken = 'a'.repeat(64);
   const expiredHash = sha256(expiredToken);
   conn.prepare('INSERT OR REPLACE INTO login_attempts(subject, count, until_ms) VALUES(?,?,?)').run(expiredSubject, 3, Date.now() - 10_000);
+  conn.prepare('INSERT OR REPLACE INTO login_attempts(subject, count, until_ms) VALUES(?,?,?)').run(ownerSubject, 2, Date.now() + 60_000);
   conn.prepare('INSERT OR REPLACE INTO sessions(hash, user_id, expires) VALUES(?,?,?)').run(expiredHash, 'owner', Date.now() - 10_000);
 
-  // Within the 60s window since the previous sweep, loginAsync must not execute opportunistic expiry DELETEs.
-  const authResult = await loginAsync(ownerCred.email, ownerCred.password);
+  // Within the 60s window since the previous sweep, login must not execute opportunistic expiry DELETEs,
+  // while still unconditionally clearing the authenticated subject's own login_attempts row.
+  const authResult = await login(ownerCred.email, ownerCred.password);
   assert.equal(authResult.user.id, 'owner');
+  assert.equal(conn.prepare('SELECT subject FROM login_attempts WHERE subject=?').get(ownerSubject), undefined, 'successful login must unconditionally clear subject login_attempts');
   assert.ok(conn.prepare('SELECT subject FROM login_attempts WHERE subject=?').get(expiredSubject), 'expired login_attempts row should be retained within sweep throttle window');
   assert.ok(conn.prepare('SELECT hash FROM sessions WHERE hash=?').get(expiredHash), 'expired sessions row should be retained within sweep throttle window');
   // Expired session must still fail closed on lookup.

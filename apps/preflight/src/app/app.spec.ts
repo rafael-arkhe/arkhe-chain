@@ -1,12 +1,13 @@
 import {LiveAnnouncer} from '@angular/cdk/a11y';
 import {TestBed} from '@angular/core/testing';
 import {vi} from 'vitest';
-import {App} from './app';
+import {App, MAX_LEDGER_JSON_BYTES} from './app';
 import {ArkheVerifierService} from './services/arkhe-verifier.service';
 import {sha256Sync} from './services/crypto-utils';
 import {PreflightVerificationReport} from './models/arkhe.types';
 import {PREFLIGHT_VERSION} from './preflight-version';
 import {buildTestC2paJumbfSuperbox, wrapInWav} from './services/jumbf-c2pa-scanner.spec';
+import {ReportExportService} from './services/report-export.service';
 
 const flushMicrotasks = () => new Promise<void>(resolve => setTimeout(resolve, 0));
 
@@ -88,6 +89,99 @@ describe('App (Arkhe Preflight Studio)', () => {
 
     expect(el.querySelector('[data-testid="top-error-banner"]')).toBeNull();
     expect(el.querySelector('[data-testid="top-error-retry-btn"]')).toBeNull();
+  });
+
+  it('keeps top-error-banner in normal document flow and enforces responsive sticky header and scroll-padding-top (WCAG 2.2 SC 2.4.11 / SC 1.4.10)', async () => {
+    const fsModule = 'node:fs';
+    const pathModule = 'node:path';
+    const {existsSync, readFileSync} = (await import(/* @vite-ignore */ fsModule)) as {
+      existsSync: (filePath: string) => boolean;
+      readFileSync: (filePath: string, encoding: string) => string;
+    };
+    const {resolve} = (await import(/* @vite-ignore */ pathModule)) as {
+      resolve: (...segments: string[]) => string;
+    };
+    const cwd = (globalThis as unknown as {process: {cwd: () => string}}).process.cwd();
+    const directCssPath = resolve(cwd, 'src/app/app.css');
+    const appCssPath = existsSync(directCssPath) ? directCssPath : resolve(cwd, 'apps/preflight/src/app/app.css');
+    const appCss = readFileSync(appCssPath, 'utf-8');
+
+    // app.css must not pin [data-testid='top-error-banner'] with position: fixed
+    expect(appCss).not.toMatch(/top-error-banner[\s\S]*?position\s*:\s*fixed/i);
+
+    // app.css must define responsive .preflight-sticky-header and #preflight-main scroll-padding-top
+    expect(appCss).toMatch(/\.preflight-sticky-header\s*\{[^}]*position\s*:\s*static\s*;/i);
+    expect(appCss).toMatch(
+      /@media\s*\(\s*min-height\s*:\s*500px\s*\)\s*and\s*\(\s*min-width\s*:\s*640px\s*\)\s*\{[\s\S]*?\.preflight-sticky-header\s*\{[^}]*position\s*:\s*sticky\s*;[^}]*top\s*:\s*0\s*;/i
+    );
+    expect(appCss).toMatch(/#preflight-main\s*\{[^}]*scroll-padding-top\s*:/i);
+
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
+    app.verificationError.set('Erro simulado para validar fluxo sem sobreposição');
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const header = el.querySelector('header') as HTMLElement | null;
+    expect(header).toBeTruthy();
+    expect(header!.classList.contains('preflight-sticky-header')).toBe(true);
+    expect(header!.classList.contains('sticky')).toBe(false);
+    expect(header!.classList.contains('top-0')).toBe(false);
+
+    const main = el.querySelector('main#preflight-main') as HTMLElement | null;
+    const banner = main?.querySelector('[data-testid="top-error-banner"]') as HTMLElement | null;
+    expect(banner).toBeTruthy();
+    expect(banner!.classList.contains('fixed')).toBe(false);
+    expect(banner!.classList.contains('z-50')).toBe(false);
+
+    // All decorative mat-icon elements in header and top-error-banner must have aria-hidden="true"
+    const headerIcons = Array.from(header!.querySelectorAll('mat-icon'));
+    expect(headerIcons.length).toBeGreaterThanOrEqual(4);
+    for (const icon of headerIcons) {
+      expect(icon.getAttribute('aria-hidden')).toBe('true');
+    }
+
+    const bannerIcons = Array.from(banner!.querySelectorAll('mat-icon'));
+    expect(bannerIcons.length).toBe(3);
+    for (const icon of bannerIcons) {
+      expect(icon.getAttribute('aria-hidden')).toBe('true');
+    }
+  });
+
+  it('dismisses verificationError on Escape when no modal is open, and closes check modal first when both are active', async () => {
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
+
+    app.setTab('matrix');
+    app.verificationError.set('Falha de verificação ativa');
+    app.selectedCheck.set({
+      id: 'I5',
+      name: 'Validade On-Chain',
+      result: 'FAIL',
+      detail: 'Transação não encontrada no RPC.',
+      severity: 'hard',
+      category: 'solana'
+    });
+    fixture.detectChanges();
+
+    // First Escape closes the modal without clearing verificationError()
+    document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
+    fixture.detectChanges();
+    expect(app.selectedCheck()).toBeNull();
+    expect(app.verificationError()).toBe('Falha de verificação ativa');
+    expect(fixture.nativeElement.querySelector('[data-testid="top-error-banner"]')).toBeTruthy();
+
+    // Second Escape (with selectedCheck() === null) clears verificationError()
+    document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
+    fixture.detectChanges();
+    expect(app.verificationError()).toBeNull();
+    expect(fixture.nativeElement.querySelector('[data-testid="top-error-banner"]')).toBeNull();
   });
 
   it('hashes uploaded audio buffer once and triggers zero buffer hashes on policy and C2PA toggles', async () => {
@@ -743,6 +837,146 @@ describe('App (Arkhe Preflight Studio)', () => {
     expect(ok).toBe(false);
     expect(app.jsonError()).toContain('duplicate');
     expect(app.currentLedger().target_a.title).toBe('Sinfonia Importada via Drop');
+  });
+
+  it('rejects empty or oversized ledger JSON files before reading', async () => {
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
+
+    const initialTitle = app.currentLedger().target_a.title;
+
+    const emptyTextSpy = vi.fn(async () => '');
+    const emptyFile = {
+      name: 'empty-ledger.json',
+      type: 'application/json',
+      size: 0,
+      text: emptyTextSpy,
+    } as unknown as File;
+
+    const emptyOk = await app.importLedgerJsonFile(emptyFile);
+    expect(emptyOk).toBe(false);
+    expect(emptyTextSpy).not.toHaveBeenCalled();
+    expect(app.jsonError()).toContain('vazio');
+    expect(app.currentLedger().target_a.title).toBe(initialTitle);
+
+    const oversizedTextSpy = vi.fn(async () => '{}');
+    const oversizedFile = {
+      name: 'huge-ledger.json',
+      type: 'application/json',
+      size: MAX_LEDGER_JSON_BYTES + 1,
+      text: oversizedTextSpy,
+    } as unknown as File;
+
+    const oversizedOk = await app.importLedgerJsonFile(oversizedFile);
+    expect(oversizedOk).toBe(false);
+    expect(oversizedTextSpy).not.toHaveBeenCalled();
+    expect(app.jsonError()).toContain('5 MB');
+    expect(app.currentLedger().target_a.title).toBe(initialTitle);
+  });
+
+  it('rejects oversized ledger JSON files before reading content and preserves currentLedger', async () => {
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
+
+    const previousLedger = app.currentLedger();
+    const textSpy = vi.fn(async () => '{}');
+    const hugeFile = {
+      name: 'ledger-gigante.json',
+      type: 'application/json',
+      size: MAX_LEDGER_JSON_BYTES + 1,
+      text: textSpy,
+    } as unknown as File;
+
+    const ok = await app.importLedgerJsonFile(hugeFile);
+    expect(ok).toBe(false);
+    expect(textSpy).not.toHaveBeenCalled();
+    expect(app.currentLedger()).toBe(previousLedger);
+    expect(app.jsonError()).toContain('ledger-gigante.json');
+    expect(app.jsonError()).toContain('excede o limite máximo');
+  });
+
+  it('unifies pt-BR JSON syntax error messages across importLedgerJsonFile, onJsonEditorChange, and formatJson while rejecting duplicate keys', async () => {
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
+
+    const invalidSyntax = '{invalid json';
+    const invalidFile = {
+      name: 'broken.json',
+      type: 'application/json',
+      size: invalidSyntax.length,
+      text: async () => invalidSyntax,
+    } as unknown as File;
+
+    const imported = await app.importLedgerJsonFile(invalidFile);
+    expect(imported).toBe(false);
+    const importError = app.jsonError() ?? '';
+    expect(importError).toContain('Erro ao importar broken.json: JSON inválido:');
+    expect(importError).not.toMatch(/SyntaxError|Unexpected token|Expected property name/i);
+
+    app.onJsonEditorChange(invalidSyntax);
+    const editorError = app.jsonError() ?? '';
+    expect(editorError).toMatch(/^JSON inválido:/);
+    expect(editorError).not.toMatch(/SyntaxError|Unexpected token|Expected property name/i);
+    expect(importError).toBe(`Erro ao importar broken.json: ${editorError}`);
+
+    app.formatJson();
+    const formatError = app.jsonError() ?? '';
+    expect(formatError).toBe(editorError);
+
+    // Duplicate keys must also be rejected in formatJson with pt-BR error
+    app.rawJsonString.set('{"target_a":{"title":"A"},"target_a":{"title":"B"}}');
+    app.formatJson();
+    expect(app.jsonError()).toBe('Chave JSON duplicada: "target_a".');
+  });
+
+  it('downloadLedgerJson delegates to ReportExportService.downloadJson using Blob URL and async revocation instead of data: URI', async () => {
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
+
+    vi.useFakeTimers();
+    const exporter = TestBed.inject(ReportExportService);
+    const downloadJsonSpy = vi.spyOn(exporter, 'downloadJson');
+    const createdBlobs: Blob[] = [];
+    vi.spyOn(URL, 'createObjectURL').mockImplementation(obj => {
+      createdBlobs.push(obj as Blob);
+      return 'blob:ledger-download';
+    });
+    const revokeSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
+    let capturedHref = '';
+    let capturedDownload = '';
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      capturedHref = this.getAttribute('href') ?? '';
+      capturedDownload = this.getAttribute('download') ?? '';
+    });
+
+    app.downloadLedgerJson();
+
+    expect(downloadJsonSpy).toHaveBeenCalledTimes(1);
+    expect(downloadJsonSpy).toHaveBeenCalledWith(
+      app.rawJsonString(),
+      expect.stringMatching(/^arkhe_ledger_.*_v.*\.json$/),
+    );
+    expect(createdBlobs).toHaveLength(1);
+    expect(createdBlobs[0].type).toContain('application/json');
+    expect(capturedHref).toBe('blob:ledger-download');
+    expect(capturedHref.startsWith('data:')).toBe(false);
+    expect(capturedDownload).toMatch(/^arkhe_ledger_.*\.json$/);
+    expect(revokeSpy).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(1000);
+    expect(revokeSpy).toHaveBeenCalledWith('blob:ledger-download');
   });
 
   it('detects embedded JUMBF C2PA metadata on uploaded WAV, marks I10vA WARN (never trusted), and exposes CLI download', async () => {
@@ -1547,7 +1781,7 @@ describe('App (Arkhe Preflight Studio)', () => {
     app.exportVerificationReport('csv');
     app.downloadLedgerJson();
 
-    expect(blobs).toHaveLength(2);
+    expect(blobs).toHaveLength(3);
     expect(clickSpy).toHaveBeenCalledTimes(3);
 
     const readBlobText = (blob: Blob): Promise<string> =>
@@ -1557,6 +1791,9 @@ describe('App (Arkhe Preflight Studio)', () => {
         reader.onerror = () => reject(reader.error);
         reader.readAsText(blob);
       });
+
+    expect(blobs[2].type).toContain('application/json');
+    expect(await readBlobText(blobs[2])).toBe(app.rawJsonString());
 
     const report = app.verificationReport()!;
     const exportedJson = JSON.parse(await readBlobText(blobs[0])) as PreflightVerificationReport;

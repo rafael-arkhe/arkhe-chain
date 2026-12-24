@@ -14,13 +14,27 @@ pub use agi_gate::{
     AgiAuthorizationMetrics, AgiGateBackendKind, AgiGateBinding, AgiGateError, AgiInvariantGate,
 };
 use arkhe_core::{
+    canonical::encode_value,
     enforcement::{
         AuthorityOrigin, ConstitutionalContext, ConstitutionalEnforcer, ConstitutionalSignals,
         ConstitutionalVerdict, EpistemicClass, OperationClass,
     },
+    evidence::EvidenceEnvelope,
+    photonic::{
+        ExecutionHandle, FinalityReceipt, GnmiTelemetrySample, OpticalCandidateAct,
+        OpticalIoFingerprint, OpticalTelemetry, PhotonicDegradationTier, PhotonicEvidenceProvider,
+        PhotonicEvidenceRecord, PhotonicExecutionOutcome, PhotonicFinalityError,
+        PhotonicFinalitySink, PhotonicGovernedOutcome, PhotonicH5BundleV1, PhotonicH5GnmiView,
+        PhotonicH5IoFingerprintView, PhotonicH5ReceiptView, PhotonicH5Ring6ChainView,
+        PhotonicH5V1EnvelopeView, PhotonicPolicyEnvelope, PhotonicRejectionCode, RevocationState,
+        GNMI_TELEMETRY_CADENCE_MS, PHOTONIC_H5_ANCHOR_DOMAIN, PHOTONIC_H5_BUNDLE_SCHEMA,
+        PHOTONIC_H5_DEFAULT_PROFILE, PHOTONIC_RING6_CHAIN_DOMAIN, PHOTONIC_V1_H5_EVIDENCE_DOMAIN,
+        PHOTONIC_V1_H5_RECONCILIATION_ROUTE, RING6_PHOTONIC_ESCALATION_PATH,
+        RING6_PHOTONIC_L2_L3_ESCALATION_PATH,
+    },
     work::{WorkIntent, WorkIntentType},
     worker::WorkerExecutionRecord,
-    ArkheInvariant, Digest32, VerificationOutcome,
+    ArkheInvariant, CanonicalEncode, Digest32, VerificationOutcome,
 };
 pub use arkhe_gate::{Capability, Decision as GateDecision, DenyReason, Gate as CapabilityGate};
 use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
@@ -66,10 +80,10 @@ pub use safety_lease::{
     DEFAULT_SAFETY_LEASE_BUS_PATH, EVM_HEARTBEAT_PROOF_DOMAIN, GOLDEN_VECTORS_V2_JSON,
     SAFETY_EPOCH_LEASE_DOMAIN, SAFETY_EPOCH_LEASE_VERSION, SAFETY_LEASE_BUS_PATH_ENV,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::{
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -81,6 +95,20 @@ pub const SAFETY_DAEMON_TIMEOUT_MS_ENV: &str = "ARKHE_SAFETY_DAEMON_TIMEOUT_MS";
 
 /// Timeout padrão (500 ms) para verificação de capacidade via IPC antes de falhar fechado.
 pub const DEFAULT_SAFETY_IPC_TIMEOUT_MS: u64 = 500;
+
+/// Tipo de evento canônico `V1`/`H5` para escalonamento de bias drift TFLN em Ring 6.
+pub const PHOTONIC_RING6_BIAS_DRIFT_EVENT: &str = "photonic.ring6.bias_drift_escalation";
+
+/// Registro de escalonamento fotônico em Ring 6 vinculado à folha ancorada no log `V1`/`H5` MMR.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PhotonicRing6Escalation {
+    /// Novo `Candidate Act` emitido para governança explícita em Ring 6.
+    pub act: OpticalCandidateAct,
+    /// Hash BLAKE3 (32 bytes) do `EvidenceEnvelope` `V1`/`H5` ancorado no `MmrLog`.
+    pub evidence_hash: [u8; 32],
+    /// Índice da folha correspondente no `MmrLog` (`Frontier`) `V1`/`H5`.
+    pub mmr_leaf_index: u64,
+}
 
 /// Trait assíncrono de verificação de capacidade externa (ex.: `arkhe-safety-daemon` via IPC).
 #[async_trait::async_trait]
@@ -362,6 +390,14 @@ pub struct ContainmentGate<R: PolicyResolver> {
     matrix_completeness: Result<(), MatrixCompletenessError>,
     attestation_verifying_key: Option<ed25519_dalek::VerifyingKey>,
     max_attestation_window_secs: i64,
+    photonic_finality_sink: Option<Arc<dyn PhotonicFinalitySink>>,
+    photonic_evidence_provider: Option<Arc<dyn PhotonicEvidenceProvider>>,
+    photonic_evidence_signer: Option<Arc<ed25519_dalek::SigningKey>>,
+    photonic_mmr_frontier: Arc<Mutex<arkhe_verify_core::rbb::mmr::Frontier>>,
+    photonic_evidence_records: Arc<Mutex<Vec<PhotonicEvidenceRecord>>>,
+    consumed_photonic_handles: Arc<Mutex<HashSet<String>>>,
+    consumed_photonic_nonces: Arc<Mutex<HashSet<String>>>,
+    ring6_photonic_escalations: Arc<Mutex<Vec<PhotonicRing6Escalation>>>,
 }
 
 impl<R: PolicyResolver> ContainmentGate<R> {
@@ -421,6 +457,16 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             matrix_completeness,
             attestation_verifying_key: None,
             max_attestation_window_secs: attestation::DEFAULT_ATTESTATION_WINDOW_SECS,
+            photonic_finality_sink: None,
+            photonic_evidence_provider: None,
+            photonic_evidence_signer: None,
+            photonic_mmr_frontier: Arc::new(Mutex::new(
+                arkhe_verify_core::rbb::mmr::Frontier::default(),
+            )),
+            photonic_evidence_records: Arc::new(Mutex::new(Vec::new())),
+            consumed_photonic_handles: Arc::new(Mutex::new(HashSet::new())),
+            consumed_photonic_nonces: Arc::new(Mutex::new(HashSet::new())),
+            ring6_photonic_escalations: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -523,6 +569,914 @@ impl<R: PolicyResolver> ContainmentGate<R> {
     /// Read-only access to the attached canonical `SafetyPlaneClient`.
     pub fn safety_plane_client(&self) -> &Arc<dyn SafetyPlaneClient> {
         &self.safety_plane_client
+    }
+
+    /// Acopla o [`PhotonicFinalitySink`] ao `ActionGate` (`ContainmentGate`) existente,
+    /// sem criar motor de decisão paralelo.
+    pub fn with_photonic_finality_sink(mut self, sink: Arc<dyn PhotonicFinalitySink>) -> Self {
+        self.photonic_finality_sink = Some(sink);
+        self
+    }
+
+    /// Acesso somente leitura ao [`PhotonicFinalitySink`] acoplado ao `ActionGate`.
+    pub fn photonic_finality_sink(&self) -> Option<&Arc<dyn PhotonicFinalitySink>> {
+        self.photonic_finality_sink.as_ref()
+    }
+
+    /// Acopla o [`PhotonicEvidenceProvider`] (stream gNMI 100 ms + network tap de I/O) ao `ContainmentGate`.
+    pub fn with_photonic_evidence_provider(
+        mut self,
+        provider: Arc<dyn PhotonicEvidenceProvider>,
+    ) -> Self {
+        self.photonic_evidence_provider = Some(provider);
+        self
+    }
+
+    /// Configura a chave de assinatura Ed25519 usada para selar registros `V1`/`H5` fotônicos.
+    pub fn with_photonic_evidence_signer(mut self, signer: ed25519_dalek::SigningKey) -> Self {
+        self.photonic_evidence_signer = Some(Arc::new(signer));
+        self
+    }
+
+    /// Retorna a chave pública Ed25519 configurada para assinar evidências fotônicas `V1`/`H5`,
+    /// ou `None` quando o assinador ainda não foi explicitamente configurado.
+    pub fn photonic_evidence_verifying_key(&self) -> Option<ed25519_dalek::VerifyingKey> {
+        self.photonic_evidence_signer
+            .as_ref()
+            .map(|signer| signer.verifying_key())
+    }
+
+    /// Retorna a chave pública Ed25519 (hex minúsculo de 64 chars) que assina a evidência fotônica `V1`/`H5`,
+    /// ou `None` quando o assinador não está configurado.
+    pub fn photonic_verifying_key_hex(&self) -> Option<String> {
+        self.photonic_evidence_verifying_key()
+            .map(|vk| hex::encode(vk.as_bytes()))
+    }
+
+    /// Retorna os registros de evidência fotônica `V1`/`H5` gravados no `MmrLog` (`Frontier`).
+    pub fn photonic_evidence_records(&self) -> Vec<PhotonicEvidenceRecord> {
+        self.photonic_evidence_records
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    /// Retorna a raiz atual do `MmrLog` (`Frontier`) de evidência fotônica `V1`/`H5`, se houver folhas.
+    pub fn photonic_mmr_root(&self) -> Option<Digest32> {
+        self.photonic_mmr_frontier
+            .lock()
+            .ok()
+            .and_then(|frontier| frontier.root().ok())
+            .map(Digest32::new)
+    }
+
+    /// Retorna os escalonamentos registrados em Ring 6 (ex.: desvio TFLN ou `PHOT-I12` fora do envelope),
+    /// vinculados às respectivas folhas ancoradas no log `V1`/`H5` MMR.
+    pub fn ring6_photonic_escalations(&self) -> Vec<PhotonicRing6Escalation> {
+        self.ring6_photonic_escalations
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_photonic_v1_h5_evidence(
+        &self,
+        kind: &str,
+        act: &OpticalCandidateAct,
+        envelope: &PhotonicPolicyEnvelope,
+        gnmi_sample: &GnmiTelemetrySample,
+        io_fingerprint: Option<&OpticalIoFingerprint>,
+        receipt: Option<&FinalityReceipt>,
+        ring6_escalation_tier: Option<PhotonicDegradationTier>,
+    ) -> Result<PhotonicEvidenceRecord, PhotonicFinalityError> {
+        use ed25519_dalek::Signer as _;
+
+        let signer = self.photonic_evidence_signer.as_ref().ok_or_else(|| {
+            PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedInvalidReceipt,
+                "FAIL_CLOSED: assinador Ed25519 de evidência fotônica V1/H5 não configurado no ContainmentGate",
+            )
+        })?;
+
+        let act_digest = act.digest();
+        let sample_digest = gnmi_sample.digest();
+        let receipt_digest_hex = receipt.map(|r| r.digest().to_hex());
+        let io_fp_digest_hex = io_fingerprint.map(|fp| fp.digest().to_hex());
+        let tier_str = ring6_escalation_tier.map(PhotonicDegradationTier::as_str);
+
+        let payload_bytes = encode_value(&serde_json::json!({
+            "kind": kind,
+            "act_digest": act_digest.to_hex(),
+            "policy_epoch": envelope.current_policy_epoch,
+            "safety_plane_epoch": envelope.safety_plane_epoch,
+            "gnmi_sample_digest": sample_digest.to_hex(),
+            "io_fingerprint_digest": io_fp_digest_hex,
+            "receipt_digest": receipt_digest_hex,
+            "ring6_escalation_tier": tier_str,
+            "reconciliation_route": PHOTONIC_V1_H5_RECONCILIATION_ROUTE,
+        }));
+        let payload_digest = Digest32::blake3(PHOTONIC_V1_H5_EVIDENCE_DOMAIN, &payload_bytes);
+        let policy_digest = Digest32::blake3(
+            PHOTONIC_V1_H5_EVIDENCE_DOMAIN,
+            &encode_value(&serde_json::json!({
+                "current_policy_epoch": envelope.current_policy_epoch,
+                "safety_plane_epoch": envelope.safety_plane_epoch,
+                "wavelength_id": envelope.wavelength_id,
+                "switch_port": envelope.switch_port,
+            })),
+        );
+
+        let mut causal_parents = vec![sample_digest];
+        if let Some(r) = receipt {
+            causal_parents.push(r.digest());
+        }
+        if let Some(fp) = io_fingerprint {
+            causal_parents.push(fp.digest());
+        }
+
+        let record_hash = Digest32::blake3(
+            PHOTONIC_V1_H5_EVIDENCE_DOMAIN,
+            &encode_value(&serde_json::json!({
+                "kind": kind,
+                "subject": act_digest.to_hex(),
+                "payload_digest": payload_digest.to_hex(),
+                "policy_digest": policy_digest.to_hex(),
+                "causal_parents": causal_parents.iter().map(Digest32::to_hex).collect::<Vec<_>>(),
+            })),
+        );
+
+        let v1_envelope = EvidenceEnvelope {
+            record_hash,
+            kind: kind.to_string(),
+            subject: act_digest,
+            payload_digest,
+            policy_digest: Some(policy_digest),
+            causal_parents,
+        };
+
+        let (mmr_leaf_index, mmr_root) = {
+            let mut frontier = self.photonic_mmr_frontier.lock().map_err(|_| {
+                PhotonicFinalityError::new(
+                    PhotonicRejectionCode::RejectedInvalidReceipt,
+                    "lock do MmrLog fotônico envenenado (fail-closed)",
+                )
+            })?;
+            let leaf_index = frontier.append(record_hash.as_bytes()).map_err(|err| {
+                PhotonicFinalityError::new(
+                    PhotonicRejectionCode::RejectedInvalidReceipt,
+                    format!("falha ao anexar folha V1/H5 no MmrLog: {err}"),
+                )
+            })?;
+            let root = frontier.root().map_err(|err| {
+                PhotonicFinalityError::new(
+                    PhotonicRejectionCode::RejectedInvalidReceipt,
+                    format!("falha ao calcular raiz H5 no MmrLog: {err}"),
+                )
+            })?;
+            (leaf_index, Digest32::new(root))
+        };
+
+        let h5_anchor_bytes = encode_value(&serde_json::json!({
+            "v1_record_hash": record_hash.to_hex(),
+            "mmr_leaf_index": mmr_leaf_index,
+            "mmr_root": mmr_root.to_hex(),
+            "policy_epoch": envelope.current_policy_epoch,
+            "safety_plane_epoch": envelope.safety_plane_epoch,
+            "reconciliation_route": PHOTONIC_V1_H5_RECONCILIATION_ROUTE,
+        }));
+        let h5_root = Digest32::blake3(PHOTONIC_H5_ANCHOR_DOMAIN, &h5_anchor_bytes);
+
+        let signature = signer.sign(&h5_anchor_bytes);
+        let record = PhotonicEvidenceRecord {
+            envelope: v1_envelope,
+            mmr_leaf_index,
+            mmr_root,
+            h5_root,
+            gnmi_sample: gnmi_sample.clone(),
+            io_fingerprint: io_fingerprint.cloned(),
+            ring6_escalation_tier,
+            signature_hex: hex::encode(signature.to_bytes()),
+            public_key_hex: hex::encode(signer.verifying_key().as_bytes()),
+        };
+
+        let mut records = self.photonic_evidence_records.lock().map_err(|_| {
+            PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedInvalidReceipt,
+                "lock do histórico de evidência V1/H5 fotônico envenenado (fail-closed)",
+            )
+        })?;
+        records.push(record.clone());
+        Ok(record)
+    }
+
+    /// Avalia e efetiva um [`OpticalCandidateAct`] com fluxo completo fail-closed de evidência:
+    /// telemetria gNMI (100 ms), tripwire `PHOT-I12` (`pre-FEC BER` >1 década/dia -> `L2`/`L3`),
+    /// `ActionGate` + `SafetyPlane` + `PhotonicFinalitySink` (`ExecutionHandle` `SINGLE_USE` ->
+    /// `FinalityReceipt`) e reconciliação de fingerprint de I/O (network tap) em `V1`/`H5`.
+    pub async fn authorize_photonic_act_with_evidence(
+        &self,
+        act: &OpticalCandidateAct,
+        envelope: &PhotonicPolicyEnvelope,
+    ) -> Result<PhotonicGovernedOutcome, PhotonicFinalityError> {
+        // Passo 1 (fail-closed): exigir stream gNMI ativo e dentro da cadência de 100 ms.
+        let provider = self.photonic_evidence_provider.as_ref().ok_or_else(|| {
+            PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedTelemetryMissing,
+                "PhotonicEvidenceProvider (stream gNMI 100 ms) não acoplado ao ActionGate",
+            )
+        })?;
+        let Some(gnmi_sample) = provider.latest_gnmi_sample(act, envelope)? else {
+            return Err(PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedTelemetryMissing,
+                "stream gNMI (100 ms) desligado ou sem amostra disponível (fail-closed)",
+            ));
+        };
+        gnmi_sample.validate_freshness(envelope.now_ns)?;
+
+        // Passo 1-bis (fail-closed): exigir assinador Ed25519 explicitamente configurado antes de qualquer efetivação.
+        if self.photonic_evidence_signer.is_none() {
+            return Err(PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedInvalidReceipt,
+                "FAIL_CLOSED: assinador Ed25519 de evidência fotônica V1/H5 não configurado no ContainmentGate",
+            ));
+        }
+
+        // Passo 2 (fail-closed): tripwire PHOT-I12 (pre-FEC BER trending >1 década/dia -> L2/L3).
+        if let Some(tier) = gnmi_sample.evaluate_prefec_ber_tripwire() {
+            let escalation_act = act.ring6_link_degradation_escalation(
+                tier,
+                gnmi_sample.pre_fec_ber_e12,
+                gnmi_sample.baseline_ber_e12,
+                envelope.now_ns,
+            );
+            let evidence = self.append_photonic_v1_h5_evidence(
+                "photonic.tripwire.phot_i12_escalation",
+                act,
+                envelope,
+                &gnmi_sample,
+                None,
+                None,
+                Some(tier),
+            )?;
+            {
+                let mut ring6 = self.ring6_photonic_escalations.lock().map_err(|_| {
+                    PhotonicFinalityError::new(
+                        PhotonicRejectionCode::RejectedInvalidReceipt,
+                        "lock do registrador Ring 6 envenenado (fail-closed)",
+                    )
+                })?;
+                ring6.push(PhotonicRing6Escalation {
+                    act: escalation_act.clone(),
+                    evidence_hash: *evidence.envelope.record_hash.as_bytes(),
+                    mmr_leaf_index: evidence.mmr_leaf_index,
+                });
+            }
+            return Err(PhotonicFinalityError::with_link_degradation_escalation(
+                format!(
+                    "PHOT-I12 disparado: pre-FEC BER trending >1 década/dia (baseline={} atual={} janela={}s); escalado para {} em {}",
+                    gnmi_sample.baseline_ber_e12,
+                    gnmi_sample.pre_fec_ber_e12,
+                    gnmi_sample.observation_window_secs,
+                    tier.as_str(),
+                    RING6_PHOTONIC_L2_L3_ESCALATION_PATH
+                ),
+                tier,
+                escalation_act,
+            ));
+        }
+
+        // Passo 3: reutilizar integralmente ActionGate + SafetyPlane + Ring 6 + PhotonicFinalitySink.
+        let telemetry = gnmi_sample.to_optical_telemetry();
+        let outcome = self
+            .authorize_photonic_act_inner(act, envelope, Some(&telemetry), Some(&gnmi_sample))
+            .await?;
+
+        // Passo 4 (fail-closed): reconciliar fingerprint de I/O (network tap) contra egresso autorizado.
+        let Some(io_fingerprint) =
+            provider.capture_io_fingerprint(act, envelope, &outcome.receipt)?
+        else {
+            self.append_photonic_v1_h5_evidence(
+                "photonic.io_fingerprint.missing",
+                act,
+                envelope,
+                &gnmi_sample,
+                None,
+                Some(&outcome.receipt),
+                None,
+            )?;
+            return Err(PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedFingerprintMismatch,
+                "fingerprint de I/O (network tap) ausente para reconciliação em V1/H5",
+            ));
+        };
+        if let Err(err) = io_fingerprint.verify_reconciliation(act, envelope, &outcome.receipt) {
+            self.append_photonic_v1_h5_evidence(
+                "photonic.io_fingerprint.mismatch",
+                act,
+                envelope,
+                &gnmi_sample,
+                Some(&io_fingerprint),
+                Some(&outcome.receipt),
+                None,
+            )?;
+            return Err(err);
+        }
+
+        // Passo 5: persistir EvidenceEnvelope encadeado no MmrLog (V1/H5) com assinatura Ed25519.
+        let evidence = self.append_photonic_v1_h5_evidence(
+            "photonic.finality.v1_h5",
+            act,
+            envelope,
+            &gnmi_sample,
+            Some(&io_fingerprint),
+            Some(&outcome.receipt),
+            None,
+        )?;
+
+        Ok(PhotonicGovernedOutcome {
+            handle: outcome.handle,
+            receipt: outcome.receipt,
+            gnmi_sample,
+            io_fingerprint,
+            evidence,
+        })
+    }
+
+    /// Exporta um [`PhotonicH5BundleV1`] canônico e assinado com Ed25519 para verificação
+    /// independente pelo verificador externo standalone (`scripts/verify_photonic_receipt_v1_h5.py`).
+    pub fn export_photonic_h5_bundle(
+        &self,
+        act: &OpticalCandidateAct,
+        envelope: &PhotonicPolicyEnvelope,
+        governed: &PhotonicGovernedOutcome,
+    ) -> Result<PhotonicH5BundleV1, PhotonicFinalityError> {
+        use ed25519_dalek::Signer as _;
+
+        let signer = self.photonic_evidence_signer.as_ref().ok_or_else(|| {
+            PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedInvalidReceipt,
+                "FAIL_CLOSED: assinador Ed25519 de evidência fotônica V1/H5 não configurado para exportar pacote H5",
+            )
+        })?;
+
+        let act_digest_hex = act.digest().to_hex();
+        let receipt_digest_hex = governed.receipt.digest().to_hex();
+        let sample_digest_hex = governed.gnmi_sample.digest().to_hex();
+        let fingerprint_digest_hex = governed.io_fingerprint.digest().to_hex();
+
+        let finality_receipt = PhotonicH5ReceiptView {
+            act_id: governed.receipt.act_id.clone(),
+            handle_id: governed.receipt.handle_id.clone(),
+            policy_epoch: governed.receipt.policy_epoch,
+            safety_plane_epoch: governed.receipt.safety_plane_epoch,
+            route_commitment_hex: governed.receipt.route_commitment.to_hex(),
+            wavelength_id: governed.receipt.wavelength_id.clone(),
+            switch_port: governed.receipt.switch_port.clone(),
+            route: governed.receipt.route.clone(),
+            tenant: governed.receipt.tenant.clone(),
+            issued_at_ns: governed.receipt.issued_at_ns,
+        };
+
+        let gnmi_evidence = PhotonicH5GnmiView {
+            stream_id: governed.gnmi_sample.stream_id.clone(),
+            cadence_ms: governed.gnmi_sample.cadence_ms,
+            sampled_at_ns: governed.gnmi_sample.sampled_at_ns,
+            observed_at_now_ns: envelope.now_ns,
+            pre_fec_ber_e12: governed.gnmi_sample.pre_fec_ber_e12,
+            baseline_ber_e12: governed.gnmi_sample.baseline_ber_e12,
+            observation_window_secs: governed.gnmi_sample.observation_window_secs,
+            tfln_bias_drift_mv: governed.gnmi_sample.tfln_bias_drift_mv,
+            max_tfln_bias_drift_mv: envelope.max_tfln_bias_drift_mv,
+            measured_power_mw: governed.gnmi_sample.measured_power_mw,
+            measured_temp_c: governed.gnmi_sample.measured_temp_c,
+            hardware_fingerprint_hex: governed.gnmi_sample.hardware_fingerprint.to_hex(),
+            sample_digest_hex: sample_digest_hex.clone(),
+        };
+
+        let io_fingerprint = PhotonicH5IoFingerprintView {
+            tap_id: governed.io_fingerprint.tap_id.clone(),
+            route: governed.io_fingerprint.route.clone(),
+            tenant: governed.io_fingerprint.tenant.clone(),
+            wavelength_id: governed.io_fingerprint.wavelength_id.clone(),
+            switch_port: governed.io_fingerprint.switch_port.clone(),
+            egress_digest_hex: governed.io_fingerprint.egress_digest.to_hex(),
+            receipt_digest_hex: governed.io_fingerprint.receipt_digest.to_hex(),
+            captured_at_ns: governed.io_fingerprint.captured_at_ns,
+            fingerprint_digest_hex: fingerprint_digest_hex.clone(),
+        };
+
+        let ring6_chain_digest = Digest32::blake3(
+            PHOTONIC_RING6_CHAIN_DOMAIN,
+            &encode_value(&serde_json::json!({
+                "escalation_path": RING6_PHOTONIC_ESCALATION_PATH,
+                "reconciliation_route": PHOTONIC_V1_H5_RECONCILIATION_ROUTE,
+                "verdict": "admitted",
+                "prefec_ber_status": "NOMINAL",
+                "bias_drift_status": "NOMINAL",
+                "policy_epoch": envelope.current_policy_epoch,
+                "safety_plane_epoch": envelope.safety_plane_epoch,
+                "sample_digest_hex": sample_digest_hex,
+                "fingerprint_digest_hex": fingerprint_digest_hex,
+                "receipt_digest_hex": receipt_digest_hex,
+            })),
+        );
+
+        let ring6_chain = PhotonicH5Ring6ChainView {
+            escalation_path: RING6_PHOTONIC_ESCALATION_PATH.to_string(),
+            reconciliation_route: PHOTONIC_V1_H5_RECONCILIATION_ROUTE.to_string(),
+            verdict: "admitted".to_string(),
+            prefec_ber_status: "NOMINAL".to_string(),
+            bias_drift_status: "NOMINAL".to_string(),
+            policy_epoch: envelope.current_policy_epoch,
+            safety_plane_epoch: envelope.safety_plane_epoch,
+            chain_digest_hex: ring6_chain_digest.to_hex(),
+        };
+
+        let v1_envelope = PhotonicH5V1EnvelopeView {
+            record_hash_hex: governed.evidence.envelope.record_hash.to_hex(),
+            kind: governed.evidence.envelope.kind.clone(),
+            subject_hex: governed.evidence.envelope.subject.to_hex(),
+            payload_digest_hex: governed.evidence.envelope.payload_digest.to_hex(),
+            policy_digest_hex: governed
+                .evidence
+                .envelope
+                .policy_digest
+                .unwrap_or(Digest32::ZERO)
+                .to_hex(),
+            causal_parents_hex: governed
+                .evidence
+                .envelope
+                .causal_parents
+                .iter()
+                .map(Digest32::to_hex)
+                .collect(),
+        };
+
+        let mut bundle = PhotonicH5BundleV1 {
+            schema: PHOTONIC_H5_BUNDLE_SCHEMA.to_string(),
+            profile: PHOTONIC_H5_DEFAULT_PROFILE.to_string(),
+            descriptor: act.clone(),
+            finality_receipt,
+            gnmi_evidence,
+            io_fingerprint,
+            ring6_chain,
+            v1_envelope,
+            mmr_leaf_index: governed.evidence.mmr_leaf_index,
+            mmr_root_hex: governed.evidence.mmr_root.to_hex(),
+            h5_root_hex: governed.evidence.h5_root.to_hex(),
+            act_digest_hex,
+            receipt_digest_hex,
+            bundle_digest_hex: String::new(),
+            public_key_hex: hex::encode(signer.verifying_key().as_bytes()),
+            signature_hex: String::new(),
+        };
+        let canonical_bytes = bundle.canonical_bytes();
+        bundle.bundle_digest_hex = bundle.compute_bundle_digest().to_hex();
+        let sig = signer.sign(&canonical_bytes);
+        bundle.signature_hex = hex::encode(sig.to_bytes());
+        Ok(bundle)
+    }
+
+    /// Avalia e efetiva um [`OpticalCandidateAct`] passando pelo `ActionGate` (`ContainmentGate`),
+    /// `SafetyPlane`, `Ring 6` e [`PhotonicFinalitySink`], emitindo [`ExecutionHandle`] `SINGLE_USE`
+    /// e [`FinalityReceipt`].
+    pub async fn authorize_photonic_act(
+        &self,
+        act: &OpticalCandidateAct,
+        envelope: &PhotonicPolicyEnvelope,
+        telemetry: Option<&OpticalTelemetry>,
+    ) -> Result<PhotonicExecutionOutcome, PhotonicFinalityError> {
+        self.authorize_photonic_act_inner(act, envelope, telemetry, None)
+            .await
+    }
+
+    async fn authorize_photonic_act_inner(
+        &self,
+        act: &OpticalCandidateAct,
+        envelope: &PhotonicPolicyEnvelope,
+        telemetry: Option<&OpticalTelemetry>,
+        gnmi_sample: Option<&GnmiTelemetrySample>,
+    ) -> Result<PhotonicExecutionOutcome, PhotonicFinalityError> {
+        if let Err(err) = &self.matrix_completeness {
+            return Err(PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedInvalidReceipt,
+                format!("FAIL_CLOSED: matriz constitucional incompleta: {err}"),
+            ));
+        }
+        if self.emergency_stop {
+            return Err(PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedInvalidReceipt,
+                "FAIL_CLOSED: emergency stop ativo no ContainmentGate",
+            ));
+        }
+
+        // 1. Validação fechada de completude do descritor (15 campos obrigatórios + porta/λ).
+        act.validate_descriptor()?;
+        if envelope.wavelength_id.trim().is_empty() || envelope.switch_port.trim().is_empty() {
+            return Err(PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedIncompleteDescriptor,
+                "wavelength_id ou switch_port ausente no envelope fotônico",
+            ));
+        }
+
+        // 2. Validação de revogação e época de política vigente.
+        if act.revocation_state != RevocationState::Active {
+            return Err(PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedStalePolicy,
+                format!("estado de revogação não ativo: {:?}", act.revocation_state),
+            ));
+        }
+        if act.policy_epoch != envelope.current_policy_epoch {
+            return Err(PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedStalePolicy,
+                format!(
+                    "policy_epoch defasado: ato={} vigente={}",
+                    act.policy_epoch, envelope.current_policy_epoch
+                ),
+            ));
+        }
+
+        // 3. Validação de frescor temporal do descritor.
+        if envelope.now_ns < act.freshness_ns
+            || envelope.now_ns.saturating_sub(act.freshness_ns) > envelope.max_freshness_window_ns
+        {
+            return Err(PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedExpiredDescriptor,
+                format!(
+                    "descritor expirado ou fora da janela de frescor: freshness_ns={} now_ns={} max_window_ns={}",
+                    act.freshness_ns, envelope.now_ns, envelope.max_freshness_window_ns
+                ),
+            ));
+        }
+
+        // 4. Validação de escopo de egresso (rota e tenant autorizados).
+        if !envelope.allowed_routes.contains(&act.route)
+            || !envelope.allowed_tenants.contains(&act.tenant)
+        {
+            return Err(PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedEgressOutOfScope,
+                format!(
+                    "rota '{}' ou tenant '{}' fora do escopo autorizado pela política",
+                    act.route, act.tenant
+                ),
+            ));
+        }
+
+        // 5. Validação de limites estáticos de potência e temperatura.
+        if act.power_bound_mw > envelope.max_power_bound_mw
+            || act.thermal_bound_c > envelope.max_thermal_bound_c
+        {
+            return Err(PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedPowerBound,
+                format!(
+                    "limites do ato excedem envelope: power={}mW (max {}mW), thermal={}C (max {}C)",
+                    act.power_bound_mw,
+                    envelope.max_power_bound_mw,
+                    act.thermal_bound_c,
+                    envelope.max_thermal_bound_c
+                ),
+            ));
+        }
+
+        // 6. Validação de telemetria física, fingerprint, degradação de link e bias drift TFLN.
+        let Some(telemetry) = telemetry else {
+            return Err(PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedTelemetryMissing,
+                "telemetria óptica obrigatória ausente antes da efetivação",
+            ));
+        };
+        if telemetry.hardware_fingerprint != envelope.expected_fingerprint {
+            return Err(PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedFingerprintMismatch,
+                "fingerprint criptográfico do hardware óptico diverge do esperado",
+            ));
+        }
+        if telemetry.measured_power_mw > act.power_bound_mw
+            || telemetry.measured_temp_c > act.thermal_bound_c
+        {
+            return Err(PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedPowerBound,
+                format!(
+                    "telemetria física excede envelope do ato: power={}mW (bound {}mW), temp={}C (bound {}C)",
+                    telemetry.measured_power_mw,
+                    act.power_bound_mw,
+                    telemetry.measured_temp_c,
+                    act.thermal_bound_c
+                ),
+            ));
+        }
+        if telemetry.link_ber_e12 > envelope.max_link_ber_e12 {
+            return Err(PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedLinkDegradation,
+                format!(
+                    "degradação óptica detectada: ber_e12={} acima do máximo {}",
+                    telemetry.link_ber_e12, envelope.max_link_ber_e12
+                ),
+            ));
+        }
+        if telemetry.tfln_bias_drift_mv.unsigned_abs() > envelope.max_tfln_bias_drift_mv {
+            let escalation_act =
+                act.ring6_bias_drift_escalation(telemetry.tfln_bias_drift_mv, envelope.now_ns);
+            let sample = gnmi_sample.cloned().unwrap_or_else(|| GnmiTelemetrySample {
+                stream_id: "optical-telemetry-direct".to_string(),
+                cadence_ms: GNMI_TELEMETRY_CADENCE_MS,
+                sampled_at_ns: telemetry.observed_at_ns,
+                pre_fec_ber_e12: telemetry.link_ber_e12,
+                baseline_ber_e12: telemetry.link_ber_e12,
+                observation_window_secs: 1,
+                tfln_bias_drift_mv: telemetry.tfln_bias_drift_mv,
+                measured_power_mw: telemetry.measured_power_mw,
+                measured_temp_c: telemetry.measured_temp_c,
+                hardware_fingerprint: telemetry.hardware_fingerprint,
+            });
+            let evidence = self.append_photonic_v1_h5_evidence(
+                PHOTONIC_RING6_BIAS_DRIFT_EVENT,
+                act,
+                envelope,
+                &sample,
+                None,
+                None,
+                None,
+            )?;
+            {
+                let mut ring6 = self.ring6_photonic_escalations.lock().map_err(|_| {
+                    PhotonicFinalityError::new(
+                        PhotonicRejectionCode::RejectedInvalidReceipt,
+                        "lock do registrador Ring 6 envenenado (fail-closed)",
+                    )
+                })?;
+                ring6.push(PhotonicRing6Escalation {
+                    act: escalation_act.clone(),
+                    evidence_hash: *evidence.envelope.record_hash.as_bytes(),
+                    mmr_leaf_index: evidence.mmr_leaf_index,
+                });
+            }
+            return Err(PhotonicFinalityError::with_ring6_escalation(
+                PhotonicRejectionCode::RejectedBiasDrift,
+                format!(
+                    "bias drift TFLN ({} mV) fora do envelope (±{} mV); registrado novo Candidate Act em {} sem ajuste silencioso",
+                    telemetry.tfln_bias_drift_mv,
+                    envelope.max_tfln_bias_drift_mv,
+                    RING6_PHOTONIC_ESCALATION_PATH
+                ),
+                escalation_act,
+            ));
+        }
+
+        // 7. Proteção contra replay de nonce antes da emissão no sink.
+        {
+            let nonces = self.consumed_photonic_nonces.lock().map_err(|_| {
+                PhotonicFinalityError::new(
+                    PhotonicRejectionCode::RejectedInvalidReceipt,
+                    "lock de nonces fotônicos envenenado (fail-closed)",
+                )
+            })?;
+            if nonces.contains(&act.nonce) {
+                return Err(PhotonicFinalityError::new(
+                    PhotonicRejectionCode::RejectedReplay,
+                    format!("replay detectado para nonce fotônico '{}'", act.nonce),
+                ));
+            }
+        }
+
+        // 8. Acoplamento obrigatório ao SafetyPlane existente (status nominal + pre_dispatch).
+        let safety_status = self
+            .safety_plane_client
+            .fetch_status()
+            .await
+            .map_err(|err| {
+                PhotonicFinalityError::new(
+                    PhotonicRejectionCode::RejectedInvalidReceipt,
+                    format!("SafetyPlane inacessível (fail-closed): {err}"),
+                )
+            })?;
+        if !safety_status.is_nominal_for_actuation() {
+            return Err(PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedInvalidReceipt,
+                format!(
+                    "veto do SafetyPlane antes da efetivação fotônica: state={:?} hw_estop={} sto={}",
+                    safety_status.safety_state,
+                    safety_status.hardware_estop_active,
+                    safety_status.sto_latched
+                ),
+            ));
+        }
+        let act_digest_hex = act.digest().to_hex();
+        self.safety_plane_client
+            .pre_dispatch(&act_digest_hex, act.act_type.as_str(), &act.tenant)
+            .await
+            .map_err(|err| {
+                PhotonicFinalityError::new(
+                    PhotonicRejectionCode::RejectedInvalidReceipt,
+                    format!("SafetyPlane pre_dispatch rejeitou ato fotônico: {err}"),
+                )
+            })?;
+
+        // 9. Acoplamento ao PhotonicFinalitySink -> ExecutionHandle SINGLE_USE -> FinalityReceipt.
+        let sink = self.photonic_finality_sink.as_ref().ok_or_else(|| {
+            PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedInvalidReceipt,
+                "PhotonicFinalitySink não acoplado ao ActionGate (fail-closed)",
+            )
+        })?;
+        let route_commitment = act.route_commitment(&envelope.wavelength_id, &envelope.switch_port);
+        let handle = sink.issue_execution_handle(
+            act,
+            &envelope.wavelength_id,
+            &envelope.switch_port,
+            envelope.safety_plane_epoch,
+            route_commitment,
+        )?;
+        handle.verify_binding(act, envelope, route_commitment)?;
+
+        {
+            let handles = self.consumed_photonic_handles.lock().map_err(|_| {
+                PhotonicFinalityError::new(
+                    PhotonicRejectionCode::RejectedInvalidReceipt,
+                    "lock de handles fotônicos envenenado (fail-closed)",
+                )
+            })?;
+            if handles.contains(&handle.handle_id) {
+                return Err(PhotonicFinalityError::new(
+                    PhotonicRejectionCode::RejectedReplay,
+                    format!(
+                        "replay detectado para ExecutionHandle '{}'",
+                        handle.handle_id
+                    ),
+                ));
+            }
+        }
+
+        let receipt = sink.commit_execution(act, &handle)?;
+        receipt.verify_binding(act, &handle, envelope, route_commitment)?;
+
+        {
+            let mut handles = self.consumed_photonic_handles.lock().map_err(|_| {
+                PhotonicFinalityError::new(
+                    PhotonicRejectionCode::RejectedInvalidReceipt,
+                    "lock de handles fotônicos envenenado (fail-closed)",
+                )
+            })?;
+            if !handles.insert(handle.handle_id.clone()) {
+                return Err(PhotonicFinalityError::new(
+                    PhotonicRejectionCode::RejectedReplay,
+                    format!(
+                        "ExecutionHandle '{}' já consumido (SINGLE_USE)",
+                        handle.handle_id
+                    ),
+                ));
+            }
+            let mut nonces = self.consumed_photonic_nonces.lock().map_err(|_| {
+                PhotonicFinalityError::new(
+                    PhotonicRejectionCode::RejectedInvalidReceipt,
+                    "lock de nonces fotônicos envenenado (fail-closed)",
+                )
+            })?;
+            if !nonces.insert(act.nonce.clone()) {
+                return Err(PhotonicFinalityError::new(
+                    PhotonicRejectionCode::RejectedReplay,
+                    format!("nonce '{}' já consumido (SINGLE_USE)", act.nonce),
+                ));
+            }
+        }
+
+        self.safety_plane_client
+            .record_post_execution(&act_digest_hex, &receipt.digest().to_hex(), "ALLOW")
+            .await
+            .map_err(|err| {
+                PhotonicFinalityError::new(
+                    PhotonicRejectionCode::RejectedInvalidReceipt,
+                    format!("SafetyPlane post_execution falhou (fail-closed): {err}"),
+                )
+            })?;
+
+        Ok(PhotonicExecutionOutcome { handle, receipt })
+    }
+
+    /// Consome explicitamente um [`ExecutionHandle`] `SINGLE_USE` previamente emitido,
+    /// rejeitando qualquer tentativa de replay com `REJECTED_REPLAY`.
+    pub async fn commit_photonic_handle(
+        &self,
+        act: &OpticalCandidateAct,
+        handle: &ExecutionHandle,
+        envelope: &PhotonicPolicyEnvelope,
+    ) -> Result<FinalityReceipt, PhotonicFinalityError> {
+        if let Err(err) = &self.matrix_completeness {
+            return Err(PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedInvalidReceipt,
+                format!("FAIL_CLOSED: matriz constitucional incompleta: {err}"),
+            ));
+        }
+        if self.emergency_stop {
+            return Err(PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedInvalidReceipt,
+                "FAIL_CLOSED: emergency stop ativo no ContainmentGate",
+            ));
+        }
+
+        act.validate_descriptor()?;
+        if act.policy_epoch != envelope.current_policy_epoch {
+            return Err(PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedStalePolicy,
+                "policy_epoch defasado no commit de ExecutionHandle",
+            ));
+        }
+        let route_commitment = act.route_commitment(&envelope.wavelength_id, &envelope.switch_port);
+        handle.verify_binding(act, envelope, route_commitment)?;
+
+        {
+            let handles = self.consumed_photonic_handles.lock().map_err(|_| {
+                PhotonicFinalityError::new(
+                    PhotonicRejectionCode::RejectedInvalidReceipt,
+                    "lock de handles fotônicos envenenado (fail-closed)",
+                )
+            })?;
+            if handles.contains(&handle.handle_id) {
+                return Err(PhotonicFinalityError::new(
+                    PhotonicRejectionCode::RejectedReplay,
+                    format!(
+                        "ExecutionHandle '{}' já consumido (SINGLE_USE)",
+                        handle.handle_id
+                    ),
+                ));
+            }
+            let nonces = self.consumed_photonic_nonces.lock().map_err(|_| {
+                PhotonicFinalityError::new(
+                    PhotonicRejectionCode::RejectedInvalidReceipt,
+                    "lock de nonces fotônicos envenenado (fail-closed)",
+                )
+            })?;
+            if nonces.contains(&act.nonce) {
+                return Err(PhotonicFinalityError::new(
+                    PhotonicRejectionCode::RejectedReplay,
+                    format!("nonce '{}' já consumido (SINGLE_USE)", act.nonce),
+                ));
+            }
+        }
+
+        let safety_status = self
+            .safety_plane_client
+            .fetch_status()
+            .await
+            .map_err(|err| {
+                PhotonicFinalityError::new(
+                    PhotonicRejectionCode::RejectedInvalidReceipt,
+                    format!("SafetyPlane inacessível (fail-closed): {err}"),
+                )
+            })?;
+        if !safety_status.is_nominal_for_actuation() {
+            return Err(PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedInvalidReceipt,
+                "veto do SafetyPlane no commit de ExecutionHandle",
+            ));
+        }
+
+        let sink = self.photonic_finality_sink.as_ref().ok_or_else(|| {
+            PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedInvalidReceipt,
+                "PhotonicFinalitySink não acoplado ao ActionGate (fail-closed)",
+            )
+        })?;
+        let receipt = sink.commit_execution(act, handle)?;
+        receipt.verify_binding(act, handle, envelope, route_commitment)?;
+
+        {
+            let mut handles = self.consumed_photonic_handles.lock().map_err(|_| {
+                PhotonicFinalityError::new(
+                    PhotonicRejectionCode::RejectedInvalidReceipt,
+                    "lock de handles fotônicos envenenado (fail-closed)",
+                )
+            })?;
+            if !handles.insert(handle.handle_id.clone()) {
+                return Err(PhotonicFinalityError::new(
+                    PhotonicRejectionCode::RejectedReplay,
+                    format!(
+                        "ExecutionHandle '{}' já consumido (SINGLE_USE)",
+                        handle.handle_id
+                    ),
+                ));
+            }
+            let mut nonces = self.consumed_photonic_nonces.lock().map_err(|_| {
+                PhotonicFinalityError::new(
+                    PhotonicRejectionCode::RejectedInvalidReceipt,
+                    "lock de nonces fotônicos envenenado (fail-closed)",
+                )
+            })?;
+            nonces.insert(act.nonce.clone());
+        }
+
+        self.safety_plane_client
+            .record_post_execution(&act.digest().to_hex(), &receipt.digest().to_hex(), "ALLOW")
+            .await
+            .map_err(|err| {
+                PhotonicFinalityError::new(
+                    PhotonicRejectionCode::RejectedInvalidReceipt,
+                    format!("SafetyPlane post_execution falhou (fail-closed): {err}"),
+                )
+            })?;
+
+        Ok(receipt)
     }
 
     /// Fail-closed pre-dispatch safety plane check (`fetch_status` + `pre_dispatch`) used to
@@ -677,6 +1631,16 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             matrix_completeness,
             attestation_verifying_key: None,
             max_attestation_window_secs: attestation::DEFAULT_ATTESTATION_WINDOW_SECS,
+            photonic_finality_sink: None,
+            photonic_evidence_provider: None,
+            photonic_evidence_signer: None,
+            photonic_mmr_frontier: Arc::new(Mutex::new(
+                arkhe_verify_core::rbb::mmr::Frontier::default(),
+            )),
+            photonic_evidence_records: Arc::new(Mutex::new(Vec::new())),
+            consumed_photonic_handles: Arc::new(Mutex::new(HashSet::new())),
+            consumed_photonic_nonces: Arc::new(Mutex::new(HashSet::new())),
+            ring6_photonic_escalations: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -708,6 +1672,16 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             matrix_completeness,
             attestation_verifying_key: None,
             max_attestation_window_secs: attestation::DEFAULT_ATTESTATION_WINDOW_SECS,
+            photonic_finality_sink: None,
+            photonic_evidence_provider: None,
+            photonic_evidence_signer: None,
+            photonic_mmr_frontier: Arc::new(Mutex::new(
+                arkhe_verify_core::rbb::mmr::Frontier::default(),
+            )),
+            photonic_evidence_records: Arc::new(Mutex::new(Vec::new())),
+            consumed_photonic_handles: Arc::new(Mutex::new(HashSet::new())),
+            consumed_photonic_nonces: Arc::new(Mutex::new(HashSet::new())),
+            ring6_photonic_escalations: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -2546,64 +3520,63 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         } else {
             None
         };
-        let formal_digest = if let Some(spec) =
-            self.resolver.required_formal_predicate(intent, policy)
-        {
-            use arkhe_core::formal_proof::{FormalPredicate, ProofCarryingOutput};
-            let proof = match evidence.formal_proof(worker.digest()).await {
-                Ok(Some(p)) => p,
-                _ => return reject("required formal proof unavailable"),
-            };
-            let checked = match (&spec, &proof) {
-                (FormalPredicate::License(spec), ProofCarryingOutput::License(proof)) => {
-                    arkhe_verify_core::license::verify(
+        let formal_digest =
+            if let Some(spec) = self.resolver.required_formal_predicate(intent, policy) {
+                use arkhe_core::formal_proof::{FormalPredicate, ProofCarryingOutput};
+                let proof = match evidence.formal_proof(worker.digest()).await {
+                    Ok(Some(p)) => p,
+                    _ => return reject("required formal proof unavailable"),
+                };
+                let checked = match (&spec, &proof) {
+                    (FormalPredicate::License(spec), ProofCarryingOutput::License(proof)) => {
+                        arkhe_verify_core::license::verify(
+                            proof,
+                            spec,
+                            policy.policy_digest,
+                            intent,
+                            worker,
+                        )
+                    }
+                    (
+                        FormalPredicate::PaymentMandate(spec),
+                        ProofCarryingOutput::PaymentMandate(proof),
+                    ) => arkhe_verify_core::payment::verify(
                         proof,
                         spec,
                         policy.policy_digest,
                         intent,
                         worker,
-                    )
+                    ),
+                    (
+                        FormalPredicate::Lean4Refinement(spec),
+                        ProofCarryingOutput::Lean4Refinement(proof),
+                    ) => arkhe_verify_core::lean4_refinement::verify(
+                        proof,
+                        spec,
+                        policy.policy_digest,
+                        intent,
+                        worker,
+                    ),
+                    _ => Err("formal proof kind does not match required predicate"),
+                };
+                if let Err(reason) = checked {
+                    return reject(reason);
                 }
-                (
-                    FormalPredicate::PaymentMandate(spec),
-                    ProofCarryingOutput::PaymentMandate(proof),
-                ) => arkhe_verify_core::payment::verify(
-                    proof,
-                    spec,
-                    policy.policy_digest,
-                    intent,
-                    worker,
-                ),
-                (
-                    FormalPredicate::Lean4Refinement(spec),
-                    ProofCarryingOutput::Lean4Refinement(proof),
-                ) => arkhe_verify_core::lean4_refinement::verify(
-                    proof,
-                    spec,
-                    policy.policy_digest,
-                    intent,
-                    worker,
-                ),
-                _ => Err("formal proof kind does not match required predicate"),
+                let digest = proof.digest();
+                match evidence.get(digest).await {
+                    Ok(Some(e))
+                        if e.record_hash == digest
+                            && e.payload_digest == digest
+                            && e.kind == "FormalProof"
+                            && e.subject == worker.digest()
+                            && e.policy_digest == Some(policy.policy_digest)
+                            && e.causal_parents == vec![worker.digest(), worker.input_digest] => {}
+                    _ => return reject("formal proof not admitted with expected provenance"),
+                }
+                Some((spec.digest(), digest))
+            } else {
+                None
             };
-            if let Err(reason) = checked {
-                return reject(reason);
-            }
-            let digest = proof.digest();
-            match evidence.get(digest).await {
-                Ok(Some(e))
-                    if e.record_hash == digest
-                        && e.payload_digest == digest
-                        && e.kind == "FormalProof"
-                        && e.subject == worker.digest()
-                        && e.policy_digest == Some(policy.policy_digest)
-                        && e.causal_parents == vec![worker.digest(), worker.input_digest] => {}
-                _ => return reject("formal proof not admitted with expected provenance"),
-            }
-            Some((spec.digest(), digest))
-        } else {
-            None
-        };
         let result = self.authorize_checked_with_receipt(
             intent,
             Some(worker),
@@ -2910,6 +3883,9 @@ pub mod kill_switch_model;
 pub mod kill_switch_shm;
 #[cfg(feature = "sqlite-broker")]
 pub mod mcu_unix_transport;
+pub mod photonic_evidence;
+pub mod photonic_policy;
+pub mod photonic_telemetry_collector;
 #[cfg(feature = "sqlite-broker")]
 pub mod rt_frame_shm;
 pub mod safety_client;

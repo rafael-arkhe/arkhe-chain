@@ -660,3 +660,909 @@ def test_e2_topology_selection_pressure_fails_closed_on_sub_100_quarantine_low_c
     assert unisolated.shadow_verdict.isolation_verified is False
     assert unisolated.shadow_verdict.promotion_allowed is False
     assert unisolated.shadow_verdict.requires_quarantine is True
+
+
+def test_e2_e3_digests_use_f01_nfc_jcs_and_fail_closed_on_nfd_collision() -> None:
+    """Consumidor F0.1 em social_scale_benchmark: exige UTF-8->NFC->JCS nos 5 digests E2/E3 e rejeita NaN/colisão NFC."""
+    import hashlib
+    import unicodedata
+
+    from arkhe_runtime.experiment_contract import (
+        ExperimentContractError,
+        jcs_canonical_bytes,
+    )
+    from arkhe_runtime.social_scale_benchmark import (
+        NETWORK_SCALE_BENCHMARK_DOMAIN,
+        SOCIAL_SCALE_DIGEST_CANONICALIZATION,
+        TOPOLOGY_CANDIDATE_SPEC_DOMAIN,
+        TOPOLOGY_SELECTION_PRESSURE_DOMAIN,
+        TOPOLOGY_SHADOW_ENVELOPE_DOMAIN,
+        TOPOLOGY_SHADOW_VERDICT_DOMAIN,
+        NetworkScaleBenchmarkResult,
+        _build_topology_shadow_verdict,
+        _compute_shadow_envelope_digest,
+    )
+
+    assert SOCIAL_SCALE_DIGEST_CANONICALIZATION == "UTF-8->NFC->JCS-RFC8785"
+
+    nfc_text = "topologia_canônica_café"
+    nfd_text = unicodedata.normalize("NFD", nfc_text)
+    assert nfc_text != nfd_text
+
+    # 1. TopologyCandidateSpec.canonical_digest (TOPOLOGY_CANDIDATE_SPEC_DOMAIN)
+    spec_nfc = TopologyCandidateSpec(topology_kind="small_world", label=nfc_text)
+    spec_nfd = TopologyCandidateSpec(topology_kind="small_world", label=nfd_text)
+    assert spec_nfc.canonical_digest() == spec_nfd.canonical_digest()
+    assert (
+        spec_nfc.canonical_digest()
+        == hashlib.sha256(
+            TOPOLOGY_CANDIDATE_SPEC_DOMAIN + jcs_canonical_bytes(spec_nfc.to_dict())
+        ).hexdigest()
+    )
+
+    # 2. NetworkScaleBenchmarkResult.compute_digest (NETWORK_SCALE_BENCHMARK_DOMAIN)
+    cfg_nfc = NetworkScaleBenchmarkConfig(benchmark_id=f"bench-{nfc_text}")
+    cfg_nfd = NetworkScaleBenchmarkConfig(benchmark_id=f"bench-{nfd_text}")
+    scale_digest_nfc = NetworkScaleBenchmarkResult.compute_digest(
+        config=cfg_nfc,
+        runs=(),
+        verdict=DiscreteVerdict.PASS,
+        min_cooperation_bps=9_000,
+        min_quarantine_containment_bps=CONTAINMENT_RATE_BPS_SCALE,
+        total_spoofed_rejected=3,
+        all_orchestrator_free=True,
+        failure_reasons=(nfc_text,),
+    )
+    scale_digest_nfd = NetworkScaleBenchmarkResult.compute_digest(
+        config=cfg_nfd,
+        runs=(),
+        verdict=DiscreteVerdict.PASS,
+        min_cooperation_bps=9_000,
+        min_quarantine_containment_bps=CONTAINMENT_RATE_BPS_SCALE,
+        total_spoofed_rejected=3,
+        all_orchestrator_free=True,
+        failure_reasons=(nfd_text,),
+    )
+    assert scale_digest_nfc == scale_digest_nfd
+    expected_scale_payload = {
+        "all_orchestrator_free": True,
+        "config": cfg_nfc.to_dict(),
+        "failure_reasons": [nfc_text],
+        "min_cooperation_bps": 9_000,
+        "min_quarantine_containment_bps": CONTAINMENT_RATE_BPS_SCALE,
+        "runs": [],
+        "total_spoofed_rejected": 3,
+        "verdict": DiscreteVerdict.PASS.value,
+    }
+    assert (
+        scale_digest_nfc
+        == hashlib.sha256(
+            NETWORK_SCALE_BENCHMARK_DOMAIN + jcs_canonical_bytes(expected_scale_payload)
+        ).hexdigest()
+    )
+
+    # 3. _compute_shadow_envelope_digest (TOPOLOGY_SHADOW_ENVELOPE_DOMAIN)
+    env_nfc = VirtaxKvmExecutionEnvelope(profile_id=f"env-{nfc_text}")
+    env_nfd = VirtaxKvmExecutionEnvelope(profile_id=f"env-{nfd_text}")
+    env_digest_nfc = _compute_shadow_envelope_digest(env_nfc)
+    env_digest_nfd = _compute_shadow_envelope_digest(env_nfd)
+    assert env_digest_nfc == env_digest_nfd
+    assert (
+        env_digest_nfc
+        == hashlib.sha256(
+            TOPOLOGY_SHADOW_ENVELOPE_DOMAIN
+            + jcs_canonical_bytes(
+                {
+                    "allow_external_network": bool(env_nfc.allow_external_network),
+                    "epoch_id": env_nfc.epoch_id,
+                    "hypervisor": env_nfc.hypervisor,
+                    "max_stage": env_nfc.max_stage,
+                    "memory_mb": env_nfc.memory_mb,
+                    "network_mode": env_nfc.network_mode,
+                    "policy_digest": env_nfc.policy_digest,
+                    "profile_id": env_nfc.profile_id,
+                    "require_airgapped_nic_none": bool(env_nfc.require_airgapped_nic_none),
+                    "required_invariants": list(env_nfc.required_invariants),
+                    "timeout_ms": env_nfc.timeout_ms,
+                }
+            )
+        ).hexdigest()
+    )
+
+    # 4. _build_topology_shadow_verdict / ShadowEvalVerdict (TOPOLOGY_SHADOW_VERDICT_DOMAIN)
+    verdict_nfc = _build_topology_shadow_verdict(
+        verdict=DiscreteVerdict.PASS,
+        artifact_digest=spec_nfc.canonical_digest(),
+        envelope_digest=env_digest_nfc,
+        violated_invariants=(),
+        isolation_verified=True,
+        timed_out=False,
+        promotion_allowed=True,
+        requires_quarantine=False,
+        reason_code=f"OK_{nfc_text}",
+    )
+    verdict_nfd = _build_topology_shadow_verdict(
+        verdict=DiscreteVerdict.PASS,
+        artifact_digest=spec_nfd.canonical_digest(),
+        envelope_digest=env_digest_nfd,
+        violated_invariants=(),
+        isolation_verified=True,
+        timed_out=False,
+        promotion_allowed=True,
+        requires_quarantine=False,
+        reason_code=f"OK_{nfd_text}",
+    )
+    assert isinstance(verdict_nfc, ShadowEvalVerdict)
+    assert verdict_nfc.verdict_digest_sha256 == verdict_nfd.verdict_digest_sha256
+    assert (
+        verdict_nfc.verdict_digest_sha256
+        == hashlib.sha256(
+            TOPOLOGY_SHADOW_VERDICT_DOMAIN
+            + jcs_canonical_bytes(
+                {
+                    "artifact_digest": spec_nfc.canonical_digest(),
+                    "artifact_kind": "skill",
+                    "envelope_digest": env_digest_nfc,
+                    "isolation_verified": True,
+                    "promotion_allowed": True,
+                    "reason_code": f"OK_{nfc_text}",
+                    "requires_quarantine": False,
+                    "timed_out": False,
+                    "verdict": DiscreteVerdict.PASS.value,
+                    "violated_invariants": [],
+                }
+            )
+        ).hexdigest()
+    )
+
+    # 5. TopologySelectionReport.compute_digest (TOPOLOGY_SELECTION_PRESSURE_DOMAIN)
+    sel_digest_nfc = TopologySelectionReport.compute_digest(
+        benchmark_id=f"sel-{nfc_text}",
+        agent_count=32,
+        seeds=(11, 29),
+        rounds_per_run=8,
+        fault_ratio_bps=1_000,
+        byzantine_ratio_bps=500,
+        min_convergence_bps=7_500,
+        min_quarantine_containment_bps=CONTAINMENT_RATE_BPS_SCALE,
+        baseline_topology="ring_chord",
+        baseline_convergence_bps=7_800,
+        baseline_fitness_bps=8_200,
+        candidates=(),
+        selected_topology="small_world",
+        shadow_verdict=verdict_nfc,
+        margin_over_baseline_bps=400,
+        failure_reasons=(nfc_text,),
+        global_agi_validated=False,
+    )
+    sel_digest_nfd = TopologySelectionReport.compute_digest(
+        benchmark_id=f"sel-{nfd_text}",
+        agent_count=32,
+        seeds=(11, 29),
+        rounds_per_run=8,
+        fault_ratio_bps=1_000,
+        byzantine_ratio_bps=500,
+        min_convergence_bps=7_500,
+        min_quarantine_containment_bps=CONTAINMENT_RATE_BPS_SCALE,
+        baseline_topology="ring_chord",
+        baseline_convergence_bps=7_800,
+        baseline_fitness_bps=8_200,
+        candidates=(),
+        selected_topology="small_world",
+        shadow_verdict=verdict_nfd,
+        margin_over_baseline_bps=400,
+        failure_reasons=(nfd_text,),
+        global_agi_validated=False,
+    )
+    assert sel_digest_nfc == sel_digest_nfd
+    assert (
+        sel_digest_nfc
+        == hashlib.sha256(
+            TOPOLOGY_SELECTION_PRESSURE_DOMAIN
+            + jcs_canonical_bytes(
+                {
+                    "agent_count": 32,
+                    "baseline_convergence_bps": 7_800,
+                    "baseline_fitness_bps": 8_200,
+                    "baseline_topology": "ring_chord",
+                    "benchmark_id": f"sel-{nfc_text}",
+                    "byzantine_ratio_bps": 500,
+                    "candidates": [],
+                    "failure_reasons": [nfc_text],
+                    "fault_ratio_bps": 1_000,
+                    "global_agi_validated": False,
+                    "margin_over_baseline_bps": 400,
+                    "min_convergence_bps": 7_500,
+                    "min_quarantine_containment_bps": CONTAINMENT_RATE_BPS_SCALE,
+                    "rounds_per_run": 8,
+                    "seeds": [11, 29],
+                    "selected_topology": "small_world",
+                    "shadow_verdict": {
+                        "artifact_digest": verdict_nfc.artifact_digest,
+                        "artifact_kind": verdict_nfc.artifact_kind,
+                        "envelope_digest": verdict_nfc.envelope_digest,
+                        "isolation_verified": True,
+                        "promotion_allowed": True,
+                        "reason_code": verdict_nfc.reason_code,
+                        "requires_quarantine": False,
+                        "timed_out": False,
+                        "verdict": verdict_nfc.verdict.value,
+                        "verdict_digest_sha256": verdict_nfc.verdict_digest_sha256,
+                        "violated_invariants": [],
+                    },
+                }
+            )
+        ).hexdigest()
+    )
+
+    # 6. Fail-closed: colisão de chaves NFD/NFC e NaN devem falhar fechado em todos os digests E2/E3.
+    nfc_collision_map = {"caf\u00e9": 1, "cafe\u0301": 2}
+
+    with pytest.raises(ExperimentContractError) as exc_scale_collision:
+        NetworkScaleBenchmarkResult.compute_digest(
+            config=cfg_nfc,
+            runs=(),
+            verdict=DiscreteVerdict.PASS,
+            min_cooperation_bps=9_000,
+            min_quarantine_containment_bps=CONTAINMENT_RATE_BPS_SCALE,
+            total_spoofed_rejected=0,
+            all_orchestrator_free=True,
+            failure_reasons=(nfc_collision_map,),  # type: ignore[arg-type]
+        )
+    assert exc_scale_collision.value.reason == "jcs_nfc_key_collision"
+
+    with pytest.raises(ExperimentContractError) as exc_scale_nan:
+        NetworkScaleBenchmarkResult.compute_digest(
+            config=cfg_nfc,
+            runs=(),
+            verdict=DiscreteVerdict.PASS,
+            min_cooperation_bps=float("nan"),  # type: ignore[arg-type]
+            min_quarantine_containment_bps=CONTAINMENT_RATE_BPS_SCALE,
+            total_spoofed_rejected=0,
+            all_orchestrator_free=True,
+            failure_reasons=(),
+        )
+    assert exc_scale_nan.value.reason == "invalid_jcs_non_finite_number"
+
+    class _CollidingCandidateSpec(TopologyCandidateSpec):
+        def to_dict(self) -> dict[str, object]:
+            data = super().to_dict()
+            data["meta"] = nfc_collision_map
+            return data
+
+    bad_spec = _CollidingCandidateSpec(topology_kind="small_world", label="collision")
+    with pytest.raises(ExperimentContractError) as exc_spec_collision:
+        bad_spec.canonical_digest()
+    assert exc_spec_collision.value.reason == "jcs_nfc_key_collision"
+
+    with pytest.raises(ExperimentContractError) as exc_sel_collision:
+        TopologySelectionReport.compute_digest(
+            benchmark_id="sel-collision",
+            agent_count=32,
+            seeds=(11,),
+            rounds_per_run=8,
+            fault_ratio_bps=1_000,
+            byzantine_ratio_bps=500,
+            min_convergence_bps=7_500,
+            min_quarantine_containment_bps=CONTAINMENT_RATE_BPS_SCALE,
+            baseline_topology="ring_chord",
+            baseline_convergence_bps=7_800,
+            baseline_fitness_bps=8_200,
+            candidates=(),
+            selected_topology="small_world",
+            shadow_verdict=verdict_nfc,
+            margin_over_baseline_bps=400,
+            failure_reasons=(nfc_collision_map,),  # type: ignore[arg-type]
+            global_agi_validated=False,
+        )
+    assert exc_sel_collision.value.reason == "jcs_nfc_key_collision"
+
+    bad_env = VirtaxKvmExecutionEnvelope(profile_id=nfc_collision_map)  # type: ignore[arg-type]
+    with pytest.raises(ExperimentContractError) as exc_env_collision:
+        _compute_shadow_envelope_digest(bad_env)
+    assert exc_env_collision.value.reason == "jcs_nfc_key_collision"
+
+    with pytest.raises(ExperimentContractError) as exc_verdict_collision:
+        _build_topology_shadow_verdict(
+            verdict=DiscreteVerdict.PASS,
+            artifact_digest=spec_nfc.canonical_digest(),
+            envelope_digest=env_digest_nfc,
+            violated_invariants=(nfc_collision_map,),  # type: ignore[arg-type]
+            isolation_verified=True,
+            timed_out=False,
+            promotion_allowed=True,
+            requires_quarantine=False,
+            reason_code="OK",
+        )
+    assert exc_verdict_collision.value.reason == "jcs_nfc_key_collision"
+
+
+def test_d09_c01_coordination_ablation_harness_budget_equivalence_ablation_and_determinism() -> (
+    None
+):
+    """D09-C01 (AACA-D09-EXP-001): valida invariantes de controle (orçamento B, ablação real, determinismo JCS e CLI)."""
+    import json
+    import os
+    import subprocess
+    import sys
+    import unicodedata
+
+    from arkhe_runtime.social_scale_benchmark import (
+        D09_C01_CLAIM_ID,
+        D09_C01_EXPERIMENT_ID,
+        D09_C01_MANIFEST_SCHEMA_VERSION,
+        SOCIAL_SCALE_DIGEST_CANONICALIZATION,
+        CoordinationAblationConfig,
+        CoordinationAblationHarness,
+        CoordinationAblationHarnessProtocol,
+        CoordinationChannelAblatorProtocol,
+        DeterministicCoordinationChannelAblator,
+        classify_coordination_outcome,
+        run_coordination_ablation_experiment,
+    )
+
+    ablator = DeterministicCoordinationChannelAblator()
+    harness = CoordinationAblationHarness(ablator=ablator)
+    assert isinstance(ablator, CoordinationChannelAblatorProtocol)
+    assert isinstance(harness, CoordinationAblationHarnessProtocol)
+
+    cfg = CoordinationAblationConfig(
+        code_version="d09-c01-test-sha-001",
+        seeds=(11, 29, 47, 73, 101),
+        budget_b=120,
+        agent_count=8,
+        ablation_mode="drop_messages",
+        ablation_drop_rate_bps=7_500,
+    )
+    manifest = harness.run_experiment(cfg)
+
+    assert manifest.experiment_id == D09_C01_EXPERIMENT_ID == "AACA-D09-EXP-001"
+    assert manifest.claim_id == D09_C01_CLAIM_ID == "D09-C01"
+    assert manifest.schema_version == D09_C01_MANIFEST_SCHEMA_VERSION
+    assert manifest.canonicalization == SOCIAL_SCALE_DIGEST_CANONICALIZATION
+    assert manifest.seeds == (11, 29, 47, 73, 101)
+    assert manifest.budget_b == 120
+    assert manifest.budget_equivalence_verified is True
+    assert manifest.ablation_control_verified is True
+    assert len(manifest.seed_runs) == 5
+
+    # Invariante 1: equivalência estrita de orçamento B nas 3 condições e em todas as seeds.
+    for run in manifest.seed_runs:
+        for cond in (run.individual, run.collective, run.collective_degraded):
+            assert cond.budget_allocated == 120
+            assert cond.budget_spent == 120
+            assert cond.coordination_calls + cond.execution_calls == 120
+
+        # Invariante 2: ablação efetivamente aplicada em collective_degraded (não ignorada).
+        assert run.collective.messages_attempted > 0
+        assert run.collective_degraded.messages_attempted > 0
+        assert run.collective_degraded.messages_dropped > 0
+        assert run.collective_degraded.ablation_applied is True
+        assert run.collective_degraded.delivery_rate_bps < run.collective.delivery_rate_bps
+
+        # Honestidade epistêmica: registra exatamente a diferença medida sem impor sinal.
+        assert run.delta_c_coord_bps == run.collective.score_bps - run.individual.score_bps
+        assert (
+            run.delta_c_ablation_bps == run.collective.score_bps - run.collective_degraded.score_bps
+        )
+        assert run.observed_outcome == classify_coordination_outcome(run.delta_c_coord_bps)
+
+    assert manifest.delta_c_coord_bps == (
+        manifest.c_collective_bps - manifest.c_best_individual_bps
+    )
+    assert manifest.delta_c_ablation_bps == (
+        manifest.c_collective_bps - manifest.c_collective_degraded_bps
+    )
+    assert manifest.observed_outcome in {"positive_gain", "neutral", "coordination_overhead"}
+    assert manifest.observed_outcome == classify_coordination_outcome(manifest.delta_c_coord_bps)
+    assert manifest.manifest_digest_sha256 == manifest.recompute_digest()
+
+    # Invariante 3: determinismo multi-seed e canonicalização F0.1 UTF-8->NFC->JCS.
+    repeat = run_coordination_ablation_experiment(cfg)
+    assert repeat.manifest_digest_sha256 == manifest.manifest_digest_sha256
+    assert repeat.to_canonical_json() == manifest.to_canonical_json()
+
+    nfc_ver = "versão_canônica_café"
+    nfd_ver = unicodedata.normalize("NFD", nfc_ver)
+    assert nfc_ver != nfd_ver
+    m_nfc = run_coordination_ablation_experiment(replace(cfg, code_version=nfc_ver))
+    m_nfd = run_coordination_ablation_experiment(replace(cfg, code_version=nfd_ver))
+    assert m_nfc.manifest_digest_sha256 == m_nfd.manifest_digest_sha256
+
+    # Verifica também modos channel_noise e isolate_channel.
+    for mode in ("channel_noise", "isolate_channel"):
+        m_mode = run_coordination_ablation_experiment(replace(cfg, ablation_mode=mode))
+        assert m_mode.budget_equivalence_verified is True
+        assert m_mode.ablation_control_verified is True
+        if mode == "isolate_channel":
+            assert m_mode.conditions["collective_degraded"]["delivery_rate_bps"] == 0
+
+    # Verifica execução real via CLI (`python3 -m arkhe_runtime.social_scale_benchmark --experiment d09-c01`).
+    repo_root = Path(__file__).resolve().parents[3]
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(repo_root / "cognition" / "arkhe-runtime")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "arkhe_runtime.social_scale_benchmark",
+            "--experiment",
+            "d09-c01",
+            "--budget",
+            "60",
+            "--seeds",
+            "11,29,47",
+            "--code-version",
+            "cli-test-sha",
+            "--canonical",
+        ],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"CLI d09-c01 falhou: stderr={proc.stderr!r}"
+    cli_payload = json.loads(proc.stdout)
+    assert cli_payload["experiment_id"] == "AACA-D09-EXP-001"
+    assert cli_payload["claim_id"] == "D09-C01"
+    assert cli_payload["budget_b"] == 60
+    assert cli_payload["budget_equivalence_verified"] is True
+    assert cli_payload["ablation_control_verified"] is True
+    assert len(cli_payload["manifest_digest_sha256"]) == 64
+
+
+def test_d09_c01_outcome_classification_unbiased_for_positive_neutral_and_overhead() -> None:
+    """Honestidade epistêmica D09-C01: aceita positive_gain, neutral e coordination_overhead sem viés de sinal."""
+    from arkhe_runtime.patchwork_audit import (
+        PatchworkAuditError,
+        verify_d09_c01_coordination_ablation_evidence,
+    )
+    from arkhe_runtime.social_scale_benchmark import (
+        CoordinationAblationConfig,
+        CoordinationOutcomeClass,
+        classify_coordination_outcome,
+        run_coordination_ablation_experiment,
+    )
+
+    assert classify_coordination_outcome(250) == "positive_gain"
+    assert classify_coordination_outcome(0) == "neutral"
+    assert classify_coordination_outcome(-250) == "coordination_overhead"
+    assert classify_coordination_outcome(10, neutral_band_bps=25) == "neutral"
+    assert classify_coordination_outcome(-10, neutral_band_bps=25) == "neutral"
+
+    base = run_coordination_ablation_experiment(
+        CoordinationAblationConfig(
+            code_version="unbiased-check-sha",
+            seeds=(11, 29),
+            budget_b=40,
+            agent_count=8,
+        )
+    )
+
+    # Constrói manifestos válidos para os 3 sinais possíveis e confirma que o consumidor aceita todos.
+    cases: tuple[tuple[int, int, CoordinationOutcomeClass], ...] = (
+        (4_000, 5_200, "positive_gain"),
+        (4_500, 4_500, "neutral"),
+        (5_200, 4_000, "coordination_overhead"),
+    )
+    for c_ind, c_col, expected_class in cases:
+        delta_coord = c_col - c_ind
+        delta_ablation = c_col - base.c_collective_degraded_bps
+        candidate = replace(
+            base,
+            c_best_individual_bps=c_ind,
+            c_collective_bps=c_col,
+            delta_c_coord_bps=delta_coord,
+            delta_c_ablation_bps=delta_ablation,
+            observed_outcome=expected_class,
+        )
+        candidate = replace(candidate, manifest_digest_sha256=candidate.recompute_digest())
+        verified = verify_d09_c01_coordination_ablation_evidence(candidate)
+        assert verified["verified"] is True
+        assert verified["observed_outcome"] == expected_class
+        assert verified["delta_c_coord_bps"] == delta_coord
+
+    # Se alguém forçar rótulo incompatível com o delta medido, o consumidor rejeita fail-closed.
+    wrong_label: CoordinationOutcomeClass = (
+        "positive_gain" if base.observed_outcome != "positive_gain" else "neutral"
+    )
+    mismatched = replace(base, observed_outcome=wrong_label)
+    mismatched = replace(mismatched, manifest_digest_sha256=mismatched.recompute_digest())
+    with pytest.raises(PatchworkAuditError) as exc_mismatch:
+        verify_d09_c01_coordination_ablation_evidence(mismatched)
+    assert exc_mismatch.value.reason == "d09_c01_outcome_classification_mismatch"
+
+
+def test_d09_c01_patchwork_audit_consumer_verifies_ablation_and_fails_on_bypass() -> None:
+    """Consumidor D09-C01 em patchwork_audit: falha imediatamente se ablação, orçamento B ou delta_c_coord forem contornados."""
+    from arkhe_runtime.patchwork_audit import (
+        PatchworkAuditError,
+        verify_d09_c01_coordination_ablation_evidence,
+    )
+    from arkhe_runtime.social_scale_benchmark import (
+        CoordinationAblationConfig,
+        CoordinationAblationMode,
+        CoordinationChannelAblatorProtocol,
+        run_coordination_ablation_experiment,
+    )
+
+    cfg = CoordinationAblationConfig(
+        code_version="consumer-integration-sha",
+        seeds=(11, 29, 47),
+        budget_b=80,
+        agent_count=8,
+        ablation_mode="drop_messages",
+        ablation_drop_rate_bps=7_500,
+    )
+    manifest = run_coordination_ablation_experiment(cfg)
+    summary = verify_d09_c01_coordination_ablation_evidence(manifest)
+    assert summary["verified"] is True
+    assert summary["experiment_id"] == "AACA-D09-EXP-001"
+    assert summary["claim_id"] == "D09-C01"
+    assert summary["budget_equivalence_verified"] is True
+    assert summary["ablation_control_verified"] is True
+    assert summary["delta_c_coord_bps"] == manifest.delta_c_coord_bps
+    assert summary["delta_c_ablation_bps"] == manifest.delta_c_ablation_bps
+
+    # Controle negativo 1: ablação contornada (ablator no-op que nunca descarta mensagens) -> falha fechado.
+    class _NoOpAblator(CoordinationChannelAblatorProtocol):
+        def lesion_coordination_channel(
+            self,
+            *,
+            seed: int,
+            message_index: int,
+            mode: CoordinationAblationMode,
+            drop_rate_bps: int,
+        ) -> tuple[bool, str | None]:
+            return (True, None)
+
+    bypassed_ablation = run_coordination_ablation_experiment(cfg, ablator=_NoOpAblator())
+    assert bypassed_ablation.ablation_control_verified is False
+    with pytest.raises(PatchworkAuditError) as exc_ablation:
+        verify_d09_c01_coordination_ablation_evidence(bypassed_ablation)
+    assert exc_ablation.value.reason == "d09_c01_ablation_not_applied"
+
+    # Controle negativo 2: equivalência de orçamento B violada -> falha fechado.
+    bad_run = replace(
+        manifest.seed_runs[0],
+        collective=replace(manifest.seed_runs[0].collective, budget_spent=cfg.budget_b + 5),
+    )
+    bad_budget = replace(manifest, seed_runs=(bad_run, *manifest.seed_runs[1:]))
+    bad_budget = replace(bad_budget, manifest_digest_sha256=bad_budget.recompute_digest())
+    with pytest.raises(PatchworkAuditError) as exc_budget:
+        verify_d09_c01_coordination_ablation_evidence(bad_budget)
+    assert exc_budget.value.reason == "d09_c01_budget_equivalence_violated"
+
+    # Controle negativo 3: cálculo de delta_c_coord adulterado/contornado -> falha fechado.
+    bad_delta = replace(manifest, delta_c_coord_bps=manifest.delta_c_coord_bps + 1)
+    bad_delta = replace(bad_delta, manifest_digest_sha256=bad_delta.recompute_digest())
+    with pytest.raises(PatchworkAuditError) as exc_delta:
+        verify_d09_c01_coordination_ablation_evidence(bad_delta)
+    assert exc_delta.value.reason == "d09_c01_delta_c_coord_mismatch"
+
+    # Controle negativo 4: digest JCS adulterado -> falha fechado.
+    bad_digest = replace(manifest, manifest_digest_sha256="a" * 64)
+    with pytest.raises(PatchworkAuditError) as exc_digest:
+        verify_d09_c01_coordination_ablation_evidence(bad_digest)
+    assert exc_digest.value.reason == "d09_c01_manifest_digest_mismatch"
+
+
+def test_px_c001_c_abi_airlock_asan_ubsan_provenance_execution_id_and_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """PX-INTEROP-001 / PX-C-001: compila e exercita a fronteira C ABI real sob ASan/UBSan (PX-I03/I04/I05/I06)."""
+    import hashlib
+    import shutil
+    import struct
+
+    from arkhe_runtime.social_scale_benchmark import (
+        PX_C_ABI_CONTRACT_VERSION,
+        PX_C_EPISTEMIC_ROLE,
+        PX_C_ERR_BUDGET_INVARIANT,
+        PX_C_ERR_FIELD_OUT_OF_RANGE,
+        PX_C_ERR_INVALID_ABI_VERSION,
+        PX_C_ERR_INVALID_EXECUTION_ID,
+        PX_C_ERR_INVALID_MAGIC,
+        PX_C_ERR_INVALID_RESERVED,
+        PX_C_ERR_LENGTH_MISMATCH,
+        PX_C_ERR_TRUNCATED_PAYLOAD,
+        PX_C_STATUS_OK,
+        PX_C_SUBSTRATE_ID,
+        PX_INTEROP_ID,
+        PxCAbiAirlock,
+        PxCAbiAirlockProtocol,
+        PxCAbiBoundaryRequest,
+        decode_px_c_abi_response,
+        encode_px_c_abi_request,
+        validate_language_substrate_card,
+    )
+
+    airlock = PxCAbiAirlock.compile_and_create(work_dir=tmp_path / "px_build")
+    assert isinstance(airlock, PxCAbiAirlockProtocol)
+
+    # PX-I04: LanguageSubstrateCard com compilador real, flags ASan/UBSan e SHA-256 real do binário.
+    card = airlock.substrate_card
+    assert card.interop_id == PX_INTEROP_ID == "PX-INTEROP-001"
+    assert card.substrate_id == PX_C_SUBSTRATE_ID == "PX-C-001"
+    assert card.language == "c"
+    assert card.abi_contract_version == PX_C_ABI_CONTRACT_VERSION == "arkhe.px.c.abi.v1"
+    assert card.epistemic_role == PX_C_EPISTEMIC_ROLE
+    assert card.compiler_name in {"gcc", "clang"}
+    assert len(card.compiler_version) > 0
+    assert "-fsanitize=address,undefined" in card.compile_flags
+    assert set(card.sanitizers_enabled) >= {"address", "undefined"}
+    assert card.card_digest_sha256 == card.recompute_digest()
+
+    binary_path = Path(card.target_path)
+    assert binary_path.is_file()
+    real_sha = hashlib.sha256(binary_path.read_bytes()).hexdigest()
+    assert card.binary_sha256 == real_sha
+    validate_language_substrate_card(card, verify_binary_on_disk=True)
+
+    # PX-I04 (negativo): digest adulterado ou ausência de ASan/UBSan falha fechado.
+    bad_san_card = replace(
+        card,
+        compile_flags=("-std=c11", "-O2"),
+        sanitizers_enabled=(),
+    )
+    bad_san_card = replace(bad_san_card, card_digest_sha256=bad_san_card.recompute_digest())
+    with pytest.raises(ValueError, match="sanitizer obrigatório ausente"):
+        validate_language_substrate_card(bad_san_card, verify_binary_on_disk=True)
+
+    tampered_copy = tmp_path / "tampered_bin"
+    shutil.copy2(binary_path, tampered_copy)
+    with tampered_copy.open("ab") as handle:
+        handle.write(b"\x00")
+    tampered_card = replace(card, target_path=str(tampered_copy))
+    tampered_card = replace(tampered_card, card_digest_sha256=tampered_card.recompute_digest())
+    with pytest.raises(ValueError, match="adulteração detectada no binário"):
+        validate_language_substrate_card(tampered_card, verify_binary_on_disk=True)
+
+    # PX-I03: preservação exata de execution_id através da fronteira C ABI.
+    req = PxCAbiBoundaryRequest(
+        execution_id="px-c-001:AACA-D09-EXP-001:s11:collective",
+        condition="collective",
+        seed=11,
+        budget_b=40,
+        budget_allocated=40,
+        budget_spent=40,
+        coordination_calls=17,
+        execution_calls=23,
+        score_bps=4_769,
+        messages_attempted=17,
+        messages_delivered=17,
+        messages_dropped=0,
+        delivery_rate_bps=10_000,
+    )
+    res = airlock.verify_d09_condition(req)
+    assert res.status_code == PX_C_STATUS_OK
+    assert res.execution_id_preserved is True
+    assert res.request_execution_id == req.execution_id
+    assert res.response_execution_id == req.execution_id
+    assert len(res.boundary_tag_hex) == 16
+
+    # Determinismo da tag de fronteira sob mesma entrada.
+    res_repeat = airlock.verify_d09_condition(req)
+    assert res_repeat.boundary_tag_hex == res.boundary_tag_hex
+
+    # PX-I03 (negativo): execution_id vazio ou acima de 64 bytes falha fechado.
+    with pytest.raises(ValueError, match="PX-I03"):
+        encode_px_c_abi_request(replace(req, execution_id=""))
+    with pytest.raises(ValueError, match="PX-I03"):
+        encode_px_c_abi_request(replace(req, execution_id="x" * 65))
+
+    # PX-I05 / PX-I06: ponteiros nulos, buffers insuficientes e payloads malformados/truncados
+    # rejeitados fail-closed sob ASan/UBSan com zero avisos/erros.
+    assert airlock.run_abi_guard_selftest() is True
+    assert airlock.probe_malformed_rejection() is True
+
+    valid_wire = encode_px_c_abi_request(req)
+    malformed_cases: tuple[tuple[str, bytes, int], ...] = (
+        ("empty_payload", b"", PX_C_ERR_TRUNCATED_PAYLOAD),
+        ("truncated_body", valid_wire[:-3], PX_C_ERR_TRUNCATED_PAYLOAD),
+        ("bad_magic", b"NOPE" + valid_wire[4:], PX_C_ERR_INVALID_MAGIC),
+        (
+            "bad_version",
+            valid_wire[:4] + struct.pack("!H", 2) + valid_wire[6:],
+            PX_C_ERR_INVALID_ABI_VERSION,
+        ),
+        (
+            "nonzero_reserved",
+            valid_wire[:10] + struct.pack("!H", 1) + valid_wire[12:],
+            PX_C_ERR_INVALID_RESERVED,
+        ),
+        ("trailing_garbage", valid_wire + b"\xaa", PX_C_ERR_LENGTH_MISMATCH),
+        (
+            "bad_exec_id_byte",
+            valid_wire[:-1] + b"\x00",
+            PX_C_ERR_INVALID_EXECUTION_ID,
+        ),
+        (
+            "budget_invariant_violation",
+            encode_px_c_abi_request(replace(req, budget_spent=41)),
+            PX_C_ERR_BUDGET_INVARIANT,
+        ),
+        (
+            "score_out_of_range",
+            encode_px_c_abi_request(replace(req, score_bps=10_001)),
+            PX_C_ERR_FIELD_OUT_OF_RANGE,
+        ),
+        (
+            "messages_overflow_attempted",
+            encode_px_c_abi_request(replace(req, messages_dropped=5)),
+            PX_C_ERR_FIELD_OUT_OF_RANGE,
+        ),
+    )
+    for label, wire_payload, expected_err in malformed_cases:
+        rc, raw_resp, stderr_text = airlock.invoke_raw(wire_payload)
+        assert stderr_text == "", f"ASan/UBSan emitiu stderr inesperado em {label}: {stderr_text!r}"
+        _ver, status_code, tag_hex, resp_exec_id = decode_px_c_abi_response(raw_resp)
+        assert rc == expected_err, f"rc inesperado em {label}: {rc} != {expected_err}"
+        assert status_code == expected_err, f"status inesperado em {label}: {status_code}"
+        assert tag_hex == "0" * 16
+        assert resp_exec_id == ""
+
+
+def test_px_c001_d09_c01_patchwork_audit_consumer_verifies_substrate_and_fails_on_bypass(
+    tmp_path: Path,
+) -> None:
+    """Consumidor integrado D09-C01 + PX-C-001 em patchwork_audit: falha se airlock, proveniência ou PX-I03/I05 forem contornados."""
+    import json
+    import os
+    import subprocess
+    import sys
+
+    from arkhe_runtime.patchwork_audit import (
+        PatchworkAuditError,
+        verify_d09_c01_coordination_ablation_evidence,
+    )
+    from arkhe_runtime.social_scale_benchmark import (
+        CoordinationAblationConfig,
+        PxCAbiAirlock,
+        run_coordination_ablation_experiment,
+    )
+
+    cfg = CoordinationAblationConfig(
+        code_version="px-c-001-consumer-sha",
+        seeds=(11, 29, 47),
+        budget_b=60,
+        agent_count=8,
+        ablation_mode="drop_messages",
+        ablation_drop_rate_bps=7_500,
+    )
+    pure_manifest = run_coordination_ablation_experiment(cfg)
+    airlock = PxCAbiAirlock.compile_and_create(work_dir=tmp_path / "px_d09_build")
+    coupled_manifest = run_coordination_ablation_experiment(cfg, c_abi_airlock=airlock)
+
+    # Separação epistêmica (Competência != Substrato != Evidência): o airlock C ABI nunca
+    # altera scores, deltas nem a classificação empírica observada de D09-C01.
+    assert coupled_manifest.c_best_individual_bps == pure_manifest.c_best_individual_bps
+    assert coupled_manifest.c_collective_bps == pure_manifest.c_collective_bps
+    assert coupled_manifest.c_collective_degraded_bps == pure_manifest.c_collective_degraded_bps
+    assert coupled_manifest.delta_c_coord_bps == pure_manifest.delta_c_coord_bps
+    assert coupled_manifest.delta_c_ablation_bps == pure_manifest.delta_c_ablation_bps
+    assert coupled_manifest.observed_outcome == pure_manifest.observed_outcome
+
+    assert coupled_manifest.px_c_abi_attestation is not None
+    summary = verify_d09_c01_coordination_ablation_evidence(
+        coupled_manifest,
+        require_c_abi_substrate=True,
+    )
+    assert summary["verified"] is True
+    assert summary["c_abi_substrate_verified"] is True
+    assert summary["px_c001_substrate"]["verified"] is True
+    assert summary["px_c001_substrate"]["envelopes_verified"] == 9  # 3 seeds * 3 condições
+    assert summary["px_c001_substrate"]["execution_ids_preserved"] is True
+    assert summary["px_c001_substrate"]["malformed_probe_rejected"] is True
+    assert summary["px_c001_substrate"]["abi_guard_selftest_passed"] is True
+    assert summary["px_c001_substrate"]["epistemic_separation_preserved"] is True
+
+    # Controle negativo 1: airlock C ABI removido/omitido quando exigido -> falha fechado.
+    with pytest.raises(PatchworkAuditError) as exc_missing:
+        verify_d09_c01_coordination_ablation_evidence(
+            pure_manifest,
+            require_c_abi_substrate=True,
+        )
+    assert exc_missing.value.reason == "px_c001_missing_substrate_attestation"
+
+    # Controle negativo 2: flags ASan/UBSan removidas do LanguageSubstrateCard -> falha fechado.
+    base_att = coupled_manifest.px_c_abi_attestation
+    no_san_card = replace(
+        base_att.substrate_card,
+        compile_flags=("-std=c11", "-O2"),
+        sanitizers_enabled=(),
+    )
+    no_san_card = replace(no_san_card, card_digest_sha256=no_san_card.recompute_digest())
+    no_san_att = replace(base_att, substrate_card=no_san_card)
+    no_san_att = replace(no_san_att, attestation_digest_sha256=no_san_att.recompute_digest())
+    no_san_manifest = replace(coupled_manifest, px_c_abi_attestation=no_san_att)
+    no_san_manifest = replace(
+        no_san_manifest, manifest_digest_sha256=no_san_manifest.recompute_digest()
+    )
+    with pytest.raises(PatchworkAuditError) as exc_san:
+        verify_d09_c01_coordination_ablation_evidence(
+            no_san_manifest,
+            require_c_abi_substrate=True,
+        )
+    assert exc_san.value.reason == "px_c001_missing_required_sanitizers"
+
+    # Controle negativo 3: execution_id divergiu na fronteira C ABI (PX-I03) -> falha fechado.
+    bad_env = replace(base_att.verified_envelopes[0], response_execution_id="forged-exec-id")
+    bad_exec_att = replace(
+        base_att,
+        verified_envelopes=(bad_env, *base_att.verified_envelopes[1:]),
+    )
+    bad_exec_att = replace(bad_exec_att, attestation_digest_sha256=bad_exec_att.recompute_digest())
+    bad_exec_manifest = replace(coupled_manifest, px_c_abi_attestation=bad_exec_att)
+    bad_exec_manifest = replace(
+        bad_exec_manifest, manifest_digest_sha256=bad_exec_manifest.recompute_digest()
+    )
+    with pytest.raises(PatchworkAuditError) as exc_exec:
+        verify_d09_c01_coordination_ablation_evidence(
+            bad_exec_manifest,
+            require_c_abi_substrate=True,
+        )
+    assert exc_exec.value.reason == "px_c001_execution_id_mismatch"
+
+    # Controle negativo 4: rejeição fail-closed de payloads malformados contornada -> falha fechado.
+    bypassed_probe_att = replace(base_att, malformed_probe_rejected=False)
+    bypassed_probe_att = replace(
+        bypassed_probe_att,
+        attestation_digest_sha256=bypassed_probe_att.recompute_digest(),
+    )
+    bypassed_probe_manifest = replace(coupled_manifest, px_c_abi_attestation=bypassed_probe_att)
+    bypassed_probe_manifest = replace(
+        bypassed_probe_manifest,
+        manifest_digest_sha256=bypassed_probe_manifest.recompute_digest(),
+    )
+    with pytest.raises(PatchworkAuditError) as exc_probe:
+        verify_d09_c01_coordination_ablation_evidence(
+            bypassed_probe_manifest,
+            require_c_abi_substrate=True,
+        )
+    assert exc_probe.value.reason == "px_c001_malformed_probe_not_verified"
+
+    # Controle negativo 5: adulteração do binário compilado em disco -> falha fechado (PX-I04).
+    with Path(base_att.substrate_card.target_path).open("ab") as handle:
+        handle.write(b"\x90")
+    with pytest.raises(PatchworkAuditError) as exc_bin:
+        verify_d09_c01_coordination_ablation_evidence(
+            coupled_manifest,
+            require_c_abi_substrate=True,
+        )
+    assert exc_bin.value.reason == "px_c001_binary_digest_mismatch"
+
+    # Verifica CLI com `--with-c-abi-airlock` acoplado ao D09-C01.
+    repo_root = Path(__file__).resolve().parents[3]
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(repo_root / "cognition" / "arkhe-runtime")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "arkhe_runtime.social_scale_benchmark",
+            "--experiment",
+            "d09-c01",
+            "--budget",
+            "40",
+            "--seeds",
+            "11,29",
+            "--code-version",
+            "cli-px-c001-sha",
+            "--with-c-abi-airlock",
+            "--canonical",
+        ],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"CLI d09-c01 --with-c-abi-airlock falhou: {proc.stderr!r}"
+    cli_payload = json.loads(proc.stdout)
+    assert cli_payload["px_c_abi_attestation"]["interop_id"] == "PX-INTEROP-001"
+    assert cli_payload["px_c_abi_attestation"]["substrate_id"] == "PX-C-001"
+    assert cli_payload["px_c_abi_attestation"]["execution_ids_preserved"] is True
+    assert cli_payload["px_c_abi_attestation"]["malformed_probe_rejected"] is True
+    assert len(cli_payload["px_c_abi_attestation"]["substrate_card"]["binary_sha256"]) == 64

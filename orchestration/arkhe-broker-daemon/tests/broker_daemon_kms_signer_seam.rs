@@ -8,9 +8,10 @@ use arkhe_broker_daemon::{
     daemon::{BrokerDaemon, BrokerEffectExecutor, ProcessOutcome, SignedBrokerReceipt},
     kill_switch::KillSwitchController,
     kms::{
-        EphemeralTokenBroker, EphemeralTokenError, KmsEphemeralTokenBroker, KmsSignerConfig,
-        TokenScope, MAX_EPHEMERAL_TOKEN_TTL_SECS,
+        EphemeralTokenBroker, EphemeralTokenError, HttpKmsBackend, KmsEphemeralTokenBroker,
+        KmsSignerConfig, KmsSigningBackend, TokenScope, MAX_EPHEMERAL_TOKEN_TTL_SECS,
     },
+    providers::MAX_BROKER_HTTP_RESPONSE_BYTES,
     queue::{BrokerDispatchStore, InMemoryBrokerDispatchStore, LeasedBrokerJob},
 };
 use arkhe_core::Digest32;
@@ -128,6 +129,21 @@ async fn spawn_mock_kms_server(
                             "200 OK",
                             json!({ "signature_hex": hex::encode(sig_bytes) }).to_string(),
                         )
+                    }
+                    "/kms/oversized" => {
+                        let header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(header.as_bytes()).await;
+                        let chunk = vec![b'a'; 64 * 1024];
+                        let mut remaining = MAX_BROKER_HTTP_RESPONSE_BYTES + 64 * 1024;
+                        while remaining > 0 {
+                            let to_write = remaining.min(chunk.len());
+                            if stream.write_all(&chunk[..to_write]).await.is_err() {
+                                break;
+                            }
+                            remaining -= to_write;
+                        }
+                        let _ = stream.shutdown().await;
+                        return;
                     }
                     _ => ("404 Not Found", json!({"error": "not found"}).to_string()),
                 };
@@ -259,7 +275,7 @@ async fn seam_signed_broker_receipt_and_daemon_with_kms_signer() {
         spawn_mock_kms_server(kms_key).await;
 
     let kms_cfg = KmsSignerConfig {
-        endpoint_url,
+        endpoint_url: endpoint_url.clone(),
         key_id: "broker-seam-kms-key-1".into(),
         public_key_hex: hex::encode(kms_pk),
         bearer_token_env: None,
@@ -395,6 +411,91 @@ async fn seam_signed_broker_receipt_and_daemon_with_kms_signer() {
         "expected FAIL_CLOSED error, got: {err}"
     );
     assert_eq!(sign_calls.load(Ordering::SeqCst), 3);
+
+    // 4. Hardening fail-closed: rejeitar URLs SSRF/userinfo/metadados, redirect 302 com
+    //    Authorization e corpo de resposta > 2 MiB.
+    for forbidden_url in [
+        "https://169.254.169.254/latest/meta-data/",
+        "https://user:pass@kms.example.com/kms/sign",
+        "https://[fe80::1]/kms/sign",
+        "https://0.0.0.0/kms/sign",
+        "https://[::]/kms/sign",
+        "https://metadata.google.internal/computeMetadata/v1/",
+        "http://kms.example.com/kms/sign",
+    ] {
+        assert!(
+            HttpKmsBackend::new(forbidden_url, None).is_err(),
+            "HttpKmsBackend::new deve rejeitar URL proibida: {forbidden_url}"
+        );
+    }
+
+    // Redirect 302 com cabeçalho Authorization não pode ser seguido nem vazar credencial.
+    let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let leaked_hits = Arc::new(AtomicUsize::new(0));
+    let leaked_hits_c = leaked_hits.clone();
+    let target_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = target_listener.accept().await {
+            let mut buf = vec![0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            leaked_hits_c.fetch_add(1, Ordering::SeqCst);
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await;
+        }
+    });
+
+    let redirect_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redirect_addr = redirect_listener.local_addr().unwrap();
+    let redirect_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = redirect_listener.accept().await {
+            let mut buf = vec![0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let token_env = "ARKHE_TEST_KMS_REDIRECT_TOKEN_SEAM";
+    std::env::set_var(token_env, "kms-super-secret-redirect-token");
+    let redirect_backend = HttpKmsBackend::new(
+        format!("http://{redirect_addr}/kms/sign"),
+        Some(token_env.to_string()),
+    )
+    .expect("loopback redirect URL deve construir backend");
+    let redirect_err = redirect_backend
+        .sign_payload("broker-seam-kms-key-1", b"redirect-test")
+        .await
+        .expect_err("redirect 302 no KMS deve falhar fechado");
+    assert!(
+        redirect_err.contains("302") || redirect_err.contains("redirect"),
+        "erro de redirect inesperado: {redirect_err}"
+    );
+    assert_eq!(
+        leaked_hits.load(Ordering::SeqCst),
+        0,
+        "redirect 302 não pode vazar Authorization para o destino redirecionado"
+    );
+    std::env::remove_var(token_env);
+    redirect_task.abort();
+    target_task.abort();
+
+    // Resposta > 2 MiB deve falhar fechado antes de alocar memória ilimitada.
+    let base_url = endpoint_url.trim_end_matches("/kms/sign");
+    let oversized_backend = HttpKmsBackend::new(format!("{base_url}/kms/oversized"), None)
+        .expect("loopback oversized URL deve construir backend");
+    let oversized_err = oversized_backend
+        .sign_payload("broker-seam-kms-key-1", b"oversized-test")
+        .await
+        .expect_err("resposta KMS > 2 MiB deve falhar fechado");
+    assert!(
+        oversized_err.contains("2097152")
+            || oversized_err.contains("maximum")
+            || oversized_err.contains("limite"),
+        "erro esperado de limite de corpo > 2 MiB, obtido: {oversized_err}"
+    );
 
     server_task.abort();
     let _ = fs::remove_dir_all(&dir);
@@ -583,6 +684,133 @@ async fn ephemeral_agent_token_rejects_expired_replayed_or_out_of_scope_tool() {
         broker.issue_token(scope, 60, now).await.unwrap_err(),
         EphemeralTokenError::SigningFailed(_)
     ));
+
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn kms_signer_rejects_ssrf_urls_redirects_and_oversized_responses() {
+    let kms_key = SigningKey::from_bytes(&[0x73u8; 32]);
+    let kms_pk = kms_key.verifying_key().to_bytes();
+
+    // 1. Rejeita URLs SSRF, prefix-spoofing, link-local, metadados cloud, userinfo e HTTP não-loopback.
+    for forbidden_url in [
+        "http://localhost.evil.com/kms/sign",
+        "http://127.0.0.2:8080/kms/sign",
+        "https://169.254.169.254/latest/meta-data/",
+        "http://169.254.169.254/latest/meta-data/",
+        "https://[fe80::1]/kms/sign",
+        "https://[::ffff:169.254.169.254]/kms/sign",
+        "https://metadata.google.internal/computeMetadata/v1/",
+        "https://user:pass@kms.example/sign",
+        "http://kms.example/sign",
+        "",
+    ] {
+        let cfg = KmsSignerConfig {
+            endpoint_url: forbidden_url.to_string(),
+            key_id: "kms-ssrf-test".into(),
+            public_key_hex: hex::encode(kms_pk),
+            bearer_token_env: None,
+        };
+        let err = cfg
+            .build_signer()
+            .err()
+            .unwrap_or_else(|| panic!("KmsSignerConfig deve rejeitar {forbidden_url}"));
+        assert!(
+            err.contains("FAIL_CLOSED"),
+            "erro para {forbidden_url} deve ser FAIL_CLOSED, obtido: {err}"
+        );
+    }
+
+    // 2. Servidor mock que responde 302 em /redirect e > 2 MiB em /oversized.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let redirect_target_hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&redirect_target_hits);
+
+    let server_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let hits = Arc::clone(&hits_clone);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let Ok(n) = stream.read(&mut buf).await else {
+                    return;
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                match path {
+                    "/redirect" => {
+                        let resp = "HTTP/1.1 302 Found\r\nLocation: /target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    }
+                    "/target" => {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let body = r#"{"signature_hex":"00"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    }
+                    "/oversized" => {
+                        let oversized_len = 2 * 1024 * 1024 + 128;
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {oversized_len}\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(header.as_bytes()).await;
+                    }
+                    _ => {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                }
+            });
+        }
+    });
+
+    let redirect_signer = KmsSignerConfig {
+        endpoint_url: format!("http://{addr}/redirect"),
+        key_id: "kms-redirect-test".into(),
+        public_key_hex: hex::encode(kms_pk),
+        bearer_token_env: None,
+    }
+    .build_signer()
+    .expect("loopback redirect URL deve construir signer");
+    let redir_err = redirect_signer
+        .sign(b"payload")
+        .await
+        .expect_err("redirect 3xx no KMS deve falhar fechado");
+    assert!(
+        redir_err.contains("FAIL_CLOSED") && redir_err.contains("redirect"),
+        "erro de redirect inesperado: {redir_err}"
+    );
+    assert_eq!(
+        redirect_target_hits.load(Ordering::SeqCst),
+        0,
+        "cliente KMS não deve seguir redirecionamento 3xx"
+    );
+
+    let oversized_signer = KmsSignerConfig {
+        endpoint_url: format!("http://{addr}/oversized"),
+        key_id: "kms-oversized-test".into(),
+        public_key_hex: hex::encode(kms_pk),
+        bearer_token_env: None,
+    }
+    .build_signer()
+    .expect("loopback oversized URL deve construir signer");
+    let big_err = oversized_signer
+        .sign(b"payload")
+        .await
+        .expect_err("corpo > 2 MiB no KMS deve falhar fechado");
+    assert!(
+        big_err.contains("FAIL_CLOSED") && big_err.contains("exceeds maximum size limit"),
+        "erro de corpo excessivo inesperado: {big_err}"
+    );
 
     server_task.abort();
 }

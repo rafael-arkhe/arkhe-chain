@@ -12,7 +12,7 @@ execFileSync(process.execPath, [fileURLToPath(new URL('../scripts/setup.mjs', im
   stdio: 'pipe',
 });
 
-const { db, auditIntegrity } = await import('../lib/store.mjs');
+const { db, auditIntegrity, queryEvents } = await import('../lib/store.mjs');
 const { login } = await import('../lib/auth.mjs');
 const { handle } = await import('../lib/http.mjs');
 const { csvCell, sanitizeFilename } = await import('../lib/audit.mjs');
@@ -20,10 +20,12 @@ const { AUDIT_ACTION_LABELS } = await import('../lib/audit-labels.mjs');
 
 const credentials = JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, 'credentials.json'), 'utf8'));
 const tokens = Object.fromEntries(
-  credentials.map(cred => {
-    const result = login(cred.email, cred.password);
-    return [result.user.role, result.token];
-  }),
+  await Promise.all(
+    credentials.map(async cred => {
+      const result = await login(cred.email, cred.password);
+      return [result.user.role, result.token];
+    }),
+  ),
 );
 
 async function apiCall(pathWithQuery, role, method = 'GET') {
@@ -51,6 +53,18 @@ test('SQLite creates json_extract indexes on events and preserves append-only tr
   assert.equal(indexes.has('events_at'), true);
   assert.equal(indexes.has('events_actor'), true);
   assert.equal(indexes.has('events_action'), true);
+  assert.equal(indexes.has('events_document_id'), true);
+
+  const distinctDocumentsPlan = conn
+    .prepare(
+      `EXPLAIN QUERY PLAN SELECT COUNT(DISTINCT json_extract(value, '$.documentId')) AS count FROM events WHERE json_extract(value, '$.documentId') IS NOT NULL AND instr(json_extract(value, '$.documentId'), ':') = 0`,
+    )
+    .all();
+  assert.equal(
+    distinctDocumentsPlan.some(step => /COVERING INDEX\s+events_document_id\b/.test(step.detail)),
+    true,
+    `Expected distinctDocuments EXPLAIN QUERY PLAN to use COVERING INDEX events_document_id, got: ${JSON.stringify(distinctDocumentsPlan)}`,
+  );
 
   seedRawEvent('2026-11-01T10:00:00.000Z', 'owner-1', 'created', 'doc-11111111');
   assert.throws(() => conn.exec("UPDATE events SET value='{}' WHERE seq=1"), /append only/);
@@ -99,6 +113,7 @@ test('GET /api/audit supports filtering, facets, sorting, pagination, and nullab
   const actionRes = await apiCall('audit?action=request_changes', 'owner');
   const actionData = await actionRes.json();
   assert.equal(actionData.total, 2);
+  assert.equal(actionData.summary.totalEvents, 5);
   assert.equal(actionData.events.every(row => row.event.action === 'request_changes'), true);
 
   // Filter by actor
@@ -222,6 +237,31 @@ test('AUDIT_ACTION_LABELS covers request_changes and every static action emitted
       AUDIT_ACTION_LABELS[action],
       `Missing Portuguese label in AUDIT_ACTION_LABELS for emitted action: ${action}`,
     );
+  }
+});
+
+test('queryEvents skips duplicate SELECT COUNT(*) FROM events when unfiltered', () => {
+  const conn = db();
+  const originalPrepare = conn.prepare.bind(conn);
+  const countQueries = [];
+  conn.prepare = sql => {
+    if (/^\s*SELECT\s+COUNT\(\*\)\s+AS\s+count\s+FROM\s+events\b/i.test(sql)) {
+      countQueries.push(sql.trim());
+    }
+    return originalPrepare(sql);
+  };
+  try {
+    const unfiltered = queryEvents({}, { page: 1, pageSize: 2 });
+    assert.equal(unfiltered.summary.totalEvents, unfiltered.total);
+    assert.equal(countQueries.length, 1);
+
+    countQueries.length = 0;
+    const filtered = queryEvents({ action: 'request_changes' }, { page: 1, pageSize: 2 });
+    assert.equal(filtered.total, 2);
+    assert.equal(filtered.summary.totalEvents, unfiltered.total);
+    assert.equal(countQueries.length, 2);
+  } finally {
+    conn.prepare = originalPrepare;
   }
 });
 

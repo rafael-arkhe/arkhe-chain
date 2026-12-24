@@ -40,6 +40,7 @@ pub mod binding;
 pub mod co_attestation;
 #[cfg(feature = "tdx")]
 pub mod collateral_cache;
+pub mod compute_attestation;
 pub mod error;
 #[cfg(feature = "tdx")]
 pub mod invariant;
@@ -65,12 +66,19 @@ pub use co_attestation::{
     derive_co_attestation_report_data_with_workload_bytes, proof_digest_blake3,
     verify_co_attestation_binding, CoAttestationError, ProofSchemeId, ProofSchemePolicy,
     ProofSchemeStatus, SchemeProofEnvelope, TeeCoAttestationBundle, TrustedBaseManifest,
-    CO_ATTESTATION_DOMAIN, CO_ATTESTATION_DOMAIN_V1, CO_ATTESTATION_DOMAIN_V2, PQ_STARK_DOMAIN,
-    TRUSTED_BASE_MANIFEST_DOMAIN,
+    CO_ATTESTATION_DOMAIN, CO_ATTESTATION_DOMAIN_V1, CO_ATTESTATION_DOMAIN_V2,
+    CO_ATTESTATION_MANIFEST_DOMAIN, PQ_STARK_DOMAIN, TRUSTED_BASE_MANIFEST_DOMAIN,
 };
 #[cfg(feature = "tdx")]
 pub use collateral_cache::{
     load_newest, CachedCollateral, CollateralSource, CollateralValidity, DEFAULT_COLLATERAL_TTL,
+};
+pub use compute_attestation::{
+    evaluate_window_closing_alert, verify_model_promotion_receipt, AdversarialVulnerabilityLevel,
+    ComputeAttestationError, ComputeAttestationPolicy, ComputeMeteringReceipt,
+    FabConcentrationSnapshot, ProofOfTrainingRecord, TrlMaturityEntry, WindowClosingAlert,
+    EVENT_WINDOW_CLOSING, MTACE_COMPUTE_RECEIPT_DOMAIN, MTACE_REQUIRED_TARGETS,
+    PROOF_OF_TRAINING_DOMAIN,
 };
 #[cfg(feature = "tdx")]
 pub use dcap_qvl::QuoteCollateralV3;

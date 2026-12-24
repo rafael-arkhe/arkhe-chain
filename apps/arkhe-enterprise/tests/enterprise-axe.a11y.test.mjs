@@ -216,7 +216,17 @@ async function launchChromium() {
   }
 }
 
-async function installSyntheticApi(page, { authenticated = true, profile = SYNTHETIC_ENTERPRISE_STATE.profile } = {}) {
+async function installSyntheticApi(
+  page,
+  {
+    authenticated = true,
+    profile = SYNTHETIC_ENTERPRISE_STATE.profile,
+    pendingPreview = SYNTHETIC_ENTERPRISE_STATE.pendingPreview,
+    registryConfigured = SYNTHETIC_ENTERPRISE_STATE.registryConfigured,
+    representationPolicy = SYNTHETIC_ENTERPRISE_STATE.representationPolicy,
+    onboardingReadiness = SYNTHETIC_ENTERPRISE_STATE.onboardingReadiness,
+  } = {},
+) {
   await page.route('**/api/**', async route => {
     const url = new URL(route.request().url());
     const apiPath = url.pathname.replace(/^\/api\//, '');
@@ -242,7 +252,14 @@ async function installSyntheticApi(page, { authenticated = true, profile = SYNTH
       await route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify({ ...SYNTHETIC_ENTERPRISE_STATE, profile }),
+        body: JSON.stringify({
+          ...SYNTHETIC_ENTERPRISE_STATE,
+          profile,
+          pendingPreview,
+          registryConfigured,
+          representationPolicy,
+          onboardingReadiness,
+        }),
       });
       return;
     }
@@ -297,7 +314,10 @@ async function auditPage(page, routeLabel, { screenshotName, includeSelector } =
       animations: 'disabled',
     });
   }
-  assertNoWcagViolations(routeLabel, results.violations);
+  const prohibitedAttrIncomplete = (results.incomplete || []).filter(
+    item => item.id === 'aria-prohibited-attr',
+  );
+  assertNoWcagViolations(routeLabel, [...results.violations, ...prohibitedAttrIncomplete]);
   return results;
 }
 
@@ -365,7 +385,7 @@ test('passes_wcag22_aa_axe_audit_on_rendered_routes', async () => {
     const unauthPage = await unauthContext.newPage();
     unauthPage.on('pageerror', err => pageErrors.push(err.message));
     await installSyntheticApi(unauthPage, { authenticated: false });
-    await unauthPage.goto(`${origin}/`, { waitUntil: 'networkidle' });
+    await unauthPage.goto(`${origin}/`, { waitUntil: 'domcontentloaded' });
     await unauthPage.getByRole('heading', { name: 'Arkhe Enterprise', level: 1 }).waitFor();
     await auditPage(unauthPage, '/ (não autenticado)', { screenshotName: 'enterprise-unauth' });
     await unauthContext.close();
@@ -381,7 +401,7 @@ test('passes_wcag22_aa_axe_audit_on_rendered_routes', async () => {
     await installSyntheticApi(page, { authenticated: true });
 
     // 2a. Dashboard (/) + skip link e landmark main#conteudo no DOM real
-    await page.goto(`${origin}/`, { waitUntil: 'networkidle' });
+    await page.goto(`${origin}/`, { waitUntil: 'domcontentloaded' });
     await page.locator('main#conteudo[tabindex="-1"]').waitFor();
     assert.equal(await page.locator('a.skip[href="#conteudo"]').count(), 1);
     await auditPage(page, '/ (painel autenticado)', { screenshotName: 'enterprise-dashboard' });
@@ -404,7 +424,7 @@ test('passes_wcag22_aa_axe_audit_on_rendered_routes', async () => {
     );
 
     // 2c. /perfis + verificação real de <fieldset class="ent-fieldset"><legend>
-    await page.goto(`${origin}/perfis`, { waitUntil: 'networkidle' });
+    await page.goto(`${origin}/perfis`, { waitUntil: 'domcontentloaded' });
     await page.getByRole('heading', { name: 'Seu setor. Sua perspectiva.', level: 1 }).waitFor();
     assert.ok(
       (await page.locator('fieldset.ent-fieldset > legend').count()) >= 1,
@@ -415,7 +435,7 @@ test('passes_wcag22_aa_axe_audit_on_rendered_routes', async () => {
     // 2d. /onboarding (portão de pré-requisitos + modo pré-visualização com fieldset/legend)
     await page.unroute('**/api/**');
     await installSyntheticApi(page, { authenticated: true, profile: null });
-    await page.goto(`${origin}/onboarding`, { waitUntil: 'networkidle' });
+    await page.goto(`${origin}/onboarding`, { waitUntil: 'domcontentloaded' });
     const previewBtn = page.getByRole('button', { name: /Continuar em modo de pré-visualização/i });
     await previewBtn.waitFor();
     await auditPage(page, '/onboarding (portão de pré-requisitos)', {
@@ -436,9 +456,118 @@ test('passes_wcag22_aa_axe_audit_on_rendered_routes', async () => {
     });
 
     // 2e. Página 404 (not-found.tsx)
-    await page.goto(`${origin}/rota-inexistente`, { waitUntil: 'networkidle' });
+    await page.goto(`${origin}/rota-inexistente`, { waitUntil: 'domcontentloaded' });
     await page.getByRole('heading', { name: 'Este endereço não está ativo neste portal' }).waitFor();
     await auditPage(page, '/rota-inexistente (404)', { screenshotName: 'enterprise-404' });
+
+    await context.close();
+    assert.deepEqual(pageErrors, [], `Erros de runtime no navegador: ${pageErrors.join('; ')}`);
+  } finally {
+    await browser?.close();
+    if (server) {
+      await new Promise(resolveClose => server.close(resolveClose));
+    }
+    if (previousDataDir === undefined) {
+      delete process.env.ARKHE_INTRA_DATA_DIR;
+    } else {
+      process.env.ARKHE_INTRA_DATA_DIR = previousDataDir;
+    }
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('representation tab with active representationPolicy has zero WCAG 2.2 axe violations', async () => {
+  ensureProductionBuild();
+
+  const dataDir = mkdtempSync(join(tmpdir(), 'arkhe-enterprise-a11y-rep-'));
+  const previousDataDir = process.env.ARKHE_INTRA_DATA_DIR;
+  process.env.ARKHE_INTRA_DATA_DIR = dataDir;
+
+  const next = requireApp('next');
+  const app = next({ dev: false, dir: appRoot });
+  let server;
+  let browser;
+
+  try {
+    await app.prepare();
+    server = createServer(app.getRequestHandler());
+    await new Promise((resolveListen, rejectListen) => {
+      server.once('error', rejectListen);
+      server.listen(0, '127.0.0.1', resolveListen);
+    });
+    const { port } = server.address();
+    const origin = `http://127.0.0.1:${port}`;
+
+    browser = await launchChromium();
+    const pageErrors = [];
+
+    const context = await browser.newContext({
+      viewport: { width: 1280, height: 900 },
+      locale: 'pt-BR',
+      reducedMotion: 'reduce',
+    });
+    const page = await context.newPage();
+    page.on('pageerror', err => pageErrors.push(err.message));
+
+    const activePreview = {
+      previewHash: 'd'.repeat(64),
+      expiresAt: Date.now() + 10 * 60_000,
+      sectorVersion: '0.2',
+      sectorHash: 'a'.repeat(64),
+      configuration: {
+        company: 'Arkhe Serviços Ltda',
+        cnpj: '11.222.333/0001-81',
+        cnae: '6201-5/01',
+        sectorId: 'technology',
+        sectorSnapshot: SYNTHETIC_SECTOR,
+        departments: ['compliance'],
+        integrations: ['sso'],
+      },
+      sector: SYNTHETIC_SECTOR,
+    };
+
+    await page.addInitScript(() => {
+      window.sessionStorage.setItem(
+        'arkhe.enterprise.onboarding.draft.v1',
+        JSON.stringify({
+          step: 5,
+          company: 'Arkhe Serviços Ltda',
+          cnpj: '11.222.333/0001-81',
+          cnae: '6201-5/01',
+          sectorId: 'technology',
+          departments: ['compliance'],
+          integrations: ['sso'],
+        }),
+      );
+    });
+
+    await installSyntheticApi(page, {
+      authenticated: true,
+      profile: null,
+      pendingPreview: activePreview,
+      registryConfigured: true,
+      representationPolicy: {
+        phase: 'external',
+        implemented: ['ECnpj', 'PowerOfAttorney'],
+        pending: ['Qsa'],
+        gatewayConfigured: true,
+        custodyConfigured: true,
+        powersVerified: true,
+      },
+      onboardingReadiness: {
+        canCommit: true,
+        mode: 'ready',
+        blockers: [],
+      },
+    });
+
+    await page.goto(`${origin}/onboarding`, { waitUntil: 'domcontentloaded' });
+    const pemSummary = page.locator('.ent-pem-summary');
+    await pemSummary.waitFor({ state: 'visible' });
+
+    await auditPage(page, '/onboarding (etapa 5 — representação ICP-Brasil ativa / .ent-pem-summary)', {
+      screenshotName: 'enterprise-representation-active',
+    });
 
     await context.close();
     assert.deepEqual(pageErrors, [], `Erros de runtime no navegador: ${pageErrors.join('; ')}`);

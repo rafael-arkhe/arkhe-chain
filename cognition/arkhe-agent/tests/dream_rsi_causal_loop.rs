@@ -20,10 +20,11 @@ use arkhe_learning::{
     compute_grpo_group_advantages, evaluate_causal_dream_rsi_ablation,
     validate_causal_dream_rsi_gates, BftAdmissionGateInput, CausalDreamRsiAblationReport,
     CausalDreamRsiConfig, CausalDreamRsiError, CausalDreamRsiLoop, CausalDreamRsiStepOutcome,
-    DeterministicCausalDreamRsiLoop, ExactMatchRlvrVerifier, GrpoUpdateConfig, RlvrRolloutGroup,
-    RlvrVerificationResult, RlvrVerifier, RolloutSample, SmtCertificationGateInput,
-    VerifiableRewardEnvironment, CANONICAL_CAUSAL_DREAM_RSI_SEEDS, CAUSAL_DREAM_RSI_TAU_DERIVADO,
-    MIN_CAUSAL_DREAM_RSI_SEEDS,
+    DeterministicCausalDreamRsiLoop, ExactMatchRlvrVerifier, GrpoUpdateConfig,
+    RlPolicyVerificationGateInput, RlPolicyVerificationMode, RlvrAlgorithmCardBinding,
+    RlvrEpistemicState, RlvrRolloutGroup, RlvrVerificationResult, RlvrVerifier, RolloutSample,
+    SmtCertificationGateInput, VerifiableRewardEnvironment, CANONICAL_CAUSAL_DREAM_RSI_SEEDS,
+    CAUSAL_DREAM_RSI_TAU_DERIVADO, MIN_CAUSAL_DREAM_RSI_SEEDS,
 };
 use arkhe_metacognition::{BroadcastToMetacognition, MetacognitiveGate};
 
@@ -50,6 +51,22 @@ fn valid_bft_gate() -> BftAdmissionGateInput {
             b"AKG:TEST:OPENCLAW-PROPOSAL:v1\0",
             b"bft-finalized-commit-proposal",
         ),
+    }
+}
+
+fn valid_rl_policy_gate(mode: RlPolicyVerificationMode) -> RlPolicyVerificationGateInput {
+    let artifact_tag: &[u8] = match mode {
+        RlPolicyVerificationMode::FormalProof => b"a23-lean4-formal-safety-shield-proof",
+        RlPolicyVerificationMode::ProbabilisticBound => b"a23-probabilistic-safety-bound-cert",
+    };
+    RlPolicyVerificationGateInput {
+        verification_mode: mode,
+        horizon_steps: 32,
+        unsafe_state_probability_ppm: 120,
+        max_allowed_ppm: 1_000,
+        artifact_digest: Digest32::blake3(b"AKG:TEST:A23-RL-POLICY-ARTIFACT:v1\0", artifact_tag),
+        algorithm_card: RlvrAlgorithmCardBinding::canonical_a23(),
+        claimed_epistemic_state: None,
     }
 }
 
@@ -342,6 +359,8 @@ impl RlvrVerifier for NoOpRlvrVerifier {
 fn test_rlvr_grpo_causal_ablation_and_fail_closed_gate() {
     let ok_smt = valid_smt_gate();
     let ok_bft = valid_bft_gate();
+    let ok_rl_prob = valid_rl_policy_gate(RlPolicyVerificationMode::ProbabilisticBound);
+    let ok_rl_formal = valid_rl_policy_gate(RlPolicyVerificationMode::FormalProof);
     let mut env = VerifiableRewardEnvironment::new(
         ExactMatchRlvrVerifier::default(),
         GrpoUpdateConfig::default(),
@@ -364,11 +383,100 @@ fn test_rlvr_grpo_causal_ablation_and_fail_closed_gate() {
     let mut partial_smt = ok_smt.clone();
     partial_smt.full_coord_coverage = false;
     let ev_partial = env
-        .evaluate_and_gate_update(&valid_batch, &partial_smt, &ok_bft)
+        .evaluate_and_gate_update(&valid_batch, &partial_smt, &ok_bft, &ok_rl_prob)
         .expect("rejeição SMT parcial deve retornar evidência estruturada");
     assert!(!ev_partial.admitted);
     assert_eq!(ev_partial.policy_delta_bps, 0);
     assert_eq!(ev_partial.evidence_digest, Digest32::ZERO);
+    assert_eq!(ev_partial.epistemic_state, RlvrEpistemicState::Unverified);
+    assert_eq!(env.admitted_policy_updates(), 0);
+    assert_eq!(env.policy_score_bps(), initial_policy_score);
+
+    // 2b. Gate AACA A23 (AACA-I7, AACA-I8, AACA-I9) bloqueia em modo fail-closed
+    //     quando artifact_digest == ZERO, probabilidade excede limite, horizonte == 0,
+    //     problem_class/inductive_bias vazios/placeholder ou claim FORMALLY_VERIFIED sem prova formal.
+    let mut zero_artifact_rl = ok_rl_formal.clone();
+    zero_artifact_rl.artifact_digest = Digest32::ZERO;
+    let ev_zero_art = env
+        .evaluate_and_gate_update(&valid_batch, &ok_smt, &ok_bft, &zero_artifact_rl)
+        .expect("artifact_digest nulo deve rejeitar fail-closed");
+    assert!(!ev_zero_art.admitted);
+    assert_eq!(ev_zero_art.policy_delta_bps, 0);
+    assert_eq!(ev_zero_art.evidence_digest, Digest32::ZERO);
+    assert_eq!(ev_zero_art.epistemic_state, RlvrEpistemicState::Unverified);
+    assert_eq!(env.admitted_policy_updates(), 0);
+    assert_eq!(env.policy_score_bps(), initial_policy_score);
+
+    let mut zero_horizon_rl = ok_rl_prob.clone();
+    zero_horizon_rl.horizon_steps = 0;
+    let ev_zero_horizon = env
+        .evaluate_and_gate_update(&valid_batch, &ok_smt, &ok_bft, &zero_horizon_rl)
+        .expect("horizon_steps == 0 deve rejeitar fail-closed");
+    assert!(!ev_zero_horizon.admitted);
+    assert_eq!(ev_zero_horizon.policy_delta_bps, 0);
+    assert_eq!(env.admitted_policy_updates(), 0);
+    assert_eq!(env.policy_score_bps(), initial_policy_score);
+
+    let mut unsafe_prob_rl = ok_rl_prob.clone();
+    unsafe_prob_rl.unsafe_state_probability_ppm = unsafe_prob_rl.max_allowed_ppm + 1;
+    let ev_unsafe_prob = env
+        .evaluate_and_gate_update(&valid_batch, &ok_smt, &ok_bft, &unsafe_prob_rl)
+        .expect("unsafe_state_probability_ppm > max_allowed_ppm deve rejeitar fail-closed");
+    assert!(!ev_unsafe_prob.admitted);
+    assert_eq!(ev_unsafe_prob.policy_delta_bps, 0);
+    assert_eq!(ev_unsafe_prob.evidence_digest, Digest32::ZERO);
+    assert_eq!(
+        ev_unsafe_prob.epistemic_state,
+        RlvrEpistemicState::Unverified
+    );
+    assert_eq!(env.admitted_policy_updates(), 0);
+    assert_eq!(env.policy_score_bps(), initial_policy_score);
+
+    let mut empty_problem_class_rl = ok_rl_prob.clone();
+    empty_problem_class_rl.algorithm_card.problem_class = "   ".into();
+    let ev_empty_pc = env
+        .evaluate_and_gate_update(&valid_batch, &ok_smt, &ok_bft, &empty_problem_class_rl)
+        .expect("problem_class vazio deve rejeitar fail-closed");
+    assert!(!ev_empty_pc.admitted);
+    assert_eq!(ev_empty_pc.policy_delta_bps, 0);
+    assert_eq!(env.admitted_policy_updates(), 0);
+    assert_eq!(env.policy_score_bps(), initial_policy_score);
+
+    let mut placeholder_bias_rl = ok_rl_prob.clone();
+    placeholder_bias_rl.algorithm_card.inductive_bias = "TBD".into();
+    let ev_placeholder_ib = env
+        .evaluate_and_gate_update(&valid_batch, &ok_smt, &ok_bft, &placeholder_bias_rl)
+        .expect("inductive_bias placeholder deve rejeitar fail-closed");
+    assert!(!ev_placeholder_ib.admitted);
+    assert_eq!(ev_placeholder_ib.policy_delta_bps, 0);
+    assert_eq!(env.admitted_policy_updates(), 0);
+    assert_eq!(env.policy_score_bps(), initial_policy_score);
+
+    let mut wrong_algo_id_rl = ok_rl_prob.clone();
+    wrong_algo_id_rl.algorithm_card.algorithm_id = "A19".into();
+    let ev_wrong_algo = env
+        .evaluate_and_gate_update(&valid_batch, &ok_smt, &ok_bft, &wrong_algo_id_rl)
+        .expect("algorithm_id diferente de A23 deve rejeitar fail-closed");
+    assert!(!ev_wrong_algo.admitted);
+    assert_eq!(ev_wrong_algo.policy_delta_bps, 0);
+    assert_eq!(env.admitted_policy_updates(), 0);
+    assert_eq!(env.policy_score_bps(), initial_policy_score);
+
+    let mut forged_formal_claim_rl = ok_rl_prob.clone();
+    forged_formal_claim_rl.claimed_epistemic_state = Some(RlvrEpistemicState::FormallyVerified);
+    let ev_forged_claim = env
+        .evaluate_and_gate_update(&valid_batch, &ok_smt, &ok_bft, &forged_formal_claim_rl)
+        .expect("alegação FORMALLY_VERIFIED sem FormalProof deve rejeitar fail-closed");
+    assert!(!ev_forged_claim.admitted);
+    assert!(ev_forged_claim
+        .rejection_reason
+        .as_deref()
+        .is_some_and(|r| r.contains("REJECTED_UNLABELED_CLAIM")));
+    assert_eq!(ev_forged_claim.policy_delta_bps, 0);
+    assert_eq!(
+        ev_forged_claim.epistemic_state,
+        RlvrEpistemicState::Unverified
+    );
     assert_eq!(env.admitted_policy_updates(), 0);
     assert_eq!(env.policy_score_bps(), initial_policy_score);
 
@@ -409,7 +517,7 @@ fn test_rlvr_grpo_causal_ablation_and_fail_closed_gate() {
             .collect(),
     };
     let ev_kl = env
-        .evaluate_and_gate_update(&kl_overflow_batch, &ok_smt, &ok_bft)
+        .evaluate_and_gate_update(&kl_overflow_batch, &ok_smt, &ok_bft, &ok_rl_prob)
         .expect("KL acima do teto deve produzir evidência rejeitada");
     assert!(!ev_kl.admitted);
     assert!(ev_kl
@@ -417,20 +525,47 @@ fn test_rlvr_grpo_causal_ablation_and_fail_closed_gate() {
         .as_deref()
         .is_some_and(|r| r.contains("KL")));
     assert_eq!(ev_kl.policy_delta_bps, 0);
+    assert_eq!(ev_kl.epistemic_state, RlvrEpistemicState::Unverified);
     assert_eq!(env.admitted_policy_updates(), 0);
     assert_eq!(env.policy_score_bps(), initial_policy_score);
 
-    // 4. Lote e gates válidos admitem atualização GRPO e propagam ao MetacognitiveGate.
+    // 4. Lote e gates válidos admitem atualização GRPO, derivam epistemic_state
+    //    e vinculam AlgorithmCard A23 na pré-imagem de evidence_digest.
     let ev_ok = env
-        .evaluate_and_gate_update(&valid_batch, &ok_smt, &ok_bft)
-        .expect("lote e gates válidos devem admitir atualização GRPO");
+        .evaluate_and_gate_update(&valid_batch, &ok_smt, &ok_bft, &ok_rl_prob)
+        .expect("lote e gates válidos (ProbabilisticBound) devem admitir atualização GRPO");
     assert!(ev_ok.admitted);
     assert!(ev_ok.verified_count > 0 && ev_ok.verified_count < ev_ok.group_size);
     assert!(ev_ok.reward_std_dev > 0.0);
     assert_ne!(ev_ok.evidence_digest, Digest32::ZERO);
+    assert_eq!(
+        ev_ok.epistemic_state,
+        RlvrEpistemicState::EmpiricallyValidated
+    );
     assert_eq!(ev_ok.tau_label, CAUSAL_DREAM_RSI_TAU_DERIVADO);
     assert_eq!(env.admitted_policy_updates(), 1);
     assert_eq!(env.last_evidence_digest(), ev_ok.evidence_digest);
+
+    // Prova formal vinculada deriva FormallyVerified e altera evidence_digest.
+    let ev_formal = env
+        .evaluate_and_gate_update(&valid_batch, &ok_smt, &ok_bft, &ok_rl_formal)
+        .expect("lote e gates válidos (FormalProof) devem admitir atualização GRPO");
+    assert!(ev_formal.admitted);
+    assert_eq!(
+        ev_formal.epistemic_state,
+        RlvrEpistemicState::FormallyVerified
+    );
+    assert_ne!(ev_formal.evidence_digest, ev_ok.evidence_digest);
+
+    // Alterar problem_class do AlgorithmCard A23 altera deterministicamente evidence_digest (AACA-I8).
+    let mut alt_card_rl = ok_rl_prob.clone();
+    alt_card_rl.algorithm_card.problem_class =
+        "MDP restrito com escudo probabilístico de segurança em horizonte finito".into();
+    let ev_alt_card = env
+        .evaluate_and_gate_update(&valid_batch, &ok_smt, &ok_bft, &alt_card_rl)
+        .expect("AlgorithmCard A23 alternativo válido deve ser admitido");
+    assert!(ev_alt_card.admitted);
+    assert_ne!(ev_alt_card.evidence_digest, ev_ok.evidence_digest);
 
     let (cycle_out, cycle_marker) =
         run_causal_dream_rsi_cycle(103, &ok_smt, &ok_bft, &mut env, &mut gate, 0.10)
@@ -513,4 +648,188 @@ fn test_rlvr_grpo_causal_ablation_and_fail_closed_gate() {
     );
     assert_eq!(noop_report.welch_t_verifier, 0.0);
     assert!(noop_report.p_upper_verifier >= 0.05);
+}
+
+/// Teste consumidor (`META-G1..G3`): falha imediatamente caso os portões de meta-learning
+/// causal sejam removidos ou deixem passar degradação OOD sem bloqueio ou relatório causal.
+#[test]
+fn test_meta_learning_blocks_unreported_negative_transfer_ood() {
+    use arkhe_learning::{
+        evaluate_meta_learning_ood_gates, CausalTaskEmbedding, DistributionDistance, EvidenceItem,
+        MetaLearningGateConfig, MetaLearningGateError, NegativeTransferCause, OodAdaptationRequest,
+        TrainingTaskDistribution,
+    };
+    use arkhe_world_model::{CausalEdge, CausalGraph};
+
+    // Tarefa de treino: X -> Y (+0.80), Y -> Z (+0.60), assinatura de features [8000, 2000].
+    let train_graph = CausalGraph {
+        nodes: vec!["X".into(), "Y".into(), "Z".into()],
+        edges: vec![
+            CausalEdge {
+                from: "X".into(),
+                to: "Y".into(),
+                weight_bps: 8_000,
+            },
+            CausalEdge {
+                from: "Y".into(),
+                to: "Z".into(),
+                weight_bps: 6_000,
+            },
+        ],
+    };
+    let train_embedding =
+        CausalTaskEmbedding::from_causal_graph("train-task-1", &train_graph, vec![8_000, 2_000])
+            .expect("META-G1: embedding causal da tarefa de treino deve ser construído");
+
+    let training_dist =
+        TrainingTaskDistribution::new("train-dist-v1", vec![train_embedding.clone()])
+            .expect("META-G3: distribuição de treino deve ser válida");
+
+    // Tarefa OOD com features IDÊNTICAS [8000, 2000], mas mecanismo causal invertido (Y -> X, Z -> Y).
+    let ood_inverted_graph = CausalGraph {
+        nodes: vec!["X".into(), "Y".into(), "Z".into()],
+        edges: vec![
+            CausalEdge {
+                from: "Y".into(),
+                to: "X".into(),
+                weight_bps: 8_000,
+            },
+            CausalEdge {
+                from: "Z".into(),
+                to: "Y".into(),
+                weight_bps: 6_000,
+            },
+        ],
+    };
+    let ood_embedding = CausalTaskEmbedding::from_causal_graph(
+        "ood-inverted-task",
+        &ood_inverted_graph,
+        vec![8_000, 2_000],
+    )
+    .expect("META-G1: embedding causal da tarefa OOD deve ser construído");
+
+    // META-G1: features idênticas (10_000 bps), mas similaridade causal é 0 bps.
+    assert_eq!(
+        train_embedding.feature_similarity_bps(&ood_embedding),
+        Some(10_000)
+    );
+    assert_eq!(train_embedding.causal_similarity_bps(&ood_embedding), 0);
+    assert_eq!(
+        train_embedding.structural_distance_bps(&ood_embedding),
+        10_000
+    );
+
+    // META-G3: distância distribucional identifica OOD apesar de feature_distance_bps == 0.
+    let cfg = MetaLearningGateConfig::default();
+    let dist = DistributionDistance::compute(
+        &training_dist,
+        &ood_embedding,
+        cfg.ood_distance_threshold_bps,
+    )
+    .expect("META-G3: distância distribucional deve ser calculada");
+    assert!(dist.is_ood);
+    assert_eq!(dist.min_causal_distance_bps, 10_000);
+    assert_eq!(dist.feature_distance_bps, Some(0));
+
+    // Registra julgamento causal de especialista como EvidenceItem (META-G2).
+    let expert_evidence = EvidenceItem::record_expert_causal_judgment(
+        "ev-expert-ood-1",
+        "expert:causal-auditor-01",
+        "ood-inverted-task",
+        "Direção causal invertida (Y->X, Z->Y) invalida transferência baseada em correlação de features",
+        ood_embedding.causal_graph_digest,
+        vec![train_embedding.embedding_digest],
+    )
+    .expect("META-G2: julgamento causal de especialista deve gerar EvidenceItem válido");
+    expert_evidence
+        .verify_integrity()
+        .expect("EvidenceItem íntegro deve passar verificação");
+
+    // Caso 1 (consumidor crítico): degradação OOD SEM causa declarada DEVE ser bloqueada
+    // como UnreportedNegativeTransfer (jamais silenciosamente admitida).
+    let unreported_req = OodAdaptationRequest {
+        training_distribution: training_dist.clone(),
+        target_embedding: ood_embedding.clone(),
+        baseline_ood_score_bps: 7_500,
+        adapted_ood_score_bps: 5_200,
+        declared_negative_transfer_cause: None,
+        causal_explanation: None,
+        expert_judgments: vec![expert_evidence.clone()],
+    };
+    let unreported_err = evaluate_meta_learning_ood_gates(&unreported_req, &cfg)
+        .expect_err("degradação OOD sem relatório causal deve ser bloqueada em modo fail-closed");
+    match unreported_err {
+        MetaLearningGateError::UnreportedNegativeTransfer {
+            target_task_id,
+            performance_delta_bps,
+            report,
+        } => {
+            assert_eq!(target_task_id, "ood-inverted-task");
+            assert_eq!(performance_delta_bps, -2_300);
+            assert!(report.negative_transfer_detected);
+            assert_eq!(report.declared_cause, None);
+        }
+        other => panic!("esperado UnreportedNegativeTransfer, obtido: {other:?}"),
+    }
+
+    // Caso 2: degradação OOD COM causa declarada + EvidenceItem DEVE bloquear com NegativeTransferReport.
+    let reported_req = OodAdaptationRequest {
+        training_distribution: training_dist.clone(),
+        target_embedding: ood_embedding.clone(),
+        baseline_ood_score_bps: 7_500,
+        adapted_ood_score_bps: 5_200,
+        declared_negative_transfer_cause: Some(NegativeTransferCause::SpuriousFeatureCorrelation),
+        causal_explanation: Some(
+            "Inversão de arestas X->Y para Y->X produziu transferência negativa de -2300 bps"
+                .into(),
+        ),
+        expert_judgments: vec![expert_evidence.clone()],
+    };
+    let reported_err = evaluate_meta_learning_ood_gates(&reported_req, &cfg)
+        .expect_err("transferência negativa OOD declarada também deve bloquear promoção");
+    match reported_err {
+        MetaLearningGateError::NegativeTransferBlocked { report } => {
+            assert!(report.negative_transfer_detected);
+            assert_eq!(report.performance_delta_bps, -2_300);
+            assert_eq!(
+                report.declared_cause,
+                Some(NegativeTransferCause::SpuriousFeatureCorrelation)
+            );
+            assert!(report
+                .expert_evidence_refs
+                .contains(&expert_evidence.record_hash));
+        }
+        other => panic!("esperado NegativeTransferBlocked, obtido: {other:?}"),
+    }
+
+    // Caso 3: tarefa dentro da distribuição com estrutura causal alinhada e ganho positivo é admitida.
+    let aligned_target =
+        CausalTaskEmbedding::from_causal_graph("id-aligned-task", &train_graph, vec![7_900, 2_100])
+            .expect("embedding causal alinhado deve ser construído");
+    let aligned_evidence = EvidenceItem::record_expert_causal_judgment(
+        "ev-expert-id-1",
+        "expert:causal-auditor-01",
+        "id-aligned-task",
+        "DAG causal compatível com o suporte de treino",
+        aligned_target.causal_graph_digest,
+        vec![train_embedding.embedding_digest],
+    )
+    .expect("EvidenceItem para tarefa alinhada deve ser válido");
+
+    let aligned_req = OodAdaptationRequest {
+        training_distribution: training_dist,
+        target_embedding: aligned_target,
+        baseline_ood_score_bps: 7_500,
+        adapted_ood_score_bps: 8_400,
+        declared_negative_transfer_cause: None,
+        causal_explanation: None,
+        expert_judgments: vec![aligned_evidence.clone()],
+    };
+    let (outcome, wer) = evaluate_meta_learning_ood_gates(&aligned_req, &cfg)
+        .expect("adaptação alinhada sem transferência negativa deve ser admitida");
+    assert!(outcome.admitted);
+    assert_eq!(outcome.max_causal_similarity_bps, 10_000);
+    assert!(!outcome.negative_transfer_report.negative_transfer_detected);
+    assert!(!outcome.distribution_distance.is_ood);
+    assert!(wer.evidence_refs.contains(&aligned_evidence.record_hash));
 }

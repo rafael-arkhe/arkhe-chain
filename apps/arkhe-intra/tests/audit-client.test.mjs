@@ -174,13 +174,12 @@ test('buildAuditCsv and buildAuditJson include localized request_changes label a
   assert.equal(parsed.events[0].documentId, null);
 });
 
-test('triggerBlobDownload revokes object URL asynchronously after revokeDelayMs (not synchronously)', (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
+test('triggerBlobDownload revokes object URL asynchronously after timer and leaves no orphan <a> elements across repeated calls', () => {
   const created = [];
   const revoked = [];
-  let appended = false;
-  let clicked = false;
-  let removed = false;
+  const attachedAnchors = new Set();
+  const scheduledTimers = [];
+  let clicks = 0;
 
   class MockBlob {
     constructor(parts, opts) {
@@ -202,52 +201,55 @@ test('triggerBlobDownload revokes object URL asynchronously after revokeDelayMs 
     },
     document: {
       body: {
-        appendChild() {
-          appended = true;
+        appendChild(node) {
+          attachedAnchors.add(node);
+          return node;
+        },
+        removeChild(node) {
+          attachedAnchors.delete(node);
+          return node;
         },
       },
-      createElement() {
-        return {
+      createElement(tag) {
+        assert.equal(tag, 'a');
+        const link = {
+          href: '',
+          download: '',
           style: {},
           click() {
-            clicked = true;
+            clicks += 1;
           },
           remove() {
-            removed = true;
+            attachedAnchors.delete(link);
           },
         };
+        return link;
       },
+    },
+    setTimeout(callback, delayMs) {
+      scheduledTimers.push({ callback, delayMs });
+      return { unref() {} };
     },
   };
 
-  // 1) Assinatura legada (content, mimeType, filename, env)
-  const okLegacy = triggerBlobDownload('a,b', 'text/csv', 'test.csv', mockEnv);
-  assert.equal(okLegacy, true);
-  assert.equal(appended, true);
-  assert.equal(clicked, true);
-  assert.equal(removed, true);
-  assert.equal(created.length, 1);
-  assert.deepEqual(revoked, [], 'URL.revokeObjectURL não deve ser chamado sincronamente');
+  assert.equal(triggerBlobDownload('a,b', 'text/csv', 'first.csv', mockEnv), true);
+  assert.equal(
+    triggerBlobDownload('c,d', 'text/csv', 'second.csv', { env: mockEnv, revokeDelayMs: 250 }),
+    true,
+  );
+  assert.equal(triggerBlobDownload('ssr', 'text/csv', 'ssr.csv', {}), false);
 
-  t.mock.timers.tick(DEFAULT_BLOB_REVOKE_DELAY_MS - 1);
-  assert.deepEqual(revoked, [], 'URL.revokeObjectURL não deve ser chamado antes do atraso configurado');
-
-  t.mock.timers.tick(1);
-  assert.deepEqual(revoked, ['blob:mock-1'], 'URL.revokeObjectURL deve ser chamado 1 vez após 1000ms');
-
-  // 2) Nova assinatura (blob, filename, { revokeDelayMs, env })
-  const directBlob = new MockBlob(['{"ok":true}'], { type: 'application/json' });
-  const okDirect = triggerBlobDownload(directBlob, 'report.json', {
-    env: mockEnv,
-    revokeDelayMs: 250,
-  });
-  assert.equal(okDirect, true);
+  assert.equal(clicks, 2);
   assert.equal(created.length, 2);
-  assert.deepEqual(revoked, ['blob:mock-1'], 'nova assinatura não deve revogar sincronamente');
+  assert.equal(attachedAnchors.size, 0, 'repeated downloads must not leak orphan <a> elements');
+  assert.deepEqual(revoked, [], 'URL.revokeObjectURL must not run synchronously before the download timer');
+  assert.equal(scheduledTimers.length, 2);
+  assert.equal(scheduledTimers[0].delayMs, DEFAULT_BLOB_REVOKE_DELAY_MS);
+  assert.equal(scheduledTimers[1].delayMs, 250);
 
-  t.mock.timers.tick(249);
-  assert.deepEqual(revoked, ['blob:mock-1']);
-  t.mock.timers.tick(1);
+  for (const entry of scheduledTimers) {
+    entry.callback();
+  }
   assert.deepEqual(revoked, ['blob:mock-1', 'blob:mock-2']);
 });
 
@@ -256,6 +258,7 @@ test('arkhe-intra consumers delegate blob downloads to triggerBlobDownload witho
     new URL('../components/pix-verifier.tsx', import.meta.url),
     new URL('../components/solana-swap-verifier.tsx', import.meta.url),
     new URL('../app/faturamento/page.tsx', import.meta.url),
+    new URL('../components/e02-verifier.tsx', import.meta.url),
   ];
   for (const fileUrl of consumers) {
     const src = readFileSync(fileUrl, 'utf8');
@@ -500,12 +503,12 @@ test('test_auditoria_copy_query_link_handles_clipboard_failure_and_cleans_timers
     }
   }
 
-  // 2. Contrato consumidor em app/auditoria/page.tsx
+  // 2. Contrato consumidor em app/auditoria/page.tsx (via useClipboardCopy sobre copyTextToClipboard)
   const pageSource = readFileSync(new URL('../app/auditoria/page.tsx', import.meta.url), 'utf8');
   assert.match(
     pageSource,
-    /import\s*\{[^}]*\bcopyTextToClipboard\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
-    'app/auditoria/page.tsx deve importar copyTextToClipboard de @/lib/client',
+    /import\s*\{[^}]*\buseClipboardCopy\b[^}]*\}\s*from\s*['"]@\/lib\/use-clipboard-copy['"]/,
+    'app/auditoria/page.tsx deve importar useClipboardCopy de @/lib/use-clipboard-copy',
   );
   assert.equal(
     pageSource.includes('navigator.clipboard'),
@@ -521,23 +524,18 @@ test('test_auditoria_copy_query_link_handles_clipboard_failure_and_cleans_timers
 
   assert.match(
     handlerBody,
-    /const\s+result\s*=\s*await\s+copyTextToClipboard\(\s*fullUrl\s*\);/,
-    'handleCopyQueryLink deve usar copyTextToClipboard(fullUrl)',
-  );
-  assert.match(
-    handlerBody,
-    /if\s*\(\s*result\.ok\s*\)[\s\S]*?setLinkCopyError\(['"]['"]\)[\s\S]*?setLinkCopied\(\s*true\s*\)/,
-    'handleCopyQueryLink deve limpar linkCopyError e marcar linkCopied = true no sucesso',
-  );
-  assert.match(
-    handlerBody,
-    /else\s*\{[\s\S]*?setLinkCopied\(\s*false\s*\)[\s\S]*?setLinkCopyError\(/,
-    'handleCopyQueryLink deve resetar linkCopied = false e exibir erro amigável em pt-BR quando a cópia falhar',
+    /await\s+copyQueryLink\(\s*fullUrl\s*\);/,
+    'handleCopyQueryLink deve delegar cópia para copyQueryLink(fullUrl) via useClipboardCopy',
   );
   assert.match(
     pageSource,
-    /useEffect\(\(\)\s*=>\s*\{[\s\S]*?return\s*\(\)\s*=>\s*\{[\s\S]*?clearTimeout\(\s*copyLinkTimerRef\.current\s*\)/,
-    'app/auditoria/page.tsx deve limpar copyLinkTimerRef.current no useEffect de desmontagem',
+    /const\s+linkCopyError\s*=\s*linkCopyStatus\s*===\s*'error'\s*\?\s*linkCopyAnnouncement\s*:\s*''/,
+    'app/auditoria/page.tsx deve derivar linkCopyError do status error de useClipboardCopy',
+  );
+  assert.equal(
+    pageSource.includes('copyLinkTimerRef'),
+    false,
+    'app/auditoria/page.tsx não deve manter copyLinkTimerRef duplicado após migração para useClipboardCopy',
   );
   assert.match(
     pageSource,

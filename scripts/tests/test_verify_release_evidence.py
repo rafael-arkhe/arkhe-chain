@@ -5,15 +5,18 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import sys
 import tempfile
 import unittest
+from collections.abc import Iterable
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import export_ledger_bundle as exporter  # noqa: E402
+import release_governance_contract as rgc  # noqa: E402
 import verify_release_evidence as ev  # noqa: E402
 
 COMMIT_SHA = "cebf25e00ac253fb63615bc8073fb97ac382f1a7"
@@ -447,6 +450,89 @@ def _make_acal_payload(**overrides) -> dict:
     return base
 
 
+def _make_aaca_payload(**overrides) -> dict:
+    base = {
+        "schema": ev.SCHEMA_AACA,
+        "authority": False,
+        "gate": "aaca_algorithmic_competence",
+        "release_tag": "v0.1.0-rc.1",
+        "commit_sha": COMMIT_SHA,
+        "ci_run_id": "99887770",
+        "synthetic": False,
+        "algorithm_cards": [
+            {
+                "id": "A3",
+                "family": "F1",
+                "invariant_derivation": "Score equation X^T(y - p) = 0 derived from strict concavity.",
+                "adversarial_test": {
+                    "name": "test_perfect_separation_regularization",
+                    "mechanism_removed": "l2_regularization_penalty",
+                    "expected_failure": "Weight norm diverges without L2 penalty",
+                },
+                "impossibility_bound": {
+                    "kind": "VC",
+                    "statement": "VC dimension of linear separator in R^d is d + 1.",
+                    "sample_complexity_condition": "n >= O((d + 1 + log(1/delta)) / eps^2)",
+                },
+                "problem_class": "binary_probabilistic_classification_linear_logits",
+                "inductive_bias": "log_odds_affine_in_features_with_l2_shrinkage",
+            }
+        ],
+        "gate_verdicts": {
+            g: {
+                "verdict": "PASS",
+                "inferred_from_other_gate": False,
+                "artifact_sha256": VALID_SHA256,
+            }
+            for g in ev.AACA_REQUIRED_GATES
+        },
+        "epistemic_state": "FORMALLY_VERIFIED",
+        "formal_proof_sha256": VALID_SHA256,
+        "executed_at_utc": "2026-12-20T12:00:00Z",
+        "trusted_base_manifest": {
+            "schema": ev.TRUSTED_BASE_MANIFEST_SCHEMA,
+            "gate_id": ev.GATE_ID_AACA,
+            "source_hash": VALID_SHA256,
+            "binary_hash": VALID_SHA256,
+            "proof_hash": VALID_SHA256,
+            "compiler_version": "python-3.12.3+lean-4.12.0",
+            "trusted_keys": [
+                {
+                    "key_id": "independent-aaca-auditor-key-01",
+                    "algorithm": "cosign-oidc-ecdsa-p256",
+                    "public_key_sha256": VALID_SHA256,
+                }
+            ],
+            "tau_classification": "DERIVADO",
+        },
+    }
+    base.update(overrides)
+    return base
+
+
+def populate_commercial_ga_bundles(ledger: Path, *, exclude: Iterable[str] = ()) -> dict[str, Path]:
+    """Grava todos os 8 pacotes canônicos válidos de Commercial GA no ledger."""
+    excluded = set(exclude)
+    bundles = {
+        "m1.json": _sign_bundle(_make_m1_payload(), signer_identity="auditor@acme.org"),
+        "m4.json": _sign_bundle(_make_m4_payload(), signer_identity="cfo@acme.org"),
+        "sf.json": _sign_bundle(_make_salesforce_payload(), signer_identity="ci@arkhe.org"),
+        "onprem.json": _sign_bundle(_make_onprem_payload(), signer_identity="ops@acme.org"),
+        "windows.json": _sign_bundle(_make_windows_payload(), signer_identity="ci@arkhe.org"),
+        "podman.json": _sign_bundle(_make_podman_payload(), signer_identity="ops@acme.org"),
+        "acal.json": _sign_bundle(_make_acal_payload(), signer_identity="ci@arkhe.org"),
+        "aaca.json": _sign_bundle(
+            _make_aaca_payload(), signer_identity="auditor@independent-lab.org"
+        ),
+    }
+    written: dict[str, Path] = {}
+    for filename, bundle in bundles.items():
+        if filename in excluded:
+            continue
+        written[filename] = _write_signed_bundle(ledger, filename, bundle)
+    return written
+
+
 class VerifyReleaseEvidenceTests(unittest.TestCase):
     def test_all_release_evidence_json_schemas_are_valid_json(self) -> None:
         schema_dir = ROOT / "schemas" / "release-evidence"
@@ -460,6 +546,8 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
             "windows-signed-release.v1.schema.json",
             "podman-containment.v1.schema.json",
             "acal-epistemic-qualification.v1.schema.json",
+            "aaca-algorithmic-competence.v1.schema.json",
+            "political-economy-regime.v1.schema.json",
         }
         actual = {p.name for p in schema_dir.glob("*.json")}
         self.assertTrue(expected.issubset(actual), msg=f"Missing schemas: {expected - actual}")
@@ -477,6 +565,7 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
             _make_windows_payload,
             _make_podman_payload,
             _make_acal_payload,
+            _make_aaca_payload,
         ):
             bundle = _sign_bundle(builder(), signer_identity="auditor@acme.org")
             res = ev.verify_evidence_bundle(bundle)
@@ -651,83 +740,12 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
             self.assertIn(expected_code, res_weak["error_codes"])
 
     def test_commercial_ga_fails_without_acal_epistemic_qualification_bundle(self) -> None:
-        def _make_aaca_payload() -> dict:
-            return {
-                "schema": ev.SCHEMA_AACA,
-                "authority": False,
-                "gate": "aaca_algorithmic_competence",
-                "release_tag": "v0.1.0-rc.1",
-                "commit_sha": COMMIT_SHA,
-                "ci_run_id": "99887770",
-                "synthetic": False,
-                "algorithm_cards": [
-                    {
-                        "id": "A3",
-                        "family": "F1",
-                        "invariant_derivation": "Score equation X^T(y - p) = 0 derived from strict concavity.",
-                        "adversarial_test": {
-                            "name": "test_perfect_separation_regularization",
-                            "mechanism_removed": "l2_regularization_penalty",
-                            "expected_failure": "Weight norm diverges without L2 penalty",
-                        },
-                        "impossibility_bound": {
-                            "kind": "VC",
-                            "statement": "VC dimension of linear separator in R^d is d + 1.",
-                            "sample_complexity_condition": "n >= O((d + 1 + log(1/delta)) / eps^2)",
-                        },
-                        "problem_class": "binary_probabilistic_classification_linear_logits",
-                        "inductive_bias": "log_odds_affine_in_features_with_l2_shrinkage",
-                    }
-                ],
-                "gate_verdicts": {
-                    g: {
-                        "verdict": "PASS",
-                        "inferred_from_other_gate": False,
-                        "artifact_sha256": VALID_SHA256,
-                    }
-                    for g in ev.AACA_REQUIRED_GATES
-                },
-                "epistemic_state": "FORMALLY_VERIFIED",
-                "formal_proof_sha256": VALID_SHA256,
-                "executed_at_utc": "2026-12-20T12:00:00Z",
-                "trusted_base_manifest": {
-                    "schema": ev.TRUSTED_BASE_MANIFEST_SCHEMA,
-                    "gate_id": ev.GATE_ID_AACA,
-                    "source_hash": VALID_SHA256,
-                    "binary_hash": VALID_SHA256,
-                    "proof_hash": VALID_SHA256,
-                    "compiler_version": "python-3.12.3+lean-4.12.0",
-                    "trusted_keys": [
-                        {
-                            "key_id": "independent-aaca-auditor-key-01",
-                            "algorithm": "cosign-oidc-ecdsa-p256",
-                            "public_key_sha256": VALID_SHA256,
-                        }
-                    ],
-                    "tau_classification": "DERIVADO",
-                },
-            }
-
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             ledger = root / "evidence" / "release-ledger"
             ledger.mkdir(parents=True)
 
-            non_acal_bundles = {
-                "m1.json": _sign_bundle(_make_m1_payload(), signer_identity="auditor@acme.org"),
-                "m4.json": _sign_bundle(_make_m4_payload(), signer_identity="cfo@acme.org"),
-                "sf.json": _sign_bundle(_make_salesforce_payload(), signer_identity="ci@arkhe.org"),
-                "onprem.json": _sign_bundle(_make_onprem_payload(), signer_identity="ops@acme.org"),
-                "windows.json": _sign_bundle(
-                    _make_windows_payload(), signer_identity="ci@arkhe.org"
-                ),
-                "podman.json": _sign_bundle(_make_podman_payload(), signer_identity="ops@acme.org"),
-                "aaca.json": _sign_bundle(
-                    _make_aaca_payload(), signer_identity="auditor@independent-lab.org"
-                ),
-            }
-            for filename, bundle in non_acal_bundles.items():
-                _write_signed_bundle(ledger, filename, bundle)
+            populate_commercial_ga_bundles(ledger, exclude=("acal.json",))
 
             missing_acal = ev.evaluate_release_train(
                 root, release_tag="v0.1.0-rc.1", tier=ev.TIER_COMMERCIAL_GA
@@ -859,60 +877,7 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
                 ledger,
                 "aaca.json",
                 _sign_bundle(
-                    {
-                        "schema": ev.SCHEMA_AACA,
-                        "authority": False,
-                        "gate": "aaca_algorithmic_competence",
-                        "release_tag": "v0.1.0-rc.1",
-                        "commit_sha": COMMIT_SHA,
-                        "ci_run_id": "99887770",
-                        "synthetic": False,
-                        "algorithm_cards": [
-                            {
-                                "id": "A3",
-                                "family": "F1",
-                                "invariant_derivation": "Score equation X^T(y - p) = 0 derived from strict concavity.",
-                                "adversarial_test": {
-                                    "name": "test_perfect_separation_regularization",
-                                    "mechanism_removed": "l2_regularization_penalty",
-                                    "expected_failure": "Weight norm diverges without L2 penalty",
-                                },
-                                "impossibility_bound": {
-                                    "kind": "VC",
-                                    "statement": "VC dimension of linear separator in R^d is d + 1.",
-                                },
-                                "problem_class": "binary_probabilistic_classification_linear_logits",
-                                "inductive_bias": "log_odds_affine_in_features_with_l2_shrinkage",
-                            }
-                        ],
-                        "gate_verdicts": {
-                            g: {
-                                "verdict": "PASS",
-                                "inferred_from_other_gate": False,
-                                "artifact_sha256": VALID_SHA256,
-                            }
-                            for g in ev.AACA_REQUIRED_GATES
-                        },
-                        "epistemic_state": "FORMALLY_VERIFIED",
-                        "formal_proof_sha256": VALID_SHA256,
-                        "executed_at_utc": "2026-12-20T12:00:00Z",
-                        "trusted_base_manifest": {
-                            "schema": ev.TRUSTED_BASE_MANIFEST_SCHEMA,
-                            "gate_id": ev.GATE_ID_AACA,
-                            "source_hash": VALID_SHA256,
-                            "binary_hash": VALID_SHA256,
-                            "proof_hash": VALID_SHA256,
-                            "compiler_version": "python-3.12.3+lean-4.12.0",
-                            "trusted_keys": [
-                                {
-                                    "key_id": "independent-aaca-auditor-key-01",
-                                    "algorithm": "cosign-oidc-ecdsa-p256",
-                                    "public_key_sha256": VALID_SHA256,
-                                }
-                            ],
-                            "tau_classification": "DERIVADO",
-                        },
-                    },
+                    _make_aaca_payload(),
                     signer_identity="auditor@independent-lab.org",
                 ),
             )
@@ -934,76 +899,7 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
             ledger = root / "evidence" / "release-ledger"
             ledger.mkdir(parents=True)
 
-            canonical_bundles = {
-                "m1.json": _sign_bundle(_make_m1_payload(), signer_identity="auditor@acme.org"),
-                "m4.json": _sign_bundle(_make_m4_payload(), signer_identity="cfo@acme.org"),
-                "sf.json": _sign_bundle(_make_salesforce_payload(), signer_identity="ci@arkhe.org"),
-                "onprem.json": _sign_bundle(_make_onprem_payload(), signer_identity="ops@acme.org"),
-                "windows.json": _sign_bundle(
-                    _make_windows_payload(), signer_identity="ci@arkhe.org"
-                ),
-                "podman.json": _sign_bundle(_make_podman_payload(), signer_identity="ops@acme.org"),
-                "acal.json": _sign_bundle(_make_acal_payload(), signer_identity="ci@arkhe.org"),
-                "aaca.json": _sign_bundle(
-                    {
-                        "schema": ev.SCHEMA_AACA,
-                        "authority": False,
-                        "gate": "aaca_algorithmic_competence",
-                        "release_tag": "v0.1.0-rc.1",
-                        "commit_sha": COMMIT_SHA,
-                        "ci_run_id": "99887770",
-                        "synthetic": False,
-                        "algorithm_cards": [
-                            {
-                                "id": "A3",
-                                "family": "F1",
-                                "invariant_derivation": "Score equation X^T(y - p) = 0 derived from strict concavity.",
-                                "adversarial_test": {
-                                    "name": "test_perfect_separation_regularization",
-                                    "mechanism_removed": "l2_regularization_penalty",
-                                    "expected_failure": "Weight norm diverges without L2 penalty",
-                                },
-                                "impossibility_bound": {
-                                    "kind": "VC",
-                                    "statement": "VC dimension of linear separator in R^d is d + 1.",
-                                },
-                                "problem_class": "binary_probabilistic_classification_linear_logits",
-                                "inductive_bias": "log_odds_affine_in_features_with_l2_shrinkage",
-                            }
-                        ],
-                        "gate_verdicts": {
-                            g: {
-                                "verdict": "PASS",
-                                "inferred_from_other_gate": False,
-                                "artifact_sha256": VALID_SHA256,
-                            }
-                            for g in ev.AACA_REQUIRED_GATES
-                        },
-                        "epistemic_state": "FORMALLY_VERIFIED",
-                        "formal_proof_sha256": VALID_SHA256,
-                        "executed_at_utc": "2026-12-20T12:00:00Z",
-                        "trusted_base_manifest": {
-                            "schema": ev.TRUSTED_BASE_MANIFEST_SCHEMA,
-                            "gate_id": ev.GATE_ID_AACA,
-                            "source_hash": VALID_SHA256,
-                            "binary_hash": VALID_SHA256,
-                            "proof_hash": VALID_SHA256,
-                            "compiler_version": "python-3.12.3+lean-4.12.0",
-                            "trusted_keys": [
-                                {
-                                    "key_id": "independent-aaca-auditor-key-01",
-                                    "algorithm": "cosign-oidc-ecdsa-p256",
-                                    "public_key_sha256": VALID_SHA256,
-                                }
-                            ],
-                            "tau_classification": "DERIVADO",
-                        },
-                    },
-                    signer_identity="auditor@independent-lab.org",
-                ),
-            }
-            for filename, bundle in canonical_bundles.items():
-                _write_signed_bundle(ledger, filename, bundle)
+            populate_commercial_ga_bundles(ledger)
 
             default_eval = ev.evaluate_release_train(root, release_tag="v0.1.0-rc.1")
             self.assertTrue(default_eval["eligible_for_release"], msg=default_eval)
@@ -1271,13 +1167,23 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
 
         # 2. Subfloor tau_floor (< 0.05) and non-finite tau_floor are rejected
         for bad_tau in (0.0, 0.01, 0.0499, float("nan"), float("inf"), float("-inf")):
-            subfloor_bundle = _sign_bundle(
-                _make_m1_payload(
-                    packages_cognitive_modules=True,
-                    acal_epistemic_attestation=_make_acal_attestation(tau_floor=bad_tau),
-                ),
-                signer_identity="auditor@acme.org",
-            )
+            if math.isfinite(bad_tau):
+                subfloor_bundle = _sign_bundle(
+                    _make_m1_payload(
+                        packages_cognitive_modules=True,
+                        acal_epistemic_attestation=_make_acal_attestation(tau_floor=bad_tau),
+                    ),
+                    signer_identity="auditor@acme.org",
+                )
+            else:
+                subfloor_bundle = _sign_bundle(
+                    _make_m1_payload(
+                        packages_cognitive_modules=True,
+                        acal_epistemic_attestation=_make_acal_attestation(tau_floor=0.05),
+                    ),
+                    signer_identity="auditor@acme.org",
+                )
+                subfloor_bundle["acal_epistemic_attestation"]["tau_floor"] = bad_tau
             res_subfloor = ev.verify_evidence_bundle(subfloor_bundle)
             self.assertFalse(res_subfloor["ok"], msg=f"Expected tau_floor={bad_tau!r} to fail")
             self.assertIn(
@@ -1654,80 +1560,12 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
             runbooks_dir = root / "ops" / "runbooks"
             runbooks_dir.mkdir(parents=True)
 
-            # Copia o runbook canônico e popula todos os 7 bundles válidos do release-train.
+            # Copia o runbook canônico e popula todos os 8 bundles válidos do release-train.
             (runbooks_dir / "slo-alerts.md").write_text(
                 (repo_runbooks_root / "slo-alerts.md").read_text(encoding="utf-8"),
                 encoding="utf-8",
             )
-            for filename, bundle in {
-                "m1.json": _sign_bundle(_make_m1_payload(), signer_identity="auditor@acme.org"),
-                "m4.json": _sign_bundle(_make_m4_payload(), signer_identity="cfo@acme.org"),
-                "sf.json": _sign_bundle(_make_salesforce_payload(), signer_identity="ci@arkhe.org"),
-                "onprem.json": _sign_bundle(_make_onprem_payload(), signer_identity="ops@acme.org"),
-                "windows.json": _sign_bundle(
-                    _make_windows_payload(), signer_identity="ci@arkhe.org"
-                ),
-                "podman.json": _sign_bundle(_make_podman_payload(), signer_identity="ops@acme.org"),
-                "acal.json": _sign_bundle(_make_acal_payload(), signer_identity="ci@arkhe.org"),
-                "aaca.json": _sign_bundle(
-                    {
-                        "schema": ev.SCHEMA_AACA,
-                        "authority": False,
-                        "gate": "aaca_algorithmic_competence",
-                        "release_tag": "v0.1.0-rc.1",
-                        "commit_sha": COMMIT_SHA,
-                        "ci_run_id": "99887770",
-                        "synthetic": False,
-                        "algorithm_cards": [
-                            {
-                                "id": "A3",
-                                "family": "F1",
-                                "invariant_derivation": "Score equation X^T(y - p) = 0 derived from strict concavity.",
-                                "adversarial_test": {
-                                    "name": "test_perfect_separation_regularization",
-                                    "mechanism_removed": "l2_regularization_penalty",
-                                    "expected_failure": "Weight norm diverges without L2 penalty",
-                                },
-                                "impossibility_bound": {
-                                    "kind": "VC",
-                                    "statement": "VC dimension of linear separator in R^d is d + 1.",
-                                },
-                                "problem_class": "binary_probabilistic_classification_linear_logits",
-                                "inductive_bias": "log_odds_affine_in_features_with_l2_shrinkage",
-                            }
-                        ],
-                        "gate_verdicts": {
-                            g: {
-                                "verdict": "PASS",
-                                "inferred_from_other_gate": False,
-                                "artifact_sha256": VALID_SHA256,
-                            }
-                            for g in ev.AACA_REQUIRED_GATES
-                        },
-                        "epistemic_state": "FORMALLY_VERIFIED",
-                        "formal_proof_sha256": VALID_SHA256,
-                        "executed_at_utc": "2026-12-20T12:00:00Z",
-                        "trusted_base_manifest": {
-                            "schema": ev.TRUSTED_BASE_MANIFEST_SCHEMA,
-                            "gate_id": ev.GATE_ID_AACA,
-                            "source_hash": VALID_SHA256,
-                            "binary_hash": VALID_SHA256,
-                            "proof_hash": VALID_SHA256,
-                            "compiler_version": "python-3.12.3+lean-4.12.0",
-                            "trusted_keys": [
-                                {
-                                    "key_id": "independent-aaca-auditor-key-01",
-                                    "algorithm": "cosign-oidc-ecdsa-p256",
-                                    "public_key_sha256": VALID_SHA256,
-                                }
-                            ],
-                            "tau_classification": "DERIVADO",
-                        },
-                    },
-                    signer_identity="auditor@independent-lab.org",
-                ),
-            }.items():
-                _write_signed_bundle(ledger, filename, bundle)
+            populate_commercial_ga_bundles(ledger)
 
             # Baseline válido com slo-rules.yml canônico passa o release-train.
             base_slo_text = repo_slo_rules.read_text(encoding="utf-8")
@@ -1809,6 +1647,954 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
                 ),
                 1,
             )
+
+    def test_aaca_bundle_enforces_production_contained_proof_closed_keys_placeholders_and_nfc_jcs(
+        self,
+    ) -> None:
+        import copy
+        import unicodedata
+
+        def _make_valid_aaca_payload(**overrides: object) -> dict:
+            payload: dict = {
+                "schema": ev.SCHEMA_AACA,
+                "authority": False,
+                "gate": "aaca_algorithmic_competence",
+                "release_tag": "v0.1.0-rc.1",
+                "commit_sha": COMMIT_SHA,
+                "ci_run_id": "99887770",
+                "synthetic": False,
+                "algorithm_cards": [
+                    {
+                        "id": "A3",
+                        "family": "F1",
+                        "invariant_derivation": "Score equation X^T(y - p) = 0 derived from strict concavity.",
+                        "adversarial_test": {
+                            "name": "test_perfect_separation_regularization",
+                            "mechanism_removed": "l2_regularization_penalty",
+                            "expected_failure": "Weight norm diverges without L2 penalty",
+                        },
+                        "impossibility_bound": {
+                            "kind": "VC",
+                            "statement": "VC dimension of linear separator in R^d is d + 1.",
+                            "sample_complexity_condition": "n >= O((d + 1 + log(1/delta)) / eps^2)",
+                        },
+                        "problem_class": "binary_probabilistic_classification_linear_logits",
+                        "inductive_bias": "log_odds_affine_in_features_with_l2_shrinkage",
+                    }
+                ],
+                "gate_verdicts": {
+                    g: {
+                        "verdict": "PASS",
+                        "inferred_from_other_gate": False,
+                        "artifact_sha256": VALID_SHA256,
+                    }
+                    for g in ev.AACA_REQUIRED_GATES
+                },
+                "epistemic_state": "PRODUCTION_CONTAINED",
+                "formal_proof_sha256": VALID_SHA256,
+                "executed_at_utc": "2026-12-20T12:00:00Z",
+                "trusted_base_manifest": {
+                    "schema": ev.TRUSTED_BASE_MANIFEST_SCHEMA,
+                    "gate_id": ev.GATE_ID_AACA,
+                    "source_hash": VALID_SHA256,
+                    "binary_hash": VALID_SHA256,
+                    "proof_hash": VALID_SHA256,
+                    "compiler_version": "python-3.12.3+lean-4.12.0",
+                    "trusted_keys": [
+                        {
+                            "key_id": "independent-aaca-auditor-key-01",
+                            "algorithm": "cosign-oidc-ecdsa-p256",
+                            "public_key_sha256": VALID_SHA256,
+                        }
+                    ],
+                    "tau_classification": "DERIVADO",
+                },
+            }
+            payload.update(overrides)
+            return payload
+
+        def _verify_aaca(payload: dict) -> dict:
+            bundle = _sign_bundle(payload, signer_identity="auditor@independent-lab.org")
+            return ev.verify_evidence_bundle(bundle)
+
+        # Baseline válido com PRODUCTION_CONTAINED + formal_proof_sha256 válido deve passar.
+        baseline = _verify_aaca(_make_valid_aaca_payload())
+        self.assertTrue(baseline["ok"], msg=baseline)
+
+        # 1. AACA-I9 / Seam S4: PRODUCTION_CONTAINED sem formal_proof_sha256 (ou zerado) deve falhar fechado.
+        for bad_proof in (None, ev.ZERO_SHA256):
+            res_prod = _verify_aaca(
+                _make_valid_aaca_payload(
+                    epistemic_state="PRODUCTION_CONTAINED",
+                    formal_proof_sha256=bad_proof,
+                )
+            )
+            self.assertFalse(
+                res_prod["ok"], msg=f"Expected failure for formal_proof_sha256={bad_proof!r}"
+            )
+            self.assertIn(ev.EVIDENCE_AACA_EPISTEMIC_STATE_UNVERIFIED, res_prod["error_codes"])
+
+        # Schema allOf deve exigir formal_proof_sha256 para FORMALLY_VERIFIED e PRODUCTION_CONTAINED.
+        aaca_schema = json.loads(
+            (
+                ROOT / "schemas" / "release-evidence" / "aaca-algorithmic-competence.v1.schema.json"
+            ).read_text(encoding="utf-8")
+        )
+        epistemic_if = aaca_schema["allOf"][0]["if"]["properties"]["epistemic_state"]
+        self.assertEqual(
+            set(epistemic_if.get("enum", [])),
+            {"FORMALLY_VERIFIED", "PRODUCTION_CONTAINED"},
+        )
+
+        # 2. Semântica fechada em runtime: chaves extras em raiz, card, adversarial_test,
+        # impossibility_bound, gate_verdicts (A-G99) e gate_verdicts["A-G0"] devem falhar fechado.
+        extra_cases: list[tuple[str, dict]] = []
+
+        p_root = _make_valid_aaca_payload()
+        p_root["unexpected_root_key"] = "smuggled"
+        extra_cases.append(("root", p_root))
+
+        p_card = _make_valid_aaca_payload()
+        p_card["algorithm_cards"][0]["unexpected_card_key"] = "smuggled"
+        extra_cases.append(("card", p_card))
+
+        p_adv = _make_valid_aaca_payload()
+        p_adv["algorithm_cards"][0]["adversarial_test"]["unexpected_adv_key"] = "smuggled"
+        extra_cases.append(("adversarial_test", p_adv))
+
+        p_bound = _make_valid_aaca_payload()
+        p_bound["algorithm_cards"][0]["impossibility_bound"]["unexpected_bound_key"] = "smuggled"
+        extra_cases.append(("impossibility_bound", p_bound))
+
+        p_verdict = _make_valid_aaca_payload()
+        p_verdict["gate_verdicts"]["A-G0"]["unexpected_verdict_key"] = "smuggled"
+        extra_cases.append(("gate_verdict", p_verdict))
+
+        p_extra_gate = _make_valid_aaca_payload()
+        p_extra_gate["gate_verdicts"]["A-G99"] = {
+            "verdict": "PASS",
+            "inferred_from_other_gate": False,
+            "artifact_sha256": VALID_SHA256,
+        }
+        extra_cases.append(("extra_gate_A-G99", p_extra_gate))
+
+        for label, payload in extra_cases:
+            with self.subTest(extra_key_case=label):
+                res = _verify_aaca(payload)
+                self.assertFalse(res["ok"], msg=f"Extra key case {label!r} should fail closed")
+                self.assertTrue(res["error_codes"], msg=res)
+
+        # 3. Rejeição fail-closed de placeholders em todos os campos textuais obrigatórios do AlgorithmCard v1.
+        placeholder_targets = (
+            ("invariant_derivation", "TODO"),
+            ("problem_class", "TBD"),
+            ("inductive_bias", "N/A"),
+            ("adversarial_test.name", "placeholder"),
+            ("adversarial_test.mechanism_removed", "None"),
+            ("adversarial_test.expected_failure", "xxx"),
+            ("impossibility_bound.statement", "..."),
+        )
+        for field_path, bad_val in placeholder_targets:
+            with self.subTest(placeholder_field=field_path, placeholder_value=bad_val):
+                p_ph = _make_valid_aaca_payload()
+                card = copy.deepcopy(p_ph["algorithm_cards"][0])
+                parts = field_path.split(".")
+                if len(parts) == 1:
+                    card[parts[0]] = bad_val
+                else:
+                    card[parts[0]][parts[1]] = bad_val
+                p_ph["algorithm_cards"][0] = card
+                res_ph = _verify_aaca(p_ph)
+                self.assertFalse(
+                    res_ph["ok"],
+                    msg=f"Placeholder {bad_val!r} in {field_path} should fail closed",
+                )
+                self.assertIn(ev.EVIDENCE_AACA_CARD_INVALID, res_ph["error_codes"])
+
+        # 4. Canonicalização determinística UTF-8 -> NFC -> JCS e allow_nan=False.
+        nfc_text = unicodedata.normalize("NFC", "Derivação canônica: éção")
+        nfd_text = unicodedata.normalize("NFD", "Derivação canônica: éção")
+        self.assertNotEqual(nfc_text, nfd_text)
+
+        payload_nfc = _make_valid_aaca_payload()
+        payload_nfc["algorithm_cards"][0]["invariant_derivation"] = nfc_text
+        payload_nfd = _make_valid_aaca_payload()
+        payload_nfd["algorithm_cards"][0]["invariant_derivation"] = nfd_text
+
+        self.assertEqual(
+            ev.compute_canonical_payload_sha256(payload_nfc),
+            ev.compute_canonical_payload_sha256(payload_nfd),
+        )
+        # Chaves de dicionário também devem normalizar de NFD para NFC.
+        self.assertEqual(
+            ev.compute_canonical_payload_sha256({nfc_text: nfc_text}),
+            ev.compute_canonical_payload_sha256({nfd_text: nfd_text}),
+        )
+        # Colisão de chaves após NFC deve falhar fechado.
+        with self.assertRaises(ValueError):
+            ev.compute_canonical_payload_sha256({nfc_text: "a", nfd_text: "b"})
+
+        # NaN / Infinity / tipos não-JSON devem ser rejeitados de forma fail-closed.
+        with self.assertRaises(ValueError):
+            ev.compute_canonical_payload_sha256({"metric": float("nan")})
+        with self.assertRaises(ValueError):
+            ev.compute_canonical_payload_sha256({"metric": float("inf")})
+        with self.assertRaises(TypeError):
+            ev.compute_canonical_payload_sha256({"non_json": {1, 2, 3}})
+
+
+def _make_pol_g2_payload(**overrides: object) -> dict:
+    base: dict = {
+        "schema": rgc.SCHEMA_POL_G2,
+        "authority": False,
+        "gate": rgc.GATE_POL_G2,
+        "policy_gate": rgc.POL_G2_POLICY_GATE,
+        "release_tag": "v0.1.0-rc.1",
+        "commit_sha": COMMIT_SHA,
+        "ci_run_id": "99887771",
+        "synthetic": False,
+        "tau_classification": "DERIVADO",
+        "regime_classification": "COMPETITIVE_PLURAL",
+        "measurement_instrument": {
+            "instrument_id": "pol-g2-hhi-panel-v1",
+            "methodology": "Herfindahl-Hirschman index and institutional capture audit panel",
+            "data_source": "Independent Compute & Market Structure Observatory Q4-2026",
+            "calibration_period": "2026-Q1..2026-Q4",
+            "instrument_spec_sha256": VALID_SHA256,
+            "independent_evaluator": "Independent Political Economy Audit Lab",
+        },
+        "economic_dimensions": {
+            "compute_concentration": {
+                "metric_name": "top_4_compute_hhi",
+                "value": 0.14,
+                "unit": "hhi_ratio",
+                "threshold": 0.25,
+                "status": "PASS",
+                "evidence_sha256": VALID_SHA256,
+            },
+            "capital_distribution": {
+                "metric_name": "top_decile_rent_share",
+                "value": 0.31,
+                "unit": "ratio",
+                "threshold": 0.45,
+                "status": "PASS",
+                "evidence_sha256": VALID_SHA256,
+            },
+            "governance_capture_risk": {
+                "metric_name": "independent_oversight_capture_index",
+                "value": 0.12,
+                "unit": "index_0_1",
+                "threshold": 0.30,
+                "status": "PASS",
+                "evidence_sha256": VALID_SHA256,
+            },
+            "labor_displacement_pressure": {
+                "metric_name": "net_displacement_velocity",
+                "value": 0.08,
+                "unit": "annual_rate",
+                "threshold": 0.20,
+                "status": "WARN",
+                "evidence_sha256": VALID_SHA256,
+            },
+        },
+        "report_sha256": VALID_SHA256,
+        "executed_at_utc": "2026-12-24T10:00:00Z",
+    }
+    base.update(overrides)
+    return base
+
+
+class TestVerifyReleaseEvidence(unittest.TestCase):
+    """Testes consumidores fail-closed dos portões POL-G1 (Concentração de Poder) e POL-G2 (Economia Política)."""
+
+    @staticmethod
+    def _make_pol_g1_payload(**overrides: object) -> dict:
+        payload: dict = {
+            "schema": rgc.SCHEMA_POL_G1,
+            "authority": False,
+            "gate": rgc.POL_G1_GATE_CODE,
+            "release_tag": "v0.1.0-rc.1",
+            "commit_sha": COMMIT_SHA,
+            "ci_run_id": "99887771",
+            "synthetic": False,
+            "auditor_org": "Instituto Independente de Concorrência Digital",
+            "measurement_window_utc": {
+                "start_utc": "2026-10-01T00:00:00Z",
+                "end_utc": "2026-12-20T23:59:59Z",
+            },
+            "thresholds_bps": {
+                "max_market_share_bps": 2500,
+                "max_compute_control_bps": 3000,
+                "max_data_control_bps": 2500,
+                "max_bargaining_power_index_bps": 3000,
+                "max_hhi_bps": 2500,
+            },
+            "segments": [
+                {
+                    "region_code": "BR",
+                    "sector_code": "CNAE-6201",
+                    "dimensions": {
+                        "market_share_bps": 1200,
+                        "compute_control_bps": 1500,
+                        "data_control_bps": 1100,
+                        "bargaining_power_index_bps": 1800,
+                    },
+                    "participant_shares_bps": {
+                        "market_share_bps": [1200, 2800, 3500, 2500],
+                        "compute_control_bps": [1500, 3000, 3500, 2000],
+                        "data_control_bps": [1100, 2900, 3200, 2800],
+                        "bargaining_power_index_bps": [1800, 2700, 3000, 2500],
+                    },
+                    "hhi_bps": 2200,
+                    "methodology_ref": "cade-isic-concentration-methodology-v1",
+                },
+                {
+                    "region_code": "EU",
+                    "sector_code": "ISIC-J62",
+                    "dimensions": {
+                        "market_share_bps": 900,
+                        "compute_control_bps": 1400,
+                        "data_control_bps": 1000,
+                        "bargaining_power_index_bps": 1300,
+                    },
+                    "participant_shares_bps": {
+                        "market_share_bps": [900, 3100, 3200, 2800],
+                        "compute_control_bps": [1400, 2600, 3400, 2600],
+                        "data_control_bps": [1000, 3000, 3000, 3000],
+                        "bargaining_power_index_bps": [1300, 2700, 3000, 3000],
+                    },
+                    "hhi_bps": 2150,
+                    "methodology_ref": "eu-dma-isic-concentration-methodology-v1",
+                },
+            ],
+            "executed_at_utc": "2026-12-24T12:00:00Z",
+            "trusted_base_manifest": {
+                "schema": rgc.TRUSTED_BASE_MANIFEST_SCHEMA,
+                "gate_id": rgc.GATE_ID_POL_G1,
+                "source_hash": VALID_SHA256,
+                "binary_hash": VALID_ATTESTATION_DIGEST,
+                "proof_hash": VALID_SHA256,
+                "compiler_version": "python-3.12.3",
+                "trusted_keys": [
+                    {
+                        "key_id": "acme-kms-key-01",
+                        "algorithm": "ed25519",
+                        "public_key_sha256": VALID_SHA256,
+                    }
+                ],
+                "tau_classification": "DERIVADO",
+            },
+        }
+        payload.update(overrides)
+        return payload
+
+    @classmethod
+    def _sign_pol_g1_ed25519(
+        cls,
+        payload: dict,
+        *,
+        signer_identity: str = "auditor@independent-competition-lab.org",
+        ed25519_seed: bytes = TEST_ED25519_SEED,
+    ) -> tuple[dict, str]:
+        signed = _sign_bundle(
+            payload,
+            signer_identity=signer_identity,
+            scheme="ed25519-detached-v1",
+            ed25519_seed=ed25519_seed,
+        )
+        pubkey_hex, _ = _ed25519_sign_digest(ed25519_seed, signed["signature"]["payload_sha256"])
+        return signed, pubkey_hex
+
+    def test_pol_g1_rejects_missing_dimension_or_unsegmented_concentration(self) -> None:
+        import copy
+
+        # 0. O JSON Schema Draft 2020-12 fechado deve existir e bloquear propriedades extras.
+        schema = rgc.load_pol_g1_schema(ROOT)
+        self.assertEqual(schema["$schema"], "https://json-schema.org/draft/2020-12/schema")
+        self.assertIs(schema["additionalProperties"], False)
+        self.assertEqual(
+            set(schema["$defs"]["dimension_name"]["enum"]),
+            set(rgc.POL_G1_REQUIRED_DIMENSIONS),
+        )
+
+        # O validador explícito POL-G1 deve existir em verify_release_evidence.
+        self.assertTrue(
+            hasattr(ev, "validate_pol_g1_bundle"),
+            "validate_pol_g1_bundle() ausente em scripts/verify_release_evidence.py",
+        )
+
+        # 1. Ausência de qualquer uma das 4 dimensões obrigatórias deve falhar fechado.
+        for missing_dim in rgc.POL_G1_REQUIRED_DIMENSIONS:
+            with self.subTest(missing_dimension=missing_dim):
+                payload = copy.deepcopy(self._make_pol_g1_payload())
+                del payload["segments"][0]["dimensions"][missing_dim]
+                signed, pubkey_hex = self._sign_pol_g1_ed25519(payload)
+                res = ev.verify_evidence_bundle(
+                    signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+                )
+                self.assertFalse(res["ok"])
+                self.assertIn(rgc.EVIDENCE_POL_G1_DIMENSION_MISSING, res["error_codes"])
+
+        # 2. Região vazia ou não segmentada (GLOBAL/ALL) e setor inválido devem falhar fechado.
+        for region_val, sector_val in (
+            ("", "CNAE-6201"),
+            ("GLOBAL", "CNAE-6201"),
+            ("ALL", "ISIC-J62"),
+            ("BR", ""),
+            ("BR", "ALL"),
+            ("BR", "SECTOR-999"),
+        ):
+            with self.subTest(region=region_val, sector=sector_val):
+                payload = copy.deepcopy(self._make_pol_g1_payload())
+                payload["segments"][0]["region_code"] = region_val
+                payload["segments"][0]["sector_code"] = sector_val
+                signed, pubkey_hex = self._sign_pol_g1_ed25519(payload)
+                res = ev.verify_evidence_bundle(
+                    signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+                )
+                self.assertFalse(res["ok"])
+                self.assertIn(rgc.EVIDENCE_POL_G1_SEGMENT_INVALID, res["error_codes"])
+
+        # 3. Lista de segmentos vazia e segmento duplicado devem falhar fechado.
+        empty_seg_payload = self._make_pol_g1_payload(segments=[])
+        empty_signed, pubkey_hex = self._sign_pol_g1_ed25519(empty_seg_payload)
+        res_empty = ev.verify_evidence_bundle(
+            empty_signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+        )
+        self.assertFalse(res_empty["ok"])
+        self.assertIn(rgc.EVIDENCE_POL_G1_SEGMENT_MISSING, res_empty["error_codes"])
+
+        dup_payload = copy.deepcopy(self._make_pol_g1_payload())
+        dup_payload["segments"].append(copy.deepcopy(dup_payload["segments"][0]))
+        dup_signed, pubkey_hex = self._sign_pol_g1_ed25519(dup_payload)
+        res_dup = ev.verify_evidence_bundle(
+            dup_signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+        )
+        self.assertFalse(res_dup["ok"])
+        self.assertIn(rgc.EVIDENCE_POL_G1_SEGMENT_DUPLICATE, res_dup["error_codes"])
+
+        # 4. Placeholders em metodologia ou organização auditora devem falhar fechado.
+        for bad_placeholder in ("TODO", "TBD", "N/A", "placeholder", "xxx"):
+            with self.subTest(placeholder=bad_placeholder):
+                payload = copy.deepcopy(self._make_pol_g1_payload())
+                payload["segments"][0]["methodology_ref"] = bad_placeholder
+                signed, pubkey_hex = self._sign_pol_g1_ed25519(payload)
+                res = ev.verify_evidence_bundle(
+                    signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+                )
+                self.assertFalse(res["ok"])
+                self.assertIn(rgc.EVIDENCE_POL_G1_PLACEHOLDER_FORBIDDEN, res["error_codes"])
+
+        # 5. Soma de participações > 10000 bps e dimensão fora do intervalo [0, 10000] devem falhar fechado.
+        sum_payload = copy.deepcopy(self._make_pol_g1_payload())
+        sum_payload["segments"][0]["participant_shares_bps"]["compute_control_bps"] = [6000, 4001]
+        sum_signed, pubkey_hex = self._sign_pol_g1_ed25519(sum_payload)
+        res_sum = ev.verify_evidence_bundle(
+            sum_signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+        )
+        self.assertFalse(res_sum["ok"])
+        self.assertIn(rgc.EVIDENCE_POL_G1_BPS_SUM_EXCEEDED, res_sum["error_codes"])
+
+        oor_payload = copy.deepcopy(self._make_pol_g1_payload())
+        oor_payload["segments"][0]["dimensions"]["data_control_bps"] = 10001
+        oor_signed, pubkey_hex = self._sign_pol_g1_ed25519(oor_payload)
+        res_oor = ev.verify_evidence_bundle(
+            oor_signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+        )
+        self.assertFalse(res_oor["ok"])
+        self.assertIn(rgc.EVIDENCE_POL_G1_BPS_OUT_OF_RANGE, res_oor["error_codes"])
+
+        # 6. Limiar de concentração excedido (dimensão ou HHI) deve falhar fechado.
+        thresh_payload = copy.deepcopy(self._make_pol_g1_payload())
+        thresh_payload["segments"][0]["dimensions"]["market_share_bps"] = 2600
+        thresh_payload["segments"][0]["participant_shares_bps"]["market_share_bps"] = [
+            2600,
+            2400,
+            2500,
+            2500,
+        ]
+        thresh_signed, pubkey_hex = self._sign_pol_g1_ed25519(thresh_payload)
+        res_thresh = ev.verify_evidence_bundle(
+            thresh_signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+        )
+        self.assertFalse(res_thresh["ok"])
+        self.assertIn(rgc.EVIDENCE_POL_G1_THRESHOLD_EXCEEDED, res_thresh["error_codes"])
+
+        # 7. Propriedade extra em objeto fechado deve falhar fechado.
+        extra_payload = copy.deepcopy(self._make_pol_g1_payload())
+        extra_payload["segments"][0]["unexpected_field"] = 123
+        extra_signed, pubkey_hex = self._sign_pol_g1_ed25519(extra_payload)
+        res_extra = ev.verify_evidence_bundle(
+            extra_signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+        )
+        self.assertFalse(res_extra["ok"])
+        self.assertIn(rgc.EVIDENCE_POL_G1_UNEXPECTED_PROPERTIES, res_extra["error_codes"])
+
+        # 8. Assinatura Ed25519 inválida e trusted_base_manifest ausente devem falhar fechado.
+        bad_sig_signed, pubkey_hex = self._sign_pol_g1_ed25519(self._make_pol_g1_payload())
+        bad_sig_signed["signature"]["signature_hex"] = "ab" * 64
+        res_bad_sig = ev.verify_evidence_bundle(
+            bad_sig_signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+        )
+        self.assertFalse(res_bad_sig["ok"])
+        self.assertIn(ev.EVIDENCE_SIGNATURE_CRYPTO_INVALID, res_bad_sig["error_codes"])
+
+        no_tcb_payload = copy.deepcopy(self._make_pol_g1_payload())
+        del no_tcb_payload["trusted_base_manifest"]
+        no_tcb_signed, pubkey_hex = self._sign_pol_g1_ed25519(no_tcb_payload)
+        res_no_tcb = ev.verify_evidence_bundle(
+            no_tcb_signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+        )
+        self.assertFalse(res_no_tcb["ok"])
+        self.assertIn(rgc.EVIDENCE_TCB_MANIFEST_MISSING, res_no_tcb["error_codes"])
+
+    def test_pol_g1_accepts_signed_regional_sector_concentration_bundle(self) -> None:
+        import copy
+        import unicodedata
+
+        payload = self._make_pol_g1_payload()
+        signed, pubkey_hex = self._sign_pol_g1_ed25519(payload)
+
+        res = ev.verify_evidence_bundle(signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex})
+        self.assertTrue(res["ok"], msg=res["errors"])
+        self.assertEqual(res["gate"], rgc.POL_G1_GATE_CODE)
+        self.assertEqual(res["gate_id"], rgc.GATE_ID_POL_G1)
+        self.assertEqual(res["schema"], rgc.SCHEMA_POL_G1)
+        self.assertTrue(res["trusted_base_manifest_verified"])
+
+        # Canonicalização determinística UTF-8 -> NFC -> JCS preserva assinatura Ed25519 entre NFC e NFD.
+        nfc_org = unicodedata.normalize("NFC", "Instituto de Concorrência e Regulação")
+        nfd_org = unicodedata.normalize("NFD", "Instituto de Concorrência e Regulação")
+        self.assertNotEqual(nfc_org, nfd_org)
+
+        payload_nfc = copy.deepcopy(payload)
+        payload_nfc["auditor_org"] = nfc_org
+        payload_nfd = copy.deepcopy(payload)
+        payload_nfd["auditor_org"] = nfd_org
+
+        signed_nfc, pubkey_nfc = self._sign_pol_g1_ed25519(payload_nfc)
+        signed_nfd = copy.deepcopy(payload_nfd)
+        signed_nfd["signature"] = copy.deepcopy(signed_nfc["signature"])
+
+        self.assertEqual(
+            ev.compute_canonical_payload_sha256(payload_nfc),
+            ev.compute_canonical_payload_sha256(payload_nfd),
+        )
+        res_nfd = ev.verify_evidence_bundle(
+            signed_nfd, trusted_pubkeys={"acme-kms-key-01": pubkey_nfc}
+        )
+        self.assertTrue(res_nfd["ok"], msg=res_nfd["errors"])
+
+    def test_pol_g1_rust_python_allowlist_parity(self) -> None:
+        test_pol_g1_rust_python_allowlist_parity_rejects_global_and_na()
+
+    def test_pol_g2_rejects_missing_instrument_or_dimension(self) -> None:
+        import copy
+
+        # 1. Schema Draft 2020-12 fechado deve existir e declarar instrumento + dimensões econômicas.
+        schema_path = ROOT / rgc.POL_G2_EVIDENCE_SCHEMA_REL
+        self.assertTrue(schema_path.is_file(), msg=f"Schema ausente: {schema_path}")
+        schema_doc = json.loads(schema_path.read_text(encoding="utf-8"))
+        self.assertEqual(schema_doc["$schema"], "https://json-schema.org/draft/2020-12/schema")
+        self.assertIs(schema_doc["additionalProperties"], False)
+        self.assertIn("measurement_instrument", schema_doc["required"])
+        self.assertIn("economic_dimensions", schema_doc["required"])
+
+        # 2. Bundle POL-G2 válido passa verificação offline (em memória e via arquivo) sem acoplar viability_observatory.
+        valid_bundle = _sign_bundle(
+            _make_pol_g2_payload(), signer_identity="auditor@independent-lab.org"
+        )
+        res_ok = ev.verify_evidence_bundle(valid_bundle)
+        self.assertTrue(res_ok["ok"], msg=res_ok["errors"])
+        self.assertEqual(res_ok["gate"], rgc.GATE_POL_G2)
+        self.assertNotIn("arkhe_runtime.viability_observatory", sys.modules)
+        verifier_source = (ROOT / "scripts" / "verify_release_evidence.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn("viability_observatory", verifier_source)
+
+        with tempfile.TemporaryDirectory() as td:
+            bundle_file = _write_signed_bundle(Path(td), "pol-g2.json", copy.deepcopy(valid_bundle))
+            res_file = ev.verify_evidence_file(bundle_file)
+            self.assertTrue(res_file["ok"], msg=res_file["errors"])
+
+        # 3. Ausência do instrumento de medição ou de qualquer campo obrigatório falha fechado.
+        no_instrument = _make_pol_g2_payload()
+        del no_instrument["measurement_instrument"]
+        res_no_inst = ev.verify_evidence_bundle(
+            _sign_bundle(no_instrument, signer_identity="auditor@independent-lab.org")
+        )
+        self.assertFalse(res_no_inst["ok"])
+        self.assertIn(rgc.EVIDENCE_POL_G2_INSTRUMENT_MISSING_OR_INVALID, res_no_inst["error_codes"])
+
+        for field in (
+            "instrument_id",
+            "methodology",
+            "data_source",
+            "calibration_period",
+            "instrument_spec_sha256",
+            "independent_evaluator",
+        ):
+            with self.subTest(missing_instrument_field=field):
+                payload = _make_pol_g2_payload()
+                del payload["measurement_instrument"][field]
+                res = ev.verify_evidence_bundle(
+                    _sign_bundle(payload, signer_identity="auditor@independent-lab.org")
+                )
+                self.assertFalse(res["ok"])
+                self.assertIn(rgc.EVIDENCE_POL_G2_INSTRUMENT_MISSING_OR_INVALID, res["error_codes"])
+
+        # Placeholder, SHA-256 zerado e avaliador não-independente no instrumento falham fechado.
+        ph_inst = _make_pol_g2_payload()
+        ph_inst["measurement_instrument"]["methodology"] = "TODO"
+        res_ph_inst = ev.verify_evidence_bundle(
+            _sign_bundle(ph_inst, signer_identity="auditor@independent-lab.org")
+        )
+        self.assertFalse(res_ph_inst["ok"])
+        self.assertIn(rgc.EVIDENCE_POL_G2_INSTRUMENT_MISSING_OR_INVALID, res_ph_inst["error_codes"])
+
+        zero_inst = _make_pol_g2_payload()
+        zero_inst["measurement_instrument"]["instrument_spec_sha256"] = ev.ZERO_SHA256
+        res_zero_inst = ev.verify_evidence_bundle(
+            _sign_bundle(zero_inst, signer_identity="auditor@independent-lab.org")
+        )
+        self.assertFalse(res_zero_inst["ok"])
+        self.assertIn(ev.EVIDENCE_ZERO_SHA256_FORBIDDEN, res_zero_inst["error_codes"])
+
+        self_eval_inst = _make_pol_g2_payload()
+        self_eval_inst["measurement_instrument"]["independent_evaluator"] = "rafael-arkhe"
+        res_self_eval = ev.verify_evidence_bundle(
+            _sign_bundle(self_eval_inst, signer_identity="auditor@independent-lab.org")
+        )
+        self.assertFalse(res_self_eval["ok"])
+        self.assertIn("EVIDENCE_INDEPENDENCE_VIOLATION", res_self_eval["error_codes"])
+
+        # 4. Ausência de economic_dimensions ou de qualquer dimensão obrigatória falha fechado.
+        no_dims = _make_pol_g2_payload()
+        del no_dims["economic_dimensions"]
+        res_no_dims = ev.verify_evidence_bundle(
+            _sign_bundle(no_dims, signer_identity="auditor@independent-lab.org")
+        )
+        self.assertFalse(res_no_dims["ok"])
+        self.assertIn(rgc.EVIDENCE_POL_G2_DIMENSION_MISSING, res_no_dims["error_codes"])
+
+        for dim_name in rgc.POL_G2_REQUIRED_DIMENSIONS:
+            with self.subTest(missing_dimension=dim_name):
+                payload = _make_pol_g2_payload()
+                del payload["economic_dimensions"][dim_name]
+                res = ev.verify_evidence_bundle(
+                    _sign_bundle(payload, signer_identity="auditor@independent-lab.org")
+                )
+                self.assertFalse(res["ok"])
+                self.assertIn(rgc.EVIDENCE_POL_G2_DIMENSION_MISSING, res["error_codes"])
+
+        # 5. Dimensão com status FAIL, valor booleano ou chave extra falha fechado.
+        failed_dim = _make_pol_g2_payload()
+        failed_dim["economic_dimensions"]["compute_concentration"]["status"] = "FAIL"
+        res_failed_dim = ev.verify_evidence_bundle(
+            _sign_bundle(failed_dim, signer_identity="auditor@independent-lab.org")
+        )
+        self.assertFalse(res_failed_dim["ok"])
+        self.assertIn(rgc.EVIDENCE_POL_G2_DIMENSION_FAILED, res_failed_dim["error_codes"])
+
+        bool_dim = _make_pol_g2_payload()
+        bool_dim["economic_dimensions"]["capital_distribution"]["value"] = True
+        res_bool_dim = ev.verify_evidence_bundle(
+            _sign_bundle(bool_dim, signer_identity="auditor@independent-lab.org")
+        )
+        self.assertFalse(res_bool_dim["ok"])
+        self.assertIn(rgc.EVIDENCE_POL_G2_DIMENSION_INVALID, res_bool_dim["error_codes"])
+
+        extra_key = _make_pol_g2_payload()
+        extra_key["economic_dimensions"]["unexpected_dimension"] = copy.deepcopy(
+            extra_key["economic_dimensions"]["compute_concentration"]
+        )
+        res_extra = ev.verify_evidence_bundle(
+            _sign_bundle(extra_key, signer_identity="auditor@independent-lab.org")
+        )
+        self.assertFalse(res_extra["ok"])
+        self.assertIn(rgc.EVIDENCE_POL_G2_UNEXPECTED_PROPERTIES, res_extra["error_codes"])
+
+        # 6. tau_classification bloqueado, regime inválido e policy_gate divergente falham fechado.
+        bad_meta = _make_pol_g2_payload(
+            tau_classification="HIPÓTESE",
+            regime_classification="STABLE",
+            policy_gate="POL-G1",
+        )
+        res_bad_meta = ev.verify_evidence_bundle(
+            _sign_bundle(bad_meta, signer_identity="auditor@independent-lab.org")
+        )
+        self.assertFalse(res_bad_meta["ok"])
+        self.assertIn(rgc.EVIDENCE_POL_G2_TAU_INVALID, res_bad_meta["error_codes"])
+        self.assertIn(rgc.EVIDENCE_POL_G2_REGIME_INVALID, res_bad_meta["error_codes"])
+        self.assertIn(rgc.EVIDENCE_POL_G2_POLICY_GATE_MISMATCH, res_bad_meta["error_codes"])
+
+    @staticmethod
+    def _make_pol_g3_payload(**overrides: object) -> dict:
+        payload: dict = {
+            "schema": rgc.SCHEMA_POL_G3,
+            "authority": False,
+            "gate": rgc.GATE_POL_G3,
+            "release_tag": "v0.1.0-rc.1",
+            "commit_sha": COMMIT_SHA,
+            "ci_run_id": "99887773",
+            "synthetic": False,
+            "human_skill_atrophy": {
+                "gate_id": rgc.GATE_POL_G3,
+                "task_domain": "logical_reasoning",
+                "cohort_size": 40,
+                "exposure_window_days": 90,
+                "baseline_unassisted_score": 0.820,
+                "post_exposure_unassisted_score": 0.815,
+                "delta_bps": -50,
+                "confidence_interval_bps": {
+                    "lower_bps": -160,
+                    "upper_bps": 60,
+                    "confidence_level": 0.95,
+                },
+                "max_allowed_regression_bps": 250,
+                "verdict": "PASS",
+                "reason_code": "OK",
+                "audit_digest": VALID_SHA256,
+            },
+            "residual_claims": {
+                "model": [
+                    {
+                        "holder_id": "arkhe-foundation",
+                        "jurisdiction": "BR",
+                        "legal_basis": "estatuto-social-art-4",
+                        "control_share_bps": 6000,
+                    },
+                    {
+                        "holder_id": "public-research-trust",
+                        "jurisdiction": "EU",
+                        "legal_basis": "public-mandate-2026",
+                        "control_share_bps": 4000,
+                    },
+                ],
+                "compute": [
+                    {
+                        "holder_id": "sovereign-compute-coop",
+                        "jurisdiction": "BR",
+                        "legal_basis": "contrato-infra-2026",
+                        "control_share_bps": 10000,
+                    }
+                ],
+                "data": [
+                    {
+                        "holder_id": "data-stewards-guild",
+                        "jurisdiction": "BR",
+                        "legal_basis": "lgpd-fiduciario-v1",
+                        "control_share_bps": 10000,
+                    }
+                ],
+                "total_control_share_bps": 10000,
+                "audit_digest": VALID_ATTESTATION_DIGEST,
+            },
+            "executed_at_utc": "2026-12-24T12:00:00Z",
+            "trusted_base_manifest": {
+                "schema": rgc.TRUSTED_BASE_MANIFEST_SCHEMA,
+                "gate_id": rgc.GATE_ID_POL_G3,
+                "source_hash": VALID_SHA256,
+                "binary_hash": VALID_ATTESTATION_DIGEST,
+                "proof_hash": VALID_SHA256,
+                "compiler_version": "python-3.12.3",
+                "trusted_keys": [
+                    {
+                        "key_id": "acme-kms-key-01",
+                        "algorithm": "ed25519",
+                        "public_key_sha256": VALID_SHA256,
+                    }
+                ],
+                "tau_classification": "DERIVADO",
+            },
+        }
+        payload.update(overrides)
+        return payload
+
+    def test_pol_g3_bundle_valid_and_fail_closed_invariants(self) -> None:
+        import copy
+
+        # 1. Schema canônico do PR #2111 permanece íntegro e alinhado 1:1 às constantes contratuais.
+        schema_doc = rgc.load_pol_g3_schema(ROOT)
+        self.assertEqual(schema_doc["$schema"], "https://json-schema.org/draft/2020-12/schema")
+        self.assertIs(schema_doc["additionalProperties"], False)
+        self.assertEqual(schema_doc["properties"]["schema"]["const"], rgc.SCHEMA_POL_G3)
+        self.assertEqual(schema_doc["properties"]["gate"]["const"], rgc.GATE_POL_G3)
+
+        # 2. Bundle POL-G3 válido (formato human_parity_runner.py + compliance_card.rs) passa offline.
+        valid_signed, pubkey_hex = self._sign_pol_g1_ed25519(self._make_pol_g3_payload())
+        res_ok = ev.verify_evidence_bundle(
+            valid_signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+        )
+        self.assertTrue(res_ok["ok"], msg=res_ok["errors"])
+        self.assertEqual(res_ok["gate"], rgc.GATE_POL_G3)
+        self.assertEqual(res_ok["gate_id"], rgc.GATE_ID_POL_G3)
+        self.assertEqual(res_ok["schema"], rgc.SCHEMA_POL_G3)
+        self.assertTrue(res_ok["trusted_base_manifest_verified"])
+
+        # 3. cohort_size < 20 falha fechado.
+        small_cohort = self._make_pol_g3_payload()
+        small_cohort["human_skill_atrophy"]["cohort_size"] = rgc.POL_G3_MIN_COHORT_SIZE - 1
+        signed_small, pk = self._sign_pol_g1_ed25519(small_cohort)
+        res_small = ev.verify_evidence_bundle(signed_small, trusted_pubkeys={"acme-kms-key-01": pk})
+        self.assertFalse(res_small["ok"])
+        self.assertIn(rgc.EVIDENCE_POL_G3_COHORT_INSUFFICIENT, res_small["error_codes"])
+
+        # 4. Ausência de delta_bps ou audit_digest em human_skill_atrophy falha fechado.
+        for missing_field in ("delta_bps", "audit_digest"):
+            with self.subTest(missing_atrophy_field=missing_field):
+                payload = self._make_pol_g3_payload()
+                del payload["human_skill_atrophy"][missing_field]
+                signed, pk = self._sign_pol_g1_ed25519(payload)
+                res = ev.verify_evidence_bundle(signed, trusted_pubkeys={"acme-kms-key-01": pk})
+                self.assertFalse(res["ok"])
+                self.assertIn(rgc.EVIDENCE_POL_G3_ATROPHY_INVALID, res["error_codes"])
+
+        # 5. verdict='FAIL' em human_skill_atrophy falha fechado.
+        failed_atrophy = self._make_pol_g3_payload()
+        failed_atrophy["human_skill_atrophy"]["verdict"] = "FAIL"
+        failed_atrophy["human_skill_atrophy"]["reason_code"] = "ATROPHY_THRESHOLD_EXCEEDED"
+        signed_fail, pk = self._sign_pol_g1_ed25519(failed_atrophy)
+        res_fail = ev.verify_evidence_bundle(signed_fail, trusted_pubkeys={"acme-kms-key-01": pk})
+        self.assertFalse(res_fail["ok"])
+        self.assertIn(rgc.EVIDENCE_POL_G3_ATROPHY_FAILED, res_fail["error_codes"])
+
+        # 6. Soma de residual_claims != 10_000 bps em qualquer classe de ativo falha fechado.
+        for asset_class in rgc.POL_G3_REQUIRED_ASSET_CLASSES:
+            with self.subTest(bad_sum_asset=asset_class):
+                payload = self._make_pol_g3_payload()
+                payload["residual_claims"][asset_class][0]["control_share_bps"] -= 1
+                signed, pk = self._sign_pol_g1_ed25519(payload)
+                res = ev.verify_evidence_bundle(signed, trusted_pubkeys={"acme-kms-key-01": pk})
+                self.assertFalse(res["ok"])
+                self.assertIn(rgc.EVIDENCE_POL_G3_RESIDUAL_CLAIMS_SUM_MISMATCH, res["error_codes"])
+
+        # 7. Classe de ativo obrigatória ausente falha fechado.
+        for asset_class in rgc.POL_G3_REQUIRED_ASSET_CLASSES:
+            with self.subTest(missing_asset=asset_class):
+                payload = self._make_pol_g3_payload()
+                del payload["residual_claims"][asset_class]
+                signed, pk = self._sign_pol_g1_ed25519(payload)
+                res = ev.verify_evidence_bundle(signed, trusted_pubkeys={"acme-kms-key-01": pk})
+                self.assertFalse(res["ok"])
+                self.assertIn(rgc.EVIDENCE_POL_G3_RESIDUAL_CLAIMS_MISSING, res["error_codes"])
+
+        # 8. trusted_base_manifest ausente ou vazio falha fechado.
+        for bad_tcb in (None, {}):
+            with self.subTest(bad_tcb=bad_tcb):
+                payload = copy.deepcopy(self._make_pol_g3_payload())
+                if bad_tcb is None:
+                    del payload["trusted_base_manifest"]
+                else:
+                    payload["trusted_base_manifest"] = bad_tcb
+                signed, pk = self._sign_pol_g1_ed25519(payload)
+                res = ev.verify_evidence_bundle(signed, trusted_pubkeys={"acme-kms-key-01": pk})
+                self.assertFalse(res["ok"])
+                self.assertIn(rgc.EVIDENCE_TCB_MANIFEST_MISSING, res["error_codes"])
+
+        # 9. gate divergente e propriedade extra falham fechado.
+        bad_gate = self._make_pol_g3_payload(gate="political_economy_pol_g3", unexpected_field=1)
+        signed_bad_gate, pk = self._sign_pol_g1_ed25519(bad_gate)
+        res_bad_gate = ev.verify_evidence_bundle(
+            signed_bad_gate, trusted_pubkeys={"acme-kms-key-01": pk}
+        )
+        self.assertFalse(res_bad_gate["ok"])
+        self.assertIn("EVIDENCE_GATE_MISMATCH", res_bad_gate["error_codes"])
+        self.assertIn(rgc.EVIDENCE_POL_G3_UNEXPECTED_PROPERTIES, res_bad_gate["error_codes"])
+
+        # 10. Autoassinatura por rafael-arkhe falha fechado (exige assinante independente).
+        self_signed, pk = self._sign_pol_g1_ed25519(
+            self._make_pol_g3_payload(), signer_identity="rafael-arkhe"
+        )
+        res_self = ev.verify_evidence_bundle(self_signed, trusted_pubkeys={"acme-kms-key-01": pk})
+        self.assertFalse(res_self["ok"])
+        self.assertIn("EVIDENCE_INDEPENDENCE_VIOLATION", res_self["error_codes"])
+
+    def test_all_ledger_gates_includes_pol_g1_g2_g3(self) -> None:
+        self.assertIn(rgc.POL_G1_GATE_CODE, ev.ALL_LEDGER_GATES)
+        self.assertIn(rgc.GATE_POL_G2, ev.ALL_LEDGER_GATES)
+        self.assertIn(rgc.GATE_POL_G3, ev.ALL_LEDGER_GATES)
+        self.assertEqual(ev.ALL_LEDGER_GATES, rgc.ALL_LEDGER_GATES)
+        self.assertEqual(ev.SUPPORTED_SCHEMAS[rgc.SCHEMA_POL_G3], rgc.GATE_POL_G3)
+
+
+def _extract_rust_const_str_slice(rust_path: Path, const_name: str) -> tuple[str, ...]:
+    import re
+
+    source = rust_path.read_text(encoding="utf-8")
+    match = re.search(
+        rf"pub const {re.escape(const_name)}:\s*&\[&str\]\s*=\s*&\[(.*?)\];",
+        source,
+        flags=re.DOTALL,
+    )
+    assert match is not None, f"Constante {const_name} não encontrada em {rust_path}"
+    return tuple(re.findall(r'"([^"]*)"', match.group(1)))
+
+
+def test_pol_g1_rust_python_allowlist_parity_rejects_global_and_na() -> None:
+    """Garante paridade exata de allowlist POL-G1 entre Rust e Python, rejeitando global/na e slugs livres."""
+    import copy
+
+    gov_rs = ROOT / "governance" / "arkhe-governance" / "src" / "political_economy.rs"
+    obs_rs = ROOT / "probes" / "arkhe-observability" / "src" / "lib.rs"
+
+    gov_regions = _extract_rust_const_str_slice(gov_rs, "POL_G1_ALLOWED_REGIONS")
+    obs_regions = _extract_rust_const_str_slice(obs_rs, "POL_G1_ALLOWED_REGIONS")
+    gov_sectors = _extract_rust_const_str_slice(gov_rs, "POL_G1_ALLOWED_SECTORS")
+    obs_sectors = _extract_rust_const_str_slice(obs_rs, "POL_G1_ALLOWED_SECTORS")
+
+    # 1. Paridade exata entre arkhe-governance (Rust), arkhe-observability (Rust) e release_governance_contract (Python).
+    assert gov_regions == rgc.POL_G1_ALLOWED_REGIONS
+    assert obs_regions == rgc.POL_G1_ALLOWED_REGIONS
+    assert gov_sectors == rgc.POL_G1_ALLOWED_SECTORS
+    assert obs_sectors == rgc.POL_G1_ALLOWED_SECTORS
+
+    # 2. Nenhum código não segmentado ("global", "na", "001") ou slug livre pode constar nas allowlists Rust.
+    for forbidden in ("global", "GLOBAL", "na", "NA", "001", "latam", "apac", "emea", "br"):
+        assert forbidden not in gov_regions
+        assert forbidden not in obs_regions
+    for forbidden_sector in ("ai_foundation", "cloud_compute", "data_infrastructure", "healthcare"):
+        assert forbidden_sector not in gov_sectors
+        assert forbidden_sector not in obs_sectors
+
+    # 3. Todo par (region, sector) aceito em Rust deve passar em validate_pol_g1_bundle (Python).
+    base_payload = TestVerifyReleaseEvidence()._make_pol_g1_payload()
+
+    for region_code in gov_regions:
+        payload = copy.deepcopy(base_payload)
+        payload["segments"][0]["region_code"] = region_code
+        payload["segments"][0]["sector_code"] = gov_sectors[0]
+        errors: list[dict[str, object]] = []
+        ev.validate_pol_g1_bundle(payload, errors)
+        assert errors == [], (
+            f"Região Rust {region_code!r} rejeitada por validate_pol_g1_bundle: {errors}"
+        )
+
+    for sector_code in gov_sectors:
+        payload = copy.deepcopy(base_payload)
+        payload["segments"][0]["region_code"] = gov_regions[0]
+        payload["segments"][0]["sector_code"] = sector_code
+        errors = []
+        ev.validate_pol_g1_bundle(payload, errors)
+        assert errors == [], (
+            f"Setor Rust {sector_code!r} rejeitado por validate_pol_g1_bundle: {errors}"
+        )
+
+    # 4. Códigos não segmentados ("global", "na", "001") e slugs livres falham fechado em validate_pol_g1_bundle.
+    for bad_region in ("global", "GLOBAL", "na", "NA", "001", "br"):
+        payload = copy.deepcopy(base_payload)
+        payload["segments"][0]["region_code"] = bad_region
+        errors = []
+        ev.validate_pol_g1_bundle(payload, errors)
+        assert any(e["code"] == rgc.EVIDENCE_POL_G1_SEGMENT_INVALID for e in errors), bad_region
+
+    for bad_sector in ("ai_foundation", "cloud_compute", "global", "na"):
+        payload = copy.deepcopy(base_payload)
+        payload["segments"][0]["sector_code"] = bad_sector
+        errors = []
+        ev.validate_pol_g1_bundle(payload, errors)
+        assert any(e["code"] == rgc.EVIDENCE_POL_G1_SEGMENT_INVALID for e in errors), bad_sector
 
 
 if __name__ == "__main__":

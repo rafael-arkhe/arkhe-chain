@@ -33,7 +33,12 @@ use arkhe_runtime::{
 };
 use arkhe_verify_core::hash::sha256;
 use async_trait::async_trait;
-use axum::{extract::State, http::StatusCode, routing::post, Json, Router};
+use axum::{
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    routing::post,
+    Json, Router,
+};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde_json::{json, Value};
 use std::{
@@ -44,6 +49,7 @@ use std::{
     },
 };
 use tokio::net::TcpListener;
+use tracing::Instrument;
 
 #[derive(Default)]
 struct InMemoryEvidenceStore {
@@ -104,17 +110,33 @@ async fn spawn_mock_kms(signing_key: SigningKey) -> (String, [u8; 32], Arc<Atomi
     (format!("http://{addr}/sign"), pk, calls)
 }
 
-async fn spawn_mock_settlement_rail() -> String {
+type ObservedTraceHeaders = Arc<Mutex<Vec<(Option<String>, Option<String>)>>>;
+
+async fn spawn_mock_settlement_rail() -> (String, ObservedTraceHeaders) {
+    let observed: ObservedTraceHeaders = Arc::new(Mutex::new(Vec::new()));
+    let observed_srv = Arc::clone(&observed);
     let app = Router::new().route(
         "/settle",
-        post(|| async {
-            (
-                StatusCode::OK,
-                Json(json!({
-                    "rail_receipt_id": "rail-rcpt-001",
-                    "status": "settled"
-                })),
-            )
+        post(move |headers: HeaderMap| {
+            let observed = Arc::clone(&observed_srv);
+            async move {
+                let traceparent = headers
+                    .get("traceparent")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                let tracestate = headers
+                    .get("tracestate")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                observed.lock().unwrap().push((traceparent, tracestate));
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "rail_receipt_id": "rail-rcpt-001",
+                        "status": "settled"
+                    })),
+                )
+            }
         }),
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -122,7 +144,7 @@ async fn spawn_mock_settlement_rail() -> String {
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    format!("http://{addr}/settle")
+    (format!("http://{addr}/settle"), observed)
 }
 
 #[test]
@@ -197,9 +219,16 @@ async fn exec_adapter_rejects_protected_intents_and_routed_executor_enqueues_to_
 
 #[tokio::test(flavor = "current_thread")]
 async fn host_payment_executor_signs_receipt_via_kms_hsm_signer() {
+    static TELEMETRY_INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    TELEMETRY_INIT
+        .get_or_init(|| async {
+            let _ = arkhe_telemetry::init("arkhe-runtime-gated-broker-test", "info").await;
+        })
+        .await;
+
     let kms_key = SigningKey::from_bytes(&[42u8; 32]);
     let (kms_url, kms_pk, kms_calls) = spawn_mock_kms(kms_key).await;
-    let rail_url = spawn_mock_settlement_rail().await;
+    let (rail_url, rail_trace_headers) = spawn_mock_settlement_rail().await;
 
     let backend = Arc::new(HttpKmsBackend::new(kms_url, None).unwrap());
     let signer: Arc<dyn WerSigner> =
@@ -218,7 +247,7 @@ async fn host_payment_executor_signs_receipt_via_kms_hsm_signer() {
     );
     let executor = HostPaymentExecutor::new_with_client_and_signer(
         HostPaymentChannelConfig { channels },
-        signer,
+        signer.clone(),
         reqwest::Client::new(),
         true,
     )
@@ -244,11 +273,56 @@ async fn host_payment_executor_signs_receipt_via_kms_hsm_signer() {
         checkout_sha256: [9u8; 32],
     };
 
+    let parent_trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let mut incoming_trace = HashMap::new();
+    incoming_trace.insert(
+        "traceparent".to_string(),
+        format!("00-{parent_trace_id}-00f067aa0ba902b7-01"),
+    );
+    incoming_trace.insert(
+        "tracestate".to_string(),
+        "arkhe=settlement-rail".to_string(),
+    );
+    let dispatch_span = tracing::info_span!("test.host_payment_executor.dispatch");
+    arkhe_telemetry::restore_parent(&dispatch_span, &incoming_trace);
+
     let receipt_bytes = executor
         .execute_payment_async(&intent, &execution)
+        .instrument(dispatch_span)
         .await
         .expect("KMS-signed payment receipt should succeed");
     assert_eq!(kms_calls.load(Ordering::SeqCst), 1);
+
+    {
+        let observed = rail_trace_headers.lock().unwrap();
+        assert_eq!(
+            observed.len(),
+            1,
+            "settlement rail deve receber exatamente 1 requisição"
+        );
+        let received_tp = observed[0]
+            .0
+            .as_deref()
+            .expect("settlement rail deve receber cabeçalho W3C traceparent");
+        let parts: Vec<&str> = received_tp.split('-').collect();
+        assert_eq!(
+            parts.len(),
+            4,
+            "traceparent W3C deve ter 4 segmentos, obtido: {received_tp}"
+        );
+        assert_eq!(parts[0], "00");
+        assert_eq!(
+            parts[1], parent_trace_id,
+            "traceparent no settlement rail deve preservar o trace_id pai, obtido: {received_tp}"
+        );
+        assert_eq!(parts[2].len(), 16);
+        assert_eq!(parts[3].len(), 2);
+        assert_eq!(
+            observed[0].1.as_deref(),
+            Some("arkhe=settlement-rail"),
+            "settlement rail deve receber cabeçalho W3C tracestate"
+        );
+    }
 
     let receipt: HostPaymentReceipt = serde_json::from_slice(&receipt_bytes).unwrap();
     let mut commit_bytes = Vec::new();
@@ -266,6 +340,126 @@ async fn host_payment_executor_signs_receipt_via_kms_hsm_signer() {
         .unwrap()
         .verify_strict(&commit_digest.0, &sig)
         .expect("KMS receipt signature must verify strictly");
+
+    // Fail-closed URL validation: reject SSRF metadata/link-local, userinfo, and loopback HTTP when disallowed.
+    let mk_channel_cfg = |url: &str| {
+        let mut chs = BTreeMap::new();
+        chs.insert(
+            "pix".into(),
+            HostPaymentChannel {
+                channel_id: "ch-pix-1".into(),
+                settlement_rail: url.into(),
+                credential_secret: "host-only-secret-0123456789".into(),
+                allowed_currencies: vec!["BRL".into()],
+                max_amount_minor: 100_000,
+            },
+        );
+        HostPaymentChannelConfig { channels: chs }
+    };
+    for forbidden_url in [
+        "https://169.254.169.254/latest/meta-data/",
+        "https://user:pass@rail.example/settle",
+        "http://127.0.0.1:9999/settle",
+    ] {
+        assert!(
+            HostPaymentExecutor::new_with_signer(mk_channel_cfg(forbidden_url), signer.clone())
+                .is_err(),
+            "HostPaymentExecutor::new_with_signer must reject {forbidden_url}"
+        );
+    }
+
+    // Fail-closed HTTP 302 redirect blocking (no Authorization leak) and >2 MiB response body rejection.
+    let redirect_hits = Arc::new(AtomicUsize::new(0));
+    let redirect_leaked_auth = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hits_clone = Arc::clone(&redirect_hits);
+    let leaked_clone = Arc::clone(&redirect_leaked_auth);
+    let hostile_app = Router::new()
+        .route(
+            "/redirect-302",
+            post(|| async {
+                (
+                    StatusCode::FOUND,
+                    [(axum::http::header::LOCATION, "/redirect-target")],
+                    "redirecting",
+                )
+            }),
+        )
+        .route(
+            "/redirect-target",
+            axum::routing::any(move |headers: axum::http::HeaderMap| {
+                let hits = Arc::clone(&hits_clone);
+                let leaked = Arc::clone(&leaked_clone);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    if headers.contains_key(axum::http::header::AUTHORIZATION) {
+                        leaked.store(true, Ordering::SeqCst);
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({ "rail_receipt_id": "leaked-rcpt", "status": "settled" })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/oversized",
+            post(|| async {
+                let pad = "a".repeat(arkhe_runtime::portable_wer::MAX_HTTP_RESPONSE_BYTES + 1024);
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "rail_receipt_id": "rail-oversized",
+                        "status": pad
+                    })),
+                )
+            }),
+        );
+    let hostile_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hostile_addr = hostile_listener.local_addr().unwrap();
+    let hostile_task = tokio::spawn(async move {
+        let _ = axum::serve(hostile_listener, hostile_app).await;
+    });
+
+    let redirect_exec = HostPaymentExecutor::new_with_signer_and_loopback(
+        mk_channel_cfg(&format!("http://{hostile_addr}/redirect-302")),
+        signer.clone(),
+        true,
+    )
+    .expect("loopback redirect test rail should construct");
+    let redirect_err = redirect_exec
+        .execute_payment_async(&intent, &execution)
+        .await
+        .expect_err("HTTP 302 redirect must be rejected fail-closed");
+    assert!(
+        redirect_err.contains("302"),
+        "expected HTTP 302 rejection error, got: {redirect_err}"
+    );
+    assert_eq!(
+        redirect_hits.load(Ordering::SeqCst),
+        0,
+        "redirect target must never be contacted"
+    );
+    assert!(
+        !redirect_leaked_auth.load(Ordering::SeqCst),
+        "Authorization header must never leak across HTTP 302 redirect"
+    );
+
+    let oversized_exec = HostPaymentExecutor::new_with_signer_and_loopback(
+        mk_channel_cfg(&format!("http://{hostile_addr}/oversized")),
+        signer,
+        true,
+    )
+    .expect("loopback oversized test rail should construct");
+    let oversized_err = oversized_exec
+        .execute_payment_async(&intent, &execution)
+        .await
+        .expect_err("response body > 2 MiB must be rejected");
+    assert!(
+        oversized_err.contains("maximum size limit"),
+        "expected bounded-body size limit error, got: {oversized_err}"
+    );
+
+    hostile_task.abort();
 }
 
 #[tokio::test]
@@ -518,4 +712,164 @@ async fn pg_ap2_nonce_store_persists_and_consumes_atomically_across_restarts() {
         replay_err.contains("consumed"),
         "expected consumed nonce error, got: {replay_err}"
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn host_payment_executor_enforces_shared_http_egress_controls() {
+    use arkhe_runtime_client::http_egress::{build_hardened_http_client, MAX_HTTP_RESPONSE_BYTES};
+    use axum::{
+        http::{header, HeaderMap},
+        routing::any,
+    };
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    let signer: Arc<dyn WerSigner> = Arc::new(
+        arkhe_runtime::portable_wer::InMemoryEd25519Signer::new(SigningKey::from_bytes(&[7u8; 32])),
+    );
+
+    // 1. Rejeita destinos de metadados/link-local e userinfo (anti-SSRF).
+    for forbidden_url in [
+        "https://169.254.169.254/latest/meta-data/",
+        "http://169.254.169.254/latest/meta-data/",
+        "https://metadata.google.internal/computeMetadata/v1/",
+        "https://[fe80::1]/settle",
+        "https://user:pass@rail.example.com/settle",
+    ] {
+        let mut channels = BTreeMap::new();
+        channels.insert(
+            "pix".into(),
+            HostPaymentChannel {
+                channel_id: "ch-pix-ssrf".into(),
+                settlement_rail: forbidden_url.into(),
+                credential_secret: "host-only-secret-0123456789".into(),
+                allowed_currencies: vec!["BRL".into()],
+                max_amount_minor: 100_000,
+            },
+        );
+        assert!(
+            HostPaymentExecutor::new_with_signer(
+                HostPaymentChannelConfig { channels },
+                Arc::clone(&signer),
+            )
+            .is_err(),
+            "HostPaymentExecutor deve rejeitar {forbidden_url}"
+        );
+    }
+
+    // 2. Servidor loopback para validar HTTP 302 sem vazamento de Authorization e corpo > 2 MiB.
+    let redirect_hits = Arc::new(AtomicUsize::new(0));
+    let auth_leaked = Arc::new(AtomicBool::new(false));
+    let hits_clone = Arc::clone(&redirect_hits);
+    let leaked_clone = Arc::clone(&auth_leaked);
+
+    let app = Router::new()
+        .route(
+            "/redirect-302",
+            post(|| async {
+                (
+                    StatusCode::FOUND,
+                    [(header::LOCATION, "/redirect-target")],
+                    "redirecting",
+                )
+            }),
+        )
+        .route(
+            "/redirect-target",
+            any(move |headers: HeaderMap| {
+                let hits = Arc::clone(&hits_clone);
+                let leaked = Arc::clone(&leaked_clone);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    if headers.contains_key(header::AUTHORIZATION) {
+                        leaked.store(true, Ordering::SeqCst);
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({ "rail_receipt_id": "leaked", "status": "ok" })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/oversized",
+            post(|| async {
+                let pad = "a".repeat(MAX_HTTP_RESPONSE_BYTES + 1024);
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "rail_receipt_id": "rail-oversized",
+                        "status": pad
+                    })),
+                )
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let intent = WorkIntent {
+        requested_by: "agent-pay".into(),
+        intent_type: WorkIntentType::Publish,
+        target: Digest32([5u8; 32]),
+        parameters_digest: Digest32([6u8; 32]),
+        request_identity: RequestIdentity(Digest32([7u8; 32])),
+        claimed_created_at: 1_700_000_000,
+        context: vec![],
+        context_refs: vec![],
+    };
+    let execution = PaymentExecution {
+        network: "pix".into(),
+        payee: "merchant-br-1".into(),
+        currency: "BRL".into(),
+        amount_minor: 2_500,
+        instrument_digest: Digest32([8u8; 32]),
+        checkout_sha256: [9u8; 32],
+    };
+
+    let make_exec = |path: &str| {
+        let mut channels = BTreeMap::new();
+        channels.insert(
+            "pix".into(),
+            HostPaymentChannel {
+                channel_id: "ch-pix-egress".into(),
+                settlement_rail: format!("http://{addr}{path}"),
+                credential_secret: "host-only-secret-0123456789".into(),
+                allowed_currencies: vec!["BRL".into()],
+                max_amount_minor: 100_000,
+            },
+        );
+        HostPaymentExecutor::new_with_client_and_signer(
+            HostPaymentChannelConfig { channels },
+            Arc::clone(&signer),
+            build_hardened_http_client(Some(Duration::from_secs(5)), "settlement rail").unwrap(),
+            true,
+        )
+        .unwrap()
+    };
+
+    let redirect_err = make_exec("/redirect-302")
+        .execute_payment_async(&intent, &execution)
+        .await
+        .expect_err("HTTP 302 no trilho de liquidação deve ser rejeitado");
+    assert!(
+        redirect_err.contains("302"),
+        "esperado erro HTTP 302, obtido: {redirect_err}"
+    );
+    assert_eq!(redirect_hits.load(Ordering::SeqCst), 0);
+    assert!(!auth_leaked.load(Ordering::SeqCst));
+
+    let oversized_err = make_exec("/oversized")
+        .execute_payment_async(&intent, &execution)
+        .await
+        .expect_err("resposta > 2 MiB do trilho de liquidação deve ser rejeitada");
+    assert!(
+        oversized_err.contains("exceeds maximum size limit"),
+        "esperado erro de limite de tamanho, obtido: {oversized_err}"
+    );
+
+    server.abort();
 }

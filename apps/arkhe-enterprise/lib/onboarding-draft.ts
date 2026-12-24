@@ -361,6 +361,28 @@ export function describeEvidenceVerdict(verdict?: string | null): EvidenceVerdic
   };
 }
 
+export type EvidenceDialogViewState = 'loading' | 'error' | 'ready';
+
+export type EvidenceDialogQueryState = {
+  isPending: boolean;
+  isFetching: boolean;
+  isError: boolean;
+};
+
+export function resolveEvidenceDialogViewState({
+  isPending,
+  isFetching,
+  isError,
+}: EvidenceDialogQueryState): EvidenceDialogViewState {
+  if (isPending || isFetching) {
+    return 'loading';
+  }
+  if (isError && !isFetching) {
+    return 'error';
+  }
+  return 'ready';
+}
+
 export const MAX_ICP_PEM_BYTES = 65536;
 
 export type PemChainFileDraft = {
@@ -620,7 +642,7 @@ export function validatePemChainDraft(draft: PemChainDraft): PemChainValidationR
       ? 'Aguardando certificado ICP-Brasil (leaf)'
       : status === 'ready'
         ? 'Cadeia PEM pronta para assinatura do challenge'
-        : 'Cadeia PEM inválida — corrija antes de assinar o challenge';
+        : 'Cadeia PEM inválida: corrija antes de assinar o challenge';
 
   const orderParts: string[] = [];
   if (leaf) {
@@ -669,14 +691,16 @@ export const MAX_REPRESENTATION_KEY_PEM_BYTES = 2048;
 export const MAX_REPRESENTATION_DOCUMENT_BYTES = 20 * 1024 * 1024;
 export const REPRESENTATION_ERROR_FALLBACK =
   'Não foi possível concluir a verificação de representação ICP-Brasil.';
+export const REPRESENTATION_UNKNOWN_ERROR = REPRESENTATION_ERROR_FALLBACK;
 
 export async function readPemFileDraft(
   file: PemFileLike,
   maxBytes: number = MAX_REPRESENTATION_CERT_PEM_BYTES,
 ): Promise<PemChainFileDraft> {
-  const name = typeof file.name === 'string' ? file.name : '';
-  const sizeBytes = file.size;
+  const name = typeof file?.name === 'string' ? file.name : '';
+  const sizeBytes = typeof file?.size === 'number' ? file.size : Number.NaN;
   if (
+    !file ||
     !Number.isFinite(sizeBytes) ||
     sizeBytes <= 0 ||
     !Number.isFinite(maxBytes) ||

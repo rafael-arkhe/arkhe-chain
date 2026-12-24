@@ -648,6 +648,217 @@ fn test_cobrar_1_real_simulated_sink_e2e() {
     assert_eq!(pix_sink.executed_e2e_ids().len(), 1);
 }
 
+#[tokio::test]
+async fn test_boot_rejects_expired_pricing_flag_and_redundant_grandfathering() {
+    use arkhe_platform::{
+        CohortPricingPolicy, OwnedExpiringFlag, PricingBootConfig, PricingFlagDomain,
+        SaasGovernanceError,
+    };
+    use arkhe_provenance_mcp::try_router_with_at;
+    use chrono::{DateTime, Duration};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let boot_at = DateTime::<Utc>::from_timestamp(1_770_000_000, 0).expect("timestamp válido");
+
+    let mut current_plan_entitlements = BTreeMap::new();
+    current_plan_entitlements.insert(
+        "starter".to_string(),
+        BTreeSet::from(["verify_mldsa65".to_string(), "oidc_auth".to_string()]),
+    );
+
+    let valid_config = PricingBootConfig {
+        current_plan_entitlements,
+        cohort_policies: vec![CohortPricingPolicy {
+            cohort_id: "cohort-2025-founders".to_string(),
+            plan_tier: "starter".to_string(),
+            price_book_version: "pb-2025-q4".to_string(),
+            currency: "BRL".to_string(),
+            monthly_base_minor: 3_900,
+            unit_price_minor: 18,
+            grandfathered_features: BTreeSet::from(["legacy_webhook_burst".to_string()]),
+        }],
+        grants: Vec::new(),
+        feature_flags: vec![OwnedExpiringFlag {
+            flag_key: "pricing_tiered_overage_v2".to_string(),
+            domain: PricingFlagDomain::Pricing,
+            owner: "time-billing@arkhe.cloud".to_string(),
+            expires_at: Some(boot_at + Duration::days(30)),
+            enabled: true,
+        }],
+    };
+
+    // 1. Baseline válido passa na inicialização do AppState / Router e serve /health.
+    let valid_state = AppState::default()
+        .try_with_pricing_boot_config(valid_config.clone(), boot_at)
+        .expect("configuração válida deve inicializar AppState");
+    let app = try_router_with_at(valid_state, boot_at)
+        .expect("router deve subir com PricingBootConfig válido");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let health_resp = reqwest::Client::new()
+        .get(format!("http://{addr}/health"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(health_resp.status(), 200);
+
+    // 2. Flag de pricing expirada bloqueia o boot (fail-closed, M-S21).
+    let mut expired_cfg = valid_config.clone();
+    let expired_at = boot_at - Duration::seconds(5);
+    expired_cfg.feature_flags[0].expires_at = Some(expired_at);
+    let expired_state = AppState {
+        cloud: CloudState {
+            pricing_boot_config: Some(expired_cfg),
+            ..CloudState::default()
+        },
+        ..AppState::default()
+    };
+    let expired_err = try_router_with_at(expired_state, boot_at)
+        .expect_err("boot deve falhar fechado quando há feature flag de pricing expirada");
+    assert_eq!(
+        expired_err,
+        SaasGovernanceError::FlagExpiredAtBoot {
+            flag_key: "pricing_tiered_overage_v2".to_string(),
+            expires_at: expired_at,
+            boot_at,
+        }
+    );
+
+    // 3. Flag sem owner bloqueia o boot (fail-closed, M-S21).
+    let mut unowned_cfg = valid_config.clone();
+    unowned_cfg.feature_flags[0].owner = "   ".to_string();
+    let unowned_err = AppState::default()
+        .try_with_pricing_boot_config(unowned_cfg, boot_at)
+        .err()
+        .expect("boot deve falhar fechado quando há feature flag sem owner");
+    assert_eq!(
+        unowned_err,
+        SaasGovernanceError::FlagMissingOwner {
+            flag_key: "pricing_tiered_overage_v2".to_string(),
+        }
+    );
+
+    // 4. Grandfathering redundante bloqueia o boot (fail-closed, M-S21).
+    let mut redundant_gf_cfg = valid_config;
+    redundant_gf_cfg.cohort_policies[0]
+        .grandfathered_features
+        .insert("verify_mldsa65".to_string());
+    let redundant_state = AppState {
+        cloud: CloudState {
+            pricing_boot_config: Some(redundant_gf_cfg),
+            ..CloudState::default()
+        },
+        ..AppState::default()
+    };
+    let redundant_err = try_router_with_at(redundant_state, boot_at)
+        .expect_err("boot deve falhar fechado quando há grandfathering redundante");
+    assert_eq!(
+        redundant_err,
+        SaasGovernanceError::RedundantGrandfathering {
+            cohort_id: "cohort-2025-founders".to_string(),
+            plan_tier: "starter".to_string(),
+            feature: "verify_mldsa65".to_string(),
+        }
+    );
+}
+
+#[test]
+fn test_boot_rejects_expired_pricing_flag() {
+    use arkhe_platform::{
+        CohortPricingPolicy, OwnedExpiringFlag, PricingBootConfig, PricingFlagDomain,
+        SaasGovernanceError,
+    };
+    use chrono::TimeZone;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let boot_at = Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).unwrap();
+    let mut current_plan_entitlements = BTreeMap::new();
+    current_plan_entitlements.insert(
+        "pro".to_string(),
+        BTreeSet::from(["verify_receipt".to_string(), "wormgraph_anchor".to_string()]),
+    );
+
+    let valid_cohort = CohortPricingPolicy {
+        cohort_id: "cohort-2026-q1".to_string(),
+        plan_tier: "pro".to_string(),
+        price_book_version: "pb-2026-01".to_string(),
+        currency: "BRL".to_string(),
+        monthly_base_minor: 49_900,
+        unit_price_minor: 5,
+        grandfathered_features: BTreeSet::from(["legacy_batch_export".to_string()]),
+    };
+
+    // 1. Flag expirada no boot deve ser rejeitada em modo fail-closed (M-S21).
+    let expired_at = Utc.with_ymd_and_hms(2026, 5, 31, 23, 59, 59).unwrap();
+    let expired_config = PricingBootConfig {
+        current_plan_entitlements: current_plan_entitlements.clone(),
+        cohort_policies: vec![valid_cohort.clone()],
+        grants: Vec::new(),
+        feature_flags: vec![OwnedExpiringFlag {
+            flag_key: "pricing.promo_q1".to_string(),
+            domain: PricingFlagDomain::Pricing,
+            owner: "team-billing".to_string(),
+            expires_at: Some(expired_at),
+            enabled: true,
+        }],
+    };
+    let err = AppState::default()
+        .with_pricing_boot_config(expired_config, boot_at)
+        .err()
+        .expect("boot deve rejeitar feature flag de pricing expirada");
+    assert_eq!(
+        err,
+        SaasGovernanceError::FlagExpiredAtBoot {
+            flag_key: "pricing.promo_q1".to_string(),
+            expires_at: expired_at,
+            boot_at,
+        }
+    );
+
+    // 2. Flag sem owner deve ser rejeitada no boot.
+    let missing_owner_config = PricingBootConfig {
+        current_plan_entitlements: current_plan_entitlements.clone(),
+        cohort_policies: vec![valid_cohort.clone()],
+        grants: Vec::new(),
+        feature_flags: vec![OwnedExpiringFlag {
+            flag_key: "pricing.orphan_flag".to_string(),
+            domain: PricingFlagDomain::Pricing,
+            owner: "   ".to_string(),
+            expires_at: Some(Utc.with_ymd_and_hms(2026, 9, 1, 0, 0, 0).unwrap()),
+            enabled: true,
+        }],
+    };
+    assert_eq!(
+        AppState::default()
+            .with_pricing_boot_config(missing_owner_config, boot_at)
+            .err(),
+        Some(SaasGovernanceError::FlagMissingOwner {
+            flag_key: "pricing.orphan_flag".to_string(),
+        })
+    );
+
+    // 3. Configuração válida deve passar e ficar armazenada em AppState.cloud.pricing_boot_config.
+    let valid_config = PricingBootConfig {
+        current_plan_entitlements,
+        cohort_policies: vec![valid_cohort],
+        grants: Vec::new(),
+        feature_flags: vec![OwnedExpiringFlag {
+            flag_key: "pricing.active_flag".to_string(),
+            domain: PricingFlagDomain::Pricing,
+            owner: "team-billing".to_string(),
+            expires_at: Some(Utc.with_ymd_and_hms(2026, 12, 31, 23, 59, 59).unwrap()),
+            enabled: true,
+        }],
+    };
+    let booted_state = AppState::default()
+        .with_pricing_boot_config(valid_config.clone(), boot_at)
+        .expect("configuração válida de pricing/flags deve ser aceita no boot");
+    assert_eq!(booted_state.cloud.pricing_boot_config, Some(valid_config));
+}
+
 #[test]
 fn test_cobrar_1_real_external_verifier_and_pricing_gate() {
     use arkhe_platform::{

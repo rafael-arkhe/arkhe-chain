@@ -8,11 +8,14 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { checkRootLayoutSource } from '../../arkhe-intra/scripts/check-root-layout-dynamic.mjs';
 import {
+  DAY_MS,
   MAX_CSP_REPORT_BYTES,
   closeCspReportStore,
   flushPendingReports,
+  persistSummaryRecord,
   readPersistedSummaries,
 } from '../../arkhe-intra/lib/csp-report.mjs';
+import { exportTelemetry7d } from '../../arkhe-intra/scripts/xss-gate.mjs';
 import {
   OFFLINE_VERIFIER_CONTRACT,
   OFFLINE_VERIFIER_STATES,
@@ -516,17 +519,22 @@ test('Verificador offline (offline.html + offline-verifier.js): contrato de esta
 
   // Caso 3: JSON truncado com verificação do estado intermediário (disabled + aria-busy="true") e restauração em finally
   let resolveTruncated;
+  let truncatedReads = 0;
   fileInput.files = [
     {
       size: 11,
-      text: () =>
-        new Promise(resolve => {
+      text: () => {
+        truncatedReads += 1;
+        return new Promise(resolve => {
           resolveTruncated = resolve;
-        }),
+        });
+      },
     },
   ];
   const pendingRun = onClick();
   assert.equal(verifyBtn.disabled, true, 'Botão #verify deve ficar disabled durante verificação');
+  assert.equal(fileInput.disabled, true, 'Input #file deve ficar disabled durante verificação');
+  assert.equal(checkpointInput.disabled, true, 'Input #checkpoint deve ficar disabled durante verificação');
   assert.equal(
     verifyBtn.getAttribute('aria-busy'),
     'true',
@@ -534,6 +542,10 @@ test('Verificador offline (offline.html + offline-verifier.js): contrato de esta
   );
   assert.equal(resultEl.getAttribute('role'), OFFLINE_VERIFIER_CONTRACT.statusRole);
   assert.equal(resultEl.getAttribute('data-state'), 'verifying');
+
+  // Clique concorrente enquanto verificação está pendente deve ser ignorado
+  await onClick();
+  assert.equal(truncatedReads, 1, 'Clique concorrente em #verify não deve reiniciar file.text()');
 
   resolveTruncated('{"format":');
   await pendingRun;
@@ -549,6 +561,12 @@ test('Verificador offline (offline.html + offline-verifier.js): contrato de esta
     'Mensagem de erro não pode vazar SyntaxError/Unexpected token bruto do motor JS',
   );
   assert.equal(verifyBtn.disabled, false, 'Botão deve ser reabilitado em finally após JSON truncado');
+  assert.equal(fileInput.disabled, false, 'Input #file deve ser reabilitado em finally após JSON truncado');
+  assert.equal(
+    checkpointInput.disabled,
+    false,
+    'Input #checkpoint deve ser reabilitado em finally após JSON truncado',
+  );
   assert.equal(
     verifyBtn.getAttribute('aria-busy'),
     'false',
@@ -565,5 +583,57 @@ test('Verificador offline (offline.html + offline-verifier.js): contrato de esta
     assert.match(resultEl.textContent, /objeto na raiz/i);
     assert.equal(verifyBtn.disabled, false);
     assert.equal(verifyBtn.getAttribute('aria-busy'), 'false');
+  }
+});
+
+test('G10/G16 consumidor @arkhe/govtech: exportTelemetry7d isola appScope arkhe-govtech de violações de arkhe-intra e emite schema próprio', () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'arkhe-govtech-telemetry-data-'));
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'arkhe-govtech-telemetry-out-'));
+  const outFile = path.join(outDir, 'trusted-types-telemetry-7d.json');
+  const t0 = Date.UTC(2026, 11, 1, 0, 0, 0);
+  const tDay7 = t0 + 7 * DAY_MS;
+
+  try {
+    // 1) Ruído legítimo de extensão em arkhe-govtech ao longo de 7 dias
+    persistSummaryRecord(
+      {
+        'effective-directive': 'script-src',
+        'blocked-uri': 'inline',
+        'source-file': 'chrome-extension://govtech-ext/content.js',
+        'document-uri': 'https://govtech.arkhe.local/?tab=policies',
+      },
+      'https://govtech.arkhe.local',
+      { dataDir, now: t0, appScope: 'arkhe-govtech' },
+    );
+
+    // 2) Violação legítima em arkhe-intra no mesmo banco SQLite não deve contaminar arkhe-govtech
+    persistSummaryRecord(
+      {
+        'effective-directive': 'require-trusted-types-for',
+        'blocked-uri': 'trusted-types-sink',
+        'source-file': 'https://intra.arkhe.local/_next/static/chunks/app.js',
+        'document-uri': 'https://intra.arkhe.local/assistente',
+      },
+      'https://intra.arkhe.local',
+      { dataDir, now: t0 + 2 * DAY_MS, appScope: 'arkhe-intra' },
+    );
+    closeCspReportStore(dataDir);
+
+    const exported = exportTelemetry7d({
+      dataDir,
+      appDir: APP_ROOT,
+      appScope: 'arkhe-govtech',
+      outputPath: outFile,
+      now: tDay7,
+    });
+    assert.equal(exported.payload.schema, 'arkhe-govtech/trusted-types-telemetry-7d/v1');
+    assert.equal(exported.payload.app_scope, 'arkhe-govtech');
+    assert.equal(exported.payload.violations_legitimate, 0);
+    assert.equal(exported.payload.eligible_for_enforce, true);
+    assert.equal(fs.existsSync(outFile), true);
+  } finally {
+    closeCspReportStore(dataDir);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(outDir, { recursive: true, force: true });
   }
 });

@@ -206,10 +206,18 @@ description = "Consenso BFT OpenCLAW, admissão RSI e portão de execução de g
 [reserved_crates.arkhe-mmr]
 owner_repo = "rafael-arkhe/arkhe"
 canonical_path = "safe-core-monorepo/crates/arkhe-mmr"
-min_rev = "3090d53c4f9c933157dfc74c30857766bb8e7a90"
+min_rev = "19278761d4f84f319fc48601d936894675e31edc"
 license = "MIT OR Apache-2.0"
 layer = "evidence"
 description = "Implementação normativa no_std AKG-MMR-v2 com provas O(log N) e verificador WASM"
+
+[reserved_crates.arkhe-verify-primitives]
+owner_repo = "rafael-arkhe/arkhe"
+canonical_path = "safe-core-monorepo/crates/arkhe-verify-primitives"
+min_rev = "598d2d0e07026c1dd8366a9ded7a108b904367fb"
+license = "MIT OR Apache-2.0"
+layer = "verification"
+description = "Primitivas compartilhadas de verificação off-chain (ML-DSA-65, contextos FIPS 204 e tipos canônicos)"
 
 [reserved_crates.arkhe-observability]
 owner_repo = "rafael-arkhe/arkhe-chain"
@@ -534,6 +542,40 @@ modules = [
 ]
 description = "Contratos executáveis canônicos Softspace² (Phase 0 OD-01..OD-25, ciclo de vida KV M1/M1b/M2 e governança M7) vinculados a docs/contracts/SOFTSPACE2-CORE-CONTRACT.md"
 
+[reserved_python_modules.aaca_canonical_contracts]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "cognition/arkhe-runtime/arkhe_runtime"
+kind = "python"
+layer = "aaca_contracts"
+modules = [
+    "aaca_algorithm_card.py",
+]
+description = "Fonte única canônica dos contratos AACA (EpistemicState, AlgorithmCardV1, AdmissionGateId e VanillaGapReport)"
+
+# --- Guarda AST fail-closed de definição única para contratos canônicos AACA ---
+
+[aaca_canonical_contracts]
+owner_repo = "rafael-arkhe/arkhe-chain"
+scan_root = "cognition/arkhe-runtime/arkhe_runtime"
+canonical_module = "cognition/arkhe-runtime/arkhe_runtime/aaca_algorithm_card.py"
+description = "Guarda AST fail-closed de definição única para EpistemicState, AlgorithmCardV1, AdmissionGateId e VanillaGapReport"
+
+[[aaca_canonical_contracts.contracts]]
+canonical_name = "EpistemicState"
+pattern = "^[A-Za-z0-9_]*EpistemicState$"
+
+[[aaca_canonical_contracts.contracts]]
+canonical_name = "AlgorithmCardV1"
+pattern = "^AlgorithmCard(?:V[0-9]+)?$"
+
+[[aaca_canonical_contracts.contracts]]
+canonical_name = "AdmissionGateId"
+pattern = "^(?:AdmissionGateId|AacaGateId)$"
+
+[[aaca_canonical_contracts.contracts]]
+canonical_name = "VanillaGapReport"
+pattern = "^[A-Za-z0-9_]*VanillaGapReport$"
+
 # --- Contratos normativos canônicos em pt-BR (ADR-021) ---
 
 [normative_contracts.SOFTSPACE2-CORE-CONTRACT]
@@ -555,9 +597,11 @@ canonical_harness_root = "cognition/arkhe-runtime/arkhe_runtime"
 allowed_paths = [
     "cognition/arkhe-runtime/arkhe_runtime/eval_harness/__init__.py",
     "cognition/arkhe-runtime/arkhe_runtime/eval_harness/agent_suite_50.py",
+    "cognition/arkhe-runtime/arkhe_runtime/eval_harness/asm_claim_registry.py",
     "cognition/arkhe-runtime/arkhe_runtime/eval_harness/decomposition.py",
     "cognition/arkhe-runtime/arkhe_runtime/eval_harness/harness_ratio.py",
     "cognition/arkhe-runtime/arkhe_runtime/eval_harness/instrument.py",
+    "cognition/arkhe-runtime/arkhe_runtime/eval_harness/trajectory_claim_registry.py",
     "cognition/arkhe-runtime/arkhe_runtime/eval_receipt.py",
     "cognition/arkhe-runtime/arkhe_runtime/eval_runner.py",
 ]

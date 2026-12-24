@@ -7,7 +7,7 @@
   <app-toast-host />
 
   <!-- Header -->
-  <header class="border-b border-slate-700 bg-[#0b1120] sticky top-0 z-40 shrink-0">
+  <header class="preflight-sticky-header border-b border-slate-700 bg-[#0b1120] z-40 shrink-0">
     <div class="max-w-7xl mx-auto px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-4">
       <div class="flex items-center gap-3">
         <div class="w-10 h-10 rounded-xl bg-slate-900 border border-cyan-500/60 flex items-center justify-center text-cyan-300">
@@ -34,17 +34,17 @@
 
       <div class="flex flex-wrap items-center gap-2 text-xs">
         <button type="button" [arkheToggleButton]="online()" (click)="toggleOnline()" class="preflight-target-min px-2.5 py-1.5 rounded-lg border transition-colors flex items-center gap-1.5 cursor-pointer" [class]="online() ? 'bg-emerald-950 border-emerald-500 text-emerald-200' : 'bg-slate-900 preflight-control-border text-slate-200'">
-          <mat-icon class="text-sm" [svgIcon]="online() ? 'wifi' : 'wifi_off'"></mat-icon>
+          <mat-icon class="text-sm" aria-hidden="true" [svgIcon]="online() ? 'wifi' : 'wifi_off'"></mat-icon>
           <span>{{ online() ? 'Solana Online' : 'Offline' }}</span>
         </button>
 
         <button type="button" (click)="executeVerification()" class="preflight-target-min px-3.5 py-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold transition-colors flex items-center gap-1.5 cursor-pointer">
-          <mat-icon class="text-sm" [class.animate-spin]="isVerifying()" svgIcon="refresh"></mat-icon>
+          <mat-icon class="text-sm" aria-hidden="true" [class.animate-spin]="isVerifying()" svgIcon="refresh"></mat-icon>
           <span>Verificar</span>
         </button>
 
         <button type="button" data-testid="download-script-btn" (click)="downloadPythonScript()" class="preflight-target-min px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border preflight-control-border text-slate-200 transition-colors flex items-center gap-1 cursor-pointer" [attr.title]="'Baixar arkhe_preflight_v' + appVersion() + '.py'">
-          <mat-icon class="text-sm" svgIcon="download"></mat-icon>
+          <mat-icon class="text-sm" aria-hidden="true" svgIcon="download"></mat-icon>
           <span>Script Python v{{ appVersion() }}</span>
         </button>
       </div>
@@ -56,10 +56,10 @@
     <div class="max-w-7xl w-full mx-auto px-4 sm:px-6 py-6">
       <!-- Dismissible Verification Error Alert Banner -->
       @if (verificationError(); as err) {
-        <div role="alert" data-testid="top-error-banner" class="mb-6 rounded-xl bg-rose-950 border border-rose-500 p-4 flex flex-wrap items-center justify-between gap-4">
+        <div role="alert" data-testid="top-error-banner" class="mb-5 w-full shadow-lg rounded-xl bg-rose-950 border border-rose-500 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div class="flex items-start gap-3 min-w-0 flex-1">
             <div class="w-9 h-9 rounded-lg bg-rose-500/20 border border-rose-500/40 flex items-center justify-center text-rose-300 shrink-0 mt-0.5">
-              <mat-icon class="text-xl" svgIcon="error"></mat-icon>
+              <mat-icon class="text-xl" aria-hidden="true" svgIcon="error"></mat-icon>
             </div>
             <div class="min-w-0">
               <h2 class="text-sm font-semibold text-rose-100">Falha na Verificação</h2>
@@ -68,11 +68,11 @@
           </div>
           <div class="flex items-center gap-2 shrink-0">
             <button type="button" data-testid="top-error-retry-btn" (click)="retryTopAlert()" class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-rose-900/70 hover:bg-rose-800/80 border border-rose-400/50 text-rose-100 text-xs font-medium transition-colors cursor-pointer">
-              <mat-icon class="text-base" [class.animate-spin]="isVerifying()" svgIcon="refresh"></mat-icon>
+              <mat-icon class="text-base" aria-hidden="true" [class.animate-spin]="isVerifying()" svgIcon="refresh"></mat-icon>
               <span>Tentar Novamente</span>
             </button>
             <button type="button" data-testid="dismiss-error-btn" aria-label="Dispensar alerta de erro" (click)="dismissVerificationError()" class="w-8 h-8 rounded-lg flex items-center justify-center text-rose-200 hover:text-white hover:bg-rose-900/60 transition-colors cursor-pointer">
-              <mat-icon class="text-base" svgIcon="close"></mat-icon>
+              <mat-icon class="text-base" aria-hidden="true" svgIcon="close"></mat-icon>
             </button>
           </div>
         </div>

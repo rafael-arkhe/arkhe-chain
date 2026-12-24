@@ -12,7 +12,8 @@ use arkhe_cognition_sdk::{
     agi_params,
     worker::WorkerExecutionRecord,
     AgiInvariantGate, AgiVerdictCode, CausalInterventionMetrics, Digest32, EvidenceReader,
-    LeanGateError, LeanInvariantGate, VerifyCoreInvariantGate, MODEL_CANDIDATE_PAYLOAD_DOMAIN,
+    FormalInvariantProofRef, LeanGateError, LeanInvariantGate, VerifyCoreInvariantGate,
+    MODEL_CANDIDATE_PAYLOAD_DOMAIN,
 };
 use arkhe_metacognition::{
     assess_with_snapshot, self_model::HistoryStatus, CalibrationSnapshotContext,
@@ -24,6 +25,451 @@ use std::sync::Arc;
 
 /// Número mínimo de amostras resolvidas exigido para derivar calibração empírica.
 pub const DEFAULT_MINIMUM_SAMPLES: u32 = 20;
+
+/// Identificador canônico AACA do algoritmo causal de d-separação e critério backdoor (`A17`).
+pub const AACA_CAUSAL_ALGORITHM_ID: &str = "A17";
+
+/// Metadados fechados de `AlgorithmCard` exigidos pela invariante `AACA-I8`
+/// (No Free Lunch explícito: `problem_class` e `inductive_bias` obrigatórios).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CausalAlgorithmCardMetadata {
+    pub algorithm_id: String,
+    pub problem_class: String,
+    pub inductive_bias: String,
+}
+
+impl CausalAlgorithmCardMetadata {
+    /// Constrói os metadados canônicos `A17` para o simulador SCM linear com
+    /// verificação determinística de d-separação e critério backdoor.
+    #[must_use]
+    pub fn a17_linear_scm() -> Self {
+        Self {
+            algorithm_id: AACA_CAUSAL_ALGORITHM_ID.to_string(),
+            problem_class: "linear-scm-dag-backdoor-intervention".to_string(),
+            inductive_bias:
+                "acyclic-additive-linear-scm-with-d-separation-and-backdoor-identifiability"
+                    .to_string(),
+        }
+    }
+
+    /// Valida em modo fail-closed que `algorithm_id == "A17"`, `problem_class` e
+    /// `inductive_bias` estão preenchidos sem placeholders.
+    pub fn validate(&self) -> Result<(), SimulationError> {
+        if self.algorithm_id.trim() != AACA_CAUSAL_ALGORITHM_ID {
+            return Err(SimulationError::MissingAlgorithmCardMetadata(
+                "algorithm_id".into(),
+            ));
+        }
+        if self.problem_class.trim().is_empty() {
+            return Err(SimulationError::MissingAlgorithmCardMetadata(
+                "problem_class".into(),
+            ));
+        }
+        if self.inductive_bias.trim().is_empty() {
+            return Err(SimulationError::MissingAlgorithmCardMetadata(
+                "inductive_bias".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Nível epistêmico derivado exclusivamente de artefatos verificados (`AACA-I9`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EpistemicTier {
+    /// Sem calibração empírica suficiente e sem prova formal verificada.
+    Unverified,
+    /// Prova formal verificada (`FormalInvariantProofRef`), mas histórico empírico insuficiente.
+    FormallyCheckedUncalibrated,
+    /// Calibração empírica válida (`HistoryStatus::DescriptiveMetricsAvailable`), sem prova formal.
+    EmpiricallyCalibrated,
+    /// Calibração empírica válida e prova formal verificada contra os pins compilados.
+    CalibratedAndFormallyVerified,
+}
+
+/// Estado epistêmico fechado e derivado estritamente a partir de calibração empírica
+/// e verificação formal (`AACA-I9`), impedindo promoção manual.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DerivedEpistemicState {
+    tier: EpistemicTier,
+    calibration_status: HistoryStatus,
+    formal_proof_params_digest: Option<Digest32>,
+}
+
+impl DerivedEpistemicState {
+    /// Deriva o estado epistêmico estritamente a partir de `calibration_status`,
+    /// `confidence_bps` e da prova formal opcional [`FormalInvariantProofRef`].
+    #[must_use]
+    pub fn derive(
+        calibration_status: HistoryStatus,
+        confidence_bps: Option<u16>,
+        formal_proof: Option<&FormalInvariantProofRef>,
+    ) -> Self {
+        let calibrated = calibration_status == HistoryStatus::DescriptiveMetricsAvailable
+            && confidence_bps.is_some();
+        let formal_proof_params_digest = formal_proof
+            .filter(|proof| proof.validate_against_compiled_pins().is_ok())
+            .map(|proof| proof.params_digest);
+        let tier = match (calibrated, formal_proof_params_digest.is_some()) {
+            (true, true) => EpistemicTier::CalibratedAndFormallyVerified,
+            (false, true) => EpistemicTier::FormallyCheckedUncalibrated,
+            (true, false) => EpistemicTier::EmpiricallyCalibrated,
+            (false, false) => EpistemicTier::Unverified,
+        };
+        Self {
+            tier,
+            calibration_status,
+            formal_proof_params_digest,
+        }
+    }
+
+    #[must_use]
+    pub const fn tier(&self) -> EpistemicTier {
+        self.tier
+    }
+
+    #[must_use]
+    pub const fn calibration_status(&self) -> HistoryStatus {
+        self.calibration_status
+    }
+
+    #[must_use]
+    pub const fn formal_proof_params_digest(&self) -> Option<Digest32> {
+        self.formal_proof_params_digest
+    }
+
+    #[must_use]
+    pub const fn is_calibrated(&self) -> bool {
+        matches!(
+            self.tier,
+            EpistemicTier::EmpiricallyCalibrated | EpistemicTier::CalibratedAndFormallyVerified
+        )
+    }
+
+    #[must_use]
+    pub const fn has_valid_formal_proof(&self) -> bool {
+        self.formal_proof_params_digest.is_some()
+    }
+}
+
+/// Resultado determinístico da verificação do critério backdoor (`A17` / `A-G4`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackdoorCheckResult {
+    pub treatment: String,
+    pub outcome: String,
+    pub adjustment_set: BTreeSet<String>,
+    pub d_separated_in_mutilated_graph: bool,
+    pub algorithm_card: CausalAlgorithmCardMetadata,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum BayesBallDirection {
+    /// Chegou ao nó vindo de um filho (subindo contra a orientação das arestas).
+    Up,
+    /// Chegou ao nó vindo de um pai (descendo na orientação das arestas).
+    Down,
+}
+
+struct ValidatedDag {
+    nodes: BTreeSet<String>,
+    parents: BTreeMap<String, BTreeSet<String>>,
+    children: BTreeMap<String, BTreeSet<String>>,
+}
+
+fn validate_dag(graph: &CausalGraph) -> Result<ValidatedDag, SimulationError> {
+    if graph.nodes.is_empty() {
+        return Err(SimulationError::EmptyGraph);
+    }
+
+    let mut nodes = BTreeSet::new();
+    for node in &graph.nodes {
+        if !nodes.insert(node.clone()) {
+            return Err(SimulationError::DuplicateNode(node.clone()));
+        }
+    }
+
+    let mut indegree: BTreeMap<String, usize> = nodes.iter().map(|n| (n.clone(), 0usize)).collect();
+    let mut parents: BTreeMap<String, BTreeSet<String>> =
+        nodes.iter().map(|n| (n.clone(), BTreeSet::new())).collect();
+    let mut children: BTreeMap<String, BTreeSet<String>> =
+        nodes.iter().map(|n| (n.clone(), BTreeSet::new())).collect();
+
+    for edge in &graph.edges {
+        if !nodes.contains(&edge.from) {
+            return Err(SimulationError::UnknownVariable(edge.from.clone()));
+        }
+        if !nodes.contains(&edge.to) {
+            return Err(SimulationError::UnknownVariable(edge.to.clone()));
+        }
+        if edge.from == edge.to {
+            return Err(SimulationError::CycleDetected);
+        }
+        if children
+            .get_mut(&edge.from)
+            .expect("validated node")
+            .insert(edge.to.clone())
+        {
+            parents
+                .get_mut(&edge.to)
+                .expect("validated node")
+                .insert(edge.from.clone());
+            *indegree.get_mut(&edge.to).expect("validated node") += 1;
+        }
+    }
+
+    let mut ready: BTreeSet<String> = indegree
+        .iter()
+        .filter(|(_, &deg)| deg == 0)
+        .map(|(node, _)| node.clone())
+        .collect();
+    let mut visited_count = 0usize;
+
+    while let Some(node) = ready.pop_first() {
+        visited_count += 1;
+        if let Some(node_children) = children.get(&node) {
+            for child in node_children {
+                let deg = indegree.get_mut(child).expect("validated child");
+                *deg -= 1;
+                if *deg == 0 {
+                    ready.insert(child.clone());
+                }
+            }
+        }
+    }
+
+    if visited_count != nodes.len() {
+        return Err(SimulationError::CycleDetected);
+    }
+
+    Ok(ValidatedDag {
+        nodes,
+        parents,
+        children,
+    })
+}
+
+fn ancestors_inclusive(dag: &ValidatedDag, seeds: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut ancestors = BTreeSet::new();
+    let mut queue = seeds.clone();
+    while let Some(node) = queue.pop_first() {
+        if ancestors.insert(node.clone()) {
+            if let Some(node_parents) = dag.parents.get(&node) {
+                for parent in node_parents {
+                    if !ancestors.contains(parent) {
+                        queue.insert(parent.clone());
+                    }
+                }
+            }
+        }
+    }
+    ancestors
+}
+
+fn descendants_of(dag: &ValidatedDag, start: &str) -> BTreeSet<String> {
+    let mut descendants = BTreeSet::new();
+    let mut queue = BTreeSet::new();
+    if let Some(direct_children) = dag.children.get(start) {
+        for child in direct_children {
+            queue.insert(child.clone());
+        }
+    }
+    while let Some(node) = queue.pop_first() {
+        if descendants.insert(node.clone()) {
+            if let Some(node_children) = dag.children.get(&node) {
+                for child in node_children {
+                    if !descendants.contains(child) {
+                        queue.insert(child.clone());
+                    }
+                }
+            }
+        }
+    }
+    descendants
+}
+
+fn bayes_ball_is_d_separated(
+    dag: &ValidatedDag,
+    x: &str,
+    y: &str,
+    conditioning_set: &BTreeSet<String>,
+) -> bool {
+    if x == y {
+        return conditioning_set.contains(x);
+    }
+
+    let ancestors_of_z = ancestors_inclusive(dag, conditioning_set);
+    let mut visited: BTreeSet<(String, BayesBallDirection)> = BTreeSet::new();
+    let mut frontier: BTreeSet<(String, BayesBallDirection)> = BTreeSet::new();
+    frontier.insert((x.to_string(), BayesBallDirection::Up));
+
+    let mut reachable = BTreeSet::new();
+    while let Some((node, dir)) = frontier.pop_first() {
+        if !visited.insert((node.clone(), dir)) {
+            continue;
+        }
+        let observed = conditioning_set.contains(&node);
+        match dir {
+            BayesBallDirection::Up => {
+                if !observed {
+                    reachable.insert(node.clone());
+                    if let Some(node_parents) = dag.parents.get(&node) {
+                        for parent in node_parents {
+                            frontier.insert((parent.clone(), BayesBallDirection::Up));
+                        }
+                    }
+                    if let Some(node_children) = dag.children.get(&node) {
+                        for child in node_children {
+                            frontier.insert((child.clone(), BayesBallDirection::Down));
+                        }
+                    }
+                }
+            }
+            BayesBallDirection::Down => {
+                if !observed {
+                    reachable.insert(node.clone());
+                    if let Some(node_children) = dag.children.get(&node) {
+                        for child in node_children {
+                            frontier.insert((child.clone(), BayesBallDirection::Down));
+                        }
+                    }
+                }
+                if ancestors_of_z.contains(&node) {
+                    if let Some(node_parents) = dag.parents.get(&node) {
+                        for parent in node_parents {
+                            frontier.insert((parent.clone(), BayesBallDirection::Up));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    !reachable.contains(y)
+}
+
+/// Verifica deterministicamente se `x` e `y` são d-separados dado `conditioning_set`
+/// no DAG causal usando o algoritmo Bayes-Ball (`A17` / `A-G4`).
+pub fn is_d_separated(
+    graph: &CausalGraph,
+    x: &str,
+    y: &str,
+    conditioning_set: &BTreeSet<String>,
+) -> Result<bool, SimulationError> {
+    let dag = validate_dag(graph)?;
+    if !dag.nodes.contains(x) {
+        return Err(SimulationError::UnknownVariable(x.to_string()));
+    }
+    if !dag.nodes.contains(y) {
+        return Err(SimulationError::UnknownVariable(y.to_string()));
+    }
+    for z in conditioning_set {
+        if !dag.nodes.contains(z) {
+            return Err(SimulationError::UnknownVariable(z.clone()));
+        }
+    }
+    Ok(bayes_ball_is_d_separated(&dag, x, y, conditioning_set))
+}
+
+/// Verifica em modo fail-closed se `adjustment_set` satisfaz o critério backdoor de Pearl
+/// para o par `(treatment, outcome)` no DAG causal (`A17` / `A-G4`).
+pub fn verify_backdoor_adjustment(
+    graph: &CausalGraph,
+    treatment: &str,
+    outcome: &str,
+    adjustment_set: &BTreeSet<String>,
+) -> Result<BackdoorCheckResult, SimulationError> {
+    let dag = validate_dag(graph)?;
+    if !dag.nodes.contains(treatment) {
+        return Err(SimulationError::UnknownVariable(treatment.to_string()));
+    }
+    if !dag.nodes.contains(outcome) {
+        return Err(SimulationError::UnknownVariable(outcome.to_string()));
+    }
+    for z in adjustment_set {
+        if !dag.nodes.contains(z) {
+            return Err(SimulationError::UnknownVariable(z.clone()));
+        }
+    }
+    if treatment == outcome {
+        return Err(SimulationError::ColliderSelectionBias {
+            variable: treatment.to_string(),
+            reason: "treatment e outcome não podem ser a mesma variável".into(),
+        });
+    }
+
+    // Condição 1 de Pearl: nenhum nó de `adjustment_set` pode ser descendente de `treatment`
+    // (nem o próprio `treatment` ou `outcome`), evitando viés pós-tratamento/colisor.
+    let treatment_descendants = descendants_of(&dag, treatment);
+    for z in adjustment_set {
+        if z == treatment {
+            return Err(SimulationError::ColliderSelectionBias {
+                variable: z.clone(),
+                reason: "condicionamento na própria variável de tratamento".into(),
+            });
+        }
+        if z == outcome {
+            return Err(SimulationError::ColliderSelectionBias {
+                variable: z.clone(),
+                reason: "condicionamento na variável de desfecho (viés pós-tratamento)".into(),
+            });
+        }
+        if treatment_descendants.contains(z) {
+            return Err(SimulationError::ColliderSelectionBias {
+                variable: z.clone(),
+                reason: "condicionamento em descendente de treatment (viés de seleção/colisor)"
+                    .into(),
+            });
+        }
+    }
+
+    // Condição 2 de Pearl: `adjustment_set` deve d-separar `treatment` e `outcome` no grafo
+    // mutilado G_{\underline{X}} obtido removendo todas as arestas saindo de `treatment`.
+    let mutilated = CausalGraph {
+        nodes: graph.nodes.clone(),
+        edges: graph
+            .edges
+            .iter()
+            .filter(|edge| edge.from != treatment)
+            .cloned()
+            .collect(),
+    };
+    let mutilated_dag = validate_dag(&mutilated)?;
+
+    if !bayes_ball_is_d_separated(&mutilated_dag, treatment, outcome, adjustment_set) {
+        // Detecta se o condicionamento em algum colisor (ou descendente de colisor, ex. M-bias)
+        // em `adjustment_set` foi o responsável por abrir o caminho backdoor.
+        for z in adjustment_set {
+            let mut without_z = adjustment_set.clone();
+            without_z.remove(z);
+            if bayes_ball_is_d_separated(&mutilated_dag, treatment, outcome, &without_z) {
+                return Err(SimulationError::ColliderSelectionBias {
+                    variable: z.clone(),
+                    reason:
+                        "condicionamento em colisor ou descendente de colisor abriu caminho backdoor (viés M-bias)"
+                            .into(),
+                });
+            }
+        }
+        return Err(SimulationError::BackdoorPathUnblocked {
+            treatment: treatment.to_string(),
+            outcome: outcome.to_string(),
+        });
+    }
+
+    let algorithm_card = CausalAlgorithmCardMetadata::a17_linear_scm();
+    algorithm_card.validate()?;
+
+    Ok(BackdoorCheckResult {
+        treatment: treatment.to_string(),
+        outcome: outcome.to_string(),
+        adjustment_set: adjustment_set.clone(),
+        d_separated_in_mutilated_graph: true,
+        algorithm_card,
+    })
+}
 
 const SCM_SCENARIO_DOMAIN: &[u8] = b"AKG:WORLD:SCM-SCENARIO:v1\0";
 const SCM_FORECAST_DOMAIN: &[u8] = b"AKG:WORLD:SCM-FORECAST:v1\0";
@@ -85,6 +531,8 @@ pub struct SimulationOutcome {
     pub confidence_bps: Option<u16>,
     pub calibration_status: HistoryStatus,
     pub capability_tier: CapabilityTier,
+    pub algorithm_card: CausalAlgorithmCardMetadata,
+    pub epistemic_state: DerivedEpistemicState,
     pub scenario_digest: Digest32,
     pub forecast_digest: Digest32,
 }
@@ -101,6 +549,9 @@ pub enum SimulationError {
     CausalInvariantRejected(u8),
     LeanGateRejected(AgiVerdictCode),
     LeanGateBridgeError(String),
+    BackdoorPathUnblocked { treatment: String, outcome: String },
+    ColliderSelectionBias { variable: String, reason: String },
+    MissingAlgorithmCardMetadata(String),
 }
 
 impl fmt::Display for SimulationError {
@@ -131,6 +582,24 @@ impl fmt::Display for SimulationError {
             Self::LeanGateBridgeError(reason) => {
                 write!(f, "falha na ponte Lean 4 AGIKernel (fail-closed): {reason}")
             }
+            Self::BackdoorPathUnblocked { treatment, outcome } => {
+                write!(
+                    f,
+                    "caminho backdoor não bloqueado entre '{treatment}' e '{outcome}' (confundidor aberto)"
+                )
+            }
+            Self::ColliderSelectionBias { variable, reason } => {
+                write!(
+                    f,
+                    "viés de seleção/colisor ao condicionar em '{variable}': {reason}"
+                )
+            }
+            Self::MissingAlgorithmCardMetadata(field) => {
+                write!(
+                    f,
+                    "metadado obrigatório de AlgorithmCard ausente ou inválido: {field}"
+                )
+            }
         }
     }
 }
@@ -153,15 +622,23 @@ pub trait CausalSimulator {
 /// variables and propagating additive linear effects (`weight_bps / 10_000`) in
 /// deterministic lexicographical topological order. When backed by an injected
 /// [`LeanInvariantGate`], enforces `check_causal_intervention` in fail-closed mode.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct LinearScmBaselineSimulator {
     lean_gate: Option<Arc<dyn LeanInvariantGate>>,
+    algorithm_card: CausalAlgorithmCardMetadata,
+}
+
+impl Default for LinearScmBaselineSimulator {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl fmt::Debug for LinearScmBaselineSimulator {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LinearScmBaselineSimulator")
             .field("lean_gate_attached", &self.lean_gate.is_some())
+            .field("algorithm_card", &self.algorithm_card)
             .finish()
     }
 }
@@ -170,7 +647,10 @@ impl LinearScmBaselineSimulator {
     /// Cria o simulador linear SCM padrão sem porta FFI acoplada.
     #[must_use]
     pub fn new() -> Self {
-        Self { lean_gate: None }
+        Self {
+            lean_gate: None,
+            algorithm_card: CausalAlgorithmCardMetadata::a17_linear_scm(),
+        }
     }
 
     /// Cria o simulador linear SCM acoplado a uma porta [`LeanInvariantGate`] para
@@ -179,7 +659,25 @@ impl LinearScmBaselineSimulator {
     pub fn with_lean_gate(gate: Arc<dyn LeanInvariantGate>) -> Self {
         Self {
             lean_gate: Some(gate),
+            algorithm_card: CausalAlgorithmCardMetadata::a17_linear_scm(),
         }
+    }
+
+    /// Cria o simulador linear SCM validando metadados explícitos de `AlgorithmCard` (`AACA-I8`).
+    pub fn with_algorithm_card(
+        algorithm_card: CausalAlgorithmCardMetadata,
+    ) -> Result<Self, SimulationError> {
+        algorithm_card.validate()?;
+        Ok(Self {
+            lean_gate: None,
+            algorithm_card,
+        })
+    }
+
+    /// Retorna os metadados fechados de `AlgorithmCard` (`AACA-I8`) deste simulador.
+    #[must_use]
+    pub fn algorithm_card(&self) -> &CausalAlgorithmCardMetadata {
+        &self.algorithm_card
     }
 
     /// Executa a simulação causal linear SCM aplicando calibração empírica opcional
@@ -240,6 +738,8 @@ impl LinearScmBaselineSimulator {
         calibration: Option<CalibrationSnapshotContext<'_>>,
         verifier: &dyn AgiInvariantVerifier,
     ) -> Result<(SimulationOutcome, WorkerExecutionRecord), SimulationError> {
+        self.algorithm_card.validate()?;
+
         if scenario.graph.nodes.is_empty() {
             return Err(SimulationError::EmptyGraph);
         }
@@ -517,6 +1017,12 @@ impl LinearScmBaselineSimulator {
                 ),
             };
 
+        let epistemic_state = DerivedEpistemicState::derive(
+            calibration_status,
+            confidence_bps,
+            Some(&invariant_proof),
+        );
+
         let outcome = SimulationOutcome {
             target_variable: scenario.target_variable.clone(),
             predicted_value_bps,
@@ -526,6 +1032,8 @@ impl LinearScmBaselineSimulator {
             confidence_bps,
             calibration_status,
             capability_tier: self.capability_tier(),
+            algorithm_card: self.algorithm_card.clone(),
+            epistemic_state,
             scenario_digest,
             forecast_digest,
         };
@@ -886,6 +1394,358 @@ pub fn verify_interventions(
         formal_invariant_proof: None,
     };
     Ok((verdict, forecast, record))
+}
+
+/// Domínio criptográfico BLAKE3 para o digest canônico do DAG causal de uma tarefa (`META-G1`).
+pub const CAUSAL_TASK_GRAPH_DOMAIN: &[u8] = b"AKG:WORLD:CAUSAL-TASK-GRAPH:v1\0";
+
+/// Domínio criptográfico BLAKE3 para o digest canônico de [`CausalTaskEmbedding`] (`META-G1`).
+pub const CAUSAL_TASK_EMBEDDING_DOMAIN: &[u8] = b"AKG:WORLD:CAUSAL-TASK-EMBEDDING:v1\0";
+
+/// Domínio criptográfico BLAKE3 para o digest canônico de [`TrainingTaskDistribution`] (`META-G3`).
+pub const TRAINING_TASK_DISTRIBUTION_DOMAIN: &[u8] = b"AKG:WORLD:TRAINING-TASK-DIST:v1\0";
+
+/// Assinatura estrutural de um mecanismo causal orientado para comparação entre tarefas (`META-G1`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CausalMechanismSignature {
+    pub from: String,
+    pub to: String,
+    /// Peso causal quantizado em basis points (`10_000` = `1.0x`).
+    pub weight_bps: i32,
+}
+
+/// Embedding causal de uma tarefa derivado de seu DAG causal (`META-G1`).
+///
+/// Representa a estrutura causal da tarefa além de similaridade de features,
+/// permitindo detectar divergência estrutural ou inversão de mecanismos em adaptação OOD.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CausalTaskEmbedding {
+    pub task_id: String,
+    /// Conjunto ordenado de variáveis pertencentes ao DAG causal da tarefa.
+    pub causal_variables: BTreeSet<String>,
+    /// Mecanismos causais orientados ordenados deterministicamente.
+    pub mechanisms: Vec<CausalMechanismSignature>,
+    /// Assinatura opcional de features observáveis (em bps) para contraste com similaridade causal.
+    pub feature_signature_bps: Vec<i32>,
+    /// Digest BLAKE3 canônico da estrutura do DAG causal.
+    pub causal_graph_digest: Digest32,
+    /// Digest BLAKE3 canônico do embedding causal completo.
+    pub embedding_digest: Digest32,
+}
+
+impl CausalTaskEmbedding {
+    fn compute_digests(
+        task_id: &str,
+        causal_variables: &BTreeSet<String>,
+        mechanisms: &[CausalMechanismSignature],
+        feature_signature_bps: &[i32],
+    ) -> Result<(Digest32, Digest32), SimulationError> {
+        let graph_bytes = serde_json::to_vec(&(causal_variables, mechanisms)).map_err(|_| {
+            SimulationError::MissingAlgorithmCardMetadata("causal_graph_digest".into())
+        })?;
+        let causal_graph_digest = Digest32::blake3(CAUSAL_TASK_GRAPH_DOMAIN, &graph_bytes);
+
+        let emb_bytes = serde_json::to_vec(&(task_id, causal_graph_digest, feature_signature_bps))
+            .map_err(|_| {
+                SimulationError::MissingAlgorithmCardMetadata("embedding_digest".into())
+            })?;
+        let embedding_digest = Digest32::blake3(CAUSAL_TASK_EMBEDDING_DOMAIN, &emb_bytes);
+        Ok((causal_graph_digest, embedding_digest))
+    }
+
+    /// Constrói um [`CausalTaskEmbedding`] determinístico a partir de um [`CausalGraph`] validado (`META-G1`).
+    pub fn from_causal_graph(
+        task_id: impl Into<String>,
+        graph: &CausalGraph,
+        feature_signature_bps: Vec<i32>,
+    ) -> Result<Self, SimulationError> {
+        let task_id = task_id.into();
+        if task_id.trim().is_empty() {
+            return Err(SimulationError::MissingAlgorithmCardMetadata(
+                "task_id".into(),
+            ));
+        }
+        let dag = validate_dag(graph)?;
+        let causal_variables = dag.nodes;
+        let mut mechanisms: Vec<CausalMechanismSignature> = graph
+            .edges
+            .iter()
+            .map(|e| CausalMechanismSignature {
+                from: e.from.clone(),
+                to: e.to.clone(),
+                weight_bps: e.weight_bps,
+            })
+            .collect();
+        mechanisms.sort();
+
+        let (causal_graph_digest, embedding_digest) = Self::compute_digests(
+            &task_id,
+            &causal_variables,
+            &mechanisms,
+            &feature_signature_bps,
+        )?;
+
+        Ok(Self {
+            task_id,
+            causal_variables,
+            mechanisms,
+            feature_signature_bps,
+            causal_graph_digest,
+            embedding_digest,
+        })
+    }
+
+    /// Calcula a similaridade causal estrutural e mecanística entre duas tarefas em basis points (`0..=10_000`).
+    #[must_use]
+    pub fn causal_similarity_bps(&self, other: &Self) -> u16 {
+        let self_edges: BTreeMap<(&str, &str), i32> = self
+            .mechanisms
+            .iter()
+            .map(|m| ((m.from.as_str(), m.to.as_str()), m.weight_bps))
+            .collect();
+        let other_edges: BTreeMap<(&str, &str), i32> = other
+            .mechanisms
+            .iter()
+            .map(|m| ((m.from.as_str(), m.to.as_str()), m.weight_bps))
+            .collect();
+
+        if self_edges.is_empty() && other_edges.is_empty() {
+            let union = self.causal_variables.union(&other.causal_variables).count() as u64;
+            if union == 0 {
+                return 0;
+            }
+            let inter = self
+                .causal_variables
+                .intersection(&other.causal_variables)
+                .count() as u64;
+            return ((inter.saturating_mul(10_000)) / union).min(10_000) as u16;
+        }
+
+        let mut keys: BTreeSet<(&str, &str)> = BTreeSet::new();
+        keys.extend(self_edges.keys().copied());
+        keys.extend(other_edges.keys().copied());
+
+        let mut total_sim_bps = 0u64;
+        for key in &keys {
+            if let (Some(&w1), Some(&w2)) = (self_edges.get(key), other_edges.get(key)) {
+                let opposite_sign = (w1 > 0 && w2 < 0) || (w1 < 0 && w2 > 0);
+                if !opposite_sign {
+                    let diff = (i64::from(w1) - i64::from(w2)).unsigned_abs();
+                    let denom = i64::from(w1)
+                        .unsigned_abs()
+                        .max(i64::from(w2).unsigned_abs())
+                        .max(10_000);
+                    let penalty = (diff.saturating_mul(10_000) / denom).min(10_000);
+                    total_sim_bps = total_sim_bps.saturating_add(10_000u64 - penalty);
+                }
+            }
+        }
+
+        let union_len = keys.len() as u64;
+        ((total_sim_bps / union_len).min(10_000)) as u16
+    }
+
+    /// Calcula a distância estrutural causal (`10_000 - causal_similarity_bps`) em basis points.
+    #[must_use]
+    pub fn structural_distance_bps(&self, other: &Self) -> u16 {
+        10_000u16.saturating_sub(self.causal_similarity_bps(other))
+    }
+
+    /// Calcula a similaridade L1 normalizada das assinaturas de features em basis points (`0..=10_000`).
+    #[must_use]
+    pub fn feature_similarity_bps(&self, other: &Self) -> Option<u16> {
+        if self.feature_signature_bps.is_empty()
+            || self.feature_signature_bps.len() != other.feature_signature_bps.len()
+        {
+            return None;
+        }
+        let mut total_dist_bps = 0u64;
+        for (&a, &b) in self
+            .feature_signature_bps
+            .iter()
+            .zip(other.feature_signature_bps.iter())
+        {
+            let diff = (i64::from(a) - i64::from(b)).unsigned_abs();
+            let scale = i64::from(a)
+                .unsigned_abs()
+                .max(i64::from(b).unsigned_abs())
+                .max(10_000);
+            let dist = (diff.saturating_mul(10_000) / scale).min(10_000);
+            total_dist_bps = total_dist_bps.saturating_add(dist);
+        }
+        let avg_dist = (total_dist_bps / (self.feature_signature_bps.len() as u64)).min(10_000);
+        Some((10_000u64 - avg_dist) as u16)
+    }
+
+    /// Recalcula os digests canônicos e valida a integridade estrutural do embedding causal.
+    pub fn verify_integrity(&self) -> Result<(), SimulationError> {
+        if self.task_id.trim().is_empty() {
+            return Err(SimulationError::MissingAlgorithmCardMetadata(
+                "task_id".into(),
+            ));
+        }
+        if self.causal_variables.is_empty() {
+            return Err(SimulationError::EmptyGraph);
+        }
+        let mut sorted_mechanisms = self.mechanisms.clone();
+        sorted_mechanisms.sort();
+        if sorted_mechanisms != self.mechanisms {
+            return Err(SimulationError::MissingAlgorithmCardMetadata(
+                "mechanisms_canonical_order".into(),
+            ));
+        }
+        let (expected_graph, expected_emb) = Self::compute_digests(
+            &self.task_id,
+            &self.causal_variables,
+            &self.mechanisms,
+            &self.feature_signature_bps,
+        )?;
+        if self.causal_graph_digest == Digest32::ZERO || self.causal_graph_digest != expected_graph
+        {
+            return Err(SimulationError::MissingAlgorithmCardMetadata(
+                "causal_graph_digest_mismatch".into(),
+            ));
+        }
+        if self.embedding_digest == Digest32::ZERO || self.embedding_digest != expected_emb {
+            return Err(SimulationError::MissingAlgorithmCardMetadata(
+                "embedding_digest_mismatch".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Declaração da distribuição de tarefas de treinamento usada pelo meta-learner (`META-G3`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrainingTaskDistribution {
+    pub distribution_id: String,
+    /// Embeddings causais das tarefas que compõem a distribuição de treinamento.
+    pub causal_embeddings: Vec<CausalTaskEmbedding>,
+    /// Digest BLAKE3 canônico da distribuição de treinamento.
+    pub distribution_digest: Digest32,
+}
+
+impl TrainingTaskDistribution {
+    /// Constrói e valida uma distribuição de tarefas de treinamento com digest determinístico (`META-G3`).
+    pub fn new(
+        distribution_id: impl Into<String>,
+        causal_embeddings: Vec<CausalTaskEmbedding>,
+    ) -> Result<Self, SimulationError> {
+        let distribution_id = distribution_id.into();
+        if distribution_id.trim().is_empty() {
+            return Err(SimulationError::MissingAlgorithmCardMetadata(
+                "distribution_id".into(),
+            ));
+        }
+        if causal_embeddings.is_empty() {
+            return Err(SimulationError::EmptyGraph);
+        }
+        let mut sorted_digests = Vec::with_capacity(causal_embeddings.len());
+        for emb in &causal_embeddings {
+            emb.verify_integrity()?;
+            sorted_digests.push(emb.embedding_digest);
+        }
+        sorted_digests.sort_by_key(|a| a.0);
+
+        let payload = serde_json::to_vec(&(&distribution_id, &sorted_digests)).map_err(|_| {
+            SimulationError::MissingAlgorithmCardMetadata("distribution_digest".into())
+        })?;
+        let distribution_digest = Digest32::blake3(TRAINING_TASK_DISTRIBUTION_DOMAIN, &payload);
+
+        Ok(Self {
+            distribution_id,
+            causal_embeddings,
+            distribution_digest,
+        })
+    }
+}
+
+/// Distância distribucional determinística entre a distribuição de treino e a tarefa alvo (`META-G3`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DistributionDistance {
+    pub training_distribution_id: String,
+    pub training_distribution_digest: Digest32,
+    pub target_task_id: String,
+    pub target_embedding_digest: Digest32,
+    /// Quantidade de tarefas na distribuição de treinamento avaliada.
+    pub training_task_count: usize,
+    /// Menor distância estrutural causal (em bps, `0..=10_000`) entre o alvo e o suporte de treino.
+    pub min_causal_distance_bps: u16,
+    /// Distância estrutural causal média (em bps, `0..=10_000`) entre o alvo e o suporte de treino.
+    pub mean_causal_distance_bps: u16,
+    /// Distância L1 média de features (em bps, `0..=10_000`), quando assinaturas compatíveis existem.
+    pub feature_distance_bps: Option<u16>,
+    /// Indica se a tarefa alvo está fora da distribuição (OOD) segundo `ood_threshold_bps`.
+    pub is_ood: bool,
+    /// Limiar de distância causal (em bps) utilizado para classificação OOD.
+    pub ood_threshold_bps: u16,
+}
+
+impl DistributionDistance {
+    /// Calcula a distância distribucional causal e de features entre a distribuição de treino e a tarefa alvo (`META-G3`).
+    pub fn compute(
+        training: &TrainingTaskDistribution,
+        target: &CausalTaskEmbedding,
+        ood_threshold_bps: u16,
+    ) -> Result<Self, SimulationError> {
+        if ood_threshold_bps > 10_000 {
+            return Err(SimulationError::MissingAlgorithmCardMetadata(
+                "ood_threshold_bps".into(),
+            ));
+        }
+        if training.causal_embeddings.is_empty() {
+            return Err(SimulationError::EmptyGraph);
+        }
+        target.verify_integrity()?;
+
+        let mut min_causal_distance_bps = u16::MAX;
+        let mut sum_causal_distance_bps = 0u64;
+        let mut sum_feature_distance_bps = 0u64;
+        let mut feature_pairs = 0usize;
+
+        for train_emb in &training.causal_embeddings {
+            train_emb.verify_integrity()?;
+            let dist = train_emb.structural_distance_bps(target);
+            if dist < min_causal_distance_bps {
+                min_causal_distance_bps = dist;
+            }
+            sum_causal_distance_bps = sum_causal_distance_bps.saturating_add(u64::from(dist));
+
+            if let Some(feat_sim) = train_emb.feature_similarity_bps(target) {
+                let feat_dist = 10_000u16.saturating_sub(feat_sim);
+                sum_feature_distance_bps =
+                    sum_feature_distance_bps.saturating_add(u64::from(feat_dist));
+                feature_pairs += 1;
+            }
+        }
+
+        let training_task_count = training.causal_embeddings.len();
+        let mean_causal_distance_bps =
+            (sum_causal_distance_bps / (training_task_count as u64)).min(10_000) as u16;
+        let feature_distance_bps = if feature_pairs == training_task_count {
+            Some((sum_feature_distance_bps / (feature_pairs as u64)).min(10_000) as u16)
+        } else {
+            None
+        };
+        let is_ood = min_causal_distance_bps > ood_threshold_bps;
+
+        Ok(Self {
+            training_distribution_id: training.distribution_id.clone(),
+            training_distribution_digest: training.distribution_digest,
+            target_task_id: target.task_id.clone(),
+            target_embedding_digest: target.embedding_digest,
+            training_task_count,
+            min_causal_distance_bps,
+            mean_causal_distance_bps,
+            feature_distance_bps,
+            is_ood,
+            ood_threshold_bps,
+        })
+    }
 }
 
 #[cfg(test)]

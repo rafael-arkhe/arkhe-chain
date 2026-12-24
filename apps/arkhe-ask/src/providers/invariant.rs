@@ -17,23 +17,8 @@ pub use arkhe_verify_core::snapshot_checkpoint::{
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
-
-fn cross_encoder_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
-    static RUNTIME: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
-    RUNTIME
-        .get_or_init(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .thread_name("arkhe-reranker-http")
-                .enable_all()
-                .build()
-                .map_err(|e| format!("falha ao inicializar runtime HTTP do cross-encoder: {e}"))
-        })
-        .as_ref()
-        .map_err(Clone::clone)
-}
 
 async fn send_cross_encoder_request(
     client: &reqwest::Client,
@@ -41,6 +26,7 @@ async fn send_cross_encoder_request(
     allow_loopback: bool,
     bearer_token: Option<&str>,
     request: &CrossEncoderRequest,
+    w3c_headers: &[(&'static str, String)],
 ) -> Result<CrossEncoderResponse, String> {
     let validated = crate::validate_outbound_url(endpoint, allow_loopback)
         .map_err(|e| format!("ARKHE_RERANKER_URL rejeitada: {e}"))?;
@@ -48,8 +34,21 @@ async fn send_cross_encoder_request(
     if let Some(token) = bearer_token {
         req = req.bearer_auth(token);
     }
-    let resp = req
-        .send()
+    let mut http_req = req
+        .build()
+        .map_err(|e| format!("falha ao chamar cross-encoder HTTP: {e}"))?;
+    for (name, value) in w3c_headers {
+        if let (Ok(header_name), Ok(header_value)) = (
+            reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+            reqwest::header::HeaderValue::from_str(value),
+        ) {
+            if !http_req.headers().contains_key(&header_name) {
+                http_req.headers_mut().insert(header_name, header_value);
+            }
+        }
+    }
+    let resp = client
+        .execute(http_req)
         .await
         .map_err(|e| format!("falha ao chamar cross-encoder HTTP: {e}"))?;
     if !resp.status().is_success() {
@@ -63,8 +62,37 @@ async fn send_cross_encoder_request(
         .map_err(|e| format!("JSON inválido retornado pelo cross-encoder HTTP: {e}"))
 }
 
+/// Erro explícito retornado quando [`ReqwestCrossEncoderTransport`] exige um
+/// handle Tokio ativo (por exemplo, dentro de `tokio::task::spawn_blocking`)
+/// e é invocado fora de um runtime Tokio.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CrossEncoderRuntimeError {
+    /// Nenhum handle de runtime Tokio ativo foi encontrado na thread atual.
+    MissingTokioHandle,
+}
+
+impl std::fmt::Display for CrossEncoderRuntimeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingTokioHandle => write!(
+                f,
+                "ReqwestCrossEncoderTransport::score exige execução sob um handle Tokio ativo (ex.: tokio::task::spawn_blocking)"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CrossEncoderRuntimeError {}
+
 /// Transporte HTTP/HTTPS com cliente `reqwest::Client` assíncrono/pooled compartilhado,
 /// endurecido contra SSRF (`SafeEgressResolver` + `Policy::none()`).
+///
+/// # Contrato de Execução
+///
+/// A implementação síncrona de [`CrossEncoderTransport::score`] exige execução sob um
+/// handle Tokio ativo (tipicamente dentro de `tokio::task::spawn_blocking`), reutilizando
+/// o runtime existente sem criar um runtime secundário dedicado. Invocações fora de um
+/// runtime Tokio falham fechado com [`CrossEncoderRuntimeError::MissingTokioHandle`].
 pub struct ReqwestCrossEncoderTransport {
     endpoint: String,
     timeout: Duration,
@@ -74,6 +102,14 @@ pub struct ReqwestCrossEncoderTransport {
 }
 
 impl ReqwestCrossEncoderTransport {
+    /// Obtém o handle do runtime Tokio ativo exigido por [`CrossEncoderTransport::score`],
+    /// falhando fechado com [`CrossEncoderRuntimeError::MissingTokioHandle`] caso a thread
+    /// atual não esteja associada a um runtime Tokio.
+    pub fn current_runtime_handle() -> Result<tokio::runtime::Handle, CrossEncoderRuntimeError> {
+        tokio::runtime::Handle::try_current()
+            .map_err(|_| CrossEncoderRuntimeError::MissingTokioHandle)
+    }
+
     pub fn new(
         endpoint: impl Into<String>,
         timeout: Duration,
@@ -101,7 +137,6 @@ impl ReqwestCrossEncoderTransport {
         let endpoint = endpoint.into().trim().to_string();
         let validated = crate::validate_outbound_url(&endpoint, allow_loopback)
             .map_err(|e| format!("ARKHE_RERANKER_URL rejeitada: {e}"))?;
-        let _ = cross_encoder_runtime()?;
         let client = crate::build_egress_client(timeout, allow_loopback, None)
             .map_err(|e| format!("falha ao construir cliente HTTP do cross-encoder: {e}"))?;
         Ok(Self {
@@ -155,12 +190,14 @@ impl ReqwestCrossEncoderTransport {
         &self,
         request: &CrossEncoderRequest,
     ) -> Result<CrossEncoderResponse, String> {
+        let w3c_headers = arkhe_telemetry::current_w3c_headers();
         send_cross_encoder_request(
             &self.client,
             &self.endpoint,
             self.allow_loopback,
             self.bearer_token.as_deref(),
             request,
+            &w3c_headers,
         )
         .await
     }
@@ -168,26 +205,8 @@ impl ReqwestCrossEncoderTransport {
 
 impl CrossEncoderTransport for ReqwestCrossEncoderTransport {
     fn score(&self, request: &CrossEncoderRequest) -> Result<CrossEncoderResponse, String> {
-        let client = self.client.clone();
-        let endpoint = self.endpoint.clone();
-        let allow_loopback = self.allow_loopback;
-        let bearer_token = self.bearer_token.clone();
-        let payload = request.clone();
-        let rt = cross_encoder_runtime()?;
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        rt.spawn(async move {
-            let result = send_cross_encoder_request(
-                &client,
-                &endpoint,
-                allow_loopback,
-                bearer_token.as_deref(),
-                &payload,
-            )
-            .await;
-            let _ = tx.send(result);
-        });
-        rx.recv()
-            .map_err(|_| "tarefa HTTP do cross-encoder foi cancelada".to_string())?
+        let handle = Self::current_runtime_handle().map_err(|e| e.to_string())?;
+        handle.block_on(self.score_async(request))
     }
 }
 

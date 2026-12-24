@@ -9,14 +9,16 @@ use arkhe_omninode_client::{
     CidV1, ContentAddressedFetcher, MockLibp2pFetcher, ModelWeightChunk, TransformerBlockChunker,
 };
 use arkhe_openclaw::{proposal::ProposalVerdict, SelfImprovementProposal};
-use arkhe_test::chaos::AdversarialMutator;
-use arkhe_test::{
-    FeatureFlagPolicyChecker, ReleasePolicyChecker, RollbackPolicyChecker, RollbackSimulator,
-    RollbackState,
+use arkhe_platform::{
+    validate_pricing_boot_config, CohortPricingPolicy, ExpiringGrant, OwnedExpiringFlag,
+    PricingBootConfig, PricingFlagDomain,
 };
+use arkhe_test::chaos::AdversarialMutator;
+use arkhe_test::{RollbackSimulator, RollbackState};
 use arkhe_test_utils::TestDeviceIdentity;
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -687,34 +689,182 @@ fn test_invariant_i10_disjoint_worker_validator_roles() {
 }
 
 /// Validates all committed policy files under policies/ (flags.toml, release.toml, rollback.toml)
-/// and verifies rollback execution honors policies/rollback.toml.
+/// consuming the canonical `arkhe_platform::saas_governance::validate_pricing_boot_config` gate.
 #[test]
 fn test_committed_policy_files_enforced() {
-    let flags_cfg =
-        FeatureFlagPolicyChecker::validate_toml_file(&fixture_path("policies/flags.toml"))
-            .expect("policies/flags.toml must pass I-T06 and M-S19–M-S21");
-    assert!(!flags_cfg.features.is_empty());
-    assert!(!flags_cfg.cohorts.is_empty());
-    assert!(!flags_cfg.grants.is_empty());
-    assert!(flags_cfg
+    #[derive(Deserialize)]
+    struct RawCohort {
+        cohort_id: String,
+        enrolled_from: u64,
+        enrolled_until: u64,
+        legacy_plan: String,
+        target_plan: String,
+        sunset_at: Option<u64>,
+    }
+    #[derive(Deserialize)]
+    struct RawGrant {
+        id: String,
+        subject: String,
+        capability: String,
+        grantor: String,
+        issued_at: u64,
+        expires_at: Option<u64>,
+    }
+    #[derive(Deserialize)]
+    struct RawFlag {
+        enabled: bool,
+        owner: Option<String>,
+        expiry: Option<u64>,
+    }
+    #[derive(Deserialize)]
+    struct RawFlagsToml {
+        cohorts: Vec<RawCohort>,
+        grants: Vec<RawGrant>,
+        features: BTreeMap<String, RawFlag>,
+    }
+    #[derive(Deserialize)]
+    struct RawReleaseSection {
+        version: String,
+        min_canary_success_rate: f64,
+        max_error_threshold_percent: f64,
+        max_rollback_time_minutes: u64,
+        hermetic_build: bool,
+        signed_provenance_required: bool,
+        staged_rollout: Vec<u8>,
+    }
+    #[derive(Deserialize)]
+    struct RawReleaseToml {
+        release: RawReleaseSection,
+    }
+    #[derive(Deserialize)]
+    struct RawRollbackSection {
+        allow_mmr_rewrite: bool,
+        allow_receipt_deletion: bool,
+        allow_checkpoint_pruning: bool,
+        require_backward_compatibility: bool,
+        append_only_migration_only: bool,
+    }
+    #[derive(Deserialize)]
+    struct RawRollbackToml {
+        rollback: RawRollbackSection,
+    }
+
+    let raw_flags: RawFlagsToml = toml::from_str(
+        &fs::read_to_string(fixture_path("policies/flags.toml")).expect("read policies/flags.toml"),
+    )
+    .expect("parse policies/flags.toml");
+    assert!(!raw_flags.features.is_empty());
+    assert!(!raw_flags.cohorts.is_empty());
+    assert!(!raw_flags.grants.is_empty());
+
+    // Invariant I-T06: nenhuma flag pode enfraquecer ou desativar portões obrigatórios de segurança.
+    const FORBIDDEN_SECURITY_GATES: &[&str] = &[
+        "signature_check",
+        "hash_check",
+        "mmr_append_only",
+        "role_separation",
+        "verify_offline",
+        "hardware_binding",
+    ];
+    for key in raw_flags.features.keys() {
+        assert!(
+            !FORBIDDEN_SECURITY_GATES
+                .iter()
+                .any(|gate| key.to_ascii_lowercase().contains(gate)),
+            "I-T06 violation: flag '{key}' touches forbidden security gate"
+        );
+    }
+
+    let mut current_plan_entitlements = BTreeMap::new();
+    let mut cohort_policies = Vec::with_capacity(raw_flags.cohorts.len());
+    for cohort in &raw_flags.cohorts {
+        assert!(cohort.enrolled_from < cohort.enrolled_until);
+        assert!(cohort.sunset_at.is_some());
+        assert_ne!(cohort.legacy_plan, cohort.target_plan);
+        current_plan_entitlements.insert(
+            cohort.target_plan.clone(),
+            BTreeSet::from(["canonical_current_entitlement".to_string()]),
+        );
+        cohort_policies.push(CohortPricingPolicy {
+            cohort_id: cohort.cohort_id.clone(),
+            plan_tier: cohort.target_plan.clone(),
+            price_book_version: cohort.legacy_plan.clone(),
+            currency: "USD".to_string(),
+            monthly_base_minor: 0,
+            unit_price_minor: 0,
+            grandfathered_features: BTreeSet::from([format!("legacy_{}", cohort.legacy_plan)]),
+        });
+    }
+
+    let grants = raw_flags
         .grants
         .iter()
-        .all(|grant| grant.expires_at.is_some()));
-    assert!(flags_cfg
-        .features
-        .values()
-        .all(|flag| flag.owner.is_some() && flag.expiry.is_some()));
+        .map(|grant| {
+            let expires_at = grant.expires_at.expect("M-S20: grant exige expires_at");
+            ExpiringGrant {
+                grant_id: grant.id.clone(),
+                tenant_id: grant.subject.clone(),
+                feature: grant.capability.clone(),
+                reason: "Committed policy fixture grant".to_string(),
+                granted_by: grant.grantor.clone(),
+                granted_at: DateTime::<Utc>::from_timestamp(grant.issued_at as i64, 0)
+                    .expect("valid issued_at"),
+                expires_at: DateTime::<Utc>::from_timestamp(expires_at as i64, 0)
+                    .expect("valid expires_at"),
+            }
+        })
+        .collect();
 
-    let release_policy =
-        ReleasePolicyChecker::validate_toml_file(&fixture_path("policies/release.toml"))
-            .expect("policies/release.toml must satisfy release invariants");
+    let feature_flags = raw_flags
+        .features
+        .iter()
+        .map(|(flag_key, entry)| OwnedExpiringFlag {
+            flag_key: flag_key.clone(),
+            domain: PricingFlagDomain::Entitlement,
+            owner: entry.owner.clone().unwrap_or_default(),
+            expires_at: entry
+                .expiry
+                .and_then(|ts| DateTime::<Utc>::from_timestamp(ts as i64, 0)),
+            enabled: entry.enabled,
+        })
+        .collect();
+
+    let boot_config = PricingBootConfig {
+        current_plan_entitlements,
+        cohort_policies,
+        grants,
+        feature_flags,
+    };
+    let deterministic_boot_at =
+        DateTime::<Utc>::from_timestamp(1_770_000_000, 0).expect("valid boot_at");
+    validate_pricing_boot_config(&boot_config, deterministic_boot_at)
+        .expect("policies/flags.toml must pass canonical validate_pricing_boot_config");
+
+    let release_policy: RawReleaseToml = toml::from_str(
+        &fs::read_to_string(fixture_path("policies/release.toml"))
+            .expect("read policies/release.toml"),
+    )
+    .expect("parse policies/release.toml");
     assert!(release_policy.release.hermetic_build);
     assert!(release_policy.release.signed_provenance_required);
+    assert!((0.99..=1.0).contains(&release_policy.release.min_canary_success_rate));
+    assert!((0.0..=0.01).contains(&release_policy.release.max_error_threshold_percent));
+    assert!(release_policy.release.max_rollback_time_minutes > 0);
+    assert_eq!(
+        release_policy.release.staged_rollout.last().copied(),
+        Some(100)
+    );
 
-    let rollback_policy =
-        RollbackPolicyChecker::validate_toml_file(&fixture_path("policies/rollback.toml"))
-            .expect("policies/rollback.toml must satisfy I-T05 rollback invariants");
+    let rollback_policy: RawRollbackToml = toml::from_str(
+        &fs::read_to_string(fixture_path("policies/rollback.toml"))
+            .expect("read policies/rollback.toml"),
+    )
+    .expect("parse policies/rollback.toml");
     assert!(!rollback_policy.rollback.allow_mmr_rewrite);
+    assert!(!rollback_policy.rollback.allow_receipt_deletion);
+    assert!(!rollback_policy.rollback.allow_checkpoint_pruning);
+    assert!(rollback_policy.rollback.require_backward_compatibility);
+    assert!(rollback_policy.rollback.append_only_migration_only);
 
     let state = RollbackState::new(&release_policy.release.version);
     let rolled = RollbackSimulator::execute_rollback(

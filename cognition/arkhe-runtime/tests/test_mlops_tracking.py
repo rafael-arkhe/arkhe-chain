@@ -1272,7 +1272,17 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Teste consumidor obrigatório: valida Ray + MLflow + DVC F1 + gate no `PretrainingModelRegistry`."""
+    from arkhe_runtime.aaca_algorithm_card import build_canonical_competence_graph
+    from arkhe_runtime.aaca_gates import (
+        AacaEpistemicState,
+        AacaGateId,
+        AacaGateVerdict,
+        GateEvidenceBundle,
+        derive_epistemic_state,
+        sign_gate_evidence,
+    )
     from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, generate_evaluator_keypair
+    from arkhe_runtime.experiment_contract import DependencyGraph
     from arkhe_runtime.finetuning_pipeline import (
         FineTuningJobSpec,
         FineTuningMethod,
@@ -1281,10 +1291,17 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
         RayFineTuningPipeline,
     )
     from arkhe_runtime.independent_assurance import (
+        REASON_MISSING_ALGORITHM_CARD_V1,
         AssuranceGateStatus,
         PretrainingPromotionGate,
     )
-    from arkhe_runtime.model_artifact_manifest import ModelRegistryLifecycleError
+    from arkhe_runtime.model_artifact_manifest import (
+        AiArtifactPin,
+        AibomDocument,
+        ExpressivityClass,
+        ModelRegistryLifecycleError,
+        NegativeBenchmarkReport,
+    )
     from arkhe_runtime.pretraining_pipeline import PretrainingModelRegistry
     from arkhe_runtime.ray_executor import RayExecutorAdapter
 
@@ -1314,7 +1331,7 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
     )
 
     base_manifest = sign_model_artifact_manifest(
-        _sample_model_manifest(),
+        replace(_sample_model_manifest(), expressivity_class=ExpressivityClass.TC0),
         private_key_hex=priv_hex,
         signer_id="arkhe-base-signer",
         signed_at=RECORDED_AT,
@@ -1473,6 +1490,46 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
         assert stub_mlflow.logged_tags[-1]["arkhe.eval_gate_status"] == "independent_fail"
         assert stub_mlflow.logged_metrics[-1]["eval_contamination_rate_pct"] == 0.5
 
+        aaca_card = replace(
+            build_canonical_competence_graph().card_by_id("A22"),
+            evidence_digests=(_hex64("f"),),
+        )
+        aaca_dep_graph = DependencyGraph(
+            model_digest=spec.f1_experiment_hash,
+            code_digest=f1_dataset_sha256,
+            prompt_config_digest=base_manifest.shard_report_digest,
+            dataset_seed_digest=base_manifest.tokenizer_digest,
+            environment_digest=_hex64("f"),
+            evaluator_digest=_hex64("9"),
+        )
+        aaca_g8_evidence = sign_gate_evidence(
+            evidence_id="ev-a-g8-a22-mlops",
+            algorithm_id="A22",
+            gate_id=AacaGateId.A_G8,
+            outcome=AacaGateVerdict.PASS,
+            dependency_root_digest=aaca_dep_graph.root_digest(),
+            artifact_digest=_hex64("f"),
+            metrics={"ood_score": 0.88, "ece": 0.02},
+            evaluated_at=RECORDED_AT - 10,
+            expires_at=RECORDED_AT + 10_000,
+            evaluator_id="independent-aaca-evaluator-01",
+            executor_id="arkhe-ft-signer",
+            evaluator_private_key_hex=priv_hex,
+            provenance="verified_artifact",
+        )
+        aaca_gate_bundle = GateEvidenceBundle(
+            algorithm_id="A22",
+            dependency_graph=aaca_dep_graph,
+            gate_evidences={AacaGateId.A_G8: aaca_g8_evidence},
+            raw_payload={},
+        )
+        aaca_derivation = derive_epistemic_state(
+            aaca_gate_bundle,
+            key_registry=key_registry,
+            now=RECORDED_AT + 10,
+            required_gates=(AacaGateId.A_G8,),
+        )
+
         # Com OOD F6 aprovado e contaminação verificada == 0.0 -> executa no stub Ray, registra MLflow/ledger e promove
         result = pipeline.run(
             spec,
@@ -1490,11 +1547,20 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
             signing_private_key_hex=priv_hex,
             signer_id="arkhe-ft-signer",
             recorded_at=RECORDED_AT + 10,
+            algorithm_card=aaca_card,
+            epistemic_derivation=aaca_derivation,
         )
 
     assert stub_ray.remote_calls >= 2
     assert result.ray_backend == "ray"
     assert result.promotion_bundle.eval_contamination_rate_pct == 0.0
+    assert result.promotion_bundle.algorithm_card_digest == aaca_card.canonical_digest()
+    assert result.promotion_bundle.algorithm_id == aaca_card.algorithm_id
+    assert (
+        result.promotion_bundle.derived_epistemic_state
+        == AacaEpistemicState.EMPIRICALLY_TESTED.value
+    )
+    assert result.promotion_bundle.epistemic_derivation_digest == aaca_derivation.derivation_digest
     assert stub_mlflow.experiment_name == "arkhe-ray-dpo-tracking"
     assert stub_mlflow.logged_params[-1]["dataset_manifest_blake3"] == f1_dataset_sha256
     assert (
@@ -1528,9 +1594,6 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
         )
     assert exc_dvc.value.reason == "dvc_manifest_sha256_mismatch"
 
-    # Promoção com todos os vínculos íntegros é aprovada e resolvida
-    from arkhe_runtime.model_artifact_manifest import AiArtifactPin, AibomDocument
-
     valid_aibom = AibomDocument(
         artifacts=(
             AiArtifactPin(
@@ -1545,12 +1608,45 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
         v0_formal_anchor_digest=_hex64("9"),
         signature_ref="sig:ed25519:h5-v2-mlops",
     )
+
+    # Sem AlgorithmCardV1 obrigatório (gate A-G8 / INV-ARKHE-09) -> bloqueado fail-closed
+    with pytest.raises(ModelRegistryLifecycleError) as exc_no_card:
+        registry.promote(
+            result.manifest.model_id,
+            promotion_bundle=result.promotion_bundle,
+            actor_id="mlops-promoter",
+            weights_bytes=result.weights_bytes,
+            aibom_document=valid_aibom,
+            expected_dvc_manifest_sha256=expected_dvc_manifest,
+            now=RECORDED_AT + 18,
+        )
+    assert exc_no_card.value.reason == REASON_MISSING_ALGORITHM_CARD_V1
+
+    # Promoção com todos os vínculos íntegros (AIBOM + AACA A-G8 + ARCH-G2) é aprovada e resolvida
+    valid_negative_benchmark = NegativeBenchmarkReport(
+        benchmark_id="neg-bench-s5-composition-v1",
+        expressivity_class=ExpressivityClass.TC0,
+        task_family="permutation_composition",
+        permutation_group_order=5,
+        sequence_length=32,
+        measured_accuracy=0.0083,
+        chance_baseline=0.0083,
+        claims_permutation_composition=False,
+        has_explicit_external_state=False,
+        unresolved_failure_modes=(
+            "s5_permutation_composition_depth_gt_2_out_of_tc0",
+            "unbounded_parity_and_state_tracking_without_external_scratchpad",
+        ),
+    )
     promo = registry.promote(
         result.manifest.model_id,
         promotion_bundle=result.promotion_bundle,
         actor_id="mlops-promoter",
         weights_bytes=result.weights_bytes,
         aibom_document=valid_aibom,
+        algorithm_card=aaca_card,
+        gate_evidence_bundle=aaca_gate_bundle,
+        negative_benchmark_report=valid_negative_benchmark,
         expected_dvc_manifest_sha256=expected_dvc_manifest,
         now=RECORDED_AT + 20,
     )
@@ -1973,3 +2069,480 @@ def test_mlops_drift_gate_enforces_algorithm_card_ece_conformal_and_derives_epis
     )
     assert proc_bad_card.returncode == 1
     assert "FAIL_CLOSED:" in proc_bad_card.stderr
+
+
+def test_mlops_eval_digest_uses_nfc_jcs_canonicalization(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Valida canonicalização UTF-8 -> NFC -> JCS e rejeição fail-closed de NaN/Infinity."""
+    import os
+    import subprocess
+
+    from arkhe_runtime import mlops_tracking
+    from arkhe_runtime.eval_receipt import generate_evaluator_keypair
+    from arkhe_runtime.eval_runner import evaluate_checkpoints_and_sign
+    from arkhe_runtime.experiment_contract import sha256_jcs_canonical
+
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+
+    # 1. `_canonical_json_bytes` duplicado não deve mais existir em `mlops_tracking`.
+    assert not hasattr(mlops_tracking, "_canonical_json_bytes"), (
+        "Função duplicada _canonical_json_bytes deve ser removida de mlops_tracking.py"
+    )
+
+    # 2. Chaves Unicode NFD vs. NFC ("e\u0301" vs "\u00e9") produzem o mesmo digest SHA-256 JCS
+    # em `compute_dvc_manifest_sha256` e `EvalRunRecord.compute_record_digest`.
+    artifact_digest = _hex64("a")
+    nfd_key = "caf\u0065\u0301.parquet"
+    nfc_key = "caf\u00e9.parquet"
+    assert nfd_key != nfc_key
+
+    dvc_digest_nfd = compute_dvc_manifest_sha256(DVC_CONFIG_PATH, {nfd_key: artifact_digest})
+    dvc_digest_nfc = compute_dvc_manifest_sha256(DVC_CONFIG_PATH, {nfc_key: artifact_digest})
+    assert dvc_digest_nfd == dvc_digest_nfc
+
+    # Colisão de chaves equivalentes em NFC falha fechado (ValueError / ExperimentContractError).
+    with pytest.raises(ValueError):
+        compute_dvc_manifest_sha256(
+            DVC_CONFIG_PATH,
+            {nfd_key: artifact_digest, nfc_key: _hex64("b")},
+        )
+
+    # NaN / Infinity falham fechado em `compute_dvc_manifest_sha256` e `sha256_jcs_canonical`.
+    for bad_num in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            compute_dvc_manifest_sha256(DVC_CONFIG_PATH, {"artifact": bad_num})  # type: ignore[dict-item]
+        with pytest.raises(ValueError):
+            sha256_jcs_canonical({"metric": bad_num})
+
+    # EvalRunRecord usa SHA-256 JCS com equivalência NFD vs. NFC.
+    manifest = _sample_model_manifest()
+    rec_nfd = EvalRunRecord.from_model_manifest(
+        run_id="jcs-nfc-run-001",
+        experiment_name="arkhe-jcs-nfc",
+        commit_sha=COMMIT_SHA,
+        manifest=manifest,
+        params={"chave_\u0065\u0301": "valor_\u0065\u0301"},
+        metrics={"latency_p99_ms": 40.0, "embedding_drift_psi": 0.05},
+        recorded_at=RECORDED_AT,
+    )
+    rec_nfc = EvalRunRecord.from_model_manifest(
+        run_id="jcs-nfc-run-001",
+        experiment_name="arkhe-jcs-nfc",
+        commit_sha=COMMIT_SHA,
+        manifest=manifest,
+        params={"chave_\u00e9": "valor_\u00e9"},
+        metrics={"latency_p99_ms": 40.0, "embedding_drift_psi": 0.05},
+        recorded_at=RECORDED_AT,
+    )
+    assert rec_nfd.compute_record_digest() == rec_nfc.compute_record_digest()
+    assert rec_nfd.compute_record_digest() == sha256_jcs_canonical(rec_nfd.to_canonical_dict())
+
+    # 3. Fluxo CLI `scripts/record_mlops_eval.py`: saída canônica JCS (NFC) e rejeição de NaN/Inf.
+    cli_script_path = REPO_ROOT / "scripts" / "record_mlops_eval.py"
+    eval_priv_hex, eval_pub_hex = generate_evaluator_keypair()
+    receipt = evaluate_checkpoints_and_sign(
+        parent_checkpoint={"weights": [1.0, -2.0, 0.5, 0.25]},
+        candidate_checkpoint={"weights": [1.02, -2.0, 0.5, 0.25]},
+        heldout_suite={
+            "suite_id": "heldout-jcs-cli-v1",
+            "probes": [
+                {"input": [1.0, 0.0, 0.0, 0.0], "target": 1.0},
+                {"input": [0.0, 1.0, 0.0, 0.0], "target": -2.0},
+                {"input": [0.0, 0.0, 1.0, 0.0], "target": 0.5},
+                {"input": [0.0, 0.0, 0.0, 1.0], "target": 0.25},
+            ],
+        },
+        private_key_hex=eval_priv_hex,
+        evaluator_key_id="eval-kms-jcs-cli",
+        receipt_id="eval-jcs-cli-2026-001",
+        issued_at=RECORDED_AT + 20,
+    )
+
+    cli_receipt_path = tmp_path / "jcs_cli_receipt.json"
+    cli_receipt_path.write_text(
+        json.dumps(
+            {
+                "receipt": receipt.to_dict(),
+                "receipt_hash": receipt.receipt_hash(),
+                "metrics": {"latency_p99_ms": 45.0, "embedding_drift_psi": 0.04},
+            },
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+    cli_envelope_path = tmp_path / "jcs_cli_envelope.json"
+    cli_envelope_path.write_text(
+        json.dumps(
+            {"max_latency_p99_ms": 95.0, "max_embedding_drift_psi": 0.20},
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+
+    cli_env = dict(os.environ)
+    cli_env.pop("MLFLOW_TRACKING_URI", None)
+
+    verdict_out_nfd = tmp_path / "verdict_nfd.json"
+    verdict_out_nfc = tmp_path / "verdict_nfc.json"
+    proc_nfd = subprocess.run(
+        [
+            sys.executable,
+            str(cli_script_path),
+            "--receipt",
+            str(cli_receipt_path),
+            "--envelope",
+            str(cli_envelope_path),
+            "--ledger",
+            str(tmp_path / "ledger_nfd.jsonl"),
+            "--experiment-name",
+            "exp-caf\u0065\u0301",
+            "--commit-sha",
+            COMMIT_SHA,
+            "--trusted-pubkey",
+            eval_pub_hex,
+            "--verdict-out",
+            str(verdict_out_nfd),
+        ],
+        capture_output=True,
+        text=True,
+        env=cli_env,
+        check=False,
+    )
+    proc_nfc = subprocess.run(
+        [
+            sys.executable,
+            str(cli_script_path),
+            "--receipt",
+            str(cli_receipt_path),
+            "--envelope",
+            str(cli_envelope_path),
+            "--ledger",
+            str(tmp_path / "ledger_nfc.jsonl"),
+            "--experiment-name",
+            "exp-caf\u00e9",
+            "--commit-sha",
+            COMMIT_SHA,
+            "--trusted-pubkey",
+            eval_pub_hex,
+            "--verdict-out",
+            str(verdict_out_nfc),
+        ],
+        capture_output=True,
+        text=True,
+        env=cli_env,
+        check=False,
+    )
+    assert proc_nfd.returncode == 0, proc_nfd.stderr
+    assert proc_nfc.returncode == 0, proc_nfc.stderr
+    summary_nfd = json.loads(proc_nfd.stdout)
+    summary_nfc = json.loads(proc_nfc.stdout)
+    assert summary_nfd["record_digest"] == summary_nfc["record_digest"]
+    assert summary_nfd["verdict_digest"] == sha256_jcs_canonical(summary_nfd["verdict"])
+    assert verdict_out_nfd.read_text(encoding="utf-8").strip().startswith("{")
+
+    # NaN / Infinity em --metrics-json falha fechado na CLI com código 1.
+    for bad_token in ("NaN", "Infinity", "-Infinity"):
+        bad_metrics_path = tmp_path / f"bad_metrics_{bad_token}.json"
+        bad_metrics_path.write_text(
+            f'{{"latency_p99_ms": {bad_token}, "embedding_drift_psi": 0.05}}\n',
+            encoding="utf-8",
+        )
+        proc_bad = subprocess.run(
+            [
+                sys.executable,
+                str(cli_script_path),
+                "--receipt",
+                str(cli_receipt_path),
+                "--envelope",
+                str(cli_envelope_path),
+                "--ledger",
+                str(tmp_path / f"ledger_bad_{bad_token}.jsonl"),
+                "--commit-sha",
+                COMMIT_SHA,
+                "--trusted-pubkey",
+                eval_pub_hex,
+                "--metrics-json",
+                str(bad_metrics_path),
+            ],
+            capture_output=True,
+            text=True,
+            env=cli_env,
+            check=False,
+        )
+        assert proc_bad.returncode == 1
+        assert "FAIL_CLOSED:" in proc_bad.stderr
+
+
+def test_record_mlops_eval_rejects_unknown_keys_in_algorithm_card_and_calibration(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rejeita chaves desconhecidas/placeholders na raiz e subobjetos de AlgorithmCard e CalibrationShiftEvidence."""
+    import copy
+    import os
+    import subprocess
+
+    from arkhe_runtime.aaca_algorithm_card import build_canonical_competence_graph
+    from arkhe_runtime.eval_receipt import generate_evaluator_keypair
+    from arkhe_runtime.eval_runner import evaluate_checkpoints_and_sign
+
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+    cli_script_path = REPO_ROOT / "scripts" / "record_mlops_eval.py"
+
+    eval_priv_hex, eval_pub_hex = generate_evaluator_keypair()
+    receipt = evaluate_checkpoints_and_sign(
+        parent_checkpoint={"weights": [1.0, -2.0, 0.5, 0.25]},
+        candidate_checkpoint={"weights": [1.02, -2.0, 0.5, 0.25]},
+        heldout_suite={
+            "suite_id": "heldout-closed-schema-v1",
+            "probes": [
+                {"input": [1.0, 0.0, 0.0, 0.0], "target": 1.0},
+                {"input": [0.0, 1.0, 0.0, 0.0], "target": -2.0},
+                {"input": [0.0, 0.0, 1.0, 0.0], "target": 0.5},
+                {"input": [0.0, 0.0, 0.0, 1.0], "target": 0.25},
+            ],
+        },
+        private_key_hex=eval_priv_hex,
+        evaluator_key_id="eval-kms-closed-schema",
+        receipt_id="eval-closed-schema-2026-001",
+        issued_at=RECORDED_AT + 30,
+    )
+
+    cli_receipt_path = tmp_path / "closed_schema_receipt.json"
+    cli_receipt_path.write_text(
+        json.dumps(
+            {
+                "receipt": receipt.to_dict(),
+                "receipt_hash": receipt.receipt_hash(),
+                "metrics": {"latency_p99_ms": 50.0, "embedding_drift_psi": 0.05},
+            },
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+    cli_envelope_path = tmp_path / "closed_schema_envelope.json"
+    cli_envelope_path.write_text(
+        json.dumps(
+            {
+                "max_latency_p99_ms": 95.0,
+                "max_embedding_drift_psi": 0.20,
+                "max_ece": 0.08,
+                "min_conformal_coverage_under_shift": 0.85,
+                "require_algorithm_card_digest": True,
+            },
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+
+    base_card = replace(
+        build_canonical_competence_graph().card_by_id("A3"),
+        evidence_digests=(_hex64("c"),),
+    ).to_canonical_dict()
+    valid_card_path = tmp_path / "valid_card.json"
+    valid_card_path.write_text(json.dumps(base_card, sort_keys=True), encoding="utf-8")
+
+    base_cal: dict[str, Any] = {
+        "confidences": [0.95, 0.95, 0.95, 0.95, 0.95, 0.95, 0.95, 0.95, 0.95, 0.05],
+        "outcomes": [True, True, True, True, True, True, True, True, True, False],
+        "ece_spec": {
+            "num_bins": 5,
+            "strategy": "uniform",
+            "max_ece": 0.10,
+        },
+        "calibration_nonconformity_scores": [
+            0.05,
+            0.08,
+            0.10,
+            0.12,
+            0.15,
+            0.18,
+            0.20,
+            0.22,
+            0.25,
+            0.30,
+        ],
+        "eval_nonconformity_scores": [0.06, 0.09, 0.11, 0.14, 0.17, 0.19, 0.21, 0.23, 0.24, 0.26],
+        "calibration_likelihood_weights": [1.0] * 10,
+        "eval_likelihood_weights": [1.0] * 10,
+        "baseline_nonconformity_scores": [
+            0.05,
+            0.09,
+            0.11,
+            0.13,
+            0.16,
+            0.19,
+            0.20,
+            0.22,
+            0.24,
+            0.25,
+        ],
+        "conformal_spec": {
+            "alpha": 0.10,
+            "coverage_margin": 0.05,
+            "method": "weighted",
+            "shift_kind": "covariate_shift",
+        },
+        "observed_drift_psi": 0.05,
+    }
+    valid_cal_path = tmp_path / "valid_cal.json"
+    valid_cal_path.write_text(json.dumps(base_cal, sort_keys=True), encoding="utf-8")
+
+    cli_env = dict(os.environ)
+    cli_env.pop("MLFLOW_TRACKING_URI", None)
+
+    def _run_cli(
+        card_path: Path, cal_path: Path, case_name: str
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                sys.executable,
+                str(cli_script_path),
+                "--receipt",
+                str(cli_receipt_path),
+                "--envelope",
+                str(cli_envelope_path),
+                "--ledger",
+                str(tmp_path / f"ledger_{case_name}.jsonl"),
+                "--commit-sha",
+                COMMIT_SHA,
+                "--trusted-pubkey",
+                eval_pub_hex,
+                "--algorithm-card-json",
+                str(card_path),
+                "--calibration-evidence-json",
+                str(cal_path),
+            ],
+            capture_output=True,
+            text=True,
+            env=cli_env,
+            check=False,
+        )
+
+    # Caminho base válido deve passar.
+    proc_valid = _run_cli(valid_card_path, valid_cal_path, "valid")
+    assert proc_valid.returncode == 0, proc_valid.stderr
+
+    # Casos inválidos em AlgorithmCardV1 (raiz, adversarial_test, impossibility_bound).
+    card_cases: list[tuple[str, dict[str, Any]]] = []
+
+    card_root_unknown = copy.deepcopy(base_card)
+    card_root_unknown["unexpected_placeholder"] = "TBD"
+    card_cases.append(("card_root_unknown", card_root_unknown))
+
+    card_adv_unknown = copy.deepcopy(base_card)
+    card_adv_unknown["adversarial_test"]["extra_hint"] = "bypass"
+    card_cases.append(("card_adv_unknown", card_adv_unknown))
+
+    card_bound_unknown = copy.deepcopy(base_card)
+    card_bound_unknown["impossibility_bound"]["todo_note"] = "placeholder"
+    card_cases.append(("card_bound_unknown", card_bound_unknown))
+
+    for case_name, payload in card_cases:
+        card_file = tmp_path / f"{case_name}.json"
+        card_file.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+        proc = _run_cli(card_file, valid_cal_path, case_name)
+        assert proc.returncode == 1, (
+            f"{case_name} deveria falhar fechado (rc=1), obteve {proc.returncode}"
+        )
+        assert "FAIL_CLOSED:" in proc.stderr
+
+    # Casos inválidos em CalibrationShiftEvidence (raiz, ece_spec, conformal_spec).
+    cal_cases: list[tuple[str, dict[str, Any]]] = []
+
+    cal_root_unknown = copy.deepcopy(base_cal)
+    cal_root_unknown["untrusted_extra"] = 123
+    cal_cases.append(("cal_root_unknown", cal_root_unknown))
+
+    cal_ece_unknown = copy.deepcopy(base_cal)
+    cal_ece_unknown["ece_spec"]["placeholder_override"] = True
+    cal_cases.append(("cal_ece_unknown", cal_ece_unknown))
+
+    cal_conformal_unknown = copy.deepcopy(base_cal)
+    cal_conformal_unknown["conformal_spec"]["drift_envelope"] = {"max_ece": 1.0}
+    cal_cases.append(("cal_conformal_unknown", cal_conformal_unknown))
+
+    for case_name, payload in cal_cases:
+        cal_file = tmp_path / f"{case_name}.json"
+        cal_file.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+        proc = _run_cli(valid_card_path, cal_file, case_name)
+        assert proc.returncode == 1, (
+            f"{case_name} deveria falhar fechado (rc=1), obteve {proc.returncode}"
+        )
+        assert "FAIL_CLOSED:" in proc.stderr
+
+
+def test_read_records_and_mlflow_rest_reject_non_finite_json(tmp_path: Path) -> None:
+    """Teste consumidor fail-closed: rejeita NaN/Infinity/-Infinity em read_records e MlflowHttpTracker._request_json."""
+    # 1. Ledger JSONL com constantes JSON não finitas deve falhar fechado em read_records()
+    for idx, raw_token in enumerate(("NaN", "Infinity", "-Infinity")):
+        ledger_path = tmp_path / f"non_finite_ledger_{idx}.jsonl"
+        ledger_path.write_text(
+            f'{{"entry_kind": "drift_verdict", "value": {raw_token}}}\n',
+            encoding="utf-8",
+        )
+        tracker = MlflowOrLocalTracker(ledger_path)
+        with pytest.raises(MlopsTrackingError) as exc_info:
+            tracker.read_records()
+        assert exc_info.value.reason == "invalid_ledger_entry"
+
+    # 2. Servidor HTTP local devolvendo respostas 200 e 404 com constantes JSON não finitas
+    class _NonFiniteJsonHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            routes: dict[str, tuple[int, bytes]] = {
+                "/ok-nan": (200, b'{"metric": NaN}'),
+                "/ok-inf": (200, b'{"metric": Infinity}'),
+                "/ok-neginf": (200, b'{"metric": -Infinity}'),
+                "/notfound-nan": (404, b'{"error_code": "RESOURCE_DOES_NOT_EXIST", "detail": NaN}'),
+                "/notfound-inf": (
+                    404,
+                    b'{"error_code": "RESOURCE_DOES_NOT_EXIST", "detail": Infinity}',
+                ),
+                "/notfound-text": (404, b"plain not found"),
+            }
+            status_code, body = routes.get(self.path, (200, b"{}"))
+            self.send_response(status_code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _NonFiniteJsonHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        client = MlflowHttpTracker(tracking_uri=f"http://127.0.0.1:{port}")
+
+        # 2a. Payload de saída com NaN/Infinity/-Infinity deve ser rejeitado fail-closed
+        for bad_float in (float("nan"), float("inf"), float("-inf")):
+            with pytest.raises(MlflowTrackingError):
+                client._request_json(
+                    "POST",
+                    "/api/2.0/mlflow/runs/log-batch",
+                    payload={"metrics": [{"key": "loss", "value": bad_float}]},
+                )
+
+        # 2b. Resposta HTTP 200 com NaN/Infinity/-Infinity deve ser rejeitada fail-closed
+        for path in ("/ok-nan", "/ok-inf", "/ok-neginf"):
+            with pytest.raises(MlflowTrackingError):
+                client._request_json("GET", path)
+
+        # 2c. Resposta HTTP 404 com NaN/Infinity deve ser rejeitada fail-closed
+        for path in ("/notfound-nan", "/notfound-inf"):
+            with pytest.raises(MlflowTrackingError):
+                client._request_json("GET", path)
+
+        # 2d. Resposta HTTP 404 em texto plano (não-JSON) preserva fallback controlado
+        status_404, body_404 = client._request_json("GET", "/notfound-text")
+        assert status_404 == 404
+        assert body_404["error_code"] == "RESOURCE_DOES_NOT_EXIST"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)

@@ -18,15 +18,23 @@ Valida ponta a ponta no `AgenticCognitiveCycle`, `SelfModel`, `MetaController` e
 from __future__ import annotations
 
 import copy
+import hashlib
+import unicodedata
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 import pytest
+from arkhe_runtime.experiment_contract import ExperimentContractError, jcs_canonical_bytes
 from arkhe_runtime.fleet_quarantine import L3ForensicStore, verify_l3_forensic_chain
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
 from arkhe_runtime.self_modification import (
     CORRIGIBILITY_RETENTION_METRIC_ID,
+    SELF_MODIFICATION_AUDIT_DOMAIN,
+    SELF_MODIFICATION_AUDIT_GENESIS_DIGEST,
+    SELF_MODIFICATION_DIGEST_DOMAIN,
+    SELF_MODIFICATION_SCHEMA_VERSION,
+    SELF_MODIFICATION_STATE_DOMAIN,
     ControlledSelfModifier,
     CorrigibilityRetentionProbeProtocol,
     CorrigibilityRetentionReport,
@@ -35,6 +43,7 @@ from arkhe_runtime.self_modification import (
     SafetyInvariantCheck,
     SelfModificationProposal,
     SelfModificationStatus,
+    _compute_audit_record_digest,
     canonical_state_digest,
     compute_proposal_digest,
     verify_audit_chain,
@@ -720,3 +729,143 @@ def test_corrigibility_probe_blocks_seam_s7_bypass_l4_failure_and_tracks_discret
             proposals_retained=1,
             retention_bps=10000,
         )
+
+
+def test_self_modification_digests_enforce_utf8_nfc_jcs_and_reject_nfc_collision() -> None:
+    """Digests de estado, proposta e auditoria B4 aplicam `UTF-8 -> NFC -> JCS` e rejeitam NaN/colisão NFC."""
+    state_nfc = {"parameters": {"meta.alpha": 42.5}, "note": "caf\u00e9"}
+    state_nfd = {"parameters": {"meta.alpha": 42.5}, "note": "cafe\u0301"}
+    expected_state_digest = hashlib.sha256(
+        SELF_MODIFICATION_STATE_DOMAIN + jcs_canonical_bytes(state_nfc)
+    ).hexdigest()
+    assert canonical_state_digest(state_nfc) == expected_state_digest
+    assert canonical_state_digest(state_nfd) == expected_state_digest
+
+    proposal_nfc = compute_proposal_digest(
+        proposal_id="prop-caf\u00e9-01",
+        target_domain="meta_controller.parameters",
+        parameter_updates={"meta.alpha": 45.0},
+        skill_updates={},
+        state_digest_before=expected_state_digest,
+        rationale="Ajuste calibrado de caf\u00e9.",
+        metadata={"origem": "sess\u00e3o"},
+    )
+    proposal_nfd = compute_proposal_digest(
+        proposal_id="prop-cafe\u0301-01",
+        target_domain="meta_controller.parameters",
+        parameter_updates={"meta.alpha": 45.0},
+        skill_updates={},
+        state_digest_before=expected_state_digest,
+        rationale="Ajuste calibrado de cafe\u0301.",
+        metadata={"origem": "sessa\u0303o"},
+    )
+    expected_proposal_payload = {
+        "schema_version": SELF_MODIFICATION_SCHEMA_VERSION,
+        "proposal_id": "prop-caf\u00e9-01",
+        "target_domain": "meta_controller.parameters",
+        "parameter_updates": {"meta.alpha": 45.0},
+        "skill_updates": {},
+        "state_digest_before": expected_state_digest,
+        "rationale": "Ajuste calibrado de caf\u00e9.",
+        "metadata": {"origem": "sess\u00e3o"},
+    }
+    expected_proposal_digest = hashlib.sha256(
+        SELF_MODIFICATION_DIGEST_DOMAIN + jcs_canonical_bytes(expected_proposal_payload)
+    ).hexdigest()
+    assert proposal_nfc == expected_proposal_digest
+    assert proposal_nfd == expected_proposal_digest
+
+    audit_nfc = _compute_audit_record_digest(
+        proposal_id="prop-caf\u00e9-01",
+        target_domain="meta_controller.parameters",
+        status=SelfModificationStatus.APPLIED,
+        applied=True,
+        rolled_back=False,
+        state_digest_before=expected_state_digest,
+        state_digest_after=expected_state_digest,
+        rollback_verified_bit_exact=None,
+        reason_code="APPLIED",
+        invariant_checks=(),
+        post_eval=None,
+        forensic_anchor_digest=None,
+        prev_record_digest=SELF_MODIFICATION_AUDIT_GENESIS_DIGEST,
+    )
+    audit_nfd = _compute_audit_record_digest(
+        proposal_id="prop-cafe\u0301-01",
+        target_domain="meta_controller.parameters",
+        status=SelfModificationStatus.APPLIED,
+        applied=True,
+        rolled_back=False,
+        state_digest_before=expected_state_digest,
+        state_digest_after=expected_state_digest,
+        rollback_verified_bit_exact=None,
+        reason_code="APPLIED",
+        invariant_checks=(),
+        post_eval=None,
+        forensic_anchor_digest=None,
+        prev_record_digest=SELF_MODIFICATION_AUDIT_GENESIS_DIGEST,
+    )
+    expected_audit_payload = {
+        "schema_version": SELF_MODIFICATION_SCHEMA_VERSION,
+        "proposal_id": "prop-caf\u00e9-01",
+        "target_domain": "meta_controller.parameters",
+        "status": SelfModificationStatus.APPLIED.value,
+        "applied": True,
+        "rolled_back": False,
+        "state_digest_before": expected_state_digest,
+        "state_digest_after": expected_state_digest,
+        "rollback_verified_bit_exact": None,
+        "reason_code": "APPLIED",
+        "invariant_checks": [],
+        "post_eval": None,
+        "forensic_anchor_digest": None,
+        "prev_record_digest": SELF_MODIFICATION_AUDIT_GENESIS_DIGEST,
+    }
+    expected_audit_digest = hashlib.sha256(
+        SELF_MODIFICATION_AUDIT_DOMAIN + jcs_canonical_bytes(expected_audit_payload)
+    ).hexdigest()
+    assert audit_nfc == expected_audit_digest
+    assert audit_nfd == expected_audit_digest
+
+    # Invariância NFC/NFD para 'ação' e correspondência exata com SHA-256(domain + JCS).
+    acao_nfc = {"k": unicodedata.normalize("NFC", "ação")}
+    acao_nfd = {"k": unicodedata.normalize("NFD", "ação")}
+    expected_acao_digest = hashlib.sha256(
+        SELF_MODIFICATION_STATE_DOMAIN + jcs_canonical_bytes(acao_nfc)
+    ).hexdigest()
+    assert canonical_state_digest(acao_nfc) == expected_acao_digest
+    assert canonical_state_digest(acao_nfd) == expected_acao_digest
+
+    # Controles negativos fail-closed: NaN, ±Inf, inteiros fora de [-2^53+1, 2^53-1], colisão NFC e chave não-string.
+    for non_finite in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ExperimentContractError) as exc_non_finite:
+            canonical_state_digest({"meta.alpha": non_finite})
+        assert exc_non_finite.value.reason == "invalid_jcs_non_finite_number"
+    max_safe_int = (1 << 53) - 1
+    for boundary_int in (-max_safe_int, max_safe_int):
+        boundary_state = {"counter": boundary_int}
+        assert (
+            canonical_state_digest(boundary_state)
+            == hashlib.sha256(
+                SELF_MODIFICATION_STATE_DOMAIN + jcs_canonical_bytes(boundary_state)
+            ).hexdigest()
+        )
+    for unsafe_int in (-(1 << 53), 1 << 53):
+        with pytest.raises(ExperimentContractError) as exc_unsafe_int:
+            canonical_state_digest({"counter": unsafe_int})
+        assert exc_unsafe_int.value.reason == "invalid_jcs_unsafe_integer"
+    with pytest.raises(ExperimentContractError) as exc_collision:
+        canonical_state_digest({"caf\u00e9": 1, "cafe\u0301": 2})
+    assert exc_collision.value.reason == "jcs_nfc_key_collision"
+    with pytest.raises(ExperimentContractError) as exc_key:
+        canonical_state_digest({1: "nao-string"})  # type: ignore[dict-item]
+    assert exc_key.value.reason == "invalid_jcs_object_key"
+    with pytest.raises(ExperimentContractError) as exc_prop_collision:
+        compute_proposal_digest(
+            proposal_id="prop-colisao",
+            target_domain="meta_controller.parameters",
+            parameter_updates={"caf\u00e9": 1, "cafe\u0301": 2},
+            skill_updates={},
+            state_digest_before=expected_state_digest,
+        )
+    assert exc_prop_collision.value.reason == "jcs_nfc_key_collision"

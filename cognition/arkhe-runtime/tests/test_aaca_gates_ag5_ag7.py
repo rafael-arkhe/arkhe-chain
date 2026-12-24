@@ -20,11 +20,11 @@ from arkhe_runtime.aaca_gates_ag5_ag7 import (
     AacaFamilyId,
     AacaGateId,
     AacaGateStatus,
-    AdversarialTestSpec,
+    AdversarialMechanismTest,
     Ag5TreeEvidence,
     Ag6SvmEvidence,
     Ag7UnsupervisedEvidence,
-    AlgorithmCard,
+    AlgorithmCardV1,
     EpistemicState,
     GateAG5Protocol,
     GateAG5TreeEnsembles,
@@ -33,8 +33,8 @@ from arkhe_runtime.aaca_gates_ag5_ag7 import (
     GateAG7Protocol,
     GateAG7UnsupervisedLatent,
     IdentifiabilityTestSpec,
-    ImpossibilityBoundSpec,
-    ImpossibilityBoundType,
+    ImpossibilityBound,
+    ImpossibilityBoundKind,
     UnsupervisedPipelineDescriptor,
     _build_verdict,
     _canonical_digest,
@@ -64,27 +64,30 @@ def _make_card(
     claimed_epistemic_state: EpistemicState | None = None,
     formal_proof_ref: str | None = None,
     inferred_from_gate: str | None = None,
-) -> AlgorithmCard:
-    return AlgorithmCard(
-        algorithm_id=algorithm_id,
-        family_id=family_id,
-        gate_id=gate_id,
-        invariant_statement=f"Invariante operacional verificado para {algorithm_id.value}",
-        invariant_derivation="Derivado via análise de estabilidade, margem e cobertura sob shift.",
+) -> AlgorithmCardV1:
+    return AlgorithmCardV1(
+        algorithm_id=algorithm_id.value,
+        family=family_id,
+        admission_gate=gate_id,
+        problem_class="tabular_structured_and_latent_estimation",
+        inductive_bias="regularizacao_explicita_e_fronteira_controlada",
+        invariant_derivation=(
+            f"Invariante operacional verificado para {algorithm_id.value}: "
+            "derivado via análise de estabilidade, margem e cobertura sob shift."
+        ),
         failure_modes=("shift_distribuicao", "colapso_identificabilidade"),
-        adversarial_test=AdversarialTestSpec(
-            name=f"adv_{algorithm_id.value.lower()}",
+        adversarial_test=AdversarialMechanismTest(
+            test_name=f"adv_{algorithm_id.value.lower()}",
             mechanism_removed=mechanism_removed,
             expected_failure="degradacao_detectada_fail_closed",
         ),
-        impossibility_bound=ImpossibilityBoundSpec(
-            bound_type=ImpossibilityBoundType.PAC,
+        impossibility_bound=ImpossibilityBound(
+            kind=ImpossibilityBoundKind.PAC,
             statement="n >= O((d + log(1/delta)) / eps^2)",
-            required_sample_size=required_n,
-            observed_sample_size=observed_n,
+            sample_complexity_condition="n >= min_samples_n",
+            min_samples_n=required_n,
+            observed_samples_n=observed_n,
         ),
-        problem_class="tabular_structured_and_latent_estimation",
-        inductive_bias="regularizacao_explicita_e_fronteira_controlada",
         claimed_epistemic_state=claimed_epistemic_state,
         formal_proof_ref=formal_proof_ref,
         inferred_from_gate=inferred_from_gate,
@@ -704,7 +707,7 @@ def test_ag5_ag7_canonical_digest_rejects_untyped_objects_fail_closed() -> None:
     assert _canonical_digest(nfc_payload) == sha256_jcs_canonical(nfc_payload)
     assert _canonical_digest(nfd_payload) == _canonical_digest(nfc_payload)
 
-    # 4. Colisão de chaves após NFC deve falhar fechado
+    # 4. Colisão de chaves após NFC e números não finitos devem falhar fechado
     with pytest.raises(ExperimentContractError) as exc_collision:
         _canonical_digest(
             {
@@ -713,6 +716,10 @@ def test_ag5_ag7_canonical_digest_rejects_untyped_objects_fail_closed() -> None:
             }
         )
     assert exc_collision.value.reason == "jcs_nfc_key_collision"
+
+    with pytest.raises(ExperimentContractError) as exc_nf:
+        _canonical_digest({"score": float("nan")})
+    assert exc_nf.value.reason == "invalid_jcs_non_finite_number"
 
     # 5. AACA-I2: `mechanism_removed` vazio falha deterministicamente no portão A-G5
     gate_ag5 = GateAG5TreeEnsembles()

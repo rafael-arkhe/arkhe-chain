@@ -14,7 +14,14 @@ import torch.nn as nn
 
 from deepinfer import AttrDict, envs
 from deepinfer.config import ModelConfig
-from deepinfer.hugging_face import HFCoverage
+from deepinfer.hugging_face import (
+    HFCoverage,
+    assert_not_pickle_artifact,
+    assert_not_pickle_file,
+)
+from deepinfer.hugging_face import (
+    UnsafePickleArtifactError as UnsafePickleArtifactError,
+)
 from deepinfer.logger import init_logger
 from deepinfer.model_executor.eplb import resolve_num_extra_experts
 from deepinfer.model_executor.models import ModelRegistry
@@ -62,10 +69,24 @@ def checkpoint_load_watchdog(timeout: int = 30 * 60) -> Generator[None, None, No
         done.set()
 
 
+def _guard_model_source_against_pickle(model_source: str | os.PathLike[str]) -> None:
+    """Rejeita em modo fail-closed arquivos/shards `.pkl`/`.pickle` ou pickle disfarçado no diretório do modelo."""
+    assert_not_pickle_artifact(model_source, b"")
+    candidate = Path(os.fspath(model_source))
+    if candidate.is_file():
+        assert_not_pickle_file(candidate)
+        return
+    if candidate.is_dir():
+        for entry in sorted(candidate.iterdir()):
+            if entry.is_file():
+                assert_not_pickle_file(entry)
+
+
 def get_model(
     model_config: ModelConfig,
     skip_load: bool = False,
 ) -> nn.Module:
+    _guard_model_source_against_pickle(model_config.model)
     if model_config.expected_model_digest is not None:
         from deepinfer.hugging_face import ModelDigestError, verify_hf_model_digest
 
@@ -150,6 +171,10 @@ def load_hf_checkpoint(
 ) -> None:
     """Validate parameter coverage and shapes, then load the planned HF weights."""
     from deepinfer.hugging_face import load_covered_params, model_params, validate_hf_shapes
+
+    _guard_model_source_against_pickle(hf_dir)
+    for shard in sorted(set(hf_coverage.weight_map.values())):
+        assert_not_pickle_file(hf_dir / shard)
 
     params = model_params(gpt)
     coverage = hf_coverage

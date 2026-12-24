@@ -3,9 +3,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import * as Tabs from '@radix-ui/react-tabs';
+import { triggerBlobDownload } from '@arkhe/offline-web-policy/blob-download';
 import { CopyButton } from './copy-button';
 import { Notice } from './ui';
-import { triggerBlobDownload } from '@/lib/audit-client';
 
 type WasmModule = {
   default: () => Promise<unknown>;
@@ -244,8 +244,11 @@ export function SolanaSwapVerifier() {
 
   function downloadResultJson() {
     if (!formattedResult) return;
-    const blob = new Blob([`${formattedResult}\n`], { type: 'application/json' });
-    triggerBlobDownload(blob, buildSolanaSwapExportFilename(receiptId));
+    triggerBlobDownload(
+      `${formattedResult}\n`,
+      'application/json',
+      buildSolanaSwapExportFilename(receiptId),
+    );
   }
 
   async function runWasmCompile() {

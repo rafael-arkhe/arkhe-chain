@@ -67,6 +67,24 @@ _PQC_SLH_DSA_ALIASES = frozenset(
     }
 )
 
+SOFTSPACE2_MANIFEST_REL_PATH = "docs/contracts/SOFTSPACE2-MANIFEST.sha256"
+SOFTSPACE2_SCOPED_FILES: tuple[str, ...] = (
+    "architecture-registry.toml",
+    "cognition/arkhe-runtime/arkhe_runtime/episodic_memory.py",
+    "cognition/arkhe-runtime/arkhe_runtime/softspace2_governance.py",
+    "cognition/arkhe-runtime/arkhe_runtime/softspace2_kv_lifecycle.py",
+    "cognition/arkhe-runtime/arkhe_runtime/softspace2_phase0.py",
+    "docs/contracts/SOFTSPACE2-CORE-CONTRACT.md",
+    "evidence/arkhe-wormgraph/src/akg_mmr.rs",
+    "formal/spec/Softspace2KvLifecycle.cfg",
+    "formal/spec/Softspace2KvLifecycle.tla",
+    "scripts/source_manifest.py",
+    "scripts/verify_softspace2_contract.py",
+)
+SCOPED_MANIFESTS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "softspace2": (SOFTSPACE2_MANIFEST_REL_PATH, SOFTSPACE2_SCOPED_FILES),
+}
+
 
 def files(root, *, exclude: Path | None = None):
     exclude_resolved = exclude.resolve() if exclude is not None else None
@@ -157,6 +175,68 @@ def build_manifest_signature_metadata(
     }
 
 
+def verify_scoped_manifest(
+    base_root: Path,
+    manifest_rel_path: str,
+    scoped_files: tuple[str, ...],
+    *,
+    write: bool = False,
+) -> tuple[Path, int]:
+    """Gera (se write=True) e verifica um manifesto escopado sobre conjunto fechado de arquivos."""
+    root_resolved = base_root.resolve()
+    manifest = (root_resolved / manifest_rel_path).resolve()
+    if not manifest.is_relative_to(root_resolved):
+        raise SystemExit("FAIL manifest path leaves component")
+
+    expected_names = tuple(sorted(scoped_files))
+    expected_set = set(expected_names)
+
+    if write:
+        lines: list[str] = []
+        for rel_name in expected_names:
+            path = (root_resolved / rel_name).resolve()
+            if not path.is_relative_to(root_resolved):
+                raise SystemExit("FAIL manifest path leaves component")
+            if path.is_relative_to(ROOT / "ops/local") or path.is_relative_to(
+                root_resolved / "ops/local"
+            ):
+                raise SystemExit("FAIL local credentials in source manifest")
+            if not path.is_file():
+                raise SystemExit("FAIL missing scoped source file: " + rel_name)
+            lines.append(f"{digest(path)}  {rel_name}\n")
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        manifest.write_text("".join(lines), encoding="utf-8")
+
+    if not manifest.is_file():
+        raise SystemExit(f"FAIL manifest_file_not_found: {manifest_rel_path}")
+
+    seen: set[str] = set()
+    for raw_line in manifest.read_text(encoding="utf-8").splitlines():
+        if "  " not in raw_line:
+            raise SystemExit("FAIL malformed manifest line")
+        expected, name = raw_line.split("  ", 1)
+        if name in seen:
+            raise SystemExit("FAIL duplicate manifest entry: " + name)
+        seen.add(name)
+        path = (root_resolved / name).resolve()
+        if not path.is_relative_to(root_resolved):
+            raise SystemExit("FAIL manifest path leaves component")
+        if path.is_relative_to(ROOT / "ops/local") or path.is_relative_to(
+            root_resolved / "ops/local"
+        ):
+            raise SystemExit("FAIL local credentials in source manifest")
+        if name not in expected_set:
+            raise SystemExit("FAIL unexpected scoped manifest entries: " + name)
+        if not path.is_file() or digest(path) != expected:
+            raise SystemExit("FAIL source identity: " + name)
+
+    missing = sorted(expected_set - seen)
+    if missing:
+        raise SystemExit("FAIL missing scoped manifest entries: " + ", ".join(missing))
+
+    return manifest, len(seen)
+
+
 def main(argv: list[str] | None = None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--write", action="store_true")
@@ -165,6 +245,15 @@ def main(argv: list[str] | None = None):
         type=Path,
         default=None,
         help="Diretório raiz opcional para gerar/verificar um único MANIFEST.sha256.",
+    )
+    parser.add_argument(
+        "--scope",
+        choices=sorted(SCOPED_MANIFESTS.keys()),
+        default=None,
+        help=(
+            "Escopo nomeado opcional para gerar/verificar um manifesto fechado "
+            "(ex.: softspace2 -> docs/contracts/SOFTSPACE2-MANIFEST.sha256)."
+        ),
     )
     parser.add_argument(
         "--emit-metadata",
@@ -188,49 +277,72 @@ def main(argv: list[str] | None = None):
         help="Algoritmo de assinatura associado ao manifesto (padrão: ed25519).",
     )
     args = parser.parse_args(argv)
-    roots = (
-        [args.root.resolve()]
-        if args.root is not None
-        else [
-            ROOT / "storage/sql",
-            ROOT / "verification",
-            ROOT,
-        ]
-    )
     emit_to_stdout = args.emit_metadata == "-"
     metadata_out_path = (
         None if args.emit_metadata is None or emit_to_stdout else Path(args.emit_metadata).resolve()
     )
     progress_stream = sys.stderr if emit_to_stdout else sys.stdout
 
-    # Refresh component identities first, then the root identity over their manifests.
     last_manifest: Path | None = None
-    for root in roots:
-        manifest = root / "MANIFEST.sha256"
-        last_manifest = manifest
-        if args.write:
-            paths = sorted(files(root, exclude=metadata_out_path))
-            manifest.write_text(
-                "".join(digest(p) + "  " + p.relative_to(root).as_posix() + "\n" for p in paths),
-                encoding="utf-8",
-            )
-        count = 0
-        for line in manifest.read_text(encoding="utf-8").splitlines():
-            expected, name = line.split("  ", 1)
-            path = (root / name).resolve()
-            if not path.is_relative_to(root.resolve()):
-                raise SystemExit("FAIL manifest path leaves component")
-            if path.is_relative_to(ROOT / "ops/local") or path.is_relative_to(
-                root.resolve() / "ops/local"
-            ):
-                raise SystemExit("FAIL local credentials in source manifest")
-            if not path.is_file() or digest(path) != expected:
-                raise SystemExit("FAIL source identity: " + name)
-            count += 1
-        label = (
-            str(root.relative_to(ROOT) if root != ROOT else ".") if args.root is None else str(root)
+    if args.scope is not None:
+        base_root = args.root.resolve() if args.root is not None else ROOT
+        manifest_rel_path, scoped_files = SCOPED_MANIFESTS[args.scope]
+        manifest, count = verify_scoped_manifest(
+            base_root,
+            manifest_rel_path,
+            scoped_files,
+            write=args.write,
         )
-        print("PASS source manifest " + label + ": " + str(count) + " files", file=progress_stream)
+        last_manifest = manifest
+        print(
+            f"PASS source manifest scope={args.scope} ({manifest_rel_path}): {count} files",
+            file=progress_stream,
+        )
+    else:
+        roots = (
+            [args.root.resolve()]
+            if args.root is not None
+            else [
+                ROOT / "storage/sql",
+                ROOT / "verification",
+                ROOT,
+            ]
+        )
+
+        # Refresh component identities first, then the root identity over their manifests.
+        for root in roots:
+            manifest = root / "MANIFEST.sha256"
+            last_manifest = manifest
+            if args.write:
+                paths = sorted(files(root, exclude=metadata_out_path))
+                manifest.write_text(
+                    "".join(
+                        digest(p) + "  " + p.relative_to(root).as_posix() + "\n" for p in paths
+                    ),
+                    encoding="utf-8",
+                )
+            count = 0
+            for line in manifest.read_text(encoding="utf-8").splitlines():
+                expected, name = line.split("  ", 1)
+                path = (root / name).resolve()
+                if not path.is_relative_to(root.resolve()):
+                    raise SystemExit("FAIL manifest path leaves component")
+                if path.is_relative_to(ROOT / "ops/local") or path.is_relative_to(
+                    root.resolve() / "ops/local"
+                ):
+                    raise SystemExit("FAIL local credentials in source manifest")
+                if not path.is_file() or digest(path) != expected:
+                    raise SystemExit("FAIL source identity: " + name)
+                count += 1
+            label = (
+                str(root.relative_to(ROOT) if root != ROOT else ".")
+                if args.root is None
+                else str(root)
+            )
+            print(
+                "PASS source manifest " + label + ": " + str(count) + " files",
+                file=progress_stream,
+            )
 
     if args.emit_metadata is not None:
         if last_manifest is None:

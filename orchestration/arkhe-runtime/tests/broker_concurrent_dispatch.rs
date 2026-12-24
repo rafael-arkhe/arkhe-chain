@@ -805,3 +805,283 @@ async fn provider_failure_leaves_slot_uncertain_without_retrying() {
     role_handle.abort();
     provider_handle.abort();
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn ap2_role_connector_enforces_shared_http_egress_controls() {
+    use arkhe_runtime_client::http_egress::MAX_HTTP_RESPONSE_BYTES;
+    use axum::{
+        http::{header, HeaderMap, StatusCode},
+        routing::{any, post},
+        Router,
+    };
+    use std::sync::atomic::AtomicBool;
+
+    // 1. Rejeita destinos de metadados/link-local, userinfo e http externo (anti-SSRF).
+    for forbidden_url in [
+        "https://169.254.169.254/latest/meta-data/",
+        "http://169.254.169.254/latest/meta-data/",
+        "https://metadata.google.internal/computeMetadata/v1/",
+        "https://[fe80::1]/ap2",
+        "https://user:pass@ap2.example.com",
+        "http://ap2.example.com",
+    ] {
+        assert!(
+            HttpAp2RoleConnector::new(forbidden_url, TEST_AP2_DELEGATION_KEY.to_vec()).is_err(),
+            "HttpAp2RoleConnector deve rejeitar {forbidden_url}"
+        );
+    }
+
+    // 2. Servidor loopback para validar HTTP 302 sem vazamento de Authorization e corpo > 2 MiB.
+    let redirect_hits = Arc::new(AtomicUsize::new(0));
+    let auth_leaked = Arc::new(AtomicBool::new(false));
+    let hits_clone = Arc::clone(&redirect_hits);
+    let leaked_clone = Arc::clone(&auth_leaked);
+
+    let app = Router::new()
+        .route(
+            "/redirect/v1/ap2/challenge",
+            post(|| async {
+                (
+                    StatusCode::FOUND,
+                    [(header::LOCATION, "/redirect-target")],
+                    "redirecting",
+                )
+            }),
+        )
+        .route(
+            "/redirect-target",
+            any(move |headers: HeaderMap| {
+                let hits = Arc::clone(&hits_clone);
+                let leaked = Arc::clone(&leaked_clone);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    if headers.contains_key(header::AUTHORIZATION) {
+                        leaked.store(true, Ordering::SeqCst);
+                    }
+                    (StatusCode::OK, "leaked")
+                }
+            }),
+        )
+        .route(
+            "/oversized/v1/ap2/challenge",
+            post(|| async {
+                let body = format!(
+                    r#"{{"nonce":"n","expires_at":1,"padding":"{}"}}"#,
+                    "a".repeat(MAX_HTTP_RESPONSE_BYTES + 1024)
+                );
+                (StatusCode::OK, body)
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let redirect_connector = HttpAp2RoleConnector::new(
+        format!("http://{addr}/redirect"),
+        TEST_AP2_DELEGATION_KEY.to_vec(),
+    )
+    .unwrap();
+    let redirect_err = redirect_connector
+        .request_challenge("tenant-egress")
+        .await
+        .expect_err("HTTP 302 no conector AP2 deve ser rejeitado sem seguir redirecionamento");
+    assert!(
+        redirect_err.contains("302"),
+        "esperado erro HTTP 302, obtido: {redirect_err}"
+    );
+    assert_eq!(redirect_hits.load(Ordering::SeqCst), 0);
+    assert!(!auth_leaked.load(Ordering::SeqCst));
+
+    let oversized_connector = HttpAp2RoleConnector::new(
+        format!("http://{addr}/oversized"),
+        TEST_AP2_DELEGATION_KEY.to_vec(),
+    )
+    .unwrap();
+    let oversized_err = oversized_connector
+        .request_challenge("tenant-egress")
+        .await
+        .expect_err("resposta > 2 MiB no conector AP2 deve ser rejeitada");
+    assert!(
+        oversized_err.contains("exceeds maximum size limit"),
+        "esperado erro de limite de tamanho, obtido: {oversized_err}"
+    );
+
+    server.abort();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn http_ap2_role_connector_enforces_ssrf_no_redirect_and_bounded_body() {
+    use arkhe_runtime::portable_wer::MAX_HTTP_RESPONSE_BYTES;
+    use axum::http::{header, HeaderMap};
+    use std::sync::atomic::AtomicBool;
+
+    // 1. Fail-closed URL validation: reject non-loopback http://, metadata/link-local, and userinfo.
+    for forbidden_url in [
+        "http://ap2-role.example.com",
+        "http://localhost.evil.com",
+        "https://169.254.169.254/latest/meta-data/",
+        "http://169.254.169.254/latest/meta-data/",
+        "https://user:pass@ap2-role.example.com",
+    ] {
+        assert!(
+            HttpAp2RoleConnector::new(forbidden_url, TEST_AP2_DELEGATION_KEY.to_vec()).is_err(),
+            "HttpAp2RoleConnector::new must reject {forbidden_url}"
+        );
+    }
+
+    // 2. Hostile loopback server testing HTTP 302 redirect (no Bearer HMAC leak) and >2 MiB body.
+    let redirect_hits = Arc::new(AtomicUsize::new(0));
+    let redirect_leaked_auth = Arc::new(AtomicBool::new(false));
+    let hits_clone = Arc::clone(&redirect_hits);
+    let leaked_clone = Arc::clone(&redirect_leaked_auth);
+
+    let redirect_app = Router::new()
+        .route(
+            "/v1/ap2/challenge",
+            post(|| async {
+                (
+                    StatusCode::FOUND,
+                    [(header::LOCATION, "/redirect-target")],
+                    "redirecting",
+                )
+            }),
+        )
+        .route(
+            "/v1/ap2/attest",
+            post(|| async {
+                (
+                    StatusCode::FOUND,
+                    [(header::LOCATION, "/redirect-target")],
+                    "redirecting",
+                )
+            }),
+        )
+        .route(
+            "/redirect-target",
+            axum::routing::any(move |headers: HeaderMap| {
+                let hits = Arc::clone(&hits_clone);
+                let leaked = Arc::clone(&leaked_clone);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    if headers.contains_key(header::AUTHORIZATION) {
+                        leaked.store(true, Ordering::SeqCst);
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "role_id": "leaked",
+                            "nonce": "leaked",
+                            "issued_at": 1,
+                            "expires_at": 2
+                        })),
+                    )
+                }
+            }),
+        );
+    let redirect_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redirect_addr = redirect_listener.local_addr().unwrap();
+    let redirect_task = tokio::spawn(async move {
+        let _ = axum::serve(redirect_listener, redirect_app).await;
+    });
+
+    let redirect_connector = HttpAp2RoleConnector::new(
+        format!("http://{redirect_addr}"),
+        TEST_AP2_DELEGATION_KEY.to_vec(),
+    )
+    .expect("loopback redirect test connector must construct");
+    let ch_err = redirect_connector
+        .request_challenge("tenant-sec")
+        .await
+        .expect_err("HTTP 302 on challenge must fail closed");
+    assert!(
+        ch_err.contains("302"),
+        "expected HTTP 302 challenge error, got: {ch_err}"
+    );
+    let attest_req = Ap2AttestRequest {
+        flow: Ap2Flow::Direct,
+        principal: "agent-sec".into(),
+        operation_id: Digest32([1u8; 32]),
+        policy_digest: Digest32([2u8; 32]),
+        closed_sd_jwt: "dummy.jwt.sig".into(),
+        open_sd_jwt: None,
+        checkout_jwt: "dummy.checkout.sig".into(),
+        now: 1_700_000_000,
+    };
+    let at_err = redirect_connector
+        .request_attestation("tenant-sec", &attest_req)
+        .await
+        .expect_err("HTTP 302 on attest must fail closed");
+    assert!(
+        at_err.contains("302"),
+        "expected HTTP 302 attest error, got: {at_err}"
+    );
+    assert_eq!(
+        redirect_hits.load(Ordering::SeqCst),
+        0,
+        "redirect target must never be contacted"
+    );
+    assert!(
+        !redirect_leaked_auth.load(Ordering::SeqCst),
+        "Bearer HMAC token must never leak across HTTP 302 redirect"
+    );
+
+    // 3. Oversized (>2 MiB) response body must be rejected without unbounded allocation.
+    let oversized_app = Router::new()
+        .route(
+            "/v1/ap2/challenge",
+            post(|| async {
+                let pad = "a".repeat(MAX_HTTP_RESPONSE_BYTES + 1024);
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "role_id": "oversized",
+                        "nonce": pad,
+                        "issued_at": 1,
+                        "expires_at": 2
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/v1/ap2/attest",
+            post(|| async {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "e".repeat(MAX_HTTP_RESPONSE_BYTES + 1024),
+                )
+            }),
+        );
+    let oversized_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let oversized_addr = oversized_listener.local_addr().unwrap();
+    let oversized_task = tokio::spawn(async move {
+        let _ = axum::serve(oversized_listener, oversized_app).await;
+    });
+
+    let oversized_connector = HttpAp2RoleConnector::new(
+        format!("http://{oversized_addr}"),
+        TEST_AP2_DELEGATION_KEY.to_vec(),
+    )
+    .expect("loopback oversized test connector must construct");
+    let oversized_ch_err = oversized_connector
+        .request_challenge("tenant-sec")
+        .await
+        .expect_err("oversized 200 challenge body > 2 MiB must be rejected");
+    assert!(
+        oversized_ch_err.contains("maximum size limit"),
+        "expected bounded-body size limit error on challenge, got: {oversized_ch_err}"
+    );
+    let oversized_at_err = oversized_connector
+        .request_attestation("tenant-sec", &attest_req)
+        .await
+        .expect_err("oversized 500 attest body > 2 MiB must be rejected");
+    assert!(
+        oversized_at_err.contains("maximum size limit"),
+        "expected bounded-body size limit error on attest, got: {oversized_at_err}"
+    );
+
+    redirect_task.abort();
+    oversized_task.abort();
+}

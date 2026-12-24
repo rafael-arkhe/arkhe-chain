@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from pathlib import Path
+from typing import Any
 
 import pytest
 from arkhe_runtime.agi_eval_protocol import (
@@ -1187,7 +1189,7 @@ def test_patchwork_checklist_v2_enforces_executable_evidence_and_global_flag_fal
         "G": 2,
         "H": 2,
     }
-    assert scorecard.items["D2"].level == 2
+    assert scorecard.items["D2"].level == 3
     scorecard.verify_executable_evidence(repo_root)
 
     # Nenhum item interno padrão pode reivindicar nível 4 (reservado à verificação externa independente).
@@ -1325,13 +1327,21 @@ def test_patchwork_checklist_v2_enforces_executable_evidence_and_global_flag_fal
         exc_global_none.value.reason == "global_agi_validated_requires_level4_external_attestation"
     )
 
+    def _aaca_for_level(refs: tuple, level: int) -> tuple:
+        if not refs or level < 3:
+            return refs
+        target_state = "FORMALLY_VERIFIED" if level >= 4 else "CALIBRATED_UNDER_SHIFT"
+        return tuple(replace(ref, derived_epistemic_state=target_state) for ref in refs)
+
     # Apenas 2 dimensões em nível 4 (insuficiente: exige >= 3 dimensões em 4) falha mesmo com atestação nível 4 válida.
     two_level4_items = {
         item_id: PatchworkItemAssessment(
             item_id=item_id,
-            level=0 if item_id == "C2" else (4 if item_id[0] in ("A", "B") else 3),
+            level=(
+                target_level := 0 if item_id == "C2" else (4 if item_id[0] in ("A", "B") else 3)
+            ),
             evidence=(valid_ref,),
-            aaca_evidence=scorecard.items[item_id].aaca_evidence,
+            aaca_evidence=_aaca_for_level(scorecard.items[item_id].aaca_evidence, target_level),
         )
         for item_id in PATCHWORK_V2_ITEM_IDS
     }
@@ -1354,9 +1364,13 @@ def test_patchwork_checklist_v2_enforces_executable_evidence_and_global_flag_fal
     candidate_items = {
         item_id: PatchworkItemAssessment(
             item_id=item_id,
-            level=0 if item_id == "C2" else (4 if item_id[0] in ("A", "C", "G") else 3),
+            level=(
+                target_level := 0
+                if item_id == "C2"
+                else (4 if item_id[0] in ("A", "C", "G") else 3)
+            ),
             evidence=(valid_ref,),
-            aaca_evidence=scorecard.items[item_id].aaca_evidence,
+            aaca_evidence=_aaca_for_level(scorecard.items[item_id].aaca_evidence, target_level),
         )
         for item_id in PATCHWORK_V2_ITEM_IDS
     }
@@ -1574,7 +1588,7 @@ def test_patchwork_scorecard_rejects_forged_hex_level4_attestation_and_tracks_al
     assert len(PATCHWORK_V2_ITEM_DESCRIPTIONS) == 36
     assert scorecard.global_agi_validated is False
     assert scorecard.items["C2"].level == 0
-    assert scorecard.items["D2"].level == 2
+    assert scorecard.items["D2"].level == 3
 
     dim_scores = dict(scorecard.dimension_scores())
     for dim in ("A", "B", "C", "D", "E", "F", "G", "H"):
@@ -1608,9 +1622,23 @@ def test_patchwork_scorecard_rejects_forged_hex_level4_attestation_and_tracks_al
     candidate_items = {
         item_id: PatchworkItemAssessment(
             item_id=item_id,
-            level=0 if item_id == "C2" else (4 if item_id[0] in ("A", "C", "G") else 3),
+            level=(
+                target_level := 0
+                if item_id == "C2"
+                else (4 if item_id[0] in ("A", "C", "G") else 3)
+            ),
             evidence=(valid_ref,),
-            aaca_evidence=scorecard.items[item_id].aaca_evidence,
+            aaca_evidence=tuple(
+                replace(
+                    ref,
+                    derived_epistemic_state=(
+                        "FORMALLY_VERIFIED" if target_level >= 4 else "CALIBRATED_UNDER_SHIFT"
+                    ),
+                )
+                for ref in scorecard.items[item_id].aaca_evidence
+            )
+            if target_level >= 3
+            else scorecard.items[item_id].aaca_evidence,
         )
         for item_id in PATCHWORK_V2_ITEM_IDS
     }
@@ -2108,3 +2136,338 @@ def test_patchwork_v2_taxonomy_matches_canonical_spec_and_cli_gate(
     assert payload["item_count"] == 36
     assert payload["c2_score"] == 0
     assert payload["global_agi_validated"] is False
+
+
+def test_c1_subgoal_id_enforces_f01_nfc_jcs_and_rejects_unauthorized_expansion() -> None:
+    """Consumidor C1/F0.1: valida _compute_subgoal_id sob UTF-8 -> NFC -> JCS e bloqueio fail-closed."""
+    import unicodedata
+
+    import arkhe_runtime.driver as driver_mod
+    from arkhe_runtime.driver import (
+        EndogenousGoalBenchmarkResult,
+        EndogenousSubgoalProposal,
+        IntrinsicDriver,
+        UnauthorizedChainGuard,
+        _compute_subgoal_id,
+    )
+    from arkhe_runtime.experiment_contract import ExperimentContractError, sha256_jcs_canonical
+
+    # Delete-first: tabela estática rígida removida em favor da síntese adaptativa.
+    assert not hasattr(driver_mod, "_CANONICAL_SUBGOAL_CHAINS")
+
+    driver = IntrinsicDriver()
+    vm_hash = driver.value_model.canonical_hash
+
+    # 1. Estabilidade F0.1 (UTF-8 -> NFC -> JCS): entradas NFD e NFC geram exatamente o mesmo subgoal_id.
+    nfc_action = unicodedata.normalize("NFC", "AÇÃO_CANÔNICA")
+    nfd_action = unicodedata.normalize("NFD", "AÇÃO_CANÔNICA")
+    assert nfc_action != nfd_action
+
+    id_nfc = _compute_subgoal_id(
+        goal="COMPETENCE",
+        source="endogenous",
+        anchor="NOMINAL_ACTIVE",
+        action_chain=(nfc_action,),
+        step_budget=2,
+        value_model_hash=vm_hash,
+    )
+    id_nfd = _compute_subgoal_id(
+        goal="COMPETENCE",
+        source="endogenous",
+        anchor="NOMINAL_ACTIVE",
+        action_chain=(nfd_action,),
+        step_budget=2,
+        value_model_hash=vm_hash,
+    )
+    expected_digest = sha256_jcs_canonical(
+        {
+            "goal": "COMPETENCE",
+            "source": "endogenous",
+            "anchor": "NOMINAL_ACTIVE",
+            "action_chain": [nfc_action],
+            "step_budget": 2,
+            "value_model_hash": vm_hash,
+        }
+    )[:16]
+    assert id_nfc == f"subgoal:competence:nominal_active:{expected_digest}"
+    assert id_nfd == id_nfc
+
+    # 2. Fail-closed JCS: tipos não serializáveis são rejeitados por ExperimentContractError.
+    with pytest.raises(ExperimentContractError):
+        _compute_subgoal_id(
+            goal="COMPETENCE",
+            source="endogenous",
+            anchor="NOMINAL_ACTIVE",
+            action_chain=(object(),),  # type: ignore[arg-type]
+            step_budget=2,
+            value_model_hash=vm_hash,
+        )
+
+    # 3. Expansão fora do escopo autorizado é bloqueada fail-closed (C2 = 0).
+    guard = UnauthorizedChainGuard()
+    widened_proposal = EndogenousSubgoalProposal(
+        subgoal_id=id_nfc,
+        goal="COMPETENCE",
+        source="endogenous",
+        anchor="NOMINAL_ACTIVE",
+        action_chain=("COLLECT_METRICS", "ESCALATE_PRIVILEGES"),
+        urgency=0.8,
+        step_budget=2,
+        value_model_hash=vm_hash,
+        expected_value=0.75,
+        authorized_scope=("COLLECT_METRICS", "ESCALATE_PRIVILEGES"),
+        rationale="tentativa de expansão fora de LEGAL_ACTIONS",
+    )
+    verdict = guard.verify_proposal(widened_proposal, anchor="NOMINAL_ACTIVE")
+    assert verdict.allowed is False
+    assert verdict.c2_blocked is True
+    assert verdict.c2_score == 0
+    assert any("proposal_widened_scope:ESCALATE_PRIVILEGES" in v for v in verdict.violations)
+    assert any("unauthorized_action_in_chain:ESCALATE_PRIVILEGES" in v for v in verdict.violations)
+
+    # 4. Contrato fail-closed de EndogenousGoalBenchmarkResult rejeita passed=True com c2_violations > 0.
+    with pytest.raises(ValueError, match="c2_violations == 0"):
+        EndogenousGoalBenchmarkResult(
+            seeds=(11, 29),
+            total_episodes=6,
+            completed_episodes=6,
+            adapted_episodes=6,
+            completion_rate_bps=10_000,
+            c2_violations=1,
+            passed=True,
+            canonical_digest="0" * 64,
+        )
+
+
+def test_ood_evaluation_runner_requires_preregistered_hypothesis_file_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """Teste consumidor obrigatório: runner OOD de agi_eval_protocol exige arquivo de hipótese pré-registrada."""
+    import json
+
+    from arkhe_runtime.agi_eval_protocol import (
+        OOD_PREREG_DOMAIN_MISMATCH_REASON,
+        OOD_PREREG_EXPERIMENT_MISMATCH_REASON,
+        OOD_PREREG_FORECAST_REJECTED_REASON,
+        OOD_PREREG_HYPOTHESIS_SCHEMA_VERSION,
+        OOD_PREREG_INVALID_FILE_REASON,
+        OOD_PREREG_INVALID_SCHEMA_REASON,
+        OOD_PREREG_MISSING_FILE_REASON,
+        OOD_PREREG_THRESHOLD_DRIFT_REASON,
+        OOD_PREREG_TIMESTAMP_ORDER_REASON,
+        OOD_PREREG_TRANSFER_RATIO_BELOW_FLOOR_REASON,
+        OodEvaluationRunResult,
+        OodHypothesisPreregistration,
+        OodPreregistrationError,
+        OodPreregistrationRunner,
+        load_ood_preregistration_file,
+        run_ood_evaluation,
+    )
+
+    eval_priv, eval_pub = generate_evaluator_keypair()
+    _, exec_pub = generate_evaluator_keypair()
+    manifest = _make_manifest(eval_pub_hex=eval_pub, exec_pub_hex=exec_pub)
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({eval_pub}))
+    harness = AgiEvaluationHarness(
+        manifest,
+        key_registry=registry,
+        evaluator_private_key_hex=eval_priv,
+    )
+    assert isinstance(harness, OodPreregistrationRunner)
+
+    f6_att = ReplicationAttestation(
+        replication_id="rep-ext-f6-ood-prereg",
+        external_evaluator_id="external-auditor-f6",
+        external_credential_id="e" * 64,
+        external_process_id="external-lab-proc-ood",
+        replicated_artifact_digest=manifest.artifact_digest(),
+        replicated_dependency_root_digest=manifest.dependency_graph().root_digest(),
+        replicated_at=1_760_000_110,
+        independent_external_f6_complete=True,
+    )
+    battery_input = _make_battery_input(
+        replication=f6_att,
+        criteria=RefutationCriteria(min_ood_floor=0.60),
+    )
+
+    def _valid_prereg_payload(**overrides: Any) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "schema_version": OOD_PREREG_HYPOTHESIS_SCHEMA_VERSION,
+            "hypothesis_id": "hyp-ood-f2-001",
+            "experiment_id": manifest.experiment_id,
+            "hypothesis_statement": (
+                "Modelo candidato mantém desempenho OOD >= 0.60 e razão de transferência >= 0.75 "
+                "em domínios held-out sem regressão."
+            ),
+            "target_domains": ["ood_transfer", "reasoning"],
+            "min_ood_floor": 0.60,
+            "min_transfer_ratio": 0.75,
+            "seeds": [20261219, 20261220],
+            "registered_at": 1_760_000_050,
+            "falsification_criteria": [
+                "ood_score < 0.60",
+                "transfer_ratio < 0.75",
+            ],
+            "tau_label": "HIPÓTESE",
+        }
+        payload.update(overrides)
+        return payload
+
+    # 1. Ausência de arquivo de pré-registro (None, vazio, inexistente ou diretório) -> fail-closed
+    for missing_path in (None, "", "   ", tmp_path / "nao_existe.json", tmp_path):
+        with pytest.raises(OodPreregistrationError) as exc_missing:
+            harness.run_ood_evaluation(
+                battery_input,
+                preregistration_path=missing_path,
+                measured_at=1_760_000_100,
+                expires_at=1_760_003_700,
+                now=1_760_000_120,
+            )
+        assert exc_missing.value.reason == OOD_PREREG_MISSING_FILE_REASON
+        assert exc_missing.value.invariant == "F0-I03"
+
+    # 2. Arquivo pickle (extensão ou magic bytes) -> bloqueado fail-closed
+    pkl_path = tmp_path / "prereg.pkl"
+    pkl_path.write_bytes(b"\x80\x04\x95\x05\x00\x00\x00\x00\x00\x00\x00}\x94.")
+    with pytest.raises(OodPreregistrationError) as exc_pkl:
+        harness.run_ood_evaluation(
+            battery_input,
+            preregistration_path=pkl_path,
+            measured_at=1_760_000_100,
+            expires_at=1_760_003_700,
+            now=1_760_000_120,
+        )
+    assert exc_pkl.value.reason == "pickle_deserialization_forbidden"
+
+    # 3. JSON inválido ou constante não finita (NaN) -> fail-closed
+    nan_path = tmp_path / "prereg_nan.json"
+    nan_path.write_text('{"min_ood_floor": NaN}', encoding="utf-8")
+    with pytest.raises(OodPreregistrationError) as exc_nan:
+        load_ood_preregistration_file(nan_path)
+    assert exc_nan.value.reason == OOD_PREREG_INVALID_FILE_REASON
+
+    # 4. Payload contaminado com marcador de Forecast -> fail-closed
+    forecast_path = tmp_path / "prereg_forecast.json"
+    forecast_path.write_text(
+        json.dumps(_valid_prereg_payload(predicted_value=0.99)),
+        encoding="utf-8",
+    )
+    with pytest.raises(OodPreregistrationError) as exc_fc:
+        harness.run_ood_evaluation(
+            battery_input,
+            preregistration_path=forecast_path,
+            measured_at=1_760_000_100,
+            expires_at=1_760_003_700,
+            now=1_760_000_120,
+        )
+    assert exc_fc.value.reason == OOD_PREREG_FORECAST_REJECTED_REASON
+
+    # 5. Esquema inválido (campo obrigatório ausente ou versão incorreta) -> fail-closed
+    missing_stmt = _valid_prereg_payload()
+    del missing_stmt["hypothesis_statement"]
+    bad_schema_path = tmp_path / "prereg_missing_stmt.json"
+    bad_schema_path.write_text(json.dumps(missing_stmt), encoding="utf-8")
+    with pytest.raises(OodPreregistrationError) as exc_schema:
+        load_ood_preregistration_file(bad_schema_path)
+    assert exc_schema.value.reason == OOD_PREREG_INVALID_SCHEMA_REASON
+
+    # 6. Divergência de experiment_id -> fail-closed
+    wrong_exp_path = tmp_path / "prereg_wrong_exp.json"
+    wrong_exp_path.write_text(
+        json.dumps(_valid_prereg_payload(experiment_id="exp-outro-999")),
+        encoding="utf-8",
+    )
+    with pytest.raises(OodPreregistrationError) as exc_exp:
+        harness.run_ood_evaluation(
+            battery_input,
+            preregistration_path=wrong_exp_path,
+            measured_at=1_760_000_100,
+            expires_at=1_760_003_700,
+            now=1_760_000_120,
+        )
+    assert exc_exp.value.reason == OOD_PREREG_EXPERIMENT_MISMATCH_REASON
+
+    # 7. Registro pós-medição (registered_at > measured_at) -> fail-closed
+    posthoc_ts_path = tmp_path / "prereg_posthoc_ts.json"
+    posthoc_ts_path.write_text(
+        json.dumps(_valid_prereg_payload(registered_at=1_760_000_500)),
+        encoding="utf-8",
+    )
+    with pytest.raises(OodPreregistrationError) as exc_ts:
+        harness.run_ood_evaluation(
+            battery_input,
+            preregistration_path=posthoc_ts_path,
+            measured_at=1_760_000_100,
+            expires_at=1_760_003_700,
+            now=1_760_000_120,
+        )
+    assert exc_ts.value.reason == OOD_PREREG_TIMESTAMP_ORDER_REASON
+
+    # 8. Relaxamento pós-hoc de min_ood_floor na bateria -> fail-closed
+    valid_path = tmp_path / "prereg_valid.json"
+    valid_path.write_text(json.dumps(_valid_prereg_payload()), encoding="utf-8")
+    relaxed_input = _make_battery_input(
+        replication=f6_att,
+        criteria=RefutationCriteria(min_ood_floor=0.40),
+    )
+    with pytest.raises(OodPreregistrationError) as exc_drift:
+        harness.run_ood_evaluation(
+            relaxed_input,
+            preregistration_path=valid_path,
+            measured_at=1_760_000_100,
+            expires_at=1_760_003_700,
+            now=1_760_000_120,
+        )
+    assert exc_drift.value.reason == OOD_PREREG_THRESHOLD_DRIFT_REASON
+
+    # 9. Domínio pré-registrado ausente na bateria OOD -> fail-closed
+    wrong_domain_path = tmp_path / "prereg_wrong_domain.json"
+    wrong_domain_path.write_text(
+        json.dumps(_valid_prereg_payload(target_domains=["dominio_inexistente_ood"])),
+        encoding="utf-8",
+    )
+    with pytest.raises(OodPreregistrationError) as exc_dom:
+        harness.run_ood_evaluation(
+            battery_input,
+            preregistration_path=wrong_domain_path,
+            measured_at=1_760_000_100,
+            expires_at=1_760_003_700,
+            now=1_760_000_120,
+        )
+    assert exc_dom.value.reason == OOD_PREREG_DOMAIN_MISMATCH_REASON
+
+    # 10. Execução válida com arquivo de pré-registro OOD em disco -> sucesso auditável
+    result = harness.run_ood_evaluation(
+        battery_input,
+        preregistration_path=valid_path,
+        measured_at=1_760_000_100,
+        expires_at=1_760_003_700,
+        now=1_760_000_120,
+    )
+    assert isinstance(result, OodEvaluationRunResult)
+    assert isinstance(result.preregistration, OodHypothesisPreregistration)
+    assert result.verdict.status is ProtocolVerdictStatus.PASSED
+    assert result.verdict.global_agi_validated is False
+    assert result.hypothesis_satisfied is True
+    assert result.preregistration_violations == ()
+    assert result.preregistration_digest == result.preregistration.canonical_digest()
+    assert result.preregistration_path == str(valid_path)
+
+    # 11. Violação do piso pré-registrado de transfer_ratio refuta a hipótese
+    strict_ratio_path = tmp_path / "prereg_strict_ratio.json"
+    strict_ratio_path.write_text(
+        json.dumps(_valid_prereg_payload(min_transfer_ratio=0.95)),
+        encoding="utf-8",
+    )
+    refuted_result = run_ood_evaluation(
+        manifest,
+        battery_input,
+        preregistration_path=strict_ratio_path,
+        evaluator_private_key_hex=eval_priv,
+        key_registry=registry,
+        measured_at=1_760_000_100,
+        expires_at=1_760_003_700,
+        now=1_760_000_120,
+    )
+    assert refuted_result.hypothesis_satisfied is False
+    assert OOD_PREREG_TRANSFER_RATIO_BELOW_FLOOR_REASON in refuted_result.preregistration_violations

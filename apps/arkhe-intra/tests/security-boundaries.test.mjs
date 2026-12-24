@@ -27,10 +27,10 @@ test('failed logins for one account do not block another account', async () => {
   execFileSync(process.execPath, [fileURLToPath(new URL('../scripts/setup.mjs', import.meta.url))], {env:process.env,stdio:'pipe'});
   const {login}=await import('../lib/auth.mjs');
   const credentials=JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR,'credentials.json')));
-  for(let i=0;i<10;i++) assert.throws(()=>login('author@arkhe.local','synthetic-wrong'));
-  assert.throws(()=>login('author@arkhe.local','synthetic-wrong'), error=>error.status===429);
+  for(let i=0;i<10;i++) await assert.rejects(()=>login('author@arkhe.local','synthetic-wrong'));
+  await assert.rejects(()=>login('author@arkhe.local','synthetic-wrong'), error=>error.status===429);
   const other=credentials.find(c=>c.email==='owner@arkhe.local');
-  assert.equal(login(other.email,other.password).user.role,'owner');
+  assert.equal((await login(other.email,other.password)).user.role,'owner');
 });
 test('HTTP denies cross-author draft read, export, verification, listing and global audit', async () => {
   const {writeFileSync}=await import('node:fs');
@@ -44,7 +44,7 @@ test('HTTP denies cross-author draft read, export, verification, listing and glo
   const credential=credentials.find(c=>c.email==='author@arkhe.local');
   // Clear the prior test's lock for its synthetic account only.
   const {db}=await import('../lib/store.mjs');db().exec('DELETE FROM login_attempts');
-  const first=login(credential.email,credential.password), second=login('second@arkhe.local',credential.password);
+  const first=await login(credential.email,credential.password), second=await login('second@arkhe.local',credential.password);
   const {handle}=await import('../lib/http.mjs');
   async function call(path,token,method='GET',data) {
     return handle(new Request('http://127.0.0.1:3003/api/'+path,{method,headers:{Origin:'http://127.0.0.1:3003','Content-Type':'application/json',Cookie:'arkhe_session='+token},...(data?{body:JSON.stringify(data)}:{})}),path.split('/'));
@@ -118,7 +118,7 @@ test('DAST HTTP: auth and authorization fail-closed on protected and owner-only 
   db().exec('DELETE FROM login_attempts');
   const credentials = JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, 'credentials.json')));
   const authorCred = credentials.find(c => c.email === 'author@arkhe.local');
-  const authorSession = login(authorCred.email, authorCred.password);
+  const authorSession = await login(authorCred.email, authorCred.password);
 
   await withRealIntraHttpServer(async baseUrl => {
     // 1. Sem credenciais ou com cookie forjado -> 401 fail-closed
@@ -173,7 +173,7 @@ test('DAST HTTP: SSRF protection rejects internal, loopback, metadata and non-HT
   db().exec('DELETE FROM login_attempts');
   const credentials = JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, 'credentials.json')));
   const ownerCred = credentials.find(c => c.email === 'owner@arkhe.local');
-  const ownerSession = login(ownerCred.email, ownerCred.password);
+  const ownerSession = await login(ownerCred.email, ownerCred.password);
 
   const prevTenant = process.env.ARKHE_BILLING_TENANT_ID;
   process.env.ARKHE_BILLING_TENANT_ID = 'tenant-dast-test';
@@ -255,7 +255,7 @@ test('DAST HTTP: input validation rejects traversal, SQL/command/template inject
   db().exec('DELETE FROM login_attempts');
   const credentials = JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, 'credentials.json')));
   const ownerCred = credentials.find(c => c.email === 'owner@arkhe.local');
-  const ownerSession = login(ownerCred.email, ownerCred.password);
+  const ownerSession = await login(ownerCred.email, ownerCred.password);
 
   await withRealIntraHttpServer(async baseUrl => {
     const authHeaders = {
@@ -370,7 +370,7 @@ test('solana-swap rejects metadata, plaintext non-loopback, and credentialed gat
   const credentials = await ensureTestCredentials();
   db().exec('DELETE FROM login_attempts');
   const ownerCred = credentials.find(c => c.email === 'owner@arkhe.local');
-  const ownerSession = login(ownerCred.email, ownerCred.password);
+  const ownerSession = await login(ownerCred.email, ownerCred.password);
 
   const prevUrl = process.env.ARKHE_SOLANA_SWAP_GATEWAY_URL;
   const prevToken = process.env.ARKHE_SOLANA_SWAP_TOKEN;
@@ -457,7 +457,7 @@ test('solana-swap rejects 3xx redirects and oversized upstream responses', async
   const credentials = await ensureTestCredentials();
   db().exec('DELETE FROM login_attempts');
   const ownerCred = credentials.find(c => c.email === 'owner@arkhe.local');
-  const ownerSession = login(ownerCred.email, ownerCred.password);
+  const ownerSession = await login(ownerCred.email, ownerCred.password);
 
   let redirectedHit = false;
   const upstreamServer = createServer((req, res) => {
@@ -553,4 +553,413 @@ test('solana-swap rejects 3xx redirects and oversized upstream responses', async
     await new Promise(resolve => upstreamServer.close(resolve));
   }
 });
+
+test('test_assistant_route_propagates_request_signal_to_ask_ollama_and_releases_busy_lock', async () => {
+  const { chmodSync, existsSync, writeFileSync } = await import('node:fs');
+  const { login } = await import('../lib/auth.mjs');
+  const { db } = await import('../lib/store.mjs');
+  const { handle } = await import('../lib/http.mjs');
+
+  // 1. Contrato estático: POST /api/assistant deve propagar { signal: request.signal } para askOllama
+  const httpSrc = readFileSync(fileURLToPath(new URL('../lib/http.mjs', import.meta.url)), 'utf8');
+  assert.match(
+    httpSrc,
+    /askOllama\([^)]*,\s*\{\s*signal:\s*request\.signal\s*\}\)/,
+    'lib/http.mjs deve encaminhar { signal: request.signal } para askOllama()',
+  );
+
+  // 2. Teste de integração com executável fake de longa duração
+  const credentials = await ensureTestCredentials();
+  db().exec('DELETE FROM login_attempts');
+  const authorCred = credentials.find(c => c.email === 'author@arkhe.local');
+  const authorSession = login(authorCred.email, authorCred.password);
+
+  const startedMarker = join(process.env.ARKHE_INTRA_DATA_DIR, 'fake-ollama-started.pid');
+  const fakeProviderPath = join(process.env.ARKHE_INTRA_DATA_DIR, 'fake-ollama-provider.sh');
+  const fakeScript = [
+    '#!/bin/sh',
+    `exec "${process.execPath}" -e '`,
+    'const fs = require("node:fs");',
+    'let input = "";',
+    'process.stdin.setEncoding("utf8");',
+    'process.stdin.on("data", c => { input += c; });',
+    'process.stdin.on("end", () => {',
+    '  if (input.includes("SLOW_ABORT_TEST")) {',
+    `    fs.writeFileSync(${JSON.stringify(startedMarker)}, String(process.pid));`,
+    '    setInterval(() => {}, 1000);',
+    '    return;',
+    '  }',
+    '  process.stdout.write("Resposta imediata apos cancelamento\\n");',
+    '  process.exit(0);',
+    '});',
+    "'",
+  ].join('\n');
+  writeFileSync(fakeProviderPath, fakeScript, 'utf8');
+  chmodSync(fakeProviderPath, 0o755);
+
+  const prevExecutable = process.env.ARKHE_OLLAMA_EXECUTABLE;
+  const intraOrigin = process.env.ARKHE_INTRA_ORIGIN || 'http://127.0.0.1:3003';
+  process.env.ARKHE_OLLAMA_EXECUTABLE = fakeProviderPath;
+
+  try {
+    const abortController = new AbortController();
+    const slowRequest = new Request(`${intraOrigin}/api/assistant`, {
+      method: 'POST',
+      signal: abortController.signal,
+      headers: {
+        Origin: intraOrigin,
+        'Content-Type': 'application/json',
+        Cookie: `arkhe_session=${authorSession.token}`,
+      },
+      body: JSON.stringify({ prompt: 'SLOW_ABORT_TEST' }),
+    });
+
+    const slowResponsePromise = handle(slowRequest, ['assistant']);
+
+    // Aguardar o processo filho iniciar e registrar seu PID
+    const deadline = Date.now() + 5000;
+    while (!existsSync(startedMarker) && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    assert.ok(existsSync(startedMarker), 'processo filho fake do Ollama deve ter iniciado');
+    const childPid = Number(readFileSync(startedMarker, 'utf8').trim());
+    assert.ok(Number.isInteger(childPid) && childPid > 0, 'PID do processo filho deve ser válido');
+
+    // Abortar requisição enquanto o processo está em execução
+    abortController.abort();
+    const abortedResponse = await slowResponsePromise;
+    assert.equal(abortedResponse.status, 499, 'POST /api/assistant abortado deve retornar 499 sem erro 503 ruidoso');
+    const abortedBody = await abortedResponse.json();
+    assert.equal(abortedBody.aborted, true);
+
+    // Confirmar que o processo filho foi encerrado
+    assert.throws(() => process.kill(childPid, 0), 'processo filho deve ter sido encerrado após abort');
+
+    // Próxima requisição imediata não deve receber HTTP 429 (busy lock liberado)
+    const nextRequest = new Request(`${intraOrigin}/api/assistant`, {
+      method: 'POST',
+      headers: {
+        Origin: intraOrigin,
+        'Content-Type': 'application/json',
+        Cookie: `arkhe_session=${authorSession.token}`,
+      },
+      body: JSON.stringify({ prompt: 'FAST_FOLLOWUP_TEST' }),
+    });
+    const nextResponse = await handle(nextRequest, ['assistant']);
+    assert.equal(nextResponse.status, 200, 'busy lock deve ser liberado imediatamente sem HTTP 429 subsequente');
+    const nextPayload = await nextResponse.json();
+    assert.equal(nextPayload.answer, 'Resposta imediata apos cancelamento');
+  } finally {
+    if (prevExecutable === undefined) delete process.env.ARKHE_OLLAMA_EXECUTABLE;
+    else process.env.ARKHE_OLLAMA_EXECUTABLE = prevExecutable;
+  }
+});
+
+test('test_login_turnstile_fail_closed_blocks_missing_invalid_network_error_and_missing_secret', async () => {
+  const { db } = await import('../lib/store.mjs');
+  const {
+    configureAuthProtection,
+    resetAuthProtection,
+    resolveTurnstileConfig,
+  } = await import('../lib/auth-protection.mjs');
+
+  db().exec('DELETE FROM login_attempts');
+  const credentials = JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, 'credentials.json')));
+  const authorCred = credentials.find(c => c.email === 'author@arkhe.local');
+
+  // Produção remota sem configuração falha fechado mesmo se ARKHE_TURNSTILE_ENABLED='false'.
+  const prodConfig = resolveTurnstileConfig({
+    NODE_ENV: 'production',
+    ARKHE_INTRA_ORIGIN: 'https://intra.arkhe.chain',
+    ARKHE_TURNSTILE_ENABLED: 'false',
+  });
+  assert.equal(prodConfig.mode, 'enforced');
+  assert.equal(prodConfig.secretKey, '');
+
+  try {
+    await withRealIntraHttpServer(async baseUrl => {
+      let transportCalls = 0;
+
+      // 1. Token ausente -> 400 fail-closed (transporte não deve ser acionado)
+      configureAuthProtection({
+        turnstile: { mode: 'enforced', secretKey: 'synthetic-turnstile-secret', timeoutMs: 1000 },
+        transport: async () => {
+          transportCalls += 1;
+          return Response.json({ success: true });
+        },
+        policies: {
+          loginIp: { name: 'login-ip', windowMs: 60_000, maxRequests: 100 },
+          loginAccount: { name: 'login-account', windowMs: 60_000, maxRequests: 100 },
+        },
+      });
+      const missingTokenRes = await fetch(`${baseUrl}/api/login`, {
+        method: 'POST',
+        headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: authorCred.email, password: authorCred.password }),
+      });
+      assert.equal(missingTokenRes.status, 400, 'login sem token Turnstile deve falhar fechado com 400');
+      const missingBody = await missingTokenRes.json();
+      assert.equal(missingBody.code, 'TURNSTILE_TOKEN_MISSING');
+      assert.match(missingBody.error, /Turnstile/i);
+      assert.equal(transportCalls, 0);
+
+      // 2. Token rejeitado pelo siteverify -> 403 fail-closed
+      configureAuthProtection({
+        turnstile: { mode: 'enforced', secretKey: 'synthetic-turnstile-secret', timeoutMs: 1000 },
+        transport: async (_url, init) => {
+          transportCalls += 1;
+          assert.match(String(init.body), /secret=synthetic-turnstile-secret/);
+          assert.match(String(init.body), /response=bad-token/);
+          return Response.json({ success: false, 'error-codes': ['invalid-input-response'] });
+        },
+        policies: {
+          loginIp: { name: 'login-ip', windowMs: 60_000, maxRequests: 100 },
+          loginAccount: { name: 'login-account', windowMs: 60_000, maxRequests: 100 },
+        },
+      });
+      const invalidTokenRes = await fetch(`${baseUrl}/api/login`, {
+        method: 'POST',
+        headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: authorCred.email,
+          password: authorCred.password,
+          turnstileToken: 'bad-token',
+        }),
+      });
+      assert.equal(invalidTokenRes.status, 403, 'token Turnstile inválido deve retornar 403');
+      const invalidBody = await invalidTokenRes.json();
+      assert.equal(invalidBody.code, 'TURNSTILE_VERIFICATION_FAILED');
+      assert.equal(transportCalls, 1);
+
+      // 3. Erro de rede no siteverify -> 403 fail-closed
+      configureAuthProtection({
+        turnstile: { mode: 'enforced', secretKey: 'synthetic-turnstile-secret', timeoutMs: 1000 },
+        transport: async () => {
+          throw new TypeError('fetch failed');
+        },
+        policies: {
+          loginIp: { name: 'login-ip', windowMs: 60_000, maxRequests: 100 },
+          loginAccount: { name: 'login-account', windowMs: 60_000, maxRequests: 100 },
+        },
+      });
+      const networkErrRes = await fetch(`${baseUrl}/api/login`, {
+        method: 'POST',
+        headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: authorCred.email,
+          password: authorCred.password,
+          turnstileToken: 'valid-format-token',
+        }),
+      });
+      assert.equal(networkErrRes.status, 403, 'erro de rede no siteverify deve falhar fechado com 403');
+      const networkErrBody = await networkErrRes.json();
+      assert.equal(networkErrBody.code, 'TURNSTILE_UNAVAILABLE');
+
+      // 4. Timeout explícito no siteverify -> 403 fail-closed
+      configureAuthProtection({
+        turnstile: { mode: 'enforced', secretKey: 'synthetic-turnstile-secret', timeoutMs: 120 },
+        transport: async (_url, init) => new Promise((_resolve, reject) => {
+          init.signal?.addEventListener('abort', () => {
+            const err = new Error('aborted');
+            err.name = 'AbortError';
+            reject(err);
+          });
+        }),
+        policies: {
+          loginIp: { name: 'login-ip', windowMs: 60_000, maxRequests: 100 },
+          loginAccount: { name: 'login-account', windowMs: 60_000, maxRequests: 100 },
+        },
+      });
+      const timeoutRes = await fetch(`${baseUrl}/api/login`, {
+        method: 'POST',
+        headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: authorCred.email,
+          password: authorCred.password,
+          turnstileToken: 'slow-token',
+        }),
+      });
+      assert.equal(timeoutRes.status, 403, 'timeout do siteverify deve falhar fechado com 403');
+      const timeoutBody = await timeoutRes.json();
+      assert.equal(timeoutBody.code, 'TURNSTILE_TIMEOUT');
+
+      // 5. Secret ausente em modo habilitado -> 403 fail-closed
+      configureAuthProtection({
+        turnstile: { mode: 'enforced', secretKey: '', timeoutMs: 1000 },
+        policies: {
+          loginIp: { name: 'login-ip', windowMs: 60_000, maxRequests: 100 },
+          loginAccount: { name: 'login-account', windowMs: 60_000, maxRequests: 100 },
+        },
+      });
+      const missingSecretRes = await fetch(`${baseUrl}/api/login`, {
+        method: 'POST',
+        headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: authorCred.email,
+          password: authorCred.password,
+          turnstileToken: 'any-token',
+        }),
+      });
+      assert.equal(missingSecretRes.status, 403, 'secret Turnstile ausente deve falhar fechado com 403');
+      const missingSecretBody = await missingSecretRes.json();
+      assert.equal(missingSecretBody.code, 'TURNSTILE_NOT_CONFIGURED');
+
+      // 6. Token válido aprovado pelo siteverify -> login 200 com cookie de sessão
+      configureAuthProtection({
+        turnstile: {
+          mode: 'enforced',
+          secretKey: 'synthetic-turnstile-secret',
+          expectedAction: 'login',
+          timeoutMs: 1000,
+        },
+        transport: async () => Response.json({
+          success: true,
+          hostname: 'intra.arkhe.local',
+          action: 'login',
+          challenge_ts: '2026-12-24T12:00:00Z',
+        }),
+        policies: {
+          loginIp: { name: 'login-ip', windowMs: 60_000, maxRequests: 100 },
+          loginAccount: { name: 'login-account', windowMs: 60_000, maxRequests: 100 },
+        },
+      });
+      const validRes = await fetch(`${baseUrl}/api/login`, {
+        method: 'POST',
+        headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: authorCred.email,
+          password: authorCred.password,
+          turnstileToken: 'valid-turnstile-token',
+        }),
+      });
+      assert.equal(validRes.status, 200, 'login com token Turnstile válido deve retornar 200');
+      assert.match(validRes.headers.get('set-cookie') || '', /arkhe_session=[a-f0-9]{64}/);
+    });
+  } finally {
+    resetAuthProtection();
+  }
+});
+
+test('test_api_and_login_rate_limit_fail_closed_returns_429_with_retry_after_and_bounds_memory', async () => {
+  const { login } = await import('../lib/auth.mjs');
+  const { db } = await import('../lib/store.mjs');
+  const {
+    configureAuthProtection,
+    createRateLimiter,
+    resetAuthProtection,
+  } = await import('../lib/auth-protection.mjs');
+
+  db().exec('DELETE FROM login_attempts');
+  const credentials = JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, 'credentials.json')));
+  const authorCred = credentials.find(c => c.email === 'author@arkhe.local');
+  const authorSession = await login(authorCred.email, authorCred.password);
+
+  // 1. Validação unitária de limite de memória, expiração e fail-closed de política/chave
+  assert.throws(
+    () => createRateLimiter({ name: 'bad', windowMs: 0, maxRequests: 5 }),
+    /FAIL_CLOSED/,
+  );
+  const bounded = createRateLimiter({
+    name: 'bounded-test',
+    windowMs: 10_000,
+    maxRequests: 2,
+    maxEntries: 5,
+    sweepIntervalMs: 5_000,
+  });
+  const emptyKeyDecision = bounded.consume('   ', 1_000);
+  assert.equal(emptyKeyDecision.allowed, false);
+  assert.equal(emptyKeyDecision.status, 429);
+  for (let i = 0; i < 25; i += 1) {
+    bounded.consume(`route:198.51.100.${i}`, 1_000 + i);
+  }
+  assert.ok(bounded.size() <= 5, `mapa de janelas deve respeitar teto maxEntries=5 (obtido: ${bounded.size()})`);
+  const swept = bounded.sweep(20_000);
+  assert.ok(swept >= 1);
+  assert.equal(bounded.size(), 0, 'sweep após expiração deve limpar todas as janelas vencidas');
+
+  // 2. Validação de integração HTTP real em POST /api/login e GET /api/me
+  let nowMs = 1_700_000_000_000;
+  try {
+    configureAuthProtection({
+      turnstile: { mode: 'disabled' },
+      now: () => nowMs,
+      policies: {
+        loginIp: { name: 'login-ip', windowMs: 30_000, maxRequests: 5 },
+        loginAccount: { name: 'login-account', windowMs: 30_000, maxRequests: 2 },
+        apiGeneral: { name: 'api-general', windowMs: 30_000, maxRequests: 3 },
+      },
+    });
+
+    await withRealIntraHttpServer(async baseUrl => {
+      // Login: 2 tentativas permitidas, 3ª bloqueada com 429 + Retry-After
+      for (let i = 0; i < 2; i += 1) {
+        const res = await fetch(`${baseUrl}/api/login`, {
+          method: 'POST',
+          headers: {
+            Origin: baseUrl,
+            'Content-Type': 'application/json',
+            'X-Forwarded-For': '203.0.113.10',
+          },
+          body: JSON.stringify({ email: authorCred.email, password: 'wrong-password' }),
+        });
+        assert.equal(res.status, 401);
+      }
+
+      const blockedLogin = await fetch(`${baseUrl}/api/login`, {
+        method: 'POST',
+        headers: {
+          Origin: baseUrl,
+          'Content-Type': 'application/json',
+          'X-Forwarded-For': '203.0.113.10',
+        },
+        body: JSON.stringify({ email: authorCred.email, password: authorCred.password }),
+      });
+      assert.equal(blockedLogin.status, 429, 'exceder limite de login deve retornar HTTP 429');
+      const loginRetryAfter = Number(blockedLogin.headers.get('retry-after'));
+      assert.ok(Number.isInteger(loginRetryAfter) && loginRetryAfter >= 1, 'Retry-After deve ser inteiro >= 1');
+      assert.equal(blockedLogin.headers.get('x-ratelimit-remaining'), '0');
+      const loginLimitBody = await blockedLogin.json();
+      assert.equal(loginLimitBody.code, 'RATE_LIMIT_EXCEEDED');
+      assert.equal(loginLimitBody.retryAfterSeconds, loginRetryAfter);
+      assert.match(loginLimitBody.error, /Aguarde/i);
+
+      // API protegida (/api/me): 3 requisições permitidas, 4ª bloqueada com 429 + Retry-After
+      for (let i = 0; i < 3; i += 1) {
+        const res = await fetch(`${baseUrl}/api/me`, {
+          headers: {
+            Cookie: `arkhe_session=${authorSession.token}`,
+            'X-Forwarded-For': '203.0.113.20',
+          },
+        });
+        assert.equal(res.status, 200);
+      }
+
+      const blockedApi = await fetch(`${baseUrl}/api/me`, {
+        headers: {
+          Cookie: `arkhe_session=${authorSession.token}`,
+          'X-Forwarded-For': '203.0.113.20',
+        },
+      });
+      assert.equal(blockedApi.status, 429, 'exceder limite de API deve retornar HTTP 429');
+      const apiRetryAfter = Number(blockedApi.headers.get('retry-after'));
+      assert.ok(Number.isInteger(apiRetryAfter) && apiRetryAfter >= 1, 'Retry-After em API deve ser inteiro >= 1');
+      const apiLimitBody = await blockedApi.json();
+      assert.equal(apiLimitBody.code, 'RATE_LIMIT_EXCEEDED');
+      assert.match(apiLimitBody.error, /Muitas requisições/i);
+
+      // Após expirar a janela, nova requisição volta a ser aceita (200)
+      nowMs += 31_000;
+      const recoveredApi = await fetch(`${baseUrl}/api/me`, {
+        headers: {
+          Cookie: `arkhe_session=${authorSession.token}`,
+          'X-Forwarded-For': '203.0.113.20',
+        },
+      });
+      assert.equal(recoveredApi.status, 200, 'após expiração da janela, API deve voltar a responder 200');
+    });
+  } finally {
+    resetAuthProtection();
+  }
+});
+
 

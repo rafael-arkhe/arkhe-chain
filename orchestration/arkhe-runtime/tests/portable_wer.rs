@@ -6,9 +6,9 @@ use arkhe_core::{
 use arkhe_runtime::portable_wer::{
     append, append_with_signer, append_worm, append_worm_production, read_log, read_log_verified,
     validate_seal_tee_production_env, HttpKmsBackend, HttpTimestampProvider, InMemoryEd25519Signer,
-    InMemoryPortableWerIndex, KmsHsmSigner, PortableWerIndex, ReplicatedWormObjectStore,
-    Rfc3161TsaProvider, TeeEnclaveSigner, TimestampProvider, WerSigner, WerTrust, WormObjectStore,
-    WormProductionSealContext, WormSealContext,
+    InMemoryPortableWerIndex, KmsHsmSigner, KmsSigningBackend, PortableWerIndex,
+    ReplicatedWormObjectStore, Rfc3161TsaProvider, TeeEnclaveSigner, TimestampProvider, WerSigner,
+    WerTrust, WormObjectStore, WormProductionSealContext, WormSealContext,
 };
 use arkhe_verify_core::{
     mmr::Mmr,
@@ -855,9 +855,11 @@ async fn http_kms_and_timestamp_providers_run_on_current_thread_and_reuse_connec
     };
     use std::time::Duration;
 
-    // Fail-closed URL validation: reject SSRF / prefix-spoofing / link-local / metadata / userinfo.
+    // Fail-closed URL validation: reject SSRF / prefix-spoofing / link-local / metadata / userinfo /
+    // control chars / leading-trailing whitespace / malformed URLs / non-HTTP(S) schemes.
     for forbidden_url in [
         "http://localhost.evil.com/kms",
+        "http://127.0.0.1.evil.com/kms",
         "https://169.254.169.254/latest/meta-data/",
         "http://169.254.169.254/latest/meta-data/",
         "https://[fe80::1]/kms",
@@ -865,6 +867,10 @@ async fn http_kms_and_timestamp_providers_run_on_current_thread_and_reuse_connec
         "https://metadata.google.internal/computeMetadata/v1/",
         "https://user:pass@kms.example/sign",
         "http://kms.example/sign",
+        "ftp://kms.example/sign",
+        "https://",
+        "https://kms.example/sign\r\nX-Injected: 1",
+        " https://kms.example/sign",
     ] {
         assert!(
             validate_service_url(forbidden_url).is_err(),
@@ -984,6 +990,16 @@ async fn http_kms_and_timestamp_providers_run_on_current_thread_and_reuse_connec
             }),
         )
         .route(
+            "/redirect-307",
+            post(|| async {
+                (
+                    StatusCode::TEMPORARY_REDIRECT,
+                    [(header::LOCATION, "/redirect-target")],
+                    "redirecting",
+                )
+            }),
+        )
+        .route(
             "/redirect-target",
             any(move |headers: HeaderMap| {
                 let hits = Arc::clone(&hits_clone);
@@ -1017,7 +1033,7 @@ async fn http_kms_and_timestamp_providers_run_on_current_thread_and_reuse_connec
         )
         .route(
             "/oversized/raw",
-            post(|| async { (StatusCode::OK, vec![b'x'; MAX_HTTP_RESPONSE_BYTES + 1024]) }),
+            post(|| async { (StatusCode::OK, vec![b'x'; MAX_HTTP_RESPONSE_BYTES + 1]) }),
         );
 
     let backend_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1105,58 +1121,90 @@ async fn http_kms_and_timestamp_providers_run_on_current_thread_and_reuse_connec
         "HttpTimestampProvider must reuse 1 keep-alive TCP connection across 3 sequential requests"
     );
 
-    // 4. HTTP 302 redirect must fail closed without following or leaking Authorization Bearer token.
+    // 4. HTTP 302 and 307 redirects must fail closed without following or leaking Authorization
+    //    Bearer token on both default and with_timeout clients.
     const TEST_BEARER_ENV: &str = "ARKHE_TEST_PORTABLE_WER_REDIRECT_TOKEN";
     std::env::set_var(TEST_BEARER_ENV, "super-secret-bearer-token");
-    let kms_redirect = HttpKmsBackend::new(
-        format!("http://{addr}/redirect-302"),
-        Some(TEST_BEARER_ENV.to_string()),
-    )
-    .unwrap()
-    .with_timeout(Duration::from_secs(5));
-    let kms_redir_signer = KmsHsmSigner::new("kms-redir", kms_pk, Arc::new(kms_redirect)).unwrap();
-    let kms_redir_err = kms_redir_signer.sign(&[0xAAu8; 32]).await.unwrap_err();
-    assert!(
-        kms_redir_err.contains("302") || kms_redir_err.to_lowercase().contains("redirect"),
-        "expected KMS redirect rejection, got: {kms_redir_err}"
-    );
+    for (route, expected_code) in [("/redirect-302", "302"), ("/redirect-307", "307")] {
+        let redirect_url = format!("http://{addr}{route}");
+        let kms_redirect_default =
+            HttpKmsBackend::new(redirect_url.clone(), Some(TEST_BEARER_ENV.to_string())).unwrap();
+        let kms_default_err = kms_redirect_default
+            .sign_payload("kms-redir-default", &[0xAAu8; 32])
+            .await
+            .unwrap_err();
+        assert!(
+            kms_default_err.contains(expected_code)
+                || kms_default_err.to_lowercase().contains("redirect"),
+            "expected default KMS {expected_code} redirect rejection, got: {kms_default_err}"
+        );
 
-    let rfc_redirect = Rfc3161TsaProvider::new(
-        "rfc-redir@1",
-        format!("http://{addr}/redirect-302"),
-        Some(TEST_BEARER_ENV.to_string()),
-    )
-    .unwrap()
-    .with_timeout(Duration::from_secs(5));
-    let rfc_redir_err = rfc_redirect.timestamp_checkpoint(&cp).await.unwrap_err();
-    assert!(
-        rfc_redir_err.contains("302") || rfc_redir_err.to_lowercase().contains("redirect"),
-        "expected RFC 3161 TSA redirect rejection, got: {rfc_redir_err}"
-    );
+        let kms_redirect =
+            HttpKmsBackend::new(redirect_url.clone(), Some(TEST_BEARER_ENV.to_string()))
+                .unwrap()
+                .with_timeout(Duration::from_secs(5));
+        let kms_redir_signer =
+            KmsHsmSigner::new("kms-redir", kms_pk, Arc::new(kms_redirect)).unwrap();
+        let kms_redir_err = kms_redir_signer.sign(&[0xAAu8; 32]).await.unwrap_err();
+        assert!(
+            kms_redir_err.contains(expected_code)
+                || kms_redir_err.to_lowercase().contains("redirect"),
+            "expected KMS (with_timeout) {expected_code} redirect rejection, got: {kms_redir_err}"
+        );
 
-    let http_redirect = HttpTimestampProvider::new(
-        format!("http://{addr}/redirect-302"),
-        Some(TEST_BEARER_ENV.to_string()),
-    )
-    .unwrap();
-    let http_redir_err = http_redirect.timestamp_checkpoint(&cp).await.unwrap_err();
-    assert!(
-        http_redir_err.contains("302") || http_redir_err.to_lowercase().contains("redirect"),
-        "expected HTTP TSA redirect rejection, got: {http_redir_err}"
-    );
+        let rfc_redirect_default = Rfc3161TsaProvider::new(
+            "rfc-redir-default@1",
+            redirect_url.clone(),
+            Some(TEST_BEARER_ENV.to_string()),
+        )
+        .unwrap();
+        let rfc_default_err = rfc_redirect_default
+            .timestamp_checkpoint(&cp)
+            .await
+            .unwrap_err();
+        assert!(
+            rfc_default_err.contains(expected_code)
+                || rfc_default_err.to_lowercase().contains("redirect"),
+            "expected default RFC 3161 TSA {expected_code} redirect rejection, got: {rfc_default_err}"
+        );
+
+        let rfc_redirect = Rfc3161TsaProvider::new(
+            "rfc-redir@1",
+            redirect_url.clone(),
+            Some(TEST_BEARER_ENV.to_string()),
+        )
+        .unwrap()
+        .with_timeout(Duration::from_secs(5));
+        let rfc_redir_err = rfc_redirect.timestamp_checkpoint(&cp).await.unwrap_err();
+        assert!(
+            rfc_redir_err.contains(expected_code)
+                || rfc_redir_err.to_lowercase().contains("redirect"),
+            "expected RFC 3161 TSA (with_timeout) {expected_code} redirect rejection, got: {rfc_redir_err}"
+        );
+
+        let http_redirect =
+            HttpTimestampProvider::new(redirect_url, Some(TEST_BEARER_ENV.to_string())).unwrap();
+        let http_redir_err = http_redirect.timestamp_checkpoint(&cp).await.unwrap_err();
+        assert!(
+            http_redir_err.contains(expected_code)
+                || http_redir_err.to_lowercase().contains("redirect"),
+            "expected HTTP TSA {expected_code} redirect rejection, got: {http_redir_err}"
+        );
+    }
     std::env::remove_var(TEST_BEARER_ENV);
 
     assert_eq!(
         redirect_target_hits.load(Ordering::SeqCst),
         0,
-        "HTTP 302 redirect target must never be requested (Policy::none)"
+        "HTTP redirect target must never be requested (Policy::none)"
     );
     assert!(
         !redirect_leaked_auth.load(Ordering::SeqCst),
         "Authorization header must never be sent to redirect target"
     );
 
-    // 5. Response body > 2 MiB must fail closed on all three providers.
+    // 5. Response body > 2 MiB (exact +1 byte boundary on raw) must fail closed on all three providers.
+    assert_eq!(MAX_HTTP_RESPONSE_BYTES, 2 * 1024 * 1024);
     let kms_oversized = HttpKmsBackend::new(format!("http://{addr}/oversized/kms"), None)
         .unwrap()
         .with_timeout(Duration::from_secs(5));
@@ -1528,6 +1576,128 @@ async fn http_kms_and_tsa_providers_propagate_w3c_trace_headers() {
     assert_valid_w3c(
         "HttpTimestampProvider::timestamp_checkpoint",
         &http_tsa_headers,
+    );
+
+    server.abort();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn shared_http_egress_contract_enforces_url_policy_no_redirects_and_bounded_body() {
+    use arkhe_runtime::portable_wer::{
+        build_hardened_http_client, read_http_body_bounded, validate_service_url_with_policy,
+    };
+    use axum::{
+        http::{header, StatusCode},
+        routing::get,
+        Router,
+    };
+    use std::time::Duration;
+
+    // Quando allow_loopback_http == false, somente https:// público válido é aceito.
+    assert!(validate_service_url_with_policy("https://provider.example/v1/execute", false).is_ok());
+    for rejected_no_loopback in [
+        "http://127.0.0.1:8080/execute",
+        "http://localhost:8080/execute",
+        "http://[::1]:8080/execute",
+        "http://localhost.evil.com/execute",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://[fe80::1]/execute",
+        "https://[::ffff:169.254.169.254]/execute",
+        "https://metadata.google.internal/computeMetadata/v1/",
+        "https://user:pass@provider.example/execute",
+        "ftp://provider.example/execute",
+        "",
+    ] {
+        assert!(
+            validate_service_url_with_policy(rejected_no_loopback, false).is_err(),
+            "validate_service_url_with_policy(..., false) deve rejeitar {rejected_no_loopback}"
+        );
+    }
+
+    // Quando allow_loopback_http == true, loopback estrito é aceito mas SSRF/spoofing continua bloqueado.
+    for accepted_loopback in [
+        "http://127.0.0.1:8080/execute",
+        "http://localhost:8080/execute",
+        "http://[::1]:8080/execute",
+        "https://provider.example/execute",
+    ] {
+        assert!(
+            validate_service_url_with_policy(accepted_loopback, true).is_ok(),
+            "validate_service_url_with_policy(..., true) deve aceitar {accepted_loopback}"
+        );
+    }
+    for rejected_loopback in [
+        "http://localhost.evil.com/execute",
+        "http://127.0.0.2:8080/execute",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://user:pass@127.0.0.1:8080/execute",
+    ] {
+        assert!(
+            validate_service_url_with_policy(rejected_loopback, true).is_err(),
+            "validate_service_url_with_policy(..., true) deve rejeitar {rejected_loopback}"
+        );
+    }
+
+    let app = Router::new()
+        .route("/ok", get(|| async { (StatusCode::OK, "ok-payload") }))
+        .route(
+            "/redirect",
+            get(|| async {
+                (
+                    StatusCode::FOUND,
+                    [(header::LOCATION, "/ok")],
+                    "redirecting",
+                )
+            }),
+        )
+        .route(
+            "/oversized",
+            get(|| async { (StatusCode::OK, vec![b'x'; 256]) }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = build_hardened_http_client(Some(Duration::from_secs(5)), "contract-test")
+        .expect("build_hardened_http_client deve construir cliente endurecido");
+
+    // Redirect 3xx não é seguido automaticamente (fail-closed no consumidor).
+    let redirect_resp = client
+        .get(format!("http://{addr}/redirect"))
+        .send()
+        .await
+        .expect("requisição de redirect deve retornar 302 diretamente");
+    assert!(
+        redirect_resp.status().is_redirection(),
+        "cliente endurecido não deve seguir redirect 3xx"
+    );
+
+    // Leitura limitada aceita corpo dentro do teto.
+    let ok_resp = client
+        .get(format!("http://{addr}/ok"))
+        .send()
+        .await
+        .expect("requisição /ok");
+    let ok_bytes = read_http_body_bounded(ok_resp, 64, "contract-test")
+        .await
+        .expect("corpo dentro do limite deve ser aceito");
+    assert_eq!(ok_bytes, b"ok-payload");
+
+    // Leitura limitada rejeita corpo acima do teto.
+    let big_resp = client
+        .get(format!("http://{addr}/oversized"))
+        .send()
+        .await
+        .expect("requisição /oversized");
+    let big_err = read_http_body_bounded(big_resp, 64, "contract-test")
+        .await
+        .expect_err("corpo acima do limite deve falhar fechado");
+    assert!(
+        big_err.contains("exceeds maximum size limit"),
+        "erro inesperado para corpo excessivo: {big_err}"
     );
 
     server.abort();

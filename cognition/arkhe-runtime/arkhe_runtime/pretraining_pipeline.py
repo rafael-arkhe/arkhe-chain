@@ -14,7 +14,6 @@ PyTorch no caminho padrão):
 
 from __future__ import annotations
 
-import hashlib
 import hmac
 import math
 import struct
@@ -25,12 +24,34 @@ from typing import Any
 
 import numpy as np
 
-from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, canonical_json_bytes
+from arkhe_runtime.aaca_algorithm_card import (
+    AdmissionGateId,
+    AlgorithmCardError,
+    AlgorithmCardV1,
+    AlgorithmFamily,
+    EpistemicState,
+    validate_algorithm_card,
+)
+from arkhe_runtime.aaca_gates import (
+    REASON_REJECTED_UNLABELED_CLAIM,
+    AacaEpistemicState,
+    AacaGateError,
+    AacaGateId,
+    GateEvidenceBundle,
+    derive_epistemic_state,
+)
+from arkhe_runtime.arch_expressivity_contract import (
+    ARCH_G1_INVARIANT,
+    ArchExpressivityContractError,
+    validate_arch_expressivity_declaration,
+)
+from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
 from arkhe_runtime.experiment_contract import (
     ExperimentContractError,
     ExperimentManifest,
     FineTuningAdapterArtifact,
     FineTuningDatasetManifestF1,
+    sha256_jcs_canonical,
 )
 from arkhe_runtime.finetuning_pipeline import (
     DEFAULT_MIN_OOD_F6_SCORE,
@@ -39,6 +60,12 @@ from arkhe_runtime.finetuning_pipeline import (
     verify_finetuning_promotion_bundle_signature,
 )
 from arkhe_runtime.independent_assurance import (
+    ALLOWED_NEURAL_PROMOTION_ALGORITHM_IDS,
+    ALLOWED_PROMOTION_DERIVED_EPISTEMIC_STATES,
+    REASON_ALGORITHM_CARD_DIGEST_MISMATCH,
+    REASON_INVALID_NEURAL_ALGORITHM_ID,
+    REASON_MISSING_ALGORITHM_CARD_V1,
+    REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE,
     FineTuningPromotionBundle,
     PretrainingPromotionBundle,
     PretrainingPromotionError,
@@ -49,16 +76,20 @@ from arkhe_runtime.model_artifact_manifest import (
     REQUIRED_ATTENTION_TYPE,
     REQUIRED_QAT_TERNARY_LEVELS,
     AibomDocument,
+    ExpressivityClass,
     ModelArtifactManifest,
     ModelArtifactManifestError,
     ModelPinRecord,
     ModelPromotionRecord,
     ModelRegistryLifecycleError,
+    NegativeBenchmarkReport,
+    PermutationCompositionGateResult,
     PretrainingArchitectureMetadata,
     PretrainingScaleTier,
     QatProfileMetadata,
     ResolvedModelArtifact,
     compute_weights_sha256,
+    evaluate_permutation_composition_gate,
     is_mutable_model_alias,
     sign_model_artifact_manifest,
     verify_model_artifact_manifest,
@@ -586,7 +617,7 @@ def _export_qat_profile(
         "scheme": QAT_SCHEME_LABEL,
         "weight_bits": QAT_WEIGHT_BITS,
     }
-    export_digest = hashlib.sha256(canonical_json_bytes(export_payload)).hexdigest()
+    export_digest = sha256_jcs_canonical(export_payload)
     profile = QatProfileMetadata(
         scheme=QAT_SCHEME_LABEL,
         weight_bits=QAT_WEIGHT_BITS,
@@ -616,6 +647,7 @@ def run_pretraining_tier(
     stable_steps: int = 4,
     decay_steps: int = 2,
     z_loss_coeff: float = 1e-4,
+    expressivity_class: ExpressivityClass | str | None = ExpressivityClass.TC0,
     signed_at: int | None = None,
 ) -> PretrainingStageArtifact:
     """Executa um degrau reproduzível (`10M`, `100M` ou `1B`) e gera `ModelArtifactManifest` assinado."""
@@ -787,6 +819,9 @@ def run_pretraining_tier(
         total_params=blueprint.target_total_params,
         active_params=blueprint.target_total_params,
         mup_enabled=True,
+        expressivity_class=(
+            expressivity_class if expressivity_class is not None else ExpressivityClass.TC0
+        ),
     )
 
     unsigned_manifest = ModelArtifactManifest(
@@ -802,6 +837,7 @@ def run_pretraining_tier(
         arch_contract_digest=arch_contract.contract_digest(),
         tokenizer_digest=tokenizer_digest,
         seed=seed,
+        expressivity_class=expressivity_class,
     )
     signed_manifest = sign_model_artifact_manifest(
         unsigned_manifest,
@@ -835,6 +871,7 @@ def run_pretraining_ladder_10m_to_1b(
     signer_id: str,
     seed: int = DEFAULT_SEED,
     scale_tiers: Sequence[str] = CANONICAL_SCALE_LADDER,
+    expressivity_class: ExpressivityClass | str | None = ExpressivityClass.TC0,
     signed_at: int | None = None,
 ) -> PretrainingLadderResult:
     """Executa a escada reproduzível completa `10M → 100M → 1B` com `ModelArtifactManifest` assinado."""
@@ -873,6 +910,7 @@ def run_pretraining_ladder_10m_to_1b(
             signer_id=signer_id,
             mup_spec=shared_mup_spec,
             seed=seed,
+            expressivity_class=expressivity_class,
             signed_at=signed_at,
         )
         stages.append(stage)
@@ -926,6 +964,7 @@ class PretrainingModelRegistry:
         self._pins: dict[str, ModelPinRecord] = {}
         self._weights: dict[str, bytes] = {}
         self._promotions: dict[str, ModelPromotionRecord] = {}
+        self._negative_benchmark_reports: dict[str, NegativeBenchmarkReport] = {}
         self._active_model_id: str | None = None
         self._adapter_artifacts: dict[str, FineTuningAdapterArtifact] = {}
         self._adapter_weights: dict[str, bytes] = {}
@@ -935,6 +974,43 @@ class PretrainingModelRegistry:
     def active_model_id(self) -> str | None:
         """Retorna o `model_id` atualmente promovido (ou `None` se nenhum modelo foi promovido)."""
         return self._active_model_id
+
+    def get_negative_benchmark_report(self, model_id: str) -> NegativeBenchmarkReport | None:
+        """Retorna o `NegativeBenchmarkReport` persistido para `model_id` após promoção L2."""
+        if not isinstance(model_id, str) or not model_id.strip():
+            return None
+        return self._negative_benchmark_reports.get(model_id.strip())
+
+    def _validate_expressivity_and_negative_benchmark(
+        self,
+        *,
+        manifest: ModelArtifactManifest,
+        negative_benchmark_report: NegativeBenchmarkReport | None,
+    ) -> PermutationCompositionGateResult:
+        """Valida incondicionalmente ARCH-G1 (`expressivity_class`) e ARCH-G2 (composição de permutação + benchmark negativo)."""
+        try:
+            gate_result = evaluate_permutation_composition_gate(
+                manifest.expressivity_class,
+                negative_benchmark_report,
+            )
+        except ModelArtifactManifestError as exc:
+            raise ModelRegistryLifecycleError(
+                f"INV-ARKHE-09: promoção L2 bloqueada na auditoria de expressividade (ARCH-G1..G2) — {exc}",
+                reason=exc.reason,
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            ) from exc
+
+        if not gate_result.allowed_for_promotion:
+            raise ModelRegistryLifecycleError(
+                f"INV-ARKHE-09: promoção L2 bloqueada pelo gate de composição de permutação "
+                f"({gate_result.classification.value}): classe {gate_result.expressivity_class.value} "
+                f"não sustenta reivindicação de composição de permutação sem estado explícito "
+                f"(reason={gate_result.reason}).",
+                reason=gate_result.reason,
+                reasons=(gate_result.reason, gate_result.classification.value),
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            )
+        return gate_result
 
     def pin(
         self,
@@ -997,6 +1073,161 @@ class PretrainingModelRegistry:
             self._weights[clean_model_id] = bytes(weights_bytes)
         return pin_record
 
+    def _validate_aaca_promotion_prerequisites(
+        self,
+        *,
+        algorithm_card: AlgorithmCardV1 | None,
+        gate_evidence_bundle: GateEvidenceBundle | None,
+        bundle_algorithm_card_digest: str | None,
+        bundle_algorithm_id: str | None,
+        bundle_derived_epistemic_state: str | None,
+        bundle_epistemic_derivation_digest: str | None,
+        now: int,
+    ) -> tuple[str, str, str, str]:
+        """Valida incondicionalmente `AlgorithmCardV1` (A19–A22 / F6 / A-G8) e `derive_epistemic_state()` (Seam S4)."""
+        if algorithm_card is None or not isinstance(algorithm_card, AlgorithmCardV1):
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09: promoção exige AlgorithmCardV1 válido (A19–A22, família F6, gate A-G8).",
+                reason=REASON_MISSING_ALGORITHM_CARD_V1,
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            )
+
+        raw_algo_id = (
+            algorithm_card.algorithm_id.strip().upper()
+            if isinstance(algorithm_card.algorithm_id, str)
+            else ""
+        )
+        if raw_algo_id not in ALLOWED_NEURAL_PROMOTION_ALGORITHM_IDS:
+            raise ModelRegistryLifecycleError(
+                f"INV-ARKHE-09: algorithm_id '{raw_algo_id}' inválido para promoção neural "
+                f"(permitido exclusivamente {sorted(ALLOWED_NEURAL_PROMOTION_ALGORITHM_IDS)}).",
+                reason=REASON_INVALID_NEURAL_ALGORITHM_ID,
+                invariant="AACA-I1",
+            )
+
+        try:
+            validate_algorithm_card(
+                algorithm_card,
+                expected_family=AlgorithmFamily.F6,
+                expected_gate=AdmissionGateId.A_G8,
+            )
+            card_epistemic = algorithm_card.derived_epistemic_state()
+            verified_card_digest = algorithm_card.canonical_digest()
+        except AlgorithmCardError as exc:
+            raise ModelRegistryLifecycleError(
+                f"INV-ARKHE-09: AlgorithmCardV1 rejeitado em modo fail-closed — {exc}",
+                reason=exc.reason,
+                invariant=exc.invariant,
+            ) from exc
+
+        if card_epistemic is EpistemicState.UNVERIFIED:
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09: AlgorithmCardV1 em estado epistêmico UNVERIFIED; "
+                "promoção exige artefatos verificados.",
+                reason=REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE,
+                invariant="AACA-I9",
+            )
+
+        norm_bundle_card_digest = _normalize_digest_hex(bundle_algorithm_card_digest)
+        if norm_bundle_card_digest is None:
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09: promotion_bundle omite algorithm_card_digest SHA-256 canônico.",
+                reason=REASON_MISSING_ALGORITHM_CARD_V1,
+                invariant="AACA-I1",
+            )
+        if not hmac.compare_digest(norm_bundle_card_digest, verified_card_digest):
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09: algorithm_card_digest do bundle diverge do AlgorithmCardV1 verificado.",
+                reason=REASON_ALGORITHM_CARD_DIGEST_MISMATCH,
+                invariant="AACA-I1",
+            )
+
+        clean_bundle_algo = (
+            bundle_algorithm_id.strip().upper() if isinstance(bundle_algorithm_id, str) else ""
+        )
+        if clean_bundle_algo != raw_algo_id:
+            raise ModelRegistryLifecycleError(
+                f"INV-ARKHE-09: algorithm_id do bundle ({clean_bundle_algo!r}) diverge do "
+                f"AlgorithmCardV1 ({raw_algo_id!r}).",
+                reason=REASON_INVALID_NEURAL_ALGORITHM_ID,
+                invariant="AACA-I1",
+            )
+
+        if gate_evidence_bundle is None or not isinstance(gate_evidence_bundle, GateEvidenceBundle):
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09: promoção exige GateEvidenceBundle para derivar epistemic_state "
+                "via derive_epistemic_state() (Seam S4 / AACA-I9).",
+                reason=REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE,
+                invariant="AACA-I9",
+            )
+
+        if gate_evidence_bundle.algorithm_id.strip().upper() != raw_algo_id:
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09: algorithm_id de GateEvidenceBundle diverge do AlgorithmCardV1.",
+                reason=REASON_INVALID_NEURAL_ALGORITHM_ID,
+                invariant="AACA-I9",
+            )
+
+        try:
+            derivation = derive_epistemic_state(
+                gate_evidence_bundle,
+                key_registry=self._key_registry,
+                now=now,
+                required_gates=(AacaGateId.A_G8,),
+            )
+        except AacaGateError as exc:
+            raise ModelRegistryLifecycleError(
+                f"INV-ARKHE-09: falha na derivação de epistemic_state (Seam S4) — {exc}",
+                reason=REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE,
+                reasons=(REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE, exc.reason),
+                invariant="AACA-I9",
+            ) from exc
+
+        derived_state_value = derivation.epistemic_state.value
+        if (
+            derivation.ignored_self_declared_state is not None
+            or REASON_REJECTED_UNLABELED_CLAIM in derivation.reasons
+            or derivation.transitively_invalidated
+            or derivation.epistemic_state is AacaEpistemicState.HYPOTHESIS
+            or derived_state_value not in ALLOWED_PROMOTION_DERIVED_EPISTEMIC_STATES
+        ):
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09: epistemic_state não verificado, HYPOTHESIS ou auto-declarado em "
+                f"payload bruto (derivado={derived_state_value}, "
+                f"auto_declarado={derivation.ignored_self_declared_state!r}).",
+                reason=REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE,
+                reasons=(
+                    REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE,
+                    *derivation.reasons,
+                ),
+                invariant="AACA-I9",
+            )
+
+        clean_bundle_state = (
+            bundle_derived_epistemic_state.strip().upper()
+            if isinstance(bundle_derived_epistemic_state, str)
+            else ""
+        )
+        norm_bundle_deriv_digest = _normalize_digest_hex(bundle_epistemic_derivation_digest)
+        if (
+            clean_bundle_state != derived_state_value
+            or norm_bundle_deriv_digest is None
+            or not hmac.compare_digest(norm_bundle_deriv_digest, derivation.derivation_digest)
+        ):
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09: derived_epistemic_state ou epistemic_derivation_digest do bundle "
+                "diverge da derivação verificada via derive_epistemic_state() (Seam S4).",
+                reason=REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE,
+                invariant="AACA-I9",
+            )
+
+        return (
+            verified_card_digest,
+            raw_algo_id,
+            derived_state_value,
+            derivation.derivation_digest,
+        )
+
     def promote(
         self,
         model_id: str,
@@ -1007,6 +1238,9 @@ class PretrainingModelRegistry:
         expected_manifest: ModelArtifactManifest | None = None,
         f1_manifest: ExperimentManifest | None = None,
         aibom_document: AibomDocument | None = None,
+        algorithm_card: AlgorithmCardV1 | None = None,
+        gate_evidence_bundle: GateEvidenceBundle | None = None,
+        negative_benchmark_report: NegativeBenchmarkReport | None = None,
         expected_dvc_manifest_sha256: str | None = None,
         min_ood_f6_score: float = DEFAULT_MIN_OOD_F6_SCORE,
         gate_kwargs: Mapping[str, Any] | None = None,
@@ -1101,6 +1335,11 @@ class PretrainingModelRegistry:
                 effective_promotion_bundle = promotion_bundle.to_pretraining_promotion_bundle(
                     shard_report_digest=pinned_manifest.shard_report_digest,
                     mup_evidence_digest=pinned_manifest.mup_coordinate_digest,
+                    expressivity_class=(
+                        promotion_bundle.expressivity_class
+                        if promotion_bundle.expressivity_class is not None
+                        else pinned_manifest.architecture.expressivity_class
+                    ),
                 )
             except FineTuningPipelineError as exc:
                 raise ModelRegistryLifecycleError(
@@ -1228,10 +1467,59 @@ class PretrainingModelRegistry:
 
         effective_now = int(time.time()) if now is None else int(now)
 
+        (
+            verified_card_digest,
+            verified_algorithm_id,
+            verified_epistemic_state,
+            verified_derivation_digest,
+        ) = self._validate_aaca_promotion_prerequisites(
+            algorithm_card=algorithm_card,
+            gate_evidence_bundle=gate_evidence_bundle,
+            bundle_algorithm_card_digest=effective_promotion_bundle.algorithm_card_digest,
+            bundle_algorithm_id=effective_promotion_bundle.algorithm_id,
+            bundle_derived_epistemic_state=effective_promotion_bundle.derived_epistemic_state,
+            bundle_epistemic_derivation_digest=(
+                effective_promotion_bundle.epistemic_derivation_digest
+            ),
+            now=effective_now,
+        )
+
+        # Portão ARCH-G1: exige classe de expressividade explícita e bloqueia híbridos disfarçados.
+        try:
+            validate_arch_expressivity_declaration(
+                pinned_manifest.architecture.expressivity_declaration()
+            )
+        except ArchExpressivityContractError as exc:
+            raise ModelRegistryLifecycleError(
+                f"ARCH-G1: promote bloqueado na validação de expressividade do manifesto pinado — {exc}",
+                reason=exc.reason,
+                invariant=ARCH_G1_INVARIANT,
+            ) from exc
+
+        expressivity_gate = self._validate_expressivity_and_negative_benchmark(
+            manifest=pinned_manifest,
+            negative_benchmark_report=negative_benchmark_report,
+        )
+        verified_expressivity_class = expressivity_gate.expressivity_class
+
+        for reserved_aaca in (
+            "expected_algorithm_card_digest",
+            "expected_algorithm_id",
+            "expected_derived_epistemic_state",
+            "expected_epistemic_derivation_digest",
+            "expected_expressivity_class",
+        ):
+            extra_kwargs.pop(reserved_aaca, None)
+
         try:
             decision = self._promotion_gate.assert_eligible(
                 effective_promotion_bundle,
                 expected_weights_sha256=pin_record.weights_sha256,
+                expected_algorithm_card_digest=verified_card_digest,
+                expected_algorithm_id=verified_algorithm_id,
+                expected_derived_epistemic_state=verified_epistemic_state,
+                expected_epistemic_derivation_digest=verified_derivation_digest,
+                expected_expressivity_class=verified_expressivity_class,
                 now=effective_now,
                 **extra_kwargs,
             )
@@ -1253,8 +1541,16 @@ class PretrainingModelRegistry:
             promoted_by=actor_id.strip(),
             global_agi_validated=False,
             aibom_digest=verified_aibom_digest,
+            algorithm_card_digest=verified_card_digest,
+            derived_epistemic_state=verified_epistemic_state,
+            expressivity_class=expressivity_gate.expressivity_class.value,
+            permutation_composition_classification=expressivity_gate.classification.value,
+            negative_benchmark_digest=expressivity_gate.negative_benchmark_report.report_digest,
         )
         self._promotions[clean_model_id] = promotion_record
+        self._negative_benchmark_reports[clean_model_id] = (
+            expressivity_gate.negative_benchmark_report
+        )
         self._active_model_id = clean_model_id
         return promotion_record
 
@@ -1336,6 +1632,7 @@ class PretrainingModelRegistry:
             weights_sha256=pin_record.weights_sha256,
             manifest_digest=manifest_digest,
             verified=True,
+            negative_benchmark_report=self._negative_benchmark_reports.get(clean_model_id),
         )
 
     def promote_finetuned_adapter(
@@ -1348,6 +1645,8 @@ class PretrainingModelRegistry:
         actor_id: str,
         adapter_bytes: bytes | None = None,
         aibom_document: AibomDocument | None = None,
+        algorithm_card: AlgorithmCardV1 | None = None,
+        gate_evidence_bundle: GateEvidenceBundle | None = None,
         gate_kwargs: Mapping[str, Any] | None = None,
         now: int | None = None,
     ) -> FineTunedAdapterPromotionRecord:
@@ -1550,6 +1849,22 @@ class PretrainingModelRegistry:
             ) from exc
 
         effective_now = int(time.time()) if now is None else int(now)
+
+        (
+            verified_card_digest,
+            verified_algorithm_id,
+            verified_epistemic_state,
+            verified_derivation_digest,
+        ) = self._validate_aaca_promotion_prerequisites(
+            algorithm_card=algorithm_card,
+            gate_evidence_bundle=gate_evidence_bundle,
+            bundle_algorithm_card_digest=promotion_bundle.algorithm_card_digest,
+            bundle_algorithm_id=promotion_bundle.algorithm_id,
+            bundle_derived_epistemic_state=promotion_bundle.derived_epistemic_state,
+            bundle_epistemic_derivation_digest=promotion_bundle.epistemic_derivation_digest,
+            now=effective_now,
+        )
+
         extra_kwargs = dict(gate_kwargs) if gate_kwargs is not None else {}
         for reserved in (
             "expected_base_model_digest",
@@ -1557,6 +1872,10 @@ class PretrainingModelRegistry:
             "expected_adapter_sha256",
             "f1_finetune_dataset_manifest",
             "adapter_artifact",
+            "expected_algorithm_card_digest",
+            "expected_algorithm_id",
+            "expected_derived_epistemic_state",
+            "expected_epistemic_derivation_digest",
             "now",
         ):
             extra_kwargs.pop(reserved, None)
@@ -1569,6 +1888,10 @@ class PretrainingModelRegistry:
                 expected_adapter_sha256=adapter_artifact.adapter_sha256,
                 f1_finetune_dataset_manifest=f1_finetune_dataset_manifest,
                 adapter_artifact=adapter_artifact,
+                expected_algorithm_card_digest=verified_card_digest,
+                expected_algorithm_id=verified_algorithm_id,
+                expected_derived_epistemic_state=verified_epistemic_state,
+                expected_epistemic_derivation_digest=verified_derivation_digest,
                 now=effective_now,
                 **extra_kwargs,
             )
@@ -1593,6 +1916,8 @@ class PretrainingModelRegistry:
             promoted_by=actor_id.strip(),
             global_agi_validated=False,
             aibom_digest=verified_aibom_digest,
+            algorithm_card_digest=verified_card_digest,
+            derived_epistemic_state=verified_epistemic_state,
         )
         self._adapter_artifacts[clean_adapter_id] = adapter_artifact
         if adapter_bytes is not None:
@@ -1656,6 +1981,8 @@ class FineTunedAdapterPromotionRecord:
     promoted_by: str
     global_agi_validated: bool = False
     aibom_digest: str | None = None
+    algorithm_card_digest: str | None = None
+    derived_epistemic_state: str | None = None
 
 
 __all__ = [

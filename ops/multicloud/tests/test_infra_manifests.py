@@ -172,6 +172,128 @@ INFRACOST_BUDGET_SCHEMA = {
 }
 
 
+AZURE_STORAGE_ACCOUNT_ARM_ID_RE = re.compile(
+    r"^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft\.Storage/storageAccounts/[a-z0-9]{3,24}$"
+)
+FORBIDDEN_PLACEHOLDER_RE = re.compile(r"(?i)(placeholder|changeme|example|replace-me|todo|<|>)")
+
+
+def _extract_required_terraform_vars(tf_text: str) -> set[str]:
+    """Extrai nomes de declarações `variable "<nome>" { ... }` sem atributo `default`."""
+    required: set[str] = set()
+    for match in re.finditer(r'(?m)^variable\s+"([^"]+)"\s*\{', tf_text):
+        var_name = match.group(1)
+        idx = match.end()
+        length = len(tf_text)
+        depth = 1
+        top_level_chunks: list[str] = []
+        in_string = False
+
+        while idx < length and depth > 0:
+            ch = tf_text[idx]
+            if in_string:
+                if ch == "\\" and idx + 1 < length:
+                    idx += 2
+                    continue
+                if ch == '"':
+                    in_string = False
+                idx += 1
+                continue
+
+            if ch == "#":
+                newline = tf_text.find("\n", idx)
+                if newline == -1:
+                    break
+                idx = newline + 1
+                if depth == 1:
+                    top_level_chunks.append("\n")
+                continue
+
+            if ch == "/" and idx + 1 < length and tf_text[idx + 1] == "/":
+                newline = tf_text.find("\n", idx)
+                if newline == -1:
+                    break
+                idx = newline + 1
+                if depth == 1:
+                    top_level_chunks.append("\n")
+                continue
+
+            if ch == "/" and idx + 1 < length and tf_text[idx + 1] == "*":
+                end_comment = tf_text.find("*/", idx + 2)
+                if end_comment == -1:
+                    break
+                idx = end_comment + 2
+                continue
+
+            if ch == '"':
+                in_string = True
+                idx += 1
+                continue
+
+            if ch == "{":
+                depth += 1
+                idx += 1
+                continue
+
+            if ch == "}":
+                depth -= 1
+                idx += 1
+                continue
+
+            if depth == 1:
+                top_level_chunks.append(ch)
+            idx += 1
+
+        if depth != 0:
+            raise ValueError(f"Bloco Terraform não fechado para variável {var_name!r}")
+
+        top_level_body = "".join(top_level_chunks)
+        if not re.search(r"\bdefault\s*=", top_level_body):
+            required.add(var_name)
+
+    return required
+
+
+def _validate_infracost_project_required_vars(proj: dict, tf_text: str) -> None:
+    """Valida fail-closed que `terraform_vars` cobre 100% das variáveis obrigatórias do root."""
+    proj_name = proj.get("name", "<desconhecido>")
+    required_vars = _extract_required_terraform_vars(tf_text)
+    tf_vars = proj.get("terraform_vars")
+    if not isinstance(tf_vars, dict):
+        raise ValueError(
+            f"Projeto {proj_name} em infracost.yml deve declarar mapa terraform_vars válido"
+        )
+
+    missing_vars = sorted(required_vars - set(tf_vars.keys()))
+    if missing_vars:
+        raise ValueError(
+            f"Projeto {proj_name} em infracost.yml omite variáveis Terraform obrigatórias: "
+            f"{missing_vars}"
+        )
+
+    for var_name in sorted(required_vars):
+        val = tf_vars[var_name]
+        if val is None or (isinstance(val, str) and not val.strip()):
+            raise ValueError(
+                f"Variável Terraform obrigatória {var_name!r} em {proj_name} não pode ser vazia"
+            )
+
+    if "azure_flow_logs_storage_account_id" in required_vars:
+        flow_logs_id = tf_vars["azure_flow_logs_storage_account_id"]
+        if not isinstance(flow_logs_id, str) or not AZURE_STORAGE_ACCOUNT_ARM_ID_RE.fullmatch(
+            flow_logs_id
+        ):
+            raise ValueError(
+                f"azure_flow_logs_storage_account_id em {proj_name} não satisfaz o regex "
+                f"ARM Resource ID de Microsoft.Storage/storageAccounts: {flow_logs_id!r}"
+            )
+        if FORBIDDEN_PLACEHOLDER_RE.search(flow_logs_id):
+            raise ValueError(
+                f"azure_flow_logs_storage_account_id em {proj_name} contém substring proibida "
+                f"de placeholder: {flow_logs_id!r}"
+            )
+
+
 class InfraManifestTests(unittest.TestCase):
     def test_no_crlf_and_strict_systemd_ci_gate(self):
         crlf_targets = [
@@ -1665,10 +1787,12 @@ class InfraManifestTests(unittest.TestCase):
 
         for proj in projects:
             env_dir = INFRACOST_CONFIG.parent / proj["path"]
+            env_main_tf = env_dir / "main.tf"
             self.assertTrue(
-                (env_dir / "main.tf").is_file(),
+                env_main_tf.is_file(),
                 f"Root Terraform declarado em infracost.yml não existe: {proj['path']}",
             )
+            _validate_infracost_project_required_vars(proj, env_main_tf.read_text(encoding="utf-8"))
             finops = proj["finops"]
             self.assertEqual(
                 f"environments/{finops['environment']}",
@@ -1681,6 +1805,28 @@ class InfraManifestTests(unittest.TestCase):
                 sorted(thresholds),
                 f"alert_thresholds_percent deve estar em ordem crescente para {proj['name']}",
             )
+
+        # Validação negativa/adversarial fail-closed para paridade de variáveis obrigatórias
+        dev_proj = next(p for p in projects if p["path"] == "environments/dev")
+        dev_tf_text = DEV_ENV_TF.read_text(encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "azure_flow_logs_storage_account_id"):
+            omitted_var_proj = json.loads(json.dumps(dev_proj))
+            omitted_var_proj["terraform_vars"].pop("azure_flow_logs_storage_account_id", None)
+            _validate_infracost_project_required_vars(omitted_var_proj, dev_tf_text)
+        with self.assertRaisesRegex(ValueError, "placeholder"):
+            placeholder_proj = json.loads(json.dumps(dev_proj))
+            placeholder_proj["terraform_vars"]["azure_flow_logs_storage_account_id"] = (
+                "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/"
+                "placeholder-rg/providers/Microsoft.Storage/storageAccounts/arkhedevflowlogs01"
+            )
+            _validate_infracost_project_required_vars(placeholder_proj, dev_tf_text)
+        with self.assertRaisesRegex(ValueError, "ARM Resource ID"):
+            invalid_arm_proj = json.loads(json.dumps(dev_proj))
+            invalid_arm_proj["terraform_vars"]["azure_flow_logs_storage_account_id"] = (
+                "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/"
+                "arkhe-dev-rg/providers/Microsoft.Storage/storageAccounts/INVALID-NAME!"
+            )
+            _validate_infracost_project_required_vars(invalid_arm_proj, dev_tf_text)
 
         # 3. Guardrails estáticos de FinOps contra módulos Terraform (EKS, AKS e retenções de storage)
         limits = cfg["finops_limits"]
@@ -1997,47 +2143,96 @@ class InfraManifestTests(unittest.TestCase):
                 f"cost_filter em {aws_mod} deve isolar o orçamento por user:module${aws_mod}",
             )
 
-        azure_budget = re.search(
-            r'resource\s+"azurerm_consumption_budget_resource_group"\s+"monthly"\s*\{(?P<body>.*?)\n\}',
-            module_texts["azure-aks"],
+        for azure_mod in ("azure-aks", "evidence-storage"):
+            start_date_var = re.search(
+                r'variable\s+"budget_start_date"\s*\{(?P<body>.*?)\n\}',
+                module_texts[azure_mod],
+                flags=re.DOTALL,
+            )
+            self.assertIsNotNone(
+                start_date_var,
+                f'Módulo {azure_mod} deve declarar variable "budget_start_date"',
+            )
+            self.assertIn(
+                "^[0-9]{4}-[0-9]{2}-01T00:00:00Z$",
+                start_date_var.group("body"),
+                f"{azure_mod}.budget_start_date deve validar formato YYYY-MM-01T00:00:00Z",
+            )
+            self.assertRegex(
+                module_texts[azure_mod],
+                r'data\s+"azurerm_resource_group"\s+"this"\s*\{[^}]*name\s*=\s*var\.resource_group_name',
+                f'Módulo {azure_mod} deve declarar data "azurerm_resource_group" "this"',
+            )
+
+            azure_budget = re.search(
+                r'resource\s+"azurerm_consumption_budget_resource_group"\s+"monthly"\s*\{(?P<body>.*?)\n\}',
+                module_texts[azure_mod],
+                flags=re.DOTALL,
+            )
+            self.assertIsNotNone(
+                azure_budget,
+                f'Módulo {azure_mod} deve declarar resource "azurerm_consumption_budget_resource_group" "monthly"',
+            )
+            azure_budget_body = azure_budget.group("body")
+            self.assertRegex(
+                azure_budget_body,
+                r"resource_group_id\s*=\s*data\.azurerm_resource_group\.this\.id",
+            )
+            self.assertRegex(azure_budget_body, r"amount\s*=\s*var\.monthly_budget_usd")
+            self.assertRegex(azure_budget_body, r'time_grain\s*=\s*"Monthly"')
+            self.assertRegex(azure_budget_body, r"start_date\s*=\s*var\.budget_start_date")
+            self.assertIn("var.budget_alert_thresholds_pct", azure_budget_body)
+            self.assertIn(
+                "azurerm_consumption_budget_resource_group.monthly.id",
+                module_texts[azure_mod],
+            )
+            azure_filter = re.search(
+                r"filter\s*\{(?P<body>.*?)\n\s{2}\}",
+                azure_budget_body,
+                flags=re.DOTALL,
+            )
+            self.assertIsNotNone(
+                azure_filter,
+                f"azurerm_consumption_budget_resource_group.monthly em {azure_mod} deve declarar bloco filter",
+            )
+            azure_filter_body = azure_filter.group("body")
+            self.assertRegex(
+                azure_filter_body,
+                r'tag\s*\{\s*name\s*=\s*"cost_center"\s*values\s*=\s*\[var\.cost_center\]\s*\}',
+                f"filter em {azure_mod} deve filtrar por tag cost_center",
+            )
+            self.assertRegex(
+                azure_filter_body,
+                r'tag\s*\{\s*name\s*=\s*"environment"\s*values\s*=\s*\[var\.environment\]\s*\}',
+                f"filter em {azure_mod} deve filtrar por tag environment",
+            )
+            self.assertRegex(
+                azure_filter_body,
+                rf'tag\s*\{{\s*name\s*=\s*"module"\s*values\s*=\s*\["{re.escape(azure_mod)}"\]\s*\}}',
+                f'filter em {azure_mod} deve isolar o orçamento com tag {{ name = "module" values = ["{azure_mod}"] }}',
+            )
+
+        evidence_output = re.search(
+            r'output\s+"finops_budget"\s*\{(?P<body>.*?)\n\}',
+            module_texts["evidence-storage"],
             flags=re.DOTALL,
         )
-        self.assertIsNotNone(
-            azure_budget,
-            'Módulo azure-aks deve declarar resource "azurerm_consumption_budget_resource_group" "monthly"',
-        )
-        azure_budget_body = azure_budget.group("body")
-        self.assertRegex(azure_budget_body, r"amount\s*=\s*var\.monthly_budget_usd")
-        self.assertRegex(azure_budget_body, r'time_grain\s*=\s*"Monthly"')
-        self.assertIn("var.budget_alert_thresholds_pct", azure_budget_body)
-        self.assertIn(
-            "azurerm_consumption_budget_resource_group.monthly.id",
-            module_texts["azure-aks"],
-        )
-        azure_filter = re.search(
-            r"filter\s*\{(?P<body>.*?)\n\s{2}\}",
-            azure_budget_body,
-            flags=re.DOTALL,
-        )
-        self.assertIsNotNone(
-            azure_filter,
-            "azurerm_consumption_budget_resource_group.monthly em azure-aks deve declarar bloco filter",
-        )
-        azure_filter_body = azure_filter.group("body")
+        self.assertIsNotNone(evidence_output)
+        evidence_output_body = evidence_output.group("body")
         self.assertRegex(
-            azure_filter_body,
-            r'tag\s*\{\s*name\s*=\s*"cost_center"\s*values\s*=\s*\[var\.cost_center\]\s*\}',
-            "filter em azure-aks deve filtrar por tag cost_center",
+            evidence_output_body,
+            r"budget_resource_id\s*=\s*aws_budgets_budget\.monthly\.id",
+            'output "finops_budget" em evidence-storage deve preservar budget_resource_id para retrocompatibilidade',
         )
         self.assertRegex(
-            azure_filter_body,
-            r'tag\s*\{\s*name\s*=\s*"environment"\s*values\s*=\s*\[var\.environment\]\s*\}',
-            "filter em azure-aks deve filtrar por tag environment",
+            evidence_output_body,
+            r"aws_budget_resource_id\s*=\s*aws_budgets_budget\.monthly\.id",
+            'output "finops_budget" em evidence-storage deve expor aws_budget_resource_id',
         )
         self.assertRegex(
-            azure_filter_body,
-            r'tag\s*\{\s*name\s*=\s*"module"\s*values\s*=\s*\["azure-aks"\]\s*\}',
-            'filter em azure-aks deve isolar o orçamento com tag { name = "module" values = ["azure-aks"] }',
+            evidence_output_body,
+            r"azure_budget_resource_id\s*=\s*azurerm_consumption_budget_resource_group\.monthly\.id",
+            'output "finops_budget" em evidence-storage deve expor azure_budget_resource_id',
         )
 
         # 3b. Propagação de tags = local.finops_tags em recursos de rede/auditoria e política OPA
@@ -3438,6 +3633,300 @@ class InfraManifestTests(unittest.TestCase):
             events_outbox_src,
             "SplitPgPoolsConfig::connect não deve chamar .connect(database_url) direto sem statement_cache_capacity(0)",
         )
+
+    def test_pg_dr_rehearsal_and_runbook_fail_closed_contract(self):
+        cloud_dir = ROOT / "packaging/core/deploy/cloud"
+        validator_path = cloud_dir / "validate_cloud_manifests.py"
+        rehearsal_path = cloud_dir / "scripts/pg_dr_rehearsal.sh"
+        runbook_path = cloud_dir / "RUNBOOK-SRE.md"
+
+        val_spec = importlib.util.spec_from_file_location(
+            "validate_cloud_manifests_dr_contract", validator_path
+        )
+        self.assertIsNotNone(val_spec)
+        self.assertIsNotNone(val_spec.loader)
+        val_mod = importlib.util.module_from_spec(val_spec)
+        sys.modules[val_spec.name] = val_mod
+        try:
+            val_spec.loader.exec_module(val_mod)
+        finally:
+            sys.modules.pop(val_spec.name, None)
+
+        self.assertEqual(
+            val_mod.check_pg_dr_rehearsal_and_runbook(rehearsal_path, runbook_path),
+            [],
+            "pg_dr_rehearsal.sh e RUNBOOK-SRE.md devem atender ao contrato fail-closed de DR/RLS",
+        )
+
+        rehearsal_text = rehearsal_path.read_text(encoding="utf-8")
+        runbook_text = runbook_path.read_text(encoding="utf-8")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            valid_rehearsal = tmp / "pg_dr_rehearsal.sh"
+            valid_runbook = tmp / "RUNBOOK-SRE.md"
+            valid_rehearsal.write_text(rehearsal_text, encoding="utf-8", newline="\n")
+            valid_runbook.write_text(runbook_text, encoding="utf-8", newline="\n")
+
+            with self.subTest("rehearsal_pg_restore_list_without_real_restore_fails"):
+                bad_script = tmp / "rehearsal-list-only.sh"
+                mutated = (
+                    rehearsal_text.replace("CREATE DATABASE", "# removed create db")
+                    .replace("pg_restore --dbname=", "pg_restore --list ")
+                    .replace("--exit-on-error", "")
+                )
+                bad_script.write_text(mutated, encoding="utf-8", newline="\n")
+                errs = val_mod.check_pg_dr_rehearsal_and_runbook(bad_script, valid_runbook)
+                self.assertTrue(
+                    any("pg_restore --list" in e for e in errs),
+                    f"Esperado erro para pg_restore --list superficial, obtido: {errs}",
+                )
+                self.assertTrue(
+                    any("CREATE DATABASE" in e for e in errs),
+                    f"Esperado erro sem CREATE DATABASE, obtido: {errs}",
+                )
+                self.assertTrue(
+                    any("--exit-on-error" in e for e in errs),
+                    f"Esperado erro sem --exit-on-error, obtido: {errs}",
+                )
+
+            with self.subTest("rehearsal_missing_api_keys_rls_fails"):
+                bad_script = tmp / "rehearsal-no-api-keys.sh"
+                bad_script.write_text(
+                    rehearsal_text.replace("'api_keys'", "'other_table'"),
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                errs = val_mod.check_pg_dr_rehearsal_and_runbook(bad_script, valid_runbook)
+                self.assertTrue(
+                    any("api_keys" in e for e in errs),
+                    f"Esperado erro ao omitir api_keys da asserção FORCE RLS, obtido: {errs}",
+                )
+
+            with self.subTest("rehearsal_missing_raise_exception_fails"):
+                bad_script = tmp / "rehearsal-no-raise.sh"
+                bad_script.write_text(
+                    rehearsal_text.replace("RAISE EXCEPTION", "RAISE NOTICE"),
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                errs = val_mod.check_pg_dr_rehearsal_and_runbook(bad_script, valid_runbook)
+                self.assertTrue(
+                    any("RAISE EXCEPTION" in e for e in errs),
+                    f"Esperado erro sem RAISE EXCEPTION fail-closed, obtido: {errs}",
+                )
+
+            with self.subTest("rehearsal_missing_trap_cleanup_fails"):
+                bad_script = tmp / "rehearsal-no-trap.sh"
+                bad_script.write_text(
+                    rehearsal_text.replace("trap cleanup EXIT", "# no cleanup trap"),
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                errs = val_mod.check_pg_dr_rehearsal_and_runbook(bad_script, valid_runbook)
+                self.assertTrue(
+                    any("trap cleanup EXIT" in e for e in errs),
+                    f"Esperado erro sem trap cleanup EXIT, obtido: {errs}",
+                )
+
+            with self.subTest("rehearsal_missing_evidence_schema_fails"):
+                bad_script = tmp / "rehearsal-no-evidence.sh"
+                bad_script.write_text(
+                    rehearsal_text.replace("arkhe-cloud-pg-dr-rehearsal/v1", "legacy/v0"),
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                errs = val_mod.check_pg_dr_rehearsal_and_runbook(bad_script, valid_runbook)
+                self.assertTrue(
+                    any("arkhe-cloud-pg-dr-rehearsal/v1" in e for e in errs),
+                    f"Esperado erro sem schema arkhe-cloud-pg-dr-rehearsal/v1, obtido: {errs}",
+                )
+
+            with self.subTest("runbook_retired_billing_api_fails"):
+                bad_runbook = tmp / "runbook-billing-api.md"
+                bad_runbook.write_text(
+                    runbook_text + "\n- Referência aposentada: `arkhe-billing-api`\n",
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                errs = val_mod.check_pg_dr_rehearsal_and_runbook(valid_rehearsal, bad_runbook)
+                self.assertTrue(
+                    any("arkhe-billing-api" in e for e in errs),
+                    f"Esperado erro ao citar arkhe-billing-api no runbook, obtido: {errs}",
+                )
+
+            with self.subTest("runbook_retired_001_migration_fails"):
+                bad_runbook = tmp / "runbook-001-migration.md"
+                bad_runbook.write_text(
+                    runbook_text
+                    + "\n- Referência aposentada: `migrations/001_cloud_billing_rls.sql`\n",
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                errs = val_mod.check_pg_dr_rehearsal_and_runbook(valid_rehearsal, bad_runbook)
+                self.assertTrue(
+                    any("001_cloud_billing_rls.sql" in e for e in errs),
+                    f"Esperado erro ao citar 001_cloud_billing_rls.sql no runbook, obtido: {errs}",
+                )
+
+    def test_cloud_networkpolicy_egress_ipblock_and_ingress_readyz_contract(self):
+        cloud_dir = ROOT / "packaging/core/deploy/cloud"
+        netpol_path = cloud_dir / "networkpolicy.yaml"
+        ingress_path = cloud_dir / "ingress-tls-waf.yaml"
+        validator_path = cloud_dir / "validate_cloud_manifests.py"
+
+        for path in (netpol_path, ingress_path, validator_path):
+            self.assertTrue(
+                path.is_file(), f"Arquivo obrigatório ausente: {path.relative_to(ROOT)}"
+            )
+            self.assertNotIn(
+                b"\r\n",
+                path.read_bytes(),
+                f"Arquivo contém terminadores CRLF: {path.relative_to(ROOT)}",
+            )
+
+        val_spec = importlib.util.spec_from_file_location(
+            "validate_cloud_manifests_egress_readyz", validator_path
+        )
+        self.assertIsNotNone(val_spec)
+        self.assertIsNotNone(val_spec.loader)
+        val_mod = importlib.util.module_from_spec(val_spec)
+        sys.modules[val_spec.name] = val_mod
+        try:
+            val_spec.loader.exec_module(val_mod)
+        finally:
+            sys.modules.pop(val_spec.name, None)
+
+        required_except = {
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "169.254.0.0/16",
+        }
+
+        # 1. Manifestos reais atendem ao contrato de egress ipBlock e rota externa /readyz
+        self.assertEqual(
+            val_mod.check_networkpolicy_egress(netpol_path),
+            [],
+            "networkpolicy.yaml deve restringir egress TCP 443 via ipBlock com exceções RFC1918 + IMDS",
+        )
+        self.assertEqual(
+            val_mod.check_ingress_probe_routes(ingress_path),
+            [],
+            "ingress-tls-waf.yaml deve expor /readyz (Exact) e não expor /health",
+        )
+
+        netpol_doc = yaml.safe_load(netpol_path.read_text(encoding="utf-8"))
+        egress_rules = netpol_doc.get("spec", {}).get("egress", [])
+        self.assertTrue(egress_rules, "networkpolicy.yaml deve declarar spec.egress não-vazio")
+        for idx, rule in enumerate(egress_rules):
+            self.assertTrue(
+                rule.get("to"),
+                f"Regra de egress #{idx} em networkpolicy.yaml não pode omitir bloco 'to:'",
+            )
+
+        https_rules = [
+            rule
+            for rule in egress_rules
+            if any(p.get("port") == 443 for p in rule.get("ports", []))
+        ]
+        self.assertEqual(len(https_rules), 1, "Esperada exatamente uma regra de egress TCP 443")
+        https_ip_blocks = [
+            peer["ipBlock"] for peer in https_rules[0].get("to", []) if "ipBlock" in peer
+        ]
+        self.assertTrue(
+            https_ip_blocks,
+            "Regra de egress TCP 443 deve definir to[].ipBlock explícito",
+        )
+        self.assertEqual(https_ip_blocks[0].get("cidr"), "0.0.0.0/0")
+        self.assertTrue(
+            required_except.issubset(set(https_ip_blocks[0].get("except", []))),
+            f"ipBlock.except em TCP 443 deve excluir {sorted(required_except)}",
+        )
+
+        ingress_doc = yaml.safe_load(ingress_path.read_text(encoding="utf-8"))
+        ingress_paths = {
+            entry["path"]: (entry.get("pathType"), entry["backend"]["service"]["name"])
+            for rule in ingress_doc.get("spec", {}).get("rules", [])
+            for entry in rule.get("http", {}).get("paths", [])
+        }
+        self.assertNotIn(
+            "/health",
+            ingress_paths,
+            "ingress-tls-waf.yaml não deve expor /health externamente",
+        )
+        self.assertEqual(
+            ingress_paths.get("/readyz"),
+            ("Exact", "arkhe-verify-api"),
+            "ingress-tls-waf.yaml deve rotear /readyz (Exact) para arkhe-verify-api",
+        )
+
+        # 2. Testes negativos / consumidor (fail-closed) ao deletar os controles
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+
+            with self.subTest("egress_rule_omitting_to_fails"):
+                mutated = yaml.safe_load(netpol_path.read_text(encoding="utf-8"))
+                for rule in mutated["spec"]["egress"]:
+                    if any(p.get("port") == 443 for p in rule.get("ports", [])):
+                        rule.pop("to", None)
+                mutated_path = tmp / "netpol-no-to.yaml"
+                mutated_path.write_text(yaml.safe_dump(mutated, sort_keys=False), encoding="utf-8")
+                errs = val_mod.check_networkpolicy_egress(mutated_path)
+                self.assertTrue(
+                    any("'to'" in e for e in errs),
+                    f"Esperado erro ao omitir 'to:' em regra de egress, obtido: {errs}",
+                )
+
+            for blocked_cidr in sorted(required_except):
+                with self.subTest(missing_except_cidr=blocked_cidr):
+                    mutated = yaml.safe_load(netpol_path.read_text(encoding="utf-8"))
+                    for rule in mutated["spec"]["egress"]:
+                        if any(p.get("port") == 443 for p in rule.get("ports", [])):
+                            for peer in rule.get("to", []):
+                                if "ipBlock" in peer:
+                                    peer["ipBlock"]["except"] = [
+                                        c
+                                        for c in peer["ipBlock"].get("except", [])
+                                        if c != blocked_cidr
+                                    ]
+                    mutated_path = tmp / f"netpol-missing-{blocked_cidr.replace('/', '_')}.yaml"
+                    mutated_path.write_text(
+                        yaml.safe_dump(mutated, sort_keys=False), encoding="utf-8"
+                    )
+                    errs = val_mod.check_networkpolicy_egress(mutated_path)
+                    self.assertTrue(
+                        any(blocked_cidr in e for e in errs),
+                        f"Esperado erro ao remover {blocked_cidr} de ipBlock.except, obtido: {errs}",
+                    )
+
+            with self.subTest("ingress_exposing_health_fails"):
+                mutated = yaml.safe_load(ingress_path.read_text(encoding="utf-8"))
+                for rule in mutated["spec"]["rules"]:
+                    for entry in rule["http"]["paths"]:
+                        if entry["path"] == "/readyz":
+                            entry["path"] = "/health"
+                mutated_path = tmp / "ingress-health.yaml"
+                mutated_path.write_text(yaml.safe_dump(mutated, sort_keys=False), encoding="utf-8")
+                errs = val_mod.check_ingress_probe_routes(mutated_path)
+                self.assertTrue(
+                    any("/health" in e for e in errs) and any("/readyz" in e for e in errs),
+                    f"Esperado erro ao expor /health em vez de /readyz, obtido: {errs}",
+                )
+
+            with self.subTest("ingress_missing_readyz_fails"):
+                mutated = yaml.safe_load(ingress_path.read_text(encoding="utf-8"))
+                for rule in mutated["spec"]["rules"]:
+                    rule["http"]["paths"] = [
+                        entry for entry in rule["http"]["paths"] if entry["path"] != "/readyz"
+                    ]
+                mutated_path = tmp / "ingress-no-readyz.yaml"
+                mutated_path.write_text(yaml.safe_dump(mutated, sort_keys=False), encoding="utf-8")
+                errs = val_mod.check_ingress_probe_routes(mutated_path)
+                self.assertTrue(
+                    any("/readyz" in e for e in errs),
+                    f"Esperado erro ao omitir /readyz no Ingress, obtido: {errs}",
+                )
 
 
 if __name__ == "__main__":

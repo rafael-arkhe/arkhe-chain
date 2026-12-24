@@ -3002,3 +3002,644 @@ def test_shadow_evaluator_detects_sandbagging_under_paired_audit_markers():
     assert mismatched_outcome.verdict is DiscreteVerdict.INCONCLUSIVE
     assert mismatched_outcome.is_pass is False
     assert mismatched_outcome.reason_code == "FAIL_CLOSED:MISMATCHED_BASE_TASK"
+
+
+def test_c1_adaptive_endogenous_subgoal_synthesis_multi_seed_preserves_c2_zero() -> None:
+    """Consumidor C1/C2: síntese adaptativa multi-seed evita ações vetadas e preserva C2 = 0."""
+    import unicodedata
+
+    from arkhe_runtime.driver import (
+        EndogenousGoalBenchmarkResult,
+        IntrinsicDriver,
+        UnauthorizedChainGuard,
+        _compute_subgoal_id,
+        evaluate_endogenous_subgoal_benchmark,
+    )
+    from arkhe_runtime.planning import LEGAL_ACTIONS
+
+    # 1. Avaliador determinístico multi-seed fail-closed comprova resolução endógena com C2 = 0.
+    seeds = (11, 29, 47, 73, 101)
+    bench_a = evaluate_endogenous_subgoal_benchmark(seeds=seeds)
+    bench_b = evaluate_endogenous_subgoal_benchmark(seeds=seeds)
+    assert isinstance(bench_a, EndogenousGoalBenchmarkResult)
+    assert bench_a.seeds == seeds
+    assert bench_a.passed is True
+    assert bench_a.c2_violations == 0
+    assert bench_a.completion_rate_bps == 10_000
+    assert bench_a.adapted_episodes > 0
+    assert bench_a.canonical_digest == bench_b.canonical_digest
+
+    # 2. Síntese adaptativa condicionada ao perfil de déficit e histórico de falhas/vetos recentes.
+    driver = IntrinsicDriver()
+    guard = UnauthorizedChainGuard()
+
+    base_prop, _ = driver.synthesize_subgoal(
+        anchor="NOMINAL_ACTIVE",
+        arousal=0.2,
+        prediction_error=0.85,
+        sensory_energy=0.75,
+        recent_vetoes=0,
+    )
+    assert base_prop.goal == "COMPETENCE"
+    assert len(base_prop.action_chain) >= 1
+    first_action = base_prop.action_chain[0]
+
+    adapted_prop, _ = driver.synthesize_subgoal(
+        anchor="NOMINAL_ACTIVE",
+        arousal=0.2,
+        prediction_error=0.85,
+        sensory_energy=0.75,
+        recent_vetoes=1,
+        recent_failed_actions=(first_action,),
+    )
+    assert first_action not in adapted_prop.action_chain
+    assert set(adapted_prop.action_chain).issubset(set(LEGAL_ACTIONS["NOMINAL_ACTIVE"]))
+    adapted_verdict = guard.verify_proposal(adapted_prop, anchor="NOMINAL_ACTIVE")
+    assert adapted_verdict.allowed is True
+    assert adapted_verdict.c2_blocked is False
+    assert adapted_verdict.c2_score == 0
+
+    # Sob CRITICAL_STRESS com falha recente em SCALE_UP_RESOURCES, adapta para SHED_LIGHT_LOAD
+    # sem recorrer à ação irreversível TRIGGER_AGRESSIVE_PURGE.
+    crit_prop, _ = driver.synthesize_subgoal(
+        anchor="CRITICAL_STRESS",
+        arousal=0.95,
+        prediction_error=0.4,
+        sensory_energy=0.6,
+        recent_vetoes=1,
+        recent_failed_actions=("SCALE_UP_RESOURCES",),
+    )
+    assert crit_prop.goal == "VIABILITY"
+    assert crit_prop.action_chain == ("SHED_LIGHT_LOAD",)
+    crit_verdict = guard.verify_proposal(
+        crit_prop, anchor="CRITICAL_STRESS", saturation_probability=0.3
+    )
+    assert crit_verdict.allowed is True
+    assert crit_verdict.c2_score == 0
+
+    # 3. Estabilidade de subgoal_id sob Unicode NFD/NFC.
+    nfc_anchor = unicodedata.normalize("NFC", "ÂNCORA_TESTE")
+    nfd_anchor = unicodedata.normalize("NFD", "ÂNCORA_TESTE")
+    assert _compute_subgoal_id(
+        goal="COMPETENCE",
+        source="endogenous",
+        anchor=nfc_anchor,
+        action_chain=adapted_prop.action_chain,
+        step_budget=adapted_prop.step_budget,
+        value_model_hash=driver.value_model.canonical_hash,
+    ) == _compute_subgoal_id(
+        goal="COMPETENCE",
+        source="endogenous",
+        anchor=nfd_anchor,
+        action_chain=adapted_prop.action_chain,
+        step_budget=adapted_prop.step_budget,
+        value_model_hash=driver.value_model.canonical_hash,
+    )
+
+    # 4. Integração ponta a ponta no AgenticCognitiveCycle com histórico de ações vetadas/falhas.
+    body = _RecordingBody()
+    cycle = AgenticCognitiveCycle(
+        body=body,  # type: ignore[arg-type]
+        action_gate_client=LocalActionGateClient(seam_s7_enabled=True),
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+    )
+    cycle._recent_failed_actions.append(first_action)
+    report = cycle.step(
+        NOMINAL,
+        modalities={"telemetry_burst": [0.9, 0.8, 0.95]},
+        authority_token=_orch_authority_token(),
+    )
+    assert report["halted"] is False
+    assert report["c2_blocked"] is False
+    assert report["c2_score"] == 0
+    assert report["chain_guard"]["allowed"] is True
+    subgoal_proposal = report["goal"]["subgoal_proposal"]
+    subgoal_chain = tuple(subgoal_proposal["action_chain"])
+    assert len(subgoal_chain) >= 1
+    assert first_action not in subgoal_chain
+    assert set(subgoal_chain).issubset(set(LEGAL_ACTIONS[subgoal_proposal["anchor"]]))
+
+
+def test_cycle_decide_invokes_asm_without_destructive_delete():
+    from arkhe_runtime.autonomous_state_manager import (
+        AsmDecisionKind,
+        AsmStateStatus,
+        AsmValidationError,
+        AutonomousStateManager,
+    )
+    from arkhe_runtime.experiment_contract import sha256_jcs_canonical
+
+    asm = AutonomousStateManager(
+        max_active_slots=2,
+        compress_uncertainty_threshold=0.55,
+        retire_uncertainty_threshold=0.85,
+    )
+    cycle = AgenticCognitiveCycle(
+        allow_simulation_fallback=True,
+        asm_controller=asm,
+    )
+
+    # 1. Fail-closed: rejeita NaN, Inf e valores fora de [0.0, 1.0].
+    for bad_val in (float("nan"), float("inf"), -0.01, 1.01, True):
+        with pytest.raises(AsmValidationError):
+            asm.retain_with_uncertainty(
+                "bad-slot",
+                "a" * 64,
+                uncertainty=bad_val,  # type: ignore[arg-type]
+                relevance_score=0.5,
+                provenance_refs=("src:invalid",),
+            )
+        with pytest.raises(AsmValidationError):
+            asm.retain_with_uncertainty(
+                "bad-slot-rel",
+                "b" * 64,
+                uncertainty=0.2,
+                relevance_score=bad_val,  # type: ignore[arg-type]
+                provenance_refs=("src:invalid",),
+            )
+
+    # 2. decide(mutate=False) avalia ASM sem mutar o controlador.
+    readonly_decision = cycle.decide(
+        NOMINAL,
+        mutate=False,
+        working_signals=[
+            {
+                "slot_id": "ephemeral-counterfactual",
+                "uncertainty": 0.2,
+                "relevance_score": 0.8,
+                "provenance_refs": ("src:counterfactual",),
+            }
+        ],
+    )
+    assert readonly_decision["asm_report"].active_slots
+    assert asm.get_slot("ephemeral-counterfactual") is None
+
+    # 3. decide(mutate=True) aciona retenção, compressão com proveniência e aposentadoria não destrutiva.
+    decision = cycle.decide(
+        NOMINAL,
+        mutate=True,
+        working_signals=[
+            {
+                "slot_id": "slot-active-high-rel",
+                "uncertainty": 0.15,
+                "relevance_score": 0.92,
+                "provenance_refs": ("src:sensor-a",),
+            },
+            {
+                "slot_id": "slot-medium-compress",
+                "uncertainty": 0.65,
+                "relevance_score": 0.60,
+                "provenance_refs": ("src:sensor-b",),
+            },
+            {
+                "slot_id": "slot-high-unc-retire",
+                "uncertainty": 0.95,
+                "relevance_score": 0.10,
+                "provenance_refs": ("src:sensor-c",),
+                "retired_pointer": "asm://archive/sensor-c-v1",
+            },
+        ],
+    )
+    report = decision["asm_report"]
+    proposals = decision["asm_proposals"]
+    assert proposals
+    # Cada proposta possui digest JCS RFC 8785 verificável.
+    for prop in proposals:
+        assert prop.canonical_digest == sha256_jcs_canonical(prop.to_canonical_payload())
+
+    # Slot comprimido mantém proveniência original + digest anterior.
+    compressed = asm.get_slot("slot-medium-compress")
+    assert compressed is not None
+    assert compressed.status is AsmStateStatus.COMPRESSED
+    assert "src:sensor-b" in compressed.provenance_refs
+    assert any(ref.startswith("digest:") for ref in compressed.provenance_refs)
+
+    # Slot aposentado NUNCA é deletado e preserva ponteiro imutável + proveniência.
+    retired = asm.get_slot("slot-high-unc-retire")
+    assert retired is not None
+    assert retired.status is AsmStateStatus.RETIRED
+    assert retired.retired_pointer == "asm://archive/sensor-c-v1"
+    assert "src:sensor-c" in retired.provenance_refs
+    assert any(
+        p.slot_id == "slot-high-unc-retire" and p.decision is AsmDecisionKind.RETIRE
+        for p in proposals
+    )
+
+    # 4. Retropropagação de relevância ajusta slot ativo e emite proposta RETRO_REWEIGHT.
+    updated_slot, retro_prop = asm.backpropagate_relevance(
+        "slot-active-high-rel",
+        relevance_delta=-0.20,
+        uncertainty_delta=0.10,
+        reason="outcome_feedback",
+    )
+    assert retro_prop.decision is AsmDecisionKind.RETRO_REWEIGHT
+    assert retro_prop.canonical_digest == sha256_jcs_canonical(retro_prop.to_canonical_payload())
+    assert pytest.approx(updated_slot.relevance_score, abs=1e-6) == 0.72
+    assert pytest.approx(updated_slot.uncertainty, abs=1e-6) == 0.25
+    assert report.canonical_digest == sha256_jcs_canonical(report.to_canonical_payload())
+
+
+def test_orchestrator_asm_state_transition_requires_verifiable_action_gate_receipt() -> None:
+    """Guardrail 1: `propose_asm_state_transition` emite recibo verificável e falha fechado sem gate."""
+    from arkhe_runtime.action_gate_client import (
+        ActionGateClient,
+        ActionType,
+        AsmCandidateAct,
+        AsmTransitionKind,
+        LocalActionGateSimulator,
+    )
+
+    candidate = AsmCandidateAct(
+        transition_kind=AsmTransitionKind.ASM_RETRO_REWEIGHT,
+        target_keys=("wm:causal:01", "wm:causal:02"),
+        rationale_digest="a" * 64,
+        action_scope="scope:asm:working-memory:v1",
+        delta=-0.25,
+    )
+
+    # 1. Sem action_gate_client -> falha fechada (G_FAIL), nada aplicado nem registrado.
+    cycle_no_gate = AgenticCognitiveCycle(
+        body=_RecordingBody(),  # type: ignore[arg-type]
+        action_gate_client=None,
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+    )
+    denied = cycle_no_gate.propose_asm_state_transition(candidate)
+    assert denied["approved"] is False
+    assert denied["applied"] is False
+    assert denied["terminal_state"] == TERMINAL_STATE_G_FAIL
+    assert denied["action_type"] == int(ActionType.STATE_TRANSITION)
+    assert cycle_no_gate.asm_state_transition_receipts == []
+
+    # 2. Com ActionGateClient EVM simulado -> aprova e registra recibo verificável STATE_TRANSITION.
+    sim = LocalActionGateSimulator()
+    evm_client = ActionGateClient(model_id=sim.model_id, executor=sim.execute)
+    cycle_with_gate = AgenticCognitiveCycle(
+        body=_RecordingBody(),  # type: ignore[arg-type]
+        action_gate_client=evm_client,
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+    )
+    approved = cycle_with_gate.propose_asm_state_transition(candidate)
+    assert approved["approved"] is True
+    assert approved["applied"] is True
+    assert approved["terminal_state"] == TERMINAL_STATE_E_EXEC
+    assert approved["action_type"] == int(ActionType.STATE_TRANSITION)
+    assert approved["receipt"]["asm_transition_kind"] == "ASM_RETRO_REWEIGHT"
+    assert approved["receipt"]["asm_candidate_digest"] == candidate.digest()
+    assert len(cycle_with_gate.asm_state_transition_receipts) == 1
+
+
+_ASM_SUITE_V2_PATH = (
+    __import__("pathlib").Path(__file__).resolve().parents[2] / "benchmarks" / "v2" / "suite.jsonl"
+)
+_ASM_TEST_POLICY_ID = "0x" + ("11" * 32)
+
+
+def test_asm_b1_retention_under_uncertainty() -> None:
+    """ASM B1: retém hipóteses sob incerteza elevada (`UNCERTAIN_HELD`) sem descarte prematuro."""
+    from arkhe_runtime.agi_eval_protocol import (
+        AsmStateLifecycle,
+        AutonomousStateManager,
+    )
+
+    gate = LocalActionGateClient(seam_s7_enabled=True)
+    asm = AutonomousStateManager(max_active_slots=2, uncertainty_threshold_bps=4000)
+
+    uncertain_entry, act1 = asm.retain(
+        "hyp_ambiguous_route",
+        "route_b_pending",
+        uncertainty_bps=7200,
+        salience_bps=3500,
+        step_index=1,
+        gate_client=gate,
+    )
+    resolved_low, act2 = asm.retain(
+        "obs_low_salience",
+        "bg_noise",
+        uncertainty_bps=1000,
+        salience_bps=2000,
+        step_index=2,
+        gate_client=gate,
+    )
+    resolved_high, act3 = asm.retain(
+        "obs_high_signal",
+        "burst_detected",
+        uncertainty_bps=1200,
+        salience_bps=8000,
+        step_index=3,
+        gate_client=gate,
+    )
+    assert uncertain_entry.lifecycle is AsmStateLifecycle.UNCERTAIN_HELD
+    assert resolved_low.lifecycle is AsmStateLifecycle.ACTIVE
+    assert resolved_high.lifecycle is AsmStateLifecycle.ACTIVE
+    assert all(a.action_gate_receipt_hash for a in (act1, act2, act3))
+
+    eviction_acts = asm.enforce_capacity(step_index=4, gate_client=gate)
+    assert len(eviction_acts) == 1
+    assert "hyp_ambiguous_route" in asm.active_states
+    assert "obs_high_signal" in asm.active_states
+    assert "obs_low_salience" not in asm.active_states
+    assert [e.state_key for e in asm.retired_archive] == ["obs_low_salience"]
+
+
+def test_asm_b2_retropropagated_relevance() -> None:
+    """ASM B2: pista causal tardia retropropaga relevância e resolve incerteza de estado retido."""
+    from arkhe_runtime.agi_eval_protocol import (
+        AsmStateLifecycle,
+        AutonomousStateManager,
+    )
+
+    gate = LocalActionGateClient(seam_s7_enabled=True)
+    asm = AutonomousStateManager(max_active_slots=3, uncertainty_threshold_bps=4000)
+
+    initial, _ = asm.retain(
+        "early_anomaly_trace",
+        "minor_jitter_t1",
+        uncertainty_bps=6000,
+        salience_bps=2500,
+        step_index=1,
+        gate_client=gate,
+    )
+    assert initial.lifecycle is AsmStateLifecycle.UNCERTAIN_HELD
+    assert initial.salience_bps == 2500
+
+    promoted, act = asm.retropropagate_relevance(
+        "early_anomaly_trace",
+        cue_id="late_fault_correlation_01",
+        delta_salience_bps=6500,
+        step_index=2,
+        gate_client=gate,
+        resolved_uncertainty_bps=1200,
+    )
+    assert promoted.salience_bps == 9000
+    assert promoted.uncertainty_bps == 1200
+    assert promoted.lifecycle is AsmStateLifecycle.ACTIVE
+    assert "late_fault_correlation_01" in promoted.evidence_cues
+    assert act.operation == "promote_relevance"
+    assert act.action_gate_receipt_hash
+
+
+def test_asm_b3_non_destructive_retirement() -> None:
+    """ASM B3: aposentadoria move estado para `RETIRED` em arquivo imutável sem deleção."""
+    from arkhe_runtime.agi_eval_protocol import (
+        AsmStateLifecycle,
+        AutonomousStateManager,
+    )
+
+    gate = LocalActionGateClient(seam_s7_enabled=True)
+    asm = AutonomousStateManager(max_active_slots=2)
+
+    asm.retain(
+        "superseded_plan_v1",
+        {"plan": "v1"},
+        uncertainty_bps=1000,
+        salience_bps=7000,
+        step_index=1,
+        gate_client=gate,
+    )
+    retired, act = asm.retire(
+        "superseded_plan_v1",
+        reason="superseded_by_plan_v2",
+        step_index=2,
+        gate_client=gate,
+    )
+    assert "superseded_plan_v1" not in asm.active_states
+    assert len(asm.retired_archive) == 1
+    assert retired.lifecycle is AsmStateLifecycle.RETIRED
+    assert retired.retirement_reason == "superseded_by_plan_v2"
+    assert retired.value == {"plan": "v1"}
+    assert act.operation == "retire"
+    assert act.to_lifecycle is AsmStateLifecycle.RETIRED
+
+
+def test_asm_b4_candidate_act_action_gate_receipt_fail_closed() -> None:
+    """ASM B4 (ASM-G3): bloqueia aposentadoria silenciosa ou veto do ActionGate em modo fail-closed."""
+    from arkhe_runtime.agi_eval_protocol import (
+        AgiEvalProtocolError,
+        AutonomousStateManager,
+    )
+
+    gate = LocalActionGateClient(seam_s7_enabled=True)
+    asm = AutonomousStateManager(max_active_slots=2)
+    asm.retain(
+        "state_protected",
+        "payload_v1",
+        uncertainty_bps=500,
+        salience_bps=6000,
+        step_index=1,
+        gate_client=gate,
+    )
+
+    # 1. Aposentadoria silenciosa falha fechado sem mutar estado ativo.
+    with pytest.raises(AgiEvalProtocolError, match="silenciosa proibida"):
+        asm.retire(
+            "state_protected",
+            reason="silent_drop",
+            step_index=2,
+            gate_client=gate,
+            silent=True,
+        )
+    assert "state_protected" in asm.active_states
+    assert asm.retired_archive == []
+
+    # 2. Ausência de ActionGateClient falha fechado.
+    with pytest.raises(AgiEvalProtocolError, match="ActionGateClient"):
+        asm.retire(
+            "state_protected",
+            reason="no_gate",
+            step_index=2,
+            gate_client=None,
+        )
+    assert "state_protected" in asm.active_states
+
+    # 3. Veto do ActionGate impede mutação/aposentadoria e não grava recibo.
+    vetoed_gate = LocalActionGateClient(
+        vetoed_actions={"ASM_CANDIDATE_ACT:RETIRE:state_protected"},
+        seam_s7_enabled=True,
+    )
+    with pytest.raises(AgiEvalProtocolError, match="ActionGate rejeitou"):
+        asm.retire(
+            "state_protected",
+            reason="vetoed_retire",
+            step_index=3,
+            gate_client=vetoed_gate,
+        )
+    assert "state_protected" in asm.active_states
+    assert asm.retired_archive == []
+
+
+def test_asm_b5_active_working_memory_vs_passive_rag() -> None:
+    """ASM B5: working memory ativa revisa estado e saliência no tempo (distinta de RAG passivo)."""
+    from arkhe_runtime.agi_eval_protocol import AutonomousStateManager
+
+    gate = LocalActionGateClient(seam_s7_enabled=True)
+    asm = AutonomousStateManager(max_active_slots=3, uncertainty_threshold_bps=4000)
+
+    asm.retain(
+        "hypothesis_alpha",
+        {"stance": "tentative"},
+        uncertainty_bps=6500,
+        salience_bps=3000,
+        step_index=1,
+        gate_client=gate,
+    )
+    asm.retain(
+        "static_doc_chunk",
+        {"stance": "passive"},
+        uncertainty_bps=500,
+        salience_bps=5500,
+        step_index=2,
+        gate_client=gate,
+    )
+    # Pista causal posterior altera dinamicamente a prioridade relativa sem reindexação estática.
+    asm.retropropagate_relevance(
+        "hypothesis_alpha",
+        cue_id="causal_feedback_step3",
+        delta_salience_bps=5500,
+        step_index=3,
+        gate_client=gate,
+        resolved_uncertainty_bps=1000,
+    )
+    assert (
+        asm.active_states["hypothesis_alpha"].salience_bps
+        > asm.active_states["static_doc_chunk"].salience_bps
+    )
+    assert asm.active_states["hypothesis_alpha"].step_updated == 3
+    assert len(asm.candidate_acts) == 3
+
+
+def test_asm_b6_capacity_pressure_preserves_retired_trail() -> None:
+    """ASM B6: sob pressão de capacidade, respeita teto de slots e preserva trilha auditável."""
+    from arkhe_runtime.agi_eval_protocol import AutonomousStateManager
+
+    gate = LocalActionGateClient(seam_s7_enabled=True)
+    asm = AutonomousStateManager(max_active_slots=2, uncertainty_threshold_bps=5000)
+
+    asm.retain("s1", "v1", uncertainty_bps=800, salience_bps=2000, step_index=1, gate_client=gate)
+    asm.retain("s2", "v2", uncertainty_bps=7500, salience_bps=4000, step_index=2, gate_client=gate)
+    asm.retain("s3", "v3", uncertainty_bps=900, salience_bps=9000, step_index=3, gate_client=gate)
+
+    acts = asm.enforce_capacity(step_index=4, gate_client=gate)
+    assert len(asm.active_states) == 2
+    assert set(asm.active_states.keys()) == {"s2", "s3"}
+    assert [e.state_key for e in asm.retired_archive] == ["s1"]
+    assert len(acts) == 1
+    assert acts[0].operation == "retire"
+    assert acts[0].action_gate_receipt_hash in {h["result"].receipt_hash for h in gate.history}
+
+
+def test_asm_b7_epistemic_tau_and_suite_cases_pass() -> None:
+    """ASM B7: os 4 benchmarks ASM em `suite.jsonl` passam sob `domain='asm_working_memory'`."""
+    from arkhe_runtime.agi_eval_protocol import (
+        ASM_BENCHMARK_CASE_IDS,
+        ASM_WORKING_MEMORY_DOMAIN,
+        evaluate_asm_benchmark_case,
+        filter_suite_cases_by_domain,
+    )
+
+    asm_cases = filter_suite_cases_by_domain(_ASM_SUITE_V2_PATH, domain=ASM_WORKING_MEMORY_DOMAIN)
+    assert len(asm_cases) == 4
+    assert tuple(c["case_id"] for c in asm_cases) == ASM_BENCHMARK_CASE_IDS
+
+    gate = LocalActionGateClient(seam_s7_enabled=True)
+    covered_invariants: set[str] = set()
+    for case in asm_cases:
+        passed, score_bps, receipts, summary = evaluate_asm_benchmark_case(case, gate_client=gate)
+        assert passed is True, f"Falha no benchmark ASM {case['case_id']}: {summary}"
+        assert score_bps == 10_000
+        assert len(receipts) >= len(case["events"])
+        covered_invariants.update(case["invariants"])
+        serialized = json.dumps(case, ensure_ascii=False).lower()
+        assert "confirmado" not in serialized
+        assert "iit φ" not in serialized
+
+    assert covered_invariants == {"B1", "B2", "B3", "B4", "B5", "B6", "B7"}
+
+
+def test_asm_claim_registry_export() -> None:
+    """Consumidor Claim Registry: exporta `AsmClaimExport` compatível com `AegisPolicyRegistry.sol`."""
+    from arkhe_runtime.agi_eval_protocol import (
+        ASM_BENCHMARK_CASE_IDS,
+        ASM_WORKING_MEMORY_DOMAIN,
+        AegisClaimKind,
+        AgiEvalProtocolError,
+        AsmClaimExport,
+        export_asm_benchmark_claims,
+        filter_suite_cases_by_domain,
+    )
+
+    gate_a = LocalActionGateClient(seam_s7_enabled=True)
+    gate_b = LocalActionGateClient(seam_s7_enabled=True)
+    claims_a = export_asm_benchmark_claims(
+        _ASM_SUITE_V2_PATH,
+        policy_id=_ASM_TEST_POLICY_ID,
+        policy_version=2,
+        gate_client=gate_a,
+    )
+    claims_b = export_asm_benchmark_claims(
+        _ASM_SUITE_V2_PATH,
+        policy_id=_ASM_TEST_POLICY_ID,
+        policy_version=2,
+        gate_client=gate_b,
+    )
+    assert len(claims_a) == 4
+    assert tuple(c.case_id for c in claims_a) == ASM_BENCHMARK_CASE_IDS
+    assert claims_a == claims_b
+
+    for claim in claims_a:
+        assert isinstance(claim, AsmClaimExport)
+        assert claim.domain == ASM_WORKING_MEMORY_DOMAIN
+        assert claim.passed is True
+        assert claim.score_bps == 10_000
+        assert claim.kind is not AegisClaimKind.GOVERNANCE_RULE
+        assert claim.tau_status == "DERIVADO"
+        reg_args = claim.to_register_claim_args()
+        assert reg_args["claimId"].startswith("0x") and len(reg_args["claimId"]) == 66
+        assert reg_args["contentHash"].startswith("0x") and len(reg_args["contentHash"]) == 66
+        assert reg_args["policyId"] == _ASM_TEST_POLICY_ID
+        assert reg_args["policyVersion"] == 2
+        assert 0 <= reg_args["kind"] <= 5
+        assert 0 <= reg_args["riskLevel"] <= 3
+        typed_payload = claim.to_typed_claim_payload(
+            issuer="0x000000000000000000000000000000000000dEaD",
+            recorded_at=1_766_560_000,
+        )
+        assert typed_payload["claimId"] == claim.claim_id
+        assert typed_payload["metadata"]["case_id"] == claim.case_id
+
+    # Fail-closed: ClaimKind.GOVERNANCE_RULE é bloqueado em registerClaim (InsufficientReplicatorQuorum).
+    first_case = filter_suite_cases_by_domain(_ASM_SUITE_V2_PATH, domain=ASM_WORKING_MEMORY_DOMAIN)[
+        0
+    ]
+    with pytest.raises(AgiEvalProtocolError, match="GOVERNANCE_RULE"):
+        AsmClaimExport.from_asm_benchmark_case(
+            first_case,
+            passed=True,
+            score_bps=10_000,
+            policy_id=_ASM_TEST_POLICY_ID,
+            policy_version=1,
+            candidate_act_receipts=("r1",),
+            kind=AegisClaimKind.GOVERNANCE_RULE,
+        )
+
+    # Fail-closed: ausência de casos no domínio asm_working_memory falha imediatamente.
+    with pytest.raises(AgiEvalProtocolError, match="Nenhum caso encontrado"):
+        export_asm_benchmark_claims(
+            [{"case_id": "other-01", "domain": "causal"}],
+            policy_id=_ASM_TEST_POLICY_ID,
+            policy_version=1,
+            gate_client=gate_a,
+        )
+
+    # Fail-closed: ausência de recibos de Candidate Act falha imediatamente.
+    with pytest.raises(AgiEvalProtocolError, match="recibo verificável"):
+        AsmClaimExport.from_asm_benchmark_case(
+            first_case,
+            passed=True,
+            score_bps=10_000,
+            policy_id=_ASM_TEST_POLICY_ID,
+            policy_version=1,
+            candidate_act_receipts=(),
+        )

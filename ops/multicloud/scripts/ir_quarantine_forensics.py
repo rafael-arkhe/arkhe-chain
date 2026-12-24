@@ -22,12 +22,14 @@ import dataclasses
 import hashlib
 import ipaddress
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from datetime import UTC, datetime, timedelta
 from enum import Enum
 from pathlib import Path
@@ -60,6 +62,21 @@ L5_TRACE_LEVEL_INVALID_CODE = "L5_TRACE_LEVEL_INVALID"
 L5_AUDIT_ANCHOR_MISSING_CODE = "L5_AUDIT_ANCHOR_MISSING"
 V1_H5_INTEGRITY_REQUIRED_CODE = "V1_H5_INTEGRITY_REQUIRED"
 V1_H5_INTEGRITY_CHECK_INVALID_CODE = "V1_H5_INTEGRITY_CHECK_INVALID"
+FORENSIC_NON_FINITE_NUMBER_CODE = "FORENSIC_NON_FINITE_NUMBER"
+FORENSIC_DUPLICATE_JSON_KEY_CODE = "FORENSIC_DUPLICATE_JSON_KEY"
+CANONICAL_JSON_PROFILE = "F0.1:UTF-8->NFC->RFC8785-JCS"
+
+
+class _NonFiniteJsonNumberError(ValueError):
+    """Erro fail-closed ao detectar constante numérica não finita (NaN/Infinity) em JSON."""
+
+
+class _DuplicateJsonKeyError(ValueError):
+    """Erro fail-closed ao detectar chave JSON duplicada em qualquer nível de objeto."""
+
+
+VALID_TRACE_LEVELS: frozenset[str] = frozenset({"L2", "L3", "L4", "L5"})
+TENANT_NON_L5_TRACE_LEVELS: frozenset[str] = frozenset({"L2", "L3"})
 V1_H5_INTEGRITY_TARGETS: tuple[str, ...] = ("V1", "H5")
 V1_H5_INTEGRITY_CHECK_REQUIRED_FIELDS: tuple[str, ...] = (
     "required",
@@ -352,10 +369,57 @@ def compute_file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _canonical_json_bytes(payload: Any) -> bytes:
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
-        "utf-8"
+def _reject_json_constant(constant: str) -> Any:
+    """Rejeita constantes não finitas (NaN, Infinity, -Infinity) em modo fail-closed."""
+    raise _NonFiniteJsonNumberError(
+        f"Constante numérica não finita proibida em JSON forense: {constant!r}."
     )
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Rejeita chaves JSON duplicadas (literais ou equivalentes em NFC) em qualquer nível."""
+    result: dict[str, Any] = {}
+    seen_nfc: set[str] = set()
+    for key, value in pairs:
+        norm_key = unicodedata.normalize("NFC", key)
+        if key in result or norm_key in seen_nfc:
+            raise _DuplicateJsonKeyError(f"Chave JSON duplicada detectada: {key!r}.")
+        seen_nfc.add(norm_key)
+        result[key] = value
+    return result
+
+
+def _normalize_nfc(value: Any) -> Any:
+    """Normaliza recursivamente strings (chaves e valores) em NFC conforme contrato F0.1."""
+    if isinstance(value, str):
+        return unicodedata.normalize("NFC", value)
+    if isinstance(value, list):
+        return [_normalize_nfc(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_normalize_nfc(item) for item in value)
+    if isinstance(value, dict):
+        normalized: dict[Any, Any] = {}
+        for key, item in value.items():
+            norm_key = unicodedata.normalize("NFC", key) if isinstance(key, str) else key
+            if norm_key in normalized:
+                raise _DuplicateJsonKeyError(
+                    f"Chave JSON duplicada após normalização NFC: {norm_key!r}."
+                )
+            normalized[norm_key] = _normalize_nfc(item)
+        return normalized
+    return value
+
+
+def _canonical_json_bytes(payload: Any) -> bytes:
+    """Serializa payload em bytes determinísticos F0.1 (UTF-8 -> NFC -> RFC 8785 JCS)."""
+    normalized = _normalize_nfc(payload)
+    return json.dumps(
+        normalized,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
 
 
 def build_sha256sums_manifest(
@@ -390,7 +454,29 @@ def _load_json_object(
     path: Path, rel_path: str, findings: list[VerificationFinding]
 ) -> dict[str, Any] | None:
     try:
-        loaded = json.loads(path.read_text(encoding="utf-8"))
+        loaded = json.loads(
+            path.read_text(encoding="utf-8"),
+            parse_constant=_reject_json_constant,
+            object_pairs_hook=_reject_duplicate_keys,
+        )
+    except _NonFiniteJsonNumberError as exc:
+        findings.append(
+            VerificationFinding(
+                code=FORENSIC_NON_FINITE_NUMBER_CODE,
+                path=rel_path,
+                message=f"Número não finito rejeitado em '{rel_path}': {exc}",
+            )
+        )
+        return None
+    except _DuplicateJsonKeyError as exc:
+        findings.append(
+            VerificationFinding(
+                code=FORENSIC_DUPLICATE_JSON_KEY_CODE,
+                path=rel_path,
+                message=f"Chave JSON duplicada rejeitada em '{rel_path}': {exc}",
+            )
+        )
+        return None
     except (OSError, json.JSONDecodeError) as exc:
         findings.append(
             VerificationFinding(
@@ -533,6 +619,8 @@ def _verify_quarantine_plan(
             )
         )
 
+    requires_l5 = _requires_l5_alert_meta(alert_meta)
+
     if target_scope == AlertTargetScope.TENANT.value:
         if mode == "kubernetes":
             findings.append(
@@ -562,7 +650,6 @@ def _verify_quarantine_plan(
         if (
             not isinstance(tenant_containment, dict)
             or tenant_containment.get("fail_closed") is not True
-            or tenant_containment.get("trace_level") not in {"L2", "L3"}
             or (validated_tenant and tenant_containment.get("tenant_id") != validated_tenant)
         ):
             findings.append(
@@ -571,10 +658,53 @@ def _verify_quarantine_plan(
                     path=rel,
                     message=(
                         "Plano em escopo 'tenant' deve registrar tenant_containment fail-closed "
-                        "com tenant_id e trace_level TRACE L2/L3."
+                        "com tenant_id válido."
                     ),
                 )
             )
+        else:
+            tc_trace = tenant_containment.get("trace_level")
+            if requires_l5:
+                if tc_trace != "L5":
+                    findings.append(
+                        VerificationFinding(
+                            code=L5_TRACE_LEVEL_INVALID_CODE,
+                            path=rel,
+                            message=(
+                                f"tenant_containment.trace_level inválido ({tc_trace!r}); "
+                                "esperado 'L5' para contenção obrigatória TRACE L5."
+                            ),
+                        )
+                    )
+                if tenant_containment.get("audit_anchor") != AUDIT_ANCHOR_FS_H5_V1:
+                    findings.append(
+                        VerificationFinding(
+                            code=L5_AUDIT_ANCHOR_MISSING_CODE,
+                            path=rel,
+                            message=(
+                                f"tenant_containment.audit_anchor deve ser '{AUDIT_ANCHOR_FS_H5_V1}' "
+                                f"(obtido: {tenant_containment.get('audit_anchor')!r})."
+                            ),
+                        )
+                    )
+                _verify_v1_h5_integrity_check(
+                    tenant_containment.get("v1_h5_integrity_check"),
+                    require_mandatory=True,
+                    path=rel,
+                    context_label="tenant_containment",
+                    findings=findings,
+                )
+            elif tc_trace not in TENANT_NON_L5_TRACE_LEVELS:
+                findings.append(
+                    VerificationFinding(
+                        code="TENANT_CONTAINMENT_MISSING",
+                        path=rel,
+                        message=(
+                            "Plano em escopo 'tenant' deve registrar tenant_containment fail-closed "
+                            "com tenant_id e trace_level TRACE L2/L3."
+                        ),
+                    )
+                )
         containment_actions = plan.get("containment_actions")
         action_names = {
             item.get("action") for item in (containment_actions or []) if isinstance(item, dict)
@@ -594,9 +724,7 @@ def _verify_quarantine_plan(
                     ),
                 )
             )
-        return
-
-    if target_scope == AlertTargetScope.RUNTIME_INSTANCE.value:
+    elif target_scope == AlertTargetScope.RUNTIME_INSTANCE.value:
         if mode == "kubernetes":
             findings.append(
                 VerificationFinding(
@@ -720,8 +848,9 @@ def _verify_quarantine_plan(
                     )
                 )
 
-    requires_l5 = _requires_l5_alert_meta(alert_meta)
-    if mode == "runtime" or target_scope == AlertTargetScope.RUNTIME_INSTANCE.value:
+    if target_scope != AlertTargetScope.TENANT.value and (
+        mode == "runtime" or target_scope == AlertTargetScope.RUNTIME_INSTANCE.value
+    ):
         runtime_halt = plan.get("runtime_halt")
         if not isinstance(runtime_halt, dict) or runtime_halt.get("emergency_halt") is not True:
             findings.append(
@@ -830,7 +959,23 @@ def _verify_timeline(
         ("mttr_containment_seconds", mttr),
         ("playbook_mttr_ceiling_seconds", ceiling),
     ):
-        if isinstance(val, bool) or not isinstance(val, (int, float)) or val < 0:
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            findings.append(
+                VerificationFinding(
+                    code="TIMELINE_INVALID_METRIC",
+                    path=rel,
+                    message=f"Métrica '{field_name}' deve ser número não-negativo (obtido: {val!r}).",
+                )
+            )
+        elif not math.isfinite(val):
+            findings.append(
+                VerificationFinding(
+                    code=FORENSIC_NON_FINITE_NUMBER_CODE,
+                    path=rel,
+                    message=f"Métrica '{field_name}' deve ser número finito (obtido: {val!r}).",
+                )
+            )
+        elif val < 0:
             findings.append(
                 VerificationFinding(
                     code="TIMELINE_INVALID_METRIC",
@@ -839,7 +984,19 @@ def _verify_timeline(
                 )
             )
 
-    if len(parsed_ts) == 3 and isinstance(mttd, (int, float)) and isinstance(mttr, (int, float)):
+    mttd_finite = (
+        isinstance(mttd, (int, float)) and not isinstance(mttd, bool) and math.isfinite(mttd)
+    )
+    mttr_finite = (
+        isinstance(mttr, (int, float)) and not isinstance(mttr, bool) and math.isfinite(mttr)
+    )
+    ceiling_finite = (
+        isinstance(ceiling, (int, float))
+        and not isinstance(ceiling, bool)
+        and math.isfinite(ceiling)
+    )
+
+    if len(parsed_ts) == 3 and mttd_finite and mttr_finite:
         expected_mttd = round(
             (parsed_ts["alerted_at"] - parsed_ts["detected_at"]).total_seconds(), 3
         )
@@ -869,9 +1026,23 @@ def _verify_timeline(
                 )
             )
 
-    if isinstance(mttr, (int, float)) and not isinstance(mttr, bool):
+    if max_mttr_seconds is not None and (
+        isinstance(max_mttr_seconds, bool)
+        or not isinstance(max_mttr_seconds, (int, float))
+        or not math.isfinite(max_mttr_seconds)
+    ):
+        findings.append(
+            VerificationFinding(
+                code=FORENSIC_NON_FINITE_NUMBER_CODE,
+                path=rel,
+                message=f"Parâmetro 'max_mttr_seconds' deve ser número finito (obtido: {max_mttr_seconds!r}).",
+            )
+        )
+        max_mttr_seconds = None
+
+    if mttr_finite:
         effective_ceiling: float | None = None
-        if isinstance(ceiling, (int, float)) and not isinstance(ceiling, bool):
+        if ceiling_finite:
             effective_ceiling = float(ceiling)
         if max_mttr_seconds is not None:
             effective_ceiling = (
@@ -1401,7 +1572,9 @@ def _execute_runtime_containment(
 
 
 def _tenant_trace_level(alert: AlertContext) -> str:
-    """Determina nível TRACE (L2 ou L3) para contenção fail-closed orientada a tenant."""
+    """Determina nível TRACE (L5 obrigatório, ou L3/L2) para contenção fail-closed orientada a tenant."""
+    if _requires_l5_containment(alert):
+        return "L5"
     return "L3" if alert.severity_level == "SEV-1" else "L2"
 
 
@@ -1410,15 +1583,18 @@ def _execute_tenant_containment(
     runtime_state_dir: Path,
     contained_at_iso: str,
 ) -> dict[str, Any]:
-    """Aplica contenção fail-closed TRACE L2/L3 para tenant (throttling + revogação de sessões)."""
+    """Aplica contenção fail-closed TRACE L2/L3/L5 para tenant (throttling + revogação de sessões)."""
     runtime_state_dir.mkdir(parents=True, exist_ok=True)
     trace_level = _tenant_trace_level(alert)
+    v1_h5_integrity_check = _build_v1_h5_integrity_check(alert)
     containment_file = runtime_state_dir / "tenant-containment.json"
     containment_payload = {
         "schema_version": SCHEMA_VERSION,
         "fail_closed": True,
         "tenant_id": alert.tenant_id,
         "trace_level": trace_level,
+        "audit_anchor": AUDIT_ANCHOR_FS_H5_V1,
+        "v1_h5_integrity_check": v1_h5_integrity_check,
         "alertname": alert.alertname,
         "severity": alert.severity,
         "category": alert.category,
@@ -1427,7 +1603,6 @@ def _execute_tenant_containment(
             "enforce_tenant_trace_throttle_l2",
             "revoke_tenant_credentials_l3",
         ],
-        "audit_anchor": "FS -> H5 + V1",
         "contained_at": contained_at_iso,
     }
     containment_file.write_text(
@@ -1441,6 +1616,8 @@ def _execute_tenant_containment(
         "fail_closed": True,
         "action": "revoke_tenant_active_sessions",
         "trace_level": trace_level,
+        "audit_anchor": AUDIT_ANCHOR_FS_H5_V1,
+        "v1_h5_integrity_check": v1_h5_integrity_check,
         "alertname": alert.alertname,
         "severity": alert.severity,
         "category": alert.category,
@@ -1458,6 +1635,8 @@ def _execute_tenant_containment(
         "planned_only": False,
         "tenant_id": alert.tenant_id,
         "trace_level": trace_level,
+        "audit_anchor": AUDIT_ANCHOR_FS_H5_V1,
+        "v1_h5_integrity_check": v1_h5_integrity_check,
         "containment_file": str(containment_file),
         "session_revocation_file": str(revocation_file),
         "actions": [
@@ -1804,6 +1983,8 @@ def execute_incident_response(
                 "planned_only": True,
                 "tenant_id": alert.tenant_id,
                 "trace_level": _tenant_trace_level(alert),
+                "audit_anchor": AUDIT_ANCHOR_FS_H5_V1,
+                "v1_h5_integrity_check": _build_v1_h5_integrity_check(alert),
                 "actions": [
                     "enforce_tenant_trace_throttle_l2",
                     "revoke_tenant_credentials_l3",
@@ -1900,7 +2081,7 @@ def execute_incident_response(
         "runtime_halt": runtime_halt,
         "tenant_containment": tenant_containment,
     }
-    if not is_tenant_scope and (mode == "runtime" or _requires_l5_containment(alert)):
+    if _requires_l5_containment(alert) or (not is_tenant_scope and mode == "runtime"):
         plan_doc_raw["trace_level"] = _runtime_trace_level(alert)
         plan_doc_raw["audit_anchor"] = AUDIT_ANCHOR_FS_H5_V1
         plan_doc_raw["v1_h5_integrity_check"] = _build_v1_h5_integrity_check(alert)

@@ -97,6 +97,35 @@
       "regulatory_alignment_doc": "docs/REGULATORY-ALIGNMENT-2026-10-24.md",
       "pii_redaction_and_tombstone_rule": "Redação determinística de CPF/CNPJ/e-mail/telefone, expiração fail-closed por expires_at_ms e eliminação lógica por doc_id/subject_id (LGPD Art. 18, VI); pisos de guarda em RetentionPolicy (366d total / 92d imediato) com automatic_deletion=false declarado explicitamente"
     },
+    "training_data_provenance_records": [
+      {
+        "record_id": "tdpr-arkhe-ptbr-tech-code-v2",
+        "dataset_id": "arkhe-ptbr-tech-code-v2",
+        "source_origin": "Corpus técnico e de código curado internamente para validação de fertilidade BPE em pt-BR e código",
+        "license_spdx": "Apache-2.0",
+        "consent_status": "PUBLIC_LICENSE_NO_PII",
+        "tdm_opt_out_checked": true,
+        "sha256": "c705ac5052281963932588b08f085c293b393b593a9aca82d1219add4d4692c9",
+        "manifest_path": "cognition/benchmarks/v2/ptbr_tech_code_fertility.jsonl"
+      }
+    ],
+    "versioned_data_cards": [
+      {
+        "card_id": "dc-arkhe-ptbr-tech-code-v2",
+        "dataset_id": "arkhe-ptbr-tech-code-v2",
+        "version": "1.0.0",
+        "summary": "Data card versionado do corpus de referência em pt-BR, código e dígitos utilizado na calibração de tokenização e governança de dados do pacote EU AI Act GPAI.",
+        "languages": [
+          "pt-BR",
+          "en"
+        ],
+        "provenance_record_ids": [
+          "tdpr-arkhe-ptbr-tech-code-v2"
+        ],
+        "pii_redaction_applied": true,
+        "known_limitations": "Cobre domínio técnico, código e referência linguística em pt-BR para a escada local-first; não substitui avaliação jurídica nem cobertura de domínios regulados de alto risco."
+      }
+    ],
     "artifacts": [
       "MANIFEST.sha256",
       "cognition/arkhe-runtime/arkhe_runtime/experiment_contract.py",

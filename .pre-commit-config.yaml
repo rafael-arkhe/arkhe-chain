@@ -147,6 +147,12 @@ repos:
         language: system
         files: '^(config/release-gates\.json|docs/STATUS\.md|\.github/workflows/(arkhe-verify-release|gate0-report-verify|salesforce-crm-bridge|windows-msi|windows-release)\.yml)$'
         pass_filenames: false
+      - id: unified-release-manifest-check
+        name: Verificador fail-closed do manifesto único de release e checksums SHA-256
+        entry: python3 scripts/unified_release_packaging.py --check
+        language: system
+        files: '^(config/release-manifest\.json|scripts/unified_release_packaging\.py|verification/crates/arkhe-verify-cli/Cargo\.toml|packaging/core/crates/arkhe-provenance-mcp/Cargo\.toml|integration/arkhe-pix/crates/arkhe-pix-cli/Cargo\.toml|packaging/e01/cli\.mjs|packaging/windows/(build\.py|Arkhe\.Launcher\.csproj|verify-artifacts\.py)|packaging/linux/build\.py|docker-compose\.yml|ops/(runtime|mcp|health-agent)/Dockerfile|packaging/core/deploy/(compose\.yaml|Dockerfile)|deploy/federation/(docker-compose\.yml|Dockerfile\.arkhe-runtime)|orchestration/arkhe-runtime/openapi\.json|apps/(arkhe-ask|arkhe-custody)/openapi\.json|integrations/arkhe-python-runtime/openapi\.json|integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation\.proto|integrations/mcp-server/(package\.json|src/index\.js)|integrations/verify-mcp/package\.json|packaging/core/sdk/arkhe_sdk\.py|cognition/arkhe-cognition-sdk/Cargo\.toml|orchestration/arkhe-runtime-client/Cargo\.toml|python/(arkhe-attestation|arkhe-native)/pyproject\.toml|packages/i18n-kit/package\.json)$'
+        pass_filenames: false
       - id: check-eu-ai-act-gpai
         name: Verificador fail-closed de conformidade EU AI Act GPAI (Art. 53 e Art. 55)
         entry: python3 scripts/check_eu_ai_act_gpai.py --check
@@ -158,6 +164,12 @@ repos:
         entry: python3 scripts/check_nist_ai_rmf_matrix.py
         language: system
         files: '^(docs/compliance/nist-ai-rmf-600-1-matrix\.json|scripts/check_nist_ai_rmf_matrix\.py)$'
+        pass_filenames: false
+      - id: check-l2-manifest-audit
+        name: Auditoria fail-closed de manifestos L2 (expressivity_class e composição de permutação)
+        entry: python3 scripts/check_l2_manifest_audit.py
+        language: system
+        files: '^(schemas/l2-model-manifest\.v1\.schema\.json|models/l2-manifests/.*\.json|scripts/check_l2_manifest_audit\.py)$'
         pass_filenames: false
       - id: pt-br-locale
         name: Verificador de regressão de idioma pt-BR

@@ -7,8 +7,8 @@
     "enabled": true,
     "algorithm": "sha256",
     "fail_closed": true,
-    "artifact_count": 32,
-    "manifest_content_sha256": "9ca8e8eb12465c5d6a81ee745b6cc9d86241c6a7fa030c0a2294975848c93b6a"
+    "artifact_count": 31,
+    "manifest_content_sha256": "782ac76761e95c5f7cc41184760e7c60fb83d89800bd45e9c02c00fd98b6bece"
   },
   "interfaces": [
     {
@@ -77,8 +77,7 @@
       "build_paths": [
         "packaging/windows/build.py",
         "packaging/windows/Arkhe.Launcher.csproj",
-        "packaging/windows/verify-artifacts.py",
-        "packaging/windows/verify-msi-image.py"
+        "packaging/windows/verify-artifacts.py"
       ],
       "artifacts": [
         {
@@ -99,15 +98,8 @@
           "id": "windows-artifact-verifier",
           "path": "packaging/windows/verify-artifacts.py",
           "kind": "verification-script",
-          "sha256": "94ae19d978c82677c0f901ea28edaef0d129dfa38255cca60c4231e8a96731c8",
-          "size_bytes": 1948
-        },
-        {
-          "id": "windows-msi-verifier",
-          "path": "packaging/windows/verify-msi-image.py",
-          "kind": "verification-script",
-          "sha256": "638ee9e940fd3eb663ac9b4f4f6985109939e855ce0025de89decb1c522128d4",
-          "size_bytes": 812
+          "sha256": "633d7a5010ff4327fb3ad7f621630ec06b09275ab93f3102402b71282ebb09f1",
+          "size_bytes": 4161
         }
       ],
       "smoke_test": {
@@ -199,8 +191,8 @@
           "id": "core-onprem-compose",
           "path": "packaging/core/deploy/compose.yaml",
           "kind": "compose-recipe",
-          "sha256": "795f499950ee3e9372cefb2dc64981924993a6d28ff1feac12b5dc71f3605d9c",
-          "size_bytes": 1612
+          "sha256": "1bf937b3df1eb936a1915da83106d586845a720ff833997ec07994182a49f432",
+          "size_bytes": 1764
         },
         {
           "id": "core-onprem-dockerfile",
@@ -213,8 +205,8 @@
           "id": "federation-compose",
           "path": "deploy/federation/docker-compose.yml",
           "kind": "compose-recipe",
-          "sha256": "3484089480984a9ad7218377e2132f2ea95ce051ae3365ba86544815480da75c",
-          "size_bytes": 8056
+          "sha256": "dcaf39ee2a9efd29f1726c2f8f19dacd0d524b4f1a96b56739f9182448493994",
+          "size_bytes": 8603
         },
         {
           "id": "federation-runtime-dockerfile",
@@ -279,8 +271,8 @@
           "id": "python-runtime-openapi",
           "path": "integrations/arkhe-python-runtime/openapi.json",
           "kind": "openapi-spec",
-          "sha256": "1713959bad165d2132d24bbc8ca1f420a2f74fd578886449bfa7cf3b3f61e895",
-          "size_bytes": 35071
+          "sha256": "4743c584727bf3edc770c0833ebf4b6d33beae17b7be2b0e9f8270b806357ef3",
+          "size_bytes": 38123
         },
         {
           "id": "federation-grpc-proto",

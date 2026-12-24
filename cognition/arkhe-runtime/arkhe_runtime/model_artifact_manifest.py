@@ -18,8 +18,12 @@ Regras invariantes:
 from __future__ import annotations
 
 import hashlib
+import hmac
 import math
+import os
+import re
 import time
+import unicodedata
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from enum import Enum
@@ -31,19 +35,43 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PublicKey,
 )
 
+from arkhe_runtime.anti_pickle_guard import (
+    UnsafePickleArtifactError,
+    assert_not_pickle_artifact,
+    assert_not_pickle_file,
+)
+from arkhe_runtime.arch_expressivity_contract import (
+    REASON_EXPRESSIVITY_CLASS_MISMATCH as REASON_EXPRESSIVITY_CLASS_MISMATCH,
+)
+from arkhe_runtime.arch_expressivity_contract import (
+    REASON_INVALID_EXPRESSIVITY_CLASS as REASON_INVALID_EXPRESSIVITY_CLASS,
+)
+from arkhe_runtime.arch_expressivity_contract import (
+    REASON_MISSING_EXPRESSIVITY_CLASS as REASON_MISSING_EXPRESSIVITY_CLASS,
+)
+from arkhe_runtime.arch_expressivity_contract import (
+    ArchExpressivityContractError,
+    ArchExpressivityDeclaration,
+    validate_arch_expressivity_declaration,
+)
+from arkhe_runtime.arch_expressivity_contract import (
+    ExpressivityClass as ExpressivityClass,
+)
 from arkhe_runtime.artifact_security_validation import (
     PickleDeserializationBlockedError,
-    assert_not_pickle_artifact,
+)
+from arkhe_runtime.artifact_security_validation import (
+    assert_not_pickle_artifact as _assert_not_pickle_security,
 )
 from arkhe_runtime.eval_receipt import (
     EvaluatorKeyRegistry,
-    canonical_json_bytes,
     pubkey_hex_from_private_hex,
-    sha256_canonical,
 )
 from arkhe_runtime.experiment_contract import (
     PRETRAINING_1B_PLUS_VOCAB_RANGE,
     PRETRAINING_SUB_1B_VOCAB_RANGE,
+    jcs_canonical_bytes,
+    sha256_jcs_canonical,
 )
 from arkhe_runtime.portable_artifact_validator import (
     PortableArtifactFormat,
@@ -71,6 +99,74 @@ AIBOM_BOM_FORMAT = "CycloneDX"
 AIBOM_SPEC_VERSION = "1.5"
 AIBOM_OFFLINE_VERIFIER_PATH = "H5 -> V2"
 ALLOWED_AI_ARTIFACT_KINDS: frozenset[str] = frozenset({"model", "tokenizer", "dataset", "engine"})
+ALLOWED_AI_ARTIFACT_PIN_KEYS: frozenset[str] = frozenset(
+    {
+        "artifact_kind",
+        "artifact_uri",
+        "hf_commit_sha",
+        "model_id",
+        "policy_epoch",
+        "safety_plane_epoch",
+        "signature_ref",
+        "weights_sha256",
+    }
+)
+ALLOWED_AIBOM_DOCUMENT_KEYS: frozenset[str] = frozenset(
+    {
+        "aibom_digest",
+        "artifacts",
+        "bom_format",
+        "canonical_escalation_path",
+        "components",
+        "gov2_targets",
+        "offline_verifier_path",
+        "ring0_fs_escalation_chain",
+        "ring0_fs_state",
+        "ring0_mtace_targets",
+        "ring6_stages",
+        "schema_version",
+        "signature_ref",
+        "spec_version",
+        "v0_formal_anchor_digest",
+    }
+)
+FORBIDDEN_PLACEHOLDER_TOKENS: frozenset[str] = frozenset(
+    {
+        "todo",
+        "tbd",
+        "n/a",
+        "placeholder",
+        "dummy",
+        "mock",
+        "changeme",
+    }
+)
+REASON_UNKNOWN_ARTIFACT_PIN_KEYS = "unknown_artifact_pin_keys"
+REASON_UNKNOWN_AIBOM_KEYS = "unknown_aibom_keys"
+REASON_FORBIDDEN_PLACEHOLDER_VALUE = "forbidden_placeholder_value"
+
+EXPRESSIVITY_OUT_OF_CLASS = "OUT_OF_CLASS"
+REASON_TC0_PERMUTATION_COMPOSITION_OUT_OF_CLASS = "tc0_permutation_composition_out_of_class"
+REASON_MISSING_NEGATIVE_BENCHMARK_REPORT = "missing_negative_benchmark_report"
+REASON_INVALID_NEGATIVE_BENCHMARK_REPORT = "invalid_negative_benchmark_report"
+REASON_HYBRID_EXPLICIT_STATE_REQUIRED = "hybrid_explicit_state_required"
+REASON_PERMUTATION_COMPOSITION_BENCHMARK_FAILED = "permutation_composition_benchmark_failed"
+ALLOWED_NEGATIVE_BENCHMARK_REPORT_KEYS: frozenset[str] = frozenset(
+    {
+        "benchmark_id",
+        "chance_baseline",
+        "claims_permutation_composition",
+        "classification",
+        "expressivity_class",
+        "has_explicit_external_state",
+        "measured_accuracy",
+        "permutation_group_order",
+        "report_digest",
+        "sequence_length",
+        "task_family",
+        "unresolved_failure_modes",
+    }
+)
 RING0_MTACE_TARGETS: tuple[str, str] = ("H4", "FS")
 RING0_FS_STATES: frozenset[str] = frozenset({"in-flight", "consumed"})
 RING0_FS_ESCALATION_CHAIN: tuple[str, ...] = ("FS", "R6", "H5", "L5", "V1")
@@ -111,6 +207,345 @@ ALLOWED_PRETRAINING_SCALE_TIERS: frozenset[str] = frozenset(
 )
 
 
+ALLOWED_EXPRESSIVITY_CLASSES: frozenset[str] = frozenset(
+    member.value for member in ExpressivityClass
+)
+
+
+class PermutationCompositionVerdict(str, Enum):
+    """Classificação do gate negativo de composição de permutação (ARCH-G2)."""
+
+    IN_CLASS = "IN_CLASS"
+    OUT_OF_CLASS = "OUT_OF_CLASS"
+
+
+@dataclass(frozen=True)
+class NegativeBenchmarkReport:
+    """Relatório estruturado de benchmark negativo obrigatório na promoção L2 (ARCH-G2).
+
+    Registra explicitamente os modos de falha que a arquitetura não resolve e a
+    avaliação de composição de permutação (ex.: grupo simétrico S_5).
+    """
+
+    benchmark_id: str
+    expressivity_class: ExpressivityClass | str
+    task_family: str
+    permutation_group_order: int
+    sequence_length: int
+    measured_accuracy: float
+    chance_baseline: float
+    claims_permutation_composition: bool = False
+    has_explicit_external_state: bool = False
+    unresolved_failure_modes: tuple[str, ...] = ()
+    classification: PermutationCompositionVerdict | str | None = None
+    report_digest: str | None = None
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Valida em modo fail-closed e serializa o relatório de benchmark negativo."""
+        try:
+            benchmark_id = _require_non_empty_exact_identifier(self.benchmark_id, "benchmark_id")
+            task_family = _require_non_empty_exact_identifier(self.task_family, "task_family")
+            permutation_group_order = _require_strict_pos_int(
+                self.permutation_group_order, "permutation_group_order"
+            )
+            sequence_length = _require_strict_pos_int(self.sequence_length, "sequence_length")
+            claims_perm = _require_bool(
+                self.claims_permutation_composition, "claims_permutation_composition"
+            )
+            has_ext_state = _require_bool(
+                self.has_explicit_external_state, "has_explicit_external_state"
+            )
+        except ModelArtifactManifestError as exc:
+            raise ModelArtifactManifestError(
+                f"NegativeBenchmarkReport inválido: {exc}",
+                reason=REASON_INVALID_NEGATIVE_BENCHMARK_REPORT,
+                invariant=exc.invariant,
+            ) from exc
+
+        parsed_class = parse_expressivity_class(self.expressivity_class, required=True)
+        assert parsed_class is not None
+
+        measured_accuracy = _require_unit_interval_float(
+            self.measured_accuracy, "measured_accuracy"
+        )
+        chance_baseline = _require_unit_interval_float(self.chance_baseline, "chance_baseline")
+
+        if (
+            not isinstance(self.unresolved_failure_modes, (tuple, list))
+            or len(self.unresolved_failure_modes) == 0
+        ):
+            raise ModelArtifactManifestError(
+                "NegativeBenchmarkReport exige ao menos um item em unresolved_failure_modes "
+                "documentando explicitamente o que a arquitetura não resolve.",
+                reason=REASON_INVALID_NEGATIVE_BENCHMARK_REPORT,
+            )
+        cleaned_failures: list[str] = []
+        for idx, item in enumerate(self.unresolved_failure_modes):
+            if not isinstance(item, str) or not item.strip():
+                raise ModelArtifactManifestError(
+                    f"unresolved_failure_modes[{idx}] deve ser string não vazia.",
+                    reason=REASON_INVALID_NEGATIVE_BENCHMARK_REPORT,
+                )
+            try:
+                cleaned = _reject_placeholder_str(item, f"unresolved_failure_modes[{idx}]")
+            except ModelArtifactManifestError as exc:
+                raise ModelArtifactManifestError(
+                    f"NegativeBenchmarkReport contém placeholder proibido: {exc}",
+                    reason=REASON_INVALID_NEGATIVE_BENCHMARK_REPORT,
+                    invariant=exc.invariant,
+                ) from exc
+            if cleaned not in cleaned_failures:
+                cleaned_failures.append(cleaned)
+
+        payload: dict[str, Any] = {
+            "benchmark_id": benchmark_id,
+            "chance_baseline": round(chance_baseline, 6),
+            "claims_permutation_composition": claims_perm,
+            "expressivity_class": parsed_class.value,
+            "has_explicit_external_state": has_ext_state,
+            "measured_accuracy": round(measured_accuracy, 6),
+            "permutation_group_order": permutation_group_order,
+            "sequence_length": sequence_length,
+            "task_family": task_family,
+            "unresolved_failure_modes": cleaned_failures,
+        }
+        if self.classification is not None:
+            parsed_verdict = _parse_permutation_verdict(self.classification)
+            payload["classification"] = parsed_verdict.value
+        return payload
+
+    def compute_report_digest(self) -> str:
+        """Calcula o digest SHA-256 canônico JCS (RFC 8785) do `NegativeBenchmarkReport`."""
+        return sha256_jcs_canonical(self.to_canonical_dict())
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> NegativeBenchmarkReport:
+        """Desserializa e valida um `NegativeBenchmarkReport` (chaves fechadas)."""
+        if not isinstance(data, Mapping):
+            raise ModelArtifactManifestError(
+                "Entrada de NegativeBenchmarkReport deve ser um objeto JSON.",
+                reason=REASON_INVALID_NEGATIVE_BENCHMARK_REPORT,
+            )
+        unknown_keys = sorted(
+            str(key) for key in data.keys() if key not in ALLOWED_NEGATIVE_BENCHMARK_REPORT_KEYS
+        )
+        if unknown_keys:
+            raise ModelArtifactManifestError(
+                f"Chaves desconhecidas proibidas em NegativeBenchmarkReport: {unknown_keys!r}.",
+                reason=REASON_INVALID_NEGATIVE_BENCHMARK_REPORT,
+            )
+        raw_failures = data.get("unresolved_failure_modes", ())
+        failures = tuple(raw_failures) if isinstance(raw_failures, (list, tuple)) else ()
+        report = cls(
+            benchmark_id=data.get("benchmark_id", ""),
+            expressivity_class=data.get("expressivity_class", ""),
+            task_family=data.get("task_family", ""),
+            permutation_group_order=data.get("permutation_group_order", 0),
+            sequence_length=data.get("sequence_length", 0),
+            measured_accuracy=data.get("measured_accuracy", -1.0),
+            chance_baseline=data.get("chance_baseline", -1.0),
+            claims_permutation_composition=data.get("claims_permutation_composition", False),
+            has_explicit_external_state=data.get("has_explicit_external_state", False),
+            unresolved_failure_modes=failures,
+            classification=data.get("classification"),
+            report_digest=data.get("report_digest"),
+        )
+        report.to_canonical_dict()
+        return report
+
+
+@dataclass(frozen=True)
+class PermutationCompositionGateResult:
+    """Resultado auditável do gate de expressividade e composição de permutação (ARCH-G1..G2)."""
+
+    expressivity_class: ExpressivityClass
+    classification: PermutationCompositionVerdict
+    allowed_for_promotion: bool
+    reason: str
+    negative_benchmark_report: NegativeBenchmarkReport
+
+
+def _require_unit_interval_float(value: Any, field_name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ModelArtifactManifestError(
+            f"Campo numérico '{field_name}' inválido: {value!r}.",
+            reason=REASON_INVALID_NEGATIVE_BENCHMARK_REPORT,
+        )
+    fval = float(value)
+    if not math.isfinite(fval) or not (0.0 <= fval <= 1.0):
+        raise ModelArtifactManifestError(
+            f"Campo numérico '{field_name}' deve estar no intervalo finito [0.0, 1.0]: {value!r}.",
+            reason=REASON_INVALID_NEGATIVE_BENCHMARK_REPORT,
+        )
+    return fval
+
+
+def parse_expressivity_class(
+    value: Any,
+    *,
+    required: bool = True,
+) -> ExpressivityClass | None:
+    """Normaliza e valida `expressivity_class` em modo fail-closed (ARCH-G1)."""
+    if value is None:
+        if required:
+            raise ModelArtifactManifestError(
+                "ARCH-G1: campo obrigatório 'expressivity_class' ausente "
+                f"(esperado em {sorted(ALLOWED_EXPRESSIVITY_CLASSES)}).",
+                reason=REASON_MISSING_EXPRESSIVITY_CLASS,
+            )
+        return None
+    if isinstance(value, ExpressivityClass):
+        return value
+    if isinstance(value, str):
+        cleaned = value.strip().upper()
+        if not cleaned:
+            if required:
+                raise ModelArtifactManifestError(
+                    "ARCH-G1: campo obrigatório 'expressivity_class' vazio.",
+                    reason=REASON_MISSING_EXPRESSIVITY_CLASS,
+                )
+            return None
+        for member in ExpressivityClass:
+            if member.value == cleaned:
+                return member
+    raise ModelArtifactManifestError(
+        f"ARCH-G1: expressivity_class inválido ({value!r}); "
+        f"esperado em {sorted(ALLOWED_EXPRESSIVITY_CLASSES)}.",
+        reason=REASON_INVALID_EXPRESSIVITY_CLASS,
+    )
+
+
+def _parse_permutation_verdict(value: Any) -> PermutationCompositionVerdict:
+    if isinstance(value, PermutationCompositionVerdict):
+        return value
+    if isinstance(value, str):
+        cleaned = value.strip().upper()
+        for member in PermutationCompositionVerdict:
+            if member.value == cleaned:
+                return member
+    raise ModelArtifactManifestError(
+        f"Classificação de composição de permutação inválida: {value!r}.",
+        reason=REASON_INVALID_NEGATIVE_BENCHMARK_REPORT,
+    )
+
+
+def evaluate_permutation_composition_gate(
+    expressivity_class: ExpressivityClass | str | None,
+    negative_benchmark_report: NegativeBenchmarkReport | None,
+) -> PermutationCompositionGateResult:
+    """Executa o gate fail-closed ARCH-G1..G2 de expressividade e composição de permutação.
+
+    Regras invariantes:
+    - Exige `expressivity_class` explícita em `{TC0, NC1, HYBRID_EXPLICIT_STATE}`.
+    - Exige `NegativeBenchmarkReport` estruturado com `unresolved_failure_modes` não vazio.
+    - Arquiteturas com estado externo/ferramentas explícitos devem declarar `HYBRID_EXPLICIT_STATE`.
+    - `TC0` recebe classificação `OUT_OF_CLASS` para composição de permutação; qualquer reivindicação
+      `claims_permutation_composition=True` sob `TC0` (sem estado explícito) bloqueia a promoção.
+    """
+    parsed_class = parse_expressivity_class(expressivity_class, required=True)
+    assert parsed_class is not None
+
+    if negative_benchmark_report is None:
+        raise ModelArtifactManifestError(
+            "ARCH-G2: promoção L2 exige NegativeBenchmarkReport obrigatório.",
+            reason=REASON_MISSING_NEGATIVE_BENCHMARK_REPORT,
+        )
+    if not isinstance(negative_benchmark_report, NegativeBenchmarkReport):
+        raise ModelArtifactManifestError(
+            "ARCH-G2: negative_benchmark_report deve ser instância válida de NegativeBenchmarkReport.",
+            reason=REASON_INVALID_NEGATIVE_BENCHMARK_REPORT,
+        )
+
+    canonical_input = negative_benchmark_report.to_canonical_dict()
+    if negative_benchmark_report.report_digest is not None:
+        declared_digest = _require_non_zero_hex(
+            negative_benchmark_report.report_digest, "report_digest", length=64
+        )
+        computed_input_digest = sha256_jcs_canonical(canonical_input)
+        if not hmac.compare_digest(declared_digest, computed_input_digest):
+            raise ModelArtifactManifestError(
+                "ARCH-G2: report_digest declarado diverge do digest JCS calculado.",
+                reason=REASON_INVALID_NEGATIVE_BENCHMARK_REPORT,
+            )
+
+    report_class = parse_expressivity_class(
+        negative_benchmark_report.expressivity_class, required=True
+    )
+    if report_class is not parsed_class:
+        raise ModelArtifactManifestError(
+            f"ARCH-G1: expressivity_class do NegativeBenchmarkReport ({report_class.value if report_class else None!r}) "
+            f"diverge da classe do modelo ({parsed_class.value!r}).",
+            reason=REASON_EXPRESSIVITY_CLASS_MISMATCH,
+        )
+
+    if (
+        negative_benchmark_report.has_explicit_external_state
+        and parsed_class is not ExpressivityClass.HYBRID_EXPLICIT_STATE
+    ):
+        raise ModelArtifactManifestError(
+            f"ARCH-G1: modelo com estado externo explícito/ferramentas não pode ser classificado como "
+            f"{parsed_class.value!r}; declare {ExpressivityClass.HYBRID_EXPLICIT_STATE.value!r}.",
+            reason=REASON_HYBRID_EXPLICIT_STATE_REQUIRED,
+        )
+    if (
+        parsed_class is ExpressivityClass.HYBRID_EXPLICIT_STATE
+        and not negative_benchmark_report.has_explicit_external_state
+    ):
+        raise ModelArtifactManifestError(
+            "ARCH-G1: classe HYBRID_EXPLICIT_STATE exige has_explicit_external_state=True.",
+            reason=REASON_HYBRID_EXPLICIT_STATE_REQUIRED,
+        )
+
+    if parsed_class is ExpressivityClass.TC0:
+        classification = PermutationCompositionVerdict.OUT_OF_CLASS
+        if negative_benchmark_report.classification is not None:
+            declared_verdict = _parse_permutation_verdict(negative_benchmark_report.classification)
+            if declared_verdict is not PermutationCompositionVerdict.OUT_OF_CLASS:
+                raise ModelArtifactManifestError(
+                    "ARCH-G2: arquitetura TC0 não pode declarar classificação IN_CLASS para "
+                    "composição de permutação (classificação obrigatória: OUT_OF_CLASS).",
+                    reason=REASON_TC0_PERMUTATION_COMPOSITION_OUT_OF_CLASS,
+                )
+        allowed = not negative_benchmark_report.claims_permutation_composition
+        reason = (
+            "tc0_out_of_class_acknowledged"
+            if allowed
+            else REASON_TC0_PERMUTATION_COMPOSITION_OUT_OF_CLASS
+        )
+    else:
+        if negative_benchmark_report.measured_accuracy <= negative_benchmark_report.chance_baseline:
+            classification = PermutationCompositionVerdict.OUT_OF_CLASS
+            allowed = not negative_benchmark_report.claims_permutation_composition
+            reason = (
+                "empirical_out_of_class_acknowledged"
+                if allowed
+                else REASON_PERMUTATION_COMPOSITION_BENCHMARK_FAILED
+            )
+        else:
+            classification = PermutationCompositionVerdict.IN_CLASS
+            allowed = True
+            reason = "permutation_composition_in_class_verified"
+
+    normalized_without_digest = replace(
+        negative_benchmark_report,
+        expressivity_class=parsed_class,
+        classification=classification,
+        unresolved_failure_modes=tuple(canonical_input["unresolved_failure_modes"]),
+        report_digest=None,
+    )
+    persisted_report = replace(
+        normalized_without_digest,
+        report_digest=normalized_without_digest.compute_report_digest(),
+    )
+    return PermutationCompositionGateResult(
+        expressivity_class=parsed_class,
+        classification=classification,
+        allowed_for_promotion=allowed,
+        reason=reason,
+        negative_benchmark_report=persisted_report,
+    )
+
+
 class ModelArtifactManifestError(ValueError):
     """Erro fail-closed na validação, assinatura ou verificação de `ModelArtifactManifest`."""
 
@@ -124,6 +559,21 @@ class ModelArtifactManifestError(ValueError):
         super().__init__(message)
         self.reason = reason
         self.invariant = invariant
+
+
+class _ManifestUnsafePickleError(ModelArtifactManifestError, UnsafePickleArtifactError):
+    """Erro fail-closed unificado para rejeição anti-pickle em `compute_weights_sha256`."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        artifact_path: str = "",
+        reason: str = "pickle_deserialization_forbidden",
+        invariant: str = MODEL_ARTIFACT_INVARIANT,
+    ) -> None:
+        ModelArtifactManifestError.__init__(self, message, reason=reason, invariant=invariant)
+        self.artifact_path = artifact_path
 
 
 class ModelRegistryLifecycleError(ValueError):
@@ -143,6 +593,24 @@ class ModelRegistryLifecycleError(ValueError):
         self.invariant = invariant
 
 
+def _reject_placeholder_str(value: str, field_name: str) -> str:
+    """Rejeita em modo fail-closed valores placeholder proibidos em campos canônicos."""
+    cleaned = unicodedata.normalize("NFC", value).strip()
+    lowered = cleaned.lower()
+    if lowered in FORBIDDEN_PLACEHOLDER_TOKENS:
+        raise ModelArtifactManifestError(
+            f"Valor placeholder proibido em '{field_name}': {cleaned!r}.",
+            reason=REASON_FORBIDDEN_PLACEHOLDER_VALUE,
+        )
+    tokens = [tok for tok in re.split(r"[\s:_\-.]+", lowered) if tok]
+    if any(tok in FORBIDDEN_PLACEHOLDER_TOKENS for tok in tokens):
+        raise ModelArtifactManifestError(
+            f"Valor placeholder proibido em '{field_name}': {cleaned!r}.",
+            reason=REASON_FORBIDDEN_PLACEHOLDER_VALUE,
+        )
+    return cleaned
+
+
 def is_mutable_model_alias(value: Any) -> bool:
     """Retorna verdadeiro se `value` for vazio ou um alias mutável proibido pelo `ModelRegistry`."""
     if not isinstance(value, str):
@@ -157,7 +625,7 @@ def _require_non_empty_exact_identifier(value: Any, field_name: str) -> str:
             f"Campo obrigatório '{field_name}' ausente ou vazio.",
             reason=f"invalid_{field_name}",
         )
-    cleaned = value.strip()
+    cleaned = _reject_placeholder_str(value, field_name)
     if is_mutable_model_alias(cleaned):
         raise ModelArtifactManifestError(
             f"Alias mutável proibido em '{field_name}': {cleaned!r}.",
@@ -270,19 +738,30 @@ def _require_ed25519_signature_label(value: Any, field_name: str = "signature_la
     return parsed.value
 
 
-def compute_weights_sha256(weights_bytes: bytes) -> str:
-    """Calcula o digest SHA-256 hexadecimal minúsculo dos bytes serializados de pesos."""
+def compute_weights_sha256(
+    weights_bytes: bytes,
+    *,
+    artifact_path: str | os.PathLike[str] | None = None,
+) -> str:
+    """Calcula o digest SHA-256 hexadecimal minúsculo dos bytes serializados de pesos.
+
+    Rejeita em modo fail-closed artefatos `.pkl`/`.pickle` ou payloads pickle protocol 0–5.
+    """
     if not isinstance(weights_bytes, (bytes, bytearray, memoryview)) or len(weights_bytes) == 0:
         raise ModelArtifactManifestError(
             "weights_bytes deve ser sequência não vazia de bytes.",
             reason="empty_weights_bytes",
         )
     raw_bytes = bytes(weights_bytes)
+    artifact_path_str = os.fspath(artifact_path) if artifact_path is not None else None
+    artifact_label = artifact_path_str if artifact_path_str is not None else "<weights_bytes>"
     try:
-        assert_not_pickle_artifact(data=raw_bytes)
-    except PickleDeserializationBlockedError as exc:
-        raise ModelArtifactManifestError(
+        assert_not_pickle_artifact(artifact_label, raw_bytes[:4096])
+        _assert_not_pickle_security(path=artifact_path_str, data=raw_bytes)
+    except (UnsafePickleArtifactError, PickleDeserializationBlockedError) as exc:
+        raise _ManifestUnsafePickleError(
             f"FAIL_CLOSED: pesos em formato pickle bloqueados ({exc.reason}).",
+            artifact_path=artifact_label,
             reason="pickle_deserialization_forbidden",
         ) from exc
     return hashlib.sha256(raw_bytes).hexdigest()
@@ -290,7 +769,7 @@ def compute_weights_sha256(weights_bytes: bytes) -> str:
 
 @dataclass(frozen=True)
 class PretrainingArchitectureMetadata:
-    """Metadados arquiteturais verificáveis do artefato de pré-treino (GQA + QK-Norm + RoPE)."""
+    """Metadados arquiteturais verificáveis do artefato de pré-treino (GQA + QK-Norm + RoPE + ARCH-G1)."""
 
     attention_type: str
     qk_norm: bool
@@ -306,9 +785,35 @@ class PretrainingArchitectureMetadata:
     total_params: int
     active_params: int
     mup_enabled: bool = True
+    expressivity_class: ExpressivityClass | str | None = ExpressivityClass.TC0
+    architecture_family: str = "dense_transformer"
+    uses_external_tools: bool = False
+    uses_external_memory: bool = False
+    uses_explicit_state_scratchpad: bool = False
+    external_capabilities: tuple[str, ...] = ()
+
+    def expressivity_declaration(self) -> ArchExpressivityDeclaration:
+        """Retorna a declaração ARCH-G1 associada aos metadados arquiteturais."""
+        return ArchExpressivityDeclaration(
+            expressivity_class=self.expressivity_class,
+            architecture_family=self.architecture_family,
+            uses_external_tools=self.uses_external_tools,
+            uses_external_memory=self.uses_external_memory,
+            uses_explicit_state_scratchpad=self.uses_explicit_state_scratchpad,
+            external_capabilities=self.external_capabilities,
+        )
 
     def to_canonical_dict(self) -> dict[str, Any]:
         """Valida em modo fail-closed e serializa os metadados arquiteturais."""
+        try:
+            expr_dict = validate_arch_expressivity_declaration(
+                self.expressivity_declaration()
+            ).to_canonical_dict()
+        except ArchExpressivityContractError as exc:
+            raise ModelArtifactManifestError(
+                str(exc),
+                reason=exc.reason,
+            ) from exc
         if (
             not isinstance(self.attention_type, str)
             or self.attention_type.strip() != REQUIRED_ATTENTION_TYPE
@@ -377,8 +882,11 @@ class PretrainingArchitectureMetadata:
             )
         return {
             "active_params": active_params,
+            "architecture_family": expr_dict["architecture_family"],
             "attention_type": REQUIRED_ATTENTION_TYPE,
             "d_model": d_model,
+            "expressivity_class": expr_dict["expressivity_class"],
+            "external_capabilities": expr_dict["external_capabilities"],
             "ffn_hidden_dim": ffn_hidden_dim,
             "max_seq_len": max_seq_len,
             "mup_enabled": mup_enabled,
@@ -389,6 +897,9 @@ class PretrainingArchitectureMetadata:
             "rope_enabled": rope_enabled,
             "rope_theta": round(rope_theta, 6),
             "total_params": total_params,
+            "uses_explicit_state_scratchpad": expr_dict["uses_explicit_state_scratchpad"],
+            "uses_external_memory": expr_dict["uses_external_memory"],
+            "uses_external_tools": expr_dict["uses_external_tools"],
             "vocab_size": vocab_size,
         }
 
@@ -522,8 +1033,57 @@ class HarnessArtifactBlock:
         }
 
     def compute_harness_digest(self) -> str:
-        """Calcula o digest SHA-256 canônico do bloco `HarnessArtifactBlock`."""
-        return sha256_canonical(self.to_canonical_dict())
+        """Calcula o digest SHA-256 canônico JCS (RFC 8785) do bloco `HarnessArtifactBlock`."""
+        return sha256_jcs_canonical(self.to_canonical_dict())
+
+    @classmethod
+    def from_validated_prompt_artifacts(
+        cls,
+        artifact_paths: Iterable[str | Any],
+        *,
+        skills_digest_sha256: str,
+        tool_policy_sha256: str,
+        relative_to: str | Any | None = None,
+        policy: Any | None = None,
+    ) -> tuple[HarnessArtifactBlock, tuple[Any, ...]]:
+        """Constrói `HarnessArtifactBlock` após validar `.jinja`/`.j2`/`.prompt`/`.mdc` em modo fail-closed."""
+        from arkhe_runtime.jinja_ssti_guard import (
+            JinjaSstiGuardError,
+            compute_prompt_bundle_sha256,
+            validate_template_or_prompt_file,
+        )
+
+        paths = list(artifact_paths)
+        if not paths:
+            raise ModelArtifactManifestError(
+                "FAIL_CLOSED: from_validated_prompt_artifacts exige ao menos um artefato "
+                "`.jinja`, `.j2`, `.prompt` ou `.mdc`.",
+                reason="empty_prompt_bundle_artifacts",
+            )
+        try:
+            reports = tuple(
+                validate_template_or_prompt_file(
+                    item,
+                    policy=policy,
+                    relative_to=relative_to,
+                )
+                for item in paths
+            )
+            prompt_bundle_sha256 = compute_prompt_bundle_sha256(reports)
+        except JinjaSstiGuardError as exc:
+            raise ModelArtifactManifestError(
+                str(exc),
+                reason=exc.reason,
+                invariant=exc.invariant,
+            ) from exc
+
+        block = cls(
+            prompt_bundle_sha256=prompt_bundle_sha256,
+            skills_digest_sha256=skills_digest_sha256,
+            tool_policy_sha256=tool_policy_sha256,
+        )
+        block.to_canonical_dict()
+        return block, reports
 
 
 @dataclass(frozen=True)
@@ -544,6 +1104,7 @@ class ModelArtifactManifest:
     seed: int
     provenance: ArtifactProvenanceBlock | None = None
     harness: HarnessArtifactBlock | None = None
+    expressivity_class: ExpressivityClass | str | None = None
     schema_version: str = MODEL_ARTIFACT_MANIFEST_SCHEMA_VERSION
     signature_label: str | CryptoSignatureLabel = MODEL_ARTIFACT_SIGNATURE_LABEL
 
@@ -619,11 +1180,15 @@ class ModelArtifactManifest:
                     reason="invalid_harness_artifact_block",
                 )
             payload["harness"] = self.harness.to_canonical_dict()
+        if self.expressivity_class is not None:
+            parsed_expr = parse_expressivity_class(self.expressivity_class, required=True)
+            assert parsed_expr is not None
+            payload["expressivity_class"] = parsed_expr.value
         return payload
 
     def compute_manifest_digest(self) -> str:
-        """Calcula o digest SHA-256 canônico da carga não assinada do manifesto."""
-        return sha256_canonical(self.canonical_unsigned_payload())
+        """Calcula o digest SHA-256 canônico JCS (RFC 8785) da carga não assinada do manifesto."""
+        return sha256_jcs_canonical(self.canonical_unsigned_payload())
 
     def to_dict(self) -> dict[str, Any]:
         """Serializa o manifesto completo (incluindo proveniência quando presente)."""
@@ -636,8 +1201,8 @@ class ModelArtifactManifest:
 
 def _signing_message(manifest: ModelArtifactManifest) -> tuple[bytes, str]:
     unsigned = manifest.canonical_unsigned_payload()
-    digest = sha256_canonical(unsigned)
-    message = MODEL_ARTIFACT_SIGNATURE_DOMAIN + canonical_json_bytes(unsigned)
+    digest = sha256_jcs_canonical(unsigned)
+    message = MODEL_ARTIFACT_SIGNATURE_DOMAIN + jcs_canonical_bytes(unsigned)
     return message, digest
 
 
@@ -866,7 +1431,7 @@ class AiArtifactPin:
                 "Campo obrigatório 'signature_ref' ausente ou vazio para verificação offline H5 -> V2.",
                 reason="missing_signature_ref",
             )
-        signature_ref = self.signature_ref.strip()
+        signature_ref = _reject_placeholder_str(self.signature_ref, "signature_ref")
         if (
             not isinstance(self.artifact_kind, str)
             or self.artifact_kind.strip() not in ALLOWED_AI_ARTIFACT_KINDS
@@ -892,7 +1457,8 @@ class AiArtifactPin:
                     "artifact_uri deve ser string não vazia quando fornecida.",
                     reason="invalid_artifact_uri",
                 )
-            uri = self.artifact_uri.strip()
+            uri = _reject_placeholder_str(self.artifact_uri, "artifact_uri")
+            assert_not_pickle_artifact(uri, b"")
             uri_lower = uri.lower()
             if "/resolve/" in uri_lower:
                 if (
@@ -911,11 +1477,19 @@ class AiArtifactPin:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> AiArtifactPin:
-        """Desserializa e valida um `AiArtifactPin` a partir de mapeamento JSON."""
+        """Desserializa e valida um `AiArtifactPin` a partir de mapeamento JSON (chaves fechadas)."""
         if not isinstance(data, Mapping):
             raise ModelArtifactManifestError(
                 "Entrada de AiArtifactPin deve ser um objeto JSON.",
                 reason="invalid_aibom_artifact",
+            )
+        unknown_keys = sorted(
+            str(key) for key in data.keys() if key not in ALLOWED_AI_ARTIFACT_PIN_KEYS
+        )
+        if unknown_keys:
+            raise ModelArtifactManifestError(
+                f"Chaves desconhecidas proibidas em AiArtifactPin: {unknown_keys!r}.",
+                reason=REASON_UNKNOWN_ARTIFACT_PIN_KEYS,
             )
         pin = cls(
             model_id=data.get("model_id", ""),
@@ -989,6 +1563,9 @@ class AibomDocument:
                 "AIBOM exige signature_ref verificável offline em H5 -> V2.",
                 reason="missing_aibom_signature_ref",
             )
+        clean_signature_ref = _reject_placeholder_str(self.signature_ref, "signature_ref")
+        clean_bom_format = _reject_placeholder_str(str(self.bom_format), "bom_format")
+        clean_spec_version = _reject_placeholder_str(str(self.spec_version), "spec_version")
         if self.ring0_fs_state not in RING0_FS_STATES:
             raise ModelArtifactManifestError(
                 f"ring0_fs_state inválido: esperado em {sorted(RING0_FS_STATES)}, "
@@ -1032,7 +1609,7 @@ class AibomDocument:
             )
         return {
             "artifacts": canonical_artifacts,
-            "bom_format": str(self.bom_format).strip(),
+            "bom_format": clean_bom_format,
             "canonical_escalation_path": self.canonical_escalation_path,
             "gov2_targets": list(GOV2_TARGETS),
             "offline_verifier_path": self.offline_verifier_path,
@@ -1041,14 +1618,14 @@ class AibomDocument:
             "ring0_mtace_targets": list(RING0_MTACE_TARGETS),
             "ring6_stages": list(RING6_REQUIRED_STAGES),
             "schema_version": self.schema_version,
-            "signature_ref": self.signature_ref.strip(),
-            "spec_version": str(self.spec_version).strip(),
+            "signature_ref": clean_signature_ref,
+            "spec_version": clean_spec_version,
             "v0_formal_anchor_digest": v0_anchor,
         }
 
     def compute_aibom_digest(self) -> str:
-        """Calcula o digest SHA-256 canônico determinístico do `AibomDocument`."""
-        return sha256_canonical(self.to_canonical_dict())
+        """Calcula o digest SHA-256 canônico JCS (RFC 8785) determinístico do `AibomDocument`."""
+        return sha256_jcs_canonical(self.to_canonical_dict())
 
     def verify_offline(
         self,
@@ -1098,11 +1675,19 @@ class AibomDocument:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> AibomDocument:
-        """Desserializa um `AibomDocument` emitido por `scripts/generate-sbom.sh` ou registro."""
+        """Desserializa um `AibomDocument` emitido por `scripts/generate-sbom.sh` ou registro (chaves fechadas)."""
         if not isinstance(data, Mapping):
             raise ModelArtifactManifestError(
                 "Documento AIBOM deve ser um objeto JSON.",
                 reason="invalid_aibom_document",
+            )
+        unknown_keys = sorted(
+            str(key) for key in data.keys() if key not in ALLOWED_AIBOM_DOCUMENT_KEYS
+        )
+        if unknown_keys:
+            raise ModelArtifactManifestError(
+                f"Chaves desconhecidas proibidas em AibomDocument: {unknown_keys!r}.",
+                reason=REASON_UNKNOWN_AIBOM_KEYS,
             )
         raw_artifacts = data.get("artifacts")
         if not isinstance(raw_artifacts, list) or len(raw_artifacts) == 0:
@@ -1158,6 +1743,11 @@ class ModelPromotionRecord:
     promoted_by: str
     global_agi_validated: bool = False
     aibom_digest: str | None = None
+    algorithm_card_digest: str | None = None
+    derived_epistemic_state: str | None = None
+    expressivity_class: str | None = None
+    permutation_composition_classification: str | None = None
+    negative_benchmark_digest: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1170,6 +1760,7 @@ class ResolvedModelArtifact:
     weights_sha256: str
     manifest_digest: str
     verified: bool = True
+    negative_benchmark_report: NegativeBenchmarkReport | None = None
 
 
 @runtime_checkable
@@ -1197,6 +1788,9 @@ class ModelRegistryLifecycleAdapter(Protocol):
         expected_manifest: ModelArtifactManifest | None = None,
         f1_manifest: ExperimentManifest | None = None,
         aibom_document: AibomDocument | None = None,
+        algorithm_card: Any | None = None,
+        gate_evidence_bundle: Any | None = None,
+        negative_benchmark_report: NegativeBenchmarkReport | None = None,
         gate_kwargs: Mapping[str, Any] | None = None,
         now: int | None = None,
     ) -> ModelPromotionRecord:
@@ -1219,16 +1813,33 @@ __all__ = [
     "AIBOM_OFFLINE_VERIFIER_PATH",
     "AIBOM_SCHEMA_VERSION",
     "AIBOM_SPEC_VERSION",
+    "ALLOWED_AIBOM_DOCUMENT_KEYS",
     "ALLOWED_AI_ARTIFACT_KINDS",
+    "ALLOWED_AI_ARTIFACT_PIN_KEYS",
+    "ALLOWED_EXPRESSIVITY_CLASSES",
+    "ALLOWED_NEGATIVE_BENCHMARK_REPORT_KEYS",
     "ALLOWED_PRETRAINING_SCALE_TIERS",
     "ALLOWED_QAT_SCHEMES",
+    "EXPRESSIVITY_OUT_OF_CLASS",
     "FORBIDDEN_MUTABLE_MODEL_ALIASES",
+    "FORBIDDEN_PLACEHOLDER_TOKENS",
     "GOV2_TARGETS",
     "MODEL_ARTIFACT_INVARIANT",
     "MODEL_ARTIFACT_MANIFEST_SCHEMA_VERSION",
     "MODEL_ARTIFACT_SIGNATURE_ALGORITHM",
     "MODEL_ARTIFACT_SIGNATURE_DOMAIN",
     "MODEL_ARTIFACT_SIGNATURE_LABEL",
+    "REASON_EXPRESSIVITY_CLASS_MISMATCH",
+    "REASON_FORBIDDEN_PLACEHOLDER_VALUE",
+    "REASON_HYBRID_EXPLICIT_STATE_REQUIRED",
+    "REASON_INVALID_EXPRESSIVITY_CLASS",
+    "REASON_INVALID_NEGATIVE_BENCHMARK_REPORT",
+    "REASON_MISSING_EXPRESSIVITY_CLASS",
+    "REASON_MISSING_NEGATIVE_BENCHMARK_REPORT",
+    "REASON_PERMUTATION_COMPOSITION_BENCHMARK_FAILED",
+    "REASON_TC0_PERMUTATION_COMPOSITION_OUT_OF_CLASS",
+    "REASON_UNKNOWN_AIBOM_KEYS",
+    "REASON_UNKNOWN_ARTIFACT_PIN_KEYS",
     "REQUIRED_ATTENTION_TYPE",
     "REQUIRED_QAT_TERNARY_LEVELS",
     "RING0_FS_ESCALATION_CHAIN",
@@ -1238,7 +1849,9 @@ __all__ = [
     "RING6_REQUIRED_STAGES",
     "AiArtifactPin",
     "AibomDocument",
+    "ArchExpressivityDeclaration",
     "ArtifactProvenanceBlock",
+    "ExpressivityClass",
     "HarnessArtifactBlock",
     "ModelArtifactManifest",
     "ModelArtifactManifestError",
@@ -1246,12 +1859,20 @@ __all__ = [
     "ModelPromotionRecord",
     "ModelRegistryLifecycleAdapter",
     "ModelRegistryLifecycleError",
+    "NegativeBenchmarkReport",
+    "PermutationCompositionGateResult",
+    "PermutationCompositionVerdict",
     "PretrainingArchitectureMetadata",
     "PretrainingScaleTier",
     "QatProfileMetadata",
     "ResolvedModelArtifact",
+    "UnsafePickleArtifactError",
+    "assert_not_pickle_artifact",
+    "assert_not_pickle_file",
     "compute_weights_sha256",
+    "evaluate_permutation_composition_gate",
     "is_mutable_model_alias",
+    "parse_expressivity_class",
     "sign_model_artifact_manifest",
     "validate_manifest_portable_artifacts",
     "verify_model_artifact_manifest",

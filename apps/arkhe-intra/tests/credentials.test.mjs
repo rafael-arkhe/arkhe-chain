@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { createServer } from 'node:http';
 import { generateKeyPairSync, sign } from 'node:crypto';
 
 const cwd = fileURLToPath(new URL('..', import.meta.url));
@@ -13,7 +14,7 @@ execFileSync(process.execPath, ['scripts/setup.mjs'], { cwd, env: process.env, s
 const { handle } = await import('../lib/http.mjs');
 const { db, auditIntegrity } = await import('../lib/store.mjs');
 const { accounts } = await import('../lib/auth.mjs');
-const { possessionStatement } = await import('../lib/credentials.mjs');
+const { possessionStatement, requestCredential } = await import('../lib/credentials.mjs');
 const credentials = JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, 'credentials.json')));
 const origin = 'http://127.0.0.1:3003', cookies = {};
 const password = 'Synthetic registration test password 2026!';
@@ -99,7 +100,7 @@ test('credential registration: invitation, proof of possession and signed activa
     assert.equal((await request('credentials/trust', { user: 'author' })).status, 403);
     const duplicateKeyInvite = await invite('another-identity@example.test');
     assert.equal((await request('registration', { method: 'POST', data: await submission(duplicateKeyInvite) })).status, 409);
-    const reloaded = execFileSync(process.execPath, ['--input-type=module', '-e', "import {login} from './lib/auth.mjs'; const result=login(process.env.ARKHE_TEST_EMAIL,process.env.ARKHE_TEST_PASSWORD); if(result.user.role!=='author') process.exit(2); console.log('PASS persisted signed credential');"], {
+    const reloaded = execFileSync(process.execPath, ['--input-type=module', '-e', "import {login} from './lib/auth.mjs'; const result=await login(process.env.ARKHE_TEST_EMAIL,process.env.ARKHE_TEST_PASSWORD); if(result.user.role!=='author') process.exit(2); console.log('PASS persisted signed credential');"], {
       cwd, env: { ...process.env, ARKHE_TEST_EMAIL: invitation.email, ARKHE_TEST_PASSWORD: password }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
     });
     assert.match(reloaded, /PASS persisted signed credential/);
@@ -240,6 +241,234 @@ test('credential registration: invitation, proof of possession and signed activa
   });
 });
 
+async function withRealIntraServer(fn) {
+  const server = createServer(async (req, res) => {
+    try {
+      const url = new URL(req.url || '/', `http://127.0.0.1:${server.address().port}`);
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const bodyBuf = chunks.length ? Buffer.concat(chunks) : undefined;
+      const headers = new Headers();
+      for (const [k, v] of Object.entries(req.headers)) {
+        if (Array.isArray(v)) headers.set(k, v.join(', '));
+        else if (v !== undefined) headers.set(k, v);
+      }
+      const webReq = new Request(url.toString(), {
+        method: req.method,
+        headers,
+        ...(bodyBuf && req.method !== 'GET' && req.method !== 'HEAD' ? { body: bodyBuf } : {}),
+      });
+      const segments = url.pathname.replace(/^\/api\/?/, '').split('/').filter(Boolean);
+      const webRes = await handle(webReq, segments);
+      res.statusCode = webRes.status;
+      webRes.headers.forEach((value, key) => res.setHeader(key, value));
+      res.end(Buffer.from(await webRes.arrayBuffer()));
+    } catch (err) {
+      res.statusCode = 500;
+      res.end(String(err));
+    }
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const prevOrigin = process.env.ARKHE_INTRA_ORIGIN;
+  process.env.ARKHE_INTRA_ORIGIN = baseUrl;
+  try {
+    await fn(baseUrl);
+  } finally {
+    if (prevOrigin === undefined) delete process.env.ARKHE_INTRA_ORIGIN;
+    else process.env.ARKHE_INTRA_ORIGIN = prevOrigin;
+    await new Promise(resolve => server.close(resolve));
+  }
+}
+
+test('requestCredential is async and POST /api/registration does not block the event loop', async () => {
+  db().prepare("DELETE FROM login_attempts WHERE subject='registration'").run();
+
+  // Direct consumer check: requestCredential must return a Promise and reject on replay.
+  const directInvite = await invite('async-direct-reg@example.test', 'author');
+  const directPair = generateKeyPairSync('ed25519');
+  const directPayload = await submission(directInvite, directPair, 'Direct Async Person');
+  const pendingPromise = requestCredential(directPayload);
+  assert.equal(typeof pendingPromise?.then, 'function', 'requestCredential must return a Promise');
+  const directResult = await pendingPromise;
+  assert.equal(directResult.status, 'pending');
+  assert.equal(directResult.email, 'async-direct-reg@example.test');
+  await assert.rejects(() => requestCredential(directPayload), error => error.status === 400);
+
+  // Prepare 6 distinct valid registration payloads before starting the concurrent burst.
+  const payloads = [];
+  for (let i = 0; i < 6; i++) {
+    const inv = await invite(`nonblock-reg-${i}@example.test`, 'author');
+    const pair = generateKeyPairSync('ed25519');
+    payloads.push(await submission(inv, pair, `NonBlocking User ${i}`));
+  }
+
+  await withRealIntraServer(async baseUrl => {
+    const warm = await fetch(`${baseUrl}/api/health`);
+    assert.equal(warm.status, 200);
+
+    const tickIntervalMs = 10;
+    let tickCount = 0;
+    let maxTickLagMs = 0;
+    let lastTickAt = performance.now();
+    const timer = setInterval(() => {
+      const now = performance.now();
+      const lag = Math.max(0, now - lastTickAt - tickIntervalMs);
+      if (lag > maxTickLagMs) maxTickLagMs = lag;
+      lastTickAt = now;
+      tickCount += 1;
+    }, tickIntervalMs);
+
+    let regResponses = [];
+    let healthDurations = [];
+    try {
+      const regBurst = payloads.map(body =>
+        fetch(`${baseUrl}/api/registration`, {
+          method: 'POST',
+          headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        }),
+      );
+
+      const healthProbes = Promise.all(
+        [15, 30, 45, 60].map(
+          delayMs =>
+            new Promise((resolve, reject) => {
+              setTimeout(async () => {
+                try {
+                  const start = performance.now();
+                  const res = await fetch(`${baseUrl}/api/health`);
+                  const durationMs = performance.now() - start;
+                  const payload = await res.json();
+                  assert.equal(res.status, 200);
+                  assert.equal(payload.status, 'ok');
+                  resolve(durationMs);
+                } catch (err) {
+                  reject(err);
+                }
+              }, delayMs);
+            }),
+        ),
+      );
+
+      [regResponses, healthDurations] = await Promise.all([Promise.all(regBurst), healthProbes]);
+    } finally {
+      clearInterval(timer);
+    }
+
+    for (const res of regResponses) {
+      assert.equal(res.status, 202);
+      const body = await res.json();
+      assert.equal(body.status, 'pending');
+    }
+
+    const maxHealthMs = Math.max(...healthDurations);
+    assert.ok(tickCount >= 2, `expected event loop timer ticks during registration burst, got ${tickCount}`);
+    assert.ok(maxTickLagMs < 120, `expected event loop max tick lag < 120ms during registration burst, got ${maxTickLagMs}ms`);
+    assert.ok(maxHealthMs < 350, `expected /api/health to respond in < 350ms during registration burst, got ${maxHealthMs}ms`);
+  });
+});
+
+test('POST /api/registration derives password asynchronously without blocking the event loop and fails closed under concurrency', async t => {
+  const { requestCredentialAsync } = await import('../lib/credentials.mjs');
+  assert.equal(typeof requestCredentialAsync, 'function');
+
+  await login('owner');
+  db().prepare("DELETE FROM login_attempts WHERE subject='registration'").run();
+
+  await t.test('concurrent timer fires without event loop stall (> 30 ms) during POST /api/registration and preserves login parity', async () => {
+    const asyncInvite = await invite('async-reg@example.test', 'author');
+    const asyncPair = generateKeyPairSync('ed25519');
+    const asyncPayload = await submission(asyncInvite, asyncPair, 'Pessoa Assíncrona');
+
+    let finished = false;
+    const delayMs = 5;
+    const startedAt = performance.now();
+    const timerPromise = new Promise(resolve => {
+      setTimeout(() => {
+        resolve({
+          lagMs: Math.max(0, performance.now() - startedAt - delayMs),
+          finishedBeforeTimer: finished,
+        });
+      }, delayMs);
+    });
+
+    const requestPromise = request('registration', { method: 'POST', data: asyncPayload }).then(res => {
+      finished = true;
+      return res;
+    });
+
+    const [res, timer] = await Promise.all([requestPromise, timerPromise]);
+    assert.equal(res.status, 202);
+    assert.equal(res.data.status, 'pending');
+    assert.equal(res.data.email, asyncInvite.email);
+    assert.equal(res.data.role, 'author');
+    assert.ok(
+      timer.lagMs <= 30,
+      `expected event loop timer lag <= 30ms during POST /api/registration, got ${timer.lagMs.toFixed(2)}ms`,
+    );
+    assert.equal(
+      timer.finishedBeforeTimer,
+      false,
+      'expected concurrent timer to fire while scrypt password derivation is in flight',
+    );
+
+    const row = db().prepare('SELECT * FROM credential_requests WHERE id=?').get(res.data.id);
+    assert.match(row.password_hash, /^[0-9a-f]{128}$/);
+
+    // Approve and verify functional parity with login using the derived password hash.
+    const challenge = await request(`credentials/requests/${res.data.id}/challenge`, { user: 'owner' });
+    assert.equal(challenge.status, 200);
+    const ownerSig = sign(
+      null,
+      Buffer.from(challenge.data.statement),
+      readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, 'owner.private.pem')),
+    ).toString('base64');
+    const approved = await request(`credentials/requests/${res.data.id}/approve`, {
+      method: 'POST',
+      user: 'owner',
+      data: { signature: ownerSig },
+    });
+    assert.equal(approved.status, 200);
+
+    const loggedIn = await request('login', {
+      method: 'POST',
+      data: { email: asyncInvite.email, password },
+    });
+    assert.equal(loggedIn.status, 200);
+    assert.equal(loggedIn.data.email, asyncInvite.email);
+  });
+
+  await t.test('concurrent POST /api/registration with the same invitation fails closed for the second request', async () => {
+    const raceInvite = await invite('race-reg@example.test', 'reviewer');
+    const racePair = generateKeyPairSync('ed25519');
+    const racePayload = await submission(raceInvite, racePair, 'Pessoa Concorrente');
+
+    const [first, second] = await Promise.all([
+      request('registration', { method: 'POST', data: racePayload }),
+      request('registration', { method: 'POST', data: racePayload }),
+    ]);
+
+    const statuses = [first.status, second.status].sort((a, b) => a - b);
+    assert.deepEqual(statuses, [202, 400]);
+
+    const failed = first.status === 400 ? first : second;
+    assert.match(failed.data.error, /Convite inválido ou indisponível/i);
+
+    const persisted = db()
+      .prepare('SELECT COUNT(*) AS n FROM credential_requests WHERE invitation_id=?')
+      .get(raceInvite.id);
+    assert.equal(persisted.n, 1);
+
+    const inviteRow = db()
+      .prepare('SELECT status, consumed_at FROM credential_invitations WHERE id=?')
+      .get(raceInvite.id);
+    assert.equal(inviteRow.status, 'consumed');
+    assert.ok(inviteRow.consumed_at);
+  });
+});
+
 test('purgeExpiredIntraIdentityRecords removes expired invitations, rejected requests and recovery grants while preserving account_lifecycle', async () => {
   const { INTRA_IDENTITY_RETENTION_POLICIES, purgeExpiredIntraIdentityRecords } = await import('../lib/lgpd-retention.mjs');
   const connection = db();
@@ -353,4 +582,95 @@ test('purgeExpiredIntraIdentityRecords removes expired invitations, rejected req
   assert.ok(connection.prepare('SELECT 1 FROM account_recovery_requests WHERE id=?').get('rec-req-pending-purge'));
   assert.equal(connection.prepare('SELECT COUNT(*) AS n FROM enrolled_accounts').get().n, enrolledBefore);
   assert.equal(connection.prepare('SELECT COUNT(*) AS n FROM account_lifecycle').get().n, lifecycleBefore);
+});
+
+test('createRetentionPolicy rejects unknown keys and placeholders fail-closed', async () => {
+  const {
+    ALLOWED_RETENTION_POLICY_KEYS,
+    ALLOWED_PURGE_RECEIPT_KEYS,
+    ALLOWED_PURGE_TABLE_KEYS,
+    assertClosedKeys,
+    createRetentionPolicy,
+  } = await import('../lib/lgpd-retention.mjs');
+
+  assert.ok(Object.isFrozen(ALLOWED_RETENTION_POLICY_KEYS));
+  assert.ok(Object.isFrozen(ALLOWED_PURGE_RECEIPT_KEYS));
+  assert.ok(Object.isFrozen(ALLOWED_PURGE_TABLE_KEYS));
+  assert.throws(
+    () => assertClosedKeys({ id: 'ok', extra: 'nope' }, ALLOWED_RETENTION_POLICY_KEYS, 'teste'),
+    /chave desconhecida/i,
+  );
+
+  // Chave desconhecida / placeholder em createRetentionPolicy()
+  assert.throws(
+    () =>
+      createRetentionPolicy({
+        id: 'intra-test-ttl',
+        scope: 'intra-identity',
+        table: 'credential_invitations',
+        retentionDays: 7,
+        unknownKey: 'forged',
+      }),
+    /chave desconhecida/i,
+  );
+  assert.throws(
+    () =>
+      createRetentionPolicy({
+        id: 'intra-test-ttl',
+        scope: 'intra-identity',
+        table: 'credential_invitations',
+        retentionDays: 7,
+        placeholder: 'tbd',
+      }),
+    /chave desconhecida/i,
+  );
+
+  // Valores placeholder em campos textuais
+  for (const field of ['id', 'scope', 'policyVersion', 'legalBasis']) {
+    assert.throws(
+      () =>
+        createRetentionPolicy({
+          id: 'intra-test-ttl',
+          scope: 'intra-identity',
+          table: 'credential_invitations',
+          retentionDays: 7,
+          [field]: 'TBD',
+        }),
+      /placeholder/i,
+    );
+  }
+
+  // NaN / Infinity em ttlMs ou retentionDays mesmo quando o outro campo é válido
+  assert.throws(
+    () =>
+      createRetentionPolicy({
+        id: 'intra-test-ttl',
+        scope: 'intra-identity',
+        table: 'credential_invitations',
+        ttlMs: NaN,
+        retentionDays: 7,
+      }),
+    /FAIL_CLOSED/,
+  );
+  assert.throws(
+    () =>
+      createRetentionPolicy({
+        id: 'intra-test-ttl',
+        scope: 'intra-identity',
+        table: 'credential_invitations',
+        ttlMs: 60_000,
+        retentionDays: Infinity,
+      }),
+    /FAIL_CLOSED/,
+  );
+
+  // Normalização NFC em campos textuais válidos
+  const policy = createRetentionPolicy({
+    id: 'pol-cafe\u0301',
+    scope: 'escopo-ac\u0327a\u0303o',
+    table: 'credential_invitations',
+    retentionDays: 7,
+  });
+  assert.equal(policy.id, 'pol-caf\u00e9');
+  assert.equal(policy.scope, 'escopo-a\u00e7\u00e3o');
 });

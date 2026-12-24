@@ -1038,8 +1038,11 @@ fn rtmr_extension_fails_with_a_typed_platform_error_off_linux() {
 fn rejects_co_attestation_bundle_missing_trusted_base_manifest() {
     use arkhe_tee::co_attestation::{
         build_co_attestation_bundle, derive_co_attestation_report_data,
-        verify_co_attestation_binding, ProofSchemeId, SchemeProofEnvelope, TeeCoAttestationBundle,
-        TrustedBaseManifest,
+        derive_co_attestation_report_data_with_manifest,
+        derive_co_attestation_report_data_with_workload, verify_co_attestation_binding,
+        ProofSchemeId, ProofSchemePolicy, ProofSchemeStatus, SchemeProofEnvelope,
+        TeeCoAttestationBundle, TrustedBaseManifest, CO_ATTESTATION_DOMAIN,
+        CO_ATTESTATION_MANIFEST_DOMAIN,
     };
 
     let envelope = SchemeProofEnvelope {
@@ -1049,6 +1052,7 @@ fn rejects_co_attestation_bundle_missing_trusted_base_manifest() {
         public_inputs: vec![Digest32::from([0x01u8; 32]), Digest32::from([0x02u8; 32])],
     };
     let action_digest = Digest32::from([0x55u8; 32]);
+    let workload_id = Digest32::from([0x33u8; 32]);
     let valid_manifest = TrustedBaseManifest {
         source_hash: "11".repeat(32),
         binary_hash: "22".repeat(32),
@@ -1060,6 +1064,7 @@ fn rejects_co_attestation_bundle_missing_trusted_base_manifest() {
     let bundle = build_co_attestation_bundle(
         envelope.clone(),
         action_digest,
+        workload_id,
         valid_manifest.clone(),
         1_800_000_000,
     );
@@ -1149,6 +1154,7 @@ fn rejects_co_attestation_bundle_missing_trusted_base_manifest() {
             let incomplete_bundle = build_co_attestation_bundle(
                 envelope.clone(),
                 action_digest,
+                workload_id,
                 incomplete_manifest,
                 1_800_000_000,
             );
@@ -1219,6 +1225,201 @@ fn rejects_co_attestation_bundle_missing_trusted_base_manifest() {
         !verify_co_attestation_binding(&legacy_rd_bundle),
         "report_data sem digest do TrustedBaseManifest deve falhar fechado"
     );
+
+    // 6. (a) Não-colisão de domínio entre `derive_co_attestation_report_data_with_workload`
+    //    (`ARKHE-TEE-COATTEST-V2`) e `derive_co_attestation_report_data_with_manifest`
+    //    (`ARKHE-TEE-COATTEST-MANIFEST-V2`) mesmo para entradas idênticas.
+    assert_ne!(CO_ATTESTATION_MANIFEST_DOMAIN, CO_ATTESTATION_DOMAIN);
+    let proof_digest = envelope.proof_digest();
+    let rd_workload = derive_co_attestation_report_data_with_workload(
+        envelope.proof_scheme_id,
+        &action_digest,
+        &proof_digest,
+        &workload_id,
+    );
+    let rd_manifest_same_inputs = derive_co_attestation_report_data_with_manifest(
+        envelope.proof_scheme_id,
+        &action_digest,
+        &proof_digest,
+        &workload_id,
+        &workload_id,
+    );
+    assert_ne!(
+        rd_workload, rd_manifest_same_inputs,
+        "domínio de manifesto não pode colidir com domínio de workload para entradas idênticas"
+    );
+    let mut workload_rd_bundle = bundle.clone();
+    workload_rd_bundle.report_data = ReportData64::from(rd_workload);
+    assert!(
+        !verify_co_attestation_binding(&workload_rd_bundle),
+        "report_data derivado apenas sob ARKHE-TEE-COATTEST-V2 não pode satisfazer verificação de bundle com manifesto"
+    );
+
+    // 7. (b) Rejeição fail-closed de `workload_id == [0u8; 32]`, `action_digest == [0u8; 32]`
+    //    e de ausência de `workload_id` no JSON.
+    let zero_workload_bundle = build_co_attestation_bundle(
+        envelope.clone(),
+        action_digest,
+        Digest32::from([0u8; 32]),
+        valid_manifest.clone(),
+        1_800_000_000,
+    );
+    assert!(
+        !verify_co_attestation_binding(&zero_workload_bundle),
+        "bundle com workload_id zero deve falhar fechado"
+    );
+
+    let zero_action_bundle = build_co_attestation_bundle(
+        envelope.clone(),
+        Digest32::from([0u8; 32]),
+        workload_id,
+        valid_manifest.clone(),
+        1_800_000_000,
+    );
+    assert!(
+        !verify_co_attestation_binding(&zero_action_bundle),
+        "bundle com action_digest zero deve falhar fechado"
+    );
+
+    let mut missing_workload_json = serde_json::to_value(&bundle).expect("serializes bundle");
+    missing_workload_json
+        .as_object_mut()
+        .expect("bundle JSON object")
+        .remove("workload_id");
+    assert!(
+        serde_json::from_value::<TeeCoAttestationBundle>(missing_workload_json).is_err(),
+        "ausência de `workload_id` em TeeCoAttestationBundle deve falhar fechado"
+    );
+
+    // 8. (c) Rejeição de campos desconhecidos via `#[serde(deny_unknown_fields)]` nas 4 structs.
+    let mut unknown_bundle_json = serde_json::to_value(&bundle).expect("serializes bundle");
+    unknown_bundle_json
+        .as_object_mut()
+        .expect("bundle JSON object")
+        .insert(
+            "unexpected_field".to_string(),
+            serde_json::Value::String("forged".to_string()),
+        );
+    assert!(
+        serde_json::from_value::<TeeCoAttestationBundle>(unknown_bundle_json).is_err(),
+        "TeeCoAttestationBundle deve rejeitar campos desconhecidos"
+    );
+
+    let mut unknown_manifest_json =
+        serde_json::to_value(&valid_manifest).expect("serializes manifest");
+    unknown_manifest_json
+        .as_object_mut()
+        .expect("manifest JSON object")
+        .insert(
+            "extra_manifest_key".to_string(),
+            serde_json::Value::Bool(true),
+        );
+    assert!(
+        serde_json::from_value::<TrustedBaseManifest>(unknown_manifest_json).is_err(),
+        "TrustedBaseManifest deve rejeitar campos desconhecidos"
+    );
+
+    let mut unknown_envelope_json = serde_json::to_value(&envelope).expect("serializes envelope");
+    unknown_envelope_json
+        .as_object_mut()
+        .expect("envelope JSON object")
+        .insert(
+            "shadow_proof".to_string(),
+            serde_json::Value::String("deadbeef".to_string()),
+        );
+    assert!(
+        serde_json::from_value::<SchemeProofEnvelope>(unknown_envelope_json).is_err(),
+        "SchemeProofEnvelope deve rejeitar campos desconhecidos"
+    );
+
+    let policy = ProofSchemePolicy::new(
+        ProofSchemeId::Bn254Groth16,
+        ProofSchemeStatus::Active,
+        1_900_000_000,
+        true,
+    )
+    .expect("política BN254 válida");
+    let mut unknown_policy_json = serde_json::to_value(policy).expect("serializes policy");
+    unknown_policy_json
+        .as_object_mut()
+        .expect("policy JSON object")
+        .insert("bypass_tee".to_string(), serde_json::Value::Bool(true));
+    assert!(
+        serde_json::from_value::<ProofSchemePolicy>(unknown_policy_json).is_err(),
+        "ProofSchemePolicy deve rejeitar campos desconhecidos"
+    );
+
+    // 9. (d) Rejeição de placeholders, hashes all-zero e espaços nas bordas em `TrustedBaseManifest`.
+    let zero_hex_32 = "00".repeat(32);
+    let prefixed_zero_hex_32 = format!("0x{zero_hex_32}");
+    let invalid_values = [
+        "TODO",
+        "todo",
+        "TBD",
+        "N/A",
+        "n/a",
+        "UNKNOWN",
+        "PLACEHOLDER",
+        zero_hex_32.as_str(),
+        prefixed_zero_hex_32.as_str(),
+        "0x",
+        " rustc 1.85.0",
+        "rustc 1.85.0 ",
+        "\trustc 1.85.0\n",
+    ];
+    for bad_val in invalid_values {
+        let bad_manifests: [(&str, TrustedBaseManifest); 5] = [
+            (
+                "source_hash",
+                TrustedBaseManifest {
+                    source_hash: bad_val.to_string(),
+                    ..valid_manifest.clone()
+                },
+            ),
+            (
+                "binary_hash",
+                TrustedBaseManifest {
+                    binary_hash: bad_val.to_string(),
+                    ..valid_manifest.clone()
+                },
+            ),
+            (
+                "compiler_version",
+                TrustedBaseManifest {
+                    compiler_version: bad_val.to_string(),
+                    ..valid_manifest.clone()
+                },
+            ),
+            (
+                "axioms_manifest_hash",
+                TrustedBaseManifest {
+                    axioms_manifest_hash: bad_val.to_string(),
+                    ..valid_manifest.clone()
+                },
+            ),
+            (
+                "enclave_measurement_hex",
+                TrustedBaseManifest {
+                    enclave_measurement_hex: bad_val.to_string(),
+                    ..valid_manifest.clone()
+                },
+            ),
+        ];
+
+        for (field_name, bad_manifest) in bad_manifests {
+            let bad_bundle = build_co_attestation_bundle(
+                envelope.clone(),
+                action_digest,
+                workload_id,
+                bad_manifest,
+                1_800_000_000,
+            );
+            assert!(
+                !verify_co_attestation_binding(&bad_bundle),
+                "campo `{field_name}` com valor inválido `{bad_val:?}` deve ser rejeitado fail-closed"
+            );
+        }
+    }
 }
 
 #[cfg(feature = "model-attestation")]
@@ -1331,4 +1532,186 @@ fn tdx_quote_model_attestation_binding_enforces_fail_closed() {
         verify_model_attestation_quote(&aaca_missing_meta, &aaca_missing_proof, &policy),
         Err(TeeError::VerificationFailed { .. })
     ));
+}
+
+#[test]
+fn test_mtace_rejects_missing_flops_and_proof_of_training() {
+    use arkhe_tee::compute_attestation::{
+        verify_model_promotion_receipt, AdversarialVulnerabilityLevel, ComputeAttestationError,
+        ComputeAttestationPolicy, ComputeMeteringReceipt, FabConcentrationSnapshot,
+        ProofOfTrainingRecord, TrlMaturityEntry, EVENT_WINDOW_CLOSING,
+    };
+
+    let model_digest = Digest32::from([0x51u8; 32]);
+    let valid_pot = ProofOfTrainingRecord {
+        model_digest,
+        dataset_digest: Digest32::from([0x52u8; 32]),
+        hyperparameters_digest: Digest32::from([0x53u8; 32]),
+        declared_training_flops: 10_000_000_000_000_000_000u128,
+        hardware_cluster_id: "h100-cluster-br-01".to_string(),
+        tee_quote_digest: Some(Digest32::from([0x54u8; 32])),
+    };
+    let valid_trl = vec![TrlMaturityEntry {
+        mechanism_id: "on_chip_metering".to_string(),
+        trl_level: 5,
+        adversarial_vulnerability: AdversarialVulnerabilityLevel::Medium,
+        threat_vector_summary: "risco de desabilitação física de contadores sem selo de enclave"
+            .to_string(),
+        critical_rd_lag_months: 14,
+    }];
+    let mut valid_receipt = ComputeMeteringReceipt {
+        receipt_id: "mtace-rcpt-0001".to_string(),
+        mtace_targets: ("H4".to_string(), "FS".to_string()),
+        model_digest,
+        flops_consumed: Some(2_500_000_000_000_000u128),
+        chip_counter_attestation_digest: Digest32::from([0x55u8; 32]),
+        metering_window_start_epoch: 1_800_000_000,
+        metering_window_end_epoch: 1_800_003_600,
+        proof_of_training: Some(valid_pot.clone()),
+        governance_mechanisms: valid_trl,
+        report_data: None,
+    };
+    valid_receipt.report_data = Some(valid_receipt.derive_report_data());
+
+    let policy = ComputeAttestationPolicy::default();
+
+    // 1. Controle positivo: recibo MTACE completo com flops_consumed, proof-of-training e TRL passa.
+    let alert_none = verify_model_promotion_receipt(&valid_receipt, &policy, None)
+        .expect("recibo MTACE completo deve ser aceito");
+    assert!(alert_none.is_none());
+
+    // 2. COMP-G1: recibo MTACE sem flops_consumed (None) deve falhar fechado.
+    let mut missing_flops = valid_receipt.clone();
+    missing_flops.flops_consumed = None;
+    missing_flops.report_data = Some(missing_flops.derive_report_data());
+    assert!(
+        matches!(
+            verify_model_promotion_receipt(&missing_flops, &policy, None),
+            Err(ComputeAttestationError::MissingFlopsConsumed)
+        ),
+        "recibo MTACE sem flops_consumed deve ser rejeitado fail-closed"
+    );
+
+    // 3. COMP-G1: recibo MTACE com flops_consumed == 0 deve falhar fechado.
+    let mut zero_flops = valid_receipt.clone();
+    zero_flops.flops_consumed = Some(0);
+    zero_flops.report_data = Some(zero_flops.derive_report_data());
+    assert!(
+        matches!(
+            verify_model_promotion_receipt(&zero_flops, &policy, None),
+            Err(ComputeAttestationError::ZeroFlopsConsumed)
+        ),
+        "recibo MTACE com flops_consumed == 0 deve ser rejeitado fail-closed"
+    );
+
+    // 4. COMP-G2: promoção de modelo sem proof-of-training deve falhar fechado.
+    let mut missing_pot = valid_receipt.clone();
+    missing_pot.proof_of_training = None;
+    missing_pot.report_data = Some(missing_pot.derive_report_data());
+    assert!(
+        matches!(
+            verify_model_promotion_receipt(&missing_pot, &policy, None),
+            Err(ComputeAttestationError::MissingProofOfTraining)
+        ),
+        "modelo promovido sem proof-of-training deve ser rejeitado fail-closed"
+    );
+
+    // 5. COMP-G2: proof-of-training com dataset_digest nulo ou model_digest divergente falha fechado.
+    let mut zero_dataset_pot = valid_receipt.clone();
+    zero_dataset_pot
+        .proof_of_training
+        .as_mut()
+        .unwrap()
+        .dataset_digest = Digest32::ZERO;
+    zero_dataset_pot.report_data = Some(zero_dataset_pot.derive_report_data());
+    assert!(matches!(
+        verify_model_promotion_receipt(&zero_dataset_pot, &policy, None),
+        Err(ComputeAttestationError::ZeroProofOfTrainingDigest {
+            field: "dataset_digest"
+        })
+    ));
+
+    let mut mismatched_pot = valid_receipt.clone();
+    mismatched_pot
+        .proof_of_training
+        .as_mut()
+        .unwrap()
+        .model_digest = Digest32::from([0x99u8; 32]);
+    mismatched_pot.report_data = Some(mismatched_pot.derive_report_data());
+    assert!(matches!(
+        verify_model_promotion_receipt(&mismatched_pot, &policy, None),
+        Err(ComputeAttestationError::ProofOfTrainingModelMismatch { .. })
+    ));
+
+    // 6. COMP-G3: taxonomia TRL vazia ou nível fora de 1..=9 falha fechado.
+    let mut missing_trl = valid_receipt.clone();
+    missing_trl.governance_mechanisms.clear();
+    missing_trl.report_data = Some(missing_trl.derive_report_data());
+    assert!(matches!(
+        verify_model_promotion_receipt(&missing_trl, &policy, None),
+        Err(ComputeAttestationError::MissingTrlTaxonomy)
+    ));
+
+    let mut invalid_trl = valid_receipt.clone();
+    invalid_trl.governance_mechanisms[0].trl_level = 10;
+    invalid_trl.report_data = Some(invalid_trl.derive_report_data());
+    assert!(matches!(
+        verify_model_promotion_receipt(&invalid_trl, &policy, None),
+        Err(ComputeAttestationError::InvalidTrlLevel { trl_level: 10, .. })
+    ));
+
+    // 7. COMP-G4: P&D crítico atrasado frente à concentração de fabricação dispara WINDOW_CLOSING.
+    let lagged_snapshot = FabConcentrationSnapshot {
+        top_fab_share_bps: 8_500,
+        concentration_threshold_bps: 7_000,
+        critical_rd_lag_months: 18,
+        max_acceptable_rd_lag_months: 12,
+    };
+    let alert = verify_model_promotion_receipt(&valid_receipt, &policy, Some(&lagged_snapshot))
+        .expect("avaliação válida com snapshot")
+        .expect("deve emitir alerta WINDOW_CLOSING quando P&D crítico está atrasado");
+    assert_eq!(alert.event_type, EVENT_WINDOW_CLOSING);
+    assert_eq!(alert.receipt_id, "mtace-rcpt-0001");
+    assert_eq!(alert.top_fab_share_bps, 8_500);
+    assert_eq!(alert.max_rd_lag_months, 18);
+    assert!(alert
+        .lagged_mechanisms
+        .contains(&"on_chip_metering".to_string()));
+
+    // 8. COMP-G4: sem atraso acima do limiar não emite alerta.
+    let healthy_snapshot = FabConcentrationSnapshot {
+        top_fab_share_bps: 8_500,
+        concentration_threshold_bps: 7_000,
+        critical_rd_lag_months: 6,
+        max_acceptable_rd_lag_months: 18,
+    };
+    let no_alert = verify_model_promotion_receipt(&valid_receipt, &policy, Some(&healthy_snapshot))
+        .expect("avaliação saudável");
+    assert!(no_alert.is_none());
+
+    // 9. COMP-G4: política com block_on_window_closing == true bloqueia fail-closed.
+    let blocking_policy = ComputeAttestationPolicy {
+        block_on_window_closing: true,
+        ..policy
+    };
+    assert!(matches!(
+        verify_model_promotion_receipt(&valid_receipt, &blocking_policy, Some(&lagged_snapshot)),
+        Err(ComputeAttestationError::WindowClosingBlocked { .. })
+    ));
+
+    // 10. Sensibilidade do digest: alterar flops_consumed altera o digest canônico.
+    let mut different_flops = valid_receipt.clone();
+    different_flops.flops_consumed = Some(9_999_999_999_999_999u128);
+    assert_ne!(valid_receipt.digest(), different_flops.digest());
+
+    // 11. Rejeição de campos desconhecidos via #[serde(deny_unknown_fields)].
+    let mut unknown_json = serde_json::to_value(&valid_receipt).expect("serializa recibo");
+    unknown_json
+        .as_object_mut()
+        .expect("objeto JSON")
+        .insert("bypass_metering".to_string(), serde_json::Value::Bool(true));
+    assert!(
+        serde_json::from_value::<ComputeMeteringReceipt>(unknown_json).is_err(),
+        "ComputeMeteringReceipt deve rejeitar campos desconhecidos"
+    );
 }

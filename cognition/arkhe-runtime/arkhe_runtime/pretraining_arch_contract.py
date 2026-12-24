@@ -12,20 +12,36 @@ Sem acoplamento a PyTorch/JAX e sem replicar acumuladores de `arkhe-rsi-jax`.
 from __future__ import annotations
 
 import math
+import re
+import unicodedata
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
+from arkhe_runtime.arch_expressivity_contract import (
+    ALLOWED_FRONTIER_MOE_FAMILIES,
+    ArchExpressivityContractError,
+    ArchExpressivityDeclaration,
+    ExpressivityClass,
+    validate_arch_expressivity_declaration,
+    validate_architecture_family_for_scale_tier,
+)
 from arkhe_runtime.eval_receipt import (
     DEFAULT_MUP_NUMERIC_TOLERANCE,
     NumericTolerancePolicy,
     VerificationMode,
     normalize_canonical_float,
-    sha256_canonical,
     verify_exact_digest,
     verify_numeric_within_tolerance,
 )
-from arkhe_runtime.experiment_contract import ExperimentContractError
+from arkhe_runtime.experiment_contract import (
+    ExperimentContractError,
+    sha256_jcs_canonical,
+)
+from arkhe_runtime.model_artifact_manifest import (
+    FORBIDDEN_PLACEHOLDER_TOKENS,
+    REASON_FORBIDDEN_PLACEHOLDER_VALUE,
+)
 
 PRETRAINING_ARCH_CONTRACT_SCHEMA_VERSION = "arkhe.f1.pretraining-arch-contract.v1"
 
@@ -33,7 +49,6 @@ ALLOWED_COMPUTE_DTYPES: frozenset[str] = frozenset({"BF16", "FP8"})
 REQUIRED_MASTER_ACCUMULATOR_DTYPE = "FP32"
 REQUIRED_LR_SCHEDULE = "WSD"
 REQUIRED_LOCAL_FIRST_ATTENTION = "GQA"
-ALLOWED_FRONTIER_MOE_FAMILIES: frozenset[str] = frozenset({"moe", "hybrid_moe"})
 REQUIRED_LOCAL_FIRST_TRANSFER_LADDER_M: tuple[int, ...] = (50, 200, 500)
 MUP_COORDINATE_CHECK_MAX_DRIFT = 0.05
 MUP_COORDINATE_CHECK_MAX_ACT_NORM_RATIO = 1.25
@@ -92,7 +107,16 @@ def _require_non_empty_str(value: Any, field_name: str) -> str:
             f"Campo obrigatório '{field_name}' ausente ou vazio.",
             reason=f"invalid_{field_name}",
         )
-    return value.strip()
+    cleaned = unicodedata.normalize("NFC", value).strip()
+    lowered = cleaned.lower()
+    if lowered in FORBIDDEN_PLACEHOLDER_TOKENS or any(
+        tok in FORBIDDEN_PLACEHOLDER_TOKENS for tok in re.split(r"[\s:_\-.]+", lowered) if tok
+    ):
+        raise PretrainingArchContractError(
+            f"Valor placeholder proibido em '{field_name}': {cleaned!r}.",
+            reason=REASON_FORBIDDEN_PLACEHOLDER_VALUE,
+        )
+    return cleaned
 
 
 def _require_positive_int(value: Any, field_name: str) -> int:
@@ -260,6 +284,22 @@ class ArchitectureSpec:
     qat_or_bitllm_compatible: bool
     mup_enabled: bool = True
     router_z_loss_coeff: float = 0.0
+    expressivity_class: ExpressivityClass | str | None = ExpressivityClass.TC0
+    uses_external_tools: bool = False
+    uses_external_memory: bool = False
+    uses_explicit_state_scratchpad: bool = False
+    external_capabilities: tuple[str, ...] = ()
+
+    def expressivity_declaration(self) -> ArchExpressivityDeclaration:
+        """Retorna a declaração ARCH-G1 acoplada a esta especificação arquitetural."""
+        return ArchExpressivityDeclaration(
+            expressivity_class=self.expressivity_class,
+            architecture_family=self.architecture_family,
+            uses_external_tools=self.uses_external_tools,
+            uses_external_memory=self.uses_external_memory,
+            uses_explicit_state_scratchpad=self.uses_explicit_state_scratchpad,
+            external_capabilities=self.external_capabilities,
+        )
 
     def to_canonical_dict(self) -> dict[str, Any]:
         """Serializa a especificação arquitetural em formato canônico determinístico."""
@@ -268,7 +308,16 @@ class ArchitectureSpec:
                 f"scale_tier inválido: {self.scale_tier!r}.",
                 reason="invalid_scale_tier",
             )
-        family = _require_non_empty_str(self.architecture_family, "architecture_family").lower()
+        try:
+            declaration = validate_arch_expressivity_declaration(self.expressivity_declaration())
+            expr_dict = declaration.to_canonical_dict()
+        except ArchExpressivityContractError as exc:
+            raise PretrainingArchContractError(
+                str(exc),
+                reason=exc.reason,
+                invariant=exc.invariant,
+            ) from exc
+        family = expr_dict["architecture_family"]
         total_params = _require_positive_int(self.total_params, "total_params")
         active_params = _require_positive_int(self.active_params, "active_params")
         if active_params > total_params:
@@ -287,12 +336,17 @@ class ArchitectureSpec:
             "active_params": active_params,
             "architecture_family": family,
             "attention_type": attention,
+            "expressivity_class": expr_dict["expressivity_class"],
+            "external_capabilities": expr_dict["external_capabilities"],
             "mup_enabled": mup_enabled,
             "qat_or_bitllm_compatible": qat_compatible,
             "qk_norm": qk_norm,
             "router_z_loss_coeff": round(router_z_loss, 9),
             "scale_tier": self.scale_tier.value,
             "total_params": total_params,
+            "uses_explicit_state_scratchpad": expr_dict["uses_explicit_state_scratchpad"],
+            "uses_external_memory": expr_dict["uses_external_memory"],
+            "uses_external_tools": expr_dict["uses_external_tools"],
         }
 
 
@@ -380,8 +434,8 @@ class CoordinateCheckEvidence:
         }
 
     def canonical_digest(self) -> str:
-        """Calcula o digest SHA-256 canônico da evidência empírica medida."""
-        return sha256_canonical(self.to_canonical_dict())
+        """Calcula o digest SHA-256 canônico JCS (RFC 8785) da evidência empírica medida."""
+        return sha256_jcs_canonical(self.to_canonical_dict())
 
 
 @dataclass(frozen=True)
@@ -622,8 +676,8 @@ class PretrainingArchitectureOptimizerContract:
         }
 
     def contract_digest(self) -> str:
-        """Calcula o digest SHA-256 canônico do contrato validado."""
-        return sha256_canonical(self.to_canonical_dict())
+        """Calcula o digest SHA-256 canônico JCS (RFC 8785) do contrato validado."""
+        return sha256_jcs_canonical(self.to_canonical_dict())
 
 
 def _validate_scale_tier_and_architecture(
@@ -734,13 +788,17 @@ def _validate_scale_tier_and_architecture(
                 f"recebido {total_params}.",
                 reason="params_out_of_frontier_moe_bounds",
             )
-        if arch_dict["architecture_family"] not in ALLOWED_FRONTIER_MOE_FAMILIES:
-            raise PretrainingArchContractError(
-                "Faixa FRONTIER_MOE (30B–70B+) exige architecture_family em "
-                f"{sorted(ALLOWED_FRONTIER_MOE_FAMILIES)}; recebido "
-                f"{arch_dict['architecture_family']!r}.",
-                reason="frontier_moe_requires_moe_family",
+        try:
+            validate_architecture_family_for_scale_tier(
+                arch_dict["architecture_family"],
+                require_frontier_moe=True,
             )
+        except ArchExpressivityContractError as exc:
+            raise PretrainingArchContractError(
+                str(exc),
+                reason=exc.reason,
+                invariant=exc.invariant,
+            ) from exc
         if active_params >= total_params:
             raise PretrainingArchContractError(
                 "Faixa FRONTIER_MOE exige active_params < total_params "
@@ -925,8 +983,11 @@ __all__ = [
     "REQUIRED_LOCAL_FIRST_TRANSFER_LADDER_M",
     "REQUIRED_LR_SCHEDULE",
     "REQUIRED_MASTER_ACCUMULATOR_DTYPE",
+    "ArchExpressivityContractError",
+    "ArchExpressivityDeclaration",
     "ArchitectureSpec",
     "CoordinateCheckEvidence",
+    "ExpressivityClass",
     "MuPCoordinateCheckSpec",
     "NumericPrecisionSpec",
     "OptimizerPartitionSpec",

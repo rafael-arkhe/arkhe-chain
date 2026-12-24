@@ -2,6 +2,7 @@
 import { useRef, useState } from 'react';
 import { Cpu, FileJson, Play, ShieldAlert, ShieldCheck, WifiOff } from 'lucide-react';
 import { createReactI18n } from '@arkhe/i18n-pt-br/react';
+import { triggerBlobDownload } from '@arkhe/offline-web-policy/blob-download';
 import e02Catalog from '@arkhe/i18n-pt-br/catalogs/e02';
 import { api } from '@/lib/client';
 import { validateE02UploadFile, verifyE02Browser } from '@/lib/e02-browser.mjs';
@@ -156,15 +157,11 @@ export function E02Verifier() {
 
   function download() {
     if (!result) return;
-    const blob = new Blob([`${JSON.stringify({ engine, synthetic_demo: isDemo, ...result }, null, 2)}\n`], {
-      type: 'application/json',
-    });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = 'laudo-e02.json';
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    triggerBlobDownload(
+      `${JSON.stringify({ engine, synthetic_demo: isDemo, ...result }, null, 2)}\n`,
+      'application/json',
+      'laudo-e02.json',
+    );
   }
 
   return (
