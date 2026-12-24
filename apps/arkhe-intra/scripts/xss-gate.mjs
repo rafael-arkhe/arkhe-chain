@@ -22,11 +22,18 @@ const REPO_APPS_ROOT = path.resolve(__dirname, '..', '..');
 export const DEFAULT_APP_SCOPE = 'arkhe-intra';
 
 /**
+ * Enum fechado (fail-closed) das fases do ciclo de promoção Trusted Types.
+ */
+export const TRUSTED_TYPES_PHASES = Object.freeze(['enforce', 'report-only']);
+
+/**
  * Mapa fechado (enum fail-closed) de perfis de aplicativos suportados pelo XSS-Gate.
  * Qualquer appScope fora deste mapa é rejeitado de forma determinística.
  * @typedef {{
  *   readonly appScope: 'arkhe-intra' | 'arkhe-enterprise' | 'arkhe-govtech';
  *   readonly defaultAppDir: string;
+ *   readonly trustedTypesPhase: 'enforce' | 'report-only';
+ *   readonly scanDirs: readonly string[];
  *   readonly e2eSchema: string;
  *   readonly telemetrySchema: string;
  *   readonly reportFile: string;
@@ -39,6 +46,8 @@ export const SUPPORTED_APP_PROFILES = Object.freeze({
   'arkhe-intra': Object.freeze({
     appScope: 'arkhe-intra',
     defaultAppDir: path.join(REPO_APPS_ROOT, 'arkhe-intra'),
+    trustedTypesPhase: 'enforce',
+    scanDirs: Object.freeze(['app', 'components', 'lib', 'public/offline', 'public/govtech']),
     e2eSchema: 'arkhe-intra/trusted-types-e2e/v1',
     telemetrySchema: 'arkhe-intra/trusted-types-telemetry-7d/v1',
     reportFile: 'xss_audit_report.yaml',
@@ -49,6 +58,8 @@ export const SUPPORTED_APP_PROFILES = Object.freeze({
   'arkhe-enterprise': Object.freeze({
     appScope: 'arkhe-enterprise',
     defaultAppDir: path.join(REPO_APPS_ROOT, 'arkhe-enterprise'),
+    trustedTypesPhase: 'report-only',
+    scanDirs: Object.freeze(['app', 'components', 'lib', 'public/offline']),
     e2eSchema: 'arkhe-enterprise/trusted-types-e2e/v1',
     telemetrySchema: 'arkhe-enterprise/trusted-types-telemetry-7d/v1',
     reportFile: 'xss_audit_report.yaml',
@@ -59,6 +70,8 @@ export const SUPPORTED_APP_PROFILES = Object.freeze({
   'arkhe-govtech': Object.freeze({
     appScope: 'arkhe-govtech',
     defaultAppDir: path.join(REPO_APPS_ROOT, 'arkhe-govtech'),
+    trustedTypesPhase: 'report-only',
+    scanDirs: Object.freeze(['app', 'components', 'lib', 'public/offline', 'public/govtech']),
     e2eSchema: 'arkhe-govtech/trusted-types-e2e/v1',
     telemetrySchema: 'arkhe-govtech/trusted-types-telemetry-7d/v1',
     reportFile: 'xss_audit_report.yaml',
@@ -69,6 +82,51 @@ export const SUPPORTED_APP_PROFILES = Object.freeze({
 });
 
 export const SUPPORTED_APP_SCOPES = Object.freeze(Object.keys(SUPPORTED_APP_PROFILES));
+
+/**
+ * Valida o schema de um perfil de aplicativo em modo fail-closed.
+ * @param {AppProfile} profile
+ * @returns {AppProfile}
+ */
+export function validateAppProfile(profile) {
+  if (!profile || typeof profile !== 'object') {
+    throw new Error('FAIL_CLOSED: perfil de app obrigatório');
+  }
+  if (!TRUSTED_TYPES_PHASES.includes(profile.trustedTypesPhase)) {
+    throw new Error(
+      `FAIL_CLOSED: trustedTypesPhase inválido "${String(profile.trustedTypesPhase)}" para "${String(profile.appScope)}" (suportados: ${TRUSTED_TYPES_PHASES.join(', ')})`,
+    );
+  }
+  if (
+    !Array.isArray(profile.scanDirs) ||
+    profile.scanDirs.length === 0 ||
+    !profile.scanDirs.every(
+      (dir) =>
+        typeof dir === 'string' &&
+        dir.trim().length > 0 &&
+        !path.isAbsolute(dir) &&
+        !dir.split(/[\\/]/).includes('..'),
+    )
+  ) {
+    throw new Error(
+      `FAIL_CLOSED: scanDirs inválido para "${String(profile.appScope)}" (deve conter caminhos relativos não vazios sem "..")`,
+    );
+  }
+  if (
+    !Array.isArray(profile.requiredTrustedTypesPolicies) ||
+    profile.requiredTrustedTypesPolicies.length === 0 ||
+    !profile.requiredTrustedTypesPolicies.every((p) => typeof p === 'string' && p.trim().length > 0)
+  ) {
+    throw new Error(
+      `FAIL_CLOSED: requiredTrustedTypesPolicies inválido para "${String(profile.appScope)}"`,
+    );
+  }
+  return profile;
+}
+
+for (const profile of Object.values(SUPPORTED_APP_PROFILES)) {
+  validateAppProfile(profile);
+}
 
 /**
  * Resolve um perfil de app no mapa fechado SUPPORTED_APP_PROFILES em modo fail-closed.
@@ -87,7 +145,7 @@ export function resolveAppProfile(appScope) {
       `FAIL_CLOSED: appScope desconhecido "${appScope}" (suportados: ${SUPPORTED_APP_SCOPES.join(', ')})`,
     );
   }
-  return SUPPORTED_APP_PROFILES[normalized];
+  return validateAppProfile(SUPPORTED_APP_PROFILES[normalized]);
 }
 
 /**
@@ -602,7 +660,10 @@ export function scanSourceText(text, file = '<synthetic>') {
  * @param {string} nextConfig
  * @param {string} [file]
  * @param {string} [middlewareSrc]
- * @param {{ requiredTrustedTypesPolicies?: readonly string[] }} [options]
+ * @param {{
+ *   requiredTrustedTypesPolicies?: readonly string[];
+ *   trustedTypesPhase?: 'enforce' | 'report-only';
+ * }} [options]
  */
 export function auditSecurityHeaders(nextConfig, file = 'next.config.mjs', middlewareSrc = '', options = {}) {
   const violations = [];
