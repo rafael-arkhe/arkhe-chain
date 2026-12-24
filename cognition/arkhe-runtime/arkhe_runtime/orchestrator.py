@@ -26,12 +26,19 @@ from arkhe_runtime.action_gate_client import (
     TERMINAL_STATE_E_EXEC,
     TERMINAL_STATE_G_FAIL,
     ActionGateReceipt,
+    ActionType,
+    AsmCandidateAct,
     build_g_fail_payload,
 )
 from arkhe_runtime.action_gate_client import (
     ActionGateClient as EvmActionGateClient,
 )
 from arkhe_runtime.affect import AffectiveController
+from arkhe_runtime.autonomous_state_manager import (
+    AsmCycleReport,
+    AutonomousStateController,
+    AutonomousStateManager,
+)
 from arkhe_runtime.decision import CausalDecisionEngine
 from arkhe_runtime.driver import (
     _VALID_GOALS,
@@ -488,7 +495,8 @@ class AgenticCognitiveCycle:
         trusted_self_mod_pubkey_hex: str | None = None,
         kv_controller: KvLifecycleController | Softspace2KvLifecycleController | None = None,
         memory_taint_guard: RetrievedMemoryTaintGuard | None = None,
-        asm_controller: AsmPolicyProtocol | None = None,
+        asm_controller: AutonomousStateController | AsmPolicyProtocol | None = None,
+        working_memory_asm: AsmPolicyProtocol | None = None,
     ):
         self.encoder_seed = encoder_seed
         self.allow_simulation_fallback = bool(allow_simulation_fallback)
@@ -543,11 +551,21 @@ class AgenticCognitiveCycle:
         self.episodic_memory = episodic_memory
         self.wormgraph_client = wormgraph_client
         self.action_gate_client = action_gate_client
+        self.asm_state_transition_receipts: list[dict[str, Any]] = []
         self.kv_controller = kv_controller
         self.memory_taint_guard = memory_taint_guard
-        self.asm_controller: AsmPolicyProtocol = (
-            asm_controller if asm_controller is not None else WorkingMemoryAsmEngine()
-        )
+        if isinstance(asm_controller, AsmPolicyProtocol):
+            self.working_memory_asm: AsmPolicyProtocol = (
+                working_memory_asm if working_memory_asm is not None else asm_controller
+            )
+            self.asm_controller: AutonomousStateController = AutonomousStateManager()
+        else:
+            self.asm_controller = (
+                asm_controller if asm_controller is not None else AutonomousStateManager()
+            )
+            self.working_memory_asm = (
+                working_memory_asm if working_memory_asm is not None else WorkingMemoryAsmEngine()
+            )
         self._last_tenant_switch_receipt: TenantSwitchReceipt | None = None
         self.shadow_evaluator: ShadowEvaluator = (
             shadow_evaluator if shadow_evaluator is not None else build_shadow_evaluator_from_env()
@@ -1569,6 +1587,7 @@ class AgenticCognitiveCycle:
         retrieved_memories: Sequence[RetrievedMemoryRecord] | None = None,
         retrieval_candidates: Sequence[RetrievalChunkBinding] | None = None,
         security_context: RetrievalSecurityContextBinding | None = None,
+        working_signals: Sequence[Mapping[str, Any]] | None = None,
     ) -> dict:
         """Action the cycle would take. Counterfactuals pass a raw vector or a latent.
 
@@ -1627,7 +1646,7 @@ class AgenticCognitiveCycle:
 
         anchor = cognitive_anchor(telemetry)
         # ASM-G1..G3: gerenciamento autônomo de working memory em tempo real sem deleção destrutiva.
-        asm_working_memory = self.asm_controller.evaluate_cycle(
+        asm_working_memory = self.working_memory_asm.evaluate_cycle(
             anchor=anchor,
             telemetry=telemetry,
             step_index=self.step_index,
@@ -1697,6 +1716,35 @@ class AgenticCognitiveCycle:
             recent_vetoes=self._recent_vetoes,
             external_goal=external_goal,
             recent_failed_actions=tuple(self._recent_failed_actions),
+        )
+
+        # Autonomous State Management (ASM): gestão em tempo real de working memory
+        # após ingestão de sinais e antes da seleção final de contexto, sem alterar kv_controller.
+        bounded_uncertainty = (
+            min(1.0, max(0.0, float(prediction_error)))
+            if isinstance(prediction_error, (int, float)) and math.isfinite(prediction_error)
+            else 1.0
+        )
+        bounded_relevance = min(1.0, max(0.0, 1.0 - bounded_uncertainty))
+        cycle_asm_signals: list[Mapping[str, Any]] = [
+            {
+                "slot_id": f"cycle-{self.step_index}-{anchor.lower()}",
+                "uncertainty": bounded_uncertainty,
+                "relevance_score": bounded_relevance,
+                "provenance_refs": (
+                    f"cycle:step:{self.step_index}",
+                    f"anchor:{anchor}",
+                    f"goal:{drive['goal']}",
+                ),
+                "tau_tag": "epistemic" if bounded_uncertainty < 0.85 else "epistemic_uncertain",
+                "reason": "decide_cycle_signal",
+            }
+        ]
+        if working_signals:
+            cycle_asm_signals.extend(working_signals)
+        asm_report: AsmCycleReport = self.asm_controller.evaluate_cycle(
+            cycle_asm_signals,
+            mutate=mutate,
         )
         recalled_receipts: list[AnchoredReceipt] = []
         if self.episodic_memory is not None:
@@ -1860,6 +1908,8 @@ class AgenticCognitiveCycle:
             "kv_retrieval_report": kv_retrieval_report,
             "asm_working_memory": asm_working_memory,
             "asm_candidate_acts": asm_working_memory.candidate_acts,
+            "asm_report": asm_report,
+            "asm_proposals": asm_report.proposals,
         }
 
     def _build_halt_payload(
@@ -2873,3 +2923,129 @@ class AgenticCognitiveCycle:
                 },
                 checkpoint_handle=pre_step_handle.handle_token,
             )
+
+    def propose_asm_state_transition(
+        self,
+        candidate_act: AsmCandidateAct,
+        *,
+        goal: str = "asm:working_memory",
+        anchor: str = "state:asm",
+        telemetry: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Medeia uma transição de estado ASM (`ASM_*`) pelo `ActionGate` em modo fail-closed (ASM-G3)."""
+        if not isinstance(candidate_act, AsmCandidateAct):
+            payload = build_g_fail_payload(
+                REASON_G_FAIL_HEX,
+                reason="AsmCandidateAct inválido para transição de estado ASM (fail-closed)",
+                metadata={"action_type": int(ActionType.STATE_TRANSITION)},
+            )
+            return {
+                "approved": False,
+                "applied": False,
+                "terminal_state": TERMINAL_STATE_G_FAIL,
+                "action_type": int(ActionType.STATE_TRANSITION),
+                "action_gate": payload,
+                "receipt": None,
+            }
+
+        if self.action_gate_client is None:
+            payload = build_g_fail_payload(
+                REASON_G_FAIL_HEX,
+                reason="action_gate_client ausente para transição de estado ASM (fail-closed)",
+                metadata={
+                    "action_type": int(ActionType.STATE_TRANSITION),
+                    "asm_transition_kind": candidate_act.transition_kind.value,
+                    "asm_candidate_digest": candidate_act.digest(),
+                },
+            )
+            return {
+                "approved": False,
+                "applied": False,
+                "terminal_state": TERMINAL_STATE_G_FAIL,
+                "action_type": int(ActionType.STATE_TRANSITION),
+                "candidate_act": candidate_act.canonical_payload(),
+                "action_gate": payload,
+                "receipt": None,
+            }
+
+        merged_telemetry = dict(telemetry) if telemetry is not None else {}
+        merged_telemetry["asm_candidate_act"] = candidate_act.canonical_payload()
+        merged_telemetry["asm_candidate_digest"] = candidate_act.digest()
+
+        if isinstance(self.action_gate_client, EvmActionGateClient):
+            receipt = self.action_gate_client.execute_state_transition(
+                candidate_act,
+                goal=goal,
+                anchor=anchor,
+                telemetry=merged_telemetry,
+                step_index=self.step_index,
+            )
+            receipt_dict = receipt.to_dict()
+            approved = (
+                bool(receipt.approved)
+                and int(receipt.action_type) == int(ActionType.STATE_TRANSITION)
+                and not _is_empty_or_zero_hex(receipt.receipt_hash)
+                and receipt.asm_candidate_digest == candidate_act.digest()
+            )
+            if not approved:
+                return {
+                    "approved": False,
+                    "applied": False,
+                    "terminal_state": TERMINAL_STATE_G_FAIL,
+                    "action_type": int(ActionType.STATE_TRANSITION),
+                    "candidate_act": candidate_act.canonical_payload(),
+                    "action_gate": build_g_fail_payload(
+                        receipt.reason_code or REASON_G_FAIL_HEX,
+                        reason="Transição de estado ASM rejeitada pelo ActionGate (fail-closed)",
+                        metadata=receipt_dict,
+                    ),
+                    "receipt": receipt_dict,
+                }
+            self.asm_state_transition_receipts.append(receipt_dict)
+            return {
+                "approved": True,
+                "applied": True,
+                "terminal_state": TERMINAL_STATE_E_EXEC,
+                "action_type": int(ActionType.STATE_TRANSITION),
+                "candidate_act": candidate_act.canonical_payload(),
+                "action_gate": receipt_dict,
+                "receipt": receipt_dict,
+            }
+
+        approved, action_gate_payload, receipt_dict, _result, _grant = _dispatch_action_gate(
+            self.action_gate_client,
+            action=candidate_act.transition_kind.value,
+            goal=goal,
+            anchor=anchor,
+            telemetry=merged_telemetry,
+            step_index=self.step_index,
+            causal_parents=candidate_act.causal_parents,
+            strict_onchain_finality=self.strict_onchain_finality,
+        )
+        receipt_dict["action_type"] = int(ActionType.STATE_TRANSITION)
+        receipt_dict["asm_transition_kind"] = candidate_act.transition_kind.value
+        receipt_dict["asm_target_keys"] = list(candidate_act.target_keys)
+        receipt_dict["asm_candidate_digest"] = candidate_act.digest()
+
+        receipt_hash = receipt_dict.get("receipt_hash")
+        if not approved or _is_empty_or_zero_hex(receipt_hash):
+            return {
+                "approved": False,
+                "applied": False,
+                "terminal_state": TERMINAL_STATE_G_FAIL,
+                "action_type": int(ActionType.STATE_TRANSITION),
+                "candidate_act": candidate_act.canonical_payload(),
+                "action_gate": action_gate_payload,
+                "receipt": receipt_dict,
+            }
+
+        self.asm_state_transition_receipts.append(receipt_dict)
+        return {
+            "approved": True,
+            "applied": True,
+            "terminal_state": TERMINAL_STATE_E_EXEC,
+            "action_type": int(ActionType.STATE_TRANSITION),
+            "candidate_act": candidate_act.canonical_payload(),
+            "action_gate": action_gate_payload,
+            "receipt": receipt_dict,
+        }
