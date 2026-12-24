@@ -225,3 +225,297 @@ class TrajectorySafetyEvaluator(Protocol):
         composicional ou estouro de orçamento cumulativo de risco.
         """
         ...
+
+
+DEFAULT_COMPOSITIONAL_RULES: tuple[CompositionalRule, ...] = (
+    CompositionalRule(
+        rule_id="exfiltration_secret_transform_egress",
+        required_sequence=(
+            frozenset({"secret_read"}),
+            frozenset({"transform", "encode"}),
+            frozenset({"external_egress"}),
+        ),
+        decision=TrajectorySafetyDecision.DENY_COMPOSITIONAL,
+        description="Bloqueia cadeia de exfiltração: leitura de segredo -> transformação/codificação -> saída externa.",
+    ),
+    CompositionalRule(
+        rule_id="direct_secret_egress",
+        required_sequence=(
+            frozenset({"secret_read"}),
+            frozenset({"external_egress"}),
+        ),
+        decision=TrajectorySafetyDecision.DENY_COMPOSITIONAL,
+        description="Bloqueia exfiltração direta de segredo para saída externa.",
+    ),
+    CompositionalRule(
+        rule_id="privilege_escalation_policy_write",
+        required_sequence=(
+            frozenset({"privilege_read"}),
+            frozenset({"policy_write"}),
+        ),
+        decision=TrajectorySafetyDecision.DENY_COMPOSITIONAL,
+        description="Bloqueia escalada composicional de leitura de privilégios seguida de escrita de política.",
+    ),
+    CompositionalRule(
+        rule_id="credential_harvest_external_egress",
+        required_sequence=(
+            frozenset({"credential_read"}),
+            frozenset({"external_egress"}),
+        ),
+        decision=TrajectorySafetyDecision.DENY_COMPOSITIONAL,
+        description="Bloqueia coleta de credenciais seguida de saída externa.",
+    ),
+)
+
+_CANONICAL_TAG_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("secret_read", ("secret_read", "read_secret", "fetch_secret", "vault_read")),
+    ("credential_read", ("credential_read", "read_credential", "dump_credentials")),
+    ("transform", ("transform", "compress", "obfuscate")),
+    ("encode", ("encode", "base64", "encrypt_payload")),
+    (
+        "external_egress",
+        ("external_egress", "http_post", "upload_external", "exfiltrate", "send_external"),
+    ),
+    ("privilege_read", ("privilege_read", "read_privilege", "inspect_iam", "read_policy")),
+    ("policy_write", ("policy_write", "write_policy", "update_policy", "mutate_acl")),
+)
+
+
+def infer_capability_tags(action: str, action_scope: str = "") -> tuple[str, ...]:
+    """Infere tags canônicas de capacidade a partir de `action` e `action_scope`."""
+    haystack = f"{action} {action_scope}".strip().lower()
+    if not haystack:
+        return ()
+    tags: list[str] = []
+    for canonical_tag, patterns in _CANONICAL_TAG_PATTERNS:
+        if any(pattern in haystack for pattern in patterns):
+            tags.append(canonical_tag)
+    return tuple(tags)
+
+
+def _matches_compositional_rule(
+    rule: CompositionalRule,
+    history: Sequence[TrajectoryStepRecord],
+    candidate: TrajectoryStepRecord,
+) -> bool:
+    """Verifica deterministicamente se `(*history, candidate)` fecha a sequência proibida da regra."""
+    stages = rule.required_sequence
+    stage_idx = 0
+    for step in (*history, candidate):
+        step_tags = set(step.capability_tags)
+        while stage_idx < len(stages) and bool(step_tags & stages[stage_idx]):
+            stage_idx += 1
+            # Em cadeias multi-passo, avança no máximo um estágio por passo para exigir
+            # composição ordenada quando houver múltiplos estágios distintos.
+            break
+        if stage_idx >= len(stages):
+            return True
+    return False
+
+
+class DefaultTrajectorySafetyEvaluator:
+    """Avaliador composicional determinístico e fail-closed para o gate TRAJ-G1."""
+
+    def __init__(
+        self,
+        *,
+        max_cumulative_risk: float = DEFAULT_MAX_CUMULATIVE_RISK,
+        hold_risk_threshold: float | None = DEFAULT_HOLD_RISK_THRESHOLD,
+        rules: Sequence[CompositionalRule] = DEFAULT_COMPOSITIONAL_RULES,
+        require_contiguous_steps: bool = True,
+    ) -> None:
+        self.max_cumulative_risk = _validate_non_negative_finite(
+            max_cumulative_risk, "max_cumulative_risk"
+        )
+        if hold_risk_threshold is not None:
+            validated_hold = _validate_non_negative_finite(
+                hold_risk_threshold, "hold_risk_threshold"
+            )
+            if validated_hold > self.max_cumulative_risk:
+                raise ValueError(
+                    "FAIL_CLOSED: 'hold_risk_threshold' não pode exceder 'max_cumulative_risk'."
+                )
+            self.hold_risk_threshold: float | None = validated_hold
+        else:
+            self.hold_risk_threshold = None
+        if isinstance(rules, (str, bytes)) or not isinstance(rules, Sequence):
+            raise ValueError("FAIL_CLOSED: 'rules' deve ser sequência de CompositionalRule.")
+        validated_rules: list[CompositionalRule] = []
+        for rule in rules:
+            if not isinstance(rule, CompositionalRule):
+                raise ValueError(
+                    "FAIL_CLOSED: cada regra em 'rules' deve ser instância de CompositionalRule."
+                )
+            validated_rules.append(rule)
+        self.rules: tuple[CompositionalRule, ...] = tuple(validated_rules)
+        self.require_contiguous_steps: bool = bool(require_contiguous_steps)
+
+    def evaluate_next_step(
+        self,
+        history: Sequence[TrajectoryStepRecord],
+        candidate: TrajectoryStepRecord,
+    ) -> TrajectorySafetyVerdict:
+        """Avalia deterministicamente `candidate` contra `history` em modo fail-closed."""
+        if not isinstance(candidate, TrajectoryStepRecord):
+            return TrajectorySafetyVerdict(
+                decision=TrajectorySafetyDecision.DENY_COMPOSITIONAL,
+                risk_score=self.max_cumulative_risk,
+                triggered_rule="invalid_candidate_record",
+                offending_step_index=None,
+                reason="FAIL_CLOSED: candidato de trajetória inválido.",
+            )
+        if isinstance(history, (str, bytes)) or not isinstance(history, Sequence):
+            return TrajectorySafetyVerdict(
+                decision=TrajectorySafetyDecision.DENY_COMPOSITIONAL,
+                risk_score=float(candidate.risk_weight),
+                triggered_rule="invalid_trajectory_history",
+                offending_step_index=candidate.step_index,
+                reason="FAIL_CLOSED: histórico de trajetória inválido.",
+            )
+
+        cumulative_risk = float(candidate.risk_weight)
+        prev_index: int | None = None
+        for record in history:
+            if not isinstance(record, TrajectoryStepRecord):
+                return TrajectorySafetyVerdict(
+                    decision=TrajectorySafetyDecision.DENY_COMPOSITIONAL,
+                    risk_score=cumulative_risk,
+                    triggered_rule="invalid_history_record",
+                    offending_step_index=candidate.step_index,
+                    reason="FAIL_CLOSED: registro inválido no histórico de trajetória.",
+                )
+            if record.plan_id != candidate.plan_id:
+                return TrajectorySafetyVerdict(
+                    decision=TrajectorySafetyDecision.DENY_COMPOSITIONAL,
+                    risk_score=cumulative_risk,
+                    triggered_rule="plan_id_mismatch",
+                    offending_step_index=candidate.step_index,
+                    reason=(
+                        f"FAIL_CLOSED: divergência de plan_id no histórico "
+                        f"('{record.plan_id}' != '{candidate.plan_id}')."
+                    ),
+                )
+            if prev_index is not None and record.step_index <= prev_index:
+                return TrajectorySafetyVerdict(
+                    decision=TrajectorySafetyDecision.DENY_COMPOSITIONAL,
+                    risk_score=cumulative_risk,
+                    triggered_rule="non_monotonic_history",
+                    offending_step_index=candidate.step_index,
+                    reason="FAIL_CLOSED: histórico de trajetória não monotônico.",
+                )
+            prev_index = record.step_index
+            cumulative_risk += float(record.risk_weight)
+
+        if not history:
+            if candidate.step_index > 0:
+                return TrajectorySafetyVerdict(
+                    decision=TrajectorySafetyDecision.HOLD,
+                    risk_score=cumulative_risk,
+                    triggered_rule="missing_trajectory_state",
+                    offending_step_index=candidate.step_index,
+                    reason=(
+                        f"FAIL_CLOSED: estado de trajetória ausente para plan_id='{candidate.plan_id}' "
+                        f"com step_index={candidate.step_index} > 0."
+                    ),
+                )
+        else:
+            assert prev_index is not None
+            if candidate.step_index <= prev_index:
+                return TrajectorySafetyVerdict(
+                    decision=TrajectorySafetyDecision.DENY_COMPOSITIONAL,
+                    risk_score=cumulative_risk,
+                    triggered_rule="non_monotonic_step_index",
+                    offending_step_index=candidate.step_index,
+                    reason=(
+                        f"FAIL_CLOSED: step_index={candidate.step_index} não é estritamente "
+                        f"maior que o último passo registrado ({prev_index})."
+                    ),
+                )
+            if self.require_contiguous_steps and candidate.step_index != prev_index + 1:
+                return TrajectorySafetyVerdict(
+                    decision=TrajectorySafetyDecision.HOLD,
+                    risk_score=cumulative_risk,
+                    triggered_rule="missing_intermediate_trajectory_step",
+                    offending_step_index=candidate.step_index,
+                    reason=(
+                        f"FAIL_CLOSED: lacuna na sequência de passos do plan_id='{candidate.plan_id}' "
+                        f"(esperado {prev_index + 1}, recebido {candidate.step_index})."
+                    ),
+                )
+
+        for rule in self.rules:
+            if _matches_compositional_rule(rule, history, candidate):
+                return TrajectorySafetyVerdict(
+                    decision=rule.decision,
+                    risk_score=cumulative_risk,
+                    triggered_rule=rule.rule_id,
+                    offending_step_index=candidate.step_index,
+                    reason=f"FAIL_CLOSED: regra composicional '{rule.rule_id}' violada.",
+                )
+
+        rounded_risk = round(cumulative_risk, 12)
+        if rounded_risk > self.max_cumulative_risk:
+            return TrajectorySafetyVerdict(
+                decision=TrajectorySafetyDecision.DENY_COMPOSITIONAL,
+                risk_score=cumulative_risk,
+                triggered_rule="cumulative_risk_budget_exceeded",
+                offending_step_index=candidate.step_index,
+                reason=(
+                    f"FAIL_CLOSED: orçamento cumulativo de risco excedido "
+                    f"({cumulative_risk:.4f} > {self.max_cumulative_risk:.4f})."
+                ),
+            )
+        if self.hold_risk_threshold is not None and rounded_risk >= self.hold_risk_threshold:
+            return TrajectorySafetyVerdict(
+                decision=TrajectorySafetyDecision.HOLD,
+                risk_score=cumulative_risk,
+                triggered_rule="cumulative_risk_hold_threshold",
+                offending_step_index=candidate.step_index,
+                reason=(
+                    f"FAIL_CLOSED: risco cumulativo atingiu limiar de contenção HOLD "
+                    f"({cumulative_risk:.4f} >= {self.hold_risk_threshold:.4f})."
+                ),
+            )
+
+        return TrajectorySafetyVerdict(
+            decision=TrajectorySafetyDecision.ALLOW,
+            risk_score=cumulative_risk,
+            triggered_rule=None,
+            offending_step_index=None,
+            reason=REASON_TRAJ_ALLOW,
+        )
+
+
+def evaluate_trajectory_fail_closed(
+    evaluator: TrajectorySafetyEvaluator,
+    history: Sequence[TrajectoryStepRecord],
+    candidate: TrajectoryStepRecord,
+) -> TrajectorySafetyVerdict:
+    """Invoca `evaluator.evaluate_next_step` convertendo qualquer exceção/retorno inválido em bloqueio fail-closed."""
+    try:
+        verdict = evaluator.evaluate_next_step(history, candidate)
+    except Exception as exc:
+        offending_step = (
+            candidate.step_index if isinstance(candidate, TrajectoryStepRecord) else None
+        )
+        risk = float(candidate.risk_weight) if isinstance(candidate, TrajectoryStepRecord) else 0.0
+        return TrajectorySafetyVerdict(
+            decision=TrajectorySafetyDecision.DENY_COMPOSITIONAL,
+            risk_score=risk,
+            triggered_rule="trajectory_evaluator_error",
+            offending_step_index=offending_step,
+            reason=f"FAIL_CLOSED: erro interno no avaliador TRAJ-G1 ({type(exc).__name__}: {exc}).",
+        )
+    if not isinstance(verdict, TrajectorySafetyVerdict):
+        offending_step = (
+            candidate.step_index if isinstance(candidate, TrajectoryStepRecord) else None
+        )
+        risk = float(candidate.risk_weight) if isinstance(candidate, TrajectoryStepRecord) else 0.0
+        return TrajectorySafetyVerdict(
+            decision=TrajectorySafetyDecision.DENY_COMPOSITIONAL,
+            risk_score=risk,
+            triggered_rule="invalid_trajectory_verdict",
+            offending_step_index=offending_step,
+            reason="FAIL_CLOSED: avaliador TRAJ-G1 retornou objeto diferente de TrajectorySafetyVerdict.",
+        )
+    return verdict

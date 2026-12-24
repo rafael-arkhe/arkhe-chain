@@ -366,6 +366,22 @@ from arkhe_runtime.rvf_rvqs_contract import (
     RvfWasmVerifierSection,
     RvqsHeader,
 )
+from arkhe_runtime.trajectory_safety import (
+    DEFAULT_COMPOSITIONAL_RULES,
+    DEFAULT_HOLD_RISK_THRESHOLD,
+    DEFAULT_MAX_CUMULATIVE_RISK,
+    DEFAULT_STEP_RISK_WEIGHT,
+    TRAJ_G1_INVARIANT,
+    TRAJ_G1_SCHEMA_VERSION,
+    CompositionalRule,
+    DefaultTrajectorySafetyEvaluator,
+    TrajectorySafetyDecision,
+    TrajectorySafetyEvaluator,
+    TrajectorySafetyVerdict,
+    TrajectoryStepRecord,
+    evaluate_trajectory_fail_closed,
+    infer_capability_tags,
+)
 
 try:
     from arkhe_runtime.rvf_rvqs_codec import (
@@ -724,6 +740,20 @@ __all__ = [
     "verify_gmm_covariance_regularization",
     "verify_signed_finality_receipt",
     "verify_svm_kkt_conditions",
+    "CompositionalRule",
+    "DEFAULT_COMPOSITIONAL_RULES",
+    "DEFAULT_HOLD_RISK_THRESHOLD",
+    "DEFAULT_MAX_CUMULATIVE_RISK",
+    "DEFAULT_STEP_RISK_WEIGHT",
+    "DefaultTrajectorySafetyEvaluator",
+    "TRAJ_G1_INVARIANT",
+    "TRAJ_G1_SCHEMA_VERSION",
+    "TrajectorySafetyDecision",
+    "TrajectorySafetyEvaluator",
+    "TrajectorySafetyVerdict",
+    "TrajectoryStepRecord",
+    "evaluate_trajectory_fail_closed",
+    "infer_capability_tags",
     "write_rvf",
     "write_rvqs",
 ]

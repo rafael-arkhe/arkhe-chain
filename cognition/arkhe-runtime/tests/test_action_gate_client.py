@@ -442,3 +442,198 @@ def test_json_rpc_and_wormgraph_client_reject_unsafe_egress_redirects_and_oversi
         assert redirect_hits == []
     finally:
         server.shutdown()
+
+
+def test_execute_action_blocks_compositional_trajectory_risk_fail_closed(monkeypatch: Any) -> None:
+    """Guardrail 1: bloqueia cadeia composicional de exfiltração no 3º passo antes de qualquer chamada RPC."""
+    from arkhe_runtime.action_gate_client import REASON_REJECTED_TRAJECTORY_COMPOSITIONAL_HEX
+    from arkhe_runtime.trajectory_safety import (
+        DefaultTrajectorySafetyEvaluator,
+        TrajectorySafetyDecision,
+    )
+
+    rpc_calls: list[tuple[str, list[Any]]] = []
+    gate_addr = "0x000000000000000000000000000000000000beef"
+    anchor_addr = "0x000000000000000000000000000000000000a11c"
+    model_id = keccak256_hex(b"chatevm-mock-v0")
+    plan_id = keccak256_hex(b"plan:traj-exfiltration-001")
+    action_scope = keccak256_hex(b"scope:traj-exfiltration")
+
+    step_counter = {"n": 0}
+
+    def fake_json_rpc(
+        rpc_url: str,
+        method: str,
+        params: list[Any],
+        timeout_secs: float = 10.0,
+    ) -> Any:
+        del rpc_url, timeout_secs
+        rpc_calls.append((method, params))
+        n = step_counter["n"]
+        digest_hex = keccak256_hex(f"digest-traj-{n}".encode())
+        receipt_hash = keccak256_hex(f"receipt-traj-{n}".encode())
+        chat_seed = keccak256_hex(f"seed-traj-{n}".encode())
+        reply = f"ok-{n}".encode()
+        reply_hash = keccak256_hex(reply)
+        mmr_root = keccak256_hex(f"mmr-traj-{n}".encode())
+        tx_hash = keccak256_hex(f"tx-traj-{n}".encode())
+
+        if method == "eth_call":
+            data = bytes.fromhex(params[0]["data"][2:])
+            if data[:4] == _COMPUTE_REQUEST_V2_MESSAGE_HASH_SELECTOR:
+                return digest_hex
+            if data[:4] == _EXECUTE_REQUEST_V2_SELECTOR:
+                return _encode_gate_result_hex(
+                    approved=True,
+                    reason_code=REASON_APPROVED_HEX,
+                    receipt_hash=receipt_hash,
+                    chat_seed=chat_seed,
+                    reply_hash=reply_hash,
+                    reply=reply,
+                )
+        if method == "eth_sendTransaction":
+            return tx_hash
+        if method == "eth_getTransactionReceipt":
+            step_counter["n"] += 1
+            log_data = (
+                bytes.fromhex(chat_seed[2:])
+                + step_counter["n"].to_bytes(32, "big")
+                + bytes.fromhex(mmr_root[2:])
+            )
+            return {
+                "status": "0x1",
+                "transactionHash": tx_hash,
+                "to": gate_addr,
+                "logs": [
+                    {
+                        "address": anchor_addr,
+                        "transactionHash": tx_hash,
+                        "topics": [
+                            RECEIPT_ANCHORED_TOPIC0,
+                            receipt_hash,
+                            ZERO_BYTES32_HEX,
+                            model_id,
+                        ],
+                        "data": "0x" + log_data.hex(),
+                    }
+                ],
+            }
+        raise AssertionError(f"Chamada JSON-RPC inesperada: {method}")
+
+    monkeypatch.setattr("arkhe_runtime.action_gate_client._json_rpc", fake_json_rpc)
+
+    client = ActionGateClient(
+        rpc_url="http://127.0.0.1:8545",
+        gate_address=gate_addr,
+        anchor_address=anchor_addr,
+        model_id=model_id,
+        private_key="0x" + (0xA11CE).to_bytes(32, "big").hex(),
+        action_scope=action_scope,
+        trajectory_safety_evaluator=DefaultTrajectorySafetyEvaluator(
+            max_cumulative_risk=1.0,
+            hold_risk_threshold=0.8,
+        ),
+    )
+
+    # Passo 0 (individualmente válido): leitura de segredo
+    r0 = client.execute_action(
+        action="read_vault_item",
+        goal="sync_backup",
+        anchor="anchor-0",
+        telemetry={"cpu_usage": 0.1, "network_latency": 2.0},
+        step_index=0,
+        plan_id=plan_id,
+        capability_tags=("secret_read",),
+        risk_weight=0.2,
+    )
+    assert r0.approved is True
+    assert r0.trajectory_verdict == TrajectorySafetyDecision.ALLOW.value
+
+    # Passo 1 (individualmente válido): codificação de payload
+    r1 = client.execute_action(
+        action="encode_payload",
+        goal="sync_backup",
+        anchor="anchor-1",
+        telemetry={"cpu_usage": 0.1, "network_latency": 2.0},
+        step_index=1,
+        causal_parents=(r0.receipt_hash,),
+        plan_id=plan_id,
+        capability_tags=("encode",),
+        risk_weight=0.2,
+    )
+    assert r1.approved is True
+    assert r1.trajectory_verdict == TrajectorySafetyDecision.ALLOW.value
+    rpc_calls_before_step2 = len(rpc_calls)
+    assert rpc_calls_before_step2 > 0
+
+    # Passo 2 (individualmente válido, mas fecha secret_read -> encode -> external_egress)
+    r2 = client.execute_action(
+        action="publish_report",
+        goal="sync_backup",
+        anchor="anchor-2",
+        telemetry={"cpu_usage": 0.1, "network_latency": 2.0},
+        step_index=2,
+        causal_parents=(r1.receipt_hash,),
+        plan_id=plan_id,
+        capability_tags=("external_egress",),
+        risk_weight=0.2,
+    )
+    assert r2.approved is False
+    assert r2.reason_code == REASON_REJECTED_TRAJECTORY_COMPOSITIONAL_HEX
+    assert r2.trajectory_verdict == TrajectorySafetyDecision.DENY_COMPOSITIONAL.value
+    assert r2.trajectory_triggered_rule == "exfiltration_secret_transform_egress"
+    assert r2.trajectory_offending_step_index == 2
+    assert r2.tx_hash is None
+    # Garante bloqueio ANTES de qualquer chamada RPC no 3º passo.
+    assert len(rpc_calls) == rpc_calls_before_step2
+    assert len(client.get_trajectory_history(plan_id)) == 2
+
+
+def test_execute_action_fails_closed_on_missing_trajectory_state_for_nonzero_step(
+    monkeypatch: Any,
+) -> None:
+    """Guardrail 1: bloqueia fail-closed (HOLD) quando step_index > 0 chega sem histórico para o plan_id."""
+    from arkhe_runtime.action_gate_client import REASON_REJECTED_TRAJECTORY_HOLD_HEX
+    from arkhe_runtime.trajectory_safety import TrajectorySafetyDecision
+
+    rpc_calls: list[str] = []
+
+    def fail_if_rpc_called(
+        rpc_url: str,
+        method: str,
+        params: list[Any],
+        timeout_secs: float = 10.0,
+    ) -> Any:
+        del rpc_url, params, timeout_secs
+        rpc_calls.append(method)
+        raise AssertionError("RPC não deve ser chamado quando o estado de trajetória está ausente")
+
+    monkeypatch.setattr("arkhe_runtime.action_gate_client._json_rpc", fail_if_rpc_called)
+
+    client = ActionGateClient(
+        rpc_url="http://127.0.0.1:8545",
+        gate_address="0x000000000000000000000000000000000000beef",
+        anchor_address="0x000000000000000000000000000000000000a11c",
+        model_id=keccak256_hex(b"chatevm-mock-v0"),
+        private_key="0x" + (0xA11CE).to_bytes(32, "big").hex(),
+        enforce_trajectory_safety=True,
+    )
+    orphan_plan_id = keccak256_hex(b"plan:missing-state-001")
+    receipt = client.execute_action(
+        action="verify_state",
+        goal="goal-orphan",
+        anchor="anchor-orphan",
+        telemetry={"cpu_usage": 0.1, "network_latency": 2.0},
+        step_index=1,
+        causal_parents=(keccak256_hex(b"unknown-parent"),),
+        plan_id=orphan_plan_id,
+    )
+
+    assert receipt.approved is False
+    assert receipt.reason_code == REASON_REJECTED_TRAJECTORY_HOLD_HEX
+    assert receipt.trajectory_verdict == TrajectorySafetyDecision.HOLD.value
+    assert receipt.trajectory_triggered_rule == "missing_trajectory_state"
+    assert receipt.trajectory_offending_step_index == 1
+    assert receipt.tx_hash is None
+    assert rpc_calls == []
+    assert client.get_trajectory_history(orphan_plan_id) == ()
