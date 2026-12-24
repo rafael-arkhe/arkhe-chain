@@ -75,6 +75,21 @@ MODEL_ARTIFACT_SIGNATURE_DOMAIN = b"ARKHE:MODEL:ARTIFACT:MANIFEST:v1\x00"
 MODEL_ARTIFACT_SIGNATURE_ALGORITHM = "Ed25519"
 MODEL_ARTIFACT_SIGNATURE_LABEL = "CLASSICAL_ED25519"
 MODEL_ARTIFACT_INVARIANT = "INV-ARKHE-09"
+REASON_OPEN_WEIGHT_REQUIRES_ADVISORY_ONLY = "open_weight_requires_advisory_only"
+
+
+class AgencyThreshold(str, Enum):
+    """Limiar de agência permitido para um artefato de modelo no `ModelRegistry` e `ActionGate`.
+
+    Modelos *open-weight* são travados exclusivamente em `ADVISORY_ONLY`,
+    sem mediação executável via TEE.
+    """
+
+    ADVISORY_ONLY = "ADVISORY_ONLY"
+    GATED_EXECUTION = "GATED_EXECUTION"
+
+
+ALLOWED_AGENCY_THRESHOLDS: frozenset[str] = frozenset(member.value for member in AgencyThreshold)
 
 AIBOM_SCHEMA_VERSION = "arkhe.aibom.v1"
 AIBOM_BOM_FORMAT = "CycloneDX"
