@@ -3119,3 +3119,150 @@ def test_c1_adaptive_endogenous_subgoal_synthesis_multi_seed_preserves_c2_zero()
     assert len(subgoal_chain) >= 1
     assert first_action not in subgoal_chain
     assert set(subgoal_chain).issubset(set(LEGAL_ACTIONS[subgoal_proposal["anchor"]]))
+
+
+def test_asm_retire_blocked_when_action_gate_denies():
+    from arkhe_runtime.action_gate_client import (
+        ACTION_TYPE_TOOL_CALL,
+        ZERO_BYTES32_HEX,
+        ActionGateClient,
+        ActionGateReceipt,
+    )
+    from arkhe_runtime.operational_governance import AsmCandidateAct
+
+    def _denying_executor(proposal_hash: str, action: str, nonce: int, prompt: bytes) -> ActionGateReceipt:
+        return ActionGateReceipt(
+            approved=False,
+            reason_code="0x" + "de" * 32,
+            receipt_hash=ZERO_BYTES32_HEX,
+            parent_hash=ZERO_BYTES32_HEX,
+            model_id="0x" + "11" * 32,
+            chat_seed=ZERO_BYTES32_HEX,
+            reply_hash=ZERO_BYTES32_HEX,
+            reply=b"",
+            sequence=0,
+            mmr_root=ZERO_BYTES32_HEX,
+            proposal_hash=proposal_hash,
+            nonce=nonce,
+            prompt=prompt,
+            action=action,
+        )
+
+    gate_client = ActionGateClient(executor=_denying_executor)
+    cycle = AgenticCognitiveCycle(
+        body=_RecordingBody(),  # type: ignore[arg-type]
+        action_gate_client=gate_client,
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+    )
+    slot = cycle.asm.put_slot("wm-slot-retire-1", "active working hypothesis", weight=0.9)
+    act = AsmCandidateAct.build(
+        op="ASM_RETIRE",
+        target_slot_id="wm-slot-retire-1",
+        rationale_tau="tau:low_utility_verified",
+    )
+
+    applied, asm_receipt, raw_receipt = cycle.apply_asm_transition(act)
+
+    assert applied is False
+    assert asm_receipt.verdict == "DENY"
+    assert asm_receipt.global_agi_validated is False
+    assert raw_receipt is not None and raw_receipt.approved is False
+    assert gate_client.last_request_v2 is not None
+    assert gate_client.last_request_v2["action_type"] == ACTION_TYPE_TOOL_CALL
+    # Estado da working memory permanece inalterado (fail-closed)
+    assert slot.retired is False
+    assert slot.retained is True
+    assert slot.history == []
+    assert len(cycle.asm_rejection_events) == 1
+    assert cycle.asm_rejection_events[0]["event"] == "ASM_TRANSITION_REJECTED"
+    assert cycle.asm_rejection_events[0]["target_slot_id"] == "wm-slot-retire-1"
+
+    # Sem ActionGate configurado, também bloqueia fail-closed
+    cycle_no_gate = AgenticCognitiveCycle(
+        body=_RecordingBody(),  # type: ignore[arg-type]
+        action_gate_client=None,
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+    )
+    slot_no_gate = cycle_no_gate.asm.put_slot("wm-slot-retire-1", "active working hypothesis")
+    applied_no_gate, receipt_no_gate, _ = cycle_no_gate.apply_asm_transition(act)
+    assert applied_no_gate is False
+    assert receipt_no_gate.verdict == "DENY"
+    assert slot_no_gate.retired is False
+    assert len(cycle_no_gate.asm_rejection_events) == 1
+
+
+def test_asm_transition_emits_verifiable_receipt():
+    import unicodedata
+
+    from arkhe_runtime.action_gate_client import (
+        ACTION_TYPE_TOOL_CALL,
+        ActionGateClient,
+        ActionGateReceipt,
+    )
+    from arkhe_runtime.episodic_memory import keccak256_hex
+    from arkhe_runtime.operational_governance import AsmCandidateAct
+
+    def _approving_executor(proposal_hash: str, action: str, nonce: int, prompt: bytes) -> ActionGateReceipt:
+        reply = f"ASM_OK:{action}:{nonce}".encode()
+        return ActionGateReceipt(
+            approved=True,
+            reason_code=keccak256_hex(b"APPROVED"),
+            receipt_hash=keccak256_hex(f"receipt:{proposal_hash}:{nonce}".encode()),
+            parent_hash="0x" + "00" * 32,
+            model_id="0x" + "22" * 32,
+            chat_seed="0x" + "33" * 32,
+            reply_hash=keccak256_hex(reply),
+            reply=reply,
+            sequence=nonce,
+            mmr_root="0x" + "44" * 32,
+            proposal_hash=proposal_hash,
+            nonce=nonce,
+            prompt=prompt,
+            action=action,
+            seam_s7_approved=True,
+        )
+
+    gate_client = ActionGateClient(executor=_approving_executor)
+    cycle = AgenticCognitiveCycle(
+        body=_RecordingBody(),  # type: ignore[arg-type]
+        action_gate_client=gate_client,
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+    )
+    cycle.asm.put_slot("wm-slot-1", "hypothesis alpha", weight=0.8)
+
+    # Verifica estabilidade do digest UTF-8 -> NFC -> RFC 8785 JCS sob NFD vs NFC
+    act_nfc = AsmCandidateAct.build(
+        op="ASM_RETIRE",
+        target_slot_id="wm-slot-1",
+        rationale_tau=unicodedata.normalize("NFC", "tau:evidência_verificada"),
+    )
+    act_nfd = AsmCandidateAct.build(
+        op="ASM_RETIRE",
+        target_slot_id="wm-slot-1",
+        rationale_tau=unicodedata.normalize("NFD", "tau:evidência_verificada"),
+    )
+    assert act_nfc.proposal_digest_jcs == act_nfd.proposal_digest_jcs
+
+    applied, asm_receipt, raw_receipt = cycle.apply_asm_transition(act_nfc)
+
+    assert applied is True
+    assert asm_receipt.verdict == "ALLOW"
+    assert asm_receipt.global_agi_validated is False
+    assert asm_receipt.is_valid_allow_for(act_nfc) is True
+    assert raw_receipt is not None and raw_receipt.approved is True
+    assert asm_receipt.receipt_hash == raw_receipt.receipt_hash
+    assert gate_client.last_request_v2 is not None
+    assert gate_client.last_request_v2["action_type"] == ACTION_TYPE_TOOL_CALL
+
+    slot = cycle.asm.get_slot("wm-slot-1")
+    assert slot is not None
+    # Aposentadoria sem deleção destrutiva
+    assert slot.retired is True
+    assert slot.content == "hypothesis alpha"
+    assert slot.last_receipt_hash == asm_receipt.receipt_hash
+    assert slot.last_proposal_digest_jcs == act_nfc.proposal_digest_jcs
+    assert len(cycle.asm_receipt_history) == 1
+

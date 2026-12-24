@@ -14,6 +14,7 @@ import math
 import sqlite3
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, TypedDict
 
@@ -80,6 +81,12 @@ from arkhe_runtime.metacognition.rollback import (
     CrossRunCheckpointStore as CrossRunCheckpointStore,
 )
 from arkhe_runtime.metalearning import GateRejectionFeedback, MetaController
+from arkhe_runtime.operational_governance import (
+    ASM_ACTION_SCOPE,
+    ActionGateDecision,
+    AsmActionReceipt,
+    AsmCandidateAct,
+)
 from arkhe_runtime.perception import cognitive_anchor
 from arkhe_runtime.planning import LEGAL_ACTIONS
 from arkhe_runtime.registry import Registry
@@ -448,6 +455,82 @@ def _serialize_l4_decision(decision: L4GateDecision) -> dict[str, Any]:
     }
 
 
+@dataclass
+class AutonomousStateSlot:
+    """Slot de working memory governado pelo AutonomousStateManager (sem deleção destrutiva)."""
+
+    slot_id: str
+    content: str
+    weight: float = 1.0
+    retained: bool = True
+    compressed: bool = False
+    retired: bool = False
+    last_receipt_hash: str | None = None
+    last_proposal_digest_jcs: str | None = None
+    history: list[dict[str, Any]] = field(default_factory=list)
+
+
+class AutonomousStateManager:
+    """Gerenciador de estado de working memory do ASM com mutação exclusivamente mediada por recibo."""
+
+    def __init__(self) -> None:
+        self._slots: dict[str, AutonomousStateSlot] = {}
+
+    def put_slot(self, slot_id: str, content: str, *, weight: float = 1.0) -> AutonomousStateSlot:
+        slot = AutonomousStateSlot(
+            slot_id=slot_id,
+            content=content,
+            weight=max(0.0, min(1.0, float(weight))),
+        )
+        self._slots[slot_id] = slot
+        return slot
+
+    def get_slot(self, slot_id: str) -> AutonomousStateSlot | None:
+        return self._slots.get(slot_id)
+
+    def apply_verified_transition(
+        self,
+        act: AsmCandidateAct,
+        receipt: AsmActionReceipt,
+    ) -> AutonomousStateSlot:
+        """Aplica transição ASM somente após validar fail-closed o `AsmActionReceipt`."""
+        if not receipt.is_valid_allow_for(act):
+            raise PermissionError(
+                f"Transição ASM bloqueada (fail-closed): recibo inválido para {act.op} em {act.target_slot_id}."
+            )
+        slot = self._slots.get(act.target_slot_id)
+        if slot is None:
+            raise KeyError(f"Slot ASM inexistente: {act.target_slot_id!r}")
+
+        if act.op == "ASM_RETAIN":
+            slot.retained = True
+            slot.retired = False
+        elif act.op == "ASM_COMPRESS":
+            slot.compressed = True
+            if act.compressed_summary is not None:
+                slot.content = act.compressed_summary
+        elif act.op == "ASM_RETIRE":
+            # Aposentadoria não destrutiva: preserva slot e conteúdo histórico.
+            slot.retired = True
+            slot.retained = False
+        elif act.op == "ASM_RETRO_REWEIGHT":
+            delta = float(act.weight_delta) if act.weight_delta is not None else 0.0
+            slot.weight = max(0.0, min(1.0, slot.weight + delta))
+
+        slot.last_receipt_hash = receipt.receipt_hash
+        slot.last_proposal_digest_jcs = act.proposal_digest_jcs
+        slot.history.append(
+            {
+                "op": act.op,
+                "decision_id": receipt.decision_id,
+                "receipt_hash": receipt.receipt_hash,
+                "proposal_digest_jcs": act.proposal_digest_jcs,
+                "rationale_tau": act.rationale_tau,
+            }
+        )
+        return slot
+
+
 class AgenticCognitiveCycle:
     def __init__(
         self,
@@ -483,6 +566,7 @@ class AgenticCognitiveCycle:
         trusted_self_mod_pubkey_hex: str | None = None,
         kv_controller: KvLifecycleController | Softspace2KvLifecycleController | None = None,
         memory_taint_guard: RetrievedMemoryTaintGuard | None = None,
+        asm: AutonomousStateManager | None = None,
     ):
         self.encoder_seed = encoder_seed
         self.allow_simulation_fallback = bool(allow_simulation_fallback)
@@ -539,6 +623,9 @@ class AgenticCognitiveCycle:
         self.action_gate_client = action_gate_client
         self.kv_controller = kv_controller
         self.memory_taint_guard = memory_taint_guard
+        self.asm: AutonomousStateManager = asm if asm is not None else AutonomousStateManager()
+        self.asm_rejection_events: list[dict[str, Any]] = []
+        self.asm_receipt_history: list[AsmActionReceipt] = []
         self._last_tenant_switch_receipt: TenantSwitchReceipt | None = None
         self.shadow_evaluator: ShadowEvaluator = (
             shadow_evaluator if shadow_evaluator is not None else build_shadow_evaluator_from_env()
@@ -874,6 +961,122 @@ class AgenticCognitiveCycle:
         return tuple(
             guard.enforce(record, allow_as_instruction=allow_as_instruction) for record in records
         )
+
+    def apply_asm_transition(
+        self,
+        act: AsmCandidateAct,
+        *,
+        gate_decision: ActionGateDecision | None = None,
+    ) -> tuple[bool, AsmActionReceipt, ActionGateReceipt | ActionGateExecutionResult | None]:
+        """Executa transição de estado ASM somente com ActionGateDecision==ALLOW e ActionGateReceipt válido.
+
+        Fail-closed: se o ActionGate negar, estiver ausente ou lançar erro, o estado do
+        `AutonomousStateManager` permanece inalterado e um evento de rejeição é registrado.
+        """
+        expected_digest = act.compute_proposal_digest_jcs()
+
+        def _reject(
+            reason: str,
+            *,
+            decision_id: str | None = None,
+            raw_receipt: ActionGateReceipt | ActionGateExecutionResult | None = None,
+        ) -> tuple[bool, AsmActionReceipt, ActionGateReceipt | ActionGateExecutionResult | None]:
+            resolved_decision_id = decision_id or f"asm-deny-{self.step_index}-{act.target_slot_id}"
+            denied_receipt = AsmActionReceipt(
+                decision_id=resolved_decision_id,
+                verdict="DENY",
+                receipt_hash=ZERO_BYTES32_HEX,
+                proposal_digest_jcs=expected_digest,
+                action_scope=ASM_ACTION_SCOPE,
+                op=act.op,
+                target_slot_id=act.target_slot_id,
+                global_agi_validated=False,
+            )
+            event = {
+                "event": "ASM_TRANSITION_REJECTED",
+                "op": act.op,
+                "target_slot_id": act.target_slot_id,
+                "proposal_digest_jcs": expected_digest,
+                "decision_id": resolved_decision_id,
+                "reason": reason,
+                "step_index": self.step_index,
+                "global_agi_validated": False,
+            }
+            self.asm_rejection_events.append(event)
+            self.meta.record_gate_rejection(
+                GateRejectionFeedback(
+                    action=f"asm:{act.op}",
+                    goal="ASM_STATE_TRANSITION",
+                    anchor=act.target_slot_id,
+                    reason_code=reason,
+                    step_index=self.step_index,
+                )
+            )
+            return False, denied_receipt, raw_receipt
+
+        if act.proposal_digest_jcs.strip().lower() != expected_digest:
+            return _reject("ASM_PROPOSAL_DIGEST_MISMATCH")
+
+        if gate_decision is not None and not gate_decision.approved:
+            return _reject(
+                f"ACTION_GATE_DECISION_DENIED:{gate_decision.reason}",
+                decision_id=gate_decision.operation_id,
+            )
+
+        if self.action_gate_client is None:
+            return _reject("ACTION_GATE_UNAVAILABLE")
+
+        raw_result: ActionGateReceipt | ActionGateExecutionResult | None = None
+        try:
+            submit_fn = getattr(self.action_gate_client, "submit_asm_candidate_act", None)
+            if callable(submit_fn):
+                raw_result = submit_fn(act, step_index=self.step_index)
+                gate_approved = bool(getattr(raw_result, "approved", False))
+                raw_receipt_hash = getattr(raw_result, "receipt_hash", None)
+                reason_code = str(getattr(raw_result, "reason_code", "ACTION_GATE_DENIED"))
+            else:
+                gate_approved, gate_payload, _receipt_dict, raw_result, _grant = _dispatch_action_gate(
+                    self.action_gate_client,
+                    action=f"asm:{act.op}",
+                    goal="ASM_STATE_TRANSITION",
+                    anchor=act.target_slot_id,
+                    telemetry={
+                        "action_scope": act.action_scope,
+                        "op": act.op,
+                        "target_slot_id": act.target_slot_id,
+                        "proposal_digest_jcs": expected_digest,
+                        "rationale_tau": act.rationale_tau,
+                        "action_type": "TOOL_CALL",
+                    },
+                    step_index=self.step_index,
+                    strict_onchain_finality=self.strict_onchain_finality,
+                )
+                raw_receipt_hash = gate_payload.get("receipt_hash")
+                reason_code = str(gate_payload.get("reason_code", "ACTION_GATE_DENIED"))
+        except Exception as exc:
+            return _reject(f"ACTION_GATE_ERROR:{type(exc).__name__}")
+
+        if not gate_approved or _is_empty_or_zero_hex(raw_receipt_hash):
+            return _reject(reason_code, raw_receipt=raw_result)
+
+        decision_id = (
+            gate_decision.operation_id
+            if gate_decision is not None
+            else f"asm-allow-{self.step_index}-{act.target_slot_id}"
+        )
+        asm_receipt = AsmActionReceipt(
+            decision_id=decision_id,
+            verdict="ALLOW",
+            receipt_hash=str(raw_receipt_hash),
+            proposal_digest_jcs=expected_digest,
+            action_scope=act.action_scope,
+            op=act.op,
+            target_slot_id=act.target_slot_id,
+            global_agi_validated=False,
+        )
+        self.asm.apply_verified_transition(act, asm_receipt)
+        self.asm_receipt_history.append(asm_receipt)
+        return True, asm_receipt, raw_result
 
     def _latch_halt(self, reason: str) -> None:
         self._halted = True
