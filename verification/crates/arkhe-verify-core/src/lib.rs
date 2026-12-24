@@ -96,6 +96,7 @@ pub mod rfc9421;
 pub mod ruvector;
 #[cfg(feature = "full")]
 pub use ruvector::rvf;
+pub mod rvf_codec;
 #[cfg(any(feature = "full", feature = "wasm-verifier"))]
 pub use ruvector::rvqs;
 #[cfg(feature = "full")]

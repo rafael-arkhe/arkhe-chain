@@ -200,3 +200,27 @@ deny contains msg if {
 	not tags_valid(tags)
 	msg := sprintf("%s.%s declara tags sem as chaves obrigatórias cost_center, environment e module", [rtype, name])
 }
+
+# --- 4. Fail-closed em NSG Flow Logs Azure (sem desabilitação silenciosa por storage_account_id vazio) ---
+
+flow_log_has_storage_precondition(res) if {
+	some lc in as_array(object.get(res, "lifecycle", []))
+	some pre in as_array(object.get(lc, "precondition", []))
+	cond := object.get(pre, "condition", "")
+	is_string(cond)
+	contains(cond, "flow_logs_storage_account_id")
+}
+
+deny contains msg if {
+	some name, fl in input.resource.azurerm_network_watcher_flow_log
+	count_expr := object.get(fl, "count", "")
+	is_string(count_expr)
+	contains(count_expr, "flow_logs_storage_account_id")
+	msg := sprintf("azurerm_network_watcher_flow_log.%s não pode condicionar count a flow_logs_storage_account_id (fail-open silencioso); use count = var.enable_flow_logs ? 1 : 0 com lifecycle.precondition", [name])
+}
+
+deny contains msg if {
+	some name, fl in input.resource.azurerm_network_watcher_flow_log
+	not flow_log_has_storage_precondition(fl)
+	msg := sprintf("azurerm_network_watcher_flow_log.%s deve declarar lifecycle.precondition validando flow_logs_storage_account_id (fail-closed)", [name])
+}

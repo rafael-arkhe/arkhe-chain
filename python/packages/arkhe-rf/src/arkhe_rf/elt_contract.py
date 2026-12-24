@@ -13,7 +13,7 @@ import hashlib
 import json
 import math
 import struct
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -24,6 +24,8 @@ from .etl_contract import (
     ELTContractError,
     FeatureDatasetManifest,
     QualityInvariant,
+    _jcs_normalize_utf8_nfc,
+    canonical_jcs_bytes,
     validate_column_identifier,
     validate_sha256_hex,
 )
@@ -208,6 +210,54 @@ class TabularFeatureSpec:
         return tuple(f"{self.normalized_prefix}{col}" for col in self.feature_columns)
 
 
+def _validate_manifest_stats(stats: Any) -> None:
+    """Valida fail-closed `ParquetFeatureManifest.stats` contra NaN/±Inf e colisão pós-NFC."""
+    if not isinstance(stats, Mapping):
+        raise ELTContractError(
+            f"`stats` em ParquetFeatureManifest deve ser um mapeamento; recebido: {type(stats).__name__}"
+        )
+    seen_cols: set[str] = set()
+    for col_name, col_stats in stats.items():
+        if not isinstance(col_name, str):
+            raise ELTContractError(
+                f"Chave de coluna em `ParquetFeatureManifest.stats` deve ser string; recebido: {col_name!r}"
+            )
+        norm_col = _jcs_normalize_utf8_nfc(col_name)
+        if norm_col in seen_cols:
+            raise ELTContractError(
+                f"Colisão de chaves após normalização NFC em `ParquetFeatureManifest.stats`: {norm_col!r}"
+            )
+        seen_cols.add(norm_col)
+
+        if not isinstance(col_stats, Mapping):
+            raise ELTContractError(
+                f"Estatísticas da coluna {col_name!r} em `ParquetFeatureManifest.stats` devem ser mapeamento."
+            )
+        seen_metrics: set[str] = set()
+        for metric_name, metric_val in col_stats.items():
+            if not isinstance(metric_name, str):
+                raise ELTContractError(
+                    f"Nome de métrica em `ParquetFeatureManifest.stats[{col_name!r}]` deve ser string; "
+                    f"recebido: {metric_name!r}"
+                )
+            norm_metric = _jcs_normalize_utf8_nfc(metric_name)
+            if norm_metric in seen_metrics:
+                raise ELTContractError(
+                    f"Colisão de chaves após normalização NFC em "
+                    f"`ParquetFeatureManifest.stats[{col_name!r}]`: {norm_metric!r}"
+                )
+            seen_metrics.add(norm_metric)
+            if (
+                isinstance(metric_val, bool)
+                or not isinstance(metric_val, (int, float))
+                or not math.isfinite(float(metric_val))
+            ):
+                raise ELTContractError(
+                    f"Valor não finito ou inválido em `ParquetFeatureManifest.stats[{col_name!r}][{metric_name!r}]`: "
+                    f"{metric_val!r} (NaN/±Inf proibidos)."
+                )
+
+
 @dataclass(frozen=True)
 class ParquetFeatureManifest:
     """Manifesto verificável da execução ELT Parquet -> features normalizadas com linhagem."""
@@ -267,6 +317,7 @@ class ParquetFeatureManifest:
                     "`fit_row_count` deve ser um inteiro entre 1 e `row_count`; "
                     f"recebido: {self.fit_row_count!r} (row_count={self.row_count})."
                 )
+        _validate_manifest_stats(self.stats)
 
     def to_dict(self) -> dict[str, Any]:
         """Converte o manifesto para dicionário serializável em JSON."""
@@ -290,12 +341,12 @@ class ParquetFeatureManifest:
         }
 
     def to_json(self) -> str:
-        """Serializa o manifesto em JSON canônico (chaves ordenadas)."""
-        return json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":"))
+        """Serializa o manifesto em JSON canônico `UTF-8 -> NFC -> JCS` (RFC 8785)."""
+        return canonical_jcs_bytes(self.to_dict()).decode("utf-8")
 
     def manifest_sha256(self) -> str:
-        """Calcula o digest SHA-256 canônico deste manifesto Parquet."""
-        return hashlib.sha256(self.to_json().encode("utf-8")).hexdigest()
+        """Calcula o digest SHA-256 canônico (`UTF-8 -> NFC -> JCS`) deste manifesto Parquet."""
+        return hashlib.sha256(canonical_jcs_bytes(self.to_dict())).hexdigest()
 
 
 @runtime_checkable
@@ -349,6 +400,7 @@ __all__ = [
     "SplitContract",
     "TabularFeatureExtractor",
     "TabularFeatureSpec",
+    "canonical_jcs_bytes",
     "compute_canonical_features_sha256",
     "compute_file_sha256",
     "validate_column_identifier",
