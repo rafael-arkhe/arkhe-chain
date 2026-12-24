@@ -40,7 +40,7 @@ variable "cost_center" {
 variable "monthly_budget_usd" {
   type        = number
   default     = 300
-  description = "Teto de orçamento mensal (USD) monitorado via AWS Budgets para armazenamento de evidências."
+  description = "Teto de orçamento mensal (USD) monitorado via AWS Budgets e Azure Consumption Budget para armazenamento de evidências."
   validation {
     condition     = var.monthly_budget_usd > 0
     error_message = "monthly_budget_usd deve ser estritamente maior que zero."
@@ -66,10 +66,20 @@ variable "cost_tags" {
 variable "budget_notification_emails" {
   type        = list(string)
   default     = ["finops@arkhe.local"]
-  description = "Endereços de e-mail destinatários dos alertas do AWS Budgets."
+  description = "Endereços de e-mail destinatários dos alertas do AWS Budgets e Azure Consumption Budget."
   validation {
     condition     = length(var.budget_notification_emails) > 0 && alltrue([for e in var.budget_notification_emails : can(regex("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$", e))])
     error_message = "budget_notification_emails deve conter ao menos um e-mail válido."
+  }
+}
+
+variable "budget_start_date" {
+  type        = string
+  default     = "2026-01-01T00:00:00Z"
+  description = "Data de início (primeiro dia do mês em RFC3339) do período de avaliação do Azure Consumption Budget."
+  validation {
+    condition     = can(regex("^[0-9]{4}-[0-9]{2}-01T00:00:00Z$", var.budget_start_date))
+    error_message = "budget_start_date deve seguir o formato YYYY-MM-01T00:00:00Z."
   }
 }
 
@@ -83,6 +93,10 @@ locals {
     },
     var.cost_tags,
   )
+}
+
+data "azurerm_resource_group" "this" {
+  name = var.resource_group_name
 }
 
 resource "aws_s3_bucket" "evidence" {
@@ -186,19 +200,60 @@ resource "aws_budgets_budget" "monthly" {
   tags = local.finops_tags
 }
 
+resource "azurerm_consumption_budget_resource_group" "monthly" {
+  name              = "${var.storage_account_name}-monthly-budget"
+  resource_group_id = data.azurerm_resource_group.this.id
+  amount            = var.monthly_budget_usd
+  time_grain        = "Monthly"
+
+  time_period {
+    start_date = var.budget_start_date
+  }
+
+  filter {
+    tag {
+      name   = "cost_center"
+      values = [var.cost_center]
+    }
+    tag {
+      name   = "environment"
+      values = [var.environment]
+    }
+    tag {
+      name   = "module"
+      values = ["evidence-storage"]
+    }
+  }
+
+  dynamic "notification" {
+    for_each = toset([for t in var.budget_alert_thresholds_pct : tostring(t)])
+    content {
+      enabled        = true
+      threshold      = tonumber(notification.value)
+      operator       = "GreaterThan"
+      threshold_type = "Actual"
+      contact_emails = var.budget_notification_emails
+    }
+  }
+}
+
 output "bucket" { value = aws_s3_bucket.evidence.id }
 output "blob_url" { value = azurerm_storage_account.replica.primary_blob_endpoint }
 output "finops_budget" {
   description = "Contrato FinOps de alocação de custos e orçamento mensal do armazenamento imutável de evidências."
   value = {
-    provider             = "multicloud"
-    module               = "evidence-storage"
-    environment          = var.environment
-    cost_center          = var.cost_center
-    monthly_budget_usd   = var.monthly_budget_usd
-    alert_thresholds_pct = var.budget_alert_thresholds_pct
-    budget_resource_id   = aws_budgets_budget.monthly.id
-    budget_resource_name = aws_budgets_budget.monthly.name
-    tags                 = local.finops_tags
+    provider                   = "multicloud"
+    module                     = "evidence-storage"
+    environment                = var.environment
+    cost_center                = var.cost_center
+    monthly_budget_usd         = var.monthly_budget_usd
+    alert_thresholds_pct       = var.budget_alert_thresholds_pct
+    budget_resource_id         = aws_budgets_budget.monthly.id
+    budget_resource_name       = aws_budgets_budget.monthly.name
+    aws_budget_resource_id     = aws_budgets_budget.monthly.id
+    aws_budget_resource_name   = aws_budgets_budget.monthly.name
+    azure_budget_resource_id   = azurerm_consumption_budget_resource_group.monthly.id
+    azure_budget_resource_name = azurerm_consumption_budget_resource_group.monthly.name
+    tags                       = local.finops_tags
   }
 }

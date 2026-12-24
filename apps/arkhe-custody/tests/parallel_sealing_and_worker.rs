@@ -499,6 +499,7 @@ async fn bounded_parallel_crl_fetching_respects_semaphore_and_preserves_btreeset
 
     let fetcher = HttpRevocationFetcher::new(Duration::from_secs(5), true)
         .unwrap()
+        .with_allow_loopback_for_tests(true)
         .with_max_concurrent_fetches(2);
 
     let started = Instant::now();
@@ -1278,4 +1279,137 @@ async fn custody_worker_transitions_exhausted_partial_anchor_to_compensation_req
         serde_json::from_slice(&comp_2.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert!(body_2.already_compensated);
     assert_eq!(body_1.tombstone, body_2.tombstone);
+}
+
+#[tokio::test]
+async fn parallel_revocation_fetcher_rejects_ssrf_redirect_and_oversized_body() {
+    use arkhe_custody::revocation::MAX_REVOCATION_RESPONSE_BYTES;
+    use std::sync::atomic::AtomicBool;
+
+    let gen_time = 1_770_000_000u64;
+    let root_seed = [0xe1; 32];
+    let leaf_seed = [0xe2; 32];
+
+    // Rejeita CDP apontando para metadata/RFC1918 mesmo em lote concorrente.
+    for blocked in [
+        "http://169.254.169.254/latest/meta-data",
+        "http://10.0.0.1/private.crl",
+    ] {
+        let (root_der, leaf_der) = build_p256_tsa_chain_with_cdp_from_seeds(
+            &root_seed,
+            &leaf_seed,
+            gen_time - 3600,
+            gen_time + 86_400,
+            Some(blocked),
+        )
+        .unwrap();
+        let token = build_rfc3161_cms_token_from_seed(
+            &[0xe3; 32],
+            301,
+            gen_time,
+            &leaf_seed,
+            &[leaf_der, root_der],
+        )
+        .unwrap();
+        let fetcher = HttpRevocationFetcher::new(Duration::from_secs(2), true)
+            .unwrap()
+            .with_max_concurrent_fetches(2);
+        let err = fetcher
+            .fetch_for_cms_token(&token)
+            .await
+            .expect_err("URL CDP privada/metadata deve ser bloqueada");
+        assert!(matches!(err, CustodyError::Revocation(_)));
+    }
+
+    // Rejeita redirect 302 e payload acima do teto em servidor local com opt-in de loopback.
+    let redirect_hit = Arc::new(AtomicBool::new(false));
+    let redirect_hit_srv = Arc::clone(&redirect_hit);
+    let router = Router::new()
+        .route(
+            "/302.crl",
+            get(|| async {
+                (
+                    StatusCode::FOUND,
+                    [(header::LOCATION, "/after-302.crl")],
+                    "moved",
+                )
+            }),
+        )
+        .route(
+            "/after-302.crl",
+            get(move || {
+                let hit = Arc::clone(&redirect_hit_srv);
+                async move {
+                    hit.store(true, Ordering::SeqCst);
+                    (StatusCode::OK, vec![0x30u8; 16])
+                }
+            }),
+        )
+        .route(
+            "/huge.crl",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "application/pkix-crl")],
+                    vec![0x30u8; MAX_REVOCATION_RESPONSE_BYTES + 256],
+                )
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let base = format!("http://127.0.0.1:{}", addr.port());
+
+    let (root_der, leaf_302) = build_p256_tsa_chain_with_cdp_from_seeds(
+        &root_seed,
+        &leaf_seed,
+        gen_time - 3600,
+        gen_time + 86_400,
+        Some(&format!("{base}/302.crl")),
+    )
+    .unwrap();
+    let token_302 = build_rfc3161_cms_token_from_seed(
+        &[0xe4; 32],
+        302,
+        gen_time,
+        &leaf_seed,
+        &[leaf_302, root_der.clone()],
+    )
+    .unwrap();
+    let fetcher = HttpRevocationFetcher::new(Duration::from_secs(5), true)
+        .unwrap()
+        .with_allow_loopback_for_tests(true)
+        .with_max_concurrent_fetches(2);
+    assert!(
+        fetcher.fetch_for_cms_token(&token_302).await.is_err(),
+        "HTTP 302 em CDP paralelo deve falhar fechado"
+    );
+    assert!(
+        !redirect_hit.load(Ordering::SeqCst),
+        "redirect 302 não pode ser seguido"
+    );
+
+    let (_, leaf_huge) = build_p256_tsa_chain_with_cdp_from_seeds(
+        &root_seed,
+        &leaf_seed,
+        gen_time - 3600,
+        gen_time + 86_400,
+        Some(&format!("{base}/huge.crl")),
+    )
+    .unwrap();
+    let token_huge = build_rfc3161_cms_token_from_seed(
+        &[0xe5; 32],
+        303,
+        gen_time,
+        &leaf_seed,
+        &[leaf_huge, root_der],
+    )
+    .unwrap();
+    assert!(
+        fetcher.fetch_for_cms_token(&token_huge).await.is_err(),
+        "payload CRL acima de MAX_REVOCATION_RESPONSE_BYTES deve falhar fechado"
+    );
+
+    server.abort();
 }

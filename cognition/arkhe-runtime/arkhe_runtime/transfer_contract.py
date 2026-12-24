@@ -16,7 +16,6 @@ por contraste pareado via lições procedurais (`INV`) e de domínio (`DOM`):
 from __future__ import annotations
 
 import hashlib
-import json
 import math
 import re
 from collections.abc import Callable, Mapping, Sequence
@@ -29,6 +28,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, canonical_json_bytes
+from arkhe_runtime.experiment_contract import sha256_jcs_canonical
 
 TRANSFER_CONTRACT_VERSION = "arkhe.patchwork.d1.cross-domain-transfer.v1"
 TRANSFER_ATTESTATION_SIGNATURE_DOMAIN = b"ARKHE:D1:TRANSFER_ATTESTATION:v1\x00"
@@ -183,10 +183,7 @@ def canonical_prompt_digest(prompt_text: str) -> str:
 
 
 def _canonical_json_sha256(payload: Mapping[str, Any]) -> str:
-    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode(
-        "utf-8"
-    )
-    return hashlib.sha256(raw).hexdigest()
+    return sha256_jcs_canonical(payload)
 
 
 @dataclass(frozen=True)
