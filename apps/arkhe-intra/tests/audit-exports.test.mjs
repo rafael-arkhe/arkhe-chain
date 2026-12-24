@@ -5,7 +5,7 @@ import { existsSync, mkdtempSync, readFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { sign } from 'node:crypto';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const cwd = fileURLToPath(new URL('..', import.meta.url));
 process.env.ARKHE_INTRA_DATA_DIR = mkdtempSync(join(tmpdir(), 'arkhe-audit-exports-'));
@@ -763,4 +763,246 @@ test('offline_app_registers_service_worker_with_trusted_types_app_html_policy', 
     /instanceof\s+TypeError/,
     'public/offline/app.mjs deve distinguir e não descartar silenciosamente TypeError no registro do Service Worker',
   );
+});
+
+test('offline_app_locks_controls_with_disabled_and_aria_busy_guards_reentrancy_and_restores_in_finally', async () => {
+  const makeMockElement = (tag = 'div', initialAttrs = {}) => {
+    const attrs = new Map(Object.entries(initialAttrs));
+    const listeners = new Map();
+    const children = [];
+    const el = {
+      tagName: tag.toUpperCase(),
+      id: '',
+      className: '',
+      textContent: '',
+      value: '',
+      disabled: false,
+      hidden: false,
+      files: [],
+      dataset: {},
+      onclick: null,
+      children,
+      addEventListener(type, handler) {
+        listeners.set(type, handler);
+      },
+      getListener(type) {
+        return listeners.get(type) ?? null;
+      },
+      setAttribute(name, value) {
+        attrs.set(name, String(value));
+      },
+      getAttribute(name) {
+        return attrs.has(name) ? attrs.get(name) : null;
+      },
+      removeAttribute(name) {
+        attrs.delete(name);
+      },
+      replaceChildren(...nodes) {
+        children.length = 0;
+        children.push(...nodes);
+      },
+      append(...nodes) {
+        children.push(...nodes);
+      },
+      after() {},
+      remove() {},
+      focus() {},
+      click() {},
+    };
+    return el;
+  };
+
+  const formEl = makeMockElement('form');
+  const statusEl = makeMockElement('p');
+  const evidenceInput = makeMockElement('input');
+  const trustInput = makeMockElement('input');
+  const clearTrustButton = makeMockElement('button');
+  clearTrustButton.hidden = true;
+  const verifyButton = makeMockElement('button');
+  const resultEl = makeMockElement('div');
+  resultEl.hidden = true;
+  const checksEl = makeMockElement('dl');
+  const detailsEl = makeMockElement('pre');
+  const downloadButton = makeMockElement('button');
+  const printButton = makeMockElement('button');
+  const prepareButton = makeMockElement('button');
+  const offlineStatusEl = makeMockElement('p');
+
+  const elements = new Map([
+    ['#form', formEl],
+    ['#status', statusEl],
+    ['#evidence', evidenceInput],
+    ['#trust', trustInput],
+    ['#clear-trust', clearTrustButton],
+    ['#verify', verifyButton],
+    ['#result', resultEl],
+    ['#checks', checksEl],
+    ['#details', detailsEl],
+    ['#download', downloadButton],
+    ['#print', printButton],
+    ['#prepare', prepareButton],
+    ['#offline-status', offlineStatusEl],
+  ]);
+
+  const mockDocument = {
+    querySelector(selector) {
+      return elements.get(selector) ?? null;
+    },
+    createElement(tag) {
+      return makeMockElement(tag);
+    },
+  };
+
+  let registerCalls = 0;
+  let resolveRegister;
+  let nextRegisterError = null;
+  let readyPromise = Promise.resolve();
+
+  const mockNavigator = {
+    serviceWorker: {
+      register() {
+        registerCalls += 1;
+        if (nextRegisterError) {
+          const err = nextRegisterError;
+          nextRegisterError = null;
+          return Promise.reject(err);
+        }
+        return new Promise(resolve => {
+          resolveRegister = resolve;
+        });
+      },
+      get ready() {
+        return readyPromise;
+      },
+    },
+  };
+
+  const mockWindow = {
+    print() {},
+    trustedTypes: {
+      createPolicy(_name, rules) {
+        return rules;
+      },
+    },
+  };
+
+  const prevDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const prevNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const prevWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+
+  const restoreGlobal = (name, descriptor) => {
+    if (descriptor) {
+      Object.defineProperty(globalThis, name, descriptor);
+    } else {
+      delete globalThis[name];
+    }
+  };
+
+  Object.defineProperty(globalThis, 'document', { value: mockDocument, configurable: true, writable: true });
+  Object.defineProperty(globalThis, 'navigator', { value: mockNavigator, configurable: true, writable: true });
+  Object.defineProperty(globalThis, 'window', { value: mockWindow, configurable: true, writable: true });
+
+  try {
+    const verifyUrl = pathToFileURL(resolve(cwd, 'public/offline/verify.mjs')).href;
+    const mockWasmUrl = `data:text/javascript;base64,${Buffer.from(
+      'export default async function init() {}\nexport function blake3_hex() { return "0".repeat(64); }\n',
+      'utf8',
+    ).toString('base64')}`;
+    const appSource = readFileSync(resolve(cwd, 'public/offline/app.mjs'), 'utf8')
+      .replace(/from\s+['"]\/verifier\/arkhe_verify_wasm\.js['"]/, `from '${mockWasmUrl}'`)
+      .replace(/from\s+['"]\.\/verify\.mjs['"]/, `from '${verifyUrl}'`);
+    const appDataUrl = `data:text/javascript;base64,${Buffer.from(appSource, 'utf8').toString('base64')}`;
+    await import(appDataUrl);
+
+    const onSubmit = formEl.getListener('submit');
+    assert.equal(typeof onSubmit, 'function', '#form deve registrar listener submit');
+    assert.equal(typeof prepareButton.onclick, 'function', '#prepare deve registrar handler onclick');
+
+    // 1) Fluxo de #form submit: bloqueia #verify/#evidence/#trust/#clear-trust, define aria-busy, evita reentrância e restaura em finally
+    let evidenceReads = 0;
+    let resolveEvidenceText;
+    evidenceInput.files = [
+      {
+        size: 10,
+        text() {
+          evidenceReads += 1;
+          return new Promise(resolve => {
+            resolveEvidenceText = resolve;
+          });
+        },
+      },
+    ];
+    trustInput.files = [{ size: 2, text: async () => '{}' }];
+    trustInput.getListener('change')?.();
+    assert.equal(clearTrustButton.hidden, false, '#clear-trust deve ficar visível quando #trust tem arquivo');
+
+    const pendingSubmit = onSubmit({ preventDefault() {} });
+    assert.equal(verifyButton.disabled, true, '#verify deve ficar disabled durante verificação');
+    assert.equal(verifyButton.getAttribute('aria-busy'), 'true', '#verify deve expor aria-busy="true" durante verificação');
+    assert.equal(formEl.getAttribute('aria-busy'), 'true', '#form deve expor aria-busy="true" durante verificação');
+    assert.equal(evidenceInput.disabled, true, '#evidence deve ficar disabled durante verificação');
+    assert.equal(trustInput.disabled, true, '#trust deve ficar disabled durante verificação');
+    assert.equal(clearTrustButton.disabled, true, '#clear-trust deve ficar disabled durante verificação');
+
+    // Reentrância concorrente em #form deve ser ignorada enquanto #verify está disabled
+    await onSubmit({ preventDefault() {} });
+    assert.equal(evidenceReads, 1, 'Submit concorrente em #form não pode reiniciar a leitura/verificação');
+
+    // Finaliza com JSON inválido para validar restauração incondicional em finally mesmo em erro
+    resolveEvidenceText('{invalid');
+    await pendingSubmit;
+
+    assert.equal(statusEl.dataset.state, 'error');
+    assert.equal(verifyButton.disabled, false, '#verify deve ser reabilitado em finally');
+    assert.equal(verifyButton.getAttribute('aria-busy'), 'false', '#verify deve restaurar aria-busy="false" em finally');
+    assert.equal(formEl.getAttribute('aria-busy'), 'false', '#form deve restaurar aria-busy="false" em finally');
+    assert.equal(evidenceInput.disabled, false, '#evidence deve ser reabilitado em finally');
+    assert.equal(trustInput.disabled, false, '#trust deve ser reabilitado em finally');
+    assert.equal(clearTrustButton.disabled, false, '#clear-trust deve ser reabilitado em finally');
+    assert.equal(clearTrustButton.hidden, false, '#clear-trust deve respeitar syncClearTrustVisibility() com arquivo em #trust');
+
+    // Sem arquivo em #trust, syncClearTrustVisibility() deve manter #clear-trust oculto após finally
+    trustInput.files = [];
+    evidenceInput.files = [];
+    await onSubmit({ preventDefault() {} });
+    assert.equal(clearTrustButton.disabled, false);
+    assert.equal(clearTrustButton.hidden, true, '#clear-trust deve permanecer oculto quando #trust está vazio');
+
+    // 2) Fluxo de #prepare click: bloqueia botão, expõe aria-busy="true" e mensagem pt-BR, evita cliques concorrentes e restaura em finally
+    const pendingPrepare = prepareButton.onclick();
+    assert.equal(prepareButton.disabled, true, '#prepare deve ficar disabled durante preparo offline');
+    assert.equal(prepareButton.getAttribute('aria-busy'), 'true', '#prepare deve expor aria-busy="true" durante preparo offline');
+    assert.equal(offlineStatusEl.textContent, 'Preparando uso offline…');
+
+    // Clique concorrente em #prepare deve ser ignorado
+    await prepareButton.onclick();
+    assert.equal(registerCalls, 1, 'Clique concorrente em #prepare não pode invocar serviceWorker.register novamente');
+
+    resolveRegister({ active: true });
+    await pendingPrepare;
+    assert.equal(prepareButton.disabled, false, '#prepare deve ser reabilitado em finally após sucesso');
+    assert.equal(prepareButton.getAttribute('aria-busy'), 'false', '#prepare deve restaurar aria-busy="false" em finally após sucesso');
+
+    // 3) Erro TypeError em #prepare deve continuar propagando (exigido pelo XSS-Gate), mas restaurar disabled e aria-busy em finally
+    nextRegisterError = new TypeError('Trusted Types policy violation');
+    await assert.rejects(
+      () => prepareButton.onclick(),
+      TypeError,
+      '#prepare deve relançar TypeError conforme exigido pelo XSS-Gate',
+    );
+    assert.equal(
+      offlineStatusEl.textContent,
+      'Falha de política de segurança ao registrar o Service Worker offline.',
+    );
+    assert.equal(prepareButton.disabled, false, '#prepare deve restaurar disabled=false em finally após TypeError');
+    assert.equal(
+      prepareButton.getAttribute('aria-busy'),
+      'false',
+      '#prepare deve restaurar aria-busy="false" em finally após TypeError',
+    );
+  } finally {
+    restoreGlobal('document', prevDocument);
+    restoreGlobal('navigator', prevNavigator);
+    restoreGlobal('window', prevWindow);
+  }
 });

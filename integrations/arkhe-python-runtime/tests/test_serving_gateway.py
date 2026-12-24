@@ -60,6 +60,7 @@ from arkhe_serving_gateway import (
     VoiceEventType,
     WhisperStreamingSttAdapter,
     create_serving_gateway_app,
+    derive_serving_epistemic_state,
 )
 from pydantic import ValidationError
 from starlette.testclient import TestClient
@@ -3223,6 +3224,329 @@ def test_serving_gateway_derives_epistemic_state_from_verified_citation_and_card
         await mock_supported.aclose()
         await mock_unsupported.aclose()
         await mock_forged_ask.aclose()
+
+    asyncio.run(_run())
+
+
+def test_gateway_job_and_tts_digests_enforce_nfc_jcs_and_reject_nan() -> None:
+    """Valida disciplina UTF-8 -> NFC -> JCS e rejeição fail-closed de NaN/Inf nos 3 hashers do gateway."""
+    from arkhe_serving_gateway.contracts import (
+        AsyncInferenceJobRequest,
+        ReceiptEpochHeader,
+        ServingStreamRequest,
+        TtsVoicePolicy,
+    )
+    from arkhe_serving_gateway.gateway import (
+        TtsAntiDeepfakeGate,
+        _compute_job_payload_sha256,
+        _jcs_canonical_bytes,
+    )
+
+    nfc_text = "avalia\u00e7\u00e3o-caf\u00e9"
+    nfd_text = "avaliac\u0327a\u0303o-cafe\u0301"
+    assert nfc_text != nfd_text
+
+    # 1) _compute_job_payload_sha256: equivalência NFC/NFD e rejeição fail-closed de NaN/Infinity.
+    job_nfc = AsyncInferenceJobRequest(
+        request=ServingStreamRequest(
+            tenant_id=f"tenant-{nfc_text}",
+            model="qwen2.5:7b",
+            prompt=f"Explique {nfc_text}",
+            temperature=0.5,
+        ),
+        idempotency_key="idem-nfc-1",
+    )
+    job_nfd = AsyncInferenceJobRequest(
+        request=ServingStreamRequest(
+            tenant_id=f"tenant-{nfd_text}",
+            model="qwen2.5:7b",
+            prompt=f"Explique {nfd_text}",
+            temperature=0.5,
+        ),
+        idempotency_key="idem-nfd-2",
+    )
+    digest_job_nfc = _compute_job_payload_sha256(job_nfc)
+    digest_job_nfd = _compute_job_payload_sha256(job_nfd)
+    assert len(digest_job_nfc) == 64
+    assert digest_job_nfc == digest_job_nfd
+
+    for non_finite in (float("nan"), float("inf"), float("-inf")):
+        bad_stream_req = ServingStreamRequest.model_construct(
+            tenant_id="tenant-nan",
+            model="qwen2.5:7b",
+            prompt="teste",
+            messages=[],
+            evidence=[],
+            claims=[],
+            quantization=None,
+            max_context_tokens=4096,
+            max_tokens=512,
+            temperature=non_finite,
+            timeout_seconds=30.0,
+            buffer_until_verified=False,
+        )
+        bad_job = AsyncInferenceJobRequest.model_construct(
+            request=bad_stream_req,
+            queue_name="arkhe.serving.inference",
+            priority=5,
+            idempotency_key=None,
+        )
+        with pytest.raises(ValueError):
+            _compute_job_payload_sha256(bad_job)
+
+    # 2) TTS G0 (_candidate_digest): equivalência NFC/NFD e rejeição fail-closed de NaN/Infinity.
+    g0_nfc = TtsAntiDeepfakeGate._candidate_digest(
+        voice=f"voz-{nfc_text}",
+        language="pt-BR",
+        consent_scope=f"escopo-{nfc_text}",
+        tenant_id=f"tenant-{nfc_text}",
+        turn_id=f"turn-{nfc_text}",
+    )
+    g0_nfd = TtsAntiDeepfakeGate._candidate_digest(
+        voice=f"voz-{nfd_text}",
+        language="pt-BR",
+        consent_scope=f"escopo-{nfd_text}",
+        tenant_id=f"tenant-{nfd_text}",
+        turn_id=f"turn-{nfd_text}",
+    )
+    assert len(g0_nfc) == 64
+    assert g0_nfc == g0_nfd
+
+    # 3) TTS C2PA (tag_synthetic_audio): equivalência NFC/NFD e rejeição fail-closed de NaN/Infinity.
+    policy = TtsVoicePolicy(
+        allowed_tts_voices=(f"voz-{nfc_text}", f"voz-{nfd_text}"),
+        allowed_consent_scopes=(f"escopo-{nfc_text}", f"escopo-{nfd_text}"),
+    )
+    gov = TtsAntiDeepfakeGate(policy)
+    receipt = gov.evaluate_candidate_act(
+        voice=f"voz-{nfc_text}",
+        language="pt-BR",
+        consent_scope=f"escopo-{nfc_text}",
+        tenant_id="tenant-tts",
+        turn_id="turn-tts-1",
+    )
+    tag_nfc = TtsAntiDeepfakeGate.tag_synthetic_audio(
+        audio_bytes=b"pcm-audio-frame",
+        voice=f"voz-{nfc_text}",
+        consent_scope=f"escopo-{nfc_text}",
+        receipt_header=receipt,
+    )
+    tag_nfd = TtsAntiDeepfakeGate.tag_synthetic_audio(
+        audio_bytes=b"pcm-audio-frame",
+        voice=f"voz-{nfd_text}",
+        consent_scope=f"escopo-{nfd_text}",
+        receipt_header=receipt,
+    )
+    assert len(tag_nfc.c2pa_manifest_digest) == 64
+    assert tag_nfc.c2pa_manifest_digest == tag_nfd.c2pa_manifest_digest
+
+    bad_receipt = ReceiptEpochHeader.model_construct(
+        receipt_id=receipt.receipt_id,
+        policy_epoch=float("nan"),  # type: ignore[arg-type]
+        safety_plane_epoch=receipt.safety_plane_epoch,
+        gate_signatures=receipt.gate_signatures,
+        g3_independent_signature=receipt.g3_independent_signature,
+        h5_fs_state=receipt.h5_fs_state,
+        h4_dual_tee_attestation=receipt.h4_dual_tee_attestation,
+        v0_formal_anchor_digest=receipt.v0_formal_anchor_digest,
+        containment_level=receipt.containment_level,
+        receipt_digest=receipt.receipt_digest,
+    )
+    with pytest.raises(ValueError):
+        TtsAntiDeepfakeGate.tag_synthetic_audio(
+            audio_bytes=b"pcm-audio-frame",
+            voice=f"voz-{nfc_text}",
+            consent_scope=f"escopo-{nfc_text}",
+            receipt_header=bad_receipt,
+        )
+
+    for non_finite in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            _jcs_canonical_bytes({"stage": "G0", "metric": non_finite})
+        with pytest.raises(ValueError):
+            _jcs_canonical_bytes({"ring_stage": "C4", "metric": non_finite})
+
+
+def test_ask_citation_verifier_rejects_unknown_proof_keys() -> None:
+    """Rejeita fail-closed chaves desconhecidas ou placeholders em citation_proof de arkhe-ask."""
+
+    async def _run() -> None:
+        mock_unknown_key_ask = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(
+                    200,
+                    json={
+                        "citation_proof": {
+                            "tenant_id": "tenant-strict",
+                            "evidence_ids": ["ev-1"],
+                            "record_digest": "a" * 64,
+                            "placeholder_extra_key": "injected",
+                        }
+                    },
+                )
+            )
+        )
+        verifier = ArkheAskCitationVerifier(
+            "http://arkhe-ask.local",
+            client=mock_unknown_key_ask,
+        )
+        with pytest.raises(UpstreamServingError) as exc_info:
+            await verifier.verify(
+                tenant_id="tenant-strict",
+                query="Qual protocolo?",
+                answer="Resposta suportada",
+                evidence=[
+                    EvidenceChunk(
+                        id="ev-1",
+                        text="Resposta suportada",
+                        tenant_id="tenant-strict",
+                    )
+                ],
+                claims=[],
+            )
+        assert exc_info.value.error_code == "unknown_citation_proof_fields"
+        await mock_unknown_key_ask.aclose()
+
+    asyncio.run(_run())
+
+
+def test_serving_gateway_rejects_all_zero_algorithm_card_digest_placeholder() -> None:
+    """Teste consumidor fail-closed: rejeita digest placeholder zerado ('0'*64) sem promover para CALIBRATED_UNDER_SHIFT."""
+    zero_digest = "0" * 64
+    prefixed_zero_digest = f"0x{zero_digest}"
+    evidence_payload = [
+        {
+            "id": "ev-zero-1",
+            "text": "Recibos AFiR utilizam assinatura ML-DSA-65 e hash BLAKE3 com verificação fail-closed.",
+            "tenant_id": "tenant-zero",
+        }
+    ]
+    supported_answer = "Recibos AFiR utilizam assinatura ML-DSA-65 e hash BLAKE3."
+
+    # 1) CitationProofContract rejeita algorithm_card_digest zerado (com ou sem prefixo 0x).
+    for candidate in (zero_digest, prefixed_zero_digest):
+        with pytest.raises(ValueError, match="não pode ser digest placeholder zerado"):
+            CitationProofContract(
+                tenant_id="tenant-zero",
+                evidence_ids=["ev-zero-1"],
+                record_digest="d" * 64,
+                verifier_backend=CitationGateMode.ARKHE_ASK,
+                algorithm_card_digest=candidate,
+                derived_epistemic_state="CALIBRATED_UNDER_SHIFT",
+            )
+
+    # 2) derive_serving_epistemic_state nunca promove digest zerado para CALIBRATED_UNDER_SHIFT.
+    for candidate in (zero_digest, prefixed_zero_digest, f"  0X{zero_digest}  "):
+        with pytest.raises(ValueError, match="não pode ser digest placeholder zerado"):
+            derive_serving_epistemic_state(
+                verified=True,
+                record_digest="d" * 64,
+                evidence_ids=["ev-zero-1"],
+                algorithm_card_digest=candidate,
+            )
+
+    # 3) GatewayConfig rejeita algorithm_card_digest zerado na inicialização.
+    with pytest.raises(ValueError, match="não pode ser digest placeholder zerado"):
+        GatewayConfig(
+            vllm_base_url="http://vllm.local",
+            allow_insecure_unauthenticated=True,
+            algorithm_card_digest=zero_digest,
+        )
+
+    async def _run() -> None:
+        # 4) ArkheAskCitationVerifier.verify rejeita fail-closed resposta upstream com algorithm_card_digest zerado.
+        for candidate in (zero_digest, prefixed_zero_digest):
+            mock_zero_ask = httpx.AsyncClient(
+                transport=httpx.MockTransport(
+                    lambda _req, digest=candidate: httpx.Response(
+                        200,
+                        json={
+                            "citation_proof": {
+                                "tenant_id": "tenant-zero",
+                                "evidence_ids": ["ev-zero-1"],
+                                "record_digest": "e" * 64,
+                                "algorithm_card_digest": digest,
+                            }
+                        },
+                    )
+                )
+            )
+            ask_verifier = ArkheAskCitationVerifier(
+                "http://arkhe-ask.local",
+                client=mock_zero_ask,
+            )
+            with pytest.raises(UpstreamServingError) as exc_info:
+                await ask_verifier.verify(
+                    tenant_id="tenant-zero",
+                    query="Qual assinatura?",
+                    answer=supported_answer,
+                    evidence=[
+                        EvidenceChunk(
+                            id="ev-zero-1",
+                            text=evidence_payload[0]["text"],
+                            tenant_id="tenant-zero",
+                        )
+                    ],
+                    claims=[],
+                )
+            assert exc_info.value.error_code == "invalid_verifier_response"
+            await mock_zero_ask.aclose()
+
+        # 5) Fluxo HTTP end-to-end /v1/serving/stream falha fechado (503) sem emitir CALIBRATED_UNDER_SHIFT.
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v1/chat/completions":
+                return httpx.Response(
+                    200,
+                    content=_vllm_sse_bytes([supported_answer]),
+                    headers={"content-type": "text/event-stream"},
+                )
+            if request.url.path == "/v1/ask":
+                return httpx.Response(
+                    200,
+                    json={
+                        "citation_proof": {
+                            "tenant_id": "tenant-zero",
+                            "evidence_ids": ["ev-zero-1"],
+                            "record_digest": "f" * 64,
+                            "algorithm_card_digest": zero_digest,
+                        }
+                    },
+                )
+            return httpx.Response(404)
+
+        mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        app = create_serving_gateway_app(
+            GatewayConfig(
+                vllm_base_url="http://vllm.local",
+                arkhe_ask_url="http://arkhe-ask.local",
+                citation_gate_mode=CitationGateMode.ARKHE_ASK,
+                allow_insecure_unauthenticated=True,
+            ),
+            upstream_client=mock_client,
+            verifier=ArkheAskCitationVerifier("http://arkhe-ask.local", client=mock_client),
+            job_queue=InMemoryJobQueue(),
+            run_background_worker=False,
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://gateway.test"
+        ) as client:
+            resp = await client.post(
+                "/v1/serving/stream",
+                json={
+                    "tenant_id": "tenant-zero",
+                    "model": "qwen2.5",
+                    "prompt": "Qual assinatura os recibos AFiR utilizam?",
+                    "evidence": evidence_payload,
+                    "buffer_until_verified": True,
+                },
+            )
+            assert resp.status_code == 503
+            body = resp.json()
+            assert body["fail_closed"] is True
+            assert body["error"] == "invalid_verifier_response"
+            assert "CALIBRATED_UNDER_SHIFT" not in resp.text
+
+        await mock_client.aclose()
 
     asyncio.run(_run())
 
