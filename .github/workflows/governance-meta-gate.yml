@@ -40,6 +40,7 @@ jobs:
             scripts/sync_constitutional_invariants.py \
             scripts/check_ci_ignored_tests.py \
             scripts/check_nist_ai_rmf_matrix.py \
+            scripts/check_l2_manifest_audit.py \
             tools/scripts/check_repo_hygiene.py; do
             python3 "$script" --help > /dev/null
           done
@@ -56,11 +57,14 @@ jobs:
             scripts/tests/test_check_architecture_registry.py \
             scripts/tests/test_constitutional_invariants.py \
             scripts/tests/test_check_ci_ignored_tests.py \
+            scripts/tests/test_check_l2_manifest_audit.py \
             scripts/tests/test_check_repo_hygiene.py \
             scripts/tests/test_postgres_readiness.py \
             scripts/tests/test_evidence_harnesses.py \
             scripts/tests/test_orin_trt_vision_worker.py \
             ops/multicloud/tests/test_admission_policy.py -v
+      - name: Audit L2 model manifests (expressivity_class & permutation composition)
+        run: python3 scripts/check_l2_manifest_audit.py
       - name: Verify release gate manifest and docs/STATUS.md drift
         run: python3 scripts/check_release_gates.py --check
       - name: Verify NIST AI RMF 1.0 & AI 600-1 governance matrix

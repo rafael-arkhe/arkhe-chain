@@ -2557,4 +2557,122 @@ contract ActionGateTest is Test {
         assertEq(anchoredSeq, 1);
         assertTrue(anchoredMmrRoot != bytes32(0));
     }
+
+    function test_asm_state_transition_emits_receipt_and_blocks_unauthorized() public {
+        AegisPolicyRegistry policyReg = new AegisPolicyRegistry();
+        address asmGov = address(0xA5A1);
+        policyReg.setGovernance(asmGov);
+        gate.setPolicyRegistry(policyReg);
+
+        string memory asmDapp = "asm.working_memory";
+        bytes32 asmSkillId = keccak256(bytes(asmDapp));
+        bytes32 asmSkillHash = keccak256("asm-state-transition-v1");
+        bytes32 asmScope = keccak256("scope:asm:working-memory:v1");
+        bytes memory pubkey = abi.encodePacked(signer);
+        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
+
+        // Nas etapas 1..3 (rejeitadas), chat() não deve ser chamado; apenas a etapa 4 (autorizada) chama chat() uma vez.
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 1);
+
+        // 1. STATE_TRANSITION sem CAP_SKILL_PIN nem CAP_TYPED_ACTION falha fechado sem chamar chat() nem avançar nonce.
+        (ActionGate.ActionRequestV2 memory unauthFlagsReq,) =
+            _buildSignedBasicRequestV2(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+        unauthFlagsReq.actionType = ActionGate.ActionType.STATE_TRANSITION;
+        unauthFlagsReq.capabilityFlags = 0;
+        unauthFlagsReq.actionScope = asmScope;
+        bytes32 unauthFlagsHash = gate.computeRequestV2MessageHash(unauthFlagsReq);
+        {
+            (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, unauthFlagsHash);
+            unauthFlagsReq.signature = abi.encodePacked(r, s, v);
+        }
+        ActionGate.GateResult memory resNoFlags = gate.executeRequestV2(unauthFlagsReq);
+        assertFalse(resNoFlags.approved);
+        assertEq(resNoFlags.reasonCode, ReasonCodes.REJECTED_UNPINNED_SKILL);
+        assertEq(resNoFlags.receiptHash, bytes32(0));
+        assertEq(gate.lastNonce(signerKey), 0);
+
+        // 2. STATE_TRANSITION com CAP_TYPED_ACTION mas skill ASM não pinada no AegisPolicyRegistry falha fechado.
+        (ActionGate.ActionRequestV2 memory unpinnedReq,) =
+            _buildSignedBasicRequestV2(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+        unpinnedReq.actionType = ActionGate.ActionType.STATE_TRANSITION;
+        unpinnedReq.capabilityFlags = gate.CAP_TYPED_ACTION();
+        unpinnedReq.dappName = asmDapp;
+        unpinnedReq.skillHash = asmSkillHash;
+        unpinnedReq.actionScope = asmScope;
+        bytes32 unpinnedHash = gate.computeRequestV2MessageHash(unpinnedReq);
+        {
+            (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, unpinnedHash);
+            unpinnedReq.signature = abi.encodePacked(r, s, v);
+        }
+        ActionGate.GateResult memory resUnpinned = gate.executeRequestV2(unpinnedReq);
+        assertFalse(resUnpinned.approved);
+        assertEq(resUnpinned.reasonCode, ReasonCodes.REJECTED_UNPINNED_SKILL);
+        assertEq(resUnpinned.receiptHash, bytes32(0));
+        assertEq(gate.lastNonce(signerKey), 0);
+
+        // Pinagem autorizada da skill ASM no AegisPolicyRegistry.
+        vm.prank(asmGov);
+        policyReg.pinSkill(asmSkillId, asmSkillHash);
+
+        // 3. STATE_TRANSITION com skill pinada mas actionScope == bytes32(0) falha fechado (REJECTED_POLICY_SCOPE_MISMATCH).
+        (ActionGate.ActionRequestV2 memory zeroScopeReq,) =
+            _buildSignedBasicRequestV2(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+        zeroScopeReq.actionType = ActionGate.ActionType.STATE_TRANSITION;
+        zeroScopeReq.capabilityFlags = gate.CAP_TYPED_ACTION();
+        zeroScopeReq.dappName = asmDapp;
+        zeroScopeReq.skillHash = asmSkillHash;
+        zeroScopeReq.actionScope = bytes32(0);
+        bytes32 zeroScopeHash = gate.computeRequestV2MessageHash(zeroScopeReq);
+        {
+            (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, zeroScopeHash);
+            zeroScopeReq.signature = abi.encodePacked(r, s, v);
+        }
+        ActionGate.GateResult memory resZeroScope = gate.executeRequestV2(zeroScopeReq);
+        assertFalse(resZeroScope.approved);
+        assertEq(resZeroScope.reasonCode, ReasonCodes.REJECTED_POLICY_SCOPE_MISMATCH);
+        assertEq(resZeroScope.receiptHash, bytes32(0));
+        assertEq(gate.lastNonce(signerKey), 0);
+
+        // 4. STATE_TRANSITION autorizada (skill pinada + actionScope não nulo) executa e emite ActionReceiptV2Anchored com STATE_TRANSITION.
+        (ActionGate.ActionRequestV2 memory authReq,) =
+            _buildSignedBasicRequestV2(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+        authReq.actionType = ActionGate.ActionType.STATE_TRANSITION;
+        authReq.capabilityFlags = gate.CAP_TYPED_ACTION();
+        authReq.dappName = asmDapp;
+        authReq.skillHash = asmSkillHash;
+        authReq.actionScope = asmScope;
+        bytes32 authHash = gate.computeRequestV2MessageHash(authReq);
+        {
+            (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, authHash);
+            authReq.signature = abi.encodePacked(r, s, v);
+        }
+
+        vm.recordLogs();
+        ActionGate.GateResult memory resAuth = gate.executeRequestV2(authReq);
+        assertTrue(resAuth.approved);
+        assertEq(resAuth.reasonCode, ReasonCodes.APPROVED);
+        assertTrue(resAuth.receiptHash != bytes32(0));
+        assertEq(gate.lastNonce(signerKey), 1);
+
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        bytes32 v2Topic = keccak256(
+            "ActionReceiptV2Anchored(bytes32,bytes32,bytes32,uint256,bytes32,uint256,bytes32,bytes32,bytes32,bytes32,uint256,uint8,string,bytes32,bytes32,bytes32,bytes32,bytes32,uint256,bytes32,bytes32,bytes32)"
+        );
+        bool foundStateTransitionEvent = false;
+        for (uint256 i = 0; i < logs.length; i++) {
+            if (logs[i].topics.length == 4 && logs[i].topics[0] == v2Topic && logs[i].topics[1] == resAuth.receiptHash) {
+                // O campo actionType ocupa a palavra 9 (índice 8, offset 256 bytes) em ActionReceiptV2Anchored.
+                uint256 rawActionTypeWord;
+                bytes memory logData = logs[i].data;
+                assertGe(logData.length, 608);
+                assembly {
+                    rawActionTypeWord := mload(add(logData, add(32, mul(8, 32))))
+                }
+                assertEq(rawActionTypeWord, uint256(ActionGate.ActionType.STATE_TRANSITION));
+                foundStateTransitionEvent = true;
+                break;
+            }
+        }
+        assertTrue(foundStateTransitionEvent, "ActionReceiptV2Anchored com ActionType.STATE_TRANSITION ausente");
+    }
 }
