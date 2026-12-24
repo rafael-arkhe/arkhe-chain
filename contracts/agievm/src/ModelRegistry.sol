@@ -401,14 +401,28 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         return _modelArchExpressivityDigests[modelId];
     }
 
+    /// @notice Vincula imutavelmente o compromisso de expressividade arquitetural (`archExpressivityDigest`)
+    ///         a um `modelId` registrado (modo append-only, rejeitando `bytes32(0)` e sobrescritas).
     /// @inheritdoc IModelVersionPromotionTarget
-    function bindModelArchExpressivityDigest(bytes32, bytes32) external override onlyGovernance {
-        revert InvalidArchExpressivityDigest();
+    function bindModelArchExpressivityDigest(bytes32 modelId, bytes32 archExpressivityDigest)
+        external
+        override
+        onlyGovernance
+    {
+        if (_models[modelId] == address(0)) revert ModelNotRegistered(modelId);
+        if (archExpressivityDigest == bytes32(0)) revert InvalidArchExpressivityDigest();
+        if (_modelArchExpressivityDigests[modelId] != bytes32(0)) {
+            revert ModelArchExpressivityDigestAlreadyBound(modelId);
+        }
+        _modelArchExpressivityDigests[modelId] = archExpressivityDigest;
+        emit ModelArchExpressivityDigestBound(modelId, archExpressivityDigest);
     }
 
+    /// @notice Configura se a promoção exige `archExpressivityDigest` não-zero vinculado previamente ao `modelId`.
     /// @inheritdoc IModelVersionPromotionTarget
-    function setRequireArchExpressivityDigestBeforePromote(bool) external override onlyGovernance {
-        revert InvalidArchExpressivityDigest();
+    function setRequireArchExpressivityDigestBeforePromote(bool required) external override onlyGovernance {
+        requireArchExpressivityDigestBeforePromote = required;
+        emit RequireArchExpressivityDigestBeforePromoteUpdated(required);
     }
 
     /// @notice Retorna o modelId ativo e seu contrato IChatModel correspondente.
@@ -642,6 +656,9 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         if (requireAssuranceBundleBeforePromote && _modelAssuranceBundleHashes[modelId] == bytes32(0)) {
             revert InvalidAssuranceBundleHash();
         }
+        if (requireArchExpressivityDigestBeforePromote && _modelArchExpressivityDigests[modelId] == bytes32(0)) {
+            revert InvalidArchExpressivityDigest();
+        }
 
         record.promoted = true;
         _activeVersionByNameHash[keccak256(bytes(modelName))] = modelVersion;
@@ -673,6 +690,9 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         }
         if (requirePinBeforePromote && !record.pinned) {
             revert ModelVersionNotPinned(modelName, modelVersion);
+        }
+        if (requireArchExpressivityDigestBeforePromote && _modelArchExpressivityDigests[modelId] == bytes32(0)) {
+            revert InvalidArchExpressivityDigest();
         }
 
         bytes32 canonicalWeights = _modelWeightsHashes[modelId];
@@ -871,6 +891,9 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         }
         if (requireAssuranceBundleBeforePromote && _modelAssuranceBundleHashes[modelId] == bytes32(0)) {
             revert InvalidAssuranceBundleHash();
+        }
+        if (requireArchExpressivityDigestBeforePromote && _modelArchExpressivityDigests[modelId] == bytes32(0)) {
+            revert InvalidArchExpressivityDigest();
         }
 
         record.promoted = true;
