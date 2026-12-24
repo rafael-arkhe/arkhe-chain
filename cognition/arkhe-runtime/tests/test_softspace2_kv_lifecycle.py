@@ -476,3 +476,48 @@ def test_kv_lifecycle_phase0_closure_gate_binds_normative_contract() -> None:
     record = controller.allocate_block(blk, payload=payload, security_context=ctx)
     assert record.tier is KvTier.HOT
     assert controller.verify_invariants().passed is True
+
+
+def test_kv_canonical_digest_enforces_nfc_jcs_and_rejects_nan() -> None:
+    """Teste consumidor obrigatório (`F0-I03`): exige `UTF-8 -> NFC -> RFC 8785 JCS` no KV lifecycle."""
+    import unicodedata
+
+    from arkhe_runtime.experiment_contract import sha256_jcs_canonical
+    from arkhe_runtime.softspace2_kv_lifecycle import _canonical_sha256
+
+    nfc_label = unicodedata.normalize("NFC", "Decisão")
+    nfd_label = unicodedata.normalize("NFD", "Decisão")
+    assert nfc_label != nfd_label
+
+    # Equivalência NFC == NFD no helper canônico e paridade com sha256_jcs_canonical
+    assert _canonical_sha256({"label": nfc_label}) == _canonical_sha256({"label": nfd_label})
+    assert _canonical_sha256({"label": nfd_label}) == sha256_jcs_canonical({"label": nfc_label})
+
+    # Equivalência NFC == NFD no estado/nonce emitidos pelo controlador KV consumidor
+    ctrl_nfc = Softspace2KvLifecycleController(
+        phase0_gate=_closed_phase0_gate(),
+        budget=_budget_27b_4bit(),
+        initial_security_context=_tenant_ctx(f"tenant-{nfc_label}"),
+        serving_binding=_serving_27b_4bit(),
+        deterministic_seed=20261223,
+    )
+    ctrl_nfd = Softspace2KvLifecycleController(
+        phase0_gate=_closed_phase0_gate(),
+        budget=_budget_27b_4bit(),
+        initial_security_context=_tenant_ctx(f"tenant-{nfd_label}"),
+        serving_binding=_serving_27b_4bit(),
+        deterministic_seed=20261223,
+    )
+    assert ctrl_nfc.state().state_digest_sha256 == ctrl_nfd.state().state_digest_sha256
+
+    # Rejeição fail-closed de valores não finitos (NaN, +Inf, -Inf)
+    for bad_value in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(KvLifecycleError, match="FAIL_CLOSED:"):
+            _canonical_sha256({"metric": bad_value})
+
+    # Rejeição fail-closed de colisão de chaves após normalização NFC
+    nfc_key = unicodedata.normalize("NFC", "café")
+    nfd_key = unicodedata.normalize("NFD", "café")
+    assert nfc_key != nfd_key
+    with pytest.raises(KvLifecycleError, match="FAIL_CLOSED:"):
+        _canonical_sha256({nfc_key: 1, nfd_key: 2})

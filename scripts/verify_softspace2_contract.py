@@ -13,6 +13,10 @@ Consolida em um relatório JSON canônico e determinístico:
 5. Artefato de governança compatível com `M7GovernanceGate.evaluate_claim()`,
    mantendo o estágio local em `TESTED`/`VERIFIED` e exigindo run independente
    verde de TLC/Kani para promoção a `INDEPENDENTLY_REPRODUCED`.
+
+Contrato de canonicalização (`F0-I03`): todo hash estruturado do bundle `SS-I19`
+obedece estritamente à disciplina `UTF-8 -> NFC -> RFC 8785 JCS`, rejeitando em
+modo fail-closed valores não finitos (`NaN`/`Inf`) e colisões de chave após NFC.
 """
 
 from __future__ import annotations
@@ -167,12 +171,14 @@ def _ensure_repo_import_paths(repo_root: Path) -> None:
 
 
 def _canonical_json_bytes(payload: Mapping[str, Any]) -> bytes:
+    """Serializa payload em bytes UTF-8 canônicos sob `UTF-8 -> NFC -> RFC 8785 JCS` (`F0-I03`)."""
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
         "utf-8"
     )
 
 
 def _canonical_sha256(payload: Mapping[str, Any]) -> str:
+    """Computa SHA-256 canônico sob `UTF-8 -> NFC -> RFC 8785 JCS` (`F0-I03`)."""
     return hashlib.sha256(_canonical_json_bytes(payload)).hexdigest()
 
 

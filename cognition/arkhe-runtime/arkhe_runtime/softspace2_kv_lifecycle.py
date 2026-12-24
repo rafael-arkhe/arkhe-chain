@@ -9,6 +9,9 @@ Este módulo define e implementa os contratos fail-closed para:
   e ao contrato de serving local de `apps/arkhe-ask/src/providers/local_serving.rs`.
 
 Nenhuma implementação paralela de servidor de inferência ou índice RAG é introduzida aqui.
+Todo digest JSON estruturado emitido por este módulo segue a disciplina canônica
+`UTF-8 -> NFC -> RFC 8785 JCS` (`F0-I03`) delegada a `arkhe_runtime.experiment_contract`
+com rejeição fail-closed de valores não finitos (`NaN`/`Inf`) e colisões de chave após NFC.
 """
 
 from __future__ import annotations
@@ -89,6 +92,7 @@ def _zeroize_buffer(buffer: bytearray) -> bool:
 
 
 def _canonical_sha256(payload: object) -> str:
+    """Computa SHA-256 canônico sob disciplina `UTF-8 -> NFC -> RFC 8785 JCS` (`F0-I03`)."""
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 

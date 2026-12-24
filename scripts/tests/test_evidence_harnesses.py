@@ -897,13 +897,50 @@ def test_verify_softspace2_contract_emits_deterministic_m7_bundle() -> None:
         sys.path.insert(0, runtime_dir)
         inserted_path = True
     try:
-        from arkhe_runtime.experiment_contract import ArtifactKind
+        import unicodedata
+
+        from arkhe_runtime.experiment_contract import (
+            ArtifactKind,
+            ExperimentContractError,
+            sha256_jcs_canonical,
+        )
         from arkhe_runtime.independent_assurance import AssuranceGateStatus
         from arkhe_runtime.softspace2_governance import (
             EvidenceArtifact,
             EvidenceState,
             M7GovernanceGate,
         )
+
+        # F0-I03: bundle_sha256 deve coincidir exatamente com UTF-8 -> NFC -> RFC 8785 JCS
+        bundle_without_sha = {k: v for k, v in bundle.items() if k != "bundle_sha256"}
+        assert bundle["bundle_sha256"] == sha256_jcs_canonical(bundle_without_sha)
+
+        # F0-I03: helpers canônicos do verificador SS-I19 impõem NFC, rejeitam NaN/Inf e colisão NFC
+        vsc = _load_module("_test_verify_softspace2_contract", script_path)
+        nfc_word = unicodedata.normalize("NFC", "Decisão")
+        nfd_word = unicodedata.normalize("NFD", "Decisão")
+        assert nfc_word != nfd_word
+        assert vsc._canonical_sha256({"label": nfc_word}) == vsc._canonical_sha256(
+            {"label": nfd_word}
+        )
+        assert vsc._canonical_sha256({"label": nfd_word}) == sha256_jcs_canonical(
+            {"label": nfc_word}
+        )
+        for bad_value in (float("nan"), float("inf"), float("-inf")):
+            try:
+                vsc._canonical_sha256({"metric": bad_value})
+            except (ExperimentContractError, ValueError):
+                pass
+            else:
+                raise AssertionError(f"Esperada rejeição fail-closed para {bad_value!r}")
+        nfc_key = unicodedata.normalize("NFC", "café")
+        nfd_key = unicodedata.normalize("NFD", "café")
+        try:
+            vsc._canonical_sha256({nfc_key: 1, nfd_key: 2})
+        except (ExperimentContractError, ValueError):
+            pass
+        else:
+            raise AssertionError("Esperada rejeição fail-closed para colisão de chaves NFC")
 
         artifacts = {
             EvidenceState(stage_name): EvidenceArtifact(
