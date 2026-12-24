@@ -2714,6 +2714,59 @@ test('credentials.css, offline details e /credenciais respeitam SC 1.4.11 (>= 3:
   );
 });
 
+test('Notice error inline retry: Tentar novamente com refetch() e disabled={isFetching} nas 4 superfícies + voltar em DocumentDetail', () => {
+  const cases = [
+    {
+      file: 'app/page.tsx',
+      blockPattern: /\{dashboard\.error\s*\?\s*([\s\S]*?)\s*:\s*null\}/,
+      queryVar: 'dashboard',
+    },
+    {
+      file: 'components/document-list.tsx',
+      blockPattern: /\)\s*:\s*dashboard\.error\s*\?\s*([\s\S]*?)\s*:\s*docs\.length\s*\?/,
+      queryVar: 'dashboard',
+    },
+    {
+      file: 'components/document-detail.tsx',
+      blockPattern: /if\s*\(!doc\.data\)\s*(?:return\s*\(?|\{\s*return\s*\(?)([\s\S]*?)const d = doc\.data;/,
+      queryVar: 'doc',
+      requireBackToDocsLink: true,
+    },
+    {
+      file: 'app/faturamento/page.tsx',
+      blockPattern: /\)\s*:\s*plansQuery\.isError\s*\?\s*([\s\S]*?)\s*:\s*plansData\?\.mode\s*===\s*['"]offline-bypass['"]/,
+      queryVar: 'plansQuery',
+    },
+  ];
+
+  for (const { file, blockPattern, queryVar, requireBackToDocsLink } of cases) {
+    const src = readFileSync(join(root, file), 'utf8');
+    const match = src.match(blockPattern);
+    assert.ok(match, `${file} deve manter o ramo de erro de ${queryVar}`);
+    const errorBlock = match[1];
+
+    assert.ok(
+      errorBlock.includes('<Notice error>'),
+      `${file} deve renderizar <Notice error> no estado de falha de ${queryVar}`,
+    );
+    assert.match(
+      errorBlock,
+      new RegExp(
+        `<button\\b[^>]*type="button"[^>]*disabled=\\{${queryVar}\\.isFetching\\}[^>]*onClick=\\{\\(\\)\\s*=>\\s*(?:void\\s+)?${queryVar}\\.refetch\\(\\)\\}[\\s\\S]*?Tentar novamente`,
+      ),
+      `${file} deve renderizar botão inline "Tentar novamente" com type="button", disabled={${queryVar}.isFetching} e ${queryVar}.refetch()`,
+    );
+
+    if (requireBackToDocsLink) {
+      assert.match(
+        errorBlock,
+        /<Link\b[^>]*href="\/documentos"[^>]*>[\s\S]*?Voltar para documentos[\s\S]*?<\/Link>/,
+        `${file} deve incluir link "Voltar para documentos" apontando para /documentos no estado de erro`,
+      );
+    }
+  }
+});
+
 function loadCanonicalTokenThemes() {
   const tokensCss = readFileSync(join(repoRoot, 'packages/tokens/dist/tokens.css'), 'utf8');
   const parseBlockVars = (source, selectorPattern) => {

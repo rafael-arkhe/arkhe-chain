@@ -1,43 +1,20 @@
 'use client';
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { ArrowUpRight, FileCheck2, Fingerprint, Check, Copy, X, Download, Clock3, ShieldCheck, LockKeyhole, ClipboardList } from 'lucide-react';
-import { copyTextToClipboard } from '@intra/lib/client';
 import { govDate, govNames, money, type GovState, type GovPilot, type GovCase } from '@intra/lib/govtech-types';
 import { pilotCriteria } from '@intra/lib/govtech-gates.mjs';
+import { useClipboardCopy } from '@intra/lib/use-clipboard-copy';
 import { triggerGovBlobDownload } from '@/lib/govtech-tabs';
 
 export function GovCopyCode({ label, value }: { label?: string; value: string }) {
-  const [status, setStatus] = useState<'idle' | 'copied' | 'error'>('idle');
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const mountedRef = useRef(true);
+  const { status, copy } = useClipboardCopy({
+    resetDelayMs: 2000,
+    copiedAnnouncement: `${label || 'Valor'} copiado`,
+    errorAnnouncement: `Falha ao copiar ${label || 'valor'}`,
+  });
 
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      if (timerRef.current !== null) {
-        clearTimeout(timerRef.current);
-        timerRef.current = null;
-      }
-    };
-  }, []);
-
-  const scheduleReset = () => {
-    if (!mountedRef.current) return;
-    if (timerRef.current !== null) {
-      clearTimeout(timerRef.current);
-    }
-    timerRef.current = setTimeout(() => {
-      timerRef.current = null;
-      if (mountedRef.current) setStatus('idle');
-    }, 2000);
-  };
-
-  const handleCopy = async () => {
-    const result = await copyTextToClipboard(value);
-    if (!mountedRef.current) return;
-    setStatus(result.ok ? 'copied' : 'error');
-    scheduleReset();
+  const handleCopy = () => {
+    void copy(value);
   };
 
   return (
