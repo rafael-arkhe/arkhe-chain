@@ -370,6 +370,14 @@ export class ReportExportService {
     window.print();
   }
 
+  downloadJson(
+    _content: string,
+    _fileName: string,
+    _options: BlobDownloadOptions = {},
+  ): void {
+    // Contract signature — implemented in Commit 2
+  }
+
   downloadBlob(blob: Blob, fileName: string, options: BlobDownloadOptions = {}): void {
     this.triggerRawBlobDownload(blob, fileName, options);
   }

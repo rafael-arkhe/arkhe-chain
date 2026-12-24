@@ -24,6 +24,7 @@ import {
   ED25519_PREFIX,
   MEMO_PREFIX,
   MEMO_PROGRAM_ID,
+  MAX_LEDGER_JSON_BYTES,
   MMR_ALGORITHM,
   MMR_VERSION,
   REQUIRED_GROUPS,
@@ -39,6 +40,7 @@ import {
   expectedDirections,
   expectedMemo,
   foldPath,
+  formatJsonError,
   hAscii,
   isHex64,
   leafToMountain,
@@ -46,7 +48,9 @@ import {
   parseAndValidateLedgerJson,
   parseJsonRejectingDuplicates,
   runGoldenVectors,
-  runPreflightVerificationCore
+  runPreflightVerificationCore,
+  validateJsonByteLength,
+  validateJsonSize
 } from './preflight-verifier-core';
 import {
   AudioMetricsDspResult,
@@ -62,6 +66,7 @@ export {
   COMMITMENT_DOMAIN,
   CONTENT_FIELDS,
   ED25519_PREFIX,
+  MAX_LEDGER_JSON_BYTES,
   MEMO_PREFIX,
   MEMO_PROGRAM_ID,
   MMR_ALGORITHM,
@@ -217,6 +222,18 @@ export class ArkheVerifierService {
 
   parseAndValidateLedgerJson(rawJson: string): ArkheLedger {
     return parseAndValidateLedgerJson(rawJson);
+  }
+
+  formatJsonError(error: unknown, fallback?: string): string {
+    return formatJsonError(error, fallback);
+  }
+
+  validateJsonByteLength(byteLength: number): string | null {
+    return validateJsonByteLength(byteLength);
+  }
+
+  validateJsonSize(rawJson: string): string | null {
+    return validateJsonSize(rawJson);
   }
 
   runGoldenVectors(): GoldenVectorResult[] {

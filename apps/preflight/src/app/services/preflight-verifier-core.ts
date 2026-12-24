@@ -41,6 +41,7 @@ export const ED25519_PREFIX = new Uint8Array([0xed, 0x01]);
 export const ACCEPTED_TRUST_STATUSES = new Set(['trusted']);
 export const ACCEPTED_TRUST_BASIS = 'bundled_static_material';
 export const VALID_TRUST_POLICIES = new Set(['integrity_only', 'signer_trusted']);
+export const MAX_LEDGER_JSON_BYTES = 5 * 1024 * 1024;
 
 export const CONTENT_FIELDS: Record<string, string[]> = {
   '1.1': [
@@ -242,6 +243,18 @@ export function computeEnvelopeHash(
 }
 
 // --- Duplicate Key JSON Parser (P0-4) ---
+
+export function validateJsonByteLength(_byteLength: number): string | null {
+  return null;
+}
+
+export function validateJsonSize(_rawJson: string): string | null {
+  return null;
+}
+
+export function formatJsonError(error: unknown, fallback = 'JSON inválido.'): string {
+  return error instanceof Error ? error.message : fallback;
+}
 
 export function parseJsonRejectingDuplicates(rawJson: string): {parsed: unknown; error: string | null} {
   try {

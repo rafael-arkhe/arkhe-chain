@@ -8,10 +8,14 @@ import {
 } from './crypto-utils';
 import {
   computeContentHash,
+  formatJsonError,
+  MAX_LEDGER_JSON_BYTES,
   parseJsonRejectingDuplicates,
   PreflightVerificationCoreParams,
   runGoldenVectors,
-  runPreflightVerificationCore
+  runPreflightVerificationCore,
+  validateJsonByteLength,
+  validateJsonSize
 } from './preflight-verifier-core';
 import {ArkheLedger, PreflightVerificationReport} from '../models/arkhe.types';
 
@@ -131,6 +135,21 @@ describe('preflight-verifier-core', () => {
     const dup = parseJsonRejectingDuplicates('{"a":1,"a":2}');
     expect(dup.parsed).toBeNull();
     expect(dup.error).toBe('Chave JSON duplicada: "a".');
+
+    const syntaxRes = parseJsonRejectingDuplicates('{invalid');
+    expect(syntaxRes.parsed).toBeNull();
+    expect(syntaxRes.error).toMatch(/^JSON inválido:/);
+    expect(syntaxRes.error).not.toMatch(/SyntaxError|Expected property name|Unexpected token/i);
+
+    expect(formatJsonError(new SyntaxError('Unexpected end of JSON input'))).toBe(
+      'JSON inválido: fim inesperado do conteúdo.'
+    );
+    expect(formatJsonError(new Error('Chave JSON duplicada: "x".'))).toBe('Chave JSON duplicada: "x".');
+    expect(formatJsonError(null, 'Falha padrão.')).toBe('Falha padrão.');
+
+    expect(validateJsonByteLength(MAX_LEDGER_JSON_BYTES)).toBeNull();
+    expect(validateJsonByteLength(MAX_LEDGER_JSON_BYTES + 1)).toContain('excede o limite máximo');
+    expect(validateJsonSize('{"ok":true}')).toBeNull();
 
     expect(() => base58Decode('0invalid')).toThrow('Caractere Base58 inválido: "0".');
     expect(() => hexToBytes('abc')).toThrow('A string hexadecimal deve ter comprimento par.');

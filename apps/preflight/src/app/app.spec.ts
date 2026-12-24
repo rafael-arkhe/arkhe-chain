@@ -2,11 +2,12 @@ import {LiveAnnouncer} from '@angular/cdk/a11y';
 import {TestBed} from '@angular/core/testing';
 import {vi} from 'vitest';
 import {App} from './app';
-import {ArkheVerifierService} from './services/arkhe-verifier.service';
+import {ArkheVerifierService, MAX_LEDGER_JSON_BYTES} from './services/arkhe-verifier.service';
 import {sha256Sync} from './services/crypto-utils';
 import {PreflightVerificationReport} from './models/arkhe.types';
 import {PREFLIGHT_VERSION} from './preflight-version';
 import {buildTestC2paJumbfSuperbox, wrapInWav} from './services/jumbf-c2pa-scanner.spec';
+import {ReportExportService} from './services/report-export.service';
 
 const flushMicrotasks = () => new Promise<void>(resolve => setTimeout(resolve, 0));
 
@@ -743,6 +744,104 @@ describe('App (Arkhe Preflight Studio)', () => {
     expect(ok).toBe(false);
     expect(app.jsonError()).toContain('duplicate');
     expect(app.currentLedger().target_a.title).toBe('Sinfonia Importada via Drop');
+  });
+
+  it('rejects oversized ledger JSON files before reading content and preserves currentLedger', async () => {
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
+
+    const previousLedger = app.currentLedger();
+    const textSpy = vi.fn(async () => '{}');
+    const hugeFile = {
+      name: 'ledger-gigante.json',
+      type: 'application/json',
+      size: MAX_LEDGER_JSON_BYTES + 1,
+      text: textSpy,
+    } as unknown as File;
+
+    const ok = await app.importLedgerJsonFile(hugeFile);
+    expect(ok).toBe(false);
+    expect(textSpy).not.toHaveBeenCalled();
+    expect(app.currentLedger()).toBe(previousLedger);
+    expect(app.jsonError()).toContain('ledger-gigante.json');
+    expect(app.jsonError()).toContain('excede o limite máximo');
+  });
+
+  it('unifies pt-BR JSON syntax error messages across importLedgerJsonFile, onJsonEditorChange, and formatJson while rejecting duplicate keys', async () => {
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
+
+    const invalidSyntax = '{invalid json';
+    const invalidFile = {
+      name: 'broken.json',
+      type: 'application/json',
+      size: invalidSyntax.length,
+      text: async () => invalidSyntax,
+    } as unknown as File;
+
+    const imported = await app.importLedgerJsonFile(invalidFile);
+    expect(imported).toBe(false);
+    const importError = app.jsonError() ?? '';
+    expect(importError).toContain('Erro ao importar broken.json: JSON inválido:');
+    expect(importError).not.toMatch(/SyntaxError|Unexpected token|Expected property name/i);
+
+    app.onJsonEditorChange(invalidSyntax);
+    const editorError = app.jsonError() ?? '';
+    expect(editorError).toMatch(/^JSON inválido:/);
+    expect(editorError).not.toMatch(/SyntaxError|Unexpected token|Expected property name/i);
+    expect(importError).toBe(`Erro ao importar broken.json: ${editorError}`);
+
+    app.formatJson();
+    const formatError = app.jsonError() ?? '';
+    expect(formatError).toBe(editorError);
+
+    // Duplicate keys must also be rejected in formatJson with pt-BR error
+    app.rawJsonString.set('{"target_a":{"title":"A"},"target_a":{"title":"B"}}');
+    app.formatJson();
+    expect(app.jsonError()).toBe('Chave JSON duplicada: "target_a".');
+  });
+
+  it('downloadLedgerJson delegates to ReportExportService.downloadJson using Blob URL and async revocation instead of data: URI', async () => {
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
+
+    vi.useFakeTimers();
+    const exporter = TestBed.inject(ReportExportService);
+    const downloadJsonSpy = vi.spyOn(exporter, 'downloadJson');
+    const createdBlobs: Blob[] = [];
+    vi.spyOn(URL, 'createObjectURL').mockImplementation(obj => {
+      createdBlobs.push(obj as Blob);
+      return 'blob:ledger-download';
+    });
+    const revokeSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
+    let capturedHref = '';
+    let capturedDownload = '';
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      capturedHref = this.getAttribute('href') ?? '';
+      capturedDownload = this.getAttribute('download') ?? '';
+    });
+
+    app.downloadLedgerJson();
+
+    expect(downloadJsonSpy).toHaveBeenCalledTimes(1);
+    expect(createdBlobs).toHaveLength(1);
+    expect(createdBlobs[0].type).toContain('application/json');
+    expect(capturedHref).toBe('blob:ledger-download');
+    expect(capturedHref.startsWith('data:')).toBe(false);
+    expect(capturedDownload).toMatch(/^arkhe_ledger_.*\.json$/);
+    expect(revokeSpy).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(1000);
+    expect(revokeSpy).toHaveBeenCalledWith('blob:ledger-download');
   });
 
   it('detects embedded JUMBF C2PA metadata on uploaded WAV, marks I10vA WARN (never trusted), and exposes CLI download', async () => {
@@ -1547,7 +1646,7 @@ describe('App (Arkhe Preflight Studio)', () => {
     app.exportVerificationReport('csv');
     app.downloadLedgerJson();
 
-    expect(blobs).toHaveLength(2);
+    expect(blobs).toHaveLength(3);
     expect(clickSpy).toHaveBeenCalledTimes(3);
 
     const readBlobText = (blob: Blob): Promise<string> =>
@@ -1557,6 +1656,9 @@ describe('App (Arkhe Preflight Studio)', () => {
         reader.onerror = () => reject(reader.error);
         reader.readAsText(blob);
       });
+
+    expect(blobs[2].type).toContain('application/json');
+    expect(await readBlobText(blobs[2])).toBe(app.rawJsonString());
 
     const report = app.verificationReport()!;
     const exportedJson = JSON.parse(await readBlobText(blobs[0])) as PreflightVerificationReport;
