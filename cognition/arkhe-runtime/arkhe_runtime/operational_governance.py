@@ -1493,6 +1493,7 @@ class AgiToAsiTransitionDecision:
     preconditions_digest: str | None
     reason: str
     missing_preconditions: tuple[str, ...] = ()
+    go_no_go_snapshot_digest: str | None = None
     aaca_receipt_ref_digest: str | None = None
     aaca_algorithm_card_digest: str | None = None
     aaca_gate_verdicts_digest: str | None = None
@@ -1651,6 +1652,11 @@ class AgiToAsiTransitionGate:
             non_shadow_authority_allowed=True,
             preconditions_digest=verified_preconditions.preconditions_digest(),
             reason="approved_agi_to_asi_transition",
+            go_no_go_snapshot_digest=(
+                verified_preconditions.go_no_go_snapshot.snapshot_digest()
+                if verified_preconditions.go_no_go_snapshot is not None
+                else None
+            ),
             aaca_receipt_ref_digest=verified_aaca.receipt_ref_digest(),
             aaca_algorithm_card_digest=verified_aaca.receipt_ref.algorithm_card_digest,
             aaca_gate_verdicts_digest=verified_aaca.receipt_ref.gate_verdicts_digest,
@@ -1724,6 +1730,11 @@ class AgiToAsiTransitionGate:
             non_shadow_authority_allowed=not shadow_only,
             preconditions_digest=verified_preconditions.preconditions_digest(),
             reason="approved_non_shadow_authority_token",
+            go_no_go_snapshot_digest=(
+                verified_preconditions.go_no_go_snapshot.snapshot_digest()
+                if verified_preconditions.go_no_go_snapshot is not None
+                else None
+            ),
             aaca_receipt_ref_digest=verified_aaca.receipt_ref_digest(),
             aaca_algorithm_card_digest=verified_aaca.receipt_ref.algorithm_card_digest,
             aaca_gate_verdicts_digest=verified_aaca.receipt_ref.gate_verdicts_digest,
