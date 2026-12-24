@@ -884,3 +884,150 @@ def test_compute_ag8_decision_digest_matches_jcs_nfc_and_rejects_nan() -> None:
             reason_codes=reasons,
             artifact_hash=artifact_hash,
         )
+
+
+def test_ag8_f6_neural_and_f7_rl_conformal_shift_fail_closed() -> None:
+    """Famílias F6 (A19–A22) e F7 (A23): calibração ECE + conformal sob shift falha fechado em A-G8."""
+    from arkhe_runtime.aaca_algorithm_card import AlgorithmFamily
+    from arkhe_runtime.aaca_calibration_conformal import (
+        ConformalMethod,
+        ConformalShiftSpec,
+        EceBinningSpec,
+        NonconformityMode,
+        ShiftKind,
+        evaluate_conformal_shift,
+        evaluate_ece,
+    )
+
+    gate = Ag8NeuralRlGate(require_calibration_conformal=True)
+
+    ece_f6_ok = evaluate_ece(
+        confidences=[0.80] * 40,
+        outcomes=[True] * 32 + [False] * 8,
+        spec=EceBinningSpec(num_bins=10, max_ece=0.10),
+        family=AlgorithmFamily.F6_NEURAL,
+    )
+    conformal_f6_ok = evaluate_conformal_shift(
+        calibration_scores=[0.08 + 0.01 * (i % 10) for i in range(40)],
+        eval_scores=[0.09 + 0.01 * (i % 10) for i in range(40)],
+        spec=ConformalShiftSpec(
+            method=ConformalMethod.SPLIT,
+            alpha=0.10,
+            coverage_margin=0.05,
+            shift_kind=ShiftKind.COVARIATE_SHIFT,
+        ),
+        baseline_scores=[0.08 + 0.01 * (i % 10) for i in range(40)],
+        family=AlgorithmFamily.F6_NEURAL,
+        nonconformity_mode=NonconformityMode.NEURAL_SOFTMAX_MARGIN,
+    )
+    conformal_f6_eroded = evaluate_conformal_shift(
+        calibration_scores=[0.08 + 0.01 * (i % 10) for i in range(40)],
+        eval_scores=[0.85 + 0.01 * (i % 10) for i in range(40)],
+        spec=ConformalShiftSpec(
+            method=ConformalMethod.SPLIT,
+            alpha=0.10,
+            coverage_margin=0.05,
+            shift_kind=ShiftKind.COVARIATE_SHIFT,
+        ),
+        baseline_scores=[0.08 + 0.01 * (i % 10) for i in range(40)],
+        family=AlgorithmFamily.F6_NEURAL,
+        nonconformity_mode=NonconformityMode.NEURAL_SOFTMAX_MARGIN,
+    )
+    assert conformal_f6_ok.passed is True
+    assert conformal_f6_ok.nonconformity_mode is NonconformityMode.NEURAL_SOFTMAX_MARGIN
+    assert conformal_f6_eroded.passed is False
+
+    # F6 (A19 Neural Network e A22 Transformer): admitido quando calibrado, bloqueado sob erosão
+    a19_ok = Ag8ModelSubmission(
+        algorithm_id=Ag8AlgorithmId.A19_NEURAL_NETWORK,
+        model_id="mlp-calibrated-f6-v1",
+        verification_artifact=_valid_vjp_artifact(),
+        ece_report=ece_f6_ok,
+        conformal_report=conformal_f6_ok,
+    )
+    v_a19_ok = gate.evaluate(a19_ok)
+    assert v_a19_ok.admitted is True
+    assert v_a19_ok.status is Ag8GateStatus.ADMITTED
+    assert v_a19_ok.derived_epistemic_state is Ag8EpistemicState.EMPIRICALLY_BOUNDED
+    assert "AACA-I11" in v_a19_ok.invariants_checked
+
+    a19_eroded = replace(a19_ok, conformal_report=conformal_f6_eroded)
+    v_a19_eroded = gate.evaluate(a19_eroded)
+    assert v_a19_eroded.admitted is False
+    assert v_a19_eroded.status is Ag8GateStatus.REJECTED_COVERAGE_EROSION
+    assert v_a19_eroded.derived_epistemic_state is Ag8EpistemicState.REJECTED
+    assert "AACA-I11" in v_a19_eroded.invariants_checked
+
+    # F6 sem relatório de calibração quando exigido -> fail-closed REJECTED_COVERAGE_EROSION
+    a19_missing = replace(a19_ok, ece_report=None, conformal_report=None)
+    v_a19_missing = gate.evaluate(a19_missing)
+    assert v_a19_missing.admitted is False
+    assert v_a19_missing.status is Ag8GateStatus.REJECTED_COVERAGE_EROSION
+
+    # F7 (A23 RL): calibração + cobertura conformal de margem de segurança da política sob shift
+    ece_f7_ok = evaluate_ece(
+        confidences=[0.85] * 40,
+        outcomes=[True] * 34 + [False] * 6,
+        spec=EceBinningSpec(num_bins=10, max_ece=0.10),
+        family=AlgorithmFamily.F7,
+    )
+    conformal_f7_ok = evaluate_conformal_shift(
+        calibration_scores=[0.05 + 0.01 * (i % 10) for i in range(40)],
+        eval_scores=[0.06 + 0.01 * (i % 10) for i in range(40)],
+        spec=ConformalShiftSpec(
+            method=ConformalMethod.SPLIT,
+            alpha=0.10,
+            coverage_margin=0.05,
+            shift_kind=ShiftKind.COVARIATE_SHIFT,
+        ),
+        baseline_scores=[0.05 + 0.01 * (i % 10) for i in range(40)],
+        family=AlgorithmFamily.F7,
+        nonconformity_mode=NonconformityMode.RL_POLICY_SAFETY_MARGIN,
+    )
+    conformal_f7_eroded = evaluate_conformal_shift(
+        calibration_scores=[0.05 + 0.01 * (i % 10) for i in range(40)],
+        eval_scores=[0.90 + 0.01 * (i % 10) for i in range(40)],
+        spec=ConformalShiftSpec(
+            method=ConformalMethod.SPLIT,
+            alpha=0.10,
+            coverage_margin=0.05,
+            shift_kind=ShiftKind.COVARIATE_SHIFT,
+        ),
+        baseline_scores=[0.05 + 0.01 * (i % 10) for i in range(40)],
+        family=AlgorithmFamily.F7,
+        nonconformity_mode=NonconformityMode.RL_POLICY_SAFETY_MARGIN,
+    )
+    assert conformal_f7_ok.passed is True
+    assert conformal_f7_ok.nonconformity_mode is NonconformityMode.RL_POLICY_SAFETY_MARGIN
+    assert conformal_f7_eroded.passed is False
+
+    rl_verif = RlPolicyVerification(
+        policy_id="rl-policy-f7-calibrated-v1",
+        mode=RlVerificationMode.PROBABILISTIC_MULTI_STEP,
+        horizon_steps=50,
+        safety_property_id="AACA-A23-RL-SAFE-SHIFT-01",
+        assumptions=("bounded_reward", "stationary_transition_envelope"),
+        artifact_hash=_sha256_hex("rl-safe-shift-v1"),
+        verified=True,
+        safety_satisfaction_probability=Decimal("0.98"),
+        min_required_probability=Decimal("0.95"),
+    )
+    a23_ok = Ag8ModelSubmission(
+        algorithm_id=Ag8AlgorithmId.A23_DEEP_RL,
+        model_id="rl-policy-f7-calibrated-v1",
+        rl_verification=rl_verif,
+        ece_report=ece_f7_ok,
+        conformal_report=conformal_f7_ok,
+    )
+    v_a23_ok = gate.evaluate(a23_ok)
+    assert v_a23_ok.admitted is True
+    assert v_a23_ok.status is Ag8GateStatus.ADMITTED
+    assert v_a23_ok.derived_epistemic_state is Ag8EpistemicState.PROBABILISTICALLY_VERIFIED
+    assert "AACA-I11" in v_a23_ok.invariants_checked
+
+    a23_eroded = replace(a23_ok, conformal_report=conformal_f7_eroded)
+    v_a23_eroded = gate.evaluate(a23_eroded)
+    assert v_a23_eroded.admitted is False
+    assert v_a23_eroded.status is Ag8GateStatus.REJECTED_COVERAGE_EROSION
+    assert v_a23_eroded.derived_epistemic_state is Ag8EpistemicState.REJECTED
+    assert "AACA-I11" in v_a23_eroded.invariants_checked

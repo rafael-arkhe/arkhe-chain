@@ -439,6 +439,7 @@ def _make_base_f6_fixture():
         root_policy=root_policy,
         key_registry=internal_registry,
         active_manifests={manifest.experiment_id: manifest},
+        enforce_trajectory_safety=False,
     )
     request = OperationalActionRequest(
         operation_id=_hex64("6"),

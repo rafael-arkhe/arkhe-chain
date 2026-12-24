@@ -217,14 +217,11 @@ _VARY_JOB_STATUS = "Authorization, X-Tenant-Id"
 _TERMINAL_JOB_STATUSES = frozenset({JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.REJECTED})
 
 
-def _canonical_json_bytes(payload: Any) -> bytes:
-    """Serializa payload JSON de forma canônica e determinística para cálculo de ETag."""
-    return json.dumps(
-        payload,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-    ).encode("utf-8")
+def _reject_non_finite_json_constant(constant: str) -> Any:
+    """Rejeita constantes JSON não finitas (`NaN`, `Infinity`, `-Infinity`) em fail-closed."""
+    raise ValueError(
+        f"FAIL_CLOSED: constante JSON não finita proibida em payload do gateway: {constant!r}"
+    )
 
 
 def _compute_strong_etag(payload_bytes: bytes) -> str:
@@ -2092,7 +2089,7 @@ class RedisJobQueue:
             tracestate = get_current_tracestate()
             if tracestate is not None:
                 payload["tracestate"] = tracestate
-        return json.dumps(payload, ensure_ascii=False)
+        return json.dumps(payload, ensure_ascii=False, allow_nan=False)
 
     async def enqueue(self, job_request: AsyncInferenceJobRequest) -> AsyncJobRecord:
         client = self._get_redis()
@@ -2130,6 +2127,7 @@ class RedisJobQueue:
                     },
                     separators=(",", ":"),
                     ensure_ascii=False,
+                    allow_nan=False,
                 )
                 acquired = await client.set(
                     idem_redis_key,
@@ -2144,7 +2142,10 @@ class RedisJobQueue:
                             "redis_idempotency_race",
                             "Falha transitória ao resolver chave de idempotência no Redis.",
                         )
-                    existing_meta = json.loads(existing_raw)
+                    existing_meta = json.loads(
+                        existing_raw,
+                        parse_constant=_reject_non_finite_json_constant,
+                    )
                     if not isinstance(existing_meta, dict):
                         raise QueueUnavailableError(
                             "redis_idempotency_corrupted",
@@ -2171,7 +2172,7 @@ class RedisJobQueue:
 
             await client.rpush(
                 job_request.queue_name,
-                json.dumps(queue_envelope, ensure_ascii=False),
+                json.dumps(queue_envelope, ensure_ascii=False, allow_nan=False),
             )
             if self._celery_dispatcher is not None:
                 celery_kwargs: dict[str, Any] = {
@@ -2221,7 +2222,7 @@ class RedisJobQueue:
             ) from exc
         if raw is None:
             return None
-        parsed = json.loads(raw)
+        parsed = json.loads(raw, parse_constant=_reject_non_finite_json_constant)
         if isinstance(parsed, dict):
             parsed.pop("traceparent", None)
             parsed.pop("tracestate", None)
@@ -5600,7 +5601,7 @@ def create_serving_gateway_app(
                 detail="Job não encontrado.",
                 http_status=404,
             )
-        payload_bytes = _canonical_json_bytes(record.model_dump(mode="json"))
+        payload_bytes = _jcs_canonical_bytes(record.model_dump(mode="json"))
         etag = _compute_strong_etag(payload_bytes)
         cache_control = (
             _CACHE_CONTROL_JOB_TERMINAL
@@ -5620,7 +5621,7 @@ def create_serving_gateway_app(
             return Response(status_code=304, headers=cache_headers)
         return JSONResponse(
             status_code=200,
-            content=json.loads(payload_bytes),
+            content=json.loads(payload_bytes, parse_constant=_reject_non_finite_json_constant),
             headers=cache_headers,
         )
 

@@ -336,6 +336,91 @@ test('ACRCloudRecognizer.recognize_by_file runs when ACRCLOUD_TOKEN is configure
     // Ensure secret token NEVER appears anywhere in serialized response
     const serialized = JSON.stringify(job);
     assert.equal(serialized.includes(secretToken), false);
+
+    // Redirect rejection: 302 Found must NOT be followed and Authorization must NEVER be sent to target
+    let redirectTargetHits = 0;
+    let redirectTargetAuth = '';
+    const redirectTargetServer = http.createServer((req, res) => {
+      redirectTargetHits += 1;
+      redirectTargetAuth = String(req.headers.authorization || '');
+      req.resume();
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: { code: 0, msg: 'Stolen', version: '1.0' } }));
+      });
+    });
+    await new Promise<void>((resolveListen) =>
+      redirectTargetServer.listen(0, '127.0.0.1', resolveListen),
+    );
+    const redirectTargetPort = (redirectTargetServer.address() as { port: number }).port;
+
+    let redirectAcrHits = 0;
+    const redirectingAcrServer = http.createServer((req, res) => {
+      redirectAcrHits += 1;
+      req.resume();
+      req.on('end', () => {
+        res.writeHead(302, {
+          Location: `http://127.0.0.1:${redirectTargetPort}/steal`,
+          'Content-Type': 'application/json',
+        });
+        res.end(JSON.stringify({ status: { code: 0, msg: 'Spoofed', version: '1.0' } }));
+      });
+    });
+    await new Promise<void>((resolveListen) =>
+      redirectingAcrServer.listen(0, '127.0.0.1', resolveListen),
+    );
+    const redirectAcrPort = (redirectingAcrServer.address() as { port: number }).port;
+
+    const redirectApp = express();
+    redirectApp.use(
+      '/api/analyze',
+      analyzeApi({
+        scriptPath,
+        env: {
+          ACRCLOUD_HOST: `http://127.0.0.1:${redirectAcrPort}`,
+          ACRCLOUD_TOKEN: secretToken,
+        },
+      }),
+    );
+    const redirectServer = redirectApp.listen(0, '127.0.0.1');
+    await new Promise<void>((resolveListen) => redirectServer.once('listening', resolveListen));
+    const redirectApiPort = (redirectServer.address() as { port: number }).port;
+    const redirectBaseUrl = `http://127.0.0.1:${redirectApiPort}/api/analyze`;
+
+    try {
+      const mpRedirect = buildMultipart(
+        { titleA: 'Audio Redirect', titleB: 'Midi B', noSeparation: 'true' },
+        {
+          fileA: { filename: 'a.wav', contentType: 'audio/wav', data: wavA },
+          fileB: { filename: 'b.mid', contentType: 'audio/midi', data: midiB },
+        },
+      );
+      const redirectUploadRes = await fetch(`${redirectBaseUrl}/upload`, {
+        method: 'POST',
+        headers: { 'Content-Type': mpRedirect.contentType },
+        body: mpRedirect.body,
+      });
+      assert.equal(redirectUploadRes.status, 202);
+      const redirectJob = await pollUntilDone(redirectBaseUrl, (await redirectUploadRes.json()).jobId);
+      assert.equal(redirectAcrHits, 1);
+      assert.equal(redirectTargetHits, 0);
+      assert.equal(redirectTargetAuth, '');
+
+      const redirectAcrStage = redirectJob.stages.find((s: { id: string }) => s.id === 'acrcloud');
+      assert.equal(redirectAcrStage.status, 'error');
+      assert.equal(JSON.stringify(redirectJob).includes(secretToken), false);
+    } finally {
+      redirectingAcrServer.closeAllConnections();
+      await new Promise<void>((res, rej) =>
+        redirectingAcrServer.close((e) => (e ? rej(e) : res())),
+      );
+      redirectTargetServer.closeAllConnections();
+      await new Promise<void>((res, rej) =>
+        redirectTargetServer.close((e) => (e ? rej(e) : res())),
+      );
+      redirectServer.closeAllConnections();
+      await new Promise<void>((res, rej) => redirectServer.close((e) => (e ? rej(e) : res())));
+    }
   } finally {
     mockAcrServer.closeAllConnections();
     await new Promise<void>((res, rej) => mockAcrServer.close((e) => (e ? rej(e) : res())));

@@ -1903,11 +1903,26 @@ def test_benchmark_bpe_fertility_spec_passes_pretraining_promotion_gate(tmp_path
             ),
             tokenizer=tok_spec,
         )
+        from arkhe_runtime.experiment_contract import GeneralizationHypothesis
+
+        gen_hyp = GeneralizationHypothesis(
+            hypothesis_id="hyp-bpe-bench-001",
+            experiment_id=base_manifest.experiment_id,
+            architecture_family="transformer",
+            margin_bound=0.25,
+            norm_bound=12.0,
+            manifold_geometry="periodic_fourier_torus",
+            manifold_intrinsic_dim=4,
+            min_grokking_eval_accuracy=0.90,
+            max_ood_degradation=0.10,
+            preregistered_at=1_760_000_000,
+        )
         manifest = replace(
             base_manifest,
             is_pretraining=True,
             pretraining_data_contract=data_contract,
             pretraining_arch_contract=measured_arch_contract,
+            generalization_hypothesis=gen_hyp,
         )
         try:
             contract_digest = data_contract.canonical_digest()
@@ -1964,6 +1979,12 @@ def test_benchmark_bpe_fertility_spec_passes_pretraining_promotion_gate(tmp_path
                 ),
             ),
             expressivity_class="TC0",
+            arch_g1_digest=measured_arch_contract.architecture.arch_g1_digest(),
+            permutation_composition_status="OUT_OF_CLASS",
+            permutation_composition_digest=HEX_C,
+            negative_boundary_digest=HEX_D,
+            generalization_hypothesis_digest=gen_hyp.canonical_digest(),
+            generalization_gate_passed=True,
             global_agi_validated=False,
         )
         gate = PretrainingPromotionGate(min_external_replications=1)
@@ -2322,6 +2343,357 @@ def test_finetuning_f1_dataset_manifest_and_adapter_artifact_fail_closed() -> No
     with pytest.raises(ExperimentContractError) as exc_sim:
         replace(valid_artifact, backend="simulated").to_canonical_dict()
     assert exc_sim.value.reason == "invalid_finetuning_backend"
+
+
+def test_pretraining_promotion_rejects_missing_or_disguised_hybrid_expressivity_class_arch_g1() -> (
+    None
+):
+    """Teste consumidor ARCH-G1: contrato ArchitectureSpec, manifesto e PretrainingPromotionGate fail-closed."""
+    from arkhe_runtime.experiment_contract import sha256_jcs_canonical
+    from arkhe_runtime.independent_assurance import (
+        AssuranceGateStatus,
+        PretrainingPromotionBundle,
+        PretrainingPromotionError,
+        PretrainingPromotionGate,
+        build_negative_boundary_case,
+        compose_s5_sequence,
+        evaluate_s5_permutation_composition,
+    )
+    from arkhe_runtime.model_artifact_manifest import (
+        ModelArtifactManifestError,
+        PretrainingArchitectureMetadata,
+    )
+    from arkhe_runtime.pretraining_arch_contract import (
+        REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE,
+        REASON_ARCH_G1_MISSING_EXPRESSIVITY_CLASS,
+        REASON_ARCH_G1_OUT_OF_CLASS_REJECTED,
+        ExpressivityClass,
+        PretrainingArchContractError,
+        compute_arch_g1_digest,
+    )
+
+    # 1. ArchitectureSpec rejeita híbrido disfarçado no __post_init__ (ARCH_G1_HYBRID_DISGUISED_AS_PURE)
+    for bad_kwargs in (
+        {
+            "architecture_family": "ssm_linear",
+            "expressivity_class": ExpressivityClass.TC0_SSM_LINEAR,
+            "uses_external_tools": True,
+            "uses_external_memory": False,
+        },
+        {
+            "architecture_family": "dense_transformer",
+            "expressivity_class": ExpressivityClass.TC0,
+            "uses_external_tools": False,
+            "uses_external_memory": True,
+        },
+        {
+            "architecture_family": "hybrid_rag_ssm",
+            "expressivity_class": ExpressivityClass.TC0_SSM_LINEAR,
+            "uses_external_tools": False,
+            "uses_external_memory": False,
+        },
+        {
+            "architecture_family": "ssm_linear",
+            "expressivity_class": "SSM melhorado",
+            "uses_external_tools": False,
+            "uses_external_memory": False,
+        },
+    ):
+        with pytest.raises(PretrainingArchContractError) as exc_arch:
+            ArchitectureSpec(
+                scale_tier=ScaleTier.DEBUG_MUP,
+                total_params=100_000_000,
+                active_params=100_000_000,
+                attention_type="GQA",
+                qk_norm=True,
+                qat_or_bitllm_compatible=True,
+                **bad_kwargs,
+            )
+        assert exc_arch.value.reason == REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE
+
+    # 2. ArchitectureSpec aceita HYBRID_EXPLICIT_STATE quando declara ferramentas/memória externa
+    valid_hybrid_arch = ArchitectureSpec(
+        scale_tier=ScaleTier.DEBUG_MUP,
+        architecture_family="hybrid_rag_ssm",
+        total_params=100_000_000,
+        active_params=100_000_000,
+        attention_type="GQA",
+        qk_norm=True,
+        qat_or_bitllm_compatible=True,
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        uses_external_tools=True,
+        uses_external_memory=True,
+    )
+    arch_canonical = valid_hybrid_arch.to_canonical_dict()
+    assert arch_canonical["expressivity_class"] == "HYBRID_EXPLICIT_STATE"
+    assert arch_canonical["uses_external_tools"] is True
+    assert arch_canonical["uses_external_memory"] is True
+    assert arch_canonical["arch_g1_digest"] == valid_hybrid_arch.arch_g1_digest()
+
+    # 3. PretrainingArchitectureMetadata propaga expressivity_class no digest canônico e bloqueia disfarce
+    disguised_meta = PretrainingArchitectureMetadata(
+        attention_type="GQA",
+        qk_norm=True,
+        rope_enabled=True,
+        rope_theta=10_000.0,
+        d_model=256,
+        n_layers=4,
+        n_heads=8,
+        n_kv_heads=2,
+        ffn_hidden_dim=768,
+        vocab_size=32_000,
+        max_seq_len=1024,
+        total_params=10_000_000,
+        active_params=10_000_000,
+        mup_enabled=True,
+        expressivity_class=ExpressivityClass.TC0_SSM_LINEAR.value,
+        uses_external_tools=True,
+    )
+    with pytest.raises(ModelArtifactManifestError) as exc_meta:
+        disguised_meta.to_canonical_dict()
+    assert exc_meta.value.reason == REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE
+
+    valid_meta_tc0 = replace(
+        disguised_meta,
+        expressivity_class=ExpressivityClass.TC0.value,
+        uses_external_tools=False,
+    )
+    valid_meta_hybrid = replace(
+        disguised_meta,
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE.value,
+        uses_external_tools=True,
+    )
+    assert sha256_jcs_canonical(valid_meta_tc0.to_canonical_dict()) != sha256_jcs_canonical(
+        valid_meta_hybrid.to_canonical_dict()
+    )
+
+    # 4. PretrainingPromotionGate.assert_eligible() rejeita ausência, disfarce e OUT_OF_CLASS
+    gate = PretrainingPromotionGate(min_external_replications=1)
+    hybrid_digest = compute_arch_g1_digest(
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        uses_external_tools=True,
+        uses_external_memory=False,
+    )
+    base_bundle = PretrainingPromotionBundle(
+        f1_experiment_hash=HEX_A,
+        isoflop_forecast_id="isoflop-fc-arch-g1-contract",
+        f2_independent_eval_digest=HEX_1,
+        f6_assurance_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        weights_sha256=HEX_2,
+        external_replication_count=1,
+        evidence_metrics={"ood_score": 0.85, "retention_score": 0.98, "ece": 0.03},
+        f6_decision_digest=HEX_D,
+        shard_report_digest=HEX_B,
+        mup_evidence_digest=HEX_C,
+        tokenizer_digest=HEX_1,
+        algorithm_card_digest=HEX_A,
+        algorithm_id="A21",
+        derived_epistemic_state="EMPIRICALLY_TESTED",
+        epistemic_derivation_digest=HEX_B,
+        s5_permutation_verdict=evaluate_s5_permutation_composition(
+            compose_s5_sequence,
+            seed=20260401,
+            chain_lengths=(4, 8),
+            cases_per_length=2,
+            out_of_class_declared=False,
+        ),
+        out_of_class_declared=False,
+        negative_boundary_cases=(
+            build_negative_boundary_case(
+                case_id="neg-boundary-arch-g1-contract-v1",
+                task_family="parity_length_extrapolation",
+                failure_mode="Colapso empírico fora da janela de comprimento >= 64 bits",
+                observed_accuracy=0.51,
+                expected_upper_bound=0.55,
+            ),
+        ),
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        uses_external_tools=True,
+        uses_external_memory=False,
+        arch_g1_digest=hybrid_digest,
+        permutation_composition_status="OUT_OF_CLASS",
+        permutation_composition_digest=HEX_C,
+        negative_boundary_digest=HEX_D,
+        generalization_hypothesis_digest=HEX_A,
+        generalization_gate_passed=True,
+        global_agi_validated=False,
+    )
+
+    with pytest.raises(PretrainingPromotionError) as exc_missing:
+        gate.assert_eligible(
+            replace(base_bundle, expressivity_class=None, arch_g1_digest=None),
+            expected_weights_sha256=HEX_2,
+            now=1_760_000_300,
+        )
+    assert REASON_ARCH_G1_MISSING_EXPRESSIVITY_CLASS in exc_missing.value.reasons
+
+    with pytest.raises(PretrainingPromotionError) as exc_disguised:
+        gate.assert_eligible(
+            replace(
+                base_bundle,
+                expressivity_class=ExpressivityClass.TC0_SSM_LINEAR,
+                uses_external_tools=True,
+                arch_g1_digest=None,
+            ),
+            expected_weights_sha256=HEX_2,
+            now=1_760_000_300,
+        )
+    assert REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE in exc_disguised.value.reasons
+
+    with pytest.raises(PretrainingPromotionError) as exc_ooc:
+        gate.assert_eligible(
+            replace(
+                base_bundle,
+                expressivity_class=ExpressivityClass.OUT_OF_CLASS,
+                uses_external_tools=False,
+                arch_g1_digest=None,
+            ),
+            expected_weights_sha256=HEX_2,
+            now=1_760_000_300,
+        )
+    assert REASON_ARCH_G1_OUT_OF_CLASS_REJECTED in exc_ooc.value.reasons
+
+    ok_dec = gate.assert_eligible(
+        base_bundle,
+        expected_weights_sha256=HEX_2,
+        now=1_760_000_300,
+    )
+    assert ok_dec.eligible is True
+    assert ok_dec.global_agi_validated is False
+
+
+def test_gpai_promotion_rejects_missing_consent_legal_basis_or_datacard() -> None:
+    """Teste consumidor fail-closed: promoção GPAI rejeita ausência de consent_status, base legal ou VersionedDataCard."""
+    from arkhe_runtime.experiment_contract import (
+        TrainingDataProvenanceRecord,
+        VersionedDataCard,
+        validate_gpai_training_data_provenance,
+    )
+
+    _, eval_pub_hex = generate_evaluator_keypair()
+    _, exec_pub_hex = generate_evaluator_keypair()
+    base_manifest, _ = _build_fixture(eval_pub_hex=eval_pub_hex, exec_pub_hex=exec_pub_hex)
+
+    valid_record = TrainingDataProvenanceRecord(
+        source="arkhe-curated/pt-br-tech-code-v1",
+        license="Apache-2.0",
+        consent_status="OPEN_LICENSE_VERIFIED",
+        copyright_legal_basis="EXPLICIT_LICENSE_GRANT",
+        contamination_flags=(),
+        benchmark_overlap_impact="NONE",
+    )
+    valid_datacard = VersionedDataCard(
+        version="1.0.0",
+        hash=DEFAULT_PTBR_FERTILITY_CORPUS_SHA256,
+        changelog=(
+            "v1.0.0: congelamento inicial do corpus pt-BR técnico e código com filtro F2/F6.",
+        ),
+    )
+
+    # 1. Caminho positivo: proveniência completa + data card versionado passam na promoção GPAI
+    gpai_manifest = replace(
+        base_manifest,
+        is_gpai_promotion=True,
+        training_data_provenance=(valid_record,),
+        versioned_data_card=valid_datacard,
+    )
+    gpai_manifest.validate()
+    canonical = gpai_manifest.to_canonical_dict()
+    assert canonical["is_gpai_promotion"] is True
+    assert len(canonical["training_data_provenance"]) == 1
+    assert canonical["versioned_data_card"]["version"] == "1.0.0"
+
+    # Alterar data card ou proveniência altera dataset_seed_digest (invalidação transitiva F0-I06)
+    updated_datacard = replace(
+        valid_datacard,
+        version="1.0.1",
+        changelog=(
+            *valid_datacard.changelog,
+            "v1.0.1: remoção de shards com opt-out TDM.",
+        ),
+    )
+    updated_manifest = replace(gpai_manifest, versioned_data_card=updated_datacard)
+    assert (
+        updated_manifest.dependency_graph().dataset_seed_digest
+        != gpai_manifest.dependency_graph().dataset_seed_digest
+    )
+
+    # 2. Promoção GPAI sem registros de proveniência -> rejeitada fail-closed
+    with pytest.raises(ExperimentContractError) as exc_no_prov:
+        replace(gpai_manifest, training_data_provenance=()).validate()
+    assert exc_no_prov.value.reason == "missing_training_data_provenance"
+
+    # 3. Promoção GPAI sem consent_status ou com consent_status revogado/inválido -> rejeitada fail-closed
+    for bad_consent in ("", "   ", "UNKNOWN", "OPT_OUT", "REVOKED"):
+        bad_rec = replace(valid_record, consent_status=bad_consent)
+        with pytest.raises(ExperimentContractError) as exc_consent:
+            replace(gpai_manifest, training_data_provenance=(bad_rec,)).validate()
+        assert exc_consent.value.reason == "invalid_consent_status"
+
+    # 4. Promoção GPAI sem copyright_legal_basis válida -> rejeitada fail-closed
+    for bad_basis in ("", "NONE", "PENDING_REVIEW", "UNVERIFIED"):
+        bad_rec = replace(valid_record, copyright_legal_basis=bad_basis)
+        with pytest.raises(ExperimentContractError) as exc_basis:
+            replace(gpai_manifest, training_data_provenance=(bad_rec,)).validate()
+        assert exc_basis.value.reason == "invalid_copyright_legal_basis"
+
+    # 5. Promoção GPAI com contamination_flags não vazias ou benchmark_overlap_impact não mitigado -> rejeitada fail-closed
+    with pytest.raises(ExperimentContractError) as exc_flag:
+        replace(
+            gpai_manifest,
+            training_data_provenance=(
+                replace(valid_record, contamination_flags=("f2_ngram_overlap_detected",)),
+            ),
+        ).validate()
+    assert exc_flag.value.reason == "gpai_training_data_contamination_flagged"
+
+    with pytest.raises(ExperimentContractError) as exc_impact:
+        replace(
+            gpai_manifest,
+            training_data_provenance=(
+                replace(valid_record, benchmark_overlap_impact="UNMITIGATED_HIGH"),
+            ),
+        ).validate()
+    assert exc_impact.value.reason == "invalid_benchmark_overlap_impact"
+
+    # 6. Promoção GPAI sem VersionedDataCard ou com versão/hash/changelog inválidos -> rejeitada fail-closed
+    with pytest.raises(ExperimentContractError) as exc_no_card:
+        replace(gpai_manifest, versioned_data_card=None).validate()
+    assert exc_no_card.value.reason == "missing_versioned_data_card"
+
+    with pytest.raises(ExperimentContractError) as exc_bad_ver:
+        validate_gpai_training_data_provenance(
+            (valid_record,),
+            replace(valid_datacard, version="latest"),
+        )
+    assert exc_bad_ver.value.reason == "invalid_data_card_version"
+
+    with pytest.raises(ExperimentContractError) as exc_zero_hash:
+        validate_gpai_training_data_provenance(
+            (valid_record,),
+            replace(valid_datacard, hash="0" * 64),
+        )
+    assert exc_zero_hash.value.reason == "zero_data_card_hash"
+
+    with pytest.raises(ExperimentContractError) as exc_empty_changelog:
+        validate_gpai_training_data_provenance(
+            (valid_record,),
+            replace(valid_datacard, changelog=()),
+        )
+    assert exc_empty_changelog.value.reason == "empty_data_card_changelog"
+
+    # 7. Pipeline F1 PretrainingDataTokenizerContract com require_gpai_provenance=True exige proveniência e data card
+    pretraining_contract = _build_pretraining_contract()
+    with pytest.raises(ExperimentContractError) as exc_f1_pipe:
+        validate_pretraining_data_contract(pretraining_contract, require_gpai_provenance=True)
+    assert exc_f1_pipe.value.reason == "missing_training_data_provenance"
+
+    gpai_pretraining_contract = replace(
+        pretraining_contract,
+        training_data_provenance=(valid_record,),
+        data_card=valid_datacard,
+    )
+    validate_pretraining_data_contract(gpai_pretraining_contract, require_gpai_provenance=True)
 
 
 def test_f1_arch_expressivity_contract_rejects_missing_or_disguised_hybrid_arch_g1() -> None:

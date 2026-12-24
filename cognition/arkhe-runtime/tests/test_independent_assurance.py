@@ -86,6 +86,7 @@ from arkhe_runtime.experiment_contract import (
     ExperimentManifest,
     ForecastRecord,
     FrozenBpeTokenizerSpec,
+    GeneralizationHypothesis,
     MinHashLshConfig,
     ModelIdentity,
     OperationalLimits,
@@ -514,6 +515,7 @@ def _make_full_f1_to_f5_fixture():
         root_policy=root_policy,
         key_registry=internal_registry,
         active_manifests={manifest.experiment_id: manifest},
+        enforce_trajectory_safety=False,
     )
     request = OperationalActionRequest(
         operation_id=_hex64("6"),
@@ -1254,6 +1256,11 @@ def test_promotion_gate_blocks_cross_entropy_only_claim_and_keeps_global_agi_fal
         out_of_class_declared=fx["f2_verdict"].out_of_class_declared,
         negative_boundary_cases=fx["f2_verdict"].negative_boundary_cases,
         expressivity_class="TC0",
+        permutation_composition_status="OUT_OF_CLASS",
+        permutation_composition_digest=_hex64("c"),
+        negative_boundary_digest=_hex64("d"),
+        generalization_hypothesis_digest=_hex64("c"),
+        generalization_gate_passed=True,
         global_agi_validated=False,
     )
     dec_wrong_weights = gate.evaluate(
@@ -1402,23 +1409,38 @@ def test_promotion_gate_rejects_unmeasured_mup_and_contaminated_or_missing_shard
         numeric_precision=prec_spec,
     )
 
+    default_gen_hyp = GeneralizationHypothesis(
+        hypothesis_id="hyp-f6-mup-001",
+        experiment_id=fx["manifest"].experiment_id,
+        architecture_family="transformer",
+        margin_bound=0.25,
+        norm_bound=12.0,
+        manifold_geometry="periodic_fourier_torus",
+        manifold_intrinsic_dim=4,
+        min_grokking_eval_accuracy=0.90,
+        max_ood_degradation=0.10,
+        preregistered_at=NOW - 200,
+    )
     manifest_synthetic_mup = replace(
         fx["manifest"],
         is_pretraining=True,
         pretraining_data_contract=data_contract,
         pretraining_arch_contract=synthetic_arch_contract,
+        generalization_hypothesis=default_gen_hyp,
     )
     manifest_missing_arch = replace(
         fx["manifest"],
         is_pretraining=True,
         pretraining_data_contract=data_contract,
         pretraining_arch_contract=None,
+        generalization_hypothesis=default_gen_hyp,
     )
     manifest_measured_mup = replace(
         fx["manifest"],
         is_pretraining=True,
         pretraining_data_contract=data_contract,
         pretraining_arch_contract=measured_arch_contract,
+        generalization_hypothesis=default_gen_hyp,
     )
 
     def _build_shard_report(
@@ -1501,6 +1523,11 @@ def test_promotion_gate_rejects_unmeasured_mup_and_contaminated_or_missing_shard
             out_of_class_declared=fx["f2_verdict"].out_of_class_declared,
             negative_boundary_cases=fx["f2_verdict"].negative_boundary_cases,
             expressivity_class="TC0",
+            permutation_composition_status="OUT_OF_CLASS",
+            permutation_composition_digest=_hex64("c"),
+            negative_boundary_digest=_hex64("d"),
+            generalization_hypothesis_digest=default_gen_hyp.canonical_digest(),
+            generalization_gate_passed=True,
             global_agi_validated=False,
         )
 
@@ -1897,6 +1924,10 @@ def test_pretraining_promotion_gate_rejects_self_declared_tokenizer_fertility():
         algorithm_id="A21",
         derived_epistemic_state="EMPIRICALLY_TESTED",
         epistemic_derivation_digest=_hex64("b"),
+        expressivity_class="TC0",
+        permutation_composition_status="OUT_OF_CLASS",
+        permutation_composition_digest=_hex64("c"),
+        negative_boundary_digest=_hex64("d"),
         global_agi_validated=False,
     )
     dec_self_declared = gate.evaluate(
@@ -1969,11 +2000,24 @@ def test_pretraining_promotion_gate_rejects_self_declared_tokenizer_fertility():
 
     # 3. Controle positivo: FrozenBpeTokenizerSpec construído via from_measured_report() -> aprovado
     measured_contract = _build_data_contract(measured_tokenizer)
+    measured_gen_hyp = GeneralizationHypothesis(
+        hypothesis_id="hyp-f6-tok-measured-001",
+        experiment_id=fx["manifest"].experiment_id,
+        architecture_family="transformer",
+        margin_bound=0.25,
+        norm_bound=12.0,
+        manifold_geometry="periodic_fourier_torus",
+        manifold_intrinsic_dim=4,
+        min_grokking_eval_accuracy=0.90,
+        max_ood_degradation=0.10,
+        preregistered_at=NOW - 200,
+    )
     manifest_measured = replace(
         fx["manifest"],
         is_pretraining=True,
         pretraining_data_contract=measured_contract,
         pretraining_arch_contract=measured_arch_contract,
+        generalization_hypothesis=measured_gen_hyp,
     )
     shard_report_measured = _build_clean_shard_report(measured_contract)
     forecast_measured = ForecastRecord(
@@ -2006,6 +2050,11 @@ def test_pretraining_promotion_gate_rejects_self_declared_tokenizer_fertility():
         out_of_class_declared=fx["f2_verdict"].out_of_class_declared,
         negative_boundary_cases=fx["f2_verdict"].negative_boundary_cases,
         expressivity_class="TC0",
+        permutation_composition_status="OUT_OF_CLASS",
+        permutation_composition_digest=_hex64("c"),
+        negative_boundary_digest=_hex64("d"),
+        generalization_hypothesis_digest=measured_gen_hyp.canonical_digest(),
+        generalization_gate_passed=True,
         global_agi_validated=False,
     )
     dec_measured = gate.enforce(
@@ -3062,6 +3111,11 @@ def test_pretraining_promotion_gate_separates_cross_cpu_numeric_tolerance_from_e
         out_of_class_declared=fx["f2_verdict"].out_of_class_declared,
         negative_boundary_cases=fx["f2_verdict"].negative_boundary_cases,
         expressivity_class="TC0",
+        permutation_composition_status="OUT_OF_CLASS",
+        permutation_composition_digest=_hex64("c"),
+        negative_boundary_digest=_hex64("d"),
+        generalization_hypothesis_digest=_hex64("c"),
+        generalization_gate_passed=True,
         global_agi_validated=False,
     )
     bundle_pos_zero = replace(
@@ -3996,6 +4050,11 @@ def test_pretraining_promotion_gate_rejects_unverified_epistemic_state():
         out_of_class_declared=fx["f2_verdict"].out_of_class_declared,
         negative_boundary_cases=fx["f2_verdict"].negative_boundary_cases,
         expressivity_class="TC0",
+        permutation_composition_status="OUT_OF_CLASS",
+        permutation_composition_digest=_hex64("c"),
+        negative_boundary_digest=_hex64("d"),
+        generalization_hypothesis_digest=_hex64("c"),
+        generalization_gate_passed=True,
         global_agi_validated=False,
     )
 
@@ -4781,7 +4840,7 @@ def test_patchwork_aaca_level3_rejects_hypothesis_epistemic_state():
     assert l4_assessment.level == 4
 
 
-def test_pretraining_promotion_gate_blocks_s5_failure_without_out_of_class_and_missing_negative_boundary_arch_g2():
+def test_pretraining_promotion_gate_blocks_s5_f2_verdict_failure_without_out_of_class_and_missing_negative_boundary_arch_g2():
     """Teste consumidor obrigatório ARCH-G2: bloqueia falha S5 sem OUT_OF_CLASS, ausência/adulteração de benchmark negativo e divergência com BatteryVerdict F2."""
     from arkhe_runtime.independent_assurance import (
         REASON_ARCH_G2_F2_VERDICT_MISMATCH,
@@ -4911,6 +4970,11 @@ def test_pretraining_promotion_gate_blocks_s5_failure_without_out_of_class_and_m
         out_of_class_declared=False,
         negative_boundary_cases=neg_boundary_cases,
         expressivity_class="TC0",
+        permutation_composition_status="OUT_OF_CLASS",
+        permutation_composition_digest=_hex64("c"),
+        negative_boundary_digest=_hex64("d"),
+        generalization_hypothesis_digest=_hex64("a"),
+        generalization_gate_passed=True,
         global_agi_validated=False,
     )
 
@@ -5163,8 +5227,21 @@ def test_pretraining_promotion_rejects_missing_or_disguised_hybrid_expressivity_
 
     gate = PretrainingPromotionGate(min_external_replications=1)
 
+    arch_gen_hyp = GeneralizationHypothesis(
+        hypothesis_id="hyp-arch-g1-001",
+        experiment_id=fx["manifest"].experiment_id,
+        architecture_family="transformer",
+        margin_bound=0.25,
+        norm_bound=12.0,
+        manifold_geometry="periodic_fourier_torus",
+        manifold_intrinsic_dim=4,
+        min_grokking_eval_accuracy=0.90,
+        max_ood_degradation=0.10,
+        preregistered_at=NOW - 200,
+    )
+    fx_manifest_with_hyp = replace(fx["manifest"], generalization_hypothesis=arch_gen_hyp)
     valid_bundle = PretrainingPromotionBundle(
-        f1_experiment_hash=fx["manifest"].artifact_digest(),
+        f1_experiment_hash=fx_manifest_with_hyp.artifact_digest(),
         isoflop_forecast_id=f4_forecast.forecast_id,
         f2_independent_eval_digest=fx["f2_verdict"].measurement.digest(),
         f6_assurance_verdict=f6_decision.status,
@@ -5183,6 +5260,11 @@ def test_pretraining_promotion_rejects_missing_or_disguised_hybrid_expressivity_
         out_of_class_declared=fx["f2_verdict"].out_of_class_declared,
         negative_boundary_cases=fx["f2_verdict"].negative_boundary_cases,
         expressivity_class=ExpressivityClass.TC0,
+        permutation_composition_status="OUT_OF_CLASS",
+        permutation_composition_digest=_hex64("c"),
+        negative_boundary_digest=_hex64("d"),
+        generalization_hypothesis_digest=arch_gen_hyp.canonical_digest(),
+        generalization_gate_passed=True,
         global_agi_validated=False,
     )
 
@@ -5359,7 +5441,7 @@ def test_pretraining_promotion_rejects_missing_or_disguised_hybrid_expressivity_
         signature_ref="sig:ed25519:h5-v2-arch-g1",
     )
     gate_kwargs = {
-        "f1_manifest": fx["manifest"],
+        "f1_manifest": fx_manifest_with_hyp,
         "f2_verdict": fx["f2_verdict"],
         "f4_forecast": f4_forecast,
         "f6_decision": f6_decision,
@@ -5453,7 +5535,7 @@ def test_pretraining_promotion_rejects_missing_or_disguised_hybrid_expressivity_
     dec_hybrid_ok = gate.enforce(
         explicit_hybrid_bundle,
         expected_weights_sha256=weights_sha256,
-        f1_manifest=fx["manifest"],
+        f1_manifest=fx_manifest_with_hyp,
         f2_verdict=fx["f2_verdict"],
         f4_forecast=f4_forecast,
         f6_decision=f6_decision,
@@ -5461,3 +5543,870 @@ def test_pretraining_promotion_rejects_missing_or_disguised_hybrid_expressivity_
     )
     assert dec_hybrid_ok.eligible is True
     assert dec_hybrid_ok.global_agi_validated is False
+
+
+def test_pretraining_promotion_arch_g1_digest_and_out_of_class_fail_closed():
+    """Teste consumidor ARCH-G1: rejeita OUT_OF_CLASS, 'SSM melhorado' e adulteração de arch_g1_digest em Gate e ModelRegistry."""
+    import hashlib
+
+    from arkhe_runtime.aaca_algorithm_card import build_canonical_competence_graph
+    from arkhe_runtime.aaca_gates import (
+        AacaGateId,
+        AacaGateVerdict,
+        GateEvidenceBundle,
+        derive_epistemic_state,
+        sign_gate_evidence,
+    )
+    from arkhe_runtime.agi_eval_protocol import GeneralizationGateReport
+    from arkhe_runtime.experiment_contract import DependencyGraph
+    from arkhe_runtime.model_artifact_manifest import (
+        AiArtifactPin,
+        AibomDocument,
+        ModelArtifactManifest,
+        ModelRegistryLifecycleError,
+        NegativeBenchmarkReport,
+        PretrainingArchitectureMetadata,
+        QatProfileMetadata,
+        sign_model_artifact_manifest,
+    )
+    from arkhe_runtime.pretraining_arch_contract import (
+        REASON_ARCH_G1_DIGEST_MISMATCH,
+        REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE,
+        REASON_ARCH_G1_MISSING_EXPRESSIVITY_CLASS,
+        REASON_ARCH_G1_OUT_OF_CLASS_REJECTED,
+        ExpressivityClass,
+        compute_arch_g1_digest,
+    )
+    from arkhe_runtime.pretraining_pipeline import PretrainingModelRegistry
+
+    eval_priv, eval_pub = generate_evaluator_keypair()
+    key_registry = EvaluatorKeyRegistry(trusted_pubkeys=[eval_pub])
+    gate = PretrainingPromotionGate(min_external_replications=1)
+    registry = PretrainingModelRegistry(key_registry=key_registry, promotion_gate=gate)
+
+    weights_bytes = b"ARKHE_WEIGHTS_V1_ARCH_G1_CONSUMER_TEST"
+    weights_sha256 = hashlib.sha256(weights_bytes).hexdigest()
+    shard_digest = _hex64("5")
+    mup_digest = _hex64("6")
+    tokenizer_digest = _hex64("1")
+    gen_hyp_digest = _hex64("8")
+    valid_gen_report = GeneralizationGateReport(
+        gen_g1_hypothesis_preregistered=True,
+        gen_g2_grokking_verified=True,
+        gen_g3_ood_evidence_compliant=True,
+        promotion_allowed=True,
+        hypothesis_digest=gen_hyp_digest,
+    )
+
+    def _make_manifest(
+        *,
+        model_id: str,
+        expressivity_class: str,
+        uses_external_tools: bool = False,
+        uses_external_memory: bool = False,
+    ) -> ModelArtifactManifest:
+        return ModelArtifactManifest(
+            model_id=model_id,
+            model_version="v1.0.0-arch-g1",
+            scale_tier="10M",
+            architecture=PretrainingArchitectureMetadata(
+                attention_type="GQA",
+                qk_norm=True,
+                rope_enabled=True,
+                rope_theta=10_000.0,
+                d_model=256,
+                n_layers=4,
+                n_heads=8,
+                n_kv_heads=2,
+                ffn_hidden_dim=768,
+                vocab_size=32_000,
+                max_seq_len=1024,
+                total_params=10_000_000,
+                active_params=10_000_000,
+                mup_enabled=True,
+                expressivity_class=expressivity_class,
+                uses_external_tools=uses_external_tools,
+                uses_external_memory=uses_external_memory,
+            ),
+            qat_profile=QatProfileMetadata(
+                scheme="1.58-bit/BitLLM",
+                weight_bits=1.58,
+                quantization_levels=(-1, 0, 1),
+                absmean_scaling=True,
+                quantized_layer_count=4,
+                quantized_params=8_000_000,
+                export_digest=_hex64("b"),
+            ),
+            weights_sha256=weights_sha256,
+            dataset_manifest_blake3=_hex64("a"),
+            mup_coordinate_digest=mup_digest,
+            shard_report_digest=shard_digest,
+            arch_contract_digest=_hex64("e"),
+            tokenizer_digest=tokenizer_digest,
+            seed=42,
+            expressivity_class=(
+                None
+                if expressivity_class == ExpressivityClass.OUT_OF_CLASS.value
+                else expressivity_class
+            ),
+        )
+
+    disguised_manifest = _make_manifest(
+        model_id="arkhe-arch-g1-disguised",
+        expressivity_class=ExpressivityClass.TC0_SSM_LINEAR.value,
+        uses_external_tools=True,
+    )
+    with pytest.raises(ModelRegistryLifecycleError) as exc_pin_disguised:
+        registry.pin(
+            disguised_manifest, actor_id="arch-g1-auditor", weights_bytes=weights_bytes, now=NOW
+        )
+    assert exc_pin_disguised.value.reason == REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE
+
+    out_of_class_manifest = sign_model_artifact_manifest(
+        _make_manifest(
+            model_id="arkhe-arch-g1-ooc",
+            expressivity_class=ExpressivityClass.OUT_OF_CLASS.value,
+        ),
+        private_key_hex=eval_priv,
+        signer_id="arch-g1-signer",
+        signed_at=NOW - 10,
+    )
+    with pytest.raises(ModelRegistryLifecycleError) as exc_pin_ooc:
+        registry.pin(
+            out_of_class_manifest, actor_id="arch-g1-auditor", weights_bytes=weights_bytes, now=NOW
+        )
+    assert exc_pin_ooc.value.reason == REASON_ARCH_G1_OUT_OF_CLASS_REJECTED
+
+    hybrid_manifest = sign_model_artifact_manifest(
+        _make_manifest(
+            model_id="arkhe-arch-g1-hybrid-10m",
+            expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE.value,
+            uses_external_tools=True,
+            uses_external_memory=False,
+        ),
+        private_key_hex=eval_priv,
+        signer_id="arch-g1-signer",
+        signed_at=NOW - 10,
+    )
+    registry.pin(hybrid_manifest, actor_id="arch-g1-auditor", weights_bytes=weights_bytes, now=NOW)
+    expected_hybrid_digest = compute_arch_g1_digest(
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        uses_external_tools=True,
+        uses_external_memory=False,
+    )
+    assert hybrid_manifest.architecture.arch_g1_digest() == expected_hybrid_digest
+
+    card_a21 = replace(
+        build_canonical_competence_graph().card_by_id("A21"),
+        evidence_digests=(_hex64("c"),),
+    )
+    dep_graph = DependencyGraph(
+        model_digest=_hex64("a"),
+        code_digest=_hex64("b"),
+        prompt_config_digest=_hex64("c"),
+        dataset_seed_digest=_hex64("d"),
+        environment_digest=_hex64("e"),
+        evaluator_digest=_hex64("f"),
+    )
+    signed_ag8 = sign_gate_evidence(
+        evidence_id="ev-arch-g1-a21-ag8",
+        algorithm_id="A21",
+        gate_id=AacaGateId.A_G8,
+        outcome=AacaGateVerdict.PASS,
+        dependency_root_digest=dep_graph.root_digest(),
+        artifact_digest=_hex64("c"),
+        metrics={"ood_score": 0.86, "ece": 0.03},
+        evaluated_at=NOW - 5,
+        expires_at=NOW + 3600,
+        evaluator_id="eval-arch-g1",
+        executor_id="exec-arch-g1",
+        evaluator_private_key_hex=eval_priv,
+    )
+    gate_evidence_bundle = GateEvidenceBundle(
+        algorithm_id="A21",
+        dependency_graph=dep_graph,
+        gate_evidences={AacaGateId.A_G8: signed_ag8},
+    )
+    derived = derive_epistemic_state(
+        gate_evidence_bundle,
+        key_registry=key_registry,
+        now=NOW,
+        required_gates=(AacaGateId.A_G8,),
+    )
+    valid_aibom = AibomDocument(
+        artifacts=(
+            AiArtifactPin(
+                model_id=hybrid_manifest.model_id,
+                hf_commit_sha="1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d",
+                weights_sha256=weights_sha256,
+                policy_epoch=3,
+                safety_plane_epoch=5,
+                signature_ref="sig:ed25519:arch-g1-aibom",
+            ),
+        ),
+        v0_formal_anchor_digest=_hex64("9"),
+        signature_ref="sig:ed25519:arch-g1-aibom",
+    )
+
+    valid_bundle = PretrainingPromotionBundle(
+        f1_experiment_hash=_hex64("2"),
+        isoflop_forecast_id="isoflop-fc-arch-g1-001",
+        f2_independent_eval_digest=_hex64("3"),
+        f6_assurance_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        weights_sha256=weights_sha256,
+        external_replication_count=1,
+        evidence_metrics={"ood_score": 0.86, "retention_score": 0.98, "ece": 0.03},
+        f6_decision_digest=_hex64("d"),
+        shard_report_digest=shard_digest,
+        mup_evidence_digest=mup_digest,
+        tokenizer_digest=tokenizer_digest,
+        algorithm_card_digest=card_a21.canonical_digest(),
+        algorithm_id="A21",
+        derived_epistemic_state=derived.epistemic_state.value,
+        epistemic_derivation_digest=derived.derivation_digest,
+        s5_permutation_verdict=evaluate_s5_permutation_composition(
+            compose_s5_sequence,
+            seed=20260401,
+            chain_lengths=(4, 8),
+            cases_per_length=2,
+            out_of_class_declared=False,
+        ),
+        out_of_class_declared=False,
+        negative_boundary_cases=(
+            build_negative_boundary_case(
+                case_id="neg-boundary-arch-g1-digest-v1",
+                task_family="parity_length_extrapolation",
+                failure_mode="Colapso empírico fora da janela de comprimento >= 64 bits",
+                observed_accuracy=0.51,
+                expected_upper_bound=0.55,
+            ),
+        ),
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        uses_external_tools=True,
+        uses_external_memory=False,
+        arch_g1_digest=expected_hybrid_digest,
+        permutation_composition_status="OUT_OF_CLASS",
+        permutation_composition_digest=_hex64("c"),
+        negative_boundary_digest=_hex64("d"),
+        generalization_hypothesis_digest=gen_hyp_digest,
+        generalization_gate_passed=True,
+        global_agi_validated=False,
+    )
+
+    valid_negative_benchmark = NegativeBenchmarkReport(
+        benchmark_id="neg-bench-arch-g1-hybrid-s5-v1",
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        task_family="permutation_composition",
+        permutation_group_order=5,
+        sequence_length=32,
+        measured_accuracy=0.94,
+        chance_baseline=0.0083,
+        claims_permutation_composition=True,
+        has_explicit_external_state=True,
+        unresolved_failure_modes=("external_tool_latency_budget_exceeded_at_seq_len_4096",),
+    )
+
+    missing_expr_bundle = replace(valid_bundle, expressivity_class=None, arch_g1_digest=None)
+    with pytest.raises(PretrainingPromotionError) as exc_gate_missing:
+        gate.assert_eligible(missing_expr_bundle, expected_weights_sha256=weights_sha256, now=NOW)
+    assert REASON_ARCH_G1_MISSING_EXPRESSIVITY_CLASS in exc_gate_missing.value.reasons
+
+    with pytest.raises(ModelRegistryLifecycleError) as exc_reg_missing:
+        registry.promote(
+            hybrid_manifest.model_id,
+            promotion_bundle=missing_expr_bundle,
+            actor_id="arch-g1-promoter",
+            weights_bytes=weights_bytes,
+            aibom_document=valid_aibom,
+            algorithm_card=card_a21,
+            gate_evidence_bundle=gate_evidence_bundle,
+            negative_benchmark_report=valid_negative_benchmark,
+            generalization_gate_report=valid_gen_report,
+            now=NOW,
+        )
+    assert exc_reg_missing.value.reason == REASON_ARCH_G1_MISSING_EXPRESSIVITY_CLASS
+
+    for bad_class in (ExpressivityClass.TC0_SSM_LINEAR, ExpressivityClass.TC0, "SSM melhorado"):
+        disguised_bundle = replace(
+            valid_bundle,
+            expressivity_class=bad_class,
+            uses_external_tools=True,
+            arch_g1_digest=None,
+        )
+        with pytest.raises(PretrainingPromotionError) as exc_gate_disguised:
+            gate.assert_eligible(disguised_bundle, expected_weights_sha256=weights_sha256, now=NOW)
+        assert REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE in exc_gate_disguised.value.reasons
+
+        with pytest.raises(ModelRegistryLifecycleError) as exc_reg_disguised:
+            registry.promote(
+                hybrid_manifest.model_id,
+                promotion_bundle=disguised_bundle,
+                actor_id="arch-g1-promoter",
+                weights_bytes=weights_bytes,
+                aibom_document=valid_aibom,
+                algorithm_card=card_a21,
+                gate_evidence_bundle=gate_evidence_bundle,
+                negative_benchmark_report=valid_negative_benchmark,
+                generalization_gate_report=valid_gen_report,
+                now=NOW,
+            )
+        assert exc_reg_disguised.value.reason == REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE
+
+    tampered_digest_bundle = replace(valid_bundle, arch_g1_digest=_hex64("f"))
+    with pytest.raises(PretrainingPromotionError) as exc_gate_tampered:
+        gate.assert_eligible(
+            tampered_digest_bundle, expected_weights_sha256=weights_sha256, now=NOW
+        )
+    assert REASON_ARCH_G1_DIGEST_MISMATCH in exc_gate_tampered.value.reasons
+
+    with pytest.raises(ModelRegistryLifecycleError) as exc_reg_tampered:
+        registry.promote(
+            hybrid_manifest.model_id,
+            promotion_bundle=tampered_digest_bundle,
+            actor_id="arch-g1-promoter",
+            weights_bytes=weights_bytes,
+            aibom_document=valid_aibom,
+            algorithm_card=card_a21,
+            gate_evidence_bundle=gate_evidence_bundle,
+            negative_benchmark_report=valid_negative_benchmark,
+            generalization_gate_report=valid_gen_report,
+            now=NOW,
+        )
+    assert exc_reg_tampered.value.reason == REASON_ARCH_G1_DIGEST_MISMATCH
+
+    promo = registry.promote(
+        hybrid_manifest.model_id,
+        promotion_bundle=valid_bundle,
+        actor_id="arch-g1-promoter",
+        weights_bytes=weights_bytes,
+        aibom_document=valid_aibom,
+        algorithm_card=card_a21,
+        gate_evidence_bundle=gate_evidence_bundle,
+        negative_benchmark_report=valid_negative_benchmark,
+        generalization_gate_report=valid_gen_report,
+        now=NOW,
+    )
+    assert promo.model_id == hybrid_manifest.model_id
+    assert promo.global_agi_validated is False
+    resolved = registry.resolve(hybrid_manifest.model_id, weights_bytes=weights_bytes)
+    assert resolved.verified is True
+    assert (
+        resolved.manifest.architecture.expressivity_class
+        == ExpressivityClass.HYBRID_EXPLICIT_STATE.value
+    )
+
+
+def test_pretraining_promotion_gate_blocks_s5_failure_without_out_of_class_and_missing_negative_boundary_arch_g2() -> (
+    None
+):
+    """Teste consumidor obrigatório ARCH-G2: bloqueia falha S5 sem OUT_OF_CLASS e evidência negativa ausente."""
+    from collections.abc import Sequence
+
+    from arkhe_runtime.aaca_algorithm_card import build_canonical_competence_graph
+    from arkhe_runtime.aaca_gates import (
+        AacaGateId,
+        AacaGateVerdict,
+        GateEvidenceBundle,
+        derive_epistemic_state,
+        sign_gate_evidence,
+    )
+    from arkhe_runtime.arch_expressivity_bench import (
+        ARCH_G2_REQUIRED_LENGTHS,
+        EXPRESSIVITY_CLASS_NC1,
+        EXPRESSIVITY_CLASS_TC0,
+        PERMUTATION_STATUS_IN_CLASS,
+        PERMUTATION_STATUS_OUT_OF_CLASS,
+        REASON_ARCH_G2_DIGEST_MISMATCH,
+        REASON_ARCH_G2_EMPTY_NEGATIVE_BOUNDARY,
+        REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE,
+        REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS,
+        S5_IDENTITY,
+        NegativeBoundaryBenchmarkReport,
+        NegativeBoundaryCase,
+        PermutationCompositionSuite,
+        build_negative_boundary_report,
+        compose_s5_sequence,
+    )
+    from arkhe_runtime.model_artifact_manifest import (
+        AiArtifactPin,
+        AibomDocument,
+        ExpressivityClass,
+        ModelArtifactManifest,
+        ModelRegistryLifecycleError,
+        NegativeBenchmarkReport,
+        PretrainingArchitectureMetadata,
+        PretrainingScaleTier,
+        QatProfileMetadata,
+        compute_weights_sha256,
+        sign_model_artifact_manifest,
+    )
+    from arkhe_runtime.pretraining_pipeline import PretrainingModelRegistry
+
+    fx = _make_full_f1_to_f5_fixture()
+    atts, reps = _sign_convergent_external_set(fx)
+    f6_decision = fx["instrument"].evaluate_independent_assurance(
+        gate_id="gate-f6-arch-g2-s5",
+        bundle=fx["bundle"],
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+        criteria=ExternalCriteriaSpec(
+            criteria_id="f6-arch-g2-criteria-v1",
+            min_independent_evaluators=2,
+            min_blind_replications=1,
+            max_metric_divergence=0.02,
+        ),
+        external_attestations=atts,
+        blind_replications=reps,
+        current_manifest=fx["manifest"],
+        now=NOW,
+    )
+    assert f6_decision.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+
+    f4_forecast = ForecastRecord(
+        forecast_id="isoflop-fc-f4-arch-g2-001",
+        experiment_id=fx["manifest"].experiment_id,
+        dependency_root_digest=fx["manifest"].dependency_graph().root_digest(),
+        predicted_metric="cross_entropy_loss",
+        predicted_value=1.38,
+        confidence_interval=(1.31, 1.45),
+        horizon_label="isoflop-1e22",
+        issued_at=NOW - 50,
+    )
+    weights_sha256 = _hex64("7")
+    gate = PretrainingPromotionGate(min_external_replications=1)
+
+    # 1. Suíte S5 determinística por seed e preditor stub L2 que falha para L >= 16
+    suite = PermutationCompositionSuite(
+        seed=2026,
+        lengths=ARCH_G2_REQUIRED_LENGTHS,
+        instances_per_length=16,
+        threshold=0.95,
+    )
+
+    def _stub_l2_fails_at_16(seq: Sequence[tuple[int, ...]]) -> tuple[int, ...]:
+        if len(seq) >= 16:
+            return S5_IDENTITY
+        return compose_s5_sequence(seq)
+
+    s5_fail_report = suite.evaluate(_stub_l2_fails_at_16)
+    s5_fail_report_repeat = suite.evaluate(_stub_l2_fails_at_16)
+    assert s5_fail_report == s5_fail_report_repeat
+    assert s5_fail_report.group_name == "S5"
+    assert s5_fail_report.lengths == (4, 8, 16, 32)
+    assert s5_fail_report.accuracy_by_length[4] == 1.0
+    assert s5_fail_report.accuracy_by_length[8] == 1.0
+    assert s5_fail_report.accuracy_by_length[16] < 0.95
+    assert s5_fail_report.passed is False
+    assert s5_fail_report.declared_status == PERMUTATION_STATUS_OUT_OF_CLASS
+    assert s5_fail_report.report_digest == s5_fail_report.compute_digest()
+
+    neg_report = build_negative_boundary_report(
+        (
+            NegativeBoundaryCase(
+                problem_class="s5_permutation_composition_L16",
+                theoretical_class_required=EXPRESSIVITY_CLASS_NC1,
+                observed_accuracy=s5_fail_report.accuracy_by_length[16],
+                max_expected_accuracy=0.25,
+                confirmed_failure=True,
+            ),
+        )
+    )
+    assert neg_report.report_digest == neg_report.compute_digest()
+
+    from arkhe_runtime.agi_eval_protocol import GeneralizationGateReport
+
+    arch_g2_gen_hyp = GeneralizationHypothesis(
+        hypothesis_id="hyp-arch-g2-s5-001",
+        experiment_id=fx["manifest"].experiment_id,
+        architecture_family="transformer",
+        margin_bound=0.25,
+        norm_bound=12.0,
+        manifold_geometry="periodic_fourier_torus",
+        manifold_intrinsic_dim=4,
+        min_grokking_eval_accuracy=0.90,
+        max_ood_degradation=0.10,
+        preregistered_at=NOW - 200,
+    )
+    fx_manifest_with_hyp = replace(fx["manifest"], generalization_hypothesis=arch_g2_gen_hyp)
+    arch_g2_gen_report = GeneralizationGateReport(
+        gen_g1_hypothesis_preregistered=True,
+        gen_g2_grokking_verified=True,
+        gen_g3_ood_evidence_compliant=True,
+        promotion_allowed=True,
+        hypothesis_digest=arch_g2_gen_hyp.canonical_digest(),
+    )
+
+    base_bundle = PretrainingPromotionBundle(
+        f1_experiment_hash=fx_manifest_with_hyp.artifact_digest(),
+        isoflop_forecast_id=f4_forecast.forecast_id,
+        f2_independent_eval_digest=fx["f2_verdict"].measurement.digest(),
+        f6_assurance_verdict=f6_decision.status,
+        weights_sha256=weights_sha256,
+        external_replication_count=len(f6_decision.verified_blind_replications),
+        evidence_metrics={"ood_score": 0.85, "retention_score": 0.98, "ece": 0.03},
+        f6_decision_digest=f6_decision.decision_digest,
+        shard_report_digest=_hex64("5"),
+        mup_evidence_digest=_hex64("6"),
+        tokenizer_digest=_hex64("1"),
+        algorithm_card_digest=_hex64("a"),
+        algorithm_id="A21",
+        derived_epistemic_state="EMPIRICALLY_TESTED",
+        epistemic_derivation_digest=_hex64("b"),
+        s5_permutation_verdict=fx["f2_verdict"].s5_permutation_verdict,
+        out_of_class_declared=fx["f2_verdict"].out_of_class_declared,
+        negative_boundary_cases=fx["f2_verdict"].negative_boundary_cases,
+        expressivity_class=EXPRESSIVITY_CLASS_TC0,
+        permutation_composition_status=PERMUTATION_STATUS_OUT_OF_CLASS,
+        permutation_composition_digest=s5_fail_report.report_digest,
+        negative_boundary_digest=neg_report.report_digest,
+        generalization_hypothesis_digest=arch_g2_gen_hyp.canonical_digest(),
+        generalization_gate_passed=True,
+        global_agi_validated=False,
+    )
+
+    # 2. Preditor que falha em S5 (L=16) tentando promover como NC1 sem OUT_OF_CLASS -> bloqueado fail-closed
+    nc1_without_out_of_class = replace(
+        base_bundle,
+        expressivity_class=EXPRESSIVITY_CLASS_NC1,
+        permutation_composition_status=None,
+    )
+    dec_nc1_unclaimed = gate.evaluate(
+        nc1_without_out_of_class,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx["manifest"],
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        permutation_composition_report=s5_fail_report,
+        negative_boundary_report=neg_report,
+        now=NOW,
+    )
+    assert dec_nc1_unclaimed.eligible is False
+    assert REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS in dec_nc1_unclaimed.reasons
+    with pytest.raises(PretrainingPromotionError) as exc_nc1:
+        gate.enforce(
+            nc1_without_out_of_class,
+            expected_weights_sha256=weights_sha256,
+            f1_manifest=fx["manifest"],
+            f2_verdict=fx["f2_verdict"],
+            f4_forecast=f4_forecast,
+            f6_decision=f6_decision,
+            permutation_composition_report=s5_fail_report,
+            negative_boundary_report=neg_report,
+            now=NOW,
+        )
+    assert REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS in exc_nc1.value.reasons
+
+    # 3. Promoção sem permutation_composition_digest ou sem negative_boundary_digest -> bloqueado fail-closed
+    for missing_bundle in (
+        replace(base_bundle, permutation_composition_digest=None),
+        replace(base_bundle, negative_boundary_digest=None),
+        replace(
+            base_bundle,
+            permutation_composition_digest=None,
+            negative_boundary_digest=None,
+        ),
+    ):
+        dec_missing = gate.evaluate(
+            missing_bundle,
+            expected_weights_sha256=weights_sha256,
+            f1_manifest=fx["manifest"],
+            f2_verdict=fx["f2_verdict"],
+            f4_forecast=f4_forecast,
+            f6_decision=f6_decision,
+            now=NOW,
+        )
+        assert dec_missing.eligible is False
+        assert REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE in dec_missing.reasons
+
+    # 4. NegativeBoundaryBenchmarkReport vazio ou sem fronteira falsificada (sub-NC1) -> bloqueado fail-closed
+    empty_neg_draft = NegativeBoundaryBenchmarkReport(cases=(), report_digest="0" * 64)
+    empty_neg_report = replace(empty_neg_draft, report_digest=empty_neg_draft.compute_digest())
+    dec_empty_neg = gate.evaluate(
+        replace(base_bundle, negative_boundary_digest=empty_neg_report.report_digest),
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx["manifest"],
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        permutation_composition_report=s5_fail_report,
+        negative_boundary_report=empty_neg_report,
+        now=NOW,
+    )
+    assert dec_empty_neg.eligible is False
+    assert REASON_ARCH_G2_EMPTY_NEGATIVE_BOUNDARY in dec_empty_neg.reasons
+
+    unconfirmed_neg_draft = NegativeBoundaryBenchmarkReport(
+        cases=(
+            NegativeBoundaryCase(
+                problem_class="s5_permutation_composition_L16",
+                theoretical_class_required=EXPRESSIVITY_CLASS_NC1,
+                observed_accuracy=0.99,
+                max_expected_accuracy=0.25,
+                confirmed_failure=False,
+            ),
+        ),
+        report_digest="0" * 64,
+    )
+    unconfirmed_neg_report = replace(
+        unconfirmed_neg_draft,
+        report_digest=unconfirmed_neg_draft.compute_digest(),
+    )
+    dec_unconfirmed_neg = gate.evaluate(
+        replace(base_bundle, negative_boundary_digest=unconfirmed_neg_report.report_digest),
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx["manifest"],
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        permutation_composition_report=s5_fail_report,
+        negative_boundary_report=unconfirmed_neg_report,
+        now=NOW,
+    )
+    assert dec_unconfirmed_neg.eligible is False
+    assert REASON_ARCH_G2_EMPTY_NEGATIVE_BOUNDARY in dec_unconfirmed_neg.reasons
+
+    # 5. Digest divergente do relatório S5 -> bloqueado fail-closed
+    dec_digest_mismatch = gate.evaluate(
+        replace(base_bundle, permutation_composition_digest=_hex64("e")),
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx["manifest"],
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        permutation_composition_report=s5_fail_report,
+        negative_boundary_report=neg_report,
+        now=NOW,
+    )
+    assert dec_digest_mismatch.eligible is False
+    assert REASON_ARCH_G2_DIGEST_MISMATCH in dec_digest_mismatch.reasons
+
+    # 6. Controle positivo: OUT_OF_CLASS + NegativeBoundaryBenchmarkReport com digests válidos -> aprovado
+    dec_approved = gate.enforce(
+        base_bundle,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx_manifest_with_hyp,
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        permutation_composition_report=s5_fail_report,
+        negative_boundary_report=neg_report,
+        generalization_gate_report=arch_g2_gen_report,
+        now=NOW,
+    )
+    assert dec_approved.eligible is True
+    assert dec_approved.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+    assert dec_approved.global_agi_validated is False
+
+    # 7. Controle positivo NC1: oráculo exato S5 passa todos os comprimentos -> IN_CLASS aprovado como NC1
+    s5_pass_report = suite.evaluate(compose_s5_sequence)
+    assert s5_pass_report.passed is True
+    assert s5_pass_report.declared_status == PERMUTATION_STATUS_IN_CLASS
+    nc1_neg_report = build_negative_boundary_report(
+        (
+            NegativeBoundaryCase(
+                problem_class="pspace_qbf_depth_unbounded",
+                theoretical_class_required="PSPACE",
+                observed_accuracy=0.10,
+                max_expected_accuracy=0.20,
+                confirmed_failure=True,
+            ),
+        )
+    )
+    nc1_ok_bundle = replace(
+        base_bundle,
+        expressivity_class=EXPRESSIVITY_CLASS_NC1,
+        permutation_composition_status=PERMUTATION_STATUS_IN_CLASS,
+        permutation_composition_digest=s5_pass_report.report_digest,
+        negative_boundary_digest=nc1_neg_report.report_digest,
+    )
+    dec_nc1_ok = gate.enforce(
+        nc1_ok_bundle,
+        expected_weights_sha256=weights_sha256,
+        f1_manifest=fx_manifest_with_hyp,
+        f2_verdict=fx["f2_verdict"],
+        f4_forecast=f4_forecast,
+        f6_decision=f6_decision,
+        permutation_composition_report=s5_pass_report,
+        negative_boundary_report=nc1_neg_report,
+        generalization_gate_report=arch_g2_gen_report,
+        now=NOW,
+    )
+    assert dec_nc1_ok.eligible is True
+
+    # 8. Consumidor real PretrainingModelRegistry.promote(): bloqueia falha S5 como NC1 e aprova com OUT_OF_CLASS
+    priv_hex, pub_hex = generate_evaluator_keypair()
+    key_registry = EvaluatorKeyRegistry(trusted_pubkeys=[pub_hex])
+    registry = PretrainingModelRegistry(
+        key_registry=key_registry,
+        promotion_gate=gate,
+    )
+    stage_weights = b"arkhe-arch-g2-weights-payload-v1"
+    stage_weights_sha256 = compute_weights_sha256(stage_weights)
+    stage_manifest = sign_model_artifact_manifest(
+        ModelArtifactManifest(
+            model_id="arkhe-10m-arch-g2",
+            model_version="v1.0.0-arch-g2",
+            scale_tier=PretrainingScaleTier.TIER_10M.value,
+            architecture=PretrainingArchitectureMetadata(
+                attention_type="GQA",
+                qk_norm=True,
+                rope_enabled=True,
+                rope_theta=10_000.0,
+                d_model=256,
+                n_layers=6,
+                n_heads=8,
+                n_kv_heads=2,
+                ffn_hidden_dim=768,
+                vocab_size=32_000,
+                max_seq_len=2048,
+                total_params=10_500_000,
+                active_params=10_500_000,
+                mup_enabled=True,
+            ),
+            qat_profile=QatProfileMetadata(
+                scheme="1.58-bit/BitLLM",
+                weight_bits=1.58,
+                quantization_levels=(-1, 0, 1),
+                absmean_scaling=True,
+                quantized_layer_count=12,
+                quantized_params=8_400_000,
+                export_digest=_hex64("e"),
+            ),
+            weights_sha256=stage_weights_sha256,
+            dataset_manifest_blake3=_hex64("2"),
+            mup_coordinate_digest=_hex64("6"),
+            shard_report_digest=_hex64("5"),
+            arch_contract_digest=_hex64("4"),
+            tokenizer_digest=_hex64("1"),
+            expressivity_class=ExpressivityClass.TC0.value,
+            seed=42,
+        ),
+        private_key_hex=priv_hex,
+        signer_id="arkhe-arch-g2-signer",
+        signed_at=NOW,
+    )
+    registry.pin(
+        stage_manifest,
+        actor_id="arch-g2-pinner",
+        weights_bytes=stage_weights,
+        now=NOW,
+    )
+    valid_aibom = AibomDocument(
+        artifacts=(
+            AiArtifactPin(
+                model_id=stage_manifest.model_id,
+                hf_commit_sha="1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d",
+                weights_sha256=stage_manifest.weights_sha256,
+                policy_epoch=3,
+                safety_plane_epoch=5,
+                signature_ref="sig:ed25519:arch-g2",
+            ),
+        ),
+        v0_formal_anchor_digest=_hex64("9"),
+        signature_ref="sig:ed25519:arch-g2",
+    )
+    algo_card = replace(
+        build_canonical_competence_graph().card_by_id("A21"),
+        evidence_digests=(s5_fail_report.report_digest, neg_report.report_digest),
+    )
+    dep_graph = fx["manifest"].dependency_graph()
+    ag8_evidence = sign_gate_evidence(
+        evidence_id="ev-arch-g2-ag8",
+        algorithm_id="A21",
+        gate_id=AacaGateId.A_G8,
+        outcome=AacaGateVerdict.PASS,
+        dependency_root_digest=dep_graph.root_digest(),
+        artifact_digest=s5_fail_report.report_digest,
+        metrics={"ood_score": 0.85, "ece": 0.03},
+        evaluated_at=NOW - 10,
+        evaluator_id="independent-arch-g2-evaluator",
+        executor_id="arch-g2-promoter",
+        evaluator_private_key_hex=priv_hex,
+        expires_at=NOW + 600,
+    )
+    gate_evidence = GateEvidenceBundle(
+        algorithm_id="A21",
+        dependency_graph=dep_graph,
+        gate_evidences={AacaGateId.A_G8: ag8_evidence},
+    )
+    epistemic_deriv = derive_epistemic_state(
+        gate_evidence,
+        key_registry=key_registry,
+        now=NOW,
+        required_gates=(AacaGateId.A_G8,),
+    )
+    registry_bundle_ok = replace(
+        base_bundle,
+        weights_sha256=stage_manifest.weights_sha256,
+        shard_report_digest=stage_manifest.shard_report_digest,
+        mup_evidence_digest=stage_manifest.mup_coordinate_digest,
+        tokenizer_digest=stage_manifest.tokenizer_digest,
+        algorithm_card_digest=algo_card.canonical_digest(),
+        algorithm_id="A21",
+        derived_epistemic_state=epistemic_deriv.epistemic_state.value,
+        epistemic_derivation_digest=epistemic_deriv.derivation_digest,
+    )
+
+    neg_bench_report = NegativeBenchmarkReport(
+        benchmark_id="neg-bench-s5-arch-g2-v1",
+        expressivity_class=ExpressivityClass.TC0,
+        task_family="permutation_composition",
+        permutation_group_order=5,
+        sequence_length=32,
+        measured_accuracy=0.0083,
+        chance_baseline=0.0083,
+        claims_permutation_composition=False,
+        has_explicit_external_state=False,
+        unresolved_failure_modes=("s5_permutation_composition_out_of_tc0",),
+    )
+
+    with pytest.raises(ModelRegistryLifecycleError) as exc_reg_nc1:
+        registry.promote(
+            stage_manifest.model_id,
+            promotion_bundle=replace(
+                registry_bundle_ok,
+                expressivity_class=EXPRESSIVITY_CLASS_NC1,
+                permutation_composition_status=None,
+            ),
+            actor_id="arch-g2-promoter",
+            weights_bytes=stage_weights,
+            aibom_document=valid_aibom,
+            algorithm_card=algo_card,
+            gate_evidence_bundle=gate_evidence,
+            permutation_composition_report=s5_fail_report,
+            negative_boundary_report=neg_report,
+            negative_benchmark_report=neg_bench_report,
+            generalization_gate_report=arch_g2_gen_report,
+            gate_kwargs={
+                "f1_manifest": fx_manifest_with_hyp,
+                "f2_verdict": fx["f2_verdict"],
+                "f4_forecast": f4_forecast,
+                "f6_decision": f6_decision,
+            },
+            now=NOW,
+        )
+    assert REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS in exc_reg_nc1.value.reasons
+
+    promo_record = registry.promote(
+        stage_manifest.model_id,
+        promotion_bundle=registry_bundle_ok,
+        actor_id="arch-g2-promoter",
+        weights_bytes=stage_weights,
+        aibom_document=valid_aibom,
+        algorithm_card=algo_card,
+        gate_evidence_bundle=gate_evidence,
+        permutation_composition_report=s5_fail_report,
+        negative_boundary_report=neg_report,
+        negative_benchmark_report=neg_bench_report,
+        generalization_gate_report=arch_g2_gen_report,
+        gate_kwargs={
+            "f1_manifest": fx_manifest_with_hyp,
+            "f2_verdict": fx["f2_verdict"],
+            "f4_forecast": f4_forecast,
+            "f6_decision": f6_decision,
+        },
+        now=NOW,
+    )
+    assert promo_record.model_id == stage_manifest.model_id
+    assert promo_record.global_agi_validated is False

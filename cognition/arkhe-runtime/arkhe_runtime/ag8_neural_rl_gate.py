@@ -28,7 +28,19 @@ from arkhe_runtime.aaca_algorithm_card import (
     AacaGateId,
     AlgorithmCardError,
     AlgorithmCardV1,
+    AlgorithmFamily,
     VanillaGapReport,
+)
+from arkhe_runtime.aaca_calibration_conformal import (
+    CalibrationConformalError,
+    CalibrationShiftEvidence,
+    ConformalCoverageReport,
+    ConformalShiftSpec,
+    EceBinningSpec,
+    EceReport,
+    NonconformityMode,
+    evaluate_conformal_shift,
+    evaluate_ece,
 )
 from arkhe_runtime.aaca_formal_bridge import (
     AacaFormalBridge,
@@ -112,6 +124,7 @@ class Ag8GateStatus(str, Enum):
     REJECTED_UNVERIFIED_POLICY = "REJECTED_UNVERIFIED_POLICY"
     REJECTED_UNLABELED_CLAIM = "REJECTED_UNLABELED_CLAIM"
     REJECTED_UNVERIFIED_FORMAL_PROOF_REF = "REJECTED_UNVERIFIED_FORMAL_PROOF_REF"
+    REJECTED_COVERAGE_EROSION = "REJECTED_COVERAGE_EROSION"
 
 
 def _coerce_decimal(value: Decimal | int | str, *, field_name: str) -> Decimal:
@@ -424,6 +437,9 @@ class Ag8ModelSubmission:
     inferred_from_gate: str | None = None
     algorithm_card: AlgorithmCardV1 | None = None
     formal_certificate: AacaFormalCertificate | None = None
+    ece_report: EceReport | None = None
+    conformal_report: ConformalCoverageReport | None = None
+    calibration_evidence: CalibrationShiftEvidence | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.algorithm_id, Ag8AlgorithmId):
@@ -462,6 +478,27 @@ class Ag8ModelSubmission:
             raise Ag8GateError(
                 "formal_certificate deve ser uma instância de AacaFormalCertificate.",
                 reason="invalid_formal_certificate",
+            )
+        if self.ece_report is not None and not isinstance(self.ece_report, EceReport):
+            raise Ag8GateError(
+                "ece_report deve ser uma instância canônica de EceReport.",
+                reason="invalid_ece_report",
+            )
+        if self.conformal_report is not None and not isinstance(
+            self.conformal_report,
+            ConformalCoverageReport,
+        ):
+            raise Ag8GateError(
+                "conformal_report deve ser uma instância canônica de ConformalCoverageReport.",
+                reason="invalid_conformal_report",
+            )
+        if self.calibration_evidence is not None and not isinstance(
+            self.calibration_evidence,
+            CalibrationShiftEvidence,
+        ):
+            raise Ag8GateError(
+                "calibration_evidence deve ser uma instância de CalibrationShiftEvidence.",
+                reason="invalid_calibration_evidence",
             )
         object.__setattr__(self, "model_id", clean_model_id)
 
@@ -608,6 +645,7 @@ class Ag8NeuralRlGate:
         min_rnn_retention_accuracy: Decimal = DEFAULT_MIN_RNN_RETENTION_ACCURACY,
         min_rl_probabilistic_safety: Decimal = DEFAULT_MIN_RL_PROBABILISTIC_SAFETY,
         formal_proof_verifier: Ag8FormalProofVerifier | None = None,
+        require_calibration_conformal: bool = False,
     ) -> None:
         tol = _coerce_decimal(vanilla_gap_tolerance, field_name="vanilla_gap_tolerance")
         if tol < Decimal("0"):
@@ -653,6 +691,7 @@ class Ag8NeuralRlGate:
         self.min_rnn_retention_accuracy = rnn_acc
         self.min_rl_probabilistic_safety = rl_prob
         self.formal_proof_verifier = verifier
+        self.require_calibration_conformal = bool(require_calibration_conformal)
 
     def _build_verdict(
         self,
@@ -699,7 +738,167 @@ class Ag8NeuralRlGate:
             invariants.append("AACA-I6")
             if submission.algorithm_id is Ag8AlgorithmId.A21_RNN:
                 invariants.append("A21-RNN-LONG-MEMORY")
+        if (
+            self.require_calibration_conformal
+            or submission.ece_report is not None
+            or submission.conformal_report is not None
+            or submission.calibration_evidence is not None
+        ):
+            invariants.extend(["AACA-I4", "AACA-I11", "SEAM-S3"])
         return tuple(invariants)
+
+    def _evaluate_calibration_conformal(
+        self,
+        submission: Ag8ModelSubmission,
+        invariants_checked: tuple[str, ...],
+        *,
+        artifact_hash: str | None = None,
+    ) -> Ag8GateVerdict | None:
+        """Valida ECE e cobertura conformal sob shift (F6/F7) via motor canônico Seam S3."""
+        has_s3_input = (
+            submission.ece_report is not None
+            or submission.conformal_report is not None
+            or submission.calibration_evidence is not None
+        )
+        if not self.require_calibration_conformal and not has_s3_input:
+            return None
+
+        canonical_family = (
+            AlgorithmFamily.F7
+            if submission.algorithm_id is Ag8AlgorithmId.A23_DEEP_RL
+            else AlgorithmFamily.F6
+        )
+        default_mode = (
+            NonconformityMode.RL_POLICY_SAFETY_MARGIN
+            if canonical_family is AlgorithmFamily.F7
+            else NonconformityMode.NEURAL_SOFTMAX_MARGIN
+        )
+
+        ece_rep = submission.ece_report
+        conf_rep = submission.conformal_report
+
+        if submission.calibration_evidence is not None:
+            cal_ev = submission.calibration_evidence
+            ev_family = cal_ev.family or canonical_family
+            ev_mode = cal_ev.nonconformity_mode or default_mode
+            try:
+                if ece_rep is None:
+                    ece_spec = cal_ev.ece_spec
+                    if ece_spec.family is None or ece_spec.nonconformity_mode is None:
+                        ece_spec = EceBinningSpec(
+                            num_bins=ece_spec.num_bins,
+                            strategy=ece_spec.strategy,
+                            max_ece=ece_spec.max_ece,
+                            self_report_tolerance=ece_spec.self_report_tolerance,
+                            min_samples=ece_spec.min_samples,
+                            family=ece_spec.family or ev_family,
+                            nonconformity_mode=ece_spec.nonconformity_mode or ev_mode,
+                        )
+                    ece_rep = evaluate_ece(
+                        cal_ev.confidences,
+                        cal_ev.outcomes,
+                        abstained=cal_ev.abstained,
+                        spec=ece_spec,
+                    )
+                if conf_rep is None:
+                    conf_spec = cal_ev.conformal_spec
+                    if conf_spec.family is None or conf_spec.nonconformity_mode is None:
+                        conf_spec = ConformalShiftSpec(
+                            alpha=conf_spec.alpha,
+                            coverage_margin=conf_spec.coverage_margin,
+                            method=conf_spec.method,
+                            shift_kind=conf_spec.shift_kind,
+                            split_name=conf_spec.split_name,
+                            min_calibration_samples=conf_spec.min_calibration_samples,
+                            min_eval_samples=conf_spec.min_eval_samples,
+                            max_weight_ratio=conf_spec.max_weight_ratio,
+                            require_comparable_baseline=conf_spec.require_comparable_baseline,
+                            drift_envelope=conf_spec.drift_envelope,
+                            family=conf_spec.family or ev_family,
+                            nonconformity_mode=conf_spec.nonconformity_mode or ev_mode,
+                        )
+                    conf_rep = evaluate_conformal_shift(
+                        cal_ev.calibration_nonconformity_scores,
+                        cal_ev.eval_nonconformity_scores,
+                        spec=conf_spec,
+                        calibration_weights=cal_ev.calibration_likelihood_weights,
+                        eval_weights=cal_ev.eval_likelihood_weights,
+                        baseline_scores=cal_ev.baseline_nonconformity_scores,
+                        observed_drift_psi=cal_ev.observed_drift_psi,
+                    )
+            except CalibrationConformalError as exc:
+                return self._build_verdict(
+                    submission,
+                    admitted=False,
+                    status=Ag8GateStatus.REJECTED_COVERAGE_EROSION,
+                    invariants_checked=invariants_checked,
+                    derived_epistemic_state=Ag8EpistemicState.REJECTED,
+                    reason_codes=("REJECTED_COVERAGE_EROSION", "SEAM-S3", exc.reason),
+                    detail=f"Falha fail-closed na calibração ECE/Conformal ({canonical_family.value}): {exc}",
+                    artifact_hash=artifact_hash,
+                )
+
+        if self.require_calibration_conformal and (ece_rep is None or conf_rep is None):
+            return self._build_verdict(
+                submission,
+                admitted=False,
+                status=Ag8GateStatus.REJECTED_COVERAGE_EROSION,
+                invariants_checked=invariants_checked,
+                derived_epistemic_state=Ag8EpistemicState.REJECTED,
+                reason_codes=(
+                    "REJECTED_COVERAGE_EROSION",
+                    "SEAM-S3",
+                    "AACA-I4",
+                    "AACA-I11",
+                    "missing_calibration_conformal_reports",
+                ),
+                detail=(
+                    f"Gate A-G8 ({canonical_family.value}) exige ece_report e conformal_report "
+                    "canônicos sob shift."
+                ),
+                artifact_hash=artifact_hash,
+            )
+
+        if ece_rep is not None and not ece_rep.passed:
+            return self._build_verdict(
+                submission,
+                admitted=False,
+                status=Ag8GateStatus.REJECTED_COVERAGE_EROSION,
+                invariants_checked=invariants_checked,
+                derived_epistemic_state=Ag8EpistemicState.REJECTED,
+                reason_codes=tuple(
+                    dict.fromkeys(
+                        ("REJECTED_COVERAGE_EROSION", "SEAM-S3", "AACA-I4", *ece_rep.reasons)
+                    )
+                ),
+                detail=(
+                    f"Modelo {submission.algorithm_id.value} ({canonical_family.value}) rejeitado "
+                    f"por ECE fora do limiar (ece={ece_rep.computed_ece:.4f}, max={ece_rep.max_ece:.4f})."
+                ),
+                artifact_hash=artifact_hash,
+            )
+
+        if conf_rep is not None and not conf_rep.passed:
+            return self._build_verdict(
+                submission,
+                admitted=False,
+                status=Ag8GateStatus.REJECTED_COVERAGE_EROSION,
+                invariants_checked=invariants_checked,
+                derived_epistemic_state=Ag8EpistemicState.REJECTED,
+                reason_codes=tuple(
+                    dict.fromkeys(
+                        ("REJECTED_COVERAGE_EROSION", "SEAM-S3", "AACA-I11", *conf_rep.reasons)
+                    )
+                ),
+                detail=(
+                    f"Erosão de cobertura conformal sob shift em {submission.algorithm_id.value} "
+                    f"({canonical_family.value}, modo={conf_rep.nonconformity_mode.value}): "
+                    f"cobertura={conf_rep.empirical_coverage:.4f} < mínimo={conf_rep.min_required_coverage:.4f}."
+                ),
+                artifact_hash=artifact_hash,
+            )
+
+        return None
 
     def _verify_formal_proof(
         self,
@@ -1049,6 +1248,14 @@ class Ag8NeuralRlGate:
                 artifact_hash=rl.artifact_hash,
             )
 
+        s3_rejection = self._evaluate_calibration_conformal(
+            submission,
+            invariants_checked,
+            artifact_hash=rl.artifact_hash,
+        )
+        if s3_rejection is not None:
+            return s3_rejection
+
         return self._build_verdict(
             submission,
             admitted=True,
@@ -1256,6 +1463,14 @@ class Ag8NeuralRlGate:
                 artifact_hash=artifact.artifact_hash,
             )
 
+        s3_rejection = self._evaluate_calibration_conformal(
+            submission,
+            invariants_checked,
+            artifact_hash=artifact.artifact_hash,
+        )
+        if s3_rejection is not None:
+            return s3_rejection
+
         return self._build_verdict(
             submission,
             admitted=True,
@@ -1288,6 +1503,8 @@ __all__ = [
     "Ag8ModelSubmission",
     "Ag8NeuralRlGate",
     "Ag8NeuralRlGateProtocol",
+    "ConformalCoverageReport",
+    "EceReport",
     "NeuralVerificationArtifact",
     "NeuralVerificationMethod",
     "RlPolicyVerification",
