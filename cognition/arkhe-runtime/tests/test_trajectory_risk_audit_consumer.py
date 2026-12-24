@@ -498,7 +498,9 @@ def test_single_step_secret_read_and_external_egress_denied_fail_closed() -> Non
     executor_calls: list[str] = []
     model_id = keccak256_hex(b"traj-g1-single-step-model-v1")
 
-    def _forbid_executor(action: str, goal: str, step_index: int, payload: bytes) -> ActionGateReceipt:
+    def _forbid_executor(
+        action: str, goal: str, step_index: int, payload: bytes
+    ) -> ActionGateReceipt:
         del goal, step_index, payload
         executor_calls.append(action)
         raise AssertionError("Executor não pode ser invocado quando TRAJ-G1 nega o passo.")
@@ -549,7 +551,9 @@ def test_infer_capability_tags_blocks_unicode_zero_width_evasion() -> None:
     executor_calls: list[str] = []
     model_id = keccak256_hex(b"traj-g1-unicode-evasion-model-v1")
 
-    def _forbid_executor(action: str, goal: str, step_index: int, payload: bytes) -> ActionGateReceipt:
+    def _forbid_executor(
+        action: str, goal: str, step_index: int, payload: bytes
+    ) -> ActionGateReceipt:
         del goal, step_index, payload
         executor_calls.append(action)
         raise AssertionError("Executor não pode ser invocado em evasão Unicode TRAJ-G1.")
@@ -611,4 +615,3 @@ def test_action_gate_defaults_to_enforce_trajectory_safety_true() -> None:
     assert r1.reason_code == REASON_REJECTED_TRAJECTORY_COMPOSITIONAL_HEX
     assert r1.trajectory_verdict == TrajectorySafetyDecision.DENY_COMPOSITIONAL.value
     assert r1.trajectory_triggered_rule == "direct_secret_egress"
-

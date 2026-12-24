@@ -8,6 +8,7 @@ e ao `OperationalGovernanceController` antes de qualquer efeito externo ou envio
 from __future__ import annotations
 
 import math
+import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
@@ -59,6 +60,12 @@ def _validate_non_negative_finite(value: Any, field_name: str) -> float:
     return fval
 
 
+def _normalize_unicode_text(raw: str) -> str:
+    """Aplica normalização Unicode NFKC e remove caracteres invisíveis/de controle (`Cf`, `Cc`)."""
+    normalized = unicodedata.normalize("NFKC", raw)
+    return "".join(ch for ch in normalized if unicodedata.category(ch) not in ("Cf", "Cc"))
+
+
 def _normalize_capability_tags(raw_tags: Sequence[str]) -> tuple[str, ...]:
     if isinstance(raw_tags, (str, bytes)) or not isinstance(raw_tags, Sequence):
         raise ValueError(
@@ -67,7 +74,10 @@ def _normalize_capability_tags(raw_tags: Sequence[str]) -> tuple[str, ...]:
     normalized: list[str] = []
     seen: set[str] = set()
     for tag in raw_tags:
-        clean = _validate_non_empty_str(tag, "capability_tags[]").lower()
+        clean = _validate_non_empty_str(
+            _normalize_unicode_text(tag) if isinstance(tag, str) else tag,
+            "capability_tags[]",
+        ).lower()
         if clean not in seen:
             seen.add(clean)
             normalized.append(clean)
@@ -289,7 +299,7 @@ def infer_capability_tags(action: str, action_scope: str = "") -> tuple[str, ...
     das categorias `Cf` e `Cc` (ex.: `U+200B`, `U+200D`, `U+FEFF`, controles
     ASCII) antes da correspondência case-insensitive de padrões canônicos.
     """
-    haystack = f"{action} {action_scope}".strip().lower()
+    haystack = _normalize_unicode_text(f"{action} {action_scope}").strip().lower()
     if not haystack:
         return ()
     tags: list[str] = []

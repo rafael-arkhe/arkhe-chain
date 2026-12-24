@@ -199,6 +199,7 @@ def _make_runtime_governance_fixture() -> dict[str, object]:
         root_policy=root_policy,
         key_registry=registry,
         active_manifests={manifest.experiment_id: manifest},
+        enforce_trajectory_safety=False,
     )
     return {
         "registry": registry,

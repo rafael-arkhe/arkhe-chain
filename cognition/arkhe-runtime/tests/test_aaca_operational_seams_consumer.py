@@ -239,6 +239,7 @@ def _make_governance_fixture(
         key_registry=registry,
         active_manifests={manifest.experiment_id: manifest},
         require_aaca_receipt=require_aaca_receipt,
+        enforce_trajectory_safety=False,
     )
     return {
         "authority_priv": authority_priv,
@@ -523,6 +524,7 @@ def test_action_gate_client_enforces_seam_s5_fail_closed_before_executor() -> No
         executor=tracking_executor,
         require_aaca_receipt=True,
         default_containment_level="L4",
+        enforce_trajectory_safety=False,
     )
     adapter = EvmActionGateAdapter(client)
 
@@ -1422,6 +1424,7 @@ def test_seam_s5_s6_fail_closed_l5_absorbing_algo_binding_bitllm_and_missing_obs
         bitllm_executor=_tracking_bitllm_exec,
         require_aaca_receipt=True,
         default_containment_level="L4",
+        enforce_trajectory_safety=False,
     )
 
     # Sem recibo AACA -> bloqueado antes de chamar gateway/executor.
@@ -1637,6 +1640,7 @@ def test_seam_s5_rejects_missing_algorithm_or_finality_and_s6_rejects_none_obser
         executor=tracking_executor,
         require_aaca_receipt=True,
         default_containment_level="L4",
+        enforce_trajectory_safety=False,
     )
     adapter = EvmActionGateAdapter(client)
     receipt_l4_no_finality = AacaCompetenceReceiptRef(
