@@ -986,5 +986,83 @@ def test_verify_softspace2_contract_emits_deterministic_m7_bundle() -> None:
         assert bad_proc.returncode != 0
 
 
+def test_verify_softspace2_contract_fails_closed_on_tampered_manifest() -> None:
+    """Teste adversarial fail-closed (`SS-I18` / `SS-I19`): adulteração sob `manifest_root`
+    deve impedir promoção de `m7_governance` para `TESTED`/`VERIFIED` em `--json` e `--strict`.
+    """
+    import subprocess
+
+    import source_manifest as sm
+
+    script_path = ROOT / "scripts" / "verify_softspace2_contract.py"
+    assert script_path.is_file(), "scripts/verify_softspace2_contract.py ausente"
+
+    env = dict(os.environ)
+    runtime_dir = str(ROOT / "cognition" / "arkhe-runtime")
+    existing_pythonpath = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = (
+        f"{runtime_dir}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else runtime_dir
+    )
+
+    with tempfile.TemporaryDirectory() as td:
+        manifest_root = Path(td) / "workspace"
+        manifest_root.mkdir(parents=True)
+        tracked_file = manifest_root / "tracked.txt"
+        tracked_file.write_text("conteudo original\n", encoding="utf-8")
+
+        # Gera MANIFEST.sha256 válido inicialmente e adultera o arquivo rastreado em seguida.
+        sm.main(["--root", str(manifest_root), "--write"])
+        tracked_file.write_text("conteudo adulterado\n", encoding="utf-8")
+
+        # Confirma que source_manifest.py falha fechado com EXIT=1 no workspace adulterado.
+        sm_proc = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "scripts" / "source_manifest.py"),
+                "--root",
+                str(manifest_root),
+                "--emit-metadata",
+            ],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert sm_proc.returncode == 1
+
+        for extra_flags in (["--json"], ["--json", "--strict"]):
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(script_path),
+                    *extra_flags,
+                    "--manifest-root",
+                    str(manifest_root),
+                ],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode != 0, (
+                f"flags={extra_flags} deveria falhar fechado; stdout={proc.stdout!r}"
+            )
+            bundle = json.loads(proc.stdout)
+            sm_block = bundle["source_manifest"]
+            assert sm_block["manifest_identity_verified"] is False
+            assert sm_block["cli_returncode"] != 0
+
+            m7_block = bundle["m7_governance"]
+            assert m7_block["claimed_state"] == "SPECIFIED"
+            assert m7_block["effective_state"] == "SPECIFIED"
+            assert m7_block["effective_state"] not in {"TESTED", "VERIFIED"}
+            assert m7_block["allowed"] is False
+            assert m7_block["demoted"] is True
+            assert m7_block["artifacts"] == {}
+            assert "source_manifest_identity_failed" in m7_block["gate_decision"]["reasons"]
+
+
 if __name__ == "__main__":
     unittest.main()
