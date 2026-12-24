@@ -19,6 +19,37 @@ SPEC_LOCK_SCHEMA_VERSION = "humanoid-spec-lock/v1"
 REQUIRED_ADR_IDS: tuple[str, ...] = ("ADR-001",)
 REQUIRED_TRACEABILITY_FIELDS: tuple[str, ...] = ("crate", "test_file", "test_fn", "status")
 ALLOWED_TRACEABILITY_STATUSES: frozenset[str] = frozenset({"verified"})
+ALLOWED_MANIFEST_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "spec_version",
+        "canonical_repository",
+        "document_path",
+        "document_sha256",
+        "sections",
+        "invariants",
+        "release_blockers",
+        "traceability_graph",
+    }
+)
+ALLOWED_TRACEABILITY_ENTRY_KEYS: frozenset[str] = frozenset(REQUIRED_TRACEABILITY_FIELDS)
+ALLOWED_SPEC_LOCK_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "spec_version",
+        "canonical_repository",
+        "canonical_document_path",
+        "canonical_manifest_path",
+        "document_sha256",
+        "aae_section_range",
+        "aae_section_sha256",
+    }
+)
+
+
+def load_strict_json(raw: str) -> Any:
+    """Contrato AACA/F0.1: parser JSON fail-closed sem NaN/Infinity e sem chaves duplicadas."""
+    raise NotImplementedError("Contrato AACA/F0.1 pendente de implementação")
 
 
 def compute_spec_digests(
