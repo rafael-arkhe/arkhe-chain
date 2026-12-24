@@ -18,6 +18,9 @@ import {
   DEFAULT_GOVTECH_FILTER_ALL,
   DEFAULT_GOVTECH_TAB,
   DEFAULT_GOV_BLOB_REVOKE_DELAY_MS,
+  GOV_CASE_DRAFT_DEBOUNCE_MS,
+  GOV_CASE_DRAFT_STORAGE_KEY,
+  GOV_CASE_MAX_ITEMS,
   GOV_MAX_BUNDLE_BYTES,
   GOV_MAX_PEM_BYTES,
   GOV_MAX_SOURCE_BYTES,
@@ -25,15 +28,20 @@ import {
   GOVTECH_TABS,
   buildGovTechQueryUrl,
   buildGovTechUrl,
+  clearGovCaseDraft,
   filterGovEvidenceEvents,
+  formatGovDraftSavedTime,
   formatGovEvidenceCsv,
   hasGovCaseDraftContent,
+  isGovSaveShortcut,
   parseGovTechQueryState,
   parseGovTechTab,
+  readGovCaseDraft,
   readGovSigningPem,
   readGovSourceDigest,
   readGovVerifyBundle,
   triggerGovBlobDownload,
+  writeGovCaseDraft,
 } from '../lib/govtech-tabs.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -1466,3 +1474,238 @@ test('test_govtech_new_case_guards_unsaved_navigation', () => {
   );
 });
 
+test('test_govtech_new_case_persists_draft_guards_unload_and_supports_save_shortcut', () => {
+  assert.equal(GOV_CASE_DRAFT_STORAGE_KEY, 'arkhe-govtech:draft:new-case:v1');
+  assert.equal(GOV_CASE_DRAFT_DEBOUNCE_MS, 500);
+  assert.equal(GOV_CASE_MAX_ITEMS, 256);
+
+  // 1. Round-trip determinístico de writeGovCaseDraft / readGovCaseDraft / clearGovCaseDraft
+  const store = new Map();
+  const memoryStorage = {
+    getItem: key => (store.has(key) ? store.get(key) : null),
+    setItem: (key, value) => {
+      store.set(key, value);
+    },
+    removeItem: key => {
+      store.delete(key);
+    },
+  };
+
+  const fixedNow = () => new Date('2026-04-10T14:35:00.000Z');
+  const sampleDraft = {
+    title: 'Liquidação de equipamentos do laboratório',
+    reference: 'PROC-2026/042',
+    agency: 'secti',
+    kind: 'despesa',
+    body: 'Aquisição de espectrômetro com revisão independente.',
+    source: 'a'.repeat(64),
+    items: [
+      { label: 'Espectrômetro óptico', amount: '12500,00' },
+      { label: 'Calibração inicial', amount: '1500,00' },
+    ],
+  };
+
+  const written = writeGovCaseDraft(sampleDraft, memoryStorage, fixedNow);
+  assert.deepEqual(written, {
+    ...sampleDraft,
+    updatedAt: '2026-04-10T14:35:00.000Z',
+  });
+  assert.ok(store.has(GOV_CASE_DRAFT_STORAGE_KEY));
+
+  const restored = readGovCaseDraft(memoryStorage, {
+    validAgencies: ['secti', 'semed'],
+    validKinds: ['despesa', 'licitacao'],
+    defaultAgency: 'semed',
+    defaultKind: 'licitacao',
+  });
+  assert.deepEqual(restored, written);
+
+  // Sanitização de agency/kind inválidos na leitura
+  const sanitized = readGovCaseDraft(memoryStorage, {
+    validAgencies: ['semed', 'sesau'],
+    validKinds: ['licitacao', 'atendimento'],
+    defaultAgency: 'sesau',
+    defaultKind: 'atendimento',
+  });
+  assert.equal(sanitized?.agency, 'sesau');
+  assert.equal(sanitized?.kind, 'atendimento');
+
+  // Limite de itens <= 256 na escrita e na leitura
+  const manyItems = Array.from({ length: 300 }, (_, idx) => ({
+    label: `Item ${idx + 1}`,
+    amount: '10,00',
+  }));
+  const writtenCapped = writeGovCaseDraft({ ...sampleDraft, items: manyItems }, memoryStorage, fixedNow);
+  assert.equal(writtenCapped?.items.length, GOV_CASE_MAX_ITEMS);
+
+  store.set(
+    GOV_CASE_DRAFT_STORAGE_KEY,
+    JSON.stringify({ ...sampleDraft, items: manyItems, updatedAt: '2026-04-10T14:35:00.000Z' }),
+  );
+  const readCapped = readGovCaseDraft(memoryStorage);
+  assert.equal(readCapped?.items.length, GOV_CASE_MAX_ITEMS);
+
+  // Lista vazia de itens normaliza para [1..256]
+  store.set(
+    GOV_CASE_DRAFT_STORAGE_KEY,
+    JSON.stringify({ ...sampleDraft, items: [], updatedAt: '2026-04-10T14:35:00.000Z' }),
+  );
+  const readEmptyItems = readGovCaseDraft(memoryStorage);
+  assert.deepEqual(readEmptyItems?.items, [{ label: '', amount: '' }]);
+
+  // Fallback seguro para JSON corrompido e payloads não-objeto (limpa sem lançar exceção)
+  for (const corrupted of ['{invalido', 'null', '[]', '"texto"', '42', '{}', '{"title":"ok","items":"bad"}', '{"title":"ok","items":[null,42]}']) {
+    store.set(GOV_CASE_DRAFT_STORAGE_KEY, corrupted);
+    assert.equal(readGovCaseDraft(memoryStorage), null);
+    assert.equal(store.has(GOV_CASE_DRAFT_STORAGE_KEY), false);
+  }
+
+  // Coerção de campos não-string para string sem lançar exceção
+  store.set(
+    GOV_CASE_DRAFT_STORAGE_KEY,
+    JSON.stringify({
+      title: 'Processo válido',
+      reference: 123,
+      agency: null,
+      kind: 'despesa',
+      body: undefined,
+      source: false,
+      items: [{ label: 99, amount: '50,00' }],
+      updatedAt: '2026-04-10T14:35:00.000Z',
+    }),
+  );
+  const coerced = readGovCaseDraft(memoryStorage);
+  assert.equal(coerced?.title, 'Processo válido');
+  assert.equal(coerced?.reference, '');
+  assert.equal(coerced?.agency, '');
+  assert.equal(coerced?.body, '');
+  assert.equal(coerced?.source, '');
+  assert.deepEqual(coerced?.items, [{ label: '', amount: '50,00' }]);
+
+  // clearGovCaseDraft remove a chave
+  clearGovCaseDraft(memoryStorage);
+  assert.equal(store.has(GOV_CASE_DRAFT_STORAGE_KEY), false);
+  assert.equal(readGovCaseDraft(memoryStorage), null);
+
+  // Storage indisponível ou com QuotaExceededError falha fechado sem lançar exceção
+  assert.equal(writeGovCaseDraft(sampleDraft, null, fixedNow), null);
+  assert.equal(readGovCaseDraft(null), null);
+  assert.doesNotThrow(() => clearGovCaseDraft(null));
+
+  const quotaStorage = {
+    getItem() {
+      throw new Error('SecurityError');
+    },
+    setItem() {
+      throw new Error('QuotaExceededError');
+    },
+    removeItem() {
+      throw new Error('SecurityError');
+    },
+  };
+  assert.equal(writeGovCaseDraft(sampleDraft, quotaStorage, fixedNow), null);
+  assert.equal(readGovCaseDraft(quotaStorage), null);
+  assert.doesNotThrow(() => clearGovCaseDraft(quotaStorage));
+
+  // 2. hasGovCaseDraftContent
+  assert.equal(hasGovCaseDraftContent(null), false);
+  assert.equal(hasGovCaseDraftContent(undefined), false);
+  assert.equal(
+    hasGovCaseDraftContent({
+      title: '   ',
+      reference: '',
+      agency: 'secti',
+      kind: 'despesa',
+      body: '  ',
+      source: '',
+      items: [{ label: ' ', amount: '' }],
+    }),
+    false,
+  );
+  assert.equal(hasGovCaseDraftContent({ title: 'Título' }), true);
+  assert.equal(hasGovCaseDraftContent({ reference: 'PROC-1' }), true);
+  assert.equal(hasGovCaseDraftContent({ body: 'Justificativa' }), true);
+  assert.equal(hasGovCaseDraftContent({ source: 'a'.repeat(64) }), true);
+  assert.equal(hasGovCaseDraftContent({ items: [{ label: 'Item', amount: '' }] }), true);
+  assert.equal(hasGovCaseDraftContent({ items: [{ label: '', amount: '10,00' }] }), true);
+
+  // 3. isGovSaveShortcut e formatGovDraftSavedTime
+  assert.equal(isGovSaveShortcut({ key: 's', ctrlKey: true }), true);
+  assert.equal(isGovSaveShortcut({ key: 'S', metaKey: true }), true);
+  assert.equal(isGovSaveShortcut({ key: 's', ctrlKey: true, altKey: true }), false);
+  assert.equal(isGovSaveShortcut({ key: 's', ctrlKey: true, shiftKey: true }), false);
+  assert.equal(isGovSaveShortcut({ key: 's' }), false);
+  assert.equal(isGovSaveShortcut({ key: 'k', ctrlKey: true }), false);
+
+  assert.match(formatGovDraftSavedTime('2026-04-10T14:35:00.000Z'), /^\d{2}:\d{2}$/);
+  assert.equal(formatGovDraftSavedTime('data-invalida'), '');
+
+  // 4. Verificação de consumidor em components/govtech-forms.tsx
+  const formsSrc = readFileSync(resolve(root, 'components/govtech-forms.tsx'), 'utf8');
+  const newCaseStart = formsSrc.indexOf('export function GovNewCase');
+  const policyStart = formsSrc.indexOf('export function GovPolicy');
+  assert.ok(
+    newCaseStart !== -1 && policyStart > newCaseStart,
+    'GovNewCase deve existir antes de GovPolicy em components/govtech-forms.tsx',
+  );
+  const govNewCaseSrc = formsSrc.slice(newCaseStart, policyStart);
+
+  assert.doesNotMatch(
+    govNewCaseSrc,
+    /new FormData\(/,
+    'GovNewCase não deve usar new FormData(...) após migrar para estado controlado',
+  );
+  assert.match(govNewCaseSrc, /value=\{title\}/, 'GovNewCase deve controlar o campo title');
+  assert.match(govNewCaseSrc, /value=\{reference\}/, 'GovNewCase deve controlar o campo reference');
+  assert.match(govNewCaseSrc, /value=\{body\}/, 'GovNewCase deve controlar o campo body');
+  assert.match(govNewCaseSrc, /readGovCaseDraft\(/, 'GovNewCase deve hidratar rascunho via readGovCaseDraft');
+  assert.match(govNewCaseSrc, /writeGovCaseDraft\(/, 'GovNewCase deve persistir rascunho via writeGovCaseDraft');
+  assert.match(govNewCaseSrc, /clearGovCaseDraft\(/, 'GovNewCase deve limpar rascunho via clearGovCaseDraft');
+  assert.match(govNewCaseSrc, /hasGovCaseDraftContent\(/, 'GovNewCase deve checar conteúdo via hasGovCaseDraftContent');
+  assert.match(govNewCaseSrc, /GOV_CASE_DRAFT_DEBOUNCE_MS/, 'GovNewCase deve usar GOV_CASE_DRAFT_DEBOUNCE_MS no debounce');
+  assert.match(govNewCaseSrc, /beforeunload/, 'GovNewCase deve registrar proteção beforeunload');
+  assert.match(govNewCaseSrc, /isGovSaveShortcut\(/, 'GovNewCase deve tratar atalho Ctrl/Cmd+S via isGovSaveShortcut');
+  assert.match(govNewCaseSrc, /formRef\.current\?\.requestSubmit\(\)/, 'GovNewCase deve acionar requestSubmit() no atalho Ctrl/Cmd+S');
+  assert.match(govNewCaseSrc, /role="status" aria-live="polite"/, 'GovNewCase deve expor região role="status" aria-live="polite"');
+  assert.match(govNewCaseSrc, /Descartar rascunho/, 'GovNewCase deve oferecer botão "Descartar rascunho" no banner de restauração');
+  assert.match(
+    govNewCaseSrc,
+    /const ok = await submit\(payload\);[\s\S]*if \(ok\)[\s\S]*clearGovCaseDraft\(\)/,
+    'GovNewCase deve limpar o rascunho apenas após confirmação de sucesso do submit',
+  );
+
+  // 5. Verificação de consumidor em components/govtech-app.tsx
+  const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
+  assert.match(
+    appSrc,
+    /async function run\([^)]*\(\)\s*=>\s*Promise<unknown>[^)]*\):\s*Promise<boolean>/,
+    'govtech-app.tsx deve retornar Promise<boolean> em run()',
+  );
+  const newCaseMountMatch = appSrc.match(/<GovNewCase[\s\S]*?\/>\}/);
+  assert.ok(newCaseMountMatch, 'GovNewCase deve ser montado em components/govtech-app.tsx');
+  const newCaseMountSrc = newCaseMountMatch[0];
+  assert.match(
+    newCaseMountSrc,
+    /await api<Case>\('govtech\/cases',\s*values\);\s*clearGovCaseDraft\(\);\s*setCreating\(false\);\s*openCase\(created\.id\);/,
+    'govtech-app.tsx deve limpar o rascunho atomicamente após POST /govtech/cases e antes de navegar',
+  );
+  const guardMatch = appSrc.match(/const guardNewCaseDiscard = [\s\S]*?\n  \};/);
+  assert.ok(guardMatch, 'guardNewCaseDiscard deve existir em components/govtech-app.tsx');
+  assert.doesNotMatch(
+    guardMatch[0],
+    /clearGovCaseDraft\(/,
+    'guardNewCaseDiscard não deve apagar o rascunho local ao sair ou cancelar o formulário',
+  );
+  assert.match(
+    guardMatch[0],
+    /hasGovCaseDraftContent\(readGovCaseDraft\(\)\)/,
+    'guardNewCaseDiscard deve informar preservação do rascunho local ao cancelar o formulário',
+  );
+  const changeTabMatch = appSrc.match(/const changeTab = \([^)]*\) => \{[\s\S]*?\};/);
+  assert.ok(changeTabMatch, 'changeTab deve existir em components/govtech-app.tsx');
+  assert.doesNotMatch(
+    changeTabMatch[0],
+    /clearGovCaseDraft\(/,
+    'changeTab não deve apagar o rascunho local ao trocar de aba',
+  );
+});
