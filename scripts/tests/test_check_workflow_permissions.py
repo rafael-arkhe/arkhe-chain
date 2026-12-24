@@ -294,6 +294,72 @@ jobs:
         )
         self.assertEqual(missing, [], msg="\n".join(missing))
 
+    def test_internal_hub_action_and_reusable_pins_are_converged(self) -> None:
+        workflows_dir = REPO_ROOT / ".github" / "workflows"
+        workflow_files = sorted(
+            list(workflows_dir.glob("*.yml")) + list(workflows_dir.glob("*.yaml"))
+        )
+        hub_prefix = "rafael-arkhe/arkhe/.github/"
+        pin_pattern = re.compile(
+            r"^(rafael-arkhe/arkhe/\.github/(?:actions|workflows)/[^@\s]+)@([0-9a-f]{40})$"
+        )
+        pins_by_target: dict[str, dict[str, list[str]]] = {}
+        invalid_pins: list[str] = []
+
+        def record_uses(uses_raw: object, location: str) -> None:
+            if not isinstance(uses_raw, str):
+                return
+            uses_ref = uses_raw.strip()
+            if not uses_ref.startswith(hub_prefix):
+                return
+            match = pin_pattern.match(uses_ref)
+            if match is None:
+                invalid_pins.append(f"{location}: non-SHA-40 Hub reference '{uses_ref}'")
+                return
+            target, sha = match.groups()
+            pins_by_target.setdefault(target, {}).setdefault(sha, []).append(location)
+
+        for wf_path in workflow_files:
+            rel_wf = wf_path.relative_to(REPO_ROOT).as_posix()
+            doc = cwp.load_yaml_document(wf_path.read_text(encoding="utf-8")) or {}
+            jobs = doc.get("jobs") or {}
+            if not isinstance(jobs, dict):
+                continue
+
+            for job_name, job_cfg in jobs.items():
+                if not isinstance(job_cfg, dict):
+                    continue
+                record_uses(job_cfg.get("uses"), f"{rel_wf} [job: {job_name}]")
+                steps = job_cfg.get("steps") or []
+                if not isinstance(steps, list):
+                    continue
+                for idx, step in enumerate(steps, start=1):
+                    if not isinstance(step, dict):
+                        continue
+                    record_uses(step.get("uses"), f"{rel_wf} [job: {job_name}, step: {idx}]")
+
+        self.assertEqual(invalid_pins, [], msg="\n".join(invalid_pins))
+        self.assertGreater(
+            len(pins_by_target),
+            0,
+            "Expected at least one rafael-arkhe/arkhe/.github/{actions,workflows}/* reference",
+        )
+
+        divergent: list[str] = []
+        for target, sha_map in sorted(pins_by_target.items()):
+            if len(sha_map) > 1:
+                details = "; ".join(
+                    f"@{sha} ({len(locs)}x: {', '.join(locs[:3])}{'...' if len(locs) > 3 else ''})"
+                    for sha, locs in sorted(sha_map.items())
+                )
+                divergent.append(f"{target}: {details}")
+
+        self.assertEqual(
+            divergent,
+            [],
+            msg="Divergent rafael-arkhe/arkhe Hub SHA-40 pins detected:\n" + "\n".join(divergent),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

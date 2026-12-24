@@ -218,4 +218,38 @@ describe('Solana: real signatures and no synthetic success', () => {
     await expect(service.requestAirdrop()).rejects.toThrow('faucet rate limit');
     expect(service.walletState().airdropping).toBe(false);
   });
+
+  it('disconnectWallet e initStoredEphemeralWallet degradam sem erro quando sessionStorage lança SecurityError', async () => {
+    vi.stubGlobal('crypto', webcrypto);
+    const securityError = (): never => {
+      throw new DOMException('The operation is insecure.', 'SecurityError');
+    };
+    vi.stubGlobal('sessionStorage', {
+      getItem: vi.fn(securityError),
+      setItem: vi.fn(securityError),
+      removeItem: vi.fn(securityError),
+      clear: vi.fn(),
+      key: vi.fn(() => null),
+      length: 0
+    });
+
+    const service = new SolanaWeb3Service();
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    expect(service.walletState().connected).toBe(false);
+    expect(service.walletState().error).toBeNull();
+
+    vi.spyOn(service, 'callRpc').mockResolvedValue({ value: 500_000_000 } as never);
+    await service.generateNewEphemeralWallet();
+    expect(service.walletState().connected).toBe(true);
+    expect(service.walletState().publicKey).toBeTruthy();
+    expect(service.walletState().error).toBeNull();
+
+    expect(() => service.disconnectWallet()).not.toThrow();
+    expect(service.walletState().connected).toBe(false);
+    expect(service.walletState().publicKey).toBeNull();
+    expect(service.walletState().balanceLamports).toBe(0);
+    expect(service.walletState().balanceSol).toBe(0);
+    expect(service.walletState().error).toBeNull();
+  });
 });
