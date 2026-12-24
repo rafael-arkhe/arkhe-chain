@@ -51,6 +51,67 @@ DEFAULT_MAX_ABS_PRE_SOFTMAX_LOGIT = 25.0
 DEFAULT_MAX_VJP_ATTN_TO_MEMBRANE_RATIO = 100.0
 DEFAULT_MAX_SUBBLOCK_VJP_NORM = 1000.0
 
+NEURAL_STABILITY_SUMMARY_KEYS: frozenset[str] = frozenset(
+    {
+        "algorithms_covered",
+        "artifact_hash",
+        "assumptions",
+        "attention_head_count",
+        "attention_perturbation_radius",
+        "derived_epistemic_state",
+        "gate_id",
+        "invariants",
+        "max_allowed_attention_drift",
+        "max_attention_drift",
+        "metrics",
+        "property_id",
+        "schema_version",
+        "thresholds",
+        "verification_methods",
+        "verified",
+        "verifier_version",
+        "violation_codes",
+        "vjp_soundness_bound",
+    }
+)
+NEURAL_STABILITY_METRIC_KEYS: frozenset[str] = frozenset(
+    {
+        "max_abs_pre_softmax_logit",
+        "max_attn_vjp_norm",
+        "max_clipped_grad_norm",
+        "max_membrane_vjp_norm",
+        "max_raw_grad_norm",
+        "max_vjp_attn_to_membrane_ratio",
+        "min_attention_entropy",
+        "non_finite_count",
+        "seq_len",
+    }
+)
+NEURAL_STABILITY_THRESHOLD_KEYS: frozenset[str] = frozenset(
+    {
+        "max_abs_pre_softmax_logit",
+        "max_attn_vjp_norm",
+        "max_membrane_vjp_norm",
+        "max_vjp_attn_to_membrane_ratio",
+        "min_attention_entropy",
+    }
+)
+PLACEHOLDER_SENTINELS: frozenset[str] = frozenset(
+    {
+        "todo",
+        "tbd",
+        "n/a",
+        "na",
+        "placeholder",
+        "fixme",
+        "xxx",
+        "unknown",
+        "unset",
+        "none",
+        "null",
+    }
+)
+
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
