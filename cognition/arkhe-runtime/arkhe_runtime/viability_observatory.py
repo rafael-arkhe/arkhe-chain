@@ -25,8 +25,10 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from datetime import datetime
 from enum import Enum
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
@@ -318,6 +320,160 @@ class PoliticalEconomyRegimeError(AvcObservatoryError):
         super().__init__(message, reason=reason, invariant=invariant)
 
 
+_POL_G2_FORBIDDEN_PLACEHOLDERS: frozenset[str] = frozenset(
+    {
+        "todo",
+        "tbd",
+        "placeholder",
+        "fixture",
+        "synthetic",
+        "sintetic",
+        "example",
+        "exemplo",
+        "mock",
+        "dummy",
+        "fake",
+        "n/a",
+        "none",
+        "null",
+        "unknown",
+    }
+)
+_POL_G2_ALLOWED_URI_SCHEMES: frozenset[str] = frozenset({"https", "doi", "urn"})
+_POL_G2_FORBIDDEN_HOSTS: frozenset[str] = frozenset(
+    {"example.com", "example.org", "example.net", "localhost", "127.0.0.1", "0.0.0.0"}
+)
+_POL_G2_DIMENSION_BOUNDS: Mapping[str, tuple[float, float]] = {
+    "adoption": (0.0, 1.0),
+    "employment": (-1.0, 1.0),
+    "wages": (-1.0, 1.0),
+    "concentration": (0.0, 1.0),
+}
+_POL_G2_INDETERMINATE_UNCERTAINTY_BPS = 2500
+_POL_G2_CONCENTRATION_SHOCK_THRESHOLD = 0.65
+_POL_G2_ADOPTION_ACTIVE_THRESHOLD = 0.25
+_POL_G2_DISPLACEMENT_DELTA_THRESHOLD = -0.05
+
+
+def _is_pol_g2_placeholder(value: str) -> bool:
+    normalized = value.strip().lower()
+    if not normalized or normalized in _POL_G2_FORBIDDEN_PLACEHOLDERS:
+        return True
+    if normalized.startswith(("todo:", "tbd:", "placeholder:", "mock:", "fake:")):
+        return True
+    return any(
+        token in normalized
+        for token in ("placeholder", "synthetic", "fixture", "rafael-arkhe", "gate0-lab")
+    )
+
+
+def _require_pol_g2_non_placeholder_str(
+    value: Any,
+    field_name: str,
+    *,
+    min_length: int = 1,
+    reason: str = "invalid_pol_g2_field",
+) -> str:
+    if not isinstance(value, str) or len(value.strip()) < min_length:
+        raise PoliticalEconomyRegimeError(
+            f"Campo obrigatório '{field_name}' ausente ou inválido em POL-G2 (mínimo {min_length} caracteres).",
+            reason=reason,
+            invariant="F0-I08",
+        )
+    cleaned = value.strip()
+    if _is_pol_g2_placeholder(cleaned):
+        raise PoliticalEconomyRegimeError(
+            f"Placeholder ou valor sintético rejeitado em '{field_name}' (POL-G2): {cleaned!r}.",
+            reason="pol_g2_placeholder_rejected",
+            invariant="F0-I08",
+        )
+    return cleaned
+
+
+def _parse_pol_g2_utc_iso8601(value: Any, field_name: str) -> datetime:
+    if not isinstance(value, str) or not value.strip():
+        raise PoliticalEconomyRegimeError(
+            f"Timestamp UTC ISO-8601 obrigatório ausente em '{field_name}' (POL-G2).",
+            reason="invalid_pol_g2_timestamp",
+            invariant="F0-I08",
+        )
+    raw = value.strip()
+    normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+    try:
+        dt = datetime.fromisoformat(normalized)
+    except ValueError as exc:
+        raise PoliticalEconomyRegimeError(
+            f"Timestamp UTC ISO-8601 inválido em '{field_name}': {raw!r}.",
+            reason="invalid_pol_g2_timestamp",
+            invariant="F0-I08",
+        ) from exc
+    if dt.tzinfo is None or dt.utcoffset() is None or dt.utcoffset().total_seconds() != 0:
+        raise PoliticalEconomyRegimeError(
+            f"Timestamp em '{field_name}' deve estar explicitamente em UTC: {raw!r}.",
+            reason="invalid_pol_g2_timestamp",
+            invariant="F0-I08",
+        )
+    return dt
+
+
+def _validate_pol_g2_source_uri(value: Any) -> str:
+    uri = _require_pol_g2_non_placeholder_str(
+        value,
+        "source_uri",
+        min_length=8,
+        reason="invalid_measurement_instrument",
+    )
+    parsed = urlparse(uri)
+    scheme = parsed.scheme.lower()
+    if scheme not in _POL_G2_ALLOWED_URI_SCHEMES:
+        raise PoliticalEconomyRegimeError(
+            f"Esquema de URI não suportado em measurement_instrument.source_uri: {scheme!r} "
+            f"(permitidos: {sorted(_POL_G2_ALLOWED_URI_SCHEMES)}).",
+            reason="invalid_measurement_instrument",
+            invariant="F0-I08",
+        )
+    if scheme == "https":
+        host = (parsed.hostname or "").lower()
+        if not host or host in _POL_G2_FORBIDDEN_HOSTS or host.endswith(".example.com"):
+            raise PoliticalEconomyRegimeError(
+                f"Host inválido ou de exemplo em measurement_instrument.source_uri: {host!r}.",
+                reason="invalid_measurement_instrument",
+                invariant="F0-I08",
+            )
+    elif not parsed.path.strip():
+        raise PoliticalEconomyRegimeError(
+            f"Identificador vazio em measurement_instrument.source_uri: {uri!r}.",
+            reason="invalid_measurement_instrument",
+            invariant="F0-I08",
+        )
+    return uri
+
+
+def _validate_pol_g2_collection_window(value: Any) -> str:
+    if not isinstance(value, str) or "/" not in value:
+        raise PoliticalEconomyRegimeError(
+            "measurement_instrument.collection_window_utc deve ser um intervalo ISO-8601 UTC '<inicio>/<fim>'.",
+            reason="invalid_measurement_instrument",
+            invariant="F0-I08",
+        )
+    parts = value.strip().split("/")
+    if len(parts) != 2:
+        raise PoliticalEconomyRegimeError(
+            "measurement_instrument.collection_window_utc deve conter exatamente início e fim separados por '/'.",
+            reason="invalid_measurement_instrument",
+            invariant="F0-I08",
+        )
+    start_dt = _parse_pol_g2_utc_iso8601(parts[0], "collection_window_utc.start")
+    end_dt = _parse_pol_g2_utc_iso8601(parts[1], "collection_window_utc.end")
+    if end_dt <= start_dt:
+        raise PoliticalEconomyRegimeError(
+            f"Janela de coleta invertida ou vazia em collection_window_utc: {value!r}.",
+            reason="invalid_measurement_instrument",
+            invariant="F0-I08",
+        )
+    return f"{parts[0].strip()}/{parts[1].strip()}"
+
+
 @dataclass(frozen=True)
 class MeasurementInstrument:
     """Declaração explícita e obrigatória do instrumento empírico de medição (POL-G2)."""
@@ -329,6 +485,62 @@ class MeasurementInstrument:
     unit: str
     uncertainty_bps: int
     collection_window_utc: str
+
+    def validate(self) -> MeasurementInstrument:
+        """Valida em modo fail-closed todos os 7 campos do instrumento de medição."""
+        clean_id = _require_pol_g2_non_placeholder_str(
+            self.instrument_id,
+            "instrument_id",
+            min_length=3,
+            reason="invalid_measurement_instrument",
+        )
+        clean_uri = _validate_pol_g2_source_uri(self.source_uri)
+        clean_methodology = _require_pol_g2_non_placeholder_str(
+            self.methodology,
+            "methodology",
+            min_length=5,
+            reason="invalid_measurement_instrument",
+        )
+        if isinstance(self.cadence_days, bool) or not isinstance(self.cadence_days, int):
+            raise PoliticalEconomyRegimeError(
+                "measurement_instrument.cadence_days deve ser um inteiro positivo.",
+                reason="invalid_measurement_instrument",
+                invariant="F0-I08",
+            )
+        if self.cadence_days < 1 or self.cadence_days > 3660:
+            raise PoliticalEconomyRegimeError(
+                f"measurement_instrument.cadence_days fora do intervalo [1, 3660]: {self.cadence_days}.",
+                reason="invalid_measurement_instrument",
+                invariant="F0-I08",
+            )
+        clean_unit = _require_pol_g2_non_placeholder_str(
+            self.unit,
+            "unit",
+            min_length=1,
+            reason="invalid_measurement_instrument",
+        )
+        if isinstance(self.uncertainty_bps, bool) or not isinstance(self.uncertainty_bps, int):
+            raise PoliticalEconomyRegimeError(
+                "measurement_instrument.uncertainty_bps deve ser um inteiro em [0, 10000].",
+                reason="invalid_measurement_instrument",
+                invariant="F0-I08",
+            )
+        if self.uncertainty_bps < 0 or self.uncertainty_bps > 10_000:
+            raise PoliticalEconomyRegimeError(
+                f"measurement_instrument.uncertainty_bps fora do intervalo [0, 10000]: {self.uncertainty_bps}.",
+                reason="invalid_measurement_instrument",
+                invariant="F0-I08",
+            )
+        clean_window = _validate_pol_g2_collection_window(self.collection_window_utc)
+        return MeasurementInstrument(
+            instrument_id=clean_id,
+            source_uri=clean_uri,
+            methodology=clean_methodology,
+            cadence_days=self.cadence_days,
+            unit=clean_unit,
+            uncertainty_bps=self.uncertainty_bps,
+            collection_window_utc=clean_window,
+        )
 
     def to_canonical_dict(self) -> dict[str, Any]:
         """Retorna representação canônica determinística do instrumento de medição."""
@@ -398,6 +610,29 @@ class EconomicRegimeObservation:
         return payload
 
 
+def _classify_economic_regime_pol_g2(
+    *,
+    adoption: float,
+    employment: float,
+    wages: float,
+    concentration: float,
+    uncertainty_bps: int,
+) -> EconomicRegimeKind:
+    """Classifica deterministicamente o regime econômico observado a partir das 4 dimensões."""
+    if uncertainty_bps >= _POL_G2_INDETERMINATE_UNCERTAINTY_BPS:
+        return EconomicRegimeKind.INDETERMINATE
+    if concentration >= _POL_G2_CONCENTRATION_SHOCK_THRESHOLD:
+        return EconomicRegimeKind.CONCENTRATION_SHOCK
+    if adoption >= _POL_G2_ADOPTION_ACTIVE_THRESHOLD and (
+        employment <= _POL_G2_DISPLACEMENT_DELTA_THRESHOLD
+        or wages <= _POL_G2_DISPLACEMENT_DELTA_THRESHOLD
+    ):
+        return EconomicRegimeKind.DISPLACEMENT_TRANSITION
+    if adoption >= _POL_G2_ADOPTION_ACTIVE_THRESHOLD and employment >= 0.0 and wages >= 0.0:
+        return EconomicRegimeKind.DIFFUSION_AUGMENTATION
+    return EconomicRegimeKind.BASELINE_STABLE
+
+
 def identify_economic_regime_pol_g2(
     *,
     observation_id: str,
@@ -408,7 +643,135 @@ def identify_economic_regime_pol_g2(
     source_artifacts: Sequence[Any] = (),
 ) -> EconomicRegimeObservation:
     """Identifica o regime econômico observado em modo fail-closed (POL-G2, F0-I08)."""
-    raise NotImplementedError("identify_economic_regime_pol_g2 será implementado no Commit 2.")
+    raw_kind = artifact_kind.value if isinstance(artifact_kind, ArtifactKind) else artifact_kind
+    if raw_kind != ArtifactKind.MEASUREMENT.value:
+        raise ForecastMisuseError(
+            f"POL-G2 exige estritamente artifact_kind={ArtifactKind.MEASUREMENT.value!r} "
+            f"(recebido {raw_kind!r}); previsões nunca contam como regime observado (F0-I08).",
+            reason="forecast_masquerading_as_observed_regime",
+            invariant="F0-I08",
+        )
+
+    if _is_forecast_artifact(dimensions):
+        raise ForecastMisuseError(
+            "ForecastRecord/artefato de previsão rejeitado como observação de regime econômico (F0-I08).",
+            reason="forecast_masquerading_as_observed_regime",
+            invariant="F0-I08",
+        )
+
+    collected_digests: list[str] = []
+    for idx, artifact in enumerate(source_artifacts):
+        if _is_forecast_artifact(artifact):
+            raise ForecastMisuseError(
+                f"Artefato de origem [{idx}] é uma previsão (kind='forecast') e não pode embasar "
+                "identificação de regime observado POL-G2 (F0-I08).",
+                reason="forecast_masquerading_as_observed_regime",
+                invariant="F0-I08",
+            )
+        digest = getattr(artifact, "measurement_digest", None)
+        if isinstance(digest, str) and len(digest) == 64:
+            collected_digests.append(digest)
+
+    if instrument is None:
+        raise PoliticalEconomyRegimeError(
+            "POL-G2 exige declaração explícita de MeasurementInstrument (recebido None).",
+            reason="missing_measurement_instrument",
+            invariant="F0-I08",
+        )
+    if not isinstance(instrument, MeasurementInstrument):
+        raise PoliticalEconomyRegimeError(
+            f"POL-G2 exige instância tipada de MeasurementInstrument (recebido {type(instrument).__name__}).",
+            reason="invalid_measurement_instrument",
+            invariant="F0-I08",
+        )
+    validated_instrument = instrument.validate()
+
+    clean_obs_id = _require_pol_g2_non_placeholder_str(
+        observation_id,
+        "observation_id",
+        min_length=3,
+        reason="invalid_observation_id",
+    )
+    _parse_pol_g2_utc_iso8601(observed_at_utc, "observed_at_utc")
+    clean_observed_at = observed_at_utc.strip()
+
+    if not isinstance(dimensions, Mapping):
+        raise PoliticalEconomyRegimeError(
+            f"dimensions deve ser um mapeamento com as 4 dimensões obrigatórias {POL_G2_REQUIRED_DIMENSIONS}.",
+            reason="invalid_economic_dimensions",
+            invariant="F0-I08",
+        )
+
+    dim_keys = set(dimensions.keys())
+    required_keys = set(POL_G2_REQUIRED_DIMENSIONS)
+    missing_dims = sorted(required_keys - dim_keys)
+    if missing_dims:
+        raise PoliticalEconomyRegimeError(
+            f"Dimensões econômicas obrigatórias ausentes em POL-G2: {missing_dims}.",
+            reason="missing_economic_dimensions",
+            invariant="F0-I08",
+        )
+    extra_dims = sorted(dim_keys - required_keys)
+    if extra_dims:
+        raise PoliticalEconomyRegimeError(
+            f"Dimensões não declaradas no contrato fechado POL-G2: {extra_dims}.",
+            reason="unexpected_economic_dimensions",
+            invariant="F0-I08",
+        )
+
+    parsed_dims: dict[str, float] = {}
+    for dim_name in POL_G2_REQUIRED_DIMENSIONS:
+        raw_val = dimensions[dim_name]
+        if _is_forecast_artifact(raw_val):
+            raise ForecastMisuseError(
+                f"Dimensão '{dim_name}' recebeu artefato de previsão em vez de medição observada (F0-I08).",
+                reason="forecast_masquerading_as_observed_regime",
+                invariant="F0-I08",
+            )
+        if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):
+            raise PoliticalEconomyRegimeError(
+                f"Dimensão '{dim_name}' deve ser numérica finita (recebido {type(raw_val).__name__}).",
+                reason="invalid_economic_dimension_value",
+                invariant="F0-I08",
+            )
+        val = float(raw_val)
+        if not math.isfinite(val):
+            raise PoliticalEconomyRegimeError(
+                f"Dimensão '{dim_name}' deve ser finita (recebido {raw_val!r}).",
+                reason="invalid_economic_dimension_value",
+                invariant="F0-I08",
+            )
+        low, high = _POL_G2_DIMENSION_BOUNDS[dim_name]
+        if val < low or val > high:
+            raise PoliticalEconomyRegimeError(
+                f"Dimensão '{dim_name}' fora do domínio permitido [{low}, {high}]: {val}.",
+                reason="economic_dimension_out_of_bounds",
+                invariant="F0-I08",
+            )
+        parsed_dims[dim_name] = round(val, 6)
+
+    regime_kind = _classify_economic_regime_pol_g2(
+        adoption=parsed_dims["adoption"],
+        employment=parsed_dims["employment"],
+        wages=parsed_dims["wages"],
+        concentration=parsed_dims["concentration"],
+        uncertainty_bps=validated_instrument.uncertainty_bps,
+    )
+
+    draft = EconomicRegimeObservation(
+        observation_id=clean_obs_id,
+        regime_kind=regime_kind,
+        adoption=parsed_dims["adoption"],
+        employment=parsed_dims["employment"],
+        wages=parsed_dims["wages"],
+        concentration=parsed_dims["concentration"],
+        instrument=validated_instrument,
+        observed_at_utc=clean_observed_at,
+        observation_digest="",
+        source_artifact_digests=tuple(collected_digests),
+    )
+    digest = draft.compute_digest()
+    return replace(draft, observation_digest=digest)
 
 
 @dataclass(frozen=True)

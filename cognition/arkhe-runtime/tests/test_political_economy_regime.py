@@ -67,16 +67,12 @@ def _make_forecast_record() -> ForecastRecord:
     return ForecastRecord(
         forecast_id="forecast-pol-g2-2026q4",
         experiment_id="exp-pol-g2-01",
-        task_id="macro-regime-horizon",
-        target_metric="adoption",
+        dependency_root_digest=VALID_WORKLOAD_ID,
+        predicted_metric="adoption",
         predicted_value=0.61,
         confidence_interval=(0.50, 0.72),
-        horizon_steps=4,
+        horizon_label="4q_forward",
         issued_at=1_797_768_000,
-        valid_until=1_805_544_000,
-        model_ref="avc-macro-projection-v1",
-        source_measurement_digests=(VALID_WORKLOAD_ID,),
-        assumptions=("extrapolacao_linear_condicional",),
     )
 
 
