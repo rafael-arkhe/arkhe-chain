@@ -2,7 +2,7 @@ use crate::{
     encode_canonical_risc0_seal, guest_image_id, sha256_bytes, verify_journal_header, ProofOutput,
     ProverError, RISC0_GROTH16_SELECTOR,
 };
-use reqwest::{Client, Response, StatusCode, Url};
+use reqwest::{redirect::Policy, Client, Response, StatusCode, Url};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 const RISC0_VERSION_HEADER: &str = "3.1.0";
 
 /// Limite máximo de corpo de resposta JSON aceito do endpoint Bonsai (4 MiB).
-#[allow(dead_code)]
 pub(crate) const MAX_BONSAI_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 fn is_forbidden_ipv4(ip: Ipv4Addr) -> bool {
@@ -61,7 +60,6 @@ fn parse_host_ip(host: &str) -> Option<IpAddr> {
     trimmed.parse::<IpAddr>().ok()
 }
 
-#[allow(dead_code)]
 pub(crate) fn is_loopback_url(url: &Url) -> bool {
     let Some(host) = url.host_str() else {
         return false;
@@ -168,19 +166,16 @@ fn validate_bonsai_url_common(
 }
 
 /// Valida fail-closed a URL base da API Bonsai (`BONSAI_API_URL`) contra SSRF.
-#[allow(dead_code)]
 pub(crate) fn validate_bonsai_endpoint_url(api_url: &str) -> Result<Url, ProverError> {
     validate_bonsai_url_common(api_url, false, ProverError::InvalidConfig)
 }
 
 /// Valida fail-closed uma URL pré-assinada (`upload.url` / `input_upload.url`) retornada pelo Bonsai.
-#[allow(dead_code)]
 pub(crate) fn validate_bonsai_presigned_upload_url(upload_url: &str) -> Result<Url, ProverError> {
     validate_bonsai_url_common(upload_url, true, ProverError::BonsaiHttp)
 }
 
 /// Lê e desserializa um corpo JSON de resposta HTTP Bonsai respeitando o teto `max_bytes`.
-#[allow(dead_code)]
 pub(crate) async fn read_bounded_json<T: DeserializeOwned>(
     mut resp: Response,
     max_bytes: usize,
@@ -305,14 +300,18 @@ pub(crate) async fn prove_via_bonsai(
     expected_workload_id: [u8; 32],
     expected_public_values: Vec<u8>,
 ) -> Result<ProofOutput, ProverError> {
-    let base = api_url.trim_end_matches('/');
-    if base.is_empty() || api_key.trim().is_empty() {
+    let validated_base_url = validate_bonsai_endpoint_url(api_url)?;
+    if api_key.trim().is_empty() {
         return Err(ProverError::InvalidConfig(
-            "BONSAI_API_URL e BONSAI_API_KEY não podem estar vazios".into(),
+            "BONSAI_API_KEY não pode estar vazia".into(),
         ));
     }
+    let base_is_loopback = is_loopback_url(&validated_base_url);
+    let base = validated_base_url.as_str().trim_end_matches('/');
 
     let client = Client::builder()
+        .redirect(Policy::none())
+        .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(60))
         .build()
         .map_err(|e| ProverError::BonsaiHttp(e.to_string()))?;
@@ -334,10 +333,16 @@ pub(crate) async fn prove_via_bonsai(
     match img_upload_resp.status() {
         StatusCode::NO_CONTENT => {}
         StatusCode::OK => {
-            let upload: UploadRes = img_upload_resp
-                .json()
-                .await
-                .map_err(|e| ProverError::BonsaiHttp(format!("images/upload json: {e}")))?;
+            let upload: UploadRes =
+                read_bounded_json(img_upload_resp, MAX_BONSAI_RESPONSE_BYTES, "images/upload")
+                    .await?;
+            let upload_url = validate_bonsai_presigned_upload_url(&upload.url)?;
+            if !base_is_loopback && is_loopback_url(&upload_url) {
+                return Err(ProverError::BonsaiHttp(
+                    "images/upload retornou URL pré-assinada loopback para endpoint não-loopback"
+                        .into(),
+                ));
+            }
             let elf_bytes: &[u8] = {
                 #[cfg(all(feature = "local-prover", not(target_arch = "wasm32")))]
                 {
@@ -355,7 +360,7 @@ pub(crate) async fn prove_via_bonsai(
                 }
             };
             let put_resp = client
-                .put(&upload.url)
+                .put(upload_url)
                 .body(elf_bytes.to_vec())
                 .send()
                 .await
@@ -388,13 +393,21 @@ pub(crate) async fn prove_via_bonsai(
             input_upload_resp.status()
         )));
     }
-    let input_upload: UploadRes = input_upload_resp
-        .json()
-        .await
-        .map_err(|e| ProverError::BonsaiHttp(format!("inputs/upload json: {e}")))?;
+    let input_upload: UploadRes = read_bounded_json(
+        input_upload_resp,
+        MAX_BONSAI_RESPONSE_BYTES,
+        "inputs/upload",
+    )
+    .await?;
+    let input_upload_url = validate_bonsai_presigned_upload_url(&input_upload.url)?;
+    if !base_is_loopback && is_loopback_url(&input_upload_url) {
+        return Err(ProverError::BonsaiHttp(
+            "inputs/upload retornou URL pré-assinada loopback para endpoint não-loopback".into(),
+        ));
+    }
 
     let put_input = client
-        .put(&input_upload.url)
+        .put(input_upload_url)
         .body(input_frame)
         .send()
         .await
@@ -426,10 +439,8 @@ pub(crate) async fn prove_via_bonsai(
             session_resp.status()
         )));
     }
-    let session: CreateSessionRes = session_resp
-        .json()
-        .await
-        .map_err(|e| ProverError::BonsaiHttp(format!("sessions/create json: {e}")))?;
+    let session: CreateSessionRes =
+        read_bounded_json(session_resp, MAX_BONSAI_RESPONSE_BYTES, "sessions/create").await?;
 
     loop {
         if Instant::now() >= deadline {
@@ -450,10 +461,8 @@ pub(crate) async fn prove_via_bonsai(
                 status_resp.status()
             )));
         }
-        let status: SessionStatusRes = status_resp
-            .json()
-            .await
-            .map_err(|e| ProverError::BonsaiHttp(format!("sessions/status json: {e}")))?;
+        let status: SessionStatusRes =
+            read_bounded_json(status_resp, MAX_BONSAI_RESPONSE_BYTES, "sessions/status").await?;
         match status.status.as_str() {
             "RUNNING" => tokio::time::sleep(poll_interval).await,
             "SUCCEEDED" => break,
@@ -484,10 +493,8 @@ pub(crate) async fn prove_via_bonsai(
             snark_create_resp.status()
         )));
     }
-    let snark_session: CreateSessionRes = snark_create_resp
-        .json()
-        .await
-        .map_err(|e| ProverError::BonsaiHttp(format!("snark/create json: {e}")))?;
+    let snark_session: CreateSessionRes =
+        read_bounded_json(snark_create_resp, MAX_BONSAI_RESPONSE_BYTES, "snark/create").await?;
 
     let snark_payload = loop {
         if Instant::now() >= deadline {
@@ -508,10 +515,8 @@ pub(crate) async fn prove_via_bonsai(
                 status_resp.status()
             )));
         }
-        let status: SnarkStatusRes = status_resp
-            .json()
-            .await
-            .map_err(|e| ProverError::BonsaiHttp(format!("snark/status json: {e}")))?;
+        let status: SnarkStatusRes =
+            read_bounded_json(status_resp, MAX_BONSAI_RESPONSE_BYTES, "snark/status").await?;
         match status.status.as_str() {
             "RUNNING" => tokio::time::sleep(poll_interval).await,
             "SUCCEEDED" => {
@@ -545,4 +550,56 @@ pub(crate) async fn prove_via_bonsai(
         raw_seal,
         journal_digest,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_allowed_and_blocks_ssrf_bonsai_urls() {
+        assert!(validate_bonsai_endpoint_url("https://api.bonsai.xyz").is_ok());
+        assert!(validate_bonsai_endpoint_url("http://127.0.0.1:8080").is_ok());
+        assert!(validate_bonsai_presigned_upload_url(
+            "https://s3.us-west-2.amazonaws.com/bonsai-bucket/obj?X-Amz-Signature=deadbeef"
+        )
+        .is_ok());
+
+        for bad in [
+            "",
+            "http://api.bonsai.xyz",
+            "https://api.bonsai.xyz?foo=bar",
+            "https://api.bonsai.xyz#frag",
+            "https://user:pass@api.bonsai.xyz",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://[fe80::1]/",
+            "https://[fc00::1]/",
+            "https://[::ffff:169.254.169.254]/",
+            "https://10.0.0.1/",
+            "https://172.16.0.1/",
+            "https://192.168.1.1/",
+            "https://100.64.0.1/",
+            "https://metadata.google.internal/",
+            "https://service.local/",
+        ] {
+            assert!(
+                validate_bonsai_endpoint_url(bad).is_err(),
+                "endpoint '{bad}' deveria ser rejeitado"
+            );
+        }
+
+        for bad_presigned in [
+            "http://s3.amazonaws.com/bucket/key",
+            "https://user:pass@s3.amazonaws.com/bucket/key",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://[fe80::1]/upload",
+            "https://10.20.30.40/upload",
+            "https://s3.amazonaws.com/bucket/key#fragment",
+        ] {
+            assert!(
+                validate_bonsai_presigned_upload_url(bad_presigned).is_err(),
+                "URL pré-assinada '{bad_presigned}' deveria ser rejeitada"
+            );
+        }
+    }
 }

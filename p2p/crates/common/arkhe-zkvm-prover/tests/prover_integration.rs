@@ -550,18 +550,15 @@ async fn test_bonsai_client_rejects_ssrf_presigned_url_302_and_oversized_body() 
     // 3. URLs pré-assinadas SSRF (upload.url em images/upload e input_upload.url em inputs/upload)
     //    devem falhar fail-closed antes de qualquer PUT.
     {
-        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mock_addr = mock_listener.local_addr().unwrap();
-        let malicious_presigned_urls = vec![
-            format!("http://user:pass@{mock_addr}/put-should-not-run"),
-            "http://169.254.169.254/latest/meta-data/".to_string(),
-            "https://169.254.169.254/latest/meta-data/".to_string(),
-            "https://[fe80::1]/upload".to_string(),
-            "https://10.0.0.1/upload".to_string(),
-            "https://user:pass@s3.example.com/object".to_string(),
-            "http://example.com/upload".to_string(),
+        let malicious_presigned_urls = [
+            "__LOOPBACK_WITH_CREDS__",
+            "http://169.254.169.254/latest/meta-data/",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://[fe80::1]/upload",
+            "https://10.0.0.1/upload",
+            "https://user:pass@s3.example.com/object",
+            "http://example.com/upload",
         ];
-        drop(mock_listener);
 
         for (idx, bad_presigned) in malicious_presigned_urls.iter().enumerate() {
             // Alterna entre testar upload.url (images/upload) e input_upload.url (inputs/upload).
@@ -570,10 +567,10 @@ async fn test_bonsai_client_rejects_ssrf_presigned_url_302_and_oversized_body() 
             let addr = listener.local_addr().unwrap();
             let put_hits = Arc::new(AtomicUsize::new(0));
             let put_hits_server = Arc::clone(&put_hits);
-            let bad_url_for_server = if idx == 0 {
+            let bad_url_for_server = if *bad_presigned == "__LOOPBACK_WITH_CREDS__" {
                 format!("http://user:pass@{addr}/put-should-not-run")
             } else {
-                bad_presigned.clone()
+                (*bad_presigned).to_string()
             };
 
             let server = tokio::spawn(async move {
