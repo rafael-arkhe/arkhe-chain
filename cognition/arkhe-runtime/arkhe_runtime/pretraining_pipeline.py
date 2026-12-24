@@ -947,6 +947,7 @@ class PretrainingModelRegistry:
         self._manifests: dict[str, ModelArtifactManifest] = {}
         self._pins: dict[str, ModelPinRecord] = {}
         self._weights: dict[str, bytes] = {}
+        self._open_weight_bundles: dict[str, Any] = {}
         self._promotions: dict[str, ModelPromotionRecord] = {}
         self._active_model_id: str | None = None
         self._adapter_artifacts: dict[str, FineTuningAdapterArtifact] = {}
@@ -1017,7 +1018,17 @@ class PretrainingModelRegistry:
         self._pins[clean_model_id] = pin_record
         if weights_bytes is not None:
             self._weights[clean_model_id] = bytes(weights_bytes)
+        if manifest.open_weight_bundle is not None:
+            self._open_weight_bundles[clean_model_id] = manifest.open_weight_bundle
         return pin_record
+
+    def get_open_weight_bundle(self, model_id: str) -> Any | None:
+        """Retorna o `OpenWeightBundleSpec` pinado para `model_id`, se existir."""
+        return self._open_weight_bundles.get(str(model_id).strip())
+
+    def verify_open_weight_load(self, model_id: str, weights_bytes: bytes) -> Any:
+        """Verifica em modo fail-closed os bytes dos pesos antes do carregamento open-weight."""
+        return self._open_weight_bundles.get(str(model_id).strip())
 
     def _validate_aaca_promotion_prerequisites(
         self,

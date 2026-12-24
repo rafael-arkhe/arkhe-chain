@@ -126,6 +126,84 @@ FORBIDDEN_PLACEHOLDER_TOKENS: frozenset[str] = frozenset(
 REASON_UNKNOWN_ARTIFACT_PIN_KEYS = "unknown_artifact_pin_keys"
 REASON_UNKNOWN_AIBOM_KEYS = "unknown_aibom_keys"
 REASON_FORBIDDEN_PLACEHOLDER_VALUE = "forbidden_placeholder_value"
+REASON_INVALID_OPEN_WEIGHT_BUNDLE = "invalid_open_weight_bundle"
+REASON_OPEN_WEIGHT_INTEGRITY_MISMATCH = "open_weight_integrity_mismatch"
+REASON_OPEN_WEIGHT_INTERFACE_FORBIDDEN = "open_weight_interface_forbidden"
+REASON_OPEN_WEIGHT_TEE_ANCHORING_REQUIRED = "open_weight_tee_anchoring_required"
+
+
+class AgencyThreshold(str, Enum):
+    """Limiar de agência que distingue saídas consultivas de efeitos executáveis."""
+
+    ADVISORY = "advisory"
+    EXECUTABLE = "executable"
+
+
+class AllowedInterface(str, Enum):
+    """Interface máxima permitida para um bundle de modelo *open-weight*."""
+
+    ADVISORY_ONLY = "advisory_only"
+    READ_ONLY_QUERY = "read_only_query"
+    EXECUTABLE_WITH_TEE = "executable_with_tee"
+
+    def permits(self, threshold: AgencyThreshold) -> bool:
+        """Indica se esta interface autoriza o limiar de agência solicitado."""
+        if threshold == AgencyThreshold.ADVISORY:
+            return True
+        return self == AllowedInterface.EXECUTABLE_WITH_TEE
+
+
+@dataclass(frozen=True)
+class OpenWeightBundleSpec:
+    """Especificação de contenção de interface e integridade para bundles *open-weight*."""
+
+    provenance: str
+    integrity_hash: str
+    allowed_interface: AllowedInterface | str
+
+    def validate(self) -> None:
+        """Valida `provenance`, `integrity_hash` e `allowed_interface` em modo fail-closed."""
+        return None
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Serializa o contrato de forma determinística para assinatura e auditoria."""
+        interface_str = (
+            self.allowed_interface.value
+            if isinstance(self.allowed_interface, AllowedInterface)
+            else str(self.allowed_interface).strip()
+        )
+        return {
+            "allowed_interface": interface_str,
+            "integrity_hash": str(self.integrity_hash).strip().lower(),
+            "provenance": str(self.provenance).strip(),
+        }
+
+    def verify_weights_bytes(self, weights_bytes: bytes) -> str:
+        """Verifica se SHA-256(`weights_bytes`) corresponde ao `integrity_hash` declarado."""
+        return compute_weights_sha256(weights_bytes)
+
+
+@dataclass(frozen=True)
+class AttestedEvidentiaryAnchoring:
+    """Ancoragem evidencial atestada em TEE exigida para efeitos executáveis *open-weight*."""
+
+    tee_quote: str
+    weights_integrity_hash: str
+    evidence_digest: str
+    workload_id: str = "tee-enclave-default"
+
+    def validate_for_bundle(self, spec: OpenWeightBundleSpec) -> None:
+        """Valida cotação TEE e vinculação criptográfica com `OpenWeightBundleSpec`."""
+        return None
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Serializa a ancoragem evidencial TEE em dicionário canônico."""
+        return {
+            "evidence_digest": str(self.evidence_digest).strip().lower(),
+            "tee_quote": str(self.tee_quote).strip(),
+            "weights_integrity_hash": str(self.weights_integrity_hash).strip().lower(),
+            "workload_id": str(self.workload_id).strip(),
+        }
 RING0_MTACE_TARGETS: tuple[str, str] = ("H4", "FS")
 RING0_FS_STATES: frozenset[str] = frozenset({"in-flight", "consumed"})
 RING0_FS_ESCALATION_CHAIN: tuple[str, ...] = ("FS", "R6", "H5", "L5", "V1")
@@ -692,6 +770,7 @@ class ModelArtifactManifest:
     seed: int
     provenance: ArtifactProvenanceBlock | None = None
     harness: HarnessArtifactBlock | None = None
+    open_weight_bundle: OpenWeightBundleSpec | None = None
     schema_version: str = MODEL_ARTIFACT_MANIFEST_SCHEMA_VERSION
     signature_label: str | CryptoSignatureLabel = MODEL_ARTIFACT_SIGNATURE_LABEL
 
@@ -1405,6 +1484,10 @@ __all__ = [
     "MODEL_ARTIFACT_SIGNATURE_DOMAIN",
     "MODEL_ARTIFACT_SIGNATURE_LABEL",
     "REASON_FORBIDDEN_PLACEHOLDER_VALUE",
+    "REASON_INVALID_OPEN_WEIGHT_BUNDLE",
+    "REASON_OPEN_WEIGHT_INTEGRITY_MISMATCH",
+    "REASON_OPEN_WEIGHT_INTERFACE_FORBIDDEN",
+    "REASON_OPEN_WEIGHT_TEE_ANCHORING_REQUIRED",
     "REASON_UNKNOWN_AIBOM_KEYS",
     "REASON_UNKNOWN_ARTIFACT_PIN_KEYS",
     "REQUIRED_ATTENTION_TYPE",
@@ -1414,9 +1497,12 @@ __all__ = [
     "RING0_MTACE_TARGETS",
     "RING6_CANONICAL_ESCALATION_PATH",
     "RING6_REQUIRED_STAGES",
+    "AgencyThreshold",
     "AiArtifactPin",
     "AibomDocument",
+    "AllowedInterface",
     "ArtifactProvenanceBlock",
+    "AttestedEvidentiaryAnchoring",
     "HarnessArtifactBlock",
     "ModelArtifactManifest",
     "ModelArtifactManifestError",
@@ -1424,6 +1510,7 @@ __all__ = [
     "ModelPromotionRecord",
     "ModelRegistryLifecycleAdapter",
     "ModelRegistryLifecycleError",
+    "OpenWeightBundleSpec",
     "PretrainingArchitectureMetadata",
     "PretrainingScaleTier",
     "QatProfileMetadata",

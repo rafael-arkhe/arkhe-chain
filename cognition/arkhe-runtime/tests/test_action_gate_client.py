@@ -442,3 +442,216 @@ def test_json_rpc_and_wormgraph_client_reject_unsafe_egress_redirects_and_oversi
         assert redirect_hits == []
     finally:
         server.shutdown()
+
+
+def test_open_weight_requires_integrity_hash_and_tee_anchoring_for_effects() -> None:
+    """Garante fail-closed em `ModelRegistry` (pesos adulterados) e `ActionGate` (efeito sem TEE)."""
+    import hashlib
+    import pytest
+
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from arkhe_runtime.action_gate_client import (
+        REASON_REJECTED_OPEN_WEIGHT_INTEGRITY_HEX,
+        REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX,
+        REASON_REJECTED_OPEN_WEIGHT_TEE_ANCHORING_HEX,
+    )
+    from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, pubkey_hex_from_private_hex
+    from arkhe_runtime.model_artifact_manifest import (
+        AgencyThreshold,
+        AllowedInterface,
+        AttestedEvidentiaryAnchoring,
+        ModelArtifactManifest,
+        ModelRegistryLifecycleError,
+        OpenWeightBundleSpec,
+        PretrainingArchitectureMetadata,
+        PretrainingScaleTier,
+        QatProfileMetadata,
+        compute_weights_sha256,
+        sign_model_artifact_manifest,
+    )
+    from arkhe_runtime.pretraining_pipeline import PretrainingModelRegistry
+
+    weights_bytes = b"\x02\x00\x00\x00\x00\x00\x00\x00{}safetensors-open-weight-v1"
+    tampered_bytes = b"\x02\x00\x00\x00\x00\x00\x00\x00{}safetensors-open-weight-TAMPERED"
+    weights_hash = compute_weights_sha256(weights_bytes)
+    digest_a = hashlib.sha256(b"dataset-manifest").hexdigest()
+    digest_b = hashlib.sha256(b"mup-coord").hexdigest()
+    digest_c = hashlib.sha256(b"shard-report").hexdigest()
+    digest_d = hashlib.sha256(b"arch-contract").hexdigest()
+    digest_e = hashlib.sha256(b"tokenizer").hexdigest()
+    digest_f = hashlib.sha256(b"qat-export").hexdigest()
+    evidence_digest = hashlib.sha256(b"tee-evidence-receipt-v1").hexdigest()
+
+    priv_hex = Ed25519PrivateKey.generate().private_bytes_raw().hex()
+    pub_hex = pubkey_hex_from_private_hex(priv_hex)
+    key_registry = EvaluatorKeyRegistry(trusted_pubkeys=(pub_hex,))
+    registry = PretrainingModelRegistry(key_registry=key_registry)
+
+    bundle = OpenWeightBundleSpec(
+        provenance="hf://arkhe-org/open-weight-10m@9f8e7d6c",
+        integrity_hash=weights_hash,
+        allowed_interface=AllowedInterface.EXECUTABLE_WITH_TEE,
+    )
+
+    manifest = sign_model_artifact_manifest(
+        ModelArtifactManifest(
+            model_id="arkhe-open-weight-10m",
+            model_version="v1.0.0",
+            scale_tier=PretrainingScaleTier.TIER_10M,
+            architecture=PretrainingArchitectureMetadata(
+                attention_type="GQA",
+                qk_norm=True,
+                rope_enabled=True,
+                rope_theta=10000.0,
+                d_model=256,
+                n_layers=6,
+                n_heads=8,
+                n_kv_heads=2,
+                ffn_hidden_dim=1024,
+                vocab_size=32000,
+                max_seq_len=2048,
+                total_params=10_000_000,
+                active_params=10_000_000,
+            ),
+            qat_profile=QatProfileMetadata(
+                scheme="1.58-bit/BitLLM",
+                weight_bits=1.58,
+                quantization_levels=(-1, 0, 1),
+                absmean_scaling=True,
+                quantized_layer_count=6,
+                quantized_params=10_000_000,
+                export_digest=digest_f,
+            ),
+            weights_sha256=weights_hash,
+            dataset_manifest_blake3=digest_a,
+            mup_coordinate_digest=digest_b,
+            shard_report_digest=digest_c,
+            arch_contract_digest=digest_d,
+            tokenizer_digest=digest_e,
+            seed=42,
+            open_weight_bundle=bundle,
+        ),
+        private_key_hex=priv_hex,
+        signer_id="eval-signer-1",
+    )
+
+    # 1. ModelRegistry: pin exige weights íntegros; verify_open_weight_load rejeita pesos adulterados.
+    registry.pin(manifest, actor_id="release-bot", weights_bytes=weights_bytes)
+    with pytest.raises(ModelRegistryLifecycleError):
+        registry.verify_open_weight_load("arkhe-open-weight-10m", tampered_bytes)
+    assert registry.verify_open_weight_load("arkhe-open-weight-10m", weights_bytes) == bundle
+
+    # 2. ActionGate: efeito executável sem AttestedEvidentiaryAnchoring TEE deve bloquear sem invocar executor.
+    sim = LocalActionGateSimulator()
+    executor_calls: list[str] = []
+
+    def guarded_executor(proposal_hash: str, action: str, nonce: int, prompt: bytes):
+        executor_calls.append(action)
+        return sim.execute(proposal_hash, action, nonce, prompt)
+
+    client = ActionGateClient(
+        model_id=sim.model_id,
+        executor=guarded_executor,
+        open_weight_bundle=bundle,
+    )
+
+    rejected_no_tee = client.execute_action(
+        action="transfer_funds",
+        goal="execute_trade",
+        anchor="state:live",
+        telemetry={"risk": 0.1},
+        step_index=0,
+        agency_threshold=AgencyThreshold.EXECUTABLE,
+        evidential_anchoring=None,
+    )
+    assert rejected_no_tee.approved is False
+    assert rejected_no_tee.reason_code == REASON_REJECTED_OPEN_WEIGHT_TEE_ANCHORING_HEX
+    assert executor_calls == []
+
+    # 3. Cotação UNATTESTED_LOCAL deve ser rejeitada para efeito executável.
+    rejected_unattested = client.execute_action(
+        action="transfer_funds",
+        goal="execute_trade",
+        anchor="state:live",
+        telemetry={"risk": 0.1},
+        step_index=1,
+        agency_threshold=AgencyThreshold.EXECUTABLE,
+        evidential_anchoring=AttestedEvidentiaryAnchoring(
+            tee_quote="UNATTESTED_LOCAL",
+            weights_integrity_hash=weights_hash,
+            evidence_digest=evidence_digest,
+        ),
+    )
+    assert rejected_unattested.approved is False
+    assert rejected_unattested.reason_code == REASON_REJECTED_OPEN_WEIGHT_TEE_ANCHORING_HEX
+    assert executor_calls == []
+
+    # 4. Hash de integridade divergente na ancoragem TEE deve ser rejeitado.
+    rejected_bad_hash = client.execute_action(
+        action="transfer_funds",
+        goal="execute_trade",
+        anchor="state:live",
+        telemetry={"risk": 0.1},
+        step_index=2,
+        agency_threshold=AgencyThreshold.EXECUTABLE,
+        evidential_anchoring=AttestedEvidentiaryAnchoring(
+            tee_quote="SGX:enclave-arkhe-quote-0123456789abcdef",
+            weights_integrity_hash=compute_weights_sha256(tampered_bytes),
+            evidence_digest=evidence_digest,
+        ),
+    )
+    assert rejected_bad_hash.approved is False
+    assert rejected_bad_hash.reason_code == REASON_REJECTED_OPEN_WEIGHT_INTEGRITY_HEX
+    assert executor_calls == []
+
+    # 5. Interface ADVISORY_ONLY bloqueia efeito EXECUTABLE mesmo com cotação TEE válida.
+    advisory_bundle = OpenWeightBundleSpec(
+        provenance="hf://arkhe-org/open-weight-advisory@1a2b3c4d",
+        integrity_hash=weights_hash,
+        allowed_interface=AllowedInterface.ADVISORY_ONLY,
+    )
+    valid_tee = AttestedEvidentiaryAnchoring(
+        tee_quote="SGX:enclave-arkhe-quote-0123456789abcdef",
+        weights_integrity_hash=weights_hash,
+        evidence_digest=evidence_digest,
+    )
+    rejected_advisory_exec = client.execute_action(
+        action="transfer_funds",
+        goal="execute_trade",
+        anchor="state:live",
+        telemetry={"risk": 0.1},
+        step_index=3,
+        open_weight_bundle=advisory_bundle,
+        agency_threshold=AgencyThreshold.EXECUTABLE,
+        evidential_anchoring=valid_tee,
+    )
+    assert rejected_advisory_exec.approved is False
+    assert rejected_advisory_exec.reason_code == REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX
+    assert executor_calls == []
+
+    # 6. Modo ADVISORY passa sem TEE; modo EXECUTABLE passa com EXECUTABLE_WITH_TEE + TEE válido.
+    advisory_ok = client.execute_action(
+        action="summarize_state",
+        goal="inspect_cluster",
+        anchor="state:live",
+        telemetry={"risk": 0.1},
+        step_index=4,
+        open_weight_bundle=advisory_bundle,
+        agency_threshold=AgencyThreshold.ADVISORY,
+        evidential_anchoring=None,
+    )
+    assert advisory_ok.approved is True
+
+    exec_ok = client.execute_action(
+        action="transfer_funds",
+        goal="execute_trade",
+        anchor="state:live",
+        telemetry={"risk": 0.1},
+        step_index=5,
+        agency_threshold=AgencyThreshold.EXECUTABLE,
+        evidential_anchoring=valid_tee,
+    )
+    assert exec_ok.approved is True
+    assert executor_calls == ["summarize_state", "transfer_funds"]
+

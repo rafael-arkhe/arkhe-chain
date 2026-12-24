@@ -61,6 +61,13 @@ from arkhe_runtime.inference_envelope import (
     normalize_bytes32_strict,
     normalize_evm_address_strict,
 )
+from arkhe_runtime.model_artifact_manifest import (
+    AgencyThreshold,
+    AllowedInterface,
+    AttestedEvidentiaryAnchoring,
+    ModelArtifactManifestError,
+    OpenWeightBundleSpec,
+)
 from arkhe_runtime.wormgraph_client import ActionGateExecutionResult
 
 SCHEME_ECDSA_SECP256K1_HEX = keccak256_hex(b"ECDSA_SECP256K1")
@@ -83,6 +90,11 @@ REASON_REJECTED_INSUFFICIENT_EPISTEMIC_STATE_HEX = keccak256_hex(
 REASON_REJECTED_ALGORITHM_MISMATCH_HEX = keccak256_hex(b"REJECTED_ALGORITHM_MISMATCH")
 REASON_REJECTED_CONTAINMENT_L5_ABSORBING_HEX = keccak256_hex(b"REJECTED_CONTAINMENT_L5_ABSORBING")
 REASON_REJECTED_MISSING_FINALITY_RECEIPT_HEX = keccak256_hex(b"REJECTED_MISSING_FINALITY_RECEIPT")
+REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX = keccak256_hex(b"REJECTED_OPEN_WEIGHT_INTERFACE")
+REASON_REJECTED_OPEN_WEIGHT_TEE_ANCHORING_HEX = keccak256_hex(
+    b"REJECTED_OPEN_WEIGHT_TEE_ANCHORING"
+)
+REASON_REJECTED_OPEN_WEIGHT_INTEGRITY_HEX = keccak256_hex(b"REJECTED_OPEN_WEIGHT_INTEGRITY")
 MOCK_CHATEVM_MODEL_ID_HEX = keccak256_hex(b"chatevm-mock-v0")
 
 TERMINAL_STATE_E_EXEC = "E_EXEC"
@@ -1150,6 +1162,7 @@ class ActionGateClient:
         require_aaca_receipt: bool = False,
         aaca_seam_s5_binder: SeamS5ActionGateBinder | None = None,
         default_containment_level: ContainmentLevel | None = None,
+        open_weight_bundle: OpenWeightBundleSpec | None = None,
     ) -> None:
         self.rpc_url = rpc_url
         self.gate_address = gate_address
@@ -1184,6 +1197,7 @@ class ActionGateClient:
             if default_containment_level is not None
             else None
         )
+        self.open_weight_bundle: OpenWeightBundleSpec | None = open_weight_bundle
         self._nonce = int(starting_nonce)
         self.timeout_secs = float(timeout_secs)
         self.last_request_v2: dict[str, Any] | None = None
@@ -1520,6 +1534,9 @@ class ActionGateClient:
         enable_htn_step: bool | None = None,
         aaca_competence_receipt: AacaCompetenceReceiptRef | None = None,
         containment_level: ContainmentLevel | None = None,
+        open_weight_bundle: OpenWeightBundleSpec | None = None,
+        agency_threshold: AgencyThreshold = AgencyThreshold.ADVISORY,
+        evidential_anchoring: AttestedEvidentiaryAnchoring | None = None,
     ) -> ActionGateReceipt:
         """Executa a ação primitiva selecionada via `ActionGate.executeRequestV2` e retorna o recibo ancorado."""
         self._nonce += 1
