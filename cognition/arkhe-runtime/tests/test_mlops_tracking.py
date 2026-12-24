@@ -1361,10 +1361,14 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
         RayFineTuningPipeline,
     )
     from arkhe_runtime.independent_assurance import (
+        REASON_MISSING_ALGORITHM_CARD_V1,
         AssuranceGateStatus,
         PretrainingPromotionGate,
     )
-    from arkhe_runtime.model_artifact_manifest import ModelRegistryLifecycleError
+    from arkhe_runtime.model_artifact_manifest import (
+        ExpressivityClass,
+        ModelRegistryLifecycleError,
+    )
     from arkhe_runtime.pretraining_pipeline import PretrainingModelRegistry
     from arkhe_runtime.ray_executor import RayExecutorAdapter
 
@@ -1394,10 +1398,21 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
     )
 
     base_manifest = sign_model_artifact_manifest(
-        _sample_model_manifest(),
+        replace(_sample_model_manifest(), expressivity_class=ExpressivityClass.TC0),
         private_key_hex=priv_hex,
         signer_id="arkhe-base-signer",
         signed_at=RECORDED_AT,
+    )
+    (
+        algorithm_card,
+        gate_evidence_bundle,
+        epistemic_derivation,
+        negative_benchmark_report,
+    ) = _build_aaca_arch_g2_promotion_contracts(
+        dataset_seed_digest=f1_dataset_sha256,
+        evaluator_private_key_hex=priv_hex,
+        key_registry=key_registry,
+        recorded_at=RECORDED_AT,
     )
 
     # Stub Ray para exercitar o caminho backend='ray' sem depender de cluster externo
@@ -1569,6 +1584,8 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
             ),
             signing_private_key_hex=priv_hex,
             signer_id="arkhe-ft-signer",
+            algorithm_card=algorithm_card,
+            epistemic_derivation=epistemic_derivation,
             recorded_at=RECORDED_AT + 10,
         )
 
@@ -1625,19 +1642,40 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
         v0_formal_anchor_digest=_hex64("9"),
         signature_ref="sig:ed25519:h5-v2-mlops",
     )
+    # Sem AlgorithmCardV1 -> bloqueado fail-closed na promoção AACA (INV-ARKHE-09)
+    with pytest.raises(ModelRegistryLifecycleError) as exc_missing_card:
+        registry.promote(
+            result.manifest.model_id,
+            promotion_bundle=result.promotion_bundle,
+            actor_id="mlops-promoter",
+            weights_bytes=result.weights_bytes,
+            aibom_document=valid_aibom,
+            expected_dvc_manifest_sha256=expected_dvc_manifest,
+            now=RECORDED_AT + 19,
+        )
+    assert exc_missing_card.value.reason == REASON_MISSING_ALGORITHM_CARD_V1
+
     promo = registry.promote(
         result.manifest.model_id,
         promotion_bundle=result.promotion_bundle,
         actor_id="mlops-promoter",
         weights_bytes=result.weights_bytes,
         aibom_document=valid_aibom,
+        algorithm_card=algorithm_card,
+        gate_evidence_bundle=gate_evidence_bundle,
+        negative_benchmark_report=negative_benchmark_report,
         expected_dvc_manifest_sha256=expected_dvc_manifest,
         now=RECORDED_AT + 20,
     )
     assert promo.model_id == result.manifest.model_id
     assert promo.global_agi_validated is False
+    assert promo.algorithm_card_digest == algorithm_card.canonical_digest()
+    assert promo.derived_epistemic_state == epistemic_derivation.epistemic_state.value
+    assert promo.expressivity_class == ExpressivityClass.TC0.value
     resolved = registry.resolve(result.manifest.model_id, weights_bytes=result.weights_bytes)
     assert resolved.verified is True
+    assert resolved.negative_benchmark_report is not None
+    assert promo.negative_benchmark_digest == resolved.negative_benchmark_report.report_digest
 
 
 def test_mlops_drift_gate_enforces_algorithm_card_ece_conformal_and_derives_epistemic_state(
