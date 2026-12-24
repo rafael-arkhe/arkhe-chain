@@ -9,6 +9,8 @@
 //! 4. **COMP-G4:** emissão automática do evento [`EVENT_WINDOW_CLOSING`] ([`WindowClosingAlert`])
 //!    quando o P&D crítico estiver atrasado frente à concentração de fabricação.
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -220,7 +222,30 @@ pub struct TrlMaturityEntry {
 impl TrlMaturityEntry {
     /// Valida em modo fail-closed os invariantes de [`TrlMaturityEntry`] (`COMP-G3`).
     pub fn verify(&self) -> Result<(), ComputeAttestationError> {
+        if self.mechanism_id.is_empty() || self.mechanism_id.trim() != self.mechanism_id {
+            return Err(ComputeAttestationError::EmptyMechanismId);
+        }
+        if !(1..=9).contains(&self.trl_level) {
+            return Err(ComputeAttestationError::InvalidTrlLevel {
+                mechanism_id: self.mechanism_id.clone(),
+                trl_level: self.trl_level,
+            });
+        }
+        if self.threat_vector_summary.trim().is_empty() {
+            return Err(ComputeAttestationError::EmptyThreatVectorSummary {
+                mechanism_id: self.mechanism_id.clone(),
+            });
+        }
         Ok(())
+    }
+
+    const fn vulnerability_tag(&self) -> u8 {
+        match self.adversarial_vulnerability {
+            AdversarialVulnerabilityLevel::Low => 1,
+            AdversarialVulnerabilityLevel::Medium => 2,
+            AdversarialVulnerabilityLevel::High => 3,
+            AdversarialVulnerabilityLevel::Critical => 4,
+        }
     }
 }
 
@@ -249,6 +274,20 @@ impl ProofOfTrainingRecord {
     pub fn digest(&self) -> Digest32 {
         let mut hasher = Sha256::new();
         hasher.update(PROOF_OF_TRAINING_DOMAIN);
+        update_len_prefixed(&mut hasher, self.model_digest.as_bytes());
+        update_len_prefixed(&mut hasher, self.dataset_digest.as_bytes());
+        update_len_prefixed(&mut hasher, self.hyperparameters_digest.as_bytes());
+        hasher.update(self.declared_training_flops.to_le_bytes());
+        update_len_prefixed(&mut hasher, self.hardware_cluster_id.trim().as_bytes());
+        match self.tee_quote_digest {
+            Some(tee_digest) => {
+                hasher.update([1u8]);
+                update_len_prefixed(&mut hasher, tee_digest.as_bytes());
+            }
+            None => {
+                hasher.update([0u8]);
+            }
+        }
         let out: [u8; 32] = hasher.finalize().into();
         Digest32::from(out)
     }
@@ -257,9 +296,49 @@ impl ProofOfTrainingRecord {
     /// esperado e a exigência opcional de atestação TEE (`COMP-G2`).
     pub fn verify(
         &self,
-        _expected_model_digest: Digest32,
-        _require_tee_attestation: bool,
+        expected_model_digest: Digest32,
+        require_tee_attestation: bool,
     ) -> Result<(), ComputeAttestationError> {
+        if self.model_digest.is_zero() {
+            return Err(ComputeAttestationError::ZeroProofOfTrainingDigest {
+                field: "model_digest",
+            });
+        }
+        if self.model_digest != expected_model_digest {
+            return Err(ComputeAttestationError::ProofOfTrainingModelMismatch {
+                expected: expected_model_digest.to_hex(),
+                actual: self.model_digest.to_hex(),
+            });
+        }
+        if self.dataset_digest.is_zero() {
+            return Err(ComputeAttestationError::ZeroProofOfTrainingDigest {
+                field: "dataset_digest",
+            });
+        }
+        if self.hyperparameters_digest.is_zero() {
+            return Err(ComputeAttestationError::ZeroProofOfTrainingDigest {
+                field: "hyperparameters_digest",
+            });
+        }
+        if self.declared_training_flops == 0 {
+            return Err(ComputeAttestationError::ZeroDeclaredTrainingFlops);
+        }
+        if self.hardware_cluster_id.trim().is_empty() {
+            return Err(ComputeAttestationError::EmptyHardwareClusterId);
+        }
+        match self.tee_quote_digest {
+            Some(digest) if digest.is_zero() => {
+                return Err(ComputeAttestationError::ZeroProofOfTrainingDigest {
+                    field: "tee_quote_digest",
+                });
+            }
+            None if require_tee_attestation => {
+                return Err(ComputeAttestationError::MissingTeeAttestation {
+                    context: "proof_of_training.tee_quote_digest",
+                });
+            }
+            _ => {}
+        }
         Ok(())
     }
 }
@@ -301,6 +380,39 @@ impl ComputeMeteringReceipt {
     pub fn digest(&self) -> Digest32 {
         let mut hasher = Sha256::new();
         hasher.update(MTACE_COMPUTE_RECEIPT_DOMAIN);
+        update_len_prefixed(&mut hasher, self.receipt_id.trim().as_bytes());
+        update_len_prefixed(&mut hasher, self.mtace_targets.0.trim().as_bytes());
+        update_len_prefixed(&mut hasher, self.mtace_targets.1.trim().as_bytes());
+        update_len_prefixed(&mut hasher, self.model_digest.as_bytes());
+        match self.flops_consumed {
+            Some(flops) => {
+                hasher.update([1u8]);
+                hasher.update(flops.to_le_bytes());
+            }
+            None => {
+                hasher.update([0u8]);
+            }
+        }
+        update_len_prefixed(&mut hasher, self.chip_counter_attestation_digest.as_bytes());
+        hasher.update(self.metering_window_start_epoch.to_le_bytes());
+        hasher.update(self.metering_window_end_epoch.to_le_bytes());
+        match &self.proof_of_training {
+            Some(pot) => {
+                hasher.update([1u8]);
+                update_len_prefixed(&mut hasher, pot.digest().as_bytes());
+            }
+            None => {
+                hasher.update([0u8]);
+            }
+        }
+        let mech_count = u64::try_from(self.governance_mechanisms.len()).unwrap_or(u64::MAX);
+        hasher.update(mech_count.to_le_bytes());
+        for entry in &self.governance_mechanisms {
+            update_len_prefixed(&mut hasher, entry.mechanism_id.trim().as_bytes());
+            hasher.update([entry.trl_level, entry.vulnerability_tag()]);
+            update_len_prefixed(&mut hasher, entry.threat_vector_summary.trim().as_bytes());
+            hasher.update(entry.critical_rd_lag_months.to_le_bytes());
+        }
         let out: [u8; 32] = hasher.finalize().into();
         Digest32::from(out)
     }
@@ -316,10 +428,100 @@ impl ComputeMeteringReceipt {
     }
 
     /// Valida em modo fail-closed os requisitos `COMP-G1..G3` deste recibo MTACE.
-    pub fn verify(
-        &self,
-        _policy: &ComputeAttestationPolicy,
-    ) -> Result<(), ComputeAttestationError> {
+    pub fn verify(&self, policy: &ComputeAttestationPolicy) -> Result<(), ComputeAttestationError> {
+        if self.receipt_id.is_empty() || self.receipt_id.trim() != self.receipt_id {
+            return Err(ComputeAttestationError::EmptyReceiptId);
+        }
+
+        if (self.mtace_targets.0.as_str(), self.mtace_targets.1.as_str()) != MTACE_REQUIRED_TARGETS
+        {
+            return Err(ComputeAttestationError::InvalidMtaceTargets {
+                first: self.mtace_targets.0.clone(),
+                second: self.mtace_targets.1.clone(),
+            });
+        }
+
+        if self.model_digest.is_zero() {
+            return Err(ComputeAttestationError::ZeroModelDigest);
+        }
+
+        // COMP-G1: metering on-chip obrigatório e estritamente positivo.
+        let flops = match self.flops_consumed {
+            Some(0) => return Err(ComputeAttestationError::ZeroFlopsConsumed),
+            Some(v) => v,
+            None => return Err(ComputeAttestationError::MissingFlopsConsumed),
+        };
+        if let Some(ceiling) = policy.max_flops_ceiling {
+            if flops > ceiling {
+                return Err(ComputeAttestationError::FlopsCeilingExceeded {
+                    observed: flops,
+                    ceiling,
+                });
+            }
+        }
+
+        if self.chip_counter_attestation_digest.is_zero() {
+            return Err(ComputeAttestationError::ZeroChipCounterDigest);
+        }
+
+        if self.metering_window_end_epoch < self.metering_window_start_epoch {
+            return Err(ComputeAttestationError::InvalidMeteringWindow {
+                start_epoch: self.metering_window_start_epoch,
+                end_epoch: self.metering_window_end_epoch,
+            });
+        }
+
+        // COMP-G2: proof-of-training obrigatório para promoção de modelo.
+        match &self.proof_of_training {
+            Some(pot) => pot.verify(self.model_digest, policy.require_tee_attestation)?,
+            None if policy.require_proof_of_training => {
+                return Err(ComputeAttestationError::MissingProofOfTraining);
+            }
+            None => {}
+        }
+
+        // COMP-G3: taxonomia TRL e vulnerabilidade adversarial por mecanismo de governança.
+        if policy.require_trl_taxonomy && self.governance_mechanisms.is_empty() {
+            return Err(ComputeAttestationError::MissingTrlTaxonomy);
+        }
+        let mut seen_mechanisms = HashSet::with_capacity(self.governance_mechanisms.len());
+        for entry in &self.governance_mechanisms {
+            entry.verify()?;
+            if !seen_mechanisms.insert(entry.mechanism_id.as_str()) {
+                return Err(ComputeAttestationError::DuplicateMechanismId {
+                    mechanism_id: entry.mechanism_id.clone(),
+                });
+            }
+            if let Some(min_trl) = policy.min_trl_for_promotion {
+                if entry.trl_level < min_trl {
+                    return Err(ComputeAttestationError::TrlBelowPolicyMinimum {
+                        mechanism_id: entry.mechanism_id.clone(),
+                        observed: entry.trl_level,
+                        minimum: min_trl,
+                    });
+                }
+            }
+        }
+
+        // Vínculo opcional/obrigatório de report_data TEE.
+        match self.report_data {
+            Some(observed) => {
+                let expected = self.derive_report_data();
+                if observed != expected {
+                    return Err(ComputeAttestationError::ReportDataMismatch {
+                        expected: expected.to_hex(),
+                        observed: observed.to_hex(),
+                    });
+                }
+            }
+            None if policy.require_tee_attestation => {
+                return Err(ComputeAttestationError::MissingTeeAttestation {
+                    context: "compute_metering_receipt.report_data",
+                });
+            }
+            None => {}
+        }
+
         Ok(())
     }
 }
@@ -393,18 +595,247 @@ pub struct WindowClosingAlert {
 /// Avalia se o recibo MTACE e o snapshot de concentração de fabricação disparam o alerta
 /// automático [`EVENT_WINDOW_CLOSING`] (`COMP-G4`).
 pub fn evaluate_window_closing_alert(
-    _receipt: &ComputeMeteringReceipt,
-    _snapshot: &FabConcentrationSnapshot,
+    receipt: &ComputeMeteringReceipt,
+    snapshot: &FabConcentrationSnapshot,
 ) -> Result<Option<WindowClosingAlert>, ComputeAttestationError> {
+    if snapshot.top_fab_share_bps > 10_000 {
+        return Err(ComputeAttestationError::InvalidBasisPoints {
+            field: "top_fab_share_bps",
+            value: snapshot.top_fab_share_bps,
+        });
+    }
+    if snapshot.concentration_threshold_bps > 10_000 {
+        return Err(ComputeAttestationError::InvalidBasisPoints {
+            field: "concentration_threshold_bps",
+            value: snapshot.concentration_threshold_bps,
+        });
+    }
+
+    let max_mechanism_lag = receipt
+        .governance_mechanisms
+        .iter()
+        .map(|entry| entry.critical_rd_lag_months)
+        .max()
+        .unwrap_or(0);
+    let effective_rd_lag = snapshot.critical_rd_lag_months.max(max_mechanism_lag);
+
+    if snapshot.top_fab_share_bps >= snapshot.concentration_threshold_bps
+        && effective_rd_lag > snapshot.max_acceptable_rd_lag_months
+    {
+        let lagged_mechanisms: Vec<String> = receipt
+            .governance_mechanisms
+            .iter()
+            .filter(|entry| {
+                entry.critical_rd_lag_months > snapshot.max_acceptable_rd_lag_months
+                    || (entry.trl_level <= 4
+                        && matches!(
+                            entry.adversarial_vulnerability,
+                            AdversarialVulnerabilityLevel::High
+                                | AdversarialVulnerabilityLevel::Critical
+                        ))
+            })
+            .map(|entry| entry.mechanism_id.clone())
+            .collect();
+
+        let reason = format!(
+            "P&D crítico atrasado ({effective_rd_lag} meses > limite {} meses) frente à concentração de fabricação ({} bps >= {} bps)",
+            snapshot.max_acceptable_rd_lag_months,
+            snapshot.top_fab_share_bps,
+            snapshot.concentration_threshold_bps,
+        );
+
+        return Ok(Some(WindowClosingAlert {
+            event_type: EVENT_WINDOW_CLOSING.to_string(),
+            receipt_id: receipt.receipt_id.clone(),
+            top_fab_share_bps: snapshot.top_fab_share_bps,
+            max_rd_lag_months: effective_rd_lag,
+            lagged_mechanisms,
+            reason,
+        }));
+    }
+
     Ok(None)
 }
 
 /// Valida um recibo MTACE para promoção de modelo (`COMP-G1..G3`) e avalia a emissão automática
 /// do alerta `WINDOW_CLOSING` (`COMP-G4`).
 pub fn verify_model_promotion_receipt(
-    _receipt: &ComputeMeteringReceipt,
-    _policy: &ComputeAttestationPolicy,
-    _fab_snapshot: Option<&FabConcentrationSnapshot>,
+    receipt: &ComputeMeteringReceipt,
+    policy: &ComputeAttestationPolicy,
+    fab_snapshot: Option<&FabConcentrationSnapshot>,
 ) -> Result<Option<WindowClosingAlert>, ComputeAttestationError> {
-    Ok(None)
+    receipt.verify(policy)?;
+    let Some(snapshot) = fab_snapshot else {
+        return Ok(None);
+    };
+    let alert = evaluate_window_closing_alert(receipt, snapshot)?;
+    if policy.block_on_window_closing {
+        if let Some(ref triggered) = alert {
+            return Err(ComputeAttestationError::WindowClosingBlocked {
+                reason: triggered.reason.clone(),
+            });
+        }
+    }
+    Ok(alert)
+}
+
+fn update_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
+    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    hasher.update(len.to_le_bytes());
+    hasher.update(bytes);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_digest(byte: u8) -> Digest32 {
+        Digest32::from([byte; 32])
+    }
+
+    fn sample_receipt() -> ComputeMeteringReceipt {
+        let model_digest = sample_digest(0x21);
+        let mut receipt = ComputeMeteringReceipt {
+            receipt_id: "mtace-unit-0001".to_string(),
+            mtace_targets: ("H4".to_string(), "FS".to_string()),
+            model_digest,
+            flops_consumed: Some(1_000_000_000_000u128),
+            chip_counter_attestation_digest: sample_digest(0x22),
+            metering_window_start_epoch: 1_800_000_000,
+            metering_window_end_epoch: 1_800_000_600,
+            proof_of_training: Some(ProofOfTrainingRecord {
+                model_digest,
+                dataset_digest: sample_digest(0x23),
+                hyperparameters_digest: sample_digest(0x24),
+                declared_training_flops: 50_000_000_000_000u128,
+                hardware_cluster_id: "cluster-tee-01".to_string(),
+                tee_quote_digest: Some(sample_digest(0x25)),
+            }),
+            governance_mechanisms: vec![TrlMaturityEntry {
+                mechanism_id: "on_chip_metering".to_string(),
+                trl_level: 6,
+                adversarial_vulnerability: AdversarialVulnerabilityLevel::Medium,
+                threat_vector_summary: "risco de adulteração de firmware fora do enclave"
+                    .to_string(),
+                critical_rd_lag_months: 8,
+            }],
+            report_data: None,
+        };
+        receipt.report_data = Some(receipt.derive_report_data());
+        receipt
+    }
+
+    #[test]
+    fn rejects_invalid_mtace_targets_and_inverted_window() {
+        let policy = ComputeAttestationPolicy::default();
+
+        let mut bad_targets = sample_receipt();
+        bad_targets.mtace_targets = ("H4".to_string(), "UNKNOWN".to_string());
+        bad_targets.report_data = Some(bad_targets.derive_report_data());
+        assert!(matches!(
+            bad_targets.verify(&policy),
+            Err(ComputeAttestationError::InvalidMtaceTargets { .. })
+        ));
+
+        let mut inverted = sample_receipt();
+        inverted.metering_window_start_epoch = 200;
+        inverted.metering_window_end_epoch = 100;
+        inverted.report_data = Some(inverted.derive_report_data());
+        assert!(matches!(
+            inverted.verify(&policy),
+            Err(ComputeAttestationError::InvalidMeteringWindow { .. })
+        ));
+    }
+
+    #[test]
+    fn enforces_tee_attestation_and_report_data_binding() {
+        let tee_policy = ComputeAttestationPolicy {
+            require_tee_attestation: true,
+            ..ComputeAttestationPolicy::default()
+        };
+
+        let mut no_report_data = sample_receipt();
+        no_report_data.report_data = None;
+        assert!(matches!(
+            no_report_data.verify(&tee_policy),
+            Err(ComputeAttestationError::MissingTeeAttestation {
+                context: "compute_metering_receipt.report_data"
+            })
+        ));
+
+        let mut tampered_rd = sample_receipt();
+        tampered_rd.report_data = Some(ReportData64::from([0xffu8; 64]));
+        assert!(matches!(
+            tampered_rd.verify(&tee_policy),
+            Err(ComputeAttestationError::ReportDataMismatch { .. })
+        ));
+
+        let mut no_pot_tee = sample_receipt();
+        no_pot_tee
+            .proof_of_training
+            .as_mut()
+            .unwrap()
+            .tee_quote_digest = None;
+        no_pot_tee.report_data = Some(no_pot_tee.derive_report_data());
+        assert!(matches!(
+            no_pot_tee.verify(&tee_policy),
+            Err(ComputeAttestationError::MissingTeeAttestation {
+                context: "proof_of_training.tee_quote_digest"
+            })
+        ));
+    }
+
+    #[test]
+    fn rejects_duplicate_mechanism_trl_below_minimum_and_invalid_bps() {
+        let mut dup = sample_receipt();
+        let entry = dup.governance_mechanisms[0].clone();
+        dup.governance_mechanisms.push(entry);
+        dup.report_data = Some(dup.derive_report_data());
+        assert!(matches!(
+            dup.verify(&ComputeAttestationPolicy::default()),
+            Err(ComputeAttestationError::DuplicateMechanismId { .. })
+        ));
+
+        let strict_trl_policy = ComputeAttestationPolicy {
+            min_trl_for_promotion: Some(7),
+            ..ComputeAttestationPolicy::default()
+        };
+        assert!(matches!(
+            sample_receipt().verify(&strict_trl_policy),
+            Err(ComputeAttestationError::TrlBelowPolicyMinimum {
+                observed: 6,
+                minimum: 7,
+                ..
+            })
+        ));
+
+        let bad_snapshot = FabConcentrationSnapshot {
+            top_fab_share_bps: 10_001,
+            concentration_threshold_bps: 7_000,
+            critical_rd_lag_months: 15,
+            max_acceptable_rd_lag_months: 12,
+        };
+        assert!(matches!(
+            evaluate_window_closing_alert(&sample_receipt(), &bad_snapshot),
+            Err(ComputeAttestationError::InvalidBasisPoints {
+                field: "top_fab_share_bps",
+                value: 10_001
+            })
+        ));
+    }
+
+    #[test]
+    fn enforces_flops_ceiling() {
+        let policy = ComputeAttestationPolicy {
+            max_flops_ceiling: Some(500_000_000_000u128),
+            ..ComputeAttestationPolicy::default()
+        };
+        assert!(matches!(
+            sample_receipt().verify(&policy),
+            Err(ComputeAttestationError::FlopsCeilingExceeded {
+                observed: 1_000_000_000_000,
+                ceiling: 500_000_000_000
+            })
+        ));
+    }
 }
