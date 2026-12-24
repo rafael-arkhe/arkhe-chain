@@ -505,11 +505,36 @@ def validate_checkpoint_and_sidecar(
     require_lean_kernel: bool = False,
     require_certificate: bool = False,
 ) -> dict[str, Any]:
-    """Valida um checkpoint .npz e seu sidecar *_metadata.json."""
+    """Valida um checkpoint .npz e seu sidecar *_metadata.json (fail-closed contra pickle)."""
+    for suffix in npz_path.suffixes:
+        if suffix.lower() in {".pkl", ".pickle", ".dill", ".joblib", ".cloudpickle"}:
+            raise ArtifactValidationError(
+                f"FAIL_CLOSED: checkpoint pickle proibido ({suffix.lower()}): {npz_path}"
+            )
     if not npz_path.exists():
         raise ArtifactValidationError(f"Checkpoint ausente: {npz_path}")
 
-    with np.load(npz_path) as raw:
+    try:
+        from arkhe_runtime.artifact_security_validation import (
+            PickleDeserializationBlockedError,
+            assert_not_pickle_artifact,
+        )
+
+        try:
+            assert_not_pickle_artifact(path=npz_path)
+        except PickleDeserializationBlockedError as exc:
+            raise ArtifactValidationError(
+                f"FAIL_CLOSED: payload pickle detectado no checkpoint ({exc.reason}): {npz_path}"
+            ) from exc
+    except ImportError:
+        with npz_path.open("rb") as fh:
+            head = fh.read(4)
+        if len(head) >= 2 and head[0] == 0x80 and 2 <= head[1] <= 15:
+            raise ArtifactValidationError(
+                f"FAIL_CLOSED: magic bytes de pickle protocol {head[1]} detectados em {npz_path}"
+            )
+
+    with np.load(npz_path, allow_pickle=False) as raw:
         keys = set(raw.files)
         if keys != EXPECTED_NPZ_KEYS:
             missing = sorted(EXPECTED_NPZ_KEYS - keys)

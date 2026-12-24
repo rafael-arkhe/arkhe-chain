@@ -521,6 +521,14 @@ function EquipeContent() {
     const file = event.target.files?.[0];
     event.target.value = '';
     if (!file) return;
+    if (file.size === 0) {
+      setBatchDrawerError('O arquivo CSV selecionado está vazio.');
+      return;
+    }
+    if (file.size > 512 * 1024) {
+      setBatchDrawerError('O arquivo CSV selecionado excede o limite de 512 KB.');
+      return;
+    }
     try {
       const content = await file.text();
       setBulkInputText(content);
