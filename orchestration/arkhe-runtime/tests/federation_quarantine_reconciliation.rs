@@ -289,6 +289,12 @@ async fn test_partial_peer_failure_persists_reconciliation_required_across_resta
         hub_verifying_key: rt_key_a.verifying_key(),
     };
 
+    let workload_b = arkhe_federation_proto::WorkloadIdentityBinding {
+        workload_id: "arkhe-runtime:hub-b".into(),
+        binary_sha256: vec![0x91u8; 32],
+        trusted_base_manifest_digest: vec![0x92u8; 32],
+        compiler_version: "rustc-1.100.1".into(),
+    };
     let cfg_b = FederationConfig {
         instance_id: "hub-b".into(),
         region_id: "eu-west-1".into(),
@@ -308,6 +314,8 @@ async fn test_partial_peer_failure_persists_reconciliation_required_across_resta
         seam_s7: None,
         fleet_ood_reporter: None,
         cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
+        local_workload_identity: Some(workload_b.clone()),
+        trusted_workloads: vec![workload_b],
     };
     let coord_b = FederationCoordinator::try_new_production(cfg_b, None)
         .expect("hub-b deve inicializar em modo produção");
@@ -319,6 +327,12 @@ async fn test_partial_peer_failure_persists_reconciliation_required_across_resta
         .unwrap();
 
     // 2. Configura coordenador `hub-a` com 2 peers obrigatórios: `hub-b` (online) e `hub-c` (offline).
+    let workload_a = arkhe_federation_proto::WorkloadIdentityBinding {
+        workload_id: "arkhe-runtime:hub-a".into(),
+        binary_sha256: vec![0x93u8; 32],
+        trusted_base_manifest_digest: vec![0x94u8; 32],
+        compiler_version: "rustc-1.100.1".into(),
+    };
     let cfg_a = FederationConfig {
         instance_id: "hub-a".into(),
         region_id: "us-east-1".into(),
@@ -355,6 +369,8 @@ async fn test_partial_peer_failure_persists_reconciliation_required_across_resta
         seam_s7: None,
         fleet_ood_reporter: None,
         cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
+        local_workload_identity: Some(workload_a.clone()),
+        trusted_workloads: vec![workload_a],
     };
     let coord_a = FederationCoordinator::try_new_production(cfg_a.clone(), None)
         .expect("hub-a deve inicializar em modo produção");
@@ -524,6 +540,12 @@ async fn test_partial_peer_failure_persists_reconciliation_required_across_resta
     );
 
     // 5. Religa `hub-c` no endereço esperado e executa reconciliação -> `ReconciliationRequired -> Commit`.
+    let workload_c = arkhe_federation_proto::WorkloadIdentityBinding {
+        workload_id: "arkhe-runtime:hub-c".into(),
+        binary_sha256: vec![0x95u8; 32],
+        trusted_base_manifest_digest: vec![0x96u8; 32],
+        compiler_version: "rustc-1.100.1".into(),
+    };
     let cfg_c = FederationConfig {
         instance_id: "hub-c".into(),
         region_id: "ap-south-1".into(),
@@ -543,6 +565,8 @@ async fn test_partial_peer_failure_persists_reconciliation_required_across_resta
         seam_s7: None,
         fleet_ood_reporter: None,
         cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
+        local_workload_identity: Some(workload_c.clone()),
+        trusted_workloads: vec![workload_c],
     };
     let coord_c = FederationCoordinator::try_new_production(cfg_c, None)
         .expect("hub-c deve inicializar para reconciliação");
@@ -714,6 +738,12 @@ async fn test_current_thread_quarantine_apply_and_reconcile_nonblocking_and_dura
     };
 
     // Sobe peer `hub-b` no mesmo runtime `current_thread`.
+    let workload_b_ct = arkhe_federation_proto::WorkloadIdentityBinding {
+        workload_id: "arkhe-runtime:hub-b-ct".into(),
+        binary_sha256: vec![0x97u8; 32],
+        trusted_base_manifest_digest: vec![0x98u8; 32],
+        compiler_version: "rustc-1.100.1".into(),
+    };
     let cfg_b = FederationConfig {
         instance_id: "hub-b".into(),
         region_id: "eu-west-1".into(),
@@ -733,6 +763,8 @@ async fn test_current_thread_quarantine_apply_and_reconcile_nonblocking_and_dura
         seam_s7: None,
         fleet_ood_reporter: None,
         cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
+        local_workload_identity: Some(workload_b_ct.clone()),
+        trusted_workloads: vec![workload_b_ct],
     };
     let coord_b = FederationCoordinator::try_new_production(cfg_b.clone(), None)
         .expect("hub-b deve inicializar em modo produção");
@@ -743,6 +775,12 @@ async fn test_current_thread_quarantine_apply_and_reconcile_nonblocking_and_dura
         .unwrap()
         .unwrap();
 
+    let workload_a_ct = arkhe_federation_proto::WorkloadIdentityBinding {
+        workload_id: "arkhe-runtime:hub-a-ct".into(),
+        binary_sha256: vec![0x99u8; 32],
+        trusted_base_manifest_digest: vec![0x9au8; 32],
+        compiler_version: "rustc-1.100.1".into(),
+    };
     let cfg_a = FederationConfig {
         instance_id: "hub-a".into(),
         region_id: "us-east-1".into(),
@@ -769,6 +807,8 @@ async fn test_current_thread_quarantine_apply_and_reconcile_nonblocking_and_dura
         seam_s7: None,
         fleet_ood_reporter: None,
         cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
+        local_workload_identity: Some(workload_a_ct.clone()),
+        trusted_workloads: vec![workload_a_ct],
     };
     let coord_a = FederationCoordinator::try_new_production(cfg_a.clone(), None)
         .expect("hub-a deve inicializar em modo produção");
@@ -1200,6 +1240,12 @@ async fn quarantine_fanout_reuses_persistent_mtls_pool_and_retries_transient_pee
 
     // 3. Sobe coordenador `hub-a` com `spawn_quarantine_grpc_server` (aplicando MtlsServerResilienceConfig).
     let audit_path_a = tmp_dir.join("hub_a_pool_retry_audit.ndjson");
+    let workload_a_retry = arkhe_federation_proto::WorkloadIdentityBinding {
+        workload_id: "arkhe-runtime:hub-a-retry".into(),
+        binary_sha256: vec![0x9bu8; 32],
+        trusted_base_manifest_digest: vec![0x9cu8; 32],
+        compiler_version: "rustc-1.100.1".into(),
+    };
     let cfg_a = FederationConfig {
         instance_id: "hub-a".into(),
         region_id: "us-east-1".into(),
@@ -1226,6 +1272,8 @@ async fn quarantine_fanout_reuses_persistent_mtls_pool_and_retries_transient_pee
         seam_s7: None,
         fleet_ood_reporter: None,
         cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
+        local_workload_identity: Some(workload_a_retry.clone()),
+        trusted_workloads: vec![workload_a_retry],
     };
     let coord_a = FederationCoordinator::try_new_production(cfg_a, None)
         .expect("hub-a deve inicializar em modo produção");
