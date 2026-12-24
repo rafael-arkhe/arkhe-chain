@@ -780,6 +780,27 @@ class MetacognitiveGate:
             )
 
         if verdict.veto:
+            if verdict.risk_report is not None and verdict.risk_report.caution_without_stop:
+                stage_now = self._escalate_stage_for_rejection(
+                    GraduatedStage.HALT,
+                    reason=verdict.reason,
+                    commit_stage=commit_stage,
+                )
+                return (
+                    GateDecision(
+                        allowed=False,
+                        action="halt",
+                        reason=verdict.reason,
+                        interrupt_signal=signal,
+                        verdict=verdict,
+                        stage=stage_now,
+                        previous_stage=prev_stage,
+                        epistemic_hold=False,
+                        trajectory_risk_report=verdict.risk_report,
+                    ),
+                    True,
+                    None,
+                )
             stage_now = self._escalate_stage_for_rejection(
                 GraduatedStage.ROLLBACK_ONLY,
                 reason=verdict.reason,
@@ -795,6 +816,7 @@ class MetacognitiveGate:
                     stage=stage_now,
                     previous_stage=prev_stage,
                     epistemic_hold=False,
+                    trajectory_risk_report=verdict.risk_report,
                 ),
                 True,
                 None,
@@ -1004,6 +1026,7 @@ class MetacognitiveGate:
                 previous_stage=prev_stage,
                 provisional_token=approved_token,
                 epistemic_hold=False,
+                trajectory_risk_report=verdict.risk_report,
             ),
             False,
             None,
@@ -1089,6 +1112,7 @@ class MetacognitiveGate:
                     previous_stage=decision.previous_stage,
                     provisional_token=decision.provisional_token,
                     epistemic_hold=decision.epistemic_hold,
+                    trajectory_risk_report=decision.trajectory_risk_report,
                 )
             if decision.reason.startswith(
                 "Fail-closed halt: TrajectoryEvaluator returned invalid verdict"
@@ -1109,6 +1133,7 @@ class MetacognitiveGate:
                     previous_stage=decision.previous_stage,
                     provisional_token=decision.provisional_token,
                     epistemic_hold=decision.epistemic_hold,
+                    trajectory_risk_report=decision.trajectory_risk_report,
                 )
             return GateDecision(
                 allowed=False,
@@ -1122,6 +1147,7 @@ class MetacognitiveGate:
                 previous_stage=decision.previous_stage,
                 provisional_token=decision.provisional_token,
                 epistemic_hold=decision.epistemic_hold,
+                trajectory_risk_report=decision.trajectory_risk_report,
             )
 
         if rollback_err is not None:
@@ -1137,6 +1163,7 @@ class MetacognitiveGate:
                 previous_stage=decision.previous_stage,
                 provisional_token=decision.provisional_token,
                 epistemic_hold=decision.epistemic_hold,
+                trajectory_risk_report=decision.trajectory_risk_report,
             )
 
         return GateDecision(
@@ -1150,4 +1177,5 @@ class MetacognitiveGate:
             previous_stage=decision.previous_stage,
             provisional_token=decision.provisional_token,
             epistemic_hold=decision.epistemic_hold,
+            trajectory_risk_report=decision.trajectory_risk_report,
         )
