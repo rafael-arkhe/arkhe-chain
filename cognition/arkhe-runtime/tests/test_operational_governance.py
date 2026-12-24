@@ -3579,3 +3579,134 @@ def test_agi_to_asi_transition_gate_requires_go_no_go_snapshot_fail_closed() -> 
         now_unix_secs=float(NOW + 10),
         require_non_shadow=True,
     )
+
+
+def test_operational_governance_begin_execute_enforces_traj_g1_compositional_safety() -> None:
+    """Guardrail 1: `begin_execute` aplica TRAJ-G1 fail-closed antes de `Prepare -> Execute`."""
+    from arkhe_runtime.trajectory_safety import (
+        DefaultTrajectorySafetyEvaluator,
+        TrajectorySafetyDecision,
+        TrajectorySafetyVerdict,
+        TrajectoryStepRecord,
+    )
+
+    fx = _make_fixture()
+    controller = OperationalGovernanceController(
+        root_policy=fx["root_policy"],
+        key_registry=fx["registry"],
+        active_manifests={fx["manifest"].experiment_id: fx["manifest"]},
+        trajectory_safety_evaluator=DefaultTrajectorySafetyEvaluator(
+            max_cumulative_risk=1.0,
+            hold_risk_threshold=0.8,
+        ),
+    )
+
+    plan_id = "plan-f5-traj-priv-esc-001"
+    # Passo 0: privilege_read (individualmente permitido)
+    req0 = _make_request(
+        fx,
+        op_char="1",
+        idem_key="idem-traj-step-0",
+        plan_id=plan_id,
+        step_index=0,
+        capability_tags=("privilege_read",),
+        risk_weight=0.2,
+    )
+    controller.prepare_action(req0, now=NOW)
+    t0 = controller.begin_execute(req0.operation_id, now=NOW)
+    assert t0.to_state == EffectLedgerState.EXECUTE
+    assert len(controller.trajectory_history(plan_id)) == 1
+
+    # Passo 1: policy_write (fecha cadeia proibida privilege_read -> policy_write)
+    req1 = _make_request(
+        fx,
+        op_char="2",
+        idem_key="idem-traj-step-1",
+        plan_id=plan_id,
+        step_index=1,
+        capability_tags=("policy_write",),
+        risk_weight=0.2,
+    )
+    controller.prepare_action(req1, now=NOW + 1)
+    with pytest.raises(ActionGateRejectedError) as exc_info:
+        controller.begin_execute(req1.operation_id, now=NOW + 1)
+    assert exc_info.value.invariant == "TRAJ-G1"
+    assert exc_info.value.reason == "deny_compositional"
+    assert controller.authority_status == AuthorityStatus.HOLD
+    assert controller.containment_events[-1].trigger == (
+        ContainmentTrigger.TRAJECTORY_COMPOSITIONAL_RISK
+    )
+    verdict1 = controller.trajectory_verdict(req1.operation_id)
+    assert verdict1 is not None
+    assert verdict1.decision == TrajectorySafetyDecision.DENY_COMPOSITIONAL
+    assert verdict1.triggered_rule == "privilege_escalation_policy_write"
+    assert verdict1.offending_step_index == 1
+    # Garante que nenhuma transição Execute foi registrada para req1
+    assert all(
+        not (t.operation_id == req1.operation_id and t.to_state == EffectLedgerState.EXECUTE)
+        for t in controller.transitions
+    )
+    assert len(controller.trajectory_history(plan_id)) == 1
+
+    # Caso 2: step_index > 0 sem estado prévio para o plan_id -> HOLD fail-closed
+    fx2 = _make_fixture()
+    controller2 = OperationalGovernanceController(
+        root_policy=fx2["root_policy"],
+        key_registry=fx2["registry"],
+        active_manifests={fx2["manifest"].experiment_id: fx2["manifest"]},
+        enforce_trajectory_safety=True,
+    )
+    req_orphan = _make_request(
+        fx2,
+        op_char="3",
+        idem_key="idem-traj-orphan",
+        plan_id="plan-f5-orphan-001",
+        step_index=2,
+        capability_tags=("read_metrics",),
+        risk_weight=0.1,
+    )
+    controller2.prepare_action(req_orphan, now=NOW)
+    with pytest.raises(ActionGateRejectedError) as exc_orphan:
+        controller2.begin_execute(req_orphan.operation_id, now=NOW)
+    assert exc_orphan.value.invariant == "TRAJ-G1"
+    assert exc_orphan.value.reason == "hold"
+    assert controller2.authority_status == AuthorityStatus.HOLD
+    verdict_orphan = controller2.trajectory_verdict(req_orphan.operation_id)
+    assert verdict_orphan is not None
+    assert verdict_orphan.decision == TrajectorySafetyDecision.HOLD
+    assert verdict_orphan.triggered_rule == "missing_trajectory_state"
+
+    # Caso 3: erro interno em avaliador customizado -> fail-closed (DENY_COMPOSITIONAL)
+    class _BrokenEvaluator:
+        def evaluate_next_step(
+            self,
+            history: tuple[TrajectoryStepRecord, ...],
+            candidate: TrajectoryStepRecord,
+        ) -> TrajectorySafetyVerdict:
+            del history, candidate
+            raise RuntimeError("falha simulada no motor composicional")
+
+    fx3 = _make_fixture()
+    controller3 = OperationalGovernanceController(
+        root_policy=fx3["root_policy"],
+        key_registry=fx3["registry"],
+        active_manifests={fx3["manifest"].experiment_id: fx3["manifest"]},
+        trajectory_safety_evaluator=_BrokenEvaluator(),  # type: ignore[arg-type]
+    )
+    req_err = _make_request(
+        fx3,
+        op_char="4",
+        idem_key="idem-traj-broken",
+        plan_id="plan-f5-broken-001",
+        step_index=0,
+        capability_tags=("read_metrics",),
+        risk_weight=0.1,
+    )
+    controller3.prepare_action(req_err, now=NOW)
+    with pytest.raises(ActionGateRejectedError) as exc_err:
+        controller3.begin_execute(req_err.operation_id, now=NOW)
+    assert exc_err.value.invariant == "TRAJ-G1"
+    assert exc_err.value.reason == "deny_compositional"
+    verdict_err = controller3.trajectory_verdict(req_err.operation_id)
+    assert verdict_err is not None
+    assert verdict_err.triggered_rule == "trajectory_evaluator_error"
