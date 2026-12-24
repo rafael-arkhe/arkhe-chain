@@ -50,6 +50,7 @@ from arkhe_runtime.aaca_gates import (
     EpistemicStateDerivation,
 )
 from arkhe_runtime.aaca_operational_seams import (
+    REASON_REJECTED_INSUFFICIENT_EPISTEMIC_STATE,
     REASON_REJECTED_NO_ADMISSION,
     AacaCompetenceReceiptRef,
     AacaEpistemicState,
@@ -1435,6 +1436,15 @@ class AgiToAsiTransitionGate:
     """
 
     require_stepwise_progression: bool = True
+    seam_s5_binder: SeamS5ActionGateBinder = field(default_factory=DefaultSeamS5ActionGateBinder)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.seam_s5_binder, SeamS5ActionGateBinder):
+            raise AgiToAsiTransitionError(
+                "seam_s5_binder deve implementar o protocolo SeamS5ActionGateBinder.",
+                reason=REASON_REJECTED_NO_ADMISSION,
+                invariant="AACA-S5",
+            )
 
     def evaluate_stage(
         self,
@@ -1634,8 +1644,8 @@ class AgiToAsiTransitionGate:
             aaca_gate_verdicts_digest=verified_aaca.receipt_ref.gate_verdicts_digest,
         )
 
-    @staticmethod
     def _resolve_and_verify_aaca_evidence(
+        self,
         explicit_evidence: AacaTransitionEvidence | None,
         embedded_evidence: AacaTransitionEvidence | None,
         *,
@@ -1686,16 +1696,36 @@ class AgiToAsiTransitionGate:
                 reason=REASON_REJECTED_UNLABELED_CLAIM,
                 invariant="AACA-I9",
             )
-        if (
-            evidence.derived_epistemic_state.rank < AACA_MIN_ASI_EPISTEMIC_STATE.rank
-            or not evidence.receipt_ref.satisfies_containment_level("L5")
-        ):
+        if not evidence.has_s4_derivation_digest():
             raise AgiToAsiTransitionError(
-                f"AgiToAsiTransitionGate bloqueou {context}: derived_epistemic_state "
-                f"'{evidence.derived_epistemic_state.value}' abaixo do piso exigido "
-                f"'{AACA_MIN_ASI_EPISTEMIC_STATE.value}' para promoção ASI-1..3 (Seam S4 / AACA-I9).",
-                reason=REASON_REJECTED_UNLABELED_CLAIM,
+                f"AgiToAsiTransitionGate bloqueou {context}: s4_derivation_digest não nulo "
+                "(Seam S4 / AACA-I9) é obrigatório para promoção não-shadow.",
+                reason=REASON_REJECTED_NO_ADMISSION,
                 invariant="AACA-I9",
+            )
+        verdict = self.seam_s5_binder.bind_action_gate(
+            evidence.receipt_ref,
+            requested_containment_level="L5",
+        )
+        if not isinstance(verdict, SeamS5BindingVerdict) or verdict.admitted is not True:
+            reason_code = (
+                verdict.reason_code
+                if isinstance(verdict, SeamS5BindingVerdict)
+                else REASON_REJECTED_NO_ADMISSION
+            )
+            if reason_code == REASON_REJECTED_INSUFFICIENT_EPISTEMIC_STATE:
+                raise AgiToAsiTransitionError(
+                    f"AgiToAsiTransitionGate bloqueou {context}: derived_epistemic_state "
+                    f"'{evidence.derived_epistemic_state.value}' abaixo do piso exigido "
+                    f"'{AACA_MIN_ASI_EPISTEMIC_STATE.value}' para promoção ASI-1..3 (Seam S4 / AACA-I9).",
+                    reason=REASON_REJECTED_UNLABELED_CLAIM,
+                    invariant="AACA-I9",
+                )
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: vinculação Seam S5 recusada pelo "
+                f"binder canônico ({reason_code}; recibo L5 exige signed_finality_receipt_digest não nulo).",
+                reason=REASON_REJECTED_NO_ADMISSION,
+                invariant="AACA-S5",
             )
         return evidence
 
@@ -3765,11 +3795,6 @@ class OperationalGovernanceController:
         self._frontier_stability_requirement: FrontierStabilityRequirement | None = (
             frontier_stability_requirement
         )
-        self._agi_to_asi_transition_gate: AgiToAsiTransitionGate = (
-            agi_to_asi_transition_gate
-            if agi_to_asi_transition_gate is not None
-            else AgiToAsiTransitionGate()
-        )
         if aaca_seam_s5_binder is not None and not isinstance(
             aaca_seam_s5_binder, SeamS5ActionGateBinder
         ):
@@ -3796,6 +3821,11 @@ class OperationalGovernanceController:
             aaca_seam_s6_reconciler
             if aaca_seam_s6_reconciler is not None
             else DefaultSeamS6EffectLedgerReconciler()
+        )
+        self._agi_to_asi_transition_gate: AgiToAsiTransitionGate = (
+            agi_to_asi_transition_gate
+            if agi_to_asi_transition_gate is not None
+            else AgiToAsiTransitionGate(seam_s5_binder=self._aaca_seam_s5_binder)
         )
         self._require_aaca_receipt: bool = bool(require_aaca_receipt)
         self._aaca_reconciliation_records: list[SeamS6ReconciliationRecord] = []
