@@ -207,7 +207,7 @@ pub struct PhotonicRejection {
     /// Detalhe diagnóstico da rejeição.
     pub detail: String,
     /// Evento de escalonamento Ring 6 associado, quando aplicável (`REJECTED_LINK_DEGRADATION`).
-    pub escalation: Option<Ring6EscalationEvent>,
+    pub escalation: Option<Box<Ring6EscalationEvent>>,
 }
 
 impl PhotonicRejection {
@@ -234,7 +234,7 @@ impl PhotonicRejection {
         Self {
             code: REJECTED_LINK_DEGRADATION,
             detail: detail.into(),
-            escalation: Some(escalation),
+            escalation: Some(Box::new(escalation)),
         }
     }
 }

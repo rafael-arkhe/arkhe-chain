@@ -193,10 +193,10 @@ async fn test_io_fingerprint_mismatch_rejected_and_valid_reconciled_in_h5() {
     let root_1 = committer.root().expect("raiz MMR válida");
     let proof_1 = committer.prove(leaf_idx_1).expect("prova MMR válida");
     mmr::verify(
-        &root_1,
+        receipt_1.committed_hash.as_bytes(),
         &proof_1,
         committer.leaf_count(),
-        receipt_1.committed_hash.as_bytes(),
+        &root_1,
     )
     .expect("prova MMR de inclusão em V1/H5 deve verificar");
 
@@ -299,4 +299,58 @@ async fn test_prefec_ber_tripwire_escalates_to_l2_l3_ring6() {
         .get_envelope(last_hash)
         .expect("envelope de escalonamento deve existir no MMR");
     assert_eq!(stored.kind, PHOTONIC_RING6_ESCALATION_KIND);
+}
+
+#[cfg(feature = "sqlite-activation")]
+#[tokio::test]
+async fn test_photonic_finality_commits_directly_into_governed_mmr_log() {
+    use arkhe_kernel::governed_execution::{MmrLeafKind, MmrLog};
+    use arkhe_kernel::photonic_evidence::MmrLogEvidenceCommitter;
+
+    let now_ns = 5_000_000_000u64;
+    let req = sample_request(now_ns);
+    let gnmi = GnmiTelemetrySample {
+        window_ms: 40,
+        pre_fec_ber: 1.2e-6,
+        baseline_ber: 1e-6,
+        sampled_at_ns: now_ns - 5_000_000,
+    };
+    let fp = OpticalIoFingerprint {
+        tap_id: "tap-sp-core-01".to_string(),
+        egress_digest: req.expected_egress_digest,
+        receipt_digest: req.receipt_digest,
+    };
+
+    let provider = Arc::new(ControlledPhotonicProvider::new(
+        Ok(Some(gnmi)),
+        Ok(Some(fp)),
+    ));
+    let mmr_log = Arc::new(Mutex::new(MmrLog::new()));
+    let committer = Arc::new(MmrLogEvidenceCommitter::new(mmr_log.clone()));
+    let ring6 = Arc::new(InMemoryRing6EscalationSink::new());
+    let sink = PhotonicFinalitySink::new(provider, committer, ring6);
+
+    let receipt = sink
+        .commit_finality(req)
+        .await
+        .expect("efetivação fotônica válida deve ancorar diretamente no MmrLog V1/H5");
+
+    let guard = mmr_log.lock().unwrap();
+    assert_eq!(guard.leaf_count(), 1);
+    assert_eq!(guard.count_kind(MmrLeafKind::PhotonicEvidence), 1);
+    let (leaf_idx, stored) = guard
+        .evidence_envelope(receipt.committed_hash)
+        .expect("envelope fotônico deve existir no MmrLog");
+    assert_eq!(leaf_idx, 0);
+    assert_eq!(stored, &receipt.envelope);
+
+    let root = guard.root().expect("raiz MmrLog válida");
+    let proof = guard.prove(leaf_idx).expect("prova MmrLog válida");
+    mmr::verify(
+        receipt.committed_hash.as_bytes(),
+        &proof,
+        guard.leaf_count(),
+        &root,
+    )
+    .expect("prova de inclusão no MmrLog deve verificar");
 }

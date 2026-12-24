@@ -5,7 +5,10 @@
 //! sem introduzir motor de decisão nem armazenamento paralelo.
 
 use arkhe_core::evidence::{EvidenceCommitter, EvidenceEnvelope};
-use arkhe_core::photonic::{PhotonicEvidenceProvider, PhotonicRejection, Ring6EscalationEvent};
+use arkhe_core::photonic::{
+    build_photonic_finality_envelope, build_ring6_escalation_envelope, PhotonicEvidenceProvider,
+    PhotonicRejection, Ring6EscalationEvent, REJECTED_LINK_DEGRADATION,
+};
 use arkhe_core::Digest32;
 use arkhe_verify_core::rbb::mmr::{self, Frontier, Proof};
 use async_trait::async_trait;
@@ -167,6 +170,37 @@ impl EvidenceCommitter for MmrEvidenceCommitter {
     }
 }
 
+/// Adaptador de [`EvidenceCommitter`] diretamente sobre [`crate::governed_execution::MmrLog`] (V1/H5),
+/// disponível quando a feature `sqlite-activation` está habilitada.
+#[cfg(feature = "sqlite-activation")]
+#[derive(Debug, Clone)]
+pub struct MmrLogEvidenceCommitter {
+    mmr_log: Arc<Mutex<crate::governed_execution::MmrLog>>,
+}
+
+#[cfg(feature = "sqlite-activation")]
+impl MmrLogEvidenceCommitter {
+    /// Cria um committer acoplado diretamente a um [`crate::governed_execution::MmrLog`] compartilhado.
+    pub fn new(mmr_log: Arc<Mutex<crate::governed_execution::MmrLog>>) -> Self {
+        Self { mmr_log }
+    }
+}
+
+#[cfg(feature = "sqlite-activation")]
+#[async_trait]
+impl EvidenceCommitter for MmrLogEvidenceCommitter {
+    async fn append_verified(&self, evidence: EvidenceEnvelope) -> Result<Digest32, String> {
+        let mut guard = self
+            .mmr_log
+            .lock()
+            .map_err(|_| "lock envenenado no MmrLogEvidenceCommitter".to_string())?;
+        guard
+            .append_evidence_envelope(&evidence)
+            .map_err(|e| format!("falha ao ancorar EvidenceEnvelope no MmrLog: {e:?}"))?;
+        Ok(evidence.record_hash)
+    }
+}
+
 /// Sink de efetivação fotônica fail-closed acoplado ao [`PhotonicEvidenceProvider`],
 /// ao [`EvidenceCommitter`] (MMR V1/H5) e ao [`Ring6EscalationSink`] (Ring 6).
 pub struct PhotonicFinalitySink<P, C, E> {
@@ -210,9 +244,117 @@ where
         &self,
         request: PhotonicFinalityRequest,
     ) -> Result<PhotonicFinalityReceipt, PhotonicRejection> {
-        let _ = (&self.provider, &self.committer, &self.ring6_sink, request);
-        unimplemented!(
-            "Commit B: acoplar PhotonicEvidenceProvider, reconciliação V1/H5 e tripwire Ring 6"
-        )
+        // 1. Telemetria gNMI obrigatória (janela e frescor <= 100 ms), fail-closed.
+        let sample = match self.provider.latest_gnmi_sample(request.subject).await {
+            Ok(Some(sample)) => sample,
+            Ok(None) => {
+                return Err(PhotonicRejection::telemetry_missing(
+                    "telemetria gNMI ausente para o enlace óptico",
+                ));
+            }
+            Err(err) => {
+                return Err(PhotonicRejection::telemetry_missing(format!(
+                    "falha ao coletar telemetria gNMI (fail-closed): {err}"
+                )));
+            }
+        };
+        sample.validate_freshness(request.now_ns)?;
+
+        // 2. Tripwire pre-FEC BER (> 1 década/dia -> L2/L3 em Ring 6 + REJECTED_LINK_DEGRADATION).
+        if let Some((level, degradation_decades)) = sample.evaluate_prefec_ber_tripwire()? {
+            let event = Ring6EscalationEvent {
+                level,
+                reason_code: REJECTED_LINK_DEGRADATION.to_string(),
+                subject: request.subject,
+                pre_fec_ber: sample.pre_fec_ber,
+                baseline_ber: sample.baseline_ber,
+                degradation_decades,
+                sampled_at_ns: sample.sampled_at_ns,
+            };
+
+            let sink_err = self.ring6_sink.emit_escalation(event.clone()).await.err();
+
+            let parents = self.chained_parents(&request.causal_parents);
+            let esc_envelope =
+                build_ring6_escalation_envelope(&event, request.policy_digest, parents);
+            if let Ok(committed_hash) = self.committer.append_verified(esc_envelope).await {
+                self.record_last_hash(committed_hash);
+            }
+
+            let detail = match sink_err {
+                Some(err) => format!(
+                    "degradação pre-FEC BER ({degradation_decades:.2} décadas/dia) acionou Ring 6 {:?} (alerta de entrega: {err})",
+                    level
+                ),
+                None => format!(
+                    "degradação pre-FEC BER ({degradation_decades:.2} décadas/dia) acionou escalonamento Ring 6 {:?}",
+                    level
+                ),
+            };
+            return Err(PhotonicRejection::link_degradation(detail, event));
+        }
+
+        // 3. Reconciliação de fingerprint óptico de E/S via network tap, fail-closed.
+        let fingerprint = match self
+            .provider
+            .io_fingerprint(request.subject, request.receipt_digest)
+            .await
+        {
+            Ok(Some(fp)) => fp,
+            Ok(None) => {
+                return Err(PhotonicRejection::fingerprint_mismatch(
+                    "fingerprint óptico de E/S ausente no network tap",
+                ));
+            }
+            Err(err) => {
+                return Err(PhotonicRejection::fingerprint_mismatch(format!(
+                    "falha ao consultar network tap óptico (fail-closed): {err}"
+                )));
+            }
+        };
+        fingerprint
+            .verify_reconciliation(request.expected_egress_digest, request.receipt_digest)?;
+
+        // 4. Construção e ancoragem encadeada do EvidenceEnvelope no log MMR V1/H5.
+        let causal_parents = self.chained_parents(&request.causal_parents);
+        let envelope = build_photonic_finality_envelope(
+            request.subject,
+            &sample,
+            &fingerprint,
+            request.policy_digest,
+            causal_parents,
+        );
+        let committed_hash = self
+            .committer
+            .append_verified(envelope.clone())
+            .await
+            .map_err(|err| {
+                PhotonicRejection::fingerprint_mismatch(format!(
+                    "falha ao ancorar evidência fotônica no MMR V1/H5: {err}"
+                ))
+            })?;
+        self.record_last_hash(committed_hash);
+
+        Ok(PhotonicFinalityReceipt {
+            envelope,
+            committed_hash,
+        })
+    }
+
+    fn chained_parents(&self, explicit_parents: &[Digest32]) -> Vec<Digest32> {
+        let mut parents = explicit_parents.to_vec();
+        if let Some(prev) = self.last_evidence_hash() {
+            if !parents.contains(&prev) {
+                parents.push(prev);
+            }
+        }
+        parents
+    }
+
+    fn record_last_hash(&self, hash: Digest32) {
+        *self
+            .last_evidence_hash
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(hash);
     }
 }
