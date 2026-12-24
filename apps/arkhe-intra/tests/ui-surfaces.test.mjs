@@ -1164,6 +1164,107 @@ test('test_registration_page_uses_password_field_for_confirmation_and_resets_pem
   );
 });
 
+test('test_registration_and_recovery_delegate_pem_validation_to_readValidatedPemFile', async () => {
+  // 1. Contrato puro de readValidatedPemFile: rejeita vazio e acima de 2 KiB com mensagens canônicas sem ler file.text()
+  let emptyTextCalled = false;
+  await assert.rejects(
+    () =>
+      readValidatedPemFile({
+        size: 0,
+        text: async () => {
+          emptyTextCalled = true;
+          return '';
+        },
+      }),
+    (err) => err instanceof Error && err.message === PEM_KEY_EMPTY_ERROR,
+    'readValidatedPemFile deve rejeitar arquivo vazio com PEM_KEY_EMPTY_ERROR',
+  );
+  assert.equal(emptyTextCalled, false, 'readValidatedPemFile não deve chamar file.text() para arquivo vazio');
+
+  let oversizeTextCalled = false;
+  await assert.rejects(
+    () =>
+      readValidatedPemFile({
+        size: MAX_GOVERNANCE_PEM_BYTES + 1,
+        text: async () => {
+          oversizeTextCalled = true;
+          return 'x'.repeat(MAX_GOVERNANCE_PEM_BYTES + 1);
+        },
+      }),
+    (err) => err instanceof Error && err.message === PEM_KEY_MAX_BYTES_ERROR,
+    'readValidatedPemFile deve rejeitar arquivo acima de 2 KiB com PEM_KEY_MAX_BYTES_ERROR',
+  );
+  assert.equal(oversizeTextCalled, false, 'readValidatedPemFile não deve chamar file.text() para arquivo acima de 2 KiB');
+
+  const samplePem = '-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIA==\n-----END PRIVATE KEY-----\n';
+  assert.equal(
+    await readValidatedPemFile({ size: samplePem.length, text: async () => samplePem }),
+    samplePem,
+    'readValidatedPemFile deve retornar o conteúdo PEM válido dentro do limite',
+  );
+
+  // 2. /registro delega validação PEM para readValidatedPemFile e propaga cause.message no prepareKey
+  const registrationSrc = readFileSync(join(root, 'app/registro/page.tsx'), 'utf8');
+  assert.match(
+    registrationSrc,
+    /import\s*\{[^}]*\breadValidatedPemFile\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+    '/registro deve importar readValidatedPemFile de @/lib/client',
+  );
+  assert.match(
+    registrationSrc,
+    /importRegistrationKey\(\s*await\s+readValidatedPemFile\(file\)\s*\)/,
+    '/registro deve ler e validar a chave .pem com readValidatedPemFile(file)',
+  );
+  assert.equal(
+    /file\.size\s*>\s*2048/.test(registrationSrc),
+    false,
+    '/registro não deve conter validação ad-hoc file.size > 2048',
+  );
+  assert.equal(
+    /\bawait\s+file\.text\s*\(/.test(registrationSrc),
+    false,
+    '/registro não deve chamar await file.text() diretamente',
+  );
+  assert.match(
+    registrationSrc,
+    /catch\s*\(\s*cause\s*\)\s*\{\s*setError\(\s*cause\s+instanceof\s+Error\s*&&\s*cause\.message\s*\?\s*cause\.message\s*:/,
+    '/registro deve propagar cause.message no catch de prepareKey com guarda instanceof Error',
+  );
+
+  // 3. /recuperar delega validação PEM para readValidatedPemFile e protege catch com instanceof Error
+  const recoverySrc = readFileSync(join(root, 'app/recuperar/page.tsx'), 'utf8');
+  assert.match(
+    recoverySrc,
+    /import\s*\{[^}]*\breadValidatedPemFile\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+    '/recuperar deve importar readValidatedPemFile de @/lib/client',
+  );
+  assert.match(
+    recoverySrc,
+    /importRegistrationKey\(\s*await\s+readValidatedPemFile\(file\)\s*\)/,
+    '/recuperar deve ler e validar a chave .pem com readValidatedPemFile(file)',
+  );
+  assert.equal(
+    /file\.size\s*>\s*2048/.test(recoverySrc),
+    false,
+    '/recuperar não deve conter validação ad-hoc file.size > 2048',
+  );
+  assert.equal(
+    /\bawait\s+file\.text\s*\(/.test(recoverySrc),
+    false,
+    '/recuperar não deve chamar await file.text() diretamente',
+  );
+  const keySection = recoverySrc.slice(0, recoverySrc.indexOf('<form'));
+  assert.equal(
+    /\(cause\s+as\s+Error\)\.message/.test(keySection),
+    false,
+    '/recuperar não deve usar cast inseguro (cause as Error).message nos fluxos de geração/importação de chave',
+  );
+  assert.ok(
+    (keySection.match(/cause\s+instanceof\s+Error/g) || []).length >= 2,
+    '/recuperar deve usar guarda cause instanceof Error nos catch de geração e importação de chave',
+  );
+});
+
 test('DocumentList: sincronização na URL (q, state, dept, sort), seletor de departamento e cópia acessível', () => {
   const documentListSrc = readFileSync(join(root, 'components/document-list.tsx'), 'utf8');
   const editorDraftsCss = readFileSync(join(root, 'app/editor-drafts.css'), 'utf8');
