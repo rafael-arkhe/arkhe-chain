@@ -2904,6 +2904,81 @@ test('arkhe-intra core workflows provide inline retry recovery via QueryPanelSta
   );
 });
 
+test('arkhe-intra governance surfaces provide inline retry recovery via QueryPanelState', () => {
+  const countQueryPanelStateBlocks = (source, queryName) => {
+    const escaped = queryName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const block = `(?:(?!<QueryPanelState\\b)[\\s\\S])*?`;
+    const pattern = new RegExp(
+      `<QueryPanelState\\b${block}isPending=\\{${escaped}\\.isPending\\}${block}isError=\\{Boolean\\(${escaped}\\.error\\)\\}${block}error=\\{${escaped}\\.error\\}${block}onRetry=\\{\\(\\)\\s*=>\\s*void\\s+${escaped}\\.refetch\\(\\)\\}${block}retryDisabled=\\{${escaped}\\.isFetching\\}`,
+      'g',
+    );
+    return [...source.matchAll(pattern)].length;
+  };
+
+  const assertNoOrphanErrorNotice = (source, fileLabel, queryName) => {
+    assert.equal(
+      source.includes(`<Notice error>{${queryName}.error.message}</Notice>`),
+      false,
+      `${fileLabel} não deve manter bloco órfão <Notice error>{${queryName}.error.message}</Notice>`,
+    );
+  };
+
+  // 1. /equipe (app/equipe/page.tsx): membersQuery, invitationsQuery e credentialsQuery
+  const equipeSrc = readFileSync(join(root, 'app/equipe/page.tsx'), 'utf8');
+  for (const queryName of ['membersQuery', 'invitationsQuery', 'credentialsQuery']) {
+    assertNoOrphanErrorNotice(equipeSrc, 'app/equipe/page.tsx', queryName);
+    assert.equal(
+      countQueryPanelStateBlocks(equipeSrc, queryName),
+      1,
+      `app/equipe/page.tsx deve renderizar QueryPanelState conectado a ${queryName}.refetch() e ${queryName}.isFetching`,
+    );
+  }
+
+  // 2. /auditoria (app/auditoria/page.tsx): auditQuery e exportsQuery
+  const auditoriaSrc = readFileSync(join(root, 'app/auditoria/page.tsx'), 'utf8');
+  for (const queryName of ['auditQuery', 'exportsQuery']) {
+    assertNoOrphanErrorNotice(auditoriaSrc, 'app/auditoria/page.tsx', queryName);
+    assert.equal(
+      countQueryPanelStateBlocks(auditoriaSrc, queryName),
+      1,
+      `app/auditoria/page.tsx deve renderizar QueryPanelState conectado a ${queryName}.refetch() e ${queryName}.isFetching`,
+    );
+  }
+
+  // 3. /credenciais (app/credenciais/page.tsx): current (1x) e overview convites + ativações (2x)
+  const credenciaisSrc = readFileSync(join(root, 'app/credenciais/page.tsx'), 'utf8');
+  assertNoOrphanErrorNotice(credenciaisSrc, 'app/credenciais/page.tsx', 'current');
+  assert.equal(
+    countQueryPanelStateBlocks(credenciaisSrc, 'current'),
+    1,
+    'app/credenciais/page.tsx deve renderizar QueryPanelState conectado a current.refetch() e current.isFetching',
+  );
+  assertNoOrphanErrorNotice(credenciaisSrc, 'app/credenciais/page.tsx', 'overview');
+  assert.equal(
+    countQueryPanelStateBlocks(credenciaisSrc, 'overview'),
+    2,
+    'app/credenciais/page.tsx deve renderizar QueryPanelState conectado a overview.refetch() e overview.isFetching para convites emitidos e solicitações de ativação',
+  );
+
+  // 4. Chaves de API (components/api-keys-tab.tsx): keysQuery
+  const apiKeysSrc = readFileSync(join(root, 'components/api-keys-tab.tsx'), 'utf8');
+  assertNoOrphanErrorNotice(apiKeysSrc, 'components/api-keys-tab.tsx', 'keysQuery');
+  assert.equal(
+    countQueryPanelStateBlocks(apiKeysSrc, 'keysQuery'),
+    1,
+    'components/api-keys-tab.tsx deve renderizar QueryPanelState conectado a keysQuery.refetch() e keysQuery.isFetching',
+  );
+
+  // 5. Diretório da equipe (components/account-management.tsx): overview
+  const accountMgmtSrc = readFileSync(join(root, 'components/account-management.tsx'), 'utf8');
+  assertNoOrphanErrorNotice(accountMgmtSrc, 'components/account-management.tsx', 'overview');
+  assert.equal(
+    countQueryPanelStateBlocks(accountMgmtSrc, 'overview'),
+    1,
+    'components/account-management.tsx deve renderizar QueryPanelState conectado a overview.refetch() e overview.isFetching',
+  );
+});
+
 function loadCanonicalTokenThemes() {
   const tokensCss = readFileSync(join(repoRoot, 'packages/tokens/dist/tokens.css'), 'utf8');
   const parseBlockVars = (source, selectorPattern) => {
