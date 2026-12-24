@@ -19,9 +19,162 @@ export const PII_TOKENS = Object.freeze({
   phone: '[REDACTED_PHONE]',
 });
 
+/**
+ * Conjunto fechado de chaves aceitas por `createRetentionPolicy()` (disciplina F0.1/F0.2).
+ */
+export const ALLOWED_RETENTION_POLICY_KEYS = Object.freeze([
+  'id',
+  'scope',
+  'table',
+  'policyStatus',
+  'strategy',
+  'ttlMs',
+  'retentionDays',
+  'policyVersion',
+  'legalBasis',
+]);
+
+/**
+ * Conjunto fechado de chaves aceitas por `buildPurgeReceipt()` (disciplina F0.1/F0.2).
+ */
+export const ALLOWED_PURGE_RECEIPT_KEYS = Object.freeze([
+  'scope',
+  'policyStatus',
+  'policyVersion',
+  'nowMs',
+  'cutoffMs',
+  'cutoffDay',
+  'tables',
+]);
+
+/**
+ * Conjunto fechado de chaves aceitas em cada item de `tables` em `buildPurgeReceipt()`.
+ */
+export const ALLOWED_PURGE_TABLE_KEYS = Object.freeze([
+  'table',
+  'strategy',
+  'deleted',
+  'anonymized',
+  'shredded',
+]);
+
 const VALID_POLICY_STATUSES = new Set(['enforced', 'proposed-not-enforced']);
 const VALID_STRATEGIES = new Set(['delete', 'crypto-shred-anonymize']);
 const SAFE_IDENTIFIER = /^[a-z_][a-z0-9_]*$/i;
+
+function compareUtf16CodeUnits(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function isPlainObject(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+/**
+ * Valida fail-closed que um objeto plano contém apenas chaves pertencentes ao conjunto
+ * fechado `allowedKeys` e não apresenta colisões de chaves após normalização Unicode NFC.
+ *
+ * @param {Record<string, unknown>} obj
+ * @param {Iterable<string>} allowedKeys
+ * @param {string} [context]
+ * @returns {void}
+ */
+export function assertClosedKeys(obj, allowedKeys, context = 'objeto') {
+  if (!isPlainObject(obj)) {
+    throw new TypeError(`FAIL_CLOSED: entrada inválida para ${context}; esperado objeto plano.`);
+  }
+  if (!allowedKeys || typeof allowedKeys[Symbol.iterator] !== 'function') {
+    throw new TypeError(`FAIL_CLOSED: conjunto de chaves permitidas inválido para ${context}.`);
+  }
+  const allowedSet = new Set();
+  for (const key of allowedKeys) {
+    if (typeof key !== 'string') {
+      throw new TypeError(`FAIL_CLOSED: chave permitida não textual em ${context}.`);
+    }
+    allowedSet.add(key.normalize('NFC'));
+  }
+  const seenKeys = new Set();
+  for (const rawKey of Object.keys(obj)) {
+    const nfcKey = rawKey.normalize('NFC');
+    if (seenKeys.has(nfcKey)) {
+      throw new Error(`FAIL_CLOSED: colisão de chaves pós-NFC detectada em ${context}: "${nfcKey}".`);
+    }
+    seenKeys.add(nfcKey);
+    if (!allowedSet.has(nfcKey)) {
+      throw new TypeError(`FAIL_CLOSED: chave desconhecida não permitida em ${context}: "${rawKey}".`);
+    }
+  }
+}
+
+/**
+ * Canonicaliza recursivamente um valor segundo o pipeline `UTF-8 -> NFC -> JCS` (RFC 8785),
+ * rejeitando fail-closed números não finitos (`NaN`, `±Infinity`), tipos não-JSON
+ * (`undefined`, `bigint`, `symbol`, `function`), referências cíclicas e colisões de chaves pós-NFC.
+ *
+ * @param {unknown} value
+ * @param {WeakSet<object>} [seen]
+ * @returns {unknown}
+ */
+export function canonicalizeJcsValue(value, seen = new WeakSet()) {
+  if (value === null) return null;
+  const kind = typeof value;
+  if (kind === 'boolean') return value;
+  if (kind === 'string') return value.normalize('NFC');
+  if (kind === 'number') {
+    if (!Number.isFinite(value)) {
+      throw new RangeError('FAIL_CLOSED: número não finito (NaN/Infinity) rejeitado na canonicalização JCS.');
+    }
+    return Object.is(value, -0) ? 0 : value;
+  }
+  if (kind === 'undefined' || kind === 'bigint' || kind === 'symbol' || kind === 'function') {
+    throw new TypeError(`FAIL_CLOSED: tipo não suportado na canonicalização JCS: ${kind}.`);
+  }
+  if (Array.isArray(value)) {
+    if (seen.has(value)) {
+      throw new TypeError('FAIL_CLOSED: referência cíclica detectada na canonicalização JCS.');
+    }
+    seen.add(value);
+    const out = new Array(value.length);
+    try {
+      for (let i = 0; i < value.length; i += 1) {
+        if (!Object.hasOwn(value, i)) {
+          throw new TypeError('FAIL_CLOSED: array esparso (undefined implícito) rejeitado na canonicalização JCS.');
+        }
+        out[i] = canonicalizeJcsValue(value[i], seen);
+      }
+      return out;
+    } finally {
+      seen.delete(value);
+    }
+  }
+  if (!isPlainObject(value)) {
+    throw new TypeError('FAIL_CLOSED: objeto não plano rejeitado na canonicalização JCS.');
+  }
+  if (seen.has(value)) {
+    throw new TypeError('FAIL_CLOSED: referência cíclica detectada na canonicalização JCS.');
+  }
+  seen.add(value);
+  try {
+    const normalizedEntries = new Map();
+    for (const rawKey of Object.keys(value)) {
+      const nfcKey = rawKey.normalize('NFC');
+      if (normalizedEntries.has(nfcKey)) {
+        throw new Error(`FAIL_CLOSED: colisão de chaves pós-NFC detectada na canonicalização JCS: "${nfcKey}".`);
+      }
+      normalizedEntries.set(nfcKey, value[rawKey]);
+    }
+    const sortedKeys = [...normalizedEntries.keys()].sort(compareUtf16CodeUnits);
+    const out = {};
+    for (const key of sortedKeys) {
+      out[key] = canonicalizeJcsValue(normalizedEntries.get(key), seen);
+    }
+    return out;
+  } finally {
+    seen.delete(value);
+  }
+}
 
 const DEFAULT_SKIP_KEYS = new Set([
   'id',
