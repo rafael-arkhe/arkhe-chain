@@ -1810,6 +1810,200 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
                 1,
             )
 
+    def test_aaca_bundle_enforces_production_contained_proof_closed_keys_placeholders_and_nfc_jcs(
+        self,
+    ) -> None:
+        import copy
+        import unicodedata
+
+        def _make_valid_aaca_payload(**overrides: object) -> dict:
+            payload: dict = {
+                "schema": ev.SCHEMA_AACA,
+                "authority": False,
+                "gate": "aaca_algorithmic_competence",
+                "release_tag": "v0.1.0-rc.1",
+                "commit_sha": COMMIT_SHA,
+                "ci_run_id": "99887770",
+                "synthetic": False,
+                "algorithm_cards": [
+                    {
+                        "id": "A3",
+                        "family": "F1",
+                        "invariant_derivation": "Score equation X^T(y - p) = 0 derived from strict concavity.",
+                        "adversarial_test": {
+                            "name": "test_perfect_separation_regularization",
+                            "mechanism_removed": "l2_regularization_penalty",
+                            "expected_failure": "Weight norm diverges without L2 penalty",
+                        },
+                        "impossibility_bound": {
+                            "kind": "VC",
+                            "statement": "VC dimension of linear separator in R^d is d + 1.",
+                            "sample_complexity_condition": "n >= O((d + 1 + log(1/delta)) / eps^2)",
+                        },
+                        "problem_class": "binary_probabilistic_classification_linear_logits",
+                        "inductive_bias": "log_odds_affine_in_features_with_l2_shrinkage",
+                    }
+                ],
+                "gate_verdicts": {
+                    g: {
+                        "verdict": "PASS",
+                        "inferred_from_other_gate": False,
+                        "artifact_sha256": VALID_SHA256,
+                    }
+                    for g in ev.AACA_REQUIRED_GATES
+                },
+                "epistemic_state": "PRODUCTION_CONTAINED",
+                "formal_proof_sha256": VALID_SHA256,
+                "executed_at_utc": "2026-12-20T12:00:00Z",
+                "trusted_base_manifest": {
+                    "schema": ev.TRUSTED_BASE_MANIFEST_SCHEMA,
+                    "gate_id": ev.GATE_ID_AACA,
+                    "source_hash": VALID_SHA256,
+                    "binary_hash": VALID_SHA256,
+                    "proof_hash": VALID_SHA256,
+                    "compiler_version": "python-3.12.3+lean-4.12.0",
+                    "trusted_keys": [
+                        {
+                            "key_id": "independent-aaca-auditor-key-01",
+                            "algorithm": "cosign-oidc-ecdsa-p256",
+                            "public_key_sha256": VALID_SHA256,
+                        }
+                    ],
+                    "tau_classification": "DERIVADO",
+                },
+            }
+            payload.update(overrides)
+            return payload
+
+        def _verify_aaca(payload: dict) -> dict:
+            bundle = _sign_bundle(payload, signer_identity="auditor@independent-lab.org")
+            return ev.verify_evidence_bundle(bundle)
+
+        # Baseline válido com PRODUCTION_CONTAINED + formal_proof_sha256 válido deve passar.
+        baseline = _verify_aaca(_make_valid_aaca_payload())
+        self.assertTrue(baseline["ok"], msg=baseline)
+
+        # 1. AACA-I9 / Seam S4: PRODUCTION_CONTAINED sem formal_proof_sha256 (ou zerado) deve falhar fechado.
+        for bad_proof in (None, ev.ZERO_SHA256):
+            res_prod = _verify_aaca(
+                _make_valid_aaca_payload(
+                    epistemic_state="PRODUCTION_CONTAINED",
+                    formal_proof_sha256=bad_proof,
+                )
+            )
+            self.assertFalse(
+                res_prod["ok"], msg=f"Expected failure for formal_proof_sha256={bad_proof!r}"
+            )
+            self.assertIn(ev.EVIDENCE_AACA_EPISTEMIC_STATE_UNVERIFIED, res_prod["error_codes"])
+
+        # Schema allOf deve exigir formal_proof_sha256 para FORMALLY_VERIFIED e PRODUCTION_CONTAINED.
+        aaca_schema = json.loads(
+            (
+                ROOT / "schemas" / "release-evidence" / "aaca-algorithmic-competence.v1.schema.json"
+            ).read_text(encoding="utf-8")
+        )
+        epistemic_if = aaca_schema["allOf"][0]["if"]["properties"]["epistemic_state"]
+        self.assertEqual(
+            set(epistemic_if.get("enum", [])),
+            {"FORMALLY_VERIFIED", "PRODUCTION_CONTAINED"},
+        )
+
+        # 2. Semântica fechada em runtime: chaves extras em raiz, card, adversarial_test,
+        # impossibility_bound, gate_verdicts (A-G99) e gate_verdicts["A-G0"] devem falhar fechado.
+        extra_cases: list[tuple[str, dict]] = []
+
+        p_root = _make_valid_aaca_payload()
+        p_root["unexpected_root_key"] = "smuggled"
+        extra_cases.append(("root", p_root))
+
+        p_card = _make_valid_aaca_payload()
+        p_card["algorithm_cards"][0]["unexpected_card_key"] = "smuggled"
+        extra_cases.append(("card", p_card))
+
+        p_adv = _make_valid_aaca_payload()
+        p_adv["algorithm_cards"][0]["adversarial_test"]["unexpected_adv_key"] = "smuggled"
+        extra_cases.append(("adversarial_test", p_adv))
+
+        p_bound = _make_valid_aaca_payload()
+        p_bound["algorithm_cards"][0]["impossibility_bound"]["unexpected_bound_key"] = "smuggled"
+        extra_cases.append(("impossibility_bound", p_bound))
+
+        p_verdict = _make_valid_aaca_payload()
+        p_verdict["gate_verdicts"]["A-G0"]["unexpected_verdict_key"] = "smuggled"
+        extra_cases.append(("gate_verdict", p_verdict))
+
+        p_extra_gate = _make_valid_aaca_payload()
+        p_extra_gate["gate_verdicts"]["A-G99"] = {
+            "verdict": "PASS",
+            "inferred_from_other_gate": False,
+            "artifact_sha256": VALID_SHA256,
+        }
+        extra_cases.append(("extra_gate_A-G99", p_extra_gate))
+
+        for label, payload in extra_cases:
+            with self.subTest(extra_key_case=label):
+                res = _verify_aaca(payload)
+                self.assertFalse(res["ok"], msg=f"Extra key case {label!r} should fail closed")
+                self.assertTrue(res["error_codes"], msg=res)
+
+        # 3. Rejeição fail-closed de placeholders em todos os campos textuais obrigatórios do AlgorithmCard v1.
+        placeholder_targets = (
+            ("invariant_derivation", "TODO"),
+            ("problem_class", "TBD"),
+            ("inductive_bias", "N/A"),
+            ("adversarial_test.name", "placeholder"),
+            ("adversarial_test.mechanism_removed", "None"),
+            ("adversarial_test.expected_failure", "xxx"),
+            ("impossibility_bound.statement", "..."),
+        )
+        for field_path, bad_val in placeholder_targets:
+            with self.subTest(placeholder_field=field_path, placeholder_value=bad_val):
+                p_ph = _make_valid_aaca_payload()
+                card = copy.deepcopy(p_ph["algorithm_cards"][0])
+                parts = field_path.split(".")
+                if len(parts) == 1:
+                    card[parts[0]] = bad_val
+                else:
+                    card[parts[0]][parts[1]] = bad_val
+                p_ph["algorithm_cards"][0] = card
+                res_ph = _verify_aaca(p_ph)
+                self.assertFalse(
+                    res_ph["ok"],
+                    msg=f"Placeholder {bad_val!r} in {field_path} should fail closed",
+                )
+                self.assertIn(ev.EVIDENCE_AACA_CARD_INVALID, res_ph["error_codes"])
+
+        # 4. Canonicalização determinística UTF-8 -> NFC -> JCS e allow_nan=False.
+        nfc_text = unicodedata.normalize("NFC", "Derivação canônica: éção")
+        nfd_text = unicodedata.normalize("NFD", "Derivação canônica: éção")
+        self.assertNotEqual(nfc_text, nfd_text)
+
+        payload_nfc = _make_valid_aaca_payload()
+        payload_nfc["algorithm_cards"][0]["invariant_derivation"] = nfc_text
+        payload_nfd = _make_valid_aaca_payload()
+        payload_nfd["algorithm_cards"][0]["invariant_derivation"] = nfd_text
+
+        self.assertEqual(
+            ev.compute_canonical_payload_sha256(payload_nfc),
+            ev.compute_canonical_payload_sha256(payload_nfd),
+        )
+        # Chaves de dicionário também devem normalizar de NFD para NFC.
+        self.assertEqual(
+            ev.compute_canonical_payload_sha256({nfc_text: nfc_text}),
+            ev.compute_canonical_payload_sha256({nfd_text: nfd_text}),
+        )
+        # Colisão de chaves após NFC deve falhar fechado.
+        with self.assertRaises(ValueError):
+            ev.compute_canonical_payload_sha256({nfc_text: "a", nfd_text: "b"})
+
+        # NaN / Infinity / tipos não-JSON devem ser rejeitados de forma fail-closed.
+        with self.assertRaises(ValueError):
+            ev.compute_canonical_payload_sha256({"metric": float("nan")})
+        with self.assertRaises(ValueError):
+            ev.compute_canonical_payload_sha256({"metric": float("inf")})
+        with self.assertRaises(TypeError):
+            ev.compute_canonical_payload_sha256({"non_json": {1, 2, 3}})
+
 
 if __name__ == "__main__":
     unittest.main()

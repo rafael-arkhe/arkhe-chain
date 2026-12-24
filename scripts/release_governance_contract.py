@@ -91,9 +91,80 @@ AACA_ALLOWED_EPISTEMIC_STATES: frozenset[str] = frozenset(
         "PRODUCTION_CONTAINED",
     }
 )
+AACA_PROOF_REQUIRED_EPISTEMIC_STATES: frozenset[str] = frozenset(
+    {
+        "FORMALLY_VERIFIED",
+        "PRODUCTION_CONTAINED",
+    }
+)
+AACA_BUNDLE_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "schema",
+        "authority",
+        "gate",
+        "release_tag",
+        "commit_sha",
+        "ci_run_id",
+        "synthetic",
+        "algorithm_cards",
+        "gate_verdicts",
+        "epistemic_state",
+        "formal_proof_sha256",
+        "executed_at_utc",
+        "trusted_base_manifest",
+        "signature",
+    }
+)
+AACA_CARD_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "id",
+        "family",
+        "invariant_derivation",
+        "adversarial_test",
+        "impossibility_bound",
+        "problem_class",
+        "inductive_bias",
+    }
+)
+AACA_ADVERSARIAL_TEST_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "name",
+        "mechanism_removed",
+        "expected_failure",
+    }
+)
+AACA_IMPOSSIBILITY_BOUND_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "kind",
+        "statement",
+        "sample_complexity_condition",
+    }
+)
+AACA_GATE_VERDICT_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "verdict",
+        "inferred_from_other_gate",
+        "artifact_sha256",
+        "reason",
+    }
+)
+AACA_FORBIDDEN_PLACEHOLDERS: frozenset[str] = frozenset(
+    {
+        "todo",
+        "tbd",
+        "n/a",
+        "na",
+        "none",
+        "placeholder",
+        "xxx",
+        "...",
+    }
+)
 EVIDENCE_AACA_GATE_INFERENCE_FORBIDDEN = "EVIDENCE_AACA_GATE_INFERENCE_FORBIDDEN"
 EVIDENCE_AACA_EPISTEMIC_STATE_UNVERIFIED = "EVIDENCE_AACA_EPISTEMIC_STATE_UNVERIFIED"
 EVIDENCE_AACA_CARD_INVALID = "EVIDENCE_AACA_CARD_INVALID"
+EVIDENCE_AACA_UNEXPECTED_PROPERTIES = "EVIDENCE_AACA_UNEXPECTED_PROPERTIES"
+EVIDENCE_CANONICAL_PAYLOAD_INVALID = "EVIDENCE_CANONICAL_PAYLOAD_INVALID"
 
 TAU_CLASSIFICATIONS: tuple[str, ...] = (
     "CONFIRMADO",
