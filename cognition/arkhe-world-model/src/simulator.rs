@@ -1629,12 +1629,10 @@ pub struct TrainingTaskDistribution {
 }
 
 impl TrainingTaskDistribution {
-    /// Constrói e valida uma distribuição de tarefas de treinamento com digest determinístico (`META-G3`).
-    pub fn new(
-        distribution_id: impl Into<String>,
-        causal_embeddings: Vec<CausalTaskEmbedding>,
-    ) -> Result<Self, SimulationError> {
-        let distribution_id = distribution_id.into();
+    fn compute_digest(
+        distribution_id: &str,
+        causal_embeddings: &[CausalTaskEmbedding],
+    ) -> Result<Digest32, SimulationError> {
         if distribution_id.trim().is_empty() {
             return Err(SimulationError::MissingAlgorithmCardMetadata(
                 "distribution_id".into(),
@@ -1644,22 +1642,46 @@ impl TrainingTaskDistribution {
             return Err(SimulationError::EmptyGraph);
         }
         let mut sorted_digests = Vec::with_capacity(causal_embeddings.len());
-        for emb in &causal_embeddings {
+        for emb in causal_embeddings {
             emb.verify_integrity()?;
             sorted_digests.push(emb.embedding_digest);
         }
         sorted_digests.sort_by_key(|a| a.0);
 
-        let payload = serde_json::to_vec(&(&distribution_id, &sorted_digests)).map_err(|_| {
+        let payload = serde_json::to_vec(&(distribution_id, &sorted_digests)).map_err(|_| {
             SimulationError::MissingAlgorithmCardMetadata("distribution_digest".into())
         })?;
-        let distribution_digest = Digest32::blake3(TRAINING_TASK_DISTRIBUTION_DOMAIN, &payload);
+        Ok(Digest32::blake3(
+            TRAINING_TASK_DISTRIBUTION_DOMAIN,
+            &payload,
+        ))
+    }
+
+    /// Constrói e valida uma distribuição de tarefas de treinamento com digest determinístico (`META-G3`).
+    pub fn new(
+        distribution_id: impl Into<String>,
+        causal_embeddings: Vec<CausalTaskEmbedding>,
+    ) -> Result<Self, SimulationError> {
+        let distribution_id = distribution_id.into();
+        let distribution_digest = Self::compute_digest(&distribution_id, &causal_embeddings)?;
 
         Ok(Self {
             distribution_id,
             causal_embeddings,
             distribution_digest,
         })
+    }
+
+    /// Recalcula o digest canônico e valida a integridade fail-closed da distribuição de treino (`META-G3`).
+    pub fn verify_integrity(&self) -> Result<(), SimulationError> {
+        let expected_digest = Self::compute_digest(&self.distribution_id, &self.causal_embeddings)?;
+        if self.distribution_digest == Digest32::ZERO || self.distribution_digest != expected_digest
+        {
+            return Err(SimulationError::MissingAlgorithmCardMetadata(
+                "distribution_digest_mismatch".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -1697,9 +1719,7 @@ impl DistributionDistance {
                 "ood_threshold_bps".into(),
             ));
         }
-        if training.causal_embeddings.is_empty() {
-            return Err(SimulationError::EmptyGraph);
-        }
+        training.verify_integrity()?;
         target.verify_integrity()?;
 
         let mut min_causal_distance_bps = u16::MAX;
@@ -1708,7 +1728,6 @@ impl DistributionDistance {
         let mut feature_pairs = 0usize;
 
         for train_emb in &training.causal_embeddings {
-            train_emb.verify_integrity()?;
             let dist = train_emb.structural_distance_bps(target);
             if dist < min_causal_distance_bps {
                 min_causal_distance_bps = dist;

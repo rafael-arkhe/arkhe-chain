@@ -222,6 +222,7 @@ class VerifyLakeModuleCoverageTests(unittest.TestCase):
                 "import Percolation",
                 "import AGI",
                 "import AGIKernel",
+                "import AacaA3LogisticConvexity",
             ):
                 self.assertIn(module_import, workflow_text)
             self.assertIn(
@@ -229,6 +230,13 @@ class VerifyLakeModuleCoverageTests(unittest.TestCase):
             )
             self.assertIn("#print axioms LLM.contract_embedding_idempotent", workflow_text)
             self.assertIn("#print axioms Percolation.zeno_measure_step_refinement", workflow_text)
+            self.assertIn(
+                "#print axioms AacaA3LogisticConvexity.logisticLoss_strictConvexOn", workflow_text
+            )
+            self.assertIn(
+                "#print axioms AacaA3LogisticConvexity.hessianQuadraticForm_pos_of_l2_pos",
+                workflow_text,
+            )
             self.assertIn("sorryAx", workflow_text)
 
 

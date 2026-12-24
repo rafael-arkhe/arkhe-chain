@@ -118,7 +118,7 @@ services:
       - "127.0.0.1:50054:50054"
     environment:
       ARKHE_LISTEN: "0.0.0.0:8788"
-      ARKHE_API_TOKEN: "${ARKHE_API_TOKEN:-0123456789abcdef0123456789abcdef}"
+      ARKHE_API_TOKEN: "${ARKHE_API_TOKEN:?ARKHE_API_TOKEN must be set before starting arkhe-federation}"
       ARKHE_ACTOR: "${ARKHE_ACTOR:-operator@arkhe}"
       ARKHE_TENANT_ID: "${ARKHE_TENANT_ID:-federation-dev}"
       DATABASE_URL: "postgres://arkhe:${ARKHE_FEDERATION_POSTGRES_PASSWORD:?Defina ARKHE_FEDERATION_POSTGRES_PASSWORD para iniciar a stack de federação}@postgres:5432/arkhe_wormgraph"

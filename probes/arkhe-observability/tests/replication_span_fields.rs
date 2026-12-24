@@ -211,8 +211,8 @@ fn pol_g1_snapshot_rejects_unlisted_region_or_out_of_range_bps() {
     };
 
     let valid = PolG1MetricSnapshot {
-        region: "br".to_string(),
-        sector: "ai_foundation".to_string(),
+        region: "BR".to_string(),
+        sector: "CNAE-6201".to_string(),
         market_hhi_bps: compute_pol_g1_hhi_bps(&[5_000, 3_000, 2_000])
             .expect("HHI de mercado deve calcular em inteiros bps"),
         compute_hhi_bps: compute_pol_g1_hhi_bps(&[7_000, 3_000])
@@ -261,7 +261,7 @@ fn pol_g1_snapshot_rejects_unlisted_region_or_out_of_range_bps() {
         })
     );
 
-    let mut out_of_range_top_share = valid;
+    let mut out_of_range_top_share = valid.clone();
     out_of_range_top_share.bargaining_power_top_share_bps = 10_001;
     assert_eq!(
         record_pol_g1_snapshot("arkhe-pol-g1-test-svc", &out_of_range_top_share),
@@ -271,12 +271,34 @@ fn pol_g1_snapshot_rejects_unlisted_region_or_out_of_range_bps() {
         })
     );
 
+    // Códigos não segmentados ("global", "na") e slugs livres ("ai_foundation") devem falhar fechado.
+    for forbidden_region in ["global", "GLOBAL", "na", "NA", "001", "br"] {
+        let mut bad = valid.clone();
+        bad.region = forbidden_region.to_string();
+        assert_eq!(
+            record_pol_g1_snapshot("arkhe-pol-g1-test-svc", &bad),
+            Err(PolG1ValidationError::UnlistedRegion {
+                region: forbidden_region.to_string(),
+            })
+        );
+    }
+    for forbidden_sector in ["ai_foundation", "cloud_compute", "global", "na"] {
+        let mut bad = valid.clone();
+        bad.sector = forbidden_sector.to_string();
+        assert_eq!(
+            record_pol_g1_snapshot("arkhe-pol-g1-test-svc", &bad),
+            Err(PolG1ValidationError::UnlistedSector {
+                sector: forbidden_sector.to_string(),
+            })
+        );
+    }
+
     let metrics_text = render_metrics();
     assert!(metrics_text.contains(POL_G1_HHI_BPS_METRIC));
     assert!(metrics_text.contains(POL_G1_TOP_SHARE_BPS_METRIC));
     assert!(metrics_text.contains(POL_G1_SNAPSHOT_REJECTIONS_TOTAL_METRIC));
-    assert!(metrics_text.contains("region=\"br\""));
-    assert!(metrics_text.contains("sector=\"ai_foundation\""));
+    assert!(metrics_text.contains("region=\"BR\""));
+    assert!(metrics_text.contains("sector=\"CNAE-6201\""));
     assert!(
         !metrics_text.contains("tenant-secret-region-999"),
         "região rejeitada não pode vazar para métricas Prometheus"

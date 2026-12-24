@@ -385,7 +385,7 @@ test('passes_wcag22_aa_axe_audit_on_rendered_routes', async () => {
     const unauthPage = await unauthContext.newPage();
     unauthPage.on('pageerror', err => pageErrors.push(err.message));
     await installSyntheticApi(unauthPage, { authenticated: false });
-    await unauthPage.goto(`${origin}/`, { waitUntil: 'networkidle' });
+    await unauthPage.goto(`${origin}/`, { waitUntil: 'domcontentloaded' });
     await unauthPage.getByRole('heading', { name: 'Arkhe Enterprise', level: 1 }).waitFor();
     await auditPage(unauthPage, '/ (não autenticado)', { screenshotName: 'enterprise-unauth' });
     await unauthContext.close();
@@ -401,7 +401,7 @@ test('passes_wcag22_aa_axe_audit_on_rendered_routes', async () => {
     await installSyntheticApi(page, { authenticated: true });
 
     // 2a. Dashboard (/) + skip link e landmark main#conteudo no DOM real
-    await page.goto(`${origin}/`, { waitUntil: 'networkidle' });
+    await page.goto(`${origin}/`, { waitUntil: 'domcontentloaded' });
     await page.locator('main#conteudo[tabindex="-1"]').waitFor();
     assert.equal(await page.locator('a.skip[href="#conteudo"]').count(), 1);
     await auditPage(page, '/ (painel autenticado)', { screenshotName: 'enterprise-dashboard' });
@@ -424,7 +424,7 @@ test('passes_wcag22_aa_axe_audit_on_rendered_routes', async () => {
     );
 
     // 2c. /perfis + verificação real de <fieldset class="ent-fieldset"><legend>
-    await page.goto(`${origin}/perfis`, { waitUntil: 'networkidle' });
+    await page.goto(`${origin}/perfis`, { waitUntil: 'domcontentloaded' });
     await page.getByRole('heading', { name: 'Seu setor. Sua perspectiva.', level: 1 }).waitFor();
     assert.ok(
       (await page.locator('fieldset.ent-fieldset > legend').count()) >= 1,
@@ -435,7 +435,7 @@ test('passes_wcag22_aa_axe_audit_on_rendered_routes', async () => {
     // 2d. /onboarding (portão de pré-requisitos + modo pré-visualização com fieldset/legend)
     await page.unroute('**/api/**');
     await installSyntheticApi(page, { authenticated: true, profile: null });
-    await page.goto(`${origin}/onboarding`, { waitUntil: 'networkidle' });
+    await page.goto(`${origin}/onboarding`, { waitUntil: 'domcontentloaded' });
     const previewBtn = page.getByRole('button', { name: /Continuar em modo de pré-visualização/i });
     await previewBtn.waitFor();
     await auditPage(page, '/onboarding (portão de pré-requisitos)', {
@@ -456,7 +456,7 @@ test('passes_wcag22_aa_axe_audit_on_rendered_routes', async () => {
     });
 
     // 2e. Página 404 (not-found.tsx)
-    await page.goto(`${origin}/rota-inexistente`, { waitUntil: 'networkidle' });
+    await page.goto(`${origin}/rota-inexistente`, { waitUntil: 'domcontentloaded' });
     await page.getByRole('heading', { name: 'Este endereço não está ativo neste portal' }).waitFor();
     await auditPage(page, '/rota-inexistente (404)', { screenshotName: 'enterprise-404' });
 
@@ -561,7 +561,7 @@ test('representation tab with active representationPolicy has zero WCAG 2.2 axe 
       },
     });
 
-    await page.goto(`${origin}/onboarding`, { waitUntil: 'networkidle' });
+    await page.goto(`${origin}/onboarding`, { waitUntil: 'domcontentloaded' });
     const pemSummary = page.locator('.ent-pem-summary');
     await pemSummary.waitFor({ state: 'visible' });
 
