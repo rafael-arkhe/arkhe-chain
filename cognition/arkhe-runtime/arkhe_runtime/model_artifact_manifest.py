@@ -31,6 +31,10 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PublicKey,
 )
 
+from arkhe_runtime.artifact_security_validation import (
+    PickleDeserializationBlockedError,
+    assert_not_pickle_artifact,
+)
 from arkhe_runtime.eval_receipt import (
     EvaluatorKeyRegistry,
     canonical_json_bytes,
@@ -264,7 +268,15 @@ def compute_weights_sha256(weights_bytes: bytes) -> str:
             "weights_bytes deve ser sequência não vazia de bytes.",
             reason="empty_weights_bytes",
         )
-    return hashlib.sha256(weights_bytes).hexdigest()
+    raw_bytes = bytes(weights_bytes)
+    try:
+        assert_not_pickle_artifact(data=raw_bytes)
+    except PickleDeserializationBlockedError as exc:
+        raise ModelArtifactManifestError(
+            f"FAIL_CLOSED: pesos em formato pickle bloqueados ({exc.reason}).",
+            reason="pickle_deserialization_forbidden",
+        ) from exc
+    return hashlib.sha256(raw_bytes).hexdigest()
 
 
 @dataclass(frozen=True)

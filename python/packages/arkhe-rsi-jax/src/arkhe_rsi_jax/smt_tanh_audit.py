@@ -218,7 +218,33 @@ def audit_checkpoint_smt(
     if max_coords is not None and max_coords <= 0:
         raise ValueError(f"max_coords deve ser positivo ou None, recebido: {max_coords}")
 
-    with np.load(npz_path) as raw:
+    for suffix in npz_path.suffixes:
+        if suffix.lower() in {".pkl", ".pickle", ".dill", ".joblib", ".cloudpickle"}:
+            raise ValueError(
+                f"FAIL_CLOSED: checkpoint pickle proibido ({suffix.lower()}): {npz_path}"
+            )
+    try:
+        from arkhe_runtime.artifact_security_validation import (
+            PickleDeserializationBlockedError,
+            assert_not_pickle_artifact,
+        )
+
+        try:
+            assert_not_pickle_artifact(path=npz_path)
+        except PickleDeserializationBlockedError as exc:
+            raise ValueError(
+                f"FAIL_CLOSED: payload pickle detectado no checkpoint ({exc.reason}): {npz_path}"
+            ) from exc
+    except ImportError:
+        if npz_path.is_file():
+            with npz_path.open("rb") as fh:
+                head = fh.read(4)
+            if len(head) >= 2 and head[0] == 0x80 and 2 <= head[1] <= 15:
+                raise ValueError(
+                    f"FAIL_CLOSED: magic bytes de pickle protocol {head[1]} detectados em {npz_path}"
+                )
+
+    with np.load(npz_path, allow_pickle=False) as raw:
         arrays = {k: np.asarray(raw[k]) for k in raw.files}
 
     ckpt_hash = neural_certificate.compute_checkpoint_blake3(arrays)
