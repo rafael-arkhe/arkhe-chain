@@ -12,6 +12,8 @@ Sem acoplamento a PyTorch/JAX e sem replicar acumuladores de `arkhe-rsi-jax`.
 from __future__ import annotations
 
 import math
+import re
+import unicodedata
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
@@ -21,11 +23,17 @@ from arkhe_runtime.eval_receipt import (
     NumericTolerancePolicy,
     VerificationMode,
     normalize_canonical_float,
-    sha256_canonical,
     verify_exact_digest,
     verify_numeric_within_tolerance,
 )
-from arkhe_runtime.experiment_contract import ExperimentContractError
+from arkhe_runtime.experiment_contract import (
+    ExperimentContractError,
+    sha256_jcs_canonical,
+)
+from arkhe_runtime.model_artifact_manifest import (
+    FORBIDDEN_PLACEHOLDER_TOKENS,
+    REASON_FORBIDDEN_PLACEHOLDER_VALUE,
+)
 
 PRETRAINING_ARCH_CONTRACT_SCHEMA_VERSION = "arkhe.f1.pretraining-arch-contract.v1"
 
@@ -92,7 +100,16 @@ def _require_non_empty_str(value: Any, field_name: str) -> str:
             f"Campo obrigatório '{field_name}' ausente ou vazio.",
             reason=f"invalid_{field_name}",
         )
-    return value.strip()
+    cleaned = unicodedata.normalize("NFC", value).strip()
+    lowered = cleaned.lower()
+    if lowered in FORBIDDEN_PLACEHOLDER_TOKENS or any(
+        tok in FORBIDDEN_PLACEHOLDER_TOKENS for tok in re.split(r"[\s:_\-.]+", lowered) if tok
+    ):
+        raise PretrainingArchContractError(
+            f"Valor placeholder proibido em '{field_name}': {cleaned!r}.",
+            reason=REASON_FORBIDDEN_PLACEHOLDER_VALUE,
+        )
+    return cleaned
 
 
 def _require_positive_int(value: Any, field_name: str) -> int:
@@ -380,8 +397,8 @@ class CoordinateCheckEvidence:
         }
 
     def canonical_digest(self) -> str:
-        """Calcula o digest SHA-256 canônico da evidência empírica medida."""
-        return sha256_canonical(self.to_canonical_dict())
+        """Calcula o digest SHA-256 canônico JCS (RFC 8785) da evidência empírica medida."""
+        return sha256_jcs_canonical(self.to_canonical_dict())
 
 
 @dataclass(frozen=True)
@@ -622,8 +639,8 @@ class PretrainingArchitectureOptimizerContract:
         }
 
     def contract_digest(self) -> str:
-        """Calcula o digest SHA-256 canônico do contrato validado."""
-        return sha256_canonical(self.to_canonical_dict())
+        """Calcula o digest SHA-256 canônico JCS (RFC 8785) do contrato validado."""
+        return sha256_jcs_canonical(self.to_canonical_dict())
 
 
 def _validate_scale_tier_and_architecture(

@@ -126,6 +126,17 @@ describe('ReportExportService', () => {
       vi.advanceTimersByTime(1);
       expect(revokeUrlSpy).toHaveBeenCalledTimes(3);
       expect(revokeUrlSpy).toHaveBeenLastCalledWith('blob:mock-report-3');
+
+      service.downloadJson('{"ok":true}', 'ledger.json', {revokeDelayMs: 100});
+      const jsonBlobArg = createUrlSpy.mock.calls.at(-1)?.[0] as Blob;
+      expect(jsonBlobArg).toBeInstanceOf(Blob);
+      expect(jsonBlobArg.type).toContain('application/json');
+      expect(document.body.querySelectorAll('a').length).toBe(initialAnchors);
+      vi.advanceTimersByTime(99);
+      expect(revokeUrlSpy).toHaveBeenCalledTimes(3);
+      vi.advanceTimersByTime(1);
+      expect(revokeUrlSpy).toHaveBeenCalledTimes(4);
+      expect(revokeUrlSpy).toHaveBeenLastCalledWith('blob:mock-report-4');
     } finally {
       vi.useRealTimers();
     }

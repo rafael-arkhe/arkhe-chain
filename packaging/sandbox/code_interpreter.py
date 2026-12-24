@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -70,16 +71,40 @@ class SandboxUnavailableError(RuntimeError):
     """Erro fail-closed emitido quando Landlock/Firecracker não está disponível em produção."""
 
 
+def _normalize_nfc(value: Any) -> Any:
+    """Normaliza recursivamente strings e chaves de dicionários para UTF-8 NFC (F0.1/F0.2)."""
+    if isinstance(value, str):
+        return unicodedata.normalize("NFC", value)
+    if isinstance(value, Mapping):
+        normalized: dict[Any, Any] = {}
+        for key, item in value.items():
+            norm_key = _normalize_nfc(key)
+            if norm_key in normalized:
+                raise SandboxContractError(
+                    f"FAIL_CLOSED: colisão de chaves após normalização NFC: {norm_key!r}."
+                )
+            normalized[norm_key] = _normalize_nfc(item)
+        return normalized
+    if isinstance(value, list):
+        return [_normalize_nfc(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_normalize_nfc(item) for item in value)
+    return value
+
+
 def canonical_json_dumps(payload: Any) -> str:
-    """Serializa payload em JSON compacto e determinístico."""
+    """Serializa payload em JSON canônico UTF-8 -> NFC -> JCS compacto e determinístico."""
     try:
+        normalized_payload = _normalize_nfc(payload)
         return json.dumps(
-            payload,
+            normalized_payload,
             sort_keys=True,
             separators=(",", ":"),
             ensure_ascii=False,
             allow_nan=False,
         )
+    except SandboxContractError:
+        raise
     except (TypeError, ValueError) as exc:
         raise SandboxContractError(
             f"FAIL_CLOSED: payload não é serializável em JSON canônico: {exc}"
@@ -87,8 +112,8 @@ def canonical_json_dumps(payload: Any) -> str:
 
 
 def sha256_text(text: str) -> str:
-    """Calcula digest SHA-256 hexadecimal de texto UTF-8."""
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+    """Calcula digest SHA-256 hexadecimal de texto normalizado em UTF-8 NFC."""
+    return hashlib.sha256(unicodedata.normalize("NFC", text).encode("utf-8")).hexdigest()
 
 
 def _validate_sha256_hex(value: Any, field_name: str) -> str:
@@ -378,6 +403,15 @@ class SandboxExecutor(Protocol):
 
     def execute(self, spec: SandboxExecSpec) -> SandboxExecReceipt:
         """Executa a especificação de código isolada e retorna recibo determinístico."""
+        ...
+
+
+@runtime_checkable
+class FirecrackerRunner(Protocol):
+    """Protocolo explícito para executor dedicado em microVM Firecracker (KVM + jailer)."""
+
+    def __call__(self, spec: SandboxExecSpec) -> SandboxExecReceipt:
+        """Executa a especificação em microVM Firecracker real e retorna recibo determinístico."""
         ...
 
 
@@ -695,11 +729,17 @@ class LandlockCodeInterpreter:
         *,
         exported_policy: ExportedSandboxPolicy | None = None,
         capability_probe: Callable[[], KernelSandboxCapabilities] | None = None,
+        firecracker_runner: FirecrackerRunner | None = None,
         repo_root: Path | None = None,
         python_executable: str | None = None,
     ) -> None:
+        if firecracker_runner is not None and not callable(firecracker_runner):
+            raise SandboxContractError(
+                "FAIL_CLOSED: firecracker_runner deve ser callable compatível com FirecrackerRunner."
+            )
         self._exported_policy = exported_policy or load_exported_sandbox_policy(repo_root=repo_root)
         self._capability_probe = capability_probe or probe_kernel_sandbox_capabilities
+        self._firecracker_runner: FirecrackerRunner | None = firecracker_runner
         self._python_executable = python_executable or sys.executable
 
     @property
@@ -718,16 +758,26 @@ class LandlockCodeInterpreter:
                     f"ABI detectada={caps.landlock_abi_version!r}; fallback permissivo proibido."
                 )
             if spec.isolation_backend == "firecracker-microvm":
-                if caps.firecracker_available:
-                    return "firecracker-microvm"
-                raise SandboxUnavailableError(
-                    "FAIL_CLOSED: Firecracker microVM (KVM + jailer) indisponível em produção; "
-                    "fallback permissivo proibido."
-                )
+                if not caps.firecracker_available:
+                    raise SandboxUnavailableError(
+                        "FAIL_CLOSED: Firecracker microVM (KVM + jailer) indisponível em produção; "
+                        "fallback permissivo proibido."
+                    )
+                if self._firecracker_runner is None:
+                    raise SandboxUnavailableError(
+                        "FAIL_CLOSED: executor Firecracker microVM (KVM + jailer) não configurado; "
+                        "fallback para subprocesso no host proibido."
+                    )
+                return "firecracker-microvm"
             if caps.landlock_supported:
                 return "landlock-lsm"
             if caps.firecracker_available:
-                return "firecracker-microvm"
+                if self._firecracker_runner is not None:
+                    return "firecracker-microvm"
+                raise SandboxUnavailableError(
+                    "FAIL_CLOSED: executor Firecracker microVM (KVM + jailer) não configurado; "
+                    "fallback para subprocesso no host proibido."
+                )
             raise SandboxUnavailableError(
                 "FAIL_CLOSED: kernel sem suporte qualificado a Landlock LSM (ABI >= 4) ou "
                 "Firecracker microVM (KVM + jailer) em produção; fallback permissivo proibido."
@@ -735,12 +785,18 @@ class LandlockCodeInterpreter:
 
         if spec.isolation_backend == "landlock-lsm" and caps.landlock_supported:
             return "landlock-lsm"
-        if spec.isolation_backend == "firecracker-microvm" and caps.firecracker_available:
-            return "firecracker-microvm"
+        if spec.isolation_backend == "firecracker-microvm":
+            if self._firecracker_runner is None:
+                raise SandboxUnavailableError(
+                    "FAIL_CLOSED: executor Firecracker microVM (KVM + jailer) não configurado; "
+                    "fallback para subprocesso no host proibido."
+                )
+            if caps.firecracker_available:
+                return "firecracker-microvm"
         if spec.isolation_backend == "auto":
             if caps.landlock_supported:
                 return "landlock-lsm"
-            if caps.firecracker_available:
+            if caps.firecracker_available and self._firecracker_runner is not None:
                 return "firecracker-microvm"
         if caps.linux_namespaces_supported:
             return "linux-ns-rlimit-ci"
@@ -753,7 +809,30 @@ class LandlockCodeInterpreter:
         if not isinstance(spec, SandboxExecSpec):
             raise SandboxContractError("FAIL_CLOSED: spec deve ser instância de SandboxExecSpec.")
         backend = self._resolve_isolation_backend(spec)
+        if backend == "firecracker-microvm":
+            if self._firecracker_runner is None:
+                raise SandboxUnavailableError(
+                    "FAIL_CLOSED: executor Firecracker microVM (KVM + jailer) não configurado; "
+                    "fallback para subprocesso no host proibido."
+                )
+            receipt = self._firecracker_runner(spec)
+            if not isinstance(receipt, SandboxExecReceipt):
+                raise SandboxContractError(
+                    "FAIL_CLOSED: executor Firecracker deve retornar SandboxExecReceipt."
+                )
+            if receipt.isolation_backend != "firecracker-microvm":
+                raise SandboxContractError(
+                    "FAIL_CLOSED: recibo do executor Firecracker deve declarar "
+                    "isolation_backend='firecracker-microvm'."
+                )
+            return receipt
+
         apply_landlock = backend == "landlock-lsm"
+        if spec.target_environment == "production" and not apply_landlock:
+            raise SandboxUnavailableError(
+                "FAIL_CLOSED: execução em produção sem Landlock LSM ativo ou executor "
+                "Firecracker dedicado é proibida."
+            )
 
         with tempfile.TemporaryDirectory(prefix="arkhe-repl-sandbox-") as td:
             workspace_path = Path(td)
@@ -847,6 +926,7 @@ __all__ = [
     "SANDBOX_EXEC_SPEC_SCHEMA",
     "SANDBOX_RECEIPT_DIGEST_DOMAIN",
     "ExportedSandboxPolicy",
+    "FirecrackerRunner",
     "KernelSandboxCapabilities",
     "LandlockCodeInterpreter",
     "SandboxContractError",

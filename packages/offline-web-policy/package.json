@@ -28,6 +28,10 @@
       "types": "./dist/csp.d.ts",
       "import": "./dist/csp.js"
     },
+    "./csp-report-handler": {
+      "types": "./dist/csp-report-handler.d.ts",
+      "import": "./dist/csp-report-handler.js"
+    },
     "./trusted-types": {
       "types": "./dist/trusted-types.d.ts",
       "import": "./dist/trusted-types.js"

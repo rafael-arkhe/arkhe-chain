@@ -373,12 +373,22 @@ export class ReportExportService {
     window.addEventListener('afterprint', cleanup);
     window.print();
   }
-  downloadBlob(blob: Blob, fileName: string, options?: BlobDownloadOptions): void {
+
+  downloadJson(content: string, fileName: string, options: BlobDownloadOptions = {}): void {
+    triggerSharedBlobDownload(
+      content,
+      'application/json;charset=utf-8',
+      fileName,
+      options.revokeDelayMs !== undefined ? {revokeDelayMs: options.revokeDelayMs} : undefined,
+    );
+  }
+
+  downloadBlob(blob: Blob, fileName: string, options: BlobDownloadOptions = {}): void {
     triggerSharedBlobDownload(
       blob,
       blob.type,
       fileName,
-      options?.revokeDelayMs !== undefined ? {revokeDelayMs: options.revokeDelayMs} : undefined,
+      options.revokeDelayMs !== undefined ? {revokeDelayMs: options.revokeDelayMs} : undefined,
     );
   }
 }

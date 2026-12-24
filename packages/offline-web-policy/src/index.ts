@@ -1,20 +1,42 @@
 export {
+  CSP_REPORT_ACCEPTED_CONTENT_TYPES,
+  CSP_REPORT_COLLECTOR_CONTRACT,
+  CSP_VIOLATION_NOISE_CATEGORIES,
+  DEDUP_WINDOW_MS,
   DEFAULT_TRUSTED_TYPES_POLICIES,
   FORBIDDEN_REMOTE_HOST_PATTERNS,
+  MAX_CSP_REPORT_BYTES,
   OFFLINE_CSP,
+  REPORTING_ENDPOINT_GROUP,
+  REPORT_URI,
   buildCspMetaTag,
   buildOfflineCsp,
+  buildReportingEndpointsHeader,
   buildTrustedTypesReportOnlyCsp,
   buildVercelSecurityHeaders,
   parseCsp,
 } from "./csp.js";
 export type {
+  CanonicalCspViolation,
   CspOptions,
+  CspReportCollectorContract,
+  CspReportContentType,
+  CspReportHandlerOptions,
+  CspReportRecord,
   CspTarget,
+  CspViolationNoiseCategory,
   TrustedTypesReportOnlyOptions,
   VercelHeaderItem,
   VercelHeaderRule,
 } from "./csp.js";
+
+export {
+  canonicalizeCspField,
+  classifyCspViolation,
+  computeCspViolationFingerprint,
+  createCspReportHandler,
+  extractCspViolations,
+} from "./csp-report-handler.js";
 
 export {
   ARKHE_WORKER_TRUSTED_TYPES_POLICY_NAME,

@@ -141,8 +141,13 @@ export function triggerBlobDownload(
   let link: BlobDownloadAnchor | null = null;
   try {
     link = doc.createElement("a");
-    link.href = objectUrl;
-    link.download = filename;
+    if (typeof link.setAttribute === "function") {
+      link.setAttribute("href", objectUrl);
+      link.setAttribute("download", filename);
+    } else {
+      link.href = objectUrl;
+      link.download = filename;
+    }
     if (link.style) {
       link.style.display = "none";
     }
