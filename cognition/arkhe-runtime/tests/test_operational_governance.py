@@ -231,6 +231,7 @@ def _make_fixture():
         root_policy=root_policy,
         key_registry=registry,
         active_manifests={manifest.experiment_id: manifest},
+        enforce_trajectory_safety=False,
     )
     return {
         "authority_priv": authority_priv,

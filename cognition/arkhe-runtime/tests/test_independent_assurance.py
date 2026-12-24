@@ -492,6 +492,7 @@ def _make_full_f1_to_f5_fixture():
         root_policy=root_policy,
         key_registry=internal_registry,
         active_manifests={manifest.experiment_id: manifest},
+        enforce_trajectory_safety=False,
     )
     request = OperationalActionRequest(
         operation_id=_hex64("6"),

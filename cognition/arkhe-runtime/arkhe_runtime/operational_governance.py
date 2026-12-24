@@ -3976,7 +3976,7 @@ class OperationalGovernanceController:
         aaca_seam_s6_reconciler: SeamS6EffectLedgerReconciler | None = None,
         require_aaca_receipt: bool = False,
         trajectory_safety_evaluator: TrajectorySafetyEvaluator | None = None,
-        enforce_trajectory_safety: bool = False,
+        enforce_trajectory_safety: bool = True,
         scalable_oversight_gate: ScalableOversightGateProtocol | None = None,
         require_scalable_oversight: bool = False,
     ) -> None:

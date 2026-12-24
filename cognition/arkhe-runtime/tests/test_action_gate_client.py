@@ -242,6 +242,7 @@ def test_rpc_execute_action_uses_execute_request_v2_with_htn_metadata(monkeypatc
         model_id=model_id,
         private_key="0x" + (0xA11CE).to_bytes(32, "big").hex(),
         action_scope=action_scope,
+        enforce_trajectory_safety=False,
     )
     receipt = client.execute_action(
         action="verify_state",
@@ -483,6 +484,7 @@ def test_execute_state_transition_encodes_action_type_and_emits_verifiable_recei
         model_id=sim.model_id,
         executor=sim.execute,
         action_scope=candidate.action_scope,
+        enforce_trajectory_safety=False,
     )
     receipt = client.execute_state_transition(candidate, step_index=2)
     assert receipt.approved is True
@@ -711,7 +713,11 @@ def test_asm_retirement_requires_candidate_act_and_7_invariants() -> None:
     from arkhe_runtime.wormgraph_client import InMemoryWormGraphClient
 
     sim = LocalActionGateSimulator()
-    client = ActionGateClient(model_id=sim.model_id, executor=sim.execute)
+    client = ActionGateClient(
+        model_id=sim.model_id,
+        executor=sim.execute,
+        enforce_trajectory_safety=False,
+    )
     adapter = EvmActionGateAdapter(client)
     wormgraph = InMemoryWormGraphClient()
 

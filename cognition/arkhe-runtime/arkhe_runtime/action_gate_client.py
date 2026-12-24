@@ -1224,7 +1224,7 @@ class ActionGateClient:
         aaca_seam_s5_binder: SeamS5ActionGateBinder | None = None,
         default_containment_level: ContainmentLevel | None = None,
         trajectory_safety_evaluator: TrajectorySafetyEvaluator | None = None,
-        enforce_trajectory_safety: bool = False,
+        enforce_trajectory_safety: bool = True,
     ) -> None:
         self.rpc_url = rpc_url
         self.gate_address = gate_address

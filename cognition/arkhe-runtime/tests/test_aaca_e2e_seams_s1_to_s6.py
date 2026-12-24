@@ -567,6 +567,7 @@ def test_aaca_canonical_pipeline_s1_to_s6_rejects_divergent_epistemic_state() ->
         key_registry=registry,
         active_manifests={manifest.experiment_id: manifest},
         require_aaca_receipt=True,
+        enforce_trajectory_safety=False,
     )
 
     # 5a. Em L4, CALIBRATED_UNDER_SHIFT derivado do Seam S4 é insuficiente (fail-closed)
