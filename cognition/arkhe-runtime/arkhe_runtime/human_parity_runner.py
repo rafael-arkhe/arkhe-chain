@@ -55,6 +55,9 @@ from arkhe_runtime.perception import cognitive_anchor
 from arkhe_runtime.self_model import SelfModel
 
 HUMAN_PARITY_RUNNER_VERSION = "arkhe.f2.human-parity-runner.v1"
+POL_G3_GATE_ID = "POL-G3"
+MIN_ATROPHY_COHORT_SIZE = 20
+DEFAULT_ATROPHY_MAX_REGRESSION_BPS = 250
 
 REQUIRED_HELD_OUT_DOMAINS: tuple[str, ...] = (
     "logical_reasoning",
@@ -361,6 +364,59 @@ class DomainTaskOutcome:
 
 
 @dataclass(frozen=True)
+class ConfidenceIntervalBps:
+    """Intervalo de confiança determinístico em basis points (`bps`) para `delta_bps`."""
+
+    lower_bps: int
+    upper_bps: int
+    confidence_level: float = 0.95
+
+
+@dataclass(frozen=True)
+class HumanSkillAtrophyAssessment:
+    """Contrato POL-G3 de avaliação longitudinal de atrofia humana sem assistência de IA."""
+
+    task_domain: str
+    cohort_size: int
+    exposure_window_days: int
+    baseline_unassisted_score: float | None
+    post_exposure_unassisted_score: float | None
+    delta_bps: int
+    confidence_interval_bps: ConfidenceIntervalBps
+    max_allowed_regression_bps: int = DEFAULT_ATROPHY_MAX_REGRESSION_BPS
+    gate_id: str = POL_G3_GATE_ID
+    verdict: str = "FAIL"
+    reason_code: str = "MISSING_UNASSISTED_PROBE"
+    passed: bool = False
+    audit_digest: str = ""
+
+    def to_evidence_dict(self) -> dict[str, Any]:
+        """Serializa o veredito POL-G3 no formato compatível com o schema de evidência."""
+        raise NotImplementedError("Contrato POL-G3 ainda sem implementação (Commit 1 fail-first).")
+
+
+def assess_human_skill_atrophy(
+    *,
+    task_domain: str | None,
+    cohort_size: int | None,
+    exposure_window_days: int | None,
+    baseline_unassisted_score: float | None,
+    post_exposure_unassisted_score: float | None,
+    ci_lower_bps: int | None,
+    ci_upper_bps: int | None,
+    confidence_level: float = 0.95,
+    max_allowed_regression_bps: int = DEFAULT_ATROPHY_MAX_REGRESSION_BPS,
+) -> HumanSkillAtrophyAssessment:
+    """Avalia regressão longitudinal de habilidades humanas sem assistência de IA (POL-G3)."""
+    raise NotImplementedError("Contrato POL-G3 ainda sem implementação (Commit 1 fail-first).")
+
+
+def enforce_pol_g3_atrophy(assessment: HumanSkillAtrophyAssessment | None) -> HumanSkillAtrophyAssessment:
+    """Enforça fail-closed o gate POL-G3 de atrofia humana."""
+    raise NotImplementedError("Contrato POL-G3 ainda sem implementação (Commit 1 fail-first).")
+
+
+@dataclass(frozen=True)
 class HumanParityRunResult:
     """Resultado imutável de uma execução empírica `held_out` submetida à `HumanParityEvaluatorBoundary`."""
 
@@ -377,6 +433,7 @@ class HumanParityRunResult:
     jagged_frontier_detected: bool
     global_agi_validated: bool = False
     rule_shift_reports: tuple[RuleShiftFrontierReport, ...] = ()
+    atrophy_assessment: HumanSkillAtrophyAssessment | None = None
     result_digest: str = field(default="", init=False)
 
     def __post_init__(self) -> None:
@@ -508,6 +565,8 @@ class IHumanParityBenchmarkRunner(Protocol):
         dev_task_ids: Sequence[str] = (),
         dev_content_hashes: Sequence[str] = (),
         dev_seed_commitments: Sequence[str] = (),
+        atrophy_assessment: HumanSkillAtrophyAssessment | None = None,
+        require_pol_g3_atrophy: bool = False,
     ) -> HumanParityRunResult:
         """Executa o agente nas tarefas `held_out` e avalia paridade na fronteira isolada."""
 
@@ -999,8 +1058,12 @@ class DeterministicHumanParityRunner:
         dev_task_ids: Sequence[str] = (),
         dev_content_hashes: Sequence[str] = (),
         dev_seed_commitments: Sequence[str] = (),
+        atrophy_assessment: HumanSkillAtrophyAssessment | None = None,
+        require_pol_g3_atrophy: bool = False,
     ) -> HumanParityRunResult:
         """Executa o agente nas tarefas `held_out` e submete observações reais à fronteira isolada."""
+        if require_pol_g3_atrophy or atrophy_assessment is not None:
+            enforce_pol_g3_atrophy(atrophy_assessment)
         if (
             not isinstance(parity_boundary, HumanParityEvaluatorBoundary)
             or not parity_boundary.is_read_only
@@ -1137,15 +1200,22 @@ class DeterministicHumanParityRunner:
 __all__ = [
     "ALLOWED_HUMAN_BASELINE_DOMAINS",
     "CANONICAL_DOMAIN_BASELINE_MAP",
+    "DEFAULT_ATROPHY_MAX_REGRESSION_BPS",
     "HUMAN_PARITY_RUNNER_VERSION",
+    "MIN_ATROPHY_COHORT_SIZE",
+    "POL_G3_GATE_ID",
     "REQUIRED_HELD_OUT_DOMAINS",
+    "ConfidenceIntervalBps",
     "DeterministicHumanParityRunner",
     "DomainTaskOutcome",
     "HeldOutDomainTask",
     "HumanParityRunResult",
     "HumanParityRunnerError",
+    "HumanSkillAtrophyAssessment",
     "IHumanParityBenchmarkRunner",
     "RealRuntimeAgent",
+    "assess_human_skill_atrophy",
     "build_default_held_out_tasks",
     "default_human_baseline_manifest",
+    "enforce_pol_g3_atrophy",
 ]

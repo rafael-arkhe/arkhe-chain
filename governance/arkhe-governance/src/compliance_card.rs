@@ -9,6 +9,12 @@ use std::fmt;
 /// Versão canônica do esquema de `ComplianceModelCard`.
 pub const COMPLIANCE_CARD_SCHEMA_VERSION: &str = "arkhe.compliance_model_card.v1";
 
+/// Identificador canônico do gate POL-G3 (Atrofia Humana & Residual Claims).
+pub const POL_G3_GATE_ID: &str = "POL-G3";
+
+/// Soma obrigatória de participação de controle (`control_share_bps`) por ativo crítico.
+pub const POL_G3_TOTAL_CONTROL_SHARE_BPS: u32 = 10_000;
+
 const CANONICAL_FRAMEWORKS: [&str; 4] = ["Decreto 13.135/2026", "EU AI Act", "LGPD", "NIST AI RMF"];
 
 /// Erro fail-closed emitido quando evidências obrigatórias estão ausentes ou inválidas.
@@ -41,6 +47,59 @@ impl fmt::Display for ComplianceCardError {
 
 impl std::error::Error for ComplianceCardError {}
 
+/// Detentor individual de direito residual sobre um ativo crítico (`model`, `compute` ou `data`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ResidualClaimHolder {
+    /// Identificador único do detentor de direito residual.
+    pub holder_id: String,
+    /// Jurisdição legal aplicável ao detentor.
+    pub jurisdiction: String,
+    /// Base jurídica ou instrumento contratual que fundamenta o direito residual.
+    pub legal_basis: String,
+    /// Participação de controle em basis points (`1..=10_000`).
+    pub control_share_bps: u32,
+}
+
+/// Registro verificável POL-G3 de detentores de direitos residuais sobre `model`, `compute` e `data`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResidualClaimsRegistry {
+    /// Detentores de direitos residuais sobre o modelo (`model`), somando `10_000 bps`.
+    pub model: Vec<ResidualClaimHolder>,
+    /// Detentores de direitos residuais sobre a infraestrutura de computação (`compute`), somando `10_000 bps`.
+    pub compute: Vec<ResidualClaimHolder>,
+    /// Detentores de direitos residuais sobre os dados (`data`), somando `10_000 bps`.
+    pub data: Vec<ResidualClaimHolder>,
+    /// Digest determinístico SHA-256 (`UTF-8 -> NFC -> JCS`) sobre os três ativos críticos.
+    pub audit_digest: String,
+}
+
+impl ResidualClaimsRegistry {
+    /// Constrói e valida fail-closed o registro de direitos residuais para `model`, `compute` e `data`.
+    pub fn new(
+        _model: Vec<ResidualClaimHolder>,
+        _compute: Vec<ResidualClaimHolder>,
+        _data: Vec<ResidualClaimHolder>,
+    ) -> Result<Self, ComplianceCardError> {
+        Err(ComplianceCardError::InvalidEvidence {
+            field: "residual_claims".to_string(),
+            reason: "contrato POL-G3 ainda não implementado (Commit 1 fail-first)".to_string(),
+        })
+    }
+
+    /// Revalida fail-closed um registro de direitos residuais e seu `audit_digest`.
+    pub fn validate(&self) -> Result<Self, ComplianceCardError> {
+        Err(ComplianceCardError::InvalidEvidence {
+            field: "residual_claims".to_string(),
+            reason: "contrato POL-G3 ainda não implementado (Commit 1 fail-first)".to_string(),
+        })
+    }
+
+    /// Verifica se `audit_digest` corresponde exatamente ao digest canônico `UTF-8 -> NFC -> JCS`.
+    pub fn verify_audit_digest(&self) -> bool {
+        false
+    }
+}
+
 /// Entrada estruturada para geração determinística de `ComplianceModelCard`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ComplianceCardInput {
@@ -54,6 +113,8 @@ pub struct ComplianceCardInput {
     pub lgpd_scope: Option<String>,
     /// Timestamp UTC ISO-8601 fornecido explicitamente para garantir determinismo.
     pub generated_at_utc: String,
+    /// Registro verificável POL-G3 de direitos residuais sobre `model`, `compute` e `data` (obrigatório).
+    pub residual_claims: Option<ResidualClaimsRegistry>,
     /// Classificação de risco no EU AI Act (opcional; quando ausente fica pendente de revisão).
     pub eu_ai_act_risk_tier: Option<String>,
     /// Perfil/referência de mapeamento no NIST AI RMF (opcional).
@@ -98,6 +159,8 @@ pub struct ComplianceModelCard {
     pub frameworks: Vec<String>,
     /// Controles regulatórios ordenados deterministicamente.
     pub controls: Vec<RegulatoryControlStatus>,
+    /// Registro validado POL-G3 de direitos residuais (`model`, `compute`, `data`).
+    pub residual_claims: ResidualClaimsRegistry,
     /// Representação JSON canônica (chaves ordenadas lexicograficamente).
     pub canonical_json: String,
     /// Relatório Markdown determinístico em português do Brasil (`pt-BR`).
@@ -119,6 +182,14 @@ impl ComplianceModelCard {
         let lgpd_scope = require_non_empty(input.lgpd_scope.as_deref(), "lgpd_scope")?;
         let generated_at_utc =
             require_non_empty(Some(input.generated_at_utc.as_str()), "generated_at_utc")?;
+        let residual_claims = match &input.residual_claims {
+            Some(registry) => registry.validate()?,
+            None => {
+                return Err(ComplianceCardError::MissingMandatoryEvidence {
+                    field: "residual_claims".to_string(),
+                });
+            }
+        };
 
         let eu_ai_act_risk_tier = optional_non_empty(input.eu_ai_act_risk_tier.as_deref());
         let nist_ai_rmf_profile = optional_non_empty(input.nist_ai_rmf_profile.as_deref());
@@ -286,6 +357,7 @@ impl ComplianceModelCard {
             generated_at_utc,
             frameworks,
             controls,
+            residual_claims,
             canonical_json,
             markdown,
             sha256_digest,
