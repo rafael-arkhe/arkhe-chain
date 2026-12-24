@@ -3,16 +3,17 @@
 Define o schema `ZkAgentEnvelope`, o resultado estruturado `ZkAgentVerificationResult`,
 o protocolo `SnarkProofBackend`, a interface abstrata `ZkAgentVerifier`, o empacotador
 `.zkagent` determinístico e o verificador fail-closed `DefaultZkAgentVerifier`,
-reutilizando diretamente os esquemas de prova (`ProofSchemeId`) e a camada MMR existente
-(`compute_ovb_mmr_root` via `arkhe_native.MmrV2`) em `arkhe_attestation`.
+unificados ao contrato wire canônico de `verification/crates/arkhe-verify-core/src/zkagent.rs`
+(`ARKHE:ZKAGENT:v1` + JSON canônico + BLAKE3 + `ProofSchemeId` / `SnarkScheme`) e
+reutilizando diretamente a camada MMR existente (`compute_ovb_mmr_root` via
+`arkhe_native.MmrV2`) em `arkhe_attestation`.
 """
 
 from __future__ import annotations
 
-import hashlib
 import hmac
 import json
-import zipfile
+import struct
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -21,6 +22,7 @@ from typing import Any, Protocol, runtime_checkable
 
 from .bundle import compute_ovb_mmr_root
 from .co_attestation import REJECTED_UNSUPPORTED_PROOF_SCHEME, ProofSchemeId
+from .contract import _require_native
 
 ZKAGENT_FORMAT_VERSION = 1
 ZKAGENT_ENVELOPE_SCHEMA = "arkhe-zkagent/v1"
@@ -55,14 +57,13 @@ REJECTED_INVALID_SNARK_PROOF = "REJECTED_INVALID_SNARK_PROOF"
 REJECTED_SECRET_LEAKAGE = "REJECTED_SECRET_LEAKAGE"
 
 _HEX_CHARS = frozenset("0123456789abcdefABCDEF")
-_ARCHIVE_FIXED_DATE = (2026, 1, 1, 0, 0, 0)
-_ARCHIVE_REQUIRED_ENTRIES: frozenset[str] = frozenset({"envelope.json", "proof.bin", "SHA256SUMS"})
 _ENVELOPE_REQUIRED_FIELDS: frozenset[str] = frozenset(
     {
         "schema",
+        "version",
         "execution_metadata",
-        "input_sha256",
-        "output_sha256",
+        "input_digest",
+        "output_digest",
         "proof_scheme",
         "verifying_key_id",
         "proof_bytes_hex",
@@ -77,9 +78,23 @@ class ZkAgentSecretLeakageError(ValueError):
     """Erro disparado quando material secreto privado é detectado em um pacote `.zkagent`."""
 
 
-def sha256_hex(data: bytes) -> str:
-    """Calcula o digest SHA-256 em hexadecimal minúsculo."""
-    return hashlib.sha256(data).hexdigest()
+def blake3_digest_hex(data: bytes) -> str:
+    """Calcula o digest BLAKE3 de 32 bytes em hexadecimal minúsculo via `arkhe-native`."""
+    return str(_require_native().blake3_hex(data))
+
+
+def _length_prefixed(data: bytes) -> bytes:
+    return struct.pack(">Q", len(data)) + data
+
+
+def _require_digest_bytes(raw: bytes | str, field_name: str) -> bytes:
+    if isinstance(raw, str):
+        if not _is_valid_hex_digest(raw):
+            raise ValueError(f"FAIL_CLOSED: `{field_name}` deve ser digest BLAKE3 hex de 64 chars")
+        return bytes.fromhex(raw)
+    if isinstance(raw, (bytes, bytearray)) and len(raw) == 32 and any(b != 0 for b in raw):
+        return bytes(raw)
+    raise ValueError(f"FAIL_CLOSED: `{field_name}` deve ter exatamente 32 bytes não nulos")
 
 
 def _canonical_json_bytes(value: Any) -> bytes:
@@ -130,31 +145,85 @@ def _normalize_leaf_hex(leaf: bytes | str) -> str:
     return leaf.lower()
 
 
+def compute_zkagent_statement_digest(
+    *,
+    agent_id: str,
+    session_id: str,
+    sequence_number: int,
+    model_weights_cid: str,
+    executed_at_unix_secs: int,
+    policy_digest: bytes | str,
+    trace_digest: bytes | str,
+    input_digest: bytes | str,
+    output_digest: bytes | str,
+    state_before_digest: bytes | str,
+    state_after_digest: bytes | str,
+    receipt_id: bytes | str,
+    mmr_root: bytes | str,
+    inference_root: bytes | str,
+    proof_scheme: ProofSchemeId | str,
+    verifying_key_id: str,
+    verifying_key_digest: bytes | str,
+) -> str:
+    """Calcula o digest BLAKE3 canônico da declaração SNARK idêntico a `arkhe_verify_core::zkagent`."""
+    scheme_str = (
+        proof_scheme.value if isinstance(proof_scheme, ProofSchemeId) else str(proof_scheme)
+    )
+    if scheme_str not in SUPPORTED_ZKAGENT_PROOF_SCHEMES:
+        raise ValueError(f"FAIL_CLOSED: proof_scheme não suportado: {scheme_str!r}")
+    if sequence_number < 0 or executed_at_unix_secs <= 0:
+        raise ValueError("FAIL_CLOSED: sequence_number ou executed_at_unix_secs inválido")
+
+    buf = bytearray()
+    buf += ZKAGENT_STATEMENT_DOMAIN
+    buf += bytes([ZKAGENT_FORMAT_VERSION])
+    buf += _length_prefixed(agent_id.encode("utf-8"))
+    buf += _length_prefixed(session_id.encode("utf-8"))
+    buf += struct.pack(">Q", sequence_number)
+    buf += _length_prefixed(model_weights_cid.encode("utf-8"))
+    buf += struct.pack(">Q", executed_at_unix_secs)
+    buf += _require_digest_bytes(policy_digest, "policy_digest")
+    buf += _require_digest_bytes(trace_digest, "trace_digest")
+    buf += _require_digest_bytes(input_digest, "input_digest")
+    buf += _require_digest_bytes(output_digest, "output_digest")
+    buf += _require_digest_bytes(state_before_digest, "state_before_digest")
+    buf += _require_digest_bytes(state_after_digest, "state_after_digest")
+    buf += _require_digest_bytes(receipt_id, "receipt_id")
+    buf += _require_digest_bytes(mmr_root, "mmr_root")
+    buf += _require_digest_bytes(inference_root, "inference_root")
+    buf += _length_prefixed(scheme_str.encode("utf-8"))
+    buf += _length_prefixed(verifying_key_id.encode("utf-8"))
+    buf += _require_digest_bytes(verifying_key_digest, "verifying_key_digest")
+    return blake3_digest_hex(bytes(buf))
+
+
 def compute_zkagent_binding_digest(
     *,
     execution_metadata: Mapping[str, Any],
-    input_sha256: str,
-    output_sha256: str,
+    input_digest: str,
+    output_digest: str,
     proof_scheme: str,
     verifying_key_id: str,
     afir_receipt_id: str,
     mmr_root: str,
     schema: str = ZKAGENT_ENVELOPE_SCHEMA,
+    version: int = ZKAGENT_FORMAT_VERSION,
 ) -> str:
-    """Deriva o digest SHA-256 canônico vinculando execução, esquema, VK, AFiR e MMR."""
+    """Deriva o digest BLAKE3 canônico vinculando execução, esquema, VK, AFiR e MMR."""
     payload = _canonical_json_bytes(
         {
             "schema": schema,
+            "version": version,
             "execution_metadata": dict(execution_metadata),
-            "input_sha256": input_sha256.lower(),
-            "output_sha256": output_sha256.lower(),
+            "input_digest": input_digest.lower(),
+            "output_digest": output_digest.lower(),
             "proof_scheme": proof_scheme,
             "verifying_key_id": verifying_key_id,
             "afir_receipt_id": afir_receipt_id.lower(),
             "mmr_root": mmr_root.lower(),
         }
     )
-    return sha256_hex(ZKAGENT_BINDING_DOMAIN + payload)
+    return blake3_digest_hex(ZKAGENT_BINDING_DOMAIN + payload)
 
 
 @dataclass(frozen=True)
@@ -162,8 +231,8 @@ class ZkAgentEnvelope:
     """Envelope canônico `.zkagent` que vincula execução de agente a SNARK + AFiR/MMR."""
 
     execution_metadata: dict[str, Any]
-    input_sha256: str
-    output_sha256: str
+    input_digest: str
+    output_digest: str
     proof_scheme: str
     verifying_key_id: str
     proof_bytes: bytes
@@ -171,14 +240,16 @@ class ZkAgentEnvelope:
     mmr_root: str
     binding_digest: str
     schema: str = ZKAGENT_ENVELOPE_SCHEMA
+    version: int = ZKAGENT_FORMAT_VERSION
 
     def to_dict(self) -> dict[str, Any]:
         """Serializa o envelope em dicionário JSON canônico."""
         return {
             "schema": self.schema,
+            "version": self.version,
             "execution_metadata": dict(self.execution_metadata),
-            "input_sha256": self.input_sha256,
-            "output_sha256": self.output_sha256,
+            "input_digest": self.input_digest,
+            "output_digest": self.output_digest,
             "proof_scheme": self.proof_scheme,
             "verifying_key_id": self.verifying_key_id,
             "proof_bytes_hex": self.proof_bytes.hex(),
@@ -209,6 +280,14 @@ class ZkAgentEnvelope:
         if not isinstance(schema, str) or schema != ZKAGENT_ENVELOPE_SCHEMA:
             raise ValueError(f"FAIL_CLOSED: schema .zkagent não suportado: {schema!r}")
 
+        version = data["version"]
+        if (
+            isinstance(version, bool)
+            or not isinstance(version, int)
+            or version != ZKAGENT_FORMAT_VERSION
+        ):
+            raise ValueError(f"FAIL_CLOSED: versão .zkagent não suportada: {version!r}")
+
         metadata = data["execution_metadata"]
         if not isinstance(metadata, Mapping):
             raise ValueError("FAIL_CLOSED: execution_metadata deve ser um objeto JSON")
@@ -220,10 +299,14 @@ class ZkAgentEnvelope:
             proof_bytes = bytes.fromhex(proof_hex)
         except ValueError as exc:
             raise ValueError(f"FAIL_CLOSED: proof_bytes_hex inválido: {exc}") from exc
+        if len(proof_bytes) > ZKAGENT_MAX_PROOF_BYTES:
+            raise ValueError(
+                f"FAIL_CLOSED: proof_bytes excede limite máximo ({len(proof_bytes)} > {ZKAGENT_MAX_PROOF_BYTES})"
+            )
 
         for field_name in (
-            "input_sha256",
-            "output_sha256",
+            "input_digest",
+            "output_digest",
             "proof_scheme",
             "verifying_key_id",
             "afir_receipt_id",
@@ -235,9 +318,10 @@ class ZkAgentEnvelope:
 
         return cls(
             schema=schema,
+            version=version,
             execution_metadata=dict(metadata),
-            input_sha256=data["input_sha256"],
-            output_sha256=data["output_sha256"],
+            input_digest=data["input_digest"],
+            output_digest=data["output_digest"],
             proof_scheme=data["proof_scheme"],
             verifying_key_id=data["verifying_key_id"],
             proof_bytes=proof_bytes,
@@ -298,8 +382,8 @@ def package_zkagent_envelope(
     afir_receipt_id: str,
     input_payload: bytes | None = None,
     output_payload: bytes | None = None,
-    input_sha256: str | None = None,
-    output_sha256: str | None = None,
+    input_digest: str | None = None,
+    output_digest: str | None = None,
     mmr_leaves: Sequence[bytes | str] | None = None,
     mmr_root: str | None = None,
 ) -> ZkAgentEnvelope:
@@ -311,16 +395,16 @@ def package_zkagent_envelope(
             "FAIL_CLOSED: segredo privado detectado em execution_metadata"
         )
 
-    resolved_input_sha = (
-        sha256_hex(input_payload) if input_payload is not None else (input_sha256 or "")
+    resolved_input_digest = (
+        blake3_digest_hex(input_payload) if input_payload is not None else (input_digest or "")
     ).lower()
-    resolved_output_sha = (
-        sha256_hex(output_payload) if output_payload is not None else (output_sha256 or "")
+    resolved_output_digest = (
+        blake3_digest_hex(output_payload) if output_payload is not None else (output_digest or "")
     ).lower()
-    if not _is_valid_hex_digest(resolved_input_sha):
-        raise ValueError("FAIL_CLOSED: input_sha256 inválido ou ausente")
-    if not _is_valid_hex_digest(resolved_output_sha):
-        raise ValueError("FAIL_CLOSED: output_sha256 inválido ou ausente")
+    if not _is_valid_hex_digest(resolved_input_digest):
+        raise ValueError("FAIL_CLOSED: input_digest inválido ou ausente")
+    if not _is_valid_hex_digest(resolved_output_digest):
+        raise ValueError("FAIL_CLOSED: output_digest inválido ou ausente")
 
     scheme_str = (
         proof_scheme.value if isinstance(proof_scheme, ProofSchemeId) else str(proof_scheme)
@@ -337,6 +421,10 @@ def package_zkagent_envelope(
 
     if not isinstance(proof_bytes, bytes) or not proof_bytes or all(b == 0 for b in proof_bytes):
         raise ValueError("FAIL_CLOSED: proof_bytes deve ser não vazio e não nulo")
+    if len(proof_bytes) > ZKAGENT_MAX_PROOF_BYTES:
+        raise ValueError(
+            f"FAIL_CLOSED: proof_bytes excede limite máximo ({len(proof_bytes)} > {ZKAGENT_MAX_PROOF_BYTES})"
+        )
 
     if not _is_valid_hex_digest(afir_receipt_id):
         raise ValueError("FAIL_CLOSED: afir_receipt_id deve ser hexadecimal de 64 caracteres")
@@ -363,8 +451,8 @@ def package_zkagent_envelope(
 
     binding_digest = compute_zkagent_binding_digest(
         execution_metadata=execution_metadata,
-        input_sha256=resolved_input_sha,
-        output_sha256=resolved_output_sha,
+        input_digest=resolved_input_digest,
+        output_digest=resolved_output_digest,
         proof_scheme=scheme_str,
         verifying_key_id=verifying_key_id,
         afir_receipt_id=normalized_afir_id,
@@ -372,8 +460,8 @@ def package_zkagent_envelope(
     )
     return ZkAgentEnvelope(
         execution_metadata=dict(execution_metadata),
-        input_sha256=resolved_input_sha,
-        output_sha256=resolved_output_sha,
+        input_digest=resolved_input_digest,
+        output_digest=resolved_output_digest,
         proof_scheme=scheme_str,
         verifying_key_id=verifying_key_id,
         proof_bytes=proof_bytes,
@@ -383,97 +471,74 @@ def package_zkagent_envelope(
     )
 
 
-def write_zkagent_package(envelope: ZkAgentEnvelope, path: Path) -> Path:
-    """Grava um pacote `.zkagent` determinístico com `envelope.json`, `proof.bin` e `SHA256SUMS`."""
+def encode_zkagent_bytes(envelope: ZkAgentEnvelope) -> bytes:
+    """Codifica um `ZkAgentEnvelope` no formato wire canônico (`ARKHE:ZKAGENT:v1` + JSON)."""
     if _contains_secret_material(envelope.execution_metadata):
         raise ZkAgentSecretLeakageError(
-            "FAIL_CLOSED: segredo privado detectado ao gravar pacote .zkagent"
+            "FAIL_CLOSED: segredo privado detectado ao codificar pacote .zkagent"
         )
     if not envelope.proof_bytes or all(b == 0 for b in envelope.proof_bytes):
-        raise ValueError("FAIL_CLOSED: proof_bytes vazio ou nulo ao gravar pacote .zkagent")
+        raise ValueError("FAIL_CLOSED: proof_bytes vazio ou nulo ao codificar pacote .zkagent")
+    if len(envelope.proof_bytes) > ZKAGENT_MAX_PROOF_BYTES:
+        raise ValueError(
+            f"FAIL_CLOSED: proof_bytes excede limite máximo ({len(envelope.proof_bytes)} > {ZKAGENT_MAX_PROOF_BYTES})"
+        )
 
     envelope_bytes = _canonical_json_bytes(envelope.to_dict())
-    proof_bytes = envelope.proof_bytes
-    checksum_lines = [
-        f"{sha256_hex(envelope_bytes)}  envelope.json",
-        f"{sha256_hex(proof_bytes)}  proof.bin",
-    ]
-    checksums_bytes = ("\n".join(checksum_lines) + "\n").encode("utf-8")
-
-    out_path = Path(path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for name, data in (
-            ("SHA256SUMS", checksums_bytes),
-            ("envelope.json", envelope_bytes),
-            ("proof.bin", proof_bytes),
-        ):
-            info = zipfile.ZipInfo(filename=name, date_time=_ARCHIVE_FIXED_DATE)
-            info.compress_type = zipfile.ZIP_DEFLATED
-            zf.writestr(info, data)
-    return out_path
+    wire = ZKAGENT_MAGIC + envelope_bytes
+    if len(wire) > ZKAGENT_ENVELOPE_MAX_BYTES:
+        raise ValueError(
+            f"FAIL_CLOSED: envelope .zkagent excede limite máximo ({len(wire)} > {ZKAGENT_ENVELOPE_MAX_BYTES})"
+        )
+    return wire
 
 
-def read_zkagent_package(path: Path) -> ZkAgentEnvelope:
-    """Lê e valida a integridade estrutural e de checksums de um pacote `.zkagent` (fail-closed)."""
-    pkg_path = Path(path)
-    if not pkg_path.is_file():
-        raise ValueError(f"FAIL_CLOSED: arquivo .zkagent não encontrado: {pkg_path}")
+def decode_zkagent_bytes(data: bytes) -> ZkAgentEnvelope:
+    """Decodifica e valida em modo fail-closed um envelope wire `.zkagent` (`ARKHE:ZKAGENT:v1`)."""
+    if not isinstance(data, (bytes, bytearray)):
+        raise ValueError("FAIL_CLOSED: entrada .zkagent deve ser bytes")
+    raw = bytes(data)
+    if len(raw) > ZKAGENT_ENVELOPE_MAX_BYTES:
+        raise ValueError(
+            f"FAIL_CLOSED: envelope .zkagent excede limite máximo ({len(raw)} > {ZKAGENT_ENVELOPE_MAX_BYTES})"
+        )
+    if not raw.startswith(ZKAGENT_MAGIC):
+        raise ValueError("FAIL_CLOSED: cabeçalho mágico `.zkagent` inválido")
 
-    try:
-        with zipfile.ZipFile(pkg_path, "r") as zf:
-            names = zf.namelist()
-            if len(names) != len(set(names)):
-                raise ValueError("FAIL_CLOSED: entradas duplicadas no pacote .zkagent")
-            if set(names) != _ARCHIVE_REQUIRED_ENTRIES:
-                raise ValueError(
-                    "FAIL_CLOSED: conjunto de arquivos inválido no pacote .zkagent: "
-                    f"{sorted(names)}"
-                )
-            envelope_raw = zf.read("envelope.json")
-            proof_raw = zf.read("proof.bin")
-            sums_raw = zf.read("SHA256SUMS")
-    except zipfile.BadZipFile as exc:
-        raise ValueError(f"FAIL_CLOSED: pacote .zkagent corrompido: {exc}") from exc
-
-    expected_sums: dict[str, str] = {}
-    for line in sums_raw.decode("utf-8").splitlines():
-        stripped = line.strip()
-        if not stripped:
-            continue
-        parts = stripped.split("  ", 1)
-        if len(parts) != 2:
-            raise ValueError(f"FAIL_CLOSED: linha malformada em SHA256SUMS: {stripped!r}")
-        digest_hex, member_name = parts
-        expected_sums[member_name] = digest_hex.lower()
-
-    if set(expected_sums.keys()) != {"envelope.json", "proof.bin"}:
-        raise ValueError("FAIL_CLOSED: SHA256SUMS incompleto ou com entradas inesperadas")
-    if not hmac.compare_digest(expected_sums["envelope.json"], sha256_hex(envelope_raw)):
-        raise ValueError("FAIL_CLOSED: divergência de checksum SHA-256 em envelope.json")
-    if not hmac.compare_digest(expected_sums["proof.bin"], sha256_hex(proof_raw)):
-        raise ValueError("FAIL_CLOSED: divergência de checksum SHA-256 em proof.bin")
-
-    envelope_text = envelope_raw.decode("utf-8")
+    envelope_text = raw[len(ZKAGENT_MAGIC) :].decode("utf-8")
     if "arkhe-secret/v1" in envelope_text or '"seed_hex"' in envelope_text:
         raise ZkAgentSecretLeakageError(
-            "FAIL_CLOSED: segredo privado detectado em envelope.json do pacote .zkagent"
+            "FAIL_CLOSED: segredo privado detectado no payload do pacote .zkagent"
         )
 
     try:
         parsed = json.loads(envelope_text)
     except json.JSONDecodeError as exc:
-        raise ValueError(f"FAIL_CLOSED: envelope.json inválido: {exc}") from exc
+        raise ValueError(f"FAIL_CLOSED: payload JSON .zkagent inválido: {exc}") from exc
 
     if _contains_secret_material(parsed):
         raise ZkAgentSecretLeakageError(
-            "FAIL_CLOSED: segredo privado detectado no conteúdo de envelope.json"
+            "FAIL_CLOSED: segredo privado detectado no conteúdo do pacote .zkagent"
         )
 
-    envelope = ZkAgentEnvelope.from_dict(parsed)
-    if not hmac.compare_digest(proof_raw, envelope.proof_bytes):
-        raise ValueError("FAIL_CLOSED: proof.bin diverge de proof_bytes_hex em envelope.json")
-    return envelope
+    return ZkAgentEnvelope.from_dict(parsed)
+
+
+def write_zkagent_package(envelope: ZkAgentEnvelope, path: Path) -> Path:
+    """Grava um pacote `.zkagent` determinístico no formato canônico `ARKHE:ZKAGENT:v1` + JSON."""
+    wire = encode_zkagent_bytes(envelope)
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(wire)
+    return out_path
+
+
+def read_zkagent_package(path: Path) -> ZkAgentEnvelope:
+    """Lê e valida a integridade estrutural de um pacote `.zkagent` (`ARKHE:ZKAGENT:v1`) em modo fail-closed."""
+    pkg_path = Path(path)
+    if not pkg_path.is_file():
+        raise ValueError(f"FAIL_CLOSED: arquivo .zkagent não encontrado: {pkg_path}")
+    return decode_zkagent_bytes(pkg_path.read_bytes())
 
 
 class DefaultZkAgentVerifier(ZkAgentVerifier):
@@ -529,9 +594,11 @@ class DefaultZkAgentVerifier(ZkAgentVerifier):
 
         structure_ok = (
             envelope.schema == ZKAGENT_ENVELOPE_SCHEMA
+            and not isinstance(envelope.version, bool)
+            and envelope.version == ZKAGENT_FORMAT_VERSION
             and _validate_execution_metadata(envelope.execution_metadata)
-            and _is_valid_hex_digest(envelope.input_sha256)
-            and _is_valid_hex_digest(envelope.output_sha256)
+            and _is_valid_hex_digest(envelope.input_digest)
+            and _is_valid_hex_digest(envelope.output_digest)
             and _is_valid_hex_digest(envelope.binding_digest)
         )
         checks["structure_ok"] = structure_ok
@@ -540,7 +607,7 @@ class DefaultZkAgentVerifier(ZkAgentVerifier):
 
         proof_non_empty = (
             isinstance(envelope.proof_bytes, bytes)
-            and len(envelope.proof_bytes) > 0
+            and 0 < len(envelope.proof_bytes) <= ZKAGENT_MAX_PROOF_BYTES
             and any(b != 0 for b in envelope.proof_bytes)
         )
         checks["proof_non_empty"] = proof_non_empty
@@ -581,9 +648,10 @@ class DefaultZkAgentVerifier(ZkAgentVerifier):
 
         expected_binding = compute_zkagent_binding_digest(
             schema=envelope.schema,
+            version=envelope.version,
             execution_metadata=envelope.execution_metadata,
-            input_sha256=envelope.input_sha256,
-            output_sha256=envelope.output_sha256,
+            input_digest=envelope.input_digest,
+            output_digest=envelope.output_digest,
             proof_scheme=envelope.proof_scheme,
             verifying_key_id=envelope.verifying_key_id,
             afir_receipt_id=envelope.afir_receipt_id,
@@ -768,9 +836,12 @@ __all__ = [
     "ZkAgentSecretLeakageError",
     "ZkAgentVerificationResult",
     "ZkAgentVerifier",
+    "blake3_digest_hex",
     "compute_zkagent_binding_digest",
+    "compute_zkagent_statement_digest",
+    "decode_zkagent_bytes",
+    "encode_zkagent_bytes",
     "package_zkagent_envelope",
     "read_zkagent_package",
-    "sha256_hex",
     "write_zkagent_package",
 ]

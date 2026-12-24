@@ -235,7 +235,9 @@ pub enum ZkAgentError {
     #[error("FAIL_CLOSED: envelope `.zkagent` malformado: {reason}")]
     MalformedEnvelope { reason: String },
 
-    #[error("FAIL_CLOSED: schema `.zkagent` não suportado: esperado `{expected}`, recebido `{actual}`")]
+    #[error(
+        "FAIL_CLOSED: schema `.zkagent` não suportado: esperado `{expected}`, recebido `{actual}`"
+    )]
     UnsupportedSchema {
         expected: &'static str,
         actual: String,
@@ -719,6 +721,12 @@ impl<S: SnarkProofVerifier> ZkAgentVerifier for DeterministicZkAgentVerifier<S> 
         package: &ZkAgentPackage,
         policy: &ZkAgentTrustPolicy,
     ) -> Result<ZkAgentVerificationReport, ZkAgentError> {
+        if package.schema != ZKAGENT_ENVELOPE_SCHEMA {
+            return Err(ZkAgentError::UnsupportedSchema {
+                expected: ZKAGENT_ENVELOPE_SCHEMA,
+                actual: package.schema.clone(),
+            });
+        }
         if package.version != ZKAGENT_FORMAT_VERSION {
             return Err(ZkAgentError::UnsupportedVersion {
                 expected: ZKAGENT_FORMAT_VERSION,
@@ -857,5 +865,161 @@ impl<S: SnarkProofVerifier> ZkAgentVerifier for DeterministicZkAgentVerifier<S> 
     ) -> Result<ZkAgentVerificationReport, ZkAgentError> {
         let package = decode_zkagent_bytes(bytes)?;
         self.verify_package(&package, policy)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::afir::AFIR_RECEIPT_VERSION;
+    use crate::mmr::Mmr;
+    use serde::de::DeserializeOwned;
+
+    fn sample_metadata() -> AgentExecutionMetadata {
+        AgentExecutionMetadata {
+            agent_id: "agent-fiduciario-01".to_string(),
+            session_id: "sess-cross-lang-001".to_string(),
+            sequence_number: 7,
+            model_weights_cid: "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi"
+                .to_string(),
+            executed_at_unix_secs: 1_800_000_000,
+            policy_digest: [0x11; 32],
+            trace_digest: [0x22; 32],
+        }
+    }
+
+    fn sample_io_commitments() -> AgentIoCommitments {
+        AgentIoCommitments {
+            input_digest: [0x33; 32],
+            output_digest: [0x44; 32],
+            state_before_digest: [0x55; 32],
+            state_after_digest: [0x66; 32],
+        }
+    }
+
+    fn sample_afir_mmr_binding() -> AfirMmrBinding {
+        let receipt = AfirV2Receipt {
+            version: AFIR_RECEIPT_VERSION,
+            session_id: "sess-cross-lang-001".to_string(),
+            sequence_number: 7,
+            timestamp: 1_800_000_000,
+            nonce: [0xA7; 16],
+            model_weights_cid: "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi"
+                .to_string(),
+            input_digest: [0x33; 32],
+            output_digest: [0x44; 32],
+            inference_root: [0x99; 32],
+            signer_public_key: vec![0x01; 32],
+            signature: vec![0x02; 64],
+        };
+        let mut mmr = Mmr::new();
+        let leaf_idx = mmr.append([0x77; 32]);
+        let mmr_root = mmr.root();
+        let mmr_inclusion_proof = mmr
+            .generate_proof(leaf_idx as usize)
+            .expect("prova MMR de teste");
+        AfirMmrBinding {
+            receipt_id: [0x77; 32],
+            afir_receipt: receipt,
+            mmr_root,
+            mmr_leaf_hash: mmr::leaf_hash(&[0x77; 32]),
+            mmr_inclusion_proof,
+        }
+    }
+
+    fn sample_snark_envelope() -> SnarkProofEnvelope {
+        SnarkProofEnvelope {
+            scheme: PROOF_SCHEME_BN254_GROTH16.to_string(),
+            verifying_key_id: "vk:bn254:groth16:agent-exec:v1".to_string(),
+            verifying_key_digest: [0xAA; 32],
+            public_inputs_digest: [0xBB; 32],
+            proof_bytes: vec![0xDE, 0xAD, 0xBE, 0xEF],
+        }
+    }
+
+    fn assert_rejects_unknown_field<T: Serialize + DeserializeOwned>(value: &T, label: &str) {
+        let mut json = serde_json::to_value(value).expect("serializar fixture válida");
+        json.as_object_mut()
+            .expect("fixture deve serializar como objeto JSON")
+            .insert(
+                "campo_desconhecido_f01".to_string(),
+                serde_json::Value::Bool(true),
+            );
+        let res = serde_json::from_value::<T>(json);
+        assert!(
+            res.is_err(),
+            "FAIL_CLOSED: `{label}` aceitou campo desconhecido (ausência de #[serde(deny_unknown_fields)])"
+        );
+    }
+
+    /// Teste de guarda F0.1: falha imediatamente se `#[serde(deny_unknown_fields)]` for removido
+    /// de qualquer uma das 7 structs desserializadas de `zkagent.rs`.
+    #[test]
+    fn zkagent_rejects_unknown_fields_fail_closed() {
+        let metadata = sample_metadata();
+        let io_commitments = sample_io_commitments();
+        let afir_mmr = sample_afir_mmr_binding();
+        let snark = sample_snark_envelope();
+        let package = ZkAgentPackage {
+            schema: ZKAGENT_ENVELOPE_SCHEMA.to_string(),
+            version: ZKAGENT_FORMAT_VERSION,
+            metadata: metadata.clone(),
+            io_commitments: io_commitments.clone(),
+            afir_mmr: afir_mmr.clone(),
+            snark: snark.clone(),
+        };
+        let pinned_vk = PinnedVerifyingKey {
+            verifying_key_id: "vk:bn254:groth16:agent-exec:v1".to_string(),
+            scheme: SnarkScheme::Bn254Groth16,
+            verifying_key_digest: [0xAA; 32],
+        };
+        let trust_policy = ZkAgentTrustPolicy {
+            trusted_afir_public_keys: vec![vec![0x01; 32]],
+            allowed_schemes: vec![SnarkScheme::Bn254Groth16],
+            trusted_verifying_keys: vec![pinned_vk.clone()],
+            expected_mmr_root: Some(afir_mmr.mmr_root),
+        };
+
+        assert_rejects_unknown_field(&metadata, "AgentExecutionMetadata");
+        assert_rejects_unknown_field(&io_commitments, "AgentIoCommitments");
+        assert_rejects_unknown_field(&afir_mmr, "AfirMmrBinding");
+        assert_rejects_unknown_field(&snark, "SnarkProofEnvelope");
+        assert_rejects_unknown_field(&package, "ZkAgentPackage");
+        assert_rejects_unknown_field(&pinned_vk, "PinnedVerifyingKey");
+        assert_rejects_unknown_field(&trust_policy, "ZkAgentTrustPolicy");
+
+        // Também valida rejeição fail-closed via decodificador binário `decode_zkagent_bytes`.
+        let mut pkg_json = serde_json::to_value(&package).expect("serializar ZkAgentPackage");
+        pkg_json
+            .as_object_mut()
+            .expect("objeto JSON")
+            .insert("campo_extra_wire".to_string(), serde_json::json!(123));
+        let mut wire = ZKAGENT_MAGIC.to_vec();
+        wire.extend_from_slice(&serde_json::to_vec(&pkg_json).expect("json bytes"));
+        assert!(matches!(
+            decode_zkagent_bytes(&wire),
+            Err(ZkAgentError::MalformedEnvelope { .. })
+        ));
+    }
+
+    /// Vetor canônico cross-language compartilhado com `python/arkhe-attestation/tests/test_zkagent.py`.
+    #[test]
+    fn zkagent_statement_digest_matches_cross_language_golden_vector() {
+        let metadata = sample_metadata();
+        let io_commitments = sample_io_commitments();
+        let digest = compute_zkagent_statement_digest(
+            &metadata,
+            &io_commitments,
+            &[0x77; 32],
+            &[0x88; 32],
+            &[0x99; 32],
+            SnarkScheme::Bn254Groth16,
+            "vk:bn254:groth16:agent-exec:v1",
+            &[0xAA; 32],
+        );
+        assert_eq!(
+            hex::encode(digest),
+            "c19d0f128f465d7ddd93a712da49aff9edea90dfdfbc999132693a02e52af64d"
+        );
     }
 }
