@@ -31,6 +31,7 @@ import {
 import {
   api,
   buildInviteRegistrationLink,
+  formatUiError,
   resolveCredentialsTab,
   signLocally,
   type CredentialsTab,
@@ -187,7 +188,7 @@ function CredentialsContent() {
       await task();
       await refresh();
     } catch (err) {
-      setError((err as Error).message);
+      setError(formatUiError(err, 'Não foi possível concluir a operação de credenciais.'));
     } finally {
       setBusy(false);
     }
@@ -228,7 +229,7 @@ function CredentialsContent() {
       setConfirmAction(null);
       await refresh();
     } catch (err) {
-      setConfirmError((err as Error).message);
+      setConfirmError(formatUiError(err, 'Não foi possível concluir a ação selecionada.'));
     } finally {
       setBusy(false);
     }

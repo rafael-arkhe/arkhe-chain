@@ -29,6 +29,25 @@ const API_STATUS_MESSAGES: Readonly<Record<number, string>> = {
   504: 'Tempo limite esgotado ao aguardar o servidor (HTTP 504). Tente novamente em instantes.',
 };
 
+export const UI_ERROR_FALLBACK = 'Não foi possível concluir a operação.';
+
+export function formatUiError(
+  cause: unknown,
+  fallback: string = UI_ERROR_FALLBACK,
+): string {
+  const safeFallback =
+    typeof fallback === 'string' && fallback.trim()
+      ? fallback.trim()
+      : UI_ERROR_FALLBACK;
+  if (cause instanceof Error && cause.message.trim()) {
+    return cause.message.trim();
+  }
+  if (typeof cause === 'string' && cause.trim()) {
+    return cause.trim();
+  }
+  return safeFallback;
+}
+
 export function formatApiStatusFallbackMessage(status: number): string {
   const mapped = API_STATUS_MESSAGES[status];
   if (mapped) return mapped;
@@ -38,7 +57,7 @@ export function formatApiStatusFallbackMessage(status: number): string {
   if (status >= 400 && status <= 499) {
     return `Não foi possível concluir a operação (HTTP ${status}).`;
   }
-  return 'Não foi possível concluir a operação.';
+  return UI_ERROR_FALLBACK;
 }
 
 export function parseApiResponsePayload(

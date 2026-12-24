@@ -4,7 +4,7 @@ import { useRouter } from 'next/navigation';
 import { useQueryClient } from '@tanstack/react-query';
 import Link from 'next/link';
 import { Save, FilePlus2, History } from 'lucide-react';
-import { api } from '@/lib/client';
+import { api, formatUiError } from '@/lib/client';
 import {
   clearLocalDraft,
   DEFAULT_DOCUMENT_DEPARTMENT,
@@ -168,7 +168,7 @@ export default function NewDocument() {
               router.push('/documentos/' + doc.id);
             } catch (err) {
               submittedRef.current = false;
-              setError((err as Error).message);
+              setError(formatUiError(err, 'Não foi possível criar o documento. Tente novamente.'));
             } finally {
               setBusy(false);
             }

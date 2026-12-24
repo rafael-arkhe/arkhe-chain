@@ -13,6 +13,7 @@ import {
   buildRecoveryLink,
   extractInviteTokenFromHash,
   formatApiStatusFallbackMessage,
+  formatUiError,
   isAbortError,
   MAX_GOVERNANCE_PEM_BYTES,
   parseApiResponsePayload,
@@ -23,6 +24,7 @@ import {
   resolveApiErrorMessage,
   resolveCredentialsTab,
   shouldSubmitAssistantShortcut,
+  UI_ERROR_FALLBACK,
   validateRecoveryPasswordPair,
 } from '../lib/client.ts';
 
@@ -3567,6 +3569,55 @@ test('test_assistant_supports_cancel_via_abort_controller_and_unmount_cleanup', 
   );
 });
 
+test('formatUiError: tratamento fail-closed em pt-BR e zero casts inseguros as Error).message nos consumidores migrados', () => {
+  const fallback = 'Falha ao executar a ação solicitada.';
+
+  // 1. Contrato executável de formatUiError(cause, fallback)
+  assert.equal(formatUiError(new Error('Falha na assinatura'), fallback), 'Falha na assinatura');
+  assert.equal(formatUiError(new Error('  Erro com espaços  '), fallback), 'Erro com espaços');
+  assert.equal(formatUiError(new Error('   '), fallback), fallback);
+  assert.equal(formatUiError(new Error(''), fallback), fallback);
+  assert.equal(formatUiError(new ApiError(503, 'Serviço indisponível'), fallback), 'Serviço indisponível');
+  assert.equal(formatUiError('Erro textual direto', fallback), 'Erro textual direto');
+  assert.equal(formatUiError('  Texto com espaços  ', fallback), 'Texto com espaços');
+  assert.equal(formatUiError('   ', fallback), fallback);
+  assert.equal(formatUiError({ message: 'objeto-nao-error' }, fallback), fallback);
+  assert.equal(formatUiError({ code: 500 }, fallback), fallback);
+  assert.equal(formatUiError(undefined, fallback), fallback);
+  assert.equal(formatUiError(null, fallback), fallback);
+  assert.equal(formatUiError(42, fallback), fallback);
+  assert.equal(formatUiError(undefined, '   '), UI_ERROR_FALLBACK);
+
+  // 2. Checagem contratual: zero ocorrências de `as Error).message` nos 11 arquivos migrados de arkhe-intra
+  const migratedIntraFiles = [
+    'app/login/login-form.tsx',
+    'app/registro/page.tsx',
+    'app/recuperar/page.tsx',
+    'app/assistente/page.tsx',
+    'app/credenciais/page.tsx',
+    'app/documentos/novo/page.tsx',
+    'app/equipe/page.tsx',
+    'components/account-management.tsx',
+    'components/api-keys-tab.tsx',
+    'components/api-tokens-panel.tsx',
+    'components/document-detail.tsx',
+  ];
+
+  for (const relPath of migratedIntraFiles) {
+    const src = readFileSync(join(root, relPath), 'utf8');
+    assert.equal(
+      src.includes('as Error).message'),
+      false,
+      `${relPath} não deve conter cast inseguro as Error).message`,
+    );
+    assert.match(
+      src,
+      /\bformatUiError\s*\(/,
+      `${relPath} deve utilizar o helper fail-closed formatUiError(...)`,
+    );
+  }
+});
+
 test('arkhe-intra workbench surfaces (/desenvolvimento, /avaliacoes) provide inline retry recovery via QueryPanelState', () => {
   // 1. Bancada de desenvolvimento (app/desenvolvimento/page.tsx): overview e preview
   const devSrc = readFileSync(join(root, 'app/desenvolvimento/page.tsx'), 'utf8');
@@ -3614,4 +3665,3 @@ test('arkhe-intra workbench surfaces (/desenvolvimento, /avaliacoes) provide inl
     'app/avaliacoes/page.tsx deve conectar QueryPanelState a overview.refetch() e overview.isFetching',
   );
 });
-
