@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import unittest
 from pathlib import Path
 
@@ -489,6 +490,189 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_calibration_pairs_tenant_cohort_seq
             ),
             f"expected historical duplicate idx_calibration_pairs_tenant_cohort_seq in {dup_storage}",
         )
+
+    def test_fails_closed_on_missing_dir_blocking_ddl_and_unknown_pragma(self) -> None:
+        # 1. Enum normativo fechado e alias legado explícito.
+        expected_rules = frozenset(
+            {
+                linter.RULE_MISSING_LOCK_TIMEOUT,
+                linter.RULE_NON_CONCURRENT_INDEX,
+                linter.RULE_NON_CONCURRENT_DROP_INDEX,
+                linter.RULE_BLOCKING_ADD_CONSTRAINT,
+                linter.RULE_UNSAFE_ADD_NOT_NULL,
+                linter.RULE_BLOCKING_SET_NOT_NULL,
+                linter.RULE_BLOCKING_ALTER_COLUMN_TYPE,
+                linter.RULE_UNPAGINATED_UPDATE,
+                linter.RULE_DUPLICATE_INDEX_DEFINITION,
+                linter.RULE_UNKNOWN_ALLOW_PRAGMA,
+                linter.RULE_MISSING_MIGRATIONS_DIR,
+            }
+        )
+        self.assertEqual(linter.KNOWN_RULES, expected_rules)
+        self.assertEqual(linter.RULE_ENUM, expected_rules)
+        self.assertEqual(
+            linter.LEGACY_RULE_ALIASES,
+            {"BLOCKING_CREATE_INDEX": linter.RULE_NON_CONCURRENT_INDEX},
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo = Path(tmpdir)
+            missing_dir = repo / "dir_inexistente_teste_z9"
+
+            # 2. Diretório ausente deve falhar fechado tanto via API run_lint quanto via CLI subprocess.
+            missing_report = linter.run_lint(
+                repo, migration_dirs=(str(missing_dir),), allowlist=frozenset()
+            )
+            self.assertEqual(missing_report.status, "failed")
+            self.assertEqual(
+                [v.rule for v in missing_report.violations],
+                [linter.RULE_MISSING_MIGRATIONS_DIR],
+            )
+
+            missing_cli = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "scripts/check_sql_migrations_zero_downtime.py"),
+                    "--migrations-dir",
+                    str(missing_dir),
+                    "--format",
+                    "json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(missing_cli.returncode, 1)
+            missing_payload = json.loads(missing_cli.stdout)
+            self.assertEqual(missing_payload["status"], "failed")
+            self.assertEqual(
+                [v["rule"] for v in missing_payload["violations"]],
+                [linter.RULE_MISSING_MIGRATIONS_DIR],
+            )
+
+            # 3. DDL ACCESS EXCLUSIVE (DROP INDEX sem CONCURRENTLY, SET NOT NULL, ALTER COLUMN TYPE)
+            #    e pragma desconhecido (-- zero-downtime-allow: FAKE_RULE) devem falhar fechado.
+            mig_dir = repo / "migrations"
+            mig_dir.mkdir(parents=True)
+            unsafe_file = mig_dir / "20261223000001_adversarial_blocking_ddl.sql"
+            unsafe_file.write_text(
+                (
+                    "-- zero-downtime-allow: FAKE_RULE\n"
+                    "SET lock_timeout = '2s';\n"
+                    "DROP INDEX IF EXISTS idx_legacy_blocking;\n"
+                    "ALTER TABLE chunks ALTER COLUMN tenant_id SET NOT NULL;\n"
+                    "ALTER TABLE chunks ALTER payload SET DATA TYPE TEXT;\n"
+                    "ALTER TABLE chunks ALTER COLUMN audit_epoch TYPE BIGINT;\n"
+                ),
+                encoding="utf-8",
+            )
+
+            ddl_report = linter.run_lint(
+                repo, migration_dirs=("migrations",), allowlist=frozenset()
+            )
+            self.assertEqual(ddl_report.status, "failed")
+            ddl_rules = {v.rule for v in ddl_report.violations}
+            self.assertEqual(
+                ddl_rules,
+                {
+                    linter.RULE_UNKNOWN_ALLOW_PRAGMA,
+                    linter.RULE_NON_CONCURRENT_DROP_INDEX,
+                    linter.RULE_BLOCKING_SET_NOT_NULL,
+                    linter.RULE_BLOCKING_ALTER_COLUMN_TYPE,
+                },
+            )
+
+            # Execução via CLI subprocess + verificação de determinismo JSON (sort_keys + NFC).
+            cli_run_1 = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "scripts/check_sql_migrations_zero_downtime.py"),
+                    "--repo-root",
+                    str(repo),
+                    "--migrations-dir",
+                    "migrations",
+                    "--format",
+                    "json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            cli_run_2 = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "scripts/check_sql_migrations_zero_downtime.py"),
+                    "--repo-root",
+                    str(repo),
+                    "--migrations-dir",
+                    "migrations",
+                    "--format",
+                    "json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(cli_run_1.returncode, 1)
+            self.assertEqual(cli_run_1.stdout, cli_run_2.stdout)
+            self.assertEqual(
+                cli_run_1.stdout,
+                unicodedata.normalize("NFC", cli_run_1.stdout),
+            )
+            parsed = json.loads(cli_run_1.stdout)
+            self.assertEqual(
+                cli_run_1.stdout.strip(),
+                json.dumps(parsed, indent=2, sort_keys=True, ensure_ascii=False),
+            )
+            self.assertEqual(
+                {v["rule"] for v in parsed["violations"]},
+                {
+                    linter.RULE_UNKNOWN_ALLOW_PRAGMA,
+                    linter.RULE_NON_CONCURRENT_DROP_INDEX,
+                    linter.RULE_BLOCKING_SET_NOT_NULL,
+                    linter.RULE_BLOCKING_ALTER_COLUMN_TYPE,
+                },
+            )
+
+        # 4. Alias legado BLOCKING_CREATE_INDEX continua aceito e mapeado; DROP INDEX CONCURRENTLY
+        #    e DROP INDEX dentro de DO $$ passam; canonical_json normaliza NFD -> NFC e ordena chaves.
+        legacy_alias_sql = (
+            "-- zero-downtime-allow: BLOCKING_CREATE_INDEX (tabela vazia)\n"
+            "SET lock_timeout = '2s';\n"
+            "CREATE INDEX idx_empty_tbl ON empty_tbl (id);\n"
+            "DROP INDEX CONCURRENTLY IF EXISTS idx_old_safe;\n"
+            "DO $$\n"
+            "BEGIN\n"
+            "    EXECUTE 'DROP INDEX IF EXISTS idx_inside_do';\n"
+            "END $$;\n"
+        )
+        self.assertEqual(
+            linter.lint_migration_text("20261223000002_safe_alias.sql", legacy_alias_sql),
+            [],
+        )
+
+        nfd_name = unicodedata.normalize("NFD", "migração_ação")
+        canonical = linter.canonical_json({"z": nfd_name, "a": 1})
+        self.assertEqual(canonical, unicodedata.normalize("NFC", canonical))
+        self.assertLess(canonical.index('"a"'), canonical.index('"z"'))
+
+        # 5. As 11 migrações ativas do repositório continuam passando com exit code 0.
+        repo_cli = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "scripts/check_sql_migrations_zero_downtime.py"),
+                "--format",
+                "json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(repo_cli.returncode, 0, repo_cli.stderr or repo_cli.stdout)
+        repo_payload = json.loads(repo_cli.stdout)
+        self.assertEqual(repo_payload["status"], "ok")
+        self.assertEqual(repo_payload["violations"], [])
+        self.assertGreaterEqual(len(repo_payload["checked_files"]), 11)
 
 
 def test_rejects_blocking_index_and_missing_lock_timeout() -> None:

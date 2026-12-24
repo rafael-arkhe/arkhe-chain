@@ -897,13 +897,50 @@ def test_verify_softspace2_contract_emits_deterministic_m7_bundle() -> None:
         sys.path.insert(0, runtime_dir)
         inserted_path = True
     try:
-        from arkhe_runtime.experiment_contract import ArtifactKind
+        import unicodedata
+
+        from arkhe_runtime.experiment_contract import (
+            ArtifactKind,
+            ExperimentContractError,
+            sha256_jcs_canonical,
+        )
         from arkhe_runtime.independent_assurance import AssuranceGateStatus
         from arkhe_runtime.softspace2_governance import (
             EvidenceArtifact,
             EvidenceState,
             M7GovernanceGate,
         )
+
+        # F0-I03: bundle_sha256 deve coincidir exatamente com UTF-8 -> NFC -> RFC 8785 JCS
+        bundle_without_sha = {k: v for k, v in bundle.items() if k != "bundle_sha256"}
+        assert bundle["bundle_sha256"] == sha256_jcs_canonical(bundle_without_sha)
+
+        # F0-I03: helpers canônicos do verificador SS-I19 impõem NFC, rejeitam NaN/Inf e colisão NFC
+        vsc = _load_module("_test_verify_softspace2_contract", script_path)
+        nfc_word = unicodedata.normalize("NFC", "Decisão")
+        nfd_word = unicodedata.normalize("NFD", "Decisão")
+        assert nfc_word != nfd_word
+        assert vsc._canonical_sha256({"label": nfc_word}) == vsc._canonical_sha256(
+            {"label": nfd_word}
+        )
+        assert vsc._canonical_sha256({"label": nfd_word}) == sha256_jcs_canonical(
+            {"label": nfc_word}
+        )
+        for bad_value in (float("nan"), float("inf"), float("-inf")):
+            try:
+                vsc._canonical_sha256({"metric": bad_value})
+            except (ExperimentContractError, ValueError):
+                pass
+            else:
+                raise AssertionError(f"Esperada rejeição fail-closed para {bad_value!r}")
+        nfc_key = unicodedata.normalize("NFC", "café")
+        nfd_key = unicodedata.normalize("NFD", "café")
+        try:
+            vsc._canonical_sha256({nfc_key: 1, nfd_key: 2})
+        except (ExperimentContractError, ValueError):
+            pass
+        else:
+            raise AssertionError("Esperada rejeição fail-closed para colisão de chaves NFC")
 
         artifacts = {
             EvidenceState(stage_name): EvidenceArtifact(
@@ -984,6 +1021,84 @@ def test_verify_softspace2_contract_emits_deterministic_m7_bundle() -> None:
             check=False,
         )
         assert bad_proc.returncode != 0
+
+
+def test_verify_softspace2_contract_fails_closed_on_tampered_manifest() -> None:
+    """Teste adversarial fail-closed (`SS-I18` / `SS-I19`): adulteração sob `manifest_root`
+    deve impedir promoção de `m7_governance` para `TESTED`/`VERIFIED` em `--json` e `--strict`.
+    """
+    import subprocess
+
+    import source_manifest as sm
+
+    script_path = ROOT / "scripts" / "verify_softspace2_contract.py"
+    assert script_path.is_file(), "scripts/verify_softspace2_contract.py ausente"
+
+    env = dict(os.environ)
+    runtime_dir = str(ROOT / "cognition" / "arkhe-runtime")
+    existing_pythonpath = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = (
+        f"{runtime_dir}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else runtime_dir
+    )
+
+    with tempfile.TemporaryDirectory() as td:
+        manifest_root = Path(td) / "workspace"
+        manifest_root.mkdir(parents=True)
+        tracked_file = manifest_root / "tracked.txt"
+        tracked_file.write_text("conteudo original\n", encoding="utf-8")
+
+        # Gera MANIFEST.sha256 válido inicialmente e adultera o arquivo rastreado em seguida.
+        sm.main(["--root", str(manifest_root), "--write"])
+        tracked_file.write_text("conteudo adulterado\n", encoding="utf-8")
+
+        # Confirma que source_manifest.py falha fechado com EXIT=1 no workspace adulterado.
+        sm_proc = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "scripts" / "source_manifest.py"),
+                "--root",
+                str(manifest_root),
+                "--emit-metadata",
+            ],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert sm_proc.returncode == 1
+
+        for extra_flags in (["--json"], ["--json", "--strict"]):
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(script_path),
+                    *extra_flags,
+                    "--manifest-root",
+                    str(manifest_root),
+                ],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode != 0, (
+                f"flags={extra_flags} deveria falhar fechado; stdout={proc.stdout!r}"
+            )
+            bundle = json.loads(proc.stdout)
+            sm_block = bundle["source_manifest"]
+            assert sm_block["manifest_identity_verified"] is False
+            assert sm_block["cli_returncode"] != 0
+
+            m7_block = bundle["m7_governance"]
+            assert m7_block["claimed_state"] == "SPECIFIED"
+            assert m7_block["effective_state"] == "SPECIFIED"
+            assert m7_block["effective_state"] not in {"TESTED", "VERIFIED"}
+            assert m7_block["allowed"] is False
+            assert m7_block["demoted"] is True
+            assert m7_block["artifacts"] == {}
+            assert "source_manifest_identity_failed" in m7_block["gate_decision"]["reasons"]
 
 
 if __name__ == "__main__":

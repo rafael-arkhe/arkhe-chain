@@ -162,6 +162,28 @@ enum Command {
         #[command(subcommand)]
         command: LicenseCommand,
     },
+    /// Verifica offline uma semente quantizada .rvqs (cabeçalho fixo de 64 bytes + SHA-256).
+    VerifyRvqs {
+        /// Caminho do arquivo .rvqs.
+        rvqs_file: String,
+    },
+    /// Verifica offline um container portátil .rvf (manifesto F1, AFiR/MMR e verificador .wasm).
+    VerifyRvf {
+        /// Caminho do arquivo .rvf.
+        rvf_file: String,
+        /// Arquivo JSON opcional com lista hexadecimal de chaves públicas ML-DSA-65 confiáveis (AFiR).
+        #[arg(long)]
+        trust: Option<String>,
+        /// Exige ao menos um recibo AFiR v2 válido.
+        #[arg(long, default_value_t = false)]
+        require_afir: bool,
+        /// Exige ao menos um recibo AKG-MMR-v2 válido.
+        #[arg(long, default_value_t = false)]
+        require_mmr: bool,
+        /// Exige que o verificador offline .wasm esteja embarcado no container.
+        #[arg(long, default_value_t = false)]
+        require_embedded_wasm: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -273,6 +295,26 @@ fn main() -> anyhow::Result<()> {
             let v: serde_json::Value = serde_json::from_str(&raw)?;
             let cbor = arkhe_verify_core::gguf::canonical::canonicalize_metadata(&v)?;
             println!("{}", hex::encode(cbor));
+        }
+        Command::VerifyRvqs { rvqs_file } => {
+            let verdict = run_verify_rvqs(&rvqs_file)?;
+            println!("{}", serde_json::to_string_pretty(&verdict)?);
+        }
+        Command::VerifyRvf {
+            rvf_file,
+            trust,
+            require_afir,
+            require_mmr,
+            require_embedded_wasm,
+        } => {
+            let verdict = run_verify_rvf(
+                &rvf_file,
+                trust.as_deref(),
+                require_afir,
+                require_mmr,
+                require_embedded_wasm,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&verdict)?);
         }
         Command::VerifyGgufArtifact {
             gguf_file,
@@ -927,6 +969,55 @@ fn run_sign_license_policy(
     Ok(())
 }
 
+fn run_verify_rvqs(rvqs_file: &str) -> anyhow::Result<serde_json::Value> {
+    use arkhe_verify_core::rvqs::{verify_rvqs, RVQS_HEADER_LEN, RVQS_MAX_PAYLOAD_BYTES};
+    let max_bytes = RVQS_HEADER_LEN.saturating_add(RVQS_MAX_PAYLOAD_BYTES as usize);
+    let bytes = bounded_release_read(rvqs_file, max_bytes)?;
+    let seed = verify_rvqs(&bytes).map_err(anyhow::Error::msg)?;
+    Ok(serde_json::json!({
+        "status": "verified",
+        "version": seed.header.version,
+        "quantization_scheme": seed.header.quantization_scheme,
+        "flags": seed.header.flags,
+        "dimension": seed.header.dimension,
+        "payload_len": seed.header.payload_len,
+        "seed_epoch": seed.header.seed_epoch,
+        "payload_sha256": hex::encode(seed.header.payload_sha256),
+    }))
+}
+
+fn run_verify_rvf(
+    rvf_file: &str,
+    trust_file: Option<&str>,
+    require_afir: bool,
+    require_mmr: bool,
+    require_embedded_wasm: bool,
+) -> anyhow::Result<serde_json::Value> {
+    use arkhe_verify_core::rvf::{
+        verify_rvf, RvfValidationOptions, RVF_HEADER_LEN, RVF_MAX_BODY_BYTES,
+    };
+    let max_bytes = RVF_HEADER_LEN.saturating_add(RVF_MAX_BODY_BYTES as usize);
+    let bytes = bounded_release_read(rvf_file, max_bytes)?;
+    let trusted_afir_public_keys = if let Some(path) = trust_file {
+        let hex_keys: Vec<String> =
+            serde_json::from_slice(&bounded_release_read(path, 1024 * 1024)?)?;
+        hex_keys
+            .into_iter()
+            .map(|h| hex::decode(h).context("chave pública AFiR hexadecimal inválida"))
+            .collect::<anyhow::Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+    let options = RvfValidationOptions {
+        trusted_afir_public_keys,
+        require_afir,
+        require_mmr,
+        require_embedded_wasm,
+    };
+    let report = verify_rvf(&bytes, &options).map_err(anyhow::Error::msg)?;
+    Ok(serde_json::to_value(report)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1397,6 +1488,102 @@ mod tests {
         assert!(root_err
             .to_string()
             .contains("does not match policy trustedRootSha256"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_verify_rvqs_and_rvf_fail_closed_consumer_contract() {
+        use arkhe_verify_core::mmr::build_append_root_and_proof_from_peaks;
+        use arkhe_verify_core::rvf::{
+            pack_rvf, EvidenceSection, F1ManifestSection, MmrReceiptEntry, RvfContainer,
+            WasmVerifierDescriptor, WasmVerifierMode, F1_MANIFEST_SCHEMA_VERSION, WASM_MAGIC,
+        };
+        use arkhe_verify_core::rvqs::{
+            pack_rvqs, QuantizationScheme, RVQS_FLAG_BOUND_TO_F1, RVQS_FLAG_DETERMINISTIC,
+        };
+
+        let dir = std::env::temp_dir().join(format!("arkhe-verify-rvf-cli-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let seed_bytes = pack_rvqs(
+            QuantizationScheme::Ternary158Bit,
+            RVQS_FLAG_DETERMINISTIC | RVQS_FLAG_BOUND_TO_F1,
+            256,
+            42,
+            b"quantized-seed-weights-v1",
+        )
+        .unwrap();
+        let rvqs_path = dir.join("seed.rvqs");
+        std::fs::write(&rvqs_path, &seed_bytes).unwrap();
+
+        let rvqs_report = run_verify_rvqs(rvqs_path.to_str().unwrap()).unwrap();
+        assert_eq!(rvqs_report["version"], serde_json::json!(1));
+        assert_eq!(rvqs_report["dimension"], serde_json::json!(256));
+
+        // Corromper magic bytes da semente .rvqs deve falhar de forma fechada no CLI.
+        let mut tampered_rvqs = seed_bytes.clone();
+        tampered_rvqs[0] ^= 0xFF;
+        let bad_rvqs_path = dir.join("bad_magic.rvqs");
+        std::fs::write(&bad_rvqs_path, &tampered_rvqs).unwrap();
+        assert!(run_verify_rvqs(bad_rvqs_path.to_str().unwrap()).is_err());
+
+        // Construir container .rvf válido com manifesto F1, prova AKG-MMR-v2, .wasm e .rvqs.
+        let leaf = b"f1-episode-receipt-leaf-01";
+        let (root, proof) = build_append_root_and_proof_from_peaks(0, &[], leaf).unwrap();
+        let root_hex = hex::encode(root);
+        let mut wasm_bytes = WASM_MAGIC.to_vec();
+        wasm_bytes.extend_from_slice(&[1, 0, 0, 0, 0x00, 0x08, 0x04, 0x6e, 0x61, 0x6d, 0x65]);
+        let wasm_sha256 = hex::encode(arkhe_verify_core::hash::sha256(&wasm_bytes));
+        let seed_sha256 = hex::encode(arkhe_verify_core::hash::sha256(&seed_bytes));
+
+        let container = RvfContainer {
+            manifest: F1ManifestSection {
+                schema_version: F1_MANIFEST_SCHEMA_VERSION.to_string(),
+                experiment_id: "exp-f1-cli-001".to_string(),
+                model_id: "arkhe-bitllm-100m-v1".to_string(),
+                artifact_digest_sha256: hex::encode(arkhe_verify_core::hash::sha256(b"artifact")),
+                dataset_digest_sha256: hex::encode(arkhe_verify_core::hash::sha256(b"dataset")),
+                seeds: vec![7, 13, 42],
+                wasm_verifier_sha256: wasm_sha256.clone(),
+                mmr_root_sha256: Some(root_hex.clone()),
+                rvqs_seed_sha256: Some(seed_sha256),
+            },
+            evidence: EvidenceSection {
+                afir_receipts: Vec::new(),
+                mmr_receipts: vec![MmrReceiptEntry {
+                    leaf_payload_hex: hex::encode(leaf),
+                    root_hex,
+                    proof,
+                }],
+            },
+            wasm_verifier: WasmVerifierDescriptor {
+                module_id: "arkhe-verify-wasm".to_string(),
+                abi_version: arkhe_verify_core::agi_invariants::abi_version(),
+                wasm_sha256,
+                mode: WasmVerifierMode::Embedded,
+            },
+            wasm_bytes,
+            rvqs_seed_bytes: Some(seed_bytes),
+        };
+        let rvf_bytes = pack_rvf(&container).unwrap();
+        let rvf_path = dir.join("bundle.rvf");
+        std::fs::write(&rvf_path, &rvf_bytes).unwrap();
+
+        let rvf_report =
+            run_verify_rvf(rvf_path.to_str().unwrap(), None, false, true, true).unwrap();
+        assert_eq!(rvf_report["experiment_id"], serde_json::json!("exp-f1-cli-001"));
+        assert_eq!(rvf_report["mmr_receipts_verified"], serde_json::json!(1));
+        assert_eq!(rvf_report["wasm_embedded"], serde_json::json!(true));
+
+        // Adulterar último byte do container .rvf deve falhar de forma fechada no CLI.
+        let mut tampered_rvf = rvf_bytes.clone();
+        let last = tampered_rvf.len() - 1;
+        tampered_rvf[last] ^= 0x01;
+        let bad_rvf_path = dir.join("tampered.rvf");
+        std::fs::write(&bad_rvf_path, &tampered_rvf).unwrap();
+        assert!(run_verify_rvf(bad_rvf_path.to_str().unwrap(), None, false, true, true).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

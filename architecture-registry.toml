@@ -206,10 +206,18 @@ description = "Consenso BFT OpenCLAW, admissão RSI e portão de execução de g
 [reserved_crates.arkhe-mmr]
 owner_repo = "rafael-arkhe/arkhe"
 canonical_path = "safe-core-monorepo/crates/arkhe-mmr"
-min_rev = "3090d53c4f9c933157dfc74c30857766bb8e7a90"
+min_rev = "19278761d4f84f319fc48601d936894675e31edc"
 license = "MIT OR Apache-2.0"
 layer = "evidence"
 description = "Implementação normativa no_std AKG-MMR-v2 com provas O(log N) e verificador WASM"
+
+[reserved_crates.arkhe-verify-primitives]
+owner_repo = "rafael-arkhe/arkhe"
+canonical_path = "safe-core-monorepo/crates/arkhe-verify-primitives"
+min_rev = "598d2d0e07026c1dd8366a9ded7a108b904367fb"
+license = "MIT OR Apache-2.0"
+layer = "verification"
+description = "Primitivas compartilhadas de verificação off-chain (ML-DSA-65, contextos FIPS 204 e tipos canônicos)"
 
 [reserved_crates.arkhe-observability]
 owner_repo = "rafael-arkhe/arkhe-chain"

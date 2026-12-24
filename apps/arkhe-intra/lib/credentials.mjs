@@ -67,13 +67,7 @@ export function inspectInvitation(input) {
 export function possessionStatement(invite, name, publicKey) {
   return JSON.stringify({ domain: 'arkhe-intra/credential-possession/v1', invitationId: invite.id, challenge: invite.challenge, email: invite.email, role: invite.role, name, publicKey });
 }
-/**
- * Registra uma solicitação pendente de credencial com derivação de senha assíncrona
- * (scrypt fora do event loop, no threadpool da libuv) e validação de posse Ed25519.
- * @param {{ token: string, name: string, password: string, publicKey: string, signature: string }} input
- * @returns {Promise<{ id: string, status: 'pending', email: string, role: string, fingerprint: string }>}
- */
-export async function requestCredential(input) {
+function prepareCredentialRequest(input) {
   rateLimit();
   check(Object.keys(input).every(key => ['token', 'name', 'password', 'publicKey', 'signature'].includes(key)), 400, 'O papel e o e-mail são definidos pelo convite.');
   check(typeof input.name === 'string' && input.name.trim().length >= 2 && input.name.trim().length <= 120, 400, 'Informe seu nome completo (2 a 120 caracteres).');
@@ -81,18 +75,33 @@ export async function requestCredential(input) {
   const row = invitation(input.token), name = input.name.trim(), publicKey = normalizedKey(input.publicKey);
   check(verifySignature(possessionStatement(row, name, publicKey), input.signature, publicKey), 422, 'Não foi possível comprovar a posse desta chave Ed25519.');
   const salt = randomBytes(16).toString('hex');
-  const passwordHash = (await scryptAsync(input.password, salt, 64)).toString('hex');
+  return { token: input.token, password: input.password, signature: input.signature, row, name, publicKey, salt };
+}
+function persistCredentialRequest({ token, signature, row, name, publicKey, salt }, passwordHash) {
   return transaction(() => {
-    invitation(input.token); available(row.email, publicKey);
+    invitation(token); available(row.email, publicKey);
     const id = randomUUID(), createdAt = new Date().toISOString();
     const statement = possessionStatement(row, name, publicKey);
+    const fingerprint = keyFingerprint(publicKey);
     db().prepare("INSERT INTO credential_requests(id,invitation_id,email,name,role,public_key,salt,password_hash,possession_statement,possession_signature,created_at,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,'pending')")
-      .run(id, row.id, row.email, name, row.role, publicKey, salt, passwordHash, statement, input.signature, createdAt);
+      .run(id, row.id, row.email, name, row.role, publicKey, salt, passwordHash, statement, signature, createdAt);
     db().prepare("UPDATE credential_invitations SET consumed_at=?, status='consumed' WHERE id=?").run(createdAt, row.id);
-    appendEvent(id, 'credential-requested', resource(id), { email: row.email, role: row.role, fingerprint: keyFingerprint(publicKey), statement, signature: input.signature });
-    return { id, status: 'pending', email: row.email, role: row.role, fingerprint: keyFingerprint(publicKey) };
+    appendEvent(id, 'credential-requested', resource(id), { email: row.email, role: row.role, fingerprint, statement, signature });
+    return { id, status: 'pending', email: row.email, role: row.role, fingerprint };
   });
 }
+/**
+ * Registra uma solicitação pendente de credencial com derivação de senha assíncrona
+ * (scrypt fora do event loop, no threadpool da libuv) e validação de posse Ed25519.
+ * @param {{ token: string, name: string, password: string, publicKey: string, signature: string }} input
+ * @returns {Promise<{ id: string, status: 'pending', email: string, role: string, fingerprint: string }>}
+ */
+export async function requestCredential(input) {
+  const prepared = prepareCredentialRequest(input);
+  const passwordHash = (await scryptAsync(prepared.password, prepared.salt, 64)).toString('hex');
+  return persistCredentialRequest(prepared, passwordHash);
+}
+export const requestCredentialAsync = requestCredential;
 function publicRequest(row) {
   return { id: row.id, email: row.email, name: row.name, role: row.role, publicKey: row.public_key, fingerprint: keyFingerprint(row.public_key), createdAt: row.created_at, status: row.status, reviewedBy: row.reviewed_by, reviewedAt: row.reviewed_at };
 }

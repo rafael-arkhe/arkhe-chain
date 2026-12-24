@@ -7,9 +7,11 @@ import json
 import shutil
 import sys
 import tempfile
+import unicodedata
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS_DIR = ROOT / "scripts"
@@ -542,6 +544,114 @@ class EphemeralCodeInterpreterSandboxTests(unittest.TestCase):
         mem_receipt = interpreter.execute(mem_spec)
         self.assertNotEqual(mem_receipt.exit_code, 0)
         self.assertIn("MemoryError", mem_receipt.stderr)
+
+    def test_firecracker_backend_fails_closed_without_real_runner_and_enforces_nfc_digest(
+        self,
+    ) -> None:
+        """Garante fail-closed sem runner Firecracker real e equivalência NFC/NFD nos digests."""
+        ci = self._import_code_interpreter()
+        policy = ci.load_exported_sandbox_policy(repo_root=ROOT)
+        fc_only_caps = lambda: ci.KernelSandboxCapabilities(  # noqa: E731
+            landlock_abi_version=None,
+            landlock_supported=False,
+            firecracker_available=True,
+            linux_namespaces_supported=True,
+        )
+
+        # (a) Sem firecracker_runner, produção e seleção explícita falham fechadas sem rodar no host.
+        interpreter_no_runner = ci.LandlockCodeInterpreter(
+            exported_policy=policy,
+            capability_probe=fc_only_caps,
+        )
+        with mock.patch.object(
+            ci.subprocess,
+            "run",
+            side_effect=AssertionError(
+                "FAIL_CLOSED: fallback para subprocess.run no host proibido."
+            ),
+        ) as mock_subprocess_run:
+            for env_name, backend_name in (
+                ("production", "firecracker-microvm"),
+                ("production", "auto"),
+                ("ci", "firecracker-microvm"),
+            ):
+                spec = ci.SandboxExecSpec(
+                    code="print('host-escape-forbidden')",
+                    language="python",
+                    isolation_backend=backend_name,
+                    target_environment=env_name,
+                )
+                with self.assertRaises(ci.SandboxUnavailableError) as ctx:
+                    interpreter_no_runner.execute(spec)
+                self.assertIn("FAIL_CLOSED:", str(ctx.exception))
+            mock_subprocess_run.assert_not_called()
+
+        # Com firecracker_runner injetado, delega exclusivamente ao runner (sem subprocess.run).
+        received_specs: list[Any] = []
+
+        def fake_firecracker_runner(spec: Any) -> Any:
+            received_specs.append(spec)
+            stdout = "microvm-ok\n"
+            stderr = ""
+            return ci.SandboxExecReceipt(
+                code_sha256=spec.code_sha256,
+                stdout_sha256=ci.sha256_text(stdout),
+                stderr_sha256=ci.sha256_text(stderr),
+                limits=spec.limits_dict(),
+                isolation_backend="firecracker-microvm",
+                exit_code=0,
+                timed_out=False,
+                stdout=stdout,
+                stderr=stderr,
+                policy_digest_sha256=policy.policy_digest_sha256,
+            )
+
+        self.assertIsInstance(fake_firecracker_runner, ci.FirecrackerRunner)
+        interpreter_with_runner = ci.LandlockCodeInterpreter(
+            exported_policy=policy,
+            capability_probe=fc_only_caps,
+            firecracker_runner=fake_firecracker_runner,
+        )
+        fc_spec = ci.SandboxExecSpec(
+            code="print('microvm')",
+            language="python",
+            isolation_backend="firecracker-microvm",
+            target_environment="production",
+        )
+        with mock.patch.object(ci.subprocess, "run") as mock_subprocess_run:
+            fc_receipt = interpreter_with_runner.execute(fc_spec)
+            mock_subprocess_run.assert_not_called()
+        self.assertEqual(len(received_specs), 1)
+        self.assertEqual(fc_receipt.isolation_backend, "firecracker-microvm")
+        self.assertEqual(fc_receipt.stdout, "microvm-ok\n")
+
+        # (b) Normalização canônica UTF-8 -> NFC -> JCS para strings e chaves de dicionário.
+        text_nfc = unicodedata.normalize("NFC", "Atenção")
+        text_nfd = unicodedata.normalize("NFD", "Atenção")
+        self.assertNotEqual(text_nfc, text_nfd)
+
+        self.assertEqual(ci.sha256_text(text_nfc), ci.sha256_text(text_nfd))
+
+        payload_nfc = {
+            "schema": ci.SANDBOX_EXEC_RECEIPT_SCHEMA,
+            "isolation_backend": "landlock-lsm",
+            text_nfc: text_nfc,
+            "nested": [text_nfc, {"chave": text_nfc}],
+        }
+        payload_nfd = {
+            "schema": ci.SANDBOX_EXEC_RECEIPT_SCHEMA,
+            "isolation_backend": "landlock-lsm",
+            text_nfd: text_nfd,
+            "nested": [text_nfd, {"chave": text_nfd}],
+        }
+        self.assertEqual(
+            ci.canonical_json_dumps(payload_nfc),
+            ci.canonical_json_dumps(payload_nfd),
+        )
+        self.assertEqual(
+            ci.compute_sandbox_receipt_digest(payload_nfc),
+            ci.compute_sandbox_receipt_digest(payload_nfd),
+        )
 
 
 if __name__ == "__main__":
