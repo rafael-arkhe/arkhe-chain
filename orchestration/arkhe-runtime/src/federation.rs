@@ -208,6 +208,8 @@ pub struct FederationCoordinator {
     trusted_workloads: Vec<WorkloadIdentityBinding>,
 }
 
+/// Identidade sintética isolada exclusivamente para o caminho de desenvolvimento/teste
+/// (`FederationCoordinator::try_new`). Nunca deve ser usada em `try_new_production`.
 fn default_runtime_workload_identity(instance_id: &str) -> WorkloadIdentityBinding {
     let workload_id = format!("arkhe-runtime:{instance_id}");
     let binary_sha256 = Digest32::blake3(
@@ -303,8 +305,15 @@ impl FederationCoordinator {
             .map(Duration::from_millis)
             .unwrap_or(DEFAULT_COGNITION_HEDGE_DELAY);
 
-        let local_workload_identity = default_runtime_workload_identity(&config.instance_id);
-        let trusted_workloads = vec![local_workload_identity.clone()];
+        let local_workload_identity = config
+            .local_workload_identity
+            .clone()
+            .unwrap_or_else(|| default_runtime_workload_identity(&config.instance_id));
+        let trusted_workloads = if config.trusted_workloads.is_empty() {
+            vec![local_workload_identity.clone()]
+        } else {
+            config.trusted_workloads.clone()
+        };
 
         Ok(Self {
             config,
@@ -1515,13 +1524,21 @@ impl FederationCoordinator {
         }
     }
 
-    /// Instancia um [`FederationCoordinator`] de produção conectado ao sink durável NDJSON
-    /// e ao [`FleetEmergentEffectAggregator`] configurado no [`FederationConfig`], falhando
-    /// fechado caso o caminho durável de auditoria esteja ausente.
+    /// Instancia um [`FederationCoordinator`] de produção conectado ao sink durável NDJSON,
+    /// ao [`FleetEmergentEffectAggregator`] e aos vínculos criptográficos de identidade de
+    /// workload (`local_workload_identity` e `trusted_workloads`) configurados no
+    /// [`FederationConfig`], falhando fechado caso a atestação de workload ou o caminho durável
+    /// de auditoria estejam ausentes ou inválidos (sem fallback para identidade sintética).
     pub fn try_new_production(
         config: FederationConfig,
         shared_aggregator: Option<Arc<dyn EmergentEffectAggregator>>,
     ) -> Result<Arc<Self>, FederationError> {
+        let (local_workload_identity, trusted_workloads) = config
+            .validate_production_workload_attestation()
+            .map_err(FederationError::InvalidConfig)?;
+        let local_workload_identity = local_workload_identity.clone();
+        let trusted_workloads = trusted_workloads.to_vec();
+
         let audit_path = config.correlated_audit_path.clone().ok_or_else(|| {
             FederationError::InvalidConfig(
                 "correlated_audit_path is required for production federation (fail-closed; no InMemory fallback)".into(),
@@ -1555,6 +1572,8 @@ impl FederationCoordinator {
         }
 
         let mut coordinator = Self::try_new(config)?
+            .with_local_workload_identity(local_workload_identity)
+            .with_trusted_workloads(trusted_workloads)
             .with_audit_sink(Arc::new(sink))
             .with_emergent_aggregator(aggregator);
         if let Some(seam_s7) = seam_s7_cfg {

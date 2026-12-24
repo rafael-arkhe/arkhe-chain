@@ -63,6 +63,8 @@ use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{transport::Server, Request, Response, Status};
 
+static FEDERATION_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn test_attested_workload_binding(instance_id: &str) -> WorkloadIdentityBinding {
     WorkloadIdentityBinding {
         workload_id: format!("arkhe-runtime-attested:{instance_id}"),
@@ -5278,6 +5280,7 @@ async fn test_production_coordinator_wires_fleet_ood_demotion_reporter_from_env(
         "ARKHE_FEDERATION_TRUSTED_WORKLOADS_JSON",
         "ARKHE_FEDERATION_TRUSTED_WORKLOADS_FILE",
     ];
+    let _env_lock = FEDERATION_ENV_LOCK.lock().await;
     let _env_guard = EnvGuard::new(ENV_KEYS);
 
     let instance_id = "runtime-prod-ood-node-1";
@@ -5901,4 +5904,488 @@ async fn cascade_revoke_seam_s7_enforces_parallel_sla_budget_and_fails_closed_on
     let _ = std::fs::remove_file(
         arkhe_runtime::federation::derive_seam_s7_authority_wal_path(&audit_path_timeout),
     );
+}
+
+#[tokio::test]
+async fn test_production_coordinator_wires_attested_workload_identity_and_trusted_workloads_fail_closed(
+) {
+    use arkhe_federation_proto::{
+        canonical_commit_certificate_digest, sign_attestation, CommitCertificate,
+        CrossValidationAttestation,
+    };
+
+    struct EnvGuard {
+        saved: Vec<(&'static str, Option<String>)>,
+    }
+
+    impl EnvGuard {
+        fn new(keys: &[&'static str]) -> Self {
+            let saved = keys.iter().map(|&k| (k, std::env::var(k).ok())).collect();
+            for &k in keys {
+                std::env::remove_var(k);
+            }
+            Self { saved }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (k, v) in &self.saved {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "arkhe-workload-identity-prod-e2e-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let ca_path = tmp_dir.join("ca.pem");
+    let cert_path = tmp_dir.join("cert.pem");
+    let key_path = tmp_dir.join("key.pem");
+    let audit_path_env = tmp_dir.join("audit-env.ndjson");
+    let audit_path_mesh = tmp_dir.join("audit-mesh.ndjson");
+    std::fs::write(&ca_path, b"test-ca-pem").unwrap();
+    std::fs::write(&cert_path, b"test-cert-pem").unwrap();
+    std::fs::write(&key_path, b"test-key-pem").unwrap();
+
+    let cog_key = SigningKey::from_bytes(&[0x51u8; 32]);
+    let ver_key = SigningKey::from_bytes(&[0x52u8; 32]);
+    let gateway_key = SigningKey::from_bytes(&[0x53u8; 32]);
+    let runtime_key = SigningKey::from_bytes(&[0x54u8; 32]);
+
+    const ENV_KEYS: &[&str] = &[
+        "ARKHE_COGNITION_GRPC_URL",
+        "ARKHE_VERIFIER_GRPC_URL",
+        "ARKHE_VERIFIER_QUORUM",
+        "ARKHE_FEDERATION_MTLS_CA_CERT",
+        "ARKHE_FEDERATION_MTLS_CERT",
+        "ARKHE_FEDERATION_MTLS_KEY",
+        "ARKHE_COGNITION_PUBKEY_HEX",
+        "ARKHE_VERIFIER_PUBKEY_HEX",
+        "ARKHE_GATEWAY_PUBKEY_HEX",
+        "ARKHE_RUNTIME_SIGNING_KEY_HEX",
+        "ARKHE_CORRELATED_AUDIT_PATH",
+        "ARKHE_INSTANCE_ID",
+        "ARKHE_REGION_ID",
+        "ARKHE_SEAM_S7_STRICT",
+        "ARKHE_SEAM_S7_RPC_URL",
+        "ARKHE_FLEET_OOD_STRICT",
+        "ARKHE_FLEET_OOD_RPC_URL",
+        "ARKHE_FEDERATION_WORKLOAD_IDENTITY_JSON",
+        "ARKHE_FEDERATION_WORKLOAD_IDENTITY_FILE",
+        "ARKHE_FEDERATION_TRUSTED_WORKLOADS_JSON",
+        "ARKHE_FEDERATION_TRUSTED_WORKLOADS_FILE",
+    ];
+    let _env_lock = FEDERATION_ENV_LOCK.lock().await;
+    let _env_guard = EnvGuard::new(ENV_KEYS);
+
+    std::env::set_var("ARKHE_COGNITION_GRPC_URL", "https://127.0.0.1:50051");
+    std::env::set_var("ARKHE_VERIFIER_GRPC_URL", "https://127.0.0.1:50052");
+    std::env::set_var("ARKHE_FEDERATION_MTLS_CA_CERT", &ca_path);
+    std::env::set_var("ARKHE_FEDERATION_MTLS_CERT", &cert_path);
+    std::env::set_var("ARKHE_FEDERATION_MTLS_KEY", &key_path);
+    std::env::set_var(
+        "ARKHE_COGNITION_PUBKEY_HEX",
+        hex::encode(cog_key.verifying_key().to_bytes()),
+    );
+    std::env::set_var(
+        "ARKHE_VERIFIER_PUBKEY_HEX",
+        hex::encode(ver_key.verifying_key().to_bytes()),
+    );
+    std::env::set_var(
+        "ARKHE_GATEWAY_PUBKEY_HEX",
+        hex::encode(gateway_key.verifying_key().to_bytes()),
+    );
+    std::env::set_var(
+        "ARKHE_RUNTIME_SIGNING_KEY_HEX",
+        hex::encode(runtime_key.to_bytes()),
+    );
+    std::env::set_var("ARKHE_CORRELATED_AUDIT_PATH", &audit_path_env);
+    std::env::set_var("ARKHE_INSTANCE_ID", "runtime-prod-workload-1");
+    std::env::set_var("ARKHE_REGION_ID", "sa-east-1");
+
+    let local_bin_hex = hex::encode([0xa1u8; 32]);
+    let local_manifest_hex = hex::encode([0xb2u8; 32]);
+    let peer_bin_hex = hex::encode([0xc3u8; 32]);
+    let peer_manifest_hex = hex::encode([0xd4u8; 32]);
+
+    let valid_local_json = serde_json::json!({
+        "workload_id": "arkhe-prod-enclave:runtime-prod-workload-1",
+        "binary_sha256": local_bin_hex,
+        "trusted_base_manifest_digest": local_manifest_hex,
+        "compiler_version": "rustc-1.85.0-repro-attested"
+    });
+    let valid_peer_json = serde_json::json!({
+        "workload_id": "arkhe-prod-enclave:runtime-prod-workload-peer",
+        "binary_sha256": peer_bin_hex,
+        "trusted_base_manifest_digest": peer_manifest_hex,
+        "compiler_version": "rustc-1.85.0-repro-attested"
+    });
+
+    // (a.1) Ausência de ARKHE_FEDERATION_WORKLOAD_IDENTITY_JSON -> FAIL_CLOSED.
+    let err_missing_local = FederationConfig::from_env("tenant-workload-prod")
+        .expect_err("ausência de ARKHE_FEDERATION_WORKLOAD_IDENTITY_JSON deve falhar fechado");
+    assert!(
+        err_missing_local.contains("FAIL_CLOSED")
+            && err_missing_local.contains("ARKHE_FEDERATION_WORKLOAD_IDENTITY_JSON"),
+        "erro inesperado para workload local ausente: {err_missing_local}"
+    );
+
+    // (a.2) ARKHE_FEDERATION_WORKLOAD_IDENTITY_JSON vazio -> FAIL_CLOSED.
+    std::env::set_var("ARKHE_FEDERATION_WORKLOAD_IDENTITY_JSON", "   ");
+    std::env::set_var(
+        "ARKHE_FEDERATION_TRUSTED_WORKLOADS_JSON",
+        serde_json::json!([valid_local_json]).to_string(),
+    );
+    let err_empty_local = FederationConfig::from_env("tenant-workload-prod")
+        .expect_err("ARKHE_FEDERATION_WORKLOAD_IDENTITY_JSON vazio deve falhar fechado");
+    assert!(
+        err_empty_local.contains("FAIL_CLOSED"),
+        "erro inesperado para workload local vazio: {err_empty_local}"
+    );
+
+    // (a.3) JSON malformado -> FAIL_CLOSED.
+    std::env::set_var("ARKHE_FEDERATION_WORKLOAD_IDENTITY_JSON", "{invalid-json");
+    let err_malformed = FederationConfig::from_env("tenant-workload-prod")
+        .expect_err("JSON malformado em workload local deve falhar fechado");
+    assert!(
+        err_malformed.contains("FAIL_CLOSED"),
+        "erro inesperado para JSON malformado: {err_malformed}"
+    );
+
+    // (a.4) Esquema fechado (`deny_unknown_fields`): campo desconhecido -> FAIL_CLOSED.
+    let unknown_field_json = serde_json::json!({
+        "workload_id": "arkhe-prod-enclave:runtime-prod-workload-1",
+        "binary_sha256": local_bin_hex,
+        "trusted_base_manifest_digest": local_manifest_hex,
+        "compiler_version": "rustc-1.85.0-repro-attested",
+        "unexpected_extra_field": "forged"
+    });
+    std::env::set_var(
+        "ARKHE_FEDERATION_WORKLOAD_IDENTITY_JSON",
+        unknown_field_json.to_string(),
+    );
+    let err_unknown_field = FederationConfig::from_env("tenant-workload-prod").expect_err(
+        "campo desconhecido em workload local deve ser rejeitado por deny_unknown_fields",
+    );
+    assert!(
+        err_unknown_field.contains("FAIL_CLOSED"),
+        "erro inesperado para campo desconhecido: {err_unknown_field}"
+    );
+
+    // (a.5) Digest todo-zero -> FAIL_CLOSED.
+    let zero_digest_json = serde_json::json!({
+        "workload_id": "arkhe-prod-enclave:runtime-prod-workload-1",
+        "binary_sha256": hex::encode([0u8; 32]),
+        "trusted_base_manifest_digest": local_manifest_hex,
+        "compiler_version": "rustc-1.85.0-repro-attested"
+    });
+    std::env::set_var(
+        "ARKHE_FEDERATION_WORKLOAD_IDENTITY_JSON",
+        zero_digest_json.to_string(),
+    );
+    let err_zero_digest = FederationConfig::from_env("tenant-workload-prod")
+        .expect_err("binary_sha256 zerado deve falhar fechado");
+    assert!(
+        err_zero_digest.contains("FAIL_CLOSED"),
+        "erro inesperado para digest zerado: {err_zero_digest}"
+    );
+
+    // (a.6) Placeholder sintético `rustc-pkg-*` -> FAIL_CLOSED.
+    let synthetic_placeholder_json = serde_json::json!({
+        "workload_id": "arkhe-runtime:runtime-prod-workload-1",
+        "binary_sha256": local_bin_hex,
+        "trusted_base_manifest_digest": local_manifest_hex,
+        "compiler_version": "rustc-pkg-0.1.0"
+    });
+    std::env::set_var(
+        "ARKHE_FEDERATION_WORKLOAD_IDENTITY_JSON",
+        synthetic_placeholder_json.to_string(),
+    );
+    let err_placeholder = FederationConfig::from_env("tenant-workload-prod")
+        .expect_err("compiler_version sintético rustc-pkg-* deve falhar fechado");
+    assert!(
+        err_placeholder.contains("FAIL_CLOSED") && err_placeholder.contains("rustc-pkg-"),
+        "erro inesperado para placeholder sintético: {err_placeholder}"
+    );
+
+    // (a.7) ARKHE_FEDERATION_TRUSTED_WORKLOADS_JSON ausente ou lista vazia -> FAIL_CLOSED.
+    std::env::set_var(
+        "ARKHE_FEDERATION_WORKLOAD_IDENTITY_JSON",
+        valid_local_json.to_string(),
+    );
+    std::env::remove_var("ARKHE_FEDERATION_TRUSTED_WORKLOADS_JSON");
+    let err_missing_trusted = FederationConfig::from_env("tenant-workload-prod")
+        .expect_err("ausência de ARKHE_FEDERATION_TRUSTED_WORKLOADS_JSON deve falhar fechado");
+    assert!(
+        err_missing_trusted.contains("FAIL_CLOSED")
+            && err_missing_trusted.contains("ARKHE_FEDERATION_TRUSTED_WORKLOADS_JSON"),
+        "erro inesperado para trusted_workloads ausente: {err_missing_trusted}"
+    );
+
+    std::env::set_var("ARKHE_FEDERATION_TRUSTED_WORKLOADS_JSON", "[]");
+    let err_empty_trusted = FederationConfig::from_env("tenant-workload-prod")
+        .expect_err("ARKHE_FEDERATION_TRUSTED_WORKLOADS_JSON vazio ([]) deve falhar fechado");
+    assert!(
+        err_empty_trusted.contains("FAIL_CLOSED"),
+        "erro inesperado para trusted_workloads vazio: {err_empty_trusted}"
+    );
+
+    // (a.8) local_workload_identity fora de trusted_workloads -> FAIL_CLOSED.
+    std::env::set_var(
+        "ARKHE_FEDERATION_TRUSTED_WORKLOADS_JSON",
+        serde_json::json!([valid_peer_json]).to_string(),
+    );
+    let err_local_untrusted = FederationConfig::from_env("tenant-workload-prod").expect_err(
+        "local_workload_identity fora da allowlist trusted_workloads deve falhar fechado",
+    );
+    assert!(
+        err_local_untrusted.contains("FAIL_CLOSED"),
+        "erro inesperado para local fora da allowlist: {err_local_untrusted}"
+    );
+
+    // (a.9) Configuração válida via env -> FederationConfig::from_env + try_new_production.
+    std::env::set_var(
+        "ARKHE_FEDERATION_TRUSTED_WORKLOADS_JSON",
+        serde_json::json!([valid_local_json, valid_peer_json]).to_string(),
+    );
+    let env_cfg = FederationConfig::from_env("tenant-workload-prod")
+        .expect(
+            "FederationConfig::from_env deve aceitar workload_identity e trusted_workloads válidos",
+        )
+        .expect("FederationConfig::from_env deve retornar Some(cfg)");
+
+    // Valida fail-closed direto em try_new_production quando local_workload_identity é None ou trusted_workloads é vazio.
+    let mut cfg_no_local = env_cfg.clone();
+    cfg_no_local.local_workload_identity = None;
+    assert!(
+        matches!(
+            FederationCoordinator::try_new_production(cfg_no_local, None),
+            Err(FederationError::InvalidConfig(_))
+        ),
+        "try_new_production sem local_workload_identity deve falhar fechado (sem fallback sintético)"
+    );
+
+    let mut cfg_empty_trusted = env_cfg.clone();
+    cfg_empty_trusted.trusted_workloads.clear();
+    assert!(
+        matches!(
+            FederationCoordinator::try_new_production(cfg_empty_trusted, None),
+            Err(FederationError::InvalidConfig(_))
+        ),
+        "try_new_production com trusted_workloads vazio deve falhar fechado"
+    );
+
+    let expected_local = WorkloadIdentityBinding {
+        workload_id: "arkhe-prod-enclave:runtime-prod-workload-1".into(),
+        binary_sha256: vec![0xa1u8; 32],
+        trusted_base_manifest_digest: vec![0xb2u8; 32],
+        compiler_version: "rustc-1.85.0-repro-attested".into(),
+    };
+    let expected_peer = WorkloadIdentityBinding {
+        workload_id: "arkhe-prod-enclave:runtime-prod-workload-peer".into(),
+        binary_sha256: vec![0xc3u8; 32],
+        trusted_base_manifest_digest: vec![0xd4u8; 32],
+        compiler_version: "rustc-1.85.0-repro-attested".into(),
+    };
+
+    let env_coordinator = FederationCoordinator::try_new_production(env_cfg, None).expect(
+        "try_new_production deve inicializar com workload_identity e trusted_workloads atestados",
+    );
+    assert_eq!(
+        env_coordinator.local_workload_identity(),
+        &expected_local,
+        "coordenador de produção deve conectar exatamente o local_workload_identity configurado"
+    );
+    assert!(
+        !env_coordinator
+            .local_workload_identity()
+            .compiler_version
+            .starts_with("rustc-pkg-"),
+        "coordenador de produção nunca deve usar compiler_version sintético rustc-pkg-*"
+    );
+    assert_eq!(
+        env_coordinator.trusted_workloads(),
+        &[expected_local.clone(), expected_peer.clone()],
+        "coordenador de produção deve propagar exatamente a allowlist trusted_workloads"
+    );
+
+    // (b) Execução ponta a ponta em malha mTLS com try_new_production propagando o
+    //     WorkloadIdentityBinding configurado nos certificados L9 e atestações L10,
+    //     e rejeitando provas de workloads fora da allowlist.
+    let (mut mesh_cfg, mesh_gateway_key, _cog_key, ver_keys, mesh_rt_key, _cog_addr) =
+        spawn_mesh(false, false).await;
+    mesh_cfg.correlated_audit_path = Some(audit_path_mesh.clone());
+    mesh_cfg.local_workload_identity = Some(expected_local.clone());
+    mesh_cfg.trusted_workloads = vec![expected_local.clone(), expected_peer.clone()];
+
+    let prod_coordinator = FederationCoordinator::try_new_production(mesh_cfg, None)
+        .expect("try_new_production na malha mTLS deve inicializar com workload atestado");
+    let gate = test_gate();
+    let store = InMemoryEvidenceStore::default();
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let executor = CountingExecutor {
+        calls: exec_calls.clone(),
+    };
+    let policy = PolicyBinding {
+        policy_id: "fed-policy-v1".into(),
+        version: 1,
+        policy_digest: Digest32([0x55; 32]),
+    };
+    let intent = signed_intent(&mesh_gateway_key, PROTOCOL_VERSION);
+    let telemetry_sk = test_telemetry_signing_key();
+    let telemetry_vk = telemetry_sk.verifying_key();
+    let telemetry = signed_host_telemetry(&intent, &telemetry_sk);
+
+    let outcome = prod_coordinator
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            intent,
+            &telemetry,
+            &telemetry_vk,
+        )
+        .await
+        .expect("execução federada em produção com workload atestado deve suceder");
+
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
+    let cert_workload = outcome
+        .bundle
+        .commit_certificate
+        .workload_identity
+        .as_ref()
+        .expect("CommitCertificate L9 deve conter WorkloadIdentityBinding atestado");
+    assert_eq!(cert_workload.workload_id, expected_local.workload_id);
+    assert_eq!(cert_workload.binary_sha256, expected_local.binary_sha256);
+    assert_eq!(
+        cert_workload.trusted_base_manifest_digest,
+        expected_local.trusted_base_manifest_digest
+    );
+    assert_eq!(
+        cert_workload.compiler_version,
+        expected_local.compiler_version
+    );
+    assert!(
+        !cert_workload.compiler_version.starts_with("rustc-pkg-"),
+        "CommitCertificate L9 não deve carregar compiler_version sintético derivado de CARGO_PKG_NAME"
+    );
+
+    assert!(
+        !outcome.attestations.is_empty(),
+        "execução federada deve emitir CrossValidationAttestations L10"
+    );
+    for att in &outcome.attestations {
+        assert_eq!(
+            att.workload_identity.as_ref(),
+            Some(&expected_local),
+            "CrossValidationAttestation L10 deve propagar exatamente o WorkloadIdentityBinding configurado"
+        );
+        prod_coordinator
+            .verify_l9_attestation(att, &mesh_rt_key.verifying_key())
+            .expect("CrossValidationAttestation com workload confiável deve ser aceita");
+    }
+
+    // Prova L9 (CommitCertificate) emitida por workload fora de trusted_workloads deve falhar fechado.
+    let untrusted_workload = WorkloadIdentityBinding {
+        workload_id: "arkhe-untrusted:rogue-node-9".into(),
+        binary_sha256: vec![0xeeu8; 32],
+        trusted_base_manifest_digest: vec![0xffu8; 32],
+        compiler_version: "rustc-1.85.0-untrusted".into(),
+    };
+    let mut vote_0 = PrepareVote {
+        protocol_version: PROTOCOL_VERSION.into(),
+        round: 1,
+        intent_digest: vec![0x11; 32],
+        proposal_digest: vec![0x22; 32],
+        verdict_code: AgiVerdictCode::Ok as i32,
+        approved: true,
+        kernel_scale: 1_000_000,
+        kernel_mode: REQUIRED_LEAN_KERNEL_MODE.into(),
+        reason: "OK".into(),
+        logical_clock: Some(LogicalClock {
+            lamport: 2,
+            vector: vec![],
+        }),
+        canonical_digest: vec![],
+        signer_public_key: vec![],
+        signature: vec![],
+    };
+    let mut vote_1 = vote_0.clone();
+    sign_prepare_vote(&mut vote_0, &ver_keys[0]);
+    sign_prepare_vote(&mut vote_1, &ver_keys[1]);
+
+    let build_cert = |binding: WorkloadIdentityBinding| {
+        let mut cert = CommitCertificate {
+            protocol_version: PROTOCOL_VERSION.into(),
+            round: 1,
+            intent_digest: vec![0x11; 32],
+            proposal_digest: vec![0x22; 32],
+            quorum_threshold: 2,
+            total_verifiers: 3,
+            commit_clock: Some(LogicalClock {
+                lamport: 3,
+                vector: vec![],
+            }),
+            votes: vec![vote_0.clone(), vote_1.clone()],
+            canonical_digest: vec![],
+            workload_identity: Some(binding),
+        };
+        cert.canonical_digest = canonical_commit_certificate_digest(&cert).to_vec();
+        cert
+    };
+
+    let trusted_peer_cert = build_cert(expected_peer.clone());
+    assert!(
+        prod_coordinator
+            .verify_l9_commit_certificate(&trusted_peer_cert)
+            .is_ok(),
+        "CommitCertificate de peer presente em trusted_workloads deve ser aceito"
+    );
+
+    let untrusted_cert = build_cert(untrusted_workload.clone());
+    assert!(
+        matches!(
+            prod_coordinator.verify_l9_commit_certificate(&untrusted_cert),
+            Err(FederationError::ContractRejected {
+                stage: "formal_verification",
+                ..
+            })
+        ),
+        "CommitCertificate de workload fora de trusted_workloads deve ser rejeitado fail-closed"
+    );
+
+    let mut untrusted_att = CrossValidationAttestation {
+        protocol_version: PROTOCOL_VERSION.into(),
+        hub_id: "hub-us-east-0".into(),
+        region_id: "us-east-0".into(),
+        subject_digest: vec![0x33; 32],
+        approved: true,
+        verdict_code: AgiVerdictCode::Ok as i32,
+        attested_at_unix: 1_735_000_020,
+        canonical_digest: vec![],
+        signer_public_key: vec![],
+        signature: vec![],
+        workload_identity: Some(untrusted_workload),
+    };
+    sign_attestation(&mut untrusted_att, &mesh_rt_key);
+    assert!(
+        matches!(
+            prod_coordinator.verify_l9_attestation(&untrusted_att, &mesh_rt_key.verifying_key()),
+            Err(FederationError::ContractRejected {
+                stage: "formal_verification",
+                ..
+            })
+        ),
+        "CrossValidationAttestation de workload fora de trusted_workloads deve ser rejeitada fail-closed"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
