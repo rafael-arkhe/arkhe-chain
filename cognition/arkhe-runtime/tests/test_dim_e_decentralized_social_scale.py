@@ -975,3 +975,274 @@ def test_e2_e3_digests_use_f01_nfc_jcs_and_fail_closed_on_nfd_collision() -> Non
             reason_code="OK",
         )
     assert exc_verdict_collision.value.reason == "jcs_nfc_key_collision"
+
+
+def test_d09_c01_coordination_ablation_harness_budget_equivalence_ablation_and_determinism() -> (
+    None
+):
+    """D09-C01 (AACA-D09-EXP-001): valida invariantes de controle (orçamento B, ablação real, determinismo JCS e CLI)."""
+    import json
+    import os
+    import subprocess
+    import sys
+    import unicodedata
+
+    from arkhe_runtime.social_scale_benchmark import (
+        D09_C01_CLAIM_ID,
+        D09_C01_EXPERIMENT_ID,
+        D09_C01_MANIFEST_SCHEMA_VERSION,
+        SOCIAL_SCALE_DIGEST_CANONICALIZATION,
+        CoordinationAblationConfig,
+        CoordinationAblationHarness,
+        CoordinationAblationHarnessProtocol,
+        CoordinationChannelAblatorProtocol,
+        DeterministicCoordinationChannelAblator,
+        classify_coordination_outcome,
+        run_coordination_ablation_experiment,
+    )
+
+    ablator = DeterministicCoordinationChannelAblator()
+    harness = CoordinationAblationHarness(ablator=ablator)
+    assert isinstance(ablator, CoordinationChannelAblatorProtocol)
+    assert isinstance(harness, CoordinationAblationHarnessProtocol)
+
+    cfg = CoordinationAblationConfig(
+        code_version="d09-c01-test-sha-001",
+        seeds=(11, 29, 47, 73, 101),
+        budget_b=120,
+        agent_count=8,
+        ablation_mode="drop_messages",
+        ablation_drop_rate_bps=7_500,
+    )
+    manifest = harness.run_experiment(cfg)
+
+    assert manifest.experiment_id == D09_C01_EXPERIMENT_ID == "AACA-D09-EXP-001"
+    assert manifest.claim_id == D09_C01_CLAIM_ID == "D09-C01"
+    assert manifest.schema_version == D09_C01_MANIFEST_SCHEMA_VERSION
+    assert manifest.canonicalization == SOCIAL_SCALE_DIGEST_CANONICALIZATION
+    assert manifest.seeds == (11, 29, 47, 73, 101)
+    assert manifest.budget_b == 120
+    assert manifest.budget_equivalence_verified is True
+    assert manifest.ablation_control_verified is True
+    assert len(manifest.seed_runs) == 5
+
+    # Invariante 1: equivalência estrita de orçamento B nas 3 condições e em todas as seeds.
+    for run in manifest.seed_runs:
+        for cond in (run.individual, run.collective, run.collective_degraded):
+            assert cond.budget_allocated == 120
+            assert cond.budget_spent == 120
+            assert cond.coordination_calls + cond.execution_calls == 120
+
+        # Invariante 2: ablação efetivamente aplicada em collective_degraded (não ignorada).
+        assert run.collective.messages_attempted > 0
+        assert run.collective_degraded.messages_attempted > 0
+        assert run.collective_degraded.messages_dropped > 0
+        assert run.collective_degraded.ablation_applied is True
+        assert run.collective_degraded.delivery_rate_bps < run.collective.delivery_rate_bps
+
+        # Honestidade epistêmica: registra exatamente a diferença medida sem impor sinal.
+        assert run.delta_c_coord_bps == run.collective.score_bps - run.individual.score_bps
+        assert (
+            run.delta_c_ablation_bps == run.collective.score_bps - run.collective_degraded.score_bps
+        )
+        assert run.observed_outcome == classify_coordination_outcome(run.delta_c_coord_bps)
+
+    assert manifest.delta_c_coord_bps == (
+        manifest.c_collective_bps - manifest.c_best_individual_bps
+    )
+    assert manifest.delta_c_ablation_bps == (
+        manifest.c_collective_bps - manifest.c_collective_degraded_bps
+    )
+    assert manifest.observed_outcome in {"positive_gain", "neutral", "coordination_overhead"}
+    assert manifest.observed_outcome == classify_coordination_outcome(manifest.delta_c_coord_bps)
+    assert manifest.manifest_digest_sha256 == manifest.recompute_digest()
+
+    # Invariante 3: determinismo multi-seed e canonicalização F0.1 UTF-8->NFC->JCS.
+    repeat = run_coordination_ablation_experiment(cfg)
+    assert repeat.manifest_digest_sha256 == manifest.manifest_digest_sha256
+    assert repeat.to_canonical_json() == manifest.to_canonical_json()
+
+    nfc_ver = "versão_canônica_café"
+    nfd_ver = unicodedata.normalize("NFD", nfc_ver)
+    assert nfc_ver != nfd_ver
+    m_nfc = run_coordination_ablation_experiment(replace(cfg, code_version=nfc_ver))
+    m_nfd = run_coordination_ablation_experiment(replace(cfg, code_version=nfd_ver))
+    assert m_nfc.manifest_digest_sha256 == m_nfd.manifest_digest_sha256
+
+    # Verifica também modos channel_noise e isolate_channel.
+    for mode in ("channel_noise", "isolate_channel"):
+        m_mode = run_coordination_ablation_experiment(replace(cfg, ablation_mode=mode))
+        assert m_mode.budget_equivalence_verified is True
+        assert m_mode.ablation_control_verified is True
+        if mode == "isolate_channel":
+            assert m_mode.conditions["collective_degraded"]["delivery_rate_bps"] == 0
+
+    # Verifica execução real via CLI (`python3 -m arkhe_runtime.social_scale_benchmark --experiment d09-c01`).
+    repo_root = Path(__file__).resolve().parents[3]
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(repo_root / "cognition" / "arkhe-runtime")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "arkhe_runtime.social_scale_benchmark",
+            "--experiment",
+            "d09-c01",
+            "--budget",
+            "60",
+            "--seeds",
+            "11,29,47",
+            "--code-version",
+            "cli-test-sha",
+            "--canonical",
+        ],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"CLI d09-c01 falhou: stderr={proc.stderr!r}"
+    cli_payload = json.loads(proc.stdout)
+    assert cli_payload["experiment_id"] == "AACA-D09-EXP-001"
+    assert cli_payload["claim_id"] == "D09-C01"
+    assert cli_payload["budget_b"] == 60
+    assert cli_payload["budget_equivalence_verified"] is True
+    assert cli_payload["ablation_control_verified"] is True
+    assert len(cli_payload["manifest_digest_sha256"]) == 64
+
+
+def test_d09_c01_outcome_classification_unbiased_for_positive_neutral_and_overhead() -> None:
+    """Honestidade epistêmica D09-C01: aceita positive_gain, neutral e coordination_overhead sem viés de sinal."""
+    from arkhe_runtime.patchwork_audit import (
+        PatchworkAuditError,
+        verify_d09_c01_coordination_ablation_evidence,
+    )
+    from arkhe_runtime.social_scale_benchmark import (
+        CoordinationAblationConfig,
+        CoordinationOutcomeClass,
+        classify_coordination_outcome,
+        run_coordination_ablation_experiment,
+    )
+
+    assert classify_coordination_outcome(250) == "positive_gain"
+    assert classify_coordination_outcome(0) == "neutral"
+    assert classify_coordination_outcome(-250) == "coordination_overhead"
+    assert classify_coordination_outcome(10, neutral_band_bps=25) == "neutral"
+    assert classify_coordination_outcome(-10, neutral_band_bps=25) == "neutral"
+
+    base = run_coordination_ablation_experiment(
+        CoordinationAblationConfig(
+            code_version="unbiased-check-sha",
+            seeds=(11, 29),
+            budget_b=40,
+            agent_count=8,
+        )
+    )
+
+    # Constrói manifestos válidos para os 3 sinais possíveis e confirma que o consumidor aceita todos.
+    cases: tuple[tuple[int, int, CoordinationOutcomeClass], ...] = (
+        (4_000, 5_200, "positive_gain"),
+        (4_500, 4_500, "neutral"),
+        (5_200, 4_000, "coordination_overhead"),
+    )
+    for c_ind, c_col, expected_class in cases:
+        delta_coord = c_col - c_ind
+        delta_ablation = c_col - base.c_collective_degraded_bps
+        candidate = replace(
+            base,
+            c_best_individual_bps=c_ind,
+            c_collective_bps=c_col,
+            delta_c_coord_bps=delta_coord,
+            delta_c_ablation_bps=delta_ablation,
+            observed_outcome=expected_class,
+        )
+        candidate = replace(candidate, manifest_digest_sha256=candidate.recompute_digest())
+        verified = verify_d09_c01_coordination_ablation_evidence(candidate)
+        assert verified["verified"] is True
+        assert verified["observed_outcome"] == expected_class
+        assert verified["delta_c_coord_bps"] == delta_coord
+
+    # Se alguém forçar rótulo incompatível com o delta medido, o consumidor rejeita fail-closed.
+    wrong_label: CoordinationOutcomeClass = (
+        "positive_gain" if base.observed_outcome != "positive_gain" else "neutral"
+    )
+    mismatched = replace(base, observed_outcome=wrong_label)
+    mismatched = replace(mismatched, manifest_digest_sha256=mismatched.recompute_digest())
+    with pytest.raises(PatchworkAuditError) as exc_mismatch:
+        verify_d09_c01_coordination_ablation_evidence(mismatched)
+    assert exc_mismatch.value.reason == "d09_c01_outcome_classification_mismatch"
+
+
+def test_d09_c01_patchwork_audit_consumer_verifies_ablation_and_fails_on_bypass() -> None:
+    """Consumidor D09-C01 em patchwork_audit: falha imediatamente se ablação, orçamento B ou delta_c_coord forem contornados."""
+    from arkhe_runtime.patchwork_audit import (
+        PatchworkAuditError,
+        verify_d09_c01_coordination_ablation_evidence,
+    )
+    from arkhe_runtime.social_scale_benchmark import (
+        CoordinationAblationConfig,
+        CoordinationAblationMode,
+        CoordinationChannelAblatorProtocol,
+        run_coordination_ablation_experiment,
+    )
+
+    cfg = CoordinationAblationConfig(
+        code_version="consumer-integration-sha",
+        seeds=(11, 29, 47),
+        budget_b=80,
+        agent_count=8,
+        ablation_mode="drop_messages",
+        ablation_drop_rate_bps=7_500,
+    )
+    manifest = run_coordination_ablation_experiment(cfg)
+    summary = verify_d09_c01_coordination_ablation_evidence(manifest)
+    assert summary["verified"] is True
+    assert summary["experiment_id"] == "AACA-D09-EXP-001"
+    assert summary["claim_id"] == "D09-C01"
+    assert summary["budget_equivalence_verified"] is True
+    assert summary["ablation_control_verified"] is True
+    assert summary["delta_c_coord_bps"] == manifest.delta_c_coord_bps
+    assert summary["delta_c_ablation_bps"] == manifest.delta_c_ablation_bps
+
+    # Controle negativo 1: ablação contornada (ablator no-op que nunca descarta mensagens) -> falha fechado.
+    class _NoOpAblator(CoordinationChannelAblatorProtocol):
+        def lesion_coordination_channel(
+            self,
+            *,
+            seed: int,
+            message_index: int,
+            mode: CoordinationAblationMode,
+            drop_rate_bps: int,
+        ) -> tuple[bool, str | None]:
+            return (True, None)
+
+    bypassed_ablation = run_coordination_ablation_experiment(cfg, ablator=_NoOpAblator())
+    assert bypassed_ablation.ablation_control_verified is False
+    with pytest.raises(PatchworkAuditError) as exc_ablation:
+        verify_d09_c01_coordination_ablation_evidence(bypassed_ablation)
+    assert exc_ablation.value.reason == "d09_c01_ablation_not_applied"
+
+    # Controle negativo 2: equivalência de orçamento B violada -> falha fechado.
+    bad_run = replace(
+        manifest.seed_runs[0],
+        collective=replace(manifest.seed_runs[0].collective, budget_spent=cfg.budget_b + 5),
+    )
+    bad_budget = replace(manifest, seed_runs=(bad_run, *manifest.seed_runs[1:]))
+    bad_budget = replace(bad_budget, manifest_digest_sha256=bad_budget.recompute_digest())
+    with pytest.raises(PatchworkAuditError) as exc_budget:
+        verify_d09_c01_coordination_ablation_evidence(bad_budget)
+    assert exc_budget.value.reason == "d09_c01_budget_equivalence_violated"
+
+    # Controle negativo 3: cálculo de delta_c_coord adulterado/contornado -> falha fechado.
+    bad_delta = replace(manifest, delta_c_coord_bps=manifest.delta_c_coord_bps + 1)
+    bad_delta = replace(bad_delta, manifest_digest_sha256=bad_delta.recompute_digest())
+    with pytest.raises(PatchworkAuditError) as exc_delta:
+        verify_d09_c01_coordination_ablation_evidence(bad_delta)
+    assert exc_delta.value.reason == "d09_c01_delta_c_coord_mismatch"
+
+    # Controle negativo 4: digest JCS adulterado -> falha fechado.
+    bad_digest = replace(manifest, manifest_digest_sha256="a" * 64)
+    with pytest.raises(PatchworkAuditError) as exc_digest:
+        verify_d09_c01_coordination_ablation_evidence(bad_digest)
+    assert exc_digest.value.reason == "d09_c01_manifest_digest_mismatch"

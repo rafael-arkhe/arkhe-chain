@@ -91,6 +91,32 @@ from arkhe_runtime.isoflop_scaling_fitter import (
     verify_isoflop_empirical_report,
     verify_isoflop_scaling_forecast,
 )
+from arkhe_runtime.observatory_concentration import (
+    CONCENTRATION_OBSERVATORY_SCHEMA_VERSION,
+    CONCENTRATION_REGIME_REPORT_SCHEMA_VERSION,
+    DEFAULT_HIGH_CONCENTRATION_HHI_THRESHOLD,
+    DEFAULT_SHARE_SUM_TOLERANCE,
+    REGIME_INSTRUMENT_SCHEMA_VERSION,
+    RESIDUAL_CLAIM_SCHEMA_VERSION,
+    ConcentrationAggregationError,
+    ConcentrationDimension,
+    ConcentrationObservatoryError,
+    ConcentrationReading,
+    ConcentrationRegimeAggregator,
+    ConcentrationRegimeAggregatorProtocol,
+    ConcentrationRegimeReport,
+    ConcentrationSnapshot,
+    InvalidConcentrationSnapshotError,
+    InvalidRegimeInstrumentError,
+    InvalidResidualClaimError,
+    RegimeInstrument,
+    RegimeInstrumentKind,
+    RegimeInstrumentStatus,
+    ResidualClaimantClass,
+    ResidualClaimRecord,
+    aggregate_concentration_regime,
+    build_concentration_reading,
+)
 from arkhe_runtime.political_economy_observatory import (
     POLITICAL_ECONOMY_DIGEST_DOMAIN,
     POLITICAL_ECONOMY_OBSERVATORY_VERSION,
@@ -102,9 +128,7 @@ from arkhe_runtime.political_economy_observatory import (
     PoliticalEconomyObservatory,
     PoliticalEconomyReport,
     PoliticalEconomyReportError,
-    RegimeInstrument,
     RegionSectorAggregate,
-    ResidualClaimRecord,
     SkillAtrophyMetrics,
     aggregate_political_economy_reports,
     validate_concentration_metrics,
@@ -112,6 +136,12 @@ from arkhe_runtime.political_economy_observatory import (
     validate_regime_instrument,
     validate_residual_claims,
     validate_skill_atrophy_metrics,
+)
+from arkhe_runtime.political_economy_observatory import (
+    RegimeInstrument as PoliticalEconomyRegimeInstrument,
+)
+from arkhe_runtime.political_economy_observatory import (
+    ResidualClaimRecord as PoliticalEconomyResidualClaimRecord,
 )
 
 AVC_OBSERVATORY_VERSION = "arkhe.f4.avc-viability-observatory.v1"
@@ -3138,6 +3168,44 @@ class AvcViabilityObservatory:
         self._confidence_level = float(confidence_level)
         self._latency_budget_policy = latency_budget_policy
         self._observations: list[EligibleAvcObservation] = []
+        self._concentration_aggregator = ConcentrationRegimeAggregator()
+
+    @property
+    def concentration_aggregator(self) -> ConcentrationRegimeAggregator:
+        """Agregador fail-closed de concentração, `RegimeInstrument` e `ResidualClaimRecord`."""
+        return self._concentration_aggregator
+
+    @property
+    def concentration_snapshots(self) -> tuple[ConcentrationSnapshot, ...]:
+        return self._concentration_aggregator.snapshots
+
+    @property
+    def regime_instruments(self) -> tuple[RegimeInstrument, ...]:
+        return self._concentration_aggregator.instruments
+
+    @property
+    def residual_claims(self) -> tuple[ResidualClaimRecord, ...]:
+        return self._concentration_aggregator.residual_claims
+
+    def register_regime_instrument(self, instrument: RegimeInstrument) -> RegimeInstrument:
+        """Valida e registra um `RegimeInstrument` no observatório."""
+        return self._concentration_aggregator.register_regime_instrument(instrument)
+
+    def record_residual_claim(self, claim: ResidualClaimRecord) -> ResidualClaimRecord:
+        """Valida e registra um `ResidualClaimRecord` vinculado a um `RegimeInstrument`."""
+        return self._concentration_aggregator.record_residual_claim(claim)
+
+    def ingest_concentration_snapshot(
+        self, snapshot: ConcentrationSnapshot
+    ) -> ConcentrationSnapshot:
+        """Valida e ingere um `ConcentrationSnapshot` (mercado/compute/dados) em ordem causal."""
+        return self._concentration_aggregator.ingest_concentration_snapshot(snapshot)
+
+    def aggregate_concentration_regime(
+        self, *, as_of: int | None = None
+    ) -> ConcentrationRegimeReport:
+        """Emite `ConcentrationRegimeReport` canônico a partir do estado validado do observatório."""
+        return self._concentration_aggregator.aggregate(as_of=as_of)
 
     @property
     def latency_budget_policy(self) -> LatencyBudgetPolicy | None:
@@ -4407,10 +4475,13 @@ class IsoFlopPreregistrationLadder:
 
 __all__ = [
     "AVC_OBSERVATORY_VERSION",
+    "CONCENTRATION_OBSERVATORY_SCHEMA_VERSION",
+    "CONCENTRATION_REGIME_REPORT_SCHEMA_VERSION",
     "DEFAULT_AVC_PREREG_CONTRACT_DIGEST",
     "DEFAULT_CALIBRATION_ECE_BREAK_THRESHOLD",
     "DEFAULT_COMPUTE_CONSISTENCY_TOLERANCE",
     "DEFAULT_CONFIDENCE_LEVEL",
+    "DEFAULT_HIGH_CONCENTRATION_HHI_THRESHOLD",
     "DEFAULT_ISOFLOP_MAX_PREDICTION_ERROR_PCT",
     "DEFAULT_MAX_ADAPTATION_INTERACTIONS",
     "DEFAULT_MAX_PRIOR_DOMAIN_RETENTION_DROP",
@@ -4421,6 +4492,7 @@ __all__ = [
     "DEFAULT_REGIME_MEAN_SHIFT_THRESHOLD",
     "DEFAULT_REGIME_VARIANCE_RATIO_THRESHOLD",
     "DEFAULT_REGIME_Z_SCORE_THRESHOLD",
+    "DEFAULT_SHARE_SUM_TOLERANCE",
     "FORBIDDEN_FORECAST_USES",
     "FRONTIER_STABILITY_CERTIFICATE_VERSION",
     "ISOFLOP_EMPIRICAL_REPORT_VERSION",
@@ -4439,8 +4511,10 @@ __all__ = [
     "POLITICAL_ECONOMY_OBSERVATORY_VERSION",
     "POLITICAL_ECONOMY_REPORT_SCHEMA_VERSION",
     "PREREG_SCHEMA_DRIFT_EVENT_TYPE",
+    "REGIME_INSTRUMENT_SCHEMA_VERSION",
     "REQUIRED_ISOFLOP_LADDER_SCALES_M",
     "REQUIRED_REGIME_DIMENSIONS",
+    "RESIDUAL_CLAIM_SCHEMA_VERSION",
     "TARGET_RUN_LADDER_GATE_MIN_PARAMS",
     "AllocationRegime",
     "AvcConditionalForecast",
@@ -4450,7 +4524,15 @@ __all__ = [
     "AvcTrendEstimate",
     "AvcViabilityObservatory",
     "BacktestStepResult",
+    "ConcentrationAggregationError",
+    "ConcentrationDimension",
     "ConcentrationMetrics",
+    "ConcentrationObservatoryError",
+    "ConcentrationReading",
+    "ConcentrationRegimeAggregator",
+    "ConcentrationRegimeAggregatorProtocol",
+    "ConcentrationRegimeReport",
+    "ConcentrationSnapshot",
     "ContinualEfficiencyMetric",
     "EconomicRegimeDimension",
     "EligibleAvcObservation",
@@ -4458,6 +4540,9 @@ __all__ = [
     "ForecastMisuseError",
     "FrontierStabilityCertificate",
     "IneligibleObservationError",
+    "InvalidConcentrationSnapshotError",
+    "InvalidRegimeInstrumentError",
+    "InvalidResidualClaimError",
     "IsoFlopEmpiricalRunReport",
     "IsoFlopGateDecision",
     "IsoFlopGateError",
@@ -4480,22 +4565,29 @@ __all__ = [
     "LatencyBudgetPolicy",
     "PoliticalEconomyAggregationReport",
     "PoliticalEconomyObservatory",
+    "PoliticalEconomyRegimeInstrument",
     "PoliticalEconomyReport",
     "PoliticalEconomyReportError",
+    "PoliticalEconomyResidualClaimRecord",
     "PreregMetricBinding",
     "PreregMetricDriftError",
     "PreregSchemaBreachEvent",
     "RegimeInstrument",
+    "RegimeInstrumentKind",
+    "RegimeInstrumentStatus",
     "RegimeShiftReport",
     "RegimeStatus",
     "RegionSectorAggregate",
     "ResidualClaimRecord",
+    "ResidualClaimantClass",
     "RetrospectiveBacktestReport",
     "SignedIsoFlopException",
     "SkillAtrophyMetrics",
     "TemporalLeakageError",
     "UncertaintyBand",
+    "aggregate_concentration_regime",
     "aggregate_political_economy_reports",
+    "build_concentration_reading",
     "build_default_avc_prereg_metric_bindings",
     "compute_continual_efficiency_metric",
     "detect_regime_shift",
