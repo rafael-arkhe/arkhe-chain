@@ -1,3 +1,5 @@
+#[cfg(all(feature = "full", not(target_arch = "wasm32")))]
+pub mod aaca_f02_verifier;
 #[cfg(feature = "full")]
 pub mod absence;
 #[cfg(any(feature = "full", feature = "kernel-verifier"))]
