@@ -1,8 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
+import { registerHooks } from 'node:module';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === './client' && context.parentURL?.endsWith('/use-clipboard-copy.ts')) {
+      return nextResolve('./client.ts', context);
+    }
+    return nextResolve(specifier, context);
+  },
+});
 import {
   DEFAULT_GOVTECH_FILTER_ALL,
   DEFAULT_GOVTECH_TAB,
@@ -244,9 +254,9 @@ test('test_govtech_shell_restores_case_and_filters_from_url', () => {
   assert.match(appSrc, /router\.push\(nextUrl,\s*\{\s*scroll:\s*false\s*\}\)/);
   assert.match(appSrc, /missingCaseNotice/);
   assert.match(appSrc, /Copiar link do processo/);
-  assert.match(appSrc, /copyTextToClipboard/);
+  assert.match(appSrc, /useClipboardCopy/);
   assert.doesNotMatch(appSrc, /navigator\.clipboard\.writeText/);
-  assert.match(appSrc, /role="status" aria-live="polite" aria-atomic="true">\{linkStatus\}/);
+  assert.match(appSrc, /\{\.\.\.linkLiveRegionProps\}>\{linkStatus\}/);
 });
 
 test('exposes_aria_live_status_and_alert_regions_for_govtech_transitions', () => {
@@ -311,7 +321,8 @@ test('exposes_aria_live_status_and_alert_regions_for_govtech_transitions', () =>
   );
 });
 
-test('gov_copy_code_announces_clipboard_failure_and_resets_state', () => {
+test('gov_copy_code_announces_clipboard_failure_and_resets_state', async () => {
+  const { createClipboardCopyController } = await import('../../arkhe-intra/lib/use-clipboard-copy.ts');
   const operationsSrc = readFileSync(resolve(root, 'components/govtech-operations.tsx'), 'utf8');
   const start = operationsSrc.indexOf('export function GovCopyCode');
   const end = operationsSrc.indexOf('export function GovDialog');
@@ -319,40 +330,36 @@ test('gov_copy_code_announces_clipboard_failure_and_resets_state', () => {
 
   const govCopyCodeSrc = operationsSrc.slice(start, end);
 
-  assert.doesNotMatch(
-    govCopyCodeSrc,
-    /useState\(\s*false\s*\)/,
-    'GovCopyCode must replace boolean useState(false) with explicit tri-state status',
-  );
-  assert.doesNotMatch(
-    govCopyCodeSrc,
-    /catch\s*\{\s*setCopied\(\s*false\s*\)\s*;?\s*\}/,
-    'GovCopyCode must not silently swallow clipboard errors with catch { setCopied(false); }',
-  );
+  // 1. Contrato no consumidor: GovCopyCode consome useClipboardCopy sem timers ou refs manuais
   assert.match(
     operationsSrc,
-    /import\s*\{[^}]*\bcopyTextToClipboard\b[^}]*\}\s*from\s*['"]@intra\/lib\/client['"]/,
-    'govtech-operations.tsx deve importar copyTextToClipboard de @intra/lib/client',
+    /import\s*\{[^}]*\buseClipboardCopy\b[^}]*\}\s*from\s*['"]@intra\/lib\/use-clipboard-copy['"]/,
+    'govtech-operations.tsx deve importar useClipboardCopy de @intra/lib/use-clipboard-copy',
+  );
+  assert.match(
+    govCopyCodeSrc,
+    /\buseClipboardCopy\s*\(/,
+    'GovCopyCode deve consumir useClipboardCopy',
   );
   assert.doesNotMatch(
     govCopyCodeSrc,
-    /navigator\.clipboard\.writeText/,
-    'GovCopyCode não deve chamar navigator.clipboard.writeText diretamente',
+    /useState\s*[<(]/,
+    'GovCopyCode não deve gerenciar estado manual via useState',
   );
-  assert.equal(
-    govCopyCodeSrc.includes('navigator.clipboard'),
-    false,
-    'GovCopyCode não deve acessar navigator.clipboard diretamente',
-  );
-  assert.match(
+  assert.doesNotMatch(
     govCopyCodeSrc,
-    /useState<'idle'\s*\|\s*'copied'\s*\|\s*'error'>\(\s*'idle'\s*\)/,
-    'GovCopyCode must manage status as idle | copied | error',
+    /timerRef|mountedRef/,
+    'GovCopyCode não deve manter timerRef ou mountedRef manuais',
   );
-  assert.match(
+  assert.doesNotMatch(
     govCopyCodeSrc,
-    /const\s+result\s*=\s*await\s+copyTextToClipboard\(\s*value\s*\);[\s\S]*if\s*\(\s*!mountedRef\.current\s*\)\s*return;[\s\S]*setStatus\(\s*result\.ok\s*\?\s*'copied'\s*:\s*'error'\s*\);/,
-    'GovCopyCode must delegate clipboard writes to copyTextToClipboard(value) and map result.ok to copied | error',
+    /\bsetTimeout\s*\(|\bclearTimeout\s*\(/,
+    'GovCopyCode não deve agendar ou limpar timers manuais',
+  );
+  assert.doesNotMatch(
+    govCopyCodeSrc,
+    /navigator\.clipboard/,
+    'GovCopyCode não deve chamar navigator.clipboard diretamente',
   );
   assert.match(
     govCopyCodeSrc,
@@ -369,26 +376,32 @@ test('gov_copy_code_announces_clipboard_failure_and_resets_state', () => {
     /<span aria-live="polite">[\s\S]*'Copiado'[\s\S]*'Falha ao copiar'[\s\S]*<\/span>/,
     'GovCopyCode live region must announce both Copiado and Falha ao copiar',
   );
-  assert.match(
-    govCopyCodeSrc,
-    /timerRef\s*=\s*useRef/,
-    'GovCopyCode must track the reset timer in timerRef',
-  );
-  assert.match(
-    govCopyCodeSrc,
-    /const\s+scheduleReset\s*=\s*\(\)\s*=>\s*\{\s*if\s*\(\s*!mountedRef\.current\s*\)\s*return;/,
-    'GovCopyCode scheduleReset must guard against unmounted component with if (!mountedRef.current) return;',
-  );
-  assert.match(
-    govCopyCodeSrc,
-    /setTimeout\([\s\S]*if\s*\(\s*mountedRef\.current\s*\)\s*setStatus\(\s*'idle'\s*\)[\s\S]*2000\s*\)/,
-    'GovCopyCode must guard setStatus(\'idle\') with mountedRef.current inside the 2000ms setTimeout',
-  );
-  assert.match(
-    govCopyCodeSrc,
-    /useEffect\([\s\S]*return\s*\(\)\s*=>[\s\S]*clearTimeout\(\s*timerRef\.current\s*\)/,
-    'GovCopyCode must clear pending reset timers in useEffect unmount cleanup',
-  );
+  // 2. Comportamento via createClipboardCopyController: sucesso, falha e cleanup no dispose()
+  const okController = createClipboardCopyController({
+    getOptions: () => ({
+      resetDelayMs: 25,
+      copiedAnnouncement: 'Hash do evento copiado',
+      errorAnnouncement: 'Falha ao copiar Hash do evento',
+      clipboard: { writeText: async () => {} },
+    }),
+  });
+  assert.equal(await okController.copy('sha256:abc'), true);
+  assert.equal(okController.getState().status, 'copied');
+  await new Promise(resolve => setTimeout(resolve, 45));
+  assert.equal(okController.getState().status, 'idle');
+  okController.dispose();
+
+  const errController = createClipboardCopyController({
+    getOptions: () => ({
+      resetDelayMs: 25,
+      copiedAnnouncement: 'Hash do evento copiado',
+      errorAnnouncement: 'Falha ao copiar Hash do evento',
+      clipboard: undefined,
+    }),
+  });
+  assert.equal(await errController.copy('sha256:abc'), false);
+  assert.equal(errController.getState().status, 'error');
+  errController.dispose();
 });
 
 test('test_govtech_verify_file_input_resets_value_and_clears_stale_banners', () => {
@@ -1023,7 +1036,7 @@ test('test_govtech_forms_disable_fields_while_busy', () => {
   );
   assert.match(
     pilotScreenSrc,
-    /<button[^>]*className="gov-primary"[^>]*disabled=\{busy\}[^>]*>\{busy \? 'Salvando…' : 'Salvar plano versionado'\}/,
+    /<button[^<]*className="gov-primary"[^<]*disabled=\{busy\}[^<]*>\{busy \? 'Salvando…' : 'Salvar plano versionado'\}/,
     'GovPilotScreen deve exibir rótulo de carregamento "Salvando…" no botão Salvar enquanto busy',
   );
 
@@ -1032,8 +1045,159 @@ test('test_govtech_forms_disable_fields_while_busy', () => {
   assert.ok(pilotTabMatch, "Aba 'pilot' com GovPilotScreen deve existir em components/govtech-app.tsx");
   assert.match(
     pilotTabMatch[0],
-    /setBusy\(true\);\s*setError\(''\);\s*setSuccess\(''\);/,
+    /setBusy\(true\);\s*setError\(''\);\s*setSuccess\(''\);[\s\S]*?await api\('govtech\/pilot',\s*plan\)/,
     'GovPilotScreen save deve limpar error e success antes de chamar api("govtech/pilot", plan)',
+  );
+});
+
+test('govtech-app usa useClipboardCopy com transição idle -> error na falha e sem warnings pós-desmontagem', async () => {
+  const {
+    CLIPBOARD_COPY_LIVE_REGION_PROPS,
+    createClipboardCopyController,
+  } = await import('../../arkhe-intra/lib/use-clipboard-copy.ts');
+  const {
+    CLIPBOARD_UNAVAILABLE_ERROR,
+    CLIPBOARD_WRITE_ERROR,
+    copyTextToClipboard,
+  } = await import('../../arkhe-intra/lib/client.ts');
+
+  assert.deepEqual(CLIPBOARD_COPY_LIVE_REGION_PROPS, {
+    role: 'status',
+    'aria-live': 'polite',
+    'aria-atomic': 'true',
+  });
+
+  // 0. Helper canônico copyTextToClipboard trata navigator.clipboard = undefined e writeText rejeitado
+  const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  try {
+    Object.defineProperty(globalThis, 'navigator', {
+      value: { clipboard: undefined },
+      configurable: true,
+    });
+    assert.deepEqual(await copyTextToClipboard('/?tab=cases&case=case-1'), {
+      ok: false,
+      error: CLIPBOARD_UNAVAILABLE_ERROR,
+    });
+
+    Object.defineProperty(globalThis, 'navigator', {
+      value: {
+        clipboard: {
+          async writeText() {
+            throw new Error('NotAllowedError');
+          },
+        },
+      },
+      configurable: true,
+    });
+    assert.deepEqual(await copyTextToClipboard('/?tab=cases&case=case-1'), {
+      ok: false,
+      error: CLIPBOARD_WRITE_ERROR,
+    });
+  } finally {
+    if (originalNavigator) {
+      Object.defineProperty(globalThis, 'navigator', originalNavigator);
+    } else {
+      delete globalThis.navigator;
+    }
+  }
+
+  // 1. Transição idle -> error quando navigator.clipboard falha ao copiar link do processo
+  const controller = createClipboardCopyController({
+    getOptions: () => ({
+      resetDelayMs: 30,
+      copiedAnnouncement: 'Link do processo copiado.',
+      errorAnnouncement: 'Não foi possível copiar o link do processo.',
+      clipboard: {
+        writeText: async () => {
+          throw new Error('Clipboard bloqueado');
+        },
+      },
+    }),
+  });
+
+  assert.equal(controller.getState().status, 'idle');
+  assert.equal(await controller.copy('https://govtech.local/?tab=cases&case=case-1'), false);
+  assert.equal(controller.getState().status, 'error');
+  assert.equal(
+    controller.getState().announcement,
+    'Não foi possível copiar o link do processo.',
+  );
+
+  // reset({ clearAnnouncement: true }) limpa status e anúncio ao trocar de processo/aba
+  controller.reset({ clearAnnouncement: true });
+  assert.deepEqual(controller.getState(), { status: 'idle', announcement: '' });
+  controller.dispose();
+
+  // 2. Ausência de updates e warnings pós-desmontagem
+  const warnings = [];
+  const originalWarn = console.warn;
+  const originalError = console.error;
+  console.warn = (...args) => warnings.push(args.join(' '));
+  console.error = (...args) => warnings.push(args.join(' '));
+
+  try {
+    let rejectPending;
+    const pendingPromise = new Promise((_, reject) => {
+      rejectPending = reject;
+    });
+    let postUnmountUpdates = 0;
+    let disposed = false;
+
+    const unmountController = createClipboardCopyController({
+      getOptions: () => ({
+        resetDelayMs: 25,
+        copiedAnnouncement: 'Link do processo copiado.',
+        errorAnnouncement: 'Não foi possível copiar o link do processo.',
+        clipboard: {
+          writeText: () => pendingPromise,
+        },
+      }),
+      onStateChange: () => {
+        if (disposed) postUnmountUpdates += 1;
+      },
+    });
+
+    const copyTask = unmountController.copy('https://govtech.local/?tab=cases&case=case-2');
+    disposed = true;
+    unmountController.dispose();
+
+    rejectPending(new Error('Falha tardia'));
+    assert.equal(await copyTask, false);
+    await new Promise(resolve => setTimeout(resolve, 50));
+
+    assert.equal(postUnmountUpdates, 0, 'govtech-app não deve atualizar estado após desmontagem');
+    assert.deepEqual(warnings, [], 'Não deve emitir warnings após desmontagem');
+  } finally {
+    console.warn = originalWarn;
+    console.error = originalError;
+  }
+
+  // 3. Verificação no consumidor components/govtech-app.tsx
+  const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
+  assert.match(
+    appSrc,
+    /import\s*\{[^}]*\buseClipboardCopy\b[^}]*\}\s*from\s*['"]@intra\/lib\/use-clipboard-copy['"]/,
+    'govtech-app.tsx deve importar useClipboardCopy de @intra/lib/use-clipboard-copy',
+  );
+  assert.doesNotMatch(
+    appSrc,
+    /navigator\.clipboard/,
+    'govtech-app.tsx não deve chamar navigator.clipboard diretamente',
+  );
+  assert.doesNotMatch(
+    appSrc,
+    /\[\s*linkStatus\s*,\s*setLinkStatus\s*\]\s*=\s*useState/,
+    'govtech-app.tsx não deve manter estado manual [linkStatus, setLinkStatus]',
+  );
+  assert.match(
+    appSrc,
+    /Link do processo copiado\./,
+    'govtech-app.tsx deve configurar copiedAnnouncement para o link do processo',
+  );
+  assert.match(
+    appSrc,
+    /Não foi possível copiar o link do processo\./,
+    'govtech-app.tsx deve configurar errorAnnouncement para o link do processo',
   );
 });
 
@@ -1099,88 +1263,6 @@ test('triggerGovBlobDownload revokes object URL asynchronously after revokeDelay
       `${relPath} não deve conter URL.revokeObjectURL síncrono inline`,
     );
   }
-});
-
-test('test_govtech_app_copy_case_link_handles_clipboard_failure_and_cleans_timers', async () => {
-  const {
-    CLIPBOARD_UNAVAILABLE_ERROR,
-    CLIPBOARD_WRITE_ERROR,
-    copyTextToClipboard,
-  } = await import('../../arkhe-intra/lib/client.ts');
-
-  // 1. Simula navigator.clipboard = undefined e writeText rejeitado sem rejeição não tratada
-  const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
-  try {
-    Object.defineProperty(globalThis, 'navigator', {
-      value: { clipboard: undefined },
-      configurable: true,
-    });
-    assert.deepEqual(await copyTextToClipboard('/?tab=cases&case=case-1'), {
-      ok: false,
-      error: CLIPBOARD_UNAVAILABLE_ERROR,
-    });
-
-    Object.defineProperty(globalThis, 'navigator', {
-      value: {
-        clipboard: {
-          async writeText() {
-            throw new Error('NotAllowedError');
-          },
-        },
-      },
-      configurable: true,
-    });
-    assert.deepEqual(await copyTextToClipboard('/?tab=cases&case=case-1'), {
-      ok: false,
-      error: CLIPBOARD_WRITE_ERROR,
-    });
-  } finally {
-    if (originalNavigator) {
-      Object.defineProperty(globalThis, 'navigator', originalNavigator);
-    } else {
-      delete globalThis.navigator;
-    }
-  }
-
-  // 2. Contrato consumidor em components/govtech-app.tsx
-  const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
-  assert.match(
-    appSrc,
-    /import\s*\{[^}]*\bcopyTextToClipboard\b[^}]*\}\s*from\s*['"]@intra\/lib\/client['"]/,
-    'govtech-app.tsx deve importar copyTextToClipboard de @intra/lib/client',
-  );
-  assert.equal(
-    appSrc.includes('navigator.clipboard'),
-    false,
-    'govtech-app.tsx não deve acessar navigator.clipboard diretamente',
-  );
-
-  const copyCaseMatch = appSrc.match(
-    /async function copyCaseLink\s*\([\s\S]*?\n  \}/,
-  );
-  assert.ok(copyCaseMatch, 'copyCaseLink deve existir em components/govtech-app.tsx');
-  const copyCaseBody = copyCaseMatch[0];
-
-  assert.match(
-    copyCaseBody,
-    /const\s+result\s*=\s*await\s+copyTextToClipboard\(\s*canonicalUrl\s*\);/,
-    'copyCaseLink deve usar copyTextToClipboard(canonicalUrl)',
-  );
-  assert.match(
-    copyCaseBody,
-    /if\s*\(\s*result\.ok\s*\)[\s\S]*?setLinkCopied\(\s*true\s*\)[\s\S]*?setLinkStatus\(\s*'Link do processo copiado\.'\s*\)/,
-    'copyCaseLink deve atualizar linkCopied = true e linkStatus ao copiar com sucesso',
-  );
-  assert.match(
-    copyCaseBody,
-    /else\s*\{[\s\S]*?setLinkCopied\(\s*false\s*\)[\s\S]*?setLinkStatus\(/,
-    'copyCaseLink deve resetar linkCopied = false e exibir erro amigável em pt-BR quando falhar',
-  );
-  assert.match(
-    appSrc,
-    /useEffect\(\(\)\s*=>\s*\{[\s\S]*?return\s*\(\)\s*=>\s*\{[\s\S]*?clearTimeout\(\s*linkTimerRef\.current\s*\)/,
-    'govtech-app.tsx deve limpar linkTimerRef.current no useEffect de desmontagem',
-  );
 });
 
 test('test_govtech_new_case_guards_unsaved_navigation', () => {
@@ -1545,5 +1627,3 @@ test('test_govtech_new_case_persists_draft_guards_unload_and_supports_save_short
     'changeTab não deve apagar o rascunho local ao trocar de aba',
   );
 });
-
-
