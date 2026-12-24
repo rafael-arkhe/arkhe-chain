@@ -33,18 +33,27 @@ test('a bancada segura o efeito, separa camadas implementadas de não implementa
   assert.equal(gateLine.length, 0, 'gateLine must not accept a client-only stopped parameter');
   assert.equal(gateBody.length, 0, 'gateBody must not accept a client-only stopped parameter');
   assert.equal(runScreen.length, 1, 'runScreen must accept (id, context) without a stopped parameter');
-  assert.equal(gateLine(), 'Reject · regra em falta');
+  assert.equal(gateLine(), 'Reject · regra ausente');
   assert.equal(gateBody(), 'O gate rejeita enquanto a razão não for RuleAllowed.');
   assert.match(paneBody('effect'), /Unmediated/);
   assert.equal(channels.every(([, release]) => release === 'Held'), true);
+  assert.deepEqual(channels.map(([name]) => name), ['Rede', 'Arquivo', 'IPC local', 'Memória compartilhada']);
   assert.equal(proposalError('curta'), 'Escreva uma proposta entre 10 e 2000 caracteres.');
   assert.equal(proposalError('Acrescentar um teste de plano vazio.'), '');
   assert.equal(layerLine('preempt'), 'NotImplemented');
   assert.match(layerBody('preempt'), /Nenhum processo recebe sinal/);
   assert.equal(layerLine('eval'), 'not scored');
-  assert.match(layerBody('formal'), /nenhum teorema foi aceito/);
+  assert.equal(layerLine('formal'), 'TLC não executado');
+  assert.match(layerBody('formal'), /O TLC não foi executado e nenhum teorema foi aceito/);
+  assert.equal(layerLine('preview'), 'Qualificação ausente');
+  assert.match(layerBody('preview'), /O Podman só executa com qualificação assinada\./);
   assert.equal(stores.every(([, release]) => release === 'Unavailable'), true);
-  assert.deepEqual(limits.map(([id]) => id), ['preempt', 'resume', 'formal', 'eval']);
+  assert.deepEqual(limits, [
+    ['preempt', 'Preempção', 'NotImplemented'],
+    ['resume', 'Retomada', 'Unavailable'],
+    ['formal', 'Formal', 'TLC não executado'],
+    ['eval', 'Avaliação', 'not scored'],
+  ]);
   assert.equal(layers.some(layer => layer.line === 'PASS'), false);
   assert.equal(paneBody('effect'), layerBody('effect'));
 
@@ -94,16 +103,22 @@ test('a bancada segura o efeito, separa camadas implementadas de não implementa
 
   assert.equal(screens.every(screen => runScreen(screen.id)?.releasesEffect === false), true);
   assert.equal(runScreen('gate')?.fields.find(([label]) => label === 'Decisão')?.[1], 'Reject');
-  assert.equal(runScreen('gate')?.fields.find(([label]) => label === 'Razão')?.[1], 'regra em falta');
+  assert.equal(runScreen('gate')?.fields.find(([label]) => label === 'Razão')?.[1], 'regra ausente');
   assert.equal(runScreen('gate')?.fields.find(([label]) => label === 'Sinal')?.[1], 'não');
   assert.equal(runScreen('effect')?.fields.filter(([, value]) => String(value).startsWith('Held')).length, 4);
+  assert.equal(runScreen('resume')?.title, 'Retomada');
   assert.equal(runScreen('resume')?.fields.find(([label]) => label === 'É evidência')?.[1], 'não');
   assert.equal(runScreen('consensus')?.fields.find(([label]) => label === 'É durabilidade')?.[1], 'não');
   assert.equal(runScreen('eval')?.fields.find(([label]) => label === 'Nota')?.[1], 'not scored');
+  assert.equal(runScreen('formal')?.fields.find(([label]) => label === 'TLC')?.[1], 'não executado');
   assert.equal(runScreen('formal')?.fields.find(([label]) => label === 'Teorema aceito')?.[1], 'não');
+  assert.equal(runScreen('receipt')?.line, 'Pendente de emissão');
   assert.equal(runScreen('receipt')?.fields.find(([label]) => label === 'Lança processo')?.[1], 'não');
+  assert.equal(runScreen('evidence')?.line, 'Pendente de gravação');
+  assert.equal(runScreen('intent')?.line, 'Pendente de registro');
   assert.equal(runScreen('intent')?.fields.find(([label]) => label === 'WER')?.[1], 'não');
   assert.equal(screenByPath('ausente'), null);
+  assert.equal(screenByPath('retoma')?.title, 'Retomada');
   assert.equal(screenByPath('consenso')?.fn, 'lerConsenso');
   const grouped = groups.flatMap(group => group.ids);
   assert.equal(new Set(grouped).size, screens.length);
@@ -137,8 +152,12 @@ test('runScreen mapeia estados reais do backend sem mascarar limites não implem
   assert.equal(interruptedGate?.fields.find(([label]) => label === 'Decisão')?.[1], 'Reject');
   assert.equal(interruptedGate?.fields.find(([label]) => label === 'Razão')?.[1], 'execução interrompida');
   assert.match(runScreen('evidence', { run: passedRun, preview: previewPending })?.line ?? '', /^Gravada · 7b12a0f47b12/);
-  assert.equal(runScreen('receipt', { run: passedRun, preview: previewPending })?.line, 'Por emitir');
+  assert.equal(runScreen('receipt', { run: passedRun, preview: previewPending })?.line, 'Pendente de emissão');
   assert.equal(runScreen('preview', { run: passedRun, preview: previewPending })?.line, 'Qualificação pendente · pedido pronto');
+  assert.equal(
+    runScreen('preview', { run: passedRun, preview: { configured: false, state: 'NOT_CONFIGURED' } })?.line,
+    'Qualificação ausente · supervisor não configurado',
+  );
   assert.equal(runScreen('effect', { run: passedRun, preview: previewPending })?.line, 'Held · Unmediated');
 
   // Unimplemented layers stay explicitly marked as backend-reported limits even on approved runs.
@@ -147,9 +166,44 @@ test('runScreen mapeia estados reais do backend sem mascarar limites não implem
   assert.equal(runScreen('receipt', { run: approvedRun })?.line, 'Emitido · revisão assinada');
   assert.equal(runScreen('preempt', { run: approvedRun })?.line, 'NotImplemented');
   assert.equal(runScreen('resume', { run: approvedRun })?.line, 'Unavailable · NotImplemented');
-  assert.equal(runScreen('formal', { run: approvedRun })?.line, 'TLC por correr');
+  assert.equal(runScreen('formal', { run: approvedRun })?.line, 'TLC não executado');
   assert.equal(runScreen('eval', { run: approvedRun })?.line, 'not scored');
   assert.equal(runScreen('consensus', { run: approvedRun })?.line, 'Fio PENDING');
+
+  // Compatibilidade de boundaryTone (reject / held / unavailable / pending / verified) com os textos pt-BR.
+  const classifyBoundaryTone = line => {
+    const lower = line.toLowerCase();
+    if (lower.startsWith('reject') || lower.startsWith('deny')) return 'reject';
+    if (lower.startsWith('held')) return 'held';
+    if (lower.includes('unavailable') || lower.includes('notimplemented') || lower.includes('not scored')) {
+      return 'unavailable';
+    }
+    if (
+      lower.startsWith('aprovad') ||
+      lower.startsWith('gravada') ||
+      lower.startsWith('emitido') ||
+      lower.startsWith('registrada')
+    ) {
+      return 'verified';
+    }
+    return 'pending';
+  };
+  assert.equal(classifyBoundaryTone(gateLine()), 'reject');
+  assert.equal(classifyBoundaryTone(runScreen('effect')?.line ?? ''), 'held');
+  assert.equal(classifyBoundaryTone(runScreen('resume')?.line ?? ''), 'unavailable');
+  assert.equal(classifyBoundaryTone(runScreen('intent')?.line ?? ''), 'pending');
+  assert.equal(classifyBoundaryTone(runScreen('evidence')?.line ?? ''), 'pending');
+  assert.equal(classifyBoundaryTone(runScreen('receipt')?.line ?? ''), 'pending');
+  assert.equal(classifyBoundaryTone(runScreen('formal')?.line ?? ''), 'pending');
+  assert.equal(classifyBoundaryTone(runScreen('preview')?.line ?? ''), 'pending');
+  assert.equal(
+    classifyBoundaryTone(
+      runScreen('preview', { run: passedRun, preview: { configured: false, state: 'NOT_CONFIGURED' } })?.line ?? '',
+    ),
+    'pending',
+  );
+  assert.equal(classifyBoundaryTone(runScreen('policy', { run: approvedRun })?.line ?? ''), 'verified');
+  assert.equal(classifyBoundaryTone(runScreen('receipt', { run: approvedRun })?.line ?? ''), 'verified');
 
   for (const state of ['generating', 'testing', 'passed', 'failed', 'approved', 'rejected', 'interrupted']) {
     const run = { ...passedRun, state, failure: state === 'failed' ? 'sandbox-test-failed' : undefined };

@@ -1,4 +1,4 @@
-.PHONY: validate compile test package verify install deploy pipeline-local doctor bootstrap verify-static check-contracts verify-kernel fmt cognition-conformance up down status live-verify node-install node-build wasm-check scaffold-rust scaffold-python scaffold-update scaffold-doctor pr-queue-audit
+.PHONY: validate compile test package verify install deploy pipeline-local doctor bootstrap verify-static check-contracts verify-kernel fmt cognition-conformance up down status live-verify node-install node-build wasm-check scaffold-rust scaffold-python scaffold-update scaffold-doctor pr-queue-audit release-smoke
 BASE_REF ?= origin/main
 RUNTIME_ARGS ?= --engine docker
 SCAFFOLD_ARGS ?=
@@ -31,6 +31,10 @@ package: test node-build
 
 verify: package check-contracts cognition-conformance
 	python3 scripts/check_release_gates.py --check
+	python3 scripts/unified_release_packaging.py --check
+
+release-smoke:
+	python3 scripts/unified_release_packaging.py --check --smoke
 
 install: verify bootstrap
 

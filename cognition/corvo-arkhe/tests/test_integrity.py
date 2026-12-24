@@ -9,6 +9,7 @@ prova da irreversibilidade e a FALHA da verificacao apos cada violacao.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import sys
@@ -369,6 +370,112 @@ def test_pipeline_schema_pii_redaction_and_chained_lineage(tmp_path, monkeypatch
 
     with pytest.raises(contracts.SchemaValidationError):
         attest.run(str(bad_out))
+
+
+def test_corvo_contracts_reject_unknown_keys_and_emit_nfc_jcs_digest(tmp_path):
+    """Falha se qualquer from_dict() aceitar chaves desconhecidas/placeholders ou perder NFC/JCS."""
+    # 1) Semântica fechada em NormalizedLineRecord.from_dict()
+    valid_norm = {
+        "ln": 1,
+        "epoch": 0,
+        "text": "registro valido de teste",
+        "topics": ["transparencia"],
+        "sens": [],
+        "moves": ["claim"],
+        "fp": True,
+    }
+    assert contracts.NormalizedLineRecord.from_dict(valid_norm).to_dict() == valid_norm
+    with pytest.raises(contracts.SchemaValidationError, match="chaves desconhecidas"):
+        contracts.NormalizedLineRecord.from_dict({**valid_norm, "placeholder": "invalido"})
+
+    # 2) Semântica fechada em AtomRecord.from_dict()
+    valid_atom = {
+        "atom_id": "atom-001",
+        "kind": "analysis",
+        "claim": "afirmacao verificavel de auditoria",
+        "verdict": "Allow",
+        "reject_reason": None,
+        "support": [1],
+    }
+    assert contracts.AtomRecord.from_dict(valid_atom).to_dict() == valid_atom
+    with pytest.raises(contracts.SchemaValidationError, match="chaves desconhecidas"):
+        contracts.AtomRecord.from_dict({**valid_atom, "unknown_placeholder": 123})
+
+    # 3) Semântica fechada em StageLineageEntry.from_dict()
+    valid_stage = {
+        "stage": "normalize",
+        "input_sha256": "a" * 64,
+        "output_sha256": "b" * 64,
+        "parent_stage_sha256": None,
+        "row_count": 5,
+        "pii_redacted_count": 1,
+    }
+    assert contracts.StageLineageEntry.from_dict(valid_stage).to_dict() == valid_stage
+    with pytest.raises(contracts.SchemaValidationError, match="chaves desconhecidas"):
+        contracts.StageLineageEntry.from_dict({**valid_stage, "extra_field": "forged"})
+
+    # 4) Semântica fechada em PipelineLineageManifest.from_dict()
+    valid_manifest = {
+        "schema_version": contracts.LINEAGE_SCHEMA_VERSION,
+        "stages": [valid_stage],
+    }
+    assert contracts.PipelineLineageManifest.from_dict(valid_manifest).to_dict() == valid_manifest
+    with pytest.raises(contracts.SchemaValidationError, match="chaves desconhecidas"):
+        contracts.PipelineLineageManifest.from_dict({**valid_manifest, "placeholder_meta": True})
+
+    # 5) Determinismo UTF-8 -> NFC -> JCS e rejeição de NaN / colisão pós-NFC
+    manifest_nfc = contracts.PipelineLineageManifest(
+        schema_version="corvo-arkhe.vers\u00e3o.v1",
+        stages=(
+            contracts.StageLineageEntry(
+                stage="normaliza\u00e7\u00e3o",
+                input_sha256="a" * 64,
+                output_sha256="b" * 64,
+                parent_stage_sha256=None,
+                row_count=2,
+                pii_redacted_count=0,
+            ),
+        ),
+    )
+    manifest_nfd = contracts.PipelineLineageManifest(
+        schema_version="corvo-arkhe.versa\u0303o.v1",
+        stages=(
+            contracts.StageLineageEntry(
+                stage="normalizac\u0327a\u0303o",
+                input_sha256="a" * 64,
+                output_sha256="b" * 64,
+                parent_stage_sha256=None,
+                row_count=2,
+                pii_redacted_count=0,
+            ),
+        ),
+    )
+    assert manifest_nfc.to_canonical_json() == manifest_nfd.to_canonical_json()
+    assert manifest_nfc.manifest_sha256() == manifest_nfd.manifest_sha256()
+    assert "normaliza\u00e7\u00e3o" in manifest_nfc.to_canonical_json()
+
+    with pytest.raises(contracts.SchemaValidationError, match="não finito"):
+        contracts.canonical_jcs_bytes({"score": float("nan")})
+    with pytest.raises(contracts.SchemaValidationError, match="colisão de chaves"):
+        contracts.canonical_jcs_bytes({"caf\u00e9": 1, "cafe\u0301": 2})
+
+    # 6) run_all.run_pipeline grava lineage_manifest.json em formato canônico NFC/JCS com digest determinístico.
+    corpus_path = tmp_path / "corpus_jcs.md"
+    corpus_path.write_text(
+        "\n".join(
+            [
+                "eu trabalho com contratos publicos e transparencia no arkhe todos os dias",
+                "eu acho q auditoria verificavel precisa de trilha criptografica deterministica",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "out_jcs"
+    emitted = run_all.run_pipeline(str(corpus_path), str(out_dir))
+    manifest_bytes = (out_dir / "lineage_manifest.json").read_bytes()
+    assert manifest_bytes == emitted.to_canonical_json().encode("utf-8")
+    assert hashlib.sha256(manifest_bytes).hexdigest() == emitted.manifest_sha256()
 
 
 if __name__ == "__main__":

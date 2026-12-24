@@ -10,13 +10,15 @@ use arkhe_chain::{
 };
 use arkhe_custody::revocation::HttpRevocationFetcher;
 use arkhe_custody::service::{
-    build_health_registry, build_router_with_health, BitcoinRail, CustodyAppState, CustodyService,
-    HttpKmsCheckpointSigner, HttpTsaClient, LiveBitcoinRail, LiveRekorRail, RekorRail,
+    build_health_registry, build_router_with_health, validate_custody_service_url, BitcoinRail,
+    CustodyAppState, CustodyService, HttpKmsCheckpointSigner, HttpTsaClient, LiveBitcoinRail,
+    LiveRekorRail, RekorRail, MAX_CUSTODY_HTTP_RESPONSE_BYTES,
 };
 use arkhe_custody::store::PgCustodyStore;
 use arkhe_custody::worker::{AnchorWorker, AnchorWorkerConfig};
 use arkhe_verify_core::snapshot_checkpoint::SnapshotCheckpointTrust;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use std::io::Read as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,12 +37,16 @@ impl RekorEntrySigner for HttpRekorKmsSigner {
         &self,
         artifact_sha256: &[u8; 32],
     ) -> Result<(String, String), arkhe_chain::ChainError> {
+        let validated_url = validate_custody_service_url(&self.endpoint)
+            .map_err(|_| arkhe_chain::ChainError::RpcUnavailable)?;
         let client = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(10))
+            .connect_timeout(Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| arkhe_chain::ChainError::RpcUnavailable)?;
         let mut req = client
-            .post(&self.endpoint)
+            .post(validated_url)
             .bearer_auth(&self.bearer_token)
             .json(&serde_json::json!({
                 "key_id": self.key_id,
@@ -55,12 +61,24 @@ impl RekorEntrySigner for HttpRekorKmsSigner {
         if !resp.status().is_success() {
             return Err(arkhe_chain::ChainError::RpcAuth);
         }
+        if resp
+            .content_length()
+            .is_some_and(|len| len > MAX_CUSTODY_HTTP_RESPONSE_BYTES as u64)
+        {
+            return Err(arkhe_chain::ChainError::RpcUnavailable);
+        }
+        let mut raw_body = Vec::new();
+        resp.take((MAX_CUSTODY_HTTP_RESPONSE_BYTES as u64) + 1)
+            .read_to_end(&mut raw_body)
+            .map_err(|_| arkhe_chain::ChainError::RpcUnavailable)?;
+        if raw_body.len() > MAX_CUSTODY_HTTP_RESPONSE_BYTES {
+            return Err(arkhe_chain::ChainError::RpcUnavailable);
+        }
         #[derive(serde::Deserialize)]
         struct SignResp {
             signature_b64: String,
         }
-        let body: SignResp = resp
-            .json()
+        let body: SignResp = serde_json::from_slice(&raw_body)
             .map_err(|_| arkhe_chain::ChainError::RpcUnavailable)?;
         Ok((body.signature_b64, self.public_key_pem_b64.clone()))
     }
