@@ -369,7 +369,7 @@ resource "azurerm_subnet_network_security_group_association" "data_plane" {
 }
 
 resource "azurerm_network_watcher_flow_log" "workload_plane" {
-  count                = var.enable_flow_logs && var.flow_logs_storage_account_id != "" ? 1 : 0
+  count                = var.enable_flow_logs ? 1 : 0
   name                 = "${var.name}-workload-flow-log"
   network_watcher_name = var.network_watcher_name
   resource_group_name  = var.resource_group_name
@@ -384,10 +384,17 @@ resource "azurerm_network_watcher_flow_log" "workload_plane" {
   }
 
   tags = local.finops_tags
+
+  lifecycle {
+    precondition {
+      condition     = length(trimspace(var.flow_logs_storage_account_id)) > 0
+      error_message = "flow_logs_storage_account_id deve ser informado com um ARM Resource ID válido quando enable_flow_logs = true."
+    }
+  }
 }
 
 resource "azurerm_network_watcher_flow_log" "data_plane" {
-  count                = var.enable_flow_logs && var.flow_logs_storage_account_id != "" ? 1 : 0
+  count                = var.enable_flow_logs ? 1 : 0
   name                 = "${var.name}-data-flow-log"
   network_watcher_name = var.network_watcher_name
   resource_group_name  = var.resource_group_name
@@ -402,6 +409,13 @@ resource "azurerm_network_watcher_flow_log" "data_plane" {
   }
 
   tags = local.finops_tags
+
+  lifecycle {
+    precondition {
+      condition     = length(trimspace(var.flow_logs_storage_account_id)) > 0
+      error_message = "flow_logs_storage_account_id deve ser informado com um ARM Resource ID válido quando enable_flow_logs = true."
+    }
+  }
 }
 
 resource "azurerm_consumption_budget_resource_group" "monthly" {
