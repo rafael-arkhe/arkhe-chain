@@ -20,19 +20,26 @@ function syncClearTrustVisibility() {
 
 trustInput?.addEventListener('change', syncClearTrustVisibility);
 clearTrustButton?.addEventListener('click', () => {
-  if (!trustInput) return;
+  if (!trustInput || clearTrustButton.disabled) return;
   trustInput.value = '';
   syncClearTrustVisibility();
   trustInput.focus();
 });
 syncClearTrustVisibility();
 
-document.querySelector('#form').addEventListener('submit', async event => {
+const form = document.querySelector('#form');
+form.addEventListener('submit', async event => {
   event.preventDefault();
+  const button = document.querySelector('#verify');
+  if (button.disabled) return;
   result = null;
   status.dataset.state = 'busy';
-  const button = document.querySelector('#verify');
   button.disabled = true;
+  button.setAttribute('aria-busy', 'true');
+  form.setAttribute('aria-busy', 'true');
+  if (evidenceInput) evidenceInput.disabled = true;
+  if (trustInput) trustInput.disabled = true;
+  if (clearTrustButton) clearTrustButton.disabled = true;
   document.querySelector('#result').hidden = true;
   status.textContent = 'Verificando localmente…';
   try {
@@ -76,6 +83,12 @@ document.querySelector('#form').addEventListener('submit', async event => {
     status.textContent = 'Não foi possível verificar: ' + (error?.message || 'erro inesperado.');
   } finally {
     button.disabled = false;
+    button.setAttribute('aria-busy', 'false');
+    form.setAttribute('aria-busy', 'false');
+    if (evidenceInput) evidenceInput.disabled = false;
+    if (trustInput) trustInput.disabled = false;
+    if (clearTrustButton) clearTrustButton.disabled = false;
+    syncClearTrustVisibility();
   }
 });
 
@@ -117,12 +130,17 @@ function createOfflineServiceWorkerUrl() {
   return policy ? policy.createScriptURL(OFFLINE_SW_URL) : OFFLINE_SW_URL;
 }
 
-document.querySelector('#prepare').onclick = async () => {
+const prepareButton = document.querySelector('#prepare');
+prepareButton.onclick = async () => {
+  if (prepareButton.disabled) return;
   const label = document.querySelector('#offline-status');
   if (!navigator.serviceWorker) {
     label.textContent = 'Não foi possível preparar o cache offline. Use localhost ou HTTPS.';
     return;
   }
+  prepareButton.disabled = true;
+  prepareButton.setAttribute('aria-busy', 'true');
+  label.textContent = 'Preparando uso offline…';
   try {
     const scriptUrl = createOfflineServiceWorkerUrl();
     const registration = await navigator.serviceWorker.register(scriptUrl, { scope: '/offline/' });
@@ -136,5 +154,8 @@ document.querySelector('#prepare').onclick = async () => {
       throw error;
     }
     label.textContent = 'Não foi possível preparar o cache offline. Use localhost ou HTTPS.';
+  } finally {
+    prepareButton.disabled = false;
+    prepareButton.setAttribute('aria-busy', 'false');
   }
 };
