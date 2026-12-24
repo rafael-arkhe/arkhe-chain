@@ -10,6 +10,8 @@
 
 #![deny(unsafe_code)]
 
+pub mod http_egress;
+
 use std::time::Duration;
 
 pub use arkhe_core::{

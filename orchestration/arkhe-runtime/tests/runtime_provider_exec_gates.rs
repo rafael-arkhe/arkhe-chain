@@ -647,3 +647,137 @@ fn signing_key_file_rejects_missing_and_non_0600_modes() {
 
 #[allow(dead_code)]
 fn _assert_evidence_envelope_type(_: EvidenceEnvelope) {}
+
+#[tokio::test(flavor = "current_thread")]
+async fn external_provider_client_enforces_shared_http_egress_controls() {
+    use arkhe_runtime_client::http_egress::{build_hardened_http_client, MAX_HTTP_RESPONSE_BYTES};
+    use axum::{
+        http::{header, HeaderMap, StatusCode},
+        routing::any,
+        Json,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    // 1. Rejeita destinos de metadados/link-local e userinfo (anti-SSRF).
+    for forbidden_url in [
+        "https://169.254.169.254/latest/meta-data/",
+        "http://169.254.169.254/latest/meta-data/",
+        "https://metadata.google.internal/computeMetadata/v1/",
+        "https://[fe80::1]/execute",
+        "https://user:pass@provider.example.com/execute",
+    ] {
+        let mut providers = BTreeMap::new();
+        providers.insert(
+            "Publish".into(),
+            HttpProviderEndpointConfig {
+                provider_id: "ssrf-provider".into(),
+                endpoint_url: forbidden_url.into(),
+                bearer_token: "host-provider-secret-token-123456".into(),
+                timeout_secs: 5,
+            },
+        );
+        assert!(
+            HttpExternalProviderClient::new(HttpExternalProviderConfig { providers }).is_err(),
+            "HttpExternalProviderClient deve rejeitar {forbidden_url}"
+        );
+    }
+
+    // 2. Servidor loopback para validar HTTP 302 sem vazamento de Authorization e corpo > 2 MiB.
+    let redirect_hits = Arc::new(AtomicUsize::new(0));
+    let auth_leaked = Arc::new(AtomicBool::new(false));
+    let hits_clone = Arc::clone(&redirect_hits);
+    let leaked_clone = Arc::clone(&auth_leaked);
+
+    let app = Router::new()
+        .route(
+            "/redirect-302",
+            post(|| async {
+                (
+                    StatusCode::FOUND,
+                    [(header::LOCATION, "/redirect-target")],
+                    "redirecting",
+                )
+            }),
+        )
+        .route(
+            "/redirect-target",
+            any(move |headers: HeaderMap| {
+                let hits = Arc::clone(&hits_clone);
+                let leaked = Arc::clone(&leaked_clone);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    if headers.contains_key(header::AUTHORIZATION) {
+                        leaked.store(true, Ordering::SeqCst);
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({ "receipt_id": "leaked", "status": "ok" })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/oversized",
+            post(|| async {
+                let pad = "a".repeat(MAX_HTTP_RESPONSE_BYTES + 1024);
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "receipt_id": "prov-oversized",
+                        "status": pad
+                    })),
+                )
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let make_exec = |path: &str| {
+        let mut providers = BTreeMap::new();
+        providers.insert(
+            "Publish".into(),
+            HttpProviderEndpointConfig {
+                provider_id: "egress-provider".into(),
+                endpoint_url: format!("http://{addr}{path}"),
+                bearer_token: "host-provider-secret-token-123456".into(),
+                timeout_secs: 5,
+            },
+        );
+        let client = HttpExternalProviderClient::new_with_client(
+            HttpExternalProviderConfig { providers },
+            build_hardened_http_client(None, "external provider").unwrap(),
+            true,
+        )
+        .unwrap();
+        let store = Arc::new(WormGraph::new());
+        ExecAdapterCapabilityExecutor::default_with_store(store).with_provider(Arc::new(client))
+    };
+
+    let intent_redirect = sample_intent("alice", b"req-provider-redirect");
+    let redirect_err = make_exec("/redirect-302")
+        .execute(&intent_redirect)
+        .await
+        .expect_err("HTTP 302 no provedor externo deve ser rejeitado");
+    assert!(
+        redirect_err.contains("302"),
+        "esperado erro HTTP 302, obtido: {redirect_err}"
+    );
+    assert_eq!(redirect_hits.load(Ordering::SeqCst), 0);
+    assert!(!auth_leaked.load(Ordering::SeqCst));
+
+    let intent_oversized = sample_intent("alice", b"req-provider-oversized");
+    let oversized_err = make_exec("/oversized")
+        .execute(&intent_oversized)
+        .await
+        .expect_err("resposta > 2 MiB do provedor externo deve ser rejeitada");
+    assert!(
+        oversized_err.contains("exceeds maximum size limit"),
+        "esperado erro de limite de tamanho, obtido: {oversized_err}"
+    );
+
+    server.abort();
+}
