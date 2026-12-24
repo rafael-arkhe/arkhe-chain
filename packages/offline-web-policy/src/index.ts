@@ -38,6 +38,8 @@ export {
   classifyCspViolation,
   computeCspViolationFingerprint,
   createCspReportHandler,
+  createSqliteCspReportStore,
+  exportCspTelemetry7d,
   extractCspViolations,
   normalizeCspAppScope,
   validateCspTelemetry7dArtifact,

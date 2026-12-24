@@ -185,6 +185,8 @@ export declare function canonicalizeCspField(value: unknown, maxLength?: number)
 export declare function extractCspViolations(payload: unknown): CanonicalCspViolation[];
 export declare function classifyCspViolation(violation: CanonicalCspViolation): CspViolationNoiseCategory;
 export declare function computeCspViolationFingerprint(appScope: string, violation: CanonicalCspViolation): string;
+export declare function createSqliteCspReportStore(appScope: string, storePath: string, options?: { readonly maxDedupEntries?: number }): CspReportStore;
+export declare function exportCspTelemetry7d(options: ExportCspTelemetry7dOptions): CspTelemetry7dArtifact;
 export declare function createCspReportHandler(options: CspReportHandlerOptions): CspReportRequestHandler;
 `;
   }
@@ -301,7 +303,7 @@ export declare function triggerBlobDownload(
   }
   return `export { CSP_REPORT_ACCEPTED_CONTENT_TYPES, CSP_REPORT_COLLECTOR_CONTRACT, CSP_VIOLATION_NOISE_CATEGORIES, DEDUP_WINDOW_MS, DEFAULT_TRUSTED_TYPES_POLICIES, FORBIDDEN_REMOTE_HOST_PATTERNS, MAX_CSP_REPORT_BYTES, OFFLINE_CSP, REPORTING_ENDPOINT_GROUP, REPORT_URI, buildCspMetaTag, buildOfflineCsp, buildReportingEndpointsHeader, buildTrustedTypesReportOnlyCsp, buildVercelSecurityHeaders, parseCsp } from "./csp.js";
 export type { CanonicalCspViolation, CspOptions, CspReportCollectorContract, CspReportContentType, CspReportHandlerOptions, CspReportRecord, CspTarget, CspViolationNoiseCategory, TrustedTypesReportOnlyOptions, VercelHeaderItem, VercelHeaderRule } from "./csp.js";
-export { CSP_TELEMETRY_SCHEMA_SUFFIX, CSP_TELEMETRY_WINDOW_DAYS, canonicalizeCspField, canonicalizeJcs, classifyCspViolation, computeCspViolationFingerprint, createCspReportHandler, extractCspViolations, normalizeCspAppScope, validateCspTelemetry7dArtifact } from "./csp-report-handler.js";
+export { CSP_TELEMETRY_SCHEMA_SUFFIX, CSP_TELEMETRY_WINDOW_DAYS, canonicalizeCspField, canonicalizeJcs, classifyCspViolation, computeCspViolationFingerprint, createCspReportHandler, createSqliteCspReportStore, exportCspTelemetry7d, extractCspViolations, normalizeCspAppScope, validateCspTelemetry7dArtifact } from "./csp-report-handler.js";
 export type { CspReportRequestHandler, CspReportStore, CspTelemetry7dArtifact, ExportCspTelemetry7dOptions } from "./csp-report-handler.js";
 export { ARKHE_WORKER_TRUSTED_TYPES_POLICY_NAME, createTrustedWorkerScriptUrl } from "./trusted-types.js";
 export type { TrustedScriptURLLike, TrustedTypePolicyFactoryLike, TrustedTypePolicyLike, TrustedWorkerScriptUrlOptions } from "./trusted-types.js";
