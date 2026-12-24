@@ -50,6 +50,7 @@ import {
   LoadingCards,
   Notice,
   PageTitle,
+  QueryPanelState,
 } from '@/components/ui';
 import { useAnnounce } from '@/components/providers';
 
@@ -703,11 +704,15 @@ function AuditTrail() {
 
           {linkCopyError ? <Notice error>{linkCopyError}</Notice> : null}
 
-          {auditQuery.error ? (
-            <Notice error>{auditQuery.error.message}</Notice>
-          ) : auditQuery.isPending ? (
-            <LoadingCards />
-          ) : events.length ? (
+          <QueryPanelState
+            isPending={auditQuery.isPending}
+            isError={Boolean(auditQuery.error)}
+            error={auditQuery.error}
+            errorMessage="Não foi possível carregar os eventos de auditoria."
+            onRetry={() => void auditQuery.refetch()}
+            retryDisabled={auditQuery.isFetching}
+          >
+            {events.length ? (
             <section className="panel auditoria-table-panel">
               <div className="auditoria-table-wrap">
                 <table className="auditoria-table">
@@ -808,7 +813,8 @@ function AuditTrail() {
                 </Link>
               )}
             </Empty>
-          )}
+            )}
+          </QueryPanelState>
         </div>
 
         <ArkheDrawer
@@ -955,9 +961,15 @@ function AuditTrail() {
               </span>
             </LiveStatus>
 
-            {exportsQuery.error ? (
-              <Notice error>{exportsQuery.error.message}</Notice>
-            ) : jobs.length === 0 ? (
+            <QueryPanelState
+              isPending={exportsQuery.isPending}
+              isError={Boolean(exportsQuery.error)}
+              error={exportsQuery.error}
+              errorMessage="Não foi possível carregar as exportações de auditoria."
+              onRetry={() => void exportsQuery.refetch()}
+              retryDisabled={exportsQuery.isFetching}
+            >
+              {jobs.length === 0 ? (
               <p className="auditoria-format-option-desc">
                 Nenhuma exportação gerada ainda. Os arquivos ficam disponíveis por 24 horas.
               </p>
@@ -1097,7 +1109,8 @@ function AuditTrail() {
                   </div>
                 );
               })
-            )}
+              )}
+            </QueryPanelState>
           </div>
         </ArkheDrawer>
       </div>
