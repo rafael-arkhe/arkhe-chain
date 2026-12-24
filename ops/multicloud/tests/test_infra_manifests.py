@@ -3439,6 +3439,141 @@ class InfraManifestTests(unittest.TestCase):
             "SplitPgPoolsConfig::connect não deve chamar .connect(database_url) direto sem statement_cache_capacity(0)",
         )
 
+    def test_pg_dr_rehearsal_and_runbook_fail_closed_contract(self):
+        cloud_dir = ROOT / "packaging/core/deploy/cloud"
+        validator_path = cloud_dir / "validate_cloud_manifests.py"
+        rehearsal_path = cloud_dir / "scripts/pg_dr_rehearsal.sh"
+        runbook_path = cloud_dir / "RUNBOOK-SRE.md"
+
+        val_spec = importlib.util.spec_from_file_location(
+            "validate_cloud_manifests_dr_contract", validator_path
+        )
+        self.assertIsNotNone(val_spec)
+        self.assertIsNotNone(val_spec.loader)
+        val_mod = importlib.util.module_from_spec(val_spec)
+        sys.modules[val_spec.name] = val_mod
+        try:
+            val_spec.loader.exec_module(val_mod)
+        finally:
+            sys.modules.pop(val_spec.name, None)
+
+        self.assertEqual(
+            val_mod.check_pg_dr_rehearsal_and_runbook(rehearsal_path, runbook_path),
+            [],
+            "pg_dr_rehearsal.sh e RUNBOOK-SRE.md devem atender ao contrato fail-closed de DR/RLS",
+        )
+
+        rehearsal_text = rehearsal_path.read_text(encoding="utf-8")
+        runbook_text = runbook_path.read_text(encoding="utf-8")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            valid_rehearsal = tmp / "pg_dr_rehearsal.sh"
+            valid_runbook = tmp / "RUNBOOK-SRE.md"
+            valid_rehearsal.write_text(rehearsal_text, encoding="utf-8", newline="\n")
+            valid_runbook.write_text(runbook_text, encoding="utf-8", newline="\n")
+
+            with self.subTest("rehearsal_pg_restore_list_without_real_restore_fails"):
+                bad_script = tmp / "rehearsal-list-only.sh"
+                mutated = (
+                    rehearsal_text.replace("CREATE DATABASE", "# removed create db")
+                    .replace("pg_restore --dbname=", "pg_restore --list ")
+                    .replace("--exit-on-error", "")
+                )
+                bad_script.write_text(mutated, encoding="utf-8", newline="\n")
+                errs = val_mod.check_pg_dr_rehearsal_and_runbook(bad_script, valid_runbook)
+                self.assertTrue(
+                    any("pg_restore --list" in e for e in errs),
+                    f"Esperado erro para pg_restore --list superficial, obtido: {errs}",
+                )
+                self.assertTrue(
+                    any("CREATE DATABASE" in e for e in errs),
+                    f"Esperado erro sem CREATE DATABASE, obtido: {errs}",
+                )
+                self.assertTrue(
+                    any("--exit-on-error" in e for e in errs),
+                    f"Esperado erro sem --exit-on-error, obtido: {errs}",
+                )
+
+            with self.subTest("rehearsal_missing_api_keys_rls_fails"):
+                bad_script = tmp / "rehearsal-no-api-keys.sh"
+                bad_script.write_text(
+                    rehearsal_text.replace("'api_keys'", "'other_table'"),
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                errs = val_mod.check_pg_dr_rehearsal_and_runbook(bad_script, valid_runbook)
+                self.assertTrue(
+                    any("api_keys" in e for e in errs),
+                    f"Esperado erro ao omitir api_keys da asserção FORCE RLS, obtido: {errs}",
+                )
+
+            with self.subTest("rehearsal_missing_raise_exception_fails"):
+                bad_script = tmp / "rehearsal-no-raise.sh"
+                bad_script.write_text(
+                    rehearsal_text.replace("RAISE EXCEPTION", "RAISE NOTICE"),
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                errs = val_mod.check_pg_dr_rehearsal_and_runbook(bad_script, valid_runbook)
+                self.assertTrue(
+                    any("RAISE EXCEPTION" in e for e in errs),
+                    f"Esperado erro sem RAISE EXCEPTION fail-closed, obtido: {errs}",
+                )
+
+            with self.subTest("rehearsal_missing_trap_cleanup_fails"):
+                bad_script = tmp / "rehearsal-no-trap.sh"
+                bad_script.write_text(
+                    rehearsal_text.replace("trap cleanup EXIT", "# no cleanup trap"),
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                errs = val_mod.check_pg_dr_rehearsal_and_runbook(bad_script, valid_runbook)
+                self.assertTrue(
+                    any("trap cleanup EXIT" in e for e in errs),
+                    f"Esperado erro sem trap cleanup EXIT, obtido: {errs}",
+                )
+
+            with self.subTest("rehearsal_missing_evidence_schema_fails"):
+                bad_script = tmp / "rehearsal-no-evidence.sh"
+                bad_script.write_text(
+                    rehearsal_text.replace("arkhe-cloud-pg-dr-rehearsal/v1", "legacy/v0"),
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                errs = val_mod.check_pg_dr_rehearsal_and_runbook(bad_script, valid_runbook)
+                self.assertTrue(
+                    any("arkhe-cloud-pg-dr-rehearsal/v1" in e for e in errs),
+                    f"Esperado erro sem schema arkhe-cloud-pg-dr-rehearsal/v1, obtido: {errs}",
+                )
+
+            with self.subTest("runbook_retired_billing_api_fails"):
+                bad_runbook = tmp / "runbook-billing-api.md"
+                bad_runbook.write_text(
+                    runbook_text + "\n- Referência aposentada: `arkhe-billing-api`\n",
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                errs = val_mod.check_pg_dr_rehearsal_and_runbook(valid_rehearsal, bad_runbook)
+                self.assertTrue(
+                    any("arkhe-billing-api" in e for e in errs),
+                    f"Esperado erro ao citar arkhe-billing-api no runbook, obtido: {errs}",
+                )
+
+            with self.subTest("runbook_retired_001_migration_fails"):
+                bad_runbook = tmp / "runbook-001-migration.md"
+                bad_runbook.write_text(
+                    runbook_text
+                    + "\n- Referência aposentada: `migrations/001_cloud_billing_rls.sql`\n",
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                errs = val_mod.check_pg_dr_rehearsal_and_runbook(valid_rehearsal, bad_runbook)
+                self.assertTrue(
+                    any("001_cloud_billing_rls.sql" in e for e in errs),
+                    f"Esperado erro ao citar 001_cloud_billing_rls.sql no runbook, obtido: {errs}",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

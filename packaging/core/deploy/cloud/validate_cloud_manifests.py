@@ -48,6 +48,17 @@ RETIRED_MANIFESTS = [
     "billing-networkpolicy.yaml",
 ]
 
+REQUIRED_DR_RLS_TABLES = (
+    "provenance_observations",
+    "billing_meter_events",
+    "stripe_webhook_events",
+    "tenant_billing_accounts",
+    "stripe_invoices",
+    "revoked_tokens",
+    "api_keys",
+)
+RETIRED_001_MIGRATION_RE = re.compile(r"(?<![0-9])001_cloud_billing_rls\.sql")
+
 
 def check_container_rust_toolchain_parity(repo_root: Path = REPO_ROOT) -> list[str]:
     """Fail closed if any container Rust builder FROM tag diverges from rust-toolchain.toml."""
@@ -585,6 +596,96 @@ def check_deployment_hpa_replicas_conflict(deploy_path: Path, hpa_path: Path) ->
     return errors
 
 
+def check_pg_dr_rehearsal_and_runbook(
+    rehearsal_path: Path | None = None,
+    runbook_path: Path | None = None,
+) -> list[str]:
+    """Fail closed if pg_dr_rehearsal.sh or RUNBOOK-SRE.md drifts from DR/RLS invariants."""
+    errors: list[str] = []
+    rehearsal = rehearsal_path or (CLOUD_DIR / "scripts" / "pg_dr_rehearsal.sh")
+    runbook = runbook_path or (CLOUD_DIR / "RUNBOOK-SRE.md")
+
+    if not rehearsal.is_file():
+        errors.append(f"missing DR rehearsal script: {rehearsal}")
+    else:
+        rehearsal_bytes = rehearsal.read_bytes()
+        if b"\r\n" in rehearsal_bytes:
+            errors.append(f"{rehearsal.name} must not contain CRLF line endings")
+        rehearsal_text = rehearsal_bytes.decode("utf-8")
+
+        if "pg_restore --list" in rehearsal_text:
+            errors.append(
+                f"{rehearsal.name} must not rely on superficial 'pg_restore --list'; "
+                "perform an isolated restore into a disposable database with pg_restore --exit-on-error"
+            )
+
+        if "migrations/*.sql" not in rehearsal_text and "*.sql" not in rehearsal_text:
+            errors.append(
+                f"{rehearsal.name} must apply all ordered SQL migrations via migrations/*.sql"
+            )
+
+        for required_token, reason in (
+            ("DO $$", "fail-closed PL/pgSQL DO $$ block for FORCE RLS verification"),
+            ("RAISE EXCEPTION", "fail-closed RAISE EXCEPTION when FORCE RLS is missing"),
+            ("relrowsecurity", "pg_class.relrowsecurity check"),
+            ("relforcerowsecurity", "pg_class.relforcerowsecurity check"),
+            ("pg_dump", "logical backup via pg_dump"),
+            ("--format=custom", "custom-format pg_dump archive"),
+            ("CREATE DATABASE", "disposable rehearsal database creation"),
+            ("DROP DATABASE IF EXISTS", "disposable rehearsal database cleanup"),
+            ("trap cleanup EXIT", "guaranteed cleanup trap on exit"),
+            ("pg_restore", "real logical restore via pg_restore"),
+            ("--no-owner", "pg_restore --no-owner flag"),
+            ("--exit-on-error", "pg_restore --exit-on-error fail-closed flag"),
+            ("arkhe-cloud-pg-dr-rehearsal/v1", "deterministic JSON evidence schema"),
+        ):
+            if required_token not in rehearsal_text:
+                errors.append(
+                    f"{rehearsal.name} missing required fail-closed DR control "
+                    f"({reason}): {required_token}"
+                )
+
+        for table in REQUIRED_DR_RLS_TABLES:
+            if f"'{table}'" not in rehearsal_text:
+                errors.append(
+                    f"{rehearsal.name} missing required multi-tenant table in FORCE RLS assertion: {table}"
+                )
+
+        if not re.search(
+            r"assert_force_rls[^\n]*REHEARSAL_URL|psql[^\n]*REHEARSAL_URL[^\n]*relforcerowsecurity",
+            rehearsal_text,
+        ):
+            errors.append(
+                f"{rehearsal.name} must verify FORCE RLS integrity on the restored rehearsal database"
+            )
+
+    if not runbook.is_file():
+        errors.append(f"missing SRE runbook: {runbook}")
+    else:
+        runbook_bytes = runbook.read_bytes()
+        if b"\r\n" in runbook_bytes:
+            errors.append(f"{runbook.name} must not contain CRLF line endings")
+        runbook_text = runbook_bytes.decode("utf-8")
+
+        if "arkhe-billing-api" in runbook_text:
+            errors.append(f"{runbook.name} must not reference retired arkhe-billing-api")
+        if RETIRED_001_MIGRATION_RE.search(runbook_text):
+            errors.append(f"{runbook.name} must not reference retired 001_cloud_billing_rls.sql")
+
+        for required_token in (
+            "arkhe-verify-api",
+            "migrations/",
+            "pg_dr_rehearsal.sh",
+            "arkhe-cloud-pg-dr-rehearsal/v1",
+        ):
+            if required_token not in runbook_text:
+                errors.append(
+                    f"{runbook.name} missing required operational reference: {required_token}"
+                )
+
+    return errors
+
+
 def main() -> int:
     errors = []
 
@@ -840,6 +941,12 @@ def main() -> int:
 
     errors.extend(check_compose_initdb(CLOUD_DIR.parent / "compose.yaml"))
     errors.extend(check_container_rust_toolchain_parity(REPO_ROOT))
+    errors.extend(
+        check_pg_dr_rehearsal_and_runbook(
+            CLOUD_DIR / "scripts" / "pg_dr_rehearsal.sh",
+            CLOUD_DIR / "RUNBOOK-SRE.md",
+        )
+    )
 
     if errors:
         for err in errors:
