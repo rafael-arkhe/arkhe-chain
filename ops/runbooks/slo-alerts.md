@@ -337,6 +337,35 @@ Este runbook versionado documenta os procedimentos operacionais de resposta para
 
 ---
 
+## ArkheAskKafkaConsumerHalted
+
+- **Grupo:** `arkhe_ask_runtime_slo_rules`
+- **Severidade:** `critical` (`pager: oncall-sre`)
+- **Condição:** `max(arkhe_kafka_consumer_halted) == 1` sustentado por `1m`, indicando que o worker de outbox/consumidor Kafka do `arkhe-ask` (`apps/arkhe-ask/src/events_outbox.rs`) detectou um *poison pill* permanente e travou (*halted*) em modo *fail-closed* aguardando intervenção operacional.
+- **Diagnóstico:**
+  1. Inspecione a métrica de parada e os motivos de *poison pill* diretamente no endpoint `/metrics` e nos logs estruturados do `arkhe-ask`:
+     ```bash
+     curl -fsS http://arkhe-ask:3000/metrics | grep -E 'arkhe_kafka_(consumer_halted|poison_pills_total|quarantine_rows|dlq_published_total)'
+     kubectl logs deploy/arkhe-ask --tail=200 | grep -E 'permanent Kafka poison-pill|proof_outbox|halted'
+     ```
+  2. Verifique as linhas recentes em quarentena e o cursor durável no PostgreSQL para identificar o tópico, partição, offset e `reason` da mensagem que causou o travamento:
+     ```bash
+     psql "$DATABASE_URL" -c "SELECT id, topic, partition_id, offset_id, reason, created_at FROM ask_kafka_quarantine ORDER BY created_at DESC LIMIT 20;"
+     ```
+- **Mitigação:**
+  1. Preserve o bloqueio *fail-closed* (nunca desabilite validação de schema/assinatura nem pule offsets sem auditoria). Corrija ou pause o produtor que emitiu o payload inválido.
+  2. Após isolar/quarentenar ou corrigir o registro problemático e confirmar que a causa raiz foi tratada, execute reinício controlado do worker `arkhe-ask` para destravar o latch de *halted*:
+     ```bash
+     kubectl rollout restart deploy/arkhe-ask
+     kubectl rollout status deploy/arkhe-ask --timeout=120s
+     ```
+  3. Confirme a recuperação validando `arkhe_kafka_consumer_halted == 0` e drenagem estável de `arkhe_kafka_consumer_offset_lag` e `arkhe_outbox_pending_rows`.
+- **Rollback:**
+  1. Se o erro de *poison pill* iniciou após deploy recente do `arkhe-ask` ou mudança de contrato/schema de eventos, execute rollback coordenado para o último digest imutável validado (`kubectl rollout undo deploy/arkhe-ask`) antes de retomar o consumo.
+- **Escalonamento:** Equipe `oncall-sre` imediata e engenharia de dados/`arkhe-ask`; abrir incidente P1 se o consumo permanecer interrompido por mais de 10 minutos.
+
+---
+
 ## ArkheServingGatewayAvailabilityFastBurn
 
 - **Grupo:** `arkhe_serving_gateway_slo_rules`
@@ -552,6 +581,79 @@ Este runbook versionado documenta os procedimentos operacionais de resposta para
   1. Isole ou drene hubs regionais degradados que estejam atrasando o quórum, restaure a conectividade mTLS aquecida (*warm channels*) e ajuste capacidade dos hubs sob saturação mantendo os requisitos de quórum *fail-closed*.
   2. Confirme recuperação observando o `p95` de `arkhe_federation_work_latency_ms_bucket` retornar abaixo de `2000ms` por pelo menos `5m`.
 - **Escalonamento:** Equipe `oncall-sre` e engenharia de federação/`arkhe-runtime`; promover para incidente P1 se a latência evoluir para violação de envelope SLO (`ArkheRuntimeSloEnvelopeBreach`) ou indisponibilidade.
+
+---
+
+## ArkheFederationCascadeRevocationSlaBreach
+
+- **Grupo:** `arkhe_runtime_saturation_slo_rules`
+- **Severidade:** `critical` (`pager: oncall-sre`)
+- **Condição:** `histogram_quantile(0.95, sum by (le) (rate(arkhe_federation_cascade_revocation_latency_ms_bucket[5m]))) > 500` sustentado por `2m`, indicando que a latência `p95` da revogação em cascata de tokens de autoridade *Seam S7* no `arkhe-runtime` (`orchestration/arkhe-runtime/src/federation.rs`) violou o SLA canônico (`DEFAULT_CASCADE_REVOCATION_SLA_MS = 500` ms).
+- **Diagnóstico:**
+  1. Consulte os buckets do histograma de revogação em cascata e os logs correlacionados de auditoria *Seam S7* (`seam_s7_cascade_revocation` / `SeamS7RevocationSlaExceeded`):
+     ```bash
+     curl -fsS http://runtime:8080/metrics | grep -E 'arkhe_federation_cascade_revocation_latency_ms|arkhe_federation_work_latency_ms'
+     kubectl logs deploy/arkhe-runtime --tail=200 | grep -E 'seam_s7_cascade_revocation|SeamS7RevocationSlaExceeded|revoke_authority_token'
+     ```
+  2. Verifique a latência do publisher de revogação on-chain/federado, contenção de I/O no WAL do `seam_s7_authority_store` e quantidade de tokens ativos simultâneos durante a cascata.
+- **Mitigação:**
+  1. Preserve estritamente a semântica *fail-closed* do *Seam S7* (nunca aumente arbitrariamente o orçamento de SLA ou ignore erros de revogação para mascarar o alerta).
+  2. Alivie o gargalo no publisher de revogação (conectividade RPC/mTLS, filas de assinatura, saturação de nó validador ou locks de disco no WAL do `arkhe-runtime`) e valide que todos os tokens afetados foram registrados como revogados no WAL e no publisher.
+  3. Confirme normalização observando o `p95` de `arkhe_federation_cascade_revocation_latency_ms_bucket` retornar abaixo de `500` ms por pelo menos `5m`.
+- **Rollback:**
+  1. Caso a degradação tenha surgido após deploy recente do `arkhe-runtime` ou alteração de endpoints/parâmetros do publisher de revogação S7, execute rollback para a revisão anterior validada e reteste a revogação em cascata.
+- **Escalonamento:** Equipe `oncall-sre` imediata e engenharia de federação/governança ASI (`Seam S7`); abrir incidente P1 no ato em violações sustentadas do SLA de revogação.
+
+---
+
+## ArkheJulesDaemonUnhealthy
+
+- **Grupo:** `arkhe_jules_daemon_slo_rules`
+- **Severidade:** `critical` (`pager: oncall-sre`)
+- **Condição:** `min(arkhe_jules_daemon_health_ready) == 0` sustentado por `1m`, indicando que o `arkhe-jules-daemon` (raspado em loopback `127.0.0.1:9100/metrics`) perdeu prontidão operacional e está bloqueando novos despachos em modo *fail-closed*.
+- **Diagnóstico:**
+  1. Consulte as métricas locais em loopback (`127.0.0.1:9100/metrics`) e o status do serviço/processo `arkhe-jules-daemon`:
+     ```bash
+     curl -fsS http://127.0.0.1:9100/metrics | grep -E 'arkhe_jules_daemon_(health_ready|l10_quarantine_active|active_requests|safety_plane_evaluations_total)'
+     systemctl status arkhe-jules-daemon --no-pager || journalctl -u arkhe-jules-daemon -n 100 --no-pager
+     ```
+  2. Correlacione `arkhe_jules_daemon_health_ready == 0` com `arkhe_jules_daemon_l10_quarantine_active`, falhas de IPC com o plano de segurança (`arkhe-jules-safety-sidecar` em `127.0.0.1:9101`) e integridade do socket Unix de controle.
+- **Mitigação:**
+  1. Preserve o estado *fail-closed* enquanto a causa raiz estiver ativa (nunca force `health_ready = 1` se houver quarentena L10 ativa ou falha no plano de segurança).
+  2. Restaure o `arkhe-jules-safety-sidecar` ou dependências de IPC/armazenamento degradadas e, somente após validar integridade da contenção e ausência de ordem de quarentena L10 pendente, reinicie o daemon:
+     ```bash
+     systemctl restart arkhe-jules-daemon
+     curl -fsS http://127.0.0.1:9100/metrics | grep '^arkhe_jules_daemon_health_ready '
+     ```
+  3. Confirme recuperação observando `arkhe_jules_daemon_health_ready == 1` de forma estável por pelo menos `5m`.
+- **Rollback:**
+  1. Se a perda de prontidão iniciou imediatamente após atualização do binário ou configuração do `arkhe-jules-daemon`, execute rollback para o último artefato assinado validado mantendo o confinamento em loopback (`cg-7-loopback`).
+- **Escalonamento:** Equipe `oncall-sre` imediata e engenharia de contenção/agentes (`arkhe-jules`); abrir incidente P1 se não estabilizar em 10 minutos.
+
+---
+
+## ArkheJulesDaemonSafetyPlaneErrors
+
+- **Grupo:** `arkhe_jules_daemon_slo_rules`
+- **Severidade:** `warning` (`pager: oncall-sre`)
+- **Condição:** `increase(arkhe_jules_daemon_safety_plane_evaluations_total{outcome="error"}[5m]) >= 3` sustentado por `2m`, indicando erros recorrentes nas chamadas IPC do `arkhe-jules-daemon` ao plano de segurança (`arkhe-jules-safety-sidecar` / `SafetyPlane`).
+- **Diagnóstico:**
+  1. Inspecione os contadores por `outcome` (`cleared`, `rejected`, `error`) e o histograma de latência IPC no endpoint `/metrics` em loopback:
+     ```bash
+     curl -fsS http://127.0.0.1:9100/metrics | grep -E 'arkhe_jules_daemon_safety_plane_(evaluations_total|evaluation_duration_seconds)'
+     curl -fsS http://127.0.0.1:9101/metrics | head -n 40
+     ```
+  2. Verifique os logs do `arkhe-jules-daemon` e do `arkhe-jules-safety-sidecar` procurando timeouts IPC, permissões/credenciais `SO_PEERCRED` de socket Unix, rejeições de protocolo ou sobrecarga do avaliador:
+     ```bash
+     journalctl -u arkhe-jules-daemon -u arkhe-jules-safety-sidecar --since "15 minutes ago" --no-pager
+     ```
+- **Mitigação:**
+  1. Mantenha estritamente o comportamento *fail-closed* (qualquer erro na avaliação do plano de segurança deve negar/bloquear a ação, nunca aprovar por fallback).
+  2. Restaure a saúde do `arkhe-jules-safety-sidecar`, corrija permissões do socket IPC ou alivie contenção de CPU/latência nas avaliações de segurança.
+  3. Confirme normalização observando ausência de novos incrementos em `arkhe_jules_daemon_safety_plane_evaluations_total{outcome="error"}` por pelo menos `5m` e estabilidade de `arkhe_jules_daemon_health_ready == 1`.
+- **Rollback:**
+  1. Caso os erros IPC tenham começado após atualização de contrato/binário do `arkhe-jules-daemon` ou `arkhe-jules-safety-sidecar`, execute rollback coordenado do par para a última versão compatível validada.
+- **Escalonamento:** Equipe `oncall-sre` e engenharia de segurança/contenção (`arkhe-jules`); escalar imediatamente para P1 se evoluir para `ArkheJulesDaemonUnhealthy`.
 
 
 
