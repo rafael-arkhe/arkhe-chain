@@ -286,20 +286,145 @@ pub enum AttestationIpcCommand {
 
 /// Representação interna de desserialização estrita para `AttestationIpcCommand`.
 ///
-/// No `serde`, variantes unitárias de enums com tag interna (`#[serde(tag = "...")]`)
-/// ignoram `deny_unknown_fields`; modelá-las como variantes struct vazias garante que
-/// campos extras sejam rejeitados em `health`, `get_public_key` e `attest`.
-#[derive(Debug, Deserialize)]
-#[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
+/// Usa um `Visitor` direto sobre o mapa JSON para:
+/// 1. rejeitar campos desconhecidos inclusive nas variantes unitárias (`health`, `get_public_key`);
+/// 2. evitar o buffer `serde::__private::de::Content` de enums `#[serde(tag = "...")]`,
+///    que não suporta campos `u128` (`flops_consumed` e `declared_training_flops`).
+#[derive(Debug)]
 enum AttestationIpcCommandWire {
     Health {},
     GetPublicKey {},
     Attest {
         request: Box<AttestationRequest>,
-        #[serde(default)]
         third_party_header: Option<ThirdPartyAttestationHeader>,
         policy_version_digest: Digest32,
     },
+}
+
+impl<'de> Deserialize<'de> for AttestationIpcCommandWire {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct WireVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for WireVisitor {
+            type Value = AttestationIpcCommandWire;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter
+                    .write_str("um objeto JSON de comando IPC (health, get_public_key ou attest)")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                const FIELDS: &[&str] = &[
+                    "command",
+                    "request",
+                    "third_party_header",
+                    "policy_version_digest",
+                ];
+                let mut command: Option<String> = None;
+                let mut request: Option<Box<AttestationRequest>> = None;
+                let mut third_party_header: Option<Option<ThirdPartyAttestationHeader>> = None;
+                let mut policy_version_digest: Option<Digest32> = None;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "command" => {
+                            if command.is_some() {
+                                return Err(serde::de::Error::duplicate_field("command"));
+                            }
+                            command = Some(map.next_value()?);
+                        }
+                        "request" => {
+                            if request.is_some() {
+                                return Err(serde::de::Error::duplicate_field("request"));
+                            }
+                            request = Some(map.next_value()?);
+                        }
+                        "third_party_header" => {
+                            if third_party_header.is_some() {
+                                return Err(serde::de::Error::duplicate_field(
+                                    "third_party_header",
+                                ));
+                            }
+                            third_party_header = Some(map.next_value()?);
+                        }
+                        "policy_version_digest" => {
+                            if policy_version_digest.is_some() {
+                                return Err(serde::de::Error::duplicate_field(
+                                    "policy_version_digest",
+                                ));
+                            }
+                            policy_version_digest = Some(map.next_value()?);
+                        }
+                        other => return Err(serde::de::Error::unknown_field(other, FIELDS)),
+                    }
+                }
+
+                let command = command.ok_or_else(|| serde::de::Error::missing_field("command"))?;
+                match command.as_str() {
+                    "health" => {
+                        if request.is_some() {
+                            return Err(serde::de::Error::unknown_field("request", &["command"]));
+                        }
+                        if third_party_header.is_some() {
+                            return Err(serde::de::Error::unknown_field(
+                                "third_party_header",
+                                &["command"],
+                            ));
+                        }
+                        if policy_version_digest.is_some() {
+                            return Err(serde::de::Error::unknown_field(
+                                "policy_version_digest",
+                                &["command"],
+                            ));
+                        }
+                        Ok(AttestationIpcCommandWire::Health {})
+                    }
+                    "get_public_key" => {
+                        if request.is_some() {
+                            return Err(serde::de::Error::unknown_field("request", &["command"]));
+                        }
+                        if third_party_header.is_some() {
+                            return Err(serde::de::Error::unknown_field(
+                                "third_party_header",
+                                &["command"],
+                            ));
+                        }
+                        if policy_version_digest.is_some() {
+                            return Err(serde::de::Error::unknown_field(
+                                "policy_version_digest",
+                                &["command"],
+                            ));
+                        }
+                        Ok(AttestationIpcCommandWire::GetPublicKey {})
+                    }
+                    "attest" => {
+                        let request =
+                            request.ok_or_else(|| serde::de::Error::missing_field("request"))?;
+                        let policy_version_digest = policy_version_digest.ok_or_else(|| {
+                            serde::de::Error::missing_field("policy_version_digest")
+                        })?;
+                        Ok(AttestationIpcCommandWire::Attest {
+                            request,
+                            third_party_header: third_party_header.flatten(),
+                            policy_version_digest,
+                        })
+                    }
+                    other => Err(serde::de::Error::unknown_variant(
+                        other,
+                        &["health", "get_public_key", "attest"],
+                    )),
+                }
+            }
+        }
+
+        deserializer.deserialize_map(WireVisitor)
+    }
 }
 
 impl From<AttestationIpcCommandWire> for AttestationIpcCommand {
@@ -1007,8 +1132,8 @@ async fn handle_connection(
                                 err,
                             )
                         } else {
-                            match service.attest(&request) {
-                                Ok(attestation)
+                            match service.attest_with_compute_alert(&request) {
+                                Ok((attestation, _))
                                     if attestation.payload.policy_digest != active_digest =>
                                 {
                                     AttestationIpcResponse::fail_closed(
@@ -1020,7 +1145,7 @@ async fn handle_connection(
                                         ),
                                     )
                                 }
-                                Ok(attestation) => match persistence
+                                Ok((attestation, window_closing_alert)) => match persistence
                                     .persist_durable_attestation(&attestation, active_digest)
                                 {
                                     Ok(proof) => AttestationIpcResponse {
@@ -1031,7 +1156,7 @@ async fn handle_connection(
                                         policy_version_digest: Some(active_digest),
                                         attestation: Some(attestation),
                                         persistence_proof: Some(proof),
-                                        window_closing_alert: None,
+                                        window_closing_alert,
                                         health: None,
                                         error_code: None,
                                         error: None,
@@ -1059,6 +1184,12 @@ async fn handle_connection(
                                 Err(err @ VerifierError::ModelAttestationRejected(_)) => {
                                     AttestationIpcResponse::fail_closed(
                                         AttestationIpcErrorCode::ModelAttestationRejected,
+                                        err.to_string(),
+                                    )
+                                }
+                                Err(err @ VerifierError::ComputeAttestationRejected(_)) => {
+                                    AttestationIpcResponse::fail_closed(
+                                        AttestationIpcErrorCode::ComputeAttestationRejected,
                                         err.to_string(),
                                     )
                                 }

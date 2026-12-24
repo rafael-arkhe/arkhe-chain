@@ -34,8 +34,9 @@ use arkhe_kernel::{
     constitutional::default_constitutional_enforcer,
 };
 use arkhe_tee::{
-    ComputeAttestationPolicy, ComputeMeteringReceipt, Digest32 as TeeDigest32,
-    FabConcentrationSnapshot, ModelAttestation, ModelAttestationPolicy, WindowClosingAlert,
+    verify_model_promotion_receipt, ComputeAttestationPolicy, ComputeMeteringReceipt,
+    Digest32 as TeeDigest32, FabConcentrationSnapshot, ModelAttestation, ModelAttestationPolicy,
+    WindowClosingAlert,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -424,6 +425,9 @@ impl IsolatedAttestationService {
         // 1c. Validar ModelAttestation (base_model_sha256, adaptadores Ed25519 e memory_patch_guard).
         self.validate_model_attestation(req)?;
 
+        // 1d. Validar ComputeMeteringReceipt (COMP-G1..G3) e avaliar alerta WINDOW_CLOSING (COMP-G4).
+        let window_closing_alert = self.validate_compute_attestation(req)?;
+
         // 2. Ler estado formal anterior persistido (nunca fabricar gênese).
         let prior = self
             .ledger
@@ -518,13 +522,52 @@ impl IsolatedAttestationService {
         };
         let signed = SignedConstitutionalAttestation::sign(payload, &self.signing_key)
             .map_err(|err| VerifierError::Signing(err.to_string()))?;
-        Ok((signed, None))
+        Ok((signed, window_closing_alert))
     }
 
     fn validate_model_attestation(&self, req: &AttestationRequest) -> Result<(), VerifierError> {
         self.model_attestation_policy
             .verify_optional(req.model_attestation.as_ref())
             .map_err(|err| VerifierError::ModelAttestationRejected(err.to_string()))
+    }
+
+    fn validate_compute_attestation(
+        &self,
+        req: &AttestationRequest,
+    ) -> Result<Option<WindowClosingAlert>, VerifierError> {
+        match (
+            self.compute_attestation_policy.as_ref(),
+            req.compute_metering_receipt.as_ref(),
+        ) {
+            (Some(policy), Some(receipt)) => verify_model_promotion_receipt(
+                receipt,
+                policy,
+                req.fab_concentration_snapshot.as_ref(),
+            )
+            .map_err(|err| VerifierError::ComputeAttestationRejected(err.to_string())),
+            (Some(_), None) => Err(VerifierError::ComputeAttestationRejected(
+                "FAIL_CLOSED: compute_metering_receipt obrigatório ausente com ComputeAttestationPolicy ativa (COMP-G1..G4)"
+                    .into(),
+            )),
+            (None, Some(receipt)) => {
+                let default_policy = ComputeAttestationPolicy::default();
+                verify_model_promotion_receipt(
+                    receipt,
+                    &default_policy,
+                    req.fab_concentration_snapshot.as_ref(),
+                )
+                .map_err(|err| VerifierError::ComputeAttestationRejected(err.to_string()))
+            }
+            (None, None) => {
+                if req.fab_concentration_snapshot.is_some() {
+                    return Err(VerifierError::ComputeAttestationRejected(
+                        "FAIL_CLOSED: fab_concentration_snapshot informado sem compute_metering_receipt (COMP-G4)"
+                            .into(),
+                    ));
+                }
+                Ok(None)
+            }
+        }
     }
 
     fn validate_identity_and_coi(&self, req: &AttestationRequest) -> Result<(), VerifierError> {

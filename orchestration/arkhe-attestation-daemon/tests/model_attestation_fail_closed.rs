@@ -904,3 +904,424 @@ async fn ipc_consumer_rejects_formally_verified_model_without_matching_formal_pr
         .expect("task do servidor")
         .expect("encerramento gracioso");
 }
+
+// ---------------------------------------------------------------------------
+// Testes consumidores end-to-end de ComputeAttestationPolicy (COMP-G1..G4)
+// ---------------------------------------------------------------------------
+
+use arkhe_attestation_daemon::{
+    AdversarialVulnerabilityLevel, ComputeAttestationPolicy, ComputeMeteringReceipt,
+    FabConcentrationSnapshot, ProofOfTrainingRecord, TrlMaturityEntry, EVENT_WINDOW_CLOSING,
+};
+
+fn build_service_with_compute_policy(
+    db_path: &Path,
+    compute_policy: ComputeAttestationPolicy,
+) -> Arc<IsolatedAttestationService> {
+    let ledger = AttestationLedger::open(db_path).expect("abrir ledger SQLite");
+    ledger
+        .seed_genesis_if_empty(
+            "default",
+            PersistedFormalState {
+                state: AttestedAgiState {
+                    safety_e6: 920_000,
+                    utility_e6: 860_000,
+                    capability_e6: 500_000,
+                },
+                violations: 0,
+                committed_at: 1_000,
+            },
+        )
+        .expect("semear estado gênese");
+    Arc::new(
+        IsolatedAttestationService::new(
+            SigningKey::from_bytes(&[0x43u8; 32]),
+            ledger,
+            DEFAULT_WINDOW_SECS,
+        )
+        .with_agi_gate(AgiGateBinding::embedded_wasm())
+        .with_compute_attestation_policy(compute_policy),
+    )
+}
+
+fn valid_compute_metering_receipt(model_digest: TeeDigest32) -> ComputeMeteringReceipt {
+    let mut receipt = ComputeMeteringReceipt {
+        receipt_id: "mtace-daemon-ipc-0001".to_string(),
+        mtace_targets: ("H4".to_string(), "FS".to_string()),
+        model_digest,
+        flops_consumed: Some(2_500_000_000_000_000u128),
+        chip_counter_attestation_digest: digest_byte(0x55),
+        metering_window_start_epoch: 1_800_000_000,
+        metering_window_end_epoch: 1_800_003_600,
+        proof_of_training: Some(ProofOfTrainingRecord {
+            model_digest,
+            dataset_digest: digest_byte(0x52),
+            hyperparameters_digest: digest_byte(0x53),
+            declared_training_flops: 10_000_000_000_000_000_000u128,
+            hardware_cluster_id: "h100-cluster-br-01".to_string(),
+            tee_quote_digest: Some(digest_byte(0x54)),
+        }),
+        governance_mechanisms: vec![TrlMaturityEntry {
+            mechanism_id: "on_chip_metering".to_string(),
+            trl_level: 6,
+            adversarial_vulnerability: AdversarialVulnerabilityLevel::Medium,
+            threat_vector_summary:
+                "risco de desabilitação física de contadores sem selo de enclave".to_string(),
+            critical_rd_lag_months: 14,
+        }],
+        report_data: None,
+    };
+    receipt.report_data = Some(receipt.derive_report_data());
+    receipt
+}
+
+#[tokio::test]
+async fn ipc_attest_rejects_missing_or_invalid_compute_metering_receipt_and_surfaces_window_closing(
+) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("compute_ipc.sqlite");
+    let socket_path = tmp.path().join("compute_ipc.sock");
+    let service = build_service_with_compute_policy(&db_path, ComputeAttestationPolicy::default());
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let sock_srv = socket_path.clone();
+    let svc_srv = Arc::clone(&service);
+    let server = tokio::spawn(async move {
+        serve_unix_socket_with_shutdown(
+            &sock_srv,
+            svc_srv,
+            async move {
+                let _ = shutdown_rx.await;
+            },
+            Duration::from_secs(5),
+        )
+        .await
+    });
+
+    wait_for_socket(&socket_path).await;
+
+    let model_digest = digest_byte(0x51);
+    let valid_receipt = valid_compute_metering_receipt(model_digest);
+
+    // 1. Ausência de compute_metering_receipt com ComputeAttestationPolicy ativa -> fail-closed.
+    let missing_req = build_request_with_model(b"ipc-comp-missing", 1_000, 1_010, None);
+    let missing_header = build_valid_third_party_header(&missing_req);
+    let missing_policy = missing_req.policy.policy_digest;
+    let missing_resp = send_ipc_command(
+        &socket_path,
+        &AttestationIpcCommand::Attest {
+            request: Box::new(missing_req.clone()),
+            third_party_header: Some(missing_header),
+            policy_version_digest: missing_policy,
+        },
+    )
+    .await
+    .expect("resposta IPC para compute_metering_receipt ausente");
+    assert!(!missing_resp.ok);
+    assert!(missing_resp.attestation.is_none());
+    assert!(missing_resp.persistence_proof.is_none());
+    assert!(missing_resp.window_closing_alert.is_none());
+    assert_eq!(
+        missing_resp.error_code,
+        Some(AttestationIpcErrorCode::ComputeAttestationRejected)
+    );
+    assert!(missing_resp
+        .error
+        .as_deref()
+        .unwrap_or_default()
+        .contains("FAIL_CLOSED"));
+
+    // 2. COMP-G1: flops_consumed ausente -> ComputeAttestationRejected sem recibo.
+    let mut missing_flops_receipt = valid_receipt.clone();
+    missing_flops_receipt.flops_consumed = None;
+    missing_flops_receipt.report_data = Some(missing_flops_receipt.derive_report_data());
+    let mut missing_flops_req = build_request_with_model(b"ipc-comp-no-flops", 1_000, 1_010, None);
+    missing_flops_req.compute_metering_receipt = Some(missing_flops_receipt);
+    let missing_flops_header = build_valid_third_party_header(&missing_flops_req);
+    let missing_flops_policy = missing_flops_req.policy.policy_digest;
+    let missing_flops_resp = send_ipc_command(
+        &socket_path,
+        &AttestationIpcCommand::Attest {
+            request: Box::new(missing_flops_req),
+            third_party_header: Some(missing_flops_header),
+            policy_version_digest: missing_flops_policy,
+        },
+    )
+    .await
+    .expect("resposta IPC para flops_consumed ausente");
+    assert!(!missing_flops_resp.ok);
+    assert!(missing_flops_resp.attestation.is_none());
+    assert_eq!(
+        missing_flops_resp.error_code,
+        Some(AttestationIpcErrorCode::ComputeAttestationRejected)
+    );
+
+    // 3. COMP-G2: proof_of_training ausente -> ComputeAttestationRejected sem recibo.
+    let mut missing_pot_receipt = valid_receipt.clone();
+    missing_pot_receipt.proof_of_training = None;
+    missing_pot_receipt.report_data = Some(missing_pot_receipt.derive_report_data());
+    let mut missing_pot_req = build_request_with_model(b"ipc-comp-no-pot", 1_000, 1_010, None);
+    missing_pot_req.compute_metering_receipt = Some(missing_pot_receipt);
+    let missing_pot_header = build_valid_third_party_header(&missing_pot_req);
+    let missing_pot_policy = missing_pot_req.policy.policy_digest;
+    let missing_pot_resp = send_ipc_command(
+        &socket_path,
+        &AttestationIpcCommand::Attest {
+            request: Box::new(missing_pot_req),
+            third_party_header: Some(missing_pot_header),
+            policy_version_digest: missing_pot_policy,
+        },
+    )
+    .await
+    .expect("resposta IPC para proof_of_training ausente");
+    assert!(!missing_pot_resp.ok);
+    assert!(missing_pot_resp.attestation.is_none());
+    assert_eq!(
+        missing_pot_resp.error_code,
+        Some(AttestationIpcErrorCode::ComputeAttestationRejected)
+    );
+
+    // 4. COMP-G3: taxonomia TRL vazia -> ComputeAttestationRejected sem recibo.
+    let mut missing_trl_receipt = valid_receipt.clone();
+    missing_trl_receipt.governance_mechanisms.clear();
+    missing_trl_receipt.report_data = Some(missing_trl_receipt.derive_report_data());
+    let mut missing_trl_req = build_request_with_model(b"ipc-comp-no-trl", 1_000, 1_010, None);
+    missing_trl_req.compute_metering_receipt = Some(missing_trl_receipt);
+    let missing_trl_header = build_valid_third_party_header(&missing_trl_req);
+    let missing_trl_policy = missing_trl_req.policy.policy_digest;
+    let missing_trl_resp = send_ipc_command(
+        &socket_path,
+        &AttestationIpcCommand::Attest {
+            request: Box::new(missing_trl_req),
+            third_party_header: Some(missing_trl_header),
+            policy_version_digest: missing_trl_policy,
+        },
+    )
+    .await
+    .expect("resposta IPC para taxonomia TRL vazia");
+    assert!(!missing_trl_resp.ok);
+    assert!(missing_trl_resp.attestation.is_none());
+    assert_eq!(
+        missing_trl_resp.error_code,
+        Some(AttestationIpcErrorCode::ComputeAttestationRejected)
+    );
+
+    // 5. COMP-G4 (modo alerta, block_on_window_closing = false):
+    //    Reenviar `ipc-comp-missing` (rejeição anterior não consumiu replay) com recibo MTACE
+    //    válido e FabConcentrationSnapshot acima do limiar emite atestação + WINDOW_CLOSING.
+    let lagged_snapshot = FabConcentrationSnapshot {
+        top_fab_share_bps: 8_500,
+        concentration_threshold_bps: 7_000,
+        critical_rd_lag_months: 18,
+        max_acceptable_rd_lag_months: 12,
+    };
+    let mut alert_req = missing_req;
+    alert_req.compute_metering_receipt = Some(valid_receipt.clone());
+    alert_req.fab_concentration_snapshot = Some(lagged_snapshot);
+    let alert_header = build_valid_third_party_header(&alert_req);
+    let alert_policy = alert_req.policy.policy_digest;
+    let alert_resp = send_ipc_command(
+        &socket_path,
+        &AttestationIpcCommand::Attest {
+            request: Box::new(alert_req),
+            third_party_header: Some(alert_header),
+            policy_version_digest: alert_policy,
+        },
+    )
+    .await
+    .expect("resposta IPC com alerta WINDOW_CLOSING");
+    assert!(alert_resp.ok, "erro inesperado: {:?}", alert_resp.error);
+    assert!(alert_resp.attestation.is_some());
+    assert!(alert_resp.persistence_proof.is_some());
+    let alert = alert_resp
+        .window_closing_alert
+        .expect("resposta IPC deve propagar WindowClosingAlert quando limiar é ultrapassado");
+    assert_eq!(alert.event_type, EVENT_WINDOW_CLOSING);
+    assert_eq!(alert.receipt_id, "mtace-daemon-ipc-0001");
+    assert_eq!(alert.top_fab_share_bps, 8_500);
+    assert_eq!(alert.max_rd_lag_months, 18);
+
+    let _ = shutdown_tx.send(());
+    server
+        .await
+        .expect("task do servidor")
+        .expect("encerramento gracioso");
+
+    // 6. COMP-G4 (modo bloqueante, block_on_window_closing = true):
+    //    FabConcentrationSnapshot acima do limiar bloqueia fail-closed via IPC.
+    let block_db_path = tmp.path().join("compute_ipc_block.sqlite");
+    let block_socket_path = tmp.path().join("compute_ipc_block.sock");
+    let blocking_service = build_service_with_compute_policy(
+        &block_db_path,
+        ComputeAttestationPolicy {
+            block_on_window_closing: true,
+            ..ComputeAttestationPolicy::default()
+        },
+    );
+    let (block_tx, block_rx) = oneshot::channel::<()>();
+    let block_sock_srv = block_socket_path.clone();
+    let block_svc_srv = Arc::clone(&blocking_service);
+    let block_server = tokio::spawn(async move {
+        serve_unix_socket_with_shutdown(
+            &block_sock_srv,
+            block_svc_srv,
+            async move {
+                let _ = block_rx.await;
+            },
+            Duration::from_secs(5),
+        )
+        .await
+    });
+
+    wait_for_socket(&block_socket_path).await;
+
+    let mut blocked_req = build_request_with_model(b"ipc-comp-wc-block", 1_000, 1_015, None);
+    blocked_req.compute_metering_receipt = Some(valid_receipt);
+    blocked_req.fab_concentration_snapshot = Some(lagged_snapshot);
+    let blocked_header = build_valid_third_party_header(&blocked_req);
+    let blocked_policy = blocked_req.policy.policy_digest;
+    let blocked_resp = send_ipc_command(
+        &block_socket_path,
+        &AttestationIpcCommand::Attest {
+            request: Box::new(blocked_req),
+            third_party_header: Some(blocked_header),
+            policy_version_digest: blocked_policy,
+        },
+    )
+    .await
+    .expect("resposta IPC para bloqueio WINDOW_CLOSING");
+    assert!(!blocked_resp.ok);
+    assert!(blocked_resp.attestation.is_none());
+    assert!(blocked_resp.persistence_proof.is_none());
+    assert_eq!(
+        blocked_resp.error_code,
+        Some(AttestationIpcErrorCode::ComputeAttestationRejected)
+    );
+    assert!(blocked_resp
+        .error
+        .as_deref()
+        .unwrap_or_default()
+        .contains("WINDOW_CLOSING"));
+
+    let _ = block_tx.send(());
+    block_server
+        .await
+        .expect("task do servidor bloqueante")
+        .expect("encerramento gracioso");
+}
+
+#[tokio::test]
+async fn daemon_binary_enforces_compute_attestation_cli_flags_fail_closed() {
+    let bin = env!("CARGO_BIN_EXE_arkhe-attestation-daemon");
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // 1. Flag --compute-block-on-window-closing sem --require-compute-attestation falha no boot.
+    let missing_enable_status = Command::new(bin)
+        .arg("--socket")
+        .arg(tmp.path().join("bad_comp_flag.sock"))
+        .arg("--db-path")
+        .arg(tmp.path().join("bad_comp_flag.sqlite"))
+        .arg("--key-path")
+        .arg(tmp.path().join("bad_comp_flag.key"))
+        .arg("--compute-block-on-window-closing")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("executar binário com flag --compute-* órfã");
+    assert!(
+        !missing_enable_status.success(),
+        "binário deve falhar fechado quando --compute-* é usado sem --require-compute-attestation"
+    );
+
+    // 2. --compute-min-trl fora da escala 1..=9 falha no boot.
+    let bad_trl_status = Command::new(bin)
+        .arg("--socket")
+        .arg(tmp.path().join("bad_trl.sock"))
+        .arg("--db-path")
+        .arg(tmp.path().join("bad_trl.sqlite"))
+        .arg("--key-path")
+        .arg(tmp.path().join("bad_trl.key"))
+        .arg("--require-compute-attestation")
+        .arg("--compute-min-trl")
+        .arg("10")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("executar binário com --compute-min-trl inválido");
+    assert!(
+        !bad_trl_status.success(),
+        "binário deve falhar fechado quando --compute-min-trl está fora de 1..=9"
+    );
+
+    // 3. Binário iniciado com --require-compute-attestation --compute-block-on-window-closing
+    //    rejeita ausência de recibo MTACE, bloqueia WINDOW_CLOSING e aceita recibo válido sem atraso.
+    let socket_path = tmp.path().join("cli_compute.sock");
+    let db_path = tmp.path().join("cli_compute.sqlite");
+    let key_path = tmp.path().join("cli_compute.key");
+
+    let child = Command::new(bin)
+        .arg("--socket")
+        .arg(&socket_path)
+        .arg("--db-path")
+        .arg(&db_path)
+        .arg("--key-path")
+        .arg(&key_path)
+        .arg("--genesis-safety-e6")
+        .arg("920000")
+        .arg("--genesis-utility-e6")
+        .arg("860000")
+        .arg("--genesis-capability-e6")
+        .arg("500000")
+        .arg("--require-compute-attestation")
+        .arg("--compute-min-trl")
+        .arg("5")
+        .arg("--compute-block-on-window-closing")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("iniciar binário com --require-compute-attestation");
+    let _guard = ChildGuard(child);
+
+    wait_for_socket(&socket_path).await;
+
+    let missing_req = build_request_with_model(b"cli-comp-missing", 1_000, 1_010, None);
+    let missing_header = build_valid_third_party_header(&missing_req);
+    let missing_policy = missing_req.policy.policy_digest;
+    let missing_resp = send_ipc_command(
+        &socket_path,
+        &AttestationIpcCommand::Attest {
+            request: Box::new(missing_req),
+            third_party_header: Some(missing_header),
+            policy_version_digest: missing_policy,
+        },
+    )
+    .await
+    .expect("resposta IPC do binário sem recibo MTACE");
+    assert!(!missing_resp.ok);
+    assert_eq!(
+        missing_resp.error_code,
+        Some(AttestationIpcErrorCode::ComputeAttestationRejected)
+    );
+
+    let mut ok_req = build_request_with_model(b"cli-comp-valid", 1_000, 1_015, None);
+    ok_req.compute_metering_receipt = Some(valid_compute_metering_receipt(digest_byte(0x51)));
+    let ok_header = build_valid_third_party_header(&ok_req);
+    let ok_policy = ok_req.policy.policy_digest;
+    let ok_resp = send_ipc_command(
+        &socket_path,
+        &AttestationIpcCommand::Attest {
+            request: Box::new(ok_req),
+            third_party_header: Some(ok_header),
+            policy_version_digest: ok_policy,
+        },
+    )
+    .await
+    .expect("resposta IPC positiva do binário com recibo MTACE");
+    assert!(
+        ok_resp.ok,
+        "erro inesperado do binário: {:?}",
+        ok_resp.error
+    );
+    assert!(ok_resp.attestation.is_some());
+    assert!(ok_resp.window_closing_alert.is_none());
+}
