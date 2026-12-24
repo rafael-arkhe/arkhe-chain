@@ -226,6 +226,13 @@ export const GOV_MAX_SOURCE_BYTES = 16777216;
 export const GOV_MAX_PEM_BYTES = 16384;
 export const GOV_MAX_BUNDLE_BYTES = 8 * 1024 * 1024;
 
+export const GOV_EMPTY_SOURCE_ERROR =
+  'O arquivo-fonte está vazio. Selecione um documento válido de até 16 MiB.';
+export const GOV_EMPTY_PEM_ERROR =
+  'O arquivo de chave PEM está vazio. Selecione uma chave válida de até 16 KiB.';
+export const GOV_EMPTY_BUNDLE_ERROR =
+  'Arquivo JSON vazio. Selecione um pacote de evidências válido.';
+
 /**
  * Contrato de estados, limites e acessibilidade do verificador offline
  * (`public/govtech/offline.html`).
