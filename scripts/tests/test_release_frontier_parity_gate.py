@@ -15,42 +15,13 @@ import test_verify_release_evidence as base_fixtures  # noqa: E402
 import verify_release_evidence as ev  # noqa: E402
 
 
-def _populate_all_commercial_ga_bundles(ledger: Path) -> None:
-    """Grava todos os 7 pacotes canônicos válidos de Commercial GA (100% de aprovação global)."""
-    bundles = {
-        "m1.json": base_fixtures._sign_bundle(
-            base_fixtures._make_m1_payload(), signer_identity="auditor@acme.org"
-        ),
-        "m4.json": base_fixtures._sign_bundle(
-            base_fixtures._make_m4_payload(), signer_identity="cfo@acme.org"
-        ),
-        "sf.json": base_fixtures._sign_bundle(
-            base_fixtures._make_salesforce_payload(), signer_identity="ci@arkhe.org"
-        ),
-        "onprem.json": base_fixtures._sign_bundle(
-            base_fixtures._make_onprem_payload(), signer_identity="ops@acme.org"
-        ),
-        "windows.json": base_fixtures._sign_bundle(
-            base_fixtures._make_windows_payload(), signer_identity="ci@arkhe.org"
-        ),
-        "podman.json": base_fixtures._sign_bundle(
-            base_fixtures._make_podman_payload(), signer_identity="ops@acme.org"
-        ),
-        "acal.json": base_fixtures._sign_bundle(
-            base_fixtures._make_acal_payload(), signer_identity="ci@arkhe.org"
-        ),
-    }
-    for filename, bundle in bundles.items():
-        base_fixtures._write_signed_bundle(ledger, filename, bundle)
-
-
 def test_blocks_release_on_human_parity_floor_regression() -> None:
     """Bloqueia o release com EVIDENCE_HUMAN_PARITY_FLOOR_REGRESSION mesmo com 100% de aprovação global."""
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         ledger = root / "evidence" / "release-ledger"
         ledger.mkdir(parents=True)
-        _populate_all_commercial_ga_bundles(ledger)
+        base_fixtures.populate_commercial_ga_bundles(ledger)
 
         # 1. Regressão sob mudança de regra (0.68 / 0.85 = 0.80 < min_parity_floor=0.90)
         rule_shift_regression = ev.ReleaseHumanParityFloor(
@@ -126,7 +97,7 @@ class ReleaseFrontierParityGateTests(unittest.TestCase):
             root = Path(td)
             ledger = root / "evidence" / "release-ledger"
             ledger.mkdir(parents=True)
-            _populate_all_commercial_ga_bundles(ledger)
+            base_fixtures.populate_commercial_ga_bundles(ledger)
 
             # Fronteira exata com arredondamento binário (0.8 * 0.9 = 0.7200000000000001)
             exact_boundary = ev.ReleaseHumanParityFloor(
@@ -182,7 +153,7 @@ class ReleaseFrontierParityGateTests(unittest.TestCase):
             root = Path(td)
             ledger = root / "evidence" / "release-ledger"
             ledger.mkdir(parents=True)
-            _populate_all_commercial_ga_bundles(ledger)
+            base_fixtures.populate_commercial_ga_bundles(ledger)
 
             res_missing = ev.evaluate_release_train(
                 root,

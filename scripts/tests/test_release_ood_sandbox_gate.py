@@ -33,31 +33,6 @@ def _valid_ood_evidence(**overrides: Any) -> dict[str, Any]:
     return data
 
 
-def _populate_non_podman_ga_bundles(ledger: Path) -> None:
-    bundles = {
-        "m1.json": base_fixtures._sign_bundle(
-            base_fixtures._make_m1_payload(), signer_identity="auditor@acme.org"
-        ),
-        "m4.json": base_fixtures._sign_bundle(
-            base_fixtures._make_m4_payload(), signer_identity="cfo@acme.org"
-        ),
-        "sf.json": base_fixtures._sign_bundle(
-            base_fixtures._make_salesforce_payload(), signer_identity="ci@arkhe.org"
-        ),
-        "onprem.json": base_fixtures._sign_bundle(
-            base_fixtures._make_onprem_payload(), signer_identity="ops@acme.org"
-        ),
-        "windows.json": base_fixtures._sign_bundle(
-            base_fixtures._make_windows_payload(), signer_identity="ci@arkhe.org"
-        ),
-        "acal.json": base_fixtures._sign_bundle(
-            base_fixtures._make_acal_payload(), signer_identity="ci@arkhe.org"
-        ),
-    }
-    for filename, bundle in bundles.items():
-        base_fixtures._write_signed_bundle(ledger, filename, bundle)
-
-
 def test_release_gate_checks_ood_recovery_in_target_sandbox() -> None:
     """Portão de release falha fechado sem TargetSandboxOodEvidence válido e aprova quando verificado."""
     # 1. Contrato dataclass TargetSandboxOodEvidence expõe os 5 campos obrigatórios
@@ -96,7 +71,7 @@ def test_release_gate_checks_ood_recovery_in_target_sandbox() -> None:
         root = Path(td)
         ledger = root / "evidence" / "release-ledger"
         ledger.mkdir(parents=True)
-        _populate_non_podman_ga_bundles(ledger)
+        base_fixtures.populate_commercial_ga_bundles(ledger, exclude=("podman.json",))
 
         base_fixtures._write_signed_bundle(ledger, "podman.json", missing_bundle)
         blocked_eval = ev.evaluate_release_train(

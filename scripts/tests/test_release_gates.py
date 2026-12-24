@@ -968,6 +968,54 @@ class ReleaseGatesTests(unittest.TestCase):
                 ),
             )
 
+    def test_gate0_workflow_runs_all_release_gate_and_sandbox_qualification_suites(self) -> None:
+        wf_path = ROOT / rg.GATE0_WORKFLOW_REL
+        self.assertTrue(wf_path.is_file(), msg=f"Workflow ausente: {rg.GATE0_WORKFLOW_REL}")
+        wf_text = wf_path.read_text(encoding="utf-8")
+
+        tests_dir = ROOT / "scripts" / "tests"
+        required_suites = sorted(
+            {
+                *(p.name for p in tests_dir.glob("test_release_*gate*.py")),
+                "test_release_sandbox_qualification.py",
+            }
+        )
+        self.assertGreaterEqual(
+            len(required_suites),
+            7,
+            msg=f"Esperadas todas as suítes de governança de release, encontrado: {required_suites}",
+        )
+        for suite_name in required_suites:
+            self.assertTrue(
+                (tests_dir / suite_name).is_file(),
+                msg=f"Suíte esperada não encontrada em scripts/tests/: {suite_name}",
+            )
+            self.assertIn(
+                suite_name,
+                wf_text,
+                msg=(
+                    f"{rg.GATE0_WORKFLOW_REL} deve executar a suíte `{suite_name}` "
+                    "no passo de testes de governança de release."
+                ),
+            )
+
+        self.assertGreaterEqual(
+            wf_text.count('"scripts/release_governance_contract.py"'),
+            2,
+            msg=(
+                f"{rg.GATE0_WORKFLOW_REL} deve monitorar `scripts/release_governance_contract.py` "
+                "nos filtros pull_request.paths e push.paths."
+            ),
+        )
+        self.assertGreaterEqual(
+            wf_text.count('"scripts/tests/test_release_*.py"'),
+            2,
+            msg=(
+                f"{rg.GATE0_WORKFLOW_REL} deve monitorar `scripts/tests/test_release_*.py` "
+                "nos filtros pull_request.paths e push.paths."
+            ),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

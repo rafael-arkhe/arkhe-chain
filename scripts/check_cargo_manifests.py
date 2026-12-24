@@ -526,12 +526,21 @@ def audit_all_workflows(repo_root: Path) -> list[str]:
                         raw_pat = _strip_yaml_scalar(item_match.group(2))
                         pat = raw_pat.lstrip("!")
                         if pat and "$" not in pat:
-                            prefix = _GLOB_META_RE.split(pat, maxsplit=1)[0].rstrip("/")
-                            if prefix and not (repo_root / prefix).exists():
-                                errors.append(
-                                    f"{rel}:{lineno}: workflow path filter {raw_pat!r} "
-                                    f"references missing path {prefix!r}"
-                                )
+                            raw_prefix = _GLOB_META_RE.split(pat, maxsplit=1)[0]
+                            has_glob = raw_prefix != pat
+                            if has_glob and raw_prefix and not raw_prefix.endswith("/"):
+                                if not any(repo_root.glob(pat)):
+                                    errors.append(
+                                        f"{rel}:{lineno}: workflow path filter {raw_pat!r} "
+                                        f"matches no paths in repository"
+                                    )
+                            else:
+                                prefix = raw_prefix.rstrip("/")
+                                if prefix and not (repo_root / prefix).exists():
+                                    errors.append(
+                                        f"{rel}:{lineno}: workflow path filter {raw_pat!r} "
+                                        f"references missing path {prefix!r}"
+                                    )
                         continue
                     in_paths_block = False
 
