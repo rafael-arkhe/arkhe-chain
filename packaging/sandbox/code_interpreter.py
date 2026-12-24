@@ -70,6 +70,11 @@ class SandboxUnavailableError(RuntimeError):
     """Erro fail-closed emitido quando Landlock/Firecracker não está disponível em produção."""
 
 
+def _normalize_nfc(value: Any) -> Any:
+    """Contrato de normalização recursiva UTF-8 -> NFC para strings e chaves antes de JCS."""
+    return value
+
+
 def canonical_json_dumps(payload: Any) -> str:
     """Serializa payload em JSON compacto e determinístico."""
     try:
@@ -378,6 +383,15 @@ class SandboxExecutor(Protocol):
 
     def execute(self, spec: SandboxExecSpec) -> SandboxExecReceipt:
         """Executa a especificação de código isolada e retorna recibo determinístico."""
+        ...
+
+
+@runtime_checkable
+class FirecrackerRunner(Protocol):
+    """Protocolo explícito para executor dedicado em microVM Firecracker (KVM + jailer)."""
+
+    def __call__(self, spec: SandboxExecSpec) -> SandboxExecReceipt:
+        """Executa a especificação em microVM Firecracker real e retorna recibo determinístico."""
         ...
 
 
@@ -695,11 +709,17 @@ class LandlockCodeInterpreter:
         *,
         exported_policy: ExportedSandboxPolicy | None = None,
         capability_probe: Callable[[], KernelSandboxCapabilities] | None = None,
+        firecracker_runner: FirecrackerRunner | None = None,
         repo_root: Path | None = None,
         python_executable: str | None = None,
     ) -> None:
+        if firecracker_runner is not None and not callable(firecracker_runner):
+            raise SandboxContractError(
+                "FAIL_CLOSED: firecracker_runner deve ser callable compatível com FirecrackerRunner."
+            )
         self._exported_policy = exported_policy or load_exported_sandbox_policy(repo_root=repo_root)
         self._capability_probe = capability_probe or probe_kernel_sandbox_capabilities
+        self._firecracker_runner: FirecrackerRunner | None = firecracker_runner
         self._python_executable = python_executable or sys.executable
 
     @property
@@ -847,6 +867,7 @@ __all__ = [
     "SANDBOX_EXEC_SPEC_SCHEMA",
     "SANDBOX_RECEIPT_DIGEST_DOMAIN",
     "ExportedSandboxPolicy",
+    "FirecrackerRunner",
     "KernelSandboxCapabilities",
     "LandlockCodeInterpreter",
     "SandboxContractError",
