@@ -1,20 +1,22 @@
 use arkhe_anchor_gateway::{
     build_health_registry, router_with_health, AnchorGateway, BitcoinRpcQuorum, GatewayAuth,
     HttpRfc3161TsaProvider, HttpWitnessSigner, RpcQuorumConfig, WitnessQuorumCollector,
-    WitnessSigner,
+    WitnessSignRequest, WitnessSigner,
 };
-use arkhe_verify_core::anchor_attestation::AnchorTrustPolicy;
+use arkhe_verify_core::anchor_attestation::{AnchorTrustPolicy, AnchorWitnessSignature};
 use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::{HeaderMap, Request, StatusCode};
 use axum::routing::{get, head};
-use axum::Router;
+use axum::{Json, Router};
 use http_body_util::BodyExt;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tower::ServiceExt;
+use tracing::Instrument;
 
 async fn spawn_mock_server(router: Router) -> (String, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -274,4 +276,124 @@ async fn anchor_gateway_router_exposes_prometheus_metrics_and_accepts_w3c_tracep
     assert!(body.contains("path=\"/healthz\""));
 
     tsa_handle.abort();
+}
+
+#[tokio::test]
+async fn http_witness_signer_propagates_w3c_traceparent_on_cosign_and_health_check() {
+    static TELEMETRY_INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    TELEMETRY_INIT
+        .get_or_init(|| async {
+            let _ = arkhe_telemetry::init("arkhe-anchor-gateway-witness-test", "info").await;
+        })
+        .await;
+
+    let observed: Arc<Mutex<Vec<(&'static str, Option<String>, Option<String>)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let observed_head = Arc::clone(&observed);
+    let observed_post = Arc::clone(&observed);
+
+    let router = Router::new().route(
+        "/sign",
+        head(move |headers: HeaderMap| {
+            let observed = Arc::clone(&observed_head);
+            async move {
+                let tp = headers
+                    .get("traceparent")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                let ts = headers
+                    .get("tracestate")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                observed.lock().unwrap().push(("HEAD", tp, ts));
+                StatusCode::OK
+            }
+        })
+        .post(move |headers: HeaderMap| {
+            let observed = Arc::clone(&observed_post);
+            async move {
+                let tp = headers
+                    .get("traceparent")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                let ts = headers
+                    .get("tracestate")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                observed.lock().unwrap().push(("POST", tp, ts));
+                Json(AnchorWitnessSignature {
+                    public_key_hex: "11".repeat(32),
+                    signature_hex: "22".repeat(64),
+                })
+            }
+        }),
+    );
+
+    let (witness_url, witness_handle) = spawn_mock_server(router).await;
+    let signer = HttpWitnessSigner {
+        endpoint: format!("{witness_url}/sign"),
+        bearer_token: "w-token".into(),
+        timeout_ms: 1_000,
+    };
+
+    let parent_trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let mut incoming_trace = HashMap::new();
+    incoming_trace.insert(
+        "traceparent".to_string(),
+        format!("00-{parent_trace_id}-00f067aa0ba902b7-01"),
+    );
+    incoming_trace.insert("tracestate".to_string(), "arkhe=witness".to_string());
+
+    let health_span = tracing::info_span!("test.http_witness_signer.health_check");
+    arkhe_telemetry::restore_parent(&health_span, &incoming_trace);
+    assert!(
+        signer.health_check().instrument(health_span).await,
+        "HttpWitnessSigner::health_check deve retornar true"
+    );
+
+    let cosign_span = tracing::info_span!("test.http_witness_signer.cosign");
+    arkhe_telemetry::restore_parent(&cosign_span, &incoming_trace);
+    let sig = signer
+        .cosign(&WitnessSignRequest {
+            domain_hex: "aa".repeat(8),
+            object_digest_hex: "bb".repeat(32),
+        })
+        .instrument(cosign_span)
+        .await
+        .expect("HttpWitnessSigner::cosign deve suceder");
+    assert_eq!(sig.public_key_hex, "11".repeat(32));
+
+    {
+        let recorded = observed.lock().unwrap();
+        assert_eq!(
+            recorded.len(),
+            2,
+            "servidor mock de testemunha deve receber HEAD e POST"
+        );
+        for (method, tp, ts) in recorded.iter() {
+            let received_tp = tp.as_deref().unwrap_or_else(|| {
+                panic!("HttpWitnessSigner ({method}) deve propagar cabeçalho W3C traceparent")
+            });
+            let parts: Vec<&str> = received_tp.split('-').collect();
+            assert_eq!(
+                parts.len(),
+                4,
+                "traceparent W3C em {method} deve ter 4 segmentos, obtido: {received_tp}"
+            );
+            assert_eq!(parts[0], "00");
+            assert_eq!(
+                parts[1], parent_trace_id,
+                "traceparent em {method} deve preservar o trace_id pai, obtido: {received_tp}"
+            );
+            assert_eq!(parts[2].len(), 16);
+            assert_eq!(parts[3].len(), 2);
+            assert_eq!(
+                ts.as_deref(),
+                Some("arkhe=witness"),
+                "HttpWitnessSigner ({method}) deve propagar cabeçalho W3C tracestate"
+            );
+        }
+    }
+
+    witness_handle.abort();
 }

@@ -37,12 +37,13 @@ use arkhe_verify_core::{
 };
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tracing::Instrument;
 
 const TEST_RAIL_SECRET: &str = "host-only-secret-token-0123456789";
 
@@ -286,7 +287,11 @@ fn test_ap2_auth_config() -> Arc<arkhe_runtime::http_auth::HttpAuthConfig> {
     })
 }
 
-async fn spawn_local_ap2_role_service(keys: &TestKeys) -> (String, tokio::task::JoinHandle<()>) {
+type ObservedAp2TraceHeaders = Arc<Mutex<Vec<(String, Option<String>, Option<String>)>>>;
+
+async fn spawn_local_ap2_role_service_with_trace_capture(
+    keys: &TestKeys,
+) -> (String, tokio::task::JoinHandle<()>, ObservedAp2TraceHeaders) {
     let mut trusted_issuer_keys = BTreeMap::new();
     trusted_issuer_keys.insert(
         "https://cp.arkhe.test".into(),
@@ -306,13 +311,43 @@ async fn spawn_local_ap2_role_service(keys: &TestKeys) -> (String, tokio::task::
         })
         .unwrap(),
     );
-    let app = ap2_role_service_router(verifier, test_ap2_auth_config());
+    let observed: ObservedAp2TraceHeaders = Arc::new(Mutex::new(Vec::new()));
+    let observed_mw = Arc::clone(&observed);
+    let app =
+        ap2_role_service_router(verifier, test_ap2_auth_config()).layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let observed = Arc::clone(&observed_mw);
+                async move {
+                    let path = req.uri().path().to_owned();
+                    let traceparent = req
+                        .headers()
+                        .get("traceparent")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    let tracestate = req
+                        .headers()
+                        .get("tracestate")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    observed
+                        .lock()
+                        .unwrap()
+                        .push((path, traceparent, tracestate));
+                    next.run(req).await
+                }
+            },
+        ));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    (format!("http://{addr}"), handle)
+    (format!("http://{addr}"), handle, observed)
+}
+
+async fn spawn_local_ap2_role_service(keys: &TestKeys) -> (String, tokio::task::JoinHandle<()>) {
+    let (url, handle, _) = spawn_local_ap2_role_service_with_trace_capture(keys).await;
+    (url, handle)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -524,14 +559,32 @@ async fn isolated_broker_daemon_ap2_e2e_kill_switch_replay_and_presentation_reus
         serve_dispatch_listener,
     };
 
+    static TELEMETRY_INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    TELEMETRY_INIT
+        .get_or_init(|| async {
+            let _ = arkhe_telemetry::init("arkhe-runtime-ap2-e2e-test", "info").await;
+        })
+        .await;
+
     let keys = TestKeys::deterministic();
-    let (role_url, role_task) = spawn_local_ap2_role_service(&keys).await;
+    let (role_url, role_task, role_trace_headers) =
+        spawn_local_ap2_role_service_with_trace_capture(&keys).await;
     let rail = MockHttpsRail::start().await;
     let connector = HttpAp2RoleConnector::new(&role_url, TEST_AP2_DELEGATION_KEY.to_vec()).unwrap();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs() as i64;
+
+    let parent_trace_id = "0af7651916cd43dd8448eb211c80319c";
+    let mut incoming_trace = HashMap::new();
+    incoming_trace.insert(
+        "traceparent".to_string(),
+        format!("00-{parent_trace_id}-b7ad6b7169203331-01"),
+    );
+    incoming_trace.insert("tracestate".to_string(), "arkhe=ap2-role".to_string());
+    let ap2_span = tracing::info_span!("test.ap2_role_connector.bundle");
+    arkhe_telemetry::restore_parent(&ap2_span, &incoming_trace);
 
     let (intent, worker, payment_policy, proof) = build_real_ap2_payment_bundle(
         &connector,
@@ -543,7 +596,47 @@ async fn isolated_broker_daemon_ap2_e2e_kill_switch_replay_and_presentation_reus
         None,
         now,
     )
+    .instrument(ap2_span)
     .await;
+
+    {
+        let observed = role_trace_headers.lock().unwrap();
+        for expected_path in ["/v1/ap2/challenge", "/v1/ap2/attest"] {
+            let matching: Vec<_> = observed
+                .iter()
+                .filter(|(path, _, _)| path == expected_path)
+                .collect();
+            assert!(
+                !matching.is_empty(),
+                "mock arkhe-ap2-role deve receber requisição em {expected_path}"
+            );
+            for (_, tp, ts) in matching {
+                let received_tp = tp.as_deref().unwrap_or_else(|| {
+                    panic!(
+                        "mock arkhe-ap2-role em {expected_path} deve receber cabeçalho W3C traceparent"
+                    )
+                });
+                let parts: Vec<&str> = received_tp.split('-').collect();
+                assert_eq!(
+                    parts.len(),
+                    4,
+                    "traceparent W3C em {expected_path} deve ter 4 segmentos, obtido: {received_tp}"
+                );
+                assert_eq!(parts[0], "00");
+                assert_eq!(
+                    parts[1], parent_trace_id,
+                    "traceparent em {expected_path} deve preservar o trace_id pai, obtido: {received_tp}"
+                );
+                assert_eq!(parts[2].len(), 16);
+                assert_eq!(parts[3].len(), 2);
+                assert_eq!(
+                    ts.as_deref(),
+                    Some("arkhe=ap2-role"),
+                    "mock arkhe-ap2-role em {expected_path} deve receber cabeçalho W3C tracestate"
+                );
+            }
+        }
+    }
 
     let tmp = std::env::temp_dir().join(format!("arkhe-broker-e2e-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&tmp).unwrap();

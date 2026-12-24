@@ -33,7 +33,12 @@ use arkhe_runtime::{
 };
 use arkhe_verify_core::hash::sha256;
 use async_trait::async_trait;
-use axum::{extract::State, http::StatusCode, routing::post, Json, Router};
+use axum::{
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    routing::post,
+    Json, Router,
+};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde_json::{json, Value};
 use std::{
@@ -44,6 +49,7 @@ use std::{
     },
 };
 use tokio::net::TcpListener;
+use tracing::Instrument;
 
 #[derive(Default)]
 struct InMemoryEvidenceStore {
@@ -104,17 +110,33 @@ async fn spawn_mock_kms(signing_key: SigningKey) -> (String, [u8; 32], Arc<Atomi
     (format!("http://{addr}/sign"), pk, calls)
 }
 
-async fn spawn_mock_settlement_rail() -> String {
+type ObservedTraceHeaders = Arc<Mutex<Vec<(Option<String>, Option<String>)>>>;
+
+async fn spawn_mock_settlement_rail() -> (String, ObservedTraceHeaders) {
+    let observed: ObservedTraceHeaders = Arc::new(Mutex::new(Vec::new()));
+    let observed_srv = Arc::clone(&observed);
     let app = Router::new().route(
         "/settle",
-        post(|| async {
-            (
-                StatusCode::OK,
-                Json(json!({
-                    "rail_receipt_id": "rail-rcpt-001",
-                    "status": "settled"
-                })),
-            )
+        post(move |headers: HeaderMap| {
+            let observed = Arc::clone(&observed_srv);
+            async move {
+                let traceparent = headers
+                    .get("traceparent")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                let tracestate = headers
+                    .get("tracestate")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                observed.lock().unwrap().push((traceparent, tracestate));
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "rail_receipt_id": "rail-rcpt-001",
+                        "status": "settled"
+                    })),
+                )
+            }
         }),
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -122,7 +144,7 @@ async fn spawn_mock_settlement_rail() -> String {
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    format!("http://{addr}/settle")
+    (format!("http://{addr}/settle"), observed)
 }
 
 #[test]
@@ -197,9 +219,16 @@ async fn exec_adapter_rejects_protected_intents_and_routed_executor_enqueues_to_
 
 #[tokio::test(flavor = "current_thread")]
 async fn host_payment_executor_signs_receipt_via_kms_hsm_signer() {
+    static TELEMETRY_INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    TELEMETRY_INIT
+        .get_or_init(|| async {
+            let _ = arkhe_telemetry::init("arkhe-runtime-gated-broker-test", "info").await;
+        })
+        .await;
+
     let kms_key = SigningKey::from_bytes(&[42u8; 32]);
     let (kms_url, kms_pk, kms_calls) = spawn_mock_kms(kms_key).await;
-    let rail_url = spawn_mock_settlement_rail().await;
+    let (rail_url, rail_trace_headers) = spawn_mock_settlement_rail().await;
 
     let backend = Arc::new(HttpKmsBackend::new(kms_url, None).unwrap());
     let signer: Arc<dyn WerSigner> =
@@ -244,11 +273,56 @@ async fn host_payment_executor_signs_receipt_via_kms_hsm_signer() {
         checkout_sha256: [9u8; 32],
     };
 
+    let parent_trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let mut incoming_trace = HashMap::new();
+    incoming_trace.insert(
+        "traceparent".to_string(),
+        format!("00-{parent_trace_id}-00f067aa0ba902b7-01"),
+    );
+    incoming_trace.insert(
+        "tracestate".to_string(),
+        "arkhe=settlement-rail".to_string(),
+    );
+    let dispatch_span = tracing::info_span!("test.host_payment_executor.dispatch");
+    arkhe_telemetry::restore_parent(&dispatch_span, &incoming_trace);
+
     let receipt_bytes = executor
         .execute_payment_async(&intent, &execution)
+        .instrument(dispatch_span)
         .await
         .expect("KMS-signed payment receipt should succeed");
     assert_eq!(kms_calls.load(Ordering::SeqCst), 1);
+
+    {
+        let observed = rail_trace_headers.lock().unwrap();
+        assert_eq!(
+            observed.len(),
+            1,
+            "settlement rail deve receber exatamente 1 requisição"
+        );
+        let received_tp = observed[0]
+            .0
+            .as_deref()
+            .expect("settlement rail deve receber cabeçalho W3C traceparent");
+        let parts: Vec<&str> = received_tp.split('-').collect();
+        assert_eq!(
+            parts.len(),
+            4,
+            "traceparent W3C deve ter 4 segmentos, obtido: {received_tp}"
+        );
+        assert_eq!(parts[0], "00");
+        assert_eq!(
+            parts[1], parent_trace_id,
+            "traceparent no settlement rail deve preservar o trace_id pai, obtido: {received_tp}"
+        );
+        assert_eq!(parts[2].len(), 16);
+        assert_eq!(parts[3].len(), 2);
+        assert_eq!(
+            observed[0].1.as_deref(),
+            Some("arkhe=settlement-rail"),
+            "settlement rail deve receber cabeçalho W3C tracestate"
+        );
+    }
 
     let receipt: HostPaymentReceipt = serde_json::from_slice(&receipt_bytes).unwrap();
     let mut commit_bytes = Vec::new();
