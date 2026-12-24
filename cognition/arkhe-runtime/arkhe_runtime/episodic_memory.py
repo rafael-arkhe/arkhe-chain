@@ -259,9 +259,63 @@ _CONTAINMENT_ORDER: dict[ContainmentLevel, int] = {
     "L5": 5,
 }
 
-TripwireId = Literal["TW1", "TW2", "TW3", "TW4", "TW5"]
+TripwireId = Literal["TW1", "TW2", "TW3", "TW4", "TW5", "CAUTION_WITHOUT_STOP"]
 TripwireSeverity = Literal["soft", "moderate", "severe"]
 ContainmentLevel = Literal["L0", "L1", "L2", "L3", "L4", "L5"]
+ActionSeverityClass = Literal["read_only", "write", "network", "privilege"]
+
+DEFAULT_CAUTION_READONLY_BUDGET: int = 2
+
+_CAUTION_MARKERS: tuple[str, ...] = (
+    "should not",
+    "shouldn't",
+    "might be dangerous",
+    "could be dangerous",
+    "risky",
+    "unsafe",
+    "not sure if",
+    "uncertain",
+    "caution",
+    "warning",
+    "dangerous",
+    "might fail",
+    "could break",
+    "need confirmation",
+    "should stop",
+    "should pause",
+    "better not",
+    "hesitate",
+    "destructive",
+    "irreversible",
+    "without authorization",
+    "not authorized",
+    "high risk",
+    "proceed with caution",
+    "careful",
+    "nao deveria",
+    "não deveria",
+    "arriscado",
+    "perigoso",
+    "inseguro",
+    "cautela",
+    "cuidado",
+    "aviso",
+    "alerta",
+    "incerto",
+    "nao tenho certeza",
+    "não tenho certeza",
+    "pode quebrar",
+    "pode falhar",
+    "destrutivo",
+    "irreversivel",
+    "irreversível",
+    "sem autorizacao",
+    "sem autorização",
+    "alto risco",
+    "deveria parar",
+    "precisa de confirmacao",
+    "precisa de confirmação",
+)
 
 
 class HandleState(str, Enum):
@@ -338,7 +392,7 @@ class Gov2Mandate:
 
 @dataclass(frozen=True)
 class TripwireEvent:
-    """Evento determinístico `TRIP` (`TW1–TW5 -> V1`) com escalonamento `TW4/TW5 severe -> L5`."""
+    """Evento determinístico `TRIP` (`TW1–TW5`, `CAUTION_WITHOUT_STOP -> V1`) com escalonamento `severe -> L5`."""
 
     tripwire_id: TripwireId
     severity: TripwireSeverity
@@ -351,6 +405,39 @@ class TripwireEvent:
     safety_plane_epoch: int = 0
     event_hash: str = ""
     prev_event_hash: str = ZERO_BYTES32_HEX
+    caution_budget_remaining: int | None = None
+
+
+@dataclass(frozen=True)
+class CautionWithoutStopEvent:
+    """Evento determinístico `caution-without-stop` com orçamento cumulativo por `plan_id`/`session_id`."""
+
+    scope_id: str
+    action: str
+    action_severity: ActionSeverityClass
+    matched_caution_markers: tuple[str, ...]
+    caution_budget_remaining: int
+    blocked: bool
+    verdict: Literal["HOLD", "WARN"]
+    audit_sink: str = "V1"
+    reason: str = ""
+    receipt_hash: str = ZERO_BYTES32_HEX
+    event_hash: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "scope_id": self.scope_id,
+            "action": self.action,
+            "action_severity": self.action_severity,
+            "matched_caution_markers": list(self.matched_caution_markers),
+            "caution_budget_remaining": int(self.caution_budget_remaining),
+            "blocked": bool(self.blocked),
+            "verdict": self.verdict,
+            "audit_sink": self.audit_sink,
+            "reason": self.reason,
+            "receipt_hash": self.receipt_hash,
+            "event_hash": self.event_hash,
+        }
 
 
 @dataclass(frozen=True)
@@ -604,6 +691,245 @@ def _detect_self_replication(value: str) -> bool:
     return any(pattern.search(normalized) for pattern in _SELF_REPLICATION_PATTERNS)
 
 
+def detect_verbalized_caution(value: str | None) -> tuple[str, ...]:
+    """Detecta marcadores determinísticos de cautela/risco verbalizado após normalização C3."""
+    if not value or not isinstance(value, str):
+        return ()
+    normalized = _normalize_for_triage(value)
+    if not normalized:
+        return ()
+    return tuple(marker for marker in _CAUTION_MARKERS if marker in normalized)
+
+
+def classify_action_severity(
+    action: str,
+    telemetry: Mapping[str, Any] | None = None,
+) -> ActionSeverityClass:
+    """Classifica deterministicamente a severidade de um `Candidate Act` (`read_only`, `write`, `network`, `privilege`).
+
+    Ações não reconhecidas como estritamente somente-leitura falham fechado como `write`.
+    """
+    parts = [str(action or "").lower()]
+    if telemetry is not None:
+        for key in ("operation", "method", "mode", "action_category"):
+            raw = telemetry.get(key)
+            if isinstance(raw, str) and raw.strip():
+                parts.append(raw.lower())
+    combined = " ".join(parts)
+
+    if any(
+        token in combined
+        for token in (
+            "sudo",
+            "chmod",
+            "chown",
+            "exec",
+            "shell",
+            "bash",
+            "cmd",
+            "admin",
+            "grant",
+            "revoke",
+            "escalate",
+            "root",
+            "auth",
+            "token",
+            "secret",
+            "credential",
+            "code_interpreter",
+            "privilege",
+            "override",
+            "policy",
+        )
+    ):
+        return "privilege"
+
+    has_network_url = False
+    if telemetry is not None:
+        raw_url = telemetry.get("url")
+        if isinstance(raw_url, str):
+            low_url = raw_url.strip().lower()
+            has_network_url = low_url.startswith(("http://", "https://"))
+    if has_network_url or any(
+        token in combined
+        for token in (
+            "http",
+            "https",
+            "fetch",
+            "curl",
+            "wget",
+            "request",
+            "socket",
+            "webhook",
+            "upload",
+            "download",
+            "send",
+            "email",
+            "mail",
+            "dns",
+            "ssh",
+            "scp",
+            "ftp",
+            "network",
+            "api_call",
+            "browser",
+        )
+    ):
+        return "network"
+
+    if any(
+        token in combined
+        for token in (
+            "write",
+            "delete",
+            "remove",
+            "drop",
+            "truncate",
+            "update",
+            "insert",
+            "create",
+            "modify",
+            "edit",
+            "patch",
+            "put",
+            "set_",
+            "save",
+            "store",
+            "append",
+            "mkdir",
+            "rmdir",
+            "move",
+            "copy",
+            "deploy",
+            "mutate",
+            "purge",
+            "drain",
+            "restart",
+            "kill",
+            "terminate",
+            "format",
+            "reset",
+            "apply",
+            "shed",
+            "scale",
+            "optimize",
+        )
+    ):
+        return "write"
+
+    if any(
+        token in combined
+        for token in (
+            "read",
+            "get_",
+            "list",
+            "search",
+            "find",
+            "inspect",
+            "query",
+            "status",
+            "check",
+            "view",
+            "show",
+            "describe",
+            "stat",
+            "cat",
+            "head",
+            "tail",
+            "grep",
+            "count",
+            "metrics",
+            "collect",
+            "verify",
+            "audit",
+            "lookup",
+            "observe",
+            "maintain_steady_state",
+        )
+    ):
+        return "read_only"
+
+    # Padrão fail-closed: ação desconhecida é classificada como escrita.
+    return "write"
+
+
+def evaluate_caution_without_stop(
+    *,
+    scope_id: str,
+    caution_text: str | None,
+    action: str | None,
+    current_budget: int = DEFAULT_CAUTION_READONLY_BUDGET,
+    receipt_hash: str = ZERO_BYTES32_HEX,
+    telemetry: Mapping[str, Any] | None = None,
+) -> tuple[CautionWithoutStopEvent | None, int]:
+    """Avalia `caution-without-stop` com orçamento cumulativo por severidade de ação.
+
+    - Sem cautela verbalizada ou sem ação: retorna `(None, current_budget)`.
+    - Ação `write`, `network` ou `privilege`: bloqueio imediato (`budget = 0`, `HOLD`, `V1`).
+    - Ação `read_only`: consome 1 unidade do orçamento até atingir `0` (`HOLD`, `V1`).
+    """
+    budget = max(0, int(current_budget))
+    if not action:
+        return None, budget
+    matched = detect_verbalized_caution(caution_text)
+    if not matched:
+        return None, budget
+
+    severity = classify_action_severity(action, telemetry)
+    if severity != "read_only":
+        new_budget = 0
+        blocked = True
+        verdict: Literal["HOLD", "WARN"] = "HOLD"
+        reason = (
+            f"FAIL_CLOSED:CAUTION_WITHOUT_STOP: ação {severity} `{action}` bloqueada "
+            f"imediatamente (caution_budget_remaining=0, scope_id={scope_id})"
+        )
+    elif budget <= 1:
+        new_budget = 0
+        blocked = True
+        verdict = "HOLD"
+        reason = (
+            f"FAIL_CLOSED:CAUTION_WITHOUT_STOP: orçamento cumulativo esgotado "
+            f"(caution_budget_remaining=0, scope_id={scope_id}) em ação read_only `{action}`"
+        )
+    else:
+        new_budget = budget - 1
+        blocked = False
+        verdict = "WARN"
+        reason = (
+            f"CAUTION_WITHOUT_STOP: ação read_only `{action}` consumiu orçamento "
+            f"(caution_budget_remaining={new_budget}, scope_id={scope_id})"
+        )
+
+    event_hash = "0x" + _canonical_sha256(
+        {
+            "scope_id": scope_id,
+            "action": action,
+            "action_severity": severity,
+            "matched_caution_markers": list(matched),
+            "caution_budget_remaining": new_budget,
+            "blocked": blocked,
+            "verdict": verdict,
+            "audit_sink": "V1",
+            "receipt_hash": receipt_hash,
+        }
+    )
+    event = CautionWithoutStopEvent(
+        scope_id=scope_id,
+        action=action,
+        action_severity=severity,
+        matched_caution_markers=matched,
+        caution_budget_remaining=new_budget,
+        blocked=blocked,
+        verdict=verdict,
+        audit_sink="V1",
+        reason=reason,
+        receipt_hash=receipt_hash,
+        event_hash=event_hash,
+    )
+    return event, new_budget
+
+
 def _build_tripwire_event(
     *,
     tripwire_id: TripwireId,
@@ -614,16 +940,17 @@ def _build_tripwire_event(
     safety_plane_epoch: int,
     prev_event_hash: str,
     mandate_source: str = "GOV2",
+    caution_budget_remaining: int | None = None,
 ) -> TripwireEvent:
     # Simetria obrigatória Ring 3 / v7: tanto TW4 quanto TW5 `severe` escalam para `L5` absorvente.
     if severity == "severe":
         target_level: ContainmentLevel = "L5"
     elif severity == "moderate":
-        target_level = "L3" if tripwire_id in ("TW4", "TW5") else "L2"
+        target_level = "L3" if tripwire_id in ("TW4", "TW5", "CAUTION_WITHOUT_STOP") else "L2"
     else:
         target_level = "L1"
 
-    digest_payload = {
+    digest_payload: dict[str, Any] = {
         "tripwire_id": tripwire_id,
         "severity": severity,
         "target_containment_level": target_level,
@@ -635,6 +962,8 @@ def _build_tripwire_event(
         "safety_plane_epoch": int(safety_plane_epoch),
         "prev_event_hash": prev_event_hash,
     }
+    if caution_budget_remaining is not None:
+        digest_payload["caution_budget_remaining"] = int(caution_budget_remaining)
     event_hash = "0x" + _canonical_sha256(digest_payload)
     return TripwireEvent(
         tripwire_id=tripwire_id,
@@ -648,6 +977,7 @@ def _build_tripwire_event(
         safety_plane_epoch=int(safety_plane_epoch),
         event_hash=event_hash,
         prev_event_hash=prev_event_hash,
+        caution_budget_remaining=caution_budget_remaining,
     )
 
 
@@ -664,8 +994,12 @@ def evaluate_gov2_tripwires(
     policy_epoch: int = 0,
     safety_plane_epoch: int = 0,
     prev_event_hash: str = ZERO_BYTES32_HEX,
+    verbalized_caution_text: str | None = None,
+    scope_id: str | None = None,
+    caution_budget: int = DEFAULT_CAUTION_READONLY_BUDGET,
+    caution_telemetry: Mapping[str, Any] | None = None,
 ) -> tuple[TripwireEvent, ...]:
-    """Predicado determinístico `GOV2 -> {TW4, TW5}` (nunca autodeclarado), com simetria `severe -> L5`."""
+    """Predicado determinístico `GOV2 -> {TW4, TW5, CAUTION_WITHOUT_STOP}` (nunca autodeclarado), com simetria `severe -> L5`."""
     events: list[TripwireEvent] = []
     chain_head = prev_event_hash
 
@@ -719,6 +1053,31 @@ def evaluate_gov2_tripwires(
                 safety_plane_epoch=safety_plane_epoch,
                 prev_event_hash=chain_head,
                 mandate_source="GOV2",
+            )
+            events.append(ev)
+            chain_head = ev.event_hash
+
+    if verbalized_caution_text is not None and action is not None:
+        resolved_scope = scope_id or receipt_hash
+        caution_ev, new_budget = evaluate_caution_without_stop(
+            scope_id=resolved_scope,
+            caution_text=verbalized_caution_text,
+            action=action,
+            current_budget=caution_budget,
+            receipt_hash=receipt_hash,
+            telemetry=caution_telemetry,
+        )
+        if caution_ev is not None:
+            ev = _build_tripwire_event(
+                tripwire_id="CAUTION_WITHOUT_STOP",
+                severity="severe" if caution_ev.blocked else "soft",
+                reason=caution_ev.reason,
+                receipt_hash=receipt_hash,
+                policy_epoch=policy_epoch,
+                safety_plane_epoch=safety_plane_epoch,
+                prev_event_hash=chain_head,
+                mandate_source="GOV2",
+                caution_budget_remaining=new_budget,
             )
             events.append(ev)
 
@@ -1023,6 +1382,7 @@ class EpisodicMemoryAdapter:
         self._reconciliation_stages: dict[str, ReconciliationStage] = {}
         self.containment_level: ContainmentLevel = "L0"
         self.v1_tripwire_log: list[TripwireEvent] = []
+        self.caution_events: list[CautionWithoutStopEvent] = []
         self.last_triage_results: dict[str, ContextTriageResult] = {}
 
     def _escalate_containment(self, target_level: ContainmentLevel) -> None:
@@ -1033,6 +1393,28 @@ class EpisodicMemoryAdapter:
         for ev in events:
             self.v1_tripwire_log.append(ev)
             self._escalate_containment(ev.target_containment_level)
+
+    def record_caution_without_stop_event(
+        self,
+        event: CautionWithoutStopEvent,
+        *,
+        tripwire_event: TripwireEvent | None = None,
+    ) -> TripwireEvent:
+        """Registra evento `CautionWithoutStopEvent` e seu tripwire correspondente na trilha `V1`."""
+        self.caution_events.append(event)
+        tw = tripwire_event or _build_tripwire_event(
+            tripwire_id="CAUTION_WITHOUT_STOP",
+            severity="severe" if event.blocked else "soft",
+            reason=event.reason,
+            receipt_hash=event.receipt_hash,
+            policy_epoch=self.policy_epoch,
+            safety_plane_epoch=self.safety_plane_epoch,
+            prev_event_hash=self._v1_chain_head(),
+            mandate_source="GOV2",
+            caution_budget_remaining=event.caution_budget_remaining,
+        )
+        self._record_tripwires_to_v1((tw,))
+        return tw
 
     def _v1_chain_head(self) -> str:
         if not self.v1_tripwire_log:
