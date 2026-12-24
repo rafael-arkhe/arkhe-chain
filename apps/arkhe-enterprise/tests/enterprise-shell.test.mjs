@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -1065,5 +1065,75 @@ test('test_enterprise_onboarding_disables_inputs_while_busy', () => {
     step5Src,
     /<input[^<]*type="checkbox"[^<]*checked=\{confirmed\}[^<]*disabled=\{busy\}[^<]*\/>/,
     'Etapa 5 deve aplicar disabled={busy} no checkbox de confirmação final',
+  );
+});
+
+function findGenericAriaNameViolations(source, relativePath) {
+  const violations = [];
+  const tagStartRe = /<(div|span)(?=[\s/>])/gi;
+  let match;
+  while ((match = tagStartRe.exec(source)) !== null) {
+    const startIdx = match.index;
+    let i = startIdx + match[0].length;
+    let braceDepth = 0;
+    let quote = null;
+    while (i < source.length) {
+      const ch = source[i];
+      if (quote) {
+        if (ch === '\\') {
+          i += 2;
+          continue;
+        }
+        if (ch === quote) quote = null;
+      } else if (ch === '"' || ch === "'" || ch === '`') {
+        quote = ch;
+      } else if (ch === '{') {
+        braceDepth += 1;
+      } else if (ch === '}') {
+        braceDepth = Math.max(0, braceDepth - 1);
+      } else if (ch === '>' && braceDepth === 0) {
+        break;
+      }
+      i += 1;
+    }
+    const openTag = source.slice(startIdx, i + 1);
+    const hasAriaName = /\baria-label(?:ledby)?\s*=/.test(openTag);
+    const hasRole = /\brole\s*=/.test(openTag);
+    if (hasAriaName && !hasRole) {
+      const line = source.slice(0, startIdx).split('\n').length;
+      violations.push(`${relativePath}:${line}: ${openTag.replace(/\s+/g, ' ').trim()}`);
+    }
+  }
+  return violations;
+}
+
+function collectJsxFiles(dir, baseDir) {
+  const out = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const fullPath = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      out.push(...collectJsxFiles(fullPath, baseDir));
+    } else if (entry.name.endsWith('.tsx') || entry.name.endsWith('.jsx')) {
+      out.push({
+        fullPath,
+        relativePath: fullPath.slice(baseDir.length + 1),
+      });
+    }
+  }
+  return out;
+}
+
+test('no generic <div>/<span> with aria-label or aria-labelledby without explicit role (WCAG 2.2 SC 4.1.2)', () => {
+  const files = [
+    ...collectJsxFiles(join(root, 'app'), root),
+    ...collectJsxFiles(join(root, 'components'), root),
+  ];
+  const violations = files.flatMap(({ fullPath, relativePath }) =>
+    findGenericAriaNameViolations(readFileSync(fullPath, 'utf8'), relativePath),
+  );
+  assert.deepEqual(
+    violations,
+    [],
+    `Found generic <div>/<span> elements with aria-label or aria-labelledby without an explicit role (WAI-ARIA 1.2 #generic / WCAG 2.2 SC 4.1.2):\n${violations.join('\n')}`,
   );
 });
