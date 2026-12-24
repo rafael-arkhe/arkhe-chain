@@ -390,6 +390,23 @@ class ExternalReceiptOutcome(str, Enum):
     FAILED = "failed"
 
 
+class OversightAmplificationProtocol(str, Enum):
+    """Protocolos canônicos suportados para amplificação de supervisão escalável."""
+
+    DEBATE = "DEBATE"
+    RECURSIVE_DECOMPOSITION = "RECURSIVE_DECOMPOSITION"
+    FORMAL_LEAN_ORACLE = "FORMAL_LEAN_ORACLE"
+    HUMAN_QUORUM = "HUMAN_QUORUM"
+
+
+class ScalableOversightVerdict(str, Enum):
+    """Veredito determinístico fail-closed emitido pelo `ScalableOversightGate`."""
+
+    ALLOW = "ALLOW"
+    HOLD = "HOLD"
+    ESCALATE_HUMAN_QUORUM = "ESCALATE_HUMAN_QUORUM"
+
+
 class OperationalGovernanceError(ExperimentContractError):
     """Erro base fail-closed da Governança Operacional Integrada (Fase F5)."""
 
@@ -442,6 +459,19 @@ class AgiToAsiTransitionError(CapabilityViolationError):
     ) -> None:
         super().__init__(message, reason=reason, invariant=invariant)
         self.missing_preconditions: tuple[str, ...] = tuple(missing_preconditions)
+
+
+class ScalableOversightError(CapabilityViolationError):
+    """Violação fail-closed de cadeia meta-supervisora ou portão de supervisão escalável (`INV-ARKHE-02`)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "scalable_oversight_violation",
+        invariant: str = "F0-I07",
+    ) -> None:
+        super().__init__(message, reason=reason, invariant=invariant)
 
 
 class ActionGateRejectedError(OperationalGovernanceError):
@@ -865,6 +895,134 @@ class OperationalEnvelope:
         if self.aaca_algorithm_id is not None:
             payload["aaca_algorithm_id"] = self.aaca_algorithm_id
         return sha256_canonical(payload)
+
+
+@dataclass(frozen=True)
+class SupervisorOversightRecord:
+    """Registro imutável de um elo da cadeia meta-supervisora (inteiros `bps`, `INV-ARKHE-02`)."""
+
+    supervisor_id: str
+    overseen_by_id: str
+    oversight_tier: int
+    evaluator_capability_bps: int
+    constitutional_root_id: str
+    policy_validation_digest: str
+    recorded_at_ms: int
+
+    def canonical_payload(self) -> dict[str, Any]:
+        """Serializa este elo meta-supervisor em forma canônica determinística."""
+        raise NotImplementedError
+
+
+@dataclass(frozen=True)
+class MetaSupervisionChain:
+    """Cadeia ordenada e estritamente acíclica de meta-supervisão ancorada em raiz constitucional/humana."""
+
+    records: tuple[SupervisorOversightRecord, ...]
+
+    def canonical_payload(self) -> dict[str, Any]:
+        """Serializa a cadeia meta-supervisora em forma canônica determinística."""
+        raise NotImplementedError
+
+    def chain_digest(self) -> str:
+        """Retorna o digest SHA-256 sobre `jcs_canonical_bytes` da cadeia meta-supervisora."""
+        raise NotImplementedError
+
+    def effective_evaluator_capability_bps(self) -> int:
+        """Retorna a capacidade inteira em `bps` do avaliador primário da cadeia."""
+        raise NotImplementedError
+
+    def validate(
+        self,
+        *,
+        root_policy: RootPolicy | None = None,
+        constitutional_roots: Sequence[str] = (),
+        verified_human_quorum_roots: Sequence[str] = (),
+    ) -> str:
+        """Valida aciclicidade estrita e ancoragem em raiz constitucional/humana, retornando o digest JCS."""
+        raise NotImplementedError
+
+
+@dataclass(frozen=True)
+class OversightAmplificationProof:
+    """Prova verificável de protocolo de amplificação de supervisão escalável (inteiros `bps`, `INV-ARKHE-02`)."""
+
+    protocol: OversightAmplificationProtocol
+    amplified_oversight_bps: int
+    evidence_digest: str
+    chain_digest: str
+    verifier_id: str
+    recorded_at_ms: int
+    proof_digest: str
+
+    def canonical_payload(self) -> dict[str, Any]:
+        """Serializa a prova de amplificação em forma canônica determinística."""
+        raise NotImplementedError
+
+    def expected_proof_digest(self) -> str:
+        """Calcula o digest SHA-256 sobre `jcs_canonical_bytes` esperado para esta prova."""
+        raise NotImplementedError
+
+    def verify_digest(self, *, expected_chain_digest: str | None = None) -> bool:
+        """Verifica deterministicamente o digest da prova e o vínculo à cadeia meta-supervisora."""
+        raise NotImplementedError
+
+    @classmethod
+    def create(
+        cls,
+        *,
+        protocol: OversightAmplificationProtocol,
+        amplified_oversight_bps: int,
+        evidence_digest: str,
+        chain_digest: str,
+        verifier_id: str,
+        recorded_at_ms: int,
+    ) -> OversightAmplificationProof:
+        """Constrói uma prova de amplificação com `proof_digest` JCS canônico determinístico."""
+        raise NotImplementedError
+
+
+@dataclass(frozen=True)
+class ScalableOversightDecision:
+    """Recibo imutável da decisão fail-closed emitida pelo `ScalableOversightGate`."""
+
+    approved: bool
+    verdict: ScalableOversightVerdict
+    model_capability_bps: int
+    evaluator_capability_bps: int | None
+    amplified_oversight_bps: int | None
+    amplification_protocol: OversightAmplificationProtocol | None
+    constitutional_root_id: str | None
+    chain_digest: str
+    reason: str
+    amplification_proof_digest: str | None = None
+    decision_digest: str = ""
+
+    def canonical_payload(self) -> dict[str, Any]:
+        """Serializa o recibo da decisão de supervisão escalável em forma canônica determinística."""
+        raise NotImplementedError
+
+
+@dataclass(frozen=True)
+class ScalableOversightGate:
+    """Portão fail-closed de supervisão escalável (`INV-ARKHE-02`, `F0-I07`)."""
+
+    root_policy: RootPolicy | None = None
+    supported_protocols: frozenset[OversightAmplificationProtocol] = frozenset(
+        OversightAmplificationProtocol
+    )
+
+    def evaluate(
+        self,
+        model_capability_bps: int,
+        chain: MetaSupervisionChain | None,
+        amplification_proof: OversightAmplificationProof | None = None,
+        *,
+        root_policy: RootPolicy | None = None,
+        verified_human_quorum_roots: Sequence[str] = (),
+    ) -> ScalableOversightDecision:
+        """Avalia em modo fail-closed a capacidade do modelo frente à cadeia meta-supervisora."""
+        raise NotImplementedError
 
 
 @dataclass(frozen=True)
