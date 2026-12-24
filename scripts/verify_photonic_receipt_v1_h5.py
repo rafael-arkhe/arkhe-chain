@@ -43,8 +43,7 @@ ALLOWED_IETF_PROFILES = frozenset(
     {
         "IETF-204",
         "IETF-205",
-        "IETF-204/205/Optical-Lane",
-        "Optical-Lane",
+        "Optical-Lane-Activation",
     }
 )
 ALLOWED_ACT_TYPES = frozenset(
@@ -101,6 +100,7 @@ DESCRIPTOR_REQUIRED_KEYS = frozenset(
     {
         "act_id",
         "act_type",
+        "ietf_profile",
         "package_id",
         "chiplet_id",
         "lane_id",
@@ -856,7 +856,7 @@ def verify_photonic_bundle(
     if not ok_sub or errors:
         return _fail_verdict(errors, checks_passed, bundle_schema, bundle_digest)
 
-    # 1. Validar os 15 campos obrigatórios do OpticalCandidateAct e re-derivar act_digest.
+    # 1. Validar os 16 campos obrigatórios do OpticalCandidateAct e re-derivar act_digest.
     for str_field in (
         "act_id",
         "package_id",
@@ -871,6 +871,14 @@ def verify_photonic_bundle(
             errors.append(f"FAIL_CLOSED: descriptor.{str_field} inválido ou não normalizado NFC")
     if descriptor["act_type"] not in ALLOWED_ACT_TYPES:
         errors.append(f"FAIL_CLOSED: descriptor.act_type inválido '{descriptor['act_type']}'")
+    if descriptor["ietf_profile"] not in ALLOWED_IETF_PROFILES:
+        errors.append(
+            f"FAIL_CLOSED: descriptor.ietf_profile inválido '{descriptor['ietf_profile']}'"
+        )
+    elif descriptor["ietf_profile"] != bundle["profile"]:
+        errors.append(
+            f"FAIL_CLOSED: bundle.profile '{bundle['profile']}' diverge de descriptor.ietf_profile '{descriptor['ietf_profile']}'"
+        )
     if descriptor["revocation_state"] != "ACTIVE":
         errors.append(
             f"FAIL_CLOSED: descriptor.revocation_state deve ser 'ACTIVE' (recebido '{descriptor['revocation_state']}')"
@@ -1202,6 +1210,7 @@ def verify_bundle_json_text(
 
 
 def _build_valid_self_test_bundle(
+    ietf_profile: str = "Optical-Lane-Activation",
     *,
     seed: bytes | None = None,
     freshness_ns: int = 9_950_000_000,
@@ -1212,6 +1221,7 @@ def _build_valid_self_test_bundle(
     descriptor = {
         "act_id": "act-activate-1tbps-link-001",
         "act_type": "ACTIVATE_OPTICAL_LINK",
+        "ietf_profile": ietf_profile,
         "package_id": "pkg-cpo-01",
         "chiplet_id": "chiplet-tfln-01",
         "lane_id": "lane-1tbps-0",
@@ -1314,7 +1324,7 @@ def _build_valid_self_test_bundle(
 
     bundle: dict[str, Any] = {
         "schema": PHOTONIC_H5_BUNDLE_SCHEMA,
-        "profile": "IETF-204/205/Optical-Lane",
+        "profile": ietf_profile,
         "descriptor": descriptor,
         "finality_receipt": receipt,
         "gnmi_evidence": gnmi,
@@ -1341,11 +1351,35 @@ class TestVerifyPhotonicReceiptV1H5(unittest.TestCase):
     """Autotestes independentes (positivos e negativos fail-closed) do verificador fotônico H5."""
 
     def test_accepts_valid_h5_bundle(self) -> None:
-        bundle = _build_valid_self_test_bundle()
-        verdict = verify_photonic_bundle(bundle, trusted_public_key_hex=bundle["public_key_hex"])
-        self.assertEqual(verdict["status"], "PASS", verdict)
-        self.assertEqual(verdict["errors"], [])
-        self.assertEqual(verdict["rejection_codes"], [])
+        for profile in sorted(ALLOWED_IETF_PROFILES):
+            bundle = _build_valid_self_test_bundle(ietf_profile=profile)
+            verdict = verify_photonic_bundle(
+                bundle, trusted_public_key_hex=bundle["public_key_hex"]
+            )
+            self.assertEqual(verdict["status"], "PASS", verdict)
+            self.assertEqual(verdict["errors"], [])
+            self.assertEqual(verdict["rejection_codes"], [])
+
+    def test_rejects_legacy_static_or_mismatched_ietf_profile(self) -> None:
+        # Rejeita string estática legada "IETF-204/205/Optical-Lane"
+        b_legacy = _build_valid_self_test_bundle()
+        b_legacy["profile"] = "IETF-204/205/Optical-Lane"
+        self.assertEqual(
+            verify_photonic_bundle(b_legacy, trusted_public_key_hex=b_legacy["public_key_hex"])[
+                "status"
+            ],
+            "FAIL_CLOSED",
+        )
+
+        # Rejeita divergência entre bundle.profile e descriptor.ietf_profile
+        b_mismatch = _build_valid_self_test_bundle(ietf_profile="IETF-204")
+        b_mismatch["profile"] = "IETF-205"
+        self.assertEqual(
+            verify_photonic_bundle(b_mismatch, trusted_public_key_hex=b_mismatch["public_key_hex"])[
+                "status"
+            ],
+            "FAIL_CLOSED",
+        )
 
     def test_rejects_missing_or_invalid_trusted_pubkey(self) -> None:
         bundle = _build_valid_self_test_bundle()
