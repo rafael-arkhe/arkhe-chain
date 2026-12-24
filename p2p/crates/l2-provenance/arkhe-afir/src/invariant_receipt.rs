@@ -463,8 +463,13 @@ pub fn validate_aaca_evidence_binding(
 
     match &binding.formal_proof {
         Some(proof) => {
-            if proof.property_id.trim().is_empty() {
+            if proof.property_id.is_empty() {
                 return Err(AacaReceiptError::EmptyPropertyId);
+            }
+            if proof.property_id != proof.property_id.trim() {
+                return Err(AacaReceiptError::NonCanonicalPropertyId {
+                    property_id: proof.property_id.clone(),
+                });
             }
             if proof.assumptions_digest == [0u8; 32] {
                 return Err(AacaReceiptError::ZeroAssumptionsDigest);
@@ -516,9 +521,8 @@ pub fn compute_aaca_inference_root(
     match &binding.formal_proof {
         Some(proof) => {
             hasher.update(&[1u8]);
-            let trimmed_prop = proof.property_id.trim();
-            hasher.update(&(trimmed_prop.len() as u32).to_be_bytes());
-            hasher.update(trimmed_prop.as_bytes());
+            hasher.update(&(proof.property_id.len() as u32).to_be_bytes());
+            hasher.update(proof.property_id.as_bytes());
             hasher.update(&proof.assumptions_digest);
             hasher.update(&proof.artifact_hash);
             hasher.update(&proof.proof_digest);
