@@ -295,3 +295,229 @@ def test_f02_cross_verifier_fails_closed_on_single_byte_divergence_and_incomplet
     # 3. Mesmo verifier_id não pode ser comparado consigo mesmo
     with pytest.raises(ValueError, match="independentes"):
         comparator.compare_verifiers(verifier, verifier)
+
+
+def test_f02_validates_all_five_aaca_f0_v1_schema_contracts_with_parity() -> None:
+    """Comprova que os verificadores F0.2 validam diretamente os 5 contratos de
+    `schemas/aaca/aaca-f0.v1.schema.json` (`P_v1`, `exit_status`, `BootstrapManifest`,
+    `CauseResolutionEvent`, `AlgorithmCardV1`) e rejeitam o formato legado.
+    """
+    import json
+
+    from arkhe_runtime.aaca_f02_verifier import AACA_F00_SCHEMA_ID
+
+    assert AACA_F00_SCHEMA_ID == "https://arkhe.dev/schemas/aaca/aaca-f0.v1.schema.json"
+
+    verifiers: list[F02VerifierProtocol] = [
+        PythonReferenceF02Verifier(),
+        IsolatedCleanRoomF02Verifier(),
+    ]
+    rust_bin = discover_rust_f02_cli_binary()
+    if rust_bin is not None:
+        verifiers.append(RustIndependentF02Verifier(rust_bin))
+
+    hex_a = "a" * 64
+    hex_b = "b" * 64
+    hex_c = "c" * 64
+    sig_d = "d" * 128
+    sample_uuid = "123e4567-e89b-42d3-a456-426614174000"
+    sample_utc = "2026-12-24T12:00:00Z"
+
+    valid_contracts: dict[str, dict[str, object]] = {
+        "P_v1": {
+            "schema_version": "arkhe.aaca.p.v1",
+            "manifest_id": sample_uuid,
+            "spec_ref": "AACA-F0.1",
+            "spec_version": "v2.2.16-R5",
+            "subject_digest": {
+                "subject_type": "evidence_artifact",
+                "domain_tag": "AACA:SUBJECT:EVIDENCE_ARTIFACT:v1",
+                "algorithm": "SHA-256",
+                "digest_hex": hex_a,
+            },
+            "canonicalization": {
+                "unicode_version": "15.0.0",
+                "normalization_form": "NFC",
+                "json_canonicalization": "RFC8785",
+                "ucd_projection_sha256": "4ac0340e6d163db285c99178b365193115df0cb0ed5167bc506adf9a138ae02d",
+            },
+            "artifacts": [
+                {
+                    "artifact_id": "art-1",
+                    "media_type": "application/json",
+                    "subject_digest": {
+                        "subject_type": "formal_proof",
+                        "domain_tag": "AACA:SUBJECT:FORMAL_PROOF:v1",
+                        "algorithm": "SHA-256",
+                        "digest_hex": hex_b,
+                    },
+                    "byte_length": 512,
+                }
+            ],
+            "merkle_anchor": {
+                "rfc": "RFC9162",
+                "tree_size": 9,
+                "leaf_index": 8,
+                "root_hash": "269d76a7b41d32cf5b5b99dd40945e058eac3025d5fcdeb84373c47318741050",
+            },
+            "producer_id": "arkhe-emitter",
+            "created_at_utc": sample_utc,
+        },
+        "exit_status_ok": {
+            "schema_version": "arkhe.aaca.exit-status.v1",
+            "status": "OK",
+            "exit_code": 0,
+            "predicates_passed": [f"P{i}" for i in range(1, 14)],
+            "subject_digest": {
+                "subject_type": "evidence_artifact",
+                "domain_tag": "AACA:SUBJECT:EVIDENCE_ARTIFACT:v1",
+                "algorithm": "SHA-256",
+                "digest_hex": hex_a,
+            },
+            "evaluated_at_utc": sample_utc,
+        },
+        "exit_status_rejected": {
+            "schema_version": "arkhe.aaca.exit-status.v1",
+            "status": "REJECTED",
+            "exit_code": 22,
+            "failed_predicate": "P2",
+            "rejection_code": "ERR_B22_P02_NFC_REQUIRED",
+            "detail": "String não normalizada em NFC.",
+            "subject_digest": {
+                "subject_type": "evidence_artifact",
+                "domain_tag": "AACA:SUBJECT:EVIDENCE_ARTIFACT:v1",
+                "algorithm": "SHA-256",
+                "digest_hex": hex_a,
+            },
+            "evaluated_at_utc": sample_utc,
+        },
+        "BootstrapManifest": {
+            "schema_version": "arkhe.aaca.bootstrap-manifest.v1",
+            "manifest_id": sample_uuid,
+            "subject_digest": {
+                "subject_type": "bootstrap_bundle",
+                "domain_tag": "AACA:SUBJECT:BOOTSTRAP_BUNDLE:v1",
+                "algorithm": "SHA-256",
+                "digest_hex": hex_a,
+            },
+            "preimage_framing": {
+                "protocol": "AACA-F0.1",
+                "block": "B26",
+                "domain_tag": "AACA-F0.1:BOOTSTRAP_MANIFEST:v1",
+                "length_prefix_encoding": "LP32_BE",
+            },
+            "ed25519": {
+                "algorithm": "Ed25519",
+                "key_id": "bootstrap-key-01",
+                "public_key_hex": hex_b,
+                "signature_hex": sig_d,
+                "signed_at_utc": sample_utc,
+            },
+            "availability": {
+                "status": "AVAILABLE",
+                "min_quorum": 2,
+                "reachable_mirrors": 2,
+                "mirrors": [
+                    "https://m1.arkhe.dev/bootstrap.json",
+                    "https://m2.arkhe.dev/bootstrap.json",
+                ],
+                "checked_at_utc": sample_utc,
+                "ttl_seconds": 3600,
+            },
+        },
+        "CauseResolutionEvent": {
+            "schema_version": "arkhe.aaca.cause-resolution-event.v1",
+            "event_id": sample_uuid,
+            "cause_id": "cause-tc236-1",
+            "immutable": True,
+            "introduced_index": 4,
+            "resolved_index": 5,
+            "causal_delta": 1,
+            "tree_size": 9,
+            "subject_digest": {
+                "subject_type": "cause_event",
+                "domain_tag": "AACA:SUBJECT:CAUSE_EVENT:v1",
+                "algorithm": "SHA-256",
+                "digest_hex": hex_a,
+            },
+            "prev_state_root": hex_b,
+            "transition_digest": hex_c,
+            "recorded_at_utc": sample_utc,
+        },
+        "AlgorithmCardV1": {
+            "schema_version": "arkhe.aaca.algorithm-card.v1",
+            "algorithm_id": "A3",
+            "family": "F1",
+            "admission_gate": "A-G2",
+            "subject_digest": {
+                "subject_type": "algorithm_card",
+                "domain_tag": "AACA:SUBJECT:ALGORITHM_CARD:v1",
+                "algorithm": "SHA-256",
+                "digest_hex": hex_a,
+            },
+            "problem_class": "classificacao_binaria",
+            "inductive_bias": "fronteira_linear_l2",
+            "invariant_derivation": "X^T(y-p)=0",
+            "failure_modes": ["separacao_perfeita"],
+            "adversarial_test": {
+                "test_name": "test_a3_ablation",
+                "mechanism_removed": "auto_l2",
+                "expected_failure": "divergencia",
+            },
+            "impossibility_bound": {
+                "kind": "VC",
+                "statement": "VC = d + 1",
+                "sample_complexity_condition": "n >= O(d/eps^2)",
+            },
+        },
+    }
+
+    for name, doc in valid_contracts.items():
+        raw = json.dumps(doc).encode("utf-8")
+        results = [v.canonicalize_json_bytes(raw, validate_f00_schema=True) for v in verifiers]
+        assert all(r.ok for r in results), f"Contrato válido {name} rejeitado: {results}"
+        assert len(set(results)) == 1, f"Divergência entre verificadores para {name}: {results}"
+
+    # Vetores inválidos (incluindo formato legado) devem falhar fechado em todos os verificadores
+    invalid_docs: list[tuple[str, dict[str, object]]] = [
+        (
+            "legacy_schema_rejected",
+            {"schema": "arkhe-evidence-aaca-algorithmic-competence/v1", "authority": False},
+        ),
+        (
+            "p_v1_with_classification",
+            {**valid_contracts["P_v1"], "classification": "CONFIRMED"},
+        ),
+        (
+            "exit_status_mismatched_bijection",
+            {
+                **valid_contracts["exit_status_rejected"],
+                "rejection_code": "ERR_B22_P01_INVALID_UTF8",
+            },
+        ),
+        (
+            "bootstrap_available_zero_mirrors",
+            {
+                **valid_contracts["BootstrapManifest"],
+                "availability": {
+                    **valid_contracts["BootstrapManifest"]["availability"],  # type: ignore[dict-item]
+                    "reachable_mirrors": 0,
+                },
+            },
+        ),
+        (
+            "cause_resolution_tc236a_equal_index",
+            {**valid_contracts["CauseResolutionEvent"], "introduced_index": 5, "resolved_index": 5},
+        ),
+        (
+            "algorithm_card_with_epistemic_state",
+            {**valid_contracts["AlgorithmCardV1"], "epistemic_state": "FORMALLY_VERIFIED"},
+        ),
+    ]
+
+    for label, doc in invalid_docs:
+        raw = json.dumps(doc).encode("utf-8")
+        results = [v.canonicalize_json_bytes(raw, validate_f00_schema=True) for v in verifiers]
+        assert all(
+            (not r.ok) and r.rejection_code == "ERR_F00_SCHEMA_VIOLATION" for r in results
+        ), f"Vetor inválido {label} deveria falhar fechado em todos os verificadores: {results}"

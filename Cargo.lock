@@ -1656,9 +1656,11 @@ dependencies = [
  "arkhe-openclaw",
  "arkhe-p2p-core",
  "arkhe-petals-adapter",
+ "arkhe-platform",
  "arkhe-spice",
  "arkhe-test-utils",
  "blake3",
+ "chrono",
  "ed25519-dalek",
  "hex",
  "k256",
@@ -8486,6 +8488,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e57fef6bc5981e38c2ce2d63bfa546861309f875b8a75f092d1d54ae2d64f266"
 dependencies = [
  "siphasher",
+]
+
+[[package]]
+name = "photonic-h5-verifier"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "ed25519-dalek",
+ "serde_json",
 ]
 
 [[package]]

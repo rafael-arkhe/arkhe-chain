@@ -649,6 +649,8 @@ pub enum MmrLeafKind {
     ResolutionRecord,
     /// Envelope canônico de evidência fotônica ou escalonamento Ring 6 (V1/H5).
     PhotonicEvidence,
+    /// Evento de escalonamento de tripwire `pre-FEC BER` (`PHOT-I12`) para `L2`/`L3`/`Ring6`.
+    PhotonicTripwireEscalation,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

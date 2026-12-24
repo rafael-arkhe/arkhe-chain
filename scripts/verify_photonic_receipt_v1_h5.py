@@ -19,6 +19,7 @@ ou violação de invariante resulta em veredito ``FAIL_CLOSED`` e código de sa�
 from __future__ import annotations
 
 import argparse
+import hashlib
 import hmac
 import json
 import re
@@ -28,12 +29,6 @@ import unicodedata
 import unittest
 from pathlib import Path
 from typing import Any
-
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric.ed25519 import (
-    Ed25519PrivateKey,
-    Ed25519PublicKey,
-)
 
 PHOTONIC_H5_BUNDLE_SCHEMA = "arkhe-photonic-h5-bundle/v1"
 EXTERNAL_VERDICT_SCHEMA = "arkhe-photonic-h5-verification-verdict/v1"
@@ -633,7 +628,155 @@ def bundle_unsigned_cbor_bytes(bundle: dict[str, Any]) -> bytes:
     return akg_cbor_encode(unsigned)
 
 
-def verify_bundle_dict(bundle: Any) -> dict[str, Any]:
+# ---------------------------------------------------------------------------
+# Ed25519 puro em Python (RFC 8032) — zero dependências externas
+# ---------------------------------------------------------------------------
+
+_ED25519_P = (1 << 255) - 19
+_ED25519_L = (1 << 252) + 27742317777372353535851937790883648493
+_ED25519_D = (-121665 * pow(121666, -1, _ED25519_P)) % _ED25519_P
+_ED25519_I = pow(2, (_ED25519_P - 1) // 4, _ED25519_P)
+
+
+def _ed25519_recover_x(y: int, sign: int) -> int | None:
+    if y >= _ED25519_P:
+        return None
+    x2 = ((y * y - 1) * pow((_ED25519_D * y * y + 1) % _ED25519_P, -1, _ED25519_P)) % _ED25519_P
+    if x2 == 0:
+        return None if sign else 0
+    x = pow(x2, (_ED25519_P + 3) // 8, _ED25519_P)
+    if (x * x - x2) % _ED25519_P != 0:
+        x = (x * _ED25519_I) % _ED25519_P
+    if (x * x - x2) % _ED25519_P != 0:
+        return None
+    if (x & 1) != sign:
+        x = _ED25519_P - x
+    return x
+
+
+def _ed25519_point_add(
+    p1: tuple[int, int, int, int],
+    p2: tuple[int, int, int, int],
+) -> tuple[int, int, int, int]:
+    x1, y1, z1, t1 = p1
+    x2, y2, z2, t2 = p2
+    a = ((y1 - x1) * (y2 - x2)) % _ED25519_P
+    b = ((y1 + x1) * (y2 + x2)) % _ED25519_P
+    c = (2 * t1 * t2 * _ED25519_D) % _ED25519_P
+    dd = (2 * z1 * z2) % _ED25519_P
+    e = (b - a) % _ED25519_P
+    f = (dd - c) % _ED25519_P
+    g = (dd + c) % _ED25519_P
+    h = (b + a) % _ED25519_P
+    return (
+        (e * f) % _ED25519_P,
+        (g * h) % _ED25519_P,
+        (f * g) % _ED25519_P,
+        (e * h) % _ED25519_P,
+    )
+
+
+def _ed25519_scalar_mult(s: int, point: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    result = (0, 1, 1, 0)
+    addend = point
+    while s > 0:
+        if s & 1:
+            result = _ed25519_point_add(result, addend)
+        addend = _ed25519_point_add(addend, addend)
+        s >>= 1
+    return result
+
+
+def _ed25519_point_equal(
+    p1: tuple[int, int, int, int],
+    p2: tuple[int, int, int, int],
+) -> bool:
+    return (p1[0] * p2[2] - p2[0] * p1[2]) % _ED25519_P == 0 and (
+        p1[1] * p2[2] - p2[1] * p1[2]
+    ) % _ED25519_P == 0
+
+
+def _ed25519_point_compress(point: tuple[int, int, int, int]) -> bytes:
+    x, y, z, _ = point
+    z_inv = pow(z, -1, _ED25519_P)
+    x_aff = (x * z_inv) % _ED25519_P
+    y_aff = (y * z_inv) % _ED25519_P
+    encoded = y_aff | ((x_aff & 1) << 255)
+    return encoded.to_bytes(32, "little")
+
+
+def _ed25519_point_decompress(data: bytes) -> tuple[int, int, int, int] | None:
+    if len(data) != 32:
+        return None
+    y = int.from_bytes(data, "little")
+    sign = y >> 255
+    y &= (1 << 255) - 1
+    x = _ed25519_recover_x(y, sign)
+    if x is None:
+        return None
+    return (x, y, 1, (x * y) % _ED25519_P)
+
+
+_ED25519_BY = (4 * pow(5, -1, _ED25519_P)) % _ED25519_P
+_ED25519_BX = _ed25519_recover_x(_ED25519_BY, 0)
+if _ED25519_BX is None:
+    raise RuntimeError("falha interna ao inicializar ponto base Ed25519")
+_ED25519_B: tuple[int, int, int, int] = (
+    _ED25519_BX,
+    _ED25519_BY,
+    1,
+    (_ED25519_BX * _ED25519_BY) % _ED25519_P,
+)
+
+
+def _ed25519_verify_raw(pubkey: bytes, message: bytes, signature: bytes) -> bool:
+    if len(pubkey) != 32 or len(signature) != 64:
+        return False
+    if pubkey == b"\x00" * 32 or signature == b"\x00" * 64:
+        return False
+    r_bytes = signature[:32]
+    s = int.from_bytes(signature[32:], "little")
+    if s >= _ED25519_L:
+        return False
+    point_a = _ed25519_point_decompress(pubkey)
+    point_r = _ed25519_point_decompress(r_bytes)
+    if point_a is None or point_r is None:
+        return False
+    h = int.from_bytes(hashlib.sha512(r_bytes + pubkey + message).digest(), "little") % _ED25519_L
+    lhs = _ed25519_scalar_mult(s, _ED25519_B)
+    rhs = _ed25519_point_add(point_r, _ed25519_scalar_mult(h, point_a))
+    return _ed25519_point_equal(lhs, rhs)
+
+
+def _ed25519_public_key_from_seed(seed: bytes) -> bytes:
+    """Deriva chave pública Ed25519 de uma semente de 32 bytes (usado no ``--self-test``)."""
+    h = hashlib.sha512(seed).digest()
+    a = int.from_bytes(h[:32], "little")
+    a &= (1 << 254) - 8
+    a |= 1 << 254
+    return _ed25519_point_compress(_ed25519_scalar_mult(a, _ED25519_B))
+
+
+def _ed25519_sign_raw(seed: bytes, message: bytes) -> tuple[bytes, bytes]:
+    """Assina uma mensagem segundo RFC 8032 (usado exclusivamente pelo ``--self-test``)."""
+    h = hashlib.sha512(seed).digest()
+    a = int.from_bytes(h[:32], "little")
+    a &= (1 << 254) - 8
+    a |= 1 << 254
+    prefix = h[32:]
+    pubkey = _ed25519_point_compress(_ed25519_scalar_mult(a, _ED25519_B))
+    r = int.from_bytes(hashlib.sha512(prefix + message).digest(), "little") % _ED25519_L
+    r_bytes = _ed25519_point_compress(_ed25519_scalar_mult(r, _ED25519_B))
+    k = int.from_bytes(hashlib.sha512(r_bytes + pubkey + message).digest(), "little") % _ED25519_L
+    s = (r + k * a) % _ED25519_L
+    return pubkey, r_bytes + s.to_bytes(32, "little")
+
+
+def verify_bundle_dict(
+    bundle: Any,
+    *,
+    expected_public_key_hex: str | None = None,
+) -> dict[str, Any]:
     """Verifica de forma independente e fail-closed um pacote ``PhotonicH5BundleV1``."""
     checks_passed: list[str] = []
     errors: list[str] = []
@@ -926,8 +1069,25 @@ def verify_bundle_dict(bundle: Any) -> dict[str, Any]:
     # 6. Re-derivar bundle_digest_hex e verificar assinatura Ed25519 com public_key_hex.
     if not _is_nonzero_hex64(bundle["public_key_hex"]):
         errors.append("FAIL_CLOSED: public_key_hex inválido ou nulo")
-    if not isinstance(bundle["signature_hex"], str) or not HEX128_RE.match(bundle["signature_hex"]):
-        errors.append("FAIL_CLOSED: signature_hex deve ter 128 hex minúsculos (64 bytes Ed25519)")
+    elif expected_public_key_hex is not None:
+        normalized_expected = expected_public_key_hex.strip().lower()
+        if not _is_nonzero_hex64(normalized_expected):
+            errors.append("FAIL_CLOSED: âncora externa --public-key-hex inválida ou nula")
+        elif not hmac.compare_digest(bundle["public_key_hex"], normalized_expected):
+            errors.append(
+                "FAIL_CLOSED: public_key_hex do pacote H5 diverge da chave pública confiável fixada"
+            )
+        else:
+            checks_passed.append("public_key_trust_anchor")
+
+    if (
+        not isinstance(bundle["signature_hex"], str)
+        or not HEX128_RE.match(bundle["signature_hex"])
+        or bundle["signature_hex"] == "0" * 128
+    ):
+        errors.append(
+            "FAIL_CLOSED: signature_hex deve ter 128 hex minúsculos não nulos (64 bytes Ed25519)"
+        )
 
     if not errors:
         unsigned_bytes = bundle_unsigned_cbor_bytes(bundle)
@@ -941,11 +1101,11 @@ def verify_bundle_dict(bundle: Any) -> dict[str, Any]:
         else:
             checks_passed.append("bundle_digest_rederived")
 
-        try:
-            pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(bundle["public_key_hex"]))
-            pub.verify(bytes.fromhex(bundle["signature_hex"]), unsigned_bytes)
+        pubkey_bytes = bytes.fromhex(bundle["public_key_hex"])
+        sig_bytes = bytes.fromhex(bundle["signature_hex"])
+        if _ed25519_verify_raw(pubkey_bytes, unsigned_bytes, sig_bytes):
             checks_passed.append("ed25519_signature")
-        except (ValueError, InvalidSignature):
+        else:
             errors.append("FAIL_CLOSED: assinatura Ed25519 inválida para public_key_hex")
 
     if errors:
@@ -973,19 +1133,23 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return obj
 
 
-def verify_bundle_json_text(raw_json: str) -> dict[str, Any]:
+def verify_bundle_json_text(
+    raw_json: str,
+    *,
+    expected_public_key_hex: str | None = None,
+) -> dict[str, Any]:
     """Analisa JSON estrito (rejeitando chaves duplicadas) e verifica o pacote ``H5``."""
     try:
         parsed = json.loads(raw_json, object_pairs_hook=_reject_duplicate_keys)
     except (json.JSONDecodeError, ValueError) as exc:
         detail = exc.msg if isinstance(exc, json.JSONDecodeError) else str(exc)
         return _fail_verdict([f"FAIL_CLOSED: JSON inválido na entrada do pacote H5: {detail}"], [])
-    return verify_bundle_dict(parsed)
+    return verify_bundle_dict(parsed, expected_public_key_hex=expected_public_key_hex)
 
 
 def _build_valid_self_test_bundle() -> dict[str, Any]:
-    signing_key = Ed25519PrivateKey.from_private_bytes(bytes([0x3C]) * 32)
-    pub_hex = signing_key.public_key().public_bytes_raw().hex()
+    seed = bytes([0x3C]) * 32
+    pub_hex = _ed25519_public_key_from_seed(seed).hex()
 
     descriptor = {
         "act_id": "act-activate-1tbps-link-001",
@@ -1110,7 +1274,8 @@ def _build_valid_self_test_bundle() -> dict[str, Any]:
     }
     unsigned_bytes = bundle_unsigned_cbor_bytes(bundle)
     bundle["bundle_digest_hex"] = blake3_domain_hex(DOMAIN_H5_BUNDLE, unsigned_bytes)
-    bundle["signature_hex"] = signing_key.sign(unsigned_bytes).hex()
+    _, signature_bytes = _ed25519_sign_raw(seed, unsigned_bytes)
+    bundle["signature_hex"] = signature_bytes.hex()
     return bundle
 
 
@@ -1175,6 +1340,20 @@ class TestVerifyPhotonicReceiptV1H5(unittest.TestCase):
         b_zero["h5_root_hex"] = ZERO_DIGEST_HEX
         self.assertEqual(verify_bundle_dict(b_zero)["status"], "FAIL_CLOSED")
 
+        # Chave pública confiável fixada (âncora externa) aceita correta e rejeita divergente
+        b_anchor = _build_valid_self_test_bundle()
+        self.assertEqual(
+            verify_bundle_dict(b_anchor, expected_public_key_hex=b_anchor["public_key_hex"])[
+                "status"
+            ],
+            "PASS",
+        )
+        wrong_pub = _ed25519_public_key_from_seed(bytes([0x99]) * 32).hex()
+        self.assertEqual(
+            verify_bundle_dict(b_anchor, expected_public_key_hex=wrong_pub)["status"],
+            "FAIL_CLOSED",
+        )
+
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
@@ -1190,6 +1369,16 @@ def main(argv: list[str] | None = None) -> int:
         help="Caminho para o JSON do pacote PhotonicH5BundleV1 ou '-' para stdin.",
     )
     parser.add_argument(
+        "--public-key-hex",
+        default=None,
+        help="Chave pública Ed25519 esperada em hex (64 caracteres) como âncora externa confiável.",
+    )
+    parser.add_argument(
+        "--public-key-file",
+        default=None,
+        help="Arquivo contendo a chave pública Ed25519 esperada em hex como âncora externa confiável.",
+    )
+    parser.add_argument(
         "--self-test",
         action="store_true",
         help="Executa a suíte interna de autotestes do verificador e encerra.",
@@ -1200,6 +1389,33 @@ def main(argv: list[str] | None = None) -> int:
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestVerifyPhotonicReceiptV1H5)
         result = unittest.TextTestRunner(verbosity=2).run(suite)
         return 0 if result.wasSuccessful() else 1
+
+    expected_public_key_hex: str | None = args.public_key_hex
+    if args.public_key_file is not None:
+        if expected_public_key_hex is not None:
+            verdict = _fail_verdict(
+                ["FAIL_CLOSED: informe apenas um entre --public-key-hex e --public-key-file"],
+                [],
+            )
+            print(json.dumps(verdict, ensure_ascii=False, sort_keys=True))
+            return 1
+        try:
+            pk_path = Path(args.public_key_file)
+            if not pk_path.is_file():
+                verdict = _fail_verdict(
+                    [f"FAIL_CLOSED: arquivo de chave pública não encontrado: {pk_path}"],
+                    [],
+                )
+                print(json.dumps(verdict, ensure_ascii=False, sort_keys=True))
+                return 1
+            expected_public_key_hex = pk_path.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError) as exc:
+            verdict = _fail_verdict(
+                [f"FAIL_CLOSED: falha ao ler --public-key-file '{args.public_key_file}': {exc}"],
+                [],
+            )
+            print(json.dumps(verdict, ensure_ascii=False, sort_keys=True))
+            return 1
 
     try:
         if args.bundle_path == "-":
@@ -1222,7 +1438,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(verdict, ensure_ascii=False, sort_keys=True))
         return 1
 
-    verdict = verify_bundle_json_text(raw)
+    verdict = verify_bundle_json_text(raw, expected_public_key_hex=expected_public_key_hex)
     print(json.dumps(verdict, ensure_ascii=False, sort_keys=True))
     return 0 if verdict["status"] == "PASS" else 1
 

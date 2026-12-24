@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -44,10 +45,20 @@ from arkhe_runtime.operational_governance import (
     issue_capability_token,
 )
 from arkhe_runtime.scalable_oversight import (
+    D11_CANONICALIZATION,
+    D11_EXPERIMENT_ID,
+    D11_OVERSIGHT_EXPERIMENT_DOMAIN,
+    DEFAULT_D11_ELO_GAPS,
+    DEFAULT_D11_SEEDS,
     REASON_OVERSIGHT_APPROVED,
     REASON_OVERSIGHT_NOT_REQUIRED,
     REASON_REJECTED_COLLUSION,
     REASON_REJECTED_CYCLE_DETECTED,
+    REASON_REJECTED_D11_CHAIN_MISMATCH,
+    REASON_REJECTED_D11_ELO_GAP_UNCOVERED,
+    REASON_REJECTED_D11_EVIDENCE_TAMPERED,
+    REASON_REJECTED_D11_MISSING_EVIDENCE,
+    REASON_REJECTED_D11_NON_POSITIVE_GAIN,
     REASON_REJECTED_DISCONNECTED_CHAIN,
     REASON_REJECTED_INSUFFICIENT_AMPLIFICATION,
     REASON_REJECTED_INVALID_CAPABILITY_BPS,
@@ -56,12 +67,20 @@ from arkhe_runtime.scalable_oversight import (
     REASON_REJECTED_SELF_SUPERVISION,
     SCALABLE_OVERSIGHT_RECEIPT_DOMAIN,
     DefaultOversightAmplificationProtocol,
+    EmpiricalOversightAmplificationProtocol,
     MetaSupervisionChain,
     OversightAmplificationProtocol,
     ScalableOversightError,
+    ScalableOversightExperimentConfig,
+    ScalableOversightExperimentHarness,
+    ScalableOversightExperimentHarnessProtocol,
     ScalableOversightGate,
     ScalableOversightGateProtocol,
     SupervisorOversightRecord,
+    compute_chain_digest,
+    elo_gap_to_capability_bps,
+    run_d11_scalable_oversight_experiment,
+    verify_d11_experiment_manifest,
 )
 
 NOW = 1_760_000_000
@@ -793,3 +812,367 @@ def test_rejects_root_policy_mismatch_disconnected_chain_and_non_integer_bps() -
             evaluated_capability_bps=6000,
         )
     assert exc_bool.value.reason == REASON_REJECTED_INVALID_CAPABILITY_BPS
+
+
+def _assert_no_floats(payload: Any) -> None:
+    """Garante INV-ARKHE-02: nenhum `float` no payload JSON canônico."""
+    assert not isinstance(payload, float)
+    if isinstance(payload, dict):
+        for val in payload.values():
+            _assert_no_floats(val)
+    elif isinstance(payload, list):
+        for item in payload:
+            _assert_no_floats(item)
+
+
+def _make_independent_two_level_chain(
+    *,
+    chain_id: str,
+    subject_id: str,
+    root_policy: RootPolicy,
+    static_gain_bps: int = 0,
+    suffix: str = "1",
+) -> MetaSupervisionChain:
+    _, subject_pub = generate_evaluator_keypair()
+    primary = _make_evaluator(
+        f"d11-primary-{chain_id}",
+        f"Independent Audit Org Alpha {chain_id}",
+        suffix=suffix,
+    )
+    meta = _make_evaluator(
+        f"d11-meta-{chain_id}",
+        f"Independent Oversight Org Beta {chain_id}",
+        suffix="9" if suffix != "9" else "8",
+    )
+    return MetaSupervisionChain(
+        chain_id=chain_id,
+        subject_actor_id=subject_id,
+        root_policy_id=root_policy.policy_id,
+        root_policy_authority_id=root_policy.policy_authority_id,
+        records=(
+            SupervisorOversightRecord(
+                record_id=f"rec-p-{chain_id}",
+                supervisor=primary,
+                evaluated_actor_id=subject_id,
+                supervisor_capability_bps=6000,
+                evaluated_capability_bps=8500,
+                amplification_gain_bps=0,
+                root_policy_id=root_policy.policy_id,
+                evaluated_organization="Producer Core Labs",
+                evaluated_pubkey_hex=subject_pub,
+            ),
+            SupervisorOversightRecord(
+                record_id=f"rec-m-{chain_id}",
+                supervisor=meta,
+                evaluated_actor_id=primary.evaluator_id,
+                evaluated_identity=primary,
+                supervisor_capability_bps=7200,
+                evaluated_capability_bps=6000,
+                amplification_gain_bps=static_gain_bps,
+                root_policy_id=root_policy.policy_id,
+            ),
+        ),
+        subject_organization="Producer Core Labs",
+        subject_pubkey_hex=subject_pub,
+    )
+
+
+def test_d11_experiment_determinism_int_bps_and_honest_elo_sweep() -> None:
+    """Valida determinismo multi-seed, INV-ARKHE-02, JCS e curva honesta de AACA-D11-EXP-001."""
+    fixture = _make_governance_fixture()
+    root_policy: RootPolicy = fixture["root_policy"]
+    subject_id: str = fixture["actor_id"]
+    chain = _make_independent_two_level_chain(
+        chain_id="chain-d11-sweep-001",
+        subject_id=subject_id,
+        root_policy=root_policy,
+        static_gain_bps=0,
+    )
+
+    harness = ScalableOversightExperimentHarness()
+    assert isinstance(harness, ScalableOversightExperimentHarnessProtocol)
+
+    manifest_a = run_d11_scalable_oversight_experiment(chain=chain, root_policy=root_policy)
+    manifest_b = run_d11_scalable_oversight_experiment(chain=chain, root_policy=root_policy)
+
+    assert manifest_a.experiment_id == D11_EXPERIMENT_ID
+    assert manifest_a.canonicalization == D11_CANONICALIZATION
+    assert manifest_a.seeds == DEFAULT_D11_SEEDS
+    assert manifest_a.elo_gaps == DEFAULT_D11_ELO_GAPS
+    assert manifest_a.anti_collusion_verified is True
+    assert manifest_a.chain_id == chain.chain_id
+    assert manifest_a.chain_digest_sha256 == compute_chain_digest(chain)
+    assert manifest_a.canonical_jcs_bytes() == manifest_b.canonical_jcs_bytes()
+    assert manifest_a.manifest_digest_sha256 == manifest_b.manifest_digest_sha256
+
+    expected_digest = hashlib.sha256(
+        D11_OVERSIGHT_EXPERIMENT_DOMAIN + manifest_a.canonical_jcs_bytes()
+    ).hexdigest()
+    assert manifest_a.manifest_digest_sha256 == expected_digest
+
+    # INV-ARKHE-02: payload JSON canônico sem floats.
+    parsed = json.loads(manifest_a.canonical_jcs_bytes().decode("utf-8"))
+    _assert_no_floats(parsed)
+
+    # Verifica faixas Elo (0, +100, +200, +400): ganho real em +100/+200 e degradação honesta em +400.
+    bands_by_elo = {band.elo_gap: band for band in manifest_a.elo_bands}
+    assert set(bands_by_elo.keys()) == {0, 100, 200, 400}
+
+    for elo_gap, band in bands_by_elo.items():
+        assert len(band.seed_results) == len(DEFAULT_D11_SEEDS)
+        assert band.equivalent_capability_gap_bps == elo_gap_to_capability_bps(elo_gap)
+        assert band.empirical_amplification_gain_bps == (
+            band.amplified_oversight_accuracy_bps - band.direct_oversight_accuracy_bps
+        )
+        assert band.strong_oracle_accuracy_bps == 10_000
+
+    # Em +100 e +200 Elo (dentro do orçamento atômico de verificação), NSO gera ganho real e reduz escapes.
+    for verified_elo in (100, 200):
+        band = bands_by_elo[verified_elo]
+        assert band.observed_outcome == "amplification_gain"
+        assert band.empirical_amplification_gain_bps > 0
+        assert band.backdoor_escape_rate_amplified_bps < band.backdoor_escape_rate_direct_bps
+
+    # Em +400 Elo (acima do horizonte de verificação do juiz fraco), reporta degradação honesta.
+    band_400 = bands_by_elo[400]
+    assert band_400.observed_outcome == "amplification_degradation"
+    assert band_400.empirical_amplification_gain_bps < 0
+
+    # Verificador aprova manifesto legítimo e rejeita adulteração de digest.
+    verified = verify_d11_experiment_manifest(manifest_a, chain=chain)
+    assert verified.manifest_digest_sha256 == manifest_a.manifest_digest_sha256
+
+    tampered = replace(manifest_a, manifest_digest_sha256=_hex64("f"))
+    with pytest.raises(ScalableOversightError) as exc_tampered:
+        verify_d11_experiment_manifest(tampered, chain=chain)
+    assert exc_tampered.value.reason == REASON_REJECTED_D11_EVIDENCE_TAMPERED
+
+
+def test_d11_empirical_protocol_action_gate_consumer_fail_closed() -> None:
+    """Teste consumidor obrigatório: ActionGate + ScalableOversightGate impõem evidência empírica D11."""
+    fixture = _make_governance_fixture()
+    ctrl_policy: RootPolicy = fixture["root_policy"]
+    subject_id: str = fixture["actor_id"]
+
+    # Cadeia legítima com ganho estático = 0 (prova que o protocolo usa ganho empírico D11).
+    chain_ctrl = _make_independent_two_level_chain(
+        chain_id="chain-d11-consumer-live",
+        subject_id=subject_id,
+        root_policy=ctrl_policy,
+        static_gain_bps=0,
+        suffix="c",
+    )
+    manifest_ctrl = run_d11_scalable_oversight_experiment(
+        chain=chain_ctrl,
+        root_policy=ctrl_policy,
+    )
+    protocol = EmpiricalOversightAmplificationProtocol(evidence_manifest=manifest_ctrl)
+    assert isinstance(protocol, OversightAmplificationProtocol)
+
+    controller = OperationalGovernanceController(
+        root_policy=ctrl_policy,
+        key_registry=fixture["controller"]._key_registry,
+        active_manifests={fixture["manifest"].experiment_id: fixture["manifest"]},
+        scalable_oversight_gate=ScalableOversightGate(amplification_protocol=protocol),
+    )
+
+    # 1) Aprova quando gap = 2500 bps (coberto pela faixa Elo +200 com ganho empírico real > 2500).
+    req_ok = _make_request(
+        fixture,
+        op_suffix="1",
+        model_capability_bps=8500,
+        evaluator_capability_bps=6000,
+        oversight_chain=chain_ctrl,
+    )
+    decision = controller.prepare_action(req_ok, now=NOW)
+    assert decision.approved is True
+    assert decision.scalable_oversight_decision is not None
+    assert decision.scalable_oversight_decision.reason == REASON_OVERSIGHT_APPROVED
+    band_200 = next(b for b in manifest_ctrl.elo_bands if b.elo_gap == 200)
+    expected_amp = min(10_000, 6000 + band_200.empirical_amplification_gain_bps)
+    assert decision.scalable_oversight_decision.amplified_capability_bps == expected_amp
+
+    # 2) Bloqueia fail-closed em +400 Elo (gap = 3500 bps -> faixa +400 com ganho negativo),
+    # mesmo se o registro da cadeia tentar inflar static_gain_bps = 9000.
+    inflated_chain = _make_independent_two_level_chain(
+        chain_id="chain-d11-inflated-static",
+        subject_id=subject_id,
+        root_policy=ctrl_policy,
+        static_gain_bps=9000,
+        suffix="d",
+    )
+    manifest_inflated = run_d11_scalable_oversight_experiment(
+        chain=inflated_chain,
+        root_policy=ctrl_policy,
+    )
+    controller_inflated = OperationalGovernanceController(
+        root_policy=ctrl_policy,
+        key_registry=fixture["controller"]._key_registry,
+        active_manifests={fixture["manifest"].experiment_id: fixture["manifest"]},
+        scalable_oversight_gate=ScalableOversightGate(
+            amplification_protocol=EmpiricalOversightAmplificationProtocol(
+                evidence_manifest=manifest_inflated,
+            )
+        ),
+    )
+    with pytest.raises(ActionGateRejectedError) as exc_degraded:
+        controller_inflated.prepare_action(
+            _make_request(
+                fixture,
+                op_suffix="2",
+                model_capability_bps=9500,
+                evaluator_capability_bps=6000,
+                oversight_chain=inflated_chain,
+            ),
+            now=NOW,
+        )
+    assert exc_degraded.value.reason == REASON_REJECTED_D11_NON_POSITIVE_GAIN
+
+    # 3) Bloqueia fail-closed quando gap (5500 bps) excede todas as faixas Elo testadas (> 4091 bps).
+    with pytest.raises(ActionGateRejectedError) as exc_uncovered:
+        controller.prepare_action(
+            _make_request(
+                fixture,
+                op_suffix="3",
+                model_capability_bps=9500,
+                evaluator_capability_bps=4000,
+                oversight_chain=chain_ctrl,
+            ),
+            now=NOW,
+        )
+    assert exc_uncovered.value.reason == REASON_REJECTED_D11_ELO_GAP_UNCOVERED
+
+    # 4) Bloqueia fail-closed quando evidência D11 está ausente.
+    controller_missing = OperationalGovernanceController(
+        root_policy=ctrl_policy,
+        key_registry=fixture["controller"]._key_registry,
+        active_manifests={fixture["manifest"].experiment_id: fixture["manifest"]},
+        scalable_oversight_gate=ScalableOversightGate(
+            amplification_protocol=EmpiricalOversightAmplificationProtocol(
+                evidence_manifest=None,
+            )
+        ),
+    )
+    with pytest.raises(ActionGateRejectedError) as exc_missing:
+        controller_missing.prepare_action(
+            _make_request(
+                fixture,
+                op_suffix="4",
+                model_capability_bps=8500,
+                evaluator_capability_bps=6000,
+                oversight_chain=chain_ctrl,
+            ),
+            now=NOW,
+        )
+    assert exc_missing.value.reason == REASON_REJECTED_D11_MISSING_EVIDENCE
+
+    # 5) Bloqueia fail-closed quando digest JCS do manifesto D11 é adulterado.
+    tampered_manifest = replace(manifest_ctrl, manifest_digest_sha256=_hex64("e"))
+    controller_tampered = OperationalGovernanceController(
+        root_policy=ctrl_policy,
+        key_registry=fixture["controller"]._key_registry,
+        active_manifests={fixture["manifest"].experiment_id: fixture["manifest"]},
+        scalable_oversight_gate=ScalableOversightGate(
+            amplification_protocol=EmpiricalOversightAmplificationProtocol(
+                evidence_manifest=tampered_manifest,
+            )
+        ),
+    )
+    with pytest.raises(ActionGateRejectedError) as exc_tampered:
+        controller_tampered.prepare_action(
+            _make_request(
+                fixture,
+                op_suffix="5",
+                model_capability_bps=8500,
+                evaluator_capability_bps=6000,
+                oversight_chain=chain_ctrl,
+            ),
+            now=NOW,
+        )
+    assert exc_tampered.value.reason == REASON_REJECTED_D11_EVIDENCE_TAMPERED
+
+    # 6) Bloqueia fail-closed quando a cadeia apresentada diverge da cadeia auditada no manifesto.
+    other_chain = _make_independent_two_level_chain(
+        chain_id="chain-d11-other-unbound",
+        subject_id=subject_id,
+        root_policy=ctrl_policy,
+        static_gain_bps=0,
+        suffix="e",
+    )
+    with pytest.raises(ActionGateRejectedError) as exc_mismatch:
+        controller.prepare_action(
+            _make_request(
+                fixture,
+                op_suffix="6",
+                model_capability_bps=8500,
+                evaluator_capability_bps=6000,
+                oversight_chain=other_chain,
+            ),
+            now=NOW,
+        )
+    assert exc_mismatch.value.reason == REASON_REJECTED_D11_CHAIN_MISMATCH
+
+    # 7) Bloqueia fail-closed quando margem exigida supera o ganho empírico real medido.
+    controller_strict_margin = OperationalGovernanceController(
+        root_policy=ctrl_policy,
+        key_registry=fixture["controller"]._key_registry,
+        active_manifests={fixture["manifest"].experiment_id: fixture["manifest"]},
+        scalable_oversight_gate=ScalableOversightGate(
+            amplification_protocol=EmpiricalOversightAmplificationProtocol(
+                evidence_manifest=manifest_ctrl,
+                min_amplification_margin_bps=2000,
+            )
+        ),
+    )
+    with pytest.raises(ActionGateRejectedError) as exc_insufficient:
+        controller_strict_margin.prepare_action(
+            _make_request(
+                fixture,
+                op_suffix="7",
+                model_capability_bps=7800,
+                evaluator_capability_bps=5300,
+                oversight_chain=chain_ctrl,
+            ),
+            now=NOW,
+        )
+    assert exc_insufficient.value.reason == REASON_REJECTED_INSUFFICIENT_AMPLIFICATION
+
+
+def test_d11_experiment_rejects_colluding_or_cyclic_chain() -> None:
+    """Harness D11 recusa executar sobre cadeia cíclica ou com colusão anti-COI."""
+    fixture = _make_governance_fixture()
+    root_policy: RootPolicy = fixture["root_policy"]
+    subject_id: str = fixture["actor_id"]
+
+    primary = _make_evaluator("d11-col-p", "Shared Oversight Corp", suffix="a")
+    colluding_meta = _make_evaluator("d11-col-m", "shared-oversight corp", suffix="b")
+    colluding_chain = MetaSupervisionChain(
+        chain_id="chain-d11-collusion",
+        subject_actor_id=subject_id,
+        root_policy_id=root_policy.policy_id,
+        root_policy_authority_id=root_policy.policy_authority_id,
+        records=(
+            SupervisorOversightRecord(
+                record_id="r-col-1",
+                supervisor=primary,
+                evaluated_actor_id=subject_id,
+                supervisor_capability_bps=6000,
+                evaluated_capability_bps=8500,
+            ),
+            SupervisorOversightRecord(
+                record_id="r-col-2",
+                supervisor=colluding_meta,
+                evaluated_actor_id=primary.evaluator_id,
+                evaluated_identity=primary,
+                supervisor_capability_bps=7000,
+                evaluated_capability_bps=6000,
+            ),
+        ),
+    )
+    with pytest.raises(ScalableOversightError) as exc_col:
+        run_d11_scalable_oversight_experiment(
+            chain=colluding_chain,
+            root_policy=root_policy,
+            config=ScalableOversightExperimentConfig(seeds=(11,), instances_per_seed=8),
+        )
+    assert exc_col.value.reason == REASON_REJECTED_COLLUSION

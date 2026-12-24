@@ -1,13 +1,20 @@
-"""Suíte consumidora executável para AACA-F0.1 (CANONICAL e Addendum v2.2.16-R5).
+"""Suíte consumidora executável para a especificação única consolidada `AACA-F0.1 v2.2.16-R5`.
 
 Verifica de forma fail-closed:
-- Integridade normativa de `docs/specs/AACA-F0.1-CANONICAL.md` (tabelas Q/R, blocos B22–B28 e vetores Merkle 1..9).
-- Fechamento estrito dos 5 achados bloqueadores da auditoria R4 em `docs/specs/AACA-F0.1-ADDENDUM-v2.2.16-R5.md`:
-  1. R4-01: RFC 9162 estritamente iterativo (MTH, inclusão §2.1.3.2 e consistência §2.1.4.2).
-  2. R4-02: Precedência normativa de idempotência antes da guarda `RESERVED`.
-  3. R4-03: Framing injetivo de preimages com prefixo de comprimento e domínio.
-  4. R4-04: Ordem causal estrita `resolved_index > introduced_index`.
-  5. R4-05: Matriz B22 completa (`P1`–`P13`) + SHA-256 real e reproduzível do Unicode 15.0.0.
+- Unicidade do documento canônico (`docs/specs/AACA-F0.1-CANONICAL.md`), falhando fechado
+  se houver qualquer adendo duplicado (`docs/specs/AACA-F0.1-ADDENDUM*.md`).
+- Integridade normativa dos 9 blocos (`B22–B28`, tabelas `Q/R`, disciplina epistêmica `τ`)
+  e alinhamento 1-para-1 com `schemas/aaca/aaca-f0.v1.schema.json`:
+  - `B22`: matriz unificada `P1–P13` em bijeção exata com `exit_status` (`ERR_B22_P01..P13_*`).
+  - `B23`: SQLite WAL + `synchronous=FULL` + idempotência antes de `RESERVED`.
+  - `B24`: `CauseResolutionEvent` imutável (`resolved_index > introduced_index`, `TC-236`).
+  - `B25`: Merkle RFC 9162 iterativo (`MTH`, inclusão §2.1.3.2, consistência §2.1.4.2, vetores 1..9).
+  - `B26`: Bootstrap Ed25519 + estados de disponibilidade (`BootstrapManifest`) e framing binário
+    único `B26.2` (`LP32_BE`, sem gramática conflitante).
+  - `B27`: ambas as âncoras verificadas (`ucd15_projection_sha256` sobre 286.719 codepoints,
+    `τ: LEMMA`, e `NormalizationTest.txt` Unicode 15.0.0) sem conflito.
+  - `B28`: deduplicação em 5 fases sem perda de atestação + disciplina
+    `SPECIFIED != IMPLEMENTED != VERIFIED != INDEPENDENTLY_VERIFIED`.
 """
 
 from __future__ import annotations
@@ -21,15 +28,22 @@ import unicodedata
 import unittest
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-SPEC_PATH = REPO_ROOT / "docs" / "specs" / "AACA-F0.1-CANONICAL.md"
-ADDENDUM_R5_PATH = REPO_ROOT / "docs" / "specs" / "AACA-F0.1-ADDENDUM-v2.2.16-R5.md"
+DOCS_SPECS_DIR = REPO_ROOT / "docs" / "specs"
+SPEC_PATH = DOCS_SPECS_DIR / "AACA-F0.1-CANONICAL.md"
+LEGACY_ADDENDUM_R5_PATH = DOCS_SPECS_DIR / "AACA-F0.1-ADDENDUM-v2.2.16-R5.md"
+SCHEMA_PATH = REPO_ROOT / "schemas" / "aaca" / "aaca-f0.v1.schema.json"
 
 UNICODE_15_0_0_NORMALIZATION_TEST_SHA256 = (
     "fb9ac8cc154a80cad6caac9897af55a4e75176af6f4e2bb6edc2bf8b1d57f326"
 )
 EMPTY_MERKLE_ROOT_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+EXPECTED_UNICODE_VERSION = "15.0.0"
+EXPECTED_UNICODE_ASSIGNED_COUNT = 286719
+EXPECTED_UNICODE_15_SHA256 = "4ac0340e6d163db285c99178b365193115df0cb0ed5167bc506adf9a138ae02d"
 
 MERKLE_VECTORS_RE = re.compile(
     r"<!-- AACA-F0\.1-MERKLE-VECTORS-1-9:START -->\s*```json\s*(\{.*?\})\s*```\s*"
@@ -41,27 +55,12 @@ PLACEHOLDER_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("legacy_unicode_placeholder", re.compile(r"f2e5f7c", re.IGNORECASE)),
     ("truncated_hex_digest", re.compile(r"\b[0-9a-f]{6,}\.\.\.", re.IGNORECASE)),
     ("todo_tbd_fixme_marker", re.compile(r"\b(?:TODO|TBD|FIXME|XXX|PLACEHOLDER)\b")),
-)
-
-EXPECTED_UNICODE_VERSION = "15.0.0"
-EXPECTED_UNICODE_ASSIGNED_COUNT = 286719
-EXPECTED_UNICODE_15_SHA256 = "4ac0340e6d163db285c99178b365193115df0cb0ed5167bc506adf9a138ae02d"
-
-PREIMAGE_MAGIC = b"AACA-F0.1"
-TAG_UTF8_NFC_STRING = 0x01
-TAG_RAW_BYTES = 0x02
-TAG_DIGEST_32B = 0x03
-TAG_UINT64_BE = 0x04
-VALID_PREIMAGE_TAGS = frozenset({TAG_UTF8_NFC_STRING, TAG_RAW_BYTES, TAG_DIGEST_32B, TAG_UINT64_BE})
-
-B22_PROPERTY_IDS: tuple[str, ...] = tuple(f"P{i}" for i in range(1, 14))
-PLACEHOLDER_RE = re.compile(
-    r"\b(?:TBD|TODO|FIXME|PLACEHOLDER)\b|0{64}|(?i:<sha-?256>)",
+    ("null_sha256_placeholder", re.compile(r"\b0{64}\b")),
 )
 
 
 class SpecContractViolationError(ValueError):
-    """Erro fail-closed emitido quando o contrato R5 ou um invariante é violado."""
+    """Erro fail-closed emitido quando um invariante normativo da especificação é violado."""
 
     def __init__(self, code: str, detail: str) -> None:
         super().__init__(f"{code}: {detail}")
@@ -70,7 +69,7 @@ class SpecContractViolationError(ValueError):
 
 
 # ---------------------------------------------------------------------------
-# R4-01 — RFC 9162 estritamente iterativo (zero recursão)
+# B25 — RFC 9162 estritamente iterativo (zero recursão)
 # ---------------------------------------------------------------------------
 
 
@@ -140,6 +139,42 @@ def generate_inclusion_proof_iterative(leaves: list[bytes], leaf_index: int) -> 
     return siblings
 
 
+def reconstruct_rfc9162_iterative(
+    leaf_hash: bytes,
+    leaf_index: int,
+    tree_size: int,
+    audit_path: list[bytes],
+) -> bytes:
+    """Reconstrução iterativa de raiz Merkle conforme RFC 9162 §2.1.3.2."""
+    if tree_size <= 0 or leaf_index < 0 or leaf_index >= tree_size:
+        raise ValueError("ERR_B25_INVALID_INDEX")
+    if len(leaf_hash) != 32:
+        raise ValueError("ERR_B25_INVALID_LEAF_HASH")
+
+    fn = leaf_index
+    sn = tree_size - 1
+    current = leaf_hash
+
+    for sibling in audit_path:
+        if len(sibling) != 32:
+            raise ValueError("ERR_B25_INVALID_PATH_NODE")
+        if sn == 0:
+            raise ValueError("ERR_B25_EXTRA_PATH_NODES")
+        if (fn & 1) == 1 or fn == sn:
+            current = _hash_node(sibling, current)
+            while fn != 0 and (fn & 1) == 0:
+                fn >>= 1
+                sn >>= 1
+        else:
+            current = _hash_node(current, sibling)
+        fn >>= 1
+        sn >>= 1
+
+    if sn != 0:
+        raise ValueError("ERR_B25_INCOMPLETE_PATH")
+    return current
+
+
 def verify_inclusion_proof_iterative(
     leaf_hash: bytes,
     leaf_index: int,
@@ -148,29 +183,13 @@ def verify_inclusion_proof_iterative(
     root_hash: bytes,
 ) -> bool:
     """Verifica prova de inclusão RFC 9162 §2.1.3.2 em modo iterativo fail-closed."""
-    if tree_size < 1 or leaf_index < 0 or leaf_index >= tree_size:
+    if len(root_hash) != 32:
         return False
-    if len(leaf_hash) != 32 or len(root_hash) != 32:
+    try:
+        reconstructed = reconstruct_rfc9162_iterative(leaf_hash, leaf_index, tree_size, audit_path)
+    except (ValueError, SpecContractViolationError):
         return False
-
-    fn = leaf_index
-    sn = tree_size - 1
-    r = leaf_hash
-
-    for p in audit_path:
-        if len(p) != 32 or sn == 0:
-            return False
-        if (fn & 1) == 1 or fn == sn:
-            r = _hash_node(p, r)
-            while fn != 0 and (fn & 1) == 0:
-                fn >>= 1
-                sn >>= 1
-        else:
-            r = _hash_node(r, p)
-        fn >>= 1
-        sn >>= 1
-
-    return sn == 0 and hmac.compare_digest(r, root_hash)
+    return hmac.compare_digest(reconstructed, root_hash)
 
 
 def generate_consistency_proof_iterative(
@@ -257,9 +276,39 @@ def verify_consistency_proof_iterative(
     return sn == 0 and hmac.compare_digest(fr, first_hash) and hmac.compare_digest(sr, second_hash)
 
 
+def _mth_reference(leaves: list[bytes]) -> bytes:
+    """Referência RFC 9162 §2.1.1 usada para validação cruzada dos vetores 1..9."""
+    n = len(leaves)
+    if n == 0:
+        return _sha256(b"")
+    if n == 1:
+        return _hash_leaf(leaves[0])
+    k = 1
+    while (k << 1) < n:
+        k <<= 1
+    return _hash_node(_mth_reference(leaves[:k]), _mth_reference(leaves[k:]))
+
+
 # ---------------------------------------------------------------------------
-# R4-02 — Precedência: idempotência antes de RESERVED
+# B23 / B26.2 / B24 / B27 — Referências executáveis dos contratos consolidados
 # ---------------------------------------------------------------------------
+
+
+def lp32(data: bytes) -> bytes:
+    """Codifica campo variável segundo a gramática única B26.2 (`LP32_BE`)."""
+    return struct.pack(">I", len(data)) + data
+
+
+def frame_lp32_preimage(domain_tag: str, fields: list[bytes]) -> bytes:
+    """Enquadra preimage na gramática única B26.2: `domain_tag || 0x00 || LP32(f_0) || ...`."""
+    if not re.fullmatch(r"AACA-F0\.1:[A-Z0-9_]+:v[0-9]+", domain_tag):
+        raise SpecContractViolationError(
+            "REJECTED_AMBIGUOUS_PREIMAGE", f"domain_tag inválido: {domain_tag!r}"
+        )
+    parts = [domain_tag.encode("ascii") + b"\x00"]
+    for item in fields:
+        parts.append(lp32(item))
+    return b"".join(parts)
 
 
 @dataclass(frozen=True)
@@ -276,14 +325,11 @@ class ReservationOutcome:
 
 
 class ReservationStore:
-    """Implementação de referência de IDEMP-BEFORE-RESERVED-01."""
+    """Implementação de referência de B23 (`IDEMP-BEFORE-RESERVED-01`)."""
 
     def __init__(self) -> None:
         self._idempotency: dict[tuple[str, str], IdempotencyRecord] = {}
         self._states: dict[str, str] = {}
-
-    def mark_reserved(self, resource_id: str) -> None:
-        self._states[resource_id] = "RESERVED"
 
     def reserve(
         self,
@@ -309,12 +355,12 @@ class ReservationStore:
                     idempotent_replay=True,
                 )
             raise SpecContractViolationError(
-                "REJECTED_IDEMPOTENCY_CONFLICT",
+                "ERR_IDEMPOTENCY_CONFLICT",
                 "chave de idempotência reutilizada com payload_digest divergente",
             )
 
         # Etapa 2: Guarda RESERVED (somente para chave inédita).
-        if self._states.get(resource_id, "FREE") == "RESERVED":
+        if self._states.get(resource_id, "UNRESERVED") == "RESERVED":
             raise SpecContractViolationError(
                 "REJECTED_RESERVED",
                 f"recurso {resource_id!r} já está no estado RESERVED",
@@ -322,13 +368,13 @@ class ReservationStore:
 
         # Etapa 3: Transição e persistência atômica.
         receipt_id = hashlib.sha256(
-            frame_preimage(
-                "aaca.f01.reservation.receipt",
+            frame_lp32_preimage(
+                "AACA-F0.1:RESERVATION_RECEIPT:v1",
                 [
-                    (TAG_UTF8_NFC_STRING, scope.encode("utf-8")),
-                    (TAG_UTF8_NFC_STRING, idempotency_key.encode("utf-8")),
-                    (TAG_UTF8_NFC_STRING, resource_id.encode("utf-8")),
-                    (TAG_DIGEST_32B, payload_digest),
+                    scope.encode("utf-8"),
+                    idempotency_key.encode("utf-8"),
+                    resource_id.encode("utf-8"),
+                    payload_digest,
                 ],
             )
         ).hexdigest()
@@ -344,100 +390,29 @@ class ReservationStore:
         )
 
 
-# ---------------------------------------------------------------------------
-# R4-03 — Framing injetivo de preimages
-# ---------------------------------------------------------------------------
-
-
-def frame_preimage(domain: str, fields: list[tuple[int, bytes]]) -> bytes:
-    """Codifica preimage conforme PREIMAGE-FRAME-01 (injetivo, big-endian, tipado)."""
-    if not domain:
-        raise SpecContractViolationError(
-            "REJECTED_AMBIGUOUS_PREIMAGE", "domínio não pode ser vazio"
-        )
-    if unicodedata.normalize("NFC", domain) != domain:
-        raise SpecContractViolationError(
-            "REJECTED_UNICODE_VERSION_OR_NFC", "domínio deve estar em Unicode NFC"
-        )
-    domain_bytes = domain.encode("utf-8")
-    if len(domain_bytes) > 0xFFFF:
-        raise SpecContractViolationError(
-            "REJECTED_AMBIGUOUS_PREIMAGE", "domínio excede 65535 bytes"
-        )
-
-    parts = [
-        PREIMAGE_MAGIC,
-        b"\x00",
-        struct.pack(">H", len(domain_bytes)),
-        domain_bytes,
-        struct.pack(">I", len(fields)),
-    ]
-
-    for tag, payload in fields:
-        if tag not in VALID_PREIMAGE_TAGS:
-            raise SpecContractViolationError(
-                "REJECTED_AMBIGUOUS_PREIMAGE", f"type_tag inválido: {tag:#x}"
-            )
-        if tag == TAG_UTF8_NFC_STRING:
-            try:
-                decoded = payload.decode("utf-8")
-            except UnicodeDecodeError as exc:
-                raise SpecContractViolationError(
-                    "REJECTED_UNICODE_VERSION_OR_NFC", "UTF-8 inválido em campo 0x01"
-                ) from exc
-            if unicodedata.normalize("NFC", decoded) != decoded:
-                raise SpecContractViolationError(
-                    "REJECTED_UNICODE_VERSION_OR_NFC",
-                    "string em campo 0x01 não está normalizada em NFC",
-                )
-        elif tag == TAG_DIGEST_32B and len(payload) != 32:
-            raise SpecContractViolationError(
-                "REJECTED_AMBIGUOUS_PREIMAGE", "campo DIGEST_32B exige exatamente 32 bytes"
-            )
-        elif tag == TAG_UINT64_BE and len(payload) != 8:
-            raise SpecContractViolationError(
-                "REJECTED_AMBIGUOUS_PREIMAGE", "campo UINT64_BE exige exatamente 8 bytes"
-            )
-
-        parts.append(struct.pack(">BQ", tag, len(payload)))
-        parts.append(payload)
-
-    return b"".join(parts)
-
-
-# ---------------------------------------------------------------------------
-# R4-04 — Ordem causal estrita resolved_index > introduced_index
-# ---------------------------------------------------------------------------
-
-
 def validate_causal_index_order(
     *,
     introduced_index: int,
     resolved_index: int | None,
     tree_size: int,
 ) -> None:
-    """Enforça CAUSAL-INDEX-01: 0 <= introduced_index < resolved_index < tree_size."""
+    """Enforça B24 (`CAUSAL-INDEX-01`): `0 <= introduced_index < resolved_index < tree_size`."""
     if tree_size <= 0 or introduced_index < 0 or introduced_index >= tree_size:
         raise SpecContractViolationError(
-            "REJECTED_CAUSAL_INDEX_ORDER",
+            "ERR_CAUSE_RESOLUTION_ORDER",
             f"introduced_index={introduced_index} fora dos limites para tree_size={tree_size}",
         )
     if resolved_index is None:
         return
     if resolved_index <= introduced_index or resolved_index >= tree_size:
         raise SpecContractViolationError(
-            "REJECTED_CAUSAL_INDEX_ORDER",
+            "ERR_CAUSE_RESOLUTION_ORDER",
             f"esperado introduced_index ({introduced_index}) < resolved_index ({resolved_index}) < tree_size ({tree_size})",
         )
 
 
-# ---------------------------------------------------------------------------
-# R4-05 — Projeção SHA-256 real do Unicode 15.0.0 e validação do documento R5
-# ---------------------------------------------------------------------------
-
-
 def compute_unicode_15_projection_sha256() -> tuple[str, int, str]:
-    """Computa ao vivo o SHA-256 canônico da projeção UCD do Unicode 15.0.0."""
+    """Computa ao vivo o SHA-256 canônico da projeção UCD do Unicode 15.0.0 (`τ: LEMMA`)."""
     version = unicodedata.unidata_version
     hasher = hashlib.sha256()
     assigned = 0
@@ -457,318 +432,89 @@ def compute_unicode_15_projection_sha256() -> tuple[str, int, str]:
     return version, assigned, hasher.hexdigest()
 
 
-def validate_addendum_r5_document(doc_text: str) -> None:
-    """Valida que o addendum R5 fecha todos os 5 bloqueadores R4 sem placeholders."""
-    placeholder = PLACEHOLDER_RE.search(doc_text)
-    if placeholder is not None:
-        raise SpecContractViolationError(
-            "REJECTED_PLACEHOLDER_IN_SPEC",
-            f"marcador provisório proibido encontrado no addendum: {placeholder.group(0)!r}",
-        )
-
-    required_tokens = (
-        "AACA-F0.1-ADDENDUM-v2.2.16-R5",
-        "v2.2.0",
-        "segunda revisão",
-        "R4-01",
-        "RFC9162-ITER-01",
-        "RFC 9162 §2.1.3.2",
-        "RFC 9162 §2.1.4.2",
-        "REJECTED_RFC9162_INCLUSION",
-        "REJECTED_RFC9162_CONSISTENCY",
-        "R4-02",
-        "IDEMP-BEFORE-RESERVED-01",
-        "REJECTED_IDEMPOTENCY_CONFLICT",
-        "REJECTED_RESERVED",
-        "R4-03",
-        "PREIMAGE-FRAME-01",
-        "REJECTED_AMBIGUOUS_PREIMAGE",
-        "R4-04",
-        "CAUSAL-INDEX-01",
-        "resolved_index > introduced_index",
-        "REJECTED_CAUSAL_INDEX_ORDER",
-        "R4-05",
-        "AACA-UCD15-PROJECTION-V1",
-        EXPECTED_UNICODE_VERSION,
-        str(EXPECTED_UNICODE_ASSIGNED_COUNT),
-        EXPECTED_UNICODE_15_SHA256,
-        "test_aaca_f01_addendum_r5_closes_five_r4_blockers",
-    )
-    for token in required_tokens:
-        if token not in doc_text:
-            raise SpecContractViolationError(
-                "REJECTED_INCOMPLETE_R5_ADDENDUM",
-                f"cláusula ou identificador normativo ausente no addendum R5: {token!r}",
-            )
-
-    # Validar fechamento integral da matriz B22 (P1..P13), cada linha marcada CLOSED.
-    for prop_id in B22_PROPERTY_IDS:
-        row_re = re.compile(rf"^\|\s*`{prop_id}`\s*\|.+\|\s*`CLOSED`\s*\|$", re.MULTILINE)
-        if row_re.search(doc_text) is None:
-            raise SpecContractViolationError(
-                "REJECTED_INCOMPLETE_B22_MATRIX",
-                f"propriedade B22 {prop_id} ausente ou não fechada (`CLOSED`) na matriz",
-            )
-
-
-def test_aaca_f01_addendum_r5_closes_five_r4_blockers() -> None:
-    """Teste consumidor obrigatório que falha fechado se o addendum R5 ou qualquer fecho R4 for removido."""
-    assert ADDENDUM_R5_PATH.is_file(), f"Addendum R5 ausente: {ADDENDUM_R5_PATH}"
-    doc_text = ADDENDUM_R5_PATH.read_text(encoding="utf-8")
-
-    # 0. Validação normativa do documento e da matriz B22 P1–P13.
-    validate_addendum_r5_document(doc_text)
-
-    # 1. R4-01: RFC 9162 iterativo (MTH, inclusão e consistência + vetores negativos).
-    leaves = [f"evento-aaca-{i}".encode() for i in range(9)]
-    root_9 = mth_iterative(leaves)
-    for idx in range(len(leaves)):
-        proof = generate_inclusion_proof_iterative(leaves, idx)
-        assert verify_inclusion_proof_iterative(
-            _hash_leaf(leaves[idx]), idx, len(leaves), proof, root_9
-        )
-        # Folha adulterada deve falhar fechado.
-        assert not verify_inclusion_proof_iterative(
-            _hash_leaf(leaves[idx] + b"!"), idx, len(leaves), proof, root_9
-        )
-        # Elemento excedente na prova deve falhar fechado.
-        assert not verify_inclusion_proof_iterative(
-            _hash_leaf(leaves[idx]), idx, len(leaves), [*proof, b"\xaa" * 32], root_9
-        )
-
-    # Consistência RFC 9162 §2.1.4.2: potência de 2 (2->5, 4->7), não potência de 2 (3->5, 3->9) e igualdade (5->5).
-    for first, second in ((2, 5), (4, 7), (3, 5), (3, 9), (5, 5)):
-        first_root = mth_iterative(leaves[:first])
-        second_root = mth_iterative(leaves[:second])
-        c_proof = generate_consistency_proof_iterative(leaves[:second], first, second)
-        assert verify_consistency_proof_iterative(first, second, first_root, second_root, c_proof)
-        if first < second:
-            # Prefixo reescrito não pode passar por extensão append-only.
-            forged = list(leaves[:second])
-            forged[0] = b"prefixo-reescrito"
-            forged_second_root = mth_iterative(forged)
-            assert not verify_consistency_proof_iterative(
-                first, second, first_root, forged_second_root, c_proof
-            )
-            # Prova truncada falha fechado.
-            assert not verify_consistency_proof_iterative(
-                first, second, first_root, second_root, c_proof[:-1]
-            )
-
-    # Limites inválidos de consistência (first == 0 ou first > second) falham fechado.
-    assert not verify_consistency_proof_iterative(0, 5, _sha256(b""), mth_iterative(leaves[:5]), [])
-    assert not verify_consistency_proof_iterative(
-        5, 3, mth_iterative(leaves[:5]), mth_iterative(leaves[:3]), []
-    )
-
-    # 2. R4-02: Idempotência antes de RESERVED.
-    store = ReservationStore()
-    digest_a = _sha256(b"payload-a")
-    digest_b = _sha256(b"payload-b")
-
-    first_res = store.reserve(
-        scope="aaca-f01",
-        idempotency_key="req-001",
-        resource_id="slot-42",
-        payload_digest=digest_a,
-    )
-    assert first_res.verdict == "OK_RESERVED"
-    assert not first_res.idempotent_replay
-
-    # Retry idempotente sobre recurso já RESERVED DEVE retornar o mesmo recibo.
-    replay_res = store.reserve(
-        scope="aaca-f01",
-        idempotency_key="req-001",
-        resource_id="slot-42",
-        payload_digest=digest_a,
-    )
-    assert replay_res.verdict == "OK_IDEMPOTENT_REPLAY"
-    assert replay_res.idempotent_replay
-    assert replay_res.receipt_id == first_res.receipt_id
-
-    # Mesma chave com digest divergente falha fechado com REJECTED_IDEMPOTENCY_CONFLICT.
-    try:
-        store.reserve(
-            scope="aaca-f01",
-            idempotency_key="req-001",
-            resource_id="slot-42",
-            payload_digest=digest_b,
-        )
-    except SpecContractViolationError as exc:
-        assert exc.code == "REJECTED_IDEMPOTENCY_CONFLICT"
-    else:
-        raise AssertionError("Esperado REJECTED_IDEMPOTENCY_CONFLICT para digest divergente")
-
-    # Chave inédita em recurso RESERVED falha fechado com REJECTED_RESERVED.
-    try:
-        store.reserve(
-            scope="aaca-f01",
-            idempotency_key="req-002",
-            resource_id="slot-42",
-            payload_digest=digest_b,
-        )
-    except SpecContractViolationError as exc:
-        assert exc.code == "REJECTED_RESERVED"
-    else:
-        raise AssertionError("Esperado REJECTED_RESERVED para chave inédita em slot RESERVED")
-
-    # 3. R4-03: Framing injetivo de preimages.
-    p_ab_c = frame_preimage("aaca.f01.test", [(TAG_RAW_BYTES, b"ab"), (TAG_RAW_BYTES, b"c")])
-    p_a_bc = frame_preimage("aaca.f01.test", [(TAG_RAW_BYTES, b"a"), (TAG_RAW_BYTES, b"bc")])
-    assert p_ab_c != p_a_bc
-
-    p_delim_1 = frame_preimage("aaca.f01.test", [(TAG_RAW_BYTES, b"a:b"), (TAG_RAW_BYTES, b"c")])
-    p_delim_2 = frame_preimage("aaca.f01.test", [(TAG_RAW_BYTES, b"a"), (TAG_RAW_BYTES, b"b:c")])
-    assert p_delim_1 != p_delim_2
-
-    p_dom_1 = frame_preimage("aaca.f01.dom1", [(TAG_RAW_BYTES, b"x")])
-    p_dom_2 = frame_preimage("aaca.f01.dom2", [(TAG_RAW_BYTES, b"x")])
-    assert p_dom_1 != p_dom_2
-
-    # String não-NFC (NFD "e\u0301" em vez de "\u00e9") falha fechado no campo 0x01.
-    try:
-        frame_preimage("aaca.f01.test", [(TAG_UTF8_NFC_STRING, "e\u0301".encode("utf-8"))])
-    except SpecContractViolationError as exc:
-        assert exc.code == "REJECTED_UNICODE_VERSION_OR_NFC"
-    else:
-        raise AssertionError("Esperado REJECTED_UNICODE_VERSION_OR_NFC para string NFD")
-
-    # 4. R4-04: Ordem causal estrita resolved_index > introduced_index.
-    validate_causal_index_order(introduced_index=2, resolved_index=None, tree_size=9)
-    validate_causal_index_order(introduced_index=2, resolved_index=5, tree_size=9)
-
-    for bad_resolved in (2, 1, -1, 9):
-        try:
-            validate_causal_index_order(
-                introduced_index=2, resolved_index=bad_resolved, tree_size=9
-            )
-        except SpecContractViolationError as exc:
-            assert exc.code == "REJECTED_CAUSAL_INDEX_ORDER"
-        else:
-            raise AssertionError(
-                f"Esperado REJECTED_CAUSAL_INDEX_ORDER para resolved_index={bad_resolved}"
-            )
-
-    # 5. R4-05: SHA-256 real do Unicode 15.0.0 recomputado ao vivo quando runtime é Unicode 15.0.0.
-    if unicodedata.unidata_version == EXPECTED_UNICODE_VERSION:
-        version, assigned, digest_hex = compute_unicode_15_projection_sha256()
-        assert version == EXPECTED_UNICODE_VERSION
-        assert assigned == EXPECTED_UNICODE_ASSIGNED_COUNT
-        assert digest_hex == EXPECTED_UNICODE_15_SHA256
-    assert EXPECTED_UNICODE_15_SHA256 in doc_text
-
-
-class AacaF01AddendumR5Tests(unittest.TestCase):
-    """Integração com `python3 -m unittest discover -s scripts/tests` e testes negativos de mutação."""
-
-    def test_addendum_r5_closes_five_r4_blockers(self) -> None:
-        test_aaca_f01_addendum_r5_closes_five_r4_blockers()
-
-    def test_fails_closed_if_any_r4_closure_or_b22_row_is_removed(self) -> None:
-        doc_text = ADDENDUM_R5_PATH.read_text(encoding="utf-8")
-
-        for removed_token in (
-            "RFC9162-ITER-01",
-            "IDEMP-BEFORE-RESERVED-01",
-            "PREIMAGE-FRAME-01",
-            "resolved_index > introduced_index",
-            EXPECTED_UNICODE_15_SHA256,
-            "`P13`",
-        ):
-            mutated = doc_text.replace(removed_token, "")
-            with self.assertRaises(SpecContractViolationError):
-                validate_addendum_r5_document(mutated)
-
-    def test_fails_closed_if_placeholder_reintroduced(self) -> None:
-        doc_text = ADDENDUM_R5_PATH.read_text(encoding="utf-8")
-        mutated = doc_text.replace(EXPECTED_UNICODE_15_SHA256, "0" * 64)
-        with self.assertRaises(SpecContractViolationError) as ctx:
-            validate_addendum_r5_document(mutated)
-        self.assertEqual(ctx.exception.code, "REJECTED_PLACEHOLDER_IN_SPEC")
-
-
 # ---------------------------------------------------------------------------
-# AACA-F0.1-CANONICAL.md — Integridade normativa (tabelas Q/R, B22..B28, vetores 1..9)
+# Validador consolidado do documento único + alinhamento contra aaca-f0.v1.schema.json
 # ---------------------------------------------------------------------------
 
 
-def reconstruct_rfc9162_iterative(
-    leaf_hash: bytes,
-    leaf_index: int,
-    tree_size: int,
-    audit_path: list[bytes],
-) -> bytes:
-    """Reconstrução iterativa de raiz Merkle conforme RFC 9162 §2.1.4.2."""
-    if tree_size <= 0 or leaf_index < 0 or leaf_index >= tree_size:
-        raise ValueError("ERR_B25_INVALID_INDEX")
-    if len(leaf_hash) != 32:
-        raise ValueError("ERR_B25_INVALID_LEAF_HASH")
-
-    fn = leaf_index
-    sn = tree_size - 1
-    current = leaf_hash
-
-    for sibling in audit_path:
-        if len(sibling) != 32:
-            raise ValueError("ERR_B25_INVALID_PATH_NODE")
-        if sn == 0:
-            raise ValueError("ERR_B25_EXTRA_PATH_NODES")
-        if (fn & 1) == 1 or fn == sn:
-            current = _hash_node(sibling, current)
-            while fn != 0 and (fn & 1) == 0:
-                fn >>= 1
-                sn >>= 1
-        else:
-            current = _hash_node(current, sibling)
-        fn >>= 1
-        sn >>= 1
-
-    if sn != 0:
-        raise ValueError("ERR_B25_INCOMPLETE_PATH")
-    return current
-
-
-def _mth_reference(leaves: list[bytes]) -> bytes:
-    """Referência RFC 9162 §2.1.1 usada para validação cruzada dos vetores 1..9."""
-    n = len(leaves)
-    if n == 0:
-        return _sha256(b"")
-    if n == 1:
-        return _hash_leaf(leaves[0])
-    k = 1
-    while (k << 1) < n:
-        k <<= 1
-    return _hash_node(_mth_reference(leaves[:k]), _mth_reference(leaves[k:]))
-
-
-def extract_merkle_vectors_payload(spec_text: str) -> dict:
+def extract_merkle_vectors_payload(spec_text: str) -> dict[str, Any]:
     match = MERKLE_VECTORS_RE.search(spec_text)
     if not match:
         raise ValueError("Bloco JSON de vetores Merkle 1..9 ausente na especificação.")
     return json.loads(match.group(1))
 
 
-def validate_aaca_f01_canonical_spec(spec_text: str) -> list[str]:
-    """Valida a integridade normativa completa de AACA-F0.1-CANONICAL.md."""
+def load_canonical_f0_schema() -> dict[str, Any]:
+    if not SCHEMA_PATH.is_file():
+        raise FileNotFoundError(f"Schema canônico ausente: {SCHEMA_PATH}")
+    return json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+
+
+def extract_schema_b22_bijection(schema_bundle: dict[str, Any]) -> dict[str, str]:
+    """Extrai a bijeção P1..P13 -> ERR_B22_P01..P13_* diretamente de `exit_status` no schema."""
+    exit_status_def = schema_bundle["$defs"]["exit_status"]
+    rejected_branch = exit_status_def["oneOf"][1]
+    mapping: dict[str, str] = {}
+    for rule in rejected_branch.get("allOf", []):
+        pred = rule["if"]["properties"]["failed_predicate"]["const"]
+        code = rule["then"]["properties"]["rejection_code"]["const"]
+        mapping[pred] = code
+    return mapping
+
+
+def validate_no_duplicate_aaca_f01_specs(specs_dir: Path = DOCS_SPECS_DIR) -> list[str]:
+    """Falha fechado se existir qualquer adendo separado ou especificação duplicada de AACA-F0.1."""
     violations: list[str] = []
+    if not SPEC_PATH.is_file():
+        violations.append(f"especificação canônica única ausente: {SPEC_PATH}")
+    if LEGACY_ADDENDUM_R5_PATH.exists():
+        violations.append(
+            f"duplicidade de spec proibida: {LEGACY_ADDENDUM_R5_PATH.name} deve permanecer deletado após fusão"
+        )
+    if specs_dir.is_dir():
+        for path in sorted(specs_dir.glob("AACA-F0.1*.md")):
+            if path.name != SPEC_PATH.name:
+                violations.append(
+                    f"documento AACA-F0.1 paralelo/duplicado proibido em docs/specs/: {path.name}"
+                )
+    return violations
+
+
+def validate_aaca_f01_canonical_spec(
+    spec_text: str,
+    schema_bundle: dict[str, Any] | None = None,
+) -> list[str]:
+    """Valida a integridade normativa completa de `AACA-F0.1-CANONICAL.md` (`v2.2.16-R5`)
+    e seu alinhamento 1-para-1 com `schemas/aaca/aaca-f0.v1.schema.json`.
+    """
+    violations: list[str] = []
+    bundle = schema_bundle if schema_bundle is not None else load_canonical_f0_schema()
 
     # 1. Ausência absoluta de placeholders
     for name, pattern in PLACEHOLDER_PATTERNS:
         if pattern.search(spec_text):
             violations.append(f"placeholder proibido detectado: {name}")
 
-    # 2. Prontidão e separação epistêmica
+    # 2. Prontidão, versão consolidada v2.2.16-R5 e separação epistêmica
     required_epistemic = (
         "READY_FOR_IMPLEMENTATION",
         "SPECIFIED != IMPLEMENTED != VERIFIED != INDEPENDENTLY_VERIFIED",
         "AACA-F0.1",
-        "v2.2.16-R4",
+        "v2.2.16-R5",
+        "schemas/aaca/aaca-f0.v1.schema.json",
     )
     for token in required_epistemic:
         if token not in spec_text:
             violations.append(f"marcador epistêmico/versão ausente: {token}")
 
-    # 3. Tabelas de estados Q/R
+    # 3. Numeração única e não-sobreposta das 9 seções (## 1. .. ## 9.)
+    h2_numbers = [int(m.group(1)) for m in re.finditer(r"^## (\d+)\. ", spec_text, re.MULTILINE)]
+    if h2_numbers != list(range(1, 10)):
+        violations.append(
+            f"numeração de seções de nível 2 deve ser exatamente 1..9 sem sobreposição, encontrado: {h2_numbers}"
+        )
+
+    # 4. Tabelas de estados Q/R
     for state in (
         "UNRESERVED",
         "RESERVED",
@@ -782,16 +528,37 @@ def validate_aaca_f01_canonical_spec(spec_text: str) -> list[str]:
         if f"`{state}`" not in spec_text:
             violations.append(f"estado normativo Q/R ausente: {state}")
 
-    # 4. Cobertura integral dos blocos B22..B28
+    # 5. Cobertura integral dos blocos B22..B28 (cada bloco aparece exatamente uma vez como título)
     for block_num in range(22, 29):
         block_id = f"B{block_num}"
-        if f"Bloco {block_id}" not in spec_text:
-            violations.append(f"seção normativa ausente: Bloco {block_id}")
+        headings = re.findall(rf"^## \d+\. Bloco {block_id}\b", spec_text, re.MULTILINE)
+        if len(headings) != 1:
+            violations.append(
+                f"Bloco {block_id} deve aparecer exatamente uma vez como título principal, encontrado: {len(headings)}"
+            )
 
-    # 5. B22: matriz exaustiva P1..P13, fechamento decimal->binary64 e limites agregados
+    # 6. B22: matriz única P1..P13 em bijeção 1-para-1 com exit_status no schema
+    schema_b22 = extract_schema_b22_bijection(bundle)
+    if len(schema_b22) != 13:
+        violations.append(
+            f"schema exit_status deve declarar 13 predicados B22, encontrado: {len(schema_b22)}"
+        )
     for idx in range(1, 14):
-        if f"| `P{idx}` |" not in spec_text:
-            violations.append(f"predicado B22 ausente na matriz: P{idx}")
+        pred = f"P{idx}"
+        expected_code = schema_b22.get(pred)
+        if not expected_code:
+            violations.append(f"predicado B22 {pred} ausente no schema exit_status")
+            continue
+        row_matches = re.findall(
+            rf"^\|\s*`{pred}`\s*\|.+\|\s*`{re.escape(expected_code)}`\s*\|\s*`CLOSED`\s*\|$",
+            spec_text,
+            re.MULTILINE,
+        )
+        if len(row_matches) != 1:
+            violations.append(
+                f"matriz B22 divergente para {pred} -> {expected_code}: esperado 1 linha CLOSED, encontrado {len(row_matches)}"
+            )
+
     for token in (
         "binary64",
         "RFC 8785",
@@ -806,11 +573,12 @@ def validate_aaca_f01_canonical_spec(spec_text: str) -> list[str]:
         if token not in spec_text:
             violations.append(f"requisito numérico/limite B22 ausente: {token}")
 
-    # 6. B23: SQLite WAL + synchronous=FULL + idempotency_key antes de RESERVED
+    # 7. B23: SQLite WAL + synchronous=FULL + idempotency_key antes de RESERVED
     for token in (
         "PRAGMA journal_mode = WAL;",
         "PRAGMA synchronous = FULL;",
         "BEGIN IMMEDIATE",
+        "IDEMP-BEFORE-RESERVED-01",
         "Confirm(",
         "Abandon(",
         "ERR_IDEMPOTENCY_CONFLICT",
@@ -831,9 +599,17 @@ def validate_aaca_f01_canonical_spec(spec_text: str) -> list[str]:
                 "B23 violado: consulta a idempotency_log deve preceder checagem de estado RESERVED"
             )
 
-    # 7. B24: CauseResolutionEvent / TC-236 com resolved_index > introduced_index estrito
+    # 8. B24: CauseResolutionEvent imutável / TC-236 alinhado a x-semantic-invariants do schema
+    cause_def = bundle["$defs"]["CauseResolutionEvent"]
+    for invariant in cause_def.get("x-semantic-invariants", []):
+        if invariant not in spec_text:
+            violations.append(
+                f"B24 divergente do schema CauseResolutionEvent: invariante ausente {invariant!r}"
+            )
     for token in (
         "CauseResolutionEvent",
+        "immutable: true",
+        "CAUSAL-INDEX-01",
         "TC-236",
         "resolved_index > introduced_index",
         "resolved_index == introduced_index",
@@ -842,12 +618,16 @@ def validate_aaca_f01_canonical_spec(spec_text: str) -> list[str]:
         if token not in spec_text:
             violations.append(f"requisito B24 ausente: {token}")
 
-    # 8. B25: algoritmo iterativo RFC 9162 §2.1.4.2 + domain separation 0x00/0x01 + vetores 1..9
+    # 9. B25: Merkle RFC 9162 iterativo (§2.1.3.2 inclusão + §2.1.4.2 consistência + vetores 1..9)
     for token in (
+        "RFC9162-ITER-01",
+        "RFC 9162 §2.1.3.2",
         "RFC 9162 §2.1.4.2",
         "0x00",
         "0x01",
         "def reconstruct_iterative(",
+        "REJECTED_RFC9162_INCLUSION",
+        "REJECTED_RFC9162_CONSISTENCY",
         EMPTY_MERKLE_ROOT_SHA256,
     ):
         if token not in spec_text:
@@ -887,30 +667,68 @@ def validate_aaca_f01_canonical_spec(spec_text: str) -> list[str]:
     except (ValueError, KeyError, json.JSONDecodeError) as exc:
         violations.append(f"B25 falha ao validar vetores Merkle 1..9: {exc}")
 
-    # 9. B26: framing binário inequívoco de ResultDigestInput e TransitionDigestInput
+    # 10. B26: Bootstrap Ed25519 + estados de disponibilidade (alinhado a BootstrapManifest) + B26.2 framing único
+    bootstrap_def = bundle["$defs"]["BootstrapManifest"]
+    avail_statuses = bootstrap_def["properties"]["availability"]["properties"]["status"]["enum"]
+    for status in avail_statuses:
+        if f"`{status}`" not in spec_text:
+            violations.append(
+                f"B26 divergente de BootstrapManifest: estado de disponibilidade ausente {status!r}"
+            )
     for token in (
+        "B26.1",
+        "BootstrapManifest",
+        "Ed25519",
+        "min_quorum",
+        "reachable_mirrors",
+        "B26.2",
+        "LP32_BE",
         "ResultDigestInput",
         "TransitionDigestInput",
+        "BootstrapManifestInput",
         "AACA-F0.1:RESULT_DIGEST:v1\\x00",
         "AACA-F0.1:TRANSITION_DIGEST:v1\\x00",
+        "AACA-F0.1:BOOTSTRAP_MANIFEST:v1\\x00",
         "LP32(",
         "u32_be(",
         "u64_be(",
+        "REJECTED_AMBIGUOUS_PREIMAGE",
     ):
         if token not in spec_text:
             violations.append(f"requisito B26 ausente: {token}")
 
-    # 10. B27: Unicode 15.0.0 NFC -> JCS e SHA-256 verificado de NormalizationTest.txt
+    # Gramática conflitante do addendum legado não pode coexistir com LP32_BE
+    if "PREIMAGE-FRAME-01" in spec_text or "u16_be(len(domain))" in spec_text:
+        violations.append(
+            "B26 violado: gramática binária conflitante (PREIMAGE-FRAME-01 / u16_be) não pode coexistir com LP32_BE"
+        )
+
+    # 11. B27: ambas as âncoras verificadas Unicode 15.0.0 sem conflito
     for token in (
         "Unicode 15.0.0",
+        "AACA-UCD15-PROJECTION-V1",
+        str(EXPECTED_UNICODE_ASSIGNED_COUNT),
+        EXPECTED_UNICODE_15_SHA256,
+        "τ: LEMMA",
         "NormalizationTest.txt",
         UNICODE_15_0_0_NORMALIZATION_TEST_SHA256,
     ):
         if token not in spec_text:
             violations.append(f"requisito B27 ausente: {token}")
 
-    # 11. B28: disciplina epistêmica AACA
-    for token in ("AACA-I9", "AACA-I12"):
+    # 12. B28: deduplicação em 5 fases sem perda de atestação + disciplina epistêmica AACA
+    for token in (
+        "Deduplicação em 5 Fases sem Perda de Atestação",
+        "Fase 1",
+        "Fase 2",
+        "Fase 3",
+        "Fase 4",
+        "Fase 5",
+        "Zero perda de atestação",
+        "AACA-I9",
+        "AACA-I12",
+        "REJECTED_GATE_INFERENCE",
+    ):
         if token not in spec_text:
             violations.append(f"requisito B28 ausente: {token}")
 
@@ -918,13 +736,147 @@ def validate_aaca_f01_canonical_spec(spec_text: str) -> list[str]:
 
 
 def test_aaca_f01_canonical_has_no_placeholders_and_covers_b22_to_b28() -> None:
-    """Teste consumidor obrigatório: falha se qualquer bloco B22–B28 ou digest for removido."""
-    assert SPEC_PATH.is_file(), f"Especificação canônica ausente: {SPEC_PATH}"
+    """Teste consumidor obrigatório: falha fechado se houver duplicidade de spec,
+    placeholder, remoção de bloco B22–B28 ou divergência contra `aaca-f0.v1.schema.json`.
+    """
+    dup_violations = validate_no_duplicate_aaca_f01_specs()
+    assert dup_violations == [], "Duplicidade de especificação AACA-F0.1 detectada:\n" + "\n".join(
+        dup_violations
+    )
+
     spec_text = SPEC_PATH.read_text(encoding="utf-8")
-    violations = validate_aaca_f01_canonical_spec(spec_text)
+    schema_bundle = load_canonical_f0_schema()
+
+    # Confirma presença dos 5 contratos no bundle de schema
+    assert {
+        "P_v1",
+        "exit_status",
+        "BootstrapManifest",
+        "CauseResolutionEvent",
+        "AlgorithmCardV1",
+    }.issubset(set(schema_bundle["$defs"].keys()))
+
+    violations = validate_aaca_f01_canonical_spec(spec_text, schema_bundle)
     assert violations == [], "Violações normativas em AACA-F0.1-CANONICAL.md:\n" + "\n".join(
         violations
     )
+
+    # Recomputação ao vivo da âncora UCD 15.0.0 offline (τ: LEMMA) quando runtime é Unicode 15.0.0
+    if unicodedata.unidata_version == EXPECTED_UNICODE_VERSION:
+        version, assigned, digest_hex = compute_unicode_15_projection_sha256()
+        assert version == EXPECTED_UNICODE_VERSION
+        assert assigned == EXPECTED_UNICODE_ASSIGNED_COUNT
+        assert digest_hex == EXPECTED_UNICODE_15_SHA256
+
+
+def test_aaca_f01_consolidated_executable_contracts() -> None:
+    """Valida de forma executável os contratos consolidados B23, B24, B25 e B26.2."""
+    # 1. B25: RFC 9162 iterativo (MTH, inclusão §2.1.3.2 e consistência §2.1.4.2 + vetores negativos)
+    leaves = [f"evento-aaca-{i}".encode() for i in range(9)]
+    root_9 = mth_iterative(leaves)
+    for idx in range(len(leaves)):
+        proof = generate_inclusion_proof_iterative(leaves, idx)
+        assert verify_inclusion_proof_iterative(
+            _hash_leaf(leaves[idx]), idx, len(leaves), proof, root_9
+        )
+        assert not verify_inclusion_proof_iterative(
+            _hash_leaf(leaves[idx] + b"!"), idx, len(leaves), proof, root_9
+        )
+        assert not verify_inclusion_proof_iterative(
+            _hash_leaf(leaves[idx]), idx, len(leaves), [*proof, b"\xaa" * 32], root_9
+        )
+
+    for first, second in ((2, 5), (4, 7), (3, 5), (3, 9), (5, 5)):
+        first_root = mth_iterative(leaves[:first])
+        second_root = mth_iterative(leaves[:second])
+        c_proof = generate_consistency_proof_iterative(leaves[:second], first, second)
+        assert verify_consistency_proof_iterative(first, second, first_root, second_root, c_proof)
+        if first < second:
+            forged = list(leaves[:second])
+            forged[0] = b"prefixo-reescrito"
+            forged_second_root = mth_iterative(forged)
+            assert not verify_consistency_proof_iterative(
+                first, second, first_root, forged_second_root, c_proof
+            )
+            assert not verify_consistency_proof_iterative(
+                first, second, first_root, second_root, c_proof[:-1]
+            )
+
+    assert not verify_consistency_proof_iterative(0, 5, _sha256(b""), mth_iterative(leaves[:5]), [])
+    assert not verify_consistency_proof_iterative(
+        5, 3, mth_iterative(leaves[:5]), mth_iterative(leaves[:3]), []
+    )
+
+    # 2. B23: Idempotência antes de RESERVED
+    store = ReservationStore()
+    digest_a = _sha256(b"payload-a")
+    digest_b = _sha256(b"payload-b")
+
+    first_res = store.reserve(
+        scope="aaca-f01",
+        idempotency_key="req-001",
+        resource_id="slot-42",
+        payload_digest=digest_a,
+    )
+    assert first_res.verdict == "OK_RESERVED"
+    assert not first_res.idempotent_replay
+
+    replay_res = store.reserve(
+        scope="aaca-f01",
+        idempotency_key="req-001",
+        resource_id="slot-42",
+        payload_digest=digest_a,
+    )
+    assert replay_res.verdict == "OK_IDEMPOTENT_REPLAY"
+    assert replay_res.idempotent_replay
+    assert replay_res.receipt_id == first_res.receipt_id
+
+    try:
+        store.reserve(
+            scope="aaca-f01",
+            idempotency_key="req-001",
+            resource_id="slot-42",
+            payload_digest=digest_b,
+        )
+    except SpecContractViolationError as exc:
+        assert exc.code == "ERR_IDEMPOTENCY_CONFLICT"
+    else:
+        raise AssertionError("Esperado ERR_IDEMPOTENCY_CONFLICT para digest divergente")
+
+    try:
+        store.reserve(
+            scope="aaca-f01",
+            idempotency_key="req-002",
+            resource_id="slot-42",
+            payload_digest=digest_b,
+        )
+    except SpecContractViolationError as exc:
+        assert exc.code == "REJECTED_RESERVED"
+    else:
+        raise AssertionError("Esperado REJECTED_RESERVED para chave inédita em slot RESERVED")
+
+    # 3. B26.2: Framing injetivo único LP32_BE
+    assert frame_lp32_preimage("AACA-F0.1:RESULT_DIGEST:v1", [b"ab", b"c"]) != frame_lp32_preimage(
+        "AACA-F0.1:RESULT_DIGEST:v1", [b"a", b"bc"]
+    )
+    assert frame_lp32_preimage("AACA-F0.1:RESULT_DIGEST:v1", [b"x"]) != frame_lp32_preimage(
+        "AACA-F0.1:BOOTSTRAP_MANIFEST:v1", [b"x"]
+    )
+
+    # 4. B24: Ordem causal estrita resolved_index > introduced_index
+    validate_causal_index_order(introduced_index=2, resolved_index=None, tree_size=9)
+    validate_causal_index_order(introduced_index=2, resolved_index=5, tree_size=9)
+    for bad_resolved in (2, 1, -1, 9):
+        try:
+            validate_causal_index_order(
+                introduced_index=2, resolved_index=bad_resolved, tree_size=9
+            )
+        except SpecContractViolationError as exc:
+            assert exc.code == "ERR_CAUSE_RESOLUTION_ORDER"
+        else:
+            raise AssertionError(
+                f"Esperado ERR_CAUSE_RESOLUTION_ORDER para resolved_index={bad_resolved}"
+            )
 
 
 MUTATION_CASES: tuple[tuple[str, str], ...] = (
@@ -936,13 +888,17 @@ MUTATION_CASES: tuple[tuple[str, str], ...] = (
     ("Bloco B27", "Bloco REMOVIDO"),
     ("Bloco B28", "Bloco REMOVIDO"),
     ("| `P13` |", "| `REMOVIDO` |"),
+    ("ERR_B22_P02_NFC_REQUIRED", "ERR_B22_P02_MISMATCH"),
     ("resolved_index > introduced_index", "resolved_index >= introduced_index"),
     ("def reconstruct_iterative(", "def reconstruct_recursive("),
+    ("BootstrapManifest", "BootstrapRemovido"),
+    ("Deduplicação em 5 Fases sem Perda de Atestação", "Secao Removida"),
     (UNICODE_15_0_0_NORMALIZATION_TEST_SHA256, "f2e5f7c..."),
+    (EXPECTED_UNICODE_15_SHA256, "0" * 64),
 )
 
 
-def _assert_raises_value_error(pattern: str, fn, *args) -> None:
+def _assert_raises_value_error(pattern: str, fn: Any, *args: Any) -> None:
     try:
         fn(*args)
     except ValueError as exc:
@@ -955,7 +911,7 @@ def _assert_raises_value_error(pattern: str, fn, *args) -> None:
 
 
 def test_b25_merkle_vectors_1_to_9_verify_cryptographically_and_reject_tampering() -> None:
-    """Valida cruzadamente todos os 9 vetores RFC 9162 §2.1.4.2 e casos negativos fail-closed."""
+    """Valida cruzadamente todos os 9 vetores RFC 9162 e casos negativos fail-closed."""
     spec_text = SPEC_PATH.read_text(encoding="utf-8")
     payload = extract_merkle_vectors_payload(spec_text)
     assert payload["empty_root"] == EMPTY_MERKLE_ROOT_SHA256
@@ -975,7 +931,6 @@ def test_b25_merkle_vectors_1_to_9_verify_cryptographically_and_reject_tampering
         )
         assert reconstructed.hex() == expected_mth
 
-    # Casos negativos fail-closed do algoritmo iterativo RFC 9162 §2.1.4.2
     vec8 = payload["vectors"][7]
     leaf8 = bytes.fromhex(vec8["leaf_hash"])
     path8 = [bytes.fromhex(node) for node in vec8["audit_path"]]
@@ -1006,13 +961,18 @@ def test_b25_merkle_vectors_1_to_9_verify_cryptographically_and_reject_tampering
 
 
 def test_validator_fails_closed_when_normative_requirement_mutated() -> None:
-    """Garante que o validador falha imediatamente sob remoção ou injeção de placeholder."""
+    """Garante que o validador falha imediatamente sob remoção, injeção de placeholder ou conflito."""
     spec_text = SPEC_PATH.read_text(encoding="utf-8")
+    schema_bundle = load_canonical_f0_schema()
     for target, replacement in MUTATION_CASES:
         assert target in spec_text, f"Alvo de mutação ausente: {target!r}"
         mutated = spec_text.replace(target, replacement)
-        violations = validate_aaca_f01_canonical_spec(mutated)
+        violations = validate_aaca_f01_canonical_spec(mutated, schema_bundle)
         assert violations, f"Validador deveria falhar ao substituir {target!r} por {replacement!r}"
+
+    # Reintrodução de gramática conflitante PREIMAGE-FRAME-01 deve falhar fechado
+    conflicting = spec_text + "\nPREIMAGE-FRAME-01 u16_be(len(domain))\n"
+    assert validate_aaca_f01_canonical_spec(conflicting, schema_bundle)
 
 
 class TestAacaF01CanonicalSpec(unittest.TestCase):
@@ -1020,6 +980,9 @@ class TestAacaF01CanonicalSpec(unittest.TestCase):
 
     def test_canonical_spec_integrity(self) -> None:
         test_aaca_f01_canonical_has_no_placeholders_and_covers_b22_to_b28()
+
+    def test_consolidated_executable_contracts(self) -> None:
+        test_aaca_f01_consolidated_executable_contracts()
 
     def test_merkle_vectors_1_to_9(self) -> None:
         test_b25_merkle_vectors_1_to_9_verify_cryptographically_and_reject_tampering()
