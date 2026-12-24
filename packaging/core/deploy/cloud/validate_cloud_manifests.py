@@ -48,6 +48,13 @@ RETIRED_MANIFESTS = [
     "billing-networkpolicy.yaml",
 ]
 
+REQUIRED_EGRESS_EXCEPT_CIDRS = (
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "169.254.0.0/16",
+)
+
 
 def check_container_rust_toolchain_parity(repo_root: Path = REPO_ROOT) -> list[str]:
     """Fail closed if any container Rust builder FROM tag diverges from rust-toolchain.toml."""
@@ -539,6 +546,159 @@ def check_nats_jetstream_ha(nats_path: Path) -> list[str]:
     return errors
 
 
+def check_networkpolicy_egress(netpol_path: Path) -> list[str]:
+    """Fail closed if any NetworkPolicy egress rule omits 'to' or allows unrestricted 0.0.0.0/0 without RFC1918/IMDS exceptions."""
+    errors: list[str] = []
+    if not netpol_path.is_file():
+        return [f"missing manifest: {netpol_path.name}"]
+
+    raw_text = netpol_path.read_text(encoding="utf-8")
+
+    try:
+        import yaml  # type: ignore[import-untyped]
+    except ImportError:
+        if "ipBlock:" not in raw_text:
+            errors.append(
+                f"{netpol_path.name} TCP 443 egress must restrict destination with an explicit ipBlock"
+            )
+        for cidr in REQUIRED_EGRESS_EXCEPT_CIDRS:
+            if cidr not in raw_text:
+                errors.append(
+                    f"{netpol_path.name} egress ipBlock.except missing required CIDR: {cidr}"
+                )
+        return errors
+
+    docs = [doc for doc in yaml.safe_load_all(raw_text) if isinstance(doc, dict)]
+    netpols = [doc for doc in docs if doc.get("kind") == "NetworkPolicy"]
+    if not netpols:
+        return [f"{netpol_path.name} missing NetworkPolicy document"]
+
+    has_constrained_https_egress = False
+    for doc in netpols:
+        name = doc.get("metadata", {}).get("name", "<unnamed>")
+        spec = doc.get("spec", {})
+        egress_rules = spec.get("egress")
+        if not isinstance(egress_rules, list) or not egress_rules:
+            errors.append(
+                f"{netpol_path.name} NetworkPolicy/{name} must declare non-empty spec.egress"
+            )
+            continue
+
+        for idx, rule in enumerate(egress_rules):
+            if not isinstance(rule, dict):
+                errors.append(
+                    f"{netpol_path.name} NetworkPolicy/{name} egress rule #{idx} must be a mapping"
+                )
+                continue
+
+            to_peers = rule.get("to")
+            if not isinstance(to_peers, list) or not to_peers:
+                errors.append(
+                    f"{netpol_path.name} NetworkPolicy/{name} egress rule #{idx} must define a non-empty 'to' block (unrestricted egress is forbidden)"
+                )
+                continue
+
+            ports = {
+                (str(p.get("protocol", "TCP")).upper(), p.get("port"))
+                for p in rule.get("ports", [])
+                if isinstance(p, dict)
+            }
+            is_https_rule = ("TCP", 443) in ports
+
+            for peer_idx, peer in enumerate(to_peers):
+                if not isinstance(peer, dict) or not peer:
+                    errors.append(
+                        f"{netpol_path.name} NetworkPolicy/{name} egress rule #{idx} peer #{peer_idx} must be a non-empty selector or ipBlock"
+                    )
+                    continue
+
+                ip_block = peer.get("ipBlock")
+                if ip_block is None:
+                    continue
+                if not isinstance(ip_block, dict):
+                    errors.append(
+                        f"{netpol_path.name} NetworkPolicy/{name} egress rule #{idx} peer #{peer_idx} ipBlock must be a mapping"
+                    )
+                    continue
+
+                cidr = str(ip_block.get("cidr", "")).strip()
+                except_raw = ip_block.get("except")
+                except_cidrs = (
+                    {str(c).strip() for c in except_raw if isinstance(c, str)}
+                    if isinstance(except_raw, list)
+                    else set()
+                )
+                missing_except = [c for c in REQUIRED_EGRESS_EXCEPT_CIDRS if c not in except_cidrs]
+                if cidr == "0.0.0.0/0" or is_https_rule:
+                    if missing_except:
+                        errors.append(
+                            f"{netpol_path.name} NetworkPolicy/{name} egress rule #{idx} ipBlock "
+                            f"(cidr={cidr!r}) must exclude RFC1918 and IMDS CIDRs in 'except'; "
+                            f"missing: {', '.join(missing_except)}"
+                        )
+                    elif cidr == "0.0.0.0/0" and is_https_rule:
+                        has_constrained_https_egress = True
+
+    if not has_constrained_https_egress:
+        errors.append(
+            f"{netpol_path.name} must define a TCP 443 egress rule with ipBlock cidr 0.0.0.0/0 "
+            f"excluding {', '.join(REQUIRED_EGRESS_EXCEPT_CIDRS)}"
+        )
+
+    return errors
+
+
+def check_ingress_probe_routes(ingress_path: Path) -> list[str]:
+    """Validate Ingress routes: enforce /v1/verify, /v1/billing, /readyz and forbid external /health."""
+    errors: list[str] = []
+    if not ingress_path.is_file():
+        return [f"missing manifest: {ingress_path.name}"]
+
+    raw_text = ingress_path.read_text(encoding="utf-8")
+    routes: dict[str, tuple[str, str]] = {}
+
+    try:
+        import yaml  # type: ignore[import-untyped]
+    except ImportError:
+        routes = parse_ingress_routes(raw_text)
+    else:
+        docs = [doc for doc in yaml.safe_load_all(raw_text) if isinstance(doc, dict)]
+        ingresses = [doc for doc in docs if doc.get("kind") == "Ingress"]
+        if not ingresses:
+            return [f"{ingress_path.name} missing Ingress document"]
+        for doc in ingresses:
+            for rule in doc.get("spec", {}).get("rules", []) or []:
+                if not isinstance(rule, dict):
+                    continue
+                for entry in rule.get("http", {}).get("paths", []) or []:
+                    if not isinstance(entry, dict):
+                        continue
+                    path = entry.get("path")
+                    path_type = entry.get("pathType") or ""
+                    svc_name = entry.get("backend", {}).get("service", {}).get("name") or ""
+                    if isinstance(path, str):
+                        routes[path] = (str(path_type), str(svc_name))
+
+    if "/health" in routes:
+        errors.append(
+            f"{ingress_path.name} must not expose liveness route /health externally; use /readyz (Exact) instead"
+        )
+    if routes.get("/readyz") != ("Exact", "arkhe-verify-api"):
+        errors.append(
+            f"{ingress_path.name} must route /readyz (Exact) to arkhe-verify-api, got {routes.get('/readyz')}"
+        )
+    if routes.get("/v1/verify") != ("Exact", "arkhe-verify-api"):
+        errors.append(
+            f"{ingress_path.name} must route /v1/verify (Exact) to arkhe-verify-api, got {routes.get('/v1/verify')}"
+        )
+    if routes.get("/v1/billing") != ("Prefix", "arkhe-verify-api"):
+        errors.append(
+            f"{ingress_path.name} must route /v1/billing (Prefix) to arkhe-verify-api, got {routes.get('/v1/billing')}"
+        )
+
+    return errors
+
+
 def check_deployment_hpa_replicas_conflict(deploy_path: Path, hpa_path: Path) -> list[str]:
     """Fail closed if a Deployment declares spec.replicas while an HPA targets the same Deployment."""
     errors: list[str] = []
@@ -634,7 +794,8 @@ def main() -> int:
         )
     )
 
-    netpol = (CLOUD_DIR / "networkpolicy.yaml").read_text(encoding="utf-8")
+    netpol_path = CLOUD_DIR / "networkpolicy.yaml"
+    netpol = netpol_path.read_text(encoding="utf-8")
     for token in [
         "app: arkhe-verify-api",
         "cnpg.io/poolerName: arkhe-postgres-pooler-rw",
@@ -649,6 +810,7 @@ def main() -> int:
         errors.append(
             "networkpolicy.yaml must not allow direct egress to PostgreSQL port 5432; route via CNPG Pooler port 6432"
         )
+    errors.extend(check_networkpolicy_egress(netpol_path))
 
     nats_path = CLOUD_DIR / "nats-jetstream.yaml"
     nats = nats_path.read_text(encoding="utf-8")
@@ -671,7 +833,8 @@ def main() -> int:
             errors.append(f"nats-jetstream.yaml missing required setting: {token}")
     errors.extend(check_nats_jetstream_ha(nats_path))
 
-    ingress = (CLOUD_DIR / "ingress-tls-waf.yaml").read_text(encoding="utf-8")
+    ingress_path = CLOUD_DIR / "ingress-tls-waf.yaml"
+    ingress = ingress_path.read_text(encoding="utf-8")
     for token in [
         "TLSv1.3",
         'enable-modsecurity: "true"',
@@ -682,19 +845,12 @@ def main() -> int:
         'nginx.ingress.kubernetes.io/proxy-next-upstream: "error timeout http_502 http_503"',
         "/v1/verify",
         "/v1/billing",
+        "/readyz",
     ]:
         if token not in ingress:
             errors.append(f"ingress-tls-waf.yaml missing required setting: {token}")
 
-    routes = parse_ingress_routes(ingress)
-    if routes.get("/v1/verify") != ("Exact", "arkhe-verify-api"):
-        errors.append(
-            f"ingress-tls-waf.yaml must route /v1/verify (Exact) to arkhe-verify-api, got {routes.get('/v1/verify')}"
-        )
-    if routes.get("/v1/billing") != ("Prefix", "arkhe-verify-api"):
-        errors.append(
-            f"ingress-tls-waf.yaml must route /v1/billing (Prefix) to arkhe-verify-api, got {routes.get('/v1/billing')}"
-        )
+    errors.extend(check_ingress_probe_routes(ingress_path))
 
     pg_ha_path = CLOUD_DIR / "postgres-ha.yaml"
     pg_ha = pg_ha_path.read_text(encoding="utf-8")
