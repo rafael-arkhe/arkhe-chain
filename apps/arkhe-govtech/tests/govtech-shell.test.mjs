@@ -1028,7 +1028,7 @@ test('test_govtech_forms_disable_fields_while_busy', () => {
   );
   assert.match(
     pilotScreenSrc,
-    /<button[^>]*className="gov-primary"[^>]*disabled=\{busy\}[^>]*>\{busy \? 'Salvando…' : 'Salvar plano versionado'\}/,
+    /<button[^<]*className="gov-primary"[^<]*disabled=\{busy\}[^<]*>\{busy \? 'Salvando…' : 'Salvar plano versionado'\}/,
     'GovPilotScreen deve exibir rótulo de carregamento "Salvando…" no botão Salvar enquanto busy',
   );
 
@@ -1037,7 +1037,7 @@ test('test_govtech_forms_disable_fields_while_busy', () => {
   assert.ok(pilotTabMatch, "Aba 'pilot' com GovPilotScreen deve existir em components/govtech-app.tsx");
   assert.match(
     pilotTabMatch[0],
-    /setBusy\(true\);\s*setError\(''\);\s*setSuccess\(''\);/,
+    /setBusy\(true\);\s*setError\(''\);\s*setSuccess\(''\);[\s\S]*?await api\('govtech\/pilot',\s*plan\)/,
     'GovPilotScreen save deve limpar error e success antes de chamar api("govtech/pilot", plan)',
   );
 });

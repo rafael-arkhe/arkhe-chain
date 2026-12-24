@@ -675,10 +675,10 @@ export async function readPemFileDraft(
   file: PemFileLike,
   maxBytes: number = MAX_REPRESENTATION_CERT_PEM_BYTES,
 ): Promise<PemChainFileDraft> {
-  const name = typeof file.name === 'string' ? file.name : '';
-  const sizeBytes = file.size;
+  const name = typeof file?.name === 'string' ? file.name : '';
+  const sizeBytes = typeof file?.size === 'number' ? file.size : Number.NaN;
   if (
-    typeof sizeBytes !== 'number' ||
+    !file ||
     !Number.isFinite(sizeBytes) ||
     sizeBytes <= 0 ||
     !Number.isFinite(maxBytes) ||
