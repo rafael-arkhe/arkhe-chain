@@ -8,10 +8,12 @@ from dataclasses import replace
 import pytest
 from arkhe_runtime.aaca_gates import (
     REASON_REJECTED_GATE_INFERENCE,
+    REASON_REJECTED_LEAKAGE,
     REASON_REJECTED_UNLABELED_CLAIM,
     AacaGateId,
     AacaGateVerdict,
     CalibrationEvidence,
+    DataSplitAuditEvidence,
     GateEvidenceBundle,
     derive_epistemic_state,
     sign_formal_proof_artifact,
@@ -2687,15 +2689,32 @@ def test_agi_to_asi_transition_gate_blocks_asi1_and_c2_without_aaca_card_gates_a
     assert exc_mismatch.value.reason == REASON_REJECTED_UNLABELED_CLAIM
 
     # 5. Caminho ponta a ponta via Seam S4 (`derive_epistemic_state` com 9/9 gates A-G0..A-G8 assinados
-    #    e prova formal Ed25519 -> `AacaTransitionEvidence.from_s4_derivation`) desbloqueia ASI-1, C2=1,
-    #    CapabilityToken L7 e AuthorityToken não-shadow, propagando os digests AACA na decisão.
+    #    — incluindo `DataSplitAuditEvidence` válido em A-G0 — e prova formal Ed25519 ->
+    #    `AacaTransitionEvidence.from_s4_derivation`) desbloqueia ASI-1, C2=1, CapabilityToken L7
+    #    e AuthorityToken não-shadow, propagando os digests AACA na decisão.
+    valid_ag0_split = DataSplitAuditEvidence(
+        split_strategy="temporal_grouped",
+        train_max_ts=NOW - 120,
+        eval_min_ts=NOW - 60,
+        group_overlap_count=0,
+        fit_scope="train_only",
+        dataset_manifest_sha256=_hex64("e"),
+    )
     signed_gates = {
         gate_id: sign_gate_evidence(
             evidence_id=f"ev-aaca-{gate_id.value.lower()}",
             gate_id=gate_id,
             algorithm_id="A3",
             outcome=AacaGateVerdict.PASS,
-            metrics={"ece": 0.015, "conformal_coverage": 0.94},
+            metrics=(
+                {
+                    "ece": 0.015,
+                    "conformal_coverage": 0.94,
+                    **valid_ag0_split.to_metrics(),
+                }
+                if gate_id is AacaGateId.A_G0
+                else {"ece": 0.015, "conformal_coverage": 0.94}
+            ),
             artifact_digest=hashlib.sha256(f"aaca-artifact:{gate_id.value}".encode()).hexdigest(),
             dependency_root_digest=dep_root,
             evaluated_at=NOW - 30,
@@ -2750,8 +2769,95 @@ def test_agi_to_asi_transition_gate_blocks_asi1_and_c2_without_aaca_card_gates_a
         algorithm_id="A3",
         gate_id="A-G8",
     )
+    assert s4_aaca_evidence.leakage_rejected_gates == ()
     assert s4_aaca_evidence.has_all_required_gates() is True
     assert s4_aaca_evidence.satisfies_asi_epistemic_floor() is True
+
+    # 5b. Caso negativo explícito: A-G0 com vazamento (REASON_REJECTED_LEAKAGE) bloqueia
+    #     ASI-0 -> ASI-1, C2 > 0 e emissão de AuthorityToken não-shadow em modo fail-closed.
+    leaked_ag0_split = DataSplitAuditEvidence(
+        split_strategy="temporal_grouped",
+        train_max_ts=NOW - 10,
+        eval_min_ts=NOW - 60,
+        group_overlap_count=2,
+        fit_scope="global",
+        dataset_manifest_sha256=_hex64("e"),
+    )
+    leaked_signed_gates = dict(signed_gates)
+    leaked_signed_gates[AacaGateId.A_G0] = sign_gate_evidence(
+        evidence_id="ev-aaca-a-g0-leaked",
+        gate_id=AacaGateId.A_G0,
+        algorithm_id="A3",
+        outcome=AacaGateVerdict.PASS,
+        metrics={
+            "ece": 0.015,
+            "conformal_coverage": 0.94,
+            **leaked_ag0_split.to_metrics(),
+        },
+        artifact_digest=hashlib.sha256(b"aaca-artifact:A-G0:leaked").hexdigest(),
+        dependency_root_digest=dep_root,
+        evaluated_at=NOW - 30,
+        evaluator_id="independent-aaca-evaluator",
+        executor_id="ops-executor-1",
+        evaluator_private_key_hex=aaca_eval_priv,
+        provenance="verified_artifact",
+        expires_at=NOW + 3600,
+    )
+    leaked_bundle = GateEvidenceBundle(
+        algorithm_id="A3",
+        dependency_graph=dep_graph,
+        gate_evidences=leaked_signed_gates,
+        calibration=calibration,
+        formal_proof=formal_proof,
+    )
+    leaked_s4_derivation = derive_epistemic_state(
+        leaked_bundle,
+        key_registry=registry,
+        now=NOW,
+        required_gates=tuple(AacaGateId),
+    )
+    assert REASON_REJECTED_LEAKAGE in leaked_s4_derivation.gate_matrix[AacaGateId.A_G0].reasons
+    leaked_aaca_evidence = AacaTransitionEvidence.from_s4_derivation(
+        leaked_s4_derivation,
+        algorithm_card_digest=card_digest,
+        required_containment_level="L5",
+        algorithm_id="A3",
+        gate_id="A-G8",
+    )
+    assert leaked_aaca_evidence.leakage_rejected_gates == ("A-G0",)
+    assert leaked_aaca_evidence.has_all_required_gates() is False
+
+    leaked_snapshot = replace(full_snapshot_without_aaca, aaca_evidence=leaked_aaca_evidence)
+    leaked_preconditions = replace(
+        full_preconditions_without_aaca, aaca_evidence=leaked_aaca_evidence
+    )
+    with pytest.raises(AgiToAsiTransitionError) as exc_leaked_stage:
+        gate.evaluate_stage(
+            leaked_snapshot,
+            requested_stage=AsiAutonomyStage.ASI_1_BOUNDED_S7,
+        )
+    assert exc_leaked_stage.value.reason == REASON_REJECTED_LEAKAGE
+    assert exc_leaked_stage.value.missing_preconditions == ("A-G0",)
+
+    with pytest.raises(AgiToAsiTransitionError) as exc_leaked_transition:
+        gate.evaluate_stage_transition(
+            current_stage=AutonomyStage.ASI_0,
+            target_stage=AutonomyStage.ASI_1,
+            requested_c2_level=1,
+            preconditions=leaked_preconditions,
+        )
+    assert exc_leaked_transition.value.reason == REASON_REJECTED_LEAKAGE
+    assert exc_leaked_transition.value.missing_preconditions == ("A-G0",)
+
+    with pytest.raises(AgiToAsiTransitionError) as exc_leaked_auth:
+        gate.evaluate_authority_token_emission(
+            shadow_only=False,
+            autonomy_stage=AutonomyStage.ASI_1,
+            requested_c2_level=1,
+            preconditions=leaked_preconditions,
+        )
+    assert exc_leaked_auth.value.reason == REASON_REJECTED_LEAKAGE
+    assert exc_leaked_auth.value.missing_preconditions == ("A-G0",)
 
     s4_snapshot = replace(full_snapshot_without_aaca, aaca_evidence=s4_aaca_evidence)
     s4_preconditions = replace(full_preconditions_without_aaca, aaca_evidence=s4_aaca_evidence)
