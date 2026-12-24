@@ -696,6 +696,169 @@ impl<T> std::ops::Deref for CachePadded<T> {
     }
 }
 
+/// Alocador de sequências monotônicas por lotes thread-local (`ShardedSequenceAllocator`)
+/// sem `unsafe`, projetado para eliminar contenção global de `fetch_add` no hot path sob
+/// 16 threads concorrentes (`AAE-6`).
+///
+/// Cada instância recebe um identificador único (`allocator_id`) para isolar o cache
+/// thread-local entre múltiplos executores/clientes na mesma thread. O método [`Self::next`]
+/// reserva blocos contíguos de `batch_size` sequências (padrão `16`) mantendo dispersão
+/// máxima `<= threads * batch_size << 1024`, garantindo compatibilidade integral com a janela
+/// anti-replay de 1024 slots de [`FastNonceWindow`]. O método [`Self::next_strict`] reserva
+/// diretamente no contador global para caminhos frios que exigem ordenação estrita entre
+/// threads (ex.: handshake de sessão CAN FD).
+#[allow(dead_code)]
+#[repr(align(64))]
+pub(crate) struct ShardedSequenceAllocator {
+    allocator_id: u64,
+    batch_size: u64,
+    global_next: CachePadded<AtomicU64>,
+}
+
+#[allow(dead_code)]
+impl ShardedSequenceAllocator {
+    /// Tamanho padrão de lote thread-local: reduz RMWs globais em 16× mantendo dispersão
+    /// máxima sob 16 threads em `<= 256 << 1024`.
+    pub(crate) const DEFAULT_BATCH_SIZE: u64 = 16;
+
+    pub(crate) fn new(batch_size: u64) -> Self {
+        static NEXT_ALLOCATOR_ID: AtomicU64 = AtomicU64::new(1);
+        let allocator_id = NEXT_ALLOCATOR_ID.fetch_add(1, Ordering::Relaxed);
+        Self {
+            allocator_id,
+            batch_size: batch_size.max(1),
+            global_next: CachePadded(AtomicU64::new(0)),
+        }
+    }
+
+    pub(crate) fn with_default_batch() -> Self {
+        Self::new(Self::DEFAULT_BATCH_SIZE)
+    }
+
+    #[inline]
+    pub(crate) fn batch_size(&self) -> u64 {
+        self.batch_size
+    }
+
+    /// Aloca o próximo número de sequência estritamente positivo (`>= 1`) e globalmente único
+    /// amortizando `fetch_add` em lotes thread-local de `batch_size`.
+    #[inline]
+    pub(crate) fn next(&self) -> u64 {
+        thread_local! {
+            static LOCAL_BATCH: std::cell::Cell<(u64, u64, u64)> =
+                const { std::cell::Cell::new((0, 0, 0)) };
+        }
+        LOCAL_BATCH.with(|cell| {
+            let (cached_id, next_val, end_val) = cell.get();
+            if cached_id == self.allocator_id && next_val < end_val {
+                cell.set((cached_id, next_val + 1, end_val));
+                return next_val;
+            }
+            let base = self
+                .global_next
+                .fetch_add(self.batch_size, Ordering::Relaxed)
+                .wrapping_add(1);
+            let end = base.saturating_add(self.batch_size);
+            cell.set((self.allocator_id, base.saturating_add(1), end));
+            base
+        })
+    }
+
+    /// Aloca um número de sequência estritamente maior que qualquer lote previamente
+    /// reservado por qualquer thread (para frames de controle e handshakes de sessão).
+    #[inline]
+    pub(crate) fn next_strict(&self) -> u64 {
+        self.global_next
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+}
+
+/// Janela deslizante lock-free de anti-replay de 1024 slots (`FastNonceWindow`) sem `unsafe`,
+/// com permutação coprima de índices para eliminar false sharing de linha de cache (64 B)
+/// entre sequências consecutivas e atualização amortizada de `max_seen` (`AAE-6`).
+///
+/// Invariantes garantidos:
+/// - `seq == 0` é sempre rejeitado;
+/// - qualquer `seq` já registrado na janela de 1024 slots é rejeitado deterministicamente
+///   via `compare_exchange_weak` atômico (`prev >= seq`);
+/// - qualquer `seq` fora da janela (`seq + 1024 <= max_seen`) é rejeitado fail-closed;
+/// - o mapeamento `(seq * 9) & 1023` é bijeção em `0..1024` (`gcd(9, 1024) == 1`),
+///   separando 8 sequências consecutivas em 8 linhas de cache distintas em apenas 8 KiB.
+#[allow(dead_code)]
+#[repr(align(64))]
+pub(crate) struct FastNonceWindow {
+    max_seen: CachePadded<AtomicU64>,
+    slots: Box<[AtomicU64]>,
+}
+
+#[allow(dead_code)]
+impl FastNonceWindow {
+    pub(crate) const WINDOW_SIZE: usize = 1024;
+    pub(crate) const MAX_AMORTIZE_STRIDE: u64 = 32;
+    const SLOT_MASK: usize = Self::WINDOW_SIZE - 1;
+    const SLOT_COPRIME_STRIDE: usize = 9;
+
+    pub(crate) fn new() -> Self {
+        let slots = (0..Self::WINDOW_SIZE)
+            .map(|_| AtomicU64::new(0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            max_seen: CachePadded(AtomicU64::new(0)),
+            slots,
+        }
+    }
+
+    #[inline(always)]
+    fn slot_index(seq: u64) -> usize {
+        (seq as usize).wrapping_mul(Self::SLOT_COPRIME_STRIDE) & Self::SLOT_MASK
+    }
+
+    /// Zera a janela deslizante ao estabelecer nova sessão autenticada.
+    pub(crate) fn reset(&self) {
+        self.max_seen.store(0, Ordering::Release);
+        for slot in self.slots.iter() {
+            slot.store(0, Ordering::Release);
+        }
+    }
+
+    /// Retorna o limite superior amortizado observado na janela.
+    #[inline]
+    pub(crate) fn max_seen(&self) -> u64 {
+        self.max_seen.load(Ordering::Acquire)
+    }
+
+    /// Valida e registra atomicamente `seq` na janela de 1024 slots.
+    /// Retorna `true` se `seq` for inédito e válido; `false` em replay ou janela expirada.
+    #[inline]
+    pub(crate) fn check_and_record(&self, seq: u64) -> bool {
+        if seq == 0 {
+            return false;
+        }
+        let slot = &self.slots[Self::slot_index(seq)];
+        loop {
+            let prev = slot.load(Ordering::Acquire);
+            if prev >= seq {
+                return false;
+            }
+            let max_seen = self.max_seen.load(Ordering::Acquire);
+            if seq.saturating_add(Self::WINDOW_SIZE as u64) <= max_seen {
+                return false;
+            }
+            if slot
+                .compare_exchange_weak(prev, seq, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                if seq >= max_seen.saturating_add(Self::MAX_AMORTIZE_STRIDE) {
+                    self.max_seen.fetch_max(seq, Ordering::AcqRel);
+                }
+                return true;
+            }
+        }
+    }
+}
+
 /// Contrato de serialização em palavras `u64` fixas para publicação lock-free sem `unsafe`
 /// e sem operações RMW em leitores (`SessionFastSlot`).
 pub(crate) trait LockFreeSlotCodec<const WORDS: usize>: Sized {
