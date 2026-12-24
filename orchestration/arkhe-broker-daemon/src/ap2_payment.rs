@@ -16,7 +16,10 @@
 use crate::{
     daemon::BrokerEffectExecutor,
     kms::BrokerReceiptSigner,
-    providers::{validate_provider_url, ProviderAdapterRegistry},
+    providers::{
+        build_hardened_http_client, read_bounded_http_body, validate_provider_url,
+        ProviderAdapterRegistry, MAX_BROKER_HTTP_RESPONSE_BYTES,
+    },
     queue::{LeasedBrokerJob, UncertainJob},
     reconciler::{ProviderIdempotencyClient, ProviderQueryOutcome},
     temporal_guard::{
@@ -268,10 +271,10 @@ impl Ap2PaymentExecutor {
             validate_provider_url(&status_url, allow_loopback_http)?;
             let credential_secret = resolve_channel_secret(network, ch, credential_dir)?;
             let timeout_ms = ch.timeout_ms.max(500);
-            let client = reqwest::Client::builder()
-                .timeout(Duration::from_millis(timeout_ms))
-                .build()
-                .map_err(|e| format!("failed building payment HTTP client for '{network}': {e}"))?;
+            let client = build_hardened_http_client(
+                Duration::from_millis(timeout_ms),
+                &format!("AP2 payment '{network}'"),
+            )?;
             channels.insert(
                 network.clone(),
                 BoundPaymentChannel {
@@ -388,6 +391,12 @@ impl Ap2PaymentExecutor {
         .map_err(|e| format!("settlement rail status probe transport error: {e}"))?;
 
         let status = resp.status();
+        if status.is_redirection() {
+            return Err(format!(
+                "FAIL_CLOSED: settlement rail status probe redirect HTTP {} rejected",
+                status.as_u16()
+            ));
+        }
         if status == reqwest::StatusCode::NOT_FOUND {
             return Ok(ProviderQueryOutcome::ConfirmedNotExecuted);
         }
@@ -396,9 +405,13 @@ impl Ap2PaymentExecutor {
                 "settlement rail status probe returned HTTP {status}"
             ));
         }
-        let parsed: SettlementRailStatusResponse = resp
-            .json()
-            .await
+        let resp_bytes = read_bounded_http_body(
+            resp,
+            MAX_BROKER_HTTP_RESPONSE_BYTES,
+            "AP2 settlement rail status",
+        )
+        .await?;
+        let parsed: SettlementRailStatusResponse = serde_json::from_slice(&resp_bytes)
             .map_err(|e| format!("invalid settlement rail status JSON: {e}"))?;
 
         match parsed.status.trim().to_ascii_lowercase().as_str() {
@@ -534,12 +547,19 @@ impl BrokerEffectExecutor for Ap2PaymentExecutor {
         .await
         .map_err(|e| format!("settlement rail transport error: {e}"))?;
         let status = resp.status();
+        if status.is_redirection() {
+            return Err(format!(
+                "FAIL_CLOSED: settlement rail redirect HTTP {} rejected",
+                status.as_u16()
+            ));
+        }
         if !status.is_success() {
             return Err(format!("settlement rail rejected payment: HTTP {status}"));
         }
-        let parsed: SettlementRailResponse = resp
-            .json()
-            .await
+        let resp_bytes =
+            read_bounded_http_body(resp, MAX_BROKER_HTTP_RESPONSE_BYTES, "AP2 settlement rail")
+                .await?;
+        let parsed: SettlementRailResponse = serde_json::from_slice(&resp_bytes)
             .map_err(|e| format!("invalid settlement rail response JSON: {e}"))?;
         if parsed.rail_receipt_id.trim().is_empty() {
             return Err("settlement rail returned empty rail_receipt_id".into());

@@ -65,8 +65,8 @@ pub use co_attestation::{
     derive_co_attestation_report_data_with_workload_bytes, proof_digest_blake3,
     verify_co_attestation_binding, CoAttestationError, ProofSchemeId, ProofSchemePolicy,
     ProofSchemeStatus, SchemeProofEnvelope, TeeCoAttestationBundle, TrustedBaseManifest,
-    CO_ATTESTATION_DOMAIN, CO_ATTESTATION_DOMAIN_V1, CO_ATTESTATION_DOMAIN_V2, PQ_STARK_DOMAIN,
-    TRUSTED_BASE_MANIFEST_DOMAIN,
+    CO_ATTESTATION_DOMAIN, CO_ATTESTATION_DOMAIN_V1, CO_ATTESTATION_DOMAIN_V2,
+    CO_ATTESTATION_MANIFEST_DOMAIN, PQ_STARK_DOMAIN, TRUSTED_BASE_MANIFEST_DOMAIN,
 };
 #[cfg(feature = "tdx")]
 pub use collateral_cache::{
@@ -79,9 +79,9 @@ pub use error::{TeeError, TeeResult};
 pub use model_attestation::verify_model_attestation_quote;
 #[cfg(feature = "model-attestation")]
 pub use model_attestation::{
-    derive_model_attestation_report_data, parse_expected_model_digest, ModelAttestation,
-    ModelAttestationError, ModelAttestationPolicy, SignedModelAdapter, MODEL_ADAPTER_SIG_DOMAIN,
-    MODEL_ATTESTATION_DOMAIN,
+    derive_model_attestation_report_data, parse_expected_model_digest, AacaEpistemicState,
+    AacaFormalProofRef, AacaModelBinding, ModelAttestation, ModelAttestationError,
+    ModelAttestationPolicy, SignedModelAdapter, MODEL_ADAPTER_SIG_DOMAIN, MODEL_ATTESTATION_DOMAIN,
 };
 #[cfg(feature = "tdx")]
 pub use quote_meta::{parse_tdx_quote, TdReportKind, TdxQuoteMetadata, TEE_TYPE_SGX, TEE_TYPE_TDX};

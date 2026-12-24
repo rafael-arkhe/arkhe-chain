@@ -90,12 +90,46 @@ export interface VercelHeaderRule {
   readonly source: string;
   readonly headers: readonly VercelHeaderItem[];
 }
+export interface TrustedTypesReportOnlyOptions {
+  readonly policies?: readonly string[];
+  readonly reportUri?: string;
+  readonly reportTo?: string;
+}
+export declare const DEFAULT_TRUSTED_TYPES_POLICIES: readonly string[];
 export declare const FORBIDDEN_REMOTE_HOST_PATTERNS: readonly RegExp[];
 export declare const OFFLINE_CSP: string;
 export declare function buildOfflineCsp(options?: CspOptions): string;
+export declare function buildTrustedTypesReportOnlyCsp(options?: TrustedTypesReportOnlyOptions): string;
 export declare function buildCspMetaTag(options?: CspOptions): string;
 export declare function buildVercelSecurityHeaders(options?: CspOptions, source?: string): VercelHeaderRule;
 export declare function parseCsp(header: string): Map<string, string[]>;
+`;
+  }
+  if (file === "trusted-types.ts") {
+    return `export declare const ARKHE_WORKER_TRUSTED_TYPES_POLICY_NAME = "arkhe-worker";
+export interface TrustedScriptURLLike {
+  toString(): string;
+}
+export interface TrustedTypePolicyLike {
+  readonly name: string;
+  createScriptURL(input: string): TrustedScriptURLLike;
+}
+export interface TrustedTypePolicyFactoryLike {
+  createPolicy(
+    policyName: string,
+    policyOptions: {
+      createScriptURL?: (input: string) => string;
+    },
+  ): TrustedTypePolicyLike;
+}
+export interface TrustedWorkerScriptUrlOptions {
+  readonly expectedOrigin?: string;
+  readonly trustedTypesFactory?: TrustedTypePolicyFactoryLike | null;
+}
+export declare function createTrustedWorkerScriptUrl(
+  url: URL | string,
+  options?: TrustedWorkerScriptUrlOptions,
+): TrustedScriptURLLike | URL;
 `;
   }
   if (file === "fonts.ts") {
@@ -140,8 +174,10 @@ export declare function verifyOfflinePolicy(options: VerifyOfflinePolicyOptions)
   if (file === "cli.ts") {
     return `export {};\n`;
   }
-  return `export { FORBIDDEN_REMOTE_HOST_PATTERNS, OFFLINE_CSP, buildCspMetaTag, buildOfflineCsp, buildVercelSecurityHeaders, parseCsp } from "./csp.js";
-export type { CspOptions, CspTarget, VercelHeaderItem, VercelHeaderRule } from "./csp.js";
+  return `export { DEFAULT_TRUSTED_TYPES_POLICIES, FORBIDDEN_REMOTE_HOST_PATTERNS, OFFLINE_CSP, buildCspMetaTag, buildOfflineCsp, buildTrustedTypesReportOnlyCsp, buildVercelSecurityHeaders, parseCsp } from "./csp.js";
+export type { CspOptions, CspTarget, TrustedTypesReportOnlyOptions, VercelHeaderItem, VercelHeaderRule } from "./csp.js";
+export { ARKHE_WORKER_TRUSTED_TYPES_POLICY_NAME, createTrustedWorkerScriptUrl } from "./trusted-types.js";
+export type { TrustedScriptURLLike, TrustedTypePolicyFactoryLike, TrustedTypePolicyLike, TrustedWorkerScriptUrlOptions } from "./trusted-types.js";
 export { FONT_STACKS } from "./fonts.js";
 export type { SurfaceFontStacks } from "./fonts.js";
 export { BLOCKED_ANALYTICS_PACKAGES, validateCspHeader, verifyOfflinePolicy } from "./verify.js";

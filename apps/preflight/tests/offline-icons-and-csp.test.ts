@@ -155,6 +155,59 @@ test('server.ts enforces Content-Security-Policy without unsafe-inline in script
   assert.equal(second.locals['cspNonce'], nonce2);
 });
 
+test('security-headers.ts emite Content-Security-Policy-Report-Only com Trusted Types nomeadas sem allow-duplicates', async () => {
+  const {securityHeadersMiddleware} = await import('../src/security-headers.ts');
+  const headers = new Map<string, string>();
+  securityHeadersMiddleware(
+    {} as never,
+    {
+      locals: {},
+      setHeader(name: string, value: string) {
+        headers.set(name.toLowerCase(), value);
+      },
+    } as never,
+    () => undefined,
+  );
+
+  const reportOnly = headers.get('content-security-policy-report-only');
+  assert.ok(reportOnly, 'Cabeçalho Content-Security-Policy-Report-Only obrigatório');
+  const directives = parseCspDirectives(reportOnly);
+  assert.deepEqual(directives.get('require-trusted-types-for'), ["'script'"]);
+  const trustedTypes = directives.get('trusted-types') ?? [];
+  assert.deepEqual(trustedTypes, ['angular', 'angular#bundler', 'arkhe-worker']);
+  assert.ok(
+    !trustedTypes.includes("'allow-duplicates'") && !trustedTypes.includes('allow-duplicates'),
+    'trusted-types não pode conter allow-duplicates',
+  );
+  assert.ok(
+    !trustedTypes.includes("'trusted-types-eval'") && !trustedTypes.includes('trusted-types-eval'),
+    'trusted-types não pode conter trusted-types-eval',
+  );
+});
+
+test('Web Workers em Preflight encapsulam URL com política TrustedScriptURL arkhe-worker (sem new Worker(new URL(...)) direto)', () => {
+  const allSrcFiles = collectSourceFiles(srcRoot);
+  const directWorkerPattern = /\bnew\s+Worker\s*\(\s*new\s+URL\s*\(/;
+  for (const file of allSrcFiles) {
+    const content = readFileSync(file, 'utf-8');
+    assert.doesNotMatch(
+      content,
+      directWorkerPattern,
+      `Chamada direta new Worker(new URL(...)) sem wrapper TrustedScriptURL encontrada em ${file}`,
+    );
+  }
+
+  const verifierSource = readFileSync(
+    join(srcRoot, 'app', 'services', 'arkhe-verifier.service.ts'),
+    'utf-8',
+  );
+  assert.match(
+    verifierSource,
+    /\bcreateTrustedWorkerScriptUrl\s*\(/,
+    'arkhe-verifier.service.ts deve encapsular a URL do Worker com createTrustedWorkerScriptUrl',
+  );
+});
+
 test('all <mat-icon> usages in Preflight use registered svgIcon names with zero ligatures', () => {
   const registered = loadRegisteredIconKeys(
     join(srcRoot, 'app', 'icons', 'preflight-icons.ts'),

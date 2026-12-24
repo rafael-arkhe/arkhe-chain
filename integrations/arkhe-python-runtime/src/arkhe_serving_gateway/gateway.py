@@ -8,7 +8,9 @@ import binascii
 import hashlib
 import hmac
 import importlib
+import inspect
 import json
+import math
 import re
 import struct
 import time
@@ -47,6 +49,7 @@ from .contracts import (
     CitationVerificationResult,
     CitationVerifierProtocol,
     ContainmentLevel,
+    DerivedEpistemicState,
     EvidenceChunk,
     ExecutionState,
     FsHandoffState,
@@ -82,6 +85,8 @@ from .contracts import (
     VoiceEventType,
     VoiceSessionConfig,
     VoiceStreamEvent,
+    _validate_sha256_hex,
+    derive_serving_epistemic_state,
     validate_upstream_url,
 )
 from .observability import (
@@ -779,11 +784,20 @@ class GatewayConfig:
     piper_base_url: str | None = None
     egress_dlp_policy: EgressDlpPolicy = field(default_factory=EgressDlpPolicy)
     tts_voice_policy: TtsVoicePolicy = field(default_factory=TtsVoicePolicy)
+    algorithm_card_digest: str | None = None
+    upstream_max_connections: int = 100
+    upstream_max_keepalive_connections: int = 20
+    upstream_keepalive_expiry_seconds: float = 30.0
 
     def __post_init__(self) -> None:
         validate_upstream_url(self.vllm_base_url, field_name="vllm_base_url")
         validate_upstream_url(self.ollama_base_url, field_name="ollama_base_url")
         validate_upstream_url(self.arkhe_ask_url, field_name="arkhe_ask_url")
+        if self.algorithm_card_digest is not None:
+            normalized_card = _validate_sha256_hex(
+                self.algorithm_card_digest, "algorithm_card_digest"
+            )
+            object.__setattr__(self, "algorithm_card_digest", normalized_card)
         if self.whisper_base_url is not None:
             validate_upstream_url(self.whisper_base_url, field_name="whisper_base_url")
         if self.piper_base_url is not None:
@@ -798,6 +812,15 @@ class GatewayConfig:
             raise ValueError("FAIL_CLOSED: max_concurrent_streams_per_tenant deve ser >= 1.")
         if self.max_async_jobs_per_tenant < 1:
             raise ValueError("FAIL_CLOSED: max_async_jobs_per_tenant deve ser >= 1.")
+        if self.upstream_max_connections < 1:
+            raise ValueError("FAIL_CLOSED: upstream_max_connections deve ser >= 1.")
+        if self.upstream_max_keepalive_connections < 1:
+            raise ValueError("FAIL_CLOSED: upstream_max_keepalive_connections deve ser >= 1.")
+        if (
+            not math.isfinite(self.upstream_keepalive_expiry_seconds)
+            or self.upstream_keepalive_expiry_seconds <= 0
+        ):
+            raise ValueError("FAIL_CLOSED: upstream_keepalive_expiry_seconds deve ser > 0.")
         if not self.allow_insecure_unauthenticated and not (
             self.api_bearer_token and self.api_bearer_token.strip()
         ):
@@ -1106,6 +1129,22 @@ def _seal_vision_result(
     return record_digest, record_digest, "blake3-domain-v1"
 
 
+def _acquire_upstream_http_client(
+    explicit_client: httpx.AsyncClient | None,
+    client_provider: Callable[[], httpx.AsyncClient | None] | None,
+    *,
+    timeout_seconds: float,
+) -> tuple[httpx.AsyncClient, bool]:
+    """Resolve o cliente HTTP compartilhado ou cria cliente efêmero apenas para uso unitário isolado."""
+    if explicit_client is not None:
+        return explicit_client, False
+    if client_provider is not None:
+        shared = client_provider()
+        if shared is not None and not shared.is_closed:
+            return shared, False
+    return httpx.AsyncClient(timeout=timeout_seconds, follow_redirects=False), True
+
+
 class ArkheAskCitationVerifier:
     """Verificador de citações fail-closed que delega ao serviço HTTP `arkhe-ask`."""
 
@@ -1114,11 +1153,19 @@ class ArkheAskCitationVerifier:
         base_url: str,
         *,
         client: httpx.AsyncClient | None = None,
+        client_provider: Callable[[], httpx.AsyncClient | None] | None = None,
         timeout_seconds: float = 10.0,
+        algorithm_card_digest: str | None = None,
     ) -> None:
         self._base_url = validate_upstream_url(base_url, field_name="arkhe_ask_url")
         self._client = client
+        self._client_provider = client_provider
         self._timeout_seconds = timeout_seconds
+        self._algorithm_card_digest = (
+            _validate_sha256_hex(algorithm_card_digest, "algorithm_card_digest")
+            if algorithm_card_digest is not None
+            else None
+        )
 
     async def verify(
         self,
@@ -1138,8 +1185,11 @@ class ArkheAskCitationVerifier:
         }
         headers = inject_current_traceparent_headers({"X-Tenant-Id": tenant_id})
 
-        close_client = self._client is None
-        client = self._client or httpx.AsyncClient(timeout=self._timeout_seconds)
+        client, close_client = _acquire_upstream_http_client(
+            self._client,
+            self._client_provider,
+            timeout_seconds=self._timeout_seconds,
+        )
         try:
             response = await client.post(
                 url,
@@ -1160,12 +1210,55 @@ class ArkheAskCitationVerifier:
             try:
                 body = response.json()
                 proof_raw = body["citation_proof"]
+                if not isinstance(proof_raw, dict):
+                    raise TypeError("citation_proof deve ser objeto JSON.")
+            except (ValueError, KeyError, TypeError) as exc:
+                raise UpstreamServingError(
+                    "invalid_verifier_response",
+                    "Resposta malformada do gate arkhe-ask.",
+                ) from exc
+
+            if "derived_epistemic_state" in proof_raw or "epistemic_state" in proof_raw:
+                raise UpstreamServingError(
+                    "self_declared_epistemic_state",
+                    "Rótulo epistêmico auto-declarado pelo gate arkhe-ask rejeitado em modo fail-closed.",
+                )
+
+            try:
+                raw_card_digest = proof_raw.get("algorithm_card_digest")
+                upstream_card_digest = (
+                    _validate_sha256_hex(str(raw_card_digest), "algorithm_card_digest")
+                    if raw_card_digest is not None
+                    else None
+                )
+                if (
+                    self._algorithm_card_digest is not None
+                    and upstream_card_digest is not None
+                    and upstream_card_digest != self._algorithm_card_digest
+                ):
+                    raise UpstreamServingError(
+                        "algorithm_card_digest_mismatch",
+                        "Digest de AlgorithmCard retornado por arkhe-ask diverge do artefato configurado.",
+                    )
+                resolved_card_digest = upstream_card_digest or self._algorithm_card_digest
+                evidence_ids = [str(eid) for eid in proof_raw.get("evidence_ids", [])]
+                record_digest = str(proof_raw["record_digest"])
+                derived_state = derive_serving_epistemic_state(
+                    verified=True,
+                    record_digest=record_digest,
+                    evidence_ids=evidence_ids,
+                    algorithm_card_digest=resolved_card_digest,
+                )
                 proof = CitationProofContract(
                     tenant_id=str(proof_raw["tenant_id"]),
-                    evidence_ids=[str(eid) for eid in proof_raw.get("evidence_ids", [])],
-                    record_digest=str(proof_raw["record_digest"]),
+                    evidence_ids=evidence_ids,
+                    record_digest=record_digest,
                     verifier_backend=CitationGateMode.ARKHE_ASK,
+                    algorithm_card_digest=resolved_card_digest,
+                    derived_epistemic_state=derived_state,
                 )
+            except UpstreamServingError:
+                raise
             except (ValueError, KeyError, TypeError, ValidationError) as exc:
                 raise UpstreamServingError(
                     "invalid_verifier_response",
@@ -1210,9 +1303,15 @@ class ArkheNativeCitationVerifier:
         *,
         min_overlap: float = 0.2,
         require_native: bool = False,
+        algorithm_card_digest: str | None = None,
     ) -> None:
         self._min_overlap = min_overlap
         self._require_native = require_native
+        self._algorithm_card_digest = (
+            _validate_sha256_hex(algorithm_card_digest, "algorithm_card_digest")
+            if algorithm_card_digest is not None
+            else None
+        )
 
     @staticmethod
     def _extract_entities(text: str) -> list[str]:
@@ -1330,6 +1429,12 @@ class ArkheNativeCitationVerifier:
             effective_claims,
             require_native=self._require_native,
         )
+        derived_state = derive_serving_epistemic_state(
+            verified=True,
+            record_digest=record_digest,
+            evidence_ids=evidence_ids,
+            algorithm_card_digest=self._algorithm_card_digest,
+        )
         return CitationVerificationResult(
             verified=True,
             citation_proof=CitationProofContract(
@@ -1337,6 +1442,8 @@ class ArkheNativeCitationVerifier:
                 evidence_ids=evidence_ids,
                 record_digest=record_digest,
                 verifier_backend=CitationGateMode.ARKHE_NATIVE,
+                algorithm_card_digest=self._algorithm_card_digest,
+                derived_epistemic_state=derived_state,
             ),
             http_status=200,
         )
@@ -1351,10 +1458,12 @@ class UpstreamInferenceProxy:
         vllm_base_url: str,
         ollama_base_url: str,
         client: httpx.AsyncClient | None = None,
+        client_provider: Callable[[], httpx.AsyncClient | None] | None = None,
     ) -> None:
         self._vllm_base_url = validate_upstream_url(vllm_base_url, field_name="vllm_base_url")
         self._ollama_base_url = validate_upstream_url(ollama_base_url, field_name="ollama_base_url")
         self._client = client
+        self._client_provider = client_provider
 
     @asynccontextmanager
     async def open_token_stream(
@@ -1362,8 +1471,11 @@ class UpstreamInferenceProxy:
         request: ServingStreamRequest,
     ) -> AsyncIterator[AsyncIterator[str]]:
         """Abre a conexão upstream antes do streaming para falhar com HTTP 503 imediatamente."""
-        close_client = self._client is None
-        client = self._client or httpx.AsyncClient(timeout=request.timeout_seconds)
+        client, close_client = _acquire_upstream_http_client(
+            self._client,
+            self._client_provider,
+            timeout_seconds=request.timeout_seconds,
+        )
         stack = AsyncExitStack()
         try:
             if close_client:
@@ -1483,8 +1595,11 @@ class UpstreamInferenceProxy:
         image_sha256: str,
     ) -> tuple[str, list[GroundedRegion]]:
         """Invoca backend VLM/OCR (vLLM ou Ollama vision) e ancora regiões ao `image_sha256`."""
-        close_client = self._client is None
-        client = self._client or httpx.AsyncClient(timeout=request.timeout_seconds)
+        client, close_client = _acquire_upstream_http_client(
+            self._client,
+            self._client_provider,
+            timeout_seconds=request.timeout_seconds,
+        )
         try:
             if request.backend is ServingBackend.VLLM:
                 url = f"{self._vllm_base_url}/v1/chat/completions"
@@ -1930,6 +2045,24 @@ class RedisJobQueue:
             ) from exc
         return {"backend": "redis", "ready": bool(pong)}
 
+    async def aclose(self) -> None:
+        """Fecha ordenadamente o cliente Redis interno quando inicializado."""
+        client = self._redis_client
+        if client is None:
+            return
+        self._redis_client = None
+        aclose_fn = getattr(client, "aclose", None)
+        if callable(aclose_fn):
+            result = aclose_fn()
+            if inspect.isawaitable(result):
+                await result
+            return
+        close_fn = getattr(client, "close", None)
+        if callable(close_fn):
+            result = close_fn()
+            if inspect.isawaitable(result):
+                await result
+
 
 class WhisperStreamingSttAdapter:
     """Adaptador STT em streaming compatível com servidor Whisper HTTP local (fail-closed 503)."""
@@ -1939,6 +2072,7 @@ class WhisperStreamingSttAdapter:
         base_url: str | None = None,
         *,
         client: httpx.AsyncClient | None = None,
+        client_provider: Callable[[], httpx.AsyncClient | None] | None = None,
         timeout_seconds: float = 15.0,
         transcribe_fn: Callable[[bytes, str, str, int], str] | None = None,
     ) -> None:
@@ -1946,6 +2080,7 @@ class WhisperStreamingSttAdapter:
             validate_upstream_url(base_url, field_name="whisper_base_url") if base_url else None
         )
         self._client = client
+        self._client_provider = client_provider
         self._timeout_seconds = timeout_seconds
         self._transcribe_fn = transcribe_fn
 
@@ -1964,16 +2099,14 @@ class WhisperStreamingSttAdapter:
             )
 
         emitted_any = False
-        close_client = self._client is None and self._base_url is not None
-        client = (
-            self._client
-            if self._client is not None
-            else (
-                httpx.AsyncClient(timeout=self._timeout_seconds)
-                if self._base_url is not None
-                else None
+        if self._base_url is not None:
+            client, close_client = _acquire_upstream_http_client(
+                self._client,
+                self._client_provider,
+                timeout_seconds=self._timeout_seconds,
             )
-        )
+        else:
+            client, close_client = None, False
         try:
             async for raw_chunk in audio_chunks:
                 if not raw_chunk:
@@ -2450,6 +2583,7 @@ class PiperStreamingTtsAdapter:
         base_url: str | None = None,
         *,
         client: httpx.AsyncClient | None = None,
+        client_provider: Callable[[], httpx.AsyncClient | None] | None = None,
         timeout_seconds: float = 15.0,
         mime_type: str = "audio/pcm;rate=16000",
         synthesize_fn: Callable[[str, str, str], bytes] | None = None,
@@ -2460,6 +2594,7 @@ class PiperStreamingTtsAdapter:
             validate_upstream_url(base_url, field_name="piper_base_url") if base_url else None
         )
         self._client = client
+        self._client_provider = client_provider
         self._timeout_seconds = timeout_seconds
         self._mime_type = mime_type
         self._synthesize_fn = synthesize_fn
@@ -2501,16 +2636,14 @@ class PiperStreamingTtsAdapter:
         )
 
         chunk_index = 0
-        close_client = self._client is None and self._base_url is not None
-        client = (
-            self._client
-            if self._client is not None
-            else (
-                httpx.AsyncClient(timeout=self._timeout_seconds)
-                if self._base_url is not None
-                else None
+        if self._base_url is not None:
+            client, close_client = _acquire_upstream_http_client(
+                self._client,
+                self._client_provider,
+                timeout_seconds=self._timeout_seconds,
             )
-        )
+        else:
+            client, close_client = None, False
         try:
             async for delta in text_deltas:
                 if not delta or not delta.strip():
@@ -3424,21 +3557,51 @@ def create_serving_gateway_app(
 ) -> FastAPI:
     """Cria a aplicação FastAPI do gateway de serving com SSE, WebSocket e fila assíncrona."""
     cfg = config or GatewayConfig()
+    shared_client_ref: list[httpx.AsyncClient | None] = [upstream_client]
+
+    def _get_shared_upstream_client() -> httpx.AsyncClient | None:
+        return shared_client_ref[0]
+
     proxy = UpstreamInferenceProxy(
         vllm_base_url=cfg.vllm_base_url,
         ollama_base_url=cfg.ollama_base_url,
         client=upstream_client,
+        client_provider=_get_shared_upstream_client,
     )
     if verifier is not None:
         active_verifier: CitationVerifierProtocol = verifier
     elif cfg.citation_gate_mode is CitationGateMode.ARKHE_NATIVE:
-        active_verifier = ArkheNativeCitationVerifier()
+        active_verifier = ArkheNativeCitationVerifier(
+            algorithm_card_digest=cfg.algorithm_card_digest,
+        )
     else:
         active_verifier = ArkheAskCitationVerifier(
             cfg.arkhe_ask_url,
             client=upstream_client,
+            client_provider=_get_shared_upstream_client,
             timeout_seconds=cfg.default_timeout_seconds,
+            algorithm_card_digest=cfg.algorithm_card_digest,
         )
+
+    def _derive_verified_proof(
+        verification: CitationVerificationResult,
+    ) -> tuple[CitationProofContract, str | None, DerivedEpistemicState]:
+        assert verification.citation_proof is not None
+        proof = verification.citation_proof
+        resolved_card_digest = proof.algorithm_card_digest or cfg.algorithm_card_digest
+        derived_state = derive_serving_epistemic_state(
+            verified=verification.verified,
+            record_digest=proof.record_digest,
+            evidence_ids=proof.evidence_ids,
+            algorithm_card_digest=resolved_card_digest,
+        )
+        normalized_proof = proof.model_copy(
+            update={
+                "algorithm_card_digest": resolved_card_digest,
+                "derived_epistemic_state": derived_state,
+            }
+        )
+        return normalized_proof, resolved_card_digest, derived_state
 
     if job_queue is not None:
         active_queue: AsyncJobQueueProtocol = job_queue
@@ -3456,6 +3619,7 @@ def create_serving_gateway_app(
         else WhisperStreamingSttAdapter(
             base_url=cfg.whisper_base_url,
             client=upstream_client,
+            client_provider=_get_shared_upstream_client,
             timeout_seconds=cfg.default_timeout_seconds,
         )
     )
@@ -3466,6 +3630,7 @@ def create_serving_gateway_app(
         else PiperStreamingTtsAdapter(
             base_url=cfg.piper_base_url,
             client=upstream_client,
+            client_provider=_get_shared_upstream_client,
             timeout_seconds=cfg.default_timeout_seconds,
             tts_gate=tts_gate,
         )
@@ -3477,6 +3642,47 @@ def create_serving_gateway_app(
     background_tasks: set[asyncio.Task[Any]] = set()
     started_job_ids: set[str] = set()
 
+    @asynccontextmanager
+    async def _lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
+        owns_http_client = upstream_client is None
+        if owns_http_client:
+            active_http_client = httpx.AsyncClient(
+                timeout=cfg.default_timeout_seconds,
+                limits=httpx.Limits(
+                    max_connections=cfg.upstream_max_connections,
+                    max_keepalive_connections=cfg.upstream_max_keepalive_connections,
+                    keepalive_expiry=cfg.upstream_keepalive_expiry_seconds,
+                ),
+                follow_redirects=False,
+            )
+        else:
+            active_http_client = upstream_client
+        shared_client_ref[0] = active_http_client
+        fastapi_app.state.shared_upstream_client = active_http_client
+        try:
+            yield
+        finally:
+            pending_tasks = list(background_tasks)
+            for task in pending_tasks:
+                if not task.done():
+                    task.cancel()
+            if pending_tasks:
+                await asyncio.gather(*pending_tasks, return_exceptions=True)
+            background_tasks.clear()
+            started_job_ids.clear()
+
+            queue_aclose = getattr(active_queue, "aclose", None)
+            if callable(queue_aclose):
+                with suppress(Exception):
+                    close_result = queue_aclose()
+                    if inspect.isawaitable(close_result):
+                        await close_result
+
+            if owns_http_client and active_http_client is not None:
+                with suppress(Exception):
+                    await active_http_client.aclose()
+                shared_client_ref[0] = None
+
     app = FastAPI(
         title="Arkhe FastAPI Serving Gateway",
         version="0.1.0",
@@ -3484,11 +3690,15 @@ def create_serving_gateway_app(
             "Gateway FastAPI de inferência em streaming (SSE/WebSocket) para vLLM/Ollama "
             "com fila assíncrona Redis/Celery e gate de citações fail-closed."
         ),
+        lifespan=_lifespan,
     )
     app.state.metrics_registry = metrics
     app.state.dlp_scanner = active_dlp_scanner
     app.state.quota_guard = quota_guard
     app.state.tts_gate = tts_gate
+    app.state.shared_upstream_client = upstream_client
+    app.state.started_job_ids = started_job_ids
+    app.state.background_tasks = background_tasks
     app.add_middleware(_ObservabilityMiddleware, metrics=metrics)
 
     _http_status_error_codes: dict[int, str] = {
@@ -3668,76 +3878,79 @@ def create_serving_gateway_app(
         req: ServingStreamRequest,
         reservation_id: str | None = None,
     ) -> None:
-        record = await active_queue.get(job_id)
-        if record is None:
-            quota_guard.settle(reservation_id, refund_all=True)
-            return
-        await active_queue.update(record.model_copy(update={"status": JobStatus.RUNNING}))
-        answer = ""
-        interrupted = False
         try:
-            tokens: list[str] = []
-            collected_bytes = 0
-            async with proxy.open_token_stream(req) as stream:
-                async for token in stream:
-                    token_bytes = len(token.encode("utf-8"))
-                    if collected_bytes + token_bytes > cfg.max_stream_bytes:
-                        raise ServingGatewayError(
-                            error_code="stream_size_limit_exceeded",
-                            detail="Volume acumulado do stream excede o limite configurado.",
-                            http_status=413,
+            record = await active_queue.get(job_id)
+            if record is None:
+                quota_guard.settle(reservation_id, refund_all=True)
+                return
+            await active_queue.update(record.model_copy(update={"status": JobStatus.RUNNING}))
+            answer = ""
+            interrupted = False
+            try:
+                tokens: list[str] = []
+                collected_bytes = 0
+                async with proxy.open_token_stream(req) as stream:
+                    async for token in stream:
+                        token_bytes = len(token.encode("utf-8"))
+                        if collected_bytes + token_bytes > cfg.max_stream_bytes:
+                            raise ServingGatewayError(
+                                error_code="stream_size_limit_exceeded",
+                                detail="Volume acumulado do stream excede o limite configurado.",
+                                http_status=413,
+                            )
+                        collected_bytes += token_bytes
+                        tokens.append(token)
+                answer = "".join(tokens)
+                result = await active_verifier.verify(
+                    tenant_id=req.tenant_id,
+                    query=req.effective_query(),
+                    answer=answer,
+                    evidence=req.evidence,
+                    claims=req.claims,
+                )
+                if result.verified and result.citation_proof is not None:
+                    await active_queue.update(
+                        record.model_copy(
+                            update={
+                                "status": JobStatus.COMPLETED,
+                                "answer": answer,
+                                "citation_proof": result.citation_proof,
+                            }
                         )
-                    collected_bytes += token_bytes
-                    tokens.append(token)
-            answer = "".join(tokens)
-            result = await active_verifier.verify(
-                tenant_id=req.tenant_id,
-                query=req.effective_query(),
-                answer=answer,
-                evidence=req.evidence,
-                claims=req.claims,
-            )
-            if result.verified and result.citation_proof is not None:
+                    )
+                else:
+                    await active_queue.update(
+                        record.model_copy(
+                            update={
+                                "status": JobStatus.REJECTED,
+                                "error_code": result.error_code or "unsupported_claim",
+                                "detail": result.detail or "Recusado pelo gate de citações.",
+                            }
+                        )
+                    )
+            except asyncio.CancelledError:
+                interrupted = True
+                raise
+            except Exception as exc:
+                interrupted = True
+                error_detail = (
+                    exc.detail
+                    if isinstance(exc, ServingGatewayError)
+                    else "Erro interno ao processar o job assíncrono."
+                )
                 await active_queue.update(
                     record.model_copy(
                         update={
-                            "status": JobStatus.COMPLETED,
-                            "answer": answer,
-                            "citation_proof": result.citation_proof,
+                            "status": JobStatus.FAILED,
+                            "error_code": getattr(exc, "error_code", "worker_error"),
+                            "detail": error_detail,
                         }
                     )
                 )
-            else:
-                await active_queue.update(
-                    record.model_copy(
-                        update={
-                            "status": JobStatus.REJECTED,
-                            "error_code": result.error_code or "unsupported_claim",
-                            "detail": result.detail or "Recusado pelo gate de citações.",
-                        }
-                    )
-                )
-        except asyncio.CancelledError:
-            interrupted = True
-            raise
-        except Exception as exc:
-            interrupted = True
-            error_detail = (
-                exc.detail
-                if isinstance(exc, ServingGatewayError)
-                else "Erro interno ao processar o job assíncrono."
-            )
-            await active_queue.update(
-                record.model_copy(
-                    update={
-                        "status": JobStatus.FAILED,
-                        "error_code": getattr(exc, "error_code", "worker_error"),
-                        "detail": error_detail,
-                    }
-                )
-            )
+            finally:
+                quota_guard.settle(reservation_id, answer, interrupted=interrupted)
         finally:
-            quota_guard.settle(reservation_id, answer, interrupted=interrupted)
+            started_job_ids.discard(job_id)
 
     @app.get("/metrics", response_class=PlainTextResponse)
     async def prometheus_metrics() -> PlainTextResponse:
@@ -3928,12 +4141,17 @@ def create_serving_gateway_app(
                         )
                     )
                     seq += 1
+                verified_proof, verified_card_digest, derived_state = _derive_verified_proof(
+                    verification
+                )
                 yield _format_sse(
                     StreamEvent(
                         event=StreamEventType.CITATION_VERIFIED,
                         sequence=seq,
                         answer=answer,
-                        citation_proof=verification.citation_proof,
+                        citation_proof=verified_proof,
+                        algorithm_card_digest=verified_card_digest,
+                        derived_epistemic_state=derived_state,
                         http_status=200,
                     )
                 )
@@ -3943,7 +4161,9 @@ def create_serving_gateway_app(
                         event=StreamEventType.DONE,
                         sequence=seq,
                         answer=answer,
-                        citation_proof=verification.citation_proof,
+                        citation_proof=verified_proof,
+                        algorithm_card_digest=verified_card_digest,
+                        derived_epistemic_state=derived_state,
                         http_status=200,
                         ttft_ms=verified_ttft_ms,
                     )
@@ -4077,12 +4297,17 @@ def create_serving_gateway_app(
                     claims=effective_payload.claims,
                 )
                 if verification.verified and verification.citation_proof is not None:
+                    verified_proof, verified_card_digest, derived_state = _derive_verified_proof(
+                        verification
+                    )
                     yield _format_sse(
                         StreamEvent(
                             event=StreamEventType.CITATION_VERIFIED,
                             sequence=seq,
                             answer=answer,
-                            citation_proof=verification.citation_proof,
+                            citation_proof=verified_proof,
+                            algorithm_card_digest=verified_card_digest,
+                            derived_epistemic_state=derived_state,
                             http_status=200,
                         )
                     )
@@ -4092,7 +4317,9 @@ def create_serving_gateway_app(
                             event=StreamEventType.DONE,
                             sequence=seq,
                             answer=answer,
-                            citation_proof=verification.citation_proof,
+                            citation_proof=verified_proof,
+                            algorithm_card_digest=verified_card_digest,
+                            derived_epistemic_state=derived_state,
                             http_status=200,
                             ttft_ms=first_token_ttft_ms,
                         )
@@ -4236,11 +4463,16 @@ def create_serving_gateway_app(
                     claims=effective_payload.claims,
                 )
                 if verification.verified and verification.citation_proof is not None:
+                    verified_proof, verified_card_digest, derived_state = _derive_verified_proof(
+                        verification
+                    )
                     verified_event = StreamEvent(
                         event=StreamEventType.CITATION_VERIFIED,
                         sequence=seq,
                         answer=answer,
-                        citation_proof=verification.citation_proof,
+                        citation_proof=verified_proof,
+                        algorithm_card_digest=verified_card_digest,
+                        derived_epistemic_state=derived_state,
                         http_status=200,
                     )
                     await websocket.send_json(
@@ -4251,7 +4483,9 @@ def create_serving_gateway_app(
                         event=StreamEventType.DONE,
                         sequence=seq,
                         answer=answer,
-                        citation_proof=verification.citation_proof,
+                        citation_proof=verified_proof,
+                        algorithm_card_digest=verified_card_digest,
+                        derived_epistemic_state=derived_state,
                         http_status=200,
                     )
                     await websocket.send_json(done_event.model_dump(mode="json", exclude_none=True))
@@ -4964,7 +5198,7 @@ def create_serving_gateway_app(
         )
 
         if run_background_worker and isinstance(active_queue, InMemoryJobQueue):
-            if record.job_id in started_job_ids:
+            if record.job_id in started_job_ids or record.status is not JobStatus.QUEUED:
                 quota_guard.settle(reservation_id, refund_all=True)
             else:
                 started_job_ids.add(record.job_id)

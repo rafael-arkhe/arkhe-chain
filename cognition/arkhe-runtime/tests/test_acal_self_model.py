@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import statistics
@@ -15,6 +16,7 @@ import pytest
 from arkhe_runtime.acal_ablation_verdict import compute_welch_t_test
 from arkhe_runtime.bridge_worker import handle_request
 from arkhe_runtime.embodiment import SimulatedBody
+from arkhe_runtime.experiment_contract import ExperimentContractError, jcs_canonical_bytes
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
 from arkhe_runtime.self_model import (
     ACAL_IPC_SCHEMA_VERSION,
@@ -23,6 +25,8 @@ from arkhe_runtime.self_model import (
     DERIVED_NOISE_THRESHOLD,
     IN_MEMORY_ALLOWED_TAU_VALUES,
     LIMITS,
+    SELF_MODEL_HISTORY_DOMAIN,
+    SELF_MODEL_HISTORY_GENESIS_DIGEST,
     TAU_STATUS_VALUES,
     AblatableAcalSelfModel,
     SelfModel,
@@ -1254,3 +1258,62 @@ def test_self_model_longitudinal_history_persists_across_wal_restore(tmp_path: P
     ]
     with pytest.raises(ValueError, match="state_digest"):
         restored_bounded.restore_state(tampered_snap)
+
+
+def test_self_model_history_digest_enforces_utf8_nfc_jcs() -> None:
+    """Digest longitudinal do `SelfModel` aplica `UTF-8 -> NFC -> JCS` com domínio e rejeita colisão NFC."""
+    items = [
+        {
+            "signal_id": "sinal-caf\u00e9-01",
+            "kind": "telemetry",
+            "value": "ok",
+            "salience": 0.85,
+            "noise_level": 0.08,
+        }
+    ]
+    items_nfd = [
+        {
+            "signal_id": "sinal-cafe\u0301-01",
+            "kind": "telemetry",
+            "value": "ok",
+            "salience": 0.85,
+            "noise_level": 0.08,
+        }
+    ]
+
+    model_nfc = SelfModel(identity="n\u00f3-caf\u00e9")
+    model_nfd = SelfModel(identity="no\u0301-cafe\u0301")
+
+    model_nfc.broadcast(items)
+    model_nfd.broadcast(items_nfd)
+
+    entry_nfc = model_nfc.longitudinal_history[0]
+    entry_nfd = model_nfd.longitudinal_history[0]
+
+    expected_payload = {
+        "calibration_confidence_bps": model_nfc.last_process_confidence_bps,
+        "estimated_transition": model_nfc.estimated_transition,
+        "focus_dwell_steps": int(model_nfc.focus_dwell_steps),
+        "focus_transitions_tracked": int(model_nfc.focus_transitions_tracked),
+        "identity": model_nfc.identity,
+        "modeling_scope": model_nfc.modeling_scope,
+        "observed_domain_count": len(model_nfc.observed_task_schemas),
+        "observed_task_schemas": dict(sorted(model_nfc.observed_task_schemas.items())),
+        "prev_state_digest": SELF_MODEL_HISTORY_GENESIS_DIGEST,
+        "run_index": 0,
+        "step_index": 0,
+        "tracked_focus_id": model_nfc.tracked_focus_id,
+    }
+    expected_digest = hashlib.sha256(
+        SELF_MODEL_HISTORY_DOMAIN + jcs_canonical_bytes(expected_payload)
+    ).hexdigest()
+
+    assert entry_nfc.state_digest == expected_digest
+    assert entry_nfd.state_digest == entry_nfc.state_digest
+
+    # Controle negativo fail-closed: colisão de chaves após normalização NFC é rejeitada.
+    model_nfc.observed_task_schemas["caf\u00e9"] = "digest-a"
+    model_nfc.observed_task_schemas["cafe\u0301"] = "digest-b"
+    with pytest.raises(ExperimentContractError) as exc_collision:
+        model_nfc._compute_history_state_digest(run_index=0, step_index=1)
+    assert exc_collision.value.reason == "jcs_nfc_key_collision"

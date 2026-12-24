@@ -197,6 +197,101 @@ export function buildVercelSecurityHeaders(
   };
 }
 
+export interface TrustedTypesReportOnlyOptions {
+  /** Lista explícita de nomes de políticas Trusted Types permitidas. Padrão: ["angular", "angular#bundler", "arkhe-worker"]. */
+  readonly policies?: readonly string[];
+  /** URI opcional para envio de relatórios de violação (`report-uri`). */
+  readonly reportUri?: string;
+  /** Nome opcional do grupo de relatório (`report-to`). */
+  readonly reportTo?: string;
+}
+
+export const DEFAULT_TRUSTED_TYPES_POLICIES: readonly string[] = [
+  "angular",
+  "angular#bundler",
+  "arkhe-worker",
+];
+
+const TRUSTED_TYPES_POLICY_NAME_PATTERN = /^[a-zA-Z0-9#=_/@.%-]+$/;
+const FORBIDDEN_TRUSTED_TYPES_TOKENS = new Set([
+  "allow-duplicates",
+  "'allow-duplicates'",
+  "trusted-types-eval",
+  "'trusted-types-eval'",
+  "*",
+  "'none'",
+  "none",
+]);
+
+function assertAllowedTrustedTypesPolicy(policy: string): string {
+  const trimmed = policy.trim();
+  if (!trimmed) {
+    throw new Error("Nome de política Trusted Types vazio não é permitido.");
+  }
+  const normalized = trimmed.toLowerCase();
+  if (FORBIDDEN_TRUSTED_TYPES_TOKENS.has(normalized)) {
+    throw new Error(
+      `Token Trusted Types proibido na diretiva trusted-types: "${trimmed}".`,
+    );
+  }
+  if (!TRUSTED_TYPES_POLICY_NAME_PATTERN.test(trimmed)) {
+    throw new Error(
+      `Nome de política Trusted Types inválido: "${trimmed}".`,
+    );
+  }
+  return trimmed;
+}
+
+/**
+ * Gera o valor de cabeçalho `Content-Security-Policy-Report-Only` para Trusted Types.
+ * Proíbe explicitamente `'allow-duplicates'`, `'trusted-types-eval'` e curingas (`*`).
+ */
+export function buildTrustedTypesReportOnlyCsp(
+  options: TrustedTypesReportOnlyOptions = {},
+): string {
+  const {
+    policies = DEFAULT_TRUSTED_TYPES_POLICIES,
+    reportUri,
+    reportTo,
+  } = options;
+
+  if (policies.length === 0) {
+    throw new Error(
+      "A diretiva trusted-types exige pelo menos uma política nomeada.",
+    );
+  }
+
+  const validatedPolicies = dedupe(
+    policies.map((policy) => assertAllowedTrustedTypesPolicy(policy)),
+  );
+
+  const directives = [
+    "require-trusted-types-for 'script'",
+    `trusted-types ${validatedPolicies.join(" ")}`,
+  ];
+
+  if (reportUri !== undefined) {
+    const trimmedUri = reportUri.trim();
+    if (!trimmedUri || /[\s;]/.test(trimmedUri)) {
+      throw new Error(`reportUri inválido em buildTrustedTypesReportOnlyCsp: "${reportUri}".`);
+    }
+    if (!trimmedUri.startsWith("/")) {
+      assertAllowedOrigin(trimmedUri, "reportUri");
+    }
+    directives.push(`report-uri ${trimmedUri}`);
+  }
+
+  if (reportTo !== undefined) {
+    const trimmedGroup = reportTo.trim();
+    if (!/^[a-zA-Z0-9._-]+$/.test(trimmedGroup)) {
+      throw new Error(`reportTo inválido em buildTrustedTypesReportOnlyCsp: "${reportTo}".`);
+    }
+    directives.push(`report-to ${trimmedGroup}`);
+  }
+
+  return directives.join("; ");
+}
+
 /**
  * Faz o parse de uma string CSP em mapa normalizado de diretiva -> lista de tokens.
  */

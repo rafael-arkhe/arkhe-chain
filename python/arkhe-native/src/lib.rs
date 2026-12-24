@@ -191,6 +191,10 @@ fn build_record(
     acal_digest: Option<String>,
     acal_tau_status: Option<String>,
     acal_provenance: Option<String>,
+    aaca_epistemic_state: Option<String>,
+    aaca_formal_proof_digest: Option<String>,
+    aaca_formal_proof_property_id: Option<String>,
+    aaca_formal_proof_artifact_hash: Option<String>,
 ) -> AttestationRecord {
     AttestationRecord {
         name,
@@ -213,6 +217,10 @@ fn build_record(
         acal_digest,
         acal_tau_status,
         acal_provenance,
+        aaca_epistemic_state,
+        aaca_formal_proof_digest,
+        aaca_formal_proof_property_id,
+        aaca_formal_proof_artifact_hash,
     }
 }
 
@@ -237,7 +245,11 @@ fn build_record(
     mldsa65_signature=None,
     acal_digest=None,
     acal_tau_status=None,
-    acal_provenance=None
+    acal_provenance=None,
+    aaca_epistemic_state=None,
+    aaca_formal_proof_digest=None,
+    aaca_formal_proof_property_id=None,
+    aaca_formal_proof_artifact_hash=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn encode_attestation_cbor<'py>(
@@ -262,6 +274,10 @@ fn encode_attestation_cbor<'py>(
     acal_digest: Option<String>,
     acal_tau_status: Option<String>,
     acal_provenance: Option<String>,
+    aaca_epistemic_state: Option<String>,
+    aaca_formal_proof_digest: Option<String>,
+    aaca_formal_proof_property_id: Option<String>,
+    aaca_formal_proof_artifact_hash: Option<String>,
 ) -> Bound<'py, PyBytes> {
     let rec = build_record(
         name,
@@ -284,6 +300,10 @@ fn encode_attestation_cbor<'py>(
         acal_digest,
         acal_tau_status,
         acal_provenance,
+        aaca_epistemic_state,
+        aaca_formal_proof_digest,
+        aaca_formal_proof_property_id,
+        aaca_formal_proof_artifact_hash,
     );
     PyBytes::new(py, &rec.to_canonical_cbor())
 }
@@ -316,7 +336,11 @@ fn decode_attestation_cbor(data: &[u8]) -> PyResult<String> {
     mldsa65_signature=None,
     acal_digest=None,
     acal_tau_status=None,
-    acal_provenance=None
+    acal_provenance=None,
+    aaca_epistemic_state=None,
+    aaca_formal_proof_digest=None,
+    aaca_formal_proof_property_id=None,
+    aaca_formal_proof_artifact_hash=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn attestation_digest(
@@ -340,6 +364,10 @@ fn attestation_digest(
     acal_digest: Option<String>,
     acal_tau_status: Option<String>,
     acal_provenance: Option<String>,
+    aaca_epistemic_state: Option<String>,
+    aaca_formal_proof_digest: Option<String>,
+    aaca_formal_proof_property_id: Option<String>,
+    aaca_formal_proof_artifact_hash: Option<String>,
 ) -> String {
     let rec = build_record(
         name,
@@ -362,6 +390,10 @@ fn attestation_digest(
         acal_digest,
         acal_tau_status,
         acal_provenance,
+        aaca_epistemic_state,
+        aaca_formal_proof_digest,
+        aaca_formal_proof_property_id,
+        aaca_formal_proof_artifact_hash,
     );
     hex::encode(rec.compute_digest().0)
 }
@@ -387,7 +419,11 @@ fn attestation_digest(
     mldsa65_signature=None,
     acal_digest=None,
     acal_tau_status=None,
-    acal_provenance=None
+    acal_provenance=None,
+    aaca_epistemic_state=None,
+    aaca_formal_proof_digest=None,
+    aaca_formal_proof_property_id=None,
+    aaca_formal_proof_artifact_hash=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn attestation_signing_message<'py>(
@@ -412,6 +448,10 @@ fn attestation_signing_message<'py>(
     acal_digest: Option<String>,
     acal_tau_status: Option<String>,
     acal_provenance: Option<String>,
+    aaca_epistemic_state: Option<String>,
+    aaca_formal_proof_digest: Option<String>,
+    aaca_formal_proof_property_id: Option<String>,
+    aaca_formal_proof_artifact_hash: Option<String>,
 ) -> Bound<'py, PyBytes> {
     let rec = build_record(
         name,
@@ -434,6 +474,10 @@ fn attestation_signing_message<'py>(
         acal_digest,
         acal_tau_status,
         acal_provenance,
+        aaca_epistemic_state,
+        aaca_formal_proof_digest,
+        aaca_formal_proof_property_id,
+        aaca_formal_proof_artifact_hash,
     );
     PyBytes::new(py, &rec.signing_message())
 }

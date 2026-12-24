@@ -2,8 +2,10 @@ use arkhe_core::WorkloadIdentity;
 use arkhe_flow::{read_json, sha256_hex, AnchorCheckpoint, AnchorInclusionProof, Receipt, Trust};
 use arkhe_provenance_mcp::{
     connect_if_configured, judge, router_with, runtime_client_from_env, serve_stdio_async,
-    AppState, TenantRosters, VerifyRequest,
+    verify_zkagent_bundle, AppState, TenantRosters, VerifyRequest, ZkAgentBundle,
+    ZkAgentVerifyRequest,
 };
+use arkhe_verify_core::mmr::InclusionProof as AkgMmrV2InclusionProof;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
@@ -82,6 +84,78 @@ fn parse_workload_identity(raw: Option<String>) -> anyhow::Result<Option<Workloa
     }
 }
 
+#[derive(clap::Args)]
+struct VerifyZkAgentArgs {
+    /// Caminho para o pacote `.zkagent` (`arkhe-zkagent/v1`).
+    #[arg(long, alias = "zkagent")]
+    bundle: PathBuf,
+    /// Caminho para o catálogo público `trust.json`.
+    #[arg(long)]
+    trust: PathBuf,
+    /// Propósito esperado em `trust.json` (ex.: `gate0-lab`).
+    #[arg(long)]
+    expect_purpose: String,
+    /// Raiz MMR de 32 bytes em hexadecimal fixada externamente pelo auditor.
+    #[arg(long)]
+    expect_mmr_root: Option<String>,
+    /// Prova de inclusão `AKG-MMR-v2` externa fornecida pelo kit de auditoria.
+    #[arg(long)]
+    mmr_proof: Option<PathBuf>,
+    /// Checkpoint de âncora configurado pelo auditor (`arkhe-anchor-checkpoint/v1`).
+    #[arg(long)]
+    anchor_checkpoint: Option<PathBuf>,
+    #[arg(long)]
+    subject: Option<PathBuf>,
+    #[arg(long)]
+    policy: Option<PathBuf>,
+    #[arg(long)]
+    admission: Option<PathBuf>,
+    #[arg(long)]
+    commit: Option<PathBuf>,
+    #[arg(long)]
+    artifact: Option<PathBuf>,
+    #[arg(long)]
+    model: Option<PathBuf>,
+    #[arg(long)]
+    data: Option<PathBuf>,
+    #[arg(long)]
+    pipeline: Option<PathBuf>,
+    #[arg(long)]
+    plan: Option<PathBuf>,
+    #[arg(long)]
+    output: Option<PathBuf>,
+    /// Recibo de ação de agente para um veredito de invariante que o referencia.
+    #[arg(long)]
+    action: Option<PathBuf>,
+    /// Veredito assinado de invariante oferecido para descarregar o axioma.
+    #[arg(long)]
+    invariant: Option<PathBuf>,
+    /// Identificador de invariante exigido pelo auditor.
+    #[arg(long)]
+    expect_invariant: Option<String>,
+    /// Versão exata de invariante exigida pelo auditor.
+    #[arg(long)]
+    expect_invariant_version: Option<String>,
+    /// Identidade criptográfica canônica de workload (`WorkloadIdentity`) em JSON
+    /// (objeto JSON inline ou caminho para arquivo JSON).
+    #[arg(long, value_name = "JSON")]
+    workload_identity: Option<String>,
+}
+
+fn hash_of_file(path: Option<PathBuf>) -> anyhow::Result<Option<String>> {
+    match path {
+        Some(path) => Ok(Some(sha256_hex(&std::fs::read(path)?))),
+        None => Ok(None),
+    }
+}
+
+fn id_of_receipt(path: Option<PathBuf>) -> anyhow::Result<Option<String>> {
+    match path {
+        Some(path) => Ok(Some(read_json::<Receipt>(&path)?.id)),
+        None => Ok(None),
+    }
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Recompute one receipt. This command does not open PostgreSQL.
@@ -91,6 +165,9 @@ enum Command {
     /// produced: for one artifact they are the same file, and passing both is
     /// what makes the two claims meet rather than be assumed equal.
     Verify(Box<VerifyArgs>),
+    /// Verifica offline um pacote `.zkagent` contra `trust.json` e provas `AKG-MMR-v2`.
+    #[command(name = "verify-zkagent")]
+    VerifyZkAgent(Box<VerifyZkAgentArgs>),
     /// Serve GET /health and POST /v1/verify.
     /// DATABASE_URL is optional. When it is set, the process connects and
     /// creates provenance_observations before accepting requests.
@@ -178,6 +255,71 @@ async fn main() -> anyhow::Result<()> {
                 anchor_inclusion,
                 receipt_envelope: None,
                 receipt_envelope_mmr_proof: None,
+                workload_identity,
+            });
+            println!("{}", serde_json::to_string_pretty(&verdict)?);
+            std::process::exit(verdict.exit_code());
+        }
+        Command::VerifyZkAgent(args) => {
+            let VerifyZkAgentArgs {
+                bundle,
+                trust,
+                expect_purpose,
+                expect_mmr_root,
+                mmr_proof,
+                anchor_checkpoint,
+                subject,
+                policy,
+                admission,
+                commit,
+                artifact,
+                model,
+                data,
+                pipeline,
+                plan,
+                output,
+                action,
+                invariant,
+                expect_invariant,
+                expect_invariant_version,
+                workload_identity,
+            } = *args;
+            let bundle: ZkAgentBundle = read_json(&bundle)?;
+            let trust: Trust = read_json(&trust)?;
+            let external_mmr_proof = match mmr_proof {
+                Some(path) => Some(read_json::<AkgMmrV2InclusionProof>(&path)?),
+                None => None,
+            };
+            let anchor_checkpoint = match anchor_checkpoint {
+                Some(path) => Some(read_json::<AnchorCheckpoint>(&path)?),
+                None => None,
+            };
+            let invariant = match invariant {
+                Some(path) => Some(read_json::<Receipt>(&path)?),
+                None => None,
+            };
+            let workload_identity = parse_workload_identity(workload_identity)?;
+            let verdict = verify_zkagent_bundle(&ZkAgentVerifyRequest {
+                bundle,
+                trust,
+                expect_purpose: Some(expect_purpose),
+                expect_mmr_root,
+                external_mmr_proof,
+                anchor_checkpoint,
+                subject_sha256: hash_of_file(subject)?,
+                policy_sha256: hash_of_file(policy)?,
+                admission_id: id_of_receipt(admission)?,
+                commit_id: id_of_receipt(commit)?,
+                artifact_sha256: hash_of_file(artifact)?,
+                model_sha256: hash_of_file(model)?,
+                data_sha256: hash_of_file(data)?,
+                pipeline_sha256: hash_of_file(pipeline)?,
+                plan_sha256: hash_of_file(plan)?,
+                output_sha256: hash_of_file(output)?,
+                action_id: id_of_receipt(action)?,
+                invariant,
+                expect_invariant,
+                expect_invariant_version,
                 workload_identity,
             });
             println!("{}", serde_json::to_string_pretty(&verdict)?);
@@ -882,5 +1024,43 @@ mod tests {
         assert_eq!(parsed, wi);
 
         assert!(parse_workload_identity(Some("{not-valid-json".to_string())).is_err());
+    }
+
+    #[test]
+    fn cli_verify_zkagent_parses_bundle_trust_and_mmr_flags() {
+        let cli = Cli::try_parse_from([
+            "arkhe-provenance-mcp",
+            "verify-zkagent",
+            "--bundle",
+            "agent.zkagent",
+            "--trust",
+            "trust.json",
+            "--expect-purpose",
+            "gate0-lab",
+            "--expect-mmr-root",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "--mmr-proof",
+            "mmr_proof.json",
+            "--anchor-checkpoint",
+            "checkpoint.json",
+        ])
+        .expect("subcomando verify-zkagent deve aceitar flags canônicas");
+        match cli.command {
+            Command::VerifyZkAgent(args) => {
+                assert_eq!(args.bundle, PathBuf::from("agent.zkagent"));
+                assert_eq!(args.trust, PathBuf::from("trust.json"));
+                assert_eq!(args.expect_purpose, "gate0-lab");
+                assert_eq!(
+                    args.expect_mmr_root.as_deref(),
+                    Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                );
+                assert_eq!(args.mmr_proof, Some(PathBuf::from("mmr_proof.json")));
+                assert_eq!(
+                    args.anchor_checkpoint,
+                    Some(PathBuf::from("checkpoint.json"))
+                );
+            }
+            _ => panic!("esperado subcomando Command::VerifyZkAgent"),
+        }
     }
 }

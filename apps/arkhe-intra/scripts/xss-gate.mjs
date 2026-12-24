@@ -129,11 +129,35 @@ export function validateTelemetry7dPayload(raw) {
   };
 }
 
+const DEFAULT_APP_SCOPE = 'arkhe-intra';
+
+/**
+ * Exporta a telemetria persistida de 7 dias particionada por appScope/originFilter.
+ * @param {{
+ *   dataDir?: string;
+ *   outputPath?: string;
+ *   now?: number;
+ *   windowDays?: number;
+ *   appScope?: string;
+ *   originFilter?: string;
+ *   origin?: string;
+ * }} [options]
+ */
 export function exportTelemetry7d(options = {}) {
   const dataDir = options.dataDir ?? process.env.ARKHE_INTRA_DATA_DIR;
   const outputPath =
     options.outputPath ?? process.env.ARKHE_TT_TELEMETRY_PATH ?? DEFAULT_TELEMETRY_PATH;
-  const evalOptions = { dataDir };
+  const appScope =
+    typeof options.appScope === 'string' && options.appScope.trim()
+      ? options.appScope.trim()
+      : DEFAULT_APP_SCOPE;
+  const rawOrigin = options.originFilter ?? options.origin;
+  const originFilter =
+    typeof rawOrigin === 'string' && rawOrigin.trim() ? rawOrigin.trim() : undefined;
+  const evalOptions = { dataDir, appScope };
+  if (originFilter) {
+    evalOptions.originFilter = originFilter;
+  }
   if (typeof options.now === 'number' && Number.isFinite(options.now)) {
     evalOptions.now = options.now;
   }
@@ -150,6 +174,8 @@ export function exportTelemetry7d(options = {}) {
     const payload = {
       schema: 'arkhe-intra/trusted-types-telemetry-7d/v1',
       source: 'csp-reports.sqlite',
+      app_scope: evaluation.appScope,
+      origin_filter: evaluation.originFilter,
       window_days: observedWindowDays,
       target_window_days: evaluation.windowDays,
       complete_days: evaluation.completeDays,
@@ -261,8 +287,8 @@ function walk(dir, exts, out = []) {
   return out;
 }
 
-function rel(file) {
-  return path.relative(APP_ROOT, file).replace(/\\/g, '/');
+function rel(file, baseRoot = APP_ROOT) {
+  return path.relative(baseRoot, file).replace(/\\/g, '/');
 }
 
 function gitCommit() {
@@ -328,6 +354,29 @@ export function scanSourceText(text, file = '<synthetic>') {
     violations.push({ gate: 'G2', code: 'REJECTED_PASSTHROUGH_POLICY', file, match: 'createHTML passthrough' });
   }
 
+  // G2: serviceWorker.register requires a named Trusted Types policy (createScriptURL)
+  const swRegisterMatches = [...text.matchAll(/\bserviceWorker\.register\s*\(\s*([^,)]+)/g)];
+  if (swRegisterMatches.length > 0) {
+    const hasNamedScriptUrlPolicy =
+      /trustedTypes\.createPolicy\s*\(\s*['"](?!default['"])[a-zA-Z0-9#_-]+['"]/.test(text) &&
+      /\bcreateScriptURL\s*\(/.test(text);
+    for (const m of swRegisterMatches) {
+      const firstArg = m[1].trim();
+      const isRawStringLiteral = /^['"`]/.test(firstArg);
+      if (isRawStringLiteral || !hasNamedScriptUrlPolicy) {
+        domSinkHits++;
+        sinksMapped++;
+        sinksUnknown++;
+        violations.push({
+          gate: 'G2',
+          code: 'REJECTED_UNSAFE_SW_REGISTER',
+          file,
+          match: m[0].trim(),
+        });
+      }
+    }
+  }
+
   // G3: DOMPurify hardening rules (IN_PLACE: false, <template> isolation, DTD/SVG protection)
   if (/\bIN_PLACE\s*:\s*true\b/.test(text)) {
     dompurifyConfigHits++;
@@ -388,6 +437,12 @@ export function scanSourceText(text, file = '<synthetic>') {
   };
 }
 
+/**
+ * Audita cabeçalhos de segurança (CSP enforce/report-only, base-uri 'none', X-Content-Type-Options).
+ * @param {string} nextConfig
+ * @param {string} [file]
+ * @param {string} [middlewareSrc]
+ */
 export function auditSecurityHeaders(nextConfig, file = 'next.config.mjs', middlewareSrc = '') {
   const violations = [];
   const extractHeaderValue = (name) => {
@@ -406,7 +461,7 @@ export function auditSecurityHeaders(nextConfig, file = 'next.config.mjs', middl
   const hasObjectSrcNone = /object-src\s+'none'/i.test(enforceCsp);
   const hasScriptSrcAttrNone = /script-src-attr\s+'none'/i.test(enforceCsp);
   const hasFormActionSelf = /form-action\s+'(?:self|none)'/i.test(enforceCsp);
-  const hasBaseUri = /base-uri\s+'(?:self|none)'/i.test(enforceCsp);
+  const hasBaseUri = /base-uri\s+'none'/i.test(enforceCsp);
   const hasFrameAncestors = /frame-ancestors\s+'(?:none|self)'/i.test(enforceCsp);
   const hasNosniff = xContentTypeOptions.trim().toLowerCase() === 'nosniff';
   const hasStrictDynamic = /strict-dynamic/i.test(enforceCsp);
@@ -449,6 +504,9 @@ export function auditSecurityHeaders(nextConfig, file = 'next.config.mjs', middl
   if (!hasObjectSrcNone || !hasFormActionSelf) {
     violations.push({ gate: 'G4', code: 'REJECTED_CSP_DIRECTIVES', file, match: `object-src-none=${hasObjectSrcNone}, form-action=${hasFormActionSelf}` });
   }
+  if (!hasBaseUri) {
+    violations.push({ gate: 'G4', code: 'REJECTED_BASE_URI', file, match: "missing base-uri 'none' in enforce CSP" });
+  }
   if (!hasFrameAncestors) {
     violations.push({ gate: 'G4', code: 'REJECTED_FRAME_ANCESTORS', file, match: "missing frame-ancestors 'none' or 'self' in enforce CSP" });
   }
@@ -488,12 +546,26 @@ export function auditSecurityHeaders(nextConfig, file = 'next.config.mjs', middl
   };
 }
 
-export function run() {
+/**
+ * Executa o portão XSS-Gate em modo fail-closed.
+ * @param {{
+ *   appRoot?: string;
+ *   reportPath?: string;
+ *   reportOnly?: boolean;
+ *   exitOnFail?: boolean;
+ * }} [options]
+ */
+export function run(options = {}) {
+  const appRoot = options.appRoot ?? APP_ROOT;
+  const reportPath = options.reportPath ?? (options.appRoot ? path.join(appRoot, 'xss_audit_report.yaml') : REPORT_PATH);
+  const reportOnly = options.reportOnly ?? REPORT_ONLY;
+  const exitOnFail = options.exitOnFail ?? true;
   const violations = [];
   const srcFiles = [
-    ...walk(path.join(APP_ROOT, 'app'), ['.ts', '.tsx', '.js', '.mjs']),
-    ...walk(path.join(APP_ROOT, 'components'), ['.ts', '.tsx', '.js', '.mjs']),
-    ...walk(path.join(APP_ROOT, 'lib'), ['.ts', '.tsx', '.js', '.mjs']),
+    ...walk(path.join(appRoot, 'app'), ['.ts', '.tsx', '.js', '.mjs']),
+    ...walk(path.join(appRoot, 'components'), ['.ts', '.tsx', '.js', '.mjs']),
+    ...walk(path.join(appRoot, 'lib'), ['.ts', '.tsx', '.js', '.mjs']),
+    ...walk(path.join(appRoot, 'public', 'offline'), ['.ts', '.tsx', '.js', '.mjs']),
   ].filter(f => !f.endsWith('.d.ts'));
 
   let sinksMapped = 0;
@@ -509,7 +581,7 @@ export function run() {
 
   for (const file of srcFiles) {
     const text = fs.readFileSync(file, 'utf8');
-    const r = rel(file);
+    const r = rel(file, appRoot);
     const scan = scanSourceText(text, r);
     violations.push(...scan.violations);
     sinksMapped += scan.sinksMapped;
@@ -525,8 +597,8 @@ export function run() {
   }
 
   // G3: sanitizer version check across package.json and pnpm-lock.yaml (DOMPurify >= 3.4.18 baseline)
-  const pkg = JSON.parse(fs.readFileSync(path.join(APP_ROOT, 'package.json'), 'utf8'));
-  const sanitizerCheck = checkSanitizerWorkspace({ appRoot: APP_ROOT });
+  const pkg = JSON.parse(fs.readFileSync(path.join(appRoot, 'package.json'), 'utf8'));
+  const sanitizerCheck = checkSanitizerWorkspace({ appRoot });
   const sanitizer = sanitizerCheck.versions.length > 0
     ? `dompurify@${sanitizerCheck.versions.join(',')}`
     : 'none';
@@ -542,9 +614,9 @@ export function run() {
   }
 
   // G2 / G4 / G10 / G13: inspect next.config.mjs and middleware.ts distinguishing ENFORCED vs REPORT-ONLY CSP
-  const nextConfigPath = path.join(APP_ROOT, 'next.config.mjs');
+  const nextConfigPath = path.join(appRoot, 'next.config.mjs');
   const nextConfig = fs.existsSync(nextConfigPath) ? fs.readFileSync(nextConfigPath, 'utf8') : '';
-  const middlewarePath = path.join(APP_ROOT, 'middleware.ts');
+  const middlewarePath = path.join(appRoot, 'middleware.ts');
   const middlewareSrc = fs.existsSync(middlewarePath) ? fs.readFileSync(middlewarePath, 'utf8') : '';
   const cspSourceText = `${nextConfig}\n${middlewareSrc}`;
   const hdr = auditSecurityHeaders(nextConfig, 'next.config.mjs', middlewareSrc);
@@ -628,10 +700,8 @@ export function run() {
       match: `violations_legitimate=${telemetry7d.violationsLegitimate} (expected 0)`,
     });
   }
-  const staticGateGreen = violations.filter(v => !['G10', 'G15', 'G16'].includes(v.gate)).length === 0;
-
   // G4: AST-based root layout dynamic-rendering check (replaces regex)
-  const layoutPath = path.join(APP_ROOT, 'app', 'layout.tsx');
+  const layoutPath = path.join(appRoot, 'app', 'layout.tsx');
   const layoutSrc = fs.existsSync(layoutPath) ? fs.readFileSync(layoutPath, 'utf8') : '';
   const rootLayoutCheck = layoutSrc
     ? checkRootLayoutSource(layoutSrc, 'layout.tsx')
@@ -647,9 +717,29 @@ export function run() {
   }
   const styleSrcUnsafeInline = /style-src[^;]*'unsafe-inline'/i.test(hdr.enforceCsp);
   const hasCacheControlNoStore = /Cache-Control[\s\S]*?no-store/i.test(cspSourceText);
-  const hasVaryCookieOrAuth = /Vary[\s\S]*?(?:Cookie|Authorization)/i.test(cspSourceText);
+  const hasVaryCookieOrAuth = /Vary[\s\S]*?(?:Cookie[\s\S]*?Authorization|Authorization[\s\S]*?Cookie)/i.test(cspSourceText);
   const hasReportingEndpoints = /Reporting-Endpoints/i.test(cspSourceText);
   const hasReportSample = /'report-sample'/i.test(hdr.enforceCsp);
+
+  // G11/G14: fail-closed Cache-Control: no-store + Vary: Cookie, Authorization (CVE-2026-44581)
+  if (!hasCacheControlNoStore) {
+    violations.push({
+      gate: 'G14',
+      code: 'REJECTED_MISSING_CACHE_CONTROL_NO_STORE',
+      file: 'middleware.ts',
+      match: 'missing Cache-Control: no-store for dynamic CSP nonce responses (CVE-2026-44581)',
+    });
+  }
+  if (!hasVaryCookieOrAuth) {
+    violations.push({
+      gate: 'G14',
+      code: 'REJECTED_MISSING_VARY_COOKIE_AUTH',
+      file: 'middleware.ts',
+      match: 'missing Vary: Cookie, Authorization for dynamic CSP nonce responses (CVE-2026-44581)',
+    });
+  }
+
+  const staticGateGreen = violations.filter(v => !['G10', 'G15', 'G16'].includes(v.gate)).length === 0;
 
   const verdict = violations.some(v => v.gate === 'G1')
     ? 'FAIL_CONTEXT'
@@ -663,7 +753,7 @@ export function run() {
             ? 'FAIL_CSP'
             : violations.some(v => v.gate === 'G9')
               ? 'FAIL_EXFIL_GADGET'
-              : violations.some(v => v.gate === 'G13')
+              : violations.some(v => v.gate === 'G13' || v.gate === 'G14')
                 ? 'FAIL_HEADERS'
                 : violations.some(v => v.gate === 'G10')
                   ? 'FAIL_REPORT_ONLY'
@@ -756,15 +846,16 @@ export function run() {
     '',
   ].join('\n');
 
-  fs.writeFileSync(REPORT_PATH, yaml, 'utf8');
+  fs.writeFileSync(reportPath, yaml, 'utf8');
   console.log(yaml);
   if (violations.length) {
     console.log('Violations:');
     for (const v of violations.slice(0, 20)) {
       console.log(` - [${v.gate}] ${v.code} ${v.file}: ${v.match}`);
     }
-    if (!REPORT_ONLY) process.exit(1);
+    if (!reportOnly && exitOnFail) process.exit(1);
   }
+  return { verdict, violations, yaml, filesScanned: srcFiles.length };
 }
 
 function parseCliOption(argv, flag) {
@@ -777,13 +868,21 @@ if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
   if (flags.has('--export-telemetry')) {
     const dataDir = parseCliOption(args, '--data-dir');
     const outputPath = parseCliOption(args, '--out');
+    const appScope = parseCliOption(args, '--app-scope');
+    const origin = parseCliOption(args, '--origin');
     const nowRaw = parseCliOption(args, '--now');
     const now = nowRaw !== undefined ? Number(nowRaw) : undefined;
     if (nowRaw !== undefined && !Number.isFinite(now)) {
       console.error(`Invalid --now value: ${nowRaw}`);
       process.exit(1);
     }
-    const { payload } = exportTelemetry7d({ dataDir, outputPath, now });
+    const { payload } = exportTelemetry7d({
+      dataDir,
+      outputPath,
+      now,
+      appScope,
+      originFilter: origin,
+    });
     console.log(JSON.stringify(payload, null, 2));
   } else {
     run();
