@@ -135,6 +135,7 @@ SCHEMA_ONPREM = "arkhe-evidence-onprem-rehearsals/v1"
 SCHEMA_WINDOWS = "arkhe-evidence-windows-release/v1"
 SCHEMA_PODMAN = "arkhe-evidence-podman-containment/v1"
 SCHEMA_ACAL = "arkhe-evidence-acal-epistemic-qualification/v1"
+SCHEMA_POLITICAL_ECONOMY_REGIME = "arkhe-evidence-political-economy-regime-observation/v1"
 
 PINNED_PODMAN_SECCOMP_SHA256 = "fa5338973b097190125cea4b489f88698df74365085f734d7c462e9381359a2f"
 ACAL_BENCH_SCHEMA_VERSION = "acal-bench/v1"
@@ -160,6 +161,7 @@ SUPPORTED_SCHEMAS = {
     SCHEMA_AACA: "aaca_algorithmic_competence",
     SCHEMA_POL_G1: POL_G1_GATE_CODE,
     SCHEMA_POL_G2: GATE_POL_G2,
+    SCHEMA_POLITICAL_ECONOMY_REGIME: GATE_POL_G2,
 }
 
 TIER_TECHNICAL_PREVIEW = "technical_preview"
@@ -367,6 +369,90 @@ EVIDENCE_WORKLOAD_ID_MISMATCH = "EVIDENCE_WORKLOAD_ID_MISMATCH"
 EVIDENCE_TRUSTED_BASE_MANIFEST_INVALID = "EVIDENCE_TRUSTED_BASE_MANIFEST_INVALID"
 EVIDENCE_TRUSTED_BASE_MANIFEST_MISMATCH = "EVIDENCE_TRUSTED_BASE_MANIFEST_MISMATCH"
 EVIDENCE_HUMAN_PARITY_FLOOR_REGRESSION = "EVIDENCE_HUMAN_PARITY_FLOOR_REGRESSION"
+EVIDENCE_POL_G2_INSTRUMENT_INVALID = "EVIDENCE_POL_G2_INSTRUMENT_INVALID"
+EVIDENCE_POL_G2_DIMENSIONS_INVALID = "EVIDENCE_POL_G2_DIMENSIONS_INVALID"
+EVIDENCE_POL_G2_FORECAST_MASQUERADE_FORBIDDEN = "EVIDENCE_POL_G2_FORECAST_MASQUERADE_FORBIDDEN"
+EVIDENCE_POL_G2_DIGEST_INVALID = "EVIDENCE_POL_G2_DIGEST_INVALID"
+
+POL_G2_OBS_SCHEMA_VERSION = "arkhe.pol-g2.economic-regime.v1"
+POL_G2_OBS_BUNDLE_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "schema",
+        "authority",
+        "gate",
+        "gate_code",
+        "artifact_kind",
+        "counts_as_forecast",
+        "release_tag",
+        "commit_sha",
+        "ci_run_id",
+        "synthetic",
+        "observation_id",
+        "regime_kind",
+        "dimensions",
+        "measurement_instrument",
+        "source_artifact_digests",
+        "observation_digest",
+        "observed_at_utc",
+        "executed_at_utc",
+        "signature",
+    }
+)
+POL_G2_OBS_REQUIRED_DIMENSIONS: tuple[str, ...] = (
+    "adoption",
+    "employment",
+    "wages",
+    "concentration",
+)
+POL_G2_OBS_DIMENSION_BOUNDS: dict[str, tuple[float, float]] = {
+    "adoption": (0.0, 1.0),
+    "employment": (-1.0, 1.0),
+    "wages": (-1.0, 1.0),
+    "concentration": (0.0, 1.0),
+}
+POL_G2_OBS_INSTRUMENT_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "instrument_id",
+        "source_uri",
+        "methodology",
+        "cadence_days",
+        "unit",
+        "uncertainty_bps",
+        "collection_window_utc",
+    }
+)
+POL_G2_OBS_ALLOWED_REGIME_KINDS: frozenset[str] = frozenset(
+    {
+        "BASELINE_STABLE",
+        "DIFFUSION_AUGMENTATION",
+        "DISPLACEMENT_TRANSITION",
+        "CONCENTRATION_SHOCK",
+        "INDETERMINATE",
+    }
+)
+POL_G2_OBS_ALLOWED_URI_SCHEMES: frozenset[str] = frozenset({"https", "doi", "urn"})
+POL_G2_OBS_FORBIDDEN_HOSTS: frozenset[str] = frozenset(
+    {"example.com", "example.org", "example.net", "localhost", "127.0.0.1", "0.0.0.0"}
+)
+POL_G2_OBS_FORBIDDEN_PLACEHOLDERS: frozenset[str] = frozenset(
+    {
+        "todo",
+        "tbd",
+        "placeholder",
+        "fixture",
+        "synthetic",
+        "sintetic",
+        "example",
+        "exemplo",
+        "mock",
+        "dummy",
+        "fake",
+        "n/a",
+        "none",
+        "null",
+        "unknown",
+    }
+)
 
 HUMAN_PARITY_FLOOR_FIELDS: tuple[str, ...] = (
     "human_baseline_score",
@@ -3275,6 +3361,400 @@ def _is_aaca_placeholder(value: str) -> bool:
     return normalized.startswith(("todo:", "tbd:", "placeholder:"))
 
 
+def _jcs_encode_offline(value: Any) -> str:
+    """Serialize JSON value under UTF-8 -> NFC -> RFC 8785 JCS using Python stdlib only."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"Non-finite float forbidden in JCS: {value!r}")
+        if value == 0.0:
+            return "0"
+        if value.is_integer() and abs(value) < 1e21:
+            return str(int(value))
+        return repr(value)
+    if isinstance(value, str):
+        return json.dumps(unicodedata.normalize("NFC", value), ensure_ascii=False)
+    if isinstance(value, list):
+        return "[" + ",".join(_jcs_encode_offline(item) for item in value) + "]"
+    if isinstance(value, dict):
+        normalized: dict[str, Any] = {}
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise TypeError(f"JCS object key must be str, got {type(k).__name__}")
+            nk = unicodedata.normalize("NFC", k)
+            if nk in normalized:
+                raise ValueError(f"Duplicate JCS object key after NFC normalization: {nk!r}")
+            normalized[nk] = v
+        sorted_keys = sorted(normalized, key=lambda key: key.encode("utf-16-be"))
+        members = [
+            f"{json.dumps(k, ensure_ascii=False)}:{_jcs_encode_offline(normalized[k])}"
+            for k in sorted_keys
+        ]
+        return "{" + ",".join(members) + "}"
+    raise TypeError(f"Unsupported type for offline JCS serialization: {type(value).__name__}")
+
+
+def _sha256_jcs_canonical_offline(payload: Any) -> str:
+    """Compute SHA-256 hex digest over UTF-8 -> NFC -> RFC 8785 JCS (stdlib-only)."""
+    return hashlib.sha256(_jcs_encode_offline(payload).encode("utf-8")).hexdigest()
+
+
+def _is_pol_g2_placeholder(value: str) -> bool:
+    normalized = value.strip().lower()
+    if not normalized or normalized in POL_G2_OBS_FORBIDDEN_PLACEHOLDERS:
+        return True
+    if normalized.startswith(("todo:", "tbd:", "placeholder:", "mock:", "fake:")):
+        return True
+    return any(
+        token in normalized
+        for token in ("placeholder", "synthetic", "fixture", "rafael-arkhe", "gate0-lab")
+    )
+
+
+def _validate_political_economy_regime_bundle(
+    bundle: dict[str, Any],
+    errors: list[dict[str, Any]],
+) -> None:
+    """Fail-closed offline validator for POL-G2 (Political Economy Regime Observation) evidence bundles."""
+    extra_root_keys = sorted(set(bundle.keys()) - POL_G2_OBS_BUNDLE_ALLOWED_KEYS)
+    if extra_root_keys:
+        _add_error(
+            errors,
+            EVIDENCE_POL_G2_UNEXPECTED_PROPERTIES,
+            "$",
+            f"Unexpected properties in POL-G2 bundle: {extra_root_keys!r}",
+        )
+    if bundle.get("gate") != "political_economy_regime":
+        _add_error(
+            errors,
+            "EVIDENCE_GATE_MISMATCH",
+            "gate",
+            "Expected gate='political_economy_regime'",
+        )
+    if bundle.get("gate_code") != "POL-G2":
+        _add_error(
+            errors,
+            "EVIDENCE_GATE_MISMATCH",
+            "gate_code",
+            "Expected gate_code='POL-G2'",
+        )
+    if (
+        bundle.get("artifact_kind") != "measurement"
+        or bundle.get("counts_as_forecast") is not False
+    ):
+        _add_error(
+            errors,
+            EVIDENCE_POL_G2_FORECAST_MASQUERADE_FORBIDDEN,
+            "artifact_kind",
+            "POL-G2 exige artifact_kind='measurement' e counts_as_forecast=false (F0-I08)",
+        )
+    if bundle.get("synthetic") is not False:
+        _add_error(
+            errors,
+            "EVIDENCE_SYNTHETIC_FORBIDDEN",
+            "synthetic",
+            "synthetic must be false for POL-G2 political economy regime evidence",
+        )
+    if not isinstance(bundle.get("release_tag"), str) or len(bundle["release_tag"].strip()) < 2:
+        _add_error(errors, "EVIDENCE_FIELD_MISSING", "release_tag", "release_tag is required")
+    if not isinstance(bundle.get("commit_sha"), str) or not HEX40_RE.match(bundle["commit_sha"]):
+        _add_error(
+            errors,
+            "EVIDENCE_COMMIT_SHA_INVALID",
+            "commit_sha",
+            "commit_sha must be 40-char lowercase hex",
+        )
+    if not isinstance(bundle.get("ci_run_id"), str) or not DIGITS_RE.match(bundle["ci_run_id"]):
+        _add_error(
+            errors,
+            "EVIDENCE_CI_RUN_ID_INVALID",
+            "ci_run_id",
+            "ci_run_id must be numeric string",
+        )
+
+    obs_id = bundle.get("observation_id")
+    if not isinstance(obs_id, str) or len(obs_id.strip()) < 3 or _is_pol_g2_placeholder(obs_id):
+        _add_error(
+            errors,
+            EVIDENCE_POL_G2_REGIME_INVALID,
+            "observation_id",
+            "observation_id must be a non-empty, non-placeholder string (min 3 chars)",
+        )
+
+    if not _is_valid_utc_iso8601(bundle.get("observed_at_utc")):
+        _add_error(
+            errors,
+            "EVIDENCE_TIMESTAMP_INVALID",
+            "observed_at_utc",
+            "Invalid UTC ISO-8601 timestamp",
+        )
+    if not _is_valid_utc_iso8601(bundle.get("executed_at_utc")):
+        _add_error(
+            errors,
+            "EVIDENCE_TIMESTAMP_INVALID",
+            "executed_at_utc",
+            "Invalid UTC ISO-8601 timestamp",
+        )
+
+    regime_kind = bundle.get("regime_kind")
+    if not isinstance(regime_kind, str) or regime_kind not in POL_G2_OBS_ALLOWED_REGIME_KINDS:
+        _add_error(
+            errors,
+            EVIDENCE_POL_G2_REGIME_INVALID,
+            "regime_kind",
+            f"regime_kind must be one of {sorted(POL_G2_OBS_ALLOWED_REGIME_KINDS)}",
+        )
+
+    dims = bundle.get("dimensions")
+    dims_valid = True
+    parsed_dims: dict[str, float] = {}
+    if not isinstance(dims, dict):
+        dims_valid = False
+        _add_error(
+            errors,
+            EVIDENCE_POL_G2_DIMENSIONS_INVALID,
+            "dimensions",
+            "dimensions must be an object with adoption, employment, wages, concentration",
+        )
+    else:
+        extra_dim_keys = sorted(set(dims.keys()) - set(POL_G2_OBS_REQUIRED_DIMENSIONS))
+        if extra_dim_keys:
+            dims_valid = False
+            _add_error(
+                errors,
+                EVIDENCE_POL_G2_UNEXPECTED_PROPERTIES,
+                "dimensions",
+                f"Unexpected properties in dimensions: {extra_dim_keys!r}",
+            )
+        for dim_name in POL_G2_OBS_REQUIRED_DIMENSIONS:
+            if dim_name not in dims:
+                dims_valid = False
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G2_DIMENSIONS_INVALID,
+                    f"dimensions.{dim_name}",
+                    f"Missing required POL-G2 dimension: {dim_name}",
+                )
+                continue
+            raw_val = dims[dim_name]
+            if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):
+                dims_valid = False
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G2_DIMENSIONS_INVALID,
+                    f"dimensions.{dim_name}",
+                    f"Dimension {dim_name} must be a finite number",
+                )
+                continue
+            val = float(raw_val)
+            low, high = POL_G2_OBS_DIMENSION_BOUNDS[dim_name]
+            if not math.isfinite(val) or val < low or val > high:
+                dims_valid = False
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G2_DIMENSIONS_INVALID,
+                    f"dimensions.{dim_name}",
+                    f"Dimension {dim_name} out of bounds [{low}, {high}]",
+                )
+                continue
+            parsed_dims[dim_name] = round(val, 6)
+
+    instr = bundle.get("measurement_instrument")
+    instr_valid = True
+    parsed_instr: dict[str, Any] = {}
+    if not isinstance(instr, dict):
+        instr_valid = False
+        _add_error(
+            errors,
+            EVIDENCE_POL_G2_INSTRUMENT_INVALID,
+            "measurement_instrument",
+            "measurement_instrument must be a declared JSON object (POL-G2)",
+        )
+    else:
+        extra_instr_keys = sorted(set(instr.keys()) - POL_G2_OBS_INSTRUMENT_ALLOWED_KEYS)
+        if extra_instr_keys:
+            instr_valid = False
+            _add_error(
+                errors,
+                EVIDENCE_POL_G2_UNEXPECTED_PROPERTIES,
+                "measurement_instrument",
+                f"Unexpected properties in measurement_instrument: {extra_instr_keys!r}",
+            )
+        for field_name, min_len in (
+            ("instrument_id", 3),
+            ("methodology", 5),
+            ("unit", 1),
+        ):
+            val = instr.get(field_name)
+            if (
+                not isinstance(val, str)
+                or len(val.strip()) < min_len
+                or _is_pol_g2_placeholder(val)
+            ):
+                instr_valid = False
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G2_INSTRUMENT_INVALID,
+                    f"measurement_instrument.{field_name}",
+                    f"measurement_instrument.{field_name} must be a non-empty, non-placeholder string",
+                )
+            else:
+                parsed_instr[field_name] = val.strip()
+
+        source_uri = instr.get("source_uri")
+        if (
+            not isinstance(source_uri, str)
+            or len(source_uri.strip()) < 8
+            or _is_pol_g2_placeholder(source_uri)
+        ):
+            instr_valid = False
+            _add_error(
+                errors,
+                EVIDENCE_POL_G2_INSTRUMENT_INVALID,
+                "measurement_instrument.source_uri",
+                "measurement_instrument.source_uri must be a valid non-placeholder URI",
+            )
+        else:
+            parsed_uri = urlparse(source_uri.strip())
+            scheme = parsed_uri.scheme.lower()
+            host = (parsed_uri.hostname or "").lower()
+            if scheme not in POL_G2_OBS_ALLOWED_URI_SCHEMES or (
+                scheme == "https"
+                and (
+                    not host or host in POL_G2_OBS_FORBIDDEN_HOSTS or host.endswith(".example.com")
+                )
+            ):
+                instr_valid = False
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G2_INSTRUMENT_INVALID,
+                    "measurement_instrument.source_uri",
+                    f"Invalid or forbidden source_uri in measurement_instrument: {source_uri!r}",
+                )
+            else:
+                parsed_instr["source_uri"] = source_uri.strip()
+
+        cadence = instr.get("cadence_days")
+        if (
+            isinstance(cadence, bool)
+            or not isinstance(cadence, int)
+            or cadence < 1
+            or cadence > 3660
+        ):
+            instr_valid = False
+            _add_error(
+                errors,
+                EVIDENCE_POL_G2_INSTRUMENT_INVALID,
+                "measurement_instrument.cadence_days",
+                "measurement_instrument.cadence_days must be an integer in [1, 3660]",
+            )
+        else:
+            parsed_instr["cadence_days"] = int(cadence)
+
+        uncertainty = instr.get("uncertainty_bps")
+        if (
+            isinstance(uncertainty, bool)
+            or not isinstance(uncertainty, int)
+            or uncertainty < 0
+            or uncertainty > 10_000
+        ):
+            instr_valid = False
+            _add_error(
+                errors,
+                EVIDENCE_POL_G2_INSTRUMENT_INVALID,
+                "measurement_instrument.uncertainty_bps",
+                "measurement_instrument.uncertainty_bps must be an integer in [0, 10000]",
+            )
+        else:
+            parsed_instr["uncertainty_bps"] = int(uncertainty)
+
+        window = instr.get("collection_window_utc")
+        window_ok = False
+        if isinstance(window, str) and "/" in window:
+            parts = window.strip().split("/")
+            if len(parts) == 2:
+                start_dt = _parse_utc_iso8601(parts[0].strip())
+                end_dt = _parse_utc_iso8601(parts[1].strip())
+                if start_dt is not None and end_dt is not None and end_dt > start_dt:
+                    window_ok = True
+                    parsed_instr["collection_window_utc"] = f"{parts[0].strip()}/{parts[1].strip()}"
+        if not window_ok:
+            instr_valid = False
+            _add_error(
+                errors,
+                EVIDENCE_POL_G2_INSTRUMENT_INVALID,
+                "measurement_instrument.collection_window_utc",
+                "collection_window_utc must be a valid UTC ISO-8601 interval '<start>/<end>' with end > start",
+            )
+
+    source_digests = bundle.get("source_artifact_digests", [])
+    source_digests_valid = True
+    if not isinstance(source_digests, list):
+        source_digests_valid = False
+        _add_error(
+            errors,
+            EVIDENCE_POL_G2_DIGEST_INVALID,
+            "source_artifact_digests",
+            "source_artifact_digests must be an array of 64-char hex SHA-256 digests",
+        )
+    else:
+        for idx, item in enumerate(source_digests):
+            if not isinstance(item, str) or not HEX64_RE.match(item) or item == ZERO_SHA256:
+                source_digests_valid = False
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G2_DIGEST_INVALID,
+                    f"source_artifact_digests[{idx}]",
+                    "source_artifact_digests entries must be non-zero 64-char lowercase hex",
+                )
+
+    obs_digest = bundle.get("observation_digest")
+    if (
+        not isinstance(obs_digest, str)
+        or not HEX64_RE.match(obs_digest)
+        or obs_digest == ZERO_SHA256
+    ):
+        _add_error(
+            errors,
+            EVIDENCE_POL_G2_DIGEST_INVALID,
+            "observation_digest",
+            "observation_digest must be a non-zero 64-char lowercase hex SHA-256 digest",
+        )
+    elif (
+        dims_valid
+        and instr_valid
+        and source_digests_valid
+        and isinstance(obs_id, str)
+        and isinstance(regime_kind, str)
+        and isinstance(bundle.get("observed_at_utc"), str)
+    ):
+        canonical_obs_payload = {
+            "artifact_kind": "measurement",
+            "can_grant_authority": False,
+            "counts_as_forecast": False,
+            "dimensions": parsed_dims,
+            "measurement_instrument": parsed_instr,
+            "observation_id": obs_id.strip(),
+            "observed_at_utc": bundle["observed_at_utc"].strip(),
+            "regime_kind": regime_kind,
+            "schema_version": POL_G2_OBS_SCHEMA_VERSION,
+            "source_artifact_digests": list(source_digests),
+        }
+        expected_digest = _sha256_jcs_canonical_offline(canonical_obs_payload)
+        if obs_digest != expected_digest:
+            _add_error(
+                errors,
+                EVIDENCE_POL_G2_DIGEST_INVALID,
+                "observation_digest",
+                f"observation_digest mismatch (expected {expected_digest}, got {obs_digest})",
+            )
+
+
 def _validate_aaca_bundle(
     bundle: dict[str, Any],
     errors: list[dict[str, Any]],
@@ -4287,6 +4767,8 @@ def verify_evidence_bundle(
         validate_pol_g1_bundle(bundle, errors)
     elif schema == SCHEMA_POL_G2:
         _validate_pol_g2_bundle(bundle, errors)
+    elif schema == SCHEMA_POLITICAL_ECONOMY_REGIME:
+        _validate_political_economy_regime_bundle(bundle, errors)
 
     already_validated_replication = schema == SCHEMA_ACAL or (
         schema in (SCHEMA_M1, SCHEMA_M4)
