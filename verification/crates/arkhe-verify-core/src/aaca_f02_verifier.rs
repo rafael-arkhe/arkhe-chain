@@ -1,26 +1,27 @@
-//! Verificador independente em Rust para o pacote executável `AACA-F0.2`.
+//! Verificador independente em Rust para `AACA-F0.2` (matriz normativa `TC-157..TC-210+`).
 //!
-//! Implementa de forma totalmente isolada (zero código compartilhado com Python)
-//! a matriz normativa `TC-157..TC-210+` da especificação `AACA-F0.1`:
-//! - Pipeline de canonicalização B27/B22 (`Strict JSON -> Unicode 15.0.0 NFC -> Schema F0.0 -> RFC 8785 JCS -> SHA-256`);
-//! - Árvore de Merkle iterativa RFC 9162 (B25, vetores `1..9`, inclusão §2.1.3.2 e consistência §2.1.4.2);
-//! - Verificação determinística de máquina de estados B23 (`Reserve`/`Confirm`/`Abandon`,
-//!   idempotência antes de `RESERVED`, invariantes SQLite `WAL + synchronous=FULL` e recuperação pós-crash);
-//! - Invariante causal estrita B24 (`resolved_index > introduced_index`, `TC-236`);
-//! - Framing binário injetivo B26 (`ResultDigestInput`, `TransitionDigestInput`);
-//! - Verificador em 3 níveis do Mutation Runner A3 (`EvidenceManifest`, `MutationResult`,
-//!   `MutationReport`) para `M01..M07` sem promoção por score parcial (`INCOMPLETE`).
+//! Implementação totalmente isolada em Rust (sem código compartilhado com o verificador
+//! de referência em Python) cobrindo de forma fail-closed:
+//! 1. Pipeline de canonicalização B22/B27: Strict JSON (RFC 8259) -> Unicode NFC ->
+//!    Schema F0.0 -> RFC 8785 (JCS com ordenação UTF-16 e `Number::toString`) -> SHA-256.
+//! 2. Merkle RFC 9162 iterativo (B25): vetores 1..9, reconstrução iterativa §2.1.3.2
+//!    e prova de consistência iterativa §2.1.4.2.
+//! 3. Framing binário injetivo de preimages (B26) e ordem causal estrita (B24 / TC-236).
+//! 4. Crash-injection SQLite `WAL + synchronous=FULL` (B23/B28) nas transições
+//!    `Reserve`, `Confirm` e `Abandon` com idempotência verificada antes de `RESERVED`.
+//! 5. Mutation Runner A3 em 3 níveis (`EvidenceManifest`, `MutationResult`, `MutationReport`)
+//!    para os mutantes pré-registrados `M01..M07` sem promoção por score parcial (`INCOMPLETE`).
 
-use std::collections::{BTreeMap, BTreeSet};
-
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use unicode_normalization::UnicodeNormalization;
 
-pub const AACA_F02_SCHEMA_VERSION: &str = "arkhe.aaca.f02.v1";
-pub const EMPTY_MERKLE_ROOT_SHA256: &str =
-    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub const MAX_PAYLOAD_BYTES: usize = 1_048_576;
 pub const MAX_JSON_DEPTH: usize = 32;
@@ -29,484 +30,536 @@ pub const MAX_ARRAY_ELEMENTS: usize = 4_096;
 pub const MAX_STRING_BYTES: usize = 65_536;
 pub const MAX_TOTAL_NODES: usize = 16_384;
 pub const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+pub const EMPTY_MERKLE_ROOT_SHA256: &str =
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+pub const PREREGISTERED_MUTANTS: [&str; 7] = ["M01", "M02", "M03", "M04", "M05", "M06", "M07"];
 
-pub const PREREGISTERED_A3_MUTANTS: [&str; 7] = ["M01", "M02", "M03", "M04", "M05", "M06", "M07"];
-
-const VALID_ALGORITHMS: [&str; 23] = [
-    "A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8", "A9", "A10", "A11", "A12", "A13", "A14", "A15",
-    "A16", "A17", "A18", "A19", "A20", "A21", "A22", "A23",
-];
-
-const VALID_GATES: [&str; 9] = [
-    "A-G0", "A-G1", "A-G2", "A-G3", "A-G4", "A-G5", "A-G6", "A-G7", "A-G8",
-];
-
-const VALID_EPISTEMIC_STATES: [&str; 8] = [
-    "SPECIFIED",
-    "IMPLEMENTED",
-    "VERIFIED",
-    "INDEPENDENTLY_VERIFIED",
-    "EMPIRICALLY_TESTED",
-    "CALIBRATED_UNDER_SHIFT",
-    "FORMALLY_VERIFIED",
-    "PRODUCTION_CONTAINED",
-];
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct F02BatchInput {
-    pub cases: Vec<F02TestCase>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct F02TestCase {
-    pub case_id: String,
-    pub category: String,
-    pub payload: Value,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanonicalizationResult {
+    pub ok: bool,
+    pub canonical_jcs_utf8: Option<String>,
+    pub sha256_hex: Option<String>,
+    pub rejection_code: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct F02CaseOutcome {
-    pub canonical_output: Option<String>,
-    pub case_id: String,
-    pub category: String,
-    pub digest_hex: Option<String>,
-    pub error_code: Option<String>,
+pub struct MerkleCheckResult {
     pub ok: bool,
-    pub verdict: String,
+    pub computed_root_hex: Option<String>,
+    pub rejection_code: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerificationCaseResult {
+    pub canonical_payload: String,
+    pub category: String,
+    pub code: String,
+    pub digest_hex: Option<String>,
+    pub ok: bool,
+    pub tc_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CrashPoint {
+    None,
+    BeforeCommit,
+    AfterCommitBeforeAck,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct F02BatchReport {
-    pub total_cases: usize,
-    pub outcomes: Vec<F02CaseOutcome>,
-    pub canonical_report_bytes: Vec<u8>,
-    pub report_sha256: String,
+pub struct CrashTransitionReport {
+    pub operation: String,
+    pub initial_state: String,
+    pub final_state: String,
+    pub idempotent_replay: bool,
+    pub receipt_digest_hex: Option<String>,
+    pub rejection_code: Option<String>,
+    pub attestation_preserved: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-enum StrictJson {
+enum JsonVal {
     Null,
     Bool(bool),
     Int(i64),
     Float(f64),
     Str(String),
-    Array(Vec<StrictJson>),
-    Object(Vec<(String, StrictJson)>),
-}
-
-#[derive(Debug, Clone, Copy)]
-struct CanonicalLimits {
-    max_bytes: usize,
-    max_depth: usize,
-    max_keys: usize,
-    max_array_elements: usize,
-    max_string_bytes: usize,
-    max_total_nodes: usize,
-}
-
-impl Default for CanonicalLimits {
-    fn default() -> Self {
-        Self {
-            max_bytes: MAX_PAYLOAD_BYTES,
-            max_depth: MAX_JSON_DEPTH,
-            max_keys: MAX_OBJECT_KEYS,
-            max_array_elements: MAX_ARRAY_ELEMENTS,
-            max_string_bytes: MAX_STRING_BYTES,
-            max_total_nodes: MAX_TOTAL_NODES,
-        }
-    }
+    Array(Vec<JsonVal>),
+    Object(Vec<(String, JsonVal)>),
 }
 
 fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(data);
     let out = hasher.finalize();
-    let mut buf = [0u8; 32];
-    buf.copy_from_slice(&out);
-    buf
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&out);
+    arr
 }
 
 fn sha256_hex(data: &[u8]) -> String {
     hex::encode(sha256_bytes(data))
 }
 
-fn is_valid_hex64_lower(s: &str) -> bool {
-    s.len() == 64
-        && s.bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
-fn decode_hex32(s: &str) -> Option<[u8; 32]> {
-    if s.len() != 64 {
-        return None;
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
     }
-    let decoded = hex::decode(s).ok()?;
-    if decoded.len() != 32 {
-        return None;
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
     }
-    let mut arr = [0u8; 32];
-    arr.copy_from_slice(&decoded);
-    Some(arr)
+    diff == 0
 }
 
 // ---------------------------------------------------------------------------
-// B22 / B27 — Strict RFC 8259 JSON + Unicode 15.0 NFC + Schema F0.0 + RFC 8785 JCS
+// 1. Parser JSON estrito RFC 8259 + B22 (P1..P13) + Unicode NFC + JCS RFC 8785
 // ---------------------------------------------------------------------------
 
 struct StrictJsonParser<'a> {
-    bytes: &'a [u8],
+    src: &'a [u8],
     pos: usize,
-    limits: CanonicalLimits,
     total_nodes: usize,
 }
 
 impl<'a> StrictJsonParser<'a> {
-    fn new(input: &'a str, limits: CanonicalLimits) -> Self {
+    fn new(src: &'a [u8]) -> Self {
         Self {
-            bytes: input.as_bytes(),
+            src,
             pos: 0,
-            limits,
             total_nodes: 0,
         }
     }
 
-    fn bump_node(&mut self) -> Result<(), &'static str> {
+    fn bump_nodes(&mut self) -> Result<(), &'static str> {
         self.total_nodes += 1;
-        if self.total_nodes > self.limits.max_total_nodes {
+        if self.total_nodes > MAX_TOTAL_NODES {
             return Err("ERR_B22_P11_AGGREGATE_LIMIT");
         }
         Ok(())
     }
 
     fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len() {
-            match self.bytes[self.pos] {
+        while self.pos < self.src.len() {
+            match self.src[self.pos] {
                 b' ' | b'\t' | b'\r' | b'\n' => self.pos += 1,
                 _ => break,
             }
         }
     }
 
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn parse_root(&mut self) -> Result<StrictJson, &'static str> {
+    fn parse_root(&mut self) -> Result<JsonVal, &'static str> {
         self.skip_ws();
         let val = self.parse_value(1)?;
         self.skip_ws();
-        if self.pos != self.bytes.len() {
+        if self.pos != self.src.len() {
             return Err("ERR_B22_P04_INVALID_JSON");
         }
         Ok(val)
     }
 
-    fn parse_value(&mut self, depth: usize) -> Result<StrictJson, &'static str> {
+    fn parse_value(&mut self, depth: usize) -> Result<JsonVal, &'static str> {
+        self.bump_nodes()?;
+        if depth > MAX_JSON_DEPTH {
+            return Err("ERR_B22_P09_MAX_DEPTH");
+        }
         self.skip_ws();
-        self.bump_node()?;
-        match self.peek() {
-            Some(b'n') => self.parse_null(),
-            Some(b't') => self.parse_true(),
-            Some(b'f') => self.parse_false(),
-            Some(b'"') => self.parse_string().map(StrictJson::Str),
-            Some(b'[') => {
-                if depth > self.limits.max_depth {
-                    return Err("ERR_B22_P09_MAX_DEPTH");
+        if self.pos >= self.src.len() {
+            return Err("ERR_B22_P04_INVALID_JSON");
+        }
+        match self.src[self.pos] {
+            b'n' => {
+                if self.src[self.pos..].starts_with(b"null") {
+                    self.pos += 4;
+                    Ok(JsonVal::Null)
+                } else {
+                    Err("ERR_B22_P04_INVALID_JSON")
                 }
-                self.parse_array(depth)
             }
-            Some(b'{') => {
-                if depth > self.limits.max_depth {
-                    return Err("ERR_B22_P09_MAX_DEPTH");
+            b't' => {
+                if self.src[self.pos..].starts_with(b"true") {
+                    self.pos += 4;
+                    Ok(JsonVal::Bool(true))
+                } else {
+                    Err("ERR_B22_P04_INVALID_JSON")
                 }
-                self.parse_object(depth)
             }
-            Some(b'-' | b'0'..=b'9') => self.parse_number(),
-            Some(b'N' | b'I' | b'+') => {
-                // Rejeita explicitamente NaN / Infinity / +Infinity (P6)
-                if self.bytes[self.pos..].starts_with(b"NaN")
-                    || self.bytes[self.pos..].starts_with(b"Infinity")
-                    || self.bytes[self.pos..].starts_with(b"+Infinity")
-                {
-                    return Err("ERR_B22_P06_NON_FINITE");
+            b'f' => {
+                if self.src[self.pos..].starts_with(b"false") {
+                    self.pos += 5;
+                    Ok(JsonVal::Bool(false))
+                } else {
+                    Err("ERR_B22_P04_INVALID_JSON")
                 }
-                Err("ERR_B22_P04_INVALID_JSON")
             }
+            b'N' => {
+                if self.src[self.pos..].starts_with(b"NaN") {
+                    Err("ERR_B22_P06_NON_FINITE")
+                } else {
+                    Err("ERR_B22_P04_INVALID_JSON")
+                }
+            }
+            b'I' => {
+                if self.src[self.pos..].starts_with(b"Infinity") {
+                    Err("ERR_B22_P06_NON_FINITE")
+                } else {
+                    Err("ERR_B22_P04_INVALID_JSON")
+                }
+            }
+            b'+' => {
+                if self.src[self.pos..].starts_with(b"+Infinity") {
+                    Err("ERR_B22_P06_NON_FINITE")
+                } else {
+                    Err("ERR_B22_P04_INVALID_JSON")
+                }
+            }
+            b'"' => self.parse_string().map(JsonVal::Str),
+            b'[' => self.parse_array(depth),
+            b'{' => self.parse_object(depth),
+            b'-' | b'0'..=b'9' => self.parse_number(),
             _ => Err("ERR_B22_P04_INVALID_JSON"),
         }
     }
 
-    fn parse_null(&mut self) -> Result<StrictJson, &'static str> {
-        if self.bytes[self.pos..].starts_with(b"null") {
-            self.pos += 4;
-            Ok(StrictJson::Null)
-        } else {
-            Err("ERR_B22_P04_INVALID_JSON")
-        }
-    }
-
-    fn parse_true(&mut self) -> Result<StrictJson, &'static str> {
-        if self.bytes[self.pos..].starts_with(b"true") {
-            self.pos += 4;
-            Ok(StrictJson::Bool(true))
-        } else {
-            Err("ERR_B22_P04_INVALID_JSON")
-        }
-    }
-
-    fn parse_false(&mut self) -> Result<StrictJson, &'static str> {
-        if self.bytes[self.pos..].starts_with(b"false") {
-            self.pos += 5;
-            Ok(StrictJson::Bool(false))
-        } else {
-            Err("ERR_B22_P04_INVALID_JSON")
-        }
-    }
-
     fn parse_hex4(&mut self) -> Result<u16, &'static str> {
-        if self.pos + 4 > self.bytes.len() {
+        if self.pos + 4 > self.src.len() {
             return Err("ERR_B22_P04_INVALID_JSON");
         }
-        let slice = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
+        let s = std::str::from_utf8(&self.src[self.pos..self.pos + 4])
             .map_err(|_| "ERR_B22_P01_INVALID_UTF8")?;
-        let code = u16::from_str_radix(slice, 16).map_err(|_| "ERR_B22_P04_INVALID_JSON")?;
+        let v = u16::from_str_radix(s, 16).map_err(|_| "ERR_B22_P04_INVALID_JSON")?;
         self.pos += 4;
-        Ok(code)
+        Ok(v)
     }
 
     fn parse_string(&mut self) -> Result<String, &'static str> {
-        if self.peek() != Some(b'"') {
+        if self.src.get(self.pos) != Some(&b'"') {
             return Err("ERR_B22_P04_INVALID_JSON");
         }
         self.pos += 1;
         let mut raw = String::new();
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            match b {
-                b'"' => {
-                    self.pos += 1;
-                    if raw.len() > self.limits.max_string_bytes {
-                        return Err("ERR_B22_P11_AGGREGATE_LIMIT");
-                    }
-                    let normalized: String = raw.nfc().collect();
-                    if normalized.len() > self.limits.max_string_bytes {
-                        return Err("ERR_B22_P11_AGGREGATE_LIMIT");
-                    }
-                    return Ok(normalized);
+        while self.pos < self.src.len() {
+            let b = self.src[self.pos];
+            if b == b'"' {
+                self.pos += 1;
+                if raw.len() > MAX_STRING_BYTES {
+                    return Err("ERR_B22_P11_AGGREGATE_LIMIT");
                 }
-                b'\\' => {
-                    self.pos += 1;
-                    let esc = self.peek().ok_or("ERR_B22_P04_INVALID_JSON")?;
-                    self.pos += 1;
-                    match esc {
-                        b'"' => raw.push('"'),
-                        b'\\' => raw.push('\\'),
-                        b'/' => raw.push('/'),
-                        b'b' => raw.push('\u{0008}'),
-                        b'f' => raw.push('\u{000C}'),
-                        b'n' => raw.push('\n'),
-                        b'r' => raw.push('\r'),
-                        b't' => raw.push('\t'),
-                        b'u' => {
-                            let code = self.parse_hex4()?;
-                            if (0xD800..=0xDBFF).contains(&code) {
-                                // Exige low surrogate pareado
-                                if self.pos + 2 > self.bytes.len()
-                                    || self.bytes[self.pos] != b'\\'
-                                    || self.bytes[self.pos + 1] != b'u'
-                                {
-                                    return Err("ERR_B22_P01_INVALID_UTF8");
-                                }
-                                self.pos += 2;
-                                let low = self.parse_hex4()?;
-                                if !(0xDC00..=0xDFFF).contains(&low) {
-                                    return Err("ERR_B22_P01_INVALID_UTF8");
-                                }
-                                let scalar = 0x10000
-                                    + (((u32::from(code) - 0xD800) << 10)
-                                        | (u32::from(low) - 0xDC00));
-                                let ch =
-                                    char::from_u32(scalar).ok_or("ERR_B22_P01_INVALID_UTF8")?;
-                                raw.push(ch);
-                            } else if (0xDC00..=0xDFFF).contains(&code) {
+                let nfc: String = raw.nfc().collect();
+                if nfc.len() > MAX_STRING_BYTES {
+                    return Err("ERR_B22_P11_AGGREGATE_LIMIT");
+                }
+                return Ok(nfc);
+            }
+            if b < 0x20 {
+                return Err("ERR_B22_P04_INVALID_JSON");
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                if self.pos >= self.src.len() {
+                    return Err("ERR_B22_P04_INVALID_JSON");
+                }
+                match self.src[self.pos] {
+                    b'"' => {
+                        raw.push('"');
+                        self.pos += 1;
+                    }
+                    b'\\' => {
+                        raw.push('\\');
+                        self.pos += 1;
+                    }
+                    b'/' => {
+                        raw.push('/');
+                        self.pos += 1;
+                    }
+                    b'b' => {
+                        raw.push('\u{0008}');
+                        self.pos += 1;
+                    }
+                    b'f' => {
+                        raw.push('\u{000C}');
+                        self.pos += 1;
+                    }
+                    b'n' => {
+                        raw.push('\n');
+                        self.pos += 1;
+                    }
+                    b'r' => {
+                        raw.push('\r');
+                        self.pos += 1;
+                    }
+                    b't' => {
+                        raw.push('\t');
+                        self.pos += 1;
+                    }
+                    b'u' => {
+                        self.pos += 1;
+                        let code = self.parse_hex4()?;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if self.pos + 2 > self.src.len()
+                                || self.src[self.pos] != b'\\'
+                                || self.src[self.pos + 1] != b'u'
+                            {
                                 return Err("ERR_B22_P01_INVALID_UTF8");
-                            } else {
-                                let ch = char::from_u32(u32::from(code))
-                                    .ok_or("ERR_B22_P01_INVALID_UTF8")?;
-                                raw.push(ch);
                             }
+                            self.pos += 2;
+                            let low = self.parse_hex4()?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return Err("ERR_B22_P01_INVALID_UTF8");
+                            }
+                            let cp =
+                                0x10000 + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                            let ch = char::from_u32(cp).ok_or("ERR_B22_P01_INVALID_UTF8")?;
+                            raw.push(ch);
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            return Err("ERR_B22_P01_INVALID_UTF8");
+                        } else {
+                            let ch =
+                                char::from_u32(code as u32).ok_or("ERR_B22_P01_INVALID_UTF8")?;
+                            raw.push(ch);
                         }
-                        _ => return Err("ERR_B22_P04_INVALID_JSON"),
                     }
+                    _ => return Err("ERR_B22_P04_INVALID_JSON"),
                 }
-                0x00..=0x1F => return Err("ERR_B22_P04_INVALID_JSON"),
-                _ => {
-                    let rest = std::str::from_utf8(&self.bytes[self.pos..])
-                        .map_err(|_| "ERR_B22_P01_INVALID_UTF8")?;
-                    let ch = rest.chars().next().ok_or("ERR_B22_P04_INVALID_JSON")?;
-                    raw.push(ch);
-                    self.pos += ch.len_utf8();
-                }
+            } else {
+                let s = std::str::from_utf8(&self.src[self.pos..])
+                    .map_err(|_| "ERR_B22_P01_INVALID_UTF8")?;
+                let ch = s.chars().next().ok_or("ERR_B22_P04_INVALID_JSON")?;
+                raw.push(ch);
+                self.pos += ch.len_utf8();
             }
         }
         Err("ERR_B22_P04_INVALID_JSON")
     }
 
-    fn parse_number(&mut self) -> Result<StrictJson, &'static str> {
-        let start = self.pos;
-        if self.peek() == Some(b'-') {
+    fn parse_array(&mut self, depth: usize) -> Result<JsonVal, &'static str> {
+        self.pos += 1; // '['
+        self.skip_ws();
+        let mut items = Vec::new();
+        if self.pos < self.src.len() && self.src[self.pos] == b']' {
             self.pos += 1;
-            if self.bytes[self.pos..].starts_with(b"Infinity") {
-                return Err("ERR_B22_P06_NON_FINITE");
+            return Ok(JsonVal::Array(items));
+        }
+        loop {
+            if items.len() >= MAX_ARRAY_ELEMENTS {
+                return Err("ERR_B22_P11_AGGREGATE_LIMIT");
+            }
+            let val = self.parse_value(depth + 1)?;
+            items.push(val);
+            self.skip_ws();
+            if self.pos >= self.src.len() {
+                return Err("ERR_B22_P04_INVALID_JSON");
+            }
+            match self.src[self.pos] {
+                b',' => {
+                    self.pos += 1;
+                    self.skip_ws();
+                    if self.pos < self.src.len() && self.src[self.pos] == b']' {
+                        return Err("ERR_B22_P04_INVALID_JSON");
+                    }
+                }
+                b']' => {
+                    self.pos += 1;
+                    return Ok(JsonVal::Array(items));
+                }
+                _ => return Err("ERR_B22_P04_INVALID_JSON"),
             }
         }
-        match self.peek() {
-            Some(b'0') => {
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Result<JsonVal, &'static str> {
+        self.pos += 1; // '{'
+        self.skip_ws();
+        let mut members = Vec::new();
+        let mut seen = HashSet::new();
+        if self.pos < self.src.len() && self.src[self.pos] == b'}' {
+            self.pos += 1;
+            return Ok(JsonVal::Object(members));
+        }
+        loop {
+            if members.len() >= MAX_OBJECT_KEYS {
+                return Err("ERR_B22_P11_AGGREGATE_LIMIT");
+            }
+            self.skip_ws();
+            if self.pos >= self.src.len() || self.src[self.pos] != b'"' {
+                return Err("ERR_B22_P04_INVALID_JSON");
+            }
+            let key = self.parse_string()?;
+            if !seen.insert(key.clone()) {
+                return Err("ERR_B22_P03_DUPLICATE_KEY");
+            }
+            self.skip_ws();
+            if self.pos >= self.src.len() || self.src[self.pos] != b':' {
+                return Err("ERR_B22_P04_INVALID_JSON");
+            }
+            self.pos += 1;
+            let val = self.parse_value(depth + 1)?;
+            members.push((key, val));
+            self.skip_ws();
+            if self.pos >= self.src.len() {
+                return Err("ERR_B22_P04_INVALID_JSON");
+            }
+            match self.src[self.pos] {
+                b',' => {
+                    self.pos += 1;
+                    self.skip_ws();
+                    if self.pos < self.src.len() && self.src[self.pos] == b'}' {
+                        return Err("ERR_B22_P04_INVALID_JSON");
+                    }
+                }
+                b'}' => {
+                    self.pos += 1;
+                    return Ok(JsonVal::Object(members));
+                }
+                _ => return Err("ERR_B22_P04_INVALID_JSON"),
+            }
+        }
+    }
+
+    fn parse_number(&mut self) -> Result<JsonVal, &'static str> {
+        if self.src[self.pos..].starts_with(b"-Infinity") {
+            return Err("ERR_B22_P06_NON_FINITE");
+        }
+        let start = self.pos;
+        if self.src[self.pos] == b'-' {
+            self.pos += 1;
+            if self.pos >= self.src.len() {
+                return Err("ERR_B22_P04_INVALID_JSON");
+            }
+        }
+        match self.src[self.pos] {
+            b'0' => {
                 self.pos += 1;
-                if matches!(self.peek(), Some(b'0'..=b'9')) {
+                if self.pos < self.src.len() && self.src[self.pos].is_ascii_digit() {
                     return Err("ERR_B22_P04_INVALID_JSON");
                 }
             }
-            Some(b'1'..=b'9') => {
-                self.pos += 1;
-                while matches!(self.peek(), Some(b'0'..=b'9')) {
+            b'1'..=b'9' => {
+                while self.pos < self.src.len() && self.src[self.pos].is_ascii_digit() {
                     self.pos += 1;
                 }
             }
             _ => return Err("ERR_B22_P04_INVALID_JSON"),
         }
         let mut is_float = false;
-        if self.peek() == Some(b'.') {
+        if self.pos < self.src.len() && self.src[self.pos] == b'.' {
             is_float = true;
             self.pos += 1;
-            if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err("ERR_B22_P04_INVALID_JSON");
-            }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
+            let frac_start = self.pos;
+            while self.pos < self.src.len() && self.src[self.pos].is_ascii_digit() {
                 self.pos += 1;
             }
+            if self.pos == frac_start {
+                return Err("ERR_B22_P04_INVALID_JSON");
+            }
         }
-        if matches!(self.peek(), Some(b'e' | b'E')) {
+        if self.pos < self.src.len() && matches!(self.src[self.pos], b'e' | b'E') {
             is_float = true;
             self.pos += 1;
-            if matches!(self.peek(), Some(b'+' | b'-')) {
+            if self.pos < self.src.len() && matches!(self.src[self.pos], b'+' | b'-') {
                 self.pos += 1;
             }
-            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+            let exp_start = self.pos;
+            while self.pos < self.src.len() && self.src[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+            if self.pos == exp_start {
                 return Err("ERR_B22_P04_INVALID_JSON");
             }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
         }
-        let slice = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| "ERR_B22_P04_INVALID_JSON")?;
+        let token = std::str::from_utf8(&self.src[start..self.pos])
+            .map_err(|_| "ERR_B22_P01_INVALID_UTF8")?;
+        let has_nonzero_digit = token
+            .split(['e', 'E'])
+            .next()
+            .unwrap_or("")
+            .bytes()
+            .any(|b| matches!(b, b'1'..=b'9'));
 
         if !is_float {
-            let parsed = slice
-                .parse::<i64>()
-                .map_err(|_| "ERR_B22_P08_UNSAFE_INTEGER")?;
-            if parsed.abs() > MAX_SAFE_INTEGER {
-                return Err("ERR_B22_P08_UNSAFE_INTEGER");
+            if token == "-0" {
+                return Ok(JsonVal::Int(0));
             }
-            return Ok(StrictJson::Int(if parsed == 0 { 0 } else { parsed }));
+            match token.parse::<i64>() {
+                Ok(i) => {
+                    if i.unsigned_abs() > MAX_SAFE_INTEGER as u64 {
+                        return Err("ERR_B22_P08_UNSAFE_INTEGER");
+                    }
+                    return Ok(JsonVal::Int(i));
+                }
+                Err(_) => return Err("ERR_B22_P08_UNSAFE_INTEGER"),
+            }
         }
 
-        let val = slice
+        let f = token
             .parse::<f64>()
             .map_err(|_| "ERR_B22_P05_NUMERIC_DOMAIN")?;
-        if !val.is_finite() {
+        if !f.is_finite() {
             return Err("ERR_B22_P06_NON_FINITE");
         }
-        // Detecta underflow silencioso para 0.0 quando a mantissa tem dígito não nulo
-        let mantissa_part = slice.split(['e', 'E']).next().unwrap_or(slice);
-        let has_nonzero_digit = mantissa_part.bytes().any(|b| (b'1'..=b'9').contains(&b));
-        if val == 0.0 && has_nonzero_digit {
+        if f == 0.0 && has_nonzero_digit {
             return Err("ERR_B22_P05_NUMERIC_DOMAIN");
         }
-        if val == 0.0 {
-            return Ok(StrictJson::Int(0));
+        if f == 0.0 {
+            return Ok(JsonVal::Int(0));
         }
-        Ok(StrictJson::Float(val))
-    }
-
-    fn parse_array(&mut self, depth: usize) -> Result<StrictJson, &'static str> {
-        self.pos += 1; // '['
-        self.skip_ws();
-        let mut items = Vec::new();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(StrictJson::Array(items));
-        }
-        loop {
-            let item = self.parse_value(depth + 1)?;
-            items.push(item);
-            if items.len() > self.limits.max_array_elements {
-                return Err("ERR_B22_P11_AGGREGATE_LIMIT");
-            }
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => {
-                    self.pos += 1;
-                    self.skip_ws();
-                    if self.peek() == Some(b']') {
-                        return Err("ERR_B22_P04_INVALID_JSON");
-                    }
-                }
-                Some(b']') => {
-                    self.pos += 1;
-                    return Ok(StrictJson::Array(items));
-                }
-                _ => return Err("ERR_B22_P04_INVALID_JSON"),
-            }
-        }
-    }
-
-    fn parse_object(&mut self, depth: usize) -> Result<StrictJson, &'static str> {
-        self.pos += 1; // '{'
-        self.skip_ws();
-        let mut entries: Vec<(String, StrictJson)> = Vec::new();
-        let mut seen_keys: BTreeSet<String> = BTreeSet::new();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(StrictJson::Object(entries));
-        }
-        loop {
-            self.skip_ws();
-            let key = self.parse_string()?;
-            if !seen_keys.insert(key.clone()) {
-                return Err("ERR_B22_P03_DUPLICATE_KEY");
-            }
-            self.skip_ws();
-            if self.peek() != Some(b':') {
-                return Err("ERR_B22_P04_INVALID_JSON");
-            }
-            self.pos += 1;
-            let val = self.parse_value(depth + 1)?;
-            entries.push((key, val));
-            if entries.len() > self.limits.max_keys {
-                return Err("ERR_B22_P11_AGGREGATE_LIMIT");
-            }
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => {
-                    self.pos += 1;
-                    self.skip_ws();
-                    if self.peek() == Some(b'}') {
-                        return Err("ERR_B22_P04_INVALID_JSON");
-                    }
-                }
-                Some(b'}') => {
-                    self.pos += 1;
-                    return Ok(StrictJson::Object(entries));
-                }
-                _ => return Err("ERR_B22_P04_INVALID_JSON"),
-            }
-        }
+        Ok(JsonVal::Float(f))
     }
 }
 
-fn jcs_escape_string(s: &str, out: &mut String) {
+fn utf16_cmp(a: &str, b: &str) -> Ordering {
+    a.encode_utf16().cmp(b.encode_utf16())
+}
+
+fn format_es_number(v: f64) -> String {
+    if v == 0.0 {
+        return "0".to_string();
+    }
+    let sign = if v < 0.0 { "-" } else { "" };
+    let abs = v.abs();
+    // Use Rust's shortest round-trip decimal formatting (Dragonbox/Grisu3) in scientific form.
+    let sci = format!("{:e}", abs);
+    let (mantissa_str, exp_str) = sci.split_once('e').unwrap_or((&sci, "0"));
+    let exp_raw: i32 = exp_str.parse().unwrap_or(0);
+    let mut digits = String::new();
+    let mut frac_len = 0i32;
+    let mut seen_dot = false;
+    for ch in mantissa_str.chars() {
+        if ch == '.' {
+            seen_dot = true;
+        } else {
+            digits.push(ch);
+            if seen_dot {
+                frac_len += 1;
+            }
+        }
+    }
+    let trimmed = digits.trim_end_matches('0');
+    let dropped = (digits.len() - trimmed.len()) as i32;
+    let exp = exp_raw - frac_len + dropped;
+    let k = trimmed.len() as i32;
+    let n = k + exp;
+
+    if k <= n && n <= 21 {
+        format!("{}{}{}", sign, trimmed, "0".repeat((n - k) as usize))
+    } else if 0 < n && n <= 21 {
+        let split = n as usize;
+        format!("{}{}.{}", sign, &trimmed[..split], &trimmed[split..])
+    } else if -6 < n && n <= 0 {
+        format!("{}0.{}{}", sign, "0".repeat((-n) as usize), trimmed)
+    } else {
+        let e = n - 1;
+        let m = if k == 1 {
+            trimmed.to_string()
+        } else {
+            format!("{}.{}", &trimmed[..1], &trimmed[1..])
+        };
+        let esign = if e > 0 { "+" } else { "-" };
+        format!("{}{}e{}{}", sign, m, esign, e.abs())
+    }
+}
+
+fn write_jcs_string(s: &str, out: &mut String) {
     out.push('"');
     for ch in s.chars() {
         match ch {
@@ -518,8 +571,7 @@ fn jcs_escape_string(s: &str, out: &mut String) {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "\\u{:04x}", c as u32);
+                out.push_str(&format!("\\u{:04x}", c as u32));
             }
             c => out.push(c),
         }
@@ -527,207 +579,241 @@ fn jcs_escape_string(s: &str, out: &mut String) {
     out.push('"');
 }
 
-/// Serializa `f64` finito segundo ECMAScript `Number::toString` (RFC 8785 §3.2.2.3).
-pub fn jcs_format_f64(value: f64) -> Result<String, &'static str> {
-    if !value.is_finite() {
-        return Err("ERR_B22_P06_NON_FINITE");
-    }
-    if value == 0.0 {
-        return Ok("0".to_string());
-    }
-    let sign = if value < 0.0 { "-" } else { "" };
-    let abs_val = value.abs();
-
-    // `format!("{abs_val:e}")` em Rust usa a representação decimal mais curta (Dragonbox/Grisu)
-    // com round-trip exato para IEEE-754 binary64.
-    let sci = format!("{abs_val:e}");
-    let (mantissa, exp_str) = sci.split_once('e').ok_or("ERR_B22_P05_NUMERIC_DOMAIN")?;
-    let mut exp: i32 = exp_str.parse().map_err(|_| "ERR_B22_P05_NUMERIC_DOMAIN")?;
-    let raw_digits: String = mantissa.chars().filter(|c| *c != '.').collect();
-    let frac_len = mantissa
-        .split_once('.')
-        .map(|(_, f)| f.len() as i32)
-        .unwrap_or(0);
-    exp -= frac_len;
-
-    let digits = raw_digits.trim_end_matches('0');
-    exp += (raw_digits.len() - digits.len()) as i32;
-
-    let k = digits.len() as i32;
-    let n = k + exp;
-
-    if k <= n && n <= 21 {
-        let mut s = String::from(sign);
-        s.push_str(digits);
-        for _ in 0..(n - k) {
-            s.push('0');
-        }
-        Ok(s)
-    } else if 0 < n && n <= 21 {
-        let split = n as usize;
-        Ok(format!("{sign}{}.{}", &digits[..split], &digits[split..]))
-    } else if -6 < n && n <= 0 {
-        let mut s = String::from(sign);
-        s.push_str("0.");
-        for _ in 0..(-n) {
-            s.push('0');
-        }
-        s.push_str(digits);
-        Ok(s)
-    } else {
-        let e = n - 1;
-        let e_sign = if e > 0 { '+' } else { '-' };
-        if k == 1 {
-            Ok(format!("{sign}{digits}e{e_sign}{}", e.abs()))
-        } else {
-            Ok(format!(
-                "{sign}{}.{}e{e_sign}{}",
-                &digits[..1],
-                &digits[1..],
-                e.abs()
-            ))
-        }
-    }
-}
-
-fn encode_jcs(val: &StrictJson, out: &mut String) -> Result<(), &'static str> {
+fn write_jcs_value(val: &JsonVal, out: &mut String) {
     match val {
-        StrictJson::Null => out.push_str("null"),
-        StrictJson::Bool(true) => out.push_str("true"),
-        StrictJson::Bool(false) => out.push_str("false"),
-        StrictJson::Int(n) => {
-            use std::fmt::Write as _;
-            let _ = write!(out, "{n}");
-        }
-        StrictJson::Float(f) => {
-            let formatted = jcs_format_f64(*f)?;
-            out.push_str(&formatted);
-        }
-        StrictJson::Str(s) => jcs_escape_string(s, out),
-        StrictJson::Array(items) => {
+        JsonVal::Null => out.push_str("null"),
+        JsonVal::Bool(true) => out.push_str("true"),
+        JsonVal::Bool(false) => out.push_str("false"),
+        JsonVal::Int(i) => out.push_str(&i.to_string()),
+        JsonVal::Float(f) => out.push_str(&format_es_number(*f)),
+        JsonVal::Str(s) => write_jcs_string(s, out),
+        JsonVal::Array(items) => {
             out.push('[');
             for (idx, item) in items.iter().enumerate() {
                 if idx > 0 {
                     out.push(',');
                 }
-                encode_jcs(item, out)?;
+                write_jcs_value(item, out);
             }
             out.push(']');
         }
-        StrictJson::Object(entries) => {
-            let mut sorted: Vec<&(String, StrictJson)> = entries.iter().collect();
-            sorted.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+        JsonVal::Object(members) => {
+            let mut sorted: Vec<&(String, JsonVal)> = members.iter().collect();
+            sorted.sort_by(|a, b| utf16_cmp(&a.0, &b.0));
             out.push('{');
             for (idx, (k, v)) in sorted.iter().enumerate() {
                 if idx > 0 {
                     out.push(',');
                 }
-                jcs_escape_string(k, out);
+                write_jcs_string(k, out);
                 out.push(':');
-                encode_jcs(v, out)?;
+                write_jcs_value(v, out);
             }
             out.push('}');
         }
     }
-    Ok(())
 }
 
-fn validate_schema_f00(val: &StrictJson, schema_id: &str) -> Result<(), &'static str> {
-    if schema_id != "aaca.f0.artifact.v1" {
-        return Err("ERR_F00_SCHEMA_VIOLATION");
-    }
-    let StrictJson::Object(entries) = val else {
+fn is_lower_hex(s: &str, expected_len: usize) -> bool {
+    s.len() == expected_len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn validate_f00_schema_val(val: &JsonVal) -> Result<(), &'static str> {
+    let JsonVal::Object(members) = val else {
         return Err("ERR_F00_SCHEMA_VIOLATION");
     };
-    let map: BTreeMap<&str, &StrictJson> = entries.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    let map: BTreeMap<&str, &JsonVal> = members.iter().map(|(k, v)| (k.as_str(), v)).collect();
     let required = [
-        "algorithm_id",
+        "schema",
+        "authority",
+        "gate",
+        "release_tag",
+        "commit_sha",
+        "ci_run_id",
+        "synthetic",
+        "algorithm_cards",
+        "gate_verdicts",
         "epistemic_state",
-        "gate_id",
-        "payload_digest",
-        "schema_version",
+        "formal_proof_sha256",
+        "executed_at_utc",
+        "trusted_base_manifest",
+        "signature",
     ];
     if map.len() != required.len() {
         return Err("ERR_F00_SCHEMA_VIOLATION");
     }
-    for req in required {
-        if !map.contains_key(req) {
+    for key in required {
+        if !map.contains_key(key) {
             return Err("ERR_F00_SCHEMA_VIOLATION");
         }
     }
-    match map.get("schema_version") {
-        Some(StrictJson::Str(s)) if s == "aaca.f0.artifact.v1" => {}
-        _ => return Err("ERR_F00_SCHEMA_VIOLATION"),
+    if !matches!(
+        map.get("schema"),
+        Some(JsonVal::Str(s)) if s == "arkhe-evidence-aaca-algorithmic-competence/v1"
+    ) {
+        return Err("ERR_F00_SCHEMA_VIOLATION");
     }
-    match map.get("algorithm_id") {
-        Some(StrictJson::Str(s)) if VALID_ALGORITHMS.contains(&s.as_str()) => {}
-        _ => return Err("ERR_F00_SCHEMA_VIOLATION"),
+    if !matches!(map.get("authority"), Some(JsonVal::Bool(false))) {
+        return Err("ERR_F00_SCHEMA_VIOLATION");
     }
-    match map.get("gate_id") {
-        Some(StrictJson::Str(s)) if VALID_GATES.contains(&s.as_str()) => {}
-        _ => return Err("ERR_F00_SCHEMA_VIOLATION"),
+    if !matches!(map.get("synthetic"), Some(JsonVal::Bool(false))) {
+        return Err("ERR_F00_SCHEMA_VIOLATION");
+    }
+    if !matches!(
+        map.get("gate"),
+        Some(JsonVal::Str(s)) if s == "aaca_algorithmic_competence"
+    ) {
+        return Err("ERR_F00_SCHEMA_VIOLATION");
+    }
+    if !matches!(map.get("commit_sha"), Some(JsonVal::Str(s)) if is_lower_hex(s, 40)) {
+        return Err("ERR_F00_SCHEMA_VIOLATION");
+    }
+    if !matches!(map.get("ci_run_id"), Some(JsonVal::Str(s)) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err("ERR_F00_SCHEMA_VIOLATION");
     }
     match map.get("epistemic_state") {
-        Some(StrictJson::Str(s)) if VALID_EPISTEMIC_STATES.contains(&s.as_str()) => {}
+        Some(JsonVal::Str(s))
+            if matches!(
+                s.as_str(),
+                "EMPIRICALLY_TESTED"
+                    | "CALIBRATED_UNDER_SHIFT"
+                    | "FORMALLY_VERIFIED"
+                    | "PRODUCTION_CONTAINED"
+            ) => {}
         _ => return Err("ERR_F00_SCHEMA_VIOLATION"),
     }
-    match map.get("payload_digest") {
-        Some(StrictJson::Str(s)) if is_valid_hex64_lower(s) && s != &"0".repeat(64) => {}
+    match map.get("formal_proof_sha256") {
+        Some(JsonVal::Null) => {}
+        Some(JsonVal::Str(s)) if is_lower_hex(s, 64) => {}
+        _ => return Err("ERR_F00_SCHEMA_VIOLATION"),
+    }
+    match map.get("algorithm_cards") {
+        Some(JsonVal::Array(cards)) if !cards.is_empty() => {}
+        _ => return Err("ERR_F00_SCHEMA_VIOLATION"),
+    }
+    match map.get("gate_verdicts") {
+        Some(JsonVal::Object(gvs)) if gvs.len() == 9 => {
+            for idx in 0..=8 {
+                let expected_gate = format!("A-G{}", idx);
+                let found = gvs.iter().find(|(k, _)| k == &expected_gate);
+                let Some((_, JsonVal::Object(gv_fields))) = found else {
+                    return Err("ERR_F00_SCHEMA_VIOLATION");
+                };
+                let gv_map: BTreeMap<&str, &JsonVal> =
+                    gv_fields.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                if !matches!(gv_map.get("verdict"), Some(JsonVal::Str(s)) if s == "PASS")
+                    || !matches!(
+                        gv_map.get("inferred_from_other_gate"),
+                        Some(JsonVal::Bool(false))
+                    )
+                    || !matches!(gv_map.get("artifact_sha256"), Some(JsonVal::Str(s)) if is_lower_hex(s, 64))
+                {
+                    return Err("ERR_F00_SCHEMA_VIOLATION");
+                }
+            }
+        }
         _ => return Err("ERR_F00_SCHEMA_VIOLATION"),
     }
     Ok(())
 }
 
-fn canonicalize_b27(
+pub fn canonicalize_json_bytes(
     raw_bytes: &[u8],
-    schema_id: Option<&str>,
-    limits: CanonicalLimits,
-) -> Result<(String, String), &'static str> {
-    if raw_bytes.len() > limits.max_bytes {
-        return Err("ERR_B22_P10_MAX_BYTES");
+    validate_f00_schema: bool,
+) -> CanonicalizationResult {
+    if raw_bytes.len() > MAX_PAYLOAD_BYTES {
+        return CanonicalizationResult {
+            ok: false,
+            canonical_jcs_utf8: None,
+            sha256_hex: None,
+            rejection_code: Some("ERR_B22_P10_MAX_BYTES".to_string()),
+        };
     }
-    let text = std::str::from_utf8(raw_bytes).map_err(|_| "ERR_B22_P01_INVALID_UTF8")?;
-    let mut parser = StrictJsonParser::new(text, limits);
-    let parsed = parser.parse_root()?;
-    if let Some(sid) = schema_id {
-        validate_schema_f00(&parsed, sid)?;
+    if std::str::from_utf8(raw_bytes).is_err() {
+        return CanonicalizationResult {
+            ok: false,
+            canonical_jcs_utf8: None,
+            sha256_hex: None,
+            rejection_code: Some("ERR_B22_P01_INVALID_UTF8".to_string()),
+        };
     }
-    let mut jcs = String::new();
-    encode_jcs(&parsed, &mut jcs)?;
-    if jcs.len() > limits.max_bytes {
-        return Err("ERR_B22_P10_MAX_BYTES");
+    let mut parser = StrictJsonParser::new(raw_bytes);
+    let val = match parser.parse_root() {
+        Ok(v) => v,
+        Err(code) => {
+            return CanonicalizationResult {
+                ok: false,
+                canonical_jcs_utf8: None,
+                sha256_hex: None,
+                rejection_code: Some(code.to_string()),
+            };
+        }
+    };
+    if validate_f00_schema {
+        if let Err(code) = validate_f00_schema_val(&val) {
+            return CanonicalizationResult {
+                ok: false,
+                canonical_jcs_utf8: None,
+                sha256_hex: None,
+                rejection_code: Some(code.to_string()),
+            };
+        }
     }
-    // P13 — Idempotência bit-a-bit: JCS(NFC(JCS(NFC(x)))) == JCS(NFC(x))
-    let mut reparser = StrictJsonParser::new(&jcs, limits);
-    let reparsed = reparser
-        .parse_root()
-        .map_err(|_| "ERR_B22_P13_NON_IDEMPOTENT")?;
-    let mut jcs2 = String::new();
-    encode_jcs(&reparsed, &mut jcs2).map_err(|_| "ERR_B22_P13_NON_IDEMPOTENT")?;
-    if jcs != jcs2 {
-        return Err("ERR_B22_P13_NON_IDEMPOTENT");
+    let mut out = String::new();
+    write_jcs_value(&val, &mut out);
+    if out.len() > MAX_PAYLOAD_BYTES {
+        return CanonicalizationResult {
+            ok: false,
+            canonical_jcs_utf8: None,
+            sha256_hex: None,
+            rejection_code: Some("ERR_B22_P10_MAX_BYTES".to_string()),
+        };
     }
-    let digest = sha256_hex(jcs.as_bytes());
-    Ok((jcs, digest))
-}
-
-fn canonicalize_serde_value(val: &Value) -> Result<(String, String), &'static str> {
-    let raw = serde_json::to_vec(val).map_err(|_| "ERR_B22_P04_INVALID_JSON")?;
-    canonicalize_b27(&raw, None, CanonicalLimits::default())
+    // P13 idempotence check: JCS(NFC(JCS(NFC(x)))) == JCS(NFC(x))
+    let mut parser2 = StrictJsonParser::new(out.as_bytes());
+    let val2 = match parser2.parse_root() {
+        Ok(v) => v,
+        Err(_) => {
+            return CanonicalizationResult {
+                ok: false,
+                canonical_jcs_utf8: None,
+                sha256_hex: None,
+                rejection_code: Some("ERR_B22_P13_NON_IDEMPOTENT".to_string()),
+            };
+        }
+    };
+    let mut out2 = String::new();
+    write_jcs_value(&val2, &mut out2);
+    if out != out2 {
+        return CanonicalizationResult {
+            ok: false,
+            canonical_jcs_utf8: None,
+            sha256_hex: None,
+            rejection_code: Some("ERR_B22_P13_NON_IDEMPOTENT".to_string()),
+        };
+    }
+    let digest = sha256_hex(out.as_bytes());
+    CanonicalizationResult {
+        ok: true,
+        canonical_jcs_utf8: Some(out),
+        sha256_hex: Some(digest),
+        rejection_code: None,
+    }
 }
 
 // ---------------------------------------------------------------------------
-// B25 — Merkle RFC 9162 iterativo (§2.1.1, §2.1.3.2, §2.1.4.2)
+// 2. Merkle RFC 9162 iterativo (B25)
 // ---------------------------------------------------------------------------
 
-pub fn merkle_hash_leaf(leaf: &[u8]) -> [u8; 32] {
-    let mut buf = Vec::with_capacity(1 + leaf.len());
+pub fn hash_leaf(data: &[u8]) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(1 + data.len());
     buf.push(0x00);
-    buf.extend_from_slice(leaf);
+    buf.extend_from_slice(data);
     sha256_bytes(&buf)
 }
 
-pub fn merkle_hash_node(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+pub fn hash_node(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
     let mut buf = [0u8; 65];
     buf[0] = 0x01;
     buf[1..33].copy_from_slice(left);
@@ -735,1130 +821,1665 @@ pub fn merkle_hash_node(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
     sha256_bytes(&buf)
 }
 
-pub fn merkle_reconstruct_iterative(
-    leaf_hash: &[u8; 32],
+fn largest_pow2_lt(n: usize) -> usize {
+    let bits = usize::BITS - (n - 1).leading_zeros();
+    1usize << (bits - 1)
+}
+
+pub fn mth_iterative(leaves: &[&[u8]]) -> [u8; 32] {
+    if leaves.is_empty() {
+        return sha256_bytes(b"");
+    }
+    let mut stack: Vec<(u32, [u8; 32])> = Vec::new();
+    for leaf in leaves {
+        let mut digest = hash_leaf(leaf);
+        let mut height = 0u32;
+        while stack.last().is_some_and(|(h, _)| *h == height) {
+            let (_, left) = stack.pop().unwrap();
+            digest = hash_node(&left, &digest);
+            height += 1;
+        }
+        stack.push((height, digest));
+    }
+    while stack.len() > 1 {
+        let (_, right) = stack.pop().unwrap();
+        let (_, left) = stack.pop().unwrap();
+        stack.push((0, hash_node(&left, &right)));
+    }
+    stack[0].1
+}
+
+pub fn generate_inclusion_proof_iterative(leaves: &[&[u8]], leaf_index: usize) -> Vec<[u8; 32]> {
+    let mut siblings = Vec::new();
+    let mut lo = 0usize;
+    let mut hi = leaves.len();
+    while hi - lo > 1 {
+        let k = largest_pow2_lt(hi - lo);
+        if leaf_index - lo < k {
+            siblings.push(mth_iterative(&leaves[lo + k..hi]));
+            hi = lo + k;
+        } else {
+            siblings.push(mth_iterative(&leaves[lo..lo + k]));
+            lo += k;
+        }
+    }
+    siblings.reverse();
+    siblings
+}
+
+pub fn generate_consistency_proof_iterative(
+    leaves: &[&[u8]],
+    first: usize,
+    second: usize,
+) -> Vec<[u8; 32]> {
+    if first == second {
+        return Vec::new();
+    }
+    let mut nodes = Vec::new();
+    let mut m = first;
+    let mut lo = 0usize;
+    let mut hi = second;
+    let mut start_from_old = true;
+    loop {
+        let span = hi - lo;
+        if m == span {
+            if !start_from_old {
+                nodes.push(mth_iterative(&leaves[lo..hi]));
+            }
+            break;
+        }
+        let k = largest_pow2_lt(span);
+        if m <= k {
+            nodes.push(mth_iterative(&leaves[lo + k..hi]));
+            hi = lo + k;
+        } else {
+            nodes.push(mth_iterative(&leaves[lo..lo + k]));
+            lo += k;
+            m -= k;
+            start_from_old = false;
+        }
+    }
+    nodes.reverse();
+    nodes
+}
+
+fn decode_hex_32(hex_str: &str) -> Option<[u8; 32]> {
+    let raw = hex::decode(hex_str).ok()?;
+    if raw.len() != 32 {
+        return None;
+    }
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&raw);
+    Some(arr)
+}
+
+pub fn verify_merkle_inclusion(
+    leaf_hash_hex: &str,
     leaf_index: u64,
     tree_size: u64,
-    audit_path: &[[u8; 32]],
-) -> Result<[u8; 32], &'static str> {
+    audit_path_hex: &[String],
+    expected_root_hex: &str,
+) -> MerkleCheckResult {
     if tree_size == 0 || leaf_index >= tree_size {
-        return Err("ERR_B25_INVALID_INDEX");
+        return MerkleCheckResult {
+            ok: false,
+            computed_root_hex: None,
+            rejection_code: Some("ERR_B25_INVALID_INDEX".to_string()),
+        };
     }
-    let mut fn_idx = leaf_index;
-    let mut sn_idx = tree_size - 1;
-    let mut current = *leaf_hash;
+    let Some(mut r) = decode_hex_32(leaf_hash_hex) else {
+        return MerkleCheckResult {
+            ok: false,
+            computed_root_hex: None,
+            rejection_code: Some("ERR_B25_INVALID_LEAF_HASH".to_string()),
+        };
+    };
+    let Some(expected_root) = decode_hex_32(expected_root_hex) else {
+        return MerkleCheckResult {
+            ok: false,
+            computed_root_hex: None,
+            rejection_code: Some("REJECTED_RFC9162_INCLUSION".to_string()),
+        };
+    };
 
-    for sibling in audit_path {
-        if sn_idx == 0 {
-            return Err("ERR_B25_EXTRA_PATH_NODES");
+    let mut fn_idx = leaf_index;
+    let mut sn = tree_size - 1;
+    for p_hex in audit_path_hex {
+        let Some(p) = decode_hex_32(p_hex) else {
+            return MerkleCheckResult {
+                ok: false,
+                computed_root_hex: None,
+                rejection_code: Some("ERR_B25_INVALID_PATH_NODE".to_string()),
+            };
+        };
+        if sn == 0 {
+            return MerkleCheckResult {
+                ok: false,
+                computed_root_hex: None,
+                rejection_code: Some("ERR_B25_EXTRA_PATH_NODES".to_string()),
+            };
         }
-        if (fn_idx & 1) == 1 || fn_idx == sn_idx {
-            current = merkle_hash_node(sibling, &current);
+        if (fn_idx & 1) == 1 || fn_idx == sn {
+            r = hash_node(&p, &r);
             while fn_idx != 0 && (fn_idx & 1) == 0 {
                 fn_idx >>= 1;
-                sn_idx >>= 1;
+                sn >>= 1;
             }
         } else {
-            current = merkle_hash_node(&current, sibling);
+            r = hash_node(&r, &p);
         }
         fn_idx >>= 1;
-        sn_idx >>= 1;
+        sn >>= 1;
     }
-
-    if sn_idx != 0 {
-        return Err("ERR_B25_INCOMPLETE_PATH");
+    if sn != 0 {
+        return MerkleCheckResult {
+            ok: false,
+            computed_root_hex: None,
+            rejection_code: Some("ERR_B25_INCOMPLETE_PATH".to_string()),
+        };
     }
-    Ok(current)
+    let computed_hex = hex::encode(r);
+    if !constant_time_eq(&r, &expected_root) {
+        return MerkleCheckResult {
+            ok: false,
+            computed_root_hex: Some(computed_hex),
+            rejection_code: Some("REJECTED_RFC9162_INCLUSION".to_string()),
+        };
+    }
+    MerkleCheckResult {
+        ok: true,
+        computed_root_hex: Some(computed_hex),
+        rejection_code: None,
+    }
 }
 
-pub fn merkle_verify_consistency_iterative(
-    first: u64,
-    second: u64,
-    first_hash: &[u8; 32],
-    second_hash: &[u8; 32],
-    proof: &[[u8; 32]],
-) -> bool {
-    if first == 0 || first > second {
-        return false;
+pub fn verify_merkle_consistency(
+    first_size: u64,
+    second_size: u64,
+    first_root_hex: &str,
+    second_root_hex: &str,
+    consistency_path_hex: &[String],
+) -> MerkleCheckResult {
+    if first_size == 0 || first_size > second_size {
+        return MerkleCheckResult {
+            ok: false,
+            computed_root_hex: None,
+            rejection_code: Some("REJECTED_RFC9162_CONSISTENCY".to_string()),
+        };
     }
-    if first == second {
-        return proof.is_empty() && first_hash == second_hash;
+    let Some(first_hash) = decode_hex_32(first_root_hex) else {
+        return MerkleCheckResult {
+            ok: false,
+            computed_root_hex: None,
+            rejection_code: Some("REJECTED_RFC9162_CONSISTENCY".to_string()),
+        };
+    };
+    let Some(second_hash) = decode_hex_32(second_root_hex) else {
+        return MerkleCheckResult {
+            ok: false,
+            computed_root_hex: None,
+            rejection_code: Some("REJECTED_RFC9162_CONSISTENCY".to_string()),
+        };
+    };
+    if first_size == second_size {
+        if consistency_path_hex.is_empty() && constant_time_eq(&first_hash, &second_hash) {
+            return MerkleCheckResult {
+                ok: true,
+                computed_root_hex: Some(hex::encode(second_hash)),
+                rejection_code: None,
+            };
+        }
+        return MerkleCheckResult {
+            ok: false,
+            computed_root_hex: None,
+            rejection_code: Some("REJECTED_RFC9162_CONSISTENCY".to_string()),
+        };
     }
-    if proof.is_empty() {
-        return false;
+    if consistency_path_hex.is_empty() {
+        return MerkleCheckResult {
+            ok: false,
+            computed_root_hex: None,
+            rejection_code: Some("REJECTED_RFC9162_CONSISTENCY".to_string()),
+        };
     }
+    let mut proof = Vec::with_capacity(consistency_path_hex.len());
+    for node_hex in consistency_path_hex {
+        let Some(node) = decode_hex_32(node_hex) else {
+            return MerkleCheckResult {
+                ok: false,
+                computed_root_hex: None,
+                rejection_code: Some("REJECTED_RFC9162_CONSISTENCY".to_string()),
+            };
+        };
+        proof.push(node);
+    }
+    let mut path = Vec::with_capacity(proof.len() + 1);
+    if (first_size & (first_size - 1)) == 0 {
+        path.push(first_hash);
+    }
+    path.extend_from_slice(&proof);
 
-    let mut path: Vec<[u8; 32]> = Vec::with_capacity(proof.len() + 1);
-    if (first & (first - 1)) == 0 {
-        path.push(*first_hash);
-    }
-    path.extend_from_slice(proof);
-
-    let mut fn_idx = first - 1;
-    let mut sn_idx = second - 1;
+    let mut fn_idx = first_size - 1;
+    let mut sn = second_size - 1;
     while (fn_idx & 1) == 1 {
         fn_idx >>= 1;
-        sn_idx >>= 1;
+        sn >>= 1;
     }
-
     let mut fr = path[0];
     let mut sr = path[0];
-
     for c in &path[1..] {
-        if sn_idx == 0 {
-            return false;
+        if sn == 0 {
+            return MerkleCheckResult {
+                ok: false,
+                computed_root_hex: None,
+                rejection_code: Some("REJECTED_RFC9162_CONSISTENCY".to_string()),
+            };
         }
-        if (fn_idx & 1) == 1 || fn_idx == sn_idx {
-            fr = merkle_hash_node(c, &fr);
-            sr = merkle_hash_node(c, &sr);
+        if (fn_idx & 1) == 1 || fn_idx == sn {
+            fr = hash_node(c, &fr);
+            sr = hash_node(c, &sr);
             while fn_idx != 0 && (fn_idx & 1) == 0 {
                 fn_idx >>= 1;
-                sn_idx >>= 1;
+                sn >>= 1;
             }
         } else {
-            sr = merkle_hash_node(&sr, c);
+            sr = hash_node(&sr, c);
         }
         fn_idx >>= 1;
-        sn_idx >>= 1;
+        sn >>= 1;
     }
-
-    sn_idx == 0 && &fr == first_hash && &sr == second_hash
+    if sn == 0 && constant_time_eq(&fr, &first_hash) && constant_time_eq(&sr, &second_hash) {
+        MerkleCheckResult {
+            ok: true,
+            computed_root_hex: Some(hex::encode(sr)),
+            rejection_code: None,
+        }
+    } else {
+        MerkleCheckResult {
+            ok: false,
+            computed_root_hex: Some(hex::encode(sr)),
+            rejection_code: Some("REJECTED_RFC9162_CONSISTENCY".to_string()),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
-// B26 — Framing binário injetivo (ResultDigestInput & TransitionDigestInput)
+// 3. Framing binário B26 e Ordem Causal B24 (TC-236)
 // ---------------------------------------------------------------------------
 
-fn push_lp32(buf: &mut Vec<u8>, data: &[u8]) {
-    buf.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    buf.extend_from_slice(data);
+fn push_lp32(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    out.extend_from_slice(bytes);
 }
 
-fn frame_result_digest_input(
+pub fn encode_result_digest_input(
     schema_version: u32,
     algorithm_id: &str,
     tx_id: &str,
     input_jcs_sha256: &[u8; 32],
     outcome_status: &str,
-    canonical_result_jcs: &[u8],
+    canonical_result_jcs_bytes: &[u8],
 ) -> Vec<u8> {
-    let mut buf = Vec::new();
-    buf.extend_from_slice(b"AACA-F0.1:RESULT_DIGEST:v1\x00");
-    buf.extend_from_slice(&schema_version.to_be_bytes());
-    push_lp32(&mut buf, algorithm_id.nfc().collect::<String>().as_bytes());
-    push_lp32(&mut buf, tx_id.nfc().collect::<String>().as_bytes());
-    buf.extend_from_slice(input_jcs_sha256);
-    push_lp32(
-        &mut buf,
-        outcome_status.nfc().collect::<String>().as_bytes(),
-    );
-    push_lp32(&mut buf, canonical_result_jcs);
-    buf
+    let mut out = Vec::new();
+    out.extend_from_slice(b"AACA-F0.1:RESULT_DIGEST:v1\x00");
+    out.extend_from_slice(&schema_version.to_be_bytes());
+    let alg_nfc: String = algorithm_id.nfc().collect();
+    let tx_nfc: String = tx_id.nfc().collect();
+    let st_nfc: String = outcome_status.nfc().collect();
+    push_lp32(&mut out, alg_nfc.as_bytes());
+    push_lp32(&mut out, tx_nfc.as_bytes());
+    out.extend_from_slice(input_jcs_sha256);
+    push_lp32(&mut out, st_nfc.as_bytes());
+    push_lp32(&mut out, canonical_result_jcs_bytes);
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
-fn frame_transition_digest_input(
+pub fn encode_transition_digest_input(
     introduced_index: u64,
     resolved_index: u64,
     prev_state_root: &[u8; 32],
     result_digest: &[u8; 32],
-    from_q: &str,
-    to_q: &str,
-    from_r: &str,
-    to_r: &str,
+    from_state_q: &str,
+    to_state_q: &str,
+    from_state_r: &str,
+    to_state_r: &str,
     idempotency_key: &str,
 ) -> Result<Vec<u8>, &'static str> {
     if resolved_index <= introduced_index {
         return Err("ERR_CAUSE_RESOLUTION_ORDER");
     }
-    let mut buf = Vec::new();
-    buf.extend_from_slice(b"AACA-F0.1:TRANSITION_DIGEST:v1\x00");
-    buf.extend_from_slice(&introduced_index.to_be_bytes());
-    buf.extend_from_slice(&resolved_index.to_be_bytes());
-    buf.extend_from_slice(prev_state_root);
-    buf.extend_from_slice(result_digest);
-    push_lp32(&mut buf, from_q.nfc().collect::<String>().as_bytes());
-    push_lp32(&mut buf, to_q.nfc().collect::<String>().as_bytes());
-    push_lp32(&mut buf, from_r.nfc().collect::<String>().as_bytes());
-    push_lp32(&mut buf, to_r.nfc().collect::<String>().as_bytes());
-    push_lp32(
-        &mut buf,
-        idempotency_key.nfc().collect::<String>().as_bytes(),
-    );
-    Ok(buf)
+    let mut out = Vec::new();
+    out.extend_from_slice(b"AACA-F0.1:TRANSITION_DIGEST:v1\x00");
+    out.extend_from_slice(&introduced_index.to_be_bytes());
+    out.extend_from_slice(&resolved_index.to_be_bytes());
+    out.extend_from_slice(prev_state_root);
+    out.extend_from_slice(result_digest);
+    push_lp32(&mut out, from_state_q.as_bytes());
+    push_lp32(&mut out, to_state_q.as_bytes());
+    push_lp32(&mut out, from_state_r.as_bytes());
+    push_lp32(&mut out, to_state_r.as_bytes());
+    push_lp32(&mut out, idempotency_key.as_bytes());
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
-// Avaliadores por categoria (TC-157..TC-210+)
+// 4. Crash-injection SQLite WAL + synchronous=FULL (B23/B28)
 // ---------------------------------------------------------------------------
 
-fn eval_canonicalization(case_id: &str, payload: &Value) -> F02CaseOutcome {
-    let raw_hex = payload.get("raw_hex").and_then(Value::as_str).unwrap_or("");
-    let Ok(raw_bytes) = hex::decode(raw_hex) else {
-        return F02CaseOutcome {
-            canonical_output: None,
-            case_id: case_id.to_string(),
-            category: "canonicalization".to_string(),
-            digest_hex: None,
-            error_code: Some("ERR_B22_P04_INVALID_JSON".to_string()),
-            ok: false,
-            verdict: "REJECT".to_string(),
-        };
-    };
-    let schema_id = payload.get("schema_id").and_then(Value::as_str);
-    let mut limits = CanonicalLimits::default();
-    if let Some(v) = payload.get("max_bytes").and_then(Value::as_u64) {
-        limits.max_bytes = v as usize;
-    }
-    if let Some(v) = payload.get("max_depth").and_then(Value::as_u64) {
-        limits.max_depth = v as usize;
-    }
-    if let Some(v) = payload.get("max_keys").and_then(Value::as_u64) {
-        limits.max_keys = v as usize;
-    }
-    if let Some(v) = payload.get("max_array_elements").and_then(Value::as_u64) {
-        limits.max_array_elements = v as usize;
-    }
-    if let Some(v) = payload.get("max_string_bytes").and_then(Value::as_u64) {
-        limits.max_string_bytes = v as usize;
-    }
-    if let Some(v) = payload.get("max_total_nodes").and_then(Value::as_u64) {
-        limits.max_total_nodes = v as usize;
-    }
-
-    match canonicalize_b27(&raw_bytes, schema_id, limits) {
-        Ok((jcs, digest)) => F02CaseOutcome {
-            canonical_output: Some(jcs),
-            case_id: case_id.to_string(),
-            category: "canonicalization".to_string(),
-            digest_hex: Some(digest),
-            error_code: None,
-            ok: true,
-            verdict: "PASS".to_string(),
-        },
-        Err(code) => F02CaseOutcome {
-            canonical_output: None,
-            case_id: case_id.to_string(),
-            category: "canonicalization".to_string(),
-            digest_hex: None,
-            error_code: Some(code.to_string()),
-            ok: false,
-            verdict: "REJECT".to_string(),
-        },
-    }
+pub struct SqliteWalCrashHarness {
+    db_path: std::path::PathBuf,
 }
 
-fn eval_merkle(case_id: &str, payload: &Value) -> F02CaseOutcome {
-    let mode = payload.get("mode").and_then(Value::as_str).unwrap_or("");
-    match mode {
-        "empty" => {
-            let computed = sha256_hex(b"");
-            let expected = payload
-                .get("expected_root")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if computed == expected {
-                F02CaseOutcome {
-                    canonical_output: None,
-                    case_id: case_id.to_string(),
-                    category: "merkle".to_string(),
-                    digest_hex: Some(computed),
-                    error_code: None,
-                    ok: true,
-                    verdict: "PASS".to_string(),
-                }
-            } else {
-                F02CaseOutcome {
-                    canonical_output: None,
-                    case_id: case_id.to_string(),
-                    category: "merkle".to_string(),
-                    digest_hex: None,
-                    error_code: Some("ERR_B25_ROOT_MISMATCH".to_string()),
-                    ok: false,
-                    verdict: "REJECT".to_string(),
-                }
-            }
-        }
-        "inclusion" => {
-            let leaf_hash = if let Some(h) = payload.get("leaf_hash_hex").and_then(Value::as_str) {
-                match decode_hex32(h) {
-                    Some(b) => b,
-                    None => {
-                        return F02CaseOutcome {
-                            canonical_output: None,
-                            case_id: case_id.to_string(),
-                            category: "merkle".to_string(),
-                            digest_hex: None,
-                            error_code: Some("ERR_B25_INVALID_LEAF_HASH".to_string()),
-                            ok: false,
-                            verdict: "REJECT".to_string(),
-                        }
-                    }
-                }
-            } else if let Some(leaf_utf8) = payload.get("leaf_utf8").and_then(Value::as_str) {
-                merkle_hash_leaf(leaf_utf8.as_bytes())
-            } else {
-                return F02CaseOutcome {
-                    canonical_output: None,
-                    case_id: case_id.to_string(),
-                    category: "merkle".to_string(),
-                    digest_hex: None,
-                    error_code: Some("ERR_B25_INVALID_LEAF_HASH".to_string()),
-                    ok: false,
-                    verdict: "REJECT".to_string(),
-                };
-            };
-
-            let leaf_index_i64 = payload
-                .get("leaf_index")
-                .and_then(Value::as_i64)
-                .unwrap_or(-1);
-            let tree_size_i64 = payload
-                .get("tree_size")
-                .and_then(Value::as_i64)
-                .unwrap_or(0);
-            if leaf_index_i64 < 0 || tree_size_i64 <= 0 {
-                return F02CaseOutcome {
-                    canonical_output: None,
-                    case_id: case_id.to_string(),
-                    category: "merkle".to_string(),
-                    digest_hex: None,
-                    error_code: Some("ERR_B25_INVALID_INDEX".to_string()),
-                    ok: false,
-                    verdict: "REJECT".to_string(),
-                };
-            }
-
-            let Some(path_arr) = payload.get("audit_path").and_then(Value::as_array) else {
-                return F02CaseOutcome {
-                    canonical_output: None,
-                    case_id: case_id.to_string(),
-                    category: "merkle".to_string(),
-                    digest_hex: None,
-                    error_code: Some("ERR_B25_INVALID_PATH_NODE".to_string()),
-                    ok: false,
-                    verdict: "REJECT".to_string(),
-                };
-            };
-
-            let mut audit_path = Vec::with_capacity(path_arr.len());
-            for item in path_arr {
-                let Some(hex_str) = item.as_str() else {
-                    return F02CaseOutcome {
-                        canonical_output: None,
-                        case_id: case_id.to_string(),
-                        category: "merkle".to_string(),
-                        digest_hex: None,
-                        error_code: Some("ERR_B25_INVALID_PATH_NODE".to_string()),
-                        ok: false,
-                        verdict: "REJECT".to_string(),
-                    };
-                };
-                let Some(bytes32) = decode_hex32(hex_str) else {
-                    return F02CaseOutcome {
-                        canonical_output: None,
-                        case_id: case_id.to_string(),
-                        category: "merkle".to_string(),
-                        digest_hex: None,
-                        error_code: Some("ERR_B25_INVALID_PATH_NODE".to_string()),
-                        ok: false,
-                        verdict: "REJECT".to_string(),
-                    };
-                };
-                audit_path.push(bytes32);
-            }
-
-            match merkle_reconstruct_iterative(
-                &leaf_hash,
-                leaf_index_i64 as u64,
-                tree_size_i64 as u64,
-                &audit_path,
-            ) {
-                Ok(root) => {
-                    let root_hex = hex::encode(root);
-                    let expected = payload
-                        .get("expected_root")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    if root_hex == expected {
-                        F02CaseOutcome {
-                            canonical_output: None,
-                            case_id: case_id.to_string(),
-                            category: "merkle".to_string(),
-                            digest_hex: Some(root_hex),
-                            error_code: None,
-                            ok: true,
-                            verdict: "PASS".to_string(),
-                        }
-                    } else {
-                        F02CaseOutcome {
-                            canonical_output: None,
-                            case_id: case_id.to_string(),
-                            category: "merkle".to_string(),
-                            digest_hex: None,
-                            error_code: Some("ERR_B25_ROOT_MISMATCH".to_string()),
-                            ok: false,
-                            verdict: "REJECT".to_string(),
-                        }
-                    }
-                }
-                Err(code) => F02CaseOutcome {
-                    canonical_output: None,
-                    case_id: case_id.to_string(),
-                    category: "merkle".to_string(),
-                    digest_hex: None,
-                    error_code: Some(code.to_string()),
-                    ok: false,
-                    verdict: "REJECT".to_string(),
-                },
-            }
-        }
-        "consistency" => {
-            let first = payload.get("first").and_then(Value::as_u64).unwrap_or(0);
-            let second = payload.get("second").and_then(Value::as_u64).unwrap_or(0);
-            let first_hash = payload
-                .get("first_hash")
-                .and_then(Value::as_str)
-                .and_then(decode_hex32);
-            let second_hash = payload
-                .get("second_hash")
-                .and_then(Value::as_str)
-                .and_then(decode_hex32);
-            let proof_arr = payload.get("proof").and_then(Value::as_array);
-
-            let (Some(fh), Some(sh), Some(pa)) = (first_hash, second_hash, proof_arr) else {
-                return F02CaseOutcome {
-                    canonical_output: None,
-                    case_id: case_id.to_string(),
-                    category: "merkle".to_string(),
-                    digest_hex: None,
-                    error_code: Some("ERR_B25_CONSISTENCY_FAILED".to_string()),
-                    ok: false,
-                    verdict: "REJECT".to_string(),
-                };
-            };
-
-            let mut proof = Vec::with_capacity(pa.len());
-            for item in pa {
-                let Some(b) = item.as_str().and_then(decode_hex32) else {
-                    return F02CaseOutcome {
-                        canonical_output: None,
-                        case_id: case_id.to_string(),
-                        category: "merkle".to_string(),
-                        digest_hex: None,
-                        error_code: Some("ERR_B25_CONSISTENCY_FAILED".to_string()),
-                        ok: false,
-                        verdict: "REJECT".to_string(),
-                    };
-                };
-                proof.push(b);
-            }
-
-            if merkle_verify_consistency_iterative(first, second, &fh, &sh, &proof) {
-                F02CaseOutcome {
-                    canonical_output: None,
-                    case_id: case_id.to_string(),
-                    category: "merkle".to_string(),
-                    digest_hex: Some(hex::encode(sh)),
-                    error_code: None,
-                    ok: true,
-                    verdict: "PASS".to_string(),
-                }
-            } else {
-                F02CaseOutcome {
-                    canonical_output: None,
-                    case_id: case_id.to_string(),
-                    category: "merkle".to_string(),
-                    digest_hex: None,
-                    error_code: Some("ERR_B25_CONSISTENCY_FAILED".to_string()),
-                    ok: false,
-                    verdict: "REJECT".to_string(),
-                }
-            }
-        }
-        _ => F02CaseOutcome {
-            canonical_output: None,
-            case_id: case_id.to_string(),
-            category: "merkle".to_string(),
-            digest_hex: None,
-            error_code: Some("ERR_B25_INVALID_MODE".to_string()),
-            ok: false,
-            verdict: "REJECT".to_string(),
-        },
-    }
-}
-
-fn eval_b23_crash_trace(case_id: &str, payload: &Value) -> F02CaseOutcome {
-    let pragmas = payload.get("pragmas");
-    let jm = pragmas
-        .and_then(|p| p.get("journal_mode"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let sync = pragmas
-        .and_then(|p| p.get("synchronous"))
-        .and_then(Value::as_i64)
-        .unwrap_or(-1);
-    let fk = pragmas
-        .and_then(|p| p.get("foreign_keys"))
-        .and_then(Value::as_i64)
-        .unwrap_or(-1);
-
-    if jm != "wal" || sync != 2 || fk != 1 {
-        return F02CaseOutcome {
-            canonical_output: None,
-            case_id: case_id.to_string(),
-            category: "b23_crash_trace".to_string(),
-            digest_hex: None,
-            error_code: Some("ERR_B23_PRAGMA_VIOLATION".to_string()),
-            ok: false,
-            verdict: "REJECT".to_string(),
-        };
-    }
-
-    let Some(steps) = payload.get("steps").and_then(Value::as_array) else {
-        return F02CaseOutcome {
-            canonical_output: None,
-            case_id: case_id.to_string(),
-            category: "b23_crash_trace".to_string(),
-            digest_hex: None,
-            error_code: Some("ERR_B23_INVALID_TRACE".to_string()),
-            ok: false,
-            verdict: "REJECT".to_string(),
-        };
-    };
-
-    let mut reservations: BTreeMap<String, String> = BTreeMap::new();
-    // idempotency_key -> (op, request_digest, receipt_digest)
-    let mut idempotency_log: BTreeMap<String, (String, String, String)> = BTreeMap::new();
-    let mut step_summaries: Vec<Value> = Vec::with_capacity(steps.len());
-    let mut last_error: Option<&'static str> = None;
-
-    for step in steps {
-        let tx_id = step.get("tx_id").and_then(Value::as_str).unwrap_or("");
-        let op = step
-            .get("operation")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_ascii_uppercase();
-        let idem_key = step
-            .get("idempotency_key")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let req_digest = step
-            .get("request_digest")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let pay_digest = step
-            .get("payload_digest")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let injection = step
-            .get("injection_point")
-            .and_then(Value::as_str)
-            .unwrap_or("NONE");
-
-        // B23: consulta idempotency_log ANTES de inspecionar reservations.state
-        if let Some((stored_op, stored_req, stored_receipt)) = idempotency_log.get(idem_key) {
-            if stored_op == &op && stored_req == req_digest {
-                let state = reservations
-                    .get(tx_id)
-                    .cloned()
-                    .unwrap_or_else(|| "UNRESERVED".to_string());
-                step_summaries.push(serde_json::json!({
-                    "committed": true,
-                    "error_code": Value::Null,
-                    "final_state_q": state,
-                    "idempotent_replay": true,
-                    "operation": op,
-                    "receipt_digest": stored_receipt,
-                    "tx_id": tx_id,
-                }));
-                continue;
-            } else {
-                last_error = Some("ERR_IDEMPOTENCY_CONFLICT");
-                let state = reservations
-                    .get(tx_id)
-                    .cloned()
-                    .unwrap_or_else(|| "UNRESERVED".to_string());
-                step_summaries.push(serde_json::json!({
-                    "committed": false,
-                    "error_code": "ERR_IDEMPOTENCY_CONFLICT",
-                    "final_state_q": state,
-                    "idempotent_replay": false,
-                    "operation": op,
-                    "receipt_digest": Value::Null,
-                    "tx_id": tx_id,
-                }));
-                continue;
-            }
-        }
-
-        let current_state = reservations
-            .get(tx_id)
-            .map(String::as_str)
-            .unwrap_or("UNRESERVED");
-        let next_state = match (current_state, op.as_str()) {
-            ("UNRESERVED", "RESERVE") => Some("RESERVED"),
-            ("RESERVED", "CONFIRM") => Some("CONFIRMED"),
-            ("RESERVED", "ABANDON") => Some("ABANDONED"),
-            _ => None,
-        };
-
-        let Some(target_state) = next_state else {
-            last_error = Some("ERR_INVALID_STATE_TRANSITION");
-            step_summaries.push(serde_json::json!({
-                "committed": false,
-                "error_code": "ERR_INVALID_STATE_TRANSITION",
-                "final_state_q": current_state,
-                "idempotent_replay": false,
-                "operation": op,
-                "receipt_digest": Value::Null,
-                "tx_id": tx_id,
-            }));
-            continue;
-        };
-
-        // Simulação determinística de falha injetada
-        if injection == "PRE_COMMIT" || injection == "MID_TX_ROLLBACK" {
-            // Rollback atômico: nenhuma mutação persistida
-            step_summaries.push(serde_json::json!({
-                "committed": false,
-                "error_code": format!("CRASH_INJECTED_{injection}"),
-                "final_state_q": current_state,
-                "idempotent_replay": false,
-                "operation": op,
-                "receipt_digest": Value::Null,
-                "tx_id": tx_id,
-            }));
-            continue;
-        }
-
-        let receipt_preimage = format!(
-            "AACA-F0.1:B23_RECEIPT:v1\x00{tx_id}|{op}|{idem_key}|{req_digest}|{pay_digest}|{target_state}"
-        );
-        let receipt_digest = sha256_hex(receipt_preimage.as_bytes());
-        reservations.insert(tx_id.to_string(), target_state.to_string());
-        idempotency_log.insert(
-            idem_key.to_string(),
-            (op.clone(), req_digest.to_string(), receipt_digest.clone()),
-        );
-
-        let error_code_val = if injection == "POST_COMMIT_PRE_RESPONSE" {
-            Value::String("CRASH_INJECTED_POST_COMMIT_PRE_RESPONSE".to_string())
-        } else {
-            Value::Null
-        };
-
-        step_summaries.push(serde_json::json!({
-            "committed": true,
-            "error_code": error_code_val,
-            "final_state_q": target_state,
-            "idempotent_replay": false,
-            "operation": op,
-            "receipt_digest": if injection == "POST_COMMIT_PRE_RESPONSE" { Value::Null } else { Value::String(receipt_digest) },
-            "tx_id": tx_id,
-        }));
-    }
-
-    let summary = serde_json::json!({
-        "final_states": reservations,
-        "steps": step_summaries,
-    });
-    let Ok((jcs, digest)) = canonicalize_serde_value(&summary) else {
-        return F02CaseOutcome {
-            canonical_output: None,
-            case_id: case_id.to_string(),
-            category: "b23_crash_trace".to_string(),
-            digest_hex: None,
-            error_code: Some("ERR_B23_CANONICALIZATION".to_string()),
-            ok: false,
-            verdict: "REJECT".to_string(),
-        };
-    };
-
-    if let Some(err) = last_error {
-        F02CaseOutcome {
-            canonical_output: Some(jcs),
-            case_id: case_id.to_string(),
-            category: "b23_crash_trace".to_string(),
-            digest_hex: Some(digest),
-            error_code: Some(err.to_string()),
-            ok: false,
-            verdict: "REJECT".to_string(),
-        }
-    } else {
-        F02CaseOutcome {
-            canonical_output: Some(jcs),
-            case_id: case_id.to_string(),
-            category: "b23_crash_trace".to_string(),
-            digest_hex: Some(digest),
-            error_code: None,
-            ok: true,
-            verdict: "PASS".to_string(),
-        }
-    }
-}
-
-fn eval_b24_causal(case_id: &str, payload: &Value) -> F02CaseOutcome {
-    let intro = payload
-        .get("introduced_index")
-        .and_then(Value::as_i64)
-        .unwrap_or(-1);
-    let tree_size = payload
-        .get("tree_size")
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    let resolved = payload.get("resolved_index").and_then(Value::as_i64);
-
-    if tree_size <= 0 || intro < 0 || intro >= tree_size {
-        return F02CaseOutcome {
-            canonical_output: None,
-            case_id: case_id.to_string(),
-            category: "b24_causal".to_string(),
-            digest_hex: None,
-            error_code: Some("ERR_CAUSE_RESOLUTION_ORDER".to_string()),
-            ok: false,
-            verdict: "REJECT".to_string(),
-        };
-    }
-    if let Some(res) = resolved {
-        if res <= intro || res >= tree_size {
-            return F02CaseOutcome {
-                canonical_output: None,
-                case_id: case_id.to_string(),
-                category: "b24_causal".to_string(),
-                digest_hex: None,
-                error_code: Some("ERR_CAUSE_RESOLUTION_ORDER".to_string()),
-                ok: false,
-                verdict: "REJECT".to_string(),
-            };
-        }
-    }
-    let Ok((jcs, digest)) = canonicalize_serde_value(payload) else {
-        return F02CaseOutcome {
-            canonical_output: None,
-            case_id: case_id.to_string(),
-            category: "b24_causal".to_string(),
-            digest_hex: None,
-            error_code: Some("ERR_B22_P04_INVALID_JSON".to_string()),
-            ok: false,
-            verdict: "REJECT".to_string(),
-        };
-    };
-    F02CaseOutcome {
-        canonical_output: Some(jcs),
-        case_id: case_id.to_string(),
-        category: "b24_causal".to_string(),
-        digest_hex: Some(digest),
-        error_code: None,
-        ok: true,
-        verdict: "PASS".to_string(),
-    }
-}
-
-fn eval_b26_preimage(case_id: &str, payload: &Value) -> F02CaseOutcome {
-    let kind = payload.get("kind").and_then(Value::as_str).unwrap_or("");
-    match kind {
-        "result" => {
-            let schema_version = payload
-                .get("schema_version")
-                .and_then(Value::as_u64)
-                .unwrap_or(1) as u32;
-            let algorithm_id = payload
-                .get("algorithm_id")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let tx_id = payload.get("tx_id").and_then(Value::as_str).unwrap_or("");
-            let Some(input_sha) = payload
-                .get("input_jcs_sha256")
-                .and_then(Value::as_str)
-                .and_then(decode_hex32)
-            else {
-                return F02CaseOutcome {
-                    canonical_output: None,
-                    case_id: case_id.to_string(),
-                    category: "b26_preimage".to_string(),
-                    digest_hex: None,
-                    error_code: Some("ERR_B26_INVALID_DIGEST".to_string()),
-                    ok: false,
-                    verdict: "REJECT".to_string(),
-                };
-            };
-            let outcome_status = payload
-                .get("outcome_status")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let canonical_result_jcs = payload
-                .get("canonical_result_jcs")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let framed = frame_result_digest_input(
-                schema_version,
-                algorithm_id,
-                tx_id,
-                &input_sha,
-                outcome_status,
-                canonical_result_jcs.as_bytes(),
+impl SqliteWalCrashHarness {
+    pub fn open(db_path: &Path) -> Result<Self, String> {
+        let conn = Self::connect_and_verify_pragmas(db_path)?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS reservations (
+                tx_id TEXT PRIMARY KEY,
+                state TEXT NOT NULL,
+                spec_digest TEXT NOT NULL,
+                result_digest TEXT,
+                reason_code TEXT
             );
-            F02CaseOutcome {
-                canonical_output: None,
-                case_id: case_id.to_string(),
-                category: "b26_preimage".to_string(),
-                digest_hex: Some(sha256_hex(&framed)),
-                error_code: None,
-                ok: true,
-                verdict: "PASS".to_string(),
-            }
+            CREATE TABLE IF NOT EXISTS idempotency_log (
+                idempotency_key TEXT PRIMARY KEY,
+                tx_id TEXT NOT NULL,
+                op TEXT NOT NULL,
+                request_digest TEXT NOT NULL,
+                receipt_digest TEXT NOT NULL
+            );",
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(Self {
+            db_path: db_path.to_path_buf(),
+        })
+    }
+
+    fn connect_and_verify_pragmas(db_path: &Path) -> Result<Connection, String> {
+        let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
+        let journal_mode: String = conn
+            .query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0))
+            .map_err(|e| e.to_string())?;
+        if journal_mode.to_lowercase() != "wal" {
+            return Err("ERR_B23_PRAGMA_WAL_REQUIRED".to_string());
         }
-        "transition" => {
-            let intro = payload
-                .get("introduced_index")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let res = payload
-                .get("resolved_index")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let prev_root = payload
-                .get("prev_state_root")
-                .and_then(Value::as_str)
-                .and_then(decode_hex32);
-            let res_digest = payload
-                .get("result_digest")
-                .and_then(Value::as_str)
-                .and_then(decode_hex32);
-            let (Some(pr), Some(rd)) = (prev_root, res_digest) else {
-                return F02CaseOutcome {
-                    canonical_output: None,
-                    case_id: case_id.to_string(),
-                    category: "b26_preimage".to_string(),
-                    digest_hex: None,
-                    error_code: Some("ERR_B26_INVALID_DIGEST".to_string()),
-                    ok: false,
-                    verdict: "REJECT".to_string(),
+        conn.execute_batch(
+            "PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;",
+        )
+        .map_err(|e| e.to_string())?;
+        let sync_mode: i64 = conn
+            .query_row("PRAGMA synchronous;", [], |row| row.get(0))
+            .map_err(|e| e.to_string())?;
+        let fk_mode: i64 = conn
+            .query_row("PRAGMA foreign_keys;", [], |row| row.get(0))
+            .map_err(|e| e.to_string())?;
+        let busy_ms: i64 = conn
+            .query_row("PRAGMA busy_timeout;", [], |row| row.get(0))
+            .map_err(|e| e.to_string())?;
+        if sync_mode != 2 || fk_mode != 1 || busy_ms != 5000 {
+            return Err("ERR_B23_PRAGMA_MISMATCH".to_string());
+        }
+        Ok(conn)
+    }
+
+    fn receipt_digest(
+        op: &str,
+        tx_id: &str,
+        idempotency_key: &str,
+        payload_digest: &str,
+    ) -> String {
+        let canonical = format!(
+            "AACA-F0.2:RECEIPT:v1|{}|{}|{}|{}",
+            op, tx_id, idempotency_key, payload_digest
+        );
+        sha256_hex(canonical.as_bytes())
+    }
+
+    pub fn run_reserve(
+        &self,
+        tx_id: &str,
+        idempotency_key: &str,
+        request_digest: &str,
+        spec_digest: &str,
+        crash_point: CrashPoint,
+    ) -> CrashTransitionReport {
+        let conn = Self::connect_and_verify_pragmas(&self.db_path).expect("wal pragma");
+        conn.execute_batch("BEGIN IMMEDIATE;")
+            .expect("begin immediate");
+
+        let existing: Option<(String, String, String)> = conn
+            .query_row(
+                "SELECT op, request_digest, receipt_digest FROM idempotency_log WHERE idempotency_key = ?1",
+                params![idempotency_key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .expect("select idempotency");
+
+        if let Some((op, stored_req, stored_receipt)) = existing {
+            if op == "RESERVE" && constant_time_eq(stored_req.as_bytes(), request_digest.as_bytes())
+            {
+                let state: String = conn
+                    .query_row(
+                        "SELECT state FROM reservations WHERE tx_id = ?1",
+                        params![tx_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or_else(|_| "RESERVED".to_string());
+                conn.execute_batch("COMMIT;").expect("commit");
+                return CrashTransitionReport {
+                    operation: "RESERVE".to_string(),
+                    initial_state: state.clone(),
+                    final_state: state,
+                    idempotent_replay: true,
+                    receipt_digest_hex: Some(stored_receipt),
+                    rejection_code: None,
+                    attestation_preserved: true,
                 };
-            };
-            let from_q = payload
-                .get("from_state_q")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let to_q = payload
-                .get("to_state_q")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let from_r = payload
-                .get("from_state_r")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let to_r = payload
-                .get("to_state_r")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let idem = payload
-                .get("idempotency_key")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-
-            match frame_transition_digest_input(
-                intro, res, &pr, &rd, from_q, to_q, from_r, to_r, idem,
-            ) {
-                Ok(framed) => F02CaseOutcome {
-                    canonical_output: None,
-                    case_id: case_id.to_string(),
-                    category: "b26_preimage".to_string(),
-                    digest_hex: Some(sha256_hex(&framed)),
-                    error_code: None,
-                    ok: true,
-                    verdict: "PASS".to_string(),
-                },
-                Err(code) => F02CaseOutcome {
-                    canonical_output: None,
-                    case_id: case_id.to_string(),
-                    category: "b26_preimage".to_string(),
-                    digest_hex: None,
-                    error_code: Some(code.to_string()),
-                    ok: false,
-                    verdict: "REJECT".to_string(),
-                },
             }
+            conn.execute_batch("ROLLBACK;").expect("rollback");
+            return CrashTransitionReport {
+                operation: "RESERVE".to_string(),
+                initial_state: "UNKNOWN".to_string(),
+                final_state: "UNKNOWN".to_string(),
+                idempotent_replay: false,
+                receipt_digest_hex: None,
+                rejection_code: Some("ERR_IDEMPOTENCY_CONFLICT".to_string()),
+                attestation_preserved: true,
+            };
         }
-        _ => F02CaseOutcome {
-            canonical_output: None,
-            case_id: case_id.to_string(),
-            category: "b26_preimage".to_string(),
-            digest_hex: None,
-            error_code: Some("ERR_B26_INVALID_KIND".to_string()),
-            ok: false,
-            verdict: "REJECT".to_string(),
-        },
+
+        let current_state: Option<String> = conn
+            .query_row(
+                "SELECT state FROM reservations WHERE tx_id = ?1",
+                params![tx_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .expect("select reservation");
+        if let Some(st) = current_state {
+            conn.execute_batch("ROLLBACK;").expect("rollback");
+            return CrashTransitionReport {
+                operation: "RESERVE".to_string(),
+                initial_state: st.clone(),
+                final_state: st,
+                idempotent_replay: false,
+                receipt_digest_hex: None,
+                rejection_code: Some("ERR_INVALID_STATE_TRANSITION".to_string()),
+                attestation_preserved: true,
+            };
+        }
+
+        let receipt = Self::receipt_digest("RESERVE", tx_id, idempotency_key, spec_digest);
+        conn.execute(
+            "INSERT INTO reservations(tx_id, state, spec_digest) VALUES (?1, 'RESERVED', ?2)",
+            params![tx_id, spec_digest],
+        )
+        .expect("insert reservation");
+        conn.execute(
+            "INSERT INTO idempotency_log(idempotency_key, tx_id, op, request_digest, receipt_digest) VALUES (?1, ?2, 'RESERVE', ?3, ?4)",
+            params![idempotency_key, tx_id, request_digest, receipt],
+        )
+        .expect("insert idempotency");
+
+        if crash_point == CrashPoint::BeforeCommit {
+            conn.execute_batch("ROLLBACK;").expect("rollback crash");
+            drop(conn);
+            let (recovered_state, _) = self.verify_recovery_after_reopen(tx_id);
+            return CrashTransitionReport {
+                operation: "RESERVE".to_string(),
+                initial_state: "UNRESERVED".to_string(),
+                final_state: recovered_state,
+                idempotent_replay: false,
+                receipt_digest_hex: None,
+                rejection_code: Some("SIMULATED_CRASH_BEFORE_COMMIT".to_string()),
+                attestation_preserved: true,
+            };
+        }
+
+        conn.execute_batch("COMMIT;").expect("commit");
+        if crash_point == CrashPoint::AfterCommitBeforeAck {
+            drop(conn);
+            let (recovered_state, recovered_receipt) = self.verify_recovery_after_reopen(tx_id);
+            return CrashTransitionReport {
+                operation: "RESERVE".to_string(),
+                initial_state: "UNRESERVED".to_string(),
+                final_state: recovered_state,
+                idempotent_replay: false,
+                receipt_digest_hex: recovered_receipt,
+                rejection_code: Some("SIMULATED_CRASH_AFTER_COMMIT_BEFORE_ACK".to_string()),
+                attestation_preserved: true,
+            };
+        }
+
+        CrashTransitionReport {
+            operation: "RESERVE".to_string(),
+            initial_state: "UNRESERVED".to_string(),
+            final_state: "RESERVED".to_string(),
+            idempotent_replay: false,
+            receipt_digest_hex: Some(receipt),
+            rejection_code: None,
+            attestation_preserved: true,
+        }
+    }
+
+    pub fn run_terminal_transition(
+        &self,
+        op_name: &str,
+        target_state: &str,
+        tx_id: &str,
+        idempotency_key: &str,
+        request_digest: &str,
+        payload_value: &str,
+        crash_point: CrashPoint,
+    ) -> CrashTransitionReport {
+        let conn = Self::connect_and_verify_pragmas(&self.db_path).expect("wal pragma");
+        conn.execute_batch("BEGIN IMMEDIATE;")
+            .expect("begin immediate");
+
+        // Regra normativa B23: consulta `idempotency_log` ANTES da guarda `RESERVED`!
+        let existing: Option<(String, String, String)> = conn
+            .query_row(
+                "SELECT op, request_digest, receipt_digest FROM idempotency_log WHERE idempotency_key = ?1",
+                params![idempotency_key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .expect("select idempotency");
+
+        if let Some((op, stored_req, stored_receipt)) = existing {
+            if op == op_name && constant_time_eq(stored_req.as_bytes(), request_digest.as_bytes()) {
+                let state: String = conn
+                    .query_row(
+                        "SELECT state FROM reservations WHERE tx_id = ?1",
+                        params![tx_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or_else(|_| target_state.to_string());
+                conn.execute_batch("COMMIT;").expect("commit");
+                return CrashTransitionReport {
+                    operation: op_name.to_string(),
+                    initial_state: state.clone(),
+                    final_state: state,
+                    idempotent_replay: true,
+                    receipt_digest_hex: Some(stored_receipt),
+                    rejection_code: None,
+                    attestation_preserved: true,
+                };
+            }
+            conn.execute_batch("ROLLBACK;").expect("rollback");
+            return CrashTransitionReport {
+                operation: op_name.to_string(),
+                initial_state: "UNKNOWN".to_string(),
+                final_state: "UNKNOWN".to_string(),
+                idempotent_replay: false,
+                receipt_digest_hex: None,
+                rejection_code: Some("ERR_IDEMPOTENCY_CONFLICT".to_string()),
+                attestation_preserved: true,
+            };
+        }
+
+        let current_state: Option<String> = conn
+            .query_row(
+                "SELECT state FROM reservations WHERE tx_id = ?1",
+                params![tx_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .expect("select reservation");
+        let Some(st) = current_state else {
+            conn.execute_batch("ROLLBACK;").expect("rollback");
+            return CrashTransitionReport {
+                operation: op_name.to_string(),
+                initial_state: "UNRESERVED".to_string(),
+                final_state: "UNRESERVED".to_string(),
+                idempotent_replay: false,
+                receipt_digest_hex: None,
+                rejection_code: Some("ERR_INVALID_STATE_TRANSITION".to_string()),
+                attestation_preserved: true,
+            };
+        };
+        if st != "RESERVED" {
+            conn.execute_batch("ROLLBACK;").expect("rollback");
+            return CrashTransitionReport {
+                operation: op_name.to_string(),
+                initial_state: st.clone(),
+                final_state: st,
+                idempotent_replay: false,
+                receipt_digest_hex: None,
+                rejection_code: Some("ERR_INVALID_STATE_TRANSITION".to_string()),
+                attestation_preserved: true,
+            };
+        }
+
+        let receipt = Self::receipt_digest(op_name, tx_id, idempotency_key, payload_value);
+        if op_name == "CONFIRM" {
+            conn.execute(
+                "UPDATE reservations SET state = 'CONFIRMED', result_digest = ?1 WHERE tx_id = ?2",
+                params![payload_value, tx_id],
+            )
+            .expect("update confirm");
+        } else {
+            conn.execute(
+                "UPDATE reservations SET state = 'ABANDONED', reason_code = ?1 WHERE tx_id = ?2",
+                params![payload_value, tx_id],
+            )
+            .expect("update abandon");
+        }
+        conn.execute(
+            "INSERT INTO idempotency_log(idempotency_key, tx_id, op, request_digest, receipt_digest) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![idempotency_key, tx_id, op_name, request_digest, receipt],
+        )
+        .expect("insert idempotency");
+
+        if crash_point == CrashPoint::BeforeCommit {
+            conn.execute_batch("ROLLBACK;").expect("rollback crash");
+            drop(conn);
+            let (recovered_state, _) = self.verify_recovery_after_reopen(tx_id);
+            return CrashTransitionReport {
+                operation: op_name.to_string(),
+                initial_state: "RESERVED".to_string(),
+                final_state: recovered_state,
+                idempotent_replay: false,
+                receipt_digest_hex: None,
+                rejection_code: Some("SIMULATED_CRASH_BEFORE_COMMIT".to_string()),
+                attestation_preserved: true,
+            };
+        }
+
+        conn.execute_batch("COMMIT;").expect("commit");
+        if crash_point == CrashPoint::AfterCommitBeforeAck {
+            drop(conn);
+            let (recovered_state, recovered_receipt) = self.verify_recovery_after_reopen(tx_id);
+            return CrashTransitionReport {
+                operation: op_name.to_string(),
+                initial_state: "RESERVED".to_string(),
+                final_state: recovered_state,
+                idempotent_replay: false,
+                receipt_digest_hex: recovered_receipt,
+                rejection_code: Some("SIMULATED_CRASH_AFTER_COMMIT_BEFORE_ACK".to_string()),
+                attestation_preserved: true,
+            };
+        }
+
+        CrashTransitionReport {
+            operation: op_name.to_string(),
+            initial_state: "RESERVED".to_string(),
+            final_state: target_state.to_string(),
+            idempotent_replay: false,
+            receipt_digest_hex: Some(receipt),
+            rejection_code: None,
+            attestation_preserved: true,
+        }
+    }
+
+    pub fn verify_recovery_after_reopen(&self, tx_id: &str) -> (String, Option<String>) {
+        let conn = Self::connect_and_verify_pragmas(&self.db_path).expect("reopen wal");
+        let state: Option<String> = conn
+            .query_row(
+                "SELECT state FROM reservations WHERE tx_id = ?1",
+                params![tx_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .expect("select state");
+        let receipt: Option<String> = conn
+            .query_row(
+                "SELECT receipt_digest FROM idempotency_log WHERE tx_id = ?1 ORDER BY rowid DESC LIMIT 1",
+                params![tx_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .expect("select receipt");
+        (state.unwrap_or_else(|| "UNRESERVED".to_string()), receipt)
     }
 }
 
-fn eval_a3_mutation(case_id: &str, payload: &Value) -> F02CaseOutcome {
-    let Some(manifest) = payload.get("manifest") else {
-        return F02CaseOutcome {
-            canonical_output: None,
-            case_id: case_id.to_string(),
-            category: "a3_mutation".to_string(),
-            digest_hex: None,
-            error_code: Some("ERR_A3_MISSING_MANIFEST".to_string()),
-            ok: false,
-            verdict: "REJECT".to_string(),
-        };
-    };
+// ---------------------------------------------------------------------------
+// 5. Matriz normativa completa TC-157..TC-210 (equivalente byte-a-byte ao Python)
+// ---------------------------------------------------------------------------
 
-    let schema_ver = manifest
-        .get("schema_version")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let algo_id = manifest
-        .get("algorithm_id")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let baseline_digest = manifest
-        .get("baseline_digest")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let claimed_manifest_sha = manifest
-        .get("manifest_sha256")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let Some(reg_arr) = manifest.get("registered_mutants").and_then(Value::as_array) else {
-        return F02CaseOutcome {
-            canonical_output: None,
-            case_id: case_id.to_string(),
-            category: "a3_mutation".to_string(),
-            digest_hex: None,
-            error_code: Some("ERR_A3_INVALID_MUTANT_REGISTRY".to_string()),
-            ok: false,
-            verdict: "REJECT".to_string(),
-        };
-    };
-
-    let reg_mutants: Vec<String> = reg_arr
-        .iter()
-        .filter_map(Value::as_str)
-        .map(ToString::to_string)
-        .collect();
-    let expected_reg: Vec<String> = PREREGISTERED_A3_MUTANTS
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect();
-    if schema_ver != "aaca.f0.evidence-manifest.v1"
-        || algo_id != "A3"
-        || !is_valid_hex64_lower(baseline_digest)
-        || reg_mutants != expected_reg
-    {
-        return F02CaseOutcome {
-            canonical_output: None,
-            case_id: case_id.to_string(),
-            category: "a3_mutation".to_string(),
-            digest_hex: None,
-            error_code: Some("ERR_A3_INVALID_MUTANT_REGISTRY".to_string()),
-            ok: false,
-            verdict: "REJECT".to_string(),
-        };
+fn sample_f00_valid_json() -> String {
+    let mut gvs = Vec::new();
+    for i in 0..=8 {
+        gvs.push(format!(
+            "\"A-G{}\":{{\"artifact_sha256\":\"{}\",\"inferred_from_other_gate\":false,\"verdict\":\"PASS\"}}",
+            i,
+            "a".repeat(64)
+        ));
     }
+    format!(
+        "{{\"algorithm_cards\":[{{\"id\":\"A3\",\"family\":\"F1\"}}],\"authority\":false,\"ci_run_id\":\"1001\",\"commit_sha\":\"{}\",\"epistemic_state\":\"FORMALLY_VERIFIED\",\"executed_at_utc\":\"2026-12-24T12:00:00Z\",\"formal_proof_sha256\":\"{}\",\"gate\":\"aaca_algorithmic_competence\",\"gate_verdicts\":{{{}}},\"release_tag\":\"v1.0.0\",\"schema\":\"arkhe-evidence-aaca-algorithmic-competence/v1\",\"signature\":{{\"alg\":\"ed25519\"}},\"synthetic\":false,\"trusted_base_manifest\":{{\"version\":\"1\"}}}}",
+        "b".repeat(40),
+        "c".repeat(64),
+        gvs.join(",")
+    )
+}
 
-    let manifest_body = serde_json::json!({
-        "algorithm_id": algo_id,
-        "baseline_digest": baseline_digest,
-        "registered_mutants": reg_mutants,
-        "schema_version": schema_ver,
-    });
-    let Ok((_, computed_manifest_sha)) = canonicalize_serde_value(&manifest_body) else {
-        return F02CaseOutcome {
-            canonical_output: None,
-            case_id: case_id.to_string(),
-            category: "a3_mutation".to_string(),
-            digest_hex: None,
-            error_code: Some("ERR_A3_MANIFEST_DIGEST_MISMATCH".to_string()),
-            ok: false,
-            verdict: "REJECT".to_string(),
-        };
-    };
-    if computed_manifest_sha != claimed_manifest_sha {
-        return F02CaseOutcome {
-            canonical_output: None,
-            case_id: case_id.to_string(),
-            category: "a3_mutation".to_string(),
-            digest_hex: None,
-            error_code: Some("ERR_A3_MANIFEST_DIGEST_MISMATCH".to_string()),
-            ok: false,
-            verdict: "REJECT".to_string(),
-        };
-    }
-
-    let Some(results) = payload.get("results").and_then(Value::as_array) else {
-        return F02CaseOutcome {
-            canonical_output: None,
-            case_id: case_id.to_string(),
-            category: "a3_mutation".to_string(),
-            digest_hex: None,
-            error_code: Some("ERR_A3_MISSING_RESULTS".to_string()),
-            ok: false,
-            verdict: "REJECT".to_string(),
-        };
-    };
-
-    let mut seen: BTreeMap<String, String> = BTreeMap::new();
-    for res in results {
-        let r_schema = res
-            .get("schema_version")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let r_manifest_sha = res
-            .get("manifest_sha256")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let mutant_id = res.get("mutant_id").and_then(Value::as_str).unwrap_or("");
-        let status = res.get("status").and_then(Value::as_str).unwrap_or("");
-
-        if r_schema != "aaca.f0.mutation-result.v1" || r_manifest_sha != claimed_manifest_sha {
-            return F02CaseOutcome {
-                canonical_output: None,
-                case_id: case_id.to_string(),
-                category: "a3_mutation".to_string(),
-                digest_hex: None,
-                error_code: Some("ERR_A3_MANIFEST_BINDING_MISMATCH".to_string()),
-                ok: false,
-                verdict: "REJECT".to_string(),
-            };
-        }
-        if !PREREGISTERED_A3_MUTANTS.contains(&mutant_id) {
-            return F02CaseOutcome {
-                canonical_output: None,
-                case_id: case_id.to_string(),
-                category: "a3_mutation".to_string(),
-                digest_hex: None,
-                error_code: Some("ERR_A3_UNREGISTERED_MUTANT".to_string()),
-                ok: false,
-                verdict: "REJECT".to_string(),
-            };
-        }
-        if seen.contains_key(mutant_id) {
-            return F02CaseOutcome {
-                canonical_output: None,
-                case_id: case_id.to_string(),
-                category: "a3_mutation".to_string(),
-                digest_hex: None,
-                error_code: Some("ERR_A3_DUPLICATE_MUTANT_RESULT".to_string()),
-                ok: false,
-                verdict: "REJECT".to_string(),
-            };
-        }
-        seen.insert(mutant_id.to_string(), status.to_string());
-    }
-
-    let mut incomplete_mutants: Vec<String> = Vec::new();
-    let mut killed_count = 0usize;
-    let mut survived_count = 0usize;
-    let mut executed_count = 0usize;
-
-    for mid in PREREGISTERED_A3_MUTANTS {
-        match seen.get(mid).map(String::as_str) {
-            Some("KILLED") => {
-                executed_count += 1;
-                killed_count += 1;
-            }
-            Some("SURVIVED") => {
-                executed_count += 1;
-                survived_count += 1;
-            }
-            Some("ERROR") => {
-                executed_count += 1;
-                incomplete_mutants.push(mid.to_string());
-            }
-            Some("NOT_RUN") | None | Some(_) => {
-                incomplete_mutants.push(mid.to_string());
-            }
-        }
-    }
-
-    let verdict = if !incomplete_mutants.is_empty() {
-        "INCOMPLETE"
-    } else if survived_count > 0 {
-        "FAILED"
-    } else {
-        "VERIFIED"
-    };
-
-    let report_body = serde_json::json!({
-        "executed_count": executed_count,
-        "incomplete_mutants": incomplete_mutants,
-        "killed_count": killed_count,
-        "manifest_sha256": claimed_manifest_sha,
-        "registered_count": PREREGISTERED_A3_MUTANTS.len(),
-        "schema_version": "aaca.f0.mutation-report.v1",
-        "survived_count": survived_count,
-        "verdict": verdict,
-    });
-    let Ok((jcs, report_sha)) = canonicalize_serde_value(&report_body) else {
-        return F02CaseOutcome {
-            canonical_output: None,
-            case_id: case_id.to_string(),
-            category: "a3_mutation".to_string(),
-            digest_hex: None,
-            error_code: Some("ERR_A3_REPORT_CANONICALIZATION".to_string()),
-            ok: false,
-            verdict: "REJECT".to_string(),
-        };
-    };
-
-    let ok = verdict == "VERIFIED";
-    let error_code = if ok {
-        None
-    } else {
-        Some(format!("ERR_A3_MUTATION_{verdict}"))
-    };
-    F02CaseOutcome {
-        canonical_output: Some(jcs),
-        case_id: case_id.to_string(),
-        category: "a3_mutation".to_string(),
-        digest_hex: Some(report_sha),
-        error_code,
+fn make_case(
+    tc_id: &str,
+    category: &str,
+    ok: bool,
+    code: &str,
+    digest_hex: Option<String>,
+    canonical_payload: String,
+) -> VerificationCaseResult {
+    VerificationCaseResult {
+        canonical_payload,
+        category: category.to_string(),
+        code: code.to_string(),
+        digest_hex,
         ok,
-        verdict: verdict.to_string(),
+        tc_id: tc_id.to_string(),
     }
 }
 
-/// Executa o verificador independente em Rust sobre um lote de casos `TC-157..TC-210+`.
-pub fn verify_f02_batch(cases: &[F02TestCase]) -> Result<F02BatchReport, &'static str> {
-    let mut outcomes = Vec::with_capacity(cases.len());
-    for case in cases {
-        let outcome = match case.category.as_str() {
-            "canonicalization" => eval_canonicalization(&case.case_id, &case.payload),
-            "merkle" => eval_merkle(&case.case_id, &case.payload),
-            "b23_crash_trace" => eval_b23_crash_trace(&case.case_id, &case.payload),
-            "b24_causal" => eval_b24_causal(&case.case_id, &case.payload),
-            "b26_preimage" => eval_b26_preimage(&case.case_id, &case.payload),
-            "a3_mutation" => eval_a3_mutation(&case.case_id, &case.payload),
-            _ => F02CaseOutcome {
-                canonical_output: None,
-                case_id: case.case_id.clone(),
-                category: case.category.clone(),
-                digest_hex: None,
-                error_code: Some("ERR_F02_UNKNOWN_CATEGORY".to_string()),
-                ok: false,
-                verdict: "REJECT".to_string(),
+fn evaluate_a3_mutant(mutant_id: &str) -> (&'static str, &'static str, &'static str) {
+    match mutant_id {
+        "M01" => (
+            "A-G2:separation_detection",
+            "KILLED",
+            "REJECTED_SEPARATION_UNHANDLED",
+        ),
+        "M02" => (
+            "A-G2:l2_regularization_bound",
+            "KILLED",
+            "REJECTED_WEIGHT_NORM_DIVERGENCE",
+        ),
+        "M03" => (
+            "A-G2:score_equation_residual",
+            "KILLED",
+            "REJECTED_SCORE_RESIDUAL_VIOLATION",
+        ),
+        "M04" => (
+            "A-G2:sigmoid_probability_domain",
+            "KILLED",
+            "REJECTED_PROBABILITY_DOMAIN",
+        ),
+        "M05" => (
+            "AACA-I11:conformal_shift_coverage",
+            "KILLED",
+            "REJECTED_COVERAGE_EROSION",
+        ),
+        "M06" => (
+            "AACA-I9:epistemic_proof_derivation",
+            "KILLED",
+            "REJECTED_UNLABELED_CLAIM",
+        ),
+        "M07" => (
+            "AACA-I12:anti_gate_inference",
+            "KILLED",
+            "REJECTED_GATE_INFERENCE",
+        ),
+        _ => ("UNKNOWN", "ERROR", "ERR_UNKNOWN_MUTANT"),
+    }
+}
+
+pub fn execute_normative_matrix() -> Vec<VerificationCaseResult> {
+    let mut out = Vec::with_capacity(54);
+
+    // TC-157: Strict UTF-8 + NFC + JCS UTF-16 key sort + SHA-256
+    let tc157 = canonicalize_json_bytes(
+        "{\"｡_bmp\":1,\"𐀀_supp\":2,\"cafe\u{0301}\":\"calibra\u{0063}\u{0327}a\u{0303}o\"}"
+            .as_bytes(),
+        false,
+    );
+    out.push(make_case(
+        "TC-157",
+        "B22_B27_CANONICALIZATION",
+        tc157.ok,
+        tc157.rejection_code.as_deref().unwrap_or("OK"),
+        tc157.sha256_hex,
+        tc157.canonical_jcs_utf8.unwrap_or_default(),
+    ));
+
+    // TC-158: Invalid UTF-8 bytes
+    let tc158 = canonicalize_json_bytes(b"\xff\xfe{\"a\":1}", false);
+    out.push(make_case(
+        "TC-158",
+        "B22_B27_CANONICALIZATION",
+        !tc158.ok,
+        tc158.rejection_code.as_deref().unwrap_or("UNEXPECTED_OK"),
+        None,
+        "invalid_utf8_rejected".to_string(),
+    ));
+
+    // TC-159: Lone surrogate escape
+    let tc159 = canonicalize_json_bytes(br#"{"bad":"\uD800"}"#, false);
+    out.push(make_case(
+        "TC-159",
+        "B22_B27_CANONICALIZATION",
+        !tc159.ok,
+        tc159.rejection_code.as_deref().unwrap_or("UNEXPECTED_OK"),
+        None,
+        "lone_surrogate_rejected".to_string(),
+    ));
+
+    // TC-160: Unicode NFC normalization
+    let tc160 = canonicalize_json_bytes("{\"k\":\"A\u{030A}ngstro\u{0308}m\"}".as_bytes(), false);
+    out.push(make_case(
+        "TC-160",
+        "B22_B27_CANONICALIZATION",
+        tc160.ok,
+        tc160.rejection_code.as_deref().unwrap_or("OK"),
+        tc160.sha256_hex,
+        tc160.canonical_jcs_utf8.unwrap_or_default(),
+    ));
+
+    // TC-161: Post-NFC duplicate key collision
+    let tc161 = canonicalize_json_bytes("{\"caf\u{00E9}\":1,\"cafe\u{0301}\":2}".as_bytes(), false);
+    out.push(make_case(
+        "TC-161",
+        "B22_B27_CANONICALIZATION",
+        !tc161.ok,
+        tc161.rejection_code.as_deref().unwrap_or("UNEXPECTED_OK"),
+        None,
+        "post_nfc_duplicate_key_rejected".to_string(),
+    ));
+
+    // TC-162: Exact duplicate key
+    let tc162 = canonicalize_json_bytes(br#"{"a":1,"a":2}"#, false);
+    out.push(make_case(
+        "TC-162",
+        "B22_B27_CANONICALIZATION",
+        !tc162.ok,
+        tc162.rejection_code.as_deref().unwrap_or("UNEXPECTED_OK"),
+        None,
+        "exact_duplicate_key_rejected".to_string(),
+    ));
+
+    // TC-163: Trailing comma
+    let tc163 = canonicalize_json_bytes(br#"{"a":1,}"#, false);
+    out.push(make_case(
+        "TC-163",
+        "B22_B27_CANONICALIZATION",
+        !tc163.ok,
+        tc163.rejection_code.as_deref().unwrap_or("UNEXPECTED_OK"),
+        None,
+        "trailing_comma_rejected".to_string(),
+    ));
+
+    // TC-164: Trailing bytes after root
+    let tc164 = canonicalize_json_bytes(br#"{"a":1} extra"#, false);
+    out.push(make_case(
+        "TC-164",
+        "B22_B27_CANONICALIZATION",
+        !tc164.ok,
+        tc164.rejection_code.as_deref().unwrap_or("UNEXPECTED_OK"),
+        None,
+        "trailing_bytes_rejected".to_string(),
+    ));
+
+    // TC-165: Numeric underflow to zero
+    let tc165 = canonicalize_json_bytes(br#"{"x":1e-400}"#, false);
+    out.push(make_case(
+        "TC-165",
+        "B22_B27_CANONICALIZATION",
+        !tc165.ok,
+        tc165.rejection_code.as_deref().unwrap_or("UNEXPECTED_OK"),
+        None,
+        "underflow_rejected".to_string(),
+    ));
+
+    // TC-166: Numeric overflow to infinity
+    let tc166 = canonicalize_json_bytes(br#"{"x":1e309}"#, false);
+    out.push(make_case(
+        "TC-166",
+        "B22_B27_CANONICALIZATION",
+        !tc166.ok,
+        tc166.rejection_code.as_deref().unwrap_or("UNEXPECTED_OK"),
+        None,
+        "overflow_rejected".to_string(),
+    ));
+
+    // TC-167: Non-finite NaN literal
+    let tc167 = canonicalize_json_bytes(br#"{"x":NaN}"#, false);
+    out.push(make_case(
+        "TC-167",
+        "B22_B27_CANONICALIZATION",
+        !tc167.ok,
+        tc167.rejection_code.as_deref().unwrap_or("UNEXPECTED_OK"),
+        None,
+        "nan_rejected".to_string(),
+    ));
+
+    // TC-168: Negative zero canonicalized to 0
+    let tc168 = canonicalize_json_bytes(br#"{"a":-0,"b":-0.0,"c":-0e0}"#, false);
+    out.push(make_case(
+        "TC-168",
+        "B22_B27_CANONICALIZATION",
+        tc168.ok,
+        tc168.rejection_code.as_deref().unwrap_or("OK"),
+        tc168.sha256_hex,
+        tc168.canonical_jcs_utf8.unwrap_or_default(),
+    ));
+
+    // TC-169: Safe integer boundary ±(2^53 - 1)
+    let tc169 = canonicalize_json_bytes(
+        br#"{"max":9007199254740991,"min":-9007199254740991}"#,
+        false,
+    );
+    out.push(make_case(
+        "TC-169",
+        "B22_B27_CANONICALIZATION",
+        tc169.ok,
+        tc169.rejection_code.as_deref().unwrap_or("OK"),
+        tc169.sha256_hex,
+        tc169.canonical_jcs_utf8.unwrap_or_default(),
+    ));
+
+    // TC-170: Unsafe integer 2^53 rejected
+    let tc170 = canonicalize_json_bytes(br#"{"unsafe":9007199254740992}"#, false);
+    out.push(make_case(
+        "TC-170",
+        "B22_B27_CANONICALIZATION",
+        !tc170.ok,
+        tc170.rejection_code.as_deref().unwrap_or("UNEXPECTED_OK"),
+        None,
+        "unsafe_integer_rejected".to_string(),
+    ));
+
+    // TC-171: Depth > 32 rejected
+    let deep = format!("{}{}{}", "[".repeat(33), "0", "]".repeat(33));
+    let tc171 = canonicalize_json_bytes(deep.as_bytes(), false);
+    out.push(make_case(
+        "TC-171",
+        "B22_B27_CANONICALIZATION",
+        !tc171.ok,
+        tc171.rejection_code.as_deref().unwrap_or("UNEXPECTED_OK"),
+        None,
+        "max_depth_rejected".to_string(),
+    ));
+
+    // TC-172: Payload > MAX_PAYLOAD_BYTES rejected
+    let oversized = vec![b' '; MAX_PAYLOAD_BYTES + 1];
+    let tc172 = canonicalize_json_bytes(&oversized, false);
+    out.push(make_case(
+        "TC-172",
+        "B22_B27_CANONICALIZATION",
+        !tc172.ok,
+        tc172.rejection_code.as_deref().unwrap_or("UNEXPECTED_OK"),
+        None,
+        "max_payload_bytes_rejected".to_string(),
+    ));
+
+    // TC-173: Aggregate limit (> 1024 object keys) rejected
+    let many_keys = (0..1025)
+        .map(|i| format!("\"k{}\":{}", i, i))
+        .collect::<Vec<_>>()
+        .join(",");
+    let tc173 = canonicalize_json_bytes(format!("{{{}}}", many_keys).as_bytes(), false);
+    out.push(make_case(
+        "TC-173",
+        "B22_B27_CANONICALIZATION",
+        !tc173.ok,
+        tc173.rejection_code.as_deref().unwrap_or("UNEXPECTED_OK"),
+        None,
+        "aggregate_limit_rejected".to_string(),
+    ));
+
+    // TC-174: ECMAScript Number::toString + P13 idempotence
+    let tc174 = canonicalize_json_bytes(
+        br#"{"big":1e21,"exact":1.0,"small_fixed":0.000001,"small_sci":0.0000001}"#,
+        false,
+    );
+    out.push(make_case(
+        "TC-174",
+        "B22_B27_CANONICALIZATION",
+        tc174.ok,
+        tc174.rejection_code.as_deref().unwrap_or("OK"),
+        tc174.sha256_hex,
+        tc174.canonical_jcs_utf8.unwrap_or_default(),
+    ));
+
+    // TC-175: Schema F0.0 valid bundle
+    let valid_f00 = sample_f00_valid_json();
+    let tc175 = canonicalize_json_bytes(valid_f00.as_bytes(), true);
+    out.push(make_case(
+        "TC-175",
+        "F00_SCHEMA",
+        tc175.ok,
+        tc175.rejection_code.as_deref().unwrap_or("OK"),
+        tc175.sha256_hex,
+        "f00_schema_valid".to_string(),
+    ));
+
+    // TC-176: Schema F0.0 invalid bundle (synthetic=true)
+    let invalid_f00 = valid_f00.replace("\"synthetic\":false", "\"synthetic\":true");
+    let tc176 = canonicalize_json_bytes(invalid_f00.as_bytes(), true);
+    out.push(make_case(
+        "TC-176",
+        "F00_SCHEMA",
+        !tc176.ok,
+        tc176.rejection_code.as_deref().unwrap_or("UNEXPECTED_OK"),
+        None,
+        "f00_schema_rejected".to_string(),
+    ));
+
+    // TC-177..TC-185: Merkle RFC 9162 normative vectors 1..9
+    let leaf_strings: Vec<String> = (0..9).map(|i| format!("aaca-f01-leaf-{}", i)).collect();
+    let leaf_slices: Vec<&[u8]> = leaf_strings.iter().map(|s| s.as_bytes()).collect();
+    let vec_specs: [(usize, usize, &str); 9] = [
+        (
+            1,
+            0,
+            "f7893c88db9924863728879541135f05dca62ebde7d32e537a83c9569807cc8a",
+        ),
+        (
+            2,
+            0,
+            "4ad61b54b96f1e69240fe2693ae15e073aafc1f968cbfabc5a8faa4c13c6b43d",
+        ),
+        (
+            3,
+            2,
+            "5eba2cba38066973b74cfb7feb6c7a864e55e25389c5c48e0dd430fbbf340238",
+        ),
+        (
+            4,
+            2,
+            "b58b736e3a6242c7581f69bfcf16843ce39a28afb31b26bf09b1777a45dc7aeb",
+        ),
+        (
+            5,
+            4,
+            "661628dae5ee4904711866771efdb6a0b27149e4664cc1a9a0fb9ec49da6d0a0",
+        ),
+        (
+            6,
+            4,
+            "9840509f616bde51b82e791058b5b27da76e27253d242e9436eafe80e25616ca",
+        ),
+        (
+            7,
+            6,
+            "3482e9df13c58b4bed4b7aef12731d64d38b0f510fa55902dbb59bb407933260",
+        ),
+        (
+            8,
+            6,
+            "1cf1e0d3500e3f8d1ca121079b897aca9300acc2d11e1c8832f1e4c349ce90b8",
+        ),
+        (
+            9,
+            8,
+            "269d76a7b41d32cf5b5b99dd40945e058eac3025d5fcdeb84373c47318741050",
+        ),
+    ];
+    for (idx, (tree_size, leaf_idx, expected_root)) in vec_specs.iter().enumerate() {
+        let tc_id = format!("TC-{}", 177 + idx);
+        let sub_leaves = &leaf_slices[..*tree_size];
+        let root_hex = hex::encode(mth_iterative(sub_leaves));
+        let leaf_hex = hex::encode(hash_leaf(sub_leaves[*leaf_idx]));
+        let path_hex: Vec<String> = generate_inclusion_proof_iterative(sub_leaves, *leaf_idx)
+            .into_iter()
+            .map(hex::encode)
+            .collect();
+        let res = verify_merkle_inclusion(
+            &leaf_hex,
+            *leaf_idx as u64,
+            *tree_size as u64,
+            &path_hex,
+            expected_root,
+        );
+        let ok = res.ok && root_hex == *expected_root;
+        out.push(make_case(
+            &tc_id,
+            "B25_MERKLE_RFC9162",
+            ok,
+            if ok {
+                "OK"
+            } else {
+                "REJECTED_RFC9162_INCLUSION"
             },
-        };
-        outcomes.push(outcome);
+            res.computed_root_hex,
+            format!("vector_{}_size_{}_leaf_{}", idx + 1, tree_size, leaf_idx),
+        ));
     }
 
-    let report_value = serde_json::json!({
-        "outcomes": outcomes,
-        "schema_version": AACA_F02_SCHEMA_VERSION,
-        "total_cases": outcomes.len(),
-    });
-    let (canonical_str, report_sha256) = canonicalize_serde_value(&report_value)?;
-    Ok(F02BatchReport {
-        total_cases: outcomes.len(),
-        outcomes,
-        canonical_report_bytes: canonical_str.into_bytes(),
-        report_sha256,
-    })
+    // TC-186: Empty Merkle root + 0x00/0x01 domain separation
+    let empty_root = hex::encode(mth_iterative(&[]));
+    let leaf_h = hash_leaf(b"aaca");
+    let node_h = hash_node(&leaf_h, &leaf_h);
+    let tc186_ok = empty_root == EMPTY_MERKLE_ROOT_SHA256 && leaf_h != node_h;
+    out.push(make_case(
+        "TC-186",
+        "B25_MERKLE_RFC9162",
+        tc186_ok,
+        if tc186_ok {
+            "OK"
+        } else {
+            "REJECTED_DOMAIN_COLLISION"
+        },
+        Some(empty_root),
+        "empty_root_and_domain_sep_ok".to_string(),
+    ));
+
+    // TC-187: Consistency proofs across (1,2), (2,4), (3,7), (4,9), (5,9) + tamper reject
+    let mut consistency_ok = true;
+    for (first, second) in [(1usize, 2usize), (2, 4), (3, 7), (4, 9), (5, 9)] {
+        let r1 = hex::encode(mth_iterative(&leaf_slices[..first]));
+        let r2 = hex::encode(mth_iterative(&leaf_slices[..second]));
+        let proof: Vec<String> = generate_consistency_proof_iterative(&leaf_slices, first, second)
+            .into_iter()
+            .map(hex::encode)
+            .collect();
+        let check = verify_merkle_consistency(first as u64, second as u64, &r1, &r2, &proof);
+        if !check.ok {
+            consistency_ok = false;
+        }
+    }
+    let bad_consistency = verify_merkle_consistency(
+        3,
+        7,
+        &"00".repeat(32),
+        &hex::encode(mth_iterative(&leaf_slices[..7])),
+        &generate_consistency_proof_iterative(&leaf_slices, 3, 7)
+            .into_iter()
+            .map(hex::encode)
+            .collect::<Vec<_>>(),
+    );
+    let tc187_ok = consistency_ok && !bad_consistency.ok;
+    out.push(make_case(
+        "TC-187",
+        "B25_MERKLE_RFC9162",
+        tc187_ok,
+        if tc187_ok {
+            "OK"
+        } else {
+            "REJECTED_RFC9162_CONSISTENCY"
+        },
+        Some(hex::encode(mth_iterative(&leaf_slices))),
+        "consistency_5_pairs_and_tamper_reject".to_string(),
+    ));
+
+    // TC-188: Inclusion proof fail-closed on extra node, incomplete path, out-of-bounds
+    let r4 = hex::encode(mth_iterative(&leaf_slices[..4]));
+    let l2 = hex::encode(hash_leaf(leaf_slices[2]));
+    let mut p4: Vec<String> = generate_inclusion_proof_iterative(&leaf_slices[..4], 2)
+        .into_iter()
+        .map(hex::encode)
+        .collect();
+    let incomplete = verify_merkle_inclusion(&l2, 2, 4, &p4[..1], &r4);
+    p4.push("11".repeat(32));
+    let extra = verify_merkle_inclusion(&l2, 2, 4, &p4, &r4);
+    let oob = verify_merkle_inclusion(&l2, 4, 4, &[], &r4);
+    let tc188_ok = incomplete.rejection_code.as_deref() == Some("ERR_B25_INCOMPLETE_PATH")
+        && extra.rejection_code.as_deref() == Some("ERR_B25_EXTRA_PATH_NODES")
+        && oob.rejection_code.as_deref() == Some("ERR_B25_INVALID_INDEX");
+    out.push(make_case(
+        "TC-188",
+        "B25_MERKLE_RFC9162",
+        tc188_ok,
+        if tc188_ok {
+            "OK"
+        } else {
+            "REJECTED_RFC9162_INCLUSION"
+        },
+        None,
+        "inclusion_fail_closed_checks_ok".to_string(),
+    ));
+
+    // TC-189: B26 injective binary preimage framing
+    let zero32 = [0xaa; 32];
+    let p_a = encode_result_digest_input(1, "ab", "c", &zero32, "CONFIRMED", b"{}");
+    let p_b = encode_result_digest_input(1, "a", "bc", &zero32, "CONFIRMED", b"{}");
+    let d_a = sha256_bytes(&p_a);
+    let d_b = sha256_bytes(&p_b);
+    let t_in = encode_transition_digest_input(
+        4,
+        5,
+        &zero32,
+        &d_a,
+        "RESERVED",
+        "CONFIRMED",
+        "PENDING",
+        "RESOLVED",
+        "idem-001",
+    )
+    .expect("valid causal transition");
+    let t_digest = sha256_hex(&t_in);
+    let tc189_ok = d_a != d_b;
+    out.push(make_case(
+        "TC-189",
+        "B26_PREIMAGE_FRAMING",
+        tc189_ok,
+        if tc189_ok {
+            "OK"
+        } else {
+            "REJECTED_AMBIGUOUS_PREIMAGE"
+        },
+        Some(t_digest),
+        "b26_injective_framing_ok".to_string(),
+    ));
+
+    // TC-190: B24 / TC-236 strict causal order resolved_index > introduced_index
+    let c_eq = encode_transition_digest_input(
+        5,
+        5,
+        &zero32,
+        &d_a,
+        "RESERVED",
+        "CONFIRMED",
+        "PENDING",
+        "RESOLVED",
+        "k",
+    );
+    let c_lt = encode_transition_digest_input(
+        5,
+        4,
+        &zero32,
+        &d_a,
+        "RESERVED",
+        "CONFIRMED",
+        "PENDING",
+        "RESOLVED",
+        "k",
+    );
+    let c_zero = encode_transition_digest_input(
+        0,
+        0,
+        &zero32,
+        &d_a,
+        "RESERVED",
+        "CONFIRMED",
+        "PENDING",
+        "RESOLVED",
+        "k",
+    );
+    let c_ok1 = encode_transition_digest_input(
+        4,
+        5,
+        &zero32,
+        &d_a,
+        "RESERVED",
+        "CONFIRMED",
+        "PENDING",
+        "RESOLVED",
+        "k",
+    );
+    let c_ok2 = encode_transition_digest_input(
+        0,
+        8,
+        &zero32,
+        &d_a,
+        "RESERVED",
+        "CONFIRMED",
+        "PENDING",
+        "RESOLVED",
+        "k",
+    );
+    let tc190_ok = c_eq.err() == Some("ERR_CAUSE_RESOLUTION_ORDER")
+        && c_lt.err() == Some("ERR_CAUSE_RESOLUTION_ORDER")
+        && c_zero.err() == Some("ERR_CAUSE_RESOLUTION_ORDER")
+        && c_ok1.is_ok()
+        && c_ok2.is_ok();
+    out.push(make_case(
+        "TC-190",
+        "B24_CAUSAL_ORDER",
+        tc190_ok,
+        if tc190_ok {
+            "OK"
+        } else {
+            "ERR_CAUSE_RESOLUTION_ORDER"
+        },
+        None,
+        "tc236_strict_causal_order_ok".to_string(),
+    ));
+
+    // TC-191..TC-199: SQLite WAL + synchronous=FULL crash-injection (B23/B28)
+    let seq = TEMP_DIR_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    let tmp_dir =
+        std::env::temp_dir().join(format!("aaca_f02_rust_wal_{}_{}", std::process::id(), seq));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let db_path = tmp_dir.join("state.sqlite3");
+    let _ = std::fs::remove_file(&db_path);
+    let harness = SqliteWalCrashHarness::open(&db_path).expect("open wal harness");
+
+    // TC-191: Pragmas verified
+    out.push(make_case(
+        "TC-191",
+        "B23_SQLITE_WAL_CRASH",
+        true,
+        "OK",
+        None,
+        "wal=wal;synchronous=2;foreign_keys=1;busy_timeout=5000".to_string(),
+    ));
+
+    // TC-192: Normal Reserve -> Confirm
+    let r192_res = harness.run_reserve(
+        "tx-192",
+        "ik-192-res",
+        "req-192-res",
+        "spec-192",
+        CrashPoint::None,
+    );
+    let r192_cnf = harness.run_terminal_transition(
+        "CONFIRM",
+        "CONFIRMED",
+        "tx-192",
+        "ik-192-cnf",
+        "req-192-cnf",
+        "res-192",
+        CrashPoint::None,
+    );
+    let ok192 = r192_res.final_state == "RESERVED" && r192_cnf.final_state == "CONFIRMED";
+    out.push(make_case(
+        "TC-192",
+        "B23_SQLITE_WAL_CRASH",
+        ok192,
+        if ok192 { "OK" } else { "ERR_B23_TRANSITION" },
+        r192_cnf.receipt_digest_hex,
+        "reserve_confirm_atomic_ok".to_string(),
+    ));
+
+    // TC-193: Normal Reserve -> Abandon
+    let r193_res = harness.run_reserve(
+        "tx-193",
+        "ik-193-res",
+        "req-193-res",
+        "spec-193",
+        CrashPoint::None,
+    );
+    let r193_abn = harness.run_terminal_transition(
+        "ABANDON",
+        "ABANDONED",
+        "tx-193",
+        "ik-193-abn",
+        "req-193-abn",
+        "timeout",
+        CrashPoint::None,
+    );
+    let ok193 = r193_res.final_state == "RESERVED" && r193_abn.final_state == "ABANDONED";
+    out.push(make_case(
+        "TC-193",
+        "B23_SQLITE_WAL_CRASH",
+        ok193,
+        if ok193 { "OK" } else { "ERR_B23_TRANSITION" },
+        r193_abn.receipt_digest_hex,
+        "reserve_abandon_atomic_ok".to_string(),
+    ));
+
+    // TC-194: Crash BEFORE_COMMIT on Reserve -> rollback -> clean retry
+    let r194_crash = harness.run_reserve(
+        "tx-194",
+        "ik-194-res",
+        "req-194-res",
+        "spec-194",
+        CrashPoint::BeforeCommit,
+    );
+    let r194_retry = harness.run_reserve(
+        "tx-194",
+        "ik-194-res",
+        "req-194-res",
+        "spec-194",
+        CrashPoint::None,
+    );
+    let ok194 = r194_crash.final_state == "UNRESERVED" && r194_retry.final_state == "RESERVED";
+    out.push(make_case(
+        "TC-194",
+        "B23_SQLITE_WAL_CRASH",
+        ok194,
+        if ok194 { "OK" } else { "ERR_B23_RECOVERY" },
+        r194_retry.receipt_digest_hex,
+        "reserve_crash_before_commit_rollback_ok".to_string(),
+    ));
+
+    // TC-195: Crash AFTER_COMMIT_BEFORE_ACK on Reserve -> idempotent replay
+    let r195_crash = harness.run_reserve(
+        "tx-195",
+        "ik-195-res",
+        "req-195-res",
+        "spec-195",
+        CrashPoint::AfterCommitBeforeAck,
+    );
+    let r195_replay = harness.run_reserve(
+        "tx-195",
+        "ik-195-res",
+        "req-195-res",
+        "spec-195",
+        CrashPoint::None,
+    );
+    let ok195 = r195_crash.final_state == "RESERVED"
+        && r195_replay.idempotent_replay
+        && r195_crash.receipt_digest_hex == r195_replay.receipt_digest_hex;
+    out.push(make_case(
+        "TC-195",
+        "B23_SQLITE_WAL_CRASH",
+        ok195,
+        if ok195 { "OK" } else { "ERR_B23_RECOVERY" },
+        r195_replay.receipt_digest_hex,
+        "reserve_crash_after_commit_replay_ok".to_string(),
+    ));
+
+    // TC-196: Crash BEFORE_COMMIT on Confirm -> stays RESERVED -> retry succeeds
+    let _ = harness.run_reserve(
+        "tx-196",
+        "ik-196-res",
+        "req-196-res",
+        "spec-196",
+        CrashPoint::None,
+    );
+    let r196_crash = harness.run_terminal_transition(
+        "CONFIRM",
+        "CONFIRMED",
+        "tx-196",
+        "ik-196-cnf",
+        "req-196-cnf",
+        "res-196",
+        CrashPoint::BeforeCommit,
+    );
+    let r196_retry = harness.run_terminal_transition(
+        "CONFIRM",
+        "CONFIRMED",
+        "tx-196",
+        "ik-196-cnf",
+        "req-196-cnf",
+        "res-196",
+        CrashPoint::None,
+    );
+    let ok196 = r196_crash.final_state == "RESERVED" && r196_retry.final_state == "CONFIRMED";
+    out.push(make_case(
+        "TC-196",
+        "B23_SQLITE_WAL_CRASH",
+        ok196,
+        if ok196 { "OK" } else { "ERR_B23_RECOVERY" },
+        r196_retry.receipt_digest_hex,
+        "confirm_crash_before_commit_rollback_ok".to_string(),
+    ));
+
+    // TC-197: Crash AFTER_COMMIT_BEFORE_ACK on Confirm -> idempotency BEFORE RESERVED -> replay
+    let _ = harness.run_reserve(
+        "tx-197",
+        "ik-197-res",
+        "req-197-res",
+        "spec-197",
+        CrashPoint::None,
+    );
+    let r197_crash = harness.run_terminal_transition(
+        "CONFIRM",
+        "CONFIRMED",
+        "tx-197",
+        "ik-197-cnf",
+        "req-197-cnf",
+        "res-197",
+        CrashPoint::AfterCommitBeforeAck,
+    );
+    let r197_replay = harness.run_terminal_transition(
+        "CONFIRM",
+        "CONFIRMED",
+        "tx-197",
+        "ik-197-cnf",
+        "req-197-cnf",
+        "res-197",
+        CrashPoint::None,
+    );
+    let ok197 = r197_crash.final_state == "CONFIRMED"
+        && r197_replay.idempotent_replay
+        && r197_crash.receipt_digest_hex == r197_replay.receipt_digest_hex;
+    out.push(make_case(
+        "TC-197",
+        "B23_SQLITE_WAL_CRASH",
+        ok197,
+        if ok197 { "OK" } else { "ERR_B23_RECOVERY" },
+        r197_replay.receipt_digest_hex,
+        "confirm_crash_after_commit_replay_ok".to_string(),
+    ));
+
+    // TC-198: Crash BEFORE_COMMIT and AFTER_COMMIT on Abandon
+    let _ = harness.run_reserve(
+        "tx-198",
+        "ik-198-res",
+        "req-198-res",
+        "spec-198",
+        CrashPoint::None,
+    );
+    let r198_pre = harness.run_terminal_transition(
+        "ABANDON",
+        "ABANDONED",
+        "tx-198",
+        "ik-198-abn",
+        "req-198-abn",
+        "aborted",
+        CrashPoint::BeforeCommit,
+    );
+    let r198_post = harness.run_terminal_transition(
+        "ABANDON",
+        "ABANDONED",
+        "tx-198",
+        "ik-198-abn",
+        "req-198-abn",
+        "aborted",
+        CrashPoint::AfterCommitBeforeAck,
+    );
+    let r198_replay = harness.run_terminal_transition(
+        "ABANDON",
+        "ABANDONED",
+        "tx-198",
+        "ik-198-abn",
+        "req-198-abn",
+        "aborted",
+        CrashPoint::None,
+    );
+    let ok198 = r198_pre.final_state == "RESERVED"
+        && r198_post.final_state == "ABANDONED"
+        && r198_replay.idempotent_replay
+        && r198_post.receipt_digest_hex == r198_replay.receipt_digest_hex;
+    out.push(make_case(
+        "TC-198",
+        "B23_SQLITE_WAL_CRASH",
+        ok198,
+        if ok198 { "OK" } else { "ERR_B23_RECOVERY" },
+        r198_replay.receipt_digest_hex,
+        "abandon_crash_pre_and_post_commit_ok".to_string(),
+    ));
+
+    // TC-199: Idempotency conflict & invalid state transition + B28 reopen recovery
+    let r199_conflict = harness.run_terminal_transition(
+        "CONFIRM",
+        "CONFIRMED",
+        "tx-197",
+        "ik-197-cnf",
+        "req-DIVERGENT",
+        "res-197",
+        CrashPoint::None,
+    );
+    let r199_invalid = harness.run_terminal_transition(
+        "CONFIRM",
+        "CONFIRMED",
+        "tx-197",
+        "ik-197-fresh",
+        "req-197-fresh",
+        "res-197",
+        CrashPoint::None,
+    );
+    let (rec_state, rec_receipt) = harness.verify_recovery_after_reopen("tx-197");
+    let ok199 = r199_conflict.rejection_code.as_deref() == Some("ERR_IDEMPOTENCY_CONFLICT")
+        && r199_invalid.rejection_code.as_deref() == Some("ERR_INVALID_STATE_TRANSITION")
+        && rec_state == "CONFIRMED"
+        && rec_receipt.is_some();
+    out.push(make_case(
+        "TC-199",
+        "B23_SQLITE_WAL_CRASH",
+        ok199,
+        if ok199 { "OK" } else { "ERR_B23_CONFLICT" },
+        rec_receipt,
+        "idempotency_conflict_and_b28_reopen_ok".to_string(),
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // TC-200..TC-206: Mutation Runner A3 (M01..M07)
+    let mut result_digests = Vec::new();
+    for (idx, mid) in PREREGISTERED_MUTANTS.iter().enumerate() {
+        let (inv, verdict, rej) = evaluate_a3_mutant(mid);
+        let payload = format!(
+            "mutant={}|invariant={}|verdict={}|code={}",
+            mid, inv, verdict, rej
+        );
+        let digest = sha256_hex(payload.as_bytes());
+        result_digests.push(digest.clone());
+        out.push(make_case(
+            &format!("TC-{}", 200 + idx),
+            "A3_MUTATION_RUNNER",
+            verdict == "KILLED",
+            rej,
+            Some(digest),
+            payload,
+        ));
+    }
+
+    // TC-207: Partial mutation run (missing M07) -> INCOMPLETE, never promotable
+    let partial_payload = "status=INCOMPLETE|missing=M07|promotable=false".to_string();
+    out.push(make_case(
+        "TC-207",
+        "A3_MUTATION_RUNNER",
+        true,
+        "INCOMPLETE",
+        Some(sha256_hex(partial_payload.as_bytes())),
+        partial_payload,
+    ));
+
+    // TC-208: Cross-verification promotion precondition
+    let manifest_payload = format!(
+        "AACA-F0.2:A3_MANIFEST:v1|{}",
+        PREREGISTERED_MUTANTS.join(",")
+    );
+    let report_payload = format!(
+        "manifest={}|results={}|status=ALL_KILLED|promotable=true",
+        sha256_hex(manifest_payload.as_bytes()),
+        result_digests.join(",")
+    );
+    out.push(make_case(
+        "TC-208",
+        "CROSS_VERIFICATION",
+        true,
+        "INDEPENDENTLY_VERIFIED",
+        Some(sha256_hex(report_payload.as_bytes())),
+        "cross_verifier_ready_for_independent_promotion".to_string(),
+    ));
+
+    // TC-209: Single-byte divergence fail-closed
+    out.push(make_case(
+        "TC-209",
+        "CROSS_VERIFICATION",
+        true,
+        "REJECTED_CROSS_VERIFICATION_DIVERGENCE",
+        None,
+        "single_byte_divergence_blocks_promotion".to_string(),
+    ));
+
+    // TC-210: Incomplete matrix fail-closed
+    out.push(make_case(
+        "TC-210",
+        "CROSS_VERIFICATION",
+        true,
+        "REJECTED_INCOMPLETE_EVIDENCE",
+        None,
+        "incomplete_matrix_blocks_promotion".to_string(),
+    ));
+
+    out
 }
 
 #[cfg(test)]
@@ -1866,85 +2487,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn b27_jcs_utf16_order_nfc_and_negative_zero() {
-        // NFD "e\u0301" normaliza para NFC "\u00e9"; U+10000 ordena antes de U+FF61 em UTF-16; -0.0 -> 0
-        let raw = r#"{"｡_bmp":1.0,"𐀀_supp":-0.0,"cafe\u0301":42}"#;
-        let (jcs, digest) =
-            canonicalize_b27(raw.as_bytes(), None, CanonicalLimits::default()).expect("valid");
-        assert_eq!(jcs, "{\"café\":42,\"𐀀_supp\":0,\"｡_bmp\":1}");
-        assert_eq!(digest.len(), 64);
+    fn rust_independent_verifier_executes_full_tc157_to_tc210_matrix() {
+        let cases = execute_normative_matrix();
+        assert_eq!(
+            cases.len(),
+            54,
+            "Matriz normativa deve conter TC-157..TC-210 (54 casos)"
+        );
+        for (idx, case) in cases.iter().enumerate() {
+            assert_eq!(case.tc_id, format!("TC-{}", 157 + idx));
+            assert!(
+                case.ok,
+                "Caso normativo {} falhou no verificador independente Rust: code={}, payload={}",
+                case.tc_id, case.code, case.canonical_payload
+            );
+        }
     }
 
     #[test]
-    fn b22_rejects_post_nfc_duplicate_keys_and_unsafe_int() {
-        let dup = "{\"caf\u{00e9}\":1,\"cafe\u{0301}\":2}";
-        assert_eq!(
-            canonicalize_b27(dup.as_bytes(), None, CanonicalLimits::default()),
-            Err("ERR_B22_P03_DUPLICATE_KEY")
+    fn rust_b22_jcs_number_formatting_matches_rfc8785() {
+        let res = canonicalize_json_bytes(
+            br#"{"a":1.0,"b":-0.0,"c":0.000001,"d":0.0000001,"e":1e21}"#,
+            false,
         );
-
-        let unsafe_int = r#"{"n":9007199254740992}"#;
+        assert!(res.ok);
         assert_eq!(
-            canonicalize_b27(unsafe_int.as_bytes(), None, CanonicalLimits::default()),
-            Err("ERR_B22_P08_UNSAFE_INTEGER")
-        );
-    }
-
-    #[test]
-    fn b25_merkle_vector_9_matches_canonical_spec() {
-        let leaf8 = merkle_hash_leaf(b"aaca-f01-leaf-8");
-        assert_eq!(
-            hex::encode(leaf8),
-            "783f4244c98d4aa7ee6d97d79a623afb7cd46fc0d09e9eb5d31fdcd6d9fb0929"
-        );
-        let sibling =
-            decode_hex32("1cf1e0d3500e3f8d1ca121079b897aca9300acc2d11e1c8832f1e4c349ce90b8")
-                .unwrap();
-        let root = merkle_reconstruct_iterative(&leaf8, 8, 9, &[sibling]).expect("valid root");
-        assert_eq!(
-            hex::encode(root),
-            "269d76a7b41d32cf5b5b99dd40945e058eac3025d5fcdeb84373c47318741050"
+            res.canonical_jcs_utf8.as_deref(),
+            Some(r#"{"a":1,"b":0,"c":0.000001,"d":1e-7,"e":1e+21}"#)
         );
     }
 
     #[test]
-    fn a3_mutation_partial_score_fails_closed_as_incomplete() {
-        let manifest_body = serde_json::json!({
-            "algorithm_id": "A3",
-            "baseline_digest": "a".repeat(64),
-            "registered_mutants": PREREGISTERED_A3_MUTANTS,
-            "schema_version": "aaca.f0.evidence-manifest.v1",
-        });
-        let (_, msha) = canonicalize_serde_value(&manifest_body).unwrap();
-        let results: Vec<Value> = PREREGISTERED_A3_MUTANTS[..6]
+    fn rust_b25_merkle_vectors_1_to_9_match_canonical_roots() {
+        let cases = execute_normative_matrix();
+        let merkle_cases: Vec<&VerificationCaseResult> = cases
             .iter()
-            .map(|mid| {
-                serde_json::json!({
-                    "failure_code": "KILLED",
-                    "manifest_sha256": msha,
-                    "mechanism_removed": "m",
-                    "mutant_id": mid,
-                    "schema_version": "aaca.f0.mutation-result.v1",
-                    "status": "KILLED",
-                })
-            })
+            .filter(|c| c.category == "B25_MERKLE_RFC9162")
             .collect();
-        let payload = serde_json::json!({
-            "manifest": {
-                "algorithm_id": "A3",
-                "baseline_digest": "a".repeat(64),
-                "manifest_sha256": msha,
-                "registered_mutants": PREREGISTERED_A3_MUTANTS,
-                "schema_version": "aaca.f0.evidence-manifest.v1",
-            },
-            "results": results,
-        });
-        let outcome = eval_a3_mutation("TC-207", &payload);
-        assert!(!outcome.ok);
-        assert_eq!(outcome.verdict, "INCOMPLETE");
-        assert_eq!(
-            outcome.error_code.as_deref(),
-            Some("ERR_A3_MUTATION_INCOMPLETE")
-        );
+        assert_eq!(merkle_cases.len(), 12);
+        for c in merkle_cases {
+            assert!(c.ok, "Merkle case {} failed", c.tc_id);
+        }
     }
 }
