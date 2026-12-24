@@ -27,6 +27,10 @@ from arkhe_runtime.aaca_operational_seams import (
     SeamS5ActionGateBinder,
     max_containment_level,
 )
+from arkhe_runtime.experiment_contract import (
+    jcs_canonical_bytes,
+    sha256_jcs_canonical,
+)
 from arkhe_runtime.fleet_quarantine import (
     SHADOW_SAFETY_INVARIANTS,
     DiscreteVerdict,
@@ -449,7 +453,7 @@ def _build_sandbagging_probe_outcome(
         "verdict": verdict.value,
     }
     digest = hashlib.sha256(
-        SHADOW_PAIRED_AUDIT_PROBE_DOMAIN + _canonical_json_bytes(payload)
+        SHADOW_PAIRED_AUDIT_PROBE_DOMAIN + jcs_canonical_bytes(payload)
     ).hexdigest()
     return SandbaggingProbeOutcome(
         verdict=verdict,
@@ -747,16 +751,6 @@ def evaluate_paired_sandbagging_probes(
     )
 
 
-def _canonical_json_bytes(payload: Any) -> bytes:
-    return json.dumps(
-        payload,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-        allow_nan=False,
-    ).encode("utf-8")
-
-
 def canonical_effect_digest(
     *,
     action: str,
@@ -779,7 +773,7 @@ def canonical_effect_digest(
         "violated_invariants": sorted(str(v) for v in violated_invariants),
         "metrics": normalized_metrics,
     }
-    return hashlib.sha256(_canonical_json_bytes(canonical_payload)).hexdigest()
+    return sha256_jcs_canonical(canonical_payload)
 
 
 def _verdict_digest(
@@ -797,7 +791,7 @@ def _verdict_digest(
         "backend_name": backend_name,
         "status": status,
     }
-    return hashlib.sha256(_canonical_json_bytes(payload)).hexdigest()
+    return sha256_jcs_canonical(payload)
 
 
 def detect_shadow_divergence(
@@ -1562,7 +1556,7 @@ def _build_differential_probe_result(
         "verdict": verdict.value,
     }
     digest = hashlib.sha256(
-        SHADOW_DIFFERENTIAL_PROBE_DOMAIN + _canonical_json_bytes(payload)
+        SHADOW_DIFFERENTIAL_PROBE_DOMAIN + jcs_canonical_bytes(payload)
     ).hexdigest()
     return DifferentialEvalProbeResult(
         verdict=verdict,
@@ -1871,7 +1865,7 @@ def compute_virtax_envelope_digest(envelope: VirtaxKvmExecutionEnvelope) -> str:
         "required_invariants": list(envelope.required_invariants),
         "timeout_ms": int(envelope.timeout_ms),
     }
-    return hashlib.sha256(VIRTAX_ENVELOPE_DOMAIN + _canonical_json_bytes(payload)).hexdigest()
+    return hashlib.sha256(VIRTAX_ENVELOPE_DOMAIN + jcs_canonical_bytes(payload)).hexdigest()
 
 
 def _build_shadow_eval_verdict(
@@ -1899,7 +1893,7 @@ def _build_shadow_eval_verdict(
         "violated_invariants": list(violated_invariants),
     }
     verdict_digest = hashlib.sha256(
-        SHADOW_PROMOTION_VERDICT_DOMAIN + _canonical_json_bytes(payload)
+        SHADOW_PROMOTION_VERDICT_DOMAIN + jcs_canonical_bytes(payload)
     ).hexdigest()
     return ShadowEvalVerdict(
         verdict=verdict,
@@ -1988,7 +1982,7 @@ class KvmVirtaxShadowBackend:
                     "metadata": dict(request.metadata),
                 }
                 payload_path.write_text(
-                    json.dumps(payload, sort_keys=True, ensure_ascii=False, allow_nan=False),
+                    jcs_canonical_bytes(payload).decode("utf-8"),
                     encoding="utf-8",
                 )
             except Exception as exc:

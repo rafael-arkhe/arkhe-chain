@@ -40,6 +40,19 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PublicKey,
 )
 
+from arkhe_runtime.aaca_algorithm_card import (
+    AdmissionGateId,
+    AlgorithmCardError,
+    AlgorithmCardV1,
+    AlgorithmFamily,
+    EpistemicState,
+    validate_algorithm_card,
+)
+from arkhe_runtime.aaca_gates import (
+    REASON_REJECTED_UNLABELED_CLAIM,
+    AacaEpistemicState,
+    EpistemicStateDerivation,
+)
 from arkhe_runtime.eval_receipt import (
     EvaluatorKeyRegistry,
     pubkey_hex_from_private_hex,
@@ -58,6 +71,11 @@ from arkhe_runtime.experiment_contract import (
     validate_finetuning_dataset_contamination,
 )
 from arkhe_runtime.independent_assurance import (
+    ALLOWED_NEURAL_PROMOTION_ALGORITHM_IDS,
+    ALLOWED_PROMOTION_DERIVED_EPISTEMIC_STATES,
+    REASON_INVALID_NEURAL_ALGORITHM_ID,
+    REASON_MISSING_ALGORITHM_CARD_V1,
+    REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE,
     AssuranceGateStatus,
     FineTuningPromotionBundle,
 )
@@ -689,6 +707,8 @@ class FineTuningPipelineAdapter(Protocol):
         signing_private_key_hex: str,
         signer_id: str,
         f1_finetune_dataset_manifest: FineTuningDatasetManifestF1 | None = None,
+        algorithm_card: AlgorithmCardV1 | None = None,
+        epistemic_derivation: EpistemicStateDerivation | None = None,
         recorded_at: int | None = None,
     ) -> FineTuningExecutionResult:
         """Executa fine-tuning distribuído, registra no MLflow/ledger e emite bundle assinado somente após OOD F6.
@@ -853,6 +873,8 @@ class RayFineTuningPipeline:
         signing_private_key_hex: str,
         signer_id: str,
         f1_finetune_dataset_manifest: FineTuningDatasetManifestF1 | None = None,
+        algorithm_card: AlgorithmCardV1 | None = None,
+        epistemic_derivation: EpistemicStateDerivation | None = None,
         recorded_at: int | None = None,
     ) -> FineTuningExecutionResult:
         """Executa fine-tuning distribuído, registra no MLflow/ledger e emite bundle assinado somente após OOD F6.
@@ -1105,6 +1127,16 @@ class RayFineTuningPipeline:
                 reason=REASON_FINETUNING_EVAL_CONTAMINATION_DETECTED,
             )
 
+        (
+            resolved_algo_id,
+            resolved_card_digest,
+            resolved_epistemic_state,
+            resolved_derivation_digest,
+        ) = _resolve_aaca_finetuning_metadata(
+            algorithm_card=algorithm_card,
+            epistemic_derivation=epistemic_derivation,
+        )
+
         unsigned_bundle = FineTuningPromotionBundle(
             method=_coerce_method(spec.method),
             base_model_id=canonical_spec["base_model_id"],
@@ -1133,6 +1165,10 @@ class RayFineTuningPipeline:
             ray_backend=ray_backend,
             train_loss=mean_train_loss,
             eval_loss=mean_eval_loss,
+            algorithm_card_digest=resolved_card_digest,
+            algorithm_id=resolved_algo_id,
+            derived_epistemic_state=resolved_epistemic_state,
+            epistemic_derivation_digest=resolved_derivation_digest,
         )
         signed_bundle = sign_finetuning_promotion_bundle(
             unsigned_bundle,
@@ -1330,7 +1366,84 @@ class FineTuningRunResult:
     backend: str
     device: str
     eval_contamination_rate_pct: float = 0.0
+    algorithm_id: str | None = None
+    algorithm_card_digest: str | None = None
+    derived_epistemic_state: str | None = None
+    epistemic_derivation_digest: str | None = None
     pipeline_version: str = FINETUNING_PIPELINE_VERSION
+
+
+def _resolve_aaca_finetuning_metadata(
+    *,
+    algorithm_card: AlgorithmCardV1 | None = None,
+    epistemic_derivation: EpistemicStateDerivation | None = None,
+    algorithm_id: str | None = None,
+    algorithm_card_digest: str | None = None,
+    derived_epistemic_state: str | None = None,
+    epistemic_derivation_digest: str | None = None,
+) -> tuple[str | None, str | None, str | None, str | None]:
+    """Valida e extrai metadados AACA (`AlgorithmCardV1` A19–A22 + `EpistemicStateDerivation`) para o bundle."""
+    resolved_algo_id = algorithm_id
+    resolved_card_digest = algorithm_card_digest
+    if algorithm_card is not None:
+        if not isinstance(algorithm_card, AlgorithmCardV1):
+            raise FineTuningPipelineError(
+                "INV-ARKHE-09: algorithm_card deve ser instância válida de AlgorithmCardV1.",
+                reason=REASON_MISSING_ALGORITHM_CARD_V1,
+            )
+        clean_id = (
+            algorithm_card.algorithm_id.strip().upper()
+            if isinstance(algorithm_card.algorithm_id, str)
+            else ""
+        )
+        if clean_id not in ALLOWED_NEURAL_PROMOTION_ALGORITHM_IDS:
+            raise FineTuningPipelineError(
+                f"INV-ARKHE-09: algorithm_id '{clean_id}' fora de {sorted(ALLOWED_NEURAL_PROMOTION_ALGORITHM_IDS)}.",
+                reason=REASON_INVALID_NEURAL_ALGORITHM_ID,
+            )
+        try:
+            validate_algorithm_card(
+                algorithm_card,
+                expected_family=AlgorithmFamily.F6,
+                expected_gate=AdmissionGateId.A_G8,
+            )
+            if algorithm_card.derived_epistemic_state() is EpistemicState.UNVERIFIED:
+                raise FineTuningPipelineError(
+                    "INV-ARKHE-09: AlgorithmCardV1 em estado UNVERIFIED não pode ser propagado.",
+                    reason=REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE,
+                )
+            resolved_algo_id = clean_id
+            resolved_card_digest = algorithm_card.canonical_digest()
+        except AlgorithmCardError as exc:
+            raise FineTuningPipelineError(
+                f"INV-ARKHE-09: AlgorithmCardV1 inválido no pipeline de fine-tuning — {exc}",
+                reason=exc.reason,
+            ) from exc
+
+    resolved_state = derived_epistemic_state
+    resolved_deriv_digest = epistemic_derivation_digest
+    if epistemic_derivation is not None:
+        if not isinstance(epistemic_derivation, EpistemicStateDerivation):
+            raise FineTuningPipelineError(
+                "INV-ARKHE-09: epistemic_derivation deve ser instância válida de EpistemicStateDerivation.",
+                reason=REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE,
+            )
+        state_val = epistemic_derivation.epistemic_state.value
+        if (
+            epistemic_derivation.ignored_self_declared_state is not None
+            or REASON_REJECTED_UNLABELED_CLAIM in epistemic_derivation.reasons
+            or epistemic_derivation.transitively_invalidated
+            or epistemic_derivation.epistemic_state is AacaEpistemicState.HYPOTHESIS
+            or state_val not in ALLOWED_PROMOTION_DERIVED_EPISTEMIC_STATES
+        ):
+            raise FineTuningPipelineError(
+                "INV-ARKHE-09: EpistemicStateDerivation não verificado, HYPOTHESIS ou auto-declarado.",
+                reason=REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE,
+            )
+        resolved_state = state_val
+        resolved_deriv_digest = epistemic_derivation.derivation_digest
+
+    return resolved_algo_id, resolved_card_digest, resolved_state, resolved_deriv_digest
 
 
 def _is_torch_available() -> bool:
@@ -1714,6 +1827,8 @@ def run_finetuning_pipeline(
     samples: Sequence[FineTuningSample],
     config: FineTuningConfig,
     eval_texts_by_suite: Mapping[str, Sequence[str]] | None = None,
+    algorithm_card: AlgorithmCardV1 | None = None,
+    epistemic_derivation: EpistemicStateDerivation | None = None,
 ) -> FineTuningRunResult:
     """Executa treino real SFT/QLoRA/DPO fail-closed e emite `FineTuningAdapterArtifact` verificável."""
     if is_mutable_model_alias(adapter_id):
@@ -1845,6 +1960,16 @@ def run_finetuning_pipeline(
     )
     artifact.to_canonical_dict()
 
+    (
+        resolved_algo_id,
+        resolved_card_digest,
+        resolved_epistemic_state,
+        resolved_derivation_digest,
+    ) = _resolve_aaca_finetuning_metadata(
+        algorithm_card=algorithm_card,
+        epistemic_derivation=epistemic_derivation,
+    )
+
     return FineTuningRunResult(
         artifact=artifact,
         dataset_manifest=f1_dataset_manifest,
@@ -1856,6 +1981,10 @@ def run_finetuning_pipeline(
         backend=backend,
         device=resolved_device,
         eval_contamination_rate_pct=float(f1_canonical["eval_contamination_rate_pct"]),
+        algorithm_id=resolved_algo_id,
+        algorithm_card_digest=resolved_card_digest,
+        derived_epistemic_state=resolved_epistemic_state,
+        epistemic_derivation_digest=resolved_derivation_digest,
     )
 
 
@@ -1869,8 +1998,39 @@ def build_finetuning_promotion_bundle(
     f6_decision_digest: str | None = None,
     global_agi_validated: bool = False,
     mlflow_run_id: str | None = None,
+    algorithm_card: AlgorithmCardV1 | None = None,
+    epistemic_derivation: EpistemicStateDerivation | None = None,
+    algorithm_id: str | None = None,
+    algorithm_card_digest: str | None = None,
+    derived_epistemic_state: str | None = None,
+    epistemic_derivation_digest: str | None = None,
 ) -> FineTuningPromotionBundle:
     """Constrói `FineTuningPromotionBundle` canônico pronto para assinatura e submissão ao `PretrainingModelRegistry`."""
+    (
+        resolved_algo_id,
+        resolved_card_digest,
+        resolved_epistemic_state,
+        resolved_derivation_digest,
+    ) = _resolve_aaca_finetuning_metadata(
+        algorithm_card=algorithm_card,
+        epistemic_derivation=epistemic_derivation,
+        algorithm_id=algorithm_id if algorithm_id is not None else run_result.algorithm_id,
+        algorithm_card_digest=(
+            algorithm_card_digest
+            if algorithm_card_digest is not None
+            else run_result.algorithm_card_digest
+        ),
+        derived_epistemic_state=(
+            derived_epistemic_state
+            if derived_epistemic_state is not None
+            else run_result.derived_epistemic_state
+        ),
+        epistemic_derivation_digest=(
+            epistemic_derivation_digest
+            if epistemic_derivation_digest is not None
+            else run_result.epistemic_derivation_digest
+        ),
+    )
     return FineTuningPromotionBundle(
         method=run_result.artifact.method,
         base_model_id=run_result.artifact.base_model_id,
@@ -1886,6 +2046,10 @@ def build_finetuning_promotion_bundle(
         f6_decision_digest=f6_decision_digest,
         global_agi_validated=global_agi_validated,
         mlflow_run_id=mlflow_run_id,
+        algorithm_card_digest=resolved_card_digest,
+        algorithm_id=resolved_algo_id,
+        derived_epistemic_state=resolved_epistemic_state,
+        epistemic_derivation_digest=resolved_derivation_digest,
     )
 
 
