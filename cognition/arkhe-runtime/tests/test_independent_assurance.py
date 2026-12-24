@@ -4767,6 +4767,7 @@ def test_pretraining_promotion_rejects_missing_or_disguised_hybrid_expressivity_
         ModelArtifactManifest,
         ModelArtifactManifestError,
         ModelRegistryLifecycleError,
+        NegativeBenchmarkReport,
         PretrainingArchitectureMetadata,
         PretrainingScaleTier,
         QatProfileMetadata,
@@ -5015,6 +5016,7 @@ def test_pretraining_promotion_rejects_missing_or_disguised_hybrid_expressivity_
             arch_contract_digest=_hex64("3"),
             tokenizer_digest=tokenizer_digest,
             seed=42,
+            expressivity_class=ExpressivityClass.TC0,
         ),
         private_key_hex=signer_priv,
         signer_id="arch-g1-signer",
@@ -5046,6 +5048,18 @@ def test_pretraining_promotion_rejects_missing_or_disguised_hybrid_expressivity_
         "f4_forecast": f4_forecast,
         "f6_decision": f6_decision,
     }
+    valid_neg_report = NegativeBenchmarkReport(
+        benchmark_id="neg-bench-arch-g1-s5-v1",
+        expressivity_class=ExpressivityClass.TC0,
+        task_family="permutation_composition",
+        permutation_group_order=5,
+        sequence_length=32,
+        measured_accuracy=0.0083,
+        chance_baseline=0.0083,
+        claims_permutation_composition=False,
+        has_explicit_external_state=False,
+        unresolved_failure_modes=("s5_permutation_composition_depth_gt_2_out_of_tc0",),
+    )
 
     # 5a. Registry rejeita bundle sem expressivity_class
     with pytest.raises(ModelRegistryLifecycleError) as exc_reg_missing:
@@ -5057,6 +5071,7 @@ def test_pretraining_promotion_rejects_missing_or_disguised_hybrid_expressivity_
             aibom_document=valid_aibom,
             algorithm_card=card,
             gate_evidence_bundle=gate_evidence,
+            negative_benchmark_report=valid_neg_report,
             gate_kwargs=gate_kwargs,
             now=NOW,
         )
@@ -5072,6 +5087,7 @@ def test_pretraining_promotion_rejects_missing_or_disguised_hybrid_expressivity_
             aibom_document=valid_aibom,
             algorithm_card=card,
             gate_evidence_bundle=gate_evidence,
+            negative_benchmark_report=valid_neg_report,
             gate_kwargs=gate_kwargs,
             now=NOW,
         )
@@ -5087,6 +5103,7 @@ def test_pretraining_promotion_rejects_missing_or_disguised_hybrid_expressivity_
             aibom_document=valid_aibom,
             algorithm_card=card,
             gate_evidence_bundle=gate_evidence,
+            negative_benchmark_report=valid_neg_report,
             gate_kwargs=gate_kwargs,
             now=NOW,
         )
@@ -5101,6 +5118,7 @@ def test_pretraining_promotion_rejects_missing_or_disguised_hybrid_expressivity_
         aibom_document=valid_aibom,
         algorithm_card=card,
         gate_evidence_bundle=gate_evidence,
+        negative_benchmark_report=valid_neg_report,
         gate_kwargs=gate_kwargs,
         now=NOW,
     )

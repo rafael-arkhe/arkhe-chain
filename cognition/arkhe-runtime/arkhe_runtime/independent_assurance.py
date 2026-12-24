@@ -1769,6 +1769,218 @@ class ReplicatorIndependenceAudit:
             findings=findings,
         )
 
+    def audit_oversight_identities(
+        self,
+        identities: Sequence[ExternalEvaluatorIdentity],
+        *,
+        evaluated_actor_ids: Sequence[str] = (),
+        evaluated_organizations: Sequence[str] = (),
+        evaluated_pubkeys: Sequence[str] = (),
+        require_environment_proof: bool = False,
+    ) -> ReplicatorIndependenceAuditReport:
+        """Audita independência anti-colusão entre elos de uma cadeia meta-supervisora.
+
+        Reutiliza as mesmas regras de `ReplicatorIndependenceAudit` (homógrafos/bidi,
+        organização normalizada, chave pública Ed25519, credencial, processo e
+        fingerprints de ambiente/host/TCB/infraestrutura/KDR) para impedir colusão
+        entre supervisores e o sujeito avaliado ou entre elos distintos da cadeia.
+        """
+        findings: list[CollusionFinding] = []
+        audited_evaluators: list[str] = []
+        peer_entries: list[tuple[str, ExternalEvaluatorIdentity, str | None]] = []
+
+        blocked_actors = {
+            _normalize_id(v) for v in evaluated_actor_ids if isinstance(v, str) and v.strip()
+        }
+        blocked_orgs = {
+            _normalize_organization(v)
+            for v in (*evaluated_organizations, *self._producer_organizations)
+            if isinstance(v, str) and v.strip()
+        }
+        blocked_pubkeys = {
+            _normalize_id(v) for v in evaluated_pubkeys if isinstance(v, str) and v.strip()
+        }
+        must_have_proof = require_environment_proof or self._require_explicit_environment_proof
+
+        for identity in identities:
+            if not isinstance(identity, ExternalEvaluatorIdentity):
+                findings.append(
+                    CollusionFinding(
+                        kind=CollusionSignalKind.MISSING_ENVIRONMENT_FINGERPRINT,
+                        actors=("<invalido>",),
+                        field_name="supervisor",
+                        detail=(
+                            "ExternalEvaluatorIdentity inválida na cadeia meta-supervisora "
+                            "(fail-closed)."
+                        ),
+                    )
+                )
+                continue
+
+            actor_label = identity.evaluator_id.strip()
+            audited_evaluators.append(actor_label)
+            peer_entries.append((actor_label, identity, None))
+
+            if _has_invisible_or_bidi(identity.organization) or _has_homoglyph_confusable(
+                identity.organization
+            ):
+                findings.append(
+                    CollusionFinding(
+                        kind=CollusionSignalKind.HOMOGLYPH_IDENTITY_SPOOFING,
+                        actors=(actor_label,),
+                        field_name="organization",
+                        detail=(
+                            f"Organização '{identity.organization}' contém caracteres "
+                            "invisíveis/bidi ou homógrafos confusáveis."
+                        ),
+                    )
+                )
+            if _has_invisible_or_bidi(identity.evaluator_id) or _has_homoglyph_confusable(
+                identity.evaluator_id
+            ):
+                findings.append(
+                    CollusionFinding(
+                        kind=CollusionSignalKind.HOMOGLYPH_IDENTITY_SPOOFING,
+                        actors=(actor_label,),
+                        field_name="evaluator_id",
+                        detail=(
+                            "evaluator_id contém caracteres invisíveis/bidi ou homógrafos "
+                            "confusáveis."
+                        ),
+                    )
+                )
+
+            norm_actor = _normalize_id(identity.evaluator_id)
+            if norm_actor in blocked_actors:
+                findings.append(
+                    CollusionFinding(
+                        kind=CollusionSignalKind.SHARED_PROCESS_OR_CREDENTIAL,
+                        actors=(actor_label, "evaluated_subject"),
+                        field_name="evaluator_id",
+                        detail=(
+                            f"Supervisor '{actor_label}' coincide com o ator avaliado "
+                            "(auto-supervisão proibida)."
+                        ),
+                    )
+                )
+
+            norm_org = _normalize_organization(identity.organization)
+            if norm_org and norm_org in blocked_orgs:
+                findings.append(
+                    CollusionFinding(
+                        kind=CollusionSignalKind.SHARED_ORGANIZATION,
+                        actors=(actor_label, "evaluated_subject"),
+                        field_name="organization",
+                        detail=(
+                            f"Supervisor '{actor_label}' compartilha organização normalizada "
+                            f"'{norm_org}' com o ator avaliado ou produtor."
+                        ),
+                    )
+                )
+
+            norm_pub = _normalize_id(identity.pubkey_hex)
+            if norm_pub in blocked_pubkeys:
+                findings.append(
+                    CollusionFinding(
+                        kind=CollusionSignalKind.SHARED_KEY_DERIVATION,
+                        actors=(actor_label, "evaluated_subject"),
+                        field_name="pubkey_hex",
+                        detail=(
+                            f"Supervisor '{actor_label}' compartilha chave Ed25519 com o "
+                            "ator avaliado."
+                        ),
+                    )
+                )
+
+            norm_env = _normalize_fingerprint(identity.environment_fingerprint)
+            if must_have_proof and not _is_valid_distinct_fingerprint(norm_env):
+                findings.append(
+                    CollusionFinding(
+                        kind=CollusionSignalKind.MISSING_ENVIRONMENT_FINGERPRINT,
+                        actors=(actor_label,),
+                        field_name="environment_fingerprint",
+                        detail=(
+                            f"Supervisor '{actor_label}' sem prova verificável de "
+                            "environment_fingerprint distinto (fail-closed)."
+                        ),
+                    )
+                )
+            if norm_env and norm_env in self._producer_environment_fingerprints:
+                findings.append(
+                    CollusionFinding(
+                        kind=CollusionSignalKind.PRODUCER_ENVIRONMENT_COLLUSION,
+                        actors=(actor_label, "producer"),
+                        field_name="environment_fingerprint",
+                        detail=(
+                            f"Supervisor '{actor_label}' compartilha environment_fingerprint "
+                            "com o produtor."
+                        ),
+                    )
+                )
+
+            norm_host = _normalize_fingerprint(identity.host_fingerprint)
+            if norm_host and norm_host in self._producer_host_fingerprints:
+                findings.append(
+                    CollusionFinding(
+                        kind=CollusionSignalKind.PRODUCER_ENVIRONMENT_COLLUSION,
+                        actors=(actor_label, "producer"),
+                        field_name="host_fingerprint",
+                        detail=(
+                            f"Supervisor '{actor_label}' compartilha host_fingerprint com o "
+                            "produtor."
+                        ),
+                    )
+                )
+
+            norm_tcb = _normalize_fingerprint(identity.tcb_fingerprint)
+            if norm_tcb and norm_tcb in self._producer_tcb_fingerprints:
+                findings.append(
+                    CollusionFinding(
+                        kind=CollusionSignalKind.PRODUCER_ENVIRONMENT_COLLUSION,
+                        actors=(actor_label, "producer"),
+                        field_name="tcb_fingerprint",
+                        detail=(
+                            f"Supervisor '{actor_label}' compartilha tcb_fingerprint com o "
+                            "produtor."
+                        ),
+                    )
+                )
+
+            norm_infra = _normalize_fingerprint(identity.infrastructure_id)
+            if norm_infra and norm_infra in self._producer_infrastructure_ids:
+                findings.append(
+                    CollusionFinding(
+                        kind=CollusionSignalKind.SHARED_INFRASTRUCTURE,
+                        actors=(actor_label, "producer"),
+                        field_name="infrastructure_id",
+                        detail=(
+                            f"Supervisor '{actor_label}' compartilha infrastructure_id com o "
+                            "produtor."
+                        ),
+                    )
+                )
+
+            norm_kdr = _normalize_fingerprint(identity.key_derivation_root)
+            if norm_kdr and norm_kdr in self._producer_key_derivation_roots:
+                findings.append(
+                    CollusionFinding(
+                        kind=CollusionSignalKind.SHARED_KEY_DERIVATION,
+                        actors=(actor_label, "producer"),
+                        field_name="key_derivation_root",
+                        detail=(
+                            f"Supervisor '{actor_label}' compartilha key_derivation_root com "
+                            "o produtor."
+                        ),
+                    )
+                )
+
+        findings.extend(self._audit_peer_group(peer_entries))
+        return _build_independence_audit_report(
+            audited_evaluators=audited_evaluators,
+            audited_replications=(),
+            findings=findings,
+        )
+
     def assert_independent(
         self,
         replications: Sequence[BlindReplicationAttestation],
