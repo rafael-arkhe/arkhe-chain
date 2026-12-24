@@ -14,6 +14,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 pub use arkhe_core::WorkloadIdentity;
+pub use crate::evidential_persistence::AnchorPersistence;
 use arkhe_core::{
     evidence::{EvidenceCommitter, EvidenceEnvelope, EvidenceReader},
     Digest32,
@@ -266,23 +267,6 @@ fn sync_parent_dir(path: &Path) -> Result<(), std::io::Error> {
         let _ = path;
     }
     Ok(())
-}
-
-/// Contrato de persistência de âncora executada obrigatoriamente antes do commit no SQLite WAL.
-pub trait AnchorPersistence: Send + Sync {
-    /// Persiste a âncora criptográfica para `(record_hash, mmr_root, leaf_index)` antes do WAL.
-    fn persist_anchor(
-        &self,
-        record_hash: Digest32,
-        mmr_root: Digest32,
-        leaf_index: usize,
-    ) -> Result<String, String>;
-
-    /// Reconcilia registros de âncora órfãos na inicialização contra o total de folhas
-    /// efetivamente comprometidas no SQLite WAL.
-    fn reconcile_with_wal_tip(&self, _committed_leaf_count: usize) -> Result<usize, String> {
-        Ok(0)
-    }
 }
 
 /// Linha JSONL tipada persistida pelo [`FileAnchorStore`], preservando o layout

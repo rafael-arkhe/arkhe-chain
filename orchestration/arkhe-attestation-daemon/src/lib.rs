@@ -2,6 +2,8 @@
 #![deny(unsafe_code)]
 
 pub mod evidential;
+mod evidential_ipc;
+mod evidential_persistence;
 pub mod ipc;
 pub mod ledger;
 pub mod verifier;
