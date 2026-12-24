@@ -216,10 +216,17 @@ def _make_valid_promotion_bundle(
     algorithm_card: AlgorithmCardV1 | None = None,
     derived_epistemic_state: str = AacaEpistemicState.EMPIRICALLY_TESTED.value,
     epistemic_derivation_digest: str = "f" * 64,
+    expressivity_class: ExpressivityClass | str = ExpressivityClass.TC0,
 ) -> PretrainingPromotionBundle:
     card = (
         algorithm_card if algorithm_card is not None else _make_valid_neural_algorithm_card("A21")
     )
+    resolved_expr = (
+        expressivity_class.value
+        if isinstance(expressivity_class, ExpressivityClass)
+        else str(expressivity_class).strip().upper()
+    )
+    default_perm_status = "IN_CLASS" if resolved_expr == "NC1" else "OUT_OF_CLASS"
     return PretrainingPromotionBundle(
         f1_experiment_hash=f1_experiment_hash,
         isoflop_forecast_id="isoflop-w3-1b-001",
@@ -235,8 +242,8 @@ def _make_valid_promotion_bundle(
         algorithm_id=card.algorithm_id,
         derived_epistemic_state=derived_epistemic_state,
         epistemic_derivation_digest=epistemic_derivation_digest,
-        expressivity_class="TC0",
-        permutation_composition_status="OUT_OF_CLASS",
+        expressivity_class=expressivity_class,
+        permutation_composition_status=default_perm_status,
         permutation_composition_digest="a" * 64,
         negative_boundary_digest="b" * 64,
         global_agi_validated=False,
@@ -776,6 +783,7 @@ def test_fail_closed_promote_blocks_on_promotion_gate_failure_and_aliases() -> N
         algorithm_id=aaca_card.algorithm_id,
         derived_epistemic_state=aaca_state,
         epistemic_derivation_digest=aaca_deriv_digest,
+        expressivity_class=ExpressivityClass.TC0,
         global_agi_validated=False,
     )
     with pytest.raises(ModelRegistryLifecycleError) as exc_gate_ce:
@@ -1295,7 +1303,7 @@ def test_model_registry_promote_normalizes_negative_zero_weights_and_enforces_ex
         algorithm_id=aaca_card.algorithm_id,
         derived_epistemic_state=aaca_state,
         epistemic_derivation_digest=aaca_deriv_digest,
-        expressivity_class="TC0",
+        expressivity_class=ExpressivityClass.TC0,
         permutation_composition_status="OUT_OF_CLASS",
         permutation_composition_digest="a" * 64,
         negative_boundary_digest="b" * 64,
@@ -3510,7 +3518,10 @@ def test_model_registry_rejects_missing_expressivity_and_tc0_permutation_claim()
     )
     promo_hybrid = registry.promote(
         hybrid_manifest.model_id,
-        promotion_bundle=valid_bundle,
+        promotion_bundle=replace(
+            valid_bundle,
+            expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        ),
         actor_id="arch-promoter-01",
         weights_bytes=artifact_1b.weights_bytes,
         aibom_document=hybrid_aibom,

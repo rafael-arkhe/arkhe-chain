@@ -106,6 +106,25 @@ from arkhe_runtime.arch_expressivity_bench import (
 from arkhe_runtime.arch_expressivity_bench import (
     PermutationCompositionReport as PermutationCompositionReport,
 )
+from arkhe_runtime.arch_expressivity_contract import (
+    REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS as REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS,
+)
+from arkhe_runtime.arch_expressivity_contract import (
+    REASON_EXPRESSIVITY_CLASS_MISMATCH as REASON_EXPRESSIVITY_CLASS_MISMATCH,
+)
+from arkhe_runtime.arch_expressivity_contract import (
+    REASON_INVALID_EXPRESSIVITY_CLASS as REASON_INVALID_EXPRESSIVITY_CLASS,
+)
+from arkhe_runtime.arch_expressivity_contract import (
+    REASON_MISSING_EXPRESSIVITY_CLASS as REASON_MISSING_EXPRESSIVITY_CLASS,
+)
+from arkhe_runtime.arch_expressivity_contract import (
+    ArchExpressivityDeclaration as ArchExpressivityDeclaration,
+)
+from arkhe_runtime.arch_expressivity_contract import (
+    ExpressivityClass,
+    validate_expressivity_fields_for_promotion,
+)
 from arkhe_runtime.cognitive_candidate_pipeline import (
     AtomicRollbackReceipt,
     CandidateCycleResult,
@@ -6009,7 +6028,12 @@ class PretrainingPromotionBundle:
     algorithm_id: str | None = None
     derived_epistemic_state: str | None = None
     epistemic_derivation_digest: str | None = None
-    expressivity_class: str | None = None
+    expressivity_class: ExpressivityClass | str | None = None
+    architecture_family: str | None = None
+    uses_external_tools: bool = False
+    uses_external_memory: bool = False
+    uses_explicit_state_scratchpad: bool = False
+    external_capabilities: tuple[str, ...] = ()
     permutation_composition_status: str | None = None
     permutation_composition_digest: str | None = None
     negative_boundary_digest: str | None = None
@@ -6064,7 +6088,23 @@ class PretrainingPromotionBundle:
                 str(self.epistemic_derivation_digest).strip().lower()
             )
         if self.expressivity_class is not None:
-            payload["expressivity_class"] = str(self.expressivity_class).strip().upper()
+            payload["expressivity_class"] = (
+                self.expressivity_class.value
+                if isinstance(self.expressivity_class, ExpressivityClass)
+                else str(self.expressivity_class).strip().upper()
+            )
+        if self.architecture_family is not None:
+            payload["architecture_family"] = str(self.architecture_family).strip().lower()
+        if self.uses_external_tools:
+            payload["uses_external_tools"] = True
+        if self.uses_external_memory:
+            payload["uses_external_memory"] = True
+        if self.uses_explicit_state_scratchpad:
+            payload["uses_explicit_state_scratchpad"] = True
+        if self.external_capabilities:
+            payload["external_capabilities"] = [
+                str(cap).strip().lower() for cap in self.external_capabilities
+            ]
         if self.permutation_composition_status is not None:
             payload["permutation_composition_status"] = (
                 str(self.permutation_composition_status).strip().upper()
@@ -6193,7 +6233,7 @@ def _validate_aaca_bundle_fields(
 
 def _validate_arch_g2_bundle_fields(
     *,
-    expressivity_class: str | None,
+    expressivity_class: ExpressivityClass | str | None,
     permutation_composition_status: str | None,
     permutation_composition_digest: str | None,
     negative_boundary_digest: str | None,
@@ -6210,10 +6250,15 @@ def _validate_arch_g2_bundle_fields(
 
     clean_expressivity: str | None = None
     if expressivity_class is not None:
-        if not isinstance(expressivity_class, str) or not expressivity_class.strip():
+        raw_expressivity = (
+            expressivity_class.value
+            if isinstance(expressivity_class, ExpressivityClass)
+            else expressivity_class
+        )
+        if not isinstance(raw_expressivity, str) or not raw_expressivity.strip():
             arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
         else:
-            clean_expressivity = expressivity_class.strip().upper()
+            clean_expressivity = raw_expressivity.strip().upper()
             if clean_expressivity not in ALLOWED_EXPRESSIVITY_CLASSES:
                 arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
 
@@ -6311,6 +6356,7 @@ def verify_pretraining_promotion_eligibility(
     expected_algorithm_id: str | None = None,
     expected_derived_epistemic_state: str | None = None,
     expected_epistemic_derivation_digest: str | None = None,
+    expected_expressivity_class: ExpressivityClass | str | None = None,
     permutation_composition_report: PermutationCompositionReport | None = None,
     negative_boundary_report: NegativeBoundaryBenchmarkReport | None = None,
     now: int | None = None,
@@ -6459,6 +6505,19 @@ def verify_pretraining_promotion_eligibility(
         )
     )
 
+    # Validação ARCH-G1: classe de expressividade obrigatória + bloqueio anti-disfarce de híbridos.
+    reasons.extend(
+        validate_expressivity_fields_for_promotion(
+            expressivity_class=bundle.expressivity_class,
+            architecture_family=bundle.architecture_family,
+            uses_external_tools=bundle.uses_external_tools,
+            uses_external_memory=bundle.uses_external_memory,
+            uses_explicit_state_scratchpad=bundle.uses_explicit_state_scratchpad,
+            external_capabilities=bundle.external_capabilities,
+            expected_expressivity_class=expected_expressivity_class,
+        )
+    )
+
     if (
         shard_report is not None
         and shard_verification_report is not None
@@ -6594,6 +6653,33 @@ def verify_pretraining_promotion_eligibility(
                         and not hmac.compare_digest(mup_digest, manifest_mup_digest)
                     ):
                         reasons.append("mup_evidence_digest_mismatch")
+                if f1_manifest.pretraining_arch_contract is not None:
+                    f1_arch = f1_manifest.pretraining_arch_contract.architecture
+                    reasons.extend(
+                        validate_expressivity_fields_for_promotion(
+                            expressivity_class=bundle.expressivity_class,
+                            architecture_family=(
+                                bundle.architecture_family or f1_arch.architecture_family
+                            ),
+                            uses_external_tools=(
+                                bool(bundle.uses_external_tools)
+                                or bool(f1_arch.uses_external_tools)
+                            ),
+                            uses_external_memory=(
+                                bool(bundle.uses_external_memory)
+                                or bool(f1_arch.uses_external_memory)
+                            ),
+                            uses_explicit_state_scratchpad=(
+                                bool(bundle.uses_explicit_state_scratchpad)
+                                or bool(f1_arch.uses_explicit_state_scratchpad)
+                            ),
+                            external_capabilities=(
+                                tuple(bundle.external_capabilities)
+                                + tuple(f1_arch.external_capabilities)
+                            ),
+                            expected_expressivity_class=f1_arch.expressivity_class,
+                        )
+                    )
                 if (
                     tokenizer_digest is not None
                     and f1_manifest.pretraining_data_contract is not None
@@ -6837,6 +6923,7 @@ class PretrainingPromotionGate:
         expected_algorithm_id: str | None = None,
         expected_derived_epistemic_state: str | None = None,
         expected_epistemic_derivation_digest: str | None = None,
+        expected_expressivity_class: ExpressivityClass | str | None = None,
         permutation_composition_report: PermutationCompositionReport | None = None,
         negative_boundary_report: NegativeBoundaryBenchmarkReport | None = None,
         now: int | None = None,
@@ -6861,6 +6948,7 @@ class PretrainingPromotionGate:
             expected_algorithm_id=expected_algorithm_id,
             expected_derived_epistemic_state=expected_derived_epistemic_state,
             expected_epistemic_derivation_digest=expected_epistemic_derivation_digest,
+            expected_expressivity_class=expected_expressivity_class,
             permutation_composition_report=permutation_composition_report,
             negative_boundary_report=negative_boundary_report,
             now=now,
@@ -6885,6 +6973,7 @@ class PretrainingPromotionGate:
         expected_algorithm_id: str | None = None,
         expected_derived_epistemic_state: str | None = None,
         expected_epistemic_derivation_digest: str | None = None,
+        expected_expressivity_class: ExpressivityClass | str | None = None,
         permutation_composition_report: PermutationCompositionReport | None = None,
         negative_boundary_report: NegativeBoundaryBenchmarkReport | None = None,
         now: int | None = None,
@@ -6906,6 +6995,7 @@ class PretrainingPromotionGate:
             expected_algorithm_id=expected_algorithm_id,
             expected_derived_epistemic_state=expected_derived_epistemic_state,
             expected_epistemic_derivation_digest=expected_epistemic_derivation_digest,
+            expected_expressivity_class=expected_expressivity_class,
             permutation_composition_report=permutation_composition_report,
             negative_boundary_report=negative_boundary_report,
             now=now,
@@ -6941,6 +7031,7 @@ class PretrainingPromotionGate:
         expected_algorithm_id: str | None = None,
         expected_derived_epistemic_state: str | None = None,
         expected_epistemic_derivation_digest: str | None = None,
+        expected_expressivity_class: ExpressivityClass | str | None = None,
         permutation_composition_report: PermutationCompositionReport | None = None,
         negative_boundary_report: NegativeBoundaryBenchmarkReport | None = None,
         now: int | None = None,
@@ -6963,6 +7054,7 @@ class PretrainingPromotionGate:
             expected_algorithm_id=expected_algorithm_id,
             expected_derived_epistemic_state=expected_derived_epistemic_state,
             expected_epistemic_derivation_digest=expected_epistemic_derivation_digest,
+            expected_expressivity_class=expected_expressivity_class,
             permutation_composition_report=permutation_composition_report,
             negative_boundary_report=negative_boundary_report,
             now=now,
@@ -7085,6 +7177,7 @@ class FineTuningPromotionBundle:
     algorithm_id: str | None = None
     derived_epistemic_state: str | None = None
     epistemic_derivation_digest: str | None = None
+    expressivity_class: ExpressivityClass | str | None = None
     signature_hex: str | None = None
     signer_public_key_hex: str | None = None
     bundle_digest: str | None = None
@@ -7141,6 +7234,12 @@ class FineTuningPromotionBundle:
             payload["epistemic_derivation_digest"] = (
                 str(self.epistemic_derivation_digest).strip().lower()
             )
+        if self.expressivity_class is not None:
+            payload["expressivity_class"] = (
+                self.expressivity_class.value
+                if isinstance(self.expressivity_class, ExpressivityClass)
+                else str(self.expressivity_class).strip().upper()
+            )
         if self.eval_loss is not None:
             payload["eval_loss"] = (
                 normalize_canonical_float(round(float(self.eval_loss), 6), field_name="eval_loss")
@@ -7195,10 +7294,14 @@ class FineTuningPromotionBundle:
         shard_report_digest: str,
         mup_evidence_digest: str,
         isoflop_forecast_id: str | None = None,
+        expressivity_class: ExpressivityClass | str | None = None,
     ) -> PretrainingPromotionBundle:
         """Converte o bundle canônico de fine-tuning para `PretrainingPromotionBundle` preservando `tokenizer_digest` real."""
         canonical = self.canonical_payload()
         forecast_suffix = canonical.get("job_id") or canonical["base_model_id"]
+        resolved_expressivity = (
+            expressivity_class if expressivity_class is not None else self.expressivity_class
+        )
         return PretrainingPromotionBundle(
             f1_experiment_hash=str(canonical.get("f1_experiment_hash", "")),
             isoflop_forecast_id=isoflop_forecast_id or f"finetune-{forecast_suffix}",
@@ -7215,6 +7318,7 @@ class FineTuningPromotionBundle:
             algorithm_id=canonical.get("algorithm_id"),
             derived_epistemic_state=canonical.get("derived_epistemic_state"),
             epistemic_derivation_digest=canonical.get("epistemic_derivation_digest"),
+            expressivity_class=resolved_expressivity,
             global_agi_validated=bool(self.global_agi_validated),
         )
 
