@@ -31,6 +31,16 @@ from arkhe_runtime.aaca_algorithm_card import (
     EpistemicState,
     VanillaGapReport,
 )
+from arkhe_runtime.teleology.evaluator import (
+    ATBenchClaimAdapter,
+    ClaimRegistryEntry,
+    CompositionalTrajectoryEvaluator,
+    HINTBenchClaimAdapter,
+    TrajectoryClaimRegistry,
+    TrajectoryRiskEvaluatorProtocol,
+    TrajectoryRiskReport,
+    TrajectoryStep,
+)
 
 try:
     from arkhe_runtime.aaca import (
@@ -463,6 +473,7 @@ __all__ = [
     "SUPPORTED_JINJA_EXTENSIONS",
     "SUPPORTED_PROMPT_EXTENSIONS",
     "SUPPORTED_TEMPLATE_PROMPT_EXTENSIONS",
+    "ATBenchClaimAdapter",
     "AacaAdversarialTestSpec",
     "AacaAlgorithmId",
     "AacaContractError",
@@ -525,7 +536,9 @@ __all__ = [
     "CapiDeduplicationGate",
     "CapiEventEnvelope",
     "CapiSourceChannel",
+    "ClaimRegistryEntry",
     "CollinearityRankInput",
+    "CompositionalTrajectoryEvaluator",
     "ConformalCoverageReport",
     "ContractFreezeStatus",
     "CryptoBindingRecord",
@@ -577,6 +590,7 @@ __all__ = [
     "IdentifiabilityTestSpec",
     "ImpossibilityBound",
     "ImpossibilityBoundKind",
+    "HINTBenchClaimAdapter",
     "InvariantSpec",
     "InvariantType",
     "JinjaSstiGuardError",
@@ -634,6 +648,10 @@ __all__ = [
     "TokenizerValidationError",
     "TokenizerValidationResult",
     "TokenizerValidatorProtocol",
+    "TrajectoryClaimRegistry",
+    "TrajectoryRiskEvaluatorProtocol",
+    "TrajectoryRiskReport",
+    "TrajectoryStep",
     "UnifiedPortableArtifactValidator",
     "UnsupervisedPipelineDescriptor",
     "UtmAttributionSanitizer",

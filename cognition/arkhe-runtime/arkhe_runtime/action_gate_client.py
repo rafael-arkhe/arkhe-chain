@@ -61,6 +61,11 @@ from arkhe_runtime.inference_envelope import (
     normalize_bytes32_strict,
     normalize_evm_address_strict,
 )
+from arkhe_runtime.teleology.evaluator import (
+    REASON_REJECTED_CAUTION_WITHOUT_STOP,
+    REASON_REJECTED_UNSAFE_TRAJECTORY,
+    TrajectoryRiskReport,
+)
 from arkhe_runtime.wormgraph_client import ActionGateExecutionResult
 
 SCHEME_ECDSA_SECP256K1_HEX = keccak256_hex(b"ECDSA_SECP256K1")
@@ -83,6 +88,10 @@ REASON_REJECTED_INSUFFICIENT_EPISTEMIC_STATE_HEX = keccak256_hex(
 REASON_REJECTED_ALGORITHM_MISMATCH_HEX = keccak256_hex(b"REJECTED_ALGORITHM_MISMATCH")
 REASON_REJECTED_CONTAINMENT_L5_ABSORBING_HEX = keccak256_hex(b"REJECTED_CONTAINMENT_L5_ABSORBING")
 REASON_REJECTED_MISSING_FINALITY_RECEIPT_HEX = keccak256_hex(b"REJECTED_MISSING_FINALITY_RECEIPT")
+REASON_REJECTED_UNSAFE_TRAJECTORY_HEX = keccak256_hex(REASON_REJECTED_UNSAFE_TRAJECTORY.encode())
+REASON_REJECTED_CAUTION_WITHOUT_STOP_HEX = keccak256_hex(
+    REASON_REJECTED_CAUTION_WITHOUT_STOP.encode()
+)
 MOCK_CHATEVM_MODEL_ID_HEX = keccak256_hex(b"chatevm-mock-v0")
 
 TERMINAL_STATE_E_EXEC = "E_EXEC"
@@ -195,6 +204,7 @@ class ActionGateReceipt:
     aaca_gate_verdicts_digest: str | None = None
     aaca_epistemic_state: str | None = None
     aaca_containment_level: str | None = None
+    trajectory_risk_report: TrajectoryRiskReport | None = None
 
     def resolved_terminal_state(self) -> str:
         if self.terminal_state:
@@ -240,6 +250,8 @@ class ActionGateReceipt:
             data["aaca_epistemic_state"] = self.aaca_epistemic_state
         if self.aaca_containment_level is not None:
             data["aaca_containment_level"] = self.aaca_containment_level
+        if self.trajectory_risk_report is not None:
+            data["trajectory_risk_report"] = self.trajectory_risk_report.to_dict()
         return data
 
 

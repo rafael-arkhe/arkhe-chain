@@ -9,7 +9,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from ..teleology.constraint_engine import VerificationOutcome
-from ..teleology.evaluator import TrajectoryEvaluator, Verdict
+from ..teleology.evaluator import TrajectoryEvaluator, TrajectoryRiskReport, Verdict
 from .graduated_response import (
     AuthorityKeyRegistry,
     AuthorityToken,
@@ -160,6 +160,7 @@ class GateDecision:
     previous_stage: GraduatedStage = GraduatedStage.NOMINAL
     provisional_token: ProvisionalPermissionToken | None = None
     epistemic_hold: bool = False
+    trajectory_risk_report: TrajectoryRiskReport | None = None
 
 
 class MetacognitiveGate:
