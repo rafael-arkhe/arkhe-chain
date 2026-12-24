@@ -16,6 +16,8 @@ library ReasonCodes {
     bytes32 internal constant REJECTED_REPLAY_NONCE = keccak256("REJECTED_REPLAY_NONCE");
     bytes32 internal constant REJECTED_UNKNOWN_MODEL = keccak256("REJECTED_UNKNOWN_MODEL");
     bytes32 internal constant REJECTED_MODEL_REFUTED = keccak256("REJECTED_MODEL_REFUTED");
+    bytes32 internal constant REJECTED_OPEN_WEIGHT_ADVISORY_ONLY =
+        keccak256("REJECTED_OPEN_WEIGHT_ADVISORY_ONLY");
 
     // Códigos de rejeição específicos do plano de segurança e políticas Aegis (Stage 3).
     bytes32 internal constant REJECTED_CIRCUIT_BREAKER = keccak256("REJECTED_CIRCUIT_BREAKER");

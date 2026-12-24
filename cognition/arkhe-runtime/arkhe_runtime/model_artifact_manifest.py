@@ -93,6 +93,28 @@ MODEL_ARTIFACT_SIGNATURE_DOMAIN = b"ARKHE:MODEL:ARTIFACT:MANIFEST:v1\x00"
 MODEL_ARTIFACT_SIGNATURE_ALGORITHM = "Ed25519"
 MODEL_ARTIFACT_SIGNATURE_LABEL = "CLASSICAL_ED25519"
 MODEL_ARTIFACT_INVARIANT = "INV-ARKHE-09"
+REASON_OPEN_WEIGHT_REQUIRES_ADVISORY_ONLY = "open_weight_requires_advisory_only"
+
+
+class AgencyThreshold(str, Enum):
+    """Limiar de agência que distingue saídas consultivas de efeitos executáveis.
+
+    Inclui os valores canônicos `ADVISORY` / `EXECUTABLE` e as travas
+    `ADVISORY_ONLY` / `GATED_EXECUTION` do `ModelRegistry` e `ActionGate`.
+    """
+
+    ADVISORY = "advisory"
+    EXECUTABLE = "executable"
+    ADVISORY_ONLY = "ADVISORY_ONLY"
+    GATED_EXECUTION = "GATED_EXECUTION"
+
+
+ALLOWED_AGENCY_THRESHOLDS: frozenset[str] = frozenset(
+    {
+        AgencyThreshold.ADVISORY_ONLY.value,
+        AgencyThreshold.GATED_EXECUTION.value,
+    }
+)
 
 AIBOM_SCHEMA_VERSION = "arkhe.aibom.v1"
 AIBOM_BOM_FORMAT = "CycloneDX"
@@ -150,13 +172,6 @@ REASON_OPEN_WEIGHT_INTERFACE_FORBIDDEN = "open_weight_interface_forbidden"
 REASON_OPEN_WEIGHT_TEE_ANCHORING_REQUIRED = "open_weight_tee_anchoring_required"
 
 
-class AgencyThreshold(str, Enum):
-    """Limiar de agência que distingue saídas consultivas de efeitos executáveis."""
-
-    ADVISORY = "advisory"
-    EXECUTABLE = "executable"
-
-
 class AllowedInterface(str, Enum):
     """Interface máxima permitida para um bundle de modelo *open-weight*."""
 
@@ -166,7 +181,7 @@ class AllowedInterface(str, Enum):
 
     def permits(self, threshold: AgencyThreshold) -> bool:
         """Indica se esta interface autoriza o limiar de agência solicitado."""
-        if threshold == AgencyThreshold.ADVISORY:
+        if threshold in (AgencyThreshold.ADVISORY, AgencyThreshold.ADVISORY_ONLY):
             return True
         return self == AllowedInterface.EXECUTABLE_WITH_TEE
 
@@ -1301,6 +1316,8 @@ class ModelArtifactManifest:
     seed: int
     provenance: ArtifactProvenanceBlock | None = None
     harness: HarnessArtifactBlock | None = None
+    is_open_weight: bool = False
+    allowed_interface: AgencyThreshold | str | None = None
     open_weight_bundle: OpenWeightBundleSpec | None = None
     expressivity_class: ExpressivityClass | str | None = None
     schema_version: str = MODEL_ARTIFACT_MANIFEST_SCHEMA_VERSION
@@ -1378,6 +1395,46 @@ class ModelArtifactManifest:
                     reason="invalid_harness_artifact_block",
                 )
             payload["harness"] = self.harness.to_canonical_dict()
+        if not isinstance(self.is_open_weight, bool):
+            raise ModelArtifactManifestError(
+                "is_open_weight deve ser booleano.",
+                reason="invalid_is_open_weight",
+            )
+        if self.is_open_weight:
+            resolved_iface = (
+                self.allowed_interface.value
+                if isinstance(self.allowed_interface, AgencyThreshold)
+                else (
+                    self.allowed_interface.strip().upper()
+                    if isinstance(self.allowed_interface, str)
+                    else ""
+                )
+            )
+            if resolved_iface != AgencyThreshold.ADVISORY_ONLY.value:
+                raise ModelArtifactManifestError(
+                    "INV-ARKHE-09: modelos open-weight exigem allowed_interface='ADVISORY_ONLY' "
+                    "(sem mediação executável via TEE).",
+                    reason=REASON_OPEN_WEIGHT_REQUIRES_ADVISORY_ONLY,
+                )
+            payload["is_open_weight"] = True
+            payload["allowed_interface"] = AgencyThreshold.ADVISORY_ONLY.value
+        elif self.allowed_interface is not None:
+            resolved_iface = (
+                self.allowed_interface.value
+                if isinstance(self.allowed_interface, AgencyThreshold)
+                else (
+                    self.allowed_interface.strip().upper()
+                    if isinstance(self.allowed_interface, str)
+                    else ""
+                )
+            )
+            if resolved_iface not in ALLOWED_AGENCY_THRESHOLDS:
+                raise ModelArtifactManifestError(
+                    f"allowed_interface inválido: esperado um de {sorted(ALLOWED_AGENCY_THRESHOLDS)}, "
+                    f"recebido {self.allowed_interface!r}.",
+                    reason="invalid_allowed_interface",
+                )
+            payload["allowed_interface"] = resolved_iface
         if self.open_weight_bundle is not None:
             if not isinstance(self.open_weight_bundle, OpenWeightBundleSpec):
                 raise ModelArtifactManifestError(
@@ -1939,6 +1996,8 @@ class ModelPinRecord:
     manifest_digest: str
     pinned_at: int
     pinned_by: str
+    is_open_weight: bool = False
+    allowed_interface: str = AgencyThreshold.GATED_EXECUTION.value
 
 
 @dataclass(frozen=True)

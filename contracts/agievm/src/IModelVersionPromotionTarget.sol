@@ -5,10 +5,32 @@ pragma solidity 0.8.28;
 /// @notice Interface mínima implementada por `ModelVersionRegistry.sol` para registro e promoção
 ///         atômicos disparados exclusivamente pelo `Uni7BridgeReceiver`.
 interface IModelVersionPromotionTarget {
+    /// @notice Limiar de agência permitido para um modelo registrado no `ModelRegistry`.
+    /// @dev Modelos open-weight são travados exclusivamente em `ADVISORY_ONLY` (sem mediação TEE executável).
+    enum AgencyThreshold {
+        UNSPECIFIED,
+        ADVISORY_ONLY,
+        GATED_EXECUTION
+    }
+
+    /// @notice Especificação imutável de proveniência, integridade e interface permitida para bundles de modelo.
+    struct OpenWeightBundleSpec {
+        bytes32 provenanceHash;
+        bytes32 integrityHash;
+        AgencyThreshold allowedInterface;
+        bool isOpenWeight;
+        bool configured;
+    }
+
     error InvalidPreregCommitment();
     error ModelPreregCommitmentAlreadyBound(bytes32 modelId);
     error InvalidRefutationHash();
     error ModelAlreadyRefuted(bytes32 modelId);
+    error InvalidProvenanceHash();
+    error InvalidIntegrityHash();
+    error OpenWeightRequiresAdvisoryOnly();
+    error OpenWeightBundleAlreadyBound(bytes32 modelId);
+    error MissingProvenanceOrIntegrity(bytes32 modelId);
     error InvalidArchExpressivityDigest();
     error ModelArchExpressivityDigestAlreadyBound(bytes32 modelId);
 
@@ -17,6 +39,13 @@ interface IModelVersionPromotionTarget {
     );
     event ModelPreregCommitmentBound(bytes32 indexed modelId, bytes32 indexed preregHash);
     event ModelRefuted(bytes32 indexed modelId, bytes32 indexed refutationHash);
+    event OpenWeightBundleBound(
+        bytes32 indexed modelId,
+        bytes32 indexed provenanceHash,
+        bytes32 indexed integrityHash,
+        AgencyThreshold allowedInterface,
+        bool isOpenWeight
+    );
     event ModelArchExpressivityDigestBound(bytes32 indexed modelId, bytes32 indexed archExpressivityDigest);
     event RequireArchExpressivityDigestBeforePromoteUpdated(bool required);
 
@@ -25,6 +54,10 @@ interface IModelVersionPromotionTarget {
     function isModelRefuted(bytes32 modelId) external view returns (bool);
 
     function modelRefutationHash(bytes32 modelId) external view returns (bytes32);
+
+    function openWeightBundleSpec(bytes32 modelId) external view returns (OpenWeightBundleSpec memory);
+
+    function isOpenWeightAdvisoryOnly(bytes32 modelId) external view returns (bool);
 
     function modelPreregHash(bytes32 modelId) external view returns (bytes32);
 
