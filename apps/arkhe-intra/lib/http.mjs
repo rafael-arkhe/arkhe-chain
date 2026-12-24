@@ -377,7 +377,17 @@ async function dispatch(request, segments = []) {
         });
       }
     }
-    if (path === 'assistant' && method === 'POST') return json(await askOllama((await body(request)).prompt));
+    if (path === 'assistant' && method === 'POST') {
+      const payload = await body(request);
+      try {
+        return json(await askOllama(payload.prompt, { signal: request.signal }));
+      } catch (error) {
+        if (error?.message === 'provider_aborted' || request.signal?.aborted) {
+          return json({ error: 'Requisição cancelada pelo cliente.', aborted: true }, 499);
+        }
+        throw error;
+      }
+    }
     if (path === 'documents' && method === 'POST') return json(createDocument(user, await body(request)), 201);
     if (segments[0] === 'documents' && /^[a-f0-9-]{36}$/.test(segments[1] || '')) {
       const id = segments[1];

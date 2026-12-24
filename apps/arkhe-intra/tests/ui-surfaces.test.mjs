@@ -2646,5 +2646,60 @@ test('test_assistant_supports_cancel_via_abort_controller_and_unmount_cleanup', 
   } finally {
     globalThis.fetch = originalFetch;
   }
+
+  // 3. Fiação consumidora em app/assistente/page.tsx
+  const assistenteSrc = readFileSync(join(root, 'app/assistente/page.tsx'), 'utf8');
+  assert.match(
+    assistenteSrc,
+    /import\s*\{[^}]*\bisAbortError\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+    '/assistente deve importar isAbortError de @/lib/client',
+  );
+  assert.match(
+    assistenteSrc,
+    /const\s+abortControllerRef\s*=\s*useRef<AbortController\s*\|\s*null>\(null\)/,
+    '/assistente deve declarar abortControllerRef com AbortController | null',
+  );
+  assert.match(
+    assistenteSrc,
+    /useEffect\(\(\)\s*=>\s*\(\)\s*=>\s*\{[\s\S]*?abortControllerRef\.current\?\.abort\(\)/,
+    '/assistente deve abortar requisição ativa em cleanup de useEffect ao desmontar',
+  );
+  assert.match(
+    assistenteSrc,
+    /api<AssistantResponse>\(\s*'assistant'\s*,\s*\{\s*prompt:\s*question\s*\}\s*,\s*'POST'\s*,\s*\{\}\s*,\s*\{\s*signal:\s*controller\.signal\s*\}\s*\)/,
+    '/assistente deve encaminhar { signal: controller.signal } na chamada api(\'assistant\', ...)',
+  );
+  assert.match(
+    assistenteSrc,
+    /\{busy\s*\?\s*<button\s+type="button"[^>]*onClick=\{cancelResponse\}[^>]*>[\s\S]*?Cancelar resposta<\/button>\s*:\s*null\}/,
+    '/assistente deve renderizar botão type="button" "Cancelar resposta" visível enquanto busy === true',
+  );
+  assert.match(
+    assistenteSrc,
+    /function\s+cancelResponse\(\)\s*\{[\s\S]*?abortControllerRef\.current\?\.abort\(\)/,
+    'cancelResponse() deve acionar abortControllerRef.current?.abort()',
+  );
+  const catchMatch = assistenteSrc.match(/catch\s*\([^)]*\)\s*\{([\s\S]*?)\}\s*finally/);
+  assert.ok(catchMatch, '/assistente deve possuir bloco catch seguido de finally');
+  const catchBody = catchMatch[1];
+  assert.match(
+    catchBody,
+    /setMessages\(old => rollbackFailedUserTurn\(old,\s*turnId\)\)/,
+    'cancelamento deve reverter o turno otimista via rollbackFailedUserTurn(old, turnId)',
+  );
+  assert.ok(
+    catchBody.includes('setPrompt(question)'),
+    'cancelamento deve restaurar o texto digitado com setPrompt(question)',
+  );
+  assert.match(
+    catchBody,
+    /if\s*\(\s*isAbortError\(error\)\s*\)\s*\{[\s\S]*?Geração cancelada\. Sua pergunta foi preservada para edição\.[\s\S]*?promptInput\.current\?\.focus\(\)[\s\S]*?\}\s*else\s*\{[\s\S]*?setError\(/,
+    'cancelamento deve classificar AbortError sem acionar setError, anunciar texto neutro e devolver foco ao promptInput',
+  );
+  assert.match(
+    assistenteSrc,
+    /\{statusNotice\s*\?\s*<div\s+role="status"[^>]*><Notice>\{statusNotice\}<\/Notice><\/div>\s*:\s*null\}/,
+    '/assistente deve exibir aviso neutro em role="status" sem <Notice error>',
+  );
 });
 
