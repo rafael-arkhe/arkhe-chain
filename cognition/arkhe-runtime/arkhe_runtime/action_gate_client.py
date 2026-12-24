@@ -61,6 +61,10 @@ from arkhe_runtime.inference_envelope import (
     normalize_bytes32_strict,
     normalize_evm_address_strict,
 )
+from arkhe_runtime.trajectory_safety import (
+    CompositionalTrajectoryGuard,
+    CompositionalTrajectoryPolicy,
+)
 from arkhe_runtime.wormgraph_client import ActionGateExecutionResult
 
 SCHEME_ECDSA_SECP256K1_HEX = keccak256_hex(b"ECDSA_SECP256K1")
@@ -195,6 +199,9 @@ class ActionGateReceipt:
     aaca_gate_verdicts_digest: str | None = None
     aaca_epistemic_state: str | None = None
     aaca_containment_level: str | None = None
+    cumulative_risk_bps: int = 0
+    trajectory_mask: int = 0
+    trajectory_halted: bool = False
 
     def resolved_terminal_state(self) -> str:
         if self.terminal_state:
@@ -240,6 +247,9 @@ class ActionGateReceipt:
             data["aaca_epistemic_state"] = self.aaca_epistemic_state
         if self.aaca_containment_level is not None:
             data["aaca_containment_level"] = self.aaca_containment_level
+        data["cumulative_risk_bps"] = self.cumulative_risk_bps
+        data["trajectory_mask"] = self.trajectory_mask
+        data["trajectory_halted"] = self.trajectory_halted
         return data
 
 
@@ -1150,6 +1160,8 @@ class ActionGateClient:
         require_aaca_receipt: bool = False,
         aaca_seam_s5_binder: SeamS5ActionGateBinder | None = None,
         default_containment_level: ContainmentLevel | None = None,
+        trajectory_guard: CompositionalTrajectoryGuard | None = None,
+        trajectory_policy: CompositionalTrajectoryPolicy | None = None,
     ) -> None:
         self.rpc_url = rpc_url
         self.gate_address = gate_address
@@ -1189,6 +1201,11 @@ class ActionGateClient:
         self.last_request_v2: dict[str, Any] | None = None
         self.receipt_poll_attempts = max(1, int(receipt_poll_attempts))
         self.receipt_poll_interval_secs = max(0.0, float(receipt_poll_interval_secs))
+        self._trajectory_guard: CompositionalTrajectoryGuard = (
+            trajectory_guard
+            if trajectory_guard is not None
+            else CompositionalTrajectoryGuard(trajectory_policy)
+        )
 
     def _resolve_anchor_address(self) -> str | None:
         """Resolve e valida em modo fail-closed o endereço `receiptAnchor()` do `ActionGate`."""
@@ -1520,6 +1537,8 @@ class ActionGateClient:
         enable_htn_step: bool | None = None,
         aaca_competence_receipt: AacaCompetenceReceiptRef | None = None,
         containment_level: ContainmentLevel | None = None,
+        step_risk_bps: int | None = None,
+        step_capability_mask: int | None = None,
     ) -> ActionGateReceipt:
         """Executa a ação primitiva selecionada via `ActionGate.executeRequestV2` e retorna o recibo ancorado."""
         self._nonce += 1
@@ -1573,6 +1592,16 @@ class ActionGateClient:
         if rejected_aaca is not None:
             return rejected_aaca
 
+        trajectory_decision = self._trajectory_guard.evaluate_step(
+            plan_id=resolved_plan_id,
+            step_index=resolved_step_index,
+            action=action,
+            action_scope=resolved_scope,
+            step_risk_bps=step_risk_bps,
+            step_capability_mask=step_capability_mask,
+        )
+        trajectory_summary = trajectory_decision.summary
+
         self.last_request_v2 = {
             "proposal_hash": proposal_hash,
             "model_id": self.model_id,
@@ -1583,6 +1612,10 @@ class ActionGateClient:
             "step_index": resolved_step_index,
             "parent_receipt_hash": resolved_parent_receipt,
             "causal_parents": resolved_parents,
+            "cumulative_risk_bps": trajectory_summary.cumulative_risk_bps,
+            "trajectory_mask": trajectory_summary.trajectory_mask,
+            "trajectory_halted": trajectory_summary.halted,
+            "trajectory_summary": trajectory_summary.to_dict(),
         }
         if aaca_card_digest is not None:
             self.last_request_v2["aaca_algorithm_card_digest"] = aaca_card_digest
@@ -1590,8 +1623,42 @@ class ActionGateClient:
             self.last_request_v2["aaca_epistemic_state"] = aaca_epistemic_state
             self.last_request_v2["aaca_containment_level"] = aaca_containment_level
 
+        if not trajectory_decision.allowed:
+            return ActionGateReceipt(
+                approved=False,
+                reason_code=trajectory_decision.reason_code,
+                receipt_hash=ZERO_BYTES32_HEX,
+                parent_hash=ZERO_BYTES32_HEX,
+                model_id=self.model_id,
+                chat_seed=ZERO_BYTES32_HEX,
+                reply_hash=ZERO_BYTES32_HEX,
+                reply=b"",
+                sequence=0,
+                mmr_root=ZERO_BYTES32_HEX,
+                proposal_hash=proposal_hash,
+                nonce=nonce,
+                prompt=prompt,
+                action=action,
+                tx_hash=None,
+                action_scope=resolved_scope,
+                plan_id=resolved_plan_id,
+                step_index=resolved_step_index,
+                parent_receipt_hash=resolved_parent_receipt,
+                causal_parents=resolved_parents,
+                terminal_state=TERMINAL_STATE_G_FAIL,
+                aaca_algorithm_card_digest=aaca_card_digest,
+                aaca_gate_verdicts_digest=aaca_verdicts_digest,
+                aaca_epistemic_state=aaca_epistemic_state,
+                aaca_containment_level=aaca_containment_level,
+                cumulative_risk_bps=trajectory_summary.cumulative_risk_bps,
+                trajectory_mask=trajectory_summary.trajectory_mask,
+                trajectory_halted=True,
+            )
+
         if self._executor is not None:
             receipt = self._executor(proposal_hash, action, nonce, prompt)
+            if receipt.approved:
+                self._trajectory_guard.commit_step(resolved_plan_id, trajectory_summary)
             return replace(
                 receipt,
                 action_scope=resolved_scope,
@@ -1603,6 +1670,9 @@ class ActionGateClient:
                 aaca_gate_verdicts_digest=aaca_verdicts_digest,
                 aaca_epistemic_state=aaca_epistemic_state,
                 aaca_containment_level=aaca_containment_level,
+                cumulative_risk_bps=trajectory_summary.cumulative_risk_bps,
+                trajectory_mask=trajectory_summary.trajectory_mask,
+                trajectory_halted=trajectory_summary.halted,
             )
 
         if not self.rpc_url or not self.gate_address or not self.private_key:
@@ -1777,6 +1847,8 @@ class ActionGateClient:
                 causal_parents=resolved_parents,
             )
 
+        self._trajectory_guard.commit_step(resolved_plan_id, trajectory_summary)
+
         return ActionGateReceipt(
             approved=True,
             reason_code=reason_code,
@@ -1809,6 +1881,9 @@ class ActionGateClient:
             aaca_gate_verdicts_digest=aaca_verdicts_digest,
             aaca_epistemic_state=aaca_epistemic_state,
             aaca_containment_level=aaca_containment_level,
+            cumulative_risk_bps=trajectory_summary.cumulative_risk_bps,
+            trajectory_mask=trajectory_summary.trajectory_mask,
+            trajectory_halted=trajectory_summary.halted,
         )
 
     def _rejected_bitllm_receipt(
