@@ -1437,54 +1437,127 @@ test('test_blocks_homoglyph_zwsp_and_semantic_negation_bypass_with_independent_v
   );
 });
 
-test('roleplayTables executa DDL uma única vez por (connection, key) e permanece seguro sob rollback transacional', () => {
+test('test_roleplay_tables_caches_schema_per_connection_consolidates_pragmas_and_handles_rollback', () => {
+  const instrument = (conn) => {
+    const counts = { ddl: 0, pragmaTableInfo: 0 };
+    const origExec = conn.exec.bind(conn);
+    const origPrepare = conn.prepare.bind(conn);
+    conn.exec = (sql, ...args) => {
+      if (/\b(?:CREATE\s+(?:TABLE|TRIGGER|INDEX)|ALTER\s+TABLE)\b/i.test(sql)) counts.ddl += 1;
+      return origExec(sql, ...args);
+    };
+    conn.prepare = (sql, ...args) => {
+      if (/PRAGMA\s+table_info/i.test(sql)) counts.pragmaTableInfo += 1;
+      return origPrepare(sql, ...args);
+    };
+    return { counts, reset: () => { counts.ddl = 0; counts.pragmaTableInfo = 0; } };
+  };
+
   const conn = new DatabaseSync(':memory:');
   const conn2 = new DatabaseSync(':memory:');
+  const txConn = new DatabaseSync(':memory:');
+  const legacyConn = new DatabaseSync(':memory:');
   try {
-    let ddlExecs = 0;
-    const origExec = conn.exec.bind(conn);
-    conn.exec = sql => {
-      if (typeof sql === 'string' && /CREATE\s+(?:TABLE|INDEX|TRIGGER)/i.test(sql)) ddlExecs++;
-      return origExec(sql);
-    };
-
-    // 1. Rollback transacional não pode marcar o schema como inicializado
-    origExec('BEGIN IMMEDIATE');
-    assert.equal(conn.isTransaction, true);
+    // 1. Primeira inicialização usa no máximo 2 PRAGMA table_info agrupados; repetições na mesma conexão são no-op
+    const spy = instrument(conn);
     roleplayTables(conn);
-    assert.ok(ddlExecs > 0);
-    assert.ok(conn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='roleplay_n1_manifests'").get());
-    origExec('ROLLBACK');
-    assert.equal(conn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='roleplay_n1_manifests'").get(), undefined);
+    assert.ok(spy.counts.ddl > 0, 'primeira inicialização deve executar DDL');
+    assert.equal(spy.counts.pragmaTableInfo, 2, 'roleplayTables deve consolidar PRAGMA table_info em 2 consultas agrupadas');
 
-    // 2. Próxima chamada fora de transação recria o schema e marca (conn, 'roleplay-n1')
-    const beforeCommitInit = ddlExecs;
-    roleplayTables(conn);
-    assert.ok(ddlExecs > beforeCommitInit, 'schema deve ser recriado após rollback transacional');
-    assert.ok(conn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='roleplay_n1_manifests'").get());
-    assert.ok(conn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='roleplay_n1_receipts'").get());
-
-    // 3. Chamadas subsequentes na mesma conexão não reexecutam DDL
-    const afterCommitInit = ddlExecs;
+    spy.reset();
     roleplayTables(conn);
     roleplayTables(conn);
-    assert.equal(ddlExecs, afterCommitInit, 'roleplayTables não deve reexecutar DDL na mesma conexão');
+    assert.equal(spy.counts.ddl, 0, 'chamadas repetidas na mesma conexão não devem reexecutar DDL');
+    assert.equal(spy.counts.pragmaTableInfo, 0, 'chamadas repetidas na mesma conexão não devem reexecutar PRAGMA table_info');
 
-    // 4. Outra conexão ainda inicializa independentemente uma única vez
-    let ddlExecs2 = 0;
-    const origExec2 = conn2.exec.bind(conn2);
-    conn2.exec = sql => {
-      if (typeof sql === 'string' && /CREATE\s+(?:TABLE|INDEX|TRIGGER)/i.test(sql)) ddlExecs2++;
-      return origExec2(sql);
-    };
+    // 2. Conexão singleton db() já aquecida não reexecuta DDL/PRAGMA em leituras subsequentes
+    roleplayTables();
+    const singleton = db();
+    const origSingletonExec = singleton.exec;
+    const origSingletonPrepare = singleton.prepare;
+    const singletonSpy = instrument(singleton);
+    try {
+      getRoleplayMetrics();
+      getRoleplayMetrics();
+      assert.equal(singletonSpy.counts.ddl, 0, 'getRoleplayMetrics não deve reexecutar DDL em conexão já inicializada');
+      assert.equal(singletonSpy.counts.pragmaTableInfo, 0, 'getRoleplayMetrics não deve reexecutar PRAGMA table_info em conexão já inicializada');
+    } finally {
+      singleton.exec = origSingletonExec;
+      singleton.prepare = origSingletonPrepare;
+    }
+
+    // 3. Nova conexão independente ainda inicializa o schema normalmente
+    const spy2 = instrument(conn2);
     roleplayTables(conn2);
-    assert.ok(ddlExecs2 > 0);
-    const afterConn2Init = ddlExecs2;
-    roleplayTables(conn2);
-    assert.equal(ddlExecs2, afterConn2Init);
+    assert.ok(spy2.counts.ddl > 0, 'nova conexão independente deve inicializar o schema');
+    assert.equal(spy2.counts.pragmaTableInfo, 2);
+    const tables2 = conn2
+      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'roleplay_n1_%' ORDER BY name")
+      .all()
+      .map((r) => r.name);
+    assert.deepEqual(tables2, [
+      'roleplay_n1_manifests',
+      'roleplay_n1_receipts',
+      'roleplay_n1_verification_events',
+    ]);
+
+    // 4. Transação revertida (ROLLBACK) não envenena o cache de runSchemaInitOnce
+    txConn.exec('BEGIN IMMEDIATE');
+    assert.equal(txConn.isTransaction, true);
+    roleplayTables(txConn);
+    txConn.exec('ROLLBACK');
+    assert.equal(txConn.isTransaction, false);
+    const afterRollback = txConn
+      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'roleplay_n1_%'")
+      .all();
+    assert.equal(afterRollback.length, 0, 'ROLLBACK deve desfazer DDL criada dentro da transação');
+
+    const txSpy = instrument(txConn);
+    roleplayTables(txConn);
+    assert.ok(txSpy.counts.ddl > 0, 'após ROLLBACK, próxima chamada fora da transação deve reinicializar o schema');
+    const afterReinit = txConn
+      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'roleplay_n1_%' ORDER BY name")
+      .all()
+      .map((r) => r.name);
+    assert.deepEqual(afterReinit, [
+      'roleplay_n1_manifests',
+      'roleplay_n1_receipts',
+      'roleplay_n1_verification_events',
+    ]);
+    txSpy.reset();
+    roleplayTables(txConn);
+    assert.equal(txSpy.counts.ddl, 0);
+    assert.equal(txSpy.counts.pragmaTableInfo, 0);
+
+    // 5. Migração legada adiciona todas as 11 colunas ausentes com apenas 2 PRAGMA table_info
+    legacyConn.exec(`
+      CREATE TABLE roleplay_n1_manifests(id TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE roleplay_n1_receipts(id TEXT PRIMARY KEY, manifest_id TEXT NOT NULL, value TEXT NOT NULL);
+    `);
+    const legacySpy = instrument(legacyConn);
+    roleplayTables(legacyConn);
+    assert.equal(legacySpy.counts.pragmaTableInfo, 2);
+    const manifestCols = new Set(legacyConn.prepare('PRAGMA table_info(roleplay_n1_manifests)').all().map((c) => c.name));
+    const receiptCols = new Set(legacyConn.prepare('PRAGMA table_info(roleplay_n1_receipts)').all().map((c) => c.name));
+    for (const col of ['scenario_id', 'created_at']) assert.ok(manifestCols.has(col), `coluna ausente em manifests: ${col}`);
+    for (const col of [
+      'chain_seq',
+      'prev_receipt_digest',
+      'receipt_digest',
+      'chain_hash',
+      'candidate_id',
+      'verdict',
+      'safety_veto',
+      'queue_eligible',
+      'issued_at',
+    ]) {
+      assert.ok(receiptCols.has(col), `coluna ausente em receipts: ${col}`);
+    }
   } finally {
     conn.close();
     conn2.close();
+    txConn.close();
+    legacyConn.close();
   }
 });
 

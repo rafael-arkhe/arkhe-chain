@@ -1062,54 +1062,95 @@ test('billing_usage_invoices_alerts_respect_offline_bypass_and_cloud_gateway', a
   }
 });
 
-test('billingStore executa DDL uma única vez por (connection, key) e permanece seguro sob rollback transacional', () => {
+test('billingStore caches schema DDL and PRAGMA table_info per connection and handles rollback', () => {
+  const instrument = (conn) => {
+    const counts = { ddl: 0, pragmaTableInfo: 0 };
+    const origExec = conn.exec.bind(conn);
+    const origPrepare = conn.prepare.bind(conn);
+    conn.exec = (sql, ...args) => {
+      if (/\b(?:CREATE\s+(?:TABLE|TRIGGER|INDEX)|ALTER\s+TABLE)\b/i.test(sql)) counts.ddl += 1;
+      return origExec(sql, ...args);
+    };
+    conn.prepare = (sql, ...args) => {
+      if (/PRAGMA\s+table_info/i.test(sql)) counts.pragmaTableInfo += 1;
+      return origPrepare(sql, ...args);
+    };
+    return { counts, reset: () => { counts.ddl = 0; counts.pragmaTableInfo = 0; } };
+  };
+
   const conn = new DatabaseSync(':memory:');
   const conn2 = new DatabaseSync(':memory:');
+  const txConn = new DatabaseSync(':memory:');
   try {
-    let ddlExecs = 0;
-    const origExec = conn.exec.bind(conn);
-    conn.exec = sql => {
-      if (typeof sql === 'string' && /CREATE\s+(?:TABLE|INDEX|TRIGGER)/i.test(sql)) ddlExecs++;
-      return origExec(sql);
-    };
-
-    // 1. Rollback transacional não pode marcar o schema como inicializado
-    origExec('BEGIN IMMEDIATE');
-    assert.equal(conn.isTransaction, true);
+    // 1. Primeira inicialização executa DDL e PRAGMA; chamadas repetidas na mesma conexão são no-op
+    const spy = instrument(conn);
     assert.equal(billingStore(conn), conn);
-    assert.ok(ddlExecs > 0);
-    assert.ok(conn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='tenant_billing'").get());
-    origExec('ROLLBACK');
-    assert.equal(conn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='tenant_billing'").get(), undefined);
+    assert.ok(spy.counts.ddl > 0, 'primeira inicialização deve executar DDL');
+    assert.equal(spy.counts.pragmaTableInfo, 2, 'billingStore deve consultar PRAGMA table_info para invoices e usage_events');
 
-    // 2. Próxima chamada fora de transação recria o schema e marca (conn, 'billing')
-    const beforeCommitInit = ddlExecs;
-    billingStore(conn);
-    assert.ok(ddlExecs > beforeCommitInit, 'schema de billing deve ser recriado após rollback transacional');
-    assert.ok(conn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='tenant_billing'").get());
-    assert.ok(conn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='billing_invoices'").get());
+    spy.reset();
+    assert.equal(billingStore(conn), conn);
+    assert.equal(billingStore(conn), conn);
+    assert.equal(spy.counts.ddl, 0, 'chamadas repetidas na mesma conexão não devem reexecutar DDL');
+    assert.equal(spy.counts.pragmaTableInfo, 0, 'chamadas repetidas na mesma conexão não devem reexecutar PRAGMA table_info');
 
-    // 3. Chamadas subsequentes na mesma conexão não reexecutam DDL
-    const afterCommitInit = ddlExecs;
-    billingStore(conn);
-    billingStore(conn);
-    assert.equal(ddlExecs, afterCommitInit, 'billingStore não deve reexecutar DDL na mesma conexão');
+    // 2. Conexão singleton db() já inicializada não reexecuta DDL/PRAGMA
+    billingStore();
+    const singleton = db();
+    const origSingletonExec = singleton.exec;
+    const origSingletonPrepare = singleton.prepare;
+    const singletonSpy = instrument(singleton);
+    try {
+      billingStore();
+      billingStore();
+      assert.equal(singletonSpy.counts.ddl, 0, 'billingStore() em db() já inicializado não deve reexecutar DDL');
+      assert.equal(singletonSpy.counts.pragmaTableInfo, 0, 'billingStore() em db() já inicializado não deve reexecutar PRAGMA table_info');
+    } finally {
+      singleton.exec = origSingletonExec;
+      singleton.prepare = origSingletonPrepare;
+    }
 
-    // 4. Outra conexão ainda inicializa independentemente uma única vez
-    let ddlExecs2 = 0;
-    const origExec2 = conn2.exec.bind(conn2);
-    conn2.exec = sql => {
-      if (typeof sql === 'string' && /CREATE\s+(?:TABLE|INDEX|TRIGGER)/i.test(sql)) ddlExecs2++;
-      return origExec2(sql);
-    };
-    billingStore(conn2);
-    assert.ok(ddlExecs2 > 0);
-    const afterConn2Init = ddlExecs2;
-    billingStore(conn2);
-    assert.equal(ddlExecs2, afterConn2Init);
+    // 3. Nova conexão independente ainda inicializa o schema normalmente
+    const spy2 = instrument(conn2);
+    assert.equal(billingStore(conn2), conn2);
+    assert.ok(spy2.counts.ddl > 0, 'nova conexão independente deve inicializar o schema');
+    const billingTables = conn2
+      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('tenant_billing','billing_invoices','billing_usage_events','billing_quota_alerts') ORDER BY name")
+      .all()
+      .map((r) => r.name);
+    assert.deepEqual(billingTables, [
+      'billing_invoices',
+      'billing_quota_alerts',
+      'billing_usage_events',
+      'tenant_billing',
+    ]);
+
+    // 4. Transação revertida (ROLLBACK) não envenena o cache de runSchemaInitOnce
+    txConn.exec('BEGIN IMMEDIATE');
+    assert.equal(txConn.isTransaction, true);
+    billingStore(txConn);
+    txConn.exec('ROLLBACK');
+    assert.equal(txConn.isTransaction, false);
+    const afterRollback = txConn
+      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='tenant_billing'")
+      .all();
+    assert.equal(afterRollback.length, 0, 'ROLLBACK deve desfazer DDL criada dentro da transação');
+
+    const txSpy = instrument(txConn);
+    billingStore(txConn);
+    assert.ok(txSpy.counts.ddl > 0, 'após ROLLBACK, próxima chamada fora da transação deve reinicializar o schema');
+    assert.equal(
+      txConn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='tenant_billing'").all().length,
+      1,
+    );
+    txSpy.reset();
+    billingStore(txConn);
+    assert.equal(txSpy.counts.ddl, 0);
+    assert.equal(txSpy.counts.pragmaTableInfo, 0);
   } finally {
     conn.close();
     conn2.close();
+    txConn.close();
   }
 });
 

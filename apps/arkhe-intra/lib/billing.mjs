@@ -241,6 +241,14 @@ function parseDateBound(raw, isEnd) {
   return Math.floor(ms / 1000);
 }
 
+/**
+ * Contrato de inicialização idempotente de schema por conexão SQLite:
+ * - Executa DDL (`CREATE TABLE`/`INDEX`) e `PRAGMA table_info` apenas uma vez por
+ *   instância `connection`, via `runSchemaInitOnce` (guarda condicionada a `!connection.isTransaction`).
+ * - Conexões novas ou chamadas após `ROLLBACK` de transação inicializam o schema normalmente.
+ *
+ * @param {import('node:sqlite').DatabaseSync} [connection]
+ */
 export function billingStore(connection = db()) {
   runSchemaInitOnce(connection, 'billing', sql => {
     sql.exec(`CREATE TABLE IF NOT EXISTS tenant_billing (

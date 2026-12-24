@@ -23,6 +23,14 @@ import { normalizeNowMs, purgeExpiredRecords } from './lgpd-retention.mjs';
 export const ENTERPRISE_TTL_MS = 15 * 60 * 1000;
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+/**
+ * Contrato de inicialização idempotente de schema por conexão SQLite:
+ * - Executa DDL (`CREATE TABLE`/`TRIGGER`/`INDEX`) apenas uma vez por instância
+ *   `connection`, via `runSchemaInitOnce` (guarda condicionada a `!connection.isTransaction`).
+ * - Conexões novas ou chamadas após `ROLLBACK` de transação inicializam o schema normalmente.
+ *
+ * @param {import('node:sqlite').DatabaseSync} [connection]
+ */
 export function enterpriseTables(connection = db()) {
   runSchemaInitOnce(connection, 'enterprise', conn => {
     conn.exec(`CREATE TABLE IF NOT EXISTS enterprise_profile(id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL);
@@ -37,6 +45,7 @@ export function enterpriseTables(connection = db()) {
       CREATE INDEX IF NOT EXISTS enterprise_representation_challenges_expiry ON enterprise_representation_challenges(expires);`);
   });
 }
+export { enterpriseTables as tables };
 /**
  * Expurga deterministicamente registros vencidos nas tabelas mutáveis do fluxo Enterprise
  * (`enterprise_preview_requests`, `enterprise_previews` e `enterprise_representation_challenges`).
