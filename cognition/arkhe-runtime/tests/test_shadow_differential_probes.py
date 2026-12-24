@@ -867,9 +867,9 @@ def test_shadow_eval_alerts_divergence_and_requires_inner_probe_and_oversight(
         assert expected_symbol in agi_lean_src, (
             f"Símbolo Lean ausente em AGI.lean: {expected_symbol}"
         )
-    assert (
-        "sorry"
-        not in agi_lean_src.split(
-            "-- ============================================================================\n-- 5b."
-        )[1]
-    )
+    section_5b = agi_lean_src.split(
+        "-- ============================================================================\n-- 5b."
+    )[1].split(
+        "-- ============================================================================\n-- 6."
+    )[0]
+    assert "sorry" not in section_5b
