@@ -1067,3 +1067,52 @@ test('test_enterprise_onboarding_disables_inputs_while_busy', () => {
     'Etapa 5 deve aplicar disabled={busy} no checkbox de confirmação final',
   );
 });
+
+test('validatePemChainDraft e bloco .ent-pem-* cumprem contrato anti-slop (sem travessão, font-size >= 13px e grade de 4px)', () => {
+  const invalidDraft = validatePemChainDraft({
+    leaf: { name: 'invalido.pem', sizeBytes: 12, pem: 'NAO-E-UM-PEM' },
+    intermediates: [],
+  });
+  assert.equal(invalidDraft.status, 'invalid');
+  assert.ok(
+    invalidDraft.statusLabel.includes('Cadeia PEM inválida'),
+    'statusLabel inválido deve preservar "Cadeia PEM inválida" para compatibilidade com E2E',
+  );
+  assert.equal(
+    invalidDraft.statusLabel.includes('\u2014'),
+    false,
+    'statusLabel inválido não pode conter travessão Unicode em_dash (SLOP-I26)',
+  );
+
+  const a11yCss = readFileSync(join(root, 'app/enterprise-a11y.css'), 'utf8');
+  const pemBlockMatches = [...a11yCss.matchAll(/\.ent-pem-[^{]*\{([^}]*)\}/g)];
+  assert.ok(pemBlockMatches.length > 0, 'enterprise-a11y.css deve definir regras .ent-pem-*');
+
+  for (const match of pemBlockMatches) {
+    const ruleText = match[0];
+    const body = match[1];
+
+    for (const fontMatch of body.matchAll(/font-size\s*:\s*(\d+(?:\.\d+)?)px\b/g)) {
+      const sizePx = Number(fontMatch[1]);
+      assert.ok(
+        sizePx >= 13,
+        `Regra ${ruleText.split('{')[0].trim()} usa micro-texto font-size: ${sizePx}px (< 13px)`,
+      );
+    }
+
+    for (const spacingMatch of body.matchAll(
+      /(?:padding(?:-(?:top|right|bottom|left))?|margin(?:-(?:top|right|bottom|left))?|(?:row-|column-)?gap)\s*:\s*([^;]+);/g,
+    )) {
+      const value = spacingMatch[1];
+      for (const pxMatch of value.matchAll(/(\d+(?:\.\d+)?)px\b/g)) {
+        const px = Number(pxMatch[1]);
+        assert.equal(
+          px % 4,
+          0,
+          `Regra ${ruleText.split('{')[0].trim()} usa espaçamento fora da grade de 4px: ${spacingMatch[0].trim()}`,
+        );
+      }
+    }
+  }
+});
+
