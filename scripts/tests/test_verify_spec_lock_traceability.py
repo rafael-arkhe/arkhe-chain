@@ -233,6 +233,115 @@ class VerifySpecLockTraceabilityTests(unittest.TestCase):
             )
             self.assertIn("OK:", proc.stdout)
 
+    def test_rejects_unknown_keys_in_manifest_and_spec_lock(self) -> None:
+        base_manifest = _load_canonical_manifest()
+
+        # 1. Chave desconhecida no topo de humanoid-invariants-v1.json deve falhar fechado.
+        with tempfile.TemporaryDirectory() as tmp:
+            mutated_manifest = copy.deepcopy(base_manifest)
+            mutated_manifest["unexpected_root_field"] = "forbidden"
+            tmp_root, manifest_path, spec_path = _materialize_temp_repo(Path(tmp), mutated_manifest)
+            proc = _run_verify_cli(manifest_path, spec_path, tmp_root)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("FAIL_CLOSED", proc.stderr)
+            self.assertIn("unexpected_root_field", proc.stderr)
+
+        # 2. Chave desconhecida em item de traceability_graph deve falhar fechado.
+        mutated_entry = copy.deepcopy(base_manifest)
+        mutated_entry["traceability_graph"]["MG-6"]["extra_metadata"] = "forbidden"
+        with self.assertRaises(RuntimeError) as ctx:
+            verify_spec_lock.validate_traceability_graph(
+                mutated_entry, repo_root=REPO_ROOT, verify_files=False
+            )
+        self.assertIn("FAIL_CLOSED", str(ctx.exception))
+        self.assertIn("extra_metadata", str(ctx.exception))
+
+        # 3. Chave desconhecida em spec.lock.json deve falhar fechado.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            manifest_path = tmp_dir / "humanoid-invariants-v1.json"
+            spec_path = tmp_dir / "architecture-spec-v1.md"
+            lock_path = tmp_dir / "spec.lock.json"
+            manifest_path.write_text(json.dumps(base_manifest, indent=2) + "\n", encoding="utf-8")
+            shutil.copy2(SPEC_PATH, spec_path)
+            lock_data = {
+                "schema_version": "humanoid-spec-lock/v1",
+                "canonical_repository": base_manifest["canonical_repository"],
+                "canonical_document_path": base_manifest["document_path"],
+                "document_sha256": base_manifest["document_sha256"],
+                "aae_section_sha256": base_manifest["sections"]["AAE-1..AAE-6"]["sha256"],
+                "rogue_field": True,
+            }
+            lock_path.write_text(json.dumps(lock_data, indent=2) + "\n", encoding="utf-8")
+
+            proc = _run_verify_cli(
+                manifest_path,
+                spec_path,
+                tmp_dir,
+                extra_args=["--spec-lock", str(lock_path)],
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("FAIL_CLOSED", proc.stderr)
+            self.assertIn("rogue_field", proc.stderr)
+
+    def test_rejects_duplicate_json_keys_fail_closed(self) -> None:
+        with self.assertRaises(ValueError) as ctx:
+            verify_spec_lock.load_strict_json('{"a": 1, "a": 2}')
+        self.assertIn("FAIL_CLOSED", str(ctx.exception))
+
+        # Colisão pós-NFC também deve falhar fechado.
+        with self.assertRaises(ValueError) as nfc_ctx:
+            verify_spec_lock.load_strict_json('{"caf\\u00e9": 1, "cafe\\u0301": 2}')
+        self.assertIn("FAIL_CLOSED", str(nfc_ctx.exception))
+
+        base_manifest = _load_canonical_manifest()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            manifest_path = tmp_dir / "humanoid-invariants-v1.json"
+            spec_path = tmp_dir / "architecture-spec-v1.md"
+            lock_path = tmp_dir / "spec.lock.json"
+            manifest_path.write_text(json.dumps(base_manifest, indent=2) + "\n", encoding="utf-8")
+            shutil.copy2(SPEC_PATH, spec_path)
+
+            dup_lock_raw = (
+                "{\n"
+                '  "schema_version": "humanoid-spec-lock/v1",\n'
+                '  "schema_version": "humanoid-spec-lock/v1",\n'
+                f'  "canonical_repository": "{base_manifest["canonical_repository"]}",\n'
+                f'  "canonical_document_path": "{base_manifest["document_path"]}",\n'
+                f'  "document_sha256": "{base_manifest["document_sha256"]}",\n'
+                f'  "aae_section_sha256": "{base_manifest["sections"]["AAE-1..AAE-6"]["sha256"]}"\n'
+                "}\n"
+            )
+            lock_path.write_text(dup_lock_raw, encoding="utf-8")
+            proc = _run_verify_cli(
+                manifest_path,
+                spec_path,
+                tmp_dir,
+                extra_args=["--spec-lock", str(lock_path)],
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("FAIL_CLOSED", proc.stderr)
+
+    def test_rejects_nan_and_infinity_constants(self) -> None:
+        for token in ("NaN", "Infinity", "-Infinity"):
+            with self.assertRaises(ValueError) as ctx:
+                verify_spec_lock.load_strict_json(f'{{"value": {token}}}')
+            self.assertIn("FAIL_CLOSED", str(ctx.exception))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            manifest_path = tmp_dir / "humanoid-invariants-v1.json"
+            spec_path = tmp_dir / "architecture-spec-v1.md"
+            shutil.copy2(SPEC_PATH, spec_path)
+            manifest_path.write_text(
+                '{"schema_version": "humanoid-invariants-manifest/v1", "sections": {"AAE-1..AAE-6": {"start_line": NaN}}}',
+                encoding="utf-8",
+            )
+            proc = _run_verify_cli(manifest_path, spec_path, tmp_dir)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("FAIL_CLOSED", proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

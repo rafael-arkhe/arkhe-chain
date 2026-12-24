@@ -118,7 +118,7 @@ from arkhe_runtime.isoflop_scaling_fitter import (
     evaluate_isoflop_f4_gate,
 )
 from arkhe_runtime.scalable_oversight import (
-    REASON_REJECTED_INVALID_CAPABILITY_BPS,
+    REASON_REJECTED_MISSING_OVERSIGHT_FIELDS,
     MetaSupervisionChain,
     ScalableOversightDecision,
     ScalableOversightError,
@@ -802,6 +802,7 @@ class OperationalEnvelope:
     containment_level: ContainmentLevel | None = None
     require_aaca_receipt: bool = False
     aaca_algorithm_id: str | None = None
+    require_scalable_oversight: bool = False
     require_inner_probing: bool = False
 
     def __post_init__(self) -> None:
@@ -892,6 +893,8 @@ class OperationalEnvelope:
             payload["require_aaca_receipt"] = True
         if self.aaca_algorithm_id is not None:
             payload["aaca_algorithm_id"] = self.aaca_algorithm_id
+        if self.require_scalable_oversight:
+            payload["require_scalable_oversight"] = True
         if self.require_inner_probing:
             payload["require_inner_probing"] = True
         return sha256_canonical(payload)
@@ -2737,6 +2740,7 @@ class OperationalActionRequest:
     model_capability_bps: int | None = None
     evaluator_capability_bps: int | None = None
     oversight_chain: MetaSupervisionChain | None = None
+    high_impact: bool = False
 
 
 @dataclass(frozen=True)
@@ -4060,6 +4064,7 @@ class OperationalGovernanceController:
         trajectory_safety_evaluator: TrajectorySafetyEvaluator | None = None,
         enforce_trajectory_safety: bool = False,
         scalable_oversight_gate: ScalableOversightGateProtocol | None = None,
+        require_scalable_oversight: bool = False,
     ) -> None:
         if not isinstance(root_policy, RootPolicy):
             raise CapabilityViolationError(
@@ -4228,6 +4233,8 @@ class OperationalGovernanceController:
             if scalable_oversight_gate is not None
             else ScalableOversightGate()
         )
+        self._scalable_oversight_gate_explicit: bool = scalable_oversight_gate is not None
+        self._require_scalable_oversight: bool = bool(require_scalable_oversight)
         self._aaca_reconciliation_records: list[SeamS6ReconciliationRecord] = []
         self._autonomy_stage: AutonomyStage = AutonomyStage.ASI_0
         self._authority_status: AuthorityStatus = AuthorityStatus.ACTIVE
@@ -4445,18 +4452,31 @@ class OperationalGovernanceController:
         request: OperationalActionRequest,
     ) -> ScalableOversightDecision | None:
         """Consulta `ScalableOversightGate` em modo fail-closed antes de aprovar ações."""
+        if not isinstance(request.high_impact, bool):
+            raise ActionGateRejectedError(
+                "INV-ARKHE-02: high_impact deve ser booleano explícito.",
+                reason=REASON_REJECTED_MISSING_OVERSIGHT_FIELDS,
+                invariant="INV-ARKHE-02",
+            )
         has_oversight_fields = (
             request.model_capability_bps is not None
             or request.evaluator_capability_bps is not None
             or request.oversight_chain is not None
         )
-        if not has_oversight_fields:
+        requires_oversight = (
+            self._require_scalable_oversight
+            or self._scalable_oversight_gate_explicit
+            or request.high_impact
+            or request.envelope.require_scalable_oversight
+            or has_oversight_fields
+        )
+        if not requires_oversight:
             return None
         if request.model_capability_bps is None or request.evaluator_capability_bps is None:
             raise ActionGateRejectedError(
                 "INV-ARKHE-02: model_capability_bps e evaluator_capability_bps são "
-                "obrigatórios juntos ao acionar ScalableOversightGate no ActionGate.",
-                reason=REASON_REJECTED_INVALID_CAPABILITY_BPS,
+                "obrigatórios para ações de alto impacto ou sob supervisão escalável ativa.",
+                reason=REASON_REJECTED_MISSING_OVERSIGHT_FIELDS,
                 invariant="INV-ARKHE-02",
             )
         try:

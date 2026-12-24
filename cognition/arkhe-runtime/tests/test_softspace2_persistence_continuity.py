@@ -421,3 +421,137 @@ def test_epoch_drift_shredded_reinsert_and_symlink_storage_dir_fail_closed(tmp_p
     )
     with pytest.raises(PersistenceContinuityError, match="SYMLINK"):
         wg_symlink.recover_from_crash()
+
+
+def test_episodic_canonical_digest_and_replay_mac_enforce_nfc_jcs_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """Teste consumidor adversarial (`F0-I03`): exige `UTF-8 -> NFC -> RFC 8785 JCS` fail-closed.
+
+    Falha imediatamente se normalização NFC, rejeição de `NaN`/`Inf`, rejeição de colisões de
+    chaves NFC ou rejeição de tipos não-JSON forem removidas de `_canonical_sha256()` ou
+    `_compute_replay_token_mac()`.
+    """
+    import hashlib
+    import hmac
+    import unicodedata
+
+    from arkhe_runtime.episodic_memory import _canonical_sha256
+    from arkhe_runtime.experiment_contract import jcs_canonical_bytes, sha256_jcs_canonical
+
+    nfc_label = unicodedata.normalize("NFC", "Decisão")
+    nfd_label = unicodedata.normalize("NFD", "Decisão")
+    assert nfc_label != nfd_label
+
+    # 1. Paridade NFC == NFD em `_canonical_sha256()` e alinhamento exato com `sha256_jcs_canonical`
+    tombstone_payload_nfc = {
+        "kind": "lgpd_tombstone",
+        "label": nfc_label,
+        "reason": f"LGPD Art. 18 VI — {nfc_label} do titular",
+    }
+    tombstone_payload_nfd = {
+        "kind": "lgpd_tombstone",
+        "label": nfd_label,
+        "reason": f"LGPD Art. 18 VI — {nfd_label} do titular",
+    }
+    assert _canonical_sha256(tombstone_payload_nfc) == _canonical_sha256(tombstone_payload_nfd)
+    assert _canonical_sha256(tombstone_payload_nfd) == sha256_jcs_canonical(tombstone_payload_nfc)
+
+    # 2. Paridade NFC == NFD em snapshots atômicos + tombstones LGPD no adaptador consumidor
+    replay_secret = b"arkhe-softspace2-f0-i03-secret32"
+    _, memory_nfc, hashes_nfc = _seed_anchored_receipts(count=2)
+    _, memory_nfd, hashes_nfd = _seed_anchored_receipts(count=2)
+    assert hashes_nfc == hashes_nfd
+
+    dir_nfc = tmp_path / "wg_nfc"
+    dir_nfd = tmp_path / "wg_nfd"
+    wg_nfc = EpisodicMemoryWormGraphAdapter(
+        memory_nfc,
+        verify=True,
+        storage_dir=dir_nfc,
+        session_id=f"session-{nfc_label}",
+        replay_secret=replay_secret,
+    )
+    wg_nfd = EpisodicMemoryWormGraphAdapter(
+        memory_nfd,
+        verify=True,
+        storage_dir=dir_nfd,
+        session_id=f"session-{nfd_label}",
+        replay_secret=replay_secret,
+    )
+
+    wg_nfc.apply_lgpd_tombstone(
+        target_record_hash=hashes_nfc[0],
+        subject_id="titular-f0-i03",
+        reason="LGPD Art. 18 VI: eliminacao",
+        timestamp_unix=1_500,
+    )
+    wg_nfd.apply_lgpd_tombstone(
+        target_record_hash=hashes_nfd[0],
+        subject_id="titular-f0-i03",
+        reason="LGPD Art. 18 VI: eliminacao",
+        timestamp_unix=1_500,
+    )
+
+    anchor_nfc = wg_nfc.commit_atomic_snapshot(timestamp_unix=1_600)
+    anchor_nfd = wg_nfd.commit_atomic_snapshot(timestamp_unix=1_600)
+    assert anchor_nfc.state_root == anchor_nfd.state_root
+    assert anchor_nfc.anchor_hash == anchor_nfd.anchor_hash
+
+    wal_frame_nfc = json.loads((dir_nfc / "wal.log").read_text(encoding="utf-8").splitlines()[-1])
+    wal_frame_nfd = json.loads((dir_nfd / "wal.log").read_text(encoding="utf-8").splitlines()[-1])
+    assert wal_frame_nfc["frame_sha256"] == wal_frame_nfd["frame_sha256"]
+
+    # 3. Paridade NFC == NFD em `_compute_replay_token_mac()` e alinhamento com `jcs_canonical_bytes`
+    token_fields_base = {
+        "token_id": "crt-f0-i03-fixed",
+        "anchor_seq": anchor_nfc.anchor_seq,
+        "anchor_hash": anchor_nfc.anchor_hash,
+        "mmr_root": anchor_nfc.mmr_root,
+        "state_root": anchor_nfc.state_root,
+        "policy_epoch": anchor_nfc.policy_epoch,
+        "safety_plane_epoch": anchor_nfc.safety_plane_epoch,
+        "issued_at_unix": 1_700,
+        "expires_at_unix": 1_820,
+    }
+    token_fields_nfc = {
+        **token_fields_base,
+        "source_session_id": f"session-{nfc_label}",
+        "target_session_id": f"destino-{nfc_label}",
+    }
+    token_fields_nfd = {
+        **token_fields_base,
+        "source_session_id": f"session-{nfd_label}",
+        "target_session_id": f"destino-{nfd_label}",
+    }
+    mac_nfc = wg_nfc._compute_replay_token_mac(token_fields_nfc)
+    mac_nfd = wg_nfd._compute_replay_token_mac(token_fields_nfd)
+    expected_mac = (
+        "0x"
+        + hmac.new(
+            replay_secret,
+            b"ARKHE:SOFTSPACE2:REPLAY_TOKEN:v1:" + jcs_canonical_bytes(token_fields_nfc),
+            hashlib.sha256,
+        ).hexdigest()
+    )
+    assert mac_nfc == mac_nfd == expected_mac
+
+    # 4. Rejeição fail-closed de valores não finitos (`NaN`, `+Inf`, `-Inf`)
+    for bad_value in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(PersistenceContinuityError, match="FAIL_CLOSED:"):
+            _canonical_sha256({"metric": bad_value})
+        with pytest.raises(PersistenceContinuityError, match="FAIL_CLOSED:"):
+            wg_nfc._compute_replay_token_mac({**token_fields_nfc, "bad_metric": bad_value})
+
+    # 5. Rejeição fail-closed de colisão de chaves após normalização NFC
+    nfc_key = unicodedata.normalize("NFC", "café")
+    nfd_key = unicodedata.normalize("NFD", "café")
+    assert nfc_key != nfd_key
+    with pytest.raises(PersistenceContinuityError, match="FAIL_CLOSED:"):
+        _canonical_sha256({nfc_key: 1, nfd_key: 2})
+    with pytest.raises(PersistenceContinuityError, match="FAIL_CLOSED:"):
+        wg_nfc._compute_replay_token_mac({**token_fields_nfc, nfc_key: 1, nfd_key: 2})
+
+    # 6. Rejeição fail-closed de objetos não-JSON (sem fallback implícito `default=str`)
+    with pytest.raises(PersistenceContinuityError, match="FAIL_CLOSED:"):
+        _canonical_sha256({"unsupported": object()})

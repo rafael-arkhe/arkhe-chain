@@ -91,7 +91,7 @@ export {MAX_LEDGER_JSON_BYTES, MAX_LOCAL_AUDIO_BYTES};
   templateUrl: './app.html',
   styleUrl: './app.css',
   host: {
-    '(document:keydown.escape)': 'closeCheckModal()'
+    '(document:keydown.escape)': 'onEscapeKey()'
   }
 })
 export class App {
@@ -683,6 +683,10 @@ export class App {
   onEscapeKey() {
     if (this.selectedCheck()) {
       this.closeCheckModal();
+      return;
+    }
+    if (this.verificationError()) {
+      this.dismissVerificationError();
     }
   }
 

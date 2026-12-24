@@ -443,6 +443,7 @@ jobs:
           import Percolation
           import AGI
           import AGIKernel
+          import AacaA3LogisticConvexity
 
           #print axioms Boundary.BoundarySystem.amend_project_idempotent
           #print axioms Boundary.BoundarySystem.cycle_restores_invariant
@@ -484,11 +485,17 @@ jobs:
           #print axioms AGIKernel.validateTransitionC_sound
           #print axioms AGIKernel.validateNeuralCertC_sound
           #print axioms AGIKernel.validateCausalTrajectoryStepC_sound
+          #print axioms AacaA3LogisticConvexity.sigmoid_pos
+          #print axioms AacaA3LogisticConvexity.sigmoid_lt_one
+          #print axioms AacaA3LogisticConvexity.hasDerivAt_logisticLoss
+          #print axioms AacaA3LogisticConvexity.logisticLoss_strictConvexOn
+          #print axioms AacaA3LogisticConvexity.hessianQuadraticForm_nonneg
+          #print axioms AacaA3LogisticConvexity.hessianQuadraticForm_pos_of_l2_pos
           EOF
           )"
           printf '%s\n' "$axioms_out"
           if printf '%s\n' "$axioms_out" | grep -q "sorryAx"; then
-            echo "::error::Axioma sorryAx detectado nas provas formais (Boundary, LLM, Percolation, AGI, AGIKernel)"
+            echo "::error::Axioma sorryAx detectado nas provas formais (Boundary, LLM, Percolation, AGI, AGIKernel, AacaA3LogisticConvexity)"
             exit 1
           fi
 
