@@ -895,16 +895,22 @@ async fn allowlisted_executor_enforces_allowlist_and_passes_operation_id_idempot
         })
         .await;
 
-    // Fail-closed allowlist URL validation: reject non-loopback http://, link-local, metadata, userinfo.
+    // Fail-closed allowlist URL validation: reject non-loopback http://, link-local, metadata, userinfo,
+    // control chars, leading/trailing whitespace, malformed URLs, and non-HTTP(S) schemes.
     for forbidden_url in [
         "http://webhook.example/dispatch",
         "http://localhost.evil.com/dispatch",
+        "http://127.0.0.1.evil.com/dispatch",
         "http://169.254.169.254/latest/meta-data/",
         "https://169.254.169.254/latest/meta-data/",
         "https://[fe80::1]/dispatch",
         "https://[::ffff:169.254.169.254]/dispatch",
         "https://metadata.google.internal/computeMetadata/v1/",
         "https://user:pass@webhook.example/dispatch",
+        "ftp://webhook.example/dispatch",
+        "https://",
+        "https://webhook.example/dispatch\r\nX-Injected: 1",
+        " https://webhook.example/dispatch",
     ] {
         let bad_cfg = AllowlistedCapabilitiesConfig {
             capabilities: vec![AllowlistedCapabilityEntry {
@@ -984,6 +990,16 @@ async fn allowlisted_executor_enforces_allowlist_and_passes_operation_id_idempot
             }),
         )
         .route(
+            "/redirect-307",
+            post(|| async {
+                (
+                    StatusCode::TEMPORARY_REDIRECT,
+                    [(header::LOCATION, "/redirect-target")],
+                    "redirecting",
+                )
+            }),
+        )
+        .route(
             "/redirect-target",
             any(move |headers: HeaderMap| {
                 let hits = Arc::clone(&hits_clone);
@@ -999,7 +1015,7 @@ async fn allowlisted_executor_enforces_allowlist_and_passes_operation_id_idempot
         )
         .route(
             "/oversized",
-            post(|| async { (StatusCode::OK, vec![b'A'; MAX_HTTP_RESPONSE_BYTES + 1024]) }),
+            post(|| async { (StatusCode::OK, vec![b'A'; MAX_HTTP_RESPONSE_BYTES + 1]) }),
         );
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1132,44 +1148,49 @@ async fn allowlisted_executor_enforces_allowlist_and_passes_operation_id_idempot
         assert_eq!(row.4["operation_id"], expected_op_id);
     }
 
-    // HTTP 302 redirect must fail closed without following or leaking Authorization (sync + async).
-    let redirect_executor = AllowlistedCapabilityExecutor::new(AllowlistedCapabilitiesConfig {
-        capabilities: vec![AllowlistedCapabilityEntry {
-            intent_type: WorkIntentType::Publish,
-            target: CapabilityTarget::HttpWebhook {
-                url: format!("http://{addr}/redirect-302"),
-                timeout_ms: 5_000,
-                authorization_header: Some("Bearer upstream-secret".into()),
-            },
-        }],
-    })
-    .unwrap();
-    let async_redir_err = redirect_executor
-        .execute_with_agi_metrics_async(&allowed_intent, b"redir-async", &verified_metrics)
-        .await
-        .unwrap_err();
-    assert!(
-        async_redir_err.contains("302") || async_redir_err.to_lowercase().contains("redirect"),
-        "expected async webhook redirect rejection, got: {async_redir_err}"
-    );
-    let sync_redir_err = redirect_executor
-        .execute_with_agi_metrics(&allowed_intent, b"redir-sync", &verified_metrics)
-        .unwrap_err();
-    assert!(
-        sync_redir_err.contains("302") || sync_redir_err.to_lowercase().contains("redirect"),
-        "expected sync webhook redirect rejection, got: {sync_redir_err}"
-    );
+    // HTTP 302 and 307 redirects must fail closed without following or leaking Authorization (sync + async).
+    for (route, expected_code) in [("/redirect-302", "302"), ("/redirect-307", "307")] {
+        let redirect_executor = AllowlistedCapabilityExecutor::new(AllowlistedCapabilitiesConfig {
+            capabilities: vec![AllowlistedCapabilityEntry {
+                intent_type: WorkIntentType::Publish,
+                target: CapabilityTarget::HttpWebhook {
+                    url: format!("http://{addr}{route}"),
+                    timeout_ms: 5_000,
+                    authorization_header: Some("Bearer upstream-secret".into()),
+                },
+            }],
+        })
+        .unwrap();
+        let async_redir_err = redirect_executor
+            .execute_with_agi_metrics_async(&allowed_intent, b"redir-async", &verified_metrics)
+            .await
+            .unwrap_err();
+        assert!(
+            async_redir_err.contains(expected_code)
+                || async_redir_err.to_lowercase().contains("redirect"),
+            "expected async webhook {expected_code} redirect rejection, got: {async_redir_err}"
+        );
+        let sync_redir_err = redirect_executor
+            .execute_with_agi_metrics(&allowed_intent, b"redir-sync", &verified_metrics)
+            .unwrap_err();
+        assert!(
+            sync_redir_err.contains(expected_code)
+                || sync_redir_err.to_lowercase().contains("redirect"),
+            "expected sync webhook {expected_code} redirect rejection, got: {sync_redir_err}"
+        );
+    }
     assert_eq!(
         redirect_target_hits.load(Ordering::SeqCst),
         0,
-        "webhook HTTP 302 redirect target must never be requested"
+        "webhook HTTP redirect target must never be requested"
     );
     assert!(
         !redirect_leaked_auth.load(Ordering::SeqCst),
         "webhook Authorization header must never be sent to redirect target"
     );
 
-    // Oversized response (> 2 MiB) must fail closed (sync + async).
+    // Oversized response (> 2 MiB, exact +1 byte boundary) must fail closed (sync + async).
+    assert_eq!(MAX_HTTP_RESPONSE_BYTES, 2 * 1024 * 1024);
     let oversized_executor = AllowlistedCapabilityExecutor::new(AllowlistedCapabilitiesConfig {
         capabilities: vec![AllowlistedCapabilityEntry {
             intent_type: WorkIntentType::Publish,
