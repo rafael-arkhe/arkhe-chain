@@ -461,6 +461,7 @@ def encode_compute_request_v2_message_hash_calldata(
     step_index: int = 0,
     parent_receipt_hash: str = ZERO_BYTES32_HEX,
     policy_epoch: int = 0,
+    action_type: int = ACTION_TYPE_CHAT,
 ) -> str:
     """Codifica calldata para `ActionGate.computeRequestV2MessageHash(ActionRequestV2)`."""
     encoded = _encode_action_request_v2_struct(
@@ -472,6 +473,7 @@ def encode_compute_request_v2_message_hash_calldata(
         pubkey=pubkey,
         signature_scheme=signature_scheme,
         capability_flags=capability_flags,
+        action_type=action_type,
         action_scope=action_scope,
         plan_id=plan_id,
         step_index=step_index,
@@ -496,6 +498,7 @@ def encode_execute_request_v2_calldata(
     step_index: int = 0,
     parent_receipt_hash: str = ZERO_BYTES32_HEX,
     policy_epoch: int = 0,
+    action_type: int = ACTION_TYPE_CHAT,
 ) -> str:
     """Codifica calldata para `ActionGate.executeRequestV2(ActionRequestV2)`."""
     encoded = _encode_action_request_v2_struct(
@@ -507,6 +510,7 @@ def encode_execute_request_v2_calldata(
         pubkey=pubkey,
         signature_scheme=signature_scheme,
         capability_flags=capability_flags,
+        action_type=action_type,
         action_scope=action_scope,
         plan_id=plan_id,
         step_index=step_index,
@@ -666,6 +670,11 @@ def _verify_low_s_ecdsa(digest_hex: str, signature: bytes, expected_signer: str)
         return False
 
 
+def _is_infrastructural_action_type(action_type: int) -> bool:
+    """Classifica `action_type` em modo fail-closed (`CHAT` = advisory; qualquer outro = executável)."""
+    return int(action_type) != ACTION_TYPE_CHAT
+
+
 def validate_inference_envelope(
     envelope: InferenceEnvelope,
     *,
@@ -733,7 +742,17 @@ def validate_inference_envelope(
             detail="workload_id ausente no InferenceEnvelope",
         )
 
-    if not is_valid_hardware_quote(envelope.hardware_quote, require_tee=require_tee_attestation):
+    if _is_infrastructural_action_type(action_type):
+        if not is_valid_hardware_quote(envelope.hardware_quote, require_tee=True):
+            return EnvelopeValidationResult(
+                valid=False,
+                reason_code=REASON_AGENCY_THRESHOLD_DENIED,
+                detail=(
+                    "AgencyThreshold: ação executável (TOOL_CALL) de modelo open-weight "
+                    "rejeita UNATTESTED_LOCAL e exige atestação TEE válida"
+                ),
+            )
+    elif not is_valid_hardware_quote(envelope.hardware_quote, require_tee=require_tee_attestation):
         return EnvelopeValidationResult(
             valid=False,
             reason_code=REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX,
@@ -1554,7 +1573,6 @@ class ActionGateClient:
             if capability_flags is not None
             else (CAP_HTN_STEP if use_htn_cap else 0)
         )
-        del action_type
         capability_flags = resolved_capability_flags
 
         prompt = self.build_prompt(
@@ -1590,11 +1608,59 @@ class ActionGateClient:
         if rejected_aaca is not None:
             return rejected_aaca
 
+        # AgencyThreshold fail-closed: modelos open-weight em TOOL_CALL exigem CAP_PROOF_ENVELOPE
+        # ou CAP_DUAL_FACTOR_BN254_TEE antes de invocar executor ou transmitir transação.
+        if _is_infrastructural_action_type(action_type) and self.model_registry is not None:
+            try:
+                registered_weights = self.model_registry.model_weights_hash(self.model_id)
+                normalized_weights = normalize_bytes32_strict(registered_weights)
+                is_open_weight = (
+                    normalized_weights is not None and normalized_weights != ZERO_BYTES32_HEX
+                )
+            except Exception:
+                # Falha fechada: indisponibilidade do registro exige prova/TEE em TOOL_CALL.
+                is_open_weight = True
+            has_agency_proof = (
+                capability_flags & (CAP_PROOF_ENVELOPE | CAP_DUAL_FACTOR_BN254_TEE)
+            ) != 0
+            if is_open_weight and not has_agency_proof:
+                self._nonce -= 1
+                return ActionGateReceipt(
+                    approved=False,
+                    reason_code=REASON_AGENCY_THRESHOLD_DENIED,
+                    receipt_hash=ZERO_BYTES32_HEX,
+                    parent_hash=ZERO_BYTES32_HEX,
+                    model_id=self.model_id,
+                    chat_seed=ZERO_BYTES32_HEX,
+                    reply_hash=ZERO_BYTES32_HEX,
+                    reply=b"",
+                    sequence=0,
+                    mmr_root=ZERO_BYTES32_HEX,
+                    proposal_hash=proposal_hash,
+                    nonce=nonce,
+                    prompt=prompt,
+                    action=action,
+                    tx_hash=None,
+                    action_scope=resolved_scope,
+                    plan_id=resolved_plan_id,
+                    step_index=resolved_step_index,
+                    parent_receipt_hash=resolved_parent_receipt,
+                    causal_parents=resolved_parents,
+                    seam_s7_approved=False,
+                    seam_s7_digest=ZERO_BYTES32_HEX,
+                    terminal_state=TERMINAL_STATE_G_FAIL,
+                    aaca_algorithm_card_digest=aaca_card_digest,
+                    aaca_gate_verdicts_digest=aaca_verdicts_digest,
+                    aaca_epistemic_state=aaca_epistemic_state,
+                    aaca_containment_level=aaca_containment_level,
+                )
+
         self.last_request_v2 = {
             "proposal_hash": proposal_hash,
             "model_id": self.model_id,
             "nonce": nonce,
             "capability_flags": capability_flags,
+            "action_type": int(action_type),
             "action_scope": resolved_scope,
             "plan_id": resolved_plan_id,
             "step_index": resolved_step_index,
@@ -1662,6 +1728,7 @@ class ActionGateClient:
             plan_id=resolved_plan_id,
             step_index=resolved_step_index,
             parent_receipt_hash=resolved_parent_receipt,
+            action_type=action_type,
         )
         digest_hex = _json_rpc(
             self.rpc_url,
@@ -1684,6 +1751,7 @@ class ActionGateClient:
             plan_id=resolved_plan_id,
             step_index=resolved_step_index,
             parent_receipt_hash=resolved_parent_receipt,
+            action_type=action_type,
         )
         from_addr = self.sender_address or ("0x" + pubkey.hex())
 

@@ -2455,8 +2455,9 @@ contract ActionGateTest is Test {
 
         // 1. TOOL_CALL de modelo open-weight apenas com CAP_SKILL_PIN (sem CAP_PROOF_ENVELOPE/CAP_DUAL_FACTOR_BN254_TEE)
         //    deve falhar fechado com REASON_AGENCY_THRESHOLD_DENIED sem consumir orçamento, nonce ou chamar chat().
-        vm.expectCall(address(safetyPlane), abi.encodeWithSelector(ISafetyPlane.consumeActionBudget.selector), 0);
-        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
+        //    Ao longo do teste: 0 chamadas nos 2 casos rejeitados + exatamente 2 chamadas nos 2 controles positivos finais.
+        vm.expectCall(address(safetyPlane), abi.encodeWithSelector(ISafetyPlane.consumeActionBudget.selector), 2);
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 2);
 
         (ActionGate.ActionRequestV2 memory noProofReq,) =
             _buildSignedBasicRequestV2(PROPOSAL_HASH, openWeightModelId, 1, PROMPT);

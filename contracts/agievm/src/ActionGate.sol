@@ -1027,6 +1027,14 @@ contract ActionGate {
         digests.hasProofEnvelope = isV2 && ((req.capabilityFlags & CAP_PROOF_ENVELOPE) != 0);
         digests.hasDualFactor = isV2 && ((req.capabilityFlags & CAP_DUAL_FACTOR_BN254_TEE) != 0);
         {
+            (bool agencyOk, bytes32 agencyReason) = _checkAgencyThreshold(
+                req.modelId, req.actionType, isV2, digests.hasProofEnvelope, digests.hasDualFactor
+            );
+            if (!agencyOk) {
+                return _shortCircuitGFail(agencyReason, req.proposalHash);
+            }
+        }
+        {
             (bool schemeOk, bytes32 schemeReason) =
                 _checkModelProofScheme(req.modelId, digests.hasProofEnvelope || digests.hasDualFactor);
             if (!schemeOk) {
@@ -1533,6 +1541,37 @@ contract ActionGate {
             return (false, ReasonCodes.REJECTED_INVALID_SIGNATURE);
         }
 
+        return (true, ReasonCodes.APPROVED);
+    }
+
+    /// @dev Enforça o `AgencyThreshold` em modo fail-closed: modelos registrados como open-weight
+    ///      (`modelRegistry.modelWeightsHash(modelId) != bytes32(0)`) em `ActionType.TOOL_CALL`
+    ///      exigem obrigatoriamente `CAP_PROOF_ENVELOPE` ou `CAP_DUAL_FACTOR_BN254_TEE`.
+    function _checkAgencyThreshold(
+        bytes32 modelId,
+        ActionType actionType,
+        bool isV2,
+        bool hasProofEnvelope,
+        bool hasDualFactor
+    ) internal view returns (bool ok, bytes32 reasonCode) {
+        if (!isV2 || actionType != ActionType.TOOL_CALL) {
+            return (true, ReasonCodes.APPROVED);
+        }
+        bytes32 weightsHash;
+        try modelRegistry.modelWeightsHash(modelId) returns (bytes32 w) {
+            weightsHash = w;
+        } catch {
+            if (!hasProofEnvelope && !hasDualFactor) {
+                return (false, ReasonCodes.REASON_AGENCY_THRESHOLD_DENIED);
+            }
+            return (true, ReasonCodes.APPROVED);
+        }
+        if (weightsHash == bytes32(0)) {
+            return (true, ReasonCodes.APPROVED);
+        }
+        if (!hasProofEnvelope && !hasDualFactor) {
+            return (false, ReasonCodes.REASON_AGENCY_THRESHOLD_DENIED);
+        }
         return (true, ReasonCodes.APPROVED);
     }
 
