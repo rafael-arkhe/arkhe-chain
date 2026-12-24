@@ -5,10 +5,11 @@
 //! sem introduzir motor de decisão nem armazenamento paralelo.
 
 use arkhe_core::evidence::{EvidenceCommitter, EvidenceEnvelope};
-use arkhe_core::photonic::{
+use arkhe_core::photonic::evidence_layer::{
     build_photonic_finality_envelope, build_ring6_escalation_envelope, PhotonicEvidenceProvider,
-    PhotonicRejection, Ring6EscalationEvent, REJECTED_LINK_DEGRADATION,
+    PhotonicRejection, Ring6EscalationEvent,
 };
+use arkhe_core::photonic::REJECTED_LINK_DEGRADATION;
 use arkhe_core::Digest32;
 use arkhe_verify_core::rbb::mmr::{self, Frontier, Proof};
 use async_trait::async_trait;

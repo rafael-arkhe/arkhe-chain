@@ -8,9 +8,8 @@ fn dream_rsi_shadow_run_verifies_rollback_and_blocks_protected_violations() {
         evaluate_shadow_run, host_eval_signing_message, propose_with_shadow_evidence,
         HostShadowCaseAttestationPayload, ShadowCase, ShadowComparisonConfig,
         SignedShadowReportAttestation, HOST_EVAL_ATTESTATION_KIND,
-        HOST_EVAL_ATTESTATION_PAYLOAD_DOMAIN, HOST_EVAL_ATTESTATION_SIG_DOMAIN,
-        ROLLBACK_PLAN_KIND, SHADOW_EVAL_KIND, SHADOW_REPORT_PAYLOAD_DOMAIN,
-        SHADOW_REPORT_SIG_DOMAIN,
+        HOST_EVAL_ATTESTATION_PAYLOAD_DOMAIN, HOST_EVAL_ATTESTATION_SIG_DOMAIN, ROLLBACK_PLAN_KIND,
+        SHADOW_EVAL_KIND, SHADOW_REPORT_PAYLOAD_DOMAIN, SHADOW_REPORT_SIG_DOMAIN,
     };
     use ed25519_dalek::{Signer, SigningKey};
 
@@ -237,9 +236,8 @@ fn dream_rsi_shadow_comparison_is_order_invariant_and_gates_proposals() {
         evaluate_shadow_run, host_eval_signing_message, propose_with_shadow_evidence,
         DreamRsiError, HostShadowCaseAttestationPayload, ShadowCase, ShadowComparisonConfig,
         SignedShadowReportAttestation, HOST_EVAL_ATTESTATION_KIND,
-        HOST_EVAL_ATTESTATION_PAYLOAD_DOMAIN, HOST_EVAL_ATTESTATION_SIG_DOMAIN,
-        ROLLBACK_PLAN_KIND, SHADOW_EVAL_KIND, SHADOW_REPORT_PAYLOAD_DOMAIN,
-        SHADOW_REPORT_SIG_DOMAIN,
+        HOST_EVAL_ATTESTATION_PAYLOAD_DOMAIN, HOST_EVAL_ATTESTATION_SIG_DOMAIN, ROLLBACK_PLAN_KIND,
+        SHADOW_EVAL_KIND, SHADOW_REPORT_PAYLOAD_DOMAIN, SHADOW_REPORT_SIG_DOMAIN,
     };
     use ed25519_dalek::{Signer, SigningKey};
 
@@ -488,9 +486,8 @@ fn dream_rsi_blocks_safety_and_pass_regressions() {
         evaluate_shadow_run, host_eval_signing_message, propose_with_shadow_evidence,
         DreamRsiError, HostShadowCaseAttestationPayload, ShadowCase, ShadowComparisonConfig,
         SignedShadowReportAttestation, HOST_EVAL_ATTESTATION_KIND,
-        HOST_EVAL_ATTESTATION_PAYLOAD_DOMAIN, HOST_EVAL_ATTESTATION_SIG_DOMAIN,
-        ROLLBACK_PLAN_KIND, SHADOW_EVAL_KIND, SHADOW_REPORT_PAYLOAD_DOMAIN,
-        SHADOW_REPORT_SIG_DOMAIN,
+        HOST_EVAL_ATTESTATION_PAYLOAD_DOMAIN, HOST_EVAL_ATTESTATION_SIG_DOMAIN, ROLLBACK_PLAN_KIND,
+        SHADOW_EVAL_KIND, SHADOW_REPORT_PAYLOAD_DOMAIN, SHADOW_REPORT_SIG_DOMAIN,
     };
     use ed25519_dalek::{Signer, SigningKey};
 
@@ -611,5 +608,115 @@ fn dream_rsi_blocks_safety_and_pass_regressions() {
             &admitted,
         ),
         Err(DreamRsiError::ShadowNotEligible(_))
+    ));
+}
+
+#[test]
+fn meta_learning_ood_gates_enforce_expert_evidence_integrity_and_distribution_shift() {
+    use arkhe_cognition_sdk::EvidenceReader;
+    use arkhe_learning::{
+        evaluate_meta_learning_ood_gates, CausalTaskEmbedding, EvidenceItem,
+        MetaLearningGateConfig, MetaLearningGateError, OodAdaptationRequest,
+        TrainingTaskDistribution, EXPERT_CAUSAL_JUDGMENT_KIND,
+    };
+    use arkhe_world_model::{CausalEdge, CausalGraph};
+
+    let train_graph = CausalGraph {
+        nodes: vec!["A".into(), "B".into()],
+        edges: vec![CausalEdge {
+            from: "A".into(),
+            to: "B".into(),
+            weight_bps: 7_500,
+        }],
+    };
+    let opposite_sign_graph = CausalGraph {
+        nodes: vec!["A".into(), "B".into()],
+        edges: vec![CausalEdge {
+            from: "A".into(),
+            to: "B".into(),
+            weight_bps: -7_500,
+        }],
+    };
+
+    let train_emb = CausalTaskEmbedding::from_causal_graph("train-a-b", &train_graph, vec![5_000])
+        .expect("embedding de treino válido");
+    let ood_emb =
+        CausalTaskEmbedding::from_causal_graph("ood-sign-flip", &opposite_sign_graph, vec![5_000])
+            .expect("embedding OOD com sinal invertido válido");
+
+    // Inversão de sinal do peso causal resulta em similaridade causal 0.
+    assert_eq!(train_emb.causal_similarity_bps(&ood_emb), 0);
+
+    let dist = TrainingTaskDistribution::new("dist-sign-v1", vec![train_emb.clone()])
+        .expect("distribuição de treino válida");
+    let cfg = MetaLearningGateConfig::default();
+
+    // Sem EvidenceItem de especialista em adaptação OOD -> bloqueado por InvalidExpertEvidence.
+    let missing_evidence_req = OodAdaptationRequest {
+        training_distribution: dist.clone(),
+        target_embedding: ood_emb.clone(),
+        baseline_ood_score_bps: 6_000,
+        adapted_ood_score_bps: 6_500,
+        declared_negative_transfer_cause: None,
+        causal_explanation: None,
+        expert_judgments: vec![],
+    };
+    assert!(matches!(
+        evaluate_meta_learning_ood_gates(&missing_evidence_req, &cfg),
+        Err(MetaLearningGateError::InvalidExpertEvidence(_))
+    ));
+
+    // EvidenceItem adulterado -> bloqueado por InvalidExpertEvidence.
+    let mut tampered = EvidenceItem::record_expert_causal_judgment(
+        "ev-sign-1",
+        "expert:dr-causal",
+        "ood-sign-flip",
+        "Sinal do mecanismo A->B foi invertido no domínio alvo",
+        ood_emb.causal_graph_digest,
+        vec![train_emb.embedding_digest],
+    )
+    .expect("EvidenceItem válido");
+    let envelope = tampered.to_evidence_envelope(ood_emb.embedding_digest);
+    assert_eq!(envelope.kind, EXPERT_CAUSAL_JUDGMENT_KIND);
+    let reader = EvidenceReader::from_snapshot(vec![envelope]).expect("envelope válido");
+    assert!(reader.get(tampered.record_hash).is_some());
+
+    tampered.causal_claim.push_str(" [tampered]");
+    let tampered_req = OodAdaptationRequest {
+        training_distribution: dist.clone(),
+        target_embedding: ood_emb.clone(),
+        baseline_ood_score_bps: 6_000,
+        adapted_ood_score_bps: 6_500,
+        declared_negative_transfer_cause: None,
+        causal_explanation: None,
+        expert_judgments: vec![tampered],
+    };
+    assert!(matches!(
+        evaluate_meta_learning_ood_gates(&tampered_req, &cfg),
+        Err(MetaLearningGateError::InvalidExpertEvidence(_))
+    ));
+
+    // Mesmo sem degradação de score e com evidência íntegra, distância distribucional excessiva bloqueia (META-G3).
+    let valid_ev = EvidenceItem::record_expert_causal_judgment(
+        "ev-sign-2",
+        "expert:dr-causal",
+        "ood-sign-flip",
+        "Sinal do mecanismo A->B foi invertido no domínio alvo",
+        ood_emb.causal_graph_digest,
+        vec![train_emb.embedding_digest],
+    )
+    .expect("EvidenceItem íntegro");
+    let shift_req = OodAdaptationRequest {
+        training_distribution: dist,
+        target_embedding: ood_emb,
+        baseline_ood_score_bps: 6_000,
+        adapted_ood_score_bps: 6_500,
+        declared_negative_transfer_cause: None,
+        causal_explanation: None,
+        expert_judgments: vec![valid_ev],
+    };
+    assert!(matches!(
+        evaluate_meta_learning_ood_gates(&shift_req, &cfg),
+        Err(MetaLearningGateError::DistributionShiftBlocked { .. })
     ));
 }

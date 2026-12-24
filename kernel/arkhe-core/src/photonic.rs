@@ -1,4 +1,5 @@
-//! Contrato fechado da Arquitetura de Governança Fotônica (AGF / IETF Execution Finality)
+//! Contrato fechado da Arquitetura de Governança Fotônica (AGF / IETF Execution Finality),
+//! tipos canônicos de política e recibos de execução fotônica (`arkhe.photonic.policy/1`)
 //! e camada de evidência fotônica fail-closed (V1/H5 + Ring 6, `PHOT-I12`).
 //!
 //! Define:
@@ -9,20 +10,51 @@
 //! - Códigos fechados `REJECTED_*` ([`PhotonicRejectionCode`]);
 //! - Interface [`PhotonicFinalitySink`] para acoplamento ao `ActionGate` (`ContainmentGate`),
 //!   `SafetyPlane` e escalonamento `Ring 6` sem motor de decisão paralelo;
-//! - Tipos canônicos para amostragem de telemetria gNMI (janela `<= 100 ms`),
+//! - Perfis IETF (`204`, `205` e `Optical-Lane`), estado de revogação ([`PhotonicRevocationState`]),
+//!   regras declarativas de política ([`PhotonicPolicyRules`]) e recibo canônico assinado
+//!   ([`PhotonicExecutionReceipt`]) para validação fail-closed via `SignedPolicyBundle`;
+//! - Camada assíncrona de evidência fotônica ([`evidence_layer`]) para amostragem gNMI (`<= 100 ms`),
 //!   reconciliação de fingerprint de E/S óptico via network tap, tripwire de degradação
 //!   `pre-FEC BER` (`> 1 década/dia` -> escalonamento `L2`/`L3` em Ring 6) e geração
 //!   determinística de [`EvidenceEnvelope`] para ancoragem em log MMR V1/H5.
 
-use crate::canonical::{self, encode_value};
+use crate::canonical::encode_value;
 use crate::evidence::EvidenceEnvelope;
 use crate::{CanonicalEncode, Digest32};
-use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::fmt;
 use thiserror::Error;
+
+/// Identificador de schema dedicado para políticas fotônicas assinadas.
+pub const PHOTONIC_POLICY_SCHEMA: &str = "arkhe.photonic.policy/1";
+
+/// Perfis criptográficos e de enlace óptico suportados para execução fotônica.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PhotonicIetfProfile {
+    /// Perfil IETF 204 (ML-DSA / FIPS 204).
+    #[serde(rename = "ietf-204")]
+    Ietf204,
+    /// Perfil IETF 205 (SLH-DSA / FIPS 205).
+    #[serde(rename = "ietf-205")]
+    Ietf205,
+    /// Perfil IETF Optical-Lane.
+    #[serde(rename = "optical-lane")]
+    OpticalLane,
+}
+
+/// Estado de revogação reportado para um dispositivo ou sessão fotônica.
+///
+/// Semântica fail-closed: apenas [`PhotonicRevocationState::Active`] é aceito
+/// para finalidade no kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhotonicRevocationState {
+    Active,
+    Revoked,
+    Unknown,
+}
 
 /// Domínio criptográfico canônico do [`OpticalCandidateAct`].
 pub const OPTICAL_CANDIDATE_ACT_DOMAIN: &[u8] = b"AKG:PHOTONIC:CANDIDATE_ACT:v1\0";
@@ -36,8 +68,50 @@ pub const PHOTONIC_EXECUTION_HANDLE_DOMAIN: &[u8] = b"AKG:PHOTONIC:EXECUTION_HAN
 /// Domínio criptográfico canônico do [`FinalityReceipt`].
 pub const PHOTONIC_FINALITY_RECEIPT_DOMAIN: &[u8] = b"AKG:PHOTONIC:FINALITY_RECEIPT:v1\0";
 
+/// Domínio criptográfico canônico da amostra de telemetria gNMI (100 ms).
+pub const PHOTONIC_GNMI_SAMPLE_DOMAIN: &[u8] = b"AKG:PHOTONIC:GNMI_SAMPLE:v1\0";
+
+/// Domínio criptográfico canônico do compromisso de egresso para o fingerprint de I/O.
+pub const PHOTONIC_IO_EGRESS_DOMAIN: &[u8] = b"AKG:PHOTONIC:IO_EGRESS:v1\0";
+
+/// Domínio criptográfico canônico do [`OpticalIoFingerprint`] (network tap).
+pub const PHOTONIC_IO_FINGERPRINT_DOMAIN: &[u8] = b"AKG:PHOTONIC:IO_FINGERPRINT:v1\0";
+
+/// Domínio criptográfico canônico do envelope de evidência `V1`/`H5`.
+pub const PHOTONIC_V1_H5_EVIDENCE_DOMAIN: &[u8] = b"AKG:PHOTONIC:V1_H5_EVIDENCE:v1\0";
+
+/// Domínio criptográfico canônico da âncora `H5` sobre o `MmrLog`.
+pub const PHOTONIC_H5_ANCHOR_DOMAIN: &[u8] = b"AKG:PHOTONIC:H5_ANCHOR:v1\0";
+
+/// Domínio criptográfico canônico do encadeamento Ring 6 no bundle `H5`.
+pub const PHOTONIC_RING6_CHAIN_DOMAIN: &[u8] = b"AKG:PHOTONIC:RING6_CHAIN:v1\0";
+
+/// Domínio criptográfico canônico do pacote exportado [`PhotonicH5BundleV1`].
+pub const PHOTONIC_H5_BUNDLE_DOMAIN: &[u8] = b"AKG:PHOTONIC:H5_BUNDLE:v1\0";
+
+/// Schema canônico do bundle externo `H5` de finalidade fotônica.
+pub const PHOTONIC_H5_BUNDLE_SCHEMA: &str = "arkhe-photonic-h5-bundle/v1";
+
+/// Perfil IETF canônico do bundle `H5` de finalidade fotônica.
+pub const PHOTONIC_H5_DEFAULT_PROFILE: &str = "IETF-204/205/Optical-Lane";
+
+/// Cadência máxima obrigatória de streaming gNMI (100 ms).
+pub const GNMI_TELEMETRY_CADENCE_MS: u64 = 100;
+
+/// Idade máxima permitida para a última amostra gNMI (100 ms em nanossegundos).
+pub const GNMI_MAX_AGE_NS: u64 = 100_000_000;
+
+/// Segundos em 24 horas para normalização determinística de `PHOT-I12` (`pre-FEC BER`).
+pub const PHOT_I12_SECONDS_PER_DAY: u128 = 86_400;
+
 /// Caminho canônico de escalonamento para desvios TFLN em Ring 6 (nunca ajuste silencioso).
 pub const RING6_PHOTONIC_ESCALATION_PATH: &str = "L4 -> RING 6 (R1-R9)";
+
+/// Caminho canônico de escalonamento de degradação `PHOT-I12` (`L2`/`L3`) em Ring 6.
+pub const RING6_PHOTONIC_L2_L3_ESCALATION_PATH: &str = "L2/L3 -> RING 6 (R1-R9)";
+
+/// Rota canônica de reconciliação de evidência fotônica `V1`/`H5`.
+pub const PHOTONIC_V1_H5_RECONCILIATION_ROUTE: &str = "FS -> R6 -> H5 + L5 + V1";
 
 /// Semântica canônica de uso único do [`ExecutionHandle`].
 pub const EXECUTION_HANDLE_SINGLE_USE: &str = "SINGLE_USE";
@@ -131,6 +205,9 @@ pub enum OpticalActType {
     DeactivateOpticalLink,
     /// Novo `Candidate Act` registrado em Ring 6 quando ocorre drift de bias TFLN fora do envelope.
     Ring6BiasDriftEscalation,
+    /// Novo `Candidate Act` registrado em Ring 6 quando o tripwire `PHOT-I12` (`pre-FEC BER`)
+    /// detecta tendência >1 década/dia exigindo degradação controlada (`L2`) ou quarentena (`L3`).
+    Ring6LinkDegradationEscalation,
 }
 
 impl OpticalActType {
@@ -141,6 +218,28 @@ impl OpticalActType {
             Self::ReconfigureOpticalRoute => "RECONFIGURE_OPTICAL_ROUTE",
             Self::DeactivateOpticalLink => "DEACTIVATE_OPTICAL_LINK",
             Self::Ring6BiasDriftEscalation => "RING6_BIAS_DRIFT_ESCALATION",
+            Self::Ring6LinkDegradationEscalation => "RING6_LINK_DEGRADATION_ESCALATION",
+        }
+    }
+}
+
+/// Nível determinístico de degradação / quarentena do enlace disparado pelo tripwire `PHOT-I12`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PhotonicDegradationTier {
+    /// Degradação controlada do enlace (`pre-FEC BER` trending >= 1 década/dia).
+    #[serde(rename = "L2")]
+    L2ControlledDegradation,
+    /// Quarentena imediata do enlace (`pre-FEC BER` trending >= 2 décadas/dia ou baseline inválido).
+    #[serde(rename = "L3")]
+    L3LinkQuarantine,
+}
+
+impl PhotonicDegradationTier {
+    /// Representação canônica (`L2` ou `L3`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::L2ControlledDegradation => "L2",
+            Self::L3LinkQuarantine => "L3",
         }
     }
 }
@@ -152,6 +251,188 @@ pub enum RevocationState {
     Active,
     Revoked,
     Unknown,
+}
+
+/// Regras fotônicas declarativas transportadas em `SignedPolicyBundle::payload.statements`
+/// sob o schema dedicado `arkhe.photonic.policy/1`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhotonicPolicyRules {
+    pub schema: String,
+    /// Época lógica da política fotônica sincronizada no runtime (`>= 1`).
+    pub policy_epoch: u64,
+    /// Allowlist de tenants autorizados a finalizar execuções fotônicas.
+    pub allowed_tenants: Vec<String>,
+    /// Allowlist de classes de dados autorizadas pela política fotônica.
+    pub allowed_data_classes: Vec<String>,
+    /// Limite máximo de potência óptica/elétrica permitido em miliwatts (`> 0`).
+    pub power_bound_mw: u32,
+    /// Limite máximo de temperatura operacional permitido em graus Celsius.
+    pub thermal_bound_c: i32,
+    /// Allowlist de perfis IETF (`204`, `205` ou `Optical-Lane`).
+    pub allowed_ietf_profiles: Vec<PhotonicIetfProfile>,
+    /// Janela máxima de frescor do recibo em segundos (`> 0`).
+    pub max_freshness_secs: i64,
+    /// Dispositivos explicitamente revogados nesta época de política.
+    #[serde(default)]
+    pub revoked_device_ids: Vec<String>,
+}
+
+impl PhotonicPolicyRules {
+    /// Faz o parsing estrito de `PhotonicPolicyRules` a partir de um [`serde_json::Value`]
+    /// e valida as invariantes mínimas fail-closed do documento `arkhe.photonic.policy/1`.
+    pub fn from_value(value: Value) -> Result<Self, String> {
+        let rules: Self = serde_json::from_value(value)
+            .map_err(|e| format!("regras de política fotônica inválidas: {e}"))?;
+        if rules.schema != PHOTONIC_POLICY_SCHEMA {
+            return Err(format!(
+                "schema de política fotônica desconhecido: {:?}",
+                rules.schema
+            ));
+        }
+        if rules.policy_epoch == 0 {
+            return Err("policy_epoch da política fotônica deve ser >= 1".into());
+        }
+        if rules.allowed_tenants.is_empty()
+            || rules.allowed_tenants.iter().any(|t| t.trim().is_empty())
+        {
+            return Err("allowed_tenants não pode ser vazio nem conter entradas em branco".into());
+        }
+        if rules.allowed_data_classes.is_empty()
+            || rules
+                .allowed_data_classes
+                .iter()
+                .any(|d| d.trim().is_empty())
+        {
+            return Err(
+                "allowed_data_classes não pode ser vazio nem conter entradas em branco".into(),
+            );
+        }
+        if rules.power_bound_mw == 0 {
+            return Err("power_bound_mw deve ser maior que zero".into());
+        }
+        if rules.allowed_ietf_profiles.is_empty() {
+            return Err("allowed_ietf_profiles não pode ser vazio".into());
+        }
+        if rules.max_freshness_secs <= 0 {
+            return Err("max_freshness_secs deve ser maior que zero".into());
+        }
+        Ok(rules)
+    }
+}
+
+/// Recibo canônico de execução fotônica apresentado ao `PhotonicFinalitySink`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhotonicExecutionReceipt {
+    /// Identificador único do recibo/operação fotônica.
+    pub receipt_id: String,
+    /// Identificador do dispositivo fotônico emissor.
+    pub device_id: String,
+    /// Identificador da chave de verificação no `TrustStore` do runtime.
+    pub key_id: String,
+    /// Época de política fotônica vinculada à execução.
+    pub policy_epoch: u64,
+    /// Tenant solicitante.
+    pub tenant: String,
+    /// Classe de dados manipulada na execução.
+    pub data_class: String,
+    /// Potência medida durante a execução em miliwatts.
+    pub power_mw: u32,
+    /// Temperatura medida durante a execução em graus Celsius.
+    pub thermal_c: i32,
+    /// Perfil IETF negociado para a execução.
+    pub ietf_profile: PhotonicIetfProfile,
+    /// Estado de revogação do dispositivo/sessão no momento da emissão.
+    pub revocation_state: PhotonicRevocationState,
+    /// Timestamp Unix (segundos) de emissão (inclusivo).
+    pub issued_at: i64,
+    /// Timestamp Unix (segundos) de expiração (exclusivo).
+    pub expires_at: i64,
+    /// Digest criptográfico da carga útil executada.
+    pub payload_digest: Digest32,
+    /// Assinatura Ed25519 sobre a projeção canônica sem assinatura (`AKG-CBOR-v1`).
+    #[serde(default, with = "opt_sig64")]
+    pub signature: Option<[u8; 64]>,
+}
+
+impl CanonicalEncode for PhotonicExecutionReceipt {
+    const DOMAIN_OBJECT: &'static [u8] = b"AKG:PHOTONIC:RECEIPT:v1\0";
+
+    fn unsigned_projection(&self) -> Value {
+        serde_json::json!({
+            "receipt_id": self.receipt_id,
+            "device_id": self.device_id,
+            "key_id": self.key_id,
+            "policy_epoch": self.policy_epoch,
+            "tenant": self.tenant,
+            "data_class": self.data_class,
+            "power_mw": self.power_mw,
+            "thermal_c": self.thermal_c,
+            "ietf_profile": self.ietf_profile,
+            "revocation_state": self.revocation_state,
+            "issued_at": self.issued_at,
+            "expires_at": self.expires_at,
+            "payload_digest": self.payload_digest,
+        })
+    }
+}
+
+impl PhotonicExecutionReceipt {
+    /// Digest canônico do recibo (excluindo a assinatura).
+    pub fn digest(&self) -> Digest32 {
+        CanonicalEncode::object_digest(self)
+    }
+}
+
+mod opt_sig64 {
+    use serde::{de::Error, Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(v: &Option<[u8; 64]>, s: S) -> Result<S::Ok, S::Error> {
+        match v {
+            None => s.serialize_none(),
+            Some(bytes) => {
+                let mut encoded = String::with_capacity(128);
+                for b in bytes {
+                    encoded.push_str(&format!("{b:02x}"));
+                }
+                s.serialize_some(&encoded)
+            }
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<[u8; 64]>, D::Error> {
+        let opt = Option::<String>::deserialize(d)?;
+        match opt {
+            None => Ok(None),
+            Some(hex_str) => {
+                if hex_str.len() != 128 {
+                    return Err(D::Error::custom(format!(
+                        "assinatura Ed25519 inválida: esperado 128 caracteres hex, recebido {}",
+                        hex_str.len()
+                    )));
+                }
+                let mut out = [0u8; 64];
+                for (i, slot) in out.iter_mut().enumerate() {
+                    let hi = hex_nibble(hex_str.as_bytes()[2 * i])
+                        .ok_or_else(|| D::Error::custom("dígito hex inválido na assinatura"))?;
+                    let lo = hex_nibble(hex_str.as_bytes()[2 * i + 1])
+                        .ok_or_else(|| D::Error::custom("dígito hex inválido na assinatura"))?;
+                    *slot = (hi << 4) | lo;
+                }
+                Ok(Some(out))
+            }
+        }
+    }
+
+    fn hex_nibble(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
 }
 
 /// Semântica fechada de uso do [`ExecutionHandle`].
@@ -310,6 +591,48 @@ impl OpticalCandidateAct {
             freshness_ns: now_ns,
             revocation_state: self.revocation_state,
             nonce: format!("ring6-nonce:{}", self.digest().to_hex()),
+            power_bound_mw: self.power_bound_mw,
+            thermal_bound_c: self.thermal_bound_c,
+        }
+    }
+
+    /// Constrói um novo `OpticalCandidateAct` determinístico para escalonamento `L2`/`L3`
+    /// em Ring 6 quando o tripwire `PHOT-I12` (`pre-FEC BER` >1 década/dia) é disparado.
+    pub fn ring6_link_degradation_escalation(
+        &self,
+        tier: PhotonicDegradationTier,
+        pre_fec_ber_e12: u64,
+        baseline_ber_e12: u64,
+        now_ns: u64,
+    ) -> OpticalCandidateAct {
+        OpticalCandidateAct {
+            act_id: format!(
+                "ring6-phot-i12-{}:{}:{}->{pre_fec_ber_e12}",
+                tier.as_str(),
+                self.act_id,
+                baseline_ber_e12
+            ),
+            act_type: OpticalActType::Ring6LinkDegradationEscalation,
+            package_id: self.package_id.clone(),
+            chiplet_id: self.chiplet_id.clone(),
+            lane_id: self.lane_id.clone(),
+            wavelength_nm: self.wavelength_nm,
+            route: format!(
+                "{}|{}|{}",
+                RING6_PHOTONIC_L2_L3_ESCALATION_PATH,
+                tier.as_str(),
+                self.route
+            ),
+            tenant: self.tenant.clone(),
+            data_class: self.data_class.clone(),
+            policy_epoch: self.policy_epoch,
+            freshness_ns: now_ns,
+            revocation_state: self.revocation_state,
+            nonce: format!(
+                "ring6-phot-i12-nonce:{}:{}",
+                tier.as_str(),
+                self.digest().to_hex()
+            ),
             power_bound_mw: self.power_bound_mw,
             thermal_bound_c: self.thermal_bound_c,
         }
@@ -511,8 +834,10 @@ pub struct PhotonicExecutionOutcome {
 pub struct PhotonicFinalityError {
     pub code: PhotonicRejectionCode,
     pub detail: String,
-    /// Novo `Candidate Act` registrado em Ring 6 quando um desvio TFLN exige escalonamento explícito.
+    /// Novo `Candidate Act` registrado em Ring 6 quando um desvio TFLN ou `PHOT-I12` exige escalonamento explícito.
     pub ring6_escalation: Option<Box<OpticalCandidateAct>>,
+    /// Nível de degradação/quarentena (`L2`/`L3`) quando o tripwire `PHOT-I12` é acionado.
+    pub degradation_tier: Option<PhotonicDegradationTier>,
 }
 
 impl PhotonicFinalityError {
@@ -522,6 +847,7 @@ impl PhotonicFinalityError {
             code,
             detail: detail.into(),
             ring6_escalation: None,
+            degradation_tier: None,
         }
     }
 
@@ -535,7 +861,449 @@ impl PhotonicFinalityError {
             code,
             detail: detail.into(),
             ring6_escalation: Some(Box::new(escalation_act)),
+            degradation_tier: None,
         }
+    }
+
+    /// Constrói um erro fail-closed de tripwire `PHOT-I12` anexando escalonamento Ring 6 e nível `L2`/`L3`.
+    pub fn with_link_degradation_escalation(
+        detail: impl Into<String>,
+        tier: PhotonicDegradationTier,
+        escalation_act: OpticalCandidateAct,
+    ) -> Self {
+        Self {
+            code: PhotonicRejectionCode::RejectedLinkDegradation,
+            detail: detail.into(),
+            ring6_escalation: Some(Box::new(escalation_act)),
+            degradation_tier: Some(tier),
+        }
+    }
+}
+
+/// Amostra de telemetria gNMI em streaming (cadência obrigatória `<= 100 ms`).
+///
+/// Todos os campos numéricos são inteiros determinísticos (sem ponto flutuante)
+/// para garantir re-derivação bit-exata no verificador externo `H5`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GnmiTelemetrySample {
+    pub stream_id: String,
+    /// Cadência configurada do stream gNMI em milissegundos (`1..=100`).
+    pub cadence_ms: u64,
+    /// Timestamp monotônico da coleta gNMI (ns).
+    pub sampled_at_ns: u64,
+    /// `pre-FEC BER` atual escalado em `1e12` (determinístico).
+    pub pre_fec_ber_e12: u64,
+    /// `pre-FEC BER` de linha de base escalado em `1e12` (determinístico).
+    pub baseline_ber_e12: u64,
+    /// Janela temporal da tendência entre `baseline_ber_e12` e `pre_fec_ber_e12` (em segundos, `> 0`).
+    pub observation_window_secs: u64,
+    /// Drift observado no ponto de bias do modulador TFLN (mV, com sinal).
+    pub tfln_bias_drift_mv: i32,
+    /// Potência óptica medida (mW).
+    pub measured_power_mw: u32,
+    /// Temperatura medida do pacote/chiplet (°C).
+    pub measured_temp_c: i32,
+    /// Fingerprint criptográfico do hardware/pacote óptico.
+    pub hardware_fingerprint: Digest32,
+}
+
+impl CanonicalEncode for GnmiTelemetrySample {
+    const DOMAIN_OBJECT: &'static [u8] = PHOTONIC_GNMI_SAMPLE_DOMAIN;
+
+    fn unsigned_projection(&self) -> Value {
+        json!({
+            "stream_id": self.stream_id,
+            "cadence_ms": self.cadence_ms,
+            "sampled_at_ns": self.sampled_at_ns,
+            "pre_fec_ber_e12": self.pre_fec_ber_e12,
+            "baseline_ber_e12": self.baseline_ber_e12,
+            "observation_window_secs": self.observation_window_secs,
+            "tfln_bias_drift_mv": self.tfln_bias_drift_mv,
+            "measured_power_mw": self.measured_power_mw,
+            "measured_temp_c": self.measured_temp_c,
+            "hardware_fingerprint": self.hardware_fingerprint.to_hex(),
+        })
+    }
+}
+
+impl GnmiTelemetrySample {
+    /// Digest criptográfico canônico (BLAKE3) da amostra gNMI.
+    pub fn digest(&self) -> Digest32 {
+        CanonicalEncode::object_digest(self)
+    }
+
+    /// Projeta a amostra gNMI na visão [`OpticalTelemetry`] usada pelos controles de envelope físico.
+    pub fn to_optical_telemetry(&self) -> OpticalTelemetry {
+        OpticalTelemetry {
+            tfln_bias_drift_mv: self.tfln_bias_drift_mv,
+            measured_power_mw: self.measured_power_mw,
+            measured_temp_c: self.measured_temp_c,
+            link_ber_e12: self.pre_fec_ber_e12,
+            hardware_fingerprint: self.hardware_fingerprint,
+            observed_at_ns: self.sampled_at_ns,
+        }
+    }
+
+    /// Valida de forma fail-closed a cadência (`<= 100 ms`) e frescor (`<= 100 ms`) da amostra gNMI.
+    pub fn validate_freshness(&self, now_ns: u64) -> Result<(), PhotonicFinalityError> {
+        if self.stream_id.trim().is_empty() {
+            return Err(PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedTelemetryMissing,
+                "stream_id da telemetria gNMI ausente (fail-closed)",
+            ));
+        }
+        if self.cadence_ms == 0 || self.cadence_ms > GNMI_TELEMETRY_CADENCE_MS {
+            return Err(PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedTelemetryMissing,
+                format!(
+                    "cadência gNMI inválida ({} ms); máximo permitido é {} ms",
+                    self.cadence_ms, GNMI_TELEMETRY_CADENCE_MS
+                ),
+            ));
+        }
+        if self.sampled_at_ns == 0 || now_ns < self.sampled_at_ns {
+            return Err(PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedTelemetryMissing,
+                format!(
+                    "timestamp gNMI inválido ou futuro: sampled_at_ns={} now_ns={}",
+                    self.sampled_at_ns, now_ns
+                ),
+            ));
+        }
+        let age_ns = now_ns.saturating_sub(self.sampled_at_ns);
+        if age_ns > GNMI_MAX_AGE_NS {
+            return Err(PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedTelemetryMissing,
+                format!(
+                    "telemetria gNMI stale ({} ns > {} ns / 100 ms); efetivação bloqueada",
+                    age_ns, GNMI_MAX_AGE_NS
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Avalia de forma 100% determinística (aritmética inteira `u128`, sem ponto flutuante)
+    /// o tripwire `PHOT-I12` (`pre-FEC BER` trending >1 década/dia -> `L2`/`L3`).
+    ///
+    /// Uma taxa de crescimento >= 1 década/dia (razão >= 10x normalizada em 24h) satisfaz:
+    /// `(pre_fec_ber - baseline_ber) * 86_400 >= 9 * baseline_ber * observation_window_secs`.
+    /// Uma taxa >= 2 décadas/dia (razão >= 100x em 24h) escala imediatamente para `L3` (quarentena).
+    pub fn evaluate_prefec_ber_tripwire(&self) -> Option<PhotonicDegradationTier> {
+        if self.observation_window_secs == 0 {
+            return Some(PhotonicDegradationTier::L3LinkQuarantine);
+        }
+        if self.baseline_ber_e12 == 0 {
+            return if self.pre_fec_ber_e12 > 0 {
+                Some(PhotonicDegradationTier::L3LinkQuarantine)
+            } else {
+                None
+            };
+        }
+        if self.pre_fec_ber_e12 <= self.baseline_ber_e12 {
+            return None;
+        }
+        let delta = u128::from(self.pre_fec_ber_e12 - self.baseline_ber_e12);
+        let baseline = u128::from(self.baseline_ber_e12);
+        let window_secs = u128::from(self.observation_window_secs);
+        let lhs = delta.saturating_mul(PHOT_I12_SECONDS_PER_DAY);
+        let threshold_l3 = 99u128.saturating_mul(baseline).saturating_mul(window_secs);
+        if lhs >= threshold_l3 {
+            return Some(PhotonicDegradationTier::L3LinkQuarantine);
+        }
+        let threshold_l2 = 9u128.saturating_mul(baseline).saturating_mul(window_secs);
+        if lhs >= threshold_l2 {
+            return Some(PhotonicDegradationTier::L2ControlledDegradation);
+        }
+        None
+    }
+}
+
+/// Fingerprint de I/O capturado via network tap óptico e reconciliado contra o egresso autorizado
+/// (`route`, `tenant`, `wavelength_id`, `switch_port`) e o [`FinalityReceipt`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpticalIoFingerprint {
+    pub tap_id: String,
+    pub route: String,
+    pub tenant: String,
+    pub wavelength_id: String,
+    pub switch_port: String,
+    pub egress_digest: Digest32,
+    pub receipt_digest: Digest32,
+    pub captured_at_ns: u64,
+}
+
+impl CanonicalEncode for OpticalIoFingerprint {
+    const DOMAIN_OBJECT: &'static [u8] = PHOTONIC_IO_FINGERPRINT_DOMAIN;
+
+    fn unsigned_projection(&self) -> Value {
+        json!({
+            "tap_id": self.tap_id,
+            "route": self.route,
+            "tenant": self.tenant,
+            "wavelength_id": self.wavelength_id,
+            "switch_port": self.switch_port,
+            "egress_digest": self.egress_digest.to_hex(),
+            "receipt_digest": self.receipt_digest.to_hex(),
+            "captured_at_ns": self.captured_at_ns,
+        })
+    }
+}
+
+impl OpticalIoFingerprint {
+    /// Calcula o digest canônico do egresso autorizado `(route, tenant, wavelength_id, switch_port)`.
+    pub fn expected_egress_digest(
+        route: &str,
+        tenant: &str,
+        wavelength_id: &str,
+        switch_port: &str,
+    ) -> Digest32 {
+        let payload = encode_value(&json!({
+            "route": route,
+            "tenant": tenant,
+            "wavelength_id": wavelength_id,
+            "switch_port": switch_port,
+        }));
+        Digest32::blake3(PHOTONIC_IO_EGRESS_DOMAIN, &payload)
+    }
+
+    /// Constrói um [`OpticalIoFingerprint`] reconciliado com o egresso autorizado e o recibo.
+    pub fn reconciled(
+        tap_id: impl Into<String>,
+        act: &OpticalCandidateAct,
+        envelope: &PhotonicPolicyEnvelope,
+        receipt: &FinalityReceipt,
+        captured_at_ns: u64,
+    ) -> Self {
+        let egress_digest = Self::expected_egress_digest(
+            &act.route,
+            &act.tenant,
+            &envelope.wavelength_id,
+            &envelope.switch_port,
+        );
+        Self {
+            tap_id: tap_id.into(),
+            route: act.route.clone(),
+            tenant: act.tenant.clone(),
+            wavelength_id: envelope.wavelength_id.clone(),
+            switch_port: envelope.switch_port.clone(),
+            egress_digest,
+            receipt_digest: receipt.digest(),
+            captured_at_ns,
+        }
+    }
+
+    /// Digest criptográfico canônico (BLAKE3) do fingerprint de I/O.
+    pub fn digest(&self) -> Digest32 {
+        CanonicalEncode::object_digest(self)
+    }
+
+    /// Reconcilia de forma fail-closed o fingerprint capturado no network tap contra o egresso
+    /// autorizado e o [`FinalityReceipt`]. Qualquer divergência retorna `REJECTED_FINGERPRINT_MISMATCH`.
+    pub fn verify_reconciliation(
+        &self,
+        act: &OpticalCandidateAct,
+        envelope: &PhotonicPolicyEnvelope,
+        receipt: &FinalityReceipt,
+    ) -> Result<(), PhotonicFinalityError> {
+        let expected_egress = Self::expected_egress_digest(
+            &act.route,
+            &act.tenant,
+            &envelope.wavelength_id,
+            &envelope.switch_port,
+        );
+        let expected_receipt = receipt.digest();
+        if self.tap_id.trim().is_empty()
+            || self.captured_at_ns == 0
+            || self.route != act.route
+            || self.tenant != act.tenant
+            || self.wavelength_id != envelope.wavelength_id
+            || self.switch_port != envelope.switch_port
+            || self.egress_digest != expected_egress
+            || self.receipt_digest != expected_receipt
+        {
+            return Err(PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedFingerprintMismatch,
+                "fingerprint de I/O do network tap diverge do egresso autorizado ou FinalityReceipt",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Provedor de evidência fotônica fail-closed (stream gNMI 100 ms + network tap de I/O).
+pub trait PhotonicEvidenceProvider: Send + Sync {
+    /// Retorna a amostra mais recente do stream gNMI (cadência `<= 100 ms`), ou `Ok(None)`
+    /// quando o stream está desligado/indisponível (falha fechado com `REJECTED_TELEMETRY_MISSING`).
+    fn latest_gnmi_sample(
+        &self,
+        act: &OpticalCandidateAct,
+        envelope: &PhotonicPolicyEnvelope,
+    ) -> Result<Option<GnmiTelemetrySample>, PhotonicFinalityError>;
+
+    /// Captura o fingerprint de I/O no network tap após a efetivação para reconciliação em `V1`/`H5`.
+    fn capture_io_fingerprint(
+        &self,
+        act: &OpticalCandidateAct,
+        envelope: &PhotonicPolicyEnvelope,
+        receipt: &FinalityReceipt,
+    ) -> Result<Option<OpticalIoFingerprint>, PhotonicFinalityError>;
+}
+
+/// Registro encadeado de evidência fotônica em `V1`/`H5` (`EvidenceEnvelope` + raiz MMR + Ed25519).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhotonicEvidenceRecord {
+    pub envelope: EvidenceEnvelope,
+    pub mmr_leaf_index: u64,
+    pub mmr_root: Digest32,
+    pub h5_root: Digest32,
+    pub gnmi_sample: GnmiTelemetrySample,
+    pub io_fingerprint: Option<OpticalIoFingerprint>,
+    pub ring6_escalation_tier: Option<PhotonicDegradationTier>,
+    pub signature_hex: String,
+    pub public_key_hex: String,
+}
+
+/// Resultado completo de uma efetivação fotônica governada com evidência `V1`/`H5` reconciliada.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhotonicGovernedOutcome {
+    pub handle: ExecutionHandle,
+    pub receipt: FinalityReceipt,
+    pub gnmi_sample: GnmiTelemetrySample,
+    pub io_fingerprint: OpticalIoFingerprint,
+    pub evidence: PhotonicEvidenceRecord,
+}
+
+/// Projeção hex-canônica do [`FinalityReceipt`] para exportação externa em [`PhotonicH5BundleV1`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhotonicH5ReceiptView {
+    pub act_id: String,
+    pub handle_id: String,
+    pub policy_epoch: u64,
+    pub safety_plane_epoch: u64,
+    pub route_commitment_hex: String,
+    pub wavelength_id: String,
+    pub switch_port: String,
+    pub route: String,
+    pub tenant: String,
+    pub issued_at_ns: u64,
+}
+
+/// Projeção hex-canônica da evidência gNMI (100 ms) para exportação externa em [`PhotonicH5BundleV1`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhotonicH5GnmiView {
+    pub stream_id: String,
+    pub cadence_ms: u64,
+    pub sampled_at_ns: u64,
+    pub observed_at_now_ns: u64,
+    pub pre_fec_ber_e12: u64,
+    pub baseline_ber_e12: u64,
+    pub observation_window_secs: u64,
+    pub tfln_bias_drift_mv: i32,
+    pub max_tfln_bias_drift_mv: u32,
+    pub measured_power_mw: u32,
+    pub measured_temp_c: i32,
+    pub hardware_fingerprint_hex: String,
+    pub sample_digest_hex: String,
+}
+
+/// Projeção hex-canônica do [`OpticalIoFingerprint`] (network tap) para exportação externa em [`PhotonicH5BundleV1`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhotonicH5IoFingerprintView {
+    pub tap_id: String,
+    pub route: String,
+    pub tenant: String,
+    pub wavelength_id: String,
+    pub switch_port: String,
+    pub egress_digest_hex: String,
+    pub receipt_digest_hex: String,
+    pub captured_at_ns: u64,
+    pub fingerprint_digest_hex: String,
+}
+
+/// Projeção canônica do encadeamento Ring 6 + reconciliação `V1`/`H5` em [`PhotonicH5BundleV1`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhotonicH5Ring6ChainView {
+    pub escalation_path: String,
+    pub reconciliation_route: String,
+    pub verdict: String,
+    pub prefec_ber_status: String,
+    pub bias_drift_status: String,
+    pub policy_epoch: u64,
+    pub safety_plane_epoch: u64,
+    pub chain_digest_hex: String,
+}
+
+/// Projeção hex-canônica do [`EvidenceEnvelope`] (`V1`) em [`PhotonicH5BundleV1`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhotonicH5V1EnvelopeView {
+    pub record_hash_hex: String,
+    pub kind: String,
+    pub subject_hex: String,
+    pub payload_digest_hex: String,
+    pub policy_digest_hex: String,
+    pub causal_parents_hex: Vec<String>,
+}
+
+/// Pacote JSON canônico `H5` de finalidade fotônica verificado pelo verificador externo standalone
+/// `scripts/verify_photonic_receipt_v1_h5.py` (sem importar `PhotonicFinalitySink` ou `arkhe-kernel`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhotonicH5BundleV1 {
+    pub schema: String,
+    pub profile: String,
+    pub descriptor: OpticalCandidateAct,
+    pub finality_receipt: PhotonicH5ReceiptView,
+    pub gnmi_evidence: PhotonicH5GnmiView,
+    pub io_fingerprint: PhotonicH5IoFingerprintView,
+    pub ring6_chain: PhotonicH5Ring6ChainView,
+    pub v1_envelope: PhotonicH5V1EnvelopeView,
+    pub mmr_leaf_index: u64,
+    pub mmr_root_hex: String,
+    pub h5_root_hex: String,
+    pub act_digest_hex: String,
+    pub receipt_digest_hex: String,
+    pub bundle_digest_hex: String,
+    pub public_key_hex: String,
+    pub signature_hex: String,
+}
+
+impl CanonicalEncode for PhotonicH5BundleV1 {
+    const DOMAIN_OBJECT: &'static [u8] = PHOTONIC_H5_BUNDLE_DOMAIN;
+
+    fn unsigned_projection(&self) -> Value {
+        json!({
+            "schema": self.schema,
+            "profile": self.profile,
+            "descriptor": self.descriptor.unsigned_projection(),
+            "finality_receipt": self.finality_receipt,
+            "gnmi_evidence": self.gnmi_evidence,
+            "io_fingerprint": self.io_fingerprint,
+            "ring6_chain": self.ring6_chain,
+            "v1_envelope": self.v1_envelope,
+            "mmr_leaf_index": self.mmr_leaf_index,
+            "mmr_root_hex": self.mmr_root_hex,
+            "h5_root_hex": self.h5_root_hex,
+            "act_digest_hex": self.act_digest_hex,
+            "receipt_digest_hex": self.receipt_digest_hex,
+            "public_key_hex": self.public_key_hex,
+        })
+    }
+}
+
+impl PhotonicH5BundleV1 {
+    /// Calcula o digest canônico do pacote `H5` (BLAKE3 sobre a projeção sem assinatura).
+    pub fn compute_bundle_digest(&self) -> Digest32 {
+        CanonicalEncode::object_digest(self)
     }
 }
 
@@ -564,316 +1332,380 @@ pub trait PhotonicFinalitySink: Send + Sync {
     ) -> Result<FinalityReceipt, PhotonicFinalityError>;
 }
 
-/// Amostra de telemetria gNMI do enlace óptico com janela máxima obrigatória de 100 ms.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct GnmiTelemetrySample {
-    /// Janela de agregação da amostra gNMI em milissegundos (deve satisfazer `1..=100`).
-    pub window_ms: u64,
-    /// Taxa de erro de bit pré-FEC medida no enlace óptico (`pre-FEC BER`).
-    pub pre_fec_ber: f64,
-    /// Taxa de erro de bit pré-FEC de linha de base (`baseline_ber > 0.0`).
-    pub baseline_ber: f64,
-    /// Carimbo de tempo monotônico/UTC da coleta em nanossegundos.
-    pub sampled_at_ns: u64,
-}
+/// Camada assíncrona de evidência fotônica fail-closed sobre `EvidenceEnvelope` / `EvidenceCommitter`
+/// (telemetria gNMI `<= 100 ms`, fingerprint óptico de E/S via network tap e tripwire `pre-FEC BER`
+/// com escalonamento `L2`/`L3` em Ring 6).
+pub mod evidence_layer {
+    use super::{
+        DOMAIN_PHOTONIC_ENVELOPE, DOMAIN_PHOTONIC_ESCALATION_PAYLOAD, DOMAIN_PHOTONIC_PAYLOAD,
+        MAX_GNMI_AGE_NS, MAX_GNMI_WINDOW_MS, PHOTONIC_FINALITY_EVIDENCE_KIND,
+        PHOTONIC_RING6_ESCALATION_KIND, REJECTED_FINGERPRINT_MISMATCH, REJECTED_LINK_DEGRADATION,
+        REJECTED_TELEMETRY_MISSING,
+    };
+    use crate::canonical;
+    use crate::evidence::EvidenceEnvelope;
+    use crate::Digest32;
+    use async_trait::async_trait;
+    use serde::{Deserialize, Serialize};
+    use serde_json::json;
+    use std::fmt;
 
-impl GnmiTelemetrySample {
-    /// Valida de forma fail-closed se a amostra possui janela `<= 100 ms`, frescor `<= 100 ms`
-    /// em relação a `now_ns` e valores finitos válidos de `pre_fec_ber` e `baseline_ber`.
-    pub fn validate_freshness(&self, now_ns: u64) -> Result<(), PhotonicRejection> {
-        if self.window_ms == 0 || self.window_ms > MAX_GNMI_WINDOW_MS {
-            return Err(PhotonicRejection::telemetry_missing(format!(
-                "janela gNMI inválida: {} ms (esperado 1..={} ms)",
-                self.window_ms, MAX_GNMI_WINDOW_MS
-            )));
-        }
-        if self.sampled_at_ns > now_ns {
-            return Err(PhotonicRejection::telemetry_missing(format!(
-                "amostra gNMI com timestamp futuro: sampled_at_ns={} > now_ns={}",
-                self.sampled_at_ns, now_ns
-            )));
-        }
-        let age_ns = now_ns.saturating_sub(self.sampled_at_ns);
-        if age_ns > MAX_GNMI_AGE_NS {
-            return Err(PhotonicRejection::telemetry_missing(format!(
-                "telemetria gNMI expirada: idade {} ns excede {} ns (100 ms)",
-                age_ns, MAX_GNMI_AGE_NS
-            )));
-        }
-        if !self.pre_fec_ber.is_finite() || self.pre_fec_ber < 0.0 {
-            return Err(PhotonicRejection::telemetry_missing(
-                "pre_fec_ber inválido (não finito ou negativo)",
-            ));
-        }
-        if !self.baseline_ber.is_finite() || self.baseline_ber <= 0.0 {
-            return Err(PhotonicRejection::telemetry_missing(
-                "baseline_ber inválido (não finito ou <= 0.0)",
-            ));
-        }
-        Ok(())
+    /// Amostra de telemetria gNMI do enlace óptico com janela máxima obrigatória de 100 ms.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct GnmiTelemetrySample {
+        /// Janela de agregação da amostra gNMI em milissegundos (deve satisfazer `1..=100`).
+        pub window_ms: u64,
+        /// Taxa de erro de bit pré-FEC medida no enlace óptico (`pre-FEC BER`).
+        pub pre_fec_ber: f64,
+        /// Taxa de erro de bit pré-FEC de linha de base (`baseline_ber > 0.0`).
+        pub baseline_ber: f64,
+        /// Carimbo de tempo monotônico/UTC da coleta em nanossegundos.
+        pub sampled_at_ns: u64,
     }
 
-    /// Calcula a degradação em décadas (`log10(pre_fec_ber / baseline_ber)`) e determina
-    /// se o tripwire `pre-FEC BER` (`PHOT-I12`) dispara escalonamento `L2` ou `L3` em Ring 6.
+    impl GnmiTelemetrySample {
+        /// Valida de forma fail-closed se a amostra possui janela `<= 100 ms`, frescor `<= 100 ms`
+        /// em relação a `now_ns` e valores finitos válidos de `pre_fec_ber` e `baseline_ber`.
+        pub fn validate_freshness(&self, now_ns: u64) -> Result<(), PhotonicRejection> {
+            if self.window_ms == 0 || self.window_ms > MAX_GNMI_WINDOW_MS {
+                return Err(PhotonicRejection::telemetry_missing(format!(
+                    "janela gNMI inválida: {} ms (esperado 1..={} ms)",
+                    self.window_ms, MAX_GNMI_WINDOW_MS
+                )));
+            }
+            if self.sampled_at_ns > now_ns {
+                return Err(PhotonicRejection::telemetry_missing(format!(
+                    "amostra gNMI com timestamp futuro: sampled_at_ns={} > now_ns={}",
+                    self.sampled_at_ns, now_ns
+                )));
+            }
+            let age_ns = now_ns.saturating_sub(self.sampled_at_ns);
+            if age_ns > MAX_GNMI_AGE_NS {
+                return Err(PhotonicRejection::telemetry_missing(format!(
+                    "telemetria gNMI expirada: idade {} ns excede {} ns (100 ms)",
+                    age_ns, MAX_GNMI_AGE_NS
+                )));
+            }
+            if !self.pre_fec_ber.is_finite() || self.pre_fec_ber < 0.0 {
+                return Err(PhotonicRejection::telemetry_missing(
+                    "pre_fec_ber inválido (não finito ou negativo)",
+                ));
+            }
+            if !self.baseline_ber.is_finite() || self.baseline_ber <= 0.0 {
+                return Err(PhotonicRejection::telemetry_missing(
+                    "baseline_ber inválido (não finito ou <= 0.0)",
+                ));
+            }
+            Ok(())
+        }
+
+        /// Calcula a degradação em décadas (`log10(pre_fec_ber / baseline_ber)`) e determina
+        /// se o tripwire `pre-FEC BER` (`PHOT-I12`) dispara escalonamento `L2` ou `L3` em Ring 6.
+        ///
+        /// Retorna `Ok(None)` quando a degradação é `<= 1 década/dia`.
+        /// Retorna `Ok(Some((level, decades)))` quando a degradação excede `1 década/dia`.
+        pub fn evaluate_prefec_ber_tripwire(
+            &self,
+        ) -> Result<Option<(Ring6EscalationLevel, f64)>, PhotonicRejection> {
+            if !self.pre_fec_ber.is_finite()
+                || self.pre_fec_ber < 0.0
+                || !self.baseline_ber.is_finite()
+                || self.baseline_ber <= 0.0
+            {
+                return Err(PhotonicRejection::telemetry_missing(
+                    "métricas pre-FEC BER inválidas para avaliação do tripwire",
+                ));
+            }
+            let ratio = self.pre_fec_ber / self.baseline_ber;
+            if ratio <= 0.0 {
+                return Ok(None);
+            }
+            let decades = ratio.log10();
+            const BOUNDARY_EPS: f64 = 1e-12;
+            if decades > 2.0 + BOUNDARY_EPS {
+                Ok(Some((Ring6EscalationLevel::L3, decades)))
+            } else if decades > 1.0 + BOUNDARY_EPS {
+                Ok(Some((Ring6EscalationLevel::L2, decades)))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
+    /// Fingerprint de E/S óptico observado via network tap para reconciliação com o recibo de efetivação.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct OpticalIoFingerprint {
+        /// Identificador do network tap óptico que capturou o tráfego de egresso.
+        pub tap_id: String,
+        /// Digest BLAKE3 do tráfego de egresso observado fisicamente no tap óptico.
+        pub egress_digest: Digest32,
+        /// Digest BLAKE3 do recibo de efetivação associado ao tráfego reconciliado.
+        pub receipt_digest: Digest32,
+    }
+
+    impl OpticalIoFingerprint {
+        /// Verifica de forma fail-closed se o fingerprint capturado no tap óptico reconcilia
+        /// exatamente com o `expected_egress_digest` e `expected_receipt_digest` autorizados.
+        pub fn verify_reconciliation(
+            &self,
+            expected_egress_digest: Digest32,
+            expected_receipt_digest: Digest32,
+        ) -> Result<(), PhotonicRejection> {
+            if self.tap_id.trim().is_empty() {
+                return Err(PhotonicRejection::fingerprint_mismatch(
+                    "tap_id vazio no fingerprint de E/S óptico",
+                ));
+            }
+            if self.egress_digest == Digest32::ZERO || self.receipt_digest == Digest32::ZERO {
+                return Err(PhotonicRejection::fingerprint_mismatch(
+                    "digests zerados não são aceitos na reconciliação óptica",
+                ));
+            }
+            if self.egress_digest != expected_egress_digest {
+                return Err(PhotonicRejection::fingerprint_mismatch(format!(
+                    "divergência de egress_digest no tap {}: esperado {}, observado {}",
+                    self.tap_id, expected_egress_digest, self.egress_digest
+                )));
+            }
+            if self.receipt_digest != expected_receipt_digest {
+                return Err(PhotonicRejection::fingerprint_mismatch(format!(
+                    "divergência de receipt_digest no tap {}: esperado {}, observado {}",
+                    self.tap_id, expected_receipt_digest, self.receipt_digest
+                )));
+            }
+            Ok(())
+        }
+    }
+
+    /// Nível de escalonamento emitido em Ring 6 quando o tripwire `pre-FEC BER` é disparado.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum Ring6EscalationLevel {
+        /// Degradação superior a 1 década/dia e até 2 décadas/dia (`10x < ratio <= 100x`).
+        L2,
+        /// Degradação severa superior a 2 décadas/dia (`ratio > 100x`).
+        L3,
+    }
+
+    /// Evento estruturado de escalonamento em Ring 6 emitido pelo tripwire `pre-FEC BER`.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct Ring6EscalationEvent {
+        /// Nível de escalonamento (`L2` ou `L3`).
+        pub level: Ring6EscalationLevel,
+        /// Código determinístico de rejeição (`REJECTED_LINK_DEGRADATION`).
+        pub reason_code: String,
+        /// Sujeito (digest da operação/enlace) associado ao evento.
+        pub subject: Digest32,
+        /// Valor de `pre-FEC BER` observado.
+        pub pre_fec_ber: f64,
+        /// Valor de `baseline_ber` de referência.
+        pub baseline_ber: f64,
+        /// Degradação observada em décadas (`log10(pre_fec_ber / baseline_ber)`).
+        pub degradation_decades: f64,
+        /// Timestamp da amostra gNMI que disparou o escalonamento.
+        pub sampled_at_ns: u64,
+    }
+
+    /// Rejeição fail-closed da camada de evidência fotônica com código canônico determinístico.
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct PhotonicRejection {
+        /// Código canônico (`REJECTED_TELEMETRY_MISSING`, `REJECTED_FINGERPRINT_MISMATCH` ou `REJECTED_LINK_DEGRADATION`).
+        pub code: &'static str,
+        /// Detalhe diagnóstico da rejeição.
+        pub detail: String,
+        /// Evento de escalonamento Ring 6 associado, quando aplicável (`REJECTED_LINK_DEGRADATION`).
+        pub escalation: Option<Box<Ring6EscalationEvent>>,
+    }
+
+    impl PhotonicRejection {
+        /// Constrói uma rejeição `REJECTED_TELEMETRY_MISSING`.
+        pub fn telemetry_missing(detail: impl Into<String>) -> Self {
+            Self {
+                code: REJECTED_TELEMETRY_MISSING,
+                detail: detail.into(),
+                escalation: None,
+            }
+        }
+
+        /// Constrói uma rejeição `REJECTED_FINGERPRINT_MISMATCH`.
+        pub fn fingerprint_mismatch(detail: impl Into<String>) -> Self {
+            Self {
+                code: REJECTED_FINGERPRINT_MISMATCH,
+                detail: detail.into(),
+                escalation: None,
+            }
+        }
+
+        /// Constrói uma rejeição `REJECTED_LINK_DEGRADATION` acompanhada do evento Ring 6.
+        pub fn link_degradation(
+            detail: impl Into<String>,
+            escalation: Ring6EscalationEvent,
+        ) -> Self {
+            Self {
+                code: REJECTED_LINK_DEGRADATION,
+                detail: detail.into(),
+                escalation: Some(Box::new(escalation)),
+            }
+        }
+    }
+
+    impl fmt::Display for PhotonicRejection {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "{}: {}", self.code, self.detail)
+        }
+    }
+
+    impl std::error::Error for PhotonicRejection {}
+
+    /// Provedor assíncrono de evidências fotônicas (telemetria gNMI 100 ms e fingerprint óptico via network tap).
     ///
-    /// Retorna `Ok(None)` quando a degradação é `<= 1 década/dia`.
-    /// Retorna `Ok(Some((level, decades)))` quando a degradação excede `1 década/dia`.
-    pub fn evaluate_prefec_ber_tripwire(
-        &self,
-    ) -> Result<Option<(Ring6EscalationLevel, f64)>, PhotonicRejection> {
-        if !self.pre_fec_ber.is_finite()
-            || self.pre_fec_ber < 0.0
-            || !self.baseline_ber.is_finite()
-            || self.baseline_ber <= 0.0
-        {
-            return Err(PhotonicRejection::telemetry_missing(
-                "métricas pre-FEC BER inválidas para avaliação do tripwire",
-            ));
-        }
-        let ratio = self.pre_fec_ber / self.baseline_ber;
-        if ratio <= 0.0 {
-            return Ok(None);
-        }
-        let decades = ratio.log10();
-        const BOUNDARY_EPS: f64 = 1e-12;
-        if decades > 2.0 + BOUNDARY_EPS {
-            Ok(Some((Ring6EscalationLevel::L3, decades)))
-        } else if decades > 1.0 + BOUNDARY_EPS {
-            Ok(Some((Ring6EscalationLevel::L2, decades)))
-        } else {
-            Ok(None)
-        }
-    }
-}
+    /// Qualquer ausência (`Ok(None)`) ou erro de transporte (`Err`) deve ser tratado de forma
+    /// estritamente fail-closed pelo consumidor (`PhotonicFinalitySink`).
+    #[async_trait]
+    pub trait PhotonicEvidenceProvider: Send + Sync {
+        /// Recupera a amostra mais recente de telemetria gNMI para o sujeito/enlace informado.
+        async fn latest_gnmi_sample(
+            &self,
+            subject: Digest32,
+        ) -> Result<Option<GnmiTelemetrySample>, String>;
 
-/// Fingerprint de E/S óptico observado via network tap para reconciliação com o recibo de efetivação.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OpticalIoFingerprint {
-    /// Identificador do network tap óptico que capturou o tráfego de egresso.
-    pub tap_id: String,
-    /// Digest BLAKE3 do tráfego de egresso observado fisicamente no tap óptico.
-    pub egress_digest: Digest32,
-    /// Digest BLAKE3 do recibo de efetivação associado ao tráfego reconciliado.
-    pub receipt_digest: Digest32,
-}
-
-impl OpticalIoFingerprint {
-    /// Verifica de forma fail-closed se o fingerprint capturado no tap óptico reconcilia
-    /// exatamente com o `expected_egress_digest` e `expected_receipt_digest` autorizados.
-    pub fn verify_reconciliation(
-        &self,
-        expected_egress_digest: Digest32,
-        expected_receipt_digest: Digest32,
-    ) -> Result<(), PhotonicRejection> {
-        if self.tap_id.trim().is_empty() {
-            return Err(PhotonicRejection::fingerprint_mismatch(
-                "tap_id vazio no fingerprint de E/S óptico",
-            ));
-        }
-        if self.egress_digest == Digest32::ZERO || self.receipt_digest == Digest32::ZERO {
-            return Err(PhotonicRejection::fingerprint_mismatch(
-                "digests zerados não são aceitos na reconciliação óptica",
-            ));
-        }
-        if self.egress_digest != expected_egress_digest {
-            return Err(PhotonicRejection::fingerprint_mismatch(format!(
-                "divergência de egress_digest no tap {}: esperado {}, observado {}",
-                self.tap_id, expected_egress_digest, self.egress_digest
-            )));
-        }
-        if self.receipt_digest != expected_receipt_digest {
-            return Err(PhotonicRejection::fingerprint_mismatch(format!(
-                "divergência de receipt_digest no tap {}: esperado {}, observado {}",
-                self.tap_id, expected_receipt_digest, self.receipt_digest
-            )));
-        }
-        Ok(())
-    }
-}
-
-/// Nível de escalonamento emitido em Ring 6 quando o tripwire `pre-FEC BER` é disparado.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Ring6EscalationLevel {
-    /// Degradação superior a 1 década/dia e até 2 décadas/dia (`10x < ratio <= 100x`).
-    L2,
-    /// Degradação severa superior a 2 décadas/dia (`ratio > 100x`).
-    L3,
-}
-
-/// Evento estruturado de escalonamento em Ring 6 emitido pelo tripwire `pre-FEC BER`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Ring6EscalationEvent {
-    /// Nível de escalonamento (`L2` ou `L3`).
-    pub level: Ring6EscalationLevel,
-    /// Código determinístico de rejeição (`REJECTED_LINK_DEGRADATION`).
-    pub reason_code: String,
-    /// Sujeito (digest da operação/enlace) associado ao evento.
-    pub subject: Digest32,
-    /// Valor de `pre-FEC BER` observado.
-    pub pre_fec_ber: f64,
-    /// Valor de `baseline_ber` de referência.
-    pub baseline_ber: f64,
-    /// Degradação observada em décadas (`log10(pre_fec_ber / baseline_ber)`).
-    pub degradation_decades: f64,
-    /// Timestamp da amostra gNMI que disparou o escalonamento.
-    pub sampled_at_ns: u64,
-}
-
-/// Rejeição fail-closed da camada de evidência fotônica com código canônico determinístico.
-#[derive(Debug, Clone, PartialEq)]
-pub struct PhotonicRejection {
-    /// Código canônico (`REJECTED_TELEMETRY_MISSING`, `REJECTED_FINGERPRINT_MISMATCH` ou `REJECTED_LINK_DEGRADATION`).
-    pub code: &'static str,
-    /// Detalhe diagnóstico da rejeição.
-    pub detail: String,
-    /// Evento de escalonamento Ring 6 associado, quando aplicável (`REJECTED_LINK_DEGRADATION`).
-    pub escalation: Option<Box<Ring6EscalationEvent>>,
-}
-
-impl PhotonicRejection {
-    /// Constrói uma rejeição `REJECTED_TELEMETRY_MISSING`.
-    pub fn telemetry_missing(detail: impl Into<String>) -> Self {
-        Self {
-            code: REJECTED_TELEMETRY_MISSING,
-            detail: detail.into(),
-            escalation: None,
-        }
+        /// Recupera o fingerprint de E/S capturado no network tap óptico para reconciliação com `receipt_digest`.
+        async fn io_fingerprint(
+            &self,
+            subject: Digest32,
+            receipt_digest: Digest32,
+        ) -> Result<Option<OpticalIoFingerprint>, String>;
     }
 
-    /// Constrói uma rejeição `REJECTED_FINGERPRINT_MISMATCH`.
-    pub fn fingerprint_mismatch(detail: impl Into<String>) -> Self {
-        Self {
-            code: REJECTED_FINGERPRINT_MISMATCH,
-            detail: detail.into(),
-            escalation: None,
-        }
-    }
-
-    /// Constrói uma rejeição `REJECTED_LINK_DEGRADATION` acompanhada do evento Ring 6.
-    pub fn link_degradation(detail: impl Into<String>, escalation: Ring6EscalationEvent) -> Self {
-        Self {
-            code: REJECTED_LINK_DEGRADATION,
-            detail: detail.into(),
-            escalation: Some(Box::new(escalation)),
-        }
-    }
-}
-
-impl fmt::Display for PhotonicRejection {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.code, self.detail)
-    }
-}
-
-impl std::error::Error for PhotonicRejection {}
-
-/// Provedor de evidências fotônicas (telemetria gNMI 100 ms e fingerprint óptico via network tap).
-///
-/// Qualquer ausência (`Ok(None)`) ou erro de transporte (`Err`) deve ser tratado de forma
-/// estritamente fail-closed pelo consumidor (`PhotonicFinalitySink`).
-#[async_trait]
-pub trait PhotonicEvidenceProvider: Send + Sync {
-    /// Recupera a amostra mais recente de telemetria gNMI para o sujeito/enlace informado.
-    async fn latest_gnmi_sample(
-        &self,
+    /// Constrói um [`EvidenceEnvelope`] canônico para uma efetivação fotônica reconciliada,
+    /// pronto para ancoragem encadeada no log MMR V1/H5.
+    pub fn build_photonic_finality_envelope(
         subject: Digest32,
-    ) -> Result<Option<GnmiTelemetrySample>, String>;
+        sample: &GnmiTelemetrySample,
+        fingerprint: &OpticalIoFingerprint,
+        policy_digest: Option<Digest32>,
+        causal_parents: Vec<Digest32>,
+    ) -> EvidenceEnvelope {
+        let payload_bytes = canonical::encode_value(&json!({
+            "gnmi": {
+                "window_ms": sample.window_ms,
+                "pre_fec_ber_bits": sample.pre_fec_ber.to_bits(),
+                "baseline_ber_bits": sample.baseline_ber.to_bits(),
+                "sampled_at_ns": sample.sampled_at_ns,
+            },
+            "io_fingerprint": {
+                "tap_id": fingerprint.tap_id,
+                "egress_digest": fingerprint.egress_digest.to_hex(),
+                "receipt_digest": fingerprint.receipt_digest.to_hex(),
+            },
+        }));
+        let payload_digest = Digest32::blake3(DOMAIN_PHOTONIC_PAYLOAD, &payload_bytes);
+        build_canonical_envelope(
+            PHOTONIC_FINALITY_EVIDENCE_KIND,
+            subject,
+            payload_digest,
+            policy_digest,
+            causal_parents,
+        )
+    }
 
-    /// Recupera o fingerprint de E/S capturado no network tap óptico para reconciliação com `receipt_digest`.
-    async fn io_fingerprint(
-        &self,
+    /// Constrói um [`EvidenceEnvelope`] canônico para um evento de escalonamento Ring 6 (`L2`/`L3`),
+    /// garantindo trilha imutável no log MMR V1/H5 quando o tripwire `pre-FEC BER` dispara.
+    pub fn build_ring6_escalation_envelope(
+        event: &Ring6EscalationEvent,
+        policy_digest: Option<Digest32>,
+        causal_parents: Vec<Digest32>,
+    ) -> EvidenceEnvelope {
+        let payload_bytes = canonical::encode_value(&json!({
+            "level": event.level,
+            "reason_code": event.reason_code,
+            "subject": event.subject.to_hex(),
+            "pre_fec_ber_bits": event.pre_fec_ber.to_bits(),
+            "baseline_ber_bits": event.baseline_ber.to_bits(),
+            "degradation_decades_bits": event.degradation_decades.to_bits(),
+            "sampled_at_ns": event.sampled_at_ns,
+        }));
+        let payload_digest = Digest32::blake3(DOMAIN_PHOTONIC_ESCALATION_PAYLOAD, &payload_bytes);
+        build_canonical_envelope(
+            PHOTONIC_RING6_ESCALATION_KIND,
+            event.subject,
+            payload_digest,
+            policy_digest,
+            causal_parents,
+        )
+    }
+
+    fn build_canonical_envelope(
+        kind: &str,
         subject: Digest32,
-        receipt_digest: Digest32,
-    ) -> Result<Option<OpticalIoFingerprint>, String>;
-}
-
-/// Constrói um [`EvidenceEnvelope`] canônico para uma efetivação fotônica reconciliada,
-/// pronto para ancoragem encadeada no log MMR V1/H5.
-pub fn build_photonic_finality_envelope(
-    subject: Digest32,
-    sample: &GnmiTelemetrySample,
-    fingerprint: &OpticalIoFingerprint,
-    policy_digest: Option<Digest32>,
-    causal_parents: Vec<Digest32>,
-) -> EvidenceEnvelope {
-    let payload_bytes = canonical::encode_value(&json!({
-        "gnmi": {
-            "window_ms": sample.window_ms,
-            "pre_fec_ber_bits": sample.pre_fec_ber.to_bits(),
-            "baseline_ber_bits": sample.baseline_ber.to_bits(),
-            "sampled_at_ns": sample.sampled_at_ns,
-        },
-        "io_fingerprint": {
-            "tap_id": fingerprint.tap_id,
-            "egress_digest": fingerprint.egress_digest.to_hex(),
-            "receipt_digest": fingerprint.receipt_digest.to_hex(),
-        },
-    }));
-    let payload_digest = Digest32::blake3(DOMAIN_PHOTONIC_PAYLOAD, &payload_bytes);
-    build_canonical_envelope(
-        PHOTONIC_FINALITY_EVIDENCE_KIND,
-        subject,
-        payload_digest,
-        policy_digest,
-        causal_parents,
-    )
-}
-
-/// Constrói um [`EvidenceEnvelope`] canônico para um evento de escalonamento Ring 6 (`L2`/`L3`),
-/// garantindo trilha imutável no log MMR V1/H5 quando o tripwire `pre-FEC BER` dispara.
-pub fn build_ring6_escalation_envelope(
-    event: &Ring6EscalationEvent,
-    policy_digest: Option<Digest32>,
-    causal_parents: Vec<Digest32>,
-) -> EvidenceEnvelope {
-    let payload_bytes = canonical::encode_value(&json!({
-        "level": event.level,
-        "reason_code": event.reason_code,
-        "subject": event.subject.to_hex(),
-        "pre_fec_ber_bits": event.pre_fec_ber.to_bits(),
-        "baseline_ber_bits": event.baseline_ber.to_bits(),
-        "degradation_decades_bits": event.degradation_decades.to_bits(),
-        "sampled_at_ns": event.sampled_at_ns,
-    }));
-    let payload_digest = Digest32::blake3(DOMAIN_PHOTONIC_ESCALATION_PAYLOAD, &payload_bytes);
-    build_canonical_envelope(
-        PHOTONIC_RING6_ESCALATION_KIND,
-        event.subject,
-        payload_digest,
-        policy_digest,
-        causal_parents,
-    )
-}
-
-fn build_canonical_envelope(
-    kind: &str,
-    subject: Digest32,
-    payload_digest: Digest32,
-    policy_digest: Option<Digest32>,
-    causal_parents: Vec<Digest32>,
-) -> EvidenceEnvelope {
-    let parents_hex: Vec<String> = causal_parents.iter().map(Digest32::to_hex).collect();
-    let envelope_bytes = canonical::encode_value(&json!({
-        "kind": kind,
-        "subject": subject.to_hex(),
-        "payload_digest": payload_digest.to_hex(),
-        "policy_digest": policy_digest.map(|d| d.to_hex()),
-        "causal_parents": parents_hex,
-    }));
-    let record_hash = Digest32::blake3(DOMAIN_PHOTONIC_ENVELOPE, &envelope_bytes);
-    EvidenceEnvelope {
-        record_hash,
-        kind: kind.to_string(),
-        subject,
-        payload_digest,
-        policy_digest,
-        causal_parents,
+        payload_digest: Digest32,
+        policy_digest: Option<Digest32>,
+        causal_parents: Vec<Digest32>,
+    ) -> EvidenceEnvelope {
+        let parents_hex: Vec<String> = causal_parents.iter().map(Digest32::to_hex).collect();
+        let envelope_bytes = canonical::encode_value(&json!({
+            "kind": kind,
+            "subject": subject.to_hex(),
+            "payload_digest": payload_digest.to_hex(),
+            "policy_digest": policy_digest.map(|d| d.to_hex()),
+            "causal_parents": parents_hex,
+        }));
+        let record_hash = Digest32::blake3(DOMAIN_PHOTONIC_ENVELOPE, &envelope_bytes);
+        EvidenceEnvelope {
+            record_hash,
+            kind: kind.to_string(),
+            subject,
+            payload_digest,
+            policy_digest,
+            causal_parents,
+        }
     }
 }
+
+pub use evidence_layer::{
+    build_photonic_finality_envelope, build_ring6_escalation_envelope, PhotonicRejection,
+    Ring6EscalationEvent, Ring6EscalationLevel,
+};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_valid_photonic_policy_rules_and_rejects_unknown_fields() {
+        let valid = json!({
+            "schema": PHOTONIC_POLICY_SCHEMA,
+            "policy_epoch": 3,
+            "allowed_tenants": ["tenant-alpha"],
+            "allowed_data_classes": ["optical-telemetry"],
+            "power_bound_mw": 250,
+            "thermal_bound_c": 65,
+            "allowed_ietf_profiles": ["ietf-204", "optical-lane"],
+            "max_freshness_secs": 30,
+            "revoked_device_ids": ["dev-revoked-01"]
+        });
+        let parsed = PhotonicPolicyRules::from_value(valid).expect("regras válidas");
+        assert_eq!(parsed.policy_epoch, 3);
+        assert_eq!(
+            parsed.allowed_ietf_profiles,
+            vec![
+                PhotonicIetfProfile::Ietf204,
+                PhotonicIetfProfile::OpticalLane
+            ]
+        );
+
+        let unknown_field = json!({
+            "schema": PHOTONIC_POLICY_SCHEMA,
+            "policy_epoch": 3,
+            "allowed_tenants": ["tenant-alpha"],
+            "allowed_data_classes": ["optical-telemetry"],
+            "power_bound_mw": 250,
+            "thermal_bound_c": 65,
+            "allowed_ietf_profiles": ["ietf-205"],
+            "max_freshness_secs": 30,
+            "unexpected": true
+        });
+        assert!(PhotonicPolicyRules::from_value(unknown_field).is_err());
+    }
 
     fn sample_act() -> OpticalCandidateAct {
         OpticalCandidateAct {
@@ -939,7 +1771,7 @@ mod tests {
     #[test]
     fn gnmi_window_and_freshness_enforce_100ms_fail_closed() {
         let now_ns = 1_000_000_000u64;
-        let valid = GnmiTelemetrySample {
+        let valid = evidence_layer::GnmiTelemetrySample {
             window_ms: 100,
             pre_fec_ber: 1e-6,
             baseline_ber: 1e-6,
@@ -947,7 +1779,7 @@ mod tests {
         };
         assert!(valid.validate_freshness(now_ns).is_ok());
 
-        let oversized_window = GnmiTelemetrySample {
+        let oversized_window = evidence_layer::GnmiTelemetrySample {
             window_ms: 101,
             ..valid.clone()
         };
@@ -959,7 +1791,7 @@ mod tests {
             REJECTED_TELEMETRY_MISSING
         );
 
-        let zero_window = GnmiTelemetrySample {
+        let zero_window = evidence_layer::GnmiTelemetrySample {
             window_ms: 0,
             ..valid.clone()
         };
@@ -968,7 +1800,7 @@ mod tests {
             REJECTED_TELEMETRY_MISSING
         );
 
-        let stale = GnmiTelemetrySample {
+        let stale = evidence_layer::GnmiTelemetrySample {
             sampled_at_ns: now_ns - 100_000_001,
             ..valid.clone()
         };
@@ -977,7 +1809,7 @@ mod tests {
             REJECTED_TELEMETRY_MISSING
         );
 
-        let future = GnmiTelemetrySample {
+        let future = evidence_layer::GnmiTelemetrySample {
             sampled_at_ns: now_ns + 1,
             ..valid
         };
@@ -989,7 +1821,7 @@ mod tests {
 
     #[test]
     fn prefec_ber_tripwire_classifies_nominal_l2_and_l3() {
-        let nominal = GnmiTelemetrySample {
+        let nominal = evidence_layer::GnmiTelemetrySample {
             window_ms: 50,
             pre_fec_ber: 1e-5, // exatamente 1 década (10x) -> ainda no limite
             baseline_ber: 1e-6,
@@ -997,7 +1829,7 @@ mod tests {
         };
         assert_eq!(nominal.evaluate_prefec_ber_tripwire().unwrap(), None);
 
-        let l2 = GnmiTelemetrySample {
+        let l2 = evidence_layer::GnmiTelemetrySample {
             pre_fec_ber: 1.5e-5, // > 1 década/dia (15x) -> L2
             ..nominal.clone()
         };
@@ -1005,7 +1837,7 @@ mod tests {
         assert_eq!(level, Ring6EscalationLevel::L2);
         assert!(decades > 1.0 && decades <= 2.0);
 
-        let l3 = GnmiTelemetrySample {
+        let l3 = evidence_layer::GnmiTelemetrySample {
             pre_fec_ber: 2e-4, // > 2 décadas/dia (200x) -> L3
             ..nominal
         };
@@ -1020,7 +1852,7 @@ mod tests {
         let receipt = Digest32::blake3(b"test-receipt", b"receipt-a");
         let other = Digest32::blake3(b"test-egress", b"payload-b");
 
-        let fp = OpticalIoFingerprint {
+        let fp = evidence_layer::OpticalIoFingerprint {
             tap_id: "tap-sp-01".to_string(),
             egress_digest: egress,
             receipt_digest: receipt,
@@ -1036,7 +1868,7 @@ mod tests {
             REJECTED_FINGERPRINT_MISMATCH
         );
 
-        let empty_tap = OpticalIoFingerprint {
+        let empty_tap = evidence_layer::OpticalIoFingerprint {
             tap_id: "   ".to_string(),
             ..fp
         };
@@ -1054,13 +1886,13 @@ mod tests {
         let subject = Digest32::blake3(b"subject", b"link-01");
         let policy = Digest32::blake3(b"policy", b"phot-i12");
         let parent = Digest32::blake3(b"parent", b"prev-record");
-        let sample = GnmiTelemetrySample {
+        let sample = evidence_layer::GnmiTelemetrySample {
             window_ms: 80,
             pre_fec_ber: 2e-6,
             baseline_ber: 1e-6,
             sampled_at_ns: 500_000_000,
         };
-        let fp = OpticalIoFingerprint {
+        let fp = evidence_layer::OpticalIoFingerprint {
             tap_id: "tap-rj-02".to_string(),
             egress_digest: Digest32::blake3(b"egress", b"frame-1"),
             receipt_digest: Digest32::blake3(b"receipt", b"rcpt-1"),
@@ -1073,5 +1905,44 @@ mod tests {
         assert_eq!(env_a, env_b);
         assert_eq!(env_a.kind, PHOTONIC_FINALITY_EVIDENCE_KIND);
         assert_eq!(env_a.causal_parents, vec![parent]);
+    }
+
+    #[test]
+    fn gnmi_sample_enforces_100ms_cadence_and_prefec_ber_phot_i12_tripwire() {
+        let mut sample = GnmiTelemetrySample {
+            stream_id: "gnmi-cpo-01".into(),
+            cadence_ms: 100,
+            sampled_at_ns: 9_950_000_000,
+            pre_fec_ber_e12: 20,
+            baseline_ber_e12: 10,
+            observation_window_secs: 86_400,
+            tfln_bias_drift_mv: 2,
+            measured_power_mw: 200,
+            measured_temp_c: 60,
+            hardware_fingerprint: Digest32::blake3(b"test", b"fp"),
+        };
+        sample.validate_freshness(10_000_000_000).unwrap();
+        assert_eq!(sample.evaluate_prefec_ber_tripwire(), None);
+
+        // Stale > 100 ms deve falhar fechado com REJECTED_TELEMETRY_MISSING.
+        let stale_err = sample.validate_freshness(10_050_000_001).unwrap_err();
+        assert_eq!(
+            stale_err.code,
+            PhotonicRejectionCode::RejectedTelemetryMissing
+        );
+
+        // 10x em 24h (1 década/dia) dispara L2.
+        sample.pre_fec_ber_e12 = 100;
+        assert_eq!(
+            sample.evaluate_prefec_ber_tripwire(),
+            Some(PhotonicDegradationTier::L2ControlledDegradation)
+        );
+
+        // 100x em 24h (2 décadas/dia) dispara L3 (quarentena).
+        sample.pre_fec_ber_e12 = 1_000;
+        assert_eq!(
+            sample.evaluate_prefec_ber_tripwire(),
+            Some(PhotonicDegradationTier::L3LinkQuarantine)
+        );
     }
 }
