@@ -223,3 +223,18 @@ export function formatTeamMembersCsv(
 
   return lines.join('\r\n');
 }
+
+export const MAX_BULK_CSV_BYTES = 512 * 1024;
+
+export interface BulkCsvFileLike {
+  size: number;
+  text(): Promise<string>;
+}
+
+export async function readValidatedBulkCsvFile(
+  _file: BulkCsvFileLike | null | undefined,
+  _maxBytes: number = MAX_BULK_CSV_BYTES,
+): Promise<string> {
+  throw new Error('readValidatedBulkCsvFile ainda não foi implementado.');
+}
+
