@@ -13,9 +13,11 @@ Valida a consolidação da fonte única de verdade dos contratos AACA em `arkhe_
 
 from __future__ import annotations
 
+import ast
 import hashlib
 from decimal import Decimal
 from enum import Enum
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -639,4 +641,36 @@ def test_aaca_canonical_pipeline_s1_to_s6_rejects_divergent_epistemic_state() ->
     assert controller.authority_status == AuthorityStatus.HOLD
     assert controller.aaca_reconciliation_records[-1].status == (
         SeamS6ReconciliationStatus.DIGEST_DIVERGENCE
+    )
+
+
+def test_ast_guard_forbids_duplicate_ece_or_conformal_report_definitions() -> None:
+    """Guarda AST: proíbe redefinição de EceReport/ConformalCoverageReport fora de aaca_calibration_conformal.py."""
+    runtime_pkg_dir = Path(__file__).resolve().parents[1] / "arkhe_runtime"
+    canonical_file = "aaca_calibration_conformal.py"
+    forbidden_classes = {
+        "EceReport",
+        "ConformalCoverageReport",
+        "EceConformalShiftReport",
+    }
+
+    canonical_defined: set[str] = set()
+    violations: list[str] = []
+
+    for py_file in sorted(runtime_pkg_dir.rglob("*.py")):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef) and node.name in forbidden_classes:
+                if py_file.name == canonical_file:
+                    canonical_defined.add(node.name)
+                else:
+                    rel = py_file.relative_to(runtime_pkg_dir).as_posix()
+                    violations.append(f"{rel}:{node.lineno}: class {node.name}")
+
+    assert {"EceReport", "ConformalCoverageReport"}.issubset(canonical_defined), (
+        f"Contratos canônicos ausentes em {canonical_file}: {sorted(canonical_defined)}"
+    )
+    assert not violations, (
+        "Redefinição paralela de EceReport/ConformalCoverageReport proibida fora de "
+        f"{canonical_file}: {violations}"
     )
