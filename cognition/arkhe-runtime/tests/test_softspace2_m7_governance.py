@@ -715,3 +715,41 @@ def test_m7_governance_promotes_softspace2_to_verified_anchored_in_formal_proofs
 
     assert gate.state is EvidenceState.VERIFIED
     assert gate.artifacts_by_stage[EvidenceState.VERIFIED].artifact_sha256 == proof_digest
+
+
+def test_m7_receipt_digest_enforces_utf8_nfc_jcs_and_rejects_non_finite_and_nfc_collisions() -> (
+    None
+):
+    """Exige disciplina `UTF-8 -> NFC -> RFC 8785 JCS` (`F0-I03`) no digest de recibo M7."""
+    import unicodedata
+
+    from arkhe_runtime.experiment_contract import ExperimentContractError, jcs_canonical_bytes
+    from arkhe_runtime.softspace2_governance import (
+        M7_EVIDENCE_RECEIPT_DOMAIN,
+        _compute_m7_receipt_digest,
+    )
+
+    nfc_word = unicodedata.normalize("NFC", "Decisão")
+    nfd_word = unicodedata.normalize("NFD", "Decisão")
+    assert nfc_word != nfd_word
+
+    # Equivalência NFC == NFD e paridade com jcs_canonical_bytes
+    digest_nfc = _compute_m7_receipt_digest({"motivo": nfc_word, "score": 1})
+    digest_nfd = _compute_m7_receipt_digest({"motivo": nfd_word, "score": 1})
+    assert digest_nfc == digest_nfd
+    expected_digest = hashlib.sha256(
+        M7_EVIDENCE_RECEIPT_DOMAIN + jcs_canonical_bytes({"motivo": nfc_word, "score": 1})
+    ).hexdigest()
+    assert digest_nfd == expected_digest
+
+    # Rejeição fail-closed de NaN / +Inf / -Inf
+    for bad_value in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ExperimentContractError):
+            _compute_m7_receipt_digest({"metric": bad_value})
+
+    # Rejeição fail-closed de colisão de chaves após normalização NFC
+    nfc_key = unicodedata.normalize("NFC", "café")
+    nfd_key = unicodedata.normalize("NFD", "café")
+    assert nfc_key != nfd_key
+    with pytest.raises(ExperimentContractError):
+        _compute_m7_receipt_digest({nfc_key: 1, nfd_key: 2})

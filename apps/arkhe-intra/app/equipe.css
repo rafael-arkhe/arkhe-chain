@@ -67,30 +67,6 @@
   padding-top: 14px;
   border-top: 1px solid #dfe6f6;
 }
-.owner-onboarding-step {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 10px 12px;
-  border-radius: 8px;
-  background: #ffffff;
-  border: 1px solid #d5dce6;
-  font-size: 13px;
-  font-weight: 500;
-  color: #434655;
-  text-decoration: none;
-  transition: border-color 0.15s, background 0.15s;
-}
-.owner-onboarding-step:hover {
-  border-color: #1d4ed8;
-  background: #f2f5ff;
-  color: #0037b0;
-}
-.owner-onboarding-step.done {
-  background: #eefaf2;
-  border-color: #bde4cc;
-  color: #1f6c3a;
-}
 
 /* Main /equipe layout */
 .equipe-header-actions {

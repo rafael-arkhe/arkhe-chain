@@ -51,6 +51,10 @@ except ImportError:  # pragma: no cover - fallback canônico stdlib-only (arkhe.
     )
 
 if TYPE_CHECKING:
+    from arkhe_runtime.aaca_operational_seams import (
+        AacaCompetenceReceiptRef,
+        ContainmentLevel,
+    )
     from arkhe_runtime.shadow_evaluator import DeterministicShadowEvaluator
 
 #: Limite estrito de fração de época em ponto fixo (`1e6 = 1.0` época): quarentena em `< 1` época.
@@ -129,6 +133,9 @@ class ShadowPromotionRequest:
     autonomous_capability_expansion: bool = False
     violated_invariants: tuple[str, ...] = ()
     evaluated_at_unix: int = 0
+    aaca_competence_receipt: AacaCompetenceReceiptRef | None = None
+    required_containment_level: ContainmentLevel | None = None
+    require_aaca_receipt: bool = False
 
 
 @dataclass(frozen=True)
