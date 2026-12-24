@@ -9,6 +9,7 @@ import hashlib
 import hmac
 import importlib
 import json
+import math
 import re
 import struct
 import time
@@ -783,6 +784,9 @@ class GatewayConfig:
     egress_dlp_policy: EgressDlpPolicy = field(default_factory=EgressDlpPolicy)
     tts_voice_policy: TtsVoicePolicy = field(default_factory=TtsVoicePolicy)
     algorithm_card_digest: str | None = None
+    upstream_max_connections: int = 100
+    upstream_max_keepalive_connections: int = 20
+    upstream_keepalive_expiry_seconds: float = 30.0
 
     def __post_init__(self) -> None:
         validate_upstream_url(self.vllm_base_url, field_name="vllm_base_url")
@@ -807,6 +811,23 @@ class GatewayConfig:
             raise ValueError("FAIL_CLOSED: max_concurrent_streams_per_tenant deve ser >= 1.")
         if self.max_async_jobs_per_tenant < 1:
             raise ValueError("FAIL_CLOSED: max_async_jobs_per_tenant deve ser >= 1.")
+        if self.upstream_max_connections < 1:
+            raise ValueError("FAIL_CLOSED: upstream_max_connections deve ser >= 1.")
+        if (
+            self.upstream_max_keepalive_connections < 0
+            or self.upstream_max_keepalive_connections > self.upstream_max_connections
+        ):
+            raise ValueError(
+                "FAIL_CLOSED: upstream_max_keepalive_connections deve estar entre 0 e "
+                "upstream_max_connections."
+            )
+        if (
+            not math.isfinite(self.upstream_keepalive_expiry_seconds)
+            or self.upstream_keepalive_expiry_seconds <= 0.0
+        ):
+            raise ValueError(
+                "FAIL_CLOSED: upstream_keepalive_expiry_seconds deve ser finito e > 0."
+            )
         if not self.allow_insecure_unauthenticated and not (
             self.api_bearer_token and self.api_bearer_token.strip()
         ):
@@ -826,6 +847,14 @@ class GatewayConfig:
             max_concurrent_streams_per_tenant=self.max_concurrent_streams_per_tenant,
             max_async_jobs_per_tenant=self.max_async_jobs_per_tenant,
             v0_formal_anchor_verified=self.v0_formal_anchor_verified,
+        )
+
+    def to_httpx_limits(self) -> httpx.Limits:
+        """Retorna limites de pool HTTP (keep-alive e conexões simultâneas) para clientes upstream."""
+        return httpx.Limits(
+            max_connections=self.upstream_max_connections,
+            max_keepalive_connections=self.upstream_max_keepalive_connections,
+            keepalive_expiry=self.upstream_keepalive_expiry_seconds,
         )
 
 

@@ -793,6 +793,15 @@ class VisionExtractResponse(BaseModel):
 
 
 @runtime_checkable
+class AsyncClosableProtocol(Protocol):
+    """Contrato assíncrono para liberação determinística de clientes e pools no shutdown."""
+
+    async def aclose(self) -> None:
+        """Libera clientes HTTP/Redis e recursos internos criados pela instância."""
+        ...
+
+
+@runtime_checkable
 class CitationVerifierProtocol(Protocol):
     """Contrato assíncrono para verificadores de citação (`arkhe-ask` ou `arkhe-native`)."""
 

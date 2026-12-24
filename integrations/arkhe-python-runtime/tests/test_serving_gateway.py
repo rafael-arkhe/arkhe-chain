@@ -21,6 +21,7 @@ from arkhe_serving_gateway import (
     PROBLEM_JSON_CONTENT_TYPE,
     ArkheAskCitationVerifier,
     ArkheNativeCitationVerifier,
+    AsyncClosableProtocol,
     AsyncInferenceJobRequest,
     CanaryRegistry,
     CitationGateMode,
@@ -3222,3 +3223,53 @@ def test_serving_gateway_derives_epistemic_state_from_verified_citation_and_card
         await mock_forged_ask.aclose()
 
     asyncio.run(_run())
+
+
+def test_async_closable_protocol_and_gateway_config_pool_limits() -> None:
+    """Valida o contrato `AsyncClosableProtocol` e limites fail-closed de pool HTTP em `GatewayConfig`."""
+
+    class _ClosableResource:
+        def __init__(self) -> None:
+            self.closed = False
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    class _NonClosableResource:
+        pass
+
+    resource = _ClosableResource()
+    assert isinstance(resource, AsyncClosableProtocol)
+    assert not isinstance(_NonClosableResource(), AsyncClosableProtocol)
+    asyncio.run(resource.aclose())
+    assert resource.closed is True
+
+    cfg = GatewayConfig(
+        allow_insecure_unauthenticated=True,
+        upstream_max_connections=64,
+        upstream_max_keepalive_connections=16,
+        upstream_keepalive_expiry_seconds=45.0,
+    )
+    limits = cfg.to_httpx_limits()
+    assert limits.max_connections == 64
+    assert limits.max_keepalive_connections == 16
+    assert limits.keepalive_expiry == 45.0
+
+    with pytest.raises(ValueError, match="upstream_max_connections"):
+        GatewayConfig(allow_insecure_unauthenticated=True, upstream_max_connections=0)
+    with pytest.raises(ValueError, match="upstream_max_keepalive_connections"):
+        GatewayConfig(
+            allow_insecure_unauthenticated=True,
+            upstream_max_connections=8,
+            upstream_max_keepalive_connections=16,
+        )
+    with pytest.raises(ValueError, match="upstream_keepalive_expiry_seconds"):
+        GatewayConfig(
+            allow_insecure_unauthenticated=True,
+            upstream_keepalive_expiry_seconds=0.0,
+        )
+    with pytest.raises(ValueError, match="upstream_keepalive_expiry_seconds"):
+        GatewayConfig(
+            allow_insecure_unauthenticated=True,
+            upstream_keepalive_expiry_seconds=float("nan"),
+        )
