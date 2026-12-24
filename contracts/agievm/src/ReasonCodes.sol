@@ -114,7 +114,7 @@ library ReasonCodes {
     bytes32 internal constant REJECTED_INVALID_INFERENCE_RECEIPT = keccak256("REJECTED_INVALID_INFERENCE_RECEIPT");
     bytes32 internal constant REJECTED_MODEL_WEIGHTS_MISMATCH = keccak256("REJECTED_MODEL_WEIGHTS_MISMATCH");
 
-    // Código canônico de negação no AgencyThreshold (TOOL_CALL de modelo open-weight sem prova/TEE).
+    // Código canônico de rejeição fail-closed da fronteira de agência (AgencyThreshold) para modelos open-weight.
     bytes32 internal constant REASON_AGENCY_THRESHOLD_DENIED = keccak256("REASON_AGENCY_THRESHOLD_DENIED");
 
     bytes32 internal constant PROOF_SCHEME_BN254_GROTH16 = keccak256("PROOF_SCHEME_BN254_GROTH16");
