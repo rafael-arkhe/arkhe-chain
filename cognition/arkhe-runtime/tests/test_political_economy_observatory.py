@@ -2,23 +2,31 @@
 
 from __future__ import annotations
 
+import importlib
 from dataclasses import replace
 
 import pytest
 from arkhe_runtime.agi_eval_protocol import ProtocolVerdictStatus
+from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
 from arkhe_runtime.political_economy_observatory import (
+    POL_G1_BPS_MAX,
     POLITICAL_ECONOMY_REPORT_SCHEMA_VERSION,
+    REQUIRED_CONCENTRATION_DIMENSIONS,
     ConcentrationMetrics,
     EconomicRegimeDimension,
+    EmpiricalRegimeInstrument,
     PoliticalEconomyObservatory,
     PoliticalEconomyReport,
     PoliticalEconomyReportError,
+    PowerConcentrationDimension,
     RegimeInstrument,
     ResidualClaimRecord,
     SkillAtrophyMetrics,
     aggregate_political_economy_reports,
+    compute_hhi_from_shares,
     validate_political_economy_report,
 )
+from arkhe_runtime.viability_observatory import AvcViabilityObservatory
 
 
 def _hex64(ch: str) -> str:
@@ -50,18 +58,22 @@ def _make_concentration(
     market_hhi: float = 0.42,
     compute_hhi: float = 0.68,
     data_hhi: float = 0.55,
+    bargaining_power_hhi: float = 0.49,
     top_k_market_share: float = 0.71,
     top_k_compute_share: float = 0.86,
     top_k_data_share: float = 0.78,
+    top_k_bargaining_power_share: float = 0.74,
     top_k: int = 4,
 ) -> ConcentrationMetrics:
     return ConcentrationMetrics(
         market_hhi=market_hhi,
         compute_hhi=compute_hhi,
         data_hhi=data_hhi,
+        bargaining_power_hhi=bargaining_power_hhi,
         top_k_market_share=top_k_market_share,
         top_k_compute_share=top_k_compute_share,
         top_k_data_share=top_k_data_share,
+        top_k_bargaining_power_share=top_k_bargaining_power_share,
         top_k=top_k,
     )
 
@@ -376,3 +388,77 @@ def test_political_economy_observatory_aggregates_by_region_and_sector_determini
     assert agg_reordered.aggregation_digest == agg.aggregation_digest
     assert agg_reordered.can_grant_authority is False
     assert agg_reordered.global_agi_validated is False
+
+
+def test_viability_observatory_consumes_single_pol_economy_source_with_bargaining_power() -> None:
+    """Teste consumidor obrigatório: fonte única F4 sem split-brain, 4ª dimensão bargaining_power e 10_000 bps."""
+    # 1. Módulo duplicado observatory_concentration.py foi removido (delete first).
+    with pytest.raises(ModuleNotFoundError):
+        importlib.import_module("arkhe_runtime.observatory_concentration")
+
+    assert REQUIRED_CONCENTRATION_DIMENSIONS == frozenset(
+        {
+            PowerConcentrationDimension.MARKET_SHARE,
+            PowerConcentrationDimension.COMPUTE_CONTROL,
+            PowerConcentrationDimension.DATA_CONTROL,
+            PowerConcentrationDimension.BARGAINING_POWER,
+        }
+    )
+    assert RegimeInstrument is EmpiricalRegimeInstrument
+
+    # 2. Cálculo determinístico de HHI/top-k migrado valida soma == 1.0 e rejeita adulterações.
+    bp_hhi, bp_top_k = compute_hhi_from_shares({"org-a": 0.60, "org-b": 0.40}, top_k=2)
+    assert bp_hhi == pytest.approx(0.52, abs=1e-6)
+    assert bp_top_k == pytest.approx(1.0, abs=1e-6)
+    with pytest.raises(PoliticalEconomyReportError) as sum_err:
+        compute_hhi_from_shares({"org-a": 0.60, "org-b": 0.20})
+    assert sum_err.value.reason == "entity_shares_sum_mismatch"
+
+    # 3. AvcViabilityObservatory consome exclusivamente PoliticalEconomyObservatory.
+    viability = AvcViabilityObservatory(
+        key_registry=EvaluatorKeyRegistry(trusted_pubkeys=frozenset({_hex64("f")}))
+    )
+    assert isinstance(viability.political_economy_observatory, PoliticalEconomyObservatory)
+
+    report = _make_report(
+        report_id="pe-single-source-br-001",
+        region="BR",
+        sector="CNAE-6201",
+        concentration=_make_concentration(
+            bargaining_power_hhi=bp_hhi,
+            top_k_bargaining_power_share=0.82,
+        ),
+    )
+    validated, digest = viability.ingest_political_economy_report(report)
+    assert validated.concentration is not None
+    assert validated.concentration.bargaining_power_hhi == pytest.approx(0.52, abs=1e-6)
+    assert len(digest) == 64
+
+    agg = viability.aggregate_political_economy_reports(region="BR", sector="CNAE-6201")
+    assert agg.total_reports == 1
+    assert agg.by_region_sector[0].mean_bargaining_power_hhi == pytest.approx(0.52, abs=1e-6)
+    assert agg.by_region_sector[0].max_top_k_bargaining_power_share == pytest.approx(0.82, abs=1e-6)
+    assert agg.can_grant_authority is False
+    assert agg.global_agi_validated is False
+
+    # 4. POL-G1: bargaining_power fora de [0.0, 1.0] falha fechado.
+    bad_bp = replace(_make_concentration(), bargaining_power_hhi=1.05)
+    with pytest.raises(PoliticalEconomyReportError) as bp_err:
+        validate_political_economy_report(replace(report, concentration=bad_bp))
+    assert bp_err.value.reason == "invalid_concentration_metric"
+
+    # 5. POL-G3: residual_claims que não somam exatamente 10_000 bps falham fechado.
+    under_allocated = (
+        replace(_make_residual_claims()[0], share_fraction=0.50, share_bps=5_000),
+        replace(_make_residual_claims()[1], share_fraction=0.30, share_bps=3_000),
+    )
+    assert sum(c.resolved_share_bps() for c in under_allocated) < POL_G1_BPS_MAX
+    with pytest.raises(PoliticalEconomyReportError) as bps_err:
+        validate_political_economy_report(replace(report, residual_claims=under_allocated))
+    assert bps_err.value.reason == "residual_claim_bps_sum_mismatch"
+
+    # 6. Códigos não segmentados ("global", "na", "001") são rejeitados fail-closed.
+    for forbidden in ("global", "GLOBAL", "na", "NA", "001"):
+        with pytest.raises(PoliticalEconomyReportError) as reg_err:
+            validate_political_economy_report(replace(report, region=forbidden))
+        assert reg_err.value.reason == "invalid_region"

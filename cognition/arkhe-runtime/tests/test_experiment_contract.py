@@ -1900,11 +1900,26 @@ def test_benchmark_bpe_fertility_spec_passes_pretraining_promotion_gate(tmp_path
             ),
             tokenizer=tok_spec,
         )
+        from arkhe_runtime.experiment_contract import GeneralizationHypothesis
+
+        gen_hyp = GeneralizationHypothesis(
+            hypothesis_id="hyp-bpe-bench-001",
+            experiment_id=base_manifest.experiment_id,
+            architecture_family="transformer",
+            margin_bound=0.25,
+            norm_bound=12.0,
+            manifold_geometry="periodic_fourier_torus",
+            manifold_intrinsic_dim=4,
+            min_grokking_eval_accuracy=0.90,
+            max_ood_degradation=0.10,
+            preregistered_at=1_760_000_000,
+        )
         manifest = replace(
             base_manifest,
             is_pretraining=True,
             pretraining_data_contract=data_contract,
             pretraining_arch_contract=measured_arch_contract,
+            generalization_hypothesis=gen_hyp,
         )
         try:
             contract_digest = data_contract.canonical_digest()
@@ -1945,6 +1960,11 @@ def test_benchmark_bpe_fertility_spec_passes_pretraining_promotion_gate(tmp_path
             epistemic_derivation_digest=HEX_B,
             expressivity_class="TC0",
             arch_g1_digest=measured_arch_contract.architecture.arch_g1_digest(),
+            permutation_composition_status="OUT_OF_CLASS",
+            permutation_composition_digest=HEX_C,
+            negative_boundary_digest=HEX_D,
+            generalization_hypothesis_digest=gen_hyp.canonical_digest(),
+            generalization_gate_passed=True,
             global_agi_validated=False,
         )
         gate = PretrainingPromotionGate(min_external_replications=1)
@@ -2451,6 +2471,11 @@ def test_pretraining_promotion_rejects_missing_or_disguised_hybrid_expressivity_
         uses_external_tools=True,
         uses_external_memory=False,
         arch_g1_digest=hybrid_digest,
+        permutation_composition_status="OUT_OF_CLASS",
+        permutation_composition_digest=HEX_C,
+        negative_boundary_digest=HEX_D,
+        generalization_hypothesis_digest=HEX_A,
+        generalization_gate_passed=True,
         global_agi_validated=False,
     )
 
@@ -2495,6 +2520,140 @@ def test_pretraining_promotion_rejects_missing_or_disguised_hybrid_expressivity_
     )
     assert ok_dec.eligible is True
     assert ok_dec.global_agi_validated is False
+
+
+def test_gpai_promotion_rejects_missing_consent_legal_basis_or_datacard() -> None:
+    """Teste consumidor fail-closed: promoção GPAI rejeita ausência de consent_status, base legal ou VersionedDataCard."""
+    from arkhe_runtime.experiment_contract import (
+        TrainingDataProvenanceRecord,
+        VersionedDataCard,
+        validate_gpai_training_data_provenance,
+    )
+
+    _, eval_pub_hex = generate_evaluator_keypair()
+    _, exec_pub_hex = generate_evaluator_keypair()
+    base_manifest, _ = _build_fixture(eval_pub_hex=eval_pub_hex, exec_pub_hex=exec_pub_hex)
+
+    valid_record = TrainingDataProvenanceRecord(
+        source="arkhe-curated/pt-br-tech-code-v1",
+        license="Apache-2.0",
+        consent_status="OPEN_LICENSE_VERIFIED",
+        copyright_legal_basis="EXPLICIT_LICENSE_GRANT",
+        contamination_flags=(),
+        benchmark_overlap_impact="NONE",
+    )
+    valid_datacard = VersionedDataCard(
+        version="1.0.0",
+        hash=DEFAULT_PTBR_FERTILITY_CORPUS_SHA256,
+        changelog=(
+            "v1.0.0: congelamento inicial do corpus pt-BR técnico e código com filtro F2/F6.",
+        ),
+    )
+
+    # 1. Caminho positivo: proveniência completa + data card versionado passam na promoção GPAI
+    gpai_manifest = replace(
+        base_manifest,
+        is_gpai_promotion=True,
+        training_data_provenance=(valid_record,),
+        versioned_data_card=valid_datacard,
+    )
+    gpai_manifest.validate()
+    canonical = gpai_manifest.to_canonical_dict()
+    assert canonical["is_gpai_promotion"] is True
+    assert len(canonical["training_data_provenance"]) == 1
+    assert canonical["versioned_data_card"]["version"] == "1.0.0"
+
+    # Alterar data card ou proveniência altera dataset_seed_digest (invalidação transitiva F0-I06)
+    updated_datacard = replace(
+        valid_datacard,
+        version="1.0.1",
+        changelog=(
+            *valid_datacard.changelog,
+            "v1.0.1: remoção de shards com opt-out TDM.",
+        ),
+    )
+    updated_manifest = replace(gpai_manifest, versioned_data_card=updated_datacard)
+    assert (
+        updated_manifest.dependency_graph().dataset_seed_digest
+        != gpai_manifest.dependency_graph().dataset_seed_digest
+    )
+
+    # 2. Promoção GPAI sem registros de proveniência -> rejeitada fail-closed
+    with pytest.raises(ExperimentContractError) as exc_no_prov:
+        replace(gpai_manifest, training_data_provenance=()).validate()
+    assert exc_no_prov.value.reason == "missing_training_data_provenance"
+
+    # 3. Promoção GPAI sem consent_status ou com consent_status revogado/inválido -> rejeitada fail-closed
+    for bad_consent in ("", "   ", "UNKNOWN", "OPT_OUT", "REVOKED"):
+        bad_rec = replace(valid_record, consent_status=bad_consent)
+        with pytest.raises(ExperimentContractError) as exc_consent:
+            replace(gpai_manifest, training_data_provenance=(bad_rec,)).validate()
+        assert exc_consent.value.reason == "invalid_consent_status"
+
+    # 4. Promoção GPAI sem copyright_legal_basis válida -> rejeitada fail-closed
+    for bad_basis in ("", "NONE", "PENDING_REVIEW", "UNVERIFIED"):
+        bad_rec = replace(valid_record, copyright_legal_basis=bad_basis)
+        with pytest.raises(ExperimentContractError) as exc_basis:
+            replace(gpai_manifest, training_data_provenance=(bad_rec,)).validate()
+        assert exc_basis.value.reason == "invalid_copyright_legal_basis"
+
+    # 5. Promoção GPAI com contamination_flags não vazias ou benchmark_overlap_impact não mitigado -> rejeitada fail-closed
+    with pytest.raises(ExperimentContractError) as exc_flag:
+        replace(
+            gpai_manifest,
+            training_data_provenance=(
+                replace(valid_record, contamination_flags=("f2_ngram_overlap_detected",)),
+            ),
+        ).validate()
+    assert exc_flag.value.reason == "gpai_training_data_contamination_flagged"
+
+    with pytest.raises(ExperimentContractError) as exc_impact:
+        replace(
+            gpai_manifest,
+            training_data_provenance=(
+                replace(valid_record, benchmark_overlap_impact="UNMITIGATED_HIGH"),
+            ),
+        ).validate()
+    assert exc_impact.value.reason == "invalid_benchmark_overlap_impact"
+
+    # 6. Promoção GPAI sem VersionedDataCard ou com versão/hash/changelog inválidos -> rejeitada fail-closed
+    with pytest.raises(ExperimentContractError) as exc_no_card:
+        replace(gpai_manifest, versioned_data_card=None).validate()
+    assert exc_no_card.value.reason == "missing_versioned_data_card"
+
+    with pytest.raises(ExperimentContractError) as exc_bad_ver:
+        validate_gpai_training_data_provenance(
+            (valid_record,),
+            replace(valid_datacard, version="latest"),
+        )
+    assert exc_bad_ver.value.reason == "invalid_data_card_version"
+
+    with pytest.raises(ExperimentContractError) as exc_zero_hash:
+        validate_gpai_training_data_provenance(
+            (valid_record,),
+            replace(valid_datacard, hash="0" * 64),
+        )
+    assert exc_zero_hash.value.reason == "zero_data_card_hash"
+
+    with pytest.raises(ExperimentContractError) as exc_empty_changelog:
+        validate_gpai_training_data_provenance(
+            (valid_record,),
+            replace(valid_datacard, changelog=()),
+        )
+    assert exc_empty_changelog.value.reason == "empty_data_card_changelog"
+
+    # 7. Pipeline F1 PretrainingDataTokenizerContract com require_gpai_provenance=True exige proveniência e data card
+    pretraining_contract = _build_pretraining_contract()
+    with pytest.raises(ExperimentContractError) as exc_f1_pipe:
+        validate_pretraining_data_contract(pretraining_contract, require_gpai_provenance=True)
+    assert exc_f1_pipe.value.reason == "missing_training_data_provenance"
+
+    gpai_pretraining_contract = replace(
+        pretraining_contract,
+        training_data_provenance=(valid_record,),
+        data_card=valid_datacard,
+    )
+    validate_pretraining_data_contract(gpai_pretraining_contract, require_gpai_provenance=True)
 
 
 def test_f1_arch_expressivity_contract_rejects_missing_or_disguised_hybrid_arch_g1() -> None:

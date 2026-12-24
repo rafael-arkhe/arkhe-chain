@@ -10,7 +10,8 @@ use arkhe_verify_core::zkagent::{
     decode_zkagent_bytes, encode_zkagent_bytes, AgentExecutionMetadata, AgentIoCommitments,
     DeterministicZkAgentVerifier, PinnedVerifyingKey, SnarkProofVerifier, SnarkScheme,
     ZkAgentError, ZkAgentPackage, ZkAgentPackager, ZkAgentTrustPolicy, ZkAgentVerifier,
-    SNARK_SCHEME_GROTH16_BN254, ZKAGENT_ENVELOPE_MAX_BYTES, ZKAGENT_FORMAT_VERSION, ZKAGENT_MAGIC,
+    PROOF_SCHEME_BN254_GROTH16, ZKAGENT_ENVELOPE_MAX_BYTES, ZKAGENT_ENVELOPE_SCHEMA,
+    ZKAGENT_FORMAT_VERSION, ZKAGENT_MAGIC,
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 
@@ -177,13 +178,13 @@ fn build_valid_fixture() -> (
         &receipt_id,
         &mmr_root,
         &afir_receipt.inference_root,
-        SnarkScheme::Groth16Bn254,
+        SnarkScheme::Bn254Groth16,
         TEST_SNARK_VK_ID,
         &vk_digest,
     );
     let proof_bytes = DeterministicTestSnarkBackend::prove(
         &snark_sk,
-        SnarkScheme::Groth16Bn254,
+        SnarkScheme::Bn254Groth16,
         TEST_SNARK_VK_ID,
         &vk_digest,
         &statement_digest,
@@ -195,7 +196,7 @@ fn build_valid_fixture() -> (
         afir_receipt,
         mmr_root,
         mmr_proof,
-        SnarkScheme::Groth16Bn254,
+        SnarkScheme::Bn254Groth16,
         TEST_SNARK_VK_ID.to_string(),
         vk_digest,
         proof_bytes,
@@ -204,10 +205,10 @@ fn build_valid_fixture() -> (
 
     let policy = ZkAgentTrustPolicy {
         trusted_afir_public_keys: vec![afir_pk],
-        allowed_schemes: vec![SnarkScheme::Groth16Bn254],
+        allowed_schemes: vec![SnarkScheme::Bn254Groth16],
         trusted_verifying_keys: vec![PinnedVerifyingKey {
             verifying_key_id: TEST_SNARK_VK_ID.to_string(),
-            scheme: SnarkScheme::Groth16Bn254,
+            scheme: SnarkScheme::Bn254Groth16,
             verifying_key_digest: vk_digest,
         }],
         expected_mmr_root: Some(mmr_root),
@@ -235,12 +236,13 @@ fn zkagent_end_to_end_afir_mmr_and_snark_binding_fail_closed() {
         .verify_bytes(&encoded, &policy)
         .expect("pacote .zkagent válido deve ser aprovado");
     assert_eq!(report.version, ZKAGENT_FORMAT_VERSION);
+    assert_eq!(package.schema, ZKAGENT_ENVELOPE_SCHEMA);
     assert_eq!(report.agent_id, "agent-auditor-br-01");
     assert_eq!(report.session_id, "sess-zkagent-001");
     assert_eq!(report.receipt_id, package.afir_mmr.receipt_id);
     assert_eq!(report.mmr_root, package.afir_mmr.mmr_root);
     assert_eq!(report.mmr_leaf_index, 2);
-    assert_eq!(report.scheme, SnarkScheme::Groth16Bn254);
+    assert_eq!(report.scheme, SnarkScheme::Bn254Groth16);
     assert_eq!(report.verifying_key_id, TEST_SNARK_VK_ID);
     assert_eq!(
         report.public_inputs_digest,
@@ -309,11 +311,22 @@ fn zkagent_rejects_invalid_or_disallowed_snark_scheme_and_untrusted_vk() {
 
     // Esquema válido mas não permitido pela política.
     let mut disallowed_policy = policy.clone();
-    disallowed_policy.allowed_schemes = vec![SnarkScheme::Halo2Ipa];
+    disallowed_policy.allowed_schemes = vec![SnarkScheme::PqStarkHash];
     assert_eq!(
         verifier.verify_package(&package, &disallowed_policy),
         Err(ZkAgentError::DisallowedSnarkScheme {
-            scheme: SNARK_SCHEME_GROTH16_BN254.to_string()
+            scheme: PROOF_SCHEME_BN254_GROTH16.to_string()
+        })
+    );
+
+    // Schema de envelope divergente deve falhar fechado.
+    let mut wrong_schema = package.clone();
+    wrong_schema.schema = "arkhe-zkagent/v99".to_string();
+    assert_eq!(
+        verifier.verify_package(&wrong_schema, &policy),
+        Err(ZkAgentError::UnsupportedSchema {
+            expected: ZKAGENT_ENVELOPE_SCHEMA,
+            actual: "arkhe-zkagent/v99".to_string(),
         })
     );
 
@@ -450,8 +463,8 @@ fn zkagent_packager_with_mmr_appends_leaf_and_validates_bounds() {
         io_commitments,
         afir_receipt,
         &mut mmr,
-        SnarkScheme::Halo2Ipa,
-        "vk-halo2-ipa-v1".to_string(),
+        SnarkScheme::PqStarkHash,
+        "vk-pq-stark-v1".to_string(),
         *blake3::hash(b"vk-bytes").as_bytes(),
         vec![0xDE, 0xAD, 0xBE, 0xEF],
     )

@@ -22,7 +22,10 @@ pub use crate::events_outbox::{
     OutboxWorkerConfig, OutboxWorkerDriver, PgKafkaOutboxBackend, PgKafkaOutboxDriver,
     SplitPgPools, SplitPgPoolsConfig,
 };
-pub use crate::events_pg::{PgProofJournal, SealedBatchSqlExecutor, MARK_EVENTS_SEALED_BATCH_SQL};
+pub use crate::events_pg::{
+    AnchorBatchSqlExecutor, AnchoredEventRow, PgProofJournal, SealedBatchSqlExecutor,
+    INSERT_CUSTODY_ANCHORS_BATCH_SQL, INSERT_PLAIN_ANCHORS_BATCH_SQL, MARK_EVENTS_SEALED_BATCH_SQL,
+};
 pub use crate::events_saga::{
     run_saga_compensation_reconciler, DlqPublisher, KafkaBus, SagaCompensationReconciler,
 };

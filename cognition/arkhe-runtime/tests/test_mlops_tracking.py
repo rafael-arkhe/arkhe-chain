@@ -1638,6 +1638,15 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
             "unbounded_parity_and_state_tracking_without_external_scratchpad",
         ),
     )
+    from arkhe_runtime.experiment_contract import GeneralizationGateReport
+
+    valid_gen_report = GeneralizationGateReport(
+        gen_g1_hypothesis_preregistered=True,
+        gen_g2_grokking_verified=True,
+        gen_g3_ood_evidence_compliant=True,
+        promotion_allowed=True,
+        hypothesis_digest=_hex64("c"),
+    )
     promo = registry.promote(
         result.manifest.model_id,
         promotion_bundle=result.promotion_bundle,
@@ -1647,13 +1656,19 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
         algorithm_card=aaca_card,
         gate_evidence_bundle=aaca_gate_bundle,
         negative_benchmark_report=valid_negative_benchmark,
+        generalization_gate_report=valid_gen_report,
         expected_dvc_manifest_sha256=expected_dvc_manifest,
         now=RECORDED_AT + 20,
     )
     assert promo.model_id == result.manifest.model_id
     assert promo.global_agi_validated is False
+    assert promo.algorithm_card_digest == aaca_card.canonical_digest()
+    assert promo.derived_epistemic_state == aaca_derivation.epistemic_state.value
+    assert promo.expressivity_class == ExpressivityClass.TC0.value
     resolved = registry.resolve(result.manifest.model_id, weights_bytes=result.weights_bytes)
     assert resolved.verified is True
+    assert resolved.negative_benchmark_report is not None
+    assert promo.negative_benchmark_digest == resolved.negative_benchmark_report.report_digest
 
 
 def test_mlops_drift_gate_enforces_algorithm_card_ece_conformal_and_derives_epistemic_state(

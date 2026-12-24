@@ -44,7 +44,17 @@ app.use(securityHeadersMiddleware);
 app.use(prometheusMetrics.middleware);
 app.get('/metrics', prometheusMetrics.handler);
 
-app.post(REPORT_URI, createCspReportHandler({ appScope: 'preflight' }));
+const cspReportDbPath =
+  process.env['ARKHE_CSP_REPORT_DB_PATH']?.trim() ||
+  join(process.cwd(), '.data', 'preflight-csp-reports.sqlite');
+
+app.post(
+  REPORT_URI,
+  createCspReportHandler({
+    appScope: 'preflight',
+    storePath: cspReportDbPath,
+  }),
+);
 
 app.use(express.json({limit: '25mb'}));
 
