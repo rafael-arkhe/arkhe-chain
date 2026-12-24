@@ -28,11 +28,13 @@ const {
 } = await import('../lib/client.ts');
 const {
   DEFAULT_TEAM_HUB_QUERY,
+  MAX_BULK_CSV_BYTES,
   TEAM_MEMBERS_CSV_HEADERS,
   parseTeamHubQuery,
   serializeTeamHubQuery,
   applyTeamHubFilterChange,
   formatTeamMembersCsv,
+  readValidatedBulkCsvFile,
 } = await import('../lib/team-hub-view.ts');
 
 const credentials = JSON.parse(readFileSync(join(dataDir, 'credentials.json'), 'utf8'));
@@ -742,51 +744,111 @@ test('EquipePage ignores drawer close while invite submission is busy', () => {
   assert.equal(memberDrawerSuccess, '');
 });
 
-test('EquipePage rejects empty and oversized bulk CSV files before calling file.text()', async () => {
+test('readValidatedBulkCsvFile rejects empty and oversized CSV files before reading and is wired in EquipePage', async () => {
+  assert.equal(MAX_BULK_CSV_BYTES, 512 * 1024);
+
+  let emptyReadCalls = 0;
+  await assert.rejects(
+    () =>
+      readValidatedBulkCsvFile({
+        size: 0,
+        async text() {
+          emptyReadCalls += 1;
+          return '';
+        },
+      }),
+    /vazio/i,
+  );
+  assert.equal(emptyReadCalls, 0, 'empty CSV file must be rejected before calling file.text()');
+
+  let oversizedReadCalls = 0;
+  await assert.rejects(
+    () =>
+      readValidatedBulkCsvFile({
+        size: MAX_BULK_CSV_BYTES + 1,
+        async text() {
+          oversizedReadCalls += 1;
+          return 'ana@corp.com';
+        },
+      }),
+    /512\s*KiB|limite/i,
+  );
+  assert.equal(
+    oversizedReadCalls,
+    0,
+    'oversized CSV file must be rejected before calling file.text()',
+  );
+
+  let invalidSizeReadCalls = 0;
+  await assert.rejects(
+    () =>
+      readValidatedBulkCsvFile({
+        size: -1,
+        async text() {
+          invalidSizeReadCalls += 1;
+          return 'ana@corp.com';
+        },
+      }),
+    /CSV/i,
+  );
+  assert.equal(invalidSizeReadCalls, 0, 'invalid file size must be rejected before calling file.text()');
+
+  await assert.rejects(() => readValidatedBulkCsvFile(null), /CSV/i);
+
+  let boundaryReadCalls = 0;
+  const boundaryPayload = 'ana@corp.com,author\nbruno@corp.com,reviewer\n';
+  const boundaryContent = await readValidatedBulkCsvFile({
+    size: MAX_BULK_CSV_BYTES,
+    async text() {
+      boundaryReadCalls += 1;
+      return boundaryPayload;
+    },
+  });
+  assert.equal(boundaryReadCalls, 1);
+  assert.equal(boundaryContent, boundaryPayload);
+
   const source = readFileSync(join(cwd, 'app/equipe/page.tsx'), 'utf8');
+  assert.match(
+    source,
+    /import\s*\{[\s\S]*?\breadValidatedBulkCsvFile\b[\s\S]*?\}\s*from\s*['"]@\/lib\/team-hub-view['"]/,
+    'EquipePage must import readValidatedBulkCsvFile from @/lib/team-hub-view',
+  );
+
   const handlerMatch = source.match(
     /async function handleBulkCsvFileChange\([^)]*\)\s*\{([\s\S]*?)\r?\n  \}/,
   );
   assert.ok(handlerMatch, 'EquipePage must define handleBulkCsvFileChange');
-
-  const body = handlerMatch[1];
-  const emptyGuardIndex = body.indexOf('file.size === 0');
-  const maxSizeGuardIndex = body.indexOf('file.size > 512 * 1024');
-  const fileTextIndex = body.indexOf('file.text()');
-
-  assert.notEqual(
-    emptyGuardIndex,
-    -1,
-    'handleBulkCsvFileChange must check file.size === 0 before reading the file',
+  assert.match(
+    handlerMatch[0],
+    /await\s+readValidatedBulkCsvFile\(\s*file\s*\)/,
+    'handleBulkCsvFileChange must validate and read CSV files via readValidatedBulkCsvFile(file)',
   );
-  assert.notEqual(
-    maxSizeGuardIndex,
-    -1,
-    'handleBulkCsvFileChange must check file.size > 512 * 1024 before reading the file',
+  assert.doesNotMatch(
+    handlerMatch[0],
+    /await\s+file\.text\(\)/,
+    'handleBulkCsvFileChange must not call file.text() directly without size validation',
   );
-  assert.notEqual(fileTextIndex, -1, 'handleBulkCsvFileChange must call file.text()');
-  assert.ok(
-    emptyGuardIndex < fileTextIndex,
-    'handleBulkCsvFileChange must guard file.size === 0 before calling file.text()',
-  );
-  assert.ok(
-    maxSizeGuardIndex < fileTextIndex,
-    'handleBulkCsvFileChange must guard file.size > 512 * 1024 before calling file.text()',
+  assert.match(
+    handlerMatch[0],
+    /setBatchDrawerError\(\s*cause instanceof Error && cause\.message\s*\?\s*cause\.message\s*:\s*'Não foi possível ler o arquivo CSV selecionado\.'/,
+    'handleBulkCsvFileChange must surface validation error messages in setBatchDrawerError',
   );
 
   const createHandler = new Function(
     'bulkDefaultRole',
+    'readValidatedBulkCsvFile',
     'setBulkInputText',
     'applyBulkImport',
     'setBatchDrawerError',
-    `return async event => {${body}\n};`,
+    `return async event => {${handlerMatch[1]}\n};`,
   );
 
   let bulkInputText = '';
-  let appliedImports = [];
+  const appliedImports = [];
   let batchDrawerError = '';
   const handler = createHandler(
     'author',
+    readValidatedBulkCsvFile,
     next => {
       bulkInputText = next;
     },
@@ -827,7 +889,7 @@ test('EquipePage rejects empty and oversized bulk CSV files before calling file.
       value: 'grande.csv',
       files: [
         {
-          size: 512 * 1024 + 1,
+          size: MAX_BULK_CSV_BYTES + 1,
           async text() {
             oversizedTextCalls += 1;
             return 'a@corp.com';
@@ -841,7 +903,7 @@ test('EquipePage rejects empty and oversized bulk CSV files before calling file.
   assert.equal(oversizedEvent.target.value, '');
   assert.equal(bulkInputText, '');
   assert.equal(appliedImports.length, 0);
-  assert.match(batchDrawerError, /512\s*KB/i, 'oversized CSV error must report the 512 KB limit in pt-BR');
+  assert.match(batchDrawerError, /512\s*KiB/i, 'oversized CSV error must report the 512 KiB limit in pt-BR');
 
   batchDrawerError = '';
   let validTextCalls = 0;
@@ -850,7 +912,7 @@ test('EquipePage rejects empty and oversized bulk CSV files before calling file.
       value: 'equipe.csv',
       files: [
         {
-          size: 512 * 1024,
+          size: MAX_BULK_CSV_BYTES,
           async text() {
             validTextCalls += 1;
             return 'ana@corp.com,author';
@@ -860,10 +922,9 @@ test('EquipePage rejects empty and oversized bulk CSV files before calling file.
     },
   };
   await handler(validEvent);
-  assert.equal(validTextCalls, 1, 'valid 512 KB CSV file must invoke file.text()');
+  assert.equal(validTextCalls, 1, 'valid 512 KiB CSV file must invoke file.text()');
   assert.equal(validEvent.target.value, '');
   assert.equal(bulkInputText, 'ana@corp.com,author');
   assert.deepEqual(appliedImports, [{ content: 'ana@corp.com,author', role: 'author' }]);
   assert.equal(batchDrawerError, '');
 });
-

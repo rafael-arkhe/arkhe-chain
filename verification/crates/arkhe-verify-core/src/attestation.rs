@@ -384,6 +384,7 @@ pub fn verify_mldsa65_pinned(
 /// e assinatura híbrida Ed25519 + ML-DSA-65 (`ed25519_public_key`, `ed25519_signature`,
 /// `mldsa65_public_key`, `mldsa65_signature`), preservando o resumo canônico do payload base.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AttestationRecord {
     pub name: String,
     pub item_count: u64,
@@ -1237,6 +1238,20 @@ mod tests {
             AttestationRecord::from_canonical_cbor(&bad_artifact_cbor),
             Err(AttestationError::InvalidRecordHash { .. })
         ));
+
+        // Desserialização JSON de AttestationRecord preserva campos válidos e rejeita desconhecidos.
+        let valid_json = serde_json::to_value(&aaca).unwrap();
+        let decoded_json: AttestationRecord = serde_json::from_value(valid_json.clone()).unwrap();
+        assert_eq!(decoded_json, aaca);
+
+        let mut json_with_unknown = valid_json;
+        json_with_unknown
+            .as_object_mut()
+            .unwrap()
+            .insert("unexpected_field".into(), serde_json::json!("forged"));
+        let unknown_err =
+            serde_json::from_value::<AttestationRecord>(json_with_unknown).unwrap_err();
+        assert!(unknown_err.to_string().contains("unknown field"));
     }
 
     #[test]
