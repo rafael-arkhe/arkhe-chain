@@ -22,12 +22,14 @@ import dataclasses
 import hashlib
 import ipaddress
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from datetime import UTC, datetime, timedelta
 from enum import Enum
 from pathlib import Path
@@ -367,10 +369,57 @@ def compute_file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _canonical_json_bytes(payload: Any) -> bytes:
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
-        "utf-8"
+def _reject_json_constant(constant: str) -> Any:
+    """Rejeita constantes não finitas (NaN, Infinity, -Infinity) em modo fail-closed."""
+    raise _NonFiniteJsonNumberError(
+        f"Constante numérica não finita proibida em JSON forense: {constant!r}."
     )
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Rejeita chaves JSON duplicadas (literais ou equivalentes em NFC) em qualquer nível."""
+    result: dict[str, Any] = {}
+    seen_nfc: set[str] = set()
+    for key, value in pairs:
+        norm_key = unicodedata.normalize("NFC", key)
+        if key in result or norm_key in seen_nfc:
+            raise _DuplicateJsonKeyError(f"Chave JSON duplicada detectada: {key!r}.")
+        seen_nfc.add(norm_key)
+        result[key] = value
+    return result
+
+
+def _normalize_nfc(value: Any) -> Any:
+    """Normaliza recursivamente strings (chaves e valores) em NFC conforme contrato F0.1."""
+    if isinstance(value, str):
+        return unicodedata.normalize("NFC", value)
+    if isinstance(value, list):
+        return [_normalize_nfc(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_normalize_nfc(item) for item in value)
+    if isinstance(value, dict):
+        normalized: dict[Any, Any] = {}
+        for key, item in value.items():
+            norm_key = unicodedata.normalize("NFC", key) if isinstance(key, str) else key
+            if norm_key in normalized:
+                raise _DuplicateJsonKeyError(
+                    f"Chave JSON duplicada após normalização NFC: {norm_key!r}."
+                )
+            normalized[norm_key] = _normalize_nfc(item)
+        return normalized
+    return value
+
+
+def _canonical_json_bytes(payload: Any) -> bytes:
+    """Serializa payload em bytes determinísticos F0.1 (UTF-8 -> NFC -> RFC 8785 JCS)."""
+    normalized = _normalize_nfc(payload)
+    return json.dumps(
+        normalized,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
 
 
 def build_sha256sums_manifest(
@@ -405,7 +454,29 @@ def _load_json_object(
     path: Path, rel_path: str, findings: list[VerificationFinding]
 ) -> dict[str, Any] | None:
     try:
-        loaded = json.loads(path.read_text(encoding="utf-8"))
+        loaded = json.loads(
+            path.read_text(encoding="utf-8"),
+            parse_constant=_reject_json_constant,
+            object_pairs_hook=_reject_duplicate_keys,
+        )
+    except _NonFiniteJsonNumberError as exc:
+        findings.append(
+            VerificationFinding(
+                code=FORENSIC_NON_FINITE_NUMBER_CODE,
+                path=rel_path,
+                message=f"Número não finito rejeitado em '{rel_path}': {exc}",
+            )
+        )
+        return None
+    except _DuplicateJsonKeyError as exc:
+        findings.append(
+            VerificationFinding(
+                code=FORENSIC_DUPLICATE_JSON_KEY_CODE,
+                path=rel_path,
+                message=f"Chave JSON duplicada rejeitada em '{rel_path}': {exc}",
+            )
+        )
+        return None
     except (OSError, json.JSONDecodeError) as exc:
         findings.append(
             VerificationFinding(
@@ -888,7 +959,23 @@ def _verify_timeline(
         ("mttr_containment_seconds", mttr),
         ("playbook_mttr_ceiling_seconds", ceiling),
     ):
-        if isinstance(val, bool) or not isinstance(val, (int, float)) or val < 0:
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            findings.append(
+                VerificationFinding(
+                    code="TIMELINE_INVALID_METRIC",
+                    path=rel,
+                    message=f"Métrica '{field_name}' deve ser número não-negativo (obtido: {val!r}).",
+                )
+            )
+        elif not math.isfinite(val):
+            findings.append(
+                VerificationFinding(
+                    code=FORENSIC_NON_FINITE_NUMBER_CODE,
+                    path=rel,
+                    message=f"Métrica '{field_name}' deve ser número finito (obtido: {val!r}).",
+                )
+            )
+        elif val < 0:
             findings.append(
                 VerificationFinding(
                     code="TIMELINE_INVALID_METRIC",
@@ -897,7 +984,19 @@ def _verify_timeline(
                 )
             )
 
-    if len(parsed_ts) == 3 and isinstance(mttd, (int, float)) and isinstance(mttr, (int, float)):
+    mttd_finite = (
+        isinstance(mttd, (int, float)) and not isinstance(mttd, bool) and math.isfinite(mttd)
+    )
+    mttr_finite = (
+        isinstance(mttr, (int, float)) and not isinstance(mttr, bool) and math.isfinite(mttr)
+    )
+    ceiling_finite = (
+        isinstance(ceiling, (int, float))
+        and not isinstance(ceiling, bool)
+        and math.isfinite(ceiling)
+    )
+
+    if len(parsed_ts) == 3 and mttd_finite and mttr_finite:
         expected_mttd = round(
             (parsed_ts["alerted_at"] - parsed_ts["detected_at"]).total_seconds(), 3
         )
@@ -927,9 +1026,23 @@ def _verify_timeline(
                 )
             )
 
-    if isinstance(mttr, (int, float)) and not isinstance(mttr, bool):
+    if max_mttr_seconds is not None and (
+        isinstance(max_mttr_seconds, bool)
+        or not isinstance(max_mttr_seconds, (int, float))
+        or not math.isfinite(max_mttr_seconds)
+    ):
+        findings.append(
+            VerificationFinding(
+                code=FORENSIC_NON_FINITE_NUMBER_CODE,
+                path=rel,
+                message=f"Parâmetro 'max_mttr_seconds' deve ser número finito (obtido: {max_mttr_seconds!r}).",
+            )
+        )
+        max_mttr_seconds = None
+
+    if mttr_finite:
         effective_ceiling: float | None = None
-        if isinstance(ceiling, (int, float)) and not isinstance(ceiling, bool):
+        if ceiling_finite:
             effective_ceiling = float(ceiling)
         if max_mttr_seconds is not None:
             effective_ceiling = (
