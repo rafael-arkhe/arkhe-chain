@@ -31,6 +31,7 @@ fn put(out: &mut Vec<u8>, field_name: &'static str, field: &[u8]) -> Result<(), 
 /// AFiR (SPICE TEE-free Profile) Receipt
 /// Proves that an inference fragment was processed and signed by an authenticated instance.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AfirReceipt {
     pub version: u8,
     pub session_id: String,
