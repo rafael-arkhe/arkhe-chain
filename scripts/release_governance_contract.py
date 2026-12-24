@@ -50,12 +50,102 @@ TRUSTED_KEY_REQUIRED_FIELDS: tuple[str, ...] = ("key_id", "algorithm", "public_k
 GATE_ID_M1 = "M1/Gate 0"
 GATE_ID_M4 = "M4/Gate 1"
 GATE_ID_AACA = "aaca_algorithmic_competence"
+GATE_ID_POL_G1 = "POL-G1"
+POL_G1_GATE_CODE = "pol_g1_power_concentration"
 RELEASE_GATE_ID_BY_CODE: dict[str, str] = {
     "M1": GATE_ID_M1,
     "M4": GATE_ID_M4,
     "aaca_algorithmic_competence": GATE_ID_AACA,
+    POL_G1_GATE_CODE: GATE_ID_POL_G1,
 }
-ALLOWED_TCB_GATE_IDS: tuple[str, ...] = (GATE_ID_M1, GATE_ID_M4, GATE_ID_AACA)
+ALLOWED_TCB_GATE_IDS: tuple[str, ...] = (
+    GATE_ID_M1,
+    GATE_ID_M4,
+    GATE_ID_AACA,
+    GATE_ID_POL_G1,
+)
+
+SCHEMA_POL_G1 = "arkhe-evidence-political-economy-concentration/v1"
+POL_G1_EVIDENCE_SCHEMA_REL = (
+    "schemas/release-evidence/political-economy-concentration.v1.schema.json"
+)
+POL_G1_BPS_MAX = 10_000
+POL_G1_REQUIRED_DIMENSIONS: tuple[str, ...] = (
+    "market_share_bps",
+    "compute_control_bps",
+    "data_control_bps",
+    "bargaining_power_index_bps",
+)
+POL_G1_THRESHOLD_KEYS: tuple[str, ...] = (
+    "max_market_share_bps",
+    "max_compute_control_bps",
+    "max_data_control_bps",
+    "max_bargaining_power_index_bps",
+    "max_hhi_bps",
+)
+POL_G1_BUNDLE_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "schema",
+        "authority",
+        "gate",
+        "release_tag",
+        "commit_sha",
+        "ci_run_id",
+        "synthetic",
+        "auditor_org",
+        "measurement_window_utc",
+        "thresholds_bps",
+        "segments",
+        "executed_at_utc",
+        "trusted_base_manifest",
+        "signature",
+    }
+)
+POL_G1_MEASUREMENT_WINDOW_ALLOWED_KEYS: frozenset[str] = frozenset({"start_utc", "end_utc"})
+POL_G1_SEGMENT_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "region_code",
+        "sector_code",
+        "dimensions",
+        "participant_shares_bps",
+        "hhi_bps",
+        "methodology_ref",
+    }
+)
+POL_G1_FORBIDDEN_UNSEGMENTED_CODES: frozenset[str] = frozenset(
+    {
+        "",
+        "ALL",
+        "ANY",
+        "GLOBAL",
+        "WORLD",
+        "UNSEGMENTED",
+        "UNKNOWN",
+        "GENERAL",
+        "N/A",
+        "NA",
+        "NONE",
+        "TBD",
+        "TODO",
+        "PLACEHOLDER",
+    }
+)
+POL_G1_REGION_CODE_PATTERN = re.compile(r"^[A-Z]{2}(?:-[A-Z0-9]{2,4})?$")
+POL_G1_SECTOR_CODE_PATTERN = re.compile(
+    r"^(?:CNAE-[0-9]{2,4}(?:-[0-9A-Z]{1,2})?|ISIC-[A-U](?:[0-9]{2,4})?)$"
+)
+
+EVIDENCE_POL_G1_UNEXPECTED_PROPERTIES = "EVIDENCE_POL_G1_UNEXPECTED_PROPERTIES"
+EVIDENCE_POL_G1_SEGMENT_MISSING = "EVIDENCE_POL_G1_SEGMENT_MISSING"
+EVIDENCE_POL_G1_SEGMENT_INVALID = "EVIDENCE_POL_G1_SEGMENT_INVALID"
+EVIDENCE_POL_G1_SEGMENT_DUPLICATE = "EVIDENCE_POL_G1_SEGMENT_DUPLICATE"
+EVIDENCE_POL_G1_DIMENSION_MISSING = "EVIDENCE_POL_G1_DIMENSION_MISSING"
+EVIDENCE_POL_G1_BPS_OUT_OF_RANGE = "EVIDENCE_POL_G1_BPS_OUT_OF_RANGE"
+EVIDENCE_POL_G1_BPS_SUM_EXCEEDED = "EVIDENCE_POL_G1_BPS_SUM_EXCEEDED"
+EVIDENCE_POL_G1_THRESHOLD_EXCEEDED = "EVIDENCE_POL_G1_THRESHOLD_EXCEEDED"
+EVIDENCE_POL_G1_THRESHOLD_INVALID = "EVIDENCE_POL_G1_THRESHOLD_INVALID"
+EVIDENCE_POL_G1_PLACEHOLDER_FORBIDDEN = "EVIDENCE_POL_G1_PLACEHOLDER_FORBIDDEN"
+EVIDENCE_POL_G1_WINDOW_INVALID = "EVIDENCE_POL_G1_WINDOW_INVALID"
 
 SCHEMA_AACA = "arkhe-evidence-aaca-algorithmic-competence/v1"
 AACA_EVIDENCE_SCHEMA_REL = "schemas/release-evidence/aaca-algorithmic-competence.v1.schema.json"
@@ -487,6 +577,53 @@ class ReleaseGateBundleContract(NamedTuple):
             "tau_classification": self.tau_classification,
             "trusted_base_manifest": self.trusted_base_manifest.to_dict(),
         }
+
+
+class PolG1DimensionMetrics(NamedTuple):
+    """Contrato imutável das 4 dimensões obrigatórias de concentração de poder em bps."""
+
+    market_share_bps: int
+    compute_control_bps: int
+    data_control_bps: int
+    bargaining_power_index_bps: int
+
+    def to_dict(self) -> dict[str, int]:
+        return {
+            "market_share_bps": self.market_share_bps,
+            "compute_control_bps": self.compute_control_bps,
+            "data_control_bps": self.data_control_bps,
+            "bargaining_power_index_bps": self.bargaining_power_index_bps,
+        }
+
+
+class PolG1SegmentContract(NamedTuple):
+    """Contrato imutável de um segmento (region_code, sector_code) do portão POL-G1."""
+
+    region_code: str
+    sector_code: str
+    dimensions: PolG1DimensionMetrics
+    hhi_bps: int
+    methodology_ref: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "region_code": self.region_code,
+            "sector_code": self.sector_code,
+            "dimensions": self.dimensions.to_dict(),
+            "hhi_bps": self.hhi_bps,
+            "methodology_ref": self.methodology_ref,
+        }
+
+
+def load_pol_g1_schema(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
+    """Carrega `schemas/release-evidence/political-economy-concentration.v1.schema.json`."""
+    schema_path = root / POL_G1_EVIDENCE_SCHEMA_REL
+    if not schema_path.is_file():
+        raise FileNotFoundError(f"Schema POL-G1 não encontrado: {schema_path}")
+    data = json.loads(schema_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"Schema POL-G1 deve ser objeto JSON: {schema_path}")
+    return data
 
 
 def load_trusted_base_manifest_schema(root: Path = DEFAULT_ROOT) -> dict[str, Any]:

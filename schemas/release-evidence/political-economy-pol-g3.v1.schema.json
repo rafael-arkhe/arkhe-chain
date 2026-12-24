@@ -196,6 +196,165 @@
           "const": true
         }
       }
+    },
+    "confidence_interval_bps": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["lower_bps", "upper_bps", "confidence_level"],
+      "properties": {
+        "lower_bps": {
+          "type": "integer",
+          "minimum": -10000,
+          "maximum": 10000
+        },
+        "upper_bps": {
+          "type": "integer",
+          "minimum": -10000,
+          "maximum": 10000
+        },
+        "confidence_level": {
+          "type": "number",
+          "exclusiveMinimum": 0.0,
+          "exclusiveMaximum": 1.0
+        }
+      }
+    },
+    "human_skill_atrophy_assessment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "gate_id",
+        "task_domain",
+        "cohort_size",
+        "exposure_window_days",
+        "baseline_unassisted_score",
+        "post_exposure_unassisted_score",
+        "delta_bps",
+        "confidence_interval_bps",
+        "max_allowed_regression_bps",
+        "verdict",
+        "reason_code",
+        "audit_digest"
+      ],
+      "properties": {
+        "gate_id": {
+          "const": "POL-G3"
+        },
+        "task_domain": {
+          "type": "string",
+          "minLength": 1
+        },
+        "cohort_size": {
+          "type": "integer",
+          "minimum": 20
+        },
+        "exposure_window_days": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "baseline_unassisted_score": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "post_exposure_unassisted_score": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "delta_bps": {
+          "type": "integer",
+          "minimum": -10000,
+          "maximum": 10000
+        },
+        "confidence_interval_bps": {
+          "$ref": "#/$defs/confidence_interval_bps"
+        },
+        "max_allowed_regression_bps": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10000
+        },
+        "verdict": {
+          "type": "string",
+          "enum": ["PASS", "FAIL"]
+        },
+        "reason_code": {
+          "type": "string",
+          "enum": [
+            "OK",
+            "ATROPHY_THRESHOLD_EXCEEDED",
+            "INSUFFICIENT_COHORT",
+            "MISSING_UNASSISTED_PROBE",
+            "INVALID_EXPOSURE_WINDOW",
+            "INVALID_CONFIDENCE_INTERVAL",
+            "INVALID_TASK_DOMAIN"
+          ]
+        },
+        "audit_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "residual_claim_holder": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["holder_id", "jurisdiction", "legal_basis", "control_share_bps"],
+      "properties": {
+        "holder_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "jurisdiction": {
+          "type": "string",
+          "minLength": 2
+        },
+        "legal_basis": {
+          "type": "string",
+          "minLength": 2
+        },
+        "control_share_bps": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10000
+        }
+      }
+    },
+    "residual_claims_registry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["model", "compute", "data", "total_control_share_bps", "audit_digest"],
+      "properties": {
+        "model": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/residual_claim_holder"
+          }
+        },
+        "compute": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/residual_claim_holder"
+          }
+        },
+        "data": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/residual_claim_holder"
+          }
+        },
+        "total_control_share_bps": {
+          "const": 10000
+        },
+        "audit_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
     }
   }
 }
