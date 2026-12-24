@@ -1,0 +1,631 @@
+#!/usr/bin/env python3
+"""Orquestrador unificado do manifesto de release, checksums SHA-256 e smoke tests.
+
+Consolida em `config/release-manifest.json` todas as 7 famílias de interfaces
+hospedadas em `rafael-arkhe/arkhe-chain`:
+- `cli` (CLIs Rust e Node)
+- `desktop_windows` (Desktop Windows MSI/EXE/ZIP via `packaging/windows/`)
+- `desktop_linux` (Linux DEB/AppImage via `packaging/linux/build.py`)
+- `docker_compose` (Dockerfiles e Docker Compose)
+- `api_http_grpc` (APIs OpenAPI HTTP e contratos gRPC Protobuf)
+- `mcp_server` (Servidores MCP HTTP e stdio)
+- `sdks` (SDKs Rust, Python e Node/TypeScript)
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from release_governance_contract import (  # noqa: E402
+    DEFAULT_ROOT,
+    LINUX_PACKAGING_BUILD_REL,
+    RELEASE_MANIFEST_REL,
+    RELEASE_MANIFEST_REPOSITORY,
+    RELEASE_MANIFEST_SCHEMA,
+    REQUIRED_RELEASE_INTERFACE_FAMILIES,
+    ReleaseArtifactContract,
+    ReleaseSmokeStatus,
+    compute_file_sha256,
+    compute_manifest_content_sha256,
+    verify_release_manifest_checksums,
+)
+
+INTERFACE_SPECS: tuple[dict[str, Any], ...] = (
+    {
+        "family": "cli",
+        "display_name": "CLI (Rust e Node)",
+        "formats": ["rust-binary", "node-cli"],
+        "build_paths": [
+            "verification/crates/arkhe-verify-cli/Cargo.toml",
+            "packaging/core/crates/arkhe-provenance-mcp/Cargo.toml",
+            "integration/arkhe-pix/crates/arkhe-pix-cli/Cargo.toml",
+            "packaging/e01/cli.mjs",
+        ],
+        "artifacts": [
+            (
+                "arkhe-verify-cli-manifest",
+                "verification/crates/arkhe-verify-cli/Cargo.toml",
+                "cargo-manifest",
+            ),
+            (
+                "arkhe-provenance-mcp-cli-manifest",
+                "packaging/core/crates/arkhe-provenance-mcp/Cargo.toml",
+                "cargo-manifest",
+            ),
+            (
+                "arkhe-pix-cli-manifest",
+                "integration/arkhe-pix/crates/arkhe-pix-cli/Cargo.toml",
+                "cargo-manifest",
+            ),
+            ("arkhe-e01-cli", "packaging/e01/cli.mjs", "node-cli-entrypoint"),
+        ],
+        "smoke_command": "python3 scripts/unified_release_packaging.py --smoke --family cli",
+    },
+    {
+        "family": "desktop_windows",
+        "display_name": "Desktop Windows (MSI/EXE/ZIP)",
+        "formats": ["msi", "exe", "zip", "velopack"],
+        "build_paths": [
+            "packaging/windows/build.py",
+            "packaging/windows/Arkhe.Launcher.csproj",
+            "packaging/windows/verify-artifacts.py",
+        ],
+        "artifacts": [
+            ("windows-build-recipe", "packaging/windows/build.py", "packaging-script"),
+            (
+                "windows-launcher-project",
+                "packaging/windows/Arkhe.Launcher.csproj",
+                "dotnet-csproj",
+            ),
+            (
+                "windows-artifact-verifier",
+                "packaging/windows/verify-artifacts.py",
+                "verification-script",
+            ),
+        ],
+        "smoke_command": "python3 -m unittest discover -s packaging/windows/tests -p 'test_*.py' -v",
+    },
+    {
+        "family": "desktop_linux",
+        "display_name": "Desktop Linux (DEB/AppImage)",
+        "formats": ["deb", "appimage"],
+        "build_paths": [LINUX_PACKAGING_BUILD_REL],
+        "artifacts": [
+            ("linux-deb-appimage-recipe", LINUX_PACKAGING_BUILD_REL, "packaging-script"),
+        ],
+        "smoke_command": "python3 packaging/linux/build.py --version 0.1.0 --verify",
+    },
+    {
+        "family": "docker_compose",
+        "display_name": "Docker e Docker Compose",
+        "formats": ["dockerfile", "docker-compose"],
+        "build_paths": [
+            "docker-compose.yml",
+            "ops/runtime/Dockerfile",
+            "ops/mcp/Dockerfile",
+            "ops/health-agent/Dockerfile",
+            "packaging/core/deploy/compose.yaml",
+            "packaging/core/deploy/Dockerfile",
+            "deploy/federation/docker-compose.yml",
+            "deploy/federation/Dockerfile.arkhe-runtime",
+        ],
+        "artifacts": [
+            ("root-docker-compose", "docker-compose.yml", "compose-recipe"),
+            ("ops-runtime-dockerfile", "ops/runtime/Dockerfile", "dockerfile"),
+            ("ops-mcp-dockerfile", "ops/mcp/Dockerfile", "dockerfile"),
+            ("ops-health-agent-dockerfile", "ops/health-agent/Dockerfile", "dockerfile"),
+            ("core-onprem-compose", "packaging/core/deploy/compose.yaml", "compose-recipe"),
+            ("core-onprem-dockerfile", "packaging/core/deploy/Dockerfile", "dockerfile"),
+            ("federation-compose", "deploy/federation/docker-compose.yml", "compose-recipe"),
+            (
+                "federation-runtime-dockerfile",
+                "deploy/federation/Dockerfile.arkhe-runtime",
+                "dockerfile",
+            ),
+        ],
+        "smoke_command": "python3 scripts/unified_release_packaging.py --smoke --family docker_compose",
+    },
+    {
+        "family": "api_http_grpc",
+        "display_name": "API HTTP (OpenAPI) e gRPC (Protobuf)",
+        "formats": ["http-openapi", "grpc-proto"],
+        "build_paths": [
+            "orchestration/arkhe-runtime/openapi.json",
+            "apps/arkhe-ask/openapi.json",
+            "apps/arkhe-custody/openapi.json",
+            "integrations/arkhe-python-runtime/openapi.json",
+            "integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto",
+        ],
+        "artifacts": [
+            ("runtime-openapi", "orchestration/arkhe-runtime/openapi.json", "openapi-spec"),
+            ("arkhe-ask-openapi", "apps/arkhe-ask/openapi.json", "openapi-spec"),
+            ("arkhe-custody-openapi", "apps/arkhe-custody/openapi.json", "openapi-spec"),
+            (
+                "python-runtime-openapi",
+                "integrations/arkhe-python-runtime/openapi.json",
+                "openapi-spec",
+            ),
+            (
+                "federation-grpc-proto",
+                "integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto",
+                "protobuf-grpc-contract",
+            ),
+        ],
+        "smoke_command": "python3 scripts/unified_release_packaging.py --smoke --family api_http_grpc",
+    },
+    {
+        "family": "mcp_server",
+        "display_name": "MCP Server (HTTP e stdio)",
+        "formats": ["mcp-http", "mcp-stdio"],
+        "build_paths": [
+            "integrations/mcp-server/package.json",
+            "integrations/mcp-server/src/index.js",
+            "integrations/verify-mcp/package.json",
+            "packaging/core/crates/arkhe-provenance-mcp/Cargo.toml",
+        ],
+        "artifacts": [
+            ("mcp-server-package", "integrations/mcp-server/package.json", "npm-manifest"),
+            ("mcp-server-entrypoint", "integrations/mcp-server/src/index.js", "mcp-server-source"),
+            ("verify-mcp-package", "integrations/verify-mcp/package.json", "npm-manifest"),
+            (
+                "provenance-mcp-crate",
+                "packaging/core/crates/arkhe-provenance-mcp/Cargo.toml",
+                "cargo-manifest",
+            ),
+        ],
+        "smoke_command": "node --test integrations/mcp-server/tests/health.test.mjs",
+    },
+    {
+        "family": "sdks",
+        "display_name": "SDKs (Rust, Python e TypeScript/Node)",
+        "formats": ["rust-crate", "python-pkg", "npm-pkg"],
+        "build_paths": [
+            "packaging/core/sdk/arkhe_sdk.py",
+            "cognition/arkhe-cognition-sdk/Cargo.toml",
+            "orchestration/arkhe-runtime-client/Cargo.toml",
+            "python/arkhe-attestation/pyproject.toml",
+            "python/arkhe-native/pyproject.toml",
+            "packages/i18n-kit/package.json",
+        ],
+        "artifacts": [
+            ("core-python-sdk", "packaging/core/sdk/arkhe_sdk.py", "python-sdk"),
+            ("cognition-rust-sdk", "cognition/arkhe-cognition-sdk/Cargo.toml", "rust-sdk"),
+            (
+                "runtime-client-rust-sdk",
+                "orchestration/arkhe-runtime-client/Cargo.toml",
+                "rust-sdk",
+            ),
+            (
+                "attestation-python-sdk",
+                "python/arkhe-attestation/pyproject.toml",
+                "python-sdk-manifest",
+            ),
+            ("native-python-sdk", "python/arkhe-native/pyproject.toml", "python-sdk-manifest"),
+            ("i18n-node-sdk", "packages/i18n-kit/package.json", "npm-sdk-manifest"),
+        ],
+        "smoke_command": "python3 scripts/unified_release_packaging.py --smoke --family sdks",
+    },
+)
+
+
+def _read_workspace_version(root: Path) -> str:
+    cargo_toml = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
+    version = cargo_toml.get("workspace", {}).get("package", {}).get("version")
+    if not isinstance(version, str) or not version:
+        raise RuntimeError("Não foi possível resolver workspace.package.version em Cargo.toml.")
+    return version
+
+
+def _load_linux_builder(root: Path):
+    path = root / LINUX_PACKAGING_BUILD_REL
+    spec = importlib.util.spec_from_file_location("arkhe_linux_build_runtime", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Não foi possível carregar {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _smoke_cli(root: Path) -> ReleaseSmokeStatus:
+    checked: list[str] = []
+    for rel in (
+        "verification/crates/arkhe-verify-cli/Cargo.toml",
+        "packaging/core/crates/arkhe-provenance-mcp/Cargo.toml",
+        "integration/arkhe-pix/crates/arkhe-pix-cli/Cargo.toml",
+    ):
+        data = tomllib.loads((root / rel).read_text(encoding="utf-8"))
+        name = data.get("package", {}).get("name")
+        if not isinstance(name, str) or not name:
+            raise RuntimeError(f"Manifesto Cargo CLI inválido: {rel}")
+        checked.append(rel)
+
+    node = shutil.which("node")
+    if node is None:
+        raise RuntimeError("node é obrigatório para smoke test do CLI e01.")
+    proc = subprocess.run(
+        [node, "--check", str(root / "packaging/e01/cli.mjs")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"Falha de sintaxe em packaging/e01/cli.mjs: {proc.stderr}")
+    checked.append("packaging/e01/cli.mjs")
+    return ReleaseSmokeStatus(
+        command="python3 scripts/unified_release_packaging.py --smoke --family cli",
+        status="PASS",
+        checked_targets=tuple(checked),
+    )
+
+
+def _smoke_desktop_windows(root: Path) -> ReleaseSmokeStatus:
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "unittest",
+            "discover",
+            "-s",
+            str(root / "packaging/windows/tests"),
+            "-p",
+            "test_*.py",
+        ],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"Falha nos testes de empacotamento Windows: {proc.stderr or proc.stdout}"
+        )
+    return ReleaseSmokeStatus(
+        command="python3 -m unittest discover -s packaging/windows/tests -p 'test_*.py' -v",
+        status="PASS",
+        checked_targets=(
+            "packaging/windows/build.py",
+            "packaging/windows/verify-artifacts.py",
+            "packaging/windows/tests/test_release_pipeline.py",
+        ),
+    )
+
+
+def _smoke_desktop_linux(root: Path) -> ReleaseSmokeStatus:
+    linux_build = _load_linux_builder(root)
+    version = _read_workspace_version(root)
+    with tempfile.TemporaryDirectory() as tmp:
+        out_dir = Path(tmp) / "linux-dist"
+        built = linux_build.build_linux_packages(version=version, out_dir=out_dir)
+        verified = linux_build.verify_linux_packages(out_dir)
+        if verified.get("status") != "PASS":
+            raise RuntimeError(f"Verificação Linux falhou: {verified}")
+        deb_name = built["artifacts"]["deb"]["filename"]
+        appimage_name = built["artifacts"]["appimage"]["filename"]
+    return ReleaseSmokeStatus(
+        command="python3 packaging/linux/build.py --version 0.1.0 --verify",
+        status="PASS",
+        checked_targets=(
+            LINUX_PACKAGING_BUILD_REL,
+            deb_name,
+            appimage_name,
+        ),
+    )
+
+
+def _smoke_docker_compose(root: Path) -> ReleaseSmokeStatus:
+    compose_files = (
+        "docker-compose.yml",
+        "packaging/core/deploy/compose.yaml",
+        "deploy/federation/docker-compose.yml",
+    )
+    dockerfiles = (
+        "ops/runtime/Dockerfile",
+        "ops/mcp/Dockerfile",
+        "ops/health-agent/Dockerfile",
+        "packaging/core/deploy/Dockerfile",
+        "deploy/federation/Dockerfile.arkhe-runtime",
+    )
+    checked: list[str] = []
+    for rel in compose_files:
+        text = (root / rel).read_text(encoding="utf-8")
+        if "services:" not in text:
+            raise RuntimeError(f"Arquivo Compose inválido (sem bloco services): {rel}")
+        checked.append(rel)
+    for rel in dockerfiles:
+        text = (root / rel).read_text(encoding="utf-8")
+        if "FROM " not in text:
+            raise RuntimeError(f"Dockerfile inválido (sem instrução FROM): {rel}")
+        checked.append(rel)
+    return ReleaseSmokeStatus(
+        command="python3 scripts/unified_release_packaging.py --smoke --family docker_compose",
+        status="PASS",
+        checked_targets=tuple(checked),
+    )
+
+
+def _smoke_api_http_grpc(root: Path) -> ReleaseSmokeStatus:
+    openapi_specs = (
+        "orchestration/arkhe-runtime/openapi.json",
+        "apps/arkhe-ask/openapi.json",
+        "apps/arkhe-custody/openapi.json",
+        "integrations/arkhe-python-runtime/openapi.json",
+    )
+    checked: list[str] = []
+    for rel in openapi_specs:
+        payload = json.loads((root / rel).read_text(encoding="utf-8"))
+        version = str(payload.get("openapi", ""))
+        paths = payload.get("paths")
+        if not version.startswith("3.") or not isinstance(paths, dict) or not paths:
+            raise RuntimeError(f"Especificação OpenAPI 3.x inválida: {rel}")
+        checked.append(rel)
+
+    proto_rel = "integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto"
+    proto_text = (root / proto_rel).read_text(encoding="utf-8")
+    if 'syntax = "proto3";' not in proto_text or "service " not in proto_text:
+        raise RuntimeError(f"Contrato gRPC Protobuf inválido: {proto_rel}")
+    checked.append(proto_rel)
+
+    return ReleaseSmokeStatus(
+        command="python3 scripts/unified_release_packaging.py --smoke --family api_http_grpc",
+        status="PASS",
+        checked_targets=tuple(checked),
+    )
+
+
+def _smoke_mcp_server(root: Path) -> ReleaseSmokeStatus:
+    node = shutil.which("node")
+    if node is None:
+        raise RuntimeError("node é obrigatório para smoke test do MCP Server.")
+    proc = subprocess.run(
+        [node, "--test", str(root / "integrations/mcp-server/tests/health.test.mjs")],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"Falha no smoke test do MCP Server: {proc.stderr or proc.stdout}")
+    verify_pkg = json.loads((root / "integrations/verify-mcp/package.json").read_text("utf-8"))
+    if not verify_pkg.get("name"):
+        raise RuntimeError("integrations/verify-mcp/package.json sem nome de pacote.")
+    return ReleaseSmokeStatus(
+        command="node --test integrations/mcp-server/tests/health.test.mjs",
+        status="PASS",
+        checked_targets=(
+            "integrations/mcp-server/tests/health.test.mjs",
+            "integrations/verify-mcp/package.json",
+            "packaging/core/crates/arkhe-provenance-mcp/Cargo.toml",
+        ),
+    )
+
+
+def _smoke_sdks(root: Path) -> ReleaseSmokeStatus:
+    sdk_path = root / "packaging/core/sdk/arkhe_sdk.py"
+    sdk_dir = str(sdk_path.parent)
+    if sdk_dir not in sys.path:
+        sys.path.insert(0, sdk_dir)
+    spec = importlib.util.spec_from_file_location("arkhe_sdk_smoke", sdk_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Não foi possível carregar {sdk_path}")
+    sdk_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sdk_mod)
+    for symbol in ("verify_http", "verify_mcp", "list_billing_plans", "get_billing_account"):
+        if not callable(getattr(sdk_mod, symbol, None)):
+            raise RuntimeError(f"Símbolo ausente no Python SDK: {symbol}")
+
+    checked = ["packaging/core/sdk/arkhe_sdk.py"]
+    for rel in (
+        "cognition/arkhe-cognition-sdk/Cargo.toml",
+        "orchestration/arkhe-runtime-client/Cargo.toml",
+        "python/arkhe-attestation/pyproject.toml",
+        "python/arkhe-native/pyproject.toml",
+    ):
+        tomllib.loads((root / rel).read_text(encoding="utf-8"))
+        checked.append(rel)
+
+    pkg = json.loads((root / "packages/i18n-kit/package.json").read_text(encoding="utf-8"))
+    if not pkg.get("name"):
+        raise RuntimeError("packages/i18n-kit/package.json inválido.")
+    checked.append("packages/i18n-kit/package.json")
+
+    return ReleaseSmokeStatus(
+        command="python3 scripts/unified_release_packaging.py --smoke --family sdks",
+        status="PASS",
+        checked_targets=tuple(checked),
+    )
+
+
+SMOKE_RUNNERS = {
+    "cli": _smoke_cli,
+    "desktop_windows": _smoke_desktop_windows,
+    "desktop_linux": _smoke_desktop_linux,
+    "docker_compose": _smoke_docker_compose,
+    "api_http_grpc": _smoke_api_http_grpc,
+    "mcp_server": _smoke_mcp_server,
+    "sdks": _smoke_sdks,
+}
+
+
+def run_all_smoke_tests(
+    *, root: Path = DEFAULT_ROOT, families: tuple[str, ...] | None = None
+) -> dict[str, Any]:
+    """Executa os smoke tests automatizados para todas as famílias solicitadas."""
+    selected = families or REQUIRED_RELEASE_INTERFACE_FAMILIES
+    results: dict[str, dict[str, Any]] = {}
+    overall_ok = True
+    for family in selected:
+        runner = SMOKE_RUNNERS.get(family)
+        if runner is None:
+            raise ValueError(f"Família de interface desconhecida: {family}")
+        try:
+            outcome = runner(root)
+            results[family] = outcome.to_dict()
+        except Exception as exc:  # noqa: BLE001
+            overall_ok = False
+            results[family] = {
+                "command": f"python3 scripts/unified_release_packaging.py --smoke --family {family}",
+                "status": "FAIL",
+                "checked_targets": [],
+                "error": str(exc),
+            }
+    return {
+        "status": "PASS" if overall_ok else "FAIL",
+        "results": results,
+    }
+
+
+def build_release_manifest(
+    *,
+    root: Path = DEFAULT_ROOT,
+    smoke_results: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Constrói o manifesto único de release com checksums SHA-256 reais e status de smoke."""
+    version = _read_workspace_version(root)
+    if smoke_results is None:
+        smoke_report = run_all_smoke_tests(root=root)
+        if smoke_report["status"] != "PASS":
+            raise RuntimeError(
+                f"FAIL_CLOSED: smoke tests falharam ao gerar manifesto: {json.dumps(smoke_report, indent=2)}"
+            )
+        smoke_results = smoke_report["results"]
+
+    interfaces: list[dict[str, Any]] = []
+    total_artifacts = 0
+    for spec in INTERFACE_SPECS:
+        family = spec["family"]
+        artifacts: list[dict[str, Any]] = []
+        for art_id, rel_path, kind in spec["artifacts"]:
+            target = root / rel_path
+            if not target.is_file():
+                raise FileNotFoundError(
+                    f"Artefato/receita obrigatório ausente para {family}: {rel_path}"
+                )
+            entry = ReleaseArtifactContract(
+                id=art_id,
+                path=rel_path,
+                kind=kind,
+                sha256=compute_file_sha256(target),
+                size_bytes=target.stat().st_size,
+            )
+            artifacts.append(entry.to_dict())
+            total_artifacts += 1
+
+        smoke_entry = smoke_results.get(family)
+        if not isinstance(smoke_entry, dict):
+            raise RuntimeError(f"Resultado de smoke test ausente para família {family}")
+        smoke_clean = {
+            "command": str(smoke_entry["command"]),
+            "status": str(smoke_entry["status"]),
+            "checked_targets": list(smoke_entry["checked_targets"]),
+        }
+
+        interfaces.append(
+            {
+                "family": family,
+                "display_name": spec["display_name"],
+                "formats": list(spec["formats"]),
+                "build_paths": list(spec["build_paths"]),
+                "artifacts": artifacts,
+                "smoke_test": smoke_clean,
+            }
+        )
+
+    content_sha = compute_manifest_content_sha256(interfaces)
+    return {
+        "schema": RELEASE_MANIFEST_SCHEMA,
+        "repository": RELEASE_MANIFEST_REPOSITORY,
+        "version": version,
+        "checksum_algorithm": "sha256",
+        "checksum_verification": {
+            "enabled": True,
+            "algorithm": "sha256",
+            "fail_closed": True,
+            "artifact_count": total_artifacts,
+            "manifest_content_sha256": content_sha,
+        },
+        "interfaces": interfaces,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Gera, verifica e executa smoke tests do manifesto único de release."
+    )
+    parser.add_argument("--root", type=Path, default=ROOT)
+    parser.add_argument("--manifest", type=Path, default=None)
+    parser.add_argument(
+        "--generate", action="store_true", help="Gera config/release-manifest.json."
+    )
+    parser.add_argument("--check", action="store_true", help="Valida schema e SHA-256 reais.")
+    parser.add_argument("--smoke", action="store_true", help="Executa smoke tests das interfaces.")
+    parser.add_argument(
+        "--family",
+        action="append",
+        choices=list(REQUIRED_RELEASE_INTERFACE_FAMILIES),
+        help="Restringe --smoke a uma ou mais famílias específicas.",
+    )
+    args = parser.parse_args(argv)
+
+    repo_root = args.root.resolve()
+    manifest_path = (args.manifest or (repo_root / RELEASE_MANIFEST_REL)).resolve()
+
+    if not (args.generate or args.check or args.smoke):
+        args.check = True
+
+    if args.generate:
+        manifest = build_release_manifest(root=repo_root)
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest_path.write_text(
+            json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        print(
+            f"PASS: manifesto único gerado em {manifest_path.relative_to(repo_root)} "
+            f"({manifest['checksum_verification']['artifact_count']} artefatos, "
+            f"digest={manifest['checksum_verification']['manifest_content_sha256'][:16]}...)"
+        )
+
+    if args.check:
+        if not manifest_path.is_file():
+            print(f"FAIL_CLOSED: manifesto ausente: {manifest_path}", file=sys.stderr)
+            return 1
+        loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+        verification = verify_release_manifest_checksums(
+            loaded, root=repo_root, require_smoke_pass=True
+        )
+        if not verification.ok:
+            for err in verification.errors:
+                print(err, file=sys.stderr)
+            return 1
+        print(
+            f"PASS: manifesto único verificado ({len(verification.checked_families)} famílias, "
+            f"{verification.checked_artifacts} checksums SHA-256 reais válidos)."
+        )
+
+    if args.smoke:
+        families = tuple(args.family) if args.family else None
+        report = run_all_smoke_tests(root=repo_root, families=families)
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+        if report["status"] != "PASS":
+            return 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

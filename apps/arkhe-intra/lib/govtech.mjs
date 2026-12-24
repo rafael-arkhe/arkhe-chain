@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { db, transaction } from './store.mjs';
+import { createHashChainIntegrityChecker, db, transaction } from './store.mjs';
 import { verifySignature } from './crypto.mjs';
 import { externalRelease, qualifications } from './govtech-gates.mjs';
 import {
@@ -39,7 +39,12 @@ export const agencies = [{ id:'administracao', name:'Secretaria de Administraç�
 export const kinds = [{ id:'despesa', name:'Liquidação de despesa', target:'SIAFE · simulador' }, { id:'licitacao', name:'Triagem de licitação', target:'e-GP · simulador' }, { id:'atendimento', name:'Atendimento ao cidadão', target:'gov.br · simulador' }];
 const elevated = user => ['owner','reviewer'].includes(user.role);
 const initializedConnections = new WeakSet();
-const govEventWatermarks = new WeakMap();
+const checkGovEventsIntegrity = createHashChainIntegrityChecker({
+  table: 'gov_events',
+  payloadColumn: 'payload',
+  genesisHash: zero,
+  hashFn: hash,
+});
 function init(connection = db()) {
   if (initializedConnections.has(connection)) return;
   connection.exec(`CREATE TABLE IF NOT EXISTS gov_config(id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL);
@@ -126,41 +131,7 @@ function text(value,min,max,name,{allowPii=false}={}) { fail(typeof value==='str
  */
 export function govEventIntegrity(connection = db()) {
   init(connection);
-  const stats = connection.prepare('SELECT COUNT(*) AS count, COALESCE(MAX(seq), 0) AS maxSeq FROM gov_events').get();
-  const cached = govEventWatermarks.get(connection);
-  let startSeq = 0;
-  let checkedCount = 0;
-  let previous = zero;
-  const canResume = Boolean(cached && cached.valid && stats.count >= cached.count && stats.maxSeq >= cached.seq);
-  if (canResume) {
-    if (stats.count === cached.count && stats.maxSeq === cached.seq) return true;
-    startSeq = cached.seq;
-    checkedCount = cached.count;
-    previous = cached.hash;
-  } else if (cached && !connection.isTransaction) {
-    govEventWatermarks.delete(connection);
-  }
-  let rows = connection.prepare('SELECT seq, previous, payload, hash FROM gov_events WHERE seq > ? ORDER BY seq').all(startSeq);
-  if (canResume && rows.length !== stats.count - checkedCount) {
-    startSeq = 0;
-    checkedCount = 0;
-    previous = zero;
-    if (!connection.isTransaction) govEventWatermarks.delete(connection);
-    rows = connection.prepare('SELECT seq, previous, payload, hash FROM gov_events WHERE seq > ? ORDER BY seq').all(0);
-  }
-  let lastSeq = startSeq;
-  for (const row of rows) {
-    if (row.previous !== previous || hash(previous + '\n' + row.payload) !== row.hash) {
-      if (!connection.isTransaction) govEventWatermarks.delete(connection);
-      return false;
-    }
-    previous = row.hash;
-    lastSeq = row.seq;
-  }
-  if (!connection.isTransaction) {
-    govEventWatermarks.set(connection, { seq: lastSeq, count: stats.count, hash: previous, valid: true });
-  }
-  return true;
+  return checkGovEventsIntegrity(connection);
 }
 export function govState(user) {
   const connection = db();

@@ -24,8 +24,10 @@ import hashlib
 import hmac
 import importlib.util
 import math
+import re
 import struct
 import time
+import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -53,9 +55,7 @@ from arkhe_runtime.aaca_gates import (
 )
 from arkhe_runtime.eval_receipt import (
     EvaluatorKeyRegistry,
-    canonical_json_bytes,
     pubkey_hex_from_private_hex,
-    sha256_canonical,
 )
 from arkhe_runtime.experiment_contract import (
     ALLOWED_FINETUNING_METHODS,
@@ -66,6 +66,8 @@ from arkhe_runtime.experiment_contract import (
     FineTuningAdapterArtifact,
     FineTuningDatasetManifestF1,
     FineTuningMethod,
+    jcs_canonical_bytes,
+    sha256_jcs_canonical,
     validate_finetuning_dataset_contamination,
 )
 from arkhe_runtime.independent_assurance import (
@@ -84,7 +86,9 @@ from arkhe_runtime.mlops_tracking import (
     compute_dvc_manifest_sha256,
 )
 from arkhe_runtime.model_artifact_manifest import (
+    FORBIDDEN_PLACEHOLDER_TOKENS,
     MODEL_ARTIFACT_INVARIANT,
+    REASON_FORBIDDEN_PLACEHOLDER_VALUE,
     ModelArtifactManifest,
     compute_weights_sha256,
     is_mutable_model_alias,
@@ -127,7 +131,16 @@ def _require_non_empty_str(value: Any, field_name: str) -> str:
             f"Campo obrigatório '{field_name}' ausente ou vazio.",
             reason=f"invalid_{field_name}",
         )
-    return value.strip()
+    cleaned = unicodedata.normalize("NFC", value).strip()
+    lowered = cleaned.lower()
+    if lowered in FORBIDDEN_PLACEHOLDER_TOKENS or any(
+        tok in FORBIDDEN_PLACEHOLDER_TOKENS for tok in re.split(r"[\s:_\-.]+", lowered) if tok
+    ):
+        raise FineTuningPipelineError(
+            f"Valor placeholder proibido em '{field_name}': {cleaned!r}.",
+            reason=REASON_FORBIDDEN_PLACEHOLDER_VALUE,
+        )
+    return cleaned
 
 
 def _require_immutable_identifier(value: Any, field_name: str) -> str:
@@ -363,8 +376,8 @@ class FineTuningJobSpec:
         return payload
 
     def compute_spec_digest(self) -> str:
-        """Calcula o digest SHA-256 canônico da especificação do job."""
-        return sha256_canonical(self.to_canonical_dict())
+        """Calcula o digest SHA-256 canônico JCS (RFC 8785) da especificação do job."""
+        return sha256_jcs_canonical(self.to_canonical_dict())
 
 
 @dataclass(frozen=True)
@@ -434,14 +447,14 @@ class OodF6EvaluationEvidence:
         return payload
 
     def compute_evidence_digest(self) -> str:
-        """Calcula o digest SHA-256 canônico da evidência OOD F6."""
-        return sha256_canonical(self.to_canonical_dict())
+        """Calcula o digest SHA-256 canônico JCS (RFC 8785) da evidência OOD F6."""
+        return sha256_jcs_canonical(self.to_canonical_dict())
 
 
 def _bundle_signing_message(bundle: FineTuningPromotionBundle) -> tuple[bytes, str]:
     canonical = bundle.canonical_payload()
     digest = bundle.compute_digest()
-    message = FINETUNING_PROMOTION_SIGNATURE_DOMAIN + canonical_json_bytes(canonical)
+    message = FINETUNING_PROMOTION_SIGNATURE_DOMAIN + jcs_canonical_bytes(canonical)
     return message, digest
 
 
@@ -1764,19 +1777,15 @@ def build_f1_finetuning_dataset_manifest(
         )
 
     canonical_samples = [sample.to_canonical_dict(method) for sample in samples]
-    dataset_sha256 = sha256_canonical({"method": method.value, "samples": canonical_samples})
+    dataset_sha256 = sha256_jcs_canonical({"method": method.value, "samples": canonical_samples})
 
     excluded_suites = tuple(sorted(str(k).strip() for k in eval_texts_by_suite.keys()))
-    blocked_index_sha256 = hashlib.sha256(
-        canonical_json_bytes(
-            {
-                suite: list(texts)
-                for suite, texts in sorted(
-                    eval_texts_by_suite.items(), key=lambda item: str(item[0])
-                )
-            }
-        )
-    ).hexdigest()
+    blocked_index_sha256 = sha256_jcs_canonical(
+        {
+            suite: list(texts)
+            for suite, texts in sorted(eval_texts_by_suite.items(), key=lambda item: str(item[0]))
+        }
+    )
 
     contamination_filter = ContaminationFilterSpec(
         eval_sets_excluded=excluded_suites,
@@ -1874,7 +1883,7 @@ def run_finetuning_pipeline(
         )
 
     canonical_samples = [sample.to_canonical_dict(config.method) for sample in samples]
-    observed_dataset_sha256 = sha256_canonical(
+    observed_dataset_sha256 = sha256_jcs_canonical(
         {"method": config.method.value, "samples": canonical_samples}
     )
     if not hmac.compare_digest(observed_dataset_sha256, f1_canonical["dataset_sha256"]):
