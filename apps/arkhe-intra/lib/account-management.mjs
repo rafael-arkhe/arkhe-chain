@@ -31,6 +31,12 @@ export function recoveryPossession(row,publicKey) {
  return JSON.stringify({domain:'arkhe-intra/recovery-possession/v1',grantId:row.id,targetId:row.target_id,revision:row.revision,challenge:row.challenge,publicKey});
 }
 export function inspectRecovery(input) {throttle();const row=grant(input.token);return {grantId:row.id,targetId:row.target_id,revision:row.revision,challenge:row.challenge,expiresAt:row.expires};}
+/**
+ * Registra uma solicitação pendente de recuperação de conta com derivação de senha
+ * assíncrona (scrypt fora do event loop, no threadpool da libuv) e prova de posse Ed25519.
+ * @param {{ token: string, password: string, publicKey: string, signature: string }} input
+ * @returns {Promise<{ id: string, status: 'pending', message: string }>}
+ */
 export function submitRecovery(input) {
  throttle();check(Object.keys(input).every(key=>['token','password','publicKey','signature'].includes(key)),400,'Campos de recuperação inválidos.');
  check(typeof input.password==='string'&&input.password.length>=12&&input.password.length<=128&&Buffer.byteLength(input.password)<=512,400,'Use uma senha de 12 a 128 caracteres.');

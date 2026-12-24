@@ -5,12 +5,14 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {execFileSync} from 'node:child_process';
+import {createServer} from 'node:http';
 import {sign,generateKeyPairSync} from 'node:crypto';
 process.env.ARKHE_INTRA_DATA_DIR=mkdtempSync(join(tmpdir(),'arkhe-lifecycle-'));
 execFileSync(process.execPath,[fileURLToPath(new URL('../scripts/setup.mjs',import.meta.url))],{env:process.env,stdio:'pipe'});
 const {login,session,accounts}=await import('../lib/auth.mjs');
 const {accountOverview,accountChallenge,executeAccountAction,inspectRecovery,submitRecovery,recoveryPossession}=await import('../lib/account-management.mjs');
-const {exportTrust}=await import('../lib/credentials.mjs');
+const {exportTrust,createInvitation,inspectInvitation,possessionStatement,requestCredential,approvalChallenge,approveCredential}=await import('../lib/credentials.mjs');
+const {handle}=await import('../lib/http.mjs');
 const {createDocument,challenge,transition,exportDocument}=await import('../lib/documents.mjs');
 const {verifyBundle}=await import('../public/offline/verify.mjs');
 const {digest}=await import('../lib/crypto.mjs');
@@ -38,7 +40,8 @@ test('signed revocation and recovery preserve account identity and mathematical 
  const inspected=inspectRecovery({token:issued.token}),keys=generateKeyPairSync('ed25519'),publicKey=keys.publicKey.export({type:'spki',format:'pem'});
  const row={id:inspected.grantId,target_id:inspected.targetId,revision:inspected.revision,challenge:inspected.challenge};
  const input={token:issued.token,password:'New synthetic recovery password!',publicKey,signature:sign(null,Buffer.from(recoveryPossession(row,publicKey)),keys.privateKey).toString('base64')};
- const pending=submitRecovery(input);assert.equal(pending.status,'pending');assert.throws(()=>submitRecovery(input));
+ const pendingPromise=submitRecovery(input);assert.equal(typeof pendingPromise?.then,'function','submitRecovery must return a Promise');
+ const pending=await pendingPromise;assert.equal(pending.status,'pending');await assert.rejects(()=>submitRecovery(input));
  assert.throws(()=>login(credential('author').email,input.password));
  assert.equal(action('author','approve-recovery',{requestId:pending.id}).result.status,'active');
  const recovered=login(credential('author').email,input.password);assert.equal(recovered.user.id,'author');assert.equal(recovered.user.publicKey,publicKey);
@@ -121,4 +124,145 @@ test('AccountManagement ignores drawer close while busy',()=>{
  assert.equal(closeCalls,0,'opening event must not trigger closeActionDrawer');
  idleHandler(false);
  assert.equal(closeCalls,1,'drawer close must proceed once busy is false');
+});
+
+async function withRealIntraServer(fn) {
+ const server=createServer(async(req,res)=>{
+  try {
+   const url=new URL(req.url||'/',`http://127.0.0.1:${server.address().port}`);
+   const chunks=[];
+   for await (const chunk of req) chunks.push(chunk);
+   const bodyBuf=chunks.length?Buffer.concat(chunks):undefined;
+   const headers=new Headers();
+   for (const [k,v] of Object.entries(req.headers)) {
+    if (Array.isArray(v)) headers.set(k,v.join(', '));
+    else if (v!==undefined) headers.set(k,v);
+   }
+   const webReq=new Request(url.toString(),{
+    method:req.method,
+    headers,
+    ...(bodyBuf&&req.method!=='GET'&&req.method!=='HEAD'?{body:bodyBuf}:{}),
+   });
+   const segments=url.pathname.replace(/^\/api\/?/,'').split('/').filter(Boolean);
+   const webRes=await handle(webReq,segments);
+   res.statusCode=webRes.status;
+   webRes.headers.forEach((value,key)=>res.setHeader(key,value));
+   res.end(Buffer.from(await webRes.arrayBuffer()));
+  } catch (err) {
+   res.statusCode=500;
+   res.end(String(err));
+  }
+ });
+ await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+ const {port}=server.address();
+ const baseUrl=`http://127.0.0.1:${port}`;
+ const prevOrigin=process.env.ARKHE_INTRA_ORIGIN;
+ process.env.ARKHE_INTRA_ORIGIN=baseUrl;
+ try {
+  await fn(baseUrl);
+ } finally {
+  if (prevOrigin===undefined) delete process.env.ARKHE_INTRA_ORIGIN;
+  else process.env.ARKHE_INTRA_ORIGIN=prevOrigin;
+  await new Promise(resolve=>server.close(resolve));
+ }
+}
+
+test('POST /api/recovery/request does not block the event loop during concurrent recovery submissions',async()=>{
+ db().prepare("DELETE FROM login_attempts WHERE subject IN ('registration','account-recovery')").run();
+
+ // Create 6 distinct non-owner accounts and issue an active recovery grant for each.
+ const payloads=[];
+ for (let i=0;i<6;i++) {
+  const inv=createInvitation(owner,{email:`recovery-nonblock-${i}@example.test`,role:'author'});
+  const inspectedInv=inspectInvitation({token:inv.token});
+  const initPair=generateKeyPairSync('ed25519');
+  const initPem=initPair.publicKey.export({type:'spki',format:'pem'});
+  const reqRes=await requestCredential({
+   token:inv.token,
+   name:`Recovery NonBlock ${i}`,
+   password:'Initial synthetic recovery password 2026!',
+   publicKey:initPem,
+   signature:sign(null,Buffer.from(possessionStatement(inspectedInv,`Recovery NonBlock ${i}`,initPem)),initPair.privateKey).toString('base64'),
+  });
+  const challenge=approvalChallenge(owner,reqRes.id);
+  const approveSig=sign(null,Buffer.from(challenge.statement),ownerKey).toString('base64');
+  approveCredential(owner,reqRes.id,{signature:approveSig});
+
+  const issued=action(reqRes.id,'issue-recovery').result;
+  const inspected=inspectRecovery({token:issued.token});
+  const nextPair=generateKeyPairSync('ed25519');
+  const nextPem=nextPair.publicKey.export({type:'spki',format:'pem'});
+  const row={id:inspected.grantId,target_id:inspected.targetId,revision:inspected.revision,challenge:inspected.challenge};
+  payloads.push({
+   token:issued.token,
+   password:`Rotated synthetic recovery password ${i} 2026!`,
+   publicKey:nextPem,
+   signature:sign(null,Buffer.from(recoveryPossession(row,nextPem)),nextPair.privateKey).toString('base64'),
+  });
+ }
+
+ await withRealIntraServer(async baseUrl=>{
+  const warm=await fetch(`${baseUrl}/api/health`);
+  assert.equal(warm.status,200);
+
+  const tickIntervalMs=10;
+  let tickCount=0;
+  let maxTickLagMs=0;
+  let lastTickAt=performance.now();
+  const timer=setInterval(()=>{
+   const now=performance.now();
+   const lag=Math.max(0,now-lastTickAt-tickIntervalMs);
+   if (lag>maxTickLagMs) maxTickLagMs=lag;
+   lastTickAt=now;
+   tickCount+=1;
+  },tickIntervalMs);
+
+  let recoveryResponses=[];
+  let healthDurations=[];
+  try {
+   const recoveryBurst=payloads.map(body=>
+    fetch(`${baseUrl}/api/recovery/request`,{
+     method:'POST',
+     headers:{Origin:baseUrl,'Content-Type':'application/json'},
+     body:JSON.stringify(body),
+    }),
+   );
+
+   const healthProbes=Promise.all(
+    [15,30,45,60].map(
+     delayMs=>
+      new Promise((resolve,reject)=>{
+       setTimeout(async()=>{
+        try {
+         const start=performance.now();
+         const res=await fetch(`${baseUrl}/api/health`);
+         const durationMs=performance.now()-start;
+         const payload=await res.json();
+         assert.equal(res.status,200);
+         assert.equal(payload.status,'ok');
+         resolve(durationMs);
+        } catch (err) {
+         reject(err);
+        }
+       },delayMs);
+      }),
+    ),
+   );
+
+   [recoveryResponses,healthDurations]=await Promise.all([Promise.all(recoveryBurst),healthProbes]);
+  } finally {
+   clearInterval(timer);
+  }
+
+  for (const res of recoveryResponses) {
+   assert.equal(res.status,202);
+   const body=await res.json();
+   assert.equal(body.status,'pending');
+  }
+
+  const maxHealthMs=Math.max(...healthDurations);
+  assert.ok(tickCount>=2,`expected event loop timer ticks during recovery burst, got ${tickCount}`);
+  assert.ok(maxTickLagMs<120,`expected event loop max tick lag < 120ms during recovery burst, got ${maxTickLagMs}ms`);
+  assert.ok(maxHealthMs<150,`expected /api/health to respond in < 150ms during recovery burst, got ${maxHealthMs}ms`);
+ });
 });

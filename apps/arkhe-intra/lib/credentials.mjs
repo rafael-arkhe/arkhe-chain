@@ -65,6 +65,12 @@ export function inspectInvitation(input) {
 export function possessionStatement(invite, name, publicKey) {
   return JSON.stringify({ domain: 'arkhe-intra/credential-possession/v1', invitationId: invite.id, challenge: invite.challenge, email: invite.email, role: invite.role, name, publicKey });
 }
+/**
+ * Registra uma solicitação pendente de credencial com derivação de senha assíncrona
+ * (scrypt fora do event loop, no threadpool da libuv) e validação de posse Ed25519.
+ * @param {{ token: string, name: string, password: string, publicKey: string, signature: string }} input
+ * @returns {Promise<{ id: string, status: 'pending', email: string, role: string, fingerprint: string }>}
+ */
 export function requestCredential(input) {
   rateLimit();
   check(Object.keys(input).every(key => ['token', 'name', 'password', 'publicKey', 'signature'].includes(key)), 400, 'O papel e o e-mail são definidos pelo convite.');

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { createServer } from 'node:http';
 import { generateKeyPairSync, sign } from 'node:crypto';
 
 const cwd = fileURLToPath(new URL('..', import.meta.url));
@@ -13,7 +14,7 @@ execFileSync(process.execPath, ['scripts/setup.mjs'], { cwd, env: process.env, s
 const { handle } = await import('../lib/http.mjs');
 const { db, auditIntegrity } = await import('../lib/store.mjs');
 const { accounts } = await import('../lib/auth.mjs');
-const { possessionStatement } = await import('../lib/credentials.mjs');
+const { possessionStatement, requestCredential } = await import('../lib/credentials.mjs');
 const credentials = JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, 'credentials.json')));
 const origin = 'http://127.0.0.1:3003', cookies = {};
 const password = 'Synthetic registration test password 2026!';
@@ -237,6 +238,135 @@ test('credential registration: invitation, proof of possession and signed activa
       if (result.status === 429) { limited = true; break; }
     }
     assert.equal(limited, true);
+  });
+});
+
+async function withRealIntraServer(fn) {
+  const server = createServer(async (req, res) => {
+    try {
+      const url = new URL(req.url || '/', `http://127.0.0.1:${server.address().port}`);
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const bodyBuf = chunks.length ? Buffer.concat(chunks) : undefined;
+      const headers = new Headers();
+      for (const [k, v] of Object.entries(req.headers)) {
+        if (Array.isArray(v)) headers.set(k, v.join(', '));
+        else if (v !== undefined) headers.set(k, v);
+      }
+      const webReq = new Request(url.toString(), {
+        method: req.method,
+        headers,
+        ...(bodyBuf && req.method !== 'GET' && req.method !== 'HEAD' ? { body: bodyBuf } : {}),
+      });
+      const segments = url.pathname.replace(/^\/api\/?/, '').split('/').filter(Boolean);
+      const webRes = await handle(webReq, segments);
+      res.statusCode = webRes.status;
+      webRes.headers.forEach((value, key) => res.setHeader(key, value));
+      res.end(Buffer.from(await webRes.arrayBuffer()));
+    } catch (err) {
+      res.statusCode = 500;
+      res.end(String(err));
+    }
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const prevOrigin = process.env.ARKHE_INTRA_ORIGIN;
+  process.env.ARKHE_INTRA_ORIGIN = baseUrl;
+  try {
+    await fn(baseUrl);
+  } finally {
+    if (prevOrigin === undefined) delete process.env.ARKHE_INTRA_ORIGIN;
+    else process.env.ARKHE_INTRA_ORIGIN = prevOrigin;
+    await new Promise(resolve => server.close(resolve));
+  }
+}
+
+test('requestCredential is async and POST /api/registration does not block the event loop', async () => {
+  db().prepare("DELETE FROM login_attempts WHERE subject='registration'").run();
+
+  // Direct consumer check: requestCredential must return a Promise and reject on replay.
+  const directInvite = await invite('async-direct-reg@example.test', 'author');
+  const directPair = generateKeyPairSync('ed25519');
+  const directPayload = await submission(directInvite, directPair, 'Direct Async Person');
+  const pendingPromise = requestCredential(directPayload);
+  assert.equal(typeof pendingPromise?.then, 'function', 'requestCredential must return a Promise');
+  const directResult = await pendingPromise;
+  assert.equal(directResult.status, 'pending');
+  assert.equal(directResult.email, 'async-direct-reg@example.test');
+  await assert.rejects(() => requestCredential(directPayload), error => error.status === 400);
+
+  // Prepare 6 distinct valid registration payloads before starting the concurrent burst.
+  const payloads = [];
+  for (let i = 0; i < 6; i++) {
+    const inv = await invite(`nonblock-reg-${i}@example.test`, 'author');
+    const pair = generateKeyPairSync('ed25519');
+    payloads.push(await submission(inv, pair, `NonBlocking User ${i}`));
+  }
+
+  await withRealIntraServer(async baseUrl => {
+    const warm = await fetch(`${baseUrl}/api/health`);
+    assert.equal(warm.status, 200);
+
+    const tickIntervalMs = 10;
+    let tickCount = 0;
+    let maxTickLagMs = 0;
+    let lastTickAt = performance.now();
+    const timer = setInterval(() => {
+      const now = performance.now();
+      const lag = Math.max(0, now - lastTickAt - tickIntervalMs);
+      if (lag > maxTickLagMs) maxTickLagMs = lag;
+      lastTickAt = now;
+      tickCount += 1;
+    }, tickIntervalMs);
+
+    let regResponses = [];
+    let healthDurations = [];
+    try {
+      const regBurst = payloads.map(body =>
+        fetch(`${baseUrl}/api/registration`, {
+          method: 'POST',
+          headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        }),
+      );
+
+      const healthProbes = Promise.all(
+        [15, 30, 45, 60].map(
+          delayMs =>
+            new Promise((resolve, reject) => {
+              setTimeout(async () => {
+                try {
+                  const start = performance.now();
+                  const res = await fetch(`${baseUrl}/api/health`);
+                  const durationMs = performance.now() - start;
+                  const payload = await res.json();
+                  assert.equal(res.status, 200);
+                  assert.equal(payload.status, 'ok');
+                  resolve(durationMs);
+                } catch (err) {
+                  reject(err);
+                }
+              }, delayMs);
+            }),
+        ),
+      );
+
+      [regResponses, healthDurations] = await Promise.all([Promise.all(regBurst), healthProbes]);
+    } finally {
+      clearInterval(timer);
+    }
+
+    for (const res of regResponses) {
+      assert.equal(res.status, 202);
+      const body = await res.json();
+      assert.equal(body.status, 'pending');
+    }
+
+    const maxHealthMs = Math.max(...healthDurations);
+    assert.ok(tickCount >= 2, `expected event loop timer ticks during registration burst, got ${tickCount}`);
+    assert.ok(maxTickLagMs < 120, `expected event loop max tick lag < 120ms during registration burst, got ${maxTickLagMs}ms`);
+    assert.ok(maxHealthMs < 150, `expected /api/health to respond in < 150ms during registration burst, got ${maxHealthMs}ms`);
   });
 });
 
