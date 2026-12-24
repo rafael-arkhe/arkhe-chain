@@ -1634,5 +1634,151 @@ mod tests {
                 call.endpoint
             );
         }
+
+        // --- Casos negativos de segurança HTTP (anti-SSRF, bloqueio de 302 e teto de 2 MiB) ---
+
+        // 1. Rejeição de URLs SSRF (link-local, metadados, userinfo e HTTP não-loopback).
+        for forbidden_url in [
+            "http://169.254.169.254/latest/meta-data",
+            "https://169.254.169.254",
+            "https://[fe80::1]",
+            "https://metadata.google.internal",
+            "https://user:pass@api.stripe.com",
+            "http://api.stripe.com",
+        ] {
+            let mut bad_cfg = cfg.clone();
+            bad_cfg.api_base_url = forbidden_url.to_string();
+            assert!(
+                HttpStripeClient::from_config(&bad_cfg).is_err(),
+                "HttpStripeClient deve rejeitar URL proibida: {forbidden_url}"
+            );
+        }
+
+        // 2. Bloqueio de redirecionamento HTTP 302 sem vazar Authorization Stripe.
+        let leaked_auth: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let leaked_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let leak_app = Router::new().route(
+            "/leak",
+            post({
+                let leaked_auth = Arc::clone(&leaked_auth);
+                let leaked_hits = Arc::clone(&leaked_hits);
+                move |headers: HeaderMap| async move {
+                    leaked_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if let Some(auth) = headers.get(axum::http::header::AUTHORIZATION) {
+                        *leaked_auth.lock().unwrap() = auth.to_str().ok().map(str::to_string);
+                    }
+                    Json(json!({ "id": "cus_leaked" }))
+                }
+            })
+            .get({
+                let leaked_auth = Arc::clone(&leaked_auth);
+                let leaked_hits = Arc::clone(&leaked_hits);
+                move |headers: HeaderMap| async move {
+                    leaked_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if let Some(auth) = headers.get(axum::http::header::AUTHORIZATION) {
+                        *leaked_auth.lock().unwrap() = auth.to_str().ok().map(str::to_string);
+                    }
+                    Json(json!({ "id": "cus_leaked" }))
+                }
+            }),
+        );
+        let leak_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let leak_addr = leak_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(leak_listener, leak_app).await;
+        });
+
+        let redirect_target = format!("http://{leak_addr}/leak");
+        let redirect_app = Router::new().route(
+            "/v1/customers",
+            post({
+                let target = redirect_target.clone();
+                move || async move {
+                    (
+                        axum::http::StatusCode::FOUND,
+                        [(axum::http::header::LOCATION, target)],
+                    )
+                }
+            }),
+        );
+        let redirect_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(redirect_listener, redirect_app).await;
+        });
+
+        let mut redirect_cfg = cfg.clone();
+        redirect_cfg.api_base_url = format!("http://{redirect_addr}");
+        let redirect_client =
+            HttpStripeClient::from_config(&redirect_cfg).expect("build redirect HttpStripeClient");
+        assert!(
+            redirect_client.create_customer("tenant-302").await.is_err(),
+            "HTTP 302 deve ser bloqueado pelo HttpStripeClient"
+        );
+        assert_eq!(
+            leaked_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "redirecionamento HTTP 302 não deve ser seguido"
+        );
+        assert!(
+            leaked_auth.lock().unwrap().is_none(),
+            "cabeçalho Authorization do Stripe não pode vazar via redirecionamento"
+        );
+
+        // 3. Rejeição de resposta acima do teto de 2 MiB.
+        let oversized_json = format!(
+            "{{\"id\":\"cus_big\",\"pad\":\"{}\"}}",
+            "x".repeat(crate::billing_stripe::MAX_STRIPE_RESPONSE_BYTES + 1024)
+        );
+        let oversized_invoices = format!(
+            "{{\"data\":[],\"pad\":\"{}\"}}",
+            "y".repeat(crate::billing_stripe::MAX_STRIPE_RESPONSE_BYTES + 1024)
+        );
+        let huge_app = Router::new()
+            .route(
+                "/v1/customers",
+                post({
+                    let body = oversized_json.clone();
+                    move || async move {
+                        (
+                            [(axum::http::header::CONTENT_TYPE, "application/json")],
+                            body,
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/v1/invoices",
+                get({
+                    let body = oversized_invoices.clone();
+                    move || async move {
+                        (
+                            [(axum::http::header::CONTENT_TYPE, "application/json")],
+                            body,
+                        )
+                    }
+                }),
+            );
+        let huge_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let huge_addr = huge_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(huge_listener, huge_app).await;
+        });
+
+        let mut huge_cfg = cfg.clone();
+        huge_cfg.api_base_url = format!("http://{huge_addr}");
+        let huge_client =
+            HttpStripeClient::from_config(&huge_cfg).expect("build huge HttpStripeClient");
+        assert!(
+            huge_client.create_customer("tenant-big").await.is_err(),
+            "resposta > 2 MiB em create_customer deve falhar de modo fail-closed"
+        );
+        assert!(
+            huge_client
+                .list_customer_invoices("cus_big", 10)
+                .await
+                .is_err(),
+            "resposta > 2 MiB em list_customer_invoices deve falhar de modo fail-closed"
+        );
     }
 }

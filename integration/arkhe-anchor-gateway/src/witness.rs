@@ -35,6 +35,121 @@ pub trait WitnessSigner: Send + Sync {
     }
 }
 
+/// Teto máximo de corpo HTTP aceito nas respostas de testemunhas (2 MiB).
+pub const MAX_WITNESS_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+fn is_forbidden_link_local_or_metadata_host(host: &str) -> bool {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    let normalized = bare.trim_end_matches('.').to_ascii_lowercase();
+    if normalized == "metadata.google.internal"
+        || normalized == "metadata"
+        || normalized == "instance-data"
+    {
+        return true;
+    }
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_link_local(),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            let segs = v6.segments();
+            if (segs[0] & 0xffc0) == 0xfe80 {
+                return true;
+            }
+            if segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254] {
+                return true;
+            }
+            #[allow(deprecated)]
+            let embedded_v4 = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4());
+            embedded_v4.is_some_and(|v4| v4.is_link_local())
+        }
+        Err(_) => false,
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if bare.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(std::net::IpAddr::V6(v6)) => v6.is_loopback(),
+        Err(_) => false,
+    }
+}
+
+/// Valida o endpoint HTTP de uma testemunha contra SSRF: rejeita `userinfo`,
+/// endereços link-local (`169.254.0.0/16`, `fe80::/10`), endpoints de metadados
+/// (`metadata.google.internal`) e `http://` não-loopback.
+pub fn validate_witness_endpoint(raw: &str) -> Result<String, GatewayError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(GatewayError::WitnessQuorum(
+            "endpoint da testemunha não pode estar vazio".into(),
+        ));
+    }
+    let parsed = reqwest::Url::parse(trimmed).map_err(|err| {
+        GatewayError::WitnessQuorum(format!("endpoint da testemunha inválido: {err}"))
+    })?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(GatewayError::WitnessQuorum(
+            "endpoint da testemunha não pode conter userinfo".into(),
+        ));
+    }
+    let scheme = parsed.scheme();
+    if scheme != "https" && scheme != "http" {
+        return Err(GatewayError::WitnessQuorum(
+            "endpoint da testemunha deve usar esquema https ou http loopback".into(),
+        ));
+    }
+    let host = parsed.host_str().ok_or_else(|| {
+        GatewayError::WitnessQuorum("endpoint da testemunha sem host válido".into())
+    })?;
+    if is_forbidden_link_local_or_metadata_host(host) {
+        return Err(GatewayError::WitnessQuorum(
+            "endpoint da testemunha aponta para endereço link-local ou de metadados proibido"
+                .into(),
+        ));
+    }
+    if scheme == "http" && !is_loopback_host(host) {
+        return Err(GatewayError::WitnessQuorum(
+            "endpoint da testemunha exige https para hosts não-loopback".into(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+#[allow(dead_code)]
+async fn read_witness_body_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, GatewayError> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(GatewayError::WitnessQuorum(format!(
+                "resposta da testemunha excedeu o limite de {max_bytes} bytes"
+            )));
+        }
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        GatewayError::WitnessQuorum(format!("erro ao ler resposta da testemunha: {e}"))
+    })? {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(GatewayError::WitnessQuorum(format!(
+                "resposta da testemunha excedeu o limite de {max_bytes} bytes"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 /// Cliente HTTP autenticado para um serviço de testemunha em host separado.
 #[derive(Debug, Clone)]
 pub struct HttpWitnessSigner {
