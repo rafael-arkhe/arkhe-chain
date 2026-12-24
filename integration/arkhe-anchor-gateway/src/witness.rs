@@ -37,6 +37,132 @@ pub trait WitnessSigner: Send + Sync {
 
 /// Limite máximo de corpo de resposta HTTP aceito de uma testemunha (2 MiB).
 pub const MAX_WITNESS_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const DEFAULT_WITNESS_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
+fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(std::net::IpAddr::V6(v6)) => v6.is_loopback(),
+        Err(_) => false,
+    }
+}
+
+fn is_forbidden_witness_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    v4.is_link_local() || v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast()
+}
+
+fn is_forbidden_witness_host(host: &str) -> bool {
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "metadata.google.internal" | "metadata.goog" | "metadata"
+    ) {
+        return true;
+    }
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => is_forbidden_witness_ipv4(v4),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_forbidden_witness_ipv4(mapped);
+            }
+            let segs = v6.segments();
+            let is_v4_compatible = segs[0] == 0
+                && segs[1] == 0
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0;
+            if is_v4_compatible && (segs[6] != 0 || segs[7] > 1) {
+                let v4 = std::net::Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    (segs[6] & 0xff) as u8,
+                    (segs[7] >> 8) as u8,
+                    (segs[7] & 0xff) as u8,
+                );
+                return is_forbidden_witness_ipv4(v4);
+            }
+            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+            v6.is_unspecified() || v6.is_multicast() || is_link_local
+        }
+        Err(_) => false,
+    }
+}
+
+fn validate_witness_endpoint(raw: &str) -> Result<reqwest::Url, GatewayError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(GatewayError::WitnessQuorum(
+            "endpoint de testemunha vazio".into(),
+        ));
+    }
+    let parsed = reqwest::Url::parse(trimmed).map_err(|e| {
+        GatewayError::WitnessQuorum(format!("endpoint de testemunha inválido: {e}"))
+    })?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(GatewayError::WitnessQuorum(
+            "endpoint de testemunha não pode conter credenciais userinfo".into(),
+        ));
+    }
+    let scheme = parsed.scheme();
+    if scheme != "https" && scheme != "http" {
+        return Err(GatewayError::WitnessQuorum(
+            "endpoint de testemunha deve usar esquema https ou http (loopback)".into(),
+        ));
+    }
+    let host = parsed.host_str().ok_or_else(|| {
+        GatewayError::WitnessQuorum("endpoint de testemunha deve incluir host válido".into())
+    })?;
+    if is_forbidden_witness_host(host) {
+        return Err(GatewayError::WitnessQuorum(
+            "endpoint de testemunha bloqueado por proteção anti-SSRF (host proibido)".into(),
+        ));
+    }
+    if scheme == "http" && !is_loopback_host(host) {
+        return Err(GatewayError::WitnessQuorum(
+            "endpoint de testemunha com http em texto claro só é permitido em loopback".into(),
+        ));
+    }
+    Ok(parsed)
+}
+
+async fn read_witness_body_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, GatewayError> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(GatewayError::WitnessQuorum(format!(
+                "resposta da testemunha excedeu o limite de 2 MiB ({len} bytes > {max_bytes})"
+            )));
+        }
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| GatewayError::WitnessQuorum(format!("erro ao ler corpo da testemunha: {e}")))?
+    {
+        let next_len = body.len().saturating_add(chunk.len());
+        if next_len > max_bytes {
+            return Err(GatewayError::WitnessQuorum(format!(
+                "resposta da testemunha excedeu o limite de 2 MiB ({next_len} bytes > {max_bytes})"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
 
 /// Cliente HTTP autenticado para um serviço de testemunha em host separado.
 #[derive(Debug, Clone)]
@@ -49,27 +175,27 @@ pub struct HttpWitnessSigner {
 }
 
 impl HttpWitnessSigner {
-    /// Constrói um cliente HTTP validado para um serviço de testemunha em host separado.
+    /// Constrói um cliente HTTP validado e endurecido para um serviço de testemunha
+    /// em host separado, reutilizando um `reqwest::Client` com `Policy::none()` e
+    /// `connect_timeout` explícito.
     pub fn new(
         endpoint: impl Into<String>,
         bearer_token: impl Into<String>,
         timeout_ms: u64,
     ) -> Result<Self, GatewayError> {
         let raw_endpoint = endpoint.into();
-        let trimmed = raw_endpoint.trim();
-        if trimmed.is_empty() {
-            return Err(GatewayError::WitnessQuorum(
-                "endpoint de testemunha vazio".into(),
-            ));
-        }
+        let parsed = validate_witness_endpoint(&raw_endpoint)?;
         let timeout = Duration::from_millis(timeout_ms.max(500));
         let health_timeout = Duration::from_millis(timeout_ms.clamp(250, 1_500));
+        let connect_timeout = DEFAULT_WITNESS_CONNECT_TIMEOUT.min(timeout);
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(connect_timeout)
             .timeout(timeout)
             .build()
             .map_err(|e| GatewayError::WitnessQuorum(format!("erro cliente HTTP: {e}")))?;
         Ok(Self {
-            endpoint: trimmed.to_string(),
+            endpoint: parsed.to_string(),
             bearer_token: bearer_token.into(),
             timeout,
             health_timeout,
@@ -106,7 +232,8 @@ impl WitnessSigner for HttpWitnessSigner {
                 resp.status()
             )));
         }
-        resp.json::<AnchorWitnessSignature>().await.map_err(|e| {
+        let body = read_witness_body_bounded(resp, MAX_WITNESS_RESPONSE_BYTES).await?;
+        serde_json::from_slice::<AnchorWitnessSignature>(&body).map_err(|e| {
             GatewayError::WitnessQuorum(format!("resposta inválida da testemunha: {e}"))
         })
     }
@@ -120,7 +247,7 @@ impl WitnessSigner for HttpWitnessSigner {
             .send()
             .await
         {
-            Ok(resp) => !resp.status().is_server_error(),
+            Ok(resp) => !resp.status().is_server_error() && !resp.status().is_redirection(),
             Err(_) => false,
         }
     }

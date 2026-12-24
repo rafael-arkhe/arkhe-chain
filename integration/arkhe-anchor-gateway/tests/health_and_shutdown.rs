@@ -447,9 +447,12 @@ async fn http_witness_signer_rejects_cosign_response_exceeding_2mib_cap() {
         }
     });
 
-    let signer_chunked =
-        HttpWitnessSigner::new(format!("http://127.0.0.1:{}/sign", addr.port()), "w-token", 2_000)
-            .expect("HttpWitnessSigner chunked válido");
+    let signer_chunked = HttpWitnessSigner::new(
+        format!("http://127.0.0.1:{}/sign", addr.port()),
+        "w-token",
+        2_000,
+    )
+    .expect("HttpWitnessSigner chunked válido");
     let err_chunked = signer_chunked
         .cosign(&req)
         .await
