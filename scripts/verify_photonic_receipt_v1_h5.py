@@ -871,8 +871,16 @@ def bundle_unsigned_cbor_bytes(bundle: dict[str, Any]) -> bytes:
     return akg_cbor_encode(unsigned)
 
 
+def _ed25519_public_key_from_seed(seed: bytes) -> bytes:
+    """Deriva chave pública Ed25519 de uma semente de 32 bytes (usado no ``--self-test``)."""
+    pubkey, _ = _ed25519_sign_for_self_test(seed, b"")
+    return pubkey
+
+
 def verify_cbor_h5_bundle_dict(
-    bundle: Any, expected_public_key_hex: str | None = None
+    bundle: Any,
+    *,
+    expected_public_key_hex: str | None = None,
 ) -> dict[str, Any]:
     """Verifica de forma independente e fail-closed um pacote ``PhotonicH5BundleV1``."""
     checks_passed: list[str] = []
@@ -1166,8 +1174,25 @@ def verify_cbor_h5_bundle_dict(
     # 6. Re-derivar bundle_digest_hex e verificar assinatura Ed25519 com public_key_hex.
     if not _is_nonzero_hex64(bundle["public_key_hex"]):
         errors.append("FAIL_CLOSED: public_key_hex inválido ou nulo")
-    if not isinstance(bundle["signature_hex"], str) or not HEX128_RE.match(bundle["signature_hex"]):
-        errors.append("FAIL_CLOSED: signature_hex deve ter 128 hex minúsculos (64 bytes Ed25519)")
+    elif expected_public_key_hex is not None:
+        normalized_expected = expected_public_key_hex.strip().lower()
+        if not _is_nonzero_hex64(normalized_expected):
+            errors.append("FAIL_CLOSED: âncora externa --public-key-hex inválida ou nula")
+        elif not hmac.compare_digest(bundle["public_key_hex"], normalized_expected):
+            errors.append(
+                "FAIL_CLOSED: public_key_hex do pacote H5 diverge da chave pública confiável fixada"
+            )
+        else:
+            checks_passed.append("public_key_trust_anchor")
+
+    if (
+        not isinstance(bundle["signature_hex"], str)
+        or not HEX128_RE.match(bundle["signature_hex"])
+        or bundle["signature_hex"] == "0" * 128
+    ):
+        errors.append(
+            "FAIL_CLOSED: signature_hex deve ter 128 hex minúsculos não nulos (64 bytes Ed25519)"
+        )
 
     if not errors:
         unsigned_bytes = bundle_unsigned_cbor_bytes(bundle)
@@ -1181,19 +1206,9 @@ def verify_cbor_h5_bundle_dict(
         else:
             checks_passed.append("bundle_digest_rederived")
 
-        if expected_public_key_hex is not None:
-            if not _is_nonzero_hex64(expected_public_key_hex) or not hmac.compare_digest(
-                bundle["public_key_hex"], expected_public_key_hex
-            ):
-                errors.append("FAIL_CLOSED: public_key_hex diverge da chave pública fixada")
-            else:
-                checks_passed.append("public_key_pinned")
-
-        if ed25519_verify(
-            bytes.fromhex(bundle["public_key_hex"]),
-            unsigned_bytes,
-            bytes.fromhex(bundle["signature_hex"]),
-        ):
+        pubkey_bytes = bytes.fromhex(bundle["public_key_hex"])
+        sig_bytes = bytes.fromhex(bundle["signature_hex"])
+        if ed25519_verify(pubkey_bytes, unsigned_bytes, sig_bytes):
             checks_passed.append("ed25519_signature")
         else:
             errors.append("FAIL_CLOSED: assinatura Ed25519 inválida para public_key_hex")
@@ -1747,7 +1762,9 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def verify_bundle_json_text(
-    raw_json: str, expected_public_key_hex: str | None = None
+    raw_json: str,
+    *,
+    expected_public_key_hex: str | None = None,
 ) -> dict[str, Any]:
     """Analisa JSON estrito (rejeitando chaves duplicadas) e verifica o pacote ``H5``."""
     try:
@@ -1760,8 +1777,7 @@ def verify_bundle_json_text(
 
 def _build_valid_self_test_bundle() -> dict[str, Any]:
     seed = bytes([0x3C]) * 32
-    pub_bytes, _ = _ed25519_sign_for_self_test(seed, b"")
-    pub_hex = pub_bytes.hex()
+    pub_hex = _ed25519_public_key_from_seed(seed).hex()
 
     descriptor = {
         "act_id": "act-activate-1tbps-link-001",
@@ -1951,6 +1967,20 @@ class TestVerifyPhotonicReceiptV1H5(unittest.TestCase):
         b_zero = _build_valid_self_test_bundle()
         b_zero["h5_root_hex"] = ZERO_DIGEST_HEX
         self.assertEqual(verify_bundle_dict(b_zero)["status"], "FAIL_CLOSED")
+
+        # Chave pública confiável fixada (âncora externa) aceita correta e rejeita divergente
+        b_anchor = _build_valid_self_test_bundle()
+        self.assertEqual(
+            verify_bundle_dict(b_anchor, expected_public_key_hex=b_anchor["public_key_hex"])[
+                "status"
+            ],
+            "PASS",
+        )
+        wrong_pub = _ed25519_public_key_from_seed(bytes([0x99]) * 32).hex()
+        self.assertEqual(
+            verify_bundle_dict(b_anchor, expected_public_key_hex=wrong_pub)["status"],
+            "FAIL_CLOSED",
+        )
 
 
 def _build_self_test_bundle(profile: str = "ietf_204", seed_byte: int = 0x11) -> dict[str, Any]:
@@ -2152,7 +2182,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--public-key-hex",
         default=None,
-        help="Chave pública Ed25519 esperada (64 hex minúsculos) para fixação estrita.",
+        help="Chave pública Ed25519 esperada em hex (64 caracteres) como âncora externa confiável.",
+    )
+    parser.add_argument(
+        "--public-key-file",
+        default=None,
+        help="Arquivo contendo a chave pública Ed25519 esperada em hex como âncora externa confiável.",
     )
     parser.add_argument(
         "--self-test",
@@ -2163,6 +2198,33 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.self_test:
         return _run_self_test()
+
+    expected_public_key_hex: str | None = args.public_key_hex
+    if args.public_key_file is not None:
+        if expected_public_key_hex is not None:
+            verdict = _fail_verdict(
+                ["FAIL_CLOSED: informe apenas um entre --public-key-hex e --public-key-file"],
+                [],
+            )
+            print(json.dumps(verdict, ensure_ascii=False, sort_keys=True))
+            return 1
+        try:
+            pk_path = Path(args.public_key_file)
+            if not pk_path.is_file():
+                verdict = _fail_verdict(
+                    [f"FAIL_CLOSED: arquivo de chave pública não encontrado: {pk_path}"],
+                    [],
+                )
+                print(json.dumps(verdict, ensure_ascii=False, sort_keys=True))
+                return 1
+            expected_public_key_hex = pk_path.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError) as exc:
+            verdict = _fail_verdict(
+                [f"FAIL_CLOSED: falha ao ler --public-key-file '{args.public_key_file}': {exc}"],
+                [],
+            )
+            print(json.dumps(verdict, ensure_ascii=False, sort_keys=True))
+            return 1
 
     try:
         if args.bundle_path == "-":
@@ -2185,7 +2247,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(verdict, ensure_ascii=False, sort_keys=True))
         return 1
 
-    verdict = verify_bundle_json_text(raw, expected_public_key_hex=args.public_key_hex)
+    verdict = verify_bundle_json_text(raw, expected_public_key_hex=expected_public_key_hex)
     print(json.dumps(verdict, ensure_ascii=False, sort_keys=True))
     return 0 if verdict["status"] == "PASS" else 1
 

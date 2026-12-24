@@ -1,11 +1,15 @@
 """Contratos e portões fail-closed de Growth, Descoberta e CRO (F1, F4, F7, F8).
 
-Ancora os invariantes `M-S1`–`M-S4`, `M-S15`–`M-S18` e `M-S26`–`M-S28`:
+Ancora o catálogo canônico `RevenueGateId` (`S-G1`–`S-G15`) e os invariantes
+`M-S1`–`M-S10`, `M-S15`–`M-S18` e `M-S26`–`M-S28`:
+- `M-S1`–`M-S4`, `M-S18` (F1): portão ICP/PMF/PLG-SLG que bloqueia declaração de PMF
+  quando churn mensal >= 0,5%/mês (ou anual >= 6%/ano) e exige movimento GTM (`PLG` ou `SLG`);
+- `M-S5`, `M-S6` (F1): critério objetivo de kill/pivot de MVP e qualificação primária de ICP;
+- `M-S7`, `M-S8` (F7): declaração explícita de movimento GTM (`PLG`/`SLG`) e critérios de escala;
+- `M-S9`, `M-S10` (F8): instrumentação versionada com schema imutável e bloqueio de drift;
 - `M-S15` (F4): CAPI deduplicado por `event_id` determinístico + janela browser/server;
 - `M-S16`, `M-S17` (F7): experimento A/B com `z_alpha` ($z_{\\alpha/2}$), `z_beta` ($z_\\beta$)
   e tamanho amostral `fixed_horizon_n` pré-exigido, bloqueando peeking/parada antecipada;
-- `M-S1`–`M-S4`, `M-S18` (F1): portão ICP/PMF/PLG-SLG que bloqueia declaração de PMF
-  quando churn mensal >= 0,5%/mês (ou anual >= 6%/ano) e exige movimento GTM (`PLG` ou `SLG`);
 - `M-S26`–`M-S28` (F8): sanitização de PII em UTMs, URLs e metadados de atribuição.
 """
 
@@ -18,6 +22,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from decimal import ROUND_CEILING, Decimal, InvalidOperation, localcontext
 from enum import Enum
+from statistics import NormalDist
 from types import MappingProxyType
 from typing import Any
 from urllib.parse import parse_qsl, unquote_plus, urlencode, urlsplit, urlunsplit
@@ -408,6 +413,41 @@ class AbExperimentSpec:
         object.__setattr__(self, "z_beta", z_b)
         object.__setattr__(self, "fixed_horizon_n", horizon_n)
 
+    @classmethod
+    def from_alpha_power(
+        cls,
+        *,
+        experiment_id: str,
+        baseline_rate: Decimal | float | int | str,
+        minimum_detectable_effect: Decimal | float | int | str,
+        alpha: Decimal | float | int | str = Decimal("0.05"),
+        power: Decimal | float | int | str = Decimal("0.80"),
+        fixed_horizon_n: int | None = None,
+        allow_peeking: bool = False,
+    ) -> AbExperimentSpec:
+        """Constrói `AbExperimentSpec` derivando `z_alpha` e `z_beta` a partir de `alpha`/`power`."""
+        z_alpha, z_beta = compute_z_scores_from_alpha_power(alpha=alpha, power=power)
+        required_n = compute_fixed_horizon_sample_size(
+            baseline_rate=baseline_rate,
+            minimum_detectable_effect=minimum_detectable_effect,
+            z_alpha=z_alpha,
+            z_beta=z_beta,
+        )
+        horizon = required_n if fixed_horizon_n is None else fixed_horizon_n
+        return cls(
+            experiment_id=experiment_id,
+            baseline_rate=_to_finite_decimal(baseline_rate, "baseline_rate", invariant="M-S16"),
+            minimum_detectable_effect=_to_finite_decimal(
+                minimum_detectable_effect,
+                "minimum_detectable_effect",
+                invariant="M-S16",
+            ),
+            z_alpha=z_alpha,
+            z_beta=z_beta,
+            fixed_horizon_n=horizon,
+            allow_peeking=allow_peeking,
+        )
+
 
 @dataclass(frozen=True)
 class AbExperimentObservation:
@@ -666,6 +706,32 @@ class UtmAttributionSanitizer:
                 reason="pii_detected_in_attribution",
                 invariant=result.violated_invariants[0] if result.violated_invariants else "M-S26",
             )
+
+
+def compute_z_scores_from_alpha_power(
+    *,
+    alpha: Decimal | float | int | str = Decimal("0.05"),
+    power: Decimal | float | int | str = Decimal("0.80"),
+) -> tuple[Decimal, Decimal]:
+    """Deriva `(z_alpha/2, z_beta)` a partir de `alpha` e `power`, rejeitando `power <= 0.5` (`M-S16`)."""
+    alpha_dec = _to_finite_decimal(alpha, "alpha", invariant="M-S16")
+    power_dec = _to_finite_decimal(power, "power", invariant="M-S16")
+    if not (Decimal(0) < alpha_dec < Decimal(1)):
+        raise GrowthCroGateError(
+            f"alpha deve estar em (0, 1); recebido {alpha_dec}.",
+            reason="invalid_alpha",
+            invariant="M-S16",
+        )
+    if not (Decimal("0.5") < power_dec < Decimal(1)):
+        raise GrowthCroGateError(
+            f"power deve estar em (0.5, 1) para garantir z_beta > 0; recebido {power_dec}.",
+            reason="invalid_power",
+            invariant="M-S16",
+        )
+    std_norm = NormalDist(mu=0.0, sigma=1.0)
+    z_alpha = Decimal(str(std_norm.inv_cdf(1.0 - float(alpha_dec) / 2.0)))
+    z_beta = Decimal(str(std_norm.inv_cdf(float(power_dec))))
+    return (z_alpha, z_beta)
 
 
 def compute_fixed_horizon_sample_size(
@@ -1144,6 +1210,443 @@ class PmfDiscoveryGate:
         )
 
 
+class RevenueGateId(str, Enum):
+    """Identificador canônico do catálogo de portões de receita SaaS (`S-G1`–`S-G15`)."""
+
+    SG1 = "S-G1"
+    SG2 = "S-G2"
+    SG3 = "S-G3"
+    SG4 = "S-G4"
+    SG5 = "S-G5"
+    SG6 = "S-G6"
+    SG7 = "S-G7"
+    SG8 = "S-G8"
+    SG9 = "S-G9"
+    SG10 = "S-G10"
+    SG11 = "S-G11"
+    SG12 = "S-G12"
+    SG13 = "S-G13"
+    SG14 = "S-G14"
+    SG15 = "S-G15"
+
+
+@dataclass(frozen=True)
+class RevenueGateDescriptor:
+    """Metadados canônicos de rastreabilidade de um portão `S-G1`–`S-G15`."""
+
+    gate_id: RevenueGateId
+    phase: str
+    title: str
+    invariants: tuple[str, ...]
+    canonical_module: str
+    consumer_test: str
+
+
+REVENUE_GATE_CATALOG: Mapping[RevenueGateId, RevenueGateDescriptor] = MappingProxyType(
+    {
+        RevenueGateId.SG1: RevenueGateDescriptor(
+            gate_id=RevenueGateId.SG1,
+            phase="F1",
+            title="Declaração de ICP e dor verificável",
+            invariants=("M-S1", "M-S2", "M-S6"),
+            canonical_module="cognition/arkhe-runtime/arkhe_runtime/growth_cro_gates.py",
+            consumer_test="cognition/arkhe-runtime/tests/test_growth_cro_gates.py::test_pmf_gate_blocks_churn_above_05_pct_monthly",
+        ),
+        RevenueGateId.SG2: RevenueGateDescriptor(
+            gate_id=RevenueGateId.SG2,
+            phase="F1",
+            title="Critério objetivo de kill/pivot de MVP",
+            invariants=("M-S5",),
+            canonical_module="packaging/core/crates/arkhe-platform/src/saas_governance.rs",
+            consumer_test="packaging/core/crates/arkhe-platform/tests/saas_governance.rs::test_revenue_gates_sg1_sg15_and_ms5_ms10_fail_closed",
+        ),
+        RevenueGateId.SG3: RevenueGateDescriptor(
+            gate_id=RevenueGateId.SG3,
+            phase="F1",
+            title="Retenção e teto de churn para declaração de PMF",
+            invariants=("M-S3", "M-S4"),
+            canonical_module="cognition/arkhe-runtime/arkhe_runtime/growth_cro_gates.py",
+            consumer_test="cognition/arkhe-runtime/tests/test_growth_cro_gates.py::test_pmf_gate_blocks_churn_above_05_pct_monthly",
+        ),
+        RevenueGateId.SG4: RevenueGateDescriptor(
+            gate_id=RevenueGateId.SG4,
+            phase="F2",
+            title="Registro versionado e imutável de definições de métricas SaaS",
+            invariants=("M-S11",),
+            canonical_module="packaging/core/crates/arkhe-platform/src/saas_governance.rs",
+            consumer_test="packaging/core/crates/arkhe-platform/tests/saas_governance.rs::test_metrics_require_version_and_contribution_margin",
+        ),
+        RevenueGateId.SG5: RevenueGateDescriptor(
+            gate_id=RevenueGateId.SG5,
+            phase="F3",
+            title="Margem de contribuição líquida (PSP, impostos e inferência IA)",
+            invariants=("M-S12",),
+            canonical_module="packaging/core/crates/arkhe-platform/src/saas_governance.rs",
+            consumer_test="packaging/core/crates/arkhe-platform/tests/saas_governance.rs::test_metrics_require_version_and_contribution_margin",
+        ),
+        RevenueGateId.SG6: RevenueGateDescriptor(
+            gate_id=RevenueGateId.SG6,
+            phase="F3",
+            title="Retenção GRR/NRR calculada em margem de contribuição",
+            invariants=("M-S13",),
+            canonical_module="packaging/core/crates/arkhe-platform/src/saas_governance.rs",
+            consumer_test="packaging/core/crates/arkhe-platform/tests/saas_governance.rs::test_metrics_require_version_and_contribution_margin",
+        ),
+        RevenueGateId.SG7: RevenueGateDescriptor(
+            gate_id=RevenueGateId.SG7,
+            phase="F3",
+            title="LTV/CAC e CAC payback sem fórmula ingênua 1/churn",
+            invariants=("M-S14",),
+            canonical_module="packaging/core/crates/arkhe-platform/src/saas_governance.rs",
+            consumer_test="packaging/core/crates/arkhe-platform/tests/saas_governance.rs::test_metrics_require_version_and_contribution_margin",
+        ),
+        RevenueGateId.SG8: RevenueGateDescriptor(
+            gate_id=RevenueGateId.SG8,
+            phase="F4",
+            title="Deduplicação CAPI por event_id determinístico browser/server",
+            invariants=("M-S15",),
+            canonical_module="cognition/arkhe-runtime/arkhe_runtime/growth_cro_gates.py",
+            consumer_test="cognition/arkhe-runtime/tests/test_growth_cro_gates.py::test_capi_dedup_by_deterministic_event_id",
+        ),
+        RevenueGateId.SG9: RevenueGateDescriptor(
+            gate_id=RevenueGateId.SG9,
+            phase="F5",
+            title="Grandfathering contínuo por coorte sem predicado de data",
+            invariants=("M-S19",),
+            canonical_module="packaging/core/crates/arkhe-platform/src/saas_governance.rs",
+            consumer_test="packaging/core/crates/arkhe-platform/tests/saas_governance.rs::test_grandfathering_continuous_cohort_vs_expiring_grant",
+        ),
+        RevenueGateId.SG10: RevenueGateDescriptor(
+            gate_id=RevenueGateId.SG10,
+            phase="F5",
+            title="Exceções pontuais via ExpiringGrant com expiração obrigatória",
+            invariants=("M-S20",),
+            canonical_module="packaging/core/crates/arkhe-platform/src/saas_governance.rs",
+            consumer_test="packaging/core/crates/arkhe-platform/tests/saas_governance.rs::test_grandfathering_continuous_cohort_vs_expiring_grant",
+        ),
+        RevenueGateId.SG11: RevenueGateDescriptor(
+            gate_id=RevenueGateId.SG11,
+            phase="F6",
+            title="Validação fail-closed de flags de pricing e grandfathering no boot",
+            invariants=("M-S21",),
+            canonical_module="packaging/core/crates/arkhe-provenance-mcp/src/lib.rs",
+            consumer_test="packaging/core/crates/arkhe-provenance-mcp/tests/billing_gateway_routes.rs::test_boot_rejects_expired_pricing_flag_and_redundant_grandfathering",
+        ),
+        RevenueGateId.SG12: RevenueGateDescriptor(
+            gate_id=RevenueGateId.SG12,
+            phase="F7",
+            title="Movimento GTM PLG/SLG declarado e critérios de escala",
+            invariants=("M-S7", "M-S8", "M-S18"),
+            canonical_module="packaging/core/crates/arkhe-platform/src/saas_governance.rs",
+            consumer_test="packaging/core/crates/arkhe-platform/tests/saas_governance.rs::test_revenue_gates_sg1_sg15_and_ms5_ms10_fail_closed",
+        ),
+        RevenueGateId.SG13: RevenueGateDescriptor(
+            gate_id=RevenueGateId.SG13,
+            phase="F7",
+            title="Experimento A/B com z_beta e Fixed Horizon anti-peeking",
+            invariants=("M-S16", "M-S17"),
+            canonical_module="cognition/arkhe-runtime/arkhe_runtime/growth_cro_gates.py",
+            consumer_test="cognition/arkhe-runtime/tests/test_growth_cro_gates.py::test_ab_test_requires_z_beta_sample_size_and_rejects_peeking",
+        ),
+        RevenueGateId.SG14: RevenueGateDescriptor(
+            gate_id=RevenueGateId.SG14,
+            phase="F8",
+            title="Instrumentação versionada e bloqueio de drift de schema",
+            invariants=("M-S9", "M-S10"),
+            canonical_module="cognition/arkhe-runtime/arkhe_runtime/growth_cro_gates.py",
+            consumer_test="cognition/arkhe-runtime/tests/test_growth_cro_gates.py::test_growth_gates_canonical_single_source",
+        ),
+        RevenueGateId.SG15: RevenueGateDescriptor(
+            gate_id=RevenueGateId.SG15,
+            phase="F8",
+            title="Sanitização fail-closed de PII em UTMs e atribuição",
+            invariants=("M-S26", "M-S27", "M-S28"),
+            canonical_module="cognition/arkhe-runtime/arkhe_runtime/growth_cro_gates.py",
+            consumer_test="cognition/arkhe-runtime/tests/test_growth_cro_gates.py::test_utm_attribution_strips_pii",
+        ),
+    }
+)
+
+
+def get_revenue_gate_descriptor(gate_id: RevenueGateId) -> RevenueGateDescriptor:
+    """Retorna o descritor canônico de um portão `S-G1`–`S-G15`."""
+    if not isinstance(gate_id, RevenueGateId):
+        raise GrowthCroGateError(
+            f"gate_id inválido: esperado RevenueGateId, recebido {gate_id!r}.",
+            reason="invalid_revenue_gate_id",
+            invariant="S-G0",
+        )
+    return REVENUE_GATE_CATALOG[gate_id]
+
+
+@dataclass(frozen=True)
+class MvpKillCriteriaSpec:
+    """Contrato de critério objetivo de kill/pivot de MVP (`M-S5`, F1)."""
+
+    experiment_id: str
+    hypothesis: str
+    kill_metric_name: str
+    kill_threshold_bps: int
+    observed_metric_bps: int
+    evaluation_window_days: int
+    elapsed_days: int
+    kill_or_pivot_executed: bool = False
+
+
+@dataclass(frozen=True)
+class DiscoveryIcpSpec:
+    """Contrato de qualificação de ICP e evidência primária de descoberta (`M-S6`, F1)."""
+
+    icp_segment_id: str
+    problem_statement: str
+    primary_interviews_count: int
+    willingness_to_pay_evidence_count: int
+    min_primary_interviews: int = 5
+    min_willingness_to_pay_evidence: int = 3
+
+
+@dataclass(frozen=True)
+class GtmMotionDeclaration:
+    """Contrato de declaração explícita e escala PLG/SLG (`M-S7`, `M-S8`, F7)."""
+
+    motion: GtmMotion | None
+    self_serve_activation_enabled: bool
+    sales_playbook_ref: str | None
+    target_acv_minor: int
+    observed_cohort_size: int
+    observed_activation_rate_bps: int
+    min_cohort_size: int = 20
+    min_activation_rate_bps: int = 2_000
+
+
+@dataclass(frozen=True)
+class VersionedInstrumentationSpec:
+    """Contrato de instrumentação versionada com schema imutável (`M-S9`, F8)."""
+
+    event_name: str
+    schema_version: str
+    owner: str
+    required_fields: frozenset[str]
+    pii_scrubbed: bool = True
+
+
+def validate_mvp_kill_criteria(spec: MvpKillCriteriaSpec) -> None:
+    """Valida fail-closed o contrato `M-S5` (critério de kill/pivot de MVP)."""
+    _require_non_empty_str(spec.experiment_id, "experiment_id", invariant="M-S5")
+    _require_non_empty_str(spec.hypothesis, "hypothesis", invariant="M-S5")
+    _require_non_empty_str(spec.kill_metric_name, "kill_metric_name", invariant="M-S5")
+    kill_threshold = _require_int(
+        spec.kill_threshold_bps, "kill_threshold_bps", min_value=1, invariant="M-S5"
+    )
+    if kill_threshold > 10_000:
+        raise GrowthCroGateError(
+            f"kill_threshold_bps ({kill_threshold}) deve estar em 1..=10000.",
+            reason="invalid_kill_threshold_bps",
+            invariant="M-S5",
+        )
+    observed = _require_int(
+        spec.observed_metric_bps, "observed_metric_bps", min_value=0, invariant="M-S5"
+    )
+    if observed > 10_000:
+        raise GrowthCroGateError(
+            f"observed_metric_bps ({observed}) deve estar em 0..=10000.",
+            reason="invalid_observed_metric_bps",
+            invariant="M-S5",
+        )
+    window = _require_int(
+        spec.evaluation_window_days, "evaluation_window_days", min_value=1, invariant="M-S5"
+    )
+    elapsed = _require_int(spec.elapsed_days, "elapsed_days", min_value=0, invariant="M-S5")
+    if not isinstance(spec.kill_or_pivot_executed, bool):
+        raise GrowthCroGateError(
+            "kill_or_pivot_executed deve ser booleano explícito.",
+            reason="invalid_kill_or_pivot_executed",
+            invariant="M-S5",
+        )
+    if elapsed >= window and observed < kill_threshold and not spec.kill_or_pivot_executed:
+        raise GrowthCroGateError(
+            f"janela de avaliação encerrada ({elapsed}/{window} dias) com métrica "
+            f"'{spec.kill_metric_name}' abaixo do limiar ({observed} < {kill_threshold} bps) "
+            "sem execução de kill/pivot.",
+            reason="mvp_kill_criteria_breached",
+            invariant="M-S5",
+        )
+
+
+def validate_discovery_icp(spec: DiscoveryIcpSpec) -> None:
+    """Valida fail-closed o contrato `M-S6` (ICP e evidência primária de descoberta)."""
+    _require_non_empty_str(spec.icp_segment_id, "icp_segment_id", invariant="M-S6")
+    _require_non_empty_str(spec.problem_statement, "problem_statement", invariant="M-S6")
+    min_interviews = _require_int(
+        spec.min_primary_interviews, "min_primary_interviews", min_value=1, invariant="M-S6"
+    )
+    min_wtp = _require_int(
+        spec.min_willingness_to_pay_evidence,
+        "min_willingness_to_pay_evidence",
+        min_value=1,
+        invariant="M-S6",
+    )
+    interviews = _require_int(
+        spec.primary_interviews_count, "primary_interviews_count", min_value=0, invariant="M-S6"
+    )
+    wtp = _require_int(
+        spec.willingness_to_pay_evidence_count,
+        "willingness_to_pay_evidence_count",
+        min_value=0,
+        invariant="M-S6",
+    )
+    if interviews < min_interviews:
+        raise GrowthCroGateError(
+            f"entrevistas primárias insuficientes ({interviews} < mínimo {min_interviews}).",
+            reason="insufficient_primary_interviews",
+            invariant="M-S6",
+        )
+    if wtp < min_wtp:
+        raise GrowthCroGateError(
+            f"evidências de disposição a pagar insuficientes ({wtp} < mínimo {min_wtp}).",
+            reason="insufficient_wtp_evidence",
+            invariant="M-S6",
+        )
+
+
+def validate_gtm_motion_declaration(spec: GtmMotionDeclaration) -> None:
+    """Valida fail-closed os contratos `M-S7` e `M-S8` (PLG/SLG declarado e escala)."""
+    if not isinstance(spec.motion, GtmMotion):
+        raise GrowthCroGateError(
+            "movimento GTM (PLG ou SLG) deve ser explicitamente declarado.",
+            reason="missing_gtm_motion",
+            invariant="M-S7",
+        )
+    if not isinstance(spec.self_serve_activation_enabled, bool):
+        raise GrowthCroGateError(
+            "self_serve_activation_enabled deve ser booleano explícito.",
+            reason="invalid_self_serve_flag",
+            invariant="M-S7",
+        )
+    _require_int(spec.target_acv_minor, "target_acv_minor", min_value=1, invariant="M-S7")
+    if spec.motion is GtmMotion.PLG and not spec.self_serve_activation_enabled:
+        raise GrowthCroGateError(
+            "movimento PLG exige self_serve_activation_enabled=True.",
+            reason="plg_requires_self_serve",
+            invariant="M-S7",
+        )
+    if spec.motion is GtmMotion.SLG and (
+        not isinstance(spec.sales_playbook_ref, str) or not spec.sales_playbook_ref.strip()
+    ):
+        raise GrowthCroGateError(
+            "movimento SLG exige sales_playbook_ref não vazio.",
+            reason="slg_requires_sales_playbook",
+            invariant="M-S7",
+        )
+
+    min_cohort = _require_int(
+        spec.min_cohort_size, "min_cohort_size", min_value=1, invariant="M-S8"
+    )
+    min_activation = _require_int(
+        spec.min_activation_rate_bps, "min_activation_rate_bps", min_value=1, invariant="M-S8"
+    )
+    if min_activation > 10_000:
+        raise GrowthCroGateError(
+            f"min_activation_rate_bps ({min_activation}) deve estar em 1..=10000.",
+            reason="invalid_min_activation_rate_bps",
+            invariant="M-S8",
+        )
+    observed_cohort = _require_int(
+        spec.observed_cohort_size, "observed_cohort_size", min_value=0, invariant="M-S8"
+    )
+    observed_activation = _require_int(
+        spec.observed_activation_rate_bps,
+        "observed_activation_rate_bps",
+        min_value=0,
+        invariant="M-S8",
+    )
+    if observed_activation > 10_000:
+        raise GrowthCroGateError(
+            f"observed_activation_rate_bps ({observed_activation}) deve estar em 0..=10000.",
+            reason="invalid_observed_activation_rate_bps",
+            invariant="M-S8",
+        )
+    if observed_cohort < min_cohort:
+        raise GrowthCroGateError(
+            f"amostra de coorte insuficiente ({observed_cohort} < mínimo {min_cohort}).",
+            reason="insufficient_gtm_cohort_size",
+            invariant="M-S8",
+        )
+    if observed_activation < min_activation:
+        raise GrowthCroGateError(
+            f"taxa de ativação abaixo do mínimo para escala "
+            f"({observed_activation} < {min_activation} bps).",
+            reason="insufficient_gtm_activation_rate",
+            invariant="M-S8",
+        )
+
+
+def validate_versioned_instrumentation(spec: VersionedInstrumentationSpec) -> None:
+    """Valida fail-closed o contrato `M-S9` (instrumentação versionada)."""
+    _require_non_empty_str(spec.event_name, "event_name", invariant="M-S9")
+    schema_version = _require_non_empty_str(spec.schema_version, "schema_version", invariant="M-S9")
+    if not schema_version.startswith("v") and "." not in schema_version:
+        raise GrowthCroGateError(
+            f"schema_version '{schema_version}' inválido (esperado formato versionado como 'v1' ou '1.0.0').",
+            reason="invalid_schema_version",
+            invariant="M-S9",
+        )
+    _require_non_empty_str(spec.owner, "owner", invariant="M-S9")
+    if not isinstance(spec.pii_scrubbed, bool) or not spec.pii_scrubbed:
+        raise GrowthCroGateError(
+            "pii_scrubbed deve ser True para qualquer evento instrumentado.",
+            reason="pii_not_scrubbed",
+            invariant="M-S9",
+        )
+    if not spec.required_fields:
+        raise GrowthCroGateError(
+            "required_fields deve declarar ao menos um campo obrigatório.",
+            reason="empty_required_fields",
+            invariant="M-S9",
+        )
+    for field_name in spec.required_fields:
+        cleaned = _require_non_empty_str(field_name, "required_fields[]", invariant="M-S9")
+        if _normalize_key_for_pii(cleaned) in _FORBIDDEN_PII_NORMALIZED_KEYS:
+            raise GrowthCroGateError(
+                f"campo de PII proibido na instrumentação: '{cleaned}'.",
+                reason="pii_field_in_instrumentation",
+                invariant="M-S9",
+            )
+
+
+def validate_instrumentation_evolution(
+    previous: VersionedInstrumentationSpec,
+    next_spec: VersionedInstrumentationSpec,
+    *,
+    breaking_change_approved: bool = False,
+) -> None:
+    """Valida fail-closed o contrato `M-S10` (evolução de schema sem drift silencioso)."""
+    validate_versioned_instrumentation(previous)
+    validate_versioned_instrumentation(next_spec)
+    if previous.event_name.strip() != next_spec.event_name.strip():
+        raise GrowthCroGateError(
+            f"event_name divergente na evolução ('{previous.event_name}' vs '{next_spec.event_name}').",
+            reason="instrumentation_event_mismatch",
+            invariant="M-S10",
+        )
+    fields_changed = previous.required_fields != next_spec.required_fields
+    if fields_changed and previous.schema_version.strip() == next_spec.schema_version.strip():
+        raise GrowthCroGateError(
+            f"drift silencioso detectado em '{next_spec.event_name}': required_fields mudou sem "
+            f"incremento de schema_version ('{next_spec.schema_version}').",
+            reason="silent_schema_drift",
+            invariant="M-S10",
+        )
+    removed_fields = previous.required_fields - next_spec.required_fields
+    if removed_fields and not breaking_change_approved:
+        raise GrowthCroGateError(
+            f"remoção não aprovada de campos obrigatórios em '{next_spec.event_name}': "
+            f"{sorted(removed_fields)}.",
+            reason="unapproved_breaking_schema_removal",
+            invariant="M-S10",
+        )
+
+
 __all__ = [
     "CANONICAL_UTM_ALLOWED_KEYS",
     "CAPI_EVENT_ID_DOMAIN",
@@ -1152,6 +1655,7 @@ __all__ = [
     "GROWTH_CRO_GATES_SCHEMA_VERSION",
     "MAX_PMF_ANNUAL_CHURN_RATE",
     "MAX_PMF_MONTHLY_CHURN_RATE",
+    "REVENUE_GATE_CATALOG",
     "AbExperimentGate",
     "AbExperimentObservation",
     "AbExperimentSpec",
@@ -1162,13 +1666,26 @@ __all__ = [
     "CapiDeduplicationGate",
     "CapiEventEnvelope",
     "CapiSourceChannel",
+    "DiscoveryIcpSpec",
     "GrowthCroGateError",
     "GtmMotion",
+    "GtmMotionDeclaration",
+    "MvpKillCriteriaSpec",
     "PmfDiscoveryGate",
     "PmfGateEvidence",
     "PmfGateStatus",
     "PmfGateVerdict",
+    "RevenueGateDescriptor",
+    "RevenueGateId",
     "UtmAttributionSanitizer",
     "UtmSanitizationResult",
+    "VersionedInstrumentationSpec",
     "compute_fixed_horizon_sample_size",
+    "compute_z_scores_from_alpha_power",
+    "get_revenue_gate_descriptor",
+    "validate_discovery_icp",
+    "validate_gtm_motion_declaration",
+    "validate_instrumentation_evolution",
+    "validate_mvp_kill_criteria",
+    "validate_versioned_instrumentation",
 ]

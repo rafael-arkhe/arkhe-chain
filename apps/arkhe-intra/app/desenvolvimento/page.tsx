@@ -15,6 +15,7 @@ import {
   PageTitle,
   Notice,
   LoadingCards,
+  QueryPanelState,
   Digest,
   LiveStatus,
   SearchFilterField,
@@ -224,12 +225,15 @@ function DevelopmentWorkbench() {
       {error && <Notice error>{error}</Notice>}
       {!owner ? (
         <Notice>Esta bancada exige uma credencial de governança.</Notice>
-      ) : overview.isPending ? (
-        <LoadingCards />
-      ) : overview.error ? (
-        <Notice error>{overview.error.message}</Notice>
       ) : (
-        <>
+        <QueryPanelState
+          isPending={overview.isPending}
+          isError={Boolean(overview.error)}
+          error={overview.error}
+          errorMessage="Não foi possível carregar os dados da bancada de desenvolvimento."
+          onRetry={() => void overview.refetch()}
+          retryDisabled={overview.isFetching}
+        >
           <div className="development-grid">
             <section className="panel development-panel">
               <h2>Uma melhoria por execução</h2>
@@ -583,26 +587,29 @@ function DevelopmentWorkbench() {
           </section>
 
           <div className={effectiveSelected ? 'panel development-panel' : undefined}>
-            {effectiveSelected ? <h2>Preview nativo protegido</h2> : null}
-            {effectiveSelected && preview.error ? <Notice error>{preview.error.message}</Notice> : null}
-            <div>
-              {effectiveSelected && !preview.error ? (
-                <>
-                  <p>
-                    Estado: {preview.data?.state || 'Consultando'} · tentativas:{' '}
-                    {preview.data?.attempts || 0}
-                  </p>
-                  {preview.data?.operationId && (
-                    <p className="development-hash">
-                      Operação: {preview.data.operationId} · fencing: {preview.data.fence}
-                    </p>
-                  )}
-                </>
-              ) : null}
-            </div>
-            {effectiveSelected && !preview.error ? (
+            {effectiveSelected ? (
               <>
-                {preview.data?.result?.reason && <Notice>{preview.data.result.reason}</Notice>}
+                <h2>Preview nativo protegido</h2>
+                <QueryPanelState
+                  isPending={preview.isPending}
+                  isError={Boolean(preview.error)}
+                  error={preview.error}
+                  errorMessage="Não foi possível carregar o preview nativo protegido."
+                  onRetry={() => void preview.refetch()}
+                  retryDisabled={preview.isFetching}
+                >
+                  <div>
+                    <p>
+                      Estado: {preview.data?.state || 'Consultando'} · tentativas:{' '}
+                      {preview.data?.attempts || 0}
+                    </p>
+                    {preview.data?.operationId && (
+                      <p className="development-hash">
+                        Operação: {preview.data.operationId} · fencing: {preview.data.fence}
+                      </p>
+                    )}
+                  </div>
+                  {preview.data?.result?.reason && <Notice>{preview.data.result.reason}</Notice>}
                 {!preview.data?.configured ? (
                   <p>Configure o supervisor e suas identidades para preparar um preview nativo.</p>
                 ) : (
@@ -674,6 +681,7 @@ function DevelopmentWorkbench() {
                   A execução exige qualificação assinada do runtime. Resultado incerto exige
                   reconciliação e não é repetido automaticamente.
                 </p>
+                </QueryPanelState>
               </>
             ) : null}
           </div>
@@ -729,7 +737,7 @@ function DevelopmentWorkbench() {
               ))}
             </div>
           </section>
-        </>
+        </QueryPanelState>
       )}
     </>
   );
