@@ -1294,6 +1294,9 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
         REASON_MISSING_ALGORITHM_CARD_V1,
         AssuranceGateStatus,
         PretrainingPromotionGate,
+        build_negative_boundary_case,
+        compose_s5_sequence,
+        evaluate_s5_permutation_composition,
     )
     from arkhe_runtime.model_artifact_manifest import (
         AiArtifactPin,
@@ -1543,6 +1546,23 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
                 ece=0.02,
                 external_replication_count=1,
                 eval_contamination_rate_pct=0.0,
+                s5_permutation_verdict=evaluate_s5_permutation_composition(
+                    compose_s5_sequence,
+                    seed=20260401,
+                    chain_lengths=(4, 8),
+                    cases_per_length=2,
+                    out_of_class_declared=False,
+                ),
+                out_of_class_declared=False,
+                negative_boundary_cases=(
+                    build_negative_boundary_case(
+                        case_id="neg-boundary-mlops-ft-v1",
+                        task_family="parity_length_extrapolation",
+                        failure_mode="Colapso empírico fora da janela de comprimento >= 64 bits",
+                        observed_accuracy=0.51,
+                        expected_upper_bound=0.55,
+                    ),
+                ),
             ),
             signing_private_key_hex=priv_hex,
             signer_id="arkhe-ft-signer",
