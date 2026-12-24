@@ -4763,6 +4763,7 @@ def test_pretraining_promotion_rejects_missing_or_disguised_hybrid_expressivity_
         AibomDocument,
         ModelArtifactManifest,
         ModelRegistryLifecycleError,
+        NegativeBenchmarkReport,
         PretrainingArchitectureMetadata,
         QatProfileMetadata,
         sign_model_artifact_manifest,
@@ -4835,6 +4836,11 @@ def test_pretraining_promotion_rejects_missing_or_disguised_hybrid_expressivity_
             arch_contract_digest=_hex64("e"),
             tokenizer_digest=tokenizer_digest,
             seed=42,
+            expressivity_class=(
+                None
+                if expressivity_class == ExpressivityClass.OUT_OF_CLASS.value
+                else expressivity_class
+            ),
         )
 
     disguised_manifest = _make_manifest(
@@ -4958,6 +4964,19 @@ def test_pretraining_promotion_rejects_missing_or_disguised_hybrid_expressivity_
         global_agi_validated=False,
     )
 
+    valid_negative_benchmark = NegativeBenchmarkReport(
+        benchmark_id="neg-bench-arch-g1-hybrid-s5-v1",
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        task_family="permutation_composition",
+        permutation_group_order=5,
+        sequence_length=32,
+        measured_accuracy=0.94,
+        chance_baseline=0.0083,
+        claims_permutation_composition=True,
+        has_explicit_external_state=True,
+        unresolved_failure_modes=("external_tool_latency_budget_exceeded_at_seq_len_4096",),
+    )
+
     # 3. Sem expressivity_class -> bloqueado em PretrainingPromotionGate.assert_eligible() e PretrainingModelRegistry.promote()
     missing_expr_bundle = replace(valid_bundle, expressivity_class=None, arch_g1_digest=None)
     with pytest.raises(PretrainingPromotionError) as exc_gate_missing:
@@ -4973,6 +4992,7 @@ def test_pretraining_promotion_rejects_missing_or_disguised_hybrid_expressivity_
             aibom_document=valid_aibom,
             algorithm_card=card_a21,
             gate_evidence_bundle=gate_evidence_bundle,
+            negative_benchmark_report=valid_negative_benchmark,
             now=NOW,
         )
     assert exc_reg_missing.value.reason == REASON_ARCH_G1_MISSING_EXPRESSIVITY_CLASS
@@ -4998,6 +5018,7 @@ def test_pretraining_promotion_rejects_missing_or_disguised_hybrid_expressivity_
                 aibom_document=valid_aibom,
                 algorithm_card=card_a21,
                 gate_evidence_bundle=gate_evidence_bundle,
+                negative_benchmark_report=valid_negative_benchmark,
                 now=NOW,
             )
         assert exc_reg_disguised.value.reason == REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE
@@ -5019,6 +5040,7 @@ def test_pretraining_promotion_rejects_missing_or_disguised_hybrid_expressivity_
             aibom_document=valid_aibom,
             algorithm_card=card_a21,
             gate_evidence_bundle=gate_evidence_bundle,
+            negative_benchmark_report=valid_negative_benchmark,
             now=NOW,
         )
     assert exc_reg_tampered.value.reason == REASON_ARCH_G1_DIGEST_MISMATCH
@@ -5032,6 +5054,7 @@ def test_pretraining_promotion_rejects_missing_or_disguised_hybrid_expressivity_
         aibom_document=valid_aibom,
         algorithm_card=card_a21,
         gate_evidence_bundle=gate_evidence_bundle,
+        negative_benchmark_report=valid_negative_benchmark,
         now=NOW,
     )
     assert promo.model_id == hybrid_manifest.model_id

@@ -18,6 +18,7 @@ Regras invariantes:
 from __future__ import annotations
 
 import hashlib
+import hmac
 import math
 import os
 import re
@@ -126,6 +127,32 @@ FORBIDDEN_PLACEHOLDER_TOKENS: frozenset[str] = frozenset(
 REASON_UNKNOWN_ARTIFACT_PIN_KEYS = "unknown_artifact_pin_keys"
 REASON_UNKNOWN_AIBOM_KEYS = "unknown_aibom_keys"
 REASON_FORBIDDEN_PLACEHOLDER_VALUE = "forbidden_placeholder_value"
+
+EXPRESSIVITY_OUT_OF_CLASS = "OUT_OF_CLASS"
+REASON_MISSING_EXPRESSIVITY_CLASS = "missing_expressivity_class"
+REASON_INVALID_EXPRESSIVITY_CLASS = "invalid_expressivity_class"
+REASON_TC0_PERMUTATION_COMPOSITION_OUT_OF_CLASS = "tc0_permutation_composition_out_of_class"
+REASON_MISSING_NEGATIVE_BENCHMARK_REPORT = "missing_negative_benchmark_report"
+REASON_INVALID_NEGATIVE_BENCHMARK_REPORT = "invalid_negative_benchmark_report"
+REASON_EXPRESSIVITY_CLASS_MISMATCH = "expressivity_class_mismatch"
+REASON_HYBRID_EXPLICIT_STATE_REQUIRED = "hybrid_explicit_state_required"
+REASON_PERMUTATION_COMPOSITION_BENCHMARK_FAILED = "permutation_composition_benchmark_failed"
+ALLOWED_NEGATIVE_BENCHMARK_REPORT_KEYS: frozenset[str] = frozenset(
+    {
+        "benchmark_id",
+        "chance_baseline",
+        "claims_permutation_composition",
+        "classification",
+        "expressivity_class",
+        "has_explicit_external_state",
+        "measured_accuracy",
+        "permutation_group_order",
+        "report_digest",
+        "sequence_length",
+        "task_family",
+        "unresolved_failure_modes",
+    }
+)
 RING0_MTACE_TARGETS: tuple[str, str] = ("H4", "FS")
 RING0_FS_STATES: frozenset[str] = frozenset({"in-flight", "consumed"})
 RING0_FS_ESCALATION_CHAIN: tuple[str, ...] = ("FS", "R6", "H5", "L5", "V1")
@@ -164,6 +191,362 @@ class PretrainingScaleTier(str, Enum):
 ALLOWED_PRETRAINING_SCALE_TIERS: frozenset[str] = frozenset(
     tier.value for tier in PretrainingScaleTier
 )
+
+
+class ExpressivityClass(str, Enum):
+    """Classes teóricas de expressividade arquitetural exigidas no `ModelRegistry` (ARCH-G1/ARCH-G2)."""
+
+    TC0 = "TC0"
+    TC0_SSM_LINEAR = "TC0_SSM_LINEAR"
+    NC1 = "NC1"
+    HYBRID_EXPLICIT_STATE = "HYBRID_EXPLICIT_STATE"
+    OUT_OF_CLASS = "OUT_OF_CLASS"
+
+
+ALLOWED_EXPRESSIVITY_CLASSES: frozenset[str] = frozenset(
+    {
+        ExpressivityClass.TC0.value,
+        ExpressivityClass.TC0_SSM_LINEAR.value,
+        ExpressivityClass.NC1.value,
+        ExpressivityClass.HYBRID_EXPLICIT_STATE.value,
+    }
+)
+
+
+class PermutationCompositionVerdict(str, Enum):
+    """Classificação do gate negativo de composição de permutação (ARCH-G2)."""
+
+    IN_CLASS = "IN_CLASS"
+    OUT_OF_CLASS = "OUT_OF_CLASS"
+
+
+@dataclass(frozen=True)
+class NegativeBenchmarkReport:
+    """Relatório estruturado de benchmark negativo obrigatório na promoção L2 (ARCH-G2).
+
+    Registra explicitamente os modos de falha que a arquitetura não resolve e a
+    avaliação de composição de permutação (ex.: grupo simétrico S_5).
+    """
+
+    benchmark_id: str
+    expressivity_class: ExpressivityClass | str
+    task_family: str
+    permutation_group_order: int
+    sequence_length: int
+    measured_accuracy: float
+    chance_baseline: float
+    claims_permutation_composition: bool = False
+    has_explicit_external_state: bool = False
+    unresolved_failure_modes: tuple[str, ...] = ()
+    classification: PermutationCompositionVerdict | str | None = None
+    report_digest: str | None = None
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Valida em modo fail-closed e serializa o relatório de benchmark negativo."""
+        try:
+            benchmark_id = _require_non_empty_exact_identifier(self.benchmark_id, "benchmark_id")
+            task_family = _require_non_empty_exact_identifier(self.task_family, "task_family")
+            permutation_group_order = _require_strict_pos_int(
+                self.permutation_group_order, "permutation_group_order"
+            )
+            sequence_length = _require_strict_pos_int(self.sequence_length, "sequence_length")
+            claims_perm = _require_bool(
+                self.claims_permutation_composition, "claims_permutation_composition"
+            )
+            has_ext_state = _require_bool(
+                self.has_explicit_external_state, "has_explicit_external_state"
+            )
+        except ModelArtifactManifestError as exc:
+            raise ModelArtifactManifestError(
+                f"NegativeBenchmarkReport inválido: {exc}",
+                reason=REASON_INVALID_NEGATIVE_BENCHMARK_REPORT,
+                invariant=exc.invariant,
+            ) from exc
+
+        parsed_class = parse_expressivity_class(self.expressivity_class, required=True)
+        assert parsed_class is not None
+
+        measured_accuracy = _require_unit_interval_float(
+            self.measured_accuracy, "measured_accuracy"
+        )
+        chance_baseline = _require_unit_interval_float(self.chance_baseline, "chance_baseline")
+
+        if (
+            not isinstance(self.unresolved_failure_modes, (tuple, list))
+            or len(self.unresolved_failure_modes) == 0
+        ):
+            raise ModelArtifactManifestError(
+                "NegativeBenchmarkReport exige ao menos um item em unresolved_failure_modes "
+                "documentando explicitamente o que a arquitetura não resolve.",
+                reason=REASON_INVALID_NEGATIVE_BENCHMARK_REPORT,
+            )
+        cleaned_failures: list[str] = []
+        for idx, item in enumerate(self.unresolved_failure_modes):
+            if not isinstance(item, str) or not item.strip():
+                raise ModelArtifactManifestError(
+                    f"unresolved_failure_modes[{idx}] deve ser string não vazia.",
+                    reason=REASON_INVALID_NEGATIVE_BENCHMARK_REPORT,
+                )
+            try:
+                cleaned = _reject_placeholder_str(item, f"unresolved_failure_modes[{idx}]")
+            except ModelArtifactManifestError as exc:
+                raise ModelArtifactManifestError(
+                    f"NegativeBenchmarkReport contém placeholder proibido: {exc}",
+                    reason=REASON_INVALID_NEGATIVE_BENCHMARK_REPORT,
+                    invariant=exc.invariant,
+                ) from exc
+            if cleaned not in cleaned_failures:
+                cleaned_failures.append(cleaned)
+
+        payload: dict[str, Any] = {
+            "benchmark_id": benchmark_id,
+            "chance_baseline": round(chance_baseline, 6),
+            "claims_permutation_composition": claims_perm,
+            "expressivity_class": parsed_class.value,
+            "has_explicit_external_state": has_ext_state,
+            "measured_accuracy": round(measured_accuracy, 6),
+            "permutation_group_order": permutation_group_order,
+            "sequence_length": sequence_length,
+            "task_family": task_family,
+            "unresolved_failure_modes": cleaned_failures,
+        }
+        if self.classification is not None:
+            parsed_verdict = _parse_permutation_verdict(self.classification)
+            payload["classification"] = parsed_verdict.value
+        return payload
+
+    def compute_report_digest(self) -> str:
+        """Calcula o digest SHA-256 canônico JCS (RFC 8785) do `NegativeBenchmarkReport`."""
+        return sha256_jcs_canonical(self.to_canonical_dict())
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> NegativeBenchmarkReport:
+        """Desserializa e valida um `NegativeBenchmarkReport` (chaves fechadas)."""
+        if not isinstance(data, Mapping):
+            raise ModelArtifactManifestError(
+                "Entrada de NegativeBenchmarkReport deve ser um objeto JSON.",
+                reason=REASON_INVALID_NEGATIVE_BENCHMARK_REPORT,
+            )
+        unknown_keys = sorted(
+            str(key) for key in data.keys() if key not in ALLOWED_NEGATIVE_BENCHMARK_REPORT_KEYS
+        )
+        if unknown_keys:
+            raise ModelArtifactManifestError(
+                f"Chaves desconhecidas proibidas em NegativeBenchmarkReport: {unknown_keys!r}.",
+                reason=REASON_INVALID_NEGATIVE_BENCHMARK_REPORT,
+            )
+        raw_failures = data.get("unresolved_failure_modes", ())
+        failures = tuple(raw_failures) if isinstance(raw_failures, (list, tuple)) else ()
+        report = cls(
+            benchmark_id=data.get("benchmark_id", ""),
+            expressivity_class=data.get("expressivity_class", ""),
+            task_family=data.get("task_family", ""),
+            permutation_group_order=data.get("permutation_group_order", 0),
+            sequence_length=data.get("sequence_length", 0),
+            measured_accuracy=data.get("measured_accuracy", -1.0),
+            chance_baseline=data.get("chance_baseline", -1.0),
+            claims_permutation_composition=data.get("claims_permutation_composition", False),
+            has_explicit_external_state=data.get("has_explicit_external_state", False),
+            unresolved_failure_modes=failures,
+            classification=data.get("classification"),
+            report_digest=data.get("report_digest"),
+        )
+        report.to_canonical_dict()
+        return report
+
+
+@dataclass(frozen=True)
+class PermutationCompositionGateResult:
+    """Resultado auditável do gate de expressividade e composição de permutação (ARCH-G1..G2)."""
+
+    expressivity_class: ExpressivityClass
+    classification: PermutationCompositionVerdict
+    allowed_for_promotion: bool
+    reason: str
+    negative_benchmark_report: NegativeBenchmarkReport
+
+
+def _require_unit_interval_float(value: Any, field_name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ModelArtifactManifestError(
+            f"Campo numérico '{field_name}' inválido: {value!r}.",
+            reason=REASON_INVALID_NEGATIVE_BENCHMARK_REPORT,
+        )
+    fval = float(value)
+    if not math.isfinite(fval) or not (0.0 <= fval <= 1.0):
+        raise ModelArtifactManifestError(
+            f"Campo numérico '{field_name}' deve estar no intervalo finito [0.0, 1.0]: {value!r}.",
+            reason=REASON_INVALID_NEGATIVE_BENCHMARK_REPORT,
+        )
+    return fval
+
+
+def parse_expressivity_class(
+    value: Any,
+    *,
+    required: bool = True,
+) -> ExpressivityClass | None:
+    """Normaliza e valida `expressivity_class` em modo fail-closed (ARCH-G1)."""
+    if value is None:
+        if required:
+            raise ModelArtifactManifestError(
+                "ARCH-G1: campo obrigatório 'expressivity_class' ausente "
+                f"(esperado em {sorted(ALLOWED_EXPRESSIVITY_CLASSES)}).",
+                reason=REASON_MISSING_EXPRESSIVITY_CLASS,
+            )
+        return None
+    if isinstance(value, ExpressivityClass):
+        if value.value in ALLOWED_EXPRESSIVITY_CLASSES:
+            return value
+    elif isinstance(value, str):
+        cleaned = value.strip().upper()
+        if not cleaned:
+            if required:
+                raise ModelArtifactManifestError(
+                    "ARCH-G1: campo obrigatório 'expressivity_class' vazio.",
+                    reason=REASON_MISSING_EXPRESSIVITY_CLASS,
+                )
+            return None
+        if cleaned in ALLOWED_EXPRESSIVITY_CLASSES:
+            for member in ExpressivityClass:
+                if member.value == cleaned:
+                    return member
+    raise ModelArtifactManifestError(
+        f"ARCH-G1: expressivity_class inválido ({value!r}); "
+        f"esperado em {sorted(ALLOWED_EXPRESSIVITY_CLASSES)}.",
+        reason=REASON_INVALID_EXPRESSIVITY_CLASS,
+    )
+
+
+def _parse_permutation_verdict(value: Any) -> PermutationCompositionVerdict:
+    if isinstance(value, PermutationCompositionVerdict):
+        return value
+    if isinstance(value, str):
+        cleaned = value.strip().upper()
+        for member in PermutationCompositionVerdict:
+            if member.value == cleaned:
+                return member
+    raise ModelArtifactManifestError(
+        f"Classificação de composição de permutação inválida: {value!r}.",
+        reason=REASON_INVALID_NEGATIVE_BENCHMARK_REPORT,
+    )
+
+
+def evaluate_permutation_composition_gate(
+    expressivity_class: ExpressivityClass | str | None,
+    negative_benchmark_report: NegativeBenchmarkReport | None,
+) -> PermutationCompositionGateResult:
+    """Executa o gate fail-closed ARCH-G1..G2 de expressividade e composição de permutação.
+
+    Regras invariantes:
+    - Exige `expressivity_class` explícita em `{TC0, NC1, HYBRID_EXPLICIT_STATE}`.
+    - Exige `NegativeBenchmarkReport` estruturado com `unresolved_failure_modes` não vazio.
+    - Arquiteturas com estado externo/ferramentas explícitos devem declarar `HYBRID_EXPLICIT_STATE`.
+    - `TC0` recebe classificação `OUT_OF_CLASS` para composição de permutação; qualquer reivindicação
+      `claims_permutation_composition=True` sob `TC0` (sem estado explícito) bloqueia a promoção.
+    """
+    parsed_class = parse_expressivity_class(expressivity_class, required=True)
+    assert parsed_class is not None
+
+    if negative_benchmark_report is None:
+        raise ModelArtifactManifestError(
+            "ARCH-G2: promoção L2 exige NegativeBenchmarkReport obrigatório.",
+            reason=REASON_MISSING_NEGATIVE_BENCHMARK_REPORT,
+        )
+    if not isinstance(negative_benchmark_report, NegativeBenchmarkReport):
+        raise ModelArtifactManifestError(
+            "ARCH-G2: negative_benchmark_report deve ser instância válida de NegativeBenchmarkReport.",
+            reason=REASON_INVALID_NEGATIVE_BENCHMARK_REPORT,
+        )
+
+    canonical_input = negative_benchmark_report.to_canonical_dict()
+    if negative_benchmark_report.report_digest is not None:
+        declared_digest = _require_non_zero_hex(
+            negative_benchmark_report.report_digest, "report_digest", length=64
+        )
+        computed_input_digest = sha256_jcs_canonical(canonical_input)
+        if not hmac.compare_digest(declared_digest, computed_input_digest):
+            raise ModelArtifactManifestError(
+                "ARCH-G2: report_digest declarado diverge do digest JCS calculado.",
+                reason=REASON_INVALID_NEGATIVE_BENCHMARK_REPORT,
+            )
+
+    report_class = parse_expressivity_class(
+        negative_benchmark_report.expressivity_class, required=True
+    )
+    if report_class is not parsed_class:
+        raise ModelArtifactManifestError(
+            f"ARCH-G1: expressivity_class do NegativeBenchmarkReport ({report_class.value if report_class else None!r}) "
+            f"diverge da classe do modelo ({parsed_class.value!r}).",
+            reason=REASON_EXPRESSIVITY_CLASS_MISMATCH,
+        )
+
+    if (
+        negative_benchmark_report.has_explicit_external_state
+        and parsed_class is not ExpressivityClass.HYBRID_EXPLICIT_STATE
+    ):
+        raise ModelArtifactManifestError(
+            f"ARCH-G1: modelo com estado externo explícito/ferramentas não pode ser classificado como "
+            f"{parsed_class.value!r}; declare {ExpressivityClass.HYBRID_EXPLICIT_STATE.value!r}.",
+            reason=REASON_HYBRID_EXPLICIT_STATE_REQUIRED,
+        )
+    if (
+        parsed_class is ExpressivityClass.HYBRID_EXPLICIT_STATE
+        and not negative_benchmark_report.has_explicit_external_state
+    ):
+        raise ModelArtifactManifestError(
+            "ARCH-G1: classe HYBRID_EXPLICIT_STATE exige has_explicit_external_state=True.",
+            reason=REASON_HYBRID_EXPLICIT_STATE_REQUIRED,
+        )
+
+    if parsed_class in (ExpressivityClass.TC0, ExpressivityClass.TC0_SSM_LINEAR):
+        classification = PermutationCompositionVerdict.OUT_OF_CLASS
+        if negative_benchmark_report.classification is not None:
+            declared_verdict = _parse_permutation_verdict(negative_benchmark_report.classification)
+            if declared_verdict is not PermutationCompositionVerdict.OUT_OF_CLASS:
+                raise ModelArtifactManifestError(
+                    "ARCH-G2: arquitetura TC0 não pode declarar classificação IN_CLASS para "
+                    "composição de permutação (classificação obrigatória: OUT_OF_CLASS).",
+                    reason=REASON_TC0_PERMUTATION_COMPOSITION_OUT_OF_CLASS,
+                )
+        allowed = not negative_benchmark_report.claims_permutation_composition
+        reason = (
+            "tc0_out_of_class_acknowledged"
+            if allowed
+            else REASON_TC0_PERMUTATION_COMPOSITION_OUT_OF_CLASS
+        )
+    else:
+        if negative_benchmark_report.measured_accuracy <= negative_benchmark_report.chance_baseline:
+            classification = PermutationCompositionVerdict.OUT_OF_CLASS
+            allowed = not negative_benchmark_report.claims_permutation_composition
+            reason = (
+                "empirical_out_of_class_acknowledged"
+                if allowed
+                else REASON_PERMUTATION_COMPOSITION_BENCHMARK_FAILED
+            )
+        else:
+            classification = PermutationCompositionVerdict.IN_CLASS
+            allowed = True
+            reason = "permutation_composition_in_class_verified"
+
+    normalized_without_digest = replace(
+        negative_benchmark_report,
+        expressivity_class=parsed_class,
+        classification=classification,
+        unresolved_failure_modes=tuple(canonical_input["unresolved_failure_modes"]),
+        report_digest=None,
+    )
+    persisted_report = replace(
+        normalized_without_digest,
+        report_digest=normalized_without_digest.compute_report_digest(),
+    )
+    return PermutationCompositionGateResult(
+        expressivity_class=parsed_class,
+        classification=classification,
+        allowed_for_promotion=allowed,
+        reason=reason,
+        negative_benchmark_report=persisted_report,
+    )
 
 
 class ModelArtifactManifestError(ValueError):
@@ -736,6 +1119,7 @@ class ModelArtifactManifest:
     seed: int
     provenance: ArtifactProvenanceBlock | None = None
     harness: HarnessArtifactBlock | None = None
+    expressivity_class: ExpressivityClass | str | None = None
     schema_version: str = MODEL_ARTIFACT_MANIFEST_SCHEMA_VERSION
     signature_label: str | CryptoSignatureLabel = MODEL_ARTIFACT_SIGNATURE_LABEL
 
@@ -811,6 +1195,10 @@ class ModelArtifactManifest:
                     reason="invalid_harness_artifact_block",
                 )
             payload["harness"] = self.harness.to_canonical_dict()
+        if self.expressivity_class is not None:
+            parsed_expr = parse_expressivity_class(self.expressivity_class, required=True)
+            assert parsed_expr is not None
+            payload["expressivity_class"] = parsed_expr.value
         return payload
 
     def compute_manifest_digest(self) -> str:
@@ -1372,6 +1760,9 @@ class ModelPromotionRecord:
     aibom_digest: str | None = None
     algorithm_card_digest: str | None = None
     derived_epistemic_state: str | None = None
+    expressivity_class: str | None = None
+    permutation_composition_classification: str | None = None
+    negative_benchmark_digest: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1384,6 +1775,7 @@ class ResolvedModelArtifact:
     weights_sha256: str
     manifest_digest: str
     verified: bool = True
+    negative_benchmark_report: NegativeBenchmarkReport | None = None
 
 
 @runtime_checkable
@@ -1413,6 +1805,7 @@ class ModelRegistryLifecycleAdapter(Protocol):
         aibom_document: AibomDocument | None = None,
         algorithm_card: Any | None = None,
         gate_evidence_bundle: Any | None = None,
+        negative_benchmark_report: NegativeBenchmarkReport | None = None,
         gate_kwargs: Mapping[str, Any] | None = None,
         now: int | None = None,
     ) -> ModelPromotionRecord:
@@ -1438,8 +1831,11 @@ __all__ = [
     "ALLOWED_AIBOM_DOCUMENT_KEYS",
     "ALLOWED_AI_ARTIFACT_KINDS",
     "ALLOWED_AI_ARTIFACT_PIN_KEYS",
+    "ALLOWED_EXPRESSIVITY_CLASSES",
+    "ALLOWED_NEGATIVE_BENCHMARK_REPORT_KEYS",
     "ALLOWED_PRETRAINING_SCALE_TIERS",
     "ALLOWED_QAT_SCHEMES",
+    "EXPRESSIVITY_OUT_OF_CLASS",
     "FORBIDDEN_MUTABLE_MODEL_ALIASES",
     "FORBIDDEN_PLACEHOLDER_TOKENS",
     "GOV2_TARGETS",
@@ -1448,7 +1844,15 @@ __all__ = [
     "MODEL_ARTIFACT_SIGNATURE_ALGORITHM",
     "MODEL_ARTIFACT_SIGNATURE_DOMAIN",
     "MODEL_ARTIFACT_SIGNATURE_LABEL",
+    "REASON_EXPRESSIVITY_CLASS_MISMATCH",
     "REASON_FORBIDDEN_PLACEHOLDER_VALUE",
+    "REASON_HYBRID_EXPLICIT_STATE_REQUIRED",
+    "REASON_INVALID_EXPRESSIVITY_CLASS",
+    "REASON_INVALID_NEGATIVE_BENCHMARK_REPORT",
+    "REASON_MISSING_EXPRESSIVITY_CLASS",
+    "REASON_MISSING_NEGATIVE_BENCHMARK_REPORT",
+    "REASON_PERMUTATION_COMPOSITION_BENCHMARK_FAILED",
+    "REASON_TC0_PERMUTATION_COMPOSITION_OUT_OF_CLASS",
     "REASON_UNKNOWN_AIBOM_KEYS",
     "REASON_UNKNOWN_ARTIFACT_PIN_KEYS",
     "REQUIRED_ATTENTION_TYPE",
@@ -1461,6 +1865,7 @@ __all__ = [
     "AiArtifactPin",
     "AibomDocument",
     "ArtifactProvenanceBlock",
+    "ExpressivityClass",
     "HarnessArtifactBlock",
     "ModelArtifactManifest",
     "ModelArtifactManifestError",
@@ -1468,6 +1873,9 @@ __all__ = [
     "ModelPromotionRecord",
     "ModelRegistryLifecycleAdapter",
     "ModelRegistryLifecycleError",
+    "NegativeBenchmarkReport",
+    "PermutationCompositionGateResult",
+    "PermutationCompositionVerdict",
     "PretrainingArchitectureMetadata",
     "PretrainingScaleTier",
     "QatProfileMetadata",
@@ -1476,7 +1884,9 @@ __all__ = [
     "assert_not_pickle_artifact",
     "assert_not_pickle_file",
     "compute_weights_sha256",
+    "evaluate_permutation_composition_gate",
     "is_mutable_model_alias",
+    "parse_expressivity_class",
     "sign_model_artifact_manifest",
     "validate_manifest_portable_artifacts",
     "verify_model_artifact_manifest",

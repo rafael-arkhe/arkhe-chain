@@ -33,6 +33,7 @@ from arkhe_runtime.experiment_contract import (
 from arkhe_runtime.model_artifact_manifest import (
     FORBIDDEN_PLACEHOLDER_TOKENS,
     REASON_FORBIDDEN_PLACEHOLDER_VALUE,
+    ExpressivityClass,
 )
 
 PRETRAINING_ARCH_CONTRACT_SCHEMA_VERSION = "arkhe.f1.pretraining-arch-contract.v1"
@@ -102,16 +103,6 @@ DISGUISED_PURE_EXPRESSIVITY_MARKERS: tuple[str, ...] = (
     "enhanced ssm",
     "super ssm",
 )
-
-
-class ExpressivityClass(str, Enum):
-    """Classe teórica de expressividade arquitetural exigida pelo portão ARCH-G1/ARCH-G2."""
-
-    TC0 = "TC0"
-    TC0_SSM_LINEAR = "TC0_SSM_LINEAR"
-    NC1 = "NC1"
-    HYBRID_EXPLICIT_STATE = "HYBRID_EXPLICIT_STATE"
-    OUT_OF_CLASS = "OUT_OF_CLASS"
 
 
 ALLOWED_EXPRESSIVITY_CLASS_VALUES: frozenset[str] = frozenset(
