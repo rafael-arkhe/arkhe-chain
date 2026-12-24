@@ -97,9 +97,9 @@ pub struct FederationConfig {
     pub fleet_ood_reporter: Option<FleetOodReporterConfig>,
     /// Budget global de SLA (ms) para revogação em cascata Seam S7 (padrão 500 ms federado; configurável para 100 ms físico).
     pub cascade_revocation_sla_ms: u64,
-    /// Identidade criptográfica atestada da instância local propagada em provas L9/L10.
+    /// Identidade de workload atestada da instância local (obrigatória em produção).
     pub local_workload_identity: Option<WorkloadIdentityBinding>,
-    /// Lista explícita de cargas de trabalho confiáveis aceitas em modo fail-closed.
+    /// Lista fechada de identidades de workload confiáveis aceitas pelo hub em modo fail-closed.
     pub trusted_workloads: Vec<WorkloadIdentityBinding>,
 }
 
@@ -254,6 +254,136 @@ pub const DEFAULT_MAX_ACAL_CALIBRATION_ERROR_E6: u64 = 150_000;
 /// Limiar padrão de divergência de calibração anti-mimetismo entre instâncias da frota (`100_000` = 10%).
 pub const DEFAULT_MAX_CROSS_INSTANCE_CALIBRATION_DIVERGENCE_E6: u64 = 100_000;
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkloadIdentityBindingJson {
+    workload_id: String,
+    binary_sha256: String,
+    trusted_base_manifest_digest: String,
+    compiler_version: String,
+}
+
+fn decode_non_zero_digest_hex(field: &str, raw: &str) -> Result<Vec<u8>, String> {
+    let trimmed = raw.trim();
+    let hex_part = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if hex_part.len() != 64 {
+        return Err(format!(
+            "FAIL_CLOSED: {field} deve ter 32 bytes (64 caracteres hex), recebido {} caracteres",
+            hex_part.len()
+        ));
+    }
+    let bytes =
+        hex::decode(hex_part).map_err(|e| format!("FAIL_CLOSED: hex inválido em {field}: {e}"))?;
+    let arr: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| format!("FAIL_CLOSED: {field} deve ter exatamente 32 bytes"))?;
+    if arr == [0u8; 32] {
+        return Err(format!(
+            "FAIL_CLOSED: {field} não pode ser um digest todo-zero ([0u8; 32])"
+        ));
+    }
+    Ok(arr.to_vec())
+}
+
+pub(crate) fn validate_production_workload_binding(
+    kind: &'static str,
+    binding: &WorkloadIdentityBinding,
+) -> Result<(), String> {
+    validate_workload_identity_binding(kind, Some(binding))
+        .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+    let compiler = binding.compiler_version.trim();
+    if compiler.to_ascii_lowercase().starts_with("rustc-pkg-") {
+        return Err(format!(
+            "FAIL_CLOSED: {kind} rejeita compiler_version sintético '{compiler}' em produção"
+        ));
+    }
+    Ok(())
+}
+
+impl WorkloadIdentityBindingJson {
+    fn into_validated_binding(self, kind: &'static str) -> Result<WorkloadIdentityBinding, String> {
+        let binding = WorkloadIdentityBinding {
+            workload_id: self.workload_id.trim().to_string(),
+            binary_sha256: decode_non_zero_digest_hex("binary_sha256", &self.binary_sha256)?,
+            trusted_base_manifest_digest: decode_non_zero_digest_hex(
+                "trusted_base_manifest_digest",
+                &self.trusted_base_manifest_digest,
+            )?,
+            compiler_version: self.compiler_version.trim().to_string(),
+        };
+        validate_production_workload_binding(kind, &binding)?;
+        Ok(binding)
+    }
+}
+
+fn read_json_or_file_env(json_var: &str, file_var: &str) -> Result<String, String> {
+    let json_val = env::var(json_var).ok();
+    let file_val = env::var(file_var).ok();
+    let has_json = json_val.as_deref().is_some_and(|v| !v.trim().is_empty());
+    let has_file = file_val.as_deref().is_some_and(|v| !v.trim().is_empty());
+    if has_json && has_file {
+        return Err(format!(
+            "FAIL_CLOSED: defina apenas {json_var} ou {file_var}, nunca ambos simultaneamente"
+        ));
+    }
+    if let Some(raw) = json_val {
+        if raw.trim().is_empty() {
+            return Err(format!("FAIL_CLOSED: {json_var} não pode ser vazio"));
+        }
+        return Ok(raw);
+    }
+    if let Some(path) = file_val {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return Err(format!("FAIL_CLOSED: {file_var} não pode ser vazio"));
+        }
+        let content = std::fs::read_to_string(trimmed)
+            .map_err(|e| format!("FAIL_CLOSED: falha ao ler {file_var} ({trimmed}): {e}"))?;
+        if content.trim().is_empty() {
+            return Err(format!(
+                "FAIL_CLOSED: arquivo {file_var} ({trimmed}) está vazio"
+            ));
+        }
+        return Ok(content);
+    }
+    Err(format!(
+        "FAIL_CLOSED: {json_var} (ou {file_var}) é obrigatório para atestação de workload em produção"
+    ))
+}
+
+fn load_local_workload_identity_from_env() -> Result<WorkloadIdentityBinding, String> {
+    let raw = read_json_or_file_env(
+        "ARKHE_FEDERATION_WORKLOAD_IDENTITY_JSON",
+        "ARKHE_FEDERATION_WORKLOAD_IDENTITY_FILE",
+    )?;
+    let parsed: WorkloadIdentityBindingJson = serde_json::from_str(&raw).map_err(|e| {
+        format!("FAIL_CLOSED: JSON inválido em ARKHE_FEDERATION_WORKLOAD_IDENTITY_JSON: {e}")
+    })?;
+    parsed.into_validated_binding("FederationConfig.local_workload_identity")
+}
+
+fn load_trusted_workloads_from_env() -> Result<Vec<WorkloadIdentityBinding>, String> {
+    let raw = read_json_or_file_env(
+        "ARKHE_FEDERATION_TRUSTED_WORKLOADS_JSON",
+        "ARKHE_FEDERATION_TRUSTED_WORKLOADS_FILE",
+    )?;
+    let parsed: Vec<WorkloadIdentityBindingJson> = serde_json::from_str(&raw).map_err(|e| {
+        format!("FAIL_CLOSED: JSON inválido em ARKHE_FEDERATION_TRUSTED_WORKLOADS_JSON: {e}")
+    })?;
+    if parsed.is_empty() {
+        return Err(
+            "FAIL_CLOSED: ARKHE_FEDERATION_TRUSTED_WORKLOADS_JSON deve conter ao menos um workload confiável".into(),
+        );
+    }
+    parsed
+        .into_iter()
+        .map(|entry| entry.into_validated_binding("FederationConfig.trusted_workloads"))
+        .collect()
+}
+
 fn decode_verifying_key_env(var: &str) -> Result<VerifyingKey, String> {
     let raw =
         env::var(var).map_err(|_| format!("FAIL_CLOSED: {var} is required for federation"))?;
@@ -275,140 +405,6 @@ fn decode_signing_key_env(var: &str) -> Result<SigningKey, String> {
         .try_into()
         .map_err(|_| format!("FAIL_CLOSED: {var} must be 32 bytes (64 hex chars)"))?;
     Ok(SigningKey::from_bytes(&arr))
-}
-
-/// Prefixo reservado de placeholder sintético proibido em atestações de produção.
-const SYNTHETIC_COMPILER_VERSION_PREFIX: &str = "rustc-pkg-";
-
-/// Esquema JSON fechado (`deny_unknown_fields`) para carga de [`WorkloadIdentityBinding`]
-/// via variáveis de ambiente de produção (`ARKHE_FEDERATION_WORKLOAD_IDENTITY_*` e
-/// `ARKHE_FEDERATION_TRUSTED_WORKLOADS_*`).
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WorkloadIdentityBindingJson {
-    workload_id: String,
-    binary_sha256: String,
-    trusted_base_manifest_digest: String,
-    compiler_version: String,
-}
-
-fn decode_non_zero_hex32(field: &str, raw: &str) -> Result<[u8; 32], String> {
-    let trimmed = raw.trim();
-    let hex_part = trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"))
-        .unwrap_or(trimmed);
-    let bytes =
-        hex::decode(hex_part).map_err(|e| format!("FAIL_CLOSED: hex inválido em {field}: {e}"))?;
-    let arr: [u8; 32] = bytes
-        .try_into()
-        .map_err(|_| format!("FAIL_CLOSED: {field} deve ter 32 bytes (64 caracteres hex)"))?;
-    if arr == [0u8; 32] {
-        return Err(format!(
-            "FAIL_CLOSED: {field} não pode ser nulo ([0u8; 32])"
-        ));
-    }
-    Ok(arr)
-}
-
-fn validate_attested_workload_identity_binding(
-    kind: &'static str,
-    binding: &WorkloadIdentityBinding,
-) -> Result<(), String> {
-    validate_workload_identity_binding(kind, Some(binding))
-        .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
-    if binding
-        .compiler_version
-        .trim()
-        .starts_with(SYNTHETIC_COMPILER_VERSION_PREFIX)
-    {
-        return Err(format!(
-            "FAIL_CLOSED: {kind} rejeita compiler_version sintético/placeholder '{}' (prefixo '{}' proibido em produção)",
-            binding.compiler_version, SYNTHETIC_COMPILER_VERSION_PREFIX
-        ));
-    }
-    Ok(())
-}
-
-impl WorkloadIdentityBindingJson {
-    fn try_into_proto(self, kind: &'static str) -> Result<WorkloadIdentityBinding, String> {
-        let workload_id = self.workload_id.trim().to_string();
-        let binary_sha256 = decode_non_zero_hex32("binary_sha256", &self.binary_sha256)?.to_vec();
-        let trusted_base_manifest_digest = decode_non_zero_hex32(
-            "trusted_base_manifest_digest",
-            &self.trusted_base_manifest_digest,
-        )?
-        .to_vec();
-        let compiler_version = self.compiler_version.trim().to_string();
-        let binding = WorkloadIdentityBinding {
-            workload_id,
-            binary_sha256,
-            trusted_base_manifest_digest,
-            compiler_version,
-        };
-        validate_attested_workload_identity_binding(kind, &binding)?;
-        Ok(binding)
-    }
-}
-
-fn read_required_json_env_or_file(json_var: &str, file_var: &str) -> Result<String, String> {
-    let json_val = env::var(json_var)
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty());
-    let file_val = env::var(file_var)
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty());
-
-    match (json_val, file_val) {
-        (Some(_), Some(_)) => Err(format!(
-            "FAIL_CLOSED: defina apenas {json_var} ou {file_var}, nunca ambos simultaneamente"
-        )),
-        (Some(raw), None) => Ok(raw),
-        (None, Some(path)) => {
-            let contents = std::fs::read_to_string(&path)
-                .map_err(|e| format!("FAIL_CLOSED: falha ao ler {file_var} ({path}): {e}"))?;
-            if contents.trim().is_empty() {
-                return Err(format!("FAIL_CLOSED: {file_var} ({path}) está vazio"));
-            }
-            Ok(contents)
-        }
-        (None, None) => Err(format!(
-            "FAIL_CLOSED: {json_var} (ou {file_var}) é obrigatório para atestação de workload em produção"
-        )),
-    }
-}
-
-fn load_local_workload_identity_from_env() -> Result<WorkloadIdentityBinding, String> {
-    let raw = read_required_json_env_or_file(
-        "ARKHE_FEDERATION_WORKLOAD_IDENTITY_JSON",
-        "ARKHE_FEDERATION_WORKLOAD_IDENTITY_FILE",
-    )?;
-    let parsed: WorkloadIdentityBindingJson = serde_json::from_str(&raw).map_err(|e| {
-        format!("FAIL_CLOSED: JSON inválido em ARKHE_FEDERATION_WORKLOAD_IDENTITY_JSON: {e}")
-    })?;
-    parsed.try_into_proto("local_workload_identity")
-}
-
-fn load_trusted_workloads_from_env() -> Result<Vec<WorkloadIdentityBinding>, String> {
-    let raw = read_required_json_env_or_file(
-        "ARKHE_FEDERATION_TRUSTED_WORKLOADS_JSON",
-        "ARKHE_FEDERATION_TRUSTED_WORKLOADS_FILE",
-    )?;
-    let parsed: Vec<WorkloadIdentityBindingJson> = serde_json::from_str(&raw).map_err(|e| {
-        format!("FAIL_CLOSED: JSON inválido em ARKHE_FEDERATION_TRUSTED_WORKLOADS_JSON: {e}")
-    })?;
-    if parsed.is_empty() {
-        return Err(
-            "FAIL_CLOSED: ARKHE_FEDERATION_TRUSTED_WORKLOADS_JSON deve conter ao menos um WorkloadIdentityBinding"
-                .into(),
-        );
-    }
-    parsed
-        .into_iter()
-        .map(|entry| entry.try_into_proto("trusted_workloads"))
-        .collect()
 }
 
 impl FederationConfig {
@@ -540,41 +536,48 @@ impl FederationConfig {
             ));
         }
         if let Some(ref local) = self.local_workload_identity {
-            validate_attested_workload_identity_binding("local_workload_identity", local)
+            validate_production_workload_binding("FederationConfig.local_workload_identity", local)
                 .map_err(FederationError::InvalidConfig)?;
         }
-        for entry in &self.trusted_workloads {
-            validate_attested_workload_identity_binding("trusted_workloads", entry)
+        for workload in &self.trusted_workloads {
+            validate_production_workload_binding("FederationConfig.trusted_workloads", workload)
                 .map_err(FederationError::InvalidConfig)?;
         }
         Ok(())
     }
 
-    /// Valida em modo fail-closed os contratos de atestação de workload exigidos em produção:
-    /// - `local_workload_identity` presente, válido via `validate_workload_identity_binding` e sem
-    ///   placeholder sintético `rustc-pkg-*`;
-    /// - `trusted_workloads` não vazio e com todas as entradas válidas e sem placeholder sintético;
+    /// Valida em modo fail-closed a atestação de workload obrigatória para execução em produção.
+    ///
+    /// Exige:
+    /// - `local_workload_identity` presente, válido e sem `compiler_version` sintético (`rustc-pkg-*`);
+    /// - `trusted_workloads` não vazio, com todas as entradas válidas;
     /// - `local_workload_identity` contido explicitamente na allowlist `trusted_workloads`.
     pub fn validate_production_workload_attestation(
         &self,
     ) -> Result<(&WorkloadIdentityBinding, &[WorkloadIdentityBinding]), String> {
         let local = self.local_workload_identity.as_ref().ok_or_else(|| {
-            "FAIL_CLOSED: local_workload_identity é obrigatório em produção (fallback sintético desabilitado)"
+            "FAIL_CLOSED: local_workload_identity é obrigatório em produção (sem fallback sintético)"
                 .to_string()
         })?;
-        validate_attested_workload_identity_binding("local_workload_identity", local)?;
+        validate_production_workload_binding("FederationConfig.local_workload_identity", local)?;
         if self.trusted_workloads.is_empty() {
-            return Err("FAIL_CLOSED: trusted_workloads não pode ser vazio em produção".into());
+            return Err(
+                "FAIL_CLOSED: trusted_workloads não pode ser vazio em produção".to_string(),
+            );
         }
-        for entry in &self.trusted_workloads {
-            validate_attested_workload_identity_binding("trusted_workloads", entry)?;
+        for workload in &self.trusted_workloads {
+            validate_production_workload_binding("FederationConfig.trusted_workloads", workload)?;
         }
         validate_workload_identity_against_trusted(
-            "local_workload_identity",
+            "FederationConfig.local_workload_identity",
             Some(local),
             &self.trusted_workloads,
         )
-        .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+        .map_err(|e| {
+            format!(
+                "FAIL_CLOSED: local_workload_identity não pertence à allowlist trusted_workloads: {e}"
+            )
+        })?;
         Ok((local, self.trusted_workloads.as_slice()))
     }
 
@@ -799,6 +802,8 @@ impl FederationConfig {
 
         let seam_s7 = SeamS7PublisherConfig::from_env()?;
         let fleet_ood_reporter = FleetOodReporterConfig::from_env()?;
+        let local_workload_identity = load_local_workload_identity_from_env()?;
+        let trusted_workloads = load_trusted_workloads_from_env()?;
         let cascade_revocation_sla_ms = match env::var("ARKHE_CASCADE_REVOCATION_SLA_MS") {
             Ok(raw) if !raw.trim().is_empty() => {
                 let parsed = raw.trim().parse::<u64>().map_err(|e| {
@@ -814,8 +819,6 @@ impl FederationConfig {
             }
             _ => DEFAULT_CASCADE_REVOCATION_SLA_MS,
         };
-        let local_workload_identity = Some(load_local_workload_identity_from_env()?);
-        let trusted_workloads = load_trusted_workloads_from_env()?;
         let quorum_n = regional_hubs.len();
         let cfg = Self {
             instance_id,
@@ -836,7 +839,7 @@ impl FederationConfig {
             seam_s7,
             fleet_ood_reporter,
             cascade_revocation_sla_ms,
-            local_workload_identity,
+            local_workload_identity: Some(local_workload_identity),
             trusted_workloads,
         };
         cfg.validate().map_err(|e| e.to_string())?;
@@ -1213,5 +1216,153 @@ impl Default for EffectProfile {
             resource_delta_e6: 100_000,
             blast_radius_bps: 500,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_valid_binding(id: &str) -> WorkloadIdentityBinding {
+        WorkloadIdentityBinding {
+            workload_id: id.into(),
+            binary_sha256: vec![0xaa; 32],
+            trusted_base_manifest_digest: vec![0xbb; 32],
+            compiler_version: "rustc-1.100.1".into(),
+        }
+    }
+
+    #[test]
+    fn workload_identity_json_rejects_unknown_fields_zero_digests_and_synthetic_compiler() {
+        let valid_json = format!(
+            r#"{{"workload_id":"arkhe-runtime:prod-1","binary_sha256":"{}","trusted_base_manifest_digest":"{}","compiler_version":"rustc-1.100.1"}}"#,
+            hex::encode([0x11u8; 32]),
+            hex::encode([0x22u8; 32]),
+        );
+        let parsed: WorkloadIdentityBindingJson =
+            serde_json::from_str(&valid_json).expect("JSON válido deve desserializar");
+        let binding = parsed
+            .into_validated_binding("test")
+            .expect("binding válido deve ser aceito");
+        assert_eq!(binding.workload_id, "arkhe-runtime:prod-1");
+        assert_eq!(binding.binary_sha256, vec![0x11u8; 32]);
+        assert_eq!(binding.trusted_base_manifest_digest, vec![0x22u8; 32]);
+        assert_eq!(binding.compiler_version, "rustc-1.100.1");
+
+        // Campo desconhecido deve ser rejeitado por #[serde(deny_unknown_fields)].
+        let unknown_field_json = format!(
+            r#"{{"workload_id":"arkhe-runtime:prod-1","binary_sha256":"{}","trusted_base_manifest_digest":"{}","compiler_version":"rustc-1.100.1","extra":"nope"}}"#,
+            hex::encode([0x11u8; 32]),
+            hex::encode([0x22u8; 32]),
+        );
+        assert!(
+            serde_json::from_str::<WorkloadIdentityBindingJson>(&unknown_field_json).is_err(),
+            "campo desconhecido deve falhar fechado em esquema fechado"
+        );
+
+        // Digest todo-zero deve falhar fechado.
+        let zero_digest_json = format!(
+            r#"{{"workload_id":"arkhe-runtime:prod-1","binary_sha256":"{}","trusted_base_manifest_digest":"{}","compiler_version":"rustc-1.100.1"}}"#,
+            hex::encode([0x00u8; 32]),
+            hex::encode([0x22u8; 32]),
+        );
+        let zero_parsed: WorkloadIdentityBindingJson =
+            serde_json::from_str(&zero_digest_json).unwrap();
+        assert!(
+            zero_parsed.into_validated_binding("test").is_err(),
+            "binary_sha256 todo-zero deve falhar fechado"
+        );
+
+        // Placeholder sintético rustc-pkg-* deve falhar fechado.
+        let synthetic_json = format!(
+            r#"{{"workload_id":"arkhe-runtime:prod-1","binary_sha256":"{}","trusted_base_manifest_digest":"{}","compiler_version":"rustc-pkg-0.1.0"}}"#,
+            hex::encode([0x11u8; 32]),
+            hex::encode([0x22u8; 32]),
+        );
+        let synthetic_parsed: WorkloadIdentityBindingJson =
+            serde_json::from_str(&synthetic_json).unwrap();
+        let err = synthetic_parsed
+            .into_validated_binding("test")
+            .expect_err("compiler_version rustc-pkg-* deve falhar fechado");
+        assert!(err.contains("FAIL_CLOSED") && err.contains("rustc-pkg-"));
+    }
+
+    #[test]
+    fn validate_production_workload_attestation_enforces_membership_and_non_empty() {
+        let sk = SigningKey::from_bytes(&[0x42u8; 32]);
+        let vk = sk.verifying_key();
+        let base_cfg = || FederationConfig {
+            instance_id: "prod-1".into(),
+            region_id: "sa-east-1".into(),
+            regional_hubs: vec![RegionalHubEndpoint {
+                hub_id: "hub-0".into(),
+                region_id: "sa-east-1".into(),
+                cognition_url: "https://127.0.0.1:50051".into(),
+                cognition_server_domain: "cognition.arkhe.local".into(),
+                cognition_verifying_key: vk,
+                verifier_url: "https://127.0.0.1:50052".into(),
+                verifier_server_domain: "verifier.arkhe.local".into(),
+                verifier_verifying_key: vk,
+                evidence_anchor: None,
+                quarantine_url: None,
+                quarantine_server_domain: None,
+                hub_verifying_key: vk,
+            }],
+            quorum_k: 1,
+            quorum_n: 1,
+            trusted_quarantine_signers: vec![vk],
+            gateway_verifying_key: vk,
+            runtime_signing_key: sk.clone(),
+            mtls: MtlsMaterials {
+                ca_cert_pem: b"ca".to_vec(),
+                cert_pem: b"cert".to_vec(),
+                key_pem: b"key".to_vec(),
+            },
+            tenant_id: "tenant-prod".into(),
+            rpc_timeout: Duration::from_secs(2),
+            quarantine_listen_addr: None,
+            quarantine_allowed_peers: vec![],
+            correlated_audit_path: None,
+            emergent_policy_budget: EmergentPolicyBudget::default(),
+            seam_s7: None,
+            fleet_ood_reporter: None,
+            cascade_revocation_sla_ms: DEFAULT_CASCADE_REVOCATION_SLA_MS,
+            local_workload_identity: None,
+            trusted_workloads: vec![],
+        };
+
+        // 1. Ausente -> Err
+        let cfg_missing = base_cfg();
+        assert!(cfg_missing
+            .validate_production_workload_attestation()
+            .is_err());
+
+        // 2. local presente mas trusted_workloads vazio -> Err
+        let mut cfg_empty_trusted = base_cfg();
+        cfg_empty_trusted.local_workload_identity =
+            Some(sample_valid_binding("arkhe-runtime:prod-1"));
+        assert!(cfg_empty_trusted
+            .validate_production_workload_attestation()
+            .is_err());
+
+        // 3. local fora da allowlist trusted_workloads -> Err
+        let mut cfg_unlisted = base_cfg();
+        cfg_unlisted.local_workload_identity = Some(sample_valid_binding("arkhe-runtime:prod-1"));
+        cfg_unlisted.trusted_workloads = vec![sample_valid_binding("arkhe-runtime:other")];
+        assert!(cfg_unlisted
+            .validate_production_workload_attestation()
+            .is_err());
+
+        // 4. local presente e contido em trusted_workloads -> Ok
+        let mut cfg_valid = base_cfg();
+        let local = sample_valid_binding("arkhe-runtime:prod-1");
+        let peer = sample_valid_binding("arkhe-runtime:prod-2");
+        cfg_valid.local_workload_identity = Some(local.clone());
+        cfg_valid.trusted_workloads = vec![local.clone(), peer];
+        let (got_local, got_trusted) = cfg_valid
+            .validate_production_workload_attestation()
+            .expect("configuração atestada válida deve passar");
+        assert_eq!(got_local, &local);
+        assert_eq!(got_trusted.len(), 2);
     }
 }

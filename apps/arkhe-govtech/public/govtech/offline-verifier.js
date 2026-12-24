@@ -262,6 +262,8 @@ export function initOfflineVerifier(doc = typeof document !== 'undefined' ? docu
   button.addEventListener('click', async () => {
     if (button.disabled) return;
     button.disabled = true;
+    fileInput.disabled = true;
+    checkpointInput.disabled = true;
     button.setAttribute('aria-busy', 'true');
     result.setAttribute('aria-busy', 'true');
     result.className = '';
@@ -296,6 +298,8 @@ export function initOfflineVerifier(doc = typeof document !== 'undefined' ? docu
       result.textContent = `Falha: ${sanitizeVerifierError(error)}`;
     } finally {
       button.disabled = false;
+      fileInput.disabled = false;
+      checkpointInput.disabled = false;
       button.setAttribute('aria-busy', 'false');
       result.setAttribute('aria-busy', 'false');
     }
