@@ -26,7 +26,6 @@ em alinhamento com `docs/AGI-OBSERVATORY-F0-BASELINE.md` (§6–§10, `F0-I01..F
 from __future__ import annotations
 
 import hashlib
-import json
 import math
 import re
 import time
@@ -89,6 +88,12 @@ from arkhe_runtime.experiment_contract import (
     ForecastRecord,
     ScopeAuthorityViolationError,
     VerdictRecord,
+)
+from arkhe_runtime.experiment_contract import (
+    jcs_canonical_bytes as jcs_canonical_bytes,
+)
+from arkhe_runtime.experiment_contract import (
+    sha256_jcs_canonical as sha256_jcs_canonical,
 )
 from arkhe_runtime.isoflop_scaling_fitter import (
     DEFAULT_ISOFLOP_MAX_PREDICTION_ERROR_PCT,
@@ -2121,7 +2126,7 @@ class EffectLedgerTransitionRecord:
             "schema_version": self.schema_version,
             "to_state": self.to_state.value,
         }
-        return json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        return jcs_canonical_bytes(payload).decode("utf-8")
 
     def to_aaca_provenance_dict(self) -> dict[str, Any]:
         """Exporta envelope de auditoria Seam S6 vinculando a transição canônica aos digests AACA."""
@@ -2747,7 +2752,7 @@ def canonical_effect_ledger_schema_json() -> str:
         "states": [s.value for s in CANONICAL_EFFECT_STATES],
         "transitions": [[src.value, dst.value] for src, dst in CANONICAL_EFFECT_TRANSITIONS],
     }
-    return json.dumps(manifest, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return jcs_canonical_bytes(manifest).decode("utf-8")
 
 
 def canonical_effect_ledger_schema_digest() -> str:
