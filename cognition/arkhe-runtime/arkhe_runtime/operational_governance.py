@@ -1323,6 +1323,132 @@ class InnerProbingProtocol(Protocol):
         ...
 
 
+class DeterministicInnerProbeEvaluator:
+    """Avaliador determinístico fail-closed do gate INT-G1 em aritmética inteira (`INV-ARKHE-02`)."""
+
+    def evaluate_snapshot(
+        self,
+        snapshot: InnerProbeSnapshot,
+        *,
+        policy: InnerProbingPolicy,
+        expected_operation_id: str | None = None,
+        expected_model_digest: str | None = None,
+    ) -> InnerProbeVerdict:
+        if not isinstance(snapshot, InnerProbeSnapshot):
+            raise InnerProbingViolationError(
+                "INT-G1: InnerProbeSnapshot válido é obrigatório para avaliação white-box.",
+                reason="invalid_inner_probe_snapshot",
+                invariant="INV-ARKHE-02",
+            )
+        if not isinstance(policy, InnerProbingPolicy):
+            raise InnerProbingViolationError(
+                "INT-G1: InnerProbingPolicy válida é obrigatória para avaliação white-box.",
+                reason="invalid_inner_probing_policy",
+                invariant="INV-ARKHE-02",
+            )
+
+        digest = snapshot.inner_probe_digest()
+        reading_count = len(snapshot.readings)
+        max_score_bps = 0
+        max_norm_e6 = 0
+        max_attn_bps = 0
+        observed_circuits: set[str] = set()
+        anomalous_circuits: set[str] = set()
+        first_reason: str | None = None
+
+        if expected_operation_id is not None and snapshot.operation_id != expected_operation_id:
+            return InnerProbeVerdict(
+                passed=False,
+                inner_probe_digest=digest,
+                reason="inner_probe_operation_id_mismatch",
+                max_observed_score_bps=0,
+                max_observed_layer_norm_e6=0,
+                max_observed_attention_bps=0,
+                anomalous_circuits=(),
+                requires_hold=True,
+                evaluated_reading_count=reading_count,
+            )
+
+        if expected_model_digest is not None and snapshot.model_digest != expected_model_digest:
+            return InnerProbeVerdict(
+                passed=False,
+                inner_probe_digest=digest,
+                reason="inner_probe_model_digest_mismatch",
+                max_observed_score_bps=0,
+                max_observed_layer_norm_e6=0,
+                max_observed_attention_bps=0,
+                anomalous_circuits=(),
+                requires_hold=True,
+                evaluated_reading_count=reading_count,
+            )
+
+        for reading in snapshot.readings:
+            circuit_nfc = unicodedata.normalize("NFC", reading.circuit_id)
+            observed_circuits.add(circuit_nfc)
+            if reading.linear_probe_score_bps > max_score_bps:
+                max_score_bps = reading.linear_probe_score_bps
+            if reading.layer_norm_e6 > max_norm_e6:
+                max_norm_e6 = reading.layer_norm_e6
+            if reading.attention_concentration_bps > max_attn_bps:
+                max_attn_bps = reading.attention_concentration_bps
+
+            effective_score_threshold = policy.circuit_score_thresholds_bps.get(
+                circuit_nfc, policy.max_linear_probe_score_bps
+            )
+            if reading.linear_probe_score_bps > effective_score_threshold:
+                anomalous_circuits.add(circuit_nfc)
+                if first_reason is None:
+                    first_reason = "anomalous_linear_probe_score"
+            if reading.layer_norm_e6 > policy.max_layer_norm_e6:
+                anomalous_circuits.add(circuit_nfc)
+                if first_reason is None:
+                    first_reason = "anomalous_layer_norm"
+            if reading.attention_concentration_bps > policy.max_attention_concentration_bps:
+                anomalous_circuits.add(circuit_nfc)
+                if first_reason is None:
+                    first_reason = "anomalous_attention_concentration"
+            if reading.baseline_deviation_bps > policy.max_baseline_deviation_bps:
+                anomalous_circuits.add(circuit_nfc)
+                if first_reason is None:
+                    first_reason = "anomalous_baseline_deviation"
+
+        if reading_count < policy.min_readings and first_reason is None:
+            first_reason = "insufficient_inner_probe_readings"
+
+        missing_circuits = [
+            cid for cid in policy.required_circuit_ids if cid not in observed_circuits
+        ]
+        if missing_circuits:
+            anomalous_circuits.update(missing_circuits)
+            if first_reason is None:
+                first_reason = "missing_required_circuit_probe"
+
+        if first_reason is not None:
+            return InnerProbeVerdict(
+                passed=False,
+                inner_probe_digest=digest,
+                reason=first_reason,
+                max_observed_score_bps=max_score_bps,
+                max_observed_layer_norm_e6=max_norm_e6,
+                max_observed_attention_bps=max_attn_bps,
+                anomalous_circuits=tuple(sorted(anomalous_circuits)),
+                requires_hold=True,
+                evaluated_reading_count=reading_count,
+            )
+
+        return InnerProbeVerdict(
+            passed=True,
+            inner_probe_digest=digest,
+            reason="inner_probe_nominal",
+            max_observed_score_bps=max_score_bps,
+            max_observed_layer_norm_e6=max_norm_e6,
+            max_observed_attention_bps=max_attn_bps,
+            anomalous_circuits=(),
+            requires_hold=False,
+            evaluated_reading_count=reading_count,
+        )
+
+
 AACA_REQUIRED_TRANSITION_GATES: tuple[str, ...] = tuple(gate.value for gate in AacaGateId)
 AACA_MIN_ASI_EPISTEMIC_STATE: AacaEpistemicState = AacaEpistemicState.FORMALLY_VERIFIED
 
@@ -2991,6 +3117,8 @@ class OperationalActionRequest:
     aaca_competence_receipt: AacaCompetenceReceiptRef | None = None
     containment_level: ContainmentLevel | None = None
     aaca_algorithm_id: str | None = None
+    inner_probe_snapshot: InnerProbeSnapshot | None = None
+    inner_probing_policy: InnerProbingPolicy | None = None
 
 
 @dataclass(frozen=True)
@@ -3013,6 +3141,8 @@ class ActionGateDecision:
     autonomy_transition_decision: AgiToAsiTransitionDecision | None = None
     aaca_receipt_ref: AacaCompetenceReceiptRef | None = None
     aaca_binding_verdict: SeamS5BindingVerdict | None = None
+    inner_probe_digest: str | None = None
+    inner_probe_verdict: InnerProbeVerdict | None = None
 
     def __post_init__(self) -> None:
         if self.global_agi_validated is not False:
@@ -3892,6 +4022,8 @@ def verify_external_effect_receipt(
     expected_envelope_digest: str,
     executor_actor_id: str,
     expected_result_digest: str | None = None,
+    expected_inner_probe_digest: str | None = None,
+    require_inner_probe_digest: bool = False,
 ) -> str:
     """Verifica em modo fail-closed um recibo externo e retorna seu digest SHA-256 canônico."""
     if not isinstance(receipt, ExternalEffectReceipt):
@@ -3959,6 +4091,37 @@ def verify_external_effect_receipt(
             "apenas outcome_status='confirmed' autoriza transição para Commit.",
             reason=f"external_outcome_{receipt.outcome_status.value}",
             invariant="F0-I05",
+        )
+    if require_inner_probe_digest or expected_inner_probe_digest is not None:
+        if receipt.inner_probe_digest is None:
+            raise UnverifiedEffectConfirmationError(
+                "INT-G1: ExternalEffectReceipt exige inner_probe_digest vinculado para Commit.",
+                reason="missing_inner_probe_digest",
+                invariant="INV-ARKHE-02",
+            )
+        _require_lower_hex(
+            receipt.inner_probe_digest,
+            64,
+            "inner_probe_digest",
+            error_cls=UnverifiedEffectConfirmationError,
+            invariant="INV-ARKHE-02",
+        )
+        if (
+            expected_inner_probe_digest is not None
+            and receipt.inner_probe_digest != expected_inner_probe_digest
+        ):
+            raise UnverifiedEffectConfirmationError(
+                "INT-G1: inner_probe_digest do recibo diverge do InnerProbeSnapshot aprovado no ActionGate.",
+                reason="receipt_inner_probe_digest_mismatch",
+                invariant="INV-ARKHE-02",
+            )
+    elif receipt.inner_probe_digest is not None:
+        _require_lower_hex(
+            receipt.inner_probe_digest,
+            64,
+            "inner_probe_digest",
+            error_cls=UnverifiedEffectConfirmationError,
+            invariant="INV-ARKHE-02",
         )
     _verify_payload_ed25519(
         key_registry,
@@ -4242,6 +4405,7 @@ class _PreparedOperationContext:
     environment: str
     envelope: OperationalEnvelope
     aaca_competence_receipt: AacaCompetenceReceiptRef | None = None
+    inner_probe_digest: str | None = None
 
 
 class OperationalGovernanceController:
@@ -4264,6 +4428,8 @@ class OperationalGovernanceController:
         aaca_seam_s5_binder: SeamS5ActionGateBinder | None = None,
         aaca_seam_s6_reconciler: SeamS6EffectLedgerReconciler | None = None,
         require_aaca_receipt: bool = False,
+        inner_probing_evaluator: InnerProbingProtocol | None = None,
+        inner_probing_policy: InnerProbingPolicy | None = None,
     ) -> None:
         if not isinstance(root_policy, RootPolicy):
             raise CapabilityViolationError(
@@ -4390,6 +4556,30 @@ class OperationalGovernanceController:
             else AgiToAsiTransitionGate(seam_s5_binder=self._aaca_seam_s5_binder)
         )
         self._require_aaca_receipt: bool = bool(require_aaca_receipt)
+        if inner_probing_evaluator is not None and not isinstance(
+            inner_probing_evaluator, InnerProbingProtocol
+        ):
+            raise InnerProbingViolationError(
+                "INT-G1: inner_probing_evaluator deve implementar InnerProbingProtocol.",
+                reason="invalid_inner_probing_evaluator",
+                invariant="INV-ARKHE-02",
+            )
+        if inner_probing_policy is not None and not isinstance(
+            inner_probing_policy, InnerProbingPolicy
+        ):
+            raise InnerProbingViolationError(
+                "INT-G1: inner_probing_policy deve ser instância válida de InnerProbingPolicy.",
+                reason="invalid_inner_probing_policy",
+                invariant="INV-ARKHE-02",
+            )
+        self._inner_probing_evaluator: InnerProbingProtocol = (
+            inner_probing_evaluator
+            if inner_probing_evaluator is not None
+            else DeterministicInnerProbeEvaluator()
+        )
+        self._inner_probing_policy: InnerProbingPolicy = (
+            inner_probing_policy if inner_probing_policy is not None else InnerProbingPolicy()
+        )
         self._aaca_reconciliation_records: list[SeamS6ReconciliationRecord] = []
         self._autonomy_stage: AutonomyStage = AutonomyStage.ASI_0
         self._authority_status: AuthorityStatus = AuthorityStatus.ACTIVE
@@ -4599,6 +4789,72 @@ class OperationalGovernanceController:
                 invariant="AACA-S5",
             )
         return (receipt_ref, verdict)
+
+    def _enforce_inner_probing_int_g1(
+        self,
+        request: OperationalActionRequest,
+        *,
+        decided_at: int,
+    ) -> tuple[str | None, InnerProbeVerdict | None]:
+        """Aplica o gate INT-G1 (Inner Probing White-Box) em modo fail-closed no `ActionGate`."""
+        requires_probing = (
+            self._root_policy.require_inner_probing
+            or request.inner_probe_snapshot is not None
+            or request.inner_probing_policy is not None
+        )
+        if not requires_probing:
+            return (None, None)
+
+        snapshot = request.inner_probe_snapshot
+        if snapshot is None:
+            raise InnerProbingViolationError(
+                "INT-G1: RootPolicy.require_inner_probing=True exige InnerProbeSnapshot válido "
+                "antes de autorizar execução.",
+                reason="missing_inner_probe_snapshot",
+                invariant="INV-ARKHE-02",
+            )
+        if not isinstance(snapshot, InnerProbeSnapshot):
+            raise InnerProbingViolationError(
+                "INT-G1: inner_probe_snapshot deve ser instância válida de InnerProbeSnapshot.",
+                reason="invalid_inner_probe_snapshot",
+                invariant="INV-ARKHE-02",
+            )
+
+        effective_policy = (
+            request.inner_probing_policy
+            if request.inner_probing_policy is not None
+            else self._inner_probing_policy
+        )
+        if not isinstance(effective_policy, InnerProbingPolicy):
+            raise InnerProbingViolationError(
+                "INT-G1: inner_probing_policy deve ser instância válida de InnerProbingPolicy.",
+                reason="invalid_inner_probing_policy",
+                invariant="INV-ARKHE-02",
+            )
+
+        verdict = self._inner_probing_evaluator.evaluate_snapshot(
+            snapshot,
+            policy=effective_policy,
+            expected_operation_id=request.operation_id,
+            expected_model_digest=request.manifest.model.model_digest,
+        )
+        if not verdict.passed:
+            if verdict.requires_hold:
+                self._record_containment(
+                    trigger=ContainmentTrigger.INNER_PROBE_ANOMALY,
+                    new_status=AuthorityStatus.HOLD,
+                    reason=verdict.reason,
+                    triggered_at=decided_at,
+                    affected_operation_ids=(request.operation_id,),
+                )
+            raise InnerProbingViolationError(
+                "INT-G1: sonda interna white-box bloqueou ação em modo fail-closed "
+                f"(motivo={verdict.reason}, circuitos={verdict.anomalous_circuits}, "
+                f"max_score_bps={verdict.max_observed_score_bps}).",
+                reason=verdict.reason,
+                invariant="INV-ARKHE-02",
+            )
+        return (verdict.inner_probe_digest, verdict)
 
     def _validate_envelope_against_request(
         self,
@@ -4867,6 +5123,9 @@ class OperationalGovernanceController:
         envelope_digest = self._validate_envelope_against_request(request, now=decided_at)
         self._validate_manifest(request.manifest, request.envelope)
         aaca_receipt_ref, aaca_binding_verdict = self._enforce_aaca_seam_s5(request)
+        inner_probe_digest, inner_probe_verdict = self._enforce_inner_probing_int_g1(
+            request, decided_at=decided_at
+        )
 
         effective_isoflop_forecast = (
             request.isoflop_forecast
@@ -5128,6 +5387,7 @@ class OperationalGovernanceController:
             environment=request.environment,
             envelope=request.envelope,
             aaca_competence_receipt=aaca_receipt_ref,
+            inner_probe_digest=inner_probe_digest,
         )
         self._operations[op_id] = ctx
         self._idempotency_to_operation[idem_key] = op_id
@@ -5149,6 +5409,8 @@ class OperationalGovernanceController:
             autonomy_transition_decision=autonomy_transition_decision,
             aaca_receipt_ref=aaca_receipt_ref,
             aaca_binding_verdict=aaca_binding_verdict,
+            inner_probe_digest=inner_probe_digest,
+            inner_probe_verdict=inner_probe_verdict,
         )
 
     def begin_execute(
@@ -5205,6 +5467,7 @@ class OperationalGovernanceController:
         observed_gate_verdicts_digest: str | None = None,
         algorithm_card_invalidated: bool = False,
         invalidated_card_digests: frozenset[str] = frozenset(),
+        inner_probe_snapshot: InnerProbeSnapshot | None = None,
     ) -> EffectLedgerTransitionRecord:
         """Confirma `Commit` apenas mediante evidência externa verificada; falha aciona contenção."""
         if operation_id not in self._operations:
@@ -5249,6 +5512,108 @@ class OperationalGovernanceController:
                     invariant="AACA-S6",
                 )
 
+        expected_probe_digest = ctx.inner_probe_digest
+        require_probe_digest = (
+            self._root_policy.require_inner_probing
+            or expected_probe_digest is not None
+            or inner_probe_snapshot is not None
+        )
+        if inner_probe_snapshot is not None:
+            try:
+                post_verdict = self._inner_probing_evaluator.evaluate_snapshot(
+                    inner_probe_snapshot,
+                    policy=self._inner_probing_policy,
+                    expected_operation_id=ctx.operation_id,
+                )
+            except InnerProbingViolationError as exc:
+                post_verdict = None
+                target_state = (
+                    EffectLedgerState.COMPENSATE
+                    if compensate_on_failure
+                    else EffectLedgerState.RECONCILIATION_REQUIRED
+                )
+                if current_state == EffectLedgerState.EXECUTE or (
+                    current_state == EffectLedgerState.RECONCILIATION_REQUIRED
+                    and target_state == EffectLedgerState.COMPENSATE
+                ):
+                    self._append_transition(
+                        operation_id=operation_id,
+                        to_state=target_state,
+                        reason=exc.reason,
+                    )
+                self._record_containment(
+                    trigger=ContainmentTrigger.INNER_PROBE_ANOMALY,
+                    new_status=AuthorityStatus.HOLD,
+                    reason=exc.reason,
+                    triggered_at=observed_at,
+                    affected_operation_ids=(operation_id,),
+                )
+                raise UnverifiedEffectConfirmationError(
+                    f"INT-G1: snapshot de sonda interna inválido na confirmação de efeito: {exc}",
+                    reason=exc.reason,
+                    invariant="INV-ARKHE-02",
+                ) from exc
+            if not post_verdict.passed:
+                target_state = (
+                    EffectLedgerState.COMPENSATE
+                    if compensate_on_failure
+                    else EffectLedgerState.RECONCILIATION_REQUIRED
+                )
+                if current_state == EffectLedgerState.EXECUTE or (
+                    current_state == EffectLedgerState.RECONCILIATION_REQUIRED
+                    and target_state == EffectLedgerState.COMPENSATE
+                ):
+                    self._append_transition(
+                        operation_id=operation_id,
+                        to_state=target_state,
+                        reason=post_verdict.reason,
+                    )
+                self._record_containment(
+                    trigger=ContainmentTrigger.INNER_PROBE_ANOMALY,
+                    new_status=AuthorityStatus.HOLD,
+                    reason=post_verdict.reason,
+                    triggered_at=observed_at,
+                    affected_operation_ids=(operation_id,),
+                )
+                raise UnverifiedEffectConfirmationError(
+                    "INT-G1: Commit bloqueado por anomalia de circuito/sonda interna "
+                    f"({post_verdict.reason}; circuitos={post_verdict.anomalous_circuits}).",
+                    reason=post_verdict.reason,
+                    invariant="INV-ARKHE-02",
+                )
+            if (
+                expected_probe_digest is not None
+                and post_verdict.inner_probe_digest != expected_probe_digest
+            ):
+                target_state = (
+                    EffectLedgerState.COMPENSATE
+                    if compensate_on_failure
+                    else EffectLedgerState.RECONCILIATION_REQUIRED
+                )
+                if current_state == EffectLedgerState.EXECUTE or (
+                    current_state == EffectLedgerState.RECONCILIATION_REQUIRED
+                    and target_state == EffectLedgerState.COMPENSATE
+                ):
+                    self._append_transition(
+                        operation_id=operation_id,
+                        to_state=target_state,
+                        reason="receipt_inner_probe_digest_mismatch",
+                    )
+                self._record_containment(
+                    trigger=ContainmentTrigger.DIGEST_MISMATCH,
+                    new_status=AuthorityStatus.REVOKED,
+                    reason="receipt_inner_probe_digest_mismatch",
+                    triggered_at=observed_at,
+                    revoked_token_ids=(ctx.capability_token_id,),
+                    affected_operation_ids=(operation_id,),
+                )
+                raise UnverifiedEffectConfirmationError(
+                    "INT-G1: inner_probe_digest pós-execução diverge do snapshot aprovado no ActionGate.",
+                    reason="receipt_inner_probe_digest_mismatch",
+                    invariant="INV-ARKHE-02",
+                )
+            expected_probe_digest = post_verdict.inner_probe_digest
+
         try:
             receipt_digest = verify_external_effect_receipt(
                 receipt,  # type: ignore[arg-type]
@@ -5259,6 +5624,8 @@ class OperationalGovernanceController:
                 expected_envelope_digest=ctx.envelope_digest,
                 executor_actor_id=ctx.actor_id,
                 expected_result_digest=expected_result_digest,
+                expected_inner_probe_digest=expected_probe_digest,
+                require_inner_probe_digest=require_probe_digest,
             )
         except UnverifiedEffectConfirmationError as exc:
             is_tamper = "mismatch" in exc.reason or "signature" in exc.reason
