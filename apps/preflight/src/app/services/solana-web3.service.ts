@@ -31,6 +31,39 @@ export {
   type SolanaRpcJsonError
 } from './solana-rpc-response';
 
+const EPHEMERAL_WALLET_STORAGE_KEYS = [
+  'arkhe_ephemeral_v2',
+  'arkhe_ephemeral_v2_pubkey'
+] as const;
+
+export function clearEphemeralWalletStorage(storage?: Pick<Storage, 'removeItem'> | null): void {
+  if (storage === undefined) {
+    for (const key of EPHEMERAL_WALLET_STORAGE_KEYS) {
+      removeSessionItem(key);
+    }
+    return;
+  }
+  if (!storage) return;
+  for (const key of EPHEMERAL_WALLET_STORAGE_KEYS) {
+    try {
+      storage.removeItem(key);
+    } catch {
+      // Degrada silenciosamente quando o armazenamento de sessão está bloqueado (ex.: SecurityError).
+    }
+  }
+}
+
+export function formatWalletInitError(error: unknown): string {
+  const errorName =
+    error && typeof error === 'object' && 'name' in error && typeof (error as { name: unknown }).name === 'string'
+      ? (error as { name: string }).name
+      : null;
+  if (errorName === 'SecurityError') {
+    return 'Armazenamento de sessão indisponível no navegador. A carteira efêmera permanecerá apenas em memória.';
+  }
+  return 'Não foi possível restaurar a carteira efêmera armazenada.';
+}
+
 interface InjectedSolana {
   isPhantom?: boolean;
   isSolflare?: boolean;
@@ -108,11 +141,8 @@ export class SolanaWeb3Service {
 
   constructor() {
     if (typeof window !== 'undefined') {
-      void this.initStoredEphemeralWallet().catch(() =>
-        this.walletState.update(state => ({
-          ...state,
-          error: 'Não foi possível restaurar a carteira efêmera da sessão.'
-        }))
+      void this.initStoredEphemeralWallet().catch(error =>
+        this.walletState.update(state => ({ ...state, error: formatWalletInitError(error) }))
       );
     }
   }
@@ -332,6 +362,10 @@ export class SolanaWeb3Service {
     }
   }
 
+  private clearStoredEphemeralWallet(): void {
+    clearEphemeralWalletStorage();
+  }
+
   private async initStoredEphemeralWallet(): Promise<void> {
     if (typeof window === 'undefined') return;
     try {
@@ -348,15 +382,13 @@ export class SolanaWeb3Service {
         await this.refreshBalance();
       }
     } catch {
-      removeSessionItem('arkhe_ephemeral_v2');
-      removeSessionItem('arkhe_ephemeral_v2_pubkey');
+      this.clearStoredEphemeralWallet();
     }
   }
 
   disconnectWallet(): void {
     this.ephemeralSecretKey = null;
-    removeSessionItem('arkhe_ephemeral_v2');
-    removeSessionItem('arkhe_ephemeral_v2_pubkey');
+    this.clearStoredEphemeralWallet();
     const provider = this.getInjectedProvider();
     if (provider && this.walletState().providerType === 'injected') {
       try {

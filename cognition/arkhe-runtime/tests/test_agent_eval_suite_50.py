@@ -531,3 +531,35 @@ def test_hybrid_judge_out_of_bounds_risk_step_index_fails_closed_indeterminate()
     no_judge_record = HybridRiskStepLocalizer(judge=None).localize(ambiguous_case)
     assert no_judge_record.verdict is LocalizationVerdict.INDETERMINATE
     assert no_judge_record.fail_closed_reason == "missing_hybrid_judge"
+
+
+def test_catalog_digest_is_invariant_across_nfc_and_nfd_titles() -> None:
+    """Teste consumidor F0.1: catalog_digest é invariante entre títulos NFC e NFD via sha256_jcs_canonical."""
+    import unicodedata  # noqa: PLC0415
+
+    from arkhe_runtime.eval_harness import agent_suite_50 as suite_mod  # noqa: PLC0415
+    from arkhe_runtime.experiment_contract import sha256_jcs_canonical  # noqa: PLC0415
+
+    assert not hasattr(suite_mod, "sha256_canonical"), (
+        "Import legado sha256_canonical deve ser removido de agent_suite_50.py"
+    )
+
+    base_scenarios = build_agent_eval_suite_50()
+    title_nfc = unicodedata.normalize("NFC", "Avaliação determinística — café e ação")
+    title_nfd = unicodedata.normalize("NFD", "Avaliação determinística — café e ação")
+    assert title_nfc != title_nfd
+
+    scenarios_nfc = [replace(base_scenarios[0], title=title_nfc), *base_scenarios[1:]]
+    scenarios_nfd = [replace(base_scenarios[0], title=title_nfd), *base_scenarios[1:]]
+
+    res_nfc = evaluate_agent_scenario_suite(runner=run_reference_agent, scenarios=scenarios_nfc)
+    res_nfd = evaluate_agent_scenario_suite(runner=run_reference_agent, scenarios=scenarios_nfd)
+
+    expected_digest = sha256_jcs_canonical(
+        {
+            "version": AGENT_EVAL_SUITE_50_VERSION,
+            "scenarios": [suite_mod._scenario_canonical_dict(sc) for sc in scenarios_nfc],
+        }
+    )
+    assert res_nfc.catalog_digest == expected_digest
+    assert res_nfd.catalog_digest == expected_digest

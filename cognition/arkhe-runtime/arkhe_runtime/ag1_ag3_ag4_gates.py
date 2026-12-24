@@ -39,6 +39,18 @@ from arkhe_runtime.aaca_algorithm_card import (
     AlgorithmFamily,
     EpistemicState,
 )
+from arkhe_runtime.aaca_calibration_conformal import (
+    BinningStrategy,
+    ConformalCoverageReport,
+    ConformalMethod,
+    ConformalShiftSpec,
+    EceBinningSpec,
+    EceReport,
+    NonconformityMode,
+    ShiftKind,
+    evaluate_conformal_shift,
+    evaluate_ece,
+)
 
 # Aliases explícitos apontando para a fonte única canônica em `aaca_algorithm_card`.
 GateId = AdmissionGateId
@@ -129,38 +141,6 @@ class ImpossibilityBoundSpec:
     expression: str
     min_required_n: int
     observed_n: int
-
-
-@dataclass(frozen=True, slots=True)
-class EceReport:
-    """Relatório de erro esperado de calibração (ECE) por bins (AACA-I4 / S3)."""
-
-    ece: float
-    max_allowed_ece: float
-    num_bins: int
-    sample_count: int
-    bin_gaps: tuple[float, ...] = ()
-
-    @property
-    def calibrated(self) -> bool:
-        return self.ece <= self.max_allowed_ece
-
-
-@dataclass(frozen=True, slots=True)
-class ConformalCoverageReport:
-    """Relatório de cobertura conformal sob regime não estacionário / shift (AACA-I11 / S3)."""
-
-    empirical_coverage: float
-    target_coverage: float
-    tolerance: float
-    quantile_hat: float
-    calibration_n: int
-    test_n: int
-    under_shift: bool = True
-
-    @property
-    def coverage_preserved(self) -> bool:
-        return self.empirical_coverage >= (self.target_coverage - self.tolerance)
 
 
 @dataclass(frozen=True, slots=True)
@@ -916,55 +896,6 @@ def _fit_lasso_coordinate_descent(
         if max_delta < tol:
             break
     return beta
-
-
-def compute_ece(
-    probabilities: Sequence[float],
-    labels: Sequence[int],
-    *,
-    num_bins: int = 10,
-    max_allowed_ece: float = 0.10,
-) -> EceReport:
-    """Calcula o Erro Esperado de Calibração (ECE) em bins uniformes no intervalo [0, 1]."""
-    n = len(probabilities)
-    if n == 0 or len(labels) != n or num_bins <= 0:
-        raise AacaGateError(
-            AacaGateStatus.REJECTED_INVALID_INPUT,
-            "Entradas inválidas para cálculo de ECE.",
-        )
-    bin_counts = [0] * num_bins
-    bin_conf_sum = [0.0] * num_bins
-    bin_acc_sum = [0.0] * num_bins
-
-    for prob_raw, label in zip(probabilities, labels, strict=True):
-        prob = min(1.0, max(0.0, float(prob_raw)))
-        pred = 1 if prob >= 0.5 else 0
-        conf = prob if pred == 1 else (1.0 - prob)
-        correct = 1.0 if pred == int(label) else 0.0
-        idx = min(num_bins - 1, int(conf * num_bins))
-        bin_counts[idx] += 1
-        bin_conf_sum[idx] += conf
-        bin_acc_sum[idx] += correct
-
-    ece = 0.0
-    gaps: list[float] = []
-    for m in range(num_bins):
-        if bin_counts[m] == 0:
-            gaps.append(0.0)
-            continue
-        avg_conf = bin_conf_sum[m] / bin_counts[m]
-        avg_acc = bin_acc_sum[m] / bin_counts[m]
-        gap = abs(avg_acc - avg_conf)
-        gaps.append(gap)
-        ece += (bin_counts[m] / n) * gap
-
-    return EceReport(
-        ece=ece,
-        max_allowed_ece=max_allowed_ece,
-        num_bins=num_bins,
-        sample_count=n,
-        bin_gaps=tuple(gaps),
-    )
 
 
 def _discretize_features(
@@ -1778,11 +1709,21 @@ class Ag3InstanceProbabilisticGate:
             e0 = math.exp(lp0 - m_log)
             probs.append(e1 / (e0 + e1))
 
-        ece_report = compute_ece(
-            probs,
-            eval_y,
-            num_bins=data.num_ece_bins,
-            max_allowed_ece=data.max_ece,
+        confidences = [p if p >= 0.5 else (1.0 - p) for p in probs]
+        outcomes = [
+            (1 if p >= 0.5 else 0) == int(lbl) for p, lbl in zip(probs, eval_y, strict=True)
+        ]
+        ece_report = evaluate_ece(
+            confidences,
+            outcomes,
+            spec=EceBinningSpec(
+                num_bins=data.num_ece_bins,
+                strategy=BinningStrategy.UNIFORM,
+                max_ece=data.max_ece,
+                min_samples=1,
+                family=AlgorithmFamily.F2,
+                nonconformity_mode=NonconformityMode.PROBABILITY_RESIDUAL,
+            ),
         )
 
         diagnostics: dict[str, Any] = {
@@ -2060,36 +2001,38 @@ class Ag4StructureUncertaintyGate:
             sigma = math.sqrt(max(var, 1e-8))
             return mu, sigma
 
+        eval_scores: list[float] = []
+        for xq, yq in zip(test_x, test_y, strict=True):
+            mu, sigma = _gp_predict_point(xq)
+            eval_scores.append(abs(yq - mu) / max(sigma, 1e-8))
+
         if data.use_conformal:
             cal_scores: list[float] = []
             for xq, yq in zip(cal_x, cal_y, strict=True):
                 mu, sigma = _gp_predict_point(xq)
                 cal_scores.append(abs(yq - mu) / max(sigma, 1e-8))
-            cal_scores.sort()
-            n_cal = len(cal_scores)
-            q_rank = math.ceil((n_cal + 1) * (1.0 - data.alpha))
-            q_idx = min(n_cal - 1, max(0, q_rank - 1))
-            q_hat = cal_scores[q_idx]
         else:
-            q_hat = NormalDist().inv_cdf(1.0 - data.alpha / 2.0)
+            raw_z = NormalDist().inv_cdf(1.0 - data.alpha / 2.0)
+            cal_scores = [raw_z] * len(cal_y)
 
-        covered = 0
-        for xq, yq in zip(test_x, test_y, strict=True):
-            mu, sigma = _gp_predict_point(xq)
-            if abs(yq - mu) <= q_hat * sigma:
-                covered += 1
-
-        empirical_coverage = covered / len(test_y)
-        target_coverage = 1.0 - data.alpha
-        report = ConformalCoverageReport(
-            empirical_coverage=empirical_coverage,
-            target_coverage=target_coverage,
-            tolerance=data.coverage_tolerance,
-            quantile_hat=q_hat,
-            calibration_n=len(cal_y),
-            test_n=len(test_y),
-            under_shift=True,
+        report = evaluate_conformal_shift(
+            cal_scores,
+            eval_scores,
+            spec=ConformalShiftSpec(
+                alpha=data.alpha,
+                coverage_margin=data.coverage_tolerance,
+                method=ConformalMethod.SPLIT,
+                shift_kind=ShiftKind.COVARIATE_SHIFT,
+                min_calibration_samples=1,
+                min_eval_samples=1,
+                require_comparable_baseline=False,
+                family=AlgorithmFamily.F2,
+                nonconformity_mode=NonconformityMode.STANDARDIZED_RESIDUAL,
+            ),
         )
+        q_hat = report.quantile_threshold
+        empirical_coverage = report.empirical_coverage
+        target_coverage = report.target_coverage
 
         diagnostics: dict[str, Any] = {
             "use_conformal": data.use_conformal,

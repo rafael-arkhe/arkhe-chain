@@ -829,6 +829,56 @@ class VerifyFederationContractTest(unittest.TestCase):
                 self.assertNotEqual(rc, 0)
                 self.assertIn("WorkloadIdentityBinding workload_identity", stderr)
 
+    def test_aaca_conformance_vector_mirror_fail_closed(self) -> None:
+        """Valida registro de `aaca_conformance` em `FEDERATED_VECTOR_MIRRORS` e falha imediata em ausência ou divergência."""
+        expected_entry = (
+            "aaca_conformance",
+            "tests/vectors/aaca_conformance_v1.json",
+            "tests/vectors/aaca_conformance_v1.json",
+        )
+        self.assertIn(expected_entry, contract.FEDERATED_VECTOR_MIRRORS)
+
+        canonical_src = REPO_ROOT / "tests/vectors/aaca_conformance_v1.json"
+        self.assertTrue(canonical_src.is_file(), f"catálogo canônico ausente: {canonical_src}")
+
+        parity = contract.HarnessContractParity()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = Path(tmpdir)
+            chain_dir = tmp_root / "arkhe-chain"
+            quadratic_dir = tmp_root / "quadratic-agi"
+            chain_vec = chain_dir / "tests/vectors/aaca_conformance_v1.json"
+            quad_vec = quadratic_dir / "tests/vectors/aaca_conformance_v1.json"
+            chain_vec.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(canonical_src, chain_vec)
+
+            # 1. Espelho ausente em quadratic-agi deve falhar em modo fail-closed.
+            errors, report = parity.verify_vector_mirrors(chain_dir, quadratic_dir)
+            self.assertTrue(errors)
+            self.assertIn("aaca_conformance", report)
+            self.assertFalse(report["aaca_conformance"]["match"])
+            self.assertIsNone(report["aaca_conformance"]["quadratic_sha256"])
+
+            # 2. Espelho idêntico byte-a-byte deve passar com match=True e mesmo SHA-256.
+            quad_vec.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(canonical_src, quad_vec)
+            errors, report = parity.verify_vector_mirrors(chain_dir, quadratic_dir)
+            self.assertEqual(errors, [])
+            self.assertTrue(report["aaca_conformance"]["match"])
+            self.assertEqual(
+                report["aaca_conformance"]["chain_sha256"],
+                report["aaca_conformance"]["quadratic_sha256"],
+            )
+
+            # 3. Qualquer divergência de byte no espelho deve falhar em modo fail-closed.
+            quad_vec.write_bytes(canonical_src.read_bytes() + b"\n")
+            errors, report = parity.verify_vector_mirrors(chain_dir, quadratic_dir)
+            self.assertTrue(errors)
+            self.assertFalse(report["aaca_conformance"]["match"])
+            self.assertNotEqual(
+                report["aaca_conformance"]["chain_sha256"],
+                report["aaca_conformance"]["quadratic_sha256"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

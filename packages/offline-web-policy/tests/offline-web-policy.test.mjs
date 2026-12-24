@@ -11,6 +11,8 @@ import {
   ARKHE_WORKER_TRUSTED_TYPES_POLICY_NAME,
   CSP_REPORT_ACCEPTED_CONTENT_TYPES,
   CSP_REPORT_COLLECTOR_CONTRACT,
+  CSP_TELEMETRY_SCHEMA_SUFFIX,
+  CSP_TELEMETRY_WINDOW_DAYS,
   CSP_VIOLATION_NOISE_CATEGORIES,
   DEDUP_WINDOW_MS,
   FONT_STACKS,
@@ -24,12 +26,16 @@ import {
   buildTrustedTypesReportOnlyCsp,
   buildVercelSecurityHeaders,
   canonicalizeCspField,
+  canonicalizeJcs,
   classifyCspViolation,
   computeCspViolationFingerprint,
   createCspReportHandler,
+  createSqliteCspReportStore,
   createTrustedWorkerScriptUrl,
+  exportCspTelemetry7d,
   extractCspViolations,
   parseCsp,
+  validateCspTelemetry7dArtifact,
   verifyOfflinePolicy,
 } from "../dist/index.js";
 import {
@@ -669,5 +675,278 @@ test("createCspReportHandler retorna 204, deduplica por 10min, rejeita >64KiB (4
   } finally {
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("persistência SQLite 7d mantém violations_legitimate, deduplicação entre reinícios e canonicalização JCS determinística", async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "arkhe-csp-sqlite-"));
+  const dbPath = join(tempDir, "csp-reports.sqlite");
+  const outPath = join(tempDir, "trusted-types-telemetry-7d.json");
+  const DAY_MS = 86_400_000;
+  let currentTime = Date.UTC(2026, 11, 1, 0, 0, 0);
+
+  const legitimatePayload = JSON.stringify({
+    "csp-report": {
+      "document-uri": "http://127.0.0.1:3001/cafe\u0301",
+      "violated-directive": "require-trusted-types-for 'script'",
+      "blocked-uri": "trusted-types-sink",
+      "script-sample": "el.innerHTML = payload",
+    },
+  });
+  const extensionPayload = JSON.stringify([
+    {
+      type: "csp-violation",
+      url: "http://127.0.0.1:3001/",
+      body: {
+        documentURL: "http://127.0.0.1:3001/",
+        effectiveDirective: "trusted-types",
+        blockedURL: "chrome-extension://ext-id/content.js",
+        sample: "ext-hook",
+      },
+    },
+  ]);
+
+  try {
+    // Instância 1: envia 1 violação legítima + 1 de extensão
+    const handler1 = createCspReportHandler({
+      appScope: "melodic-lab",
+      storePath: dbPath,
+      now: () => currentTime,
+    });
+    const server1 = createServer((req, res) => {
+      void handler1(req, res);
+    });
+    await new Promise((resolve) => server1.listen(0, "127.0.0.1", resolve));
+    const url1 = `http://127.0.0.1:${server1.address().port}${REPORT_URI}`;
+
+    try {
+      const rLegit = await fetch(url1, {
+        method: "POST",
+        headers: { "Content-Type": "application/csp-report" },
+        body: legitimatePayload,
+      });
+      assert.equal(rLegit.status, 204);
+
+      const rExt = await fetch(url1, {
+        method: "POST",
+        headers: { "Content-Type": "application/reports+json" },
+        body: extensionPayload,
+      });
+      assert.equal(rExt.status, 204);
+    } finally {
+      server1.closeAllConnections();
+      await new Promise((resolve) => server1.close(resolve));
+      handler1.close();
+    }
+
+    // Instância 2 (reinício apontando para o mesmo SQLite):
+    // reenvia a mesma violação legítima (forma NFC) dentro da janela de 10min -> deve deduplicar!
+    currentTime += DEDUP_WINDOW_MS - 1_000;
+    const observedAfterRestart = [];
+    const handler2 = createCspReportHandler({
+      appScope: "melodic-lab",
+      storePath: dbPath,
+      now: () => currentTime,
+      onReport: (record) => observedAfterRestart.push(record),
+    });
+    const server2 = createServer((req, res) => {
+      void handler2(req, res);
+    });
+    await new Promise((resolve) => server2.listen(0, "127.0.0.1", resolve));
+    const url2 = `http://127.0.0.1:${server2.address().port}${REPORT_URI}`;
+
+    try {
+      const duplicateNfcPayload = JSON.stringify({
+        "csp-report": {
+          "document-uri": "http://127.0.0.1:3001/caf\u00e9",
+          "violated-directive": "require-trusted-types-for 'script'",
+          "blocked-uri": "trusted-types-sink",
+          "script-sample": "el.innerHTML = payload",
+        },
+      });
+      const rDup = await fetch(url2, {
+        method: "POST",
+        headers: { "Content-Type": "application/csp-report" },
+        body: duplicateNfcPayload,
+      });
+      assert.equal(rDup.status, 204);
+      assert.equal(
+        observedAfterRestart.length,
+        0,
+        "Deduplicação deve persistir entre reinícios do handler",
+      );
+    } finally {
+      server2.closeAllConnections();
+      await new Promise((resolve) => server2.close(resolve));
+      handler2.close();
+    }
+
+    // Exporta telemetria 7d após reinício: violations_legitimate === 1, eligible_for_enforce === false
+    const summary = exportCspTelemetry7d({
+      appScope: "melodic-lab",
+      storePath: dbPath,
+      now: currentTime,
+      outputPath: outPath,
+    });
+    assert.equal(summary.schema, `melodic-lab/${CSP_TELEMETRY_SCHEMA_SUFFIX}`);
+    assert.equal(summary.app_scope, "melodic-lab");
+    assert.equal(summary.window_days, 0);
+    assert.equal(summary.violations_legitimate, 1);
+    assert.deepEqual(summary.sources_independent, ["csp_report_sqlite"]);
+    assert.equal(summary.eligible_for_enforce, false);
+
+    // Arquivo exportado deve estar em JCS canônico determinístico (chaves ordenadas UTF-16)
+    const rawJcs = readFileSync(outPath, "utf8").trim();
+    assert.equal(rawJcs, canonicalizeJcs(summary));
+    assert.equal(
+      rawJcs,
+      '{"app_scope":"melodic-lab","eligible_for_enforce":false,"schema":"melodic-lab/trusted-types-telemetry-7d/v1","sources_independent":["csp_report_sqlite"],"violations_legitimate":1,"window_days":0}',
+    );
+
+    // Após 8 dias (violação legítima expirou da janela de 7 dias), eligible_for_enforce torna-se true
+    const after8Days = exportCspTelemetry7d({
+      appScope: "melodic-lab",
+      storePath: dbPath,
+      now: Date.UTC(2026, 11, 1, 0, 0, 0) + (CSP_TELEMETRY_WINDOW_DAYS + 1) * DAY_MS,
+    });
+    assert.equal(after8Days.violations_legitimate, 0);
+    assert.equal(after8Days.window_days, 8);
+    assert.equal(after8Days.eligible_for_enforce, true);
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("rejeição fail-closed de cross-app scope spoofing em POST /api/csp-report, store SQLite e validateCspTelemetry7dArtifact", async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "arkhe-csp-spoof-"));
+  const dbPath = join(tempDir, "shared-csp.sqlite");
+  const nowMs = Date.UTC(2026, 11, 1, 0, 0, 0);
+
+  try {
+    const handler = createCspReportHandler({
+      appScope: "melodic-lab",
+      storePath: dbPath,
+      now: () => nowMs,
+    });
+    const server = createServer((req, res) => {
+      void handler(req, res);
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const url = `http://127.0.0.1:${server.address().port}${REPORT_URI}`;
+
+    try {
+      // Spoofing cross-app no payload HTTP -> 403 fail-closed e zero persistência
+      const spoofedRes = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/csp-report" },
+        body: JSON.stringify({
+          app_scope: "preflight",
+          "csp-report": {
+            "document-uri": "http://127.0.0.1:3000/",
+            "violated-directive": "require-trusted-types-for 'script'",
+            "blocked-uri": "trusted-types-sink",
+          },
+        }),
+      });
+      assert.equal(spoofedRes.status, 403);
+    } finally {
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+      handler.close();
+    }
+
+    // Nenhuma violação persistida nem para melodic-lab nem para preflight
+    const melodicSummary = exportCspTelemetry7d({
+      appScope: "melodic-lab",
+      storePath: dbPath,
+      now: nowMs,
+    });
+    const preflightSummary = exportCspTelemetry7d({
+      appScope: "preflight",
+      storePath: dbPath,
+      now: nowMs,
+    });
+    assert.equal(melodicSummary.violations_legitimate, 0);
+    assert.equal(preflightSummary.violations_legitimate, 0);
+
+    // Spoofing direto no CspReportStore -> erro fail-closed
+    const melodicStore = createSqliteCspReportStore("melodic-lab", dbPath);
+    try {
+      assert.throws(
+        () =>
+          melodicStore.recordIfNotDuplicate(
+            {
+              appScope: "preflight",
+              fingerprint: "abc",
+              category: "legitimate",
+              receivedAt: new Date(nowMs).toISOString(),
+              violation: {
+                documentUri: "http://127.0.0.1:3000/",
+                violatedDirective: "require-trusted-types-for",
+                blockedUri: "trusted-types-sink",
+                scriptSample: "",
+                sourceFile: "",
+                disposition: "report",
+              },
+            },
+            nowMs,
+            DEDUP_WINDOW_MS,
+          ),
+        /FAIL_CLOSED: spoofing de appScope/i,
+      );
+      assert.throws(
+        () => melodicStore.exportTelemetry7d({ appScope: "preflight", now: nowMs }),
+        /FAIL_CLOSED: spoofing de appScope/i,
+      );
+      assert.throws(
+        () =>
+          createCspReportHandler({
+            appScope: "preflight",
+            store: melodicStore,
+          }),
+        /FAIL_CLOSED: spoofing de appScope/i,
+      );
+    } finally {
+      melodicStore.close();
+    }
+
+    // Spoofing no artefato validado + chaves extras no schema fechado + colisão pós-NFC em JCS
+    assert.throws(
+      () =>
+        validateCspTelemetry7dArtifact(
+          {
+            schema: "preflight/trusted-types-telemetry-7d/v1",
+            app_scope: "preflight",
+            window_days: 7,
+            violations_legitimate: 0,
+            sources_independent: ["csp_report_sqlite"],
+            eligible_for_enforce: true,
+          },
+          "melodic-lab",
+        ),
+      /FAIL_CLOSED: spoofing de app_scope/i,
+    );
+    assert.throws(
+      () =>
+        validateCspTelemetry7dArtifact(
+          {
+            schema: "melodic-lab/trusted-types-telemetry-7d/v1",
+            app_scope: "melodic-lab",
+            window_days: 7,
+            violations_legitimate: 0,
+            sources_independent: ["csp_report_sqlite"],
+            eligible_for_enforce: true,
+            extra_field: "forged",
+          },
+          "melodic-lab",
+        ),
+      /FAIL_CLOSED: schema fechado/i,
+    );
+    assert.throws(
+      () => canonicalizeJcs({ ["caf\u00e9"]: 1, ["cafe\u0301"]: 2 }),
+      /colisão de chaves pós-NFC/i,
+    );
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
   }
 });

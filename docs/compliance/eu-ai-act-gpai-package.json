@@ -101,19 +101,35 @@
       {
         "record_id": "tdpr-arkhe-ptbr-tech-code-v2",
         "dataset_id": "arkhe-ptbr-tech-code-v2",
+        "source": "arkhe-curated/pt-br-tech-code-fertility-v2",
         "source_origin": "Corpus técnico e de código curado internamente para validação de fertilidade BPE em pt-BR e código",
+        "license": "Apache-2.0",
         "license_spdx": "Apache-2.0",
-        "consent_status": "PUBLIC_LICENSE_NO_PII",
+        "consent_status": "OPEN_LICENSE_VERIFIED",
+        "copyright_legal_basis": "EXPLICIT_LICENSE_GRANT",
+        "contamination_flags": [],
+        "benchmark_overlap_impact": "DECONTAMINATED_VERIFIED",
         "tdm_opt_out_checked": true,
         "sha256": "c705ac5052281963932588b08f085c293b393b593a9aca82d1219add4d4692c9",
         "manifest_path": "cognition/benchmarks/v2/ptbr_tech_code_fertility.jsonl"
       }
     ],
+    "versioned_data_card": {
+      "version": "1.0.0",
+      "hash": "c705ac5052281963932588b08f085c293b393b593a9aca82d1219add4d4692c9",
+      "changelog": [
+        "v1.0.0: congelamento inicial do data card F1/GPAI com proveniência verificada, consent_status, base legal TDM/copyright e descontaminação F2/F6."
+      ]
+    },
     "versioned_data_cards": [
       {
         "card_id": "dc-arkhe-ptbr-tech-code-v2",
         "dataset_id": "arkhe-ptbr-tech-code-v2",
         "version": "1.0.0",
+        "hash": "c705ac5052281963932588b08f085c293b393b593a9aca82d1219add4d4692c9",
+        "changelog": [
+          "v1.0.0: congelamento inicial do data card F1/GPAI com proveniência verificada, consent_status, base legal TDM/copyright e descontaminação F2/F6."
+        ],
         "summary": "Data card versionado do corpus de referência em pt-BR, código e dígitos utilizado na calibração de tokenização e governança de dados do pacote EU AI Act GPAI.",
         "languages": [
           "pt-BR",

@@ -1,6 +1,6 @@
 use arkhe_governance_journal::{
     GovernanceReplayJournal, ReplayJournalError, SlhDsaContingencyEntry,
-    SlhDsaContingencyTrustPolicy, SlhDsaEmergencyRotationParams,
+    VerifiedSlhDsaContingencyEnvelope,
 };
 use std::path::Path;
 use thiserror::Error;
@@ -245,35 +245,16 @@ impl PersistentReplayStore {
         Ok(())
     }
 
-    /// Verifica off-chain (FIPS 205), valida política de confiança/payload canônico/monotonicidade
-    /// e persiste atomicamente o envelope de contingência e eventual rotação emergencial sob
+    /// Persiste atomicamente um [`VerifiedSlhDsaContingencyEnvelope`] já verificado off-chain
+    /// (FIPS 205, política de confiança e payload canônico) e eventual rotação emergencial sob
     /// uma única transação SQLite `BEGIN IMMEDIATE`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn verify_and_record_slh_dsa_contingency_atomic(
+    pub fn record_verified_slh_dsa_contingency_atomic(
         &mut self,
-        chain_id: &str,
-        rotation_epoch: u64,
-        payload: &[u8],
-        public_key: &[u8],
-        signature: &[u8],
-        fips205_context: &[u8],
-        quorum_root_commitment: [u8; 32],
-        recorded_at: u64,
-        trust_policy: &SlhDsaContingencyTrustPolicy,
-        emergency_rotation: Option<&SlhDsaEmergencyRotationParams>,
+        envelope: VerifiedSlhDsaContingencyEnvelope,
     ) -> Result<(SlhDsaContingencyEntry, bool), ReplayError> {
-        let outcome = self.journal.verify_and_record_slh_dsa_contingency_atomic(
-            chain_id,
-            rotation_epoch,
-            payload,
-            public_key,
-            signature,
-            fips205_context,
-            quorum_root_commitment,
-            recorded_at,
-            trust_policy,
-            emergency_rotation,
-        )?;
+        let outcome = self
+            .journal
+            .record_verified_slh_dsa_contingency_atomic(envelope)?;
         Ok(outcome)
     }
 
