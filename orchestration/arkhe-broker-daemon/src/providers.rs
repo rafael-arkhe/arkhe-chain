@@ -16,6 +16,10 @@ use crate::{
 };
 use arkhe_barrier::MediatedGrant;
 use arkhe_core::Digest32;
+use arkhe_runtime::portable_wer::{
+    build_hardened_http_client, read_http_body_bounded, validate_service_url_with_policy,
+    MAX_HTTP_RESPONSE_BYTES,
+};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -62,162 +66,9 @@ struct BoundProviderAdapter {
     client: reqwest::Client,
 }
 
-/// Limite máximo (2 MiB) para leitura de corpo de resposta HTTP no `arkhe-broker-daemon`.
-pub const MAX_BROKER_HTTP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
-
-/// Timeout padrão de conexão TCP/TLS (5 s) para clientes HTTP de saída do broker.
-pub const DEFAULT_BROKER_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-
-fn is_forbidden_broker_host(host: &str) -> bool {
-    let normalized = host.trim_end_matches('.');
-    if normalized.eq_ignore_ascii_case("metadata.google.internal")
-        || normalized.eq_ignore_ascii_case("metadata.goog")
-        || normalized.eq_ignore_ascii_case("metadata")
-        || normalized.eq_ignore_ascii_case("metadata.aws.internal")
-        || normalized.eq_ignore_ascii_case("instance-data")
-    {
-        return true;
-    }
-    let bare = normalized
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(normalized);
-    match bare.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(v4)) => v4.is_link_local() || v4.is_unspecified(),
-        Ok(std::net::IpAddr::V6(v6)) => {
-            if v6.is_unspecified() {
-                return true;
-            }
-            let segs = v6.segments();
-            // fe80::/10 link-local IPv6
-            if (segs[0] & 0xffc0) == 0xfe80 {
-                return true;
-            }
-            // AWS IMDSv2 IPv6 endpoint fd00:ec2::254
-            if v6 == std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254) {
-                return true;
-            }
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return v4.is_link_local() || v4.is_unspecified();
-            }
-            let is_v4_compat = segs[0] == 0
-                && segs[1] == 0
-                && segs[2] == 0
-                && segs[3] == 0
-                && segs[4] == 0
-                && segs[5] == 0;
-            if is_v4_compat {
-                let v4 = std::net::Ipv4Addr::new(
-                    (segs[6] >> 8) as u8,
-                    (segs[6] & 0xff) as u8,
-                    (segs[7] >> 8) as u8,
-                    (segs[7] & 0xff) as u8,
-                );
-                return v4.is_link_local() || v4.is_unspecified();
-            }
-            false
-        }
-        Err(_) => false,
-    }
-}
-
-fn is_strict_loopback_host(host: &str) -> bool {
-    let normalized = host.trim_end_matches('.');
-    if normalized.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    let bare = normalized
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(normalized);
-    match bare.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(v4)) => v4 == std::net::Ipv4Addr::LOCALHOST,
-        Ok(std::net::IpAddr::V6(v6)) => v6 == std::net::Ipv6Addr::LOCALHOST,
-        Err(_) => false,
-    }
-}
-
-/// Valida que endpoints externos do broker usem `https://` em produção ou `http://`
-/// estritamente em loopback quando `allow_loopback_http` for `true`.
-///
-/// Bloqueia credenciais embutidas (`user:pass@`), `169.254.0.0/16`, `fe80::/10`,
-/// `0.0.0.0`/`::`, hosts de metadados de nuvem e `http://` fora de loopback.
-pub fn validate_provider_url(url: &str, allow_loopback_http: bool) -> Result<reqwest::Url, String> {
-    let trimmed = url.trim();
-    if trimmed.is_empty() {
-        return Err("FAIL_CLOSED: provider URL must not be empty".into());
-    }
-    let parsed = reqwest::Url::parse(trimmed)
-        .map_err(|e| format!("FAIL_CLOSED: invalid provider URL '{trimmed}': {e}"))?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(
-            "FAIL_CLOSED: provider URL must not embed credentials (user:pass@ rejected)".into(),
-        );
-    }
-    let scheme = parsed.scheme();
-    if scheme != "https" && scheme != "http" {
-        return Err(format!(
-            "FAIL_CLOSED: provider URL '{trimmed}' must use https:// (unsupported scheme '{scheme}')"
-        ));
-    }
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| "FAIL_CLOSED: provider URL must include a host".to_string())?;
-    if is_forbidden_broker_host(host) {
-        return Err(format!(
-            "FAIL_CLOSED: provider URL '{trimmed}' targets forbidden link-local, unspecified, or metadata host '{host}'"
-        ));
-    }
-    if scheme == "http" && !(allow_loopback_http && is_strict_loopback_host(host)) {
-        return Err(format!(
-            "FAIL_CLOSED: provider URL '{trimmed}' must use https:// (raw http:// rejected outside loopback)"
-        ));
-    }
-    Ok(parsed)
-}
-
-pub(crate) fn build_hardened_http_client(
-    timeout: Duration,
-    label: &str,
-) -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(DEFAULT_BROKER_HTTP_CONNECT_TIMEOUT)
-        .timeout(timeout)
-        .build()
-        .map_err(|e| {
-            format!("FAIL_CLOSED: failed to build hardened HTTP client for '{label}': {e}")
-        })
-}
-
-/// Lê o corpo de uma resposta HTTP em chunks respeitando o limite máximo `max_bytes`.
-pub async fn read_bounded_http_body(
-    mut resp: reqwest::Response,
-    max_bytes: usize,
-    label: &str,
-) -> Result<Vec<u8>, String> {
-    if let Some(len) = resp.content_length() {
-        if len > max_bytes as u64 {
-            return Err(format!(
-                "FAIL_CLOSED: {label} HTTP response body exceeds maximum size limit of {max_bytes} bytes"
-            ));
-        }
-    }
-    let mut body = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| format!("failed reading {label} HTTP response body: {e}"))?
-    {
-        if body.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(format!(
-                "FAIL_CLOSED: {label} HTTP response body exceeds maximum size limit of {max_bytes} bytes"
-            ));
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
-}
+/// Limite máximo (2 MiB) para leitura de corpo de resposta HTTP no `arkhe-broker-daemon`
+/// (reexportado do contrato canônico `arkhe_runtime::portable_wer::MAX_HTTP_RESPONSE_BYTES`).
+pub const MAX_BROKER_HTTP_RESPONSE_BYTES: usize = MAX_HTTP_RESPONSE_BYTES;
 
 fn load_provider_secret(
     cfg: &ProviderAdapterConfig,
@@ -333,12 +184,17 @@ impl ProviderAdapterRegistry {
                         .into(),
                 );
             }
-            validate_provider_url(&cfg.execute_url, allow_loopback_http)?;
-            validate_provider_url(&cfg.idempotency_url, allow_loopback_http)?;
+            validate_service_url_with_policy(&cfg.execute_url, allow_loopback_http)
+                .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+            validate_service_url_with_policy(&cfg.idempotency_url, allow_loopback_http)
+                .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
             let bearer_secret = load_provider_secret(cfg, credential_dir)?;
             let timeout_ms = cfg.timeout_ms.max(500);
-            let client =
-                build_hardened_http_client(Duration::from_millis(timeout_ms), &cfg.provider_id)?;
+            let client = build_hardened_http_client(
+                Some(Duration::from_millis(timeout_ms)),
+                &cfg.provider_id,
+            )
+            .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
 
             let key = (cfg.action.clone(), cfg.scope.clone());
             if adapters.contains_key(&key) {
@@ -434,9 +290,9 @@ impl BrokerEffectExecutor for ProviderAdapterRegistry {
                 status.as_u16()
             ));
         }
-        let bytes =
-            read_bounded_http_body(resp, MAX_BROKER_HTTP_RESPONSE_BYTES, &adapter.provider_id)
-                .await?;
+        let bytes = read_http_body_bounded(resp, MAX_HTTP_RESPONSE_BYTES, &adapter.provider_id)
+            .await
+            .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
         if !status.is_success() {
             return Err(format!(
                 "provider '{}' rejected execution with HTTP {}: {}",
@@ -518,11 +374,12 @@ impl ProviderIdempotencyClient for ProviderAdapterRegistry {
                 adapter.provider_id
             ));
         }
-        let body_bytes =
-            read_bounded_http_body(resp, MAX_BROKER_HTTP_RESPONSE_BYTES, &adapter.provider_id)
-                .await?;
+        let resp_bytes =
+            read_http_body_bounded(resp, MAX_HTTP_RESPONSE_BYTES, &adapter.provider_id)
+                .await
+                .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
         let parsed: ProviderIdempotencyResponse =
-            serde_json::from_slice(&body_bytes).map_err(|e| {
+            serde_json::from_slice(&resp_bytes).map_err(|e| {
                 format!(
                     "provider '{}' returned invalid idempotency JSON: {e}",
                     adapter.provider_id

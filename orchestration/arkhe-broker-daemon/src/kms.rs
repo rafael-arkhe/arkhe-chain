@@ -4,9 +4,9 @@
 //! an external KMS or HSM. Every returned Ed25519 signature is verified against
 //! the pinned public key before being emitted in a [`crate::daemon::SignedBrokerReceipt`].
 
-use crate::providers::{
-    build_hardened_http_client, read_bounded_http_body, validate_provider_url,
-    MAX_BROKER_HTTP_RESPONSE_BYTES,
+use arkhe_runtime::portable_wer::{
+    build_hardened_http_client, read_http_body_bounded, validate_service_url,
+    MAX_HTTP_RESPONSE_BYTES,
 };
 use async_trait::async_trait;
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -172,8 +172,9 @@ impl HttpKmsBackend {
         bearer_token_env: Option<String>,
     ) -> Result<Self, String> {
         let endpoint_url = endpoint_url.into();
-        validate_provider_url(&endpoint_url, true)?;
-        let client = build_hardened_http_client(Duration::from_secs(15), "KMS")?;
+        validate_service_url(&endpoint_url).map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+        let client = build_hardened_http_client(Some(Duration::from_secs(15)), "KMS")
+            .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
         Ok(Self {
             endpoint_url,
             bearer_token_env,
@@ -217,15 +218,16 @@ impl KmsSigningBackend for HttpKmsBackend {
         let status = resp.status();
         if status.is_redirection() {
             return Err(format!(
-                "FAIL_CLOSED: KMS endpoint redirect HTTP {} rejected",
+                "FAIL_CLOSED: KMS endpoint redirect HTTP {} rejected (fail-closed)",
                 status.as_u16()
             ));
         }
         if !status.is_success() {
             return Err(format!("KMS endpoint returned HTTP {status}"));
         }
-        let resp_bytes =
-            read_bounded_http_body(resp, MAX_BROKER_HTTP_RESPONSE_BYTES, "KMS").await?;
+        let resp_bytes = read_http_body_bounded(resp, MAX_HTTP_RESPONSE_BYTES, "KMS")
+            .await
+            .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
         let parsed: HttpKmsSignResponse = serde_json::from_slice(&resp_bytes)
             .map_err(|e| format!("invalid KMS response: {e}"))?;
         let bytes = hex::decode(&parsed.signature_hex)

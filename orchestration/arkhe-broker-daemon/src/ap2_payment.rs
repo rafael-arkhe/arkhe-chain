@@ -16,10 +16,7 @@
 use crate::{
     daemon::BrokerEffectExecutor,
     kms::BrokerReceiptSigner,
-    providers::{
-        build_hardened_http_client, read_bounded_http_body, validate_provider_url,
-        ProviderAdapterRegistry, MAX_BROKER_HTTP_RESPONSE_BYTES,
-    },
+    providers::ProviderAdapterRegistry,
     queue::{LeasedBrokerJob, UncertainJob},
     reconciler::{ProviderIdempotencyClient, ProviderQueryOutcome},
     temporal_guard::{
@@ -29,6 +26,10 @@ use crate::{
 };
 use arkhe_barrier::MediatedGrant;
 use arkhe_core::{formal_proof::PaymentExecution, Digest32};
+use arkhe_runtime::portable_wer::{
+    build_hardened_http_client, read_http_body_bounded, validate_service_url_with_policy,
+    MAX_HTTP_RESPONSE_BYTES,
+};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -263,18 +264,19 @@ impl Ap2PaymentExecutor {
                     "FAIL_CLOSED: invalid AP2 payment channel configuration for network '{network}'"
                 ));
             }
-            validate_provider_url(&ch.settlement_rail, allow_loopback_http)?;
+            validate_service_url_with_policy(&ch.settlement_rail, allow_loopback_http)
+                .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
             let status_url = ch
                 .status_url
                 .clone()
                 .unwrap_or_else(|| format!("{}/status", ch.settlement_rail.trim_end_matches('/')));
-            validate_provider_url(&status_url, allow_loopback_http)?;
+            validate_service_url_with_policy(&status_url, allow_loopback_http)
+                .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
             let credential_secret = resolve_channel_secret(network, ch, credential_dir)?;
             let timeout_ms = ch.timeout_ms.max(500);
-            let client = build_hardened_http_client(
-                Duration::from_millis(timeout_ms),
-                &format!("AP2 payment '{network}'"),
-            )?;
+            let client =
+                build_hardened_http_client(Some(Duration::from_millis(timeout_ms)), network)
+                    .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
             channels.insert(
                 network.clone(),
                 BoundPaymentChannel {
@@ -405,12 +407,10 @@ impl Ap2PaymentExecutor {
                 "settlement rail status probe returned HTTP {status}"
             ));
         }
-        let resp_bytes = read_bounded_http_body(
-            resp,
-            MAX_BROKER_HTTP_RESPONSE_BYTES,
-            "AP2 settlement rail status",
-        )
-        .await?;
+        let resp_bytes =
+            read_http_body_bounded(resp, MAX_HTTP_RESPONSE_BYTES, "settlement rail status")
+                .await
+                .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
         let parsed: SettlementRailStatusResponse = serde_json::from_slice(&resp_bytes)
             .map_err(|e| format!("invalid settlement rail status JSON: {e}"))?;
 
@@ -556,9 +556,9 @@ impl BrokerEffectExecutor for Ap2PaymentExecutor {
         if !status.is_success() {
             return Err(format!("settlement rail rejected payment: HTTP {status}"));
         }
-        let resp_bytes =
-            read_bounded_http_body(resp, MAX_BROKER_HTTP_RESPONSE_BYTES, "AP2 settlement rail")
-                .await?;
+        let resp_bytes = read_http_body_bounded(resp, MAX_HTTP_RESPONSE_BYTES, "settlement rail")
+            .await
+            .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
         let parsed: SettlementRailResponse = serde_json::from_slice(&resp_bytes)
             .map_err(|e| format!("invalid settlement rail response JSON: {e}"))?;
         if parsed.rail_receipt_id.trim().is_empty() {
