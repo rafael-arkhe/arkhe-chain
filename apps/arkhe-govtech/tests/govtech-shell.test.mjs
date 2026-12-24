@@ -1333,6 +1333,68 @@ test('test_govtech_new_case_persists_draft_guards_unload_and_supports_save_short
 
   assert.match(formatGovDraftSavedTime('2026-04-10T14:35:00.000Z'), /^\d{2}:\d{2}$/);
   assert.equal(formatGovDraftSavedTime('data-invalida'), '');
+
+  // 4. Verificação de consumidor em components/govtech-forms.tsx
+  const formsSrc = readFileSync(resolve(root, 'components/govtech-forms.tsx'), 'utf8');
+  const newCaseStart = formsSrc.indexOf('export function GovNewCase');
+  const policyStart = formsSrc.indexOf('export function GovPolicy');
+  assert.ok(
+    newCaseStart !== -1 && policyStart > newCaseStart,
+    'GovNewCase deve existir antes de GovPolicy em components/govtech-forms.tsx',
+  );
+  const govNewCaseSrc = formsSrc.slice(newCaseStart, policyStart);
+
+  assert.doesNotMatch(
+    govNewCaseSrc,
+    /new FormData\(/,
+    'GovNewCase não deve usar new FormData(...) após migrar para estado controlado',
+  );
+  assert.match(govNewCaseSrc, /value=\{title\}/, 'GovNewCase deve controlar o campo title');
+  assert.match(govNewCaseSrc, /value=\{reference\}/, 'GovNewCase deve controlar o campo reference');
+  assert.match(govNewCaseSrc, /value=\{body\}/, 'GovNewCase deve controlar o campo body');
+  assert.match(govNewCaseSrc, /readGovCaseDraft\(/, 'GovNewCase deve hidratar rascunho via readGovCaseDraft');
+  assert.match(govNewCaseSrc, /writeGovCaseDraft\(/, 'GovNewCase deve persistir rascunho via writeGovCaseDraft');
+  assert.match(govNewCaseSrc, /clearGovCaseDraft\(/, 'GovNewCase deve limpar rascunho via clearGovCaseDraft');
+  assert.match(govNewCaseSrc, /hasGovCaseDraftContent\(/, 'GovNewCase deve checar conteúdo via hasGovCaseDraftContent');
+  assert.match(govNewCaseSrc, /GOV_CASE_DRAFT_DEBOUNCE_MS/, 'GovNewCase deve usar GOV_CASE_DRAFT_DEBOUNCE_MS no debounce');
+  assert.match(govNewCaseSrc, /beforeunload/, 'GovNewCase deve registrar proteção beforeunload');
+  assert.match(govNewCaseSrc, /isGovSaveShortcut\(/, 'GovNewCase deve tratar atalho Ctrl/Cmd+S via isGovSaveShortcut');
+  assert.match(govNewCaseSrc, /formRef\.current\?\.requestSubmit\(\)/, 'GovNewCase deve acionar requestSubmit() no atalho Ctrl/Cmd+S');
+  assert.match(govNewCaseSrc, /role="status" aria-live="polite"/, 'GovNewCase deve expor região role="status" aria-live="polite"');
+  assert.match(govNewCaseSrc, /Descartar rascunho/, 'GovNewCase deve oferecer botão "Descartar rascunho" no banner de restauração');
+  assert.match(
+    govNewCaseSrc,
+    /const ok = await submit\(payload\);[\s\S]*if \(ok\)[\s\S]*clearGovCaseDraft\(\)/,
+    'GovNewCase deve limpar o rascunho apenas após confirmação de sucesso do submit',
+  );
+
+  // 5. Verificação de consumidor em components/govtech-app.tsx
+  const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
+  assert.match(
+    appSrc,
+    /async function run\([^)]*\(\)\s*=>\s*Promise<unknown>[^)]*\):\s*Promise<boolean>/,
+    'govtech-app.tsx deve retornar Promise<boolean> em run()',
+  );
+  const newCaseMountMatch = appSrc.match(/<GovNewCase[\s\S]*?\/>\}/);
+  assert.ok(newCaseMountMatch, 'GovNewCase deve ser montado em components/govtech-app.tsx');
+  const newCaseMountSrc = newCaseMountMatch[0];
+  assert.match(
+    newCaseMountSrc,
+    /await api<Case>\('govtech\/cases',\s*values\);\s*clearGovCaseDraft\(\);\s*setCreating\(false\);\s*openCase\(created\.id\);/,
+    'govtech-app.tsx deve limpar o rascunho atomicamente após POST /govtech/cases e antes de navegar',
+  );
+  assert.match(
+    newCaseMountSrc,
+    /cancel=\{\(\) => \{[\s\S]*hasGovCaseDraftContent\(readGovCaseDraft\(\)\)/,
+    'govtech-app.tsx deve preservar o rascunho ao cancelar o formulário',
+  );
+  const changeTabMatch = appSrc.match(/const changeTab = \([^)]*\) => \{[\s\S]*?\};/);
+  assert.ok(changeTabMatch, 'changeTab deve existir em components/govtech-app.tsx');
+  assert.doesNotMatch(
+    changeTabMatch[0],
+    /clearGovCaseDraft\(/,
+    'changeTab não deve apagar o rascunho local ao trocar de aba',
+  );
 });
 
 
