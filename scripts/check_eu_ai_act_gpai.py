@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -28,6 +29,18 @@ ALLOWED_EPISTEMIC_STATUSES: frozenset[str] = frozenset(
         "PENDING_LEGAL_REVIEW",
     }
 )
+
+ALLOWED_CONSENT_STATUSES: frozenset[str] = frozenset(
+    {
+        "EXPLICIT_CONSENT_VERIFIED",
+        "PUBLIC_LICENSE_NO_PII",
+        "LEGITIMATE_INTEREST_ASSESSED",
+        "SYNTHETIC_INTERNAL_NO_PERSONAL_DATA",
+    }
+)
+
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
 
 REQUIRED_TOP_LEVEL_FIELDS: tuple[str, ...] = (
     "schema_version",
@@ -82,6 +95,28 @@ REQUIRED_GOVERNANCE_INTEGRATION_FIELDS: tuple[str, ...] = (
     "tests",
 )
 
+REQUIRED_TRAINING_DATA_PROVENANCE_FIELDS: tuple[str, ...] = (
+    "record_id",
+    "dataset_id",
+    "source_origin",
+    "license_spdx",
+    "consent_status",
+    "tdm_opt_out_checked",
+    "sha256",
+    "manifest_path",
+)
+
+REQUIRED_VERSIONED_DATA_CARD_FIELDS: tuple[str, ...] = (
+    "card_id",
+    "dataset_id",
+    "version",
+    "summary",
+    "languages",
+    "provenance_record_ids",
+    "pii_redaction_applied",
+    "known_limitations",
+)
+
 ERR_PACKAGE_MISSING = "EU_AI_ACT_PACKAGE_MISSING"
 ERR_INVALID_JSON = "EU_AI_ACT_INVALID_JSON"
 ERR_SCHEMA_VERSION_MISMATCH = "EU_AI_ACT_SCHEMA_VERSION_MISMATCH"
@@ -91,7 +126,61 @@ ERR_EMPTY_REFERENCE_LIST = "EU_AI_ACT_EMPTY_REFERENCE_LIST"
 ERR_PATH_TRAVERSAL = "EU_AI_ACT_PATH_TRAVERSAL"
 ERR_REFERENCED_PATH_MISSING = "EU_AI_ACT_REFERENCED_PATH_MISSING"
 ERR_REFERENCED_PATH_EMPTY = "EU_AI_ACT_REFERENCED_PATH_EMPTY"
-ERR_VALIDATOR_NOT_IMPLEMENTED = "EU_AI_ACT_VALIDATOR_NOT_IMPLEMENTED"
+ERR_MISSING_CONSENT_STATUS = "EU_AI_ACT_MISSING_CONSENT_STATUS"
+ERR_INVALID_CONSENT_STATUS = "EU_AI_ACT_INVALID_CONSENT_STATUS"
+ERR_MISSING_DATA_CARD = "EU_AI_ACT_MISSING_DATA_CARD"
+ERR_PROVENANCE_DATA_CARD_MISMATCH = "EU_AI_ACT_PROVENANCE_DATA_CARD_MISMATCH"
+
+TRAINING_DATA_PROVENANCE_RECORD_SCHEMA: dict[str, Any] = {
+    "title": "TrainingDataProvenanceRecord",
+    "description": (
+        "Registro verificável de proveniência de dados de treinamento com status de "
+        "consentimento explícito, checagem de opt-out TDM e vínculo SHA-256."
+    ),
+    "type": "object",
+    "required": list(REQUIRED_TRAINING_DATA_PROVENANCE_FIELDS),
+    "properties": {
+        "record_id": {"type": "string", "minLength": 1},
+        "dataset_id": {"type": "string", "minLength": 1},
+        "source_origin": {"type": "string", "minLength": 1},
+        "license_spdx": {"type": "string", "minLength": 1},
+        "consent_status": {
+            "type": "string",
+            "enum": sorted(ALLOWED_CONSENT_STATUSES),
+        },
+        "tdm_opt_out_checked": {"type": "boolean", "const": True},
+        "sha256": {"type": "string", "pattern": SHA256_HEX_RE.pattern},
+        "manifest_path": {"type": "string", "minLength": 1},
+    },
+}
+
+VERSIONED_DATA_CARD_SCHEMA: dict[str, Any] = {
+    "title": "VersionedDataCard",
+    "description": (
+        "Data card versionado por SemVer vinculando resumo público, idiomas, redação de PII, "
+        "limitações conhecidas e registros de proveniência de treinamento."
+    ),
+    "type": "object",
+    "required": list(REQUIRED_VERSIONED_DATA_CARD_FIELDS),
+    "properties": {
+        "card_id": {"type": "string", "minLength": 1},
+        "dataset_id": {"type": "string", "minLength": 1},
+        "version": {"type": "string", "pattern": SEMVER_RE.pattern},
+        "summary": {"type": "string", "minLength": 1},
+        "languages": {
+            "type": "array",
+            "minItems": 1,
+            "items": {"type": "string", "minLength": 1},
+        },
+        "provenance_record_ids": {
+            "type": "array",
+            "minItems": 1,
+            "items": {"type": "string", "minLength": 1},
+        },
+        "pii_redaction_applied": {"type": "boolean", "const": True},
+        "known_limitations": {"type": "string", "minLength": 1},
+    },
+}
 
 EU_AI_ACT_GPAI_SCHEMA: dict[str, Any] = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -118,7 +207,23 @@ EU_AI_ACT_GPAI_SCHEMA: dict[str, Any] = {
         },
         "art_53_1_c_d_training_data_and_copyright": {
             "type": "object",
-            "required": list(REQUIRED_ART_53_1_C_D_FIELDS),
+            "required": [
+                *REQUIRED_ART_53_1_C_D_FIELDS,
+                "training_data_provenance_records",
+                "versioned_data_cards",
+            ],
+            "properties": {
+                "training_data_provenance_records": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": TRAINING_DATA_PROVENANCE_RECORD_SCHEMA,
+                },
+                "versioned_data_cards": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": VERSIONED_DATA_CARD_SCHEMA,
+                },
+            },
         },
         "art_55_systemic_risk_mitigation": {
             "type": "object",
@@ -130,6 +235,58 @@ EU_AI_ACT_GPAI_SCHEMA: dict[str, Any] = {
         },
     },
 }
+
+
+@dataclass(frozen=True)
+class TrainingDataProvenanceRecord:
+    """Registro de proveniência de dados de treinamento exigido no check EU AI Act GPAI."""
+
+    record_id: str
+    dataset_id: str
+    source_origin: str
+    license_spdx: str
+    consent_status: str
+    tdm_opt_out_checked: bool
+    sha256: str
+    manifest_path: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "record_id": self.record_id,
+            "dataset_id": self.dataset_id,
+            "source_origin": self.source_origin,
+            "license_spdx": self.license_spdx,
+            "consent_status": self.consent_status,
+            "tdm_opt_out_checked": self.tdm_opt_out_checked,
+            "sha256": self.sha256,
+            "manifest_path": self.manifest_path,
+        }
+
+
+@dataclass(frozen=True)
+class VersionedDataCard:
+    """Data card versionado exigido no check EU AI Act GPAI (Art. 53(1)(c)/(d))."""
+
+    card_id: str
+    dataset_id: str
+    version: str
+    summary: str
+    languages: tuple[str, ...]
+    provenance_record_ids: tuple[str, ...]
+    pii_redaction_applied: bool
+    known_limitations: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "card_id": self.card_id,
+            "dataset_id": self.dataset_id,
+            "version": self.version,
+            "summary": self.summary,
+            "languages": list(self.languages),
+            "provenance_record_ids": list(self.provenance_record_ids),
+            "pii_redaction_applied": self.pii_redaction_applied,
+            "known_limitations": self.known_limitations,
+        }
 
 
 @dataclass(frozen=True)
@@ -328,6 +485,29 @@ def _validate_required_section_fields(
                 )
             )
     return section
+
+
+def validate_training_data_provenance_records(
+    section: Mapping[str, Any],
+    *,
+    repo_root: Path,
+    violations: list[ComplianceViolation],
+    checked_paths: set[str],
+) -> dict[str, TrainingDataProvenanceRecord]:
+    """Interface de validação de `TrainingDataProvenanceRecord` (ativada no commit seguinte)."""
+    del section, repo_root, violations, checked_paths
+    return {}
+
+
+def validate_versioned_data_cards(
+    section: Mapping[str, Any],
+    *,
+    provenance_records: Mapping[str, TrainingDataProvenanceRecord],
+    violations: list[ComplianceViolation],
+) -> list[VersionedDataCard]:
+    """Interface de validação de `VersionedDataCard` (ativada no commit seguinte)."""
+    del section, provenance_records, violations
+    return []
 
 
 def _validate_package_internal(
