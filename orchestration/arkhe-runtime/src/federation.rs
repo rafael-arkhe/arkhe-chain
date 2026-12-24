@@ -208,6 +208,8 @@ pub struct FederationCoordinator {
     trusted_workloads: Vec<WorkloadIdentityBinding>,
 }
 
+/// Fallback sintético de identidade de workload restrito exclusivamente a `try_new`
+/// em contextos de teste/dev não produtivos; nunca utilizado em `try_new_production`.
 fn default_runtime_workload_identity(instance_id: &str) -> WorkloadIdentityBinding {
     let workload_id = format!("arkhe-runtime:{instance_id}");
     let binary_sha256 = Digest32::blake3(
@@ -244,7 +246,27 @@ fn default_runtime_workload_identity(instance_id: &str) -> WorkloadIdentityBindi
 
 impl FederationCoordinator {
     /// Constructs a validated multi-hub [`FederationCoordinator`] in fail-closed mode.
+    ///
+    /// Para execução em produção, utilize obrigatoriamente [`Self::try_new_production`], que
+    /// exige `local_workload_identity` e `trusted_workloads` atestados sem fallback sintético.
     pub fn try_new(config: FederationConfig) -> Result<Self, FederationError> {
+        let local_workload_identity = config
+            .local_workload_identity
+            .clone()
+            .unwrap_or_else(|| default_runtime_workload_identity(&config.instance_id));
+        let trusted_workloads = if config.trusted_workloads.is_empty() {
+            vec![local_workload_identity.clone()]
+        } else {
+            config.trusted_workloads.clone()
+        };
+        Self::try_new_with_workloads(config, local_workload_identity, trusted_workloads)
+    }
+
+    fn try_new_with_workloads(
+        config: FederationConfig,
+        local_workload_identity: WorkloadIdentityBinding,
+        trusted_workloads: Vec<WorkloadIdentityBinding>,
+    ) -> Result<Self, FederationError> {
         config.validate()?;
         let quarantine_ledger: Arc<dyn QuarantineLedgerStore> =
             if let Some(ref audit_path) = config.correlated_audit_path {
@@ -302,9 +324,6 @@ impl FederationCoordinator {
             .filter(|&ms| ms > 0)
             .map(Duration::from_millis)
             .unwrap_or(DEFAULT_COGNITION_HEDGE_DELAY);
-
-        let local_workload_identity = default_runtime_workload_identity(&config.instance_id);
-        let trusted_workloads = vec![local_workload_identity.clone()];
 
         Ok(Self {
             config,
@@ -1517,11 +1536,18 @@ impl FederationCoordinator {
 
     /// Instancia um [`FederationCoordinator`] de produção conectado ao sink durável NDJSON
     /// e ao [`FleetEmergentEffectAggregator`] configurado no [`FederationConfig`], falhando
-    /// fechado caso o caminho durável de auditoria esteja ausente.
+    /// fechado caso o caminho durável de auditoria ou a atestação de workload
+    /// (`local_workload_identity` / `trusted_workloads`) estejam ausentes ou inválidos.
     pub fn try_new_production(
         config: FederationConfig,
         shared_aggregator: Option<Arc<dyn EmergentEffectAggregator>>,
     ) -> Result<Arc<Self>, FederationError> {
+        let (local_workload_identity, trusted_workloads) = {
+            let (local, trusted) = config
+                .validate_production_workload_attestation()
+                .map_err(FederationError::InvalidConfig)?;
+            (local.clone(), trusted.to_vec())
+        };
         let audit_path = config.correlated_audit_path.clone().ok_or_else(|| {
             FederationError::InvalidConfig(
                 "correlated_audit_path is required for production federation (fail-closed; no InMemory fallback)".into(),
@@ -1554,9 +1580,15 @@ impl FederationCoordinator {
             fleet_ood.validate()?;
         }
 
-        let mut coordinator = Self::try_new(config)?
-            .with_audit_sink(Arc::new(sink))
-            .with_emergent_aggregator(aggregator);
+        let mut coordinator = Self::try_new_with_workloads(
+            config,
+            local_workload_identity.clone(),
+            trusted_workloads.clone(),
+        )?
+        .with_local_workload_identity(local_workload_identity)
+        .with_trusted_workloads(trusted_workloads)
+        .with_audit_sink(Arc::new(sink))
+        .with_emergent_aggregator(aggregator);
         if let Some(seam_s7) = seam_s7_cfg {
             let publisher = Arc::new(
                 EvmJsonRpcSeamS7AuthorityPublisher::new(
@@ -3934,6 +3966,8 @@ mod tests {
             seam_s7: None,
             fleet_ood_reporter: None,
             cascade_revocation_sla_ms: DEFAULT_CASCADE_REVOCATION_SLA_MS,
+            local_workload_identity: None,
+            trusted_workloads: Vec::new(),
         };
 
         let trusted_binding = WorkloadIdentityBinding {
