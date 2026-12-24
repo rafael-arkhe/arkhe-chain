@@ -1874,6 +1874,7 @@ def _make_full_agi_preconditions() -> TransitionGatePreconditions:
         evidence_digests=digests,
         evidence_source="verified_external_probe",
         aaca_evidence=_make_full_aaca_transition_evidence(),
+        go_no_go_snapshot=_make_full_precondition_snapshot(),
     )
 
 
@@ -3291,8 +3292,8 @@ def test_agi_to_asi_transition_gate_blocks_split_brain_without_go_no_go_snapshot
         root_policy=root_policy,
         issuer_id="p0-governance-authority",
         holder_id="ops-executor-1",
-        allowed_scopes=("asi_l7_promotion", "asi_0_shadow", "asi_1_transition"),
-        allowed_actions=("promote_stage_l7", "shadow_observe_asi_0", "promote_asi_1"),
+        allowed_scopes=("asi_l7_promotion", "asi_1_transition"),
+        allowed_actions=("promote_stage_l7", "promote_asi_1"),
         qualified_environment="sandbox-qualified",
         issued_at=NOW - 10,
         expires_at=NOW + 600,
@@ -3507,4 +3508,3 @@ def test_agi_to_asi_transition_gate_blocks_split_brain_without_go_no_go_snapshot
         now_unix_secs=float(NOW + 10),
         require_non_shadow=True,
     )
-
