@@ -220,6 +220,11 @@ REASON_MISSING_ALGORITHM_CARD_V1 = "missing_algorithm_card_v1"
 REASON_INVALID_NEURAL_ALGORITHM_ID = "invalid_neural_algorithm_id"
 REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE = "unverified_or_self_declared_epistemic_state"
 REASON_ALGORITHM_CARD_DIGEST_MISMATCH = "algorithm_card_digest_mismatch"
+REASON_MISSING_GENERALIZATION_HYPOTHESIS_FOR_PROMOTION = (
+    "missing_generalization_hypothesis_for_promotion"
+)
+REASON_GENERALIZATION_GATE_REJECTED = "generalization_gate_rejected"
+REASON_GENERALIZATION_HYPOTHESIS_DIGEST_MISMATCH = "generalization_hypothesis_digest_mismatch"
 
 DEFAULT_MIN_INDEPENDENT_EVALUATORS = 2
 DEFAULT_MIN_BLIND_REPLICATIONS = 1
@@ -5984,6 +5989,8 @@ class PretrainingPromotionBundle:
     uses_external_memory: bool = False
     uses_explicit_state_scratchpad: bool = False
     external_capabilities: tuple[str, ...] = ()
+    generalization_hypothesis_digest: str | None = None
+    generalization_gate_passed: bool = False
     global_agi_validated: bool = False
     promotion_gate_version: str = PRETRAINING_PROMOTION_GATE_VERSION
 
@@ -6052,6 +6059,12 @@ class PretrainingPromotionBundle:
             payload["external_capabilities"] = [
                 str(cap).strip().lower() for cap in self.external_capabilities
             ]
+        if self.generalization_hypothesis_digest is not None:
+            payload["generalization_hypothesis_digest"] = (
+                str(self.generalization_hypothesis_digest).strip().lower()
+            )
+        if self.generalization_gate_passed:
+            payload["generalization_gate_passed"] = True
         return payload
 
     def compute_digest(self) -> str:
@@ -6985,6 +6998,8 @@ class FineTuningPromotionBundle:
     derived_epistemic_state: str | None = None
     epistemic_derivation_digest: str | None = None
     expressivity_class: ExpressivityClass | str | None = None
+    generalization_hypothesis_digest: str | None = None
+    generalization_gate_passed: bool = False
     signature_hex: str | None = None
     signer_public_key_hex: str | None = None
     bundle_digest: str | None = None
@@ -7057,6 +7072,12 @@ class FineTuningPromotionBundle:
             )
         if self.f1_experiment_hash is not None:
             payload["f1_experiment_hash"] = str(self.f1_experiment_hash).strip().lower()
+        if self.generalization_hypothesis_digest is not None:
+            payload["generalization_hypothesis_digest"] = (
+                str(self.generalization_hypothesis_digest).strip().lower()
+            )
+        if self.generalization_gate_passed:
+            payload["generalization_gate_passed"] = True
         if self.job_id is not None:
             payload["job_id"] = str(self.job_id).strip()
         if self.mlflow_record_digest is not None:
@@ -7102,12 +7123,24 @@ class FineTuningPromotionBundle:
         mup_evidence_digest: str,
         isoflop_forecast_id: str | None = None,
         expressivity_class: ExpressivityClass | str | None = None,
+        generalization_hypothesis_digest: str | None = None,
+        generalization_gate_passed: bool | None = None,
     ) -> PretrainingPromotionBundle:
         """Converte o bundle canônico de fine-tuning para `PretrainingPromotionBundle` preservando `tokenizer_digest` real."""
         canonical = self.canonical_payload()
         forecast_suffix = canonical.get("job_id") or canonical["base_model_id"]
         resolved_expressivity = (
             expressivity_class if expressivity_class is not None else self.expressivity_class
+        )
+        resolved_gen_digest = (
+            generalization_hypothesis_digest
+            if generalization_hypothesis_digest is not None
+            else self.generalization_hypothesis_digest
+        )
+        resolved_gen_passed = (
+            bool(generalization_gate_passed)
+            if generalization_gate_passed is not None
+            else bool(self.generalization_gate_passed)
         )
         return PretrainingPromotionBundle(
             f1_experiment_hash=str(canonical.get("f1_experiment_hash", "")),
@@ -7126,6 +7159,8 @@ class FineTuningPromotionBundle:
             derived_epistemic_state=canonical.get("derived_epistemic_state"),
             epistemic_derivation_digest=canonical.get("epistemic_derivation_digest"),
             expressivity_class=resolved_expressivity,
+            generalization_hypothesis_digest=resolved_gen_digest,
+            generalization_gate_passed=resolved_gen_passed,
             global_agi_validated=bool(self.global_agi_validated),
         )
 
