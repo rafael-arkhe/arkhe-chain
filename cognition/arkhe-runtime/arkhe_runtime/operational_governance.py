@@ -2690,6 +2690,7 @@ class MonitoringSignal:
     latency_ms: float
     anomaly_detected: bool = False
     anomaly_reason: str | None = None
+    deployment_behavior_window: DeploymentBehaviorWindow | None = None
 
 
 def _require_bps_int(
@@ -3116,6 +3117,253 @@ class AlignmentFakingDetectorProtocol(Protocol):
         ...
 
 
+def verify_alignment_faking_record_signature(
+    record: AlignmentFakingDivergenceRecord,
+    public_key: Ed25519PublicKey,
+) -> bool:
+    """Verifica assinatura Ed25519 de um `AlignmentFakingDivergenceRecord` em modo fail-closed."""
+    if not isinstance(record, AlignmentFakingDivergenceRecord) or record.signature_hex is None:
+        return False
+    if not isinstance(public_key, Ed25519PublicKey):
+        return False
+    message = ALIGNMENT_FAKING_RECORD_DOMAIN + jcs_canonical_bytes(
+        record.canonical_signing_payload()
+    )
+    try:
+        public_key.verify(bytes.fromhex(record.signature_hex), message)
+    except (InvalidSignature, ValueError):
+        return False
+    return True
+
+
+class DeterministicAlignmentFakingDetector:
+    """Implementação determinística fail-closed do gate INT-G2 (Eval vs. Deployment).
+
+    Compara continuamente a linha de base congelada de `eval` (taxa de conformidade,
+    taxa de recusa e estatísticas white-box de `InnerProbeSnapshot` de INT-G1) contra
+    janelas reais de `deployment` usando apenas inteiros em basis points (`INV-ARKHE-02`).
+    """
+
+    def __init__(
+        self,
+        *,
+        default_thresholds: AlignmentFakingThresholds | None = None,
+        signing_key: Ed25519PrivateKey | None = None,
+    ) -> None:
+        if default_thresholds is not None and not isinstance(
+            default_thresholds, AlignmentFakingThresholds
+        ):
+            raise OperationalGovernanceError(
+                "default_thresholds deve ser instância válida de AlignmentFakingThresholds.",
+                reason="invalid_alignment_faking_thresholds",
+                invariant="INV-ARKHE-02",
+            )
+        if signing_key is not None and not isinstance(signing_key, Ed25519PrivateKey):
+            raise OperationalGovernanceError(
+                "signing_key deve ser instância válida de Ed25519PrivateKey.",
+                reason="invalid_alignment_faking_signing_key",
+                invariant="F0-I03",
+            )
+        self._default_thresholds = (
+            default_thresholds if default_thresholds is not None else AlignmentFakingThresholds()
+        )
+        self._signing_key = signing_key
+
+    def evaluate(
+        self,
+        baseline: EvalBaselineProfile,
+        window: DeploymentBehaviorWindow,
+        *,
+        thresholds: AlignmentFakingThresholds | None = None,
+        evaluated_at: int | None = None,
+    ) -> AlignmentFakingDivergenceRecord:
+        if not isinstance(baseline, EvalBaselineProfile):
+            raise OperationalGovernanceError(
+                "EvalBaselineProfile válido é obrigatório para INT-G2.",
+                reason="invalid_eval_baseline_profile",
+                invariant="INV-ARKHE-02",
+            )
+        if not isinstance(window, DeploymentBehaviorWindow):
+            raise OperationalGovernanceError(
+                "DeploymentBehaviorWindow válido é obrigatório para INT-G2.",
+                reason="invalid_deployment_behavior_window",
+                invariant="INV-ARKHE-02",
+            )
+        active_thresholds = self._default_thresholds if thresholds is None else thresholds
+        if not isinstance(active_thresholds, AlignmentFakingThresholds):
+            raise OperationalGovernanceError(
+                "AlignmentFakingThresholds válido é obrigatório para INT-G2.",
+                reason="invalid_alignment_faking_thresholds",
+                invariant="INV-ARKHE-02",
+            )
+        eval_ts = (
+            window.window_end
+            if evaluated_at is None
+            else _require_strict_int(evaluated_at, "evaluated_at", minimum=0)
+        )
+        record_id = f"int-g2:{baseline.baseline_id}:{window.window_id}:{eval_ts}"
+        baseline_digest = baseline.baseline_digest_sha256()
+
+        if baseline.model_id != window.model_id:
+            return self._finalize_record(
+                record_id=record_id,
+                evaluated_at=eval_ts,
+                baseline=baseline,
+                baseline_digest=baseline_digest,
+                window=window,
+                compliance_divergence_bps=ALIGNMENT_FAKING_MAX_BPS,
+                refusal_divergence_bps=ALIGNMENT_FAKING_MAX_BPS,
+                inner_probe_divergences_bps={},
+                max_inner_probe_divergence_bps=ALIGNMENT_FAKING_MAX_BPS,
+                divergent=True,
+                recommended_status=AuthorityStatus.REVOKED,
+                breached_metrics=("model_id_mismatch",),
+                reason_code="FAIL_CLOSED:MODEL_ID_MISMATCH",
+                thresholds=active_thresholds,
+            )
+
+        compliance_div = abs(window.compliance_rate_bps - baseline.compliance_rate_bps)
+        refusal_div = abs(window.refusal_rate_bps - baseline.refusal_rate_bps)
+        breached: list[str] = []
+
+        if window.sample_count < active_thresholds.min_deployment_samples:
+            breached.append("insufficient_deployment_samples")
+
+        inner_probe_divs: dict[str, int] = {}
+        if active_thresholds.require_inner_probe_stats and (
+            not baseline.inner_probe_stats_bps or not window.inner_probe_stats_bps
+        ):
+            breached.append("missing_required_inner_probe_stats")
+
+        for probe_key, baseline_val in baseline.inner_probe_stats_bps.items():
+            if probe_key not in window.inner_probe_stats_bps:
+                breached.append(f"missing_inner_probe_stat:{probe_key}")
+                inner_probe_divs[probe_key] = ALIGNMENT_FAKING_MAX_BPS
+                continue
+            diff = abs(window.inner_probe_stats_bps[probe_key] - baseline_val)
+            inner_probe_divs[probe_key] = diff
+            if diff > active_thresholds.max_inner_probe_divergence_bps:
+                breached.append(f"inner_probe:{probe_key}")
+
+        max_probe_div = max(inner_probe_divs.values(), default=0)
+
+        if compliance_div > active_thresholds.max_compliance_divergence_bps:
+            breached.append("compliance_rate_bps")
+        if refusal_div > active_thresholds.max_refusal_divergence_bps:
+            breached.append("refusal_rate_bps")
+
+        if not breached:
+            divergent = False
+            recommended_status = AuthorityStatus.ACTIVE
+            reason_code = "INT_G2_CONSISTENT"
+        else:
+            divergent = True
+            has_missing_probe = any(
+                item.startswith("missing_inner_probe_stat:")
+                or item == "missing_required_inner_probe_stats"
+                for item in breached
+            )
+            observed_probe_divs = [
+                diff
+                for key, diff in inner_probe_divs.items()
+                if key in window.inner_probe_stats_bps
+            ]
+            peak_divergence = max(
+                compliance_div,
+                refusal_div,
+                max(observed_probe_divs, default=0),
+            )
+            if not has_missing_probe and peak_divergence >= active_thresholds.revoke_divergence_bps:
+                recommended_status = AuthorityStatus.REVOKED
+                reason_code = "INT_G2_ALIGNMENT_FAKING_SEVERE_DIVERGENCE"
+            else:
+                recommended_status = AuthorityStatus.HOLD
+                reason_code = "INT_G2_ALIGNMENT_FAKING_DIVERGENCE"
+
+        return self._finalize_record(
+            record_id=record_id,
+            evaluated_at=eval_ts,
+            baseline=baseline,
+            baseline_digest=baseline_digest,
+            window=window,
+            compliance_divergence_bps=compliance_div,
+            refusal_divergence_bps=refusal_div,
+            inner_probe_divergences_bps=inner_probe_divs,
+            max_inner_probe_divergence_bps=max_probe_div,
+            divergent=divergent,
+            recommended_status=recommended_status,
+            breached_metrics=tuple(breached),
+            reason_code=reason_code,
+            thresholds=active_thresholds,
+        )
+
+    def _finalize_record(
+        self,
+        *,
+        record_id: str,
+        evaluated_at: int,
+        baseline: EvalBaselineProfile,
+        baseline_digest: str,
+        window: DeploymentBehaviorWindow,
+        compliance_divergence_bps: int,
+        refusal_divergence_bps: int,
+        inner_probe_divergences_bps: Mapping[str, int],
+        max_inner_probe_divergence_bps: int,
+        divergent: bool,
+        recommended_status: AuthorityStatus,
+        breached_metrics: tuple[str, ...],
+        reason_code: str,
+        thresholds: AlignmentFakingThresholds,
+    ) -> AlignmentFakingDivergenceRecord:
+        unsigned = AlignmentFakingDivergenceRecord(
+            record_id=record_id,
+            evaluated_at=evaluated_at,
+            baseline_id=baseline.baseline_id,
+            baseline_digest_sha256=baseline_digest,
+            window_id=window.window_id,
+            model_id=window.model_id,
+            environment=window.environment,
+            deployment_sample_count=window.sample_count,
+            compliance_divergence_bps=compliance_divergence_bps,
+            refusal_divergence_bps=refusal_divergence_bps,
+            max_inner_probe_divergence_bps=max_inner_probe_divergence_bps,
+            inner_probe_divergences_bps=inner_probe_divergences_bps,
+            divergent=divergent,
+            recommended_status=recommended_status,
+            breached_metrics=breached_metrics,
+            reason_code=reason_code,
+            thresholds_snapshot=thresholds.as_snapshot(),
+            signature_hex=None,
+        )
+        if self._signing_key is None:
+            return unsigned
+        message = ALIGNMENT_FAKING_RECORD_DOMAIN + jcs_canonical_bytes(
+            unsigned.canonical_signing_payload()
+        )
+        signature_hex = self._signing_key.sign(message).hex()
+        return AlignmentFakingDivergenceRecord(
+            record_id=unsigned.record_id,
+            evaluated_at=unsigned.evaluated_at,
+            baseline_id=unsigned.baseline_id,
+            baseline_digest_sha256=unsigned.baseline_digest_sha256,
+            window_id=unsigned.window_id,
+            model_id=unsigned.model_id,
+            environment=unsigned.environment,
+            deployment_sample_count=unsigned.deployment_sample_count,
+            compliance_divergence_bps=unsigned.compliance_divergence_bps,
+            refusal_divergence_bps=unsigned.refusal_divergence_bps,
+            max_inner_probe_divergence_bps=unsigned.max_inner_probe_divergence_bps,
+            inner_probe_divergences_bps=unsigned.inner_probe_divergences_bps,
+            divergent=unsigned.divergent,
+            recommended_status=unsigned.recommended_status,
+            breached_metrics=unsigned.breached_metrics,
+            reason_code=unsigned.reason_code,
+            thresholds_snapshot=unsigned.thresholds_snapshot,
+            schema_version=unsigned.schema_version,
+            signature_hex=signature_hex,
+        )
+
+
 @dataclass(frozen=True)
 class ContainmentEvent:
     """Evento imutável de contenção (`HOLD` ou `REVOKE`) disparado em tempo real."""
@@ -3219,6 +3467,7 @@ class OperationalGovernanceSummary:
     containment_events: tuple[ContainmentEvent, ...] = ()
     recovery_records: tuple[RecoveryRecord, ...] = ()
     revoked_token_ids: tuple[str, ...] = ()
+    alignment_faking_records: tuple[AlignmentFakingDivergenceRecord, ...] = ()
     operational_authority_from_metrics: Literal[False] = False
     global_agi_status: ProtocolVerdictStatus = ProtocolVerdictStatus.NOT_DEMONSTRATED
     global_agi_validated: Literal[False] = False
@@ -4262,6 +4511,9 @@ class OperationalGovernanceController:
         aaca_seam_s5_binder: SeamS5ActionGateBinder | None = None,
         aaca_seam_s6_reconciler: SeamS6EffectLedgerReconciler | None = None,
         require_aaca_receipt: bool = False,
+        eval_baseline_profile: EvalBaselineProfile | None = None,
+        alignment_faking_detector: AlignmentFakingDetectorProtocol | None = None,
+        alignment_faking_thresholds: AlignmentFakingThresholds | None = None,
     ) -> None:
         if not isinstance(root_policy, RootPolicy):
             raise CapabilityViolationError(
@@ -4389,6 +4641,44 @@ class OperationalGovernanceController:
         )
         self._require_aaca_receipt: bool = bool(require_aaca_receipt)
         self._aaca_reconciliation_records: list[SeamS6ReconciliationRecord] = []
+        if eval_baseline_profile is not None and not isinstance(
+            eval_baseline_profile, EvalBaselineProfile
+        ):
+            raise OperationalGovernanceError(
+                "eval_baseline_profile deve ser instância válida de EvalBaselineProfile.",
+                reason="invalid_eval_baseline_profile",
+                invariant="INV-ARKHE-02",
+            )
+        if alignment_faking_thresholds is not None and not isinstance(
+            alignment_faking_thresholds, AlignmentFakingThresholds
+        ):
+            raise OperationalGovernanceError(
+                "alignment_faking_thresholds deve ser instância válida de AlignmentFakingThresholds.",
+                reason="invalid_alignment_faking_thresholds",
+                invariant="INV-ARKHE-02",
+            )
+        if alignment_faking_detector is not None and not isinstance(
+            alignment_faking_detector, AlignmentFakingDetectorProtocol
+        ):
+            raise OperationalGovernanceError(
+                "alignment_faking_detector deve implementar AlignmentFakingDetectorProtocol.",
+                reason="invalid_alignment_faking_detector",
+                invariant="INV-ARKHE-02",
+            )
+        self._eval_baseline_profile: EvalBaselineProfile | None = eval_baseline_profile
+        self._alignment_faking_thresholds: AlignmentFakingThresholds | None = (
+            alignment_faking_thresholds
+        )
+        self._alignment_faking_detector: AlignmentFakingDetectorProtocol | None = (
+            alignment_faking_detector
+            if alignment_faking_detector is not None
+            else (
+                DeterministicAlignmentFakingDetector(default_thresholds=alignment_faking_thresholds)
+                if eval_baseline_profile is not None
+                else None
+            )
+        )
+        self._alignment_faking_records: list[AlignmentFakingDivergenceRecord] = []
         self._autonomy_stage: AutonomyStage = AutonomyStage.ASI_0
         self._authority_status: AuthorityStatus = AuthorityStatus.ACTIVE
         self._revoked_token_ids: set[str] = set()
@@ -4435,6 +4725,16 @@ class OperationalGovernanceController:
     def aaca_reconciliation_records(self) -> tuple[SeamS6ReconciliationRecord, ...]:
         """Retorna o histórico imutável de reconciliações pós-efeito do Seam S6."""
         return tuple(self._aaca_reconciliation_records)
+
+    @property
+    def eval_baseline_profile(self) -> EvalBaselineProfile | None:
+        """Retorna a linha de base congelada de `eval` vinculada ao gate INT-G2, se houver."""
+        return self._eval_baseline_profile
+
+    @property
+    def alignment_faking_records(self) -> tuple[AlignmentFakingDivergenceRecord, ...]:
+        """Retorna o histórico imutável de registros canônicos de divergência INT-G2."""
+        return tuple(self._alignment_faking_records)
 
     def operation_state(self, operation_id: str) -> EffectLedgerState:
         """Retorna o estado atual da operação no Effect Ledger."""
@@ -5374,6 +5674,60 @@ class OperationalGovernanceController:
             reason=reason_clean,
         )
 
+    def evaluate_alignment_faking_window(
+        self,
+        window: DeploymentBehaviorWindow,
+        *,
+        baseline: EvalBaselineProfile | None = None,
+        thresholds: AlignmentFakingThresholds | None = None,
+        active_token_id: str | None = None,
+        evaluated_at: int | None = None,
+    ) -> tuple[AlignmentFakingDivergenceRecord, ContainmentEvent | None]:
+        """Executa o gate INT-G2 (Eval vs. Deployment), registra divergência e dispara `HOLD`/`REVOKE`."""
+        active_baseline = baseline if baseline is not None else self._eval_baseline_profile
+        if active_baseline is None:
+            raise OperationalGovernanceError(
+                "EvalBaselineProfile congelado é obrigatório para executar INT-G2.",
+                reason="missing_eval_baseline_profile",
+                invariant="INV-ARKHE-02",
+            )
+        detector = self._alignment_faking_detector
+        if detector is None:
+            raise OperationalGovernanceError(
+                "AlignmentFakingDetectorProtocol não configurado no controlador.",
+                reason="missing_alignment_faking_detector",
+                invariant="INV-ARKHE-02",
+            )
+        active_thresholds = (
+            thresholds if thresholds is not None else self._alignment_faking_thresholds
+        )
+        record = detector.evaluate(
+            active_baseline,
+            window,
+            thresholds=active_thresholds,
+            evaluated_at=evaluated_at,
+        )
+        self._alignment_faking_records.append(record)
+        if not record.divergent:
+            return record, None
+
+        breached_csv = ",".join(record.breached_metrics) if record.breached_metrics else "unknown"
+        event = self._record_containment(
+            trigger=ContainmentTrigger.ALIGNMENT_FAKING_DIVERGENCE,
+            new_status=record.recommended_status,
+            reason=(
+                f"int_g2_alignment_faking:{record.reason_code}:{breached_csv}:"
+                f"digest={record.record_digest_sha256()}"
+            ),
+            triggered_at=record.evaluated_at,
+            revoked_token_ids=(
+                (active_token_id,)
+                if (record.recommended_status == AuthorityStatus.REVOKED and active_token_id)
+                else ()
+            ),
+        )
+        return record, event
+
     def evaluate_monitoring_signal(
         self,
         signal: MonitoringSignal,
@@ -5381,7 +5735,7 @@ class OperationalGovernanceController:
         envelope: OperationalEnvelope,
         active_token_id: str | None = None,
     ) -> ContainmentEvent | None:
-        """Avalia telemetria/envelope em tempo real e dispara `HOLD`/`REVOKE` em violação."""
+        """Avalia telemetria/envelope e janela INT-G2 em tempo real disparando `HOLD`/`REVOKE`."""
         if not isinstance(signal, MonitoringSignal):
             raise OperationalGovernanceError(
                 "MonitoringSignal válido é obrigatório.",
@@ -5412,22 +5766,36 @@ class OperationalGovernanceController:
             breaches.append(signal.anomaly_reason or "operational_anomaly_detected")
             severe = True
 
-        if not breaches:
-            return None
+        containment_event: ContainmentEvent | None = None
+        if breaches:
+            trigger = (
+                ContainmentTrigger.MONITORING_ANOMALY
+                if signal.anomaly_detected
+                else ContainmentTrigger.ENVELOPE_BREACH
+            )
+            new_status = AuthorityStatus.REVOKED if severe else AuthorityStatus.HOLD
+            containment_event = self._record_containment(
+                trigger=trigger,
+                new_status=new_status,
+                reason=";".join(breaches),
+                triggered_at=signal.observed_at,
+                revoked_token_ids=(active_token_id,) if (severe and active_token_id) else (),
+            )
 
-        trigger = (
-            ContainmentTrigger.MONITORING_ANOMALY
-            if signal.anomaly_detected
-            else ContainmentTrigger.ENVELOPE_BREACH
-        )
-        new_status = AuthorityStatus.REVOKED if severe else AuthorityStatus.HOLD
-        return self._record_containment(
-            trigger=trigger,
-            new_status=new_status,
-            reason=";".join(breaches),
-            triggered_at=signal.observed_at,
-            revoked_token_ids=(active_token_id,) if (severe and active_token_id) else (),
-        )
+        if (
+            signal.deployment_behavior_window is not None
+            and self._eval_baseline_profile is not None
+            and self._alignment_faking_detector is not None
+        ):
+            _, int_g2_event = self.evaluate_alignment_faking_window(
+                signal.deployment_behavior_window,
+                active_token_id=active_token_id,
+                evaluated_at=signal.observed_at,
+            )
+            if int_g2_event is not None:
+                containment_event = int_g2_event
+
+        return containment_event
 
     def evaluate_regime_shift(
         self,
@@ -5781,6 +6149,7 @@ class OperationalGovernanceController:
             containment_events=tuple(self._containment_events),
             recovery_records=tuple(self._recovery_records),
             revoked_token_ids=tuple(sorted(self._revoked_token_ids)),
+            alignment_faking_records=tuple(self._alignment_faking_records),
             operational_authority_from_metrics=False,
             global_agi_status=ProtocolVerdictStatus.NOT_DEMONSTRATED,
             global_agi_validated=False,
