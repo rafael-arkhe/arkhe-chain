@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import copy
 import hashlib
-import json
 import math
 from dataclasses import dataclass
 from typing import Any, NotRequired, Protocol, TypedDict, runtime_checkable
+
+from arkhe_runtime.experiment_contract import jcs_canonical_bytes
 
 ACAL_IPC_SCHEMA_VERSION = "acal-ipc/v2"
 ACAL_PROVENANCE_IN_MEMORY_SIMULATION = "in_memory_simulation"
@@ -337,10 +338,7 @@ class SelfModel:
             "step_index": int(step_index),
             "tracked_focus_id": self.tracked_focus_id,
         }
-        canonical = json.dumps(
-            payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
-        ).encode("utf-8")
-        return hashlib.sha256(SELF_MODEL_HISTORY_DOMAIN + canonical).hexdigest()
+        return hashlib.sha256(SELF_MODEL_HISTORY_DOMAIN + jcs_canonical_bytes(payload)).hexdigest()
 
     @property
     def modeling_scope(self) -> str:

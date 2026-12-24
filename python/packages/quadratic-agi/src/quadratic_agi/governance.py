@@ -24,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -1332,6 +1333,9 @@ class RuntimeBridge(Protocol):
         ...
 
 
+MAX_RUNTIME_RESPONSE_BYTES: int = 2 * 1024 * 1024
+
+
 def _load_http_egress() -> Any:
     try:
         from arkhe_runtime import http_egress
@@ -1340,6 +1344,35 @@ def _load_http_egress() -> Any:
             "FAIL_CLOSED: helper HTTP compartilhado arkhe_runtime.http_egress indisponível."
         ) from exc
     return http_egress
+
+
+def validate_runtime_base_url(base_url: str) -> str:
+    """Valida e normaliza a URL base do `arkhe-runtime` em modo fail-closed."""
+    if not isinstance(base_url, str):
+        raise GovernanceError("FAIL_CLOSED: base_url do arkhe-runtime inválida ou vazia.")
+    cleaned = base_url.strip().rstrip("/")
+    if not cleaned or any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        raise GovernanceError("FAIL_CLOSED: base_url do arkhe-runtime inválida ou vazia.")
+
+    parsed = urllib.parse.urlsplit(cleaned)
+    if "@" in parsed.netloc:
+        raise GovernanceError(
+            "FAIL_CLOSED: credenciais embutidas na URL do arkhe-runtime são proibidas."
+        )
+    if parsed.query or parsed.fragment:
+        raise GovernanceError(
+            "FAIL_CLOSED: base_url do arkhe-runtime não pode conter query ou fragmento."
+        )
+    hostname = (parsed.hostname or "").rstrip(".").lower()
+    if hostname.endswith(".metadata.google.internal"):
+        raise GovernanceError("FAIL_CLOSED: host de metadados bloqueado na URL do arkhe-runtime.")
+
+    http_egress = _load_http_egress()
+    try:
+        http_egress.validate_egress_url(cleaned, allow_loopback_http=True)
+    except http_egress.HttpEgressError as exc:
+        raise GovernanceError(f"FAIL_CLOSED: base_url do arkhe-runtime inválida: {exc}") from exc
+    return cleaned
 
 
 class HttpRuntimeBridge:
@@ -1354,17 +1387,7 @@ class HttpRuntimeBridge:
         actor: str = "quadratic-agi",
         timeout_secs: float = 10.0,
     ) -> None:
-        http_egress = _load_http_egress()
-        cleaned = base_url.strip().rstrip("/")
-        if not cleaned:
-            raise GovernanceError("FAIL_CLOSED: base_url do arkhe-runtime inválida ou vazia.")
-        try:
-            http_egress.validate_egress_url(cleaned, allow_loopback_http=True)
-        except http_egress.HttpEgressError as exc:
-            raise GovernanceError(
-                f"FAIL_CLOSED: base_url do arkhe-runtime inválida: {exc}"
-            ) from exc
-        self.base_url = cleaned
+        self.base_url = validate_runtime_base_url(base_url)
         if isinstance(delegation_key, str):
             delegation_bytes = delegation_key.strip().encode("utf-8")
         elif delegation_key is not None:
@@ -1392,14 +1415,16 @@ class HttpRuntimeBridge:
         )
 
     def _post_json(self, path: str, body: Mapping[str, Any], *, actor: str) -> dict[str, Any]:
+        base_url = validate_runtime_base_url(self.base_url)
         http_egress = _load_http_egress()
-        url = f"{self.base_url}{path}"
+        url = f"{base_url}{path}"
         try:
             return http_egress.post_bounded_json_object(
                 url,
                 body,
                 headers={"Authorization": self._authorization_header(actor)},
                 timeout_secs=self.timeout_secs,
+                max_bytes=MAX_RUNTIME_RESPONSE_BYTES,
                 allow_loopback_http=True,
             )
         except http_egress.HttpStatusError as exc:

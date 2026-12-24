@@ -398,6 +398,7 @@ jobs:
             --expected-commit "${GITHUB_SHA}" \
             --split-ablation-reports \
             --require-ablation \
+            --require-neural-stability \
             --min-seeds 10 \
             --write-manifest "$OUT_DIR/manifest.json"
 
