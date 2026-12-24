@@ -1102,3 +1102,68 @@ test('resolveEvidenceDialogViewState cobre transições loading, error, refetchi
     'ready',
   );
 });
+
+test('Arkhe Enterprise EvidenceDialog exposes inline retry action and loading state on refetch', () => {
+  const dashboardSource = readFileSync(join(root, 'components/enterprise-dashboard.tsx'), 'utf8');
+  assert.match(
+    dashboardSource,
+    /export\s*\{[\s\S]*resolveEvidenceDialogViewState[\s\S]*\}/,
+    'enterprise-dashboard.tsx must re-export resolveEvidenceDialogViewState',
+  );
+
+  const dialogSection = dashboardSource.slice(
+    dashboardSource.indexOf('function EvidenceDialog'),
+    dashboardSource.indexOf('export function EnterpriseDashboard'),
+  );
+
+  // Ternário legado deve ter sido removido (delete first, then add).
+  assert.equal(
+    dialogSection.includes('query.isPending ?'),
+    false,
+    'EvidenceDialog must remove legacy query.isPending ternary',
+  );
+  assert.equal(
+    dialogSection.includes('query.isError ?'),
+    false,
+    'EvidenceDialog must remove legacy query.isError ternary',
+  );
+
+  // Contrato puro de exibição conectado ao EvidenceDialog.
+  assert.match(
+    dialogSection,
+    /resolveEvidenceDialogViewState\(query\)/,
+    'EvidenceDialog must derive viewState via resolveEvidenceDialogViewState(query)',
+  );
+  assert.match(
+    dialogSection,
+    /viewState === 'loading'\s*\?\s*\(\s*<p role="status">Verificando evidências…<\/p>/,
+    'EvidenceDialog must render accessible loading status for both initial load and refetch',
+  );
+  assert.match(
+    dialogSection,
+    /viewState === 'error'\s*\?\s*\(\s*<div role="alert" className="ent-alert">/,
+    'EvidenceDialog must render an accessible role="alert" container in the error branch',
+  );
+  assert.match(
+    dialogSection,
+    /<button[\s\S]*?type="button"[\s\S]*?className="ent-button secondary"[\s\S]*?disabled=\{query\.isFetching\}[\s\S]*?onClick=\{\(\) => void query\.refetch\(\)\}[\s\S]*?>\s*Tentar novamente\s*<\/button>/,
+    'EvidenceDialog error branch must expose inline "Tentar novamente" button bound to query.refetch() and disabled={query.isFetching}',
+  );
+  assert.match(
+    dialogSection,
+    /onCancel=\{close\}/,
+    'EvidenceDialog must preserve onCancel={close} accessibility behavior',
+  );
+
+  // Simulação de consumidor: falha -> refetch (loading) -> sucesso (ready).
+  const states = [
+    { isPending: true, isFetching: true, isError: false },
+    { isPending: false, isFetching: false, isError: true },
+    { isPending: false, isFetching: true, isError: true },
+    { isPending: false, isFetching: false, isError: false },
+  ];
+  assert.deepEqual(
+    states.map(state => resolveEvidenceDialogViewState(state)),
+    ['loading', 'error', 'loading', 'ready'],
+  );
+});
