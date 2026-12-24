@@ -32,6 +32,11 @@ from arkhe_runtime.action_gate_client import (
     ActionGateClient as EvmActionGateClient,
 )
 from arkhe_runtime.affect import AffectiveController
+from arkhe_runtime.autonomous_state_manager import (
+    AsmCycleReport,
+    AutonomousStateController,
+    AutonomousStateManager,
+)
 from arkhe_runtime.decision import CausalDecisionEngine
 from arkhe_runtime.driver import (
     _VALID_GOALS,
@@ -483,6 +488,7 @@ class AgenticCognitiveCycle:
         trusted_self_mod_pubkey_hex: str | None = None,
         kv_controller: KvLifecycleController | Softspace2KvLifecycleController | None = None,
         memory_taint_guard: RetrievedMemoryTaintGuard | None = None,
+        asm_controller: AutonomousStateController | None = None,
     ):
         self.encoder_seed = encoder_seed
         self.allow_simulation_fallback = bool(allow_simulation_fallback)
@@ -539,6 +545,9 @@ class AgenticCognitiveCycle:
         self.action_gate_client = action_gate_client
         self.kv_controller = kv_controller
         self.memory_taint_guard = memory_taint_guard
+        self.asm_controller: AutonomousStateController = (
+            asm_controller if asm_controller is not None else AutonomousStateManager()
+        )
         self._last_tenant_switch_receipt: TenantSwitchReceipt | None = None
         self.shadow_evaluator: ShadowEvaluator = (
             shadow_evaluator if shadow_evaluator is not None else build_shadow_evaluator_from_env()
@@ -1560,6 +1569,7 @@ class AgenticCognitiveCycle:
         retrieved_memories: Sequence[RetrievedMemoryRecord] | None = None,
         retrieval_candidates: Sequence[RetrievalChunkBinding] | None = None,
         security_context: RetrievalSecurityContextBinding | None = None,
+        working_signals: Sequence[Mapping[str, Any]] | None = None,
     ) -> dict:
         """Action the cycle would take. Counterfactuals pass a raw vector or a latent.
 
@@ -1680,6 +1690,35 @@ class AgenticCognitiveCycle:
             recent_vetoes=self._recent_vetoes,
             external_goal=external_goal,
             recent_failed_actions=tuple(self._recent_failed_actions),
+        )
+
+        # Autonomous State Management (ASM): gestão em tempo real de working memory
+        # após ingestão de sinais e antes da seleção final de contexto, sem alterar kv_controller.
+        bounded_uncertainty = (
+            min(1.0, max(0.0, float(prediction_error)))
+            if isinstance(prediction_error, (int, float)) and math.isfinite(prediction_error)
+            else 1.0
+        )
+        bounded_relevance = min(1.0, max(0.0, 1.0 - bounded_uncertainty))
+        cycle_asm_signals: list[Mapping[str, Any]] = [
+            {
+                "slot_id": f"cycle-{self.step_index}-{anchor.lower()}",
+                "uncertainty": bounded_uncertainty,
+                "relevance_score": bounded_relevance,
+                "provenance_refs": (
+                    f"cycle:step:{self.step_index}",
+                    f"anchor:{anchor}",
+                    f"goal:{drive['goal']}",
+                ),
+                "tau_tag": "epistemic" if bounded_uncertainty < 0.85 else "epistemic_uncertain",
+                "reason": "decide_cycle_signal",
+            }
+        ]
+        if working_signals:
+            cycle_asm_signals.extend(working_signals)
+        asm_report: AsmCycleReport = self.asm_controller.evaluate_cycle(
+            cycle_asm_signals,
+            mutate=mutate,
         )
         recalled_receipts: list[AnchoredReceipt] = []
         if self.episodic_memory is not None:
@@ -1841,6 +1880,8 @@ class AgenticCognitiveCycle:
             "memory_isolation_decisions": memory_isolation_decisions,
             "tenant_switch_receipt": tenant_switch_receipt,
             "kv_retrieval_report": kv_retrieval_report,
+            "asm_report": asm_report,
+            "asm_proposals": asm_report.proposals,
         }
 
     def _build_halt_payload(

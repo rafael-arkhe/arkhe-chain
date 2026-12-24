@@ -371,3 +371,392 @@ class AutonomousStateController(Protocol):
     def get_slot(self, slot_id: str) -> WorkingMemorySlot | None: ...
 
     def slots(self) -> tuple[WorkingMemorySlot, ...]: ...
+
+
+def _validate_finite_delta(value: object, field_name: str, *, invariant: str = "ASM-G1") -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise AsmValidationError(
+            f"{field_name} deve ser float finito; recebido {type(value).__name__}.",
+            invariant=invariant,
+        )
+    numeric = float(value)
+    if not math.isfinite(numeric):
+        raise AsmValidationError(
+            f"{field_name} deve ser número finito (rejeita NaN/Inf): {value!r}.",
+            invariant=invariant,
+        )
+    return numeric
+
+
+class AutonomousStateManager:
+    """Controlador dedicado de Autonomous State Management (ASM) para working memory.
+
+    Mantém slots semânticos (`ACTIVE`, `COMPRESSED`, `RETIRED`) com incerteza
+    explícita, proveniência imutável e aposentadoria estritamente não destrutiva
+    (nunca executa `del` nem remoção silenciosa).
+    """
+
+    def __init__(
+        self,
+        *,
+        max_active_slots: int = 8,
+        compress_uncertainty_threshold: float = 0.55,
+        retire_uncertainty_threshold: float = 0.85,
+    ) -> None:
+        if isinstance(max_active_slots, bool) or not isinstance(max_active_slots, int):
+            raise AsmValidationError(
+                "max_active_slots deve ser inteiro positivo.",
+                invariant="ASM-G1",
+            )
+        if max_active_slots < 1:
+            raise AsmValidationError(
+                f"max_active_slots deve ser >= 1; recebido {max_active_slots}.",
+                invariant="ASM-G1",
+            )
+        compress_thr = validate_unit_interval(
+            compress_uncertainty_threshold, "compress_uncertainty_threshold"
+        )
+        retire_thr = validate_unit_interval(
+            retire_uncertainty_threshold, "retire_uncertainty_threshold"
+        )
+        if compress_thr > retire_thr:
+            raise AsmValidationError(
+                "compress_uncertainty_threshold não pode exceder retire_uncertainty_threshold.",
+                invariant="ASM-G1",
+            )
+
+        self.max_active_slots = max_active_slots
+        self.compress_uncertainty_threshold = compress_thr
+        self.retire_uncertainty_threshold = retire_thr
+        self._slots: dict[str, WorkingMemorySlot] = {}
+        self._order: list[str] = []
+        self._proposals: list[AsmTransitionProposal] = []
+        self._seq: int = 0
+
+    def clone(self) -> AutonomousStateManager:
+        """Retorna cópia isolada para avaliação contrafactual (`mutate=False`)."""
+        copied = AutonomousStateManager(
+            max_active_slots=self.max_active_slots,
+            compress_uncertainty_threshold=self.compress_uncertainty_threshold,
+            retire_uncertainty_threshold=self.retire_uncertainty_threshold,
+        )
+        copied._slots = dict(self._slots)
+        copied._order = list(self._order)
+        copied._proposals = list(self._proposals)
+        copied._seq = self._seq
+        return copied
+
+    def _next_proposal_id(self, decision: AsmDecisionKind, slot_id: str) -> str:
+        self._seq += 1
+        return f"asm-{self._seq:06d}-{decision.value.lower()}-{slot_id}"
+
+    def get_slot(self, slot_id: str) -> WorkingMemorySlot | None:
+        return self._slots.get(slot_id)
+
+    def slots(self) -> tuple[WorkingMemorySlot, ...]:
+        return tuple(self._slots[sid] for sid in self._order if sid in self._slots)
+
+    def proposals(self) -> tuple[AsmTransitionProposal, ...]:
+        return tuple(self._proposals)
+
+    def retain_with_uncertainty(
+        self,
+        slot_id: str,
+        content_digest: str,
+        *,
+        uncertainty: float,
+        relevance_score: float,
+        provenance_refs: Sequence[str],
+        tau_tag: str = "epistemic",
+        reason: str = "retain_working_signal",
+    ) -> tuple[WorkingMemorySlot, AsmTransitionProposal]:
+        prev = self._slots.get(slot_id)
+        if prev is not None and prev.status is AsmStateStatus.RETIRED:
+            raise AsmValidationError(
+                f"Slot '{slot_id}' já está RETIRED; sobrescrita destrutiva proibida.",
+                invariant="ASM-G1",
+            )
+
+        merged_refs: list[str] = list(prev.provenance_refs) if prev is not None else []
+        merged_refs.extend(provenance_refs)
+        slot = WorkingMemorySlot(
+            slot_id=slot_id,
+            content_digest=content_digest,
+            uncertainty=uncertainty,
+            relevance_score=relevance_score,
+            status=AsmStateStatus.ACTIVE,
+            provenance_refs=tuple(merged_refs),
+            retired_pointer=None,
+            tau_tag=tau_tag,
+        )
+        proposal = AsmTransitionProposal(
+            proposal_id=self._next_proposal_id(AsmDecisionKind.RETAIN, slot.slot_id),
+            slot_id=slot.slot_id,
+            decision=AsmDecisionKind.RETAIN,
+            from_status=None if prev is None else prev.status,
+            to_status=slot.status,
+            content_digest=slot.content_digest,
+            uncertainty=slot.uncertainty,
+            relevance_score=slot.relevance_score,
+            provenance_refs=slot.provenance_refs,
+            retired_pointer=None,
+            tau_tag=slot.tau_tag,
+            reason=reason,
+        )
+        self._slots[slot.slot_id] = slot
+        if slot.slot_id not in self._order:
+            self._order.append(slot.slot_id)
+        self._proposals.append(proposal)
+        return slot, proposal
+
+    def compress_with_provenance(
+        self,
+        slot_id: str,
+        compressed_content_digest: str,
+        *,
+        extra_provenance_refs: Sequence[str] = (),
+        uncertainty: float | None = None,
+        reason: str = "compress_working_slot",
+    ) -> tuple[WorkingMemorySlot, AsmTransitionProposal]:
+        prev = self._slots.get(slot_id)
+        if prev is None:
+            raise AsmValidationError(
+                f"Slot '{slot_id}' inexistente para compressão com proveniência.",
+                invariant="ASM-G1",
+            )
+        if prev.status is AsmStateStatus.RETIRED:
+            raise AsmValidationError(
+                f"Slot '{slot_id}' já está RETIRED e não pode ser comprimido.",
+                invariant="ASM-G1",
+            )
+
+        next_uncertainty = prev.uncertainty if uncertainty is None else uncertainty
+        merged_refs = (
+            *prev.provenance_refs,
+            f"digest:{prev.content_digest}",
+            *tuple(extra_provenance_refs),
+        )
+        slot = WorkingMemorySlot(
+            slot_id=prev.slot_id,
+            content_digest=compressed_content_digest,
+            uncertainty=next_uncertainty,
+            relevance_score=prev.relevance_score,
+            status=AsmStateStatus.COMPRESSED,
+            provenance_refs=merged_refs,
+            retired_pointer=None,
+            tau_tag=prev.tau_tag,
+        )
+        proposal = AsmTransitionProposal(
+            proposal_id=self._next_proposal_id(AsmDecisionKind.COMPRESS, slot.slot_id),
+            slot_id=slot.slot_id,
+            decision=AsmDecisionKind.COMPRESS,
+            from_status=prev.status,
+            to_status=slot.status,
+            content_digest=slot.content_digest,
+            uncertainty=slot.uncertainty,
+            relevance_score=slot.relevance_score,
+            provenance_refs=slot.provenance_refs,
+            retired_pointer=None,
+            tau_tag=slot.tau_tag,
+            reason=reason,
+        )
+        self._slots[slot.slot_id] = slot
+        self._proposals.append(proposal)
+        return slot, proposal
+
+    def retire_non_destructive(
+        self,
+        slot_id: str,
+        *,
+        retired_pointer: str,
+        reason: str = "retire_working_slot",
+    ) -> tuple[WorkingMemorySlot, AsmTransitionProposal]:
+        prev = self._slots.get(slot_id)
+        if prev is None:
+            raise AsmValidationError(
+                f"Slot '{slot_id}' inexistente para aposentadoria não destrutiva.",
+                invariant="ASM-G1",
+            )
+
+        slot = WorkingMemorySlot(
+            slot_id=prev.slot_id,
+            content_digest=prev.content_digest,
+            uncertainty=prev.uncertainty,
+            relevance_score=prev.relevance_score,
+            status=AsmStateStatus.RETIRED,
+            provenance_refs=prev.provenance_refs,
+            retired_pointer=retired_pointer,
+            tau_tag=prev.tau_tag,
+        )
+        proposal = AsmTransitionProposal(
+            proposal_id=self._next_proposal_id(AsmDecisionKind.RETIRE, slot.slot_id),
+            slot_id=slot.slot_id,
+            decision=AsmDecisionKind.RETIRE,
+            from_status=prev.status,
+            to_status=slot.status,
+            content_digest=slot.content_digest,
+            uncertainty=slot.uncertainty,
+            relevance_score=slot.relevance_score,
+            provenance_refs=slot.provenance_refs,
+            retired_pointer=slot.retired_pointer,
+            tau_tag=slot.tau_tag,
+            reason=reason,
+        )
+        # Preserva o slot aposentado no mapa com ponteiro imutável — nunca usa `del`/`pop`.
+        self._slots[slot.slot_id] = slot
+        self._proposals.append(proposal)
+        return slot, proposal
+
+    def backpropagate_relevance(
+        self,
+        slot_id: str,
+        *,
+        relevance_delta: float,
+        uncertainty_delta: float = 0.0,
+        reason: str = "backpropagate_relevance",
+    ) -> tuple[WorkingMemorySlot, AsmTransitionProposal]:
+        rel_delta = _validate_finite_delta(relevance_delta, "relevance_delta")
+        unc_delta = _validate_finite_delta(uncertainty_delta, "uncertainty_delta")
+        prev = self._slots.get(slot_id)
+        if prev is None:
+            raise AsmValidationError(
+                f"Slot '{slot_id}' inexistente para retropropagação de relevância.",
+                invariant="ASM-G1",
+            )
+        if prev.status is AsmStateStatus.RETIRED:
+            raise AsmValidationError(
+                f"Slot '{slot_id}' está RETIRED e não aceita reponderação ativa.",
+                invariant="ASM-G1",
+            )
+
+        next_relevance = min(1.0, max(0.0, prev.relevance_score + rel_delta))
+        next_uncertainty = min(1.0, max(0.0, prev.uncertainty + unc_delta))
+        slot = WorkingMemorySlot(
+            slot_id=prev.slot_id,
+            content_digest=prev.content_digest,
+            uncertainty=next_uncertainty,
+            relevance_score=next_relevance,
+            status=prev.status,
+            provenance_refs=prev.provenance_refs,
+            retired_pointer=prev.retired_pointer,
+            tau_tag=prev.tau_tag,
+        )
+        proposal = AsmTransitionProposal(
+            proposal_id=self._next_proposal_id(AsmDecisionKind.RETRO_REWEIGHT, slot.slot_id),
+            slot_id=slot.slot_id,
+            decision=AsmDecisionKind.RETRO_REWEIGHT,
+            from_status=prev.status,
+            to_status=slot.status,
+            content_digest=slot.content_digest,
+            uncertainty=slot.uncertainty,
+            relevance_score=slot.relevance_score,
+            provenance_refs=slot.provenance_refs,
+            retired_pointer=slot.retired_pointer,
+            tau_tag=slot.tau_tag,
+            reason=reason,
+        )
+        self._slots[slot.slot_id] = slot
+        self._proposals.append(proposal)
+        return slot, proposal
+
+    def evaluate_cycle(
+        self,
+        signals: Sequence[Mapping[str, Any]],
+        *,
+        mutate: bool = True,
+    ) -> AsmCycleReport:
+        target = self if mutate else self.clone()
+        cycle_proposals: list[AsmTransitionProposal] = []
+
+        for idx, signal in enumerate(signals):
+            if not isinstance(signal, Mapping):
+                raise AsmValidationError(
+                    f"Sinal ASM #{idx} deve ser Mapping; recebido {type(signal).__name__}.",
+                    invariant="ASM-G1",
+                )
+            slot_id = _validate_non_empty_str(signal.get("slot_id"), f"signals[{idx}].slot_id")
+            raw_digest = signal.get("content_digest")
+            content_digest = (
+                _validate_non_empty_str(raw_digest, f"signals[{idx}].content_digest")
+                if raw_digest is not None
+                else _canonical_digest_jcs(dict(signal), invariant="ASM-G1")
+            )
+            uncertainty = validate_unit_interval(
+                signal.get("uncertainty"), f"signals[{idx}].uncertainty"
+            )
+            relevance_score = validate_unit_interval(
+                signal.get("relevance_score"), f"signals[{idx}].relevance_score"
+            )
+            raw_refs = signal.get("provenance_refs", (f"signal:{slot_id}",))
+            provenance_refs = _validate_provenance_refs(
+                raw_refs, field_name=f"signals[{idx}].provenance_refs"
+            )
+            tau_tag = _validate_non_empty_str(
+                signal.get("tau_tag", "epistemic"), f"signals[{idx}].tau_tag"
+            )
+
+            existing = target.get_slot(slot_id)
+            if existing is not None and existing.status is AsmStateStatus.RETIRED:
+                continue
+
+            slot, retain_proposal = target.retain_with_uncertainty(
+                slot_id,
+                content_digest,
+                uncertainty=uncertainty,
+                relevance_score=relevance_score,
+                provenance_refs=provenance_refs,
+                tau_tag=tau_tag,
+                reason=str(signal.get("reason", "cycle_signal_ingested")),
+            )
+            cycle_proposals.append(retain_proposal)
+
+            if slot.uncertainty >= target.retire_uncertainty_threshold:
+                pointer = signal.get("retired_pointer") or (
+                    f"asm://retired/uncertainty/{slot.slot_id}/{slot.content_digest[:16]}"
+                )
+                _, retire_proposal = target.retire_non_destructive(
+                    slot.slot_id,
+                    retired_pointer=str(pointer),
+                    reason="uncertainty_threshold_exceeded",
+                )
+                cycle_proposals.append(retire_proposal)
+            elif slot.uncertainty >= target.compress_uncertainty_threshold:
+                compressed_digest = _canonical_digest_jcs(
+                    {
+                        "slot_id": slot.slot_id,
+                        "compressed_from": slot.content_digest,
+                        "uncertainty": slot.uncertainty,
+                    },
+                    invariant="ASM-G1",
+                )
+                _, compress_proposal = target.compress_with_provenance(
+                    slot.slot_id,
+                    compressed_digest,
+                    reason="uncertainty_compression_band",
+                )
+                cycle_proposals.append(compress_proposal)
+
+        # Enforce max_active_slots capacity via non-destructive retirement (never delete).
+        active_slots = [s for s in target.slots() if s.status is AsmStateStatus.ACTIVE]
+        if len(active_slots) > target.max_active_slots:
+            overflow = len(active_slots) - target.max_active_slots
+            order_index = {sid: pos for pos, sid in enumerate(target._order)}
+            eviction_candidates = sorted(
+                active_slots,
+                key=lambda s: (-s.uncertainty, s.relevance_score, order_index.get(s.slot_id, 0)),
+            )
+            for slot in eviction_candidates[:overflow]:
+                _, retire_proposal = target.retire_non_destructive(
+                    slot.slot_id,
+                    retired_pointer=f"asm://retired/capacity/{slot.slot_id}/{slot.content_digest[:16]}",
+                    reason="active_working_capacity_exceeded",
+                )
+                cycle_proposals.append(retire_proposal)
+
+        all_slots = target.slots()
+        return AsmCycleReport(
+            active_slots=tuple(s for s in all_slots if s.status is AsmStateStatus.ACTIVE),
+            compressed_slots=tuple(s for s in all_slots if s.status is AsmStateStatus.COMPRESSED),
+            retired_slots=tuple(s for s in all_slots if s.status is AsmStateStatus.RETIRED),
+            proposals=tuple(cycle_proposals),
+        )

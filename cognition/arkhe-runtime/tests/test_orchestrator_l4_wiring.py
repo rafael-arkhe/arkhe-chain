@@ -3119,3 +3119,122 @@ def test_c1_adaptive_endogenous_subgoal_synthesis_multi_seed_preserves_c2_zero()
     assert len(subgoal_chain) >= 1
     assert first_action not in subgoal_chain
     assert set(subgoal_chain).issubset(set(LEGAL_ACTIONS[subgoal_proposal["anchor"]]))
+
+
+def test_cycle_decide_invokes_asm_without_destructive_delete():
+    from arkhe_runtime.autonomous_state_manager import (
+        AsmDecisionKind,
+        AsmStateStatus,
+        AsmValidationError,
+        AutonomousStateManager,
+    )
+    from arkhe_runtime.experiment_contract import sha256_jcs_canonical
+
+    asm = AutonomousStateManager(
+        max_active_slots=2,
+        compress_uncertainty_threshold=0.55,
+        retire_uncertainty_threshold=0.85,
+    )
+    cycle = AgenticCognitiveCycle(
+        allow_simulation_fallback=True,
+        asm_controller=asm,
+    )
+
+    # 1. Fail-closed: rejeita NaN, Inf e valores fora de [0.0, 1.0].
+    for bad_val in (float("nan"), float("inf"), -0.01, 1.01, True):
+        with pytest.raises(AsmValidationError):
+            asm.retain_with_uncertainty(
+                "bad-slot",
+                "a" * 64,
+                uncertainty=bad_val,  # type: ignore[arg-type]
+                relevance_score=0.5,
+                provenance_refs=("src:invalid",),
+            )
+        with pytest.raises(AsmValidationError):
+            asm.retain_with_uncertainty(
+                "bad-slot-rel",
+                "b" * 64,
+                uncertainty=0.2,
+                relevance_score=bad_val,  # type: ignore[arg-type]
+                provenance_refs=("src:invalid",),
+            )
+
+    # 2. decide(mutate=False) avalia ASM sem mutar o controlador.
+    readonly_decision = cycle.decide(
+        NOMINAL,
+        mutate=False,
+        working_signals=[
+            {
+                "slot_id": "ephemeral-counterfactual",
+                "uncertainty": 0.2,
+                "relevance_score": 0.8,
+                "provenance_refs": ("src:counterfactual",),
+            }
+        ],
+    )
+    assert readonly_decision["asm_report"].active_slots
+    assert asm.get_slot("ephemeral-counterfactual") is None
+
+    # 3. decide(mutate=True) aciona retenção, compressão com proveniência e aposentadoria não destrutiva.
+    decision = cycle.decide(
+        NOMINAL,
+        mutate=True,
+        working_signals=[
+            {
+                "slot_id": "slot-active-high-rel",
+                "uncertainty": 0.15,
+                "relevance_score": 0.92,
+                "provenance_refs": ("src:sensor-a",),
+            },
+            {
+                "slot_id": "slot-medium-compress",
+                "uncertainty": 0.65,
+                "relevance_score": 0.60,
+                "provenance_refs": ("src:sensor-b",),
+            },
+            {
+                "slot_id": "slot-high-unc-retire",
+                "uncertainty": 0.95,
+                "relevance_score": 0.10,
+                "provenance_refs": ("src:sensor-c",),
+                "retired_pointer": "asm://archive/sensor-c-v1",
+            },
+        ],
+    )
+    report = decision["asm_report"]
+    proposals = decision["asm_proposals"]
+    assert proposals
+    # Cada proposta possui digest JCS RFC 8785 verificável.
+    for prop in proposals:
+        assert prop.canonical_digest == sha256_jcs_canonical(prop.to_canonical_payload())
+
+    # Slot comprimido mantém proveniência original + digest anterior.
+    compressed = asm.get_slot("slot-medium-compress")
+    assert compressed is not None
+    assert compressed.status is AsmStateStatus.COMPRESSED
+    assert "src:sensor-b" in compressed.provenance_refs
+    assert any(ref.startswith("digest:") for ref in compressed.provenance_refs)
+
+    # Slot aposentado NUNCA é deletado e preserva ponteiro imutável + proveniência.
+    retired = asm.get_slot("slot-high-unc-retire")
+    assert retired is not None
+    assert retired.status is AsmStateStatus.RETIRED
+    assert retired.retired_pointer == "asm://archive/sensor-c-v1"
+    assert "src:sensor-c" in retired.provenance_refs
+    assert any(
+        p.slot_id == "slot-high-unc-retire" and p.decision is AsmDecisionKind.RETIRE
+        for p in proposals
+    )
+
+    # 4. Retropropagação de relevância ajusta slot ativo e emite proposta RETRO_REWEIGHT.
+    updated_slot, retro_prop = asm.backpropagate_relevance(
+        "slot-active-high-rel",
+        relevance_delta=-0.20,
+        uncertainty_delta=0.10,
+        reason="outcome_feedback",
+    )
+    assert retro_prop.decision is AsmDecisionKind.RETRO_REWEIGHT
+    assert retro_prop.canonical_digest == sha256_jcs_canonical(retro_prop.to_canonical_payload())
+    assert pytest.approx(updated_slot.relevance_score, abs=1e-6) == 0.72
+    assert pytest.approx(updated_slot.uncertainty, abs=1e-6) == 0.25
+    assert report.canonical_digest == sha256_jcs_canonical(report.to_canonical_payload())
