@@ -3222,3 +3222,187 @@ def test_serving_gateway_derives_epistemic_state_from_verified_citation_and_card
         await mock_forged_ask.aclose()
 
     asyncio.run(_run())
+
+
+def test_serving_gateway_reuses_shared_httpx_client_via_lifespan_and_closes_on_shutdown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Valida reuso de httpx.AsyncClient compartilhado via lifespan, limites, follow_redirects=False e fechamento."""
+    with pytest.raises(ValueError, match="upstream_max_connections"):
+        GatewayConfig(allow_insecure_unauthenticated=True, upstream_max_connections=0)
+    with pytest.raises(ValueError, match="upstream_max_keepalive_connections"):
+        GatewayConfig(allow_insecure_unauthenticated=True, upstream_max_keepalive_connections=0)
+    with pytest.raises(ValueError, match="upstream_keepalive_expiry_seconds"):
+        GatewayConfig(allow_insecure_unauthenticated=True, upstream_keepalive_expiry_seconds=0.0)
+
+    seen_clients: list[httpx.AsyncClient] = []
+
+    async def fake_send(
+        self: httpx.AsyncClient,
+        request: httpx.Request,
+        *args: Any,
+        **kwargs: Any,
+    ) -> httpx.Response:
+        del args, kwargs
+        seen_clients.append(self)
+        if request.url.path == "/v1/chat/completions":
+            return httpx.Response(
+                200,
+                content=_vllm_sse_bytes(["O protocolo ", "usa ML-DSA-65."]),
+                headers={"content-type": "text/event-stream"},
+                request=request,
+            )
+        if request.url.path == "/v1/ask":
+            return httpx.Response(
+                200,
+                json={
+                    "citation_proof": {
+                        "tenant_id": "tenant-pool",
+                        "evidence_ids": ["ev-pool-1"],
+                        "record_digest": "ab" * 32,
+                    }
+                },
+                request=request,
+            )
+        return httpx.Response(404, request=request)
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", fake_send)
+
+    config = GatewayConfig(
+        vllm_base_url="http://vllm.local",
+        arkhe_ask_url="http://arkhe-ask.local",
+        citation_gate_mode=CitationGateMode.ARKHE_ASK,
+        allow_insecure_unauthenticated=True,
+        upstream_max_connections=48,
+        upstream_max_keepalive_connections=12,
+        upstream_keepalive_expiry_seconds=15.0,
+    )
+    app = create_serving_gateway_app(config)
+
+    payload = {
+        "tenant_id": "tenant-pool",
+        "model": "qwen2.5-7b-instruct",
+        "backend": ServingBackend.VLLM.value,
+        "prompt": "Qual algoritmo pós-quântico o protocolo usa?",
+        "evidence": [{"id": "ev-pool-1", "text": "O protocolo usa ML-DSA-65."}],
+    }
+
+    with TestClient(app) as client:
+        shared_client = getattr(app.state, "shared_upstream_client", None)
+        assert isinstance(shared_client, httpx.AsyncClient)
+        assert shared_client.is_closed is False
+        assert shared_client.follow_redirects is False
+
+        pool = getattr(getattr(shared_client, "_transport", None), "_pool", None)
+        assert pool is not None
+        assert getattr(pool, "_max_connections", None) == 48
+        assert getattr(pool, "_max_keepalive_connections", None) == 12
+        assert getattr(pool, "_keepalive_expiry", None) == 15.0
+
+        for _ in range(2):
+            resp = client.post("/v1/serving/stream", json=payload)
+            assert resp.status_code == 200
+            events = _parse_sse_events(resp.text)
+            assert events[-1]["event"] == StreamEventType.DONE.value
+
+        assert len(seen_clients) == 4
+        assert all(used is shared_client for used in seen_clients)
+        assert shared_client.is_closed is False
+
+    assert shared_client.is_closed is True
+
+
+def test_serving_gateway_cleans_started_job_ids_and_closes_redis_on_shutdown() -> None:
+    """Valida limpeza de started_job_ids após _run_job_worker e chamada de RedisJobQueue.aclose() no shutdown."""
+    worker_invocations = 0
+
+    def vllm_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal worker_invocations
+        worker_invocations += 1
+        return httpx.Response(200, content=_vllm_sse_bytes(["Usa BLAKE3."]))
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(vllm_handler))
+    app_mem = create_serving_gateway_app(
+        GatewayConfig(
+            vllm_base_url="http://vllm.local",
+            citation_gate_mode=CitationGateMode.ARKHE_NATIVE,
+            allow_insecure_unauthenticated=True,
+        ),
+        upstream_client=mock_client,
+        verifier=ArkheNativeCitationVerifier(),
+        job_queue=InMemoryJobQueue(),
+        run_background_worker=True,
+    )
+
+    job_payload = {
+        "queue_name": "arkhe.serving.cleanup",
+        "priority": 5,
+        "idempotency_key": "idem-cleanup-1",
+        "request": {
+            "tenant_id": "tenant-cleanup",
+            "model": "qwen2.5",
+            "backend": "vllm",
+            "prompt": "Resumo",
+            "evidence": [{"id": "ev-c", "text": "O sistema usa BLAKE3."}],
+        },
+    }
+
+    with TestClient(app_mem) as client:
+        enqueue_resp = client.post("/v1/serving/jobs", json=job_payload)
+        assert enqueue_resp.status_code == 202
+        job_id = enqueue_resp.json()["job_id"]
+
+        final_status: dict[str, Any] | None = None
+        for _ in range(40):
+            poll = client.get(
+                f"/v1/serving/jobs/{job_id}",
+                headers={"X-Tenant-Id": "tenant-cleanup"},
+            )
+            assert poll.status_code == 200
+            final_status = poll.json()
+            if final_status["status"] == JobStatus.COMPLETED.value:
+                break
+        assert final_status is not None
+        assert final_status["status"] == JobStatus.COMPLETED.value
+
+        started_ids = getattr(app_mem.state, "started_job_ids", None)
+        assert started_ids == set()
+
+        # Reenvio idempotente de job já concluído não deve relançar o worker.
+        replay_resp = client.post("/v1/serving/jobs", json=job_payload)
+        assert replay_resp.status_code == 202
+        assert replay_resp.json()["job_id"] == job_id
+        assert worker_invocations == 1
+
+    asyncio.run(mock_client.aclose())
+
+    class FakeClosableRedis:
+        def __init__(self) -> None:
+            self.closed = False
+
+        async def ping(self) -> bool:
+            return True
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    fake_redis = FakeClosableRedis()
+    redis_queue = RedisJobQueue(
+        "redis://127.0.0.1:6379/0",
+        redis_client=fake_redis,
+    )
+    app_redis = create_serving_gateway_app(
+        GatewayConfig(
+            vllm_base_url="http://vllm.local",
+            allow_insecure_unauthenticated=True,
+        ),
+        job_queue=redis_queue,
+        run_background_worker=False,
+    )
+
+    with TestClient(app_redis) as client:
+        health = client.get("/healthz")
+        assert health.status_code == 200
+        assert fake_redis.closed is False
+
+    assert fake_redis.closed is True

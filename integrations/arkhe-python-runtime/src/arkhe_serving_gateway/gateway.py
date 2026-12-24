@@ -8,7 +8,9 @@ import binascii
 import hashlib
 import hmac
 import importlib
+import inspect
 import json
+import math
 import re
 import struct
 import time
@@ -783,6 +785,9 @@ class GatewayConfig:
     egress_dlp_policy: EgressDlpPolicy = field(default_factory=EgressDlpPolicy)
     tts_voice_policy: TtsVoicePolicy = field(default_factory=TtsVoicePolicy)
     algorithm_card_digest: str | None = None
+    upstream_max_connections: int = 100
+    upstream_max_keepalive_connections: int = 20
+    upstream_keepalive_expiry_seconds: float = 30.0
 
     def __post_init__(self) -> None:
         validate_upstream_url(self.vllm_base_url, field_name="vllm_base_url")
@@ -807,6 +812,15 @@ class GatewayConfig:
             raise ValueError("FAIL_CLOSED: max_concurrent_streams_per_tenant deve ser >= 1.")
         if self.max_async_jobs_per_tenant < 1:
             raise ValueError("FAIL_CLOSED: max_async_jobs_per_tenant deve ser >= 1.")
+        if self.upstream_max_connections < 1:
+            raise ValueError("FAIL_CLOSED: upstream_max_connections deve ser >= 1.")
+        if self.upstream_max_keepalive_connections < 1:
+            raise ValueError("FAIL_CLOSED: upstream_max_keepalive_connections deve ser >= 1.")
+        if (
+            not math.isfinite(self.upstream_keepalive_expiry_seconds)
+            or self.upstream_keepalive_expiry_seconds <= 0
+        ):
+            raise ValueError("FAIL_CLOSED: upstream_keepalive_expiry_seconds deve ser > 0.")
         if not self.allow_insecure_unauthenticated and not (
             self.api_bearer_token and self.api_bearer_token.strip()
         ):
@@ -2001,6 +2015,24 @@ class RedisJobQueue:
                 "Broker Redis indisponível.",
             ) from exc
         return {"backend": "redis", "ready": bool(pong)}
+
+    async def aclose(self) -> None:
+        """Fecha ordenadamente o cliente Redis interno quando inicializado."""
+        client = self._redis_client
+        if client is None:
+            return
+        self._redis_client = None
+        aclose_fn = getattr(client, "aclose", None)
+        if callable(aclose_fn):
+            result = aclose_fn()
+            if inspect.isawaitable(result):
+                await result
+            return
+        close_fn = getattr(client, "close", None)
+        if callable(close_fn):
+            result = close_fn()
+            if inspect.isawaitable(result):
+                await result
 
 
 class WhisperStreamingSttAdapter:
