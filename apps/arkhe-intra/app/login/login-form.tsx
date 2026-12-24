@@ -7,7 +7,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { ShieldCheck, ArrowRight, Fingerprint, FileCheck2 } from 'lucide-react';
 import { resolveSurfaceUrls, type SurfaceUrlOverrides } from '@arkhe/ui';
 import type { TurnstilePublicConfig } from '@/lib/auth-protection';
-import { api, formatUiError } from '@/lib/client';
+import { api, ApiError, formatUiError } from '@/lib/client';
 import { Notice, PasswordField, PublicMain } from '@/components/ui';
 
 type TurnstileRenderOptions = {
@@ -75,6 +75,8 @@ export function LoginForm({
 }) {
   const router = useRouter(), client = useQueryClient();
   const [error, setError] = useState(''), [busy, setBusy] = useState(false);
+  const [totpRequired, setTotpRequired] = useState(false);
+  const [totpCode, setTotpCode] = useState('');
   const [turnstileToken, setTurnstileToken] = useState('');
   const [turnstileScriptError, setTurnstileScriptError] = useState(false);
   const turnstileContainerRef = useRef<HTMLDivElement | null>(null);
@@ -130,7 +132,6 @@ export function LoginForm({
       apiHandle.reset(widgetId);
     }
   }, []);
-
   return (
     <PublicMain className="login-layout">
       {turnstileEnabled && !turnstileMisconfigured ? (
@@ -177,11 +178,20 @@ export function LoginForm({
           setError('');
           const form = new FormData(event.currentTarget);
           try {
-            await api('login', {
+            const payload: {
+              email: FormDataEntryValue | null;
+              password: FormDataEntryValue | null;
+              totpCode?: string;
+              turnstileToken?: string;
+            } = {
               email: form.get('email'),
               password: form.get('password'),
               ...(turnstileEnabled ? { turnstileToken } : {}),
-            });
+            };
+            if (totpRequired || totpCode.trim()) {
+              payload.totpCode = totpCode.trim();
+            }
+            await api('login', payload);
             client.clear();
             const destination = resolvePostLoginDestination(
               new URLSearchParams(window.location.search).get('next'),
@@ -193,6 +203,15 @@ export function LoginForm({
               router.push(destination.href);
             }
           } catch (err) {
+            if (
+              err instanceof ApiError &&
+              (err.totpRequired ||
+                err.code === 'TOTP_REQUIRED' ||
+                err.code === 'TOTP_INVALID' ||
+                err.code === 'TOTP_REPLAYED')
+            ) {
+              setTotpRequired(true);
+            }
             setError(formatUiError(err, 'Não foi possível concluir o acesso. Tente novamente.'));
             if (turnstileEnabled) {
               resetTurnstileWidget();
@@ -216,6 +235,26 @@ export function LoginForm({
               maxLength: 256,
             }}
           />
+          {totpRequired ? (
+            <label htmlFor="login-totp">
+              Código 2FA (TOTP)
+              <input
+                id="login-totp"
+                name="totpCode"
+                type="text"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                pattern="[0-9]{6,8}"
+                maxLength={8}
+                required
+                disabled={busy}
+                value={totpCode}
+                onChange={event => setTotpCode(event.target.value)}
+                placeholder="000000"
+              />
+              <small>Informe o código de 6 ou 8 dígitos do seu aplicativo autenticador.</small>
+            </label>
+          ) : null}
           {turnstileEnabled ? (
             <div className="turnstile-block" aria-live="polite">
               {turnstileMisconfigured ? (
@@ -236,7 +275,7 @@ export function LoginForm({
             className="button"
             disabled={busy || turnstileMisconfigured || turnstileScriptError || (turnstileEnabled && !turnstileToken)}
           >
-            {busy ? 'Entrando…' : 'Acessar ambiente'}
+            {busy ? 'Entrando…' : totpRequired ? 'Verificar 2FA e entrar' : 'Acessar ambiente'}
             <ArrowRight size={17} />
           </button>
         </form>
