@@ -1267,6 +1267,86 @@ def test_cli_wrapper_ingests_eval_receipt_and_fails_on_drift(
     assert "FAIL_CLOSED:" in proc_tampered.stderr
 
 
+def _build_aaca_arch_g2_promotion_contracts(
+    *,
+    dataset_seed_digest: str,
+    evaluator_private_key_hex: str,
+    key_registry: Any,
+    recorded_at: int,
+) -> tuple[Any, Any, Any, Any]:
+    """Constrói os contratos AACA/ARCH-G2 obrigatórios para promoção no ModelRegistry."""
+    from arkhe_runtime.aaca_algorithm_card import build_canonical_competence_graph
+    from arkhe_runtime.aaca_gates import (
+        AacaGateId,
+        AacaGateVerdict,
+        GateEvidenceBundle,
+        derive_epistemic_state,
+        sign_gate_evidence,
+    )
+    from arkhe_runtime.experiment_contract import DependencyGraph
+    from arkhe_runtime.model_artifact_manifest import (
+        ExpressivityClass,
+        NegativeBenchmarkReport,
+    )
+
+    algorithm_card = replace(
+        next(c for c in build_canonical_competence_graph().cards if c.algorithm_id == "A21"),
+        evidence_digests=(_hex64("c"),),
+    )
+    card_digest = algorithm_card.canonical_digest()
+    dep_graph = DependencyGraph(
+        model_digest=_hex64("1"),
+        code_digest=_hex64("2"),
+        prompt_config_digest=_hex64("3"),
+        dataset_seed_digest=dataset_seed_digest,
+        environment_digest=_hex64("4"),
+        evaluator_digest=_hex64("5"),
+    )
+    ev_g8 = sign_gate_evidence(
+        evidence_id="ev-a21-ag8-mlops-ft",
+        algorithm_id="A21",
+        gate_id=AacaGateId.A_G8,
+        outcome=AacaGateVerdict.PASS,
+        dependency_root_digest=dep_graph.root_digest(),
+        artifact_digest=card_digest,
+        metrics={"ood_score": 0.88},
+        evaluated_at=recorded_at,
+        expires_at=recorded_at + 600,
+        evaluator_id="independent-mlops-evaluator",
+        executor_id="ops-mlops-executor",
+        evaluator_private_key_hex=evaluator_private_key_hex,
+    )
+    gate_evidence_bundle = GateEvidenceBundle(
+        algorithm_id="A21",
+        dependency_graph=dep_graph,
+        gate_evidences={AacaGateId.A_G8: ev_g8},
+    )
+    epistemic_derivation = derive_epistemic_state(
+        gate_evidence_bundle,
+        key_registry=key_registry,
+        now=recorded_at + 10,
+        required_gates=(AacaGateId.A_G8,),
+    )
+    negative_benchmark_report = NegativeBenchmarkReport(
+        benchmark_id="neg-bench-mlops-ft-s5-v1",
+        expressivity_class=ExpressivityClass.TC0,
+        task_family="permutation_composition",
+        permutation_group_order=5,
+        sequence_length=32,
+        measured_accuracy=0.0083,
+        chance_baseline=0.0083,
+        claims_permutation_composition=False,
+        has_explicit_external_state=False,
+        unresolved_failure_modes=("s5_permutation_composition_depth_gt_2_out_of_tc0",),
+    )
+    return (
+        algorithm_card,
+        gate_evidence_bundle,
+        epistemic_derivation,
+        negative_benchmark_report,
+    )
+
+
 def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
