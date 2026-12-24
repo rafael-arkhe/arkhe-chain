@@ -1719,9 +1719,7 @@ impl DistributionDistance {
                 "ood_threshold_bps".into(),
             ));
         }
-        if training.causal_embeddings.is_empty() {
-            return Err(SimulationError::EmptyGraph);
-        }
+        training.verify_integrity()?;
         target.verify_integrity()?;
 
         let mut min_causal_distance_bps = u16::MAX;
@@ -1730,7 +1728,6 @@ impl DistributionDistance {
         let mut feature_pairs = 0usize;
 
         for train_emb in &training.causal_embeddings {
-            train_emb.verify_integrity()?;
             let dist = train_emb.structural_distance_bps(target);
             if dist < min_causal_distance_bps {
                 min_causal_distance_bps = dist;
