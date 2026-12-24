@@ -3,6 +3,12 @@ import { pixPolicy, evaluatePixReceipt } from './pix.mjs';
 import { metricsAuthorized, metricsResponse, observeRequest, operationRoute } from './observability.mjs';
 import {accountOverview,accountChallenge,executeAccountAction,inspectRecovery,submitRecovery} from './account-management.mjs';
 import { login, session, logout } from './auth.mjs';
+import {
+  buildRateLimitHeaders,
+  checkApiRateLimit,
+  checkLoginAccountRateLimit,
+  verifyLoginTurnstile,
+} from './auth-protection.mjs';
 import { enterpriseState, savePersonas, previewEnterprise, commitEnterprise } from './enterprise.mjs';
 import { representationChallenge, recordRepresentation } from './enterprise-representation.mjs';
 import { billingAction, billingAlerts, billingInvoices, billingPlans, billingState, billingUsage, saveBillingAlerts, stripeWebhook } from './billing.mjs';
@@ -201,6 +207,18 @@ async function dispatch(request, segments = []) {
       return json({ status: ready ? 'ready' : 'not-ready' }, ready ? 200 : 503);
     }
     if (path === 'health' && method === 'GET') return json({ status: 'ok', service: 'arkhe-intra', authority: false });
+    const rateDecision = checkApiRateLimit({ request, path, method });
+    if (!rateDecision.allowed) {
+      return json(
+        {
+          error: rateDecision.message,
+          code: rateDecision.code,
+          retryAfterSeconds: rateDecision.retryAfterSeconds,
+        },
+        429,
+        buildRateLimitHeaders(rateDecision),
+      );
+    }
     if (path === 'registration/invitation' && method === 'POST') return json(inspectInvitation(await body(request)));
     if (path === 'registration' && method === 'POST') return json(await requestCredential(await body(request)), 202);
     if (path === 'recovery/inspect' && method === 'POST') return json(inspectRecovery(await body(request)));
@@ -208,6 +226,27 @@ async function dispatch(request, segments = []) {
     if (path === 'login' && method === 'POST') {
       const data = await body(request);
       demand(typeof data.email === 'string' && data.email.length <= 254 && typeof data.password === 'string' && data.password.length <= 256, 400, 'Credenciais inválidas.');
+      const accountLimit = checkLoginAccountRateLimit(request, data.email);
+      if (!accountLimit.allowed) {
+        return json(
+          {
+            error: accountLimit.message,
+            code: accountLimit.code,
+            retryAfterSeconds: accountLimit.retryAfterSeconds,
+          },
+          429,
+          buildRateLimitHeaders(accountLimit),
+        );
+      }
+      const turnstileToken = typeof data.turnstileToken === 'string'
+        ? data.turnstileToken
+        : typeof data['cf-turnstile-response'] === 'string'
+          ? data['cf-turnstile-response']
+          : undefined;
+      const turnstile = await verifyLoginTurnstile(request, turnstileToken);
+      if (!turnstile.ok) {
+        return json({ error: turnstile.message, code: turnstile.code }, turnstile.status);
+      }
       const result = await login(data.email, data.password);
       return json(result.user, 200, { 'Set-Cookie': `arkhe_session=${result.token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=28800${cookieDomainAttr()}${origin().startsWith('https:') ? '; Secure' : ''}` });
     }
@@ -410,7 +449,12 @@ async function dispatch(request, segments = []) {
     }
     throw new Fault(404, 'Rota não encontrada.');
   } catch (error) {
-    if (error.status) return json({ error: error.message }, error.status);
+    if (error.status) {
+      const extraHeaders = error.status === 429
+        ? { 'Retry-After': String(Math.max(1, Number(error.retryAfterSeconds) || 900)) }
+        : {};
+      return json({ error: error.message }, error.status, extraHeaders);
+    }
     // Do not expose command stderr, filesystem paths, credentials or server stacks.
     // The outer request observer logs a bounded route and status only.
     return json({ error: 'Serviço indisponível. Consulte a configuração e os logs locais antes de tentar novamente.' }, 503);
