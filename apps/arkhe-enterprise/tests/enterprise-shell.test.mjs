@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -1065,5 +1065,76 @@ test('test_enterprise_onboarding_disables_inputs_while_busy', () => {
     step5Src,
     /<input[^<]*type="checkbox"[^<]*checked=\{confirmed\}[^<]*disabled=\{busy\}[^<]*\/>/,
     'Etapa 5 deve aplicar disabled={busy} no checkbox de confirmação final',
+  );
+});
+
+test('no generic <div>/<span> with aria-label or aria-labelledby without explicit role (WCAG 2.2 SC 4.1.2)', () => {
+  const collectTsxFiles = dir => {
+    const files = [];
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const fullPath = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        files.push(...collectTsxFiles(fullPath));
+      } else if (entry.isFile() && /\.(tsx|jsx)$/.test(entry.name)) {
+        files.push(fullPath);
+      }
+    }
+    return files;
+  };
+
+  const scanGenericNamedElements = (source, relPath) => {
+    const violations = [];
+    const openRe = /<(div|span)(?=[\s>])/g;
+    let match;
+    while ((match = openRe.exec(source)) !== null) {
+      const tag = match[1];
+      let idx = match.index + match[0].length;
+      let braceDepth = 0;
+      let quote = null;
+      while (idx < source.length) {
+        const ch = source[idx];
+        if (quote) {
+          if (ch === '\\') {
+            idx += 2;
+            continue;
+          }
+          if (ch === quote) quote = null;
+        } else if (ch === '"' || ch === "'" || ch === '`') {
+          quote = ch;
+        } else if (ch === '{') {
+          braceDepth += 1;
+        } else if (ch === '}' && braceDepth > 0) {
+          braceDepth -= 1;
+        } else if (ch === '>' && braceDepth === 0) {
+          break;
+        }
+        idx += 1;
+      }
+      const attrs = source.slice(match.index + match[0].length, idx);
+      if (/\baria-label(?:ledby)?\s*=/.test(attrs) && !/\brole\s*=/.test(attrs)) {
+        const line = source.slice(0, match.index).split('\n').length;
+        violations.push(`${relPath}:${line}: <${tag} ${attrs.replace(/\s+/g, ' ').trim()}>`);
+      }
+      openRe.lastIndex = idx + 1;
+    }
+    return violations;
+  };
+
+  const targets = [
+    ...collectTsxFiles(join(root, 'app')),
+    ...collectTsxFiles(join(root, 'components')),
+  ];
+  assert.ok(targets.length > 0, 'Expected at least one TSX/JSX file under app/ or components/');
+
+  const violations = [];
+  for (const filePath of targets) {
+    const relPath = filePath.slice(root.length + 1);
+    violations.push(...scanGenericNamedElements(readFileSync(filePath, 'utf8'), relPath));
+  }
+
+  assert.deepEqual(
+    violations,
+    [],
+    `Found generic <div>/<span> with aria-label or aria-labelledby without explicit role (WAI-ARIA 1.2 #generic / WCAG 2.2 SC 4.1.2):\n${violations.join('\n')}`,
   );
 });
