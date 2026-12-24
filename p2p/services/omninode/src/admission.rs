@@ -26,6 +26,7 @@ pub const MAX_ADMISSION_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
 /// com mapas indexados por chave pública Ed25519 `[u8; 32]`) e decodificação JSON
 /// quando o payload inicia com `{`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AdmissionSnapshotFile {
     pub reputation_snapshot: ReputationStateSnapshot,
     #[serde(default)]
