@@ -964,6 +964,19 @@ export class App {
 
   async importLedgerJsonFile(file: File): Promise<boolean> {
     this.clearJsonVerifyTimer();
+    if (typeof file.size === 'number' && file.size === 0) {
+      const msg = 'Arquivo vazio: selecione um ledger JSON válido.';
+      this.jsonError.set(`Erro ao importar ${file.name}: ${msg}`);
+      this.notifications.error(`Ledger JSON rejeitado (${file.name}): ${msg}`);
+      return false;
+    }
+    if (typeof file.size === 'number' && file.size > MAX_LEDGER_JSON_BYTES) {
+      const maxMb = (MAX_LEDGER_JSON_BYTES / (1024 * 1024)).toFixed(0);
+      const msg = `Arquivo excede o limite máximo de ${maxMb} MB para importação local.`;
+      this.jsonError.set(`Erro ao importar ${file.name}: ${msg}`);
+      this.notifications.error(`Ledger JSON rejeitado (${file.name}): ${msg}`);
+      return false;
+    }
     try {
       const rawText = await file.text();
       const ledger = this.verifier.parseAndValidateLedgerJson(rawText);
@@ -1097,8 +1110,10 @@ export class App {
       const parsed = JSON.parse(this.rawJsonString());
       this.rawJsonString.set(JSON.stringify(parsed, null, 2));
       this.jsonError.set(null);
-    } catch (e: unknown) {
-      this.jsonError.set((e as Error)?.message || 'JSON inválido');
+    } catch {
+      this.jsonError.set(
+        'JSON inválido: verifique vírgulas, aspas ou chaves ausentes antes de formatar.',
+      );
     }
   }
 
@@ -1213,13 +1228,8 @@ export class App {
   }
 
   downloadLedgerJson() {
-    const dataStr = 'data:text/json;charset=utf-8,' + encodeURIComponent(this.rawJsonString());
-    const downloadAnchor = document.createElement('a');
-    downloadAnchor.setAttribute('href', dataStr);
-    downloadAnchor.setAttribute('download', `arkhe_ledger_${this.currentLedger().target_a.title.slice(0, 10).toLowerCase().replace(/[^a-z0-9]/g, '_')}_v${this.appVersion()}.json`);
-    document.body.appendChild(downloadAnchor);
-    downloadAnchor.click();
-    downloadAnchor.remove();
+    const fileName = `arkhe_ledger_${this.currentLedger().target_a.title.slice(0, 10).toLowerCase().replace(/[^a-z0-9]/g, '_')}_v${this.appVersion()}.json`;
+    this.reportExporter.downloadJson(this.rawJsonString(), fileName);
   }
 
   exportVerificationReport(format: ReportExportFormat) {
