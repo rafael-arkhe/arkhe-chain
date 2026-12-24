@@ -78,7 +78,11 @@ fn is_loopback_host(host: &str) -> bool {
 /// link-local / metadados de nuvem (`169.254.0.0/16`, `fe80::/10`, `::ffff:169.254.0.0/112`).
 pub(crate) fn validate_rpc_endpoint_url(raw: &str) -> Result<reqwest::Url, ChainError> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty()
+        || trimmed.contains('\r')
+        || trimmed.contains('\n')
+        || trimmed.contains('\0')
+    {
         return Err(ChainError::RpcUnavailable);
     }
     let parsed = reqwest::Url::parse(trimmed).map_err(|_| ChainError::RpcUnavailable)?;
@@ -1107,6 +1111,9 @@ pub(crate) fn post_json_with_config(
     let mut stream_opt = None;
     let mut last_timed_out = false;
     for addr in addrs {
+        if is_forbidden_link_local_or_metadata_ip(&addr.ip().to_string()) {
+            return Err(ChainError::RpcUnavailable);
+        }
         match std::net::TcpStream::connect_timeout(&addr, DEFAULT_RPC_CONNECT_TIMEOUT) {
             Ok(s) => {
                 stream_opt = Some(s);
@@ -1848,6 +1855,7 @@ mod tests {
             "",
             "   ",
             "ftp://rpc.example.com",
+            "ftp://127.0.0.1:8545",
             "http://rpc.example.com",
             "http://10.0.0.1:8545",
             "https://user:pass@rpc.example.com",
@@ -1857,6 +1865,7 @@ mod tests {
             "http://[fe80::1]:8545",
             "https://[fe80::1]:8545",
             "http://[::ffff:169.254.169.254]:8545",
+            "http://127.0.0.1:8545/path\r\nX-Injected: 1",
         ] {
             assert_eq!(
                 validate_rpc_endpoint_url(bad_url).unwrap_err(),
@@ -1894,7 +1903,7 @@ mod tests {
             "URL com user:pass@ não pode abrir conexão TCP"
         );
 
-        // 2. Rejeita URLs remotas sem TLS e IPs link-local / metadados sem conectar.
+        // 2. Rejeita URLs remotas sem TLS, CRLF e IPs link-local / metadados sem conectar.
         for bad_url in [
             "http://rpc.example.com",
             "https://user:pass@rpc.example.com",
@@ -1902,6 +1911,8 @@ mod tests {
             "https://169.254.169.254",
             "http://[fe80::1]:8545",
             "http://[::ffff:169.254.169.254]:8545",
+            "http://127.0.0.1:8545/path\r\nX-Injected: 1",
+            "ftp://127.0.0.1:8545",
         ] {
             let started = std::time::Instant::now();
             assert_eq!(

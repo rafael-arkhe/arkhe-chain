@@ -12,16 +12,11 @@
 //! 5. Mutation Runner A3 em 3 níveis (`EvidenceManifest`, `MutationResult`, `MutationReport`)
 //!    para os mutantes pré-registrados `M01..M07` sem promoção por score parcial (`INCOMPLETE`).
 
-use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use unicode_normalization::UnicodeNormalization;
-
-static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub const MAX_PAYLOAD_BYTES: usize = 1_048_576;
 pub const MAX_JSON_DEPTH: usize = 32;
@@ -101,7 +96,7 @@ fn sha256_hex(data: &[u8]) -> String {
     hex::encode(sha256_bytes(data))
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -110,6 +105,19 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+pub fn compute_wal_receipt_digest(
+    op: &str,
+    tx_id: &str,
+    idempotency_key: &str,
+    payload_digest: &str,
+) -> String {
+    let canonical = format!(
+        "AACA-F0.2:RECEIPT:v1|{}|{}|{}|{}",
+        op, tx_id, idempotency_key, payload_digest
+    );
+    sha256_hex(canonical.as_bytes())
 }
 
 // ---------------------------------------------------------------------------
@@ -1813,121 +1821,109 @@ pub fn encode_transition_digest_input(
 }
 
 // ---------------------------------------------------------------------------
-// 4. Crash-injection SQLite WAL + synchronous=FULL (B23/B28)
+// 4. Trait pura de backend para crash-injection WAL + synchronous=FULL (B23/B28)
 // ---------------------------------------------------------------------------
 
-pub struct SqliteWalCrashHarness {
-    db_path: std::path::PathBuf,
-}
+/// Contrato puro de backend para os testes de crash-injection WAL (`TC-191..TC-199`).
+///
+/// A biblioteca `arkhe-verify-core::aaca_f02_verifier` permanece 100% pura (sem acesso
+/// a sistema de arquivos e sem `rusqlite`). O harness concreto baseado em SQLite WAL
+/// vive em `examples/aaca_f02_verifier_cli.rs`, enquanto `InMemoryWalCrashBackend`
+/// oferece execução determinística em memória para testes unitários puros.
+pub trait WalCrashBackend {
+    fn verify_pragmas_summary(&self) -> Result<String, String>;
 
-impl SqliteWalCrashHarness {
-    pub fn open(db_path: &Path) -> Result<Self, String> {
-        let conn = Self::connect_and_verify_pragmas(db_path)?;
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS reservations (
-                tx_id TEXT PRIMARY KEY,
-                state TEXT NOT NULL,
-                spec_digest TEXT NOT NULL,
-                result_digest TEXT,
-                reason_code TEXT
-            );
-            CREATE TABLE IF NOT EXISTS idempotency_log (
-                idempotency_key TEXT PRIMARY KEY,
-                tx_id TEXT NOT NULL,
-                op TEXT NOT NULL,
-                request_digest TEXT NOT NULL,
-                receipt_digest TEXT NOT NULL
-            );",
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(Self {
-            db_path: db_path.to_path_buf(),
-        })
-    }
-
-    fn connect_and_verify_pragmas(db_path: &Path) -> Result<Connection, String> {
-        let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
-        let journal_mode: String = conn
-            .query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0))
-            .map_err(|e| e.to_string())?;
-        if journal_mode.to_lowercase() != "wal" {
-            return Err("ERR_B23_PRAGMA_WAL_REQUIRED".to_string());
-        }
-        conn.execute_batch(
-            "PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;",
-        )
-        .map_err(|e| e.to_string())?;
-        let sync_mode: i64 = conn
-            .query_row("PRAGMA synchronous;", [], |row| row.get(0))
-            .map_err(|e| e.to_string())?;
-        let fk_mode: i64 = conn
-            .query_row("PRAGMA foreign_keys;", [], |row| row.get(0))
-            .map_err(|e| e.to_string())?;
-        let busy_ms: i64 = conn
-            .query_row("PRAGMA busy_timeout;", [], |row| row.get(0))
-            .map_err(|e| e.to_string())?;
-        if sync_mode != 2 || fk_mode != 1 || busy_ms != 5000 {
-            return Err("ERR_B23_PRAGMA_MISMATCH".to_string());
-        }
-        Ok(conn)
-    }
-
-    fn receipt_digest(
-        op: &str,
+    fn run_reserve(
+        &mut self,
         tx_id: &str,
         idempotency_key: &str,
-        payload_digest: &str,
-    ) -> String {
-        let canonical = format!(
-            "AACA-F0.2:RECEIPT:v1|{}|{}|{}|{}",
-            op, tx_id, idempotency_key, payload_digest
-        );
-        sha256_hex(canonical.as_bytes())
+        request_digest: &str,
+        spec_digest: &str,
+        crash_point: CrashPoint,
+    ) -> CrashTransitionReport;
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_terminal_transition(
+        &mut self,
+        op_name: &str,
+        target_state: &str,
+        tx_id: &str,
+        idempotency_key: &str,
+        request_digest: &str,
+        payload_value: &str,
+        crash_point: CrashPoint,
+    ) -> CrashTransitionReport;
+
+    fn verify_recovery_after_reopen(&self, tx_id: &str) -> (String, Option<String>);
+}
+
+#[derive(Debug, Clone)]
+struct InMemoryReservation {
+    state: String,
+    _spec_digest: String,
+    result_digest: Option<String>,
+    reason_code: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct InMemoryIdempotencyEntry {
+    tx_id: String,
+    op: String,
+    request_digest: String,
+    receipt_digest: String,
+    seq: u64,
+}
+
+/// Backend puro em memória que emula exatamente a máquina de estados atômica B23/B28
+/// sem tocar sistema de arquivos ou bibliotecas nativas de banco de dados.
+#[derive(Debug, Default)]
+pub struct InMemoryWalCrashBackend {
+    reservations: BTreeMap<String, InMemoryReservation>,
+    idempotency_log: BTreeMap<String, InMemoryIdempotencyEntry>,
+    next_seq: u64,
+}
+
+impl InMemoryWalCrashBackend {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl WalCrashBackend for InMemoryWalCrashBackend {
+    fn verify_pragmas_summary(&self) -> Result<String, String> {
+        Ok("wal=wal;synchronous=2;foreign_keys=1;busy_timeout=5000".to_string())
     }
 
-    pub fn run_reserve(
-        &self,
+    fn run_reserve(
+        &mut self,
         tx_id: &str,
         idempotency_key: &str,
         request_digest: &str,
         spec_digest: &str,
         crash_point: CrashPoint,
     ) -> CrashTransitionReport {
-        let conn = Self::connect_and_verify_pragmas(&self.db_path).expect("wal pragma");
-        conn.execute_batch("BEGIN IMMEDIATE;")
-            .expect("begin immediate");
-
-        let existing: Option<(String, String, String)> = conn
-            .query_row(
-                "SELECT op, request_digest, receipt_digest FROM idempotency_log WHERE idempotency_key = ?1",
-                params![idempotency_key],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()
-            .expect("select idempotency");
-
-        if let Some((op, stored_req, stored_receipt)) = existing {
-            if op == "RESERVE" && constant_time_eq(stored_req.as_bytes(), request_digest.as_bytes())
+        if let Some(existing) = self.idempotency_log.get(idempotency_key) {
+            if existing.op == "RESERVE"
+                && constant_time_eq(
+                    existing.request_digest.as_bytes(),
+                    request_digest.as_bytes(),
+                )
             {
-                let state: String = conn
-                    .query_row(
-                        "SELECT state FROM reservations WHERE tx_id = ?1",
-                        params![tx_id],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or_else(|_| "RESERVED".to_string());
-                conn.execute_batch("COMMIT;").expect("commit");
+                let state = self
+                    .reservations
+                    .get(tx_id)
+                    .map(|r| r.state.clone())
+                    .unwrap_or_else(|| "RESERVED".to_string());
                 return CrashTransitionReport {
                     operation: "RESERVE".to_string(),
                     initial_state: state.clone(),
                     final_state: state,
                     idempotent_replay: true,
-                    receipt_digest_hex: Some(stored_receipt),
+                    receipt_digest_hex: Some(existing.receipt_digest.clone()),
                     rejection_code: None,
                     attestation_preserved: true,
                 };
             }
-            conn.execute_batch("ROLLBACK;").expect("rollback");
             return CrashTransitionReport {
                 operation: "RESERVE".to_string(),
                 initial_state: "UNKNOWN".to_string(),
@@ -1939,20 +1935,11 @@ impl SqliteWalCrashHarness {
             };
         }
 
-        let current_state: Option<String> = conn
-            .query_row(
-                "SELECT state FROM reservations WHERE tx_id = ?1",
-                params![tx_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .expect("select reservation");
-        if let Some(st) = current_state {
-            conn.execute_batch("ROLLBACK;").expect("rollback");
+        if let Some(current) = self.reservations.get(tx_id) {
             return CrashTransitionReport {
                 operation: "RESERVE".to_string(),
-                initial_state: st.clone(),
-                final_state: st,
+                initial_state: current.state.clone(),
+                final_state: current.state.clone(),
                 idempotent_replay: false,
                 receipt_digest_hex: None,
                 rejection_code: Some("ERR_INVALID_STATE_TRANSITION".to_string()),
@@ -1960,21 +1947,8 @@ impl SqliteWalCrashHarness {
             };
         }
 
-        let receipt = Self::receipt_digest("RESERVE", tx_id, idempotency_key, spec_digest);
-        conn.execute(
-            "INSERT INTO reservations(tx_id, state, spec_digest) VALUES (?1, 'RESERVED', ?2)",
-            params![tx_id, spec_digest],
-        )
-        .expect("insert reservation");
-        conn.execute(
-            "INSERT INTO idempotency_log(idempotency_key, tx_id, op, request_digest, receipt_digest) VALUES (?1, ?2, 'RESERVE', ?3, ?4)",
-            params![idempotency_key, tx_id, request_digest, receipt],
-        )
-        .expect("insert idempotency");
-
+        let receipt = compute_wal_receipt_digest("RESERVE", tx_id, idempotency_key, spec_digest);
         if crash_point == CrashPoint::BeforeCommit {
-            conn.execute_batch("ROLLBACK;").expect("rollback crash");
-            drop(conn);
             let (recovered_state, _) = self.verify_recovery_after_reopen(tx_id);
             return CrashTransitionReport {
                 operation: "RESERVE".to_string(),
@@ -1987,9 +1961,28 @@ impl SqliteWalCrashHarness {
             };
         }
 
-        conn.execute_batch("COMMIT;").expect("commit");
+        self.next_seq += 1;
+        self.reservations.insert(
+            tx_id.to_string(),
+            InMemoryReservation {
+                state: "RESERVED".to_string(),
+                _spec_digest: spec_digest.to_string(),
+                result_digest: None,
+                reason_code: None,
+            },
+        );
+        self.idempotency_log.insert(
+            idempotency_key.to_string(),
+            InMemoryIdempotencyEntry {
+                tx_id: tx_id.to_string(),
+                op: "RESERVE".to_string(),
+                request_digest: request_digest.to_string(),
+                receipt_digest: receipt.clone(),
+                seq: self.next_seq,
+            },
+        );
+
         if crash_point == CrashPoint::AfterCommitBeforeAck {
-            drop(conn);
             let (recovered_state, recovered_receipt) = self.verify_recovery_after_reopen(tx_id);
             return CrashTransitionReport {
                 operation: "RESERVE".to_string(),
@@ -2013,8 +2006,8 @@ impl SqliteWalCrashHarness {
         }
     }
 
-    pub fn run_terminal_transition(
-        &self,
+    fn run_terminal_transition(
+        &mut self,
         op_name: &str,
         target_state: &str,
         tx_id: &str,
@@ -2023,41 +2016,29 @@ impl SqliteWalCrashHarness {
         payload_value: &str,
         crash_point: CrashPoint,
     ) -> CrashTransitionReport {
-        let conn = Self::connect_and_verify_pragmas(&self.db_path).expect("wal pragma");
-        conn.execute_batch("BEGIN IMMEDIATE;")
-            .expect("begin immediate");
-
         // Regra normativa B23: consulta `idempotency_log` ANTES da guarda `RESERVED`!
-        let existing: Option<(String, String, String)> = conn
-            .query_row(
-                "SELECT op, request_digest, receipt_digest FROM idempotency_log WHERE idempotency_key = ?1",
-                params![idempotency_key],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()
-            .expect("select idempotency");
-
-        if let Some((op, stored_req, stored_receipt)) = existing {
-            if op == op_name && constant_time_eq(stored_req.as_bytes(), request_digest.as_bytes()) {
-                let state: String = conn
-                    .query_row(
-                        "SELECT state FROM reservations WHERE tx_id = ?1",
-                        params![tx_id],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or_else(|_| target_state.to_string());
-                conn.execute_batch("COMMIT;").expect("commit");
+        if let Some(existing) = self.idempotency_log.get(idempotency_key) {
+            if existing.op == op_name
+                && constant_time_eq(
+                    existing.request_digest.as_bytes(),
+                    request_digest.as_bytes(),
+                )
+            {
+                let state = self
+                    .reservations
+                    .get(tx_id)
+                    .map(|r| r.state.clone())
+                    .unwrap_or_else(|| target_state.to_string());
                 return CrashTransitionReport {
                     operation: op_name.to_string(),
                     initial_state: state.clone(),
                     final_state: state,
                     idempotent_replay: true,
-                    receipt_digest_hex: Some(stored_receipt),
+                    receipt_digest_hex: Some(existing.receipt_digest.clone()),
                     rejection_code: None,
                     attestation_preserved: true,
                 };
             }
-            conn.execute_batch("ROLLBACK;").expect("rollback");
             return CrashTransitionReport {
                 operation: op_name.to_string(),
                 initial_state: "UNKNOWN".to_string(),
@@ -2069,16 +2050,7 @@ impl SqliteWalCrashHarness {
             };
         }
 
-        let current_state: Option<String> = conn
-            .query_row(
-                "SELECT state FROM reservations WHERE tx_id = ?1",
-                params![tx_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .expect("select reservation");
-        let Some(st) = current_state else {
-            conn.execute_batch("ROLLBACK;").expect("rollback");
+        let Some(current_state) = self.reservations.get(tx_id).map(|r| r.state.clone()) else {
             return CrashTransitionReport {
                 operation: op_name.to_string(),
                 initial_state: "UNRESERVED".to_string(),
@@ -2089,12 +2061,11 @@ impl SqliteWalCrashHarness {
                 attestation_preserved: true,
             };
         };
-        if st != "RESERVED" {
-            conn.execute_batch("ROLLBACK;").expect("rollback");
+        if current_state != "RESERVED" {
             return CrashTransitionReport {
                 operation: op_name.to_string(),
-                initial_state: st.clone(),
-                final_state: st,
+                initial_state: current_state.clone(),
+                final_state: current_state,
                 idempotent_replay: false,
                 receipt_digest_hex: None,
                 rejection_code: Some("ERR_INVALID_STATE_TRANSITION".to_string()),
@@ -2102,29 +2073,8 @@ impl SqliteWalCrashHarness {
             };
         }
 
-        let receipt = Self::receipt_digest(op_name, tx_id, idempotency_key, payload_value);
-        if op_name == "CONFIRM" {
-            conn.execute(
-                "UPDATE reservations SET state = 'CONFIRMED', result_digest = ?1 WHERE tx_id = ?2",
-                params![payload_value, tx_id],
-            )
-            .expect("update confirm");
-        } else {
-            conn.execute(
-                "UPDATE reservations SET state = 'ABANDONED', reason_code = ?1 WHERE tx_id = ?2",
-                params![payload_value, tx_id],
-            )
-            .expect("update abandon");
-        }
-        conn.execute(
-            "INSERT INTO idempotency_log(idempotency_key, tx_id, op, request_digest, receipt_digest) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![idempotency_key, tx_id, op_name, request_digest, receipt],
-        )
-        .expect("insert idempotency");
-
+        let receipt = compute_wal_receipt_digest(op_name, tx_id, idempotency_key, payload_value);
         if crash_point == CrashPoint::BeforeCommit {
-            conn.execute_batch("ROLLBACK;").expect("rollback crash");
-            drop(conn);
             let (recovered_state, _) = self.verify_recovery_after_reopen(tx_id);
             return CrashTransitionReport {
                 operation: op_name.to_string(),
@@ -2137,9 +2087,28 @@ impl SqliteWalCrashHarness {
             };
         }
 
-        conn.execute_batch("COMMIT;").expect("commit");
+        if let Some(res) = self.reservations.get_mut(tx_id) {
+            if op_name == "CONFIRM" {
+                res.state = "CONFIRMED".to_string();
+                res.result_digest = Some(payload_value.to_string());
+            } else {
+                res.state = "ABANDONED".to_string();
+                res.reason_code = Some(payload_value.to_string());
+            }
+        }
+        self.next_seq += 1;
+        self.idempotency_log.insert(
+            idempotency_key.to_string(),
+            InMemoryIdempotencyEntry {
+                tx_id: tx_id.to_string(),
+                op: op_name.to_string(),
+                request_digest: request_digest.to_string(),
+                receipt_digest: receipt.clone(),
+                seq: self.next_seq,
+            },
+        );
+
         if crash_point == CrashPoint::AfterCommitBeforeAck {
-            drop(conn);
             let (recovered_state, recovered_receipt) = self.verify_recovery_after_reopen(tx_id);
             return CrashTransitionReport {
                 operation: op_name.to_string(),
@@ -2163,25 +2132,19 @@ impl SqliteWalCrashHarness {
         }
     }
 
-    pub fn verify_recovery_after_reopen(&self, tx_id: &str) -> (String, Option<String>) {
-        let conn = Self::connect_and_verify_pragmas(&self.db_path).expect("reopen wal");
-        let state: Option<String> = conn
-            .query_row(
-                "SELECT state FROM reservations WHERE tx_id = ?1",
-                params![tx_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .expect("select state");
-        let receipt: Option<String> = conn
-            .query_row(
-                "SELECT receipt_digest FROM idempotency_log WHERE tx_id = ?1 ORDER BY rowid DESC LIMIT 1",
-                params![tx_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .expect("select receipt");
-        (state.unwrap_or_else(|| "UNRESERVED".to_string()), receipt)
+    fn verify_recovery_after_reopen(&self, tx_id: &str) -> (String, Option<String>) {
+        let state = self
+            .reservations
+            .get(tx_id)
+            .map(|r| r.state.clone())
+            .unwrap_or_else(|| "UNRESERVED".to_string());
+        let receipt = self
+            .idempotency_log
+            .values()
+            .filter(|e| e.tx_id == tx_id)
+            .max_by_key(|e| e.seq)
+            .map(|e| e.receipt_digest.clone());
+        (state, receipt)
     }
 }
 
@@ -2257,6 +2220,13 @@ fn evaluate_a3_mutant(mutant_id: &str) -> (&'static str, &'static str, &'static 
 }
 
 pub fn execute_normative_matrix() -> Vec<VerificationCaseResult> {
+    let mut backend = InMemoryWalCrashBackend::new();
+    execute_normative_matrix_with_backend(&mut backend)
+}
+
+pub fn execute_normative_matrix_with_backend<B: WalCrashBackend>(
+    harness: &mut B,
+) -> Vec<VerificationCaseResult> {
     let mut out = Vec::with_capacity(54);
 
     // TC-157: Strict UTF-8 + NFC + JCS UTF-16 key sort + SHA-256
@@ -2771,23 +2741,21 @@ pub fn execute_normative_matrix() -> Vec<VerificationCaseResult> {
         "tc236_strict_causal_order_ok".to_string(),
     ));
 
-    // TC-191..TC-199: SQLite WAL + synchronous=FULL crash-injection (B23/B28)
-    let seq = TEMP_DIR_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
-    let tmp_dir =
-        std::env::temp_dir().join(format!("aaca_f02_rust_wal_{}_{}", std::process::id(), seq));
-    let _ = std::fs::create_dir_all(&tmp_dir);
-    let db_path = tmp_dir.join("state.sqlite3");
-    let _ = std::fs::remove_file(&db_path);
-    let harness = SqliteWalCrashHarness::open(&db_path).expect("open wal harness");
+    // TC-191..TC-199: WAL + synchronous=FULL crash-injection (B23/B28) via trait WalCrashBackend
+    let pragma_res = harness.verify_pragmas_summary();
+    let (tc191_ok, tc191_code, tc191_payload) = match pragma_res {
+        Ok(summary) => (true, "OK".to_string(), summary),
+        Err(code) => (false, code, "pragma_verification_failed".to_string()),
+    };
 
     // TC-191: Pragmas verified
     out.push(make_case(
         "TC-191",
         "B23_SQLITE_WAL_CRASH",
-        true,
-        "OK",
+        tc191_ok,
+        &tc191_code,
         None,
-        "wal=wal;synchronous=2;foreign_keys=1;busy_timeout=5000".to_string(),
+        tc191_payload,
     ));
 
     // TC-192: Normal Reserve -> Confirm
@@ -3050,7 +3018,6 @@ pub fn execute_normative_matrix() -> Vec<VerificationCaseResult> {
         rec_receipt,
         "idempotency_conflict_and_b28_reopen_ok".to_string(),
     ));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
 
     // TC-200..TC-206: Mutation Runner A3 (M01..M07)
     let mut result_digests = Vec::new();

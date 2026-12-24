@@ -21,6 +21,8 @@ const PROOF_SCHEME_BN254_GROTH16_TEE_V1_LABEL: &[u8] = b"PROOF_SCHEME_BN254_GROT
 
 /// Tempo limite padrão para requisições JSON-RPC de liquidação EVM.
 pub const DEFAULT_SETTLEMENT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Tamanho máximo aceito para o corpo de resposta JSON-RPC de liquidação EVM (`2 MiB`).
+pub const MAX_SETTLEMENT_RESPONSE_BYTES: usize = crate::ethereum::MAX_RPC_RESPONSE_BYTES;
 /// Intervalo padrão entre consultas `eth_getTransactionReceipt`.
 pub const DEFAULT_SETTLEMENT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// Número máximo padrão de tentativas de polling de recibo antes de `RpcTimeout`.
@@ -159,9 +161,7 @@ impl SettlementBridgeConfig {
         if url.is_empty() {
             return Err(ChainError::RpcAbsent);
         }
-        if !url.starts_with("http://") && !url.starts_with("https://") {
-            return Err(ChainError::RpcUnavailable);
-        }
+        crate::ethereum::validate_rpc_endpoint_url(url)?;
         if let Some(auth) = &self.auth {
             auth.validate()?;
         }
@@ -508,10 +508,13 @@ async fn post_jsonrpc(
     ) {
         return Err(ChainError::RpcAuth);
     }
+    if response.status().is_redirection() {
+        return Err(ChainError::RpcUnavailable);
+    }
     if !response.status().is_success() {
         return Err(ChainError::RpcUnavailable);
     }
-    crate::ethereum::read_bounded_json(response, crate::ethereum::MAX_RPC_RESPONSE_BYTES).await
+    crate::ethereum::read_bounded_json(response, MAX_SETTLEMENT_RESPONSE_BYTES).await
 }
 
 fn u64_to_abi_word(value: u64) -> [u8; 32] {
@@ -757,7 +760,7 @@ mod tests {
         let seal = sample_seal();
         let req = sample_request(&seal);
 
-        // 1. Rejeita URLs inseguras (http:// remoto, user:pass@, 169.254.169.254, fe80::/10).
+        // 1. Rejeita URLs inseguras (http:// remoto, user:pass@, 169.254.169.254, fe80::/10, ftp://).
         for bad_url in [
             "http://rpc.example.com",
             "https://user:pass@rpc.example.com",
@@ -765,11 +768,16 @@ mod tests {
             "https://169.254.169.254",
             "http://[fe80::1]:8545",
             "http://[::ffff:169.254.169.254]:8545",
+            "ftp://127.0.0.1:8545",
         ] {
-            let rpc = HttpSettlementRpc::new(
-                SettlementBridgeConfig::new([0x22; 20], [0x33; 20], bad_url)
-                    .with_timeout(Duration::from_millis(200)),
+            let cfg = SettlementBridgeConfig::new([0x22; 20], [0x33; 20], bad_url)
+                .with_timeout(Duration::from_millis(200));
+            assert_eq!(
+                cfg.validate(),
+                Err(ChainError::RpcUnavailable),
+                "SettlementBridgeConfig::validate deve rejeitar URL insegura: {bad_url}"
             );
+            let rpc = HttpSettlementRpc::new(cfg);
             assert_eq!(
                 rpc.settle(&req).unwrap_err(),
                 ChainError::RpcUnavailable,
@@ -860,7 +868,7 @@ mod tests {
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n";
                 let _ = stream.write_all(head.as_bytes());
                 let chunk = vec![b' '; 64 * 1024];
-                let mut remaining = crate::ethereum::MAX_RPC_RESPONSE_BYTES + 64;
+                let mut remaining = MAX_SETTLEMENT_RESPONSE_BYTES + 64;
                 while remaining > 0 {
                     let n = remaining.min(chunk.len());
                     if stream.write_all(&chunk[..n]).is_err() {
@@ -878,7 +886,8 @@ mod tests {
         );
         assert_eq!(
             rpc_big.settle(&req).unwrap_err(),
-            ChainError::RpcUnavailable
+            ChainError::RpcUnavailable,
+            "resposta acima de MAX_SETTLEMENT_RESPONSE_BYTES deve falhar fechado"
         );
         let _ = big_handle.join();
     }

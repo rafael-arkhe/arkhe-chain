@@ -565,3 +565,53 @@ def test_viability_observatory_detects_regime_shift_on_conformal_undercoverage()
     assert report.recalibration_required is True
     assert "conformal_shift_undercoverage" in report.triggers
     assert "obs-f4-002" in report.affected_observation_ids
+
+
+def test_canonical_ece_and_conformal_shift_covers_all_seven_aaca_families_f1_to_f7() -> None:
+    """Garante cobertura 7/7 (F1..F7) com modos de não-conformidade canônicos no motor S3."""
+    from arkhe_runtime.aaca_algorithm_card import AlgorithmFamily
+    from arkhe_runtime.aaca_calibration_conformal import (
+        ConformalCoverageReport,
+        EceReport,
+        NonconformityMode,
+        evaluate_conformal_shift,
+        evaluate_ece,
+    )
+
+    expected_modes: dict[AlgorithmFamily, NonconformityMode] = {
+        AlgorithmFamily.F1_LINEAR: NonconformityMode.PROBABILITY_RESIDUAL,
+        AlgorithmFamily.F2_INSTANCE_PROBABILISTIC: NonconformityMode.PROBABILITY_RESIDUAL,
+        AlgorithmFamily.F3_TREES_ENSEMBLES: NonconformityMode.PROBABILITY_RESIDUAL,
+        AlgorithmFamily.F4_MARGIN: NonconformityMode.PROBABILITY_RESIDUAL,
+        AlgorithmFamily.F5_UNSUPERVISED_LATENT: NonconformityMode.LATENT_OOD_SCORE,
+        AlgorithmFamily.F6_NEURAL: NonconformityMode.NEURAL_SOFTMAX_MARGIN,
+        AlgorithmFamily.F7: NonconformityMode.RL_POLICY_SAFETY_MARGIN,
+    }
+    assert len(expected_modes) == 7
+
+    for family, expected_mode in expected_modes.items():
+        ece = evaluate_ece(
+            confidences=(0.80,) * 20,
+            outcomes=(True,) * 16 + (False,) * 4,
+            spec=EceBinningSpec(num_bins=10, max_ece=0.10),
+            family=family,
+        )
+        assert isinstance(ece, EceReport)
+        assert ece.passed is True
+        assert ece.family is family
+
+        conf = evaluate_conformal_shift(
+            calibration_scores=tuple(0.10 + 0.01 * (i % 10) for i in range(30)),
+            eval_scores=tuple(0.11 + 0.01 * (i % 10) for i in range(30)),
+            spec=ConformalShiftSpec(
+                method=ConformalMethod.SPLIT,
+                alpha=0.10,
+                coverage_margin=0.05,
+            ),
+            baseline_scores=tuple(0.10 + 0.01 * (i % 10) for i in range(30)),
+            family=family,
+        )
+        assert isinstance(conf, ConformalCoverageReport)
+        assert conf.passed is True
+        assert conf.family is family
+        assert conf.nonconformity_mode is expected_mode

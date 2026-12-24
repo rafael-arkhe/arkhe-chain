@@ -94,6 +94,7 @@ check-contracts:
 	python3 scripts/check_openapi_breaking.py --check-breaking $(BASE_REF)
 	python3 -m unittest scripts/tests/test_failure_modes_table_parity.py -v
 	npm run test:load:budgets
+	pnpm test:e2e:lint
 	PYTHONPATH=cognition/arkhe-runtime:python/arkhe-attestation/src python3 -m arkhe_runtime.patchwork_audit --check
 
 fmt:

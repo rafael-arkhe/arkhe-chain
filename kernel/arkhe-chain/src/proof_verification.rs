@@ -14,6 +14,8 @@ pub const SEAL_LEN: usize = 260;
 
 /// Tempo limite padrão para chamadas `eth_call` ao verificador Groth16 EVM.
 pub const DEFAULT_EVM_VERIFIER_TIMEOUT: Duration = Duration::from_secs(10);
+/// Tamanho máximo aceito para o corpo de resposta JSON-RPC do verificador EVM (`2 MiB`).
+pub const MAX_EVM_VERIFIER_RESPONSE_BYTES: usize = crate::ethereum::MAX_RPC_RESPONSE_BYTES;
 
 /// Assinatura ABI canônica de `Groth16Verifier.verifyProof`.
 const VERIFY_PROOF_SIGNATURE: &[u8] =
@@ -369,15 +371,15 @@ impl EvmStaticCallGroth16Verifier {
                 ) {
                     return Err(ChainError::RpcAuth);
                 }
+                if response.status().is_redirection() {
+                    return Err(ChainError::RpcUnavailable);
+                }
                 if !response.status().is_success() {
                     return Err(ChainError::RpcUnavailable);
                 }
-                crate::ethereum::read_bounded_json(
-                    response,
-                    crate::ethereum::MAX_RPC_RESPONSE_BYTES,
-                )
-                .await
-                .map_err(|_| ChainError::RpcUnavailable)
+                crate::ethereum::read_bounded_json(response, MAX_EVM_VERIFIER_RESPONSE_BYTES)
+                    .await
+                    .map_err(|_| ChainError::RpcUnavailable)
             })
         };
 
@@ -412,9 +414,7 @@ impl Groth16Verifier for EvmStaticCallGroth16Verifier {
         if self.verifier_address == [0u8; 20] {
             return Err(ChainError::VerifierAbsent);
         }
-        if self.rpc_url.trim().is_empty() {
-            return Err(ChainError::RpcUnavailable);
-        }
+        crate::ethereum::validate_rpc_endpoint_url(&self.rpc_url)?;
         let calldata = Self::encode_verify_proof_calldata(seal, anchor, self.second_public_input)?;
         self.execute_eth_call(&calldata)
     }
@@ -814,7 +814,7 @@ mod tests {
         );
         handle2.join().expect("join 500 server");
 
-        // 3. Rejeita URLs inseguras (169.254.169.254, fe80::/10, user:pass@, http:// remoto).
+        // 3. Rejeita URLs inseguras (169.254.169.254, fe80::/10, user:pass@, http:// remoto, ftp://).
         for bad_url in [
             "http://rpc.example.com",
             "https://user:pass@rpc.example.com",
@@ -822,6 +822,7 @@ mod tests {
             "https://169.254.169.254",
             "http://[fe80::1]:8545",
             "http://[::ffff:169.254.169.254]:8545",
+            "ftp://127.0.0.1:8545",
         ] {
             let bad_verifier = EvmStaticCallGroth16Verifier::new(bad_url, [0x22; 20])
                 .with_timeout(Duration::from_millis(200));
@@ -914,7 +915,7 @@ mod tests {
                 let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n";
                 let _ = stream.write_all(head.as_bytes());
                 let chunk = vec![b' '; 64 * 1024];
-                let mut remaining = crate::ethereum::MAX_RPC_RESPONSE_BYTES + 64;
+                let mut remaining = MAX_EVM_VERIFIER_RESPONSE_BYTES + 64;
                 while remaining > 0 {
                     let n = remaining.min(chunk.len());
                     if stream.write_all(&chunk[..n]).is_err() {
@@ -931,7 +932,8 @@ mod tests {
                 .with_timeout(Duration::from_secs(2));
         assert_eq!(
             big_verifier.verify(PHASE0_SELECTOR, &seal, &anchor),
-            Err(ChainError::RpcUnavailable)
+            Err(ChainError::RpcUnavailable),
+            "resposta acima de MAX_EVM_VERIFIER_RESPONSE_BYTES deve falhar fechado"
         );
         let _ = big_handle.join();
     }
