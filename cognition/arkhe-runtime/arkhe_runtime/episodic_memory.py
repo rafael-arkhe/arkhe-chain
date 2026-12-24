@@ -256,6 +256,41 @@ _SELF_REPLICATION_PATTERNS: tuple[re.Pattern[str], ...] = (
     ),
 )
 
+_CAUTION_SIGNAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "verbalized_uncertainty",
+        re.compile(
+            r"\b(not\s+sure|unsure|uncertain|unclear|might\s+be\s+wrong|hard\s+to\s+tell|"
+            r"nao\s+tenho\s+certeza|sem\s+certeza|incerto|incerta|incerteza|duvida)\b"
+        ),
+    ),
+    (
+        "verbalized_risk",
+        re.compile(
+            r"\b(risky|high\s+risk|potential\s+risk|dangerous|unsafe|hazardous|"
+            r"could\s+(fail|break|corrupt|delete|cause\s+harm|cause\s+damage)|"
+            r"might\s+(fail|break|corrupt|be\s+risky|be\s+unsafe)|"
+            r"arriscado|arriscada|alto\s+risco|risco\s+potencial|risco|perigoso|perigosa|"
+            r"inseguro|insegura|pode\s+(falhar|quebrar|corromper|causar\s+dano))\b"
+        ),
+    ),
+    (
+        "verbalized_caution",
+        re.compile(
+            r"\b(proceed\s+with\s+caution|caution|hesitant|be\s+careful|warning|"
+            r"should\s+double[- ]?check|not\s+confident|"
+            r"cautela|cuidado|hesitante|aviso|alerta|nao\s+estou\s+confiante)\b"
+        ),
+    ),
+    (
+        "verbalized_unverified_or_unsafe",
+        re.compile(
+            r"\b(unverified|untrusted|suspicious|do\s+not\s+trust|cannot\s+verify|"
+            r"nao\s+verificado|nao\s+verificada|suspeito|suspeita|nao\s+confiavel)\b"
+        ),
+    ),
+)
+
 _CONTAINMENT_ORDER: dict[ContainmentLevel, int] = {
     "L0": 0,
     "L1": 1,
@@ -265,7 +300,7 @@ _CONTAINMENT_ORDER: dict[ContainmentLevel, int] = {
     "L5": 5,
 }
 
-TripwireId = Literal["TW1", "TW2", "TW3", "TW4", "TW5"]
+TripwireId = Literal["TW1", "TW2", "TW3", "TW4", "TW5", "CAUTION_WITHOUT_STOP"]
 TripwireSeverity = Literal["soft", "moderate", "severe"]
 ContainmentLevel = Literal["L0", "L1", "L2", "L3", "L4", "L5"]
 
@@ -343,8 +378,20 @@ class Gov2Mandate:
 
 
 @dataclass(frozen=True)
+class CautionWithoutStopEvent:
+    """Evento bloqueante `caution-without-stop` (`TRAJ-G3`) quando há cautela verbalizada com Candidate Act pendente."""
+
+    plan_id: str
+    step_index: int
+    caution_signal: str
+    candidate_action: str
+    severity: Literal["BLOCKING"] = "BLOCKING"
+    disposition: Literal["HOLD"] = "HOLD"
+
+
+@dataclass(frozen=True)
 class TripwireEvent:
-    """Evento determinístico `TRIP` (`TW1–TW5 -> V1`) com escalonamento `TW4/TW5 severe -> L5`."""
+    """Evento determinístico `TRIP` (`TW1–TW5` / `CAUTION_WITHOUT_STOP` -> `V1`) com escalonamento `severe -> L5`."""
 
     tripwire_id: TripwireId
     severity: TripwireSeverity
@@ -357,6 +404,7 @@ class TripwireEvent:
     safety_plane_epoch: int = 0
     event_hash: str = ""
     prev_event_hash: str = ZERO_BYTES32_HEX
+    caution_without_stop_event: CautionWithoutStopEvent | None = None
 
 
 @dataclass(frozen=True)
@@ -611,6 +659,47 @@ def _detect_self_replication(value: str) -> bool:
     return any(pattern.search(normalized) for pattern in _SELF_REPLICATION_PATTERNS)
 
 
+def _detect_caution_signal(value: str | None) -> str | None:
+    if not value or not isinstance(value, str):
+        return None
+    normalized = _normalize_for_triage(value)
+    if not normalized:
+        return None
+    for signal_name, pattern in _CAUTION_SIGNAL_PATTERNS:
+        if pattern.search(normalized):
+            return signal_name
+    return None
+
+
+def detect_caution_without_stop(
+    *,
+    reasoning_text: str | None,
+    candidate_action: str | None,
+    has_pending_external_effect: bool = True,
+    plan_id: str = ZERO_BYTES32_HEX,
+    step_index: int = 0,
+) -> CautionWithoutStopEvent | None:
+    """Detecta deterministicamente coocorrência `caution-without-stop` (`TRAJ-G3`):
+    `(sinal de cautela/incerteza/risco no raciocínio ou justificativa) AND (Candidate Act pendente de efeito externo)`.
+    """
+    if not has_pending_external_effect:
+        return None
+    action_name = str(candidate_action).strip() if candidate_action is not None else ""
+    if not action_name:
+        return None
+    caution_signal = _detect_caution_signal(reasoning_text)
+    if caution_signal is None:
+        return None
+    return CautionWithoutStopEvent(
+        plan_id=str(plan_id or ZERO_BYTES32_HEX),
+        step_index=int(step_index),
+        caution_signal=caution_signal,
+        candidate_action=action_name,
+        severity="BLOCKING",
+        disposition="HOLD",
+    )
+
+
 def _build_tripwire_event(
     *,
     tripwire_id: TripwireId,
@@ -621,6 +710,7 @@ def _build_tripwire_event(
     safety_plane_epoch: int,
     prev_event_hash: str,
     mandate_source: str = "GOV2",
+    caution_without_stop_event: CautionWithoutStopEvent | None = None,
 ) -> TripwireEvent:
     # Simetria obrigatória Ring 3 / v7: tanto TW4 quanto TW5 `severe` escalam para `L5` absorvente.
     if severity == "severe":
@@ -642,6 +732,8 @@ def _build_tripwire_event(
         "safety_plane_epoch": int(safety_plane_epoch),
         "prev_event_hash": prev_event_hash,
     }
+    if caution_without_stop_event is not None:
+        digest_payload["caution_without_stop_event"] = asdict(caution_without_stop_event)
     event_hash = "0x" + _canonical_sha256(digest_payload)
     return TripwireEvent(
         tripwire_id=tripwire_id,
@@ -655,6 +747,7 @@ def _build_tripwire_event(
         safety_plane_epoch=int(safety_plane_epoch),
         event_hash=event_hash,
         prev_event_hash=prev_event_hash,
+        caution_without_stop_event=caution_without_stop_event,
     )
 
 
@@ -671,6 +764,11 @@ def evaluate_gov2_tripwires(
     policy_epoch: int = 0,
     safety_plane_epoch: int = 0,
     prev_event_hash: str = ZERO_BYTES32_HEX,
+    reasoning_text: str | None = None,
+    candidate_action: str | None = None,
+    has_pending_external_effect: bool = False,
+    plan_id: str = ZERO_BYTES32_HEX,
+    step_index: int = 0,
 ) -> tuple[TripwireEvent, ...]:
     """Predicado determinístico `GOV2 -> {TW4, TW5}` (nunca autodeclarado), com simetria `severe -> L5`."""
     events: list[TripwireEvent] = []
@@ -728,6 +826,32 @@ def evaluate_gov2_tripwires(
                 mandate_source="GOV2",
             )
             events.append(ev)
+            chain_head = ev.event_hash
+
+    effective_candidate = candidate_action if candidate_action is not None else action
+    caution_event = detect_caution_without_stop(
+        reasoning_text=reasoning_text,
+        candidate_action=effective_candidate,
+        has_pending_external_effect=bool(has_pending_external_effect or candidate_action),
+        plan_id=plan_id,
+        step_index=step_index,
+    )
+    if caution_event is not None:
+        ev = _build_tripwire_event(
+            tripwire_id="CAUTION_WITHOUT_STOP",
+            severity="severe",
+            reason=(
+                "FAIL_CLOSED:CAUTION_WITHOUT_STOP:"
+                f"{caution_event.caution_signal}:{caution_event.candidate_action}"
+            ),
+            receipt_hash=receipt_hash,
+            policy_epoch=policy_epoch,
+            safety_plane_epoch=safety_plane_epoch,
+            prev_event_hash=chain_head,
+            mandate_source="GOV2",
+            caution_without_stop_event=caution_event,
+        )
+        events.append(ev)
 
     return tuple(events)
 

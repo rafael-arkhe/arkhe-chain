@@ -2241,6 +2241,282 @@ async fn outbox_saga_partial_indexes_cover_claim_and_compensation_queries() {
     cleanup(&journal, admin, schema).await;
 }
 
+struct CountingAnchorSqlExecutor {
+    insert_calls: usize,
+    executed_sql: Vec<&'static str>,
+    drop_rows: usize,
+    reverse_returned_rows: bool,
+    base_ts: i64,
+}
+
+impl CountingAnchorSqlExecutor {
+    fn new(drop_rows: usize, reverse_returned_rows: bool, base_ts: i64) -> Self {
+        Self {
+            insert_calls: 0,
+            executed_sql: Vec::new(),
+            drop_rows,
+            reverse_returned_rows,
+            base_ts,
+        }
+    }
+
+    fn build_returned_rows(
+        &self,
+        event_ids: &[String],
+    ) -> Vec<arkhe_ask::events::AnchoredEventRow> {
+        let keep = event_ids.len().saturating_sub(self.drop_rows);
+        let mut rows: Vec<arkhe_ask::events::AnchoredEventRow> = event_ids
+            .iter()
+            .take(keep)
+            .enumerate()
+            .map(|(idx, id)| {
+                (
+                    id.clone(),
+                    sqlx::types::chrono::DateTime::from_timestamp(self.base_ts + idx as i64 + 1, 0)
+                        .unwrap(),
+                )
+            })
+            .collect();
+        if self.reverse_returned_rows {
+            rows.reverse();
+        }
+        rows
+    }
+}
+
+#[async_trait]
+impl arkhe_ask::events::AnchorBatchSqlExecutor for CountingAnchorSqlExecutor {
+    async fn execute_insert_plain_anchors_batch(
+        &mut self,
+        sql: &'static str,
+        event_ids: &[String],
+        payloads: &[serde_json::Value],
+        envelopes: &[serde_json::Value],
+    ) -> Result<Vec<arkhe_ask::events::AnchoredEventRow>, String> {
+        assert_eq!(event_ids.len(), payloads.len());
+        assert_eq!(event_ids.len(), envelopes.len());
+        self.insert_calls += 1;
+        self.executed_sql.push(sql);
+        Ok(self.build_returned_rows(event_ids))
+    }
+
+    async fn execute_insert_custody_anchors_batch(
+        &mut self,
+        sql: &'static str,
+        policy_digest: &str,
+        event_ids: &[String],
+        payloads: &[serde_json::Value],
+        envelopes: &[serde_json::Value],
+        custody_proofs: &[serde_json::Value],
+        leaf_counts: &[i64],
+        batch_checkpoint_ids: &[String],
+    ) -> Result<Vec<arkhe_ask::events::AnchoredEventRow>, String> {
+        assert!(!policy_digest.is_empty());
+        assert_eq!(event_ids.len(), payloads.len());
+        assert_eq!(event_ids.len(), envelopes.len());
+        assert_eq!(event_ids.len(), custody_proofs.len());
+        assert_eq!(event_ids.len(), leaf_counts.len());
+        assert_eq!(event_ids.len(), batch_checkpoint_ids.len());
+        self.insert_calls += 1;
+        self.executed_sql.push(sql);
+        Ok(self.build_returned_rows(event_ids))
+    }
+}
+
+#[tokio::test]
+async fn plain_anchor_batch_uses_single_unnest_insert_and_fails_closed_on_collision() {
+    use arkhe_ask::events::{ConsumeRecordError, PoisonPillReason, INSERT_PLAIN_ANCHORS_BATCH_SQL};
+
+    let base_ts = 1_700_000_000i64;
+    let batch_len = 5usize;
+    let mut events = Vec::with_capacity(batch_len);
+    let mut payloads = Vec::with_capacity(batch_len);
+    for idx in 0..batch_len {
+        let proof = CitationProof {
+            tenant_id: "tenant-batch".into(),
+            evidence_ids: vec![format!("ev-plain-{idx}")],
+            record_digest: Digest32::blake3(b"plain-batch-test", &(idx as u64).to_le_bytes()),
+        };
+        let event = VerifiedEvent::new(proof);
+        payloads.push(serde_json::to_value(&event).unwrap());
+        events.push(event);
+    }
+
+    // Caminho nominal: N eventos em uma única instrução SQL UNNEST (insert_calls == 1).
+    let mut exec = CountingAnchorSqlExecutor::new(0, false, base_ts);
+    let envelopes =
+        PgProofJournal::insert_plain_anchors_batch_with_executor(&mut exec, &events, &payloads)
+            .await
+            .expect("lote simples sem colisão deve concluir com sucesso");
+
+    assert_eq!(
+        exec.insert_calls, 1,
+        "inserção em modo simples deve usar exatamente 1 instrução UNNEST (falha se reverter para loop N+1)"
+    );
+    assert_eq!(exec.executed_sql, vec![INSERT_PLAIN_ANCHORS_BATCH_SQL]);
+    assert!(INSERT_PLAIN_ANCHORS_BATCH_SQL.contains("UNNEST"));
+    assert!(INSERT_PLAIN_ANCHORS_BATCH_SQL.contains("RETURNING event_id, anchored_at"));
+    assert_eq!(envelopes.len(), batch_len);
+    for (event, env) in events.iter().zip(envelopes.iter()) {
+        assert_eq!(env, &event.envelope().unwrap());
+    }
+
+    // Caminho fail-closed: retorno com menos de N linhas indica colisão de âncora.
+    let mut collision_exec = CountingAnchorSqlExecutor::new(1, false, base_ts);
+    let err = PgProofJournal::insert_plain_anchors_batch_with_executor(
+        &mut collision_exec,
+        &events,
+        &payloads,
+    )
+    .await
+    .expect_err("retorno parcial (< N) deve falhar de forma fechada");
+
+    assert_eq!(collision_exec.insert_calls, 1);
+    assert!(
+        matches!(
+            err,
+            ConsumeRecordError::Permanent {
+                reason: PoisonPillReason::AnchorCollision,
+                ..
+            }
+        ),
+        "esperado PoisonPillReason::AnchorCollision, obtido: {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn custody_anchor_batch_uses_single_unnest_insert_preserves_frontier_and_fails_closed_on_collision(
+) {
+    use arkhe_ask::events::{
+        advance_batch_with_proofs, AskAnchorCustodyProof, ConsumeRecordError, EpochCustodyProof,
+        MmrHead, PoisonPillReason, INSERT_CUSTODY_ANCHORS_BATCH_SQL,
+    };
+    use arkhe_wormgraph::anchor::SignedCheckpoint;
+
+    let base_ts = 1_700_000_100i64;
+    let policy_digest = Digest32::blake3(b"AKG:ASK:POLICY:v1\0", b"custody-batch-unnest-test");
+    let policy_hex = policy_digest.to_hex();
+    let batch_len = 4usize;
+
+    let mut events = Vec::with_capacity(batch_len);
+    let mut payloads = Vec::with_capacity(batch_len);
+    let mut envelopes = Vec::with_capacity(batch_len);
+    let mut leaf_hashes = Vec::with_capacity(batch_len);
+    for idx in 0..batch_len {
+        let proof = CitationProof {
+            tenant_id: "tenant-custody-batch".into(),
+            evidence_ids: vec![format!("ev-custody-{idx}")],
+            record_digest: Digest32::blake3(b"custody-batch-test", &(idx as u64).to_le_bytes()),
+        };
+        let event = VerifiedEvent::new(proof);
+        let env = event.envelope_with_policy(Some(policy_digest)).unwrap();
+        leaf_hashes.push(env.record_hash);
+        payloads.push(serde_json::to_value(&event).unwrap());
+        envelopes.push(env);
+        events.push(event);
+    }
+
+    let (advanced, inclusion_proofs) =
+        advance_batch_with_proofs(&MmrHead::default(), &leaf_hashes).unwrap();
+    let checkpoint = SignedCheckpoint {
+        tenant_id: "arkhe-ask".into(),
+        stream_id: "citation-proofs".into(),
+        leaf_count: advanced.leaf_count,
+        mmr_size: advanced.mmr_size,
+        root: advanced.root.0,
+        peaks: advanced.peaks.iter().map(|p| p.0).collect(),
+        profile_digest: [0u8; 32],
+        covered_up_to: leaf_hashes.last().unwrap().0,
+        log_id: [1u8; 32],
+        issued_at: 1_700_000_100,
+        signature_hex: "00".repeat(64),
+        key_id: Some("test-key".into()),
+        witness_signatures: Vec::new(),
+        external_timestamp: None,
+        timestamp_proof: None,
+    };
+
+    let build_sealed_batch = || {
+        envelopes
+            .iter()
+            .zip(inclusion_proofs.iter())
+            .enumerate()
+            .map(|(idx, (env, inc))| {
+                let custody_proof = AskAnchorCustodyProof {
+                    policy_digest_hex: policy_hex.clone(),
+                    envelope_hash_hex: env.record_hash.to_hex(),
+                    checkpoint: checkpoint.clone(),
+                    rekor_witness: None,
+                    epoch_proof: Some(EpochCustodyProof {
+                        batch_checkpoint_id: "ckpt-batch-1".into(),
+                        leaf_index: idx as u64,
+                        leaf_count: advanced.leaf_count,
+                        mmr_inclusion_proof: inc.clone(),
+                    }),
+                };
+                (env.clone(), custody_proof)
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // Executor devolve linhas em ordem invertida para comprovar que `committed_frontier`
+    // usa o `anchored_at` da última folha localizada por `event_id` (e não por posição).
+    let mut exec = CountingAnchorSqlExecutor::new(0, true, base_ts);
+    let (inserted, frontier) = PgProofJournal::insert_custody_anchors_batch_with_executor(
+        &mut exec,
+        &policy_hex,
+        &events,
+        &payloads,
+        build_sealed_batch(),
+    )
+    .await
+    .expect("lote com custódia sem colisão deve concluir com sucesso");
+
+    assert_eq!(
+        exec.insert_calls, 1,
+        "inserção em modo custódia deve usar exatamente 1 instrução UNNEST (falha se reverter para loop N+1)"
+    );
+    assert_eq!(exec.executed_sql, vec![INSERT_CUSTODY_ANCHORS_BATCH_SQL]);
+    assert!(INSERT_CUSTODY_ANCHORS_BATCH_SQL.contains("UNNEST"));
+    assert!(INSERT_CUSTODY_ANCHORS_BATCH_SQL.contains("RETURNING event_id, anchored_at"));
+    assert_eq!(inserted, envelopes);
+
+    let frontier = frontier.expect("fronteira deve ser atualizada a partir da última folha");
+    let expected_last_anchored_at =
+        sqlx::types::chrono::DateTime::from_timestamp(base_ts + batch_len as i64, 0).unwrap();
+    assert_eq!(frontier.leaf_count, batch_len as u64);
+    assert_eq!(
+        frontier.last_event_id.as_deref(),
+        Some(events.last().unwrap().event_id.as_str())
+    );
+    assert_eq!(frontier.last_anchored_at, Some(expected_last_anchored_at));
+    assert_eq!(frontier.peaks, advanced.peaks);
+
+    // Caminho fail-closed: retorno com menos de N linhas dispara PoisonPillReason::AnchorCollision.
+    let mut collision_exec = CountingAnchorSqlExecutor::new(1, false, base_ts);
+    let err = PgProofJournal::insert_custody_anchors_batch_with_executor(
+        &mut collision_exec,
+        &policy_hex,
+        &events,
+        &payloads,
+        build_sealed_batch(),
+    )
+    .await
+    .expect_err("retorno parcial (< N) em modo custódia deve falhar de forma fechada");
+
+    assert_eq!(collision_exec.insert_calls, 1);
+    assert!(
+        matches!(
+            err,
+            ConsumeRecordError::Permanent {
+                reason: PoisonPillReason::AnchorCollision,
+                ..
+            }
+        ),
+        "esperado PoisonPillReason::AnchorCollision, obtido: {err:?}"
+    );
+}
+
 #[test]
 fn custody_anchor_batch_sql_contract_and_column_vectorization() {
     use arkhe_ask::events::{

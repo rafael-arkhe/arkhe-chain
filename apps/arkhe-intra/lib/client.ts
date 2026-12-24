@@ -1,9 +1,17 @@
 export class ApiError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  code?: string;
+  totpRequired?: boolean;
+  constructor(
+    status: number,
+    message: string,
+    details?: { code?: string; totpRequired?: boolean },
+  ) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
+    if (details?.code) this.code = details.code;
+    if (details?.totpRequired) this.totpRequired = true;
   }
 }
 
@@ -137,7 +145,18 @@ export async function readApiResponseBody<T>(response: ApiResponseLike): Promise
   const parsed = parseApiResponsePayload(rawText, contentType);
 
   if (!response.ok) {
-    throw new ApiError(response.status, resolveApiErrorMessage(response.status, parsed));
+    const details =
+      parsed.kind === 'json' && parsed.value !== null && typeof parsed.value === 'object'
+        ? {
+            code:
+              typeof (parsed.value as Record<string, unknown>).code === 'string'
+                ? ((parsed.value as Record<string, unknown>).code as string)
+                : undefined,
+            totpRequired:
+              (parsed.value as Record<string, unknown>).totpRequired === true,
+          }
+        : undefined;
+    throw new ApiError(response.status, resolveApiErrorMessage(response.status, parsed), details);
   }
 
   if (parsed.kind === 'empty') {

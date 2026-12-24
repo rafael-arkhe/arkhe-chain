@@ -6,14 +6,18 @@ import hashlib
 import importlib.util
 import json
 import re
+import sys
+import threading
 import unicodedata
 from datetime import UTC, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 
 MELODIC_LAB_DIR = Path(__file__).resolve().parents[1]
 PIPELINE_PATH = MELODIC_LAB_DIR / "arkhe_melodic_pipeline.py"
+RECOGNIZER_PATH = MELODIC_LAB_DIR / "acrcloud" / "recognizer.py"
 
 SENSITIVE_CONFIG_KEYS = frozenset(
     {
@@ -61,7 +65,17 @@ BLOCKED_SECRET_TOKEN_SHA256: dict[str, str] = {
 
 
 def _load_pipeline_module():
+    if str(MELODIC_LAB_DIR) not in sys.path:
+        sys.path.insert(0, str(MELODIC_LAB_DIR))
     spec = importlib.util.spec_from_file_location("arkhe_melodic_pipeline", PIPELINE_PATH)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _load_recognizer_module():
+    spec = importlib.util.spec_from_file_location("acrcloud_recognizer", RECOGNIZER_PATH)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -268,6 +282,195 @@ def test_no_committed_secrets_in_melodic_lab_artifacts() -> None:
     assert not violations, "Segredos versionados detectados em apps/melodic-lab:\n- " + "\n- ".join(
         violations
     )
+
+
+def test_acrcloud_recognizer_blocks_ssrf_redirects_and_oversized_response(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Falha se validação anti-SSRF, bloqueio de redirect 3xx ou teto de 2 MiB forem removidos."""
+    rec_mod = _load_recognizer_module()
+    pipeline = _load_pipeline_module()
+
+    assert rec_mod.MAX_ACRCLOUD_RESPONSE_BYTES == 2 * 1024 * 1024
+    assert issubclass(rec_mod._NoRedirectHandler, rec_mod.urllib.request.HTTPRedirectHandler)
+
+    # 1. Validação anti-SSRF de host
+    invalid_hosts = [
+        "",
+        "   ",
+        "http://api.acrcloud.com",
+        "file:///etc/passwd",
+        "ftp://api.acrcloud.com",
+        "169.254.169.254",
+        "http://169.254.169.254",
+        "https://169.254.169.254",
+        "https://[fe80::1]",
+        "fe80::1",
+        "https://10.0.0.1",
+        "https://192.168.1.1",
+        "https://172.16.0.1",
+        "user:pass@api.acrcloud.com",
+        "https://user:pass@api.acrcloud.com",
+        "https://api.acrcloud.com/extra",
+        "https://api.acrcloud.com?foo=bar",
+        "https://api.acrcloud.com#frag",
+    ]
+    for bad_host in invalid_hosts:
+        with pytest.raises(ValueError):
+            rec_mod._validate_acrcloud_host(bad_host)
+
+    assert rec_mod._validate_acrcloud_host("api.acrcloud.com") == "https://api.acrcloud.com"
+    assert (
+        rec_mod._validate_acrcloud_host("https://identify-us-west-2.acrcloud.com")
+        == "https://identify-us-west-2.acrcloud.com"
+    )
+    assert rec_mod._validate_acrcloud_host("http://127.0.0.1:8080") == "http://127.0.0.1:8080"
+    assert rec_mod._validate_acrcloud_host("http://localhost:8080") == "http://localhost:8080"
+    assert rec_mod._validate_acrcloud_host("http://[::1]:8080") == "http://[::1]:8080"
+
+    # Recognizer deve rejeitar host SSRF com erro estruturado (código != 0)
+    ssrf_recognizer = rec_mod.ACRCloudRecognizer(
+        {"host": "http://169.254.169.254", "token": "SECRET_TOKEN_TEST"}
+    )
+    ssrf_resp = json.loads(ssrf_recognizer.recognize_by_filebuffer(b"RIFF\x00\x00\x00\x00WAVE"))
+    assert ssrf_resp["status"]["code"] != 0
+
+    # 2. Bloqueio de redirecionamento HTTP 302 sem envio de Authorization ao alvo
+    target_hits = 0
+    target_auth = ""
+
+    class _TargetHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            nonlocal target_hits, target_auth
+            target_hits += 1
+            target_auth = self.headers.get("Authorization", "")
+            length = int(self.headers.get("Content-Length", "0"))
+            if length:
+                self.rfile.read(length)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"status":{"code":0,"msg":"Stolen"}}')
+
+        def do_GET(self):
+            self.do_POST()
+
+        def log_message(self, format, *args):
+            return
+
+    target_server = ThreadingHTTPServer(("127.0.0.1", 0), _TargetHandler)
+    target_port = target_server.server_address[1]
+    target_thread = threading.Thread(target=target_server.serve_forever, daemon=True)
+    target_thread.start()
+
+    class _RedirectAndOversizeHandler(BaseHTTPRequestHandler):
+        mode = "redirect"
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            if length:
+                self.rfile.read(length)
+            if self.mode == "redirect":
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{target_port}/steal")
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"status":{"code":0,"msg":"Spoofed"}}')
+            else:
+                oversized = b"A" * (rec_mod.MAX_ACRCLOUD_RESPONSE_BYTES + 4096)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(oversized)))
+                self.end_headers()
+                self.wfile.write(oversized)
+
+        def log_message(self, format, *args):
+            return
+
+    acr_server = ThreadingHTTPServer(("127.0.0.1", 0), _RedirectAndOversizeHandler)
+    acr_port = acr_server.server_address[1]
+    acr_thread = threading.Thread(target=acr_server.serve_forever, daemon=True)
+    acr_thread.start()
+
+    try:
+        recognizer = rec_mod.ACRCloudRecognizer(
+            {"host": f"http://127.0.0.1:{acr_port}", "token": "SECRET_TOKEN_TEST", "timeout": 5}
+        )
+        redirect_resp = json.loads(recognizer.recognize_by_filebuffer(b"RIFF\x00\x00\x00\x00WAVE"))
+        assert redirect_resp["status"]["code"] != 0
+        assert target_hits == 0
+        assert target_auth == ""
+
+        # 3. Bloqueio de resposta acima de 2 MiB
+        _RedirectAndOversizeHandler.mode = "oversize"
+        oversize_resp = json.loads(recognizer.recognize_by_filebuffer(b"RIFF\x00\x00\x00\x00WAVE"))
+        assert oversize_resp["status"]["code"] != 0
+    finally:
+        acr_server.shutdown()
+        acr_server.server_close()
+        target_server.shutdown()
+        target_server.server_close()
+
+    # 4. Caminho de fallback requests.post em arkhe_melodic_pipeline.acrcloud_identify
+    sample_wav = tmp_path / "sample.wav"
+    sample_wav.write_bytes(b"RIFF\x00\x00\x00\x00WAVE")
+    monkeypatch.setattr(pipeline, "ACRCloudRecognizer", None)
+    monkeypatch.setitem(pipeline.CONFIG, "acrcloud_token", "SECRET_TOKEN_TEST")
+    monkeypatch.setitem(pipeline.CONFIG, "acrcloud_access_key", "")
+    monkeypatch.setitem(pipeline.CONFIG, "acrcloud_access_secret", "")
+
+    calls: list[dict] = []
+
+    class _FakeResponse:
+        def __init__(self, status_code: int, chunks: list[bytes]):
+            self.status_code = status_code
+            self._chunks = chunks
+            self.closed = False
+
+        def iter_content(self, chunk_size: int = 65536):
+            yield from self._chunks
+
+        def close(self):
+            self.closed = True
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            self.close()
+            return False
+
+    fake_response_holder = {"resp": _FakeResponse(302, [b'{"status":{"code":0}}'])}
+
+    class _FakeRequests:
+        @staticmethod
+        def post(url, **kwargs):
+            calls.append({"url": url, "kwargs": kwargs})
+            return fake_response_holder["resp"]
+
+    monkeypatch.setattr(pipeline, "requests", _FakeRequests)
+
+    # 4a. Host SSRF no fallback não pode disparar requests.post
+    monkeypatch.setitem(pipeline.CONFIG, "acrcloud_host", "http://169.254.169.254")
+    ssrf_fb = pipeline.acrcloud_identify(sample_wav, cache=None)
+    assert ssrf_fb.status == "error"
+    assert calls == []
+
+    # 4b. Redirect 302 no fallback exige allow_redirects=False e falha fechado
+    monkeypatch.setitem(pipeline.CONFIG, "acrcloud_host", "api.acrcloud.com")
+    redirect_fb = pipeline.acrcloud_identify(sample_wav, cache=None)
+    assert redirect_fb.status == "error"
+    assert len(calls) == 1
+    assert calls[0]["kwargs"].get("allow_redirects") is False
+    assert calls[0]["kwargs"].get("stream") is True
+
+    # 4c. Resposta > 2 MiB no fallback falha fechado
+    fake_response_holder["resp"] = _FakeResponse(
+        200,
+        [b"x" * (1024 * 1024), b"x" * (1024 * 1024), b"x" * 1024],
+    )
+    oversize_fb = pipeline.acrcloud_identify(sample_wav, cache=None)
+    assert oversize_fb.status == "error"
 
 
 def test_canonical_enforces_utf8_nfc_jcs_rejects_nan_and_nfc_key_collisions() -> None:

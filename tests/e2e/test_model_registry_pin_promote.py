@@ -248,12 +248,20 @@ def _make_valid_promotion_bundle(
     derived_epistemic_state: str = AacaEpistemicState.EMPIRICALLY_TESTED.value,
     epistemic_derivation_digest: str = "f" * 64,
     expressivity_class: ExpressivityClass | str = ExpressivityClass.TC0,
+    uses_external_tools: bool = False,
+    uses_external_memory: bool = False,
     generalization_hypothesis_digest: str | None = DEFAULT_GENERALIZATION_HYPOTHESIS_DIGEST,
     generalization_gate_passed: bool = True,
 ) -> PretrainingPromotionBundle:
     card = (
         algorithm_card if algorithm_card is not None else _make_valid_neural_algorithm_card("A21")
     )
+    resolved_expr = (
+        expressivity_class.value
+        if isinstance(expressivity_class, ExpressivityClass)
+        else str(expressivity_class).strip().upper()
+    )
+    default_perm_status = "IN_CLASS" if resolved_expr == "NC1" else "OUT_OF_CLASS"
     return PretrainingPromotionBundle(
         f1_experiment_hash=f1_experiment_hash,
         isoflop_forecast_id="isoflop-w3-1b-001",
@@ -270,6 +278,11 @@ def _make_valid_promotion_bundle(
         derived_epistemic_state=derived_epistemic_state,
         epistemic_derivation_digest=epistemic_derivation_digest,
         expressivity_class=expressivity_class,
+        uses_external_tools=uses_external_tools,
+        uses_external_memory=uses_external_memory,
+        permutation_composition_status=default_perm_status,
+        permutation_composition_digest="a" * 64,
+        negative_boundary_digest="b" * 64,
         generalization_hypothesis_digest=generalization_hypothesis_digest,
         generalization_gate_passed=generalization_gate_passed,
         global_agi_validated=False,
@@ -1334,6 +1347,9 @@ def test_model_registry_promote_normalizes_negative_zero_weights_and_enforces_ex
         derived_epistemic_state=aaca_state,
         epistemic_derivation_digest=aaca_deriv_digest,
         expressivity_class=ExpressivityClass.TC0,
+        permutation_composition_status="OUT_OF_CLASS",
+        permutation_composition_digest="a" * 64,
+        negative_boundary_digest="b" * 64,
         generalization_hypothesis_digest=DEFAULT_GENERALIZATION_HYPOTHESIS_DIGEST,
         generalization_gate_passed=True,
         global_agi_validated=False,
@@ -3530,6 +3546,12 @@ def test_model_registry_rejects_missing_expressivity_and_tc0_permutation_claim()
         replace(
             artifact_1b.manifest,
             model_id="arkhe-arch-hybrid-1b",
+            architecture=replace(
+                artifact_1b.manifest.architecture,
+                expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE.value,
+                uses_external_tools=True,
+                uses_external_memory=False,
+            ),
             expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
             provenance=None,
         ),
@@ -3544,6 +3566,12 @@ def test_model_registry_rejects_missing_expressivity_and_tc0_permutation_claim()
         now=FIXED_NOW + 17,
     )
     hybrid_aibom = _make_valid_aibom_document(hybrid_manifest.model_id, artifact_1b.weights_sha256)
+    hybrid_bundle = replace(
+        valid_bundle,
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        uses_external_tools=True,
+        uses_external_memory=False,
+    )
     hybrid_report = _make_valid_negative_benchmark_report(
         benchmark_id="neg-bench-hybrid-s5-v1",
         expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
@@ -3555,10 +3583,7 @@ def test_model_registry_rejects_missing_expressivity_and_tc0_permutation_claim()
     )
     promo_hybrid = registry.promote(
         hybrid_manifest.model_id,
-        promotion_bundle=replace(
-            valid_bundle,
-            expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
-        ),
+        promotion_bundle=hybrid_bundle,
         actor_id="arch-promoter-01",
         weights_bytes=artifact_1b.weights_bytes,
         aibom_document=hybrid_aibom,
