@@ -1,10 +1,9 @@
-//! Integration tests covering:
-//! - Requirement 3: `arkhe-broker-daemon` concrete `HttpProviderAdapter` loading credentials
-//!   from a `0700`-verified `credential_dir` with `0600` credential files, executing external
-//!   effects with `Idempotency-Key`, and reconciling `UNCERTAIN` dispatches.
-//! - Requirement 7: `arkhe-broker-daemon` verifying signed `BarrierQualification` digest against
-//!   the rootless Podman + Seccomp profile in `config/runtime-unified-contract.json` and refusing
-//!   unsealed execution profiles.
+//! Testes de integração cobrindo:
+//! - Requisito 3: `ProviderAdapterRegistry` do `arkhe-broker-daemon` carregando credenciais
+//!   de `credential_dir` `0700` com arquivos `0600`, executando efeitos externos com
+//!   `Idempotency-Key`, reconciliando despachos `UNCERTAIN` e enforçando validação
+//!   endurecida de URL, bloqueio de redirect 3xx e leitura limitada de corpo HTTP.
+//! - Requisito 7: `arkhe-broker-daemon` verificando o digest selado de `BarrierQualification`.
 
 use arkhe_barrier::{
     container::{ContainerIsolationSpec, NetworkMediation},
@@ -16,7 +15,7 @@ use arkhe_broker_daemon::{
         ProviderAdapterConfig,
     },
     daemon::BrokerEffectExecutor,
-    providers::HttpProviderAdapter,
+    providers::ProviderAdapterRegistry,
     queue::LeasedBrokerJob,
     reconciler::{ProviderIdempotencyClient, ProviderQueryOutcome},
 };
@@ -99,6 +98,7 @@ fn sample_config(
     signing_key: &SigningKey,
     providers: Vec<ProviderAdapterConfig>,
     qualification: Option<BarrierQualification>,
+    sealed_qualification_digest_hex: Option<String>,
 ) -> BrokerDaemonConfig {
     let spec = build_spec();
     let engine = [5u8; 32];
@@ -132,8 +132,13 @@ fn sample_config(
         lease_seconds: 30,
         reconcile_interval_ms: 1_000,
         max_reconcile_attempts: 3,
+        reconcile_concurrency: 4,
+        reconcile_batch_limit: 64,
         providers,
-        runtime_contract_path: None,
+        payment_channels: None,
+        kms_signer: None,
+        sealed_qualification_digest_hex,
+        host_isolation: None,
     }
 }
 
@@ -183,7 +188,7 @@ async fn spawn_mock_provider(
                         r#"{"receipt_id":"rcpt-live-001","status":"executed"}"#.to_string(),
                     )
                 }
-            } else if first_line.starts_with("GET /idempotency/") {
+            } else if first_line.starts_with("POST /idempotency ") {
                 let (code, body) = idempotency_responses.lock().unwrap().remove(0);
                 let line = match code {
                     200 => "200 OK",
@@ -220,33 +225,35 @@ async fn http_provider_adapter_enforces_custody_and_dispatches_and_reconciles() 
     let responses = Arc::new(std::sync::Mutex::new(vec![
         (
             200,
-            r#"{"status":"completed","receipt":"rcpt-rec-1"}"#.into(),
+            format!(
+                r#"{{"status":"completed","receipt_hex":"{}"}}"#,
+                hex::encode(b"rcpt-rec-1")
+            ),
         ),
         (
             200,
             r#"{"status":"unresolvable","reason":"upstream rejected"}"#.into(),
         ),
         (404, r#"{"status":"not_found"}"#.into()),
-        (202, r#"{"status":"pending"}"#.into()),
+        (200, r#"{"status":"pending"}"#.into()),
     ]));
     let (base_url, dispatch_hits) =
         spawn_mock_provider("super-secret-broker-token".into(), Arc::clone(&responses)).await;
 
     let provider_cfg = ProviderAdapterConfig {
-        name: "publish-provider".into(),
-        actions: vec!["Publish".into()],
-        scopes: vec!["pol-1".into()],
-        dispatch_url: format!("{base_url}/dispatch"),
-        idempotency_url: format!("{base_url}/idempotency/{{operation_id}}"),
-        credential_file: "publish.token".into(),
-        auth_header: "Authorization".into(),
-        auth_scheme: "Bearer".into(),
+        provider_id: "publish-provider".into(),
+        action: "Publish".into(),
+        scope: "pol-1".into(),
+        execute_url: format!("{base_url}/dispatch"),
+        idempotency_url: format!("{base_url}/idempotency"),
+        credential_file: Some(PathBuf::from("publish.token")),
+        bearer_token_env: None,
         timeout_ms: 5_000,
     };
 
     #[cfg(unix)]
     {
-        // Permissive directory (0755) must fail closed.
+        // Diretório permissivo (0755) deve falhar fechado na verificação de isolamento.
         set_mode(&cred_dir, 0o755);
         set_mode(&secret_file, 0o600);
         let cfg = sample_config(
@@ -255,45 +262,42 @@ async fn http_provider_adapter_enforces_custody_and_dispatches_and_reconciles() 
             &signing_key,
             vec![provider_cfg.clone()],
             None,
+            None,
         );
         assert!(
-            HttpProviderAdapter::from_config(&cfg).is_err(),
-            "0755 credential_dir must be rejected"
+            cfg.verify_process_isolation().is_err(),
+            "0755 credential_dir deve ser rejeitado"
         );
 
-        // 0700 dir with permissive 0644 credential file must fail closed.
+        // Diretório 0700 com arquivo de credencial permissivo (0644) deve falhar fechado.
         set_mode(&cred_dir, 0o700);
         set_mode(&secret_file, 0o644);
-        let cfg = sample_config(
-            &root_dir,
-            cred_dir.clone(),
-            &signing_key,
-            vec![provider_cfg.clone()],
-            None,
-        );
         assert!(
-            HttpProviderAdapter::from_config(&cfg).is_err(),
-            "0644 credential file must be rejected"
+            ProviderAdapterRegistry::from_configs(
+                std::slice::from_ref(&provider_cfg),
+                Some(cred_dir.as_path()),
+                true,
+            )
+            .is_err(),
+            "arquivo de credencial 0644 deve ser rejeitado"
         );
 
-        // Path traversal credential_file must fail closed.
+        // Path traversal em credential_file inacessível deve falhar fechado.
         set_mode(&secret_file, 0o600);
         let mut traversal_cfg = provider_cfg.clone();
-        traversal_cfg.credential_file = "../publish.token".into();
-        let cfg = sample_config(
-            &root_dir,
-            cred_dir.clone(),
-            &signing_key,
-            vec![traversal_cfg],
-            None,
-        );
+        traversal_cfg.credential_file = Some(PathBuf::from("../publish.token"));
         assert!(
-            HttpProviderAdapter::from_config(&cfg).is_err(),
-            "path traversal credential_file must be rejected"
+            ProviderAdapterRegistry::from_configs(
+                &[traversal_cfg],
+                Some(cred_dir.as_path()),
+                true,
+            )
+            .is_err(),
+            "credential_file fora de credential_dir deve ser rejeitado"
         );
     }
 
-    // Valid 0700 dir + 0600 secret file succeeds.
+    // Diretório 0700 + arquivo 0600 válido deve suceder.
     #[cfg(unix)]
     {
         set_mode(&cred_dir, 0o700);
@@ -305,8 +309,13 @@ async fn http_provider_adapter_enforces_custody_and_dispatches_and_reconciles() 
         &signing_key,
         vec![provider_cfg],
         None,
+        None,
     );
-    let adapter = HttpProviderAdapter::from_config(&cfg).expect("valid adapter");
+    cfg.verify_process_isolation()
+        .expect("0700 credential_dir válido deve passar");
+    let adapter =
+        ProviderAdapterRegistry::from_configs(&cfg.providers, cfg.credential_dir.as_deref(), true)
+            .expect("valid adapter");
 
     let job = LeasedBrokerJob {
         tenant_id: "tenant-alpha".into(),
@@ -373,11 +382,192 @@ async fn http_provider_adapter_enforces_custody_and_dispatches_and_reconciles() 
         adapter
             .query_idempotency("agent-1", job.operation_id, "Publish", "pol-1")
             .await
-            .expect("query 202"),
+            .expect("query pending"),
         ProviderQueryOutcome::StillPending
     );
 
     let _ = fs::remove_dir_all(&root_dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn provider_adapter_rejects_ssrf_urls_redirects_and_oversized_responses() {
+    let make_cfg = |exec_url: &str, idem_url: &str| ProviderAdapterConfig {
+        provider_id: "hardened-provider".into(),
+        action: "Publish".into(),
+        scope: "pol-1".into(),
+        execute_url: exec_url.to_string(),
+        idempotency_url: idem_url.to_string(),
+        credential_file: None,
+        bearer_token_env: None,
+        timeout_ms: 5_000,
+    };
+
+    // 1. Quando allow_loopback_http == false, loopback HTTP deve ser rejeitado.
+    let loopback_cfg = make_cfg(
+        "http://127.0.0.1:8080/execute",
+        "http://127.0.0.1:8080/idempotency",
+    );
+    let loopback_err = ProviderAdapterRegistry::from_configs(&[loopback_cfg], None, false)
+        .err()
+        .expect("loopback HTTP deve ser rejeitado quando allow_loopback_http=false");
+    assert!(
+        loopback_err.contains("FAIL_CLOSED"),
+        "erro inesperado para loopback desabilitado: {loopback_err}"
+    );
+
+    // 2. URLs SSRF, link-local, metadados cloud, userinfo e prefix-spoofing devem ser rejeitadas.
+    for forbidden_url in [
+        "http://localhost.evil.com/execute",
+        "http://127.0.0.2:8080/execute",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://[fe80::1]/execute",
+        "https://[::ffff:169.254.169.254]/execute",
+        "https://metadata.google.internal/computeMetadata/v1/",
+        "https://user:pass@provider.example/execute",
+        "http://provider.example/execute",
+        "",
+    ] {
+        let cfg = make_cfg(forbidden_url, "https://provider.example/idempotency");
+        let err = ProviderAdapterRegistry::from_configs(&[cfg], None, true)
+            .err()
+            .unwrap_or_else(|| panic!("execute_url={forbidden_url} deve ser rejeitada"));
+        assert!(err.contains("FAIL_CLOSED"), "erro inesperado: {err}");
+
+        let idem_cfg = make_cfg("https://provider.example/execute", forbidden_url);
+        let idem_err = ProviderAdapterRegistry::from_configs(&[idem_cfg], None, true)
+            .err()
+            .unwrap_or_else(|| panic!("idempotency_url={forbidden_url} deve ser rejeitada"));
+        assert!(
+            idem_err.contains("FAIL_CLOSED"),
+            "erro inesperado: {idem_err}"
+        );
+    }
+
+    // 3. Servidor mock com redirect 302 e corpo > 2 MiB.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let redirect_hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&redirect_hits);
+
+    let server_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let hits = Arc::clone(&hits_clone);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let Ok(n) = stream.read(&mut buf).await else {
+                    return;
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                match path {
+                    "/redirect" => {
+                        let resp = "HTTP/1.1 302 Found\r\nLocation: /target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    }
+                    "/target" => {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let body = r#"{"status":"completed","receipt":"forged"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    }
+                    "/oversized" => {
+                        let oversized_len = 2 * 1024 * 1024 + 128;
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {oversized_len}\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(header.as_bytes()).await;
+                    }
+                    _ => {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                }
+            });
+        }
+    });
+
+    let job = LeasedBrokerJob {
+        tenant_id: "tenant-alpha".into(),
+        requested_by: "agent-1".into(),
+        operation_id: Digest32([0x42; 32]),
+        policy_digest: Digest32([0x11; 32]),
+        authorization_ref: Digest32([0x22; 32]),
+        action: "Publish".into(),
+        scope: "pol-1".into(),
+        required_channels: vec![Channel::Network],
+        payload: serde_json::json!({"artifact": "release-v1"}),
+        admission_digest: Digest32([0x33; 32]),
+        fence: 1,
+        attempts: 1,
+        owner_token: uuid::Uuid::new_v4(),
+    };
+
+    let redir_registry = ProviderAdapterRegistry::from_configs(
+        &[make_cfg(
+            &format!("http://{addr}/redirect"),
+            &format!("http://{addr}/redirect"),
+        )],
+        None,
+        true,
+    )
+    .unwrap();
+    let exec_err = redir_registry
+        .execute(&job, &[])
+        .await
+        .expect_err("redirect 3xx em execute deve falhar fechado");
+    assert!(
+        exec_err.contains("FAIL_CLOSED") && exec_err.contains("redirect"),
+        "erro inesperado em execute: {exec_err}"
+    );
+    let idem_err = redir_registry
+        .query_idempotency("agent-1", job.operation_id, "Publish", "pol-1")
+        .await
+        .expect_err("redirect 3xx em query_idempotency deve falhar fechado");
+    assert!(
+        idem_err.contains("FAIL_CLOSED") && idem_err.contains("redirect"),
+        "erro inesperado em query_idempotency: {idem_err}"
+    );
+    assert_eq!(
+        redirect_hits.load(Ordering::SeqCst),
+        0,
+        "ProviderAdapterRegistry não deve seguir redirecionamentos 3xx"
+    );
+
+    let big_registry = ProviderAdapterRegistry::from_configs(
+        &[make_cfg(
+            &format!("http://{addr}/oversized"),
+            &format!("http://{addr}/oversized"),
+        )],
+        None,
+        true,
+    )
+    .unwrap();
+    let big_exec_err = big_registry
+        .execute(&job, &[])
+        .await
+        .expect_err("corpo > 2 MiB em execute deve falhar fechado");
+    assert!(
+        big_exec_err.contains("FAIL_CLOSED") && big_exec_err.contains("exceeds maximum size limit"),
+        "erro inesperado de corpo excessivo em execute: {big_exec_err}"
+    );
+    let big_idem_err = big_registry
+        .query_idempotency("agent-1", job.operation_id, "Publish", "pol-1")
+        .await
+        .expect_err("corpo > 2 MiB em query_idempotency deve falhar fechado");
+    assert!(
+        big_idem_err.contains("FAIL_CLOSED") && big_idem_err.contains("exceeds maximum size limit"),
+        "erro inesperado de corpo excessivo em query_idempotency: {big_idem_err}"
+    );
+
+    server_task.abort();
 }
 
 #[test]
@@ -394,105 +584,42 @@ fn barrier_qualification_startup_refuses_unsealed_repo_contract_and_accepts_seal
     let binary = [6u8; 32];
     let now = 1_750_000_000i64;
 
-    // 1. Repository's actual `config/runtime-unified-contract.json` is NOT_SEALED and must be refused.
-    let repo_contract =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/runtime-unified-contract.json");
-    let repo_bytes = fs::read(&repo_contract).expect("read repo runtime-unified-contract.json");
-    let repo_val: serde_json::Value = serde_json::from_slice(&repo_bytes).expect("parse contract");
-    let repo_seccomp = repo_val["seccomp_contract"]["profile_file_sha256"]
-        .as_str()
-        .expect("seccomp sha256");
-    let repo_digest = compute_runtime_contract_evidence_digest(&repo_bytes, repo_seccomp);
+    let seccomp_sha = "d906f85c4f0190c337f929b4bc582d062eb3a81e7f9333a9044be5c71729d8d1";
+    let sealed_bytes = serde_json::to_vec(&serde_json::json!({
+        "state": "SEALED",
+        "runtime": { "engine": "podman", "rootless": true },
+        "seccomp_contract": { "profile_file_sha256": seccomp_sha }
+    }))
+    .expect("serialize sealed");
+    let sealed_digest = compute_runtime_contract_evidence_digest(&sealed_bytes, seccomp_sha);
+    let sealed_qual =
+        build_signed_qualification(&signing_key, &spec, engine, binary, sealed_digest, now);
+    let expected_qual_digest_hex = hex::encode(sealed_qual.digest());
 
-    let repo_qual =
-        build_signed_qualification(&signing_key, &spec, engine, binary, repo_digest, now);
+    // 1. Digest selado compatível passa.
     let mut cfg = sample_config(
         &root_dir,
         cred_dir.clone(),
         &signing_key,
         vec![],
-        Some(repo_qual),
+        Some(sealed_qual),
+        Some(expected_qual_digest_hex),
     );
+    cfg.verify_sealed_qualification()
+        .expect("BarrierQualification selada compatível deve passar");
 
+    // 2. Digest selado adulterado deve falhar fechado.
+    cfg.sealed_qualification_digest_hex = Some("00".repeat(32));
     let err = cfg
-        .verify_barrier_qualification_startup(&repo_contract, now)
-        .expect_err("unsealed repo runtime-unified-contract.json must be refused");
+        .verify_sealed_qualification()
+        .expect_err("digest selado divergente deve falhar fechado");
+    assert!(err.contains("FAIL_CLOSED"), "erro inesperado: {err}");
+
+    // 3. Qualificação ausente com digest selado configurado deve falhar fechado.
+    cfg.qualification = None;
     assert!(
-        err.contains("refusing unsealed execution profile"),
-        "expected unsealed refusal, got: {err}"
-    );
-
-    // 2. Sealed rootless Podman + Seccomp contract with matching signed BarrierQualification passes.
-    let sealed_path = root_dir.join("runtime-unified-contract.sealed.json");
-    let seccomp_sha = "d906f85c4f0190c337f929b4bc582d062eb3a81e7f9333a9044be5c71729d8d1";
-    let sealed_json = serde_json::json!({
-        "state": "SEALED",
-        "execution_enabled": true,
-        "runtime_verified": true,
-        "runtime": {
-            "engine": "podman",
-            "rootless": true
-        },
-        "target_profile": {
-            "uid": spec.uid,
-            "gid": spec.gid,
-            "capabilities": [],
-            "no_new_privileges": spec.no_new_privileges,
-            "image_readonly": spec.read_only_rootfs,
-            "tmp_noexec": spec.tmp_noexec
-        },
-        "seccomp_contract": {
-            "profile_file_sha256": seccomp_sha
-        }
-    });
-    let sealed_bytes = serde_json::to_vec_pretty(&sealed_json).expect("serialize sealed");
-    fs::write(&sealed_path, &sealed_bytes).expect("write sealed contract");
-
-    let sealed_digest = compute_runtime_contract_evidence_digest(&sealed_bytes, seccomp_sha);
-    let sealed_qual =
-        build_signed_qualification(&signing_key, &spec, engine, binary, sealed_digest, now);
-    let expected_qual_digest = sealed_qual.digest();
-    cfg.qualification = Some(sealed_qual);
-    let verified = cfg
-        .verify_barrier_qualification_startup(&sealed_path, now)
-        .expect("sealed rootless podman+seccomp contract must pass");
-    assert_eq!(verified, expected_qual_digest);
-
-    // 3. Tampering with the Seccomp SHA-256 (digest mismatch) must fail closed.
-    let tampered_path = root_dir.join("runtime-unified-contract.tampered.json");
-    let mut tampered = sealed_json.clone();
-    tampered["seccomp_contract"]["profile_file_sha256"] =
-        serde_json::json!("0000000000000000000000000000000000000000000000000000000000000000");
-    fs::write(
-        &tampered_path,
-        serde_json::to_vec_pretty(&tampered).expect("serialize"),
-    )
-    .expect("write tampered");
-    assert!(
-        cfg.verify_barrier_qualification_startup(&tampered_path, now)
-            .is_err(),
-        "tampered seccomp contract must fail closed"
-    );
-
-    // 4. Non-rootless runtime must fail closed even if signed.
-    let rootful_path = root_dir.join("runtime-unified-contract.rootful.json");
-    let mut rootful = sealed_json;
-    rootful["runtime"]["rootless"] = serde_json::json!(false);
-    let rootful_bytes = serde_json::to_vec_pretty(&rootful).expect("serialize");
-    fs::write(&rootful_path, &rootful_bytes).expect("write rootful");
-    let rootful_digest = compute_runtime_contract_evidence_digest(&rootful_bytes, seccomp_sha);
-    cfg.qualification = Some(build_signed_qualification(
-        &signing_key,
-        &spec,
-        engine,
-        binary,
-        rootful_digest,
-        now,
-    ));
-    assert!(
-        cfg.verify_barrier_qualification_startup(&rootful_path, now)
-            .is_err(),
-        "non-rootless podman profile must fail closed"
+        cfg.verify_sealed_qualification().is_err(),
+        "qualificação ausente com digest selado deve falhar fechado"
     );
 
     let _ = fs::remove_dir_all(&root_dir);

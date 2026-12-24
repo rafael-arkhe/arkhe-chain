@@ -16,6 +16,10 @@ use crate::{
 };
 use arkhe_barrier::MediatedGrant;
 use arkhe_core::Digest32;
+use arkhe_runtime::portable_wer::{
+    build_hardened_http_client, read_http_body_bounded, validate_service_url_with_policy,
+    MAX_HTTP_RESPONSE_BYTES,
+};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -60,33 +64,6 @@ struct BoundProviderAdapter {
     idempotency_url: String,
     bearer_secret: Option<String>,
     client: reqwest::Client,
-}
-
-/// Validates that provider endpoints use `https://` in production or explicit loopback `http://`.
-pub fn validate_provider_url(url: &str, allow_loopback_http: bool) -> Result<(), String> {
-    let trimmed = url.trim();
-    if trimmed.is_empty() {
-        return Err("FAIL_CLOSED: provider URL must not be empty".into());
-    }
-    if let Some(rest) = trimmed.strip_prefix("https://") {
-        if rest.is_empty() || rest.starts_with('/') {
-            return Err("FAIL_CLOSED: provider https:// URL must include a host".into());
-        }
-        return Ok(());
-    }
-    if allow_loopback_http
-        && (trimmed.starts_with("http://127.0.0.1:")
-            || trimmed.starts_with("http://127.0.0.1/")
-            || trimmed.starts_with("http://localhost:")
-            || trimmed.starts_with("http://localhost/")
-            || trimmed.starts_with("http://[::1]:")
-            || trimmed.starts_with("http://[::1]/"))
-    {
-        return Ok(());
-    }
-    Err(format!(
-        "FAIL_CLOSED: provider URL '{trimmed}' must use https:// (raw http:// rejected outside loopback)"
-    ))
 }
 
 fn load_provider_secret(
@@ -203,16 +180,17 @@ impl ProviderAdapterRegistry {
                         .into(),
                 );
             }
-            validate_provider_url(&cfg.execute_url, allow_loopback_http)?;
-            validate_provider_url(&cfg.idempotency_url, allow_loopback_http)?;
+            validate_service_url_with_policy(&cfg.execute_url, allow_loopback_http)
+                .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+            validate_service_url_with_policy(&cfg.idempotency_url, allow_loopback_http)
+                .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
             let bearer_secret = load_provider_secret(cfg, credential_dir)?;
             let timeout_ms = cfg.timeout_ms.max(500);
-            let client = reqwest::Client::builder()
-                .timeout(Duration::from_millis(timeout_ms))
-                .build()
-                .map_err(|e| {
-                    format!("failed to build HTTP client for '{}': {e}", cfg.provider_id)
-                })?;
+            let client = build_hardened_http_client(
+                Some(Duration::from_millis(timeout_ms)),
+                &cfg.provider_id,
+            )
+            .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
 
             let key = (cfg.action.clone(), cfg.scope.clone());
             if adapters.contains_key(&key) {
@@ -301,12 +279,16 @@ impl BrokerEffectExecutor for ProviderAdapterRegistry {
             )
         })?;
         let status = resp.status();
-        let bytes = resp.bytes().await.map_err(|e| {
-            format!(
-                "provider '{}' failed reading execution response body: {e}",
-                adapter.provider_id
-            )
-        })?;
+        if status.is_redirection() {
+            return Err(format!(
+                "FAIL_CLOSED: provider '{}' execution redirect HTTP {} rejected",
+                adapter.provider_id,
+                status.as_u16()
+            ));
+        }
+        let bytes = read_http_body_bounded(resp, MAX_HTTP_RESPONSE_BYTES, &adapter.provider_id)
+            .await
+            .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
         if !status.is_success() {
             return Err(format!(
                 "provider '{}' rejected execution with HTTP {}: {}",
@@ -321,7 +303,7 @@ impl BrokerEffectExecutor for ProviderAdapterRegistry {
                 adapter.provider_id
             ));
         }
-        Ok(bytes.to_vec())
+        Ok(bytes)
     }
 }
 
@@ -372,6 +354,13 @@ impl ProviderIdempotencyClient for ProviderAdapterRegistry {
             )
         })?;
         let status = resp.status();
+        if status.is_redirection() {
+            return Err(format!(
+                "FAIL_CLOSED: provider '{}' idempotency redirect HTTP {} rejected",
+                adapter.provider_id,
+                status.as_u16()
+            ));
+        }
         if status == reqwest::StatusCode::NOT_FOUND {
             return Ok(ProviderQueryOutcome::ConfirmedNotExecuted);
         }
@@ -381,12 +370,17 @@ impl ProviderIdempotencyClient for ProviderAdapterRegistry {
                 adapter.provider_id
             ));
         }
-        let parsed: ProviderIdempotencyResponse = resp.json().await.map_err(|e| {
-            format!(
-                "provider '{}' returned invalid idempotency JSON: {e}",
-                adapter.provider_id
-            )
-        })?;
+        let resp_bytes =
+            read_http_body_bounded(resp, MAX_HTTP_RESPONSE_BYTES, &adapter.provider_id)
+                .await
+                .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+        let parsed: ProviderIdempotencyResponse =
+            serde_json::from_slice(&resp_bytes).map_err(|e| {
+                format!(
+                    "provider '{}' returned invalid idempotency JSON: {e}",
+                    adapter.provider_id
+                )
+            })?;
 
         match parsed.status.trim().to_ascii_lowercase().as_str() {
             "completed" | "succeeded" => {

@@ -790,3 +790,200 @@ async fn test_stripe_24h_boundary_and_pix_post_21h_guard() {
     server_task.abort();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn ap2_payment_executor_rejects_ssrf_urls_redirects_and_oversized_responses() {
+    use arkhe_broker_daemon::{
+        daemon::BrokerEffectExecutor, kms::InMemoryBrokerSigner, queue::LeasedBrokerJob,
+    };
+
+    let kms_key = SigningKey::from_bytes(&[0x74u8; 32]);
+    let signer = Arc::new(InMemoryBrokerSigner::with_key_id(
+        "ap2-ssrf-test-key",
+        kms_key,
+    ));
+
+    let make_channel_cfg = |settlement_rail: &str, status_url: Option<&str>| {
+        let mut channels = BTreeMap::new();
+        channels.insert(
+            "pix".to_string(),
+            Ap2PaymentChannel {
+                channel_id: "ch-pix-ssrf".into(),
+                settlement_rail: settlement_rail.to_string(),
+                status_url: status_url.map(str::to_string),
+                credential_file: None,
+                bearer_token_env: None,
+                credential_secret: Some("rail-secret-token-0123456789".into()),
+                allowed_currencies: vec!["BRL".into()],
+                max_amount_minor: 1_000_000,
+                timeout_ms: 5_000,
+            },
+        );
+        Ap2PaymentChannelConfig { channels }
+    };
+
+    // 1. Quando allow_loopback_http == false, loopback HTTP é rejeitado (fail-closed).
+    let loopback_cfg = make_channel_cfg("http://127.0.0.1:9999/ap2/settle", None);
+    let loopback_err = Ap2PaymentExecutor::from_config(&loopback_cfg, None, signer.clone(), false)
+        .err()
+        .expect("loopback HTTP deve ser rejeitado quando allow_loopback_http=false");
+    assert!(
+        loopback_err.contains("FAIL_CLOSED"),
+        "erro inesperado para loopback desabilitado: {loopback_err}"
+    );
+
+    // 2. URLs SSRF/metadata/link-local/userinfo/prefix-spoofing são rejeitadas mesmo com allow_loopback_http=true.
+    for forbidden_url in [
+        "http://localhost.evil.com/ap2/settle",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://[fe80::1]/ap2/settle",
+        "https://[::ffff:169.254.169.254]/ap2/settle",
+        "https://metadata.google.internal/computeMetadata/v1/",
+        "https://user:pass@rail.example/ap2/settle",
+        "http://rail.example/ap2/settle",
+    ] {
+        let cfg = make_channel_cfg(forbidden_url, None);
+        let err = Ap2PaymentExecutor::from_config(&cfg, None, signer.clone(), true)
+            .err()
+            .unwrap_or_else(|| {
+                panic!("Ap2PaymentExecutor deve rejeitar settlement_rail={forbidden_url}")
+            });
+        assert!(
+            err.contains("FAIL_CLOSED"),
+            "erro inesperado para {forbidden_url}: {err}"
+        );
+
+        let status_cfg = make_channel_cfg("https://rail.example/ap2/settle", Some(forbidden_url));
+        let status_err = Ap2PaymentExecutor::from_config(&status_cfg, None, signer.clone(), true)
+            .err()
+            .unwrap_or_else(|| {
+                panic!("Ap2PaymentExecutor deve rejeitar status_url={forbidden_url}")
+            });
+        assert!(
+            status_err.contains("FAIL_CLOSED"),
+            "erro inesperado para status_url={forbidden_url}: {status_err}"
+        );
+    }
+
+    // 3. Servidor mock com redirect 302 e corpo > 2 MiB em /settle e /status.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let redirect_hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&redirect_hits);
+
+    let server_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let hits = Arc::clone(&hits_clone);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let Ok(n) = stream.read(&mut buf).await else {
+                    return;
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                match path {
+                    "/redirect" => {
+                        let resp = "HTTP/1.1 302 Found\r\nLocation: /target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    }
+                    "/target" => {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let body = r#"{"status":"completed","rail_receipt_id":"forged"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    }
+                    "/oversized" => {
+                        let oversized_len = 2 * 1024 * 1024 + 128;
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {oversized_len}\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(header.as_bytes()).await;
+                    }
+                    _ => {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                }
+            });
+        }
+    });
+
+    let job = LeasedBrokerJob {
+        tenant_id: "tenant-ssrf".into(),
+        requested_by: "agent-ssrf".into(),
+        operation_id: Digest32::blake3(b"op", b"ap2-ssrf-job"),
+        attempts: 1,
+        fence: 1,
+        owner_token: uuid::Uuid::new_v4(),
+        policy_digest: Digest32([0x11; 32]),
+        authorization_ref: Digest32([0x12; 32]),
+        action: AP2_PAYMENT_ACTION.into(),
+        scope: "pix".into(),
+        required_channels: vec![Channel::Network],
+        payload: json!({ "payment_execution": sample_payment_execution() }),
+        admission_digest: Digest32([0x13; 32]),
+    };
+
+    // Redirect 3xx rejeitado em execute e query_idempotency.
+    let redir_cfg = make_channel_cfg(
+        &format!("http://{addr}/redirect"),
+        Some(&format!("http://{addr}/redirect")),
+    );
+    let redir_exec =
+        Ap2PaymentExecutor::from_config(&redir_cfg, None, signer.clone(), true).unwrap();
+    let exec_err = redir_exec
+        .execute(&job, &[])
+        .await
+        .expect_err("redirect 3xx no trilho de pagamento deve falhar fechado");
+    assert!(
+        exec_err.contains("FAIL_CLOSED") && exec_err.contains("redirect"),
+        "erro de redirect em execute inesperado: {exec_err}"
+    );
+    let probe_err = redir_exec
+        .query_idempotency("agent-ssrf", job.operation_id, AP2_PAYMENT_ACTION, "pix")
+        .await
+        .expect_err("redirect 3xx na sondagem de status deve falhar fechado");
+    assert!(
+        probe_err.contains("FAIL_CLOSED") && probe_err.contains("redirect"),
+        "erro de redirect em probe inesperado: {probe_err}"
+    );
+    assert_eq!(
+        redirect_hits.load(Ordering::SeqCst),
+        0,
+        "Ap2PaymentExecutor não deve seguir redirecionamentos 3xx"
+    );
+
+    // Corpo > 2 MiB rejeitado em execute e query_idempotency.
+    let big_cfg = make_channel_cfg(
+        &format!("http://{addr}/oversized"),
+        Some(&format!("http://{addr}/oversized")),
+    );
+    let big_exec = Ap2PaymentExecutor::from_config(&big_cfg, None, signer, true).unwrap();
+    let big_exec_err = big_exec
+        .execute(&job, &[])
+        .await
+        .expect_err("corpo > 2 MiB no trilho de pagamento deve falhar fechado");
+    assert!(
+        big_exec_err.contains("FAIL_CLOSED") && big_exec_err.contains("exceeds maximum size limit"),
+        "erro de corpo excessivo em execute inesperado: {big_exec_err}"
+    );
+    let big_probe_err = big_exec
+        .query_idempotency("agent-ssrf", job.operation_id, AP2_PAYMENT_ACTION, "pix")
+        .await
+        .expect_err("corpo > 2 MiB na sondagem de status deve falhar fechado");
+    assert!(
+        big_probe_err.contains("FAIL_CLOSED")
+            && big_probe_err.contains("exceeds maximum size limit"),
+        "erro de corpo excessivo em probe inesperado: {big_probe_err}"
+    );
+
+    server_task.abort();
+}

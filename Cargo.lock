@@ -646,6 +646,7 @@ dependencies = [
  "arkhe-kernel",
  "arkhe-observability",
  "arkhe-probes",
+ "arkhe-runtime",
  "arkhe-sql",
  "arkhe-state",
  "arkhe-supervisor",

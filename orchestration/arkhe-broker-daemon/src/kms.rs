@@ -4,6 +4,10 @@
 //! an external KMS or HSM. Every returned Ed25519 signature is verified against
 //! the pinned public key before being emitted in a [`crate::daemon::SignedBrokerReceipt`].
 
+use arkhe_runtime::portable_wer::{
+    build_hardened_http_client, read_http_body_bounded, validate_service_url,
+    MAX_HTTP_RESPONSE_BYTES,
+};
 use async_trait::async_trait;
 use ed25519_dalek::{Signature, VerifyingKey};
 #[cfg(any(test, feature = "test-utils"))]
@@ -155,21 +159,6 @@ impl BrokerReceiptSigner for KmsHsmSigner {
     }
 }
 
-fn validate_kms_url(endpoint: &str) -> Result<(), String> {
-    let trimmed = endpoint.trim();
-    if trimmed.starts_with("https://")
-        || trimmed.starts_with("http://127.0.0.1:")
-        || trimmed.starts_with("http://127.0.0.1/")
-        || trimmed.starts_with("http://localhost:")
-        || trimmed.starts_with("http://localhost/")
-        || trimmed.starts_with("http://[::1]:")
-        || trimmed.starts_with("http://[::1]/")
-    {
-        return Ok(());
-    }
-    Err("FAIL_CLOSED: external KMS/HSM endpoint must use https:// or loopback http://".into())
-}
-
 /// HTTP KMS/HSM signing backend. Never stores raw key material locally.
 pub struct HttpKmsBackend {
     endpoint_url: String,
@@ -183,11 +172,9 @@ impl HttpKmsBackend {
         bearer_token_env: Option<String>,
     ) -> Result<Self, String> {
         let endpoint_url = endpoint_url.into();
-        validate_kms_url(&endpoint_url)?;
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .build()
-            .map_err(|e| format!("FAIL_CLOSED: failed building KMS HTTP client: {e}"))?;
+        validate_service_url(&endpoint_url).map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+        let client = build_hardened_http_client(Some(Duration::from_secs(15)), "KMS")
+            .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
         Ok(Self {
             endpoint_url,
             bearer_token_env,
@@ -228,12 +215,20 @@ impl KmsSigningBackend for HttpKmsBackend {
             .send()
             .await
             .map_err(|e| format!("KMS request failed: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("KMS endpoint returned HTTP {}", resp.status()));
+        let status = resp.status();
+        if status.is_redirection() {
+            return Err(format!(
+                "FAIL_CLOSED: KMS endpoint redirect HTTP {} rejected (fail-closed)",
+                status.as_u16()
+            ));
         }
-        let parsed: HttpKmsSignResponse = resp
-            .json()
+        if !status.is_success() {
+            return Err(format!("KMS endpoint returned HTTP {status}"));
+        }
+        let resp_bytes = read_http_body_bounded(resp, MAX_HTTP_RESPONSE_BYTES, "KMS")
             .await
+            .map_err(|e| format!("FAIL_CLOSED: {e}"))?;
+        let parsed: HttpKmsSignResponse = serde_json::from_slice(&resp_bytes)
             .map_err(|e| format!("invalid KMS response: {e}"))?;
         let bytes = hex::decode(&parsed.signature_hex)
             .map_err(|e| format!("invalid KMS signature hex: {e}"))?;
