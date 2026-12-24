@@ -20,7 +20,9 @@ from __future__ import annotations
 import hashlib
 import math
 import os
+import re
 import time
+import unicodedata
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from enum import Enum
@@ -45,13 +47,13 @@ from arkhe_runtime.artifact_security_validation import (
 )
 from arkhe_runtime.eval_receipt import (
     EvaluatorKeyRegistry,
-    canonical_json_bytes,
     pubkey_hex_from_private_hex,
-    sha256_canonical,
 )
 from arkhe_runtime.experiment_contract import (
     PRETRAINING_1B_PLUS_VOCAB_RANGE,
     PRETRAINING_SUB_1B_VOCAB_RANGE,
+    jcs_canonical_bytes,
+    sha256_jcs_canonical,
 )
 from arkhe_runtime.portable_artifact_validator import (
     PortableArtifactFormat,
@@ -79,6 +81,51 @@ AIBOM_BOM_FORMAT = "CycloneDX"
 AIBOM_SPEC_VERSION = "1.5"
 AIBOM_OFFLINE_VERIFIER_PATH = "H5 -> V2"
 ALLOWED_AI_ARTIFACT_KINDS: frozenset[str] = frozenset({"model", "tokenizer", "dataset", "engine"})
+ALLOWED_AI_ARTIFACT_PIN_KEYS: frozenset[str] = frozenset(
+    {
+        "artifact_kind",
+        "artifact_uri",
+        "hf_commit_sha",
+        "model_id",
+        "policy_epoch",
+        "safety_plane_epoch",
+        "signature_ref",
+        "weights_sha256",
+    }
+)
+ALLOWED_AIBOM_DOCUMENT_KEYS: frozenset[str] = frozenset(
+    {
+        "aibom_digest",
+        "artifacts",
+        "bom_format",
+        "canonical_escalation_path",
+        "components",
+        "gov2_targets",
+        "offline_verifier_path",
+        "ring0_fs_escalation_chain",
+        "ring0_fs_state",
+        "ring0_mtace_targets",
+        "ring6_stages",
+        "schema_version",
+        "signature_ref",
+        "spec_version",
+        "v0_formal_anchor_digest",
+    }
+)
+FORBIDDEN_PLACEHOLDER_TOKENS: frozenset[str] = frozenset(
+    {
+        "todo",
+        "tbd",
+        "n/a",
+        "placeholder",
+        "dummy",
+        "mock",
+        "changeme",
+    }
+)
+REASON_UNKNOWN_ARTIFACT_PIN_KEYS = "unknown_artifact_pin_keys"
+REASON_UNKNOWN_AIBOM_KEYS = "unknown_aibom_keys"
+REASON_FORBIDDEN_PLACEHOLDER_VALUE = "forbidden_placeholder_value"
 RING0_MTACE_TARGETS: tuple[str, str] = ("H4", "FS")
 RING0_FS_STATES: frozenset[str] = frozenset({"in-flight", "consumed"})
 RING0_FS_ESCALATION_CHAIN: tuple[str, ...] = ("FS", "R6", "H5", "L5", "V1")
@@ -166,6 +213,24 @@ class ModelRegistryLifecycleError(ValueError):
         self.invariant = invariant
 
 
+def _reject_placeholder_str(value: str, field_name: str) -> str:
+    """Rejeita em modo fail-closed valores placeholder proibidos em campos canônicos."""
+    cleaned = unicodedata.normalize("NFC", value).strip()
+    lowered = cleaned.lower()
+    if lowered in FORBIDDEN_PLACEHOLDER_TOKENS:
+        raise ModelArtifactManifestError(
+            f"Valor placeholder proibido em '{field_name}': {cleaned!r}.",
+            reason=REASON_FORBIDDEN_PLACEHOLDER_VALUE,
+        )
+    tokens = [tok for tok in re.split(r"[\s:_\-.]+", lowered) if tok]
+    if any(tok in FORBIDDEN_PLACEHOLDER_TOKENS for tok in tokens):
+        raise ModelArtifactManifestError(
+            f"Valor placeholder proibido em '{field_name}': {cleaned!r}.",
+            reason=REASON_FORBIDDEN_PLACEHOLDER_VALUE,
+        )
+    return cleaned
+
+
 def is_mutable_model_alias(value: Any) -> bool:
     """Retorna verdadeiro se `value` for vazio ou um alias mutável proibido pelo `ModelRegistry`."""
     if not isinstance(value, str):
@@ -180,7 +245,7 @@ def _require_non_empty_exact_identifier(value: Any, field_name: str) -> str:
             f"Campo obrigatório '{field_name}' ausente ou vazio.",
             reason=f"invalid_{field_name}",
         )
-    cleaned = value.strip()
+    cleaned = _reject_placeholder_str(value, field_name)
     if is_mutable_model_alias(cleaned):
         raise ModelArtifactManifestError(
             f"Alias mutável proibido em '{field_name}': {cleaned!r}.",
@@ -556,8 +621,57 @@ class HarnessArtifactBlock:
         }
 
     def compute_harness_digest(self) -> str:
-        """Calcula o digest SHA-256 canônico do bloco `HarnessArtifactBlock`."""
-        return sha256_canonical(self.to_canonical_dict())
+        """Calcula o digest SHA-256 canônico JCS (RFC 8785) do bloco `HarnessArtifactBlock`."""
+        return sha256_jcs_canonical(self.to_canonical_dict())
+
+    @classmethod
+    def from_validated_prompt_artifacts(
+        cls,
+        artifact_paths: Iterable[str | Any],
+        *,
+        skills_digest_sha256: str,
+        tool_policy_sha256: str,
+        relative_to: str | Any | None = None,
+        policy: Any | None = None,
+    ) -> tuple[HarnessArtifactBlock, tuple[Any, ...]]:
+        """Constrói `HarnessArtifactBlock` após validar `.jinja`/`.j2`/`.prompt`/`.mdc` em modo fail-closed."""
+        from arkhe_runtime.jinja_ssti_guard import (
+            JinjaSstiGuardError,
+            compute_prompt_bundle_sha256,
+            validate_template_or_prompt_file,
+        )
+
+        paths = list(artifact_paths)
+        if not paths:
+            raise ModelArtifactManifestError(
+                "FAIL_CLOSED: from_validated_prompt_artifacts exige ao menos um artefato "
+                "`.jinja`, `.j2`, `.prompt` ou `.mdc`.",
+                reason="empty_prompt_bundle_artifacts",
+            )
+        try:
+            reports = tuple(
+                validate_template_or_prompt_file(
+                    item,
+                    policy=policy,
+                    relative_to=relative_to,
+                )
+                for item in paths
+            )
+            prompt_bundle_sha256 = compute_prompt_bundle_sha256(reports)
+        except JinjaSstiGuardError as exc:
+            raise ModelArtifactManifestError(
+                str(exc),
+                reason=exc.reason,
+                invariant=exc.invariant,
+            ) from exc
+
+        block = cls(
+            prompt_bundle_sha256=prompt_bundle_sha256,
+            skills_digest_sha256=skills_digest_sha256,
+            tool_policy_sha256=tool_policy_sha256,
+        )
+        block.to_canonical_dict()
+        return block, reports
 
 
 @dataclass(frozen=True)
@@ -656,8 +770,8 @@ class ModelArtifactManifest:
         return payload
 
     def compute_manifest_digest(self) -> str:
-        """Calcula o digest SHA-256 canônico da carga não assinada do manifesto."""
-        return sha256_canonical(self.canonical_unsigned_payload())
+        """Calcula o digest SHA-256 canônico JCS (RFC 8785) da carga não assinada do manifesto."""
+        return sha256_jcs_canonical(self.canonical_unsigned_payload())
 
     def to_dict(self) -> dict[str, Any]:
         """Serializa o manifesto completo (incluindo proveniência quando presente)."""
@@ -670,8 +784,8 @@ class ModelArtifactManifest:
 
 def _signing_message(manifest: ModelArtifactManifest) -> tuple[bytes, str]:
     unsigned = manifest.canonical_unsigned_payload()
-    digest = sha256_canonical(unsigned)
-    message = MODEL_ARTIFACT_SIGNATURE_DOMAIN + canonical_json_bytes(unsigned)
+    digest = sha256_jcs_canonical(unsigned)
+    message = MODEL_ARTIFACT_SIGNATURE_DOMAIN + jcs_canonical_bytes(unsigned)
     return message, digest
 
 
@@ -900,7 +1014,7 @@ class AiArtifactPin:
                 "Campo obrigatório 'signature_ref' ausente ou vazio para verificação offline H5 -> V2.",
                 reason="missing_signature_ref",
             )
-        signature_ref = self.signature_ref.strip()
+        signature_ref = _reject_placeholder_str(self.signature_ref, "signature_ref")
         if (
             not isinstance(self.artifact_kind, str)
             or self.artifact_kind.strip() not in ALLOWED_AI_ARTIFACT_KINDS
@@ -926,7 +1040,7 @@ class AiArtifactPin:
                     "artifact_uri deve ser string não vazia quando fornecida.",
                     reason="invalid_artifact_uri",
                 )
-            uri = self.artifact_uri.strip()
+            uri = _reject_placeholder_str(self.artifact_uri, "artifact_uri")
             assert_not_pickle_artifact(uri, b"")
             uri_lower = uri.lower()
             if "/resolve/" in uri_lower:
@@ -946,11 +1060,19 @@ class AiArtifactPin:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> AiArtifactPin:
-        """Desserializa e valida um `AiArtifactPin` a partir de mapeamento JSON."""
+        """Desserializa e valida um `AiArtifactPin` a partir de mapeamento JSON (chaves fechadas)."""
         if not isinstance(data, Mapping):
             raise ModelArtifactManifestError(
                 "Entrada de AiArtifactPin deve ser um objeto JSON.",
                 reason="invalid_aibom_artifact",
+            )
+        unknown_keys = sorted(
+            str(key) for key in data.keys() if key not in ALLOWED_AI_ARTIFACT_PIN_KEYS
+        )
+        if unknown_keys:
+            raise ModelArtifactManifestError(
+                f"Chaves desconhecidas proibidas em AiArtifactPin: {unknown_keys!r}.",
+                reason=REASON_UNKNOWN_ARTIFACT_PIN_KEYS,
             )
         pin = cls(
             model_id=data.get("model_id", ""),
@@ -1024,6 +1146,9 @@ class AibomDocument:
                 "AIBOM exige signature_ref verificável offline em H5 -> V2.",
                 reason="missing_aibom_signature_ref",
             )
+        clean_signature_ref = _reject_placeholder_str(self.signature_ref, "signature_ref")
+        clean_bom_format = _reject_placeholder_str(str(self.bom_format), "bom_format")
+        clean_spec_version = _reject_placeholder_str(str(self.spec_version), "spec_version")
         if self.ring0_fs_state not in RING0_FS_STATES:
             raise ModelArtifactManifestError(
                 f"ring0_fs_state inválido: esperado em {sorted(RING0_FS_STATES)}, "
@@ -1067,7 +1192,7 @@ class AibomDocument:
             )
         return {
             "artifacts": canonical_artifacts,
-            "bom_format": str(self.bom_format).strip(),
+            "bom_format": clean_bom_format,
             "canonical_escalation_path": self.canonical_escalation_path,
             "gov2_targets": list(GOV2_TARGETS),
             "offline_verifier_path": self.offline_verifier_path,
@@ -1076,14 +1201,14 @@ class AibomDocument:
             "ring0_mtace_targets": list(RING0_MTACE_TARGETS),
             "ring6_stages": list(RING6_REQUIRED_STAGES),
             "schema_version": self.schema_version,
-            "signature_ref": self.signature_ref.strip(),
-            "spec_version": str(self.spec_version).strip(),
+            "signature_ref": clean_signature_ref,
+            "spec_version": clean_spec_version,
             "v0_formal_anchor_digest": v0_anchor,
         }
 
     def compute_aibom_digest(self) -> str:
-        """Calcula o digest SHA-256 canônico determinístico do `AibomDocument`."""
-        return sha256_canonical(self.to_canonical_dict())
+        """Calcula o digest SHA-256 canônico JCS (RFC 8785) determinístico do `AibomDocument`."""
+        return sha256_jcs_canonical(self.to_canonical_dict())
 
     def verify_offline(
         self,
@@ -1133,11 +1258,19 @@ class AibomDocument:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> AibomDocument:
-        """Desserializa um `AibomDocument` emitido por `scripts/generate-sbom.sh` ou registro."""
+        """Desserializa um `AibomDocument` emitido por `scripts/generate-sbom.sh` ou registro (chaves fechadas)."""
         if not isinstance(data, Mapping):
             raise ModelArtifactManifestError(
                 "Documento AIBOM deve ser um objeto JSON.",
                 reason="invalid_aibom_document",
+            )
+        unknown_keys = sorted(
+            str(key) for key in data.keys() if key not in ALLOWED_AIBOM_DOCUMENT_KEYS
+        )
+        if unknown_keys:
+            raise ModelArtifactManifestError(
+                f"Chaves desconhecidas proibidas em AibomDocument: {unknown_keys!r}.",
+                reason=REASON_UNKNOWN_AIBOM_KEYS,
             )
         raw_artifacts = data.get("artifacts")
         if not isinstance(raw_artifacts, list) or len(raw_artifacts) == 0:
@@ -1254,16 +1387,22 @@ __all__ = [
     "AIBOM_OFFLINE_VERIFIER_PATH",
     "AIBOM_SCHEMA_VERSION",
     "AIBOM_SPEC_VERSION",
+    "ALLOWED_AIBOM_DOCUMENT_KEYS",
     "ALLOWED_AI_ARTIFACT_KINDS",
+    "ALLOWED_AI_ARTIFACT_PIN_KEYS",
     "ALLOWED_PRETRAINING_SCALE_TIERS",
     "ALLOWED_QAT_SCHEMES",
     "FORBIDDEN_MUTABLE_MODEL_ALIASES",
+    "FORBIDDEN_PLACEHOLDER_TOKENS",
     "GOV2_TARGETS",
     "MODEL_ARTIFACT_INVARIANT",
     "MODEL_ARTIFACT_MANIFEST_SCHEMA_VERSION",
     "MODEL_ARTIFACT_SIGNATURE_ALGORITHM",
     "MODEL_ARTIFACT_SIGNATURE_DOMAIN",
     "MODEL_ARTIFACT_SIGNATURE_LABEL",
+    "REASON_FORBIDDEN_PLACEHOLDER_VALUE",
+    "REASON_UNKNOWN_AIBOM_KEYS",
+    "REASON_UNKNOWN_ARTIFACT_PIN_KEYS",
     "REQUIRED_ATTENTION_TYPE",
     "REQUIRED_QAT_TERNARY_LEVELS",
     "RING0_FS_ESCALATION_CHAIN",

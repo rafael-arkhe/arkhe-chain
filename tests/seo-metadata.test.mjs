@@ -91,7 +91,7 @@ test('contrato .lighthouserc.json declara budgets estritos de CWV e SEO', () => 
   assert.ok(seoOpts?.minScore >= 0.9, 'categories:seo deve ser >= 0.9');
 });
 
-test('contrato .lighthouserc.json cobre site e apps Next.js e esta acoplado ao package.json/Makefile', () => {
+test('contrato .lighthouserc.json cobre site e apps Next.js e esta acoplado ao package.json/Makefile/ci.yml', () => {
   const lhciPath = path.join(ROOT_DIR, '.lighthouserc.json');
   assert.ok(existsSync(lhciPath), '.lighthouserc.json ausente na raiz');
 
@@ -200,6 +200,50 @@ test('contrato .lighthouserc.json cobre site e apps Next.js e esta acoplado ao p
     validateBlockMatch[1],
     /\btest:seo\b/,
     'Makefile alvo validate deve acoplar test:seo',
+  );
+
+  const ciWorkflowPath = path.join(ROOT_DIR, '.github', 'workflows', 'ci.yml');
+  assert.ok(existsSync(ciWorkflowPath), '.github/workflows/ci.yml ausente');
+  const ciWorkflow = readFileSync(ciWorkflowPath, 'utf8');
+
+  const surfacesJobMatch = ciWorkflow.match(
+    /^  surfaces-and-wasm:\r?\n([\s\S]*?)(?=^  [a-zA-Z0-9_-]+:\r?\n|(?![\s\S]))/m,
+  );
+  assert.ok(surfacesJobMatch, 'Job `surfaces-and-wasm` não encontrado em .github/workflows/ci.yml');
+  const surfacesBody = surfacesJobMatch[1];
+
+  const buildAppsMatch = surfacesBody.match(/^[ \t]*-[ \t]+run:[ \t]+[^\r\n]*\bpnpm build:apps\b/m);
+  const seoStepMatch = surfacesBody.match(/^[ \t]*-[ \t]+run:[ \t]+[^\r\n]*\bpnpm test:seo\b/m);
+  const lhciStepMatch = surfacesBody.match(/^[ \t]*-[ \t]+run:[ \t]+[^\r\n]*\bpnpm check:lhci\b/m);
+
+  assert.ok(
+    buildAppsMatch,
+    'Job `surfaces-and-wasm` em .github/workflows/ci.yml deve invocar `pnpm build:apps`',
+  );
+  assert.ok(
+    seoStepMatch,
+    'Job `surfaces-and-wasm` em .github/workflows/ci.yml deve invocar `pnpm test:seo`',
+  );
+  assert.ok(
+    lhciStepMatch,
+    'Job `surfaces-and-wasm` em .github/workflows/ci.yml deve invocar `pnpm check:lhci`',
+  );
+  assert.ok(
+    lhciStepMatch.index > buildAppsMatch.index,
+    'Passo `pnpm check:lhci` em .github/workflows/ci.yml deve rodar após `pnpm build:apps`',
+  );
+
+  const aggregatorMatch = ciWorkflow.match(
+    /^  ci-evidence-gate:\r?\n([\s\S]*?)(?=^  [a-zA-Z0-9_-]+:\r?\n|(?![\s\S]))/m,
+  );
+  assert.ok(
+    aggregatorMatch,
+    'Job agregador `ci-evidence-gate` não encontrado em .github/workflows/ci.yml',
+  );
+  assert.match(
+    aggregatorMatch[1],
+    /^[ \t]*-[ \t]+surfaces-and-wasm\b/m,
+    'Job agregador `ci-evidence-gate` em .github/workflows/ci.yml deve listar `surfaces-and-wasm` em `needs`',
   );
 });
 

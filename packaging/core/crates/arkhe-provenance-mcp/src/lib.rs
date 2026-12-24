@@ -14,6 +14,7 @@ pub mod consumer;
 pub mod http_error;
 pub mod meter_worker;
 pub mod supervisor;
+pub mod zkagent;
 pub use api_keys::ApiKeyStore;
 pub use billing_api::{HttpStripeClient, StripeApiClient, StripeSummaryCache};
 pub use cloud::{
@@ -27,6 +28,9 @@ pub use meter_worker::{
     MeterSyncWorker, QuotaAlertEvaluator, QuotaAlertStore, RetryPolicy, SyncPassReport,
 };
 pub use supervisor::{ShutdownReport, WorkerSupervisor};
+pub use zkagent::{
+    verify_zkagent_bundle, ZkAgentBundle, ZkAgentVerifyRequest, ZKAGENT_BUNDLE_SCHEMA,
+};
 
 use arkhe_core::evidence::EvidenceCommitter;
 use arkhe_core::{Digest32, WorkloadIdentity};
@@ -187,7 +191,7 @@ CREATE TABLE IF NOT EXISTS provenance_observations (\
 
 /// Serialização e desserialização canônica (`AKG-CBOR-v1` em hexadecimal) para
 /// `Option<ReceiptEnvelope>` em contratos JSON de `POST /v1/verify` e MCP.
-mod receipt_envelope_cbor_hex {
+pub(crate) mod receipt_envelope_cbor_hex {
     use arkhe_verify_primitives::ReceiptEnvelope;
     use serde::{Deserialize, Deserializer, Serializer};
 
@@ -514,6 +518,28 @@ pub struct AppState {
     pub tenant_rosters: Option<TenantRosters>,
     pub cloud: CloudState,
     pub wormgraph: Arc<WormGraph>,
+}
+
+impl AppState {
+    /// Valida a configuração de boot de pricing, coortes, grants e feature flags (`M-S19`–`M-S21`).
+    pub fn validate_pricing_boot_config_at(
+        config: &arkhe_platform::PricingBootConfig,
+        boot_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), arkhe_platform::SaasGovernanceError> {
+        arkhe_platform::validate_pricing_boot_config(config, boot_at)
+    }
+
+    /// Construtor de [`AppState`] que exige validação de boot de pricing/flags
+    /// antes de disponibilizar a configuração em `cloud.pricing_boot_config`.
+    pub fn with_pricing_boot_config(
+        mut self,
+        config: arkhe_platform::PricingBootConfig,
+        boot_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Self, arkhe_platform::SaasGovernanceError> {
+        Self::validate_pricing_boot_config_at(&config, boot_at)?;
+        self.cloud.pricing_boot_config = Some(config);
+        Ok(self)
+    }
 }
 
 pub fn router(pool: Option<PgPool>) -> Router {

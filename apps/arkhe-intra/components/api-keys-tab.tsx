@@ -2,7 +2,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { CheckCircle2, Copy, Eye, EyeOff, Plus, X } from 'lucide-react';
-import { api } from '@/lib/client';
+import { api, copyTextToClipboard } from '@/lib/client';
 import {
   clearResettableTimer,
   DEFAULT_API_KEY_FILTERS,
@@ -259,33 +259,33 @@ export function ApiKeysTab() {
 
   async function handleCopySecret() {
     if (!reveal) return;
-    try {
-      await navigator.clipboard.writeText(reveal.secret);
+    const result = await copyTextToClipboard(reveal.secret);
+    if (result.ok) {
       setError('');
       setCopied(true);
       setCopyAnnouncement('Chave de API copiada para a área de transferência.');
       scheduleResettableTimer(secretCopyTimerRef, () => setCopied(false), 2000);
-    } catch {
+    } else {
       clearResettableTimer(secretCopyTimerRef);
       setCopied(false);
-      setError('Não foi possível copiar a chave. Confira a permissão do navegador.');
-      setCopyAnnouncement('Não foi possível copiar a chave de API.');
+      setError(result.error);
+      setCopyAnnouncement(result.error);
     }
   }
 
   async function handleCopyCurl() {
     if (!reveal) return;
-    try {
-      await navigator.clipboard.writeText(buildVerifyCurlSnippet(reveal.secret, reveal.seat));
+    const result = await copyTextToClipboard(buildVerifyCurlSnippet(reveal.secret, reveal.seat));
+    if (result.ok) {
       setError('');
       setCopiedCurl(true);
       setCopyAnnouncement('Comando curl copiado para a área de transferência.');
       scheduleResettableTimer(curlCopyTimerRef, () => setCopiedCurl(false), 2000);
-    } catch {
+    } else {
       clearResettableTimer(curlCopyTimerRef);
       setCopiedCurl(false);
-      setError('Não foi possível copiar o comando curl. Confira a permissão do navegador.');
-      setCopyAnnouncement('Não foi possível copiar o comando curl.');
+      setError(result.error);
+      setCopyAnnouncement(result.error);
     }
   }
 
