@@ -1,6 +1,7 @@
 'use client';
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { ArrowUpRight, FileCheck2, Fingerprint, Check, Copy, X, Download, Clock3, ShieldCheck, LockKeyhole, ClipboardList } from 'lucide-react';
+import { copyTextToClipboard } from '@intra/lib/client';
 import { govDate, govNames, money, type GovState, type GovPilot, type GovCase } from '@intra/lib/govtech-types';
 import { pilotCriteria } from '@intra/lib/govtech-gates.mjs';
 import { triggerGovBlobDownload } from '@/lib/govtech-tabs';
@@ -22,27 +23,20 @@ export function GovCopyCode({ label, value }: { label?: string; value: string })
   }, []);
 
   const scheduleReset = () => {
+    if (!mountedRef.current) return;
     if (timerRef.current !== null) {
       clearTimeout(timerRef.current);
     }
     timerRef.current = setTimeout(() => {
       timerRef.current = null;
-      setStatus('idle');
+      if (mountedRef.current) setStatus('idle');
     }, 2000);
   };
 
   const handleCopy = async () => {
-    try {
-      if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
-        throw new Error('Clipboard indisponível');
-      }
-      await navigator.clipboard.writeText(value);
-      if (!mountedRef.current) return;
-      setStatus('copied');
-    } catch {
-      if (!mountedRef.current) return;
-      setStatus('error');
-    }
+    const result = await copyTextToClipboard(value);
+    if (!mountedRef.current) return;
+    setStatus(result.ok ? 'copied' : 'error');
     scheduleReset();
   };
 
