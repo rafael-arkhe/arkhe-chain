@@ -2021,6 +2021,80 @@ impl SafetyLayer {
         })
     }
 
+    /// Template canônico ADR-001 (1.198 bytes) construído em tempo de compilação para
+    /// amostras nominais de 33 DOF (`0..18` QDD, `18..33` SEA, torque 0.0 Nm, ADC 0,
+    /// freio e E-stop liberados), preservando cálculo integral de `receipt_hash` SHA-256
+    /// sem alocar ou copiar `[DualChannelTorqueSample; 33]` no caminho crítico de 1 kHz.
+    const NOMINAL_DUAL_CHANNEL_PAYLOAD_TEMPLATE: [u8; 10 + DOF_COUNT * 36] = {
+        let mut payload = [0u8; 10 + DOF_COUNT * 36];
+        payload[0] = BrakeState::Released as u8;
+        payload[1] = HardwareEStopState::Released as u8;
+        let mut idx = 0usize;
+        while idx < DOF_COUNT {
+            let base = 10 + idx * 36;
+            payload[base] = idx as u8;
+            if idx < UPPER_DOF_COUNT {
+                payload[base + 1] = ActuatorTopology::Qdd as u8;
+                payload[base + 2] = TorqueChannelKind::MotorCurrent as u8;
+                payload[base + 3] = TorqueChannelKind::JointStrainGauge as u8;
+            } else {
+                payload[base + 1] = ActuatorTopology::Sea as u8;
+                payload[base + 2] = TorqueChannelKind::SpringDeflection as u8;
+                payload[base + 3] = TorqueChannelKind::MotorCurrent as u8;
+            }
+            idx += 1;
+        }
+        payload
+    };
+
+    /// Executa a verificação fail-closed ADR-001 para telemetria nominal sincronizada em `now_us`,
+    /// calculando o `receipt_hash` SHA-256 bit-a-bit idêntico a [`Self::verify_dual_channel`]
+    /// sem cópia redundante de `[DualChannelTorqueSample; 33]`.
+    pub fn verify_dual_channel_nominal(
+        &self,
+        now_us: u64,
+    ) -> Result<DualChannelAdmitReceipt, SafetyLayerViolation> {
+        if !self.max_divergence_nm.is_finite() || self.max_divergence_nm < 0.0 {
+            return Err(SafetyLayerViolation::CrossCheckDivergence {
+                joint_index: 0,
+                divergence_nm: f64::INFINITY,
+                tolerance_nm: self.max_divergence_nm,
+            });
+        }
+        for (idx, limit) in self.joint_limits.iter().enumerate() {
+            let max_torque_nm = limit.max_torque_nm();
+            if !max_torque_nm.is_finite() || max_torque_nm <= 0.0 {
+                return Err(SafetyLayerViolation::TorqueLimitExceeded {
+                    joint_index: idx as u8,
+                    measured_nm: 0.0,
+                    max_torque_nm,
+                });
+            }
+        }
+
+        let mut payload = Self::NOMINAL_DUAL_CHANNEL_PAYLOAD_TEMPLATE;
+        let ts_bytes = now_us.to_le_bytes();
+        payload[2..10].copy_from_slice(&ts_bytes);
+        for idx in 0..DOF_COUNT {
+            let ts_offset = 10 + idx * 36 + 28;
+            payload[ts_offset..ts_offset + 8].copy_from_slice(&ts_bytes);
+        }
+
+        let mut hasher = Sha256::new();
+        hasher.update(SAFETY_RECEIPT_DOMAIN);
+        hasher.update(payload);
+        let receipt_hash: [u8; 32] = hasher.finalize().into();
+
+        Ok(DualChannelAdmitReceipt {
+            decision: SafetyLayerDecision::Admit,
+            receipt_hash,
+            verified_joints: DOF_COUNT,
+            max_divergence_nm: 0.0,
+            max_sample_age_us: 0,
+            verified_at_us: now_us,
+        })
+    }
+
     fn compute_receipt_hash(
         brake_state: BrakeState,
         estop_state: HardwareEStopState,
@@ -2661,6 +2735,33 @@ mod tests {
                     "identificadores canônicos de atuadores devem ser únicos"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn verify_dual_channel_nominal_matches_full_33dof_receipt_hash_bit_for_bit() {
+        let layer = SafetyLayer::with_default_thresholds([SafetyLimits::default(); DOF_COUNT]);
+        for &now_us in &[0u64, 1, 2, 123_456_789, u64::MAX / 2] {
+            let samples = core::array::from_fn(|idx| {
+                let joint_index = idx as u8;
+                if idx < UPPER_DOF_COUNT {
+                    DualChannelTorqueSample::new_qdd(joint_index, 0.0, 0, 0.0, 0, now_us)
+                } else {
+                    DualChannelTorqueSample::new_sea(joint_index, 0.0, 0, 0.0, 0, now_us)
+                }
+            });
+            let full = layer
+                .verify_dual_channel(
+                    BrakeState::Released,
+                    HardwareEStopState::Released,
+                    &samples,
+                    now_us,
+                )
+                .expect("amostras nominais devem ser admitidas");
+            let nominal = layer
+                .verify_dual_channel_nominal(now_us)
+                .expect("caminho nominal deve admitir com mesmos limites");
+            assert_eq!(nominal, full);
         }
     }
 }

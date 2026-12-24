@@ -106,7 +106,7 @@ fn committed_ready_vectors_match_active_verifier() {
 
 #[test]
 fn rvf_rvqs_golden_vectors_fail_closed() {
-    use arkhe_verify_core::rvf::{
+    use arkhe_verify_core::rvf_codec::{
         pack_rvf, pack_rvqs, NativeRvfVerifier, RvfVerifier, RvqsHeader64, RvqsMetricKind,
         RvqsQuantizationCodec, RVF_DIGEST_DOMAIN, RVF_HEADER_LEN, RVQS_DIGEST_DOMAIN,
         RVQS_HEADER_LEN,
