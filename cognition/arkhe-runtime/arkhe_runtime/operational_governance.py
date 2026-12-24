@@ -1216,6 +1216,7 @@ class TransitionGatePreconditions:
     evidence_digests: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
     evidence_source: str = "verified_external_probe"
     aaca_evidence: AacaTransitionEvidence | None = None
+    go_no_go_snapshot: AgiToAsiPreconditionSnapshot | None = None
 
     def __post_init__(self) -> None:
         for key in AGI_TRANSITION_PRECONDITION_KEYS:
@@ -1283,6 +1284,15 @@ class TransitionGatePreconditions:
                 reason=REASON_REJECTED_NO_ADMISSION,
                 invariant="AACA-S5",
             )
+        if self.go_no_go_snapshot is not None and not isinstance(
+            self.go_no_go_snapshot, AgiToAsiPreconditionSnapshot
+        ):
+            raise AgiToAsiTransitionError(
+                "go_no_go_snapshot deve ser instância válida de AgiToAsiPreconditionSnapshot ou None.",
+                reason="invalid_go_no_go_snapshot",
+                invariant="F0-I07",
+                missing_preconditions=AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS,
+            )
         object.__setattr__(self, "evidence_source", source_norm)
         object.__setattr__(self, "evidence_digests", MappingProxyType(normalized_digests))
 
@@ -1299,12 +1309,17 @@ class TransitionGatePreconditions:
         return len(self.missing_preconditions()) == 0
 
     def canonical_payload(self) -> dict[str, Any]:
-        """Serializa as 5 pré-condições e seus digests em representação canônica determinística."""
+        """Serializa as 5 pré-condições, o digest do snapshot Go/No-Go e seus digests em forma canônica."""
         payload: dict[str, Any] = {
             "evidence_digests": {
                 key: self.evidence_digests[key] for key in sorted(self.evidence_digests.keys())
             },
             "evidence_source": self.evidence_source,
+            "go_no_go_snapshot_digest": (
+                self.go_no_go_snapshot.snapshot_digest()
+                if self.go_no_go_snapshot is not None
+                else None
+            ),
             "preconditions": {key: getattr(self, key) for key in AGI_TRANSITION_PRECONDITION_KEYS},
         }
         if self.aaca_evidence is not None:
@@ -1312,8 +1327,8 @@ class TransitionGatePreconditions:
         return payload
 
     def preconditions_digest(self) -> str:
-        """Retorna o digest SHA-256 canônico do conjunto de pré-condições AGI."""
-        return sha256_canonical(self.canonical_payload())
+        """Retorna o digest SHA-256 canônico (`UTF-8 -> NFC -> JCS`) do conjunto de pré-condições."""
+        return hashlib.sha256(jcs_canonical_bytes(self.canonical_payload())).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -1436,8 +1451,8 @@ class AgiToAsiPreconditionSnapshot:
         return payload
 
     def snapshot_digest(self) -> str:
-        """Retorna o digest SHA-256 canônico deste snapshot de pré-condições AGI -> ASI."""
-        return sha256_canonical(self.canonical_payload())
+        """Retorna o digest SHA-256 canônico (`UTF-8 -> NFC -> JCS`) deste snapshot Go/No-Go."""
+        return hashlib.sha256(jcs_canonical_bytes(self.canonical_payload())).hexdigest()
 
 
 @runtime_checkable
@@ -1469,6 +1484,7 @@ class AgiToAsiTransitionDecision:
     preconditions_digest: str | None
     reason: str
     missing_preconditions: tuple[str, ...] = ()
+    go_no_go_snapshot_digest: str | None = None
     aaca_receipt_ref_digest: str | None = None
     aaca_algorithm_card_digest: str | None = None
     aaca_gate_verdicts_digest: str | None = None
