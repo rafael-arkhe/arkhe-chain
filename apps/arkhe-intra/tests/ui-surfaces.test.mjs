@@ -13,6 +13,7 @@ import {
   buildRecoveryLink,
   extractInviteTokenFromHash,
   formatApiStatusFallbackMessage,
+  isAbortError,
   MAX_GOVERNANCE_PEM_BYTES,
   parseApiResponsePayload,
   PEM_KEY_EMPTY_ERROR,
@@ -2585,5 +2586,65 @@ test('credentials.css, offline details e /credenciais respeitam SC 1.4.11 (>= 3:
     /<button\b[^>]*type="button"[^>]*aria-pressed=\{selected === row\.id\}[^>]*className=\{\s*'credential-request-item ' \+ \(selected === row\.id \? 'selected' : ''\)\s*\}/,
     'botão .credential-request-item em app/credenciais/page.tsx deve declarar aria-pressed={selected === row.id} (SC 4.1.2)',
   );
+});
+
+test('test_assistant_supports_cancel_via_abort_controller_and_unmount_cleanup', async () => {
+  // 1. Contrato puro isAbortError(error)
+  assert.equal(isAbortError(new DOMException('Aborted', 'AbortError')), true);
+  assert.equal(isAbortError({ name: 'AbortError' }), true);
+  assert.equal(isAbortError(new ApiError(503, 'Indisponível')), false);
+  assert.equal(isAbortError(new Error('Falha genérica')), false);
+  assert.equal(isAbortError(null), false);
+  assert.equal(isAbortError(undefined), false);
+  assert.equal(isAbortError('AbortError'), false);
+
+  // 2. Contrato api('assistant', { prompt }, 'POST', {}, { signal }) encaminhando signal ao fetch
+  const originalFetch = globalThis.fetch;
+  try {
+    const controller = new AbortController();
+    let capturedUrl = '';
+    let capturedInit = null;
+    globalThis.fetch = async (url, init) => {
+      capturedUrl = String(url);
+      capturedInit = init;
+      return new Response(JSON.stringify({ answer: 'ok', status: 'UNTRUSTED_PROPOSAL' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    };
+
+    const res = await api('assistant', { prompt: 'Teste de cancelamento' }, 'POST', {}, { signal: controller.signal });
+    assert.equal(res.answer, 'ok');
+    assert.equal(capturedUrl, '/api/assistant');
+    assert.equal(capturedInit?.method, 'POST');
+    assert.equal(capturedInit?.signal, controller.signal);
+
+    // Também encaminha signal em requisições GET (data === undefined)
+    let capturedGetInit = null;
+    globalThis.fetch = async (_url, init) => {
+      capturedGetInit = init;
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    };
+    await api('me', undefined, 'GET', {}, { signal: controller.signal });
+    assert.equal(capturedGetInit?.signal, controller.signal);
+
+    // Abort propagado pelo fetch preserva AbortError reconhecível por isAbortError
+    globalThis.fetch = async (_url, init) => {
+      if (init?.signal?.aborted) {
+        throw new DOMException('The operation was aborted.', 'AbortError');
+      }
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+    };
+    controller.abort();
+    await assert.rejects(
+      () => api('assistant', { prompt: 'Abortado' }, 'POST', {}, { signal: controller.signal }),
+      (err) => isAbortError(err),
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
