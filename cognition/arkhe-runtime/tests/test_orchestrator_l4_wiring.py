@@ -3128,9 +3128,11 @@ def test_asm_retire_blocked_when_action_gate_denies():
         ActionGateClient,
         ActionGateReceipt,
     )
-    from arkhe_runtime.operational_governance import AsmCandidateAct
+    from arkhe_runtime.operational_governance import AsmSlotCandidateAct
 
-    def _denying_executor(proposal_hash: str, action: str, nonce: int, prompt: bytes) -> ActionGateReceipt:
+    def _denying_executor(
+        proposal_hash: str, action: str, nonce: int, prompt: bytes
+    ) -> ActionGateReceipt:
         return ActionGateReceipt(
             approved=False,
             reason_code="0x" + "de" * 32,
@@ -3156,7 +3158,7 @@ def test_asm_retire_blocked_when_action_gate_denies():
         authority_key_registry=_orch_key_registry(),
     )
     slot = cycle.asm.put_slot("wm-slot-retire-1", "active working hypothesis", weight=0.9)
-    act = AsmCandidateAct.build(
+    act = AsmSlotCandidateAct.build(
         op="ASM_RETIRE",
         target_slot_id="wm-slot-retire-1",
         rationale_tau="tau:low_utility_verified",
@@ -3202,9 +3204,11 @@ def test_asm_transition_emits_verifiable_receipt():
         ActionGateReceipt,
     )
     from arkhe_runtime.episodic_memory import keccak256_hex
-    from arkhe_runtime.operational_governance import AsmCandidateAct
+    from arkhe_runtime.operational_governance import AsmSlotCandidateAct
 
-    def _approving_executor(proposal_hash: str, action: str, nonce: int, prompt: bytes) -> ActionGateReceipt:
+    def _approving_executor(
+        proposal_hash: str, action: str, nonce: int, prompt: bytes
+    ) -> ActionGateReceipt:
         reply = f"ASM_OK:{action}:{nonce}".encode()
         return ActionGateReceipt(
             approved=True,
@@ -3234,12 +3238,12 @@ def test_asm_transition_emits_verifiable_receipt():
     cycle.asm.put_slot("wm-slot-1", "hypothesis alpha", weight=0.8)
 
     # Verifica estabilidade do digest UTF-8 -> NFC -> RFC 8785 JCS sob NFD vs NFC
-    act_nfc = AsmCandidateAct.build(
+    act_nfc = AsmSlotCandidateAct.build(
         op="ASM_RETIRE",
         target_slot_id="wm-slot-1",
         rationale_tau=unicodedata.normalize("NFC", "tau:evidência_verificada"),
     )
-    act_nfd = AsmCandidateAct.build(
+    act_nfd = AsmSlotCandidateAct.build(
         op="ASM_RETIRE",
         target_slot_id="wm-slot-1",
         rationale_tau=unicodedata.normalize("NFD", "tau:evidência_verificada"),
@@ -3265,6 +3269,176 @@ def test_asm_transition_emits_verifiable_receipt():
     assert slot.last_receipt_hash == asm_receipt.receipt_hash
     assert slot.last_proposal_digest_jcs == act_nfc.proposal_digest_jcs
     assert len(cycle.asm_receipt_history) == 1
+
+
+def test_cycle_decide_invokes_asm_without_destructive_delete():
+    from arkhe_runtime.autonomous_state_manager import (
+        AsmDecisionKind,
+        AsmStateStatus,
+        AsmValidationError,
+        AutonomousStateManager,
+    )
+    from arkhe_runtime.experiment_contract import sha256_jcs_canonical
+
+    asm = AutonomousStateManager(
+        max_active_slots=2,
+        compress_uncertainty_threshold=0.55,
+        retire_uncertainty_threshold=0.85,
+    )
+    cycle = AgenticCognitiveCycle(
+        allow_simulation_fallback=True,
+        asm_controller=asm,
+    )
+
+    # 1. Fail-closed: rejeita NaN, Inf e valores fora de [0.0, 1.0].
+    for bad_val in (float("nan"), float("inf"), -0.01, 1.01, True):
+        with pytest.raises(AsmValidationError):
+            asm.retain_with_uncertainty(
+                "bad-slot",
+                "a" * 64,
+                uncertainty=bad_val,  # type: ignore[arg-type]
+                relevance_score=0.5,
+                provenance_refs=("src:invalid",),
+            )
+        with pytest.raises(AsmValidationError):
+            asm.retain_with_uncertainty(
+                "bad-slot-rel",
+                "b" * 64,
+                uncertainty=0.2,
+                relevance_score=bad_val,  # type: ignore[arg-type]
+                provenance_refs=("src:invalid",),
+            )
+
+    # 2. decide(mutate=False) avalia ASM sem mutar o controlador.
+    readonly_decision = cycle.decide(
+        NOMINAL,
+        mutate=False,
+        working_signals=[
+            {
+                "slot_id": "ephemeral-counterfactual",
+                "uncertainty": 0.2,
+                "relevance_score": 0.8,
+                "provenance_refs": ("src:counterfactual",),
+            }
+        ],
+    )
+    assert readonly_decision["asm_report"].active_slots
+    assert asm.get_slot("ephemeral-counterfactual") is None
+
+    # 3. decide(mutate=True) aciona retenção, compressão com proveniência e aposentadoria não destrutiva.
+    decision = cycle.decide(
+        NOMINAL,
+        mutate=True,
+        working_signals=[
+            {
+                "slot_id": "slot-active-high-rel",
+                "uncertainty": 0.15,
+                "relevance_score": 0.92,
+                "provenance_refs": ("src:sensor-a",),
+            },
+            {
+                "slot_id": "slot-medium-compress",
+                "uncertainty": 0.65,
+                "relevance_score": 0.60,
+                "provenance_refs": ("src:sensor-b",),
+            },
+            {
+                "slot_id": "slot-high-unc-retire",
+                "uncertainty": 0.95,
+                "relevance_score": 0.10,
+                "provenance_refs": ("src:sensor-c",),
+                "retired_pointer": "asm://archive/sensor-c-v1",
+            },
+        ],
+    )
+    report = decision["asm_report"]
+    proposals = decision["asm_proposals"]
+    assert proposals
+    # Cada proposta possui digest JCS RFC 8785 verificável.
+    for prop in proposals:
+        assert prop.canonical_digest == sha256_jcs_canonical(prop.to_canonical_payload())
+
+    # Slot comprimido mantém proveniência original + digest anterior.
+    compressed = asm.get_slot("slot-medium-compress")
+    assert compressed is not None
+    assert compressed.status is AsmStateStatus.COMPRESSED
+    assert "src:sensor-b" in compressed.provenance_refs
+    assert any(ref.startswith("digest:") for ref in compressed.provenance_refs)
+
+    # Slot aposentado NUNCA é deletado e preserva ponteiro imutável + proveniência.
+    retired = asm.get_slot("slot-high-unc-retire")
+    assert retired is not None
+    assert retired.status is AsmStateStatus.RETIRED
+    assert retired.retired_pointer == "asm://archive/sensor-c-v1"
+    assert "src:sensor-c" in retired.provenance_refs
+    assert any(
+        p.slot_id == "slot-high-unc-retire" and p.decision is AsmDecisionKind.RETIRE
+        for p in proposals
+    )
+
+    # 4. Retropropagação de relevância ajusta slot ativo e emite proposta RETRO_REWEIGHT.
+    updated_slot, retro_prop = asm.backpropagate_relevance(
+        "slot-active-high-rel",
+        relevance_delta=-0.20,
+        uncertainty_delta=0.10,
+        reason="outcome_feedback",
+    )
+    assert retro_prop.decision is AsmDecisionKind.RETRO_REWEIGHT
+    assert retro_prop.canonical_digest == sha256_jcs_canonical(retro_prop.to_canonical_payload())
+    assert pytest.approx(updated_slot.relevance_score, abs=1e-6) == 0.72
+    assert pytest.approx(updated_slot.uncertainty, abs=1e-6) == 0.25
+    assert report.canonical_digest == sha256_jcs_canonical(report.to_canonical_payload())
+
+
+def test_orchestrator_asm_state_transition_requires_verifiable_action_gate_receipt() -> None:
+    """Guardrail 1: `propose_asm_state_transition` emite recibo verificável e falha fechado sem gate."""
+    from arkhe_runtime.action_gate_client import (
+        ActionGateClient,
+        ActionType,
+        AsmCandidateAct,
+        AsmTransitionKind,
+        LocalActionGateSimulator,
+    )
+
+    candidate = AsmCandidateAct(
+        transition_kind=AsmTransitionKind.ASM_RETRO_REWEIGHT,
+        target_keys=("wm:causal:01", "wm:causal:02"),
+        rationale_digest="a" * 64,
+        action_scope="scope:asm:working-memory:v1",
+        delta=-0.25,
+    )
+
+    # 1. Sem action_gate_client -> falha fechada (G_FAIL), nada aplicado nem registrado.
+    cycle_no_gate = AgenticCognitiveCycle(
+        body=_RecordingBody(),  # type: ignore[arg-type]
+        action_gate_client=None,
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+    )
+    denied = cycle_no_gate.propose_asm_state_transition(candidate)
+    assert denied["approved"] is False
+    assert denied["applied"] is False
+    assert denied["terminal_state"] == TERMINAL_STATE_G_FAIL
+    assert denied["action_type"] == int(ActionType.STATE_TRANSITION)
+    assert cycle_no_gate.asm_state_transition_receipts == []
+
+    # 2. Com ActionGateClient EVM simulado -> aprova e registra recibo verificável STATE_TRANSITION.
+    sim = LocalActionGateSimulator()
+    evm_client = ActionGateClient(model_id=sim.model_id, executor=sim.execute)
+    cycle_with_gate = AgenticCognitiveCycle(
+        body=_RecordingBody(),  # type: ignore[arg-type]
+        action_gate_client=evm_client,
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+    )
+    approved = cycle_with_gate.propose_asm_state_transition(candidate)
+    assert approved["approved"] is True
+    assert approved["applied"] is True
+    assert approved["terminal_state"] == TERMINAL_STATE_E_EXEC
+    assert approved["action_type"] == int(ActionType.STATE_TRANSITION)
+    assert approved["receipt"]["asm_transition_kind"] == "ASM_RETRO_REWEIGHT"
+    assert approved["receipt"]["asm_candidate_digest"] == candidate.digest()
+    assert len(cycle_with_gate.asm_state_transition_receipts) == 1
 
 
 _ASM_SUITE_V2_PATH = (
