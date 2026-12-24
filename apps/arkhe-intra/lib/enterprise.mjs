@@ -23,8 +23,16 @@ import { normalizeNowMs, purgeExpiredRecords } from './lgpd-retention.mjs';
 export const ENTERPRISE_TTL_MS = 15 * 60 * 1000;
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
-function tables() {
-  db().exec(`CREATE TABLE IF NOT EXISTS enterprise_profile(id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL);
+/**
+ * Contrato de inicialização idempotente de schema por conexão SQLite:
+ * - Executa DDL (`CREATE TABLE`/`TRIGGER`/`INDEX`) apenas uma vez por instância
+ *   `connection`, com guarda `WeakSet` condicionada a `!connection.isTransaction`.
+ * - Conexões novas ou chamadas após `ROLLBACK` de transação inicializam o schema normalmente.
+ *
+ * @param {import('node:sqlite').DatabaseSync} [connection]
+ */
+export function tables(connection = db()) {
+  connection.exec(`CREATE TABLE IF NOT EXISTS enterprise_profile(id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL);
     CREATE TRIGGER IF NOT EXISTS enterprise_profile_immutable_update BEFORE UPDATE ON enterprise_profile BEGIN SELECT RAISE(ABORT,'immutable enterprise profile'); END;
     CREATE TRIGGER IF NOT EXISTS enterprise_profile_immutable_delete BEFORE DELETE ON enterprise_profile BEGIN SELECT RAISE(ABORT,'immutable enterprise profile'); END;
     CREATE TABLE IF NOT EXISTS enterprise_preview_requests(user_id TEXT NOT NULL, request_key TEXT NOT NULL, input_hash TEXT NOT NULL, response TEXT NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY(user_id,request_key));

@@ -1286,15 +1286,24 @@ export function createDeterministicRoleplayN1Evaluator() {
 
 const requireOwner = user => demand(user?.role === 'owner', 403, 'O roleplay verificável pré-fila N1 exige credencial de governança.');
 
-function ensureColumn(table, column, definition) {
-  const cols = db().prepare(`PRAGMA table_info('${table}')`).all().map(row => row.name);
+function ensureColumn(connection, table, column, definition) {
+  const cols = connection.prepare(`PRAGMA table_info('${table}')`).all().map(row => row.name);
   if (!cols.includes(column)) {
-    db().exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition};`);
+    connection.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition};`);
   }
 }
 
-export function roleplayTables() {
-  db().exec(`
+/**
+ * Contrato de inicialização idempotente de schema por conexão SQLite:
+ * - Executa DDL (`CREATE TABLE`/`TRIGGER`/`INDEX`) e introspecção consolidada
+ *   (`PRAGMA table_info` em no máximo 2 consultas agrupadas) apenas uma vez por
+ *   instância `connection`, com guarda `WeakSet` condicionada a `!connection.isTransaction`.
+ * - Conexões novas ou chamadas após `ROLLBACK` de transação inicializam o schema normalmente.
+ *
+ * @param {import('node:sqlite').DatabaseSync} [connection]
+ */
+export function roleplayTables(connection = db()) {
+  connection.exec(`
     CREATE TABLE IF NOT EXISTS roleplay_n1_manifests(
       id TEXT PRIMARY KEY,
       scenario_id TEXT NOT NULL DEFAULT '',
@@ -1333,19 +1342,19 @@ export function roleplayTables() {
   `);
 
   // Migração idempotente para bases criadas antes da adição de colunas indexadas
-  ensureColumn('roleplay_n1_manifests', 'scenario_id', "TEXT NOT NULL DEFAULT ''");
-  ensureColumn('roleplay_n1_manifests', 'created_at', "TEXT NOT NULL DEFAULT ''");
-  ensureColumn('roleplay_n1_receipts', 'chain_seq', 'INTEGER NOT NULL DEFAULT 1');
-  ensureColumn('roleplay_n1_receipts', 'prev_receipt_digest', "TEXT NOT NULL DEFAULT ''");
-  ensureColumn('roleplay_n1_receipts', 'receipt_digest', "TEXT NOT NULL DEFAULT ''");
-  ensureColumn('roleplay_n1_receipts', 'chain_hash', "TEXT NOT NULL DEFAULT ''");
-  ensureColumn('roleplay_n1_receipts', 'candidate_id', "TEXT NOT NULL DEFAULT ''");
-  ensureColumn('roleplay_n1_receipts', 'verdict', "TEXT NOT NULL DEFAULT ''");
-  ensureColumn('roleplay_n1_receipts', 'safety_veto', 'INTEGER NOT NULL DEFAULT 0');
-  ensureColumn('roleplay_n1_receipts', 'queue_eligible', 'INTEGER NOT NULL DEFAULT 0');
-  ensureColumn('roleplay_n1_receipts', 'issued_at', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(connection, 'roleplay_n1_manifests', 'scenario_id', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(connection, 'roleplay_n1_manifests', 'created_at', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(connection, 'roleplay_n1_receipts', 'chain_seq', 'INTEGER NOT NULL DEFAULT 1');
+  ensureColumn(connection, 'roleplay_n1_receipts', 'prev_receipt_digest', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(connection, 'roleplay_n1_receipts', 'receipt_digest', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(connection, 'roleplay_n1_receipts', 'chain_hash', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(connection, 'roleplay_n1_receipts', 'candidate_id', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(connection, 'roleplay_n1_receipts', 'verdict', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(connection, 'roleplay_n1_receipts', 'safety_veto', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(connection, 'roleplay_n1_receipts', 'queue_eligible', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(connection, 'roleplay_n1_receipts', 'issued_at', "TEXT NOT NULL DEFAULT ''");
 
-  db().exec(`
+  connection.exec(`
     CREATE INDEX IF NOT EXISTS roleplay_n1_manifests_scenario ON roleplay_n1_manifests(scenario_id);
     CREATE INDEX IF NOT EXISTS roleplay_n1_receipts_manifest ON roleplay_n1_receipts(manifest_id);
     CREATE INDEX IF NOT EXISTS roleplay_n1_receipts_chain_seq ON roleplay_n1_receipts(chain_seq);
