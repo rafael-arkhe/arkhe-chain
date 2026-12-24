@@ -492,6 +492,7 @@ def test_model_registry_pin_promote_resolve_happy_path() -> None:
         aibom_document=_make_valid_aibom_document(model_id, artifact_1b.weights_sha256),
         algorithm_card=aaca_card,
         gate_evidence_bundle=aaca_gate_bundle,
+        negative_benchmark_report=_make_valid_negative_benchmark_report(),
         now=FIXED_NOW + 20,
     )
     assert promo_record.model_id == model_id
@@ -687,6 +688,7 @@ def test_fail_closed_pin_promote_resolve_reject_tampered_weights_sha256() -> Non
         ),
         algorithm_card=aaca_card,
         gate_evidence_bundle=aaca_gate_bundle,
+        negative_benchmark_report=_make_valid_negative_benchmark_report(),
         now=FIXED_NOW + 15,
     )
 
@@ -780,6 +782,7 @@ def test_fail_closed_promote_blocks_on_promotion_gate_failure_and_aliases() -> N
             aibom_document=_make_valid_aibom_document(model_id, artifact_1b.weights_sha256),
             algorithm_card=aaca_card,
             gate_evidence_bundle=aaca_gate_bundle,
+            negative_benchmark_report=_make_valid_negative_benchmark_report(),
             now=FIXED_NOW + 10,
         )
     assert "pretraining_only_metrics_rejected" in exc_gate_ce.value.reasons
@@ -801,6 +804,7 @@ def test_fail_closed_promote_blocks_on_promotion_gate_failure_and_aliases() -> N
             aibom_document=_make_valid_aibom_document(model_id, artifact_1b.weights_sha256),
             algorithm_card=aaca_card,
             gate_evidence_bundle=aaca_gate_bundle,
+            negative_benchmark_report=_make_valid_negative_benchmark_report(),
             now=FIXED_NOW + 20,
         )
     assert "weights_sha256_mismatch" in exc_gate_hash.value.reasons
@@ -1190,6 +1194,7 @@ def test_model_registry_promote_rejects_tokenizer_digest_mismatch() -> None:
         aibom_document=_make_valid_aibom_document(model_id, artifact_1b.weights_sha256),
         algorithm_card=aaca_card,
         gate_evidence_bundle=aaca_gate_bundle,
+        negative_benchmark_report=_make_valid_negative_benchmark_report(),
         now=FIXED_NOW + 20,
     )
     assert promo_record.model_id == model_id
@@ -1313,6 +1318,7 @@ def test_model_registry_promote_normalizes_negative_zero_weights_and_enforces_ex
             aibom_document=_make_valid_aibom_document(model_id, artifact_1b.weights_sha256),
             algorithm_card=aaca_card,
             gate_evidence_bundle=aaca_gate_bundle,
+            negative_benchmark_report=_make_valid_negative_benchmark_report(),
             gate_kwargs={"reference_metrics": ref_metrics},
             now=FIXED_NOW + 5,
         )
@@ -1347,6 +1353,7 @@ def test_model_registry_promote_normalizes_negative_zero_weights_and_enforces_ex
         aibom_document=_make_valid_aibom_document(model_id, artifact_1b.weights_sha256),
         algorithm_card=aaca_card,
         gate_evidence_bundle=aaca_gate_bundle,
+        negative_benchmark_report=_make_valid_negative_benchmark_report(),
         gate_kwargs={"reference_metrics": ref_metrics},
         now=FIXED_NOW + 7,
     )
@@ -2467,6 +2474,7 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
                 ),
                 algorithm_card=aaca_card,
                 gate_evidence_bundle=aaca_gate_bundle,
+                negative_benchmark_report=_make_valid_negative_benchmark_report(),
                 expected_dvc_manifest_sha256=dvc_manifest_sha256,
                 now=FIXED_NOW + 30,
             )
@@ -2759,6 +2767,7 @@ def test_aibom_and_immutable_revision_required_for_promotion(
         aibom_document=generated_aibom,
         algorithm_card=aaca_card,
         gate_evidence_bundle=aaca_gate_bundle,
+        negative_benchmark_report=_make_valid_negative_benchmark_report(),
         now=FIXED_NOW + 20,
     )
     assert promo.model_id == model_id
@@ -3036,6 +3045,7 @@ def test_promote_rejects_missing_algorithm_card_or_self_declared_epistemic_state
         aibom_document=valid_aibom,
         algorithm_card=valid_card,
         gate_evidence_bundle=valid_gate_bundle,
+        negative_benchmark_report=_make_valid_negative_benchmark_report(),
         now=FIXED_NOW + 20,
     )
     assert promo.model_id == model_id
