@@ -22,6 +22,8 @@ arkhe-mobile-mmr.workspace = true
 arkhe-mobile-verify.workspace = true
 arkhe-openclaw.workspace = true
 arkhe-ann-spec.workspace = true
+arkhe-platform = { path = "../../packaging/core/crates/arkhe-platform" }
+chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml = "0.8"

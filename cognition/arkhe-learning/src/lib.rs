@@ -2,7 +2,17 @@
 
 use arkhe_cognition_sdk::{worker::WorkerExecutionRecord, Digest32};
 
+pub mod causal_meta;
 pub mod dream_rsi;
+
+pub use causal_meta::{
+    detect_negative_transfer, evaluate_meta_learning_ood_gates, CausalMechanismSignature,
+    CausalTaskEmbedding, DistributionDistance, EvidenceItem, MetaLearningGateConfig,
+    MetaLearningGateError, MetaLearningGateOutcome, NegativeTransferCause, NegativeTransferReport,
+    OodAdaptationRequest, TrainingTaskDistribution, EXPERT_CAUSAL_EVIDENCE_PAYLOAD_DOMAIN,
+    EXPERT_CAUSAL_EVIDENCE_RECORD_DOMAIN, EXPERT_CAUSAL_JUDGMENT_KIND,
+    META_LEARNING_GATE_OUTCOME_DOMAIN, NEGATIVE_TRANSFER_REPORT_DOMAIN,
+};
 
 pub use dream_rsi::{
     compute_grpo_group_advantages, evaluate_causal_dream_rsi_ablation,

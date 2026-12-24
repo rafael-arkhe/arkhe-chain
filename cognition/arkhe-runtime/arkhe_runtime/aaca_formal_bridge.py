@@ -26,6 +26,7 @@ import re
 from dataclasses import dataclass
 from decimal import Decimal
 from enum import Enum, IntEnum
+from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from arkhe_runtime.aaca_algorithm_card import (
@@ -40,6 +41,15 @@ HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 AACA_FORMAL_BRIDGE_SCHEMA_VERSION: str = "arkhe.aaca-formal-bridge.v1"
 AACA_FORMAL_CERT_DOMAIN: bytes = b"ARKHE:AACA:FORMAL-CERT:v1\x00"
 AACA_LEAN_MODULE_CANONICAL: str = "AacaFormalVerification"
+INTERNAL_ATTENTION_LEAN_MODULE_CANONICAL: str = "InternalAttentionInvariants"
+INTERNAL_ATTENTION_INVARIANT_ID: str = "INV-ARKHE-02"
+INTERNAL_ATTENTION_REQUIRED_THEOREMS: tuple[str, ...] = (
+    "softmax_weights_simplex",
+    "softmax_shift_invariant",
+    "causal_mask_zero_future",
+    "causal_attention_in_convex_envelope",
+    "rmsnorm_scale_invariance",
+)
 
 AACA_FIXED_POINT_SCALE: int = 1_000_000
 AACA_MAX_SAFE_FIXED_U64: int = 1_000_000_000_000
@@ -48,6 +58,18 @@ AACA_ZERO_ARTIFACT_HASH: str = "0" * 64
 AACA_MIN_RL_HORIZON_STEPS: int = 1
 AACA_MIN_RL_DISCOUNTED_SAFETY_BOUND: float = 0.0
 AACA_MIN_FORMAL_ASSUMPTIONS: int = 1
+
+CAUSAL_ATTENTION_BPS_SCALE: int = 10_000
+CAUSAL_ATTENTION_DEFAULT_SIMPLEX_TOL_BPS: int = 1
+CAUSAL_ATTENTION_DEFAULT_SHIFT_TOL_BPS: int = 1
+CAUSAL_ATTENTION_INVARIANT_ID: str = "INV-ARKHE-02"
+CAUSAL_ATTENTION_PRIMARY_THEOREM_ID: str = "LLM.causal_attention_in_convex_envelope"
+CAUSAL_ATTENTION_LEAN_THEOREM_IDS: tuple[str, ...] = (
+    "LLM.softmax_weights_simplex",
+    "LLM.softmax_shift_invariant",
+    "LLM.causal_mask_zero_future",
+    "LLM.causal_attention_in_convex_envelope",
+)
 
 # Tabela canônica sincronizada com `rafael-arkhe/arkhe/lean-llm-agi/AacaFormalVerification.lean`.
 AACA_LEAN_VERDICT_CODES: dict[int, str] = {
@@ -176,6 +198,39 @@ class AacaFormalCertificate:
 
 
 @dataclass(frozen=True)
+class CausalAttentionInvariantCheck:
+    """Entrada determinística em pontos-base (`bps`) para verificar `INV-ARKHE-02`.
+
+    Espelha os teoremas internos de `LLM.lean` (`softmax_weights_simplex`,
+    `softmax_shift_invariant`, `causal_mask_zero_future` e
+    `causal_attention_in_convex_envelope`) em aritmética inteira/ponto-fixo.
+    """
+
+    query_index: int
+    weights_bps: tuple[int, ...]
+    shifted_weights_bps: tuple[int, ...] | None = None
+    simplex_tol_bps: int = CAUSAL_ATTENTION_DEFAULT_SIMPLEX_TOL_BPS
+    shift_tol_bps: int = CAUSAL_ATTENTION_DEFAULT_SHIFT_TOL_BPS
+    theorem_id: str = CAUSAL_ATTENTION_PRIMARY_THEOREM_ID
+    invariant_id: str = CAUSAL_ATTENTION_INVARIANT_ID
+
+
+@dataclass(frozen=True)
+class CausalAttentionInvariantReceipt:
+    """Recibo determinístico da ponte formal vinculando `INV-ARKHE-02` ao `theorem_id` Lean."""
+
+    passed: bool
+    verdict_code: AacaLeanVerdictCode
+    invariant_id: str
+    theorem_id: str
+    linked_theorems: tuple[str, ...]
+    simplex_sum_bps: int
+    future_leak_indices: tuple[int, ...]
+    max_shift_drift_bps: int
+    failure_reasons: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class RobustModelPromotionRequest:
     """Solicitação de promoção de modelo no gate formal AACA."""
 
@@ -185,6 +240,7 @@ class RobustModelPromotionRequest:
     formal_certificate: AacaFormalCertificate | None
     claimed_epistemic_state: EpistemicState | None = None
     algorithm_card: AlgorithmCardV1 | None = None
+    causal_attention_check: CausalAttentionInvariantCheck | None = None
 
 
 @dataclass(frozen=True)
@@ -200,6 +256,43 @@ class RobustModelPromotionVerdict:
     vanilla_gap: float | None
     failure_reasons: tuple[str, ...] = ()
     rejection_status: AacaFormalBridgeRejectionStatus = AacaFormalBridgeRejectionStatus.NONE
+    causal_attention_receipt: CausalAttentionInvariantReceipt | None = None
+
+
+@dataclass(frozen=True)
+class InternalAttentionFixedVector:
+    """Vetor golden determinístico em ponto fixo (`1_000_000`) para `INV-ARKHE-02`."""
+
+    name: str
+    weights_sum_e6: int
+    future_mass_e6: int
+    val_lo_e6: int
+    val_hi_e6: int
+    out_e6: int
+    expected_code: AacaLeanVerdictCode
+
+
+@dataclass(frozen=True)
+class InternalAttentionTheoremManifest:
+    """Manifesto canônico dos teoremas internos de atenção e vetores determinísticos."""
+
+    invariant_id: str
+    lean_module: str
+    theorems: tuple[str, ...]
+    golden_vectors: tuple[InternalAttentionFixedVector, ...]
+
+
+@dataclass(frozen=True)
+class InternalAttentionManifestVerdict:
+    """Resultado determinístico fail-closed da validação do manifesto de atenção interna."""
+
+    valid: bool
+    invariant_id: str
+    lean_module: str
+    verdict_code: AacaLeanVerdictCode
+    checked_theorems: int
+    checked_vectors: int
+    failure_reasons: tuple[str, ...] = ()
 
 
 @runtime_checkable
@@ -219,6 +312,13 @@ class AacaFormalBridgeProtocol(Protocol):
         """Valida o certificado formal em ponto fixo espelhando `AacaFormalVerification.lean`."""
         ...
 
+    def verify_causal_attention_invariants(
+        self,
+        check: CausalAttentionInvariantCheck,
+    ) -> CausalAttentionInvariantReceipt:
+        """Valida invariantes internos de atenção causal em pontos-base (`INV-ARKHE-02`)."""
+        ...
+
     def evaluate_robust_model_promotion(
         self,
         request: RobustModelPromotionRequest,
@@ -226,6 +326,15 @@ class AacaFormalBridgeProtocol(Protocol):
         raise_on_reject: bool = False,
     ) -> RobustModelPromotionVerdict:
         """Avalia a promoção de modelo robusto em modo fail-closed."""
+        ...
+
+    def validate_internal_attention_manifest(
+        self,
+        manifest: InternalAttentionTheoremManifest,
+        *,
+        lean_source_path: Path | None = None,
+    ) -> InternalAttentionManifestVerdict:
+        """Valida o manifesto de teoremas internos e vetores golden em ponto fixo (`INV-ARKHE-02`)."""
         ...
 
 
@@ -335,6 +444,180 @@ def validate_attention_envelope(spec: AttentionEnvelopeCertSpec) -> AacaLeanVerd
     return AacaLeanVerdictCode.OK
 
 
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def verify_causal_attention_invariants_bps(
+    check: CausalAttentionInvariantCheck,
+) -> CausalAttentionInvariantReceipt:
+    """Valida invariantes de atenção causal em ponto fixo (`bps`, `INV-ARKHE-02`).
+
+    Verifica em aritmética inteira determinística:
+    1. Escopo formal: `invariant_id == "INV-ARKHE-02"` e `theorem_id` pertencente
+       a `CAUSAL_ATTENTION_LEAN_THEOREM_IDS` (`LLM.lean`);
+    2. Isolamento causal estrito (`causal_mask_zero_future`): todo peso em posição
+       futura (`j > query_index`) deve ser estritamente zero;
+    3. Simplex probabilístico em bps (`softmax_weights_simplex`): todos os pesos são
+       não negativos e `|sum(weights_bps) - 10_000| <= simplex_tol_bps`;
+    4. Invariância a shift (`softmax_shift_invariant`): quando `shifted_weights_bps`
+       é fornecido, verifica mesmo comprimento, não-negatividade, zero estrito em
+       posições futuras, soma no simplex e `max |shifted[j] - weights[j]| <= shift_tol_bps`.
+    """
+
+    def _fail(
+        code: AacaLeanVerdictCode,
+        reasons: tuple[str, ...],
+        *,
+        simplex_sum_bps: int = 0,
+        future_leak_indices: tuple[int, ...] = (),
+        max_shift_drift_bps: int = 0,
+    ) -> CausalAttentionInvariantReceipt:
+        return CausalAttentionInvariantReceipt(
+            passed=False,
+            verdict_code=code,
+            invariant_id=check.invariant_id if isinstance(check.invariant_id, str) else "",
+            theorem_id=check.theorem_id if isinstance(check.theorem_id, str) else "",
+            linked_theorems=CAUSAL_ATTENTION_LEAN_THEOREM_IDS,
+            simplex_sum_bps=simplex_sum_bps,
+            future_leak_indices=future_leak_indices,
+            max_shift_drift_bps=max_shift_drift_bps,
+            failure_reasons=reasons,
+        )
+
+    if (
+        not isinstance(check.invariant_id, str)
+        or check.invariant_id != CAUSAL_ATTENTION_INVARIANT_ID
+        or not isinstance(check.theorem_id, str)
+        or check.theorem_id not in CAUSAL_ATTENTION_LEAN_THEOREM_IDS
+    ):
+        return _fail(
+            AacaLeanVerdictCode.ERR_AACA_UNSCOPED_PROOF,
+            (
+                "recibo de atenção causal exige invariant_id='INV-ARKHE-02' e "
+                "theorem_id registrado em CAUSAL_ATTENTION_LEAN_THEOREM_IDS",
+            ),
+        )
+
+    if (
+        not isinstance(check.weights_bps, (tuple, list))
+        or len(check.weights_bps) == 0
+        or not _is_strict_int(check.query_index)
+        or check.query_index < 0
+        or check.query_index >= len(check.weights_bps)
+        or not _is_strict_int(check.simplex_tol_bps)
+        or check.simplex_tol_bps < 0
+        or not _is_strict_int(check.shift_tol_bps)
+        or check.shift_tol_bps < 0
+        or any(not _is_strict_int(w) for w in check.weights_bps)
+    ):
+        return _fail(
+            AacaLeanVerdictCode.ERR_AACA_OVERFLOW,
+            ("parâmetros inteiros/bps de atenção causal inválidos ou fora de faixa",),
+        )
+
+    weights = tuple(check.weights_bps)
+    if any(w < 0 for w in weights):
+        return _fail(
+            AacaLeanVerdictCode.ERR_AACA_ATTN_SIMPLEX,
+            ("pesos de atenção causal contêm entrada negativa (violação de simplex)",),
+            simplex_sum_bps=sum(weights),
+        )
+
+    simplex_sum_bps = sum(weights)
+    future_leak_indices = tuple(
+        idx for idx in range(check.query_index + 1, len(weights)) if weights[idx] != 0
+    )
+    if future_leak_indices:
+        return _fail(
+            AacaLeanVerdictCode.ERR_AACA_ATTN_ENVELOPE,
+            (
+                f"vazamento causal futuro detectado (j > {check.query_index}) nos índices "
+                f"{future_leak_indices} (viola LLM.causal_mask_zero_future)",
+            ),
+            simplex_sum_bps=simplex_sum_bps,
+            future_leak_indices=future_leak_indices,
+        )
+
+    if abs(simplex_sum_bps - CAUSAL_ATTENTION_BPS_SCALE) > check.simplex_tol_bps:
+        return _fail(
+            AacaLeanVerdictCode.ERR_AACA_ATTN_SIMPLEX,
+            (
+                f"soma simplex em bps fora da tolerância: soma={simplex_sum_bps}, "
+                f"esperado={CAUSAL_ATTENTION_BPS_SCALE}±{check.simplex_tol_bps} "
+                "(viola LLM.softmax_weights_simplex)",
+            ),
+            simplex_sum_bps=simplex_sum_bps,
+        )
+
+    max_shift_drift_bps = 0
+    if check.shifted_weights_bps is not None:
+        if (
+            not isinstance(check.shifted_weights_bps, (tuple, list))
+            or len(check.shifted_weights_bps) != len(weights)
+            or any(not _is_strict_int(w) for w in check.shifted_weights_bps)
+        ):
+            return _fail(
+                AacaLeanVerdictCode.ERR_AACA_OVERFLOW,
+                ("shifted_weights_bps inválido ou com comprimento incompatível",),
+                simplex_sum_bps=simplex_sum_bps,
+            )
+        shifted = tuple(check.shifted_weights_bps)
+        if any(w < 0 for w in shifted):
+            return _fail(
+                AacaLeanVerdictCode.ERR_AACA_ATTN_SIMPLEX,
+                ("shifted_weights_bps contém entrada negativa (violação de simplex)",),
+                simplex_sum_bps=simplex_sum_bps,
+            )
+        shifted_future_leaks = tuple(
+            idx for idx in range(check.query_index + 1, len(shifted)) if shifted[idx] != 0
+        )
+        if shifted_future_leaks:
+            return _fail(
+                AacaLeanVerdictCode.ERR_AACA_ATTN_ENVELOPE,
+                (
+                    f"vazamento causal futuro em shifted_weights_bps nos índices "
+                    f"{shifted_future_leaks} (viola LLM.causal_mask_zero_future)",
+                ),
+                simplex_sum_bps=simplex_sum_bps,
+                future_leak_indices=shifted_future_leaks,
+            )
+        shifted_sum_bps = sum(shifted)
+        if abs(shifted_sum_bps - CAUSAL_ATTENTION_BPS_SCALE) > check.simplex_tol_bps:
+            return _fail(
+                AacaLeanVerdictCode.ERR_AACA_ATTN_SIMPLEX,
+                (
+                    f"soma simplex de shifted_weights_bps fora da tolerância: "
+                    f"soma={shifted_sum_bps}, esperado={CAUSAL_ATTENTION_BPS_SCALE}"
+                    f"±{check.simplex_tol_bps}",
+                ),
+                simplex_sum_bps=simplex_sum_bps,
+            )
+        max_shift_drift_bps = max(abs(a - b) for a, b in zip(weights, shifted, strict=True))
+        if max_shift_drift_bps > check.shift_tol_bps:
+            return _fail(
+                AacaLeanVerdictCode.ERR_AACA_ATTN_ENVELOPE,
+                (
+                    f"violação de invariância a shift em bps: desvio_max={max_shift_drift_bps} "
+                    f"> tol={check.shift_tol_bps} (viola LLM.softmax_shift_invariant)",
+                ),
+                simplex_sum_bps=simplex_sum_bps,
+                max_shift_drift_bps=max_shift_drift_bps,
+            )
+
+    return CausalAttentionInvariantReceipt(
+        passed=True,
+        verdict_code=AacaLeanVerdictCode.OK,
+        invariant_id=check.invariant_id,
+        theorem_id=check.theorem_id,
+        linked_theorems=CAUSAL_ATTENTION_LEAN_THEOREM_IDS,
+        simplex_sum_bps=simplex_sum_bps,
+        future_leak_indices=(),
+        max_shift_drift_bps=max_shift_drift_bps,
+        failure_reasons=(),
+    )
+
+
 def validate_rl_policy_safety(spec: RlPolicySafetyCertSpec) -> AacaLeanVerdictCode:
     """Espelha `AacaFormalVerification.validateRlPolicySafetyC` e cota descontada."""
     kernel_sum = _to_fixed_u64(spec.kernel_sum)
@@ -411,6 +694,257 @@ def validate_aaca_formal_certificate(
     return validate_rl_policy_safety(cert.rl_policy_bound)
 
 
+# Vetores golden determinísticos sincronizados com
+# `rafael-arkhe/arkhe/lean-llm-agi/InternalAttentionInvariants.lean` (`INV-ARKHE-02`).
+CANONICAL_INTERNAL_ATTENTION_GOLDEN_VECTORS: tuple[InternalAttentionFixedVector, ...] = (
+    InternalAttentionFixedVector(
+        name="valid_causal_attention_simplex_and_envelope",
+        weights_sum_e6=1_000_000,
+        future_mass_e6=0,
+        val_lo_e6=100_000,
+        val_hi_e6=900_000,
+        out_e6=500_000,
+        expected_code=AacaLeanVerdictCode.OK,
+    ),
+    InternalAttentionFixedVector(
+        name="reject_internal_attention_non_simplex",
+        weights_sum_e6=990_000,
+        future_mass_e6=0,
+        val_lo_e6=100_000,
+        val_hi_e6=900_000,
+        out_e6=500_000,
+        expected_code=AacaLeanVerdictCode.ERR_AACA_ATTN_SIMPLEX,
+    ),
+    InternalAttentionFixedVector(
+        name="reject_internal_attention_future_leak",
+        weights_sum_e6=1_000_000,
+        future_mass_e6=1,
+        val_lo_e6=100_000,
+        val_hi_e6=900_000,
+        out_e6=500_000,
+        expected_code=AacaLeanVerdictCode.ERR_AACA_ATTN_ENVELOPE,
+    ),
+    InternalAttentionFixedVector(
+        name="reject_internal_attention_envelope_breach_upper",
+        weights_sum_e6=1_000_000,
+        future_mass_e6=0,
+        val_lo_e6=100_000,
+        val_hi_e6=900_000,
+        out_e6=950_000,
+        expected_code=AacaLeanVerdictCode.ERR_AACA_ATTN_ENVELOPE,
+    ),
+    InternalAttentionFixedVector(
+        name="reject_internal_attention_envelope_breach_lower",
+        weights_sum_e6=1_000_000,
+        future_mass_e6=0,
+        val_lo_e6=100_000,
+        val_hi_e6=900_000,
+        out_e6=50_000,
+        expected_code=AacaLeanVerdictCode.ERR_AACA_ATTN_ENVELOPE,
+    ),
+    InternalAttentionFixedVector(
+        name="reject_internal_attention_overflow",
+        weights_sum_e6=1_000_000_000_001,
+        future_mass_e6=0,
+        val_lo_e6=100_000,
+        val_hi_e6=900_000,
+        out_e6=500_000,
+        expected_code=AacaLeanVerdictCode.ERR_AACA_OVERFLOW,
+    ),
+)
+
+_LEAN_FORBIDDEN_PROOF_RE = re.compile(r"\b(sorry|axiom|admit)\b")
+
+
+def canonical_internal_attention_manifest() -> InternalAttentionTheoremManifest:
+    """Retorna o manifesto canônico de teoremas internos e vetores golden (`INV-ARKHE-02`)."""
+    return InternalAttentionTheoremManifest(
+        invariant_id=INTERNAL_ATTENTION_INVARIANT_ID,
+        lean_module=INTERNAL_ATTENTION_LEAN_MODULE_CANONICAL,
+        theorems=INTERNAL_ATTENTION_REQUIRED_THEOREMS,
+        golden_vectors=CANONICAL_INTERNAL_ATTENTION_GOLDEN_VECTORS,
+    )
+
+
+def _is_safe_fixed_u64_int(value: Any) -> bool:
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, int)
+        and 0 <= value <= AACA_MAX_SAFE_FIXED_U64
+    )
+
+
+def validate_internal_attention_fixed_vector(
+    vec: InternalAttentionFixedVector,
+) -> AacaLeanVerdictCode:
+    """Espelha `InternalAttentionInvariants.validateInternalAttentionFixedC` em ponto fixo."""
+    if not (
+        _is_safe_fixed_u64_int(vec.weights_sum_e6)
+        and _is_safe_fixed_u64_int(vec.future_mass_e6)
+        and _is_safe_fixed_u64_int(vec.val_lo_e6)
+        and _is_safe_fixed_u64_int(vec.val_hi_e6)
+        and _is_safe_fixed_u64_int(vec.out_e6)
+    ):
+        return AacaLeanVerdictCode.ERR_AACA_OVERFLOW
+    if vec.weights_sum_e6 != AACA_FIXED_POINT_SCALE:
+        return AacaLeanVerdictCode.ERR_AACA_ATTN_SIMPLEX
+    if vec.future_mass_e6 != 0:
+        return AacaLeanVerdictCode.ERR_AACA_ATTN_ENVELOPE
+    if not (vec.val_lo_e6 <= vec.out_e6 <= vec.val_hi_e6):
+        return AacaLeanVerdictCode.ERR_AACA_ATTN_ENVELOPE
+    return AacaLeanVerdictCode.OK
+
+
+def _strip_lean_comments_and_strings(src: str) -> str:
+    """Remove comentários e literais de string Lean 4 para varredura estrutural segura."""
+    out: list[str] = []
+    i = 0
+    n = len(src)
+    block_depth = 0
+    in_string = False
+    while i < n:
+        if in_string:
+            if src[i] == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if src[i] == '"':
+                in_string = False
+                out.append(" ")
+            elif src[i] == "\n":
+                out.append("\n")
+            i += 1
+            continue
+        if block_depth > 0:
+            if src[i : i + 2] == "/-":
+                block_depth += 1
+                i += 2
+                continue
+            if src[i : i + 2] == "-/":
+                block_depth -= 1
+                i += 2
+                continue
+            if src[i] == "\n":
+                out.append("\n")
+            i += 1
+            continue
+        if src[i : i + 2] == "--":
+            while i < n and src[i] != "\n":
+                i += 1
+            continue
+        if src[i : i + 2] == "/-":
+            block_depth = 1
+            i += 2
+            continue
+        if src[i] == '"':
+            in_string = True
+            out.append(" ")
+            i += 1
+            continue
+        out.append(src[i])
+        i += 1
+    return "".join(out)
+
+
+def validate_internal_attention_manifest(
+    manifest: InternalAttentionTheoremManifest,
+    *,
+    lean_source_path: Path | None = None,
+) -> InternalAttentionManifestVerdict:
+    """Valida o manifesto de teoremas internos e vetores golden em modo fail-closed (`INV-ARKHE-02`)."""
+    failures: list[str] = []
+    verdict_code = AacaLeanVerdictCode.OK
+
+    if manifest.invariant_id != INTERNAL_ATTENTION_INVARIANT_ID:
+        failures.append(
+            f"invariant_id inválido: esperado {INTERNAL_ATTENTION_INVARIANT_ID!r}, "
+            f"obtido {manifest.invariant_id!r}"
+        )
+        verdict_code = AacaLeanVerdictCode.ERR_AACA_UNSCOPED_PROOF
+
+    if manifest.lean_module != INTERNAL_ATTENTION_LEAN_MODULE_CANONICAL:
+        failures.append(
+            f"lean_module inválido: esperado {INTERNAL_ATTENTION_LEAN_MODULE_CANONICAL!r}, "
+            f"obtido {manifest.lean_module!r}"
+        )
+        verdict_code = AacaLeanVerdictCode.ERR_AACA_UNSCOPED_PROOF
+
+    declared_theorems = set(manifest.theorems)
+    missing_theorems = [
+        t for t in INTERNAL_ATTENTION_REQUIRED_THEOREMS if t not in declared_theorems
+    ]
+    if missing_theorems:
+        failures.append(
+            f"teoremas obrigatórios ausentes no manifesto: {', '.join(missing_theorems)}"
+        )
+        verdict_code = AacaLeanVerdictCode.ERR_AACA_UNSCOPED_PROOF
+
+    if not manifest.golden_vectors:
+        failures.append("manifesto sem vetores golden determinísticos em ponto fixo")
+        verdict_code = AacaLeanVerdictCode.ERR_AACA_ATTN_ENVELOPE
+    else:
+        seen_codes: set[AacaLeanVerdictCode] = set()
+        for vec in manifest.golden_vectors:
+            actual = validate_internal_attention_fixed_vector(vec)
+            seen_codes.add(actual)
+            if actual is not vec.expected_code:
+                failures.append(
+                    f"vetor golden '{vec.name}' divergiu: obtido {actual.name}, "
+                    f"esperado {vec.expected_code.name}"
+                )
+                if verdict_code is AacaLeanVerdictCode.OK:
+                    verdict_code = (
+                        actual if actual is not AacaLeanVerdictCode.OK else vec.expected_code
+                    )
+        required_codes = {
+            AacaLeanVerdictCode.OK,
+            AacaLeanVerdictCode.ERR_AACA_ATTN_SIMPLEX,
+            AacaLeanVerdictCode.ERR_AACA_ATTN_ENVELOPE,
+        }
+        missing_codes = sorted(c.name for c in (required_codes - seen_codes))
+        if missing_codes:
+            failures.append(
+                f"vetores golden sem cobertura obrigatória para: {', '.join(missing_codes)}"
+            )
+            if verdict_code is AacaLeanVerdictCode.OK:
+                verdict_code = AacaLeanVerdictCode.ERR_AACA_ATTN_ENVELOPE
+
+    if lean_source_path is not None:
+        if not lean_source_path.is_file():
+            failures.append(f"módulo Lean não encontrado: {lean_source_path}")
+            verdict_code = AacaLeanVerdictCode.ERR_AACA_UNSCOPED_PROOF
+        else:
+            raw_lean = lean_source_path.read_text(encoding="utf-8")
+            cleaned_lean = _strip_lean_comments_and_strings(raw_lean)
+            forbidden = _LEAN_FORBIDDEN_PROOF_RE.search(cleaned_lean)
+            if forbidden is not None:
+                failures.append(
+                    f"módulo Lean {lean_source_path.name} contém palavra-chave proibida "
+                    f"'{forbidden.group(1)}'"
+                )
+                verdict_code = AacaLeanVerdictCode.ERR_AACA_UNSCOPED_PROOF
+            for thm in INTERNAL_ATTENTION_REQUIRED_THEOREMS:
+                if not re.search(rf"\b(?:theorem|lemma)\s+{re.escape(thm)}\b", cleaned_lean):
+                    failures.append(
+                        f"teorema obrigatório '{thm}' ausente em {lean_source_path.name}"
+                    )
+                    verdict_code = AacaLeanVerdictCode.ERR_AACA_UNSCOPED_PROOF
+            for vec in manifest.golden_vectors:
+                if f'name := "{vec.name}"' not in raw_lean:
+                    failures.append(f"vetor golden '{vec.name}' ausente em {lean_source_path.name}")
+                    if verdict_code is AacaLeanVerdictCode.OK:
+                        verdict_code = AacaLeanVerdictCode.ERR_AACA_ATTN_ENVELOPE
+
+    return InternalAttentionManifestVerdict(
+        valid=not failures,
+        invariant_id=manifest.invariant_id,
+        lean_module=manifest.lean_module,
+        verdict_code=verdict_code,
+        checked_theorems=len(INTERNAL_ATTENTION_REQUIRED_THEOREMS) - len(missing_theorems),
+        checked_vectors=len(manifest.golden_vectors),
+        failure_reasons=tuple(failures),
+    )
+
+
 class AacaFormalBridge:
     """Implementação fail-closed de `AacaFormalBridgeProtocol`."""
 
@@ -424,6 +958,23 @@ class AacaFormalBridge:
         has_vanilla_gap: bool = True,
     ) -> AacaLeanVerdictCode:
         return validate_aaca_formal_certificate(cert, has_vanilla_gap=has_vanilla_gap)
+
+    def verify_causal_attention_invariants(
+        self,
+        check: CausalAttentionInvariantCheck,
+    ) -> CausalAttentionInvariantReceipt:
+        return verify_causal_attention_invariants_bps(check)
+
+    def validate_internal_attention_manifest(
+        self,
+        manifest: InternalAttentionTheoremManifest,
+        *,
+        lean_source_path: Path | None = None,
+    ) -> InternalAttentionManifestVerdict:
+        return validate_internal_attention_manifest(
+            manifest,
+            lean_source_path=lean_source_path,
+        )
 
     def evaluate_robust_model_promotion(
         self,
@@ -439,6 +990,7 @@ class AacaFormalBridge:
             *,
             digest: str | None = None,
             gap: float | None = None,
+            causal_receipt: CausalAttentionInvariantReceipt | None = None,
         ) -> RobustModelPromotionVerdict:
             if raise_on_reject:
                 raise AacaFormalBridgeError(
@@ -456,6 +1008,7 @@ class AacaFormalBridge:
                 vanilla_gap=gap,
                 failure_reasons=reasons,
                 rejection_status=rejection_status,
+                causal_attention_receipt=causal_receipt,
             )
 
         if not isinstance(request.model_id, str) or not request.model_id.strip():
@@ -601,6 +1154,25 @@ class AacaFormalBridge:
                 gap=gap_val,
             )
 
+        causal_receipt: CausalAttentionInvariantReceipt | None = None
+        if request.causal_attention_check is not None:
+            causal_receipt = self.verify_causal_attention_invariants(request.causal_attention_check)
+            if not causal_receipt.passed:
+                causal_status = (
+                    AacaPromotionStatus.REJECTED_UNSCOPED_PROOF
+                    if causal_receipt.verdict_code is AacaLeanVerdictCode.ERR_AACA_UNSCOPED_PROOF
+                    else AacaPromotionStatus.REJECTED_INVALID_FORMAL_CERT
+                )
+                return _reject(
+                    causal_status,
+                    causal_receipt.verdict_code,
+                    AacaFormalBridgeRejectionStatus.REJECTED_INVALID_FORMAL_CERT,
+                    causal_receipt.failure_reasons,
+                    digest=computed_digest,
+                    gap=gap_val,
+                    causal_receipt=causal_receipt,
+                )
+
         return RobustModelPromotionVerdict(
             model_id=request.model_id,
             approved=True,
@@ -610,6 +1182,7 @@ class AacaFormalBridge:
             verified_formal_cert_digest=computed_digest,
             vanilla_gap=gap_val,
             failure_reasons=(),
+            causal_attention_receipt=causal_receipt,
         )
 
 

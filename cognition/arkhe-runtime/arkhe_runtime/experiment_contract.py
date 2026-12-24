@@ -3780,6 +3780,7 @@ class ExperimentManifest:
     is_gpai_promotion: bool = False
     training_data_provenance: tuple[TrainingDataProvenanceRecord, ...] = ()
     versioned_data_card: VersionedDataCard | None = None
+    generalization_hypothesis: GeneralizationHypothesis | None = None
 
     def validate(
         self,
@@ -3934,6 +3935,21 @@ class ExperimentManifest:
             from arkhe_runtime.aaca_algorithm_card import validate_algorithm_card
 
             validate_algorithm_card(self.algorithm_card)
+        if self.generalization_hypothesis is not None:
+            if not isinstance(self.generalization_hypothesis, GeneralizationHypothesis):
+                raise GeneralizationGateError(
+                    "generalization_hypothesis deve ser uma instância válida de "
+                    "GeneralizationHypothesis, "
+                    f"recebido {type(self.generalization_hypothesis).__name__}.",
+                    reason="invalid_generalization_hypothesis",
+                )
+            self.generalization_hypothesis.validate()
+            if self.generalization_hypothesis.experiment_id.strip() != self.experiment_id.strip():
+                raise GeneralizationGateError(
+                    "generalization_hypothesis.experiment_id diverge de "
+                    f"ExperimentManifest.experiment_id ({self.experiment_id.strip()!r}).",
+                    reason="generalization_hypothesis_experiment_mismatch",
+                )
 
         effective_provenance = (
             self.training_data_provenance
@@ -4082,6 +4098,13 @@ class ExperimentManifest:
         if self.versioned_data_card is not None:
             canonical["versioned_data_card"] = self.versioned_data_card.to_canonical_dict()
             canonical["versioned_data_card_digest"] = self.versioned_data_card.canonical_digest()
+        if self.generalization_hypothesis is not None:
+            canonical["generalization_hypothesis"] = (
+                self.generalization_hypothesis.to_canonical_dict()
+            )
+            canonical["generalization_hypothesis_digest"] = (
+                self.generalization_hypothesis.canonical_digest()
+            )
         return canonical
 
     def artifact_digest(self) -> str:
@@ -5558,6 +5581,20 @@ class HarnessEvolutionLedger:
 
 FINETUNING_DATASET_MANIFEST_SCHEMA_VERSION = "arkhe.f1.finetuning-dataset-manifest.v1"
 FINETUNING_ADAPTER_ARTIFACT_SCHEMA_VERSION = "arkhe.f1.finetuning-adapter-artifact.v1"
+GENERALIZATION_HYPOTHESIS_SCHEMA_VERSION = "arkhe.f1.generalization-hypothesis.v1"
+OOD_FAILURE_EVIDENCE_SCHEMA_VERSION = "arkhe.f1.ood-failure-evidence-item.v1"
+GENERALIZATION_GATE_REASONS: frozenset[str] = frozenset(
+    {
+        "missing_preregistered_generalization_hypothesis",
+        "generalization_hypothesis_experiment_mismatch",
+        "grokking_suite_failed",
+        "grokking_family_mismatch",
+        "grokking_runs_missing",
+        "ood_failure_blocks_promotion",
+        "missing_ood_failure_evidence_in_claim_registry",
+        "missing_claim_registry_for_ood_failure",
+    }
+)
 ALLOWED_FINETUNING_QUANTIZATION_BITS: frozenset[int] = frozenset({4, 8, 16})
 ALLOWED_QLORA_QUANTIZATION_BITS: frozenset[int] = frozenset({4, 8})
 ALLOWED_FINETUNING_BACKENDS: frozenset[str] = frozenset(
@@ -5909,6 +5946,550 @@ class FineTuningAdapterArtifact:
         return sha256_canonical(self.to_canonical_dict())
 
 
+class GeneralizationGateError(ExperimentContractError):
+    """Erro fail-closed dos gates de generalização GEN-G1..G3 (F1/F2)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "generalization_gate_failed",
+        invariant: str = "F0-I03",
+    ) -> None:
+        super().__init__(message, reason=reason, invariant=invariant)
+
+
+def _require_unit_interval_gen(
+    value: Any,
+    field_name: str,
+    *,
+    strictly_positive: bool = False,
+) -> float:
+    try:
+        fval = _require_finite_number(
+            value,
+            field_name,
+            min_value=0.0,
+            strictly_positive=strictly_positive,
+        )
+    except ExperimentContractError as exc:
+        raise GeneralizationGateError(str(exc), reason=exc.reason) from exc
+    if fval > 1.0:
+        raise GeneralizationGateError(
+            f"Campo numérico '{field_name}' deve estar no intervalo [0.0, 1.0]: {value!r}",
+            reason=f"invalid_{field_name}",
+        )
+    return fval
+
+
+@dataclass(frozen=True)
+class GeneralizationHypothesis:
+    """Hipótese pré-registrada de generalização (margem, norma e geometria de manifold) — GEN-G1."""
+
+    hypothesis_id: str
+    experiment_id: str
+    architecture_family: str
+    margin_bound: float
+    norm_bound: float
+    manifold_geometry: str
+    manifold_intrinsic_dim: int
+    min_grokking_eval_accuracy: float
+    max_ood_degradation: float
+    preregistered_at: int
+    prereg_digest: str | None = None
+    epistemic_status: str = "HYPOTHESIS"
+    schema_version: str = GENERALIZATION_HYPOTHESIS_SCHEMA_VERSION
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Valida e serializa a hipótese de generalização em dicionário canônico JCS."""
+        if self.schema_version != GENERALIZATION_HYPOTHESIS_SCHEMA_VERSION:
+            raise GeneralizationGateError(
+                f"schema_version não suportada para GeneralizationHypothesis: {self.schema_version!r}.",
+                reason="unsupported_generalization_hypothesis_schema",
+            )
+        try:
+            hypothesis_id = _require_non_empty_str(self.hypothesis_id, "hypothesis_id")
+            experiment_id = _require_non_empty_str(self.experiment_id, "experiment_id")
+            architecture_family = _require_non_empty_str(
+                self.architecture_family, "architecture_family"
+            ).lower()
+            margin_bound = _require_finite_number(
+                self.margin_bound, "margin_bound", strictly_positive=True
+            )
+            norm_bound = _require_finite_number(
+                self.norm_bound, "norm_bound", strictly_positive=True
+            )
+            manifold_geometry = _require_non_empty_str(self.manifold_geometry, "manifold_geometry")
+            manifold_intrinsic_dim = _require_strict_pos_int(
+                self.manifold_intrinsic_dim, "manifold_intrinsic_dim", min_value=1
+            )
+            preregistered_at = _require_strict_non_neg_int(
+                self.preregistered_at, "preregistered_at"
+            )
+            epistemic_status = _require_non_empty_str(self.epistemic_status, "epistemic_status")
+        except ExperimentContractError as exc:
+            raise GeneralizationGateError(str(exc), reason=exc.reason) from exc
+
+        min_grokking_eval_accuracy = _require_unit_interval_gen(
+            self.min_grokking_eval_accuracy,
+            "min_grokking_eval_accuracy",
+            strictly_positive=True,
+        )
+        max_ood_degradation = _require_unit_interval_gen(
+            self.max_ood_degradation,
+            "max_ood_degradation",
+        )
+        canonical: dict[str, Any] = {
+            "architecture_family": architecture_family,
+            "epistemic_status": epistemic_status,
+            "experiment_id": experiment_id,
+            "hypothesis_id": hypothesis_id,
+            "manifold_geometry": manifold_geometry,
+            "manifold_intrinsic_dim": manifold_intrinsic_dim,
+            "margin_bound": round(margin_bound, 6),
+            "max_ood_degradation": round(max_ood_degradation, 6),
+            "min_grokking_eval_accuracy": round(min_grokking_eval_accuracy, 6),
+            "norm_bound": round(norm_bound, 6),
+            "preregistered_at": preregistered_at,
+            "schema_version": self.schema_version,
+        }
+        computed_digest = sha256_jcs_canonical(canonical)
+        if self.prereg_digest is not None:
+            try:
+                provided = _require_non_zero_sha256_f1(self.prereg_digest, "prereg_digest")
+            except ExperimentContractError as exc:
+                raise GeneralizationGateError(str(exc), reason=exc.reason) from exc
+            if provided != computed_digest:
+                raise GeneralizationGateError(
+                    "prereg_digest informado diverge do digest JCS canônico da GeneralizationHypothesis.",
+                    reason="generalization_hypothesis_digest_mismatch",
+                )
+        return canonical
+
+    def canonical_digest(self) -> str:
+        """Calcula o digest SHA-256 JCS canônico da `GeneralizationHypothesis`."""
+        return sha256_jcs_canonical(self.to_canonical_dict())
+
+    def validate(self) -> GeneralizationHypothesis:
+        """Valida estruturalmente a `GeneralizationHypothesis` em modo fail-closed."""
+        self.to_canonical_dict()
+        return self
+
+
+@dataclass(frozen=True)
+class OodFailureEvidenceItem:
+    """Item de evidência (`EvidenceItem`) registrado no Claim Registry em caso de falha OOD — GEN-G3."""
+
+    evidence_id: str
+    claim_id: str
+    experiment_id: str
+    hypothesis_digest: str
+    architecture_family: str
+    ood_domain: str
+    ood_score: float
+    expected_ood_floor: float
+    degradation_delta: float
+    failure_reason: str
+    recorded_at: int
+    epistemic_label: str = "REFUTED"
+    item_kind: Literal["evidence_item"] = "evidence_item"
+    schema_version: str = OOD_FAILURE_EVIDENCE_SCHEMA_VERSION
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Valida e serializa o `OodFailureEvidenceItem` em dicionário canônico JCS."""
+        if self.schema_version != OOD_FAILURE_EVIDENCE_SCHEMA_VERSION:
+            raise GeneralizationGateError(
+                f"schema_version não suportada para OodFailureEvidenceItem: {self.schema_version!r}.",
+                reason="unsupported_ood_failure_evidence_schema",
+            )
+        if self.item_kind != "evidence_item":
+            raise GeneralizationGateError(
+                f"item_kind deve ser 'evidence_item'; recebido {self.item_kind!r}.",
+                reason="invalid_ood_evidence_item_kind",
+            )
+        try:
+            evidence_id = _require_non_empty_str(self.evidence_id, "evidence_id")
+            claim_id = _require_non_empty_str(self.claim_id, "claim_id")
+            experiment_id = _require_non_empty_str(self.experiment_id, "experiment_id")
+            hypothesis_digest = _require_non_zero_sha256_f1(
+                self.hypothesis_digest, "hypothesis_digest"
+            )
+            architecture_family = _require_non_empty_str(
+                self.architecture_family, "architecture_family"
+            ).lower()
+            ood_domain = _require_non_empty_str(self.ood_domain, "ood_domain")
+            failure_reason = _require_non_empty_str(self.failure_reason, "failure_reason")
+            recorded_at = _require_strict_non_neg_int(self.recorded_at, "recorded_at")
+            epistemic_label = _require_non_empty_str(self.epistemic_label, "epistemic_label")
+        except ExperimentContractError as exc:
+            raise GeneralizationGateError(str(exc), reason=exc.reason) from exc
+
+        ood_score = _require_unit_interval_gen(self.ood_score, "ood_score")
+        expected_ood_floor = _require_unit_interval_gen(
+            self.expected_ood_floor, "expected_ood_floor"
+        )
+        degradation_delta = _require_unit_interval_gen(self.degradation_delta, "degradation_delta")
+        return {
+            "architecture_family": architecture_family,
+            "claim_id": claim_id,
+            "degradation_delta": round(degradation_delta, 6),
+            "epistemic_label": epistemic_label,
+            "evidence_id": evidence_id,
+            "expected_ood_floor": round(expected_ood_floor, 6),
+            "experiment_id": experiment_id,
+            "failure_reason": failure_reason,
+            "hypothesis_digest": hypothesis_digest,
+            "item_kind": self.item_kind,
+            "ood_domain": ood_domain,
+            "ood_score": round(ood_score, 6),
+            "recorded_at": recorded_at,
+            "schema_version": self.schema_version,
+        }
+
+    def canonical_digest(self) -> str:
+        """Calcula o digest SHA-256 JCS canônico do `OodFailureEvidenceItem`."""
+        return sha256_jcs_canonical(self.to_canonical_dict())
+
+    def validate(self) -> OodFailureEvidenceItem:
+        """Valida estruturalmente o `OodFailureEvidenceItem` em modo fail-closed."""
+        self.to_canonical_dict()
+        return self
+
+
+class ClaimRegistry:
+    """Registro append-only de evidências de falha OOD (`EvidenceItem`) para auditoria de claims."""
+
+    def __init__(self) -> None:
+        self._items: list[OodFailureEvidenceItem] = []
+        self._digests_by_id: dict[str, str] = {}
+
+    def register_ood_failure(self, item: OodFailureEvidenceItem) -> str:
+        """Registra um `OodFailureEvidenceItem` validado de forma append-only e idempotente."""
+        if not isinstance(item, OodFailureEvidenceItem):
+            raise GeneralizationGateError(
+                "ClaimRegistry aceita apenas instâncias válidas de OodFailureEvidenceItem, "
+                f"recebido {type(item).__name__}.",
+                reason="invalid_ood_failure_evidence_item",
+            )
+        item.validate()
+        digest = item.canonical_digest()
+        existing = self._digests_by_id.get(item.evidence_id)
+        if existing is not None:
+            if existing != digest:
+                raise GeneralizationGateError(
+                    f"Conflito de integridade no ClaimRegistry para evidence_id={item.evidence_id!r}.",
+                    reason="claim_registry_evidence_conflict",
+                )
+            return existing
+        self._items.append(item)
+        self._digests_by_id[item.evidence_id] = digest
+        return digest
+
+    def evidence_for_claim(self, claim_id: str) -> tuple[OodFailureEvidenceItem, ...]:
+        """Retorna todos os `OodFailureEvidenceItem` associados a um `claim_id`."""
+        clean = _require_non_empty_str(claim_id, "claim_id")
+        return tuple(item for item in self._items if item.claim_id.strip() == clean)
+
+    def evidence_for_experiment(self, experiment_id: str) -> tuple[OodFailureEvidenceItem, ...]:
+        """Retorna todos os `OodFailureEvidenceItem` associados a um `experiment_id`."""
+        clean = _require_non_empty_str(experiment_id, "experiment_id")
+        return tuple(item for item in self._items if item.experiment_id.strip() == clean)
+
+    def has_ood_failure_evidence(
+        self,
+        experiment_id: str,
+        *,
+        hypothesis_digest: str | None = None,
+    ) -> bool:
+        """Verifica se há pelo menos um `OodFailureEvidenceItem` registrado para o experimento."""
+        clean_exp = _require_non_empty_str(experiment_id, "experiment_id")
+        expected_digest = (
+            _require_non_zero_sha256_f1(hypothesis_digest, "hypothesis_digest")
+            if hypothesis_digest is not None
+            else None
+        )
+        for item in self._items:
+            if item.experiment_id.strip() != clean_exp:
+                continue
+            if (
+                expected_digest is not None
+                and item.hypothesis_digest.strip().lower() != expected_digest
+            ):
+                continue
+            return True
+        return False
+
+    def all_items(self) -> tuple[OodFailureEvidenceItem, ...]:
+        """Retorna todos os itens de evidência registrados em ordem append-only."""
+        return tuple(self._items)
+
+    def registry_digest(self) -> str:
+        """Retorna o digest SHA-256 JCS canônico do estado completo do ClaimRegistry."""
+        return sha256_jcs_canonical(
+            {
+                "evidence_digests": [item.canonical_digest() for item in self._items],
+                "item_count": len(self._items),
+            }
+        )
+
+
+@dataclass(frozen=True)
+class GrokkingPhasePoint:
+    """Ponto de trajetória de treinamento/validação para auditoria controlada de grokking."""
+
+    step: int
+    train_accuracy: float
+    val_accuracy: float
+    weight_norm: float
+    margin: float
+
+
+@dataclass(frozen=True)
+class GrokkingFamilyRun:
+    """Execução controlada de grokking para uma família arquitetural específica (GEN-G2)."""
+
+    architecture_family: str
+    task_name: str
+    seed: int
+    trajectory: tuple[GrokkingPhasePoint, ...]
+
+
+@dataclass(frozen=True)
+class GrokkingSuiteResult:
+    """Veredito da suíte controlada de grokking para uma família arquitetural (GEN-G2)."""
+
+    architecture_family: str
+    task_name: str
+    seed: int
+    memorization_step: int | None
+    grokking_step: int | None
+    delayed_generalization_detected: bool
+    final_val_accuracy: float
+    final_margin: float
+    final_weight_norm: float
+    passed: bool
+    reasons: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class GeneralizationGateReport:
+    """Relatório consolidado dos gates de generalização GEN-G1..G3."""
+
+    gen_g1_hypothesis_preregistered: bool
+    gen_g2_grokking_verified: bool
+    gen_g3_ood_evidence_compliant: bool
+    promotion_allowed: bool
+    hypothesis_digest: str | None
+    grokking_results: tuple[GrokkingSuiteResult, ...] = ()
+    ood_evidence_items: tuple[OodFailureEvidenceItem, ...] = ()
+    reasons: tuple[str, ...] = ()
+
+
+def validate_generalization_promotion(
+    manifest: ExperimentManifest,
+    *,
+    ood_score: float,
+    expected_ood_floor: float,
+    claim_registry: ClaimRegistry | None = None,
+    grokking_results: Sequence[GrokkingSuiteResult] = (),
+    ood_domain_scores: Mapping[str, float] | None = None,
+    claim_id: str | None = None,
+    recorded_at: int = 0,
+    auto_register_ood_failure: bool = True,
+    require_grokking_results: bool = False,
+    raise_on_failure: bool = True,
+) -> GeneralizationGateReport:
+    """Valida promoção fail-closed sob os gates GEN-G1..G3 com registro automático de falha OOD."""
+    if not isinstance(manifest, ExperimentManifest):
+        raise GeneralizationGateError(
+            "manifest deve ser uma instância válida de ExperimentManifest.",
+            reason="invalid_experiment_manifest",
+        )
+    manifest.validate()
+
+    valid_ood_score = _require_unit_interval_gen(ood_score, "ood_score")
+    valid_ood_floor = _require_unit_interval_gen(expected_ood_floor, "expected_ood_floor")
+    try:
+        valid_recorded_at = _require_strict_non_neg_int(recorded_at, "recorded_at")
+    except ExperimentContractError as exc:
+        raise GeneralizationGateError(str(exc), reason=exc.reason) from exc
+
+    if not isinstance(auto_register_ood_failure, bool):
+        raise GeneralizationGateError(
+            "auto_register_ood_failure deve ser booleano explícito.",
+            reason="invalid_auto_register_ood_failure",
+        )
+    if not isinstance(require_grokking_results, bool):
+        raise GeneralizationGateError(
+            "require_grokking_results deve ser booleano explícito.",
+            reason="invalid_require_grokking_results",
+        )
+    if not isinstance(raise_on_failure, bool):
+        raise GeneralizationGateError(
+            "raise_on_failure deve ser booleano explícito.",
+            reason="invalid_raise_on_failure",
+        )
+
+    results_tuple = tuple(grokking_results)
+    for res in results_tuple:
+        if not isinstance(res, GrokkingSuiteResult):
+            raise GeneralizationGateError(
+                f"grokking_results exige instâncias de GrokkingSuiteResult; recebido {type(res).__name__}.",
+                reason="invalid_grokking_suite_result",
+            )
+
+    # GEN-G1: Hipótese de generalização pré-registrada (margem, norma, geometria de manifold).
+    hypothesis = manifest.generalization_hypothesis
+    if hypothesis is None:
+        report = GeneralizationGateReport(
+            gen_g1_hypothesis_preregistered=False,
+            gen_g2_grokking_verified=False,
+            gen_g3_ood_evidence_compliant=False,
+            promotion_allowed=False,
+            hypothesis_digest=None,
+            grokking_results=results_tuple,
+            ood_evidence_items=(),
+            reasons=("missing_preregistered_generalization_hypothesis",),
+        )
+        if raise_on_failure:
+            raise GeneralizationGateError(
+                "Promoção bloqueada (GEN-G1): GeneralizationHypothesis pré-registrada ausente no ExperimentManifest.",
+                reason="missing_preregistered_generalization_hypothesis",
+            )
+        return report
+
+    hypothesis.validate()
+    hypothesis_digest = hypothesis.canonical_digest()
+    target_family = hypothesis.architecture_family.strip().lower()
+    reasons: list[str] = []
+
+    # GEN-G2: Suíte controlada de grokking por família arquitetural.
+    gen_g2_verified = True
+    if not results_tuple:
+        if require_grokking_results:
+            gen_g2_verified = False
+            reasons.append("grokking_runs_missing")
+    else:
+        family_results = tuple(
+            res for res in results_tuple if res.architecture_family.strip().lower() == target_family
+        )
+        if not family_results:
+            gen_g2_verified = False
+            reasons.append("grokking_family_mismatch")
+        elif any(
+            (not res.passed)
+            or (not res.delayed_generalization_detected)
+            or (res.final_val_accuracy < hypothesis.min_grokking_eval_accuracy)
+            or (res.final_margin < hypothesis.margin_bound)
+            or (res.final_weight_norm > hypothesis.norm_bound)
+            for res in family_results
+        ):
+            gen_g2_verified = False
+            reasons.append("grokking_suite_failed")
+
+    # GEN-G3: Detecção de falha OOD e registro automático como OodFailureEvidenceItem no ClaimRegistry.
+    ood_failures: list[tuple[str, float, float, str]] = []
+    if ood_domain_scores is not None:
+        if not isinstance(ood_domain_scores, Mapping):
+            raise GeneralizationGateError(
+                "ood_domain_scores deve ser um mapeamento domínio -> pontuação OOD.",
+                reason="invalid_ood_domain_scores",
+            )
+        for raw_domain in sorted(ood_domain_scores.keys()):
+            domain = _require_non_empty_str(raw_domain, "ood_domain")
+            domain_score = _require_unit_interval_gen(
+                ood_domain_scores[raw_domain], f"ood_domain_scores.{domain}"
+            )
+            delta = round(max(0.0, valid_ood_floor - domain_score), 6)
+            if domain_score < valid_ood_floor or delta > hypothesis.max_ood_degradation:
+                ood_failures.append((domain, domain_score, delta, "ood_domain_below_floor"))
+
+    agg_delta = round(max(0.0, valid_ood_floor - valid_ood_score), 6)
+    if valid_ood_score < valid_ood_floor or agg_delta > hypothesis.max_ood_degradation:
+        ood_failures.append(("aggregate_ood", valid_ood_score, agg_delta, "ood_score_below_floor"))
+
+    registered_items: list[OodFailureEvidenceItem] = []
+    gen_g3_compliant = True
+    effective_claim_id = (
+        _require_non_empty_str(claim_id, "claim_id")
+        if claim_id is not None
+        else f"claim:{manifest.experiment_id.strip()}:{hypothesis.hypothesis_id.strip()}"
+    )
+
+    if ood_failures:
+        gen_g3_compliant = False
+        if claim_registry is None:
+            reasons.append("missing_claim_registry_for_ood_failure")
+            reasons.append("ood_failure_blocks_promotion")
+        else:
+            if not isinstance(claim_registry, ClaimRegistry):
+                raise GeneralizationGateError(
+                    "claim_registry deve ser uma instância válida de ClaimRegistry.",
+                    reason="invalid_claim_registry",
+                )
+            if auto_register_ood_failure:
+                for domain, score, delta, fail_reason in ood_failures:
+                    ev_seed = sha256_jcs_canonical(
+                        {
+                            "architecture_family": target_family,
+                            "claim_id": effective_claim_id,
+                            "experiment_id": manifest.experiment_id.strip(),
+                            "hypothesis_digest": hypothesis_digest,
+                            "ood_domain": domain,
+                            "ood_score": round(score, 6),
+                            "recorded_at": valid_recorded_at,
+                        }
+                    )
+                    item = OodFailureEvidenceItem(
+                        evidence_id=f"ev-ood-{ev_seed[:16]}",
+                        claim_id=effective_claim_id,
+                        experiment_id=manifest.experiment_id.strip(),
+                        hypothesis_digest=hypothesis_digest,
+                        architecture_family=target_family,
+                        ood_domain=domain,
+                        ood_score=score,
+                        expected_ood_floor=valid_ood_floor,
+                        degradation_delta=delta,
+                        failure_reason=fail_reason,
+                        recorded_at=valid_recorded_at,
+                    )
+                    claim_registry.register_ood_failure(item)
+                    registered_items.append(item)
+                reasons.append("ood_failure_blocks_promotion")
+            else:
+                has_registered = claim_registry.has_ood_failure_evidence(
+                    manifest.experiment_id.strip(),
+                    hypothesis_digest=hypothesis_digest,
+                )
+                if not has_registered:
+                    reasons.append("missing_ood_failure_evidence_in_claim_registry")
+                else:
+                    registered_items.extend(
+                        claim_registry.evidence_for_experiment(manifest.experiment_id.strip())
+                    )
+                reasons.append("ood_failure_blocks_promotion")
+
+    dedup_reasons = tuple(dict.fromkeys(reasons))
+    promotion_allowed = gen_g2_verified and gen_g3_compliant and not dedup_reasons
+    report = GeneralizationGateReport(
+        gen_g1_hypothesis_preregistered=True,
+        gen_g2_grokking_verified=gen_g2_verified,
+        gen_g3_ood_evidence_compliant=gen_g3_compliant,
+        promotion_allowed=promotion_allowed,
+        hypothesis_digest=hypothesis_digest,
+        grokking_results=results_tuple,
+        ood_evidence_items=tuple(registered_items),
+        reasons=dedup_reasons,
+    )
+    if not promotion_allowed and raise_on_failure:
+        primary_reason = dedup_reasons[0] if dedup_reasons else "generalization_gate_failed"
+        raise GeneralizationGateError(
+            f"Promoção bloqueada pelos gates de generalização GEN-G1..G3: {', '.join(dedup_reasons)}.",
+            reason=primary_reason,
+        )
+    return report
+
+
 __all__ = [
     "ALLOWED_BENCHMARK_OVERLAP_IMPACTS",
     "ALLOWED_CONSENT_STATUSES",
@@ -5934,6 +6515,8 @@ __all__ = [
     "FINETUNING_DATASET_MANIFEST_SCHEMA_VERSION",
     "FORBIDDEN_AUTO_GRANT_AUTHORITIES",
     "FORBIDDEN_PROVENANCE_LICENSES",
+    "GENERALIZATION_GATE_REASONS",
+    "GENERALIZATION_HYPOTHESIS_SCHEMA_VERSION",
     "GLOBAL_AGI_CLAIM_SCOPE",
     "HARNESS_ATTRIBUTION_SCHEMA_VERSION",
     "HARNESS_EVOLUTION_CONTRACT_SCHEMA_VERSION",
@@ -5947,6 +6530,7 @@ __all__ = [
     "JCS_MAX_SAFE_INT",
     "LOWER_IS_BETTER_BASELINE_METRICS",
     "MIN_HARNESS_CONTRAST_SEEDS",
+    "OOD_FAILURE_EVIDENCE_SCHEMA_VERSION",
     "PREREG_JCS_GOLDEN_VECTOR_SCHEMA_VERSION",
     "PREREG_SIGNATURE_DOMAIN",
     "PREREG_VIOLATION_REASONS",
@@ -5964,6 +6548,7 @@ __all__ = [
     "ActorIdentity",
     "AdversarialPreregProbe",
     "ArtifactKind",
+    "ClaimRegistry",
     "CodeIdentity",
     "CognitivePreregContract",
     "ContaminationFilterSpec",
@@ -5982,6 +6567,12 @@ __all__ = [
     "FineTuningMethod",
     "ForecastRecord",
     "FrozenBpeTokenizerSpec",
+    "GeneralizationGateError",
+    "GeneralizationGateReport",
+    "GeneralizationHypothesis",
+    "GrokkingFamilyRun",
+    "GrokkingPhasePoint",
+    "GrokkingSuiteResult",
     "HarnessAttributionError",
     "HarnessAttributionLabel",
     "HarnessAttributionSummary",
@@ -5999,6 +6590,7 @@ __all__ = [
     "MeasurementRecord",
     "MinHashLshConfig",
     "ModelIdentity",
+    "OodFailureEvidenceItem",
     "OperationalLimits",
     "PairedContrastEvidence",
     "PosthocMetricRedefinitionError",
@@ -6035,6 +6627,7 @@ __all__ = [
     "transition_task_state",
     "validate_criteria_integrity",
     "validate_finetuning_dataset_contamination",
+    "validate_generalization_promotion",
     "validate_gpai_training_data_provenance",
     "validate_pretraining_data_contract",
     "validate_seed_completeness",

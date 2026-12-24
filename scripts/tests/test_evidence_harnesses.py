@@ -721,6 +721,103 @@ class SourceManifestMetadataTests(unittest.TestCase):
     def test_prunes_ephemeral_caches_and_verifies_clean(self) -> None:
         test_source_manifest_prunes_ephemeral_caches_and_verifies_clean()
 
+    def test_softspace2_scoped_manifest_enforces_closed_set_fail_closed(self) -> None:
+        """Teste adversarial (`SS-I18` / `SS-I19`): `--scope softspace2` impõe conjunto fechado."""
+        import contextlib
+        import io
+
+        import source_manifest as sm
+
+        expected_files = (
+            "architecture-registry.toml",
+            "cognition/arkhe-runtime/arkhe_runtime/episodic_memory.py",
+            "cognition/arkhe-runtime/arkhe_runtime/softspace2_governance.py",
+            "cognition/arkhe-runtime/arkhe_runtime/softspace2_kv_lifecycle.py",
+            "cognition/arkhe-runtime/arkhe_runtime/softspace2_phase0.py",
+            "docs/contracts/SOFTSPACE2-CORE-CONTRACT.md",
+            "evidence/arkhe-wormgraph/src/akg_mmr.rs",
+            "formal/spec/Softspace2KvLifecycle.cfg",
+            "formal/spec/Softspace2KvLifecycle.tla",
+            "scripts/source_manifest.py",
+            "scripts/verify_softspace2_contract.py",
+        )
+        self.assertEqual(sm.SOFTSPACE2_SCOPED_FILES, expected_files)
+        self.assertEqual(
+            sm.SOFTSPACE2_MANIFEST_REL_PATH, "docs/contracts/SOFTSPACE2-MANIFEST.sha256"
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            workspace = Path(td) / "workspace"
+            for rel_path in sm.SOFTSPACE2_SCOPED_FILES:
+                target = workspace / rel_path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(f"conteudo canonico: {rel_path}\n", encoding="utf-8")
+
+            # Sem manifesto selado -> falha fechada
+            with self.assertRaises(SystemExit) as missing_manifest_ctx:
+                sm.main(["--root", str(workspace), "--scope", "softspace2", "--emit-metadata"])
+            self.assertIn("FAIL manifest_file_not_found", str(missing_manifest_ctx.exception))
+
+            # Escreve e verifica manifesto escopado emitindo metadados CLASSICAL_ED25519
+            stdout_buf = io.StringIO()
+            stderr_buf = io.StringIO()
+            with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+                sm.main(
+                    [
+                        "--root",
+                        str(workspace),
+                        "--scope",
+                        "softspace2",
+                        "--write",
+                        "--emit-metadata",
+                    ]
+                )
+            manifest_file = workspace / sm.SOFTSPACE2_MANIFEST_REL_PATH
+            self.assertTrue(manifest_file.is_file())
+            payload = json.loads(stdout_buf.getvalue())
+            self.assertEqual(payload["signature_label"], "CLASSICAL_ED25519")
+            self.assertEqual(payload["algorithm"], "ed25519")
+            self.assertFalse(payload["claimed_pqc"])
+            self.assertEqual(payload["manifest_digest_sha256"], sm.digest(manifest_file))
+
+            original_manifest = manifest_file.read_text(encoding="utf-8")
+
+            # 1. Adulteração em um arquivo canônico deve falhar fechado
+            tampered_rel = "formal/spec/Softspace2KvLifecycle.cfg"
+            tampered_path = workspace / tampered_rel
+            original_content = tampered_path.read_text(encoding="utf-8")
+            tampered_path.write_text("adulterado\n", encoding="utf-8")
+            with self.assertRaises(SystemExit) as tamper_ctx:
+                sm.main(["--root", str(workspace), "--scope", "softspace2", "--emit-metadata"])
+            self.assertIn("FAIL source identity: " + tampered_rel, str(tamper_ctx.exception))
+            tampered_path.write_text(original_content, encoding="utf-8")
+
+            # 2. Arquivo canônico ausente no manifesto deve falhar fechado
+            lines = original_manifest.splitlines()
+            manifest_file.write_text("\n".join(lines[:-1]) + "\n", encoding="utf-8")
+            with self.assertRaises(SystemExit) as missing_entry_ctx:
+                sm.main(["--root", str(workspace), "--scope", "softspace2", "--emit-metadata"])
+            self.assertIn("FAIL missing scoped manifest entries", str(missing_entry_ctx.exception))
+
+            # 3. Arquivo extra não autorizado no manifesto deve falhar fechado
+            extra_file = workspace / "docs/contracts/extra.txt"
+            extra_file.write_text("extra\n", encoding="utf-8")
+            manifest_file.write_text(
+                original_manifest + f"{sm.digest(extra_file)}  docs/contracts/extra.txt\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(SystemExit) as extra_entry_ctx:
+                sm.main(["--root", str(workspace), "--scope", "softspace2", "--emit-metadata"])
+            self.assertIn("FAIL unexpected scoped manifest entries", str(extra_entry_ctx.exception))
+
+            # 4. Restaura manifesto original e confirma verificação limpa
+            manifest_file.write_text(original_manifest, encoding="utf-8")
+            verify_out = io.StringIO()
+            verify_err = io.StringIO()
+            with contextlib.redirect_stdout(verify_out), contextlib.redirect_stderr(verify_err):
+                sm.main(["--root", str(workspace), "--scope", "softspace2", "--emit-metadata"])
+            self.assertEqual(json.loads(verify_out.getvalue()), payload)
+
 
 def test_source_manifest_prunes_ephemeral_caches_and_verifies_clean() -> None:
     """Teste consumidor (SS-I18 / OD-18): ignora caches efêmeros no manifesto e verifica limpo."""

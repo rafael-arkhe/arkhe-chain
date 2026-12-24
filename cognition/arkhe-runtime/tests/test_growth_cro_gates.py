@@ -10,11 +10,13 @@ Cobre os invariantes `M-S1`–`M-S4`, `M-S15`–`M-S18` e `M-S26`–`M-S28`:
 from __future__ import annotations
 
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 from arkhe_runtime.growth_cro_gates import (
     MAX_PMF_ANNUAL_CHURN_RATE,
     MAX_PMF_MONTHLY_CHURN_RATE,
+    REVENUE_GATE_CATALOG,
     AbExperimentGate,
     AbExperimentObservation,
     AbExperimentSpec,
@@ -23,13 +25,25 @@ from arkhe_runtime.growth_cro_gates import (
     CapiDedupStatus,
     CapiEventEnvelope,
     CapiSourceChannel,
+    DiscoveryIcpSpec,
     GrowthCroGateError,
     GtmMotion,
+    GtmMotionDeclaration,
+    MvpKillCriteriaSpec,
     PmfDiscoveryGate,
     PmfGateEvidence,
     PmfGateStatus,
+    RevenueGateId,
     UtmAttributionSanitizer,
+    VersionedInstrumentationSpec,
     compute_fixed_horizon_sample_size,
+    compute_z_scores_from_alpha_power,
+    get_revenue_gate_descriptor,
+    validate_discovery_icp,
+    validate_gtm_motion_declaration,
+    validate_instrumentation_evolution,
+    validate_mvp_kill_criteria,
+    validate_versioned_instrumentation,
 )
 
 
@@ -406,3 +420,168 @@ def test_utm_attribution_strips_pii() -> None:
     assert "123.456.789-01" not in (url_result.sanitized_url or "")
     assert "98765-4321" not in (url_result.sanitized_url or "")
     assert "#fragment" in url_result.stripped_keys
+
+
+def test_growth_gates_canonical_single_source() -> None:
+    """Garante fonte única (sem growth_experimentation.py/flags.rs), S-G1..S-G15, M-S5..M-S10 e z_beta."""
+    repo_root = Path(__file__).resolve().parents[3]
+    assert not (
+        repo_root / "python/arkhe-validators/src/arkhe_validators/growth_experimentation.py"
+    ).exists(), "módulo duplicado growth_experimentation.py não pode existir"
+    assert not (repo_root / "p2p/arkhe-p2p-test/src/flags.rs").exists(), (
+        "módulo duplicado p2p/arkhe-p2p-test/src/flags.rs não pode existir"
+    )
+
+    # 1. Catálogo canônico S-G1..S-G15 completo e rastreável
+    assert len(RevenueGateId) == 15
+    assert len(REVENUE_GATE_CATALOG) == 15
+    for idx, gate_id in enumerate(RevenueGateId, start=1):
+        assert gate_id.value == f"S-G{idx}"
+        desc = get_revenue_gate_descriptor(gate_id)
+        assert desc.gate_id is gate_id
+        assert desc.invariants
+        assert "::" in desc.consumer_test
+
+    # 2. Caso migrado de z_beta via alpha/power (baseline=0.10, mde=0.05, alpha=0.05, power=0.80 -> n=686)
+    z_alpha, z_beta = compute_z_scores_from_alpha_power(alpha=0.05, power=0.80)
+    assert z_alpha > Decimal("1.9599")
+    assert z_beta > Decimal("0.8416")
+    spec_from_power = AbExperimentSpec.from_alpha_power(
+        experiment_id="exp-checkout-2026-q4",
+        baseline_rate=Decimal("0.10"),
+        minimum_detectable_effect=Decimal("0.05"),
+        alpha=Decimal("0.05"),
+        power=Decimal("0.80"),
+    )
+    assert spec_from_power.fixed_horizon_n == 686
+
+    with pytest.raises(GrowthCroGateError) as power_err:
+        compute_z_scores_from_alpha_power(alpha=0.05, power=0.50)
+    assert power_err.value.invariant == "M-S16"
+
+    # 3. M-S5..M-S10 fail-closed
+    mvp_ok = MvpKillCriteriaSpec(
+        experiment_id="mvp-01",
+        hypothesis="Fluxo self-serve reduz tempo de ativação",
+        kill_metric_name="d7_activation",
+        kill_threshold_bps=2_500,
+        observed_metric_bps=3_000,
+        evaluation_window_days=14,
+        elapsed_days=14,
+        kill_or_pivot_executed=False,
+    )
+    validate_mvp_kill_criteria(mvp_ok)
+    with pytest.raises(GrowthCroGateError) as ms5_err:
+        validate_mvp_kill_criteria(
+            MvpKillCriteriaSpec(
+                experiment_id="mvp-01",
+                hypothesis="Fluxo self-serve reduz tempo de ativação",
+                kill_metric_name="d7_activation",
+                kill_threshold_bps=2_500,
+                observed_metric_bps=1_200,
+                evaluation_window_days=14,
+                elapsed_days=14,
+                kill_or_pivot_executed=False,
+            )
+        )
+    assert ms5_err.value.invariant == "M-S5"
+
+    validate_discovery_icp(
+        DiscoveryIcpSpec(
+            icp_segment_id="enterprise-ai-compliance",
+            problem_statement="Auditoria de recibos de inferência",
+            primary_interviews_count=6,
+            willingness_to_pay_evidence_count=3,
+        )
+    )
+    with pytest.raises(GrowthCroGateError) as ms6_err:
+        validate_discovery_icp(
+            DiscoveryIcpSpec(
+                icp_segment_id="enterprise-ai-compliance",
+                problem_statement="Auditoria de recibos de inferência",
+                primary_interviews_count=2,
+                willingness_to_pay_evidence_count=3,
+            )
+        )
+    assert ms6_err.value.invariant == "M-S6"
+
+    validate_gtm_motion_declaration(
+        GtmMotionDeclaration(
+            motion=GtmMotion.PLG,
+            self_serve_activation_enabled=True,
+            sales_playbook_ref=None,
+            target_acv_minor=360_000,
+            observed_cohort_size=30,
+            observed_activation_rate_bps=2_800,
+        )
+    )
+    with pytest.raises(GrowthCroGateError) as ms7_err:
+        validate_gtm_motion_declaration(
+            GtmMotionDeclaration(
+                motion=None,
+                self_serve_activation_enabled=True,
+                sales_playbook_ref=None,
+                target_acv_minor=360_000,
+                observed_cohort_size=30,
+                observed_activation_rate_bps=2_800,
+            )
+        )
+    assert ms7_err.value.invariant == "M-S7"
+
+    with pytest.raises(GrowthCroGateError) as ms8_err:
+        validate_gtm_motion_declaration(
+            GtmMotionDeclaration(
+                motion=GtmMotion.SLG,
+                self_serve_activation_enabled=False,
+                sales_playbook_ref="docs/playbooks/slg-v1.md",
+                target_acv_minor=1_200_000,
+                observed_cohort_size=5,
+                observed_activation_rate_bps=2_500,
+                min_cohort_size=20,
+            )
+        )
+    assert ms8_err.value.invariant == "M-S8"
+
+    v1 = VersionedInstrumentationSpec(
+        event_name="checkout_completed",
+        schema_version="v1.0.0",
+        owner="time-growth@arkhe.cloud",
+        required_fields=frozenset({"event_id", "plan_tier", "currency"}),
+        pii_scrubbed=True,
+    )
+    validate_versioned_instrumentation(v1)
+    with pytest.raises(GrowthCroGateError) as ms9_err:
+        validate_versioned_instrumentation(
+            VersionedInstrumentationSpec(
+                event_name="checkout_completed",
+                schema_version="v1.0.0",
+                owner="time-growth@arkhe.cloud",
+                required_fields=frozenset({"event_id", "cpf"}),
+                pii_scrubbed=True,
+            )
+        )
+    assert ms9_err.value.invariant == "M-S9"
+
+    with pytest.raises(GrowthCroGateError) as ms10_err:
+        validate_instrumentation_evolution(
+            v1,
+            VersionedInstrumentationSpec(
+                event_name="checkout_completed",
+                schema_version="v1.0.0",
+                owner="time-growth@arkhe.cloud",
+                required_fields=frozenset({"event_id", "plan_tier", "currency", "cohort_id"}),
+                pii_scrubbed=True,
+            ),
+        )
+    assert ms10_err.value.invariant == "M-S10"
+
+    validate_instrumentation_evolution(
+        v1,
+        VersionedInstrumentationSpec(
+            event_name="checkout_completed",
+            schema_version="v1.1.0",
+            owner="time-growth@arkhe.cloud",
+            required_fields=frozenset({"event_id", "plan_tier", "currency", "cohort_id"}),
+            pii_scrubbed=True,
+        ),
+    )
