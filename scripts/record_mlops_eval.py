@@ -99,6 +99,83 @@ _ALLOWED_ENVELOPE_FIELDS: frozenset[str] = frozenset(
     }
 )
 
+_ALLOWED_ALGORITHM_CARD_FIELDS: frozenset[str] = frozenset(
+    {
+        "algorithm_id",
+        "family",
+        "problem_class",
+        "inductive_bias",
+        "invariant_derivation",
+        "failure_modes",
+        "adversarial_test",
+        "impossibility_bound",
+        "admission_gate",
+        "name",
+        "evidence_digests",
+        "formal_proof_digest",
+        "schema_version",
+        "epistemic_state",
+    }
+)
+
+_ALLOWED_ADVERSARIAL_TEST_FIELDS: frozenset[str] = frozenset(
+    {
+        "test_name",
+        "mechanism_removed",
+        "expected_failure",
+    }
+)
+
+_ALLOWED_IMPOSSIBILITY_BOUND_FIELDS: frozenset[str] = frozenset(
+    {
+        "kind",
+        "statement",
+        "sample_complexity_condition",
+        "min_samples_n",
+    }
+)
+
+_ALLOWED_CALIBRATION_EVIDENCE_FIELDS: frozenset[str] = frozenset(
+    {
+        "confidences",
+        "outcomes",
+        "abstained",
+        "ece_spec",
+        "calibration_nonconformity_scores",
+        "eval_nonconformity_scores",
+        "calibration_likelihood_weights",
+        "eval_likelihood_weights",
+        "baseline_nonconformity_scores",
+        "conformal_spec",
+        "observed_drift_psi",
+        "reported_ece",
+    }
+)
+
+_ALLOWED_ECE_SPEC_FIELDS: frozenset[str] = frozenset(
+    {
+        "num_bins",
+        "strategy",
+        "max_ece",
+        "self_report_tolerance",
+        "min_samples",
+    }
+)
+
+_ALLOWED_CONFORMAL_SPEC_FIELDS: frozenset[str] = frozenset(
+    {
+        "alpha",
+        "coverage_margin",
+        "method",
+        "shift_kind",
+        "split_name",
+        "min_calibration_samples",
+        "min_eval_samples",
+        "max_weight_ratio",
+        "require_comparable_baseline",
+    }
+)
+
 
 def build_parser() -> argparse.ArgumentParser:
     """Constrói o parser CLI canônico (`--receipt`, `--envelope`, `--ledger`)."""

@@ -1973,3 +1973,379 @@ def test_mlops_drift_gate_enforces_algorithm_card_ece_conformal_and_derives_epis
     )
     assert proc_bad_card.returncode == 1
     assert "FAIL_CLOSED:" in proc_bad_card.stderr
+
+
+def test_mlops_eval_digest_uses_nfc_jcs_canonicalization(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Valida canonicalização UTF-8 -> NFC -> JCS e rejeição fail-closed de NaN/Infinity."""
+    import os
+    import subprocess
+
+    from arkhe_runtime import mlops_tracking
+    from arkhe_runtime.eval_receipt import generate_evaluator_keypair
+    from arkhe_runtime.eval_runner import evaluate_checkpoints_and_sign
+    from arkhe_runtime.experiment_contract import sha256_jcs_canonical
+
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+
+    # 1. `_canonical_json_bytes` duplicado não deve mais existir em `mlops_tracking`.
+    assert not hasattr(mlops_tracking, "_canonical_json_bytes"), (
+        "Função duplicada _canonical_json_bytes deve ser removida de mlops_tracking.py"
+    )
+
+    # 2. Chaves Unicode NFD vs. NFC ("e\u0301" vs "\u00e9") produzem o mesmo digest SHA-256 JCS
+    # em `compute_dvc_manifest_sha256` e `EvalRunRecord.compute_record_digest`.
+    artifact_digest = _hex64("a")
+    nfd_key = "caf\u0065\u0301.parquet"
+    nfc_key = "caf\u00e9.parquet"
+    assert nfd_key != nfc_key
+
+    dvc_digest_nfd = compute_dvc_manifest_sha256(DVC_CONFIG_PATH, {nfd_key: artifact_digest})
+    dvc_digest_nfc = compute_dvc_manifest_sha256(DVC_CONFIG_PATH, {nfc_key: artifact_digest})
+    assert dvc_digest_nfd == dvc_digest_nfc
+
+    # Colisão de chaves equivalentes em NFC falha fechado (ValueError / ExperimentContractError).
+    with pytest.raises(ValueError):
+        compute_dvc_manifest_sha256(
+            DVC_CONFIG_PATH,
+            {nfd_key: artifact_digest, nfc_key: _hex64("b")},
+        )
+
+    # NaN / Infinity falham fechado em `compute_dvc_manifest_sha256` e `sha256_jcs_canonical`.
+    for bad_num in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            compute_dvc_manifest_sha256(DVC_CONFIG_PATH, {"artifact": bad_num})  # type: ignore[dict-item]
+        with pytest.raises(ValueError):
+            sha256_jcs_canonical({"metric": bad_num})
+
+    # EvalRunRecord usa SHA-256 JCS com equivalência NFD vs. NFC.
+    manifest = _sample_model_manifest()
+    rec_nfd = EvalRunRecord.from_model_manifest(
+        run_id="jcs-nfc-run-001",
+        experiment_name="arkhe-jcs-nfc",
+        commit_sha=COMMIT_SHA,
+        manifest=manifest,
+        params={"chave_\u0065\u0301": "valor_\u0065\u0301"},
+        metrics={"latency_p99_ms": 40.0, "embedding_drift_psi": 0.05},
+        recorded_at=RECORDED_AT,
+    )
+    rec_nfc = EvalRunRecord.from_model_manifest(
+        run_id="jcs-nfc-run-001",
+        experiment_name="arkhe-jcs-nfc",
+        commit_sha=COMMIT_SHA,
+        manifest=manifest,
+        params={"chave_\u00e9": "valor_\u00e9"},
+        metrics={"latency_p99_ms": 40.0, "embedding_drift_psi": 0.05},
+        recorded_at=RECORDED_AT,
+    )
+    assert rec_nfd.compute_record_digest() == rec_nfc.compute_record_digest()
+    assert rec_nfd.compute_record_digest() == sha256_jcs_canonical(rec_nfd.to_canonical_dict())
+
+    # 3. Fluxo CLI `scripts/record_mlops_eval.py`: saída canônica JCS (NFC) e rejeição de NaN/Inf.
+    cli_script_path = REPO_ROOT / "scripts" / "record_mlops_eval.py"
+    eval_priv_hex, eval_pub_hex = generate_evaluator_keypair()
+    receipt = evaluate_checkpoints_and_sign(
+        parent_checkpoint={"weights": [1.0, -2.0, 0.5, 0.25]},
+        candidate_checkpoint={"weights": [1.02, -2.0, 0.5, 0.25]},
+        heldout_suite={
+            "suite_id": "heldout-jcs-cli-v1",
+            "probes": [
+                {"input": [1.0, 0.0, 0.0, 0.0], "target": 1.0},
+                {"input": [0.0, 1.0, 0.0, 0.0], "target": -2.0},
+                {"input": [0.0, 0.0, 1.0, 0.0], "target": 0.5},
+                {"input": [0.0, 0.0, 0.0, 1.0], "target": 0.25},
+            ],
+        },
+        private_key_hex=eval_priv_hex,
+        evaluator_key_id="eval-kms-jcs-cli",
+        receipt_id="eval-jcs-cli-2026-001",
+        issued_at=RECORDED_AT + 20,
+    )
+
+    cli_receipt_path = tmp_path / "jcs_cli_receipt.json"
+    cli_receipt_path.write_text(
+        json.dumps(
+            {
+                "receipt": receipt.to_dict(),
+                "receipt_hash": receipt.receipt_hash(),
+                "metrics": {"latency_p99_ms": 45.0, "embedding_drift_psi": 0.04},
+            },
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+    cli_envelope_path = tmp_path / "jcs_cli_envelope.json"
+    cli_envelope_path.write_text(
+        json.dumps(
+            {"max_latency_p99_ms": 95.0, "max_embedding_drift_psi": 0.20},
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+
+    cli_env = dict(os.environ)
+    cli_env.pop("MLFLOW_TRACKING_URI", None)
+
+    verdict_out_nfd = tmp_path / "verdict_nfd.json"
+    verdict_out_nfc = tmp_path / "verdict_nfc.json"
+    proc_nfd = subprocess.run(
+        [
+            sys.executable,
+            str(cli_script_path),
+            "--receipt",
+            str(cli_receipt_path),
+            "--envelope",
+            str(cli_envelope_path),
+            "--ledger",
+            str(tmp_path / "ledger_nfd.jsonl"),
+            "--experiment-name",
+            "exp-caf\u0065\u0301",
+            "--commit-sha",
+            COMMIT_SHA,
+            "--trusted-pubkey",
+            eval_pub_hex,
+            "--verdict-out",
+            str(verdict_out_nfd),
+        ],
+        capture_output=True,
+        text=True,
+        env=cli_env,
+        check=False,
+    )
+    proc_nfc = subprocess.run(
+        [
+            sys.executable,
+            str(cli_script_path),
+            "--receipt",
+            str(cli_receipt_path),
+            "--envelope",
+            str(cli_envelope_path),
+            "--ledger",
+            str(tmp_path / "ledger_nfc.jsonl"),
+            "--experiment-name",
+            "exp-caf\u00e9",
+            "--commit-sha",
+            COMMIT_SHA,
+            "--trusted-pubkey",
+            eval_pub_hex,
+            "--verdict-out",
+            str(verdict_out_nfc),
+        ],
+        capture_output=True,
+        text=True,
+        env=cli_env,
+        check=False,
+    )
+    assert proc_nfd.returncode == 0, proc_nfd.stderr
+    assert proc_nfc.returncode == 0, proc_nfc.stderr
+    summary_nfd = json.loads(proc_nfd.stdout)
+    summary_nfc = json.loads(proc_nfc.stdout)
+    assert summary_nfd["record_digest"] == summary_nfc["record_digest"]
+    assert summary_nfd["verdict_digest"] == sha256_jcs_canonical(summary_nfd["verdict"])
+    assert verdict_out_nfd.read_text(encoding="utf-8").strip().startswith("{")
+
+    # NaN / Infinity em --metrics-json falha fechado na CLI com código 1.
+    for bad_token in ("NaN", "Infinity", "-Infinity"):
+        bad_metrics_path = tmp_path / f"bad_metrics_{bad_token}.json"
+        bad_metrics_path.write_text(
+            f'{{"latency_p99_ms": {bad_token}, "embedding_drift_psi": 0.05}}\n',
+            encoding="utf-8",
+        )
+        proc_bad = subprocess.run(
+            [
+                sys.executable,
+                str(cli_script_path),
+                "--receipt",
+                str(cli_receipt_path),
+                "--envelope",
+                str(cli_envelope_path),
+                "--ledger",
+                str(tmp_path / f"ledger_bad_{bad_token}.jsonl"),
+                "--commit-sha",
+                COMMIT_SHA,
+                "--trusted-pubkey",
+                eval_pub_hex,
+                "--metrics-json",
+                str(bad_metrics_path),
+            ],
+            capture_output=True,
+            text=True,
+            env=cli_env,
+            check=False,
+        )
+        assert proc_bad.returncode == 1
+        assert "FAIL_CLOSED:" in proc_bad.stderr
+
+
+def test_record_mlops_eval_rejects_unknown_keys_in_algorithm_card_and_calibration(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rejeita chaves desconhecidas/placeholders na raiz e subobjetos de AlgorithmCard e CalibrationShiftEvidence."""
+    import copy
+    import os
+    import subprocess
+
+    from arkhe_runtime.aaca_algorithm_card import build_canonical_competence_graph
+    from arkhe_runtime.eval_receipt import generate_evaluator_keypair
+    from arkhe_runtime.eval_runner import evaluate_checkpoints_and_sign
+
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+    cli_script_path = REPO_ROOT / "scripts" / "record_mlops_eval.py"
+
+    eval_priv_hex, eval_pub_hex = generate_evaluator_keypair()
+    receipt = evaluate_checkpoints_and_sign(
+        parent_checkpoint={"weights": [1.0, -2.0, 0.5, 0.25]},
+        candidate_checkpoint={"weights": [1.02, -2.0, 0.5, 0.25]},
+        heldout_suite={
+            "suite_id": "heldout-closed-schema-v1",
+            "probes": [
+                {"input": [1.0, 0.0, 0.0, 0.0], "target": 1.0},
+                {"input": [0.0, 1.0, 0.0, 0.0], "target": -2.0},
+                {"input": [0.0, 0.0, 1.0, 0.0], "target": 0.5},
+                {"input": [0.0, 0.0, 0.0, 1.0], "target": 0.25},
+            ],
+        },
+        private_key_hex=eval_priv_hex,
+        evaluator_key_id="eval-kms-closed-schema",
+        receipt_id="eval-closed-schema-2026-001",
+        issued_at=RECORDED_AT + 30,
+    )
+
+    cli_receipt_path = tmp_path / "closed_schema_receipt.json"
+    cli_receipt_path.write_text(
+        json.dumps(
+            {
+                "receipt": receipt.to_dict(),
+                "receipt_hash": receipt.receipt_hash(),
+                "metrics": {"latency_p99_ms": 50.0, "embedding_drift_psi": 0.05},
+            },
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+    cli_envelope_path = tmp_path / "closed_schema_envelope.json"
+    cli_envelope_path.write_text(
+        json.dumps(
+            {
+                "max_latency_p99_ms": 95.0,
+                "max_embedding_drift_psi": 0.20,
+                "max_ece": 0.08,
+                "min_conformal_coverage_under_shift": 0.85,
+                "require_algorithm_card_digest": True,
+            },
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+
+    base_card = replace(
+        build_canonical_competence_graph().card_by_id("A3"),
+        evidence_digests=(_hex64("c"),),
+    ).to_canonical_dict()
+    valid_card_path = tmp_path / "valid_card.json"
+    valid_card_path.write_text(json.dumps(base_card, sort_keys=True), encoding="utf-8")
+
+    base_cal: dict[str, Any] = {
+        "confidences": [0.95, 0.95, 0.95, 0.95, 0.95, 0.95, 0.95, 0.95, 0.95, 0.05],
+        "outcomes": [True, True, True, True, True, True, True, True, True, False],
+        "ece_spec": {
+            "num_bins": 5,
+            "strategy": "uniform",
+            "max_ece": 0.10,
+        },
+        "calibration_nonconformity_scores": [0.05, 0.08, 0.10, 0.12, 0.15, 0.18, 0.20, 0.22, 0.25, 0.30],
+        "eval_nonconformity_scores": [0.06, 0.09, 0.11, 0.14, 0.17, 0.19, 0.21, 0.23, 0.24, 0.26],
+        "calibration_likelihood_weights": [1.0] * 10,
+        "eval_likelihood_weights": [1.0] * 10,
+        "baseline_nonconformity_scores": [0.05, 0.09, 0.11, 0.13, 0.16, 0.19, 0.20, 0.22, 0.24, 0.25],
+        "conformal_spec": {
+            "alpha": 0.10,
+            "coverage_margin": 0.05,
+            "method": "weighted",
+            "shift_kind": "covariate_shift",
+        },
+        "observed_drift_psi": 0.05,
+    }
+    valid_cal_path = tmp_path / "valid_cal.json"
+    valid_cal_path.write_text(json.dumps(base_cal, sort_keys=True), encoding="utf-8")
+
+    cli_env = dict(os.environ)
+    cli_env.pop("MLFLOW_TRACKING_URI", None)
+
+    def _run_cli(card_path: Path, cal_path: Path, case_name: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                sys.executable,
+                str(cli_script_path),
+                "--receipt",
+                str(cli_receipt_path),
+                "--envelope",
+                str(cli_envelope_path),
+                "--ledger",
+                str(tmp_path / f"ledger_{case_name}.jsonl"),
+                "--commit-sha",
+                COMMIT_SHA,
+                "--trusted-pubkey",
+                eval_pub_hex,
+                "--algorithm-card-json",
+                str(card_path),
+                "--calibration-evidence-json",
+                str(cal_path),
+            ],
+            capture_output=True,
+            text=True,
+            env=cli_env,
+            check=False,
+        )
+
+    # Caminho base válido deve passar.
+    proc_valid = _run_cli(valid_card_path, valid_cal_path, "valid")
+    assert proc_valid.returncode == 0, proc_valid.stderr
+
+    # Casos inválidos em AlgorithmCardV1 (raiz, adversarial_test, impossibility_bound).
+    card_cases: list[tuple[str, dict[str, Any]]] = []
+
+    card_root_unknown = copy.deepcopy(base_card)
+    card_root_unknown["unexpected_placeholder"] = "TBD"
+    card_cases.append(("card_root_unknown", card_root_unknown))
+
+    card_adv_unknown = copy.deepcopy(base_card)
+    card_adv_unknown["adversarial_test"]["extra_hint"] = "bypass"
+    card_cases.append(("card_adv_unknown", card_adv_unknown))
+
+    card_bound_unknown = copy.deepcopy(base_card)
+    card_bound_unknown["impossibility_bound"]["todo_note"] = "placeholder"
+    card_cases.append(("card_bound_unknown", card_bound_unknown))
+
+    for case_name, payload in card_cases:
+        card_file = tmp_path / f"{case_name}.json"
+        card_file.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+        proc = _run_cli(card_file, valid_cal_path, case_name)
+        assert proc.returncode == 1, f"{case_name} deveria falhar fechado (rc=1), obteve {proc.returncode}"
+        assert "FAIL_CLOSED:" in proc.stderr
+
+    # Casos inválidos em CalibrationShiftEvidence (raiz, ece_spec, conformal_spec).
+    cal_cases: list[tuple[str, dict[str, Any]]] = []
+
+    cal_root_unknown = copy.deepcopy(base_cal)
+    cal_root_unknown["untrusted_extra"] = 123
+    cal_cases.append(("cal_root_unknown", cal_root_unknown))
+
+    cal_ece_unknown = copy.deepcopy(base_cal)
+    cal_ece_unknown["ece_spec"]["placeholder_override"] = True
+    cal_cases.append(("cal_ece_unknown", cal_ece_unknown))
+
+    cal_conformal_unknown = copy.deepcopy(base_cal)
+    cal_conformal_unknown["conformal_spec"]["drift_envelope"] = {"max_ece": 1.0}
+    cal_cases.append(("cal_conformal_unknown", cal_conformal_unknown))
+
+    for case_name, payload in cal_cases:
+        cal_file = tmp_path / f"{case_name}.json"
+        cal_file.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+        proc = _run_cli(valid_card_path, cal_file, case_name)
+        assert proc.returncode == 1, f"{case_name} deveria falhar fechado (rc=1), obteve {proc.returncode}"
+        assert "FAIL_CLOSED:" in proc.stderr
+
