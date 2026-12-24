@@ -41,7 +41,8 @@ contract ActionGate {
 
     enum ActionType {
         CHAT,
-        TOOL_CALL
+        TOOL_CALL,
+        STATE_TRANSITION
     }
 
     struct GateResult {

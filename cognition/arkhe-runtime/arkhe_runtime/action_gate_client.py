@@ -14,6 +14,7 @@ import time
 import urllib.request
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
+from enum import IntEnum
 from typing import Any
 
 from arkhe_runtime.aaca_operational_seams import (
@@ -61,11 +62,27 @@ from arkhe_runtime.inference_envelope import (
     normalize_bytes32_strict,
     normalize_evm_address_strict,
 )
+from arkhe_runtime.operational_governance import (
+    ACTION_TYPE_STATE_TRANSITION,
+    AsmCandidateAct,
+    AsmTransitionKind,
+)
 from arkhe_runtime.wormgraph_client import ActionGateExecutionResult
+
+
+class ActionType(IntEnum):
+    """Espelho canônico do enum `ActionGate.ActionType` em `ActionGate.sol`."""
+
+    CHAT = 0
+    TOOL_CALL = 1
+    STATE_TRANSITION = ACTION_TYPE_STATE_TRANSITION
+
 
 SCHEME_ECDSA_SECP256K1_HEX = keccak256_hex(b"ECDSA_SECP256K1")
 REASON_APPROVED_HEX = keccak256_hex(b"APPROVED")
 DEFAULT_ACTION_SCOPE_HEX = keccak256_hex(b"scope:agievm:local-default")
+CAP_SKILL_PIN = 1 << 0
+CAP_TYPED_ACTION = 1 << 1
 CAP_HTN_STEP = 1 << 4
 REASON_G_FAIL_HEX = keccak256_hex(b"G_FAIL")
 REASON_REJECTED_SEAM_S7_MISSING_HEX = keccak256_hex(b"REJECTED_SEAM_S7_MISSING")
@@ -195,6 +212,10 @@ class ActionGateReceipt:
     aaca_gate_verdicts_digest: str | None = None
     aaca_epistemic_state: str | None = None
     aaca_containment_level: str | None = None
+    action_type: int = ActionType.CHAT
+    asm_transition_kind: str | None = None
+    asm_target_keys: tuple[str, ...] = ()
+    asm_candidate_digest: str | None = None
 
     def resolved_terminal_state(self) -> str:
         if self.terminal_state:
@@ -240,6 +261,12 @@ class ActionGateReceipt:
             data["aaca_epistemic_state"] = self.aaca_epistemic_state
         if self.aaca_containment_level is not None:
             data["aaca_containment_level"] = self.aaca_containment_level
+        data["action_type"] = int(self.action_type)
+        if self.asm_transition_kind is not None:
+            data["asm_transition_kind"] = self.asm_transition_kind
+            data["asm_target_keys"] = list(self.asm_target_keys)
+        if self.asm_candidate_digest is not None:
+            data["asm_candidate_digest"] = self.asm_candidate_digest
         return data
 
 

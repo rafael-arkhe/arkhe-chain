@@ -2553,6 +2553,95 @@ def verify_independent_replication_quorum(
     return tuple(verified_replication_ids)
 
 
+class AsmTransitionKind(str, Enum):
+    """Tipos canônicos de transição de estado de working memory ASM (ASM-G3)."""
+
+    ASM_RETAIN = "ASM_RETAIN"
+    ASM_COMPRESS = "ASM_COMPRESS"
+    ASM_RETIRE = "ASM_RETIRE"
+    ASM_RETRO_REWEIGHT = "ASM_RETRO_REWEIGHT"
+
+
+ACTION_TYPE_STATE_TRANSITION: int = 2
+
+
+@dataclass(frozen=True)
+class AsmCandidateAct:
+    """Candidate Act verificável para transição de estado ASM via `ActionGate.ActionType.STATE_TRANSITION`."""
+
+    transition_kind: AsmTransitionKind
+    target_keys: tuple[str, ...]
+    rationale_digest: str
+    action_scope: str
+    delta: float | None = None
+    causal_parents: tuple[str, ...] = ()
+    action_type_code: int = ACTION_TYPE_STATE_TRANSITION
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.transition_kind, AsmTransitionKind):
+            try:
+                resolved = AsmTransitionKind(str(self.transition_kind))
+            except ValueError as exc:
+                raise ActionGateRejectedError(
+                    f"transition_kind ASM inválido: {self.transition_kind!r}.",
+                    reason="invalid_asm_transition_kind",
+                ) from exc
+            object.__setattr__(self, "transition_kind", resolved)
+        if not isinstance(self.target_keys, tuple) or not self.target_keys:
+            raise ActionGateRejectedError(
+                "AsmCandidateAct exige target_keys não vazio.",
+                reason="empty_asm_target_keys",
+            )
+        if any(not isinstance(k, str) or not k.strip() for k in self.target_keys):
+            raise ActionGateRejectedError(
+                "AsmCandidateAct exige chaves de memória válidas e não vazias.",
+                reason="invalid_asm_target_key",
+            )
+        if not isinstance(self.rationale_digest, str) or not self.rationale_digest.strip():
+            raise ActionGateRejectedError(
+                "AsmCandidateAct exige rationale_digest não vazio.",
+                reason="missing_asm_rationale_digest",
+            )
+        if not isinstance(self.action_scope, str) or not self.action_scope.strip():
+            raise ActionGateRejectedError(
+                "AsmCandidateAct exige action_scope explícito e não vazio.",
+                reason="missing_asm_action_scope",
+            )
+        if self.action_type_code != ACTION_TYPE_STATE_TRANSITION:
+            raise ActionGateRejectedError(
+                f"AsmCandidateAct exige action_type_code={ACTION_TYPE_STATE_TRANSITION} (STATE_TRANSITION).",
+                reason="invalid_asm_action_type_code",
+            )
+        if self.delta is not None and (
+            isinstance(self.delta, bool) or not math.isfinite(float(self.delta))
+        ):
+            raise ActionGateRejectedError(
+                "AsmCandidateAct exige delta numérico finito quando informado.",
+                reason="invalid_asm_delta",
+            )
+
+    def canonical_payload(self) -> dict[str, Any]:
+        """Serializa o Candidate Act de forma determinística para assinatura e recibo."""
+        payload: dict[str, Any] = {
+            "action_scope": self.action_scope,
+            "action_type_code": self.action_type_code,
+            "causal_parents": list(self.causal_parents),
+            "rationale_digest": self.rationale_digest,
+            "target_keys": list(self.target_keys),
+            "transition_kind": self.transition_kind.value,
+        }
+        if self.delta is not None:
+            payload["delta"] = float(self.delta)
+        return payload
+
+    def digest(self) -> str:
+        """Retorna SHA-256 hex determinístico do payload canônico do Candidate Act."""
+        raw = json.dumps(self.canonical_payload(), sort_keys=True, separators=(",", ":")).encode(
+            "utf-8"
+        )
+        return hashlib.sha256(raw).hexdigest()
+
+
 @dataclass(frozen=True)
 class OperationalActionRequest:
     """Solicitação imutável de ação operacional submetida ao `ActionGate` F5."""
@@ -2594,6 +2683,7 @@ class OperationalActionRequest:
     aaca_competence_receipt: AacaCompetenceReceiptRef | None = None
     containment_level: ContainmentLevel | None = None
     aaca_algorithm_id: str | None = None
+    asm_candidate_act: AsmCandidateAct | None = None
 
 
 @dataclass(frozen=True)
@@ -2616,6 +2706,7 @@ class ActionGateDecision:
     autonomy_transition_decision: AgiToAsiTransitionDecision | None = None
     aaca_receipt_ref: AacaCompetenceReceiptRef | None = None
     aaca_binding_verdict: SeamS5BindingVerdict | None = None
+    asm_candidate_act: AsmCandidateAct | None = None
 
     def __post_init__(self) -> None:
         if self.global_agi_validated is not False:
