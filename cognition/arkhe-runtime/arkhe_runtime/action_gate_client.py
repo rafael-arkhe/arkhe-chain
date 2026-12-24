@@ -15,7 +15,10 @@ import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from enum import IntEnum
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from arkhe_runtime.operational_governance import AsmSlotCandidateAct
 
 from arkhe_runtime.aaca_operational_seams import (
     REASON_REJECTED_ALGORITHM_MISMATCH,
@@ -2707,6 +2710,46 @@ class ActionGateClient:
             ),
         )
 
+    def submit_asm_candidate_act(
+        self,
+        act: AsmSlotCandidateAct,
+        *,
+        step_index: int = 0,
+        causal_parents: tuple[str, ...] = (),
+        plan_id: str | None = None,
+        parent_receipt_hash: str | None = None,
+    ) -> ActionGateReceipt:
+        """Submete um `AsmSlotCandidateAct` ao `ActionGate` mapeado ao envelope `TOOL_CALL` assinado."""
+        expected_digest = act.compute_proposal_digest_jcs()
+        if act.proposal_digest_jcs.strip().lower() != expected_digest:
+            raise ValueError(
+                "proposal_digest_jcs divergente do digest canônico NFC+JCS do AsmCandidateAct."
+            )
+        telemetry: dict[str, Any] = {
+            "action_scope": act.action_scope,
+            "op": act.op,
+            "target_slot_id": act.target_slot_id,
+            "proposal_digest_jcs": expected_digest,
+            "rationale_tau": act.rationale_tau,
+            "action_type": "TOOL_CALL",
+        }
+        if act.weight_delta is not None:
+            telemetry["weight_delta_micros"] = round(float(act.weight_delta) * 1_000_000)
+        if act.compressed_summary is not None:
+            telemetry["compressed_summary"] = act.compressed_summary
+        return self.execute_action(
+            action=f"asm:{act.op}",
+            goal="ASM_STATE_TRANSITION",
+            anchor=act.target_slot_id,
+            telemetry=telemetry,
+            step_index=step_index,
+            causal_parents=causal_parents,
+            action_scope=act.action_scope,
+            plan_id=plan_id,
+            parent_receipt_hash=parent_receipt_hash,
+            action_type=ACTION_TYPE_TOOL_CALL,
+        )
+
     def execute_action_with_bitllm(
         self,
         *,
@@ -3617,6 +3660,26 @@ class EvmActionGateAdapter:
         self.client = client
         self.episodic_memory = episodic_memory
         self.history: list[ActionGateReceipt] = []
+
+    def submit_asm_candidate_act(
+        self,
+        act: AsmSlotCandidateAct,
+        *,
+        step_index: int = 0,
+        causal_parents: tuple[str, ...] = (),
+        plan_id: str | None = None,
+        parent_receipt_hash: str | None = None,
+    ) -> ActionGateReceipt:
+        """Encaminha `AsmSlotCandidateAct` ao `ActionGateClient` subjacente sob envelope `TOOL_CALL`."""
+        receipt = self.client.submit_asm_candidate_act(
+            act,
+            step_index=step_index,
+            causal_parents=causal_parents,
+            plan_id=plan_id,
+            parent_receipt_hash=parent_receipt_hash,
+        )
+        self.history.append(receipt)
+        return receipt
 
     def execute_action(
         self,
