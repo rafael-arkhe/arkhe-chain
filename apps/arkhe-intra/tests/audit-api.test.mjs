@@ -53,6 +53,18 @@ test('SQLite creates json_extract indexes on events and preserves append-only tr
   assert.equal(indexes.has('events_at'), true);
   assert.equal(indexes.has('events_actor'), true);
   assert.equal(indexes.has('events_action'), true);
+  assert.equal(indexes.has('events_document_id'), true);
+
+  const distinctDocumentsPlan = conn
+    .prepare(
+      `EXPLAIN QUERY PLAN SELECT COUNT(DISTINCT json_extract(value, '$.documentId')) AS count FROM events WHERE json_extract(value, '$.documentId') IS NOT NULL AND instr(json_extract(value, '$.documentId'), ':') = 0`,
+    )
+    .all();
+  assert.equal(
+    distinctDocumentsPlan.some(step => /COVERING INDEX\s+events_document_id\b/.test(step.detail)),
+    true,
+    `Expected distinctDocuments EXPLAIN QUERY PLAN to use COVERING INDEX events_document_id, got: ${JSON.stringify(distinctDocumentsPlan)}`,
+  );
 
   seedRawEvent('2026-11-01T10:00:00.000Z', 'owner-1', 'created', 'doc-11111111');
   assert.throws(() => conn.exec("UPDATE events SET value='{}' WHERE seq=1"), /append only/);

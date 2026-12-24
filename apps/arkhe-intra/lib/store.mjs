@@ -21,6 +21,7 @@ export function db() {
     CREATE INDEX IF NOT EXISTS events_at ON events(json_extract(value, '$.at'));
     CREATE INDEX IF NOT EXISTS events_actor ON events(json_extract(value, '$.actor'));
     CREATE INDEX IF NOT EXISTS events_action ON events(json_extract(value, '$.action'));
+    CREATE INDEX IF NOT EXISTS events_document_id ON events(json_extract(value, '$.documentId'));
     CREATE TRIGGER IF NOT EXISTS no_event_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT,'append only'); END;
     CREATE TRIGGER IF NOT EXISTS no_event_delete BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT,'append only'); END;
     CREATE TABLE IF NOT EXISTS audit_export_jobs(
