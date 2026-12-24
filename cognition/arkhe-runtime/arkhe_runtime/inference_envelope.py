@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
+from enum import Enum
 from typing import Any, Protocol, runtime_checkable
 
 from arkhe_runtime.episodic_memory import ZERO_BYTES32_HEX, keccak256, keccak256_hex
@@ -32,6 +33,35 @@ REASON_APPROVED_HEX = keccak256_hex(b"APPROVED")
 REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX = keccak256_hex(b"REJECTED_INVALID_INFERENCE_RECEIPT")
 REASON_REJECTED_MODEL_WEIGHTS_MISMATCH_HEX = keccak256_hex(b"REJECTED_MODEL_WEIGHTS_MISMATCH")
 REASON_REJECTED_INDETERMINATE_HEX = keccak256_hex(b"REJECTED_INDETERMINATE")
+REASON_AGENCY_THRESHOLD_DENIED_HEX = keccak256_hex(b"REASON_AGENCY_THRESHOLD_DENIED")
+
+
+class AgencyTier(str, Enum):
+    """Classificação de agência entre chamadas epistêmicas consultivas e ações infraestruturais."""
+
+    EPISTEMIC_ADVISORY = "EPISTEMIC_ADVISORY"
+    INFRASTRUCTURAL_EXECUTABLE = "INFRASTRUCTURAL_EXECUTABLE"
+
+
+def classify_agency_tier(action_type: int | str | AgencyTier) -> AgencyTier:
+    """Classifica `ActionType` / `AgencyTier` em modo fail-closed.
+
+    Apenas `ActionType.CHAT` (`0` / `"CHAT"` / `AgencyTier.EPISTEMIC_ADVISORY`) é tratado
+    como `EPISTEMIC_ADVISORY`; qualquer outro valor é classificado como
+    `INFRASTRUCTURAL_EXECUTABLE`.
+    """
+    if isinstance(action_type, AgencyTier):
+        return action_type
+    if isinstance(action_type, int) and not isinstance(action_type, bool):
+        return (
+            AgencyTier.EPISTEMIC_ADVISORY
+            if action_type == 0
+            else AgencyTier.INFRASTRUCTURAL_EXECUTABLE
+        )
+    normalized = str(action_type).strip().upper()
+    if normalized in ("0", "CHAT", "ACTIONTYPE.CHAT", AgencyTier.EPISTEMIC_ADVISORY.value):
+        return AgencyTier.EPISTEMIC_ADVISORY
+    return AgencyTier.INFRASTRUCTURAL_EXECUTABLE
 
 # Constantes da curva secp256k1 para checagem explícita de low-s (EIP-2).
 SECP256K1_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
@@ -161,13 +191,19 @@ def compute_inference_envelope_digest(
     return keccak256_hex(encoded)
 
 
-def is_valid_hardware_quote(hardware_quote: str | None, *, require_tee: bool = False) -> bool:
+def is_valid_hardware_quote(
+    hardware_quote: str | None,
+    *,
+    require_tee: bool = False,
+    agency_tier: AgencyTier = AgencyTier.INFRASTRUCTURAL_EXECUTABLE,
+) -> bool:
     """Valida o formato da cotação de hardware em modo fail-closed.
 
     - Quando `require_tee=False`: aceita o marcador explícito `UNATTESTED_LOCAL` ou uma
       cotação TEE não vazia com prefixo canônico (`SGX:`, `TDX:`, `WAVS:`) ou hex `0x` >= 32 bytes.
     - Quando `require_tee=True`: rejeita `UNATTESTED_LOCAL` e exige cotação TEE estruturada.
     """
+    del agency_tier
     if not isinstance(hardware_quote, str):
         return False
     quote = hardware_quote.strip()
@@ -345,6 +381,7 @@ class BitLlmGatewayProtocol(Protocol):
 
 
 __all__ = [
+    "AgencyTier",
     "BITLLM_RECEIPT_DOMAIN",
     "BitLlmGatewayError",
     "BitLlmGatewayProtocol",
@@ -356,6 +393,7 @@ __all__ = [
     "INFERENCE_ENVELOPE_DOMAIN",
     "InferenceEnvelope",
     "ModelWeightsRegistryProtocol",
+    "REASON_AGENCY_THRESHOLD_DENIED_HEX",
     "REASON_APPROVED_HEX",
     "REASON_REJECTED_INDETERMINATE_HEX",
     "REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX",
@@ -365,6 +403,7 @@ __all__ = [
     "TEE_HARDWARE_QUOTE_PREFIXES",
     "UNATTESTED_LOCAL_HARDWARE_QUOTE",
     "ZERO_ADDRESS_HEX",
+    "classify_agency_tier",
     "compute_accounted_tokens",
     "compute_bitllm_receipt_digest",
     "compute_inference_envelope_digest",

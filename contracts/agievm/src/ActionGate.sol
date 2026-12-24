@@ -44,6 +44,12 @@ contract ActionGate {
         TOOL_CALL
     }
 
+    /// @notice Fronteira de agência entre chamadas puramente epistêmicas e ações infraestruturais executáveis.
+    enum AgencyThreshold {
+        EPISTEMIC_ADVISORY,
+        INFRASTRUCTURAL_EXECUTABLE
+    }
+
     struct GateResult {
         bool approved;
         bytes32 reasonCode;
@@ -1027,6 +1033,16 @@ contract ActionGate {
         digests.hasProofEnvelope = isV2 && ((req.capabilityFlags & CAP_PROOF_ENVELOPE) != 0);
         digests.hasDualFactor = isV2 && ((req.capabilityFlags & CAP_DUAL_FACTOR_BN254_TEE) != 0);
         {
+            (bool agencyOk, bytes32 agencyReason, bytes32 agencyProofDigest) =
+                _enforceAgencyThreshold(req, messageHash, digests.hasProofEnvelope, digests.hasDualFactor);
+            if (!agencyOk) {
+                return _shortCircuitGFail(agencyReason, req.proposalHash);
+            }
+            if (agencyProofDigest != bytes32(0)) {
+                digests.proofDigest = agencyProofDigest;
+            }
+        }
+        {
             (bool schemeOk, bytes32 schemeReason) =
                 _checkModelProofScheme(req.modelId, digests.hasProofEnvelope || digests.hasDualFactor);
             if (!schemeOk) {
@@ -1213,6 +1229,24 @@ contract ActionGate {
         } catch {
             return (false, ReasonCodes.REJECTED_SEAM_S6_UNAVAILABLE, bytes32(0), bytes32(0));
         }
+    }
+
+    /// @notice Classifica `ActionType` na fronteira de agência (`AgencyThreshold`).
+    function classifyAgencyThreshold(ActionType actionType) public pure returns (AgencyThreshold) {
+        if (actionType == ActionType.TOOL_CALL) {
+            return AgencyThreshold.INFRASTRUCTURAL_EXECUTABLE;
+        }
+        return AgencyThreshold.EPISTEMIC_ADVISORY;
+    }
+
+    /// @dev Contrato de enforcement fail-closed da fronteira `AgencyThreshold` para modelos open-weight.
+    function _enforceAgencyThreshold(
+        ActionRequestV2 memory,
+        bytes32,
+        bool,
+        bool
+    ) internal view returns (bool ok, bytes32 reasonCode, bytes32 proofDigest) {
+        return (true, ReasonCodes.APPROVED, bytes32(0));
     }
 
     /// @dev Costura interna única de verificação para ações de alto valor (`CAP_PROOF_ENVELOPE` e

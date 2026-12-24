@@ -40,11 +40,13 @@ from arkhe_runtime.episodic_memory import (
 )
 from arkhe_runtime.http_egress import fetch_bounded_json
 from arkhe_runtime.inference_envelope import (
+    REASON_AGENCY_THRESHOLD_DENIED_HEX,
     REASON_REJECTED_INDETERMINATE_HEX,
     REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX,
     REASON_REJECTED_MODEL_WEIGHTS_MISMATCH_HEX,
     SECP256K1_HALF_N,
     UNATTESTED_LOCAL_HARDWARE_QUOTE,
+    AgencyTier,
     BitLlmGatewayError,
     BitLlmGatewayProtocol,
     BitLlmInferenceBackendProtocol,
@@ -53,6 +55,7 @@ from arkhe_runtime.inference_envelope import (
     EnvelopeValidationResult,
     InferenceEnvelope,
     ModelWeightsRegistryProtocol,
+    classify_agency_tier,
     compute_accounted_tokens,
     compute_bitllm_receipt_digest,
     compute_inference_envelope_digest,
@@ -665,6 +668,7 @@ def validate_inference_envelope(
     expected_proposal_hash: str | None = None,
     expected_model_id: str | None = None,
     require_tee_attestation: bool = False,
+    agency_tier: AgencyTier = AgencyTier.INFRASTRUCTURAL_EXECUTABLE,
 ) -> EnvelopeValidationResult:
     """Valida em modo estritamente fail-closed (`INV-ARKHE-09`) um `InferenceEnvelope` para G4.
 
@@ -724,7 +728,11 @@ def validate_inference_envelope(
             detail="workload_id ausente no InferenceEnvelope",
         )
 
-    if not is_valid_hardware_quote(envelope.hardware_quote, require_tee=require_tee_attestation):
+    if not is_valid_hardware_quote(
+        envelope.hardware_quote,
+        require_tee=require_tee_attestation,
+        agency_tier=agency_tier,
+    ):
         return EnvelopeValidationResult(
             valid=False,
             reason_code=REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX,
@@ -1875,6 +1883,7 @@ class ActionGateClient:
         proposal_hash: str | None = None,
         aaca_competence_receipt: AacaCompetenceReceiptRef | None = None,
         containment_level: ContainmentLevel | None = None,
+        agency_tier: AgencyTier = AgencyTier.INFRASTRUCTURAL_EXECUTABLE,
     ) -> ActionGateReceipt:
         """Conecta o gateway BitLLM ao `ActionGate` G4 (`executeActionWithBitLlmReceipt`) em modo fail-closed.
 
@@ -2003,6 +2012,7 @@ class ActionGateClient:
             expected_proposal_hash=resolved_proposal,
             expected_model_id=self.model_id,
             require_tee_attestation=self.require_tee_attestation,
+            agency_tier=agency_tier,
         )
         if not validation.valid:
             return self._rejected_bitllm_receipt(
@@ -2214,6 +2224,7 @@ class ActionGateClient:
         *,
         gateway: BitLlmGatewayProtocol | None = None,
         model_registry: ModelWeightsRegistryProtocol | None = None,
+        agency_tier: AgencyTier = AgencyTier.INFRASTRUCTURAL_EXECUTABLE,
     ) -> tuple[bool, InferenceEnvelope | None, str]:
         """Executa replay determinístico de um recibo G4 BitLLM e valida integridade ponta a ponta."""
         if not receipt.approved or receipt.inference_envelope is None:
@@ -2243,6 +2254,7 @@ class ActionGateClient:
             expected_proposal_hash=receipt.proposal_hash,
             expected_model_id=receipt.model_id,
             require_tee_attestation=self.require_tee_attestation,
+            agency_tier=agency_tier,
         )
         if not validation.valid:
             return False, replayed, validation.reason_code
@@ -2314,6 +2326,8 @@ class LocalActionGateSimulator:
         nonce: int,
         prompt: bytes,
         envelope: InferenceEnvelope,
+        *,
+        agency_tier: AgencyTier = AgencyTier.INFRASTRUCTURAL_EXECUTABLE,
     ) -> ActionGateReceipt:
         """Executa o fluxo G4 `executeActionWithBitLlmReceipt` em modo estritamente fail-closed."""
         if action in self.veto_actions:
@@ -2366,6 +2380,7 @@ class LocalActionGateSimulator:
             expected_proposal_hash=proposal_hash,
             expected_model_id=self.model_id,
             require_tee_attestation=self.require_tee_attestation,
+            agency_tier=agency_tier,
         )
         if not validation.valid:
             return ActionGateReceipt(

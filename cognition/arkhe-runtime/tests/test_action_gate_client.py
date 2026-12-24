@@ -442,3 +442,196 @@ def test_json_rpc_and_wormgraph_client_reject_unsafe_egress_redirects_and_oversi
         assert redirect_hits == []
     finally:
         server.shutdown()
+
+
+def test_infrastructural_action_rejects_unattested_local_quote() -> None:
+    """Guardrail AgencyThreshold: UNATTESTED_LOCAL é restrito a chamadas epistêmicas e rejeitado em ações infraestruturais."""
+    from arkhe_runtime.action_gate_client import (
+        BitLlmGatewayAdapter,
+        InMemoryModelWeightsRegistry,
+        validate_inference_envelope,
+    )
+    from arkhe_runtime.inference_envelope import (
+        REASON_AGENCY_THRESHOLD_DENIED_HEX,
+        UNATTESTED_LOCAL_HARDWARE_QUOTE,
+        AgencyTier,
+        BitLlmInferenceOutput,
+        classify_agency_tier,
+        is_valid_hardware_quote,
+    )
+
+    class _StubBitLlmBackend:
+        def __init__(self, *, weights: str, workload_id: str, hardware_quote: str) -> None:
+            self._weights = weights
+            self._workload_id = workload_id
+            self._hardware_quote = hardware_quote
+
+        def infer(
+            self,
+            *,
+            prompt: bytes,
+            model_id: str,
+            seed: str,
+            quantization_profile: str,
+            timeout_secs: float,
+        ) -> BitLlmInferenceOutput:
+            del model_id, seed, timeout_secs
+            return BitLlmInferenceOutput(
+                response_bytes=b"stub-bitllm-response:" + prompt[:16],
+                prompt_tokens=64,
+                completion_tokens=16,
+                weights_sha256=self._weights,
+                quantization_profile=quantization_profile,
+                workload_id=self._workload_id,
+                hardware_quote=self._hardware_quote,
+            )
+
+    assert classify_agency_tier(0) == AgencyTier.EPISTEMIC_ADVISORY
+    assert classify_agency_tier("CHAT") == AgencyTier.EPISTEMIC_ADVISORY
+    assert classify_agency_tier(1) == AgencyTier.INFRASTRUCTURAL_EXECUTABLE
+    assert classify_agency_tier("TOOL_CALL") == AgencyTier.INFRASTRUCTURAL_EXECUTABLE
+
+    model_id = keccak256_hex(b"model:bitllm-open-weight-v1")
+    weights_sha256 = keccak256_hex(b"weights:bitllm-open-weight-v1")
+    seed = keccak256_hex(b"seed:agency-threshold-001")
+    client_pk = "0x" + ("11" * 32)
+    server_pk = "0x" + ("22" * 32)
+    registry = InMemoryModelWeightsRegistry({model_id: weights_sha256})
+
+    local_backend = _StubBitLlmBackend(
+        weights=weights_sha256,
+        workload_id="workload:bitllm-local-unattested",
+        hardware_quote="",
+    )
+    local_gateway = BitLlmGatewayAdapter(
+        backend=local_backend,
+        client_private_key=client_pk,
+        server_private_key=server_pk,
+    )
+    proposal_hash = keccak256_hex(b"proposal:infra-unattested-001")
+    unattested_env = local_gateway.infer_and_sign(
+        proposal_hash=proposal_hash,
+        model_id=model_id,
+        prompt=b"executar acao infraestrutural",
+        seed=seed,
+    )
+    assert unattested_env.hardware_quote == UNATTESTED_LOCAL_HARDWARE_QUOTE
+
+    # 1. Defaults fail-closed em is_valid_hardware_quote, validate_inference_envelope, ActionGateClient e LocalActionGateSimulator.
+    assert is_valid_hardware_quote(UNATTESTED_LOCAL_HARDWARE_QUOTE) is False
+    assert (
+        is_valid_hardware_quote(
+            UNATTESTED_LOCAL_HARDWARE_QUOTE,
+            require_tee=False,
+            agency_tier=AgencyTier.INFRASTRUCTURAL_EXECUTABLE,
+        )
+        is False
+    )
+    assert (
+        is_valid_hardware_quote(
+            UNATTESTED_LOCAL_HARDWARE_QUOTE,
+            require_tee=False,
+            agency_tier=AgencyTier.EPISTEMIC_ADVISORY,
+        )
+        is True
+    )
+
+    val_default = validate_inference_envelope(
+        unattested_env,
+        model_registry=registry,
+        expected_proposal_hash=proposal_hash,
+        expected_model_id=model_id,
+    )
+    assert val_default.valid is False
+    assert val_default.reason_code == REASON_AGENCY_THRESHOLD_DENIED_HEX
+
+    # Mesmo com require_tee_attestation=False explícito, ação infraestrutural não aceita UNATTESTED_LOCAL.
+    val_bypass_attempt = validate_inference_envelope(
+        unattested_env,
+        model_registry=registry,
+        expected_proposal_hash=proposal_hash,
+        expected_model_id=model_id,
+        require_tee_attestation=False,
+        agency_tier=AgencyTier.INFRASTRUCTURAL_EXECUTABLE,
+    )
+    assert val_bypass_attempt.valid is False
+    assert val_bypass_attempt.reason_code == REASON_AGENCY_THRESHOLD_DENIED_HEX
+
+    # 2. ActionGateClient e LocalActionGateSimulator exigem require_tee_attestation=True por padrão.
+    sim = LocalActionGateSimulator(model_id=model_id, model_registry=registry)
+    assert sim.require_tee_attestation is True
+    client = ActionGateClient(
+        model_id=model_id,
+        bitllm_gateway=local_gateway,
+        model_registry=registry,
+        bitllm_executor=sim.execute_with_bitllm_receipt,
+    )
+    assert client.require_tee_attestation is True
+
+    infra_receipt = client.execute_action_with_bitllm(
+        action="drain_hot_shard",
+        goal="stabilize_cluster",
+        anchor="state:degraded",
+        telemetry={"cpu_usage": 0.91},
+        step_index=0,
+        seed=seed,
+    )
+    assert infra_receipt.approved is False
+    assert infra_receipt.reason_code == REASON_AGENCY_THRESHOLD_DENIED_HEX
+    assert sim.last_nonce == 0
+
+    # 3. Chamada puramente epistêmica (EPISTEMIC_ADVISORY) com require_tee_attestation=False aceita UNATTESTED_LOCAL.
+    epistemic_sim = LocalActionGateSimulator(
+        model_id=model_id,
+        model_registry=registry,
+        require_tee_attestation=False,
+    )
+    epistemic_client = ActionGateClient(
+        model_id=model_id,
+        bitllm_gateway=local_gateway,
+        model_registry=registry,
+        require_tee_attestation=False,
+        bitllm_executor=lambda p, a, n, pr, env: epistemic_sim.execute_with_bitllm_receipt(
+            p, a, n, pr, env, agency_tier=AgencyTier.EPISTEMIC_ADVISORY
+        ),
+    )
+    epistemic_receipt = epistemic_client.execute_action_with_bitllm(
+        action="chat_advisory_summary",
+        goal="explain_cluster_state",
+        anchor="state:healthy",
+        telemetry={"cpu_usage": 0.25},
+        step_index=0,
+        seed=seed,
+        agency_tier=AgencyTier.EPISTEMIC_ADVISORY,
+    )
+    assert epistemic_receipt.approved is True
+    assert epistemic_receipt.reason_code == REASON_APPROVED_HEX
+
+    # 4. Ação infraestrutural com cotação TEE válida (TDX) é aprovada com os defaults fail-closed.
+    tee_backend = _StubBitLlmBackend(
+        weights=weights_sha256,
+        workload_id="workload:bitllm-tdx-prod",
+        hardware_quote="TDX:attestation-quote-0123456789abcdef",
+    )
+    tee_gateway = BitLlmGatewayAdapter(
+        backend=tee_backend,
+        client_private_key=client_pk,
+        server_private_key=server_pk,
+    )
+    tee_client = ActionGateClient(
+        model_id=model_id,
+        bitllm_gateway=tee_gateway,
+        model_registry=registry,
+        bitllm_executor=sim.execute_with_bitllm_receipt,
+    )
+    tee_receipt = tee_client.execute_action_with_bitllm(
+        action="drain_hot_shard",
+        goal="stabilize_cluster",
+        anchor="state:degraded",
+        telemetry={"cpu_usage": 0.91},
+        step_index=0,
+        seed=seed,
+    )
+    assert tee_receipt.approved is True
+    assert tee_receipt.reason_code == REASON_APPROVED_HEX
+    assert sim.last_nonce == 1
