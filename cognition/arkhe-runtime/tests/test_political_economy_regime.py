@@ -29,7 +29,9 @@ from arkhe_runtime.viability_observatory import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-SCHEMA_PATH = REPO_ROOT / "schemas/release-evidence/political-economy-regime.v1.schema.json"
+SCHEMA_PATH = (
+    REPO_ROOT / "schemas/release-evidence/political-economy-regime-observation.v1.schema.json"
+)
 VERIFIER_SCRIPT = REPO_ROOT / "scripts/verify_release_evidence.py"
 
 VALID_COMMIT_SHA = "cebf25e00ac253fb63615bc8073fb97ac382f1a7"

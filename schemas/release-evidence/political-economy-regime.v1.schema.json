@@ -1,27 +1,24 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://arkhe.dev/schemas/release-evidence/political-economy-regime.v1.schema.json",
-  "title": "Arkhe POL-G2 Political Economy Regime Evidence Bundle (v1)",
-  "description": "Contrato fechado Draft 2020-12 para observação empírica de regime econômico (POL-G2), com instrumento de medição explicitamente declarado e separação estrita de previsões (F0-I08).",
+  "title": "Arkhe POL-G2 Political-Economy Regime Evidence Bundle (v1)",
+  "description": "Contrato offline fail-closed para evidência do portão POL-G2 (dimensões econômicas e declaração explícita de instrumento de medição), sem acoplamento a viability_observatory.py.",
   "type": "object",
   "additionalProperties": false,
   "required": [
     "schema",
     "authority",
     "gate",
-    "gate_code",
-    "artifact_kind",
-    "counts_as_forecast",
+    "policy_gate",
     "release_tag",
     "commit_sha",
     "ci_run_id",
     "synthetic",
-    "observation_id",
-    "regime_kind",
-    "dimensions",
+    "tau_classification",
+    "regime_classification",
     "measurement_instrument",
-    "observation_digest",
-    "observed_at_utc",
+    "economic_dimensions",
+    "report_sha256",
     "executed_at_utc",
     "signature"
   ],
@@ -35,14 +32,8 @@
     "gate": {
       "const": "political_economy_regime"
     },
-    "gate_code": {
+    "policy_gate": {
       "const": "POL-G2"
-    },
-    "artifact_kind": {
-      "const": "measurement"
-    },
-    "counts_as_forecast": {
-      "const": false
     },
     "release_tag": {
       "type": "string",
@@ -59,112 +50,87 @@
     "synthetic": {
       "const": false
     },
-    "observation_id": {
-      "type": "string",
-      "minLength": 3
-    },
-    "regime_kind": {
+    "tau_classification": {
       "type": "string",
       "enum": [
-        "BASELINE_STABLE",
-        "DIFFUSION_AUGMENTATION",
-        "DISPLACEMENT_TRANSITION",
-        "CONCENTRATION_SHOCK",
-        "INDETERMINATE"
+        "DERIVADO",
+        "CONFIRMADO"
       ]
     },
-    "dimensions": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "adoption",
-        "employment",
-        "wages",
-        "concentration"
-      ],
-      "properties": {
-        "adoption": {
-          "type": "number",
-          "minimum": 0.0,
-          "maximum": 1.0
-        },
-        "employment": {
-          "type": "number",
-          "minimum": -1.0,
-          "maximum": 1.0
-        },
-        "wages": {
-          "type": "number",
-          "minimum": -1.0,
-          "maximum": 1.0
-        },
-        "concentration": {
-          "type": "number",
-          "minimum": 0.0,
-          "maximum": 1.0
-        }
-      }
+    "regime_classification": {
+      "type": "string",
+      "enum": [
+        "COMPETITIVE_PLURAL",
+        "CONCENTRATED_OLIGOPOLY",
+        "EXTRACTIVE_MONOPOLY",
+        "TRANSITION_UNDER_REVIEW"
+      ]
     },
     "measurement_instrument": {
       "type": "object",
       "additionalProperties": false,
       "required": [
         "instrument_id",
-        "source_uri",
         "methodology",
-        "cadence_days",
-        "unit",
-        "uncertainty_bps",
-        "collection_window_utc"
+        "data_source",
+        "calibration_period",
+        "instrument_spec_sha256",
+        "independent_evaluator"
       ],
       "properties": {
         "instrument_id": {
           "type": "string",
           "minLength": 3
         },
-        "source_uri": {
-          "type": "string",
-          "format": "uri",
-          "minLength": 8
-        },
         "methodology": {
           "type": "string",
-          "minLength": 5
+          "minLength": 3
         },
-        "cadence_days": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 3660
-        },
-        "unit": {
+        "data_source": {
           "type": "string",
-          "minLength": 1
+          "minLength": 3
         },
-        "uncertainty_bps": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 10000
-        },
-        "collection_window_utc": {
+        "calibration_period": {
           "type": "string",
-          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]+)?(?:Z|\\+00:00)/[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]+)?(?:Z|\\+00:00)$"
+          "minLength": 3
+        },
+        "instrument_spec_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "independent_evaluator": {
+          "type": "string",
+          "minLength": 3
         }
       }
     },
-    "source_artifact_digests": {
-      "type": "array",
-      "items": {
-        "type": "string",
-        "pattern": "^[0-9a-f]{64}$"
+    "economic_dimensions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "compute_concentration",
+        "capital_distribution",
+        "governance_capture_risk",
+        "labor_displacement_pressure"
+      ],
+      "properties": {
+        "compute_concentration": {
+          "$ref": "#/$defs/economic_dimension"
+        },
+        "capital_distribution": {
+          "$ref": "#/$defs/economic_dimension"
+        },
+        "governance_capture_risk": {
+          "$ref": "#/$defs/economic_dimension"
+        },
+        "labor_displacement_pressure": {
+          "$ref": "#/$defs/economic_dimension"
+        }
       }
     },
-    "observation_digest": {
+    "report_sha256": {
       "type": "string",
       "pattern": "^[0-9a-f]{64}$"
-    },
-    "observed_at_utc": {
-      "type": "string",
-      "format": "date-time"
     },
     "executed_at_utc": {
       "type": "string",
@@ -172,6 +138,48 @@
     },
     "signature": {
       "$ref": "./signature-envelope.v1.schema.json"
+    }
+  },
+  "$defs": {
+    "economic_dimension": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "metric_name",
+        "value",
+        "unit",
+        "threshold",
+        "status",
+        "evidence_sha256"
+      ],
+      "properties": {
+        "metric_name": {
+          "type": "string",
+          "minLength": 3
+        },
+        "value": {
+          "type": "number"
+        },
+        "unit": {
+          "type": "string",
+          "minLength": 1
+        },
+        "threshold": {
+          "type": "number"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "PASS",
+            "WARN",
+            "FAIL"
+          ]
+        },
+        "evidence_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
     }
   }
 }
