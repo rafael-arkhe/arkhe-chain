@@ -1619,6 +1619,66 @@ impl ProofJournal for PgProofJournal {
     }
 }
 
+/// Linha retornada pela inserção em lote em `ask_proof_anchors`.
+pub type AnchoredEventRow = (
+    String,
+    sqlx::types::chrono::DateTime<sqlx::types::chrono::Utc>,
+);
+
+/// Consulta SQL em lote para ancoragem de provas em modo simples em uma única instrução `UNNEST`.
+pub const INSERT_PLAIN_ANCHORS_BATCH_SQL: &str =
+    "INSERT INTO ask_proof_anchors(event_id, payload, envelope) \
+     SELECT u.event_id, u.payload, u.envelope \
+     FROM UNNEST($1::text[], $2::jsonb[], $3::jsonb[]) AS u(event_id, payload, envelope) \
+     ON CONFLICT(event_id) DO UPDATE SET event_id = EXCLUDED.event_id \
+     WHERE ask_proof_anchors.payload = EXCLUDED.payload \
+       AND ask_proof_anchors.envelope = EXCLUDED.envelope \
+     RETURNING event_id, anchored_at";
+
+/// Consulta SQL em lote para ancoragem de provas com custódia em uma única instrução `UNNEST`.
+pub const INSERT_CUSTODY_ANCHORS_BATCH_SQL: &str = "INSERT INTO ask_proof_anchors(\
+        event_id, payload, envelope, policy_digest, custody_proof, leaf_count, batch_checkpoint_id\
+     ) \
+     SELECT u.event_id, u.payload, u.envelope, $1::text, u.custody_proof, u.leaf_count, u.batch_checkpoint_id \
+     FROM UNNEST(\
+         $2::text[], \
+         $3::jsonb[], \
+         $4::jsonb[], \
+         $5::jsonb[], \
+         $6::bigint[], \
+         $7::text[]\
+     ) AS u(event_id, payload, envelope, custody_proof, leaf_count, batch_checkpoint_id) \
+     ON CONFLICT(event_id) DO UPDATE SET event_id = EXCLUDED.event_id \
+     WHERE ask_proof_anchors.payload = EXCLUDED.payload \
+       AND ask_proof_anchors.envelope = EXCLUDED.envelope \
+       AND ask_proof_anchors.policy_digest = EXCLUDED.policy_digest \
+     RETURNING event_id, anchored_at";
+
+/// Contrato de execução SQL para inserção em lote de âncoras de prova em `ask_proof_anchors`.
+#[async_trait]
+pub trait AnchorBatchSqlExecutor: Send {
+    async fn execute_insert_plain_anchors_batch(
+        &mut self,
+        sql: &'static str,
+        event_ids: &[String],
+        payloads: &[serde_json::Value],
+        envelopes: &[serde_json::Value],
+    ) -> Result<Vec<AnchoredEventRow>, String>;
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_insert_custody_anchors_batch(
+        &mut self,
+        sql: &'static str,
+        policy_digest: &str,
+        event_ids: &[String],
+        payloads: &[serde_json::Value],
+        envelopes: &[serde_json::Value],
+        custody_proofs: &[serde_json::Value],
+        leaf_counts: &[i64],
+        batch_checkpoint_ids: &[String],
+    ) -> Result<Vec<AnchoredEventRow>, String>;
+}
+
 /// Consulta SQL em lote para marcar recibos pendentes como selados em uma única instrução.
 pub const MARK_EVENTS_SEALED_BATCH_SQL: &str = "UPDATE ask_custody_receipts AS r \
      SET status = $1, \
