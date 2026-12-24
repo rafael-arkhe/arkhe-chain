@@ -950,6 +950,339 @@ class ConcentrationRegimeAggregatorProtocol(Protocol):
         ...
 
 
+def _windows_overlap(
+    start_a: int,
+    end_a: int | None,
+    start_b: int,
+    end_b: int | None,
+) -> bool:
+    """Retorna True se dois intervalos semiabertos [start, end) se sobrepõem."""
+    if end_a is not None and end_a <= start_b:
+        return False
+    return not (end_b is not None and end_b <= start_a)
+
+
+class ConcentrationRegimeAggregator:
+    """Agregador fail-closed de concentração (mercado/compute/dados), regime e claims residuais."""
+
+    def __init__(
+        self,
+        *,
+        high_concentration_hhi_threshold: float = DEFAULT_HIGH_CONCENTRATION_HHI_THRESHOLD,
+        share_sum_tolerance: float = DEFAULT_SHARE_SUM_TOLERANCE,
+    ) -> None:
+        self._high_concentration_hhi_threshold = _require_unit_float(
+            high_concentration_hhi_threshold,
+            "high_concentration_hhi_threshold",
+            error_cls=ConcentrationAggregationError,
+            allow_zero=False,
+        )
+        if (
+            isinstance(share_sum_tolerance, bool)
+            or not isinstance(share_sum_tolerance, (int, float))
+            or not math.isfinite(float(share_sum_tolerance))
+            or float(share_sum_tolerance) <= 0.0
+            or float(share_sum_tolerance) > 1e-2
+        ):
+            raise ConcentrationAggregationError(
+                "share_sum_tolerance deve ser número finito em (0.0, 1e-2].",
+                reason="invalid_share_sum_tolerance",
+                invariant="F0-I03",
+            )
+        self._share_sum_tolerance = float(share_sum_tolerance)
+        self._snapshots: list[ConcentrationSnapshot] = []
+        self._snapshot_ids: set[str] = set()
+        self._instruments: dict[str, RegimeInstrument] = {}
+        self._claims: dict[str, ResidualClaimRecord] = {}
+
+    @property
+    def high_concentration_hhi_threshold(self) -> float:
+        return self._high_concentration_hhi_threshold
+
+    @property
+    def snapshots(self) -> tuple[ConcentrationSnapshot, ...]:
+        return tuple(self._snapshots)
+
+    @property
+    def instruments(self) -> tuple[RegimeInstrument, ...]:
+        return tuple(self._instruments.values())
+
+    @property
+    def residual_claims(self) -> tuple[ResidualClaimRecord, ...]:
+        return tuple(self._claims.values())
+
+    def register_regime_instrument(self, instrument: RegimeInstrument) -> RegimeInstrument:
+        """Valida e registra um `RegimeInstrument` sem duplicidade de identificador."""
+        if not isinstance(instrument, RegimeInstrument):
+            raise InvalidRegimeInstrumentError(
+                "instrument deve ser instância válida de RegimeInstrument.",
+                reason="invalid_regime_instrument_type",
+            )
+        instrument.validate()
+        clean_id = instrument.instrument_id.strip()
+        if clean_id in self._instruments:
+            raise InvalidRegimeInstrumentError(
+                f"RegimeInstrument duplicado: {clean_id!r}.",
+                reason="duplicate_regime_instrument_id",
+            )
+        self._instruments[clean_id] = instrument
+        return instrument
+
+    def record_residual_claim(self, claim: ResidualClaimRecord) -> ResidualClaimRecord:
+        """Valida e registra um `ResidualClaimRecord` com integridade referencial obrigatória."""
+        if not isinstance(claim, ResidualClaimRecord):
+            raise InvalidResidualClaimError(
+                "claim deve ser instância válida de ResidualClaimRecord.",
+                reason="invalid_residual_claim_type",
+            )
+        claim.validate()
+        clean_claim_id = claim.claim_id.strip()
+        if clean_claim_id in self._claims:
+            raise InvalidResidualClaimError(
+                f"ResidualClaimRecord duplicado: {clean_claim_id!r}.",
+                reason="duplicate_residual_claim_id",
+            )
+        linked_id = claim.linked_instrument_id.strip()
+        linked_instrument = self._instruments.get(linked_id)
+        if linked_instrument is None:
+            raise InvalidResidualClaimError(
+                f"ResidualClaimRecord '{clean_claim_id}' referencia RegimeInstrument não "
+                f"registrado: {linked_id!r}.",
+                reason="unknown_linked_regime_instrument",
+                invariant="F0-I05",
+            )
+        if claim.dimension not in linked_instrument.target_dimensions:
+            raise InvalidResidualClaimError(
+                f"Dimensão {claim.dimension.value!r} do ResidualClaimRecord '{clean_claim_id}' "
+                f"não é coberta pelo RegimeInstrument '{linked_id}'.",
+                reason="claim_dimension_not_covered_by_instrument",
+                invariant="F0-I03",
+            )
+
+        overlapping_share = sum(
+            existing.claim_share
+            for existing in self._claims.values()
+            if existing.dimension is claim.dimension
+            and _windows_overlap(
+                existing.recorded_at,
+                existing.expires_at,
+                claim.recorded_at,
+                claim.expires_at,
+            )
+        )
+        if overlapping_share + claim.claim_share > 1.0 + self._share_sum_tolerance:
+            raise InvalidResidualClaimError(
+                f"Soma de claim_share sobrepostos na dimensão {claim.dimension.value!r} excede "
+                f"1.0 ({overlapping_share + claim.claim_share:.6f}).",
+                reason="residual_claim_share_exceeds_unity",
+                invariant="F0-I03",
+            )
+
+        self._claims[clean_claim_id] = claim
+        return claim
+
+    def ingest_concentration_snapshot(
+        self, snapshot: ConcentrationSnapshot
+    ) -> ConcentrationSnapshot:
+        """Valida e ingere um `ConcentrationSnapshot` em ordem causal estrita."""
+        if not isinstance(snapshot, ConcentrationSnapshot):
+            raise InvalidConcentrationSnapshotError(
+                "snapshot deve ser instância válida de ConcentrationSnapshot.",
+                reason="invalid_concentration_snapshot_type",
+            )
+        snapshot.validate()
+        clean_id = snapshot.snapshot_id.strip()
+        if clean_id in self._snapshot_ids:
+            raise InvalidConcentrationSnapshotError(
+                f"ConcentrationSnapshot duplicado: {clean_id!r}.",
+                reason="duplicate_concentration_snapshot_id",
+            )
+        if self._snapshots and snapshot.measured_at <= self._snapshots[-1].measured_at:
+            raise InvalidConcentrationSnapshotError(
+                "ConcentrationSnapshot fora de ordem causal estrita "
+                f"(measured_at={snapshot.measured_at} <= último={self._snapshots[-1].measured_at}).",
+                reason="non_causal_concentration_snapshot_order",
+                invariant="F0-I10",
+            )
+        self._snapshot_ids.add(clean_id)
+        self._snapshots.append(snapshot)
+        return snapshot
+
+    def aggregate(self, *, as_of: int | None = None) -> ConcentrationRegimeReport:
+        """Agrega snapshots, instrumentos de regime e claims residuais em um relatório canônico."""
+        if not self._snapshots:
+            raise ConcentrationAggregationError(
+                "Nenhum ConcentrationSnapshot disponível para agregação no observatório.",
+                reason="no_concentration_snapshots",
+                invariant="F0-I05",
+            )
+
+        latest = self._snapshots[-1]
+        effective_as_of = (
+            latest.measured_at
+            if as_of is None
+            else _require_non_neg_int(
+                as_of,
+                "as_of",
+                error_cls=ConcentrationAggregationError,
+            )
+        )
+        if effective_as_of < latest.measured_at:
+            raise ConcentrationAggregationError(
+                f"as_of ({effective_as_of}) não pode preceder o último snapshot "
+                f"({latest.measured_at}).",
+                reason="as_of_precedes_latest_snapshot",
+                invariant="F0-I10",
+            )
+
+        ordered_dims = (
+            ConcentrationDimension.MARKET,
+            ConcentrationDimension.COMPUTE,
+            ConcentrationDimension.DATA,
+        )
+        market_hhi = round(latest.market.hhi, 6)
+        compute_hhi = round(latest.compute.hhi, 6)
+        data_hhi = round(latest.data.hhi, 6)
+        composite_hhi = round((market_hhi + compute_hhi + data_hhi) / 3.0, 6)
+
+        high_dims = tuple(
+            dim
+            for dim in ordered_dims
+            if latest.reading_for(dim).hhi >= self._high_concentration_hhi_threshold
+        )
+
+        active_instruments = sorted(
+            (inst for inst in self._instruments.values() if inst.is_active_at(effective_as_of)),
+            key=lambda inst: inst.instrument_id.strip(),
+        )
+        active_instrument_ids = tuple(inst.instrument_id.strip() for inst in active_instruments)
+        instrument_coverage_by_dimension: dict[str, int] = {
+            dim.value: sum(1 for inst in active_instruments if dim in inst.target_dimensions)
+            for dim in ordered_dims
+        }
+
+        active_claims = sorted(
+            (claim for claim in self._claims.values() if claim.is_active_at(effective_as_of)),
+            key=lambda claim: claim.claim_id.strip(),
+        )
+        active_claim_ids = tuple(claim.claim_id.strip() for claim in active_claims)
+
+        shares_by_class: dict[str, float] = {}
+        shares_by_dimension: dict[str, float] = {dim.value: 0.0 for dim in ordered_dims}
+        for claim in active_claims:
+            cls_key = claim.claimant_class.value
+            shares_by_class[cls_key] = round(
+                shares_by_class.get(cls_key, 0.0) + claim.claim_share, 6
+            )
+            dim_key = claim.dimension.value
+            shares_by_dimension[dim_key] = round(
+                shares_by_dimension[dim_key] + claim.claim_share, 6
+            )
+
+        for dim_key, dim_total in shares_by_dimension.items():
+            if dim_total > 1.0 + self._share_sum_tolerance:
+                raise ConcentrationAggregationError(
+                    f"Soma de claims residuais ativos em {dim_key!r} excede 1.0 ({dim_total:.6f}).",
+                    reason="active_residual_claims_exceed_unity",
+                    invariant="F0-I05",
+                )
+
+        latest_atrophy: float | None = None
+        for snap in self._snapshots:
+            if snap.human_skill_atrophy_index is not None:
+                latest_atrophy = round(float(snap.human_skill_atrophy_index), 6)
+
+        blocking_reasons: list[str] = []
+        for dim in high_dims:
+            blocking_reasons.append(f"high_concentration:{dim.value}")
+            if instrument_coverage_by_dimension[dim.value] == 0:
+                blocking_reasons.append(f"uncovered_high_concentration:{dim.value}")
+
+        provenance_digests = tuple(
+            [snap.canonical_digest() for snap in self._snapshots]
+            + [inst.canonical_digest() for inst in active_instruments]
+            + [claim.canonical_digest() for claim in active_claims]
+        )
+
+        unsigned_report = ConcentrationRegimeReport(
+            schema_version=CONCENTRATION_REGIME_REPORT_SCHEMA_VERSION,
+            as_of=effective_as_of,
+            snapshot_count=len(self._snapshots),
+            latest_snapshot_id=latest.snapshot_id.strip(),
+            window_start_at=self._snapshots[0].measured_at,
+            window_end_at=latest.measured_at,
+            market_hhi=market_hhi,
+            compute_hhi=compute_hhi,
+            data_hhi=data_hhi,
+            composite_concentration_hhi=composite_hhi,
+            high_concentration_hhi_threshold=self._high_concentration_hhi_threshold,
+            high_concentration_dimensions=high_dims,
+            active_instrument_ids=active_instrument_ids,
+            instrument_coverage_by_dimension=instrument_coverage_by_dimension,
+            active_claim_ids=active_claim_ids,
+            residual_claim_shares_by_class=dict(sorted(shares_by_class.items())),
+            total_residual_claim_share_by_dimension=shares_by_dimension,
+            human_skill_atrophy_index=latest_atrophy,
+            concentration_alert=bool(high_dims),
+            blocking_reasons=tuple(blocking_reasons),
+            provenance_digests=provenance_digests,
+            report_digest="0" * 64,
+            can_grant_authority=False,
+            operational_authority_granted=False,
+            global_agi_validated=False,
+        )
+        return ConcentrationRegimeReport(
+            schema_version=unsigned_report.schema_version,
+            as_of=unsigned_report.as_of,
+            snapshot_count=unsigned_report.snapshot_count,
+            latest_snapshot_id=unsigned_report.latest_snapshot_id,
+            window_start_at=unsigned_report.window_start_at,
+            window_end_at=unsigned_report.window_end_at,
+            market_hhi=unsigned_report.market_hhi,
+            compute_hhi=unsigned_report.compute_hhi,
+            data_hhi=unsigned_report.data_hhi,
+            composite_concentration_hhi=unsigned_report.composite_concentration_hhi,
+            high_concentration_hhi_threshold=unsigned_report.high_concentration_hhi_threshold,
+            high_concentration_dimensions=unsigned_report.high_concentration_dimensions,
+            active_instrument_ids=unsigned_report.active_instrument_ids,
+            instrument_coverage_by_dimension=unsigned_report.instrument_coverage_by_dimension,
+            active_claim_ids=unsigned_report.active_claim_ids,
+            residual_claim_shares_by_class=unsigned_report.residual_claim_shares_by_class,
+            total_residual_claim_share_by_dimension=unsigned_report.total_residual_claim_share_by_dimension,
+            human_skill_atrophy_index=unsigned_report.human_skill_atrophy_index,
+            concentration_alert=unsigned_report.concentration_alert,
+            blocking_reasons=unsigned_report.blocking_reasons,
+            provenance_digests=unsigned_report.provenance_digests,
+            report_digest=unsigned_report.compute_digest(),
+            can_grant_authority=False,
+            operational_authority_granted=False,
+            global_agi_validated=False,
+        )
+
+
+def aggregate_concentration_regime(
+    snapshots: Sequence[ConcentrationSnapshot],
+    *,
+    instruments: Sequence[RegimeInstrument] = (),
+    residual_claims: Sequence[ResidualClaimRecord] = (),
+    as_of: int | None = None,
+    high_concentration_hhi_threshold: float = DEFAULT_HIGH_CONCENTRATION_HHI_THRESHOLD,
+    share_sum_tolerance: float = DEFAULT_SHARE_SUM_TOLERANCE,
+) -> ConcentrationRegimeReport:
+    """Função pura de conveniência que executa `ConcentrationRegimeAggregator` em modo fail-closed."""
+    aggregator = ConcentrationRegimeAggregator(
+        high_concentration_hhi_threshold=high_concentration_hhi_threshold,
+        share_sum_tolerance=share_sum_tolerance,
+    )
+    for instrument in instruments:
+        aggregator.register_regime_instrument(instrument)
+    for claim in residual_claims:
+        aggregator.record_residual_claim(claim)
+    for snapshot in snapshots:
+        aggregator.ingest_concentration_snapshot(snapshot)
+    return aggregator.aggregate(as_of=as_of)
+
+
 __all__ = [
     "CONCENTRATION_OBSERVATORY_SCHEMA_VERSION",
     "CONCENTRATION_REGIME_REPORT_SCHEMA_VERSION",
@@ -961,6 +1294,7 @@ __all__ = [
     "ConcentrationDimension",
     "ConcentrationObservatoryError",
     "ConcentrationReading",
+    "ConcentrationRegimeAggregator",
     "ConcentrationRegimeAggregatorProtocol",
     "ConcentrationRegimeReport",
     "ConcentrationSnapshot",
@@ -972,5 +1306,6 @@ __all__ = [
     "RegimeInstrumentStatus",
     "ResidualClaimRecord",
     "ResidualClaimantClass",
+    "aggregate_concentration_regime",
     "build_concentration_reading",
 ]

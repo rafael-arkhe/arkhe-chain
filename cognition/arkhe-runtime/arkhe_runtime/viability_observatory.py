@@ -102,6 +102,7 @@ from arkhe_runtime.observatory_concentration import (
     ConcentrationDimension,
     ConcentrationObservatoryError,
     ConcentrationReading,
+    ConcentrationRegimeAggregator,
     ConcentrationRegimeAggregatorProtocol,
     ConcentrationRegimeReport,
     ConcentrationSnapshot,
@@ -113,6 +114,7 @@ from arkhe_runtime.observatory_concentration import (
     RegimeInstrumentStatus,
     ResidualClaimantClass,
     ResidualClaimRecord,
+    aggregate_concentration_regime,
     build_concentration_reading,
 )
 
@@ -3140,6 +3142,44 @@ class AvcViabilityObservatory:
         self._confidence_level = float(confidence_level)
         self._latency_budget_policy = latency_budget_policy
         self._observations: list[EligibleAvcObservation] = []
+        self._concentration_aggregator = ConcentrationRegimeAggregator()
+
+    @property
+    def concentration_aggregator(self) -> ConcentrationRegimeAggregator:
+        """Agregador fail-closed de concentração, `RegimeInstrument` e `ResidualClaimRecord`."""
+        return self._concentration_aggregator
+
+    @property
+    def concentration_snapshots(self) -> tuple[ConcentrationSnapshot, ...]:
+        return self._concentration_aggregator.snapshots
+
+    @property
+    def regime_instruments(self) -> tuple[RegimeInstrument, ...]:
+        return self._concentration_aggregator.instruments
+
+    @property
+    def residual_claims(self) -> tuple[ResidualClaimRecord, ...]:
+        return self._concentration_aggregator.residual_claims
+
+    def register_regime_instrument(self, instrument: RegimeInstrument) -> RegimeInstrument:
+        """Valida e registra um `RegimeInstrument` no observatório."""
+        return self._concentration_aggregator.register_regime_instrument(instrument)
+
+    def record_residual_claim(self, claim: ResidualClaimRecord) -> ResidualClaimRecord:
+        """Valida e registra um `ResidualClaimRecord` vinculado a um `RegimeInstrument`."""
+        return self._concentration_aggregator.record_residual_claim(claim)
+
+    def ingest_concentration_snapshot(
+        self, snapshot: ConcentrationSnapshot
+    ) -> ConcentrationSnapshot:
+        """Valida e ingere um `ConcentrationSnapshot` (mercado/compute/dados) em ordem causal."""
+        return self._concentration_aggregator.ingest_concentration_snapshot(snapshot)
+
+    def aggregate_concentration_regime(
+        self, *, as_of: int | None = None
+    ) -> ConcentrationRegimeReport:
+        """Emite `ConcentrationRegimeReport` canônico a partir do estado validado do observatório."""
+        return self._concentration_aggregator.aggregate(as_of=as_of)
 
     @property
     def latency_budget_policy(self) -> LatencyBudgetPolicy | None:
@@ -4458,6 +4498,7 @@ __all__ = [
     "ConcentrationDimension",
     "ConcentrationObservatoryError",
     "ConcentrationReading",
+    "ConcentrationRegimeAggregator",
     "ConcentrationRegimeAggregatorProtocol",
     "ConcentrationRegimeReport",
     "ConcentrationSnapshot",
@@ -4504,6 +4545,7 @@ __all__ = [
     "SignedIsoFlopException",
     "TemporalLeakageError",
     "UncertaintyBand",
+    "aggregate_concentration_regime",
     "build_concentration_reading",
     "build_default_avc_prereg_metric_bindings",
     "compute_continual_efficiency_metric",
