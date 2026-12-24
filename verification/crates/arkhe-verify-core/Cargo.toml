@@ -4,6 +4,11 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "aaca_f02_rust_verifier"
+path = "src/bin/aaca_f02_rust_verifier.rs"
+required-features = ["wasm-verifier"]
+
 [dependencies]
 arkhe-core = { path = "../../../kernel/arkhe-core", optional = true }
 arkhe-mmr = { workspace = true, optional = true }
@@ -30,6 +35,7 @@ sha3 = { version = "=0.10.8", optional = true }
 spki = { version = "0.7.3", optional = true }
 subtle = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
+unicode-normalization = { version = "0.1", optional = true }
 spdx = { version = "=0.13.5", default-features = false, optional = true }
 x509-cert = { version = "0.2.5", default-features = false, optional = true }
 
@@ -56,6 +62,7 @@ wasm-verifier = [
     "dep:serde_json",
     "dep:sha2",
     "dep:thiserror",
+    "dep:unicode-normalization",
 ]
 c2pa-standard = [
     "dep:const-oid",
@@ -80,6 +87,7 @@ kernel-verifier = [
     "dep:sha2",
     "dep:subtle",
     "dep:thiserror",
+    "dep:unicode-normalization",
 ]
 full = [
     "wasm-verifier",

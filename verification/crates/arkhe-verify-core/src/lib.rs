@@ -1,3 +1,9 @@
+#[cfg(any(
+    feature = "full",
+    feature = "wasm-verifier",
+    feature = "kernel-verifier"
+))]
+pub mod aaca_f02_verifier;
 #[cfg(feature = "full")]
 pub mod absence;
 #[cfg(any(feature = "full", feature = "kernel-verifier"))]

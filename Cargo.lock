@@ -2550,6 +2550,7 @@ dependencies = [
  "spki 0.7.3",
  "subtle",
  "thiserror 2.0.21",
+ "unicode-normalization",
  "x509-cert 0.2.5",
 ]
 
