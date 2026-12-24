@@ -627,9 +627,9 @@ def load_a3_lean_convexity_proof(repo_root: Path | None = None) -> FormalProofAr
     source = raw_bytes.decode("utf-8")
     code_only = _strip_lean_comments(source)
 
-    if re.search(r"\bsorry\b|\bsorryAx\b", code_only):
+    if _FORBIDDEN_LEAN_PROOF_TOKENS_RE.search(code_only):
         raise AacaContractError(
-            "Prova Lean 4 A3 contém `sorry` ou `sorryAx` fora de comentários.",
+            "Prova Lean 4 A3 contém `sorry`, `sorryAx` ou `admit` fora de comentários.",
             rejection_code=RejectionCode.REJECTED_UNSCOPED_PROOF,
             invariant="S2",
         )
