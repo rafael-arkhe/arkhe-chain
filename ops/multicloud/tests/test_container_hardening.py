@@ -17,6 +17,8 @@ import yaml
 ROOT = Path(__file__).resolve().parents[3]
 COMPOSE_FILE = ROOT / "docker-compose.yml"
 MLOPS_COMPOSE_FILE = ROOT / "ops" / "mlops" / "docker-compose.yml"
+FEDERATION_COMPOSE_FILE = ROOT / "deploy" / "federation" / "docker-compose.yml"
+SOLANA_FIREWALL_COMPOSE_FILE = ROOT / "ops" / "solana-swap-firewall" / "docker-compose.yml"
 RUST_TOOLCHAIN_FILE = ROOT / "rust-toolchain.toml"
 
 
@@ -503,6 +505,245 @@ class ContainerHardeningTests(unittest.TestCase):
             with self.subTest(rendered_service=service_name):
                 svc = rendered_services[service_name]
                 self.assertIn("no-new-privileges:true", svc.get("security_opt", []))
+
+    def test_operational_compose_hardening_and_loopback_binds(self) -> None:
+        compose_specs = (
+            (
+                "deploy/federation/docker-compose.yml",
+                FEDERATION_COMPOSE_FILE,
+                {
+                    "arkhe-runtime": {"127.0.0.1:8788:8788", "127.0.0.1:50054:50054"},
+                    "arkhe-safety-gateway": {"127.0.0.1:50055:50055"},
+                },
+                (
+                    (
+                        "postgres",
+                        "POSTGRES_PASSWORD",
+                        "ARKHE_FEDERATION_POSTGRES_PASSWORD",
+                        True,
+                    ),
+                    (
+                        "arkhe-runtime",
+                        "DATABASE_URL",
+                        "ARKHE_FEDERATION_POSTGRES_PASSWORD",
+                        False,
+                    ),
+                ),
+                ("arkhe-federation-dev-password",),
+            ),
+            (
+                "ops/solana-swap-firewall/docker-compose.yml",
+                SOLANA_FIREWALL_COMPOSE_FILE,
+                {},
+                (
+                    (
+                        "grafana",
+                        "GF_SECURITY_ADMIN_PASSWORD",
+                        "GRAFANA_ADMIN_PASSWORD",
+                        True,
+                    ),
+                ),
+                ("change-me-local-only",),
+            ),
+        )
+
+        for (
+            rel_path,
+            compose_path,
+            expected_ports,
+            secret_checks,
+            forbidden_literals,
+        ) in compose_specs:
+            with self.subTest(compose=rel_path):
+                self.assertTrue(
+                    compose_path.is_file(),
+                    f"Manifesto operacional esperado não encontrado: {rel_path}",
+                )
+                raw_text = compose_path.read_text(encoding="utf-8")
+                for forbidden in forbidden_literals:
+                    self.assertNotIn(
+                        forbidden,
+                        raw_text,
+                        f"{rel_path} não deve conter credencial literal ou fallback fraco {forbidden!r}.",
+                    )
+
+                parsed = yaml.safe_load(raw_text)
+                self.assertIsInstance(
+                    parsed, dict, f"{rel_path} deve ser um mapeamento YAML válido."
+                )
+                services = parsed.get("services", {})
+                self.assertIsInstance(services, dict)
+                self.assertTrue(services, f"{rel_path} deve declarar serviços.")
+
+                for service_name, svc in services.items():
+                    with self.subTest(compose=rel_path, service=service_name):
+                        self.assertIsInstance(svc, dict)
+                        security_opt = svc.get("security_opt", [])
+                        self.assertIsInstance(security_opt, list)
+                        self.assertIn(
+                            "no-new-privileges:true",
+                            security_opt,
+                            f"Serviço '{service_name}' em {rel_path} deve declarar "
+                            '`security_opt: ["no-new-privileges:true"]`.',
+                        )
+
+                        ports = svc.get("ports", [])
+                        if ports:
+                            self.assertIsInstance(ports, list)
+                            for entry in ports:
+                                if isinstance(entry, dict):
+                                    self.assertEqual(
+                                        str(entry.get("host_ip", "")).strip(),
+                                        "127.0.0.1",
+                                        f"Serviço '{service_name}' em {rel_path} expõe porta "
+                                        f"sem bind loopback 127.0.0.1: {entry!r}",
+                                    )
+                                else:
+                                    port_spec = str(entry).strip()
+                                    self.assertTrue(
+                                        port_spec.startswith("127.0.0.1:"),
+                                        f"Serviço '{service_name}' em {rel_path} expõe porta "
+                                        f"sem prefixo loopback 127.0.0.1:: {port_spec!r}",
+                                    )
+
+                for service_name, required_ports in expected_ports.items():
+                    svc = services.get(service_name)
+                    self.assertIsInstance(
+                        svc,
+                        dict,
+                        f"Serviço '{service_name}' ausente em {rel_path}.",
+                    )
+                    assert isinstance(svc, dict)
+                    actual_ports = {str(p).strip() for p in svc.get("ports", [])}
+                    self.assertTrue(
+                        required_ports.issubset(actual_ports),
+                        f"Serviço '{service_name}' em {rel_path} deve publicar as portas "
+                        f"loopback {sorted(required_ports)} (encontrado: {sorted(actual_ports)}).",
+                    )
+
+                for service_name, env_key, var_name, must_start_with in secret_checks:
+                    with self.subTest(compose=rel_path, service=service_name, env_key=env_key):
+                        svc = services.get(service_name)
+                        self.assertIsInstance(
+                            svc,
+                            dict,
+                            f"Serviço '{service_name}' ausente em {rel_path}.",
+                        )
+                        assert isinstance(svc, dict)
+                        env_map = svc.get("environment", {})
+                        self.assertIsInstance(env_map, dict)
+                        expr = str(env_map.get(env_key, ""))
+                        fail_closed_prefix = f"${{{var_name}:?"
+                        self.assertNotIn(
+                            f"${{{var_name}:-",
+                            expr,
+                            f"{rel_path}:{service_name}.{env_key} não pode usar fallback fraco `:-` "
+                            f"para `{var_name}` (encontrado: {expr!r}).",
+                        )
+                        if must_start_with:
+                            self.assertTrue(
+                                expr.startswith(fail_closed_prefix),
+                                f"{rel_path}:{service_name}.{env_key} deve exigir `{var_name}` "
+                                f"em modo fail-closed via `{fail_closed_prefix}...}}` "
+                                f"(encontrado: {expr!r}).",
+                            )
+                        else:
+                            self.assertIn(
+                                fail_closed_prefix,
+                                expr,
+                                f"{rel_path}:{service_name}.{env_key} deve expandir `{var_name}` "
+                                f"em modo fail-closed via `{fail_closed_prefix}...}}` "
+                                f"(encontrado: {expr!r}).",
+                            )
+
+        docker = shutil.which("docker")
+        if not docker:
+            return
+
+        compose_check = subprocess.run(
+            [docker, "compose", "version"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if compose_check.returncode != 0:
+            return
+
+        dynamic_checks = (
+            (
+                "deploy/federation/docker-compose.yml",
+                FEDERATION_COMPOSE_FILE,
+                "ARKHE_FEDERATION_POSTGRES_PASSWORD",
+                {},
+            ),
+            (
+                "ops/solana-swap-firewall/docker-compose.yml",
+                SOLANA_FIREWALL_COMPOSE_FILE,
+                "GRAFANA_ADMIN_PASSWORD",
+                {"ARKHE_SOLANA_SWAP_TOKEN": "ci-solana-swap-token"},
+            ),
+        )
+
+        for rel_path, compose_path, required_var, extra_env in dynamic_checks:
+            base_env = os.environ.copy()
+            base_env.update(extra_env)
+
+            for empty_value in (None, ""):
+                with self.subTest(compose=rel_path, missing_var=required_var, value=empty_value):
+                    missing_env = base_env.copy()
+                    if empty_value is None:
+                        missing_env.pop(required_var, None)
+                    else:
+                        missing_env[required_var] = empty_value
+                    fail_res = subprocess.run(
+                        [docker, "compose", "-f", str(compose_path), "config", "-q"],
+                        cwd=str(ROOT),
+                        env=missing_env,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(
+                        fail_res.returncode,
+                        0,
+                        f"{rel_path} deve falhar (fail-closed) quando "
+                        f"{required_var}={empty_value!r}.",
+                    )
+                    self.assertIn(
+                        required_var,
+                        fail_res.stderr,
+                        f"Mensagem de erro fail-closed de {rel_path} deve mencionar {required_var}.",
+                    )
+
+            valid_env = base_env.copy()
+            valid_env[required_var] = "ci-hardened-secret"
+            ok_res = subprocess.run(
+                [docker, "compose", "-f", str(compose_path), "config", "--format", "json"],
+                cwd=str(ROOT),
+                env=valid_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(ok_res.returncode, 0, ok_res.stderr)
+
+            rendered = json.loads(ok_res.stdout)
+            rendered_services = rendered.get("services", {})
+            self.assertTrue(rendered_services, f"{rel_path} renderizou sem serviços.")
+            for service_name, svc in rendered_services.items():
+                with self.subTest(compose=rel_path, rendered_service=service_name):
+                    self.assertIn(
+                        "no-new-privileges:true",
+                        svc.get("security_opt", []),
+                        f"Serviço renderizado '{service_name}' em {rel_path} sem no-new-privileges:true.",
+                    )
+                    for port_entry in svc.get("ports", []):
+                        self.assertEqual(
+                            str(port_entry.get("host_ip", "")).strip(),
+                            "127.0.0.1",
+                            f"Porta renderizada de '{service_name}' em {rel_path} sem host_ip=127.0.0.1: "
+                            f"{port_entry!r}",
+                        )
 
 
 if __name__ == "__main__":
