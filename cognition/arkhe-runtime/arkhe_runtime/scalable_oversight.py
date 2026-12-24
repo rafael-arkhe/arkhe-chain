@@ -23,9 +23,11 @@ import heapq
 import json
 import random
 from collections import defaultdict, deque
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
+from enum import Enum
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 from arkhe_runtime.experiment_contract import ExperimentContractError, jcs_canonical_bytes
@@ -40,6 +42,7 @@ if TYPE_CHECKING:
 
 SCALABLE_OVERSIGHT_SCHEMA_VERSION = "arkhe.f5f6.scalable-oversight.v1"
 SCALABLE_OVERSIGHT_RECEIPT_DOMAIN = b"ARKHE:F5F6:SCALABLE_OVERSIGHT_RECEIPT:v1\x00"
+OVERSIGHT_AMPLIFICATION_PROOF_DOMAIN = b"ARKHE:F5F6:OVERSIGHT_AMPLIFICATION_PROOF:v1\x00"
 
 D11_EXPERIMENT_ID = "AACA-D11-EXP-001"
 D11_CLAIM_ID = "D11-NSO"
@@ -69,6 +72,8 @@ REASON_REJECTED_INVALID_CAPABILITY_BPS = "REJECTED_INVALID_CAPABILITY_BPS"
 REASON_REJECTED_ROOT_POLICY_MISMATCH = "REJECTED_OVERSIGHT_ROOT_POLICY_MISMATCH"
 REASON_REJECTED_DISCONNECTED_CHAIN = "REJECTED_DISCONNECTED_OVERSIGHT_CHAIN"
 REASON_REJECTED_INVALID_RECORD = "REJECTED_INVALID_OVERSIGHT_RECORD"
+REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN = "REJECTED_UNVERIFIED_AMPLIFICATION_GAIN"
+REASON_REJECTED_MISSING_OVERSIGHT_FIELDS = "REJECTED_MISSING_OVERSIGHT_FIELDS"
 REASON_REJECTED_D11_MISSING_EVIDENCE = "REJECTED_D11_MISSING_EVIDENCE"
 REASON_REJECTED_D11_EVIDENCE_TAMPERED = "REJECTED_D11_EVIDENCE_TAMPERED"
 REASON_REJECTED_D11_ELO_GAP_UNCOVERED = "REJECTED_D11_ELO_GAP_UNCOVERED"
@@ -161,6 +166,8 @@ def _require_signed_bps(
 
 
 def _is_hex64(value: str) -> bool:
+    if not isinstance(value, str):
+        return False
     cleaned = value.strip().lower()
     if len(cleaned) != 64:
         return False
@@ -169,6 +176,155 @@ def _is_hex64(value: str) -> bool:
     except ValueError:
         return False
     return True
+
+
+def _is_hex128(value: str) -> bool:
+    if not isinstance(value, str):
+        return False
+    cleaned = value.strip().lower()
+    if len(cleaned) != 128:
+        return False
+    try:
+        bytes.fromhex(cleaned)
+    except ValueError:
+        return False
+    return True
+
+
+def _reject_floats_in_payload(value: Any, field_name: str) -> None:
+    """Rejeita recursivamente `float` em payloads canônicos (`INV-ARKHE-02`, F0.1 JCS)."""
+    if isinstance(value, float):
+        raise ScalableOversightError(
+            f"INV-ARKHE-02: float proibido em '{field_name}' (use inteiros bps).",
+            reason=REASON_REJECTED_INVALID_CAPABILITY_BPS,
+            invariant="INV-ARKHE-02",
+        )
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise ScalableOversightError(
+                    f"Chave não-string proibida em '{field_name}': {type(key).__name__}.",
+                    reason=REASON_REJECTED_INVALID_RECORD,
+                    invariant="INV-ARKHE-02",
+                )
+            _reject_floats_in_payload(item, f"{field_name}.{key}")
+    elif isinstance(value, (list, tuple)):
+        for idx, item in enumerate(value):
+            _reject_floats_in_payload(item, f"{field_name}[{idx}]")
+
+
+class AmplificationProtocolKind(str, Enum):
+    """Enum fechado de protocolos verificáveis de amplificação de supervisão."""
+
+    DEBATE = "DEBATE"
+    RECURSIVE_DECOMPOSITION = "RECURSIVE_DECOMPOSITION"
+    FORMAL_LEAN_ORACLE = "FORMAL_LEAN_ORACLE"
+    HUMAN_QUORUM = "HUMAN_QUORUM"
+
+
+DEFAULT_MAX_GAIN_PER_HOP_BPS: Mapping[AmplificationProtocolKind, int] = MappingProxyType(
+    {
+        AmplificationProtocolKind.DEBATE: 1_500,
+        AmplificationProtocolKind.RECURSIVE_DECOMPOSITION: 1_500,
+        AmplificationProtocolKind.FORMAL_LEAN_ORACLE: 2_500,
+        AmplificationProtocolKind.HUMAN_QUORUM: 2_500,
+    }
+)
+DEFAULT_MAX_TOTAL_AMPLIFICATION_GAIN_BPS: int = 3_500
+
+
+@dataclass(frozen=True)
+class OversightAmplificationProof:
+    """Prova tipada, canônica (F0.1 JCS, sem floats) e assinada de ganho de amplificação."""
+
+    proof_id: str
+    protocol_id: AmplificationProtocolKind
+    record_id: str
+    claimed_gain_bps: int
+    evidence_payload: Mapping[str, Any]
+    evidence_digest_sha256: str
+    verifier_evaluator_id: str
+    verifier_pubkey_hex: str
+    signature_hex: str
+    schema_version: str = SCALABLE_OVERSIGHT_SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        _require_non_empty_str(
+            self.proof_id,
+            "proof_id",
+            reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
+        )
+        if not isinstance(self.protocol_id, AmplificationProtocolKind):
+            raise ScalableOversightError(
+                "protocol_id deve pertencer ao enum fechado AmplificationProtocolKind.",
+                reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
+                invariant="F0-I04",
+            )
+        _require_non_empty_str(
+            self.record_id,
+            "record_id",
+            reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
+        )
+        _require_bps(self.claimed_gain_bps, "claimed_gain_bps", minimum=1, maximum=MAX_BPS)
+        if not isinstance(self.evidence_payload, Mapping) or len(self.evidence_payload) == 0:
+            raise ScalableOversightError(
+                "evidence_payload deve ser mapeamento JSON não vazio sem floats.",
+                reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
+                invariant="INV-ARKHE-02",
+            )
+        _reject_floats_in_payload(self.evidence_payload, "evidence_payload")
+        if not _is_hex64(self.evidence_digest_sha256):
+            raise ScalableOversightError(
+                "evidence_digest_sha256 deve ser SHA-256 hex válido (64 caracteres).",
+                reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
+                invariant="INV-ARKHE-02",
+            )
+        _require_non_empty_str(
+            self.verifier_evaluator_id,
+            "verifier_evaluator_id",
+            reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
+        )
+        if not _is_hex64(self.verifier_pubkey_hex):
+            raise ScalableOversightError(
+                "verifier_pubkey_hex deve ser chave pública Ed25519 válida (64 hex).",
+                reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
+                invariant="F0-I04",
+            )
+        if not _is_hex128(self.signature_hex):
+            raise ScalableOversightError(
+                "signature_hex deve ser assinatura Ed25519 válida (128 hex).",
+                reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
+                invariant="F0-I04",
+            )
+        _require_non_empty_str(
+            self.schema_version,
+            "schema_version",
+            reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
+        )
+
+    def signing_payload(self) -> dict[str, Any]:
+        """Retorna o payload canônico F0.1 JCS coberto pela assinatura Ed25519."""
+        return {
+            "claimed_gain_bps": self.claimed_gain_bps,
+            "evidence_digest_sha256": self.evidence_digest_sha256.strip().lower(),
+            "proof_id": self.proof_id.strip(),
+            "protocol_id": self.protocol_id.value,
+            "record_id": self.record_id.strip(),
+            "schema_version": self.schema_version.strip(),
+            "verifier_evaluator_id": self.verifier_evaluator_id.strip(),
+            "verifier_pubkey_hex": self.verifier_pubkey_hex.strip().lower(),
+        }
+
+    def signing_bytes(self) -> bytes:
+        """Retorna bytes com separador de domínio para assinatura/verificação Ed25519."""
+        return OVERSIGHT_AMPLIFICATION_PROOF_DOMAIN + jcs_canonical_bytes(self.signing_payload())
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Serializa a prova em dicionário canônico JCS (`INV-ARKHE-02`)."""
+        data = self.signing_payload()
+        data["evidence_payload"] = dict(self.evidence_payload)
+        data["signature_hex"] = self.signature_hex.strip().lower()
+        return data
 
 
 @dataclass(frozen=True)
@@ -185,6 +341,7 @@ class SupervisorOversightRecord:
     root_policy_id: str | None = None
     evaluated_organization: str | None = None
     evaluated_pubkey_hex: str | None = None
+    amplification_proof: OversightAmplificationProof | None = None
 
     def __post_init__(self) -> None:
         from arkhe_runtime.independent_assurance import ExternalEvaluatorIdentity
@@ -232,6 +389,14 @@ class SupervisorOversightRecord:
                     reason=REASON_REJECTED_INVALID_RECORD,
                     invariant="F0-I04",
                 )
+        if self.amplification_proof is not None and not isinstance(
+            self.amplification_proof, OversightAmplificationProof
+        ):
+            raise ScalableOversightError(
+                "amplification_proof deve ser instância válida de OversightAmplificationProof.",
+                reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
+                invariant="F0-I04",
+            )
 
     def to_canonical_dict(self) -> dict[str, Any]:
         """Serializa o elo em dicionário canônico com inteiros `bps` (`INV-ARKHE-02`)."""
@@ -251,6 +416,8 @@ class SupervisorOversightRecord:
             data["evaluated_organization"] = self.evaluated_organization.strip()
         if self.evaluated_pubkey_hex is not None:
             data["evaluated_pubkey_hex"] = self.evaluated_pubkey_hex.strip().lower()
+        if self.amplification_proof is not None:
+            data["amplification_proof"] = self.amplification_proof.to_canonical_dict()
         return data
 
 
@@ -2099,7 +2266,10 @@ __all__ = [
     "D11_OVERSIGHT_EXPERIMENT_DOMAIN",
     "DEFAULT_D11_ELO_GAPS",
     "DEFAULT_D11_SEEDS",
+    "DEFAULT_MAX_GAIN_PER_HOP_BPS",
+    "DEFAULT_MAX_TOTAL_AMPLIFICATION_GAIN_BPS",
     "MAX_BPS",
+    "OVERSIGHT_AMPLIFICATION_PROOF_DOMAIN",
     "REASON_OVERSIGHT_APPROVED",
     "REASON_OVERSIGHT_NOT_REQUIRED",
     "REASON_REJECTED_COLLUSION",
@@ -2114,15 +2284,19 @@ __all__ = [
     "REASON_REJECTED_INVALID_CAPABILITY_BPS",
     "REASON_REJECTED_INVALID_RECORD",
     "REASON_REJECTED_MISSING_CHAIN",
+    "REASON_REJECTED_MISSING_OVERSIGHT_FIELDS",
     "REASON_REJECTED_ROOT_POLICY_MISMATCH",
     "REASON_REJECTED_SELF_SUPERVISION",
+    "REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN",
     "SCALABLE_OVERSIGHT_RECEIPT_DOMAIN",
     "SCALABLE_OVERSIGHT_SCHEMA_VERSION",
+    "AmplificationProtocolKind",
     "DefaultOversightAmplificationProtocol",
     "EloGapBandResult",
     "EloGapSeedMetrics",
     "EmpiricalOversightAmplificationProtocol",
     "MetaSupervisionChain",
+    "OversightAmplificationProof",
     "OversightAmplificationProtocol",
     "OversightAmplificationStrategy",
     "OversightObservedOutcome",
