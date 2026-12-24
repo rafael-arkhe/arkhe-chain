@@ -13,6 +13,10 @@ Consolida em um relatório JSON canônico e determinístico:
 5. Artefato de governança compatível com `M7GovernanceGate.evaluate_claim()`,
    mantendo o estágio local em `TESTED`/`VERIFIED` e exigindo run independente
    verde de TLC/Kani para promoção a `INDEPENDENTLY_REPRODUCED`.
+
+Contrato de canonicalização (`F0-I03`): todo hash estruturado do bundle `SS-I19`
+obedece estritamente à disciplina `UTF-8 -> NFC -> RFC 8785 JCS`, rejeitando em
+modo fail-closed valores não finitos (`NaN`/`Inf`) e colisões de chave após NFC.
 """
 
 from __future__ import annotations
@@ -167,13 +171,19 @@ def _ensure_repo_import_paths(repo_root: Path) -> None:
 
 
 def _canonical_json_bytes(payload: Mapping[str, Any]) -> bytes:
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
-        "utf-8"
-    )
+    """Serializa payload em bytes UTF-8 canônicos sob `UTF-8 -> NFC -> RFC 8785 JCS` (`F0-I03`)."""
+    _ensure_repo_import_paths(ROOT)
+    from arkhe_runtime.experiment_contract import jcs_canonical_bytes
+
+    return jcs_canonical_bytes(payload)
 
 
 def _canonical_sha256(payload: Mapping[str, Any]) -> str:
-    return hashlib.sha256(_canonical_json_bytes(payload)).hexdigest()
+    """Computa SHA-256 canônico sob `UTF-8 -> NFC -> RFC 8785 JCS` (`F0-I03`)."""
+    _ensure_repo_import_paths(ROOT)
+    from arkhe_runtime.experiment_contract import sha256_jcs_canonical
+
+    return sha256_jcs_canonical(payload)
 
 
 def _rel_posix(path: Path, repo_root: Path) -> str:
@@ -554,9 +564,11 @@ def _build_m7_governance(
     all_formal_files_exist = all(
         formal_artifacts["files"][rel]["exists"] for rel in FORMAL_ARTIFACT_REL_PATHS
     )
+    manifest_identity_verified = source_manifest_section["manifest_identity_verified"] is True
     source_checked_ok = (
         phase0["contract_status"] == "FROZEN"
         and phase0["promotion_allowed"] is True
+        and manifest_identity_verified
         and source_manifest_section["signature_label_valid"] is True
         and all_formal_files_exist
     )
@@ -647,7 +659,19 @@ def _build_m7_governance(
         independent_blocked_reason = None
 
     gate = M7GovernanceGate()
-    decision = gate.evaluate_claim(claimed_state, artifacts=artifacts)
+    if not manifest_identity_verified:
+        decision = gate._build_decision(
+            allowed=False,
+            previous_state=EvidenceState.SPECIFIED,
+            requested_state=claimed_state,
+            effective_state=EvidenceState.SPECIFIED,
+            demoted=True,
+            reasons=("source_manifest_identity_failed",),
+            invariants=("SS-I18", "SS-I19"),
+            mitigations=("TM-18", "TM-19", "TM-20"),
+        )
+    else:
+        decision = gate.evaluate_claim(claimed_state, artifacts=artifacts)
 
     m7_section = {
         "claimed_state": claimed_state.value,
@@ -753,6 +777,7 @@ def _evaluate_exit_code(
     core_ok = (
         phase0["contract_status"] == "FROZEN"
         and phase0["promotion_allowed"] is True
+        and sm_section["manifest_identity_verified"] is True
         and sm_section["signature_label_valid"] is True
         and formal["tla_invariants_present"] is True
         and formal["kani_harness_present"] is True

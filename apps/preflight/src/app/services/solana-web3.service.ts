@@ -13,6 +13,11 @@ import {
 import {base58Decode, base58Encode, hexToBytes, sha256Sync} from './crypto-utils';
 import {tPreflight} from './preflight-i18n';
 import {
+  readSessionItem,
+  removeSessionItem,
+  writeSessionItem
+} from './safe-storage';
+import {
   parseSolanaRpcJsonResponse,
   sanitizeErrorSummary,
   SolanaProxyError
@@ -103,7 +108,12 @@ export class SolanaWeb3Service {
 
   constructor() {
     if (typeof window !== 'undefined') {
-      void this.initStoredEphemeralWallet().catch(error => this.walletState.update(state => ({ ...state, error: String(error) })));
+      void this.initStoredEphemeralWallet().catch(() =>
+        this.walletState.update(state => ({
+          ...state,
+          error: 'Não foi possível restaurar a carteira efêmera da sessão.'
+        }))
+      );
     }
   }
 
@@ -300,9 +310,17 @@ export class SolanaWeb3Service {
       this.ephemeralSecretKey = pair.privateKey;
       const publicKey = base58Encode(publicBytes);
       try {
-        sessionStorage.setItem('arkhe_ephemeral_v2', btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.exportKey('pkcs8', pair.privateKey)))));
-        sessionStorage.setItem('arkhe_ephemeral_v2_pubkey', publicKey);
-      } catch { /* The in-memory wallet remains usable without session storage. */ }
+        const exportedPrivateKey = btoa(
+          String.fromCharCode(...new Uint8Array(await crypto.subtle.exportKey('pkcs8', pair.privateKey)))
+        );
+        if (writeSessionItem('arkhe_ephemeral_v2', exportedPrivateKey)) {
+          if (!writeSessionItem('arkhe_ephemeral_v2_pubkey', publicKey)) {
+            removeSessionItem('arkhe_ephemeral_v2');
+          }
+        }
+      } catch {
+        /* A carteira em memória permanece utilizável sem persistência na sessão. */
+      }
       this.walletState.set({ connected: true, connecting: false, airdropping: false, publicKey, balanceLamports: 0, balanceSol: 0,
         providerType: 'ephemeral', walletName: 'Carteira Efêmera Devnet', cluster: this.selectedCluster(),
         lastUpdated: new Date().toISOString(), error: null });
@@ -317,8 +335,8 @@ export class SolanaWeb3Service {
   private async initStoredEphemeralWallet(): Promise<void> {
     if (typeof window === 'undefined') return;
     try {
-      const savedKey = sessionStorage.getItem('arkhe_ephemeral_v2');
-      const publicKey = sessionStorage.getItem('arkhe_ephemeral_v2_pubkey');
+      const savedKey = readSessionItem('arkhe_ephemeral_v2');
+      const publicKey = readSessionItem('arkhe_ephemeral_v2_pubkey');
       if (savedKey && publicKey) {
         const bytes = Uint8Array.from(atob(savedKey), character => character.charCodeAt(0));
         const privateKey = await crypto.subtle.importKey('pkcs8', bytes, 'Ed25519', true, ['sign']);
@@ -330,15 +348,15 @@ export class SolanaWeb3Service {
         await this.refreshBalance();
       }
     } catch {
-      sessionStorage.removeItem('arkhe_ephemeral_v2');
-      sessionStorage.removeItem('arkhe_ephemeral_v2_pubkey');
+      removeSessionItem('arkhe_ephemeral_v2');
+      removeSessionItem('arkhe_ephemeral_v2_pubkey');
     }
   }
 
   disconnectWallet(): void {
     this.ephemeralSecretKey = null;
-    sessionStorage.removeItem('arkhe_ephemeral_v2');
-    sessionStorage.removeItem('arkhe_ephemeral_v2_pubkey');
+    removeSessionItem('arkhe_ephemeral_v2');
+    removeSessionItem('arkhe_ephemeral_v2_pubkey');
     const provider = this.getInjectedProvider();
     if (provider && this.walletState().providerType === 'injected') {
       try {
