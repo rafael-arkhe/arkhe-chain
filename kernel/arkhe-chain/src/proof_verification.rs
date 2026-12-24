@@ -814,6 +814,127 @@ mod tests {
             Err(ChainError::RpcUnavailable)
         );
         handle2.join().expect("join 500 server");
+
+        // 3. Rejeita URLs inseguras (169.254.169.254, fe80::/10, user:pass@, http:// remoto).
+        for bad_url in [
+            "http://rpc.example.com",
+            "https://user:pass@rpc.example.com",
+            "http://169.254.169.254/latest/meta-data",
+            "https://169.254.169.254",
+            "http://[fe80::1]:8545",
+            "http://[::ffff:169.254.169.254]:8545",
+        ] {
+            let bad_verifier = EvmStaticCallGroth16Verifier::new(bad_url, [0x22; 20])
+                .with_timeout(Duration::from_millis(200));
+            assert_eq!(
+                bad_verifier.verify(PHASE0_SELECTOR, &seal, &anchor),
+                Err(ChainError::RpcUnavailable),
+                "verifier deve rejeitar URL insegura: {bad_url}"
+            );
+        }
+
+        // 4. Rejeita user:pass@ apontando para loopback antes de qualquer I/O de rede.
+        let (userinfo_url, userinfo_hits, _, userinfo_handle) = spawn_mock_rpc(
+            "200 OK",
+            json!({"jsonrpc": "2.0", "id": 1, "result": format!("0x{:0>64}", "1")}).to_string(),
+            Duration::ZERO,
+        );
+        let userinfo_injected = userinfo_url.replacen("http://", "http://user:pass@", 1);
+        let userinfo_verifier = EvmStaticCallGroth16Verifier::new(&userinfo_injected, [0x22; 20]);
+        assert_eq!(
+            userinfo_verifier.verify(PHASE0_SELECTOR, &seal, &anchor),
+            Err(ChainError::RpcUnavailable)
+        );
+        assert_eq!(
+            userinfo_hits.load(Ordering::SeqCst),
+            0,
+            "URL com user:pass@ não pode enviar requisição HTTP"
+        );
+        drop(userinfo_handle);
+
+        // 5. Rejeita redirect 302 sem vazar Authorization ou ApiKey para outro servidor.
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        for auth in [
+            crate::RpcAuth::Bearer("token-secreto".to_string()),
+            crate::RpcAuth::ApiKey {
+                header: "X-API-Key".to_string(),
+                value: "chave-secreta".to_string(),
+            },
+        ] {
+            let evil_listener = TcpListener::bind("127.0.0.1:0").expect("bind evil");
+            let evil_addr = evil_listener.local_addr().expect("evil addr");
+            evil_listener.set_nonblocking(true).expect("nonblocking");
+            let evil_hits = std::sync::Arc::new(AtomicUsize::new(0));
+            let evil_hits_bg = std::sync::Arc::clone(&evil_hits);
+
+            let redir_listener = TcpListener::bind("127.0.0.1:0").expect("bind redirect");
+            let redir_addr = redir_listener.local_addr().expect("redirect addr");
+            let redir_handle = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = redir_listener.accept() {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf);
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://{evil_addr}/hijack\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+            });
+
+            let verifier_redir =
+                EvmStaticCallGroth16Verifier::new(format!("http://{redir_addr}"), [0x22; 20])
+                    .with_auth(Some(auth))
+                    .with_timeout(Duration::from_secs(2));
+            assert_eq!(
+                verifier_redir.verify(PHASE0_SELECTOR, &seal, &anchor),
+                Err(ChainError::RpcUnavailable)
+            );
+            redir_handle.join().expect("join redirect server");
+            if evil_listener.accept().is_ok() {
+                evil_hits_bg.fetch_add(1, Ordering::SeqCst);
+            }
+            assert_eq!(
+                evil_hits.load(Ordering::SeqCst),
+                0,
+                "redirect 302 não pode ser seguido nem vazar Authorization/ApiKey"
+            );
+        }
+
+        // 6. Rejeita payload > 2 MiB (streaming sem Content-Length e com Content-Length).
+        let big_listener = TcpListener::bind("127.0.0.1:0").expect("bind big");
+        let big_addr = big_listener.local_addr().expect("big addr");
+        let valid_json =
+            json!({"jsonrpc": "2.0", "id": 1, "result": format!("0x{:0>64}", "1")}).to_string();
+        let big_handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = big_listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(head.as_bytes());
+                let chunk = vec![b' '; 64 * 1024];
+                let mut remaining = crate::ethereum::MAX_RPC_RESPONSE_BYTES + 64;
+                while remaining > 0 {
+                    let n = remaining.min(chunk.len());
+                    if stream.write_all(&chunk[..n]).is_err() {
+                        break;
+                    }
+                    remaining -= n;
+                }
+                let _ = stream.write_all(valid_json.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        let big_verifier =
+            EvmStaticCallGroth16Verifier::new(format!("http://{big_addr}"), [0x22; 20])
+                .with_timeout(Duration::from_secs(2));
+        assert_eq!(
+            big_verifier.verify(PHASE0_SELECTOR, &seal, &anchor),
+            Err(ChainError::RpcUnavailable)
+        );
+        let _ = big_handle.join();
     }
 
     #[test]

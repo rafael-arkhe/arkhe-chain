@@ -739,3 +739,159 @@ impl ValidityBridge {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proof_verification::PHASE0_SELECTOR;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    fn sample_seal() -> Vec<u8> {
+        let mut seal = vec![0xabu8; SEAL_LEN];
+        seal[..4].copy_from_slice(&PHASE0_SELECTOR);
+        seal
+    }
+
+    fn sample_request(seal: &[u8]) -> SettleRequest<'_> {
+        SettleRequest {
+            bridge: [0x22; 20],
+            block_number: 7,
+            state_root: [0x44; 32],
+            seal,
+        }
+    }
+
+    #[test]
+    fn http_settlement_rpc_rejects_unsafe_urls_redirects_and_oversized_bodies() {
+        let seal = sample_seal();
+        let req = sample_request(&seal);
+
+        // 1. Rejeita URLs inseguras (http:// remoto, user:pass@, 169.254.169.254, fe80::/10).
+        for bad_url in [
+            "http://rpc.example.com",
+            "https://user:pass@rpc.example.com",
+            "http://169.254.169.254/latest/meta-data",
+            "https://169.254.169.254",
+            "http://[fe80::1]:8545",
+            "http://[::ffff:169.254.169.254]:8545",
+        ] {
+            let rpc = HttpSettlementRpc::new(
+                SettlementBridgeConfig::new([0x22; 20], [0x33; 20], bad_url)
+                    .with_timeout(Duration::from_millis(200)),
+            );
+            assert_eq!(
+                rpc.settle(&req).unwrap_err(),
+                ChainError::RpcUnavailable,
+                "HttpSettlementRpc deve rejeitar URL insegura: {bad_url}"
+            );
+        }
+
+        // 2. Rejeita user:pass@ apontando para loopback antes de abrir conexão.
+        let userinfo_listener = TcpListener::bind("127.0.0.1:0").expect("bind userinfo");
+        let userinfo_addr = userinfo_listener.local_addr().expect("userinfo addr");
+        userinfo_listener
+            .set_nonblocking(true)
+            .expect("nonblocking");
+        let rpc_userinfo = HttpSettlementRpc::new(SettlementBridgeConfig::new(
+            [0x22; 20],
+            [0x33; 20],
+            format!("http://user:pass@{userinfo_addr}"),
+        ));
+        assert_eq!(
+            rpc_userinfo.settle(&req).unwrap_err(),
+            ChainError::RpcUnavailable
+        );
+        assert!(
+            userinfo_listener.accept().is_err(),
+            "URL com user:pass@ não pode enviar requisição HTTP"
+        );
+
+        // 3. Rejeita redirect 302 sem seguir nem vazar Authorization ou ApiKey.
+        for auth in [
+            RpcAuth::Bearer("token-settlement".to_string()),
+            RpcAuth::ApiKey {
+                header: "X-API-Key".to_string(),
+                value: "apikey-settlement".to_string(),
+            },
+        ] {
+            let evil_listener = TcpListener::bind("127.0.0.1:0").expect("bind evil");
+            let evil_addr = evil_listener.local_addr().expect("evil addr");
+            evil_listener.set_nonblocking(true).expect("nonblocking");
+            let evil_hits = Arc::new(AtomicUsize::new(0));
+            let evil_hits_bg = Arc::clone(&evil_hits);
+
+            let redir_listener = TcpListener::bind("127.0.0.1:0").expect("bind redirect");
+            let redir_addr = redir_listener.local_addr().expect("redirect addr");
+            let redir_handle = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = redir_listener.accept() {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf);
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://{evil_addr}/hijack\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+            });
+
+            let rpc_redir = HttpSettlementRpc::new(
+                SettlementBridgeConfig::new([0x22; 20], [0x33; 20], format!("http://{redir_addr}"))
+                    .with_auth(Some(auth))
+                    .with_timeout(Duration::from_secs(2)),
+            );
+            assert_eq!(
+                rpc_redir.settle(&req).unwrap_err(),
+                ChainError::RpcUnavailable
+            );
+            redir_handle.join().expect("join redirect");
+            if evil_listener.accept().is_ok() {
+                evil_hits_bg.fetch_add(1, Ordering::SeqCst);
+            }
+            assert_eq!(
+                evil_hits.load(Ordering::SeqCst),
+                0,
+                "redirect 302 não pode ser seguido nem vazar credenciais"
+            );
+        }
+
+        // 4. Rejeita payload > 2 MiB sem alocar resposta ilimitada.
+        let big_listener = TcpListener::bind("127.0.0.1:0").expect("bind big");
+        let big_addr = big_listener.local_addr().expect("big addr");
+        let tx_hash_hex = format!("0x{}", hex::encode([0x99u8; 32]));
+        let valid_send_resp = json!({"jsonrpc": "2.0", "id": 1, "result": tx_hash_hex}).to_string();
+        let big_handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = big_listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let head =
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(head.as_bytes());
+                let chunk = vec![b' '; 64 * 1024];
+                let mut remaining = crate::ethereum::MAX_RPC_RESPONSE_BYTES + 64;
+                while remaining > 0 {
+                    let n = remaining.min(chunk.len());
+                    if stream.write_all(&chunk[..n]).is_err() {
+                        break;
+                    }
+                    remaining -= n;
+                }
+                let _ = stream.write_all(valid_send_resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        let rpc_big = HttpSettlementRpc::new(
+            SettlementBridgeConfig::new([0x22; 20], [0x33; 20], format!("http://{big_addr}"))
+                .with_timeout(Duration::from_secs(2)),
+        );
+        assert_eq!(
+            rpc_big.settle(&req).unwrap_err(),
+            ChainError::RpcUnavailable
+        );
+        let _ = big_handle.join();
+    }
+}
