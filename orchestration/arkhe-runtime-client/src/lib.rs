@@ -10,6 +10,7 @@
 
 #![deny(unsafe_code)]
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
 pub use arkhe_core::{
@@ -33,6 +34,196 @@ type HmacSha256 = Hmac<Sha256>;
 
 /// Timeout padrão aplicado às chamadas HTTP do `ArkheRuntimeClient`.
 pub const DEFAULT_CLIENT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Teto padrão (em bytes) para leitura de corpo HTTP de respostas do `arkhe-runtime` (2 MiB).
+pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+const BLOCKED_METADATA_HOSTS: [&str; 5] = [
+    "169.254.169.254",
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata.azure.internal",
+    "instance-data",
+];
+
+const AWS_EC2_IPV6_METADATA: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
+
+/// Política configurável de egress HTTP aplicada pelo `ArkheRuntimeClient` e por
+/// `RuntimeCredentialProvider::TokenExchange`.
+///
+/// Redirecionamentos HTTP 3xx são sempre bloqueados (`reqwest::redirect::Policy::none()`)
+/// e não podem ser habilitados por esta política.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuntimeEgressPolicy {
+    /// Permite `http://` exclusivamente para endereços estritos de loopback
+    /// (`localhost`, `127.0.0.0/8` e `::1`). Quando `false`, exige `https://`.
+    pub allow_loopback_http: bool,
+    /// Limite máximo (em bytes) aceito ao ler o corpo de uma resposta HTTP.
+    pub max_response_bytes: usize,
+}
+
+impl Default for RuntimeEgressPolicy {
+    fn default() -> Self {
+        Self {
+            allow_loopback_http: true,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+        }
+    }
+}
+
+impl RuntimeEgressPolicy {
+    /// Cria uma política estrita que exige `https://` inclusive para loopback.
+    #[must_use]
+    pub const fn https_only() -> Self {
+        Self {
+            allow_loopback_http: false,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+        }
+    }
+
+    /// Define se `http://` em loopback estrito é permitido.
+    #[must_use]
+    pub const fn with_allow_loopback_http(mut self, allow_loopback_http: bool) -> Self {
+        self.allow_loopback_http = allow_loopback_http;
+        self
+    }
+
+    /// Define o teto máximo em bytes para leitura de respostas HTTP.
+    #[must_use]
+    pub const fn with_max_response_bytes(mut self, max_response_bytes: usize) -> Self {
+        self.max_response_bytes = max_response_bytes;
+        self
+    }
+
+    /// Valida os parâmetros internos da política em modo fail-closed.
+    pub fn validate(&self) -> Result<(), RuntimeClientError> {
+        if self.max_response_bytes == 0 {
+            return Err(RuntimeClientError::EgressPolicyViolation(
+                "max_response_bytes deve ser maior que zero".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Valida e normaliza uma URL de egress HTTP/HTTPS em modo fail-closed.
+    ///
+    /// Rejeita URLs vazias, caracteres de controle, esquemas fora de `http`/`https`,
+    /// credenciais embutidas (`user:pass@host`), hosts/IPs de metadata/link-local/multicast/não
+    /// especificados e `http://` fora de loopback estrito (ou qualquer `http://` quando
+    /// `allow_loopback_http == false`).
+    pub fn validate_url(&self, raw_url: &str) -> Result<String, RuntimeClientError> {
+        self.validate()?;
+        let trimmed = raw_url.trim();
+        if trimmed.is_empty() {
+            return Err(RuntimeClientError::InvalidBaseUrl);
+        }
+        if trimmed.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+            return Err(RuntimeClientError::EgressPolicyViolation(
+                "URL de egress contém caracteres de controle proibidos".into(),
+            ));
+        }
+        let parsed = reqwest::Url::parse(trimmed).map_err(|err| {
+            RuntimeClientError::EgressPolicyViolation(format!("URL de egress inválida: {err}"))
+        })?;
+
+        let scheme = parsed.scheme();
+        if scheme != "http" && scheme != "https" {
+            return Err(RuntimeClientError::EgressPolicyViolation(format!(
+                "esquema de URL não permitido para egress HTTP: {scheme}"
+            )));
+        }
+
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(RuntimeClientError::EgressPolicyViolation(
+                "URL de egress não pode conter credenciais embutidas".into(),
+            ));
+        }
+
+        let Some(raw_host) = parsed.host_str() else {
+            return Err(RuntimeClientError::EgressPolicyViolation(
+                "URL de egress sem host".into(),
+            ));
+        };
+        let normalized_host = raw_host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if normalized_host.is_empty() {
+            return Err(RuntimeClientError::EgressPolicyViolation(
+                "URL de egress com host vazio".into(),
+            ));
+        }
+
+        if BLOCKED_METADATA_HOSTS.contains(&normalized_host.as_str()) {
+            return Err(RuntimeClientError::EgressPolicyViolation(format!(
+                "host de metadata bloqueado pela política de egress: {normalized_host}"
+            )));
+        }
+
+        let is_loopback = if let Ok(ip) = normalized_host.parse::<IpAddr>() {
+            validate_ip_egress(ip)?;
+            is_ip_loopback(ip)
+        } else {
+            normalized_host == "localhost"
+        };
+
+        if scheme == "http" {
+            if !self.allow_loopback_http {
+                return Err(RuntimeClientError::EgressPolicyViolation(
+                    "HTTP em texto claro bloqueado (política HTTPS-only ativa)".into(),
+                ));
+            }
+            if !is_loopback {
+                return Err(RuntimeClientError::EgressPolicyViolation(format!(
+                    "HTTP em texto claro permitido apenas para loopback estrito; host rejeitado: {normalized_host}"
+                )));
+            }
+        }
+
+        Ok(parsed.as_str().trim_end_matches('/').to_owned())
+    }
+}
+
+fn validate_ipv4_egress(ip: Ipv4Addr) -> Result<(), RuntimeClientError> {
+    if ip.is_link_local() || ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() {
+        return Err(RuntimeClientError::EgressPolicyViolation(format!(
+            "endereço IPv4 bloqueado pela política de egress: {ip}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_ip_egress(ip: IpAddr) -> Result<(), RuntimeClientError> {
+    match ip {
+        IpAddr::V4(v4) => validate_ipv4_egress(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return validate_ipv4_egress(mapped);
+            }
+            let is_link_local = (v6.segments()[0] & 0xffc0) == 0xfe80;
+            if v6 == AWS_EC2_IPV6_METADATA
+                || is_link_local
+                || v6.is_unspecified()
+                || v6.is_multicast()
+            {
+                return Err(RuntimeClientError::EgressPolicyViolation(format!(
+                    "endereço IPv6 bloqueado pela política de egress: {v6}"
+                )));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn is_ip_loopback(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map_or_else(|| v6.is_loopback(), |v4| v4.is_loopback()),
+    }
+}
 
 /// Validade padrão (em segundos) para tokens delegados HMAC-SHA256.
 pub const DEFAULT_DELEGATED_TOKEN_TTL_SECS: i64 = 60;
@@ -1126,6 +1317,10 @@ pub enum RuntimeClientError {
     },
     #[error("arkhe-runtime retornou HTTP {status}: {body}")]
     HttpStatus { status: u16, body: String },
+    #[error("política de egress HTTP violada: {0}")]
+    EgressPolicyViolation(String),
+    #[error("resposta HTTP excedeu o limite máximo de {limit_bytes} bytes")]
+    ResponseTooLarge { limit_bytes: usize },
     #[error("resposta JSON inválida do arkhe-runtime: {0}")]
     InvalidResponse(String),
 }
@@ -2303,5 +2498,83 @@ mod tests {
             serde_json::from_value(serde_json::json!({ "record_hash": "cc".repeat(32) })).unwrap();
         assert!(minimal.acal_summary.is_none());
         assert!(minimal.acal_snapshot.is_none());
+    }
+
+    #[test]
+    fn egress_policy_enforces_https_or_strict_loopback_and_blocks_ssrf_targets() {
+        let default_policy = RuntimeEgressPolicy::default();
+        assert!(default_policy.allow_loopback_http);
+        assert_eq!(
+            default_policy.max_response_bytes,
+            DEFAULT_MAX_RESPONSE_BYTES
+        );
+
+        // Padrão seguro aceita HTTPS e HTTP exclusivamente em loopback estrito
+        assert_eq!(
+            default_policy
+                .validate_url("https://runtime.arkhe.internal/")
+                .unwrap(),
+            "https://runtime.arkhe.internal"
+        );
+        assert_eq!(
+            default_policy
+                .validate_url("http://127.0.0.1:8080/")
+                .unwrap(),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            default_policy
+                .validate_url("http://localhost:8080")
+                .unwrap(),
+            "http://localhost:8080"
+        );
+        assert_eq!(
+            default_policy.validate_url("http://[::1]:8080").unwrap(),
+            "http://[::1]:8080"
+        );
+
+        // HTTP não-loopback, esquemas proibidos, credenciais embutidas e alvos de metadata são bloqueados
+        for rejected in [
+            "http://example.com",
+            "http://10.0.0.1:8080",
+            "http://169.254.169.254/latest/meta-data",
+            "https://169.254.169.254/latest/meta-data",
+            "https://metadata.google.internal/computeMetadata/v1",
+            "https://[fd00:ec2::254]/latest/meta-data",
+            "https://[fe80::1]/",
+            "https://0.0.0.0:8080",
+            "https://user:pass@runtime.arkhe.internal",
+            "file:///etc/passwd",
+            "ftp://runtime.arkhe.internal",
+            "http://127.0.0.1:8080/\r\nX-Injected: 1",
+        ] {
+            let err = default_policy
+                .validate_url(rejected)
+                .expect_err("URL fora da política deve falhar fechado");
+            assert!(
+                matches!(err, RuntimeClientError::EgressPolicyViolation(_)),
+                "esperado EgressPolicyViolation para {rejected}, obtido {err:?}"
+            );
+        }
+
+        // Política HTTPS-only rejeita até HTTP em loopback
+        let strict_https = RuntimeEgressPolicy::https_only();
+        assert!(!strict_https.allow_loopback_http);
+        assert!(matches!(
+            strict_https.validate_url("http://127.0.0.1:8080"),
+            Err(RuntimeClientError::EgressPolicyViolation(_))
+        ));
+        assert!(strict_https.validate_url("https://127.0.0.1:8443").is_ok());
+
+        // Teto zero de resposta falha fechado
+        let zero_limit = RuntimeEgressPolicy::default().with_max_response_bytes(0);
+        assert!(matches!(
+            zero_limit.validate(),
+            Err(RuntimeClientError::EgressPolicyViolation(_))
+        ));
+        assert!(matches!(
+            zero_limit.validate_url("https://runtime.arkhe.internal"),
+            Err(RuntimeClientError::EgressPolicyViolation(_))
+        ));
     }
 }
