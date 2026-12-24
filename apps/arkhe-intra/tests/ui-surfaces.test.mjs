@@ -3491,3 +3491,52 @@ test('test_assistant_supports_cancel_via_abort_controller_and_unmount_cleanup', 
     '/assistente deve exibir aviso neutro em role="status" sem <Notice error>',
   );
 });
+
+test('arkhe-intra workbench surfaces (/desenvolvimento, /avaliacoes) provide inline retry recovery via QueryPanelState', () => {
+  // 1. Bancada de desenvolvimento (app/desenvolvimento/page.tsx): overview e preview
+  const devSrc = readFileSync(join(root, 'app/desenvolvimento/page.tsx'), 'utf8');
+  assert.match(
+    devSrc,
+    /import\s*\{[^}]*\bQueryPanelState\b[^}]*\}\s*from\s*['"]@\/components\/ui['"]/,
+    'app/desenvolvimento/page.tsx deve importar QueryPanelState de @/components/ui',
+  );
+  assert.equal(
+    devSrc.includes('<Notice error>{overview.error.message}</Notice>'),
+    false,
+    'app/desenvolvimento/page.tsx não deve renderizar bloco cru <Notice error>{overview.error.message}</Notice> sem retry',
+  );
+  assert.equal(
+    devSrc.includes('<Notice error>{preview.error.message}</Notice>'),
+    false,
+    'app/desenvolvimento/page.tsx não deve renderizar bloco cru <Notice error>{preview.error.message}</Notice> sem retry',
+  );
+  assert.match(
+    devSrc,
+    /<QueryPanelState[\s\S]*?isPending=\{overview\.isPending\}[\s\S]*?isError=\{Boolean\(overview\.error\)\}[\s\S]*?error=\{overview\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+overview\.refetch\(\)\}[\s\S]*?retryDisabled=\{overview\.isFetching\}/,
+    'app/desenvolvimento/page.tsx deve conectar QueryPanelState a overview.refetch() e overview.isFetching',
+  );
+  assert.match(
+    devSrc,
+    /<QueryPanelState[\s\S]*?isPending=\{preview\.isPending\}[\s\S]*?isError=\{Boolean\(preview\.error\)\}[\s\S]*?error=\{preview\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+preview\.refetch\(\)\}[\s\S]*?retryDisabled=\{preview\.isFetching\}/,
+    'app/desenvolvimento/page.tsx deve conectar QueryPanelState a preview.refetch() e preview.isFetching',
+  );
+
+  // 2. Avaliações independentes (app/avaliacoes/page.tsx): overview
+  const avalSrc = readFileSync(join(root, 'app/avaliacoes/page.tsx'), 'utf8');
+  assert.match(
+    avalSrc,
+    /import\s*\{[^}]*\bQueryPanelState\b[^}]*\}\s*from\s*['"]@\/components\/ui['"]/,
+    'app/avaliacoes/page.tsx deve importar QueryPanelState de @/components/ui',
+  );
+  assert.equal(
+    avalSrc.includes('<Notice error>{overview.error.message}</Notice>'),
+    false,
+    'app/avaliacoes/page.tsx não deve renderizar bloco cru <Notice error>{overview.error.message}</Notice> sem retry',
+  );
+  assert.match(
+    avalSrc,
+    /<QueryPanelState[\s\S]*?isPending=\{overview\.isPending\}[\s\S]*?isError=\{Boolean\(overview\.error\)\}[\s\S]*?error=\{overview\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+overview\.refetch\(\)\}[\s\S]*?retryDisabled=\{overview\.isFetching\}/,
+    'app/avaliacoes/page.tsx deve conectar QueryPanelState a overview.refetch() e overview.isFetching',
+  );
+});
+
