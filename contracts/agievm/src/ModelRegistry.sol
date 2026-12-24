@@ -20,6 +20,15 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         REVOKED
     }
 
+    enum ExpressivityClass {
+        UNSPECIFIED,
+        TC0,
+        TC0_SSM_LINEAR,
+        NC1,
+        HYBRID_EXPLICIT_STATE,
+        OUT_OF_CLASS
+    }
+
     struct ProofSchemePolicy {
         ProofSchemeStatus status;
         uint64 sunsetTimestamp;
@@ -64,6 +73,9 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     error ModelWeightsHashMismatch(bytes32 modelId, bytes32 expected, bytes32 actual);
     error InvalidAssuranceBundleHash();
     error ModelAssuranceBundleHashAlreadyBound(bytes32 modelId);
+    error InvalidExpressivityClass();
+    error InvalidArchExpressivityDigest();
+    error ModelExpressivityAlreadyBound(bytes32 modelId);
 
     event StylusGateBound(address indexed stylusGate);
     event MetacognitiveGateBound(address indexed gate);
@@ -93,6 +105,10 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     );
     event ModelWeightsHashBound(bytes32 indexed modelId, bytes32 indexed weightsHash);
     event RequireAssuranceBundleBeforePromoteUpdated(bool required);
+    event ModelExpressivityBound(
+        bytes32 indexed modelId, ExpressivityClass indexed expressivityClass, bytes32 indexed archExpressivityDigest
+    );
+    event RequireExpressivityBeforePromoteUpdated(bool required);
 
     bytes32 public constant PROOF_SCHEME_BN254_GROTH16_TEE_V1 = keccak256("PROOF_SCHEME_BN254_GROTH16_TEE_V1");
 
@@ -101,6 +117,7 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     bool public uni7BridgeBound;
     bool public requirePinBeforePromote;
     bool public requireAssuranceBundleBeforePromote;
+    bool public requireExpressivityBeforePromote;
     bytes32 public activeModelId;
 
     mapping(bytes32 => address) private _models;
@@ -119,6 +136,8 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     mapping(bytes32 => bytes32) private _modelRefutationHashes;
     mapping(bytes32 => bytes32) private _modelAssuranceBundleHashes;
     mapping(bytes32 => bytes32) private _assuranceBundleByModelAndWeights;
+    mapping(bytes32 => ExpressivityClass) private _modelExpressivityClass;
+    mapping(bytes32 => bytes32) private _modelArchExpressivityDigest;
 
     constructor() {
         deployer = msg.sender;
@@ -351,6 +370,16 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     /// @notice Retorna o hash canônico de pesos (`weightsHash`) registrado para `modelId` (ou `bytes32(0)` se ausente).
     function modelWeightsHash(bytes32 modelId) external view returns (bytes32) {
         return _modelWeightsHashes[modelId];
+    }
+
+    /// @notice Retorna a classe de expressividade teórica (`ARCH-G1`) registrada para `modelId`.
+    function modelExpressivityClass(bytes32 modelId) external view returns (ExpressivityClass) {
+        return _modelExpressivityClass[modelId];
+    }
+
+    /// @notice Retorna o digest canônico de expressividade arquitetural (`ARCH-G1` + `ARCH-G2` / `OUT_OF_CLASS`) para `modelId`.
+    function modelArchExpressivityDigest(bytes32 modelId) external view returns (bytes32) {
+        return _modelArchExpressivityDigest[modelId];
     }
 
     /// @inheritdoc IModelVersionPromotionTarget
