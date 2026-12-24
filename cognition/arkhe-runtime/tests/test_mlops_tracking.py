@@ -1662,8 +1662,13 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
     )
     assert promo.model_id == result.manifest.model_id
     assert promo.global_agi_validated is False
+    assert promo.algorithm_card_digest == aaca_card.canonical_digest()
+    assert promo.derived_epistemic_state == aaca_derivation.epistemic_state.value
+    assert promo.expressivity_class == ExpressivityClass.TC0.value
     resolved = registry.resolve(result.manifest.model_id, weights_bytes=result.weights_bytes)
     assert resolved.verified is True
+    assert resolved.negative_benchmark_report is not None
+    assert promo.negative_benchmark_digest == resolved.negative_benchmark_report.report_digest
 
 
 def test_mlops_drift_gate_enforces_algorithm_card_ece_conformal_and_derives_epistemic_state(
