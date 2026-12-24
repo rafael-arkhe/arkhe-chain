@@ -28,6 +28,10 @@ def _validate_sha256_hex(value: str, field_name: str) -> str:
         raise ValueError(
             f"Campo '{field_name}' deve conter exatamente 64 caracteres hexadecimais (SHA-256)."
         )
+    if cleaned == "0" * 64:
+        raise ValueError(
+            f"FAIL_CLOSED: Campo '{field_name}' não pode ser digest placeholder zerado."
+        )
     return cleaned
 
 

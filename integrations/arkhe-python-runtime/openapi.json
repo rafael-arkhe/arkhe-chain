@@ -241,7 +241,7 @@
       },
       "CitationProofContract": {
         "additionalProperties": false,
-        "description": "Prova determinística de citação compatível com o contrato `arkhe-ask`.",
+        "description": "Prova determinística de citação compatível com o contrato `arkhe-ask`.\n\nInvariante fail-closed: `algorithm_card_digest`, quando informado, exige digest SHA-256\nhexadecimal válido e não zerado (rejeitando o placeholder `\"0\" * 64`).",
         "properties": {
           "algorithm_card_digest": {
             "anyOf": [

@@ -57,6 +57,7 @@ from arkhe_serving_gateway import (
     VoiceEventType,
     WhisperStreamingSttAdapter,
     create_serving_gateway_app,
+    derive_serving_epistemic_state,
 )
 from pydantic import ValidationError
 from starlette.testclient import TestClient
@@ -3220,5 +3221,146 @@ def test_serving_gateway_derives_epistemic_state_from_verified_citation_and_card
         await mock_supported.aclose()
         await mock_unsupported.aclose()
         await mock_forged_ask.aclose()
+
+    asyncio.run(_run())
+
+
+def test_serving_gateway_rejects_all_zero_algorithm_card_digest_placeholder() -> None:
+    """Teste consumidor fail-closed: rejeita digest placeholder zerado ('0'*64) sem promover para CALIBRATED_UNDER_SHIFT."""
+    zero_digest = "0" * 64
+    prefixed_zero_digest = f"0x{zero_digest}"
+    evidence_payload = [
+        {
+            "id": "ev-zero-1",
+            "text": "Recibos AFiR utilizam assinatura ML-DSA-65 e hash BLAKE3 com verificação fail-closed.",
+            "tenant_id": "tenant-zero",
+        }
+    ]
+    supported_answer = "Recibos AFiR utilizam assinatura ML-DSA-65 e hash BLAKE3."
+
+    # 1) CitationProofContract rejeita algorithm_card_digest zerado (com ou sem prefixo 0x).
+    for candidate in (zero_digest, prefixed_zero_digest):
+        with pytest.raises(ValueError, match="não pode ser digest placeholder zerado"):
+            CitationProofContract(
+                tenant_id="tenant-zero",
+                evidence_ids=["ev-zero-1"],
+                record_digest="d" * 64,
+                verifier_backend=CitationGateMode.ARKHE_ASK,
+                algorithm_card_digest=candidate,
+                derived_epistemic_state="CALIBRATED_UNDER_SHIFT",
+            )
+
+    # 2) derive_serving_epistemic_state nunca promove digest zerado para CALIBRATED_UNDER_SHIFT.
+    for candidate in (zero_digest, prefixed_zero_digest, f"  0X{zero_digest}  "):
+        with pytest.raises(ValueError, match="não pode ser digest placeholder zerado"):
+            derive_serving_epistemic_state(
+                verified=True,
+                record_digest="d" * 64,
+                evidence_ids=["ev-zero-1"],
+                algorithm_card_digest=candidate,
+            )
+
+    # 3) GatewayConfig rejeita algorithm_card_digest zerado na inicialização.
+    with pytest.raises(ValueError, match="não pode ser digest placeholder zerado"):
+        GatewayConfig(
+            vllm_base_url="http://vllm.local",
+            allow_insecure_unauthenticated=True,
+            algorithm_card_digest=zero_digest,
+        )
+
+    async def _run() -> None:
+        # 4) ArkheAskCitationVerifier.verify rejeita fail-closed resposta upstream com algorithm_card_digest zerado.
+        for candidate in (zero_digest, prefixed_zero_digest):
+            mock_zero_ask = httpx.AsyncClient(
+                transport=httpx.MockTransport(
+                    lambda _req, digest=candidate: httpx.Response(
+                        200,
+                        json={
+                            "citation_proof": {
+                                "tenant_id": "tenant-zero",
+                                "evidence_ids": ["ev-zero-1"],
+                                "record_digest": "e" * 64,
+                                "algorithm_card_digest": digest,
+                            }
+                        },
+                    )
+                )
+            )
+            ask_verifier = ArkheAskCitationVerifier(
+                "http://arkhe-ask.local",
+                client=mock_zero_ask,
+            )
+            with pytest.raises(UpstreamServingError) as exc_info:
+                await ask_verifier.verify(
+                    tenant_id="tenant-zero",
+                    query="Qual assinatura?",
+                    answer=supported_answer,
+                    evidence=[
+                        EvidenceChunk(
+                            id="ev-zero-1",
+                            text=evidence_payload[0]["text"],
+                            tenant_id="tenant-zero",
+                        )
+                    ],
+                    claims=[],
+                )
+            assert exc_info.value.error_code == "invalid_verifier_response"
+            await mock_zero_ask.aclose()
+
+        # 5) Fluxo HTTP end-to-end /v1/serving/stream falha fechado (503) sem emitir CALIBRATED_UNDER_SHIFT.
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v1/chat/completions":
+                return httpx.Response(
+                    200,
+                    content=_vllm_sse_bytes([supported_answer]),
+                    headers={"content-type": "text/event-stream"},
+                )
+            if request.url.path == "/v1/ask":
+                return httpx.Response(
+                    200,
+                    json={
+                        "citation_proof": {
+                            "tenant_id": "tenant-zero",
+                            "evidence_ids": ["ev-zero-1"],
+                            "record_digest": "f" * 64,
+                            "algorithm_card_digest": zero_digest,
+                        }
+                    },
+                )
+            return httpx.Response(404)
+
+        mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        app = create_serving_gateway_app(
+            GatewayConfig(
+                vllm_base_url="http://vllm.local",
+                arkhe_ask_url="http://arkhe-ask.local",
+                citation_gate_mode=CitationGateMode.ARKHE_ASK,
+                allow_insecure_unauthenticated=True,
+            ),
+            upstream_client=mock_client,
+            verifier=ArkheAskCitationVerifier("http://arkhe-ask.local", client=mock_client),
+            job_queue=InMemoryJobQueue(),
+            run_background_worker=False,
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://gateway.test"
+        ) as client:
+            resp = await client.post(
+                "/v1/serving/stream",
+                json={
+                    "tenant_id": "tenant-zero",
+                    "model": "qwen2.5",
+                    "prompt": "Qual assinatura os recibos AFiR utilizam?",
+                    "evidence": evidence_payload,
+                    "buffer_until_verified": True,
+                },
+            )
+            assert resp.status_code == 503
+            body = resp.json()
+            assert body["fail_closed"] is True
+            assert body["error"] == "invalid_verifier_response"
+            assert "CALIBRATED_UNDER_SHIFT" not in resp.text
+
+        await mock_client.aclose()
 
     asyncio.run(_run())
