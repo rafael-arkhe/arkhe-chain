@@ -5,8 +5,12 @@ import type { Preview } from '@intra/lib/enterprise-types';
 import {
   executeRepresentationFlow,
   formatAttachmentSummary,
+  formatRepresentationError,
   mergeIntermediatePems,
+  readPemFileDraft,
+  validatePemChainDraft,
   validateRepresentationPemInputs,
+  type PemChainDraft,
 } from '@/lib/onboarding-draft';
 import { useEnterprise } from './enterprise-context';
 
@@ -94,6 +98,8 @@ export function RepresentationDeclaration({
   const [files, setFiles] = useState<Record<string, File>>({});
   const [certificateFile, setCertificateFile] = useState<File | null>(null);
   const [intermediateFiles, setIntermediateFiles] = useState<File[]>([]);
+  const [pemDraft, setPemDraft] = useState<PemChainDraft>({ leaf: null, intermediates: [] });
+  const [readingPem, setReadingPem] = useState(false);
   const [key, setKey] = useState<File | null>(null);
   const [accepted, setAccepted] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -118,6 +124,29 @@ export function RepresentationDeclaration({
       recordedStatusRef.current?.focus();
     }
   }, [recorded]);
+
+  useEffect(() => {
+    let active = true;
+    if (!certificateFile && intermediateFiles.length === 0) {
+      setPemDraft({ leaf: null, intermediates: [] });
+      setReadingPem(false);
+      return;
+    }
+    setReadingPem(true);
+    void Promise.all([
+      certificateFile ? readPemFileDraft(certificateFile) : Promise.resolve(null),
+      Promise.all(intermediateFiles.map(file => readPemFileDraft(file))),
+    ]).then(([leaf, intermediates]) => {
+      if (!active) return;
+      setPemDraft({ leaf, intermediates });
+      setReadingPem(false);
+    });
+    return () => {
+      active = false;
+    };
+  }, [certificateFile, intermediateFiles]);
+
+  const pemChain = validatePemChainDraft(pemDraft);
   const policy = data.representationPolicy;
   const supported = Boolean(
     policy.gatewayConfigured && policy.custodyConfigured && policy.powersVerified,
@@ -139,6 +168,16 @@ export function RepresentationDeclaration({
     setBusy(true);
     setError('');
     try {
+      if (supported && certificateFile) {
+        if (readingPem) {
+          throw new Error('Aguarde a leitura dos certificados PEM antes de continuar.');
+        }
+        if (!pemChain.ready || !pemChain.certificatePem) {
+          throw new Error(
+            pemChain.errors[0] || 'Cadeia PEM ICP-Brasil inválida antes do challenge.',
+          );
+        }
+      }
       const result = await executeRepresentationFlow({
         supported,
         previewHash: preview.previewHash,
@@ -171,7 +210,7 @@ export function RepresentationDeclaration({
       resetFileInputs();
     } catch (failure) {
       resetFileInputs();
-      setError((failure as Error).message);
+      setError(formatRepresentationError(failure));
     } finally {
       setBusy(false);
     }
@@ -289,6 +328,65 @@ export function RepresentationDeclaration({
               resetFileInputs('intermediates');
             }}
           />
+          <section
+            className={`ent-pem-summary ${pemChain.status}`}
+            aria-labelledby="ent-pem-summary-heading"
+          >
+            <div className="ent-pem-summary-header">
+              <h4 id="ent-pem-summary-heading">Pré-validação da cadeia PEM</h4>
+              <span
+                className={`ent-pem-badge ${pemChain.status}`}
+                role={pemChain.status === 'invalid' ? 'alert' : 'status'}
+                aria-live="polite"
+              >
+                {readingPem ? 'Lendo certificados PEM…' : pemChain.statusLabel}
+              </span>
+            </div>
+            <dl className="ent-pem-metrics">
+              <div>
+                <dt>Blocos PEM detectados</dt>
+                <dd>
+                  {pemChain.blockCount} ({pemChain.leafBlockCount} titular ·{' '}
+                  {pemChain.intermediateBlockCount} intermediário(s))
+                </dd>
+              </div>
+              <div>
+                <dt>Ordem (leaf → intermediários)</dt>
+                <dd>{pemChain.orderSummary}</dd>
+              </div>
+            </dl>
+            {pemChain.chainOrder.length > 0 ? (
+              <ol
+                className="ent-pem-order"
+                aria-label="Ordem da cadeia PEM (titular para intermediários)"
+              >
+                {pemChain.chainOrder.map(entry => (
+                  <li
+                    key={`${entry.role}-${entry.orderIndex}-${entry.name}`}
+                    className={entry.valid ? 'ent-pem-entry valid' : 'ent-pem-entry invalid'}
+                  >
+                    <span className="ent-pem-entry-role">
+                      {entry.role === 'leaf'
+                        ? 'Titular (leaf)'
+                        : `Intermediário ${entry.orderIndex}`}
+                    </span>
+                    <span className="ent-pem-entry-name">{entry.name}</span>
+                    <span className="ent-pem-entry-meta">
+                      {entry.blockCount} bloco(s) · {entry.formattedSize} ·{' '}
+                      {entry.valid ? 'Válido' : 'Inválido'}
+                    </span>
+                  </li>
+                ))}
+              </ol>
+            ) : null}
+            {pemChain.status === 'invalid' && pemChain.errors.length > 0 ? (
+              <ul className="ent-pem-errors" role="alert">
+                {pemChain.errors.map((message, index) => (
+                  <li key={`${index}-${message}`}>{message}</li>
+                ))}
+              </ul>
+            ) : null}
+          </section>
           <AttachmentField
             id="ent-account-key"
             label="Chave Ed25519 da sua conta (.pem)"
@@ -319,7 +417,7 @@ export function RepresentationDeclaration({
           <button
             type="button"
             className="ent-button secondary"
-            disabled={busy}
+            disabled={busy || readingPem || !pemChain.ready}
             onClick={() => void record()}
           >
             {busy ? 'Verificando e selando…' : 'Verificar representação ICP-Brasil e selar RFC 3161'}

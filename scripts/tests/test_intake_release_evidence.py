@@ -52,6 +52,8 @@ def _copy_minimal_repo(tmp: Path) -> Path:
         rg.ACAL_EVIDENCE_SCHEMA_REL,
         rg.ACAL_AGENT_LIB_REL,
         rg.ACAL_EVAL_WORKER_REL,
+        rg.AACA_EVIDENCE_SCHEMA_REL,
+        *rg.AACA_REQUIRED_RUNTIME_MODULES,
         rg.EVIDENCE_VERIFIER_REL,
         "integration/arkhe-crm-bridge/salesforce/package.json",
         "integration/arkhe-crm-bridge/salesforce/scripts/check_metadata.py",
@@ -372,6 +374,7 @@ class IntakeAndTieredReleaseTests(unittest.TestCase):
                     "podman_runtime_containment",
                     "onprem_production_profile",
                     "acal_epistemic_qualification",
+                    "aaca_algorithmic_competence",
                 },
             )
 
@@ -578,7 +581,11 @@ class IntakeAndTieredReleaseTests(unittest.TestCase):
             self.assertFalse(ga_before_prod["eligible_for_release"])
             self.assertEqual(
                 set(ga_before_prod["missing_gates"]),
-                {"onprem_production_profile", "acal_epistemic_qualification"},
+                {
+                    "onprem_production_profile",
+                    "acal_epistemic_qualification",
+                    "aaca_algorithmic_competence",
+                },
             )
             self.assertEqual(len(ga_before_prod["staging_rehearsals"]), 1)
 
@@ -666,6 +673,53 @@ class IntakeAndTieredReleaseTests(unittest.TestCase):
             )
             _write_bundle_with_cosign(tmp / "acal.json", acal_bundle)
             self.assertTrue(intake.ingest_verified_bundle(tmp / "acal.json", root=repo)["ok"])
+
+            # 8. AACA algorithmic competence bundle closes commercial_ga!
+            aaca_bundle = _make_signed(
+                {
+                    "schema": ev.SCHEMA_AACA,
+                    "authority": False,
+                    "gate": "aaca_algorithmic_competence",
+                    "release_tag": "v0.2.0",
+                    "commit_sha": COMMIT_SHA,
+                    "ci_run_id": "99887770",
+                    "synthetic": False,
+                    "algorithm_cards": [
+                        {
+                            "id": "A3",
+                            "family": "F1",
+                            "invariant_derivation": "Score equation X^T(y - p) = 0 derived from strict concavity.",
+                            "adversarial_test": {
+                                "name": "test_perfect_separation_regularization",
+                                "mechanism_removed": "l2_regularization_penalty",
+                                "expected_failure": "Weight norm diverges without L2 penalty",
+                            },
+                            "impossibility_bound": {
+                                "kind": "VC",
+                                "statement": "VC dimension of linear separator in R^d is d + 1.",
+                            },
+                            "problem_class": "binary_probabilistic_classification_linear_logits",
+                            "inductive_bias": "log_odds_affine_in_features_with_l2_shrinkage",
+                        }
+                    ],
+                    "gate_verdicts": {
+                        g: {
+                            "verdict": "PASS",
+                            "inferred_from_other_gate": False,
+                            "artifact_sha256": VALID_SHA256,
+                        }
+                        for g in ev.AACA_REQUIRED_GATES
+                    },
+                    "epistemic_state": "FORMALLY_VERIFIED",
+                    "formal_proof_sha256": VALID_SHA256,
+                    "executed_at_utc": "2026-12-20T12:00:00Z",
+                    "trusted_base_manifest": _make_tcb_manifest(ev.GATE_ID_AACA),
+                },
+                signer="auditor@independent-lab.org",
+                cosign_bundle_path="aaca.json.sigstore.json",
+            )
+            _write_bundle_with_cosign(tmp / "aaca.json", aaca_bundle)
+            self.assertTrue(intake.ingest_verified_bundle(tmp / "aaca.json", root=repo)["ok"])
 
             ga_after_prod = ev.evaluate_release_train(
                 repo, release_tag="v0.2.0", tier="commercial_ga"

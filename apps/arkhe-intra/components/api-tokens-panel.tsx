@@ -180,8 +180,8 @@ export function ApiTokensPanel() {
       clearTimeout(copyTimerRef.current);
       copyTimerRef.current = null;
     }
-    try {
-      await copyTextToClipboard(`Bearer ${issued.token}`);
+    const result = await copyTextToClipboard(`Bearer ${issued.token}`);
+    if (result.ok) {
       setError('');
       setCopied(true);
       setCopyAnnouncement('Bearer token copiado para a área de transferência.');
@@ -189,10 +189,13 @@ export function ApiTokensPanel() {
         setCopied(false);
         copyTimerRef.current = null;
       }, 1800);
-    } catch {
+    } else {
       setCopied(false);
       setCopyAnnouncement('Não foi possível copiar o Bearer token.');
-      setError('Não foi possível copiar o Bearer token. Verifique a permissão do navegador.');
+      setError(
+        result.error ||
+          'Não foi possível copiar o Bearer token. Verifique a permissão do navegador.',
+      );
     }
   }
 

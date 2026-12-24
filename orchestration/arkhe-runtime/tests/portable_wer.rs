@@ -840,14 +840,49 @@ async fn pg_portable_wer_store_incremental_append_is_o1_and_uses_indexes() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn http_kms_and_timestamp_providers_run_on_current_thread_and_reuse_connections() {
+    use arkhe_runtime::portable_wer::{validate_service_url, MAX_HTTP_RESPONSE_BYTES};
     use arkhe_wormgraph::anchor::SignedCheckpoint;
-    use axum::{body::Bytes, http::StatusCode, routing::post, Json, Router};
+    use axum::{
+        body::Bytes,
+        http::{header, HeaderMap, StatusCode},
+        routing::{any, post},
+        Json, Router,
+    };
     use ed25519_dalek::{Signer, VerifyingKey};
     use std::sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     };
     use std::time::Duration;
+
+    // Fail-closed URL validation: reject SSRF / prefix-spoofing / link-local / metadata / userinfo.
+    for forbidden_url in [
+        "http://localhost.evil.com/kms",
+        "https://169.254.169.254/latest/meta-data/",
+        "http://169.254.169.254/latest/meta-data/",
+        "https://[fe80::1]/kms",
+        "https://[::ffff:169.254.169.254]/kms",
+        "https://metadata.google.internal/computeMetadata/v1/",
+        "https://user:pass@kms.example/sign",
+        "http://kms.example/sign",
+    ] {
+        assert!(
+            validate_service_url(forbidden_url).is_err(),
+            "validate_service_url must reject {forbidden_url}"
+        );
+        assert!(
+            HttpKmsBackend::new(forbidden_url, None).is_err(),
+            "HttpKmsBackend::new must reject {forbidden_url}"
+        );
+        assert!(
+            Rfc3161TsaProvider::new("rfc-tsa@1", forbidden_url, None).is_err(),
+            "Rfc3161TsaProvider::new must reject {forbidden_url}"
+        );
+        assert!(
+            HttpTimestampProvider::new(forbidden_url, None).is_err(),
+            "HttpTimestampProvider::new must reject {forbidden_url}"
+        );
+    }
 
     let kms_key = SigningKey::from_bytes(&[0x61u8; 32]);
     let kms_pk = kms_key.verifying_key().to_bytes();
@@ -864,8 +899,14 @@ async fn http_kms_and_timestamp_providers_run_on_current_thread_and_reuse_connec
     .unwrap();
 
     let kms_key_arc = Arc::new(kms_key);
+    let kms_key_for_oversized = Arc::clone(&kms_key_arc);
     let tsa_leaf_for_rfc = tsa_leaf_der.clone();
     let tsa_leaf_for_http = tsa_leaf_der;
+
+    let redirect_target_hits = Arc::new(AtomicUsize::new(0));
+    let redirect_leaked_auth = Arc::new(AtomicBool::new(false));
+    let hits_clone = Arc::clone(&redirect_target_hits);
+    let leaked_clone = Arc::clone(&redirect_leaked_auth);
 
     let app = Router::new()
         .route(
@@ -931,6 +972,52 @@ async fn http_kms_and_timestamp_providers_run_on_current_thread_and_reuse_connec
                     )
                 }
             }),
+        )
+        .route(
+            "/redirect-302",
+            post(|| async {
+                (
+                    StatusCode::FOUND,
+                    [(header::LOCATION, "/redirect-target")],
+                    "redirecting",
+                )
+            }),
+        )
+        .route(
+            "/redirect-target",
+            any(move |headers: HeaderMap| {
+                let hits = Arc::clone(&hits_clone);
+                let leaked = Arc::clone(&leaked_clone);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    if headers.contains_key(header::AUTHORIZATION) {
+                        leaked.store(true, Ordering::SeqCst);
+                    }
+                    (StatusCode::OK, "leaked")
+                }
+            }),
+        )
+        .route(
+            "/oversized/kms",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let sk = kms_key_for_oversized.clone();
+                async move {
+                    let payload = hex::decode(body["payload_hex"].as_str().unwrap()).unwrap();
+                    let sig = sk.sign(&payload);
+                    let pad = "a".repeat(MAX_HTTP_RESPONSE_BYTES + 1024);
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "signature_hex": hex::encode(sig.to_bytes()),
+                            "padding": pad
+                        })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/oversized/raw",
+            post(|| async { (StatusCode::OK, vec![b'x'; MAX_HTTP_RESPONSE_BYTES + 1024]) }),
         );
 
     let backend_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1016,6 +1103,92 @@ async fn http_kms_and_timestamp_providers_run_on_current_thread_and_reuse_connec
         accepted_connections.load(Ordering::SeqCst),
         3,
         "HttpTimestampProvider must reuse 1 keep-alive TCP connection across 3 sequential requests"
+    );
+
+    // 4. HTTP 302 redirect must fail closed without following or leaking Authorization Bearer token.
+    const TEST_BEARER_ENV: &str = "ARKHE_TEST_PORTABLE_WER_REDIRECT_TOKEN";
+    std::env::set_var(TEST_BEARER_ENV, "super-secret-bearer-token");
+    let kms_redirect = HttpKmsBackend::new(
+        format!("http://{addr}/redirect-302"),
+        Some(TEST_BEARER_ENV.to_string()),
+    )
+    .unwrap()
+    .with_timeout(Duration::from_secs(5));
+    let kms_redir_signer = KmsHsmSigner::new("kms-redir", kms_pk, Arc::new(kms_redirect)).unwrap();
+    let kms_redir_err = kms_redir_signer.sign(&[0xAAu8; 32]).await.unwrap_err();
+    assert!(
+        kms_redir_err.contains("302") || kms_redir_err.to_lowercase().contains("redirect"),
+        "expected KMS redirect rejection, got: {kms_redir_err}"
+    );
+
+    let rfc_redirect = Rfc3161TsaProvider::new(
+        "rfc-redir@1",
+        format!("http://{addr}/redirect-302"),
+        Some(TEST_BEARER_ENV.to_string()),
+    )
+    .unwrap()
+    .with_timeout(Duration::from_secs(5));
+    let rfc_redir_err = rfc_redirect.timestamp_checkpoint(&cp).await.unwrap_err();
+    assert!(
+        rfc_redir_err.contains("302") || rfc_redir_err.to_lowercase().contains("redirect"),
+        "expected RFC 3161 TSA redirect rejection, got: {rfc_redir_err}"
+    );
+
+    let http_redirect = HttpTimestampProvider::new(
+        format!("http://{addr}/redirect-302"),
+        Some(TEST_BEARER_ENV.to_string()),
+    )
+    .unwrap();
+    let http_redir_err = http_redirect.timestamp_checkpoint(&cp).await.unwrap_err();
+    assert!(
+        http_redir_err.contains("302") || http_redir_err.to_lowercase().contains("redirect"),
+        "expected HTTP TSA redirect rejection, got: {http_redir_err}"
+    );
+    std::env::remove_var(TEST_BEARER_ENV);
+
+    assert_eq!(
+        redirect_target_hits.load(Ordering::SeqCst),
+        0,
+        "HTTP 302 redirect target must never be requested (Policy::none)"
+    );
+    assert!(
+        !redirect_leaked_auth.load(Ordering::SeqCst),
+        "Authorization header must never be sent to redirect target"
+    );
+
+    // 5. Response body > 2 MiB must fail closed on all three providers.
+    let kms_oversized = HttpKmsBackend::new(format!("http://{addr}/oversized/kms"), None)
+        .unwrap()
+        .with_timeout(Duration::from_secs(5));
+    let kms_over_signer = KmsHsmSigner::new("kms-over", kms_pk, Arc::new(kms_oversized)).unwrap();
+    let kms_over_err = kms_over_signer.sign(&[0xBBu8; 32]).await.unwrap_err();
+    assert!(
+        kms_over_err.to_lowercase().contains("exceed")
+            || kms_over_err.to_lowercase().contains("limit")
+            || kms_over_err.to_lowercase().contains("large"),
+        "expected KMS oversized body rejection, got: {kms_over_err}"
+    );
+
+    let rfc_oversized =
+        Rfc3161TsaProvider::new("rfc-over@1", format!("http://{addr}/oversized/raw"), None)
+            .unwrap()
+            .with_timeout(Duration::from_secs(5));
+    let rfc_over_err = rfc_oversized.timestamp_checkpoint(&cp).await.unwrap_err();
+    assert!(
+        rfc_over_err.to_lowercase().contains("exceed")
+            || rfc_over_err.to_lowercase().contains("limit")
+            || rfc_over_err.to_lowercase().contains("large"),
+        "expected RFC 3161 TSA oversized body rejection, got: {rfc_over_err}"
+    );
+
+    let http_oversized =
+        HttpTimestampProvider::new(format!("http://{addr}/oversized/raw"), None).unwrap();
+    let http_over_err = http_oversized.timestamp_checkpoint(&cp).await.unwrap_err();
+    assert!(
+        http_over_err.to_lowercase().contains("exceed")
+            || http_over_err.to_lowercase().contains("limit")
+            || http_over_err.to_lowercase().contains("large"),
+        "expected HTTP TSA oversized body rejection, got: {http_over_err}"
     );
 
     proxy_server.abort();
@@ -1106,4 +1279,256 @@ fn append_with_signer_and_worm_put_immutable_run_on_current_thread_with_100_plus
         assert_eq!(verified.mmr.root(), last.checkpoint.root);
         assert_eq!(verified.mmr.peaks(), last.checkpoint.peaks);
     });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_kms_and_tsa_providers_propagate_w3c_trace_headers() {
+    use arkhe_runtime::portable_wer::KmsSigningBackend;
+    use arkhe_wormgraph::anchor::SignedCheckpoint;
+    use axum::{
+        body::Bytes,
+        http::{HeaderMap, StatusCode},
+        routing::post,
+        Json, Router,
+    };
+    use ed25519_dalek::Signer;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use tracing::Instrument;
+
+    static TELEMETRY_INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    TELEMETRY_INIT
+        .get_or_init(|| async {
+            let _ = arkhe_telemetry::init("arkhe-runtime-portable-wer-test", "info").await;
+        })
+        .await;
+
+    let kms_key = Arc::new(SigningKey::from_bytes(&[73u8; 32]));
+    let tsa_root_seed = [74u8; 32];
+    let tsa_leaf_seed = [75u8; 32];
+    let issued_at = 1_750_000_000u64;
+    let gen_time = 1_750_000_002u64;
+    let (_tsa_root_der, tsa_leaf_der) = build_p256_tsa_chain_from_seeds(
+        &tsa_root_seed,
+        &tsa_leaf_seed,
+        issued_at - 3600,
+        issued_at + 3600,
+    )
+    .unwrap();
+
+    type ObservedHeaders = Arc<Mutex<Vec<(Option<String>, Option<String>)>>>;
+    let kms_headers: ObservedHeaders = Arc::new(Mutex::new(Vec::new()));
+    let rfc_headers: ObservedHeaders = Arc::new(Mutex::new(Vec::new()));
+    let http_tsa_headers: ObservedHeaders = Arc::new(Mutex::new(Vec::new()));
+
+    let kms_headers_clone = Arc::clone(&kms_headers);
+    let rfc_headers_clone = Arc::clone(&rfc_headers);
+    let http_tsa_headers_clone = Arc::clone(&http_tsa_headers);
+    let kms_key_clone = Arc::clone(&kms_key);
+    let tsa_leaf_for_rfc = tsa_leaf_der.clone();
+    let tsa_leaf_for_http = tsa_leaf_der;
+
+    let app = Router::new()
+        .route(
+            "/kms/sign",
+            post(
+                move |headers: HeaderMap, Json(body): Json<serde_json::Value>| {
+                    let recorded = Arc::clone(&kms_headers_clone);
+                    let sk = Arc::clone(&kms_key_clone);
+                    async move {
+                        let tp = headers
+                            .get("traceparent")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let ts = headers
+                            .get("tracestate")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        recorded.lock().unwrap().push((tp, ts));
+                        let payload = hex::decode(body["payload_hex"].as_str().unwrap()).unwrap();
+                        let sig = sk.sign(&payload);
+                        (
+                            StatusCode::OK,
+                            Json(
+                                serde_json::json!({ "signature_hex": hex::encode(sig.to_bytes()) }),
+                            ),
+                        )
+                    }
+                },
+            ),
+        )
+        .route(
+            "/tsa/rfc3161",
+            post(move |headers: HeaderMap, body: Bytes| {
+                let recorded = Arc::clone(&rfc_headers_clone);
+                let leaf_der = tsa_leaf_for_rfc.clone();
+                async move {
+                    let tp = headers
+                        .get("traceparent")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    let ts = headers
+                        .get("tracestate")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    recorded.lock().unwrap().push((tp, ts));
+                    let pos = body
+                        .windows(2)
+                        .position(|w| w == [0x04, 0x20])
+                        .expect("SHA-256 OCTET STRING in TimeStampReq");
+                    let imprint: [u8; 32] = body[pos + 2..pos + 34].try_into().unwrap();
+                    let token_der = build_rfc3161_cms_token_from_seed(
+                        &imprint,
+                        7,
+                        gen_time,
+                        &tsa_leaf_seed,
+                        &[leaf_der],
+                    )
+                    .unwrap();
+                    let resp_der = build_rfc3161_cms_resp_der(&token_der);
+                    (StatusCode::OK, resp_der)
+                }
+            }),
+        )
+        .route(
+            "/tsa/json",
+            post(
+                move |headers: HeaderMap, Json(body): Json<serde_json::Value>| {
+                    let recorded = Arc::clone(&http_tsa_headers_clone);
+                    let leaf_der = tsa_leaf_for_http.clone();
+                    async move {
+                        let tp = headers
+                            .get("traceparent")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let ts = headers
+                            .get("tracestate")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        recorded.lock().unwrap().push((tp, ts));
+                        let imprint_hex =
+                            body["timestamp_imprint_hex"].as_str().unwrap().to_string();
+                        let imprint: [u8; 32] =
+                            hex::decode(&imprint_hex).unwrap().try_into().unwrap();
+                        let token_der = build_rfc3161_cms_token_from_seed(
+                            &imprint,
+                            7,
+                            gen_time,
+                            &tsa_leaf_seed,
+                            &[leaf_der],
+                        )
+                        .unwrap();
+                        (
+                            StatusCode::OK,
+                            Json(TimestampProof::Rfc3161CmsToken {
+                                tsa_id: "http-json-tsa@1".into(),
+                                token_der_hex: hex::encode(&token_der),
+                                gen_time,
+                                message_imprint_hex: imprint_hex,
+                            }),
+                        )
+                    }
+                },
+            ),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let parent_trace_id = "0af7651916cd43dd8448eb211c80319c";
+    let mut incoming_trace = HashMap::new();
+    incoming_trace.insert(
+        "traceparent".to_string(),
+        format!("00-{parent_trace_id}-b7ad6b7169203331-01"),
+    );
+    incoming_trace.insert("tracestate".to_string(), "arkhe=portable-wer".to_string());
+
+    let cp = SignedCheckpoint {
+        tenant_id: "tenant-trace".into(),
+        stream_id: "stream-trace".into(),
+        leaf_count: 1,
+        mmr_size: 1,
+        root: [0x11u8; 32],
+        peaks: vec![[0x11u8; 32]],
+        profile_digest: [0x22u8; 32],
+        covered_up_to: [0x33u8; 32],
+        log_id: [0x44u8; 32],
+        issued_at,
+        signature_hex: "00".repeat(64),
+        key_id: None,
+        witness_signatures: vec![],
+        external_timestamp: None,
+        timestamp_proof: None,
+    };
+
+    let kms_backend = HttpKmsBackend::new(format!("http://{addr}/kms/sign"), None).unwrap();
+    let kms_span = tracing::info_span!("test.portable_wer.kms_sign");
+    arkhe_telemetry::restore_parent(&kms_span, &incoming_trace);
+    kms_backend
+        .sign_payload("kms-trace-key", b"trace-payload")
+        .instrument(kms_span)
+        .await
+        .expect("HttpKmsBackend::sign_payload deve suceder");
+
+    let rfc_tsa =
+        Rfc3161TsaProvider::new("rfc-trace@1", format!("http://{addr}/tsa/rfc3161"), None).unwrap();
+    let rfc_span = tracing::info_span!("test.portable_wer.rfc3161_tsa");
+    arkhe_telemetry::restore_parent(&rfc_span, &incoming_trace);
+    rfc_tsa
+        .timestamp_checkpoint(&cp)
+        .instrument(rfc_span)
+        .await
+        .expect("Rfc3161TsaProvider::timestamp_checkpoint deve suceder");
+
+    let http_tsa = HttpTimestampProvider::new(format!("http://{addr}/tsa/json"), None).unwrap();
+    let http_span = tracing::info_span!("test.portable_wer.http_tsa");
+    arkhe_telemetry::restore_parent(&http_span, &incoming_trace);
+    http_tsa
+        .timestamp_checkpoint(&cp)
+        .instrument(http_span)
+        .await
+        .expect("HttpTimestampProvider::timestamp_checkpoint deve suceder");
+
+    let assert_valid_w3c = |label: &str, recorded: &ObservedHeaders| {
+        let rows = recorded.lock().unwrap();
+        assert_eq!(
+            rows.len(),
+            1,
+            "{label} deve receber exatamente 1 requisição"
+        );
+        let tp = rows[0]
+            .0
+            .as_deref()
+            .unwrap_or_else(|| panic!("{label} deve receber cabeçalho W3C traceparent"));
+        let parts: Vec<&str> = tp.split('-').collect();
+        assert_eq!(
+            parts.len(),
+            4,
+            "{label}: traceparent W3C deve ter 4 segmentos, obtido: {tp}"
+        );
+        assert_eq!(parts[0], "00");
+        assert_eq!(
+            parts[1], parent_trace_id,
+            "{label}: traceparent recebido deve preservar o trace_id pai, obtido: {tp}"
+        );
+        assert_eq!(parts[2].len(), 16);
+        assert_eq!(parts[3].len(), 2);
+        assert_eq!(
+            rows[0].1.as_deref(),
+            Some("arkhe=portable-wer"),
+            "{label} deve receber cabeçalho W3C tracestate"
+        );
+    };
+
+    assert_valid_w3c("HttpKmsBackend::sign_payload", &kms_headers);
+    assert_valid_w3c("Rfc3161TsaProvider::timestamp_checkpoint", &rfc_headers);
+    assert_valid_w3c(
+        "HttpTimestampProvider::timestamp_checkpoint",
+        &http_tsa_headers,
+    );
+
+    server.abort();
 }

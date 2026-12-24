@@ -126,42 +126,10 @@ impl JointId {
     }
 
     /// Nome simbólico estável em `snake_case` para telemetria e diagnóstico.
+    ///
+    /// Delega para [`arkhe_safety_core::CANONICAL_JOINT_ACTUATOR_IDS`] como fonte única de verdade.
     pub const fn name(self) -> &'static str {
-        match self {
-            Self::TorsoYaw => "torso_yaw",
-            Self::TorsoPitch => "torso_pitch",
-            Self::TorsoRoll => "torso_roll",
-            Self::NeckYaw => "neck_yaw",
-            Self::NeckPitch => "neck_pitch",
-            Self::NeckRoll => "neck_roll",
-            Self::LeftShoulderPitch => "left_shoulder_pitch",
-            Self::LeftShoulderRoll => "left_shoulder_roll",
-            Self::LeftShoulderYaw => "left_shoulder_yaw",
-            Self::LeftElbowPitch => "left_elbow_pitch",
-            Self::LeftWristYaw => "left_wrist_yaw",
-            Self::LeftWristPitch => "left_wrist_pitch",
-            Self::RightShoulderPitch => "right_shoulder_pitch",
-            Self::RightShoulderRoll => "right_shoulder_roll",
-            Self::RightShoulderYaw => "right_shoulder_yaw",
-            Self::RightElbowPitch => "right_elbow_pitch",
-            Self::RightWristYaw => "right_wrist_yaw",
-            Self::RightWristPitch => "right_wrist_pitch",
-            Self::PelvisYaw => "pelvis_yaw",
-            Self::PelvisPitch => "pelvis_pitch",
-            Self::PelvisRoll => "pelvis_roll",
-            Self::LeftHipYaw => "left_hip_yaw",
-            Self::LeftHipRoll => "left_hip_roll",
-            Self::LeftHipPitch => "left_hip_pitch",
-            Self::LeftKneePitch => "left_knee_pitch",
-            Self::LeftAnklePitch => "left_ankle_pitch",
-            Self::LeftAnkleRoll => "left_ankle_roll",
-            Self::RightHipYaw => "right_hip_yaw",
-            Self::RightHipRoll => "right_hip_roll",
-            Self::RightHipPitch => "right_hip_pitch",
-            Self::RightKneePitch => "right_knee_pitch",
-            Self::RightAnklePitch => "right_ankle_pitch",
-            Self::RightAnkleRoll => "right_ankle_roll",
-        }
+        arkhe_safety_core::CANONICAL_JOINT_ACTUATOR_IDS[self as usize]
     }
 }
 

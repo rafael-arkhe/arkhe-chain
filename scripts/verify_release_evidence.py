@@ -9,6 +9,7 @@ Validates versioned JSON evidence bundles against:
 - schemas/release-evidence/windows-signed-release.v1.schema.json
 - schemas/release-evidence/podman-containment.v1.schema.json
 - schemas/release-evidence/acal-epistemic-qualification.v1.schema.json
+- schemas/release-evidence/aaca-algorithmic-competence.v1.schema.json
 - schemas/release-evidence/signature-envelope.v1.schema.json
 
 Operates 100% offline using Python standard library only (no DATABASE_URL, no private keys).
@@ -25,6 +26,7 @@ import json
 import math
 import re
 import sys
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -36,7 +38,24 @@ if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
 from release_governance_contract import (  # noqa: E402
+    AACA_ADVERSARIAL_TEST_ALLOWED_KEYS,
+    AACA_ALLOWED_ALGORITHM_IDS,
+    AACA_ALLOWED_EPISTEMIC_STATES,
+    AACA_ALLOWED_FAMILIES,
+    AACA_ALLOWED_IMPOSSIBILITY_KINDS,
+    AACA_BUNDLE_ALLOWED_KEYS,
+    AACA_CARD_ALLOWED_KEYS,
+    AACA_FORBIDDEN_PLACEHOLDERS,
+    AACA_GATE_VERDICT_ALLOWED_KEYS,
+    AACA_IMPOSSIBILITY_BOUND_ALLOWED_KEYS,
+    AACA_PROOF_REQUIRED_EPISTEMIC_STATES,
+    AACA_REQUIRED_GATES,
     ALLOWED_TCB_GATE_IDS,
+    EVIDENCE_AACA_CARD_INVALID,
+    EVIDENCE_AACA_EPISTEMIC_STATE_UNVERIFIED,
+    EVIDENCE_AACA_GATE_INFERENCE_FORBIDDEN,
+    EVIDENCE_AACA_UNEXPECTED_PROPERTIES,
+    EVIDENCE_CANONICAL_PAYLOAD_INVALID,
     EVIDENCE_TCB_FIELD_INVALID,
     EVIDENCE_TCB_GATE_ID_MISMATCH,
     EVIDENCE_TCB_MANIFEST_MISSING,
@@ -47,9 +66,11 @@ from release_governance_contract import (  # noqa: E402
     EVIDENCE_TCB_TAU_MISMATCH,
     EVIDENCE_TCB_TRUSTED_KEYS_INVALID,
     EVIDENCE_TCB_ZERO_HASH_FORBIDDEN,
+    GATE_ID_AACA,
     GATE_ID_M1,
     GATE_ID_M4,
     RELEASE_GATE_ID_BY_CODE,
+    SCHEMA_AACA,
     TAU_CLASSIFICATIONS,
     TAU_RELEASE_BLOCKED,
     TRUSTED_BASE_MANIFEST_ALLOWED_KEYS,
@@ -94,6 +115,7 @@ SUPPORTED_SCHEMAS = {
     SCHEMA_WINDOWS: "windows_signed_release",
     SCHEMA_PODMAN: "podman_runtime_containment",
     SCHEMA_ACAL: "acal_epistemic_qualification",
+    SCHEMA_AACA: "aaca_algorithmic_competence",
 }
 
 TIER_TECHNICAL_PREVIEW = "technical_preview"
@@ -109,6 +131,7 @@ COMMERCIAL_GA_GATES = (
     "podman_runtime_containment",
     "onprem_production_profile",
     "acal_epistemic_qualification",
+    "aaca_algorithmic_competence",
 )
 
 ALL_LEDGER_GATES = COMMERCIAL_GA_GATES + ("onprem_staging_rehearsal",)
@@ -1001,12 +1024,45 @@ def validate_independent_replication_bundle(
     )
 
 
+def _canonicalize_json_value(value: Any) -> Any:
+    """Recursively normalize strings/keys to NFC and reject non-finite floats or non-JSON types."""
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return unicodedata.normalize("NFC", value)
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"Non-finite float value is forbidden in canonical JSON: {value!r}")
+        return value
+    if isinstance(value, list):
+        return [_canonicalize_json_value(item) for item in value]
+    if isinstance(value, dict):
+        normalized: dict[str, Any] = {}
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise TypeError(f"Canonical JSON object keys must be str, got {type(k).__name__}")
+            nk = unicodedata.normalize("NFC", k)
+            if nk in normalized:
+                raise ValueError(f"Duplicate JSON object key after NFC normalization: {nk!r}")
+            normalized[nk] = _canonicalize_json_value(v)
+        return normalized
+    raise TypeError(f"Unsupported non-JSON type in canonical payload: {type(value).__name__}")
+
+
 def compute_canonical_payload_sha256(bundle: dict[str, Any]) -> str:
-    """Compute canonical SHA-256 over all bundle fields excluding `signature`."""
-    payload = {k: v for k, v in bundle.items() if k != "signature"}
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
-        "utf-8"
-    )
+    """Compute deterministic UTF-8 -> NFC -> JCS SHA-256 over all bundle fields excluding `signature`."""
+    if not isinstance(bundle, dict):
+        raise TypeError(f"Canonical payload root must be a dict, got {type(bundle).__name__}")
+    payload = _canonicalize_json_value({k: v for k, v in bundle.items() if k != "signature"})
+    encoded = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -1336,7 +1392,16 @@ def _verify_signature_envelope(
             f"Unsupported signature_scheme: {scheme!r}",
         )
 
-    expected_sha = compute_canonical_payload_sha256(bundle)
+    try:
+        expected_sha: str | None = compute_canonical_payload_sha256(bundle)
+    except (ValueError, TypeError) as exc:
+        expected_sha = None
+        _add_error(
+            errors,
+            EVIDENCE_CANONICAL_PAYLOAD_INVALID,
+            "$",
+            f"Canonical payload serialization failed closed: {exc}",
+        )
     payload_sha = sig.get("payload_sha256")
     if not isinstance(payload_sha, str) or not HEX64_RE.match(payload_sha):
         _add_error(
@@ -1345,7 +1410,7 @@ def _verify_signature_envelope(
             "signature.payload_sha256",
             "signature.payload_sha256 must be a 64-char lowercase hex SHA-256 digest",
         )
-    elif payload_sha != expected_sha:
+    elif expected_sha is not None and payload_sha != expected_sha:
         _add_error(
             errors,
             "EVIDENCE_PAYLOAD_SHA256_MISMATCH",
@@ -3155,6 +3220,304 @@ def _validate_acal_bundle(
     )
 
 
+def _is_aaca_placeholder(value: str) -> bool:
+    """Return True if a textual AlgorithmCard field is a forbidden placeholder."""
+    normalized = " ".join(unicodedata.normalize("NFC", value).strip().lower().split())
+    if normalized in AACA_FORBIDDEN_PLACEHOLDERS:
+        return True
+    stripped = normalized.strip(" .:-_[]()<>")
+    if stripped in AACA_FORBIDDEN_PLACEHOLDERS:
+        return True
+    return normalized.startswith(("todo:", "tbd:", "placeholder:"))
+
+
+def _validate_aaca_bundle(
+    bundle: dict[str, Any],
+    errors: list[dict[str, Any]],
+) -> None:
+    extra_root_keys = sorted(set(bundle.keys()) - AACA_BUNDLE_ALLOWED_KEYS)
+    if extra_root_keys:
+        _add_error(
+            errors,
+            EVIDENCE_AACA_UNEXPECTED_PROPERTIES,
+            "$",
+            f"Unexpected properties in AACA bundle: {extra_root_keys!r}",
+        )
+    if bundle.get("gate") != "aaca_algorithmic_competence":
+        _add_error(
+            errors,
+            "EVIDENCE_GATE_MISMATCH",
+            "gate",
+            "Expected gate='aaca_algorithmic_competence'",
+        )
+    if not isinstance(bundle.get("release_tag"), str) or len(bundle["release_tag"].strip()) < 2:
+        _add_error(errors, "EVIDENCE_FIELD_MISSING", "release_tag", "release_tag is required")
+    if not isinstance(bundle.get("commit_sha"), str) or not HEX40_RE.match(bundle["commit_sha"]):
+        _add_error(
+            errors,
+            "EVIDENCE_COMMIT_SHA_INVALID",
+            "commit_sha",
+            "commit_sha must be 40-char lowercase hex",
+        )
+    if not isinstance(bundle.get("ci_run_id"), str) or not DIGITS_RE.match(bundle["ci_run_id"]):
+        _add_error(
+            errors, "EVIDENCE_CI_RUN_ID_INVALID", "ci_run_id", "ci_run_id must be numeric string"
+        )
+    if bundle.get("synthetic") is not False:
+        _add_error(
+            errors,
+            "EVIDENCE_SYNTHETIC_FORBIDDEN",
+            "synthetic",
+            "synthetic must be false for AACA algorithmic competence evidence",
+        )
+    if not _is_valid_utc_iso8601(bundle.get("executed_at_utc")):
+        _add_error(
+            errors,
+            "EVIDENCE_TIMESTAMP_INVALID",
+            "executed_at_utc",
+            "Invalid UTC ISO-8601 timestamp",
+        )
+
+    cards = bundle.get("algorithm_cards")
+    if not isinstance(cards, list) or len(cards) == 0:
+        _add_error(
+            errors,
+            EVIDENCE_AACA_CARD_INVALID,
+            "algorithm_cards",
+            "algorithm_cards must be a non-empty list of AlgorithmCard v1 objects",
+        )
+    else:
+        for idx, card in enumerate(cards):
+            prefix = f"algorithm_cards[{idx}]"
+            if not isinstance(card, dict):
+                _add_error(
+                    errors,
+                    EVIDENCE_AACA_CARD_INVALID,
+                    prefix,
+                    "AlgorithmCard entry must be a JSON object",
+                )
+                continue
+            extra_card_keys = sorted(set(card.keys()) - AACA_CARD_ALLOWED_KEYS)
+            if extra_card_keys:
+                _add_error(
+                    errors,
+                    EVIDENCE_AACA_UNEXPECTED_PROPERTIES,
+                    prefix,
+                    f"Unexpected properties in {prefix}: {extra_card_keys!r}",
+                )
+            alg_id = card.get("id")
+            if not isinstance(alg_id, str) or alg_id not in AACA_ALLOWED_ALGORITHM_IDS:
+                _add_error(
+                    errors,
+                    EVIDENCE_AACA_CARD_INVALID,
+                    f"{prefix}.id",
+                    f"AlgorithmCard id must be in A1..A23 (got {alg_id!r})",
+                )
+            family = card.get("family")
+            if not isinstance(family, str) or family not in AACA_ALLOWED_FAMILIES:
+                _add_error(
+                    errors,
+                    EVIDENCE_AACA_CARD_INVALID,
+                    f"{prefix}.family",
+                    f"AlgorithmCard family must be in F1..F7 (got {family!r})",
+                )
+            for req_str in ("invariant_derivation", "problem_class", "inductive_bias"):
+                val = card.get(req_str)
+                if not isinstance(val, str) or len(val.strip()) < 3 or _is_aaca_placeholder(val):
+                    _add_error(
+                        errors,
+                        EVIDENCE_AACA_CARD_INVALID,
+                        f"{prefix}.{req_str}",
+                        f"{req_str} must be a non-empty, non-placeholder string (min 3 chars)",
+                    )
+            adv = card.get("adversarial_test")
+            if not isinstance(adv, dict):
+                _add_error(
+                    errors,
+                    EVIDENCE_AACA_CARD_INVALID,
+                    f"{prefix}.adversarial_test",
+                    "adversarial_test must be an object with mechanism_removed",
+                )
+            else:
+                extra_adv_keys = sorted(set(adv.keys()) - AACA_ADVERSARIAL_TEST_ALLOWED_KEYS)
+                if extra_adv_keys:
+                    _add_error(
+                        errors,
+                        EVIDENCE_AACA_UNEXPECTED_PROPERTIES,
+                        f"{prefix}.adversarial_test",
+                        f"Unexpected properties in {prefix}.adversarial_test: {extra_adv_keys!r}",
+                    )
+                for adv_field in ("name", "mechanism_removed", "expected_failure"):
+                    adv_val = adv.get(adv_field)
+                    if (
+                        not isinstance(adv_val, str)
+                        or len(adv_val.strip()) < 3
+                        or _is_aaca_placeholder(adv_val)
+                    ):
+                        _add_error(
+                            errors,
+                            EVIDENCE_AACA_CARD_INVALID,
+                            f"{prefix}.adversarial_test.{adv_field}",
+                            f"adversarial_test.{adv_field} must be a non-empty, non-placeholder string (AACA-I2)",
+                        )
+            bound = card.get("impossibility_bound")
+            if not isinstance(bound, dict):
+                _add_error(
+                    errors,
+                    EVIDENCE_AACA_CARD_INVALID,
+                    f"{prefix}.impossibility_bound",
+                    "impossibility_bound must be an object with kind and statement (AACA-I3)",
+                )
+            else:
+                extra_bound_keys = sorted(set(bound.keys()) - AACA_IMPOSSIBILITY_BOUND_ALLOWED_KEYS)
+                if extra_bound_keys:
+                    _add_error(
+                        errors,
+                        EVIDENCE_AACA_UNEXPECTED_PROPERTIES,
+                        f"{prefix}.impossibility_bound",
+                        f"Unexpected properties in {prefix}.impossibility_bound: {extra_bound_keys!r}",
+                    )
+                b_kind = bound.get("kind")
+                b_stmt = bound.get("statement")
+                if not isinstance(b_kind, str) or b_kind not in AACA_ALLOWED_IMPOSSIBILITY_KINDS:
+                    _add_error(
+                        errors,
+                        EVIDENCE_AACA_CARD_INVALID,
+                        f"{prefix}.impossibility_bound.kind",
+                        f"impossibility_bound.kind must be one of {sorted(AACA_ALLOWED_IMPOSSIBILITY_KINDS)}",
+                    )
+                if (
+                    not isinstance(b_stmt, str)
+                    or len(b_stmt.strip()) < 3
+                    or _is_aaca_placeholder(b_stmt)
+                ):
+                    _add_error(
+                        errors,
+                        EVIDENCE_AACA_CARD_INVALID,
+                        f"{prefix}.impossibility_bound.statement",
+                        "impossibility_bound.statement must be a non-empty, non-placeholder string",
+                    )
+                if "sample_complexity_condition" in bound:
+                    b_cond = bound.get("sample_complexity_condition")
+                    if (
+                        not isinstance(b_cond, str)
+                        or len(b_cond.strip()) < 3
+                        or _is_aaca_placeholder(b_cond)
+                    ):
+                        _add_error(
+                            errors,
+                            EVIDENCE_AACA_CARD_INVALID,
+                            f"{prefix}.impossibility_bound.sample_complexity_condition",
+                            "impossibility_bound.sample_complexity_condition must be a non-empty, non-placeholder string",
+                        )
+
+    gate_verdicts = bundle.get("gate_verdicts")
+    if not isinstance(gate_verdicts, dict):
+        _add_error(
+            errors,
+            EVIDENCE_AACA_GATE_INFERENCE_FORBIDDEN,
+            "gate_verdicts",
+            "gate_verdicts must be an explicit map of A-G0..A-G8 verdicts (AACA-I12)",
+        )
+    else:
+        extra_gates = sorted(set(gate_verdicts.keys()) - set(AACA_REQUIRED_GATES))
+        if extra_gates:
+            _add_error(
+                errors,
+                EVIDENCE_AACA_UNEXPECTED_PROPERTIES,
+                "gate_verdicts",
+                f"Unexpected gate entries in gate_verdicts: {extra_gates!r}",
+            )
+        for req_gate in AACA_REQUIRED_GATES:
+            entry = gate_verdicts.get(req_gate)
+            field_prefix = f"gate_verdicts.{req_gate}"
+            if not isinstance(entry, dict):
+                _add_error(
+                    errors,
+                    EVIDENCE_AACA_GATE_INFERENCE_FORBIDDEN,
+                    field_prefix,
+                    f"Missing explicit verdict object for gate {req_gate} (inference forbidden)",
+                )
+                continue
+            extra_verdict_keys = sorted(set(entry.keys()) - AACA_GATE_VERDICT_ALLOWED_KEYS)
+            if extra_verdict_keys:
+                _add_error(
+                    errors,
+                    EVIDENCE_AACA_UNEXPECTED_PROPERTIES,
+                    field_prefix,
+                    f"Unexpected properties in {field_prefix}: {extra_verdict_keys!r}",
+                )
+            inferred = entry.get("inferred_from_other_gate")
+            reason = entry.get("reason")
+            if inferred is not False or reason == "REJECTED_GATE_INFERENCE":
+                _add_error(
+                    errors,
+                    EVIDENCE_AACA_GATE_INFERENCE_FORBIDDEN,
+                    f"{field_prefix}.inferred_from_other_gate",
+                    f"Gate {req_gate} cannot be inferred from another gate (AACA-I12 / REJECTED_GATE_INFERENCE)",
+                )
+            if entry.get("verdict") != "PASS":
+                _add_error(
+                    errors,
+                    "EVIDENCE_AACA_GATE_VERDICT_FAILED",
+                    f"{field_prefix}.verdict",
+                    f"Gate {req_gate} verdict must be 'PASS' (got {entry.get('verdict')!r})",
+                )
+            art_sha = entry.get("artifact_sha256")
+            if art_sha == ZERO_SHA256:
+                _add_error(
+                    errors,
+                    EVIDENCE_ZERO_SHA256_FORBIDDEN,
+                    f"{field_prefix}.artifact_sha256",
+                    f"{field_prefix}.artifact_sha256 must not be all-zero SHA-256",
+                )
+            elif not isinstance(art_sha, str) or not HEX64_RE.match(art_sha):
+                _add_error(
+                    errors,
+                    "EVIDENCE_SHA256_INVALID",
+                    f"{field_prefix}.artifact_sha256",
+                    f"{field_prefix}.artifact_sha256 must be 64-char lowercase hex",
+                )
+
+    epistemic_state = bundle.get("epistemic_state")
+    if not isinstance(epistemic_state, str) or epistemic_state not in AACA_ALLOWED_EPISTEMIC_STATES:
+        _add_error(
+            errors,
+            EVIDENCE_AACA_EPISTEMIC_STATE_UNVERIFIED,
+            "epistemic_state",
+            f"epistemic_state must be a verified derived state in {sorted(AACA_ALLOWED_EPISTEMIC_STATES)} (got {epistemic_state!r})",
+        )
+
+    proof_sha = bundle.get("formal_proof_sha256")
+    proof_sha_is_zero = proof_sha == ZERO_SHA256
+    proof_sha_valid = (
+        isinstance(proof_sha, str) and bool(HEX64_RE.match(proof_sha)) and not proof_sha_is_zero
+    )
+    if proof_sha_is_zero:
+        _add_error(
+            errors,
+            EVIDENCE_ZERO_SHA256_FORBIDDEN,
+            "formal_proof_sha256",
+            "formal_proof_sha256 must not be all-zero SHA-256",
+        )
+    elif proof_sha is not None and not proof_sha_valid:
+        _add_error(
+            errors,
+            "EVIDENCE_SHA256_INVALID",
+            "formal_proof_sha256",
+            "formal_proof_sha256 must be 64-char lowercase hex when provided",
+        )
+    if epistemic_state in AACA_PROOF_REQUIRED_EPISTEMIC_STATES and not proof_sha_valid:
+        _add_error(
+            errors,
+            EVIDENCE_AACA_EPISTEMIC_STATE_UNVERIFIED,
+            "formal_proof_sha256",
+            f"epistemic_state={epistemic_state!r} requires a non-null, non-zero formal_proof_sha256 (AACA-I9 / Seam S4)",
+        )
+
+    validate_trusted_base_manifest(bundle, expected_gate_id=GATE_ID_AACA, errors=errors)
+
+
 def verify_evidence_bundle(
     bundle: dict[str, Any],
     *,
@@ -3205,7 +3568,12 @@ def verify_evidence_bundle(
             errors, "EVIDENCE_AUTHORITY_MUST_BE_FALSE", "authority", "authority must be false"
         )
 
-    require_independent_signer = gate in ("M1", "M4", "acal_epistemic_qualification")
+    require_independent_signer = gate in (
+        "M1",
+        "M4",
+        "acal_epistemic_qualification",
+        "aaca_algorithmic_competence",
+    )
     _verify_signature_envelope(
         bundle,
         bundle_dir=bundle_dir,
@@ -3235,6 +3603,8 @@ def verify_evidence_bundle(
         _validate_acal_bundle(
             bundle, errors, bundle_dir=bundle_dir, trusted_pubkeys=trusted_pubkeys
         )
+    elif schema == SCHEMA_AACA:
+        _validate_aaca_bundle(bundle, errors)
 
     already_validated_replication = schema == SCHEMA_ACAL or (
         schema in (SCHEMA_M1, SCHEMA_M4)
@@ -3304,6 +3674,19 @@ def verify_evidence_bundle(
             trusted_base_manifest=tcb_obj,
         ).to_dict()
 
+    try:
+        computed_payload_sha256: str | None = compute_canonical_payload_sha256(bundle)
+    except (ValueError, TypeError) as exc:
+        computed_payload_sha256 = None
+        if not any(err["code"] == EVIDENCE_CANONICAL_PAYLOAD_INVALID for err in errors):
+            _add_error(
+                errors,
+                EVIDENCE_CANONICAL_PAYLOAD_INVALID,
+                "$",
+                f"Canonical payload serialization failed closed: {exc}",
+            )
+            error_codes = sorted({e["code"] for e in errors})
+
     return {
         "ok": len(errors) == 0,
         "schema": schema,
@@ -3313,7 +3696,7 @@ def verify_evidence_bundle(
         "trusted_base_manifest_verified": tcb_verified,
         "bundle_contract": contract_summary,
         "environment_tier": bundle.get("environment_tier") if schema == SCHEMA_ONPREM else None,
-        "payload_sha256": compute_canonical_payload_sha256(bundle),
+        "payload_sha256": computed_payload_sha256,
         "error_codes": error_codes,
         "errors": errors,
     }

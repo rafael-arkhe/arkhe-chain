@@ -1859,6 +1859,16 @@ pub struct Hit {
     pub score: f64,
 }
 
+/// Estado epistêmico derivado exclusivamente de métricas reais de avaliação e calibração RAG
+/// (invariantes AACA-I4, AACA-I9 e AACA-I11; nunca atribuído manualmente).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum RagEpistemicState {
+    Unverified,
+    EmpiricallyValidated,
+    CalibratedUnderShift,
+}
+
 /// Relatório determinístico de avaliação RAG sobre um conjunto congelado de consultas.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RagEvalReport {
@@ -1866,6 +1876,9 @@ pub struct RagEvalReport {
     pub mrr: f64,
     pub ndcg: f64,
     pub faithfulness_rate: f64,
+    pub ece: f64,
+    pub conformal_coverage_under_shift: f64,
+    pub derived_epistemic_state: RagEpistemicState,
 }
 
 impl RagEvalReport {
@@ -1883,6 +1896,179 @@ impl RagEvalReport {
             && self.mrr >= min_mrr
             && self.faithfulness_rate >= min_faithfulness
     }
+
+    /// Verifica de forma fail-closed se as métricas empíricas e de calibração
+    /// (`ece`, `conformal_coverage_under_shift` e `derived_epistemic_state`) atendem
+    /// aos limiares exigidos sob AACA-I4, AACA-I9 e AACA-I11.
+    pub fn meets_calibration_thresholds(
+        &self,
+        min_recall: f64,
+        min_mrr: f64,
+        min_faithfulness: f64,
+        max_ece: f64,
+        min_conformal_coverage: f64,
+    ) -> bool {
+        self.meets_thresholds(min_recall, min_mrr, min_faithfulness)
+            && self.ece.is_finite()
+            && (0.0..=1.0).contains(&self.ece)
+            && self.conformal_coverage_under_shift.is_finite()
+            && (0.0..=1.0).contains(&self.conformal_coverage_under_shift)
+            && max_ece.is_finite()
+            && (0.0..=1.0).contains(&max_ece)
+            && min_conformal_coverage.is_finite()
+            && (0.0..=1.0).contains(&min_conformal_coverage)
+            && self.ece <= max_ece
+            && self.conformal_coverage_under_shift >= min_conformal_coverage
+            && self.derived_epistemic_state == RagEpistemicState::CalibratedUnderShift
+    }
+}
+
+/// Deriva o estado epistêmico RAG exclusivamente das métricas reais avaliadas e limiares.
+#[allow(clippy::too_many_arguments)]
+pub fn derive_rag_epistemic_state(
+    recall_at_k: f64,
+    mrr: f64,
+    ndcg: f64,
+    faithfulness_rate: f64,
+    ece: f64,
+    conformal_coverage_under_shift: f64,
+    min_recall: f64,
+    min_mrr: f64,
+    min_faithfulness: f64,
+    max_ece: f64,
+    min_conformal_coverage: f64,
+) -> RagEpistemicState {
+    let empirical_ok = recall_at_k.is_finite()
+        && mrr.is_finite()
+        && ndcg.is_finite()
+        && faithfulness_rate.is_finite()
+        && min_recall.is_finite()
+        && min_mrr.is_finite()
+        && min_faithfulness.is_finite()
+        && recall_at_k >= min_recall
+        && mrr >= min_mrr
+        && faithfulness_rate >= min_faithfulness;
+    if !empirical_ok {
+        return RagEpistemicState::Unverified;
+    }
+
+    let calibration_ok = ece.is_finite()
+        && (0.0..=1.0).contains(&ece)
+        && conformal_coverage_under_shift.is_finite()
+        && (0.0..=1.0).contains(&conformal_coverage_under_shift)
+        && max_ece.is_finite()
+        && (0.0..=1.0).contains(&max_ece)
+        && min_conformal_coverage.is_finite()
+        && (0.0..=1.0).contains(&min_conformal_coverage)
+        && ece <= max_ece
+        && conformal_coverage_under_shift >= min_conformal_coverage;
+
+    if calibration_ok {
+        RagEpistemicState::CalibratedUnderShift
+    } else {
+        RagEpistemicState::EmpiricallyValidated
+    }
+}
+
+/// Calcula o Expected Calibration Error (ECE) determinístico em `num_bins` bins fixos
+/// sobre pares `(score_calibrado, relevante)` em `[0.0, 1.0]`.
+pub fn compute_ece(scored_labels: &[(f64, bool)], num_bins: usize) -> Result<f64, String> {
+    if scored_labels.is_empty() {
+        return Err("compute_ece requer ao menos uma observação".into());
+    }
+    if num_bins == 0 {
+        return Err("compute_ece requer num_bins >= 1".into());
+    }
+
+    let mut bin_counts = vec![0usize; num_bins];
+    let mut bin_conf_sums = vec![0.0_f64; num_bins];
+    let mut bin_acc_sums = vec![0.0_f64; num_bins];
+
+    for &(score, relevant) in scored_labels {
+        if !score.is_finite() || !(0.0..=1.0).contains(&score) {
+            return Err("compute_ece requer scores finitos no intervalo [0.0, 1.0]".into());
+        }
+        let bin_idx = ((score * num_bins as f64).floor() as usize).min(num_bins - 1);
+        bin_counts[bin_idx] += 1;
+        bin_conf_sums[bin_idx] += score;
+        if relevant {
+            bin_acc_sums[bin_idx] += 1.0;
+        }
+    }
+
+    let total = scored_labels.len() as f64;
+    let mut ece = 0.0_f64;
+    for b in 0..num_bins {
+        let count = bin_counts[b];
+        if count == 0 {
+            continue;
+        }
+        let count_f = count as f64;
+        let avg_conf = bin_conf_sums[b] / count_f;
+        let avg_acc = bin_acc_sums[b] / count_f;
+        ece += (count_f / total) * (avg_conf - avg_acc).abs();
+    }
+    Ok(ece.clamp(0.0, 1.0))
+}
+
+/// Calcula a cobertura split conformal sob shift usando o quantil finito da partição de
+/// calibração (`1.0 - score`) avaliado sobre `shifted_scores` ao nível `alpha` em `(0.0, 1.0)`.
+pub fn compute_conformal_coverage_under_shift(
+    calibration_scores: &[f64],
+    shifted_scores: &[f64],
+    alpha: f64,
+) -> Result<f64, String> {
+    if calibration_scores.is_empty() {
+        return Err(
+            "compute_conformal_coverage_under_shift requer partição de calibração não vazia".into(),
+        );
+    }
+    if shifted_scores.is_empty() {
+        return Err(
+            "compute_conformal_coverage_under_shift requer consultas sob shift não vazias".into(),
+        );
+    }
+    if !alpha.is_finite() || !(alpha > 0.0 && alpha < 1.0) {
+        return Err(
+            "compute_conformal_coverage_under_shift requer alpha finito em (0.0, 1.0)".into(),
+        );
+    }
+
+    let mut cal_nonconformity = Vec::with_capacity(calibration_scores.len());
+    for &score in calibration_scores {
+        if !score.is_finite() || !(0.0..=1.0).contains(&score) {
+            return Err(
+                "compute_conformal_coverage_under_shift requer scores de calibração finitos em [0.0, 1.0]"
+                    .into(),
+            );
+        }
+        cal_nonconformity.push(1.0 - score);
+    }
+    for &score in shifted_scores {
+        if !score.is_finite() || !(0.0..=1.0).contains(&score) {
+            return Err(
+                "compute_conformal_coverage_under_shift requer scores sob shift finitos em [0.0, 1.0]"
+                    .into(),
+            );
+        }
+    }
+
+    cal_nonconformity.sort_by(f64::total_cmp);
+    let n_cal = cal_nonconformity.len();
+    let rank = (((n_cal as f64) + 1.0) * (1.0 - alpha)).ceil() as usize;
+    if rank == 0 || rank > n_cal {
+        return Err(
+            "compute_conformal_coverage_under_shift: partição de calibração insuficiente para o nível alpha solicitado"
+                .into(),
+        );
+    }
+    let q_hat = cal_nonconformity[rank - 1];
+
+    let covered = shifted_scores
+        .iter()
+        .filter(|&&score| (1.0 - score) <= q_hat)
+        .count();
+    Ok(covered as f64 / shifted_scores.len() as f64)
 }
 
 /// Calcula Recall@k para uma única consulta (fração de IDs relevantes presentes no top-k).

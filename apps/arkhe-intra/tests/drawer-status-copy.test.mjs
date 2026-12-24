@@ -106,7 +106,7 @@ test('ArkheDrawer, LiveStatus e CopyButton são exportados pelo barrel component
   const copyButtonSrc = readFileSync(join(root, 'components/copy-button.tsx'), 'utf8');
   assert.ok(copyButtonSrc.includes('role="status"'), 'CopyButton deve manter região role="status" persistente');
   assert.ok(copyButtonSrc.includes('aria-live="polite"'), 'CopyButton deve anunciar educadamente');
-  assert.ok(copyButtonSrc.includes('navigator.clipboard.writeText'), 'CopyButton deve usar clipboard API');
+  assert.ok(copyButtonSrc.includes('copyTextToClipboard'), 'CopyButton deve usar o helper canônico copyTextToClipboard');
 });
 
 test('equipe/page.tsx adota SlideOverDialog, botão nativo de membro, labels visíveis, estados ARIA e CopyButton', () => {
@@ -275,5 +275,76 @@ test('auditoria/page.tsx passa busy ao ArkheDrawer e desabilita fechar, inputs P
     auditoria,
     /disabled=\{retryingJobId === job\.id\}[\s\S]*?handleRetryJob\(job\.id\)[\s\S]*?Reenfileirando…/,
     'Botão Tentar novamente deve ficar desabilitado com rótulo Reenfileirando… enquanto retryingJobId === job.id',
+  );
+});
+
+test('test_copy_button_standardizes_clipboard_failure_and_timer_cleanup', async () => {
+  const {
+    CLIPBOARD_UNAVAILABLE_ERROR,
+    CLIPBOARD_WRITE_ERROR,
+    copyTextToClipboard,
+  } = await import('../lib/client.ts');
+
+  // 1. Simula navigator.clipboard = undefined e writeText rejeitado sem rejeição não tratada
+  const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  try {
+    Object.defineProperty(globalThis, 'navigator', {
+      value: { clipboard: undefined },
+      configurable: true,
+    });
+    const unavailable = await copyTextToClipboard('valor-teste');
+    assert.deepEqual(unavailable, { ok: false, error: CLIPBOARD_UNAVAILABLE_ERROR });
+
+    Object.defineProperty(globalThis, 'navigator', {
+      value: {
+        clipboard: {
+          async writeText() {
+            throw new Error('NotAllowedError');
+          },
+        },
+      },
+      configurable: true,
+    });
+    const rejected = await copyTextToClipboard('valor-teste');
+    assert.deepEqual(rejected, { ok: false, error: CLIPBOARD_WRITE_ERROR });
+  } finally {
+    if (originalNavigator) {
+      Object.defineProperty(globalThis, 'navigator', originalNavigator);
+    } else {
+      delete globalThis.navigator;
+    }
+  }
+
+  // 2. Contrato consumidor em components/copy-button.tsx
+  const copyButtonSrc = readFileSync(join(root, 'components/copy-button.tsx'), 'utf8');
+  assert.match(
+    copyButtonSrc,
+    /import\s*\{[^}]*\bcopyTextToClipboard\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+    'CopyButton deve importar copyTextToClipboard de @/lib/client',
+  );
+  assert.equal(
+    copyButtonSrc.includes('navigator.clipboard'),
+    false,
+    'CopyButton não deve acessar navigator.clipboard diretamente',
+  );
+  assert.match(
+    copyButtonSrc,
+    /const\s+result\s*=\s*await\s+copyTextToClipboard\(\s*value\s*\);/,
+    'CopyButton deve delegar cópia para copyTextToClipboard(value)',
+  );
+  assert.match(
+    copyButtonSrc,
+    /if\s*\(\s*result\.ok\s*\)[\s\S]*?setStatus\(\s*'copied'\s*\)[\s\S]*?else\s*\{[\s\S]*?setStatus\(\s*'failed'\s*\)[\s\S]*?setAnnouncement\(/,
+    'CopyButton deve resetar status para failed e anunciar erro amigável em pt-BR quando result.ok for false',
+  );
+  assert.match(
+    copyButtonSrc,
+    /mountedRef\s*=\s*useRef\(\s*true\s*\)/,
+    'CopyButton deve rastrear mountedRef para evitar atualização/timer após desmontagem',
+  );
+  assert.match(
+    copyButtonSrc,
+    /useEffect\(\(\)\s*=>\s*\{[\s\S]*?return\s*\(\)\s*=>\s*\{[\s\S]*?mountedRef\.current\s*=\s*false;[\s\S]*?clearTimeout\(\s*timerRef\.current\s*\)/,
+    'CopyButton deve limpar timerRef.current e marcar mountedRef = false no useEffect de desmontagem',
   );
 });
