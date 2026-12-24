@@ -1,5 +1,9 @@
 //! Provedores de prova de carimbo de tempo (RFC 3161 CMS TSA).
 
+use crate::witness::{
+    build_hardened_http_client, read_http_body_bounded, validate_egress_endpoint,
+    MAX_WITNESS_RESPONSE_BYTES,
+};
 use crate::GatewayError;
 use arkhe_verify_core::anchor_attestation::AnchorTimestampProof;
 use arkhe_verify_core::rfc3161::{
@@ -45,14 +49,14 @@ impl TimestampProvider for HttpRfc3161TsaProvider {
                 "certificados raiz X.509 da TSA não fixados".into(),
             ));
         }
+        let endpoint = validate_egress_endpoint(&self.endpoint, "endpoint TSA")
+            .map_err(GatewayError::TimestampProof)?;
         let req_der =
             build_timestamp_req_der(message_imprint, None).map_err(GatewayError::TimestampProof)?;
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_millis(self.timeout_ms.max(500)))
-            .build()
-            .map_err(|e| GatewayError::TimestampProof(format!("erro cliente HTTP: {e}")))?;
+        let client = build_hardened_http_client(Duration::from_millis(self.timeout_ms.max(500)))
+            .map_err(GatewayError::TimestampProof)?;
         let req = client
-            .post(&self.endpoint)
+            .post(&endpoint)
             .header("content-type", "application/timestamp-query")
             .body(req_der);
         let resp = arkhe_telemetry::apply_w3c_trace_headers(
@@ -62,17 +66,16 @@ impl TimestampProvider for HttpRfc3161TsaProvider {
         )
         .send()
         .await
-        .map_err(|e| GatewayError::TimestampProof(format!("falha TSA {}: {e}", self.endpoint)))?;
+        .map_err(|e| GatewayError::TimestampProof(format!("falha TSA {endpoint}: {e}")))?;
         if !resp.status().is_success() {
             return Err(GatewayError::TimestampProof(format!(
                 "TSA retornou HTTP {}",
                 resp.status()
             )));
         }
-        let resp_der = resp
-            .bytes()
+        let resp_der = read_http_body_bounded(resp, MAX_WITNESS_RESPONSE_BYTES, "resposta TSA")
             .await
-            .map_err(|e| GatewayError::TimestampProof(format!("erro leitura TSA: {e}")))?;
+            .map_err(GatewayError::TimestampProof)?;
         let token_der =
             parse_timestamp_resp_der(&resp_der).map_err(GatewayError::TimestampProof)?;
         let verified =
@@ -90,14 +93,16 @@ impl TimestampProvider for HttpRfc3161TsaProvider {
         if self.pinned_root_certs_der.is_empty() {
             return false;
         }
-        let Ok(client) = reqwest::Client::builder()
-            .timeout(Duration::from_millis(self.timeout_ms.clamp(250, 1500)))
-            .build()
+        let Ok(endpoint) = validate_egress_endpoint(&self.endpoint, "endpoint TSA") else {
+            return false;
+        };
+        let Ok(client) =
+            build_hardened_http_client(Duration::from_millis(self.timeout_ms.clamp(250, 1500)))
         else {
             return false;
         };
-        match client.head(&self.endpoint).send().await {
-            Ok(resp) => !resp.status().is_server_error(),
+        match client.head(&endpoint).send().await {
+            Ok(resp) => !resp.status().is_server_error() && !resp.status().is_redirection(),
             Err(_) => false,
         }
     }

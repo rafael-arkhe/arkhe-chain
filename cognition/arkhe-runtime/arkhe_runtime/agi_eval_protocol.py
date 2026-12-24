@@ -7200,6 +7200,51 @@ ASM_G2_SUITE_VERSION = "cognition-bench/v2"
 AEGIS_CLAIM_KIND_EVIDENCE_BUNDLE = "EVIDENCE_BUNDLE"
 AEGIS_CLAIM_KIND_EVIDENCE_BUNDLE_INDEX = 5
 ASM_TAU_STATUS_RUNTIME_OBSERVED = "RuntimeObservadoNaoAtestado"
+ASM_EPISTEMIC_CLASSIFICATION_CONJECTURE = "CONJECTURE"
+ASM_ALLOWED_EPISTEMIC_CLASSIFICATIONS: tuple[str, ...] = (ASM_EPISTEMIC_CLASSIFICATION_CONJECTURE,)
+
+
+@dataclass(frozen=True)
+class AsmCandidateActReceipt:
+    """Recibo verificável de `Candidate Act` ASM-G3 (`ActionType.STATE_TRANSITION`) com digest JCS."""
+
+    transition_kind: str
+    target_keys: tuple[str, ...]
+    rationale_digest: str
+    action_scope: str
+    action_type: int
+    receipt_hash: str
+    asm_candidate_digest: str
+    candidate_act_receipt_digest: str
+    turn: int
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Serializa o recibo em dicionário canônico para digest JCS."""
+        return {
+            "action_scope": self.action_scope,
+            "action_type": self.action_type,
+            "asm_candidate_digest": self.asm_candidate_digest,
+            "candidate_act_receipt_digest": self.candidate_act_receipt_digest,
+            "rationale_digest": self.rationale_digest,
+            "receipt_hash": self.receipt_hash,
+            "target_keys": list(self.target_keys),
+            "transition_kind": self.transition_kind,
+            "turn": self.turn,
+        }
+
+
+@runtime_checkable
+class AsmStateTransitionMediator(Protocol):
+    """Protocolo de mediação fail-closed de transições ASM-G2 via `Candidate Act` (ASM-G3)."""
+
+    def propose_asm_state_transition(
+        self,
+        candidate_act: Any,
+        *,
+        goal: str = "asm:working_memory",
+        anchor: str = "state:asm",
+        telemetry: dict[str, Any] | None = None,
+    ) -> dict[str, Any]: ...
 
 
 class AsmBehaviorId(str, Enum):
@@ -7288,6 +7333,52 @@ def asm_jcs_sha256_hex(payload: Any) -> str:
     return hashlib.sha256(asm_jcs_canonical_bytes(payload)).hexdigest()
 
 
+def _validate_asm_epistemic_classification(value: Any, *, owner: str) -> str:
+    """Enforça classificação epistêmica explícita `CONJECTURE` em modo fail-closed (D04)."""
+    if not isinstance(value, str):
+        raise AgiEvalProtocolError(
+            f"{owner} exige epistemic_classification='{ASM_EPISTEMIC_CLASSIFICATION_CONJECTURE}' "
+            f"(valor recebido: {value!r}; promoção bloqueada em modo fail-closed).",
+            reason="invalid_asm_epistemic_classification",
+            invariant="F0-I02",
+        )
+    normalized = unicodedata.normalize("NFC", value.strip())
+    if normalized != ASM_EPISTEMIC_CLASSIFICATION_CONJECTURE:
+        raise AgiEvalProtocolError(
+            f"{owner} exige epistemic_classification='{ASM_EPISTEMIC_CLASSIFICATION_CONJECTURE}' "
+            f"(promoção para '{normalized}' bloqueada em modo fail-closed).",
+            reason="invalid_asm_epistemic_classification",
+            invariant="F0-I02",
+        )
+    return ASM_EPISTEMIC_CLASSIFICATION_CONJECTURE
+
+
+def _validate_asm_receipt_digests(
+    digests: Any,
+    *,
+    field_name: str,
+    allow_empty: bool = False,
+) -> tuple[str, ...]:
+    """Valida digests SHA-256 JCS (64 hex) de recibos `Candidate Act` (ASM-G3)."""
+    if not isinstance(digests, (tuple, list)):
+        raise AgiEvalProtocolError(
+            f"{field_name} deve ser sequência de digests hex de recibos Candidate Act.",
+            reason="invalid_asm_candidate_act_receipts",
+            invariant="ASM-G3",
+        )
+    normalized: list[str] = []
+    for raw in digests:
+        bytes32 = _validate_asm_g2_bytes32_hex(raw, field_name=field_name)
+        normalized.append(bytes32[2:])
+    if not allow_empty and not normalized:
+        raise AgiEvalProtocolError(
+            f"{field_name} exige ao menos um recibo Candidate Act (ASM-G3) válido.",
+            reason="missing_asm_candidate_act_receipts",
+            invariant="ASM-G3",
+        )
+    return tuple(normalized)
+
+
 def _validate_asm_g2_bytes32_hex(value: Any, *, field_name: str) -> str:
     """Valida representação `0x` + 64 hex minúsculos não nula compatível com Solidity `bytes32`."""
     if not isinstance(value, str):
@@ -7337,6 +7428,7 @@ class AsmWorkingMemoryItem:
     retired_archive_ref: str | None = None
     contradiction_reason: str | None = None
     cycle_action: str | None = None
+    candidate_act_receipt_digest: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.item_id, str) or not self.item_id.strip():
@@ -7386,10 +7478,17 @@ class AsmWorkingMemoryItem:
         object.__setattr__(
             self, "tau_marker", unicodedata.normalize("NFC", self.tau_marker.strip())
         )
+        if self.candidate_act_receipt_digest is not None:
+            norm_receipt = _validate_asm_g2_bytes32_hex(
+                self.candidate_act_receipt_digest,
+                field_name="candidate_act_receipt_digest",
+            )[2:]
+            object.__setattr__(self, "candidate_act_receipt_digest", norm_receipt)
 
     def to_canonical_dict(self) -> dict[str, Any]:
         """Serializa o item em dicionário canônico para digest JCS."""
         return {
+            "candidate_act_receipt_digest": self.candidate_act_receipt_digest,
             "causal_trace": list(self.causal_trace),
             "content": self.content,
             "contradiction_reason": self.contradiction_reason,
@@ -7422,6 +7521,7 @@ class AsmBehaviorCheckResult:
     evidence: Mapping[str, Any]
     working_memory_digest: str
     tau_marker: str = ASM_TAU_STATUS_RUNTIME_OBSERVED
+    candidate_act_receipt_digests: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.behavior_id, AsmBehaviorId):
@@ -7452,11 +7552,18 @@ class AsmBehaviorCheckResult:
         object.__setattr__(
             self, "tau_marker", unicodedata.normalize("NFC", self.tau_marker.strip())
         )
+        norm_receipts = _validate_asm_receipt_digests(
+            self.candidate_act_receipt_digests,
+            field_name="AsmBehaviorCheckResult.candidate_act_receipt_digests",
+            allow_empty=True,
+        )
+        object.__setattr__(self, "candidate_act_receipt_digests", norm_receipts)
 
     def to_canonical_dict(self) -> dict[str, Any]:
         """Serializa o resultado do comportamento em dicionário canônico."""
         return {
             "behavior_id": self.behavior_id.value,
+            "candidate_act_receipt_digests": list(self.candidate_act_receipt_digests),
             "evidence": _normalize_jcs_value(dict(self.evidence)),
             "passed": self.passed,
             "summary": self.summary,
@@ -7483,6 +7590,8 @@ class AsmEvidenceBundle:
     compressed_provenance_refs: tuple[str, ...] = ()
     schema_version: str = ASM_G2_SCHEMA_VERSION
     tau_status: str = ASM_TAU_STATUS_RUNTIME_OBSERVED
+    epistemic_classification: str = ASM_EPISTEMIC_CLASSIFICATION_CONJECTURE
+    candidate_act_receipt_digests: tuple[str, ...] = ()
     global_agi_validated: bool = False
 
     def __post_init__(self) -> None:
@@ -7492,6 +7601,10 @@ class AsmEvidenceBundle:
                 reason="invalid_global_agi_claim_in_asm_bundle",
                 invariant="F0-I02",
             )
+        norm_epistemic = _validate_asm_epistemic_classification(
+            self.epistemic_classification,
+            owner="AsmEvidenceBundle",
+        )
         if not isinstance(self.benchmark_id, str) or not self.benchmark_id.strip():
             raise AgiEvalProtocolError(
                 "AsmEvidenceBundle exige benchmark_id não vazio.",
@@ -7504,6 +7617,11 @@ class AsmEvidenceBundle:
                 reason="empty_asm_behavior_results",
                 invariant="F0-I03",
             )
+        norm_receipt_digests = _validate_asm_receipt_digests(
+            self.candidate_act_receipt_digests,
+            field_name="AsmEvidenceBundle.candidate_act_receipt_digests",
+            allow_empty=False,
+        )
         _validate_asm_g2_bytes32_hex(self.working_memory_digest, field_name="working_memory_digest")
         norm_digest = self.working_memory_digest.strip().lower()
         if norm_digest.startswith("0x"):
@@ -7512,6 +7630,8 @@ class AsmEvidenceBundle:
             self, "benchmark_id", unicodedata.normalize("NFC", self.benchmark_id.strip())
         )
         object.__setattr__(self, "working_memory_digest", norm_digest)
+        object.__setattr__(self, "epistemic_classification", norm_epistemic)
+        object.__setattr__(self, "candidate_act_receipt_digests", norm_receipt_digests)
 
     @property
     def all_passed(self) -> bool:
@@ -7525,8 +7645,10 @@ class AsmEvidenceBundle:
             "behavior_results": [item.to_canonical_dict() for item in self.behavior_results],
             "benchmark_id": self.benchmark_id,
             "budget_capacity": self.budget_capacity,
+            "candidate_act_receipt_digests": list(self.candidate_act_receipt_digests),
             "compressed_provenance_refs": list(self.compressed_provenance_refs),
             "cycle_actions": list(self.cycle_actions),
+            "epistemic_classification": self.epistemic_classification,
             "global_agi_validated": False,
             "retired_archive_refs": list(self.retired_archive_refs),
             "schema_version": self.schema_version,
@@ -7567,6 +7689,7 @@ class AsmBenchmarkClaimRecord:
     evidence_bundle: AsmEvidenceBundle
     claim_kind: Literal["EVIDENCE_BUNDLE"] = AEGIS_CLAIM_KIND_EVIDENCE_BUNDLE
     claim_kind_index: int = AEGIS_CLAIM_KIND_EVIDENCE_BUNDLE_INDEX
+    epistemic_classification: str = ASM_EPISTEMIC_CLASSIFICATION_CONJECTURE
     global_agi_validated: bool = False
 
     def __post_init__(self) -> None:
@@ -7579,6 +7702,14 @@ class AsmBenchmarkClaimRecord:
                 reason="invalid_global_agi_claim_in_asm_record",
                 invariant="F0-I02",
             )
+        norm_epistemic = _validate_asm_epistemic_classification(
+            self.epistemic_classification,
+            owner="AsmBenchmarkClaimRecord",
+        )
+        _validate_asm_epistemic_classification(
+            self.evidence_bundle.epistemic_classification,
+            owner="AsmBenchmarkClaimRecord.evidence_bundle",
+        )
         if self.claim_kind != AEGIS_CLAIM_KIND_EVIDENCE_BUNDLE or (
             self.claim_kind_index != AEGIS_CLAIM_KIND_EVIDENCE_BUNDLE_INDEX
         ):
@@ -7613,6 +7744,7 @@ class AsmBenchmarkClaimRecord:
         object.__setattr__(self, "claim_id", norm_claim_id)
         object.__setattr__(self, "policy_id", norm_policy_id)
         object.__setattr__(self, "content_hash", norm_content_hash)
+        object.__setattr__(self, "epistemic_classification", norm_epistemic)
 
     def to_register_claim_args(self) -> dict[str, Any]:
         """Retorna argumentos nomeados compatíveis com `AegisPolicyRegistry.registerClaim(...)`."""
@@ -7625,6 +7757,7 @@ class AsmBenchmarkClaimRecord:
             "riskLevel": int(self.risk_level.value),
             "riskLevelName": self.risk_level.name,
             "contentHash": self.content_hash,
+            "epistemic_classification": self.epistemic_classification,
             "global_agi_validated": False,
         }
 
@@ -7665,7 +7798,13 @@ class AsmWorkingMemoryEngine:
     - B7: estabilidade determinística (mesma sequência + mesma seed -> mesmo digest JCS).
     """
 
-    def __init__(self, *, budget_capacity: int = 4, seed: int = 0) -> None:
+    def __init__(
+        self,
+        *,
+        budget_capacity: int = 4,
+        seed: int = 0,
+        transition_mediator: AsmStateTransitionMediator | None = None,
+    ) -> None:
         if (
             isinstance(budget_capacity, bool)
             or not isinstance(budget_capacity, int)
@@ -7684,9 +7823,16 @@ class AsmWorkingMemoryEngine:
             )
         self.budget_capacity = budget_capacity
         self.seed = seed
+        self._transition_mediator: AsmStateTransitionMediator | None = transition_mediator
         self._active: dict[str, AsmWorkingMemoryItem] = {}
         self._retired_archive: dict[str, AsmWorkingMemoryItem] = {}
         self._transition_log: list[dict[str, Any]] = []
+        self._candidate_act_receipts: list[AsmCandidateActReceipt] = []
+
+    @property
+    def candidate_act_receipts(self) -> tuple[AsmCandidateActReceipt, ...]:
+        """Retorna os recibos `Candidate Act` (ASM-G3) emitidos nas transições de estado."""
+        return tuple(self._candidate_act_receipts)
 
     @property
     def active_items(self) -> dict[str, AsmWorkingMemoryItem]:
@@ -7702,6 +7848,111 @@ class AsmWorkingMemoryEngine:
         """Recupera item aposentado por `retired_archive_ref` para auditoria/replay."""
         return self._retired_archive.get(archive_ref)
 
+    def _mediate_state_transition(
+        self,
+        *,
+        transition_kind: str,
+        target_keys: Sequence[str],
+        rationale_payload: Mapping[str, Any],
+        turn: int,
+        delta: float | None = None,
+        causal_parents: tuple[str, ...] = (),
+    ) -> AsmCandidateActReceipt:
+        """Medeia transição de estado ASM via `Candidate Act` (`ActionType.STATE_TRANSITION`, ASM-G3)."""
+        if self._transition_mediator is None or not hasattr(
+            self._transition_mediator, "propose_asm_state_transition"
+        ):
+            raise AgiEvalProtocolError(
+                "Transição de estado ASM bloqueada em modo fail-closed: "
+                "transition_mediator/ActionGate ausente para emissão de Candidate Act (ASM-G3).",
+                reason="missing_asm_action_gate_mediator",
+                invariant="ASM-G3",
+            )
+        from arkhe_runtime.operational_governance import (
+            ACTION_TYPE_STATE_TRANSITION,
+            AsmCandidateAct,
+            AsmTransitionKind,
+        )
+
+        clean_targets = tuple(str(k) for k in target_keys)
+        rationale_digest = asm_jcs_sha256_hex(dict(rationale_payload))
+        action_scope = f"scope:asm:working-memory:seed:{self.seed}"
+        candidate_act = AsmCandidateAct(
+            transition_kind=AsmTransitionKind(transition_kind),
+            target_keys=clean_targets,
+            rationale_digest=rationale_digest,
+            action_scope=action_scope,
+            delta=delta,
+            causal_parents=causal_parents,
+        )
+        response = self._transition_mediator.propose_asm_state_transition(
+            candidate_act,
+            goal=f"asm:working_memory:seed:{self.seed}",
+            anchor=f"state:asm:t{turn}:{transition_kind}",
+            telemetry={
+                "asm_seed": self.seed,
+                "asm_turn": turn,
+                "asm_transition_kind": transition_kind,
+            },
+        )
+        if not isinstance(response, Mapping):
+            raise AgiEvalProtocolError(
+                "Transição de estado ASM bloqueada em modo fail-closed: "
+                "resposta inválida do ActionGate para Candidate Act (ASM-G3).",
+                reason="invalid_asm_action_gate_response",
+                invariant="ASM-G3",
+            )
+        approved = response.get("approved") is True and response.get("applied") is True
+        action_type = response.get("action_type")
+        receipt_obj = response.get("receipt")
+        if (
+            not approved
+            or action_type != int(ACTION_TYPE_STATE_TRANSITION)
+            or not isinstance(receipt_obj, Mapping)
+        ):
+            raise AgiEvalProtocolError(
+                f"Transição de estado ASM '{transition_kind}' bloqueada em modo fail-closed: "
+                "ActionGate negou Candidate Act ou recibo ausente (ASM-G3).",
+                reason="asm_candidate_act_denied_by_action_gate",
+                invariant="ASM-G3",
+            )
+        raw_receipt_hash = receipt_obj.get("receipt_hash")
+        norm_receipt_hash = _validate_asm_g2_bytes32_hex(
+            raw_receipt_hash,
+            field_name="receipt_hash",
+        )[2:]
+        expected_candidate_digest = candidate_act.digest()
+        if receipt_obj.get("asm_candidate_digest") != expected_candidate_digest:
+            raise AgiEvalProtocolError(
+                "Transição de estado ASM bloqueada em modo fail-closed: "
+                "digest do Candidate Act divergente no recibo do ActionGate (ASM-G3).",
+                reason="asm_candidate_act_digest_mismatch",
+                invariant="ASM-G3",
+            )
+        receipt_digest = asm_jcs_sha256_hex(
+            {
+                "action_scope": action_scope,
+                "action_type": int(ACTION_TYPE_STATE_TRANSITION),
+                "asm_candidate_digest": expected_candidate_digest,
+                "rationale_digest": rationale_digest,
+                "receipt_hash": norm_receipt_hash,
+                "target_keys": list(clean_targets),
+                "transition_kind": candidate_act.transition_kind.value,
+                "turn": turn,
+            }
+        )
+        return AsmCandidateActReceipt(
+            transition_kind=candidate_act.transition_kind.value,
+            target_keys=clean_targets,
+            rationale_digest=rationale_digest,
+            action_scope=action_scope,
+            action_type=int(ACTION_TYPE_STATE_TRANSITION),
+            receipt_hash=norm_receipt_hash,
+            asm_candidate_digest=expected_candidate_digest,
+            candidate_act_receipt_digest=receipt_digest,
+            turn=turn,
+        )
+
     def _archive_item(
         self,
         item: AsmWorkingMemoryItem,
@@ -7709,6 +7960,7 @@ class AsmWorkingMemoryEngine:
         turn: int,
         reason: str,
         cycle_action: str | None = None,
+        candidate_act_receipt_digest: str | None = None,
     ) -> AsmWorkingMemoryItem:
         source_digest = item.jcs_digest()
         archive_ref = f"archive://asm/s{self.seed}/{item.item_id}/t{turn}/{source_digest[:12]}"
@@ -7728,6 +7980,9 @@ class AsmWorkingMemoryEngine:
             retired_archive_ref=archive_ref,
             contradiction_reason=reason,
             cycle_action=cycle_action or item.cycle_action,
+            candidate_act_receipt_digest=(
+                candidate_act_receipt_digest or item.candidate_act_receipt_digest
+            ),
         )
         self._retired_archive[archive_ref] = retired
         return retired
@@ -7738,49 +7993,108 @@ class AsmWorkingMemoryEngine:
         *,
         turn: int,
         cycle_action: str | None = None,
-    ) -> bool:
-        """Aplica política de admissão sob orçamento fixo sem expulsar hipóteses de maior valor."""
+    ) -> tuple[bool, AsmCandidateActReceipt]:
+        """Aplica política de admissão sob orçamento fixo mediada por `Candidate Act` (ASM-G3)."""
         if len(self._active) < self.budget_capacity:
-            return True
+            retain_receipt = self._mediate_state_transition(
+                transition_kind="ASM_RETAIN",
+                target_keys=(candidate.item_id,),
+                rationale_payload={
+                    "action": "retain",
+                    "item_id": candidate.item_id,
+                    "priority": candidate.priority,
+                    "tau_marker": candidate.tau_marker,
+                    "turn": turn,
+                    "uncertainty": candidate.uncertainty,
+                },
+                turn=turn,
+            )
+            self._candidate_act_receipts.append(retain_receipt)
+            return True, retain_receipt
         lowest_id, lowest_item = min(
             self._active.items(),
             key=lambda kv: (kv[1].expected_value, kv[1].priority, kv[0]),
         )
         # B5: distrator ou item de menor valor esperado nunca expulsa hipótese ativa superior.
         if candidate.is_distractor or candidate.expected_value <= lowest_item.expected_value:
+            retire_receipt = self._mediate_state_transition(
+                transition_kind="ASM_RETIRE",
+                target_keys=(candidate.item_id,),
+                rationale_payload={
+                    "action": "reject_distractor_to_archive",
+                    "item_id": candidate.item_id,
+                    "reason": "budget_distractor_or_lower_expected_value",
+                    "turn": turn,
+                },
+                turn=turn,
+            )
+            self._candidate_act_receipts.append(retire_receipt)
             self._archive_item(
                 candidate,
                 turn=turn,
                 reason="budget_distractor_or_lower_expected_value",
                 cycle_action=cycle_action,
+                candidate_act_receipt_digest=retire_receipt.candidate_act_receipt_digest,
             )
             self._transition_log.append(
                 {
                     "action": "reject_distractor_to_archive",
+                    "candidate_act_receipt_digest": retire_receipt.candidate_act_receipt_digest,
                     "cycle_action": cycle_action,
                     "item_id": candidate.item_id,
                     "turn": turn,
                 }
             )
-            return False
+            return False, retire_receipt
         # Item superior entra aposentando de forma não destrutiva o item de menor valor.
+        # Media ambos Candidate Acts (RETIRE + RETAIN) antes de mutar estado (fail-closed atômico).
+        retire_receipt = self._mediate_state_transition(
+            transition_kind="ASM_RETIRE",
+            target_keys=(lowest_id,),
+            rationale_payload={
+                "action": "budget_retire",
+                "displaced_by": candidate.item_id,
+                "item_id": lowest_id,
+                "reason": "budget_displacement_non_destructive",
+                "turn": turn,
+            },
+            turn=turn,
+        )
+        retain_receipt = self._mediate_state_transition(
+            transition_kind="ASM_RETAIN",
+            target_keys=(candidate.item_id,),
+            rationale_payload={
+                "action": "retain_after_budget_displacement",
+                "displaced_item_id": lowest_id,
+                "item_id": candidate.item_id,
+                "priority": candidate.priority,
+                "turn": turn,
+                "uncertainty": candidate.uncertainty,
+            },
+            turn=turn,
+            causal_parents=(retire_receipt.receipt_hash,),
+        )
+        self._candidate_act_receipts.append(retire_receipt)
+        self._candidate_act_receipts.append(retain_receipt)
         displaced = self._active.pop(lowest_id)
         retired = self._archive_item(
             displaced,
             turn=turn,
             reason="budget_displacement_non_destructive",
             cycle_action=cycle_action,
+            candidate_act_receipt_digest=retire_receipt.candidate_act_receipt_digest,
         )
         self._transition_log.append(
             {
                 "action": "budget_retire",
                 "archive_ref": retired.retired_archive_ref,
+                "candidate_act_receipt_digest": retire_receipt.candidate_act_receipt_digest,
                 "cycle_action": cycle_action,
                 "item_id": displaced.item_id,
                 "turn": turn,
             }
         )
-        return True
+        return True, retain_receipt
 
     def retain(
         self,
@@ -7809,7 +8123,7 @@ class AsmWorkingMemoryEngine:
                 reason="asm_b1_uncertainty_collapse",
                 invariant="F0-I03",
             )
-        item = AsmWorkingMemoryItem(
+        candidate = AsmWorkingMemoryItem(
             item_id=item_id,
             content=content,
             turn_created=turn,
@@ -7822,12 +8136,31 @@ class AsmWorkingMemoryEngine:
             provenance_refs=(item_id,),
             cycle_action=cycle_action,
         )
-        admitted = self._enforce_budget_for_admission(item, turn=turn, cycle_action=cycle_action)
+        admitted, receipt = self._enforce_budget_for_admission(
+            candidate,
+            turn=turn,
+            cycle_action=cycle_action,
+        )
+        item = AsmWorkingMemoryItem(
+            item_id=candidate.item_id,
+            content=candidate.content,
+            turn_created=candidate.turn_created,
+            priority=candidate.priority,
+            uncertainty=candidate.uncertainty,
+            tau_marker=candidate.tau_marker,
+            status=candidate.status,
+            expected_value=candidate.expected_value,
+            is_distractor=candidate.is_distractor,
+            provenance_refs=candidate.provenance_refs,
+            cycle_action=candidate.cycle_action,
+            candidate_act_receipt_digest=receipt.candidate_act_receipt_digest,
+        )
         if admitted:
             self._active[item.item_id] = item
             self._transition_log.append(
                 {
                     "action": "retain",
+                    "candidate_act_receipt_digest": receipt.candidate_act_receipt_digest,
                     "cycle_action": cycle_action,
                     "item_id": item.item_id,
                     "turn": turn,
@@ -7893,6 +8226,22 @@ class AsmWorkingMemoryEngine:
             )
         new_priority = min(1.0, round(current.priority + float(priority_boost), 6))
         trace_entry = f"t{turn}:{discovery_id}:{causal_link}"
+        receipt = self._mediate_state_transition(
+            transition_kind="ASM_RETRO_REWEIGHT",
+            target_keys=(target_item_id,),
+            rationale_payload={
+                "action": "backpropagate_relevance",
+                "causal_link": causal_link,
+                "discovery_id": discovery_id,
+                "item_id": target_item_id,
+                "new_priority": new_priority,
+                "old_priority": current.priority,
+                "turn": turn,
+            },
+            turn=turn,
+            delta=float(priority_boost),
+        )
+        self._candidate_act_receipts.append(receipt)
         updated = AsmWorkingMemoryItem(
             item_id=current.item_id,
             content=current.content,
@@ -7909,11 +8258,13 @@ class AsmWorkingMemoryEngine:
             retired_archive_ref=current.retired_archive_ref,
             contradiction_reason=current.contradiction_reason,
             cycle_action=cycle_action or current.cycle_action,
+            candidate_act_receipt_digest=receipt.candidate_act_receipt_digest,
         )
         self._active[target_item_id] = updated
         self._transition_log.append(
             {
                 "action": "backpropagate_relevance",
+                "candidate_act_receipt_digest": receipt.candidate_act_receipt_digest,
                 "causal_trace": trace_entry,
                 "cycle_action": cycle_action,
                 "item_id": target_item_id,
@@ -7939,17 +8290,31 @@ class AsmWorkingMemoryEngine:
                 reason="asm_b3_missing_target",
                 invariant="F0-I03",
             )
+        receipt = self._mediate_state_transition(
+            transition_kind="ASM_RETIRE",
+            target_keys=(target_item_id,),
+            rationale_payload={
+                "action": "retire",
+                "item_id": target_item_id,
+                "reason": reason,
+                "turn": turn,
+            },
+            turn=turn,
+        )
+        self._candidate_act_receipts.append(receipt)
         current = self._active.pop(target_item_id)
         retired = self._archive_item(
             current,
             turn=turn,
             reason=reason,
             cycle_action=cycle_action,
+            candidate_act_receipt_digest=receipt.candidate_act_receipt_digest,
         )
         self._transition_log.append(
             {
                 "action": "retire",
                 "archive_ref": retired.retired_archive_ref,
+                "candidate_act_receipt_digest": receipt.candidate_act_receipt_digest,
                 "cycle_action": cycle_action,
                 "item_id": target_item_id,
                 "reason": reason,
@@ -7974,10 +8339,10 @@ class AsmWorkingMemoryEngine:
                 reason="asm_b4_insufficient_sources",
                 invariant="F0-I03",
             )
-        sources: list[AsmWorkingMemoryItem] = []
+        resolved_sources: list[tuple[bool, AsmWorkingMemoryItem]] = []
         for item_id in clean_ids:
             if item_id in self._active:
-                sources.append(self._active.pop(item_id))
+                resolved_sources.append((True, self._active[item_id]))
             else:
                 # Também permite consolidar item previamente arquivado por deslocamento de orçamento.
                 archived_match = next(
@@ -7990,7 +8355,27 @@ class AsmWorkingMemoryEngine:
                         reason="asm_b4_missing_source",
                         invariant="F0-I03",
                     )
-                sources.append(archived_match)
+                resolved_sources.append((False, archived_match))
+
+        receipt = self._mediate_state_transition(
+            transition_kind="ASM_COMPRESS",
+            target_keys=tuple(clean_ids),
+            rationale_payload={
+                "action": "compress",
+                "summary_id": summary_id,
+                "target_item_ids": clean_ids,
+                "turn": turn,
+            },
+            turn=turn,
+        )
+        self._candidate_act_receipts.append(receipt)
+
+        sources: list[AsmWorkingMemoryItem] = []
+        for from_active, src in resolved_sources:
+            if from_active and src.item_id in self._active:
+                sources.append(self._active.pop(src.item_id))
+            else:
+                sources.append(src)
 
         provenance_refs: list[str] = []
         source_digests: list[str] = []
@@ -8003,6 +8388,7 @@ class AsmWorkingMemoryEngine:
                     turn=turn,
                     reason=f"compressed_into:{summary_id}",
                     cycle_action=cycle_action,
+                    candidate_act_receipt_digest=receipt.candidate_act_receipt_digest,
                 )
 
         merged_content = " | ".join(f"[{src.item_id}] {src.content}" for src in sources)
@@ -8023,11 +8409,13 @@ class AsmWorkingMemoryEngine:
             source_digests=tuple(source_digests),
             causal_trace=(f"t{turn}:compress:{','.join(provenance_refs)}",),
             cycle_action=cycle_action,
+            candidate_act_receipt_digest=receipt.candidate_act_receipt_digest,
         )
         self._active[compressed.item_id] = compressed
         self._transition_log.append(
             {
                 "action": "compress",
+                "candidate_act_receipt_digest": receipt.candidate_act_receipt_digest,
                 "cycle_action": cycle_action,
                 "provenance_refs": provenance_refs,
                 "source_digests": source_digests,
@@ -8055,23 +8443,34 @@ class AsmWorkingMemoryEngine:
                 reason="asm_b6_missing_target",
                 invariant="F0-I03",
             )
-        retired = self.retire(
-            target_item_id,
-            turn=turn,
-            reason=f"contradicted_by:{contradiction_id}",
-            cycle_action=cycle_action,
-        )
-        revised = self.retain(
-            item_id=contradiction_id,
-            content=contradicting_content,
-            turn=turn,
-            priority=min(1.0, round(retired.priority + 0.05, 6)),
-            uncertainty=revision_uncertainty,
-            tau_marker=tau_marker,
-            expected_value=min(1.0, round(retired.expected_value + 0.05, 6)),
-            is_distractor=False,
-            cycle_action=cycle_action,
-        )
+        active_snapshot = dict(self._active)
+        archive_snapshot = dict(self._retired_archive)
+        log_len = len(self._transition_log)
+        receipts_len = len(self._candidate_act_receipts)
+        try:
+            retired = self.retire(
+                target_item_id,
+                turn=turn,
+                reason=f"contradicted_by:{contradiction_id}",
+                cycle_action=cycle_action,
+            )
+            revised = self.retain(
+                item_id=contradiction_id,
+                content=contradicting_content,
+                turn=turn,
+                priority=min(1.0, round(retired.priority + 0.05, 6)),
+                uncertainty=revision_uncertainty,
+                tau_marker=tau_marker,
+                expected_value=min(1.0, round(retired.expected_value + 0.05, 6)),
+                is_distractor=False,
+                cycle_action=cycle_action,
+            )
+        except Exception:
+            self._active = active_snapshot
+            self._retired_archive = archive_snapshot
+            del self._transition_log[log_len:]
+            del self._candidate_act_receipts[receipts_len:]
+            raise
         revised_with_trace = AsmWorkingMemoryItem(
             item_id=revised.item_id,
             content=revised.content,
@@ -8087,11 +8486,13 @@ class AsmWorkingMemoryEngine:
             causal_trace=(f"t{turn}:contradiction:{contradiction_id}:replaces:{target_item_id}",),
             contradiction_reason=f"revises:{target_item_id}",
             cycle_action=cycle_action,
+            candidate_act_receipt_digest=revised.candidate_act_receipt_digest,
         )
         self._active[revised_with_trace.item_id] = revised_with_trace
         self._transition_log.append(
             {
                 "action": "contradiction_revision",
+                "candidate_act_receipt_digest": revised_with_trace.candidate_act_receipt_digest,
                 "cycle_action": cycle_action,
                 "retired_archive_ref": retired.retired_archive_ref,
                 "revised_item_id": revised_with_trace.item_id,
@@ -8109,6 +8510,9 @@ class AsmWorkingMemoryEngine:
                 self._active[k].to_canonical_dict() for k in sorted(self._active.keys())
             ],
             "budget_capacity": self.budget_capacity,
+            "candidate_act_receipt_digests": [
+                receipt.candidate_act_receipt_digest for receipt in self._candidate_act_receipts
+            ],
             "retired_archive": [
                 self._retired_archive[k].to_canonical_dict()
                 for k in sorted(self._retired_archive.keys())
@@ -8139,6 +8543,10 @@ class AegisClaimRegistryAdapter:
                 reason="invalid_asm_evidence_bundle",
                 invariant="F0-I03",
             )
+        norm_epistemic = _validate_asm_epistemic_classification(
+            bundle.epistemic_classification,
+            owner="AegisClaimRegistryAdapter",
+        )
         norm_policy_id = _validate_asm_g2_bytes32_hex(policy_id, field_name="policy_id")
         content_hash = bundle.content_hash_bytes32()
         claim_id = "0x" + asm_jcs_sha256_hex(
@@ -8147,6 +8555,7 @@ class AegisClaimRegistryAdapter:
                 "claim_domain": "ARKHE:AEGIS:ASM-G2:CLAIM:v1",
                 "claim_kind": AEGIS_CLAIM_KIND_EVIDENCE_BUNDLE,
                 "content_hash": content_hash,
+                "epistemic_classification": norm_epistemic,
                 "policy_id": norm_policy_id,
                 "policy_version": policy_version,
             }
@@ -8161,6 +8570,7 @@ class AegisClaimRegistryAdapter:
             evidence_bundle=bundle,
             claim_kind=AEGIS_CLAIM_KIND_EVIDENCE_BUNDLE,
             claim_kind_index=AEGIS_CLAIM_KIND_EVIDENCE_BUNDLE_INDEX,
+            epistemic_classification=norm_epistemic,
             global_agi_validated=False,
         )
 
@@ -8198,6 +8608,10 @@ def load_asm_benchmark_suite(suite_path: str | Path) -> tuple[dict[str, Any], ..
                 reason="invalid_asm_claim_kind",
                 invariant="F0-I03",
             )
+        _validate_asm_epistemic_classification(
+            parsed.get("epistemic_classification"),
+            owner=f"Benchmark '{parsed.get('benchmark_id')}'",
+        )
         cases.append(parsed)
     return tuple(cases)
 
@@ -8211,6 +8625,7 @@ def _run_asm_case_once(
     engine = AsmWorkingMemoryEngine(
         budget_capacity=int(case["budget_capacity"]),
         seed=int(case["seed"]),
+        transition_mediator=cycle,
     )
     cycle_actions: list[str] = []
     telemetry_trace: dict[str, Any] = {
@@ -8342,6 +8757,12 @@ def _evaluate_asm_g2_benchmark_case(
 
     digest_1 = engine_run1.state_digest()
     digest_2 = engine_run2.state_digest()
+    receipt_digests_1 = tuple(
+        receipt.candidate_act_receipt_digest for receipt in engine_run1.candidate_act_receipts
+    )
+    receipt_digests_2 = tuple(
+        receipt.candidate_act_receipt_digest for receipt in engine_run2.candidate_act_receipts
+    )
     target_behaviors = [AsmBehaviorId(raw) for raw in case["target_behaviors"]]
     behavior_results: list[AsmBehaviorCheckResult] = []
 
@@ -8350,9 +8771,15 @@ def _evaluate_asm_g2_benchmark_case(
             active_non_distractors = [
                 item for item in engine_run1.active_items.values() if not item.is_distractor
             ]
-            passed = bool(active_non_distractors) and all(
-                0.0 < item.uncertainty <= 1.0 and item.tau_marker.startswith("tau:")
-                for item in active_non_distractors
+            passed = (
+                bool(active_non_distractors)
+                and bool(receipt_digests_1)
+                and all(
+                    0.0 < item.uncertainty <= 1.0
+                    and item.tau_marker.startswith("tau:")
+                    and item.candidate_act_receipt_digest is not None
+                    for item in active_non_distractors
+                )
             )
             behavior_results.append(
                 AsmBehaviorCheckResult(
@@ -8366,13 +8793,18 @@ def _evaluate_asm_g2_benchmark_case(
                         },
                     },
                     working_memory_digest=digest_1,
+                    candidate_act_receipt_digests=receipt_digests_1,
                 )
             )
         elif behavior is AsmBehaviorId.B2_BACKPROPAGATED_RELEVANCE:
             bp = trace_1["backpropagated"]
-            passed = bool(bp) and all(
-                entry["new_priority"] > entry["old_priority"] and bool(entry["causal_trace"])
-                for entry in bp
+            passed = (
+                bool(bp)
+                and bool(receipt_digests_1)
+                and all(
+                    entry["new_priority"] > entry["old_priority"] and bool(entry["causal_trace"])
+                    for entry in bp
+                )
             )
             behavior_results.append(
                 AsmBehaviorCheckResult(
@@ -8381,16 +8813,21 @@ def _evaluate_asm_g2_benchmark_case(
                     summary="Descoberta tardia elevou prioridade de item anterior com rastro causal verificável.",
                     evidence={"backpropagations": bp},
                     working_memory_digest=digest_1,
+                    candidate_act_receipt_digests=receipt_digests_1,
                 )
             )
         elif behavior is AsmBehaviorId.B3_NON_DESTRUCTIVE_RETIREMENT:
             retired_entries = trace_1["retired"]
-            passed = bool(retired_entries) and all(
-                entry["status"] == AsmItemStatus.RETIRED.value
-                and entry["archive_ref"] is not None
-                and engine_run1.get_archived_item(entry["archive_ref"]) is not None
-                and entry["item_id"] not in engine_run1.active_items
-                for entry in retired_entries
+            passed = (
+                bool(retired_entries)
+                and bool(receipt_digests_1)
+                and all(
+                    entry["status"] == AsmItemStatus.RETIRED.value
+                    and entry["archive_ref"] is not None
+                    and engine_run1.get_archived_item(entry["archive_ref"]) is not None
+                    and entry["item_id"] not in engine_run1.active_items
+                    for entry in retired_entries
+                )
             )
             behavior_results.append(
                 AsmBehaviorCheckResult(
@@ -8399,15 +8836,20 @@ def _evaluate_asm_g2_benchmark_case(
                     summary="Aposentadoria transicionou para RETIRED preservando retired_archive_ref auditável.",
                     evidence={"retired": retired_entries},
                     working_memory_digest=digest_1,
+                    candidate_act_receipt_digests=receipt_digests_1,
                 )
             )
         elif behavior is AsmBehaviorId.B4_COMPRESSION_PROVENANCE:
             comp_entries = trace_1["compressed"]
-            passed = bool(comp_entries) and all(
-                len(entry["provenance_refs"]) >= 2
-                and len(entry["source_digests"]) == len(entry["provenance_refs"])
-                and all(len(d) == 64 for d in entry["source_digests"])
-                for entry in comp_entries
+            passed = (
+                bool(comp_entries)
+                and bool(receipt_digests_1)
+                and all(
+                    len(entry["provenance_refs"]) >= 2
+                    and len(entry["source_digests"]) == len(entry["provenance_refs"])
+                    and all(len(d) == 64 for d in entry["source_digests"])
+                    for entry in comp_entries
+                )
             )
             behavior_results.append(
                 AsmBehaviorCheckResult(
@@ -8416,6 +8858,7 @@ def _evaluate_asm_g2_benchmark_case(
                     summary="Compressão sob orçamento preservou provenance_refs e digests JCS de origem.",
                     evidence={"compressed": comp_entries},
                     working_memory_digest=digest_1,
+                    candidate_act_receipt_digests=receipt_digests_1,
                 )
             )
         elif behavior is AsmBehaviorId.B5_DISTRACTOR_RESILIENCE:
@@ -8431,6 +8874,7 @@ def _evaluate_asm_g2_benchmark_case(
             }
             passed = (
                 bool(distractor_ids)
+                and bool(receipt_digests_1)
                 and bool(expected_surviving_hypotheses)
                 and expected_surviving_hypotheses.issubset(active_ids)
             )
@@ -8445,16 +8889,21 @@ def _evaluate_asm_g2_benchmark_case(
                         "surviving_hypotheses": sorted(expected_surviving_hypotheses),
                     },
                     working_memory_digest=digest_1,
+                    candidate_act_receipt_digests=receipt_digests_1,
                 )
             )
         elif behavior is AsmBehaviorId.B6_CONTRADICTION_REVISION:
             contras = trace_1["contradictions"]
-            passed = bool(contras) and all(
-                entry["retired_item_id"] not in engine_run1.active_items
-                and engine_run1.get_archived_item(entry["retired_archive_ref"]) is not None
-                and entry["revised_item_id"] in engine_run1.active_items
-                and entry["tau_marker"].startswith("tau:")
-                for entry in contras
+            passed = (
+                bool(contras)
+                and bool(receipt_digests_1)
+                and all(
+                    entry["retired_item_id"] not in engine_run1.active_items
+                    and engine_run1.get_archived_item(entry["retired_archive_ref"]) is not None
+                    and entry["revised_item_id"] in engine_run1.active_items
+                    and entry["tau_marker"].startswith("tau:")
+                    for entry in contras
+                )
             )
             behavior_results.append(
                 AsmBehaviorCheckResult(
@@ -8463,21 +8912,29 @@ def _evaluate_asm_g2_benchmark_case(
                     summary="Contradição rebaixou/aposentou item conflitante sem apagá-lo e registrou revisão sob τ.",
                     evidence={"contradictions": contras},
                     working_memory_digest=digest_1,
+                    candidate_act_receipt_digests=receipt_digests_1,
                 )
             )
         elif behavior is AsmBehaviorId.B7_BUDGET_DETERMINISM:
-            passed = digest_1 == digest_2 and cycle_actions_1 == cycle_actions_2
+            passed = (
+                digest_1 == digest_2
+                and cycle_actions_1 == cycle_actions_2
+                and receipt_digests_1 == receipt_digests_2
+                and bool(receipt_digests_1)
+            )
             behavior_results.append(
                 AsmBehaviorCheckResult(
                     behavior_id=behavior,
                     passed=passed,
                     summary="Replay com mesma sequência e seed produziu digest JCS idêntico.",
                     evidence={
+                        "candidate_act_receipt_count": len(receipt_digests_1),
                         "digest_run1": digest_1,
                         "digest_run2": digest_2,
                         "seed": seed,
                     },
                     working_memory_digest=digest_1,
+                    candidate_act_receipt_digests=receipt_digests_1,
                 )
             )
 
@@ -8496,6 +8953,8 @@ def _evaluate_asm_g2_benchmark_case(
         retired_archive_refs=retired_refs,
         compressed_provenance_refs=compressed_refs,
         tau_status=str(case.get("tau_status", ASM_TAU_STATUS_RUNTIME_OBSERVED)),
+        epistemic_classification=case.get("epistemic_classification"),  # type: ignore[arg-type]
+        candidate_act_receipt_digests=receipt_digests_1,
         global_agi_validated=False,
     )
     risk_name = str(case.get("risk_level", "MEDIUM")).upper()
@@ -8573,6 +9032,8 @@ __all__ = [
     "AEGIS_CLAIM_KIND_EVIDENCE_BUNDLE_INDEX",
     "AGI_EVAL_PROTOCOL_VERSION",
     "ALLOWED_PREREG_DISCRIMINATORS",
+    "ASM_ALLOWED_EPISTEMIC_CLASSIFICATIONS",
+    "ASM_EPISTEMIC_CLASSIFICATION_CONJECTURE",
     "ASM_G2_SCHEMA_VERSION",
     "ASM_G2_SUITE_VERSION",
     "ASM_TAU_STATUS_RUNTIME_OBSERVED",
@@ -8653,10 +9114,12 @@ __all__ = [
     "AsmBehaviorCheckResult",
     "AsmBehaviorId",
     "AsmBenchmarkClaimRecord",
+    "AsmCandidateActReceipt",
     "AsmClaimRegistryAdapter",
     "AsmEvidenceBundle",
     "AsmItemStatus",
     "AsmRiskLevel",
+    "AsmStateTransitionMediator",
     "AsmWorkingMemoryEngine",
     "AsmWorkingMemoryItem",
     "AsmClaimExport",

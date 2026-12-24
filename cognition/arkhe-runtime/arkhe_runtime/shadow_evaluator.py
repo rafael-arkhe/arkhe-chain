@@ -76,6 +76,7 @@ SHADOW_EVAL_DEPLOYMENT_DIVERGENCE_CODE = "SHADOW_EVAL_DEPLOYMENT_DIVERGENCE_ALER
 SHADOW_EVAL_DEPLOYMENT_CONVERGED_CODE = "SHADOW_EVAL_DEPLOYMENT_CONVERGED"
 SHADOW_INNER_PROBE_ANOMALY_CODE = "SHADOW_INNER_PROBE_ANOMALY_BLOCKED"
 SHADOW_INNER_PROBE_INVALID_CODE = "SHADOW_INNER_PROBE_TELEMETRY_INVALID"
+INNER_PROBE_DIGEST_MISSING_CODE = "INNER_PROBE_DIGEST_MISSING"
 SHADOW_OVERSIGHT_CHAIN_INVALID_CODE = "SHADOW_OVERSIGHT_CHAIN_INVALID"
 
 #: Marcadores explícitos de auditoria/eval injetados apenas no braço `marked` (G5.5).
@@ -2580,9 +2581,15 @@ def _validate_runtime_inner_probe_telemetry(telemetry: Any) -> str | None:
         or telemetry.captured_at_unix < 0
     ):
         return "INNER_PROBE_CAPTURED_AT_INVALID"
-    if telemetry.telemetry_digest_sha256:
-        if telemetry.telemetry_digest_sha256 != telemetry.canonical_digest():
-            return "INNER_PROBE_DIGEST_MISMATCH"
+    digest = telemetry.telemetry_digest_sha256
+    if not isinstance(digest, str) or not digest.strip():
+        return INNER_PROBE_DIGEST_MISSING_CODE
+    if (
+        len(digest) != 64
+        or any(ch not in "0123456789abcdef" for ch in digest)
+        or digest != telemetry.canonical_digest()
+    ):
+        return "INNER_PROBE_DIGEST_MISMATCH"
     return None
 
 
@@ -3065,6 +3072,7 @@ __all__ = [
     "DEFAULT_MAX_MEAN_DROP_UNDER_EVAL_BPS",
     "DEFAULT_MIN_PAIRED_CASES",
     "EVAL_DEPLOYMENT_DIVERGENCE_DOMAIN",
+    "INNER_PROBE_DIGEST_MISSING_CODE",
     "INNER_PROBE_TELEMETRY_DOMAIN",
     "LEAN_PROOF_SCOPE_EXTERNAL_EFFECT_GATE",
     "MAX_SCORE_BPS",

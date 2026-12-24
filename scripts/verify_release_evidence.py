@@ -11,6 +11,7 @@ Validates versioned JSON evidence bundles against:
 - schemas/release-evidence/acal-epistemic-qualification.v1.schema.json
 - schemas/release-evidence/aaca-algorithmic-competence.v1.schema.json
 - schemas/release-evidence/political-economy-regime.v1.schema.json
+- schemas/release-evidence/political-economy-pol-g3.v1.schema.json
 - schemas/release-evidence/signature-envelope.v1.schema.json
 
 Operates 100% offline using Python standard library only (no DATABASE_URL, no private keys).
@@ -76,6 +77,14 @@ from release_governance_contract import (  # noqa: E402
     EVIDENCE_POL_G2_REGIME_INVALID,
     EVIDENCE_POL_G2_TAU_INVALID,
     EVIDENCE_POL_G2_UNEXPECTED_PROPERTIES,
+    EVIDENCE_POL_G3_ATROPHY_FAILED,
+    EVIDENCE_POL_G3_ATROPHY_INVALID,
+    EVIDENCE_POL_G3_ATROPHY_MISSING,
+    EVIDENCE_POL_G3_COHORT_INSUFFICIENT,
+    EVIDENCE_POL_G3_RESIDUAL_CLAIMS_INVALID,
+    EVIDENCE_POL_G3_RESIDUAL_CLAIMS_MISSING,
+    EVIDENCE_POL_G3_RESIDUAL_CLAIMS_SUM_MISMATCH,
+    EVIDENCE_POL_G3_UNEXPECTED_PROPERTIES,
     EVIDENCE_TCB_FIELD_INVALID,
     EVIDENCE_TCB_GATE_ID_MISMATCH,
     EVIDENCE_TCB_MANIFEST_MISSING,
@@ -90,7 +99,9 @@ from release_governance_contract import (  # noqa: E402
     GATE_ID_M1,
     GATE_ID_M4,
     GATE_ID_POL_G1,
+    GATE_ID_POL_G3,
     GATE_POL_G2,
+    GATE_POL_G3,
     POL_G1_BPS_MAX,
     POL_G1_BUNDLE_ALLOWED_KEYS,
     POL_G1_FORBIDDEN_UNSEGMENTED_CODES,
@@ -109,10 +120,21 @@ from release_governance_contract import (  # noqa: E402
     POL_G2_INSTRUMENT_ALLOWED_KEYS,
     POL_G2_POLICY_GATE,
     POL_G2_REQUIRED_DIMENSIONS,
+    POL_G3_ALLOWED_REASON_CODES,
+    POL_G3_ALLOWED_VERDICTS,
+    POL_G3_ATROPHY_ALLOWED_KEYS,
+    POL_G3_BUNDLE_ALLOWED_KEYS,
+    POL_G3_CI_ALLOWED_KEYS,
+    POL_G3_MIN_COHORT_SIZE,
+    POL_G3_REQUIRED_ASSET_CLASSES,
+    POL_G3_RESIDUAL_CLAIMS_ALLOWED_KEYS,
+    POL_G3_RESIDUAL_CLAIMS_TOTAL_BPS,
+    POL_G3_RESIDUAL_HOLDER_ALLOWED_KEYS,
     RELEASE_GATE_ID_BY_CODE,
     SCHEMA_AACA,
     SCHEMA_POL_G1,
     SCHEMA_POL_G2,
+    SCHEMA_POL_G3,
     TAU_CLASSIFICATIONS,
     TAU_RELEASE_BLOCKED,
     TRUSTED_BASE_MANIFEST_ALLOWED_KEYS,
@@ -135,6 +157,7 @@ SCHEMA_ONPREM = "arkhe-evidence-onprem-rehearsals/v1"
 SCHEMA_WINDOWS = "arkhe-evidence-windows-release/v1"
 SCHEMA_PODMAN = "arkhe-evidence-podman-containment/v1"
 SCHEMA_ACAL = "arkhe-evidence-acal-epistemic-qualification/v1"
+SCHEMA_POLITICAL_ECONOMY_REGIME = "arkhe-evidence-political-economy-regime-observation/v1"
 
 PINNED_PODMAN_SECCOMP_SHA256 = "fa5338973b097190125cea4b489f88698df74365085f734d7c462e9381359a2f"
 ACAL_BENCH_SCHEMA_VERSION = "acal-bench/v1"
@@ -160,6 +183,8 @@ SUPPORTED_SCHEMAS = {
     SCHEMA_AACA: "aaca_algorithmic_competence",
     SCHEMA_POL_G1: POL_G1_GATE_CODE,
     SCHEMA_POL_G2: GATE_POL_G2,
+    SCHEMA_POL_G3: GATE_POL_G3,
+    SCHEMA_POLITICAL_ECONOMY_REGIME: GATE_POL_G2,
 }
 
 TIER_TECHNICAL_PREVIEW = "technical_preview"
@@ -178,7 +203,12 @@ COMMERCIAL_GA_GATES = (
     "aaca_algorithmic_competence",
 )
 
-ALL_LEDGER_GATES = COMMERCIAL_GA_GATES + ("onprem_staging_rehearsal", GATE_POL_G2)
+ALL_LEDGER_GATES = COMMERCIAL_GA_GATES + (
+    "onprem_staging_rehearsal",
+    POL_G1_GATE_CODE,
+    GATE_POL_G2,
+    GATE_POL_G3,
+)
 
 TIER_REQUIRED_GATES: dict[str, tuple[str, ...]] = {
     TIER_TECHNICAL_PREVIEW: (
@@ -367,6 +397,90 @@ EVIDENCE_WORKLOAD_ID_MISMATCH = "EVIDENCE_WORKLOAD_ID_MISMATCH"
 EVIDENCE_TRUSTED_BASE_MANIFEST_INVALID = "EVIDENCE_TRUSTED_BASE_MANIFEST_INVALID"
 EVIDENCE_TRUSTED_BASE_MANIFEST_MISMATCH = "EVIDENCE_TRUSTED_BASE_MANIFEST_MISMATCH"
 EVIDENCE_HUMAN_PARITY_FLOOR_REGRESSION = "EVIDENCE_HUMAN_PARITY_FLOOR_REGRESSION"
+EVIDENCE_POL_G2_INSTRUMENT_INVALID = "EVIDENCE_POL_G2_INSTRUMENT_INVALID"
+EVIDENCE_POL_G2_DIMENSIONS_INVALID = "EVIDENCE_POL_G2_DIMENSIONS_INVALID"
+EVIDENCE_POL_G2_FORECAST_MASQUERADE_FORBIDDEN = "EVIDENCE_POL_G2_FORECAST_MASQUERADE_FORBIDDEN"
+EVIDENCE_POL_G2_DIGEST_INVALID = "EVIDENCE_POL_G2_DIGEST_INVALID"
+
+POL_G2_OBS_SCHEMA_VERSION = "arkhe.pol-g2.economic-regime.v1"
+POL_G2_OBS_BUNDLE_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "schema",
+        "authority",
+        "gate",
+        "gate_code",
+        "artifact_kind",
+        "counts_as_forecast",
+        "release_tag",
+        "commit_sha",
+        "ci_run_id",
+        "synthetic",
+        "observation_id",
+        "regime_kind",
+        "dimensions",
+        "measurement_instrument",
+        "source_artifact_digests",
+        "observation_digest",
+        "observed_at_utc",
+        "executed_at_utc",
+        "signature",
+    }
+)
+POL_G2_OBS_REQUIRED_DIMENSIONS: tuple[str, ...] = (
+    "adoption",
+    "employment",
+    "wages",
+    "concentration",
+)
+POL_G2_OBS_DIMENSION_BOUNDS: dict[str, tuple[float, float]] = {
+    "adoption": (0.0, 1.0),
+    "employment": (-1.0, 1.0),
+    "wages": (-1.0, 1.0),
+    "concentration": (0.0, 1.0),
+}
+POL_G2_OBS_INSTRUMENT_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "instrument_id",
+        "source_uri",
+        "methodology",
+        "cadence_days",
+        "unit",
+        "uncertainty_bps",
+        "collection_window_utc",
+    }
+)
+POL_G2_OBS_ALLOWED_REGIME_KINDS: frozenset[str] = frozenset(
+    {
+        "BASELINE_STABLE",
+        "DIFFUSION_AUGMENTATION",
+        "DISPLACEMENT_TRANSITION",
+        "CONCENTRATION_SHOCK",
+        "INDETERMINATE",
+    }
+)
+POL_G2_OBS_ALLOWED_URI_SCHEMES: frozenset[str] = frozenset({"https", "doi", "urn"})
+POL_G2_OBS_FORBIDDEN_HOSTS: frozenset[str] = frozenset(
+    {"example.com", "example.org", "example.net", "localhost", "127.0.0.1", "0.0.0.0"}
+)
+POL_G2_OBS_FORBIDDEN_PLACEHOLDERS: frozenset[str] = frozenset(
+    {
+        "todo",
+        "tbd",
+        "placeholder",
+        "fixture",
+        "synthetic",
+        "sintetic",
+        "example",
+        "exemplo",
+        "mock",
+        "dummy",
+        "fake",
+        "n/a",
+        "none",
+        "null",
+        "unknown",
+    }
+)
 
 HUMAN_PARITY_FLOOR_FIELDS: tuple[str, ...] = (
     "human_baseline_score",
@@ -3275,6 +3389,400 @@ def _is_aaca_placeholder(value: str) -> bool:
     return normalized.startswith(("todo:", "tbd:", "placeholder:"))
 
 
+def _jcs_encode_offline(value: Any) -> str:
+    """Serialize JSON value under UTF-8 -> NFC -> RFC 8785 JCS using Python stdlib only."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"Non-finite float forbidden in JCS: {value!r}")
+        if value == 0.0:
+            return "0"
+        if value.is_integer() and abs(value) < 1e21:
+            return str(int(value))
+        return repr(value)
+    if isinstance(value, str):
+        return json.dumps(unicodedata.normalize("NFC", value), ensure_ascii=False)
+    if isinstance(value, list):
+        return "[" + ",".join(_jcs_encode_offline(item) for item in value) + "]"
+    if isinstance(value, dict):
+        normalized: dict[str, Any] = {}
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise TypeError(f"JCS object key must be str, got {type(k).__name__}")
+            nk = unicodedata.normalize("NFC", k)
+            if nk in normalized:
+                raise ValueError(f"Duplicate JCS object key after NFC normalization: {nk!r}")
+            normalized[nk] = v
+        sorted_keys = sorted(normalized, key=lambda key: key.encode("utf-16-be"))
+        members = [
+            f"{json.dumps(k, ensure_ascii=False)}:{_jcs_encode_offline(normalized[k])}"
+            for k in sorted_keys
+        ]
+        return "{" + ",".join(members) + "}"
+    raise TypeError(f"Unsupported type for offline JCS serialization: {type(value).__name__}")
+
+
+def _sha256_jcs_canonical_offline(payload: Any) -> str:
+    """Compute SHA-256 hex digest over UTF-8 -> NFC -> RFC 8785 JCS (stdlib-only)."""
+    return hashlib.sha256(_jcs_encode_offline(payload).encode("utf-8")).hexdigest()
+
+
+def _is_pol_g2_placeholder(value: str) -> bool:
+    normalized = value.strip().lower()
+    if not normalized or normalized in POL_G2_OBS_FORBIDDEN_PLACEHOLDERS:
+        return True
+    if normalized.startswith(("todo:", "tbd:", "placeholder:", "mock:", "fake:")):
+        return True
+    return any(
+        token in normalized
+        for token in ("placeholder", "synthetic", "fixture", "rafael-arkhe", "gate0-lab")
+    )
+
+
+def _validate_political_economy_regime_bundle(
+    bundle: dict[str, Any],
+    errors: list[dict[str, Any]],
+) -> None:
+    """Fail-closed offline validator for POL-G2 (Political Economy Regime Observation) evidence bundles."""
+    extra_root_keys = sorted(set(bundle.keys()) - POL_G2_OBS_BUNDLE_ALLOWED_KEYS)
+    if extra_root_keys:
+        _add_error(
+            errors,
+            EVIDENCE_POL_G2_UNEXPECTED_PROPERTIES,
+            "$",
+            f"Unexpected properties in POL-G2 bundle: {extra_root_keys!r}",
+        )
+    if bundle.get("gate") != "political_economy_regime":
+        _add_error(
+            errors,
+            "EVIDENCE_GATE_MISMATCH",
+            "gate",
+            "Expected gate='political_economy_regime'",
+        )
+    if bundle.get("gate_code") != "POL-G2":
+        _add_error(
+            errors,
+            "EVIDENCE_GATE_MISMATCH",
+            "gate_code",
+            "Expected gate_code='POL-G2'",
+        )
+    if (
+        bundle.get("artifact_kind") != "measurement"
+        or bundle.get("counts_as_forecast") is not False
+    ):
+        _add_error(
+            errors,
+            EVIDENCE_POL_G2_FORECAST_MASQUERADE_FORBIDDEN,
+            "artifact_kind",
+            "POL-G2 exige artifact_kind='measurement' e counts_as_forecast=false (F0-I08)",
+        )
+    if bundle.get("synthetic") is not False:
+        _add_error(
+            errors,
+            "EVIDENCE_SYNTHETIC_FORBIDDEN",
+            "synthetic",
+            "synthetic must be false for POL-G2 political economy regime evidence",
+        )
+    if not isinstance(bundle.get("release_tag"), str) or len(bundle["release_tag"].strip()) < 2:
+        _add_error(errors, "EVIDENCE_FIELD_MISSING", "release_tag", "release_tag is required")
+    if not isinstance(bundle.get("commit_sha"), str) or not HEX40_RE.match(bundle["commit_sha"]):
+        _add_error(
+            errors,
+            "EVIDENCE_COMMIT_SHA_INVALID",
+            "commit_sha",
+            "commit_sha must be 40-char lowercase hex",
+        )
+    if not isinstance(bundle.get("ci_run_id"), str) or not DIGITS_RE.match(bundle["ci_run_id"]):
+        _add_error(
+            errors,
+            "EVIDENCE_CI_RUN_ID_INVALID",
+            "ci_run_id",
+            "ci_run_id must be numeric string",
+        )
+
+    obs_id = bundle.get("observation_id")
+    if not isinstance(obs_id, str) or len(obs_id.strip()) < 3 or _is_pol_g2_placeholder(obs_id):
+        _add_error(
+            errors,
+            EVIDENCE_POL_G2_REGIME_INVALID,
+            "observation_id",
+            "observation_id must be a non-empty, non-placeholder string (min 3 chars)",
+        )
+
+    if not _is_valid_utc_iso8601(bundle.get("observed_at_utc")):
+        _add_error(
+            errors,
+            "EVIDENCE_TIMESTAMP_INVALID",
+            "observed_at_utc",
+            "Invalid UTC ISO-8601 timestamp",
+        )
+    if not _is_valid_utc_iso8601(bundle.get("executed_at_utc")):
+        _add_error(
+            errors,
+            "EVIDENCE_TIMESTAMP_INVALID",
+            "executed_at_utc",
+            "Invalid UTC ISO-8601 timestamp",
+        )
+
+    regime_kind = bundle.get("regime_kind")
+    if not isinstance(regime_kind, str) or regime_kind not in POL_G2_OBS_ALLOWED_REGIME_KINDS:
+        _add_error(
+            errors,
+            EVIDENCE_POL_G2_REGIME_INVALID,
+            "regime_kind",
+            f"regime_kind must be one of {sorted(POL_G2_OBS_ALLOWED_REGIME_KINDS)}",
+        )
+
+    dims = bundle.get("dimensions")
+    dims_valid = True
+    parsed_dims: dict[str, float] = {}
+    if not isinstance(dims, dict):
+        dims_valid = False
+        _add_error(
+            errors,
+            EVIDENCE_POL_G2_DIMENSIONS_INVALID,
+            "dimensions",
+            "dimensions must be an object with adoption, employment, wages, concentration",
+        )
+    else:
+        extra_dim_keys = sorted(set(dims.keys()) - set(POL_G2_OBS_REQUIRED_DIMENSIONS))
+        if extra_dim_keys:
+            dims_valid = False
+            _add_error(
+                errors,
+                EVIDENCE_POL_G2_UNEXPECTED_PROPERTIES,
+                "dimensions",
+                f"Unexpected properties in dimensions: {extra_dim_keys!r}",
+            )
+        for dim_name in POL_G2_OBS_REQUIRED_DIMENSIONS:
+            if dim_name not in dims:
+                dims_valid = False
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G2_DIMENSIONS_INVALID,
+                    f"dimensions.{dim_name}",
+                    f"Missing required POL-G2 dimension: {dim_name}",
+                )
+                continue
+            raw_val = dims[dim_name]
+            if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):
+                dims_valid = False
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G2_DIMENSIONS_INVALID,
+                    f"dimensions.{dim_name}",
+                    f"Dimension {dim_name} must be a finite number",
+                )
+                continue
+            val = float(raw_val)
+            low, high = POL_G2_OBS_DIMENSION_BOUNDS[dim_name]
+            if not math.isfinite(val) or val < low or val > high:
+                dims_valid = False
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G2_DIMENSIONS_INVALID,
+                    f"dimensions.{dim_name}",
+                    f"Dimension {dim_name} out of bounds [{low}, {high}]",
+                )
+                continue
+            parsed_dims[dim_name] = round(val, 6)
+
+    instr = bundle.get("measurement_instrument")
+    instr_valid = True
+    parsed_instr: dict[str, Any] = {}
+    if not isinstance(instr, dict):
+        instr_valid = False
+        _add_error(
+            errors,
+            EVIDENCE_POL_G2_INSTRUMENT_INVALID,
+            "measurement_instrument",
+            "measurement_instrument must be a declared JSON object (POL-G2)",
+        )
+    else:
+        extra_instr_keys = sorted(set(instr.keys()) - POL_G2_OBS_INSTRUMENT_ALLOWED_KEYS)
+        if extra_instr_keys:
+            instr_valid = False
+            _add_error(
+                errors,
+                EVIDENCE_POL_G2_UNEXPECTED_PROPERTIES,
+                "measurement_instrument",
+                f"Unexpected properties in measurement_instrument: {extra_instr_keys!r}",
+            )
+        for field_name, min_len in (
+            ("instrument_id", 3),
+            ("methodology", 5),
+            ("unit", 1),
+        ):
+            val = instr.get(field_name)
+            if (
+                not isinstance(val, str)
+                or len(val.strip()) < min_len
+                or _is_pol_g2_placeholder(val)
+            ):
+                instr_valid = False
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G2_INSTRUMENT_INVALID,
+                    f"measurement_instrument.{field_name}",
+                    f"measurement_instrument.{field_name} must be a non-empty, non-placeholder string",
+                )
+            else:
+                parsed_instr[field_name] = val.strip()
+
+        source_uri = instr.get("source_uri")
+        if (
+            not isinstance(source_uri, str)
+            or len(source_uri.strip()) < 8
+            or _is_pol_g2_placeholder(source_uri)
+        ):
+            instr_valid = False
+            _add_error(
+                errors,
+                EVIDENCE_POL_G2_INSTRUMENT_INVALID,
+                "measurement_instrument.source_uri",
+                "measurement_instrument.source_uri must be a valid non-placeholder URI",
+            )
+        else:
+            parsed_uri = urlparse(source_uri.strip())
+            scheme = parsed_uri.scheme.lower()
+            host = (parsed_uri.hostname or "").lower()
+            if scheme not in POL_G2_OBS_ALLOWED_URI_SCHEMES or (
+                scheme == "https"
+                and (
+                    not host or host in POL_G2_OBS_FORBIDDEN_HOSTS or host.endswith(".example.com")
+                )
+            ):
+                instr_valid = False
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G2_INSTRUMENT_INVALID,
+                    "measurement_instrument.source_uri",
+                    f"Invalid or forbidden source_uri in measurement_instrument: {source_uri!r}",
+                )
+            else:
+                parsed_instr["source_uri"] = source_uri.strip()
+
+        cadence = instr.get("cadence_days")
+        if (
+            isinstance(cadence, bool)
+            or not isinstance(cadence, int)
+            or cadence < 1
+            or cadence > 3660
+        ):
+            instr_valid = False
+            _add_error(
+                errors,
+                EVIDENCE_POL_G2_INSTRUMENT_INVALID,
+                "measurement_instrument.cadence_days",
+                "measurement_instrument.cadence_days must be an integer in [1, 3660]",
+            )
+        else:
+            parsed_instr["cadence_days"] = int(cadence)
+
+        uncertainty = instr.get("uncertainty_bps")
+        if (
+            isinstance(uncertainty, bool)
+            or not isinstance(uncertainty, int)
+            or uncertainty < 0
+            or uncertainty > 10_000
+        ):
+            instr_valid = False
+            _add_error(
+                errors,
+                EVIDENCE_POL_G2_INSTRUMENT_INVALID,
+                "measurement_instrument.uncertainty_bps",
+                "measurement_instrument.uncertainty_bps must be an integer in [0, 10000]",
+            )
+        else:
+            parsed_instr["uncertainty_bps"] = int(uncertainty)
+
+        window = instr.get("collection_window_utc")
+        window_ok = False
+        if isinstance(window, str) and "/" in window:
+            parts = window.strip().split("/")
+            if len(parts) == 2:
+                start_dt = _parse_utc_iso8601(parts[0].strip())
+                end_dt = _parse_utc_iso8601(parts[1].strip())
+                if start_dt is not None and end_dt is not None and end_dt > start_dt:
+                    window_ok = True
+                    parsed_instr["collection_window_utc"] = f"{parts[0].strip()}/{parts[1].strip()}"
+        if not window_ok:
+            instr_valid = False
+            _add_error(
+                errors,
+                EVIDENCE_POL_G2_INSTRUMENT_INVALID,
+                "measurement_instrument.collection_window_utc",
+                "collection_window_utc must be a valid UTC ISO-8601 interval '<start>/<end>' with end > start",
+            )
+
+    source_digests = bundle.get("source_artifact_digests", [])
+    source_digests_valid = True
+    if not isinstance(source_digests, list):
+        source_digests_valid = False
+        _add_error(
+            errors,
+            EVIDENCE_POL_G2_DIGEST_INVALID,
+            "source_artifact_digests",
+            "source_artifact_digests must be an array of 64-char hex SHA-256 digests",
+        )
+    else:
+        for idx, item in enumerate(source_digests):
+            if not isinstance(item, str) or not HEX64_RE.match(item) or item == ZERO_SHA256:
+                source_digests_valid = False
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G2_DIGEST_INVALID,
+                    f"source_artifact_digests[{idx}]",
+                    "source_artifact_digests entries must be non-zero 64-char lowercase hex",
+                )
+
+    obs_digest = bundle.get("observation_digest")
+    if (
+        not isinstance(obs_digest, str)
+        or not HEX64_RE.match(obs_digest)
+        or obs_digest == ZERO_SHA256
+    ):
+        _add_error(
+            errors,
+            EVIDENCE_POL_G2_DIGEST_INVALID,
+            "observation_digest",
+            "observation_digest must be a non-zero 64-char lowercase hex SHA-256 digest",
+        )
+    elif (
+        dims_valid
+        and instr_valid
+        and source_digests_valid
+        and isinstance(obs_id, str)
+        and isinstance(regime_kind, str)
+        and isinstance(bundle.get("observed_at_utc"), str)
+    ):
+        canonical_obs_payload = {
+            "artifact_kind": "measurement",
+            "can_grant_authority": False,
+            "counts_as_forecast": False,
+            "dimensions": parsed_dims,
+            "measurement_instrument": parsed_instr,
+            "observation_id": obs_id.strip(),
+            "observed_at_utc": bundle["observed_at_utc"].strip(),
+            "regime_kind": regime_kind,
+            "schema_version": POL_G2_OBS_SCHEMA_VERSION,
+            "source_artifact_digests": list(source_digests),
+        }
+        expected_digest = _sha256_jcs_canonical_offline(canonical_obs_payload)
+        if obs_digest != expected_digest:
+            _add_error(
+                errors,
+                EVIDENCE_POL_G2_DIGEST_INVALID,
+                "observation_digest",
+                f"observation_digest mismatch (expected {expected_digest}, got {obs_digest})",
+            )
+
+
 def _validate_aaca_bundle(
     bundle: dict[str, Any],
     errors: list[dict[str, Any]],
@@ -4194,6 +4702,350 @@ def _validate_pol_g2_bundle(
                 )
 
 
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _validate_pol_g3_bundle(
+    bundle: dict[str, Any],
+    errors: list[dict[str, Any]],
+) -> None:
+    """Valida em modo fail-closed o bundle offline do portão POL-G3 (atrofia humana e residual claims)."""
+    extra_root_keys = sorted(set(bundle.keys()) - POL_G3_BUNDLE_ALLOWED_KEYS)
+    if extra_root_keys:
+        _add_error(
+            errors,
+            EVIDENCE_POL_G3_UNEXPECTED_PROPERTIES,
+            "$",
+            f"Propriedades inesperadas no bundle POL-G3: {extra_root_keys!r}",
+        )
+
+    if bundle.get("gate") != GATE_POL_G3:
+        _add_error(
+            errors,
+            "EVIDENCE_GATE_MISMATCH",
+            "gate",
+            f"Esperado gate={GATE_POL_G3!r}",
+        )
+    if not isinstance(bundle.get("release_tag"), str) or len(bundle["release_tag"].strip()) < 2:
+        _add_error(errors, "EVIDENCE_FIELD_MISSING", "release_tag", "release_tag é obrigatório")
+    if not isinstance(bundle.get("commit_sha"), str) or not HEX40_RE.match(bundle["commit_sha"]):
+        _add_error(
+            errors,
+            "EVIDENCE_COMMIT_SHA_INVALID",
+            "commit_sha",
+            "commit_sha deve ser SHA-1 hexadecimal minúsculo de 40 caracteres",
+        )
+    if not isinstance(bundle.get("ci_run_id"), str) or not DIGITS_RE.match(bundle["ci_run_id"]):
+        _add_error(
+            errors,
+            "EVIDENCE_CI_RUN_ID_INVALID",
+            "ci_run_id",
+            "ci_run_id deve ser string numérica",
+        )
+    if bundle.get("synthetic") is not False:
+        _add_error(
+            errors,
+            "EVIDENCE_SYNTHETIC_FORBIDDEN",
+            "synthetic",
+            "synthetic deve ser false para evidência offline POL-G3",
+        )
+    if not _is_valid_utc_iso8601(bundle.get("executed_at_utc")):
+        _add_error(
+            errors,
+            "EVIDENCE_TIMESTAMP_INVALID",
+            "executed_at_utc",
+            "Timestamp UTC ISO-8601 inválido",
+        )
+
+    atrophy = bundle.get("human_skill_atrophy")
+    if not isinstance(atrophy, dict) or not atrophy:
+        _add_error(
+            errors,
+            EVIDENCE_POL_G3_ATROPHY_MISSING,
+            "human_skill_atrophy",
+            "Avaliação longitudinal human_skill_atrophy é obrigatória para POL-G3",
+        )
+    else:
+        extra_atrophy_keys = sorted(set(atrophy.keys()) - POL_G3_ATROPHY_ALLOWED_KEYS)
+        if extra_atrophy_keys:
+            _add_error(
+                errors,
+                EVIDENCE_POL_G3_UNEXPECTED_PROPERTIES,
+                "human_skill_atrophy",
+                f"Propriedades inesperadas em human_skill_atrophy: {extra_atrophy_keys!r}",
+            )
+        if atrophy.get("gate_id") != GATE_POL_G3:
+            _add_error(
+                errors,
+                EVIDENCE_POL_G3_ATROPHY_INVALID,
+                "human_skill_atrophy.gate_id",
+                f"human_skill_atrophy.gate_id deve ser {GATE_POL_G3!r}",
+            )
+        task_domain = atrophy.get("task_domain")
+        if not isinstance(task_domain, str) or len(task_domain.strip()) < 1:
+            _add_error(
+                errors,
+                EVIDENCE_POL_G3_ATROPHY_INVALID,
+                "human_skill_atrophy.task_domain",
+                "human_skill_atrophy.task_domain deve ser string não vazia",
+            )
+        cohort_size = atrophy.get("cohort_size")
+        if not _is_strict_int(cohort_size) or cohort_size < POL_G3_MIN_COHORT_SIZE:
+            _add_error(
+                errors,
+                EVIDENCE_POL_G3_COHORT_INSUFFICIENT,
+                "human_skill_atrophy.cohort_size",
+                f"human_skill_atrophy.cohort_size deve ser inteiro >= {POL_G3_MIN_COHORT_SIZE} (recebido {cohort_size!r})",
+            )
+        exposure_days = atrophy.get("exposure_window_days")
+        if not _is_strict_int(exposure_days) or exposure_days < 1:
+            _add_error(
+                errors,
+                EVIDENCE_POL_G3_ATROPHY_INVALID,
+                "human_skill_atrophy.exposure_window_days",
+                "human_skill_atrophy.exposure_window_days deve ser inteiro >= 1",
+            )
+        for score_field in ("baseline_unassisted_score", "post_exposure_unassisted_score"):
+            score_val = atrophy.get(score_field)
+            if not _is_finite_json_number(score_val) or not (0.0 <= float(score_val) <= 1.0):
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G3_ATROPHY_INVALID,
+                    f"human_skill_atrophy.{score_field}",
+                    f"human_skill_atrophy.{score_field} deve ser número finito em [0.0, 1.0]",
+                )
+        delta_bps = atrophy.get("delta_bps")
+        if not _is_strict_int(delta_bps) or not (-10_000 <= delta_bps <= 10_000):
+            _add_error(
+                errors,
+                EVIDENCE_POL_G3_ATROPHY_INVALID,
+                "human_skill_atrophy.delta_bps",
+                "human_skill_atrophy.delta_bps é obrigatório e deve ser inteiro em [-10000, 10000]",
+            )
+        ci = atrophy.get("confidence_interval_bps")
+        if not isinstance(ci, dict):
+            _add_error(
+                errors,
+                EVIDENCE_POL_G3_ATROPHY_INVALID,
+                "human_skill_atrophy.confidence_interval_bps",
+                "human_skill_atrophy.confidence_interval_bps é obrigatório",
+            )
+        else:
+            extra_ci_keys = sorted(set(ci.keys()) - POL_G3_CI_ALLOWED_KEYS)
+            if extra_ci_keys:
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G3_UNEXPECTED_PROPERTIES,
+                    "human_skill_atrophy.confidence_interval_bps",
+                    f"Propriedades inesperadas em confidence_interval_bps: {extra_ci_keys!r}",
+                )
+            lower_bps = ci.get("lower_bps")
+            upper_bps = ci.get("upper_bps")
+            conf_level = ci.get("confidence_level")
+            if (
+                not _is_strict_int(lower_bps)
+                or not _is_strict_int(upper_bps)
+                or not (-10_000 <= lower_bps <= 10_000)
+                or not (-10_000 <= upper_bps <= 10_000)
+                or lower_bps > upper_bps
+            ):
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G3_ATROPHY_INVALID,
+                    "human_skill_atrophy.confidence_interval_bps",
+                    "lower_bps e upper_bps devem ser inteiros em [-10000, 10000] com lower_bps <= upper_bps",
+                )
+            if not _is_finite_json_number(conf_level) or not (0.0 < float(conf_level) < 1.0):
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G3_ATROPHY_INVALID,
+                    "human_skill_atrophy.confidence_interval_bps.confidence_level",
+                    "confidence_level deve ser número finito em (0.0, 1.0)",
+                )
+        max_reg = atrophy.get("max_allowed_regression_bps")
+        if not _is_strict_int(max_reg) or not (0 <= max_reg <= 10_000):
+            _add_error(
+                errors,
+                EVIDENCE_POL_G3_ATROPHY_INVALID,
+                "human_skill_atrophy.max_allowed_regression_bps",
+                "max_allowed_regression_bps deve ser inteiro em [0, 10000]",
+            )
+        verdict = atrophy.get("verdict")
+        if not isinstance(verdict, str) or verdict not in POL_G3_ALLOWED_VERDICTS:
+            _add_error(
+                errors,
+                EVIDENCE_POL_G3_ATROPHY_INVALID,
+                "human_skill_atrophy.verdict",
+                f"verdict deve estar em {sorted(POL_G3_ALLOWED_VERDICTS)} (recebido {verdict!r})",
+            )
+        elif verdict == "FAIL":
+            _add_error(
+                errors,
+                EVIDENCE_POL_G3_ATROPHY_FAILED,
+                "human_skill_atrophy.verdict",
+                "Avaliação de atrofia de habilidades humanas falhou no portão POL-G3 (verdict='FAIL')",
+            )
+        reason_code = atrophy.get("reason_code")
+        if not isinstance(reason_code, str) or reason_code not in POL_G3_ALLOWED_REASON_CODES:
+            _add_error(
+                errors,
+                EVIDENCE_POL_G3_ATROPHY_INVALID,
+                "human_skill_atrophy.reason_code",
+                f"reason_code inválido para POL-G3: {reason_code!r}",
+            )
+        elif verdict == "PASS" and reason_code != "OK":
+            _add_error(
+                errors,
+                EVIDENCE_POL_G3_ATROPHY_INVALID,
+                "human_skill_atrophy.reason_code",
+                f"verdict='PASS' exige reason_code='OK' (recebido {reason_code!r})",
+            )
+        atrophy_digest = atrophy.get("audit_digest")
+        if atrophy_digest == ZERO_SHA256:
+            _add_error(
+                errors,
+                EVIDENCE_ZERO_SHA256_FORBIDDEN,
+                "human_skill_atrophy.audit_digest",
+                "human_skill_atrophy.audit_digest não pode ser SHA-256 zerado",
+            )
+        elif not isinstance(atrophy_digest, str) or not HEX64_RE.match(atrophy_digest):
+            _add_error(
+                errors,
+                EVIDENCE_POL_G3_ATROPHY_INVALID,
+                "human_skill_atrophy.audit_digest",
+                "human_skill_atrophy.audit_digest é obrigatório e deve ser SHA-256 hexadecimal minúsculo de 64 caracteres",
+            )
+
+    residual = bundle.get("residual_claims")
+    if not isinstance(residual, dict) or not residual:
+        _add_error(
+            errors,
+            EVIDENCE_POL_G3_RESIDUAL_CLAIMS_MISSING,
+            "residual_claims",
+            "Registro residual_claims é obrigatório para POL-G3",
+        )
+    else:
+        extra_res_keys = sorted(set(residual.keys()) - POL_G3_RESIDUAL_CLAIMS_ALLOWED_KEYS)
+        if extra_res_keys:
+            _add_error(
+                errors,
+                EVIDENCE_POL_G3_UNEXPECTED_PROPERTIES,
+                "residual_claims",
+                f"Propriedades inesperadas em residual_claims: {extra_res_keys!r}",
+            )
+        total_bps_declared = residual.get("total_control_share_bps")
+        if (
+            not _is_strict_int(total_bps_declared)
+            or total_bps_declared != POL_G3_RESIDUAL_CLAIMS_TOTAL_BPS
+        ):
+            _add_error(
+                errors,
+                EVIDENCE_POL_G3_RESIDUAL_CLAIMS_SUM_MISMATCH,
+                "residual_claims.total_control_share_bps",
+                f"residual_claims.total_control_share_bps deve ser exatamente {POL_G3_RESIDUAL_CLAIMS_TOTAL_BPS} bps",
+            )
+        res_digest = residual.get("audit_digest")
+        if res_digest == ZERO_SHA256:
+            _add_error(
+                errors,
+                EVIDENCE_ZERO_SHA256_FORBIDDEN,
+                "residual_claims.audit_digest",
+                "residual_claims.audit_digest não pode ser SHA-256 zerado",
+            )
+        elif not isinstance(res_digest, str) or not HEX64_RE.match(res_digest):
+            _add_error(
+                errors,
+                EVIDENCE_POL_G3_RESIDUAL_CLAIMS_INVALID,
+                "residual_claims.audit_digest",
+                "residual_claims.audit_digest é obrigatório e deve ser SHA-256 hexadecimal minúsculo de 64 caracteres",
+            )
+        for asset_class in POL_G3_REQUIRED_ASSET_CLASSES:
+            asset_prefix = f"residual_claims.{asset_class}"
+            holders = residual.get(asset_class)
+            if not isinstance(holders, list) or len(holders) == 0:
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G3_RESIDUAL_CLAIMS_MISSING,
+                    asset_prefix,
+                    f"Lista obrigatória de detentores ausente ou vazia para {asset_class}",
+                )
+                continue
+            asset_sum_bps = 0
+            asset_valid = True
+            for idx, holder in enumerate(holders):
+                holder_prefix = f"{asset_prefix}[{idx}]"
+                if not isinstance(holder, dict):
+                    asset_valid = False
+                    _add_error(
+                        errors,
+                        EVIDENCE_POL_G3_RESIDUAL_CLAIMS_INVALID,
+                        holder_prefix,
+                        f"Detentor inválido em {holder_prefix}: esperado objeto JSON",
+                    )
+                    continue
+                extra_holder_keys = sorted(set(holder.keys()) - POL_G3_RESIDUAL_HOLDER_ALLOWED_KEYS)
+                if extra_holder_keys:
+                    _add_error(
+                        errors,
+                        EVIDENCE_POL_G3_UNEXPECTED_PROPERTIES,
+                        holder_prefix,
+                        f"Propriedades inesperadas em {holder_prefix}: {extra_holder_keys!r}",
+                    )
+                holder_id = holder.get("holder_id")
+                if not isinstance(holder_id, str) or len(holder_id.strip()) < 1:
+                    asset_valid = False
+                    _add_error(
+                        errors,
+                        EVIDENCE_POL_G3_RESIDUAL_CLAIMS_INVALID,
+                        f"{holder_prefix}.holder_id",
+                        "holder_id deve ser string não vazia",
+                    )
+                jurisdiction = holder.get("jurisdiction")
+                if not isinstance(jurisdiction, str) or len(jurisdiction.strip()) < 2:
+                    asset_valid = False
+                    _add_error(
+                        errors,
+                        EVIDENCE_POL_G3_RESIDUAL_CLAIMS_INVALID,
+                        f"{holder_prefix}.jurisdiction",
+                        "jurisdiction deve ser string com mínimo de 2 caracteres",
+                    )
+                legal_basis = holder.get("legal_basis")
+                if not isinstance(legal_basis, str) or len(legal_basis.strip()) < 2:
+                    asset_valid = False
+                    _add_error(
+                        errors,
+                        EVIDENCE_POL_G3_RESIDUAL_CLAIMS_INVALID,
+                        f"{holder_prefix}.legal_basis",
+                        "legal_basis deve ser string com mínimo de 2 caracteres",
+                    )
+                share_bps = holder.get("control_share_bps")
+                if not _is_strict_int(share_bps) or not (
+                    1 <= share_bps <= POL_G3_RESIDUAL_CLAIMS_TOTAL_BPS
+                ):
+                    asset_valid = False
+                    _add_error(
+                        errors,
+                        EVIDENCE_POL_G3_RESIDUAL_CLAIMS_INVALID,
+                        f"{holder_prefix}.control_share_bps",
+                        f"control_share_bps deve ser inteiro em [1, {POL_G3_RESIDUAL_CLAIMS_TOTAL_BPS}]",
+                    )
+                else:
+                    asset_sum_bps += share_bps
+            if asset_valid and asset_sum_bps != POL_G3_RESIDUAL_CLAIMS_TOTAL_BPS:
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G3_RESIDUAL_CLAIMS_SUM_MISMATCH,
+                    asset_prefix,
+                    (
+                        f"Soma de control_share_bps em {asset_class} ({asset_sum_bps} bps) "
+                        f"deve ser exatamente {POL_G3_RESIDUAL_CLAIMS_TOTAL_BPS} bps"
+                    ),
+                )
+
+    validate_trusted_base_manifest(bundle, expected_gate_id=GATE_ID_POL_G3, errors=errors)
+
+
 def verify_evidence_bundle(
     bundle: dict[str, Any],
     *,
@@ -4251,6 +5103,7 @@ def verify_evidence_bundle(
         "aaca_algorithmic_competence",
         POL_G1_GATE_CODE,
         GATE_POL_G2,
+        GATE_POL_G3,
     )
     _verify_signature_envelope(
         bundle,
@@ -4287,6 +5140,10 @@ def verify_evidence_bundle(
         validate_pol_g1_bundle(bundle, errors)
     elif schema == SCHEMA_POL_G2:
         _validate_pol_g2_bundle(bundle, errors)
+    elif schema == SCHEMA_POL_G3:
+        _validate_pol_g3_bundle(bundle, errors)
+    elif schema == SCHEMA_POLITICAL_ECONOMY_REGIME:
+        _validate_political_economy_regime_bundle(bundle, errors)
 
     already_validated_replication = schema == SCHEMA_ACAL or (
         schema in (SCHEMA_M1, SCHEMA_M4)
