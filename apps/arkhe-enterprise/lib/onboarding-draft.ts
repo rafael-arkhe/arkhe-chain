@@ -807,6 +807,38 @@ async function defaultReadValidatedPemFile(
   }
 }
 
+export const REPRESENTATION_UNKNOWN_ERROR =
+  'Não foi possível concluir a verificação de representação ICP-Brasil.';
+
+export async function readPemFileDraft(file: PemFileLike): Promise<PemChainFileDraft> {
+  const name = typeof file.name === 'string' ? file.name : '';
+  const sizeBytes = file.size;
+  if (
+    typeof sizeBytes !== 'number' ||
+    !Number.isFinite(sizeBytes) ||
+    sizeBytes <= 0 ||
+    sizeBytes > MAX_REPRESENTATION_CERT_PEM_BYTES
+  ) {
+    return { name, sizeBytes, pem: '' };
+  }
+  try {
+    const pem = await file.text();
+    return { name, sizeBytes, pem };
+  } catch {
+    return { name, sizeBytes, pem: '' };
+  }
+}
+
+export function formatRepresentationError(failure: unknown): string {
+  if (failure instanceof Error && failure.message.trim()) {
+    return failure.message.trim();
+  }
+  if (typeof failure === 'string' && failure.trim()) {
+    return failure.trim();
+  }
+  return REPRESENTATION_UNKNOWN_ERROR;
+}
+
 function intermediateFileKey(file: IntermediatePemFileLike): string {
   const name = typeof file.name === 'string' ? file.name.trim() : '';
   const size = typeof file.size === 'number' && Number.isFinite(file.size) ? file.size : 0;

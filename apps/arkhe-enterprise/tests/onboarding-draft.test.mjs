@@ -4,15 +4,20 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  MAX_REPRESENTATION_CERT_PEM_BYTES,
   ONBOARDING_DRAFT_STORAGE_KEY,
+  REPRESENTATION_UNKNOWN_ERROR,
   canJumpToOnboardingStep,
   clearOnboardingDraft,
   formatAttachmentSize,
   formatAttachmentSummary,
+  formatRepresentationError,
   isPreviewExpired,
   loadOnboardingDraft,
+  readPemFileDraft,
   resolveRestoredStep,
   saveOnboardingDraft,
+  validatePemChainDraft,
 } from '../lib/onboarding-draft.ts';
 import {
   evaluateOnboardingReadiness,
@@ -532,4 +537,100 @@ test('UI de onboarding e representação conecta stepper clicável e controles d
   assert.match(representationSource, /event\.target\.value = ''/);
   assert.match(representationSource, /resetFileInputs\(\)/);
   assert.match(representationSource, /Remover/);
+});
+
+test('readPemFileDraft rejeita arquivo vazio ou acima de 64 KiB sem invocar file.text() e formatRepresentationError trata erros com segurança', async () => {
+  const validPem =
+    '-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----';
+
+  // Arquivo vazio (0 bytes) não pode invocar file.text().
+  let emptyTextCalled = false;
+  const emptyDraft = await readPemFileDraft({
+    name: 'vazio.pem',
+    size: 0,
+    text: async () => {
+      emptyTextCalled = true;
+      return validPem;
+    },
+  });
+  assert.equal(emptyTextCalled, false, 'file.text() não deve ser invocado para arquivo vazio');
+  assert.deepEqual(emptyDraft, { name: 'vazio.pem', sizeBytes: 0, pem: '' });
+  const emptyChain = validatePemChainDraft({ leaf: emptyDraft, intermediates: [] });
+  assert.equal(emptyChain.ready, false);
+  assert.equal(emptyChain.status, 'invalid');
+  assert.match(emptyChain.errors[0] ?? '', /64 KiB/);
+
+  // Arquivo acima de 64 KiB não pode invocar file.text().
+  let oversizedTextCalled = false;
+  const oversizedDraft = await readPemFileDraft({
+    name: 'gigante.pem',
+    size: MAX_REPRESENTATION_CERT_PEM_BYTES + 1,
+    text: async () => {
+      oversizedTextCalled = true;
+      return validPem;
+    },
+  });
+  assert.equal(
+    oversizedTextCalled,
+    false,
+    'file.text() não deve ser invocado para arquivo acima de 64 KiB',
+  );
+  assert.deepEqual(oversizedDraft, {
+    name: 'gigante.pem',
+    sizeBytes: MAX_REPRESENTATION_CERT_PEM_BYTES + 1,
+    pem: '',
+  });
+  const oversizedChain = validatePemChainDraft({ leaf: oversizedDraft, intermediates: [] });
+  assert.equal(oversizedChain.ready, false);
+  assert.equal(oversizedChain.status, 'invalid');
+  assert.match(oversizedChain.errors[0] ?? '', /64 KiB/);
+
+  // Tamanho negativo ou não finito também bloqueia file.text().
+  let nanTextCalled = false;
+  const nanDraft = await readPemFileDraft({
+    name: 'nan.pem',
+    size: Number.NaN,
+    text: async () => {
+      nanTextCalled = true;
+      return validPem;
+    },
+  });
+  assert.equal(nanTextCalled, false);
+  assert.equal(nanDraft.pem, '');
+
+  // Arquivo dentro do limite (inclusive exatamente 64 KiB) lê via file.text().
+  let validTextCalled = 0;
+  const validDraft = await readPemFileDraft({
+    name: 'titular.pem',
+    size: MAX_REPRESENTATION_CERT_PEM_BYTES,
+    text: async () => {
+      validTextCalled += 1;
+      return validPem;
+    },
+  });
+  assert.equal(validTextCalled, 1);
+  assert.deepEqual(validDraft, {
+    name: 'titular.pem',
+    sizeBytes: MAX_REPRESENTATION_CERT_PEM_BYTES,
+    pem: validPem,
+  });
+
+  // Falha de leitura em file.text() retorna pem vazio sem lançar exceção.
+  const failedReadDraft = await readPemFileDraft({
+    name: 'erro-leitura.pem',
+    size: 128,
+    text: async () => {
+      throw new Error('NotReadableError');
+    },
+  });
+  assert.deepEqual(failedReadDraft, { name: 'erro-leitura.pem', sizeBytes: 128, pem: '' });
+
+  // formatRepresentationError trata Error, strings e valores não-Error sem acesso inseguro.
+  assert.equal(formatRepresentationError(new Error('  Falha no servidor  ')), 'Falha no servidor');
+  assert.equal(formatRepresentationError(new Error('   ')), REPRESENTATION_UNKNOWN_ERROR);
+  assert.equal(formatRepresentationError('Erro textual'), 'Erro textual');
+  assert.equal(formatRepresentationError('   '), REPRESENTATION_UNKNOWN_ERROR);
+  assert.equal(formatRepresentationError(null), REPRESENTATION_UNKNOWN_ERROR);
+  assert.equal(formatRepresentationError(undefined), REPRESENTATION_UNKNOWN_ERROR);
+  assert.equal(formatRepresentationError({ code: 500 }), REPRESENTATION_UNKNOWN_ERROR);
 });
