@@ -2185,6 +2185,9 @@ class TestVerifyReleaseEvidence(unittest.TestCase):
         )
         self.assertTrue(res_nfd["ok"], msg=res_nfd["errors"])
 
+    def test_pol_g1_rust_python_allowlist_parity(self) -> None:
+        test_pol_g1_rust_python_allowlist_parity_rejects_global_and_na()
+
     def test_pol_g2_rejects_missing_instrument_or_dimension(self) -> None:
         import copy
 
@@ -2325,6 +2328,84 @@ class TestVerifyReleaseEvidence(unittest.TestCase):
         self.assertIn(rgc.EVIDENCE_POL_G2_TAU_INVALID, res_bad_meta["error_codes"])
         self.assertIn(rgc.EVIDENCE_POL_G2_REGIME_INVALID, res_bad_meta["error_codes"])
         self.assertIn(rgc.EVIDENCE_POL_G2_POLICY_GATE_MISMATCH, res_bad_meta["error_codes"])
+
+
+def _extract_rust_const_str_slice(rust_path: Path, const_name: str) -> tuple[str, ...]:
+    import re
+
+    source = rust_path.read_text(encoding="utf-8")
+    match = re.search(
+        rf"pub const {re.escape(const_name)}:\s*&\[&str\]\s*=\s*&\[(.*?)\];",
+        source,
+        flags=re.DOTALL,
+    )
+    assert match is not None, f"Constante {const_name} não encontrada em {rust_path}"
+    return tuple(re.findall(r'"([^"]*)"', match.group(1)))
+
+
+def test_pol_g1_rust_python_allowlist_parity_rejects_global_and_na() -> None:
+    """Garante paridade exata de allowlist POL-G1 entre Rust e Python, rejeitando global/na e slugs livres."""
+    import copy
+
+    gov_rs = ROOT / "governance" / "arkhe-governance" / "src" / "political_economy.rs"
+    obs_rs = ROOT / "probes" / "arkhe-observability" / "src" / "lib.rs"
+
+    gov_regions = _extract_rust_const_str_slice(gov_rs, "POL_G1_ALLOWED_REGIONS")
+    obs_regions = _extract_rust_const_str_slice(obs_rs, "POL_G1_ALLOWED_REGIONS")
+    gov_sectors = _extract_rust_const_str_slice(gov_rs, "POL_G1_ALLOWED_SECTORS")
+    obs_sectors = _extract_rust_const_str_slice(obs_rs, "POL_G1_ALLOWED_SECTORS")
+
+    # 1. Paridade exata entre arkhe-governance (Rust), arkhe-observability (Rust) e release_governance_contract (Python).
+    assert gov_regions == rgc.POL_G1_ALLOWED_REGIONS
+    assert obs_regions == rgc.POL_G1_ALLOWED_REGIONS
+    assert gov_sectors == rgc.POL_G1_ALLOWED_SECTORS
+    assert obs_sectors == rgc.POL_G1_ALLOWED_SECTORS
+
+    # 2. Nenhum código não segmentado ("global", "na", "001") ou slug livre pode constar nas allowlists Rust.
+    for forbidden in ("global", "GLOBAL", "na", "NA", "001", "latam", "apac", "emea", "br"):
+        assert forbidden not in gov_regions
+        assert forbidden not in obs_regions
+    for forbidden_sector in ("ai_foundation", "cloud_compute", "data_infrastructure", "healthcare"):
+        assert forbidden_sector not in gov_sectors
+        assert forbidden_sector not in obs_sectors
+
+    # 3. Todo par (region, sector) aceito em Rust deve passar em validate_pol_g1_bundle (Python).
+    base_payload = TestVerifyReleaseEvidence()._make_pol_g1_payload()
+
+    for region_code in gov_regions:
+        payload = copy.deepcopy(base_payload)
+        payload["segments"][0]["region_code"] = region_code
+        payload["segments"][0]["sector_code"] = gov_sectors[0]
+        errors: list[dict[str, object]] = []
+        ev.validate_pol_g1_bundle(payload, errors)
+        assert errors == [], (
+            f"Região Rust {region_code!r} rejeitada por validate_pol_g1_bundle: {errors}"
+        )
+
+    for sector_code in gov_sectors:
+        payload = copy.deepcopy(base_payload)
+        payload["segments"][0]["region_code"] = gov_regions[0]
+        payload["segments"][0]["sector_code"] = sector_code
+        errors = []
+        ev.validate_pol_g1_bundle(payload, errors)
+        assert errors == [], (
+            f"Setor Rust {sector_code!r} rejeitado por validate_pol_g1_bundle: {errors}"
+        )
+
+    # 4. Códigos não segmentados ("global", "na", "001") e slugs livres falham fechado em validate_pol_g1_bundle.
+    for bad_region in ("global", "GLOBAL", "na", "NA", "001", "br"):
+        payload = copy.deepcopy(base_payload)
+        payload["segments"][0]["region_code"] = bad_region
+        errors = []
+        ev.validate_pol_g1_bundle(payload, errors)
+        assert any(e["code"] == rgc.EVIDENCE_POL_G1_SEGMENT_INVALID for e in errors), bad_region
+
+    for bad_sector in ("ai_foundation", "cloud_compute", "global", "na"):
+        payload = copy.deepcopy(base_payload)
+        payload["segments"][0]["sector_code"] = bad_sector
+        errors = []
+        ev.validate_pol_g1_bundle(payload, errors)
+        assert any(e["code"] == rgc.EVIDENCE_POL_G1_SEGMENT_INVALID for e in errors), bad_sector
 
 
 if __name__ == "__main__":

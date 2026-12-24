@@ -594,8 +594,8 @@ mod tests {
     fn sample_snapshot() -> ConcentrationSnapshot {
         ConcentrationSnapshot {
             snapshot_id: "pol-g1-unit-001".to_string(),
-            region: "latam".to_string(),
-            sector: "cloud_compute".to_string(),
+            region: "BR".to_string(),
+            sector: "ISIC-J63".to_string(),
             observed_at_utc: "2026-12-24T12:00:00Z".to_string(),
             dimensions: vec![
                 DimensionConcentration::from_shares(
@@ -613,6 +613,56 @@ mod tests {
                 )
                 .unwrap(),
             ],
+        }
+    }
+
+    #[test]
+    fn rejects_unsegmented_global_and_na_codes() {
+        for forbidden_region in [
+            "global", "GLOBAL", "na", "NA", "001", "all", "ALL", "latam", "apac", "emea", "br",
+        ] {
+            assert!(
+                !is_allowed_region(forbidden_region),
+                "região não segmentada ou fora do padrão ISO-3166/UN M49 deve ser rejeitada: {forbidden_region}"
+            );
+            let mut snap = sample_snapshot();
+            snap.region = forbidden_region.to_string();
+            assert_eq!(
+                snap.validate(),
+                Err(PoliticalEconomyError::UnlistedRegion {
+                    region: forbidden_region.to_string(),
+                })
+            );
+        }
+
+        for forbidden_sector in [
+            "global",
+            "na",
+            "ALL",
+            "ai_foundation",
+            "cloud_compute",
+            "data_infrastructure",
+            "healthcare",
+        ] {
+            assert!(
+                !is_allowed_sector(forbidden_sector),
+                "setor não padronizado fora de CNAE/ISIC deve ser rejeitado: {forbidden_sector}"
+            );
+            let mut snap = sample_snapshot();
+            snap.sector = forbidden_sector.to_string();
+            assert_eq!(
+                snap.validate(),
+                Err(PoliticalEconomyError::UnlistedSector {
+                    sector: forbidden_sector.to_string(),
+                })
+            );
+        }
+
+        for valid_region in ["BR", "BR-SP", "US", "DE", "419", "150"] {
+            assert!(is_allowed_region(valid_region));
+        }
+        for valid_sector in ["CNAE-6201", "CNAE-6311", "ISIC-J62", "ISIC-J63"] {
+            assert!(is_allowed_sector(valid_sector));
         }
     }
 
