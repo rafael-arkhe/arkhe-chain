@@ -798,7 +798,19 @@ def test_gate_ag0_rejects_temporal_group_or_fit_scope_leakage() -> None:
     assert eval_zero_manifest.evidence_verified is False
     assert REASON_REJECTED_LEAKAGE in eval_zero_manifest.reasons
 
-    # 6. Derivação epistêmica com A-G0 vazado permanece em HYPOTHESIS e propaga REJECTED_LEAKAGE.
+    # 6. Validação direta rejeita estratégia aleatória (`random`) e booleano em `group_overlap_count`.
+    assert validate_ag0_split_evidence(replace(valid_temporal, split_strategy="random")) == (
+        False,
+        (REASON_REJECTED_LEAKAGE,),
+    )
+    assert validate_ag0_split_evidence(
+        {**valid_temporal.to_metrics(), "group_overlap_count": False}
+    ) == (
+        False,
+        (REASON_REJECTED_LEAKAGE,),
+    )
+
+    # 7. Derivação epistêmica com A-G0 vazado permanece em HYPOTHESIS e propaga REJECTED_LEAKAGE.
     leaked_derivation = derive_epistemic_state(
         GateEvidenceBundle(
             algorithm_id="A3",
@@ -811,7 +823,7 @@ def test_gate_ag0_rejects_temporal_group_or_fit_scope_leakage() -> None:
     assert leaked_derivation.epistemic_state is AacaEpistemicState.HYPOTHESIS
     assert REASON_REJECTED_LEAKAGE in leaked_derivation.reasons
 
-    # 7. Evidência temporal válida e evidência agrupada válida são aprovadas em A-G0.
+    # 8. Evidência temporal válida e evidência agrupada válida são aprovadas em A-G0.
     valid_temporal_ev = _sign_pass_evidence(
         gate_id=AacaGateId.A_G0,
         dep_root=dep_root,

@@ -24,7 +24,7 @@ import {
   MmrNodeVisual,
   MmrSvgVisual
 } from './models/tab-views.types';
-import {ArkheVerifierService} from './services/arkhe-verifier.service';
+import {ArkheVerifierService, MAX_LEDGER_JSON_BYTES} from './services/arkhe-verifier.service';
 import {deriveEpistemicTauSnapshot} from './services/preflight-verifier-core';
 import {AudioMetricsDspResult} from './services/preflight-worker.protocol';
 import {
@@ -68,7 +68,7 @@ export type NavTab =
   | 'selftest' 
   | 'editor';
 
-export {MAX_LOCAL_AUDIO_BYTES};
+export {MAX_LEDGER_JSON_BYTES, MAX_LOCAL_AUDIO_BYTES};
 @Component({
   changeDetection: ChangeDetectionStrategy.OnPush,
   selector: 'app-root',
@@ -963,6 +963,12 @@ export class App {
 
   async importLedgerJsonFile(file: File): Promise<boolean> {
     this.clearJsonVerifyTimer();
+    if (typeof file.size === 'number' && file.size === 0) {
+      const msg = 'Arquivo vazio: selecione um ledger JSON válido.';
+      this.jsonError.set(`Erro ao importar ${file.name}: ${msg}`);
+      this.notifications.error(`Ledger JSON rejeitado (${file.name}): ${msg}`);
+      return false;
+    }
     try {
       if (typeof file.size === 'number') {
         const sizeError = this.verifier.validateJsonByteLength(file.size);

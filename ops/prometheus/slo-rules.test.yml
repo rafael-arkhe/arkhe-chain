@@ -1155,6 +1155,149 @@ tests:
         alertname: ArkheFederationLatencyHigh
         exp_alerts: []
 
+  - interval: 1m
+    input_series:
+      # Consumidor Kafka travado (halted == 1) sustentado por > 1m dispara critical
+      - series: 'arkhe_kafka_consumer_halted{service="arkhe-ask"}'
+        values: '1x5'
+
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: ArkheAskKafkaConsumerHalted
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              slo: kafka-consumer-halted
+              service: arkhe-ask
+              service_name: arkhe-ask
+              pager: oncall-sre
+            exp_annotations:
+              summary: "Consumidor Kafka interrompido (halted) no arkhe-ask"
+              description: "O gauge arkhe_kafka_consumer_halted permaneceu em 1 por >1m, indicando que o consumidor/worker de outbox Kafka do arkhe-ask entrou em estado fail-closed (halted) após poison pill permanente e aguarda intervenção operacional."
+              runbook_url: "ops/runbooks/slo-alerts.md#arkheaskkafkaconsumerhalted"
+
+  - interval: 1m
+    input_series:
+      # Consumidor Kafka ativo (0) ou pulso abaixo da janela for: 1m: não deve disparar
+      - series: 'arkhe_kafka_consumer_halted{service="arkhe-ask"}'
+        values: '0x5'
+
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: ArkheAskKafkaConsumerHalted
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      # Latência p95 de revogação em cascata Seam S7 > 500ms sustentada por > 2m dispara critical
+      - series: 'arkhe_federation_cascade_revocation_latency_ms_bucket{le="250"}'
+        values: '0+50x12'
+      - series: 'arkhe_federation_cascade_revocation_latency_ms_bucket{le="500"}'
+        values: '0+80x12'
+      - series: 'arkhe_federation_cascade_revocation_latency_ms_bucket{le="1000"}'
+        values: '0+100x12'
+      - series: 'arkhe_federation_cascade_revocation_latency_ms_bucket{le="+Inf"}'
+        values: '0+100x12'
+
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: ArkheFederationCascadeRevocationSlaBreach
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              slo: federation-cascade-revocation-sla
+              service: arkhe-runtime
+              service_name: arkhe-runtime
+              pager: oncall-sre
+            exp_annotations:
+              summary: "Violação do SLA de revogação em cascata Seam S7 no arkhe-runtime (p95 > 500ms por 2m)"
+              description: "A latência p95 da revogação em cascata de tokens de autoridade Seam S7 (arkhe_federation_cascade_revocation_latency_ms_bucket) excedeu o SLA canônico de 500ms por >2m no arkhe-runtime."
+              runbook_url: "ops/runbooks/slo-alerts.md#arkhefederationcascaderevocationslabreach"
+
+  - interval: 1m
+    input_series:
+      # Latência p95 de revogação em cascata Seam S7 <= 500ms (todas as amostras <= 250ms): não deve disparar
+      - series: 'arkhe_federation_cascade_revocation_latency_ms_bucket{le="250"}'
+        values: '0+100x12'
+      - series: 'arkhe_federation_cascade_revocation_latency_ms_bucket{le="500"}'
+        values: '0+100x12'
+      - series: 'arkhe_federation_cascade_revocation_latency_ms_bucket{le="+Inf"}'
+        values: '0+100x12'
+
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: ArkheFederationCascadeRevocationSlaBreach
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      # arkhe-jules-daemon indisponível (health_ready == 0) sustentado por > 1m dispara critical
+      - series: 'arkhe_jules_daemon_health_ready{service="arkhe-jules-daemon"}'
+        values: '0x5'
+
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: ArkheJulesDaemonUnhealthy
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              slo: jules-daemon-readiness
+              service: arkhe-jules-daemon
+              service_name: arkhe-jules-daemon
+              pager: oncall-sre
+            exp_annotations:
+              summary: "arkhe-jules-daemon indisponível (health_ready == 0 por 1m)"
+              description: "O gauge arkhe_jules_daemon_health_ready permaneceu em 0 por >1m, indicando que o arkhe-jules-daemon perdeu prontidão operacional e está bloqueando despachos em modo fail-closed."
+              runbook_url: "ops/runbooks/slo-alerts.md#arkhejulesdaemonunhealthy"
+
+  - interval: 1m
+    input_series:
+      # arkhe-jules-daemon pronto (health_ready == 1): não deve disparar
+      - series: 'arkhe_jules_daemon_health_ready{service="arkhe-jules-daemon"}'
+        values: '1x5'
+
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: ArkheJulesDaemonUnhealthy
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      # Erros recorrentes no plano de segurança IPC (>= 3 em 5m) sustentados por > 2m disparam warning
+      - series: 'arkhe_jules_daemon_safety_plane_evaluations_total{service="arkhe-jules-daemon",outcome="error"}'
+        values: '0+1x10'
+
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: ArkheJulesDaemonSafetyPlaneErrors
+        exp_alerts:
+          - exp_labels:
+              outcome: error
+              severity: warning
+              slo: jules-daemon-safety-plane
+              service: arkhe-jules-daemon
+              service_name: arkhe-jules-daemon
+              pager: oncall-sre
+            exp_annotations:
+              summary: "Erros recorrentes nas avaliações IPC do plano de segurança no arkhe-jules-daemon (>= 3 em 5m)"
+              description: 'O arkhe-jules-daemon registrou >=3 falhas em arkhe_jules_daemon_safety_plane_evaluations_total{outcome="error"} nos últimos 5m (sustentado por >2m), indicando degradação na comunicação IPC com o plano de segurança.'
+              runbook_url: "ops/runbooks/slo-alerts.md#arkhejulesdaemonsafetyplaneerrors"
+
+  - interval: 1m
+    input_series:
+      # Erros do plano de segurança IPC abaixo do limiar (< 3 em 5m) e outros outcomes normais: não deve disparar
+      - series: 'arkhe_jules_daemon_safety_plane_evaluations_total{service="arkhe-jules-daemon",outcome="error"}'
+        values: '0x5 1x6'
+      - series: 'arkhe_jules_daemon_safety_plane_evaluations_total{service="arkhe-jules-daemon",outcome="cleared"}'
+        values: '0+20x11'
+      - series: 'arkhe_jules_daemon_safety_plane_evaluations_total{service="arkhe-jules-daemon",outcome="rejected"}'
+        values: '0+5x11'
+
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: ArkheJulesDaemonSafetyPlaneErrors
+        exp_alerts: []
+
 
 
 

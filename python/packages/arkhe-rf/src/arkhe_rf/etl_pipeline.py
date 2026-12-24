@@ -8,7 +8,6 @@ com digests ``SHA-256`` verificáveis em CI.
 from __future__ import annotations
 
 import hashlib
-import json
 import math
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -18,9 +17,12 @@ import numpy as np
 
 from .etl_contract import (
     ETL_MANIFEST_SCHEMA_VERSION,
+    ELTContractError,
     FeatureDatasetManifest,
     FeaturePipelineResult,
     FeaturePipelineStage,
+    _jcs_normalize_utf8_nfc,
+    canonical_jcs_bytes,
 )
 from .features import extract_features, feature_vector_size
 
@@ -46,7 +48,7 @@ def _canonicalize_value(value: Any, *, float_precision: int = 12) -> Any:
             "real": _normalize_float(float(value.real), precision=float_precision),
         }
     if isinstance(value, str):
-        return value
+        return _jcs_normalize_utf8_nfc(value)
     if isinstance(value, np.ndarray):
         if np.iscomplexobj(value):
             return {
@@ -56,26 +58,24 @@ def _canonicalize_value(value: Any, *, float_precision: int = 12) -> Any:
             }
         return [_canonicalize_value(item, float_precision=float_precision) for item in value.tolist()]
     if isinstance(value, Mapping):
-        return {
-            str(k): _canonicalize_value(v, float_precision=float_precision)
-            for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))
-        }
+        normalized_map: dict[str, Any] = {}
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise ELTContractError(f"Chave de objeto canônico deve ser string: {k!r}")
+            norm_k = _jcs_normalize_utf8_nfc(k)
+            if norm_k in normalized_map:
+                raise ELTContractError(f"Colisão de chaves após normalização NFC em payload ETL: {norm_k!r}")
+            normalized_map[norm_k] = _canonicalize_value(v, float_precision=float_precision)
+        return {k: normalized_map[k] for k in sorted(normalized_map, key=lambda key: key.encode("utf-16-be"))}
     if isinstance(value, (list, tuple)):
         return [_canonicalize_value(item, float_precision=float_precision) for item in value]
     raise TypeError(f"Tipo não suportado para serialização canônica determinística: {type(value).__name__}")
 
 
 def canonical_json_bytes(payload: Any, *, float_precision: int = 12) -> bytes:
-    """Serializa ``payload`` em bytes JSON UTF-8 estritamente determinísticos."""
+    """Serializa ``payload`` em bytes JSON UTF-8 canônicos sob `UTF-8 -> NFC -> JCS` (RFC 8785)."""
     normalized = _canonicalize_value(payload, float_precision=float_precision)
-    text = json.dumps(
-        normalized,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-        allow_nan=False,
-    )
-    return text.encode("utf-8")
+    return canonical_jcs_bytes(normalized)
 
 
 def compute_canonical_sha256(payload: Any, *, float_precision: int = 12) -> str:

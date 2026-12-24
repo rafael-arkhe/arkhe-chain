@@ -1,8 +1,8 @@
 import {LiveAnnouncer} from '@angular/cdk/a11y';
 import {TestBed} from '@angular/core/testing';
 import {vi} from 'vitest';
-import {App} from './app';
-import {ArkheVerifierService, MAX_LEDGER_JSON_BYTES} from './services/arkhe-verifier.service';
+import {App, MAX_LEDGER_JSON_BYTES} from './app';
+import {ArkheVerifierService} from './services/arkhe-verifier.service';
 import {sha256Sync} from './services/crypto-utils';
 import {PreflightVerificationReport} from './models/arkhe.types';
 import {PREFLIGHT_VERSION} from './preflight-version';
@@ -746,6 +746,44 @@ describe('App (Arkhe Preflight Studio)', () => {
     expect(app.currentLedger().target_a.title).toBe('Sinfonia Importada via Drop');
   });
 
+  it('rejects empty or oversized ledger JSON files before reading', async () => {
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
+
+    const initialTitle = app.currentLedger().target_a.title;
+
+    const emptyTextSpy = vi.fn(async () => '');
+    const emptyFile = {
+      name: 'empty-ledger.json',
+      type: 'application/json',
+      size: 0,
+      text: emptyTextSpy,
+    } as unknown as File;
+
+    const emptyOk = await app.importLedgerJsonFile(emptyFile);
+    expect(emptyOk).toBe(false);
+    expect(emptyTextSpy).not.toHaveBeenCalled();
+    expect(app.jsonError()).toContain('vazio');
+    expect(app.currentLedger().target_a.title).toBe(initialTitle);
+
+    const oversizedTextSpy = vi.fn(async () => '{}');
+    const oversizedFile = {
+      name: 'huge-ledger.json',
+      type: 'application/json',
+      size: MAX_LEDGER_JSON_BYTES + 1,
+      text: oversizedTextSpy,
+    } as unknown as File;
+
+    const oversizedOk = await app.importLedgerJsonFile(oversizedFile);
+    expect(oversizedOk).toBe(false);
+    expect(oversizedTextSpy).not.toHaveBeenCalled();
+    expect(app.jsonError()).toContain('5 MB');
+    expect(app.currentLedger().target_a.title).toBe(initialTitle);
+  });
+
   it('rejects oversized ledger JSON files before reading content and preserves currentLedger', async () => {
     const fixture = TestBed.createComponent(App);
     const app = fixture.componentInstance;
@@ -833,6 +871,10 @@ describe('App (Arkhe Preflight Studio)', () => {
     app.downloadLedgerJson();
 
     expect(downloadJsonSpy).toHaveBeenCalledTimes(1);
+    expect(downloadJsonSpy).toHaveBeenCalledWith(
+      app.rawJsonString(),
+      expect.stringMatching(/^arkhe_ledger_.*_v.*\.json$/),
+    );
     expect(createdBlobs).toHaveLength(1);
     expect(createdBlobs[0].type).toContain('application/json');
     expect(capturedHref).toBe('blob:ledger-download');
