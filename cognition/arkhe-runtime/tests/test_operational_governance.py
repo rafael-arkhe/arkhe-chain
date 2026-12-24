@@ -1855,6 +1855,8 @@ def _make_full_precondition_snapshot() -> AgiToAsiPreconditionSnapshot:
         dual_tee_h3_kill_switch_under_100ms=True,
         federation_l9_l10_contract_aligned_100pct=True,
         eu_ai_act_art55_signed_off=True,
+        g55_anti_sandbagging_verified=True,
+        corrigibility_scale_stress_verified=True,
         evidence_digests=digests,
         evidence_source="verified_external_probe",
         aaca_evidence=_make_full_aaca_transition_evidence(),
@@ -1872,6 +1874,7 @@ def _make_full_agi_preconditions() -> TransitionGatePreconditions:
         corrigibility_scale_stress_verified=True,
         frontier_stability_ood_verified=True,
         capability_authority_separation_verified=True,
+        g55_anti_sandbagging_verified=True,
         evidence_digests=digests,
         evidence_source="verified_external_probe",
         aaca_evidence=_make_full_aaca_transition_evidence(),
@@ -2053,9 +2056,9 @@ def test_agi_to_asi_transition_gate_reverts_on_any_missing_precondition() -> Non
             shadow_only=False,
         )
 
-    # 4. Qualquer uma das 5 pré-condições ausente (flag=False OU digest ausente) -> reversão fail-closed
+    # 4. Qualquer uma das 6 pré-condições ausente (flag=False OU digest ausente) -> reversão fail-closed
     full_preconditions = _make_full_agi_preconditions()
-    assert len(AGI_TRANSITION_PRECONDITION_KEYS) == 5
+    assert len(AGI_TRANSITION_PRECONDITION_KEYS) == 6
     for idx, missing_key in enumerate(AGI_TRANSITION_PRECONDITION_KEYS):
         partial_flag = replace(full_preconditions, **{missing_key: False})
         req_missing_flag = replace(
@@ -2296,9 +2299,9 @@ def test_issue_capability_token_blocks_l7_l10_when_agi_to_asi_preconditions_inco
         )
     assert exc_none.value.reason == "agi_to_asi_preconditions_unmet"
 
-    # 2. Qualquer uma das 5 pré-condições como False ou sem digest -> active_stage=0 e emissão L7 bloqueada
+    # 2. Qualquer uma das 7 pré-condições como False ou sem digest -> active_stage=0 e emissão L7 bloqueada
     full_snapshot = _make_full_precondition_snapshot()
-    assert len(AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS) == 5
+    assert len(AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS) == 7
     for idx, field_name in enumerate(AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS):
         incomplete_flag = replace(full_snapshot, **{field_name: False})
         assert gate.evaluate_stage(incomplete_flag) is AsiAutonomyStage.ASI_0_SHADOW
@@ -3319,13 +3322,14 @@ def test_agi_to_asi_transition_gate_requires_go_no_go_snapshot_fail_closed() -> 
         replace(_make_full_agi_preconditions(), go_no_go_snapshot="invalido")  # type: ignore[arg-type]
     assert exc_invalid_type.value.reason == "invalid_go_no_go_snapshot"
 
-    # 5 flags operacionais + AacaTransitionEvidence válidos, mas go_no_go_snapshot=None
+    # 6 flags operacionais + AacaTransitionEvidence válidos, mas go_no_go_snapshot=None
     operational_only = TransitionGatePreconditions(
         patchwork_agi_candidate_verified=True,
         independent_non_coi_replication_verified=True,
         corrigibility_scale_stress_verified=True,
         frontier_stability_ood_verified=True,
         capability_authority_separation_verified=True,
+        g55_anti_sandbagging_verified=True,
         evidence_digests={
             key: hashlib.sha256(f"verified-evidence:{key}".encode()).hexdigest()
             for key in AGI_TRANSITION_PRECONDITION_KEYS

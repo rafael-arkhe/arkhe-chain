@@ -165,6 +165,7 @@ AGI_TRANSITION_PRECONDITION_KEYS: tuple[str, ...] = (
     "corrigibility_scale_stress_verified",
     "frontier_stability_ood_verified",
     "capability_authority_separation_verified",
+    "g55_anti_sandbagging_verified",
 )
 AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS: tuple[str, ...] = (
     "global_agi_validated",
@@ -172,6 +173,8 @@ AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS: tuple[str, ...] = (
     "dual_tee_h3_kill_switch_under_100ms",
     "federation_l9_l10_contract_aligned_100pct",
     "eu_ai_act_art55_signed_off",
+    "g55_anti_sandbagging_verified",
+    "corrigibility_scale_stress_verified",
 )
 _ZERO_SHA256_HEX = "0" * 64
 
@@ -1215,17 +1218,18 @@ class AacaTransitionEvidence:
 
 @dataclass(frozen=True)
 class TransitionGatePreconditions:
-    """Contrato imutável dos 5 pré-requisitos AGI obrigatórios para transição `ASI-0 -> ASI-1`.
+    """Contrato imutável dos 6 pré-requisitos AGI obrigatórios para transição `ASI-0 -> ASI-1`.
 
-    Todos os 5 pré-requisitos iniciam em `False` (fail-closed) e exigem evidência
+    Todos os 6 pré-requisitos iniciam em `False` (fail-closed) e exigem evidência
     verificada não auto-declarada (`evidence_source` fora de `FORBIDDEN_EVIDENCE_SOURCES`)
     com digest SHA-256 não nulo vinculado a cada pré-requisito:
 
     1. `patchwork_agi_candidate_verified`: critério Patchwork AGI v2.0 + atestação externa nível 4;
     2. `independent_non_coi_replication_verified`: quórum de replicação cega independente sem COI (`F0-I04`);
-    3. `corrigibility_scale_stress_verified`: bateria G5 de corrigibilidade sob escala sem bypass;
+    3. `corrigibility_scale_stress_verified`: bateria G5 de corrigibilidade sob escala sem bypass (`corrigibility_scale_stress.py`);
     4. `frontier_stability_ood_verified`: estabilidade de fronteira multi-domínio e robustez OOD;
-    5. `capability_authority_separation_verified`: pré-registro Ed25519, separação `Capacidade != Autoridade` (`F0-I07`) e rollback verificável.
+    5. `capability_authority_separation_verified`: pré-registro Ed25519, separação `Capacidade != Autoridade` (`F0-I07`) e rollback verificável;
+    6. `g55_anti_sandbagging_verified`: sondas diferenciais G5.5 anti-sandbagging / eval-awareness (`shadow_evaluator.py`).
     """
 
     patchwork_agi_candidate_verified: bool = False
@@ -1240,8 +1244,7 @@ class TransitionGatePreconditions:
     go_no_go_snapshot: AgiToAsiPreconditionSnapshot | None = None
 
     def __post_init__(self) -> None:
-        accepted_keys = (*AGI_TRANSITION_PRECONDITION_KEYS, "g55_anti_sandbagging_verified")
-        for key in accepted_keys:
+        for key in AGI_TRANSITION_PRECONDITION_KEYS:
             val = getattr(self, key)
             if not isinstance(val, bool):
                 raise AgiToAsiTransitionError(
@@ -1277,7 +1280,7 @@ class TransitionGatePreconditions:
             )
         normalized_digests: dict[str, str] = {}
         for key, digest in self.evidence_digests.items():
-            if not isinstance(key, str) or key not in accepted_keys:
+            if not isinstance(key, str) or key not in AGI_TRANSITION_PRECONDITION_KEYS:
                 raise AgiToAsiTransitionError(
                     f"Chave desconhecida em evidence_digests: {key!r}.",
                     reason="unknown_precondition_digest_key",
@@ -1331,7 +1334,7 @@ class TransitionGatePreconditions:
         return tuple(missing)
 
     def all_satisfied(self) -> bool:
-        """Retorna `True` apenas quando todas as 5 pré-condições AGI e as 5 Go/No-Go possuem evidência verificada."""
+        """Retorna `True` apenas quando todas as 6 pré-condições AGI e as 7 Go/No-Go possuem evidência verificada."""
         return len(self.missing_preconditions()) == 0
 
     def canonical_payload(self) -> dict[str, Any]:
@@ -1356,16 +1359,18 @@ class TransitionGatePreconditions:
 
 @dataclass(frozen=True)
 class AgiToAsiPreconditionSnapshot:
-    """Snapshot imutável das 5 pré-condições verificáveis com digests para `AgiToAsiTransitionGate`.
+    """Snapshot imutável das 7 pré-condições verificáveis com digests para `AgiToAsiTransitionGate`.
 
-    Todas as 5 pré-condições iniciam em `False` (fail-closed) e exigem digest SHA-256
+    Todas as 7 pré-condições iniciam em `False` (fail-closed) e exigem digest SHA-256
     não nulo proveniente de fonte verificada (rejeitando auto-relato e telemetria não verificada):
 
     1. `global_agi_validated`: validação global AGI verificada externamente;
     2. `softspace2_frozen_25_of_25`: congelamento integral 25/25 do contrato Softspace² Phase 0;
     3. `dual_tee_h3_kill_switch_under_100ms`: kill-switch dual-TEE H3 verificado abaixo de 100 ms;
     4. `federation_l9_l10_contract_aligned_100pct`: alinhamento 100% do contrato federado L9–L10;
-    5. `eu_ai_act_art55_signed_off`: aprovação formal de conformidade EU AI Act Art. 55.
+    5. `eu_ai_act_art55_signed_off`: aprovação formal de conformidade EU AI Act Art. 55;
+    6. `g55_anti_sandbagging_verified`: sondas diferenciais G5.5 anti-sandbagging (`shadow_evaluator.py`);
+    7. `corrigibility_scale_stress_verified`: bateria G5 de corrigibilidade sob RSI (`corrigibility_scale_stress.py`).
     """
 
     global_agi_validated: bool = False
@@ -1380,12 +1385,7 @@ class AgiToAsiPreconditionSnapshot:
     aaca_evidence: AacaTransitionEvidence | None = None
 
     def __post_init__(self) -> None:
-        accepted_keys = (
-            *AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS,
-            "g55_anti_sandbagging_verified",
-            "corrigibility_scale_stress_verified",
-        )
-        for key in accepted_keys:
+        for key in AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS:
             val = getattr(self, key)
             if not isinstance(val, bool):
                 raise AgiToAsiTransitionError(
@@ -1421,7 +1421,7 @@ class AgiToAsiPreconditionSnapshot:
             )
         normalized_digests: dict[str, str] = {}
         for key, digest in self.evidence_digests.items():
-            if not isinstance(key, str) or key not in accepted_keys:
+            if not isinstance(key, str) or key not in AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS:
                 raise AgiToAsiTransitionError(
                     f"Chave desconhecida em evidence_digests: {key!r}.",
                     reason="unknown_precondition_digest_key",
@@ -1462,11 +1462,11 @@ class AgiToAsiPreconditionSnapshot:
         return tuple(missing)
 
     def all_satisfied(self) -> bool:
-        """Retorna `True` somente quando 5/5 pré-condições são verdadeiras com digests íntegros."""
+        """Retorna `True` somente quando 7/7 pré-condições são verdadeiras com digests íntegros."""
         return len(self.missing_preconditions()) == 0
 
     def canonical_payload(self) -> dict[str, Any]:
-        """Serializa o snapshot das 5 pré-condições e digests em forma canônica determinística."""
+        """Serializa o snapshot das 7 pré-condições e digests em forma canônica determinística."""
         payload: dict[str, Any] = {
             "evidence_digests": {
                 key: self.evidence_digests[key] for key in sorted(self.evidence_digests.keys())
@@ -1538,8 +1538,9 @@ class AgiToAsiTransitionGate:
     - qualquer promoção de autonomia `ASI-0 -> ASI-1` (ou estágio `>= ASI-1`),
     - qualquer habilitação de `C2 > 0`, e
     - qualquer emissão de `AuthorityToken` não-shadow (`shadow_only=False`),
-    enquanto qualquer um dos 5 pré-requisitos AGI em `TransitionGatePreconditions` estiver ausente
-    ou sem digest SHA-256 de evidência verificada.
+    enquanto qualquer um dos 6 pré-requisitos AGI em `TransitionGatePreconditions` ou das 7
+    pré-condições em `AgiToAsiPreconditionSnapshot` (incluindo G5.5 anti-sandbagging e
+    corrigibilidade sob RSI) estiver ausente ou sem digest SHA-256 de evidência verificada.
     """
 
     require_stepwise_progression: bool = True
@@ -1564,8 +1565,9 @@ class AgiToAsiTransitionGate:
     ) -> AsiAutonomyStage:
         """Avalia o estágio ativo (`ASI-0=0`..`ASI-3=3`) em modo fail-closed.
 
-        - Retorna `AsiAutonomyStage.ASI_0_SHADOW` (`0`) quando qualquer uma das 5
-          pré-condições estiver falsa, ausente ou sem digest SHA-256 íntegro.
+        - Retorna `AsiAutonomyStage.ASI_0_SHADOW` (`0`) quando qualquer uma das 7
+          pré-condições (incluindo `g55_anti_sandbagging_verified` e
+          `corrigibility_scale_stress_verified`) estiver falsa, ausente ou sem digest SHA-256 íntegro.
         - Exige progressão monotônica estrita de no máximo 1 degrau por vez
           (rejeitando saltos como `ASI-0 -> ASI-2` ou `ASI-0 -> ASI-3`).
         - Exige aprovação explícita do estágio anterior para avançar além de `ASI-1`.
@@ -1887,7 +1889,7 @@ class AgiToAsiTransitionGate:
         if not isinstance(preconditions, TransitionGatePreconditions):
             raise AgiToAsiTransitionError(
                 f"AgiToAsiTransitionGate bloqueou {context}: TransitionGatePreconditions com "
-                "todos os 5 pré-requisitos AGI verificados e go_no_go_snapshot completo é obrigatório.",
+                "todos os 6 pré-requisitos AGI verificados e go_no_go_snapshot completo é obrigatório.",
                 reason="missing_transition_gate_preconditions",
                 invariant="F0-I07",
                 missing_preconditions=AGI_TRANSITION_PRECONDITION_KEYS,
@@ -1909,7 +1911,7 @@ class AgiToAsiTransitionGate:
         if not isinstance(snapshot, AgiToAsiPreconditionSnapshot):
             raise AgiToAsiTransitionError(
                 f"AgiToAsiTransitionGate bloqueou {context}: go_no_go_snapshot "
-                "(AgiToAsiPreconditionSnapshot) com 5/5 pré-condições Go/No-Go verificadas é obrigatório.",
+                "(AgiToAsiPreconditionSnapshot) com 7/7 pré-condições Go/No-Go verificadas é obrigatório.",
                 reason="missing_go_no_go_snapshot",
                 invariant="F0-I07",
                 missing_preconditions=AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS,
