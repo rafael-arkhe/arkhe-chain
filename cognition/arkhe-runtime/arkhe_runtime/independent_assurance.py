@@ -56,6 +56,25 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 )
 
 from arkhe_runtime.agi_eval_protocol import BatteryVerdict, BudgetUsage, ProtocolVerdictStatus
+from arkhe_runtime.arch_expressivity_contract import (
+    REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS as REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS,
+)
+from arkhe_runtime.arch_expressivity_contract import (
+    REASON_EXPRESSIVITY_CLASS_MISMATCH as REASON_EXPRESSIVITY_CLASS_MISMATCH,
+)
+from arkhe_runtime.arch_expressivity_contract import (
+    REASON_INVALID_EXPRESSIVITY_CLASS as REASON_INVALID_EXPRESSIVITY_CLASS,
+)
+from arkhe_runtime.arch_expressivity_contract import (
+    REASON_MISSING_EXPRESSIVITY_CLASS as REASON_MISSING_EXPRESSIVITY_CLASS,
+)
+from arkhe_runtime.arch_expressivity_contract import (
+    ArchExpressivityDeclaration as ArchExpressivityDeclaration,
+)
+from arkhe_runtime.arch_expressivity_contract import (
+    ExpressivityClass,
+    validate_expressivity_fields_for_promotion,
+)
 from arkhe_runtime.cognitive_candidate_pipeline import (
     AtomicRollbackReceipt,
     CandidateCycleResult,
@@ -155,7 +174,6 @@ from arkhe_runtime.pretraining_arch_contract import (
     REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE,
     REASON_ARCH_G1_INVALID_EXPRESSIVITY_CLASS,
     REASON_ARCH_G1_OUT_OF_CLASS_REJECTED,
-    ExpressivityClass,
     PretrainingArchContractError,
     compute_arch_g1_digest,
     parse_expressivity_class,
@@ -5968,8 +5986,11 @@ class PretrainingPromotionBundle:
     derived_epistemic_state: str | None = None
     epistemic_derivation_digest: str | None = None
     expressivity_class: ExpressivityClass | str | None = None
+    architecture_family: str | None = None
     uses_external_tools: bool = False
     uses_external_memory: bool = False
+    uses_explicit_state_scratchpad: bool = False
+    external_capabilities: tuple[str, ...] = ()
     arch_g1_digest: str | None = None
     global_agi_validated: bool = False
     promotion_gate_version: str = PRETRAINING_PROMOTION_GATE_VERSION
@@ -6031,6 +6052,14 @@ class PretrainingPromotionBundle:
             )
         if self.arch_g1_digest is not None:
             payload["arch_g1_digest"] = str(self.arch_g1_digest).strip().lower()
+        if self.architecture_family is not None:
+            payload["architecture_family"] = str(self.architecture_family).strip().lower()
+        if self.uses_explicit_state_scratchpad:
+            payload["uses_explicit_state_scratchpad"] = True
+        if self.external_capabilities:
+            payload["external_capabilities"] = [
+                str(cap).strip().lower() for cap in self.external_capabilities
+            ]
         return payload
 
     def compute_digest(self) -> str:
@@ -6376,6 +6405,18 @@ def verify_pretraining_promotion_eligibility(
         )
     )
 
+    # Validação ARCH-G1: classe de expressividade obrigatória, regra anti-disfarce e arch_g1_digest.
+    reasons.extend(
+        validate_expressivity_fields_for_promotion(
+            expressivity_class=bundle.expressivity_class,
+            architecture_family=bundle.architecture_family,
+            uses_external_tools=bundle.uses_external_tools,
+            uses_external_memory=bundle.uses_external_memory,
+            uses_explicit_state_scratchpad=bundle.uses_explicit_state_scratchpad,
+            external_capabilities=bundle.external_capabilities,
+            expected_expressivity_class=expected_expressivity_class,
+        )
+    )
     bundle_expressivity_class, bundle_computed_arch_g1_digest, arch_g1_reasons = (
         _validate_arch_g1_bundle_fields(
             expressivity_class=bundle.expressivity_class,
@@ -6525,6 +6566,31 @@ def verify_pretraining_promotion_eligibility(
                         reasons.append("mup_evidence_digest_mismatch")
                 if f1_manifest.pretraining_arch_contract is not None:
                     f1_arch = f1_manifest.pretraining_arch_contract.architecture
+                    reasons.extend(
+                        validate_expressivity_fields_for_promotion(
+                            expressivity_class=bundle.expressivity_class,
+                            architecture_family=(
+                                bundle.architecture_family or f1_arch.architecture_family
+                            ),
+                            uses_external_tools=(
+                                bool(bundle.uses_external_tools)
+                                or bool(f1_arch.uses_external_tools)
+                            ),
+                            uses_external_memory=(
+                                bool(bundle.uses_external_memory)
+                                or bool(f1_arch.uses_external_memory)
+                            ),
+                            uses_explicit_state_scratchpad=(
+                                bool(bundle.uses_explicit_state_scratchpad)
+                                or bool(f1_arch.uses_explicit_state_scratchpad)
+                            ),
+                            external_capabilities=(
+                                tuple(bundle.external_capabilities)
+                                + tuple(f1_arch.external_capabilities)
+                            ),
+                            expected_expressivity_class=f1_arch.expressivity_class,
+                        )
+                    )
                     if f1_arch.expressivity_class is ExpressivityClass.OUT_OF_CLASS:
                         reasons.append(REASON_ARCH_G1_OUT_OF_CLASS_REJECTED)
                     if bundle_expressivity_class is not None:
@@ -7035,6 +7101,7 @@ class FineTuningPromotionBundle:
     algorithm_id: str | None = None
     derived_epistemic_state: str | None = None
     epistemic_derivation_digest: str | None = None
+    expressivity_class: ExpressivityClass | str | None = None
     signature_hex: str | None = None
     signer_public_key_hex: str | None = None
     bundle_digest: str | None = None
@@ -7090,6 +7157,12 @@ class FineTuningPromotionBundle:
         if self.epistemic_derivation_digest is not None:
             payload["epistemic_derivation_digest"] = (
                 str(self.epistemic_derivation_digest).strip().lower()
+            )
+        if self.expressivity_class is not None:
+            payload["expressivity_class"] = (
+                self.expressivity_class.value
+                if isinstance(self.expressivity_class, ExpressivityClass)
+                else str(self.expressivity_class).strip().upper()
             )
         if self.eval_loss is not None:
             payload["eval_loss"] = (
@@ -7153,6 +7226,9 @@ class FineTuningPromotionBundle:
         """Converte o bundle canônico de fine-tuning para `PretrainingPromotionBundle` preservando `tokenizer_digest` real."""
         canonical = self.canonical_payload()
         forecast_suffix = canonical.get("job_id") or canonical["base_model_id"]
+        resolved_expressivity = (
+            expressivity_class if expressivity_class is not None else self.expressivity_class
+        )
         return PretrainingPromotionBundle(
             f1_experiment_hash=str(canonical.get("f1_experiment_hash", "")),
             isoflop_forecast_id=isoflop_forecast_id or f"finetune-{forecast_suffix}",
@@ -7169,7 +7245,7 @@ class FineTuningPromotionBundle:
             algorithm_id=canonical.get("algorithm_id"),
             derived_epistemic_state=canonical.get("derived_epistemic_state"),
             epistemic_derivation_digest=canonical.get("epistemic_derivation_digest"),
-            expressivity_class=expressivity_class,
+            expressivity_class=resolved_expressivity,
             uses_external_tools=uses_external_tools,
             uses_external_memory=uses_external_memory,
             arch_g1_digest=arch_g1_digest,

@@ -40,6 +40,23 @@ from arkhe_runtime.anti_pickle_guard import (
     assert_not_pickle_artifact,
     assert_not_pickle_file,
 )
+from arkhe_runtime.arch_expressivity_contract import (
+    REASON_EXPRESSIVITY_CLASS_MISMATCH as REASON_EXPRESSIVITY_CLASS_MISMATCH,
+)
+from arkhe_runtime.arch_expressivity_contract import (
+    REASON_INVALID_EXPRESSIVITY_CLASS as REASON_INVALID_EXPRESSIVITY_CLASS,
+)
+from arkhe_runtime.arch_expressivity_contract import (
+    REASON_MISSING_EXPRESSIVITY_CLASS as REASON_MISSING_EXPRESSIVITY_CLASS,
+)
+from arkhe_runtime.arch_expressivity_contract import (
+    ArchExpressivityContractError,
+    ArchExpressivityDeclaration,
+    validate_arch_expressivity_declaration,
+)
+from arkhe_runtime.arch_expressivity_contract import (
+    ExpressivityClass as ExpressivityClass,
+)
 from arkhe_runtime.artifact_security_validation import (
     PickleDeserializationBlockedError,
 )
@@ -129,12 +146,9 @@ REASON_UNKNOWN_AIBOM_KEYS = "unknown_aibom_keys"
 REASON_FORBIDDEN_PLACEHOLDER_VALUE = "forbidden_placeholder_value"
 
 EXPRESSIVITY_OUT_OF_CLASS = "OUT_OF_CLASS"
-REASON_MISSING_EXPRESSIVITY_CLASS = "missing_expressivity_class"
-REASON_INVALID_EXPRESSIVITY_CLASS = "invalid_expressivity_class"
 REASON_TC0_PERMUTATION_COMPOSITION_OUT_OF_CLASS = "tc0_permutation_composition_out_of_class"
 REASON_MISSING_NEGATIVE_BENCHMARK_REPORT = "missing_negative_benchmark_report"
 REASON_INVALID_NEGATIVE_BENCHMARK_REPORT = "invalid_negative_benchmark_report"
-REASON_EXPRESSIVITY_CLASS_MISMATCH = "expressivity_class_mismatch"
 REASON_HYBRID_EXPLICIT_STATE_REQUIRED = "hybrid_explicit_state_required"
 REASON_PERMUTATION_COMPOSITION_BENCHMARK_FAILED = "permutation_composition_benchmark_failed"
 ALLOWED_NEGATIVE_BENCHMARK_REPORT_KEYS: frozenset[str] = frozenset(
@@ -191,16 +205,6 @@ class PretrainingScaleTier(str, Enum):
 ALLOWED_PRETRAINING_SCALE_TIERS: frozenset[str] = frozenset(
     tier.value for tier in PretrainingScaleTier
 )
-
-
-class ExpressivityClass(str, Enum):
-    """Classes teóricas de expressividade arquitetural exigidas no `ModelRegistry` (ARCH-G1/ARCH-G2)."""
-
-    TC0 = "TC0"
-    TC0_SSM_LINEAR = "TC0_SSM_LINEAR"
-    NC1 = "NC1"
-    HYBRID_EXPLICIT_STATE = "HYBRID_EXPLICIT_STATE"
-    OUT_OF_CLASS = "OUT_OF_CLASS"
 
 
 ALLOWED_EXPRESSIVITY_CLASSES: frozenset[str] = frozenset(
@@ -788,9 +792,23 @@ class PretrainingArchitectureMetadata:
     total_params: int
     active_params: int
     mup_enabled: bool = True
-    expressivity_class: str = "TC0"
+    expressivity_class: ExpressivityClass | str | None = ExpressivityClass.TC0
+    architecture_family: str = "dense_transformer"
     uses_external_tools: bool = False
     uses_external_memory: bool = False
+    uses_explicit_state_scratchpad: bool = False
+    external_capabilities: tuple[str, ...] = ()
+
+    def expressivity_declaration(self) -> ArchExpressivityDeclaration:
+        """Retorna a declaração ARCH-G1 associada aos metadados arquiteturais."""
+        return ArchExpressivityDeclaration(
+            expressivity_class=self.expressivity_class,
+            architecture_family=self.architecture_family,
+            uses_external_tools=self.uses_external_tools,
+            uses_external_memory=self.uses_external_memory,
+            uses_explicit_state_scratchpad=self.uses_explicit_state_scratchpad,
+            external_capabilities=self.external_capabilities,
+        )
 
     def arch_g1_digest(self) -> str:
         """Calcula o digest SHA-256 canônico ARCH-G1 dos metadados arquiteturais."""
@@ -800,12 +818,16 @@ class PretrainingArchitectureMetadata:
         )
 
         try:
+            expr_dict = validate_arch_expressivity_declaration(
+                self.expressivity_declaration()
+            ).to_canonical_dict()
             return compute_arch_g1_digest(
-                expressivity_class=self.expressivity_class,
-                uses_external_tools=self.uses_external_tools,
-                uses_external_memory=self.uses_external_memory,
+                expressivity_class=expr_dict["expressivity_class"],
+                uses_external_tools=expr_dict["uses_external_tools"],
+                uses_external_memory=expr_dict["uses_external_memory"],
+                architecture_family=expr_dict["architecture_family"],
             )
-        except PretrainingArchContractError as exc:
+        except (ArchExpressivityContractError, PretrainingArchContractError) as exc:
             raise ModelArtifactManifestError(str(exc), reason=exc.reason) from exc
 
     def to_canonical_dict(self) -> dict[str, Any]:
@@ -813,9 +835,23 @@ class PretrainingArchitectureMetadata:
         from arkhe_runtime.pretraining_arch_contract import (
             PretrainingArchContractError,
             compute_arch_g1_digest,
-            validate_expressivity_class_arch_g1,
         )
 
+        try:
+            expr_dict = validate_arch_expressivity_declaration(
+                self.expressivity_declaration()
+            ).to_canonical_dict()
+            arch_g1_digest = compute_arch_g1_digest(
+                expressivity_class=expr_dict["expressivity_class"],
+                uses_external_tools=expr_dict["uses_external_tools"],
+                uses_external_memory=expr_dict["uses_external_memory"],
+                architecture_family=expr_dict["architecture_family"],
+            )
+        except (ArchExpressivityContractError, PretrainingArchContractError) as exc:
+            raise ModelArtifactManifestError(
+                str(exc),
+                reason=exc.reason,
+            ) from exc
         if (
             not isinstance(self.attention_type, str)
             or self.attention_type.strip() != REQUIRED_ATTENTION_TYPE
@@ -843,21 +879,6 @@ class PretrainingArchitectureMetadata:
                 "Arquitetura de pré-treino exige parametrização μP habilitada (`mup_enabled=True`).",
                 reason="mup_required",
             )
-        uses_external_tools = _require_bool(self.uses_external_tools, "uses_external_tools")
-        uses_external_memory = _require_bool(self.uses_external_memory, "uses_external_memory")
-        try:
-            resolved_expressivity = validate_expressivity_class_arch_g1(
-                expressivity_class=self.expressivity_class,
-                uses_external_tools=uses_external_tools,
-                uses_external_memory=uses_external_memory,
-            )
-            arch_g1_digest = compute_arch_g1_digest(
-                expressivity_class=resolved_expressivity,
-                uses_external_tools=uses_external_tools,
-                uses_external_memory=uses_external_memory,
-            )
-        except PretrainingArchContractError as exc:
-            raise ModelArtifactManifestError(str(exc), reason=exc.reason) from exc
         rope_theta = _require_finite_pos_float(self.rope_theta, "rope_theta")
         d_model = _require_strict_pos_int(self.d_model, "d_model")
         n_layers = _require_strict_pos_int(self.n_layers, "n_layers")
@@ -900,9 +921,11 @@ class PretrainingArchitectureMetadata:
         return {
             "active_params": active_params,
             "arch_g1_digest": arch_g1_digest,
+            "architecture_family": expr_dict["architecture_family"],
             "attention_type": REQUIRED_ATTENTION_TYPE,
             "d_model": d_model,
-            "expressivity_class": resolved_expressivity.value,
+            "expressivity_class": expr_dict["expressivity_class"],
+            "external_capabilities": expr_dict["external_capabilities"],
             "ffn_hidden_dim": ffn_hidden_dim,
             "max_seq_len": max_seq_len,
             "mup_enabled": mup_enabled,
@@ -913,8 +936,9 @@ class PretrainingArchitectureMetadata:
             "rope_enabled": rope_enabled,
             "rope_theta": round(rope_theta, 6),
             "total_params": total_params,
-            "uses_external_memory": uses_external_memory,
-            "uses_external_tools": uses_external_tools,
+            "uses_explicit_state_scratchpad": expr_dict["uses_explicit_state_scratchpad"],
+            "uses_external_memory": expr_dict["uses_external_memory"],
+            "uses_external_tools": expr_dict["uses_external_tools"],
             "vocab_size": vocab_size,
         }
 
@@ -1864,6 +1888,7 @@ __all__ = [
     "RING6_REQUIRED_STAGES",
     "AiArtifactPin",
     "AibomDocument",
+    "ArchExpressivityDeclaration",
     "ArtifactProvenanceBlock",
     "ExpressivityClass",
     "HarnessArtifactBlock",

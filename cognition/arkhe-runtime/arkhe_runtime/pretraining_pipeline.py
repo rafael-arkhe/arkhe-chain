@@ -40,6 +40,11 @@ from arkhe_runtime.aaca_gates import (
     GateEvidenceBundle,
     derive_epistemic_state,
 )
+from arkhe_runtime.arch_expressivity_contract import (
+    ARCH_G1_INVARIANT,
+    ArchExpressivityContractError,
+    validate_arch_expressivity_declaration,
+)
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
 from arkhe_runtime.experiment_contract import (
     ExperimentContractError,
@@ -825,7 +830,7 @@ def run_pretraining_tier(
         total_params=blueprint.target_total_params,
         active_params=blueprint.target_total_params,
         mup_enabled=True,
-        expressivity_class=arch_contract.architecture.expressivity_class.value,
+        expressivity_class=arch_contract.architecture.expressivity_class,
         uses_external_tools=uses_external_tools,
         uses_external_memory=uses_external_memory,
     )
@@ -1355,7 +1360,11 @@ class PretrainingModelRegistry:
                 effective_promotion_bundle = promotion_bundle.to_pretraining_promotion_bundle(
                     shard_report_digest=pinned_manifest.shard_report_digest,
                     mup_evidence_digest=pinned_manifest.mup_coordinate_digest,
-                    expressivity_class=pinned_manifest.architecture.expressivity_class,
+                    expressivity_class=(
+                        promotion_bundle.expressivity_class
+                        if promotion_bundle.expressivity_class is not None
+                        else pinned_manifest.architecture.expressivity_class
+                    ),
                     uses_external_tools=pinned_manifest.architecture.uses_external_tools,
                     uses_external_memory=pinned_manifest.architecture.uses_external_memory,
                     arch_g1_digest=pinned_manifest.architecture.arch_g1_digest(),
@@ -1503,10 +1512,23 @@ class PretrainingModelRegistry:
             now=effective_now,
         )
 
+        # Portão ARCH-G1: exige classe de expressividade explícita e bloqueia híbridos disfarçados.
+        try:
+            validate_arch_expressivity_declaration(
+                pinned_manifest.architecture.expressivity_declaration()
+            )
+        except ArchExpressivityContractError as exc:
+            raise ModelRegistryLifecycleError(
+                f"ARCH-G1: promote bloqueado na validação de expressividade do manifesto pinado — {exc}",
+                reason=exc.reason,
+                invariant=ARCH_G1_INVARIANT,
+            ) from exc
+
         expressivity_gate = self._validate_expressivity_and_negative_benchmark(
             manifest=pinned_manifest,
             negative_benchmark_report=negative_benchmark_report,
         )
+        verified_expressivity_class = expressivity_gate.expressivity_class
 
         # Validação fail-closed ARCH-G1: expressivity_class tipada, regra anti-disfarce e digest
         try:
@@ -1579,10 +1601,16 @@ class PretrainingModelRegistry:
                 invariant=MODEL_ARTIFACT_INVARIANT,
             )
         if not hmac.compare_digest(bundle_computed_arch_g1_digest, pinned_arch_g1_digest):
+            mismatch_reasons = (
+                (REASON_ARCH_G1_DIGEST_MISMATCH, "expressivity_class_mismatch")
+                if bundle_expressivity is not pinned_expressivity
+                else (REASON_ARCH_G1_DIGEST_MISMATCH,)
+            )
             raise ModelRegistryLifecycleError(
                 "INV-ARKHE-09: promote bloqueado (ARCH-G1) — classificação ARCH-G1 do bundle "
                 "diverge do ModelArtifactManifest pinado.",
                 reason=REASON_ARCH_G1_DIGEST_MISMATCH,
+                reasons=mismatch_reasons,
                 invariant=MODEL_ARTIFACT_INVARIANT,
             )
         if effective_promotion_bundle.arch_g1_digest is not None:
@@ -1615,7 +1643,7 @@ class PretrainingModelRegistry:
                 expected_algorithm_id=verified_algorithm_id,
                 expected_derived_epistemic_state=verified_epistemic_state,
                 expected_epistemic_derivation_digest=verified_derivation_digest,
-                expected_expressivity_class=pinned_expressivity,
+                expected_expressivity_class=verified_expressivity_class,
                 expected_arch_g1_digest=pinned_arch_g1_digest,
                 now=effective_now,
                 **extra_kwargs,

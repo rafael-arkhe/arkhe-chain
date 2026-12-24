@@ -216,7 +216,7 @@ def _make_valid_promotion_bundle(
     algorithm_card: AlgorithmCardV1 | None = None,
     derived_epistemic_state: str = AacaEpistemicState.EMPIRICALLY_TESTED.value,
     epistemic_derivation_digest: str = "f" * 64,
-    expressivity_class: ExpressivityClass = ExpressivityClass.TC0,
+    expressivity_class: ExpressivityClass | str = ExpressivityClass.TC0,
     uses_external_tools: bool = False,
     uses_external_memory: bool = False,
 ) -> PretrainingPromotionBundle:

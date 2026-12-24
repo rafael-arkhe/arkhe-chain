@@ -18,6 +18,20 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
+from arkhe_runtime.arch_expressivity_contract import (
+    ALLOWED_FRONTIER_MOE_FAMILIES,
+    DISGUISED_PURE_EXPRESSIVITY_MARKERS,
+    REASON_ARCH_G1_DIGEST_MISMATCH,
+    REASON_ARCH_G1_OUT_OF_CLASS_REJECTED,
+    REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS,
+    REASON_INVALID_EXPRESSIVITY_CLASS,
+    REASON_MISSING_EXPRESSIVITY_CLASS,
+    ArchExpressivityContractError,
+    ArchExpressivityDeclaration,
+    ExpressivityClass,
+    validate_arch_expressivity_declaration,
+    validate_architecture_family_for_scale_tier,
+)
 from arkhe_runtime.eval_receipt import (
     DEFAULT_MUP_NUMERIC_TOLERANCE,
     NumericTolerancePolicy,
@@ -33,7 +47,6 @@ from arkhe_runtime.experiment_contract import (
 from arkhe_runtime.model_artifact_manifest import (
     FORBIDDEN_PLACEHOLDER_TOKENS,
     REASON_FORBIDDEN_PLACEHOLDER_VALUE,
-    ExpressivityClass,
 )
 
 PRETRAINING_ARCH_CONTRACT_SCHEMA_VERSION = "arkhe.f1.pretraining-arch-contract.v1"
@@ -42,7 +55,6 @@ ALLOWED_COMPUTE_DTYPES: frozenset[str] = frozenset({"BF16", "FP8"})
 REQUIRED_MASTER_ACCUMULATOR_DTYPE = "FP32"
 REQUIRED_LR_SCHEDULE = "WSD"
 REQUIRED_LOCAL_FIRST_ATTENTION = "GQA"
-ALLOWED_FRONTIER_MOE_FAMILIES: frozenset[str] = frozenset({"moe", "hybrid_moe"})
 REQUIRED_LOCAL_FIRST_TRANSFER_LADDER_M: tuple[int, ...] = (50, 200, 500)
 MUP_COORDINATE_CHECK_MAX_DRIFT = 0.05
 MUP_COORDINATE_CHECK_MAX_ACT_NORM_RATIO = 1.25
@@ -64,11 +76,9 @@ FORBIDDEN_MUON_GROUP_TOKENS: tuple[str, ...] = (
     "rmsnorm",
 )
 
-REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE = "ARCH_G1_HYBRID_DISGUISED_AS_PURE"
-REASON_ARCH_G1_MISSING_EXPRESSIVITY_CLASS = "ARCH_G1_MISSING_EXPRESSIVITY_CLASS"
-REASON_ARCH_G1_INVALID_EXPRESSIVITY_CLASS = "ARCH_G1_INVALID_EXPRESSIVITY_CLASS"
-REASON_ARCH_G1_OUT_OF_CLASS_REJECTED = "ARCH_G1_OUT_OF_CLASS_REJECTED"
-REASON_ARCH_G1_DIGEST_MISMATCH = "ARCH_G1_DIGEST_MISMATCH"
+REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE = REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS
+REASON_ARCH_G1_MISSING_EXPRESSIVITY_CLASS = REASON_MISSING_EXPRESSIVITY_CLASS
+REASON_ARCH_G1_INVALID_EXPRESSIVITY_CLASS = REASON_INVALID_EXPRESSIVITY_CLASS
 
 HYBRID_EXPLICIT_STATE_FAMILY_TOKENS: frozenset[str] = frozenset(
     {
@@ -96,12 +106,6 @@ HYBRID_EXTERNAL_QUALIFIER_TOKENS: frozenset[str] = frozenset(
         "external",
         "explicit",
     }
-)
-DISGUISED_PURE_EXPRESSIVITY_MARKERS: tuple[str, ...] = (
-    "ssm melhorado",
-    "improved ssm",
-    "enhanced ssm",
-    "super ssm",
 )
 
 
@@ -462,29 +466,45 @@ class ArchitectureSpec:
     qat_or_bitllm_compatible: bool
     mup_enabled: bool = True
     router_z_loss_coeff: float = 0.0
-    expressivity_class: ExpressivityClass = ExpressivityClass.TC0
+    expressivity_class: ExpressivityClass | str | None = ExpressivityClass.TC0
     uses_external_tools: bool = False
     uses_external_memory: bool = False
+    uses_explicit_state_scratchpad: bool = False
+    external_capabilities: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         resolved_class = self.validate()
         object.__setattr__(self, "expressivity_class", resolved_class)
 
-    def validate(self) -> ExpressivityClass:
-        """Valida em modo fail-closed o contrato ARCH-G1 de expressividade e anti-disfarce."""
-        family = _require_non_empty_str(self.architecture_family, "architecture_family").lower()
-        return validate_expressivity_class_arch_g1(
+    def expressivity_declaration(self) -> ArchExpressivityDeclaration:
+        """Retorna a declaração ARCH-G1 acoplada a esta especificação arquitetural."""
+        return ArchExpressivityDeclaration(
             expressivity_class=self.expressivity_class,
+            architecture_family=self.architecture_family,
             uses_external_tools=self.uses_external_tools,
             uses_external_memory=self.uses_external_memory,
-            architecture_family=family,
+            uses_explicit_state_scratchpad=self.uses_explicit_state_scratchpad,
+            external_capabilities=self.external_capabilities,
         )
+
+    def validate(self) -> ExpressivityClass:
+        """Valida em modo fail-closed o contrato ARCH-G1 de expressividade e anti-disfarce."""
+        try:
+            declaration = validate_arch_expressivity_declaration(self.expressivity_declaration())
+            expr_dict = declaration.to_canonical_dict()
+        except ArchExpressivityContractError as exc:
+            raise PretrainingArchContractError(
+                str(exc),
+                reason=exc.reason,
+                invariant=exc.invariant,
+            ) from exc
+        return ExpressivityClass(expr_dict["expressivity_class"])
 
     def arch_g1_digest(self) -> str:
         """Calcula o digest SHA-256 canônico ARCH-G1 desta especificação arquitetural."""
         family = _require_non_empty_str(self.architecture_family, "architecture_family").lower()
         return compute_arch_g1_digest(
-            expressivity_class=self.expressivity_class,
+            expressivity_class=self.validate(),
             uses_external_tools=self.uses_external_tools,
             uses_external_memory=self.uses_external_memory,
             architecture_family=family,
@@ -497,8 +517,16 @@ class ArchitectureSpec:
                 f"scale_tier inválido: {self.scale_tier!r}.",
                 reason="invalid_scale_tier",
             )
-        family = _require_non_empty_str(self.architecture_family, "architecture_family").lower()
-        resolved_class = self.validate()
+        try:
+            declaration = validate_arch_expressivity_declaration(self.expressivity_declaration())
+            expr_dict = declaration.to_canonical_dict()
+        except ArchExpressivityContractError as exc:
+            raise PretrainingArchContractError(
+                str(exc),
+                reason=exc.reason,
+                invariant=exc.invariant,
+            ) from exc
+        family = expr_dict["architecture_family"]
         total_params = _require_positive_int(self.total_params, "total_params")
         active_params = _require_positive_int(self.active_params, "active_params")
         if active_params > total_params:
@@ -518,15 +546,17 @@ class ArchitectureSpec:
             "arch_g1_digest": self.arch_g1_digest(),
             "architecture_family": family,
             "attention_type": attention,
-            "expressivity_class": resolved_class.value,
+            "expressivity_class": expr_dict["expressivity_class"],
+            "external_capabilities": expr_dict["external_capabilities"],
             "mup_enabled": mup_enabled,
             "qat_or_bitllm_compatible": qat_compatible,
             "qk_norm": qk_norm,
             "router_z_loss_coeff": round(router_z_loss, 9),
             "scale_tier": self.scale_tier.value,
             "total_params": total_params,
-            "uses_external_memory": bool(self.uses_external_memory),
-            "uses_external_tools": bool(self.uses_external_tools),
+            "uses_explicit_state_scratchpad": expr_dict["uses_explicit_state_scratchpad"],
+            "uses_external_memory": expr_dict["uses_external_memory"],
+            "uses_external_tools": expr_dict["uses_external_tools"],
         }
 
 
@@ -968,13 +998,17 @@ def _validate_scale_tier_and_architecture(
                 f"recebido {total_params}.",
                 reason="params_out_of_frontier_moe_bounds",
             )
-        if arch_dict["architecture_family"] not in ALLOWED_FRONTIER_MOE_FAMILIES:
-            raise PretrainingArchContractError(
-                "Faixa FRONTIER_MOE (30B–70B+) exige architecture_family em "
-                f"{sorted(ALLOWED_FRONTIER_MOE_FAMILIES)}; recebido "
-                f"{arch_dict['architecture_family']!r}.",
-                reason="frontier_moe_requires_moe_family",
+        try:
+            validate_architecture_family_for_scale_tier(
+                arch_dict["architecture_family"],
+                require_frontier_moe=True,
             )
+        except ArchExpressivityContractError as exc:
+            raise PretrainingArchContractError(
+                str(exc),
+                reason=exc.reason,
+                invariant=exc.invariant,
+            ) from exc
         if active_params >= total_params:
             raise PretrainingArchContractError(
                 "Faixa FRONTIER_MOE exige active_params < total_params "
@@ -1170,6 +1204,8 @@ __all__ = [
     "REQUIRED_LOCAL_FIRST_TRANSFER_LADDER_M",
     "REQUIRED_LR_SCHEDULE",
     "REQUIRED_MASTER_ACCUMULATOR_DTYPE",
+    "ArchExpressivityContractError",
+    "ArchExpressivityDeclaration",
     "ArchitectureSpec",
     "CoordinateCheckEvidence",
     "ExpressivityClass",
