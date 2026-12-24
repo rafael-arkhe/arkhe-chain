@@ -92,6 +92,7 @@ pub mod release_keyset;
 pub mod rfc3161;
 #[cfg(feature = "full")]
 pub mod rfc9421;
+pub mod rvf;
 #[cfg(feature = "full")]
 pub mod snapshot_checkpoint;
 #[cfg(feature = "full")]
