@@ -1,12 +1,39 @@
 'use client';
 import Link from 'next/link';
-import { useState } from 'react';
+import Script from 'next/script';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { useQueryClient } from '@tanstack/react-query';
 import { ShieldCheck, ArrowRight, Fingerprint, FileCheck2 } from 'lucide-react';
 import { resolveSurfaceUrls, type SurfaceUrlOverrides } from '@arkhe/ui';
+import type { TurnstilePublicConfig } from '@/lib/auth-protection';
 import { api, ApiError } from '@/lib/client';
 import { Notice, PasswordField, PublicMain } from '@/components/ui';
+
+type TurnstileRenderOptions = {
+  sitekey: string;
+  action?: string;
+  language?: string;
+  callback?: (token: string) => void;
+  'expired-callback'?: () => void;
+  'error-callback'?: () => void;
+};
+
+type TurnstileApi = {
+  render: (container: HTMLElement, options: TurnstileRenderOptions) => string;
+  reset: (widgetId?: string) => void;
+  remove: (widgetId: string) => void;
+};
+
+type WindowWithTurnstile = Window & {
+  turnstile?: TurnstileApi;
+};
+
+export type LoginTurnstileProps = TurnstilePublicConfig & {
+  readonly nonce?: string;
+};
+
+const TURNSTILE_SCRIPT_URL = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
 
 function resolvePostLoginDestination(
   rawNext: string | null,
@@ -39,13 +66,87 @@ function resolvePostLoginDestination(
   return { external: false, href: '/' };
 }
 
-export function LoginForm({ surfaceOverrides }: { surfaceOverrides?: SurfaceUrlOverrides }) {
+export function LoginForm({
+  surfaceOverrides,
+  turnstile,
+}: {
+  surfaceOverrides?: SurfaceUrlOverrides;
+  turnstile?: LoginTurnstileProps;
+}) {
   const router = useRouter(), client = useQueryClient();
   const [error, setError] = useState(''), [busy, setBusy] = useState(false);
   const [totpRequired, setTotpRequired] = useState(false);
   const [totpCode, setTotpCode] = useState('');
+  const [turnstileToken, setTurnstileToken] = useState('');
+  const [turnstileScriptError, setTurnstileScriptError] = useState(false);
+  const turnstileContainerRef = useRef<HTMLDivElement | null>(null);
+  const turnstileWidgetIdRef = useRef<string | null>(null);
+
+  const turnstileEnabled = Boolean(turnstile?.enabled);
+  const turnstileSiteKey = turnstile?.siteKey?.trim() || '';
+  const turnstileMisconfigured = turnstileEnabled && (Boolean(turnstile?.misconfigured) || !turnstileSiteKey);
+
+  const mountTurnstileWidget = useCallback(() => {
+    if (!turnstileEnabled || turnstileMisconfigured || !turnstileContainerRef.current) return;
+    if (turnstileWidgetIdRef.current !== null) return;
+    const apiHandle = (window as WindowWithTurnstile).turnstile;
+    if (!apiHandle || typeof apiHandle.render !== 'function') return;
+    turnstileWidgetIdRef.current = apiHandle.render(turnstileContainerRef.current, {
+      sitekey: turnstileSiteKey,
+      action: 'login',
+      language: 'pt-BR',
+      callback: (token: string) => {
+        setTurnstileToken(token);
+        setTurnstileScriptError(false);
+        setError('');
+      },
+      'expired-callback': () => {
+        setTurnstileToken('');
+        setError('A verificação Turnstile expirou. Conclua o desafio novamente.');
+      },
+      'error-callback': () => {
+        setTurnstileToken('');
+        setError('Não foi possível validar o desafio Turnstile. Tente novamente.');
+      },
+    });
+  }, [turnstileEnabled, turnstileMisconfigured, turnstileSiteKey]);
+
+  useEffect(() => {
+    if (!turnstileEnabled || turnstileMisconfigured) return;
+    mountTurnstileWidget();
+    return () => {
+      const widgetId = turnstileWidgetIdRef.current;
+      const apiHandle = (window as WindowWithTurnstile).turnstile;
+      if (widgetId !== null && apiHandle && typeof apiHandle.remove === 'function') {
+        apiHandle.remove(widgetId);
+      }
+      turnstileWidgetIdRef.current = null;
+    };
+  }, [mountTurnstileWidget, turnstileEnabled, turnstileMisconfigured]);
+
+  const resetTurnstileWidget = useCallback(() => {
+    setTurnstileToken('');
+    const widgetId = turnstileWidgetIdRef.current;
+    const apiHandle = (window as WindowWithTurnstile).turnstile;
+    if (widgetId !== null && apiHandle && typeof apiHandle.reset === 'function') {
+      apiHandle.reset(widgetId);
+    }
+  }, []);
   return (
     <PublicMain className="login-layout">
+      {turnstileEnabled && !turnstileMisconfigured ? (
+        <Script
+          src={TURNSTILE_SCRIPT_URL}
+          strategy="afterInteractive"
+          nonce={turnstile?.nonce}
+          onLoad={mountTurnstileWidget}
+          onError={() => {
+            setTurnstileToken('');
+            setTurnstileScriptError(true);
+            setError('Não foi possível carregar a verificação de segurança Turnstile.');
+          }}
+        />
+      ) : null}
       <section className="login-story">
         <span className="brand"><ShieldCheck size={34} />Arkhe-Intra</span>
         <div>
@@ -65,13 +166,27 @@ export function LoginForm({ surfaceOverrides }: { surfaceOverrides?: SurfaceUrlO
         <p>Entre com a conta fornecida na configuração local.</p>
         <form onSubmit={async event => {
           event.preventDefault();
+          if (turnstileMisconfigured) {
+            setError('Verificação de segurança Turnstile obrigatória, mas a chave pública não está configurada.');
+            return;
+          }
+          if (turnstileEnabled && !turnstileToken) {
+            setError('Conclua a verificação de segurança Turnstile antes de entrar.');
+            return;
+          }
           setBusy(true);
           setError('');
           const form = new FormData(event.currentTarget);
           try {
-            const payload: { email: FormDataEntryValue | null; password: FormDataEntryValue | null; totpCode?: string } = {
+            const payload: {
+              email: FormDataEntryValue | null;
+              password: FormDataEntryValue | null;
+              totpCode?: string;
+              turnstileToken?: string;
+            } = {
               email: form.get('email'),
               password: form.get('password'),
+              ...(turnstileEnabled ? { turnstileToken } : {}),
             };
             if (totpRequired || totpCode.trim()) {
               payload.totpCode = totpCode.trim();
@@ -98,6 +213,9 @@ export function LoginForm({ surfaceOverrides }: { surfaceOverrides?: SurfaceUrlO
               setTotpRequired(true);
             }
             setError((err as Error).message);
+            if (turnstileEnabled) {
+              resetTurnstileWidget();
+            }
           } finally {
             setBusy(false);
           }
@@ -137,8 +255,29 @@ export function LoginForm({ surfaceOverrides }: { surfaceOverrides?: SurfaceUrlO
               <small>Informe o código de 6 ou 8 dígitos do seu aplicativo autenticador.</small>
             </label>
           ) : null}
+          {turnstileEnabled ? (
+            <div className="turnstile-block" aria-live="polite">
+              {turnstileMisconfigured ? (
+                <Notice error>
+                  Verificação de segurança Turnstile obrigatória, mas a chave pública não está configurada.
+                </Notice>
+              ) : (
+                <div
+                  ref={turnstileContainerRef}
+                  className="turnstile-widget"
+                  aria-label="Verificação de segurança Turnstile"
+                />
+              )}
+            </div>
+          ) : null}
           {error ? <Notice error>{error}</Notice> : null}
-          <button className="button" disabled={busy}>{busy ? 'Entrando…' : totpRequired ? 'Verificar 2FA e entrar' : 'Acessar ambiente'}<ArrowRight size={17} /></button>
+          <button
+            className="button"
+            disabled={busy || turnstileMisconfigured || turnstileScriptError || (turnstileEnabled && !turnstileToken)}
+          >
+            {busy ? 'Entrando…' : totpRequired ? 'Verificar 2FA e entrar' : 'Acessar ambiente'}
+            <ArrowRight size={17} />
+          </button>
         </form>
         <p><Link href="/recuperar">Recuperar senha ou chave de assinatura</Link></p>
         <p className="registration-entry">Recebeu um convite? <Link href="/registro">Registrar minha credencial <ArrowRight size={13} /></Link></p>

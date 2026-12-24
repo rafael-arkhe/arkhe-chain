@@ -10,6 +10,12 @@ import {
   getTotpStatus,
   listSecurityAlerts,
 } from './auth-security.mjs';
+import {
+  buildRateLimitHeaders,
+  checkApiRateLimit,
+  checkLoginAccountRateLimit,
+  verifyLoginTurnstile,
+} from './auth-protection.mjs';
 import { enterpriseState, savePersonas, previewEnterprise, commitEnterprise } from './enterprise.mjs';
 import { representationChallenge, recordRepresentation } from './enterprise-representation.mjs';
 import { billingAction, billingAlerts, billingInvoices, billingPlans, billingState, billingUsage, saveBillingAlerts, stripeWebhook } from './billing.mjs';
@@ -216,6 +222,18 @@ async function dispatch(request, segments = []) {
       return json({ status: ready ? 'ready' : 'not-ready' }, ready ? 200 : 503);
     }
     if (path === 'health' && method === 'GET') return json({ status: 'ok', service: 'arkhe-intra', authority: false });
+    const rateDecision = checkApiRateLimit({ request, path, method });
+    if (!rateDecision.allowed) {
+      return json(
+        {
+          error: rateDecision.message,
+          code: rateDecision.code,
+          retryAfterSeconds: rateDecision.retryAfterSeconds,
+        },
+        429,
+        buildRateLimitHeaders(rateDecision),
+      );
+    }
     if (path === 'registration/invitation' && method === 'POST') return json(inspectInvitation(await body(request)));
     if (path === 'registration' && method === 'POST') return json(await requestCredential(await body(request)), 202);
     if (path === 'recovery/inspect' && method === 'POST') return json(inspectRecovery(await body(request)));
@@ -224,6 +242,27 @@ async function dispatch(request, segments = []) {
       const data = await body(request);
       demand(typeof data.email === 'string' && data.email.length <= 254 && typeof data.password === 'string' && data.password.length <= 256, 400, 'Credenciais inválidas.');
       demand(data.totpCode === undefined || data.totpCode === null || (typeof data.totpCode === 'string' && data.totpCode.length <= 16), 400, 'Código 2FA (TOTP) inválido.');
+      const accountLimit = checkLoginAccountRateLimit(request, data.email);
+      if (!accountLimit.allowed) {
+        return json(
+          {
+            error: accountLimit.message,
+            code: accountLimit.code,
+            retryAfterSeconds: accountLimit.retryAfterSeconds,
+          },
+          429,
+          buildRateLimitHeaders(accountLimit),
+        );
+      }
+      const turnstileToken = typeof data.turnstileToken === 'string'
+        ? data.turnstileToken
+        : typeof data['cf-turnstile-response'] === 'string'
+          ? data['cf-turnstile-response']
+          : undefined;
+      const turnstile = await verifyLoginTurnstile(request, turnstileToken);
+      if (!turnstile.ok) {
+        return json({ error: turnstile.message, code: turnstile.code }, turnstile.status);
+      }
       const result = await login(data.email, data.password, {
         totpCode: typeof data.totpCode === 'string' ? data.totpCode : undefined,
         context: extractLoginContext(request),
@@ -459,7 +498,10 @@ async function dispatch(request, segments = []) {
       const payload = { error: error.message };
       if (typeof error.code === 'string' && error.code) payload.code = error.code;
       if (error.totpRequired === true) payload.totpRequired = true;
-      return json(payload, error.status);
+      const extraHeaders = error.status === 429
+        ? { 'Retry-After': String(Math.max(1, Number(error.retryAfterSeconds) || 900)) }
+        : {};
+      return json(payload, error.status, extraHeaders);
     }
     // Do not expose command stderr, filesystem paths, credentials or server stacks.
     // The outer request observer logs a bounded route and status only.
