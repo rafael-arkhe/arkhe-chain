@@ -1,0 +1,229 @@
+"""Testes consumidores e fail-closed para codecs do Evidence Graph F0.4 (`.gai`, `.og`, `.graphml`, `.dot`)."""
+
+from __future__ import annotations
+
+import json
+import unicodedata
+
+import pytest
+from arkhe_runtime.evidence_graph_codecs import (
+    EVIDENCE_GRAPH_SCHEMA_VERSION,
+    REASON_CONTROL_CHAR_FORBIDDEN,
+    REASON_DANGLING_EDGE_ENDPOINT,
+    REASON_DIGEST_MISMATCH,
+    REASON_DUPLICATE_EDGE_ID,
+    REASON_DUPLICATE_JSON_KEY,
+    REASON_DUPLICATE_NODE_ID,
+    REASON_INVALID_SCHEMA_VERSION,
+    REASON_MALFORMED_GAI,
+    REASON_MALFORMED_OG,
+    REASON_NON_FINITE_VALUE,
+    REASON_UNORDERED_OG,
+    REASON_UNSUPPORTED_FORMAT,
+    EvidenceEdge,
+    EvidenceGraph,
+    EvidenceGraphCodecError,
+    EvidenceGraphFormat,
+    EvidenceNode,
+    decode_evidence_graph,
+    decode_gai,
+    decode_og,
+    detect_format_from_filename,
+    encode_evidence_graph,
+    encode_gai,
+    encode_og,
+)
+
+DIGEST_A = "a" * 64
+DIGEST_B = "0x" + ("b" * 64)
+
+
+def _sample_evidence_graph() -> EvidenceGraph:
+    """Constrói um Evidence Graph F0.4 rico com Unicode, atributos tipados e ordem não trivial."""
+    node_b = EvidenceNode.create(
+        node_id="node-b-claim",
+        kind="claim",
+        label="Veredito epistêmico\ncom acentuação (ação)",
+        epistemic_state="LEMMA",
+        content_digest=DIGEST_B,
+        attributes={
+            "verified": True,
+            "confidence": 0.975,
+            "seed_count": 5,
+            "note": 'linha1\tvalor "citado" \\ barra',
+        },
+    )
+    node_a = EvidenceNode.create(
+        node_id="node-a-receipt",
+        kind="receipt",
+        label="Recibo AFiR #1",
+        epistemic_state="PROOF",
+        content_digest=DIGEST_A,
+        attributes={"mmr_leaf": 42, "zero_norm": -0.0},
+    )
+    edge_1 = EvidenceEdge.create(
+        edge_id="edge-001",
+        source="node-a-receipt",
+        target="node-b-claim",
+        relation="supports",
+        weight=1.0,
+        attributes={"strict": True, "layer": "L2"},
+    )
+    return EvidenceGraph.create(
+        graph_id="evgraph-f0-4-audit-01",
+        nodes=(node_b, node_a),
+        edges=(edge_1,),
+        directed=True,
+        metadata={"stage": "F0.4", "deterministic": True, "revision": 1},
+    )
+
+
+def test_gai_og_roundtrip_consumer() -> None:
+    """Teste consumidor: round-trip determinístico e equivalência cruzada `.gai` <-> `.og`."""
+    graph = _sample_evidence_graph()
+    expected_digest = graph.canonical_digest()
+
+    assert detect_format_from_filename("snapshot.gai") is EvidenceGraphFormat.GAI
+    assert detect_format_from_filename("snapshot.og") is EvidenceGraphFormat.OG
+
+    # Round-trip .gai (byte-a-byte determinístico)
+    gai_payload = encode_evidence_graph(graph, EvidenceGraphFormat.GAI)
+    gai_decoded = decode_evidence_graph(gai_payload, "gai")
+    assert gai_decoded == graph
+    assert gai_decoded.canonical_digest() == expected_digest
+    assert encode_gai(gai_decoded) == gai_payload
+    assert decode_gai(gai_payload.encode("utf-8")) == graph
+
+    # Round-trip .og (byte-a-byte determinístico)
+    og_payload = encode_evidence_graph(graph, EvidenceGraphFormat.OG)
+    og_decoded = decode_evidence_graph(og_payload, ".og")
+    assert og_decoded == graph
+    assert og_decoded.canonical_digest() == expected_digest
+    assert encode_og(og_decoded) == og_payload
+    assert decode_og(og_payload.encode("utf-8")) == graph
+
+    # Equivalência cruzada entre .gai e .og e invariância de ordem de entrada
+    reordered = EvidenceGraph.create(
+        graph_id="evgraph-f0-4-audit-01",
+        nodes=tuple(reversed(graph.nodes)),
+        edges=graph.edges,
+        directed=True,
+        metadata={"revision": 1, "deterministic": True, "stage": "F0.4"},
+    )
+    assert encode_gai(reordered) == gai_payload
+    assert encode_og(reordered) == og_payload
+    assert decode_og(encode_og(gai_decoded)) == decode_gai(encode_gai(og_decoded))
+
+    # Normalização NFC: NFD e NFC produzem o mesmo digest e a mesma serialização
+    nfd_label = unicodedata.normalize("NFD", "Verificação")
+    nfc_label = unicodedata.normalize("NFC", "Verificação")
+    g_nfd = EvidenceGraph.create(
+        graph_id="nfc-check",
+        nodes=(EvidenceNode.create(node_id="n1", kind="claim", label=nfd_label),),
+    )
+    g_nfc = EvidenceGraph.create(
+        graph_id="nfc-check",
+        nodes=(EvidenceNode.create(node_id="n1", kind="claim", label=nfc_label),),
+    )
+    assert g_nfd.canonical_digest() == g_nfc.canonical_digest()
+    assert encode_gai(g_nfd) == encode_gai(g_nfc)
+    assert encode_og(g_nfd) == encode_og(g_nfc)
+
+
+def test_evidence_graph_model_fail_closed_invariants() -> None:
+    """Valida invariantes estruturais fail-closed do Evidence Graph F0.4."""
+    n1 = EvidenceNode.create(node_id="n1", kind="receipt")
+
+    with pytest.raises(EvidenceGraphCodecError) as exc_dup_node:
+        EvidenceGraph.create(graph_id="g1", nodes=(n1, n1))
+    assert exc_dup_node.value.reason == REASON_DUPLICATE_NODE_ID
+
+    e1 = EvidenceEdge.create(edge_id="e1", source="n1", target="n1", relation="self")
+    with pytest.raises(EvidenceGraphCodecError) as exc_dup_edge:
+        EvidenceGraph.create(graph_id="g1", nodes=(n1,), edges=(e1, e1))
+    assert exc_dup_edge.value.reason == REASON_DUPLICATE_EDGE_ID
+
+    dangling = EvidenceEdge.create(edge_id="e2", source="n1", target="missing", relation="supports")
+    with pytest.raises(EvidenceGraphCodecError) as exc_dangling:
+        EvidenceGraph.create(graph_id="g1", nodes=(n1,), edges=(dangling,))
+    assert exc_dangling.value.reason == REASON_DANGLING_EDGE_ENDPOINT
+
+    with pytest.raises(EvidenceGraphCodecError) as exc_nan:
+        EvidenceNode.create(node_id="n1", kind="receipt", attributes={"score": float("nan")})
+    assert exc_nan.value.reason == REASON_NON_FINITE_VALUE
+
+    with pytest.raises(EvidenceGraphCodecError) as exc_ctrl:
+        EvidenceNode.create(node_id="n1\x00evil", kind="receipt")
+    assert exc_ctrl.value.reason == REASON_CONTROL_CHAR_FORBIDDEN
+
+    with pytest.raises(EvidenceGraphCodecError) as exc_ext:
+        detect_format_from_filename("graph.yaml")
+    assert exc_ext.value.reason == REASON_UNSUPPORTED_FORMAT
+
+
+def test_gai_codec_fail_closed_on_tampering_and_malformed_input() -> None:
+    """`.gai` rejeita adulteração de digest, chave duplicada, schema incorreto e JSON inválido."""
+    graph = _sample_evidence_graph()
+    raw = encode_gai(graph)
+
+    # Adulteração de 1 caractere no rótulo sem recalcular digest
+    tampered = raw.replace("Recibo AFiR #1", "Recibo AFiR #2")
+    with pytest.raises(EvidenceGraphCodecError) as exc_digest:
+        decode_gai(tampered)
+    assert exc_digest.value.reason == REASON_DIGEST_MISMATCH
+
+    # Chave JSON duplicada
+    dup_json = '{"format":"gai","format":"gai","format_version":"1"}'
+    with pytest.raises(EvidenceGraphCodecError) as exc_dup:
+        decode_gai(dup_json)
+    assert exc_dup.value.reason == REASON_DUPLICATE_JSON_KEY
+
+    # Versão de schema inválida
+    env = json.loads(raw)
+    env["schema_version"] = "arkhe.evidence_graph.legacy.v0"
+    with pytest.raises(EvidenceGraphCodecError) as exc_schema:
+        decode_gai(json.dumps(env))
+    assert exc_schema.value.reason == REASON_INVALID_SCHEMA_VERSION
+
+    # Envelope com chave extra
+    env_extra = json.loads(raw)
+    env_extra["schema_version"] = EVIDENCE_GRAPH_SCHEMA_VERSION
+    env_extra["unexpected"] = True
+    with pytest.raises(EvidenceGraphCodecError) as exc_extra:
+        decode_gai(json.dumps(env_extra))
+    assert exc_extra.value.reason == REASON_MALFORMED_GAI
+
+
+def test_og_codec_fail_closed_on_tampering_and_ordering_violations() -> None:
+    """`.og` rejeita linhas fora de ordem, digest adulterado, truncamento e lixo após END."""
+    graph = _sample_evidence_graph()
+    raw = encode_og(graph)
+    lines = raw.splitlines()
+
+    # Trocar ordem dos dois nós (viola ordenação canônica)
+    n_indices = [i for i, line in enumerate(lines) if line.startswith("N\t")]
+    assert len(n_indices) == 2
+    swapped = list(lines)
+    swapped[n_indices[0]], swapped[n_indices[1]] = swapped[n_indices[1]], swapped[n_indices[0]]
+    with pytest.raises(EvidenceGraphCodecError) as exc_order:
+        decode_og("\n".join(swapped) + "\n")
+    assert exc_order.value.reason == REASON_UNORDERED_OG
+
+    # Adulteração de digest no rodapé END
+    bad_footer = list(lines)
+    parts = bad_footer[-1].split("\t")
+    parts[-1] = "0" * 64
+    bad_footer[-1] = "\t".join(parts)
+    with pytest.raises(EvidenceGraphCodecError) as exc_digest:
+        decode_og("\n".join(bad_footer) + "\n")
+    assert exc_digest.value.reason == REASON_DIGEST_MISMATCH
+
+    # Truncamento (sem END)
+    with pytest.raises(EvidenceGraphCodecError) as exc_trunc:
+        decode_og("\n".join(lines[:-1]) + "\n")
+    assert exc_trunc.value.reason == REASON_MALFORMED_OG
+
+    # Conteúdo extra após END
+    with pytest.raises(EvidenceGraphCodecError) as exc_extra:
+        decode_og(raw + 'N\t"extra"\n')
+    assert exc_extra.value.reason == REASON_MALFORMED_OG

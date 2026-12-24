@@ -15,6 +15,7 @@ Módulo estritamente stdlib-only (sem dependências externas de runtime).
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import math
 import re
@@ -673,32 +674,410 @@ class EvidenceGraphCodec(Protocol):
         ...
 
 
+_PLAIN_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _ensure_bounded_text(raw: str | bytes, *, format_label: str) -> str:
+    """Valida limites de tamanho, UTF-8 estrito e ausência de byte NUL em modo fail-closed."""
+    if isinstance(raw, bytes):
+        if len(raw) > MAX_CODEC_BYTES:
+            raise EvidenceGraphCodecError(
+                f"Payload {format_label} excede o limite máximo de {MAX_CODEC_BYTES} bytes.",
+                reason=REASON_PAYLOAD_TOO_LARGE,
+            )
+        try:
+            text = raw.decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise EvidenceGraphCodecError(
+                f"Payload {format_label} não é UTF-8 válido: {exc}.",
+                reason=REASON_INVALID_UTF8,
+            ) from exc
+    elif isinstance(raw, str):
+        raw_bytes = raw.encode("utf-8")
+        if len(raw_bytes) > MAX_CODEC_BYTES:
+            raise EvidenceGraphCodecError(
+                f"Payload {format_label} excede o limite máximo de {MAX_CODEC_BYTES} bytes.",
+                reason=REASON_PAYLOAD_TOO_LARGE,
+            )
+        text = raw
+    else:
+        raise EvidenceGraphCodecError(
+            f"Payload {format_label} deve ser str ou bytes, recebido {type(raw).__name__}.",
+            reason=REASON_INVALID_MODEL,
+        )
+    if "\x00" in text:
+        raise EvidenceGraphCodecError(
+            f"Payload {format_label} contém byte NUL proibido.",
+            reason=REASON_CONTROL_CHAR_FORBIDDEN,
+        )
+    return text
+
+
+def _loads_strict_json(text: str, *, error_reason: str) -> Any:
+    """Decodifica JSON rejeitando chaves duplicadas e constantes não finitas (`NaN`/`Infinity`)."""
+
+    def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in obj:
+                raise EvidenceGraphCodecError(
+                    f"Chave JSON duplicada detectada: {k!r}.",
+                    reason=REASON_DUPLICATE_JSON_KEY,
+                )
+            obj[k] = v
+        return obj
+
+    def _reject_non_finite(token: str) -> Any:
+        raise EvidenceGraphCodecError(
+            f"Constante numérica JSON não finita proibida: {token!r}.",
+            reason=REASON_NON_FINITE_VALUE,
+        )
+
+    try:
+        return json.loads(
+            text,
+            object_pairs_hook=_reject_duplicate_keys,
+            parse_constant=_reject_non_finite,
+        )
+    except EvidenceGraphCodecError:
+        raise
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise EvidenceGraphCodecError(
+            f"JSON malformado: {exc}.",
+            reason=error_reason,
+        ) from exc
+
+
+def _validate_plain_sha256_hex(value: Any, *, field_name: str) -> str:
+    """Valida digest SHA-256 hexadecimal canônico (64 hex minúsculos, sem prefixo `0x`)."""
+    if not isinstance(value, str) or not _PLAIN_HEX64_RE.fullmatch(value):
+        raise EvidenceGraphCodecError(
+            f"Campo '{field_name}' deve ser SHA-256 hexadecimal de 64 dígitos minúsculos.",
+            reason=REASON_INVALID_DIGEST_FORMAT,
+        )
+    return value
+
+
+def _require_evidence_graph(graph: Any) -> EvidenceGraph:
+    if not isinstance(graph, EvidenceGraph):
+        raise EvidenceGraphCodecError(
+            f"Esperado EvidenceGraph, recebido {type(graph).__name__}.",
+            reason=REASON_INVALID_MODEL,
+        )
+    return graph
+
+
 def encode_gai(graph: EvidenceGraph) -> str:
     """Serializa `EvidenceGraph` para o formato canônico `.gai`."""
-    raise EvidenceGraphCodecError(
-        "Codec .gai ainda não implementado.", reason=REASON_NOT_IMPLEMENTED
-    )
+    g = _require_evidence_graph(graph)
+    envelope = {
+        "canonical_digest": g.canonical_digest(),
+        "format": EvidenceGraphFormat.GAI.value,
+        "format_version": "1",
+        "graph": g.to_canonical_dict(),
+        "schema_version": g.schema_version,
+    }
+    return _canonical_json_bytes(envelope).decode("utf-8") + "\n"
 
 
 def decode_gai(raw: str | bytes) -> EvidenceGraph:
-    """Desserializa payload `.gai` em modo fail-closed."""
-    raise EvidenceGraphCodecError(
-        "Codec .gai ainda não implementado.", reason=REASON_NOT_IMPLEMENTED
+    """Desserializa payload `.gai` em modo fail-closed verificando schema e digest."""
+    text = _ensure_bounded_text(raw, format_label=".gai")
+    envelope = _loads_strict_json(text, error_reason=REASON_MALFORMED_GAI)
+    if not isinstance(envelope, Mapping):
+        raise EvidenceGraphCodecError(
+            "Envelope .gai deve ser um objeto JSON.",
+            reason=REASON_MALFORMED_GAI,
+        )
+    expected_keys = {"canonical_digest", "format", "format_version", "graph", "schema_version"}
+    if set(envelope.keys()) != expected_keys:
+        raise EvidenceGraphCodecError(
+            "Envelope .gai possui chaves ausentes ou desconhecidas.",
+            reason=REASON_MALFORMED_GAI,
+        )
+    if envelope["format"] != EvidenceGraphFormat.GAI.value:
+        raise EvidenceGraphCodecError(
+            f"Formato inválido no envelope .gai: {envelope['format']!r}.",
+            reason=REASON_MALFORMED_GAI,
+        )
+    if envelope["format_version"] != "1":
+        raise EvidenceGraphCodecError(
+            f"Versão de formato .gai não suportada: {envelope['format_version']!r}.",
+            reason=REASON_MALFORMED_GAI,
+        )
+    if envelope["schema_version"] != EVIDENCE_GRAPH_SCHEMA_VERSION:
+        raise EvidenceGraphCodecError(
+            f"Versão de schema .gai inválida: {envelope['schema_version']!r}.",
+            reason=REASON_INVALID_SCHEMA_VERSION,
+        )
+    declared_digest = _validate_plain_sha256_hex(
+        envelope["canonical_digest"], field_name="gai.canonical_digest"
     )
+    graph = EvidenceGraph.from_canonical_dict(envelope["graph"])
+    computed_digest = graph.canonical_digest()
+    if not hmac.compare_digest(computed_digest, declared_digest):
+        raise EvidenceGraphCodecError(
+            "Digest canônico do envelope .gai diverge do grafo decodificado.",
+            reason=REASON_DIGEST_MISMATCH,
+        )
+    return graph
+
+
+def _og_token(value: Any) -> str:
+    """Codifica um campo `.og` como token JSON canônico em linha única."""
+    return _canonical_json_bytes(value).decode("utf-8")
 
 
 def encode_og(graph: EvidenceGraph) -> str:
     """Serializa `EvidenceGraph` para o formato ordenado canônico `.og`."""
-    raise EvidenceGraphCodecError(
-        "Codec .og ainda não implementado.", reason=REASON_NOT_IMPLEMENTED
-    )
+    g = _require_evidence_graph(graph)
+    digest = g.canonical_digest()
+    lines: list[str] = [
+        f"OG1\t{g.schema_version}\t{_og_token(g.graph_id)}\t"
+        f"{'true' if g.directed else 'false'}\t{digest}"
+    ]
+    for key, val in g.metadata:
+        lines.append(f"M\t{_og_token(key)}\t{_og_token(val)}")
+    for node in g.nodes:
+        lines.append(
+            "N\t"
+            f"{_og_token(node.node_id)}\t"
+            f"{_og_token(node.kind)}\t"
+            f"{_og_token(node.label)}\t"
+            f"{_og_token(node.epistemic_state)}\t"
+            f"{_og_token(node.content_digest)}\t"
+            f"{_og_token(dict(node.attributes))}"
+        )
+    for edge in g.edges:
+        lines.append(
+            "E\t"
+            f"{_og_token(edge.edge_id)}\t"
+            f"{_og_token(edge.source)}\t"
+            f"{_og_token(edge.target)}\t"
+            f"{_og_token(edge.relation)}\t"
+            f"{_og_token(edge.weight)}\t"
+            f"{_og_token(dict(edge.attributes))}"
+        )
+    lines.append(f"END\t{len(g.nodes)}\t{len(g.edges)}\t{digest}")
+    return "\n".join(lines) + "\n"
 
 
 def decode_og(raw: str | bytes) -> EvidenceGraph:
-    """Desserializa payload `.og` em modo fail-closed."""
-    raise EvidenceGraphCodecError(
-        "Codec .og ainda não implementado.", reason=REASON_NOT_IMPLEMENTED
+    """Desserializa payload `.og` em modo fail-closed verificando ordem canônica e digest."""
+    text = _ensure_bounded_text(raw, format_label=".og")
+    lines = text.splitlines()
+    if len(lines) < 2:
+        raise EvidenceGraphCodecError(
+            "Payload .og deve conter ao menos cabeçalho OG1 e rodapé END.",
+            reason=REASON_MALFORMED_OG,
+        )
+
+    header_parts = lines[0].split("\t")
+    if len(header_parts) != 5 or header_parts[0] != "OG1":
+        raise EvidenceGraphCodecError(
+            "Cabeçalho .og inválido: esperado 'OG1\\t<schema>\\t<graph_id>\\t<directed>\\t<digest>'.",
+            reason=REASON_MALFORMED_OG,
+        )
+    schema_version = header_parts[1]
+    if schema_version != EVIDENCE_GRAPH_SCHEMA_VERSION:
+        raise EvidenceGraphCodecError(
+            f"Versão de schema .og inválida: {schema_version!r}.",
+            reason=REASON_INVALID_SCHEMA_VERSION,
+        )
+    graph_id = _loads_strict_json(header_parts[2], error_reason=REASON_MALFORMED_OG)
+    directed_token = header_parts[3]
+    if directed_token not in ("true", "false"):
+        raise EvidenceGraphCodecError(
+            f"Flag 'directed' inválida no cabeçalho .og: {directed_token!r}.",
+            reason=REASON_MALFORMED_OG,
+        )
+    directed = directed_token == "true"
+    header_digest = _validate_plain_sha256_hex(header_parts[4], field_name="og.header_digest")
+
+    section_rank = 0  # 0=M, 1=N, 2=E, 3=END
+    metadata: list[tuple[str, ScalarAttribute]] = []
+    nodes: list[EvidenceNode] = []
+    edges: list[EvidenceEdge] = []
+    prev_meta_key: str | None = None
+    prev_node_id: str | None = None
+    prev_edge_key: tuple[str, str, str, str] | None = None
+    saw_end = False
+
+    for line_no, line in enumerate(lines[1:], start=2):
+        if saw_end:
+            raise EvidenceGraphCodecError(
+                f"Conteúdo inesperado após rodapé END na linha {line_no} do arquivo .og.",
+                reason=REASON_MALFORMED_OG,
+            )
+        if not line:
+            raise EvidenceGraphCodecError(
+                f"Linha vazia proibida na linha {line_no} do arquivo .og.",
+                reason=REASON_MALFORMED_OG,
+            )
+        parts = line.split("\t")
+        tag = parts[0]
+
+        if tag == "M":
+            if section_rank > 0:
+                raise EvidenceGraphCodecError(
+                    f"Registro M fora de ordem na linha {line_no} do arquivo .og.",
+                    reason=REASON_UNORDERED_OG,
+                )
+            if len(parts) != 3:
+                raise EvidenceGraphCodecError(
+                    f"Registro M inválido na linha {line_no} do arquivo .og.",
+                    reason=REASON_MALFORMED_OG,
+                )
+            key = _loads_strict_json(parts[1], error_reason=REASON_MALFORMED_OG)
+            val = _loads_strict_json(parts[2], error_reason=REASON_MALFORMED_OG)
+            if not isinstance(key, str):
+                raise EvidenceGraphCodecError(
+                    f"Chave de metadado inválida na linha {line_no} do arquivo .og.",
+                    reason=REASON_MALFORMED_OG,
+                )
+            nfc_key = unicodedata.normalize("NFC", key)
+            if prev_meta_key is not None and nfc_key <= prev_meta_key:
+                raise EvidenceGraphCodecError(
+                    f"Metadados .og fora de ordem canônica na linha {line_no} ('{nfc_key}').",
+                    reason=REASON_UNORDERED_OG,
+                )
+            prev_meta_key = nfc_key
+            metadata.append((key, val))
+
+        elif tag == "N":
+            if section_rank > 1:
+                raise EvidenceGraphCodecError(
+                    f"Registro N fora de ordem na linha {line_no} do arquivo .og.",
+                    reason=REASON_UNORDERED_OG,
+                )
+            section_rank = 1
+            if len(parts) != 7:
+                raise EvidenceGraphCodecError(
+                    f"Registro N inválido na linha {line_no} do arquivo .og.",
+                    reason=REASON_MALFORMED_OG,
+                )
+            node_id = _loads_strict_json(parts[1], error_reason=REASON_MALFORMED_OG)
+            kind = _loads_strict_json(parts[2], error_reason=REASON_MALFORMED_OG)
+            label = _loads_strict_json(parts[3], error_reason=REASON_MALFORMED_OG)
+            epistemic_state = _loads_strict_json(parts[4], error_reason=REASON_MALFORMED_OG)
+            content_digest = _loads_strict_json(parts[5], error_reason=REASON_MALFORMED_OG)
+            raw_attrs = _loads_strict_json(parts[6], error_reason=REASON_MALFORMED_OG)
+            if not isinstance(raw_attrs, Mapping):
+                raise EvidenceGraphCodecError(
+                    f"Atributos do nó inválidos na linha {line_no} do arquivo .og.",
+                    reason=REASON_MALFORMED_OG,
+                )
+            node = EvidenceNode.create(
+                node_id=node_id,
+                kind=kind,
+                label=label,
+                epistemic_state=epistemic_state,
+                content_digest=content_digest,
+                attributes=raw_attrs,
+            )
+            if prev_node_id is not None and node.node_id <= prev_node_id:
+                raise EvidenceGraphCodecError(
+                    f"Nós .og fora de ordem canônica na linha {line_no} ('{node.node_id}').",
+                    reason=REASON_UNORDERED_OG,
+                )
+            prev_node_id = node.node_id
+            nodes.append(node)
+
+        elif tag == "E":
+            if section_rank > 2:
+                raise EvidenceGraphCodecError(
+                    f"Registro E fora de ordem na linha {line_no} do arquivo .og.",
+                    reason=REASON_UNORDERED_OG,
+                )
+            section_rank = 2
+            if len(parts) != 7:
+                raise EvidenceGraphCodecError(
+                    f"Registro E inválido na linha {line_no} do arquivo .og.",
+                    reason=REASON_MALFORMED_OG,
+                )
+            edge_id = _loads_strict_json(parts[1], error_reason=REASON_MALFORMED_OG)
+            source = _loads_strict_json(parts[2], error_reason=REASON_MALFORMED_OG)
+            target = _loads_strict_json(parts[3], error_reason=REASON_MALFORMED_OG)
+            relation = _loads_strict_json(parts[4], error_reason=REASON_MALFORMED_OG)
+            weight = _loads_strict_json(parts[5], error_reason=REASON_MALFORMED_OG)
+            raw_attrs = _loads_strict_json(parts[6], error_reason=REASON_MALFORMED_OG)
+            if not isinstance(raw_attrs, Mapping):
+                raise EvidenceGraphCodecError(
+                    f"Atributos da aresta inválidos na linha {line_no} do arquivo .og.",
+                    reason=REASON_MALFORMED_OG,
+                )
+            edge = EvidenceEdge.create(
+                edge_id=edge_id,
+                source=source,
+                target=target,
+                relation=relation,
+                weight=weight,
+                attributes=raw_attrs,
+            )
+            edge_key = (edge.edge_id, edge.source, edge.target, edge.relation)
+            if prev_edge_key is not None and edge_key <= prev_edge_key:
+                raise EvidenceGraphCodecError(
+                    f"Arestas .og fora de ordem canônica na linha {line_no} ('{edge.edge_id}').",
+                    reason=REASON_UNORDERED_OG,
+                )
+            prev_edge_key = edge_key
+            edges.append(edge)
+
+        elif tag == "END":
+            section_rank = 3
+            if len(parts) != 4:
+                raise EvidenceGraphCodecError(
+                    f"Rodapé END inválido na linha {line_no} do arquivo .og.",
+                    reason=REASON_MALFORMED_OG,
+                )
+            try:
+                declared_nodes = int(parts[1])
+                declared_edges = int(parts[2])
+            except ValueError as exc:
+                raise EvidenceGraphCodecError(
+                    f"Contagens inválidas no rodapé END na linha {line_no} do arquivo .og.",
+                    reason=REASON_MALFORMED_OG,
+                ) from exc
+            footer_digest = _validate_plain_sha256_hex(parts[3], field_name="og.footer_digest")
+            if declared_nodes != len(nodes) or declared_edges != len(edges):
+                raise EvidenceGraphCodecError(
+                    "Contagem de nós/arestas no rodapé END diverge do conteúdo do arquivo .og.",
+                    reason=REASON_MALFORMED_OG,
+                )
+            if not hmac.compare_digest(header_digest, footer_digest):
+                raise EvidenceGraphCodecError(
+                    "Digest do rodapé END diverge do cabeçalho OG1.",
+                    reason=REASON_DIGEST_MISMATCH,
+                )
+            saw_end = True
+
+        else:
+            raise EvidenceGraphCodecError(
+                f"Tipo de registro desconhecido '{tag}' na linha {line_no} do arquivo .og.",
+                reason=REASON_MALFORMED_OG,
+            )
+
+    if not saw_end:
+        raise EvidenceGraphCodecError(
+            "Arquivo .og truncado: rodapé END ausente.",
+            reason=REASON_MALFORMED_OG,
+        )
+
+    graph = EvidenceGraph(
+        graph_id=graph_id,
+        nodes=tuple(nodes),
+        edges=tuple(edges),
+        directed=directed,
+        schema_version=schema_version,
+        metadata=tuple(metadata),
     )
+    computed_digest = graph.canonical_digest()
+    if not hmac.compare_digest(computed_digest, header_digest):
+        raise EvidenceGraphCodecError(
+            "Digest canônico do arquivo .og diverge do grafo decodificado.",
+            reason=REASON_DIGEST_MISMATCH,
+        )
+    return graph
 
 
 def encode_graphml(graph: EvidenceGraph) -> str:
