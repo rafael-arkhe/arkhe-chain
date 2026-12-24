@@ -520,6 +520,7 @@ enum GenericTaskKind {
     VerifyPlanCandidate,
     VerifyAffineCandidate,
     AcalAblation,
+    AsmWorkingMemory,
     ShadowRsi,
     RagGrounding,
     CalibrationCohort,
@@ -551,6 +552,14 @@ impl GenericTaskKind {
             && payload.get("seed_count").is_some()
         {
             return Self::AcalAblation;
+        }
+        if payload
+            .get("asm_benchmark")
+            .and_then(Value::as_str)
+            .is_some()
+            && payload.get("events").and_then(Value::as_array).is_some()
+        {
+            return Self::AsmWorkingMemory;
         }
         if payload.get("cases").and_then(Value::as_array).is_some() {
             return Self::ShadowRsi;
@@ -785,6 +794,7 @@ impl EvalTaskExecutor for DefaultEvalTaskExecutor {
             GenericTaskKind::VerifyAffineCandidate => verify_affine_candidate(payload),
             GenericTaskKind::VerifyPlanCandidate => verify_plan_candidate(payload),
             GenericTaskKind::AcalAblation
+            | GenericTaskKind::AsmWorkingMemory
             | GenericTaskKind::ShadowRsi
             | GenericTaskKind::RagGrounding
             | GenericTaskKind::CalibrationCohort
@@ -1648,6 +1658,176 @@ impl DefaultEvalTaskExecutor {
                     ece_bps: report.ece_bps,
                     calibration_status,
                     seed_compute_accounting,
+                })
+            }
+            GenericTaskKind::AsmWorkingMemory => {
+                let max_active_slots = case["max_active_slots"].as_u64().unwrap_or(4) as usize;
+                let uncertainty_threshold_bps =
+                    case["uncertainty_threshold_bps"].as_u64().unwrap_or(4000) as i64;
+                let events = case["events"]
+                    .as_array()
+                    .ok_or_else(|| format!("invalid asm_working_memory events in {case_id}"))?;
+
+                // (salience_bps, uncertainty_bps, uncertain_held, step_created)
+                let mut active: BTreeMap<String, (i64, i64, bool, usize)> = BTreeMap::new();
+                let mut retired_archive: Vec<String> = Vec::new();
+                let mut candidate_act_receipts: Vec<String> = Vec::new();
+
+                for (idx, ev) in events.iter().enumerate() {
+                    let step_idx = idx + 1;
+                    let op = ev["op"].as_str().unwrap_or("");
+                    match op {
+                        "retain" => {
+                            let key = ev["state_key"]
+                                .as_str()
+                                .ok_or_else(|| format!("missing state_key in {case_id}"))?
+                                .to_owned();
+                            let salience = ev["salience_bps"].as_i64().unwrap_or(5000);
+                            let uncertainty = ev["uncertainty_bps"].as_i64().unwrap_or(0);
+                            let uncertain_held = uncertainty >= uncertainty_threshold_bps;
+                            let created = active.get(&key).map(|v| v.3).unwrap_or(step_idx);
+                            active.insert(
+                                key.clone(),
+                                (salience, uncertainty, uncertain_held, created),
+                            );
+                            let receipt = Digest32::blake3(
+                                b"AKG:BENCH:ASM:ACT:v1\0",
+                                format!(
+                                    "{case_id}:{step_idx}:retain:{key}:{salience}:{uncertainty}"
+                                )
+                                .as_bytes(),
+                            )
+                            .to_hex();
+                            candidate_act_receipts.push(receipt);
+                        }
+                        "retropropagate" => {
+                            let key = ev["state_key"]
+                                .as_str()
+                                .ok_or_else(|| format!("missing state_key in {case_id}"))?
+                                .to_owned();
+                            let cue_id = ev["cue_id"].as_str().unwrap_or("cue");
+                            let delta = ev["delta_salience_bps"].as_i64().unwrap_or(0);
+                            let entry = active
+                                .get_mut(&key)
+                                .ok_or_else(|| format!("asm state {key} not found in {case_id}"))?;
+                            entry.0 = (entry.0 + delta).clamp(0, 10_000);
+                            if let Some(res_unc) = ev["resolved_uncertainty_bps"].as_i64() {
+                                entry.1 = res_unc.clamp(0, 10_000);
+                                entry.2 = entry.1 >= uncertainty_threshold_bps;
+                            }
+                            let receipt = Digest32::blake3(
+                                b"AKG:BENCH:ASM:ACT:v1\0",
+                                format!(
+                                    "{case_id}:{step_idx}:promote_relevance:{key}:{cue_id}:{}",
+                                    entry.0
+                                )
+                                .as_bytes(),
+                            )
+                            .to_hex();
+                            candidate_act_receipts.push(receipt);
+                        }
+                        "retire" => {
+                            let key = ev["state_key"]
+                                .as_str()
+                                .ok_or_else(|| format!("missing state_key in {case_id}"))?
+                                .to_owned();
+                            let reason = ev["reason"].as_str().unwrap_or("benchmark_retire");
+                            if active.remove(&key).is_none() {
+                                return Err(format!("asm state {key} not active in {case_id}"));
+                            }
+                            retired_archive.push(key.clone());
+                            let receipt = Digest32::blake3(
+                                b"AKG:BENCH:ASM:ACT:v1\0",
+                                format!("{case_id}:{step_idx}:retire:{key}:{reason}").as_bytes(),
+                            )
+                            .to_hex();
+                            candidate_act_receipts.push(receipt);
+                        }
+                        "enforce_capacity" => {
+                            while active.len() > max_active_slots {
+                                let victim = active
+                                    .iter()
+                                    .min_by_key(|(k, v)| (u8::from(v.2), v.0, v.3, (*k).clone()))
+                                    .map(|(k, _)| k.clone())
+                                    .ok_or_else(|| format!("empty active set in {case_id}"))?;
+                                active.remove(&victim);
+                                retired_archive.push(victim.clone());
+                                let receipt = Digest32::blake3(
+                                    b"AKG:BENCH:ASM:ACT:v1\0",
+                                    format!(
+                                        "{case_id}:{step_idx}:retire:{victim}:capacity_pressure"
+                                    )
+                                    .as_bytes(),
+                                )
+                                .to_hex();
+                                candidate_act_receipts.push(receipt);
+                            }
+                        }
+                        other => {
+                            return Err(format!("unknown asm op {other} in {case_id}"));
+                        }
+                    }
+                }
+
+                let active_keys: Vec<String> = active.keys().cloned().collect();
+                let mut retired_keys = retired_archive.clone();
+                retired_keys.sort();
+
+                let mut passed = candidate_act_receipts.len() >= events.len()
+                    && active.len() <= max_active_slots;
+                if let Some(exp_active) = case["expected_active_keys"].as_array() {
+                    let mut exp: Vec<String> = exp_active
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect();
+                    exp.sort();
+                    passed &= active_keys == exp;
+                }
+                if let Some(exp_retired) = case["expected_retired_keys"].as_array() {
+                    let mut exp: Vec<String> = exp_retired
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect();
+                    exp.sort();
+                    passed &= retired_keys == exp;
+                }
+                if let Some(pkey) = case["expected_promoted_key"].as_str() {
+                    let min_sal = case["expected_min_salience_bps"].as_i64().unwrap_or(0);
+                    passed &= active.get(pkey).map(|v| v.0 >= min_sal).unwrap_or(false);
+                }
+                if let Some(exp_cnt) = case["expected_preserved_archive_count"].as_u64() {
+                    passed &= retired_archive.len() == exp_cnt as usize;
+                }
+
+                let details = json!({
+                    "asm_benchmark": case["asm_benchmark"],
+                    "active_keys": active_keys,
+                    "retired_keys": retired_keys,
+                    "candidate_act_count": candidate_act_receipts.len(),
+                    "retired_archive_count": retired_archive.len(),
+                    "tau_status": "DERIVADO",
+                });
+                let details_bytes = serde_json::to_vec(&details).map_err(|e| e.to_string())?;
+                let output_digest = Digest32::blake3(b"AKG:BENCH:ASM:OUT:v1\0", &details_bytes);
+                let worker_record_digest = Digest32::blake3(
+                    b"AKG:BENCH:ASM:WER:v1\0",
+                    format!("{case_id}:{passed}:{}", output_digest.to_hex()).as_bytes(),
+                );
+                Ok(CaseResult {
+                    suite_version,
+                    case_id,
+                    domain,
+                    engine_id: "arkhe-agent/asm-working-memory/v1".into(),
+                    capability_tier: tier,
+                    passed,
+                    score_bps: if passed { 10_000 } else { 0 },
+                    output_digest,
+                    worker_record_digest,
+                    details,
+                    brier_score_ppm: None,
+                    ece_bps: None,
+                    calibration_status: None,
+                    seed_compute_accounting: Vec::new(),
                 })
             }
             GenericTaskKind::VerifyAffineCandidate
