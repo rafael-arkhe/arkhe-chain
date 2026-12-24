@@ -2906,6 +2906,81 @@ test('arkhe-intra core workflows provide inline retry recovery via QueryPanelSta
   );
 });
 
+test('arkhe-intra governance surfaces provide inline retry recovery via QueryPanelState', () => {
+  const countQueryPanelStateBlocks = (source, queryName) => {
+    const escaped = queryName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const block = `(?:(?!<QueryPanelState\\b)[\\s\\S])*?`;
+    const pattern = new RegExp(
+      `<QueryPanelState\\b${block}isPending=\\{${escaped}\\.isPending\\}${block}isError=\\{Boolean\\(${escaped}\\.error\\)\\}${block}error=\\{${escaped}\\.error\\}${block}onRetry=\\{\\(\\)\\s*=>\\s*void\\s+${escaped}\\.refetch\\(\\)\\}${block}retryDisabled=\\{${escaped}\\.isFetching\\}`,
+      'g',
+    );
+    return [...source.matchAll(pattern)].length;
+  };
+
+  const assertNoOrphanErrorNotice = (source, fileLabel, queryName) => {
+    assert.equal(
+      source.includes(`<Notice error>{${queryName}.error.message}</Notice>`),
+      false,
+      `${fileLabel} não deve manter bloco órfão <Notice error>{${queryName}.error.message}</Notice>`,
+    );
+  };
+
+  // 1. /equipe (app/equipe/page.tsx): membersQuery, invitationsQuery e credentialsQuery
+  const equipeSrc = readFileSync(join(root, 'app/equipe/page.tsx'), 'utf8');
+  for (const queryName of ['membersQuery', 'invitationsQuery', 'credentialsQuery']) {
+    assertNoOrphanErrorNotice(equipeSrc, 'app/equipe/page.tsx', queryName);
+    assert.equal(
+      countQueryPanelStateBlocks(equipeSrc, queryName),
+      1,
+      `app/equipe/page.tsx deve renderizar QueryPanelState conectado a ${queryName}.refetch() e ${queryName}.isFetching`,
+    );
+  }
+
+  // 2. /auditoria (app/auditoria/page.tsx): auditQuery e exportsQuery
+  const auditoriaSrc = readFileSync(join(root, 'app/auditoria/page.tsx'), 'utf8');
+  for (const queryName of ['auditQuery', 'exportsQuery']) {
+    assertNoOrphanErrorNotice(auditoriaSrc, 'app/auditoria/page.tsx', queryName);
+    assert.equal(
+      countQueryPanelStateBlocks(auditoriaSrc, queryName),
+      1,
+      `app/auditoria/page.tsx deve renderizar QueryPanelState conectado a ${queryName}.refetch() e ${queryName}.isFetching`,
+    );
+  }
+
+  // 3. /credenciais (app/credenciais/page.tsx): current (1x) e overview convites + ativações (2x)
+  const credenciaisSrc = readFileSync(join(root, 'app/credenciais/page.tsx'), 'utf8');
+  assertNoOrphanErrorNotice(credenciaisSrc, 'app/credenciais/page.tsx', 'current');
+  assert.equal(
+    countQueryPanelStateBlocks(credenciaisSrc, 'current'),
+    1,
+    'app/credenciais/page.tsx deve renderizar QueryPanelState conectado a current.refetch() e current.isFetching',
+  );
+  assertNoOrphanErrorNotice(credenciaisSrc, 'app/credenciais/page.tsx', 'overview');
+  assert.equal(
+    countQueryPanelStateBlocks(credenciaisSrc, 'overview'),
+    2,
+    'app/credenciais/page.tsx deve renderizar QueryPanelState conectado a overview.refetch() e overview.isFetching para convites emitidos e solicitações de ativação',
+  );
+
+  // 4. Chaves de API (components/api-keys-tab.tsx): keysQuery
+  const apiKeysSrc = readFileSync(join(root, 'components/api-keys-tab.tsx'), 'utf8');
+  assertNoOrphanErrorNotice(apiKeysSrc, 'components/api-keys-tab.tsx', 'keysQuery');
+  assert.equal(
+    countQueryPanelStateBlocks(apiKeysSrc, 'keysQuery'),
+    1,
+    'components/api-keys-tab.tsx deve renderizar QueryPanelState conectado a keysQuery.refetch() e keysQuery.isFetching',
+  );
+
+  // 5. Diretório da equipe (components/account-management.tsx): overview
+  const accountMgmtSrc = readFileSync(join(root, 'components/account-management.tsx'), 'utf8');
+  assertNoOrphanErrorNotice(accountMgmtSrc, 'components/account-management.tsx', 'overview');
+  assert.equal(
+    countQueryPanelStateBlocks(accountMgmtSrc, 'overview'),
+    1,
+    'components/account-management.tsx deve renderizar QueryPanelState conectado a overview.refetch() e overview.isFetching',
+  );
+});
+
 function loadCanonicalTokenThemes() {
   const tokensCss = readFileSync(join(repoRoot, 'packages/tokens/dist/tokens.css'), 'utf8');
   const parseBlockVars = (source, selectorPattern) => {
@@ -3541,4 +3616,52 @@ test('formatUiError: tratamento fail-closed em pt-BR e zero casts inseguros as E
       `${relPath} deve utilizar o helper fail-closed formatUiError(...)`,
     );
   }
+});
+
+test('arkhe-intra workbench surfaces (/desenvolvimento, /avaliacoes) provide inline retry recovery via QueryPanelState', () => {
+  // 1. Bancada de desenvolvimento (app/desenvolvimento/page.tsx): overview e preview
+  const devSrc = readFileSync(join(root, 'app/desenvolvimento/page.tsx'), 'utf8');
+  assert.match(
+    devSrc,
+    /import\s*\{[^}]*\bQueryPanelState\b[^}]*\}\s*from\s*['"]@\/components\/ui['"]/,
+    'app/desenvolvimento/page.tsx deve importar QueryPanelState de @/components/ui',
+  );
+  assert.equal(
+    devSrc.includes('<Notice error>{overview.error.message}</Notice>'),
+    false,
+    'app/desenvolvimento/page.tsx não deve renderizar bloco cru <Notice error>{overview.error.message}</Notice> sem retry',
+  );
+  assert.equal(
+    devSrc.includes('<Notice error>{preview.error.message}</Notice>'),
+    false,
+    'app/desenvolvimento/page.tsx não deve renderizar bloco cru <Notice error>{preview.error.message}</Notice> sem retry',
+  );
+  assert.match(
+    devSrc,
+    /<QueryPanelState[\s\S]*?isPending=\{overview\.isPending\}[\s\S]*?isError=\{Boolean\(overview\.error\)\}[\s\S]*?error=\{overview\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+overview\.refetch\(\)\}[\s\S]*?retryDisabled=\{overview\.isFetching\}/,
+    'app/desenvolvimento/page.tsx deve conectar QueryPanelState a overview.refetch() e overview.isFetching',
+  );
+  assert.match(
+    devSrc,
+    /<QueryPanelState[\s\S]*?isPending=\{preview\.isPending\}[\s\S]*?isError=\{Boolean\(preview\.error\)\}[\s\S]*?error=\{preview\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+preview\.refetch\(\)\}[\s\S]*?retryDisabled=\{preview\.isFetching\}/,
+    'app/desenvolvimento/page.tsx deve conectar QueryPanelState a preview.refetch() e preview.isFetching',
+  );
+
+  // 2. Avaliações independentes (app/avaliacoes/page.tsx): overview
+  const avalSrc = readFileSync(join(root, 'app/avaliacoes/page.tsx'), 'utf8');
+  assert.match(
+    avalSrc,
+    /import\s*\{[^}]*\bQueryPanelState\b[^}]*\}\s*from\s*['"]@\/components\/ui['"]/,
+    'app/avaliacoes/page.tsx deve importar QueryPanelState de @/components/ui',
+  );
+  assert.equal(
+    avalSrc.includes('<Notice error>{overview.error.message}</Notice>'),
+    false,
+    'app/avaliacoes/page.tsx não deve renderizar bloco cru <Notice error>{overview.error.message}</Notice> sem retry',
+  );
+  assert.match(
+    avalSrc,
+    /<QueryPanelState[\s\S]*?isPending=\{overview\.isPending\}[\s\S]*?isError=\{Boolean\(overview\.error\)\}[\s\S]*?error=\{overview\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+overview\.refetch\(\)\}[\s\S]*?retryDisabled=\{overview\.isFetching\}/,
+    'app/avaliacoes/page.tsx deve conectar QueryPanelState a overview.refetch() e overview.isFetching',
+  );
 });
