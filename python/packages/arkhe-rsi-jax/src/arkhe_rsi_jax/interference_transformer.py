@@ -141,12 +141,58 @@ def R(x, p):
     return jnp.tanh(h @ p["W2"] + p["b2"])
 
 
-def attention(x, p):
+def attention(x, p, *, return_stats=False):
     d = x.shape[-1]
     Q, K, V = x @ p["Wq"], x @ p["Wk"], x @ p["Wv"]
     scores = (Q @ K.T) / jnp.sqrt(d)  # (L, L)
     A = jax.nn.softmax(scores, axis=-1)
-    return (A @ V) @ p["Wo"]  # (L, d)
+    out = (A @ V) @ p["Wo"]  # (L, d)
+    if return_stats:
+        row_entropy = -jnp.sum(
+            jnp.where(A > 0.0, A * jnp.log(jnp.maximum(A, 1e-30)), 0.0),
+            axis=-1,
+        )
+        return out, jnp.min(row_entropy), jnp.max(jnp.abs(scores))
+    return out
+
+
+def _single_attention_stability(p, feats, pe):
+    x = feats @ p["Win"] + pe
+    _, min_entropy, max_abs_logit = attention(x, p, return_stats=True)
+    return min_entropy, max_abs_logit
+
+
+@jit
+def batch_attention_stability(p, feats, pe):
+    """Calcula entropia mínima de atenção e máximo absoluto de logits pré-softmax no batch."""
+    min_entropies, max_abs_logits = vmap(lambda f: _single_attention_stability(p, f, pe))(feats)
+    return jnp.min(min_entropies), jnp.max(max_abs_logits)
+
+
+def compute_subblock_vjp_metrics(grads):
+    """Calcula normas VJP pré-clipping dos subblocos de atenção e membrana e sua razão."""
+    attn_sq = sum(jnp.sum(grads[k] * grads[k]) for k in _ATTN_KEYS)
+    membrane_sq = sum(jnp.sum(grads[k] * grads[k]) for k in _MEMBRANE_KEYS)
+    attn_norm = jnp.sqrt(attn_sq)
+    membrane_norm = jnp.sqrt(membrane_sq)
+    ratio = jnp.where(
+        attn_norm > 0.0,
+        attn_norm / jnp.maximum(membrane_norm, 1e-12),
+        0.0,
+    )
+    return attn_norm, membrane_norm, ratio
+
+
+@partial(jit, static_argnames=("interference", "freeze_attn"))
+def compute_step_stability_metrics(p, feats, y, pe, interference, freeze_attn):
+    """Coleta métricas determinísticas de atenção e VJP pré-clipping para um passo."""
+    min_entropy, max_abs_logit = batch_attention_stability(p, feats, pe)
+    _, grads = value_and_grad(mse_loss)(p, feats, y, interference, pe)
+    if freeze_attn:
+        for k in _ATTN_KEYS:
+            grads[k] = jnp.zeros_like(grads[k])
+    attn_vjp_norm, membrane_vjp_norm, vjp_ratio = compute_subblock_vjp_metrics(grads)
+    return min_entropy, max_abs_logit, attn_vjp_norm, membrane_vjp_norm, vjp_ratio
 
 
 def forward_single(p, feats, interference, pe):
@@ -172,6 +218,11 @@ def mse_loss(p, feats, y, interference, pe):
 
 
 _ATTN_KEYS = ("Wq", "Wk", "Wv", "Wo")
+_MEMBRANE_KEYS = ("B", "W1", "W2")
+
+TransformerStabilityThresholds = rsi_provenance.TransformerStabilityThresholds
+TransformerStabilityDiagnostics = rsi_provenance.TransformerStabilityDiagnostics
+DEFAULT_STABILITY_THRESHOLDS = TransformerStabilityThresholds()
 
 # ---------------------------------------------------------------------------
 # stability diagnostics
@@ -201,6 +252,31 @@ class NonFiniteError(RuntimeError):
             "step": self.step,
             "metric": self.metric,
             "value": str(self.value),
+            "message": str(self),
+        }
+
+
+class TransformerStabilityError(RuntimeError):
+    """Erro fail-closed quando colapso de atenção ou explosão VJP é detectado."""
+
+    def __init__(self, regime, variant, seed, diagnostics):
+        self.regime = regime
+        self.variant = variant
+        self.seed = seed
+        self.diagnostics = diagnostics
+        self.violation_codes = tuple(diagnostics.violation_codes)
+        super().__init__(
+            f"Instabilidade VJP/atenção detectada em regime={regime!r}, "
+            f"variant={variant!r}, seed={seed}: violations={list(self.violation_codes)}"
+        )
+
+    def to_dict(self):
+        return {
+            "regime": self.regime,
+            "variant": self.variant,
+            "seed": self.seed,
+            "violation_codes": list(self.violation_codes),
+            "diagnostics": self.diagnostics.to_dict(),
             "message": str(self),
         }
 
@@ -286,19 +362,33 @@ def run(
     max_grad_norm=DEFAULT_MAX_GRAD_NORM,
     regime_name="",
     return_diagnostics=False,
+    initial_params=None,
+    stability_thresholds=None,
+    fail_on_instability=False,
 ):
     variant = "interference" if interference else "baseline"
     key = random.PRNGKey(seed)
     key, ki = random.split(key)
-    p = init_params(ki, dim)  # SAME init for both variants
+    p = dict(initial_params) if initial_params is not None else init_params(ki, dim)
     pe = pos_encoding(seq_len, dim)
     m, v, t = adam_init(p)
     max_raw_grad_norm = 0.0
     max_clipped_grad_norm = 0.0
+    collect_stability = bool(return_diagnostics or fail_on_instability)
+    min_attention_entropy = float("inf")
+    max_abs_pre_softmax_logit = 0.0
+    max_attn_vjp_norm = 0.0
+    max_membrane_vjp_norm = 0.0
+    max_vjp_attn_to_membrane_ratio = 0.0
 
     for step_idx in range(1, steps + 1):
         key, kb = random.split(key)
         feats, y = make_batch(kb, BATCH, task, seq_len, n_mark)
+        step_stability = None
+        if collect_stability:
+            step_stability = compute_step_stability_metrics(
+                p, feats, y, pe, interference, freeze_attn
+            )
         p, m, v, t, loss, grad_norm, clipped_grad_norm, params_finite = train_step(
             p, m, v, t, feats, y, lr, pe, interference, freeze_attn, max_grad_norm
         )
@@ -324,6 +414,22 @@ def run(
             max_raw_grad_norm = grad_norm_val
         if clipped_grad_norm_val > max_clipped_grad_norm:
             max_clipped_grad_norm = clipped_grad_norm_val
+        if step_stability is not None:
+            ent_val = float(step_stability[0])
+            logit_val = float(step_stability[1])
+            attn_vjp_val = float(step_stability[2])
+            mem_vjp_val = float(step_stability[3])
+            vjp_ratio_val = float(step_stability[4])
+            if ent_val < min_attention_entropy:
+                min_attention_entropy = ent_val
+            if logit_val > max_abs_pre_softmax_logit:
+                max_abs_pre_softmax_logit = logit_val
+            if attn_vjp_val > max_attn_vjp_norm:
+                max_attn_vjp_norm = attn_vjp_val
+            if mem_vjp_val > max_membrane_vjp_norm:
+                max_membrane_vjp_norm = mem_vjp_val
+            if vjp_ratio_val > max_vjp_attn_to_membrane_ratio:
+                max_vjp_attn_to_membrane_ratio = vjp_ratio_val
 
     key, ke = random.split(key)
     fe, ye = make_batch(ke, EVAL_N, task, seq_len, n_mark)
@@ -335,16 +441,28 @@ def run(
     if not math.isfinite(r2):
         raise NonFiniteError(regime_name, variant, seed, "eval", "eval_r2", r2)
 
-    if return_diagnostics:
-        return (
-            mse,
-            r2,
-            {
-                "max_raw_grad_norm": max_raw_grad_norm,
-                "max_clipped_grad_norm": max_clipped_grad_norm,
-                "non_finite_count": 0,
-            },
+    if collect_stability:
+        if not math.isfinite(min_attention_entropy):
+            eval_ent, eval_logit = batch_attention_stability(p, fe, pe)
+            min_attention_entropy = float(eval_ent)
+            max_abs_pre_softmax_logit = float(eval_logit)
+        diagnostics = TransformerStabilityDiagnostics.from_metrics(
+            max_raw_grad_norm=max_raw_grad_norm,
+            max_clipped_grad_norm=max_clipped_grad_norm,
+            non_finite_count=0,
+            min_attention_entropy=min_attention_entropy,
+            max_abs_pre_softmax_logit=max_abs_pre_softmax_logit,
+            max_attn_vjp_norm=max_attn_vjp_norm,
+            max_membrane_vjp_norm=max_membrane_vjp_norm,
+            max_vjp_attn_to_membrane_ratio=max_vjp_attn_to_membrane_ratio,
+            seq_len=seq_len,
+            attention_head_count=1,
+            thresholds=stability_thresholds,
         )
+        if fail_on_instability and not diagnostics.stable:
+            raise TransformerStabilityError(regime_name, variant, seed, diagnostics)
+        if return_diagnostics:
+            return mse, r2, diagnostics
     return mse, r2
 
 
@@ -818,11 +936,11 @@ def _run_regime(
     )
 
     per_variant = {}
+    regime_diags = []
     for interference in (False, True):
         vname = "interference" if interference else "baseline"
         mses, r2s = [], []
-        max_raw_gn = 0.0
-        max_clip_gn = 0.0
+        variant_diags = []
         for s in seeds:
             mse, r2, diag = run(
                 s,
@@ -840,8 +958,9 @@ def _run_regime(
             )
             mses.append(mse)
             r2s.append(r2)
-            max_raw_gn = max(max_raw_gn, diag["max_raw_grad_norm"])
-            max_clip_gn = max(max_clip_gn, diag["max_clipped_grad_norm"])
+            variant_diags.append(diag)
+            regime_diags.append(diag)
+        agg_variant = TransformerStabilityDiagnostics.aggregate(variant_diags)
         per_variant[vname] = {
             "mse_per_seed": mses,
             "r2_per_seed": r2s,
@@ -849,10 +968,12 @@ def _run_regime(
             "mse_std": float(np.std(mses)),
             "r2_mean": float(np.mean(r2s)),
             "r2_std": float(np.std(r2s)),
-            "max_raw_grad_norm": float(max_raw_gn),
-            "max_clipped_grad_norm": float(max_clip_gn),
+            "max_raw_grad_norm": float(agg_variant.max_raw_grad_norm),
+            "max_clipped_grad_norm": float(agg_variant.max_clipped_grad_norm),
+            "stability_diagnostics": agg_variant.to_dict(),
         }
 
+    agg_regime = TransformerStabilityDiagnostics.aggregate(regime_diags)
     paired = summarize_paired(
         per_variant["baseline"]["mse_per_seed"],
         per_variant["interference"]["mse_per_seed"],
@@ -877,6 +998,7 @@ def _run_regime(
         "interference": per_variant["interference"],
         "paired": paired,
         "non_finite_count": 0,
+        "stability_diagnostics": agg_regime.to_dict(),
     }
 
 
@@ -1173,6 +1295,32 @@ def main(argv=None):
         _write_text(args.text_out, "\n".join(text_chunks) + "\n")
 
     if args.json_out:
+        neural_stability_summary = None
+        if all_regimes:
+            regime_diag_objs = [
+                TransformerStabilityDiagnostics.from_metrics(
+                    max_raw_grad_norm=r["stability_diagnostics"]["max_raw_grad_norm"],
+                    max_clipped_grad_norm=r["stability_diagnostics"]["max_clipped_grad_norm"],
+                    non_finite_count=r["stability_diagnostics"]["non_finite_count"],
+                    min_attention_entropy=r["stability_diagnostics"]["min_attention_entropy"],
+                    max_abs_pre_softmax_logit=r["stability_diagnostics"][
+                        "max_abs_pre_softmax_logit"
+                    ],
+                    max_attn_vjp_norm=r["stability_diagnostics"]["max_attn_vjp_norm"],
+                    max_membrane_vjp_norm=r["stability_diagnostics"]["max_membrane_vjp_norm"],
+                    max_vjp_attn_to_membrane_ratio=r["stability_diagnostics"][
+                        "max_vjp_attn_to_membrane_ratio"
+                    ],
+                    seq_len=r["stability_diagnostics"]["seq_len"],
+                    attention_head_count=r["stability_diagnostics"]["attention_head_count"],
+                )
+                for r in all_regimes
+            ]
+            overall_diag = TransformerStabilityDiagnostics.aggregate(regime_diag_objs)
+            neural_stability_summary = rsi_provenance.build_neural_stability_summary(
+                overall_diag,
+                script_version=SCRIPT_VERSION,
+            )
         report = rsi_provenance.build_interference_report(
             status="ok",
             suite=args.suite,
@@ -1181,6 +1329,7 @@ def main(argv=None):
             suites=suites_out,
             regimes=all_regimes,
             non_finite_count=sum(r["non_finite_count"] for r in all_regimes),
+            neural_stability_summary=neural_stability_summary,
             script_version=SCRIPT_VERSION,
             jax_module=jax,
             numpy_module=np,

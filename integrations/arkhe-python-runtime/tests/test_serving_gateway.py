@@ -24,10 +24,12 @@ from arkhe_serving_gateway import (
     AsyncInferenceJobRequest,
     CanaryRegistry,
     CitationGateMode,
+    CitationProofContract,
     ContainmentLevel,
     DlpViolationReason,
     EgressDlpPolicy,
     EgressDlpScanner,
+    EvidenceChunk,
     ExecutionState,
     FinalitySinkState,
     GatewayConfig,
@@ -41,6 +43,7 @@ from arkhe_serving_gateway import (
     RedisJobQueue,
     ServingBackend,
     ServingStreamRequest,
+    StreamEvent,
     StreamEventType,
     SyntheticProvenanceTag,
     TranscriptChunk,
@@ -50,10 +53,12 @@ from arkhe_serving_gateway import (
     TtsAntiDeepfakeRejectedError,
     TtsAudioChunk,
     TtsVoicePolicy,
+    UpstreamServingError,
     VoiceEventType,
     WhisperStreamingSttAdapter,
     create_serving_gateway_app,
 )
+from pydantic import ValidationError
 from starlette.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
@@ -3009,5 +3014,211 @@ def test_serving_gateway_errors_return_rfc9457_and_match_openapi_snapshot() -> N
             _assert_rfc9457_problem(r_503_health, expected_status=503)
 
         await mock_client.aclose()
+
+    asyncio.run(_run())
+
+
+def test_serving_gateway_derives_epistemic_state_from_verified_citation_and_card_artifacts() -> (
+    None
+):
+    """Teste consumidor AACA: deriva estado epistêmico exclusivamente de citações e digest verificados."""
+    card_digest = "a" * 64
+    evidence_payload = [
+        {
+            "id": "ev-aaca-1",
+            "text": "Recibos AFiR utilizam assinatura ML-DSA-65 e hash BLAKE3 com verificação fail-closed.",
+            "tenant_id": "tenant-aaca",
+        }
+    ]
+    supported_answer = "Recibos AFiR utilizam assinatura ML-DSA-65 e hash BLAKE3."
+    unsupported_answer = "Recibos AFiR utilizam assinatura RSA-2048 sem verificação."
+
+    async def _run() -> None:
+        # 1) Citação verificada SEM algorithm_card_digest -> EMPIRICALLY_VALIDATED
+        mock_supported = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(200, content=_vllm_sse_bytes([supported_answer]))
+            )
+        )
+        app_empirical = create_serving_gateway_app(
+            GatewayConfig(
+                vllm_base_url="http://vllm.local",
+                allow_insecure_unauthenticated=True,
+                citation_gate_mode=CitationGateMode.ARKHE_NATIVE,
+            ),
+            upstream_client=mock_supported,
+            job_queue=InMemoryJobQueue(),
+            run_background_worker=False,
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app_empirical), base_url="http://gateway.test"
+        ) as client:
+            resp = await client.post(
+                "/v1/serving/stream",
+                json={
+                    "tenant_id": "tenant-aaca",
+                    "model": "qwen2.5",
+                    "prompt": "Qual assinatura os recibos AFiR utilizam?",
+                    "evidence": evidence_payload,
+                },
+            )
+            assert resp.status_code == 200
+            events = _parse_sse_events(resp.text)
+            verified_ev = next(e for e in events if e["event"] == "citation_verified")
+            done_ev = next(e for e in events if e["event"] == "done")
+            assert verified_ev["derived_epistemic_state"] == "EMPIRICALLY_VALIDATED"
+            assert verified_ev.get("algorithm_card_digest") is None
+            assert (
+                verified_ev["citation_proof"]["derived_epistemic_state"] == "EMPIRICALLY_VALIDATED"
+            )
+            assert verified_ev["citation_proof"].get("algorithm_card_digest") is None
+            assert done_ev["derived_epistemic_state"] == "EMPIRICALLY_VALIDATED"
+
+            # Tentativa de auto-declarar rótulo epistêmico no payload HTTP -> 422 fail-closed.
+            resp_forged = await client.post(
+                "/v1/serving/stream",
+                json={
+                    "tenant_id": "tenant-aaca",
+                    "model": "qwen2.5",
+                    "prompt": "Qual assinatura os recibos AFiR utilizam?",
+                    "evidence": evidence_payload,
+                    "derived_epistemic_state": "CALIBRATED_UNDER_SHIFT",
+                },
+            )
+            assert resp_forged.status_code == 422
+
+        # 2) Citação verificada COM algorithm_card_digest verificado -> CALIBRATED_UNDER_SHIFT
+        app_calibrated = create_serving_gateway_app(
+            GatewayConfig(
+                vllm_base_url="http://vllm.local",
+                allow_insecure_unauthenticated=True,
+                citation_gate_mode=CitationGateMode.ARKHE_NATIVE,
+                algorithm_card_digest=card_digest,
+            ),
+            upstream_client=mock_supported,
+            job_queue=InMemoryJobQueue(),
+            run_background_worker=False,
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app_calibrated), base_url="http://gateway.test"
+        ) as client:
+            resp = await client.post(
+                "/v1/serving/stream",
+                json={
+                    "tenant_id": "tenant-aaca",
+                    "model": "qwen2.5",
+                    "prompt": "Qual assinatura os recibos AFiR utilizam?",
+                    "evidence": evidence_payload,
+                    "buffer_until_verified": True,
+                },
+            )
+            assert resp.status_code == 200
+            events = _parse_sse_events(resp.text)
+            verified_ev = next(e for e in events if e["event"] == "citation_verified")
+            done_ev = next(e for e in events if e["event"] == "done")
+            assert verified_ev["derived_epistemic_state"] == "CALIBRATED_UNDER_SHIFT"
+            assert verified_ev["algorithm_card_digest"] == card_digest
+            assert (
+                verified_ev["citation_proof"]["derived_epistemic_state"] == "CALIBRATED_UNDER_SHIFT"
+            )
+            assert verified_ev["citation_proof"]["algorithm_card_digest"] == card_digest
+            assert done_ev["derived_epistemic_state"] == "CALIBRATED_UNDER_SHIFT"
+            assert done_ev["algorithm_card_digest"] == card_digest
+
+        # 3) Citação rejeitada -> UNVERIFIED e sem algorithm_card_digest
+        mock_unsupported = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(200, content=_vllm_sse_bytes([unsupported_answer]))
+            )
+        )
+        app_rejected = create_serving_gateway_app(
+            GatewayConfig(
+                vllm_base_url="http://vllm.local",
+                allow_insecure_unauthenticated=True,
+                citation_gate_mode=CitationGateMode.ARKHE_NATIVE,
+                algorithm_card_digest=card_digest,
+            ),
+            upstream_client=mock_unsupported,
+            job_queue=InMemoryJobQueue(),
+            run_background_worker=False,
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app_rejected), base_url="http://gateway.test"
+        ) as client:
+            resp = await client.post(
+                "/v1/serving/stream",
+                json={
+                    "tenant_id": "tenant-aaca",
+                    "model": "qwen2.5",
+                    "prompt": "Qual assinatura os recibos AFiR utilizam?",
+                    "evidence": evidence_payload,
+                },
+            )
+            assert resp.status_code == 200
+            events = _parse_sse_events(resp.text)
+            rejected_ev = next(e for e in events if e["event"] == "citation_rejected")
+            assert rejected_ev["derived_epistemic_state"] == "UNVERIFIED"
+            assert rejected_ev.get("algorithm_card_digest") is None
+            assert rejected_ev.get("citation_proof") is None
+
+        # 4) Contratos Pydantic rejeitam rótulos epistêmicos auto-declarados sem artefatos verificados.
+        with pytest.raises(ValidationError):
+            CitationProofContract(
+                tenant_id="tenant-aaca",
+                evidence_ids=["ev-aaca-1"],
+                record_digest="b" * 64,
+                verifier_backend=CitationGateMode.ARKHE_NATIVE,
+                algorithm_card_digest=None,
+                derived_epistemic_state="CALIBRATED_UNDER_SHIFT",
+            )
+        with pytest.raises(ValidationError):
+            StreamEvent(
+                event=StreamEventType.CITATION_REJECTED,
+                sequence=1,
+                error_code="unsupported_claim",
+                detail="Rejeitado",
+                http_status=422,
+                derived_epistemic_state="EMPIRICALLY_VALIDATED",
+            )
+
+        # 5) ArkheAskCitationVerifier rejeita rótulo epistêmico auto-declarado pelo upstream.
+        mock_forged_ask = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(
+                    200,
+                    json={
+                        "citation_proof": {
+                            "tenant_id": "tenant-aaca",
+                            "evidence_ids": ["ev-aaca-1"],
+                            "record_digest": "c" * 64,
+                            "derived_epistemic_state": "CALIBRATED_UNDER_SHIFT",
+                        }
+                    },
+                )
+            )
+        )
+        ask_verifier = ArkheAskCitationVerifier(
+            "http://arkhe-ask.local",
+            client=mock_forged_ask,
+        )
+        with pytest.raises(UpstreamServingError) as exc_info:
+            await ask_verifier.verify(
+                tenant_id="tenant-aaca",
+                query="Qual assinatura?",
+                answer=supported_answer,
+                evidence=[
+                    EvidenceChunk(
+                        id="ev-aaca-1",
+                        text=evidence_payload[0]["text"],
+                        tenant_id="tenant-aaca",
+                    )
+                ],
+                claims=[],
+            )
+        assert exc_info.value.error_code == "self_declared_epistemic_state"
+
+        await mock_supported.aclose()
+        await mock_unsupported.aclose()
+        await mock_forged_ask.aclose()
 
     asyncio.run(_run())

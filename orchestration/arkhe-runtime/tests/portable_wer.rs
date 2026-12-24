@@ -1280,3 +1280,255 @@ fn append_with_signer_and_worm_put_immutable_run_on_current_thread_with_100_plus
         assert_eq!(verified.mmr.peaks(), last.checkpoint.peaks);
     });
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_kms_and_tsa_providers_propagate_w3c_trace_headers() {
+    use arkhe_runtime::portable_wer::KmsSigningBackend;
+    use arkhe_wormgraph::anchor::SignedCheckpoint;
+    use axum::{
+        body::Bytes,
+        http::{HeaderMap, StatusCode},
+        routing::post,
+        Json, Router,
+    };
+    use ed25519_dalek::Signer;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use tracing::Instrument;
+
+    static TELEMETRY_INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    TELEMETRY_INIT
+        .get_or_init(|| async {
+            let _ = arkhe_telemetry::init("arkhe-runtime-portable-wer-test", "info").await;
+        })
+        .await;
+
+    let kms_key = Arc::new(SigningKey::from_bytes(&[73u8; 32]));
+    let tsa_root_seed = [74u8; 32];
+    let tsa_leaf_seed = [75u8; 32];
+    let issued_at = 1_750_000_000u64;
+    let gen_time = 1_750_000_002u64;
+    let (_tsa_root_der, tsa_leaf_der) = build_p256_tsa_chain_from_seeds(
+        &tsa_root_seed,
+        &tsa_leaf_seed,
+        issued_at - 3600,
+        issued_at + 3600,
+    )
+    .unwrap();
+
+    type ObservedHeaders = Arc<Mutex<Vec<(Option<String>, Option<String>)>>>;
+    let kms_headers: ObservedHeaders = Arc::new(Mutex::new(Vec::new()));
+    let rfc_headers: ObservedHeaders = Arc::new(Mutex::new(Vec::new()));
+    let http_tsa_headers: ObservedHeaders = Arc::new(Mutex::new(Vec::new()));
+
+    let kms_headers_clone = Arc::clone(&kms_headers);
+    let rfc_headers_clone = Arc::clone(&rfc_headers);
+    let http_tsa_headers_clone = Arc::clone(&http_tsa_headers);
+    let kms_key_clone = Arc::clone(&kms_key);
+    let tsa_leaf_for_rfc = tsa_leaf_der.clone();
+    let tsa_leaf_for_http = tsa_leaf_der;
+
+    let app = Router::new()
+        .route(
+            "/kms/sign",
+            post(
+                move |headers: HeaderMap, Json(body): Json<serde_json::Value>| {
+                    let recorded = Arc::clone(&kms_headers_clone);
+                    let sk = Arc::clone(&kms_key_clone);
+                    async move {
+                        let tp = headers
+                            .get("traceparent")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let ts = headers
+                            .get("tracestate")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        recorded.lock().unwrap().push((tp, ts));
+                        let payload = hex::decode(body["payload_hex"].as_str().unwrap()).unwrap();
+                        let sig = sk.sign(&payload);
+                        (
+                            StatusCode::OK,
+                            Json(
+                                serde_json::json!({ "signature_hex": hex::encode(sig.to_bytes()) }),
+                            ),
+                        )
+                    }
+                },
+            ),
+        )
+        .route(
+            "/tsa/rfc3161",
+            post(move |headers: HeaderMap, body: Bytes| {
+                let recorded = Arc::clone(&rfc_headers_clone);
+                let leaf_der = tsa_leaf_for_rfc.clone();
+                async move {
+                    let tp = headers
+                        .get("traceparent")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    let ts = headers
+                        .get("tracestate")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    recorded.lock().unwrap().push((tp, ts));
+                    let pos = body
+                        .windows(2)
+                        .position(|w| w == [0x04, 0x20])
+                        .expect("SHA-256 OCTET STRING in TimeStampReq");
+                    let imprint: [u8; 32] = body[pos + 2..pos + 34].try_into().unwrap();
+                    let token_der = build_rfc3161_cms_token_from_seed(
+                        &imprint,
+                        7,
+                        gen_time,
+                        &tsa_leaf_seed,
+                        &[leaf_der],
+                    )
+                    .unwrap();
+                    let resp_der = build_rfc3161_cms_resp_der(&token_der);
+                    (StatusCode::OK, resp_der)
+                }
+            }),
+        )
+        .route(
+            "/tsa/json",
+            post(
+                move |headers: HeaderMap, Json(body): Json<serde_json::Value>| {
+                    let recorded = Arc::clone(&http_tsa_headers_clone);
+                    let leaf_der = tsa_leaf_for_http.clone();
+                    async move {
+                        let tp = headers
+                            .get("traceparent")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let ts = headers
+                            .get("tracestate")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        recorded.lock().unwrap().push((tp, ts));
+                        let imprint_hex =
+                            body["timestamp_imprint_hex"].as_str().unwrap().to_string();
+                        let imprint: [u8; 32] =
+                            hex::decode(&imprint_hex).unwrap().try_into().unwrap();
+                        let token_der = build_rfc3161_cms_token_from_seed(
+                            &imprint,
+                            7,
+                            gen_time,
+                            &tsa_leaf_seed,
+                            &[leaf_der],
+                        )
+                        .unwrap();
+                        (
+                            StatusCode::OK,
+                            Json(TimestampProof::Rfc3161CmsToken {
+                                tsa_id: "http-json-tsa@1".into(),
+                                token_der_hex: hex::encode(&token_der),
+                                gen_time,
+                                message_imprint_hex: imprint_hex,
+                            }),
+                        )
+                    }
+                },
+            ),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let parent_trace_id = "0af7651916cd43dd8448eb211c80319c";
+    let mut incoming_trace = HashMap::new();
+    incoming_trace.insert(
+        "traceparent".to_string(),
+        format!("00-{parent_trace_id}-b7ad6b7169203331-01"),
+    );
+    incoming_trace.insert("tracestate".to_string(), "arkhe=portable-wer".to_string());
+
+    let cp = SignedCheckpoint {
+        tenant_id: "tenant-trace".into(),
+        stream_id: "stream-trace".into(),
+        leaf_count: 1,
+        mmr_size: 1,
+        root: [0x11u8; 32],
+        peaks: vec![[0x11u8; 32]],
+        profile_digest: [0x22u8; 32],
+        covered_up_to: [0x33u8; 32],
+        log_id: [0x44u8; 32],
+        issued_at,
+        signature_hex: "00".repeat(64),
+        key_id: None,
+        witness_signatures: vec![],
+        external_timestamp: None,
+        timestamp_proof: None,
+    };
+
+    let kms_backend = HttpKmsBackend::new(format!("http://{addr}/kms/sign"), None).unwrap();
+    let kms_span = tracing::info_span!("test.portable_wer.kms_sign");
+    arkhe_telemetry::restore_parent(&kms_span, &incoming_trace);
+    kms_backend
+        .sign_payload("kms-trace-key", b"trace-payload")
+        .instrument(kms_span)
+        .await
+        .expect("HttpKmsBackend::sign_payload deve suceder");
+
+    let rfc_tsa =
+        Rfc3161TsaProvider::new("rfc-trace@1", format!("http://{addr}/tsa/rfc3161"), None).unwrap();
+    let rfc_span = tracing::info_span!("test.portable_wer.rfc3161_tsa");
+    arkhe_telemetry::restore_parent(&rfc_span, &incoming_trace);
+    rfc_tsa
+        .timestamp_checkpoint(&cp)
+        .instrument(rfc_span)
+        .await
+        .expect("Rfc3161TsaProvider::timestamp_checkpoint deve suceder");
+
+    let http_tsa = HttpTimestampProvider::new(format!("http://{addr}/tsa/json"), None).unwrap();
+    let http_span = tracing::info_span!("test.portable_wer.http_tsa");
+    arkhe_telemetry::restore_parent(&http_span, &incoming_trace);
+    http_tsa
+        .timestamp_checkpoint(&cp)
+        .instrument(http_span)
+        .await
+        .expect("HttpTimestampProvider::timestamp_checkpoint deve suceder");
+
+    let assert_valid_w3c = |label: &str, recorded: &ObservedHeaders| {
+        let rows = recorded.lock().unwrap();
+        assert_eq!(
+            rows.len(),
+            1,
+            "{label} deve receber exatamente 1 requisição"
+        );
+        let tp = rows[0]
+            .0
+            .as_deref()
+            .unwrap_or_else(|| panic!("{label} deve receber cabeçalho W3C traceparent"));
+        let parts: Vec<&str> = tp.split('-').collect();
+        assert_eq!(
+            parts.len(),
+            4,
+            "{label}: traceparent W3C deve ter 4 segmentos, obtido: {tp}"
+        );
+        assert_eq!(parts[0], "00");
+        assert_eq!(
+            parts[1], parent_trace_id,
+            "{label}: traceparent recebido deve preservar o trace_id pai, obtido: {tp}"
+        );
+        assert_eq!(parts[2].len(), 16);
+        assert_eq!(parts[3].len(), 2);
+        assert_eq!(
+            rows[0].1.as_deref(),
+            Some("arkhe=portable-wer"),
+            "{label} deve receber cabeçalho W3C tracestate"
+        );
+    };
+
+    assert_valid_w3c("HttpKmsBackend::sign_payload", &kms_headers);
+    assert_valid_w3c("Rfc3161TsaProvider::timestamp_checkpoint", &rfc_headers);
+    assert_valid_w3c(
+        "HttpTimestampProvider::timestamp_checkpoint",
+        &http_tsa_headers,
+    );
+
+    server.abort();
+}

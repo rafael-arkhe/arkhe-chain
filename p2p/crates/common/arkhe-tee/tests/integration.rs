@@ -1244,6 +1244,7 @@ fn tdx_quote_model_attestation_binding_enforces_fail_closed() {
         base_model_sha256: expected_digest,
         active_adapters: vec![adapter],
         memory_patch_guard_enabled: true,
+        aaca_binding: None,
     };
     let policy =
         ModelAttestationPolicy::with_expected_model_digest(expected_digest).expect("política");
@@ -1287,10 +1288,47 @@ fn tdx_quote_model_attestation_binding_enforces_fail_closed() {
     // 3. memory_patch_guard_enabled == false mesmo se report_data recomputado -> fail-closed.
     let mut disabled_guard = valid_att.clone();
     disabled_guard.memory_patch_guard_enabled = false;
-    let mut disabled_guard_meta = meta;
+    let mut disabled_guard_meta = meta.clone();
     disabled_guard_meta.report_data = derive_model_attestation_report_data(&disabled_guard);
     assert!(matches!(
         verify_model_attestation_quote(&disabled_guard_meta, &disabled_guard, &policy),
+        Err(TeeError::VerificationFailed { .. })
+    ));
+
+    // 4. aaca_binding FORMALLY_VERIFIED com formal_proof válido vincula-se ao report_data TDX,
+    //    enquanto FORMALLY_VERIFIED sem prova falha fechado mesmo com report_data recomputado.
+    use arkhe_tee::model_attestation::{AacaEpistemicState, AacaFormalProofRef, AacaModelBinding};
+
+    let mut aaca_valid = valid_att.clone();
+    aaca_valid.aaca_binding = Some(AacaModelBinding {
+        epistemic_state: AacaEpistemicState::FormallyVerified,
+        formal_proof: Some(AacaFormalProofRef {
+            property_id: "A22.attention_bounds".into(),
+            assumptions_digest: Digest32::from([0x12u8; 32]),
+            artifact_hash: expected_digest,
+            proof_digest: Digest32::from([0x34u8; 32]),
+            contains_sorry: false,
+        }),
+    });
+    let aaca_report_data = derive_model_attestation_report_data(&aaca_valid);
+    assert_ne!(
+        aaca_report_data, bound_report_data,
+        "aaca_binding deve alterar o report_data do quote TDX"
+    );
+    let mut aaca_meta = meta.clone();
+    aaca_meta.report_data = aaca_report_data;
+    verify_model_attestation_quote(&aaca_meta, &aaca_valid, &policy)
+        .expect("quote TDX com aaca_binding FORMALLY_VERIFIED válido deve passar");
+
+    let mut aaca_missing_proof = valid_att;
+    aaca_missing_proof.aaca_binding = Some(AacaModelBinding {
+        epistemic_state: AacaEpistemicState::FormallyVerified,
+        formal_proof: None,
+    });
+    let mut aaca_missing_meta = meta;
+    aaca_missing_meta.report_data = derive_model_attestation_report_data(&aaca_missing_proof);
+    assert!(matches!(
+        verify_model_attestation_quote(&aaca_missing_meta, &aaca_missing_proof, &policy),
         Err(TeeError::VerificationFailed { .. })
     ));
 }
