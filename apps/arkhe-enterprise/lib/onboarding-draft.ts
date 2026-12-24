@@ -361,6 +361,28 @@ export function describeEvidenceVerdict(verdict?: string | null): EvidenceVerdic
   };
 }
 
+export type EvidenceDialogViewState = 'loading' | 'error' | 'ready';
+
+export type EvidenceDialogQueryState = {
+  isPending: boolean;
+  isFetching: boolean;
+  isError: boolean;
+};
+
+export function resolveEvidenceDialogViewState({
+  isPending,
+  isFetching,
+  isError,
+}: EvidenceDialogQueryState): EvidenceDialogViewState {
+  if (isPending || isFetching) {
+    return 'loading';
+  }
+  if (isError && !isFetching) {
+    return 'error';
+  }
+  return 'ready';
+}
+
 export const MAX_ICP_PEM_BYTES = 65536;
 
 export type PemChainFileDraft = {
