@@ -102,6 +102,24 @@
         },
         {
           "internalType": "bytes32",
+          "name": "archExpressivityDigest",
+          "type": "bytes32"
+        }
+      ],
+      "name": "bindModelArchExpressivityDigest",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
           "name": "weightsHash",
           "type": "bytes32"
         },
@@ -1154,6 +1172,19 @@
     },
     {
       "inputs": [],
+      "name": "requireArchExpressivityDigestBeforePromote",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "requireAssuranceBundleBeforePromote",
       "outputs": [
         {
@@ -1407,6 +1438,19 @@
           "type": "bool"
         }
       ],
+      "name": "setRequireArchExpressivityDigestBeforePromote",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bool",
+          "name": "required",
+          "type": "bool"
+        }
+      ],
       "name": "setRequireAssuranceBundleBeforePromote",
       "outputs": [],
       "stateMutability": "nonpayable",
@@ -1601,6 +1645,25 @@
         }
       ],
       "name": "MetacognitiveGateBound",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "archExpressivityDigest",
+          "type": "bytes32"
+        }
+      ],
+      "name": "ModelArchExpressivityDigestBound",
       "type": "event"
     },
     {
@@ -1971,6 +2034,19 @@
           "type": "bool"
         }
       ],
+      "name": "RequireArchExpressivityDigestBeforePromoteUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": false,
+          "internalType": "bool",
+          "name": "required",
+          "type": "bool"
+        }
+      ],
       "name": "RequireAssuranceBundleBeforePromoteUpdated",
       "type": "event"
     },
@@ -2162,6 +2238,17 @@
           "type": "bytes32"
         }
       ],
+      "name": "ModelArchExpressivityDigestAlreadyBound",
+      "type": "error"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        }
+      ],
       "name": "ModelAssuranceBundleHashAlreadyBound",
       "type": "error"
     },
@@ -2337,7 +2424,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "69ce193dca64eca9a1104a76cea6b61cc1b062ee1b709426d435ee77c57a26cf",
+  "abi_sha256": "284960b192931793232132699b673b9bfe04953fc412302085fe71a1d1a93be4",
   "contract": "ModelRegistry",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

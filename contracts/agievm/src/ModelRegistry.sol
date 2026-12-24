@@ -74,7 +74,6 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     error InvalidAssuranceBundleHash();
     error ModelAssuranceBundleHashAlreadyBound(bytes32 modelId);
     error InvalidExpressivityClass();
-    error InvalidArchExpressivityDigest();
     error ModelExpressivityAlreadyBound(bytes32 modelId);
 
     event StylusGateBound(address indexed stylusGate);
@@ -118,6 +117,7 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     bool public requirePinBeforePromote;
     bool public requireAssuranceBundleBeforePromote;
     bool public requireExpressivityBeforePromote;
+    bool public requireArchExpressivityDigestBeforePromote;
     bytes32 public activeModelId;
 
     mapping(bytes32 => address) private _models;
@@ -137,7 +137,7 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     mapping(bytes32 => bytes32) private _modelAssuranceBundleHashes;
     mapping(bytes32 => bytes32) private _assuranceBundleByModelAndWeights;
     mapping(bytes32 => ExpressivityClass) private _modelExpressivityClass;
-    mapping(bytes32 => bytes32) private _modelArchExpressivityDigest;
+    mapping(bytes32 => bytes32) private _modelArchExpressivityDigests;
 
     constructor() {
         deployer = msg.sender;
@@ -387,11 +387,6 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         return _modelExpressivityClass[modelId];
     }
 
-    /// @notice Retorna o digest canônico de expressividade arquitetural (`ARCH-G1` + `ARCH-G2` / `OUT_OF_CLASS`) para `modelId`.
-    function modelArchExpressivityDigest(bytes32 modelId) external view returns (bytes32) {
-        return _modelArchExpressivityDigest[modelId];
-    }
-
     /// @inheritdoc IModelVersionPromotionTarget
     function isModelRefuted(bytes32 modelId) external view override returns (bool) {
         return _modelRefutationHashes[modelId] != bytes32(0);
@@ -431,6 +426,35 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     /// @inheritdoc IModelVersionPromotionTarget
     function assuranceBundleHashFor(bytes32 modelId, bytes32 weightsHash) external view override returns (bytes32) {
         return _assuranceBundleByModelAndWeights[keccak256(abi.encode(modelId, weightsHash))];
+    }
+
+    /// @inheritdoc IModelVersionPromotionTarget
+    function modelArchExpressivityDigest(bytes32 modelId) external view override returns (bytes32) {
+        return _modelArchExpressivityDigests[modelId];
+    }
+
+    /// @notice Vincula imutavelmente o compromisso de expressividade arquitetural (`archExpressivityDigest`)
+    ///         a um `modelId` registrado (modo append-only, rejeitando `bytes32(0)` e sobrescritas).
+    /// @inheritdoc IModelVersionPromotionTarget
+    function bindModelArchExpressivityDigest(bytes32 modelId, bytes32 archExpressivityDigest)
+        external
+        override
+        onlyGovernance
+    {
+        if (_models[modelId] == address(0)) revert ModelNotRegistered(modelId);
+        if (archExpressivityDigest == bytes32(0)) revert InvalidArchExpressivityDigest();
+        if (_modelArchExpressivityDigests[modelId] != bytes32(0)) {
+            revert ModelArchExpressivityDigestAlreadyBound(modelId);
+        }
+        _modelArchExpressivityDigests[modelId] = archExpressivityDigest;
+        emit ModelArchExpressivityDigestBound(modelId, archExpressivityDigest);
+    }
+
+    /// @notice Configura se a promoção exige `archExpressivityDigest` não-zero vinculado previamente ao `modelId`.
+    /// @inheritdoc IModelVersionPromotionTarget
+    function setRequireArchExpressivityDigestBeforePromote(bool required) external override onlyGovernance {
+        requireArchExpressivityDigestBeforePromote = required;
+        emit RequireArchExpressivityDigestBeforePromoteUpdated(required);
     }
 
     /// @notice Retorna o modelId ativo e seu contrato IChatModel correspondente.
@@ -687,6 +711,9 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         if (requireAssuranceBundleBeforePromote && _modelAssuranceBundleHashes[modelId] == bytes32(0)) {
             revert InvalidAssuranceBundleHash();
         }
+        if (requireArchExpressivityDigestBeforePromote && _modelArchExpressivityDigests[modelId] == bytes32(0)) {
+            revert InvalidArchExpressivityDigest();
+        }
         if (requireExpressivityBeforePromote) {
             _requireModelExpressivityBound(modelId);
         }
@@ -759,6 +786,9 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         }
         if (requirePinBeforePromote && !record.pinned) {
             revert ModelVersionNotPinned(modelName, modelVersion);
+        }
+        if (requireArchExpressivityDigestBeforePromote && _modelArchExpressivityDigests[modelId] == bytes32(0)) {
+            revert InvalidArchExpressivityDigest();
         }
 
         bytes32 canonicalWeights = _modelWeightsHashes[modelId];
@@ -1002,6 +1032,9 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         if (requireAssuranceBundleBeforePromote && _modelAssuranceBundleHashes[modelId] == bytes32(0)) {
             revert InvalidAssuranceBundleHash();
         }
+        if (requireArchExpressivityDigestBeforePromote && _modelArchExpressivityDigests[modelId] == bytes32(0)) {
+            revert InvalidArchExpressivityDigest();
+        }
         if (requireExpressivityBeforePromote) {
             _requireModelExpressivityBound(modelId);
         }
@@ -1024,7 +1057,7 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         if (_modelExpressivityClass[modelId] == ExpressivityClass.UNSPECIFIED) {
             revert InvalidExpressivityClass();
         }
-        if (_modelArchExpressivityDigest[modelId] == bytes32(0)) {
+        if (_modelArchExpressivityDigests[modelId] == bytes32(0)) {
             revert InvalidArchExpressivityDigest();
         }
     }
@@ -1041,7 +1074,7 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         if (archExpressivityDigest == bytes32(0)) revert InvalidArchExpressivityDigest();
 
         ExpressivityClass existingClass = _modelExpressivityClass[modelId];
-        bytes32 existingDigest = _modelArchExpressivityDigest[modelId];
+        bytes32 existingDigest = _modelArchExpressivityDigests[modelId];
         if (existingClass != ExpressivityClass.UNSPECIFIED || existingDigest != bytes32(0)) {
             if (allowIdempotent && existingClass == expressivityClass && existingDigest == archExpressivityDigest) {
                 return;
@@ -1050,7 +1083,7 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         }
 
         _modelExpressivityClass[modelId] = expressivityClass;
-        _modelArchExpressivityDigest[modelId] = archExpressivityDigest;
+        _modelArchExpressivityDigests[modelId] = archExpressivityDigest;
         emit ModelExpressivityBound(modelId, expressivityClass, archExpressivityDigest);
     }
 
