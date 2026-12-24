@@ -2457,10 +2457,171 @@ contract ActionGateTest is Test {
         assertFalse(leanImt.isNullifierConsumed(address(gate), POLICY_ID, nullifierProofOnly));
     }
 
+    /// @notice Guardrail fail-closed de AgencyThreshold: rejeita TOOL_CALL de modelo open-weight
+    ///         quando `allowedInterface == EPISTEMIC_ONLY` ou sem atestação TEE + recibo probatório válido
+    ///         (independentemente de `capabilityFlags` opt-in).
+    function testOpenWeightToolCallRejectedWithoutTeeAttestation() public {
+        vm.warp(1_800_000_000);
+        bytes32 openEpistemicModelId = keccak256("open-weight-epistemic-only-v1");
+        bytes32 openInfraModelId = keccak256("open-weight-infra-tee-v1");
+        bytes32 weightsHash = keccak256("weights:bitllm-open-v1");
+        bytes32 skillId = keccak256("juno-1:5145:skill.agency.v1");
+        bytes32 skillHash = sha256("juno-skill-agency-v1");
+
+        AegisPolicyRegistry policyReg = new AegisPolicyRegistry();
+        address skillGov = address(0x607E);
+        policyReg.setGovernance(skillGov);
+        vm.prank(skillGov);
+        policyReg.pinSkill(skillId, skillHash);
+        gate.setPolicyRegistry(policyReg);
+
+        registry.setModel(openEpistemicModelId, address(mockModel));
+        registry.setOpenWeightSpec(
+            openEpistemicModelId, true, ModelRegistry.AllowedInterface.EPISTEMIC_ONLY, weightsHash
+        );
+
+        registry.setModel(openInfraModelId, address(mockModel));
+        registry.setOpenWeightSpec(
+            openInfraModelId, true, ModelRegistry.AllowedInterface.INFRASTRUCTURAL_WITH_TEE, weightsHash
+        );
+
+        assertEq(
+            uint256(gate.classifyAgencyThreshold(ActionGate.ActionType.CHAT)),
+            uint256(ActionGate.AgencyThreshold.EPISTEMIC_ADVISORY)
+        );
+        assertEq(
+            uint256(gate.classifyAgencyThreshold(ActionGate.ActionType.TOOL_CALL)),
+            uint256(ActionGate.AgencyThreshold.INFRASTRUCTURAL_EXECUTABLE)
+        );
+
+        bytes memory pubkey = abi.encodePacked(signer);
+        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
+
+        // 1. Open-weight EPISTEMIC_ONLY tentando TOOL_CALL deve ser rejeitado fail-closed sem chamar chat().
+        (ActionGate.ActionRequestV2 memory epistemicToolReq,) =
+            _buildSignedBasicRequestV2(PROPOSAL_HASH, openEpistemicModelId, 1, PROMPT);
+        epistemicToolReq.actionType = ActionGate.ActionType.TOOL_CALL;
+        epistemicToolReq.capabilityFlags = gate.CAP_SKILL_PIN();
+        epistemicToolReq.skillId = skillId;
+        epistemicToolReq.skillHash = skillHash;
+        {
+            bytes32 h = gate.computeRequestV2MessageHash(epistemicToolReq);
+            (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, h);
+            epistemicToolReq.signature = abi.encodePacked(r, s, v);
+        }
+
+        // Das 4 chamadas executeRequestV2 abaixo (2 rejeitadas + 2 aprovadas), IChatModel.chat deve ser chamado exatamente 2 vezes.
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 2);
+        ActionGate.GateResult memory resEpistemic = gate.executeRequestV2(epistemicToolReq);
+        assertFalse(resEpistemic.approved, "EPISTEMIC_ONLY open-weight nao pode executar TOOL_CALL");
+        assertEq(resEpistemic.reasonCode, ReasonCodes.REASON_AGENCY_THRESHOLD_DENIED);
+        assertEq(resEpistemic.reply.length, 0);
+        assertEq(gate.lastNonce(signerKey), 0);
+
+        // 2. Open-weight INFRASTRUCTURAL_WITH_TEE tentando TOOL_CALL sem TEE e sem CAP_PROOF_ENVELOPE (bypass opt-in).
+        (ActionGate.ActionRequestV2 memory infraNoTeeReq,) =
+            _buildSignedBasicRequestV2(keccak256("prop-open-infra-no-tee"), openInfraModelId, 1, PROMPT);
+        infraNoTeeReq.actionType = ActionGate.ActionType.TOOL_CALL;
+        infraNoTeeReq.capabilityFlags = gate.CAP_SKILL_PIN();
+        infraNoTeeReq.skillId = skillId;
+        infraNoTeeReq.skillHash = skillHash;
+        {
+            bytes32 h = gate.computeRequestV2MessageHash(infraNoTeeReq);
+            (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, h);
+            infraNoTeeReq.signature = abi.encodePacked(r, s, v);
+        }
+
+        ActionGate.GateResult memory resNoTee = gate.executeRequestV2(infraNoTeeReq);
+        assertFalse(resNoTee.approved, "Open-weight TOOL_CALL sem TEE deve falhar fechado mesmo sem opt-in");
+        assertEq(resNoTee.reasonCode, ReasonCodes.REASON_AGENCY_THRESHOLD_DENIED);
+        assertEq(resNoTee.reply.length, 0);
+        assertEq(gate.lastNonce(signerKey), 0);
+
+        // 3. Open-weight EPISTEMIC_ONLY executando CHAT (epistêmico) continua permitido.
+        (ActionGate.ActionRequestV2 memory epistemicChatReq,) =
+            _buildSignedBasicRequestV2(keccak256("prop-open-chat"), openEpistemicModelId, 1, PROMPT);
+        epistemicChatReq.actionType = ActionGate.ActionType.CHAT;
+        {
+            bytes32 h = gate.computeRequestV2MessageHash(epistemicChatReq);
+            (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, h);
+            epistemicChatReq.signature = abi.encodePacked(r, s, v);
+        }
+        ActionGate.GateResult memory resChat = gate.executeRequestV2(epistemicChatReq);
+        assertTrue(resChat.approved, "Chamada CHAT epistemica de modelo open-weight deve ser permitida");
+        assertEq(resChat.reasonCode, ReasonCodes.APPROVED);
+        assertEq(gate.lastNonce(signerKey), 1);
+
+        // 4. Open-weight INFRASTRUCTURAL_WITH_TEE com prova + atestação TEE válidas é aprovado em TOOL_CALL.
+        uint256 attestorPk = 0x7EE9;
+        address attestor = vm.addr(attestorPk);
+        bytes32 mrEnclave = keccak256("agievm-agency-mrenclave");
+        bytes32 mrSigner = keccak256("agievm-agency-mrsigner");
+        bytes32 tcbUpToDate = keccak256("UpToDate");
+        bytes memory sampleQuote = hex"0300020000000000aabbccdd";
+
+        AlwaysValidProofVerifier proofVerifier = new AlwaysValidProofVerifier();
+        ProofSchemeRouter router = new ProofSchemeRouter(address(this));
+        router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, address(proofVerifier));
+        router.setSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, ProofSchemeRouter.ProofSchemeStatus.ACTIVE, 0, true
+        );
+        registry.setProofSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, ModelRegistry.ProofSchemeStatus.ACTIVE, 0, true
+        );
+        WavsSgxTeeVerifier tee = new WavsSgxTeeVerifier(address(this), 3600);
+        MockDcapQuoteVerifier dcap = new MockDcapQuoteVerifier(true, tcbUpToDate);
+        tee.setDcapQuoteVerifier(address(dcap), true);
+        tee.setPinnedMeasurement(mrEnclave, mrSigner, true);
+        tee.setPinnedMeasurement(mrEnclave, true);
+        tee.setAuthorizedAttestor(attestor, true);
+        gate.setProofSchemeRouter(router);
+        gate.setTeeAttestationVerifier(tee);
+
+        bytes32 workloadId = keccak256("agievm-open-weight-workload-001");
+        bytes memory proofEnvelope = abi.encode(bytes32(uint256(7)));
+        (ActionGate.ActionRequestV2 memory infraWithTeeReq,) =
+            _buildSignedBasicRequestV2(keccak256("prop-open-infra-tee-ok"), openInfraModelId, 2, PROMPT);
+        infraWithTeeReq.actionType = ActionGate.ActionType.TOOL_CALL;
+        infraWithTeeReq.capabilityFlags = gate.CAP_SKILL_PIN() | gate.CAP_PROOF_ENVELOPE();
+        infraWithTeeReq.skillId = skillId;
+        infraWithTeeReq.skillHash = skillHash;
+        infraWithTeeReq.proofSchemeId = ReasonCodes.PROOF_SCHEME_BN254_GROTH16;
+        infraWithTeeReq.workloadId = workloadId;
+        infraWithTeeReq.proofEnvelope = proofEnvelope;
+        bytes32 msgHashOk = gate.computeRequestV2MessageHash(infraWithTeeReq);
+        bytes32[] memory proofInputs = gate.computeExpectedProofPublicInputs(
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, msgHashOk, openInfraModelId, workloadId
+        );
+        infraWithTeeReq.proofPublicInputs = proofInputs;
+        bytes32 proofDigest = keccak256(abi.encode(proofEnvelope, proofInputs));
+        infraWithTeeReq.teeAttestation = _makeV2CoAttestation(
+            tee,
+            attestorPk,
+            mrEnclave,
+            mrSigner,
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
+            msgHashOk,
+            proofDigest,
+            workloadId,
+            uint64(block.timestamp),
+            tcbUpToDate,
+            sampleQuote
+        );
+        {
+            (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, msgHashOk);
+            infraWithTeeReq.signature = abi.encodePacked(r, s, v);
+        }
+
+        ActionGate.GateResult memory resWithTee = gate.executeRequestV2(infraWithTeeReq);
+        assertTrue(resWithTee.approved, "Open-weight TOOL_CALL com TEE e prova validos deve ser aprovado");
+        assertEq(resWithTee.reasonCode, ReasonCodes.APPROVED);
+        assertEq(gate.lastNonce(signerKey), 2);
+    }
+
     /// 14. AgencyThreshold fail-closed: modelos open-weight (com `weightsHash` vinculado no `ModelRegistry`)
     ///     em `ActionType.TOOL_CALL` exigem obrigatoriamente `CAP_PROOF_ENVELOPE` ou `CAP_DUAL_FACTOR_BN254_TEE`
     ///     com atestação TEE válida, enquanto `ActionType.CHAT` (advisory) permanece permitido sem TEE.
-    function testOpenWeightToolCallRejectedWithoutTeeAttestation() public {
+    function testOpenWeightWeightsHashToolCallRejectedWithoutTeeAttestation() public {
         vm.warp(1_800_000_000);
 
         bytes32 openWeightModelId = keccak256("open-weight-bitllm-v1");

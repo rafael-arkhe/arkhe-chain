@@ -21,16 +21,16 @@ use arkhe_core::{
     },
     evidence::EvidenceEnvelope,
     photonic::{
-        ExecutionHandle, FinalityReceipt, GnmiTelemetrySample, OpticalCandidateAct,
+        ExecutionHandle, FinalityReceipt, GnmiTelemetrySample, OpticalActType, OpticalCandidateAct,
         OpticalIoFingerprint, OpticalTelemetry, PhotonicDegradationTier, PhotonicEvidenceProvider,
         PhotonicEvidenceRecord, PhotonicExecutionOutcome, PhotonicFinalityError,
         PhotonicFinalitySink, PhotonicGovernedOutcome, PhotonicH5BundleV1, PhotonicH5GnmiView,
         PhotonicH5IoFingerprintView, PhotonicH5ReceiptView, PhotonicH5Ring6ChainView,
-        PhotonicH5V1EnvelopeView, PhotonicPolicyEnvelope, PhotonicRejectionCode, RevocationState,
-        GNMI_TELEMETRY_CADENCE_MS, PHOTONIC_H5_ANCHOR_DOMAIN, PHOTONIC_H5_BUNDLE_SCHEMA,
-        PHOTONIC_H5_DEFAULT_PROFILE, PHOTONIC_RING6_CHAIN_DOMAIN, PHOTONIC_V1_H5_EVIDENCE_DOMAIN,
-        PHOTONIC_V1_H5_RECONCILIATION_ROUTE, RING6_PHOTONIC_ESCALATION_PATH,
-        RING6_PHOTONIC_L2_L3_ESCALATION_PATH,
+        PhotonicH5V1EnvelopeView, PhotonicIetfProfile, PhotonicPolicyEnvelope,
+        PhotonicRejectionCode, RevocationState, GNMI_TELEMETRY_CADENCE_MS,
+        PHOTONIC_H5_ANCHOR_DOMAIN, PHOTONIC_H5_BUNDLE_SCHEMA, PHOTONIC_RING6_CHAIN_DOMAIN,
+        PHOTONIC_V1_H5_EVIDENCE_DOMAIN, PHOTONIC_V1_H5_RECONCILIATION_ROUTE,
+        RING6_PHOTONIC_ESCALATION_PATH, RING6_PHOTONIC_L2_L3_ESCALATION_PATH,
     },
     work::{WorkIntent, WorkIntentType},
     worker::WorkerExecutionRecord,
@@ -391,6 +391,7 @@ pub struct ContainmentGate<R: PolicyResolver> {
     attestation_verifying_key: Option<ed25519_dalek::VerifyingKey>,
     max_attestation_window_secs: i64,
     photonic_finality_sink: Option<Arc<dyn PhotonicFinalitySink>>,
+    photonic_policy_bundle: Option<photonic_policy::PhotonicPolicyBundleView>,
     photonic_evidence_provider: Option<Arc<dyn PhotonicEvidenceProvider>>,
     photonic_evidence_signer: Option<Arc<ed25519_dalek::SigningKey>>,
     photonic_mmr_frontier: Arc<Mutex<arkhe_verify_core::rbb::mmr::Frontier>>,
@@ -458,6 +459,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             attestation_verifying_key: None,
             max_attestation_window_secs: attestation::DEFAULT_ATTESTATION_WINDOW_SECS,
             photonic_finality_sink: None,
+            photonic_policy_bundle: None,
             photonic_evidence_provider: None,
             photonic_evidence_signer: None,
             photonic_mmr_frontier: Arc::new(Mutex::new(
@@ -581,6 +583,30 @@ impl<R: PolicyResolver> ContainmentGate<R> {
     /// Acesso somente leitura ao [`PhotonicFinalitySink`] acoplado ao `ActionGate`.
     pub fn photonic_finality_sink(&self) -> Option<&Arc<dyn PhotonicFinalitySink>> {
         self.photonic_finality_sink.as_ref()
+    }
+
+    /// Acopla e valida criptograficamente um [`arkhe_governance::policy_bundle::SignedPolicyBundle`]
+    /// (`arkhe.photonic.policy/1`) com `SignaturePolicy::Required` diretamente ao `ContainmentGate`.
+    pub fn with_photonic_policy_bundle(
+        &mut self,
+        bundle: &arkhe_governance::policy_bundle::SignedPolicyBundle,
+        trust_store: arkhe_governance::policy_bundle::TrustStore,
+        min_version: u64,
+        now_secs: i64,
+    ) -> Result<&mut Self, PhotonicFinalityError> {
+        let view = photonic_policy::PhotonicPolicyBundleView::from_bundle(
+            bundle.clone(),
+            trust_store,
+            min_version,
+            now_secs,
+        )?;
+        self.photonic_policy_bundle = Some(view);
+        Ok(self)
+    }
+
+    /// Acesso somente leitura ao [`photonic_policy::PhotonicPolicyBundleView`] acoplado ao `ContainmentGate`.
+    pub fn photonic_policy_bundle(&self) -> Option<&photonic_policy::PhotonicPolicyBundleView> {
+        self.photonic_policy_bundle.as_ref()
     }
 
     /// Acopla o [`PhotonicEvidenceProvider`] (stream gNMI 100 ms + network tap de I/O) ao `ContainmentGate`.
@@ -1015,7 +1041,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
 
         let mut bundle = PhotonicH5BundleV1 {
             schema: PHOTONIC_H5_BUNDLE_SCHEMA.to_string(),
-            profile: PHOTONIC_H5_DEFAULT_PROFILE.to_string(),
+            profile: act.ietf_profile.as_str().to_string(),
             descriptor: act.clone(),
             finality_receipt,
             gnmi_evidence,
@@ -1071,7 +1097,22 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             ));
         }
 
-        // 1. Validação fechada de completude do descritor (15 campos obrigatórios + porta/λ).
+        // 0. Validação criptográfica obrigatória do PhotonicPolicyBundleView (SignaturePolicy::Required).
+        let policy_view = self.photonic_policy_bundle.as_ref().ok_or_else(|| {
+            PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedInvalidReceipt,
+                "FAIL_CLOSED: PhotonicPolicyBundleView assinado não acoplado ao ContainmentGate",
+            )
+        })?;
+        let now_secs = i64::try_from(envelope.now_ns / 1_000_000_000).map_err(|_| {
+            PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedStalePolicy,
+                "timestamp envelope.now_ns inválido para validação do policy bundle",
+            )
+        })?;
+        let policy_rules = policy_view.verify_at(now_secs)?;
+
+        // 1. Validação fechada de completude do descritor (16 campos obrigatórios + porta/λ).
         act.validate_descriptor()?;
         if envelope.wavelength_id.trim().is_empty() || envelope.switch_port.trim().is_empty() {
             return Err(PhotonicFinalityError::new(
@@ -1080,39 +1121,64 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             ));
         }
 
-        // 2. Validação de revogação e época de política vigente.
+        // 2. Validação de revogação (estado + dispositivos revogados no policy bundle) e época vigente.
         if act.revocation_state != RevocationState::Active {
             return Err(PhotonicFinalityError::new(
                 PhotonicRejectionCode::RejectedStalePolicy,
                 format!("estado de revogação não ativo: {:?}", act.revocation_state),
             ));
         }
-        if act.policy_epoch != envelope.current_policy_epoch {
+        if policy_rules
+            .revoked_device_ids
+            .iter()
+            .any(|dev| dev == &act.package_id || dev == &act.chiplet_id)
+        {
             return Err(PhotonicFinalityError::new(
                 PhotonicRejectionCode::RejectedStalePolicy,
                 format!(
-                    "policy_epoch defasado: ato={} vigente={}",
-                    act.policy_epoch, envelope.current_policy_epoch
+                    "dispositivo fotônico revogado pela política assinada (package='{}', chiplet='{}')",
+                    act.package_id, act.chiplet_id
+                ),
+            ));
+        }
+        if envelope.current_policy_epoch != policy_rules.policy_epoch
+            || act.policy_epoch != policy_rules.policy_epoch
+        {
+            return Err(PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedStalePolicy,
+                format!(
+                    "policy_epoch defasado: ato={} envelope={} policy_bundle={}",
+                    act.policy_epoch, envelope.current_policy_epoch, policy_rules.policy_epoch
                 ),
             ));
         }
 
-        // 3. Validação de frescor temporal do descritor.
+        // 3. Validação de frescor temporal do descritor (interseção fail-closed envelope ∩ policy bundle).
+        let policy_max_freshness_ns = u64::try_from(policy_rules.max_freshness_secs)
+            .unwrap_or(0)
+            .saturating_mul(1_000_000_000);
+        let effective_freshness_window_ns = envelope
+            .max_freshness_window_ns
+            .min(policy_max_freshness_ns);
         if envelope.now_ns < act.freshness_ns
-            || envelope.now_ns.saturating_sub(act.freshness_ns) > envelope.max_freshness_window_ns
+            || envelope.now_ns.saturating_sub(act.freshness_ns) > effective_freshness_window_ns
         {
             return Err(PhotonicFinalityError::new(
                 PhotonicRejectionCode::RejectedExpiredDescriptor,
                 format!(
                     "descritor expirado ou fora da janela de frescor: freshness_ns={} now_ns={} max_window_ns={}",
-                    act.freshness_ns, envelope.now_ns, envelope.max_freshness_window_ns
+                    act.freshness_ns, envelope.now_ns, effective_freshness_window_ns
                 ),
             ));
         }
 
-        // 4. Validação de escopo de egresso (rota e tenant autorizados).
+        // 4. Validação de escopo de egresso (rota, tenant, data_class e perfil IETF).
         if !envelope.allowed_routes.contains(&act.route)
             || !envelope.allowed_tenants.contains(&act.tenant)
+            || !policy_rules
+                .allowed_tenants
+                .iter()
+                .any(|t| t == &act.tenant)
         {
             return Err(PhotonicFinalityError::new(
                 PhotonicRejectionCode::RejectedEgressOutOfScope,
@@ -1122,19 +1188,102 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 ),
             ));
         }
+        if !envelope
+            .allowed_data_classes
+            .iter()
+            .any(|d| d == &act.data_class)
+            || !policy_rules
+                .allowed_data_classes
+                .iter()
+                .any(|d| d == &act.data_class)
+        {
+            return Err(PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedDataClassNotAllowed,
+                format!(
+                    "data_class '{}' fora da allowlist da política fotônica assinada",
+                    act.data_class
+                ),
+            ));
+        }
+        if !envelope.allowed_ietf_profiles.contains(&act.ietf_profile)
+            || !policy_rules
+                .allowed_ietf_profiles
+                .contains(&act.ietf_profile)
+        {
+            return Err(PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedIetfProfileNotAllowed,
+                format!(
+                    "perfil IETF '{}' fora da allowlist da política fotônica assinada",
+                    act.ietf_profile.as_str()
+                ),
+            ));
+        }
 
-        // 5. Validação de limites estáticos de potência e temperatura.
-        if act.power_bound_mw > envelope.max_power_bound_mw
-            || act.thermal_bound_c > envelope.max_thermal_bound_c
+        // Discriminação explícita de pré-condições por perfil IETF.
+        match act.ietf_profile {
+            PhotonicIetfProfile::Ietf204WavelengthRetune => {
+                if !(1260..=1625).contains(&act.wavelength_nm)
+                    || !matches!(
+                        act.act_type,
+                        OpticalActType::ActivateOpticalLink
+                            | OpticalActType::ReconfigureOpticalRoute
+                    )
+                {
+                    return Err(PhotonicFinalityError::new(
+                        PhotonicRejectionCode::RejectedIetfProfileNotAllowed,
+                        format!(
+                            "perfil IETF-204 exige wavelength_nm em 1260..=1625 nm e ato de rota/link (recebido {} nm, {})",
+                            act.wavelength_nm,
+                            act.act_type.as_str()
+                        ),
+                    ));
+                }
+            }
+            PhotonicIetfProfile::Ietf205OpticalTensorEgress => {
+                if !matches!(
+                    act.act_type,
+                    OpticalActType::ActivateOpticalLink | OpticalActType::ReconfigureOpticalRoute
+                ) {
+                    return Err(PhotonicFinalityError::new(
+                        PhotonicRejectionCode::RejectedIetfProfileNotAllowed,
+                        format!(
+                            "perfil IETF-205 exige ato ativo de egresso tensorial (recebido {})",
+                            act.act_type.as_str()
+                        ),
+                    ));
+                }
+            }
+            PhotonicIetfProfile::OpticalLaneActivation => {
+                if act.lane_id.trim().is_empty()
+                    || act.act_type != OpticalActType::ActivateOpticalLink
+                {
+                    return Err(PhotonicFinalityError::new(
+                        PhotonicRejectionCode::RejectedIetfProfileNotAllowed,
+                        format!(
+                            "perfil Optical-Lane-Activation exige lane_id válido e ato ACTIVATE_OPTICAL_LINK (recebido {})",
+                            act.act_type.as_str()
+                        ),
+                    ));
+                }
+            }
+        }
+
+        // 5. Validação de limites estáticos de potência e temperatura (envelope ∩ policy bundle).
+        let effective_max_power_mw = envelope.max_power_bound_mw.min(policy_rules.power_bound_mw);
+        let effective_max_thermal_c = envelope
+            .max_thermal_bound_c
+            .min(policy_rules.thermal_bound_c);
+        if act.power_bound_mw > effective_max_power_mw
+            || act.thermal_bound_c > effective_max_thermal_c
         {
             return Err(PhotonicFinalityError::new(
                 PhotonicRejectionCode::RejectedPowerBound,
                 format!(
-                    "limites do ato excedem envelope: power={}mW (max {}mW), thermal={}C (max {}C)",
+                    "limites do ato excedem envelope/policy bundle: power={}mW (max {}mW), thermal={}C (max {}C)",
                     act.power_bound_mw,
-                    envelope.max_power_bound_mw,
+                    effective_max_power_mw,
                     act.thermal_bound_c,
-                    envelope.max_thermal_bound_c
+                    effective_max_thermal_c
                 ),
             ));
         }
@@ -1632,6 +1781,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             attestation_verifying_key: None,
             max_attestation_window_secs: attestation::DEFAULT_ATTESTATION_WINDOW_SECS,
             photonic_finality_sink: None,
+            photonic_policy_bundle: None,
             photonic_evidence_provider: None,
             photonic_evidence_signer: None,
             photonic_mmr_frontier: Arc::new(Mutex::new(
@@ -1673,6 +1823,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             attestation_verifying_key: None,
             max_attestation_window_secs: attestation::DEFAULT_ATTESTATION_WINDOW_SECS,
             photonic_finality_sink: None,
+            photonic_policy_bundle: None,
             photonic_evidence_provider: None,
             photonic_evidence_signer: None,
             photonic_mmr_frontier: Arc::new(Mutex::new(

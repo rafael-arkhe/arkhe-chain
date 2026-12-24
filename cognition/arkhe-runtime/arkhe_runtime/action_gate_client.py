@@ -15,7 +15,10 @@ import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from enum import IntEnum
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from arkhe_runtime.operational_governance import AsmSlotCandidateAct
 
 from arkhe_runtime.aaca_operational_seams import (
     REASON_REJECTED_ALGORITHM_MISMATCH,
@@ -48,11 +51,13 @@ from arkhe_runtime.episodic_memory import (
 )
 from arkhe_runtime.http_egress import fetch_bounded_json
 from arkhe_runtime.inference_envelope import (
+    REASON_AGENCY_THRESHOLD_DENIED_HEX,
     REASON_REJECTED_INDETERMINATE_HEX,
     REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX,
     REASON_REJECTED_MODEL_WEIGHTS_MISMATCH_HEX,
     SECP256K1_HALF_N,
     UNATTESTED_LOCAL_HARDWARE_QUOTE,
+    AgencyTier,
     BitLlmGatewayError,
     BitLlmGatewayProtocol,
     BitLlmInferenceBackendProtocol,
@@ -61,6 +66,7 @@ from arkhe_runtime.inference_envelope import (
     EnvelopeValidationResult,
     InferenceEnvelope,
     ModelWeightsRegistryProtocol,
+    classify_agency_tier,
     compute_accounted_tokens,
     compute_bitllm_receipt_digest,
     compute_inference_envelope_digest,
@@ -68,6 +74,13 @@ from arkhe_runtime.inference_envelope import (
     is_valid_hardware_quote,
     normalize_bytes32_strict,
     normalize_evm_address_strict,
+)
+from arkhe_runtime.model_artifact_manifest import (
+    REASON_OPEN_WEIGHT_INTEGRITY_MISMATCH,
+    AgencyThreshold,
+    AttestedEvidentiaryAnchoring,
+    ModelArtifactManifestError,
+    OpenWeightBundleSpec,
 )
 from arkhe_runtime.operational_governance import (
     ACTION_TYPE_STATE_TRANSITION,
@@ -116,8 +129,7 @@ CAP_HTN_STEP = 1 << 4
 ACTION_TYPE_CHAT = 0
 ACTION_TYPE_TOOL_CALL = 1
 REASON_G_FAIL_HEX = keccak256_hex(b"G_FAIL")
-REASON_AGENCY_THRESHOLD_DENIED = keccak256_hex(b"REASON_AGENCY_THRESHOLD_DENIED")
-REASON_AGENCY_THRESHOLD_DENIED_HEX = REASON_AGENCY_THRESHOLD_DENIED
+REASON_AGENCY_THRESHOLD_DENIED = REASON_AGENCY_THRESHOLD_DENIED_HEX
 REASON_REJECTED_SEAM_S7_MISSING_HEX = keccak256_hex(b"REJECTED_SEAM_S7_MISSING")
 REASON_REJECTED_SEAM_S7_FAILED_HEX = keccak256_hex(b"REJECTED_SEAM_S7_FAILED")
 REASON_REJECTED_REPLAY_NONCE_HEX = keccak256_hex(b"REJECTED_REPLAY_NONCE")
@@ -133,6 +145,9 @@ REASON_REJECTED_INSUFFICIENT_EPISTEMIC_STATE_HEX = keccak256_hex(
 REASON_REJECTED_ALGORITHM_MISMATCH_HEX = keccak256_hex(b"REJECTED_ALGORITHM_MISMATCH")
 REASON_REJECTED_CONTAINMENT_L5_ABSORBING_HEX = keccak256_hex(b"REJECTED_CONTAINMENT_L5_ABSORBING")
 REASON_REJECTED_MISSING_FINALITY_RECEIPT_HEX = keccak256_hex(b"REJECTED_MISSING_FINALITY_RECEIPT")
+REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX = keccak256_hex(b"REJECTED_OPEN_WEIGHT_INTERFACE")
+REASON_REJECTED_OPEN_WEIGHT_TEE_ANCHORING_HEX = keccak256_hex(b"REJECTED_OPEN_WEIGHT_TEE_ANCHORING")
+REASON_REJECTED_OPEN_WEIGHT_INTEGRITY_HEX = keccak256_hex(b"REJECTED_OPEN_WEIGHT_INTEGRITY")
 REASON_REJECTED_UNSAFE_TRAJECTORY_HEX = keccak256_hex(REASON_REJECTED_UNSAFE_TRAJECTORY.encode())
 REASON_REJECTED_CAUTION_WITHOUT_STOP_HEX = keccak256_hex(
     REASON_REJECTED_CAUTION_WITHOUT_STOP.encode()
@@ -771,8 +786,9 @@ def validate_inference_envelope(
     model_registry: ModelWeightsRegistryProtocol | None,
     expected_proposal_hash: str | None = None,
     expected_model_id: str | None = None,
-    require_tee_attestation: bool = False,
-    action_type: int = ACTION_TYPE_CHAT,
+    require_tee_attestation: bool = True,
+    agency_tier: AgencyTier | None = None,
+    action_type: int | None = None,
 ) -> EnvelopeValidationResult:
     """Valida em modo estritamente fail-closed (`INV-ARKHE-09`) um `InferenceEnvelope` para G4.
 
@@ -832,17 +848,56 @@ def validate_inference_envelope(
             detail="workload_id ausente no InferenceEnvelope",
         )
 
-    if _is_infrastructural_action_type(action_type):
-        if not is_valid_hardware_quote(envelope.hardware_quote, require_tee=True):
-            return EnvelopeValidationResult(
-                valid=False,
-                reason_code=REASON_AGENCY_THRESHOLD_DENIED,
-                detail=(
-                    "AgencyThreshold: ação executável (TOOL_CALL) de modelo open-weight "
-                    "rejeita UNATTESTED_LOCAL e exige atestação TEE válida"
-                ),
+    if agency_tier is not None and action_type is not None:
+        tier_from_arg = classify_agency_tier(agency_tier)
+        tier_from_action = (
+            AgencyTier.INFRASTRUCTURAL_EXECUTABLE
+            if _is_infrastructural_action_type(action_type)
+            else AgencyTier.EPISTEMIC_ADVISORY
+        )
+        resolved_tier = (
+            AgencyTier.INFRASTRUCTURAL_EXECUTABLE
+            if (
+                tier_from_arg == AgencyTier.INFRASTRUCTURAL_EXECUTABLE
+                or tier_from_action == AgencyTier.INFRASTRUCTURAL_EXECUTABLE
             )
-    elif not is_valid_hardware_quote(envelope.hardware_quote, require_tee=require_tee_attestation):
+            else AgencyTier.EPISTEMIC_ADVISORY
+        )
+    elif agency_tier is not None:
+        resolved_tier = classify_agency_tier(agency_tier)
+    elif action_type is not None:
+        resolved_tier = (
+            AgencyTier.INFRASTRUCTURAL_EXECUTABLE
+            if _is_infrastructural_action_type(action_type)
+            else AgencyTier.EPISTEMIC_ADVISORY
+        )
+    else:
+        resolved_tier = AgencyTier.INFRASTRUCTURAL_EXECUTABLE
+
+    effective_require_tee = (
+        True
+        if resolved_tier == AgencyTier.INFRASTRUCTURAL_EXECUTABLE
+        else bool(require_tee_attestation)
+    )
+    if (
+        isinstance(envelope.hardware_quote, str)
+        and envelope.hardware_quote.strip() == UNATTESTED_LOCAL_HARDWARE_QUOTE
+        and resolved_tier == AgencyTier.INFRASTRUCTURAL_EXECUTABLE
+    ):
+        return EnvelopeValidationResult(
+            valid=False,
+            reason_code=REASON_AGENCY_THRESHOLD_DENIED_HEX,
+            detail=(
+                "FAIL_CLOSED: UNATTESTED_LOCAL restrito exclusivamente a chamadas epistêmicas "
+                "(AgencyTier.EPISTEMIC_ADVISORY)"
+            ),
+        )
+
+    if not is_valid_hardware_quote(
+        envelope.hardware_quote,
+        require_tee=effective_require_tee,
+        agency_tier=resolved_tier,
+    ):
         return EnvelopeValidationResult(
             valid=False,
             reason_code=REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX,
@@ -1262,12 +1317,13 @@ class ActionGateClient:
         receipt_poll_interval_secs: float = 0.2,
         bitllm_gateway: BitLlmGatewayProtocol | None = None,
         model_registry: ModelWeightsRegistryProtocol | None = None,
-        require_tee_attestation: bool = False,
+        require_tee_attestation: bool = True,
         bitllm_executor: Callable[[str, str, int, bytes, InferenceEnvelope], ActionGateReceipt]
         | None = None,
         require_aaca_receipt: bool = False,
         aaca_seam_s5_binder: SeamS5ActionGateBinder | None = None,
         default_containment_level: ContainmentLevel | None = None,
+        open_weight_bundle: OpenWeightBundleSpec | None = None,
         trajectory_risk_evaluator: TrajectoryRiskEvaluatorProtocol | None = None,
         enable_trajectory_risk_gate: bool = True,
         trajectory_safety_evaluator: TrajectorySafetyEvaluator | None = None,
@@ -1306,6 +1362,7 @@ class ActionGateClient:
             if default_containment_level is not None
             else None
         )
+        self.open_weight_bundle: OpenWeightBundleSpec | None = open_weight_bundle
         self._nonce = int(starting_nonce)
         self.timeout_secs = float(timeout_secs)
         self.last_request_v2: dict[str, Any] | None = None
@@ -1781,6 +1838,129 @@ class ActionGateClient:
             verdict.effective_containment_level,
         )
 
+    def _reject_open_weight_containment(
+        self,
+        *,
+        reason_code: str,
+        proposal_hash: str,
+        nonce: int,
+        prompt: bytes,
+        action: str,
+        resolved_scope: str,
+        resolved_plan_id: str,
+        resolved_step_index: int,
+        resolved_parent_receipt: str,
+        resolved_parents: tuple[str, ...],
+    ) -> ActionGateReceipt:
+        return ActionGateReceipt(
+            approved=False,
+            reason_code=reason_code,
+            receipt_hash=ZERO_BYTES32_HEX,
+            parent_hash=ZERO_BYTES32_HEX,
+            model_id=self.model_id,
+            chat_seed=ZERO_BYTES32_HEX,
+            reply_hash=ZERO_BYTES32_HEX,
+            reply=b"",
+            sequence=0,
+            mmr_root=ZERO_BYTES32_HEX,
+            proposal_hash=proposal_hash,
+            nonce=nonce,
+            prompt=prompt,
+            action=action,
+            tx_hash=None,
+            action_scope=resolved_scope,
+            plan_id=resolved_plan_id,
+            step_index=resolved_step_index,
+            parent_receipt_hash=resolved_parent_receipt,
+            causal_parents=resolved_parents,
+            terminal_state=TERMINAL_STATE_G_FAIL,
+        )
+
+    def _enforce_open_weight_interface_containment(
+        self,
+        *,
+        open_weight_bundle: OpenWeightBundleSpec | None,
+        agency_threshold: AgencyThreshold | str,
+        evidential_anchoring: AttestedEvidentiaryAnchoring | None,
+        proposal_hash: str,
+        nonce: int,
+        prompt: bytes,
+        action: str,
+        resolved_scope: str,
+        resolved_plan_id: str,
+        resolved_step_index: int,
+        resolved_parent_receipt: str,
+        resolved_parents: tuple[str, ...],
+    ) -> ActionGateReceipt | None:
+        """Enforça contenção de interface e ancoragem TEE fail-closed para modelos open-weight."""
+        bundle = open_weight_bundle if open_weight_bundle is not None else self.open_weight_bundle
+        if bundle is None:
+            return None
+
+        reject_kwargs: dict[str, Any] = {
+            "proposal_hash": proposal_hash,
+            "nonce": nonce,
+            "prompt": prompt,
+            "action": action,
+            "resolved_scope": resolved_scope,
+            "resolved_plan_id": resolved_plan_id,
+            "resolved_step_index": resolved_step_index,
+            "resolved_parent_receipt": resolved_parent_receipt,
+            "resolved_parents": resolved_parents,
+        }
+
+        if not isinstance(bundle, OpenWeightBundleSpec):
+            return self._reject_open_weight_containment(
+                reason_code=REASON_REJECTED_OPEN_WEIGHT_INTEGRITY_HEX,
+                **reject_kwargs,
+            )
+        try:
+            bundle.validate()
+            resolved_interface = bundle.resolved_allowed_interface()
+        except ModelArtifactManifestError:
+            return self._reject_open_weight_containment(
+                reason_code=REASON_REJECTED_OPEN_WEIGHT_INTEGRITY_HEX,
+                **reject_kwargs,
+            )
+
+        try:
+            resolved_threshold = (
+                agency_threshold
+                if isinstance(agency_threshold, AgencyThreshold)
+                else AgencyThreshold(str(agency_threshold).strip())
+            )
+        except ValueError:
+            return self._reject_open_weight_containment(
+                reason_code=REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX,
+                **reject_kwargs,
+            )
+
+        if not resolved_interface.permits(resolved_threshold):
+            return self._reject_open_weight_containment(
+                reason_code=REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX,
+                **reject_kwargs,
+            )
+
+        if resolved_threshold == AgencyThreshold.EXECUTABLE:
+            if not isinstance(evidential_anchoring, AttestedEvidentiaryAnchoring):
+                return self._reject_open_weight_containment(
+                    reason_code=REASON_REJECTED_OPEN_WEIGHT_TEE_ANCHORING_HEX,
+                    **reject_kwargs,
+                )
+            try:
+                evidential_anchoring.validate_for_bundle(bundle)
+            except ModelArtifactManifestError as exc:
+                reason_hex = (
+                    REASON_REJECTED_OPEN_WEIGHT_INTEGRITY_HEX
+                    if exc.reason == REASON_OPEN_WEIGHT_INTEGRITY_MISMATCH
+                    else REASON_REJECTED_OPEN_WEIGHT_TEE_ANCHORING_HEX
+                )
+                return self._reject_open_weight_containment(
+                    reason_code=reason_hex,
+                    **reject_kwargs,
+                )
+        return None
+
     @staticmethod
     def _extract_reasoning_text(
         reasoning: str | None,
@@ -1926,6 +2106,9 @@ class ActionGateClient:
         enable_htn_step: bool | None = None,
         aaca_competence_receipt: AacaCompetenceReceiptRef | None = None,
         containment_level: ContainmentLevel | None = None,
+        open_weight_bundle: OpenWeightBundleSpec | None = None,
+        agency_threshold: AgencyThreshold = AgencyThreshold.ADVISORY,
+        evidential_anchoring: AttestedEvidentiaryAnchoring | None = None,
         reasoning: str | None = None,
         trajectory_steps: Sequence[TrajectoryStep | Mapping[str, Any]] | None = None,
         action_type: int = ActionType.CHAT,
@@ -2017,6 +2200,23 @@ class ActionGateClient:
         )
         if rejected_aaca is not None:
             return rejected_aaca
+
+        rejected_open_weight = self._enforce_open_weight_interface_containment(
+            open_weight_bundle=open_weight_bundle,
+            agency_threshold=agency_threshold,
+            evidential_anchoring=evidential_anchoring,
+            proposal_hash=proposal_hash,
+            nonce=nonce,
+            prompt=prompt,
+            action=action,
+            resolved_scope=resolved_scope,
+            resolved_plan_id=resolved_plan_id,
+            resolved_step_index=resolved_step_index,
+            resolved_parent_receipt=resolved_parent_receipt,
+            resolved_parents=resolved_parents,
+        )
+        if rejected_open_weight is not None:
+            return rejected_open_weight
 
         # AgencyThreshold fail-closed: modelos open-weight em TOOL_CALL exigem CAP_PROOF_ENVELOPE
         # ou CAP_DUAL_FACTOR_BN254_TEE antes de invocar executor ou transmitir transação.
@@ -2552,6 +2752,46 @@ class ActionGateClient:
             ),
         )
 
+    def submit_asm_candidate_act(
+        self,
+        act: AsmSlotCandidateAct,
+        *,
+        step_index: int = 0,
+        causal_parents: tuple[str, ...] = (),
+        plan_id: str | None = None,
+        parent_receipt_hash: str | None = None,
+    ) -> ActionGateReceipt:
+        """Submete um `AsmSlotCandidateAct` ao `ActionGate` mapeado ao envelope `TOOL_CALL` assinado."""
+        expected_digest = act.compute_proposal_digest_jcs()
+        if act.proposal_digest_jcs.strip().lower() != expected_digest:
+            raise ValueError(
+                "proposal_digest_jcs divergente do digest canônico NFC+JCS do AsmCandidateAct."
+            )
+        telemetry: dict[str, Any] = {
+            "action_scope": act.action_scope,
+            "op": act.op,
+            "target_slot_id": act.target_slot_id,
+            "proposal_digest_jcs": expected_digest,
+            "rationale_tau": act.rationale_tau,
+            "action_type": "TOOL_CALL",
+        }
+        if act.weight_delta is not None:
+            telemetry["weight_delta_micros"] = round(float(act.weight_delta) * 1_000_000)
+        if act.compressed_summary is not None:
+            telemetry["compressed_summary"] = act.compressed_summary
+        return self.execute_action(
+            action=f"asm:{act.op}",
+            goal="ASM_STATE_TRANSITION",
+            anchor=act.target_slot_id,
+            telemetry=telemetry,
+            step_index=step_index,
+            causal_parents=causal_parents,
+            action_scope=act.action_scope,
+            plan_id=plan_id,
+            parent_receipt_hash=parent_receipt_hash,
+            action_type=ACTION_TYPE_TOOL_CALL,
+        )
+
     def execute_action_with_bitllm(
         self,
         *,
@@ -2573,7 +2813,8 @@ class ActionGateClient:
         proposal_hash: str | None = None,
         aaca_competence_receipt: AacaCompetenceReceiptRef | None = None,
         containment_level: ContainmentLevel | None = None,
-        action_type: int = ACTION_TYPE_CHAT,
+        agency_tier: AgencyTier | None = None,
+        action_type: int | None = None,
         trajectory_steps: Sequence[TrajectoryStep | Mapping[str, Any]] | None = None,
         capability_tags: Sequence[str] | None = None,
         risk_weight: float | None = None,
@@ -2746,6 +2987,7 @@ class ActionGateClient:
             expected_proposal_hash=resolved_proposal,
             expected_model_id=self.model_id,
             require_tee_attestation=self.require_tee_attestation,
+            agency_tier=agency_tier,
             action_type=action_type,
         )
         if not validation.valid:
@@ -2994,7 +3236,8 @@ class ActionGateClient:
         *,
         gateway: BitLlmGatewayProtocol | None = None,
         model_registry: ModelWeightsRegistryProtocol | None = None,
-        action_type: int = ACTION_TYPE_CHAT,
+        agency_tier: AgencyTier | None = None,
+        action_type: int | None = None,
     ) -> tuple[bool, InferenceEnvelope | None, str]:
         """Executa replay determinístico de um recibo G4 BitLLM e valida integridade ponta a ponta."""
         if not receipt.approved or receipt.inference_envelope is None:
@@ -3024,6 +3267,7 @@ class ActionGateClient:
             expected_proposal_hash=receipt.proposal_hash,
             expected_model_id=receipt.model_id,
             require_tee_attestation=self.require_tee_attestation,
+            agency_tier=agency_tier,
             action_type=action_type,
         )
         if not validation.valid:
@@ -3151,7 +3395,7 @@ class LocalActionGateSimulator:
         veto_actions: set[str] | None = None,
         seam_s7_enabled: bool = True,
         model_registry: ModelWeightsRegistryProtocol | None = None,
-        require_tee_attestation: bool = False,
+        require_tee_attestation: bool = True,
         gate_version: bytes = b"agievm-stage0",
         policy_id: bytes = b"policy:default",
     ) -> None:
@@ -3177,7 +3421,8 @@ class LocalActionGateSimulator:
         prompt: bytes,
         envelope: InferenceEnvelope,
         *,
-        action_type: int = ACTION_TYPE_CHAT,
+        agency_tier: AgencyTier | None = None,
+        action_type: int | None = None,
     ) -> ActionGateReceipt:
         """Executa o fluxo G4 `executeActionWithBitLlmReceipt` em modo estritamente fail-closed."""
         if action in self.veto_actions:
@@ -3230,6 +3475,7 @@ class LocalActionGateSimulator:
             expected_proposal_hash=proposal_hash,
             expected_model_id=self.model_id,
             require_tee_attestation=self.require_tee_attestation,
+            agency_tier=agency_tier,
             action_type=action_type,
         )
         if not validation.valid:
@@ -3462,6 +3708,26 @@ class EvmActionGateAdapter:
         self.client = client
         self.episodic_memory = episodic_memory
         self.history: list[ActionGateReceipt] = []
+
+    def submit_asm_candidate_act(
+        self,
+        act: AsmSlotCandidateAct,
+        *,
+        step_index: int = 0,
+        causal_parents: tuple[str, ...] = (),
+        plan_id: str | None = None,
+        parent_receipt_hash: str | None = None,
+    ) -> ActionGateReceipt:
+        """Encaminha `AsmSlotCandidateAct` ao `ActionGateClient` subjacente sob envelope `TOOL_CALL`."""
+        receipt = self.client.submit_asm_candidate_act(
+            act,
+            step_index=step_index,
+            causal_parents=causal_parents,
+            plan_id=plan_id,
+            parent_receipt_hash=parent_receipt_hash,
+        )
+        self.history.append(receipt)
+        return receipt
 
     def execute_action(
         self,

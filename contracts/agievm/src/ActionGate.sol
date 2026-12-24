@@ -55,6 +55,12 @@ contract ActionGate {
         STATE_TRANSITION
     }
 
+    /// @notice Fronteira de agência entre chamadas puramente epistêmicas e ações infraestruturais executáveis.
+    enum AgencyThreshold {
+        EPISTEMIC_ADVISORY,
+        INFRASTRUCTURAL_EXECUTABLE
+    }
+
     struct GateResult {
         bool approved;
         bytes32 reasonCode;
@@ -1063,6 +1069,16 @@ contract ActionGate {
 
         digests.hasProofEnvelope = isV2 && ((req.capabilityFlags & CAP_PROOF_ENVELOPE) != 0);
         digests.hasDualFactor = isV2 && ((req.capabilityFlags & CAP_DUAL_FACTOR_BN254_TEE) != 0);
+        bytes32 agencyProofDigest;
+        {
+            bool agencyOk;
+            bytes32 agencyReason;
+            (agencyOk, agencyReason, agencyProofDigest) =
+                _enforceAgencyThreshold(req, messageHash, digests.hasProofEnvelope, digests.hasDualFactor);
+            if (!agencyOk) {
+                return _shortCircuitGFail(agencyReason, req.proposalHash);
+            }
+        }
         {
             (bool agencyOk, bytes32 agencyReason) = _checkAgencyThreshold(
                 req.modelId, req.actionType, isV2, digests.hasProofEnvelope, digests.hasDualFactor, hasBitLlmReceipt
@@ -1082,11 +1098,13 @@ contract ActionGate {
         {
             bool hvOk;
             bytes32 hvReason;
-            (hvOk, hvReason, digests.proofDigest) =
+            bytes32 hvProofDigest;
+            (hvOk, hvReason, hvProofDigest) =
                 _verifyHighValueProof(req, messageHash, digests.hasProofEnvelope, digests.hasDualFactor);
             if (!hvOk) {
                 return _shortCircuitGFail(hvReason, req.proposalHash);
             }
+            digests.proofDigest = hvProofDigest != bytes32(0) ? hvProofDigest : agencyProofDigest;
         }
 
         // 6a. G4: Validação fail-closed do recibo de inferência BitLLM e exigência de ancoragem probatória atestada
@@ -1301,6 +1319,56 @@ contract ActionGate {
         } catch {
             return (false, ReasonCodes.REJECTED_SEAM_S6_UNAVAILABLE, bytes32(0), bytes32(0));
         }
+    }
+
+    /// @notice Classifica `ActionType` na fronteira de agência (`AgencyThreshold`) em modo fail-closed.
+    function classifyAgencyThreshold(ActionType actionType) public pure returns (AgencyThreshold) {
+        if (actionType == ActionType.CHAT) {
+            return AgencyThreshold.EPISTEMIC_ADVISORY;
+        }
+        return AgencyThreshold.INFRASTRUCTURAL_EXECUTABLE;
+    }
+
+    /// @dev Enforcement fail-closed da fronteira `AgencyThreshold` para modelos open-weight.
+    ///      Consulta `modelRegistry.openWeightSpec(req.modelId)` e rejeita `ActionType.TOOL_CALL`
+    ///      quando `allowedInterface == EPISTEMIC_ONLY` ou quando não houver atestação TEE +
+    ///      recibo probatório válido (independentemente de `capabilityFlags` opt-in).
+    function _enforceAgencyThreshold(
+        ActionRequestV2 memory req,
+        bytes32 messageHash,
+        bool hasProofEnvelope,
+        bool hasDualFactor
+    ) internal view returns (bool ok, bytes32 reasonCode, bytes32 proofDigest) {
+        if (classifyAgencyThreshold(req.actionType) != AgencyThreshold.INFRASTRUCTURAL_EXECUTABLE) {
+            return (true, ReasonCodes.APPROVED, bytes32(0));
+        }
+        ModelRegistry.OpenWeightSpec memory spec = modelRegistry.openWeightSpec(req.modelId);
+        if (spec.allowedInterface == ModelRegistry.AllowedInterface.EPISTEMIC_ONLY) {
+            return (false, ReasonCodes.REASON_AGENCY_THRESHOLD_DENIED, bytes32(0));
+        }
+        if (!spec.isOpenWeight) {
+            return (true, ReasonCodes.APPROVED, bytes32(0));
+        }
+        if (hasDualFactor) {
+            if (req.dualFactor.teeAttestation.length == 0) {
+                return (false, ReasonCodes.REASON_AGENCY_THRESHOLD_DENIED, bytes32(0));
+            }
+            return (true, ReasonCodes.APPROVED, bytes32(0));
+        }
+        if (hasProofEnvelope) {
+            if (req.teeAttestation.length == 0 || req.proofEnvelope.length == 0) {
+                return (false, ReasonCodes.REASON_AGENCY_THRESHOLD_DENIED, bytes32(0));
+            }
+            return (true, ReasonCodes.APPROVED, bytes32(0));
+        }
+        if (req.teeAttestation.length == 0 || req.proofEnvelope.length == 0) {
+            return (false, ReasonCodes.REASON_AGENCY_THRESHOLD_DENIED, bytes32(0));
+        }
+        (bool envelopeOk,, bytes32 computedDigest) = _verifyProofEnvelopeCapability(req, messageHash);
+        if (!envelopeOk) {
+            return (false, ReasonCodes.REASON_AGENCY_THRESHOLD_DENIED, bytes32(0));
+        }
+        return (true, ReasonCodes.APPROVED, computedDigest);
     }
 
     /// @dev Costura interna única de verificação para ações de alto valor (`CAP_PROOF_ENVELOPE` e
