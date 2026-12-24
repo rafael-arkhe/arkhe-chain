@@ -18,7 +18,7 @@ use arkhe_core::{
 };
 use arkhe_federation_proto::{
     sign_coherence_report, sign_work_intent, CoherenceReport, FederationQuarantineServiceClient,
-    MtlsMaterials, OodHoldState, WorkIntent, PROTOCOL_VERSION,
+    MtlsMaterials, OodHoldState, WorkIntent, WorkloadIdentityBinding, PROTOCOL_VERSION,
 };
 use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
 use arkhe_health::{HealthRegistry, SyncHealthCheck};
@@ -58,6 +58,22 @@ use std::{
 };
 use tonic::transport::Endpoint;
 use tower::ServiceExt;
+
+fn test_attested_workload(instance_id: &str) -> WorkloadIdentityBinding {
+    WorkloadIdentityBinding {
+        workload_id: format!("arkhe-runtime-test:{instance_id}"),
+        binary_sha256: Digest32::blake3(b"TEST:WORKLOAD-BIN\0", instance_id.as_bytes())
+            .0
+            .to_vec(),
+        trusted_base_manifest_digest: Digest32::blake3(
+            b"TEST:WORKLOAD-MANIFEST\0",
+            instance_id.as_bytes(),
+        )
+        .0
+        .to_vec(),
+        compiler_version: "rustc-1.85.0-attested".into(),
+    }
+}
 
 struct TestPki {
     ca_pem: Vec<u8>,
@@ -308,6 +324,8 @@ async fn test_partial_peer_failure_persists_reconciliation_required_across_resta
         seam_s7: None,
         fleet_ood_reporter: None,
         cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
+        local_workload_identity: Some(test_attested_workload("hub-b")),
+        trusted_workloads: vec![test_attested_workload("hub-b")],
     };
     let coord_b = FederationCoordinator::try_new_production(cfg_b, None)
         .expect("hub-b deve inicializar em modo produção");
@@ -355,6 +373,8 @@ async fn test_partial_peer_failure_persists_reconciliation_required_across_resta
         seam_s7: None,
         fleet_ood_reporter: None,
         cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
+        local_workload_identity: Some(test_attested_workload("hub-a")),
+        trusted_workloads: vec![test_attested_workload("hub-a")],
     };
     let coord_a = FederationCoordinator::try_new_production(cfg_a.clone(), None)
         .expect("hub-a deve inicializar em modo produção");
@@ -543,6 +563,8 @@ async fn test_partial_peer_failure_persists_reconciliation_required_across_resta
         seam_s7: None,
         fleet_ood_reporter: None,
         cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
+        local_workload_identity: Some(test_attested_workload("hub-c")),
+        trusted_workloads: vec![test_attested_workload("hub-c")],
     };
     let coord_c = FederationCoordinator::try_new_production(cfg_c, None)
         .expect("hub-c deve inicializar para reconciliação");
@@ -733,6 +755,8 @@ async fn test_current_thread_quarantine_apply_and_reconcile_nonblocking_and_dura
         seam_s7: None,
         fleet_ood_reporter: None,
         cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
+        local_workload_identity: Some(test_attested_workload("hub-b-2")),
+        trusted_workloads: vec![test_attested_workload("hub-b-2")],
     };
     let coord_b = FederationCoordinator::try_new_production(cfg_b.clone(), None)
         .expect("hub-b deve inicializar em modo produção");
@@ -769,6 +793,8 @@ async fn test_current_thread_quarantine_apply_and_reconcile_nonblocking_and_dura
         seam_s7: None,
         fleet_ood_reporter: None,
         cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
+        local_workload_identity: Some(test_attested_workload("hub-a-2")),
+        trusted_workloads: vec![test_attested_workload("hub-a-2")],
     };
     let coord_a = FederationCoordinator::try_new_production(cfg_a.clone(), None)
         .expect("hub-a deve inicializar em modo produção");
@@ -1226,6 +1252,8 @@ async fn quarantine_fanout_reuses_persistent_mtls_pool_and_retries_transient_pee
         seam_s7: None,
         fleet_ood_reporter: None,
         cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
+        local_workload_identity: Some(test_attested_workload("hub-a-3")),
+        trusted_workloads: vec![test_attested_workload("hub-a-3")],
     };
     let coord_a = FederationCoordinator::try_new_production(cfg_a, None)
         .expect("hub-a deve inicializar em modo produção");
