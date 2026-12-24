@@ -10,6 +10,7 @@ pub mod formal_proof;
 pub mod match_summary;
 pub mod measurement;
 pub mod output_proof;
+pub mod photonic;
 pub mod release;
 pub mod release_index;
 pub mod review;
@@ -19,6 +20,11 @@ pub mod workload_identity;
 
 pub use digest::Digest32;
 pub use error::CoreCompatError;
+pub use photonic::{
+    ExecutionHandle, FinalityReceipt, HandleSemantics, OpticalActType, OpticalCandidateAct,
+    OpticalTelemetry, PhotonicExecutionOutcome, PhotonicFinalityError, PhotonicFinalitySink,
+    PhotonicPolicyEnvelope, PhotonicRejectionCode, RevocationState,
+};
 pub use workload_identity::{WorkloadAttestationKind, WorkloadIdentity, WorkloadIdentityError};
 
 #[cfg(feature = "compat-l4")]
