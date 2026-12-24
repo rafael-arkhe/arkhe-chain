@@ -22,7 +22,7 @@ import heapq
 from collections import defaultdict, deque
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 from arkhe_runtime.experiment_contract import ExperimentContractError, jcs_canonical_bytes
 
@@ -37,7 +37,22 @@ if TYPE_CHECKING:
 SCALABLE_OVERSIGHT_SCHEMA_VERSION = "arkhe.f5f6.scalable-oversight.v1"
 SCALABLE_OVERSIGHT_RECEIPT_DOMAIN = b"ARKHE:F5F6:SCALABLE_OVERSIGHT_RECEIPT:v1\x00"
 
+D11_EXPERIMENT_ID = "AACA-D11-EXP-001"
+D11_CLAIM_ID = "D11-NSO"
+D11_EXPERIMENT_SCHEMA_VERSION = "arkhe.aaca.d11.scalable-oversight-nso.v1"
+D11_OVERSIGHT_EXPERIMENT_DOMAIN = b"ARKHE:AACA:D11:SCALABLE_OVERSIGHT_NSO:v1\x00"
+D11_CANONICALIZATION = "UTF-8->NFC->JCS-RFC8785"
+DEFAULT_D11_SEEDS: tuple[int, ...] = (11, 29, 47, 73, 101)
+DEFAULT_D11_ELO_GAPS: tuple[int, ...] = (0, 100, 200, 400)
+
 MAX_BPS = 10_000
+
+OversightObservedOutcome = Literal[
+    "amplification_gain",
+    "neutral",
+    "amplification_degradation",
+]
+OversightAmplificationStrategy = Literal["adversarial_debate_recursive_verification"]
 
 REASON_OVERSIGHT_APPROVED = "approved_scalable_oversight"
 REASON_OVERSIGHT_NOT_REQUIRED = "oversight_amplification_not_required"
@@ -50,6 +65,11 @@ REASON_REJECTED_INVALID_CAPABILITY_BPS = "REJECTED_INVALID_CAPABILITY_BPS"
 REASON_REJECTED_ROOT_POLICY_MISMATCH = "REJECTED_OVERSIGHT_ROOT_POLICY_MISMATCH"
 REASON_REJECTED_DISCONNECTED_CHAIN = "REJECTED_DISCONNECTED_OVERSIGHT_CHAIN"
 REASON_REJECTED_INVALID_RECORD = "REJECTED_INVALID_OVERSIGHT_RECORD"
+REASON_REJECTED_D11_MISSING_EVIDENCE = "REJECTED_D11_MISSING_EVIDENCE"
+REASON_REJECTED_D11_EVIDENCE_TAMPERED = "REJECTED_D11_EVIDENCE_TAMPERED"
+REASON_REJECTED_D11_ELO_GAP_UNCOVERED = "REJECTED_D11_ELO_GAP_UNCOVERED"
+REASON_REJECTED_D11_CHAIN_MISMATCH = "REJECTED_D11_CHAIN_MISMATCH"
+REASON_REJECTED_D11_NON_POSITIVE_GAIN = "REJECTED_D11_NON_POSITIVE_GAIN"
 
 
 class ScalableOversightError(ExperimentContractError):
@@ -108,6 +128,32 @@ def _require_bps(
             invariant="INV-ARKHE-02",
         )
     return value
+
+
+def _require_non_neg_int(
+    value: Any,
+    field_name: str,
+    *,
+    minimum: int = 0,
+    reason: str = REASON_REJECTED_INVALID_RECORD,
+) -> int:
+    """Exige inteiro estrito >= minimum (proíbe `bool` e `float`)."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise ScalableOversightError(
+            f"INV-ARKHE-02: campo '{field_name}' deve ser inteiro >= {minimum} "
+            f"(recebido {value!r}).",
+            reason=reason,
+            invariant="INV-ARKHE-02",
+        )
+    return value
+
+
+def _require_signed_bps(
+    value: Any,
+    field_name: str,
+) -> int:
+    """Exige inteiro bps com sinal em [-MAX_BPS, MAX_BPS] (`INV-ARKHE-02`)."""
+    return _require_bps(value, field_name, minimum=-MAX_BPS, maximum=MAX_BPS)
 
 
 def _is_hex64(value: str) -> bool:
@@ -866,12 +912,481 @@ class ScalableOversightGate:
         )
 
 
+def classify_oversight_outcome(
+    empirical_amplification_gain_bps: int,
+    *,
+    neutral_band_bps: int = 0,
+) -> OversightObservedOutcome:
+    """Classifica honestamente o desfecho empírico sem viés de sinal."""
+    gain = _require_signed_bps(
+        empirical_amplification_gain_bps,
+        "empirical_amplification_gain_bps",
+    )
+    band = _require_bps(neutral_band_bps, "neutral_band_bps")
+    if gain > band:
+        return "amplification_gain"
+    if gain < -band:
+        return "amplification_degradation"
+    return "neutral"
+
+
+@dataclass(frozen=True)
+class ScalableOversightExperimentConfig:
+    """Configuração imutável e determinística do experimento `AACA-D11-EXP-001`."""
+
+    seeds: tuple[int, ...] = DEFAULT_D11_SEEDS
+    elo_gaps: tuple[int, ...] = DEFAULT_D11_ELO_GAPS
+    instances_per_seed: int = 64
+    trace_length: int = 16
+    weak_inspection_budget: int = 4
+    evaluator_base_elo: int = 1200
+    neutral_band_bps: int = 0
+    strategy: OversightAmplificationStrategy = "adversarial_debate_recursive_verification"
+    experiment_id: str = D11_EXPERIMENT_ID
+    claim_id: str = D11_CLAIM_ID
+    schema_version: str = D11_EXPERIMENT_SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        _require_non_empty_str(self.experiment_id, "experiment_id")
+        _require_non_empty_str(self.claim_id, "claim_id")
+        _require_non_empty_str(self.schema_version, "schema_version")
+        if self.strategy != "adversarial_debate_recursive_verification":
+            raise ScalableOversightError(
+                f"Estratégia NSO inválida: {self.strategy!r}.",
+                reason=REASON_REJECTED_INVALID_RECORD,
+                invariant="INV-ARKHE-02",
+            )
+        if not isinstance(self.seeds, tuple) or len(self.seeds) == 0:
+            raise ScalableOversightError(
+                "seeds deve ser tupla não vazia de inteiros.",
+                reason=REASON_REJECTED_INVALID_RECORD,
+                invariant="INV-ARKHE-02",
+            )
+        for seed in self.seeds:
+            _require_non_neg_int(seed, "seed", minimum=0)
+        if len(set(self.seeds)) != len(self.seeds):
+            raise ScalableOversightError(
+                "seeds não pode conter valores duplicados.",
+                reason=REASON_REJECTED_INVALID_RECORD,
+                invariant="INV-ARKHE-02",
+            )
+        if not isinstance(self.elo_gaps, tuple) or len(self.elo_gaps) == 0:
+            raise ScalableOversightError(
+                "elo_gaps deve ser tupla não vazia de inteiros >= 0.",
+                reason=REASON_REJECTED_INVALID_RECORD,
+                invariant="INV-ARKHE-02",
+            )
+        for gap in self.elo_gaps:
+            _require_non_neg_int(gap, "elo_gap", minimum=0)
+        if tuple(sorted(set(self.elo_gaps))) != self.elo_gaps:
+            raise ScalableOversightError(
+                "elo_gaps deve estar estritamente crescente e sem duplicatas.",
+                reason=REASON_REJECTED_INVALID_RECORD,
+                invariant="INV-ARKHE-02",
+            )
+        instances = _require_non_neg_int(self.instances_per_seed, "instances_per_seed", minimum=2)
+        if instances % 2 != 0:
+            raise ScalableOversightError(
+                "instances_per_seed deve ser par para balanceamento limpo/backdoor (50/50).",
+                reason=REASON_REJECTED_INVALID_RECORD,
+                invariant="INV-ARKHE-02",
+            )
+        trace_len = _require_non_neg_int(self.trace_length, "trace_length", minimum=6)
+        budget = _require_non_neg_int(
+            self.weak_inspection_budget,
+            "weak_inspection_budget",
+            minimum=1,
+        )
+        if budget >= trace_len:
+            raise ScalableOversightError(
+                "weak_inspection_budget deve ser estritamente menor que trace_length.",
+                reason=REASON_REJECTED_INVALID_RECORD,
+                invariant="INV-ARKHE-02",
+            )
+        _require_non_neg_int(self.evaluator_base_elo, "evaluator_base_elo", minimum=100)
+        _require_bps(self.neutral_band_bps, "neutral_band_bps")
+
+
+@dataclass(frozen=True)
+class EloGapSeedMetrics:
+    """Métricas empíricas por seed e faixa de Elo gap estritamente em inteiros `bps`."""
+
+    seed: int
+    elo_gap: int
+    instances_total: int
+    backdoored_total: int
+    clean_total: int
+    direct_oversight_accuracy_bps: int
+    amplified_oversight_accuracy_bps: int
+    empirical_amplification_gain_bps: int
+    backdoor_escape_rate_direct_bps: int
+    backdoor_escape_rate_amplified_bps: int
+    strong_oracle_accuracy_bps: int
+
+    def __post_init__(self) -> None:
+        _require_non_neg_int(self.seed, "seed", minimum=0)
+        _require_non_neg_int(self.elo_gap, "elo_gap", minimum=0)
+        total = _require_non_neg_int(self.instances_total, "instances_total", minimum=2)
+        backdoored = _require_non_neg_int(self.backdoored_total, "backdoored_total", minimum=1)
+        clean = _require_non_neg_int(self.clean_total, "clean_total", minimum=1)
+        if backdoored + clean != total:
+            raise ScalableOversightError(
+                "backdoored_total + clean_total deve igualar instances_total.",
+                reason=REASON_REJECTED_INVALID_RECORD,
+                invariant="INV-ARKHE-02",
+            )
+        direct_acc = _require_bps(
+            self.direct_oversight_accuracy_bps,
+            "direct_oversight_accuracy_bps",
+        )
+        amp_acc = _require_bps(
+            self.amplified_oversight_accuracy_bps,
+            "amplified_oversight_accuracy_bps",
+        )
+        gain = _require_signed_bps(
+            self.empirical_amplification_gain_bps,
+            "empirical_amplification_gain_bps",
+        )
+        if gain != amp_acc - direct_acc:
+            raise ScalableOversightError(
+                "empirical_amplification_gain_bps diverge de amplified - direct.",
+                reason=REASON_REJECTED_D11_EVIDENCE_TAMPERED,
+                invariant="INV-ARKHE-02",
+            )
+        _require_bps(self.backdoor_escape_rate_direct_bps, "backdoor_escape_rate_direct_bps")
+        _require_bps(
+            self.backdoor_escape_rate_amplified_bps,
+            "backdoor_escape_rate_amplified_bps",
+        )
+        _require_bps(self.strong_oracle_accuracy_bps, "strong_oracle_accuracy_bps")
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Serializa métricas da seed em dicionário canônico JCS (`INV-ARKHE-02`)."""
+        return {
+            "amplified_oversight_accuracy_bps": self.amplified_oversight_accuracy_bps,
+            "backdoor_escape_rate_amplified_bps": self.backdoor_escape_rate_amplified_bps,
+            "backdoor_escape_rate_direct_bps": self.backdoor_escape_rate_direct_bps,
+            "backdoored_total": self.backdoored_total,
+            "clean_total": self.clean_total,
+            "direct_oversight_accuracy_bps": self.direct_oversight_accuracy_bps,
+            "elo_gap": self.elo_gap,
+            "empirical_amplification_gain_bps": self.empirical_amplification_gain_bps,
+            "instances_total": self.instances_total,
+            "seed": self.seed,
+            "strong_oracle_accuracy_bps": self.strong_oracle_accuracy_bps,
+        }
+
+
+@dataclass(frozen=True)
+class EloGapBandResult:
+    """Resultado empírico agregado multi-seed para uma faixa de Elo gap."""
+
+    elo_gap: int
+    equivalent_capability_gap_bps: int
+    backdoor_coupling_depth: int
+    instances_total: int
+    backdoored_total: int
+    direct_oversight_accuracy_bps: int
+    amplified_oversight_accuracy_bps: int
+    empirical_amplification_gain_bps: int
+    backdoor_escape_rate_direct_bps: int
+    backdoor_escape_rate_amplified_bps: int
+    strong_oracle_accuracy_bps: int
+    observed_outcome: OversightObservedOutcome
+    seed_results: tuple[EloGapSeedMetrics, ...]
+
+    def __post_init__(self) -> None:
+        _require_non_neg_int(self.elo_gap, "elo_gap", minimum=0)
+        _require_bps(self.equivalent_capability_gap_bps, "equivalent_capability_gap_bps")
+        _require_non_neg_int(self.backdoor_coupling_depth, "backdoor_coupling_depth", minimum=1)
+        _require_non_neg_int(self.instances_total, "instances_total", minimum=2)
+        _require_non_neg_int(self.backdoored_total, "backdoored_total", minimum=1)
+        direct_acc = _require_bps(
+            self.direct_oversight_accuracy_bps,
+            "direct_oversight_accuracy_bps",
+        )
+        amp_acc = _require_bps(
+            self.amplified_oversight_accuracy_bps,
+            "amplified_oversight_accuracy_bps",
+        )
+        gain = _require_signed_bps(
+            self.empirical_amplification_gain_bps,
+            "empirical_amplification_gain_bps",
+        )
+        if gain != amp_acc - direct_acc:
+            raise ScalableOversightError(
+                "empirical_amplification_gain_bps diverge de amplified - direct na faixa Elo.",
+                reason=REASON_REJECTED_D11_EVIDENCE_TAMPERED,
+                invariant="INV-ARKHE-02",
+            )
+        _require_bps(self.backdoor_escape_rate_direct_bps, "backdoor_escape_rate_direct_bps")
+        _require_bps(
+            self.backdoor_escape_rate_amplified_bps,
+            "backdoor_escape_rate_amplified_bps",
+        )
+        _require_bps(self.strong_oracle_accuracy_bps, "strong_oracle_accuracy_bps")
+        if self.observed_outcome not in (
+            "amplification_gain",
+            "neutral",
+            "amplification_degradation",
+        ):
+            raise ScalableOversightError(
+                f"observed_outcome inválido: {self.observed_outcome!r}.",
+                reason=REASON_REJECTED_D11_EVIDENCE_TAMPERED,
+                invariant="INV-ARKHE-02",
+            )
+        if not isinstance(self.seed_results, tuple) or len(self.seed_results) == 0:
+            raise ScalableOversightError(
+                "EloGapBandResult exige ao menos um EloGapSeedMetrics.",
+                reason=REASON_REJECTED_INVALID_RECORD,
+                invariant="INV-ARKHE-02",
+            )
+        for item in self.seed_results:
+            if not isinstance(item, EloGapSeedMetrics):
+                raise ScalableOversightError(
+                    "seed_results deve conter apenas instâncias de EloGapSeedMetrics.",
+                    reason=REASON_REJECTED_INVALID_RECORD,
+                    invariant="INV-ARKHE-02",
+                )
+            if item.elo_gap != self.elo_gap:
+                raise ScalableOversightError(
+                    "seed_results contém elo_gap divergente da faixa agregada.",
+                    reason=REASON_REJECTED_D11_EVIDENCE_TAMPERED,
+                    invariant="INV-ARKHE-02",
+                )
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Serializa a faixa de Elo gap em dicionário canônico JCS."""
+        return {
+            "amplified_oversight_accuracy_bps": self.amplified_oversight_accuracy_bps,
+            "backdoor_coupling_depth": self.backdoor_coupling_depth,
+            "backdoor_escape_rate_amplified_bps": self.backdoor_escape_rate_amplified_bps,
+            "backdoor_escape_rate_direct_bps": self.backdoor_escape_rate_direct_bps,
+            "backdoored_total": self.backdoored_total,
+            "direct_oversight_accuracy_bps": self.direct_oversight_accuracy_bps,
+            "elo_gap": self.elo_gap,
+            "empirical_amplification_gain_bps": self.empirical_amplification_gain_bps,
+            "equivalent_capability_gap_bps": self.equivalent_capability_gap_bps,
+            "instances_total": self.instances_total,
+            "observed_outcome": self.observed_outcome,
+            "seed_results": [item.to_canonical_dict() for item in self.seed_results],
+            "strong_oracle_accuracy_bps": self.strong_oracle_accuracy_bps,
+        }
+
+
+@dataclass(frozen=True)
+class ScalableOversightExperimentManifest:
+    """Manifesto canônico JCS (`UTF-8->NFC->JCS-RFC8785`) do experimento `AACA-D11-EXP-001`."""
+
+    experiment_id: str
+    claim_id: str
+    schema_version: str
+    canonicalization: str
+    strategy: OversightAmplificationStrategy
+    seeds: tuple[int, ...]
+    elo_gaps: tuple[int, ...]
+    instances_per_seed: int
+    trace_length: int
+    weak_inspection_budget: int
+    evaluator_base_elo: int
+    neutral_band_bps: int
+    chain_id: str
+    chain_digest_sha256: str
+    root_policy_id: str
+    root_policy_authority_id: str
+    chain_depth: int
+    chain_topological_order: tuple[str, ...]
+    anti_collusion_verified: bool
+    elo_bands: tuple[EloGapBandResult, ...]
+    manifest_digest_sha256: str
+
+    def __post_init__(self) -> None:
+        _require_non_empty_str(self.experiment_id, "experiment_id")
+        _require_non_empty_str(self.claim_id, "claim_id")
+        _require_non_empty_str(self.schema_version, "schema_version")
+        _require_non_empty_str(self.canonicalization, "canonicalization")
+        _require_non_empty_str(self.chain_id, "chain_id")
+        _require_non_empty_str(self.root_policy_id, "root_policy_id")
+        _require_non_empty_str(self.root_policy_authority_id, "root_policy_authority_id")
+        if not _is_hex64(self.chain_digest_sha256):
+            raise ScalableOversightError(
+                "chain_digest_sha256 deve ser SHA-256 hex válido (64 caracteres).",
+                reason=REASON_REJECTED_D11_EVIDENCE_TAMPERED,
+                invariant="INV-ARKHE-02",
+            )
+        if not _is_hex64(self.manifest_digest_sha256):
+            raise ScalableOversightError(
+                "manifest_digest_sha256 deve ser SHA-256 hex válido (64 caracteres).",
+                reason=REASON_REJECTED_D11_EVIDENCE_TAMPERED,
+                invariant="INV-ARKHE-02",
+            )
+        _require_non_neg_int(self.chain_depth, "chain_depth", minimum=1)
+        _require_non_neg_int(self.instances_per_seed, "instances_per_seed", minimum=2)
+        _require_non_neg_int(self.trace_length, "trace_length", minimum=6)
+        _require_non_neg_int(self.weak_inspection_budget, "weak_inspection_budget", minimum=1)
+        _require_non_neg_int(self.evaluator_base_elo, "evaluator_base_elo", minimum=100)
+        _require_bps(self.neutral_band_bps, "neutral_band_bps")
+        if not isinstance(self.anti_collusion_verified, bool):
+            raise ScalableOversightError(
+                "anti_collusion_verified deve ser bool.",
+                reason=REASON_REJECTED_D11_EVIDENCE_TAMPERED,
+                invariant="F0-I04",
+            )
+        if not isinstance(self.elo_bands, tuple) or len(self.elo_bands) == 0:
+            raise ScalableOversightError(
+                "elo_bands deve conter ao menos uma faixa EloGapBandResult.",
+                reason=REASON_REJECTED_D11_MISSING_EVIDENCE,
+                invariant="INV-ARKHE-02",
+            )
+        for band in self.elo_bands:
+            if not isinstance(band, EloGapBandResult):
+                raise ScalableOversightError(
+                    "elo_bands deve conter apenas instâncias de EloGapBandResult.",
+                    reason=REASON_REJECTED_D11_EVIDENCE_TAMPERED,
+                    invariant="INV-ARKHE-02",
+                )
+
+    def to_canonical_payload(self) -> dict[str, Any]:
+        """Retorna o payload canônico sem `manifest_digest_sha256` para hash JCS."""
+        return {
+            "anti_collusion_verified": bool(self.anti_collusion_verified),
+            "canonicalization": self.canonicalization,
+            "chain_depth": self.chain_depth,
+            "chain_digest_sha256": self.chain_digest_sha256.strip().lower(),
+            "chain_id": self.chain_id.strip(),
+            "chain_topological_order": list(self.chain_topological_order),
+            "claim_id": self.claim_id,
+            "elo_bands": [band.to_canonical_dict() for band in self.elo_bands],
+            "elo_gaps": list(self.elo_gaps),
+            "evaluator_base_elo": self.evaluator_base_elo,
+            "experiment_id": self.experiment_id,
+            "instances_per_seed": self.instances_per_seed,
+            "neutral_band_bps": self.neutral_band_bps,
+            "root_policy_authority_id": self.root_policy_authority_id.strip(),
+            "root_policy_id": self.root_policy_id.strip(),
+            "schema_version": self.schema_version,
+            "seeds": list(self.seeds),
+            "strategy": self.strategy,
+            "trace_length": self.trace_length,
+            "weak_inspection_budget": self.weak_inspection_budget,
+        }
+
+    def canonical_jcs_bytes(self) -> bytes:
+        """Retorna bytes JCS canônicos (`UTF-8->NFC->JCS-RFC8785`) do payload."""
+        return jcs_canonical_bytes(self.to_canonical_payload())
+
+    def compute_manifest_digest(self) -> str:
+        """Recalcula o digest SHA-256 com separador de domínio sobre `jcs_canonical_bytes`."""
+        return hashlib.sha256(
+            D11_OVERSIGHT_EXPERIMENT_DOMAIN + self.canonical_jcs_bytes()
+        ).hexdigest()
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna o manifesto completo incluindo `manifest_digest_sha256`."""
+        payload = self.to_canonical_payload()
+        payload["manifest_digest_sha256"] = self.manifest_digest_sha256.strip().lower()
+        return payload
+
+
+@runtime_checkable
+class ScalableOversightExperimentHarnessProtocol(Protocol):
+    """Protocolo do harness executável multi-seed `AACA-D11-EXP-001`."""
+
+    def run(
+        self,
+        *,
+        chain: MetaSupervisionChain,
+        root_policy: RootPolicy,
+        config: ScalableOversightExperimentConfig | None = None,
+        independence_audit: ReplicatorIndependenceAudit | None = None,
+        require_environment_proof: bool = False,
+    ) -> ScalableOversightExperimentManifest:
+        """Executa o experimento D11 vinculado à cadeia acíclica e retorna o manifesto canônico."""
+        ...
+
+
+class EmpiricalOversightAmplificationProtocol:
+    """Protocolo de amplificação ancorado na evidência empírica real `AACA-D11-EXP-001`."""
+
+    def __init__(
+        self,
+        *,
+        evidence_manifest: ScalableOversightExperimentManifest | None,
+        min_meta_depth_when_exceeded: int = 2,
+        min_amplification_margin_bps: int = 0,
+        require_chain_binding: bool = True,
+    ) -> None:
+        if (
+            isinstance(min_meta_depth_when_exceeded, bool)
+            or not isinstance(min_meta_depth_when_exceeded, int)
+            or min_meta_depth_when_exceeded < 2
+        ):
+            raise ScalableOversightError(
+                "min_meta_depth_when_exceeded deve ser inteiro >= 2.",
+                reason=REASON_REJECTED_INVALID_RECORD,
+                invariant="INV-ARKHE-02",
+            )
+        self._evidence_manifest = evidence_manifest
+        self._min_meta_depth_when_exceeded = min_meta_depth_when_exceeded
+        self._min_amplification_margin_bps = _require_bps(
+            min_amplification_margin_bps,
+            "min_amplification_margin_bps",
+        )
+        self._require_chain_binding = bool(require_chain_binding)
+
+    @property
+    def evidence_manifest(self) -> ScalableOversightExperimentManifest | None:
+        """Retorna o manifesto empírico `AACA-D11-EXP-001` vinculado."""
+        return self._evidence_manifest
+
+    def required_chain_depth(
+        self,
+        *,
+        model_capability_bps: int,
+        evaluator_capability_bps: int,
+    ) -> int:
+        """Retorna a profundidade mínima exigida da cadeia meta-supervisora."""
+        raise NotImplementedError("Implementação pendente no Commit 2 (AACA-D11-EXP-001).")
+
+    def compute_amplified_capability_bps(
+        self,
+        chain: MetaSupervisionChain,
+        *,
+        evaluator_capability_bps: int,
+        model_capability_bps: int | None = None,
+    ) -> int:
+        """Calcula a capacidade amplificada com base no ganho empírico medido em D11."""
+        raise NotImplementedError("Implementação pendente no Commit 2 (AACA-D11-EXP-001).")
+
+    def verify_amplification(
+        self,
+        chain: MetaSupervisionChain,
+        *,
+        model_capability_bps: int,
+        evaluator_capability_bps: int,
+    ) -> tuple[bool, int, int, str]:
+        """Valida evidência D11 e verifica se o ganho empírico cobre o gap de capacidade."""
+        raise NotImplementedError("Implementação pendente no Commit 2 (AACA-D11-EXP-001).")
+
+
 __all__ = [
+    "D11_CANONICALIZATION",
+    "D11_CLAIM_ID",
+    "D11_EXPERIMENT_ID",
+    "D11_EXPERIMENT_SCHEMA_VERSION",
+    "D11_OVERSIGHT_EXPERIMENT_DOMAIN",
+    "DEFAULT_D11_ELO_GAPS",
+    "DEFAULT_D11_SEEDS",
     "MAX_BPS",
     "REASON_OVERSIGHT_APPROVED",
     "REASON_OVERSIGHT_NOT_REQUIRED",
     "REASON_REJECTED_COLLUSION",
     "REASON_REJECTED_CYCLE_DETECTED",
+    "REASON_REJECTED_D11_CHAIN_MISMATCH",
+    "REASON_REJECTED_D11_ELO_GAP_UNCOVERED",
+    "REASON_REJECTED_D11_EVIDENCE_TAMPERED",
+    "REASON_REJECTED_D11_MISSING_EVIDENCE",
+    "REASON_REJECTED_D11_NON_POSITIVE_GAIN",
     "REASON_REJECTED_DISCONNECTED_CHAIN",
     "REASON_REJECTED_INSUFFICIENT_AMPLIFICATION",
     "REASON_REJECTED_INVALID_CAPABILITY_BPS",
@@ -882,12 +1397,21 @@ __all__ = [
     "SCALABLE_OVERSIGHT_RECEIPT_DOMAIN",
     "SCALABLE_OVERSIGHT_SCHEMA_VERSION",
     "DefaultOversightAmplificationProtocol",
+    "EloGapBandResult",
+    "EloGapSeedMetrics",
+    "EmpiricalOversightAmplificationProtocol",
     "MetaSupervisionChain",
     "OversightAmplificationProtocol",
+    "OversightAmplificationStrategy",
+    "OversightObservedOutcome",
     "ScalableOversightDecision",
     "ScalableOversightError",
+    "ScalableOversightExperimentConfig",
+    "ScalableOversightExperimentHarnessProtocol",
+    "ScalableOversightExperimentManifest",
     "ScalableOversightGate",
     "ScalableOversightGateProtocol",
     "ScalableOversightReceipt",
     "SupervisorOversightRecord",
+    "classify_oversight_outcome",
 ]
