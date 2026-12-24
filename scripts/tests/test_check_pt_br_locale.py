@@ -23,7 +23,8 @@ EXPECTED_F1_F6_MODULES: tuple[str, ...] = (
     "cognition/arkhe-runtime/arkhe_runtime/independent_assurance.py",
 )
 
-EXPECTED_INTRA_EVALUATION_MODULES: tuple[str, ...] = (
+EXPECTED_INTRA_MODULES: tuple[str, ...] = (
+    "apps/arkhe-intra/lib/bench.mjs",
     "apps/arkhe-intra/lib/evaluation-artifacts.mjs",
     "apps/arkhe-intra/lib/evaluation-core.mjs",
     "apps/arkhe-intra/lib/evaluation-worker.mjs",
@@ -38,8 +39,8 @@ def test_scans_f1_f6_and_intra_evaluation_modules_for_ptbr() -> None:
 
     for rel in EXPECTED_F1_F6_MODULES:
         assert rel in collected_rel, f"Módulo F1-F6 ausente em collect_files: {rel}"
-    for rel in EXPECTED_INTRA_EVALUATION_MODULES:
-        assert rel in collected_rel, f"Módulo evaluation*.mjs ausente em collect_files: {rel}"
+    for rel in EXPECTED_INTRA_MODULES:
+        assert rel in collected_rel, f"Módulo arkhe-intra ausente em collect_files: {rel}"
 
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
@@ -98,7 +99,7 @@ class CheckPtBrLocaleTests(unittest.TestCase):
                 "kernel/arkhe-chain/src/main.rs",
                 "kernel/arkhe-chain/src/error.rs",
                 *EXPECTED_F1_F6_MODULES,
-                *EXPECTED_INTRA_EVALUATION_MODULES,
+                *EXPECTED_INTRA_MODULES,
             ),
         )
         for rel in locale_guard.DEFAULT_TARGETS:
@@ -191,6 +192,59 @@ class CheckPtBrLocaleTests(unittest.TestCase):
             stdout = io.StringIO()
             with contextlib.redirect_stdout(stdout):
                 self.assertEqual(locale_guard.main([str(good_file)]), 0)
+            self.assertIn("OK:", stdout.getvalue())
+
+    def test_bench_pt_pt_expressions_fail_closed_and_pt_br_passes(self) -> None:
+        forbidden_cases = (
+            ("Memória " + "partilhada", "partilhada"),
+            ("TLC " + "por correr", "por correr"),
+            ("O TLC " + "não correu", "não correu"),
+            ("O Podman " + "só corre com qualificação assinada.", "só corre"),
+            ("Reject · regra " + "em falta", "em falta"),
+            ("Ret" + "oma", "Ret" + "oma"),
+            ("Por " + "emitir", "Por " + "emitir"),
+            ("Por " + "gravar", "Por " + "gravar"),
+            ("Por " + "registrar", "Por " + "registrar"),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for idx, (sample, expected_match) in enumerate(forbidden_cases):
+                bad_mjs = root / f"bench-bad-{idx}.mjs"
+                bad_mjs.write_text(
+                    f"export const LINE = '{sample}';\n",
+                    encoding="utf-8",
+                )
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    exit_code = locale_guard.main([str(bad_mjs)])
+                self.assertEqual(exit_code, 1, f"Deveria bloquear termo pt-PT: {sample}")
+                self.assertIn("termo pt-PT proibido", stderr.getvalue())
+                self.assertIn(expected_match, stderr.getvalue())
+
+            good_mjs = root / "bench-good.mjs"
+            good_mjs.write_text(
+                "\n".join(
+                    (
+                        "export const CH = ['Memória compartilhada', 'Held', 'Unmediated'];",
+                        "export const SCREEN = {",
+                        "  path: 'retoma',",
+                        "  title: 'Retomada',",
+                        "  line: 'Pendente de emissão',",
+                        "  extra: 'Pendente de gravação · Pendente de registro',",
+                        "  formal: 'TLC não executado · O TLC não foi executado',",
+                        "  gate: 'Reject · regra ausente · Qualificação ausente',",
+                        "  preview: 'O Podman só executa com qualificação assinada.',",
+                        "};",
+                    )
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                exit_code = locale_guard.main([str(good_mjs)])
+            self.assertEqual(exit_code, 0, stderr.getvalue())
             self.assertIn("OK:", stdout.getvalue())
 
 
