@@ -5,7 +5,7 @@ import { useRouter } from 'next/navigation';
 import { useQueryClient } from '@tanstack/react-query';
 import { ShieldCheck, ArrowRight, Fingerprint, FileCheck2 } from 'lucide-react';
 import { resolveSurfaceUrls, type SurfaceUrlOverrides } from '@arkhe/ui';
-import { api } from '@/lib/client';
+import { api, ApiError } from '@/lib/client';
 import { Notice, PasswordField, PublicMain } from '@/components/ui';
 
 function resolvePostLoginDestination(
@@ -42,6 +42,8 @@ function resolvePostLoginDestination(
 export function LoginForm({ surfaceOverrides }: { surfaceOverrides?: SurfaceUrlOverrides }) {
   const router = useRouter(), client = useQueryClient();
   const [error, setError] = useState(''), [busy, setBusy] = useState(false);
+  const [totpRequired, setTotpRequired] = useState(false);
+  const [totpCode, setTotpCode] = useState('');
   return (
     <PublicMain className="login-layout">
       <section className="login-story">
@@ -67,7 +69,14 @@ export function LoginForm({ surfaceOverrides }: { surfaceOverrides?: SurfaceUrlO
           setError('');
           const form = new FormData(event.currentTarget);
           try {
-            await api('login', { email: form.get('email'), password: form.get('password') });
+            const payload: { email: FormDataEntryValue | null; password: FormDataEntryValue | null; totpCode?: string } = {
+              email: form.get('email'),
+              password: form.get('password'),
+            };
+            if (totpRequired || totpCode.trim()) {
+              payload.totpCode = totpCode.trim();
+            }
+            await api('login', payload);
             client.clear();
             const destination = resolvePostLoginDestination(
               new URLSearchParams(window.location.search).get('next'),
@@ -79,6 +88,15 @@ export function LoginForm({ surfaceOverrides }: { surfaceOverrides?: SurfaceUrlO
               router.push(destination.href);
             }
           } catch (err) {
+            if (
+              err instanceof ApiError &&
+              (err.totpRequired ||
+                err.code === 'TOTP_REQUIRED' ||
+                err.code === 'TOTP_INVALID' ||
+                err.code === 'TOTP_REPLAYED')
+            ) {
+              setTotpRequired(true);
+            }
             setError((err as Error).message);
           } finally {
             setBusy(false);
@@ -99,8 +117,28 @@ export function LoginForm({ surfaceOverrides }: { surfaceOverrides?: SurfaceUrlO
               maxLength: 256,
             }}
           />
+          {totpRequired ? (
+            <label htmlFor="login-totp">
+              Código 2FA (TOTP)
+              <input
+                id="login-totp"
+                name="totpCode"
+                type="text"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                pattern="[0-9]{6,8}"
+                maxLength={8}
+                required
+                disabled={busy}
+                value={totpCode}
+                onChange={event => setTotpCode(event.target.value)}
+                placeholder="000000"
+              />
+              <small>Informe o código de 6 ou 8 dígitos do seu aplicativo autenticador.</small>
+            </label>
+          ) : null}
           {error ? <Notice error>{error}</Notice> : null}
-          <button className="button" disabled={busy}>{busy ? 'Entrando…' : 'Acessar ambiente'}<ArrowRight size={17} /></button>
+          <button className="button" disabled={busy}>{busy ? 'Entrando…' : totpRequired ? 'Verificar 2FA e entrar' : 'Acessar ambiente'}<ArrowRight size={17} /></button>
         </form>
         <p><Link href="/recuperar">Recuperar senha ou chave de assinatura</Link></p>
         <p className="registration-entry">Recebeu um convite? <Link href="/registro">Registrar minha credencial <ArrowRight size={13} /></Link></p>

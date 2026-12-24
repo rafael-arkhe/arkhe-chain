@@ -3,6 +3,13 @@ import { pixPolicy, evaluatePixReceipt } from './pix.mjs';
 import { metricsAuthorized, metricsResponse, observeRequest, operationRoute } from './observability.mjs';
 import {accountOverview,accountChallenge,executeAccountAction,inspectRecovery,submitRecovery} from './account-management.mjs';
 import { login, session, logout } from './auth.mjs';
+import {
+  beginTotpSetup,
+  confirmTotpSetup,
+  disableTotp,
+  getTotpStatus,
+  listSecurityAlerts,
+} from './auth-security.mjs';
 import { enterpriseState, savePersonas, previewEnterprise, commitEnterprise } from './enterprise.mjs';
 import { representationChallenge, recordRepresentation } from './enterprise-representation.mjs';
 import { billingAction, billingAlerts, billingInvoices, billingPlans, billingState, billingUsage, saveBillingAlerts, stripeWebhook } from './billing.mjs';
@@ -175,6 +182,14 @@ export async function readBoundedResponseText(response, maxBytes) {
   }
   return Buffer.concat(chunks).toString('utf8');
 }
+function extractLoginContext(request) {
+  const forwardedFor = request.headers.get('x-forwarded-for') || '';
+  const firstForwarded = forwardedFor.split(',')[0]?.trim() || '';
+  const ip = firstForwarded || (request.headers.get('x-real-ip') || '').trim() || null;
+  const userAgent = (request.headers.get('user-agent') || '').trim() || null;
+  const reqOrigin = (request.headers.get('origin') || '').trim() || null;
+  return { ip, userAgent, origin: reqOrigin };
+}
 function json(value, status = 200, headers = {}) { return Response.json(value, { status, headers: { ...SECURITY_HEADERS, ...headers } }); }
 async function body(request, maxBytes = 262144) {
   demand(request.headers.get('content-type')?.split(';')[0] === 'application/json', 415, 'Envie JSON.');
@@ -208,7 +223,12 @@ async function dispatch(request, segments = []) {
     if (path === 'login' && method === 'POST') {
       const data = await body(request);
       demand(typeof data.email === 'string' && data.email.length <= 254 && typeof data.password === 'string' && data.password.length <= 256, 400, 'Credenciais inválidas.');
-      const result = await login(data.email, data.password);
+      demand(data.totpCode === undefined || data.totpCode === null || (typeof data.totpCode === 'string' && data.totpCode.length <= 16), 400, 'Código 2FA (TOTP) inválido.');
+      const result = await login(data.email, data.password, {
+        totpCode: typeof data.totpCode === 'string' ? data.totpCode : undefined,
+        context: extractLoginContext(request),
+        policy: { trustedOrigins: [...allowedOrigins()] },
+      });
       return json(result.user, 200, { 'Set-Cookie': `arkhe_session=${result.token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=28800${cookieDomainAttr()}${origin().startsWith('https:') ? '; Secure' : ''}` });
     }
     const user = session(cookie(request)); demand(user, 401, 'Entre com sua conta para continuar.');
@@ -242,6 +262,31 @@ async function dispatch(request, segments = []) {
     }
     if (path === 'metrics' && method === 'GET') { demand(user.role === 'owner', 403, 'Métricas exigem governança.'); return metricsResponse(); }
     if (path === 'me' && method === 'GET') return json(user);
+    if (path === 'security/totp' && method === 'GET') return json(getTotpStatus(user.id));
+    if (path === 'security/totp/setup' && method === 'POST') {
+      const payload = request.headers.get('content-type')?.startsWith('application/json') ? await body(request) : {};
+      return json(beginTotpSetup(user, payload), 201);
+    }
+    if (path === 'security/totp/enable' && method === 'POST') {
+      const data = await body(request);
+      demand(typeof data.code === 'string' && data.code.length <= 16, 400, 'Código 2FA (TOTP) inválido.');
+      return json(confirmTotpSetup(user, data.code));
+    }
+    if (path === 'security/totp/disable' && method === 'POST') {
+      const data = await body(request);
+      demand(typeof data.code === 'string' && data.code.length <= 16, 400, 'Código 2FA (TOTP) inválido.');
+      return json(disableTotp(user, data.code));
+    }
+    if (path === 'security/alerts' && method === 'GET') {
+      const rawLimit = new URL(request.url).searchParams.get('limit');
+      let limit = 25;
+      if (rawLimit !== null) {
+        demand(/^\d+$/.test(rawLimit), 400, 'Parâmetro limit inválido.');
+        limit = Number(rawLimit);
+        demand(limit >= 1 && limit <= 100, 400, 'Parâmetro limit fora do intervalo permitido.');
+      }
+      return json({ alerts: listSecurityAlerts(user, { limit }) });
+    }
     if (path === 'govtech' && method === 'GET') return json(govState(user));
     if (path === 'govtech/cases' && method === 'POST') return json(govCreate(user, await body(request)), 201);
     if (path === 'govtech/settings' && method === 'POST') return json(govSettings(user, await body(request)));
@@ -410,7 +455,12 @@ async function dispatch(request, segments = []) {
     }
     throw new Fault(404, 'Rota não encontrada.');
   } catch (error) {
-    if (error.status) return json({ error: error.message }, error.status);
+    if (error.status) {
+      const payload = { error: error.message };
+      if (typeof error.code === 'string' && error.code) payload.code = error.code;
+      if (error.totpRequired === true) payload.totpRequired = true;
+      return json(payload, error.status);
+    }
     // Do not expose command stderr, filesystem paths, credentials or server stacks.
     // The outer request observer logs a bounded route and status only.
     return json({ error: 'Serviço indisponível. Consulte a configuração e os logs locais antes de tentar novamente.' }, 503);

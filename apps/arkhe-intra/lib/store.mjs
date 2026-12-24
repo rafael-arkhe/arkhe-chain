@@ -89,7 +89,41 @@ export function db() {
       key_prefix TEXT NOT NULL, secret_hash TEXT NOT NULL UNIQUE, scopes TEXT NOT NULL,
       status TEXT NOT NULL CHECK(status IN ('active','rotating','revoked')),
       created_at TEXT NOT NULL, expires_at TEXT, grace_expires_at TEXT, revoked_at TEXT, last_used_at TEXT, rotated_to_key_id TEXT);
-    CREATE INDEX IF NOT EXISTS api_keys_tenant_created ON api_keys(tenant_id, created_at DESC);`);
+    CREATE INDEX IF NOT EXISTS api_keys_tenant_created ON api_keys(tenant_id, created_at DESC);
+    CREATE TABLE IF NOT EXISTS account_totp(
+      user_id TEXT PRIMARY KEY,
+      secret TEXT NOT NULL,
+      pending_secret TEXT,
+      algorithm TEXT NOT NULL DEFAULT 'SHA1' CHECK(algorithm IN ('SHA1','SHA256')),
+      digits INTEGER NOT NULL DEFAULT 6 CHECK(digits IN (6, 8)),
+      period INTEGER NOT NULL DEFAULT 30 CHECK(period >= 15 AND period <= 120),
+      enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0, 1)),
+      last_used_step INTEGER,
+      enrolled_at TEXT,
+      verified_at TEXT,
+      updated_at TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS auth_login_history(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id TEXT NOT NULL,
+      ip TEXT,
+      user_agent TEXT,
+      origin TEXT,
+      logged_in_at TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS auth_login_history_user ON auth_login_history(user_id, id DESC);
+    CREATE TABLE IF NOT EXISTS security_alerts(
+      id TEXT PRIMARY KEY,
+      kind TEXT NOT NULL,
+      severity TEXT NOT NULL CHECK(severity IN ('low','medium','high')),
+      user_id TEXT,
+      email TEXT,
+      message TEXT NOT NULL,
+      detected_at TEXT NOT NULL,
+      ip TEXT,
+      user_agent TEXT,
+      origin TEXT,
+      metadata_json TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS security_alerts_detected ON security_alerts(detected_at DESC);
+    CREATE INDEX IF NOT EXISTS security_alerts_user ON security_alerts(user_id, detected_at DESC);`);
   const auditExportColumns = new Set(
     instance.prepare('PRAGMA table_info(audit_export_jobs)').all().map(col => col.name),
   );
