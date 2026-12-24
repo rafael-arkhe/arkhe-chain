@@ -27,10 +27,10 @@ test('failed logins for one account do not block another account', async () => {
   execFileSync(process.execPath, [fileURLToPath(new URL('../scripts/setup.mjs', import.meta.url))], {env:process.env,stdio:'pipe'});
   const {login}=await import('../lib/auth.mjs');
   const credentials=JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR,'credentials.json')));
-  for(let i=0;i<10;i++) assert.throws(()=>login('author@arkhe.local','synthetic-wrong'));
-  assert.throws(()=>login('author@arkhe.local','synthetic-wrong'), error=>error.status===429);
+  for(let i=0;i<10;i++) await assert.rejects(()=>login('author@arkhe.local','synthetic-wrong'));
+  await assert.rejects(()=>login('author@arkhe.local','synthetic-wrong'), error=>error.status===429);
   const other=credentials.find(c=>c.email==='owner@arkhe.local');
-  assert.equal(login(other.email,other.password).user.role,'owner');
+  assert.equal((await login(other.email,other.password)).user.role,'owner');
 });
 test('HTTP denies cross-author draft read, export, verification, listing and global audit', async () => {
   const {writeFileSync}=await import('node:fs');
@@ -44,7 +44,7 @@ test('HTTP denies cross-author draft read, export, verification, listing and glo
   const credential=credentials.find(c=>c.email==='author@arkhe.local');
   // Clear the prior test's lock for its synthetic account only.
   const {db}=await import('../lib/store.mjs');db().exec('DELETE FROM login_attempts');
-  const first=login(credential.email,credential.password), second=login('second@arkhe.local',credential.password);
+  const first=await login(credential.email,credential.password), second=await login('second@arkhe.local',credential.password);
   const {handle}=await import('../lib/http.mjs');
   async function call(path,token,method='GET',data) {
     return handle(new Request('http://127.0.0.1:3003/api/'+path,{method,headers:{Origin:'http://127.0.0.1:3003','Content-Type':'application/json',Cookie:'arkhe_session='+token},...(data?{body:JSON.stringify(data)}:{})}),path.split('/'));
@@ -118,7 +118,7 @@ test('DAST HTTP: auth and authorization fail-closed on protected and owner-only 
   db().exec('DELETE FROM login_attempts');
   const credentials = JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, 'credentials.json')));
   const authorCred = credentials.find(c => c.email === 'author@arkhe.local');
-  const authorSession = login(authorCred.email, authorCred.password);
+  const authorSession = await login(authorCred.email, authorCred.password);
 
   await withRealIntraHttpServer(async baseUrl => {
     // 1. Sem credenciais ou com cookie forjado -> 401 fail-closed
@@ -173,7 +173,7 @@ test('DAST HTTP: SSRF protection rejects internal, loopback, metadata and non-HT
   db().exec('DELETE FROM login_attempts');
   const credentials = JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, 'credentials.json')));
   const ownerCred = credentials.find(c => c.email === 'owner@arkhe.local');
-  const ownerSession = login(ownerCred.email, ownerCred.password);
+  const ownerSession = await login(ownerCred.email, ownerCred.password);
 
   const prevTenant = process.env.ARKHE_BILLING_TENANT_ID;
   process.env.ARKHE_BILLING_TENANT_ID = 'tenant-dast-test';
@@ -255,7 +255,7 @@ test('DAST HTTP: input validation rejects traversal, SQL/command/template inject
   db().exec('DELETE FROM login_attempts');
   const credentials = JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, 'credentials.json')));
   const ownerCred = credentials.find(c => c.email === 'owner@arkhe.local');
-  const ownerSession = login(ownerCred.email, ownerCred.password);
+  const ownerSession = await login(ownerCred.email, ownerCred.password);
 
   await withRealIntraHttpServer(async baseUrl => {
     const authHeaders = {
@@ -370,7 +370,7 @@ test('solana-swap rejects metadata, plaintext non-loopback, and credentialed gat
   const credentials = await ensureTestCredentials();
   db().exec('DELETE FROM login_attempts');
   const ownerCred = credentials.find(c => c.email === 'owner@arkhe.local');
-  const ownerSession = login(ownerCred.email, ownerCred.password);
+  const ownerSession = await login(ownerCred.email, ownerCred.password);
 
   const prevUrl = process.env.ARKHE_SOLANA_SWAP_GATEWAY_URL;
   const prevToken = process.env.ARKHE_SOLANA_SWAP_TOKEN;
@@ -457,7 +457,7 @@ test('solana-swap rejects 3xx redirects and oversized upstream responses', async
   const credentials = await ensureTestCredentials();
   db().exec('DELETE FROM login_attempts');
   const ownerCred = credentials.find(c => c.email === 'owner@arkhe.local');
-  const ownerSession = login(ownerCred.email, ownerCred.password);
+  const ownerSession = await login(ownerCred.email, ownerCred.password);
 
   let redirectedHit = false;
   const upstreamServer = createServer((req, res) => {
@@ -551,6 +551,107 @@ test('solana-swap rejects 3xx redirects and oversized upstream responses', async
     if (prevAllowLoopback === undefined) delete process.env.ARKHE_ALLOW_LOOPBACK_UPSTREAMS;
     else process.env.ARKHE_ALLOW_LOOPBACK_UPSTREAMS = prevAllowLoopback;
     await new Promise(resolve => upstreamServer.close(resolve));
+  }
+});
+
+test('test_assistant_route_propagates_request_signal_to_ask_ollama_and_releases_busy_lock', async () => {
+  const { chmodSync, existsSync, writeFileSync } = await import('node:fs');
+  const { login } = await import('../lib/auth.mjs');
+  const { db } = await import('../lib/store.mjs');
+  const { handle } = await import('../lib/http.mjs');
+
+  // 1. Contrato estático: POST /api/assistant deve propagar { signal: request.signal } para askOllama
+  const httpSrc = readFileSync(fileURLToPath(new URL('../lib/http.mjs', import.meta.url)), 'utf8');
+  assert.match(
+    httpSrc,
+    /askOllama\([^)]*,\s*\{\s*signal:\s*request\.signal\s*\}\)/,
+    'lib/http.mjs deve encaminhar { signal: request.signal } para askOllama()',
+  );
+
+  // 2. Teste de integração com executável fake de longa duração
+  const credentials = await ensureTestCredentials();
+  db().exec('DELETE FROM login_attempts');
+  const authorCred = credentials.find(c => c.email === 'author@arkhe.local');
+  const authorSession = login(authorCred.email, authorCred.password);
+
+  const startedMarker = join(process.env.ARKHE_INTRA_DATA_DIR, 'fake-ollama-started.pid');
+  const fakeProviderPath = join(process.env.ARKHE_INTRA_DATA_DIR, 'fake-ollama-provider.sh');
+  const fakeScript = [
+    '#!/bin/sh',
+    `exec "${process.execPath}" -e '`,
+    'const fs = require("node:fs");',
+    'let input = "";',
+    'process.stdin.setEncoding("utf8");',
+    'process.stdin.on("data", c => { input += c; });',
+    'process.stdin.on("end", () => {',
+    '  if (input.includes("SLOW_ABORT_TEST")) {',
+    `    fs.writeFileSync(${JSON.stringify(startedMarker)}, String(process.pid));`,
+    '    setInterval(() => {}, 1000);',
+    '    return;',
+    '  }',
+    '  process.stdout.write("Resposta imediata apos cancelamento\\n");',
+    '  process.exit(0);',
+    '});',
+    "'",
+  ].join('\n');
+  writeFileSync(fakeProviderPath, fakeScript, 'utf8');
+  chmodSync(fakeProviderPath, 0o755);
+
+  const prevExecutable = process.env.ARKHE_OLLAMA_EXECUTABLE;
+  const intraOrigin = process.env.ARKHE_INTRA_ORIGIN || 'http://127.0.0.1:3003';
+  process.env.ARKHE_OLLAMA_EXECUTABLE = fakeProviderPath;
+
+  try {
+    const abortController = new AbortController();
+    const slowRequest = new Request(`${intraOrigin}/api/assistant`, {
+      method: 'POST',
+      signal: abortController.signal,
+      headers: {
+        Origin: intraOrigin,
+        'Content-Type': 'application/json',
+        Cookie: `arkhe_session=${authorSession.token}`,
+      },
+      body: JSON.stringify({ prompt: 'SLOW_ABORT_TEST' }),
+    });
+
+    const slowResponsePromise = handle(slowRequest, ['assistant']);
+
+    // Aguardar o processo filho iniciar e registrar seu PID
+    const deadline = Date.now() + 5000;
+    while (!existsSync(startedMarker) && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    assert.ok(existsSync(startedMarker), 'processo filho fake do Ollama deve ter iniciado');
+    const childPid = Number(readFileSync(startedMarker, 'utf8').trim());
+    assert.ok(Number.isInteger(childPid) && childPid > 0, 'PID do processo filho deve ser válido');
+
+    // Abortar requisição enquanto o processo está em execução
+    abortController.abort();
+    const abortedResponse = await slowResponsePromise;
+    assert.equal(abortedResponse.status, 499, 'POST /api/assistant abortado deve retornar 499 sem erro 503 ruidoso');
+    const abortedBody = await abortedResponse.json();
+    assert.equal(abortedBody.aborted, true);
+
+    // Confirmar que o processo filho foi encerrado
+    assert.throws(() => process.kill(childPid, 0), 'processo filho deve ter sido encerrado após abort');
+
+    // Próxima requisição imediata não deve receber HTTP 429 (busy lock liberado)
+    const nextRequest = new Request(`${intraOrigin}/api/assistant`, {
+      method: 'POST',
+      headers: {
+        Origin: intraOrigin,
+        'Content-Type': 'application/json',
+        Cookie: `arkhe_session=${authorSession.token}`,
+      },
+      body: JSON.stringify({ prompt: 'FAST_FOLLOWUP_TEST' }),
+    });
+    const nextResponse = await handle(nextRequest, ['assistant']);
+    assert.equal(nextResponse.status, 200, 'busy lock deve ser liberado imediatamente sem HTTP 429 subsequente');
+    const nextPayload = await nextResponse.json();
+    assert.equal(nextPayload.answer, 'Resposta imediata apos cancelamento');
+  } finally {
+    if (prevExecutable === undefined) delete process.env.ARKHE_OLLAMA_EXECUTABLE;
+    else process.env.ARKHE_OLLAMA_EXECUTABLE = prevExecutable;
   }
 });
 

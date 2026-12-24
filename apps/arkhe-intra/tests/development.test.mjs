@@ -121,8 +121,8 @@ test('haltRun and POST /api/development/runs/:id/halt enforce owner role, reject
     ]),
   );
 
-  const ownerSession = login('owner@local.test', 'owner-pass-123');
-  const authorSession = login('author@local.test', 'author-pass-123');
+  const ownerSession = await login('owner@local.test', 'owner-pass-123');
+  const authorSession = await login('author@local.test', 'author-pass-123');
 
   const insertRun = (id, state) => {
     const row = {

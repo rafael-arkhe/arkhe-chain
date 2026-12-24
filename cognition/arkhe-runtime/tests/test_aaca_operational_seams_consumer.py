@@ -661,10 +661,13 @@ def test_seam_s4_to_s5_epistemic_state_bridge_fail_closed() -> None:
         is AacaEpistemicState.BOUNDED_VERIFIED
     )
 
-    # Sem a ponte adaptadora, `AacaEpistemicState.parse` continua rejeitando estados de `aaca_gates`.
-    with pytest.raises(AacaOperationalSeamError) as exc_direct:
+    # Com a consolidação canônica, `aaca_gates.AacaEpistemicState` e `aaca_operational_seams.AacaEpistemicState`
+    # compartilham a fonte única de verdade, mantendo rejeição fail-closed de enums incompatíveis.
+    assert GateAacaEpistemicState is AacaEpistemicState
+    assert (
         AacaEpistemicState.parse(GateAacaEpistemicState.CALIBRATED_UNDER_SHIFT)
-    assert exc_direct.value.reason == REASON_REJECTED_NO_ADMISSION
+        is AacaEpistemicState.CALIBRATED_UNDER_SHIFT
+    )
 
     # 2. Fail-closed para valores desconhecidos, tipos inválidos e enums incompatíveis.
     class _UnrelatedEpistemicEnum(str, Enum):

@@ -304,40 +304,10 @@ fn now_unix_secs() -> i64 {
         .unwrap_or(0)
 }
 
-/// Teto máximo de corpo HTTP aceito nas respostas da API do Stripe (2 MiB).
-pub(crate) const MAX_STRIPE_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
-
+/// Limite máximo de corpo de resposta HTTP aceito da API do Stripe (2 MiB).
+pub const MAX_STRIPE_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const STRIPE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-
-fn is_forbidden_link_local_or_metadata_host(host: &str) -> bool {
-    let bare = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
-    let normalized = bare.trim_end_matches('.').to_ascii_lowercase();
-    if normalized == "metadata.google.internal"
-        || normalized == "metadata"
-        || normalized == "instance-data"
-    {
-        return true;
-    }
-    match bare.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(v4)) => v4.is_link_local(),
-        Ok(std::net::IpAddr::V6(v6)) => {
-            let segs = v6.segments();
-            if (segs[0] & 0xffc0) == 0xfe80 {
-                return true;
-            }
-            if segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254] {
-                return true;
-            }
-            #[allow(deprecated)]
-            let embedded_v4 = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4());
-            embedded_v4.is_some_and(|v4| v4.is_link_local())
-        }
-        Err(_) => false,
-    }
-}
+const STRIPE_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn is_loopback_host(host: &str) -> bool {
     let bare = host
@@ -354,99 +324,94 @@ fn is_loopback_host(host: &str) -> bool {
     }
 }
 
-/// Valida a URL base do Stripe contra SSRF: rejeita `userinfo`, endereços link-local
-/// (`169.254.0.0/16`, `fe80::/10`), endpoints de metadados (`metadata.google.internal`)
-/// e `http://` não-loopback.
-pub(crate) fn validate_stripe_base_url(raw: &str) -> anyhow::Result<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        anyhow::bail!("URL base da API do Stripe não pode estar vazia");
+fn is_forbidden_stripe_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    if v4.is_loopback() {
+        return false;
     }
-    let parsed = reqwest::Url::parse(trimmed)
-        .map_err(|err| anyhow::anyhow!("URL base da API do Stripe inválida: {err}"))?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        anyhow::bail!("URL base da API do Stripe não pode conter userinfo");
-    }
-    let scheme = parsed.scheme();
-    if scheme != "https" && scheme != "http" {
-        anyhow::bail!("URL base da API do Stripe deve usar esquema https ou http loopback");
-    }
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| anyhow::anyhow!("URL base da API do Stripe sem host válido"))?;
-    if is_forbidden_link_local_or_metadata_host(host) {
-        anyhow::bail!(
-            "URL base da API do Stripe aponta para endereço link-local ou de metadados proibido"
-        );
-    }
-    if scheme == "http" && !is_loopback_host(host) {
-        anyhow::bail!("URL base da API do Stripe exige https para hosts não-loopback");
-    }
-    Ok(trimmed.trim_end_matches('/').to_string())
+    let octets = v4.octets();
+    let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+    let is_benchmarking = octets[0] == 198 && (octets[1] == 18 || octets[1] == 19);
+    let is_reserved = octets[0] >= 240;
+    v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || v4.is_documentation()
+        || is_cgnat
+        || is_benchmarking
+        || is_reserved
 }
 
-enum BoundedReadError {
-    TooLarge(usize),
+fn is_forbidden_stripe_host(host: &str) -> bool {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    let lower = bare.trim_end_matches('.').to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "metadata.google.internal" | "metadata.goog" | "metadata" | "instance-data"
+    ) {
+        return true;
+    }
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => is_forbidden_stripe_ipv4(v4),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            if v6.is_loopback() {
+                return false;
+            }
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_forbidden_stripe_ipv4(mapped);
+            }
+            let segs = v6.segments();
+            let is_v4_compatible = segs[0] == 0
+                && segs[1] == 0
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0;
+            if is_v4_compatible && (segs[6] != 0 || segs[7] > 1) {
+                let v4 = std::net::Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    (segs[6] & 0xff) as u8,
+                    (segs[7] >> 8) as u8,
+                    (segs[7] & 0xff) as u8,
+                );
+                return is_forbidden_stripe_ipv4(v4);
+            }
+            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+            let is_unique_local = (segs[0] & 0xfe00) == 0xfc00;
+            v6.is_unspecified() || v6.is_multicast() || is_link_local || is_unique_local
+        }
+        Err(_) => false,
+    }
+}
+
+enum BoundedBodyError {
+    TooLarge(u64),
     Transport(reqwest::Error),
 }
 
-async fn read_stripe_body_bounded(
+async fn read_response_body_bounded(
     mut resp: reqwest::Response,
     max_bytes: usize,
-) -> Result<Vec<u8>, BoundedReadError> {
+) -> Result<Vec<u8>, BoundedBodyError> {
     if let Some(len) = resp.content_length() {
         if len > max_bytes as u64 {
-            return Err(BoundedReadError::TooLarge(max_bytes));
+            return Err(BoundedBodyError::TooLarge(len));
         }
     }
     let mut body = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(BoundedReadError::Transport)? {
-        if body.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(BoundedReadError::TooLarge(max_bytes));
+    while let Some(chunk) = resp.chunk().await.map_err(BoundedBodyError::Transport)? {
+        let next_len = body.len().saturating_add(chunk.len());
+        if next_len > max_bytes {
+            return Err(BoundedBodyError::TooLarge(next_len as u64));
         }
         body.extend_from_slice(&chunk);
     }
     Ok(body)
 }
-
-async fn read_stripe_text_bounded(
-    resp: reqwest::Response,
-    status: u16,
-    max_bytes: usize,
-) -> Result<String, StripeApiError> {
-    let bytes = read_stripe_body_bounded(resp, max_bytes)
-        .await
-        .map_err(|err| match err {
-            BoundedReadError::TooLarge(limit) => StripeApiError::permanent(
-                Some(status),
-                format!("resposta do Stripe excedeu o limite de {limit} bytes"),
-            ),
-            BoundedReadError::Transport(e) => {
-                StripeApiError::transient(Some(status), e.to_string())
-            }
-        })?;
-    String::from_utf8(bytes)
-        .map_err(|err| StripeApiError::permanent(Some(status), format!("utf-8 inválido: {err}")))
-}
-
-async fn read_stripe_json_bounded(
-    resp: reqwest::Response,
-    max_bytes: usize,
-) -> anyhow::Result<serde_json::Value> {
-    let bytes = read_stripe_body_bounded(resp, max_bytes)
-        .await
-        .map_err(|err| match err {
-            BoundedReadError::TooLarge(limit) => {
-                anyhow::anyhow!("resposta do Stripe excedeu o limite de {limit} bytes")
-            }
-            BoundedReadError::Transport(e) => {
-                anyhow::anyhow!("falha ao ler resposta do Stripe: {e}")
-            }
-        })?;
-    serde_json::from_slice(&bytes)
-        .map_err(|err| anyhow::anyhow!("JSON inválido na resposta do Stripe: {err}"))
-}
-
 /// Live Stripe REST API client over HTTPS (rustls). Never logs secret keys or card data.
 pub struct HttpStripeClient {
     http: reqwest::Client,
@@ -456,18 +421,48 @@ pub struct HttpStripeClient {
 }
 
 impl HttpStripeClient {
+    /// Valida `api_base_url` contra SSRF antes de instanciar o cliente HTTP.
+    pub fn validate_api_base_url(raw: &str) -> anyhow::Result<reqwest::Url> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("stripe api_base_url deve ser não-vazia");
+        }
+        let parsed = reqwest::Url::parse(trimmed)
+            .map_err(|err| anyhow::anyhow!("stripe api_base_url inválida: {err}"))?;
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            anyhow::bail!("stripe api_base_url não pode conter credenciais userinfo");
+        }
+        if parsed.query().is_some() || parsed.fragment().is_some() {
+            anyhow::bail!("stripe api_base_url não pode conter query string ou fragmento");
+        }
+        let scheme = parsed.scheme();
+        if scheme != "https" && scheme != "http" {
+            anyhow::bail!("stripe api_base_url deve usar esquema https ou http (loopback)");
+        }
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| anyhow::anyhow!("stripe api_base_url deve incluir um host válido"))?;
+        if is_forbidden_stripe_host(host) {
+            anyhow::bail!("stripe api_base_url bloqueada por proteção anti-SSRF (host proibido)");
+        }
+        if scheme == "http" && !is_loopback_host(host) {
+            anyhow::bail!("stripe api_base_url com http em texto claro só é permitida em loopback");
+        }
+        Ok(parsed)
+    }
+
     pub fn from_config(cfg: &StripeCheckoutConfig) -> anyhow::Result<Self> {
         cfg.validate()?;
-        let api_base_url = validate_stripe_base_url(&cfg.api_base_url)?;
+        let parsed = Self::validate_api_base_url(&cfg.api_base_url)?;
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(STRIPE_CONNECT_TIMEOUT)
-            .timeout(std::time::Duration::from_secs(15))
+            .timeout(STRIPE_REQUEST_TIMEOUT)
             .build()?;
         Ok(Self {
             http,
             read_timeout: Duration::from_secs(5),
-            api_base_url,
+            api_base_url: parsed.as_str().trim_end_matches('/').to_string(),
             secret_key: cfg.secret_key.clone(),
         })
     }
@@ -498,9 +493,22 @@ impl HttpStripeClient {
         .await
         .map_err(|err| StripeApiError::transient(None, err.to_string()))?;
         let status = resp.status().as_u16();
-        let text = read_stripe_text_bounded(resp, status, MAX_STRIPE_RESPONSE_BYTES).await?;
+        let bytes = read_response_body_bounded(resp, MAX_STRIPE_RESPONSE_BYTES)
+            .await
+            .map_err(|err| match err {
+                BoundedBodyError::TooLarge(len) => StripeApiError::permanent(
+                    Some(status),
+                    format!(
+                        "resposta da API Stripe excedeu o limite de 2 MiB ({len} bytes > {MAX_STRIPE_RESPONSE_BYTES})"
+                    ),
+                ),
+                BoundedBodyError::Transport(err) => {
+                    StripeApiError::transient(Some(status), err.to_string())
+                }
+            })?;
+        let text = String::from_utf8_lossy(&bytes).into_owned();
         if (200..300).contains(&status) {
-            serde_json::from_str::<serde_json::Value>(&text).map_err(|err| {
+            serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|err| {
                 StripeApiError::permanent(Some(status), format!("invalid json: {err}"))
             })
         } else if status == 429 || status >= 500 {
@@ -536,7 +544,17 @@ impl StripeApiClient for HttpStripeClient {
                 let status = resp.status();
                 anyhow::bail!("stripe create_customer returned HTTP {status}");
             }
-            let body = read_stripe_json_bounded(resp, MAX_STRIPE_RESPONSE_BYTES).await?;
+            let bytes = read_response_body_bounded(resp, MAX_STRIPE_RESPONSE_BYTES)
+                .await
+                .map_err(|err| match err {
+                    BoundedBodyError::TooLarge(len) => anyhow::anyhow!(
+                        "stripe create_customer excedeu o limite de 2 MiB ({len} bytes)"
+                    ),
+                    BoundedBodyError::Transport(err) => {
+                        anyhow::anyhow!("stripe create_customer body read failed: {err}")
+                    }
+                })?;
+            let body: serde_json::Value = serde_json::from_slice(&bytes)?;
             let id = body
                 .get("id")
                 .and_then(serde_json::Value::as_str)
@@ -587,7 +605,17 @@ impl StripeApiClient for HttpStripeClient {
                 let status = resp.status();
                 anyhow::bail!("stripe create_checkout_session returned HTTP {status}");
             }
-            let body = read_stripe_json_bounded(resp, MAX_STRIPE_RESPONSE_BYTES).await?;
+            let bytes = read_response_body_bounded(resp, MAX_STRIPE_RESPONSE_BYTES)
+                .await
+                .map_err(|err| match err {
+                    BoundedBodyError::TooLarge(len) => anyhow::anyhow!(
+                        "stripe create_checkout_session excedeu o limite de 2 MiB ({len} bytes)"
+                    ),
+                    BoundedBodyError::Transport(err) => {
+                        anyhow::anyhow!("stripe create_checkout_session body read failed: {err}")
+                    }
+                })?;
+            let body: serde_json::Value = serde_json::from_slice(&bytes)?;
             let id = body
                 .get("id")
                 .and_then(serde_json::Value::as_str)
@@ -630,7 +658,17 @@ impl StripeApiClient for HttpStripeClient {
                 let status = resp.status();
                 anyhow::bail!("stripe create_portal_session returned HTTP {status}");
             }
-            let body = read_stripe_json_bounded(resp, MAX_STRIPE_RESPONSE_BYTES).await?;
+            let bytes = read_response_body_bounded(resp, MAX_STRIPE_RESPONSE_BYTES)
+                .await
+                .map_err(|err| match err {
+                    BoundedBodyError::TooLarge(len) => anyhow::anyhow!(
+                        "stripe create_portal_session excedeu o limite de 2 MiB ({len} bytes)"
+                    ),
+                    BoundedBodyError::Transport(err) => {
+                        anyhow::anyhow!("stripe create_portal_session body read failed: {err}")
+                    }
+                })?;
+            let body: serde_json::Value = serde_json::from_slice(&bytes)?;
             let id = body
                 .get("id")
                 .and_then(serde_json::Value::as_str)
@@ -679,9 +717,22 @@ impl StripeApiClient for HttpStripeClient {
             .await
             .map_err(|err| StripeApiError::transient(None, err.to_string()))?;
             let status = resp.status().as_u16();
-            let text = read_stripe_text_bounded(resp, status, MAX_STRIPE_RESPONSE_BYTES).await?;
+            let bytes = read_response_body_bounded(resp, MAX_STRIPE_RESPONSE_BYTES)
+                .await
+                .map_err(|err| match err {
+                    BoundedBodyError::TooLarge(len) => StripeApiError::permanent(
+                        Some(status),
+                        format!(
+                            "resposta de meter_events excedeu o limite de 2 MiB ({len} bytes > {MAX_STRIPE_RESPONSE_BYTES})"
+                        ),
+                    ),
+                    BoundedBodyError::Transport(err) => {
+                        StripeApiError::transient(Some(status), err.to_string())
+                    }
+                })?;
+            let text = String::from_utf8_lossy(&bytes).into_owned();
             if (200..300).contains(&status) {
-                let json: serde_json::Value = serde_json::from_str(&text).map_err(|err| {
+                let json: serde_json::Value = serde_json::from_slice(&bytes).map_err(|err| {
                     StripeApiError::permanent(Some(status), format!("invalid json: {err}"))
                 })?;
                 let record_id = json

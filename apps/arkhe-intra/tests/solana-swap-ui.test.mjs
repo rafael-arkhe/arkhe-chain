@@ -101,7 +101,7 @@ test('proxy POST /api/solana-swap exige Origin permitido e sessão arkhe_session
     const credentials = JSON.parse(readFileSync(join(dataDir, 'credentials.json'), 'utf8'));
     const account = credentials.find(c => c.email === 'owner@arkhe.local') ?? credentials[0];
     const { login } = await import('../lib/auth.mjs');
-    const { token } = login(account.email, account.password);
+    const { token } = await login(account.email, account.password);
     const { POST } = await import('../app/api/solana-swap/route.ts');
 
     const payload = JSON.stringify({ action: 'receipts', limit: 1, offset: 0 });
@@ -398,13 +398,17 @@ test('SolanaSwapVerifier sincroniza URL, trata teclado no tablist e oferece Copy
   assert.equal(comp.includes('handleTabKeyDown'), false, 'manual handleTabKeyDown must be removed in favor of Radix Tabs');
   assert.equal(comp.includes('tabRefs'), false, 'manual tabRefs must be removed in favor of Radix Tabs');
 
-  // 3. Ações de copiar (CopyButton) e exportar .json (Blob + triggerBlobDownload com revogação assíncrona)
+  // 3. Ações de copiar (CopyButton) e exportar .json (triggerBlobDownload compartilhado)
   assert.ok(comp.includes("from './copy-button'"), 'SolanaSwapVerifier must reuse CopyButton from ./copy-button');
   assert.ok(comp.includes('<CopyButton'), 'verified result must render CopyButton');
   assert.ok(comp.includes('Baixar JSON'), 'verified result must render Baixar JSON button');
-  assert.ok(comp.includes('new Blob('), 'JSON export must build a Blob');
-  assert.ok(comp.includes('triggerBlobDownload('), 'JSON export must delegate to triggerBlobDownload');
-  assert.equal(comp.includes('URL.revokeObjectURL('), false, 'JSON export must not revoke object URL synchronously inline');
+  assert.ok(
+    comp.includes("from '@arkhe/offline-web-policy/blob-download'"),
+    'JSON export must import shared triggerBlobDownload from @arkhe/offline-web-policy/blob-download',
+  );
+  assert.ok(comp.includes('triggerBlobDownload('), 'JSON export must delegate to shared triggerBlobDownload');
+  assert.equal(comp.includes('URL.createObjectURL('), false, 'JSON export must not duplicate inline URL.createObjectURL');
+  assert.equal(comp.includes('URL.revokeObjectURL('), false, 'JSON export must not revoke object URL inline');
   assert.ok(
     comp.includes('buildSolanaSwapExportFilename(receiptId)'),
     'JSON export must derive filename via buildSolanaSwapExportFilename(receiptId)',

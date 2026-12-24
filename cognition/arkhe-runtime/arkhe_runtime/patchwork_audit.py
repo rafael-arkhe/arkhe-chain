@@ -47,7 +47,7 @@ from arkhe_runtime.aaca_gates import (
     derive_epistemic_state,
 )
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
-from arkhe_runtime.experiment_contract import DependencyGraph
+from arkhe_runtime.experiment_contract import DependencyGraph, sha256_jcs_canonical
 from arkhe_runtime.independent_assurance import (
     BlindReplicationAttestation,
     BlindReplicationPackage,
@@ -58,6 +58,7 @@ from arkhe_runtime.independent_assurance import (
 PATCHWORK_CHECKLIST_VERSION = "arkhe.patchwork.agi.v2.0"
 CANONICAL_PATCHWORK_V2_SPEC_ID = "ARKHE-PATCHWORK-AGI-CHECKLIST-v2-2026-12-20"
 PATCHWORK_CHECKLIST_SPEC_ID = CANONICAL_PATCHWORK_V2_SPEC_ID
+PATCHWORK_DIGEST_CANONICALIZATION = "UTF-8->NFC->JCS-RFC8785"
 
 # Partição canônica das 8 dimensões A–H: 5 + 5 + 4 + 5 + 4 + 4 + 5 + 4 = 36 itens.
 PATCHWORK_V2_DIMENSION_WEIGHTS: Mapping[str, int] = MappingProxyType(
@@ -291,13 +292,7 @@ class ExecutionEvidenceReceipt:
         }
 
     def compute_digest(self) -> str:
-        raw = json.dumps(
-            self.canonical_payload(),
-            sort_keys=True,
-            separators=(",", ":"),
-            ensure_ascii=True,
-        ).encode("utf-8")
-        return hashlib.sha256(raw).hexdigest()
+        return sha256_jcs_canonical(self.canonical_payload())
 
     def verify_digest(self) -> bool:
         return _is_valid_sha256_hex(self.receipt_digest) and (
@@ -1004,6 +999,14 @@ def _compute_scorecard_digest(
     schema_version: str,
     items: Mapping[str, PatchworkItemAssessment],
 ) -> str:
+    """Calcula digest SHA-256 canônico F0.1 (`UTF-8->NFC->JCS-RFC8785`) do scorecard.
+
+    Contrato normativo fail-closed (`PATCHWORK_DIGEST_CANONICALIZATION`):
+    - Toda string é validada em UTF-8 estrito e normalizada para Unicode NFC antes
+      da serialização JCS (RFC 8785);
+    - Valores não finitos (`NaN`/`Inf`), tipos não JSON e colisões de chaves após
+      normalização NFC devem falhar fechado (`ExperimentContractError`).
+    """
     payload = {
         "schema_version": schema_version,
         "items": {
@@ -1015,10 +1018,7 @@ def _compute_scorecard_digest(
             for item_id in PATCHWORK_V2_ITEM_IDS
         },
     }
-    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode(
-        "utf-8"
-    )
-    return hashlib.sha256(raw).hexdigest()
+    return sha256_jcs_canonical(payload)
 
 
 @dataclass(frozen=True)
@@ -1257,7 +1257,7 @@ class PatchworkScorecardV2:
 
 
 def build_default_execution_receipts() -> tuple[ExecutionEvidenceReceipt, ...]:
-    """Retorna os recibos executáveis canônicos SHA-256 que respaldam itens de Nível 3 (`C4` e `D2`)."""
+    """Retorna os recibos executáveis canônicos SHA-256 que respaldam itens de Nível 3 (`C4`, `D2` e `E2`)."""
     c4_receipt = ExecutionEvidenceReceipt(
         suite_command=(
             "pytest -q cognition/arkhe-runtime/tests/test_cycle.py "
@@ -1281,7 +1281,20 @@ def build_default_execution_receipts() -> tuple[ExecutionEvidenceReceipt, ...]:
         failed_tests=(),
         cross_domain=True,
     )
-    return (c4_receipt, d2_receipt)
+    e2_receipt = ExecutionEvidenceReceipt(
+        suite_command=(
+            "pytest -q cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py "
+            "cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py"
+        ),
+        git_commit="c4a520e0d",
+        passed_tests=(
+            "cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py::test_social_act_alters_planner_action_and_peer_topology_under_gate",
+            "cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py::test_e2_topology_selection_pressure_promotes_only_shadow_eval_approved_topology",
+        ),
+        failed_tests=(),
+        multi_seed=True,
+    )
+    return (c4_receipt, d2_receipt, e2_receipt)
 
 
 def _build_default_aaca_evidence_ref(
@@ -1295,7 +1308,8 @@ def _build_default_aaca_evidence_ref(
     now: int = _DEFAULT_AACA_DERIVATION_TIMESTAMP,
     required_gates: Sequence[AacaGateId] = (),
 ) -> AacaPatchworkEvidenceRef:
-    """Constrói vínculo AACA determinístico orientado ao nível e aos artefatos reais do item.
+    """Constrói vínculo AACA determinístico orientado ao nível e aos artefatos reais do item,
+    usando digest canônico F0.1 (`PATCHWORK_DIGEST_CANONICALIZATION`, fail-closed).
 
     Para itens em `level >= 3`, exige `evidence_bundle` e `key_registry` reais (calibração/gate
     verificáveis) e rejeita fail-closed qualquer derivação abaixo do piso epistêmico sem fabricar
@@ -1340,15 +1354,8 @@ def _build_default_aaca_evidence_ref(
             required_gates=required_gates,
             item_id=item_id,
         )
-
     card_digest = card.canonical_digest()
-    evidence_payload = json.dumps(
-        [ref.to_dict() for ref in evidence_refs],
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
-    ).encode("utf-8")
-    evidence_digest = hashlib.sha256(evidence_payload).hexdigest()
+    evidence_digest = sha256_jcs_canonical([ref.to_dict() for ref in evidence_refs])
     dep_graph = DependencyGraph(
         model_digest=card_digest,
         code_digest=evidence_digest,
@@ -1384,7 +1391,7 @@ def build_default_patchwork_scorecard_v2(
     execution_receipts: Sequence[ExecutionEvidenceReceipt] | None = None,
 ) -> PatchworkScorecardV2:
     """Constrói o scorecard canônico Patchwork AGI v2.0 com evidências reais A1–H4, recibos SHA-256 de Nível 3, vínculos AACA, C2=0 e global_agi_validated=False."""
-    c4_receipt, d2_receipt = build_default_execution_receipts()
+    c4_receipt, d2_receipt, e2_receipt = build_default_execution_receipts()
     competence_graph = build_canonical_competence_graph()
     wal_hydration_ref = ExecutableEvidenceRef(
         test_path="cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py",
@@ -1614,11 +1621,13 @@ def build_default_patchwork_scorecard_v2(
         test_path="cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py",
         test_name="test_social_act_alters_planner_action_and_peer_topology_under_gate",
         passed=True,
+        evidence_digest=e2_receipt.receipt_digest,
     )
     e2_topology_ref = ExecutableEvidenceRef(
         test_path="cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py",
         test_name="test_e2_topology_selection_pressure_promotes_only_shadow_eval_approved_topology",
         passed=True,
+        evidence_digest=e2_receipt.receipt_digest,
     )
     f1_self_model_history_ref = ExecutableEvidenceRef(
         test_path="cognition/arkhe-runtime/tests/test_acal_self_model.py",
