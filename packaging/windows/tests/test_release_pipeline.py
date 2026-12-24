@@ -249,5 +249,78 @@ class WindowsReleaseManifestTests(unittest.TestCase):
         self.assertNotIn("id-token: write", workflow_text)
 
 
+class UnifiedReleaseManifestTests(unittest.TestCase):
+    def test_unified_release_manifest_covers_all_six_interface_families_and_sha256(self) -> None:
+        packaging_dir = REPO_ROOT / "packaging"
+        if str(packaging_dir) not in sys.path:
+            sys.path.insert(0, str(packaging_dir))
+
+        import release_manifest_contract as contract
+        import unified_release
+
+        self.assertEqual(len(contract.INTERFACE_FAMILIES), 6)
+        self.assertFalse(
+            (REPO_ROOT / "packaging" / "windows" / "verify-msi-image.py").exists(),
+            "Script redundante verify-msi-image.py deve permanecer removido",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "release"
+            result = unified_release.build_and_smoke_unified_release(
+                out_dir=out_dir,
+                version="0.2.0",
+                repo_root=REPO_ROOT,
+            )
+            manifest = result["manifest"]
+            manifest_path = Path(result["manifest_path"])
+            sums_path = Path(result["sums_path"])
+
+            self.assertEqual(manifest["schema"], contract.UNIFIED_RELEASE_MANIFEST_SCHEMA)
+            self.assertEqual(manifest["schema_version"], 1)
+            self.assertTrue(manifest_path.is_file())
+            self.assertTrue(sums_path.is_file())
+
+            families_present = {item["family"] for item in manifest["artifacts"]}
+            self.assertEqual(families_present, set(contract.INTERFACE_FAMILIES))
+            for family in contract.INTERFACE_FAMILIES:
+                self.assertEqual(manifest["smoke_tests"][family]["status"], "pass")
+
+            # Verifica receitas Linux DEB e AppImage com SHA-256 reais
+            deb_entries = [item for item in manifest["artifacts"] if item["kind"] == "linux-deb"]
+            appimage_entries = [
+                item for item in manifest["artifacts"] if item["kind"] == "linux-appimage"
+            ]
+            self.assertEqual(len(deb_entries), 1)
+            self.assertEqual(len(appimage_entries), 1)
+            for item in manifest["artifacts"]:
+                disk_path = out_dir / item["path"]
+                self.assertEqual(contract.sha256_file(disk_path), item["sha256"])
+
+            # Falha fechada quando falta uma família de interface
+            incomplete = {
+                **manifest,
+                "artifacts": [item for item in manifest["artifacts"] if item["family"] != "cli"],
+            }
+            with self.assertRaisesRegex(ValueError, "Famílias de interface obrigatórias ausentes"):
+                contract.verify_unified_manifest(incomplete, out_dir)
+
+            # Falha fechada quando smoke test de uma família falha
+            failed_smoke = {
+                **manifest,
+                "smoke_tests": {
+                    **manifest["smoke_tests"],
+                    "mcp-sdks": {"family": "mcp-sdks", "status": "fail", "command": "smoke"},
+                },
+            }
+            with self.assertRaisesRegex(ValueError, "Smoke test obrigatório ausente ou reprovado"):
+                contract.verify_unified_manifest(failed_smoke, out_dir)
+
+            # Falha fechada quando um artefato é adulterado após geração do manifesto
+            deb_file = out_dir / deb_entries[0]["path"]
+            deb_file.write_bytes(b"corrupted-deb-bytes")
+            with self.assertRaisesRegex(ValueError, "Tamanho divergente|SHA-256 divergente"):
+                contract.verify_unified_manifest(manifest, out_dir, sums_path=sums_path)
+
+
 if __name__ == "__main__":
     unittest.main()

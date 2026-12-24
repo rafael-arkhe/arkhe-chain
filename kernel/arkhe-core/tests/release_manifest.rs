@@ -155,3 +155,39 @@ fn strict_decoder_rejects_out_of_subset_items() {
         Err(ReleaseError::Schema(_))
     ));
 }
+
+#[test]
+fn unified_six_family_artifacts_are_sha256_bound() {
+    let mut manifest = e02();
+    let template = manifest.artifacts[0].clone();
+    let family_paths = [
+        "api-http-grpc/api-http-grpc-contract.json",
+        "cli/arkhe-cli",
+        "desktop-mobile/Arkhe-0.2.0-x86_64.AppImage",
+        "desktop-mobile/arkhe_0.2.0_amd64.deb",
+        "docker-compose/compose.yaml",
+        "mcp-sdks/arkhe_sdk.py",
+        "web-ui/arkhe-web-ui-0.2.0.tar.gz",
+    ];
+    manifest.artifacts = family_paths
+        .iter()
+        .enumerate()
+        .map(|(idx, path)| {
+            let mut item = template.clone();
+            item.path = (*path).to_string();
+            item.sha256.0[0] = (idx as u8).wrapping_add(1);
+            item
+        })
+        .collect();
+    manifest.validate().unwrap();
+    let bytes = manifest.canonical_bytes();
+    let digest = manifest.object_digest();
+    assert_eq!(
+        ReleaseManifest::verify_bytes(&bytes, digest).unwrap(),
+        manifest
+    );
+
+    let mut tampered = manifest.clone();
+    tampered.artifacts[3].sha256.0[31] ^= 0xff;
+    assert_ne!(tampered.object_digest(), digest);
+}
