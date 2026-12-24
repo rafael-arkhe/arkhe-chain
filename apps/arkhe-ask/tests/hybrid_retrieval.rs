@@ -733,9 +733,10 @@ async fn multi_hit_retrieval_produces_distinct_verified_mmr_proofs_against_singl
 
 #[tokio::test(flavor = "current_thread")]
 async fn http_cross_encoder_reuses_pooled_connection_without_blocking_tokio() {
-    use arkhe_ask::providers::invariant::ReqwestCrossEncoderTransport;
+    use arkhe_ask::providers::invariant::{CrossEncoderRuntimeError, ReqwestCrossEncoderTransport};
     use arkhe_rag::retrieval::{
         CrossEncoderHttpReranker, CrossEncoderRequest, CrossEncoderResponse, CrossEncoderScoredDoc,
+        CrossEncoderTransport,
     };
     use axum::{http::HeaderMap, routing::post, Json, Router};
     use std::sync::{
@@ -826,7 +827,7 @@ async fn http_cross_encoder_reuses_pooled_connection_without_blocking_tokio() {
     let reranker = Arc::new(
         CrossEncoderHttpReranker::new(endpoint, Duration::from_secs(5))
             .unwrap()
-            .with_transport(transport),
+            .with_transport(Arc::clone(&transport) as Arc<dyn CrossEncoderTransport>),
     );
     let snapshot = corpus();
     let retriever =
@@ -887,6 +888,40 @@ async fn http_cross_encoder_reuses_pooled_connection_without_blocking_tokio() {
     assert!(
         total_accepts < total_reqs,
         "pool HTTP deveria reutilizar conexões TCP (accepts={total_accepts}, requests={total_reqs})"
+    );
+
+    // Fase 3: nenhum runtime secundário `arkhe-reranker-http` pode ser instanciado,
+    // e chamadas fora de um runtime Tokio devem falhar fechado explicitamente.
+    #[cfg(target_os = "linux")]
+    {
+        let mut secondary_threads = Vec::new();
+        for entry in std::fs::read_dir("/proc/self/task").unwrap().flatten() {
+            if let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) {
+                let name = comm.trim();
+                if name.starts_with("arkhe-reranker") {
+                    secondary_threads.push(name.to_string());
+                }
+            }
+        }
+        assert!(
+            secondary_threads.is_empty(),
+            "nenhuma thread do runtime secundário arkhe-reranker-http pode existir: {secondary_threads:?}"
+        );
+    }
+
+    let transport_outside_tokio = Arc::clone(&transport);
+    let outside_err = std::thread::spawn(move || {
+        transport_outside_tokio.score(&CrossEncoderRequest {
+            query: "pagamentos".to_string(),
+            documents: vec![],
+        })
+    })
+    .join()
+    .unwrap()
+    .expect_err("score fora de runtime Tokio deve falhar fechado sem criar runtime secundário");
+    assert_eq!(
+        outside_err,
+        CrossEncoderRuntimeError::MissingTokioHandle.to_string()
     );
 
     server.abort();
@@ -961,9 +996,10 @@ async fn reqwest_cross_encoder_propagates_w3c_traceparent_across_runtime() {
     });
 
     let endpoint = format!("http://{addr}/score");
-    let transport =
+    let transport = Arc::new(
         ReqwestCrossEncoderTransport::new_with_policy(endpoint, Duration::from_secs(5), None, true)
-            .unwrap();
+            .unwrap(),
+    );
     let payload = CrossEncoderRequest {
         query: "pagamentos exigem aprovação".to_string(),
         documents: vec![CrossEncoderDocument {
@@ -990,8 +1026,19 @@ async fn reqwest_cross_encoder_propagates_w3c_traceparent_across_runtime() {
             .unwrap();
         assert_eq!(async_resp.results.len(), 1);
 
-        // 2. Chamada síncrona cross-runtime (CrossEncoderTransport::score) dentro do mesmo span.
-        let sync_resp = span.in_scope(|| transport.score(&payload)).unwrap();
+        // 2. Chamada síncrona via `spawn_blocking` (CrossEncoderTransport::score) dentro do mesmo span.
+        let dispatch = tracing::dispatcher::get_default(|d| d.clone());
+        let span_for_blocking = span.clone();
+        let transport_for_blocking = Arc::clone(&transport);
+        let payload_for_blocking = payload.clone();
+        let sync_resp = tokio::task::spawn_blocking(move || {
+            tracing::dispatcher::with_default(&dispatch, || {
+                span_for_blocking.in_scope(|| transport_for_blocking.score(&payload_for_blocking))
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(sync_resp.results.len(), 1);
     }
     .with_subscriber(subscriber)

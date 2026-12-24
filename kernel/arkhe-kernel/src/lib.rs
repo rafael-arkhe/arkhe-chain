@@ -27,8 +27,8 @@ use arkhe_core::{
         PhotonicFinalitySink, PhotonicGovernedOutcome, PhotonicH5BundleV1, PhotonicH5GnmiView,
         PhotonicH5IoFingerprintView, PhotonicH5ReceiptView, PhotonicH5Ring6ChainView,
         PhotonicH5V1EnvelopeView, PhotonicPolicyEnvelope, PhotonicRejectionCode, RevocationState,
-        PHOTONIC_H5_ANCHOR_DOMAIN, PHOTONIC_H5_BUNDLE_SCHEMA, PHOTONIC_H5_DEFAULT_PROFILE,
-        PHOTONIC_RING6_CHAIN_DOMAIN, PHOTONIC_V1_H5_EVIDENCE_DOMAIN,
+        GNMI_TELEMETRY_CADENCE_MS, PHOTONIC_H5_ANCHOR_DOMAIN, PHOTONIC_H5_BUNDLE_SCHEMA,
+        PHOTONIC_H5_DEFAULT_PROFILE, PHOTONIC_RING6_CHAIN_DOMAIN, PHOTONIC_V1_H5_EVIDENCE_DOMAIN,
         PHOTONIC_V1_H5_RECONCILIATION_ROUTE, RING6_PHOTONIC_ESCALATION_PATH,
         RING6_PHOTONIC_L2_L3_ESCALATION_PATH,
     },
@@ -95,6 +95,20 @@ pub const SAFETY_DAEMON_TIMEOUT_MS_ENV: &str = "ARKHE_SAFETY_DAEMON_TIMEOUT_MS";
 
 /// Timeout padrão (500 ms) para verificação de capacidade via IPC antes de falhar fechado.
 pub const DEFAULT_SAFETY_IPC_TIMEOUT_MS: u64 = 500;
+
+/// Tipo de evento canônico `V1`/`H5` para escalonamento de bias drift TFLN em Ring 6.
+pub const PHOTONIC_RING6_BIAS_DRIFT_EVENT: &str = "photonic.ring6.bias_drift_escalation";
+
+/// Registro de escalonamento fotônico em Ring 6 vinculado à folha ancorada no log `V1`/`H5` MMR.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PhotonicRing6Escalation {
+    /// Novo `Candidate Act` emitido para governança explícita em Ring 6.
+    pub act: OpticalCandidateAct,
+    /// Hash BLAKE3 (32 bytes) do `EvidenceEnvelope` `V1`/`H5` ancorado no `MmrLog`.
+    pub evidence_hash: [u8; 32],
+    /// Índice da folha correspondente no `MmrLog` (`Frontier`) `V1`/`H5`.
+    pub mmr_leaf_index: u64,
+}
 
 /// Trait assíncrono de verificação de capacidade externa (ex.: `arkhe-safety-daemon` via IPC).
 #[async_trait::async_trait]
@@ -378,12 +392,12 @@ pub struct ContainmentGate<R: PolicyResolver> {
     max_attestation_window_secs: i64,
     photonic_finality_sink: Option<Arc<dyn PhotonicFinalitySink>>,
     photonic_evidence_provider: Option<Arc<dyn PhotonicEvidenceProvider>>,
-    photonic_evidence_signer: Arc<ed25519_dalek::SigningKey>,
+    photonic_evidence_signer: Option<Arc<ed25519_dalek::SigningKey>>,
     photonic_mmr_frontier: Arc<Mutex<arkhe_verify_core::rbb::mmr::Frontier>>,
     photonic_evidence_records: Arc<Mutex<Vec<PhotonicEvidenceRecord>>>,
     consumed_photonic_handles: Arc<Mutex<HashSet<String>>>,
     consumed_photonic_nonces: Arc<Mutex<HashSet<String>>>,
-    ring6_photonic_escalations: Arc<Mutex<Vec<OpticalCandidateAct>>>,
+    ring6_photonic_escalations: Arc<Mutex<Vec<PhotonicRing6Escalation>>>,
 }
 
 impl<R: PolicyResolver> ContainmentGate<R> {
@@ -445,9 +459,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             max_attestation_window_secs: attestation::DEFAULT_ATTESTATION_WINDOW_SECS,
             photonic_finality_sink: None,
             photonic_evidence_provider: None,
-            photonic_evidence_signer: Arc::new(ed25519_dalek::SigningKey::from_bytes(
-                &[0x3Cu8; 32],
-            )),
+            photonic_evidence_signer: None,
             photonic_mmr_frontier: Arc::new(Mutex::new(
                 arkhe_verify_core::rbb::mmr::Frontier::default(),
             )),
@@ -582,13 +594,23 @@ impl<R: PolicyResolver> ContainmentGate<R> {
 
     /// Configura a chave de assinatura Ed25519 usada para selar registros `V1`/`H5` fotônicos.
     pub fn with_photonic_evidence_signer(mut self, signer: ed25519_dalek::SigningKey) -> Self {
-        self.photonic_evidence_signer = Arc::new(signer);
+        self.photonic_evidence_signer = Some(Arc::new(signer));
         self
     }
 
-    /// Retorna a chave pública Ed25519 (hex minúsculo de 64 chars) que assina a evidência fotônica `V1`/`H5`.
-    pub fn photonic_verifying_key_hex(&self) -> String {
-        hex::encode(self.photonic_evidence_signer.verifying_key().as_bytes())
+    /// Retorna a chave pública Ed25519 configurada para assinar evidências fotônicas `V1`/`H5`,
+    /// ou `None` quando o assinador ainda não foi explicitamente configurado.
+    pub fn photonic_evidence_verifying_key(&self) -> Option<ed25519_dalek::VerifyingKey> {
+        self.photonic_evidence_signer
+            .as_ref()
+            .map(|signer| signer.verifying_key())
+    }
+
+    /// Retorna a chave pública Ed25519 (hex minúsculo de 64 chars) que assina a evidência fotônica `V1`/`H5`,
+    /// ou `None` quando o assinador não está configurado.
+    pub fn photonic_verifying_key_hex(&self) -> Option<String> {
+        self.photonic_evidence_verifying_key()
+            .map(|vk| hex::encode(vk.as_bytes()))
     }
 
     /// Retorna os registros de evidência fotônica `V1`/`H5` gravados no `MmrLog` (`Frontier`).
@@ -608,8 +630,9 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             .map(Digest32::new)
     }
 
-    /// Retorna os novos `Candidate Act` registrados em Ring 6 (ex.: desvio TFLN ou `PHOT-I12` fora do envelope).
-    pub fn ring6_photonic_escalations(&self) -> Vec<OpticalCandidateAct> {
+    /// Retorna os escalonamentos registrados em Ring 6 (ex.: desvio TFLN ou `PHOT-I12` fora do envelope),
+    /// vinculados às respectivas folhas ancoradas no log `V1`/`H5` MMR.
+    pub fn ring6_photonic_escalations(&self) -> Vec<PhotonicRing6Escalation> {
         self.ring6_photonic_escalations
             .lock()
             .map(|guard| guard.clone())
@@ -628,6 +651,13 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         ring6_escalation_tier: Option<PhotonicDegradationTier>,
     ) -> Result<PhotonicEvidenceRecord, PhotonicFinalityError> {
         use ed25519_dalek::Signer as _;
+
+        let signer = self.photonic_evidence_signer.as_ref().ok_or_else(|| {
+            PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedInvalidReceipt,
+                "FAIL_CLOSED: assinador Ed25519 de evidência fotônica V1/H5 não configurado no ContainmentGate",
+            )
+        })?;
 
         let act_digest = act.digest();
         let sample_digest = gnmi_sample.digest();
@@ -717,7 +747,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         }));
         let h5_root = Digest32::blake3(PHOTONIC_H5_ANCHOR_DOMAIN, &h5_anchor_bytes);
 
-        let signature = self.photonic_evidence_signer.sign(&h5_anchor_bytes);
+        let signature = signer.sign(&h5_anchor_bytes);
         let record = PhotonicEvidenceRecord {
             envelope: v1_envelope,
             mmr_leaf_index,
@@ -727,7 +757,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             io_fingerprint: io_fingerprint.cloned(),
             ring6_escalation_tier,
             signature_hex: hex::encode(signature.to_bytes()),
-            public_key_hex: self.photonic_verifying_key_hex(),
+            public_key_hex: hex::encode(signer.verifying_key().as_bytes()),
         };
 
         let mut records = self.photonic_evidence_records.lock().map_err(|_| {
@@ -764,6 +794,14 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         };
         gnmi_sample.validate_freshness(envelope.now_ns)?;
 
+        // Passo 1-bis (fail-closed): exigir assinador Ed25519 explicitamente configurado antes de qualquer efetivação.
+        if self.photonic_evidence_signer.is_none() {
+            return Err(PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedInvalidReceipt,
+                "FAIL_CLOSED: assinador Ed25519 de evidência fotônica V1/H5 não configurado no ContainmentGate",
+            ));
+        }
+
         // Passo 2 (fail-closed): tripwire PHOT-I12 (pre-FEC BER trending >1 década/dia -> L2/L3).
         if let Some(tier) = gnmi_sample.evaluate_prefec_ber_tripwire() {
             let escalation_act = act.ring6_link_degradation_escalation(
@@ -772,16 +810,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 gnmi_sample.baseline_ber_e12,
                 envelope.now_ns,
             );
-            {
-                let mut ring6 = self.ring6_photonic_escalations.lock().map_err(|_| {
-                    PhotonicFinalityError::new(
-                        PhotonicRejectionCode::RejectedInvalidReceipt,
-                        "lock do registrador Ring 6 envenenado (fail-closed)",
-                    )
-                })?;
-                ring6.push(escalation_act.clone());
-            }
-            self.append_photonic_v1_h5_evidence(
+            let evidence = self.append_photonic_v1_h5_evidence(
                 "photonic.tripwire.phot_i12_escalation",
                 act,
                 envelope,
@@ -790,6 +819,19 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 None,
                 Some(tier),
             )?;
+            {
+                let mut ring6 = self.ring6_photonic_escalations.lock().map_err(|_| {
+                    PhotonicFinalityError::new(
+                        PhotonicRejectionCode::RejectedInvalidReceipt,
+                        "lock do registrador Ring 6 envenenado (fail-closed)",
+                    )
+                })?;
+                ring6.push(PhotonicRing6Escalation {
+                    act: escalation_act.clone(),
+                    evidence_hash: *evidence.envelope.record_hash.as_bytes(),
+                    mmr_leaf_index: evidence.mmr_leaf_index,
+                });
+            }
             return Err(PhotonicFinalityError::with_link_degradation_escalation(
                 format!(
                     "PHOT-I12 disparado: pre-FEC BER trending >1 década/dia (baseline={} atual={} janela={}s); escalado para {} em {}",
@@ -807,7 +849,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         // Passo 3: reutilizar integralmente ActionGate + SafetyPlane + Ring 6 + PhotonicFinalitySink.
         let telemetry = gnmi_sample.to_optical_telemetry();
         let outcome = self
-            .authorize_photonic_act(act, envelope, Some(&telemetry))
+            .authorize_photonic_act_inner(act, envelope, Some(&telemetry), Some(&gnmi_sample))
             .await?;
 
         // Passo 4 (fail-closed): reconciliar fingerprint de I/O (network tap) contra egresso autorizado.
@@ -868,8 +910,15 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         act: &OpticalCandidateAct,
         envelope: &PhotonicPolicyEnvelope,
         governed: &PhotonicGovernedOutcome,
-    ) -> PhotonicH5BundleV1 {
+    ) -> Result<PhotonicH5BundleV1, PhotonicFinalityError> {
         use ed25519_dalek::Signer as _;
+
+        let signer = self.photonic_evidence_signer.as_ref().ok_or_else(|| {
+            PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedInvalidReceipt,
+                "FAIL_CLOSED: assinador Ed25519 de evidência fotônica V1/H5 não configurado para exportar pacote H5",
+            )
+        })?;
 
         let act_digest_hex = act.digest().to_hex();
         let receipt_digest_hex = governed.receipt.digest().to_hex();
@@ -979,14 +1028,14 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             act_digest_hex,
             receipt_digest_hex,
             bundle_digest_hex: String::new(),
-            public_key_hex: self.photonic_verifying_key_hex(),
+            public_key_hex: hex::encode(signer.verifying_key().as_bytes()),
             signature_hex: String::new(),
         };
         let canonical_bytes = bundle.canonical_bytes();
         bundle.bundle_digest_hex = bundle.compute_bundle_digest().to_hex();
-        let sig = self.photonic_evidence_signer.sign(&canonical_bytes);
+        let sig = signer.sign(&canonical_bytes);
         bundle.signature_hex = hex::encode(sig.to_bytes());
-        bundle
+        Ok(bundle)
     }
 
     /// Avalia e efetiva um [`OpticalCandidateAct`] passando pelo `ActionGate` (`ContainmentGate`),
@@ -997,6 +1046,17 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         act: &OpticalCandidateAct,
         envelope: &PhotonicPolicyEnvelope,
         telemetry: Option<&OpticalTelemetry>,
+    ) -> Result<PhotonicExecutionOutcome, PhotonicFinalityError> {
+        self.authorize_photonic_act_inner(act, envelope, telemetry, None)
+            .await
+    }
+
+    async fn authorize_photonic_act_inner(
+        &self,
+        act: &OpticalCandidateAct,
+        envelope: &PhotonicPolicyEnvelope,
+        telemetry: Option<&OpticalTelemetry>,
+        gnmi_sample: Option<&GnmiTelemetrySample>,
     ) -> Result<PhotonicExecutionOutcome, PhotonicFinalityError> {
         if let Err(err) = &self.matrix_completeness {
             return Err(PhotonicFinalityError::new(
@@ -1118,13 +1178,40 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         if telemetry.tfln_bias_drift_mv.unsigned_abs() > envelope.max_tfln_bias_drift_mv {
             let escalation_act =
                 act.ring6_bias_drift_escalation(telemetry.tfln_bias_drift_mv, envelope.now_ns);
-            let mut ring6 = self.ring6_photonic_escalations.lock().map_err(|_| {
-                PhotonicFinalityError::new(
-                    PhotonicRejectionCode::RejectedInvalidReceipt,
-                    "lock do registrador Ring 6 envenenado (fail-closed)",
-                )
-            })?;
-            ring6.push(escalation_act.clone());
+            let sample = gnmi_sample.cloned().unwrap_or_else(|| GnmiTelemetrySample {
+                stream_id: "optical-telemetry-direct".to_string(),
+                cadence_ms: GNMI_TELEMETRY_CADENCE_MS,
+                sampled_at_ns: telemetry.observed_at_ns,
+                pre_fec_ber_e12: telemetry.link_ber_e12,
+                baseline_ber_e12: telemetry.link_ber_e12,
+                observation_window_secs: 1,
+                tfln_bias_drift_mv: telemetry.tfln_bias_drift_mv,
+                measured_power_mw: telemetry.measured_power_mw,
+                measured_temp_c: telemetry.measured_temp_c,
+                hardware_fingerprint: telemetry.hardware_fingerprint,
+            });
+            let evidence = self.append_photonic_v1_h5_evidence(
+                PHOTONIC_RING6_BIAS_DRIFT_EVENT,
+                act,
+                envelope,
+                &sample,
+                None,
+                None,
+                None,
+            )?;
+            {
+                let mut ring6 = self.ring6_photonic_escalations.lock().map_err(|_| {
+                    PhotonicFinalityError::new(
+                        PhotonicRejectionCode::RejectedInvalidReceipt,
+                        "lock do registrador Ring 6 envenenado (fail-closed)",
+                    )
+                })?;
+                ring6.push(PhotonicRing6Escalation {
+                    act: escalation_act.clone(),
+                    evidence_hash: *evidence.envelope.record_hash.as_bytes(),
+                    mmr_leaf_index: evidence.mmr_leaf_index,
+                });
+            }
             return Err(PhotonicFinalityError::with_ring6_escalation(
                 PhotonicRejectionCode::RejectedBiasDrift,
                 format!(
@@ -1546,9 +1633,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             max_attestation_window_secs: attestation::DEFAULT_ATTESTATION_WINDOW_SECS,
             photonic_finality_sink: None,
             photonic_evidence_provider: None,
-            photonic_evidence_signer: Arc::new(ed25519_dalek::SigningKey::from_bytes(
-                &[0x3Cu8; 32],
-            )),
+            photonic_evidence_signer: None,
             photonic_mmr_frontier: Arc::new(Mutex::new(
                 arkhe_verify_core::rbb::mmr::Frontier::default(),
             )),
@@ -1589,9 +1674,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             max_attestation_window_secs: attestation::DEFAULT_ATTESTATION_WINDOW_SECS,
             photonic_finality_sink: None,
             photonic_evidence_provider: None,
-            photonic_evidence_signer: Arc::new(ed25519_dalek::SigningKey::from_bytes(
-                &[0x3Cu8; 32],
-            )),
+            photonic_evidence_signer: None,
             photonic_mmr_frontier: Arc::new(Mutex::new(
                 arkhe_verify_core::rbb::mmr::Frontier::default(),
             )),
