@@ -41,7 +41,7 @@ async fn send_cross_encoder_request(
     allow_loopback: bool,
     bearer_token: Option<&str>,
     request: &CrossEncoderRequest,
-    _w3c_headers: &[(&'static str, String)],
+    w3c_headers: &[(&'static str, String)],
 ) -> Result<CrossEncoderResponse, String> {
     let validated = crate::validate_outbound_url(endpoint, allow_loopback)
         .map_err(|e| format!("ARKHE_RERANKER_URL rejeitada: {e}"))?;
@@ -49,8 +49,21 @@ async fn send_cross_encoder_request(
     if let Some(token) = bearer_token {
         req = req.bearer_auth(token);
     }
-    let resp = req
-        .send()
+    let mut http_req = req
+        .build()
+        .map_err(|e| format!("falha ao chamar cross-encoder HTTP: {e}"))?;
+    for (name, value) in w3c_headers {
+        if let (Ok(header_name), Ok(header_value)) = (
+            reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+            reqwest::header::HeaderValue::from_str(value),
+        ) {
+            if !http_req.headers().contains_key(&header_name) {
+                http_req.headers_mut().insert(header_name, header_value);
+            }
+        }
+    }
+    let resp = client
+        .execute(http_req)
         .await
         .map_err(|e| format!("falha ao chamar cross-encoder HTTP: {e}"))?;
     if !resp.status().is_success() {
@@ -156,13 +169,14 @@ impl ReqwestCrossEncoderTransport {
         &self,
         request: &CrossEncoderRequest,
     ) -> Result<CrossEncoderResponse, String> {
+        let w3c_headers = arkhe_telemetry::current_w3c_headers();
         send_cross_encoder_request(
             &self.client,
             &self.endpoint,
             self.allow_loopback,
             self.bearer_token.as_deref(),
             request,
-            &[],
+            &w3c_headers,
         )
         .await
     }
@@ -175,6 +189,7 @@ impl CrossEncoderTransport for ReqwestCrossEncoderTransport {
         let allow_loopback = self.allow_loopback;
         let bearer_token = self.bearer_token.clone();
         let payload = request.clone();
+        let w3c_headers = arkhe_telemetry::current_w3c_headers();
         let rt = cross_encoder_runtime()?;
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         rt.spawn(async move {
@@ -184,7 +199,7 @@ impl CrossEncoderTransport for ReqwestCrossEncoderTransport {
                 allow_loopback,
                 bearer_token.as_deref(),
                 &payload,
-                &[],
+                &w3c_headers,
             )
             .await;
             let _ = tx.send(result);

@@ -961,13 +961,9 @@ async fn reqwest_cross_encoder_propagates_w3c_traceparent_across_runtime() {
     });
 
     let endpoint = format!("http://{addr}/score");
-    let transport = ReqwestCrossEncoderTransport::new_with_policy(
-        endpoint,
-        Duration::from_secs(5),
-        None,
-        true,
-    )
-    .unwrap();
+    let transport =
+        ReqwestCrossEncoderTransport::new_with_policy(endpoint, Duration::from_secs(5), None, true)
+            .unwrap();
     let payload = CrossEncoderRequest {
         query: "pagamentos exigem aprovação".to_string(),
         documents: vec![CrossEncoderDocument {
