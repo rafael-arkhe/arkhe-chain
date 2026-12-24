@@ -321,19 +321,29 @@ test('gov_copy_code_announces_clipboard_failure_and_resets_state', () => {
     'GovCopyCode must not silently swallow clipboard errors with catch { setCopied(false); }',
   );
   assert.match(
+    operationsSrc,
+    /import\s*\{[^}]*\bcopyTextToClipboard\b[^}]*\}\s*from\s*['"]@intra\/lib\/client['"]/,
+    'govtech-operations.tsx deve importar copyTextToClipboard de @intra/lib/client',
+  );
+  assert.doesNotMatch(
+    govCopyCodeSrc,
+    /navigator\.clipboard\.writeText/,
+    'GovCopyCode não deve chamar navigator.clipboard.writeText diretamente',
+  );
+  assert.equal(
+    govCopyCodeSrc.includes('navigator.clipboard'),
+    false,
+    'GovCopyCode não deve acessar navigator.clipboard diretamente',
+  );
+  assert.match(
     govCopyCodeSrc,
     /useState<'idle'\s*\|\s*'copied'\s*\|\s*'error'>\(\s*'idle'\s*\)/,
     'GovCopyCode must manage status as idle | copied | error',
   );
   assert.match(
     govCopyCodeSrc,
-    /navigator\.clipboard\?\.writeText/,
-    'GovCopyCode must guard against missing navigator.clipboard.writeText',
-  );
-  assert.match(
-    govCopyCodeSrc,
-    /catch[\s\S]*setStatus\(\s*'error'\s*\)/,
-    'GovCopyCode must transition to error status when clipboard copy fails',
+    /const\s+result\s*=\s*await\s+copyTextToClipboard\(\s*value\s*\);[\s\S]*if\s*\(\s*!mountedRef\.current\s*\)\s*return;[\s\S]*setStatus\(\s*result\.ok\s*\?\s*'copied'\s*:\s*'error'\s*\);/,
+    'GovCopyCode must delegate clipboard writes to copyTextToClipboard(value) and map result.ok to copied | error',
   );
   assert.match(
     govCopyCodeSrc,
@@ -357,8 +367,13 @@ test('gov_copy_code_announces_clipboard_failure_and_resets_state', () => {
   );
   assert.match(
     govCopyCodeSrc,
-    /setTimeout\([\s\S]*setStatus\(\s*'idle'\s*\)[\s\S]*2000\s*\)/,
-    'GovCopyCode must schedule an automatic 2000ms reset to idle',
+    /const\s+scheduleReset\s*=\s*\(\)\s*=>\s*\{\s*if\s*\(\s*!mountedRef\.current\s*\)\s*return;/,
+    'GovCopyCode scheduleReset must guard against unmounted component with if (!mountedRef.current) return;',
+  );
+  assert.match(
+    govCopyCodeSrc,
+    /setTimeout\([\s\S]*if\s*\(\s*mountedRef\.current\s*\)\s*setStatus\(\s*'idle'\s*\)[\s\S]*2000\s*\)/,
+    'GovCopyCode must guard setStatus(\'idle\') with mountedRef.current inside the 2000ms setTimeout',
   );
   assert.match(
     govCopyCodeSrc,
