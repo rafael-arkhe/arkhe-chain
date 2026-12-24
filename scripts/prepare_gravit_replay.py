@@ -148,6 +148,33 @@ def validate_non_root_dockerfile(dockerfile_text: str) -> str:
     return user_spec
 
 
+def render_gravit_replay_dockerfile(base_image: str = BASE) -> str:
+    """Renderiza o Dockerfile endurecido do gravit-replay com usuário/grupo non-root explícito."""
+    uid = GRAVIT_REPLAY_UID
+    gid = GRAVIT_REPLAY_GID
+    user = GRAVIT_REPLAY_USER
+    group = GRAVIT_REPLAY_GROUP
+    dockerfile = (
+        f"FROM {base_image}\n"
+        "USER 0:0\n"
+        "RUN set -eux; \\\n"
+        f"    getent group {gid} >/dev/null || groupadd --gid {gid} {group}; \\\n"
+        f"    getent passwd {uid} >/dev/null || useradd --uid {uid} --gid {gid}"
+        f" --home-dir /work --shell /usr/sbin/nologin --no-create-home {user}; \\\n"
+        "    mkdir -p /opt/replay /work /out; \\\n"
+        f"    chown -R {uid}:{gid} /opt/replay /work /out\n"
+        f"COPY --chown={uid}:{gid} gravit_replay.py test_gravit_replay.py"
+        " trusted-context.json /opt/replay/\n"
+        f"COPY --chown={uid}:{gid} fixtures /opt/replay/fixtures/\n"
+        "WORKDIR /work\n"
+        f"USER {uid}:{gid}\n"
+        'ENTRYPOINT ["python", "-I", "/opt/replay/gravit_replay.py"]\n'
+        "CMD []\n"
+    )
+    validate_non_root_dockerfile(dockerfile)
+    return dockerfile
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--verifier", type=Path, required=True)
@@ -189,9 +216,7 @@ def main(argv: list[str] | None = None) -> int:
         Path("kernel/arkhe-kernel/tests/fixtures/gravit/signatures"), args.output / "fixtures"
     )
     (args.output / "Dockerfile").write_text(
-        f"FROM {BASE}\nCOPY gravit_replay.py test_gravit_replay.py trusted-context.json /opt/replay/\n"
-        "COPY fixtures /opt/replay/fixtures/\n"
-        'ENTRYPOINT ["python", "-I", "/opt/replay/gravit_replay.py"]\nCMD []\n',
+        render_gravit_replay_dockerfile(BASE),
         encoding="utf-8",
     )
     print(json.dumps({"status": "PASS", "pinned_runtime_files": len(files), "base_image_id": BASE}))

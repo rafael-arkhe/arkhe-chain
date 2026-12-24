@@ -761,3 +761,77 @@ class GvisorContainmentIntegrityTests(unittest.TestCase):
             {"sentinel_unchanged": True},
         )
         self.assertEqual(escaped_fs["status"], "FAIL")
+
+
+class GravitReplayDockerfileHardeningTests(unittest.TestCase):
+    """Testes consumidores fail-closed para o hardening non-root do Dockerfile do gravit-replay."""
+
+    def setUp(self):
+        import prepare_gravit_replay as gravit_replay
+
+        self.gravit = gravit_replay
+        self.dockerfile_path = runtime.ROOT / self.gravit.GRAVIT_REPLAY_DOCKERFILE_REL
+
+    def test_gravit_replay_dockerfile_enforces_non_root_user_and_parity(self):
+        content = self.dockerfile_path.read_text(encoding="utf-8")
+        user_spec = self.gravit.validate_non_root_dockerfile(content)
+        expected_user = f"{self.gravit.GRAVIT_REPLAY_UID}:{self.gravit.GRAVIT_REPLAY_GID}"
+        self.assertEqual(user_spec, expected_user)
+        self.assertEqual(content, self.gravit.render_gravit_replay_dockerfile())
+        self.assertIn(
+            f"groupadd --gid {self.gravit.GRAVIT_REPLAY_GID} {self.gravit.GRAVIT_REPLAY_GROUP}",
+            content,
+        )
+        self.assertIn(
+            f"useradd --uid {self.gravit.GRAVIT_REPLAY_UID} --gid {self.gravit.GRAVIT_REPLAY_GID}",
+            content,
+        )
+        self.assertIn(f"chown -R {expected_user} /opt/replay /work /out", content)
+        self.assertIn(f"COPY --chown={expected_user}", content)
+        self.assertLess(
+            content.rfind(f"USER {expected_user}"),
+            content.index("ENTRYPOINT "),
+        )
+
+    def test_gravit_replay_dockerfile_fails_closed_when_non_root_user_removed_or_root(self):
+        original = self.dockerfile_path.read_text(encoding="utf-8")
+        expected_user_line = f"USER {self.gravit.GRAVIT_REPLAY_UID}:{self.gravit.GRAVIT_REPLAY_GID}"
+
+        # 1. Remoção da diretiva USER non-root final deve falhar fechado imediatamente.
+        without_final_non_root = "\n".join(
+            line for line in original.splitlines() if line.strip() != expected_user_line
+        )
+        with self.assertRaisesRegex(ValueError, "FAIL_CLOSED:"):
+            self.gravit.validate_non_root_dockerfile(without_final_non_root)
+
+        # 2. Remoção de todas as diretivas USER deve falhar fechado.
+        without_any_user = "\n".join(
+            line for line in original.splitlines() if not line.strip().upper().startswith("USER ")
+        )
+        with self.assertRaisesRegex(ValueError, "FAIL_CLOSED:"):
+            self.gravit.validate_non_root_dockerfile(without_any_user)
+
+        # 3. Qualquer principal root/0 na diretiva USER final deve falhar fechado.
+        for forbidden_user in (
+            "root",
+            "ROOT",
+            "0",
+            "0:0",
+            "00:10001",
+            "root:10001",
+            "10001:0",
+            "10001:root",
+            "$RUNTIME_UID",
+        ):
+            with self.subTest(forbidden_user=forbidden_user):
+                mutated = original.replace(expected_user_line, f"USER {forbidden_user}")
+                with self.assertRaisesRegex(ValueError, "FAIL_CLOSED:"):
+                    self.gravit.validate_non_root_dockerfile(mutated)
+
+        # 4. Diretiva USER non-root posicionada após ENTRYPOINT deve falhar fechado.
+        reordered = (
+            "\n".join(line for line in original.splitlines() if line.strip() != expected_user_line)
+            + f"\n{expected_user_line}\n"
+        )
+        with self.assertRaisesRegex(ValueError, "FAIL_CLOSED:"):
+            self.gravit.validate_non_root_dockerfile(reordered)
