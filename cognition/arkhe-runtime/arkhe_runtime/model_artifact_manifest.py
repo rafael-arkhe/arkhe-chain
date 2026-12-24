@@ -35,13 +35,13 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 
 from arkhe_runtime.eval_receipt import (
     EvaluatorKeyRegistry,
-    canonical_json_bytes,
     pubkey_hex_from_private_hex,
-    sha256_canonical,
 )
 from arkhe_runtime.experiment_contract import (
     PRETRAINING_1B_PLUS_VOCAB_RANGE,
     PRETRAINING_SUB_1B_VOCAB_RANGE,
+    jcs_canonical_bytes,
+    sha256_jcs_canonical,
 )
 
 if TYPE_CHECKING:
@@ -209,7 +209,7 @@ def _require_non_empty_exact_identifier(value: Any, field_name: str) -> str:
             f"Campo obrigatório '{field_name}' ausente ou vazio.",
             reason=f"invalid_{field_name}",
         )
-    cleaned = value.strip()
+    cleaned = _reject_placeholder_str(value, field_name)
     if is_mutable_model_alias(cleaned):
         raise ModelArtifactManifestError(
             f"Alias mutável proibido em '{field_name}': {cleaned!r}.",
@@ -566,8 +566,8 @@ class HarnessArtifactBlock:
         }
 
     def compute_harness_digest(self) -> str:
-        """Calcula o digest SHA-256 canônico do bloco `HarnessArtifactBlock`."""
-        return sha256_canonical(self.to_canonical_dict())
+        """Calcula o digest SHA-256 canônico JCS (RFC 8785) do bloco `HarnessArtifactBlock`."""
+        return sha256_jcs_canonical(self.to_canonical_dict())
 
 
 @dataclass(frozen=True)
@@ -666,8 +666,8 @@ class ModelArtifactManifest:
         return payload
 
     def compute_manifest_digest(self) -> str:
-        """Calcula o digest SHA-256 canônico da carga não assinada do manifesto."""
-        return sha256_canonical(self.canonical_unsigned_payload())
+        """Calcula o digest SHA-256 canônico JCS (RFC 8785) da carga não assinada do manifesto."""
+        return sha256_jcs_canonical(self.canonical_unsigned_payload())
 
     def to_dict(self) -> dict[str, Any]:
         """Serializa o manifesto completo (incluindo proveniência quando presente)."""
@@ -680,8 +680,8 @@ class ModelArtifactManifest:
 
 def _signing_message(manifest: ModelArtifactManifest) -> tuple[bytes, str]:
     unsigned = manifest.canonical_unsigned_payload()
-    digest = sha256_canonical(unsigned)
-    message = MODEL_ARTIFACT_SIGNATURE_DOMAIN + canonical_json_bytes(unsigned)
+    digest = sha256_jcs_canonical(unsigned)
+    message = MODEL_ARTIFACT_SIGNATURE_DOMAIN + jcs_canonical_bytes(unsigned)
     return message, digest
 
 
@@ -848,7 +848,7 @@ class AiArtifactPin:
                 "Campo obrigatório 'signature_ref' ausente ou vazio para verificação offline H5 -> V2.",
                 reason="missing_signature_ref",
             )
-        signature_ref = self.signature_ref.strip()
+        signature_ref = _reject_placeholder_str(self.signature_ref, "signature_ref")
         if (
             not isinstance(self.artifact_kind, str)
             or self.artifact_kind.strip() not in ALLOWED_AI_ARTIFACT_KINDS
@@ -874,7 +874,7 @@ class AiArtifactPin:
                     "artifact_uri deve ser string não vazia quando fornecida.",
                     reason="invalid_artifact_uri",
                 )
-            uri = self.artifact_uri.strip()
+            uri = _reject_placeholder_str(self.artifact_uri, "artifact_uri")
             uri_lower = uri.lower()
             if "/resolve/" in uri_lower:
                 if (
@@ -893,11 +893,19 @@ class AiArtifactPin:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> AiArtifactPin:
-        """Desserializa e valida um `AiArtifactPin` a partir de mapeamento JSON."""
+        """Desserializa e valida um `AiArtifactPin` a partir de mapeamento JSON (chaves fechadas)."""
         if not isinstance(data, Mapping):
             raise ModelArtifactManifestError(
                 "Entrada de AiArtifactPin deve ser um objeto JSON.",
                 reason="invalid_aibom_artifact",
+            )
+        unknown_keys = sorted(
+            str(key) for key in data.keys() if key not in ALLOWED_AI_ARTIFACT_PIN_KEYS
+        )
+        if unknown_keys:
+            raise ModelArtifactManifestError(
+                f"Chaves desconhecidas proibidas em AiArtifactPin: {unknown_keys!r}.",
+                reason=REASON_UNKNOWN_ARTIFACT_PIN_KEYS,
             )
         pin = cls(
             model_id=data.get("model_id", ""),
@@ -971,6 +979,9 @@ class AibomDocument:
                 "AIBOM exige signature_ref verificável offline em H5 -> V2.",
                 reason="missing_aibom_signature_ref",
             )
+        clean_signature_ref = _reject_placeholder_str(self.signature_ref, "signature_ref")
+        clean_bom_format = _reject_placeholder_str(str(self.bom_format), "bom_format")
+        clean_spec_version = _reject_placeholder_str(str(self.spec_version), "spec_version")
         if self.ring0_fs_state not in RING0_FS_STATES:
             raise ModelArtifactManifestError(
                 f"ring0_fs_state inválido: esperado em {sorted(RING0_FS_STATES)}, "
@@ -1014,7 +1025,7 @@ class AibomDocument:
             )
         return {
             "artifacts": canonical_artifacts,
-            "bom_format": str(self.bom_format).strip(),
+            "bom_format": clean_bom_format,
             "canonical_escalation_path": self.canonical_escalation_path,
             "gov2_targets": list(GOV2_TARGETS),
             "offline_verifier_path": self.offline_verifier_path,
@@ -1023,14 +1034,14 @@ class AibomDocument:
             "ring0_mtace_targets": list(RING0_MTACE_TARGETS),
             "ring6_stages": list(RING6_REQUIRED_STAGES),
             "schema_version": self.schema_version,
-            "signature_ref": self.signature_ref.strip(),
-            "spec_version": str(self.spec_version).strip(),
+            "signature_ref": clean_signature_ref,
+            "spec_version": clean_spec_version,
             "v0_formal_anchor_digest": v0_anchor,
         }
 
     def compute_aibom_digest(self) -> str:
-        """Calcula o digest SHA-256 canônico determinístico do `AibomDocument`."""
-        return sha256_canonical(self.to_canonical_dict())
+        """Calcula o digest SHA-256 canônico JCS (RFC 8785) determinístico do `AibomDocument`."""
+        return sha256_jcs_canonical(self.to_canonical_dict())
 
     def verify_offline(
         self,
@@ -1080,11 +1091,19 @@ class AibomDocument:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> AibomDocument:
-        """Desserializa um `AibomDocument` emitido por `scripts/generate-sbom.sh` ou registro."""
+        """Desserializa um `AibomDocument` emitido por `scripts/generate-sbom.sh` ou registro (chaves fechadas)."""
         if not isinstance(data, Mapping):
             raise ModelArtifactManifestError(
                 "Documento AIBOM deve ser um objeto JSON.",
                 reason="invalid_aibom_document",
+            )
+        unknown_keys = sorted(
+            str(key) for key in data.keys() if key not in ALLOWED_AIBOM_DOCUMENT_KEYS
+        )
+        if unknown_keys:
+            raise ModelArtifactManifestError(
+                f"Chaves desconhecidas proibidas em AibomDocument: {unknown_keys!r}.",
+                reason=REASON_UNKNOWN_AIBOM_KEYS,
             )
         raw_artifacts = data.get("artifacts")
         if not isinstance(raw_artifacts, list) or len(raw_artifacts) == 0:
