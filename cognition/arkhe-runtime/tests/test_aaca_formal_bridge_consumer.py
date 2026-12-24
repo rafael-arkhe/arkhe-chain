@@ -25,6 +25,9 @@ from arkhe_runtime.aaca_formal_bridge import (
     CAUSAL_ATTENTION_INVARIANT_ID,
     CAUSAL_ATTENTION_LEAN_THEOREM_IDS,
     CAUSAL_ATTENTION_PRIMARY_THEOREM_ID,
+    INTERNAL_ATTENTION_INVARIANT_ID,
+    INTERNAL_ATTENTION_LEAN_MODULE_CANONICAL,
+    INTERNAL_ATTENTION_REQUIRED_THEOREMS,
     AacaEpistemicState,
     AacaFormalBridge,
     AacaFormalBridgeError,
@@ -35,10 +38,12 @@ from arkhe_runtime.aaca_formal_bridge import (
     AacaPromotionStatus,
     AttentionEnvelopeCertSpec,
     CausalAttentionInvariantCheck,
+    InternalAttentionFixedVector,
     RlPolicySafetyCertSpec,
     RobustModelPromotionRequest,
     VanillaGapReport,
     VjpCertSpec,
+    canonical_internal_attention_manifest,
     compute_formal_cert_digest,
     evaluate_robust_model_promotion,
     validate_aaca_formal_certificate,
@@ -632,3 +637,83 @@ def test_causal_attention_internal_invariants_fail_closed_on_future_leak_and_sim
             short_name = full_theorem_id.split(".", 1)[1]
             assert f"theorem {short_name}" in llm_src
         assert "def attention_forward" not in llm_src
+
+
+def test_internal_attention_golden_vectors_match_lean_manifest(tmp_path: Path) -> None:
+    """Guardrail consumidor (`INV-ARKHE-02`): valida manifesto e vetores golden de atenção interna."""
+    bridge = AacaFormalBridge()
+    assert isinstance(bridge, AacaFormalBridgeProtocol)
+
+    manifest = canonical_internal_attention_manifest()
+    assert manifest.invariant_id == INTERNAL_ATTENTION_INVARIANT_ID
+    assert manifest.lean_module == INTERNAL_ATTENTION_LEAN_MODULE_CANONICAL
+    assert manifest.theorems == INTERNAL_ATTENTION_REQUIRED_THEOREMS
+
+    # 1. Validação dos vetores determinísticos em ponto fixo do manifesto canônico.
+    verdict = bridge.validate_internal_attention_manifest(manifest)
+    assert verdict.valid is True, verdict.failure_reasons
+    assert verdict.verdict_code is AacaLeanVerdictCode.OK
+    assert verdict.checked_theorems == len(INTERNAL_ATTENTION_REQUIRED_THEOREMS)
+    assert verdict.checked_vectors == len(manifest.golden_vectors)
+    assert verdict.failure_reasons == ()
+
+    # 2. Quando o clone irmão `rafael-arkhe/arkhe` está presente, valida paridade direta
+    #    com `InternalAttentionInvariants.lean` e confirma remoção do placeholder em `LLM.lean`.
+    sibling_lean_dir = Path(__file__).resolve().parents[4] / "arkhe/lean-llm-agi"
+    sibling_internal_lean = sibling_lean_dir / "InternalAttentionInvariants.lean"
+    sibling_llm_lean = sibling_lean_dir / "LLM.lean"
+    if sibling_lean_dir.is_dir():
+        lean_verdict = bridge.validate_internal_attention_manifest(
+            manifest,
+            lean_source_path=sibling_internal_lean,
+        )
+        assert lean_verdict.valid is True, lean_verdict.failure_reasons
+        assert lean_verdict.verdict_code is AacaLeanVerdictCode.OK
+        assert sibling_llm_lean.is_file()
+        llm_src = sibling_llm_lean.read_text(encoding="utf-8")
+        assert "import InternalAttentionInvariants" in llm_src
+        assert "def attention_forward" not in llm_src
+
+    # 3. Falha fechada se um teorema obrigatório for removido do manifesto.
+    missing_thm_manifest = replace(manifest, theorems=manifest.theorems[:-1])
+    missing_thm_verdict = bridge.validate_internal_attention_manifest(missing_thm_manifest)
+    assert missing_thm_verdict.valid is False
+    assert missing_thm_verdict.verdict_code is AacaLeanVerdictCode.ERR_AACA_UNSCOPED_PROOF
+
+    # 4. Falha fechada se um vetor golden tentar aceitar vazamento futuro como OK.
+    tampered_vec = InternalAttentionFixedVector(
+        name="tampered_future_leak_as_ok",
+        weights_sum_e6=1_000_000,
+        future_mass_e6=1,
+        val_lo_e6=100_000,
+        val_hi_e6=900_000,
+        out_e6=500_000,
+        expected_code=AacaLeanVerdictCode.OK,
+    )
+    tampered_manifest = replace(
+        manifest,
+        golden_vectors=(*manifest.golden_vectors, tampered_vec),
+    )
+    tampered_verdict = bridge.validate_internal_attention_manifest(tampered_manifest)
+    assert tampered_verdict.valid is False
+    assert tampered_verdict.verdict_code is AacaLeanVerdictCode.ERR_AACA_ATTN_ENVELOPE
+
+    # 5. Falha fechada se o arquivo Lean informado estiver ausente ou contiver `sorry`.
+    missing_file_verdict = bridge.validate_internal_attention_manifest(
+        manifest,
+        lean_source_path=tmp_path / "MissingInternalAttention.lean",
+    )
+    assert missing_file_verdict.valid is False
+    assert missing_file_verdict.verdict_code is AacaLeanVerdictCode.ERR_AACA_UNSCOPED_PROOF
+
+    broken_lean = tmp_path / "BrokenInternalAttention.lean"
+    broken_lean.write_text(
+        "theorem softmax_weights_simplex : 1 = 1 := by sorry\n",
+        encoding="utf-8",
+    )
+    broken_verdict = bridge.validate_internal_attention_manifest(
+        manifest,
+        lean_source_path=broken_lean,
+    )
+    assert broken_verdict.valid is False
+    assert broken_verdict.verdict_code is AacaLeanVerdictCode.ERR_AACA_UNSCOPED_PROOF
