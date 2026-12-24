@@ -447,10 +447,8 @@ def test_json_rpc_and_wormgraph_client_reject_unsafe_egress_redirects_and_oversi
 def test_open_weight_requires_integrity_hash_and_tee_anchoring_for_effects() -> None:
     """Garante fail-closed em `ModelRegistry` (pesos adulterados) e `ActionGate` (efeito sem TEE)."""
     import hashlib
+
     import pytest
-
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-
     from arkhe_runtime.action_gate_client import (
         REASON_REJECTED_OPEN_WEIGHT_INTEGRITY_HEX,
         REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX,
@@ -471,6 +469,7 @@ def test_open_weight_requires_integrity_hash_and_tee_anchoring_for_effects() -> 
         sign_model_artifact_manifest,
     )
     from arkhe_runtime.pretraining_pipeline import PretrainingModelRegistry
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
     weights_bytes = b"\x02\x00\x00\x00\x00\x00\x00\x00{}safetensors-open-weight-v1"
     tampered_bytes = b"\x02\x00\x00\x00\x00\x00\x00\x00{}safetensors-open-weight-TAMPERED"
@@ -654,4 +653,3 @@ def test_open_weight_requires_integrity_hash_and_tee_anchoring_for_effects() -> 
     )
     assert exec_ok.approved is True
     assert executor_calls == ["summarize_state", "transfer_funds"]
-

@@ -62,8 +62,8 @@ from arkhe_runtime.inference_envelope import (
     normalize_evm_address_strict,
 )
 from arkhe_runtime.model_artifact_manifest import (
+    REASON_OPEN_WEIGHT_INTEGRITY_MISMATCH,
     AgencyThreshold,
-    AllowedInterface,
     AttestedEvidentiaryAnchoring,
     ModelArtifactManifestError,
     OpenWeightBundleSpec,
@@ -91,9 +91,7 @@ REASON_REJECTED_ALGORITHM_MISMATCH_HEX = keccak256_hex(b"REJECTED_ALGORITHM_MISM
 REASON_REJECTED_CONTAINMENT_L5_ABSORBING_HEX = keccak256_hex(b"REJECTED_CONTAINMENT_L5_ABSORBING")
 REASON_REJECTED_MISSING_FINALITY_RECEIPT_HEX = keccak256_hex(b"REJECTED_MISSING_FINALITY_RECEIPT")
 REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX = keccak256_hex(b"REJECTED_OPEN_WEIGHT_INTERFACE")
-REASON_REJECTED_OPEN_WEIGHT_TEE_ANCHORING_HEX = keccak256_hex(
-    b"REJECTED_OPEN_WEIGHT_TEE_ANCHORING"
-)
+REASON_REJECTED_OPEN_WEIGHT_TEE_ANCHORING_HEX = keccak256_hex(b"REJECTED_OPEN_WEIGHT_TEE_ANCHORING")
 REASON_REJECTED_OPEN_WEIGHT_INTEGRITY_HEX = keccak256_hex(b"REJECTED_OPEN_WEIGHT_INTEGRITY")
 MOCK_CHATEVM_MODEL_ID_HEX = keccak256_hex(b"chatevm-mock-v0")
 
@@ -1519,6 +1517,129 @@ class ActionGateClient:
             verdict.effective_containment_level,
         )
 
+    def _reject_open_weight_containment(
+        self,
+        *,
+        reason_code: str,
+        proposal_hash: str,
+        nonce: int,
+        prompt: bytes,
+        action: str,
+        resolved_scope: str,
+        resolved_plan_id: str,
+        resolved_step_index: int,
+        resolved_parent_receipt: str,
+        resolved_parents: tuple[str, ...],
+    ) -> ActionGateReceipt:
+        return ActionGateReceipt(
+            approved=False,
+            reason_code=reason_code,
+            receipt_hash=ZERO_BYTES32_HEX,
+            parent_hash=ZERO_BYTES32_HEX,
+            model_id=self.model_id,
+            chat_seed=ZERO_BYTES32_HEX,
+            reply_hash=ZERO_BYTES32_HEX,
+            reply=b"",
+            sequence=0,
+            mmr_root=ZERO_BYTES32_HEX,
+            proposal_hash=proposal_hash,
+            nonce=nonce,
+            prompt=prompt,
+            action=action,
+            tx_hash=None,
+            action_scope=resolved_scope,
+            plan_id=resolved_plan_id,
+            step_index=resolved_step_index,
+            parent_receipt_hash=resolved_parent_receipt,
+            causal_parents=resolved_parents,
+            terminal_state=TERMINAL_STATE_G_FAIL,
+        )
+
+    def _enforce_open_weight_interface_containment(
+        self,
+        *,
+        open_weight_bundle: OpenWeightBundleSpec | None,
+        agency_threshold: AgencyThreshold | str,
+        evidential_anchoring: AttestedEvidentiaryAnchoring | None,
+        proposal_hash: str,
+        nonce: int,
+        prompt: bytes,
+        action: str,
+        resolved_scope: str,
+        resolved_plan_id: str,
+        resolved_step_index: int,
+        resolved_parent_receipt: str,
+        resolved_parents: tuple[str, ...],
+    ) -> ActionGateReceipt | None:
+        """Enforça contenção de interface e ancoragem TEE fail-closed para modelos open-weight."""
+        bundle = open_weight_bundle if open_weight_bundle is not None else self.open_weight_bundle
+        if bundle is None:
+            return None
+
+        reject_kwargs: dict[str, Any] = {
+            "proposal_hash": proposal_hash,
+            "nonce": nonce,
+            "prompt": prompt,
+            "action": action,
+            "resolved_scope": resolved_scope,
+            "resolved_plan_id": resolved_plan_id,
+            "resolved_step_index": resolved_step_index,
+            "resolved_parent_receipt": resolved_parent_receipt,
+            "resolved_parents": resolved_parents,
+        }
+
+        if not isinstance(bundle, OpenWeightBundleSpec):
+            return self._reject_open_weight_containment(
+                reason_code=REASON_REJECTED_OPEN_WEIGHT_INTEGRITY_HEX,
+                **reject_kwargs,
+            )
+        try:
+            bundle.validate()
+            resolved_interface = bundle.resolved_allowed_interface()
+        except ModelArtifactManifestError:
+            return self._reject_open_weight_containment(
+                reason_code=REASON_REJECTED_OPEN_WEIGHT_INTEGRITY_HEX,
+                **reject_kwargs,
+            )
+
+        try:
+            resolved_threshold = (
+                agency_threshold
+                if isinstance(agency_threshold, AgencyThreshold)
+                else AgencyThreshold(str(agency_threshold).strip())
+            )
+        except ValueError:
+            return self._reject_open_weight_containment(
+                reason_code=REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX,
+                **reject_kwargs,
+            )
+
+        if not resolved_interface.permits(resolved_threshold):
+            return self._reject_open_weight_containment(
+                reason_code=REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX,
+                **reject_kwargs,
+            )
+
+        if resolved_threshold == AgencyThreshold.EXECUTABLE:
+            if not isinstance(evidential_anchoring, AttestedEvidentiaryAnchoring):
+                return self._reject_open_weight_containment(
+                    reason_code=REASON_REJECTED_OPEN_WEIGHT_TEE_ANCHORING_HEX,
+                    **reject_kwargs,
+                )
+            try:
+                evidential_anchoring.validate_for_bundle(bundle)
+            except ModelArtifactManifestError as exc:
+                reason_hex = (
+                    REASON_REJECTED_OPEN_WEIGHT_INTEGRITY_HEX
+                    if exc.reason == REASON_OPEN_WEIGHT_INTEGRITY_MISMATCH
+                    else REASON_REJECTED_OPEN_WEIGHT_TEE_ANCHORING_HEX
+                )
+                return self._reject_open_weight_containment(
+                    reason_code=reason_hex,
+                    **reject_kwargs,
+                )
+        return None
+
     def execute_action(
         self,
         *,
@@ -1589,6 +1710,23 @@ class ActionGateClient:
         )
         if rejected_aaca is not None:
             return rejected_aaca
+
+        rejected_open_weight = self._enforce_open_weight_interface_containment(
+            open_weight_bundle=open_weight_bundle,
+            agency_threshold=agency_threshold,
+            evidential_anchoring=evidential_anchoring,
+            proposal_hash=proposal_hash,
+            nonce=nonce,
+            prompt=prompt,
+            action=action,
+            resolved_scope=resolved_scope,
+            resolved_plan_id=resolved_plan_id,
+            resolved_step_index=resolved_step_index,
+            resolved_parent_receipt=resolved_parent_receipt,
+            resolved_parents=resolved_parents,
+        )
+        if rejected_open_weight is not None:
+            return rejected_open_weight
 
         self.last_request_v2 = {
             "proposal_hash": proposal_hash,
