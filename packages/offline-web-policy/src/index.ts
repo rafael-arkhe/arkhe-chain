@@ -31,11 +31,22 @@ export type {
 } from "./csp.js";
 
 export {
+  CSP_TELEMETRY_SCHEMA_SUFFIX,
+  CSP_TELEMETRY_WINDOW_DAYS,
   canonicalizeCspField,
+  canonicalizeJcs,
   classifyCspViolation,
   computeCspViolationFingerprint,
   createCspReportHandler,
   extractCspViolations,
+  normalizeCspAppScope,
+  validateCspTelemetry7dArtifact,
+} from "./csp-report-handler.js";
+export type {
+  CspReportRequestHandler,
+  CspReportStore,
+  CspTelemetry7dArtifact,
+  ExportCspTelemetry7dOptions,
 } from "./csp-report-handler.js";
 
 export {

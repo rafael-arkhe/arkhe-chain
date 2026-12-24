@@ -31,6 +31,293 @@ type NodeRequestWithOptionalBody = IncomingMessage & {
   body?: unknown;
 };
 
+export const CSP_TELEMETRY_WINDOW_DAYS = 7 as const;
+export const CSP_TELEMETRY_SCHEMA_SUFFIX =
+  "trusted-types-telemetry-7d/v1" as const;
+
+const APP_SCOPE_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+
+const CSP_TELEMETRY_7D_CLOSED_KEYS: ReadonlySet<string> = new Set([
+  "schema",
+  "app_scope",
+  "window_days",
+  "violations_legitimate",
+  "sources_independent",
+  "eligible_for_enforce",
+]);
+
+/**
+ * Schema fechado do artefato de telemetria CSP/Trusted Types de 7 dias.
+ */
+export interface CspTelemetry7dArtifact {
+  readonly schema: `${string}/${typeof CSP_TELEMETRY_SCHEMA_SUFFIX}`;
+  readonly app_scope: string;
+  readonly window_days: number;
+  readonly violations_legitimate: number;
+  readonly sources_independent: readonly string[];
+  readonly eligible_for_enforce: boolean;
+}
+
+export interface ExportCspTelemetry7dOptions {
+  readonly appScope?: string;
+  readonly storePath?: string;
+  readonly store?: CspReportStore;
+  readonly now?: number;
+  readonly windowDays?: number;
+  readonly outputPath?: string;
+}
+
+/**
+ * Contrato de persistência e deduplicação para relatórios CSP em janela de 7 dias.
+ */
+export interface CspReportStore {
+  readonly appScope: string;
+  recordIfNotDuplicate(
+    record: CspReportRecord,
+    nowMs: number,
+    dedupWindowMs: number,
+  ): boolean;
+  exportTelemetry7d(
+    options?: Omit<ExportCspTelemetry7dOptions, "store" | "storePath">,
+  ): CspTelemetry7dArtifact;
+  close(): void;
+}
+
+export type CspReportRequestHandler = ((
+  req: NodeRequestWithOptionalBody,
+  res: ServerResponse,
+) => Promise<void>) & {
+  close(): void;
+};
+
+/**
+ * Normaliza e valida um `appScope` em modo fail-closed (UTF-8 -> NFC -> lowercase).
+ */
+export function normalizeCspAppScope(appScope: unknown): string {
+  const canonical = canonicalizeCspField(appScope, 128).toLowerCase();
+  if (!canonical || !APP_SCOPE_PATTERN.test(canonical)) {
+    throw new Error(
+      `FAIL_CLOSED: appScope inválido em csp-report-handler: "${String(appScope ?? "")}".`,
+    );
+  }
+  return canonical;
+}
+
+function compareUtf16CodeUnits(a: string, b: string): number {
+  if (a === b) return 0;
+  return a < b ? -1 : 1;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function canonicalizeJcsValue(
+  value: unknown,
+  seen: WeakSet<object> = new WeakSet(),
+): unknown {
+  if (value === null) return null;
+  const kind = typeof value;
+  if (kind === "boolean") return value;
+  if (kind === "string") return (value as string).normalize("NFC");
+  if (kind === "number") {
+    const num = value as number;
+    if (!Number.isFinite(num)) {
+      throw new RangeError(
+        "FAIL_CLOSED: número não finito (NaN/Infinity) rejeitado na canonicalização JCS.",
+      );
+    }
+    return Object.is(num, -0) ? 0 : num;
+  }
+  if (
+    kind === "undefined" ||
+    kind === "bigint" ||
+    kind === "symbol" ||
+    kind === "function"
+  ) {
+    throw new TypeError(
+      `FAIL_CLOSED: tipo não suportado na canonicalização JCS: ${kind}.`,
+    );
+  }
+  if (Array.isArray(value)) {
+    if (seen.has(value)) {
+      throw new TypeError(
+        "FAIL_CLOSED: referência cíclica detectada na canonicalização JCS.",
+      );
+    }
+    seen.add(value);
+    const out: unknown[] = new Array(value.length);
+    try {
+      for (let i = 0; i < value.length; i += 1) {
+        if (!Object.prototype.hasOwnProperty.call(value, i)) {
+          throw new TypeError(
+            "FAIL_CLOSED: array esparso rejeitado na canonicalização JCS.",
+          );
+        }
+        out[i] = canonicalizeJcsValue(value[i], seen);
+      }
+      return out;
+    } finally {
+      seen.delete(value);
+    }
+  }
+  if (!isPlainObject(value)) {
+    throw new TypeError(
+      "FAIL_CLOSED: objeto não plano rejeitado na canonicalização JCS.",
+    );
+  }
+  if (seen.has(value)) {
+    throw new TypeError(
+      "FAIL_CLOSED: referência cíclica detectada na canonicalização JCS.",
+    );
+  }
+  seen.add(value);
+  try {
+    const normalizedEntries = new Map<string, unknown>();
+    for (const rawKey of Object.keys(value)) {
+      const nfcKey = rawKey.normalize("NFC");
+      if (normalizedEntries.has(nfcKey)) {
+        throw new Error(
+          `FAIL_CLOSED: colisão de chaves pós-NFC detectada na canonicalização JCS: "${nfcKey}".`,
+        );
+      }
+      normalizedEntries.set(nfcKey, value[rawKey]);
+    }
+    const sortedKeys = [...normalizedEntries.keys()].sort(
+      compareUtf16CodeUnits,
+    );
+    const out: Record<string, unknown> = {};
+    for (const key of sortedKeys) {
+      out[key] = canonicalizeJcsValue(normalizedEntries.get(key), seen);
+    }
+    return out;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+/**
+ * Serializa um valor JSON de forma determinística seguindo UTF-8 -> NFC -> RFC 8785 JCS.
+ */
+export function canonicalizeJcs(value: unknown): string {
+  return JSON.stringify(canonicalizeJcsValue(value));
+}
+
+/**
+ * Valida em modo fail-closed o schema fechado `CspTelemetry7dArtifact`,
+ * incluindo vinculação estrita de `app_scope` e `schema` contra spoofing cross-app.
+ */
+export function validateCspTelemetry7dArtifact(
+  artifact: unknown,
+  expectedAppScope?: string,
+): CspTelemetry7dArtifact {
+  if (!isPlainObject(artifact)) {
+    throw new Error(
+      "FAIL_CLOSED: artefato CspTelemetry7dArtifact deve ser um objeto JSON plano.",
+    );
+  }
+
+  const keys = Object.keys(artifact);
+  if (keys.length !== CSP_TELEMETRY_7D_CLOSED_KEYS.size) {
+    throw new Error(
+      `FAIL_CLOSED: schema fechado CspTelemetry7dArtifact violado (chaves recebidas: ${keys.join(", ")}).`,
+    );
+  }
+  for (const key of keys) {
+    if (!CSP_TELEMETRY_7D_CLOSED_KEYS.has(key)) {
+      throw new Error(
+        `FAIL_CLOSED: chave não permitida no schema fechado CspTelemetry7dArtifact: "${key}".`,
+      );
+    }
+  }
+
+  const appScope = normalizeCspAppScope(artifact["app_scope"]);
+  if (expectedAppScope !== undefined) {
+    const expected = normalizeCspAppScope(expectedAppScope);
+    if (appScope !== expected) {
+      throw new Error(
+        `FAIL_CLOSED: spoofing de app_scope rejeitado (esperado "${expected}", recebido "${appScope}").`,
+      );
+    }
+  }
+
+  const expectedSchema = `${appScope}/${CSP_TELEMETRY_SCHEMA_SUFFIX}`;
+  const rawSchema =
+    typeof artifact["schema"] === "string"
+      ? artifact["schema"].normalize("NFC").trim()
+      : "";
+  if (rawSchema !== expectedSchema) {
+    throw new Error(
+      `FAIL_CLOSED: schema inválido em CspTelemetry7dArtifact (esperado "${expectedSchema}", recebido "${rawSchema}").`,
+    );
+  }
+
+  const windowDays = artifact["window_days"];
+  if (
+    typeof windowDays !== "number" ||
+    !Number.isInteger(windowDays) ||
+    windowDays < 0
+  ) {
+    throw new Error(
+      "FAIL_CLOSED: window_days inválido em CspTelemetry7dArtifact.",
+    );
+  }
+
+  const violationsLegitimate = artifact["violations_legitimate"];
+  if (
+    typeof violationsLegitimate !== "number" ||
+    !Number.isInteger(violationsLegitimate) ||
+    violationsLegitimate < 0
+  ) {
+    throw new Error(
+      "FAIL_CLOSED: violations_legitimate inválido em CspTelemetry7dArtifact.",
+    );
+  }
+
+  const sourcesIndependent = artifact["sources_independent"];
+  if (
+    !Array.isArray(sourcesIndependent) ||
+    sourcesIndependent.length === 0 ||
+    !sourcesIndependent.every(
+      (entry) => typeof entry === "string" && entry.trim().length > 0,
+    )
+  ) {
+    throw new Error(
+      "FAIL_CLOSED: sources_independent inválido em CspTelemetry7dArtifact.",
+    );
+  }
+
+  const eligibleForEnforce = artifact["eligible_for_enforce"];
+  if (typeof eligibleForEnforce !== "boolean") {
+    throw new Error(
+      "FAIL_CLOSED: eligible_for_enforce inválido em CspTelemetry7dArtifact.",
+    );
+  }
+  if (
+    eligibleForEnforce &&
+    (windowDays < CSP_TELEMETRY_WINDOW_DAYS || violationsLegitimate > 0)
+  ) {
+    throw new Error(
+      "FAIL_CLOSED: eligible_for_enforce inconsistente com window_days ou violations_legitimate.",
+    );
+  }
+
+  return {
+    schema: expectedSchema as CspTelemetry7dArtifact["schema"],
+    app_scope: appScope,
+    window_days: windowDays,
+    violations_legitimate: violationsLegitimate,
+    sources_independent: sourcesIndependent.map((entry) =>
+      entry.normalize("NFC").trim(),
+    ),
+    eligible_for_enforce: eligibleForEnforce,
+  };
+}
+
 /**
  * Canonicaliza um campo textual de relatório CSP em UTF-8/NFC, removendo bytes NUL
  * e limitando o comprimento para deduplicação determinística e proteção contra abuso.
