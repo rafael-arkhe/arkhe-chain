@@ -172,14 +172,18 @@ def _ensure_repo_import_paths(repo_root: Path) -> None:
 
 def _canonical_json_bytes(payload: Mapping[str, Any]) -> bytes:
     """Serializa payload em bytes UTF-8 canônicos sob `UTF-8 -> NFC -> RFC 8785 JCS` (`F0-I03`)."""
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
-        "utf-8"
-    )
+    _ensure_repo_import_paths(ROOT)
+    from arkhe_runtime.experiment_contract import jcs_canonical_bytes
+
+    return jcs_canonical_bytes(payload)
 
 
 def _canonical_sha256(payload: Mapping[str, Any]) -> str:
     """Computa SHA-256 canônico sob `UTF-8 -> NFC -> RFC 8785 JCS` (`F0-I03`)."""
-    return hashlib.sha256(_canonical_json_bytes(payload)).hexdigest()
+    _ensure_repo_import_paths(ROOT)
+    from arkhe_runtime.experiment_contract import sha256_jcs_canonical
+
+    return sha256_jcs_canonical(payload)
 
 
 def _rel_posix(path: Path, repo_root: Path) -> str:

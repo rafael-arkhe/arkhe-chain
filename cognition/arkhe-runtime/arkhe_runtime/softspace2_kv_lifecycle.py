@@ -17,13 +17,17 @@ com rejeição fail-closed de valores não finitos (`NaN`/`Inf`) e colisões de 
 from __future__ import annotations
 
 import hashlib
-import json
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from enum import Enum, IntEnum
 from typing import Literal, Protocol, runtime_checkable
+
+from arkhe_runtime.experiment_contract import (
+    ExperimentContractError,
+    sha256_jcs_canonical,
+)
 
 # ---------------------------------------------------------------------------
 # Constantes canônicas Softspace² (Phase 0, SS-I1..SS-I8, TM-01..TM-08)
@@ -93,8 +97,14 @@ def _zeroize_buffer(buffer: bytearray) -> bool:
 
 def _canonical_sha256(payload: object) -> str:
     """Computa SHA-256 canônico sob disciplina `UTF-8 -> NFC -> RFC 8785 JCS` (`F0-I03`)."""
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
+    try:
+        return sha256_jcs_canonical(payload)
+    except ExperimentContractError as exc:
+        raise KvLifecycleError(
+            f"Canonicalização UTF-8 -> NFC -> RFC 8785 JCS rejeitada: {exc}",
+            invariant="F0-I03",
+            mitigation="TM-04",
+        ) from exc
 
 
 # ---------------------------------------------------------------------------
