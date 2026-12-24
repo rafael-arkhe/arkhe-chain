@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { db, transaction } from './store.mjs';
+import { db, transaction, runSchemaInitOnce } from './store.mjs';
 import { verifySignature } from './crypto.mjs';
 import { externalRelease, qualifications } from './govtech-gates.mjs';
 import {
@@ -38,28 +38,27 @@ const zero = '0'.repeat(64);
 export const agencies = [{ id:'administracao', name:'Secretaria de Administração', short:'SEAD' }, { id:'fazenda', name:'Secretaria da Fazenda', short:'SEFAZ' }, { id:'inovacao', name:'Secretaria de Ciência e Tecnologia', short:'SECTI' }];
 export const kinds = [{ id:'despesa', name:'Liquidação de despesa', target:'SIAFE · simulador' }, { id:'licitacao', name:'Triagem de licitação', target:'e-GP · simulador' }, { id:'atendimento', name:'Atendimento ao cidadão', target:'gov.br · simulador' }];
 const elevated = user => ['owner','reviewer'].includes(user.role);
-const initializedConnections = new WeakSet();
 const govEventWatermarks = new WeakMap();
 function init(connection = db()) {
-  if (initializedConnections.has(connection)) return;
-  connection.exec(`CREATE TABLE IF NOT EXISTS gov_config(id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS gov_pilot(id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS gov_cases(id TEXT PRIMARY KEY, value TEXT NOT NULL, expires_at INTEGER);
-    CREATE TABLE IF NOT EXISTS gov_subject_keys(case_id TEXT PRIMARY KEY REFERENCES gov_cases(id), subject_pseudonym TEXT NOT NULL, key_material TEXT NOT NULL, created_at TEXT NOT NULL, expires_at INTEGER NOT NULL);
-    CREATE TABLE IF NOT EXISTS gov_journal(operation_id TEXT PRIMARY KEY, case_id TEXT NOT NULL UNIQUE REFERENCES gov_cases(id), value TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS gov_events(seq INTEGER PRIMARY KEY AUTOINCREMENT, case_id TEXT NOT NULL, payload TEXT NOT NULL, previous TEXT NOT NULL, hash TEXT NOT NULL);
-    CREATE TRIGGER IF NOT EXISTS gov_event_no_update BEFORE UPDATE ON gov_events BEGIN SELECT RAISE(ABORT,'append only'); END;
-    CREATE TRIGGER IF NOT EXISTS gov_event_no_delete BEFORE DELETE ON gov_events BEGIN SELECT RAISE(ABORT,'append only'); END;`);
-  const caseColumns = new Set(connection.prepare('PRAGMA table_info(gov_cases)').all().map(col => col.name));
-  if (!caseColumns.has('expires_at')) {
-    connection.exec('ALTER TABLE gov_cases ADD COLUMN expires_at INTEGER');
-  }
-  connection.exec(`CREATE INDEX IF NOT EXISTS gov_cases_expires_at ON gov_cases(expires_at);
-    CREATE INDEX IF NOT EXISTS gov_subject_keys_expires_at ON gov_subject_keys(expires_at);`);
-  const value = { revision:1, stopped:false, policies:agencies.map(a => ({ agency:a.id, limit:10000000, humanAbove:500000, maxItems:256 })) };
-  connection.prepare('INSERT OR IGNORE INTO gov_config VALUES(1,?)').run(JSON.stringify(value));
-  connection.prepare('INSERT OR IGNORE INTO gov_pilot VALUES(1,?)').run(JSON.stringify({revision:1,owner:'',targetDate:'',notes:'',controls:['problem','identity','connector','data','recovery'].map(id=>({id,state:'pending',evidence:''}))}));
-  if (!connection.isTransaction) initializedConnections.add(connection);
+  runSchemaInitOnce(connection, 'govtech', conn => {
+    conn.exec(`CREATE TABLE IF NOT EXISTS gov_config(id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS gov_pilot(id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS gov_cases(id TEXT PRIMARY KEY, value TEXT NOT NULL, expires_at INTEGER);
+      CREATE TABLE IF NOT EXISTS gov_subject_keys(case_id TEXT PRIMARY KEY REFERENCES gov_cases(id), subject_pseudonym TEXT NOT NULL, key_material TEXT NOT NULL, created_at TEXT NOT NULL, expires_at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS gov_journal(operation_id TEXT PRIMARY KEY, case_id TEXT NOT NULL UNIQUE REFERENCES gov_cases(id), value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS gov_events(seq INTEGER PRIMARY KEY AUTOINCREMENT, case_id TEXT NOT NULL, payload TEXT NOT NULL, previous TEXT NOT NULL, hash TEXT NOT NULL);
+      CREATE TRIGGER IF NOT EXISTS gov_event_no_update BEFORE UPDATE ON gov_events BEGIN SELECT RAISE(ABORT,'append only'); END;
+      CREATE TRIGGER IF NOT EXISTS gov_event_no_delete BEFORE DELETE ON gov_events BEGIN SELECT RAISE(ABORT,'append only'); END;`);
+    const caseColumns = new Set(conn.prepare('PRAGMA table_info(gov_cases)').all().map(col => col.name));
+    if (!caseColumns.has('expires_at')) {
+      conn.exec('ALTER TABLE gov_cases ADD COLUMN expires_at INTEGER');
+    }
+    conn.exec(`CREATE INDEX IF NOT EXISTS gov_cases_expires_at ON gov_cases(expires_at);
+      CREATE INDEX IF NOT EXISTS gov_subject_keys_expires_at ON gov_subject_keys(expires_at);`);
+    const value = { revision:1, stopped:false, policies:agencies.map(a => ({ agency:a.id, limit:10000000, humanAbove:500000, maxItems:256 })) };
+    conn.prepare('INSERT OR IGNORE INTO gov_config VALUES(1,?)').run(JSON.stringify(value));
+    conn.prepare('INSERT OR IGNORE INTO gov_pilot VALUES(1,?)').run(JSON.stringify({revision:1,owner:'',targetDate:'',notes:'',controls:['problem','identity','connector','data','recovery'].map(id=>({id,state:'pending',evidence:''}))}));
+  });
 }
 const config = () => JSON.parse(db().prepare('SELECT value FROM gov_config WHERE id=1').get().value);
 const save = (c, expiresAtMs = c.expiresAt ? Date.parse(c.expiresAt) : null, connection = db()) =>

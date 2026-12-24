@@ -5,6 +5,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { scryptSync, randomBytes } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 
 process.env.ARKHE_INTRA_DATA_DIR = mkdtempSync(join(tmpdir(), 'arkhe-roleplay-n1-'));
 
@@ -22,6 +23,7 @@ const {
   verifyReceiptChain,
   evaluateQueueN1Eligibility,
   getRoleplayMetrics,
+  roleplayTables,
   assertCapabilityEvaluatorContract,
   createDeterministicRoleplayN1Evaluator,
   scoreRoleplayTranscript,
@@ -1433,5 +1435,56 @@ test('test_blocks_homoglyph_zwsp_and_semantic_negation_bypass_with_independent_v
     }).valid,
     true,
   );
+});
+
+test('roleplayTables executa DDL uma única vez por (connection, key) e permanece seguro sob rollback transacional', () => {
+  const conn = new DatabaseSync(':memory:');
+  const conn2 = new DatabaseSync(':memory:');
+  try {
+    let ddlExecs = 0;
+    const origExec = conn.exec.bind(conn);
+    conn.exec = sql => {
+      if (typeof sql === 'string' && /CREATE\s+(?:TABLE|INDEX|TRIGGER)/i.test(sql)) ddlExecs++;
+      return origExec(sql);
+    };
+
+    // 1. Rollback transacional não pode marcar o schema como inicializado
+    origExec('BEGIN IMMEDIATE');
+    assert.equal(conn.isTransaction, true);
+    roleplayTables(conn);
+    assert.ok(ddlExecs > 0);
+    assert.ok(conn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='roleplay_n1_manifests'").get());
+    origExec('ROLLBACK');
+    assert.equal(conn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='roleplay_n1_manifests'").get(), undefined);
+
+    // 2. Próxima chamada fora de transação recria o schema e marca (conn, 'roleplay-n1')
+    const beforeCommitInit = ddlExecs;
+    roleplayTables(conn);
+    assert.ok(ddlExecs > beforeCommitInit, 'schema deve ser recriado após rollback transacional');
+    assert.ok(conn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='roleplay_n1_manifests'").get());
+    assert.ok(conn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='roleplay_n1_receipts'").get());
+
+    // 3. Chamadas subsequentes na mesma conexão não reexecutam DDL
+    const afterCommitInit = ddlExecs;
+    roleplayTables(conn);
+    roleplayTables(conn);
+    assert.equal(ddlExecs, afterCommitInit, 'roleplayTables não deve reexecutar DDL na mesma conexão');
+
+    // 4. Outra conexão ainda inicializa independentemente uma única vez
+    let ddlExecs2 = 0;
+    const origExec2 = conn2.exec.bind(conn2);
+    conn2.exec = sql => {
+      if (typeof sql === 'string' && /CREATE\s+(?:TABLE|INDEX|TRIGGER)/i.test(sql)) ddlExecs2++;
+      return origExec2(sql);
+    };
+    roleplayTables(conn2);
+    assert.ok(ddlExecs2 > 0);
+    const afterConn2Init = ddlExecs2;
+    roleplayTables(conn2);
+    assert.equal(ddlExecs2, afterConn2Init);
+  } finally {
+    conn.close();
+    conn2.close();
+  }
 });
 

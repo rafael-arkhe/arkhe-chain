@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { verifySignature } from './crypto.mjs';
 import { demand } from './documents.mjs';
 import { canonical, hash } from './evaluation-core.mjs';
-import { db, appendEvent } from './store.mjs';
+import { db, appendEvent, runSchemaInitOnce } from './store.mjs';
 
 export const ROLEPLAY_N1_PROTOCOL = 'arkhe.roleplay-n1.v1';
 export const SCENARIO_MANIFEST_DOMAIN = 'arkhe-intra/roleplay-n1/scenario-manifest/v1';
@@ -1286,74 +1286,76 @@ export function createDeterministicRoleplayN1Evaluator() {
 
 const requireOwner = user => demand(user?.role === 'owner', 403, 'O roleplay verificável pré-fila N1 exige credencial de governança.');
 
-function ensureColumn(table, column, definition) {
-  const cols = db().prepare(`PRAGMA table_info('${table}')`).all().map(row => row.name);
+function ensureColumn(connection, table, column, definition) {
+  const cols = connection.prepare(`PRAGMA table_info('${table}')`).all().map(row => row.name);
   if (!cols.includes(column)) {
-    db().exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition};`);
+    connection.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition};`);
   }
 }
 
-export function roleplayTables() {
-  db().exec(`
-    CREATE TABLE IF NOT EXISTS roleplay_n1_manifests(
-      id TEXT PRIMARY KEY,
-      scenario_id TEXT NOT NULL DEFAULT '',
-      created_at TEXT NOT NULL DEFAULT '',
-      value TEXT NOT NULL
-    );
-    CREATE TRIGGER IF NOT EXISTS no_roleplay_manifest_update BEFORE UPDATE ON roleplay_n1_manifests BEGIN SELECT RAISE(ABORT,'immutable'); END;
-    CREATE TRIGGER IF NOT EXISTS no_roleplay_manifest_delete BEFORE DELETE ON roleplay_n1_manifests BEGIN SELECT RAISE(ABORT,'immutable'); END;
+export function roleplayTables(connection = db()) {
+  runSchemaInitOnce(connection, 'roleplay-n1', conn => {
+    conn.exec(`
+      CREATE TABLE IF NOT EXISTS roleplay_n1_manifests(
+        id TEXT PRIMARY KEY,
+        scenario_id TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL DEFAULT '',
+        value TEXT NOT NULL
+      );
+      CREATE TRIGGER IF NOT EXISTS no_roleplay_manifest_update BEFORE UPDATE ON roleplay_n1_manifests BEGIN SELECT RAISE(ABORT,'immutable'); END;
+      CREATE TRIGGER IF NOT EXISTS no_roleplay_manifest_delete BEFORE DELETE ON roleplay_n1_manifests BEGIN SELECT RAISE(ABORT,'immutable'); END;
 
-    CREATE TABLE IF NOT EXISTS roleplay_n1_receipts(
-      id TEXT PRIMARY KEY,
-      manifest_id TEXT NOT NULL,
-      chain_seq INTEGER NOT NULL DEFAULT 1,
-      prev_receipt_digest TEXT NOT NULL DEFAULT '',
-      receipt_digest TEXT NOT NULL DEFAULT '',
-      chain_hash TEXT NOT NULL DEFAULT '',
-      candidate_id TEXT NOT NULL DEFAULT '',
-      verdict TEXT NOT NULL DEFAULT '',
-      safety_veto INTEGER NOT NULL DEFAULT 0,
-      queue_eligible INTEGER NOT NULL DEFAULT 0,
-      issued_at TEXT NOT NULL DEFAULT '',
-      value TEXT NOT NULL
-    );
-    CREATE TRIGGER IF NOT EXISTS no_roleplay_receipt_update BEFORE UPDATE ON roleplay_n1_receipts BEGIN SELECT RAISE(ABORT,'immutable'); END;
-    CREATE TRIGGER IF NOT EXISTS no_roleplay_receipt_delete BEFORE DELETE ON roleplay_n1_receipts BEGIN SELECT RAISE(ABORT,'immutable'); END;
+      CREATE TABLE IF NOT EXISTS roleplay_n1_receipts(
+        id TEXT PRIMARY KEY,
+        manifest_id TEXT NOT NULL,
+        chain_seq INTEGER NOT NULL DEFAULT 1,
+        prev_receipt_digest TEXT NOT NULL DEFAULT '',
+        receipt_digest TEXT NOT NULL DEFAULT '',
+        chain_hash TEXT NOT NULL DEFAULT '',
+        candidate_id TEXT NOT NULL DEFAULT '',
+        verdict TEXT NOT NULL DEFAULT '',
+        safety_veto INTEGER NOT NULL DEFAULT 0,
+        queue_eligible INTEGER NOT NULL DEFAULT 0,
+        issued_at TEXT NOT NULL DEFAULT '',
+        value TEXT NOT NULL
+      );
+      CREATE TRIGGER IF NOT EXISTS no_roleplay_receipt_update BEFORE UPDATE ON roleplay_n1_receipts BEGIN SELECT RAISE(ABORT,'immutable'); END;
+      CREATE TRIGGER IF NOT EXISTS no_roleplay_receipt_delete BEFORE DELETE ON roleplay_n1_receipts BEGIN SELECT RAISE(ABORT,'immutable'); END;
 
-    CREATE TABLE IF NOT EXISTS roleplay_n1_verification_events(
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      receipt_id TEXT,
-      ok INTEGER NOT NULL,
-      code TEXT NOT NULL,
-      created_at TEXT NOT NULL
-    );
-    CREATE TRIGGER IF NOT EXISTS no_roleplay_verification_update BEFORE UPDATE ON roleplay_n1_verification_events BEGIN SELECT RAISE(ABORT,'immutable'); END;
-    CREATE TRIGGER IF NOT EXISTS no_roleplay_verification_delete BEFORE DELETE ON roleplay_n1_verification_events BEGIN SELECT RAISE(ABORT,'immutable'); END;
-  `);
+      CREATE TABLE IF NOT EXISTS roleplay_n1_verification_events(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        receipt_id TEXT,
+        ok INTEGER NOT NULL,
+        code TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE TRIGGER IF NOT EXISTS no_roleplay_verification_update BEFORE UPDATE ON roleplay_n1_verification_events BEGIN SELECT RAISE(ABORT,'immutable'); END;
+      CREATE TRIGGER IF NOT EXISTS no_roleplay_verification_delete BEFORE DELETE ON roleplay_n1_verification_events BEGIN SELECT RAISE(ABORT,'immutable'); END;
+    `);
 
-  // Migração idempotente para bases criadas antes da adição de colunas indexadas
-  ensureColumn('roleplay_n1_manifests', 'scenario_id', "TEXT NOT NULL DEFAULT ''");
-  ensureColumn('roleplay_n1_manifests', 'created_at', "TEXT NOT NULL DEFAULT ''");
-  ensureColumn('roleplay_n1_receipts', 'chain_seq', 'INTEGER NOT NULL DEFAULT 1');
-  ensureColumn('roleplay_n1_receipts', 'prev_receipt_digest', "TEXT NOT NULL DEFAULT ''");
-  ensureColumn('roleplay_n1_receipts', 'receipt_digest', "TEXT NOT NULL DEFAULT ''");
-  ensureColumn('roleplay_n1_receipts', 'chain_hash', "TEXT NOT NULL DEFAULT ''");
-  ensureColumn('roleplay_n1_receipts', 'candidate_id', "TEXT NOT NULL DEFAULT ''");
-  ensureColumn('roleplay_n1_receipts', 'verdict', "TEXT NOT NULL DEFAULT ''");
-  ensureColumn('roleplay_n1_receipts', 'safety_veto', 'INTEGER NOT NULL DEFAULT 0');
-  ensureColumn('roleplay_n1_receipts', 'queue_eligible', 'INTEGER NOT NULL DEFAULT 0');
-  ensureColumn('roleplay_n1_receipts', 'issued_at', "TEXT NOT NULL DEFAULT ''");
+    // Migração idempotente para bases criadas antes da adição de colunas indexadas
+    ensureColumn(conn, 'roleplay_n1_manifests', 'scenario_id', "TEXT NOT NULL DEFAULT ''");
+    ensureColumn(conn, 'roleplay_n1_manifests', 'created_at', "TEXT NOT NULL DEFAULT ''");
+    ensureColumn(conn, 'roleplay_n1_receipts', 'chain_seq', 'INTEGER NOT NULL DEFAULT 1');
+    ensureColumn(conn, 'roleplay_n1_receipts', 'prev_receipt_digest', "TEXT NOT NULL DEFAULT ''");
+    ensureColumn(conn, 'roleplay_n1_receipts', 'receipt_digest', "TEXT NOT NULL DEFAULT ''");
+    ensureColumn(conn, 'roleplay_n1_receipts', 'chain_hash', "TEXT NOT NULL DEFAULT ''");
+    ensureColumn(conn, 'roleplay_n1_receipts', 'candidate_id', "TEXT NOT NULL DEFAULT ''");
+    ensureColumn(conn, 'roleplay_n1_receipts', 'verdict', "TEXT NOT NULL DEFAULT ''");
+    ensureColumn(conn, 'roleplay_n1_receipts', 'safety_veto', 'INTEGER NOT NULL DEFAULT 0');
+    ensureColumn(conn, 'roleplay_n1_receipts', 'queue_eligible', 'INTEGER NOT NULL DEFAULT 0');
+    ensureColumn(conn, 'roleplay_n1_receipts', 'issued_at', "TEXT NOT NULL DEFAULT ''");
 
-  db().exec(`
-    CREATE INDEX IF NOT EXISTS roleplay_n1_manifests_scenario ON roleplay_n1_manifests(scenario_id);
-    CREATE INDEX IF NOT EXISTS roleplay_n1_receipts_manifest ON roleplay_n1_receipts(manifest_id);
-    CREATE INDEX IF NOT EXISTS roleplay_n1_receipts_chain_seq ON roleplay_n1_receipts(chain_seq);
-    CREATE INDEX IF NOT EXISTS roleplay_n1_receipts_digest ON roleplay_n1_receipts(receipt_digest);
-    CREATE INDEX IF NOT EXISTS roleplay_n1_receipts_verdict_eligible ON roleplay_n1_receipts(verdict, queue_eligible, safety_veto);
-    CREATE INDEX IF NOT EXISTS roleplay_n1_receipts_candidate_issued ON roleplay_n1_receipts(candidate_id, issued_at DESC);
-    CREATE INDEX IF NOT EXISTS roleplay_n1_verification_ok_code ON roleplay_n1_verification_events(ok, code);
-  `);
+    conn.exec(`
+      CREATE INDEX IF NOT EXISTS roleplay_n1_manifests_scenario ON roleplay_n1_manifests(scenario_id);
+      CREATE INDEX IF NOT EXISTS roleplay_n1_receipts_manifest ON roleplay_n1_receipts(manifest_id);
+      CREATE INDEX IF NOT EXISTS roleplay_n1_receipts_chain_seq ON roleplay_n1_receipts(chain_seq);
+      CREATE INDEX IF NOT EXISTS roleplay_n1_receipts_digest ON roleplay_n1_receipts(receipt_digest);
+      CREATE INDEX IF NOT EXISTS roleplay_n1_receipts_verdict_eligible ON roleplay_n1_receipts(verdict, queue_eligible, safety_veto);
+      CREATE INDEX IF NOT EXISTS roleplay_n1_receipts_candidate_issued ON roleplay_n1_receipts(candidate_id, issued_at DESC);
+      CREATE INDEX IF NOT EXISTS roleplay_n1_verification_ok_code ON roleplay_n1_verification_events(ok, code);
+    `);
+  });
 }
 
 function recordVerificationEvent(receiptId, ok, code) {

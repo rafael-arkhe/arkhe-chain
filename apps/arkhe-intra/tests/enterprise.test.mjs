@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
 
 process.env.ARKHE_ENTERPRISE_PHASE = 'external';
 process.env.ARKHE_INTRA_DATA_DIR = mkdtempSync(join(tmpdir(), 'arkhe-enterprise-'));
@@ -23,7 +24,7 @@ const {
 } = await import('../lib/pix-gateway-client.mjs');
 const { handle } = await import('../lib/http.mjs');
 const { db, auditIntegrity, events } = await import('../lib/store.mjs');
-const { ENTERPRISE_TTL_MS, purgeExpiredEnterpriseRecords } = await import('../lib/enterprise.mjs');
+const { ENTERPRISE_TTL_MS, enterpriseTables, purgeExpiredEnterpriseRecords } = await import('../lib/enterprise.mjs');
 const { suggestSector, resolveSector, CNAE_PRIORITY, enterpriseOperationalPolicies } = await import('../lib/enterprise-catalog.mjs');
 const { buildPurgeReceipt } = await import('../lib/lgpd-retention.mjs');
 const credentials = JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, 'credentials.json')));
@@ -681,4 +682,55 @@ test('Enterprise: purgeExpiredEnterpriseRecords removes expired previews and cha
   const secondReceipt = purgeExpiredEnterpriseRecords(conn, nowMs);
   assert.equal(secondReceipt.totalDeleted, 0);
   assert.notEqual(secondReceipt.digest, receipt.digest);
+});
+
+test('enterpriseTables executa DDL uma única vez por (connection, key) e permanece seguro sob rollback transacional', () => {
+  const conn = new DatabaseSync(':memory:');
+  const conn2 = new DatabaseSync(':memory:');
+  try {
+    let ddlExecs = 0;
+    const origExec = conn.exec.bind(conn);
+    conn.exec = sql => {
+      if (typeof sql === 'string' && /CREATE\s+(?:TABLE|INDEX|TRIGGER)/i.test(sql)) ddlExecs++;
+      return origExec(sql);
+    };
+
+    // 1. Rollback transacional não pode marcar o schema como inicializado
+    origExec('BEGIN IMMEDIATE');
+    assert.equal(conn.isTransaction, true);
+    enterpriseTables(conn);
+    assert.ok(ddlExecs > 0);
+    assert.ok(conn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='enterprise_profile'").get());
+    origExec('ROLLBACK');
+    assert.equal(conn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='enterprise_profile'").get(), undefined);
+
+    // 2. Próxima chamada fora de transação recria o schema e marca (conn, 'enterprise')
+    const beforeCommitInit = ddlExecs;
+    enterpriseTables(conn);
+    assert.ok(ddlExecs > beforeCommitInit, 'schema enterprise deve ser recriado após rollback transacional');
+    assert.ok(conn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='enterprise_profile'").get());
+    assert.ok(conn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='enterprise_previews'").get());
+
+    // 3. Chamadas subsequentes na mesma conexão não reexecutam DDL
+    const afterCommitInit = ddlExecs;
+    enterpriseTables(conn);
+    enterpriseTables(conn);
+    assert.equal(ddlExecs, afterCommitInit, 'enterpriseTables não deve reexecutar DDL na mesma conexão');
+
+    // 4. Outra conexão ainda inicializa independentemente uma única vez
+    let ddlExecs2 = 0;
+    const origExec2 = conn2.exec.bind(conn2);
+    conn2.exec = sql => {
+      if (typeof sql === 'string' && /CREATE\s+(?:TABLE|INDEX|TRIGGER)/i.test(sql)) ddlExecs2++;
+      return origExec2(sql);
+    };
+    enterpriseTables(conn2);
+    assert.ok(ddlExecs2 > 0);
+    const afterConn2Init = ddlExecs2;
+    enterpriseTables(conn2);
+    assert.equal(ddlExecs2, afterConn2Init);
+  } finally {
+    conn.close();
+    conn2.close();
+  }
 });

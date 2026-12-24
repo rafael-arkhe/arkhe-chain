@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
 
 process.env.ARKHE_INTRA_DATA_DIR = mkdtempSync(join(tmpdir(), 'arkhe-billing-gateway-'));
 process.env.ARKHE_BILLING_GATEWAY_URL = 'https://mcp.arkhe.test';
@@ -1058,6 +1059,57 @@ test('billing_usage_invoices_alerts_respect_offline_bypass_and_cloud_gateway', a
       if (val === undefined) delete process.env[key];
       else process.env[key] = val;
     }
+  }
+});
+
+test('billingStore executa DDL uma única vez por (connection, key) e permanece seguro sob rollback transacional', () => {
+  const conn = new DatabaseSync(':memory:');
+  const conn2 = new DatabaseSync(':memory:');
+  try {
+    let ddlExecs = 0;
+    const origExec = conn.exec.bind(conn);
+    conn.exec = sql => {
+      if (typeof sql === 'string' && /CREATE\s+(?:TABLE|INDEX|TRIGGER)/i.test(sql)) ddlExecs++;
+      return origExec(sql);
+    };
+
+    // 1. Rollback transacional não pode marcar o schema como inicializado
+    origExec('BEGIN IMMEDIATE');
+    assert.equal(conn.isTransaction, true);
+    assert.equal(billingStore(conn), conn);
+    assert.ok(ddlExecs > 0);
+    assert.ok(conn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='tenant_billing'").get());
+    origExec('ROLLBACK');
+    assert.equal(conn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='tenant_billing'").get(), undefined);
+
+    // 2. Próxima chamada fora de transação recria o schema e marca (conn, 'billing')
+    const beforeCommitInit = ddlExecs;
+    billingStore(conn);
+    assert.ok(ddlExecs > beforeCommitInit, 'schema de billing deve ser recriado após rollback transacional');
+    assert.ok(conn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='tenant_billing'").get());
+    assert.ok(conn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='billing_invoices'").get());
+
+    // 3. Chamadas subsequentes na mesma conexão não reexecutam DDL
+    const afterCommitInit = ddlExecs;
+    billingStore(conn);
+    billingStore(conn);
+    assert.equal(ddlExecs, afterCommitInit, 'billingStore não deve reexecutar DDL na mesma conexão');
+
+    // 4. Outra conexão ainda inicializa independentemente uma única vez
+    let ddlExecs2 = 0;
+    const origExec2 = conn2.exec.bind(conn2);
+    conn2.exec = sql => {
+      if (typeof sql === 'string' && /CREATE\s+(?:TABLE|INDEX|TRIGGER)/i.test(sql)) ddlExecs2++;
+      return origExec2(sql);
+    };
+    billingStore(conn2);
+    assert.ok(ddlExecs2 > 0);
+    const afterConn2Init = ddlExecs2;
+    billingStore(conn2);
+    assert.equal(ddlExecs2, afterConn2Init);
+  } finally {
+    conn.close();
+    conn2.close();
   }
 });
 

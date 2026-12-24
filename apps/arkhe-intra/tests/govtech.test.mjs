@@ -373,3 +373,54 @@ test('GovTech: blocks explicit CPF/email fail-closed, redacts residual PII and e
  assert.equal(JSON.parse(retentionEvents[0].payload).receiptDigest,receipt.digest);
  assert.throws(()=>db().exec("DELETE FROM gov_events"),/append only/);
 });
+
+test('GovTech: init executa DDL uma única vez por (connection, key) e permanece seguro sob rollback transacional',()=>{
+ const conn=new DatabaseSync(':memory:');
+ const conn2=new DatabaseSync(':memory:');
+ try{
+  let ddlExecs=0;
+  const origExec=conn.exec.bind(conn);
+  conn.exec=sql=>{
+   if(typeof sql==='string'&&/CREATE\s+(?:TABLE|INDEX|TRIGGER)/i.test(sql)) ddlExecs++;
+   return origExec(sql);
+  };
+
+  // 1. Rollback transacional não pode marcar o schema como inicializado
+  origExec('BEGIN IMMEDIATE');
+  assert.equal(conn.isTransaction,true);
+  assert.equal(govEventIntegrity(conn),true);
+  assert.ok(ddlExecs>0);
+  assert.ok(conn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='gov_events'").get());
+  origExec('ROLLBACK');
+  assert.equal(conn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='gov_events'").get(),undefined);
+
+  // 2. Próxima chamada fora de transação recria o schema e marca (conn, 'govtech')
+  const beforeCommitInit=ddlExecs;
+  assert.equal(govEventIntegrity(conn),true);
+  assert.ok(ddlExecs>beforeCommitInit,'schema govtech deve ser recriado após rollback transacional');
+  assert.ok(conn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='gov_events'").get());
+  assert.ok(conn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='gov_config'").get());
+
+  // 3. Chamadas subsequentes na mesma conexão não reexecutam DDL
+  const afterCommitInit=ddlExecs;
+  assert.equal(govEventIntegrity(conn),true);
+  assert.equal(govEventIntegrity(conn),true);
+  assert.equal(ddlExecs,afterCommitInit,'govtech init não deve reexecutar DDL na mesma conexão');
+
+  // 4. Outra conexão ainda inicializa independentemente uma única vez
+  let ddlExecs2=0;
+  const origExec2=conn2.exec.bind(conn2);
+  conn2.exec=sql=>{
+   if(typeof sql==='string'&&/CREATE\s+(?:TABLE|INDEX|TRIGGER)/i.test(sql)) ddlExecs2++;
+   return origExec2(sql);
+  };
+  assert.equal(govEventIntegrity(conn2),true);
+  assert.ok(ddlExecs2>0);
+  const afterConn2Init=ddlExecs2;
+  assert.equal(govEventIntegrity(conn2),true);
+  assert.equal(ddlExecs2,afterConn2Init);
+ }finally{
+  conn.close();
+  conn2.close();
+ }
+});

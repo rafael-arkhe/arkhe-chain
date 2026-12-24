@@ -1,5 +1,5 @@
 import { createHmac, timingSafeEqual, createHash } from 'node:crypto';
-import { db, transaction } from './store.mjs';
+import { db, transaction, runSchemaInitOnce } from './store.mjs';
 
 function check(ok, status, message) {
   if (!ok) throw Object.assign(new Error(message), { status });
@@ -241,57 +241,58 @@ function parseDateBound(raw, isEnd) {
   return Math.floor(ms / 1000);
 }
 
-export function billingStore() {
-  const sql = db();
-  sql.exec(`CREATE TABLE IF NOT EXISTS tenant_billing (
-    tenant_id TEXT PRIMARY KEY, customer_id TEXT UNIQUE NOT NULL,
-    subscription_id TEXT, subscription_status TEXT NOT NULL DEFAULT 'incomplete',
-    plan_tier TEXT, enterprise_until INTEGER NOT NULL DEFAULT 0, checkout_session_id TEXT);
-    CREATE TABLE IF NOT EXISTS billing_events (id TEXT PRIMARY KEY, processed_at INTEGER NOT NULL);
-    CREATE TABLE IF NOT EXISTS billing_invoices (
-      id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, status TEXT NOT NULL,
-      due_date INTEGER, created INTEGER NOT NULL, valid_until INTEGER NOT NULL DEFAULT 0,
-      amount_minor INTEGER NOT NULL DEFAULT 0, currency TEXT NOT NULL DEFAULT 'usd',
-      hosted_invoice_url TEXT, invoice_pdf_url TEXT,
-      settled_at INTEGER, period_start INTEGER, period_end INTEGER);
-    CREATE TABLE IF NOT EXISTS billing_operations (
-      id TEXT PRIMARY KEY, digest TEXT NOT NULL, result TEXT, created_at INTEGER NOT NULL);
-    CREATE TABLE IF NOT EXISTS billing_usage_events (
-      id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, units INTEGER NOT NULL DEFAULT 0,
-      recorded_at INTEGER NOT NULL, stripe_synced INTEGER NOT NULL DEFAULT 1,
-      cycle TEXT NOT NULL DEFAULT '', operation_id TEXT NOT NULL DEFAULT '',
-      batch_quantity INTEGER NOT NULL DEFAULT 0);
-    CREATE INDEX IF NOT EXISTS idx_billing_usage_events_tenant_cycle
-      ON billing_usage_events (tenant_id, cycle, recorded_at);
-    CREATE INDEX IF NOT EXISTS idx_billing_usage_events_tenant_time
-      ON billing_usage_events (tenant_id, recorded_at DESC);
-    CREATE TABLE IF NOT EXISTS billing_quota_alerts (
-      tenant_id TEXT NOT NULL, threshold_percent INTEGER NOT NULL,
-      enabled INTEGER NOT NULL DEFAULT 1, channel TEXT NOT NULL DEFAULT 'email',
-      destination TEXT NOT NULL DEFAULT '', last_triggered_cycle TEXT, last_triggered_at INTEGER,
-      PRIMARY KEY (tenant_id, threshold_percent));
-    CREATE TABLE IF NOT EXISTS billing_quota_alert_deliveries (
-      idempotency_key TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, cycle TEXT NOT NULL,
-      threshold_percent INTEGER NOT NULL, channel TEXT NOT NULL, destination TEXT NOT NULL,
-      triggered_at INTEGER NOT NULL, UNIQUE (tenant_id, cycle, threshold_percent));`);
+export function billingStore(connection = db()) {
+  runSchemaInitOnce(connection, 'billing', sql => {
+    sql.exec(`CREATE TABLE IF NOT EXISTS tenant_billing (
+      tenant_id TEXT PRIMARY KEY, customer_id TEXT UNIQUE NOT NULL,
+      subscription_id TEXT, subscription_status TEXT NOT NULL DEFAULT 'incomplete',
+      plan_tier TEXT, enterprise_until INTEGER NOT NULL DEFAULT 0, checkout_session_id TEXT);
+      CREATE TABLE IF NOT EXISTS billing_events (id TEXT PRIMARY KEY, processed_at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS billing_invoices (
+        id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, status TEXT NOT NULL,
+        due_date INTEGER, created INTEGER NOT NULL, valid_until INTEGER NOT NULL DEFAULT 0,
+        amount_minor INTEGER NOT NULL DEFAULT 0, currency TEXT NOT NULL DEFAULT 'usd',
+        hosted_invoice_url TEXT, invoice_pdf_url TEXT,
+        settled_at INTEGER, period_start INTEGER, period_end INTEGER);
+      CREATE TABLE IF NOT EXISTS billing_operations (
+        id TEXT PRIMARY KEY, digest TEXT NOT NULL, result TEXT, created_at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS billing_usage_events (
+        id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, units INTEGER NOT NULL DEFAULT 0,
+        recorded_at INTEGER NOT NULL, stripe_synced INTEGER NOT NULL DEFAULT 1,
+        cycle TEXT NOT NULL DEFAULT '', operation_id TEXT NOT NULL DEFAULT '',
+        batch_quantity INTEGER NOT NULL DEFAULT 0);
+      CREATE INDEX IF NOT EXISTS idx_billing_usage_events_tenant_cycle
+        ON billing_usage_events (tenant_id, cycle, recorded_at);
+      CREATE INDEX IF NOT EXISTS idx_billing_usage_events_tenant_time
+        ON billing_usage_events (tenant_id, recorded_at DESC);
+      CREATE TABLE IF NOT EXISTS billing_quota_alerts (
+        tenant_id TEXT NOT NULL, threshold_percent INTEGER NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1, channel TEXT NOT NULL DEFAULT 'email',
+        destination TEXT NOT NULL DEFAULT '', last_triggered_cycle TEXT, last_triggered_at INTEGER,
+        PRIMARY KEY (tenant_id, threshold_percent));
+      CREATE TABLE IF NOT EXISTS billing_quota_alert_deliveries (
+        idempotency_key TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, cycle TEXT NOT NULL,
+        threshold_percent INTEGER NOT NULL, channel TEXT NOT NULL, destination TEXT NOT NULL,
+        triggered_at INTEGER NOT NULL, UNIQUE (tenant_id, cycle, threshold_percent));`);
 
-  const invCols = new Set(sql.prepare('PRAGMA table_info(billing_invoices)').all().map(c => c.name));
-  if (!invCols.has('amount_minor')) sql.exec('ALTER TABLE billing_invoices ADD COLUMN amount_minor INTEGER NOT NULL DEFAULT 0');
-  if (!invCols.has('currency')) sql.exec("ALTER TABLE billing_invoices ADD COLUMN currency TEXT NOT NULL DEFAULT 'usd'");
-  if (!invCols.has('hosted_invoice_url')) sql.exec('ALTER TABLE billing_invoices ADD COLUMN hosted_invoice_url TEXT');
-  if (!invCols.has('invoice_pdf_url')) sql.exec('ALTER TABLE billing_invoices ADD COLUMN invoice_pdf_url TEXT');
-  if (!invCols.has('settled_at')) sql.exec('ALTER TABLE billing_invoices ADD COLUMN settled_at INTEGER');
-  if (!invCols.has('period_start')) sql.exec('ALTER TABLE billing_invoices ADD COLUMN period_start INTEGER');
-  if (!invCols.has('period_end')) sql.exec('ALTER TABLE billing_invoices ADD COLUMN period_end INTEGER');
+    const invCols = new Set(sql.prepare('PRAGMA table_info(billing_invoices)').all().map(c => c.name));
+    if (!invCols.has('amount_minor')) sql.exec('ALTER TABLE billing_invoices ADD COLUMN amount_minor INTEGER NOT NULL DEFAULT 0');
+    if (!invCols.has('currency')) sql.exec("ALTER TABLE billing_invoices ADD COLUMN currency TEXT NOT NULL DEFAULT 'usd'");
+    if (!invCols.has('hosted_invoice_url')) sql.exec('ALTER TABLE billing_invoices ADD COLUMN hosted_invoice_url TEXT');
+    if (!invCols.has('invoice_pdf_url')) sql.exec('ALTER TABLE billing_invoices ADD COLUMN invoice_pdf_url TEXT');
+    if (!invCols.has('settled_at')) sql.exec('ALTER TABLE billing_invoices ADD COLUMN settled_at INTEGER');
+    if (!invCols.has('period_start')) sql.exec('ALTER TABLE billing_invoices ADD COLUMN period_start INTEGER');
+    if (!invCols.has('period_end')) sql.exec('ALTER TABLE billing_invoices ADD COLUMN period_end INTEGER');
 
-  const usageCols = new Set(sql.prepare('PRAGMA table_info(billing_usage_events)').all().map(c => c.name));
-  if (!usageCols.has('units')) sql.exec('ALTER TABLE billing_usage_events ADD COLUMN units INTEGER NOT NULL DEFAULT 0');
-  if (!usageCols.has('stripe_synced')) sql.exec('ALTER TABLE billing_usage_events ADD COLUMN stripe_synced INTEGER NOT NULL DEFAULT 1');
-  if (!usageCols.has('cycle')) sql.exec("ALTER TABLE billing_usage_events ADD COLUMN cycle TEXT NOT NULL DEFAULT ''");
-  if (!usageCols.has('operation_id')) sql.exec("ALTER TABLE billing_usage_events ADD COLUMN operation_id TEXT NOT NULL DEFAULT ''");
-  if (!usageCols.has('batch_quantity')) sql.exec('ALTER TABLE billing_usage_events ADD COLUMN batch_quantity INTEGER NOT NULL DEFAULT 0');
+    const usageCols = new Set(sql.prepare('PRAGMA table_info(billing_usage_events)').all().map(c => c.name));
+    if (!usageCols.has('units')) sql.exec('ALTER TABLE billing_usage_events ADD COLUMN units INTEGER NOT NULL DEFAULT 0');
+    if (!usageCols.has('stripe_synced')) sql.exec('ALTER TABLE billing_usage_events ADD COLUMN stripe_synced INTEGER NOT NULL DEFAULT 1');
+    if (!usageCols.has('cycle')) sql.exec("ALTER TABLE billing_usage_events ADD COLUMN cycle TEXT NOT NULL DEFAULT ''");
+    if (!usageCols.has('operation_id')) sql.exec("ALTER TABLE billing_usage_events ADD COLUMN operation_id TEXT NOT NULL DEFAULT ''");
+    if (!usageCols.has('batch_quantity')) sql.exec('ALTER TABLE billing_usage_events ADD COLUMN batch_quantity INTEGER NOT NULL DEFAULT 0');
+  });
 
-  return sql;
+  return connection;
 }
 
 export function isBillingEnforced() {
