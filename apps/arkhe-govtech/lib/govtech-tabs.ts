@@ -226,6 +226,13 @@ export const GOV_MAX_SOURCE_BYTES = 16777216;
 export const GOV_MAX_PEM_BYTES = 16384;
 export const GOV_MAX_BUNDLE_BYTES = 8 * 1024 * 1024;
 
+export const GOV_EMPTY_SOURCE_ERROR =
+  'O arquivo-fonte está vazio. Selecione um documento válido de até 16 MiB.';
+export const GOV_EMPTY_PEM_ERROR =
+  'O arquivo de chave PEM está vazio. Selecione uma chave válida de até 16 KiB.';
+export const GOV_EMPTY_BUNDLE_ERROR =
+  'Arquivo JSON vazio. Selecione um pacote de evidências válido.';
+
 /**
  * Contrato de estados, limites e acessibilidade do verificador offline
  * (`public/govtech/offline.html`).
@@ -274,6 +281,9 @@ export async function readGovSourceDigest(
   file: GovSourceFileInput,
   hashBytes: (bytes: ArrayBuffer) => Promise<string> = defaultSha256Hex,
 ): Promise<string> {
+  if (!Number.isFinite(file.size) || file.size <= 0) {
+    throw new Error(GOV_EMPTY_SOURCE_ERROR);
+  }
   if (file.size > GOV_MAX_SOURCE_BYTES) {
     throw new Error('Fonte maior que 16 MiB.');
   }
@@ -281,6 +291,9 @@ export async function readGovSourceDigest(
 }
 
 export async function readGovSigningPem(file: GovPemFileInput): Promise<string> {
+  if (!Number.isFinite(file.size) || file.size <= 0) {
+    throw new Error(GOV_EMPTY_PEM_ERROR);
+  }
   if (file.size > GOV_MAX_PEM_BYTES) {
     throw new Error('Arquivo de chave muito grande.');
   }
@@ -290,6 +303,9 @@ export async function readGovSigningPem(file: GovPemFileInput): Promise<string> 
 export async function readGovVerifyBundle(
   file: GovVerifyBundleFileInput,
 ): Promise<Record<string, unknown>> {
+  if (!Number.isFinite(file.size) || file.size <= 0) {
+    throw new Error(GOV_EMPTY_BUNDLE_ERROR);
+  }
   if (file.size > GOV_MAX_BUNDLE_BYTES) {
     throw new Error('Arquivo maior que 8 MiB.');
   }

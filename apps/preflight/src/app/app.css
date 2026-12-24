@@ -1,9 +1,14 @@
-[data-testid='top-error-banner'] {
-  position: fixed;
-  top: 5rem;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 50;
-  width: calc(100% - 2rem);
-  max-width: 56rem;
+.preflight-sticky-header {
+  position: static;
+}
+
+@media (min-height: 500px) and (min-width: 640px) {
+  .preflight-sticky-header {
+    position: sticky;
+    top: 0;
+  }
+}
+
+#preflight-main {
+  scroll-padding-top: 5.5rem;
 }

@@ -924,30 +924,147 @@ pub(crate) fn post_json_authenticated(
     post_json_with_config(endpoint, body, auth.as_ref(), None)
 }
 
+const DEFAULT_ETH_RPC_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+struct ParsedEthEndpoint {
+    secure: bool,
+    connect_host: String,
+    tls_domain: String,
+    host_header: String,
+    port: u16,
+    path_and_query: String,
+}
+
+fn is_forbidden_link_local_or_metadata_ip(host: &str) -> bool {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_link_local(),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            let segs = v6.segments();
+            if (segs[0] & 0xffc0) == 0xfe80 {
+                return true;
+            }
+            let is_v4_embedded = segs[0] == 0
+                && segs[1] == 0
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && (segs[5] == 0xffff || segs[5] == 0);
+            is_v4_embedded && (segs[6] >> 8) == 169 && (segs[6] & 0xff) == 254
+        }
+        Err(_) => false,
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(std::net::IpAddr::V6(v6)) => v6.is_loopback(),
+        Err(_) => false,
+    }
+}
+
+fn parse_and_validate_eth_endpoint(endpoint: &str) -> Result<ParsedEthEndpoint, ChainError> {
+    let trimmed = endpoint.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\r')
+        || trimmed.contains('\n')
+        || trimmed.contains('\0')
+    {
+        return Err(ChainError::RpcUnavailable);
+    }
+    let parsed = reqwest::Url::parse(trimmed).map_err(|_| ChainError::RpcUnavailable)?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ChainError::RpcUnavailable);
+    }
+    let scheme = parsed.scheme();
+    let secure = match scheme {
+        "https" => true,
+        "http" => false,
+        _ => return Err(ChainError::RpcUnavailable),
+    };
+    let host_str = parsed.host_str().ok_or(ChainError::RpcUnavailable)?;
+    if is_forbidden_link_local_or_metadata_ip(host_str) {
+        return Err(ChainError::RpcUnavailable);
+    }
+    if !secure && !is_loopback_host(host_str) {
+        return Err(ChainError::RpcUnavailable);
+    }
+    let port = parsed
+        .port_or_known_default()
+        .ok_or(ChainError::RpcUnavailable)?;
+    let bare_host = host_str
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host_str);
+    let host_header = match parsed.port() {
+        Some(explicit_port) => format!("{host_str}:{explicit_port}"),
+        None => host_str.to_string(),
+    };
+    let path_and_query = match parsed.query() {
+        Some(query) => format!("{}?{query}", parsed.path()),
+        None => parsed.path().to_string(),
+    };
+    Ok(ParsedEthEndpoint {
+        secure,
+        connect_host: bare_host.to_string(),
+        tls_domain: bare_host.to_string(),
+        host_header,
+        port,
+        path_and_query,
+    })
+}
+
 pub(crate) fn post_json_with_config(
     endpoint: &str,
     body: &str,
     auth: Option<&RpcAuth>,
     custom_root_ca_pem: Option<&[u8]>,
 ) -> Result<String, ChainError> {
-    let (secure, rest) = if let Some(rest) = endpoint.strip_prefix("https://") {
-        (true, rest)
-    } else if let Some(rest) = endpoint.strip_prefix("http://") {
-        (false, rest)
-    } else {
-        return Err(ChainError::RpcUnavailable);
-    };
+    let parsed = parse_and_validate_eth_endpoint(endpoint)?;
     let auth_header = match auth {
         Some(cfg) => cfg.format_header_line()?,
         None => String::new(),
     };
-    let (host_port, path) = rest.split_once('/').unwrap_or((rest, ""));
-    let (host, port) = host_port
-        .split_once(':')
-        .unwrap_or((host_port, if secure { "443" } else { "80" }));
-    let port: u16 = port.parse().map_err(|_| ChainError::RpcUnavailable)?;
-    let mut stream =
-        std::net::TcpStream::connect((host, port)).map_err(|_| ChainError::RpcUnavailable)?;
+    let addrs: Vec<std::net::SocketAddr> =
+        std::net::ToSocketAddrs::to_socket_addrs(&(parsed.connect_host.as_str(), parsed.port))
+            .map_err(|_| ChainError::RpcUnavailable)?
+            .collect();
+    if addrs.is_empty() {
+        return Err(ChainError::RpcUnavailable);
+    }
+    let mut connected = None;
+    let mut saw_timeout = false;
+    for addr in addrs {
+        if is_forbidden_link_local_or_metadata_ip(&addr.ip().to_string()) {
+            return Err(ChainError::RpcUnavailable);
+        }
+        match std::net::TcpStream::connect_timeout(&addr, DEFAULT_ETH_RPC_CONNECT_TIMEOUT) {
+            Ok(stream) => {
+                connected = Some(stream);
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
+                saw_timeout = true;
+            }
+            Err(_) => {}
+        }
+    }
+    let mut stream = connected.ok_or(if saw_timeout {
+        ChainError::RpcTimeout
+    } else {
+        ChainError::RpcUnavailable
+    })?;
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(5)))
         .map_err(|_| ChainError::RpcTimeout)?;
@@ -955,10 +1072,12 @@ pub(crate) fn post_json_with_config(
         .set_write_timeout(Some(std::time::Duration::from_secs(5)))
         .map_err(|_| ChainError::RpcTimeout)?;
     let request = format!(
-        "POST /{path} HTTP/1.1\r\nHost: {host_port}\r\n{auth_header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST {} HTTP/1.1\r\nHost: {}\r\n{auth_header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        parsed.path_and_query,
+        parsed.host_header,
         body.len()
     );
-    let raw = if secure {
+    let raw = if parsed.secure {
         let mut builder = native_tls::TlsConnector::builder();
         if let Some(ca_bytes) = custom_root_ca_pem {
             let cert = native_tls::Certificate::from_pem(ca_bytes)
@@ -968,7 +1087,7 @@ pub(crate) fn post_json_with_config(
         }
         let connector = builder.build().map_err(|_| ChainError::RpcUnavailable)?;
         let mut tls = connector
-            .connect(host, stream)
+            .connect(&parsed.tls_domain, stream)
             .map_err(|_| ChainError::RpcUnavailable)?;
         read_response(&mut tls, &request)?
     } else {
@@ -1030,6 +1149,7 @@ fn take_body(buf: &[u8]) -> Result<Option<Vec<u8>>, ChainError> {
         return decode_chunked(payload);
     }
     match content_length(head) {
+        Some(len) if len > RPC_BODY_LIMIT => Err(ChainError::RpcUnavailable),
         Some(len) if payload.len() >= len => Ok(Some(payload[..len].to_vec())),
         Some(_) => Ok(None),
         None => Ok(None),
@@ -1652,5 +1772,112 @@ mod tests {
                 .unwrap_err(),
             ChainError::EthereumProof("storage_value_mismatch")
         );
+    }
+
+    #[test]
+    fn post_json_with_config_fails_closed_on_unsafe_endpoint_redirect_and_oversized_body() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        // 1. Rejeita endpoints inseguros antes de qualquer conexão TCP.
+        for bad_endpoint in [
+            "http://rpc.example.com:8545",
+            "https://user:pass@rpc.example.com",
+            "http://169.254.169.254/latest/meta-data",
+            "https://169.254.169.254",
+            "http://[fe80::1]:8545",
+            "http://[::ffff:169.254.169.254]:8545",
+            "http://127.0.0.1:8545/path\r\nX-Injected: 1",
+            "ftp://127.0.0.1:8545",
+        ] {
+            assert!(
+                parse_and_validate_eth_endpoint(bad_endpoint).is_err(),
+                "parse_and_validate_eth_endpoint deve rejeitar URL insegura: {bad_endpoint}"
+            );
+            assert_eq!(
+                post_json_with_config(bad_endpoint, "{}", None, None),
+                Err(ChainError::RpcUnavailable),
+                "post_json_with_config deve rejeitar URL insegura: {bad_endpoint}"
+            );
+        }
+
+        // 2. Rejeita redirecionamento HTTP 302 sem seguir para outro servidor.
+        let evil_listener = TcpListener::bind("127.0.0.1:0").expect("bind evil listener");
+        let evil_addr = evil_listener.local_addr().expect("evil local addr");
+        let evil_hit = Arc::new(AtomicUsize::new(0));
+        let evil_hit_bg = Arc::clone(&evil_hit);
+        let evil_handle = std::thread::spawn(move || {
+            let _ = evil_listener.set_nonblocking(true);
+            let deadline = std::time::Instant::now() + Duration::from_millis(300);
+            while std::time::Instant::now() < deadline {
+                if let Ok((mut stream, _)) = evil_listener.accept() {
+                    evil_hit_bg.fetch_add(1, Ordering::SeqCst);
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    );
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").expect("bind redirect listener");
+        let redirect_addr = redirect_listener.local_addr().expect("redirect local addr");
+        let redirect_handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = redirect_listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{evil_addr}/hijack\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        assert_eq!(
+            post_json_with_config(&format!("http://{redirect_addr}"), "{}", None, None),
+            Err(ChainError::RpcUnavailable)
+        );
+        redirect_handle.join().expect("join redirect server");
+        evil_handle.join().expect("join evil server");
+        assert_eq!(
+            evil_hit.load(Ordering::SeqCst),
+            0,
+            "post_json_with_config não pode seguir redirecionamento 302"
+        );
+
+        // 3. Rejeita resposta com Content-Length acima de RPC_BODY_LIMIT.
+        let big_listener = TcpListener::bind("127.0.0.1:0").expect("bind big listener");
+        let big_addr = big_listener.local_addr().expect("big local addr");
+        let big_handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = big_listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let oversized = RPC_BODY_LIMIT + 128;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {oversized}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let chunk = vec![b' '; 64 * 1024];
+                let mut remaining = oversized;
+                while remaining > 0 {
+                    let n = remaining.min(chunk.len());
+                    if stream.write_all(&chunk[..n]).is_err() {
+                        break;
+                    }
+                    remaining -= n;
+                }
+            }
+        });
+
+        assert_eq!(
+            post_json_with_config(&format!("http://{big_addr}"), "{}", None, None),
+            Err(ChainError::RpcUnavailable),
+            "resposta acima de RPC_BODY_LIMIT deve falhar fechado"
+        );
+        let _ = big_handle.join();
     }
 }

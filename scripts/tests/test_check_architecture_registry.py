@@ -1878,6 +1878,14 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
             "cognition/arkhe-runtime/arkhe_runtime/eval_harness/agent_suite_50.py",
             rule.allowed_paths,
         )
+        self.assertIn(
+            "cognition/arkhe-runtime/arkhe_runtime/eval_harness/asm_claim_registry.py",
+            rule.allowed_paths,
+        )
+        self.assertIn(
+            "cognition/arkhe-runtime/arkhe_runtime/eval_harness/trajectory_claim_registry.py",
+            rule.allowed_paths,
+        )
 
     def test_arkhe_runtime_client_pin_below_min_rev_fails_closed(self) -> None:
         """Garante que pino Git obsoleto de arkhe-runtime-client (7d6ab1e68) falha fechado."""
