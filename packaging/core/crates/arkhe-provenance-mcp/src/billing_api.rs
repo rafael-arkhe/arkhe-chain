@@ -1788,9 +1788,9 @@ mod tests {
                 get(move || {
                     let body = payload_get.clone();
                     async move {
-                        let stream = futures_util::stream::iter(vec![
-                            Ok::<_, std::io::Error>(axum::body::Bytes::from(body)),
-                        ]);
+                        let stream = futures_util::stream::iter(vec![Ok::<_, std::io::Error>(
+                            axum::body::Bytes::from(body),
+                        )]);
                         (StatusCode::OK, Body::from_stream(stream))
                     }
                 }),
