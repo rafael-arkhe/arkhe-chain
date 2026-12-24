@@ -1996,6 +1996,170 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
             )
             self.assertEqual(ok_errors, [], msg=ok_errors)
 
+    def test_arkhe_verify_primitives_and_mmr_stale_pins_fail_closed(self) -> None:
+        """Garante que pinos obsoletos de arkhe-verify-primitives e arkhe-mmr falham fechados."""
+        stale_vp_rev = "2d1914b171e7f4c35577c5a613db581d6b3117a4"
+        canonical_vp_rev = "598d2d0e07026c1dd8366a9ded7a108b904367fb"
+        stale_mmr_rev = "f7652ad735218d38e2cc32b5612381c223e03983"
+        canonical_mmr_rev = "19278761d4f84f319fc48601d936894675e31edc"
+
+        registry = check_architecture_registry.load_registry(REGISTRY_PATH)
+
+        # 1. Contrato em architecture-registry.toml: falha imediatamente se removido ou revertido.
+        self.assertIn("arkhe-verify-primitives", registry["reserved_crates"])
+        vp_spec = registry["reserved_crates"]["arkhe-verify-primitives"]
+        self.assertEqual(vp_spec["owner_repo"], "rafael-arkhe/arkhe")
+        self.assertEqual(
+            vp_spec["canonical_path"], "safe-core-monorepo/crates/arkhe-verify-primitives"
+        )
+        self.assertEqual(vp_spec["min_rev"], canonical_vp_rev)
+
+        self.assertIn("arkhe-mmr", registry["reserved_crates"])
+        mmr_spec = registry["reserved_crates"]["arkhe-mmr"]
+        self.assertEqual(mmr_spec["owner_repo"], "rafael-arkhe/arkhe")
+        self.assertEqual(mmr_spec["canonical_path"], "safe-core-monorepo/crates/arkhe-mmr")
+        self.assertEqual(mmr_spec["min_rev"], canonical_mmr_rev)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            sat_root = tmp_path / "arkhe-solana"
+            attest_dir = sat_root / "crates/arkhe-attestation"
+            billing_dir = sat_root / "crates/arkhe-solana-billing"
+            attest_dir.mkdir(parents=True)
+            billing_dir.mkdir(parents=True)
+
+            attest_manifest = attest_dir / "Cargo.toml"
+            billing_manifest = billing_dir / "Cargo.toml"
+            attest_manifest.write_text(
+                '[package]\nname = "arkhe-attestation"\nversion = "0.1.0"\n\n'
+                "[dependencies]\n"
+                'arkhe-mmr = { version = "0.3.0", git = "https://github.com/rafael-arkhe/arkhe", '
+                f'rev = "{stale_mmr_rev}" }}\n'
+                'arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", '
+                f'rev = "{stale_vp_rev}", features = ["ml-dsa-65"] }}\n',
+                encoding="utf-8",
+            )
+            billing_manifest.write_text(
+                '[package]\nname = "arkhe-solana-billing"\nversion = "0.1.0"\n\n'
+                "[dependencies]\n"
+                'arkhe-mmr = { version = "0.3.0", git = "https://github.com/rafael-arkhe/arkhe", '
+                f'rev = "{stale_mmr_rev}" }}\n',
+                encoding="utf-8",
+            )
+
+            sibling_arkhe = ROOT.parent / "arkhe"
+            has_real_arkhe = (sibling_arkhe / ".git").exists()
+            if has_real_arkhe:
+                arkhe_root = sibling_arkhe
+            else:
+                arkhe_root = tmp_path / "arkhe-stub"
+                arkhe_root.mkdir()
+                subprocess.run(
+                    ["git", "-C", str(arkhe_root), "init", "-b", "main"],
+                    check=True,
+                    capture_output=True,
+                )
+
+            # 2. Executa check_architecture_registry.py via CLI contra o satélite sintético.
+            proc_stale = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT_PATH),
+                    "--registry",
+                    str(REGISTRY_PATH),
+                    "--repo-root",
+                    str(sat_root),
+                    "--repo",
+                    "rafael-arkhe/arkhe-solana",
+                    "--compare-repo",
+                    f"rafael-arkhe/arkhe={arkhe_root}",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_stale.returncode, 1, msg=proc_stale.stdout + proc_stale.stderr)
+            self.assertIn(
+                "pino Git obsoleto de crate reservado 'arkhe-verify-primitives'",
+                proc_stale.stderr,
+            )
+            self.assertIn(
+                f"rev={stale_vp_rev} < min_rev={canonical_vp_rev}",
+                proc_stale.stderr,
+            )
+            self.assertIn(
+                "pino Git obsoleto de crate reservado 'arkhe-mmr'",
+                proc_stale.stderr,
+            )
+            self.assertIn(
+                f"rev={stale_mmr_rev} < min_rev={canonical_mmr_rev}",
+                proc_stale.stderr,
+            )
+
+            # 3. Valida todos os 3 pinos obsoletos diretamente via validate_reserved_crate_min_rev_pins.
+            stale_errors = check_architecture_registry.validate_reserved_crate_min_rev_pins(
+                sat_root,
+                "rafael-arkhe/arkhe-solana",
+                registry,
+                known_repo_roots={"rafael-arkhe/arkhe": arkhe_root},
+            )
+            self.assertTrue(
+                any(
+                    "crates/arkhe-attestation/Cargo.toml" in err
+                    and "'arkhe-verify-primitives'" in err
+                    and stale_vp_rev in err
+                    and canonical_vp_rev in err
+                    for err in stale_errors
+                ),
+                msg=stale_errors,
+            )
+            self.assertTrue(
+                any(
+                    "crates/arkhe-attestation/Cargo.toml" in err
+                    and "'arkhe-mmr'" in err
+                    and stale_mmr_rev in err
+                    and canonical_mmr_rev in err
+                    for err in stale_errors
+                ),
+                msg=stale_errors,
+            )
+            self.assertTrue(
+                any(
+                    "crates/arkhe-solana-billing/Cargo.toml" in err
+                    and "'arkhe-mmr'" in err
+                    and stale_mmr_rev in err
+                    and canonical_mmr_rev in err
+                    for err in stale_errors
+                ),
+                msg=stale_errors,
+            )
+
+            # 4. Quando o clone irmão de rafael-arkhe/arkhe está presente, valida que os pinos convergidos passam.
+            if has_real_arkhe:
+                attest_manifest.write_text(
+                    '[package]\nname = "arkhe-attestation"\nversion = "0.1.0"\n\n'
+                    "[dependencies]\n"
+                    'arkhe-mmr = { version = "0.3.0", git = "https://github.com/rafael-arkhe/arkhe", '
+                    f'rev = "{canonical_mmr_rev}" }}\n'
+                    'arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", '
+                    f'rev = "{canonical_vp_rev}", features = ["ml-dsa-65"] }}\n',
+                    encoding="utf-8",
+                )
+                billing_manifest.write_text(
+                    '[package]\nname = "arkhe-solana-billing"\nversion = "0.1.0"\n\n'
+                    "[dependencies]\n"
+                    'arkhe-mmr = { version = "0.3.0", git = "https://github.com/rafael-arkhe/arkhe", '
+                    f'rev = "{canonical_mmr_rev}" }}\n',
+                    encoding="utf-8",
+                )
+                ok_errors = check_architecture_registry.validate_reserved_crate_min_rev_pins(
+                    sat_root,
+                    "rafael-arkhe/arkhe-solana",
+                    registry,
+                    known_repo_roots={"rafael-arkhe/arkhe": arkhe_root},
+                )
+                self.assertEqual(ok_errors, [], msg=ok_errors)
+
 
 def test_f1_f6_empirical_eval_modules_registered_canonically() -> None:
     """Ponto de entrada pytest para validação canônica dos módulos F1–F6."""

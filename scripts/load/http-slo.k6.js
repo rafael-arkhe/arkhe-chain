@@ -74,7 +74,7 @@ function hasAllZeroHexSignature(value) {
     return false;
   }
   for (const [key, propVal] of Object.entries(value)) {
-    if (/signature.*hex/i.test(key) && typeof propVal === 'string' && /^0+$/.test(propVal.trim())) {
+    if (/signature/i.test(key) && typeof propVal === 'string' && /^0+$/.test(propVal.trim())) {
       return true;
     }
     if (propVal && typeof propVal === 'object' && hasAllZeroHexSignature(propVal)) {

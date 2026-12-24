@@ -10,13 +10,15 @@ use arkhe_chain::{
 };
 use arkhe_custody::revocation::HttpRevocationFetcher;
 use arkhe_custody::service::{
-    build_health_registry, build_router_with_health, BitcoinRail, CustodyAppState, CustodyService,
-    HttpKmsCheckpointSigner, HttpTsaClient, LiveBitcoinRail, LiveRekorRail, RekorRail,
+    build_health_registry, build_router_with_health, validate_custody_service_url, BitcoinRail,
+    CustodyAppState, CustodyService, HttpKmsCheckpointSigner, HttpTsaClient, LiveBitcoinRail,
+    LiveRekorRail, RekorRail,
 };
 use arkhe_custody::store::PgCustodyStore;
 use arkhe_custody::worker::{AnchorWorker, AnchorWorkerConfig};
 use arkhe_verify_core::snapshot_checkpoint::SnapshotCheckpointTrust;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use std::io::Read as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -40,8 +42,6 @@ fn read_blocking_body_bounded(
     resp: &mut reqwest::blocking::Response,
     max_bytes: usize,
 ) -> Result<Vec<u8>, arkhe_chain::ChainError> {
-    use std::io::Read as _;
-
     if let Some(content_len) = resp.content_length() {
         if content_len > max_bytes as u64 {
             return Err(arkhe_chain::ChainError::RpcUnavailable);
@@ -69,6 +69,8 @@ impl RekorEntrySigner for HttpRekorKmsSigner {
         &self,
         artifact_sha256: &[u8; 32],
     ) -> Result<(String, String), arkhe_chain::ChainError> {
+        let validated_url = validate_custody_service_url(&self.endpoint)
+            .map_err(|_| arkhe_chain::ChainError::RpcUnavailable)?;
         let client = reqwest::blocking::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(REKOR_KMS_CONNECT_TIMEOUT)
@@ -76,7 +78,7 @@ impl RekorEntrySigner for HttpRekorKmsSigner {
             .build()
             .map_err(|_| arkhe_chain::ChainError::RpcUnavailable)?;
         let mut req = client
-            .post(&self.endpoint)
+            .post(validated_url)
             .bearer_auth(&self.bearer_token)
             .json(&serde_json::json!({
                 "key_id": self.key_id,

@@ -46,6 +46,9 @@ REQUIRED_THREAT_MODELS: tuple[str, ...] = (
 # e existir fisicamente no repositório (caminho + `::simbolo`).
 REQUIRED_SURFACE_ANCHORS: dict[str, tuple[str, ...]] = {
     "docs/security/THREAT-MODEL-API-RAG-HTTP.md": (
+        "ops/multicloud/charts/arkhe-service/templates/cilium-network-policy.yaml",
+        "ops/multicloud/charts/arkhe-service/templates/service-mesh-mtls.yaml",
+        "scripts/verify_charge_receipt_v1_h5.py::verify_receipt_dict",
         "integrations/arkhe-python-runtime/src/arkhe_serving_gateway/gateway.py::EgressDlpScanner",
         "integrations/arkhe-python-runtime/src/arkhe_serving_gateway/gateway.py::_TenantQuotaGuard",
         "cognition/arkhe-rag/src/retrieval.rs::TenantChaffGuard",
@@ -55,6 +58,7 @@ REQUIRED_SURFACE_ANCHORS: dict[str, tuple[str, ...]] = {
         "cognition/arkhe-runtime/arkhe_runtime/episodic_memory.py::evaluate_gov2_tripwires",
         "cognition/arkhe-runtime/arkhe_runtime/aaca_operational_seams.py::DefaultSeamS5ActionGateBinder",
         "cognition/arkhe-runtime/arkhe_runtime/operational_governance.py::AgiToAsiTransitionGate",
+        "cognition/arkhe-runtime/arkhe_runtime/self_modification.py::DefaultCorrigibilityPostEvaluator",
         "orchestration/arkhe-broker-daemon/src/temporal_guard.rs::DefaultTemporalReconciliationGuard",
     ),
     "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md": (
@@ -66,6 +70,8 @@ REQUIRED_SURFACE_ANCHORS: dict[str, tuple[str, ...]] = {
         "p2p/services/omninode/src/main.rs::OMNINODE_TRUSTED_AFIR_KEYS_HEX",
         "p2p/services/omninode/src/server.rs::parse_trusted_afir_keys_hex",
         "p2p/services/omninode/src/router_config.rs::OmniNodeRouterConfig",
+        "orchestration/arkhe-runtime/src/federation.rs::cascade_revoke_seam_s7_authorities",
+        "orchestration/arkhe-runtime/src/federation.rs::SeamS7RevocationSlaExceeded",
         "orchestration/arkhe-runtime/src/federation_wal.rs::WalSeamS7AuthorityStore",
         "integration/arkhe-federation-proto/src/lib.rs::PersistentHubClientRegistry",
         "ops/multicloud/policies/kubernetes.rego::container_runs_as_non_root",
@@ -85,6 +91,8 @@ REQUIRED_EXTERNAL_SURFACE_ANCHORS: dict[str, tuple[str, ...]] = {
         "quadratic-agi/arkhe-jules/crates/arkhe-jules-kernel/src/desktop_mcp.rs::DesktopSandboxPolicy",
         "quadratic-agi/packages/agi-core/src/agi_core/runtime_client.py::VisionGatewayClient",
         "quadratic-agi/packages/agi-core/src/agi_core/langgraph_contract.py::GovernanceMandate",
+        "quadratic-agi/packages/agi-core/src/agi_core/copilot/propose.py::ActionGateCopilotClient",
+        "quadratic-agi/packages/agi-core/src/agi_core/copilot/effect_ledger.py::SqliteProposalEffectLedger",
         "quadratic-agi/packages/agi-n1-stages/src/agi_n1_stages/model_registry.py::AibomDocument",
         "quadratic-agi/packages/agi-n1-stages/src/agi_n1_stages/model_registry.py::verify_aibom_document",
     ),
@@ -92,6 +100,8 @@ REQUIRED_EXTERNAL_SURFACE_ANCHORS: dict[str, tuple[str, ...]] = {
         "quadratic-agi/packages/agi-core/src/agi_core/receipt_kernel.py::WorkloadAttestedReceipt",
         "quadratic-agi/packages/agi-core/src/agi_core/receipt_kernel.py::verify_workload_receipt",
         "quadratic-agi/packages/arkhe-juno-relayer/src/arkhe_juno_relayer/transport.py::_validate_rpc_url",
+        "quadratic-agi/packages/arkhe-juno-relayer/src/arkhe_juno_relayer/juno_skill_mcp.py::HttpMcpTransport",
+        "quadratic-agi/packages/arkhe-juno-relayer/src/arkhe_juno_relayer/uni7_client.py::UrllibUni7HttpTransport",
         "quadratic-agi/tools/agievm_verifier/src/agievm_verifier/rpc.py::_validate_rpc_url",
         "quadratic-agi/arkhe-jules/crates/arkhe-jules-daemon/src/l10_quarantine.rs::PersistedWorkloadIdentityBinding",
     ),
