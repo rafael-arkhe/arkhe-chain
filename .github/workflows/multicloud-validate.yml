@@ -104,9 +104,11 @@ jobs:
             ops/solana-swap-firewall/docker-compose.yml \
             testnet/docker-compose.yml; do
             ARKHE_POSTGRES_PASSWORD=ci \
+            ARKHE_FEDERATION_POSTGRES_PASSWORD=ci \
             ARKHE_RUNTIME_DATABASE_URL=postgres://u:p@postgres/arkhe \
             ARKHE_API_TOKEN=ci \
             ARKHE_GRAFANA_PASSWORD=ci \
+            GRAFANA_ADMIN_PASSWORD=ci \
             ARKHE_SOLANA_SWAP_TOKEN=ci \
             docker compose -f "$compose_file" config -q
           done

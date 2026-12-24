@@ -5,6 +5,7 @@ services:
       dockerfile: ops/solana-swap-firewall/Dockerfile.gateway
     container_name: arkhe-solana-swap-gateway
     restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
     environment:
       ARKHE_SOLANA_SWAP_TOKEN: ${ARKHE_SOLANA_SWAP_TOKEN:?ARKHE_SOLANA_SWAP_TOKEN must be set}
       ZEROX_API_KEY: ${ZEROX_API_KEY:-}
@@ -43,6 +44,7 @@ services:
       dockerfile: apps/arkhe-intra/Dockerfile
     container_name: arkhe-intra-ui
     restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
     depends_on:
       solana-swap-gateway:
         condition: service_healthy
@@ -59,6 +61,7 @@ services:
     image: docker.io/otel/opentelemetry-collector-contrib:0.135.0
     container_name: arkhe-firewall-otel
     restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
     command: ["--config=/etc/otelcol/config.yaml"]
     mem_limit: 320m
     environment:
@@ -74,6 +77,7 @@ services:
     image: prom/prometheus:v3.2.1
     container_name: arkhe-firewall-prometheus
     restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
     command:
       - "--config.file=/etc/prometheus/prometheus.yml"
       - "--enable-feature=exemplar-storage"
@@ -96,11 +100,12 @@ services:
     image: grafana/grafana:11.5.2
     container_name: arkhe-firewall-grafana
     restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
     depends_on:
       - prometheus
     environment:
       GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
-      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-change-me-local-only}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Defina GRAFANA_ADMIN_PASSWORD para iniciar o Grafana}
       GF_AUTH_ANONYMOUS_ENABLED: "false"
     volumes:
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
