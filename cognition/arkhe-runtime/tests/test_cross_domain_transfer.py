@@ -14,6 +14,7 @@ from arkhe_runtime.eval_receipt import (
     canonical_json_bytes,
     generate_evaluator_keypair,
 )
+from arkhe_runtime.experiment_contract import ExperimentContractError, sha256_jcs_canonical
 from arkhe_runtime.transfer_contract import (
     TRANSFER_ATTESTATION_SIGNATURE_DOMAIN,
     TRANSFER_CONTRACT_VERSION,
@@ -29,6 +30,7 @@ from arkhe_runtime.transfer_contract import (
     TransferLesson,
     TransferLessonAttribution,
     TransferLessonType,
+    _canonical_json_sha256,
     canonical_prompt_digest,
     run_paired_contrast_suite,
 )
@@ -644,3 +646,75 @@ def test_insufficient_gain_seeds_or_same_domain_inv_fails_closed() -> None:
     assert verdict_same_domain.passed is False
     assert "inv_requires_cross_domain_target" in verdict_same_domain.rejection_reasons
     assert verdict_same_domain.global_agi_validated is False
+
+
+def test_transfer_contract_digest_enforces_utf8_nfc_jcs_and_rejects_nan() -> None:
+    """Digests de `TransferLesson` e `TransferGateVerdict` aplicam `UTF-8 -> NFC -> JCS` e rejeitam NaN/Inf."""
+    lesson_nfc = TransferLesson(
+        lesson_id="inv-caf\u00e9-01",
+        lesson_type=TransferLessonType.INV,
+        source_domain="symbolic_planning",
+        summary="Li\u00e7\u00e3o caf\u00e9 verificada por contraste pareado.",
+    )
+    lesson_nfd = TransferLesson(
+        lesson_id="inv-cafe\u0301-01",
+        lesson_type=TransferLessonType.INV,
+        source_domain="symbolic_planning",
+        summary="Lic\u0327a\u0303o cafe\u0301 verificada por contraste pareado.",
+    )
+
+    expected_lesson_digest = sha256_jcs_canonical(
+        {
+            "lesson_id": lesson_nfc.lesson_id,
+            "lesson_type": lesson_nfc.lesson_type.value,
+            "source_domain": lesson_nfc.source_domain,
+            "summary": lesson_nfc.summary,
+        }
+    )
+    assert lesson_nfc.content_digest == expected_lesson_digest
+    assert lesson_nfd.content_digest == lesson_nfc.content_digest
+
+    verdict_nfc = TransferGateVerdict(
+        status=TransferGateStatus.APPROVED_SCOPED,
+        passed=True,
+        accepted_lesson_ids=("inv-caf\u00e9-01",),
+        rejected_lesson_ids=(),
+        rejection_reasons=(),
+        inv_mean_delta=0.12,
+        dom_mean_delta=0.10,
+        overall_mean_delta=0.11,
+        paired_p_value=0.01,
+        evaluated_trial_count=10,
+        prompt_reengineering_detected=False,
+        confounded_detected=False,
+        self_reported_detected=False,
+        global_agi_validated=False,
+    )
+    verdict_nfd = TransferGateVerdict(
+        status=TransferGateStatus.APPROVED_SCOPED,
+        passed=True,
+        accepted_lesson_ids=("inv-cafe\u0301-01",),
+        rejected_lesson_ids=(),
+        rejection_reasons=(),
+        inv_mean_delta=0.12,
+        dom_mean_delta=0.10,
+        overall_mean_delta=0.11,
+        paired_p_value=0.01,
+        evaluated_trial_count=10,
+        prompt_reengineering_detected=False,
+        confounded_detected=False,
+        self_reported_detected=False,
+        global_agi_validated=False,
+    )
+    assert verdict_nfd.verdict_digest == verdict_nfc.verdict_digest
+
+    with pytest.raises(ExperimentContractError):
+        _canonical_json_sha256({"delta": float("nan")})
+    with pytest.raises(ExperimentContractError):
+        _canonical_json_sha256({"delta": float("inf")})
+    with pytest.raises(ExperimentContractError) as exc_collision:
+        _canonical_json_sha256({"caf\u00e9": 1, "cafe\u0301": 2})
+    assert exc_collision.value.reason == "jcs_nfc_key_collision"
+    with pytest.raises(ExperimentContractError) as exc_key:
+        _canonical_json_sha256({1: "nao-string"})  # type: ignore[dict-item]
+    assert exc_key.value.reason == "invalid_jcs_object_key"

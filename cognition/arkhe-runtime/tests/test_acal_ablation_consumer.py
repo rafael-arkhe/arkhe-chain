@@ -19,11 +19,13 @@ este teste consumidor falha obrigatoriamente.
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 from arkhe_runtime.acal_ablation_verdict import (
+    ACAL_ABLATION_DOMAIN,
     DEFAULT_MIN_ACAL_SEEDS,
     DEFAULT_MIN_OOD_FLOOR,
     AblationEvaluationConfig,
@@ -35,6 +37,8 @@ from arkhe_runtime.acal_ablation_verdict import (
     AblationVerdictEvaluatorProtocol,
     AcalMultiSeedEvaluator,
     AcalTauLabel,
+    SelfModelAcalCandidate,
+    _canonical_digest,
     evaluate_ablation_verdict,
     run_self_model_acal_ablation,
 )
@@ -46,6 +50,7 @@ from arkhe_runtime.agi_def_01_harness import (
     AgiDef01Verdict,
     evaluate_agi_def_01_with_f1_to_f6,
 )
+from arkhe_runtime.experiment_contract import ExperimentContractError, jcs_canonical_bytes
 from arkhe_runtime.self_model import SelfModel
 
 NOW = 1_760_200_000
@@ -288,3 +293,53 @@ def test_acal_ablation_rejects_insufficient_seeds_and_forged_verdicts() -> None:
     with pytest.raises(AblationVerdictContractError) as exc_ood:
         forged_pass.verify_fail_closed()
     assert exc_ood.value.reason == "forged_ood_pass_below_floor"
+
+
+def test_acal_ablation_digest_enforces_utf8_nfc_jcs_and_rejects_nan() -> None:
+    """Digest de `AblationVerdict` aplica `UTF-8 -> NFC -> JCS` com domínio e rejeita NaN/colisão NFC."""
+    evaluator = AcalMultiSeedEvaluator()
+    candidate = SelfModelAcalCandidate(model_factory=SelfModel, steps_per_seed=8)
+    seeds = (101, 108, 115, 122, 129)
+
+    verdict_nfc = evaluator.evaluate_candidate(
+        candidate,
+        seeds=seeds,
+        config=AblationEvaluationConfig(
+            protocol_id="acal-caf\u00e9-v1",
+            lesion_target="lesion_attention_schema+lesion_metacognition",
+        ),
+        ood_score=0.65,
+        budget_ratio=1.05,
+        external_replication_verified=False,
+    )
+    verdict_nfd = evaluator.evaluate_candidate(
+        candidate,
+        seeds=seeds,
+        config=AblationEvaluationConfig(
+            protocol_id="acal-cafe\u0301-v1",
+            lesion_target="lesion_attention_schema+lesion_metacognition",
+        ),
+        ood_score=0.65,
+        budget_ratio=1.05,
+        external_replication_verified=False,
+    )
+
+    expected_digest = hashlib.sha256(
+        ACAL_ABLATION_DOMAIN + jcs_canonical_bytes(verdict_nfc.to_canonical_dict())
+    ).hexdigest()
+    assert verdict_nfc.verdict_digest == expected_digest
+    assert verdict_nfd.verdict_digest == verdict_nfc.verdict_digest
+
+    with pytest.raises(ExperimentContractError):
+        _canonical_digest({"score": float("nan")})
+    with pytest.raises(ExperimentContractError):
+        _canonical_digest({"score": float("inf")})
+    with pytest.raises(ExperimentContractError) as exc_collision:
+        _canonical_digest({"caf\u00e9": 1, "cafe\u0301": 2})
+    assert exc_collision.value.reason == "jcs_nfc_key_collision"
+    with pytest.raises(ExperimentContractError) as exc_key:
+        _canonical_digest({1: "nao-string"})  # type: ignore[dict-item]
+    assert exc_key.value.reason == "invalid_jcs_object_key"
+    with pytest.raises(ExperimentContractError) as exc_type:
+        _canonical_digest({"invalido": object()})
+    assert exc_type.value.reason == "unsupported_jcs_value_type"
