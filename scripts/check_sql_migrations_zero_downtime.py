@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"
 
 DEFAULT_MIGRATIONS_DIR = ROOT / "apps/arkhe-ask/migrations"
 DEFAULT_MIGRATION_DIRS: tuple[str, ...] = (
@@ -160,11 +160,37 @@ HISTORICAL_MIGRATIONS_ALLOWLIST: frozenset[str] = (
 
 RULE_MISSING_LOCK_TIMEOUT = "MISSING_LOCK_TIMEOUT"
 RULE_NON_CONCURRENT_INDEX = "NON_CONCURRENT_INDEX"
+RULE_NON_CONCURRENT_DROP_INDEX = "NON_CONCURRENT_DROP_INDEX"
 RULE_BLOCKING_CREATE_INDEX = RULE_NON_CONCURRENT_INDEX
 RULE_BLOCKING_ADD_CONSTRAINT = "BLOCKING_ADD_CONSTRAINT"
 RULE_UNSAFE_ADD_NOT_NULL = "UNSAFE_ADD_NOT_NULL"
+RULE_BLOCKING_SET_NOT_NULL = "BLOCKING_SET_NOT_NULL"
+RULE_BLOCKING_ALTER_COLUMN_TYPE = "BLOCKING_ALTER_COLUMN_TYPE"
 RULE_UNPAGINATED_UPDATE = "UNPAGINATED_UPDATE"
 RULE_DUPLICATE_INDEX_DEFINITION = "DUPLICATE_INDEX_DEFINITION"
+RULE_UNKNOWN_ALLOW_PRAGMA = "UNKNOWN_ALLOW_PRAGMA"
+RULE_MISSING_MIGRATIONS_DIR = "MISSING_MIGRATIONS_DIR"
+
+KNOWN_RULES: frozenset[str] = frozenset(
+    {
+        RULE_MISSING_LOCK_TIMEOUT,
+        RULE_NON_CONCURRENT_INDEX,
+        RULE_NON_CONCURRENT_DROP_INDEX,
+        RULE_BLOCKING_ADD_CONSTRAINT,
+        RULE_UNSAFE_ADD_NOT_NULL,
+        RULE_BLOCKING_SET_NOT_NULL,
+        RULE_BLOCKING_ALTER_COLUMN_TYPE,
+        RULE_UNPAGINATED_UPDATE,
+        RULE_DUPLICATE_INDEX_DEFINITION,
+        RULE_UNKNOWN_ALLOW_PRAGMA,
+        RULE_MISSING_MIGRATIONS_DIR,
+    }
+)
+RULE_ENUM: frozenset[str] = KNOWN_RULES
+
+LEGACY_RULE_ALIASES: dict[str, str] = {
+    "BLOCKING_CREATE_INDEX": RULE_NON_CONCURRENT_INDEX,
+}
 
 ALLOW_PRAGMA_RE = re.compile(r"--\s*zero-downtime-allow:\s*([A-Z0-9_]+)", re.IGNORECASE)
 SET_LOCK_TIMEOUT_RE = re.compile(
@@ -258,6 +284,11 @@ class LintReport:
             "allowlisted_files": self.allowlisted_files,
             "violations": [v.to_dict() for v in self.violations],
         }
+
+
+def canonical_json(payload: Any) -> str:
+    """Serializa payload em JSON determinístico (UTF-8 -> NFC -> sort_keys=True)."""
+    return json.dumps(payload, indent=2, ensure_ascii=False)
 
 
 def _allowed_rules(raw_sql: str) -> set[str]:
