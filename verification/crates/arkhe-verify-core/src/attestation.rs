@@ -384,6 +384,7 @@ pub fn verify_mldsa65_pinned(
 /// e assinatura híbrida Ed25519 + ML-DSA-65 (`ed25519_public_key`, `ed25519_signature`,
 /// `mldsa65_public_key`, `mldsa65_signature`), preservando o resumo canônico do payload base.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AttestationRecord {
     pub name: String,
     pub item_count: u64,
