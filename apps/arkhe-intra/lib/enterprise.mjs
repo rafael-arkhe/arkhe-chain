@@ -23,6 +23,7 @@ import { normalizeNowMs, purgeExpiredRecords } from './lgpd-retention.mjs';
 export const ENTERPRISE_TTL_MS = 15 * 60 * 1000;
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const initializedEnterpriseConnections = new WeakSet();
 /**
  * Contrato de inicialização idempotente de schema por conexão SQLite:
  * - Executa DDL (`CREATE TABLE`/`TRIGGER`/`INDEX`) apenas uma vez por instância
@@ -32,6 +33,7 @@ const hash = value => createHash('sha256').update(JSON.stringify(value)).digest(
  * @param {import('node:sqlite').DatabaseSync} [connection]
  */
 export function tables(connection = db()) {
+  if (initializedEnterpriseConnections.has(connection)) return;
   connection.exec(`CREATE TABLE IF NOT EXISTS enterprise_profile(id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL);
     CREATE TRIGGER IF NOT EXISTS enterprise_profile_immutable_update BEFORE UPDATE ON enterprise_profile BEGIN SELECT RAISE(ABORT,'immutable enterprise profile'); END;
     CREATE TRIGGER IF NOT EXISTS enterprise_profile_immutable_delete BEFORE DELETE ON enterprise_profile BEGIN SELECT RAISE(ABORT,'immutable enterprise profile'); END;
@@ -42,6 +44,7 @@ export function tables(connection = db()) {
     CREATE INDEX IF NOT EXISTS enterprise_previews_expiry ON enterprise_previews(expires);
     CREATE TABLE IF NOT EXISTS enterprise_representation_challenges(user_id TEXT PRIMARY KEY, id TEXT NOT NULL, statement TEXT NOT NULL, expires INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS enterprise_representation_challenges_expiry ON enterprise_representation_challenges(expires);`);
+  if (!connection.isTransaction) initializedEnterpriseConnections.add(connection);
 }
 /**
  * Expurga deterministicamente registros vencidos nas tabelas mutáveis do fluxo Enterprise

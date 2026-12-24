@@ -1286,12 +1286,7 @@ export function createDeterministicRoleplayN1Evaluator() {
 
 const requireOwner = user => demand(user?.role === 'owner', 403, 'O roleplay verificável pré-fila N1 exige credencial de governança.');
 
-function ensureColumn(connection, table, column, definition) {
-  const cols = connection.prepare(`PRAGMA table_info('${table}')`).all().map(row => row.name);
-  if (!cols.includes(column)) {
-    connection.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition};`);
-  }
-}
+const initializedRoleplayConnections = new WeakSet();
 
 /**
  * Contrato de inicialização idempotente de schema por conexão SQLite:
@@ -1303,6 +1298,7 @@ function ensureColumn(connection, table, column, definition) {
  * @param {import('node:sqlite').DatabaseSync} [connection]
  */
 export function roleplayTables(connection = db()) {
+  if (initializedRoleplayConnections.has(connection)) return;
   connection.exec(`
     CREATE TABLE IF NOT EXISTS roleplay_n1_manifests(
       id TEXT PRIMARY KEY,
@@ -1341,18 +1337,47 @@ export function roleplayTables(connection = db()) {
     CREATE TRIGGER IF NOT EXISTS no_roleplay_verification_delete BEFORE DELETE ON roleplay_n1_verification_events BEGIN SELECT RAISE(ABORT,'immutable'); END;
   `);
 
-  // Migração idempotente para bases criadas antes da adição de colunas indexadas
-  ensureColumn(connection, 'roleplay_n1_manifests', 'scenario_id', "TEXT NOT NULL DEFAULT ''");
-  ensureColumn(connection, 'roleplay_n1_manifests', 'created_at', "TEXT NOT NULL DEFAULT ''");
-  ensureColumn(connection, 'roleplay_n1_receipts', 'chain_seq', 'INTEGER NOT NULL DEFAULT 1');
-  ensureColumn(connection, 'roleplay_n1_receipts', 'prev_receipt_digest', "TEXT NOT NULL DEFAULT ''");
-  ensureColumn(connection, 'roleplay_n1_receipts', 'receipt_digest', "TEXT NOT NULL DEFAULT ''");
-  ensureColumn(connection, 'roleplay_n1_receipts', 'chain_hash', "TEXT NOT NULL DEFAULT ''");
-  ensureColumn(connection, 'roleplay_n1_receipts', 'candidate_id', "TEXT NOT NULL DEFAULT ''");
-  ensureColumn(connection, 'roleplay_n1_receipts', 'verdict', "TEXT NOT NULL DEFAULT ''");
-  ensureColumn(connection, 'roleplay_n1_receipts', 'safety_veto', 'INTEGER NOT NULL DEFAULT 0');
-  ensureColumn(connection, 'roleplay_n1_receipts', 'queue_eligible', 'INTEGER NOT NULL DEFAULT 0');
-  ensureColumn(connection, 'roleplay_n1_receipts', 'issued_at', "TEXT NOT NULL DEFAULT ''");
+  // Migração idempotente para bases criadas antes da adição de colunas indexadas (2 PRAGMAs agrupados)
+  const manifestCols = new Set(
+    connection.prepare('PRAGMA table_info(roleplay_n1_manifests)').all().map(row => row.name),
+  );
+  if (!manifestCols.has('scenario_id')) {
+    connection.exec("ALTER TABLE roleplay_n1_manifests ADD COLUMN scenario_id TEXT NOT NULL DEFAULT '';");
+  }
+  if (!manifestCols.has('created_at')) {
+    connection.exec("ALTER TABLE roleplay_n1_manifests ADD COLUMN created_at TEXT NOT NULL DEFAULT '';");
+  }
+
+  const receiptCols = new Set(
+    connection.prepare('PRAGMA table_info(roleplay_n1_receipts)').all().map(row => row.name),
+  );
+  if (!receiptCols.has('chain_seq')) {
+    connection.exec('ALTER TABLE roleplay_n1_receipts ADD COLUMN chain_seq INTEGER NOT NULL DEFAULT 1;');
+  }
+  if (!receiptCols.has('prev_receipt_digest')) {
+    connection.exec("ALTER TABLE roleplay_n1_receipts ADD COLUMN prev_receipt_digest TEXT NOT NULL DEFAULT '';");
+  }
+  if (!receiptCols.has('receipt_digest')) {
+    connection.exec("ALTER TABLE roleplay_n1_receipts ADD COLUMN receipt_digest TEXT NOT NULL DEFAULT '';");
+  }
+  if (!receiptCols.has('chain_hash')) {
+    connection.exec("ALTER TABLE roleplay_n1_receipts ADD COLUMN chain_hash TEXT NOT NULL DEFAULT '';");
+  }
+  if (!receiptCols.has('candidate_id')) {
+    connection.exec("ALTER TABLE roleplay_n1_receipts ADD COLUMN candidate_id TEXT NOT NULL DEFAULT '';");
+  }
+  if (!receiptCols.has('verdict')) {
+    connection.exec("ALTER TABLE roleplay_n1_receipts ADD COLUMN verdict TEXT NOT NULL DEFAULT '';");
+  }
+  if (!receiptCols.has('safety_veto')) {
+    connection.exec('ALTER TABLE roleplay_n1_receipts ADD COLUMN safety_veto INTEGER NOT NULL DEFAULT 0;');
+  }
+  if (!receiptCols.has('queue_eligible')) {
+    connection.exec('ALTER TABLE roleplay_n1_receipts ADD COLUMN queue_eligible INTEGER NOT NULL DEFAULT 0;');
+  }
+  if (!receiptCols.has('issued_at')) {
+    connection.exec("ALTER TABLE roleplay_n1_receipts ADD COLUMN issued_at TEXT NOT NULL DEFAULT '';");
+  }
 
   connection.exec(`
     CREATE INDEX IF NOT EXISTS roleplay_n1_manifests_scenario ON roleplay_n1_manifests(scenario_id);
@@ -1363,6 +1388,7 @@ export function roleplayTables(connection = db()) {
     CREATE INDEX IF NOT EXISTS roleplay_n1_receipts_candidate_issued ON roleplay_n1_receipts(candidate_id, issued_at DESC);
     CREATE INDEX IF NOT EXISTS roleplay_n1_verification_ok_code ON roleplay_n1_verification_events(ok, code);
   `);
+  if (!connection.isTransaction) initializedRoleplayConnections.add(connection);
 }
 
 function recordVerificationEvent(receiptId, ok, code) {
