@@ -2221,6 +2221,8 @@ class ActionGateClient:
         proposal_hash: str | None = None,
         aaca_competence_receipt: AacaCompetenceReceiptRef | None = None,
         containment_level: ContainmentLevel | None = None,
+        capability_tags: Sequence[str] | None = None,
+        risk_weight: float | None = None,
     ) -> ActionGateReceipt:
         """Conecta o gateway BitLLM ao `ActionGate` G4 (`executeActionWithBitLlmReceipt`) em modo fail-closed.
 
