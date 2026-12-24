@@ -1216,6 +1216,7 @@ class TransitionGatePreconditions:
     evidence_digests: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
     evidence_source: str = "verified_external_probe"
     aaca_evidence: AacaTransitionEvidence | None = None
+    go_no_go_snapshot: AgiToAsiPreconditionSnapshot | None = None
 
     def __post_init__(self) -> None:
         for key in AGI_TRANSITION_PRECONDITION_KEYS:
@@ -1282,6 +1283,15 @@ class TransitionGatePreconditions:
                 "aaca_evidence deve ser instância válida de AacaTransitionEvidence ou None.",
                 reason=REASON_REJECTED_NO_ADMISSION,
                 invariant="AACA-S5",
+            )
+        if self.go_no_go_snapshot is not None and not isinstance(
+            self.go_no_go_snapshot, AgiToAsiPreconditionSnapshot
+        ):
+            raise AgiToAsiTransitionError(
+                "go_no_go_snapshot deve ser instância válida de AgiToAsiPreconditionSnapshot ou None.",
+                reason="invalid_go_no_go_snapshot",
+                invariant="F0-I07",
+                missing_preconditions=AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS,
             )
         object.__setattr__(self, "evidence_source", source_norm)
         object.__setattr__(self, "evidence_digests", MappingProxyType(normalized_digests))
