@@ -17,6 +17,136 @@ import {
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+const REPO_APPS_ROOT = path.resolve(__dirname, '..', '..');
+
+export const DEFAULT_APP_SCOPE = 'arkhe-intra';
+
+/**
+ * Mapa fechado (enum fail-closed) de perfis de aplicativos suportados pelo XSS-Gate.
+ * Qualquer appScope fora deste mapa é rejeitado de forma determinística.
+ * @typedef {{
+ *   readonly appScope: 'arkhe-intra' | 'arkhe-enterprise' | 'arkhe-govtech';
+ *   readonly defaultAppDir: string;
+ *   readonly e2eSchema: string;
+ *   readonly telemetrySchema: string;
+ *   readonly reportFile: string;
+ *   readonly evidenceRelPath: string;
+ *   readonly telemetryRelPath: string;
+ *   readonly requiredTrustedTypesPolicies: readonly string[];
+ * }} AppProfile
+ */
+export const SUPPORTED_APP_PROFILES = Object.freeze({
+  'arkhe-intra': Object.freeze({
+    appScope: 'arkhe-intra',
+    defaultAppDir: path.join(REPO_APPS_ROOT, 'arkhe-intra'),
+    e2eSchema: 'arkhe-intra/trusted-types-e2e/v1',
+    telemetrySchema: 'arkhe-intra/trusted-types-telemetry-7d/v1',
+    reportFile: 'xss_audit_report.yaml',
+    evidenceRelPath: path.join('test-results', 'trusted-types-evidence.json'),
+    telemetryRelPath: path.join('test-results', 'trusted-types-telemetry-7d.json'),
+    requiredTrustedTypesPolicies: Object.freeze(['nextjs', 'nextjs#bundler', 'app-html']),
+  }),
+  'arkhe-enterprise': Object.freeze({
+    appScope: 'arkhe-enterprise',
+    defaultAppDir: path.join(REPO_APPS_ROOT, 'arkhe-enterprise'),
+    e2eSchema: 'arkhe-enterprise/trusted-types-e2e/v1',
+    telemetrySchema: 'arkhe-enterprise/trusted-types-telemetry-7d/v1',
+    reportFile: 'xss_audit_report.yaml',
+    evidenceRelPath: path.join('test-results', 'trusted-types-evidence.json'),
+    telemetryRelPath: path.join('test-results', 'trusted-types-telemetry-7d.json'),
+    requiredTrustedTypesPolicies: Object.freeze(['nextjs', 'nextjs#bundler']),
+  }),
+  'arkhe-govtech': Object.freeze({
+    appScope: 'arkhe-govtech',
+    defaultAppDir: path.join(REPO_APPS_ROOT, 'arkhe-govtech'),
+    e2eSchema: 'arkhe-govtech/trusted-types-e2e/v1',
+    telemetrySchema: 'arkhe-govtech/trusted-types-telemetry-7d/v1',
+    reportFile: 'xss_audit_report.yaml',
+    evidenceRelPath: path.join('test-results', 'trusted-types-evidence.json'),
+    telemetryRelPath: path.join('test-results', 'trusted-types-telemetry-7d.json'),
+    requiredTrustedTypesPolicies: Object.freeze(['nextjs', 'nextjs#bundler']),
+  }),
+});
+
+export const SUPPORTED_APP_SCOPES = Object.freeze(Object.keys(SUPPORTED_APP_PROFILES));
+
+/**
+ * Resolve um perfil de app no mapa fechado SUPPORTED_APP_PROFILES em modo fail-closed.
+ * @param {string} appScope
+ * @returns {AppProfile}
+ */
+export function resolveAppProfile(appScope) {
+  if (typeof appScope !== 'string' || !appScope.trim()) {
+    throw new Error(
+      `FAIL_CLOSED: appScope obrigatório (suportados: ${SUPPORTED_APP_SCOPES.join(', ')})`,
+    );
+  }
+  const normalized = appScope.trim().toLowerCase();
+  if (!Object.prototype.hasOwnProperty.call(SUPPORTED_APP_PROFILES, normalized)) {
+    throw new Error(
+      `FAIL_CLOSED: appScope desconhecido "${appScope}" (suportados: ${SUPPORTED_APP_SCOPES.join(', ')})`,
+    );
+  }
+  return SUPPORTED_APP_PROFILES[normalized];
+}
+
+/**
+ * Contrato CLI tipado para parsing de argumentos do XSS-Gate multi-app.
+ * @param {string[]} argv
+ * @param {string} [cwd]
+ * @returns {{
+ *   mode: 'gate' | 'export-telemetry';
+ *   appScope: 'arkhe-intra' | 'arkhe-enterprise' | 'arkhe-govtech';
+ *   profile: AppProfile;
+ *   appDir: string;
+ *   reportOnly: boolean;
+ *   dataDir?: string;
+ *   outputPath?: string;
+ *   origin?: string;
+ *   now?: number;
+ * }}
+ */
+export function parseCliArgs(argv = [], cwd = process.cwd()) {
+  const readValue = (flag) => {
+    const idx = argv.indexOf(flag);
+    if (idx === -1) return undefined;
+    const next = argv[idx + 1];
+    if (next === undefined || next.startsWith('--')) {
+      throw new Error(`FAIL_CLOSED: flag ${flag} exige um valor explícito`);
+    }
+    return next;
+  };
+
+  const hasFlag = (flag) => argv.includes(flag);
+  const rawAppScope = readValue('--app-scope');
+  const appScope = rawAppScope === undefined ? DEFAULT_APP_SCOPE : rawAppScope;
+  const profile = resolveAppProfile(appScope);
+
+  const rawAppDir = readValue('--app-dir');
+  const appDir = rawAppDir !== undefined ? path.resolve(cwd, rawAppDir) : profile.defaultAppDir;
+
+  const nowRaw = readValue('--now');
+  let now;
+  if (nowRaw !== undefined) {
+    now = Number(nowRaw);
+    if (!Number.isFinite(now)) {
+      throw new Error(`FAIL_CLOSED: valor inválido para --now: ${nowRaw}`);
+    }
+  }
+
+  return {
+    mode: hasFlag('--export-telemetry') ? 'export-telemetry' : 'gate',
+    appScope: profile.appScope,
+    profile,
+    appDir,
+    reportOnly: hasFlag('--report-only'),
+    dataDir: readValue('--data-dir'),
+    outputPath: readValue('--out'),
+    origin: readValue('--origin'),
+    now,
+  };
+}
+
 const APP_ROOT = path.resolve(__dirname, '..');
 const REPORT_PATH = path.join(APP_ROOT, 'xss_audit_report.yaml');
 const DEFAULT_E2E_EVIDENCE_PATH = path.join(APP_ROOT, 'test-results', 'trusted-types-evidence.json');
@@ -128,8 +258,6 @@ export function validateTelemetry7dPayload(raw) {
     eligibleForEnforce,
   };
 }
-
-const DEFAULT_APP_SCOPE = 'arkhe-intra';
 
 /**
  * Exporta a telemetria persistida de 7 dias particionada por appScope/originFilter.

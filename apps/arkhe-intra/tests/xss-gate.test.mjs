@@ -13,8 +13,13 @@ import {
 } from '../scripts/check-sanitizer-version.mjs';
 import { checkRootLayoutSource } from '../scripts/check-root-layout-dynamic.mjs';
 import {
+  DEFAULT_APP_SCOPE,
+  SUPPORTED_APP_PROFILES,
+  SUPPORTED_APP_SCOPES,
   auditSecurityHeaders,
   exportTelemetry7d,
+  parseCliArgs,
+  resolveAppProfile,
   run,
   scanSourceText,
 } from '../scripts/xss-gate.mjs';
@@ -892,4 +897,64 @@ test('G0/G2: xss-gate varre public/offline/*.mjs e falha ao detectar sink bruto 
     else process.env.ARKHE_TT_TELEMETRY_PATH = prevTelemetry;
     fs.rmSync(tmpApp, { recursive: true, force: true });
   }
+});
+
+test('Contrato multi-app (AACA/F0.1): SUPPORTED_APP_PROFILES define enum fechado e resolveAppProfile/parseCliArgs falham fechado para appScope desconhecido', () => {
+  assert.equal(DEFAULT_APP_SCOPE, 'arkhe-intra');
+  assert.deepEqual(SUPPORTED_APP_SCOPES, ['arkhe-intra', 'arkhe-enterprise', 'arkhe-govtech']);
+  assert.equal(Object.isFrozen(SUPPORTED_APP_PROFILES), true);
+
+  for (const slug of ['arkhe-intra', 'arkhe-enterprise', 'arkhe-govtech']) {
+    const profile = resolveAppProfile(slug);
+    assert.equal(profile.appScope, slug);
+    assert.equal(profile.e2eSchema, `${slug}/trusted-types-e2e/v1`);
+    assert.equal(profile.telemetrySchema, `${slug}/trusted-types-telemetry-7d/v1`);
+    assert.equal(profile.reportFile, 'xss_audit_report.yaml');
+    assert.equal(Object.isFrozen(profile), true);
+  }
+
+  for (const invalidScope of ['', '   ', 'arkhe-unknown', 'enterprise', null, undefined]) {
+    assert.throws(
+      () => resolveAppProfile(invalidScope),
+      /FAIL_CLOSED:/,
+      `resolveAppProfile deve falhar fechado para appScope inválido: ${String(invalidScope)}`,
+    );
+  }
+
+  const parsedEnterprise = parseCliArgs(
+    ['--app-dir', '.', '--app-scope', 'arkhe-enterprise', '--report-only'],
+    path.resolve(APP_ROOT, '..', 'arkhe-enterprise'),
+  );
+  assert.equal(parsedEnterprise.mode, 'gate');
+  assert.equal(parsedEnterprise.appScope, 'arkhe-enterprise');
+  assert.equal(parsedEnterprise.profile.e2eSchema, 'arkhe-enterprise/trusted-types-e2e/v1');
+  assert.equal(parsedEnterprise.appDir, path.resolve(APP_ROOT, '..', 'arkhe-enterprise'));
+  assert.equal(parsedEnterprise.reportOnly, true);
+
+  const parsedGovtechExport = parseCliArgs([
+    '--export-telemetry',
+    '--app-scope',
+    'arkhe-govtech',
+    '--now',
+    '1700000000000',
+  ]);
+  assert.equal(parsedGovtechExport.mode, 'export-telemetry');
+  assert.equal(parsedGovtechExport.appScope, 'arkhe-govtech');
+  assert.equal(parsedGovtechExport.now, 1700000000000);
+
+  assert.throws(
+    () => parseCliArgs(['--app-scope', 'arkhe-inexistente']),
+    /FAIL_CLOSED:/,
+    'parseCliArgs deve rejeitar appScope desconhecido',
+  );
+  assert.throws(
+    () => parseCliArgs(['--app-scope']),
+    /FAIL_CLOSED:/,
+    'parseCliArgs deve rejeitar --app-scope sem valor',
+  );
+  assert.throws(
+    () => parseCliArgs(['--app-dir']),
+    /FAIL_CLOSED:/,
+    'parseCliArgs deve rejeitar --app-dir sem valor',
+  );
 });
