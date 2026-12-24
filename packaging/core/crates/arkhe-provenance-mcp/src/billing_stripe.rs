@@ -305,13 +305,10 @@ fn now_unix_secs() -> i64 {
 }
 
 /// Teto máximo de corpo HTTP aceito nas respostas da API do Stripe (2 MiB).
-#[allow(dead_code)]
 pub(crate) const MAX_STRIPE_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
-#[allow(dead_code)]
 const STRIPE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[allow(dead_code)]
 fn is_forbidden_link_local_or_metadata_host(host: &str) -> bool {
     let bare = host
         .strip_prefix('[')
@@ -342,7 +339,6 @@ fn is_forbidden_link_local_or_metadata_host(host: &str) -> bool {
     }
 }
 
-#[allow(dead_code)]
 fn is_loopback_host(host: &str) -> bool {
     let bare = host
         .strip_prefix('[')
@@ -361,7 +357,6 @@ fn is_loopback_host(host: &str) -> bool {
 /// Valida a URL base do Stripe contra SSRF: rejeita `userinfo`, endereços link-local
 /// (`169.254.0.0/16`, `fe80::/10`), endpoints de metadados (`metadata.google.internal`)
 /// e `http://` não-loopback.
-#[allow(dead_code)]
 pub(crate) fn validate_stripe_base_url(raw: &str) -> anyhow::Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -390,13 +385,11 @@ pub(crate) fn validate_stripe_base_url(raw: &str) -> anyhow::Result<String> {
     Ok(trimmed.trim_end_matches('/').to_string())
 }
 
-#[allow(dead_code)]
 enum BoundedReadError {
     TooLarge(usize),
     Transport(reqwest::Error),
 }
 
-#[allow(dead_code)]
 async fn read_stripe_body_bounded(
     mut resp: reqwest::Response,
     max_bytes: usize,
@@ -416,7 +409,6 @@ async fn read_stripe_body_bounded(
     Ok(body)
 }
 
-#[allow(dead_code)]
 async fn read_stripe_text_bounded(
     resp: reqwest::Response,
     status: u16,
@@ -437,7 +429,6 @@ async fn read_stripe_text_bounded(
         .map_err(|err| StripeApiError::permanent(Some(status), format!("utf-8 inválido: {err}")))
 }
 
-#[allow(dead_code)]
 async fn read_stripe_json_bounded(
     resp: reqwest::Response,
     max_bytes: usize,
@@ -467,13 +458,16 @@ pub struct HttpStripeClient {
 impl HttpStripeClient {
     pub fn from_config(cfg: &StripeCheckoutConfig) -> anyhow::Result<Self> {
         cfg.validate()?;
+        let api_base_url = validate_stripe_base_url(&cfg.api_base_url)?;
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(STRIPE_CONNECT_TIMEOUT)
             .timeout(std::time::Duration::from_secs(15))
             .build()?;
         Ok(Self {
             http,
             read_timeout: Duration::from_secs(5),
-            api_base_url: cfg.api_base_url.trim_end_matches('/').to_string(),
+            api_base_url,
             secret_key: cfg.secret_key.clone(),
         })
     }
@@ -504,10 +498,7 @@ impl HttpStripeClient {
         .await
         .map_err(|err| StripeApiError::transient(None, err.to_string()))?;
         let status = resp.status().as_u16();
-        let text = resp
-            .text()
-            .await
-            .map_err(|err| StripeApiError::transient(Some(status), err.to_string()))?;
+        let text = read_stripe_text_bounded(resp, status, MAX_STRIPE_RESPONSE_BYTES).await?;
         if (200..300).contains(&status) {
             serde_json::from_str::<serde_json::Value>(&text).map_err(|err| {
                 StripeApiError::permanent(Some(status), format!("invalid json: {err}"))
@@ -545,7 +536,7 @@ impl StripeApiClient for HttpStripeClient {
                 let status = resp.status();
                 anyhow::bail!("stripe create_customer returned HTTP {status}");
             }
-            let body: serde_json::Value = resp.json().await?;
+            let body = read_stripe_json_bounded(resp, MAX_STRIPE_RESPONSE_BYTES).await?;
             let id = body
                 .get("id")
                 .and_then(serde_json::Value::as_str)
@@ -596,7 +587,7 @@ impl StripeApiClient for HttpStripeClient {
                 let status = resp.status();
                 anyhow::bail!("stripe create_checkout_session returned HTTP {status}");
             }
-            let body: serde_json::Value = resp.json().await?;
+            let body = read_stripe_json_bounded(resp, MAX_STRIPE_RESPONSE_BYTES).await?;
             let id = body
                 .get("id")
                 .and_then(serde_json::Value::as_str)
@@ -639,7 +630,7 @@ impl StripeApiClient for HttpStripeClient {
                 let status = resp.status();
                 anyhow::bail!("stripe create_portal_session returned HTTP {status}");
             }
-            let body: serde_json::Value = resp.json().await?;
+            let body = read_stripe_json_bounded(resp, MAX_STRIPE_RESPONSE_BYTES).await?;
             let id = body
                 .get("id")
                 .and_then(serde_json::Value::as_str)
@@ -688,10 +679,7 @@ impl StripeApiClient for HttpStripeClient {
             .await
             .map_err(|err| StripeApiError::transient(None, err.to_string()))?;
             let status = resp.status().as_u16();
-            let text = resp
-                .text()
-                .await
-                .map_err(|err| StripeApiError::transient(Some(status), err.to_string()))?;
+            let text = read_stripe_text_bounded(resp, status, MAX_STRIPE_RESPONSE_BYTES).await?;
             if (200..300).contains(&status) {
                 let json: serde_json::Value = serde_json::from_str(&text).map_err(|err| {
                     StripeApiError::permanent(Some(status), format!("invalid json: {err}"))

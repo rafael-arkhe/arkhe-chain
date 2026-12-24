@@ -1613,26 +1613,28 @@ mod tests {
         .instrument(stripe_span)
         .await;
 
-        let calls = state.calls.lock().unwrap();
-        assert_eq!(
-            calls.len(),
-            5,
-            "todas as 5 chamadas HTTP de saída do HttpStripeClient devem ser observadas"
-        );
-        for call in calls.iter() {
-            let received_tp = call.traceparent.as_deref().unwrap_or_else(|| {
-                panic!(
-                    "{} deve receber cabeçalho W3C traceparent válido",
-                    call.endpoint
-                )
-            });
-            assert_valid_w3c_traceparent(received_tp, parent_trace_id);
+        {
+            let calls = state.calls.lock().unwrap();
             assert_eq!(
-                call.tracestate.as_deref(),
-                Some("arkhe=stripe-test"),
-                "{} deve propagar cabeçalho W3C tracestate",
-                call.endpoint
+                calls.len(),
+                5,
+                "todas as 5 chamadas HTTP de saída do HttpStripeClient devem ser observadas"
             );
+            for call in calls.iter() {
+                let received_tp = call.traceparent.as_deref().unwrap_or_else(|| {
+                    panic!(
+                        "{} deve receber cabeçalho W3C traceparent válido",
+                        call.endpoint
+                    )
+                });
+                assert_valid_w3c_traceparent(received_tp, parent_trace_id);
+                assert_eq!(
+                    call.tracestate.as_deref(),
+                    Some("arkhe=stripe-test"),
+                    "{} deve propagar cabeçalho W3C tracestate",
+                    call.endpoint
+                );
+            }
         }
 
         // --- Casos negativos de segurança HTTP (anti-SSRF, bloqueio de 302 e teto de 2 MiB) ---

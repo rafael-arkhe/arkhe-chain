@@ -124,7 +124,6 @@ pub fn validate_witness_endpoint(raw: &str) -> Result<String, GatewayError> {
     Ok(trimmed.to_string())
 }
 
-#[allow(dead_code)]
 async fn read_witness_body_bounded(
     mut resp: reqwest::Response,
     max_bytes: usize,
@@ -164,45 +163,54 @@ impl WitnessSigner for HttpWitnessSigner {
         &self,
         request: &WitnessSignRequest,
     ) -> Result<AnchorWitnessSignature, GatewayError> {
+        let endpoint = validate_witness_endpoint(&self.endpoint)?;
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_millis(self.timeout_ms.clamp(250, 5_000)))
             .timeout(Duration::from_millis(self.timeout_ms.max(500)))
             .build()
             .map_err(|e| GatewayError::WitnessQuorum(format!("erro cliente HTTP: {e}")))?;
         let resp = client
-            .post(&self.endpoint)
+            .post(&endpoint)
             .bearer_auth(&self.bearer_token)
             .json(request)
             .send()
             .await
             .map_err(|e| {
-                GatewayError::WitnessQuorum(format!("falha testemunha {}: {e}", self.endpoint))
+                GatewayError::WitnessQuorum(format!("falha testemunha {endpoint}: {e}"))
             })?;
         if !resp.status().is_success() {
             return Err(GatewayError::WitnessQuorum(format!(
-                "testemunha {} retornou HTTP {}",
-                self.endpoint,
+                "testemunha {endpoint} retornou HTTP {}",
                 resp.status()
             )));
         }
-        resp.json::<AnchorWitnessSignature>().await.map_err(|e| {
+        let body = read_witness_body_bounded(resp, MAX_WITNESS_RESPONSE_BYTES).await?;
+        serde_json::from_slice::<AnchorWitnessSignature>(&body).map_err(|e| {
             GatewayError::WitnessQuorum(format!("resposta inválida da testemunha: {e}"))
         })
     }
 
     async fn health_check(&self) -> bool {
+        let Ok(endpoint) = validate_witness_endpoint(&self.endpoint) else {
+            return false;
+        };
+        let timeout = Duration::from_millis(self.timeout_ms.clamp(250, 1500));
         let Ok(client) = reqwest::Client::builder()
-            .timeout(Duration::from_millis(self.timeout_ms.clamp(250, 1500)))
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(timeout)
+            .timeout(timeout)
             .build()
         else {
             return false;
         };
         match client
-            .head(&self.endpoint)
+            .head(&endpoint)
             .bearer_auth(&self.bearer_token)
             .send()
             .await
         {
-            Ok(resp) => !resp.status().is_server_error(),
+            Ok(resp) => !resp.status().is_server_error() && !resp.status().is_redirection(),
             Err(_) => false,
         }
     }
