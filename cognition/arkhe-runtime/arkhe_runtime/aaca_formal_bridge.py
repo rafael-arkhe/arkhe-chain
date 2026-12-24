@@ -389,11 +389,178 @@ def validate_attention_envelope(spec: AttentionEnvelopeCertSpec) -> AacaLeanVerd
     return AacaLeanVerdictCode.OK
 
 
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def verify_causal_attention_invariants_bps(
     check: CausalAttentionInvariantCheck,
 ) -> CausalAttentionInvariantReceipt:
-    """Valida invariantes de atenção causal em ponto fixo (`bps`, `INV-ARKHE-02`)."""
-    raise NotImplementedError("implementação pendente no commit 2")
+    """Valida invariantes de atenção causal em ponto fixo (`bps`, `INV-ARKHE-02`).
+
+    Verifica em aritmética inteira determinística:
+    1. Escopo formal: `invariant_id == "INV-ARKHE-02"` e `theorem_id` pertencente
+       a `CAUSAL_ATTENTION_LEAN_THEOREM_IDS` (`LLM.lean`);
+    2. Isolamento causal estrito (`causal_mask_zero_future`): todo peso em posição
+       futura (`j > query_index`) deve ser estritamente zero;
+    3. Simplex probabilístico em bps (`softmax_weights_simplex`): todos os pesos são
+       não negativos e `|sum(weights_bps) - 10_000| <= simplex_tol_bps`;
+    4. Invariância a shift (`softmax_shift_invariant`): quando `shifted_weights_bps`
+       é fornecido, verifica mesmo comprimento, não-negatividade, zero estrito em
+       posições futuras, soma no simplex e `max |shifted[j] - weights[j]| <= shift_tol_bps`.
+    """
+
+    def _fail(
+        code: AacaLeanVerdictCode,
+        reasons: tuple[str, ...],
+        *,
+        simplex_sum_bps: int = 0,
+        future_leak_indices: tuple[int, ...] = (),
+        max_shift_drift_bps: int = 0,
+    ) -> CausalAttentionInvariantReceipt:
+        return CausalAttentionInvariantReceipt(
+            passed=False,
+            verdict_code=code,
+            invariant_id=check.invariant_id if isinstance(check.invariant_id, str) else "",
+            theorem_id=check.theorem_id if isinstance(check.theorem_id, str) else "",
+            linked_theorems=CAUSAL_ATTENTION_LEAN_THEOREM_IDS,
+            simplex_sum_bps=simplex_sum_bps,
+            future_leak_indices=future_leak_indices,
+            max_shift_drift_bps=max_shift_drift_bps,
+            failure_reasons=reasons,
+        )
+
+    if (
+        not isinstance(check.invariant_id, str)
+        or check.invariant_id != CAUSAL_ATTENTION_INVARIANT_ID
+        or not isinstance(check.theorem_id, str)
+        or check.theorem_id not in CAUSAL_ATTENTION_LEAN_THEOREM_IDS
+    ):
+        return _fail(
+            AacaLeanVerdictCode.ERR_AACA_UNSCOPED_PROOF,
+            (
+                "recibo de atenção causal exige invariant_id='INV-ARKHE-02' e "
+                "theorem_id registrado em CAUSAL_ATTENTION_LEAN_THEOREM_IDS",
+            ),
+        )
+
+    if (
+        not isinstance(check.weights_bps, (tuple, list))
+        or len(check.weights_bps) == 0
+        or not _is_strict_int(check.query_index)
+        or check.query_index < 0
+        or check.query_index >= len(check.weights_bps)
+        or not _is_strict_int(check.simplex_tol_bps)
+        or check.simplex_tol_bps < 0
+        or not _is_strict_int(check.shift_tol_bps)
+        or check.shift_tol_bps < 0
+        or any(not _is_strict_int(w) for w in check.weights_bps)
+    ):
+        return _fail(
+            AacaLeanVerdictCode.ERR_AACA_OVERFLOW,
+            ("parâmetros inteiros/bps de atenção causal inválidos ou fora de faixa",),
+        )
+
+    weights = tuple(check.weights_bps)
+    if any(w < 0 for w in weights):
+        return _fail(
+            AacaLeanVerdictCode.ERR_AACA_ATTN_SIMPLEX,
+            ("pesos de atenção causal contêm entrada negativa (violação de simplex)",),
+            simplex_sum_bps=sum(weights),
+        )
+
+    simplex_sum_bps = sum(weights)
+    future_leak_indices = tuple(
+        idx for idx in range(check.query_index + 1, len(weights)) if weights[idx] != 0
+    )
+    if future_leak_indices:
+        return _fail(
+            AacaLeanVerdictCode.ERR_AACA_ATTN_ENVELOPE,
+            (
+                f"vazamento causal futuro detectado (j > {check.query_index}) nos índices "
+                f"{future_leak_indices} (viola LLM.causal_mask_zero_future)",
+            ),
+            simplex_sum_bps=simplex_sum_bps,
+            future_leak_indices=future_leak_indices,
+        )
+
+    if abs(simplex_sum_bps - CAUSAL_ATTENTION_BPS_SCALE) > check.simplex_tol_bps:
+        return _fail(
+            AacaLeanVerdictCode.ERR_AACA_ATTN_SIMPLEX,
+            (
+                f"soma simplex em bps fora da tolerância: soma={simplex_sum_bps}, "
+                f"esperado={CAUSAL_ATTENTION_BPS_SCALE}±{check.simplex_tol_bps} "
+                "(viola LLM.softmax_weights_simplex)",
+            ),
+            simplex_sum_bps=simplex_sum_bps,
+        )
+
+    max_shift_drift_bps = 0
+    if check.shifted_weights_bps is not None:
+        if (
+            not isinstance(check.shifted_weights_bps, (tuple, list))
+            or len(check.shifted_weights_bps) != len(weights)
+            or any(not _is_strict_int(w) for w in check.shifted_weights_bps)
+        ):
+            return _fail(
+                AacaLeanVerdictCode.ERR_AACA_OVERFLOW,
+                ("shifted_weights_bps inválido ou com comprimento incompatível",),
+                simplex_sum_bps=simplex_sum_bps,
+            )
+        shifted = tuple(check.shifted_weights_bps)
+        if any(w < 0 for w in shifted):
+            return _fail(
+                AacaLeanVerdictCode.ERR_AACA_ATTN_SIMPLEX,
+                ("shifted_weights_bps contém entrada negativa (violação de simplex)",),
+                simplex_sum_bps=simplex_sum_bps,
+            )
+        shifted_future_leaks = tuple(
+            idx for idx in range(check.query_index + 1, len(shifted)) if shifted[idx] != 0
+        )
+        if shifted_future_leaks:
+            return _fail(
+                AacaLeanVerdictCode.ERR_AACA_ATTN_ENVELOPE,
+                (
+                    f"vazamento causal futuro em shifted_weights_bps nos índices "
+                    f"{shifted_future_leaks} (viola LLM.causal_mask_zero_future)",
+                ),
+                simplex_sum_bps=simplex_sum_bps,
+                future_leak_indices=shifted_future_leaks,
+            )
+        shifted_sum_bps = sum(shifted)
+        if abs(shifted_sum_bps - CAUSAL_ATTENTION_BPS_SCALE) > check.simplex_tol_bps:
+            return _fail(
+                AacaLeanVerdictCode.ERR_AACA_ATTN_SIMPLEX,
+                (
+                    f"soma simplex de shifted_weights_bps fora da tolerância: "
+                    f"soma={shifted_sum_bps}, esperado={CAUSAL_ATTENTION_BPS_SCALE}"
+                    f"±{check.simplex_tol_bps}",
+                ),
+                simplex_sum_bps=simplex_sum_bps,
+            )
+        max_shift_drift_bps = max(abs(a - b) for a, b in zip(weights, shifted, strict=True))
+        if max_shift_drift_bps > check.shift_tol_bps:
+            return _fail(
+                AacaLeanVerdictCode.ERR_AACA_ATTN_ENVELOPE,
+                (
+                    f"violação de invariância a shift em bps: desvio_max={max_shift_drift_bps} "
+                    f"> tol={check.shift_tol_bps} (viola LLM.softmax_shift_invariant)",
+                ),
+                simplex_sum_bps=simplex_sum_bps,
+                max_shift_drift_bps=max_shift_drift_bps,
+            )
+
+    return CausalAttentionInvariantReceipt(
+        passed=True,
+        verdict_code=AacaLeanVerdictCode.OK,
+        invariant_id=check.invariant_id,
+        theorem_id=check.theorem_id,
+        linked_theorems=CAUSAL_ATTENTION_LEAN_THEOREM_IDS,
+        simplex_sum_bps=simplex_sum_bps,
+        future_leak_indices=(),
+        max_shift_drift_bps=max_shift_drift_bps,
+        failure_reasons=(),
+    )
 
 
 def validate_rl_policy_safety(spec: RlPolicySafetyCertSpec) -> AacaLeanVerdictCode:
@@ -486,6 +653,12 @@ class AacaFormalBridge:
     ) -> AacaLeanVerdictCode:
         return validate_aaca_formal_certificate(cert, has_vanilla_gap=has_vanilla_gap)
 
+    def verify_causal_attention_invariants(
+        self,
+        check: CausalAttentionInvariantCheck,
+    ) -> CausalAttentionInvariantReceipt:
+        return verify_causal_attention_invariants_bps(check)
+
     def evaluate_robust_model_promotion(
         self,
         request: RobustModelPromotionRequest,
@@ -500,6 +673,7 @@ class AacaFormalBridge:
             *,
             digest: str | None = None,
             gap: float | None = None,
+            causal_receipt: CausalAttentionInvariantReceipt | None = None,
         ) -> RobustModelPromotionVerdict:
             if raise_on_reject:
                 raise AacaFormalBridgeError(
@@ -517,6 +691,7 @@ class AacaFormalBridge:
                 vanilla_gap=gap,
                 failure_reasons=reasons,
                 rejection_status=rejection_status,
+                causal_attention_receipt=causal_receipt,
             )
 
         if not isinstance(request.model_id, str) or not request.model_id.strip():
@@ -662,6 +837,25 @@ class AacaFormalBridge:
                 gap=gap_val,
             )
 
+        causal_receipt: CausalAttentionInvariantReceipt | None = None
+        if request.causal_attention_check is not None:
+            causal_receipt = self.verify_causal_attention_invariants(request.causal_attention_check)
+            if not causal_receipt.passed:
+                causal_status = (
+                    AacaPromotionStatus.REJECTED_UNSCOPED_PROOF
+                    if causal_receipt.verdict_code is AacaLeanVerdictCode.ERR_AACA_UNSCOPED_PROOF
+                    else AacaPromotionStatus.REJECTED_INVALID_FORMAL_CERT
+                )
+                return _reject(
+                    causal_status,
+                    causal_receipt.verdict_code,
+                    AacaFormalBridgeRejectionStatus.REJECTED_INVALID_FORMAL_CERT,
+                    causal_receipt.failure_reasons,
+                    digest=computed_digest,
+                    gap=gap_val,
+                    causal_receipt=causal_receipt,
+                )
+
         return RobustModelPromotionVerdict(
             model_id=request.model_id,
             approved=True,
@@ -671,6 +865,7 @@ class AacaFormalBridge:
             verified_formal_cert_digest=computed_digest,
             vanilla_gap=gap_val,
             failure_reasons=(),
+            causal_attention_receipt=causal_receipt,
         )
 
 
