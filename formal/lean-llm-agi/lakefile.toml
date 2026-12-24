@@ -1,5 +1,5 @@
 name = "llm_agi_chain"
-defaultTargets = ["AGIKernelParams", "AGIKernel", "AGIParams", "Boundary", "ZenoParams", "LLM", "AGI", "Percolation", "generate_agi_vectors"]
+defaultTargets = ["AGIKernelParams", "AGIKernel", "AGIParams", "Boundary", "ZenoParams", "LLM", "AGI", "Percolation", "AacaA3LogisticConvexity", "generate_agi_vectors"]
 
 # Mathlib pinned to the release tag matching lean-toolchain (v4.32.0), so
 # `lake exe cache get` can fetch prebuilt oleans instead of building Mathlib
@@ -35,6 +35,9 @@ name = "AGI"
 
 [[lean_lib]]
 name = "Percolation"
+
+[[lean_lib]]
+name = "AacaA3LogisticConvexity"
 
 [[lean_exe]]
 name = "generate_agi_vectors"
