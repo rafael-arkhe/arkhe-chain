@@ -10,6 +10,8 @@
 
 #![deny(unsafe_code)]
 
+pub mod http_egress;
+
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 

@@ -22,6 +22,9 @@ import { stateNames } from '@intra/lib/types';
 import {
   describeEvidenceVerdict,
   formatProfileStatusNote,
+  resolveEvidenceDialogViewState,
+  type EvidenceDialogQueryState,
+  type EvidenceDialogViewState,
   type EvidenceVerdictPresentation,
   type EvidenceVerdictTone,
   type RepresentationBasisLike,
@@ -32,6 +35,9 @@ import { PersonaFocus } from './enterprise-persona-focus';
 export {
   describeEvidenceVerdict,
   formatProfileStatusNote,
+  resolveEvidenceDialogViewState,
+  type EvidenceDialogQueryState,
+  type EvidenceDialogViewState,
   type EvidenceVerdictPresentation,
   type EvidenceVerdictTone,
   type RepresentationBasisLike,
@@ -68,6 +74,7 @@ function EvidenceDialog({
     };
   }, []);
 
+  const viewState = resolveEvidenceDialogViewState(query);
   const verdict = describeEvidenceVerdict(
     typeof query.data?.verdict === 'string' ? query.data.verdict : undefined,
   );
@@ -117,12 +124,20 @@ function EvidenceDialog({
       </dl>
       <p className="ent-label">DIGEST DO DOCUMENTO</p>
       <code className="ent-hash">{document.digest}</code>
-      {query.isPending ? (
+      {viewState === 'loading' ? (
         <p role="status">Verificando evidências…</p>
-      ) : query.isError ? (
-        <p role="alert" className="ent-alert">
-          {query.error.message}
-        </p>
+      ) : viewState === 'error' ? (
+        <div role="alert" className="ent-alert">
+          <p>{query.error?.message ?? 'Não foi possível verificar as evidências.'}</p>
+          <button
+            type="button"
+            className="ent-button secondary"
+            disabled={query.isFetching}
+            onClick={() => void query.refetch()}
+          >
+            Tentar novamente
+          </button>
+        </div>
       ) : (
         <>
           <div className="ent-proof-summary">

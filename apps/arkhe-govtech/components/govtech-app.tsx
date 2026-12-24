@@ -2,6 +2,7 @@
 import { useEffect, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { triggerBlobDownload } from '@arkhe/offline-web-policy/blob-download';
 import { ArrowUpRight, Plus, ShieldCheck, Landmark, Layers3, Fingerprint, CircleCheck, CirclePause, Search, Download, ArrowLeft, FileCheck2, AlertTriangle, Plug, Scale, X, Check, Play, LockKeyhole, Upload, Copy } from 'lucide-react';
 import { api, signLocally } from '@intra/lib/client';
 import { useClipboardCopy } from '@intra/lib/use-clipboard-copy';
@@ -9,7 +10,7 @@ import { govNames as names, money, govDate as date, type GovCase as Case, type G
 import { GovNewCase, GovPolicy, GovReview } from './govtech-forms';
 import { GovQueue, GovExecution, GovPilotScreen, GovInspect, GovConfirm, GovCopyCode } from './govtech-operations';
 import { verifyGovBundle } from '@intra/public/govtech/verify.mjs';
-import { buildGovTechQueryUrl, DEFAULT_GOVTECH_FILTER_ALL, DEFAULT_GOVTECH_TAB, filterGovEvidenceEvents, formatGovEvidenceCsv, GOV_EVIDENCE_ACTION_LABELS, parseGovTechQueryState, readGovVerifyBundle, triggerGovBlobDownload, type GovTechQueryState, type GovTechStatusFilter, type GovTechTab } from '@/lib/govtech-tabs';
+import { buildGovTechQueryUrl, DEFAULT_GOVTECH_FILTER_ALL, DEFAULT_GOVTECH_TAB, filterGovEvidenceEvents, formatGovEvidenceCsv, GOV_EVIDENCE_ACTION_LABELS, parseGovTechQueryState, readGovVerifyBundle, type GovTechQueryState, type GovTechStatusFilter, type GovTechTab } from '@/lib/govtech-tabs';
 
 const tabs = [['overview', 'Visão geral', Landmark], ['cases', 'Processos', Layers3], ['queue', 'Aprovações', FileCheck2], ['execution', 'Execuções', Play], ['policies', 'Políticas & alçadas', Scale], ['evidence', 'Evidências', Fingerprint], ['connectors', 'Conectividade', Plug], ['pilot', 'Plano do piloto', Landmark], ['verify', 'Verificar pacote', ShieldCheck]] as const;
 const groups = [['Operação', ['overview', 'cases', 'queue', 'execution']], ['Governança', ['policies', 'evidence']], ['Qualificação', ['connectors', 'pilot', 'verify']]] as const;
@@ -38,7 +39,7 @@ export function GovtechApp({ initialTab = DEFAULT_GOVTECH_TAB }: { initialTab?: 
   }, [c, data, router, searchParams, selected, tab]);
   async function run(fn: () => Promise<unknown>, message: string) { setBusy(true); setError(''); setSuccess(''); try { await fn(); setSuccess(message); await qc.invalidateQueries({ queryKey: ['govtech'] }); } catch (e) { setError(e instanceof Error ? e.message : 'Falha na operação.'); } finally { setBusy(false); } }
   function action(c: Case, action: string, extra = {}) { return api(`govtech/cases/${c.id}/action`, { revision: c.revision, action, ...extra }); }
-  async function download(c: Case) { await run(async () => { const value = await api(`govtech/cases/${c.id}/export`); triggerGovBlobDownload(new Blob([JSON.stringify(value, null, 2)], { type: 'application/json' }), `arkhe-govtech-${c.id}.json`); }, 'Pacote exportado. Retenha o checkpoint por um canal independente.'); }
+  async function download(c: Case) { await run(async () => { const value = await api(`govtech/cases/${c.id}/export`); triggerBlobDownload(JSON.stringify(value, null, 2), 'application/json', `arkhe-govtech-${c.id}.json`); }, 'Pacote exportado. Retenha o checkpoint por um canal independente.'); }
   async function copyCaseLink(targetCase: Case) {
     const canonicalPath = buildGovTechQueryUrl({ tab: 'cases', caseId: targetCase.id });
     const canonicalUrl = typeof window !== 'undefined' ? new URL(canonicalPath, window.location.origin).toString() : canonicalPath;
@@ -52,7 +53,7 @@ export function GovtechApp({ initialTab = DEFAULT_GOVTECH_TAB }: { initialTab?: 
   const hasEvidenceFilters = evidenceQuery.trim().length > 0 || evidenceAction !== DEFAULT_GOVTECH_FILTER_ALL;
   function exportEvidenceCsv() {
     const csv = formatGovEvidenceCsv(filteredEvents);
-    triggerGovBlobDownload(new Blob([csv], { type: 'text/csv;charset=utf-8' }), 'arkhe-govtech-evidencias.csv');
+    triggerBlobDownload(csv, 'text/csv;charset=utf-8', 'arkhe-govtech-evidencias.csv');
     setSuccess(`${filteredEvents.length} eventos exportados em CSV.`);
   }
   const updateQuery = (patch: Partial<GovTechQueryState>, mode: 'push' | 'replace' = 'push') => {

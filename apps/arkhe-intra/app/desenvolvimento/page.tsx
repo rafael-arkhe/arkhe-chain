@@ -190,10 +190,11 @@ function DevelopmentWorkbench() {
     }
   }
 
+  const runFormBusy = busy || Boolean(overview.data?.busy);
+
   function submitRun() {
     if (
-      busy ||
-      overview.data?.busy ||
+      runFormBusy ||
       !overview.data?.policy.sandboxConfigured ||
       objective.trim().length < 10
     ) {
@@ -246,6 +247,7 @@ function DevelopmentWorkbench() {
                 <label htmlFor="development-module">Módulo</label>
                 <select
                   id="development-module"
+                  disabled={runFormBusy}
                   value={moduleId}
                   onChange={event => setModule(event.target.value)}
                 >
@@ -270,6 +272,7 @@ function DevelopmentWorkbench() {
                   minLength={10}
                   maxLength={2000}
                   required
+                  disabled={runFormBusy}
                   rows={5}
                   placeholder="Ex.: acrescentar teste de regressão para planos vazios, preservando o contrato existente."
                   value={objective}
@@ -296,8 +299,7 @@ function DevelopmentWorkbench() {
                 <button
                   className="button"
                   disabled={
-                    busy ||
-                    overview.data?.busy ||
+                    runFormBusy ||
                     !overview.data?.policy.sandboxConfigured ||
                     trimmedLength < 10
                   }
