@@ -1,7 +1,12 @@
 'use client';
 import Link from 'next/link';
 import { useEffect, useState } from 'react';
-import { api, extractInviteTokenFromHash, validateRecoveryPasswordPair } from '@/lib/client';
+import {
+  api,
+  extractInviteTokenFromHash,
+  readValidatedPemFile,
+  validateRecoveryPasswordPair,
+} from '@/lib/client';
 import {
   generateRegistrationKey,
   importRegistrationKey,
@@ -46,7 +51,11 @@ export default function Recovery() {
               setSaved(false);
               setError('');
             } catch (cause) {
-              setError((cause as Error).message);
+              setError(
+                cause instanceof Error && cause.message
+                  ? cause.message
+                  : 'Não foi possível gerar a chave privada.',
+              );
             }
           }}
         >
@@ -62,14 +71,18 @@ export default function Recovery() {
               const file = event.target.files?.[0];
               if (!file) return;
               try {
-                if (file.size > 2048) throw Error('Arquivo de chave muito grande.');
-                setKey(await importRegistrationKey(await file.text()));
+                const pem = await readValidatedPemFile(file);
+                setKey(await importRegistrationKey(pem));
                 setSaved(true);
                 setError('');
               } catch (cause) {
                 setKey(null);
                 setSaved(false);
-                setError((cause as Error).message);
+                setError(
+                  cause instanceof Error && cause.message
+                    ? cause.message
+                    : 'Não foi possível importar a chave privada.',
+                );
               } finally {
                 event.target.value = '';
               }
