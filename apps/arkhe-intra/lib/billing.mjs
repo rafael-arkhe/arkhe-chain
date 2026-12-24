@@ -241,8 +241,19 @@ function parseDateBound(raw, isEnd) {
   return Math.floor(ms / 1000);
 }
 
-export function billingStore() {
-  const sql = db();
+const initializedBillingConnections = new WeakSet();
+
+/**
+ * Contrato de inicialização idempotente de schema por conexão SQLite:
+ * - Executa DDL (`CREATE TABLE`/`INDEX`) e `PRAGMA table_info` apenas uma vez por
+ *   instância `connection`, com guarda `WeakSet` condicionada a `!connection.isTransaction`.
+ * - Conexões novas ou chamadas após `ROLLBACK` de transação inicializam o schema normalmente.
+ *
+ * @param {import('node:sqlite').DatabaseSync} [connection]
+ */
+export function billingStore(connection = db()) {
+  const sql = connection;
+  if (initializedBillingConnections.has(sql)) return sql;
   sql.exec(`CREATE TABLE IF NOT EXISTS tenant_billing (
     tenant_id TEXT PRIMARY KEY, customer_id TEXT UNIQUE NOT NULL,
     subscription_id TEXT, subscription_status TEXT NOT NULL DEFAULT 'incomplete',
@@ -291,6 +302,7 @@ export function billingStore() {
   if (!usageCols.has('operation_id')) sql.exec("ALTER TABLE billing_usage_events ADD COLUMN operation_id TEXT NOT NULL DEFAULT ''");
   if (!usageCols.has('batch_quantity')) sql.exec('ALTER TABLE billing_usage_events ADD COLUMN batch_quantity INTEGER NOT NULL DEFAULT 0');
 
+  if (!sql.isTransaction) initializedBillingConnections.add(sql);
   return sql;
 }
 
