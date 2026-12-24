@@ -500,12 +500,12 @@ test('test_auditoria_copy_query_link_handles_clipboard_failure_and_cleans_timers
     }
   }
 
-  // 2. Contrato consumidor em app/auditoria/page.tsx
+  // 2. Contrato consumidor em app/auditoria/page.tsx (via useClipboardCopy sobre copyTextToClipboard)
   const pageSource = readFileSync(new URL('../app/auditoria/page.tsx', import.meta.url), 'utf8');
   assert.match(
     pageSource,
-    /import\s*\{[^}]*\bcopyTextToClipboard\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
-    'app/auditoria/page.tsx deve importar copyTextToClipboard de @/lib/client',
+    /import\s*\{[^}]*\buseClipboardCopy\b[^}]*\}\s*from\s*['"]@\/lib\/use-clipboard-copy['"]/,
+    'app/auditoria/page.tsx deve importar useClipboardCopy de @/lib/use-clipboard-copy',
   );
   assert.equal(
     pageSource.includes('navigator.clipboard'),
@@ -521,23 +521,18 @@ test('test_auditoria_copy_query_link_handles_clipboard_failure_and_cleans_timers
 
   assert.match(
     handlerBody,
-    /const\s+result\s*=\s*await\s+copyTextToClipboard\(\s*fullUrl\s*\);/,
-    'handleCopyQueryLink deve usar copyTextToClipboard(fullUrl)',
-  );
-  assert.match(
-    handlerBody,
-    /if\s*\(\s*result\.ok\s*\)[\s\S]*?setLinkCopyError\(['"]['"]\)[\s\S]*?setLinkCopied\(\s*true\s*\)/,
-    'handleCopyQueryLink deve limpar linkCopyError e marcar linkCopied = true no sucesso',
-  );
-  assert.match(
-    handlerBody,
-    /else\s*\{[\s\S]*?setLinkCopied\(\s*false\s*\)[\s\S]*?setLinkCopyError\(/,
-    'handleCopyQueryLink deve resetar linkCopied = false e exibir erro amigável em pt-BR quando a cópia falhar',
+    /await\s+copyQueryLink\(\s*fullUrl\s*\);/,
+    'handleCopyQueryLink deve delegar cópia para copyQueryLink(fullUrl) via useClipboardCopy',
   );
   assert.match(
     pageSource,
-    /useEffect\(\(\)\s*=>\s*\{[\s\S]*?return\s*\(\)\s*=>\s*\{[\s\S]*?clearTimeout\(\s*copyLinkTimerRef\.current\s*\)/,
-    'app/auditoria/page.tsx deve limpar copyLinkTimerRef.current no useEffect de desmontagem',
+    /const\s+linkCopyError\s*=\s*linkCopyStatus\s*===\s*'error'\s*\?\s*linkCopyAnnouncement\s*:\s*''/,
+    'app/auditoria/page.tsx deve derivar linkCopyError do status error de useClipboardCopy',
+  );
+  assert.equal(
+    pageSource.includes('copyLinkTimerRef'),
+    false,
+    'app/auditoria/page.tsx não deve manter copyLinkTimerRef duplicado após migração para useClipboardCopy',
   );
   assert.match(
     pageSource,
