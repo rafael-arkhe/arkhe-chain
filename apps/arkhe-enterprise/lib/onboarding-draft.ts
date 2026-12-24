@@ -717,14 +717,27 @@ export async function readPemFileDraft(
   }
 }
 
+export const ENTERPRISE_ERROR_FALLBACK = 'Não foi possível concluir a operação.';
+
+export function formatEnterpriseError(
+  cause: unknown,
+  fallback: string = ENTERPRISE_ERROR_FALLBACK,
+): string {
+  const safeFallback =
+    typeof fallback === 'string' && fallback.trim()
+      ? fallback.trim()
+      : ENTERPRISE_ERROR_FALLBACK;
+  if (cause instanceof Error && cause.message.trim()) {
+    return cause.message.trim();
+  }
+  if (typeof cause === 'string' && cause.trim()) {
+    return cause.trim();
+  }
+  return safeFallback;
+}
+
 export function formatRepresentationError(failure: unknown): string {
-  if (failure instanceof Error && failure.message.trim()) {
-    return failure.message.trim();
-  }
-  if (typeof failure === 'string' && failure.trim()) {
-    return failure.trim();
-  }
-  return REPRESENTATION_ERROR_FALLBACK;
+  return formatEnterpriseError(failure, REPRESENTATION_ERROR_FALLBACK);
 }
 
 export const REPRESENTATION_KEY_EMPTY_ERROR =

@@ -10,9 +10,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use arkhe_attestation_daemon::{
     parse_expected_model_digest, serve_evidential_unix_socket_with_shutdown, serve_unix_socket,
-    serve_unix_socket_with_shutdown, AttestationLedger, EvidentialService, EvidentialSigningKey,
-    FileAnchorStore, IsolatedAttestationService, ModelAttestationPolicy, PeerAuthPolicy,
-    PersistedFormalState, DEFAULT_SHUTDOWN_TIMEOUT, DEFAULT_WINDOW_SECS,
+    serve_unix_socket_with_shutdown, AttestationLedger, ComputeAttestationPolicy,
+    EvidentialService, EvidentialSigningKey, FileAnchorStore, IsolatedAttestationService,
+    ModelAttestationPolicy, PeerAuthPolicy, PersistedFormalState, DEFAULT_SHUTDOWN_TIMEOUT,
+    DEFAULT_WINDOW_SECS,
 };
 use arkhe_kernel::AttestedAgiState;
 use clap::Parser;
@@ -77,6 +78,21 @@ struct Args {
     /// Chaves públicas Ed25519 confiáveis (64 caracteres hex, repetível) autorizadas a assinar `active_adapters`.
     #[arg(long = "trusted-adapter-pubkey")]
     trusted_adapter_pubkeys: Vec<String>,
+    /// Exige recibo MTACE `ComputeMeteringReceipt` válido (`COMP-G1..G4`) em modo fail-closed em toda requisição.
+    #[arg(long = "require-compute-attestation")]
+    require_compute_attestation: bool,
+    /// Exige atestação TEE (`report_data` e `tee_quote_digest`) no recibo MTACE (requer `--require-compute-attestation`).
+    #[arg(long = "compute-require-tee-attestation")]
+    compute_require_tee_attestation: bool,
+    /// Teto máximo permitido de `flops_consumed` no recibo MTACE (requer `--require-compute-attestation`).
+    #[arg(long = "compute-max-flops-ceiling")]
+    compute_max_flops_ceiling: Option<u128>,
+    /// Nível TRL mínimo (`1..=9`) exigido para mecanismos de governança no recibo MTACE (requer `--require-compute-attestation`).
+    #[arg(long = "compute-min-trl")]
+    compute_min_trl: Option<u8>,
+    /// Bloqueia atestação em modo fail-closed quando o alerta `WINDOW_CLOSING` (`COMP-G4`) é disparado (requer `--require-compute-attestation`).
+    #[arg(long = "compute-block-on-window-closing")]
+    compute_block_on_window_closing: bool,
 }
 
 fn load_or_create_signing_key(path: &Path) -> Result<SigningKey, String> {
@@ -216,6 +232,47 @@ async fn run_daemon(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
             trusted_adapter_signers = args.trusted_adapter_pubkeys.len(),
             "verificação fail-closed de ModelAttestation habilitada via --expected-model-digest"
         );
+    }
+
+    let any_compute_option = args.compute_require_tee_attestation
+        || args.compute_max_flops_ceiling.is_some()
+        || args.compute_min_trl.is_some()
+        || args.compute_block_on_window_closing;
+    if any_compute_option && !args.require_compute_attestation {
+        return Err(
+            "FAIL_CLOSED: opções --compute-* exigem --require-compute-attestation habilitado"
+                .into(),
+        );
+    }
+    if args.require_compute_attestation {
+        if matches!(args.compute_max_flops_ceiling, Some(0)) {
+            return Err(
+                "FAIL_CLOSED: --compute-max-flops-ceiling deve ser estritamente positivo".into(),
+            );
+        }
+        if let Some(min_trl) = args.compute_min_trl {
+            if !(1..=9).contains(&min_trl) {
+                return Err(format!(
+                    "FAIL_CLOSED: --compute-min-trl={min_trl} fora da escala canônica 1..=9"
+                )
+                .into());
+            }
+        }
+        let compute_policy = ComputeAttestationPolicy {
+            require_tee_attestation: args.compute_require_tee_attestation,
+            max_flops_ceiling: args.compute_max_flops_ceiling,
+            min_trl_for_promotion: args.compute_min_trl,
+            block_on_window_closing: args.compute_block_on_window_closing,
+            ..ComputeAttestationPolicy::default()
+        };
+        tracing::info!(
+            require_tee_attestation = compute_policy.require_tee_attestation,
+            max_flops_ceiling = ?compute_policy.max_flops_ceiling,
+            min_trl_for_promotion = ?compute_policy.min_trl_for_promotion,
+            block_on_window_closing = compute_policy.block_on_window_closing,
+            "verificação fail-closed de ComputeMeteringReceipt (COMP-G1..G4) habilitada via --require-compute-attestation"
+        );
+        service_inner = service_inner.with_compute_attestation_policy(compute_policy);
     }
     let service = Arc::new(service_inner);
     let vk_hex = hex::encode(service.verifying_key().to_bytes());

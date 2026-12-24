@@ -39,6 +39,11 @@ FEDERATED_VECTOR_MIRRORS: tuple[tuple[str, str, str], ...] = (
         "tests/vectors/afir_mldsa65_v1.json",
         "tests/vectors/afir_mldsa65_v1.json",
     ),
+    (
+        "aaca_conformance",
+        "tests/vectors/aaca_conformance_v1.json",
+        "tests/vectors/aaca_conformance_v1.json",
+    ),
 )
 HARNESS_CONTRACT_SCHEMA_VERSION = "arkhe.f3.unified-ood-harness.v1"
 HARNESS_CONTRACT_PROTOCOL_VERSION = "arkhe.f3.cognitive-runtime-integration.v1"

@@ -120,6 +120,7 @@ POL_G1_SEGMENT_ALLOWED_KEYS: frozenset[str] = frozenset(
 POL_G1_FORBIDDEN_UNSEGMENTED_CODES: frozenset[str] = frozenset(
     {
         "",
+        "001",
         "ALL",
         "ANY",
         "GLOBAL",
@@ -135,9 +136,46 @@ POL_G1_FORBIDDEN_UNSEGMENTED_CODES: frozenset[str] = frozenset(
         "PLACEHOLDER",
     }
 )
-POL_G1_REGION_CODE_PATTERN = re.compile(r"^[A-Z]{2}(?:-[A-Z0-9]{2,4})?$")
+POL_G1_REGION_CODE_PATTERN = re.compile(r"^(?:[A-Z]{2}(?:-[A-Z0-9]{2,4})?|[0-9]{3})$")
 POL_G1_SECTOR_CODE_PATTERN = re.compile(
     r"^(?:CNAE-[0-9]{2,4}(?:-[0-9A-Z]{1,2})?|ISIC-[A-U](?:[0-9]{2,4})?)$"
+)
+# Allowlists canônicas compartilhadas com `arkhe-governance` e `arkhe-observability` (Rust):
+# exclusivamente códigos segmentados ISO-3166 alpha-2/subdivisão ou UN M49 (exceto 001/World)
+# e códigos setoriais CNAE/ISIC, proibindo "global", "na" e slugs livres.
+POL_G1_ALLOWED_REGIONS: tuple[str, ...] = (
+    "142",
+    "150",
+    "419",
+    "AU",
+    "BR",
+    "BR-SP",
+    "CA",
+    "DE",
+    "EU",
+    "FR",
+    "GB",
+    "IN",
+    "JP",
+    "MX",
+    "SG",
+    "US",
+)
+POL_G1_ALLOWED_SECTORS: tuple[str, ...] = (
+    "CNAE-3511",
+    "CNAE-6110",
+    "CNAE-6201",
+    "CNAE-6311",
+    "CNAE-6421",
+    "CNAE-8411",
+    "CNAE-8610",
+    "ISIC-D35",
+    "ISIC-J61",
+    "ISIC-J62",
+    "ISIC-J63",
+    "ISIC-K64",
+    "ISIC-O84",
+    "ISIC-Q86",
 )
 
 EVIDENCE_POL_G1_UNEXPECTED_PROPERTIES = "EVIDENCE_POL_G1_UNEXPECTED_PROPERTIES"

@@ -26,6 +26,7 @@ pub const MAX_ADMISSION_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
 /// com mapas indexados por chave pública Ed25519 `[u8; 32]`) e decodificação JSON
 /// quando o payload inicia com `{`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AdmissionSnapshotFile {
     pub reputation_snapshot: ReputationStateSnapshot,
     #[serde(default)]
@@ -743,5 +744,37 @@ mod tests {
         assert!(matches!(corrupt_err, AdmissionLoadError::Decode(_)));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_admission_snapshot_json_rejects_unknown_fields() {
+        let tracker = AgentReputationTracker::with_policy(100_000, 1);
+        let rep_snap =
+            ReputationStateSnapshot::from_tracker(&tracker, &HashSet::new()).expect("snapshot");
+        let valid_payload = AdmissionSnapshotFile {
+            reputation_snapshot: rep_snap,
+            validator_registry: None,
+            captured_at_unix_secs: 5_000,
+            expected_reputation_state_root: None,
+            config: None,
+        };
+
+        let valid_json = serde_json::to_vec(&valid_payload).expect("serializar snapshot JSON");
+        AdmissionSnapshotFile::from_bytes(&valid_json)
+            .expect("JSON válido de AdmissionSnapshotFile deve ser aceito");
+
+        let mut with_unknown = serde_json::to_value(&valid_payload).unwrap();
+        with_unknown
+            .as_object_mut()
+            .unwrap()
+            .insert("unexpected_field".to_string(), serde_json::json!(true));
+        let unknown_bytes = serde_json::to_vec(&with_unknown).unwrap();
+
+        let err = AdmissionSnapshotFile::from_bytes(&unknown_bytes)
+            .expect_err("AdmissionSnapshotFile::from_bytes deve rejeitar campos desconhecidos");
+        assert!(
+            matches!(err, AdmissionLoadError::Decode(_)),
+            "esperado AdmissionLoadError::Decode, obtido {err:?}"
+        );
     }
 }
