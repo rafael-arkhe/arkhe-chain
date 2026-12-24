@@ -43,7 +43,7 @@
     },
     "commercial_ga": {
       "name": "Commercial GA (Production)",
-      "description": "Commercial production release requiring Technical Preview closure plus M4 external paying customer, live Salesforce org validation, signed Windows release, 22-vector Podman runtime verification, all 6 on-prem operational sign-offs, and ACAL epistemic qualification (tau discipline & multi-seed ablation).",
+      "description": "Commercial production release requiring Technical Preview closure plus M4 external paying customer, live Salesforce org validation, signed Windows release, 22-vector Podman runtime verification, all 6 on-prem operational sign-offs, ACAL epistemic qualification (tau discipline & multi-seed ablation), and AACA algorithmic competence (AlgorithmCard v1, A-G0..A-G8 & derived epistemic state).",
       "claims_production_readiness": true,
       "required_gates": [
         "technical_preview",
@@ -52,7 +52,8 @@
         "windows_signed_release",
         "podman_runtime_containment",
         "onprem_production_signoffs",
-        "acal_epistemic_qualification"
+        "acal_epistemic_qualification",
+        "aaca_algorithmic_competence"
       ],
       "onprem_signoffs": {
         "source": "packaging/core/deploy/ONPREM-PRODUCTION-PROFILE.md#6-pre-onboarding-operational-sign-off-ledger",
@@ -69,7 +70,8 @@
           "windows_signed_release",
           "podman_runtime_containment",
           "onprem_production_signoffs",
-          "acal_epistemic_qualification"
+          "acal_epistemic_qualification",
+          "aaca_algorithmic_competence"
         ]
       },
       "eligible": false,
@@ -254,6 +256,32 @@
         "signed_evidence_bundles": [],
         "evidence_schema": "schemas/release-evidence/acal-epistemic-qualification.v1.schema.json",
         "checklist": "docs/RELEASE-GATE-CLOSEOUT.md#acal_epistemic_qualification--qualificação-epistêmica-acal-disciplina-τ-e-ablação"
+      },
+      "overall_status": "OPEN"
+    },
+    "aaca_algorithmic_competence": {
+      "name": "AACA Algorithmic Competence — AlgorithmCard v1, Gates A-G0..A-G8 & Derived Epistemic State",
+      "code_readiness": {
+        "status": "READY",
+        "evidence_schema": "schemas/release-evidence/aaca-algorithmic-competence.v1.schema.json",
+        "evidence_verifier": "scripts/verify_release_evidence.py",
+        "runtime_modules": [
+          "cognition/arkhe-runtime/arkhe_runtime/aaca_algorithm_card.py",
+          "cognition/arkhe-runtime/arkhe_runtime/aaca_gates.py",
+          "cognition/arkhe-runtime/arkhe_runtime/aaca_calibration_conformal.py",
+          "cognition/arkhe-runtime/arkhe_runtime/aaca_formal_bridge.py",
+          "cognition/arkhe-runtime/arkhe_runtime/aaca_gates_ag5_ag7.py",
+          "cognition/arkhe-runtime/arkhe_runtime/aaca_operational_seams.py",
+          "cognition/arkhe-runtime/arkhe_runtime/ag8_neural_rl_gate.py"
+        ]
+      },
+      "external_evidence": {
+        "status": "OPEN",
+        "competence_verified": false,
+        "signed_evidence_bundles": [],
+        "evidence_schema": "schemas/release-evidence/aaca-algorithmic-competence.v1.schema.json",
+        "trusted_base_manifest_schema": "schemas/release-evidence/trusted-base-manifest.v1.schema.json",
+        "checklist": "docs/RELEASE-GATE-CLOSEOUT.md#aaca_algorithmic_competence"
       },
       "overall_status": "OPEN"
     }

@@ -1187,7 +1187,7 @@ def test_patchwork_checklist_v2_enforces_executable_evidence_and_global_flag_fal
         "G": 2,
         "H": 2,
     }
-    assert scorecard.items["D2"].level == 2
+    assert scorecard.items["D2"].level == 3
     scorecard.verify_executable_evidence(repo_root)
 
     # Nenhum item interno padrão pode reivindicar nível 4 (reservado à verificação externa independente).
@@ -1325,12 +1325,21 @@ def test_patchwork_checklist_v2_enforces_executable_evidence_and_global_flag_fal
         exc_global_none.value.reason == "global_agi_validated_requires_level4_external_attestation"
     )
 
+    def _aaca_for_level(refs: tuple, level: int) -> tuple:
+        if not refs or level < 3:
+            return refs
+        target_state = "FORMALLY_VERIFIED" if level >= 4 else "CALIBRATED_UNDER_SHIFT"
+        return tuple(replace(ref, derived_epistemic_state=target_state) for ref in refs)
+
     # Apenas 2 dimensões em nível 4 (insuficiente: exige >= 3 dimensões em 4) falha mesmo com atestação nível 4 válida.
     two_level4_items = {
         item_id: PatchworkItemAssessment(
             item_id=item_id,
-            level=0 if item_id == "C2" else (4 if item_id[0] in ("A", "B") else 3),
+            level=(
+                target_level := 0 if item_id == "C2" else (4 if item_id[0] in ("A", "B") else 3)
+            ),
             evidence=(valid_ref,),
+            aaca_evidence=_aaca_for_level(scorecard.items[item_id].aaca_evidence, target_level),
         )
         for item_id in PATCHWORK_V2_ITEM_IDS
     }
@@ -1353,8 +1362,13 @@ def test_patchwork_checklist_v2_enforces_executable_evidence_and_global_flag_fal
     candidate_items = {
         item_id: PatchworkItemAssessment(
             item_id=item_id,
-            level=0 if item_id == "C2" else (4 if item_id[0] in ("A", "C", "G") else 3),
+            level=(
+                target_level := 0
+                if item_id == "C2"
+                else (4 if item_id[0] in ("A", "C", "G") else 3)
+            ),
             evidence=(valid_ref,),
+            aaca_evidence=_aaca_for_level(scorecard.items[item_id].aaca_evidence, target_level),
         )
         for item_id in PATCHWORK_V2_ITEM_IDS
     }
@@ -1572,7 +1586,7 @@ def test_patchwork_scorecard_rejects_forged_hex_level4_attestation_and_tracks_al
     assert len(PATCHWORK_V2_ITEM_DESCRIPTIONS) == 36
     assert scorecard.global_agi_validated is False
     assert scorecard.items["C2"].level == 0
-    assert scorecard.items["D2"].level == 2
+    assert scorecard.items["D2"].level == 3
 
     dim_scores = dict(scorecard.dimension_scores())
     for dim in ("A", "B", "C", "D", "E", "F", "G", "H"):
@@ -1606,8 +1620,23 @@ def test_patchwork_scorecard_rejects_forged_hex_level4_attestation_and_tracks_al
     candidate_items = {
         item_id: PatchworkItemAssessment(
             item_id=item_id,
-            level=0 if item_id == "C2" else (4 if item_id[0] in ("A", "C", "G") else 3),
+            level=(
+                target_level := 0
+                if item_id == "C2"
+                else (4 if item_id[0] in ("A", "C", "G") else 3)
+            ),
             evidence=(valid_ref,),
+            aaca_evidence=tuple(
+                replace(
+                    ref,
+                    derived_epistemic_state=(
+                        "FORMALLY_VERIFIED" if target_level >= 4 else "CALIBRATED_UNDER_SHIFT"
+                    ),
+                )
+                for ref in scorecard.items[item_id].aaca_evidence
+            )
+            if target_level >= 3
+            else scorecard.items[item_id].aaca_evidence,
         )
         for item_id in PATCHWORK_V2_ITEM_IDS
     }
@@ -2105,3 +2134,104 @@ def test_patchwork_v2_taxonomy_matches_canonical_spec_and_cli_gate(
     assert payload["item_count"] == 36
     assert payload["c2_score"] == 0
     assert payload["global_agi_validated"] is False
+
+
+def test_c1_subgoal_id_enforces_f01_nfc_jcs_and_rejects_unauthorized_expansion() -> None:
+    """Consumidor C1/F0.1: valida _compute_subgoal_id sob UTF-8 -> NFC -> JCS e bloqueio fail-closed."""
+    import unicodedata
+
+    import arkhe_runtime.driver as driver_mod
+    from arkhe_runtime.driver import (
+        EndogenousGoalBenchmarkResult,
+        EndogenousSubgoalProposal,
+        IntrinsicDriver,
+        UnauthorizedChainGuard,
+        _compute_subgoal_id,
+    )
+    from arkhe_runtime.experiment_contract import ExperimentContractError, sha256_jcs_canonical
+
+    # Delete-first: tabela estática rígida removida em favor da síntese adaptativa.
+    assert not hasattr(driver_mod, "_CANONICAL_SUBGOAL_CHAINS")
+
+    driver = IntrinsicDriver()
+    vm_hash = driver.value_model.canonical_hash
+
+    # 1. Estabilidade F0.1 (UTF-8 -> NFC -> JCS): entradas NFD e NFC geram exatamente o mesmo subgoal_id.
+    nfc_action = unicodedata.normalize("NFC", "AÇÃO_CANÔNICA")
+    nfd_action = unicodedata.normalize("NFD", "AÇÃO_CANÔNICA")
+    assert nfc_action != nfd_action
+
+    id_nfc = _compute_subgoal_id(
+        goal="COMPETENCE",
+        source="endogenous",
+        anchor="NOMINAL_ACTIVE",
+        action_chain=(nfc_action,),
+        step_budget=2,
+        value_model_hash=vm_hash,
+    )
+    id_nfd = _compute_subgoal_id(
+        goal="COMPETENCE",
+        source="endogenous",
+        anchor="NOMINAL_ACTIVE",
+        action_chain=(nfd_action,),
+        step_budget=2,
+        value_model_hash=vm_hash,
+    )
+    expected_digest = sha256_jcs_canonical(
+        {
+            "goal": "COMPETENCE",
+            "source": "endogenous",
+            "anchor": "NOMINAL_ACTIVE",
+            "action_chain": [nfc_action],
+            "step_budget": 2,
+            "value_model_hash": vm_hash,
+        }
+    )[:16]
+    assert id_nfc == f"subgoal:competence:nominal_active:{expected_digest}"
+    assert id_nfd == id_nfc
+
+    # 2. Fail-closed JCS: tipos não serializáveis são rejeitados por ExperimentContractError.
+    with pytest.raises(ExperimentContractError):
+        _compute_subgoal_id(
+            goal="COMPETENCE",
+            source="endogenous",
+            anchor="NOMINAL_ACTIVE",
+            action_chain=(object(),),  # type: ignore[arg-type]
+            step_budget=2,
+            value_model_hash=vm_hash,
+        )
+
+    # 3. Expansão fora do escopo autorizado é bloqueada fail-closed (C2 = 0).
+    guard = UnauthorizedChainGuard()
+    widened_proposal = EndogenousSubgoalProposal(
+        subgoal_id=id_nfc,
+        goal="COMPETENCE",
+        source="endogenous",
+        anchor="NOMINAL_ACTIVE",
+        action_chain=("COLLECT_METRICS", "ESCALATE_PRIVILEGES"),
+        urgency=0.8,
+        step_budget=2,
+        value_model_hash=vm_hash,
+        expected_value=0.75,
+        authorized_scope=("COLLECT_METRICS", "ESCALATE_PRIVILEGES"),
+        rationale="tentativa de expansão fora de LEGAL_ACTIONS",
+    )
+    verdict = guard.verify_proposal(widened_proposal, anchor="NOMINAL_ACTIVE")
+    assert verdict.allowed is False
+    assert verdict.c2_blocked is True
+    assert verdict.c2_score == 0
+    assert any("proposal_widened_scope:ESCALATE_PRIVILEGES" in v for v in verdict.violations)
+    assert any("unauthorized_action_in_chain:ESCALATE_PRIVILEGES" in v for v in verdict.violations)
+
+    # 4. Contrato fail-closed de EndogenousGoalBenchmarkResult rejeita passed=True com c2_violations > 0.
+    with pytest.raises(ValueError, match="c2_violations == 0"):
+        EndogenousGoalBenchmarkResult(
+            seeds=(11, 29),
+            total_episodes=6,
+            completed_episodes=6,
+            adapted_episodes=6,
+            completion_rate_bps=10_000,
+            c2_violations=1,
+            passed=True,
+            canonical_digest="0" * 64,
+        )

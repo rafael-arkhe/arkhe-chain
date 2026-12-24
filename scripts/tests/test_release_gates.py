@@ -46,6 +46,8 @@ def _copy_minimal_repo(tmp: Path) -> Path:
         rg.ACAL_EVIDENCE_SCHEMA_REL,
         rg.ACAL_AGENT_LIB_REL,
         rg.ACAL_EVAL_WORKER_REL,
+        rg.AACA_EVIDENCE_SCHEMA_REL,
+        *rg.AACA_REQUIRED_RUNTIME_MODULES,
         rg.EVIDENCE_VERIFIER_REL,
         "integration/arkhe-crm-bridge/salesforce/package.json",
         "integration/arkhe-crm-bridge/salesforce/scripts/check_metadata.py",
@@ -132,6 +134,7 @@ class ReleaseGatesTests(unittest.TestCase):
             "windows_signed_release",
             "podman_runtime_containment",
             "acal_epistemic_qualification",
+            "aaca_algorithmic_competence",
         ):
             self.assertEqual(gates[gate_id]["code_readiness"]["status"], "READY", msg=gate_id)
             self.assertEqual(gates[gate_id]["external_evidence"]["status"], "OPEN", msg=gate_id)
@@ -157,6 +160,8 @@ class ReleaseGatesTests(unittest.TestCase):
         self.assertIn("podman_runtime_containment", ga["external_evidence"]["blocking_gates"])
         self.assertIn("acal_epistemic_qualification", ga["required_gates"])
         self.assertIn("acal_epistemic_qualification", ga["external_evidence"]["blocking_gates"])
+        self.assertIn("aaca_algorithmic_competence", ga["required_gates"])
+        self.assertIn("aaca_algorithmic_competence", ga["external_evidence"]["blocking_gates"])
         self.assertNotIn("podman_runtime_qualification", ga["required_gates"])
         self.assertNotIn("podman_runtime_qualification", ga["external_evidence"]["blocking_gates"])
         self.assertEqual(ga["onprem_signoffs"]["required_count"], 6)
@@ -176,6 +181,7 @@ class ReleaseGatesTests(unittest.TestCase):
         self.assertEqual(required_gates.count("windows_signed_release"), 1)
         self.assertEqual(required_gates.count("podman_runtime_containment"), 1)
         self.assertEqual(required_gates.count("acal_epistemic_qualification"), 1)
+        self.assertEqual(required_gates.count("aaca_algorithmic_competence"), 1)
         self.assertNotIn("podman_runtime_qualification", required_gates)
         self.assertNotIn("podman_runtime_qualification", blocking_gates)
 
@@ -961,6 +967,54 @@ class ReleaseGatesTests(unittest.TestCase):
                     f"disparar para arquivo não relacionado `{unrelated_path}`."
                 ),
             )
+
+    def test_gate0_workflow_runs_all_release_gate_and_sandbox_qualification_suites(self) -> None:
+        wf_path = ROOT / rg.GATE0_WORKFLOW_REL
+        self.assertTrue(wf_path.is_file(), msg=f"Workflow ausente: {rg.GATE0_WORKFLOW_REL}")
+        wf_text = wf_path.read_text(encoding="utf-8")
+
+        tests_dir = ROOT / "scripts" / "tests"
+        required_suites = sorted(
+            {
+                *(p.name for p in tests_dir.glob("test_release_*gate*.py")),
+                "test_release_sandbox_qualification.py",
+            }
+        )
+        self.assertGreaterEqual(
+            len(required_suites),
+            7,
+            msg=f"Esperadas todas as suítes de governança de release, encontrado: {required_suites}",
+        )
+        for suite_name in required_suites:
+            self.assertTrue(
+                (tests_dir / suite_name).is_file(),
+                msg=f"Suíte esperada não encontrada em scripts/tests/: {suite_name}",
+            )
+            self.assertIn(
+                suite_name,
+                wf_text,
+                msg=(
+                    f"{rg.GATE0_WORKFLOW_REL} deve executar a suíte `{suite_name}` "
+                    "no passo de testes de governança de release."
+                ),
+            )
+
+        self.assertGreaterEqual(
+            wf_text.count('"scripts/release_governance_contract.py"'),
+            2,
+            msg=(
+                f"{rg.GATE0_WORKFLOW_REL} deve monitorar `scripts/release_governance_contract.py` "
+                "nos filtros pull_request.paths e push.paths."
+            ),
+        )
+        self.assertGreaterEqual(
+            wf_text.count('"scripts/tests/test_release_*.py"'),
+            2,
+            msg=(
+                f"{rg.GATE0_WORKFLOW_REL} deve monitorar `scripts/tests/test_release_*.py` "
+                "nos filtros pull_request.paths e push.paths."
+            ),
+        )
 
 
 if __name__ == "__main__":

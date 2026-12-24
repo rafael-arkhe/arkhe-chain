@@ -808,6 +808,7 @@ async fn spawn_mesh_with_options(
         emergent_policy_budget: Default::default(),
         seam_s7: None,
         fleet_ood_reporter: None,
+        cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
     };
     (cfg, gateway_key, cog_key, ver_keys, rt_key, cog_addr)
 }
@@ -1456,6 +1457,7 @@ async fn multiprocess_cross_repo_binaries_e2e() {
         emergent_policy_budget: Default::default(),
         seam_s7: None,
         fleet_ood_reporter: None,
+        cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
     };
 
     let coordinator = FederationCoordinator::try_new(cfg).unwrap();
@@ -1807,6 +1809,7 @@ async fn multi_hub_quorum_rejects_divergent_hub_and_propagates_network_quarantin
         emergent_policy_budget: Default::default(),
         seam_s7: None,
         fleet_ood_reporter: None,
+        cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
     };
     assert!(FederationCoordinator::try_new(bad_cfg.clone()).is_err());
     bad_cfg.quorum_k = 4;
@@ -1836,6 +1839,7 @@ async fn multi_hub_quorum_rejects_divergent_hub_and_propagates_network_quarantin
         emergent_policy_budget: Default::default(),
         seam_s7: None,
         fleet_ood_reporter: None,
+        cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
     };
     let coordinator = Arc::new(FederationCoordinator::try_new(cfg).unwrap());
     let gate = test_gate();
@@ -2516,6 +2520,7 @@ async fn federated_work_hedges_slow_cognition_and_fans_out_quorum_over_warm_chan
         emergent_policy_budget: Default::default(),
         seam_s7: None,
         fleet_ood_reporter: None,
+        cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
     };
     let coordinator = FederationCoordinator::try_new(cfg)
         .unwrap()
@@ -3414,6 +3419,7 @@ async fn federated_work_reaches_quorum_concurrently_despite_stalled_hub() {
         emergent_policy_budget: Default::default(),
         seam_s7: None,
         fleet_ood_reporter: None,
+        cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
     };
 
     let coordinator = FederationCoordinator::try_new(cfg).unwrap();
@@ -3659,6 +3665,7 @@ async fn federated_work_reuses_mtls_channels_across_requests() {
         emergent_policy_budget: Default::default(),
         seam_s7: None,
         fleet_ood_reporter: None,
+        cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
     };
 
     let coordinator = FederationCoordinator::try_new(cfg).unwrap();
@@ -5607,4 +5614,243 @@ async fn test_seam_s7_cascade_revocation_survives_runtime_restart() {
 
     rpc_server.abort();
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn cascade_revoke_seam_s7_enforces_parallel_sla_budget_and_fails_closed_on_timeout() {
+    use arkhe_lease_distributor::{
+        DistributorError, OnChainAuthorityGrant, OnChainOperationalContext,
+        OnChainOperationalEnvelope, SeamS7AuthorityPublisher,
+    };
+    use arkhe_runtime::{
+        emergent_aggregator::NdjsonCorrelatedAuditSink,
+        federation::{
+            PublishedSeamS7Authority, DEFAULT_CASCADE_REVOCATION_SLA_MS,
+            PHYSICAL_CASCADE_REVOCATION_SLA_MS,
+        },
+    };
+    use std::time::Instant;
+
+    struct DelayedSeamS7Publisher {
+        default_delay: Duration,
+        slow_proposal_hash: Option<[u8; 32]>,
+        slow_delay: Duration,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl SeamS7AuthorityPublisher for DelayedSeamS7Publisher {
+        async fn register_authority_token_with_envelope(
+            &self,
+            _grant: &OnChainAuthorityGrant,
+            _envelope: &OnChainOperationalEnvelope,
+        ) -> Result<String, DistributorError> {
+            Ok("0xregister".into())
+        }
+
+        async fn enforce_seam_s7_with_envelope(
+            &self,
+            _proposal_hash: [u8; 32],
+            _model_id: [u8; 32],
+            _message_hash: [u8; 32],
+            _signer_key: [u8; 32],
+            _context: &OnChainOperationalContext,
+        ) -> Result<String, DistributorError> {
+            Ok("0xenforce".into())
+        }
+
+        async fn revoke_authority_token(
+            &self,
+            proposal_hash: [u8; 32],
+            _model_id: [u8; 32],
+            _message_hash: [u8; 32],
+            _signer_key: [u8; 32],
+        ) -> Result<String, DistributorError> {
+            let idx = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let delay = if self.slow_proposal_hash == Some(proposal_hash) {
+                self.slow_delay
+            } else {
+                self.default_delay
+            };
+            tokio::time::sleep(delay).await;
+            Ok(format!("0x{:064x}", idx))
+        }
+    }
+
+    fn make_published_authority(seed: u8) -> PublishedSeamS7Authority {
+        PublishedSeamS7Authority {
+            token_id: format!("tok-sla-{seed}"),
+            proposal_hash: [seed; 32],
+            model_id: [seed.wrapping_add(10); 32],
+            message_hash: [seed.wrapping_add(20); 32],
+            signer_key: [seed.wrapping_add(30); 32],
+            commit_certificate_digest: [seed.wrapping_add(40); 32],
+            expires_at: 1_900_000_000,
+            prereg_refutation_hash: [0xAB; 32],
+            envelope: OnChainOperationalEnvelope {
+                chain_id: 421_614,
+                max_latency_ms: 250,
+                hardware_profile_hash: [0xCD; 32],
+                model_id: [seed.wrapping_add(10); 32],
+            },
+            tx_hash: format!("0xpub{seed:02x}"),
+        }
+    }
+
+    let (base_cfg, _gateway_key, _cog_key, _ver_keys, _rt_key, _) = spawn_mesh(false, false).await;
+
+    // 1. Fan-out concorrente: 4 tokens ativos com publisher de 80 ms cada devem completar em < 150 ms
+    //    (execução sequencial levaria >= 320 ms e falharia imediatamente).
+    let audit_path_ok = std::env::temp_dir().join(format!(
+        "arkhe-seam-s7-parallel-sla-ok-{}.ndjson",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&audit_path_ok);
+    let _ = std::fs::remove_file(
+        arkhe_runtime::federation::derive_seam_s7_authority_wal_path(&audit_path_ok),
+    );
+
+    let mut cfg_ok = base_cfg.clone();
+    cfg_ok.correlated_audit_path = Some(audit_path_ok.clone());
+    assert_eq!(
+        cfg_ok.cascade_revocation_sla_ms,
+        DEFAULT_CASCADE_REVOCATION_SLA_MS
+    );
+
+    let parallel_calls = Arc::new(AtomicUsize::new(0));
+    let parallel_publisher = Arc::new(DelayedSeamS7Publisher {
+        default_delay: Duration::from_millis(80),
+        slow_proposal_hash: None,
+        slow_delay: Duration::ZERO,
+        calls: parallel_calls.clone(),
+    });
+    let audit_sink_ok = Arc::new(NdjsonCorrelatedAuditSink::open(audit_path_ok.clone()).unwrap());
+    let coord_ok = FederationCoordinator::try_new(cfg_ok)
+        .unwrap()
+        .with_audit_sink(audit_sink_ok)
+        .with_seam_s7_publisher(parallel_publisher)
+        .with_strict_seam_s7_publishing(true);
+
+    for seed in 1u8..=4 {
+        coord_ok
+            .seam_s7_authority_store()
+            .record_published(make_published_authority(seed))
+            .expect("seed active Seam S7 token in WAL");
+    }
+    assert_eq!(coord_ok.active_seam_s7_authorities().len(), 4);
+
+    let started = Instant::now();
+    let revoked_txs = coord_ok
+        .cascade_revoke_seam_s7_authorities(
+            "corr-parallel-sla-ok",
+            [0x11; 32],
+            "parallel_sla_benchmark",
+        )
+        .await
+        .expect("4 concurrent 80ms revocations must complete within 500ms SLA");
+    let wall_elapsed = started.elapsed();
+
+    assert_eq!(revoked_txs.len(), 4);
+    assert_eq!(parallel_calls.load(Ordering::SeqCst), 4);
+    assert!(
+        wall_elapsed < Duration::from_millis(150),
+        "expected concurrent fan-out to finish in < 150ms (sequential would take >= 320ms), took {:?}",
+        wall_elapsed
+    );
+    assert!(
+        coord_ok.active_seam_s7_authorities().is_empty(),
+        "all 4 active Seam S7 tokens must be persisted as revoked in WAL"
+    );
+    let audit_ok_contents = std::fs::read_to_string(&audit_path_ok).unwrap();
+    assert!(audit_ok_contents.contains("seam_s7_cascade_revocation"));
+
+    // 2. Fail-closed em estouro de SLA físico (100 ms): um publisher lento (250 ms) estoura o
+    //    budget de SLA, retorna SeamS7RevocationSlaExceeded, mantém o token lento ativo no WAL
+    //    para retentativa fail-closed e grava auditoria correlacionada.
+    let audit_path_timeout = std::env::temp_dir().join(format!(
+        "arkhe-seam-s7-parallel-sla-timeout-{}.ndjson",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&audit_path_timeout);
+    let _ = std::fs::remove_file(
+        arkhe_runtime::federation::derive_seam_s7_authority_wal_path(&audit_path_timeout),
+    );
+
+    let mut cfg_timeout = base_cfg;
+    cfg_timeout.correlated_audit_path = Some(audit_path_timeout.clone());
+    let timeout_calls = Arc::new(AtomicUsize::new(0));
+    let slow_token_proposal = [4u8; 32];
+    let timeout_publisher = Arc::new(DelayedSeamS7Publisher {
+        default_delay: Duration::from_millis(20),
+        slow_proposal_hash: Some(slow_token_proposal),
+        slow_delay: Duration::from_millis(250),
+        calls: timeout_calls.clone(),
+    });
+    let audit_sink_timeout =
+        Arc::new(NdjsonCorrelatedAuditSink::open(audit_path_timeout.clone()).unwrap());
+    let coord_timeout = FederationCoordinator::try_new(cfg_timeout)
+        .unwrap()
+        .with_audit_sink(audit_sink_timeout)
+        .with_seam_s7_publisher(timeout_publisher)
+        .with_strict_seam_s7_publishing(true)
+        .with_cascade_revocation_sla_ms(PHYSICAL_CASCADE_REVOCATION_SLA_MS);
+    assert_eq!(
+        coord_timeout.cascade_revocation_sla_ms(),
+        PHYSICAL_CASCADE_REVOCATION_SLA_MS
+    );
+
+    for seed in 1u8..=4 {
+        coord_timeout
+            .seam_s7_authority_store()
+            .record_published(make_published_authority(seed))
+            .expect("seed active Seam S7 token in WAL for timeout test");
+    }
+
+    let timeout_err = coord_timeout
+        .cascade_revoke_seam_s7_authorities(
+            "corr-parallel-sla-timeout",
+            [0x22; 32],
+            "physical_sla_budget_exceeded",
+        )
+        .await
+        .expect_err("cascade revocation exceeding 100ms physical SLA MUST fail closed");
+
+    match &timeout_err {
+        FederationError::SeamS7RevocationSlaExceeded {
+            sla_ms,
+            revoked_count,
+            total_tokens,
+            ..
+        } => {
+            assert_eq!(*sla_ms, PHYSICAL_CASCADE_REVOCATION_SLA_MS);
+            assert_eq!(*total_tokens, 4);
+            assert!(
+                *revoked_count < 4,
+                "timed-out token must not be counted as revoked"
+            );
+        }
+        other => panic!("expected SeamS7RevocationSlaExceeded, got: {other:?}"),
+    }
+    assert_eq!(timeout_err.error_code(), "SEAM_S7_REVOCATION_SLA_EXCEEDED");
+
+    let remaining_active = coord_timeout.active_seam_s7_authorities();
+    assert!(
+        remaining_active
+            .iter()
+            .any(|t| t.proposal_hash == slow_token_proposal),
+        "slow timed-out token must remain active in WAL for fail-closed retry"
+    );
+
+    let audit_timeout_contents = std::fs::read_to_string(&audit_path_timeout).unwrap();
+    assert!(audit_timeout_contents.contains("seam_s7_cascade_revocation"));
+    assert!(audit_timeout_contents.contains("SEAM_S7_REVOCATION_SLA_EXCEEDED"));
+
+    let _ = std::fs::remove_file(&audit_path_ok);
+    let _ = std::fs::remove_file(
+        arkhe_runtime::federation::derive_seam_s7_authority_wal_path(&audit_path_ok),
+    );
+    let _ = std::fs::remove_file(&audit_path_timeout);
+    let _ = std::fs::remove_file(
+        arkhe_runtime::federation::derive_seam_s7_authority_wal_path(&audit_path_timeout),
+    );
 }

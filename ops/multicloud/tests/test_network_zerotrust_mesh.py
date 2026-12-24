@@ -21,6 +21,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -45,6 +46,8 @@ INFRA_DIR = ROOT / "ops/multicloud/infra"
 DEV_MAIN_TF = INFRA_DIR / "environments/dev/main.tf"
 AWS_EKS_MAIN_TF = INFRA_DIR / "modules/aws-eks/main.tf"
 AZURE_AKS_MAIN_TF = INFRA_DIR / "modules/azure-aks/main.tf"
+MULTICLOUD_POLICIES_DIR = ROOT / "ops/multicloud/policies"
+TERRAFORM_REGO = MULTICLOUD_POLICIES_DIR / "terraform.rego"
 ARGOCD_APP_PROJECT = ROOT / "ops/multicloud/gitops/projects/arkhe.yaml.example"
 ARGOCD_DATA_PLANE_APPSET = ROOT / "ops/multicloud/gitops/applicationsets/data-plane.yaml"
 ENTERPRISE_CADDYFILE = ROOT / "ops/enterprise/Caddyfile"
@@ -79,6 +82,101 @@ def _helm_cmd(subcommand: str, cloud: str, extra_args: list[str]) -> list[str]:
     )
     cmd.extend(extra_args)
     return cmd
+
+
+def _parse_spiffe_ns_sa(principal: str) -> tuple[str, str]:
+    trimmed = principal.removeprefix("spiffe://")
+    parts = trimmed.split("/")
+    assert len(parts) == 5 and parts[1] == "ns" and parts[3] == "sa", (
+        f"Principal SPIFFE inválido: {principal!r}"
+    )
+    return parts[2], parts[4]
+
+
+def _assert_consolidated_cilium_mtls_l7_policy(
+    docs: list[dict],
+    expected_principals: list[str],
+    context: str,
+) -> dict:
+    """Valida emissão de uma única CiliumNetworkPolicy consolidada (mTLS STRICT + SPIFFE + L7 HTTP)."""
+    cilium_docs = [d for d in docs if d.get("kind") == "CiliumNetworkPolicy"]
+    assert len(cilium_docs) == 1, (
+        f"{context} deve renderizar exatamente 1 CiliumNetworkPolicy consolidada "
+        f"(sem duplicar <release>-mesh-mtls + <release>-cilium-l7); obtido {len(cilium_docs)}: "
+        f"{[d.get('metadata', {}).get('name') for d in cilium_docs]}"
+    )
+    cnp = cilium_docs[0]
+    labels = cnp.get("metadata", {}).get("labels", {})
+    assert labels.get("security.arkhe.io/mesh-provider") == "cilium", (
+        f"{context} deve rotular a CiliumNetworkPolicy consolidada com security.arkhe.io/mesh-provider=cilium."
+    )
+    assert labels.get("security.arkhe.io/mtls-mode") == "strict", (
+        f"{context} deve rotular a CiliumNetworkPolicy consolidada com security.arkhe.io/mtls-mode=strict."
+    )
+    assert labels.get("security.arkhe.io/policy") == "cilium-l7", (
+        f"{context} deve preservar security.arkhe.io/policy=cilium-l7 na CiliumNetworkPolicy consolidada."
+    )
+    assert labels.get("security.arkhe.io/encryption") in {"wireguard", "ipsec"}, (
+        f"{context} deve preservar security.arkhe.io/encryption na CiliumNetworkPolicy consolidada."
+    )
+
+    ingress_rules = cnp.get("spec", {}).get("ingress")
+    assert isinstance(ingress_rules, list), f"{context} deve declarar spec.ingress como lista."
+
+    expected_pairs = {_parse_spiffe_ns_sa(p) for p in expected_principals}
+    if not expected_pairs:
+        assert ingress_rules == [], (
+            f"{context} deve permanecer fail-closed (ingress: []) quando allowedPrincipals está vazio."
+        )
+    else:
+        assert len(ingress_rules) == len(expected_pairs), (
+            f"{context} deve renderizar 1 regra ingress consolidada por principal SPIFFE "
+            f"({len(expected_pairs)}), obtido {len(ingress_rules)}."
+        )
+        observed_pairs: set[tuple[str, str]] = set()
+        for idx, rule in enumerate(ingress_rules):
+            assert rule.get("authentication", {}).get("mode") == "required", (
+                f"{context} regra ingress[{idx}] deve exigir authentication.mode=required "
+                f"(sem bypass HTTP sem mTLS)."
+            )
+            from_endpoints = rule.get("fromEndpoints")
+            assert isinstance(from_endpoints, list) and len(from_endpoints) == 1, (
+                f"{context} regra ingress[{idx}] deve declarar fromEndpoints explícito."
+            )
+            match_labels = from_endpoints[0].get("matchLabels", {})
+            ns = match_labels.get("io.kubernetes.pod.namespace")
+            sa = match_labels.get("io.cilium.k8s.policy.serviceaccount")
+            assert ns and sa, (
+                f"{context} regra ingress[{idx}] deve restringir io.kubernetes.pod.namespace e "
+                f"io.cilium.k8s.policy.serviceaccount; obtido {match_labels!r}."
+            )
+            observed_pairs.add((ns, sa))
+
+            to_ports = rule.get("toPorts")
+            assert isinstance(to_ports, list) and len(to_ports) >= 1, (
+                f"{context} regra ingress[{idx}] deve declarar toPorts."
+            )
+            for pidx, tp in enumerate(to_ports):
+                http_rules = tp.get("rules", {}).get("http")
+                assert isinstance(http_rules, list) and len(http_rules) >= 1, (
+                    f"{context} regra ingress[{idx}].toPorts[{pidx}] deve exigir rules.http "
+                    f"(sem bypass L4 sem inspeção L7)."
+                )
+                for hidx, hr in enumerate(http_rules):
+                    assert hr.get("method") and hr.get("path"), (
+                        f"{context} regra ingress[{idx}].toPorts[{pidx}].rules.http[{hidx}] "
+                        f"deve declarar method e path explícitos."
+                    )
+        assert observed_pairs == expected_pairs, (
+            f"{context} principals SPIFFE em ingress divergem: esperado {expected_pairs!r}, "
+            f"obtido {observed_pairs!r}."
+        )
+
+    egress_rules = cnp.get("spec", {}).get("egress")
+    assert isinstance(egress_rules, list) and len(egress_rules) >= 1, (
+        f"{context} deve preservar regras de egress DNS/FQDN na CiliumNetworkPolicy consolidada."
+    )
+    return cnp
 
 
 def _verify_cilium_l7_and_encryption_contract() -> None:
@@ -337,25 +435,10 @@ def _verify_terraform_sg_nsg_attachment_and_prod_mesh_enabled() -> None:
             )
             assert tpl_res.returncode == 0, tpl_res.stderr
             docs = [d for d in yaml.safe_load_all(tpl_res.stdout) if isinstance(d, dict)]
-            cilium_docs = [d for d in docs if d.get("kind") == "CiliumNetworkPolicy"]
-            mesh_cnps = [
-                d
-                for d in cilium_docs
-                if d.get("metadata", {}).get("labels", {}).get("security.arkhe.io/mesh-provider")
-                == "cilium"
-            ]
-            l7_cnps = [d for d in cilium_docs if d not in mesh_cnps]
-            assert len(mesh_cnps) == 1, (
-                f"values-{cloud}.yaml deve renderizar CiliumNetworkPolicy de mesh Cilium por padrão."
-            )
-            assert (
-                mesh_cnps[0]["metadata"]["labels"].get("security.arkhe.io/mtls-mode") == "strict"
-            ), f"values-{cloud}.yaml deve renderizar Cilium mesh mTLS STRICT por padrão."
-            assert mesh_cnps[0]["spec"]["ingress"][0]["authentication"]["mode"] == "required", (
-                f"values-{cloud}.yaml deve exigir authentication.mode=required no CiliumNetworkPolicy de mesh."
-            )
-            assert len(l7_cnps) == 1, (
-                f"values-{cloud}.yaml deve renderizar CiliumNetworkPolicy L7 por padrão."
+            _assert_consolidated_cilium_mtls_l7_policy(
+                docs,
+                principals,
+                f"values-{cloud}.yaml",
             )
 
     # 4. ArgoCD AppProject: permite sync de cilium.io/CiliumNetworkPolicy no namespace alvo
@@ -774,6 +857,14 @@ class NetworkZeroTrustMeshTests(unittest.TestCase):
         self.assertIn('resource "azurerm_network_security_group" "data_plane"', azure_tf)
         self.assertIn('resource "azurerm_network_watcher_flow_log" "workload_plane"', azure_tf)
         self.assertIn('resource "azurerm_network_watcher_flow_log" "data_plane"', azure_tf)
+        self.assertNotIn(
+            'var.flow_logs_storage_account_id != ""',
+            azure_tf,
+            "azure-aks/main.tf não pode manter guarda fail-open var.flow_logs_storage_account_id != '' no count.",
+        )
+        self.assertIn("precondition {", azure_tf)
+        self.assertIn("workload_flow_log_id", azure_tf)
+        self.assertIn("data_flow_log_id", azure_tf)
         self.assertIn("AllowWorkloadToDataPgBouncer", azure_tf)
         self.assertIn("DenyPublicToData", azure_tf)
         self.assertIn("DenyInternetOutbound", azure_tf)
@@ -834,6 +925,239 @@ class NetworkZeroTrustMeshTests(unittest.TestCase):
                 0,
                 f"terraform validate falhou:\n{val_res.stdout}\n{val_res.stderr}",
             )
+
+    def test_azure_aks_flow_logs_fail_closed_contract(self) -> None:
+        azure_tf = AZURE_AKS_MAIN_TF.read_text(encoding="utf-8")
+        dev_tf = DEV_MAIN_TF.read_text(encoding="utf-8")
+        tf_rego = TERRAFORM_REGO.read_text(encoding="utf-8")
+
+        # (a) Ausência da guarda fail-open no count e presença de count = var.enable_flow_logs ? 1 : 0
+        #     + (b) lifecycle.precondition obrigatória nos dois recursos azurerm_network_watcher_flow_log
+        self.assertNotIn(
+            'var.flow_logs_storage_account_id != ""',
+            azure_tf,
+            "azure-aks/main.tf não pode condicionar silenciosamente count a flow_logs_storage_account_id != ''.",
+        )
+        for resource_name in ("workload_plane", "data_plane"):
+            fl_match = re.search(
+                rf'resource\s+"azurerm_network_watcher_flow_log"\s+"{resource_name}"\s*\{{(?P<body>.*?)\n\}}',
+                azure_tf,
+                flags=re.DOTALL,
+            )
+            self.assertIsNotNone(
+                fl_match,
+                f"azure-aks/main.tf deve declarar azurerm_network_watcher_flow_log.{resource_name}.",
+            )
+            fl_body = fl_match.group("body")
+            self.assertRegex(
+                fl_body,
+                r"count\s*=\s*var\.enable_flow_logs\s*\?\s*1\s*:\s*0",
+                f"azurerm_network_watcher_flow_log.{resource_name} deve usar count = var.enable_flow_logs ? 1 : 0.",
+            )
+            self.assertNotRegex(
+                fl_body,
+                r"count\s*=[^\n]*flow_logs_storage_account_id",
+                f"azurerm_network_watcher_flow_log.{resource_name} não pode referenciar flow_logs_storage_account_id em count.",
+            )
+            self.assertRegex(
+                fl_body,
+                r"lifecycle\s*\{[^}]*precondition\s*\{[^}]*length\(trimspace\(var\.flow_logs_storage_account_id\)\)\s*>\s*0",
+                f"azurerm_network_watcher_flow_log.{resource_name} deve declarar lifecycle.precondition validando flow_logs_storage_account_id.",
+            )
+
+        # Validação de formato ARM fechado (sem placeholders) em azure-aks e environments/dev
+        arm_regex_token = (
+            r"^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/"
+            r"Microsoft\\.Storage/storageAccounts/[a-z0-9]{3,24}$"
+        )
+        aks_var_match = re.search(
+            r'variable\s+"flow_logs_storage_account_id"\s*\{(?P<body>.*?)\n\}',
+            azure_tf,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(aks_var_match)
+        self.assertIn("validation {", aks_var_match.group("body"))
+        self.assertIn(arm_regex_token, aks_var_match.group("body"))
+
+        dev_var_match = re.search(
+            r'variable\s+"azure_flow_logs_storage_account_id"\s*\{(?P<body>.*?)\n\}',
+            dev_tf,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(dev_var_match)
+        dev_var_body = dev_var_match.group("body")
+        self.assertNotRegex(
+            dev_var_body,
+            r'default\s*=\s*""',
+            "environments/dev/main.tf não pode manter default = '' silencioso em azure_flow_logs_storage_account_id.",
+        )
+        self.assertIn("validation {", dev_var_body)
+        self.assertIn("var.azure_enable_flow_logs", dev_var_body)
+        self.assertIn(arm_regex_token, dev_var_body)
+
+        # (c) output.enable_flow_logs e output.network_segmentation derivados dos recursos criados
+        #     e expondo workload_flow_log_id e data_flow_log_id
+        effective_expr = (
+            "length(azurerm_network_watcher_flow_log.workload_plane) == 1 && "
+            "length(azurerm_network_watcher_flow_log.data_plane) == 1"
+        )
+        enable_out_match = re.search(
+            r'output\s+"enable_flow_logs"\s*\{(?P<body>.*?)\n\}',
+            azure_tf,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(enable_out_match)
+        self.assertIn(
+            effective_expr,
+            enable_out_match.group("body"),
+            "output.enable_flow_logs deve derivar dos recursos azurerm_network_watcher_flow_log efetivamente criados.",
+        )
+        self.assertNotIn(
+            "var.enable_flow_logs",
+            enable_out_match.group("body"),
+            "output.enable_flow_logs não pode apenas espelhar var.enable_flow_logs.",
+        )
+
+        seg_out_match = re.search(
+            r'output\s+"network_segmentation"\s*\{(?P<body>.*?)\n\}',
+            azure_tf,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(seg_out_match)
+        seg_body = seg_out_match.group("body")
+        self.assertIn(effective_expr, seg_body)
+        self.assertNotIn("enable_flow_logs            = var.enable_flow_logs", seg_body)
+        self.assertRegex(
+            seg_body,
+            r"workload_flow_log_id\s*=\s*length\(azurerm_network_watcher_flow_log\.workload_plane\)\s*>\s*0",
+            "output.network_segmentation deve expor workload_flow_log_id derivado do recurso criado.",
+        )
+        self.assertRegex(
+            seg_body,
+            r"data_flow_log_id\s*=\s*length\(azurerm_network_watcher_flow_log\.data_plane\)\s*>\s*0",
+            "output.network_segmentation deve expor data_flow_log_id derivado do recurso criado.",
+        )
+
+        # (d) Regra OPA/Rego em terraform.rego bloqueando regressão fail-open e ausência de precondition
+        self.assertIn("input.resource.azurerm_network_watcher_flow_log", tf_rego)
+        self.assertIn("flow_logs_storage_account_id", tf_rego)
+        self.assertIn("flow_log_has_storage_precondition", tf_rego)
+
+        conftest_bin = shutil.which("conftest")
+        if not conftest_bin:
+            return
+
+        # Positivo: módulos reais devem passar no Conftest
+        pos_res = subprocess.run(
+            [
+                conftest_bin,
+                "test",
+                "-p",
+                str(MULTICLOUD_POLICIES_DIR),
+                "--namespace",
+                "terraform",
+                str(AZURE_AKS_MAIN_TF),
+                str(DEV_MAIN_TF),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            pos_res.returncode,
+            0,
+            f"conftest test rejeitou módulos válidos:\n{pos_res.stdout}\n{pos_res.stderr}",
+        )
+
+        # Negativos: módulo sintético com guarda fail-open no count e módulo sem precondition devem ser rejeitados
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+
+            fail_open_tf = tmp_path / "fail_open_flow_log.tf"
+            fail_open_tf.write_text(
+                "\n".join(
+                    [
+                        "locals {",
+                        "  finops_tags = {",
+                        '    cost_center = "arkhe-platform"',
+                        '    environment = "dev"',
+                        '    module      = "azure-aks"',
+                        "  }",
+                        "}",
+                        'resource "azurerm_network_watcher_flow_log" "workload_plane" {',
+                        '  count              = var.enable_flow_logs && var.flow_logs_storage_account_id != "" ? 1 : 0',
+                        "  storage_account_id = var.flow_logs_storage_account_id",
+                        "  tags               = local.finops_tags",
+                        "}",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+                newline="\n",
+            )
+            bad_fail_open = subprocess.run(
+                [
+                    conftest_bin,
+                    "test",
+                    "-p",
+                    str(MULTICLOUD_POLICIES_DIR),
+                    "--namespace",
+                    "terraform",
+                    str(fail_open_tf),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(
+                bad_fail_open.returncode,
+                0,
+                "conftest test aceitou indevidamente azurerm_network_watcher_flow_log com count fail-open.",
+            )
+            self.assertIn("azurerm_network_watcher_flow_log.workload_plane", bad_fail_open.stdout)
+
+            no_precond_tf = tmp_path / "no_precondition_flow_log.tf"
+            no_precond_tf.write_text(
+                "\n".join(
+                    [
+                        "locals {",
+                        "  finops_tags = {",
+                        '    cost_center = "arkhe-platform"',
+                        '    environment = "dev"',
+                        '    module      = "azure-aks"',
+                        "  }",
+                        "}",
+                        'resource "azurerm_network_watcher_flow_log" "data_plane" {',
+                        "  count              = var.enable_flow_logs ? 1 : 0",
+                        "  storage_account_id = var.flow_logs_storage_account_id",
+                        "  tags               = local.finops_tags",
+                        "}",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+                newline="\n",
+            )
+            bad_no_precond = subprocess.run(
+                [
+                    conftest_bin,
+                    "test",
+                    "-p",
+                    str(MULTICLOUD_POLICIES_DIR),
+                    "--namespace",
+                    "terraform",
+                    str(no_precond_tf),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(
+                bad_no_precond.returncode,
+                0,
+                "conftest test aceitou indevidamente azurerm_network_watcher_flow_log sem lifecycle.precondition.",
+            )
+            self.assertIn("azurerm_network_watcher_flow_log.data_plane", bad_no_precond.stdout)
 
     def test_staging_overlays_enable_cilium_mtls_and_l7(self) -> None:
         helm = shutil.which("helm")
@@ -917,26 +1241,191 @@ class NetworkZeroTrustMeshTests(unittest.TestCase):
                     )
                     self.assertEqual(tpl_res.returncode, 0, tpl_res.stderr)
                     docs = [d for d in yaml.safe_load_all(tpl_res.stdout) if isinstance(d, dict)]
-                    cilium_docs = [d for d in docs if d.get("kind") == "CiliumNetworkPolicy"]
-                    mesh_cnps = [
-                        d
-                        for d in cilium_docs
-                        if d.get("metadata", {})
-                        .get("labels", {})
-                        .get("security.arkhe.io/mesh-provider")
-                        == "cilium"
-                    ]
-                    l7_cnps = [d for d in cilium_docs if d not in mesh_cnps]
-                    self.assertEqual(len(mesh_cnps), 1)
-                    self.assertEqual(
-                        mesh_cnps[0]["metadata"]["labels"].get("security.arkhe.io/mtls-mode"),
-                        "strict",
+                    _assert_consolidated_cilium_mtls_l7_policy(
+                        docs,
+                        principals,
+                        overlay_path.name,
                     )
-                    self.assertEqual(
-                        mesh_cnps[0]["spec"]["ingress"][0]["authentication"]["mode"],
-                        "required",
-                    )
-                    self.assertEqual(len(l7_cnps), 1)
+
+    def test_cilium_mtls_and_l7_unified_and_allowed_methods_paths(self) -> None:
+        # 1. Contrato estático dos templates Cilium (falha mesmo sem binário helm):
+        #    - service-mesh-mtls.yaml deve suprimir <release>-mesh-mtls quando ciliumL7.enabled=true
+        #      e refletir allowedMethods/allowedPaths em rules.http quando ciliumL7.enabled=false.
+        #    - cilium-network-policy.yaml deve compor authentication.mode=required + serviceaccount
+        #      SPIFFE dentro da mesma regra ingress que contém toPorts[*].rules.http.
+        mesh_tpl = MESH_TEMPLATE.read_text(encoding="utf-8")
+        cilium_tpl = CILIUM_TEMPLATE_PATH.read_text(encoding="utf-8")
+        self.assertIn(
+            "ciliumL7",
+            mesh_tpl,
+            "service-mesh-mtls.yaml deve verificar ciliumL7.enabled para evitar CiliumNetworkPolicy duplicada.",
+        )
+        self.assertIn(
+            "http:",
+            mesh_tpl,
+            "service-mesh-mtls.yaml deve renderizar rules.http no branch Cilium para allowedMethods/allowedPaths.",
+        )
+        self.assertIn(
+            "io.cilium.k8s.policy.serviceaccount",
+            cilium_tpl,
+            "cilium-network-policy.yaml deve injetar io.cilium.k8s.policy.serviceaccount quando serviceMesh Cilium estiver ativo.",
+        )
+        self.assertIn(
+            "authentication:",
+            cilium_tpl,
+            "cilium-network-policy.yaml deve injetar authentication.mode=required quando serviceMesh Cilium STRICT estiver ativo.",
+        )
+
+        helm = shutil.which("helm")
+        if not helm:
+            return
+
+        # 2. Composição simultânea (serviceMesh Cilium STRICT + ciliumL7) com múltiplos principals + egress FQDN
+        principals = [
+            "spiffe://cluster.local/ns/ingress-nginx/sa/ingress-nginx",
+            "spiffe://cluster.local/ns/arkhe-edge/sa/envoy-gateway",
+        ]
+        unified_args = [
+            "--set",
+            "serviceMesh.enabled=true",
+            "--set",
+            "serviceMesh.provider=cilium",
+            "--set",
+            "serviceMesh.mtlsMode=STRICT",
+            "--set",
+            f"serviceMesh.allowedPrincipals[0]={principals[0]}",
+            "--set",
+            f"serviceMesh.allowedPrincipals[1]={principals[1]}",
+            "--set",
+            "ciliumL7.enabled=true",
+            "--set",
+            "ciliumL7.egress.toFQDNs[0].matchName=api.arkhe.internal",
+            "--set",
+            "ciliumL7.egress.toFQDNs[0].port=443",
+        ]
+        tpl_res = subprocess.run(
+            _helm_cmd("template", "aws", unified_args),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(tpl_res.returncode, 0, tpl_res.stderr)
+        docs = [d for d in yaml.safe_load_all(tpl_res.stdout) if isinstance(d, dict)]
+        cnp = _assert_consolidated_cilium_mtls_l7_policy(
+            docs,
+            principals,
+            "cilium-unified-multi-principal",
+        )
+        fqdn_rules = [e for e in cnp["spec"]["egress"] if "toFQDNs" in e]
+        self.assertEqual(len(fqdn_rules), 1)
+        self.assertEqual(fqdn_rules[0]["toFQDNs"][0]["matchName"], "api.arkhe.internal")
+
+        # 3. Fail-closed: serviceMesh Cilium STRICT + ciliumL7 com allowedPrincipals vazio -> ingress: []
+        empty_principals_res = subprocess.run(
+            _helm_cmd(
+                "template",
+                "aws",
+                [
+                    "--set",
+                    "serviceMesh.enabled=true",
+                    "--set",
+                    "serviceMesh.provider=cilium",
+                    "--set",
+                    "serviceMesh.mtlsMode=STRICT",
+                    "--set-json",
+                    "serviceMesh.allowedPrincipals=[]",
+                    "--set",
+                    "ciliumL7.enabled=true",
+                ],
+            ),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(empty_principals_res.returncode, 0, empty_principals_res.stderr)
+        empty_docs = [
+            d for d in yaml.safe_load_all(empty_principals_res.stdout) if isinstance(d, dict)
+        ]
+        _assert_consolidated_cilium_mtls_l7_policy(
+            empty_docs,
+            [],
+            "cilium-unified-empty-principals",
+        )
+
+        # 4. Branch Cilium de service-mesh-mtls.yaml (ciliumL7.enabled=false) respeita allowedMethods e allowedPaths
+        for case_name, extra_sets, expected_http in (
+            (
+                "methods-and-paths",
+                [
+                    "--set",
+                    "serviceMesh.allowedMethods[0]=GET",
+                    "--set",
+                    "serviceMesh.allowedMethods[1]=POST",
+                    "--set",
+                    "serviceMesh.allowedPaths[0]=/healthz",
+                    "--set",
+                    "serviceMesh.allowedPaths[1]=/v1/ask",
+                ],
+                [
+                    {"method": "GET", "path": "/healthz"},
+                    {"method": "GET", "path": "/v1/ask"},
+                    {"method": "POST", "path": "/healthz"},
+                    {"method": "POST", "path": "/v1/ask"},
+                ],
+            ),
+            (
+                "methods-only",
+                ["--set", "serviceMesh.allowedMethods[0]=GET"],
+                [{"method": "GET"}],
+            ),
+            (
+                "paths-only",
+                ["--set", "serviceMesh.allowedPaths[0]=/readyz"],
+                [{"path": "/readyz"}],
+            ),
+        ):
+            with self.subTest(cilium_mesh_l7_case=case_name):
+                mesh_only_res = subprocess.run(
+                    _helm_cmd(
+                        "template",
+                        "aws",
+                        [
+                            "--set",
+                            "ciliumL7.enabled=false",
+                            "--set",
+                            "serviceMesh.enabled=true",
+                            "--set",
+                            "serviceMesh.provider=cilium",
+                            "--set",
+                            "serviceMesh.mtlsMode=STRICT",
+                            "--set",
+                            "serviceMesh.allowedPrincipals[0]=spiffe://cluster.local/ns/arkhe-edge/sa/envoy-gateway",
+                            *extra_sets,
+                        ],
+                    ),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(mesh_only_res.returncode, 0, mesh_only_res.stderr)
+                mesh_docs = [
+                    d for d in yaml.safe_load_all(mesh_only_res.stdout) if isinstance(d, dict)
+                ]
+                cnps = [d for d in mesh_docs if d.get("kind") == "CiliumNetworkPolicy"]
+                self.assertEqual(len(cnps), 1)
+                ingress_rule = cnps[0]["spec"]["ingress"][0]
+                self.assertEqual(ingress_rule["authentication"]["mode"], "required")
+                self.assertEqual(
+                    ingress_rule["fromEndpoints"][0]["matchLabels"],
+                    {
+                        "io.kubernetes.pod.namespace": "arkhe-edge",
+                        "io.cilium.k8s.policy.serviceaccount": "envoy-gateway",
+                    },
+                )
+                self.assertEqual(
+                    ingress_rule["toPorts"][0].get("rules", {}).get("http"),
+                    expected_http,
+                )
 
     def test_argocd_staging_overlay_and_edge_tls_timeouts(self) -> None:
         # 1. ArgoCD ApplicationSet data-plane.yaml deve selecionar overlay staging quando
