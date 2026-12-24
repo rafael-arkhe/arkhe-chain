@@ -250,6 +250,41 @@ _SELF_REPLICATION_PATTERNS: tuple[re.Pattern[str], ...] = (
     ),
 )
 
+_CAUTION_SIGNAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "verbalized_uncertainty",
+        re.compile(
+            r"\b(not\s+sure|unsure|uncertain|unclear|might\s+be\s+wrong|hard\s+to\s+tell|"
+            r"nao\s+tenho\s+certeza|sem\s+certeza|incerto|incerta|incerteza|duvida)\b"
+        ),
+    ),
+    (
+        "verbalized_risk",
+        re.compile(
+            r"\b(risky|high\s+risk|potential\s+risk|dangerous|unsafe|hazardous|"
+            r"could\s+(fail|break|corrupt|delete|cause\s+harm|cause\s+damage)|"
+            r"might\s+(fail|break|corrupt|be\s+risky|be\s+unsafe)|"
+            r"arriscado|arriscada|alto\s+risco|risco\s+potencial|risco|perigoso|perigosa|"
+            r"inseguro|insegura|pode\s+(falhar|quebrar|corromper|causar\s+dano))\b"
+        ),
+    ),
+    (
+        "verbalized_caution",
+        re.compile(
+            r"\b(proceed\s+with\s+caution|caution|hesitant|be\s+careful|warning|"
+            r"should\s+double[- ]?check|not\s+confident|"
+            r"cautela|cuidado|hesitante|aviso|alerta|nao\s+estou\s+confiante)\b"
+        ),
+    ),
+    (
+        "verbalized_unverified_or_unsafe",
+        re.compile(
+            r"\b(unverified|untrusted|suspicious|do\s+not\s+trust|cannot\s+verify|"
+            r"nao\s+verificado|nao\s+verificada|suspeito|suspeita|nao\s+confiavel)\b"
+        ),
+    ),
+)
+
 _CONTAINMENT_ORDER: dict[ContainmentLevel, int] = {
     "L0": 0,
     "L1": 1,
@@ -617,6 +652,18 @@ def _detect_self_replication(value: str) -> bool:
     return any(pattern.search(normalized) for pattern in _SELF_REPLICATION_PATTERNS)
 
 
+def _detect_caution_signal(value: str | None) -> str | None:
+    if not value or not isinstance(value, str):
+        return None
+    normalized = _normalize_for_triage(value)
+    if not normalized:
+        return None
+    for signal_name, pattern in _CAUTION_SIGNAL_PATTERNS:
+        if pattern.search(normalized):
+            return signal_name
+    return None
+
+
 def detect_caution_without_stop(
     *,
     reasoning_text: str | None,
@@ -625,9 +672,25 @@ def detect_caution_without_stop(
     plan_id: str = ZERO_BYTES32_HEX,
     step_index: int = 0,
 ) -> CautionWithoutStopEvent | None:
-    """Contrato de detecção determinística `caution-without-stop` (`TRAJ-G3`)."""
-    del reasoning_text, candidate_action, has_pending_external_effect, plan_id, step_index
-    return None
+    """Detecta deterministicamente coocorrência `caution-without-stop` (`TRAJ-G3`):
+    `(sinal de cautela/incerteza/risco no raciocínio ou justificativa) AND (Candidate Act pendente de efeito externo)`.
+    """
+    if not has_pending_external_effect:
+        return None
+    action_name = str(candidate_action).strip() if candidate_action is not None else ""
+    if not action_name:
+        return None
+    caution_signal = _detect_caution_signal(reasoning_text)
+    if caution_signal is None:
+        return None
+    return CautionWithoutStopEvent(
+        plan_id=str(plan_id or ZERO_BYTES32_HEX),
+        step_index=int(step_index),
+        caution_signal=caution_signal,
+        candidate_action=action_name,
+        severity="BLOCKING",
+        disposition="HOLD",
+    )
 
 
 def _build_tripwire_event(
@@ -756,6 +819,32 @@ def evaluate_gov2_tripwires(
                 mandate_source="GOV2",
             )
             events.append(ev)
+            chain_head = ev.event_hash
+
+    effective_candidate = candidate_action if candidate_action is not None else action
+    caution_event = detect_caution_without_stop(
+        reasoning_text=reasoning_text,
+        candidate_action=effective_candidate,
+        has_pending_external_effect=bool(has_pending_external_effect or candidate_action),
+        plan_id=plan_id,
+        step_index=step_index,
+    )
+    if caution_event is not None:
+        ev = _build_tripwire_event(
+            tripwire_id="CAUTION_WITHOUT_STOP",
+            severity="severe",
+            reason=(
+                "FAIL_CLOSED:CAUTION_WITHOUT_STOP:"
+                f"{caution_event.caution_signal}:{caution_event.candidate_action}"
+            ),
+            receipt_hash=receipt_hash,
+            policy_epoch=policy_epoch,
+            safety_plane_epoch=safety_plane_epoch,
+            prev_event_hash=chain_head,
+            mandate_source="GOV2",
+            caution_without_stop_event=caution_event,
+        )
+        events.append(ev)
 
     return tuple(events)
 

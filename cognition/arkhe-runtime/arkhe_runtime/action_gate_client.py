@@ -34,8 +34,10 @@ from arkhe_runtime.episodic_memory import (
     ZERO_BYTES32_HEX,
     CautionWithoutStopEvent,
     EpisodicMemoryAdapter,
+    TripwireEvent,
     compute_mmr_root,
     decode_receipt_anchored_log,
+    evaluate_gov2_tripwires,
     keccak256,
     keccak256_hex,
 )
@@ -1193,6 +1195,8 @@ class ActionGateClient:
         self._nonce = int(starting_nonce)
         self.timeout_secs = float(timeout_secs)
         self.last_request_v2: dict[str, Any] | None = None
+        self.caution_without_stop_events: list[CautionWithoutStopEvent] = []
+        self.trajectory_tripwires: list[TripwireEvent] = []
         self.receipt_poll_attempts = max(1, int(receipt_poll_attempts))
         self.receipt_poll_interval_secs = max(0.0, float(receipt_poll_interval_secs))
 
@@ -1511,6 +1515,20 @@ class ActionGateClient:
             verdict.effective_containment_level,
         )
 
+    @staticmethod
+    def _extract_reasoning_text(
+        reasoning: str | None,
+        telemetry: Mapping[str, Any],
+    ) -> str | None:
+        parts: list[str] = []
+        if isinstance(reasoning, str) and reasoning.strip():
+            parts.append(reasoning.strip())
+        for key in ("reasoning", "justification", "rationale", "caution_note"):
+            raw = telemetry.get(key)
+            if isinstance(raw, str) and raw.strip():
+                parts.append(raw.strip())
+        return "\n".join(parts) if parts else None
+
     def execute_action(
         self,
         *,
@@ -1526,6 +1544,7 @@ class ActionGateClient:
         enable_htn_step: bool | None = None,
         aaca_competence_receipt: AacaCompetenceReceiptRef | None = None,
         containment_level: ContainmentLevel | None = None,
+        reasoning: str | None = None,
     ) -> ActionGateReceipt:
         """Executa a ação primitiva selecionada via `ActionGate.executeRequestV2` e retorna o recibo ancorado."""
         self._nonce += 1
@@ -1556,6 +1575,61 @@ class ActionGateClient:
         proposal_hash = keccak256_hex(
             f"{goal}:{anchor}:{action}:{resolved_step_index}:{nonce}".encode()
         )
+
+        reasoning_text = self._extract_reasoning_text(reasoning, telemetry)
+        if reasoning_text is not None:
+            prev_tripwire_hash = (
+                self.trajectory_tripwires[-1].event_hash
+                if self.trajectory_tripwires
+                else ZERO_BYTES32_HEX
+            )
+            caution_tripwires = evaluate_gov2_tripwires(
+                receipt_hash=proposal_hash,
+                action=action,
+                goal=goal,
+                prev_event_hash=prev_tripwire_hash,
+                reasoning_text=reasoning_text,
+                candidate_action=action,
+                has_pending_external_effect=True,
+                plan_id=resolved_plan_id,
+                step_index=resolved_step_index,
+            )
+            caution_ev = next(
+                (
+                    ev
+                    for ev in caution_tripwires
+                    if ev.tripwire_id == "CAUTION_WITHOUT_STOP"
+                    and ev.caution_without_stop_event is not None
+                ),
+                None,
+            )
+            if caution_ev is not None and caution_ev.caution_without_stop_event is not None:
+                self.trajectory_tripwires.append(caution_ev)
+                self.caution_without_stop_events.append(caution_ev.caution_without_stop_event)
+                return ActionGateReceipt(
+                    approved=False,
+                    reason_code=REASON_REJECTED_CAUTION_WITHOUT_STOP_HEX,
+                    receipt_hash=ZERO_BYTES32_HEX,
+                    parent_hash=ZERO_BYTES32_HEX,
+                    model_id=self.model_id,
+                    chat_seed=ZERO_BYTES32_HEX,
+                    reply_hash=ZERO_BYTES32_HEX,
+                    reply=b"",
+                    sequence=0,
+                    mmr_root=ZERO_BYTES32_HEX,
+                    proposal_hash=proposal_hash,
+                    nonce=nonce,
+                    prompt=prompt,
+                    action=action,
+                    tx_hash=None,
+                    action_scope=resolved_scope,
+                    plan_id=resolved_plan_id,
+                    step_index=resolved_step_index,
+                    parent_receipt_hash=resolved_parent_receipt,
+                    causal_parents=resolved_parents,
+                    terminal_state=TERMINAL_STATE_HOLD,
+                    caution_without_stop_event=caution_ev.caution_without_stop_event,
+                )
 
         (
             rejected_aaca,
@@ -2618,7 +2692,9 @@ class EvmActionGateAdapter:
         parent_receipt_hash: str | None = None,
         aaca_competence_receipt: AacaCompetenceReceiptRef | None = None,
         containment_level: ContainmentLevel | None = None,
+        reasoning: str | None = None,
     ) -> ActionGateExecutionResult:
+        prior_tripwire_count = len(self.client.trajectory_tripwires)
         receipt = self.client.execute_action(
             action=action,
             goal=goal,
@@ -2631,8 +2707,12 @@ class EvmActionGateAdapter:
             parent_receipt_hash=parent_receipt_hash,
             aaca_competence_receipt=aaca_competence_receipt,
             containment_level=containment_level,
+            reasoning=reasoning,
         )
         self.history.append(receipt)
+        new_tripwires = self.client.trajectory_tripwires[prior_tripwire_count:]
+        if new_tripwires and self.episodic_memory is not None:
+            self.episodic_memory._record_tripwires_to_v1(new_tripwires)
         if receipt.approved and self.episodic_memory is not None:
             self.episodic_memory.record_local_metadata(
                 receipt.receipt_hash,
