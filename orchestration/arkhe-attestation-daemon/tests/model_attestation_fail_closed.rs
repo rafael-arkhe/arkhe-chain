@@ -310,6 +310,8 @@ fn build_request_with_model(
             revocation_status: OcspRevocationStatus::Good,
         }),
         model_attestation,
+        compute_metering_receipt: None,
+        fab_concentration_snapshot: None,
     }
 }
 

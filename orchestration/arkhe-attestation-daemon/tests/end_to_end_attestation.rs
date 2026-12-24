@@ -477,6 +477,8 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
                 revocation_status: OcspRevocationStatus::Good,
             }),
             model_attestation: None,
+            compute_metering_receipt: None,
+            fab_concentration_snapshot: None,
         },
     )
     .await
@@ -578,6 +580,8 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
                 revocation_status: OcspRevocationStatus::Good,
             }),
             model_attestation: None,
+            compute_metering_receipt: None,
+            fab_concentration_snapshot: None,
         },
     )
     .await
@@ -692,6 +696,8 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
                 revocation_status: OcspRevocationStatus::Good,
             }),
             model_attestation: None,
+            compute_metering_receipt: None,
+            fab_concentration_snapshot: None,
         },
     )
     .await
@@ -726,6 +732,8 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
                 revocation_status: OcspRevocationStatus::Good,
             }),
             model_attestation: None,
+            compute_metering_receipt: None,
+            fab_concentration_snapshot: None,
         },
     )
     .await
@@ -765,6 +773,8 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
                 revocation_status: OcspRevocationStatus::Good,
             }),
             model_attestation: None,
+            compute_metering_receipt: None,
+            fab_concentration_snapshot: None,
         },
     )
     .await
@@ -798,6 +808,8 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
                 revocation_status: OcspRevocationStatus::Good,
             }),
             model_attestation: None,
+            compute_metering_receipt: None,
+            fab_concentration_snapshot: None,
         },
     )
     .await

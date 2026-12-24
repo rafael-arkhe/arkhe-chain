@@ -15,6 +15,7 @@ use arkhe_health::ipc::HealthIpcResponse;
 use arkhe_health::{AsyncHealthCheck, ComponentStatus, HealthRegistry};
 use arkhe_kernel::SignedConstitutionalAttestation;
 use arkhe_mmr::Mmr;
+use arkhe_tee::WindowClosingAlert;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -332,6 +333,7 @@ pub enum AttestationIpcErrorCode {
     CoiViolation,
     ConflictOfInterestRejected,
     ModelAttestationRejected,
+    ComputeAttestationRejected,
     AttestationRejected,
     SerializationError,
 }
@@ -543,6 +545,10 @@ pub struct AttestationIpcResponse {
     pub attestation: Option<SignedConstitutionalAttestation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persistence_proof: Option<DurablePersistenceProof>,
+    /// Alerta `WINDOW_CLOSING` (`COMP-G4`) emitido quando o P&D crítico de governança de compute
+    /// está atrasado frente à concentração de fabricação.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_closing_alert: Option<WindowClosingAlert>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<HealthIpcResponse>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -561,6 +567,7 @@ impl AttestationIpcResponse {
             policy_version_digest: None,
             attestation: None,
             persistence_proof: None,
+            window_closing_alert: None,
             health: None,
             error_code: Some(code),
             error: Some(error.into()),
@@ -941,6 +948,7 @@ async fn handle_connection(
                         policy_version_digest: None,
                         attestation: None,
                         persistence_proof: None,
+                        window_closing_alert: None,
                         health: Some(health),
                         error_code: if ok {
                             None
@@ -963,6 +971,7 @@ async fn handle_connection(
                     policy_version_digest: None,
                     attestation: None,
                     persistence_proof: None,
+                    window_closing_alert: None,
                     health: None,
                     error_code: None,
                     error: None,
@@ -1022,6 +1031,7 @@ async fn handle_connection(
                                         policy_version_digest: Some(active_digest),
                                         attestation: Some(attestation),
                                         persistence_proof: Some(proof),
+                                        window_closing_alert: None,
                                         health: None,
                                         error_code: None,
                                         error: None,

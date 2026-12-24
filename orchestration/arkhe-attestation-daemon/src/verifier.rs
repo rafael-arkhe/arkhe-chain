@@ -33,7 +33,10 @@ use arkhe_kernel::{
     },
     constitutional::default_constitutional_enforcer,
 };
-use arkhe_tee::{Digest32 as TeeDigest32, ModelAttestation, ModelAttestationPolicy};
+use arkhe_tee::{
+    ComputeAttestationPolicy, ComputeMeteringReceipt, Digest32 as TeeDigest32,
+    FabConcentrationSnapshot, ModelAttestation, ModelAttestationPolicy, WindowClosingAlert,
+};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -208,6 +211,15 @@ pub struct AttestationRequest {
     /// Obrigatória em modo fail-closed quando `--expected-model-digest` está configurado.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_attestation: Option<ModelAttestation>,
+    /// Recibo MTACE opcional de atestação de compute (`flops_consumed`, `proof_of_training` e
+    /// taxonomia TRL `COMP-G1..G3`). Obrigatório em modo fail-closed quando
+    /// [`ComputeAttestationPolicy`] está configurada no serviço.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute_metering_receipt: Option<ComputeMeteringReceipt>,
+    /// Fotografia opcional de concentração de fabricação e atraso de P&D crítico para avaliação
+    /// automática do alerta `WINDOW_CLOSING` (`COMP-G4`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fab_concentration_snapshot: Option<FabConcentrationSnapshot>,
 }
 
 /// Telemetria canônica calculada internamente pelo serviço verificador isolado.
@@ -253,6 +265,8 @@ pub enum VerifierError {
     StaleOrMissingRevocationEnvelope(String),
     #[error("FAIL_CLOSED: atestação de modelo rejeitada: {0}")]
     ModelAttestationRejected(String),
+    #[error("FAIL_CLOSED: atestação de compute MTACE rejeitada: {0}")]
+    ComputeAttestationRejected(String),
     #[error("FAIL_CLOSED: erro de assinatura da atestação: {0}")]
     Signing(String),
     #[error(transparent)]
@@ -270,6 +284,7 @@ pub struct IsolatedAttestationService {
     enforcer: ConstitutionalEnforcer,
     max_epoch_window_secs: i64,
     model_attestation_policy: ModelAttestationPolicy,
+    compute_attestation_policy: Option<ComputeAttestationPolicy>,
 }
 
 impl IsolatedAttestationService {
@@ -287,6 +302,7 @@ impl IsolatedAttestationService {
             enforcer: default_constitutional_enforcer(),
             max_epoch_window_secs: max_epoch_window_secs.max(1),
             model_attestation_policy: ModelAttestationPolicy::default(),
+            compute_attestation_policy: None,
         }
     }
 
@@ -320,6 +336,20 @@ impl IsolatedAttestationService {
         &self.model_attestation_policy
     }
 
+    /// Configura a política explícita fail-closed de verificação de [`ComputeMeteringReceipt`]
+    /// (`COMP-G1..G4`), tornando o recibo MTACE obrigatório em toda requisição de atestação.
+    pub fn with_compute_attestation_policy(mut self, policy: ComputeAttestationPolicy) -> Self {
+        self.compute_attestation_policy = Some(policy);
+        self
+    }
+
+    /// Retorna a política de verificação de [`ComputeMeteringReceipt`] atualmente configurada,
+    /// quando habilitada.
+    #[must_use]
+    pub fn compute_attestation_policy(&self) -> Option<&ComputeAttestationPolicy> {
+        self.compute_attestation_policy.as_ref()
+    }
+
     /// Retorna somente a chave pública Ed25519 para configuração no `ContainmentGate`.
     #[must_use]
     pub fn verifying_key(&self) -> VerifyingKey {
@@ -346,6 +376,16 @@ impl IsolatedAttestationService {
         &self,
         req: &AttestationRequest,
     ) -> Result<SignedConstitutionalAttestation, VerifierError> {
+        self.attest_with_compute_alert(req).map(|(att, _)| att)
+    }
+
+    /// Executa a verificação independente completa e retorna tanto o pacote assinado
+    /// [`SignedConstitutionalAttestation`] quanto o eventual alerta [`WindowClosingAlert`]
+    /// (`COMP-G4`) avaliado durante a verificação.
+    pub fn attest_with_compute_alert(
+        &self,
+        req: &AttestationRequest,
+    ) -> Result<(SignedConstitutionalAttestation, Option<WindowClosingAlert>), VerifierError> {
         let now_epoch = req.now_epoch.unwrap_or_else(|| {
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -476,8 +516,9 @@ impl IsolatedAttestationService {
             issued_at: now_epoch,
             expires_at,
         };
-        SignedConstitutionalAttestation::sign(payload, &self.signing_key)
-            .map_err(|err| VerifierError::Signing(err.to_string()))
+        let signed = SignedConstitutionalAttestation::sign(payload, &self.signing_key)
+            .map_err(|err| VerifierError::Signing(err.to_string()))?;
+        Ok((signed, None))
     }
 
     fn validate_model_attestation(&self, req: &AttestationRequest) -> Result<(), VerifierError> {
