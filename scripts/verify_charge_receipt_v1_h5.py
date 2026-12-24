@@ -376,6 +376,12 @@ def verify_receipt_dict(receipt: Any) -> dict[str, Any]:
             if not isinstance(settlement["simulated"], bool):
                 errors.append("FAIL_CLOSED: settlement.simulated deve ser booleano")
                 st_ok = False
+            for opt_key in ("pix_end_to_end_id", "med2_dispute_id"):
+                if opt_key in settlement and not isinstance(settlement[opt_key], str):
+                    errors.append(
+                        f"FAIL_CLOSED: settlement.{opt_key} quando presente deve ser string"
+                    )
+                    st_ok = False
             if receipt["psp_rail"] == "pix_automatico_med2":
                 e2e = settlement.get("pix_end_to_end_id")
                 med2_id = settlement.get("med2_dispute_id")
@@ -498,13 +504,23 @@ def verify_receipt_dict(receipt: Any) -> dict[str, Any]:
     }
 
 
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"chave JSON duplicada '{key}'")
+        obj[key] = value
+    return obj
+
+
 def verify_receipt_json_text(raw_json: str) -> dict[str, Any]:
-    """Analisa JSON bruto e verifica o recibo V1/H5 em modo fail-closed."""
+    """Analisa JSON bruto (rejeitando chaves duplicadas) e verifica o recibo V1/H5 em modo fail-closed."""
     try:
-        parsed = json.loads(raw_json)
-    except json.JSONDecodeError as exc:
+        parsed = json.loads(raw_json, object_pairs_hook=_reject_duplicate_keys)
+    except (json.JSONDecodeError, ValueError) as exc:
+        detail = exc.msg if isinstance(exc, json.JSONDecodeError) else str(exc)
         return _fail_verdict(
-            [f"FAIL_CLOSED: JSON inválido na entrada do recibo: {exc.msg}"],
+            [f"FAIL_CLOSED: JSON inválido na entrada do recibo: {detail}"],
             [],
         )
     return verify_receipt_dict(parsed)
@@ -631,6 +647,12 @@ class TestVerifyChargeReceiptV1H5(unittest.TestCase):
         bad_json = verify_receipt_json_text("{json_malformado")
         self.assertEqual(bad_json["status"], "FAIL_CLOSED")
 
+        valid_json = json.dumps(_build_valid_test_receipt("stripe"))
+        dup_key_json = '{"amount_minor": 999,' + valid_json[1:]
+        verdict_dup = verify_receipt_json_text(dup_key_json)
+        self.assertEqual(verdict_dup["status"], "FAIL_CLOSED")
+        self.assertTrue(any("duplicada" in err for err in verdict_dup["errors"]), verdict_dup)
+
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
@@ -644,18 +666,26 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    if args.receipt_path == "-":
-        raw = sys.stdin.read()
-    else:
-        path = Path(args.receipt_path)
-        if not path.is_file():
-            verdict = _fail_verdict(
-                [f"FAIL_CLOSED: arquivo de recibo não encontrado: {path}"],
-                [],
-            )
-            print(json.dumps(verdict, ensure_ascii=False, sort_keys=True))
-            return 1
-        raw = path.read_text(encoding="utf-8")
+    try:
+        if args.receipt_path == "-":
+            raw = sys.stdin.read()
+        else:
+            path = Path(args.receipt_path)
+            if not path.is_file():
+                verdict = _fail_verdict(
+                    [f"FAIL_CLOSED: arquivo de recibo não encontrado: {path}"],
+                    [],
+                )
+                print(json.dumps(verdict, ensure_ascii=False, sort_keys=True))
+                return 1
+            raw = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        verdict = _fail_verdict(
+            [f"FAIL_CLOSED: falha ao ler entrada '{args.receipt_path}': {exc}"],
+            [],
+        )
+        print(json.dumps(verdict, ensure_ascii=False, sort_keys=True))
+        return 1
 
     verdict = verify_receipt_json_text(raw)
     print(json.dumps(verdict, ensure_ascii=False, sort_keys=True))
