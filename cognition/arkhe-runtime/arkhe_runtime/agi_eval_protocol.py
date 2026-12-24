@@ -4841,6 +4841,9 @@ def evaluate_agi_battery(
         replication_divergence_report=replication_report,
         ece_audit=ece_audit,
         conformal_coverage_report=conformal_coverage_report,
+        s5_permutation_verdict=evaluation_input.s5_permutation_verdict,
+        out_of_class_declared=bool(evaluation_input.out_of_class_declared),
+        negative_boundary_cases=tuple(evaluation_input.negative_boundary_cases),
     )
 
     if tracker is not None or drift_envelope is not None:
