@@ -172,6 +172,128 @@ INFRACOST_BUDGET_SCHEMA = {
 }
 
 
+AZURE_STORAGE_ACCOUNT_ARM_ID_RE = re.compile(
+    r"^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft\.Storage/storageAccounts/[a-z0-9]{3,24}$"
+)
+FORBIDDEN_PLACEHOLDER_RE = re.compile(r"(?i)(placeholder|changeme|example|replace-me|todo|<|>)")
+
+
+def _extract_required_terraform_vars(tf_text: str) -> set[str]:
+    """Extrai nomes de declarações `variable "<nome>" { ... }` sem atributo `default`."""
+    required: set[str] = set()
+    for match in re.finditer(r'(?m)^variable\s+"([^"]+)"\s*\{', tf_text):
+        var_name = match.group(1)
+        idx = match.end()
+        length = len(tf_text)
+        depth = 1
+        top_level_chunks: list[str] = []
+        in_string = False
+
+        while idx < length and depth > 0:
+            ch = tf_text[idx]
+            if in_string:
+                if ch == "\\" and idx + 1 < length:
+                    idx += 2
+                    continue
+                if ch == '"':
+                    in_string = False
+                idx += 1
+                continue
+
+            if ch == "#":
+                newline = tf_text.find("\n", idx)
+                if newline == -1:
+                    break
+                idx = newline + 1
+                if depth == 1:
+                    top_level_chunks.append("\n")
+                continue
+
+            if ch == "/" and idx + 1 < length and tf_text[idx + 1] == "/":
+                newline = tf_text.find("\n", idx)
+                if newline == -1:
+                    break
+                idx = newline + 1
+                if depth == 1:
+                    top_level_chunks.append("\n")
+                continue
+
+            if ch == "/" and idx + 1 < length and tf_text[idx + 1] == "*":
+                end_comment = tf_text.find("*/", idx + 2)
+                if end_comment == -1:
+                    break
+                idx = end_comment + 2
+                continue
+
+            if ch == '"':
+                in_string = True
+                idx += 1
+                continue
+
+            if ch == "{":
+                depth += 1
+                idx += 1
+                continue
+
+            if ch == "}":
+                depth -= 1
+                idx += 1
+                continue
+
+            if depth == 1:
+                top_level_chunks.append(ch)
+            idx += 1
+
+        if depth != 0:
+            raise ValueError(f"Bloco Terraform não fechado para variável {var_name!r}")
+
+        top_level_body = "".join(top_level_chunks)
+        if not re.search(r"\bdefault\s*=", top_level_body):
+            required.add(var_name)
+
+    return required
+
+
+def _validate_infracost_project_required_vars(proj: dict, tf_text: str) -> None:
+    """Valida fail-closed que `terraform_vars` cobre 100% das variáveis obrigatórias do root."""
+    proj_name = proj.get("name", "<desconhecido>")
+    required_vars = _extract_required_terraform_vars(tf_text)
+    tf_vars = proj.get("terraform_vars")
+    if not isinstance(tf_vars, dict):
+        raise ValueError(
+            f"Projeto {proj_name} em infracost.yml deve declarar mapa terraform_vars válido"
+        )
+
+    missing_vars = sorted(required_vars - set(tf_vars.keys()))
+    if missing_vars:
+        raise ValueError(
+            f"Projeto {proj_name} em infracost.yml omite variáveis Terraform obrigatórias: "
+            f"{missing_vars}"
+        )
+
+    for var_name in sorted(required_vars):
+        val = tf_vars[var_name]
+        if val is None or (isinstance(val, str) and not val.strip()):
+            raise ValueError(
+                f"Variável Terraform obrigatória {var_name!r} em {proj_name} não pode ser vazia"
+            )
+
+    if "azure_flow_logs_storage_account_id" in required_vars:
+        flow_logs_id = tf_vars["azure_flow_logs_storage_account_id"]
+        if not isinstance(flow_logs_id, str) or not AZURE_STORAGE_ACCOUNT_ARM_ID_RE.fullmatch(
+            flow_logs_id
+        ):
+            raise ValueError(
+                f"azure_flow_logs_storage_account_id em {proj_name} não satisfaz o regex "
+                f"ARM Resource ID de Microsoft.Storage/storageAccounts: {flow_logs_id!r}"
+            )
+        if FORBIDDEN_PLACEHOLDER_RE.search(flow_logs_id):
+            raise ValueError(
+                f"azure_flow_logs_storage_account_id em {proj_name} contém substring proibida "
+                f"de placeholder: {flow_logs_id!r}"
+            )
+
+
 class InfraManifestTests(unittest.TestCase):
     def test_no_crlf_and_strict_systemd_ci_gate(self):
         crlf_targets = [
@@ -1665,10 +1787,12 @@ class InfraManifestTests(unittest.TestCase):
 
         for proj in projects:
             env_dir = INFRACOST_CONFIG.parent / proj["path"]
+            env_main_tf = env_dir / "main.tf"
             self.assertTrue(
-                (env_dir / "main.tf").is_file(),
+                env_main_tf.is_file(),
                 f"Root Terraform declarado em infracost.yml não existe: {proj['path']}",
             )
+            _validate_infracost_project_required_vars(proj, env_main_tf.read_text(encoding="utf-8"))
             finops = proj["finops"]
             self.assertEqual(
                 f"environments/{finops['environment']}",
@@ -1681,6 +1805,28 @@ class InfraManifestTests(unittest.TestCase):
                 sorted(thresholds),
                 f"alert_thresholds_percent deve estar em ordem crescente para {proj['name']}",
             )
+
+        # Validação negativa/adversarial fail-closed para paridade de variáveis obrigatórias
+        dev_proj = next(p for p in projects if p["path"] == "environments/dev")
+        dev_tf_text = DEV_ENV_TF.read_text(encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "azure_flow_logs_storage_account_id"):
+            omitted_var_proj = json.loads(json.dumps(dev_proj))
+            omitted_var_proj["terraform_vars"].pop("azure_flow_logs_storage_account_id", None)
+            _validate_infracost_project_required_vars(omitted_var_proj, dev_tf_text)
+        with self.assertRaisesRegex(ValueError, "placeholder"):
+            placeholder_proj = json.loads(json.dumps(dev_proj))
+            placeholder_proj["terraform_vars"]["azure_flow_logs_storage_account_id"] = (
+                "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/"
+                "placeholder-rg/providers/Microsoft.Storage/storageAccounts/arkhedevflowlogs01"
+            )
+            _validate_infracost_project_required_vars(placeholder_proj, dev_tf_text)
+        with self.assertRaisesRegex(ValueError, "ARM Resource ID"):
+            invalid_arm_proj = json.loads(json.dumps(dev_proj))
+            invalid_arm_proj["terraform_vars"]["azure_flow_logs_storage_account_id"] = (
+                "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/"
+                "arkhe-dev-rg/providers/Microsoft.Storage/storageAccounts/INVALID-NAME!"
+            )
+            _validate_infracost_project_required_vars(invalid_arm_proj, dev_tf_text)
 
         # 3. Guardrails estáticos de FinOps contra módulos Terraform (EKS, AKS e retenções de storage)
         limits = cfg["finops_limits"]

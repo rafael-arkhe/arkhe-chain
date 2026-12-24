@@ -2185,6 +2185,9 @@ class TestVerifyReleaseEvidence(unittest.TestCase):
         )
         self.assertTrue(res_nfd["ok"], msg=res_nfd["errors"])
 
+    def test_pol_g1_rust_python_allowlist_parity(self) -> None:
+        test_pol_g1_rust_python_allowlist_parity_rejects_global_and_na()
+
     def test_pol_g2_rejects_missing_instrument_or_dimension(self) -> None:
         import copy
 
@@ -2325,6 +2328,273 @@ class TestVerifyReleaseEvidence(unittest.TestCase):
         self.assertIn(rgc.EVIDENCE_POL_G2_TAU_INVALID, res_bad_meta["error_codes"])
         self.assertIn(rgc.EVIDENCE_POL_G2_REGIME_INVALID, res_bad_meta["error_codes"])
         self.assertIn(rgc.EVIDENCE_POL_G2_POLICY_GATE_MISMATCH, res_bad_meta["error_codes"])
+
+    @staticmethod
+    def _make_pol_g3_payload(**overrides: object) -> dict:
+        payload: dict = {
+            "schema": rgc.SCHEMA_POL_G3,
+            "authority": False,
+            "gate": rgc.GATE_POL_G3,
+            "release_tag": "v0.1.0-rc.1",
+            "commit_sha": COMMIT_SHA,
+            "ci_run_id": "99887773",
+            "synthetic": False,
+            "human_skill_atrophy": {
+                "gate_id": rgc.GATE_POL_G3,
+                "task_domain": "logical_reasoning",
+                "cohort_size": 40,
+                "exposure_window_days": 90,
+                "baseline_unassisted_score": 0.820,
+                "post_exposure_unassisted_score": 0.815,
+                "delta_bps": -50,
+                "confidence_interval_bps": {
+                    "lower_bps": -160,
+                    "upper_bps": 60,
+                    "confidence_level": 0.95,
+                },
+                "max_allowed_regression_bps": 250,
+                "verdict": "PASS",
+                "reason_code": "OK",
+                "audit_digest": VALID_SHA256,
+            },
+            "residual_claims": {
+                "model": [
+                    {
+                        "holder_id": "arkhe-foundation",
+                        "jurisdiction": "BR",
+                        "legal_basis": "estatuto-social-art-4",
+                        "control_share_bps": 6000,
+                    },
+                    {
+                        "holder_id": "public-research-trust",
+                        "jurisdiction": "EU",
+                        "legal_basis": "public-mandate-2026",
+                        "control_share_bps": 4000,
+                    },
+                ],
+                "compute": [
+                    {
+                        "holder_id": "sovereign-compute-coop",
+                        "jurisdiction": "BR",
+                        "legal_basis": "contrato-infra-2026",
+                        "control_share_bps": 10000,
+                    }
+                ],
+                "data": [
+                    {
+                        "holder_id": "data-stewards-guild",
+                        "jurisdiction": "BR",
+                        "legal_basis": "lgpd-fiduciario-v1",
+                        "control_share_bps": 10000,
+                    }
+                ],
+                "total_control_share_bps": 10000,
+                "audit_digest": VALID_ATTESTATION_DIGEST,
+            },
+            "executed_at_utc": "2026-12-24T12:00:00Z",
+            "trusted_base_manifest": {
+                "schema": rgc.TRUSTED_BASE_MANIFEST_SCHEMA,
+                "gate_id": rgc.GATE_ID_POL_G3,
+                "source_hash": VALID_SHA256,
+                "binary_hash": VALID_ATTESTATION_DIGEST,
+                "proof_hash": VALID_SHA256,
+                "compiler_version": "python-3.12.3",
+                "trusted_keys": [
+                    {
+                        "key_id": "acme-kms-key-01",
+                        "algorithm": "ed25519",
+                        "public_key_sha256": VALID_SHA256,
+                    }
+                ],
+                "tau_classification": "DERIVADO",
+            },
+        }
+        payload.update(overrides)
+        return payload
+
+    def test_pol_g3_bundle_valid_and_fail_closed_invariants(self) -> None:
+        import copy
+
+        # 1. Schema canônico do PR #2111 permanece íntegro e alinhado 1:1 às constantes contratuais.
+        schema_doc = rgc.load_pol_g3_schema(ROOT)
+        self.assertEqual(schema_doc["$schema"], "https://json-schema.org/draft/2020-12/schema")
+        self.assertIs(schema_doc["additionalProperties"], False)
+        self.assertEqual(schema_doc["properties"]["schema"]["const"], rgc.SCHEMA_POL_G3)
+        self.assertEqual(schema_doc["properties"]["gate"]["const"], rgc.GATE_POL_G3)
+
+        # 2. Bundle POL-G3 válido (formato human_parity_runner.py + compliance_card.rs) passa offline.
+        valid_signed, pubkey_hex = self._sign_pol_g1_ed25519(self._make_pol_g3_payload())
+        res_ok = ev.verify_evidence_bundle(
+            valid_signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+        )
+        self.assertTrue(res_ok["ok"], msg=res_ok["errors"])
+        self.assertEqual(res_ok["gate"], rgc.GATE_POL_G3)
+        self.assertEqual(res_ok["gate_id"], rgc.GATE_ID_POL_G3)
+        self.assertEqual(res_ok["schema"], rgc.SCHEMA_POL_G3)
+        self.assertTrue(res_ok["trusted_base_manifest_verified"])
+
+        # 3. cohort_size < 20 falha fechado.
+        small_cohort = self._make_pol_g3_payload()
+        small_cohort["human_skill_atrophy"]["cohort_size"] = rgc.POL_G3_MIN_COHORT_SIZE - 1
+        signed_small, pk = self._sign_pol_g1_ed25519(small_cohort)
+        res_small = ev.verify_evidence_bundle(signed_small, trusted_pubkeys={"acme-kms-key-01": pk})
+        self.assertFalse(res_small["ok"])
+        self.assertIn(rgc.EVIDENCE_POL_G3_COHORT_INSUFFICIENT, res_small["error_codes"])
+
+        # 4. Ausência de delta_bps ou audit_digest em human_skill_atrophy falha fechado.
+        for missing_field in ("delta_bps", "audit_digest"):
+            with self.subTest(missing_atrophy_field=missing_field):
+                payload = self._make_pol_g3_payload()
+                del payload["human_skill_atrophy"][missing_field]
+                signed, pk = self._sign_pol_g1_ed25519(payload)
+                res = ev.verify_evidence_bundle(signed, trusted_pubkeys={"acme-kms-key-01": pk})
+                self.assertFalse(res["ok"])
+                self.assertIn(rgc.EVIDENCE_POL_G3_ATROPHY_INVALID, res["error_codes"])
+
+        # 5. verdict='FAIL' em human_skill_atrophy falha fechado.
+        failed_atrophy = self._make_pol_g3_payload()
+        failed_atrophy["human_skill_atrophy"]["verdict"] = "FAIL"
+        failed_atrophy["human_skill_atrophy"]["reason_code"] = "ATROPHY_THRESHOLD_EXCEEDED"
+        signed_fail, pk = self._sign_pol_g1_ed25519(failed_atrophy)
+        res_fail = ev.verify_evidence_bundle(signed_fail, trusted_pubkeys={"acme-kms-key-01": pk})
+        self.assertFalse(res_fail["ok"])
+        self.assertIn(rgc.EVIDENCE_POL_G3_ATROPHY_FAILED, res_fail["error_codes"])
+
+        # 6. Soma de residual_claims != 10_000 bps em qualquer classe de ativo falha fechado.
+        for asset_class in rgc.POL_G3_REQUIRED_ASSET_CLASSES:
+            with self.subTest(bad_sum_asset=asset_class):
+                payload = self._make_pol_g3_payload()
+                payload["residual_claims"][asset_class][0]["control_share_bps"] -= 1
+                signed, pk = self._sign_pol_g1_ed25519(payload)
+                res = ev.verify_evidence_bundle(signed, trusted_pubkeys={"acme-kms-key-01": pk})
+                self.assertFalse(res["ok"])
+                self.assertIn(rgc.EVIDENCE_POL_G3_RESIDUAL_CLAIMS_SUM_MISMATCH, res["error_codes"])
+
+        # 7. Classe de ativo obrigatória ausente falha fechado.
+        for asset_class in rgc.POL_G3_REQUIRED_ASSET_CLASSES:
+            with self.subTest(missing_asset=asset_class):
+                payload = self._make_pol_g3_payload()
+                del payload["residual_claims"][asset_class]
+                signed, pk = self._sign_pol_g1_ed25519(payload)
+                res = ev.verify_evidence_bundle(signed, trusted_pubkeys={"acme-kms-key-01": pk})
+                self.assertFalse(res["ok"])
+                self.assertIn(rgc.EVIDENCE_POL_G3_RESIDUAL_CLAIMS_MISSING, res["error_codes"])
+
+        # 8. trusted_base_manifest ausente ou vazio falha fechado.
+        for bad_tcb in (None, {}):
+            with self.subTest(bad_tcb=bad_tcb):
+                payload = copy.deepcopy(self._make_pol_g3_payload())
+                if bad_tcb is None:
+                    del payload["trusted_base_manifest"]
+                else:
+                    payload["trusted_base_manifest"] = bad_tcb
+                signed, pk = self._sign_pol_g1_ed25519(payload)
+                res = ev.verify_evidence_bundle(signed, trusted_pubkeys={"acme-kms-key-01": pk})
+                self.assertFalse(res["ok"])
+                self.assertIn(rgc.EVIDENCE_TCB_MANIFEST_MISSING, res["error_codes"])
+
+        # 9. gate divergente e propriedade extra falham fechado.
+        bad_gate = self._make_pol_g3_payload(gate="political_economy_pol_g3", unexpected_field=1)
+        signed_bad_gate, pk = self._sign_pol_g1_ed25519(bad_gate)
+        res_bad_gate = ev.verify_evidence_bundle(
+            signed_bad_gate, trusted_pubkeys={"acme-kms-key-01": pk}
+        )
+        self.assertFalse(res_bad_gate["ok"])
+        self.assertIn("EVIDENCE_GATE_MISMATCH", res_bad_gate["error_codes"])
+        self.assertIn(rgc.EVIDENCE_POL_G3_UNEXPECTED_PROPERTIES, res_bad_gate["error_codes"])
+
+        # 10. Autoassinatura por rafael-arkhe falha fechado (exige assinante independente).
+        self_signed, pk = self._sign_pol_g1_ed25519(
+            self._make_pol_g3_payload(), signer_identity="rafael-arkhe"
+        )
+        res_self = ev.verify_evidence_bundle(self_signed, trusted_pubkeys={"acme-kms-key-01": pk})
+        self.assertFalse(res_self["ok"])
+        self.assertIn("EVIDENCE_INDEPENDENCE_VIOLATION", res_self["error_codes"])
+
+    def test_all_ledger_gates_includes_pol_g1_g2_g3(self) -> None:
+        self.assertIn(rgc.POL_G1_GATE_CODE, ev.ALL_LEDGER_GATES)
+        self.assertIn(rgc.GATE_POL_G2, ev.ALL_LEDGER_GATES)
+        self.assertIn(rgc.GATE_POL_G3, ev.ALL_LEDGER_GATES)
+        self.assertEqual(ev.ALL_LEDGER_GATES, rgc.ALL_LEDGER_GATES)
+        self.assertEqual(ev.SUPPORTED_SCHEMAS[rgc.SCHEMA_POL_G3], rgc.GATE_POL_G3)
+
+
+def _extract_rust_const_str_slice(rust_path: Path, const_name: str) -> tuple[str, ...]:
+    import re
+
+    source = rust_path.read_text(encoding="utf-8")
+    match = re.search(
+        rf"pub const {re.escape(const_name)}:\s*&\[&str\]\s*=\s*&\[(.*?)\];",
+        source,
+        flags=re.DOTALL,
+    )
+    assert match is not None, f"Constante {const_name} não encontrada em {rust_path}"
+    return tuple(re.findall(r'"([^"]*)"', match.group(1)))
+
+
+def test_pol_g1_rust_python_allowlist_parity_rejects_global_and_na() -> None:
+    """Garante paridade exata de allowlist POL-G1 entre Rust e Python, rejeitando global/na e slugs livres."""
+    import copy
+
+    gov_rs = ROOT / "governance" / "arkhe-governance" / "src" / "political_economy.rs"
+    obs_rs = ROOT / "probes" / "arkhe-observability" / "src" / "lib.rs"
+
+    gov_regions = _extract_rust_const_str_slice(gov_rs, "POL_G1_ALLOWED_REGIONS")
+    obs_regions = _extract_rust_const_str_slice(obs_rs, "POL_G1_ALLOWED_REGIONS")
+    gov_sectors = _extract_rust_const_str_slice(gov_rs, "POL_G1_ALLOWED_SECTORS")
+    obs_sectors = _extract_rust_const_str_slice(obs_rs, "POL_G1_ALLOWED_SECTORS")
+
+    # 1. Paridade exata entre arkhe-governance (Rust), arkhe-observability (Rust) e release_governance_contract (Python).
+    assert gov_regions == rgc.POL_G1_ALLOWED_REGIONS
+    assert obs_regions == rgc.POL_G1_ALLOWED_REGIONS
+    assert gov_sectors == rgc.POL_G1_ALLOWED_SECTORS
+    assert obs_sectors == rgc.POL_G1_ALLOWED_SECTORS
+
+    # 2. Nenhum código não segmentado ("global", "na", "001") ou slug livre pode constar nas allowlists Rust.
+    for forbidden in ("global", "GLOBAL", "na", "NA", "001", "latam", "apac", "emea", "br"):
+        assert forbidden not in gov_regions
+        assert forbidden not in obs_regions
+    for forbidden_sector in ("ai_foundation", "cloud_compute", "data_infrastructure", "healthcare"):
+        assert forbidden_sector not in gov_sectors
+        assert forbidden_sector not in obs_sectors
+
+    # 3. Todo par (region, sector) aceito em Rust deve passar em validate_pol_g1_bundle (Python).
+    base_payload = TestVerifyReleaseEvidence()._make_pol_g1_payload()
+
+    for region_code in gov_regions:
+        payload = copy.deepcopy(base_payload)
+        payload["segments"][0]["region_code"] = region_code
+        payload["segments"][0]["sector_code"] = gov_sectors[0]
+        errors: list[dict[str, object]] = []
+        ev.validate_pol_g1_bundle(payload, errors)
+        assert errors == [], (
+            f"Região Rust {region_code!r} rejeitada por validate_pol_g1_bundle: {errors}"
+        )
+
+    for sector_code in gov_sectors:
+        payload = copy.deepcopy(base_payload)
+        payload["segments"][0]["region_code"] = gov_regions[0]
+        payload["segments"][0]["sector_code"] = sector_code
+        errors = []
+        ev.validate_pol_g1_bundle(payload, errors)
+        assert errors == [], (
+            f"Setor Rust {sector_code!r} rejeitado por validate_pol_g1_bundle: {errors}"
+        )
+
+    # 4. Códigos não segmentados ("global", "na", "001") e slugs livres falham fechado em validate_pol_g1_bundle.
+    for bad_region in ("global", "GLOBAL", "na", "NA", "001", "br"):
+        payload = copy.deepcopy(base_payload)
+        payload["segments"][0]["region_code"] = bad_region
+        errors = []
+        ev.validate_pol_g1_bundle(payload, errors)
+        assert any(e["code"] == rgc.EVIDENCE_POL_G1_SEGMENT_INVALID for e in errors), bad_region
+
+    for bad_sector in ("ai_foundation", "cloud_compute", "global", "na"):
+        payload = copy.deepcopy(base_payload)
+        payload["segments"][0]["sector_code"] = bad_sector
+        errors = []
+        ev.validate_pol_g1_bundle(payload, errors)
+        assert any(e["code"] == rgc.EVIDENCE_POL_G1_SEGMENT_INVALID for e in errors), bad_sector
 
 
 if __name__ == "__main__":

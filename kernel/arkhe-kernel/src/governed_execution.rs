@@ -647,6 +647,8 @@ pub enum MmrLeafKind {
     ContestationRecord,
     CorrectionRecord,
     ResolutionRecord,
+    PhotonicEvidence,
+    PhotonicTripwireEscalation,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

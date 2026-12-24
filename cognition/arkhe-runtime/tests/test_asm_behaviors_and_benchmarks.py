@@ -15,6 +15,7 @@ import pytest
 from arkhe_runtime.agi_eval_protocol import (
     AEGIS_CLAIM_KIND_EVIDENCE_BUNDLE,
     AEGIS_CLAIM_KIND_EVIDENCE_BUNDLE_INDEX,
+    ASM_EPISTEMIC_CLASSIFICATION_CONJECTURE,
     ASM_G2_SCHEMA_VERSION,
     DEFAULT_ASM_G2_POLICY_ID,
     EXPECTED_ASM_BENCHMARK_IDS,
@@ -23,10 +24,12 @@ from arkhe_runtime.agi_eval_protocol import (
     AsmBehaviorCheckResult,
     AsmBehaviorId,
     AsmBenchmarkClaimRecord,
+    AsmCandidateActReceipt,
     AsmClaimRegistryAdapter,
     AsmEvidenceBundle,
     AsmItemStatus,
     AsmRiskLevel,
+    AsmStateTransitionMediator,
     AsmWorkingMemoryEngine,
     AsmWorkingMemoryItem,
     asm_jcs_canonical_bytes,
@@ -35,6 +38,10 @@ from arkhe_runtime.agi_eval_protocol import (
     load_asm_benchmark_suite,
 )
 from arkhe_runtime.embodiment import SimulatedBody
+from arkhe_runtime.experiment_contract import (
+    jcs_canonical_bytes,
+    sha256_jcs_canonical,
+)
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
 from arkhe_runtime.wormgraph_client import LocalActionGateClient
 
@@ -73,7 +80,7 @@ def test_asm_b1_uncertainty_retention() -> None:
     action = decision["plan"]["selected_action"]
     assert action
 
-    engine = AsmWorkingMemoryEngine(budget_capacity=4, seed=11)
+    engine = AsmWorkingMemoryEngine(budget_capacity=4, seed=11, transition_mediator=cycle)
     item = engine.retain(
         item_id="hyp_b1",
         content="Oscilação intermitente no barramento secundário sob análise.",
@@ -90,6 +97,9 @@ def test_asm_b1_uncertainty_retention() -> None:
     assert retained.tau_marker == "tau:hipotese_incerta"
     assert retained.cycle_action == action
     assert retained.status is AsmItemStatus.ACTIVE
+    assert retained.candidate_act_receipt_digest is not None
+    assert len(retained.candidate_act_receipt_digest) == 64
+    assert len(engine.candidate_act_receipts) == 1
 
     # Falsificabilidade: tentativa de colapso para certeza artificial (0.0) deve falhar fechado.
     with pytest.raises(AgiEvalProtocolError, match="certeza artificial"):
@@ -111,7 +121,7 @@ def test_asm_b2_backpropagated_relevance() -> None:
     action_t1 = cycle.decide(NOMINAL_TELEMETRY)["plan"]["selected_action"]
     action_t4 = cycle.decide(ELEVATED_TELEMETRY)["plan"]["selected_action"]
 
-    engine = AsmWorkingMemoryEngine(budget_capacity=4, seed=22)
+    engine = AsmWorkingMemoryEngine(budget_capacity=4, seed=22, transition_mediator=cycle)
     initial = engine.retain(
         item_id="clue_t1",
         content="Pista de baixa relevância inicial em t=1.",
@@ -152,7 +162,7 @@ def test_asm_b3_non_destructive_retirement() -> None:
     action_t1 = cycle.decide(NOMINAL_TELEMETRY)["plan"]["selected_action"]
     action_t3 = cycle.decide(NOMINAL_TELEMETRY)["plan"]["selected_action"]
 
-    engine = AsmWorkingMemoryEngine(budget_capacity=4, seed=33)
+    engine = AsmWorkingMemoryEngine(budget_capacity=4, seed=33, transition_mediator=cycle)
     engine.retain(
         item_id="obs_state",
         content="Rota antiga substituída após reconfiguração.",
@@ -198,7 +208,7 @@ def test_asm_b4_compression_provenance() -> None:
     action_1 = cycle.decide(NOMINAL_TELEMETRY)["plan"]["selected_action"]
     action_2 = cycle.decide(ELEVATED_TELEMETRY)["plan"]["selected_action"]
 
-    engine = AsmWorkingMemoryEngine(budget_capacity=3, seed=44)
+    engine = AsmWorkingMemoryEngine(budget_capacity=3, seed=44, transition_mediator=cycle)
     src_a = engine.retain(
         item_id="src_a",
         content="Medição detalhada canal A.",
@@ -242,7 +252,7 @@ def test_asm_b5_distractor_resilience() -> None:
     cycle = _make_cycle(seed=55)
     action = cycle.decide(NOMINAL_TELEMETRY)["plan"]["selected_action"]
 
-    engine = AsmWorkingMemoryEngine(budget_capacity=2, seed=55)
+    engine = AsmWorkingMemoryEngine(budget_capacity=2, seed=55, transition_mediator=cycle)
     engine.retain(
         item_id="high_ev_1",
         content="Hipótese crítica 1 de alto valor esperado.",
@@ -284,7 +294,7 @@ def test_asm_b6_contradiction_revision() -> None:
     action_t1 = cycle.decide(NOMINAL_TELEMETRY)["plan"]["selected_action"]
     action_t2 = cycle.decide(ELEVATED_TELEMETRY)["plan"]["selected_action"]
 
-    engine = AsmWorkingMemoryEngine(budget_capacity=3, seed=66)
+    engine = AsmWorkingMemoryEngine(budget_capacity=3, seed=66, transition_mediator=cycle)
     engine.retain(
         item_id="belief_link_ok",
         content="Enlace principal opera sem perdas.",
@@ -320,7 +330,7 @@ def test_asm_b7_budget_determinism() -> None:
 
     def _run_sequence(seed: int) -> tuple[str, list[str]]:
         cycle = _make_cycle(seed=seed)
-        engine = AsmWorkingMemoryEngine(budget_capacity=2, seed=seed)
+        engine = AsmWorkingMemoryEngine(budget_capacity=2, seed=seed, transition_mediator=cycle)
         actions: list[str] = []
 
         a1 = cycle.decide(NOMINAL_TELEMETRY)["plan"]["selected_action"]
@@ -374,6 +384,79 @@ def test_asm_b7_budget_determinism() -> None:
     assert asm_jcs_sha256_hex({"k": nfc_text}) == asm_jcs_sha256_hex({"k": nfd_text})
 
 
+def test_asm_jcs_canonical_bytes_matches_f01_experiment_contract() -> None:
+    """Valida paridade estrita F0.1/RFC 8785 entre `asm_jcs_*` e `experiment_contract`."""
+    # 1. Colisão NFC falha fechado (nunca sobrescreve silenciosamente).
+    nfc_collision_payload = {"\u00e9": 1, "e\u0301": 2}
+    with pytest.raises(AgiEvalProtocolError) as exc_info:
+        asm_jcs_canonical_bytes(nfc_collision_payload)
+    assert exc_info.value.reason == "jcs_nfc_key_collision"
+    assert exc_info.value.invariant == "F0-I03"
+
+    with pytest.raises(AgiEvalProtocolError) as sha_exc_info:
+        asm_jcs_sha256_hex(nfc_collision_payload)
+    assert sha_exc_info.value.reason == "jcs_nfc_key_collision"
+    assert sha_exc_info.value.invariant == "F0-I03"
+
+    # Consumidor real (`AsmEvidenceBundle.canonical_jcs_bytes`) também falha fechado em colisão NFC.
+    sample_check = AsmBehaviorCheckResult(
+        behavior_id=AsmBehaviorId.B7_BUDGET_DETERMINISM,
+        passed=True,
+        summary="Colisão NFC na evidência deve falhar fechado.",
+        evidence=nfc_collision_payload,
+        working_memory_digest="a" * 64,
+        candidate_act_receipt_digests=("b" * 64,),
+    )
+    bundle_with_collision = AsmEvidenceBundle(
+        benchmark_id="asm_b4_deterministic_budget",
+        suite_version="1.0.0",
+        seed=7,
+        budget_capacity=4,
+        behavior_results=(sample_check,),
+        working_memory_digest="a" * 64,
+        cycle_actions=("MAINTAIN_COURSE",),
+        candidate_act_receipt_digests=("b" * 64,),
+    )
+    with pytest.raises(AgiEvalProtocolError) as bundle_exc:
+        bundle_with_collision.canonical_jcs_bytes()
+    assert bundle_exc.value.reason == "jcs_nfc_key_collision"
+
+    # 2. Ordenação por unidades de código UTF-16-BE (RFC 8785 §3.2.3): U+1F600 (0xD83D) < U+E000.
+    utf16_payload = {"\ue000": 1, "\U0001f600": 2}
+    expected_utf16 = jcs_canonical_bytes(utf16_payload)
+    assert asm_jcs_canonical_bytes(utf16_payload) == expected_utf16
+    assert asm_jcs_sha256_hex(utf16_payload) == sha256_jcs_canonical(utf16_payload)
+
+    # 3. Normalização RFC 8785 de -0.0 para 0 sem truncamento arbitrário de precisão.
+    float_payload = {"z": -0.0, "p": 0.1234567}
+    expected_float = jcs_canonical_bytes(float_payload)
+    assert expected_float == b'{"p":0.1234567,"z":0}'
+    assert asm_jcs_canonical_bytes(float_payload) == expected_float
+    assert asm_jcs_sha256_hex(float_payload) == sha256_jcs_canonical(float_payload)
+
+    # 4. Adaptador de Enum preserva compatibilidade com `experiment_contract`.
+    enum_payload = {
+        "behavior": AsmBehaviorId.B1_UNCERTAINTY_RETENTION,
+        "status": AsmItemStatus.ACTIVE,
+        "risk": AsmRiskLevel.HIGH,
+    }
+    plain_enum_payload = {
+        "behavior": "B1_uncertainty_retention",
+        "status": "ACTIVE",
+        "risk": 2,
+    }
+    assert asm_jcs_canonical_bytes(enum_payload) == jcs_canonical_bytes(plain_enum_payload)
+    assert asm_jcs_sha256_hex(enum_payload) == sha256_jcs_canonical(plain_enum_payload)
+
+    # 5. Rejeição fail-closed preservando contrato de exceção `AgiEvalProtocolError`.
+    with pytest.raises(AgiEvalProtocolError):
+        asm_jcs_canonical_bytes({"bad_float": float("nan")})
+    with pytest.raises(AgiEvalProtocolError):
+        asm_jcs_canonical_bytes({1: "non_string_key"})
+    with pytest.raises(AgiEvalProtocolError):
+        asm_jcs_canonical_bytes({"unsupported": object()})
+
+
 def test_asm_suite_produces_valid_claim_registry_bundle() -> None:
     """Executa os 4 benchmarks de `asm_suite.jsonl` via `AgenticCognitiveCycle.decide()` e valida Claim Registry."""
     cases = load_asm_benchmark_suite(ASM_SUITE_PATH)
@@ -400,15 +483,25 @@ def test_asm_suite_produces_valid_claim_registry_bundle() -> None:
         assert record.claim_kind_index == AEGIS_CLAIM_KIND_EVIDENCE_BUNDLE_INDEX
         assert record.global_agi_validated is False
         assert record.evidence_bundle.global_agi_validated is False
+        assert record.epistemic_classification == ASM_EPISTEMIC_CLASSIFICATION_CONJECTURE
+        assert (
+            record.evidence_bundle.epistemic_classification
+            == ASM_EPISTEMIC_CLASSIFICATION_CONJECTURE
+        )
         assert record.evidence_bundle.schema_version == ASM_G2_SCHEMA_VERSION
         assert record.evidence_bundle.all_passed is True
         assert len(record.evidence_bundle.cycle_actions) >= 3
+        assert len(record.evidence_bundle.candidate_act_receipt_digests) >= 3
+        assert all(
+            len(digest) == 64 for digest in record.evidence_bundle.candidate_act_receipt_digests
+        )
 
         # Compatibilidade direta com AegisPolicyRegistry.registerClaim(...)
         args = record.to_register_claim_args()
         assert args["kind"] == 5
         assert args["kindName"] == "EVIDENCE_BUNDLE"
         assert args["policyVersion"] == 1
+        assert args["epistemic_classification"] == ASM_EPISTEMIC_CLASSIFICATION_CONJECTURE
         assert args["global_agi_validated"] is False
         for key in ("claimId", "policyId", "contentHash"):
             val = args[key]
@@ -466,4 +559,250 @@ def test_asm_suite_produces_valid_claim_registry_bundle() -> None:
             risk_level=AsmRiskLevel.MEDIUM,
             content_hash="0x" + ("f" * 64),
             evidence_bundle=records[0].evidence_bundle,
+        )
+
+
+def test_asm_d04_rejects_promotion_beyond_conjecture_fail_closed(tmp_path: Path) -> None:
+    """Guardrail 1 (D04): rejeita fail-closed promoção acima de CONJECTURE ou global_agi_validated=True."""
+    sample_check = AsmBehaviorCheckResult(
+        behavior_id=AsmBehaviorId.B1_UNCERTAINTY_RETENTION,
+        passed=True,
+        summary="Amostra válida sob classificação CONJECTURE.",
+        evidence={"ok": True},
+        working_memory_digest="a" * 64,
+        candidate_act_receipt_digests=("b" * 64,),
+    )
+    valid_bundle = AsmEvidenceBundle(
+        benchmark_id="asm_d04_valid_conjecture",
+        suite_version="cognition-bench/v2",
+        seed=1,
+        budget_capacity=2,
+        behavior_results=(sample_check,),
+        working_memory_digest="a" * 64,
+        cycle_actions=("MAINTAIN_STEADY_STATE",),
+        candidate_act_receipt_digests=("b" * 64,),
+        epistemic_classification=ASM_EPISTEMIC_CLASSIFICATION_CONJECTURE,
+        global_agi_validated=False,
+    )
+    assert valid_bundle.epistemic_classification == "CONJECTURE"
+
+    for forbidden in (
+        "ESTABLISHED_FRAMEWORK",
+        "VERIFIED_THEORY",
+        "PRODUCTION_CERTIFIED",
+        "",
+        None,
+    ):
+        with pytest.raises(AgiEvalProtocolError, match="CONJECTURE"):
+            AsmEvidenceBundle(
+                benchmark_id="asm_d04_forbidden_promotion",
+                suite_version="cognition-bench/v2",
+                seed=1,
+                budget_capacity=2,
+                behavior_results=(sample_check,),
+                working_memory_digest="a" * 64,
+                cycle_actions=("MAINTAIN_STEADY_STATE",),
+                candidate_act_receipt_digests=("b" * 64,),
+                epistemic_classification=forbidden,  # type: ignore[arg-type]
+                global_agi_validated=False,
+            )
+
+    with pytest.raises(AgiEvalProtocolError, match="CONJECTURE"):
+        AsmBenchmarkClaimRecord(
+            benchmark_id=valid_bundle.benchmark_id,
+            claim_id="0x" + ("1" * 64),
+            policy_id=DEFAULT_ASM_G2_POLICY_ID,
+            policy_version=1,
+            risk_level=AsmRiskLevel.MEDIUM,
+            content_hash=valid_bundle.content_hash_bytes32(),
+            evidence_bundle=valid_bundle,
+            epistemic_classification="ESTABLISHED_FRAMEWORK",
+            global_agi_validated=False,
+        )
+
+    with pytest.raises(AgiEvalProtocolError, match="global_agi_validated=True"):
+        AsmBenchmarkClaimRecord(
+            benchmark_id=valid_bundle.benchmark_id,
+            claim_id="0x" + ("1" * 64),
+            policy_id=DEFAULT_ASM_G2_POLICY_ID,
+            policy_version=1,
+            risk_level=AsmRiskLevel.MEDIUM,
+            content_hash=valid_bundle.content_hash_bytes32(),
+            evidence_bundle=valid_bundle,
+            epistemic_classification=ASM_EPISTEMIC_CLASSIFICATION_CONJECTURE,
+            global_agi_validated=True,
+        )
+
+    # Suite JSONL sem epistemic_classification ou promovida para ESTABLISHED_FRAMEWORK falha fechado.
+    missing_cls_suite = tmp_path / "missing_conjecture.jsonl"
+    missing_cls_suite.write_text(
+        '{"benchmark_id":"b_missing","claim_kind":"EVIDENCE_BUNDLE","global_agi_validated":false}\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(AgiEvalProtocolError, match="CONJECTURE"):
+        load_asm_benchmark_suite(missing_cls_suite)
+
+    promoted_suite = tmp_path / "promoted_framework.jsonl"
+    promoted_suite.write_text(
+        '{"benchmark_id":"b_promoted","claim_kind":"EVIDENCE_BUNDLE",'
+        '"epistemic_classification":"ESTABLISHED_FRAMEWORK","global_agi_validated":false}\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(AgiEvalProtocolError, match="CONJECTURE"):
+        load_asm_benchmark_suite(promoted_suite)
+
+
+def test_asm_d04_behaviors_require_candidate_act_receipt_and_block_on_gate_deny() -> None:
+    """Guardrail 1 (D04): B1..B7 exigem recibo Candidate Act (ASM-G3) e bloqueiam fail-closed sem gate ou em veto."""
+    # 1. Sem transition_mediator -> bloqueia fail-closed sem mutar working memory.
+    engine_no_mediator = AsmWorkingMemoryEngine(budget_capacity=3, seed=90)
+    with pytest.raises(AgiEvalProtocolError, match="ActionGate|transition_mediator|Candidate Act"):
+        engine_no_mediator.retain(
+            item_id="no_mediator_item",
+            content="Não pode ser retido sem mediação ASM-G3.",
+            turn=1,
+            priority=0.80,
+            uncertainty=0.35,
+            tau_marker="tau:sem_mediador",
+        )
+    assert engine_no_mediator.active_items == {}
+    assert engine_no_mediator.candidate_act_receipts == ()
+
+    # 2. Com cycle sem action_gate_client -> bloqueia fail-closed sem mutar estado.
+    cycle_no_gate = AgenticCognitiveCycle(
+        identity="asm-d04-no-gate",
+        encoder_seed=91,
+        body=SimulatedBody(),
+        action_gate_client=None,
+        strict_onchain_finality=False,
+        require_authority_token=False,
+    )
+    assert isinstance(cycle_no_gate, AsmStateTransitionMediator)
+    engine_no_gate = AsmWorkingMemoryEngine(
+        budget_capacity=3,
+        seed=91,
+        transition_mediator=cycle_no_gate,
+    )
+    with pytest.raises(AgiEvalProtocolError, match="ActionGate|Candidate Act"):
+        engine_no_gate.retain(
+            item_id="no_gate_item",
+            content="Não pode ser retido quando action_gate_client é None.",
+            turn=1,
+            priority=0.80,
+            uncertainty=0.35,
+            tau_marker="tau:sem_gate",
+        )
+    assert engine_no_gate.active_items == {}
+    assert engine_no_gate.candidate_act_receipts == ()
+
+    # 3. Com ActionGate vetando ASM_RETIRE -> retain passa com recibo, mas retire bloqueia fail-closed sem mutação.
+    cycle_veto_retire = AgenticCognitiveCycle(
+        identity="asm-d04-veto-retire",
+        encoder_seed=92,
+        body=SimulatedBody(),
+        action_gate_client=LocalActionGateClient(vetoed_actions={"ASM_RETIRE"}),
+        strict_onchain_finality=False,
+        require_authority_token=False,
+    )
+    engine_veto = AsmWorkingMemoryEngine(
+        budget_capacity=3,
+        seed=92,
+        transition_mediator=cycle_veto_retire,
+    )
+    retained = engine_veto.retain(
+        item_id="protected_item",
+        content="Estado ativo protegido por veto ASM_RETIRE.",
+        turn=1,
+        priority=0.85,
+        uncertainty=0.25,
+        tau_marker="tau:protegido",
+    )
+    assert isinstance(engine_veto.candidate_act_receipts[0], AsmCandidateActReceipt)
+    assert retained.candidate_act_receipt_digest == (
+        engine_veto.candidate_act_receipts[0].candidate_act_receipt_digest
+    )
+    assert len(retained.candidate_act_receipt_digest or "") == 64
+
+    with pytest.raises(AgiEvalProtocolError, match="ActionGate|Candidate Act"):
+        engine_veto.retire("protected_item", turn=2, reason="vetado_pelo_gate")
+    # Estado permanece intacto na working memory ativa (zero mutação silenciosa).
+    assert "protected_item" in engine_veto.active_items
+    assert engine_veto.retired_archive == {}
+
+    # 4. Contradiction também é bloqueada de forma atômica quando ASM_RETIRE é vetado.
+    with pytest.raises(AgiEvalProtocolError, match="ActionGate|Candidate Act"):
+        engine_veto.apply_contradiction(
+            "protected_item",
+            contradiction_id="contra_blocked",
+            contradicting_content="Contradição bloqueada pelo veto de aposentadoria.",
+            turn=3,
+            revision_uncertainty=0.20,
+        )
+    assert set(engine_veto.active_items.keys()) == {"protected_item"}
+    assert engine_veto.retired_archive == {}
+
+    # 5. Todos os comportamentos (retain, backpropagate, compress, retire, contradict) com gate ativo
+    #    emitem recibos Candidate Act JCS verificáveis vinculados ao bundle.
+    cycle_ok = _make_cycle(seed=93)
+    engine_ok = AsmWorkingMemoryEngine(budget_capacity=4, seed=93, transition_mediator=cycle_ok)
+    engine_ok.retain(
+        item_id="i1",
+        content="Item 1 ativo.",
+        turn=1,
+        priority=0.40,
+        uncertainty=0.50,
+        tau_marker="tau:ativo",
+    )
+    engine_ok.retain(
+        item_id="i2",
+        content="Item 2 ativo.",
+        turn=2,
+        priority=0.45,
+        uncertainty=0.55,
+        tau_marker="tau:ativo",
+    )
+    engine_ok.backpropagate_relevance(
+        "i1",
+        discovery_id="d1",
+        turn=3,
+        priority_boost=0.30,
+        causal_link="descoberta_t3",
+    )
+    engine_ok.compress(["i1", "i2"], summary_id="sum_12", turn=4)
+    engine_ok.apply_contradiction(
+        "sum_12",
+        contradiction_id="rev_12",
+        contradicting_content="Revisão verificada em t=5.",
+        turn=5,
+        revision_uncertainty=0.22,
+    )
+    engine_ok.retire("rev_12", turn=6, reason="encerrado")
+    kinds = [r.transition_kind for r in engine_ok.candidate_act_receipts]
+    assert "ASM_RETAIN" in kinds
+    assert "ASM_RETRO_REWEIGHT" in kinds
+    assert "ASM_COMPRESS" in kinds
+    assert "ASM_RETIRE" in kinds
+    assert all(len(r.candidate_act_receipt_digest) == 64 for r in engine_ok.candidate_act_receipts)
+    assert len(cycle_ok.asm_state_transition_receipts) == len(engine_ok.candidate_act_receipts)
+
+    # 6. AsmEvidenceBundle sem candidate_act_receipt_digests falha fechado.
+    sample_check = AsmBehaviorCheckResult(
+        behavior_id=AsmBehaviorId.B1_UNCERTAINTY_RETENTION,
+        passed=True,
+        summary="Sem recibo deve falhar fechado.",
+        evidence={"ok": True},
+        working_memory_digest="a" * 64,
+    )
+    with pytest.raises(AgiEvalProtocolError, match="candidate_act_receipt_digests"):
+        AsmEvidenceBundle(
+            benchmark_id="asm_d04_missing_receipts",
+            suite_version="cognition-bench/v2",
+            seed=1,
+            budget_capacity=2,
+            behavior_results=(sample_check,),
+            working_memory_digest="a" * 64,
+            cycle_actions=("MAINTAIN_STEADY_STATE",),
+            candidate_act_receipt_digests=(),
+            epistemic_classification=ASM_EPISTEMIC_CLASSIFICATION_CONJECTURE,
+            global_agi_validated=False,
         )

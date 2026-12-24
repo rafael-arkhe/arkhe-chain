@@ -77,19 +77,49 @@ pub const POL_G1_DIMENSION_ATTR: &str = "dimension";
 /// Limite máximo em pontos-base inteiros (`10_000 bps = 100,00%`).
 pub const POL_G1_BPS_MAX: u32 = 10_000;
 
-/// Allowlist estrita de regiões aceitas para rótulos `POL-G1` (previne explosão de cardinalidade).
-pub const POL_G1_ALLOWED_REGIONS: &[&str] = &["apac", "br", "emea", "eu", "global", "latam", "na"];
+/// Códigos não segmentados explicitamente proibidos em rótulos `POL-G1`.
+pub const POL_G1_FORBIDDEN_UNSEGMENTED_CODES: &[&str] = &[
+    "",
+    "001",
+    "ALL",
+    "ANY",
+    "GLOBAL",
+    "WORLD",
+    "UNSEGMENTED",
+    "UNKNOWN",
+    "GENERAL",
+    "N/A",
+    "NA",
+    "NONE",
+    "TBD",
+    "TODO",
+    "PLACEHOLDER",
+];
 
-/// Allowlist estrita de setores aceitos para rótulos `POL-G1` (previne explosão de cardinalidade).
+/// Allowlist estrita de regiões segmentadas (ISO-3166 alpha-2/subdivisão e UN M49,
+/// proibindo `"global"`, `"na"` e `"001"`) alinhada a `scripts/release_governance_contract.py`.
+pub const POL_G1_ALLOWED_REGIONS: &[&str] = &[
+    "142", "150", "419", "AU", "BR", "BR-SP", "CA", "DE", "EU", "FR", "GB", "IN", "JP", "MX", "SG",
+    "US",
+];
+
+/// Allowlist estrita de setores padronizados (`CNAE-*`/`ISIC-*`, proibindo slugs livres)
+/// alinhada a `scripts/release_governance_contract.py`.
 pub const POL_G1_ALLOWED_SECTORS: &[&str] = &[
-    "ai_foundation",
-    "cloud_compute",
-    "data_infrastructure",
-    "energy",
-    "financial_services",
-    "healthcare",
-    "public_sector",
-    "telecom",
+    "CNAE-3511",
+    "CNAE-6110",
+    "CNAE-6201",
+    "CNAE-6311",
+    "CNAE-6421",
+    "CNAE-8411",
+    "CNAE-8610",
+    "ISIC-D35",
+    "ISIC-J61",
+    "ISIC-J62",
+    "ISIC-J63",
+    "ISIC-K64",
+    "ISIC-O84",
+    "ISIC-Q86",
 ];
 
 /// Nome canônico do `Meter` OpenTelemetry usado para exportar as séries `arkhe_acal_*`.
@@ -671,8 +701,15 @@ impl PolG1OtlpInstruments {
     }
 }
 
-/// Valida `region` contra [`POL_G1_ALLOWED_REGIONS`] retornando a referência estática canônica.
+/// Valida `region` contra [`POL_G1_ALLOWED_REGIONS`] retornando a referência estática canônica
+/// e rejeitando explicitamente códigos não segmentados (`"global"`, `"na"`, `"001"`, etc.).
 pub fn validate_pol_g1_region(region: &str) -> Result<&'static str, PolG1ValidationError> {
+    let upper = region.trim().to_ascii_uppercase();
+    if POL_G1_FORBIDDEN_UNSEGMENTED_CODES.contains(&upper.as_str()) {
+        return Err(PolG1ValidationError::UnlistedRegion {
+            region: region.to_string(),
+        });
+    }
     POL_G1_ALLOWED_REGIONS
         .iter()
         .copied()
@@ -682,8 +719,15 @@ pub fn validate_pol_g1_region(region: &str) -> Result<&'static str, PolG1Validat
         })
 }
 
-/// Valida `sector` contra [`POL_G1_ALLOWED_SECTORS`] retornando a referência estática canônica.
+/// Valida `sector` contra [`POL_G1_ALLOWED_SECTORS`] retornando a referência estática canônica
+/// e rejeitando códigos não segmentados ou slugs fora de `CNAE-*`/`ISIC-*`.
 pub fn validate_pol_g1_sector(sector: &str) -> Result<&'static str, PolG1ValidationError> {
+    let upper = sector.trim().to_ascii_uppercase();
+    if POL_G1_FORBIDDEN_UNSEGMENTED_CODES.contains(&upper.as_str()) {
+        return Err(PolG1ValidationError::UnlistedSector {
+            sector: sector.to_string(),
+        });
+    }
     POL_G1_ALLOWED_SECTORS
         .iter()
         .copied()
@@ -1878,8 +1922,8 @@ mod tests {
 
         instruments.record_dimension(
             "test-pol-g1-otlp-svc",
-            "br",
-            "ai_foundation",
+            "BR",
+            "CNAE-6201",
             PolG1PowerDimension::Market,
             3_800,
             5_000,
