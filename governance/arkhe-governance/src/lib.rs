@@ -100,4 +100,5 @@ pub mod event_policy;
 pub mod fellegi_sunter;
 pub mod invariant_resolver;
 pub mod ontology_snapshot;
+pub mod political_economy;
 pub mod resolution_binding;
