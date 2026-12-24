@@ -16,6 +16,7 @@ import {
   buildGovTechUrl,
   filterGovEvidenceEvents,
   formatGovEvidenceCsv,
+  hasGovCaseDraftContent,
   parseGovTechQueryState,
   parseGovTechTab,
   readGovSigningPem,
@@ -1156,6 +1157,47 @@ test('test_govtech_app_copy_case_link_handles_clipboard_failure_and_cleans_timer
     appSrc,
     /useEffect\(\(\)\s*=>\s*\{[\s\S]*?return\s*\(\)\s*=>\s*\{[\s\S]*?clearTimeout\(\s*linkTimerRef\.current\s*\)/,
     'govtech-app.tsx deve limpar linkTimerRef.current no useEffect de desmontagem',
+  );
+});
+
+test('test_govtech_new_case_guards_unsaved_navigation', () => {
+  // 1. Contrato comportamental de hasGovCaseDraftContent
+  assert.equal(hasGovCaseDraftContent(undefined), false);
+  assert.equal(hasGovCaseDraftContent(null), false);
+  assert.equal(hasGovCaseDraftContent({}), false);
+  assert.equal(
+    hasGovCaseDraftContent({
+      title: '   ',
+      reference: '\t',
+      body: '\n ',
+      source: ' ',
+      items: [{ label: '', amount: '  ' }],
+      agency: 'semed',
+      initialAgency: 'semed',
+      kind: 'despesa',
+      initialKind: 'despesa',
+    }),
+    false,
+  );
+
+  assert.equal(hasGovCaseDraftContent({ title: 'Aquisição de insumos' }), true);
+  assert.equal(hasGovCaseDraftContent({ reference: 'PROC-2026/001' }), true);
+  assert.equal(hasGovCaseDraftContent({ body: 'Justificativa detalhada' }), true);
+  assert.equal(hasGovCaseDraftContent({ source: 'a'.repeat(64) }), true);
+  assert.equal(hasGovCaseDraftContent({ sourceDigest: 'b'.repeat(64) }), true);
+  assert.equal(hasGovCaseDraftContent({ items: [{ label: 'Item 1', amount: '' }] }), true);
+  assert.equal(hasGovCaseDraftContent({ items: [{ label: '', amount: '10,00' }] }), true);
+  assert.equal(
+    hasGovCaseDraftContent({ items: [{ label: '', amount: '' }, { label: '', amount: '' }] }),
+    true,
+  );
+  assert.equal(
+    hasGovCaseDraftContent({ agency: 'sesau', initialAgency: 'semed' }),
+    true,
+  );
+  assert.equal(
+    hasGovCaseDraftContent({ kind: 'licitacao', initialKind: 'despesa' }),
+    true,
   );
 });
 
