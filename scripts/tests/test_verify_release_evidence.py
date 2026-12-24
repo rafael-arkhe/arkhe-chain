@@ -5,9 +5,11 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import sys
 import tempfile
 import unittest
+from collections.abc import Iterable
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -447,6 +449,89 @@ def _make_acal_payload(**overrides) -> dict:
     return base
 
 
+def _make_aaca_payload(**overrides) -> dict:
+    base = {
+        "schema": ev.SCHEMA_AACA,
+        "authority": False,
+        "gate": "aaca_algorithmic_competence",
+        "release_tag": "v0.1.0-rc.1",
+        "commit_sha": COMMIT_SHA,
+        "ci_run_id": "99887770",
+        "synthetic": False,
+        "algorithm_cards": [
+            {
+                "id": "A3",
+                "family": "F1",
+                "invariant_derivation": "Score equation X^T(y - p) = 0 derived from strict concavity.",
+                "adversarial_test": {
+                    "name": "test_perfect_separation_regularization",
+                    "mechanism_removed": "l2_regularization_penalty",
+                    "expected_failure": "Weight norm diverges without L2 penalty",
+                },
+                "impossibility_bound": {
+                    "kind": "VC",
+                    "statement": "VC dimension of linear separator in R^d is d + 1.",
+                    "sample_complexity_condition": "n >= O((d + 1 + log(1/delta)) / eps^2)",
+                },
+                "problem_class": "binary_probabilistic_classification_linear_logits",
+                "inductive_bias": "log_odds_affine_in_features_with_l2_shrinkage",
+            }
+        ],
+        "gate_verdicts": {
+            g: {
+                "verdict": "PASS",
+                "inferred_from_other_gate": False,
+                "artifact_sha256": VALID_SHA256,
+            }
+            for g in ev.AACA_REQUIRED_GATES
+        },
+        "epistemic_state": "FORMALLY_VERIFIED",
+        "formal_proof_sha256": VALID_SHA256,
+        "executed_at_utc": "2026-12-20T12:00:00Z",
+        "trusted_base_manifest": {
+            "schema": ev.TRUSTED_BASE_MANIFEST_SCHEMA,
+            "gate_id": ev.GATE_ID_AACA,
+            "source_hash": VALID_SHA256,
+            "binary_hash": VALID_SHA256,
+            "proof_hash": VALID_SHA256,
+            "compiler_version": "python-3.12.3+lean-4.12.0",
+            "trusted_keys": [
+                {
+                    "key_id": "independent-aaca-auditor-key-01",
+                    "algorithm": "cosign-oidc-ecdsa-p256",
+                    "public_key_sha256": VALID_SHA256,
+                }
+            ],
+            "tau_classification": "DERIVADO",
+        },
+    }
+    base.update(overrides)
+    return base
+
+
+def populate_commercial_ga_bundles(ledger: Path, *, exclude: Iterable[str] = ()) -> dict[str, Path]:
+    """Grava todos os 8 pacotes canônicos válidos de Commercial GA no ledger."""
+    excluded = set(exclude)
+    bundles = {
+        "m1.json": _sign_bundle(_make_m1_payload(), signer_identity="auditor@acme.org"),
+        "m4.json": _sign_bundle(_make_m4_payload(), signer_identity="cfo@acme.org"),
+        "sf.json": _sign_bundle(_make_salesforce_payload(), signer_identity="ci@arkhe.org"),
+        "onprem.json": _sign_bundle(_make_onprem_payload(), signer_identity="ops@acme.org"),
+        "windows.json": _sign_bundle(_make_windows_payload(), signer_identity="ci@arkhe.org"),
+        "podman.json": _sign_bundle(_make_podman_payload(), signer_identity="ops@acme.org"),
+        "acal.json": _sign_bundle(_make_acal_payload(), signer_identity="ci@arkhe.org"),
+        "aaca.json": _sign_bundle(
+            _make_aaca_payload(), signer_identity="auditor@independent-lab.org"
+        ),
+    }
+    written: dict[str, Path] = {}
+    for filename, bundle in bundles.items():
+        if filename in excluded:
+            continue
+        written[filename] = _write_signed_bundle(ledger, filename, bundle)
+    return written
+
+
 class VerifyReleaseEvidenceTests(unittest.TestCase):
     def test_all_release_evidence_json_schemas_are_valid_json(self) -> None:
         schema_dir = ROOT / "schemas" / "release-evidence"
@@ -477,6 +562,7 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
             _make_windows_payload,
             _make_podman_payload,
             _make_acal_payload,
+            _make_aaca_payload,
         ):
             bundle = _sign_bundle(builder(), signer_identity="auditor@acme.org")
             res = ev.verify_evidence_bundle(bundle)
@@ -651,83 +737,12 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
             self.assertIn(expected_code, res_weak["error_codes"])
 
     def test_commercial_ga_fails_without_acal_epistemic_qualification_bundle(self) -> None:
-        def _make_aaca_payload() -> dict:
-            return {
-                "schema": ev.SCHEMA_AACA,
-                "authority": False,
-                "gate": "aaca_algorithmic_competence",
-                "release_tag": "v0.1.0-rc.1",
-                "commit_sha": COMMIT_SHA,
-                "ci_run_id": "99887770",
-                "synthetic": False,
-                "algorithm_cards": [
-                    {
-                        "id": "A3",
-                        "family": "F1",
-                        "invariant_derivation": "Score equation X^T(y - p) = 0 derived from strict concavity.",
-                        "adversarial_test": {
-                            "name": "test_perfect_separation_regularization",
-                            "mechanism_removed": "l2_regularization_penalty",
-                            "expected_failure": "Weight norm diverges without L2 penalty",
-                        },
-                        "impossibility_bound": {
-                            "kind": "VC",
-                            "statement": "VC dimension of linear separator in R^d is d + 1.",
-                            "sample_complexity_condition": "n >= O((d + 1 + log(1/delta)) / eps^2)",
-                        },
-                        "problem_class": "binary_probabilistic_classification_linear_logits",
-                        "inductive_bias": "log_odds_affine_in_features_with_l2_shrinkage",
-                    }
-                ],
-                "gate_verdicts": {
-                    g: {
-                        "verdict": "PASS",
-                        "inferred_from_other_gate": False,
-                        "artifact_sha256": VALID_SHA256,
-                    }
-                    for g in ev.AACA_REQUIRED_GATES
-                },
-                "epistemic_state": "FORMALLY_VERIFIED",
-                "formal_proof_sha256": VALID_SHA256,
-                "executed_at_utc": "2026-12-20T12:00:00Z",
-                "trusted_base_manifest": {
-                    "schema": ev.TRUSTED_BASE_MANIFEST_SCHEMA,
-                    "gate_id": ev.GATE_ID_AACA,
-                    "source_hash": VALID_SHA256,
-                    "binary_hash": VALID_SHA256,
-                    "proof_hash": VALID_SHA256,
-                    "compiler_version": "python-3.12.3+lean-4.12.0",
-                    "trusted_keys": [
-                        {
-                            "key_id": "independent-aaca-auditor-key-01",
-                            "algorithm": "cosign-oidc-ecdsa-p256",
-                            "public_key_sha256": VALID_SHA256,
-                        }
-                    ],
-                    "tau_classification": "DERIVADO",
-                },
-            }
-
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             ledger = root / "evidence" / "release-ledger"
             ledger.mkdir(parents=True)
 
-            non_acal_bundles = {
-                "m1.json": _sign_bundle(_make_m1_payload(), signer_identity="auditor@acme.org"),
-                "m4.json": _sign_bundle(_make_m4_payload(), signer_identity="cfo@acme.org"),
-                "sf.json": _sign_bundle(_make_salesforce_payload(), signer_identity="ci@arkhe.org"),
-                "onprem.json": _sign_bundle(_make_onprem_payload(), signer_identity="ops@acme.org"),
-                "windows.json": _sign_bundle(
-                    _make_windows_payload(), signer_identity="ci@arkhe.org"
-                ),
-                "podman.json": _sign_bundle(_make_podman_payload(), signer_identity="ops@acme.org"),
-                "aaca.json": _sign_bundle(
-                    _make_aaca_payload(), signer_identity="auditor@independent-lab.org"
-                ),
-            }
-            for filename, bundle in non_acal_bundles.items():
-                _write_signed_bundle(ledger, filename, bundle)
+            populate_commercial_ga_bundles(ledger, exclude=("acal.json",))
 
             missing_acal = ev.evaluate_release_train(
                 root, release_tag="v0.1.0-rc.1", tier=ev.TIER_COMMERCIAL_GA
@@ -859,60 +874,7 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
                 ledger,
                 "aaca.json",
                 _sign_bundle(
-                    {
-                        "schema": ev.SCHEMA_AACA,
-                        "authority": False,
-                        "gate": "aaca_algorithmic_competence",
-                        "release_tag": "v0.1.0-rc.1",
-                        "commit_sha": COMMIT_SHA,
-                        "ci_run_id": "99887770",
-                        "synthetic": False,
-                        "algorithm_cards": [
-                            {
-                                "id": "A3",
-                                "family": "F1",
-                                "invariant_derivation": "Score equation X^T(y - p) = 0 derived from strict concavity.",
-                                "adversarial_test": {
-                                    "name": "test_perfect_separation_regularization",
-                                    "mechanism_removed": "l2_regularization_penalty",
-                                    "expected_failure": "Weight norm diverges without L2 penalty",
-                                },
-                                "impossibility_bound": {
-                                    "kind": "VC",
-                                    "statement": "VC dimension of linear separator in R^d is d + 1.",
-                                },
-                                "problem_class": "binary_probabilistic_classification_linear_logits",
-                                "inductive_bias": "log_odds_affine_in_features_with_l2_shrinkage",
-                            }
-                        ],
-                        "gate_verdicts": {
-                            g: {
-                                "verdict": "PASS",
-                                "inferred_from_other_gate": False,
-                                "artifact_sha256": VALID_SHA256,
-                            }
-                            for g in ev.AACA_REQUIRED_GATES
-                        },
-                        "epistemic_state": "FORMALLY_VERIFIED",
-                        "formal_proof_sha256": VALID_SHA256,
-                        "executed_at_utc": "2026-12-20T12:00:00Z",
-                        "trusted_base_manifest": {
-                            "schema": ev.TRUSTED_BASE_MANIFEST_SCHEMA,
-                            "gate_id": ev.GATE_ID_AACA,
-                            "source_hash": VALID_SHA256,
-                            "binary_hash": VALID_SHA256,
-                            "proof_hash": VALID_SHA256,
-                            "compiler_version": "python-3.12.3+lean-4.12.0",
-                            "trusted_keys": [
-                                {
-                                    "key_id": "independent-aaca-auditor-key-01",
-                                    "algorithm": "cosign-oidc-ecdsa-p256",
-                                    "public_key_sha256": VALID_SHA256,
-                                }
-                            ],
-                            "tau_classification": "DERIVADO",
-                        },
-                    },
+                    _make_aaca_payload(),
                     signer_identity="auditor@independent-lab.org",
                 ),
             )
@@ -934,76 +896,7 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
             ledger = root / "evidence" / "release-ledger"
             ledger.mkdir(parents=True)
 
-            canonical_bundles = {
-                "m1.json": _sign_bundle(_make_m1_payload(), signer_identity="auditor@acme.org"),
-                "m4.json": _sign_bundle(_make_m4_payload(), signer_identity="cfo@acme.org"),
-                "sf.json": _sign_bundle(_make_salesforce_payload(), signer_identity="ci@arkhe.org"),
-                "onprem.json": _sign_bundle(_make_onprem_payload(), signer_identity="ops@acme.org"),
-                "windows.json": _sign_bundle(
-                    _make_windows_payload(), signer_identity="ci@arkhe.org"
-                ),
-                "podman.json": _sign_bundle(_make_podman_payload(), signer_identity="ops@acme.org"),
-                "acal.json": _sign_bundle(_make_acal_payload(), signer_identity="ci@arkhe.org"),
-                "aaca.json": _sign_bundle(
-                    {
-                        "schema": ev.SCHEMA_AACA,
-                        "authority": False,
-                        "gate": "aaca_algorithmic_competence",
-                        "release_tag": "v0.1.0-rc.1",
-                        "commit_sha": COMMIT_SHA,
-                        "ci_run_id": "99887770",
-                        "synthetic": False,
-                        "algorithm_cards": [
-                            {
-                                "id": "A3",
-                                "family": "F1",
-                                "invariant_derivation": "Score equation X^T(y - p) = 0 derived from strict concavity.",
-                                "adversarial_test": {
-                                    "name": "test_perfect_separation_regularization",
-                                    "mechanism_removed": "l2_regularization_penalty",
-                                    "expected_failure": "Weight norm diverges without L2 penalty",
-                                },
-                                "impossibility_bound": {
-                                    "kind": "VC",
-                                    "statement": "VC dimension of linear separator in R^d is d + 1.",
-                                },
-                                "problem_class": "binary_probabilistic_classification_linear_logits",
-                                "inductive_bias": "log_odds_affine_in_features_with_l2_shrinkage",
-                            }
-                        ],
-                        "gate_verdicts": {
-                            g: {
-                                "verdict": "PASS",
-                                "inferred_from_other_gate": False,
-                                "artifact_sha256": VALID_SHA256,
-                            }
-                            for g in ev.AACA_REQUIRED_GATES
-                        },
-                        "epistemic_state": "FORMALLY_VERIFIED",
-                        "formal_proof_sha256": VALID_SHA256,
-                        "executed_at_utc": "2026-12-20T12:00:00Z",
-                        "trusted_base_manifest": {
-                            "schema": ev.TRUSTED_BASE_MANIFEST_SCHEMA,
-                            "gate_id": ev.GATE_ID_AACA,
-                            "source_hash": VALID_SHA256,
-                            "binary_hash": VALID_SHA256,
-                            "proof_hash": VALID_SHA256,
-                            "compiler_version": "python-3.12.3+lean-4.12.0",
-                            "trusted_keys": [
-                                {
-                                    "key_id": "independent-aaca-auditor-key-01",
-                                    "algorithm": "cosign-oidc-ecdsa-p256",
-                                    "public_key_sha256": VALID_SHA256,
-                                }
-                            ],
-                            "tau_classification": "DERIVADO",
-                        },
-                    },
-                    signer_identity="auditor@independent-lab.org",
-                ),
-            }
-            for filename, bundle in canonical_bundles.items():
-                _write_signed_bundle(ledger, filename, bundle)
+            populate_commercial_ga_bundles(ledger)
 
             default_eval = ev.evaluate_release_train(root, release_tag="v0.1.0-rc.1")
             self.assertTrue(default_eval["eligible_for_release"], msg=default_eval)
@@ -1271,13 +1164,23 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
 
         # 2. Subfloor tau_floor (< 0.05) and non-finite tau_floor are rejected
         for bad_tau in (0.0, 0.01, 0.0499, float("nan"), float("inf"), float("-inf")):
-            subfloor_bundle = _sign_bundle(
-                _make_m1_payload(
-                    packages_cognitive_modules=True,
-                    acal_epistemic_attestation=_make_acal_attestation(tau_floor=bad_tau),
-                ),
-                signer_identity="auditor@acme.org",
-            )
+            if math.isfinite(bad_tau):
+                subfloor_bundle = _sign_bundle(
+                    _make_m1_payload(
+                        packages_cognitive_modules=True,
+                        acal_epistemic_attestation=_make_acal_attestation(tau_floor=bad_tau),
+                    ),
+                    signer_identity="auditor@acme.org",
+                )
+            else:
+                subfloor_bundle = _sign_bundle(
+                    _make_m1_payload(
+                        packages_cognitive_modules=True,
+                        acal_epistemic_attestation=_make_acal_attestation(tau_floor=0.05),
+                    ),
+                    signer_identity="auditor@acme.org",
+                )
+                subfloor_bundle["acal_epistemic_attestation"]["tau_floor"] = bad_tau
             res_subfloor = ev.verify_evidence_bundle(subfloor_bundle)
             self.assertFalse(res_subfloor["ok"], msg=f"Expected tau_floor={bad_tau!r} to fail")
             self.assertIn(
@@ -1654,80 +1557,12 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
             runbooks_dir = root / "ops" / "runbooks"
             runbooks_dir.mkdir(parents=True)
 
-            # Copia o runbook canônico e popula todos os 7 bundles válidos do release-train.
+            # Copia o runbook canônico e popula todos os 8 bundles válidos do release-train.
             (runbooks_dir / "slo-alerts.md").write_text(
                 (repo_runbooks_root / "slo-alerts.md").read_text(encoding="utf-8"),
                 encoding="utf-8",
             )
-            for filename, bundle in {
-                "m1.json": _sign_bundle(_make_m1_payload(), signer_identity="auditor@acme.org"),
-                "m4.json": _sign_bundle(_make_m4_payload(), signer_identity="cfo@acme.org"),
-                "sf.json": _sign_bundle(_make_salesforce_payload(), signer_identity="ci@arkhe.org"),
-                "onprem.json": _sign_bundle(_make_onprem_payload(), signer_identity="ops@acme.org"),
-                "windows.json": _sign_bundle(
-                    _make_windows_payload(), signer_identity="ci@arkhe.org"
-                ),
-                "podman.json": _sign_bundle(_make_podman_payload(), signer_identity="ops@acme.org"),
-                "acal.json": _sign_bundle(_make_acal_payload(), signer_identity="ci@arkhe.org"),
-                "aaca.json": _sign_bundle(
-                    {
-                        "schema": ev.SCHEMA_AACA,
-                        "authority": False,
-                        "gate": "aaca_algorithmic_competence",
-                        "release_tag": "v0.1.0-rc.1",
-                        "commit_sha": COMMIT_SHA,
-                        "ci_run_id": "99887770",
-                        "synthetic": False,
-                        "algorithm_cards": [
-                            {
-                                "id": "A3",
-                                "family": "F1",
-                                "invariant_derivation": "Score equation X^T(y - p) = 0 derived from strict concavity.",
-                                "adversarial_test": {
-                                    "name": "test_perfect_separation_regularization",
-                                    "mechanism_removed": "l2_regularization_penalty",
-                                    "expected_failure": "Weight norm diverges without L2 penalty",
-                                },
-                                "impossibility_bound": {
-                                    "kind": "VC",
-                                    "statement": "VC dimension of linear separator in R^d is d + 1.",
-                                },
-                                "problem_class": "binary_probabilistic_classification_linear_logits",
-                                "inductive_bias": "log_odds_affine_in_features_with_l2_shrinkage",
-                            }
-                        ],
-                        "gate_verdicts": {
-                            g: {
-                                "verdict": "PASS",
-                                "inferred_from_other_gate": False,
-                                "artifact_sha256": VALID_SHA256,
-                            }
-                            for g in ev.AACA_REQUIRED_GATES
-                        },
-                        "epistemic_state": "FORMALLY_VERIFIED",
-                        "formal_proof_sha256": VALID_SHA256,
-                        "executed_at_utc": "2026-12-20T12:00:00Z",
-                        "trusted_base_manifest": {
-                            "schema": ev.TRUSTED_BASE_MANIFEST_SCHEMA,
-                            "gate_id": ev.GATE_ID_AACA,
-                            "source_hash": VALID_SHA256,
-                            "binary_hash": VALID_SHA256,
-                            "proof_hash": VALID_SHA256,
-                            "compiler_version": "python-3.12.3+lean-4.12.0",
-                            "trusted_keys": [
-                                {
-                                    "key_id": "independent-aaca-auditor-key-01",
-                                    "algorithm": "cosign-oidc-ecdsa-p256",
-                                    "public_key_sha256": VALID_SHA256,
-                                }
-                            ],
-                            "tau_classification": "DERIVADO",
-                        },
-                    },
-                    signer_identity="auditor@independent-lab.org",
-                ),
-            }.items():
-                _write_signed_bundle(ledger, filename, bundle)
+            populate_commercial_ga_bundles(ledger)
 
             # Baseline válido com slo-rules.yml canônico passa o release-train.
             base_slo_text = repo_slo_rules.read_text(encoding="utf-8")
@@ -1809,6 +1644,200 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
                 ),
                 1,
             )
+
+    def test_aaca_bundle_enforces_production_contained_proof_closed_keys_placeholders_and_nfc_jcs(
+        self,
+    ) -> None:
+        import copy
+        import unicodedata
+
+        def _make_valid_aaca_payload(**overrides: object) -> dict:
+            payload: dict = {
+                "schema": ev.SCHEMA_AACA,
+                "authority": False,
+                "gate": "aaca_algorithmic_competence",
+                "release_tag": "v0.1.0-rc.1",
+                "commit_sha": COMMIT_SHA,
+                "ci_run_id": "99887770",
+                "synthetic": False,
+                "algorithm_cards": [
+                    {
+                        "id": "A3",
+                        "family": "F1",
+                        "invariant_derivation": "Score equation X^T(y - p) = 0 derived from strict concavity.",
+                        "adversarial_test": {
+                            "name": "test_perfect_separation_regularization",
+                            "mechanism_removed": "l2_regularization_penalty",
+                            "expected_failure": "Weight norm diverges without L2 penalty",
+                        },
+                        "impossibility_bound": {
+                            "kind": "VC",
+                            "statement": "VC dimension of linear separator in R^d is d + 1.",
+                            "sample_complexity_condition": "n >= O((d + 1 + log(1/delta)) / eps^2)",
+                        },
+                        "problem_class": "binary_probabilistic_classification_linear_logits",
+                        "inductive_bias": "log_odds_affine_in_features_with_l2_shrinkage",
+                    }
+                ],
+                "gate_verdicts": {
+                    g: {
+                        "verdict": "PASS",
+                        "inferred_from_other_gate": False,
+                        "artifact_sha256": VALID_SHA256,
+                    }
+                    for g in ev.AACA_REQUIRED_GATES
+                },
+                "epistemic_state": "PRODUCTION_CONTAINED",
+                "formal_proof_sha256": VALID_SHA256,
+                "executed_at_utc": "2026-12-20T12:00:00Z",
+                "trusted_base_manifest": {
+                    "schema": ev.TRUSTED_BASE_MANIFEST_SCHEMA,
+                    "gate_id": ev.GATE_ID_AACA,
+                    "source_hash": VALID_SHA256,
+                    "binary_hash": VALID_SHA256,
+                    "proof_hash": VALID_SHA256,
+                    "compiler_version": "python-3.12.3+lean-4.12.0",
+                    "trusted_keys": [
+                        {
+                            "key_id": "independent-aaca-auditor-key-01",
+                            "algorithm": "cosign-oidc-ecdsa-p256",
+                            "public_key_sha256": VALID_SHA256,
+                        }
+                    ],
+                    "tau_classification": "DERIVADO",
+                },
+            }
+            payload.update(overrides)
+            return payload
+
+        def _verify_aaca(payload: dict) -> dict:
+            bundle = _sign_bundle(payload, signer_identity="auditor@independent-lab.org")
+            return ev.verify_evidence_bundle(bundle)
+
+        # Baseline válido com PRODUCTION_CONTAINED + formal_proof_sha256 válido deve passar.
+        baseline = _verify_aaca(_make_valid_aaca_payload())
+        self.assertTrue(baseline["ok"], msg=baseline)
+
+        # 1. AACA-I9 / Seam S4: PRODUCTION_CONTAINED sem formal_proof_sha256 (ou zerado) deve falhar fechado.
+        for bad_proof in (None, ev.ZERO_SHA256):
+            res_prod = _verify_aaca(
+                _make_valid_aaca_payload(
+                    epistemic_state="PRODUCTION_CONTAINED",
+                    formal_proof_sha256=bad_proof,
+                )
+            )
+            self.assertFalse(
+                res_prod["ok"], msg=f"Expected failure for formal_proof_sha256={bad_proof!r}"
+            )
+            self.assertIn(ev.EVIDENCE_AACA_EPISTEMIC_STATE_UNVERIFIED, res_prod["error_codes"])
+
+        # Schema allOf deve exigir formal_proof_sha256 para FORMALLY_VERIFIED e PRODUCTION_CONTAINED.
+        aaca_schema = json.loads(
+            (
+                ROOT / "schemas" / "release-evidence" / "aaca-algorithmic-competence.v1.schema.json"
+            ).read_text(encoding="utf-8")
+        )
+        epistemic_if = aaca_schema["allOf"][0]["if"]["properties"]["epistemic_state"]
+        self.assertEqual(
+            set(epistemic_if.get("enum", [])),
+            {"FORMALLY_VERIFIED", "PRODUCTION_CONTAINED"},
+        )
+
+        # 2. Semântica fechada em runtime: chaves extras em raiz, card, adversarial_test,
+        # impossibility_bound, gate_verdicts (A-G99) e gate_verdicts["A-G0"] devem falhar fechado.
+        extra_cases: list[tuple[str, dict]] = []
+
+        p_root = _make_valid_aaca_payload()
+        p_root["unexpected_root_key"] = "smuggled"
+        extra_cases.append(("root", p_root))
+
+        p_card = _make_valid_aaca_payload()
+        p_card["algorithm_cards"][0]["unexpected_card_key"] = "smuggled"
+        extra_cases.append(("card", p_card))
+
+        p_adv = _make_valid_aaca_payload()
+        p_adv["algorithm_cards"][0]["adversarial_test"]["unexpected_adv_key"] = "smuggled"
+        extra_cases.append(("adversarial_test", p_adv))
+
+        p_bound = _make_valid_aaca_payload()
+        p_bound["algorithm_cards"][0]["impossibility_bound"]["unexpected_bound_key"] = "smuggled"
+        extra_cases.append(("impossibility_bound", p_bound))
+
+        p_verdict = _make_valid_aaca_payload()
+        p_verdict["gate_verdicts"]["A-G0"]["unexpected_verdict_key"] = "smuggled"
+        extra_cases.append(("gate_verdict", p_verdict))
+
+        p_extra_gate = _make_valid_aaca_payload()
+        p_extra_gate["gate_verdicts"]["A-G99"] = {
+            "verdict": "PASS",
+            "inferred_from_other_gate": False,
+            "artifact_sha256": VALID_SHA256,
+        }
+        extra_cases.append(("extra_gate_A-G99", p_extra_gate))
+
+        for label, payload in extra_cases:
+            with self.subTest(extra_key_case=label):
+                res = _verify_aaca(payload)
+                self.assertFalse(res["ok"], msg=f"Extra key case {label!r} should fail closed")
+                self.assertTrue(res["error_codes"], msg=res)
+
+        # 3. Rejeição fail-closed de placeholders em todos os campos textuais obrigatórios do AlgorithmCard v1.
+        placeholder_targets = (
+            ("invariant_derivation", "TODO"),
+            ("problem_class", "TBD"),
+            ("inductive_bias", "N/A"),
+            ("adversarial_test.name", "placeholder"),
+            ("adversarial_test.mechanism_removed", "None"),
+            ("adversarial_test.expected_failure", "xxx"),
+            ("impossibility_bound.statement", "..."),
+        )
+        for field_path, bad_val in placeholder_targets:
+            with self.subTest(placeholder_field=field_path, placeholder_value=bad_val):
+                p_ph = _make_valid_aaca_payload()
+                card = copy.deepcopy(p_ph["algorithm_cards"][0])
+                parts = field_path.split(".")
+                if len(parts) == 1:
+                    card[parts[0]] = bad_val
+                else:
+                    card[parts[0]][parts[1]] = bad_val
+                p_ph["algorithm_cards"][0] = card
+                res_ph = _verify_aaca(p_ph)
+                self.assertFalse(
+                    res_ph["ok"],
+                    msg=f"Placeholder {bad_val!r} in {field_path} should fail closed",
+                )
+                self.assertIn(ev.EVIDENCE_AACA_CARD_INVALID, res_ph["error_codes"])
+
+        # 4. Canonicalização determinística UTF-8 -> NFC -> JCS e allow_nan=False.
+        nfc_text = unicodedata.normalize("NFC", "Derivação canônica: éção")
+        nfd_text = unicodedata.normalize("NFD", "Derivação canônica: éção")
+        self.assertNotEqual(nfc_text, nfd_text)
+
+        payload_nfc = _make_valid_aaca_payload()
+        payload_nfc["algorithm_cards"][0]["invariant_derivation"] = nfc_text
+        payload_nfd = _make_valid_aaca_payload()
+        payload_nfd["algorithm_cards"][0]["invariant_derivation"] = nfd_text
+
+        self.assertEqual(
+            ev.compute_canonical_payload_sha256(payload_nfc),
+            ev.compute_canonical_payload_sha256(payload_nfd),
+        )
+        # Chaves de dicionário também devem normalizar de NFD para NFC.
+        self.assertEqual(
+            ev.compute_canonical_payload_sha256({nfc_text: nfc_text}),
+            ev.compute_canonical_payload_sha256({nfd_text: nfd_text}),
+        )
+        # Colisão de chaves após NFC deve falhar fechado.
+        with self.assertRaises(ValueError):
+            ev.compute_canonical_payload_sha256({nfc_text: "a", nfd_text: "b"})
+
+        # NaN / Infinity / tipos não-JSON devem ser rejeitados de forma fail-closed.
+        with self.assertRaises(ValueError):
+            ev.compute_canonical_payload_sha256({"metric": float("nan")})
+        with self.assertRaises(ValueError):
+            ev.compute_canonical_payload_sha256({"metric": float("inf")})
+        with self.assertRaises(TypeError):
+            ev.compute_canonical_payload_sha256({"non_json": {1, 2, 3}})
 
 
 if __name__ == "__main__":

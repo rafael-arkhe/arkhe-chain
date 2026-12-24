@@ -5,24 +5,16 @@ import type { Preview } from '@intra/lib/enterprise-types';
 import {
   executeRepresentationFlow,
   formatAttachmentSummary,
+  formatRepresentationError,
   mergeIntermediatePems,
+  readPemFileDraft,
   validatePemChainDraft,
   validateRepresentationPemInputs,
   type PemChainDraft,
-  type PemChainFileDraft,
 } from '@/lib/onboarding-draft';
 import { useEnterprise } from './enterprise-context';
 
 export { executeRepresentationFlow, mergeIntermediatePems, validateRepresentationPemInputs };
-
-async function readPemFileDraft(file: File): Promise<PemChainFileDraft> {
-  try {
-    const pem = await file.text();
-    return { name: file.name, sizeBytes: file.size, pem };
-  } catch {
-    return { name: file.name, sizeBytes: file.size, pem: '' };
-  }
-}
 
 type AttachmentFieldProps = {
   id: string;
@@ -143,7 +135,7 @@ export function RepresentationDeclaration({
     setReadingPem(true);
     void Promise.all([
       certificateFile ? readPemFileDraft(certificateFile) : Promise.resolve(null),
-      Promise.all(intermediateFiles.map(readPemFileDraft)),
+      Promise.all(intermediateFiles.map(file => readPemFileDraft(file))),
     ]).then(([leaf, intermediates]) => {
       if (!active) return;
       setPemDraft({ leaf, intermediates });
@@ -177,13 +169,12 @@ export function RepresentationDeclaration({
     setError('');
     try {
       if (supported && certificateFile) {
-        const validatedChain = validatePemChainDraft({
-          leaf: await readPemFileDraft(certificateFile),
-          intermediates: await Promise.all(intermediateFiles.map(readPemFileDraft)),
-        });
-        if (!validatedChain.ready || !validatedChain.certificatePem) {
+        if (readingPem) {
+          throw new Error('Aguarde a leitura dos certificados PEM antes de continuar.');
+        }
+        if (!pemChain.ready || !pemChain.certificatePem) {
           throw new Error(
-            validatedChain.errors[0] || 'Cadeia PEM ICP-Brasil inválida antes do challenge.',
+            pemChain.errors[0] || 'Cadeia PEM ICP-Brasil inválida antes do challenge.',
           );
         }
       }
@@ -219,7 +210,7 @@ export function RepresentationDeclaration({
       resetFileInputs();
     } catch (failure) {
       resetFileInputs();
-      setError((failure as Error).message);
+      setError(formatRepresentationError(failure));
     } finally {
       setBusy(false);
     }
