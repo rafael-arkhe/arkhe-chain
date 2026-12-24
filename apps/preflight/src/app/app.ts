@@ -234,7 +234,7 @@ export class App {
       verificationError: this.verificationError(),
     })
   );
-  readonly goldenVectors = signal<GoldenVectorResult[]>(this.verifier.runGoldenVectors());
+  readonly goldenVectors = computed<GoldenVectorResult[]>(() => this.verifier.runGoldenVectors());
 
   // Detail Modal / Inspector for Check
   readonly selectedCheck = signal<PreflightCheck | null>(null);

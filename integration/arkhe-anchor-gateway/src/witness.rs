@@ -220,17 +220,22 @@ impl WitnessSigner for HttpWitnessSigner {
         &self,
         request: &WitnessSignRequest,
     ) -> Result<AnchorWitnessSignature, GatewayError> {
-        let resp = self
+        let req = self
             .client
             .post(&self.endpoint)
             .timeout(self.timeout)
             .bearer_auth(&self.bearer_token)
-            .json(request)
-            .send()
-            .await
-            .map_err(|e| {
-                GatewayError::WitnessQuorum(format!("falha testemunha {}: {e}", self.endpoint))
-            })?;
+            .json(request);
+        let resp = arkhe_telemetry::apply_w3c_trace_headers(
+            req,
+            |_, _| false,
+            |req, name, value| req.header(name, value),
+        )
+        .send()
+        .await
+        .map_err(|e| {
+            GatewayError::WitnessQuorum(format!("falha testemunha {}: {e}", self.endpoint))
+        })?;
         if !resp.status().is_success() {
             return Err(GatewayError::WitnessQuorum(format!(
                 "testemunha {} retornou HTTP {}",
@@ -245,13 +250,18 @@ impl WitnessSigner for HttpWitnessSigner {
     }
 
     async fn health_check(&self) -> bool {
-        match self
+        let req = self
             .client
             .head(&self.endpoint)
             .timeout(self.health_timeout)
-            .bearer_auth(&self.bearer_token)
-            .send()
-            .await
+            .bearer_auth(&self.bearer_token);
+        match arkhe_telemetry::apply_w3c_trace_headers(
+            req,
+            |_, _| false,
+            |req, name, value| req.header(name, value),
+        )
+        .send()
+        .await
         {
             Ok(resp) => !resp.status().is_server_error() && !resp.status().is_redirection(),
             Err(_) => false,

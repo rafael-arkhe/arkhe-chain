@@ -880,7 +880,8 @@ test('offline_app_locks_controls_with_disabled_and_aria_busy_guards_reentrancy_a
   const mockWindow = {
     print() {},
     trustedTypes: {
-      createPolicy(_name, rules) {
+      createPolicy(name, rules) {
+        assert.equal(name, 'app-html');
         return rules;
       },
     },
@@ -943,6 +944,7 @@ test('offline_app_locks_controls_with_disabled_and_aria_busy_guards_reentrancy_a
     assert.equal(evidenceInput.disabled, true, '#evidence deve ficar disabled durante verificação');
     assert.equal(trustInput.disabled, true, '#trust deve ficar disabled durante verificação');
     assert.equal(clearTrustButton.disabled, true, '#clear-trust deve ficar disabled durante verificação');
+    assert.equal(statusEl.dataset.state, 'busy');
 
     // Reentrância concorrente em #form deve ser ignorada enquanto #verify está disabled
     await onSubmit({ preventDefault() {} });
@@ -982,6 +984,7 @@ test('offline_app_locks_controls_with_disabled_and_aria_busy_guards_reentrancy_a
     await pendingPrepare;
     assert.equal(prepareButton.disabled, false, '#prepare deve ser reabilitado em finally após sucesso');
     assert.equal(prepareButton.getAttribute('aria-busy'), 'false', '#prepare deve restaurar aria-busy="false" em finally após sucesso');
+    assert.match(offlineStatusEl.textContent, /Verificador offline preparado/i);
 
     // 3) Erro TypeError em #prepare deve continuar propagando (exigido pelo XSS-Gate), mas restaurar disabled e aria-busy em finally
     nextRegisterError = new TypeError('Trusted Types policy violation');

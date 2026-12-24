@@ -20,6 +20,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
+use tracing::Instrument;
 
 /// Default maximum number of concurrent HTTP/HTTPS CDP CRL downloads per token.
 pub const DEFAULT_MAX_CONCURRENT_CRL_FETCHES: usize = 4;
@@ -430,61 +431,87 @@ impl RevocationFetcher for HttpRevocationFetcher {
         let ordered_urls: Vec<String> = cdp_urls.into_iter().collect();
         let ordered_ocsp_requests: Vec<(String, Vec<u8>)> = ocsp_requests.into_iter().collect();
         let semaphore = Arc::new(Semaphore::new(self.max_concurrency.max(1)));
+        let parent_span = tracing::Span::current();
         let mut join_set = JoinSet::new();
 
         for (idx, url) in ordered_urls.iter().cloned().enumerate() {
             let client = self.client.clone();
             let sem = Arc::clone(&semaphore);
-            join_set.spawn(async move {
-                let _permit = sem.acquire_owned().await.map_err(|_| {
-                    CustodyError::Revocation("revocation fetch concurrency semaphore closed".into())
-                })?;
-                let resp =
-                    client.get(&url).send().await.map_err(|e| {
-                        CustodyError::Revocation(format!("CRL GET {url} failed: {e}"))
+            let span = parent_span.clone();
+            join_set.spawn(
+                async move {
+                    let _permit = sem.acquire_owned().await.map_err(|_| {
+                        CustodyError::Revocation(
+                            "revocation fetch concurrency semaphore closed".into(),
+                        )
                     })?;
-                let bytes =
-                    read_revocation_body_bounded(resp, MAX_CRL_RESPONSE_BYTES, "CRL GET", &url)
-                        .await?;
-                let der = normalize_crl_der(&bytes)?;
-                Ok::<_, CustodyError>(RevocationFetchItem::Crl {
-                    idx,
-                    der_b64: STANDARD.encode(&der),
-                    url,
-                })
-            });
+                    let resp = arkhe_telemetry::apply_w3c_trace_headers(
+                        client.get(&url),
+                        |_, _| false,
+                        |req, name, value| req.header(name, value),
+                    )
+                    .send()
+                    .await
+                    .map_err(|e| CustodyError::Revocation(format!("CRL GET {url} failed: {e}")))?;
+                    let bytes =
+                        read_revocation_body_bounded(resp, MAX_CRL_RESPONSE_BYTES, "CRL GET", &url)
+                            .await?;
+                    let der = normalize_crl_der(&bytes)?;
+                    Ok::<_, CustodyError>(RevocationFetchItem::Crl {
+                        idx,
+                        der_b64: STANDARD.encode(&der),
+                        url,
+                    })
+                }
+                .instrument(span),
+            );
         }
 
         for (idx, (url, req_der)) in ordered_ocsp_requests.iter().cloned().enumerate() {
             let client = self.client.clone();
             let sem = Arc::clone(&semaphore);
-            join_set.spawn(async move {
-                let _permit = sem.acquire_owned().await.map_err(|_| {
-                    CustodyError::Revocation("revocation fetch concurrency semaphore closed".into())
-                })?;
-                let resp = client
-                    .post(&url)
-                    .header(reqwest::header::CONTENT_TYPE, "application/ocsp-request")
-                    .body(req_der)
+            let span = parent_span.clone();
+            join_set.spawn(
+                async move {
+                    let _permit = sem.acquire_owned().await.map_err(|_| {
+                        CustodyError::Revocation(
+                            "revocation fetch concurrency semaphore closed".into(),
+                        )
+                    })?;
+                    let req = client
+                        .post(&url)
+                        .header(reqwest::header::CONTENT_TYPE, "application/ocsp-request")
+                        .body(req_der);
+                    let resp = arkhe_telemetry::apply_w3c_trace_headers(
+                        req,
+                        |_, _| false,
+                        |req, name, value| req.header(name, value),
+                    )
                     .send()
                     .await
                     .map_err(|e| {
                         CustodyError::Revocation(format!("OCSP POST {url} failed: {e}"))
                     })?;
-                let bytes =
-                    read_revocation_body_bounded(resp, MAX_OCSP_RESPONSE_BYTES, "OCSP POST", &url)
-                        .await?;
-                if bytes.first() != Some(&0x30) {
-                    return Err(CustodyError::Revocation(format!(
-                        "OCSP POST {url} returned non-DER response body"
-                    )));
+                    let bytes = read_revocation_body_bounded(
+                        resp,
+                        MAX_OCSP_RESPONSE_BYTES,
+                        "OCSP POST",
+                        &url,
+                    )
+                    .await?;
+                    if bytes.first() != Some(&0x30) {
+                        return Err(CustodyError::Revocation(format!(
+                            "OCSP POST {url} returned non-DER response body"
+                        )));
+                    }
+                    Ok::<_, CustodyError>(RevocationFetchItem::Ocsp {
+                        idx,
+                        der_b64: STANDARD.encode(&bytes),
+                        url,
+                    })
                 }
-                Ok::<_, CustodyError>(RevocationFetchItem::Ocsp {
-                    idx,
-                    der_b64: STANDARD.encode(&bytes),
-                    url,
-                })
-            });
+                .instrument(span),
+            );
         }
 
         let mut ordered_crl_results: Vec<Option<(String, String)>> = vec![None; ordered_urls.len()];
@@ -613,8 +640,50 @@ mod tests {
     use std::time::Instant;
     use tokio::net::TcpListener;
 
+    type ObservedRevocationTraceHeaders =
+        Arc<std::sync::Mutex<Vec<(Option<String>, Option<String>)>>>;
+
+    async fn init_test_telemetry() {
+        static TELEMETRY_INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+        TELEMETRY_INIT
+            .get_or_init(|| async {
+                let _ = arkhe_telemetry::init("arkhe-custody-revocation-test", "info").await;
+            })
+            .await;
+    }
+
+    fn assert_valid_w3c_trace(
+        label: &str,
+        traceparent: Option<&str>,
+        tracestate: Option<&str>,
+        expected_trace_id: &str,
+        expected_tracestate: &str,
+    ) {
+        let received_tp =
+            traceparent.unwrap_or_else(|| panic!("{label} deve receber cabeçalho W3C traceparent"));
+        let parts: Vec<&str> = received_tp.split('-').collect();
+        assert_eq!(
+            parts.len(),
+            4,
+            "{label}: traceparent W3C deve ter 4 segmentos, obtido: {received_tp}"
+        );
+        assert_eq!(parts[0], "00");
+        assert_eq!(
+            parts[1], expected_trace_id,
+            "{label}: traceparent deve preservar o trace_id pai, obtido: {received_tp}"
+        );
+        assert_eq!(parts[2].len(), 16);
+        assert_eq!(parts[3].len(), 2);
+        assert_eq!(
+            tracestate,
+            Some(expected_tracestate),
+            "{label} deve receber cabeçalho W3C tracestate"
+        );
+    }
+
     #[tokio::test]
     async fn fetches_multiple_cdps_concurrently_within_cap_and_preserves_btreeset_order() {
+        init_test_telemetry().await;
         let root_seed = [0x41u8; 32];
         let not_before = 1_760_000_000u64;
         let not_after = 1_800_000_000u64;
@@ -653,17 +722,30 @@ mod tests {
         let crl_map = Arc::new(crl_map);
         let in_flight = Arc::new(AtomicUsize::new(0));
         let max_observed = Arc::new(AtomicUsize::new(0));
+        let crl_trace_headers: ObservedRevocationTraceHeaders =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
 
         let map_srv = Arc::clone(&crl_map);
         let in_flight_srv = Arc::clone(&in_flight);
         let max_obs_srv = Arc::clone(&max_observed);
+        let crl_trace_srv = Arc::clone(&crl_trace_headers);
         let router = Router::new().route(
             "/{name}",
-            get(move |Path(name): Path<String>| {
+            get(move |headers: HeaderMap, Path(name): Path<String>| {
                 let map = Arc::clone(&map_srv);
                 let active = Arc::clone(&in_flight_srv);
                 let peak = Arc::clone(&max_obs_srv);
+                let traces = Arc::clone(&crl_trace_srv);
                 async move {
+                    let tp = headers
+                        .get("traceparent")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    let ts = headers
+                        .get("tracestate")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    traces.lock().unwrap().push((tp, ts));
                     let current = active.fetch_add(1, Ordering::SeqCst) + 1;
                     peak.fetch_max(current, Ordering::SeqCst);
                     let (bytes, delay) = map.get(&name).cloned().unwrap();
@@ -718,9 +800,37 @@ mod tests {
             .with_allowed_revocation_hosts(["127.0.0.1"])
             .with_max_concurrency(2);
 
+        let parent_trace_id = "11223344556677889900aabbccddeeff";
+        let mut incoming_trace = HashMap::new();
+        incoming_trace.insert(
+            "traceparent".to_string(),
+            format!("00-{parent_trace_id}-0011223344556677-01"),
+        );
+        incoming_trace.insert("tracestate".to_string(), "arkhe=custody-crl".to_string());
+        let crl_span = tracing::info_span!("test.revocation.fetch_crls");
+        arkhe_telemetry::restore_parent(&crl_span, &incoming_trace);
+
         let started = Instant::now();
-        let collateral = fetcher.fetch_for_cms_token(&token_der).await.unwrap();
+        let collateral = fetcher
+            .fetch_for_cms_token(&token_der)
+            .instrument(crl_span)
+            .await
+            .unwrap();
         let elapsed = started.elapsed();
+
+        {
+            let recorded = crl_trace_headers.lock().unwrap();
+            assert_eq!(recorded.len(), 5, "deve capturar 5 requisições CRL GET");
+            for (idx, (tp, ts)) in recorded.iter().enumerate() {
+                assert_valid_w3c_trace(
+                    &format!("CRL GET #{idx}"),
+                    tp.as_deref(),
+                    ts.as_deref(),
+                    parent_trace_id,
+                    "arkhe=custody-crl",
+                );
+            }
+        }
 
         let peak_concurrency = max_observed.load(Ordering::SeqCst);
         assert_eq!(
@@ -846,6 +956,8 @@ mod tests {
 
     #[tokio::test]
     async fn fetches_ocsp_only_chain_collateral_and_verifies_offline() {
+        init_test_telemetry().await;
+
         let root_seed = [0x71u8; 32];
         let leaf_seed = [0x72u8; 32];
         let not_before = 1_760_000_000u64;
@@ -854,12 +966,25 @@ mod tests {
 
         let ocsp_resp_holder: Arc<std::sync::Mutex<Vec<u8>>> =
             Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ocsp_trace_headers: ObservedRevocationTraceHeaders =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
         let ocsp_resp_srv = Arc::clone(&ocsp_resp_holder);
+        let ocsp_trace_srv = Arc::clone(&ocsp_trace_headers);
         let router = Router::new().route(
             "/ocsp",
             post(move |headers: HeaderMap, body: Bytes| {
                 let holder = Arc::clone(&ocsp_resp_srv);
+                let traces = Arc::clone(&ocsp_trace_srv);
                 async move {
+                    let tp = headers
+                        .get("traceparent")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    let ts = headers
+                        .get("tracestate")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    traces.lock().unwrap().push((tp, ts));
                     assert_eq!(
                         headers
                             .get(header::CONTENT_TYPE)
@@ -915,12 +1040,37 @@ mod tests {
         )
         .unwrap();
 
+        let parent_trace_id = "fedcba98765432100123456789abcdef";
+        let mut incoming_trace = HashMap::new();
+        incoming_trace.insert(
+            "traceparent".to_string(),
+            format!("00-{parent_trace_id}-8899aabbccddeeff-01"),
+        );
+        incoming_trace.insert("tracestate".to_string(), "arkhe=custody-ocsp".to_string());
+        let ocsp_span = tracing::info_span!("test.revocation.fetch_ocsp");
+        arkhe_telemetry::restore_parent(&ocsp_span, &incoming_trace);
+
         let fetcher = HttpRevocationFetcher::new(Duration::from_secs(5), true)
             .unwrap()
             .with_allow_loopback_for_tests(true)
             .with_allowed_revocation_hosts(["127.0.0.1"])
             .with_trust_anchors(vec![root_cert_der.clone()]);
-        let collateral = fetcher.fetch_for_cms_token(&token_der).await.unwrap();
+        let collateral = fetcher
+            .fetch_for_cms_token(&token_der)
+            .instrument(ocsp_span)
+            .await
+            .unwrap();
+        {
+            let recorded = ocsp_trace_headers.lock().unwrap();
+            assert_eq!(recorded.len(), 1, "deve capturar 1 requisição OCSP POST");
+            assert_valid_w3c_trace(
+                "OCSP POST",
+                recorded[0].0.as_deref(),
+                recorded[0].1.as_deref(),
+                parent_trace_id,
+                "arkhe=custody-ocsp",
+            );
+        }
         assert!(collateral.crls_der_b64.is_empty());
         assert_eq!(
             collateral.ocsp_responses_der_b64,

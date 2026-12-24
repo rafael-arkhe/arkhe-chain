@@ -17,6 +17,7 @@ Valida:
 from __future__ import annotations
 
 import argparse
+import ast
 import configparser
 import datetime
 import fnmatch
@@ -441,6 +442,41 @@ def load_registry(registry_path: Path) -> dict:
                     f"já declarado em {prev_group!r} e repetido em {group_name!r}"
                 )
             seen_reserved_py_modules[mod_clean] = group_name
+
+    aaca_contracts = data.get("aaca_canonical_contracts")
+    if aaca_contracts is not None:
+        if not isinstance(aaca_contracts, dict):
+            raise ValueError(
+                "Seção [aaca_canonical_contracts] inválida em architecture-registry.toml"
+            )
+        for field in ("owner_repo", "scan_root", "canonical_module"):
+            val = aaca_contracts.get(field)
+            if not isinstance(val, str) or not val.strip():
+                raise ValueError(
+                    f"Seção [aaca_canonical_contracts] sem campo obrigatório {field!r}"
+                )
+        contracts_list = aaca_contracts.get("contracts")
+        if not isinstance(contracts_list, list) or not contracts_list:
+            raise ValueError(
+                "Seção [aaca_canonical_contracts] deve declarar lista não vazia 'contracts'"
+            )
+        for idx, item in enumerate(contracts_list):
+            if not isinstance(item, dict):
+                raise ValueError(f"Entrada [aaca_canonical_contracts.contracts[{idx}]] inválida")
+            for cfield in ("canonical_name", "pattern"):
+                cval = item.get(cfield)
+                if not isinstance(cval, str) or not cval.strip():
+                    raise ValueError(
+                        f"Entrada [aaca_canonical_contracts.contracts[{idx}]] "
+                        f"sem campo obrigatório {cfield!r}"
+                    )
+            try:
+                re.compile(item["pattern"])
+            except re.error as exc:
+                raise ValueError(
+                    f"Expressão regular inválida em [aaca_canonical_contracts.contracts[{idx}]].pattern: "
+                    f"{item['pattern']!r} ({exc})"
+                ) from exc
 
     excluded_integrations = data.get("excluded_integrations", {})
     if not isinstance(excluded_integrations, dict):
@@ -2311,6 +2347,13 @@ def validate_repository(
         validate_single_harness_rule(repo_root, repo_name, registry, skip_top_dirs=skip_top_dirs)
     )
 
+    # 13f. Validar guarda AST fail-closed de definição única para contratos canônicos AACA.
+    errors.extend(
+        validate_aaca_canonical_contracts(
+            repo_root, repo_name, registry, skip_top_dirs=skip_top_dirs
+        )
+    )
+
     # 14. Validar que toda dependência externa git + rev em Cargo.toml é ancestral do HEAD alvo.
     errors.extend(
         validate_git_dependency_ancestry(
@@ -3779,6 +3822,127 @@ def validate_single_harness_rule(
         violation.format_error()
         for violation in rule.check_repository(repo_root, repo_name, skip_top_dirs=skip_top_dirs)
     ]
+
+
+def validate_aaca_canonical_contracts(
+    repo_root: Path,
+    repo_name: str,
+    registry: dict,
+    skip_top_dirs: set[str] | None = None,
+) -> list[str]:
+    """Valida via AST que os contratos canônicos AACA possuem definição única.
+
+    Garante em modo fail-closed que `EpistemicState`, `AlgorithmCardV1`,
+    `AdmissionGateId` e `VanillaGapReport` (e variantes equivalentes casadas
+    pelos padrões em `[aaca_canonical_contracts]`) sejam definidos apenas uma
+    vez no módulo canônico declarado em `architecture-registry.toml`.
+    """
+    spec = registry.get("aaca_canonical_contracts")
+    if not isinstance(spec, dict) or not spec:
+        return []
+
+    owner_repo = str(spec.get("owner_repo", "")).strip()
+    if owner_repo != repo_name:
+        return []
+
+    scan_root_rel = str(spec.get("scan_root", "")).strip().strip("/")
+    canonical_module_rel = str(spec.get("canonical_module", "")).strip().strip("/")
+    contracts = spec.get("contracts", [])
+    if not scan_root_rel or not canonical_module_rel or not isinstance(contracts, list):
+        return [
+            f"[AACA_CANONICAL_CONFIG_INVALID] ({repo_name}): "
+            "Seção [aaca_canonical_contracts] incompleta no registro arquitetural."
+        ]
+
+    scan_root = repo_root / scan_root_rel
+    if not scan_root.is_dir():
+        if (repo_root / ".git").exists():
+            return [
+                f"[AACA_CANONICAL_SCAN_ROOT_MISSING] ({repo_name}:{scan_root_rel}): "
+                "Diretório de varredura dos contratos canônicos AACA ausente em disco."
+            ]
+        return []
+
+    errors: list[str] = []
+    compiled_contracts: list[tuple[str, re.Pattern[str]]] = []
+    for entry in contracts:
+        if not isinstance(entry, dict):
+            continue
+        canonical_name = str(entry.get("canonical_name", "")).strip()
+        pattern_raw = str(entry.get("pattern", "")).strip()
+        if not canonical_name or not pattern_raw:
+            continue
+        compiled_contracts.append((canonical_name, re.compile(pattern_raw)))
+
+    skip = set(skip_top_dirs or set())
+    matches_by_contract: dict[str, list[tuple[str, str, int]]] = {
+        canonical_name: [] for canonical_name, _ in compiled_contracts
+    }
+
+    py_files: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(scan_root):
+        current_dir = Path(dirpath)
+        rel_dir = current_dir.relative_to(repo_root)
+        if rel_dir.parts and rel_dir.parts[0] in skip:
+            dirnames[:] = []
+            continue
+        dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS)
+        for filename in sorted(filenames):
+            if filename.endswith(".py"):
+                py_files.append(current_dir / filename)
+
+    for py_path in py_files:
+        rel_file = py_path.relative_to(repo_root).as_posix()
+        try:
+            source = py_path.read_text(encoding="utf-8")
+            tree = ast.parse(source, filename=rel_file)
+        except (OSError, SyntaxError, UnicodeDecodeError) as exc:
+            errors.append(
+                f"[AACA_CANONICAL_AST_PARSE_ERROR] ({repo_name}:{rel_file}): "
+                f"Falha fail-closed ao analisar AST Python: {exc}"
+            )
+            continue
+
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ClassDef):
+                continue
+            for canonical_name, compiled_re in compiled_contracts:
+                if compiled_re.match(node.name):
+                    matches_by_contract[canonical_name].append((rel_file, node.name, node.lineno))
+
+    for canonical_name, _ in compiled_contracts:
+        matches = matches_by_contract[canonical_name]
+        canonical_matches = [
+            match
+            for match in matches
+            if match[0] == canonical_module_rel and match[1] == canonical_name
+        ]
+        non_canonical_matches = [
+            match
+            for match in matches
+            if not (match[0] == canonical_module_rel and match[1] == canonical_name)
+        ]
+
+        if not canonical_matches:
+            errors.append(
+                f"[AACA_CANONICAL_CONTRACT_MISSING] ({repo_name}:{canonical_module_rel}): "
+                f"Contrato canônico '{canonical_name}' ausente no módulo canônico."
+            )
+        elif len(canonical_matches) > 1:
+            lines = ", ".join(str(m[2]) for m in canonical_matches)
+            errors.append(
+                f"[AACA_CANONICAL_CONTRACT_DUPLICATE] ({repo_name}:{canonical_module_rel}): "
+                f"Definição múltipla de '{canonical_name}' no módulo canônico (linhas {lines})."
+            )
+
+        for rel_file, cls_name, lineno in non_canonical_matches:
+            errors.append(
+                f"[AACA_CANONICAL_CONTRACT_DUPLICATE] ({repo_name}:{rel_file}:{lineno}): "
+                f"Definição duplicada ou divergente da classe '{cls_name}' para o contrato "
+                f"canônico '{canonical_name}'; importe da fonte única {canonical_module_rel}:{canonical_name}."
+            )
+
+    return errors
 
 
 def validate_ecosystem(

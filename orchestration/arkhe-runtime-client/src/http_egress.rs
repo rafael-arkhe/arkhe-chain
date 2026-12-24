@@ -12,7 +12,12 @@ pub const DEFAULT_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn is_forbidden_link_local_or_metadata_host(host: &str) -> bool {
     let normalized = host.trim_end_matches('.');
-    if normalized.eq_ignore_ascii_case("metadata.google.internal") {
+    if normalized.eq_ignore_ascii_case("metadata.google.internal")
+        || normalized.eq_ignore_ascii_case("metadata.goog")
+        || normalized.eq_ignore_ascii_case("metadata")
+        || normalized.eq_ignore_ascii_case("metadata.aws.internal")
+        || normalized.eq_ignore_ascii_case("instance-data")
+    {
         return true;
     }
     let bare = normalized
@@ -20,14 +25,21 @@ fn is_forbidden_link_local_or_metadata_host(host: &str) -> bool {
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(normalized);
     match bare.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(v4)) => v4.is_link_local(),
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_link_local() || v4.is_unspecified(),
         Ok(std::net::IpAddr::V6(v6)) => {
+            if v6.is_unspecified() {
+                return true;
+            }
             let segs = v6.segments();
             if (segs[0] & 0xffc0) == 0xfe80 {
                 return true;
             }
+            // AWS IMDSv2 IPv6 endpoint fd00:ec2::254
+            if v6 == std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254) {
+                return true;
+            }
             if let Some(v4) = v6.to_ipv4_mapped() {
-                return v4.is_link_local();
+                return v4.is_link_local() || v4.is_unspecified();
             }
             let is_v4_compat = segs[0] == 0
                 && segs[1] == 0
@@ -35,20 +47,30 @@ fn is_forbidden_link_local_or_metadata_host(host: &str) -> bool {
                 && segs[3] == 0
                 && segs[4] == 0
                 && segs[5] == 0;
-            is_v4_compat && (segs[6] >> 8) == 169 && (segs[6] & 0xff) == 254
+            if is_v4_compat {
+                let v4 = std::net::Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    (segs[6] & 0xff) as u8,
+                    (segs[7] >> 8) as u8,
+                    (segs[7] & 0xff) as u8,
+                );
+                return v4.is_link_local() || v4.is_unspecified();
+            }
+            false
         }
         Err(_) => false,
     }
 }
 
 fn is_strict_loopback_host(host: &str) -> bool {
-    if host.eq_ignore_ascii_case("localhost") {
+    let normalized = host.trim_end_matches('.');
+    if normalized.eq_ignore_ascii_case("localhost") {
         return true;
     }
-    let bare = host
+    let bare = normalized
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
+        .unwrap_or(normalized);
     match bare.parse::<std::net::IpAddr>() {
         Ok(std::net::IpAddr::V4(v4)) => v4 == std::net::Ipv4Addr::LOCALHOST,
         Ok(std::net::IpAddr::V6(v6)) => v6 == std::net::Ipv6Addr::LOCALHOST,

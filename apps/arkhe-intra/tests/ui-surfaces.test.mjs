@@ -1166,7 +1166,12 @@ test('test_registration_page_uses_password_field_for_confirmation_and_resets_pem
 });
 
 test('test_registration_and_recovery_delegate_pem_validation_to_readValidatedPemFile', async () => {
-  // 1. Contrato puro de readValidatedPemFile: rejeita vazio e acima de 2 KiB com mensagens canônicas sem ler file.text()
+  // 1. Contrato de mensagens de erro PEM e comportamento puro de readValidatedPemFile
+  assert.equal(typeof PEM_KEY_EMPTY_ERROR, 'string');
+  assert.ok(PEM_KEY_EMPTY_ERROR.length > 0, 'PEM_KEY_EMPTY_ERROR deve ser uma mensagem não vazia em pt-BR');
+  assert.equal(typeof PEM_KEY_MAX_BYTES_ERROR, 'string');
+  assert.ok(PEM_KEY_MAX_BYTES_ERROR.length > 0, 'PEM_KEY_MAX_BYTES_ERROR deve ser uma mensagem não vazia em pt-BR');
+
   let emptyTextCalled = false;
   await assert.rejects(
     () =>
@@ -1182,33 +1187,32 @@ test('test_registration_and_recovery_delegate_pem_validation_to_readValidatedPem
   );
   assert.equal(emptyTextCalled, false, 'readValidatedPemFile não deve chamar file.text() para arquivo vazio');
 
-  let oversizeTextCalled = false;
+  let oversizedTextCalled = false;
   await assert.rejects(
     () =>
       readValidatedPemFile({
         size: MAX_GOVERNANCE_PEM_BYTES + 1,
         text: async () => {
-          oversizeTextCalled = true;
+          oversizedTextCalled = true;
           return 'x'.repeat(MAX_GOVERNANCE_PEM_BYTES + 1);
         },
       }),
     (err) => err instanceof Error && err.message === PEM_KEY_MAX_BYTES_ERROR,
     'readValidatedPemFile deve rejeitar arquivo acima de 2 KiB com PEM_KEY_MAX_BYTES_ERROR',
   );
-  assert.equal(oversizeTextCalled, false, 'readValidatedPemFile não deve chamar file.text() para arquivo acima de 2 KiB');
+  assert.equal(oversizedTextCalled, false, 'readValidatedPemFile não deve chamar file.text() para arquivo > 2 KiB');
 
-  const samplePem = '-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIA==\n-----END PRIVATE KEY-----\n';
+  const validPem = '-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIA==\n-----END PRIVATE KEY-----\n';
   assert.equal(
-    await readValidatedPemFile({ size: samplePem.length, text: async () => samplePem }),
-    samplePem,
-    'readValidatedPemFile deve retornar o conteúdo PEM válido dentro do limite',
+    await readValidatedPemFile({ size: validPem.length, text: async () => validPem }),
+    validPem,
+    'readValidatedPemFile deve retornar o conteúdo de um arquivo PEM válido',
   );
 
   // 2. Hook compartilhado useLocalSigningKey encapsula geração, importação via readValidatedPemFile e guarda instanceof Error em pt-BR
   const hookPath = join(root, 'lib/use-local-signing-key.ts');
   assert.equal(existsSync(hookPath), true, 'apps/arkhe-intra/lib/use-local-signing-key.ts deve existir');
   const hookSrc = readFileSync(hookPath, 'utf8');
-
   assert.match(
     hookSrc,
     /export\s+type\s+UseLocalSigningKeyResult\s*=\s*\{[\s\S]*?\bkey:\s*CryptoKey\s*\|\s*null;[\s\S]*?\bpublicKey:\s*string;[\s\S]*?\bprivatePem:\s*string;[\s\S]*?\bbusy:\s*boolean;[\s\S]*?\berror:\s*string;[\s\S]*?\bgenerate:\s*\(\)\s*=>[\s\S]*?\bimportFile:\s*\([\s\S]*?\breset:\s*\(\)\s*=>\s*void;/,
