@@ -413,3 +413,21 @@ def test_model_loaders_reject_pickle_extension_and_disguised_magic_bytes(
     loaded = model_loader.get_model(_cfg_for(valid_ckpt), skip_load=False)
     assert isinstance(loaded, _FakeLoadedModel)
     assert load_model_calls == 1
+
+
+def test_compute_hf_model_digest_rejects_pickle_extension_and_magic_protocols_0_to_5(tmp_path: Path) -> None:
+    """Teste negativo consumidor: bloqueia .pkl/.pickle por extensão e por magic bytes 0–5 no loader HF."""
+    # 1. Arquivo .pkl presente no diretório do checkpoint -> rejeição fail-closed.
+    ckpt_ext = _write_indexed_checkpoint(tmp_path / "ckpt_with_pkl")
+    (ckpt_ext / "rogue.pkl").write_bytes(b"not_even_pickle")
+    with pytest.raises(ModelDigestError, match="FAIL_CLOSED"):
+        compute_hf_model_digest(ckpt_ext)
+
+    # 2. Payload pickle protocolos 0–5 disfarçado como shard .safetensors -> rejeição fail-closed.
+    for proto in (0, 1, 2, 3, 4, 5):
+        ckpt_magic = _write_indexed_checkpoint(tmp_path / f"ckpt_magic_p{proto}")
+        (ckpt_magic / "model-00001-of-00002.safetensors").write_bytes(
+            pickle.dumps({"malicious": True}, protocol=proto)
+        )
+        with pytest.raises(ModelDigestError, match="FAIL_CLOSED"):
+            compute_hf_model_digest(ckpt_magic)

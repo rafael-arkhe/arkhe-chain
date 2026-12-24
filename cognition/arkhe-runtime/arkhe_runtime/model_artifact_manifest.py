@@ -37,6 +37,12 @@ from arkhe_runtime.anti_pickle_guard import (
     assert_not_pickle_artifact,
     assert_not_pickle_file,
 )
+from arkhe_runtime.artifact_security_validation import (
+    PickleDeserializationBlockedError,
+)
+from arkhe_runtime.artifact_security_validation import (
+    assert_not_pickle_artifact as _assert_not_pickle_security,
+)
 from arkhe_runtime.eval_receipt import (
     EvaluatorKeyRegistry,
     canonical_json_bytes,
@@ -46,6 +52,15 @@ from arkhe_runtime.eval_receipt import (
 from arkhe_runtime.experiment_contract import (
     PRETRAINING_1B_PLUS_VOCAB_RANGE,
     PRETRAINING_SUB_1B_VOCAB_RANGE,
+)
+from arkhe_runtime.portable_artifact_validator import (
+    PortableArtifactFormat,
+    PortableArtifactValidationError,
+    PortableArtifactValidator,
+    UnifiedPortableArtifactValidator,
+    ValidationVerdict,
+    validate_portable_artifact,
+    validate_portable_artifact_bundle,
 )
 
 if TYPE_CHECKING:
@@ -117,6 +132,21 @@ class ModelArtifactManifestError(ValueError):
         super().__init__(message)
         self.reason = reason
         self.invariant = invariant
+
+
+class _ManifestUnsafePickleError(ModelArtifactManifestError, UnsafePickleArtifactError):
+    """Erro fail-closed unificado para rejeição anti-pickle em `compute_weights_sha256`."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        artifact_path: str = "",
+        reason: str = "pickle_deserialization_forbidden",
+        invariant: str = MODEL_ARTIFACT_INVARIANT,
+    ) -> None:
+        ModelArtifactManifestError.__init__(self, message, reason=reason, invariant=invariant)
+        self.artifact_path = artifact_path
 
 
 class ModelRegistryLifecycleError(ValueError):
@@ -277,11 +307,19 @@ def compute_weights_sha256(
             "weights_bytes deve ser sequência não vazia de bytes.",
             reason="empty_weights_bytes",
         )
-    assert_not_pickle_artifact(
-        artifact_path if artifact_path is not None else "<weights_bytes>",
-        bytes(weights_bytes[:4096]),
-    )
-    return hashlib.sha256(weights_bytes).hexdigest()
+    raw_bytes = bytes(weights_bytes)
+    artifact_path_str = os.fspath(artifact_path) if artifact_path is not None else None
+    artifact_label = artifact_path_str if artifact_path_str is not None else "<weights_bytes>"
+    try:
+        assert_not_pickle_artifact(artifact_label, raw_bytes[:4096])
+        _assert_not_pickle_security(path=artifact_path_str, data=raw_bytes)
+    except (UnsafePickleArtifactError, PickleDeserializationBlockedError) as exc:
+        raise _ManifestUnsafePickleError(
+            f"FAIL_CLOSED: pesos em formato pickle bloqueados ({exc.reason}).",
+            artifact_path=artifact_label,
+            reason="pickle_deserialization_forbidden",
+        ) from exc
+    return hashlib.sha256(raw_bytes).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -672,6 +710,45 @@ def sign_model_artifact_manifest(
     return replace(manifest, provenance=provenance)
 
 
+def validate_manifest_portable_artifacts(
+    portable_artifacts: Mapping[str, bytes],
+    *,
+    validator: PortableArtifactValidator | None = None,
+    expected_digests: Mapping[str, str] | None = None,
+) -> tuple[ValidationVerdict, ...]:
+    """Valida em modo fail-closed (`INV-ARKHE-09`) os artefatos portáteis vinculados ao manifesto."""
+    try:
+        verdicts = validate_portable_artifact_bundle(
+            portable_artifacts,
+            validator=validator if validator is not None else UnifiedPortableArtifactValidator(),
+        )
+    except PortableArtifactValidationError as exc:
+        raise ModelArtifactManifestError(
+            f"INV-ARKHE-09: artefato portátil rejeitado na verificação do manifesto: {exc}",
+            reason=f"portable_artifact_rejected:{exc.reason}",
+        ) from exc
+
+    if expected_digests is not None:
+        by_name = {v.artifact_name: v for v in verdicts}
+        for name, expected_hex in expected_digests.items():
+            norm_expected = _require_non_zero_hex(
+                expected_hex, f"expected_digest[{name}]", length=64
+            )
+            verdict = by_name.get(name)
+            if verdict is None:
+                raise ModelArtifactManifestError(
+                    f"Artefato portátil obrigatório ausente no conjunto validado: {name!r}.",
+                    reason="missing_expected_portable_artifact",
+                )
+            if verdict.sha256 != norm_expected:
+                raise ModelArtifactManifestError(
+                    f"Digest SHA-256 do artefato portátil '{name}' ({verdict.sha256}) diverge "
+                    f"do esperado ({norm_expected}).",
+                    reason="portable_artifact_digest_mismatch",
+                )
+    return verdicts
+
+
 def verify_model_artifact_manifest(
     manifest: ModelArtifactManifest,
     *,
@@ -679,6 +756,9 @@ def verify_model_artifact_manifest(
     trusted_pubkeys: Iterable[str] | None = None,
     expected_weights_sha256: str | None = None,
     weights_bytes: bytes | None = None,
+    weights_format: PortableArtifactFormat | None = None,
+    portable_artifacts: Mapping[str, bytes] | None = None,
+    portable_artifact_validator: PortableArtifactValidator | None = None,
     require_signature: bool = True,
 ) -> str:
     """Verifica em modo fail-closed (`INV-ARKHE-09`) a estrutura, integridade e assinatura do manifesto.
@@ -713,6 +793,26 @@ def verify_model_artifact_manifest(
                 f"manifest.weights_sha256 ({normalized_weights}).",
                 reason="weights_sha256_integrity_mismatch",
             )
+        if weights_format is not None:
+            try:
+                validate_portable_artifact(
+                    weights_bytes,
+                    artifact_format=weights_format,
+                    artifact_name=f"{manifest.model_id}.{weights_format.value}",
+                    validator=portable_artifact_validator,
+                    raise_on_failure=True,
+                )
+            except PortableArtifactValidationError as exc:
+                raise ModelArtifactManifestError(
+                    f"INV-ARKHE-09: pesos portáteis rejeitados ({weights_format.value}): {exc}",
+                    reason=f"portable_artifact_rejected:{exc.reason}",
+                ) from exc
+
+    if portable_artifacts is not None:
+        validate_manifest_portable_artifacts(
+            portable_artifacts,
+            validator=portable_artifact_validator,
+        )
 
     if not require_signature:
         return computed_digest
@@ -1191,5 +1291,6 @@ __all__ = [
     "compute_weights_sha256",
     "is_mutable_model_alias",
     "sign_model_artifact_manifest",
+    "validate_manifest_portable_artifacts",
     "verify_model_artifact_manifest",
 ]

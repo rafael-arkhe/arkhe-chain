@@ -33,6 +33,7 @@ _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _DIGEST_CHUNK_BYTES = 1024 * 1024
 
 MODEL_DIGEST_DOMAIN = b"DEEPINFER_MODEL_DIGEST_V1\0"
+_FORBIDDEN_PICKLE_SUFFIXES = frozenset({".pkl", ".pickle", ".dill", ".joblib", ".cloudpickle"})
 
 
 class ModelDigestError(ValueError):
@@ -209,6 +210,34 @@ def assert_not_pickle_file(
     assert_not_pickle_artifact(path_str, head)
 
 
+def _assert_not_pickle_checkpoint_file(path: Path, *, error_cls: type[Exception] = ModelDigestError) -> None:
+    """Rejeita em modo fail-closed artefatos `.pkl`/`.pickle` por extensão e magic bytes (protocolos 0–5)."""
+    try:
+        assert_not_pickle_file(path)
+    except UnsafePickleArtifactError as exc:
+        raise error_cls(f"FAIL_CLOSED: artefato pickle rejeitado ({exc.reason}): '{path}'") from exc
+
+    try:
+        from arkhe_runtime.artifact_security_validation import (
+            PickleDeserializationBlockedError,
+        )
+        from arkhe_runtime.artifact_security_validation import (
+            assert_not_pickle_artifact as _assert_not_pickle_security,
+        )
+
+        try:
+            _assert_not_pickle_security(path=path)
+            return
+        except PickleDeserializationBlockedError as exc:
+            raise error_cls(f"FAIL_CLOSED: artefato pickle rejeitado ({exc.reason}): '{path}'") from exc
+    except ImportError:
+        pass
+
+    for suffix in path.suffixes:
+        if suffix.lower() in _FORBIDDEN_PICKLE_SUFFIXES:
+            raise error_cls(f"FAIL_CLOSED: extensão pickle proibida ({suffix.lower()}) no checkpoint: '{path}'")
+
+
 def normalize_expected_model_digest(expected_digest: str) -> str:
     """Valida e normaliza `--expected-model-digest` (64 hex chars SHA-256, prefixo `sha256:` opcional)."""
     if not isinstance(expected_digest, str):
@@ -270,6 +299,11 @@ def compute_hf_model_digest(hf_dir: Path) -> str:
         raise ModelDigestError(f"FAIL_CLOSED: caminho do modelo não é um diretório: '{hf_dir}'")
 
     entries: dict[str, Path] = {}
+    for item in sorted(base_dir.iterdir()):
+        if any(s.lower() in _FORBIDDEN_PICKLE_SUFFIXES for s in item.suffixes):
+            raise ModelDigestError(
+                f"FAIL_CLOSED: arquivo pickle proibido encontrado no diretório do modelo '{base_dir}': {item.name!r}"
+            )
     cfg_rel, cfg_path = _resolve_confined_file(base_dir, "config.json")
     entries[cfg_rel] = cfg_path
 
@@ -287,6 +321,7 @@ def compute_hf_model_digest(hf_dir: Path) -> str:
         shard_names = sorted(set(weight_map.values()))
         for shard in shard_names:
             shard_rel, shard_path = _resolve_confined_file(base_dir, shard)
+            _assert_not_pickle_checkpoint_file(shard_path, error_cls=ModelDigestError)
             entries[shard_rel] = shard_path
     else:
         direct_shards = sorted(p.name for p in base_dir.iterdir() if p.name.endswith(".safetensors"))
@@ -294,11 +329,12 @@ def compute_hf_model_digest(hf_dir: Path) -> str:
             raise ModelDigestError(f"FAIL_CLOSED: nenhum shard '.safetensors' nem '{INDEX_FILE}' encontrado em '{base_dir}'")
         for shard in direct_shards:
             shard_rel, shard_path = _resolve_confined_file(base_dir, shard)
+            _assert_not_pickle_checkpoint_file(shard_path, error_cls=ModelDigestError)
             entries[shard_rel] = shard_path
 
     outer = hashlib.sha256(MODEL_DIGEST_DOMAIN)
     for rel_path in sorted(entries):
-        assert_not_pickle_file(entries[rel_path])
+        _assert_not_pickle_checkpoint_file(entries[rel_path], error_cls=ModelDigestError)
         size, file_hex = _sha256_file(entries[rel_path])
         outer.update(f"{rel_path}\0{size}\0{file_hex}\n".encode())
     return outer.hexdigest()
@@ -338,6 +374,7 @@ def prepare_hf_coverage(gpt_cfg: Any, *, hf_dir: Path) -> HFCoverage:
     available: set[str] = set()
     for shard, indexed_names in _group_by_shard(index, list(index)).items():
         path = hf_dir / shard
+        _assert_not_pickle_checkpoint_file(path, error_cls=ValueError)
         try:
             with safe_open(str(path), framework="pt", device="cpu") as handle:
                 keys = set(handle.keys())
