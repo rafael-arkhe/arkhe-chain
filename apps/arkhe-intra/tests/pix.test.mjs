@@ -495,8 +495,13 @@ test('test_pix_verifier_supports_json_upload_clear_copy_and_export', () => {
   );
   assert.match(
     verifierSource,
+    /triggerBlobDownload\(/,
+    'Download JSON deve delegar ao helper consolidado triggerBlobDownload com revogação assíncrona',
+  );
+  assert.doesNotMatch(
+    verifierSource,
     /URL\.revokeObjectURL\(/,
-    'Download JSON deve revogar o Object URL após disparo do download',
+    'PixVerifier não deve revogar Object URL sincronamente inline',
   );
 
   // Botão "Limpar" limpando recibo, chave, resultado e erro

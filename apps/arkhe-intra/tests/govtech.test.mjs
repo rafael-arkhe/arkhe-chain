@@ -112,9 +112,9 @@ test('GovTech: authenticated, signed, durable local workflow',async t=>{
   const exported=await request(`govtech/cases/${c.id}/export`,'owner');assert.equal(exported.status,200);const b=exported.value;
   assert.equal((await verifyGovBundle(b,b.checkpoint)).valid,true);
   const html=readFileSync(join(cwd,'public/govtech/offline.html'),'utf8');
-  const script=/<script>([\s\S]*?)<\/script>/.exec(html)[1];
-  const standalone=new Function('document',script+';return verifyGovBundle;')({querySelector:()=>({})});
-  assert.equal((await standalone(b,b.checkpoint)).valid,true);
+  assert.ok(html.includes('<script type="module" src="/govtech/offline-verifier.js"></script>'));
+  const {verifyOfflineBundleText}=await import('../../arkhe-govtech/public/govtech/offline-verifier.js');
+  assert.equal((await verifyOfflineBundleText(JSON.stringify(b),b.checkpoint)).valid,true);
   assert.ok(html.includes("connect-src 'none'"));
   for(const mutate of [b=>b.case.title='forged',b=>b.case.proof.limit=999999999,b=>b.case.proof.prefixTotals[1]++,b=>b.case.review.signature='bad',b=>b.events.pop(),b=>b.case.receipt.externalEffect=true]){const changed=structuredClone(b);mutate(changed);await assert.rejects(verifyGovBundle(changed,b.checkpoint));}
   await assert.rejects(verifyGovBundle(b,'0'.repeat(64)));

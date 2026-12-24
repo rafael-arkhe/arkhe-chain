@@ -48,6 +48,8 @@ from .co_attestation import (
     derive_co_attestation_report_data_with_workload,
 )
 from .contract import (
+    AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED,
+    AACA_EPISTEMIC_STATES,
     ACAL_PROVENANCE_HARDWARE_ATTESTED,
     ACAL_PROVENANCE_IN_MEMORY_SIMULATION,
     ACAL_PROVENANCE_VALUES,
@@ -86,6 +88,8 @@ def __dir__() -> list[str]:
 
 __all__ = [
     "_native",
+    "AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED",
+    "AACA_EPISTEMIC_STATES",
     "ACAL_PROVENANCE_HARDWARE_ATTESTED",
     "ACAL_PROVENANCE_IN_MEMORY_SIMULATION",
     "ACAL_PROVENANCE_VALUES",

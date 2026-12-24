@@ -50,6 +50,7 @@ pub use arkhe_metacognition::{
     AccessMarker, AttendedStatus, BroadcastEvent, BroadcastToMetacognition, LesionReport,
     TauEpistemicStatus, NOISE_THRESHOLD,
 };
+pub use arkhe_safety_core::{canonical_joint_actuator_id, CANONICAL_JOINT_ACTUATOR_IDS};
 use arkhe_safety_mcu::REJECTED_INVALID_JOINT_INDEX;
 use arkhe_safety_mcu::{
     compute_mcu_session_handshake_digest, compute_mcu_session_receipt_digest,
@@ -645,6 +646,25 @@ pub trait McuTransport: Send + Sync {
     > {
         Ok(None)
     }
+    /// Executa ciclo rápido nominal de junta única (`ADR-001` integral sem cópia de arrays de 33 DOF;
+    /// `Ok(None)` usa fallback completo).
+    #[allow(clippy::too_many_arguments)]
+    fn execute_fast_single_joint_nominal_cycle(
+        &self,
+        _session_id: u64,
+        _seq: u64,
+        _intent_digest: [u8; 32],
+        _request_mac: &[u8; 32],
+        _joint_idx: usize,
+        _requested_joint: &JointActuationCommand,
+        _sample_now_us: u64,
+        _now_ns: i64,
+    ) -> Result<
+        Option<(CycleOutcome, ClampedJointCommand, DualChannelAdmitReceipt)>,
+        McuTransportError,
+    > {
+        Ok(None)
+    }
     /// Executa ciclo completo de 33 DOF exigindo verificação dual-channel `ADR-001` e retornando `DualChannelAdmitReceipt`.
     fn execute_actuation_cycle(
         &self,
@@ -662,6 +682,116 @@ pub trait McuTransport: Send + Sync {
     >;
 }
 
+/// Alinha um valor em linha de cache de 64 bytes para eliminar false sharing MESI entre
+/// contadores atômicos gravados sob alta concorrência e flags somente-leitura (`AAE-6`).
+#[repr(align(64))]
+pub(crate) struct CachePadded<T>(pub(crate) T);
+
+impl<T> std::ops::Deref for CachePadded<T> {
+    type Target = T;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// Contrato de serialização em palavras `u64` fixas para publicação lock-free sem `unsafe`
+/// e sem operações RMW em leitores (`SessionFastSlot`).
+pub(crate) trait LockFreeSlotCodec<const WORDS: usize>: Sized {
+    fn encode_slot_words(&self) -> [u64; WORDS];
+    fn decode_slot_words(words: [u64; WORDS]) -> Self;
+}
+
+/// Slot de publicação de snapshot imutável lock-free sem operações RMW em leitores e sem `unsafe`.
+///
+/// Leitores executam exclusivamente cargas atômicas (`Acquire`/`Relaxed`) sob protocolo seqlock
+/// com geração par e barreira `Acquire`, eliminando o write-bouncing MESI causado por
+/// `std::sync::RwLock::read()` em 16 threads (`AAE-6`). Escritores são serializados por
+/// `write_lock` no caminho frio de estabelecimento/invalidação de sessão.
+#[repr(align(64))]
+pub(crate) struct SessionFastSlot<const WORDS: usize> {
+    seq: AtomicU64,
+    present: AtomicBool,
+    words: [AtomicU64; WORDS],
+    write_lock: Mutex<()>,
+}
+
+impl<const WORDS: usize> SessionFastSlot<WORDS> {
+    pub(crate) fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            present: AtomicBool::new(false),
+            words: std::array::from_fn(|_| AtomicU64::new(0)),
+            write_lock: Mutex::new(()),
+        }
+    }
+
+    /// Publica um novo snapshot de forma atômica para todos os leitores concorrentes.
+    pub(crate) fn publish<T: LockFreeSlotCodec<WORDS>>(&self, value: &T) {
+        let encoded = value.encode_slot_words();
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let odd = self.seq.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        for (dst, &src) in self.words.iter().zip(encoded.iter()) {
+            dst.store(src, Ordering::Relaxed);
+        }
+        self.present.store(true, Ordering::Relaxed);
+        self.seq.store(odd.wrapping_add(1), Ordering::Release);
+    }
+
+    /// Invalida o snapshot publicado sem bloquear leitores já em voo.
+    pub(crate) fn clear(&self) {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let odd = self.seq.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        self.present.store(false, Ordering::Relaxed);
+        self.seq.store(odd.wrapping_add(1), Ordering::Release);
+    }
+
+    /// Lê um snapshot consistente sem qualquer operação RMW atômica (apenas loads compartilhados).
+    /// Retorna `None` quando o slot está vazio ou sob contenção transitória de escrita.
+    #[inline]
+    pub(crate) fn load<T: LockFreeSlotCodec<WORDS>>(&self) -> Option<T> {
+        for _ in 0..4 {
+            let seq1 = self.seq.load(Ordering::Acquire);
+            if (seq1 & 1) != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            if !self.present.load(Ordering::Relaxed) {
+                std::sync::atomic::fence(Ordering::Acquire);
+                if self.seq.load(Ordering::Relaxed) == seq1 {
+                    return None;
+                }
+                continue;
+            }
+            let mut raw = [0u64; WORDS];
+            for (dst, src) in raw.iter_mut().zip(self.words.iter()) {
+                *dst = src.load(Ordering::Relaxed);
+            }
+            std::sync::atomic::fence(Ordering::Acquire);
+            if self.seq.load(Ordering::Relaxed) == seq1 {
+                return Some(T::decode_slot_words(raw));
+            }
+        }
+        None
+    }
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl LockFreeSlotCodec<10> for FastSessionSnapshot {
+    #[inline]
+    fn encode_slot_words(&self) -> [u64; 10] {
+        self.encode_words()
+    }
+
+    #[inline]
+    fn decode_slot_words(words: [u64; 10]) -> Self {
+        Self::decode_words(words)
+    }
+}
+
 #[cfg(any(test, feature = "test-utils"))]
 struct LoopbackMcuState {
     mcu: SafetyMcuController,
@@ -677,13 +807,14 @@ pub struct LoopbackMcuTransport {
     state: Mutex<LoopbackMcuState>,
     safety_layer: SafetyLayer,
     joint_limits: [SafetyLimits; MCU_DOF_COUNT],
-    fast_session: RwLock<Option<Arc<FastSessionSnapshot>>>,
+    zero_joints_unclamped: bool,
+    fast_session: SessionFastSlot<10>,
     last_now_ns: AtomicI64,
     fast_path_permitted: AtomicBool,
     fast_epoch: AtomicU64,
-    fast_cycle_seq: AtomicU64,
-    fast_clamp_activations: AtomicU64,
-    fast_nonce_max: AtomicU64,
+    fast_cycle_seq: CachePadded<AtomicU64>,
+    fast_clamp_activations: CachePadded<AtomicU64>,
+    fast_nonce_max: CachePadded<AtomicU64>,
     fast_nonce_slots: Box<[AtomicU64]>,
     connected: AtomicBool,
     force_timeout: AtomicBool,
@@ -750,6 +881,9 @@ impl LoopbackMcuTransport {
             .map(|_| AtomicU64::new(0))
             .collect::<Vec<_>>()
             .into_boxed_slice();
+        let zero_joints_unclamped = joint_limits
+            .iter()
+            .all(|lim| lim.min_position_rad() <= 0.0 && lim.max_position_rad() >= 0.0);
         Self {
             state: Mutex::new(LoopbackMcuState {
                 mcu,
@@ -757,13 +891,14 @@ impl LoopbackMcuTransport {
             }),
             safety_layer,
             joint_limits,
-            fast_session: RwLock::new(None),
+            zero_joints_unclamped,
+            fast_session: SessionFastSlot::new(),
             last_now_ns: AtomicI64::new(initial_now_ns),
             fast_path_permitted: AtomicBool::new(fast_path_permitted),
             fast_epoch: AtomicU64::new(0),
-            fast_cycle_seq: AtomicU64::new(0),
-            fast_clamp_activations: AtomicU64::new(0),
-            fast_nonce_max: AtomicU64::new(0),
+            fast_cycle_seq: CachePadded(AtomicU64::new(0)),
+            fast_clamp_activations: CachePadded(AtomicU64::new(0)),
+            fast_nonce_max: CachePadded(AtomicU64::new(0)),
             fast_nonce_slots,
             connected: AtomicBool::new(true),
             force_timeout: AtomicBool::new(false),
@@ -781,9 +916,7 @@ impl LoopbackMcuTransport {
         self.fast_path_permitted.store(permitted, Ordering::Release);
         if !permitted {
             self.fast_epoch.fetch_add(1, Ordering::AcqRel);
-            if let Ok(mut slot) = self.fast_session.write() {
-                *slot = None;
-            }
+            self.fast_session.clear();
         }
     }
 
@@ -813,7 +946,9 @@ impl LoopbackMcuTransport {
                 .compare_exchange_weak(prev, seq, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
-                self.fast_nonce_max.fetch_max(seq, Ordering::AcqRel);
+                if seq > max_seen {
+                    self.fast_nonce_max.fetch_max(seq, Ordering::AcqRel);
+                }
                 return true;
             }
         }
@@ -915,8 +1050,10 @@ impl LoopbackMcuTransport {
             guard.mcu.physical_key_reset_estop();
             drain_mcu_audit_ring(&mut guard.mcu);
             self.sync_fast_cache_from_state(&guard);
-            if let Ok(mut slot) = self.fast_session.write() {
-                *slot = guard.mcu.fast_session_snapshot().map(Arc::new);
+            if let Some(snap) = guard.mcu.fast_session_snapshot() {
+                self.fast_session.publish(&snap);
+            } else {
+                self.fast_session.clear();
             }
         }
     }
@@ -1068,8 +1205,10 @@ impl McuTransport for LoopbackMcuTransport {
             .map_err(McuTransportError::McuRejected)?;
         drain_mcu_audit_ring(&mut guard.mcu);
         self.reset_fast_nonce_window();
-        if let Ok(mut slot) = self.fast_session.write() {
-            *slot = guard.mcu.fast_session_snapshot().map(Arc::new);
+        if let Some(snap) = guard.mcu.fast_session_snapshot() {
+            self.fast_session.publish(&snap);
+        } else {
+            self.fast_session.clear();
         }
         self.fast_epoch.fetch_add(1, Ordering::AcqRel);
         self.sync_fast_cache_from_state(&guard);
@@ -1099,84 +1238,78 @@ impl McuTransport for LoopbackMcuTransport {
         self.check_link()?;
         let mut clamped_out = [ClampedJointCommand::default(); MCU_DOF_COUNT];
 
-        // Caminho rápido 100% lock-free sob `WatchdogStage::Nominal` e sem avanço de relógio:
-        // valida ADR-001 (33 juntas + SHA-256), autentica MAC de requisição, aplica clamps
-        // nominais, valida anti-replay atômico de 1024 slots e revalida `fast_epoch` (seqlock)
-        // antes de assinar o recibo — eliminando contenção de `Mutex` em 16 threads (AAE-6).
+        // Caminho rápido 100% lock-free (sem `RwLock` nem RMW em leitores) sob `WatchdogStage::Nominal`
+        // e sem avanço de relógio: valida ADR-001 (33 juntas + SHA-256), autentica MAC BLAKE3 v3,
+        // aplica clamps nominais, valida anti-replay atômico de 1024 slots e revalida `fast_epoch`.
         if self.fast_path_permitted.load(Ordering::Acquire)
             && elapsed_since_heartbeat_ms(now_ns, self.last_now_ns.load(Ordering::Acquire)) == 0
         {
             let epoch_before = self.fast_epoch.load(Ordering::Acquire);
             let uptime_ms = self.uptime_ms_cached.load(Ordering::Acquire);
-            if let Ok(slot_guard) = self.fast_session.read() {
-                if let Some(snap) = slot_guard.as_ref() {
-                    if snap.session_id() == session_id && uptime_ms < snap.expires_at_ms() {
-                        if let Some(token) = snap.precompute_fast_cycle(
-                            &self.safety_layer,
-                            dual_channel.brake_state,
-                            &dual_channel.torque_samples,
-                            dual_channel.sample_now_us,
-                            session_id,
-                            sequence,
-                            intent_digest,
-                            request_mac,
-                            requested,
-                        ) {
-                            if let Some(clamped_joints_count) =
-                                self.try_clamp_nominal_lockfree(requested, &mut clamped_out)
+            if let Some(snap) = self.fast_session.load::<FastSessionSnapshot>() {
+                if snap.session_id() == session_id && uptime_ms < snap.expires_at_ms() {
+                    if let Some(token) = snap.precompute_fast_cycle(
+                        &self.safety_layer,
+                        dual_channel.brake_state,
+                        &dual_channel.torque_samples,
+                        dual_channel.sample_now_us,
+                        session_id,
+                        sequence,
+                        intent_digest,
+                        request_mac,
+                        requested,
+                    ) {
+                        if let Some(clamped_joints_count) =
+                            self.try_clamp_nominal_lockfree(requested, &mut clamped_out)
+                        {
+                            if self.fast_path_permitted.load(Ordering::Acquire)
+                                && self.fast_epoch.load(Ordering::Acquire) == epoch_before
+                                && elapsed_since_heartbeat_ms(
+                                    now_ns,
+                                    self.last_now_ns.load(Ordering::Acquire),
+                                ) == 0
                             {
-                                if self.fast_path_permitted.load(Ordering::Acquire)
-                                    && self.fast_epoch.load(Ordering::Acquire) == epoch_before
-                                    && elapsed_since_heartbeat_ms(
-                                        now_ns,
-                                        self.last_now_ns.load(Ordering::Acquire),
-                                    ) == 0
-                                {
-                                    if !self.fast_nonce_check_and_record(sequence) {
-                                        return Err(McuTransportError::McuRejected(
-                                            McuCommandError::InvalidProceedToken,
-                                        ));
-                                    }
-                                    let cycle_seq =
-                                        self.fast_cycle_seq.fetch_add(1, Ordering::AcqRel) + 1;
-                                    if clamped_joints_count > 0 {
-                                        self.fast_clamp_activations.fetch_add(
-                                            clamped_joints_count as u64,
-                                            Ordering::Relaxed,
-                                        );
-                                    }
-                                    let mut receipt = EtherCatMailboxReceipt {
-                                        cycle_seq,
-                                        mcu_uptime_ms: uptime_ms,
-                                        intent_digest,
-                                        stage: WatchdogStage::Nominal,
-                                        estop_tripped: false,
-                                        contactor_energized: true,
-                                        clamped_joints_count: clamped_joints_count
-                                            .min(u8::MAX as usize)
-                                            as u8,
-                                        actuation_permitted: true,
-                                        mcu_signature: [0u8; 64],
-                                    };
-                                    snap.sign_receipt_in_place(&mut receipt);
-                                    if self.corrupt_receipt_signature.load(Ordering::Acquire) {
-                                        receipt.mcu_signature[0] ^= 0xFF;
-                                    }
-                                    let outcome = CycleOutcome {
-                                        cycle_seq,
-                                        mcu_uptime_ms: uptime_ms,
-                                        stage: WatchdogStage::Nominal,
-                                        contactor_energized: true,
-                                        clamped_joints_count,
-                                        actuation_permitted: true,
-                                        receipt,
-                                    };
-                                    return Ok(Some((
-                                        outcome,
-                                        clamped_out,
-                                        token.into_admit_receipt(),
-                                    )));
+                                if !self.fast_nonce_check_and_record(sequence) {
+                                    return Err(McuTransportError::McuRejected(
+                                        McuCommandError::InvalidProceedToken,
+                                    ));
                                 }
+                                let cycle_seq =
+                                    self.fast_cycle_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                                if clamped_joints_count > 0 {
+                                    self.fast_clamp_activations
+                                        .fetch_add(clamped_joints_count as u64, Ordering::Relaxed);
+                                }
+                                let mut receipt = EtherCatMailboxReceipt {
+                                    cycle_seq,
+                                    mcu_uptime_ms: uptime_ms,
+                                    intent_digest,
+                                    stage: WatchdogStage::Nominal,
+                                    estop_tripped: false,
+                                    contactor_energized: true,
+                                    clamped_joints_count: clamped_joints_count.min(u8::MAX as usize)
+                                        as u8,
+                                    actuation_permitted: true,
+                                    mcu_signature: [0u8; 64],
+                                };
+                                snap.sign_receipt_in_place(&mut receipt);
+                                if self.corrupt_receipt_signature.load(Ordering::Acquire) {
+                                    receipt.mcu_signature[0] ^= 0xFF;
+                                }
+                                let outcome = CycleOutcome {
+                                    cycle_seq,
+                                    mcu_uptime_ms: uptime_ms,
+                                    stage: WatchdogStage::Nominal,
+                                    contactor_energized: true,
+                                    clamped_joints_count,
+                                    actuation_permitted: true,
+                                    receipt,
+                                };
+                                return Ok(Some((
+                                    outcome,
+                                    clamped_out,
+                                    token.into_admit_receipt(),
+                                )));
                             }
                         }
                     }
@@ -1210,6 +1343,120 @@ impl McuTransport for LoopbackMcuTransport {
             outcome.receipt.mcu_signature[0] ^= 0xFF;
         }
         Ok(Some((outcome, clamped_out, admit_receipt)))
+    }
+
+    fn execute_fast_single_joint_nominal_cycle(
+        &self,
+        session_id: u64,
+        sequence: u64,
+        intent_digest: [u8; 32],
+        request_mac: &[u8; 32],
+        joint_idx: usize,
+        requested_joint: &JointActuationCommand,
+        sample_now_us: u64,
+        now_ns: i64,
+    ) -> Result<
+        Option<(CycleOutcome, ClampedJointCommand, DualChannelAdmitReceipt)>,
+        McuTransportError,
+    > {
+        self.check_link()?;
+        if !self.zero_joints_unclamped
+            || joint_idx >= MCU_DOF_COUNT
+            || !requested_joint.torque_nm.is_finite()
+            || !requested_joint.velocity_radps.is_finite()
+            || !requested_joint.position_rad.is_finite()
+        {
+            return Ok(None);
+        }
+
+        if self.fast_path_permitted.load(Ordering::Acquire)
+            && elapsed_since_heartbeat_ms(now_ns, self.last_now_ns.load(Ordering::Acquire)) == 0
+        {
+            let epoch_before = self.fast_epoch.load(Ordering::Acquire);
+            let uptime_ms = self.uptime_ms_cached.load(Ordering::Acquire);
+            if let Some(snap) = self.fast_session.load::<FastSessionSnapshot>() {
+                if snap.session_id() == session_id && uptime_ms < snap.expires_at_ms() {
+                    if let Some(token) = snap.precompute_fast_single_joint_nominal_cycle(
+                        &self.safety_layer,
+                        sample_now_us,
+                        session_id,
+                        sequence,
+                        intent_digest,
+                        request_mac,
+                        joint_idx,
+                        requested_joint,
+                    ) {
+                        let lim = self.joint_limits[joint_idx];
+                        let t = requested_joint
+                            .torque_nm
+                            .clamp(-lim.max_torque_nm(), lim.max_torque_nm());
+                        let v = requested_joint
+                            .velocity_radps
+                            .clamp(-lim.max_velocity_radps(), lim.max_velocity_radps());
+                        let p = requested_joint
+                            .position_rad
+                            .clamp(lim.min_position_rad(), lim.max_position_rad());
+                        let was_clamped = t != requested_joint.torque_nm
+                            || v != requested_joint.velocity_radps
+                            || p != requested_joint.position_rad;
+                        let clamped_joints_count = usize::from(was_clamped);
+                        let clamped_joint = ClampedJointCommand {
+                            joint_index: joint_idx as u8,
+                            torque_nm: t,
+                            velocity_radps: v,
+                            position_rad: p,
+                            was_clamped,
+                            stage: WatchdogStage::Nominal,
+                        };
+
+                        if self.fast_path_permitted.load(Ordering::Acquire)
+                            && self.fast_epoch.load(Ordering::Acquire) == epoch_before
+                            && elapsed_since_heartbeat_ms(
+                                now_ns,
+                                self.last_now_ns.load(Ordering::Acquire),
+                            ) == 0
+                        {
+                            if !self.fast_nonce_check_and_record(sequence) {
+                                return Err(McuTransportError::McuRejected(
+                                    McuCommandError::InvalidProceedToken,
+                                ));
+                            }
+                            let cycle_seq = self.fast_cycle_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                            if was_clamped {
+                                self.fast_clamp_activations.fetch_add(1, Ordering::Relaxed);
+                            }
+                            let mut receipt = EtherCatMailboxReceipt {
+                                cycle_seq,
+                                mcu_uptime_ms: uptime_ms,
+                                intent_digest,
+                                stage: WatchdogStage::Nominal,
+                                estop_tripped: false,
+                                contactor_energized: true,
+                                clamped_joints_count: clamped_joints_count as u8,
+                                actuation_permitted: true,
+                                mcu_signature: [0u8; 64],
+                            };
+                            snap.sign_receipt_in_place(&mut receipt);
+                            if self.corrupt_receipt_signature.load(Ordering::Acquire) {
+                                receipt.mcu_signature[0] ^= 0xFF;
+                            }
+                            let outcome = CycleOutcome {
+                                cycle_seq,
+                                mcu_uptime_ms: uptime_ms,
+                                stage: WatchdogStage::Nominal,
+                                contactor_energized: true,
+                                clamped_joints_count,
+                                actuation_permitted: true,
+                                receipt,
+                            };
+                            return Ok(Some((outcome, clamped_joint, token.into_admit_receipt())));
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(None)
     }
 
     fn execute_actuation_cycle(
@@ -1253,13 +1500,49 @@ impl McuTransport for LoopbackMcuTransport {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct ClientAuthSession {
     session_id: u64,
     mac_state: McuSessionMacState,
     expires_at_ms: u64,
     established_uptime_ms: u64,
     established_now_ns: i64,
+}
+
+impl LockFreeSlotCodec<12> for ClientAuthSession {
+    #[inline]
+    fn encode_slot_words(&self) -> [u64; 12] {
+        let mac = self.mac_state.encode_words();
+        [
+            self.session_id,
+            self.expires_at_ms,
+            self.established_uptime_ms,
+            self.established_now_ns as u64,
+            mac[1],
+            mac[2],
+            mac[3],
+            mac[4],
+            mac[5],
+            mac[6],
+            mac[7],
+            mac[8],
+        ]
+    }
+
+    #[inline]
+    fn decode_slot_words(words: [u64; 12]) -> Self {
+        let mac_state = McuSessionMacState::decode_words([
+            words[0], words[4], words[5], words[6], words[7], words[8], words[9], words[10],
+            words[11],
+        ]);
+        Self {
+            session_id: words[0],
+            mac_state,
+            expires_at_ms: words[1],
+            established_uptime_ms: words[2],
+            established_now_ns: words[3] as i64,
+        }
+    }
 }
 
 impl ClientAuthSession {
@@ -1280,8 +1563,9 @@ pub struct McuSafetyPlaneClient<T: McuTransport = UnixSocketMcuTransport> {
     governance_signing_key: SigningKey,
     mcu_verifying_key: VerifyingKey,
     policy_digest: [u8; 32],
-    sequence: AtomicU64,
-    session: RwLock<Option<Arc<ClientAuthSession>>>,
+    sequence: CachePadded<AtomicU64>,
+    session_slot: SessionFastSlot<12>,
+    session_handshake_lock: Mutex<()>,
     has_dual_channel_override: AtomicBool,
     dual_channel_override: RwLock<Option<DualChannelCycleInput>>,
     token_ttl_ms: u64,
@@ -1338,8 +1622,9 @@ impl<T: McuTransport> McuSafetyPlaneClient<T> {
             governance_signing_key,
             mcu_verifying_key,
             policy_digest,
-            sequence: AtomicU64::new(0),
-            session: RwLock::new(None),
+            sequence: CachePadded(AtomicU64::new(0)),
+            session_slot: SessionFastSlot::new(),
+            session_handshake_lock: Mutex::new(()),
             has_dual_channel_override: AtomicBool::new(false),
             dual_channel_override: RwLock::new(None),
             token_ttl_ms: token_ttl_ms.max(100),
@@ -1389,25 +1674,23 @@ impl<T: McuTransport> McuSafetyPlaneClient<T> {
     fn ensure_authenticated_session(
         &self,
         now_ns: i64,
-    ) -> Result<Option<Arc<ClientAuthSession>>, (BlockedCode, String)> {
-        if let Ok(guard) = self.session.read() {
-            if let Some(active) = guard.as_ref() {
-                if !active.is_expired_at(now_ns) {
-                    return Ok(Some(Arc::clone(active)));
-                }
+    ) -> Result<Option<ClientAuthSession>, (BlockedCode, String)> {
+        if let Some(active) = self.session_slot.load::<ClientAuthSession>() {
+            if !active.is_expired_at(now_ns) {
+                return Ok(Some(active));
             }
         }
-        let mut write_guard = self.session.write().map_err(|_| {
+        let _handshake_guard = self.session_handshake_lock.lock().map_err(|_| {
             (
                 BlockedCode::BlockedDependencyUnavailable,
                 "lock de sessão autenticada MCU envenenado".into(),
             )
         })?;
-        if let Some(active) = write_guard.as_ref() {
+        if let Some(active) = self.session_slot.load::<ClientAuthSession>() {
             if !active.is_expired_at(now_ns) {
-                return Ok(Some(Arc::clone(active)));
+                return Ok(Some(active));
             }
-            *write_guard = None;
+            self.session_slot.clear();
         }
         let seq = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
         let uptime_ms = self
@@ -1472,21 +1755,26 @@ impl<T: McuTransport> McuSafetyPlaneClient<T> {
             ));
         };
         let mac_state = McuSessionMacState::new(established.session_id, &keys);
-        let active = Arc::new(ClientAuthSession {
+        let active = ClientAuthSession {
             session_id: established.session_id,
             mac_state,
             expires_at_ms: established.expires_at_ms,
             established_uptime_ms: established.receipt.mcu_uptime_ms,
             established_now_ns: now_ns,
-        });
-        *write_guard = Some(Arc::clone(&active));
+        };
+        self.session_slot.publish(&active);
         Ok(Some(active))
     }
 
     fn invalidate_session_if_matches(&self, stale_session_id: u64) {
-        if let Ok(mut guard) = self.session.write() {
-            if guard.as_ref().map(|s| s.session_id) == Some(stale_session_id) {
-                *guard = None;
+        if let Ok(_guard) = self.session_handshake_lock.lock() {
+            if self
+                .session_slot
+                .load::<ClientAuthSession>()
+                .map(|s| s.session_id)
+                == Some(stale_session_id)
+            {
+                self.session_slot.clear();
             }
         }
     }
@@ -1733,21 +2021,79 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
             .map_err(|err| (BlockedCode::BlockedSafetyViolation, err))?;
 
         let intent_digest = proposal.proposal_hash.0;
-        let mut requested = [JointActuationCommand::default(); MCU_DOF_COUNT];
-        requested[joint_idx] = JointActuationCommand {
+        let requested_joint = JointActuationCommand {
             joint_index: proposal.joint_index,
             torque_nm: proposal.requested_torque_nm,
             velocity_radps: proposal.requested_velocity_radps,
             position_rad: proposal.requested_position_rad,
         };
 
-        let dual_channel = self.resolve_dual_channel_input(now_ns);
-
-        // Caminho rápido sem `Arc::clone`/`Arc::drop`: mantém apenas guarda de leitura
-        // compartilhada da sessão ativa quando válida e verifica o recibo imediatamente.
-        if let Ok(session_guard) = self.session.read() {
-            if let Some(active) = session_guard.as_ref() {
-                if !active.is_expired_at(now_ns) {
+        // Caminho rápido 100% lock-free (sem `RwLock`, sem RMW em leitores e sem cópia de
+        // arrays de 33 DOF no caso nominal sem override dual-channel).
+        if let Some(active) = self.session_slot.load::<ClientAuthSession>() {
+            if !active.is_expired_at(now_ns) {
+                if !self.has_dual_channel_override.load(Ordering::Acquire) {
+                    let seq = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+                    let req_mac = active.mac_state.compute_request_mac_single_joint(
+                        seq,
+                        &intent_digest,
+                        joint_idx,
+                        &requested_joint,
+                    );
+                    let sample_now_us = (now_ns.max(0) as u64) / 1_000;
+                    if let Ok(Some((outcome, clamped_joint, admit_receipt))) =
+                        self.transport.execute_fast_single_joint_nominal_cycle(
+                            active.session_id,
+                            seq,
+                            intent_digest,
+                            &req_mac,
+                            joint_idx,
+                            &requested_joint,
+                            sample_now_us,
+                            now_ns,
+                        )
+                    {
+                        verify_mcu_session_receipt(
+                            &outcome.receipt,
+                            &active.mac_state,
+                            &intent_digest,
+                        )?;
+                        if outcome.stage == WatchdogStage::DeEnergized
+                            || !outcome.contactor_energized
+                            || outcome.receipt.estop_tripped
+                            || !outcome.actuation_permitted
+                        {
+                            return Err((
+                                BlockedCode::BlockedSafetyViolation,
+                                "MCU bloqueou atuação (WatchdogStage::DeEnergized ou contator desenergizado)"
+                                    .into(),
+                            ));
+                        }
+                        let clamped = clamped_joint.torque_nm != proposal.requested_torque_nm
+                            || clamped_joint.velocity_radps != proposal.requested_velocity_radps
+                            || clamped_joint.position_rad != proposal.requested_position_rad;
+                        return Ok(SafeActuatorCommand {
+                            actuator_id: proposal.actuator_id.clone(),
+                            joint_index: proposal.joint_index,
+                            proposal_hash: proposal.proposal_hash,
+                            nonce: proposal.nonce,
+                            context_id: proposal.context_id,
+                            requested_torque_nm: proposal.requested_torque_nm,
+                            applied_torque_nm: clamped_joint.torque_nm,
+                            requested_velocity_radps: proposal.requested_velocity_radps,
+                            applied_velocity_radps: clamped_joint.velocity_radps,
+                            requested_position_rad: proposal.requested_position_rad,
+                            applied_position_rad: clamped_joint.position_rad,
+                            clamped,
+                            watchdog_stage: outcome.stage,
+                            dual_channel_receipt_hash: Some(admit_receipt.receipt_hash),
+                            payload: proposal.payload.clone(),
+                        });
+                    }
+                } else {
+                    let mut requested = [JointActuationCommand::default(); MCU_DOF_COUNT];
+                    requested[joint_idx] = requested_joint;
+                    let dual_channel = self.resolve_dual_channel_input(now_ns);
                     let seq = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
                     let req_mac =
                         active
@@ -1769,7 +2115,6 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
                             &active.mac_state,
                             &intent_digest,
                         )?;
-                        drop(session_guard);
                         if outcome.stage == WatchdogStage::DeEnergized
                             || !outcome.contactor_energized
                             || outcome.receipt.estop_tripped
@@ -1806,6 +2151,10 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
                 }
             }
         }
+
+        let mut requested = [JointActuationCommand::default(); MCU_DOF_COUNT];
+        requested[joint_idx] = requested_joint;
+        let dual_channel = self.resolve_dual_channel_input(now_ns);
 
         // Sem `dispatch_lock` global: threads executam HMAC-SHA256 de requisição e
         // verificação de recibo em paralelo; a janela deslizante de nonces na MCU
@@ -1846,10 +2195,8 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
                         let mut retried = false;
                         for _attempt in 0..8 {
                             let current_session = self
-                                .session
-                                .read()
-                                .ok()
-                                .and_then(|g| g.clone())
+                                .session_slot
+                                .load::<ClientAuthSession>()
                                 .filter(|s| !s.is_expired_at(now_ns));
                             let Some(cur) = current_session else {
                                 break;
@@ -3304,22 +3651,24 @@ impl Fe64 {
 
     #[inline(always)]
     fn add_u64(l: [u64; 4], v: u64) -> Self {
-        let t0 = (l[0] as u128) + (v as u128);
-        let t1 = (l[1] as u128) + (t0 >> 64);
-        let t2 = (l[2] as u128) + (t1 >> 64);
-        let t3 = (l[3] as u128) + (t2 >> 64);
-        let r0 = (t0 as u64) + ((t3 >> 64) as u64) * 38;
-        Self([r0, t1 as u64, t2 as u64, t3 as u64])
+        let (r0, c0) = l[0].overflowing_add(v);
+        let (r1, c1) = l[1].overflowing_add(c0 as u64);
+        let (r2, c2) = l[2].overflowing_add(c1 as u64);
+        let (r3, c3) = l[3].overflowing_add(c2 as u64);
+        let r0 = r0.wrapping_add((c3 as u64) * 38);
+        Self([r0, r1, r2, r3])
     }
 
     #[inline(always)]
     fn add(&self, rhs: &Self) -> Self {
-        let t0 = (self.0[0] as u128) + (rhs.0[0] as u128);
-        let t1 = (self.0[1] as u128) + (rhs.0[1] as u128) + (t0 >> 64);
-        let t2 = (self.0[2] as u128) + (rhs.0[2] as u128) + (t1 >> 64);
-        let t3 = (self.0[3] as u128) + (rhs.0[3] as u128) + (t2 >> 64);
-        let carry = (t3 >> 64) as u64;
-        Self::add_u64([t0 as u64, t1 as u64, t2 as u64, t3 as u64], carry * 38)
+        let (s0, c0) = self.0[0].overflowing_add(rhs.0[0]);
+        let (s1, c1a) = self.0[1].overflowing_add(rhs.0[1]);
+        let (s1, c1b) = s1.overflowing_add(c0 as u64);
+        let (s2, c2a) = self.0[2].overflowing_add(rhs.0[2]);
+        let (s2, c2b) = s2.overflowing_add((c1a | c1b) as u64);
+        let (s3, c3a) = self.0[3].overflowing_add(rhs.0[3]);
+        let (s3, c3b) = s3.overflowing_add((c2a | c2b) as u64);
+        Self::add_u64([s0, s1, s2, s3], ((c3a | c3b) as u64) * 38)
     }
 
     #[inline(always)]
@@ -3340,6 +3689,16 @@ impl Fe64 {
         let (r3, u3) = d3.overflowing_sub(u2 as u64);
         let r0 = r0.wrapping_sub((u3 as u64) * 38);
         Self([r0, r1, r2, r3])
+    }
+
+    #[inline(always)]
+    fn double(&self) -> Self {
+        let top = self.0[3] >> 63;
+        let s0 = self.0[0] << 1;
+        let s1 = (self.0[1] << 1) | (self.0[0] >> 63);
+        let s2 = (self.0[2] << 1) | (self.0[1] >> 63);
+        let s3 = (self.0[3] << 1) | (self.0[2] >> 63);
+        Self::add_u64([s0, s1, s2, s3], top * 38)
     }
 
     #[inline]
@@ -3841,7 +4200,7 @@ impl Fe64 {
     }
 }
 
-/// Ponto afim pré-computado em coordenadas de Niels (`(y+x, y-x, 2*d*x*y)`, 96 bytes)
+/// Ponto afim pré-computado em coordenadas de Niels sobre `Fe64` (`(y+x, y-x, 2*d*x*y)`, 96 bytes)
 /// para adição mista de 7 multiplicações na verificação Ed25519.
 #[derive(Clone, Copy)]
 struct AffineNielsPoint {
@@ -3909,13 +4268,56 @@ impl ExtendedPoint {
     }
 
     #[inline]
+    fn double(&self) -> Self {
+        let a = self.x.square();
+        let b = self.y.square();
+        let c = self.z.square();
+        let c = c.add(&c);
+        let h = a.add(&b);
+        let x_plus_y = self.x.add(&self.y);
+        let e = h.sub(&x_plus_y.square());
+        let g = a.sub(&b);
+        let f = c.add(&g);
+        Self {
+            x: e.mul(&f),
+            y: g.mul(&h),
+            z: f.mul(&g),
+            t: e.mul(&h),
+        }
+    }
+
+    #[inline]
+    fn from_niels_pos(rhs: &AffineNielsPoint) -> Self {
+        let a = rhs.y_plus_x.sub(&rhs.y_minus_x);
+        let d = rhs.y_plus_x.add(&rhs.y_minus_x);
+        Self {
+            x: a.double(),
+            y: d.double(),
+            z: Fe64::from_u64(4),
+            t: a.mul(&d),
+        }
+    }
+
+    #[inline]
+    fn from_niels_neg(rhs: &AffineNielsPoint) -> Self {
+        let a = rhs.y_minus_x.sub(&rhs.y_plus_x);
+        let d = rhs.y_minus_x.add(&rhs.y_plus_x);
+        Self {
+            x: a.double(),
+            y: d.double(),
+            z: Fe64::from_u64(4),
+            t: a.mul(&d),
+        }
+    }
+
+    #[inline]
     fn add_niels(&self, rhs: &AffineNielsPoint) -> Self {
         let y_plus_x = self.y.add(&self.x);
         let y_minus_x = self.y.sub(&self.x);
         let pp = y_plus_x.mul(&rhs.y_plus_x);
         let mm = y_minus_x.mul(&rhs.y_minus_x);
         let txy2d = self.t.mul(&rhs.xy2d);
-        let z2 = self.z.add(&self.z);
+        let z2 = self.z.double();
         let a = pp.sub(&mm);
         let b = z2.sub(&txy2d);
         let c = z2.add(&txy2d);
@@ -3935,7 +4337,7 @@ impl ExtendedPoint {
         let pp = y_plus_x.mul(&rhs.y_minus_x);
         let mm = y_minus_x.mul(&rhs.y_plus_x);
         let txy2d = self.t.mul(&rhs.xy2d);
-        let z2 = self.z.add(&self.z);
+        let z2 = self.z.double();
         let a = pp.sub(&mm);
         let b = z2.add(&txy2d);
         let c = z2.sub(&txy2d);
@@ -3945,6 +4347,46 @@ impl ExtendedPoint {
             y: c.mul(&d),
             z: b.mul(&c),
             t: a.mul(&d),
+        }
+    }
+
+    #[inline]
+    fn add_niels_xyz_only(&self, rhs: &AffineNielsPoint) -> Self {
+        let y_plus_x = self.y.add(&self.x);
+        let y_minus_x = self.y.sub(&self.x);
+        let pp = y_plus_x.mul(&rhs.y_plus_x);
+        let mm = y_minus_x.mul(&rhs.y_minus_x);
+        let txy2d = self.t.mul(&rhs.xy2d);
+        let z2 = self.z.double();
+        let a = pp.sub(&mm);
+        let b = z2.sub(&txy2d);
+        let c = z2.add(&txy2d);
+        let d = pp.add(&mm);
+        Self {
+            x: a.mul(&b),
+            y: c.mul(&d),
+            z: b.mul(&c),
+            t: Fe64::ZERO,
+        }
+    }
+
+    #[inline]
+    fn sub_niels_xyz_only(&self, rhs: &AffineNielsPoint) -> Self {
+        let y_plus_x = self.y.add(&self.x);
+        let y_minus_x = self.y.sub(&self.x);
+        let pp = y_plus_x.mul(&rhs.y_minus_x);
+        let mm = y_minus_x.mul(&rhs.y_plus_x);
+        let txy2d = self.t.mul(&rhs.xy2d);
+        let z2 = self.z.double();
+        let a = pp.sub(&mm);
+        let b = z2.add(&txy2d);
+        let c = z2.sub(&txy2d);
+        let d = pp.add(&mm);
+        Self {
+            x: a.mul(&b),
+            y: c.mul(&d),
+            z: b.mul(&c),
+            t: Fe64::ZERO,
         }
     }
 
@@ -3982,45 +4424,83 @@ impl ExtendedPoint {
     }
 }
 
-/// Tabela pré-computada de dígitos assinados de 10 bits (`-512..=511`, 25 janelas de 10 bits
-/// e 1 janela superior de 6 bits, totalizando no máximo 26 adições mistas por escalar) em
-/// coordenadas afins de Niels (`7M` por adição mista em `Fe64`) com indexação direta O(1)
-/// para verificação estrita Ed25519 sobre entradas públicas.
+/// Tabela comb assinada de 8 passagens sobre `Fe64` (`11 + 11 + 10 = 32` dentes,
+/// `1024 + 1024 + 512 = 2.560` pontos afins de Niels = **240 KiB por tabela / 480 KiB no total**,
+/// 5× menor que a tabela original de 2,45 MiB).
+///
+/// Executa apenas `7D + 47A` (~371M) com extração SWAR de 8 dentes em 1 multiplicação (`imul`).
 struct AffineNielsTable {
-    windows: Vec<[AffineNielsPoint; 512]>,
-    top_window: [AffineNielsPoint; 64],
+    w0: Box<[AffineNielsPoint; 1024]>,
+    w1: Box<[AffineNielsPoint; 1024]>,
+    w2: Box<[AffineNielsPoint; 512]>,
 }
 
 impl AffineNielsTable {
-    const FULL_WINDOWS: usize = 25;
-    const WINDOW_ENTRIES: usize = 512;
-    const TOP_ENTRIES: usize = 64;
+    const PASSES: usize = 8;
+    const TEETH: usize = 32; // 32 * 8 = 256 bits exatos
 
     fn create(point: &EdwardsPoint) -> Self {
         let start = ExtendedPoint::from_compressed(&point.compress().to_bytes())
             .expect("ponto Ed25519 validado por curve25519-dalek deve descomprimir em Fe64");
-        let total = Self::FULL_WINDOWS * Self::WINDOW_ENTRIES + Self::TOP_ENTRIES;
-        let mut raw = Vec::with_capacity(total);
-        let mut base = start;
-        for _ in 0..Self::FULL_WINDOWS {
-            let mut cur = base;
-            raw.push(cur);
-            for _ in 1..Self::WINDOW_ENTRIES {
-                cur = cur.add_extended(&base);
-                raw.push(cur);
+
+        // Constrói os 32 pontos base dos dentes: `P_j = 2^(8 * j) * P`.
+        let mut tooth_pos = [ExtendedPoint::IDENTITY; Self::TEETH];
+        let mut tooth_neg = [ExtendedPoint::IDENTITY; Self::TEETH];
+        let mut cur = start;
+        for j in 0..Self::TEETH {
+            tooth_pos[j] = cur;
+            tooth_neg[j] = ExtendedPoint {
+                x: cur.x.neg(),
+                y: cur.y,
+                z: cur.z,
+                t: cur.t.neg(),
+            };
+            if j + 1 < Self::TEETH {
+                for _ in 0..Self::PASSES {
+                    cur = cur.double();
+                }
             }
-            // Avança base por 2^10 = 1024 (512 * base + 512 * base).
-            base = cur.add_extended(&cur);
-        }
-        // Janela superior (bits 250..256 + carry, valores 1..=64).
-        let mut cur = base;
-        raw.push(cur);
-        for _ in 1..Self::TOP_ENTRIES {
-            cur = cur.add_extended(&base);
-            raw.push(cur);
         }
 
-        // Inversão em lote de Montgomery: 1 única inversão de corpo para todos os 12.864 pontos.
+        let mut raw = Vec::with_capacity(1024 + 1024 + 512);
+        // Sub-comb 0: dentes 0..11 (1024 entradas)
+        for idx in 0..1024usize {
+            let mut acc = tooth_pos[10];
+            for j in 0..10 {
+                if ((idx >> j) & 1) != 0 {
+                    acc = acc.add_extended(&tooth_pos[j]);
+                } else {
+                    acc = acc.add_extended(&tooth_neg[j]);
+                }
+            }
+            raw.push(acc);
+        }
+        // Sub-comb 1: dentes 11..22 (1024 entradas)
+        for idx in 0..1024usize {
+            let mut acc = tooth_pos[21];
+            for j in 0..10 {
+                if ((idx >> j) & 1) != 0 {
+                    acc = acc.add_extended(&tooth_pos[11 + j]);
+                } else {
+                    acc = acc.add_extended(&tooth_neg[11 + j]);
+                }
+            }
+            raw.push(acc);
+        }
+        // Sub-comb 2: dentes 22..32 (512 entradas)
+        for idx in 0..512usize {
+            let mut acc = tooth_pos[31];
+            for j in 0..9 {
+                if ((idx >> j) & 1) != 0 {
+                    acc = acc.add_extended(&tooth_pos[22 + j]);
+                } else {
+                    acc = acc.add_extended(&tooth_neg[22 + j]);
+                }
+            }
+            raw.push(acc);
+        }
+
+        // Inversão em lote de Montgomery: 1 única inversão de corpo para todos os 2.560 pontos.
         let n = raw.len();
         let mut prefix = Vec::with_capacity(n);
         let mut acc = Fe64::ONE;
@@ -4044,38 +4524,63 @@ impl AffineNielsTable {
             };
         }
 
-        let mut windows = Vec::with_capacity(Self::FULL_WINDOWS);
-        for w in 0..Self::FULL_WINDOWS {
-            let mut row = [AffineNielsPoint::IDENTITY; Self::WINDOW_ENTRIES];
-            row.copy_from_slice(&niels[w * Self::WINDOW_ENTRIES..(w + 1) * Self::WINDOW_ENTRIES]);
-            windows.push(row);
-        }
-        let mut top_window = [AffineNielsPoint::IDENTITY; Self::TOP_ENTRIES];
-        let top_start = Self::FULL_WINDOWS * Self::WINDOW_ENTRIES;
-        top_window.copy_from_slice(&niels[top_start..top_start + Self::TOP_ENTRIES]);
-        Self {
-            windows,
-            top_window,
-        }
+        let mut w0 = Box::new([AffineNielsPoint::IDENTITY; 1024]);
+        let mut w1 = Box::new([AffineNielsPoint::IDENTITY; 1024]);
+        let mut w2 = Box::new([AffineNielsPoint::IDENTITY; 512]);
+        w0.copy_from_slice(&niels[0..1024]);
+        w1.copy_from_slice(&niels[1024..2048]);
+        w2.copy_from_slice(&niels[2048..2560]);
+        Self { w0, w1, w2 }
     }
 
+    /// Converte um escalar canônico `0 <= s < L` para 4 limbs `u64` de bits assinados
+    /// `(u >> 1) | (1 << 255)` (256 bits = `32 × 8`), onde `u = s` (ímpar) ou `u = s + L` (par).
     #[inline(always)]
-    fn extract_10bits(bytes: &[u8; 32], bit_pos: usize) -> i32 {
-        let byte_idx = bit_pos >> 3;
-        let bit_off = bit_pos & 7;
-        let b0 = bytes[byte_idx] as u32;
-        let b1 = bytes[byte_idx + 1] as u32;
-        let b2 = if byte_idx + 2 < 32 {
-            bytes[byte_idx + 2] as u32
-        } else {
-            0
-        };
-        (((b0 | (b1 << 8) | (b2 << 16)) >> bit_off) & 0x3FF) as i32
+    fn scalar_to_signed_256(bytes: &[u8; 32]) -> [u64; 4] {
+        const L0: u64 = 0x5812_631a_5cf5_d3ed;
+        const L1: u64 = 0x14de_f9de_a2f7_9cd6;
+        const L2: u64 = 0x0000_0000_0000_0000;
+        const L3: u64 = 0x1000_0000_0000_0000;
+
+        let mut u0 = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+        let mut u1 = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+        let mut u2 = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+        let mut u3 = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
+
+        if (u0 & 1) == 0 {
+            let (s0, c0) = u0.overflowing_add(L0);
+            let (s1, c1a) = u1.overflowing_add(L1);
+            let (s1, c1b) = s1.overflowing_add(c0 as u64);
+            let (s2, c2a) = u2.overflowing_add(L2);
+            let (s2, c2b) = s2.overflowing_add((c1a | c1b) as u64);
+            let s3 = u3.wrapping_add(L3).wrapping_add((c2a | c2b) as u64);
+            u0 = s0;
+            u1 = s1;
+            u2 = s2;
+            u3 = s3;
+        }
+
+        [
+            (u0 >> 1) | (u1 << 63),
+            (u1 >> 1) | (u2 << 63),
+            (u2 >> 1) | (u3 << 63),
+            (u3 >> 1) | (1u64 << 63),
+        ]
     }
 
-    /// Calcula `s * base_table + k * neg_pk_table` com dois acumuladores independentes
-    /// intercalados (janelas assinadas de 10 bits, 52 adições mistas no máximo) para explorar
-    /// paralelismo em nível de instrução (ILP) e reduzir multiplicações de corpo em ~19%.
+    /// Extrai os 32 dentes do passo `pass` (`0..8`) em 4 multiplicações SWAR.
+    #[inline(always)]
+    fn extract_pass_32(limbs: &[u64; 4], pass: usize) -> u32 {
+        const MASK: u64 = 0x0101_0101_0101_0101;
+        const MULT: u64 = 0x0102_0408_1020_4080;
+        let t0 = (((limbs[0] >> pass) & MASK).wrapping_mul(MULT) >> 56) as u32;
+        let t1 = (((limbs[1] >> pass) & MASK).wrapping_mul(MULT) >> 56) as u32;
+        let t2 = (((limbs[2] >> pass) & MASK).wrapping_mul(MULT) >> 56) as u32;
+        let t3 = (((limbs[3] >> pass) & MASK).wrapping_mul(MULT) >> 56) as u32;
+        t0 | (t1 << 8) | (t2 << 16) | (t3 << 24)
+    }
+
+    /// Calcula `s * base_table + k * neg_pk_table` em 8 passagens (`7D + 47A`, ~371M).
     #[inline]
     fn mul_two_scalars(
         base_table: &Self,
@@ -4083,51 +4588,93 @@ impl AffineNielsTable {
         neg_pk_table: &Self,
         k_bytes: &[u8; 32],
     ) -> ExtendedPoint {
-        let mut acc_s = ExtendedPoint::IDENTITY;
-        let mut acc_k = ExtendedPoint::IDENTITY;
-        let mut carry_s: i32 = 0;
-        let mut carry_k: i32 = 0;
+        let sw = Self::scalar_to_signed_256(s_bytes);
+        let kw = Self::scalar_to_signed_256(k_bytes);
 
-        for w in 0..Self::FULL_WINDOWS {
-            let bit_pos = w * 10;
-            let vs = Self::extract_10bits(s_bytes, bit_pos) + carry_s;
-            let ds = if vs >= 512 {
-                carry_s = 1;
-                vs - 1024
+        let sb7 = Self::extract_pass_32(&sw, 7);
+        let kb7 = Self::extract_pass_32(&kw, 7);
+
+        let c0 = (sb7 & 0x7FF) as usize;
+        let mut acc = if (c0 & 0x400) != 0 {
+            ExtendedPoint::from_niels_pos(&base_table.w0[c0 & 0x3FF])
+        } else {
+            ExtendedPoint::from_niels_neg(&base_table.w0[(!c0) & 0x3FF])
+        };
+        let c1 = ((sb7 >> 11) & 0x7FF) as usize;
+        acc = if (c1 & 0x400) != 0 {
+            acc.add_niels(&base_table.w1[c1 & 0x3FF])
+        } else {
+            acc.sub_niels(&base_table.w1[(!c1) & 0x3FF])
+        };
+        let c2 = ((sb7 >> 22) & 0x3FF) as usize;
+        acc = if (c2 & 0x200) != 0 {
+            acc.add_niels(&base_table.w2[c2 & 0x1FF])
+        } else {
+            acc.sub_niels(&base_table.w2[(!c2) & 0x1FF])
+        };
+        let k0 = (kb7 & 0x7FF) as usize;
+        acc = if (k0 & 0x400) != 0 {
+            acc.add_niels(&neg_pk_table.w0[k0 & 0x3FF])
+        } else {
+            acc.sub_niels(&neg_pk_table.w0[(!k0) & 0x3FF])
+        };
+        let k1 = ((kb7 >> 11) & 0x7FF) as usize;
+        acc = if (k1 & 0x400) != 0 {
+            acc.add_niels(&neg_pk_table.w1[k1 & 0x3FF])
+        } else {
+            acc.sub_niels(&neg_pk_table.w1[(!k1) & 0x3FF])
+        };
+        let k2 = ((kb7 >> 22) & 0x3FF) as usize;
+        acc = if (k2 & 0x200) != 0 {
+            acc.add_niels_xyz_only(&neg_pk_table.w2[k2 & 0x1FF])
+        } else {
+            acc.sub_niels_xyz_only(&neg_pk_table.w2[(!k2) & 0x1FF])
+        };
+
+        for pass in (0..7).rev() {
+            acc = acc.double();
+            let sb = Self::extract_pass_32(&sw, pass);
+            let kb = Self::extract_pass_32(&kw, pass);
+
+            let c0 = (sb & 0x7FF) as usize;
+            acc = if (c0 & 0x400) != 0 {
+                acc.add_niels(&base_table.w0[c0 & 0x3FF])
             } else {
-                carry_s = 0;
-                vs
+                acc.sub_niels(&base_table.w0[(!c0) & 0x3FF])
             };
-            if ds > 0 {
-                acc_s = acc_s.add_niels(&base_table.windows[w][(ds - 1) as usize]);
-            } else if ds < 0 {
-                acc_s = acc_s.sub_niels(&base_table.windows[w][((-ds) - 1) as usize]);
-            }
-
-            let vk = Self::extract_10bits(k_bytes, bit_pos) + carry_k;
-            let dk = if vk >= 512 {
-                carry_k = 1;
-                vk - 1024
+            let c1 = ((sb >> 11) & 0x7FF) as usize;
+            acc = if (c1 & 0x400) != 0 {
+                acc.add_niels(&base_table.w1[c1 & 0x3FF])
             } else {
-                carry_k = 0;
-                vk
+                acc.sub_niels(&base_table.w1[(!c1) & 0x3FF])
             };
-            if dk > 0 {
-                acc_k = acc_k.add_niels(&neg_pk_table.windows[w][(dk - 1) as usize]);
-            } else if dk < 0 {
-                acc_k = acc_k.sub_niels(&neg_pk_table.windows[w][((-dk) - 1) as usize]);
-            }
+            let c2 = ((sb >> 22) & 0x3FF) as usize;
+            acc = if (c2 & 0x200) != 0 {
+                acc.add_niels(&base_table.w2[c2 & 0x1FF])
+            } else {
+                acc.sub_niels(&base_table.w2[(!c2) & 0x1FF])
+            };
+            let k0 = (kb & 0x7FF) as usize;
+            acc = if (k0 & 0x400) != 0 {
+                acc.add_niels(&neg_pk_table.w0[k0 & 0x3FF])
+            } else {
+                acc.sub_niels(&neg_pk_table.w0[(!k0) & 0x3FF])
+            };
+            let k1 = ((kb >> 11) & 0x7FF) as usize;
+            acc = if (k1 & 0x400) != 0 {
+                acc.add_niels(&neg_pk_table.w1[k1 & 0x3FF])
+            } else {
+                acc.sub_niels(&neg_pk_table.w1[(!k1) & 0x3FF])
+            };
+            let k2 = ((kb >> 22) & 0x3FF) as usize;
+            acc = if (k2 & 0x200) != 0 {
+                acc.add_niels_xyz_only(&neg_pk_table.w2[k2 & 0x1FF])
+            } else {
+                acc.sub_niels_xyz_only(&neg_pk_table.w2[(!k2) & 0x1FF])
+            };
         }
 
-        let ds_top = ((s_bytes[31] >> 2) as i32) + carry_s;
-        if ds_top > 0 {
-            acc_s = acc_s.add_niels(&base_table.top_window[(ds_top - 1) as usize]);
-        }
-        let dk_top = ((k_bytes[31] >> 2) as i32) + carry_k;
-        if dk_top > 0 {
-            acc_k = acc_k.add_niels(&neg_pk_table.top_window[(dk_top - 1) as usize]);
-        }
-        acc_s.add_extended(&acc_k)
+        acc
     }
 }
 
@@ -4138,6 +4685,11 @@ fn shared_small_order_compressed_points() -> &'static [[u8; 32]; 8] {
 
 #[inline]
 fn is_small_order_compressed_r(r_bytes: &[u8; 32]) -> bool {
+    // Os 8 pontos de torção Ed25519 iniciam apenas com 0x00, 0x01, 0x26, 0xc7 ou 0xec;
+    // atalho O(1) evita 8 comparações de 32 bytes em >98% das assinaturas válidas.
+    if !matches!(r_bytes[0], 0x00 | 0x01 | 0x26 | 0xc7 | 0xec) {
+        return false;
+    }
     shared_small_order_compressed_points()
         .iter()
         .any(|small| small == r_bytes)
@@ -4231,16 +4783,13 @@ impl AuthorizationStore for Ed25519AuthorizationStore {
                 "authorization_store indisponível ou corrompido".into(),
             ));
         }
-        let payload = compute_token_signing_payload(binding, token.expires_at_ns);
         let Some(neg_pk_table) = self.neg_pk_table.as_ref() else {
             return Err(AuthorizationStoreError::InvalidToken(
                 "chave pública Ed25519 de ordem pequena ou inválida".into(),
             ));
         };
-        let mut r_bytes = [0u8; 32];
-        let mut s_bytes = [0u8; 32];
-        r_bytes.copy_from_slice(&token.signature[..32]);
-        s_bytes.copy_from_slice(&token.signature[32..64]);
+        let r_bytes: &[u8; 32] = token.signature[..32].try_into().unwrap();
+        let s_bytes: [u8; 32] = token.signature[32..64].try_into().unwrap();
 
         let Some(s) = Option::<Scalar>::from(Scalar::from_canonical_bytes(s_bytes)) else {
             return Err(AuthorizationStoreError::InvalidToken(
@@ -4248,16 +4797,21 @@ impl AuthorizationStore for Ed25519AuthorizationStore {
             ));
         };
 
-        if is_small_order_compressed_r(&r_bytes) {
+        if is_small_order_compressed_r(r_bytes) {
             return Err(AuthorizationStoreError::InvalidToken(
                 "assinatura Ed25519 do token inválida".into(),
             ));
         }
 
+        const DOM_LEN: usize = AAE_TOKEN_SIGNATURE_DOMAIN.len();
+        let mut msg = [0u8; 32 + 32 + DOM_LEN + 32 + 8];
+        msg[0..32].copy_from_slice(r_bytes);
+        msg[32..64].copy_from_slice(&self.verifying_key_bytes);
+        msg[64..64 + DOM_LEN].copy_from_slice(AAE_TOKEN_SIGNATURE_DOMAIN);
+        msg[64 + DOM_LEN..96 + DOM_LEN].copy_from_slice(&binding.0);
+        msg[96 + DOM_LEN..104 + DOM_LEN].copy_from_slice(&token.expires_at_ns.to_le_bytes());
         let mut h = Sha512::new();
-        h.update(r_bytes);
-        h.update(self.verifying_key_bytes);
-        h.update(payload);
+        h.update(msg);
         let k = Scalar::from_hash(h);
 
         let expected_r = AffineNielsTable::mul_two_scalars(
@@ -4266,7 +4820,7 @@ impl AuthorizationStore for Ed25519AuthorizationStore {
             neg_pk_table,
             &k.to_bytes(),
         );
-        if expected_r.compress() == r_bytes {
+        if &expected_r.compress() == r_bytes {
             Ok(())
         } else {
             Err(AuthorizationStoreError::InvalidToken(
@@ -4991,7 +5545,7 @@ pub struct AuthorizedActionExecutor<
     authorization_store: A,
     dispatcher: D,
     journal: J,
-    nonce_shards: [Mutex<HashSet<Digest32, NonceBuildHasher>>; NONCE_SHARDS],
+    nonce_shards: [CachePadded<Mutex<HashSet<Digest32, NonceBuildHasher>>>; NONCE_SHARDS],
     sqlite_conn: Mutex<Option<Connection>>,
     nonce_db_healthy: Arc<AtomicBool>,
     kill_switch_state: Arc<AtomicU8>,
@@ -5102,9 +5656,12 @@ impl<
         let replayed_entries = journal.replay_entries()?;
         project_entries_into_sqlite(&mut conn, &replayed_entries)?;
 
-        let nonce_shards: [Mutex<HashSet<Digest32, NonceBuildHasher>>; NONCE_SHARDS] =
+        let nonce_shards: [CachePadded<Mutex<HashSet<Digest32, NonceBuildHasher>>>; NONCE_SHARDS] =
             std::array::from_fn(|_| {
-                Mutex::new(HashSet::with_capacity_and_hasher(256, NonceBuildHasher))
+                CachePadded(Mutex::new(HashSet::with_capacity_and_hasher(
+                    256,
+                    NonceBuildHasher,
+                )))
             });
         for nonce in hydrated_sqlite_nonces {
             let shard_idx = (nonce.0[0] as usize) & (NONCE_SHARDS - 1);
@@ -5265,6 +5822,15 @@ impl<
         now_ns: i64,
     ) -> Result<GlobalKillSwitchState, String> {
         self.toggle_kill_switch(false, operator, reason, now_ns)
+    }
+
+    /// Atualiza `kill_switch_state` apenas quando o estado observado diverge do valor em cache,
+    /// eliminando write-bouncing MESI no Gate 0 sob alta concorrência (`AAE-6`).
+    #[inline]
+    pub(crate) fn sync_kill_switch_state_if_changed(&self, next_state: u8) {
+        if self.kill_switch_state.load(Ordering::Relaxed) != next_state {
+            self.kill_switch_state.store(next_state, Ordering::Release);
+        }
     }
 
     /// Atualiza monotonicamente o maior `epoch` observado localmente em memória.
@@ -5808,12 +6374,11 @@ impl<
         let shm_ks = match self.kill_switch_shm.read_state() {
             Ok((state, epoch)) => match self.observe_kill_switch_epoch(epoch) {
                 Ok(_) => {
-                    self.kill_switch_state.store(state, Ordering::Release);
+                    self.sync_kill_switch_state_if_changed(state);
                     state
                 }
                 Err(max_epoch) => {
-                    self.kill_switch_state
-                        .store(KS_UNAVAILABLE, Ordering::Release);
+                    self.sync_kill_switch_state_if_changed(KS_UNAVAILABLE);
                     return ExecutionDecision::Blocked {
                         code: BlockedCode::BlockedDependencyUnavailable,
                         reason: format!(
@@ -5824,8 +6389,7 @@ impl<
                 }
             },
             Err(_) => {
-                self.kill_switch_state
-                    .store(KS_UNAVAILABLE, Ordering::Release);
+                self.sync_kill_switch_state_if_changed(KS_UNAVAILABLE);
                 KS_UNAVAILABLE
             }
         };
@@ -7246,5 +7810,62 @@ mod tests {
         executor.shutdown().unwrap();
         drop(executor);
         cleanup_aae_files(&db_path);
+    }
+
+    #[test]
+    fn session_fast_slot_contract_preserves_consistency_under_concurrent_reads_and_updates() {
+        let slot = Arc::new(SessionFastSlot::<4>::new());
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        struct TestPayload([u64; 4]);
+
+        impl LockFreeSlotCodec<4> for TestPayload {
+            fn encode_slot_words(&self) -> [u64; 4] {
+                self.0
+            }
+
+            fn decode_slot_words(words: [u64; 4]) -> Self {
+                Self(words)
+            }
+        }
+
+        assert_eq!(slot.load::<TestPayload>(), None);
+        slot.publish(&TestPayload([10, 10, 10, 10]));
+        assert_eq!(
+            slot.load::<TestPayload>(),
+            Some(TestPayload([10, 10, 10, 10]))
+        );
+
+        let done = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let s = Arc::clone(&slot);
+            let d = Arc::clone(&done);
+            readers.push(std::thread::spawn(move || {
+                while !d.load(Ordering::Relaxed) {
+                    if let Some(TestPayload(w)) = s.load::<TestPayload>() {
+                        assert_eq!(w[0], w[1], "leitura rasgada detectada no seqlock");
+                        assert_eq!(w[1], w[2], "leitura rasgada detectada no seqlock");
+                        assert_eq!(w[2], w[3], "leitura rasgada detectada no seqlock");
+                    }
+                }
+            }));
+        }
+
+        for gen in 1u64..=2_000 {
+            if gen % 100 == 0 {
+                slot.clear();
+            } else {
+                slot.publish(&TestPayload([gen, gen, gen, gen]));
+            }
+        }
+        done.store(true, Ordering::Release);
+        for h in readers {
+            h.join().unwrap();
+        }
+        slot.clear();
+        assert_eq!(slot.load::<TestPayload>(), None);
+        let padded = CachePadded(AtomicU64::new(42));
+        assert_eq!(padded.load(Ordering::Relaxed), 42);
     }
 }

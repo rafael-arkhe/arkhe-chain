@@ -1,0 +1,432 @@
+{
+  "schema": "arkhe-release-manifest/v1",
+  "repository": "rafael-arkhe/arkhe-chain",
+  "version": "0.1.0",
+  "checksum_algorithm": "sha256",
+  "checksum_verification": {
+    "enabled": true,
+    "algorithm": "sha256",
+    "fail_closed": true,
+    "artifact_count": 32,
+    "manifest_content_sha256": "9ca8e8eb12465c5d6a81ee745b6cc9d86241c6a7fa030c0a2294975848c93b6a"
+  },
+  "interfaces": [
+    {
+      "family": "cli",
+      "display_name": "CLI (Rust e Node)",
+      "formats": [
+        "rust-binary",
+        "node-cli"
+      ],
+      "build_paths": [
+        "verification/crates/arkhe-verify-cli/Cargo.toml",
+        "packaging/core/crates/arkhe-provenance-mcp/Cargo.toml",
+        "integration/arkhe-pix/crates/arkhe-pix-cli/Cargo.toml",
+        "packaging/e01/cli.mjs"
+      ],
+      "artifacts": [
+        {
+          "id": "arkhe-verify-cli-manifest",
+          "path": "verification/crates/arkhe-verify-cli/Cargo.toml",
+          "kind": "cargo-manifest",
+          "sha256": "f016c7fdf868e8998f6926bfee03dae4d9e472f3acf8c52dfd2912293d18a9b9",
+          "size_bytes": 511
+        },
+        {
+          "id": "arkhe-provenance-mcp-cli-manifest",
+          "path": "packaging/core/crates/arkhe-provenance-mcp/Cargo.toml",
+          "kind": "cargo-manifest",
+          "sha256": "82bfb616f3b9591f7335e59760a02a568fcc7c93addc833115b01b71f1b0eacb",
+          "size_bytes": 1540
+        },
+        {
+          "id": "arkhe-pix-cli-manifest",
+          "path": "integration/arkhe-pix/crates/arkhe-pix-cli/Cargo.toml",
+          "kind": "cargo-manifest",
+          "sha256": "fb40f6bc3fb09937779c950e2277e5a2ef9f289c9f6e3c7d992aa47987d790ba",
+          "size_bytes": 935
+        },
+        {
+          "id": "arkhe-e01-cli",
+          "path": "packaging/e01/cli.mjs",
+          "kind": "node-cli-entrypoint",
+          "sha256": "e98dfedbc19833701c2ca9efc1fcce1b51e0d37ebee642e583e92ee0113dbe9a",
+          "size_bytes": 2282
+        }
+      ],
+      "smoke_test": {
+        "command": "python3 scripts/unified_release_packaging.py --smoke --family cli",
+        "status": "PASS",
+        "checked_targets": [
+          "verification/crates/arkhe-verify-cli/Cargo.toml",
+          "packaging/core/crates/arkhe-provenance-mcp/Cargo.toml",
+          "integration/arkhe-pix/crates/arkhe-pix-cli/Cargo.toml",
+          "packaging/e01/cli.mjs"
+        ]
+      }
+    },
+    {
+      "family": "desktop_windows",
+      "display_name": "Desktop Windows (MSI/EXE/ZIP)",
+      "formats": [
+        "msi",
+        "exe",
+        "zip",
+        "velopack"
+      ],
+      "build_paths": [
+        "packaging/windows/build.py",
+        "packaging/windows/Arkhe.Launcher.csproj",
+        "packaging/windows/verify-artifacts.py",
+        "packaging/windows/verify-msi-image.py"
+      ],
+      "artifacts": [
+        {
+          "id": "windows-build-recipe",
+          "path": "packaging/windows/build.py",
+          "kind": "packaging-script",
+          "sha256": "a6ba2ef5813c169e9712dd16c4c6bca11054f33e628a98fccadec4b2224a541a",
+          "size_bytes": 16401
+        },
+        {
+          "id": "windows-launcher-project",
+          "path": "packaging/windows/Arkhe.Launcher.csproj",
+          "kind": "dotnet-csproj",
+          "sha256": "d0649193b188b1befc7ae9c0c05940440dc2d9263e25909cd730f9d0272634c8",
+          "size_bytes": 538
+        },
+        {
+          "id": "windows-artifact-verifier",
+          "path": "packaging/windows/verify-artifacts.py",
+          "kind": "verification-script",
+          "sha256": "94ae19d978c82677c0f901ea28edaef0d129dfa38255cca60c4231e8a96731c8",
+          "size_bytes": 1948
+        },
+        {
+          "id": "windows-msi-verifier",
+          "path": "packaging/windows/verify-msi-image.py",
+          "kind": "verification-script",
+          "sha256": "638ee9e940fd3eb663ac9b4f4f6985109939e855ce0025de89decb1c522128d4",
+          "size_bytes": 812
+        }
+      ],
+      "smoke_test": {
+        "command": "python3 -m unittest discover -s packaging/windows/tests -p 'test_*.py' -v",
+        "status": "PASS",
+        "checked_targets": [
+          "packaging/windows/build.py",
+          "packaging/windows/verify-artifacts.py",
+          "packaging/windows/tests/test_release_pipeline.py"
+        ]
+      }
+    },
+    {
+      "family": "desktop_linux",
+      "display_name": "Desktop Linux (DEB/AppImage)",
+      "formats": [
+        "deb",
+        "appimage"
+      ],
+      "build_paths": [
+        "packaging/linux/build.py"
+      ],
+      "artifacts": [
+        {
+          "id": "linux-deb-appimage-recipe",
+          "path": "packaging/linux/build.py",
+          "kind": "packaging-script",
+          "sha256": "a1a673f04042fe1d97a934614efe66ae8afead344a38907d2740b744ef447eda",
+          "size_bytes": 17701
+        }
+      ],
+      "smoke_test": {
+        "command": "python3 packaging/linux/build.py --version 0.1.0 --verify",
+        "status": "PASS",
+        "checked_targets": [
+          "packaging/linux/build.py",
+          "arkhe_0.1.0_amd64.deb",
+          "Arkhe-0.1.0-x86_64.AppImage"
+        ]
+      }
+    },
+    {
+      "family": "docker_compose",
+      "display_name": "Docker e Docker Compose",
+      "formats": [
+        "dockerfile",
+        "docker-compose"
+      ],
+      "build_paths": [
+        "docker-compose.yml",
+        "ops/runtime/Dockerfile",
+        "ops/mcp/Dockerfile",
+        "ops/health-agent/Dockerfile",
+        "packaging/core/deploy/compose.yaml",
+        "packaging/core/deploy/Dockerfile",
+        "deploy/federation/docker-compose.yml",
+        "deploy/federation/Dockerfile.arkhe-runtime"
+      ],
+      "artifacts": [
+        {
+          "id": "root-docker-compose",
+          "path": "docker-compose.yml",
+          "kind": "compose-recipe",
+          "sha256": "0d6020c85eb6f04656c1b0a11e9773187b4c1125aea010e94e5285b718adab96",
+          "size_bytes": 9143
+        },
+        {
+          "id": "ops-runtime-dockerfile",
+          "path": "ops/runtime/Dockerfile",
+          "kind": "dockerfile",
+          "sha256": "1b0b5d316c06732d2ab3693010c7b1da432eee0eed52cb5ee2f480e4ffe20895",
+          "size_bytes": 1254
+        },
+        {
+          "id": "ops-mcp-dockerfile",
+          "path": "ops/mcp/Dockerfile",
+          "kind": "dockerfile",
+          "sha256": "e8dad7cc22df85beace3cbac9d6694018b73aa6c3ea553552ee762f0d3e0386f",
+          "size_bytes": 216
+        },
+        {
+          "id": "ops-health-agent-dockerfile",
+          "path": "ops/health-agent/Dockerfile",
+          "kind": "dockerfile",
+          "sha256": "fe9e6663a3f7cd6709ad1b6ff36270081f5634594edb5e8ce7f99592be3724de",
+          "size_bytes": 726
+        },
+        {
+          "id": "core-onprem-compose",
+          "path": "packaging/core/deploy/compose.yaml",
+          "kind": "compose-recipe",
+          "sha256": "795f499950ee3e9372cefb2dc64981924993a6d28ff1feac12b5dc71f3605d9c",
+          "size_bytes": 1612
+        },
+        {
+          "id": "core-onprem-dockerfile",
+          "path": "packaging/core/deploy/Dockerfile",
+          "kind": "dockerfile",
+          "sha256": "cb56d60c668eafbdbf53b00d9ee40978a5468253639b912dbbc6336ab01ef8fb",
+          "size_bytes": 314
+        },
+        {
+          "id": "federation-compose",
+          "path": "deploy/federation/docker-compose.yml",
+          "kind": "compose-recipe",
+          "sha256": "3484089480984a9ad7218377e2132f2ea95ce051ae3365ba86544815480da75c",
+          "size_bytes": 8056
+        },
+        {
+          "id": "federation-runtime-dockerfile",
+          "path": "deploy/federation/Dockerfile.arkhe-runtime",
+          "kind": "dockerfile",
+          "sha256": "814924a04106a0c8c057fbaadd7fab78744ede0da6c17d28da0810e033f558d8",
+          "size_bytes": 794
+        }
+      ],
+      "smoke_test": {
+        "command": "python3 scripts/unified_release_packaging.py --smoke --family docker_compose",
+        "status": "PASS",
+        "checked_targets": [
+          "docker-compose.yml",
+          "packaging/core/deploy/compose.yaml",
+          "deploy/federation/docker-compose.yml",
+          "ops/runtime/Dockerfile",
+          "ops/mcp/Dockerfile",
+          "ops/health-agent/Dockerfile",
+          "packaging/core/deploy/Dockerfile",
+          "deploy/federation/Dockerfile.arkhe-runtime"
+        ]
+      }
+    },
+    {
+      "family": "api_http_grpc",
+      "display_name": "API HTTP (OpenAPI) e gRPC (Protobuf)",
+      "formats": [
+        "http-openapi",
+        "grpc-proto"
+      ],
+      "build_paths": [
+        "orchestration/arkhe-runtime/openapi.json",
+        "apps/arkhe-ask/openapi.json",
+        "apps/arkhe-custody/openapi.json",
+        "integrations/arkhe-python-runtime/openapi.json",
+        "integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto"
+      ],
+      "artifacts": [
+        {
+          "id": "runtime-openapi",
+          "path": "orchestration/arkhe-runtime/openapi.json",
+          "kind": "openapi-spec",
+          "sha256": "c8d15d29ab924abd26240e24dbcbe6e4ada90c9364e7d787f0f976febd5cb30e",
+          "size_bytes": 31687
+        },
+        {
+          "id": "arkhe-ask-openapi",
+          "path": "apps/arkhe-ask/openapi.json",
+          "kind": "openapi-spec",
+          "sha256": "e62d65a5e7cd6c35deb341a86875b854654bc52b5743dbed0c06566c4b546a72",
+          "size_bytes": 21845
+        },
+        {
+          "id": "arkhe-custody-openapi",
+          "path": "apps/arkhe-custody/openapi.json",
+          "kind": "openapi-spec",
+          "sha256": "a8e381df3aa8276a0d63d920d34783d211d1476da8f2fe558cda2b62d60c11ea",
+          "size_bytes": 23139
+        },
+        {
+          "id": "python-runtime-openapi",
+          "path": "integrations/arkhe-python-runtime/openapi.json",
+          "kind": "openapi-spec",
+          "sha256": "1713959bad165d2132d24bbc8ca1f420a2f74fd578886449bfa7cf3b3f61e895",
+          "size_bytes": 35071
+        },
+        {
+          "id": "federation-grpc-proto",
+          "path": "integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto",
+          "kind": "protobuf-grpc-contract",
+          "sha256": "da277adea818939bbd30512bc6cd78a7df3b0adb8ec82eb8b7c387c1d6ad7e41",
+          "size_bytes": 14410
+        }
+      ],
+      "smoke_test": {
+        "command": "python3 scripts/unified_release_packaging.py --smoke --family api_http_grpc",
+        "status": "PASS",
+        "checked_targets": [
+          "orchestration/arkhe-runtime/openapi.json",
+          "apps/arkhe-ask/openapi.json",
+          "apps/arkhe-custody/openapi.json",
+          "integrations/arkhe-python-runtime/openapi.json",
+          "integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto"
+        ]
+      }
+    },
+    {
+      "family": "mcp_server",
+      "display_name": "MCP Server (HTTP e stdio)",
+      "formats": [
+        "mcp-http",
+        "mcp-stdio"
+      ],
+      "build_paths": [
+        "integrations/mcp-server/package.json",
+        "integrations/mcp-server/src/index.js",
+        "integrations/verify-mcp/package.json",
+        "packaging/core/crates/arkhe-provenance-mcp/Cargo.toml"
+      ],
+      "artifacts": [
+        {
+          "id": "mcp-server-package",
+          "path": "integrations/mcp-server/package.json",
+          "kind": "npm-manifest",
+          "sha256": "e0fa94f26dd5035e331430c4bdddd3699d0deb6b84f05889d3c8c020d99e3f17",
+          "size_bytes": 182
+        },
+        {
+          "id": "mcp-server-entrypoint",
+          "path": "integrations/mcp-server/src/index.js",
+          "kind": "mcp-server-source",
+          "sha256": "b4d90f5fe35bfa96210b4f8e0700d84e1d8592c58e00022873d367e0c8363e91",
+          "size_bytes": 12520
+        },
+        {
+          "id": "verify-mcp-package",
+          "path": "integrations/verify-mcp/package.json",
+          "kind": "npm-manifest",
+          "sha256": "02ad697eb9558a90232e6cf4da8268327177712f498ab5c276eb0727c36df289",
+          "size_bytes": 434
+        },
+        {
+          "id": "provenance-mcp-crate",
+          "path": "packaging/core/crates/arkhe-provenance-mcp/Cargo.toml",
+          "kind": "cargo-manifest",
+          "sha256": "82bfb616f3b9591f7335e59760a02a568fcc7c93addc833115b01b71f1b0eacb",
+          "size_bytes": 1540
+        }
+      ],
+      "smoke_test": {
+        "command": "node --test integrations/mcp-server/tests/health.test.mjs",
+        "status": "PASS",
+        "checked_targets": [
+          "integrations/mcp-server/tests/health.test.mjs",
+          "integrations/verify-mcp/package.json",
+          "packaging/core/crates/arkhe-provenance-mcp/Cargo.toml"
+        ]
+      }
+    },
+    {
+      "family": "sdks",
+      "display_name": "SDKs (Rust, Python e TypeScript/Node)",
+      "formats": [
+        "rust-crate",
+        "python-pkg",
+        "npm-pkg"
+      ],
+      "build_paths": [
+        "packaging/core/sdk/arkhe_sdk.py",
+        "cognition/arkhe-cognition-sdk/Cargo.toml",
+        "orchestration/arkhe-runtime-client/Cargo.toml",
+        "python/arkhe-attestation/pyproject.toml",
+        "python/arkhe-native/pyproject.toml",
+        "packages/i18n-kit/package.json"
+      ],
+      "artifacts": [
+        {
+          "id": "core-python-sdk",
+          "path": "packaging/core/sdk/arkhe_sdk.py",
+          "kind": "python-sdk",
+          "sha256": "6b6253ca104b07adf785bf1d5e7cd070004f2cc80b94d775a9a179ca2c75a6b4",
+          "size_bytes": 10141
+        },
+        {
+          "id": "cognition-rust-sdk",
+          "path": "cognition/arkhe-cognition-sdk/Cargo.toml",
+          "kind": "rust-sdk",
+          "sha256": "b0b68392e58b5c03a8d0e87d8725462ed5740e763fd71cac5b1a16c52f4d4b9e",
+          "size_bytes": 334
+        },
+        {
+          "id": "runtime-client-rust-sdk",
+          "path": "orchestration/arkhe-runtime-client/Cargo.toml",
+          "kind": "rust-sdk",
+          "sha256": "2b40522fd9153109b4903fc177f512f9aae2a88786fa4978091ca4cc02d0e530",
+          "size_bytes": 583
+        },
+        {
+          "id": "attestation-python-sdk",
+          "path": "python/arkhe-attestation/pyproject.toml",
+          "kind": "python-sdk-manifest",
+          "sha256": "d7987ebbaf446aafeac271f3c23b752f59546079db05b90612e651e477eeecee",
+          "size_bytes": 591
+        },
+        {
+          "id": "native-python-sdk",
+          "path": "python/arkhe-native/pyproject.toml",
+          "kind": "python-sdk-manifest",
+          "sha256": "2e929c083715ffdad5a93c1d87a1ec871b8e75f5b268c6d3fb9da37f449c8a3f",
+          "size_bytes": 534
+        },
+        {
+          "id": "i18n-node-sdk",
+          "path": "packages/i18n-kit/package.json",
+          "kind": "npm-sdk-manifest",
+          "sha256": "37df6f90f74048dc5cd0cfb9d9dd042a303f35a38e9211a9d16fe9bd8754ac26",
+          "size_bytes": 1265
+        }
+      ],
+      "smoke_test": {
+        "command": "python3 scripts/unified_release_packaging.py --smoke --family sdks",
+        "status": "PASS",
+        "checked_targets": [
+          "packaging/core/sdk/arkhe_sdk.py",
+          "cognition/arkhe-cognition-sdk/Cargo.toml",
+          "orchestration/arkhe-runtime-client/Cargo.toml",
+          "python/arkhe-attestation/pyproject.toml",
+          "python/arkhe-native/pyproject.toml",
+          "packages/i18n-kit/package.json"
+        ]
+      }
+    }
+  ]
+}

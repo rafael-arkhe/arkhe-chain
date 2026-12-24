@@ -92,6 +92,8 @@ pub struct FederationConfig {
     pub emergent_policy_budget: EmergentPolicyBudget,
     pub seam_s7: Option<SeamS7PublisherConfig>,
     pub fleet_ood_reporter: Option<FleetOodReporterConfig>,
+    /// Budget global de SLA (ms) para revogação em cascata Seam S7 (padrão 500 ms federado; configurável para 100 ms físico).
+    pub cascade_revocation_sla_ms: u64,
 }
 
 /// Fail-closed errors returned when any layer of the federated pipeline rejects or fails.
@@ -134,6 +136,14 @@ pub enum FederationError {
     SeamS7PublicationFailed { reason: String },
     #[error("FAIL_CLOSED: Seam S7 cascade revocation failed: {reason}")]
     SeamS7RevocationFailed { reason: String },
+    #[error("FAIL_CLOSED: Seam S7 cascade revocation SLA exceeded (elapsed_ms={elapsed_ms}, sla_ms={sla_ms}, revoked={revoked_count}/{total_tokens}): {reason}")]
+    SeamS7RevocationSlaExceeded {
+        elapsed_ms: u64,
+        sla_ms: u64,
+        revoked_count: usize,
+        total_tokens: usize,
+        reason: String,
+    },
     #[error("FAIL_CLOSED: fleet OOD demotion hook report failed: {reason}")]
     FleetOodReportFailed { reason: String },
 }
@@ -165,6 +175,12 @@ pub const DEFAULT_FLEET_OOD_CONNECT_TIMEOUT_MS: u64 = 5_000;
 
 /// Timeout padrão de requisição HTTP (ms) do cliente JSON-RPC `FleetOodDemotionReporter`.
 pub const DEFAULT_FLEET_OOD_REQUEST_TIMEOUT_MS: u64 = 15_000;
+
+/// Budget padrão de SLA (ms) para revogação em cascata de tokens Seam S7 em modo federado.
+pub const DEFAULT_CASCADE_REVOCATION_SLA_MS: u64 = 500;
+
+/// Budget estrito de SLA (ms) para revogação em cascata de tokens Seam S7 em modo físico/humanoide.
+pub const PHYSICAL_CASCADE_REVOCATION_SLA_MS: u64 = 100;
 
 /// Configuração fail-closed do reporter L10 -> L8 (`AegisPolicyRegistry.reportFleetOodShift`)
 /// carregada a partir das variáveis de ambiente canônicas:
@@ -376,6 +392,11 @@ impl FederationConfig {
         }
         if let Some(ref fleet_ood) = self.fleet_ood_reporter {
             fleet_ood.validate()?;
+        }
+        if self.cascade_revocation_sla_ms == 0 {
+            return Err(FederationError::InvalidConfig(
+                "cascade_revocation_sla_ms deve ser maior que zero".into(),
+            ));
         }
         Ok(())
     }
@@ -601,6 +622,21 @@ impl FederationConfig {
 
         let seam_s7 = SeamS7PublisherConfig::from_env()?;
         let fleet_ood_reporter = FleetOodReporterConfig::from_env()?;
+        let cascade_revocation_sla_ms = match env::var("ARKHE_CASCADE_REVOCATION_SLA_MS") {
+            Ok(raw) if !raw.trim().is_empty() => {
+                let parsed = raw.trim().parse::<u64>().map_err(|e| {
+                    format!("FAIL_CLOSED: ARKHE_CASCADE_REVOCATION_SLA_MS inválido: {e}")
+                })?;
+                if parsed == 0 {
+                    return Err(
+                        "FAIL_CLOSED: ARKHE_CASCADE_REVOCATION_SLA_MS deve ser maior que zero"
+                            .into(),
+                    );
+                }
+                parsed
+            }
+            _ => DEFAULT_CASCADE_REVOCATION_SLA_MS,
+        };
         let quorum_n = regional_hubs.len();
         let cfg = Self {
             instance_id,
@@ -620,6 +656,7 @@ impl FederationConfig {
             emergent_policy_budget,
             seam_s7,
             fleet_ood_reporter,
+            cascade_revocation_sla_ms,
         };
         cfg.validate().map_err(|e| e.to_string())?;
         Ok(Some(cfg))
@@ -646,6 +683,7 @@ impl FederationError {
             Self::ReceiptVerificationFailed(_) => "RECEIPT_VERIFICATION_FAILED",
             Self::SeamS7PublicationFailed { .. } => "SEAM_S7_PUBLICATION_FAILED",
             Self::SeamS7RevocationFailed { .. } => "SEAM_S7_REVOCATION_FAILED",
+            Self::SeamS7RevocationSlaExceeded { .. } => "SEAM_S7_REVOCATION_SLA_EXCEEDED",
             Self::FleetOodReportFailed { .. } => "FLEET_OOD_REPORT_FAILED",
         }
     }

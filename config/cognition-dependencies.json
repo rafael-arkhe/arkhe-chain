@@ -2304,6 +2304,10 @@
     "source": "registry+https://github.com/rust-lang/crates.io-index",
     "version": "1.0.27"
   },
+  "unicode-normalization": {
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "version": "0.1.26"
+  },
   "unicode-segmentation": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
     "version": "1.14.0"
