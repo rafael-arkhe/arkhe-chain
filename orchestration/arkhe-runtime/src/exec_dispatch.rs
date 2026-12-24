@@ -1316,24 +1316,10 @@ struct ProviderHttpResponse {
     extra: BTreeMap<String, Value>,
 }
 
-fn validate_provider_url(url: &str, allow_loopback_http: bool) -> Result<(), String> {
-    let trimmed = url.trim();
-    if trimmed.starts_with("https://") {
-        let host = trimmed.trim_start_matches("https://");
-        if host.is_empty() || host.starts_with('/') {
-            return Err("provider endpoint_url must include a host".into());
-        }
-        return Ok(());
-    }
-    if allow_loopback_http
-        && (trimmed.starts_with("http://127.0.0.1:")
-            || trimmed.starts_with("http://localhost:")
-            || trimmed.starts_with("http://[::1]:"))
-    {
-        return Ok(());
-    }
-    Err("provider endpoint_url must use https://".into())
-}
+use arkhe_runtime_client::http_egress::{
+    build_hardened_http_client, read_http_body_bounded, validate_service_url_with_loopback,
+    MAX_HTTP_RESPONSE_BYTES,
+};
 
 /// Direct HTTP external provider client sending `Idempotency-Key` derived from
 /// `WorkIntent::operation_id()` and bearer credentials held on the host runtime.
@@ -1346,9 +1332,7 @@ impl HttpExternalProviderClient {
     /// Production constructor: enforces `https://`, non-empty provider IDs, and
     /// bearer tokens of at least 16 bytes.
     pub fn new(config: HttpExternalProviderConfig) -> Result<Self, String> {
-        let client = reqwest::Client::builder()
-            .build()
-            .map_err(|e| format!("failed to build external provider HTTP client: {e}"))?;
+        let client = build_hardened_http_client(None, "external provider")?;
         Self::new_with_client(config, client, false)
     }
 
@@ -1375,7 +1359,7 @@ impl HttpExternalProviderClient {
                     "external provider timeout_secs for action '{action}' must be between 1 and 120"
                 ));
             }
-            validate_provider_url(&ep.endpoint_url, allow_loopback_http)
+            validate_service_url_with_loopback(&ep.endpoint_url, allow_loopback_http)
                 .map_err(|e| format!("invalid endpoint_url for action '{action}': {e}"))?;
             if ep.bearer_token.trim().len() < 16 {
                 return Err(format!(
@@ -1436,7 +1420,9 @@ impl ExternalProviderClient for HttpExternalProviderClient {
             ));
         }
 
-        let parsed = resp.json::<ProviderHttpResponse>().await.map_err(|e| {
+        let body =
+            read_http_body_bounded(resp, MAX_HTTP_RESPONSE_BYTES, &endpoint.provider_id).await?;
+        let parsed = serde_json::from_slice::<ProviderHttpResponse>(&body).map_err(|e| {
             format!(
                 "invalid response JSON from external provider '{}': {e}",
                 endpoint.provider_id

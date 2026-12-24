@@ -736,7 +736,7 @@ async fn external_provider_client_enforces_shared_http_egress_controls() {
         let _ = axum::serve(listener, app).await;
     });
 
-    let make_exec = |path: &str| {
+    let make_client = |path: &str| {
         let mut providers = BTreeMap::new();
         providers.insert(
             "Publish".into(),
@@ -747,21 +747,35 @@ async fn external_provider_client_enforces_shared_http_egress_controls() {
                 timeout_secs: 5,
             },
         );
-        let client = HttpExternalProviderClient::new_with_client(
+        HttpExternalProviderClient::new_with_client(
             HttpExternalProviderConfig { providers },
             build_hardened_http_client(None, "external provider").unwrap(),
             true,
         )
-        .unwrap();
-        let store = Arc::new(WormGraph::new());
-        ExecAdapterCapabilityExecutor::default_with_store(store).with_provider(Arc::new(client))
+        .unwrap()
     };
 
-    let intent_redirect = sample_intent("alice", b"req-provider-redirect");
-    let redirect_err = make_exec("/redirect-302")
-        .execute(&intent_redirect)
-        .await
-        .expect_err("HTTP 302 no provedor externo deve ser rejeitado");
+    let sample_req = |op_suffix: &str| arkhe_runtime::exec_dispatch::ExternalProviderRequest {
+        intent_digest: "aa".repeat(32),
+        operation_id: format!("op-{op_suffix}"),
+        idempotency_key: format!("idem-{op_suffix}"),
+        requested_by: "alice".into(),
+        intent_type: "Publish".into(),
+        target: "bb".repeat(32),
+        parameters_digest: "cc".repeat(32),
+        analysis_digest: "dd".repeat(32),
+        source_digest: "ee".repeat(32),
+        output_digest: "ff".repeat(32),
+        invariant_id: "inv-test".into(),
+        module_id: "mod-test".into(),
+    };
+
+    let redirect_err = arkhe_runtime::exec_dispatch::ExternalProviderClient::dispatch(
+        &make_client("/redirect-302"),
+        &sample_req("redirect"),
+    )
+    .await
+    .expect_err("HTTP 302 no provedor externo deve ser rejeitado");
     assert!(
         redirect_err.contains("302"),
         "esperado erro HTTP 302, obtido: {redirect_err}"
@@ -769,11 +783,12 @@ async fn external_provider_client_enforces_shared_http_egress_controls() {
     assert_eq!(redirect_hits.load(Ordering::SeqCst), 0);
     assert!(!auth_leaked.load(Ordering::SeqCst));
 
-    let intent_oversized = sample_intent("alice", b"req-provider-oversized");
-    let oversized_err = make_exec("/oversized")
-        .execute(&intent_oversized)
-        .await
-        .expect_err("resposta > 2 MiB do provedor externo deve ser rejeitada");
+    let oversized_err = arkhe_runtime::exec_dispatch::ExternalProviderClient::dispatch(
+        &make_client("/oversized"),
+        &sample_req("oversized"),
+    )
+    .await
+    .expect_err("resposta > 2 MiB do provedor externo deve ser rejeitada");
     assert!(
         oversized_err.contains("exceeds maximum size limit"),
         "esperado erro de limite de tamanho, obtido: {oversized_err}"

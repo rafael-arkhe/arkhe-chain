@@ -14,8 +14,8 @@ use serde_json::json;
 use std::path::Path;
 use std::time::Duration;
 
-use crate::portable_wer::{build_hardened_http_client, read_http_body_bounded};
-pub use crate::portable_wer::{
+use arkhe_runtime_client::http_egress::{build_hardened_http_client, read_http_body_bounded};
+pub use arkhe_runtime_client::http_egress::{
     validate_service_url, DEFAULT_HTTP_CONNECT_TIMEOUT, MAX_HTTP_RESPONSE_BYTES,
 };
 
