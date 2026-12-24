@@ -4755,6 +4755,9 @@ def evaluate_generalization_gates(
             valid_manifest.generalization_hypothesis,
             strict_input.grokking_runs,
         )
+    effective_require_generalization = bool(
+        strict_input.require_generalization_gates or valid_manifest.is_pretraining
+    )
     return validate_generalization_promotion(
         valid_manifest,
         ood_score=strict_input.capability_profile.transfer.ood_score,
@@ -4766,7 +4769,7 @@ def evaluate_generalization_gates(
         recorded_at=recorded_at,
         auto_register_ood_failure=True,
         require_grokking_results=(
-            strict_input.require_generalization_gates or bool(strict_input.grokking_runs)
+            effective_require_generalization or bool(strict_input.grokking_runs)
         ),
         raise_on_failure=False,
     )
@@ -4965,6 +4968,7 @@ def evaluate_agi_battery(
     generalization_gate_report: GeneralizationGateReport | None = None
     if (
         evaluation_input.require_generalization_gates
+        or valid_manifest.is_pretraining
         or valid_manifest.generalization_hypothesis is not None
         or bool(evaluation_input.grokking_runs)
     ):

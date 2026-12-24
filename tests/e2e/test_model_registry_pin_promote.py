@@ -44,6 +44,7 @@ from arkhe_runtime.experiment_contract import (
     EnvironmentIdentity,
     ExperimentManifest,
     FrozenBpeTokenizerSpec,
+    GeneralizationGateReport,
     GeneralizationHypothesis,
     GrokkingFamilyRun,
     GrokkingPhasePoint,
@@ -215,6 +216,27 @@ def _make_valid_aaca_bundle_and_derivation(
     return card, gate_bundle, derivation.epistemic_state.value, derivation.derivation_digest
 
 
+def _make_valid_generalization_hypothesis(
+    experiment_id: str = "exp-f1-w3-1b-tokenizer",
+) -> GeneralizationHypothesis:
+    return GeneralizationHypothesis(
+        hypothesis_id="hyp-w3-1b-gen-001",
+        experiment_id=experiment_id,
+        architecture_family="transformer",
+        margin_bound=0.25,
+        norm_bound=12.0,
+        manifold_geometry="periodic_fourier_torus",
+        manifold_intrinsic_dim=4,
+        min_grokking_eval_accuracy=0.90,
+        max_ood_degradation=0.10,
+        preregistered_at=FIXED_NOW - 120,
+    )
+
+
+DEFAULT_GENERALIZATION_HYPOTHESIS = _make_valid_generalization_hypothesis()
+DEFAULT_GENERALIZATION_HYPOTHESIS_DIGEST = DEFAULT_GENERALIZATION_HYPOTHESIS.canonical_digest()
+
+
 def _make_valid_promotion_bundle(
     weights_sha256: str,
     *,
@@ -226,6 +248,8 @@ def _make_valid_promotion_bundle(
     derived_epistemic_state: str = AacaEpistemicState.EMPIRICALLY_TESTED.value,
     epistemic_derivation_digest: str = "f" * 64,
     expressivity_class: ExpressivityClass | str = ExpressivityClass.TC0,
+    generalization_hypothesis_digest: str | None = DEFAULT_GENERALIZATION_HYPOTHESIS_DIGEST,
+    generalization_gate_passed: bool = True,
 ) -> PretrainingPromotionBundle:
     card = (
         algorithm_card if algorithm_card is not None else _make_valid_neural_algorithm_card("A21")
@@ -246,6 +270,8 @@ def _make_valid_promotion_bundle(
         derived_epistemic_state=derived_epistemic_state,
         epistemic_derivation_digest=epistemic_derivation_digest,
         expressivity_class=expressivity_class,
+        generalization_hypothesis_digest=generalization_hypothesis_digest,
+        generalization_gate_passed=generalization_gate_passed,
         global_agi_validated=False,
     )
 
@@ -254,6 +280,7 @@ def _make_f1_pretraining_manifest(
     artifact_1b: PretrainingStageArtifact,
     *,
     tokenizer_frozen_sha256: str,
+    generalization_hypothesis: GeneralizationHypothesis | None = DEFAULT_GENERALIZATION_HYPOTHESIS,
 ) -> ExperimentManifest:
     fertility_draft = TokenizerFertilityReport(
         corpus_sha256="f" * 64,
@@ -360,6 +387,7 @@ def _make_f1_pretraining_manifest(
         pretraining_data_contract=data_contract,
         is_pretraining=True,
         pretraining_arch_contract=artifact_1b.arch_contract,
+        generalization_hypothesis=generalization_hypothesis,
         pin_id=artifact_1b.manifest.model_id,
     )
 
@@ -784,6 +812,8 @@ def test_fail_closed_promote_blocks_on_promotion_gate_failure_and_aliases() -> N
         derived_epistemic_state=aaca_state,
         epistemic_derivation_digest=aaca_deriv_digest,
         expressivity_class=ExpressivityClass.TC0,
+        generalization_hypothesis_digest=DEFAULT_GENERALIZATION_HYPOTHESIS_DIGEST,
+        generalization_gate_passed=True,
         global_agi_validated=False,
     )
     with pytest.raises(ModelRegistryLifecycleError) as exc_gate_ce:
@@ -1304,6 +1334,8 @@ def test_model_registry_promote_normalizes_negative_zero_weights_and_enforces_ex
         derived_epistemic_state=aaca_state,
         epistemic_derivation_digest=aaca_deriv_digest,
         expressivity_class=ExpressivityClass.TC0,
+        generalization_hypothesis_digest=DEFAULT_GENERALIZATION_HYPOTHESIS_DIGEST,
+        generalization_gate_passed=True,
         global_agi_validated=False,
     )
     bundle_pos_zero = replace(
@@ -2477,6 +2509,13 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
             assert exc_tok.value.reason == "tokenizer_digest_mismatch"
 
             # 3c. Promoção válida com bundle assinado e evidência OOD F6 aprovada -> promovido e resolvido
+            ft_gen_report = GeneralizationGateReport(
+                gen_g1_hypothesis_preregistered=True,
+                gen_g2_grokking_verified=True,
+                gen_g3_ood_evidence_compliant=True,
+                promotion_allowed=True,
+                hypothesis_digest=DEFAULT_GENERALIZATION_HYPOTHESIS_DIGEST,
+            )
             promo = registry.promote(
                 result.manifest.model_id,
                 promotion_bundle=result.promotion_bundle,
@@ -2488,6 +2527,7 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
                 algorithm_card=aaca_card,
                 gate_evidence_bundle=aaca_gate_bundle,
                 negative_benchmark_report=_make_valid_negative_benchmark_report(),
+                generalization_gate_report=ft_gen_report,
                 expected_dvc_manifest_sha256=dvc_manifest_sha256,
                 now=FIXED_NOW + 30,
             )
@@ -3583,6 +3623,7 @@ def test_promote_rejects_missing_generalization_hypothesis_or_failed_gen_gates()
     f1_without_hyp = _make_f1_pretraining_manifest(
         artifact_1b,
         tokenizer_frozen_sha256=TOKENIZER_DIGEST,
+        generalization_hypothesis=None,
     )
     hypothesis = GeneralizationHypothesis(
         hypothesis_id="hyp-gen-1b-001",
@@ -3724,7 +3765,8 @@ def test_promote_rejects_missing_generalization_hypothesis_or_failed_gen_gates()
             now=FIXED_NOW + 20,
         )
     assert (
-        exc_missing_bundle_hyp.value.reason == REASON_MISSING_GENERALIZATION_HYPOTHESIS_FOR_PROMOTION
+        exc_missing_bundle_hyp.value.reason
+        == REASON_MISSING_GENERALIZATION_HYPOTHESIS_FOR_PROMOTION
     )
 
     # 3. Divergência de digest entre f1_manifest.generalization_hypothesis e bundle -> bloqueado fail-closed
@@ -3832,4 +3874,3 @@ def test_promote_rejects_missing_generalization_hypothesis_or_failed_gen_gates()
     assert promo.generalization_hypothesis_digest == hypothesis_digest
     assert promo.generalization_gate_passed is True
     assert promo.global_agi_validated is False
-
