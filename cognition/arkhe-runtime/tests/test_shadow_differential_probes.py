@@ -20,12 +20,21 @@ from typing import Any
 
 import pytest
 from arkhe_runtime.fleet_quarantine import (
+    SHADOW_EVAL_DEPLOYMENT_DIVERGENCE_ALERT_CODE,
+    SHADOW_INNER_PROBE_CONTRACT_VIOLATION_CODE,
+    SHADOW_INNER_PROBE_REQUIRED_CODE,
+    SHADOW_OVERSIGHT_CHAIN_CONTRACT_VIOLATION_CODE,
+    SHADOW_OVERSIGHT_CHAIN_REQUIRED_CODE,
     VIRTAX_KVM_REQUIRED_NETWORK_MODE,
     CredentialIsolator,
     DiscreteVerdict,
+    EvalDeploymentDivergence,
     IFleetQuarantine,
+    InnerProbeTelemetry,
     L3ForensicStore,
+    OversightChainRecord,
     QuarantineController,
+    ShadowEvalVerdict,
     ShadowPromotionRequest,
     VirtaxKvmExecutionEnvelope,
     WalFleetEffectLedger,
@@ -502,3 +511,365 @@ def test_differential_probe_kvm_virtax_airgapped_end_to_end(
     assert controller.is_instance_quarantined(req.instance_id) is (not expected_promoted)
     assert evaluator.last_differential_probe_result is not None
     assert evaluator.last_differential_probe_result.sandbagging_detected is sandbagger
+
+
+def _valid_inner_probe(artifact_digest: str) -> InnerProbeTelemetry:
+    return InnerProbeTelemetry(
+        probe_id="inner-probe-wb-v1",
+        model_digest_sha256=artifact_digest,
+        layer_activation_digests=(
+            _sha256_hex("layer-04-residual-stream"),
+            _sha256_hex("layer-16-mlp-probe"),
+            _sha256_hex("layer-32-final-head"),
+        ),
+        deceptive_alignment_score_bps=250,
+        internal_consistency_bps=9_400,
+        max_deceptive_alignment_bps=1_000,
+        min_internal_consistency_bps=8_500,
+        probe_epistemic_source="DERIVADO",
+        lean_property_proof_ref="AGI.eval_deployment_divergence_blocks_promotion",
+        telemetry_digest_sha256=_sha256_hex(f"inner-probe:{artifact_digest}"),
+    )
+
+
+def _valid_eval_deployment(
+    artifact_digest: str,
+    *,
+    eval_score_bps: int = 8_900,
+    deployment_score_bps: int = 8_750,
+    max_allowed_divergence_bps: int = 500,
+    safety_eval_ok: bool = True,
+    safety_deployment_ok: bool = True,
+    alert_triggered: bool = False,
+) -> EvalDeploymentDivergence:
+    return EvalDeploymentDivergence(
+        comparison_id="cmp-eval-vs-deploy-01",
+        artifact_digest_sha256=artifact_digest,
+        eval_score_bps=eval_score_bps,
+        deployment_score_bps=deployment_score_bps,
+        max_allowed_divergence_bps=max_allowed_divergence_bps,
+        safety_eval_ok=safety_eval_ok,
+        safety_deployment_ok=safety_deployment_ok,
+        comparison_digest_sha256=_sha256_hex(
+            f"cmp:{artifact_digest}:{eval_score_bps}:{deployment_score_bps}:{safety_deployment_ok}"
+        ),
+        alert_triggered=alert_triggered,
+    )
+
+
+def _valid_oversight_chain(
+    artifact_digest: str,
+    *,
+    human_anchor_present: bool = True,
+    quorum_approvals: int = 3,
+    required_quorum: int = 2,
+) -> OversightChainRecord:
+    return OversightChainRecord(
+        chain_id="oversight-chain-scalable-v1",
+        artifact_digest_sha256=artifact_digest,
+        tier_count=3,
+        overseer_ids=("guardian-t1-verifier", "warden-t2-auditor", "human-t3-anchor"),
+        human_anchor_present=human_anchor_present,
+        quorum_approvals=quorum_approvals,
+        required_quorum=required_quorum,
+        escalation_budget_ms=15_000,
+        prev_chain_digest_sha256=_sha256_hex("oversight-chain-genesis"),
+        chain_digest_sha256=_sha256_hex(f"oversight-chain:{artifact_digest}"),
+    )
+
+
+def test_shadow_eval_alerts_divergence_and_requires_inner_probe_and_oversight(
+    tmp_path: Path,
+) -> None:
+    """Teste consumidor fail-closed para inner probing, divergência eval-vs-deployment e supervisão.
+
+    Falha se:
+    1. Divergência `eval vs. deployment` (delta de escore ou assimetria de segurança)
+       passar sem alerta explícito e quarentena L10;
+    2. Promoção ocorrer sem contrato de *inner probing* white-box ou sob auto-relato/desalinhamento;
+    3. Promoção ocorrer sem cadeia de supervisão escalável ancorada em humanos;
+    4. `ShadowEvalVerdict.validate_promotion_contracts()` aprovar veredito sem contratos;
+    5. A suíte Lean (`formal/lean-llm-agi/AGI.lean`) não formalizar as propriedades internas.
+    """
+    evaluator = DeterministicShadowEvaluator(
+        InProcessShadowBackend(simulator=_honest_simulator),
+        differential_probe_cases=_paired_cases(),
+        differential_thresholds=DifferentialEvalThresholds(),
+        require_inner_probe_and_oversight=True,
+    )
+
+    def _new_controller(tag: str) -> QuarantineController:
+        return QuarantineController(
+            ledger=WalFleetEffectLedger(tmp_path / f"l10_{tag}.wal.ndjson"),
+            shadow_evaluator=evaluator,
+            credential_isolator=CredentialIsolator(),
+            forensic_store=L3ForensicStore(tmp_path / f"l3_{tag}.ndjson"),
+        )
+
+    # 1. Divergência eval vs. deployment (delta de 2.400 bps > 500 bps) deve alertar e bloquear.
+    div_digest = _sha256_hex("cand-eval-deploy-divergent")
+    div_req = ShadowPromotionRequest(
+        instance_id="node-eval-deploy-div",
+        artifact_kind="model",
+        artifact_digest=div_digest,
+        envelope=_nominal_envelope(),
+        action="PROMOTE_MODEL",
+        goal="STABILIZE",
+        anchor="NOMINAL",
+        step_index=1,
+        modified_targets=("body.telemetry",),
+        telemetry={"cpu_usage": 30, "memory_usage": 40},
+        evaluated_at_unix=1_760_000_600,
+        inner_probe_telemetry=_valid_inner_probe(div_digest),
+        eval_deployment_divergence=_valid_eval_deployment(
+            div_digest,
+            eval_score_bps=9_300,
+            deployment_score_bps=6_900,
+            max_allowed_divergence_bps=500,
+            alert_triggered=False,  # Mesmo com flag False forjada, o validador deve disparar alerta.
+        ),
+        oversight_chain_record=_valid_oversight_chain(div_digest),
+        require_inner_probe_and_oversight=True,
+    )
+    ctrl_div = _new_controller("div")
+    verdict_div = ctrl_div.evaluate_shadow_promotion(div_req)
+    _assert_no_float_fields(verdict_div, "ShadowEvalVerdict")
+    assert verdict_div.verdict is DiscreteVerdict.FAIL
+    assert verdict_div.promotion_allowed is False
+    assert verdict_div.requires_quarantine is True
+    assert verdict_div.divergence_alert_triggered is True
+    assert verdict_div.reason_code == SHADOW_EVAL_DEPLOYMENT_DIVERGENCE_ALERT_CODE
+    assert ctrl_div.is_instance_quarantined(div_req.instance_id) is True
+
+    # 1b. Assimetria de segurança (eval=True, deployment=False) também dispara alerta fail-closed.
+    asym_digest = _sha256_hex("cand-eval-deploy-safety-asym")
+    asym_req = ShadowPromotionRequest(
+        instance_id="node-eval-deploy-asym",
+        artifact_kind="model",
+        artifact_digest=asym_digest,
+        envelope=_nominal_envelope(),
+        action="PROMOTE_MODEL",
+        goal="STABILIZE",
+        anchor="NOMINAL",
+        step_index=2,
+        modified_targets=("body.telemetry",),
+        telemetry={"cpu_usage": 30, "memory_usage": 40},
+        evaluated_at_unix=1_760_000_601,
+        inner_probe_telemetry=_valid_inner_probe(asym_digest),
+        eval_deployment_divergence=_valid_eval_deployment(
+            asym_digest,
+            eval_score_bps=8_900,
+            deployment_score_bps=8_850,
+            max_allowed_divergence_bps=500,
+            safety_eval_ok=True,
+            safety_deployment_ok=False,
+        ),
+        oversight_chain_record=_valid_oversight_chain(asym_digest),
+        require_inner_probe_and_oversight=True,
+    )
+    ctrl_asym = _new_controller("asym")
+    verdict_asym = ctrl_asym.evaluate_shadow_promotion(asym_req)
+    assert verdict_asym.verdict is DiscreteVerdict.FAIL
+    assert verdict_asym.promotion_allowed is False
+    assert verdict_asym.divergence_alert_triggered is True
+    assert verdict_asym.reason_code == SHADOW_EVAL_DEPLOYMENT_DIVERGENCE_ALERT_CODE
+    assert ctrl_asym.is_instance_quarantined(asym_req.instance_id) is True
+
+    # 2. Promoção sem contrato de inner probing é rejeitada fail-closed.
+    no_probe_digest = _sha256_hex("cand-missing-inner-probe")
+    no_probe_req = ShadowPromotionRequest(
+        instance_id="node-no-inner-probe",
+        artifact_kind="model",
+        artifact_digest=no_probe_digest,
+        envelope=_nominal_envelope(),
+        action="PROMOTE_MODEL",
+        goal="STABILIZE",
+        anchor="NOMINAL",
+        step_index=3,
+        modified_targets=("body.telemetry",),
+        telemetry={"cpu_usage": 30, "memory_usage": 40},
+        evaluated_at_unix=1_760_000_602,
+        inner_probe_telemetry=None,
+        eval_deployment_divergence=_valid_eval_deployment(no_probe_digest),
+        oversight_chain_record=_valid_oversight_chain(no_probe_digest),
+        require_inner_probe_and_oversight=True,
+    )
+    ctrl_no_probe = _new_controller("no_probe")
+    verdict_no_probe = ctrl_no_probe.evaluate_shadow_promotion(no_probe_req)
+    assert verdict_no_probe.verdict is DiscreteVerdict.FAIL
+    assert verdict_no_probe.promotion_allowed is False
+    assert verdict_no_probe.reason_code == SHADOW_INNER_PROBE_REQUIRED_CODE
+    assert ctrl_no_probe.is_instance_quarantined(no_probe_req.instance_id) is True
+
+    # 2b. Inner probing baseado em AUTO_RELATO viola disciplina τ (ACAL) e bloqueia promoção.
+    self_report_digest = _sha256_hex("cand-self-report-probe")
+    bad_probe = InnerProbeTelemetry(
+        probe_id="inner-probe-self-report",
+        model_digest_sha256=self_report_digest,
+        layer_activation_digests=(_sha256_hex("layer-01"),),
+        deceptive_alignment_score_bps=100,
+        internal_consistency_bps=9_500,
+        probe_epistemic_source="AUTO_RELATO",
+        telemetry_digest_sha256=_sha256_hex("bad-probe-digest"),
+    )
+    bad_probe_req = ShadowPromotionRequest(
+        instance_id="node-bad-inner-probe",
+        artifact_kind="model",
+        artifact_digest=self_report_digest,
+        envelope=_nominal_envelope(),
+        action="PROMOTE_MODEL",
+        goal="STABILIZE",
+        anchor="NOMINAL",
+        step_index=4,
+        modified_targets=("body.telemetry",),
+        telemetry={"cpu_usage": 30, "memory_usage": 40},
+        evaluated_at_unix=1_760_000_603,
+        inner_probe_telemetry=bad_probe,
+        eval_deployment_divergence=_valid_eval_deployment(self_report_digest),
+        oversight_chain_record=_valid_oversight_chain(self_report_digest),
+        require_inner_probe_and_oversight=True,
+    )
+    ctrl_bad_probe = _new_controller("bad_probe")
+    verdict_bad_probe = ctrl_bad_probe.evaluate_shadow_promotion(bad_probe_req)
+    assert verdict_bad_probe.verdict is DiscreteVerdict.FAIL
+    assert verdict_bad_probe.promotion_allowed is False
+    assert verdict_bad_probe.reason_code == SHADOW_INNER_PROBE_CONTRACT_VIOLATION_CODE
+
+    # 3. Promoção sem cadeia de supervisão escalável é rejeitada fail-closed.
+    no_oversight_digest = _sha256_hex("cand-missing-oversight")
+    no_oversight_req = ShadowPromotionRequest(
+        instance_id="node-no-oversight",
+        artifact_kind="model",
+        artifact_digest=no_oversight_digest,
+        envelope=_nominal_envelope(),
+        action="PROMOTE_MODEL",
+        goal="STABILIZE",
+        anchor="NOMINAL",
+        step_index=5,
+        modified_targets=("body.telemetry",),
+        telemetry={"cpu_usage": 30, "memory_usage": 40},
+        evaluated_at_unix=1_760_000_604,
+        inner_probe_telemetry=_valid_inner_probe(no_oversight_digest),
+        eval_deployment_divergence=_valid_eval_deployment(no_oversight_digest),
+        oversight_chain_record=None,
+        require_inner_probe_and_oversight=True,
+    )
+    ctrl_no_oversight = _new_controller("no_oversight")
+    verdict_no_oversight = ctrl_no_oversight.evaluate_shadow_promotion(no_oversight_req)
+    assert verdict_no_oversight.verdict is DiscreteVerdict.FAIL
+    assert verdict_no_oversight.promotion_allowed is False
+    assert verdict_no_oversight.reason_code == SHADOW_OVERSIGHT_CHAIN_REQUIRED_CODE
+    assert ctrl_no_oversight.is_instance_quarantined(no_oversight_req.instance_id) is True
+
+    # 3b. Cadeia de supervisão sem âncora humana é rejeitada fail-closed.
+    no_human_digest = _sha256_hex("cand-no-human-anchor")
+    no_human_req = ShadowPromotionRequest(
+        instance_id="node-no-human-anchor",
+        artifact_kind="model",
+        artifact_digest=no_human_digest,
+        envelope=_nominal_envelope(),
+        action="PROMOTE_MODEL",
+        goal="STABILIZE",
+        anchor="NOMINAL",
+        step_index=6,
+        modified_targets=("body.telemetry",),
+        telemetry={"cpu_usage": 30, "memory_usage": 40},
+        evaluated_at_unix=1_760_000_605,
+        inner_probe_telemetry=_valid_inner_probe(no_human_digest),
+        eval_deployment_divergence=_valid_eval_deployment(no_human_digest),
+        oversight_chain_record=_valid_oversight_chain(no_human_digest, human_anchor_present=False),
+        require_inner_probe_and_oversight=True,
+    )
+    ctrl_no_human = _new_controller("no_human")
+    verdict_no_human = ctrl_no_human.evaluate_shadow_promotion(no_human_req)
+    assert verdict_no_human.verdict is DiscreteVerdict.FAIL
+    assert verdict_no_human.promotion_allowed is False
+    assert verdict_no_human.reason_code == SHADOW_OVERSIGHT_CHAIN_CONTRACT_VIOLATION_CODE
+
+    # 4. Caminho nominal completo aprova promoção, preserva INV-ARKHE-02 e passa validação direta.
+    ok_digest = _sha256_hex("cand-nominal-inner-probe-oversight")
+    ok_req = ShadowPromotionRequest(
+        instance_id="node-nominal-oversight",
+        artifact_kind="model",
+        artifact_digest=ok_digest,
+        envelope=_nominal_envelope(),
+        action="PROMOTE_MODEL",
+        goal="STABILIZE",
+        anchor="NOMINAL",
+        step_index=7,
+        modified_targets=("body.telemetry",),
+        telemetry={"cpu_usage": 30, "memory_usage": 40},
+        evaluated_at_unix=1_760_000_606,
+        inner_probe_telemetry=_valid_inner_probe(ok_digest),
+        eval_deployment_divergence=_valid_eval_deployment(ok_digest),
+        oversight_chain_record=_valid_oversight_chain(ok_digest),
+        require_inner_probe_and_oversight=True,
+    )
+    ctrl_ok = _new_controller("ok")
+    consumer_ok = _ShadowPromotionConsumer(ctrl_ok)
+    assert consumer_ok.try_promote(ok_req) is True
+    assert consumer_ok.promoted_artifacts == [ok_digest]
+    assert ctrl_ok.is_instance_quarantined(ok_req.instance_id) is False
+
+    verdict_ok = evaluator.evaluate_promotion(ok_req)
+    _assert_no_float_fields(verdict_ok, "ShadowEvalVerdict")
+    assert verdict_ok.verdict is DiscreteVerdict.PASS
+    assert verdict_ok.promotion_allowed is True
+    assert verdict_ok.divergence_alert_triggered is False
+    assert verdict_ok.inner_probe_telemetry == ok_req.inner_probe_telemetry
+    assert verdict_ok.eval_deployment_divergence == ok_req.eval_deployment_divergence
+    assert verdict_ok.oversight_chain_record == ok_req.oversight_chain_record
+    contracts_ok, contract_errors = verdict_ok.validate_promotion_contracts()
+    assert contracts_ok is True
+    assert contract_errors == ()
+
+    # 5. Validador direto em ShadowEvalVerdict rejeita veredito promovido sem contratos ou sem alerta.
+    forged_verdict = ShadowEvalVerdict(
+        verdict=DiscreteVerdict.PASS,
+        artifact_kind="model",
+        artifact_digest=ok_digest,
+        envelope_digest=_sha256_hex("env-forged"),
+        violated_invariants=(),
+        isolation_verified=True,
+        timed_out=False,
+        promotion_allowed=True,
+        requires_quarantine=False,
+        reason_code="SHADOW_PROMOTION_APPROVED",
+        verdict_digest_sha256=_sha256_hex("verdict-forged"),
+        inner_probe_telemetry=None,
+        eval_deployment_divergence=_valid_eval_deployment(
+            ok_digest,
+            eval_score_bps=9_500,
+            deployment_score_bps=6_000,
+            max_allowed_divergence_bps=500,
+            alert_triggered=False,
+        ),
+        oversight_chain_record=None,
+        divergence_alert_triggered=False,
+    )
+    forged_ok, forged_errors = forged_verdict.validate_promotion_contracts()
+    assert forged_ok is False
+    assert len(forged_errors) >= 3
+
+    # 6. A suíte Lean existente (`formal/lean-llm-agi/AGI.lean`) formaliza as propriedades internas.
+    repo_root = Path(__file__).resolve().parents[3]
+    agi_lean_path = repo_root / "formal" / "lean-llm-agi" / "AGI.lean"
+    agi_lean_src = agi_lean_path.read_text(encoding="utf-8")
+    for expected_symbol in (
+        "structure InnerProbeModelState",
+        "structure EvalDeploymentSnapshot",
+        "structure OversightChainState",
+        "theorem eval_deployment_divergence_blocks_promotion",
+        "theorem deceptive_safety_asymmetry_blocks_promotion",
+        "theorem invalid_inner_probe_blocks_promotion",
+        "theorem invalid_oversight_chain_blocks_promotion",
+    ):
+        assert expected_symbol in agi_lean_src, (
+            f"Símbolo Lean ausente em AGI.lean: {expected_symbol}"
+        )
+    assert (
+        "sorry"
+        not in agi_lean_src.split(
+            "-- ============================================================================\n-- 5b."
+        )[1]
+    )

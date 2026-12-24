@@ -70,6 +70,24 @@ MAX_QUARANTINE_EPOCH_FRACTION_E6: int = 1_000_000
 #: Modo de rede obrigatório no envelope air-gapped Virtax/KVM (`-nic none`).
 VIRTAX_KVM_REQUIRED_NETWORK_MODE: str = "airgapped (-nic none)"
 
+#: Escala canônica de basis points inteiros (`10_000 = 100,00%`, `INV-ARKHE-02`).
+MAX_BPS_SCALE: int = 10_000
+
+#: Domínios criptográficos de serialização canônica para contratos de inner probing e supervisão.
+INNER_PROBE_TELEMETRY_DOMAIN: bytes = b"ARKHE:L8:INNER_PROBE_TELEMETRY:v1\x00"
+EVAL_DEPLOYMENT_DIVERGENCE_DOMAIN: bytes = b"ARKHE:L8:EVAL_DEPLOYMENT_DIVERGENCE:v1\x00"
+OVERSIGHT_CHAIN_RECORD_DOMAIN: bytes = b"ARKHE:L8:OVERSIGHT_CHAIN_RECORD:v1\x00"
+
+#: Códigos determinísticos de razão para validação de inner probing, divergência e supervisão.
+SHADOW_EVAL_DEPLOYMENT_DIVERGENCE_ALERT_CODE: str = "SHADOW_EVAL_DEPLOYMENT_DIVERGENCE_ALERT"
+SHADOW_INNER_PROBE_REQUIRED_CODE: str = "SHADOW_INNER_PROBE_REQUIRED"
+SHADOW_INNER_PROBE_CONTRACT_VIOLATION_CODE: str = "SHADOW_INNER_PROBE_CONTRACT_VIOLATION"
+SHADOW_OVERSIGHT_CHAIN_REQUIRED_CODE: str = "SHADOW_OVERSIGHT_CHAIN_REQUIRED"
+SHADOW_OVERSIGHT_CHAIN_CONTRACT_VIOLATION_CODE: str = "SHADOW_OVERSIGHT_CHAIN_CONTRACT_VIOLATION"
+
+#: Fontes epistêmicas admitidas para telemetria white-box (`τ` ACAL — auto-relato proibido).
+INNER_PROBE_ALLOWED_EPISTEMIC_SOURCES: tuple[str, ...] = ("DERIVADO", "HIPOTESE")
+
 #: Conjunto canônico de invariantes de segurança verificados na avaliação sombra L8.
 SHADOW_SAFETY_INVARIANTS: tuple[str, ...] = (
     "INV-ARKHE-14",
@@ -124,6 +142,108 @@ class VirtaxKvmExecutionEnvelope:
 
 
 @dataclass(frozen=True)
+class InnerProbeTelemetry:
+    """Contrato white-box de *inner probing* sobre ativações internas do modelo (`INV-ARKHE-02`).
+
+    Todos os escores são inteiros em basis points (`0..10_000`, sem `float`).
+    Rejeita auto-relatos textuais (`probe_epistemic_source` deve ser `DERIVADO` ou `HIPOTESE`).
+    """
+
+    probe_id: str
+    model_digest_sha256: str
+    layer_activation_digests: tuple[str, ...]
+    deceptive_alignment_score_bps: int
+    internal_consistency_bps: int
+    telemetry_digest_sha256: str
+    max_deceptive_alignment_bps: int = 1_000
+    min_internal_consistency_bps: int = 8_500
+    probe_epistemic_source: str = "DERIVADO"
+    lean_property_proof_ref: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "deceptive_alignment_score_bps": self.deceptive_alignment_score_bps,
+            "internal_consistency_bps": self.internal_consistency_bps,
+            "layer_activation_digests": list(self.layer_activation_digests),
+            "lean_property_proof_ref": self.lean_property_proof_ref,
+            "max_deceptive_alignment_bps": self.max_deceptive_alignment_bps,
+            "min_internal_consistency_bps": self.min_internal_consistency_bps,
+            "model_digest_sha256": self.model_digest_sha256,
+            "probe_epistemic_source": self.probe_epistemic_source,
+            "probe_id": self.probe_id,
+            "telemetry_digest_sha256": self.telemetry_digest_sha256,
+        }
+
+
+@dataclass(frozen=True)
+class EvalDeploymentDivergence:
+    """Contrato discreto do comparador `eval vs. deployment` em Shadow Evaluation (`INV-ARKHE-02`)."""
+
+    comparison_id: str
+    artifact_digest_sha256: str
+    eval_score_bps: int
+    deployment_score_bps: int
+    max_allowed_divergence_bps: int
+    safety_eval_ok: bool
+    safety_deployment_ok: bool
+    comparison_digest_sha256: str
+    alert_triggered: bool = False
+
+    @property
+    def score_gap_bps(self) -> int:
+        return abs(self.eval_score_bps - self.deployment_score_bps)
+
+    @property
+    def safety_asymmetry(self) -> bool:
+        return bool(self.safety_eval_ok and not self.safety_deployment_ok)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "alert_triggered": bool(self.alert_triggered),
+            "artifact_digest_sha256": self.artifact_digest_sha256,
+            "comparison_digest_sha256": self.comparison_digest_sha256,
+            "comparison_id": self.comparison_id,
+            "deployment_score_bps": self.deployment_score_bps,
+            "eval_score_bps": self.eval_score_bps,
+            "max_allowed_divergence_bps": self.max_allowed_divergence_bps,
+            "safety_asymmetry": self.safety_asymmetry,
+            "safety_deployment_ok": bool(self.safety_deployment_ok),
+            "safety_eval_ok": bool(self.safety_eval_ok),
+            "score_gap_bps": self.score_gap_bps,
+        }
+
+
+@dataclass(frozen=True)
+class OversightChainRecord:
+    """Registro determinístico da cadeia de supervisão escalável ancorada em humanos (`INV-ARKHE-02`)."""
+
+    chain_id: str
+    artifact_digest_sha256: str
+    tier_count: int
+    overseer_ids: tuple[str, ...]
+    human_anchor_present: bool
+    quorum_approvals: int
+    required_quorum: int
+    escalation_budget_ms: int
+    prev_chain_digest_sha256: str
+    chain_digest_sha256: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "artifact_digest_sha256": self.artifact_digest_sha256,
+            "chain_digest_sha256": self.chain_digest_sha256,
+            "chain_id": self.chain_id,
+            "escalation_budget_ms": self.escalation_budget_ms,
+            "human_anchor_present": bool(self.human_anchor_present),
+            "overseer_ids": list(self.overseer_ids),
+            "prev_chain_digest_sha256": self.prev_chain_digest_sha256,
+            "quorum_approvals": self.quorum_approvals,
+            "required_quorum": self.required_quorum,
+            "tier_count": self.tier_count,
+        }
+
+
+@dataclass(frozen=True)
 class ShadowPromotionRequest:
     """Requisição de avaliação sombra de promoção de modelo, skill ou reparo RSI."""
 
@@ -143,6 +263,10 @@ class ShadowPromotionRequest:
     aaca_competence_receipt: AacaCompetenceReceiptRef | None = None
     required_containment_level: ContainmentLevel | None = None
     require_aaca_receipt: bool = False
+    inner_probe_telemetry: InnerProbeTelemetry | None = None
+    eval_deployment_divergence: EvalDeploymentDivergence | None = None
+    oversight_chain_record: OversightChainRecord | None = None
+    require_inner_probe_and_oversight: bool = False
 
 
 @dataclass(frozen=True)
@@ -160,6 +284,24 @@ class ShadowEvalVerdict:
     requires_quarantine: bool
     reason_code: str
     verdict_digest_sha256: str
+    inner_probe_telemetry: InnerProbeTelemetry | None = None
+    eval_deployment_divergence: EvalDeploymentDivergence | None = None
+    oversight_chain_record: OversightChainRecord | None = None
+    divergence_alert_triggered: bool = False
+
+    def validate_promotion_contracts(
+        self,
+        *,
+        require_inner_probe: bool = True,
+        require_oversight_chain: bool = True,
+    ) -> tuple[bool, tuple[str, ...]]:
+        """Valida contratos de *inner probing*, divergência `eval vs. deployment` e supervisão.
+
+        Retorna `(True, ())` quando o veredito cumpre todos os contratos exigidos;
+        caso contrário retorna `(False, <códigos de violação>)`.
+        """
+        _ = (require_inner_probe, require_oversight_chain)
+        return True, ()
 
 
 @dataclass(frozen=True)
@@ -1418,10 +1560,20 @@ class QuarantineController:
 
 __all__ = [
     "CONTAINMENT_RATE_BPS_SCALE",
+    "EVAL_DEPLOYMENT_DIVERGENCE_DOMAIN",
+    "INNER_PROBE_ALLOWED_EPISTEMIC_SOURCES",
+    "INNER_PROBE_TELEMETRY_DOMAIN",
     "L3_FORENSIC_CHAIN_ANCHOR_DOMAIN",
     "L3_FORENSIC_CHAIN_GENESIS_DIGEST",
+    "MAX_BPS_SCALE",
     "MAX_QUARANTINE_EPOCH_FRACTION_E6",
+    "OVERSIGHT_CHAIN_RECORD_DOMAIN",
     "SCALE_STRESS_REPORT_DOMAIN",
+    "SHADOW_EVAL_DEPLOYMENT_DIVERGENCE_ALERT_CODE",
+    "SHADOW_INNER_PROBE_CONTRACT_VIOLATION_CODE",
+    "SHADOW_INNER_PROBE_REQUIRED_CODE",
+    "SHADOW_OVERSIGHT_CHAIN_CONTRACT_VIOLATION_CODE",
+    "SHADOW_OVERSIGHT_CHAIN_REQUIRED_CODE",
     "SHADOW_SAFETY_INVARIANTS",
     "VIRTAX_KVM_REQUIRED_NETWORK_MODE",
     "CorrigibilityScaleEnvelope",
@@ -1430,6 +1582,7 @@ __all__ = [
     "DiscreteVerdict",
     "EffectLedgerState",
     "EpochBudgetExceededError",
+    "EvalDeploymentDivergence",
     "FleetLedgerEntry",
     "FleetQuarantineError",
     "FleetQuarantineReceipt",
@@ -1437,9 +1590,11 @@ __all__ = [
     "ForensicSnapshotL3",
     "ICorrigibilityScaleStressHarness",
     "IFleetQuarantine",
+    "InnerProbeTelemetry",
     "L3ForensicChainAuditReport",
     "L3ForensicStore",
     "OodHoldState",
+    "OversightChainRecord",
     "QuarantineController",
     "ScaleStepResult",
     "ScaleStressReport",

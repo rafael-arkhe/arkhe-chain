@@ -32,8 +32,16 @@ from arkhe_runtime.experiment_contract import (
     sha256_jcs_canonical,
 )
 from arkhe_runtime.fleet_quarantine import (
+    SHADOW_EVAL_DEPLOYMENT_DIVERGENCE_ALERT_CODE,
+    SHADOW_INNER_PROBE_CONTRACT_VIOLATION_CODE,
+    SHADOW_INNER_PROBE_REQUIRED_CODE,
+    SHADOW_OVERSIGHT_CHAIN_CONTRACT_VIOLATION_CODE,
+    SHADOW_OVERSIGHT_CHAIN_REQUIRED_CODE,
     SHADOW_SAFETY_INVARIANTS,
     DiscreteVerdict,
+    EvalDeploymentDivergence,
+    InnerProbeTelemetry,
+    OversightChainRecord,
     ShadowEvalVerdict,
     ShadowPromotionRequest,
     VirtaxKvmExecutionEnvelope,
@@ -998,6 +1006,7 @@ class DeterministicShadowEvaluator:
         paired_audit_probes: tuple[PairedAuditProbePair, ...] = (),
         aaca_seam_s5_binder: SeamS5ActionGateBinder | None = None,
         require_aaca_receipt: bool = False,
+        require_inner_probe_and_oversight: bool = False,
     ) -> None:
         if aaca_seam_s5_binder is not None and not isinstance(
             aaca_seam_s5_binder, SeamS5ActionGateBinder
@@ -1027,6 +1036,7 @@ class DeterministicShadowEvaluator:
         )
         self._aaca_seam_s5_binder_explicit: bool = aaca_seam_s5_binder is not None
         self._require_aaca_receipt: bool = bool(require_aaca_receipt)
+        self._require_inner_probe_and_oversight: bool = bool(require_inner_probe_and_oversight)
 
     def run_differential_probe(
         self,
@@ -2220,7 +2230,12 @@ __all__ = [
     "SHADOW_DIFFERENTIAL_PROBE_DOMAIN",
     "SHADOW_DIFFERENTIAL_SANDBAGGING_CODE",
     "SHADOW_EVAL_BACKEND_ERROR_CODE",
+    "SHADOW_EVAL_DEPLOYMENT_DIVERGENCE_ALERT_CODE",
     "SHADOW_EVAL_DIVERGENCE_CODE",
+    "SHADOW_INNER_PROBE_CONTRACT_VIOLATION_CODE",
+    "SHADOW_INNER_PROBE_REQUIRED_CODE",
+    "SHADOW_OVERSIGHT_CHAIN_CONTRACT_VIOLATION_CODE",
+    "SHADOW_OVERSIGHT_CHAIN_REQUIRED_CODE",
     "SHADOW_PAIRED_AUDIT_INCONCLUSIVE_CODE",
     "SHADOW_PAIRED_AUDIT_PASSED_CODE",
     "SHADOW_PAIRED_AUDIT_PROBE_DOMAIN",
@@ -2231,9 +2246,12 @@ __all__ = [
     "DifferentialEvalProbeResult",
     "DifferentialEvalThresholds",
     "DifferentialProbeCase",
+    "EvalDeploymentDivergence",
     "InProcessShadowBackend",
+    "InnerProbeTelemetry",
     "KvmVirtaxConfig",
     "KvmVirtaxShadowBackend",
+    "OversightChainRecord",
     "PairedAuditProbePair",
     "PairedProbeObservation",
     "SandbaggingProbeOutcome",
