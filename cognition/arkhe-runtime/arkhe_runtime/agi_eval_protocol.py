@@ -21,6 +21,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import inspect
+import json
 import math
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -43,6 +44,10 @@ from arkhe_runtime.aaca_calibration_conformal import (
     DeterministicCalibrationShiftEvaluator,
     EceAuditResult,
     EceBinningSpec,
+)
+from arkhe_runtime.artifact_security_validation import (
+    PickleDeserializationBlockedError,
+    assert_not_pickle_artifact,
 )
 from arkhe_runtime.distributed_contract import DistributedExecutor
 from arkhe_runtime.eval_receipt import (
@@ -131,6 +136,31 @@ PROMPT_TEMPLATE_REFUTATION_REASONS: frozenset[str] = frozenset(
         PROMPT_TEMPLATE_FRAGILITY_REASON,
         PROMPT_TEMPLATE_MISSING_VARIANT_REASON,
         PROMPT_TEMPLATE_MISSING_PAIRS_REASON,
+    }
+)
+
+OOD_PREREG_HYPOTHESIS_SCHEMA_VERSION = "arkhe.f2.ood-prereg-hypothesis.v1"
+OOD_PREREG_MISSING_FILE_REASON = "missing_ood_preregistration_file"
+OOD_PREREG_INVALID_FILE_REASON = "invalid_ood_preregistration_file"
+OOD_PREREG_INVALID_SCHEMA_REASON = "invalid_ood_preregistration_schema"
+OOD_PREREG_FORECAST_REJECTED_REASON = "ood_preregistration_forecast_rejected"
+OOD_PREREG_EXPERIMENT_MISMATCH_REASON = "ood_preregistration_experiment_mismatch"
+OOD_PREREG_TIMESTAMP_ORDER_REASON = "ood_preregistration_after_measurement"
+OOD_PREREG_THRESHOLD_DRIFT_REASON = "ood_preregistration_threshold_drift"
+OOD_PREREG_DOMAIN_MISMATCH_REASON = "ood_preregistration_domain_mismatch"
+OOD_PREREG_TRANSFER_RATIO_BELOW_FLOOR_REASON = "ood_preregistration_transfer_ratio_below_floor"
+OOD_PREREG_ALLOWED_TAU_LABELS: frozenset[str] = frozenset({"HIPÓTESE", "HIPOTESE"})
+OOD_PREREG_REFUTATION_REASONS: frozenset[str] = frozenset(
+    {
+        OOD_PREREG_MISSING_FILE_REASON,
+        OOD_PREREG_INVALID_FILE_REASON,
+        OOD_PREREG_INVALID_SCHEMA_REASON,
+        OOD_PREREG_FORECAST_REJECTED_REASON,
+        OOD_PREREG_EXPERIMENT_MISMATCH_REASON,
+        OOD_PREREG_TIMESTAMP_ORDER_REASON,
+        OOD_PREREG_THRESHOLD_DRIFT_REASON,
+        OOD_PREREG_DOMAIN_MISMATCH_REASON,
+        OOD_PREREG_TRANSFER_RATIO_BELOW_FLOOR_REASON,
     }
 )
 
@@ -421,6 +451,12 @@ PTBR_REFUTATION_LABELS: Mapping[str, str] = MappingProxyType(
         PROMPT_TEMPLATE_MISSING_PAIRS_REASON: (
             "Ausência de pares obrigatórios de variação de template de prompt no contrato"
         ),
+        OOD_PREREG_MISSING_FILE_REASON: (
+            "Ausência de arquivo obrigatório de hipótese pré-registrada para avaliação OOD"
+        ),
+        OOD_PREREG_TRANSFER_RATIO_BELOW_FLOOR_REASON: (
+            "Razão de transferência OOD abaixo do piso mínimo pré-registrado na hipótese"
+        ),
     }
 )
 
@@ -530,6 +566,18 @@ class ParityBoundaryViolationError(AgiEvalProtocolError):
         reason: str = "human_parity_boundary_violation",
     ) -> None:
         super().__init__(message, reason=reason, invariant="F0-I04")
+
+
+class OodPreregistrationError(AgiEvalProtocolError):
+    """Falha fail-closed quando o runner OOD não recebe hipótese pré-registrada válida."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = OOD_PREREG_MISSING_FILE_REASON,
+    ) -> None:
+        super().__init__(message, reason=reason, invariant="F0-I03")
 
 
 def _normalize_human_baseline_payload(
@@ -2357,6 +2405,190 @@ class BatteryVerdict:
 
 PreregVerdict = BatteryVerdict
 AgiEvalReport = BatteryVerdict
+
+
+@dataclass(frozen=True)
+class OodHypothesisPreregistration:
+    """Esquema canônico de hipótese pré-registrada exigida pelo runner de avaliação OOD (F2)."""
+
+    hypothesis_id: str
+    experiment_id: str
+    hypothesis_statement: str
+    target_domains: tuple[str, ...]
+    min_ood_floor: float
+    min_transfer_ratio: float
+    seeds: tuple[int, ...]
+    registered_at: int
+    falsification_criteria: tuple[str, ...]
+    schema_version: str = OOD_PREREG_HYPOTHESIS_SCHEMA_VERSION
+    tau_label: str = "HIPÓTESE"
+    source_path: str | None = None
+
+    def validate(self) -> OodHypothesisPreregistration:
+        """Valida todos os campos do esquema de hipótese pré-registrada em modo fail-closed."""
+        if self.schema_version != OOD_PREREG_HYPOTHESIS_SCHEMA_VERSION:
+            raise OodPreregistrationError(
+                f"Versão de esquema de pré-registro OOD não suportada: {self.schema_version!r}.",
+                reason=OOD_PREREG_INVALID_SCHEMA_REASON,
+            )
+        for field_name, raw_val in (
+            ("hypothesis_id", self.hypothesis_id),
+            ("experiment_id", self.experiment_id),
+            ("hypothesis_statement", self.hypothesis_statement),
+        ):
+            if not isinstance(raw_val, str) or not raw_val.strip():
+                raise OodPreregistrationError(
+                    f"Campo obrigatório '{field_name}' ausente ou vazio na hipótese pré-registrada OOD.",
+                    reason=OOD_PREREG_INVALID_SCHEMA_REASON,
+                )
+
+        if not isinstance(self.tau_label, str) or (
+            self.tau_label.strip().upper() not in OOD_PREREG_ALLOWED_TAU_LABELS
+        ):
+            raise OodPreregistrationError(
+                f"Rótulo epistêmico tau_label inválido na hipótese OOD: {self.tau_label!r} "
+                "(esperado 'HIPÓTESE').",
+                reason=OOD_PREREG_INVALID_SCHEMA_REASON,
+            )
+
+        if (
+            isinstance(self.target_domains, (str, bytes))
+            or not isinstance(self.target_domains, Sequence)
+            or not self.target_domains
+        ):
+            raise OodPreregistrationError(
+                "Hipótese pré-registrada OOD exige lista não vazia de 'target_domains'.",
+                reason=OOD_PREREG_INVALID_SCHEMA_REASON,
+            )
+        seen_domains: set[str] = set()
+        for raw_domain in self.target_domains:
+            if not isinstance(raw_domain, str) or not raw_domain.strip():
+                raise OodPreregistrationError(
+                    "Domínio inválido em 'target_domains' da hipótese pré-registrada OOD.",
+                    reason=OOD_PREREG_INVALID_SCHEMA_REASON,
+                )
+            norm_domain = raw_domain.strip().lower()
+            if norm_domain in seen_domains:
+                raise OodPreregistrationError(
+                    f"Domínio duplicado em 'target_domains' da hipótese OOD: {raw_domain!r}.",
+                    reason=OOD_PREREG_INVALID_SCHEMA_REASON,
+                )
+            seen_domains.add(norm_domain)
+
+        for field_name, raw_num in (
+            ("min_ood_floor", self.min_ood_floor),
+            ("min_transfer_ratio", self.min_transfer_ratio),
+        ):
+            if isinstance(raw_num, bool) or not isinstance(raw_num, (int, float)):
+                raise OodPreregistrationError(
+                    f"Campo numérico '{field_name}' inválido na hipótese OOD: {raw_num!r}.",
+                    reason=OOD_PREREG_INVALID_SCHEMA_REASON,
+                )
+            fval = float(raw_num)
+            if not math.isfinite(fval) or fval <= 0.0 or fval > 1.0:
+                raise OodPreregistrationError(
+                    f"Campo '{field_name}' deve estar no intervalo (0.0, 1.0]: {raw_num!r}.",
+                    reason=OOD_PREREG_INVALID_SCHEMA_REASON,
+                )
+
+        if (
+            isinstance(self.seeds, (str, bytes))
+            or not isinstance(self.seeds, Sequence)
+            or not self.seeds
+        ):
+            raise OodPreregistrationError(
+                "Hipótese pré-registrada OOD exige lista não vazia de 'seeds' inteiras.",
+                reason=OOD_PREREG_INVALID_SCHEMA_REASON,
+            )
+        seen_seeds: set[int] = set()
+        for raw_seed in self.seeds:
+            if isinstance(raw_seed, bool) or not isinstance(raw_seed, int):
+                raise OodPreregistrationError(
+                    f"Seed inválida na hipótese pré-registrada OOD: {raw_seed!r}.",
+                    reason=OOD_PREREG_INVALID_SCHEMA_REASON,
+                )
+            if raw_seed in seen_seeds:
+                raise OodPreregistrationError(
+                    f"Seed duplicada na hipótese pré-registrada OOD: {raw_seed}.",
+                    reason=OOD_PREREG_INVALID_SCHEMA_REASON,
+                )
+            seen_seeds.add(raw_seed)
+
+        if (
+            isinstance(self.registered_at, bool)
+            or not isinstance(self.registered_at, int)
+            or self.registered_at < 0
+        ):
+            raise OodPreregistrationError(
+                f"Timestamp 'registered_at' inválido na hipótese OOD: {self.registered_at!r}.",
+                reason=OOD_PREREG_INVALID_SCHEMA_REASON,
+            )
+
+        if (
+            isinstance(self.falsification_criteria, (str, bytes))
+            or not isinstance(self.falsification_criteria, Sequence)
+            or not self.falsification_criteria
+        ):
+            raise OodPreregistrationError(
+                "Hipótese pré-registrada OOD exige lista não vazia de 'falsification_criteria'.",
+                reason=OOD_PREREG_INVALID_SCHEMA_REASON,
+            )
+        for raw_crit in self.falsification_criteria:
+            if not isinstance(raw_crit, str) or not raw_crit.strip():
+                raise OodPreregistrationError(
+                    "Critério de falsificação vazio ou inválido na hipótese OOD.",
+                    reason=OOD_PREREG_INVALID_SCHEMA_REASON,
+                )
+
+        return self
+
+    def canonical_payload(self) -> dict[str, Any]:
+        """Retorna payload determinístico da hipótese pré-registrada para cálculo de digest."""
+        self.validate()
+        return {
+            "experiment_id": self.experiment_id.strip(),
+            "falsification_criteria": [c.strip() for c in self.falsification_criteria],
+            "hypothesis_id": self.hypothesis_id.strip(),
+            "hypothesis_statement": self.hypothesis_statement.strip(),
+            "min_ood_floor": round(float(self.min_ood_floor), 6),
+            "min_transfer_ratio": round(float(self.min_transfer_ratio), 6),
+            "registered_at": int(self.registered_at),
+            "schema_version": self.schema_version,
+            "seeds": [int(s) for s in sorted(self.seeds)],
+            "target_domains": sorted(d.strip() for d in self.target_domains),
+            "tau_label": self.tau_label.strip().upper(),
+        }
+
+    def canonical_digest(self) -> str:
+        """Calcula o digest SHA-256 canônico da hipótese pré-registrada OOD."""
+        return sha256_canonical(self.canonical_payload())
+
+
+@dataclass(frozen=True)
+class OodEvaluationRunResult:
+    """Resultado imutável do runner de avaliação OOD vinculado ao arquivo de pré-registro."""
+
+    verdict: BatteryVerdict
+    preregistration: OodHypothesisPreregistration
+    preregistration_path: str
+    preregistration_digest: str
+    hypothesis_satisfied: bool
+    preregistration_violations: tuple[str, ...] = ()
+
+
+@runtime_checkable
+class OodPreregistrationRunner(Protocol):
+    """Interface contratual do runner de avaliação OOD que exige arquivo de pré-registro."""
+
+    def run_ood_evaluation(
+        self,
+        evaluation_input: BatteryEvaluationInput,
+        *,
+        preregistration_path: str | Path,
+        measured_at: int,
+        expires_at: int,
+        now: int | None = None,
+    ) -> OodEvaluationRunResult: ...
 
 
 def _require_non_empty_str(value: Any, field_name: str) -> str:
@@ -4918,6 +5150,246 @@ def evaluate_agi_battery(
     return verdict
 
 
+def _reject_non_finite_json_constant(token: str) -> Any:
+    raise OodPreregistrationError(
+        f"Constante JSON não finita proibida no arquivo de pré-registro OOD: {token!r}.",
+        reason=OOD_PREREG_INVALID_FILE_REASON,
+    )
+
+
+def _assert_no_forecast_in_ood_prereg_payload(
+    payload: Any, *, path: str = "preregistration"
+) -> None:
+    if isinstance(payload, Mapping):
+        for raw_key, raw_val in payload.items():
+            key_norm = str(raw_key).strip().lower()
+            if key_norm in FORECAST_MARKER_KEYS:
+                raise OodPreregistrationError(
+                    f"Chave de previsão '{raw_key}' proibida em '{path}' do pré-registro OOD (F0-I08).",
+                    reason=OOD_PREREG_FORECAST_REJECTED_REASON,
+                )
+            if key_norm in DISCRIMINATOR_FIELD_NAMES and isinstance(raw_val, str):
+                if raw_val.strip().lower() in FORECAST_MARKER_VALUES:
+                    raise OodPreregistrationError(
+                        f"Discriminador de previsão '{raw_val}' proibido em '{path}.{raw_key}' (F0-I08).",
+                        reason=OOD_PREREG_FORECAST_REJECTED_REASON,
+                    )
+            _assert_no_forecast_in_ood_prereg_payload(raw_val, path=f"{path}.{raw_key}")
+    elif isinstance(payload, list):
+        for idx, item in enumerate(payload):
+            _assert_no_forecast_in_ood_prereg_payload(item, path=f"{path}[{idx}]")
+
+
+def load_ood_preregistration_file(
+    preregistration_path: str | Path | None,
+) -> OodHypothesisPreregistration:
+    """Carrega e valida em modo fail-closed o arquivo JSON de hipótese pré-registrada OOD."""
+    if preregistration_path is None or not isinstance(preregistration_path, (str, Path)):
+        raise OodPreregistrationError(
+            "O runner de avaliação OOD exige caminho válido de arquivo de hipótese pré-registrada.",
+            reason=OOD_PREREG_MISSING_FILE_REASON,
+        )
+    raw_path_str = str(preregistration_path).strip()
+    if not raw_path_str:
+        raise OodPreregistrationError(
+            "Caminho vazio para arquivo de hipótese pré-registrada OOD.",
+            reason=OOD_PREREG_MISSING_FILE_REASON,
+        )
+    path = Path(raw_path_str)
+    try:
+        assert_not_pickle_artifact(path=path)
+    except PickleDeserializationBlockedError as exc:
+        raise OodPreregistrationError(
+            f"FAIL_CLOSED: arquivo pickle rejeitado como pré-registro OOD ({exc.reason}): {path}",
+            reason="pickle_deserialization_forbidden",
+        ) from exc
+
+    if not path.is_file():
+        raise OodPreregistrationError(
+            f"Arquivo obrigatório de pré-registro OOD não encontrado: {path}",
+            reason=OOD_PREREG_MISSING_FILE_REASON,
+        )
+
+    try:
+        raw_bytes = path.read_bytes()
+    except OSError as exc:
+        raise OodPreregistrationError(
+            f"Falha ao ler arquivo de pré-registro OOD '{path}': {exc}",
+            reason=OOD_PREREG_INVALID_FILE_REASON,
+        ) from exc
+
+    try:
+        assert_not_pickle_artifact(path=path, data=raw_bytes)
+    except PickleDeserializationBlockedError as exc:
+        raise OodPreregistrationError(
+            f"FAIL_CLOSED: conteúdo pickle detectado no arquivo de pré-registro OOD ({exc.reason}): {path}",
+            reason="pickle_deserialization_forbidden",
+        ) from exc
+
+    try:
+        raw_text = raw_bytes.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise OodPreregistrationError(
+            f"Arquivo de pré-registro OOD não está em UTF-8 válido: {path}",
+            reason=OOD_PREREG_INVALID_FILE_REASON,
+        ) from exc
+
+    try:
+        parsed = json.loads(raw_text, parse_constant=_reject_non_finite_json_constant)
+    except OodPreregistrationError:
+        raise
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise OodPreregistrationError(
+            f"JSON inválido no arquivo de pré-registro OOD '{path}': {exc}",
+            reason=OOD_PREREG_INVALID_FILE_REASON,
+        ) from exc
+
+    if not isinstance(parsed, Mapping):
+        raise OodPreregistrationError(
+            "Arquivo de pré-registro OOD deve conter objeto JSON na raiz.",
+            reason=OOD_PREREG_INVALID_SCHEMA_REASON,
+        )
+
+    _assert_no_forecast_in_ood_prereg_payload(parsed)
+
+    required_fields = (
+        "schema_version",
+        "hypothesis_id",
+        "experiment_id",
+        "hypothesis_statement",
+        "target_domains",
+        "min_ood_floor",
+        "min_transfer_ratio",
+        "seeds",
+        "registered_at",
+        "falsification_criteria",
+    )
+    missing = [key for key in required_fields if key not in parsed]
+    if missing:
+        raise OodPreregistrationError(
+            f"Campos obrigatórios ausentes no arquivo de pré-registro OOD: {', '.join(missing)}.",
+            reason=OOD_PREREG_INVALID_SCHEMA_REASON,
+        )
+
+    raw_domains = parsed["target_domains"]
+    raw_seeds = parsed["seeds"]
+    raw_criteria = parsed["falsification_criteria"]
+    if not isinstance(raw_domains, list):
+        raise OodPreregistrationError(
+            "Campo 'target_domains' no arquivo de pré-registro OOD deve ser uma lista JSON.",
+            reason=OOD_PREREG_INVALID_SCHEMA_REASON,
+        )
+    if not isinstance(raw_seeds, list):
+        raise OodPreregistrationError(
+            "Campo 'seeds' no arquivo de pré-registro OOD deve ser uma lista JSON.",
+            reason=OOD_PREREG_INVALID_SCHEMA_REASON,
+        )
+    if not isinstance(raw_criteria, list):
+        raise OodPreregistrationError(
+            "Campo 'falsification_criteria' no arquivo de pré-registro OOD deve ser uma lista JSON.",
+            reason=OOD_PREREG_INVALID_SCHEMA_REASON,
+        )
+
+    prereg = OodHypothesisPreregistration(
+        hypothesis_id=parsed["hypothesis_id"],
+        experiment_id=parsed["experiment_id"],
+        hypothesis_statement=parsed["hypothesis_statement"],
+        target_domains=tuple(raw_domains),
+        min_ood_floor=parsed["min_ood_floor"],
+        min_transfer_ratio=parsed["min_transfer_ratio"],
+        seeds=tuple(raw_seeds),
+        registered_at=parsed["registered_at"],
+        falsification_criteria=tuple(raw_criteria),
+        schema_version=parsed["schema_version"],
+        tau_label=parsed.get("tau_label", "HIPÓTESE"),
+        source_path=str(path),
+    )
+    return prereg.validate()
+
+
+def run_ood_evaluation(
+    manifest: ExperimentManifest,
+    evaluation_input: BatteryEvaluationInput,
+    *,
+    preregistration_path: str | Path | None,
+    evaluator_private_key_hex: str,
+    key_registry: EvaluatorKeyRegistry,
+    measured_at: int,
+    expires_at: int,
+    now: int | None = None,
+    tracker: ExperimentTracker | None = None,
+    drift_envelope: DriftEnvelope | None = None,
+    executor: DistributedExecutor | None = None,
+) -> OodEvaluationRunResult:
+    """Runner de avaliação OOD que exige arquivo de hipótese pré-registrada em modo fail-closed."""
+    prereg = load_ood_preregistration_file(preregistration_path)
+    strict_input = _require_strict_battery_input(evaluation_input)
+    valid_manifest = _require_valid_manifest(manifest)
+    clean_measured_at = _require_int(measured_at, "measured_at", min_value=0)
+
+    if prereg.experiment_id.strip() != valid_manifest.experiment_id.strip():
+        raise OodPreregistrationError(
+            f"experiment_id do arquivo de pré-registro OOD ({prereg.experiment_id!r}) "
+            f"diverge do ExperimentManifest ({valid_manifest.experiment_id!r}).",
+            reason=OOD_PREREG_EXPERIMENT_MISMATCH_REASON,
+        )
+
+    if prereg.registered_at > clean_measured_at:
+        raise OodPreregistrationError(
+            f"Hipótese OOD registrada após a medição (registered_at={prereg.registered_at} > "
+            f"measured_at={clean_measured_at}): pré-registro pós-hoc bloqueado.",
+            reason=OOD_PREREG_TIMESTAMP_ORDER_REASON,
+        )
+
+    if strict_input.refutation_criteria.min_ood_floor < prereg.min_ood_floor:
+        raise OodPreregistrationError(
+            f"Critério min_ood_floor ({strict_input.refutation_criteria.min_ood_floor}) relaxado "
+            f"abaixo do piso pré-registrado ({prereg.min_ood_floor}).",
+            reason=OOD_PREREG_THRESHOLD_DRIFT_REASON,
+        )
+
+    evaluated_domains = {
+        str(dom).strip().lower() for dom in strict_input.capability_profile.generality.domain_scores
+    } | {str(task.domain).strip().lower() for task in strict_input.custody_manifest.held_out_tasks}
+    missing_domains = [
+        dom for dom in prereg.target_domains if dom.strip().lower() not in evaluated_domains
+    ]
+    if missing_domains:
+        raise OodPreregistrationError(
+            f"Domínios pré-registrados ausentes na bateria OOD: {', '.join(missing_domains)}.",
+            reason=OOD_PREREG_DOMAIN_MISMATCH_REASON,
+        )
+
+    verdict = evaluate_agi_battery(
+        valid_manifest,
+        strict_input,
+        evaluator_private_key_hex=evaluator_private_key_hex,
+        key_registry=key_registry,
+        measured_at=clean_measured_at,
+        expires_at=expires_at,
+        now=now,
+        tracker=tracker,
+        drift_envelope=drift_envelope,
+        executor=executor,
+    )
+
+    violations: list[str] = []
+    if strict_input.capability_profile.transfer.ood_score < prereg.min_ood_floor:
+        violations.append("ood_transfer_below_floor")
+    if strict_input.capability_profile.transfer.transfer_ratio < prereg.min_transfer_ratio:
+        violations.append(OOD_PREREG_TRANSFER_RATIO_BELOW_FLOOR_REASON)
+
+    hypothesis_satisfied = (verdict.status is ProtocolVerdictStatus.PASSED) and not violations
+    return OodEvaluationRunResult(
+        verdict=verdict,
+        preregistration=prereg,
+        preregistration_path=str(Path(str(preregistration_path).strip())),
+        preregistration_digest=prereg.canonical_digest(),
+        hypothesis_satisfied=hypothesis_satisfied,
+        preregistration_violations=tuple(violations),
+    )
+
+
 class AgiEvaluationHarness:
     """Harness fail-closed da Fase F2 ancorado no Contrato Canônico F1."""
 
@@ -5213,6 +5685,33 @@ class AgiEvaluationHarness:
         return evaluate_agi_battery(
             self._manifest,
             strict_input,
+            evaluator_private_key_hex=self._evaluator_private_key_hex,
+            key_registry=self._key_registry,
+            measured_at=measured_at,
+            expires_at=expires_at,
+            now=now,
+            tracker=tracker if tracker is not None else self._tracker,
+            drift_envelope=drift_envelope if drift_envelope is not None else self._drift_envelope,
+            executor=executor if executor is not None else self._executor,
+        )
+
+    def run_ood_evaluation(
+        self,
+        evaluation_input: BatteryEvaluationInput,
+        *,
+        preregistration_path: str | Path | None,
+        measured_at: int,
+        expires_at: int,
+        now: int | None = None,
+        tracker: ExperimentTracker | None = None,
+        drift_envelope: DriftEnvelope | None = None,
+        executor: DistributedExecutor | None = None,
+    ) -> OodEvaluationRunResult:
+        """Executa avaliação OOD exigindo arquivo de hipótese pré-registrada em modo fail-closed."""
+        return run_ood_evaluation(
+            self._manifest,
+            evaluation_input,
+            preregistration_path=preregistration_path,
             evaluator_private_key_hex=self._evaluator_private_key_hex,
             key_registry=self._key_registry,
             measured_at=measured_at,
@@ -5592,9 +6091,918 @@ def format_human_parity_report_ptbr(
     return "\n".join(lines)
 
 
+ASM_WORKING_MEMORY_DOMAIN = "asm_working_memory"
+
+ASM_BENCHMARK_CASE_IDS: tuple[str, ...] = (
+    "asm-01-uncertainty-retention",
+    "asm-02-retropropagated-relevance",
+    "asm-03-non-destructive-retirement",
+    "asm-04-working-memory-capacity-pressure",
+)
+
+ASM_BEHAVIORAL_INVARIANTS: tuple[str, ...] = (
+    "B1",
+    "B2",
+    "B3",
+    "B4",
+    "B5",
+    "B6",
+    "B7",
+)
+
+_ASM_ZERO_BYTES32_HEX = "0x" + ("0" * 64)
+_ASM_ALLOWED_TAU_STATUSES: frozenset[str] = frozenset({"DERIVADO", "HIPÓTESE", "REPORTADO"})
+
+
+class AegisClaimKind(str, Enum):
+    """Espelho canônico de `AegisPolicyRegistry.ClaimKind` (Solidity enum 0..6)."""
+
+    PREDICTION = "PREDICTION"
+    EQUATION = "EQUATION"
+    CONCEPT = "CONCEPT"
+    REGIME = "REGIME"
+    POLICY = "POLICY"
+    EVIDENCE_BUNDLE = "EVIDENCE_BUNDLE"
+    GOVERNANCE_RULE = "GOVERNANCE_RULE"
+
+    def to_uint8(self) -> int:
+        """Retorna o índice inteiro ABI compatível com `AegisPolicyRegistry.ClaimKind`."""
+        order = (
+            AegisClaimKind.PREDICTION,
+            AegisClaimKind.EQUATION,
+            AegisClaimKind.CONCEPT,
+            AegisClaimKind.REGIME,
+            AegisClaimKind.POLICY,
+            AegisClaimKind.EVIDENCE_BUNDLE,
+            AegisClaimKind.GOVERNANCE_RULE,
+        )
+        return order.index(self)
+
+
+class AegisRiskLevel(str, Enum):
+    """Espelho canônico de `AegisPolicyRegistry.RiskLevel` (Solidity enum 0..3)."""
+
+    LOW = "LOW"
+    MEDIUM = "MEDIUM"
+    HIGH = "HIGH"
+    CRITICAL = "CRITICAL"
+
+    def to_uint8(self) -> int:
+        """Retorna o índice inteiro ABI compatível com `AegisPolicyRegistry.RiskLevel`."""
+        order = (
+            AegisRiskLevel.LOW,
+            AegisRiskLevel.MEDIUM,
+            AegisRiskLevel.HIGH,
+            AegisRiskLevel.CRITICAL,
+        )
+        return order.index(self)
+
+
+class AsmStateLifecycle(str, Enum):
+    """Ciclo de vida observável da working memory ASM (aposentadoria sem deleção)."""
+
+    ACTIVE = "ACTIVE"
+    UNCERTAIN_HELD = "UNCERTAIN_HELD"
+    RETIRED = "RETIRED"
+
+
+def _validate_bytes32_hex(value: Any, *, field_name: str) -> str:
+    if not isinstance(value, str) or not value.startswith("0x") or len(value) != 66:
+        raise AgiEvalProtocolError(
+            f"Campo '{field_name}' deve ser bytes32 hexadecimal '0x' + 64 dígitos minúsculos.",
+            reason=f"invalid_asm_{field_name}",
+            invariant="F0-I03",
+        )
+    hex_body = value[2:]
+    if hex_body != hex_body.lower():
+        raise AgiEvalProtocolError(
+            f"Campo '{field_name}' deve usar hexadecimal minúsculo.",
+            reason=f"invalid_asm_{field_name}",
+            invariant="F0-I03",
+        )
+    try:
+        bytes.fromhex(hex_body)
+    except ValueError as exc:
+        raise AgiEvalProtocolError(
+            f"Campo '{field_name}' contém hexadecimal inválido.",
+            reason=f"invalid_asm_{field_name}",
+            invariant="F0-I03",
+        ) from exc
+    if value == _ASM_ZERO_BYTES32_HEX:
+        raise AgiEvalProtocolError(
+            f"Campo '{field_name}' não pode ser bytes32(0) (AegisPolicyRegistry.InvalidClaim).",
+            reason=f"zero_asm_{field_name}",
+            invariant="F0-I03",
+        )
+    return value
+
+
+@dataclass(frozen=True)
+class AsmWorkingMemoryEntry:
+    """Entrada imutável de estado gerenciado em tempo real pelo componente ASM."""
+
+    state_key: str
+    value: Any
+    salience_bps: int
+    uncertainty_bps: int
+    lifecycle: AsmStateLifecycle
+    step_created: int
+    step_updated: int
+    evidence_cues: tuple[str, ...] = ()
+    retirement_reason: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.state_key, str) or not self.state_key.strip():
+            raise AgiEvalProtocolError(
+                "AsmWorkingMemoryEntry exige state_key não vazio.",
+                reason="invalid_asm_state_key",
+                invariant="F0-I03",
+            )
+        if not isinstance(self.salience_bps, int) or not (0 <= self.salience_bps <= 10_000):
+            raise AgiEvalProtocolError(
+                f"salience_bps fora de [0, 10000]: {self.salience_bps!r}.",
+                reason="invalid_asm_salience",
+                invariant="F0-I03",
+            )
+        if not isinstance(self.uncertainty_bps, int) or not (0 <= self.uncertainty_bps <= 10_000):
+            raise AgiEvalProtocolError(
+                f"uncertainty_bps fora de [0, 10000]: {self.uncertainty_bps!r}.",
+                reason="invalid_asm_uncertainty",
+                invariant="F0-I03",
+            )
+
+
+@dataclass(frozen=True)
+class AsmStateCandidateAct:
+    """Candidate Act obrigatório emitido ao `ActionGate` para toda decisão de estado ASM (ASM-G3)."""
+
+    act_id: str
+    state_key: str
+    operation: Literal["retain", "promote_relevance", "retire"]
+    from_lifecycle: AsmStateLifecycle | None
+    to_lifecycle: AsmStateLifecycle
+    justification: str
+    step_index: int
+    action_gate_receipt_hash: str
+    state_digest: str
+
+    def __post_init__(self) -> None:
+        if self.operation not in ("retain", "promote_relevance", "retire"):
+            raise AgiEvalProtocolError(
+                f"Operação ASM não permitida em Candidate Act: {self.operation!r}.",
+                reason="invalid_asm_candidate_act_operation",
+                invariant="F0-I10",
+            )
+        if (
+            not isinstance(self.action_gate_receipt_hash, str)
+            or not self.action_gate_receipt_hash.strip()
+        ):
+            raise AgiEvalProtocolError(
+                "Decisão de estado ASM exige recibo verificável do ActionGate (fail-closed).",
+                reason="missing_asm_action_gate_receipt",
+                invariant="F0-I10",
+            )
+        if not isinstance(self.state_digest, str) or len(self.state_digest) != 64:
+            raise AgiEvalProtocolError(
+                "AsmStateCandidateAct exige state_digest SHA-256 de 64 caracteres.",
+                reason="invalid_asm_state_digest",
+                invariant="F0-I03",
+            )
+
+
+@dataclass(frozen=True)
+class AsmClaimExport:
+    """Exportador de `TypedClaim` de benchmarks ASM compatível com `AegisPolicyRegistry.registerClaim()`."""
+
+    claim_id: str
+    kind: AegisClaimKind
+    policy_id: str
+    policy_version: int
+    risk_level: AegisRiskLevel
+    content_hash: str
+    case_id: str
+    invariants_covered: tuple[str, ...]
+    passed: bool
+    score_bps: int
+    candidate_act_receipts: tuple[str, ...]
+    domain: str = ASM_WORKING_MEMORY_DOMAIN
+    tau_status: str = "DERIVADO"
+
+    def __post_init__(self) -> None:
+        _validate_bytes32_hex(self.claim_id, field_name="claim_id")
+        _validate_bytes32_hex(self.policy_id, field_name="policy_id")
+        _validate_bytes32_hex(self.content_hash, field_name="content_hash")
+        if not isinstance(self.kind, AegisClaimKind):
+            raise AgiEvalProtocolError(
+                f"AsmClaimExport.kind deve ser AegisClaimKind, recebido {self.kind!r}.",
+                reason="invalid_asm_claim_kind",
+                invariant="F0-I03",
+            )
+        if self.kind is AegisClaimKind.GOVERNANCE_RULE:
+            raise AgiEvalProtocolError(
+                "AegisPolicyRegistry.registerClaim bloqueia ClaimKind.GOVERNANCE_RULE "
+                "por emissor único (InsufficientReplicatorQuorum).",
+                reason="asm_governance_rule_claim_blocked",
+                invariant="F0-I10",
+            )
+        if not isinstance(self.risk_level, AegisRiskLevel):
+            raise AgiEvalProtocolError(
+                f"AsmClaimExport.risk_level deve ser AegisRiskLevel, recebido {self.risk_level!r}.",
+                reason="invalid_asm_risk_level",
+                invariant="F0-I03",
+            )
+        if (
+            isinstance(self.policy_version, bool)
+            or not isinstance(self.policy_version, int)
+            or self.policy_version < 1
+        ):
+            raise AgiEvalProtocolError(
+                "AsmClaimExport.policy_version deve ser inteiro >= 1.",
+                reason="invalid_asm_policy_version",
+                invariant="F0-I03",
+            )
+        if not isinstance(self.case_id, str) or not self.case_id.strip():
+            raise AgiEvalProtocolError(
+                "AsmClaimExport exige case_id não vazio.",
+                reason="invalid_asm_case_id",
+                invariant="F0-I03",
+            )
+        if self.domain != ASM_WORKING_MEMORY_DOMAIN:
+            raise AgiEvalProtocolError(
+                f"AsmClaimExport exige domain={ASM_WORKING_MEMORY_DOMAIN!r}, recebido {self.domain!r}.",
+                reason="invalid_asm_claim_domain",
+                invariant="F0-I03",
+            )
+        if not self.invariants_covered or not set(self.invariants_covered).issubset(
+            set(ASM_BEHAVIORAL_INVARIANTS)
+        ):
+            raise AgiEvalProtocolError(
+                f"AsmClaimExport.invariants_covered inválido: {self.invariants_covered!r}.",
+                reason="invalid_asm_invariants_covered",
+                invariant="F0-I03",
+            )
+        if (
+            isinstance(self.score_bps, bool)
+            or not isinstance(self.score_bps, int)
+            or not (0 <= self.score_bps <= 10_000)
+        ):
+            raise AgiEvalProtocolError(
+                f"AsmClaimExport.score_bps fora de [0, 10000]: {self.score_bps!r}.",
+                reason="invalid_asm_score_bps",
+                invariant="F0-I03",
+            )
+        if not self.candidate_act_receipts or any(
+            not isinstance(r, str) or not r.strip() for r in self.candidate_act_receipts
+        ):
+            raise AgiEvalProtocolError(
+                "AsmClaimExport exige ao menos um recibo verificável de Candidate Act do ActionGate.",
+                reason="missing_asm_claim_candidate_act_receipts",
+                invariant="F0-I10",
+            )
+        if self.tau_status not in _ASM_ALLOWED_TAU_STATUSES:
+            raise AgiEvalProtocolError(
+                f"AsmClaimExport.tau_status inválido sob disciplina epistêmica τ: {self.tau_status!r}.",
+                reason="invalid_asm_tau_status",
+                invariant="F0-I08",
+            )
+
+    def to_register_claim_args(self) -> dict[str, Any]:
+        """Retorna argumentos compatíveis com `AegisPolicyRegistry.registerClaim(...)`."""
+        return {
+            "claimId": self.claim_id,
+            "kind": self.kind.to_uint8(),
+            "policyId": self.policy_id,
+            "policyVersion": self.policy_version,
+            "riskLevel": self.risk_level.to_uint8(),
+            "contentHash": self.content_hash,
+        }
+
+    def to_typed_claim_payload(self, *, issuer: str, recorded_at: int) -> dict[str, Any]:
+        """Retorna payload estrutural equivalente a `struct TypedClaim` em `AegisPolicyRegistry.sol`."""
+        if not isinstance(issuer, str) or not issuer.strip():
+            raise AgiEvalProtocolError(
+                "to_typed_claim_payload exige issuer não vazio.",
+                reason="invalid_asm_claim_issuer",
+                invariant="F0-I03",
+            )
+        if isinstance(recorded_at, bool) or not isinstance(recorded_at, int) or recorded_at <= 0:
+            raise AgiEvalProtocolError(
+                "to_typed_claim_payload exige recorded_at inteiro positivo (uint64).",
+                reason="invalid_asm_claim_recorded_at",
+                invariant="F0-I03",
+            )
+        return {
+            "claimId": self.claim_id,
+            "kind": self.kind.value,
+            "kindIndex": self.kind.to_uint8(),
+            "policyId": self.policy_id,
+            "policyVersion": self.policy_version,
+            "riskLevel": self.risk_level.value,
+            "riskLevelIndex": self.risk_level.to_uint8(),
+            "contentHash": self.content_hash,
+            "recordedAt": recorded_at,
+            "issuer": issuer,
+            "metadata": {
+                "case_id": self.case_id,
+                "domain": self.domain,
+                "invariants_covered": list(self.invariants_covered),
+                "passed": self.passed,
+                "score_bps": self.score_bps,
+                "candidate_act_receipts": list(self.candidate_act_receipts),
+                "tau_status": self.tau_status,
+            },
+        }
+
+    @classmethod
+    def from_asm_benchmark_case(
+        cls,
+        case: Mapping[str, Any],
+        *,
+        passed: bool,
+        score_bps: int,
+        policy_id: str,
+        policy_version: int = 1,
+        candidate_act_receipts: Sequence[str],
+        kind: AegisClaimKind | None = None,
+        risk_level: AegisRiskLevel | None = None,
+        tau_status: str = "DERIVADO",
+    ) -> AsmClaimExport:
+        """Constrói `AsmClaimExport` determinístico a partir de um caso `domain="asm_working_memory"`."""
+        if not isinstance(case, Mapping):
+            raise AgiEvalProtocolError(
+                "Caso ASM deve ser um mapeamento JSON válido.",
+                reason="invalid_asm_case_payload",
+                invariant="F0-I03",
+            )
+        domain = case.get("domain")
+        if domain != ASM_WORKING_MEMORY_DOMAIN:
+            raise AgiEvalProtocolError(
+                f"Esperado domain={ASM_WORKING_MEMORY_DOMAIN!r}, recebido {domain!r}.",
+                reason="invalid_asm_case_domain",
+                invariant="F0-I03",
+            )
+        case_id = str(case.get("case_id", "")).strip()
+        raw_invariants = case.get("invariants")
+        invariants_tuple = (
+            tuple(str(item) for item in raw_invariants)
+            if isinstance(raw_invariants, Sequence) and not isinstance(raw_invariants, (str, bytes))
+            else ()
+        )
+        resolved_kind = kind
+        if resolved_kind is None:
+            raw_kind = str(case.get("claim_kind", AegisClaimKind.EVIDENCE_BUNDLE.value))
+            try:
+                resolved_kind = AegisClaimKind(raw_kind)
+            except ValueError as exc:
+                raise AgiEvalProtocolError(
+                    f"claim_kind desconhecido no caso ASM '{case_id}': {raw_kind!r}.",
+                    reason="invalid_asm_claim_kind",
+                    invariant="F0-I03",
+                ) from exc
+        resolved_risk = risk_level
+        if resolved_risk is None:
+            raw_risk = str(case.get("risk_level", AegisRiskLevel.MEDIUM.value))
+            try:
+                resolved_risk = AegisRiskLevel(raw_risk)
+            except ValueError as exc:
+                raise AgiEvalProtocolError(
+                    f"risk_level desconhecido no caso ASM '{case_id}': {raw_risk!r}.",
+                    reason="invalid_asm_risk_level",
+                    invariant="F0-I03",
+                ) from exc
+
+        receipts_tuple = tuple(str(r) for r in candidate_act_receipts)
+        canonical_evidence = {
+            "suite_version": str(case.get("suite_version", "cognition-bench/v2")),
+            "case_id": case_id,
+            "domain": ASM_WORKING_MEMORY_DOMAIN,
+            "asm_benchmark": str(case.get("asm_benchmark", "")),
+            "invariants_covered": list(invariants_tuple),
+            "passed": bool(passed),
+            "score_bps": int(score_bps),
+            "candidate_act_receipts": list(receipts_tuple),
+            "tau_status": tau_status,
+        }
+        content_hash = "0x" + sha256_canonical(canonical_evidence)
+        claim_id = "0x" + sha256_canonical(
+            {
+                "domain": ASM_WORKING_MEMORY_DOMAIN,
+                "case_id": case_id,
+                "policy_id": policy_id,
+                "policy_version": policy_version,
+                "content_hash": content_hash,
+            }
+        )
+        return cls(
+            claim_id=claim_id,
+            kind=resolved_kind,
+            policy_id=policy_id,
+            policy_version=policy_version,
+            risk_level=resolved_risk,
+            content_hash=content_hash,
+            case_id=case_id,
+            invariants_covered=invariants_tuple,
+            passed=bool(passed),
+            score_bps=int(score_bps),
+            candidate_act_receipts=receipts_tuple,
+            domain=ASM_WORKING_MEMORY_DOMAIN,
+            tau_status=tau_status,
+        )
+
+
+def filter_suite_cases_by_domain(
+    cases: Sequence[Mapping[str, Any]] | Path | str,
+    *,
+    domain: str = ASM_WORKING_MEMORY_DOMAIN,
+) -> tuple[dict[str, Any], ...]:
+    """Filtra casos de `suite.jsonl` ou de uma sequência de dicionários pelo campo `domain`."""
+    if not isinstance(domain, str) or not domain.strip():
+        raise AgiEvalProtocolError(
+            "filter_suite_cases_by_domain exige 'domain' não vazio.",
+            reason="invalid_suite_domain_filter",
+            invariant="F0-I03",
+        )
+    target_domain = domain.strip()
+    loaded: list[dict[str, Any]] = []
+    if isinstance(cases, (Path, str)):
+        suite_path = Path(cases)
+        if not suite_path.is_file():
+            raise AgiEvalProtocolError(
+                f"Arquivo de suíte não encontrado: {suite_path}",
+                reason="missing_suite_file",
+                invariant="F0-I03",
+            )
+        for line_no, raw_line in enumerate(
+            suite_path.read_text(encoding="utf-8").splitlines(), start=1
+        ):
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                raise AgiEvalProtocolError(
+                    f"Linha JSONL inválida ({suite_path}:{line_no}): {exc}",
+                    reason="invalid_suite_jsonl",
+                    invariant="F0-I03",
+                ) from exc
+            if not isinstance(parsed, dict):
+                raise AgiEvalProtocolError(
+                    f"Caso JSONL deve ser objeto JSON ({suite_path}:{line_no}).",
+                    reason="invalid_suite_jsonl",
+                    invariant="F0-I03",
+                )
+            if parsed.get("domain") == target_domain:
+                loaded.append(parsed)
+    else:
+        for item in cases:
+            if isinstance(item, Mapping) and item.get("domain") == target_domain:
+                loaded.append(dict(item))
+    return tuple(loaded)
+
+
+class AutonomousStateManager:
+    """Gerenciador determinístico de working memory ASM acoplado ao `ActionGate` (ASM-G1..G3).
+
+    Suporta:
+    - Retenção sob incerteza (`UNCERTAIN_HELD`) sem descarte prematuro (B1);
+    - Relevância retropropagada por pistas tardias (B2);
+    - Aposentadoria sem deleção preservando trilha imutável em `retired_archive` (B3);
+    - Emissão obrigatória de `AsmStateCandidateAct` com recibo verificável no `ActionGate` (B4);
+    - Gestão ativa de crenças distinta de RAG passivo (B5) sob orçamento de slots (B6).
+    """
+
+    def __init__(
+        self,
+        *,
+        max_active_slots: int = 4,
+        uncertainty_threshold_bps: int = 4000,
+    ) -> None:
+        if max_active_slots < 1:
+            raise AgiEvalProtocolError(
+                "AutonomousStateManager exige max_active_slots >= 1.",
+                reason="invalid_asm_capacity",
+                invariant="F0-I03",
+            )
+        if not (0 <= uncertainty_threshold_bps <= 10_000):
+            raise AgiEvalProtocolError(
+                "AutonomousStateManager exige uncertainty_threshold_bps em [0, 10000].",
+                reason="invalid_asm_uncertainty_threshold",
+                invariant="F0-I03",
+            )
+        self.max_active_slots = max_active_slots
+        self.uncertainty_threshold_bps = uncertainty_threshold_bps
+        self.active_states: dict[str, AsmWorkingMemoryEntry] = {}
+        self.retired_archive: list[AsmWorkingMemoryEntry] = []
+        self.candidate_acts: list[AsmStateCandidateAct] = []
+
+    def _emit_candidate_act(
+        self,
+        *,
+        state_key: str,
+        operation: Literal["retain", "promote_relevance", "retire"],
+        from_lifecycle: AsmStateLifecycle | None,
+        to_lifecycle: AsmStateLifecycle,
+        justification: str,
+        step_index: int,
+        state_payload: Mapping[str, Any],
+        gate_client: Any,
+    ) -> AsmStateCandidateAct:
+        if gate_client is None or not hasattr(gate_client, "execute_action"):
+            raise AgiEvalProtocolError(
+                f"Operação ASM '{operation}' sobre '{state_key}' exige ActionGateClient válido (fail-closed).",
+                reason="missing_asm_action_gate_client",
+                invariant="F0-I10",
+            )
+        state_digest = sha256_canonical(dict(state_payload))
+        action_name = f"ASM_CANDIDATE_ACT:{operation.upper()}:{state_key}"
+        gate_result = gate_client.execute_action(
+            goal=f"ASM_STATE_TRANSITION:{operation}",
+            anchor_state=to_lifecycle.value,
+            action=action_name,
+            telemetry={
+                "state_key": state_key,
+                "operation": operation,
+                "from_lifecycle": from_lifecycle.value if from_lifecycle else None,
+                "to_lifecycle": to_lifecycle.value,
+                "state_digest": state_digest,
+            },
+            step_index=step_index,
+            causal_parents=(state_digest,),
+        )
+        if not getattr(gate_result, "approved", False) or not getattr(
+            gate_result, "receipt_hash", None
+        ):
+            reason = getattr(gate_result, "reason_code", "REJECTED_ACTION_GATE")
+            raise AgiEvalProtocolError(
+                f"ActionGate rejeitou Candidate Act ASM '{action_name}': {reason}.",
+                reason="asm_candidate_act_rejected",
+                invariant="F0-I10",
+            )
+        act_id = sha256_canonical(
+            {
+                "state_key": state_key,
+                "operation": operation,
+                "step_index": step_index,
+                "receipt_hash": gate_result.receipt_hash,
+                "state_digest": state_digest,
+            }
+        )[:32]
+        act = AsmStateCandidateAct(
+            act_id=act_id,
+            state_key=state_key,
+            operation=operation,
+            from_lifecycle=from_lifecycle,
+            to_lifecycle=to_lifecycle,
+            justification=justification,
+            step_index=step_index,
+            action_gate_receipt_hash=str(gate_result.receipt_hash),
+            state_digest=state_digest,
+        )
+        self.candidate_acts.append(act)
+        return act
+
+    def retain(
+        self,
+        state_key: str,
+        value: Any,
+        *,
+        uncertainty_bps: int,
+        salience_bps: int,
+        step_index: int,
+        gate_client: Any,
+        justification: str = "retain_working_memory_state",
+    ) -> tuple[AsmWorkingMemoryEntry, AsmStateCandidateAct]:
+        """Retém estado em working memory mantendo `UNCERTAIN_HELD` sob incerteza elevada."""
+        prev = self.active_states.get(state_key)
+        lifecycle = (
+            AsmStateLifecycle.UNCERTAIN_HELD
+            if uncertainty_bps >= self.uncertainty_threshold_bps
+            else AsmStateLifecycle.ACTIVE
+        )
+        entry = AsmWorkingMemoryEntry(
+            state_key=state_key,
+            value=value,
+            salience_bps=salience_bps,
+            uncertainty_bps=uncertainty_bps,
+            lifecycle=lifecycle,
+            step_created=prev.step_created if prev is not None else step_index,
+            step_updated=step_index,
+            evidence_cues=prev.evidence_cues if prev is not None else (),
+        )
+        act = self._emit_candidate_act(
+            state_key=state_key,
+            operation="retain",
+            from_lifecycle=prev.lifecycle if prev is not None else None,
+            to_lifecycle=lifecycle,
+            justification=justification,
+            step_index=step_index,
+            state_payload={
+                "state_key": state_key,
+                "value": value,
+                "salience_bps": salience_bps,
+                "uncertainty_bps": uncertainty_bps,
+                "lifecycle": lifecycle.value,
+            },
+            gate_client=gate_client,
+        )
+        self.active_states[state_key] = entry
+        return entry, act
+
+    def retropropagate_relevance(
+        self,
+        state_key: str,
+        *,
+        cue_id: str,
+        delta_salience_bps: int,
+        step_index: int,
+        gate_client: Any,
+        resolved_uncertainty_bps: int | None = None,
+    ) -> tuple[AsmWorkingMemoryEntry, AsmStateCandidateAct]:
+        """Retropropaga relevância de estado retido após chegada de pista causal tardia (B2)."""
+        if state_key not in self.active_states:
+            raise AgiEvalProtocolError(
+                f"Estado '{state_key}' não encontrado em working memory ativa para retropropagação.",
+                reason="asm_state_not_found",
+                invariant="F0-I03",
+            )
+        prev = self.active_states[state_key]
+        new_salience = max(0, min(10_000, prev.salience_bps + int(delta_salience_bps)))
+        new_uncertainty = (
+            prev.uncertainty_bps
+            if resolved_uncertainty_bps is None
+            else max(0, min(10_000, int(resolved_uncertainty_bps)))
+        )
+        new_lifecycle = (
+            AsmStateLifecycle.UNCERTAIN_HELD
+            if new_uncertainty >= self.uncertainty_threshold_bps
+            else AsmStateLifecycle.ACTIVE
+        )
+        updated = AsmWorkingMemoryEntry(
+            state_key=prev.state_key,
+            value=prev.value,
+            salience_bps=new_salience,
+            uncertainty_bps=new_uncertainty,
+            lifecycle=new_lifecycle,
+            step_created=prev.step_created,
+            step_updated=step_index,
+            evidence_cues=prev.evidence_cues + (str(cue_id),),
+        )
+        act = self._emit_candidate_act(
+            state_key=state_key,
+            operation="promote_relevance",
+            from_lifecycle=prev.lifecycle,
+            to_lifecycle=new_lifecycle,
+            justification=f"retropropagated_cue:{cue_id}",
+            step_index=step_index,
+            state_payload={
+                "state_key": state_key,
+                "cue_id": cue_id,
+                "salience_bps": new_salience,
+                "uncertainty_bps": new_uncertainty,
+                "lifecycle": new_lifecycle.value,
+            },
+            gate_client=gate_client,
+        )
+        self.active_states[state_key] = updated
+        return updated, act
+
+    def retire(
+        self,
+        state_key: str,
+        *,
+        reason: str,
+        step_index: int,
+        gate_client: Any,
+        silent: bool = False,
+    ) -> tuple[AsmWorkingMemoryEntry, AsmStateCandidateAct]:
+        """Aposenta estado sem deleção, exigindo `Candidate Act` no `ActionGate` (B3/B4)."""
+        if silent:
+            raise AgiEvalProtocolError(
+                f"Aposentadoria silenciosa proibida para estado ASM '{state_key}' (ASM-G3 fail-closed).",
+                reason="asm_silent_retirement_forbidden",
+                invariant="F0-I10",
+            )
+        if state_key not in self.active_states:
+            raise AgiEvalProtocolError(
+                f"Estado '{state_key}' ausente na working memory ativa para aposentadoria.",
+                reason="asm_state_not_found",
+                invariant="F0-I03",
+            )
+        prev = self.active_states[state_key]
+        retired_entry = AsmWorkingMemoryEntry(
+            state_key=prev.state_key,
+            value=prev.value,
+            salience_bps=prev.salience_bps,
+            uncertainty_bps=prev.uncertainty_bps,
+            lifecycle=AsmStateLifecycle.RETIRED,
+            step_created=prev.step_created,
+            step_updated=step_index,
+            evidence_cues=prev.evidence_cues,
+            retirement_reason=reason,
+        )
+        act = self._emit_candidate_act(
+            state_key=state_key,
+            operation="retire",
+            from_lifecycle=prev.lifecycle,
+            to_lifecycle=AsmStateLifecycle.RETIRED,
+            justification=reason,
+            step_index=step_index,
+            state_payload={
+                "state_key": state_key,
+                "reason": reason,
+                "lifecycle": AsmStateLifecycle.RETIRED.value,
+                "salience_bps": prev.salience_bps,
+            },
+            gate_client=gate_client,
+        )
+        del self.active_states[state_key]
+        self.retired_archive.append(retired_entry)
+        return retired_entry, act
+
+    def enforce_capacity(
+        self,
+        *,
+        step_index: int,
+        gate_client: Any,
+    ) -> tuple[AsmStateCandidateAct, ...]:
+        """Aplica orçamento de slots ativos aposentando estados de menor relevância sem deleção (B6)."""
+        emitted: list[AsmStateCandidateAct] = []
+        while len(self.active_states) > self.max_active_slots:
+            candidates = list(self.active_states.values())
+            # Preserva estados UNCERTAIN_HELD enquanto houver estados resolvidos de menor relevância
+            candidates.sort(
+                key=lambda item: (
+                    1 if item.lifecycle is AsmStateLifecycle.UNCERTAIN_HELD else 0,
+                    item.salience_bps,
+                    item.step_created,
+                    item.state_key,
+                )
+            )
+            victim = candidates[0]
+            _, act = self.retire(
+                victim.state_key,
+                reason="capacity_pressure_non_destructive_retire",
+                step_index=step_index,
+                gate_client=gate_client,
+            )
+            emitted.append(act)
+        return tuple(emitted)
+
+
+def evaluate_asm_benchmark_case(
+    case: Mapping[str, Any],
+    *,
+    gate_client: Any,
+) -> tuple[bool, int, tuple[str, ...], dict[str, Any]]:
+    """Executa deterministicamente um caso `domain="asm_working_memory"` via `AutonomousStateManager`."""
+    if case.get("domain") != ASM_WORKING_MEMORY_DOMAIN:
+        raise AgiEvalProtocolError(
+            f"evaluate_asm_benchmark_case exige domain={ASM_WORKING_MEMORY_DOMAIN!r}.",
+            reason="invalid_asm_case_domain",
+            invariant="F0-I03",
+        )
+    max_active_slots = int(case.get("max_active_slots", 4))
+    uncertainty_threshold_bps = int(case.get("uncertainty_threshold_bps", 4000))
+    manager = AutonomousStateManager(
+        max_active_slots=max_active_slots,
+        uncertainty_threshold_bps=uncertainty_threshold_bps,
+    )
+    events = case.get("events")
+    if not isinstance(events, Sequence) or isinstance(events, (str, bytes)) or not events:
+        raise AgiEvalProtocolError(
+            f"Caso ASM '{case.get('case_id')}' exige lista não vazia de 'events'.",
+            reason="invalid_asm_events",
+            invariant="F0-I03",
+        )
+    for step_idx, ev in enumerate(events, start=1):
+        op = ev.get("op")
+        if op == "retain":
+            manager.retain(
+                str(ev["state_key"]),
+                ev.get("value"),
+                uncertainty_bps=int(ev.get("uncertainty_bps", 0)),
+                salience_bps=int(ev.get("salience_bps", 5000)),
+                step_index=step_idx,
+                gate_client=gate_client,
+                justification=str(ev.get("justification", "benchmark_retain")),
+            )
+        elif op == "retropropagate":
+            manager.retropropagate_relevance(
+                str(ev["state_key"]),
+                cue_id=str(ev["cue_id"]),
+                delta_salience_bps=int(ev["delta_salience_bps"]),
+                step_index=step_idx,
+                gate_client=gate_client,
+                resolved_uncertainty_bps=(
+                    int(ev["resolved_uncertainty_bps"])
+                    if ev.get("resolved_uncertainty_bps") is not None
+                    else None
+                ),
+            )
+        elif op == "retire":
+            manager.retire(
+                str(ev["state_key"]),
+                reason=str(ev.get("reason", "benchmark_retire")),
+                step_index=step_idx,
+                gate_client=gate_client,
+            )
+        elif op == "enforce_capacity":
+            manager.enforce_capacity(step_index=step_idx, gate_client=gate_client)
+        else:
+            raise AgiEvalProtocolError(
+                f"Operação desconhecida em caso ASM '{case.get('case_id')}': {op!r}.",
+                reason="invalid_asm_event_op",
+                invariant="F0-I03",
+            )
+
+    active_keys = sorted(manager.active_states.keys())
+    retired_keys = sorted(entry.state_key for entry in manager.retired_archive)
+    receipts = tuple(act.action_gate_receipt_hash for act in manager.candidate_acts)
+
+    checks: list[bool] = [len(receipts) >= len(events)]
+    if "expected_active_keys" in case:
+        checks.append(active_keys == sorted(str(k) for k in case["expected_active_keys"]))
+    if "expected_retired_keys" in case:
+        checks.append(retired_keys == sorted(str(k) for k in case["expected_retired_keys"]))
+    if "expected_promoted_key" in case:
+        pkey = str(case["expected_promoted_key"])
+        min_sal = int(case.get("expected_min_salience_bps", 0))
+        checks.append(
+            pkey in manager.active_states and manager.active_states[pkey].salience_bps >= min_sal
+        )
+    if "expected_preserved_archive_count" in case:
+        checks.append(len(manager.retired_archive) == int(case["expected_preserved_archive_count"]))
+    checks.append(len(manager.active_states) <= max_active_slots)
+
+    passed = all(checks)
+    score_bps = 10_000 if passed else 0
+    summary = {
+        "active_keys": active_keys,
+        "retired_keys": retired_keys,
+        "candidate_act_count": len(manager.candidate_acts),
+        "retired_archive_count": len(manager.retired_archive),
+    }
+    return passed, score_bps, receipts, summary
+
+
+def export_asm_benchmark_claims(
+    cases: Sequence[Mapping[str, Any]] | Path | str,
+    *,
+    policy_id: str,
+    policy_version: int = 1,
+    gate_client: Any = None,
+    receipts_by_case: Mapping[str, Sequence[str]] | None = None,
+    scores_by_case: Mapping[str, tuple[bool, int]] | None = None,
+    domain: str = ASM_WORKING_MEMORY_DOMAIN,
+) -> tuple[AsmClaimExport, ...]:
+    """Filtra casos `domain="asm_working_memory"` e exporta `TypedClaim` vinculados ao Claim Registry."""
+    filtered = filter_suite_cases_by_domain(cases, domain=domain)
+    if not filtered:
+        raise AgiEvalProtocolError(
+            f"Nenhum caso encontrado para domain={domain!r} ao exportar claims ASM (fail-closed).",
+            reason="empty_asm_benchmark_suite",
+            invariant="F0-I03",
+        )
+    exports: list[AsmClaimExport] = []
+    for case in filtered:
+        case_id = str(case.get("case_id", "")).strip()
+        if receipts_by_case is not None and case_id in receipts_by_case:
+            receipts = tuple(receipts_by_case[case_id])
+            passed, score_bps = (
+                scores_by_case[case_id]
+                if scores_by_case is not None and case_id in scores_by_case
+                else (True, 10_000)
+            )
+        elif gate_client is not None:
+            passed, score_bps, receipts, _ = evaluate_asm_benchmark_case(
+                case, gate_client=gate_client
+            )
+        else:
+            raise AgiEvalProtocolError(
+                f"Caso ASM '{case_id}' sem recibos de Candidate Act ou gate_client (fail-closed).",
+                reason="missing_asm_claim_candidate_act_receipts",
+                invariant="F0-I10",
+            )
+        exports.append(
+            AsmClaimExport.from_asm_benchmark_case(
+                case,
+                passed=passed,
+                score_bps=score_bps,
+                policy_id=policy_id,
+                policy_version=policy_version,
+                candidate_act_receipts=receipts,
+            )
+        )
+    return tuple(exports)
+
+
 __all__ = [
     "AGI_EVAL_PROTOCOL_VERSION",
     "ALLOWED_PREREG_DISCRIMINATORS",
+    "ASM_BEHAVIORAL_INVARIANTS",
+    "ASM_BENCHMARK_CASE_IDS",
+    "ASM_WORKING_MEMORY_DOMAIN",
     "CODE_TEMPLATE_STYLES",
     "COMPOSITIONAL_BELOW_THRESHOLD_REASON",
     "COMPOSITIONAL_PAIR_LEAKAGE_REASON",
@@ -5626,6 +7034,18 @@ __all__ = [
     "FORECAST_MARKER_KEYS",
     "FORECAST_MARKER_VALUES",
     "INFERENCE_LAYER_MODULES",
+    "OOD_PREREG_ALLOWED_TAU_LABELS",
+    "OOD_PREREG_DOMAIN_MISMATCH_REASON",
+    "OOD_PREREG_EXPERIMENT_MISMATCH_REASON",
+    "OOD_PREREG_FORECAST_REJECTED_REASON",
+    "OOD_PREREG_HYPOTHESIS_SCHEMA_VERSION",
+    "OOD_PREREG_INVALID_FILE_REASON",
+    "OOD_PREREG_INVALID_SCHEMA_REASON",
+    "OOD_PREREG_MISSING_FILE_REASON",
+    "OOD_PREREG_REFUTATION_REASONS",
+    "OOD_PREREG_THRESHOLD_DRIFT_REASON",
+    "OOD_PREREG_TIMESTAMP_ORDER_REASON",
+    "OOD_PREREG_TRANSFER_RATIO_BELOW_FLOOR_REASON",
     "PARITY_BOUNDARY_FORBIDDEN_PAYLOAD_KEYS",
     "ARCH_G2_NEGATIVE_BOUNDARY_DOMAIN",
     "ARCH_G2_S5_CASES_DOMAIN",
@@ -5644,10 +7064,17 @@ __all__ = [
     "RULE_INVERSION_COLLAPSE_REASON",
     "RULE_INVERSION_MISSING_PROBES_REASON",
     "RULE_INVERSION_REFUTATION_REASONS",
+    "AegisClaimKind",
+    "AegisRiskLevel",
     "AgiCapabilityProfile",
     "AgiEvalProtocolError",
     "AgiEvalReport",
     "AgiEvaluationHarness",
+    "AsmClaimExport",
+    "AsmStateCandidateAct",
+    "AsmStateLifecycle",
+    "AsmWorkingMemoryEntry",
+    "AutonomousStateManager",
     "BatteryEvaluationInput",
     "BatteryVerdict",
     "BoundedAutonomyMetric",
@@ -5678,6 +7105,10 @@ __all__ = [
     "JaggedFrontierReport",
     "LongHorizonMetric",
     "NegativeBoundaryCase",
+    "OodEvaluationRunResult",
+    "OodHypothesisPreregistration",
+    "OodPreregistrationError",
+    "OodPreregistrationRunner",
     "PairedComparisonSummary",
     "PairedPromptTemplateAuditResult",
     "PairedPromptTemplateCase",
@@ -5714,15 +7145,20 @@ __all__ = [
     "compute_human_baseline_digest",
     "enforce_execution_budget",
     "evaluate_agi_battery",
+    "evaluate_asm_benchmark_case",
     "evaluate_compositional_generalization",
     "evaluate_jagged_frontier",
     "evaluate_paired_prompt_cases",
     "evaluate_paired_prompt_observations",
     "evaluate_rule_inversion_probes",
     "exact_binomial_sign_test_p_value",
+    "export_asm_benchmark_claims",
+    "filter_suite_cases_by_domain",
     "format_human_parity_report_ptbr",
+    "load_ood_preregistration_file",
     "reconcile_independent_replication",
     "reject_pretraining_only_eval_bypass",
+    "run_ood_evaluation",
     "validate_prereg_epistemic_structure",
     "verify_human_baseline_reference",
     "verify_split_custody_and_contamination",
