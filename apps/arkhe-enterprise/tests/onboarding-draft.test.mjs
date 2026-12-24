@@ -4,6 +4,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  ENTERPRISE_ERROR_FALLBACK,
   MAX_REPRESENTATION_CERT_PEM_BYTES,
   ONBOARDING_DRAFT_STORAGE_KEY,
   REPRESENTATION_ERROR_FALLBACK,
@@ -12,6 +13,7 @@ import {
   clearOnboardingDraft,
   formatAttachmentSize,
   formatAttachmentSummary,
+  formatEnterpriseError,
   formatRepresentationError,
   isPreviewExpired,
   loadOnboardingDraft,
@@ -20,6 +22,7 @@ import {
   saveOnboardingDraft,
   validatePemChainDraft,
 } from '../lib/onboarding-draft.ts';
+import { formatUiError } from '../../arkhe-intra/lib/client.ts';
 import {
   evaluateOnboardingReadiness,
   evaluateStep5CommitReadiness,
@@ -701,5 +704,44 @@ test('readPemFileDraft rejeita arquivo vazio ou acima de 64 KiB sem invocar file
     representationSource,
     /disabled=\{busy \|\| readingPem \|\| !pemChain\.ready\}/,
     'botão de envio deve permanecer desabilitado enquanto busy ou readingPem estiver ativo',
+  );
+});
+
+test('formatUiError e formatEnterpriseError: fail-closed em pt-BR e zero casts inseguros em enterprise-onboarding.tsx', () => {
+  const fallback = 'Não foi possível concluir o onboarding da organização.';
+
+  for (const [label, fn] of [
+    ['formatUiError', formatUiError],
+    ['formatEnterpriseError', formatEnterpriseError],
+  ]) {
+    assert.equal(fn(new Error('Falha no Serpro'), fallback), 'Falha no Serpro', `${label} Error('msg')`);
+    assert.equal(fn(new Error('   '), fallback), fallback, `${label} Error('   ')`);
+    assert.equal(fn(new Error(''), fallback), fallback, `${label} Error('')`);
+    assert.equal(fn('Erro textual', fallback), 'Erro textual', `${label} string`);
+    assert.equal(fn('   ', fallback), fallback, `${label} string vazia`);
+    assert.equal(fn({ message: 'objeto-nao-error' }, fallback), fallback, `${label} objeto`);
+    assert.equal(fn(undefined, fallback), fallback, `${label} undefined`);
+    assert.equal(fn(null, fallback), fallback, `${label} null`);
+  }
+  assert.equal(formatEnterpriseError(undefined, '   '), ENTERPRISE_ERROR_FALLBACK);
+
+  const onboardingSource = readFileSync(
+    join(root, 'components/enterprise-onboarding.tsx'),
+    'utf8',
+  );
+  assert.equal(
+    onboardingSource.includes('as Error).message'),
+    false,
+    'enterprise-onboarding.tsx não pode usar cast inseguro as Error).message',
+  );
+  assert.match(
+    onboardingSource,
+    /import\s*\{[\s\S]*\bformatEnterpriseError\b[\s\S]*\}\s*from\s*['"]@\/lib\/onboarding-draft['"]/,
+    'enterprise-onboarding.tsx deve importar formatEnterpriseError de @/lib/onboarding-draft',
+  );
+  assert.match(
+    onboardingSource,
+    /\bformatEnterpriseError\s*\(\s*failure\s*,/,
+    'enterprise-onboarding.tsx deve formatar erros via formatEnterpriseError(failure, ...)',
   );
 });

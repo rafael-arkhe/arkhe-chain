@@ -789,8 +789,12 @@ class A3MutationRunner:
             EvidenceBundle,
             GateDecision,
             GateId,
-            compute_conformal_coverage_report,
             derive_epistemic_state,
+        )
+        from arkhe_runtime.aaca_calibration_conformal import (
+            ConformalMethod,
+            ConformalShiftSpec,
+            evaluate_conformal_shift,
         )
 
         # Dataset linearmente separável determinístico para M01/M02/M03/M04
@@ -844,15 +848,21 @@ class A3MutationRunner:
             detail = "probabilidade fora de [0, 1] rejeitada"
         elif mutant_id == "M05":
             # Mutante M05: erosão de cobertura conformal sob shift (AACA-I11)
-            conf = compute_conformal_coverage_report(
-                cal_probs=[0.95, 0.92, 0.90, 0.88, 0.85, 0.93, 0.91, 0.89],
-                cal_labels=[1, 1, 1, 1, 1, 1, 1, 1],
-                test_id_probs=[0.94, 0.91, 0.89, 0.87, 0.86, 0.92, 0.90, 0.88],
-                test_id_labels=[1, 1, 1, 1, 1, 1, 1, 1],
-                test_shift_probs=[0.95, 0.92, 0.90, 0.88, 0.85, 0.93, 0.91, 0.89],
-                test_shift_labels=[0, 0, 0, 0, 0, 0, 0, 0],
-                alpha=0.1,
-                max_coverage_erosion=0.05,
+            cal_probs = [0.95, 0.92, 0.90, 0.88, 0.85, 0.93, 0.91, 0.89]
+            cal_labels = [1, 1, 1, 1, 1, 1, 1, 1]
+            id_probs = [0.94, 0.91, 0.89, 0.87, 0.86, 0.92, 0.90, 0.88]
+            id_labels = [1, 1, 1, 1, 1, 1, 1, 1]
+            shift_probs = [0.95, 0.92, 0.90, 0.88, 0.85, 0.93, 0.91, 0.89]
+            shift_labels = [0, 0, 0, 0, 0, 0, 0, 0]
+            conf = evaluate_conformal_shift(
+                calibration_scores=[abs(p - y) for p, y in zip(cal_probs, cal_labels)],
+                eval_scores=[abs(p - y) for p, y in zip(shift_probs, shift_labels)],
+                spec=ConformalShiftSpec(
+                    method=ConformalMethod.SPLIT,
+                    alpha=0.1,
+                    coverage_margin=0.05,
+                ),
+                baseline_scores=[abs(p - y) for p, y in zip(id_probs, id_labels)],
             )
             killed = not conf.passed
             verdict = MutationVerdict.KILLED if killed else MutationVerdict.SURVIVED

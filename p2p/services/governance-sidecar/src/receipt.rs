@@ -32,6 +32,7 @@ pub enum ReceiptError {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StepMetricsSummary {
     pub entropy_e6: u64,
     pub loss_after_e6: u64,
@@ -41,6 +42,7 @@ pub struct StepMetricsSummary {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GuardrailPolicyDeltaSummary {
     pub previous_min_quorum: usize,
     pub previous_required_invariants: Vec<String>,
@@ -50,6 +52,7 @@ pub struct GuardrailPolicyDeltaSummary {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConstitutionalEnvelopeSummary {
     pub allowed_capability_scope: Vec<String>,
     pub max_weight_delta_bps: u32,
@@ -59,6 +62,7 @@ pub struct ConstitutionalEnvelopeSummary {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EvaluationReceipt {
     pub benchmark_suite_digest: String,
     pub budget_ratio_e6: u64,
@@ -222,6 +226,7 @@ pub struct EvaluatorKeyRegistry {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct KeyRegistryFile {
     #[serde(default)]
     trusted_pubkeys: Vec<String>,

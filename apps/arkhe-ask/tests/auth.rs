@@ -786,8 +786,11 @@ async fn egress_resolver_blocks_private_dns_and_redirects() {
         true,
     )
     .unwrap();
+    let redirect_ce_res = tokio::task::spawn_blocking(move || redirect_ce.score(&ce_req))
+        .await
+        .expect("spawn_blocking do cross-encoder não deve entrar em pânico");
     assert!(
-        redirect_ce.score(&ce_req).is_err(),
+        redirect_ce_res.is_err(),
         "ReqwestCrossEncoderTransport não deve seguir redirect 302"
     );
 
@@ -831,7 +834,9 @@ impl Drop for EnvRestore {
 
 #[tokio::test]
 async fn reranker_from_env_rejects_metadata_and_plaintext_non_loopback_urls() {
-    use arkhe_ask::providers::invariant::{reranker_from_env, ReqwestCrossEncoderTransport};
+    use arkhe_ask::providers::invariant::{
+        async_reranker_from_env, reranker_from_env, ReqwestCrossEncoderTransport,
+    };
     use std::time::Duration;
 
     let _lock = SSRF_ENV_LOCK.lock().await;
@@ -859,6 +864,10 @@ async fn reranker_from_env_rejects_metadata_and_plaintext_non_loopback_urls() {
             "reranker_from_env deveria rejeitar URL insegura: {blocked}"
         );
         assert!(
+            async_reranker_from_env().is_err(),
+            "async_reranker_from_env deveria rejeitar URL insegura: {blocked}"
+        );
+        assert!(
             ReqwestCrossEncoderTransport::new(
                 blocked,
                 Duration::from_secs(1),
@@ -881,6 +890,10 @@ async fn reranker_from_env_rejects_metadata_and_plaintext_non_loopback_urls() {
             reranker_from_env().is_err(),
             "reranker_from_env deveria rejeitar mesmo com loopback habilitado: {always_blocked}"
         );
+        assert!(
+            async_reranker_from_env().is_err(),
+            "async_reranker_from_env deveria rejeitar mesmo com loopback habilitado: {always_blocked}"
+        );
     }
 
     // URL HTTPS pública válida é aceita.
@@ -889,6 +902,10 @@ async fn reranker_from_env_rejects_metadata_and_plaintext_non_loopback_urls() {
     assert!(
         reranker_from_env().is_ok(),
         "reranker_from_env deveria aceitar URL HTTPS pública válida"
+    );
+    assert!(
+        async_reranker_from_env().is_ok(),
+        "async_reranker_from_env deveria aceitar URL HTTPS pública válida"
     );
 }
 
