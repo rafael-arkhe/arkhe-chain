@@ -4,15 +4,20 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  MAX_REPRESENTATION_CERT_PEM_BYTES,
   ONBOARDING_DRAFT_STORAGE_KEY,
+  REPRESENTATION_ERROR_FALLBACK,
   canJumpToOnboardingStep,
   clearOnboardingDraft,
   formatAttachmentSize,
   formatAttachmentSummary,
+  formatRepresentationError,
   isPreviewExpired,
   loadOnboardingDraft,
+  readPemFileDraft,
   resolveRestoredStep,
   saveOnboardingDraft,
+  validatePemChainDraft,
 } from '../lib/onboarding-draft.ts';
 import {
   evaluateOnboardingReadiness,
@@ -532,4 +537,103 @@ test('UI de onboarding e representação conecta stepper clicável e controles d
   assert.match(representationSource, /event\.target\.value = ''/);
   assert.match(representationSource, /resetFileInputs\(\)/);
   assert.match(representationSource, /Remover/);
+});
+
+test('readPemFileDraft rejeita arquivo vazio ou acima de 64 KiB sem invocar file.text() e enterprise-representation usa formatRepresentationError', async () => {
+  const oversizedFile = {
+    name: 'cert-grande.pem',
+    size: MAX_REPRESENTATION_CERT_PEM_BYTES + 1,
+    async text() {
+      assert.fail('file.text() não deve ser chamado');
+    },
+  };
+  const oversizedDraft = await readPemFileDraft(oversizedFile);
+  assert.deepEqual(oversizedDraft, {
+    name: 'cert-grande.pem',
+    sizeBytes: MAX_REPRESENTATION_CERT_PEM_BYTES + 1,
+    pem: '',
+  });
+  const oversizedValidation = validatePemChainDraft({
+    leaf: oversizedDraft,
+    intermediates: [],
+  });
+  assert.equal(oversizedValidation.ready, false);
+  assert.equal(oversizedValidation.status, 'invalid');
+  assert.deepEqual(oversizedValidation.errors, [
+    'O certificado ICP-Brasil PEM deve ter entre 1 byte e 64 KiB.',
+  ]);
+
+  const emptyFile = {
+    name: 'vazio.pem',
+    size: 0,
+    async text() {
+      assert.fail('file.text() não deve ser chamado');
+    },
+  };
+  const emptyDraft = await readPemFileDraft(emptyFile);
+  assert.deepEqual(emptyDraft, {
+    name: 'vazio.pem',
+    sizeBytes: 0,
+    pem: '',
+  });
+  const emptyValidation = validatePemChainDraft({
+    leaf: emptyDraft,
+    intermediates: [],
+  });
+  assert.equal(emptyValidation.ready, false);
+  assert.equal(emptyValidation.status, 'invalid');
+  assert.deepEqual(emptyValidation.errors, [
+    'O certificado ICP-Brasil PEM deve ter entre 1 byte e 64 KiB.',
+  ]);
+
+  const nonFiniteFile = {
+    name: 'invalido.pem',
+    size: Number.NaN,
+    async text() {
+      assert.fail('file.text() não deve ser chamado');
+    },
+  };
+  const nonFiniteDraft = await readPemFileDraft(nonFiniteFile);
+  assert.equal(nonFiniteDraft.name, 'invalido.pem');
+  assert.equal(Number.isNaN(nonFiniteDraft.sizeBytes), true);
+  assert.equal(nonFiniteDraft.pem, '');
+
+  const validPem = '-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----';
+  let readCount = 0;
+  const validDraft = await readPemFileDraft({
+    name: 'titular.pem',
+    size: validPem.length,
+    async text() {
+      readCount += 1;
+      return validPem;
+    },
+  });
+  assert.equal(readCount, 1);
+  assert.deepEqual(validDraft, {
+    name: 'titular.pem',
+    sizeBytes: validPem.length,
+    pem: validPem,
+  });
+  assert.equal(validatePemChainDraft({ leaf: validDraft, intermediates: [] }).ready, true);
+
+  const failingReadDraft = await readPemFileDraft({
+    name: 'ilegivel.pem',
+    size: 128,
+    async text() {
+      throw new Error('erro de leitura');
+    },
+  });
+  assert.deepEqual(failingReadDraft, {
+    name: 'ilegivel.pem',
+    sizeBytes: 128,
+    pem: '',
+  });
+
+  assert.equal(formatRepresentationError(new Error('Falha no challenge')), 'Falha no challenge');
+  assert.equal(formatRepresentationError(new Error('   ')), REPRESENTATION_ERROR_FALLBACK);
+  assert.equal(formatRepresentationError('Erro de rede'), 'Erro de rede');
+  assert.equal(formatRepresentationError('   '), REPRESENTATION_ERROR_FALLBACK);
+  assert.equal(formatRepresentationError(null), REPRESENTATION_ERROR_FALLBACK);
+  assert.equal(formatRepresentationError(undefined), REPRESENTATION_ERROR_FALLBACK);
+  assert.equal(formatRepresentationError({ message: 'nao-error' }), REPRESENTATION_ERROR_FALLBACK);
 });
