@@ -140,7 +140,9 @@ export class SolanaWeb3Service {
 
   constructor() {
     if (typeof window !== 'undefined') {
-      void this.initStoredEphemeralWallet().catch(error => this.walletState.update(state => ({ ...state, error: String(error) })));
+      void this.initStoredEphemeralWallet().catch(error =>
+        this.walletState.update(state => ({ ...state, error: formatWalletInitError(error) }))
+      );
     }
   }
 
@@ -351,6 +353,10 @@ export class SolanaWeb3Service {
     }
   }
 
+  private clearStoredEphemeralWallet(): void {
+    clearEphemeralWalletStorage();
+  }
+
   private async initStoredEphemeralWallet(): Promise<void> {
     if (typeof window === 'undefined') return;
     try {
@@ -367,15 +373,13 @@ export class SolanaWeb3Service {
         await this.refreshBalance();
       }
     } catch {
-      sessionStorage.removeItem('arkhe_ephemeral_v2');
-      sessionStorage.removeItem('arkhe_ephemeral_v2_pubkey');
+      this.clearStoredEphemeralWallet();
     }
   }
 
   disconnectWallet(): void {
     this.ephemeralSecretKey = null;
-    sessionStorage.removeItem('arkhe_ephemeral_v2');
-    sessionStorage.removeItem('arkhe_ephemeral_v2_pubkey');
+    this.clearStoredEphemeralWallet();
     const provider = this.getInjectedProvider();
     if (provider && this.walletState().providerType === 'injected') {
       try {
