@@ -1038,8 +1038,11 @@ fn rtmr_extension_fails_with_a_typed_platform_error_off_linux() {
 fn rejects_co_attestation_bundle_missing_trusted_base_manifest() {
     use arkhe_tee::co_attestation::{
         build_co_attestation_bundle, derive_co_attestation_report_data,
-        verify_co_attestation_binding, ProofSchemeId, SchemeProofEnvelope, TeeCoAttestationBundle,
-        TrustedBaseManifest,
+        derive_co_attestation_report_data_with_manifest,
+        derive_co_attestation_report_data_with_workload, verify_co_attestation_binding,
+        ProofSchemeId, ProofSchemePolicy, ProofSchemeStatus, SchemeProofEnvelope,
+        TeeCoAttestationBundle, TrustedBaseManifest, CO_ATTESTATION_DOMAIN,
+        CO_ATTESTATION_MANIFEST_DOMAIN,
     };
 
     let envelope = SchemeProofEnvelope {
@@ -1222,6 +1225,201 @@ fn rejects_co_attestation_bundle_missing_trusted_base_manifest() {
         !verify_co_attestation_binding(&legacy_rd_bundle),
         "report_data sem digest do TrustedBaseManifest deve falhar fechado"
     );
+
+    // 6. (a) Não-colisão de domínio entre `derive_co_attestation_report_data_with_workload`
+    //    (`ARKHE-TEE-COATTEST-V2`) e `derive_co_attestation_report_data_with_manifest`
+    //    (`ARKHE-TEE-COATTEST-MANIFEST-V2`) mesmo para entradas idênticas.
+    assert_ne!(CO_ATTESTATION_MANIFEST_DOMAIN, CO_ATTESTATION_DOMAIN);
+    let proof_digest = envelope.proof_digest();
+    let rd_workload = derive_co_attestation_report_data_with_workload(
+        envelope.proof_scheme_id,
+        &action_digest,
+        &proof_digest,
+        &workload_id,
+    );
+    let rd_manifest_same_inputs = derive_co_attestation_report_data_with_manifest(
+        envelope.proof_scheme_id,
+        &action_digest,
+        &proof_digest,
+        &workload_id,
+        &workload_id,
+    );
+    assert_ne!(
+        rd_workload, rd_manifest_same_inputs,
+        "domínio de manifesto não pode colidir com domínio de workload para entradas idênticas"
+    );
+    let mut workload_rd_bundle = bundle.clone();
+    workload_rd_bundle.report_data = ReportData64::from(rd_workload);
+    assert!(
+        !verify_co_attestation_binding(&workload_rd_bundle),
+        "report_data derivado apenas sob ARKHE-TEE-COATTEST-V2 não pode satisfazer verificação de bundle com manifesto"
+    );
+
+    // 7. (b) Rejeição fail-closed de `workload_id == [0u8; 32]`, `action_digest == [0u8; 32]`
+    //    e de ausência de `workload_id` no JSON.
+    let zero_workload_bundle = build_co_attestation_bundle(
+        envelope.clone(),
+        action_digest,
+        Digest32::from([0u8; 32]),
+        valid_manifest.clone(),
+        1_800_000_000,
+    );
+    assert!(
+        !verify_co_attestation_binding(&zero_workload_bundle),
+        "bundle com workload_id zero deve falhar fechado"
+    );
+
+    let zero_action_bundle = build_co_attestation_bundle(
+        envelope.clone(),
+        Digest32::from([0u8; 32]),
+        workload_id,
+        valid_manifest.clone(),
+        1_800_000_000,
+    );
+    assert!(
+        !verify_co_attestation_binding(&zero_action_bundle),
+        "bundle com action_digest zero deve falhar fechado"
+    );
+
+    let mut missing_workload_json = serde_json::to_value(&bundle).expect("serializes bundle");
+    missing_workload_json
+        .as_object_mut()
+        .expect("bundle JSON object")
+        .remove("workload_id");
+    assert!(
+        serde_json::from_value::<TeeCoAttestationBundle>(missing_workload_json).is_err(),
+        "ausência de `workload_id` em TeeCoAttestationBundle deve falhar fechado"
+    );
+
+    // 8. (c) Rejeição de campos desconhecidos via `#[serde(deny_unknown_fields)]` nas 4 structs.
+    let mut unknown_bundle_json = serde_json::to_value(&bundle).expect("serializes bundle");
+    unknown_bundle_json
+        .as_object_mut()
+        .expect("bundle JSON object")
+        .insert(
+            "unexpected_field".to_string(),
+            serde_json::Value::String("forged".to_string()),
+        );
+    assert!(
+        serde_json::from_value::<TeeCoAttestationBundle>(unknown_bundle_json).is_err(),
+        "TeeCoAttestationBundle deve rejeitar campos desconhecidos"
+    );
+
+    let mut unknown_manifest_json =
+        serde_json::to_value(&valid_manifest).expect("serializes manifest");
+    unknown_manifest_json
+        .as_object_mut()
+        .expect("manifest JSON object")
+        .insert(
+            "extra_manifest_key".to_string(),
+            serde_json::Value::Bool(true),
+        );
+    assert!(
+        serde_json::from_value::<TrustedBaseManifest>(unknown_manifest_json).is_err(),
+        "TrustedBaseManifest deve rejeitar campos desconhecidos"
+    );
+
+    let mut unknown_envelope_json = serde_json::to_value(&envelope).expect("serializes envelope");
+    unknown_envelope_json
+        .as_object_mut()
+        .expect("envelope JSON object")
+        .insert(
+            "shadow_proof".to_string(),
+            serde_json::Value::String("deadbeef".to_string()),
+        );
+    assert!(
+        serde_json::from_value::<SchemeProofEnvelope>(unknown_envelope_json).is_err(),
+        "SchemeProofEnvelope deve rejeitar campos desconhecidos"
+    );
+
+    let policy = ProofSchemePolicy::new(
+        ProofSchemeId::Bn254Groth16,
+        ProofSchemeStatus::Active,
+        1_900_000_000,
+        true,
+    )
+    .expect("política BN254 válida");
+    let mut unknown_policy_json = serde_json::to_value(policy).expect("serializes policy");
+    unknown_policy_json
+        .as_object_mut()
+        .expect("policy JSON object")
+        .insert("bypass_tee".to_string(), serde_json::Value::Bool(true));
+    assert!(
+        serde_json::from_value::<ProofSchemePolicy>(unknown_policy_json).is_err(),
+        "ProofSchemePolicy deve rejeitar campos desconhecidos"
+    );
+
+    // 9. (d) Rejeição de placeholders, hashes all-zero e espaços nas bordas em `TrustedBaseManifest`.
+    let zero_hex_32 = "00".repeat(32);
+    let prefixed_zero_hex_32 = format!("0x{zero_hex_32}");
+    let invalid_values = [
+        "TODO",
+        "todo",
+        "TBD",
+        "N/A",
+        "n/a",
+        "UNKNOWN",
+        "PLACEHOLDER",
+        zero_hex_32.as_str(),
+        prefixed_zero_hex_32.as_str(),
+        "0x",
+        " rustc 1.85.0",
+        "rustc 1.85.0 ",
+        "\trustc 1.85.0\n",
+    ];
+    for bad_val in invalid_values {
+        let bad_manifests: [(&str, TrustedBaseManifest); 5] = [
+            (
+                "source_hash",
+                TrustedBaseManifest {
+                    source_hash: bad_val.to_string(),
+                    ..valid_manifest.clone()
+                },
+            ),
+            (
+                "binary_hash",
+                TrustedBaseManifest {
+                    binary_hash: bad_val.to_string(),
+                    ..valid_manifest.clone()
+                },
+            ),
+            (
+                "compiler_version",
+                TrustedBaseManifest {
+                    compiler_version: bad_val.to_string(),
+                    ..valid_manifest.clone()
+                },
+            ),
+            (
+                "axioms_manifest_hash",
+                TrustedBaseManifest {
+                    axioms_manifest_hash: bad_val.to_string(),
+                    ..valid_manifest.clone()
+                },
+            ),
+            (
+                "enclave_measurement_hex",
+                TrustedBaseManifest {
+                    enclave_measurement_hex: bad_val.to_string(),
+                    ..valid_manifest.clone()
+                },
+            ),
+        ];
+
+        for (field_name, bad_manifest) in bad_manifests {
+            let bad_bundle = build_co_attestation_bundle(
+                envelope.clone(),
+                action_digest,
+                workload_id,
+                bad_manifest,
+                1_800_000_000,
+            );
+            assert!(
+                !verify_co_attestation_binding(&bad_bundle),
+                "campo `{field_name}` com valor inválido `{bad_val:?}` deve ser rejeitado fail-closed"
+            );
+        }
+    }
 }
 
 #[cfg(feature = "model-attestation")]
