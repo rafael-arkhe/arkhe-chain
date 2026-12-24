@@ -115,6 +115,40 @@ export function db() {
   `);
   return instance;
 }
+const initializedSchemas = new WeakMap();
+/**
+ * Executa a inicialização idempotente de schema no máximo uma vez por par
+ * `(connection, key)`. Quando `connection.isTransaction` está ativo, executa
+ * `fn(connection)` sem marcar a chave como concluída para manter segurança sob
+ * `ROLLBACK`.
+ *
+ * @param {import('node:sqlite').DatabaseSync} connection
+ * @param {string} key
+ * @param {(connection: import('node:sqlite').DatabaseSync) => void} fn
+ * @returns {boolean} `true` quando `fn` foi executada; `false` quando já estava inicializada.
+ */
+export function runSchemaInitOnce(connection, key, fn) {
+  if (!connection || typeof connection !== 'object') {
+    throw new TypeError('runSchemaInitOnce requer uma conexão SQLite válida.');
+  }
+  if (typeof key !== 'string' || key.length === 0) {
+    throw new TypeError('runSchemaInitOnce requer uma chave de schema não vazia.');
+  }
+  if (typeof fn !== 'function') {
+    throw new TypeError('runSchemaInitOnce requer uma função de inicialização.');
+  }
+  if (initializedSchemas.get(connection)?.has(key)) return false;
+  fn(connection);
+  if (!connection.isTransaction) {
+    let completed = initializedSchemas.get(connection);
+    if (!completed) {
+      completed = new Set();
+      initializedSchemas.set(connection, completed);
+    }
+    completed.add(key);
+  }
+  return true;
+}
 const sleeper = new Int32Array(new SharedArrayBuffer(4));
 export const sqliteBusy = error => error?.errcode === 5 || (error?.errcode & 255) === 5 || error?.code === 'SQLITE_BUSY';
 // Retry only lock acquisition: never replay a callback with application side effects.
