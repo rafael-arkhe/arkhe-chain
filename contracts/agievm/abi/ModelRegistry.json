@@ -639,6 +639,42 @@
     {
       "inputs": [
         {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        }
+      ],
+      "name": "openWeightSpec",
+      "outputs": [
+        {
+          "components": [
+            {
+              "internalType": "bool",
+              "name": "isOpenWeight",
+              "type": "bool"
+            },
+            {
+              "internalType": "enum ModelRegistry.AllowedInterface",
+              "name": "allowedInterface",
+              "type": "uint8"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "weightsHash",
+              "type": "bytes32"
+            }
+          ],
+          "internalType": "struct ModelRegistry.OpenWeightSpec",
+          "name": "",
+          "type": "tuple"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
           "internalType": "string",
           "name": "modelName",
           "type": "string"
@@ -1406,6 +1442,34 @@
       "inputs": [
         {
           "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bool",
+          "name": "isOpenWeight",
+          "type": "bool"
+        },
+        {
+          "internalType": "enum ModelRegistry.AllowedInterface",
+          "name": "allowedInterface",
+          "type": "uint8"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "weightsHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "setOpenWeightSpec",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
           "name": "proofSchemeId",
           "type": "bytes32"
         },
@@ -1929,6 +1993,37 @@
         {
           "indexed": true,
           "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bool",
+          "name": "isOpenWeight",
+          "type": "bool"
+        },
+        {
+          "indexed": false,
+          "internalType": "enum ModelRegistry.AllowedInterface",
+          "name": "allowedInterface",
+          "type": "uint8"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "weightsHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "OpenWeightSpecBound",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
           "name": "proofSchemeId",
           "type": "bytes32"
         }
@@ -2424,7 +2519,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "284960b192931793232132699b673b9bfe04953fc412302085fe71a1d1a93be4",
+  "abi_sha256": "f251e659d34dadc47974a949568eedfc4ddf8b6560108cb47510d361756f50c8",
   "contract": "ModelRegistry",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

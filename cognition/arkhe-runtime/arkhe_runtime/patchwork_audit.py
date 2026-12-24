@@ -52,6 +52,14 @@ from arkhe_runtime.aaca_gates import (
     SignedGateEvidence,
     derive_epistemic_state,
 )
+from arkhe_runtime.cost_model import (
+    D02ExperimentManifest,
+    D02VerificationResult,
+    ThermodynamicEfficiencyError,
+)
+from arkhe_runtime.cost_model import (
+    verify_d02_thermodynamic_efficiency_evidence as _verify_d02_evidence,
+)
 from arkhe_runtime.eval_receipt import EvaluationReceiptError, EvaluatorKeyRegistry
 from arkhe_runtime.experiment_contract import (
     DependencyGraph,
@@ -2958,6 +2966,20 @@ def _validate_canonical_taxonomy() -> None:
                 )
 
 
+def verify_d02_thermodynamic_efficiency_evidence(
+    evidence: D02ExperimentManifest | Mapping[str, Any],
+) -> D02VerificationResult:
+    """Consumidor fail-closed de auditoria para evidência termodinâmica D02 (`AACA-D02-EXP-001`)."""
+    try:
+        return _verify_d02_evidence(evidence)
+    except ThermodynamicEfficiencyError as exc:
+        raise PatchworkAuditError(
+            f"Falha fail-closed na verificação termodinâmica D02: {exc}",
+            reason=exc.reason,
+            item_id="H3",
+        ) from exc
+
+
 def verify_px_c001_substrate_boundary(
     attestation: PxCAbiBoundaryAttestation,
     *,
@@ -3256,12 +3278,15 @@ def verify_patchwork_scorecard_gate(
     *,
     scorecard: PatchworkScorecardV2 | None = None,
     execution_receipts: Sequence[ExecutionEvidenceReceipt] | None = None,
+    d02_evidence: D02ExperimentManifest | Mapping[str, Any] | None = None,
     aaca_bundles_by_item: Mapping[str, tuple[GateEvidenceBundle, EvaluatorKeyRegistry]]
     | None = None,
     evidence_manifest: PatchworkEvidenceManifest | None = None,
 ) -> PatchworkScorecardV2:
     """Portão fail-closed da taxonomia canônica, recibos de execução SHA-256 e scorecard Patchwork AGI v2.0."""
     _validate_canonical_taxonomy()
+    if d02_evidence is not None:
+        verify_d02_thermodynamic_efficiency_evidence(d02_evidence)
     normalized_bundles = dict(_normalize_aaca_bundles_by_item(aaca_bundles_by_item))
     effective_receipts = execution_receipts
     derivation_timestamp: int | None = _DEFAULT_AACA_DERIVATION_TIMESTAMP

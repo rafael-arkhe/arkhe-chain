@@ -51,6 +51,7 @@ from arkhe_runtime.inference_envelope import (  # noqa: E402
     REASON_REJECTED_MODEL_WEIGHTS_MISMATCH_HEX,
     SECP256K1_N,
     UNATTESTED_LOCAL_HARDWARE_QUOTE,
+    AgencyTier,
     BitLlmInferenceOutput,
     compute_accounted_tokens,
     compute_sha256_hex,
@@ -74,7 +75,7 @@ class DeterministicBitLlmBackend:
         *,
         weights_sha256: str = CANONICAL_WEIGHTS_SHA256,
         workload_id: str = "workload:bitllm-g4-local-v1",
-        hardware_quote: str = "",
+        hardware_quote: str = "TDX:attestation-quote-0123456789abcdef",
         prompt_tokens: int = 80,
         completion_tokens: int = 25,
         sleep_secs: float = 0.0,
@@ -178,12 +179,16 @@ def test_bitllm_g4_full_flow_signed_envelope_and_deterministic_replay() -> None:
     sim = LocalActionGateSimulator(
         model_id=MODEL_ID_BITLLM,
         model_registry=registry,
+        require_tee_attestation=False,
     )
     client = ActionGateClient(
         model_id=MODEL_ID_BITLLM,
         bitllm_gateway=gateway,
         model_registry=registry,
-        bitllm_executor=sim.execute_with_bitllm_receipt,
+        require_tee_attestation=False,
+        bitllm_executor=lambda p, a, n, pr, env: sim.execute_with_bitllm_receipt(
+            p, a, n, pr, env, agency_tier=AgencyTier.EPISTEMIC_ADVISORY
+        ),
     )
 
     receipt = client.execute_action_with_bitllm(
@@ -193,6 +198,7 @@ def test_bitllm_g4_full_flow_signed_envelope_and_deterministic_replay() -> None:
         telemetry={"cpu_usage": 0.31, "network_latency": 11.5},
         step_index=0,
         seed=DETERMINISTIC_SEED,
+        agency_tier=AgencyTier.EPISTEMIC_ADVISORY,
     )
 
     assert receipt.approved is True
@@ -229,7 +235,10 @@ def test_bitllm_g4_full_flow_signed_envelope_and_deterministic_replay() -> None:
     assert anchored[0].mmr_root == receipt.mmr_root
 
     # Replay determinístico: mesma entrada + seed deve reproduzir digests idênticos.
-    replay_ok, replayed_env, replay_reason = client.replay_bitllm_receipt(receipt)
+    replay_ok, replayed_env, replay_reason = client.replay_bitllm_receipt(
+        receipt,
+        agency_tier=AgencyTier.EPISTEMIC_ADVISORY,
+    )
     assert replay_ok is True
     assert replay_reason == REASON_APPROVED_HEX
     assert replayed_env is not None
@@ -586,7 +595,8 @@ def test_bitllm_g4_rejects_invalid_signature_high_s_and_tampered_envelope_fail_c
         step_index=0,
         seed=DETERMINISTIC_SEED,
         proposal_hash=proposal_hash,
-        precomputed_envelope=valid_env,
+        precomputed_envelope=replace(valid_env, hardware_quote=UNATTESTED_LOCAL_HARDWARE_QUOTE),
+        agency_tier=AgencyTier.EPISTEMIC_ADVISORY,
     )
     assert res_unattested.approved is False
     assert res_unattested.reason_code == REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX

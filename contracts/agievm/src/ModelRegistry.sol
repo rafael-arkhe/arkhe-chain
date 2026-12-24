@@ -20,6 +20,20 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         REVOKED
     }
 
+    /// @notice Interface operacional permitida para modelos registrados (fronteira AgencyThreshold).
+    enum AllowedInterface {
+        UNSPECIFIED,
+        EPISTEMIC_ONLY,
+        INFRASTRUCTURAL_WITH_TEE
+    }
+
+    /// @notice Especificação on-chain de governança para modelos open-weight.
+    struct OpenWeightSpec {
+        bool isOpenWeight;
+        AllowedInterface allowedInterface;
+        bytes32 weightsHash;
+    }
+
     enum ExpressivityClass {
         UNSPECIFIED,
         TC0,
@@ -104,6 +118,9 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     );
     event ModelWeightsHashBound(bytes32 indexed modelId, bytes32 indexed weightsHash);
     event RequireAssuranceBundleBeforePromoteUpdated(bool required);
+    event OpenWeightSpecBound(
+        bytes32 indexed modelId, bool isOpenWeight, AllowedInterface allowedInterface, bytes32 weightsHash
+    );
     event ModelExpressivityBound(
         bytes32 indexed modelId, ExpressivityClass indexed expressivityClass, bytes32 indexed archExpressivityDigest
     );
@@ -136,6 +153,7 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     mapping(bytes32 => bytes32) private _modelRefutationHashes;
     mapping(bytes32 => bytes32) private _modelAssuranceBundleHashes;
     mapping(bytes32 => bytes32) private _assuranceBundleByModelAndWeights;
+    mapping(bytes32 => OpenWeightSpec) private _openWeightSpecs;
     mapping(bytes32 => ExpressivityClass) private _modelExpressivityClass;
     mapping(bytes32 => bytes32) private _modelArchExpressivityDigests;
 
@@ -220,6 +238,24 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     /// @notice Retorna o `proofSchemeId` vinculado a `modelId` (ou `bytes32(0)` se não vinculado).
     function modelProofScheme(bytes32 modelId) external view returns (bytes32) {
         return _modelProofSchemes[modelId];
+    }
+
+    /// @notice Retorna a especificação open-weight (`OpenWeightSpec`) vinculada a `modelId`.
+    function openWeightSpec(bytes32 modelId) external view returns (OpenWeightSpec memory) {
+        return _openWeightSpecs[modelId];
+    }
+
+    /// @notice Vincula a especificação open-weight e a interface operacional permitida sob governança.
+    function setOpenWeightSpec(
+        bytes32 modelId,
+        bool isOpenWeight,
+        AllowedInterface allowedInterface,
+        bytes32 weightsHash
+    ) external onlyGovernance {
+        if (_models[modelId] == address(0)) revert ModelNotRegistered(modelId);
+        _openWeightSpecs[modelId] =
+            OpenWeightSpec({isOpenWeight: isOpenWeight, allowedInterface: allowedInterface, weightsHash: weightsHash});
+        emit OpenWeightSpecBound(modelId, isOpenWeight, allowedInterface, weightsHash);
     }
 
     /// @notice Avalia em modo fail-closed se `proofSchemeId` está ativo, não expirado e se exige TEE.
