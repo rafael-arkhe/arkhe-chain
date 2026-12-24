@@ -11,6 +11,7 @@ import contextlib
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -21,7 +22,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 try:
     import fcntl
@@ -2574,3 +2575,187 @@ class EpisodicMemoryWormGraphAdapter:
                 continue
             matched.append(episode)
         return matched
+
+
+# =============================================================================
+# Autonomous State Management (ASM) — Interfaces de Working Memory (ASM-G1..G3)
+# =============================================================================
+
+
+class AsmStateError(ValueError):
+    """Falha fechada em transições de working memory ASM (NaN, deleção destrutiva ou contrato inválido)."""
+
+
+class AsmLifecycleState(str, Enum):
+    """Estados explícitos do ciclo de vida de um slot de working memory ASM (`ASM-G1`)."""
+
+    ACTIVE = "active"
+    UNCERTAIN_RETAINED = "uncertain_retained"
+    COMPRESSED = "compressed"
+    RETIRED = "retired"
+
+
+class AsmTransitionKind(str, Enum):
+    """Tipos canônicos de transição de estado que emitem `Candidate Act` verificável (`ASM-G3`)."""
+
+    ADMIT = "admit"
+    RETAIN_UNCERTAIN = "retain_uncertain"
+    BACKPROPAGATE_RELEVANCE = "backpropagate_relevance"
+    COMPRESS = "compress"
+    RETIRE = "retire"
+
+
+def _validate_unit_float(value: float, *, field_name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise AsmStateError(f"FAIL_CLOSED:ASM_INVALID_{field_name.upper()}:tipo_invalido")
+    numeric = float(value)
+    if not math.isfinite(numeric) or numeric < 0.0 or numeric > 1.0:
+        raise AsmStateError(
+            f"FAIL_CLOSED:ASM_INVALID_{field_name.upper()}:fora_do_intervalo_unitario:{numeric!r}"
+        )
+    return numeric
+
+
+@dataclass(frozen=True)
+class AsmSlot:
+    """Slot imutável de working memory ASM com relevância, incerteza explícita e proveniência."""
+
+    slot_id: str
+    content: str
+    relevance: float
+    uncertainty: float
+    state: AsmLifecycleState = AsmLifecycleState.ACTIVE
+    step_index: int = 0
+    provenance_hash: str = ""
+    causal_parents: tuple[str, ...] = ()
+    source_slot_ids: tuple[str, ...] = ()
+    retired_reason: str | None = None
+    tainted: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.slot_id, str) or not self.slot_id.strip():
+            raise AsmStateError("FAIL_CLOSED:ASM_EMPTY_SLOT_ID")
+        _validate_unit_float(self.relevance, field_name="relevance")
+        _validate_unit_float(self.uncertainty, field_name="uncertainty")
+        if self.state == AsmLifecycleState.RETIRED and not (
+            isinstance(self.retired_reason, str) and self.retired_reason.strip()
+        ):
+            raise AsmStateError("FAIL_CLOSED:ASM_RETIRED_WITHOUT_REASON")
+
+
+@dataclass(frozen=True)
+class AsmCandidateAct:
+    """Candidate Act determinístico emitido para cada transição de working memory (`ASM-G3`)."""
+
+    act_id: str
+    transition: AsmTransitionKind
+    target_slot_ids: tuple[str, ...]
+    resulting_slot_id: str | None
+    from_states: tuple[AsmLifecycleState, ...]
+    to_state: AsmLifecycleState
+    reason: str
+    relevance: float
+    uncertainty: float
+    provenance_hash: str
+    receipt_hash: str
+    non_destructive: bool = True
+
+    def __post_init__(self) -> None:
+        if not self.non_destructive:
+            raise AsmStateError("FAIL_CLOSED:ASM_DESTRUCTIVE_TRANSITION_FORBIDDEN")
+        _validate_unit_float(self.relevance, field_name="relevance")
+        _validate_unit_float(self.uncertainty, field_name="uncertainty")
+        if not self.receipt_hash or not self.receipt_hash.startswith("0x"):
+            raise AsmStateError("FAIL_CLOSED:ASM_MISSING_RECEIPT_HASH")
+
+
+@dataclass(frozen=True)
+class AsmEvaluationResult:
+    """Resultado consolidado de uma avaliação ASM dentro de um ciclo cognitivo."""
+
+    admitted_slot: AsmSlot | None
+    candidate_acts: tuple[AsmCandidateAct, ...]
+    active_slot_ids: tuple[str, ...]
+    retired_slot_ids: tuple[str, ...]
+    compressed_slot_ids: tuple[str, ...]
+    non_destructive: bool = True
+    mutated: bool = False
+
+
+@runtime_checkable
+class AsmPolicyProtocol(Protocol):
+    """Contrato canônico do controlador autônomo de working memory (`ASM-G1..G3`)."""
+
+    def admit(
+        self,
+        slot_id: str,
+        content: str,
+        *,
+        relevance: float,
+        uncertainty: float,
+        step_index: int = 0,
+        causal_parents: Sequence[str] = (),
+        tainted: bool = False,
+        reason: str = "admit_working_memory",
+    ) -> tuple[AsmSlot, tuple[AsmCandidateAct, ...]]:
+        """Admite um slot em working memory, retendo sob incerteza ou aposentando excedentes sem deleção."""
+        ...
+
+    def backpropagate_relevance(
+        self,
+        target_slot_id: str,
+        delta: float,
+        *,
+        reason: str = "relevance_backpropagation",
+    ) -> tuple[AsmCandidateAct, ...]:
+        """Retropropaga relevância do slot alvo para seus predecessores causais."""
+        ...
+
+    def compress(
+        self,
+        slot_ids: Sequence[str],
+        *,
+        summary_slot_id: str,
+        summary_content: str,
+        step_index: int = 0,
+        reason: str = "compress_with_provenance",
+    ) -> tuple[AsmSlot, tuple[AsmCandidateAct, ...]]:
+        """Comprime slots preservando proveniência criptográfica e aposentando originais sem deleção."""
+        ...
+
+    def retire(
+        self,
+        slot_id: str,
+        *,
+        reason: str,
+    ) -> tuple[AsmSlot, AsmCandidateAct]:
+        """Aposenta um slot de forma estritamente não destrutiva emitindo `Candidate Act`."""
+        ...
+
+    def evaluate_cycle(
+        self,
+        *,
+        anchor: str,
+        telemetry: Mapping[str, Any],
+        step_index: int,
+        retrieved_memories: Sequence[Any] | None = None,
+        mutate: bool = False,
+    ) -> AsmEvaluationResult:
+        """Avalia e opcionalmente atualiza a working memory no ciclo `decide()`."""
+        ...
+
+    def get_slot(self, slot_id: str) -> AsmSlot | None:
+        """Recupera qualquer slot por ID, incluindo slots comprimidos ou aposentados."""
+        ...
+
+    def active_slots(self) -> tuple[AsmSlot, ...]:
+        """Retorna os slots ativos (incluindo `ACTIVE`, `UNCERTAIN_RETAINED` e `COMPRESSED`)."""
+        ...
+
+    def retired_slots(self) -> tuple[AsmSlot, ...]:
+        """Retorna os slots aposentados não destrutivamente (`RETIRED`)."""
+        ...
+
+    def candidate_acts(self) -> tuple[AsmCandidateAct, ...]:
+        """Retorna o log append-only de `Candidate Act`s emitidos pelo controlador."""
+        ...
