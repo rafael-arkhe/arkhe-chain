@@ -1943,6 +1943,10 @@ def test_benchmark_bpe_fertility_spec_passes_pretraining_promotion_gate(tmp_path
             algorithm_id="A21",
             derived_epistemic_state="EMPIRICALLY_TESTED",
             epistemic_derivation_digest=HEX_B,
+            expressivity_class="TC0",
+            permutation_composition_status="OUT_OF_CLASS",
+            permutation_composition_digest=HEX_C,
+            negative_boundary_digest=HEX_D,
             global_agi_validated=False,
         )
         gate = PretrainingPromotionGate(min_external_replications=1)

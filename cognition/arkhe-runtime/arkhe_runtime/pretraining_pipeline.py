@@ -40,6 +40,10 @@ from arkhe_runtime.aaca_gates import (
     GateEvidenceBundle,
     derive_epistemic_state,
 )
+from arkhe_runtime.arch_expressivity_bench import (
+    NegativeBoundaryBenchmarkReport,
+    PermutationCompositionReport,
+)
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
 from arkhe_runtime.experiment_contract import (
     ExperimentContractError,
@@ -1186,6 +1190,8 @@ class PretrainingModelRegistry:
         aibom_document: AibomDocument | None = None,
         algorithm_card: AlgorithmCardV1 | None = None,
         gate_evidence_bundle: GateEvidenceBundle | None = None,
+        permutation_composition_report: PermutationCompositionReport | None = None,
+        negative_boundary_report: NegativeBoundaryBenchmarkReport | None = None,
         expected_dvc_manifest_sha256: str | None = None,
         min_ood_f6_score: float = DEFAULT_MIN_OOD_F6_SCORE,
         gate_kwargs: Mapping[str, Any] | None = None,
@@ -1314,6 +1320,38 @@ class PretrainingModelRegistry:
         if effective_f1_manifest is not None:
             extra_kwargs["f1_manifest"] = effective_f1_manifest
 
+        gate_perm_report = extra_kwargs.pop("permutation_composition_report", None)
+        if (
+            permutation_composition_report is not None
+            and gate_perm_report is not None
+            and permutation_composition_report != gate_perm_report
+        ):
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09: permutation_composition_report conflitante entre argumento direto e gate_kwargs.",
+                reason="conflicting_permutation_composition_report_arguments",
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            )
+        effective_perm_report = (
+            permutation_composition_report
+            if permutation_composition_report is not None
+            else gate_perm_report
+        )
+
+        gate_neg_report = extra_kwargs.pop("negative_boundary_report", None)
+        if (
+            negative_boundary_report is not None
+            and gate_neg_report is not None
+            and negative_boundary_report != gate_neg_report
+        ):
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09: negative_boundary_report conflitante entre argumento direto e gate_kwargs.",
+                reason="conflicting_negative_boundary_report_arguments",
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            )
+        effective_neg_report = (
+            negative_boundary_report if negative_boundary_report is not None else gate_neg_report
+        )
+
         pinned_shard_digest = _normalize_digest_hex(pinned_manifest.shard_report_digest)
         pinned_mup_digest = _normalize_digest_hex(pinned_manifest.mup_coordinate_digest)
         pinned_tokenizer_digest = _normalize_digest_hex(pinned_manifest.tokenizer_digest)
@@ -1440,6 +1478,8 @@ class PretrainingModelRegistry:
                 expected_algorithm_id=verified_algorithm_id,
                 expected_derived_epistemic_state=verified_epistemic_state,
                 expected_epistemic_derivation_digest=verified_derivation_digest,
+                permutation_composition_report=effective_perm_report,
+                negative_boundary_report=effective_neg_report,
                 now=effective_now,
                 **extra_kwargs,
             )
