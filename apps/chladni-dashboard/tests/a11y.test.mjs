@@ -748,3 +748,38 @@ test('event inspection modal safely renders XSS payload as textContent and copie
     else delete globalThis.navigator;
   }
 });
+
+test('no generic <div>/<span> with aria-label or aria-labelledby without explicit role', () => {
+  const violations = [];
+  const tagPattern = /<(div|span)(?=[\s>/])/gi;
+  let match;
+  while ((match = tagPattern.exec(html)) !== null) {
+    const start = match.index;
+    let i = start + match[0].length;
+    let quote = null;
+    while (i < html.length) {
+      const ch = html[i];
+      if (quote) {
+        if (ch === quote) quote = null;
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === '>') {
+        break;
+      }
+      i += 1;
+    }
+    const openTag = html.slice(start, i + 1);
+    const hasAriaName = /\baria-label(?:ledby)?\s*=/i.test(openTag);
+    const hasExplicitRole = /\brole\s*=/i.test(openTag);
+    if (hasAriaName && !hasExplicitRole) {
+      const line = html.slice(0, start).split('\n').length;
+      violations.push(`public/index.html:${line} — ${openTag.replace(/\s+/g, ' ').trim()}`);
+    }
+  }
+
+  assert.deepEqual(
+    violations,
+    [],
+    `WCAG 2.2 SC 4.1.2 / WAI-ARIA 1.2 (#generic) aria-prohibited-attr: elementos <div>/<span> sem role explícito não podem usar aria-label/aria-labelledby:\n${violations.join('\n')}`,
+  );
+});

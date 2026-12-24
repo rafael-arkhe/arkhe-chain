@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -1065,5 +1065,81 @@ test('test_enterprise_onboarding_disables_inputs_while_busy', () => {
     step5Src,
     /<input[^<]*type="checkbox"[^<]*checked=\{confirmed\}[^<]*disabled=\{busy\}[^<]*\/>/,
     'Etapa 5 deve aplicar disabled={busy} no checkbox de confirmação final',
+  );
+});
+
+function collectSourceFiles(dir) {
+  const results = [];
+  if (!existsSync(dir)) return results;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const fullPath = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...collectSourceFiles(fullPath));
+    } else if (/\.(tsx|jsx|html)$/i.test(entry.name)) {
+      results.push(fullPath);
+    }
+  }
+  return results;
+}
+
+function findGenericElementsWithProhibitedAriaLabel(source) {
+  const violations = [];
+  const tagPattern = /<(div|span)(?=[\s>/])/g;
+  let match;
+  while ((match = tagPattern.exec(source)) !== null) {
+    const start = match.index;
+    let i = start + match[0].length;
+    let braceDepth = 0;
+    let quote = null;
+    while (i < source.length) {
+      const ch = source[i];
+      if (quote) {
+        if (ch === '\\') {
+          i += 2;
+          continue;
+        }
+        if (ch === quote) quote = null;
+      } else if (ch === '"' || ch === "'" || ch === '`') {
+        quote = ch;
+      } else if (ch === '{') {
+        braceDepth += 1;
+      } else if (ch === '}') {
+        braceDepth = Math.max(0, braceDepth - 1);
+      } else if (ch === '>' && braceDepth === 0) {
+        break;
+      }
+      i += 1;
+    }
+    const openTag = source.slice(start, i + 1);
+    const hasAriaName = /\baria-label(?:ledby)?\s*=/.test(openTag);
+    const hasExplicitRole = /\brole\s*=/.test(openTag);
+    if (hasAriaName && !hasExplicitRole) {
+      const line = source.slice(0, start).split('\n').length;
+      violations.push({ line, tag: match[1], openTag: openTag.replace(/\s+/g, ' ').trim() });
+    }
+  }
+  return violations;
+}
+
+test('no generic <div>/<span> with aria-label or aria-labelledby without explicit role', () => {
+  const files = [
+    ...collectSourceFiles(join(root, 'app')),
+    ...collectSourceFiles(join(root, 'components')),
+  ];
+  assert.ok(files.length > 0, 'Deve localizar arquivos TSX/JSX em app/ e components/');
+
+  const violations = [];
+  for (const filePath of files) {
+    const content = readFileSync(filePath, 'utf8');
+    const relPath = filePath.slice(root.length + 1);
+    for (const hit of findGenericElementsWithProhibitedAriaLabel(content)) {
+      violations.push(`${relPath}:${hit.line} — ${hit.openTag}`);
+    }
+  }
+
+  assert.deepEqual(
+    violations,
+    [],
+    `WCAG 2.2 SC 4.1.2 / WAI-ARIA 1.2 (#generic) aria-prohibited-attr: elementos <div>/<span> sem role explícito não podem usar aria-label/aria-labelledby:\n${violations.join('\n')}`,
   );
 });
