@@ -1,540 +1,450 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://arkhe.dev/schemas/aaca/aaca-f0.v1.schema.json",
-  "title": "Pacote Consolidado de Schemas AACA-F0.0 (v1)",
-  "description": "Fonte única de verdade em JSON Schema Draft 2020-12 fechado (additionalProperties: false) para os cinco contratos AACA-F0.0 (P_v1, exit_status, BootstrapManifest, CauseResolutionEvent e AlgorithmCardV1), consumível por Python (jsonschema Draft202012Validator) e Rust (jsonschema).",
+  "title": "Arkhe AACA-F0 Consolidated Contract Bundle (v1)",
+  "description": "Pacote consolidado em JSON Schema Draft 2020-12 dos 5 contratos fechados AACA-F0 (P_v1, exit_status, BootstrapManifest, CauseResolutionEvent e AlgorithmCardV1), com fonte única de verdade consumível por Python (jsonschema Draft202012Validator) e Rust (jsonschema).",
   "oneOf": [
-    {
-      "$ref": "#/$defs/P_v1"
-    },
-    {
-      "$ref": "#/$defs/exit_status"
-    },
-    {
-      "$ref": "#/$defs/BootstrapManifest"
-    },
-    {
-      "$ref": "#/$defs/CauseResolutionEvent"
-    },
-    {
-      "$ref": "#/$defs/AlgorithmCardV1"
-    }
+    { "$ref": "#/$defs/P_v1" },
+    { "$ref": "#/$defs/exit_status" },
+    { "$ref": "#/$defs/BootstrapManifest" },
+    { "$ref": "#/$defs/CauseResolutionEvent" },
+    { "$ref": "#/$defs/AlgorithmCardV1" }
   ],
   "$defs": {
-    "sha256_hex": {
-      "description": "Digest SHA-256 em 64 dígitos hexadecimais minúsculos, proibindo o digest nulo (64 zeros).",
+    "Sha256Hex": {
+      "description": "Digest SHA-256 hexadecimal minúsculo de 64 caracteres, proibindo o digest nulo (64 zeros).",
       "type": "string",
       "pattern": "^[0-9a-f]{64}$",
       "not": {
         "const": "0000000000000000000000000000000000000000000000000000000000000000"
       }
     },
-    "ed25519_public_key_hex": {
-      "description": "Chave pública Ed25519 (32 bytes) em 64 dígitos hexadecimais minúsculos não nulos.",
+    "Ed25519PublicKeyHex": {
+      "description": "Chave pública Ed25519 (32 bytes) em hexadecimal minúsculo não nulo.",
       "type": "string",
       "pattern": "^[0-9a-f]{64}$",
       "not": {
         "const": "0000000000000000000000000000000000000000000000000000000000000000"
       }
     },
-    "ed25519_signature_hex": {
-      "description": "Assinatura destacada Ed25519 (64 bytes) em 128 dígitos hexadecimais minúsculos não nulos.",
+    "Ed25519SignatureHex": {
+      "description": "Assinatura Ed25519 (64 bytes) em hexadecimal minúsculo não nulo.",
       "type": "string",
       "pattern": "^[0-9a-f]{128}$",
       "not": {
         "const": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
       }
     },
-    "rfc3339_utc": {
-      "description": "Carimbo temporal estrito RFC 3339 em UTC (sufixo Z).",
+    "Iso8601UtcDateTime": {
+      "description": "Carimbo temporal RFC 3339 estritamente em UTC (sufixo Z).",
       "type": "string",
       "format": "date-time",
-      "pattern": "^[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\\.[0-9]{1,9})?Z$"
+      "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]{1,9})?Z$"
     },
-    "https_uri": {
-      "description": "URI HTTPS estrito sem espaços em branco.",
+    "HttpsUri": {
+      "description": "URI HTTPS canônica sem espaços em branco.",
       "type": "string",
       "format": "uri",
-      "pattern": "^https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?:/[^\\s]*)?$"
+      "minLength": 9,
+      "maxLength": 2048,
+      "pattern": "^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[^\\s]*)?$"
     },
-    "uuid_rfc4122": {
-      "description": "Identificador UUID RFC 4122/9562 em letras minúsculas.",
+    "UuidCanonical": {
+      "description": "Identificador UUID canônico em letras minúsculas.",
       "type": "string",
       "format": "uuid",
-      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
     },
-    "safe_uint": {
-      "description": "Inteiro não-negativo na faixa segura IEEE 754 binary64 (B22 P8: 0 .. 2^53 - 1).",
-      "type": "integer",
-      "minimum": 0,
-      "maximum": 9007199254740991
-    },
-    "non_empty_string": {
-      "description": "String UTF-8 NFC não vazia (ao menos um caractere visível) dentro do limite B22 MAX_STRING_BYTES (65536).",
+    "NonEmptyString": {
+      "description": "Texto UTF-8 não vazio (contendo ao menos um caractere não espaço) respeitando MAX_STRING_BYTES (65536).",
       "type": "string",
       "minLength": 1,
       "maxLength": 65536,
       "pattern": "\\S"
     },
-    "subject_digest": {
-      "title": "SubjectDigest (Tipado por Domínio)",
-      "description": "Definição explícita e discriminada de subject_digest vinculando subject_type, domain_tag canônico e digest SHA-256 não nulo.",
+    "SafeUInt53": {
+      "description": "Inteiro não-negativo na faixa segura IEEE 754 binary64 (B22 P8: 0..2^53-1).",
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "SubjectDigestAlgorithmCard": {
       "type": "object",
       "additionalProperties": false,
-      "required": [
-        "subject_type",
-        "domain_tag",
-        "hash_algorithm",
-        "digest_hex"
-      ],
+      "required": ["subject_type", "domain_tag", "algorithm", "digest_hex"],
       "properties": {
-        "subject_type": {
-          "type": "string",
-          "enum": [
-            "evidence_manifest",
-            "bootstrap_manifest",
-            "cause_resolution_event",
-            "algorithm_card",
-            "result_digest",
-            "transition_digest",
-            "merkle_leaf",
-            "merkle_root"
-          ]
-        },
-        "domain_tag": {
-          "type": "string"
-        },
-        "hash_algorithm": {
-          "const": "SHA-256"
-        },
-        "digest_hex": {
-          "$ref": "#/$defs/sha256_hex"
-        }
-      },
+        "subject_type": { "const": "algorithm_card" },
+        "domain_tag": { "const": "AACA:SUBJECT:ALGORITHM_CARD:v1" },
+        "algorithm": { "const": "SHA-256" },
+        "digest_hex": { "$ref": "#/$defs/Sha256Hex" }
+      }
+    },
+    "SubjectDigestEvidenceArtifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["subject_type", "domain_tag", "algorithm", "digest_hex"],
+      "properties": {
+        "subject_type": { "const": "evidence_artifact" },
+        "domain_tag": { "const": "AACA:SUBJECT:EVIDENCE_ARTIFACT:v1" },
+        "algorithm": { "const": "SHA-256" },
+        "digest_hex": { "$ref": "#/$defs/Sha256Hex" }
+      }
+    },
+    "SubjectDigestFormalProof": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["subject_type", "domain_tag", "algorithm", "digest_hex"],
+      "properties": {
+        "subject_type": { "const": "formal_proof" },
+        "domain_tag": { "const": "AACA:SUBJECT:FORMAL_PROOF:v1" },
+        "algorithm": { "const": "SHA-256" },
+        "digest_hex": { "$ref": "#/$defs/Sha256Hex" }
+      }
+    },
+    "SubjectDigestMerkleRoot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["subject_type", "domain_tag", "algorithm", "digest_hex"],
+      "properties": {
+        "subject_type": { "const": "merkle_root" },
+        "domain_tag": { "const": "AACA:SUBJECT:MERKLE_ROOT:v1" },
+        "algorithm": { "const": "SHA-256" },
+        "digest_hex": { "$ref": "#/$defs/Sha256Hex" }
+      }
+    },
+    "SubjectDigestBootstrapBundle": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["subject_type", "domain_tag", "algorithm", "digest_hex"],
+      "properties": {
+        "subject_type": { "const": "bootstrap_bundle" },
+        "domain_tag": { "const": "AACA:SUBJECT:BOOTSTRAP_BUNDLE:v1" },
+        "algorithm": { "const": "SHA-256" },
+        "digest_hex": { "$ref": "#/$defs/Sha256Hex" }
+      }
+    },
+    "SubjectDigestCauseEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["subject_type", "domain_tag", "algorithm", "digest_hex"],
+      "properties": {
+        "subject_type": { "const": "cause_event" },
+        "domain_tag": { "const": "AACA:SUBJECT:CAUSE_EVENT:v1" },
+        "algorithm": { "const": "SHA-256" },
+        "digest_hex": { "$ref": "#/$defs/Sha256Hex" }
+      }
+    },
+    "SubjectDigestRef": {
+      "description": "Definição explícita de subject_digest discriminada por tipo de sujeito com separação de domínio criptográfico.",
       "oneOf": [
-        {
-          "properties": {
-            "subject_type": { "const": "evidence_manifest" },
-            "domain_tag": { "const": "AACA-F0.1:EVIDENCE_MANIFEST:v1" }
-          }
-        },
-        {
-          "properties": {
-            "subject_type": { "const": "bootstrap_manifest" },
-            "domain_tag": { "const": "AACA-F0.1:BOOTSTRAP_MANIFEST:v1" }
-          }
-        },
-        {
-          "properties": {
-            "subject_type": { "const": "cause_resolution_event" },
-            "domain_tag": { "const": "AACA-F0.1:CAUSE_RESOLUTION:v1" }
-          }
-        },
-        {
-          "properties": {
-            "subject_type": { "const": "algorithm_card" },
-            "domain_tag": { "const": "AACA-F0.1:ALGORITHM_CARD:v1" }
-          }
-        },
-        {
-          "properties": {
-            "subject_type": { "const": "result_digest" },
-            "domain_tag": { "const": "AACA-F0.1:RESULT_DIGEST:v1" }
-          }
-        },
-        {
-          "properties": {
-            "subject_type": { "const": "transition_digest" },
-            "domain_tag": { "const": "AACA-F0.1:TRANSITION_DIGEST:v1" }
-          }
-        },
-        {
-          "properties": {
-            "subject_type": { "const": "merkle_leaf" },
-            "domain_tag": { "const": "RFC9162:LEAF:0x00" }
-          }
-        },
-        {
-          "properties": {
-            "subject_type": { "const": "merkle_root" },
-            "domain_tag": { "const": "RFC9162:MTH:v1" }
-          }
-        }
+        { "$ref": "#/$defs/SubjectDigestAlgorithmCard" },
+        { "$ref": "#/$defs/SubjectDigestEvidenceArtifact" },
+        { "$ref": "#/$defs/SubjectDigestFormalProof" },
+        { "$ref": "#/$defs/SubjectDigestMerkleRoot" },
+        { "$ref": "#/$defs/SubjectDigestBootstrapBundle" },
+        { "$ref": "#/$defs/SubjectDigestCauseEvent" }
       ]
     },
     "P_v1": {
-      "title": "P_v1 — Manifesto de Evidência AACA",
-      "description": "Manifesto de evidência fechado sem campo classification (classificação epistêmica é derivada de artefatos, nunca autodeclarada).",
+      "title": "P_v1 — Manifesto de Evidência AACA-F0",
+      "description": "Manifesto fechado de evidência AACA-F0.1 sem campo classification nem epistemic_state autodeclarado, com subject_digest tipado e âncora Merkle RFC 9162.",
       "type": "object",
       "additionalProperties": false,
-      "not": {
-        "required": ["classification"]
-      },
       "required": [
         "schema_version",
-        "spec_id",
         "manifest_id",
-        "created_at_utc",
+        "spec_ref",
+        "spec_version",
         "subject_digest",
         "canonicalization",
-        "merkle_anchor",
         "artifacts",
-        "exit_status"
+        "merkle_anchor",
+        "producer_id",
+        "created_at_utc"
       ],
+      "not": {
+        "anyOf": [
+          { "required": ["classification"] },
+          { "required": ["epistemic_state"] }
+        ]
+      },
       "properties": {
-        "schema_version": {
-          "const": "arkhe.aaca.p.v1"
+        "schema_version": { "const": "arkhe.aaca.p.v1" },
+        "manifest_id": { "$ref": "#/$defs/UuidCanonical" },
+        "spec_ref": { "const": "AACA-F0.1" },
+        "spec_version": {
+          "type": "string",
+          "pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+(-R[0-9]+)?$"
         },
-        "spec_id": {
-          "const": "AACA-F0.1"
-        },
-        "manifest_id": {
-          "$ref": "#/$defs/uuid_rfc4122"
-        },
-        "created_at_utc": {
-          "$ref": "#/$defs/rfc3339_utc"
-        },
-        "subject_digest": {
-          "$ref": "#/$defs/subject_digest"
-        },
+        "subject_digest": { "$ref": "#/$defs/SubjectDigestRef" },
         "canonicalization": {
           "type": "object",
           "additionalProperties": false,
           "required": [
             "unicode_version",
-            "normalization",
-            "jcs_rfc",
-            "ucd15_projection_sha256"
+            "normalization_form",
+            "json_canonicalization",
+            "ucd_projection_sha256"
           ],
           "properties": {
-            "unicode_version": {
-              "const": "15.0.0"
-            },
-            "normalization": {
-              "const": "NFC"
-            },
-            "jcs_rfc": {
-              "const": "RFC-8785"
-            },
-            "ucd15_projection_sha256": {
-              "const": "4ac0340e6d163db285c99178b365193115df0cb0ed5167bc506adf9a138ae02d"
-            }
-          }
-        },
-        "merkle_anchor": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "rfc",
-            "tree_size",
-            "leaf_index",
-            "root_hash",
-            "audit_path"
-          ],
-          "properties": {
-            "rfc": {
-              "const": "RFC-9162"
-            },
-            "tree_size": {
-              "type": "integer",
-              "minimum": 1,
-              "maximum": 9007199254740991
-            },
-            "leaf_index": {
-              "$ref": "#/$defs/safe_uint"
-            },
-            "root_hash": {
-              "$ref": "#/$defs/sha256_hex"
-            },
-            "audit_path": {
-              "type": "array",
-              "maxItems": 64,
-              "items": {
-                "$ref": "#/$defs/sha256_hex"
-              }
-            }
+            "unicode_version": { "const": "15.0.0" },
+            "normalization_form": { "const": "NFC" },
+            "json_canonicalization": { "const": "RFC8785" },
+            "ucd_projection_sha256": { "$ref": "#/$defs/Sha256Hex" }
           }
         },
         "artifacts": {
           "type": "array",
           "minItems": 1,
           "maxItems": 4096,
+          "uniqueItems": true,
           "items": {
             "type": "object",
             "additionalProperties": false,
             "required": [
               "artifact_id",
               "media_type",
-              "sha256",
-              "size_bytes"
+              "subject_digest",
+              "byte_length"
             ],
             "properties": {
-              "artifact_id": {
-                "$ref": "#/$defs/non_empty_string"
-              },
+              "artifact_id": { "$ref": "#/$defs/NonEmptyString" },
               "media_type": {
                 "type": "string",
-                "pattern": "^[a-z0-9!#$&^_.+-]+/[a-z0-9!#$&^_.+-]+$"
+                "pattern": "^[a-z0-9.+-]+/[a-z0-9.+-]+$"
               },
-              "sha256": {
-                "$ref": "#/$defs/sha256_hex"
-              },
-              "size_bytes": {
+              "subject_digest": { "$ref": "#/$defs/SubjectDigestRef" },
+              "byte_length": {
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 1048576
-              }
+              },
+              "source_uri": { "$ref": "#/$defs/HttpsUri" }
             }
           }
         },
-        "exit_status": {
-          "$ref": "#/$defs/exit_status"
-        }
+        "merkle_anchor": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["rfc", "tree_size", "leaf_index", "root_hash"],
+          "properties": {
+            "rfc": { "const": "RFC9162" },
+            "tree_size": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "leaf_index": { "$ref": "#/$defs/SafeUInt53" },
+            "root_hash": { "$ref": "#/$defs/Sha256Hex" }
+          }
+        },
+        "producer_id": { "$ref": "#/$defs/NonEmptyString" },
+        "created_at_utc": { "$ref": "#/$defs/Iso8601UtcDateTime" }
       }
     },
     "exit_status": {
       "title": "exit_status — Matriz Discriminada B22 (P1–P13)",
-      "description": "Matriz discriminada fail-closed pareando estritamente status, exit_code, predicate_id (P1–P13) e código de rejeição normativo B22.",
+      "description": "Status de saída fail-closed discriminado entre OK (exit_code 0 com todos os 13 predicados B22 aprovados) e REJECTED (exit_code 1..255 com mapeamento 1-para-1 entre failed_predicate e rejection_code).",
       "oneOf": [
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["status", "exit_code", "code"],
+          "required": [
+            "schema_version",
+            "status",
+            "exit_code",
+            "predicates_passed",
+            "subject_digest",
+            "evaluated_at_utc"
+          ],
           "properties": {
+            "schema_version": { "const": "arkhe.aaca.exit-status.v1" },
             "status": { "const": "OK" },
             "exit_code": { "const": 0 },
-            "code": { "const": "OK" },
-            "detail": { "$ref": "#/$defs/non_empty_string" }
+            "predicates_passed": {
+              "type": "array",
+              "minItems": 13,
+              "maxItems": 13,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "enum": [
+                  "P1",
+                  "P2",
+                  "P3",
+                  "P4",
+                  "P5",
+                  "P6",
+                  "P7",
+                  "P8",
+                  "P9",
+                  "P10",
+                  "P11",
+                  "P12",
+                  "P13"
+                ]
+              }
+            },
+            "subject_digest": { "$ref": "#/$defs/SubjectDigestRef" },
+            "evaluated_at_utc": { "$ref": "#/$defs/Iso8601UtcDateTime" }
           }
         },
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["status", "exit_code", "predicate_id", "code"],
+          "required": [
+            "schema_version",
+            "status",
+            "exit_code",
+            "failed_predicate",
+            "rejection_code",
+            "detail",
+            "subject_digest",
+            "evaluated_at_utc"
+          ],
           "properties": {
+            "schema_version": { "const": "arkhe.aaca.exit-status.v1" },
             "status": { "const": "REJECTED" },
-            "exit_code": { "const": 1 },
-            "predicate_id": { "const": "P1" },
-            "code": { "const": "ERR_B22_P01_INVALID_UTF8" },
-            "detail": { "$ref": "#/$defs/non_empty_string" }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["status", "exit_code", "predicate_id", "code"],
-          "properties": {
-            "status": { "const": "REJECTED" },
-            "exit_code": { "const": 2 },
-            "predicate_id": { "const": "P2" },
-            "code": { "const": "ERR_B22_P02_NFC_REQUIRED" },
-            "detail": { "$ref": "#/$defs/non_empty_string" }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["status", "exit_code", "predicate_id", "code"],
-          "properties": {
-            "status": { "const": "REJECTED" },
-            "exit_code": { "const": 3 },
-            "predicate_id": { "const": "P3" },
-            "code": { "const": "ERR_B22_P03_DUPLICATE_KEY" },
-            "detail": { "$ref": "#/$defs/non_empty_string" }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["status", "exit_code", "predicate_id", "code"],
-          "properties": {
-            "status": { "const": "REJECTED" },
-            "exit_code": { "const": 4 },
-            "predicate_id": { "const": "P4" },
-            "code": { "const": "ERR_B22_P04_INVALID_JSON" },
-            "detail": { "$ref": "#/$defs/non_empty_string" }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["status", "exit_code", "predicate_id", "code"],
-          "properties": {
-            "status": { "const": "REJECTED" },
-            "exit_code": { "const": 5 },
-            "predicate_id": { "const": "P5" },
-            "code": { "const": "ERR_B22_P05_NUMERIC_DOMAIN" },
-            "detail": { "$ref": "#/$defs/non_empty_string" }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["status", "exit_code", "predicate_id", "code"],
-          "properties": {
-            "status": { "const": "REJECTED" },
-            "exit_code": { "const": 6 },
-            "predicate_id": { "const": "P6" },
-            "code": { "const": "ERR_B22_P06_NON_FINITE" },
-            "detail": { "$ref": "#/$defs/non_empty_string" }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["status", "exit_code", "predicate_id", "code"],
-          "properties": {
-            "status": { "const": "REJECTED" },
-            "exit_code": { "const": 7 },
-            "predicate_id": { "const": "P7" },
-            "code": { "const": "ERR_B22_P07_NEGATIVE_ZERO" },
-            "detail": { "$ref": "#/$defs/non_empty_string" }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["status", "exit_code", "predicate_id", "code"],
-          "properties": {
-            "status": { "const": "REJECTED" },
-            "exit_code": { "const": 8 },
-            "predicate_id": { "const": "P8" },
-            "code": { "const": "ERR_B22_P08_UNSAFE_INTEGER" },
-            "detail": { "$ref": "#/$defs/non_empty_string" }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["status", "exit_code", "predicate_id", "code"],
-          "properties": {
-            "status": { "const": "REJECTED" },
-            "exit_code": { "const": 9 },
-            "predicate_id": { "const": "P9" },
-            "code": { "const": "ERR_B22_P09_MAX_DEPTH" },
-            "detail": { "$ref": "#/$defs/non_empty_string" }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["status", "exit_code", "predicate_id", "code"],
-          "properties": {
-            "status": { "const": "REJECTED" },
-            "exit_code": { "const": 10 },
-            "predicate_id": { "const": "P10" },
-            "code": { "const": "ERR_B22_P10_MAX_BYTES" },
-            "detail": { "$ref": "#/$defs/non_empty_string" }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["status", "exit_code", "predicate_id", "code"],
-          "properties": {
-            "status": { "const": "REJECTED" },
-            "exit_code": { "const": 11 },
-            "predicate_id": { "const": "P11" },
-            "code": { "const": "ERR_B22_P11_AGGREGATE_LIMIT" },
-            "detail": { "$ref": "#/$defs/non_empty_string" }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["status", "exit_code", "predicate_id", "code"],
-          "properties": {
-            "status": { "const": "REJECTED" },
-            "exit_code": { "const": 12 },
-            "predicate_id": { "const": "P12" },
-            "code": { "const": "ERR_B22_P12_JCS_ORDER" },
-            "detail": { "$ref": "#/$defs/non_empty_string" }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["status", "exit_code", "predicate_id", "code"],
-          "properties": {
-            "status": { "const": "REJECTED" },
-            "exit_code": { "const": 13 },
-            "predicate_id": { "const": "P13" },
-            "code": { "const": "ERR_B22_P13_NON_IDEMPOTENT" },
-            "detail": { "$ref": "#/$defs/non_empty_string" }
-          }
+            "exit_code": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 255
+            },
+            "failed_predicate": {
+              "type": "string",
+              "enum": [
+                "P1",
+                "P2",
+                "P3",
+                "P4",
+                "P5",
+                "P6",
+                "P7",
+                "P8",
+                "P9",
+                "P10",
+                "P11",
+                "P12",
+                "P13"
+              ]
+            },
+            "rejection_code": {
+              "type": "string",
+              "enum": [
+                "ERR_B22_P01_INVALID_UTF8",
+                "ERR_B22_P02_NFC_REQUIRED",
+                "ERR_B22_P03_DUPLICATE_KEY",
+                "ERR_B22_P04_INVALID_JSON",
+                "ERR_B22_P05_NUMERIC_DOMAIN",
+                "ERR_B22_P06_NON_FINITE",
+                "ERR_B22_P07_NEGATIVE_ZERO",
+                "ERR_B22_P08_UNSAFE_INTEGER",
+                "ERR_B22_P09_MAX_DEPTH",
+                "ERR_B22_P10_MAX_BYTES",
+                "ERR_B22_P11_AGGREGATE_LIMIT",
+                "ERR_B22_P12_JCS_ORDER",
+                "ERR_B22_P13_NON_IDEMPOTENT"
+              ]
+            },
+            "detail": { "$ref": "#/$defs/NonEmptyString" },
+            "subject_digest": { "$ref": "#/$defs/SubjectDigestRef" },
+            "evaluated_at_utc": { "$ref": "#/$defs/Iso8601UtcDateTime" }
+          },
+          "allOf": [
+            {
+              "if": { "properties": { "failed_predicate": { "const": "P1" } }, "required": ["failed_predicate"] },
+              "then": { "properties": { "rejection_code": { "const": "ERR_B22_P01_INVALID_UTF8" } } }
+            },
+            {
+              "if": { "properties": { "failed_predicate": { "const": "P2" } }, "required": ["failed_predicate"] },
+              "then": { "properties": { "rejection_code": { "const": "ERR_B22_P02_NFC_REQUIRED" } } }
+            },
+            {
+              "if": { "properties": { "failed_predicate": { "const": "P3" } }, "required": ["failed_predicate"] },
+              "then": { "properties": { "rejection_code": { "const": "ERR_B22_P03_DUPLICATE_KEY" } } }
+            },
+            {
+              "if": { "properties": { "failed_predicate": { "const": "P4" } }, "required": ["failed_predicate"] },
+              "then": { "properties": { "rejection_code": { "const": "ERR_B22_P04_INVALID_JSON" } } }
+            },
+            {
+              "if": { "properties": { "failed_predicate": { "const": "P5" } }, "required": ["failed_predicate"] },
+              "then": { "properties": { "rejection_code": { "const": "ERR_B22_P05_NUMERIC_DOMAIN" } } }
+            },
+            {
+              "if": { "properties": { "failed_predicate": { "const": "P6" } }, "required": ["failed_predicate"] },
+              "then": { "properties": { "rejection_code": { "const": "ERR_B22_P06_NON_FINITE" } } }
+            },
+            {
+              "if": { "properties": { "failed_predicate": { "const": "P7" } }, "required": ["failed_predicate"] },
+              "then": { "properties": { "rejection_code": { "const": "ERR_B22_P07_NEGATIVE_ZERO" } } }
+            },
+            {
+              "if": { "properties": { "failed_predicate": { "const": "P8" } }, "required": ["failed_predicate"] },
+              "then": { "properties": { "rejection_code": { "const": "ERR_B22_P08_UNSAFE_INTEGER" } } }
+            },
+            {
+              "if": { "properties": { "failed_predicate": { "const": "P9" } }, "required": ["failed_predicate"] },
+              "then": { "properties": { "rejection_code": { "const": "ERR_B22_P09_MAX_DEPTH" } } }
+            },
+            {
+              "if": { "properties": { "failed_predicate": { "const": "P10" } }, "required": ["failed_predicate"] },
+              "then": { "properties": { "rejection_code": { "const": "ERR_B22_P10_MAX_BYTES" } } }
+            },
+            {
+              "if": { "properties": { "failed_predicate": { "const": "P11" } }, "required": ["failed_predicate"] },
+              "then": { "properties": { "rejection_code": { "const": "ERR_B22_P11_AGGREGATE_LIMIT" } } }
+            },
+            {
+              "if": { "properties": { "failed_predicate": { "const": "P12" } }, "required": ["failed_predicate"] },
+              "then": { "properties": { "rejection_code": { "const": "ERR_B22_P12_JCS_ORDER" } } }
+            },
+            {
+              "if": { "properties": { "failed_predicate": { "const": "P13" } }, "required": ["failed_predicate"] },
+              "then": { "properties": { "rejection_code": { "const": "ERR_B22_P13_NON_IDEMPOTENT" } } }
+            }
+          ]
         }
       ]
     },
     "BootstrapManifest": {
       "title": "BootstrapManifest — B26 Ed25519 e Disponibilidade",
-      "description": "Manifesto de bootstrap ancorado no framing binário B26 (PREIMAGE-FRAME-01), assinatura destacada Ed25519 e contrato de disponibilidade fail-closed, sem campo classification.",
+      "description": "Manifesto fechado de bootstrap AACA-F0 com framing binário B26, assinatura Ed25519 não nula e declaração coerente de disponibilidade e espelhos.",
       "type": "object",
       "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "manifest_id",
+        "subject_digest",
+        "preimage_framing",
+        "ed25519",
+        "availability"
+      ],
       "not": {
         "required": ["classification"]
       },
-      "required": [
-        "schema_version",
-        "spec_id",
-        "manifest_id",
-        "issued_at_utc",
-        "expires_at_utc",
-        "subject_digest",
-        "preimage_framing",
-        "ed25519_trust",
-        "availability"
-      ],
       "properties": {
-        "schema_version": {
-          "const": "arkhe.aaca.bootstrap-manifest.v1"
-        },
-        "spec_id": {
-          "const": "AACA-F0.1"
-        },
-        "manifest_id": {
-          "$ref": "#/$defs/uuid_rfc4122"
-        },
-        "issued_at_utc": {
-          "$ref": "#/$defs/rfc3339_utc"
-        },
-        "expires_at_utc": {
-          "$ref": "#/$defs/rfc3339_utc"
-        },
-        "subject_digest": {
-          "allOf": [
-            { "$ref": "#/$defs/subject_digest" },
-            {
-              "properties": {
-                "subject_type": { "const": "bootstrap_manifest" }
-              }
-            }
-          ]
-        },
+        "schema_version": { "const": "arkhe.aaca.bootstrap-manifest.v1" },
+        "manifest_id": { "$ref": "#/$defs/UuidCanonical" },
+        "subject_digest": { "$ref": "#/$defs/SubjectDigestBootstrapBundle" },
         "preimage_framing": {
           "type": "object",
           "additionalProperties": false,
-          "required": [
-            "framing_spec",
-            "magic_prefix",
-            "domain_tag",
-            "length_prefix_encoding"
-          ],
+          "required": ["protocol", "block", "domain_tag", "length_prefix_encoding"],
           "properties": {
-            "framing_spec": {
-              "const": "PREIMAGE-FRAME-01"
-            },
-            "magic_prefix": {
-              "const": "AACA-F0.1"
-            },
+            "protocol": { "const": "AACA-F0.1" },
+            "block": { "const": "B26" },
             "domain_tag": {
-              "const": "AACA-F0.1:BOOTSTRAP_MANIFEST:v1"
+              "type": "string",
+              "pattern": "^AACA-F0\\.1:[A-Z0-9_]+:v[0-9]+$"
             },
             "length_prefix_encoding": {
-              "const": "u32_be"
+              "type": "string",
+              "enum": ["LP32_BE", "U64_BE_TYPED"]
             }
           }
         },
-        "ed25519_trust": {
+        "ed25519": {
           "type": "object",
           "additionalProperties": false,
           "required": [
@@ -542,24 +452,14 @@
             "key_id",
             "public_key_hex",
             "signature_hex",
-            "signed_preimage_sha256"
+            "signed_at_utc"
           ],
           "properties": {
-            "algorithm": {
-              "const": "Ed25519"
-            },
-            "key_id": {
-              "$ref": "#/$defs/non_empty_string"
-            },
-            "public_key_hex": {
-              "$ref": "#/$defs/ed25519_public_key_hex"
-            },
-            "signature_hex": {
-              "$ref": "#/$defs/ed25519_signature_hex"
-            },
-            "signed_preimage_sha256": {
-              "$ref": "#/$defs/sha256_hex"
-            }
+            "algorithm": { "const": "Ed25519" },
+            "key_id": { "$ref": "#/$defs/NonEmptyString" },
+            "public_key_hex": { "$ref": "#/$defs/Ed25519PublicKeyHex" },
+            "signature_hex": { "$ref": "#/$defs/Ed25519SignatureHex" },
+            "signed_at_utc": { "$ref": "#/$defs/Iso8601UtcDateTime" }
           }
         },
         "availability": {
@@ -567,39 +467,36 @@
           "additionalProperties": false,
           "required": [
             "status",
-            "fail_closed_action",
-            "quorum_threshold",
-            "replica_endpoints",
+            "min_quorum",
+            "reachable_mirrors",
+            "mirrors",
             "checked_at_utc",
-            "max_staleness_seconds"
+            "ttl_seconds"
           ],
           "properties": {
             "status": {
               "type": "string",
               "enum": ["AVAILABLE", "DEGRADED", "UNAVAILABLE"]
             },
-            "fail_closed_action": {
-              "type": "string",
-              "enum": ["ALLOW_BOOTSTRAP", "HALT_ADMISSION"]
-            },
-            "quorum_threshold": {
+            "min_quorum": {
               "type": "integer",
               "minimum": 1,
-              "maximum": 1024
+              "maximum": 64
             },
-            "replica_endpoints": {
+            "reachable_mirrors": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 64
+            },
+            "mirrors": {
               "type": "array",
               "minItems": 1,
               "maxItems": 64,
               "uniqueItems": true,
-              "items": {
-                "$ref": "#/$defs/https_uri"
-              }
+              "items": { "$ref": "#/$defs/HttpsUri" }
             },
-            "checked_at_utc": {
-              "$ref": "#/$defs/rfc3339_utc"
-            },
-            "max_staleness_seconds": {
+            "checked_at_utc": { "$ref": "#/$defs/Iso8601UtcDateTime" },
+            "ttl_seconds": {
               "type": "integer",
               "minimum": 1,
               "maximum": 86400
@@ -607,68 +504,46 @@
           },
           "allOf": [
             {
-              "if": {
-                "properties": {
-                  "status": { "const": "AVAILABLE" }
-                },
-                "required": ["status"]
-              },
-              "then": {
-                "properties": {
-                  "fail_closed_action": { "const": "ALLOW_BOOTSTRAP" }
-                }
-              },
-              "else": {
-                "properties": {
-                  "fail_closed_action": { "const": "HALT_ADMISSION" }
-                }
-              }
+              "if": { "properties": { "status": { "const": "AVAILABLE" } }, "required": ["status"] },
+              "then": { "properties": { "reachable_mirrors": { "minimum": 1 } } }
+            },
+            {
+              "if": { "properties": { "status": { "const": "UNAVAILABLE" } }, "required": ["status"] },
+              "then": { "properties": { "reachable_mirrors": { "const": 0 } } }
             }
           ]
         }
       }
     },
     "CauseResolutionEvent": {
-      "title": "CauseResolutionEvent — B24 Imutável (resolved_index > introduced_index)",
-      "description": "Evento causal imutável da máquina de estados R (PENDING -> RESOLVED sob Q == CONFIRMED) com limites estruturais B24/TC-236.",
-      "$comment": "Invariante B24/TC-236: exige 0 <= introduced_index < resolved_index < tree_size (resolved_index > introduced_index); a desigualdade entre campos irmãos complementa a validação estrutural Draft 2020-12.",
+      "title": "CauseResolutionEvent — B24 Imutável com Ordem Causal Estrita",
+      "description": "Evento append-only imutável B24 (TC-236) vinculando introduced_index a resolved_index com invariante estrito resolved_index > introduced_index, causal_delta == resolved_index - introduced_index >= 1 e resolved_index < tree_size.",
+      "x-semantic-invariants": [
+        "resolved_index > introduced_index",
+        "causal_delta == resolved_index - introduced_index",
+        "resolved_index < tree_size"
+      ],
       "type": "object",
       "additionalProperties": false,
       "required": [
         "schema_version",
         "event_id",
-        "event_type",
-        "immutable",
         "cause_id",
+        "immutable",
         "introduced_index",
         "resolved_index",
+        "causal_delta",
         "tree_size",
-        "state_q",
-        "from_state_r",
-        "to_state_r",
-        "idempotency_key",
-        "prev_state_root",
-        "result_digest",
-        "transition_digest",
         "subject_digest",
+        "prev_state_root",
+        "transition_digest",
         "recorded_at_utc"
       ],
       "properties": {
-        "schema_version": {
-          "const": "arkhe.aaca.cause-resolution-event.v1"
-        },
-        "event_id": {
-          "$ref": "#/$defs/uuid_rfc4122"
-        },
-        "event_type": {
-          "const": "CAUSE_RESOLUTION"
-        },
-        "immutable": {
-          "const": true
-        },
-        "cause_id": {
-          "$ref": "#/$defs/non_empty_string"
-        },
+        "schema_version": { "const": "arkhe.aaca.cause-resolution-event.v1" },
+        "event_id": { "$ref": "#/$defs/UuidCanonical" },
+        "cause_id": { "$ref": "#/$defs/NonEmptyString" },
+        "immutable": { "const": true },
         "introduced_index": {
           "type": "integer",
           "minimum": 0,
@@ -679,82 +554,74 @@
           "minimum": 1,
           "maximum": 9007199254740991
         },
+        "causal_delta": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
         "tree_size": {
           "type": "integer",
           "minimum": 2,
           "maximum": 9007199254740991
         },
-        "state_q": {
-          "const": "CONFIRMED"
-        },
-        "from_state_r": {
-          "const": "PENDING"
-        },
-        "to_state_r": {
-          "const": "RESOLVED"
-        },
-        "idempotency_key": {
-          "$ref": "#/$defs/non_empty_string"
-        },
-        "prev_state_root": {
-          "$ref": "#/$defs/sha256_hex"
-        },
-        "result_digest": {
-          "$ref": "#/$defs/sha256_hex"
-        },
-        "transition_digest": {
-          "$ref": "#/$defs/sha256_hex"
-        },
-        "subject_digest": {
-          "allOf": [
-            { "$ref": "#/$defs/subject_digest" },
-            {
-              "properties": {
-                "subject_type": { "const": "cause_resolution_event" }
-              }
-            }
-          ]
-        },
-        "recorded_at_utc": {
-          "$ref": "#/$defs/rfc3339_utc"
-        }
+        "subject_digest": { "$ref": "#/$defs/SubjectDigestCauseEvent" },
+        "prev_state_root": { "$ref": "#/$defs/Sha256Hex" },
+        "transition_digest": { "$ref": "#/$defs/Sha256Hex" },
+        "recorded_at_utc": { "$ref": "#/$defs/Iso8601UtcDateTime" }
       }
     },
     "AlgorithmCardV1": {
-      "title": "AlgorithmCardV1 — Alinhado ao Grafo A1–A23 (sem epistemic_state de entrada)",
-      "description": "Cartão de entrada fechado para o catálogo canônico A1–A23 (famílias F1–F7 e gates A-G1..A-G8). Proíbe epistemic_state e claimed_epistemic_state na entrada (AACA-I9 / Seam S4).",
+      "title": "AlgorithmCardV1 — Contrato Canônico A1–A23 sem epistemic_state de Entrada",
+      "description": "Cartão algorítmico AACA v1 alinhado ao grafo canônico A1–A23 (famílias F1–F7 e gates A-G1..A-G8), proibindo estritamente epistemic_state ou claimed_epistemic_state na entrada (AACA-I9 / Seam S4).",
       "type": "object",
       "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "algorithm_id",
+        "family",
+        "admission_gate",
+        "subject_digest",
+        "problem_class",
+        "inductive_bias",
+        "invariant_derivation",
+        "failure_modes",
+        "adversarial_test",
+        "impossibility_bound"
+      ],
       "not": {
         "anyOf": [
           { "required": ["epistemic_state"] },
           { "required": ["claimed_epistemic_state"] }
         ]
       },
-      "required": [
-        "schema_version",
-        "algorithm_id",
-        "family",
-        "admission_gate",
-        "problem_class",
-        "inductive_bias",
-        "invariant_derivation",
-        "failure_modes",
-        "adversarial_test",
-        "impossibility_bound",
-        "evidence_digests",
-        "subject_digest"
-      ],
       "properties": {
-        "schema_version": {
-          "const": "arkhe.aaca.algorithm-card.v1"
-        },
+        "schema_version": { "const": "arkhe.aaca.algorithm-card.v1" },
         "algorithm_id": {
           "type": "string",
           "enum": [
-            "A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8", "A9", "A10",
-            "A11", "A12", "A13", "A14", "A15", "A16", "A17", "A18", "A19",
-            "A20", "A21", "A22", "A23"
+            "A1",
+            "A2",
+            "A3",
+            "A4",
+            "A5",
+            "A6",
+            "A7",
+            "A8",
+            "A9",
+            "A10",
+            "A11",
+            "A12",
+            "A13",
+            "A14",
+            "A15",
+            "A16",
+            "A17",
+            "A18",
+            "A19",
+            "A20",
+            "A21",
+            "A22",
+            "A23"
           ]
         },
         "family": {
@@ -764,6 +631,7 @@
         "admission_gate": {
           "type": "string",
           "enum": [
+            "A-G0",
             "A-G1",
             "A-G2",
             "A-G3",
@@ -774,74 +642,45 @@
             "A-G8"
           ]
         },
-        "name": {
-          "$ref": "#/$defs/non_empty_string"
-        },
-        "problem_class": {
-          "$ref": "#/$defs/non_empty_string"
-        },
-        "inductive_bias": {
-          "$ref": "#/$defs/non_empty_string"
-        },
-        "invariant_derivation": {
-          "$ref": "#/$defs/non_empty_string"
-        },
+        "subject_digest": { "$ref": "#/$defs/SubjectDigestAlgorithmCard" },
+        "name": { "$ref": "#/$defs/NonEmptyString" },
+        "problem_class": { "$ref": "#/$defs/NonEmptyString" },
+        "inductive_bias": { "$ref": "#/$defs/NonEmptyString" },
+        "invariant_derivation": { "$ref": "#/$defs/NonEmptyString" },
         "failure_modes": {
           "type": "array",
           "minItems": 1,
-          "maxItems": 64,
+          "maxItems": 128,
           "uniqueItems": true,
-          "items": {
-            "$ref": "#/$defs/non_empty_string"
-          }
+          "items": { "$ref": "#/$defs/NonEmptyString" }
         },
         "adversarial_test": {
           "type": "object",
           "additionalProperties": false,
-          "required": [
-            "test_name",
-            "mechanism_removed",
-            "expected_failure"
-          ],
+          "required": ["test_name", "mechanism_removed", "expected_failure"],
           "properties": {
-            "test_name": {
-              "$ref": "#/$defs/non_empty_string"
-            },
-            "mechanism_removed": {
-              "$ref": "#/$defs/non_empty_string"
-            },
-            "expected_failure": {
-              "$ref": "#/$defs/non_empty_string"
-            }
+            "test_name": { "$ref": "#/$defs/NonEmptyString" },
+            "mechanism_removed": { "$ref": "#/$defs/NonEmptyString" },
+            "expected_failure": { "$ref": "#/$defs/NonEmptyString" }
           }
         },
         "impossibility_bound": {
           "type": "object",
           "additionalProperties": false,
-          "required": [
-            "kind",
-            "statement",
-            "sample_complexity_condition"
-          ],
+          "required": ["kind", "statement", "sample_complexity_condition"],
           "properties": {
             "kind": {
               "type": "string",
               "enum": ["VC", "PAC", "IDENTIFIABILITY", "NFL"]
             },
-            "statement": {
-              "$ref": "#/$defs/non_empty_string"
-            },
-            "sample_complexity_condition": {
-              "$ref": "#/$defs/non_empty_string"
-            },
+            "statement": { "$ref": "#/$defs/NonEmptyString" },
+            "sample_complexity_condition": { "$ref": "#/$defs/NonEmptyString" },
             "min_samples_n": {
               "type": "integer",
               "minimum": 1,
               "maximum": 9007199254740991
             },
-            "observed_samples_n": {
-              "$ref": "#/$defs/safe_uint"
-            }
+            "observed_samples_n": { "$ref": "#/$defs/SafeUInt53" }
           }
         },
         "prerequisites": {
@@ -851,9 +690,29 @@
           "items": {
             "type": "string",
             "enum": [
-              "A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8", "A9", "A10",
-              "A11", "A12", "A13", "A14", "A15", "A16", "A17", "A18", "A19",
-              "A20", "A21", "A22", "A23"
+              "A1",
+              "A2",
+              "A3",
+              "A4",
+              "A5",
+              "A6",
+              "A7",
+              "A8",
+              "A9",
+              "A10",
+              "A11",
+              "A12",
+              "A13",
+              "A14",
+              "A15",
+              "A16",
+              "A17",
+              "A18",
+              "A19",
+              "A20",
+              "A21",
+              "A22",
+              "A23"
             ]
           }
         },
@@ -861,153 +720,46 @@
           "type": "array",
           "maxItems": 1024,
           "uniqueItems": true,
-          "items": {
-            "$ref": "#/$defs/sha256_hex"
-          }
+          "items": { "$ref": "#/$defs/Sha256Hex" }
         },
-        "formal_proof_digest": {
-          "oneOf": [
-            { "$ref": "#/$defs/sha256_hex" },
-            { "type": "null" }
-          ]
-        },
-        "subject_digest": {
-          "allOf": [
-            { "$ref": "#/$defs/subject_digest" },
-            {
-              "properties": {
-                "subject_type": { "const": "algorithm_card" }
-              }
-            }
-          ]
-        }
+        "formal_proof_digest": { "$ref": "#/$defs/Sha256Hex" }
       },
       "allOf": [
         {
-          "if": {
-            "properties": {
-              "algorithm_id": { "enum": ["A1", "A2", "A6", "A7"] }
-            },
-            "required": ["algorithm_id"]
-          },
-          "then": {
-            "properties": {
-              "family": { "const": "F1" },
-              "admission_gate": { "const": "A-G1" }
-            }
-          }
+          "if": { "properties": { "algorithm_id": { "enum": ["A1", "A2", "A6", "A7"] } }, "required": ["algorithm_id"] },
+          "then": { "properties": { "family": { "const": "F1" }, "admission_gate": { "const": "A-G1" } } }
         },
         {
-          "if": {
-            "properties": {
-              "algorithm_id": { "const": "A3" }
-            },
-            "required": ["algorithm_id"]
-          },
-          "then": {
-            "properties": {
-              "family": { "const": "F1" },
-              "admission_gate": { "const": "A-G2" }
-            }
-          }
+          "if": { "properties": { "algorithm_id": { "const": "A3" } }, "required": ["algorithm_id"] },
+          "then": { "properties": { "family": { "const": "F1" }, "admission_gate": { "const": "A-G2" } } }
         },
         {
-          "if": {
-            "properties": {
-              "algorithm_id": { "enum": ["A4", "A5"] }
-            },
-            "required": ["algorithm_id"]
-          },
-          "then": {
-            "properties": {
-              "family": { "const": "F2" },
-              "admission_gate": { "const": "A-G3" }
-            }
-          }
+          "if": { "properties": { "algorithm_id": { "enum": ["A4", "A5"] } }, "required": ["algorithm_id"] },
+          "then": { "properties": { "family": { "const": "F2" }, "admission_gate": { "const": "A-G3" } } }
         },
         {
-          "if": {
-            "properties": {
-              "algorithm_id": { "enum": ["A17", "A18"] }
-            },
-            "required": ["algorithm_id"]
-          },
-          "then": {
-            "properties": {
-              "family": { "const": "F2" },
-              "admission_gate": { "const": "A-G4" }
-            }
-          }
+          "if": { "properties": { "algorithm_id": { "enum": ["A17", "A18"] } }, "required": ["algorithm_id"] },
+          "then": { "properties": { "family": { "const": "F2" }, "admission_gate": { "const": "A-G4" } } }
         },
         {
-          "if": {
-            "properties": {
-              "algorithm_id": { "enum": ["A8", "A9", "A11", "A12"] }
-            },
-            "required": ["algorithm_id"]
-          },
-          "then": {
-            "properties": {
-              "family": { "const": "F3" },
-              "admission_gate": { "const": "A-G5" }
-            }
-          }
+          "if": { "properties": { "algorithm_id": { "enum": ["A8", "A9", "A11", "A12"] } }, "required": ["algorithm_id"] },
+          "then": { "properties": { "family": { "const": "F3" }, "admission_gate": { "const": "A-G5" } } }
         },
         {
-          "if": {
-            "properties": {
-              "algorithm_id": { "const": "A10" }
-            },
-            "required": ["algorithm_id"]
-          },
-          "then": {
-            "properties": {
-              "family": { "const": "F4" },
-              "admission_gate": { "const": "A-G6" }
-            }
-          }
+          "if": { "properties": { "algorithm_id": { "const": "A10" } }, "required": ["algorithm_id"] },
+          "then": { "properties": { "family": { "const": "F4" }, "admission_gate": { "const": "A-G6" } } }
         },
         {
-          "if": {
-            "properties": {
-              "algorithm_id": { "enum": ["A13", "A14", "A15", "A16"] }
-            },
-            "required": ["algorithm_id"]
-          },
-          "then": {
-            "properties": {
-              "family": { "const": "F5" },
-              "admission_gate": { "const": "A-G7" }
-            }
-          }
+          "if": { "properties": { "algorithm_id": { "enum": ["A13", "A14", "A15", "A16"] } }, "required": ["algorithm_id"] },
+          "then": { "properties": { "family": { "const": "F5" }, "admission_gate": { "const": "A-G7" } } }
         },
         {
-          "if": {
-            "properties": {
-              "algorithm_id": { "enum": ["A19", "A20", "A21", "A22"] }
-            },
-            "required": ["algorithm_id"]
-          },
-          "then": {
-            "properties": {
-              "family": { "const": "F6" },
-              "admission_gate": { "const": "A-G8" }
-            }
-          }
+          "if": { "properties": { "algorithm_id": { "enum": ["A19", "A20", "A21", "A22"] } }, "required": ["algorithm_id"] },
+          "then": { "properties": { "family": { "const": "F6" }, "admission_gate": { "const": "A-G8" } } }
         },
         {
-          "if": {
-            "properties": {
-              "algorithm_id": { "const": "A23" }
-            },
-            "required": ["algorithm_id"]
-          },
-          "then": {
-            "properties": {
-              "family": { "const": "F7" },
-              "admission_gate": { "const": "A-G8" }
-            }
-          }
+          "if": { "properties": { "algorithm_id": { "const": "A23" } }, "required": ["algorithm_id"] },
+          "then": { "properties": { "family": { "const": "F7" }, "admission_gate": { "const": "A-G8" } } }
         }
       ]
     }

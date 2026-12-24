@@ -125,6 +125,7 @@ test('contrato .lighthouserc.json cobre site e apps Next.js e esta acoplado ao p
     { name: 'arkhe-enterprise', label: 'arkhe-enterprise', url: 'http://127.0.0.1:3004/' },
     { name: 'arkhe-govtech', label: 'arkhe-govtech', url: 'http://127.0.0.1:3012/' },
     { name: 'melodic-lab', label: 'melodic-lab', url: 'http://127.0.0.1:3001/' },
+    { name: 'preflight', label: 'preflight', url: 'http://127.0.0.1:3000/' },
   ];
 
   for (const target of requiredTargets) {
@@ -310,6 +311,35 @@ test('apps/melodic-lab declara robots.txt, sitemap.xml, canonical, OpenGraph e T
     assertHtmlSeoTags(readFileSync(distIndexPath, 'utf8'), 'apps/melodic-lab/dist/app/browser/index.html');
     assert.ok(existsSync(path.join(distBrowserDir, 'robots.txt')), 'apps/melodic-lab/dist/app/browser/robots.txt ausente');
     assert.ok(existsSync(path.join(distBrowserDir, 'sitemap.xml')), 'apps/melodic-lab/dist/app/browser/sitemap.xml ausente');
+  }
+});
+
+test('apps/preflight declara robots.txt, sitemap.xml, canonical, OpenGraph e Twitter Cards', () => {
+  const preflightDir = path.join(ROOT_DIR, 'apps', 'preflight');
+  const robotsPath = path.join(preflightDir, 'public', 'robots.txt');
+  const sitemapPath = path.join(preflightDir, 'public', 'sitemap.xml');
+  const indexPath = path.join(preflightDir, 'src', 'index.html');
+
+  assert.ok(existsSync(robotsPath), 'apps/preflight/public/robots.txt ausente');
+  assert.ok(existsSync(sitemapPath), 'apps/preflight/public/sitemap.xml ausente');
+
+  const robots = readFileSync(robotsPath, 'utf8');
+  assert.match(robots, /User-agent:/i, 'apps/preflight/public/robots.txt deve declarar User-agent');
+  assert.match(robots, /^\s*Sitemap:\s*https?:\/\/\S+/im, 'apps/preflight/public/robots.txt deve declarar Sitemap');
+
+  const sitemap = readFileSync(sitemapPath, 'utf8');
+  assert.match(sitemap, /<urlset\b/i, 'apps/preflight/public/sitemap.xml deve declarar <urlset>');
+  assert.match(sitemap, /<loc>https?:\/\/[^<]+<\/loc>/i, 'apps/preflight/public/sitemap.xml deve declarar <loc>');
+
+  const indexHtml = readFileSync(indexPath, 'utf8');
+  assertHtmlSeoTags(indexHtml, 'apps/preflight/src/index.html');
+
+  const distBrowserDir = path.join(preflightDir, 'dist', 'app', 'browser');
+  const distIndexPath = path.join(distBrowserDir, 'index.html');
+  if (existsSync(distIndexPath)) {
+    assertHtmlSeoTags(readFileSync(distIndexPath, 'utf8'), 'apps/preflight/dist/app/browser/index.html');
+    assert.ok(existsSync(path.join(distBrowserDir, 'robots.txt')), 'apps/preflight/dist/app/browser/robots.txt ausente');
+    assert.ok(existsSync(path.join(distBrowserDir, 'sitemap.xml')), 'apps/preflight/dist/app/browser/sitemap.xml ausente');
   }
 });
 

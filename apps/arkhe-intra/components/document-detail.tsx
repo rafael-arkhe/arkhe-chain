@@ -13,7 +13,6 @@ import {
   CreditCard,
   History,
   AlertTriangle,
-  RotateCcw,
 } from 'lucide-react';
 import { api, ApiError, readValidatedPemFile, resetFormFileInput, signLocally } from '@/lib/client';
 import {
@@ -30,7 +29,7 @@ import {
 import { computeRevisionDiff } from '@/lib/revision-diff.mjs';
 import type { User, Document, DraftStorageScope, LocalDocumentDraft } from '@/lib/types';
 import { stateNames } from '@/lib/types';
-import { PageTitle, Badge, Digest, Notice, LoadingCards } from './ui';
+import { PageTitle, Badge, Digest, Notice, QueryPanelState } from './ui';
 import { RevisionComparator } from './revision-comparator';
 import { JsonReceiptFileInput } from './json-receipt-file-input';
 
@@ -135,36 +134,18 @@ export function DocumentDetail({ id, receipt = false }: { id: string; receipt?: 
     });
   }
 
-  if (doc.isPending) return <LoadingCards />;
-  if (!doc.data) {
+  if (doc.isPending || !doc.data) {
     return (
-      <Notice error>
-        <div
-          style={{
-            display: 'flex',
-            flexWrap: 'wrap',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 12,
-          }}
-        >
-          <span>{doc.error?.message || 'Documento não encontrado.'}</span>
-          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
-            <Link className="button secondary" href="/documentos">
-              Voltar para documentos
-            </Link>
-            <button
-              type="button"
-              className="button secondary"
-              disabled={doc.isFetching}
-              onClick={() => void doc.refetch()}
-            >
-              <RotateCcw size={16} aria-hidden="true" />
-              Tentar novamente
-            </button>
-          </div>
-        </div>
-      </Notice>
+      <QueryPanelState
+        isPending={doc.isPending}
+        isError={!doc.data}
+        error={doc.error}
+        errorMessage="Documento não encontrado."
+        onRetry={() => void doc.refetch()}
+        retryDisabled={doc.isFetching}
+        fallbackHref="/documentos"
+        fallbackLabel="Voltar para documentos"
+      />
     );
   }
 

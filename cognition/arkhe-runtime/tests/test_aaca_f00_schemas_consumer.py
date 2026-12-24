@@ -1,23 +1,23 @@
-"""Testes consumidores fail-closed para o bundle consolidado AACA-F0.0 (JSON Schema Draft 2020-12).
+"""Testes consumidores fail-closed do bundle JSON Schema Draft 2020-12 `AACA-F0 v1`.
 
-Exercita vetores positivos e negativos para todos os cinco contratos publicados em
-``schemas/aaca/aaca-f0.v1.schema.json``:
-- ``P_v1`` (Manifesto de Evidência, sem ``classification``)
-- ``exit_status`` (matriz discriminada B22 ``P1–P13`` + ``OK``)
-- ``BootstrapManifest`` (B26 Ed25519 + disponibilidade fail-closed)
-- ``CauseResolutionEvent`` (B24 imutável com ``resolved_index > introduced_index`` / ``TC-236``)
-- ``AlgorithmCardV1`` (alinhado ao grafo ``A1–A23`` sem ``epistemic_state`` de entrada)
+Exercita vetores positivos e negativos para todos os 5 contratos fechados de
+`schemas/aaca/aaca-f0.v1.schema.json`:
+- `P_v1` (Manifesto de Evidência sem `classification`)
+- `exit_status` (matriz discriminada B22 `P1–P13`)
+- `BootstrapManifest` (B26 Ed25519 + disponibilidade)
+- `CauseResolutionEvent` (B24 imutável com `resolved_index > introduced_index`)
+- `AlgorithmCardV1` (grafo A1–A23 sem `epistemic_state` de entrada)
 """
 
 from __future__ import annotations
 
 import copy
 import json
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
-from uuid import UUID
 
 import pytest
 from jsonschema import Draft202012Validator, FormatChecker, ValidationError
@@ -25,26 +25,23 @@ from jsonschema import Draft202012Validator, FormatChecker, ValidationError
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SCHEMA_PATH = REPO_ROOT / "schemas" / "aaca" / "aaca-f0.v1.schema.json"
 
-DRAFT_2020_12_URI = "https://json-schema.org/draft/2020-12/schema"
-UCD15_PROJECTION_SHA256 = "4ac0340e6d163db285c99178b365193115df0cb0ed5167bc506adf9a138ae02d"
-ZERO_SHA256 = "0" * 64
-ZERO_ED25519_SIG = "0" * 128
+ALL_B22_PREDICATES: list[str] = [f"P{idx}" for idx in range(1, 14)]
 
-B22_EXIT_MATRIX: tuple[tuple[int, str, str], ...] = (
-    (1, "P1", "ERR_B22_P01_INVALID_UTF8"),
-    (2, "P2", "ERR_B22_P02_NFC_REQUIRED"),
-    (3, "P3", "ERR_B22_P03_DUPLICATE_KEY"),
-    (4, "P4", "ERR_B22_P04_INVALID_JSON"),
-    (5, "P5", "ERR_B22_P05_NUMERIC_DOMAIN"),
-    (6, "P6", "ERR_B22_P06_NON_FINITE"),
-    (7, "P7", "ERR_B22_P07_NEGATIVE_ZERO"),
-    (8, "P8", "ERR_B22_P08_UNSAFE_INTEGER"),
-    (9, "P9", "ERR_B22_P09_MAX_DEPTH"),
-    (10, "P10", "ERR_B22_P10_MAX_BYTES"),
-    (11, "P11", "ERR_B22_P11_AGGREGATE_LIMIT"),
-    (12, "P12", "ERR_B22_P12_JCS_ORDER"),
-    (13, "P13", "ERR_B22_P13_NON_IDEMPOTENT"),
-)
+B22_REJECTION_CODE_BY_PREDICATE: dict[str, str] = {
+    "P1": "ERR_B22_P01_INVALID_UTF8",
+    "P2": "ERR_B22_P02_NFC_REQUIRED",
+    "P3": "ERR_B22_P03_DUPLICATE_KEY",
+    "P4": "ERR_B22_P04_INVALID_JSON",
+    "P5": "ERR_B22_P05_NUMERIC_DOMAIN",
+    "P6": "ERR_B22_P06_NON_FINITE",
+    "P7": "ERR_B22_P07_NEGATIVE_ZERO",
+    "P8": "ERR_B22_P08_UNSAFE_INTEGER",
+    "P9": "ERR_B22_P09_MAX_DEPTH",
+    "P10": "ERR_B22_P10_MAX_BYTES",
+    "P11": "ERR_B22_P11_AGGREGATE_LIMIT",
+    "P12": "ERR_B22_P12_JCS_ORDER",
+    "P13": "ERR_B22_P13_NON_IDEMPOTENT",
+}
 
 CANONICAL_A1_A23_GRAPH: dict[str, tuple[str, str]] = {
     "A1": ("F1", "A-G1"),
@@ -72,188 +69,165 @@ CANONICAL_A1_A23_GRAPH: dict[str, tuple[str, str]] = {
     "A23": ("F7", "A-G8"),
 }
 
-SUBJECT_DOMAIN_BY_TYPE: dict[str, str] = {
-    "evidence_manifest": "AACA-F0.1:EVIDENCE_MANIFEST:v1",
-    "bootstrap_manifest": "AACA-F0.1:BOOTSTRAP_MANIFEST:v1",
-    "cause_resolution_event": "AACA-F0.1:CAUSE_RESOLUTION:v1",
-    "algorithm_card": "AACA-F0.1:ALGORITHM_CARD:v1",
-    "result_digest": "AACA-F0.1:RESULT_DIGEST:v1",
-    "transition_digest": "AACA-F0.1:TRANSITION_DIGEST:v1",
-    "merkle_leaf": "RFC9162:LEAF:0x00",
-    "merkle_root": "RFC9162:MTH:v1",
-}
-
-
-def _hex64(ch: str) -> str:
-    return ch * 64
-
-
-def _hex128(ch: str) -> str:
-    return ch * 128
+HEX64_A = "a" * 64
+HEX64_B = "b" * 64
+HEX64_C = "c" * 64
+HEX64_ZERO = "0" * 64
+HEX128_D = "d" * 128
+HEX128_ZERO = "0" * 128
+UCD15_PROJECTION_SHA256 = "4ac0340e6d163db285c99178b365193115df0cb0ed5167bc506adf9a138ae02d"
+SAMPLE_UUID = "123e4567-e89b-42d3-a456-426614174000"
+SAMPLE_UTC = "2026-12-24T14:30:00Z"
 
 
 def _build_strict_format_checker() -> FormatChecker:
-    """Constrói FormatChecker Draft 2020-12 com validação estrita de date-time, uri e uuid."""
-    checker = copy.deepcopy(Draft202012Validator.FORMAT_CHECKER)
+    """Constrói FormatChecker estrito independente de extras opcionais do jsonschema."""
+    checker = FormatChecker()
 
     @checker.checks("date-time", ValueError)
-    def _check_rfc3339_datetime(value: object) -> bool:
+    def _check_datetime(value: object) -> bool:
         if not isinstance(value, str):
             return True
         if not value.endswith("Z"):
-            return False
+            raise ValueError("date-time deve ser estritamente UTC com sufixo Z")
         datetime.fromisoformat(value.replace("Z", "+00:00"))
         return True
 
     @checker.checks("uri", ValueError)
-    def _check_https_uri(value: object) -> bool:
+    def _check_uri(value: object) -> bool:
         if not isinstance(value, str):
             return True
         parsed = urlparse(value)
-        return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
-
-    @checker.checks("uuid", ValueError)
-    def _check_uuid(value: object) -> bool:
-        if not isinstance(value, str):
-            return True
-        UUID(value)
+        if parsed.scheme != "https" or not parsed.netloc or any(c.isspace() for c in value):
+            raise ValueError("uri deve ser HTTPS válida sem espaços")
         return True
 
     return checker
 
 
-def _load_bundle_schema() -> dict[str, Any]:
-    assert SCHEMA_PATH.is_file(), f"Bundle consolidado AACA-F0.0 ausente: {SCHEMA_PATH}"
+def _load_bundle() -> dict[str, Any]:
+    assert SCHEMA_PATH.is_file(), f"Schema canônico ausente: {SCHEMA_PATH}"
     return json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
 
 
-def _validator_for_def(bundle: dict[str, Any], def_name: str) -> Draft202012Validator:
-    subschema = {
+def _make_validator(bundle: dict[str, Any], def_name: str | None = None) -> Draft202012Validator:
+    checker = _build_strict_format_checker()
+    if def_name is None:
+        return Draft202012Validator(bundle, format_checker=checker)
+    subschema: dict[str, Any] = {
         "$schema": bundle["$schema"],
-        "$defs": bundle["$defs"],
         "$ref": f"#/$defs/{def_name}",
+        "$defs": bundle["$defs"],
     }
-    return Draft202012Validator(subschema, format_checker=_build_strict_format_checker())
+    return Draft202012Validator(subschema, format_checker=checker)
 
 
-def _validator_for_root(bundle: dict[str, Any]) -> Draft202012Validator:
-    return Draft202012Validator(bundle, format_checker=_build_strict_format_checker())
-
-
-def _validate_semantic_coherence(def_name: str, payload: dict[str, Any]) -> None:
-    """Valida invariantes semânticos entre campos irmãos que complementam o Draft 2020-12."""
-    if def_name == "CauseResolutionEvent":
-        introduced = payload["introduced_index"]
-        resolved = payload["resolved_index"]
-        tree_size = payload["tree_size"]
-        if not (0 <= introduced < resolved < tree_size):
-            raise ValueError(
-                f"ERR_CAUSE_RESOLUTION_ORDER: esperado 0 <= {introduced} < {resolved} < {tree_size}"
-            )
-    elif def_name == "P_v1":
-        anchor = payload["merkle_anchor"]
-        if anchor["leaf_index"] >= anchor["tree_size"]:
-            raise ValueError("ERR_B25_INVALID_INDEX: leaf_index deve ser < tree_size")
-    elif def_name == "BootstrapManifest":
-        issued = datetime.fromisoformat(payload["issued_at_utc"].replace("Z", "+00:00"))
-        expires = datetime.fromisoformat(payload["expires_at_utc"].replace("Z", "+00:00"))
-        if expires <= issued:
-            raise ValueError("ERR_BOOTSTRAP_WINDOW: expires_at_utc deve ser > issued_at_utc")
-        availability = payload["availability"]
-        if availability["quorum_threshold"] > len(availability["replica_endpoints"]):
-            raise ValueError(
-                "ERR_BOOTSTRAP_QUORUM: quorum_threshold excede quantidade de replica_endpoints"
-            )
-    elif def_name == "AlgorithmCardV1":
-        prereqs = payload.get("prerequisites", [])
-        if payload["algorithm_id"] in prereqs:
-            raise ValueError("ERR_ALGORITHM_SELF_CYCLE: algoritmo não pode depender de si mesmo")
-
-
-def _valid_subject_digest(subject_type: str, fill: str = "a") -> dict[str, Any]:
+def _subject_digest(subject_type: str, digest_hex: str = HEX64_A) -> dict[str, str]:
+    domain_by_type = {
+        "algorithm_card": "AACA:SUBJECT:ALGORITHM_CARD:v1",
+        "evidence_artifact": "AACA:SUBJECT:EVIDENCE_ARTIFACT:v1",
+        "formal_proof": "AACA:SUBJECT:FORMAL_PROOF:v1",
+        "merkle_root": "AACA:SUBJECT:MERKLE_ROOT:v1",
+        "bootstrap_bundle": "AACA:SUBJECT:BOOTSTRAP_BUNDLE:v1",
+        "cause_event": "AACA:SUBJECT:CAUSE_EVENT:v1",
+    }
     return {
         "subject_type": subject_type,
-        "domain_tag": SUBJECT_DOMAIN_BY_TYPE[subject_type],
-        "hash_algorithm": "SHA-256",
-        "digest_hex": _hex64(fill),
-    }
-
-
-def _valid_exit_status_ok() -> dict[str, Any]:
-    return {
-        "status": "OK",
-        "exit_code": 0,
-        "code": "OK",
-        "detail": "Todos os predicados B22 P1-P13 satisfeitos.",
+        "domain_tag": domain_by_type[subject_type],
+        "algorithm": "SHA-256",
+        "digest_hex": digest_hex,
     }
 
 
 def _valid_p_v1() -> dict[str, Any]:
     return {
         "schema_version": "arkhe.aaca.p.v1",
-        "spec_id": "AACA-F0.1",
-        "manifest_id": "550e8400-e29b-41d4-a716-446655440001",
-        "created_at_utc": "2026-12-24T12:00:00Z",
-        "subject_digest": _valid_subject_digest("result_digest", "1"),
+        "manifest_id": SAMPLE_UUID,
+        "spec_ref": "AACA-F0.1",
+        "spec_version": "v2.2.16-R5",
+        "subject_digest": _subject_digest("evidence_artifact", HEX64_A),
         "canonicalization": {
             "unicode_version": "15.0.0",
-            "normalization": "NFC",
-            "jcs_rfc": "RFC-8785",
-            "ucd15_projection_sha256": UCD15_PROJECTION_SHA256,
-        },
-        "merkle_anchor": {
-            "rfc": "RFC-9162",
-            "tree_size": 4,
-            "leaf_index": 2,
-            "root_hash": "b58b736e3a6242c7581f69bfcf16843ce39a28afb31b26bf09b1777a45dc7aeb",
-            "audit_path": [
-                "fd4dc93aab4d2a1aeb26c391e7731c34eac662f8841e9145ffb3d6285fb18129",
-                "4ad61b54b96f1e69240fe2693ae15e073aafc1f968cbfabc5a8faa4c13c6b43d",
-            ],
+            "normalization_form": "NFC",
+            "json_canonicalization": "RFC8785",
+            "ucd_projection_sha256": UCD15_PROJECTION_SHA256,
         },
         "artifacts": [
             {
-                "artifact_id": "a3-calibration-report",
+                "artifact_id": "aaca-f0-evidence-001",
                 "media_type": "application/json",
-                "sha256": _hex64("2"),
-                "size_bytes": 2048,
+                "subject_digest": _subject_digest("formal_proof", HEX64_B),
+                "byte_length": 4096,
+                "source_uri": "https://artifacts.arkhe.dev/aaca/f0/evidence-001.json",
             }
         ],
-        "exit_status": _valid_exit_status_ok(),
+        "merkle_anchor": {
+            "rfc": "RFC9162",
+            "tree_size": 9,
+            "leaf_index": 8,
+            "root_hash": "269d76a7b41d32cf5b5b99dd40945e058eac3025d5fcdeb84373c47318741050",
+        },
+        "producer_id": "arkhe-aaca-evidence-emitter-v1",
+        "created_at_utc": SAMPLE_UTC,
     }
 
 
-def _valid_bootstrap_manifest() -> dict[str, Any]:
+def _valid_exit_status_ok() -> dict[str, Any]:
+    return {
+        "schema_version": "arkhe.aaca.exit-status.v1",
+        "status": "OK",
+        "exit_code": 0,
+        "predicates_passed": list(ALL_B22_PREDICATES),
+        "subject_digest": _subject_digest("evidence_artifact", HEX64_A),
+        "evaluated_at_utc": SAMPLE_UTC,
+    }
+
+
+def _valid_exit_status_rejected(predicate: str = "P2") -> dict[str, Any]:
+    return {
+        "schema_version": "arkhe.aaca.exit-status.v1",
+        "status": "REJECTED",
+        "exit_code": 22,
+        "failed_predicate": predicate,
+        "rejection_code": B22_REJECTION_CODE_BY_PREDICATE[predicate],
+        "detail": f"Violação fail-closed detectada no predicado B22 {predicate}.",
+        "subject_digest": _subject_digest("evidence_artifact", HEX64_A),
+        "evaluated_at_utc": SAMPLE_UTC,
+    }
+
+
+def _valid_bootstrap_manifest(
+    *,
+    status: str = "AVAILABLE",
+    reachable_mirrors: int = 2,
+) -> dict[str, Any]:
     return {
         "schema_version": "arkhe.aaca.bootstrap-manifest.v1",
-        "spec_id": "AACA-F0.1",
-        "manifest_id": "550e8400-e29b-41d4-a716-446655440002",
-        "issued_at_utc": "2026-12-24T12:00:00Z",
-        "expires_at_utc": "2026-12-25T12:00:00Z",
-        "subject_digest": _valid_subject_digest("bootstrap_manifest", "3"),
+        "manifest_id": SAMPLE_UUID,
+        "subject_digest": _subject_digest("bootstrap_bundle", HEX64_A),
         "preimage_framing": {
-            "framing_spec": "PREIMAGE-FRAME-01",
-            "magic_prefix": "AACA-F0.1",
+            "protocol": "AACA-F0.1",
+            "block": "B26",
             "domain_tag": "AACA-F0.1:BOOTSTRAP_MANIFEST:v1",
-            "length_prefix_encoding": "u32_be",
+            "length_prefix_encoding": "LP32_BE",
         },
-        "ed25519_trust": {
+        "ed25519": {
             "algorithm": "Ed25519",
-            "key_id": "arkhe-aaca-root-ed25519-01",
-            "public_key_hex": _hex64("4"),
-            "signature_hex": _hex128("5"),
-            "signed_preimage_sha256": _hex64("6"),
+            "key_id": "arkhe-aaca-bootstrap-key-01",
+            "public_key_hex": HEX64_B,
+            "signature_hex": HEX128_D,
+            "signed_at_utc": SAMPLE_UTC,
         },
         "availability": {
-            "status": "AVAILABLE",
-            "fail_closed_action": "ALLOW_BOOTSTRAP",
-            "quorum_threshold": 2,
-            "replica_endpoints": [
-                "https://aaca-node-1.arkhe.dev/bootstrap",
-                "https://aaca-node-2.arkhe.dev/bootstrap",
+            "status": status,
+            "min_quorum": 2,
+            "reachable_mirrors": reachable_mirrors,
+            "mirrors": [
+                "https://mirror-1.arkhe.dev/aaca/bootstrap.json",
+                "https://mirror-2.arkhe.dev/aaca/bootstrap.json",
             ],
-            "checked_at_utc": "2026-12-24T12:00:00Z",
-            "max_staleness_seconds": 300,
+            "checked_at_utc": SAMPLE_UTC,
+            "ttl_seconds": 3600,
         },
     }
 
@@ -266,23 +240,36 @@ def _valid_cause_resolution_event(
 ) -> dict[str, Any]:
     return {
         "schema_version": "arkhe.aaca.cause-resolution-event.v1",
-        "event_id": "550e8400-e29b-41d4-a716-446655440003",
-        "event_type": "CAUSE_RESOLUTION",
+        "event_id": SAMPLE_UUID,
+        "cause_id": "cause-b24-tc236-001",
         "immutable": True,
-        "cause_id": "cause-b24-tc236d",
         "introduced_index": introduced_index,
         "resolved_index": resolved_index,
+        "causal_delta": resolved_index - introduced_index,
         "tree_size": tree_size,
-        "state_q": "CONFIRMED",
-        "from_state_r": "PENDING",
-        "to_state_r": "RESOLVED",
-        "idempotency_key": "idemp-b23-0001",
-        "prev_state_root": _hex64("7"),
-        "result_digest": _hex64("8"),
-        "transition_digest": _hex64("9"),
-        "subject_digest": _valid_subject_digest("cause_resolution_event", "a"),
-        "recorded_at_utc": "2026-12-24T12:05:00Z",
+        "subject_digest": _subject_digest("cause_event", HEX64_A),
+        "prev_state_root": HEX64_B,
+        "transition_digest": HEX64_C,
+        "recorded_at_utc": SAMPLE_UTC,
     }
+
+
+def _validate_cause_resolution_semantics(
+    event: dict[str, Any],
+    validator: Draft202012Validator,
+) -> None:
+    """Valida contrato JSON Schema + invariantes causais B24 (TC-236) em modo fail-closed."""
+    validator.validate(event)
+    introduced = event["introduced_index"]
+    resolved = event["resolved_index"]
+    delta = event["causal_delta"]
+    tree_size = event["tree_size"]
+    if resolved <= introduced:
+        raise ValueError("ERR_CAUSE_RESOLUTION_ORDER: resolved_index deve ser > introduced_index")
+    if delta != resolved - introduced:
+        raise ValueError("ERR_CAUSE_RESOLUTION_ORDER: causal_delta divergente da diferença real")
+    if resolved >= tree_size:
+        raise ValueError("ERR_CAUSE_RESOLUTION_ORDER: resolved_index fora dos limites de tree_size")
 
 
 def _valid_algorithm_card(algorithm_id: str = "A3") -> dict[str, Any]:
@@ -292,333 +279,285 @@ def _valid_algorithm_card(algorithm_id: str = "A3") -> dict[str, Any]:
         "algorithm_id": algorithm_id,
         "family": family,
         "admission_gate": gate,
-        "name": f"Algoritmo Canônico {algorithm_id}",
-        "problem_class": "classificacao_binaria_convexa_calibrada",
-        "inductive_bias": "fronteira_linear_em_log_odds_com_regularizacao_l2",
-        "invariant_derivation": "Gradiente nulo nas equacoes de escore X^T(y - p) = 0",
-        "failure_modes": [
-            "separacao_perfeita_sem_regularizacao",
-            "descalibracao_sob_shift_covariado",
-        ],
+        "subject_digest": _subject_digest("algorithm_card", HEX64_A),
+        "name": f"Algoritmo canônico {algorithm_id}",
+        "problem_class": "classificacao_binaria_convexa_sob_shift",
+        "inductive_bias": "fronteira_linear_com_regularizacao_l2",
+        "invariant_derivation": "Equações de escore X^T(y - p) = 0 e convexidade estrita verificada.",
+        "failure_modes": ["separacao_perfeita_sem_regularizacao"],
         "adversarial_test": {
-            "test_name": "test_a3_perfect_separation_fails_without_l2",
-            "mechanism_removed": "regularizacao_l2_na_verossimilhanca",
-            "expected_failure": "divergencia_de_norma_de_pesos_e_ece_acima_do_limite",
+            "test_name": "test_a3_separation_regularization_ablation",
+            "mechanism_removed": "auto_l2_regularization_on_perfect_separation",
+            "expected_failure": "divergencia_de_pesos_ou_nao_convergencia",
         },
         "impossibility_bound": {
             "kind": "VC",
-            "statement": "Dimensao VC = d + 1 para hiperplanos em R^d",
+            "statement": "Dimensão VC igual a d + 1 para hiperplanos em R^d.",
             "sample_complexity_condition": "n >= O((d + log(1/delta)) / eps^2)",
             "min_samples_n": 120,
             "observed_samples_n": 240,
         },
         "prerequisites": ["A1", "A2"] if algorithm_id == "A3" else [],
-        "evidence_digests": [_hex64("b")],
-        "formal_proof_digest": _hex64("c"),
-        "subject_digest": _valid_subject_digest("algorithm_card", "d"),
+        "evidence_digests": [HEX64_B],
+        "formal_proof_digest": HEX64_C,
     }
 
 
+def _assert_rejected(validator: Draft202012Validator, payload: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError):
+        validator.validate(payload)
+
+
 def test_f00_draft202012_schemas_reject_additional_properties_and_invalid_formats() -> None:
-    """Teste consumidor obrigatório que falha fechado se qualquer um dos 5 contratos regredir."""
-    bundle = _load_bundle_schema()
-    assert bundle["$schema"] == DRAFT_2020_12_URI
+    """Teste consumidor obrigatório que exercita vetores positivos e negativos dos 5 contratos."""
+    bundle = _load_bundle()
+    root_validator = _make_validator(bundle)
+
+    validators = {
+        "P_v1": _make_validator(bundle, "P_v1"),
+        "exit_status": _make_validator(bundle, "exit_status"),
+        "BootstrapManifest": _make_validator(bundle, "BootstrapManifest"),
+        "CauseResolutionEvent": _make_validator(bundle, "CauseResolutionEvent"),
+        "AlgorithmCardV1": _make_validator(bundle, "AlgorithmCardV1"),
+    }
+
+    # 1) Vetores positivos: todos os 5 contratos passam tanto no bundle raiz quanto no $def específico.
+    positives: list[tuple[str, dict[str, Any]]] = [
+        ("P_v1", _valid_p_v1()),
+        ("exit_status", _valid_exit_status_ok()),
+        ("exit_status", _valid_exit_status_rejected("P2")),
+        ("BootstrapManifest", _valid_bootstrap_manifest(status="AVAILABLE", reachable_mirrors=2)),
+        ("BootstrapManifest", _valid_bootstrap_manifest(status="DEGRADED", reachable_mirrors=1)),
+        ("BootstrapManifest", _valid_bootstrap_manifest(status="UNAVAILABLE", reachable_mirrors=0)),
+        (
+            "CauseResolutionEvent",
+            _valid_cause_resolution_event(introduced_index=4, resolved_index=5),
+        ),
+        (
+            "CauseResolutionEvent",
+            _valid_cause_resolution_event(introduced_index=0, resolved_index=8),
+        ),
+        ("AlgorithmCardV1", _valid_algorithm_card("A3")),
+    ]
+    for def_name, payload in positives:
+        root_validator.validate(payload)
+        validators[def_name].validate(payload)
+
+    # 2) Rejeição de additionalProperties em todos os 5 contratos (raiz e objetos aninhados).
+    for def_name, factory in (
+        ("P_v1", _valid_p_v1),
+        ("exit_status", _valid_exit_status_ok),
+        ("exit_status", _valid_exit_status_rejected),
+        ("BootstrapManifest", _valid_bootstrap_manifest),
+        ("CauseResolutionEvent", _valid_cause_resolution_event),
+        ("AlgorithmCardV1", _valid_algorithm_card),
+    ):
+        with_extra = factory()
+        with_extra["unexpected_field"] = "proibido"
+        _assert_rejected(validators[def_name], with_extra)
+        _assert_rejected(root_validator, with_extra)
+
+    nested_extra_p = _valid_p_v1()
+    nested_extra_p["merkle_anchor"]["extra_flag"] = True
+    _assert_rejected(validators["P_v1"], nested_extra_p)
+
+    nested_extra_card = _valid_algorithm_card("A3")
+    nested_extra_card["adversarial_test"]["bypass"] = True
+    _assert_rejected(validators["AlgorithmCardV1"], nested_extra_card)
+
+    # 3) Validação estrita de format (date-time UTC, uri HTTPS, uuid canônico).
+    bad_datetime_p = _valid_p_v1()
+    bad_datetime_p["created_at_utc"] = "2026-12-24 14:30:00"
+    _assert_rejected(validators["P_v1"], bad_datetime_p)
+
+    bad_uuid_p = _valid_p_v1()
+    bad_uuid_p["manifest_id"] = "not-a-valid-uuid"
+    _assert_rejected(validators["P_v1"], bad_uuid_p)
+
+    bad_uri_p = _valid_p_v1()
+    bad_uri_p["artifacts"][0]["source_uri"] = "http://insecure.example.com/evidence.json"
+    _assert_rejected(validators["P_v1"], bad_uri_p)
+
+    bad_uri_bootstrap = _valid_bootstrap_manifest()
+    bad_uri_bootstrap["availability"]["mirrors"] = ["ftp://mirror.arkhe.dev/bootstrap.json"]
+    _assert_rejected(validators["BootstrapManifest"], bad_uri_bootstrap)
+
+    bad_tz_exit = _valid_exit_status_ok()
+    bad_tz_exit["evaluated_at_utc"] = "2026-12-24T14:30:00-03:00"
+    _assert_rejected(validators["exit_status"], bad_tz_exit)
+
+    # 4) Rejeição de digests SHA-256 / Ed25519 nulos e subject_digest incompatível por tipo.
+    zero_digest_p = _valid_p_v1()
+    zero_digest_p["subject_digest"]["digest_hex"] = HEX64_ZERO
+    _assert_rejected(validators["P_v1"], zero_digest_p)
+
+    mismatched_domain_p = _valid_p_v1()
+    mismatched_domain_p["subject_digest"]["domain_tag"] = "AACA:SUBJECT:ALGORITHM_CARD:v1"
+    _assert_rejected(validators["P_v1"], mismatched_domain_p)
+
+    wrong_subject_type_card = _valid_algorithm_card("A3")
+    wrong_subject_type_card["subject_digest"] = _subject_digest("evidence_artifact", HEX64_A)
+    _assert_rejected(validators["AlgorithmCardV1"], wrong_subject_type_card)
+
+    zero_sig_bootstrap = _valid_bootstrap_manifest()
+    zero_sig_bootstrap["ed25519"]["signature_hex"] = HEX128_ZERO
+    _assert_rejected(validators["BootstrapManifest"], zero_sig_bootstrap)
+
+    # 5) P_v1 proíbe classification e epistemic_state no manifesto.
+    p_with_classification = _valid_p_v1()
+    p_with_classification["classification"] = "CONFIRMED"
+    _assert_rejected(validators["P_v1"], p_with_classification)
+
+    p_with_epistemic = _valid_p_v1()
+    p_with_epistemic["epistemic_state"] = "FORMALLY_VERIFIED"
+    _assert_rejected(validators["P_v1"], p_with_epistemic)
+
+    # 6) exit_status: coerência discriminada B22.
+    ok_nonzero_exit = _valid_exit_status_ok()
+    ok_nonzero_exit["exit_code"] = 1
+    _assert_rejected(validators["exit_status"], ok_nonzero_exit)
+
+    ok_missing_predicate = _valid_exit_status_ok()
+    ok_missing_predicate["predicates_passed"] = ALL_B22_PREDICATES[:-1]
+    _assert_rejected(validators["exit_status"], ok_missing_predicate)
+
+    rejected_zero_exit = _valid_exit_status_rejected("P1")
+    rejected_zero_exit["exit_code"] = 0
+    _assert_rejected(validators["exit_status"], rejected_zero_exit)
+
+    rejected_mismatched_code = _valid_exit_status_rejected("P1")
+    rejected_mismatched_code["rejection_code"] = "ERR_B22_P02_NFC_REQUIRED"
+    _assert_rejected(validators["exit_status"], rejected_mismatched_code)
+
+    # 7) BootstrapManifest: coerência de disponibilidade e framing B26.
+    avail_zero_mirrors = _valid_bootstrap_manifest(status="AVAILABLE", reachable_mirrors=0)
+    _assert_rejected(validators["BootstrapManifest"], avail_zero_mirrors)
+
+    unavail_nonzero_mirrors = _valid_bootstrap_manifest(status="UNAVAILABLE", reachable_mirrors=1)
+    _assert_rejected(validators["BootstrapManifest"], unavail_nonzero_mirrors)
+
+    # 8) CauseResolutionEvent: imutabilidade e TC-236 (resolved_index > introduced_index).
+    mutable_event = _valid_cause_resolution_event()
+    mutable_event["immutable"] = False
+    _assert_rejected(validators["CauseResolutionEvent"], mutable_event)
+
+    # TC-236c (0 == 0) é rejeitado diretamente pelo schema (resolved_index minimum: 1, causal_delta minimum: 1).
+    tc_236c = _valid_cause_resolution_event(introduced_index=0, resolved_index=1)
+    tc_236c["resolved_index"] = 0
+    tc_236c["causal_delta"] = 0
+    _assert_rejected(validators["CauseResolutionEvent"], tc_236c)
+
+    # TC-236a (5 == 5) e TC-236b (4 < 5) rejeitados pela verificação semântica B24.
+    tc_236a = _valid_cause_resolution_event(introduced_index=5, resolved_index=6)
+    tc_236a["resolved_index"] = 5
+    with pytest.raises(ValueError, match="ERR_CAUSE_RESOLUTION_ORDER"):
+        _validate_cause_resolution_semantics(tc_236a, validators["CauseResolutionEvent"])
+
+    tc_236b = _valid_cause_resolution_event(introduced_index=5, resolved_index=6)
+    tc_236b["resolved_index"] = 4
+    with pytest.raises(ValueError, match="ERR_CAUSE_RESOLUTION_ORDER"):
+        _validate_cause_resolution_semantics(tc_236b, validators["CauseResolutionEvent"])
+
+    # TC-236d (4 -> 5) e TC-236e (0 -> 8) aceitos integralmente.
+    _validate_cause_resolution_semantics(
+        _valid_cause_resolution_event(introduced_index=4, resolved_index=5, tree_size=9),
+        validators["CauseResolutionEvent"],
+    )
+    _validate_cause_resolution_semantics(
+        _valid_cause_resolution_event(introduced_index=0, resolved_index=8, tree_size=9),
+        validators["CauseResolutionEvent"],
+    )
+
+    # 9) AlgorithmCardV1: proíbe epistemic_state de entrada e valida acoplamento A1–A23.
+    card_with_epistemic = _valid_algorithm_card("A3")
+    card_with_epistemic["epistemic_state"] = "FORMALLY_VERIFIED"
+    _assert_rejected(validators["AlgorithmCardV1"], card_with_epistemic)
+
+    card_with_claimed = _valid_algorithm_card("A3")
+    card_with_claimed["claimed_epistemic_state"] = "EMPIRICALLY_VALIDATED"
+    _assert_rejected(validators["AlgorithmCardV1"], card_with_claimed)
+
+    card_wrong_gate = _valid_algorithm_card("A3")
+    card_wrong_gate["admission_gate"] = "A-G1"
+    _assert_rejected(validators["AlgorithmCardV1"], card_wrong_gate)
+
+    card_wrong_family = _valid_algorithm_card("A23")
+    card_wrong_family["family"] = "F6"
+    _assert_rejected(validators["AlgorithmCardV1"], card_wrong_family)
+
+
+def test_f00_bundle_meta_schema_and_rust_regex_portability() -> None:
+    """Garante conformidade Draft 2020-12, fechamento de objetos e portabilidade Rust/Python."""
+    bundle = _load_bundle()
+    assert bundle["$schema"] == "https://json-schema.org/draft/2020-12/schema"
     Draft202012Validator.check_schema(bundle)
 
-    required_defs = {
+    expected_defs = {
         "P_v1",
         "exit_status",
         "BootstrapManifest",
         "CauseResolutionEvent",
         "AlgorithmCardV1",
-        "subject_digest",
     }
-    assert required_defs.issubset(bundle["$defs"].keys())
+    assert expected_defs.issubset(set(bundle["$defs"].keys()))
 
-    root_validator = _validator_for_root(bundle)
-    validators = {
-        name: _validator_for_def(bundle, name)
-        for name in (
-            "P_v1",
-            "exit_status",
-            "BootstrapManifest",
-            "CauseResolutionEvent",
-            "AlgorithmCardV1",
-        )
-    }
+    # Percorre recursivamente o bundle verificando:
+    # 1) Todo objeto com `properties` declara `additionalProperties: false`
+    # 2) Nenhum `pattern` usa lookahead/lookbehind (incompatível com crate `regex` do Rust).
+    lookaround_re = re.compile(r"\(\?[=!<]")
 
-    # 1. Vetores positivos para todos os 5 contratos (validados no $def específico e na raiz oneOf).
-    positive_vectors: dict[str, dict[str, Any]] = {
-        "P_v1": _valid_p_v1(),
-        "exit_status": _valid_exit_status_ok(),
-        "BootstrapManifest": _valid_bootstrap_manifest(),
-        "CauseResolutionEvent": _valid_cause_resolution_event(),
-        "AlgorithmCardV1": _valid_algorithm_card("A3"),
-    }
-    for name, payload in positive_vectors.items():
-        validators[name].validate(payload)
-        root_validator.validate(payload)
-        _validate_semantic_coherence(name, payload)
+    def _walk(node: Any, path: str) -> None:
+        if isinstance(node, dict):
+            if node.get("type") == "object" and "properties" in node:
+                assert node.get("additionalProperties") is False, (
+                    f"Objeto sem additionalProperties: false em {path}"
+                )
+            if "pattern" in node:
+                pattern = node["pattern"]
+                assert isinstance(pattern, str)
+                assert not lookaround_re.search(pattern), (
+                    f"Pattern com lookaround não portável para Rust em {path}: {pattern!r}"
+                )
+                re.compile(pattern)
+            for key, value in node.items():
+                if key in ("if", "then"):
+                    continue
+                _walk(value, f"{path}.{key}")
+        elif isinstance(node, list):
+            for idx, item in enumerate(node):
+                _walk(item, f"{path}[{idx}]")
 
-    # 2. Rejeição estrita de additionalProperties na raiz de cada um dos 5 contratos.
-    for name, payload in positive_vectors.items():
-        mutated = copy.deepcopy(payload)
-        mutated["unexpected_extra_field"] = "forbidden"
-        with pytest.raises(ValidationError):
-            validators[name].validate(mutated)
-        with pytest.raises(ValidationError):
-            root_validator.validate(mutated)
-
-    # 3. Rejeição de additionalProperties em objetos aninhados críticos.
-    nested_extra_cases: list[tuple[str, dict[str, Any]]] = []
-
-    p_v1_nested = _valid_p_v1()
-    p_v1_nested["canonicalization"]["extra"] = True
-    nested_extra_cases.append(("P_v1", p_v1_nested))
-
-    p_v1_artifact = _valid_p_v1()
-    p_v1_artifact["artifacts"][0]["extra"] = "x"
-    nested_extra_cases.append(("P_v1", p_v1_artifact))
-
-    bm_nested = _valid_bootstrap_manifest()
-    bm_nested["ed25519_trust"]["extra"] = "x"
-    nested_extra_cases.append(("BootstrapManifest", bm_nested))
-
-    bm_avail = _valid_bootstrap_manifest()
-    bm_avail["availability"]["extra"] = "x"
-    nested_extra_cases.append(("BootstrapManifest", bm_avail))
-
-    card_adv = _valid_algorithm_card("A3")
-    card_adv["adversarial_test"]["extra"] = "x"
-    nested_extra_cases.append(("AlgorithmCardV1", card_adv))
-
-    for name, payload in nested_extra_cases:
-        with pytest.raises(ValidationError):
-            validators[name].validate(payload)
-
-    # 4. Proibição explícita de `classification` nos manifestos (P_v1 e BootstrapManifest).
-    p_v1_classified = _valid_p_v1()
-    p_v1_classified["classification"] = "CONFIDENTIAL"
-    with pytest.raises(ValidationError):
-        validators["P_v1"].validate(p_v1_classified)
-
-    bm_classified = _valid_bootstrap_manifest()
-    bm_classified["classification"] = "PUBLIC"
-    with pytest.raises(ValidationError):
-        validators["BootstrapManifest"].validate(bm_classified)
-
-    # 5. Proibição explícita de `epistemic_state` e `claimed_epistemic_state` na entrada de AlgorithmCardV1.
-    for forbidden_key in ("epistemic_state", "claimed_epistemic_state"):
-        card_with_state = _valid_algorithm_card("A3")
-        card_with_state[forbidden_key] = "FORMALLY_VERIFIED"
-        with pytest.raises(ValidationError):
-            validators["AlgorithmCardV1"].validate(card_with_state)
-
-    # 6. Validação estrita de formatos (date-time, uri, uuid, sha256_hex não-nulo, Ed25519 não-nulo).
-    invalid_format_cases: list[tuple[str, dict[str, Any]]] = []
-
-    p_v1_bad_dt = _valid_p_v1()
-    p_v1_bad_dt["created_at_utc"] = "2026-13-40 25:99:99"
-    invalid_format_cases.append(("P_v1", p_v1_bad_dt))
-
-    p_v1_bad_uuid = _valid_p_v1()
-    p_v1_bad_uuid["manifest_id"] = "not-a-valid-uuid"
-    invalid_format_cases.append(("P_v1", p_v1_bad_uuid))
-
-    p_v1_zero_sha = _valid_p_v1()
-    p_v1_zero_sha["artifacts"][0]["sha256"] = ZERO_SHA256
-    invalid_format_cases.append(("P_v1", p_v1_zero_sha))
-
-    p_v1_upper_sha = _valid_p_v1()
-    p_v1_upper_sha["artifacts"][0]["sha256"] = _hex64("A")
-    invalid_format_cases.append(("P_v1", p_v1_upper_sha))
-
-    bm_http_uri = _valid_bootstrap_manifest()
-    bm_http_uri["availability"]["replica_endpoints"] = ["http://insecure.arkhe.dev/bootstrap"]
-    invalid_format_cases.append(("BootstrapManifest", bm_http_uri))
-
-    bm_zero_sig = _valid_bootstrap_manifest()
-    bm_zero_sig["ed25519_trust"]["signature_hex"] = ZERO_ED25519_SIG
-    invalid_format_cases.append(("BootstrapManifest", bm_zero_sig))
-
-    bm_short_pk = _valid_bootstrap_manifest()
-    bm_short_pk["ed25519_trust"]["public_key_hex"] = "abcd"
-    invalid_format_cases.append(("BootstrapManifest", bm_short_pk))
-
-    cre_bad_dt = _valid_cause_resolution_event()
-    cre_bad_dt["recorded_at_utc"] = "2026-12-24"
-    invalid_format_cases.append(("CauseResolutionEvent", cre_bad_dt))
-
-    card_zero_proof = _valid_algorithm_card("A3")
-    card_zero_proof["formal_proof_digest"] = ZERO_SHA256
-    invalid_format_cases.append(("AlgorithmCardV1", card_zero_proof))
-
-    for name, payload in invalid_format_cases:
-        with pytest.raises(ValidationError):
-            validators[name].validate(payload)
+    _walk(bundle, "$")
 
 
-def test_exit_status_b22_discriminated_matrix_and_negative_pairs() -> None:
-    """Valida todos os 13 predicados B22 P1..P13 + OK e rejeita pareamentos incoerentes."""
-    bundle = _load_bundle_schema()
-    validator = _validator_for_def(bundle, "exit_status")
+def test_f00_algorithm_card_v1_covers_full_a1_a23_competence_graph() -> None:
+    """Verifica todos os 23 algoritmos A1–A23 contra o acoplamento (family, admission_gate)."""
+    bundle = _load_bundle()
+    validator = _make_validator(bundle, "AlgorithmCardV1")
 
-    validator.validate(_valid_exit_status_ok())
-
-    for exit_code, predicate_id, code in B22_EXIT_MATRIX:
-        valid_entry = {
-            "status": "REJECTED",
-            "exit_code": exit_code,
-            "predicate_id": predicate_id,
-            "code": code,
-            "detail": f"Violação normativa {predicate_id}",
-        }
-        validator.validate(valid_entry)
-
-    # Pareamentos inválidos devem falhar fechado.
-    bad_entries = [
-        {"status": "OK", "exit_code": 1, "code": "OK"},
-        {"status": "OK", "exit_code": 0, "code": "OK", "predicate_id": "P1"},
-        {
-            "status": "REJECTED",
-            "exit_code": 0,
-            "predicate_id": "P1",
-            "code": "ERR_B22_P01_INVALID_UTF8",
-        },
-        {
-            "status": "REJECTED",
-            "exit_code": 1,
-            "predicate_id": "P2",
-            "code": "ERR_B22_P01_INVALID_UTF8",
-        },
-        {
-            "status": "REJECTED",
-            "exit_code": 2,
-            "predicate_id": "P2",
-            "code": "ERR_B22_P01_INVALID_UTF8",
-        },
-    ]
-    for bad in bad_entries:
-        with pytest.raises(ValidationError):
-            validator.validate(bad)
-
-
-def test_subject_digest_explicit_type_domain_coherence() -> None:
-    """Garante que subject_digest exige domain_tag exato por subject_type e rejeita trocas."""
-    bundle = _load_bundle_schema()
-    subject_validator = _validator_for_def(bundle, "subject_digest")
-
-    for subject_type in SUBJECT_DOMAIN_BY_TYPE:
-        subject_validator.validate(_valid_subject_digest(subject_type, "e"))
-
-    # domain_tag trocado para outro tipo deve ser rejeitado.
-    mismatched = _valid_subject_digest("algorithm_card", "e")
-    mismatched["domain_tag"] = SUBJECT_DOMAIN_BY_TYPE["result_digest"]
-    with pytest.raises(ValidationError):
-        subject_validator.validate(mismatched)
-
-    # BootstrapManifest rejeita subject_digest cujo subject_type != bootstrap_manifest.
-    bm_validator = _validator_for_def(bundle, "BootstrapManifest")
-    bm_wrong_subject = _valid_bootstrap_manifest()
-    bm_wrong_subject["subject_digest"] = _valid_subject_digest("algorithm_card", "f")
-    with pytest.raises(ValidationError):
-        bm_validator.validate(bm_wrong_subject)
-
-
-def test_bootstrap_manifest_availability_fail_closed_coherence() -> None:
-    """Garante coerência fail-closed entre availability.status e fail_closed_action."""
-    bundle = _load_bundle_schema()
-    validator = _validator_for_def(bundle, "BootstrapManifest")
-
-    for degraded_status in ("DEGRADED", "UNAVAILABLE"):
-        halted = _valid_bootstrap_manifest()
-        halted["availability"]["status"] = degraded_status
-        halted["availability"]["fail_closed_action"] = "HALT_ADMISSION"
-        validator.validate(halted)
-
-        unsafe_allow = _valid_bootstrap_manifest()
-        unsafe_allow["availability"]["status"] = degraded_status
-        unsafe_allow["availability"]["fail_closed_action"] = "ALLOW_BOOTSTRAP"
-        with pytest.raises(ValidationError):
-            validator.validate(unsafe_allow)
-
-    # AVAILABLE com HALT_ADMISSION também é incoerente no contrato discriminado.
-    avail_halt = _valid_bootstrap_manifest()
-    avail_halt["availability"]["fail_closed_action"] = "HALT_ADMISSION"
-    with pytest.raises(ValidationError):
-        validator.validate(avail_halt)
-
-
-def test_cause_resolution_event_b24_immutability_and_tc236_order() -> None:
-    """Valida imutabilidade B24 e matriz normativa TC-236 (resolved_index > introduced_index)."""
-    bundle = _load_bundle_schema()
-    validator = _validator_for_def(bundle, "CauseResolutionEvent")
-
-    # Casos válidos TC-236d (4 -> 5) e TC-236e (0 -> 8).
-    for introduced, resolved in ((4, 5), (0, 8)):
-        ev = _valid_cause_resolution_event(
-            introduced_index=introduced,
-            resolved_index=resolved,
-            tree_size=9,
-        )
-        validator.validate(ev)
-        _validate_semantic_coherence("CauseResolutionEvent", ev)
-
-    # Mutabilidade proibida (immutable: false) falha no schema.
-    mutable_ev = _valid_cause_resolution_event()
-    mutable_ev["immutable"] = False
-    with pytest.raises(ValidationError):
-        validator.validate(mutable_ev)
-
-    # TC-236c (0 -> 0) falha diretamente no schema (resolved_index.minimum == 1).
-    tc236c = _valid_cause_resolution_event(introduced_index=0, resolved_index=0, tree_size=9)
-    with pytest.raises(ValidationError):
-        validator.validate(tc236c)
-
-    # Inteiro inseguro (> 2^53 - 1, B22 P8) falha diretamente no schema.
-    unsafe_int = _valid_cause_resolution_event(
-        introduced_index=1,
-        resolved_index=9007199254740992,
-        tree_size=9007199254740992,
-    )
-    with pytest.raises(ValidationError):
-        validator.validate(unsafe_int)
-
-    # TC-236a (5 -> 5), TC-236b (5 -> 4) e resolved_index >= tree_size falham na coerência B24.
-    for introduced, resolved, tree_size in ((5, 5, 9), (5, 4, 9), (2, 9, 9)):
-        ev = _valid_cause_resolution_event(
-            introduced_index=introduced,
-            resolved_index=resolved,
-            tree_size=tree_size,
-        )
-        with pytest.raises(ValueError, match="ERR_CAUSE_RESOLUTION_ORDER"):
-            _validate_semantic_coherence("CauseResolutionEvent", ev)
-
-
-def test_algorithm_card_v1_full_a1_a23_graph_alignment_and_rejects_mismatch() -> None:
-    """Valida todos os 23 algoritmos A1..A23 e rejeita divergências de família ou gate."""
-    bundle = _load_bundle_schema()
-    validator = _validator_for_def(bundle, "AlgorithmCardV1")
-
-    for algorithm_id in CANONICAL_A1_A23_GRAPH:
+    for algorithm_id, (family, gate) in CANONICAL_A1_A23_GRAPH.items():
         card = _valid_algorithm_card(algorithm_id)
         validator.validate(card)
-        _validate_semantic_coherence("AlgorithmCardV1", card)
 
-    # Família incorreta para A3 (esperado F1, enviado F2) falha no schema.
-    bad_family = _valid_algorithm_card("A3")
-    bad_family["family"] = "F2"
-    with pytest.raises(ValidationError):
-        validator.validate(bad_family)
+        bad_family_card = copy.deepcopy(card)
+        bad_family_card["family"] = "F7" if family != "F7" else "F1"
+        _assert_rejected(validator, bad_family_card)
 
-    # Gate incorreto para A3 (esperado A-G2, enviado A-G1 — AACA-I12) falha no schema.
-    bad_gate = _valid_algorithm_card("A3")
-    bad_gate["admission_gate"] = "A-G1"
-    with pytest.raises(ValidationError):
-        validator.validate(bad_gate)
+        bad_gate_card = copy.deepcopy(card)
+        bad_gate_card["admission_gate"] = "A-G0" if gate != "A-G0" else "A-G1"
+        _assert_rejected(validator, bad_gate_card)
 
-    # A23 pertence a F7/A-G8; atribuir F6 deve falhar no schema.
-    bad_a23 = _valid_algorithm_card("A23")
-    bad_a23["family"] = "F6"
-    with pytest.raises(ValidationError):
-        validator.validate(bad_a23)
+
+def test_f00_exit_status_b22_matrix_p1_to_p13_exact_bijection() -> None:
+    """Verifica a bijeção exata P1..P13 -> ERR_B22_P01..P13_* em exit_status."""
+    bundle = _load_bundle()
+    validator = _make_validator(bundle, "exit_status")
+
+    for idx, predicate in enumerate(ALL_B22_PREDICATES):
+        valid_rejected = _valid_exit_status_rejected(predicate)
+        validator.validate(valid_rejected)
+
+        next_predicate = ALL_B22_PREDICATES[(idx + 1) % len(ALL_B22_PREDICATES)]
+        mismatched = copy.deepcopy(valid_rejected)
+        mismatched["rejection_code"] = B22_REJECTION_CODE_BY_PREDICATE[next_predicate]
+        _assert_rejected(validator, mismatched)
