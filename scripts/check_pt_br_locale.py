@@ -19,6 +19,15 @@ FORBIDDEN_PT_PT: tuple[tuple[str, str], ...] = (
     (r"\butilizador(es)?\b", "usuário(s)"),
     (r"\bpor omissão\b", "por padrão"),
     (r"\bincorrect[oa](s)?\b", "incorreto(a/s)"),
+    (r"\bpartilhad[oa]s?\b", "compartilhado(a/s)"),
+    (r"\bpor correr\b", "não executado"),
+    (r"\bnão correu\b", "não foi executado"),
+    (r"\bsó corre\b", "só executa"),
+    (r"\bem falta\b", "ausente"),
+    (r"(?-i:\bRetoma\b)", "Retomada"),
+    (r"\bPor emitir\b", "Pendente de emissão"),
+    (r"\bPor gravar\b", "Pendente de gravação"),
+    (r"\bPor registrar\b", "Pendente de registro"),
 )
 
 COMPILED_RULES: tuple[tuple[re.Pattern[str], str], ...] = tuple(
@@ -67,6 +76,7 @@ DEFAULT_TARGETS: tuple[str, ...] = (
     "cognition/arkhe-runtime/arkhe_runtime/viability_observatory.py",
     "cognition/arkhe-runtime/arkhe_runtime/operational_governance.py",
     "cognition/arkhe-runtime/arkhe_runtime/independent_assurance.py",
+    "apps/arkhe-intra/lib/bench.mjs",
     "apps/arkhe-intra/lib/evaluation-artifacts.mjs",
     "apps/arkhe-intra/lib/evaluation-core.mjs",
     "apps/arkhe-intra/lib/evaluation-worker.mjs",

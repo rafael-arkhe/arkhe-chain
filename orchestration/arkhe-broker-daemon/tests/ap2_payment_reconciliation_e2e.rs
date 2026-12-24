@@ -12,8 +12,8 @@ use arkhe_broker_daemon::{
     daemon::{BrokerDaemon, ProcessOutcome},
     kill_switch::KillSwitchController,
     kms::KmsSignerConfig,
-    providers::ProviderAdapterRegistry,
-    queue::{BrokerDispatchStore, InMemoryBrokerDispatchStore},
+    providers::{ProviderAdapterRegistry, MAX_BROKER_HTTP_RESPONSE_BYTES},
+    queue::{BrokerDispatchStore, InMemoryBrokerDispatchStore, LeasedBrokerJob},
     reconciler::{ProviderIdempotencyClient, ProviderQueryOutcome, ReconcilerWorker},
 };
 use arkhe_core::{formal_proof::PaymentExecution, Digest32};
@@ -102,6 +102,20 @@ async fn spawn_mock_kms_and_rail(
                         "200 OK",
                         json!({ "signature_hex": hex::encode(sig.to_bytes()) }).to_string(),
                     )
+                } else if path == "/ap2/oversized" {
+                    let header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    let chunk = vec![b'x'; 64 * 1024];
+                    let mut remaining = MAX_BROKER_HTTP_RESPONSE_BYTES + 64 * 1024;
+                    while remaining > 0 {
+                        let to_write = remaining.min(chunk.len());
+                        if stream.write_all(&chunk[..to_write]).await.is_err() {
+                            break;
+                        }
+                        remaining -= to_write;
+                    }
+                    let _ = stream.shutdown().await;
+                    return;
                 } else if path == "/ap2/settle" {
                     let auth_ok = req.lines().any(|l| {
                         l.eq_ignore_ascii_case(&format!(
@@ -485,6 +499,201 @@ async fn ap2_payment_executes_with_kms_and_reconciles_after_mid_execution_crash(
     let esc_snap = store.snapshot("agent-prod", op_esc).await.unwrap().unwrap();
     assert_eq!(esc_snap.state, "UNCERTAIN");
     assert!(esc_snap.fence >= claimed_esc.fence);
+
+    // 4. Hardening fail-closed no cliente HTTP AP2: rejeitar URLs SSRF/userinfo/metadados,
+    //    redirect 302 com Authorization e corpo > 2 MiB em execute e query_idempotency.
+    for forbidden_url in [
+        "https://169.254.169.254/latest/meta-data/",
+        "https://user:pass@rail.example.com/ap2/settle",
+        "https://[fe80::1]/ap2/settle",
+        "https://0.0.0.0/ap2/settle",
+        "https://[::]/ap2/settle",
+        "https://metadata.google.internal/computeMetadata/v1/",
+        "http://rail.example.com/ap2/settle",
+    ] {
+        let mut bad_channels = BTreeMap::new();
+        bad_channels.insert(
+            "pix".to_string(),
+            Ap2PaymentChannel {
+                channel_id: "ch-pix-bad".into(),
+                settlement_rail: forbidden_url.to_string(),
+                status_url: Some(format!("{base_url}/ap2/settle/status")),
+                credential_file: Some(PathBuf::from("pix.token")),
+                bearer_token_env: None,
+                credential_secret: None,
+                allowed_currencies: vec!["BRL".into()],
+                max_amount_minor: 1_000_000,
+                timeout_ms: 5_000,
+            },
+        );
+        assert!(
+            Ap2PaymentExecutor::from_config(
+                &Ap2PaymentChannelConfig {
+                    channels: bad_channels,
+                },
+                cfg.credential_dir.as_deref(),
+                kms_signer.clone(),
+                true,
+            )
+            .is_err(),
+            "Ap2PaymentExecutor::from_config deve rejeitar URL proibida: {forbidden_url}"
+        );
+    }
+
+    // Redirect 302 com Authorization não pode ser seguido nem vazar credencial.
+    let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let leaked_hits = Arc::new(AtomicUsize::new(0));
+    let leaked_hits_c = leaked_hits.clone();
+    let target_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = target_listener.accept().await {
+            let mut buf = vec![0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            leaked_hits_c.fetch_add(1, Ordering::SeqCst);
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await;
+        }
+    });
+
+    let redirect_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redirect_addr = redirect_listener.local_addr().unwrap();
+    let redirect_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = redirect_listener.accept().await {
+            let mut buf = vec![0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let mut redirect_channels = BTreeMap::new();
+    redirect_channels.insert(
+        "pix".to_string(),
+        Ap2PaymentChannel {
+            channel_id: "ch-pix-redirect".into(),
+            settlement_rail: format!("http://{redirect_addr}/ap2/settle"),
+            status_url: Some(format!("http://{redirect_addr}/ap2/settle/status")),
+            credential_file: Some(PathBuf::from("pix.token")),
+            bearer_token_env: None,
+            credential_secret: None,
+            allowed_currencies: vec!["BRL".into()],
+            max_amount_minor: 1_000_000,
+            timeout_ms: 5_000,
+        },
+    );
+    let redirect_exec = Ap2PaymentExecutor::from_config(
+        &Ap2PaymentChannelConfig {
+            channels: redirect_channels,
+        },
+        cfg.credential_dir.as_deref(),
+        kms_signer.clone(),
+        true,
+    )
+    .expect("loopback redirect AP2 config deve construir");
+
+    let direct_job = LeasedBrokerJob {
+        tenant_id: "tenant-prod".into(),
+        requested_by: "agent-prod".into(),
+        operation_id: Digest32::blake3(b"op", b"ap2-redirect-test"),
+        attempts: 1,
+        fence: 9,
+        owner_token: uuid::Uuid::new_v4(),
+        policy_digest: Digest32([0x41; 32]),
+        authorization_ref: Digest32([0x42; 32]),
+        action: AP2_PAYMENT_ACTION.into(),
+        scope: "pix".into(),
+        required_channels: vec![Channel::Network],
+        payload: serde_json::to_value(&payment).unwrap(),
+        admission_digest: Digest32([0x43; 32]),
+    };
+    let redirect_exec_err = arkhe_broker_daemon::daemon::BrokerEffectExecutor::execute(
+        &redirect_exec,
+        &direct_job,
+        &[],
+    )
+    .await
+    .expect_err("redirect 302 no trilho AP2 deve falhar fechado");
+    assert!(
+        redirect_exec_err.contains("302") || redirect_exec_err.contains("redirect"),
+        "erro de redirect inesperado em execute: {redirect_exec_err}"
+    );
+    let redirect_status_err = redirect_exec
+        .query_idempotency(
+            "agent-prod",
+            direct_job.operation_id,
+            AP2_PAYMENT_ACTION,
+            "pix",
+        )
+        .await
+        .expect_err("redirect 302 no status AP2 deve falhar fechado");
+    assert!(
+        redirect_status_err.contains("302") || redirect_status_err.contains("redirect"),
+        "erro de redirect inesperado em status: {redirect_status_err}"
+    );
+    assert_eq!(
+        leaked_hits.load(Ordering::SeqCst),
+        0,
+        "redirect 302 no AP2 não pode vazar Authorization para o destino redirecionado"
+    );
+    redirect_task.abort();
+    target_task.abort();
+
+    // Resposta > 2 MiB deve falhar fechado em execute e query_idempotency.
+    let mut oversized_channels = BTreeMap::new();
+    oversized_channels.insert(
+        "pix".to_string(),
+        Ap2PaymentChannel {
+            channel_id: "ch-pix-oversized".into(),
+            settlement_rail: format!("{base_url}/ap2/oversized"),
+            status_url: Some(format!("{base_url}/ap2/oversized")),
+            credential_file: Some(PathBuf::from("pix.token")),
+            bearer_token_env: None,
+            credential_secret: None,
+            allowed_currencies: vec!["BRL".into()],
+            max_amount_minor: 1_000_000,
+            timeout_ms: 5_000,
+        },
+    );
+    let oversized_exec = Ap2PaymentExecutor::from_config(
+        &Ap2PaymentChannelConfig {
+            channels: oversized_channels,
+        },
+        cfg.credential_dir.as_deref(),
+        kms_signer,
+        true,
+    )
+    .expect("loopback oversized AP2 config deve construir");
+    let oversized_exec_err = arkhe_broker_daemon::daemon::BrokerEffectExecutor::execute(
+        &oversized_exec,
+        &direct_job,
+        &[],
+    )
+    .await
+    .expect_err("resposta AP2 execute > 2 MiB deve falhar fechado");
+    assert!(
+        oversized_exec_err.contains("2097152")
+            || oversized_exec_err.contains("maximum")
+            || oversized_exec_err.contains("limite"),
+        "erro esperado de limite de corpo > 2 MiB em execute, obtido: {oversized_exec_err}"
+    );
+    let oversized_status_err = oversized_exec
+        .query_idempotency(
+            "agent-prod",
+            direct_job.operation_id,
+            AP2_PAYMENT_ACTION,
+            "pix",
+        )
+        .await
+        .expect_err("resposta AP2 status > 2 MiB deve falhar fechado");
+    assert!(
+        oversized_status_err.contains("2097152")
+            || oversized_status_err.contains("maximum")
+            || oversized_status_err.contains("limite"),
+        "erro esperado de limite de corpo > 2 MiB em status, obtido: {oversized_status_err}"
+    );
 
     server_task.abort();
     let _ = fs::remove_dir_all(&dir);

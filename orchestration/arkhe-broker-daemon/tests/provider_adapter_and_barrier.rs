@@ -15,7 +15,7 @@ use arkhe_broker_daemon::{
         ProviderAdapterConfig,
     },
     daemon::BrokerEffectExecutor,
-    providers::ProviderAdapterRegistry,
+    providers::{ProviderAdapterRegistry, MAX_BROKER_HTTP_RESPONSE_BYTES},
     queue::LeasedBrokerJob,
     reconciler::{ProviderIdempotencyClient, ProviderQueryOutcome},
 };
@@ -188,6 +188,21 @@ async fn spawn_mock_provider(
                         r#"{"receipt_id":"rcpt-live-001","status":"executed"}"#.to_string(),
                     )
                 }
+            } else if first_line.starts_with("POST /oversized ") {
+                let header =
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(header.as_bytes()).await;
+                let chunk = vec![b'z'; 64 * 1024];
+                let mut remaining = MAX_BROKER_HTTP_RESPONSE_BYTES + 64 * 1024;
+                while remaining > 0 {
+                    let to_write = remaining.min(chunk.len());
+                    if stream.write_all(&chunk[..to_write]).await.is_err() {
+                        break;
+                    }
+                    remaining -= to_write;
+                }
+                let _ = stream.shutdown().await;
+                continue;
             } else if first_line.starts_with("POST /idempotency ") {
                 let (code, body) = idempotency_responses.lock().unwrap().remove(0);
                 let line = match code {
@@ -307,7 +322,7 @@ async fn http_provider_adapter_enforces_custody_and_dispatches_and_reconciles() 
         &root_dir,
         cred_dir.clone(),
         &signing_key,
-        vec![provider_cfg],
+        vec![provider_cfg.clone()],
         None,
         None,
     );
@@ -384,6 +399,112 @@ async fn http_provider_adapter_enforces_custody_and_dispatches_and_reconciles() 
             .await
             .expect("query pending"),
         ProviderQueryOutcome::StillPending
+    );
+
+    // Hardening fail-closed no cliente HTTP de provedores:
+    // 1. Rejeitar URLs SSRF/userinfo/metadados/http não-loopback.
+    for forbidden_url in [
+        "https://169.254.169.254/latest/meta-data/",
+        "https://user:pass@provider.example.com/dispatch",
+        "https://[fe80::1]/dispatch",
+        "https://0.0.0.0/dispatch",
+        "https://[::]/dispatch",
+        "https://metadata.google.internal/computeMetadata/v1/",
+        "http://provider.example.com/dispatch",
+    ] {
+        let mut bad_cfg = provider_cfg.clone();
+        bad_cfg.execute_url = forbidden_url.to_string();
+        assert!(
+            ProviderAdapterRegistry::from_configs(&[bad_cfg], Some(&cred_dir), true).is_err(),
+            "ProviderAdapterRegistry deve rejeitar URL proibida: {forbidden_url}"
+        );
+    }
+
+    // 2. Redirect 302 com Authorization não pode ser seguido nem vazar credencial.
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let leaked_hits = Arc::new(AtomicUsize::new(0));
+    let leaked_hits_c = Arc::clone(&leaked_hits);
+    let target_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = target_listener.accept().await {
+            let mut buf = vec![0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            leaked_hits_c.fetch_add(1, Ordering::SeqCst);
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await;
+        }
+    });
+
+    let redirect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redirect_addr = redirect_listener.local_addr().unwrap();
+    let redirect_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = redirect_listener.accept().await {
+            let mut buf = vec![0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let mut redirect_cfg = provider_cfg.clone();
+    redirect_cfg.execute_url = format!("http://{redirect_addr}/dispatch");
+    redirect_cfg.idempotency_url = format!("http://{redirect_addr}/idempotency");
+    let redirect_registry =
+        ProviderAdapterRegistry::from_configs(&[redirect_cfg], Some(&cred_dir), true)
+            .expect("loopback redirect provider config deve construir");
+    let redirect_exec_err = redirect_registry
+        .execute(&job, &[])
+        .await
+        .expect_err("redirect 302 em execute deve falhar fechado");
+    assert!(
+        redirect_exec_err.contains("302") || redirect_exec_err.contains("redirect"),
+        "erro de redirect inesperado em execute: {redirect_exec_err}"
+    );
+    let redirect_idem_err = redirect_registry
+        .query_idempotency("agent-1", job.operation_id, "Publish", "pol-1")
+        .await
+        .expect_err("redirect 302 em query_idempotency deve falhar fechado");
+    assert!(
+        redirect_idem_err.contains("302") || redirect_idem_err.contains("redirect"),
+        "erro de redirect inesperado em query_idempotency: {redirect_idem_err}"
+    );
+    assert_eq!(
+        leaked_hits.load(Ordering::SeqCst),
+        0,
+        "redirect 302 não pode vazar Authorization para o destino redirecionado"
+    );
+    redirect_task.abort();
+    target_task.abort();
+
+    // 3. Resposta > 2 MiB deve falhar fechado em execute e query_idempotency.
+    let mut oversized_cfg = provider_cfg;
+    oversized_cfg.execute_url = format!("{base_url}/oversized");
+    oversized_cfg.idempotency_url = format!("{base_url}/oversized");
+    let oversized_registry =
+        ProviderAdapterRegistry::from_configs(&[oversized_cfg], Some(&cred_dir), true)
+            .expect("loopback oversized provider config deve construir");
+    let oversized_exec_err = oversized_registry
+        .execute(&job, &[])
+        .await
+        .expect_err("resposta execute > 2 MiB deve falhar fechado");
+    assert!(
+        oversized_exec_err.contains("2097152")
+            || oversized_exec_err.contains("maximum")
+            || oversized_exec_err.contains("limite"),
+        "erro esperado de limite de corpo > 2 MiB em execute, obtido: {oversized_exec_err}"
+    );
+    let oversized_idem_err = oversized_registry
+        .query_idempotency("agent-1", job.operation_id, "Publish", "pol-1")
+        .await
+        .expect_err("resposta query_idempotency > 2 MiB deve falhar fechado");
+    assert!(
+        oversized_idem_err.contains("2097152")
+            || oversized_idem_err.contains("maximum")
+            || oversized_idem_err.contains("limite"),
+        "erro esperado de limite de corpo > 2 MiB em query_idempotency, obtido: {oversized_idem_err}"
     );
 
     let _ = fs::remove_dir_all(&root_dir);
@@ -609,13 +730,69 @@ fn barrier_qualification_startup_refuses_unsealed_repo_contract_and_accepts_seal
         .expect("BarrierQualification selada compatível deve passar");
 
     // 2. Digest selado adulterado deve falhar fechado.
-    cfg.sealed_qualification_digest_hex = Some("00".repeat(32));
+    cfg.sealed_qualification_digest_hex = Some("ff".repeat(32));
     let err = cfg
         .verify_sealed_qualification()
         .expect_err("digest selado divergente deve falhar fechado");
-    assert!(err.contains("FAIL_CLOSED"), "erro inesperado: {err}");
+    assert!(
+        err.contains("FAIL_CLOSED"),
+        "expected FAIL_CLOSED refusal, got: {err}"
+    );
 
-    // 3. Qualificação ausente com digest selado configurado deve falhar fechado.
+    // 3. Contrato Podman rootless + Seccomp selado com BarrierQualification assinada compatível passa.
+    let sealed_path = root_dir.join("runtime-unified-contract.sealed.json");
+    let seccomp_sha = "d906f85c4f0190c337f929b4bc582d062eb3a81e7f9333a9044be5c71729d8d1";
+    let sealed_json = serde_json::json!({
+        "state": "SEALED",
+        "execution_enabled": true,
+        "runtime_verified": true,
+        "runtime": {
+            "engine": "podman",
+            "rootless": true
+        },
+        "target_profile": {
+            "uid": spec.uid,
+            "gid": spec.gid,
+            "capabilities": [],
+            "no_new_privileges": spec.no_new_privileges,
+            "image_readonly": spec.read_only_rootfs,
+            "tmp_noexec": spec.tmp_noexec
+        },
+        "seccomp_contract": {
+            "profile_file_sha256": seccomp_sha
+        }
+    });
+    let sealed_bytes = serde_json::to_vec_pretty(&sealed_json).expect("serialize sealed");
+    fs::write(&sealed_path, &sealed_bytes).expect("write sealed contract");
+
+    let sealed_digest = compute_runtime_contract_evidence_digest(&sealed_bytes, seccomp_sha);
+    let sealed_qual =
+        build_signed_qualification(&signing_key, &spec, engine, binary, sealed_digest, now);
+    let expected_qual_digest = sealed_qual.digest();
+    cfg.qualification = Some(sealed_qual);
+    cfg.sealed_qualification_digest_hex = Some(hex::encode(expected_qual_digest));
+    cfg.verify_sealed_qualification()
+        .expect("sealed rootless podman+seccomp contract must pass");
+
+    // 4. Adulteração do SHA-256 de Seccomp (divergência no digest de evidência) deve falhar fechado.
+    let tampered_digest = compute_runtime_contract_evidence_digest(
+        &sealed_bytes,
+        "0000000000000000000000000000000000000000000000000000000000000000",
+    );
+    cfg.qualification = Some(build_signed_qualification(
+        &signing_key,
+        &spec,
+        engine,
+        binary,
+        tampered_digest,
+        now,
+    ));
+    assert!(
+        cfg.verify_sealed_qualification().is_err(),
+        "tampered seccomp contract must fail closed"
+    );
+
+    // 5. Qualificação ausente com digest selado configurado deve falhar fechado.
     cfg.qualification = None;
     assert!(
         cfg.verify_sealed_qualification().is_err(),

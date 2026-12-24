@@ -66,6 +66,10 @@ struct BoundProviderAdapter {
     client: reqwest::Client,
 }
 
+/// Limite máximo (2 MiB) para leitura de corpo de resposta HTTP no `arkhe-broker-daemon`
+/// (reexportado do contrato canônico `arkhe_runtime::portable_wer::MAX_HTTP_RESPONSE_BYTES`).
+pub const MAX_BROKER_HTTP_RESPONSE_BYTES: usize = MAX_HTTP_RESPONSE_BYTES;
+
 fn load_provider_secret(
     cfg: &ProviderAdapterConfig,
     credential_dir: Option<&Path>,
