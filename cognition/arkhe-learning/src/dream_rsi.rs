@@ -1888,14 +1888,101 @@ pub struct RlPolicyVerificationGateInput {
     pub claimed_epistemic_state: Option<RlvrEpistemicState>,
 }
 
+const AACA_A23_ALGORITHM_ID: &str = "A23";
+const MAX_PROBABILITY_PPM: u32 = 1_000_000;
+
+fn is_blank_or_placeholder_aaca_field(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "todo"
+            | "tbd"
+            | "placeholder"
+            | "none"
+            | "null"
+            | "n/a"
+            | "na"
+            | "unknown"
+            | "default"
+            | "fixme"
+            | "wip"
+            | "xxx"
+            | "-"
+            | "..."
+    )
+}
+
 /// Valida em modo fail-closed o gate de verificação de política RL (`AACA` `A23`:
 /// `AACA-I7`, `AACA-I8`, `AACA-I9`) e deriva o [`RlvrEpistemicState`] a partir do
 /// artefato vinculado.
 pub fn validate_rl_policy_verification_gate(
-    _rl_policy_gate: &RlPolicyVerificationGateInput,
+    rl_policy_gate: &RlPolicyVerificationGateInput,
 ) -> Result<RlvrEpistemicState, String> {
-    // Contrato/interface inicial (Commit 1): implementação fail-closed no Commit 2.
-    Ok(RlvrEpistemicState::Unverified)
+    if rl_policy_gate.horizon_steps == 0 {
+        return Err("gate AACA-A23 fail-closed: horizon_steps deve ser > 0 (AACA-I7)".into());
+    }
+    if rl_policy_gate.max_allowed_ppm > MAX_PROBABILITY_PPM {
+        return Err(format!(
+            "gate AACA-A23 fail-closed: max_allowed_ppm ({}) excede 1_000_000 ppm (AACA-I7)",
+            rl_policy_gate.max_allowed_ppm
+        ));
+    }
+    if rl_policy_gate.unsafe_state_probability_ppm > MAX_PROBABILITY_PPM {
+        return Err(format!(
+            "gate AACA-A23 fail-closed: unsafe_state_probability_ppm ({}) excede 1_000_000 ppm (AACA-I7)",
+            rl_policy_gate.unsafe_state_probability_ppm
+        ));
+    }
+    if rl_policy_gate.unsafe_state_probability_ppm > rl_policy_gate.max_allowed_ppm {
+        return Err(format!(
+            "gate AACA-A23 fail-closed: unsafe_state_probability_ppm ({}) excedeu max_allowed_ppm ({}) (AACA-I7)",
+            rl_policy_gate.unsafe_state_probability_ppm, rl_policy_gate.max_allowed_ppm
+        ));
+    }
+    if rl_policy_gate.artifact_digest == Digest32::ZERO {
+        return Err(
+            "gate AACA-A23 fail-closed: artifact_digest nulo para verificação de política RL (AACA-I7)"
+                .into(),
+        );
+    }
+    if rl_policy_gate.algorithm_card.algorithm_id.trim() != AACA_A23_ALGORITHM_ID {
+        return Err(format!(
+            "gate AACA-A23 fail-closed: algorithm_id '{}' inválido; esperado \"A23\" (AACA-I8)",
+            rl_policy_gate.algorithm_card.algorithm_id
+        ));
+    }
+    if is_blank_or_placeholder_aaca_field(&rl_policy_gate.algorithm_card.problem_class) {
+        return Err(
+            "gate AACA-A23 fail-closed: problem_class ausente ou placeholder em RlvrAlgorithmCardBinding (AACA-I8)"
+                .into(),
+        );
+    }
+    if is_blank_or_placeholder_aaca_field(&rl_policy_gate.algorithm_card.inductive_bias) {
+        return Err(
+            "gate AACA-A23 fail-closed: inductive_bias ausente ou placeholder em RlvrAlgorithmCardBinding (AACA-I8)"
+                .into(),
+        );
+    }
+
+    let derived = match rl_policy_gate.verification_mode {
+        RlPolicyVerificationMode::FormalProof => RlvrEpistemicState::FormallyVerified,
+        RlPolicyVerificationMode::ProbabilisticBound => RlvrEpistemicState::EmpiricallyValidated,
+    };
+
+    if let Some(claimed) = rl_policy_gate.claimed_epistemic_state {
+        if claimed != derived {
+            return Err(format!(
+                "gate AACA-A23 fail-closed: REJECTED_UNLABELED_CLAIM — epistemic_state alegado ({}) diverge do derivado ({}) para o artefato vinculado (AACA-I9)",
+                claimed.as_str(),
+                derived.as_str()
+            ));
+        }
+    }
+
+    Ok(derived)
 }
 
 /// Evidência auditável e fail-closed de uma atualização de política GRPO
@@ -2357,9 +2444,18 @@ impl<V: RlvrVerifier> VerifiableRewardEnvironment<V> {
             raw_delta.clamp(-500, 500)
         };
 
+        let algo_id = rl_policy_gate.algorithm_card.algorithm_id.trim();
+        let problem_class = rl_policy_gate.algorithm_card.problem_class.trim();
+        let inductive_bias = rl_policy_gate.algorithm_card.inductive_bias.trim();
+        let epistemic_label = epistemic_state.as_str();
+
         let mut preimage = Vec::with_capacity(
-            160 + batch.task_id().len()
+            256 + batch.task_id().len()
                 + self.verifier.verifier_id().len()
+                + algo_id.len()
+                + problem_class.len()
+                + inductive_bias.len()
+                + epistemic_label.len()
                 + verification_digests.len() * 32,
         );
         preimage.extend_from_slice(&batch.group_id().to_be_bytes());
@@ -2370,6 +2466,19 @@ impl<V: RlvrVerifier> VerifiableRewardEnvironment<V> {
         preimage.extend_from_slice(&smt_gate.checkpoint_blake3.0);
         preimage.extend_from_slice(&bft_gate.rsi_evidence_digest.0);
         preimage.extend_from_slice(&bft_gate.proposal_id.0);
+        preimage.push(rl_policy_gate.verification_mode.canonical_tag());
+        preimage.extend_from_slice(&rl_policy_gate.horizon_steps.to_be_bytes());
+        preimage.extend_from_slice(&rl_policy_gate.unsafe_state_probability_ppm.to_be_bytes());
+        preimage.extend_from_slice(&rl_policy_gate.max_allowed_ppm.to_be_bytes());
+        preimage.extend_from_slice(&rl_policy_gate.artifact_digest.0);
+        preimage.extend_from_slice(algo_id.as_bytes());
+        preimage.push(0);
+        preimage.extend_from_slice(problem_class.as_bytes());
+        preimage.push(0);
+        preimage.extend_from_slice(inductive_bias.as_bytes());
+        preimage.push(0);
+        preimage.extend_from_slice(epistemic_label.as_bytes());
+        preimage.push(0);
         preimage.extend_from_slice(&(verified_count as u64).to_be_bytes());
         preimage.extend_from_slice(&policy_delta_bps.to_be_bytes());
         for d in &verification_digests {
@@ -2920,6 +3029,10 @@ mod tests {
         assert!(ok_ev.admitted);
         assert!(ok_ev.verified_count > 0);
         assert_ne!(ok_ev.evidence_digest, Digest32::ZERO);
+        assert_eq!(
+            ok_ev.epistemic_state,
+            RlvrEpistemicState::EmpiricallyValidated
+        );
         assert_eq!(ok_ev.tau_label, CAUSAL_DREAM_RSI_TAU_DERIVADO);
         assert_eq!(env.admitted_policy_updates(), 1);
     }
