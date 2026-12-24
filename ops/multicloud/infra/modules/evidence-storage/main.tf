@@ -40,7 +40,7 @@ variable "cost_center" {
 variable "monthly_budget_usd" {
   type        = number
   default     = 300
-  description = "Teto de orçamento mensal (USD) monitorado via AWS Budgets para armazenamento de evidências."
+  description = "Teto de orçamento mensal (USD) monitorado via AWS Budgets e Azure Consumption Budget para armazenamento de evidências."
   validation {
     condition     = var.monthly_budget_usd > 0
     error_message = "monthly_budget_usd deve ser estritamente maior que zero."
@@ -66,10 +66,20 @@ variable "cost_tags" {
 variable "budget_notification_emails" {
   type        = list(string)
   default     = ["finops@arkhe.local"]
-  description = "Endereços de e-mail destinatários dos alertas do AWS Budgets."
+  description = "Endereços de e-mail destinatários dos alertas do AWS Budgets e Azure Consumption Budget."
   validation {
     condition     = length(var.budget_notification_emails) > 0 && alltrue([for e in var.budget_notification_emails : can(regex("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$", e))])
     error_message = "budget_notification_emails deve conter ao menos um e-mail válido."
+  }
+}
+
+variable "budget_start_date" {
+  type        = string
+  default     = "2026-01-01T00:00:00Z"
+  description = "Data de início (primeiro dia do mês em RFC3339) do período de avaliação do Azure Consumption Budget."
+  validation {
+    condition     = can(regex("^[0-9]{4}-[0-9]{2}-01T00:00:00Z$", var.budget_start_date))
+    error_message = "budget_start_date deve seguir o formato YYYY-MM-01T00:00:00Z."
   }
 }
 

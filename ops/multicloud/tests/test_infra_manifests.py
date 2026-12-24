@@ -1997,47 +1997,96 @@ class InfraManifestTests(unittest.TestCase):
                 f"cost_filter em {aws_mod} deve isolar o orçamento por user:module${aws_mod}",
             )
 
-        azure_budget = re.search(
-            r'resource\s+"azurerm_consumption_budget_resource_group"\s+"monthly"\s*\{(?P<body>.*?)\n\}',
-            module_texts["azure-aks"],
+        for azure_mod in ("azure-aks", "evidence-storage"):
+            start_date_var = re.search(
+                r'variable\s+"budget_start_date"\s*\{(?P<body>.*?)\n\}',
+                module_texts[azure_mod],
+                flags=re.DOTALL,
+            )
+            self.assertIsNotNone(
+                start_date_var,
+                f'Módulo {azure_mod} deve declarar variable "budget_start_date"',
+            )
+            self.assertIn(
+                "^[0-9]{4}-[0-9]{2}-01T00:00:00Z$",
+                start_date_var.group("body"),
+                f"{azure_mod}.budget_start_date deve validar formato YYYY-MM-01T00:00:00Z",
+            )
+            self.assertRegex(
+                module_texts[azure_mod],
+                r'data\s+"azurerm_resource_group"\s+"this"\s*\{[^}]*name\s*=\s*var\.resource_group_name',
+                f'Módulo {azure_mod} deve declarar data "azurerm_resource_group" "this"',
+            )
+
+            azure_budget = re.search(
+                r'resource\s+"azurerm_consumption_budget_resource_group"\s+"monthly"\s*\{(?P<body>.*?)\n\}',
+                module_texts[azure_mod],
+                flags=re.DOTALL,
+            )
+            self.assertIsNotNone(
+                azure_budget,
+                f'Módulo {azure_mod} deve declarar resource "azurerm_consumption_budget_resource_group" "monthly"',
+            )
+            azure_budget_body = azure_budget.group("body")
+            self.assertRegex(
+                azure_budget_body,
+                r"resource_group_id\s*=\s*data\.azurerm_resource_group\.this\.id",
+            )
+            self.assertRegex(azure_budget_body, r"amount\s*=\s*var\.monthly_budget_usd")
+            self.assertRegex(azure_budget_body, r'time_grain\s*=\s*"Monthly"')
+            self.assertRegex(azure_budget_body, r"start_date\s*=\s*var\.budget_start_date")
+            self.assertIn("var.budget_alert_thresholds_pct", azure_budget_body)
+            self.assertIn(
+                "azurerm_consumption_budget_resource_group.monthly.id",
+                module_texts[azure_mod],
+            )
+            azure_filter = re.search(
+                r"filter\s*\{(?P<body>.*?)\n\s{2}\}",
+                azure_budget_body,
+                flags=re.DOTALL,
+            )
+            self.assertIsNotNone(
+                azure_filter,
+                f"azurerm_consumption_budget_resource_group.monthly em {azure_mod} deve declarar bloco filter",
+            )
+            azure_filter_body = azure_filter.group("body")
+            self.assertRegex(
+                azure_filter_body,
+                r'tag\s*\{\s*name\s*=\s*"cost_center"\s*values\s*=\s*\[var\.cost_center\]\s*\}',
+                f"filter em {azure_mod} deve filtrar por tag cost_center",
+            )
+            self.assertRegex(
+                azure_filter_body,
+                r'tag\s*\{\s*name\s*=\s*"environment"\s*values\s*=\s*\[var\.environment\]\s*\}',
+                f"filter em {azure_mod} deve filtrar por tag environment",
+            )
+            self.assertRegex(
+                azure_filter_body,
+                rf'tag\s*\{{\s*name\s*=\s*"module"\s*values\s*=\s*\["{re.escape(azure_mod)}"\]\s*\}}',
+                f'filter em {azure_mod} deve isolar o orçamento com tag {{ name = "module" values = ["{azure_mod}"] }}',
+            )
+
+        evidence_output = re.search(
+            r'output\s+"finops_budget"\s*\{(?P<body>.*?)\n\}',
+            module_texts["evidence-storage"],
             flags=re.DOTALL,
         )
-        self.assertIsNotNone(
-            azure_budget,
-            'Módulo azure-aks deve declarar resource "azurerm_consumption_budget_resource_group" "monthly"',
-        )
-        azure_budget_body = azure_budget.group("body")
-        self.assertRegex(azure_budget_body, r"amount\s*=\s*var\.monthly_budget_usd")
-        self.assertRegex(azure_budget_body, r'time_grain\s*=\s*"Monthly"')
-        self.assertIn("var.budget_alert_thresholds_pct", azure_budget_body)
-        self.assertIn(
-            "azurerm_consumption_budget_resource_group.monthly.id",
-            module_texts["azure-aks"],
-        )
-        azure_filter = re.search(
-            r"filter\s*\{(?P<body>.*?)\n\s{2}\}",
-            azure_budget_body,
-            flags=re.DOTALL,
-        )
-        self.assertIsNotNone(
-            azure_filter,
-            "azurerm_consumption_budget_resource_group.monthly em azure-aks deve declarar bloco filter",
-        )
-        azure_filter_body = azure_filter.group("body")
+        self.assertIsNotNone(evidence_output)
+        evidence_output_body = evidence_output.group("body")
         self.assertRegex(
-            azure_filter_body,
-            r'tag\s*\{\s*name\s*=\s*"cost_center"\s*values\s*=\s*\[var\.cost_center\]\s*\}',
-            "filter em azure-aks deve filtrar por tag cost_center",
+            evidence_output_body,
+            r"budget_resource_id\s*=\s*aws_budgets_budget\.monthly\.id",
+            'output "finops_budget" em evidence-storage deve preservar budget_resource_id para retrocompatibilidade',
         )
         self.assertRegex(
-            azure_filter_body,
-            r'tag\s*\{\s*name\s*=\s*"environment"\s*values\s*=\s*\[var\.environment\]\s*\}',
-            "filter em azure-aks deve filtrar por tag environment",
+            evidence_output_body,
+            r"aws_budget_resource_id\s*=\s*aws_budgets_budget\.monthly\.id",
+            'output "finops_budget" em evidence-storage deve expor aws_budget_resource_id',
         )
         self.assertRegex(
-            azure_filter_body,
-            r'tag\s*\{\s*name\s*=\s*"module"\s*values\s*=\s*\["azure-aks"\]\s*\}',
-            'filter em azure-aks deve isolar o orçamento com tag { name = "module" values = ["azure-aks"] }',
+            evidence_output_body,
+            r"azure_budget_resource_id\s*=\s*azurerm_consumption_budget_resource_group\.monthly\.id",
+            'output "finops_budget" em evidence-storage deve expor azure_budget_resource_id',
         )
 
         # 3b. Propagação de tags = local.finops_tags em recursos de rede/auditoria e política OPA
