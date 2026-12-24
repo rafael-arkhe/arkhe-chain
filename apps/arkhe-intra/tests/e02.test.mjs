@@ -267,6 +267,7 @@ test('E02Verifier validates uploads, clears slot state on validation/read errors
   const downloadMatch = verifierSrc.match(/  function\s+download\(\)[\s\S]*?\r?\n  \}/);
   assert.ok(downloadMatch, 'E02Verifier deve definir download()');
   const downloadBody = downloadMatch[0];
-  assert.match(downloadBody, /setTimeout\(\(\)\s*=>\s*URL\.revokeObjectURL\(url\),\s*1000\)/);
-  assert.doesNotMatch(downloadBody, /link\.click\(\);\s*URL\.revokeObjectURL\(url\);/);
+  assert.match(verifierSrc, /from\s+['"]@arkhe\/offline-web-policy\/blob-download['"]/);
+  assert.match(downloadBody, /triggerBlobDownload\(/);
+  assert.doesNotMatch(downloadBody, /URL\.revokeObjectURL\(/);
 });

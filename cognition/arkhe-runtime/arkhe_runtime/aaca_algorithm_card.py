@@ -43,6 +43,10 @@ class AlgorithmFamily(str, Enum):
     F5 = "F5"  # Não supervisionado e latente
     F6 = "F6"  # Neurais
     F7 = "F7"  # Deep RL
+    # Aliases para compatibilidade com consumidores A-G5..A-G7
+    F3_TREES_ENSEMBLES = "F3"
+    F4_MARGIN = "F4"
+    F5_UNSUPERVISED_LATENT = "F5"
 
 
 class ImpossibilityBoundKind(str, Enum):
@@ -54,8 +58,8 @@ class ImpossibilityBoundKind(str, Enum):
     NFL = "NFL"
 
 
-class AdmissionGateId(str, Enum):
-    """Portões de admissão algorítmica AACA (`A-G0..A-G8`)."""
+class AacaGateId(str, Enum):
+    """Identificadores canônicos dos nove gates de admissão algorítmica AACA (`A-G0..A-G8`)."""
 
     A_G0 = "A-G0"
     A_G1 = "A-G1"
@@ -66,14 +70,130 @@ class AdmissionGateId(str, Enum):
     A_G6 = "A-G6"
     A_G7 = "A-G7"
     A_G8 = "A-G8"
+    # Aliases para compatibilidade com consumidores A-G5..A-G7
+    AG5 = "A-G5"
+    AG6 = "A-G6"
+    AG7 = "A-G7"
 
 
-class EpistemicState(str, Enum):
-    """Estado epistêmico derivado exclusivamente de artefatos verificáveis (AACA-I9)."""
+AdmissionGateId = AacaGateId
 
+
+class AacaEpistemicState(str, Enum):
+    """Estado epistêmico canônico único derivado exclusivamente de artefatos verificáveis (AACA-I9 / Seam S4).
+
+    Fonte única de verdade compartilhada por todos os planos e seams (`S1–S6`) da AACA,
+    com ordenação monotônica de força epistêmica (`.rank`) e mapeamento alinhado à
+    disciplina `τ` de `AcalEpistemic.lean` (`.tau_label`).
+    """
+
+    # Rank 0 — não verificado / hipótese / rejeitado fail-closed
     UNVERIFIED = "UNVERIFIED"
+    HYPOTHESIS = "HYPOTHESIS"
+    NOT_DEMONSTRATED = "NOT_DEMONSTRATED"
+    REJECTED = "REJECTED"
+    REJECTED_MISSING_VANILLA_GAP = "REJECTED_MISSING_VANILLA_GAP"
+    REJECTED_INVALID_FORMAL_CERT = "REJECTED_INVALID_FORMAL_CERT"
+    REJECTED_UNLABELED_CLAIM = "REJECTED_UNLABELED_CLAIM"
+    # Rank 1 — validação empírica básica (satisfaz contenção L0–L1)
+    EMPIRICALLY_TESTED = "EMPIRICALLY_TESTED"
     EMPIRICALLY_VALIDATED = "EMPIRICALLY_VALIDATED"
+    EMPIRICALLY_MEASURED = "EMPIRICALLY_MEASURED"
+    # Rank 2 — calibração ECE e cobertura conformal sob shift (satisfaz contenção L2)
+    CALIBRATED_UNDER_SHIFT = "CALIBRATED_UNDER_SHIFT"
+    EMPIRICALLY_CALIBRATED = "EMPIRICALLY_CALIBRATED"
+    # Rank 3 — verificação limitada / probabilística (satisfaz contenção L3)
+    BOUNDED_VERIFIED = "BOUNDED_VERIFIED"
+    EMPIRICALLY_BOUNDED = "EMPIRICALLY_BOUNDED"
+    PROBABILISTICALLY_VERIFIED = "PROBABILISTICALLY_VERIFIED"
+    # Rank 4 — prova formal verificada independentemente sem sorry (satisfaz contenção L4–L5)
     FORMALLY_VERIFIED = "FORMALLY_VERIFIED"
+    # Rank 5 — contido em produção com atestação de hardware e reconciliação S6
+    PRODUCTION_CONTAINED = "PRODUCTION_CONTAINED"
+
+    @property
+    def rank(self) -> int:
+        """Retorna a ordem estrita de força epistêmica (`0..5`)."""
+        return _AACA_EPISTEMIC_STATE_RANK[self]
+
+    @property
+    def tau_label(self) -> str:
+        """Retorna o rótulo canônico alinhado à disciplina `τ` de `AcalEpistemic.lean`."""
+        return _AACA_TAU_LABEL_BY_STATE[self]
+
+    @classmethod
+    def parse(cls, value: AacaEpistemicState | str) -> AacaEpistemicState:
+        """Normaliza `AacaEpistemicState` em modo estritamente fail-closed.
+
+        Rejeita enums divergentes (mesmo subclasses de `str, Enum`) e strings desconhecidas.
+        """
+        if isinstance(value, cls):
+            return value
+        if isinstance(value, Enum):
+            raise AlgorithmCardError(
+                "Enum epistêmico divergente rejeitado (esperado AacaEpistemicState canônico): "
+                f"{type(value).__name__}.{value.name}.",
+                reason=REASON_UNLABELED_CLAIM,
+                invariant="AACA-I9",
+            )
+        if isinstance(value, str):
+            normalized = value.strip().upper()
+            if normalized in _AACA_EPISTEMIC_STATE_BY_NAME:
+                return _AACA_EPISTEMIC_STATE_BY_NAME[normalized]
+        raise AlgorithmCardError(
+            f"Estado epistêmico AACA inválido: {value!r}.",
+            reason=REASON_UNLABELED_CLAIM,
+            invariant="AACA-I9",
+        )
+
+
+_AACA_EPISTEMIC_STATE_RANK: Mapping[AacaEpistemicState, int] = {
+    AacaEpistemicState.UNVERIFIED: 0,
+    AacaEpistemicState.HYPOTHESIS: 0,
+    AacaEpistemicState.NOT_DEMONSTRATED: 0,
+    AacaEpistemicState.REJECTED: 0,
+    AacaEpistemicState.REJECTED_MISSING_VANILLA_GAP: 0,
+    AacaEpistemicState.REJECTED_INVALID_FORMAL_CERT: 0,
+    AacaEpistemicState.REJECTED_UNLABELED_CLAIM: 0,
+    AacaEpistemicState.EMPIRICALLY_TESTED: 1,
+    AacaEpistemicState.EMPIRICALLY_VALIDATED: 1,
+    AacaEpistemicState.EMPIRICALLY_MEASURED: 1,
+    AacaEpistemicState.CALIBRATED_UNDER_SHIFT: 2,
+    AacaEpistemicState.EMPIRICALLY_CALIBRATED: 2,
+    AacaEpistemicState.BOUNDED_VERIFIED: 3,
+    AacaEpistemicState.EMPIRICALLY_BOUNDED: 3,
+    AacaEpistemicState.PROBABILISTICALLY_VERIFIED: 3,
+    AacaEpistemicState.FORMALLY_VERIFIED: 4,
+    AacaEpistemicState.PRODUCTION_CONTAINED: 5,
+}
+
+# Mapeamento alinhado à disciplina `τ` de `AcalEpistemic.lean`:
+# `CONFIRMADO` só é emitido em `PRODUCTION_CONTAINED` com atestação de hardware.
+_AACA_TAU_LABEL_BY_STATE: Mapping[AacaEpistemicState, str] = {
+    AacaEpistemicState.UNVERIFIED: "HIPÓTESE",
+    AacaEpistemicState.HYPOTHESIS: "HIPÓTESE",
+    AacaEpistemicState.NOT_DEMONSTRATED: "HIPÓTESE",
+    AacaEpistemicState.REJECTED: "HIPÓTESE",
+    AacaEpistemicState.REJECTED_MISSING_VANILLA_GAP: "HIPÓTESE",
+    AacaEpistemicState.REJECTED_INVALID_FORMAL_CERT: "HIPÓTESE",
+    AacaEpistemicState.REJECTED_UNLABELED_CLAIM: "HIPÓTESE",
+    AacaEpistemicState.EMPIRICALLY_TESTED: "DERIVADO",
+    AacaEpistemicState.EMPIRICALLY_VALIDATED: "DERIVADO",
+    AacaEpistemicState.EMPIRICALLY_MEASURED: "DERIVADO",
+    AacaEpistemicState.CALIBRATED_UNDER_SHIFT: "REPORTADO",
+    AacaEpistemicState.EMPIRICALLY_CALIBRATED: "REPORTADO",
+    AacaEpistemicState.BOUNDED_VERIFIED: "DERIVADO",
+    AacaEpistemicState.EMPIRICALLY_BOUNDED: "DERIVADO",
+    AacaEpistemicState.PROBABILISTICALLY_VERIFIED: "DERIVADO",
+    AacaEpistemicState.FORMALLY_VERIFIED: "DERIVADO",
+    AacaEpistemicState.PRODUCTION_CONTAINED: "CONFIRMADO",
+}
+
+_AACA_EPISTEMIC_STATE_BY_NAME: Mapping[str, AacaEpistemicState] = {
+    state.value: state for state in AacaEpistemicState
+}
+
+EpistemicState = AacaEpistemicState
 
 
 CANONICAL_FAMILY_BY_ALGORITHM: Mapping[str, AlgorithmFamily] = {
@@ -226,6 +346,7 @@ class ImpossibilityBound:
     statement: str
     sample_complexity_condition: str
     min_samples_n: int | None = None
+    observed_samples_n: int | None = None
 
     def to_canonical_dict(self) -> dict[str, Any]:
         """Serializa o limite de impossibilidade em dicionário canônico determinístico."""
@@ -266,6 +387,19 @@ class ImpossibilityBound:
                     invariant="AACA-I3",
                 )
             canonical["min_samples_n"] = int(self.min_samples_n)
+        if self.observed_samples_n is not None:
+            if (
+                isinstance(self.observed_samples_n, bool)
+                or not isinstance(self.observed_samples_n, int)
+                or self.observed_samples_n < 0
+            ):
+                raise AlgorithmCardError(
+                    f"impossibility_bound.observed_samples_n deve ser inteiro >= 0: "
+                    f"{self.observed_samples_n!r}.",
+                    reason="invalid_impossibility_bound_observed_samples_n",
+                    invariant="AACA-I3",
+                )
+            canonical["observed_samples_n"] = int(self.observed_samples_n)
         return canonical
 
 
@@ -315,22 +449,25 @@ class AlgorithmCardV1:
     failure_modes: tuple[str, ...]
     adversarial_test: AdversarialMechanismTest
     impossibility_bound: ImpossibilityBound
-    admission_gate: AdmissionGateId = AdmissionGateId.A_G0
+    admission_gate: AacaGateId = AacaGateId.A_G0
     name: str = ""
     evidence_digests: tuple[str, ...] = ()
     formal_proof_digest: str | None = None
+    claimed_epistemic_state: AacaEpistemicState | None = None
+    formal_proof_ref: str | None = None
+    inferred_from_gate: str | None = None
     schema_version: str = ALGORITHM_CARD_SCHEMA_VERSION
 
-    def derived_epistemic_state(self) -> EpistemicState:
+    def derived_epistemic_state(self) -> AacaEpistemicState:
         """Deriva o estado epistêmico exclusivamente a partir dos artefatos presentes (AACA-I9)."""
         if self.formal_proof_digest is not None:
             _require_sha256_hex(self.formal_proof_digest, "formal_proof_digest")
-            return EpistemicState.FORMALLY_VERIFIED
+            return AacaEpistemicState.FORMALLY_VERIFIED
         if self.evidence_digests:
             for digest in self.evidence_digests:
                 _require_sha256_hex(digest, "evidence_digests")
-            return EpistemicState.EMPIRICALLY_VALIDATED
-        return EpistemicState.UNVERIFIED
+            return AacaEpistemicState.EMPIRICALLY_VALIDATED
+        return AacaEpistemicState.UNVERIFIED
 
     def to_canonical_dict(self) -> dict[str, Any]:
         """Serializa o cartão validado em dicionário canônico determinístico."""
@@ -631,11 +768,11 @@ def validate_algorithm_card(
 
 def verify_claimed_epistemic_state(
     card: AlgorithmCardV1,
-    claimed_state: EpistemicState,
-) -> EpistemicState:
+    claimed_state: AacaEpistemicState,
+) -> AacaEpistemicState:
     """Verifica que o estado epistêmico declarado coincide com o derivado de artefatos (AACA-I9)."""
     validate_algorithm_card(card)
-    if not isinstance(claimed_state, EpistemicState):
+    if not isinstance(claimed_state, AacaEpistemicState):
         raise AlgorithmCardError(
             f"claimed_state inválido: {claimed_state!r}.",
             reason=REASON_UNLABELED_CLAIM,

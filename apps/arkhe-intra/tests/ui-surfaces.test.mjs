@@ -1209,85 +1209,126 @@ test('test_registration_and_recovery_delegate_pem_validation_to_readValidatedPem
     'readValidatedPemFile deve retornar o conteúdo de um arquivo PEM válido',
   );
 
-  // 2. Superfície /registro: delega validação PEM a readValidatedPemFile e propaga cause.message com guarda instanceof Error
-  const registrationSrc = readFileSync(join(root, 'app/registro/page.tsx'), 'utf8');
+  // 2. Hook compartilhado useLocalSigningKey encapsula geração, importação via readValidatedPemFile e guarda instanceof Error em pt-BR
+  const hookPath = join(root, 'lib/use-local-signing-key.ts');
+  assert.equal(existsSync(hookPath), true, 'apps/arkhe-intra/lib/use-local-signing-key.ts deve existir');
+  const hookSrc = readFileSync(hookPath, 'utf8');
   assert.match(
-    registrationSrc,
+    hookSrc,
+    /export\s+type\s+UseLocalSigningKeyResult\s*=\s*\{[\s\S]*?\bkey:\s*CryptoKey\s*\|\s*null;[\s\S]*?\bpublicKey:\s*string;[\s\S]*?\bprivatePem:\s*string;[\s\S]*?\bbusy:\s*boolean;[\s\S]*?\berror:\s*string;[\s\S]*?\bgenerate:\s*\(\)\s*=>[\s\S]*?\bimportFile:\s*\([\s\S]*?\breset:\s*\(\)\s*=>\s*void;/,
+    'use-local-signing-key.ts deve exportar o contrato completo UseLocalSigningKeyResult',
+  );
+  assert.ok(
+    hookSrc.includes('export function useLocalSigningKey('),
+    'use-local-signing-key.ts deve exportar useLocalSigningKey',
+  );
+  assert.match(
+    hookSrc,
     /import\s*\{[^}]*\breadValidatedPemFile\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
-    '/registro deve importar readValidatedPemFile de @/lib/client',
+    'use-local-signing-key.ts deve importar readValidatedPemFile de @/lib/client',
   );
   assert.match(
-    registrationSrc,
-    /importRegistrationKey\(\s*await\s+readValidatedPemFile\(file\)\s*\)/,
-    '/registro deve ler e validar a chave .pem com readValidatedPemFile(file)',
-  );
-  assert.equal(
-    /file\.size\s*>\s*2048/.test(registrationSrc),
-    false,
-    '/registro não deve manter validação ad-hoc file.size > 2048',
-  );
-  assert.equal(
-    /\bfile\.text\s*\(/.test(registrationSrc),
-    false,
-    '/registro não deve chamar file.text() diretamente; deve delegar a readValidatedPemFile',
-  );
-  assert.match(
-    registrationSrc,
-    /accept=["']\.pem["'][\s\S]*?readValidatedPemFile\s*\(\s*file\s*\)/,
-    '/registro deve usar readValidatedPemFile(file) no onChange do input .pem',
-  );
-  assert.match(
-    registrationSrc,
-    /async function prepareKey[\s\S]*?catch\s*\(\s*cause\s*\)\s*\{[^}]*cause\s+instanceof\s+Error\s*&&\s*cause\.message\s*\?\s*cause\.message\s*:\s*['"]Não foi possível preparar a chave\. Use Ed25519 PKCS#8 PEM em localhost ou HTTPS\.['"]/,
-    '/registro deve propagar cause.message com guarda instanceof Error em prepareKey mantendo fallback pt-BR',
+    hookSrc,
+    /import\s*\{[^}]*\bgenerateRegistrationKey\b[^}]*\bimportRegistrationKey\b[^}]*\}\s*from\s*['"]@\/lib\/credential-keys['"]/,
+    'use-local-signing-key.ts deve importar generateRegistrationKey e importRegistrationKey de @/lib/credential-keys',
   );
 
-  // 3. Superfície /recuperar: delega validação PEM a readValidatedPemFile e usa guarda instanceof Error nos catches de chave
+  const readIdx = hookSrc.indexOf('await readValidatedPemFile(');
+  const importIdx = hookSrc.indexOf('await importRegistrationKey(');
+  assert.ok(readIdx !== -1, 'useLocalSigningKey deve validar/ler .pem com await readValidatedPemFile(...)');
+  assert.ok(importIdx !== -1, 'useLocalSigningKey deve importar a chave com await importRegistrationKey(...)');
+  assert.ok(
+    readIdx < importIdx,
+    'useLocalSigningKey deve executar await readValidatedPemFile(...) antes de await importRegistrationKey(...)',
+  );
+  assert.match(
+    hookSrc,
+    /\bcause\s+instanceof\s+Error\b/,
+    'use-local-signing-key.ts deve proteger tratamento de erro com guarda cause instanceof Error',
+  );
+  assert.equal(
+    /\(cause\s+as\s+Error\)\.message/.test(hookSrc),
+    false,
+    'use-local-signing-key.ts não deve usar cast inseguro (cause as Error).message',
+  );
+
+  // Contrato executável de normalizeLocalSigningKeyError: preserva erros pt-BR conhecidos e normaliza falhas WebCrypto
+  const normalizeMatch = hookSrc.match(
+    /export\s+function\s+normalizeLocalSigningKeyError\s*\([^)]*\)\s*:\s*string\s*\{([\s\S]*?)\n\}/,
+  );
+  assert.ok(normalizeMatch, 'use-local-signing-key.ts deve implementar normalizeLocalSigningKeyError');
+  const fallbackMatch = hookSrc.match(
+    /export\s+const\s+LOCAL_SIGNING_KEY_FALLBACK_ERROR\s*=\s*(['"])([\s\S]*?)\1/,
+  );
+  assert.ok(fallbackMatch, 'use-local-signing-key.ts deve exportar LOCAL_SIGNING_KEY_FALLBACK_ERROR');
+  const normalizeError = new Function(
+    'PEM_KEY_MAX_BYTES_ERROR',
+    'PEM_KEY_EMPTY_ERROR',
+    'LOCAL_SIGNING_KEY_FALLBACK_ERROR',
+    'cause',
+    normalizeMatch[1],
+  ).bind(null, PEM_KEY_MAX_BYTES_ERROR, PEM_KEY_EMPTY_ERROR, fallbackMatch[2]);
+
+  assert.equal(
+    normalizeError(new Error(PEM_KEY_EMPTY_ERROR)),
+    PEM_KEY_EMPTY_ERROR,
+    'normalizeLocalSigningKeyError deve preservar PEM_KEY_EMPTY_ERROR em pt-BR',
+  );
+  assert.equal(
+    normalizeError(new Error(PEM_KEY_MAX_BYTES_ERROR)),
+    PEM_KEY_MAX_BYTES_ERROR,
+    'normalizeLocalSigningKeyError deve preservar PEM_KEY_MAX_BYTES_ERROR em pt-BR',
+  );
+  assert.equal(
+    normalizeError(new Error('Selecione uma chave Ed25519 PKCS#8 PEM válida.')),
+    'Selecione uma chave Ed25519 PKCS#8 PEM válida.',
+    'normalizeLocalSigningKeyError deve preservar erro pt-BR de formato PKCS#8 inválido',
+  );
+  assert.equal(
+    normalizeError(new Error('DataError: invalid key data')),
+    fallbackMatch[2],
+    'normalizeLocalSigningKeyError deve normalizar erros WebCrypto em inglês para mensagem pt-BR',
+  );
+
+  // 3. Consumidores /registro e /recuperar delegam para useLocalSigningKey sem lógica duplicada
+  for (const relPath of ['app/registro/page.tsx', 'app/recuperar/page.tsx']) {
+    const src = readFileSync(join(root, relPath), 'utf8');
+    assert.match(
+      src,
+      /import\s*\{[^}]*\buseLocalSigningKey\b[^}]*\}\s*from\s*['"]@\/lib\/use-local-signing-key['"]/,
+      `${relPath} deve importar useLocalSigningKey de @/lib/use-local-signing-key`,
+    );
+    assert.ok(src.includes('useLocalSigningKey('), `${relPath} deve consumir useLocalSigningKey()`);
+    assert.ok(src.includes('.generate('), `${relPath} deve delegar geração para o hook useLocalSigningKey`);
+    assert.ok(src.includes('.importFile('), `${relPath} deve delegar importação .pem para o hook useLocalSigningKey`);
+    assert.equal(
+      /\bfunction\s+prepareKey\b/.test(src),
+      false,
+      `${relPath} não deve manter helper duplicado prepareKey`,
+    );
+    assert.equal(
+      /file\.size\s*>\s*2048/.test(src),
+      false,
+      `${relPath} não deve validar file.size > 2048 inline; delegue a readValidatedPemFile via useLocalSigningKey`,
+    );
+    assert.equal(
+      /\bawait\s+file\.text\s*\(/.test(src),
+      false,
+      `${relPath} não deve chamar await file.text() diretamente`,
+    );
+    assert.equal(
+      /\b(?:generateRegistrationKey|importRegistrationKey)\b/.test(src),
+      false,
+      `${relPath} não deve importar nem invocar generateRegistrationKey/importRegistrationKey diretamente`,
+    );
+  }
+
   const recoverySrc = readFileSync(join(root, 'app/recuperar/page.tsx'), 'utf8');
-  assert.match(
-    recoverySrc,
-    /import\s*\{[^}]*\breadValidatedPemFile\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
-    '/recuperar deve importar readValidatedPemFile de @/lib/client',
-  );
-  assert.match(
-    recoverySrc,
-    /importRegistrationKey\(\s*await\s+readValidatedPemFile\(file\)\s*\)/,
-    '/recuperar deve ler e validar a chave .pem com readValidatedPemFile(file)',
-  );
-  assert.equal(
-    /file\.size\s*>\s*2048/.test(recoverySrc),
-    false,
-    '/recuperar não deve manter validação ad-hoc file.size > 2048',
-  );
-  assert.equal(
-    /\bfile\.text\s*\(/.test(recoverySrc),
-    false,
-    '/recuperar não deve chamar file.text() diretamente; deve delegar a readValidatedPemFile',
-  );
-  assert.match(
-    recoverySrc,
-    /accept=["']\.pem["'][\s\S]*?readValidatedPemFile\s*\(\s*file\s*\)/,
-    '/recuperar deve usar readValidatedPemFile(file) no onChange do input .pem',
-  );
   const keySection = recoverySrc.slice(0, recoverySrc.indexOf('<form'));
   assert.equal(
     /\(cause\s+as\s+Error\)\.message/.test(keySection),
     false,
     '/recuperar não deve usar cast inseguro (cause as Error).message nos fluxos de geração/importação de chave',
-  );
-  assert.ok(
-    (keySection.match(/cause\s+instanceof\s+Error/g) || []).length >= 2,
-    '/recuperar deve usar guarda cause instanceof Error nos catch de geração e importação de chave',
-  );
-  assert.match(
-    recoverySrc,
-    /generateRegistrationKey\(\)[\s\S]*?catch\s*\(\s*cause\s*\)\s*\{[^}]*cause\s+instanceof\s+Error/,
-    '/recuperar deve usar guarda cause instanceof Error ao gerar chave Ed25519 (sem cast inseguro)',
-  );
-  assert.match(
-    recoverySrc,
-    /readValidatedPemFile\s*\(\s*file\s*\)[\s\S]*?catch\s*\(\s*cause\s*\)\s*\{[^}]*cause\s+instanceof\s+Error[\s\S]*?Não foi possível importar a chave privada\./,
-    '/recuperar deve usar guarda cause instanceof Error com fallback pt-BR ao importar chave PEM',
   );
 });
 
@@ -2376,6 +2417,70 @@ test('test_desenvolvimento_and_avaliacoes_disable_pem_file_inputs_while_busy', (
   );
 });
 
+test('test_avaliacoes_and_desenvolvimento_disable_all_form_controls_while_busy', () => {
+  const avalSrc = readFileSync(join(root, 'app/avaliacoes/page.tsx'), 'utf8');
+  const devSrc = readFileSync(join(root, 'app/desenvolvimento/page.tsx'), 'utf8');
+
+  // /avaliacoes: deriva disabled = busy || overview.data?.busy e aplica disabled={disabled} nos 9 controles
+  assert.match(
+    avalSrc,
+    /const\s+disabled\s*=\s*busy\s*\|\|\s*overview\.data\?\.busy\s*;/,
+    'app/avaliacoes/page.tsx deve derivar const disabled = busy || overview.data?.busy',
+  );
+
+  const avalControls = [
+    ['input', 'evaluation-name'],
+    ['textarea', 'evaluation-objective'],
+    ['select', 'evaluation-candidate'],
+    ['select', 'evaluation-rollback'],
+    ['select', 'roleplay-n1-template'],
+    ['select', 'roleplay-n1-manifest'],
+    ['input', 'roleplay-n1-candidate'],
+    ['textarea', 'roleplay-n1-response'],
+    ['input', 'roleplay-n1-escalated'],
+  ];
+
+  for (const [tag, id] of avalControls) {
+    const tagMatch = avalSrc.match(
+      new RegExp(`<${tag}\\b(?:[^<>]|=>)*?\\bid="${id}"(?:[^<>]|=>)*?(?<!=)>`),
+    );
+    assert.ok(tagMatch, `app/avaliacoes/page.tsx deve renderizar <${tag} id="${id}">`);
+    assert.match(
+      tagMatch[0],
+      /\bdisabled=\{disabled\}/,
+      `app/avaliacoes/page.tsx deve aplicar disabled={disabled} em #${id}`,
+    );
+  }
+
+  // /desenvolvimento: deriva runFormBusy = busy || Boolean(overview.data?.busy) e desabilita #development-module, #development-objective e o botão de submissão
+  assert.match(
+    devSrc,
+    /const\s+runFormBusy\s*=\s*busy\s*\|\|\s*Boolean\(overview\.data\?\.busy\)\s*;/,
+    'app/desenvolvimento/page.tsx deve derivar const runFormBusy = busy || Boolean(overview.data?.busy)',
+  );
+
+  for (const [tag, id] of [
+    ['select', 'development-module'],
+    ['textarea', 'development-objective'],
+  ]) {
+    const tagMatch = devSrc.match(
+      new RegExp(`<${tag}\\b(?:[^<>]|=>)*?\\bid="${id}"(?:[^<>]|=>)*?(?<!=)>`),
+    );
+    assert.ok(tagMatch, `app/desenvolvimento/page.tsx deve renderizar <${tag} id="${id}">`);
+    assert.match(
+      tagMatch[0],
+      /\bdisabled=\{(?:runFormBusy|busy\s*\|\|\s*(?:Boolean\()?overview\.data\?\.busy\)?)\}/,
+      `app/desenvolvimento/page.tsx deve aplicar disabled={runFormBusy} em #${id}`,
+    );
+  }
+
+  assert.match(
+    devSrc,
+    /<button\b(?:[^<>]|=>)*?\bdisabled=\{\s*runFormBusy\s*\|\|[\s\S]*?(?<!=)>\s*Gerar e testar em sandbox\s*<\/button>/,
+    'app/desenvolvimento/page.tsx deve reaproveitar runFormBusy no botão "Gerar e testar em sandbox"',
+  );
+});
+
 test('Certificate: buildCertificateExportHref, download na .print-toolbar, CopyButton e retry no estado de erro', () => {
   // 1. Contrato executável do helper puro buildCertificateExportHref(id)
   assert.equal(
@@ -2714,57 +2819,89 @@ test('credentials.css, offline details e /credenciais respeitam SC 1.4.11 (>= 3:
   );
 });
 
-test('Notice error inline retry: Tentar novamente com refetch() e disabled={isFetching} nas 4 superfícies + voltar em DocumentDetail', () => {
-  const cases = [
-    {
-      file: 'app/page.tsx',
-      blockPattern: /\{dashboard\.error\s*\?\s*([\s\S]*?)\s*:\s*null\}/,
-      queryVar: 'dashboard',
-    },
-    {
-      file: 'components/document-list.tsx',
-      blockPattern: /\)\s*:\s*dashboard\.error\s*\?\s*([\s\S]*?)\s*:\s*docs\.length\s*\?/,
-      queryVar: 'dashboard',
-    },
-    {
-      file: 'components/document-detail.tsx',
-      blockPattern: /if\s*\(!doc\.data\)\s*(?:return\s*\(?|\{\s*return\s*\(?)([\s\S]*?)const d = doc\.data;/,
-      queryVar: 'doc',
-      requireBackToDocsLink: true,
-    },
-    {
-      file: 'app/faturamento/page.tsx',
-      blockPattern: /\)\s*:\s*plansQuery\.isError\s*\?\s*([\s\S]*?)\s*:\s*plansData\?\.mode\s*===\s*['"]offline-bypass['"]/,
-      queryVar: 'plansQuery',
-    },
-  ];
+test('arkhe-intra core workflows provide inline retry recovery via QueryPanelState', () => {
+  // 1. Contrato estendido em components/ui.tsx
+  const uiSrc = readFileSync(join(root, 'components/ui.tsx'), 'utf8');
+  assert.match(
+    uiSrc,
+    /import\s+Link\s+from\s+['"]next\/link['"]/,
+    'components/ui.tsx deve importar Link de next/link para fallbackHref',
+  );
+  const propsMatch = uiSrc.match(/export interface QueryPanelStateProps\s*\{([\s\S]*?)\}/);
+  assert.ok(propsMatch, 'components/ui.tsx deve exportar QueryPanelStateProps');
+  const propsBody = propsMatch[1];
+  assert.match(propsBody, /\bretryDisabled\?:\s*boolean\b/, 'QueryPanelStateProps deve expor retryDisabled?: boolean');
+  assert.match(propsBody, /\bfallbackHref\?:\s*string\b/, 'QueryPanelStateProps deve expor fallbackHref?: string');
+  assert.match(propsBody, /\bfallbackLabel\?:\s*string\b/, 'QueryPanelStateProps deve expor fallbackLabel?: string');
+  assert.match(
+    uiSrc,
+    /disabled=\{retryDisabled\}/,
+    'QueryPanelState deve repassar disabled={retryDisabled} ao botão Tentar novamente',
+  );
+  assert.match(
+    uiSrc,
+    /<Link\b[^>]*href=\{fallbackHref\}[^>]*>[\s\S]*?\{fallbackLabel\}[\s\S]*?<\/Link>/,
+    'QueryPanelState deve renderizar Link do Next.js para fallbackHref com fallbackLabel',
+  );
 
-  for (const { file, blockPattern, queryVar, requireBackToDocsLink } of cases) {
-    const src = readFileSync(join(root, file), 'utf8');
-    const match = src.match(blockPattern);
-    assert.ok(match, `${file} deve manter o ramo de erro de ${queryVar}`);
-    const errorBlock = match[1];
+  const billingCss = readFileSync(join(root, 'app/billing.css'), 'utf8');
+  assert.match(
+    billingCss,
+    /\.billing-retry-btn:focus-visible\s*\{[^}]*outline:\s*3px solid var\(--arkhe-focus-ring\);/,
+    'app/billing.css deve definir foco visível WCAG 2.2 com var(--arkhe-focus-ring) em .billing-retry-btn',
+  );
 
-    assert.ok(
-      errorBlock.includes('<Notice error>'),
-      `${file} deve renderizar <Notice error> no estado de falha de ${queryVar}`,
-    );
-    assert.match(
-      errorBlock,
-      new RegExp(
-        `<button\\b[^>]*type="button"[^>]*disabled=\\{${queryVar}\\.isFetching\\}[^>]*onClick=\\{\\(\\)\\s*=>\\s*(?:void\\s+)?${queryVar}\\.refetch\\(\\)\\}[\\s\\S]*?Tentar novamente`,
-      ),
-      `${file} deve renderizar botão inline "Tentar novamente" com type="button", disabled={${queryVar}.isFetching} e ${queryVar}.refetch()`,
-    );
+  // 2. Home (app/page.tsx): QueryPanelState conectado a dashboard.refetch() e dashboard.isFetching
+  const homeSrc = readFileSync(join(root, 'app/page.tsx'), 'utf8');
+  assert.equal(
+    homeSrc.includes('{dashboard.error ? <Notice error>{dashboard.error.message}</Notice> : null}'),
+    false,
+    'app/page.tsx não deve renderizar bloco cru <Notice error> para dashboard.error',
+  );
+  assert.match(
+    homeSrc,
+    /<QueryPanelState[\s\S]*?isError=\{Boolean\(dashboard\.error\)\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+dashboard\.refetch\(\)\}[\s\S]*?retryDisabled=\{dashboard\.isFetching\}/,
+    'app/page.tsx deve usar QueryPanelState conectado a dashboard.refetch() e dashboard.isFetching',
+  );
 
-    if (requireBackToDocsLink) {
-      assert.match(
-        errorBlock,
-        /<Link\b[^>]*href="\/documentos"[^>]*>[\s\S]*?Voltar para documentos[\s\S]*?<\/Link>/,
-        `${file} deve incluir link "Voltar para documentos" apontando para /documentos no estado de erro`,
-      );
-    }
-  }
+  // 3. Biblioteca de documentos (components/document-list.tsx)
+  const docListSrc = readFileSync(join(root, 'components/document-list.tsx'), 'utf8');
+  assert.equal(
+    docListSrc.includes('<Notice error>{dashboard.error.message}</Notice>'),
+    false,
+    'components/document-list.tsx não deve renderizar bloco cru <Notice error> para dashboard.error',
+  );
+  assert.match(
+    docListSrc,
+    /<QueryPanelState[\s\S]*?isPending=\{dashboard\.isPending\}[\s\S]*?isError=\{Boolean\(dashboard\.error\)\}[\s\S]*?error=\{dashboard\.error\}[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+dashboard\.refetch\(\)\}[\s\S]*?retryDisabled=\{dashboard\.isFetching\}/,
+    'components/document-list.tsx deve usar QueryPanelState conectado a dashboard.refetch() e dashboard.isFetching',
+  );
+
+  // 4. Detalhe do documento (components/document-detail.tsx)
+  const docDetailSrc = readFileSync(join(root, 'components/document-detail.tsx'), 'utf8');
+  assert.equal(
+    docDetailSrc.includes("if (!doc.data) return <Notice error>{doc.error?.message || 'Documento não encontrado.'}</Notice>;"),
+    false,
+    'components/document-detail.tsx não deve renderizar bloco cru <Notice error> para falha/ausência de doc.data',
+  );
+  assert.match(
+    docDetailSrc,
+    /<QueryPanelState[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+doc\.refetch\(\)\}[\s\S]*?retryDisabled=\{doc\.isFetching\}[\s\S]*?fallbackHref="\/documentos"/,
+    'components/document-detail.tsx deve usar QueryPanelState com doc.refetch(), doc.isFetching e fallbackHref="/documentos"',
+  );
+
+  // 5. Catálogo de planos em /faturamento (app/faturamento/page.tsx)
+  const billingSrc = readFileSync(join(root, 'app/faturamento/page.tsx'), 'utf8');
+  assert.equal(
+    /plansQuery\.isError\s*\?\s*<Notice error>/.test(billingSrc),
+    false,
+    'app/faturamento/page.tsx não deve renderizar bloco cru <Notice error> para plansQuery.isError',
+  );
+  assert.match(
+    billingSrc,
+    /<QueryPanelState[\s\S]*?isPending=\{plansQuery\.isPending\}[\s\S]*?isError=\{plansQuery\.isError\}[\s\S]*?error=\{plansQuery\.error\}[\s\S]*?errorMessage="Não foi possível carregar o catálogo de planos comerciais\."[\s\S]*?onRetry=\{\(\)\s*=>\s*void\s+plansQuery\.refetch\(\)\}[\s\S]*?retryDisabled=\{plansQuery\.isFetching\}/,
+    'app/faturamento/page.tsx deve envolver o catálogo de planos em QueryPanelState conectado a plansQuery.refetch() e plansQuery.isFetching',
+  );
 });
 
 function loadCanonicalTokenThemes() {
@@ -3240,4 +3377,117 @@ test('test_assistant_supports_client_cancel_via_abort_controller', async () => {
     'botão "Cancelar resposta" deve ser exibido enquanto busy for true',
   );
 });
+test('test_assistant_supports_cancel_via_abort_controller_and_unmount_cleanup', async () => {
+  // 1. Contrato puro isAbortError(error)
+  assert.equal(isAbortError(new DOMException('Aborted', 'AbortError')), true);
+  assert.equal(isAbortError({ name: 'AbortError' }), true);
+  assert.equal(isAbortError(new ApiError(503, 'Indisponível')), false);
+  assert.equal(isAbortError(new Error('Falha genérica')), false);
+  assert.equal(isAbortError(null), false);
+  assert.equal(isAbortError(undefined), false);
+  assert.equal(isAbortError('AbortError'), false);
 
+  // 2. Contrato api('assistant', { prompt }, 'POST', {}, { signal }) encaminhando signal ao fetch
+  const originalFetch = globalThis.fetch;
+  try {
+    const controller = new AbortController();
+    let capturedUrl = '';
+    let capturedInit = null;
+    globalThis.fetch = async (url, init) => {
+      capturedUrl = String(url);
+      capturedInit = init;
+      return new Response(JSON.stringify({ answer: 'ok', status: 'UNTRUSTED_PROPOSAL' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    };
+
+    const res = await api('assistant', { prompt: 'Teste de cancelamento' }, 'POST', {}, { signal: controller.signal });
+    assert.equal(res.answer, 'ok');
+    assert.equal(capturedUrl, '/api/assistant');
+    assert.equal(capturedInit?.method, 'POST');
+    assert.equal(capturedInit?.signal, controller.signal);
+
+    // Também encaminha signal em requisições GET (data === undefined)
+    let capturedGetInit = null;
+    globalThis.fetch = async (_url, init) => {
+      capturedGetInit = init;
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    };
+    await api('me', undefined, 'GET', {}, { signal: controller.signal });
+    assert.equal(capturedGetInit?.signal, controller.signal);
+
+    // Abort propagado pelo fetch preserva AbortError reconhecível por isAbortError
+    globalThis.fetch = async (_url, init) => {
+      if (init?.signal?.aborted) {
+        throw new DOMException('The operation was aborted.', 'AbortError');
+      }
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+    };
+    controller.abort();
+    await assert.rejects(
+      () => api('assistant', { prompt: 'Abortado' }, 'POST', {}, { signal: controller.signal }),
+      (err) => isAbortError(err),
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  // 3. Fiação consumidora em app/assistente/page.tsx
+  const assistenteSrc = readFileSync(join(root, 'app/assistente/page.tsx'), 'utf8');
+  assert.match(
+    assistenteSrc,
+    /import\s*\{[^}]*\bisAbortError\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+    '/assistente deve importar isAbortError de @/lib/client',
+  );
+  assert.match(
+    assistenteSrc,
+    /const\s+abortControllerRef\s*=\s*useRef<AbortController\s*\|\s*null>\(null\)/,
+    '/assistente deve declarar abortControllerRef com AbortController | null',
+  );
+  assert.match(
+    assistenteSrc,
+    /useEffect\(\(\)\s*=>\s*\(\)\s*=>\s*\{[\s\S]*?abortControllerRef\.current\?\.abort\(\)/,
+    '/assistente deve abortar requisição ativa em cleanup de useEffect ao desmontar',
+  );
+  assert.match(
+    assistenteSrc,
+    /api<AssistantResponse>\(\s*'assistant'\s*,\s*\{\s*prompt:\s*question\s*\}\s*,\s*'POST'\s*,\s*\{\}\s*,\s*\{\s*signal:\s*controller\.signal\s*\}\s*\)/,
+    '/assistente deve encaminhar { signal: controller.signal } na chamada api(\'assistant\', ...)',
+  );
+  assert.match(
+    assistenteSrc,
+    /\{busy\s*\?\s*<button\s+type="button"[^>]*onClick=\{cancelRequest\}[^>]*>[\s\S]*?Cancelar resposta<\/button>\s*:\s*null\}/,
+    '/assistente deve renderizar botão type="button" "Cancelar resposta" visível enquanto busy === true',
+  );
+  assert.match(
+    assistenteSrc,
+    /function\s+cancelRequest\(\)\s*\{[\s\S]*?controller\.abort\(\)/,
+    'cancelRequest() deve acionar abort() no controller ativo',
+  );
+  const catchMatch = assistenteSrc.match(/catch\s*\([^)]*\)\s*\{([\s\S]*?)\}\s*finally/);
+  assert.ok(catchMatch, '/assistente deve possuir bloco catch seguido de finally');
+  const catchBody = catchMatch[1];
+  assert.match(
+    catchBody,
+    /setMessages\(old => rollbackFailedUserTurn\(old,\s*turnId\)\)/,
+    'cancelamento deve reverter o turno otimista via rollbackFailedUserTurn(old, turnId)',
+  );
+  assert.ok(
+    catchBody.includes('setPrompt(question)'),
+    'cancelamento deve restaurar o texto digitado com setPrompt(question)',
+  );
+  assert.match(
+    catchBody,
+    /if\s*\(\s*isAbortError\(error\)\s*\)\s*\{[\s\S]*?Geração cancelada\. Sua pergunta foi preservada para edição\.[\s\S]*?promptInput\.current\?\.focus\(\)[\s\S]*?\}\s*else\s*\{[\s\S]*?setError\(/,
+    'cancelamento deve classificar AbortError sem acionar setError, anunciar texto neutro e devolver foco ao promptInput',
+  );
+  assert.match(
+    assistenteSrc,
+    /\{cancelNotice\s*\?\s*<div\s+role="status"[^>]*><Notice>\{cancelNotice\}<\/Notice><\/div>\s*:\s*null\}/,
+    '/assistente deve exibir aviso neutro em role="status" sem <Notice error>',
+  );
+});

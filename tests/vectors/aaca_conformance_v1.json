@@ -162,7 +162,7 @@
       "model_id": "cnn-resnet18-at-golden-v1",
       "expected_status": "ADMITTED",
       "expected_epistemic_state": "FORMALLY_VERIFIED",
-      "expected_decision_digest_sha256": "69dbccc34772ab1ef5529e161cef802c497181f0db4401df75aa9b2cec1a2350"
+      "expected_decision_digest_sha256": "b3a61bdadba7d7a25b01c591dc9efec7c130dbca59809df6e4ea50f581d46674"
     }
   },
   "plan_b_calibration_conformal_shift": {

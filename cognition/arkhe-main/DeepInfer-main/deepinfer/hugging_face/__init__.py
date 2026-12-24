@@ -11,6 +11,9 @@ if TYPE_CHECKING:
     from deepinfer.hugging_face.config import load_hf_model_config as load_hf_model_config
     from deepinfer.hugging_face.loading import MODEL_DIGEST_DOMAIN as MODEL_DIGEST_DOMAIN
     from deepinfer.hugging_face.loading import ModelDigestError as ModelDigestError
+    from deepinfer.hugging_face.loading import UnsafePickleArtifactError as UnsafePickleArtifactError
+    from deepinfer.hugging_face.loading import assert_not_pickle_artifact as assert_not_pickle_artifact
+    from deepinfer.hugging_face.loading import assert_not_pickle_file as assert_not_pickle_file
     from deepinfer.hugging_face.loading import compute_hf_model_digest as compute_hf_model_digest
     from deepinfer.hugging_face.loading import cover_tied_parameters as cover_tied_parameters
     from deepinfer.hugging_face.loading import normalize_expected_model_digest as normalize_expected_model_digest
@@ -29,6 +32,9 @@ _EXPORTS = {
     "HFCoverage": "weights",
     "MODEL_DIGEST_DOMAIN": "loading",
     "ModelDigestError": "loading",
+    "UnsafePickleArtifactError": "loading",
+    "assert_not_pickle_artifact": "loading",
+    "assert_not_pickle_file": "loading",
     "build_mm_processor": "processor",
     "compute_hf_model_digest": "loading",
     "cover_tied_parameters": "loading",

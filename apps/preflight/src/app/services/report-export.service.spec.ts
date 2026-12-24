@@ -91,45 +91,52 @@ describe('ReportExportService', () => {
     expect(service.buildFileName('csv', '!!!', '23')).toBe('arkhe_preflight_report_ledger_v23.csv');
   });
 
-  it('triggers anchor download and revokes object URL asynchronously on downloadReport and downloadBlob', () => {
+  it('triggers anchor download, revokes object URL only after timer, and leaves no orphan <a> elements across repeated calls', () => {
     vi.useFakeTimers();
     try {
-      const createUrlSpy = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock-report');
+      let urlSeq = 0;
+      const createUrlSpy = vi
+        .spyOn(URL, 'createObjectURL')
+        .mockImplementation(() => `blob:mock-report-${++urlSeq}`);
       const revokeUrlSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
       const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+      const initialAnchors = document.body.querySelectorAll('a').length;
 
-      service.downloadReport(sampleReport, 'csv', 'report.csv');
+      service.downloadReport(sampleReport, 'csv', 'report-1.csv');
+      service.downloadReport(sampleReport, 'json', 'report-2.json');
 
-      expect(createUrlSpy).toHaveBeenCalledTimes(1);
-      expect(clickSpy).toHaveBeenCalledTimes(1);
+      expect(createUrlSpy).toHaveBeenCalledTimes(2);
+      expect(clickSpy).toHaveBeenCalledTimes(2);
+      expect(document.body.querySelectorAll('a').length).toBe(initialAnchors);
       expect(revokeUrlSpy).not.toHaveBeenCalled();
 
       vi.advanceTimersByTime(999);
       expect(revokeUrlSpy).not.toHaveBeenCalled();
 
       vi.advanceTimersByTime(1);
-      expect(revokeUrlSpy).toHaveBeenCalledTimes(1);
-      expect(revokeUrlSpy).toHaveBeenCalledWith('blob:mock-report');
-
-      createUrlSpy.mockReturnValue('blob:mock-custom');
-      service.downloadBlob(new Blob(['ok'], {type: 'text/plain'}), 'custom.txt', {revokeDelayMs: 250});
-      expect(revokeUrlSpy).toHaveBeenCalledTimes(1);
-      vi.advanceTimersByTime(249);
-      expect(revokeUrlSpy).toHaveBeenCalledTimes(1);
-      vi.advanceTimersByTime(1);
       expect(revokeUrlSpy).toHaveBeenCalledTimes(2);
-      expect(revokeUrlSpy).toHaveBeenLastCalledWith('blob:mock-custom');
+      expect(revokeUrlSpy).toHaveBeenNthCalledWith(1, 'blob:mock-report-1');
+      expect(revokeUrlSpy).toHaveBeenNthCalledWith(2, 'blob:mock-report-2');
 
-      createUrlSpy.mockReturnValue('blob:mock-json');
+      service.downloadBlob(new Blob(['ok'], {type: 'text/plain'}), 'custom.txt', {revokeDelayMs: 250});
+      expect(document.body.querySelectorAll('a').length).toBe(initialAnchors);
+      expect(revokeUrlSpy).toHaveBeenCalledTimes(2);
+      vi.advanceTimersByTime(249);
+      expect(revokeUrlSpy).toHaveBeenCalledTimes(2);
+      vi.advanceTimersByTime(1);
+      expect(revokeUrlSpy).toHaveBeenCalledTimes(3);
+      expect(revokeUrlSpy).toHaveBeenLastCalledWith('blob:mock-report-3');
+
       service.downloadJson('{"ok":true}', 'ledger.json', {revokeDelayMs: 100});
       const jsonBlobArg = createUrlSpy.mock.calls.at(-1)?.[0] as Blob;
       expect(jsonBlobArg).toBeInstanceOf(Blob);
       expect(jsonBlobArg.type).toContain('application/json');
+      expect(document.body.querySelectorAll('a').length).toBe(initialAnchors);
       vi.advanceTimersByTime(99);
-      expect(revokeUrlSpy).toHaveBeenCalledTimes(2);
-      vi.advanceTimersByTime(1);
       expect(revokeUrlSpy).toHaveBeenCalledTimes(3);
-      expect(revokeUrlSpy).toHaveBeenLastCalledWith('blob:mock-json');
+      vi.advanceTimersByTime(1);
+      expect(revokeUrlSpy).toHaveBeenCalledTimes(4);
+      expect(revokeUrlSpy).toHaveBeenLastCalledWith('blob:mock-report-4');
     } finally {
       vi.useRealTimers();
     }

@@ -17,8 +17,11 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Protocol, runtime_checkable
 
+from arkhe_runtime.aaca_algorithm_card import AacaEpistemicState
 from arkhe_runtime.eval_receipt import sha256_canonical
 from arkhe_runtime.mlops_tracking import DriftEnvelope, MlopsTrackingError
+
+__all_epistemic__ = (AacaEpistemicState,)
 
 AACA_CALIBRATION_CONFORMAL_VERSION = "arkhe.aaca.calibration-conformal.v1"
 
