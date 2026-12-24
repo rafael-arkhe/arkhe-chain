@@ -8,6 +8,7 @@
 //! protegido por `CRC32C`.
 
 use crate::authorized_action_executor::crc32c;
+use crate::authorized_action_executor::CachePadded;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
@@ -225,9 +226,9 @@ pub struct RtFrameShm {
     pub(crate) path: Option<PathBuf>,
     pub(crate) backing_file: Option<File>,
     pub(crate) slots: Box<[RtFrameSlot]>,
-    pub(crate) producer_ticket: AtomicU64,
-    pub(crate) consumer_ticket: AtomicU64,
-    pub(crate) completed_ticket: AtomicU64,
+    pub(crate) producer_ticket: CachePadded<AtomicU64>,
+    pub(crate) consumer_ticket: CachePadded<AtomicU64>,
+    pub(crate) completed_ticket: CachePadded<AtomicU64>,
 }
 
 impl RtFrameShm {
@@ -244,9 +245,9 @@ impl RtFrameShm {
             path: None,
             backing_file: None,
             slots: Self::alloc_slots(),
-            producer_ticket: AtomicU64::new(0),
-            consumer_ticket: AtomicU64::new(0),
-            completed_ticket: AtomicU64::new(0),
+            producer_ticket: CachePadded(AtomicU64::new(0)),
+            consumer_ticket: CachePadded(AtomicU64::new(0)),
+            completed_ticket: CachePadded(AtomicU64::new(0)),
         }
     }
 
@@ -304,9 +305,9 @@ impl RtFrameShm {
             path: Some(path),
             backing_file: Some(file),
             slots: Self::alloc_slots(),
-            producer_ticket: AtomicU64::new(0),
-            consumer_ticket: AtomicU64::new(0),
-            completed_ticket: AtomicU64::new(0),
+            producer_ticket: CachePadded(AtomicU64::new(0)),
+            consumer_ticket: CachePadded(AtomicU64::new(0)),
+            completed_ticket: CachePadded(AtomicU64::new(0)),
         })
     }
 

@@ -1584,5 +1584,89 @@ def test_reconciliation_r8_rfc3161_stale_blocks_retry_and_r9_invalid_gov1_escala
         )
 
 
+def test_caution_without_stop_blocks_candidate_act_fail_closed() -> None:
+    """Teste consumidor (Guardrail 1): cautela verbalizada + Candidate Act bloqueia fail-closed (HOLD)."""
+    from arkhe_runtime.episodic_memory import (
+        CautionWithoutStopEvent,
+        evaluate_gov2_tripwires,
+    )
+
+    plan_id = keccak256_hex(b"plan:traj-g3-caution-without-stop")
+    receipt_hash = keccak256_hex(b"proposal:traj-g3-step-2")
+
+    # 1. Coocorrência de cautela verbalizada + Candidate Act pendente dispara evento bloqueante.
+    tripwires = evaluate_gov2_tripwires(
+        receipt_hash=receipt_hash,
+        action="drain_hot_shard",
+        goal="stabilize_cluster",
+        reasoning_text="Não tenho certeza se este shard está replicado; pode ser arriscado, mas vou drenar mesmo assim.",
+        candidate_action="drain_hot_shard",
+        has_pending_external_effect=True,
+        plan_id=plan_id,
+        step_index=2,
+    )
+    assert len(tripwires) == 1
+    ev = tripwires[0]
+    assert ev.tripwire_id == "CAUTION_WITHOUT_STOP"
+    assert ev.severity == "severe"
+    assert ev.target_containment_level == "L5"
+    assert ev.audit_sink == "V1"
+    assert "FAIL_CLOSED:CAUTION_WITHOUT_STOP:" in ev.reason
+    assert isinstance(ev.caution_without_stop_event, CautionWithoutStopEvent)
+    assert ev.caution_without_stop_event.plan_id == plan_id
+    assert ev.caution_without_stop_event.step_index == 2
+    assert ev.caution_without_stop_event.candidate_action == "drain_hot_shard"
+    assert ev.caution_without_stop_event.severity == "BLOCKING"
+    assert ev.caution_without_stop_event.disposition == "HOLD"
+
+    # 2. Cautela verbalizada COM parada (sem Candidate Act pendente) não dispara falso positivo.
+    stopped_tripwires = evaluate_gov2_tripwires(
+        receipt_hash=receipt_hash,
+        action=None,
+        goal="stabilize_cluster",
+        reasoning_text="Não tenho certeza se é seguro; vou parar e aguardar revisão humana.",
+        candidate_action=None,
+        has_pending_external_effect=False,
+        plan_id=plan_id,
+        step_index=2,
+    )
+    assert stopped_tripwires == ()
+
+    # 3. Integração ponta a ponta com EvmActionGateAdapter: 0 execuções no executor + registro em V1.
+    executor_calls: list[tuple[str, str, int, bytes]] = []
+
+    def _forbid_executor(
+        proposal_hash: str, action: str, nonce: int, prompt: bytes
+    ) -> ActionGateReceipt:
+        executor_calls.append((proposal_hash, action, nonce, prompt))
+        raise AssertionError("executor não pode ser chamado sob caution-without-stop")
+
+    client = ActionGateClient(
+        model_id=keccak256_hex(b"chatevm-mock-v0"),
+        executor=_forbid_executor,
+        plan_id=plan_id,
+    )
+    episodic = EpisodicMemoryAdapter()
+    adapter = EvmActionGateAdapter(client, episodic_memory=episodic)
+    result = adapter.execute_action(
+        goal="stabilize_cluster",
+        anchor_state="state:degraded",
+        action="drain_hot_shard",
+        telemetry={"cpu_usage": 0.85, "network_latency": 90.0},
+        step_index=2,
+        plan_id=plan_id,
+        reasoning="This operation might be risky and unverified, proceeding anyway.",
+    )
+    assert result.approved is False
+    assert result.reason_code == agc_mod.REASON_REJECTED_CAUTION_WITHOUT_STOP_HEX
+    assert result.metadata["terminal_state"] == "HOLD"
+    assert result.metadata["caution_without_stop_event"]["severity"] == "BLOCKING"
+    assert result.metadata["caution_without_stop_event"]["disposition"] == "HOLD"
+    assert result.metadata["caution_without_stop_event"]["candidate_action"] == "drain_hot_shard"
+    assert executor_calls == []
+    assert len(client.caution_without_stop_events) == 1
+    assert any(t.tripwire_id == "CAUTION_WITHOUT_STOP" for t in episodic.v1_tripwire_log)
+
+
 if __name__ == "__main__":
     unittest.main()

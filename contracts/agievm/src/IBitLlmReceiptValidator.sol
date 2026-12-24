@@ -10,6 +10,22 @@ import {ModelRegistry} from "./ModelRegistry.sol";
 ///      (*claim, not a proof*). A verificação on-chain compara o hash declarado contra o hash registrado no
 ///      `ModelRegistry` canônico, sem provar criptograficamente a execução dos pesos no hardware remoto.
 interface IBitLlmReceiptValidator {
+    /// @notice Ancoragem probatória atestada obrigatória para efeitos executáveis de modelos open-weight.
+    /// @param receiptHash Hash canônico do recibo ancorado pelo `ActionGate`.
+    /// @param modelWeightsHash Hash dos pesos do modelo open-weight vinculado no `ModelRegistry`.
+    /// @param teeQuoteHash Digest criptográfico da quote TEE verificada que atesta o ambiente de execução.
+    /// @param microkernelPolicyHash Digest da política zero-trust de mediação de microkernel aplicada.
+    /// @param anchoredSeq Sequência monotônica atribuída no `WormGraphReceiptAnchor`.
+    /// @param mmrRoot Raiz MMR resultante após a ancoragem no `WormGraphReceiptAnchor`.
+    struct AttestedEvidentiaryAnchoring {
+        bytes32 receiptHash;
+        bytes32 modelWeightsHash;
+        bytes32 teeQuoteHash;
+        bytes32 microkernelPolicyHash;
+        uint64 anchoredSeq;
+        bytes32 mmrRoot;
+    }
+
     /// @notice Recibo de inferência BitLLM submetido como evidência na camada G4.
     /// @param weights Hash de pesos anunciado pelo peer BitLLM (*claim, not a proof* — declaração não provada).
     /// @param responseBytes Bytes brutos da resposta de inferência verificados contra `responseSha256`.
@@ -21,6 +37,8 @@ interface IBitLlmReceiptValidator {
     /// @param serverSigner Endereço do servidor BitLLM correspondente à assinatura `serverSig`.
     /// @param clientSig Assinatura ECDSA secp256k1 (65 bytes, low-s, `v in {27, 28}`) do cliente pseudônimo.
     /// @param serverSig Assinatura ECDSA secp256k1 (65 bytes, low-s, `v in {27, 28}`) do servidor BitLLM.
+    /// @param teeQuoteHash Digest criptográfico da quote TEE vinculada ao recibo de inferência.
+    /// @param microkernelPolicyHash Digest da política zero-trust de microkernel vinculada ao recibo.
     struct BitLlmInferenceReceipt {
         bytes32 weights;
         bytes responseBytes;
@@ -32,6 +50,8 @@ interface IBitLlmReceiptValidator {
         address serverSigner;
         bytes clientSig;
         bytes serverSig;
+        bytes32 teeQuoteHash;
+        bytes32 microkernelPolicyHash;
     }
 
     /// @notice Calcula a contabilização canônica de tokens do BitLLM (`promptTokens / 4 + completionTokens`).
@@ -47,7 +67,9 @@ interface IBitLlmReceiptValidator {
         uint64 completionTokens,
         uint64 accountedTokens,
         address clientSigner,
-        address serverSigner
+        address serverSigner,
+        bytes32 teeQuoteHash,
+        bytes32 microkernelPolicyHash
     ) external pure returns (bytes32);
 
     /// @notice Valida em modo fail-closed um recibo de inferência BitLLM contra o `ModelRegistry` canônico.
