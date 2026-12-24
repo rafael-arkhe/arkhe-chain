@@ -66,8 +66,16 @@ from arkhe_runtime.wormgraph_client import ActionGateExecutionResult
 SCHEME_ECDSA_SECP256K1_HEX = keccak256_hex(b"ECDSA_SECP256K1")
 REASON_APPROVED_HEX = keccak256_hex(b"APPROVED")
 DEFAULT_ACTION_SCOPE_HEX = keccak256_hex(b"scope:agievm:local-default")
+CAP_SKILL_PIN = 1 << 0
+CAP_TYPED_ACTION = 1 << 1
+CAP_PROOF_ENVELOPE = 1 << 2
+CAP_DUAL_FACTOR_BN254_TEE = 1 << 3
 CAP_HTN_STEP = 1 << 4
+ACTION_TYPE_CHAT = 0
+ACTION_TYPE_TOOL_CALL = 1
 REASON_G_FAIL_HEX = keccak256_hex(b"G_FAIL")
+REASON_AGENCY_THRESHOLD_DENIED = keccak256_hex(b"REASON_AGENCY_THRESHOLD_DENIED")
+REASON_AGENCY_THRESHOLD_DENIED_HEX = REASON_AGENCY_THRESHOLD_DENIED
 REASON_REJECTED_SEAM_S7_MISSING_HEX = keccak256_hex(b"REJECTED_SEAM_S7_MISSING")
 REASON_REJECTED_SEAM_S7_FAILED_HEX = keccak256_hex(b"REJECTED_SEAM_S7_FAILED")
 REASON_REJECTED_REPLAY_NONCE_HEX = keccak256_hex(b"REJECTED_REPLAY_NONCE")
@@ -665,6 +673,7 @@ def validate_inference_envelope(
     expected_proposal_hash: str | None = None,
     expected_model_id: str | None = None,
     require_tee_attestation: bool = False,
+    action_type: int = ACTION_TYPE_CHAT,
 ) -> EnvelopeValidationResult:
     """Valida em modo estritamente fail-closed (`INV-ARKHE-09`) um `InferenceEnvelope` para G4.
 
@@ -1520,6 +1529,8 @@ class ActionGateClient:
         enable_htn_step: bool | None = None,
         aaca_competence_receipt: AacaCompetenceReceiptRef | None = None,
         containment_level: ContainmentLevel | None = None,
+        action_type: int = ACTION_TYPE_CHAT,
+        capability_flags: int | None = None,
     ) -> ActionGateReceipt:
         """Executa a ação primitiva selecionada via `ActionGate.executeRequestV2` e retorna o recibo ancorado."""
         self._nonce += 1
@@ -1538,7 +1549,13 @@ class ActionGateClient:
             parent_receipt_hash, resolved_parents
         )
         use_htn_cap = self.enable_htn_step if enable_htn_step is None else bool(enable_htn_step)
-        capability_flags = CAP_HTN_STEP if use_htn_cap else 0
+        resolved_capability_flags = (
+            (int(capability_flags) | (CAP_HTN_STEP if use_htn_cap else 0))
+            if capability_flags is not None
+            else (CAP_HTN_STEP if use_htn_cap else 0)
+        )
+        del action_type
+        capability_flags = resolved_capability_flags
 
         prompt = self.build_prompt(
             action=action,
@@ -1875,6 +1892,7 @@ class ActionGateClient:
         proposal_hash: str | None = None,
         aaca_competence_receipt: AacaCompetenceReceiptRef | None = None,
         containment_level: ContainmentLevel | None = None,
+        action_type: int = ACTION_TYPE_CHAT,
     ) -> ActionGateReceipt:
         """Conecta o gateway BitLLM ao `ActionGate` G4 (`executeActionWithBitLlmReceipt`) em modo fail-closed.
 
@@ -2003,6 +2021,7 @@ class ActionGateClient:
             expected_proposal_hash=resolved_proposal,
             expected_model_id=self.model_id,
             require_tee_attestation=self.require_tee_attestation,
+            action_type=action_type,
         )
         if not validation.valid:
             return self._rejected_bitllm_receipt(
@@ -2214,6 +2233,7 @@ class ActionGateClient:
         *,
         gateway: BitLlmGatewayProtocol | None = None,
         model_registry: ModelWeightsRegistryProtocol | None = None,
+        action_type: int = ACTION_TYPE_CHAT,
     ) -> tuple[bool, InferenceEnvelope | None, str]:
         """Executa replay determinístico de um recibo G4 BitLLM e valida integridade ponta a ponta."""
         if not receipt.approved or receipt.inference_envelope is None:
@@ -2243,6 +2263,7 @@ class ActionGateClient:
             expected_proposal_hash=receipt.proposal_hash,
             expected_model_id=receipt.model_id,
             require_tee_attestation=self.require_tee_attestation,
+            action_type=action_type,
         )
         if not validation.valid:
             return False, replayed, validation.reason_code
@@ -2314,6 +2335,8 @@ class LocalActionGateSimulator:
         nonce: int,
         prompt: bytes,
         envelope: InferenceEnvelope,
+        *,
+        action_type: int = ACTION_TYPE_CHAT,
     ) -> ActionGateReceipt:
         """Executa o fluxo G4 `executeActionWithBitLlmReceipt` em modo estritamente fail-closed."""
         if action in self.veto_actions:
@@ -2366,6 +2389,7 @@ class LocalActionGateSimulator:
             expected_proposal_hash=proposal_hash,
             expected_model_id=self.model_id,
             require_tee_attestation=self.require_tee_attestation,
+            action_type=action_type,
         )
         if not validation.valid:
             return ActionGateReceipt(
