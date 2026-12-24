@@ -27,6 +27,10 @@ try:
 except ImportError:  # pragma: no cover - fallback não-Unix
     resource = None  # type: ignore[assignment]
 
+from arkhe_runtime.artifact_security_validation import (
+    PickleDeserializationBlockedError,
+    assert_not_pickle_artifact,
+)
 from arkhe_runtime.distributed_contract import DistributedExecutor
 from arkhe_runtime.eval_receipt import (
     ConstitutionalEnvelopeSummary,
@@ -90,15 +94,36 @@ def _apply_resource_limits() -> None:
 
 
 def _load_checkpoint_artifact(source: str | Path | Mapping[str, Any]) -> dict[str, Any]:
-    """Carrega artefato imutável de checkpoint em modo somente leitura."""
+    """Carrega artefato imutável de checkpoint em modo somente leitura (fail-closed contra pickle)."""
     if isinstance(source, (str, Path)):
         path = Path(source)
+        try:
+            assert_not_pickle_artifact(path=path)
+        except PickleDeserializationBlockedError as exc:
+            raise EvaluationReceiptError(
+                f"FAIL_CLOSED: artefato de checkpoint pickle rejeitado ({exc.reason}): {path}",
+                reason="pickle_deserialization_forbidden",
+            ) from exc
         if not path.is_file():
             raise EvaluationReceiptError(
                 f"Artefato de checkpoint não encontrado: {path}",
                 reason="missing_checkpoint",
             )
-        data = json.loads(path.read_text(encoding="utf-8"))
+        raw_bytes = path.read_bytes()
+        try:
+            assert_not_pickle_artifact(path=path, data=raw_bytes)
+        except PickleDeserializationBlockedError as exc:
+            raise EvaluationReceiptError(
+                f"FAIL_CLOSED: payload pickle detectado no checkpoint ({exc.reason}): {path}",
+                reason="pickle_deserialization_forbidden",
+            ) from exc
+        try:
+            data = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise EvaluationReceiptError(
+                f"FAIL_CLOSED: artefato de checkpoint não é JSON UTF-8 válido: {path}",
+                reason="invalid_checkpoint_json",
+            ) from exc
     elif isinstance(source, Mapping):
         data = dict(source)
     else:
@@ -106,7 +131,7 @@ def _load_checkpoint_artifact(source: str | Path | Mapping[str, Any]) -> dict[st
             "Fonte de checkpoint deve ser caminho de arquivo ou objeto JSON.",
             reason="invalid_checkpoint_source",
         )
-    if "weights" not in data:
+    if not isinstance(data, dict) or "weights" not in data:
         raise EvaluationReceiptError(
             "Artefato de checkpoint deve conter o campo 'weights'.",
             reason="missing_checkpoint_weights",

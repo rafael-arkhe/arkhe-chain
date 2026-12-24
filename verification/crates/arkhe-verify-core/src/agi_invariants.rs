@@ -522,7 +522,7 @@ pub const ACAL_LESION_UNKNOWN_MASK: u8 = 0xF0;
 /// 5. Provenance/tau compatibility:
 ///    - `InMemorySimulation` allows only `Derivado | Hipotese`;
 ///    - `HardwareAttested` requires `has_attestation_digest == 1`;
-///    otherwise `CODE_ERR_ACAL_TAU_PROVENANCE_MISMATCH` (`31`).
+///      otherwise `CODE_ERR_ACAL_TAU_PROVENANCE_MISMATCH` (`31`).
 pub const fn validate_acal_tau(
     tau_tag: u8,
     provenance_tag: u8,

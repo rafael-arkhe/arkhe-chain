@@ -651,6 +651,63 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
             self.assertIn(expected_code, res_weak["error_codes"])
 
     def test_commercial_ga_fails_without_acal_epistemic_qualification_bundle(self) -> None:
+        def _make_aaca_payload() -> dict:
+            return {
+                "schema": ev.SCHEMA_AACA,
+                "authority": False,
+                "gate": "aaca_algorithmic_competence",
+                "release_tag": "v0.1.0-rc.1",
+                "commit_sha": COMMIT_SHA,
+                "ci_run_id": "99887770",
+                "synthetic": False,
+                "algorithm_cards": [
+                    {
+                        "id": "A3",
+                        "family": "F1",
+                        "invariant_derivation": "Score equation X^T(y - p) = 0 derived from strict concavity.",
+                        "adversarial_test": {
+                            "name": "test_perfect_separation_regularization",
+                            "mechanism_removed": "l2_regularization_penalty",
+                            "expected_failure": "Weight norm diverges without L2 penalty",
+                        },
+                        "impossibility_bound": {
+                            "kind": "VC",
+                            "statement": "VC dimension of linear separator in R^d is d + 1.",
+                            "sample_complexity_condition": "n >= O((d + 1 + log(1/delta)) / eps^2)",
+                        },
+                        "problem_class": "binary_probabilistic_classification_linear_logits",
+                        "inductive_bias": "log_odds_affine_in_features_with_l2_shrinkage",
+                    }
+                ],
+                "gate_verdicts": {
+                    g: {
+                        "verdict": "PASS",
+                        "inferred_from_other_gate": False,
+                        "artifact_sha256": VALID_SHA256,
+                    }
+                    for g in ev.AACA_REQUIRED_GATES
+                },
+                "epistemic_state": "FORMALLY_VERIFIED",
+                "formal_proof_sha256": VALID_SHA256,
+                "executed_at_utc": "2026-12-20T12:00:00Z",
+                "trusted_base_manifest": {
+                    "schema": ev.TRUSTED_BASE_MANIFEST_SCHEMA,
+                    "gate_id": ev.GATE_ID_AACA,
+                    "source_hash": VALID_SHA256,
+                    "binary_hash": VALID_SHA256,
+                    "proof_hash": VALID_SHA256,
+                    "compiler_version": "python-3.12.3+lean-4.12.0",
+                    "trusted_keys": [
+                        {
+                            "key_id": "independent-aaca-auditor-key-01",
+                            "algorithm": "cosign-oidc-ecdsa-p256",
+                            "public_key_sha256": VALID_SHA256,
+                        }
+                    ],
+                    "tau_classification": "DERIVADO",
+                },
+            }
+
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             ledger = root / "evidence" / "release-ledger"
@@ -665,6 +722,9 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
                     _make_windows_payload(), signer_identity="ci@arkhe.org"
                 ),
                 "podman.json": _sign_bundle(_make_podman_payload(), signer_identity="ops@acme.org"),
+                "aaca.json": _sign_bundle(
+                    _make_aaca_payload(), signer_identity="auditor@independent-lab.org"
+                ),
             }
             for filename, bundle in non_acal_bundles.items():
                 _write_signed_bundle(ledger, filename, bundle)
@@ -717,6 +777,7 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
                     "windows_signed_release",
                     "podman_runtime_containment",
                     "acal_epistemic_qualification",
+                    "aaca_algorithmic_competence",
                 },
             )
 
@@ -750,6 +811,7 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
                     "onprem_production_profile",
                     "podman_runtime_containment",
                     "acal_epistemic_qualification",
+                    "aaca_algorithmic_competence",
                 },
             )
 
@@ -775,10 +837,14 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
             self.assertFalse(ga_missing_podman["eligible_for_release"])
             self.assertEqual(
                 set(ga_missing_podman["missing_gates"]),
-                {"podman_runtime_containment", "acal_epistemic_qualification"},
+                {
+                    "podman_runtime_containment",
+                    "acal_epistemic_qualification",
+                    "aaca_algorithmic_competence",
+                },
             )
 
-            # Populate Podman 22-vector bundle and ACAL epistemic qualification bundle — commercial_ga passes!
+            # Populate Podman 22-vector, ACAL, and AACA bundles — commercial_ga passes!
             _write_signed_bundle(
                 ledger,
                 "podman.json",
@@ -788,6 +854,67 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
                 ledger,
                 "acal.json",
                 _sign_bundle(_make_acal_payload(), signer_identity="ci@arkhe.org"),
+            )
+            _write_signed_bundle(
+                ledger,
+                "aaca.json",
+                _sign_bundle(
+                    {
+                        "schema": ev.SCHEMA_AACA,
+                        "authority": False,
+                        "gate": "aaca_algorithmic_competence",
+                        "release_tag": "v0.1.0-rc.1",
+                        "commit_sha": COMMIT_SHA,
+                        "ci_run_id": "99887770",
+                        "synthetic": False,
+                        "algorithm_cards": [
+                            {
+                                "id": "A3",
+                                "family": "F1",
+                                "invariant_derivation": "Score equation X^T(y - p) = 0 derived from strict concavity.",
+                                "adversarial_test": {
+                                    "name": "test_perfect_separation_regularization",
+                                    "mechanism_removed": "l2_regularization_penalty",
+                                    "expected_failure": "Weight norm diverges without L2 penalty",
+                                },
+                                "impossibility_bound": {
+                                    "kind": "VC",
+                                    "statement": "VC dimension of linear separator in R^d is d + 1.",
+                                },
+                                "problem_class": "binary_probabilistic_classification_linear_logits",
+                                "inductive_bias": "log_odds_affine_in_features_with_l2_shrinkage",
+                            }
+                        ],
+                        "gate_verdicts": {
+                            g: {
+                                "verdict": "PASS",
+                                "inferred_from_other_gate": False,
+                                "artifact_sha256": VALID_SHA256,
+                            }
+                            for g in ev.AACA_REQUIRED_GATES
+                        },
+                        "epistemic_state": "FORMALLY_VERIFIED",
+                        "formal_proof_sha256": VALID_SHA256,
+                        "executed_at_utc": "2026-12-20T12:00:00Z",
+                        "trusted_base_manifest": {
+                            "schema": ev.TRUSTED_BASE_MANIFEST_SCHEMA,
+                            "gate_id": ev.GATE_ID_AACA,
+                            "source_hash": VALID_SHA256,
+                            "binary_hash": VALID_SHA256,
+                            "proof_hash": VALID_SHA256,
+                            "compiler_version": "python-3.12.3+lean-4.12.0",
+                            "trusted_keys": [
+                                {
+                                    "key_id": "independent-aaca-auditor-key-01",
+                                    "algorithm": "cosign-oidc-ecdsa-p256",
+                                    "public_key_sha256": VALID_SHA256,
+                                }
+                            ],
+                            "tau_classification": "DERIVADO",
+                        },
+                    },
+                    signer_identity="auditor@independent-lab.org",
+                ),
             )
             full_eval = ev.evaluate_release_train(
                 root, release_tag="v0.1.0-rc.1", tier=ev.TIER_COMMERCIAL_GA
@@ -817,6 +944,63 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
                 ),
                 "podman.json": _sign_bundle(_make_podman_payload(), signer_identity="ops@acme.org"),
                 "acal.json": _sign_bundle(_make_acal_payload(), signer_identity="ci@arkhe.org"),
+                "aaca.json": _sign_bundle(
+                    {
+                        "schema": ev.SCHEMA_AACA,
+                        "authority": False,
+                        "gate": "aaca_algorithmic_competence",
+                        "release_tag": "v0.1.0-rc.1",
+                        "commit_sha": COMMIT_SHA,
+                        "ci_run_id": "99887770",
+                        "synthetic": False,
+                        "algorithm_cards": [
+                            {
+                                "id": "A3",
+                                "family": "F1",
+                                "invariant_derivation": "Score equation X^T(y - p) = 0 derived from strict concavity.",
+                                "adversarial_test": {
+                                    "name": "test_perfect_separation_regularization",
+                                    "mechanism_removed": "l2_regularization_penalty",
+                                    "expected_failure": "Weight norm diverges without L2 penalty",
+                                },
+                                "impossibility_bound": {
+                                    "kind": "VC",
+                                    "statement": "VC dimension of linear separator in R^d is d + 1.",
+                                },
+                                "problem_class": "binary_probabilistic_classification_linear_logits",
+                                "inductive_bias": "log_odds_affine_in_features_with_l2_shrinkage",
+                            }
+                        ],
+                        "gate_verdicts": {
+                            g: {
+                                "verdict": "PASS",
+                                "inferred_from_other_gate": False,
+                                "artifact_sha256": VALID_SHA256,
+                            }
+                            for g in ev.AACA_REQUIRED_GATES
+                        },
+                        "epistemic_state": "FORMALLY_VERIFIED",
+                        "formal_proof_sha256": VALID_SHA256,
+                        "executed_at_utc": "2026-12-20T12:00:00Z",
+                        "trusted_base_manifest": {
+                            "schema": ev.TRUSTED_BASE_MANIFEST_SCHEMA,
+                            "gate_id": ev.GATE_ID_AACA,
+                            "source_hash": VALID_SHA256,
+                            "binary_hash": VALID_SHA256,
+                            "proof_hash": VALID_SHA256,
+                            "compiler_version": "python-3.12.3+lean-4.12.0",
+                            "trusted_keys": [
+                                {
+                                    "key_id": "independent-aaca-auditor-key-01",
+                                    "algorithm": "cosign-oidc-ecdsa-p256",
+                                    "public_key_sha256": VALID_SHA256,
+                                }
+                            ],
+                            "tau_classification": "DERIVADO",
+                        },
+                    },
+                    signer_identity="auditor@independent-lab.org",
+                ),
             }
             for filename, bundle in canonical_bundles.items():
                 _write_signed_bundle(ledger, filename, bundle)
@@ -1485,6 +1669,63 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
                 ),
                 "podman.json": _sign_bundle(_make_podman_payload(), signer_identity="ops@acme.org"),
                 "acal.json": _sign_bundle(_make_acal_payload(), signer_identity="ci@arkhe.org"),
+                "aaca.json": _sign_bundle(
+                    {
+                        "schema": ev.SCHEMA_AACA,
+                        "authority": False,
+                        "gate": "aaca_algorithmic_competence",
+                        "release_tag": "v0.1.0-rc.1",
+                        "commit_sha": COMMIT_SHA,
+                        "ci_run_id": "99887770",
+                        "synthetic": False,
+                        "algorithm_cards": [
+                            {
+                                "id": "A3",
+                                "family": "F1",
+                                "invariant_derivation": "Score equation X^T(y - p) = 0 derived from strict concavity.",
+                                "adversarial_test": {
+                                    "name": "test_perfect_separation_regularization",
+                                    "mechanism_removed": "l2_regularization_penalty",
+                                    "expected_failure": "Weight norm diverges without L2 penalty",
+                                },
+                                "impossibility_bound": {
+                                    "kind": "VC",
+                                    "statement": "VC dimension of linear separator in R^d is d + 1.",
+                                },
+                                "problem_class": "binary_probabilistic_classification_linear_logits",
+                                "inductive_bias": "log_odds_affine_in_features_with_l2_shrinkage",
+                            }
+                        ],
+                        "gate_verdicts": {
+                            g: {
+                                "verdict": "PASS",
+                                "inferred_from_other_gate": False,
+                                "artifact_sha256": VALID_SHA256,
+                            }
+                            for g in ev.AACA_REQUIRED_GATES
+                        },
+                        "epistemic_state": "FORMALLY_VERIFIED",
+                        "formal_proof_sha256": VALID_SHA256,
+                        "executed_at_utc": "2026-12-20T12:00:00Z",
+                        "trusted_base_manifest": {
+                            "schema": ev.TRUSTED_BASE_MANIFEST_SCHEMA,
+                            "gate_id": ev.GATE_ID_AACA,
+                            "source_hash": VALID_SHA256,
+                            "binary_hash": VALID_SHA256,
+                            "proof_hash": VALID_SHA256,
+                            "compiler_version": "python-3.12.3+lean-4.12.0",
+                            "trusted_keys": [
+                                {
+                                    "key_id": "independent-aaca-auditor-key-01",
+                                    "algorithm": "cosign-oidc-ecdsa-p256",
+                                    "public_key_sha256": VALID_SHA256,
+                                }
+                            ],
+                            "tau_classification": "DERIVADO",
+                        },
+                    },
+                    signer_identity="auditor@independent-lab.org",
+                ),
             }.items():
                 _write_signed_bundle(ledger, filename, bundle)
 

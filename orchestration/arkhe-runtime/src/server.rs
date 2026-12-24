@@ -2975,6 +2975,7 @@ async fn federated_work(
                 | FederationError::ReceiptVerificationFailed(_)
                 | FederationError::SeamS7PublicationFailed { .. }
                 | FederationError::SeamS7RevocationFailed { .. }
+                | FederationError::SeamS7RevocationSlaExceeded { .. }
                 | FederationError::FleetOodReportFailed { .. } => StatusCode::SERVICE_UNAVAILABLE,
             };
             HttpApiError::new(
@@ -3711,6 +3712,7 @@ mod probe_tests {
                 emergent_policy_budget: crate::emergent_aggregator::EmergentPolicyBudget::default(),
                 seam_s7: None,
                 fleet_ood_reporter: None,
+                cascade_revocation_sla_ms: crate::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
             })
             .expect("valid test federation config"),
         )

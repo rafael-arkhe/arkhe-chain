@@ -11,14 +11,14 @@
 use arkhe_cognition_sdk::Digest32 as CognitionDigest32;
 use arkhe_core::Digest32;
 use arkhe_kernel::authorized_action_executor::{
-    journal_path_for_db, kill_switch_shm_path_for_db, sign_authorization_token, AccessMarker,
-    ActionProposal, ActuatorDispatcher, AttendedStatus, AuthenticatedOperator, AuthorizationToken,
-    AuthorizedActionExecutor, BlockedCode, BroadcastEvent, BroadcastMetacognitiveProbe,
-    BroadcastToMetacognition, Ed25519AuthorizationStore, ExecutionDecision,
-    FailClosedMetacognitiveProbeStub, HybridNonceWalConfig, InitialKillSwitchMode, LesionReport,
-    McuSafetyPlaneClient, RealtimeMetacognitiveProbe, SafeActuatorCommand, SafetyCommand,
-    SafetyDecision, SafetyLimits, TauEpistemicStatus, WatchdogStage, NOISE_THRESHOLD,
-    REJECTED_AUTHORITY_VIOLATION,
+    canonical_joint_actuator_id, journal_path_for_db, kill_switch_shm_path_for_db,
+    sign_authorization_token, AccessMarker, ActionProposal, ActuatorDispatcher, AttendedStatus,
+    AuthenticatedOperator, AuthorizationToken, AuthorizedActionExecutor, BlockedCode,
+    BroadcastEvent, BroadcastMetacognitiveProbe, BroadcastToMetacognition,
+    Ed25519AuthorizationStore, ExecutionDecision, FailClosedMetacognitiveProbeStub,
+    HybridNonceWalConfig, InitialKillSwitchMode, LesionReport, McuSafetyPlaneClient,
+    RealtimeMetacognitiveProbe, SafeActuatorCommand, SafetyCommand, SafetyDecision, SafetyLimits,
+    TauEpistemicStatus, WatchdogStage, NOISE_THRESHOLD, REJECTED_AUTHORITY_VIOLATION,
 };
 use arkhe_metacognition::{
     BaselineCalibrationConfig, BaselineCalibrationError, MetacognitiveGate,
@@ -124,9 +124,12 @@ fn cleanup_db_artifacts(db_path: &Path) {
 
 fn build_proposal(seed: u64, torque_nm: f64, vel_radps: f64, pos_rad: f64) -> ActionProposal {
     let seed_bytes = seed.to_le_bytes();
+    let joint_index = 0u8;
     ActionProposal {
-        actuator_id: format!("joint-0-seed-{seed}"),
-        joint_index: 0,
+        actuator_id: canonical_joint_actuator_id(joint_index)
+            .expect("índice de junta 0 deve possuir actuator_id canônico")
+            .to_owned(),
+        joint_index,
         proposal_hash: Digest32(
             *blake3::hash(&[b"proposal:", &seed_bytes[..]].concat()).as_bytes(),
         ),

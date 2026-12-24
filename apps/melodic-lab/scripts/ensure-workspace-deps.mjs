@@ -37,6 +37,21 @@ const requiredPackages = [
     },
   },
   {
+    name: '@arkhe/offline-web-policy',
+    dir: join(packagesDir, 'offline-web-policy'),
+    distEntries: [
+      join(packagesDir, 'offline-web-policy', 'dist', 'index.js'),
+      join(packagesDir, 'offline-web-policy', 'dist', 'csp.js'),
+      join(packagesDir, 'offline-web-policy', 'dist', 'trusted-types.js'),
+    ],
+    build(dir) {
+      execFileSync(process.execPath, [join(dir, 'scripts', 'build.mjs')], {
+        cwd: dir,
+        stdio: 'inherit',
+      });
+    },
+  },
+  {
     name: '@arkhe/tokens',
     dir: join(packagesDir, 'tokens'),
     distEntries: [join(packagesDir, 'tokens', 'dist', 'tokens.css')],

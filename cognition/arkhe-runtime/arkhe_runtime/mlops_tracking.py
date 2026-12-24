@@ -32,6 +32,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+from arkhe_runtime.aaca_algorithm_card import EpistemicState
 from arkhe_runtime.eval_receipt import canonical_json_bytes, sha256_canonical
 from arkhe_runtime.http_egress import HttpEgressError, fetch_bounded_bytes, read_bounded_bytes
 from arkhe_runtime.model_artifact_manifest import (
@@ -268,6 +269,9 @@ class DriftEnvelope:
     max_cost_per_request_usd: float | None = None
     baseline_latency_p99_ms: float | None = None
     baseline_refusal_rate: float | None = None
+    max_ece: float | None = None
+    min_conformal_coverage_under_shift: float | None = None
+    require_algorithm_card_digest: bool = False
     schema_version: str = DRIFT_ENVELOPE_SCHEMA_VERSION
 
     def to_canonical_dict(self) -> dict[str, Any]:
@@ -335,15 +339,50 @@ class DriftEnvelope:
                 6,
             )
         )
+        max_ece = (
+            None
+            if self.max_ece is None
+            else round(
+                _require_finite_float(
+                    self.max_ece,
+                    "max_ece",
+                    min_value=0.0,
+                    max_value=1.0,
+                ),
+                6,
+            )
+        )
+        min_conformal_coverage = (
+            None
+            if self.min_conformal_coverage_under_shift is None
+            else round(
+                _require_finite_float(
+                    self.min_conformal_coverage_under_shift,
+                    "min_conformal_coverage_under_shift",
+                    min_value=0.0,
+                    max_value=1.0,
+                ),
+                6,
+            )
+        )
+        if not isinstance(self.require_algorithm_card_digest, bool):
+            raise MlopsTrackingError(
+                "Campo 'require_algorithm_card_digest' deve ser booleano; "
+                f"recebido {self.require_algorithm_card_digest!r}.",
+                reason="invalid_require_algorithm_card_digest",
+            )
         return {
             "baseline_latency_p99_ms": baseline_latency,
             "baseline_refusal_rate": baseline_refusal,
             "max_cost_per_request_usd": max_cost,
+            "max_ece": max_ece,
             "max_embedding_drift_psi": round(max_embedding_drift_psi, 6),
             "max_latency_p99_ms": round(max_latency_p99_ms, 6),
             "max_latency_regression_pct": round(max_latency_regression_pct, 6),
             "max_refusal_rate_delta": round(max_refusal_rate_delta, 6),
+            "min_conformal_coverage_under_shift": min_conformal_coverage,
             "min_rag_faithfulness": round(min_rag_faithfulness, 6),
+            "require_algorithm_card_digest": self.require_algorithm_card_digest,
             "schema_version": self.schema_version,
         }
 
@@ -368,6 +407,8 @@ class EvalRunRecord:
     recorded_at: int
     manifest_digest: str | None = None
     harness_digest_sha256: str | None = None
+    algorithm_card_digest: str | None = None
+    calibration_shift_evidence_digest: str | None = None
     artifact_digests: Mapping[str, str] = field(default_factory=dict)
     tags: Mapping[str, str] = field(default_factory=dict)
     schema_version: str = MLOPS_TRACKING_SCHEMA_VERSION
@@ -387,6 +428,8 @@ class EvalRunRecord:
         tags: Mapping[str, str] | None = None,
         require_harness: bool = False,
         expected_harness_digest: str | None = None,
+        algorithm_card_digest: str | None = None,
+        calibration_shift_evidence_digest: str | None = None,
     ) -> EvalRunRecord:
         """Constrói `EvalRunRecord` consumindo digests de um `ModelArtifactManifest` existente."""
         if not isinstance(manifest, ModelArtifactManifest):
@@ -474,6 +517,8 @@ class EvalRunRecord:
             weights_sha256=manifest.weights_sha256,
             manifest_digest=manifest_digest,
             harness_digest_sha256=harness_digest_sha256,
+            algorithm_card_digest=algorithm_card_digest,
+            calibration_shift_evidence_digest=calibration_shift_evidence_digest,
             params=dict(params),
             metrics=dict(metrics),
             recorded_at=recorded_at,
@@ -509,6 +554,19 @@ class EvalRunRecord:
             if self.harness_digest_sha256 is None
             else _require_non_zero_hex(self.harness_digest_sha256, "harness_digest_sha256")
         )
+        algorithm_card_digest = (
+            None
+            if self.algorithm_card_digest is None
+            else _require_non_zero_hex(self.algorithm_card_digest, "algorithm_card_digest")
+        )
+        calibration_shift_evidence_digest = (
+            None
+            if self.calibration_shift_evidence_digest is None
+            else _require_non_zero_hex(
+                self.calibration_shift_evidence_digest,
+                "calibration_shift_evidence_digest",
+            )
+        )
         recorded_at = _require_strict_pos_int(self.recorded_at, "recorded_at")
         canonical: dict[str, Any] = {
             "artifact_digests": _normalize_artifact_digests(self.artifact_digests),
@@ -528,6 +586,10 @@ class EvalRunRecord:
         }
         if harness_digest_sha256 is not None:
             canonical["harness_digest_sha256"] = harness_digest_sha256
+        if algorithm_card_digest is not None:
+            canonical["algorithm_card_digest"] = algorithm_card_digest
+        if calibration_shift_evidence_digest is not None:
+            canonical["calibration_shift_evidence_digest"] = calibration_shift_evidence_digest
         return canonical
 
     def compute_record_digest(self) -> str:
@@ -547,6 +609,7 @@ class DriftCheckVerdict:
     observed_metrics: Mapping[str, float]
     envelope_digest: str
     checked_at: int
+    derived_epistemic_state: str = EpistemicState.UNVERIFIED.value
     schema_version: str = DRIFT_VERDICT_SCHEMA_VERSION
 
     def to_canonical_dict(self) -> dict[str, Any]:
@@ -584,8 +647,22 @@ class DriftCheckVerdict:
                     reason="inconsistent_failing_verdict",
                 )
         normalized_metrics = _normalize_metrics(self.observed_metrics)
+        if not isinstance(self.derived_epistemic_state, str):
+            raise MlopsTrackingError(
+                "Campo 'derived_epistemic_state' deve ser string de EpistemicState; "
+                f"recebido {self.derived_epistemic_state!r}.",
+                reason="invalid_derived_epistemic_state",
+            )
+        try:
+            validated_epistemic_state = EpistemicState(self.derived_epistemic_state).value
+        except ValueError as exc:
+            raise MlopsTrackingError(
+                f"Campo 'derived_epistemic_state' inválido: {self.derived_epistemic_state!r}.",
+                reason="invalid_derived_epistemic_state",
+            ) from exc
         return {
             "checked_at": checked_at,
+            "derived_epistemic_state": validated_epistemic_state,
             "envelope_digest": envelope_digest,
             "observed_metrics": normalized_metrics,
             "passed": self.passed,
@@ -632,6 +709,41 @@ class ExperimentTracker(Protocol):
     def read_records(self) -> tuple[EvalRunRecord, ...]:
         """Lê e verifica a integridade dos registros persistidos no ledger local."""
         ...
+
+
+_EPISTEMIC_STATE_RANK: Mapping[EpistemicState, int] = {
+    EpistemicState.UNVERIFIED: 0,
+    EpistemicState.EMPIRICALLY_VALIDATED: 1,
+    EpistemicState.FORMALLY_VERIFIED: 2,
+}
+
+_SELF_DECLARED_EPISTEMIC_TAG_KEYS: tuple[str, ...] = (
+    "epistemic_state",
+    "arkhe.epistemic_state",
+)
+
+
+def _derive_epistemic_state(
+    canonical_record: Mapping[str, Any],
+    *,
+    passed_artifact_checks: bool,
+) -> EpistemicState:
+    """Deriva `EpistemicState` exclusivamente dos artefatos verificados no registro (AACA-I9)."""
+    if not passed_artifact_checks:
+        return EpistemicState.UNVERIFIED
+
+    artifact_digests = canonical_record.get("artifact_digests", {})
+    has_card = canonical_record.get("algorithm_card_digest") is not None
+    has_formal_proof = (
+        isinstance(artifact_digests, Mapping) and "formal_proof_digest" in artifact_digests
+    )
+    if has_card and has_formal_proof:
+        return EpistemicState.FORMALLY_VERIFIED
+
+    if canonical_record.get("calibration_shift_evidence_digest") is not None:
+        return EpistemicState.EMPIRICALLY_VALIDATED
+
+    return EpistemicState.UNVERIFIED
 
 
 def evaluate_drift_envelope(
@@ -714,6 +826,54 @@ def evaluate_drift_envelope(
         elif cost_usd > max_cost:
             reasons.append("cost_per_request_exceeds_envelope")
 
+    if canonical_envelope["require_algorithm_card_digest"]:
+        if canonical_record.get("algorithm_card_digest") is None:
+            reasons.append("missing_algorithm_card_digest")
+            has_missing = True
+
+    max_ece = canonical_envelope["max_ece"]
+    if max_ece is not None:
+        ece = metrics.get("ece")
+        if ece is None:
+            reasons.append("missing_ece")
+            has_missing = True
+        elif ece < 0.0 or ece > 1.0:
+            reasons.append("invalid_ece_range")
+            has_missing = True
+        elif ece > max_ece + 1e-12:
+            reasons.append("ece_exceeds_envelope")
+
+    min_conformal_coverage = canonical_envelope["min_conformal_coverage_under_shift"]
+    if min_conformal_coverage is not None:
+        conformal_coverage = metrics.get("conformal_coverage_under_shift")
+        if conformal_coverage is None:
+            reasons.append("missing_conformal_coverage_under_shift")
+            has_missing = True
+        elif conformal_coverage < 0.0 or conformal_coverage > 1.0:
+            reasons.append("invalid_conformal_coverage_under_shift_range")
+            has_missing = True
+        elif conformal_coverage + 1e-12 < min_conformal_coverage:
+            reasons.append("conformal_coverage_under_shift_below_envelope")
+
+    derived_state = _derive_epistemic_state(
+        canonical_record,
+        passed_artifact_checks=not reasons,
+    )
+
+    tags: dict[str, str] = canonical_record["tags"]
+    for tag_key in _SELF_DECLARED_EPISTEMIC_TAG_KEYS:
+        if tag_key in tags:
+            raw_claimed = tags[tag_key].strip()
+            try:
+                claimed_state = EpistemicState(raw_claimed)
+            except ValueError:
+                reasons.append("self_declared_epistemic_state_invalid")
+                has_missing = True
+                continue
+            if _EPISTEMIC_STATE_RANK[claimed_state] > _EPISTEMIC_STATE_RANK[derived_state]:
+                reasons.append("self_declared_epistemic_state_exceeds_derived")
+                has_missing = True
+
     if not reasons:
         status = DriftVerdictStatus.PASS
         passed = True
@@ -739,6 +899,7 @@ def evaluate_drift_envelope(
         observed_metrics=dict(metrics),
         envelope_digest=envelope_digest,
         checked_at=effective_checked_at,
+        derived_epistemic_state=derived_state.value,
     ).verify_fail_closed()
 
 
@@ -832,6 +993,16 @@ class MlflowOrLocalTracker:
         if canonical_record.get("harness_digest_sha256") is not None:
             mlflow_params["harness_digest_sha256"] = canonical_record["harness_digest_sha256"]
             mlflow_tags["arkhe.harness_digest_sha256"] = canonical_record["harness_digest_sha256"]
+        if canonical_record.get("algorithm_card_digest") is not None:
+            mlflow_params["algorithm_card_digest"] = canonical_record["algorithm_card_digest"]
+            mlflow_tags["arkhe.algorithm_card_digest"] = canonical_record["algorithm_card_digest"]
+        if canonical_record.get("calibration_shift_evidence_digest") is not None:
+            mlflow_params["calibration_shift_evidence_digest"] = canonical_record[
+                "calibration_shift_evidence_digest"
+            ]
+            mlflow_tags["arkhe.calibration_shift_evidence_digest"] = canonical_record[
+                "calibration_shift_evidence_digest"
+            ]
         for key, value in canonical_record["tags"].items():
             mlflow_tags[key] = value
 
@@ -935,6 +1106,8 @@ class MlflowOrLocalTracker:
                 weights_sha256=payload["weights_sha256"],
                 manifest_digest=payload.get("manifest_digest"),
                 harness_digest_sha256=payload.get("harness_digest_sha256"),
+                algorithm_card_digest=payload.get("algorithm_card_digest"),
+                calibration_shift_evidence_digest=payload.get("calibration_shift_evidence_digest"),
                 params=dict(payload["params"]),
                 metrics=dict(payload["metrics"]),
                 recorded_at=payload["recorded_at"],
