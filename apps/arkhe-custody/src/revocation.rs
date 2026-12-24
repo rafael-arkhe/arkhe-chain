@@ -15,6 +15,7 @@ use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -26,16 +27,152 @@ pub const DEFAULT_MAX_CONCURRENT_CRL_FETCHES: usize = 4;
 /// Teto máximo de bytes lidos por resposta HTTP de CRL ou OCSP (4 MiB).
 pub const MAX_REVOCATION_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
+/// Timeout de conexão TCP/TLS para egresso HTTP de revogação.
+const REVOCATION_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn is_metadata_hostname(host_lower: &str) -> bool {
+    matches!(
+        host_lower,
+        "metadata"
+            | "metadata.google.internal"
+            | "metadata.goog"
+            | "instance-data"
+            | "metadata.aws.internal"
+            | "metadata.azure.internal"
+    )
+}
+
+fn validate_revocation_ip(ip: IpAddr, allow_loopback_for_tests: bool) -> Result<(), CustodyError> {
+    match ip {
+        IpAddr::V4(v4) => {
+            if v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast() {
+                return Err(CustodyError::Revocation(format!(
+                    "IP não roteável bloqueado por política SSRF de revogação: {v4}"
+                )));
+            }
+            if v4.is_link_local() {
+                return Err(CustodyError::Revocation(format!(
+                    "IP link-local/metadata bloqueado por política SSRF de revogação: {v4}"
+                )));
+            }
+            let octets = v4.octets();
+            let is_cgnat = octets[0] == 100 && (octets[1] & 0xc0) == 64;
+            let is_reserved = octets[0] >= 240;
+            if v4.is_private() || is_cgnat || is_reserved {
+                return Err(CustodyError::Revocation(format!(
+                    "IP privado/RFC1918 bloqueado por política SSRF de revogação: {v4}"
+                )));
+            }
+            if !allow_loopback_for_tests && v4.is_loopback() {
+                return Err(CustodyError::Revocation(format!(
+                    "IP loopback bloqueado em produção pela política SSRF de revogação: {v4}"
+                )));
+            }
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return validate_revocation_ip(IpAddr::V4(mapped), allow_loopback_for_tests);
+            }
+            if v6.is_unspecified() || v6.is_multicast() {
+                return Err(CustodyError::Revocation(format!(
+                    "IPv6 não roteável bloqueado por política SSRF de revogação: {v6}"
+                )));
+            }
+            let seg0 = v6.segments()[0];
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            let is_ula = (seg0 & 0xfe00) == 0xfc00;
+            let is_aws_ec2_metadata = v6.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+            if is_link_local || is_aws_ec2_metadata {
+                return Err(CustodyError::Revocation(format!(
+                    "IPv6 link-local/metadata bloqueado por política SSRF de revogação: {v6}"
+                )));
+            }
+            if is_ula {
+                return Err(CustodyError::Revocation(format!(
+                    "IPv6 privado (ULA) bloqueado por política SSRF de revogação: {v6}"
+                )));
+            }
+            if !allow_loopback_for_tests && v6.is_loopback() {
+                return Err(CustodyError::Revocation(format!(
+                    "IPv6 loopback bloqueado em produção pela política SSRF de revogação: {v6}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Valida uma URL CDP/OCSP contra SSRF antes de realizar egresso HTTP.
 ///
 /// Em produção (`allow_loopback_for_tests == false`), bloqueia loopback,
 /// IPs privados/RFC1918, link-local, hosts de metadados e credenciais embutidas (`user:pass@`).
 pub fn validate_revocation_url(
     raw: &str,
-    _allow_loopback_for_tests: bool,
+    allow_loopback_for_tests: bool,
 ) -> Result<reqwest::Url, CustodyError> {
-    reqwest::Url::parse(raw.trim())
-        .map_err(|e| CustodyError::Revocation(format!("URL de revogação inválida: {e}")))
+    let parsed = reqwest::Url::parse(raw.trim())
+        .map_err(|e| CustodyError::Revocation(format!("URL de revogação inválida: {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(CustodyError::Revocation(format!(
+            "esquema não suportado em URL de revogação: {}",
+            parsed.scheme()
+        )));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(CustodyError::Revocation(
+            "credenciais embutidas (user:pass@) são proibidas em URL de revogação".into(),
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| CustodyError::Revocation("URL de revogação sem host".into()))?;
+    let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if host_lower.is_empty() || is_metadata_hostname(&host_lower) {
+        return Err(CustodyError::Revocation(format!(
+            "host de metadata bloqueado em URL de revogação: {host_lower}"
+        )));
+    }
+    if !allow_loopback_for_tests
+        && (host_lower == "localhost" || host_lower.ends_with(".localhost"))
+    {
+        return Err(CustodyError::Revocation(format!(
+            "host loopback bloqueado em produção em URL de revogação: {host_lower}"
+        )));
+    }
+    let ip_candidate = host_lower.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = ip_candidate.parse::<IpAddr>() {
+        validate_revocation_ip(ip, allow_loopback_for_tests)?;
+    }
+    Ok(parsed)
+}
+
+async fn read_bounded_revocation_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    kind: &str,
+    url: &str,
+) -> Result<Vec<u8>, CustodyError> {
+    if let Some(content_len) = resp.content_length() {
+        if content_len > max_bytes as u64 {
+            return Err(CustodyError::Revocation(format!(
+                "{kind} response from {url} exceeds limit of {max_bytes} bytes (Content-Length: {content_len})"
+            )));
+        }
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| CustodyError::Revocation(format!("{kind} body read {url} failed: {e}")))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(CustodyError::Revocation(format!(
+                "{kind} response from {url} exceeds limit of {max_bytes} bytes"
+            )));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 /// Self-contained revocation collateral captured at seal time and persisted in custody bundles.
@@ -107,6 +244,8 @@ impl HttpRevocationFetcher {
     pub fn new(timeout: Duration, require_collateral: bool) -> Result<Self, CustodyError> {
         let client = reqwest::Client::builder()
             .timeout(timeout)
+            .connect_timeout(REVOCATION_CONNECT_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| CustodyError::Revocation(format!("failed to build HTTP client: {e}")))?;
         Ok(Self {
@@ -159,14 +298,14 @@ impl RevocationFetcher for HttpRevocationFetcher {
         let mut ocsp_requests = BTreeSet::new();
         for cert_der in &certs {
             for url in extract_crl_distribution_points(cert_der) {
-                if url.starts_with("http://") || url.starts_with("https://") {
-                    cdp_urls.insert(url);
-                }
+                let validated = validate_revocation_url(&url, self.allow_loopback_for_tests)?;
+                cdp_urls.insert(validated.to_string());
             }
-            let cert_ocsp_urls: Vec<String> = extract_ocsp_urls(cert_der)
-                .into_iter()
-                .filter(|url| url.starts_with("http://") || url.starts_with("https://"))
-                .collect();
+            let mut cert_ocsp_urls = Vec::new();
+            for url in extract_ocsp_urls(cert_der) {
+                let validated = validate_revocation_url(&url, self.allow_loopback_for_tests)?;
+                cert_ocsp_urls.push(validated.to_string());
+            }
             if !cert_ocsp_urls.is_empty() {
                 let issuer_der =
                     find_issuer_cert_der(cert_der, &all_candidates).ok_or_else(|| {
@@ -219,9 +358,9 @@ impl RevocationFetcher for HttpRevocationFetcher {
                         resp.status()
                     )));
                 }
-                let bytes = resp.bytes().await.map_err(|e| {
-                    CustodyError::Revocation(format!("CRL body read {url} failed: {e}"))
-                })?;
+                let bytes =
+                    read_bounded_revocation_bytes(resp, MAX_REVOCATION_RESPONSE_BYTES, "CRL", &url)
+                        .await?;
                 let der = normalize_crl_der(&bytes)?;
                 Ok::<_, CustodyError>(RevocationFetchItem::Crl {
                     idx,
@@ -253,9 +392,13 @@ impl RevocationFetcher for HttpRevocationFetcher {
                         resp.status()
                     )));
                 }
-                let bytes = resp.bytes().await.map_err(|e| {
-                    CustodyError::Revocation(format!("OCSP body read {url} failed: {e}"))
-                })?;
+                let bytes = read_bounded_revocation_bytes(
+                    resp,
+                    MAX_REVOCATION_RESPONSE_BYTES,
+                    "OCSP",
+                    &url,
+                )
+                .await?;
                 if bytes.first() != Some(&0x30) {
                     return Err(CustodyError::Revocation(format!(
                         "OCSP POST {url} returned non-DER response body"

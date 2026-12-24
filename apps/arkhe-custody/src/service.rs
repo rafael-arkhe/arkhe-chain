@@ -29,6 +29,7 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -39,11 +40,108 @@ use tracing::warn;
 /// Teto máximo de bytes lidos por resposta HTTP de serviços KMS/TSA (1 MiB).
 pub const MAX_CUSTODY_HTTP_RESPONSE_BYTES: usize = 1024 * 1024;
 
+/// Timeout de conexão TCP/TLS para egresso HTTP de KMS/TSA.
+const CUSTODY_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn is_metadata_hostname(host_lower: &str) -> bool {
+    matches!(
+        host_lower,
+        "metadata"
+            | "metadata.google.internal"
+            | "metadata.goog"
+            | "instance-data"
+            | "metadata.aws.internal"
+            | "metadata.azure.internal"
+    )
+}
+
+fn validate_custody_service_ip(ip: IpAddr) -> Result<(), CustodyError> {
+    match ip {
+        IpAddr::V4(v4) => {
+            if v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast() {
+                return Err(CustodyError::InvalidRequest(format!(
+                    "IP não roteável bloqueado em URL de serviço de custódia: {v4}"
+                )));
+            }
+            if v4.is_link_local() {
+                return Err(CustodyError::InvalidRequest(format!(
+                    "IP link-local/metadata bloqueado em URL de serviço de custódia: {v4}"
+                )));
+            }
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return validate_custody_service_ip(IpAddr::V4(mapped));
+            }
+            if v6.is_unspecified() || v6.is_multicast() {
+                return Err(CustodyError::InvalidRequest(format!(
+                    "IPv6 não roteável bloqueado em URL de serviço de custódia: {v6}"
+                )));
+            }
+            let seg0 = v6.segments()[0];
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            let is_aws_ec2_metadata = v6.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+            if is_link_local || is_aws_ec2_metadata {
+                return Err(CustodyError::InvalidRequest(format!(
+                    "IPv6 link-local/metadata bloqueado em URL de serviço de custódia: {v6}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Valida a URL de um serviço de custódia (KMS/TSA) contra credenciais embutidas (`user:pass@`),
 /// esquemas inválidos e endereços de metadados/link-local/não roteáveis.
 pub fn validate_custody_service_url(raw: &str) -> Result<reqwest::Url, CustodyError> {
-    reqwest::Url::parse(raw.trim())
-        .map_err(|e| CustodyError::InvalidRequest(format!("URL de serviço inválida: {e}")))
+    let parsed = reqwest::Url::parse(raw.trim())
+        .map_err(|e| CustodyError::InvalidRequest(format!("URL de serviço inválida: {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(CustodyError::InvalidRequest(format!(
+            "esquema não suportado em URL de serviço de custódia: {}",
+            parsed.scheme()
+        )));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(CustodyError::InvalidRequest(
+            "credenciais embutidas (user:pass@) são proibidas em URL de serviço de custódia".into(),
+        ));
+    }
+    let host = parsed.host_str().ok_or_else(|| {
+        CustodyError::InvalidRequest("URL de serviço de custódia sem host".into())
+    })?;
+    let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if host_lower.is_empty() || is_metadata_hostname(&host_lower) {
+        return Err(CustodyError::InvalidRequest(format!(
+            "host de metadata bloqueado em URL de serviço de custódia: {host_lower}"
+        )));
+    }
+    let ip_candidate = host_lower.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = ip_candidate.parse::<IpAddr>() {
+        validate_custody_service_ip(ip)?;
+    }
+    Ok(parsed)
+}
+
+async fn read_bounded_http_body(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some(content_len) = resp.content_length() {
+        if content_len > max_bytes as u64 {
+            return Err(format!(
+                "response body exceeds limit of {max_bytes} bytes (Content-Length: {content_len})"
+            ));
+        }
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if bytes.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("response body exceeds limit of {max_bytes} bytes"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 fn apply_w3c_headers(mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -83,12 +181,17 @@ impl HttpKmsCheckpointSigner {
         key_id: impl Into<String>,
         timeout: Duration,
     ) -> Result<Self, CustodyError> {
+        let endpoint = endpoint.into();
+        let validated = validate_custody_service_url(&endpoint)
+            .map_err(|e| CustodyError::Kms(format!("KMS endpoint rejected: {e}")))?;
         let client = reqwest::Client::builder()
             .timeout(timeout)
+            .connect_timeout(CUSTODY_HTTP_CONNECT_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| CustodyError::Kms(format!("KMS HTTP client error: {e}")))?;
         Ok(Self {
-            endpoint: endpoint.into(),
+            endpoint: validated.to_string(),
             bearer_token: bearer_token.into(),
             key_id: key_id.into(),
             client,
@@ -132,9 +235,10 @@ impl KmsCheckpointSigner for HttpKmsCheckpointSigner {
                 resp.status()
             )));
         }
-        let body: Resp = resp
-            .json()
+        let raw_body = read_bounded_http_body(resp, MAX_CUSTODY_HTTP_RESPONSE_BYTES)
             .await
+            .map_err(|e| CustodyError::Kms(format!("KMS body read failed: {e}")))?;
+        let body: Resp = serde_json::from_slice(&raw_body)
             .map_err(|e| CustodyError::Kms(format!("invalid KMS response JSON: {e}")))?;
         Ok((
             body.signature_b64,
@@ -150,7 +254,7 @@ impl KmsCheckpointSigner for HttpKmsCheckpointSigner {
             .send()
             .await
         {
-            Ok(resp) => !resp.status().is_server_error(),
+            Ok(resp) => !resp.status().is_server_error() && !resp.status().is_redirection(),
             Err(_) => false,
         }
     }
@@ -181,12 +285,17 @@ impl HttpTsaClient {
         bearer_token: Option<String>,
         timeout: Duration,
     ) -> Result<Self, CustodyError> {
+        let endpoint = endpoint.into();
+        let validated = validate_custody_service_url(&endpoint)
+            .map_err(|e| CustodyError::Tsa(format!("TSA endpoint rejected: {e}")))?;
         let client = reqwest::Client::builder()
             .timeout(timeout)
+            .connect_timeout(CUSTODY_HTTP_CONNECT_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| CustodyError::Tsa(format!("TSA HTTP client error: {e}")))?;
         Ok(Self {
-            endpoint: endpoint.into(),
+            endpoint: validated.to_string(),
             bearer_token,
             client,
         })
@@ -216,8 +325,7 @@ impl TsaClient for HttpTsaClient {
                 resp.status()
             )));
         }
-        let tsr_bytes = resp
-            .bytes()
+        let tsr_bytes = read_bounded_http_body(resp, MAX_CUSTODY_HTTP_RESPONSE_BYTES)
             .await
             .map_err(|e| CustodyError::Tsa(format!("TSA body read failed: {e}")))?;
         parse_timestamp_resp_der(&tsr_bytes)
@@ -230,7 +338,7 @@ impl TsaClient for HttpTsaClient {
             req = req.bearer_auth(token);
         }
         match req.send().await {
-            Ok(resp) => !resp.status().is_server_error(),
+            Ok(resp) => !resp.status().is_server_error() && !resp.status().is_redirection(),
             Err(_) => false,
         }
     }
