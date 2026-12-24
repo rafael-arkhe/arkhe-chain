@@ -361,3 +361,218 @@ impl AfirVerifier {
         Ok(())
     }
 }
+
+/// Domínio canônico BLAKE3 que vincula `worker_record_digest`, `artifact_hash`,
+/// `formal_proof` (Seam S2) e `epistemic_state` derivado (Seam S4 / `AACA-I9`)
+/// ao `inference_root` assinado pelo recibo AFiR ML-DSA-65.
+pub const AFIR_AACA_ROOT_DOMAIN: &[u8] = b"AFIR:AACA:ROOT:v1\0";
+
+/// Estado epistêmico derivado exclusivamente de artefatos verificados (Seam S4 / `AACA-I9`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum AacaEpistemicState {
+    Hypothesis,
+    EmpiricallyTested,
+    CalibratedUnderShift,
+    FormallyVerified,
+    ProductionContained,
+}
+
+impl AacaEpistemicState {
+    /// Retorna `true` quando o estado epistêmico exige prova formal verificada (Seam S2/S4).
+    #[must_use]
+    pub const fn requires_formal_proof(self) -> bool {
+        matches!(self, Self::FormallyVerified | Self::ProductionContained)
+    }
+}
+
+/// Referência canônica de prova formal verificada (Seam S2) vinculada a `artifact_hash`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AacaFormalProofRef {
+    pub property_id: String,
+    pub assumptions_digest: [u8; 32],
+    pub artifact_hash: [u8; 32],
+    pub proof_digest: [u8; 32],
+    pub contains_sorry: bool,
+}
+
+/// Vínculo criptográfico AACA (Seam S2 + Seam S4 / `AACA-I9`) entre o artefato
+/// avaliado, o estado epistêmico derivado e a prova formal correspondente.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AacaEvidenceBinding {
+    pub artifact_hash: [u8; 32],
+    pub epistemic_state: AacaEpistemicState,
+    pub formal_proof: Option<AacaFormalProofRef>,
+}
+
+/// Recibo AFiR v2 assinado via ML-DSA-65 e vinculado criptograficamente a um
+/// [`AacaEvidenceBinding`] e ao digest canônico do [`WorkerExecutionRecord`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AacaBoundAfirReceipt {
+    pub receipt: AfirReceipt,
+    pub worker_record_digest: [u8; 32],
+    pub aaca_binding: AacaEvidenceBinding,
+}
+
+/// Erros fail-closed na emissão ou verificação de recibos AFiR vinculados a evidências AACA.
+#[derive(thiserror::Error, Debug)]
+pub enum AacaReceiptError {
+    #[error("FAIL_CLOSED: erro ao enquadrar recibo AFiR: {0}")]
+    Receipt(#[from] ReceiptError),
+    #[error("FAIL_CLOSED: falha na verificação criptográfica AFiR: {0}")]
+    Verification(#[from] VerificationError),
+    #[error("FAIL_CLOSED: artifact_hash zerado no vínculo AACA")]
+    ZeroArtifactHash,
+    #[error("FAIL_CLOSED: property_id vazio na prova formal AACA (Seam S2)")]
+    EmptyPropertyId,
+    #[error("FAIL_CLOSED: assumptions_digest zerado na prova formal AACA (Seam S2)")]
+    ZeroAssumptionsDigest,
+    #[error("FAIL_CLOSED: proof_digest zerado na prova formal AACA (Seam S2)")]
+    ZeroProofDigest,
+    #[error(
+        "FAIL_CLOSED: estado epistêmico FORMALLY_VERIFIED/PRODUCTION_CONTAINED exige formal_proof verificado (Seam S4 / AACA-I9)"
+    )]
+    MissingFormalProofForFormallyVerified,
+    #[error(
+        "FAIL_CLOSED: artifact_hash da prova formal diverge do artifact_hash do vínculo AACA (esperado {expected}, obtido {actual})"
+    )]
+    FormalProofArtifactHashMismatch { expected: String, actual: String },
+    #[error("FAIL_CLOSED: prova formal '{property_id}' contaminada por sorry (Seam S2 / AACA-I9)")]
+    TaintedFormalProofSorry { property_id: String },
+    #[error("FAIL_CLOSED: inference_root do recibo AFiR não corresponde ao binding AACA")]
+    BindingMismatch,
+}
+
+/// Valida fail-closed um [`AacaEvidenceBinding`] antes de emitir ou aceitar um recibo AFiR.
+pub fn validate_aaca_evidence_binding(
+    binding: &AacaEvidenceBinding,
+) -> Result<(), AacaReceiptError> {
+    if binding.artifact_hash == [0u8; 32] {
+        return Err(AacaReceiptError::ZeroArtifactHash);
+    }
+
+    match &binding.formal_proof {
+        Some(proof) => {
+            if proof.property_id.trim().is_empty() {
+                return Err(AacaReceiptError::EmptyPropertyId);
+            }
+            if proof.assumptions_digest == [0u8; 32] {
+                return Err(AacaReceiptError::ZeroAssumptionsDigest);
+            }
+            if proof.proof_digest == [0u8; 32] {
+                return Err(AacaReceiptError::ZeroProofDigest);
+            }
+            if proof.contains_sorry {
+                return Err(AacaReceiptError::TaintedFormalProofSorry {
+                    property_id: proof.property_id.clone(),
+                });
+            }
+            if proof.artifact_hash != binding.artifact_hash {
+                return Err(AacaReceiptError::FormalProofArtifactHashMismatch {
+                    expected: hex::encode(binding.artifact_hash),
+                    actual: hex::encode(proof.artifact_hash),
+                });
+            }
+        }
+        None if binding.epistemic_state.requires_formal_proof() => {
+            return Err(AacaReceiptError::MissingFormalProofForFormallyVerified);
+        }
+        None => {}
+    }
+
+    Ok(())
+}
+
+/// Calcula o `inference_root` canônico (domínio `AFIR:AACA:ROOT:v1\0`) que vincula
+/// `worker_record_digest` e [`AacaEvidenceBinding`] no payload assinado por ML-DSA-65.
+pub fn compute_aaca_inference_root(
+    worker_record_digest: &[u8; 32],
+    binding: &AacaEvidenceBinding,
+) -> Digest32 {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(AFIR_AACA_ROOT_DOMAIN);
+    hasher.update(worker_record_digest);
+    hasher.update(&binding.artifact_hash);
+
+    let state_tag: u8 = match binding.epistemic_state {
+        AacaEpistemicState::Hypothesis => 1,
+        AacaEpistemicState::EmpiricallyTested => 2,
+        AacaEpistemicState::CalibratedUnderShift => 3,
+        AacaEpistemicState::FormallyVerified => 4,
+        AacaEpistemicState::ProductionContained => 5,
+    };
+    hasher.update(&[state_tag]);
+
+    match &binding.formal_proof {
+        Some(proof) => {
+            hasher.update(&[1u8]);
+            let trimmed_prop = proof.property_id.trim();
+            hasher.update(&(trimmed_prop.len() as u32).to_be_bytes());
+            hasher.update(trimmed_prop.as_bytes());
+            hasher.update(&proof.assumptions_digest);
+            hasher.update(&proof.artifact_hash);
+            hasher.update(&proof.proof_digest);
+            hasher.update(&[u8::from(proof.contains_sorry)]);
+        }
+        None => {
+            hasher.update(&[0u8]);
+        }
+    }
+
+    Digest32(*hasher.finalize().as_bytes())
+}
+
+impl AfirSigner {
+    /// Emite um recibo AFiR ML-DSA-65 vinculado ao [`WorkerExecutionRecord`] e ao
+    /// [`AacaEvidenceBinding`], falhando fechado se violar Seam S2 ou Seam S4 (`AACA-I9`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue_aaca_bound_receipt(
+        &self,
+        session_id: &str,
+        sequence_number: u64,
+        timestamp: u64,
+        nonce: [u8; 16],
+        model_weights_cid: &str,
+        worker_record: &WorkerExecutionRecord,
+        aaca_binding: &AacaEvidenceBinding,
+    ) -> Result<AacaBoundAfirReceipt, AacaReceiptError> {
+        validate_aaca_evidence_binding(aaca_binding)?;
+
+        let worker_record_digest = *blake3::hash(&worker_record.canonical_bytes()).as_bytes();
+        let inference_root = compute_aaca_inference_root(&worker_record_digest, aaca_binding);
+        let receipt = self.issue_receipt(
+            session_id,
+            sequence_number,
+            timestamp,
+            nonce,
+            model_weights_cid,
+            Digest32(worker_record.input_digest.0),
+            Digest32(worker_record.output_digest.0),
+            inference_root,
+        )?;
+
+        Ok(AacaBoundAfirReceipt {
+            receipt,
+            worker_record_digest,
+            aaca_binding: aaca_binding.clone(),
+        })
+    }
+}
+
+impl AfirVerifier {
+    /// Verifica offline a assinatura ML-DSA-65 do recibo AFiR, a validade fail-closed do
+    /// [`AacaEvidenceBinding`] e a correspondência exata do `inference_root`.
+    pub fn verify_aaca_bound_receipt(
+        bound: &AacaBoundAfirReceipt,
+        trusted_keys: &[MlDsa65PublicKey],
+    ) -> Result<(), AacaReceiptError> {
+        Self::verify_offline(&bound.receipt, trusted_keys)?;
+        validate_aaca_evidence_binding(&bound.aaca_binding)?;
+        let expected_root =
+            compute_aaca_inference_root(&bound.worker_record_digest, &bound.aaca_binding);
+        if bound.receipt.inference_root != expected_root {
+            return Err(AacaReceiptError::BindingMismatch);
+        }
+        Ok(())
+    }
+}

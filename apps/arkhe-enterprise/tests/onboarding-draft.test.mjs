@@ -4,15 +4,20 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  MAX_REPRESENTATION_CERT_PEM_BYTES,
   ONBOARDING_DRAFT_STORAGE_KEY,
+  REPRESENTATION_ERROR_FALLBACK,
   canJumpToOnboardingStep,
   clearOnboardingDraft,
   formatAttachmentSize,
   formatAttachmentSummary,
+  formatRepresentationError,
   isPreviewExpired,
   loadOnboardingDraft,
+  readPemFileDraft,
   resolveRestoredStep,
   saveOnboardingDraft,
+  validatePemChainDraft,
 } from '../lib/onboarding-draft.ts';
 import {
   evaluateOnboardingReadiness,
@@ -532,4 +537,119 @@ test('UI de onboarding e representação conecta stepper clicável e controles d
   assert.match(representationSource, /event\.target\.value = ''/);
   assert.match(representationSource, /resetFileInputs\(\)/);
   assert.match(representationSource, /Remover/);
+});
+
+test('readPemFileDraft rejeita arquivo vazio ou acima de 64 KiB sem invocar file.text() e enterprise-representation usa formatRepresentationError', async () => {
+  const oversizedFile = {
+    name: 'grande.pem',
+    size: MAX_REPRESENTATION_CERT_PEM_BYTES + 1,
+    async text() {
+      assert.fail('file.text() não deve ser chamado para arquivo acima de 64 KiB');
+    },
+  };
+  const oversizedDraft = await readPemFileDraft(oversizedFile);
+  assert.deepEqual(oversizedDraft, {
+    name: 'grande.pem',
+    sizeBytes: MAX_REPRESENTATION_CERT_PEM_BYTES + 1,
+    pem: '',
+  });
+  const oversizedValidation = validatePemChainDraft({
+    leaf: oversizedDraft,
+    intermediates: [],
+  });
+  assert.equal(oversizedValidation.ready, false);
+  assert.equal(oversizedValidation.status, 'invalid');
+  assert.ok(
+    oversizedValidation.errors.includes(
+      'O certificado ICP-Brasil PEM deve ter entre 1 byte e 64 KiB.',
+    ),
+  );
+
+  const emptyFile = {
+    name: 'vazio.pem',
+    size: 0,
+    async text() {
+      assert.fail('file.text() não deve ser chamado para arquivo vazio');
+    },
+  };
+  const emptyDraft = await readPemFileDraft(emptyFile);
+  assert.deepEqual(emptyDraft, {
+    name: 'vazio.pem',
+    sizeBytes: 0,
+    pem: '',
+  });
+  const emptyValidation = validatePemChainDraft({
+    leaf: emptyDraft,
+    intermediates: [],
+  });
+  assert.equal(emptyValidation.ready, false);
+  assert.ok(
+    emptyValidation.errors.includes(
+      'O certificado ICP-Brasil PEM deve ter entre 1 byte e 64 KiB.',
+    ),
+  );
+
+  const nanSizeDraft = await readPemFileDraft({
+    name: 'invalido.pem',
+    size: Number.NaN,
+    async text() {
+      assert.fail('file.text() não deve ser chamado para tamanho não finito');
+    },
+  });
+  assert.equal(nanSizeDraft.pem, '');
+
+  const validPem = '-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----';
+  let readCalls = 0;
+  const validDraft = await readPemFileDraft({
+    name: 'titular.pem',
+    size: validPem.length,
+    async text() {
+      readCalls += 1;
+      return validPem;
+    },
+  });
+  assert.equal(readCalls, 1);
+  assert.deepEqual(validDraft, {
+    name: 'titular.pem',
+    sizeBytes: validPem.length,
+    pem: validPem,
+  });
+
+  const failingReadDraft = await readPemFileDraft({
+    name: 'erro-leitura.pem',
+    size: 128,
+    async text() {
+      throw new Error('Falha de I/O');
+    },
+  });
+  assert.deepEqual(failingReadDraft, {
+    name: 'erro-leitura.pem',
+    sizeBytes: 128,
+    pem: '',
+  });
+
+  assert.equal(formatRepresentationError(new Error('Erro específico')), 'Erro específico');
+  assert.equal(formatRepresentationError(new Error('   ')), REPRESENTATION_ERROR_FALLBACK);
+  assert.equal(formatRepresentationError('Falha textual'), 'Falha textual');
+  assert.equal(formatRepresentationError('   '), REPRESENTATION_ERROR_FALLBACK);
+  assert.equal(formatRepresentationError(null), REPRESENTATION_ERROR_FALLBACK);
+  assert.equal(formatRepresentationError(undefined), REPRESENTATION_ERROR_FALLBACK);
+  assert.equal(formatRepresentationError({ code: 500 }), REPRESENTATION_ERROR_FALLBACK);
+
+  const representationSource = readFileSync(
+    join(root, 'components/enterprise-representation.tsx'),
+    'utf8',
+  );
+  assert.match(
+    representationSource,
+    /import\s*\{[\s\S]*\breadPemFileDraft\b[\s\S]*\}\s*from\s*'@\/lib\/onboarding-draft'/,
+  );
+  assert.match(
+    representationSource,
+    /import\s*\{[\s\S]*\bformatRepresentationError\b[\s\S]*\}\s*from\s*'@\/lib\/onboarding-draft'/,
+  );
+  assert.doesNotMatch(representationSource, /function\s+readPemFileDraft\b/);
+  assert.doesNotMatch(representationSource, /\(failure\s+as\s+Error\)\.message/);
+  assert.match(representationSource, /formatRepresentationError\(failure\)/);
+  assert.doesNotMatch(representationSource, /intermediateFiles\.map\(readPemFileDraft\)/);
 });

@@ -10,6 +10,7 @@
 
 #![deny(unsafe_code)]
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
 pub use arkhe_core::{
@@ -33,6 +34,9 @@ type HmacSha256 = Hmac<Sha256>;
 
 /// Timeout padrão aplicado às chamadas HTTP do `ArkheRuntimeClient`.
 pub const DEFAULT_CLIENT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Limite máximo (em bytes) aceito ao ler corpos de resposta HTTP do `arkhe-runtime` (2 MiB).
+pub const MAX_RUNTIME_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Validade padrão (em segundos) para tokens delegados HMAC-SHA256.
 pub const DEFAULT_DELEGATED_TOKEN_TTL_SECS: i64 = 60;
@@ -73,6 +77,67 @@ pub const CANONICAL_OBJECT_KINDS: [&str; 5] = [
     "CalibrationOutcome",
     "CalibrationReport",
 ];
+
+/// Valida uma URL de endpoint do `arkhe-runtime` ou de troca de tokens contra vetores de SSRF.
+///
+/// Regras fail-closed:
+/// - Exige esquema `https://` ou loopback estrito (`http://127.0.0.1`, `http://localhost`, `http://[::1]`).
+/// - Rejeita `userinfo` embutido (`user:pass@` ou `user@`).
+/// - Rejeita hosts link-local e de metadados em nuvem (`169.254.0.0/16`, `fe80::/10`,
+///   `::ffff:169.254.0.0/112`, `metadata.google.internal`, `metadata.goog`).
+pub fn validate_runtime_url(raw: &str) -> Result<String, RuntimeClientError> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(RuntimeClientError::InvalidBaseUrl);
+    }
+    let parsed = reqwest::Url::parse(trimmed).map_err(|_| RuntimeClientError::InvalidBaseUrl)?;
+    if parsed.cannot_be_a_base() || !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(RuntimeClientError::InvalidBaseUrl);
+    }
+    let host_raw = parsed
+        .host_str()
+        .ok_or(RuntimeClientError::InvalidBaseUrl)?;
+    let host_unbracketed = host_raw
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host_raw);
+
+    let is_strict_loopback = if let Ok(ip) = host_unbracketed.parse::<IpAddr>() {
+        match ip {
+            IpAddr::V4(v4) => {
+                if v4.is_link_local() {
+                    return Err(RuntimeClientError::InvalidBaseUrl);
+                }
+                v4 == Ipv4Addr::LOCALHOST
+            }
+            IpAddr::V6(v6) => {
+                let is_v6_link_local = (v6.segments()[0] & 0xffc0) == 0xfe80;
+                let is_v4_mapped_link_local =
+                    v6.to_ipv4_mapped().is_some_and(|v4| v4.is_link_local());
+                if is_v6_link_local || is_v4_mapped_link_local {
+                    return Err(RuntimeClientError::InvalidBaseUrl);
+                }
+                v6 == Ipv6Addr::LOCALHOST
+            }
+        }
+    } else {
+        let domain = host_unbracketed.trim_end_matches('.').to_ascii_lowercase();
+        if domain.is_empty()
+            || domain == "metadata.google.internal"
+            || domain.ends_with(".metadata.google.internal")
+            || domain == "metadata.goog"
+        {
+            return Err(RuntimeClientError::InvalidBaseUrl);
+        }
+        domain == "localhost"
+    };
+
+    match parsed.scheme() {
+        "https" => Ok(trimmed.to_owned()),
+        "http" if is_strict_loopback => Ok(trimmed.to_owned()),
+        _ => Err(RuntimeClientError::InvalidBaseUrl),
+    }
+}
 
 /// Valida se `kind` é um dos cinco tipos CamelCase aceitos pelo `arkhe-runtime`.
 pub fn validate_object_kind(kind: &str) -> Result<&'static str, RuntimeClientError> {
@@ -305,15 +370,11 @@ impl RuntimeCredentialProvider {
         exchange_url: impl Into<String>,
         scope: impl Into<String>,
     ) -> Result<Self, RuntimeClientError> {
-        let exchange_url = exchange_url.into().trim().trim_end_matches('/').to_owned();
-        if exchange_url.is_empty() {
-            return Err(RuntimeClientError::CredentialError(
-                "ARKHE_RUNTIME_TOKEN_EXCHANGE_URL não pode ser vazia".into(),
-            ));
-        }
+        let exchange_url = validate_runtime_url(&exchange_url.into())?;
         let http = reqwest::Client::builder()
             .connect_timeout(DEFAULT_CLIENT_TIMEOUT.min(Duration::from_secs(5)))
             .timeout(DEFAULT_CLIENT_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|source| RuntimeClientError::Transport {
                 url: exchange_url.clone(),
@@ -400,15 +461,14 @@ impl RuntimeCredentialProvider {
                     ));
                 }
                 if !status.is_success() {
-                    let body = resp.text().await.unwrap_or_default();
+                    let body = read_error_body_bounded(resp).await;
                     return Err(RuntimeClientError::HttpStatus {
                         status: status.as_u16(),
                         body,
                     });
                 }
-                let exchanged: TokenExchangeResponse = resp
-                    .json()
-                    .await
+                let bytes = read_response_bytes_bounded(resp, MAX_RUNTIME_RESPONSE_BYTES).await?;
+                let exchanged: TokenExchangeResponse = serde_json::from_slice(&bytes)
                     .map_err(|e| RuntimeClientError::InvalidResponse(e.to_string()))?;
                 if exchanged.access_token.trim().is_empty() {
                     return Err(RuntimeClientError::Unauthorized(
@@ -1203,12 +1263,9 @@ impl ArkheRuntimeClient {
         default_actor: impl Into<String>,
         http: reqwest::Client,
     ) -> Result<Self, RuntimeClientError> {
-        let trimmed = base_url.into().trim().trim_end_matches('/').to_string();
-        if trimmed.is_empty() {
-            return Err(RuntimeClientError::InvalidBaseUrl);
-        }
+        let base_url = validate_runtime_url(&base_url.into())?;
         Ok(Self {
-            base_url: trimmed,
+            base_url,
             credentials,
             default_actor: default_actor.into(),
             http,
@@ -1427,16 +1484,13 @@ impl ArkheRuntimeClient {
             })?;
         let status = resp.status();
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_error_body_bounded(resp).await;
             return Err(RuntimeClientError::HttpStatus {
                 status: status.as_u16(),
                 body,
             });
         }
-        resp.bytes()
-            .await
-            .map(|b| b.to_vec())
-            .map_err(|e| RuntimeClientError::InvalidResponse(e.to_string()))
+        read_response_bytes_bounded(resp, MAX_RUNTIME_RESPONSE_BYTES).await
     }
 
     /// Valida `kind` contra os 5 tipos CamelCase canônicos e retorna os bytes canônicos do objeto.
@@ -1531,6 +1585,7 @@ fn build_http_client(timeout: Duration) -> Result<reqwest::Client, RuntimeClient
     reqwest::Client::builder()
         .connect_timeout(timeout.min(Duration::from_secs(5)))
         .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|source| RuntimeClientError::Transport {
             url: "client-builder".into(),
@@ -1538,19 +1593,58 @@ fn build_http_client(timeout: Duration) -> Result<reqwest::Client, RuntimeClient
         })
 }
 
+async fn read_response_bytes_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, RuntimeClientError> {
+    if let Some(content_length) = resp.content_length() {
+        if content_length > max_bytes as u64 {
+            return Err(RuntimeClientError::InvalidResponse(format!(
+                "resposta HTTP excede o limite máximo permitido de {max_bytes} bytes (Content-Length: {content_length})"
+            )));
+        }
+    }
+    let initial_cap = resp
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map(|len| len.min(max_bytes).min(64 * 1024))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| RuntimeClientError::InvalidResponse(e.to_string()))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(RuntimeClientError::InvalidResponse(format!(
+                "resposta HTTP excede o limite máximo permitido de {max_bytes} bytes"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+async fn read_error_body_bounded(resp: reqwest::Response) -> String {
+    match read_response_bytes_bounded(resp, MAX_RUNTIME_RESPONSE_BYTES).await {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(err) => err.to_string(),
+    }
+}
+
 async fn parse_json_response<T: serde::de::DeserializeOwned>(
     resp: reqwest::Response,
 ) -> Result<T, RuntimeClientError> {
     let status = resp.status();
     if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
+        let body = read_error_body_bounded(resp).await;
         return Err(RuntimeClientError::HttpStatus {
             status: status.as_u16(),
             body,
         });
     }
-    resp.json::<T>()
-        .await
+    let bytes = read_response_bytes_bounded(resp, MAX_RUNTIME_RESPONSE_BYTES).await?;
+    serde_json::from_slice::<T>(&bytes)
         .map_err(|e| RuntimeClientError::InvalidResponse(e.to_string()))
 }
 
@@ -1697,10 +1791,81 @@ mod tests {
         assert!(validate_object_kind("../WorkIntent").is_err());
     }
 
+    #[test]
+    fn validate_runtime_url_enforces_https_loopback_no_userinfo_and_blocks_metadata() {
+        assert_eq!(
+            validate_runtime_url("https://runtime.arkhe.internal/").unwrap(),
+            "https://runtime.arkhe.internal"
+        );
+        assert_eq!(
+            validate_runtime_url("http://127.0.0.1:8080/").unwrap(),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            validate_runtime_url("http://localhost:8080").unwrap(),
+            "http://localhost:8080"
+        );
+        assert_eq!(
+            validate_runtime_url("http://[::1]:8080").unwrap(),
+            "http://[::1]:8080"
+        );
+
+        for rejected in [
+            "",
+            "   ",
+            "http://example.com",
+            "http://127.0.0.2:8080",
+            "http://0.0.0.0:8080",
+            "ftp://runtime.arkhe.internal",
+            "https://169.254.169.254/latest/meta-data",
+            "http://169.254.169.254/latest/meta-data",
+            "https://[fe80::1]:8443",
+            "https://[::ffff:169.254.169.254]",
+            "https://metadata.google.internal/computeMetadata/v1",
+            "https://user:pass@runtime.arkhe.internal",
+            "https://user@runtime.arkhe.internal",
+            "http://user:pass@127.0.0.1:8080",
+        ] {
+            assert!(
+                matches!(
+                    validate_runtime_url(rejected),
+                    Err(RuntimeClientError::InvalidBaseUrl)
+                ),
+                "esperado InvalidBaseUrl para URL rejeitada: {rejected}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn client_calls_work_evidence_and_objects_endpoints() {
+        use axum::http::header::LOCATION;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        // Casos negativos de validação de URL (esquema, metadados e userinfo).
+        for bad_url in [
+            "http://example.com",
+            "https://169.254.169.254",
+            "https://[fe80::1]",
+            "https://metadata.google.internal",
+            "https://user:pass@host",
+        ] {
+            assert!(
+                ArkheRuntimeClient::new(bad_url, Some("secret-token".into())).is_err(),
+                "ArkheRuntimeClient::new deve rejeitar URL insegura: {bad_url}"
+            );
+            assert!(
+                RuntimeCredentialProvider::token_exchange(bad_url).is_err(),
+                "RuntimeCredentialProvider::token_exchange deve rejeitar URL insegura: {bad_url}"
+            );
+        }
+
         let expected_digest = Digest32::blake3(b"test", b"envelope");
         let expected_hex = expected_digest.to_hex();
+        let redirect_digest = Digest32::blake3(b"test", b"redirect").to_hex();
+        let oversized_digest = Digest32::blake3(b"test", b"oversized").to_hex();
         let envelope = EvidenceEnvelope {
             record_hash: expected_digest,
             kind: "work-authorization".into(),
@@ -1711,6 +1876,35 @@ mod tests {
         };
         let env_clone = envelope.clone();
         let expected_hex_clone = expected_hex.clone();
+
+        // Servidor secundário de destino para validar que HTTP 302 não é seguido nem vaza Authorization.
+        let redirect_target_hit = Arc::new(AtomicBool::new(false));
+        let redirect_auth_leaked = Arc::new(AtomicBool::new(false));
+        let hit_flag = redirect_target_hit.clone();
+        let leak_flag = redirect_auth_leaked.clone();
+        let target_app = Router::new().route(
+            "/stolen",
+            get(move |headers: HeaderMap| {
+                let hit_flag = hit_flag.clone();
+                let leak_flag = leak_flag.clone();
+                async move {
+                    hit_flag.store(true, Ordering::SeqCst);
+                    if headers.contains_key("authorization") {
+                        leak_flag.store(true, Ordering::SeqCst);
+                    }
+                    Json(serde_json::json!({"leaked": true}))
+                }
+            }),
+        );
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_server = tokio::spawn(async move {
+            let _ = axum::serve(target_listener, target_app).await;
+        });
+        let redirect_location = format!("http://{target_addr}/stolen");
+        let redirect_digest_route = redirect_digest.clone();
+        let oversized_digest_route = oversized_digest.clone();
+        let oversized_obj_digest_route = oversized_digest.clone();
 
         let app = Router::new()
             .route(
@@ -1749,12 +1943,45 @@ mod tests {
             )
             .route(
                 "/v1/evidence/{digest}",
-                get(move |Path(_digest): Path<String>| async move { Json(env_clone.clone()) }),
+                get(move |Path(digest): Path<String>| {
+                    let env_clone = env_clone.clone();
+                    let redirect_location = redirect_location.clone();
+                    let redirect_digest_route = redirect_digest_route.clone();
+                    let oversized_digest_route = oversized_digest_route.clone();
+                    async move {
+                        if digest == redirect_digest_route {
+                            return (
+                                StatusCode::FOUND,
+                                [(LOCATION, redirect_location)],
+                                String::new(),
+                            );
+                        }
+                        if digest == oversized_digest_route {
+                            let huge = "x".repeat(MAX_RUNTIME_RESPONSE_BYTES + 1024);
+                            return (
+                                StatusCode::OK,
+                                [(LOCATION, String::new())],
+                                format!("{{\"padding\":\"{huge}\"}}"),
+                            );
+                        }
+                        (
+                            StatusCode::OK,
+                            [(LOCATION, String::new())],
+                            serde_json::to_string(&env_clone).unwrap(),
+                        )
+                    }
+                }),
             )
             .route(
                 "/v1/objects/{kind}/{digest}",
-                get(|Path((kind, _digest)): Path<(String, String)>| async move {
-                    format!("canonical:{kind}").into_bytes()
+                get(move |Path((kind, digest)): Path<(String, String)>| {
+                    let oversized_obj_digest_route = oversized_obj_digest_route.clone();
+                    async move {
+                        if digest == oversized_obj_digest_route {
+                            return vec![b'A'; MAX_RUNTIME_RESPONSE_BYTES + 1];
+                        }
+                        format!("canonical:{kind}").into_bytes()
+                    }
                 }),
             )
             .route(
@@ -1809,7 +2036,47 @@ mod tests {
         assert!(acal_snap.schema_active);
         assert_eq!(acal_snap.monitoring_authority, "observational_only");
 
+        // HTTP 302 deve ser bloqueado sem seguir redirecionamento nem enviar Authorization ao destino.
+        let redirect_err = client
+            .get_evidence(&redirect_digest)
+            .await
+            .expect_err("HTTP 302 deve ser rejeitado por Policy::none()");
+        assert!(
+            matches!(
+                redirect_err,
+                RuntimeClientError::HttpStatus { status: 302, .. }
+            ),
+            "esperado HttpStatus 302 ao bloquear redirect, obtido {redirect_err:?}"
+        );
+        assert!(
+            !redirect_target_hit.load(Ordering::SeqCst),
+            "servidor de destino do redirect 302 não pode ser contatado"
+        );
+        assert!(
+            !redirect_auth_leaked.load(Ordering::SeqCst),
+            "header Authorization não pode vazar em redirect 302"
+        );
+
+        // Respostas maiores que 2 MiB devem ser rejeitadas com InvalidResponse.
+        let huge_json_err = client
+            .get_evidence(&oversized_digest)
+            .await
+            .expect_err("resposta JSON > 2 MiB deve ser rejeitada");
+        assert!(
+            matches!(huge_json_err, RuntimeClientError::InvalidResponse(ref msg) if msg.contains("limite máximo")),
+            "esperado InvalidResponse por excesso de tamanho, obtido {huge_json_err:?}"
+        );
+        let huge_obj_err = client
+            .get_object("WorkIntent", &oversized_digest)
+            .await
+            .expect_err("resposta binária > 2 MiB deve ser rejeitada");
+        assert!(
+            matches!(huge_obj_err, RuntimeClientError::InvalidResponse(ref msg) if msg.contains("limite máximo")),
+            "esperado InvalidResponse por excesso de tamanho no objeto, obtido {huge_obj_err:?}"
+        );
+
         server.abort();
+        target_server.abort();
     }
 
     #[tokio::test]
@@ -1964,10 +2231,30 @@ mod tests {
 
     #[tokio::test]
     async fn client_calls_simple_handoff_and_federated_with_delegated_hmac_auth() {
+        use axum::http::header::LOCATION;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
         let delegation_key = b"delegation-secret-key-for-runtime-sdk".to_vec();
         let key_simple = delegation_key.clone();
         let key_handoff = delegation_key.clone();
         let key_fed = delegation_key.clone();
+
+        // Casos negativos: rejeição de URLs inseguras/metadados/userinfo com credenciais delegadas.
+        for bad_url in [
+            "http://example.com",
+            "https://169.254.169.254",
+            "https://user:pass@host",
+        ] {
+            let bad_creds =
+                RuntimeCredentialProvider::signed_delegation(delegation_key.clone()).unwrap();
+            assert!(
+                ArkheRuntimeClient::with_credentials(bad_url, bad_creds, "tui-operator").is_err(),
+                "with_credentials deve rejeitar URL insegura: {bad_url}"
+            );
+        }
 
         let verify_hdr = |headers: &HeaderMap, key: &[u8], expected_actor: &str| -> bool {
             let Some(tok) = headers
@@ -1982,25 +2269,93 @@ mod tests {
                 .unwrap_or(false)
         };
 
+        let redirect_target_hit = Arc::new(AtomicBool::new(false));
+        let redirect_auth_leaked = Arc::new(AtomicBool::new(false));
+        let hit_post = redirect_target_hit.clone();
+        let leak_post = redirect_auth_leaked.clone();
+        let hit_get = redirect_target_hit.clone();
+        let leak_get = redirect_auth_leaked.clone();
+        let target_app = Router::new().route(
+            "/sink",
+            post(move |headers: HeaderMap| {
+                let hit_flag = hit_post.clone();
+                let leak_flag = leak_post.clone();
+                async move {
+                    hit_flag.store(true, Ordering::SeqCst);
+                    if headers.contains_key("authorization") {
+                        leak_flag.store(true, Ordering::SeqCst);
+                    }
+                    Json(serde_json::json!({"record_hash": "00".repeat(32)}))
+                }
+            })
+            .get(move |headers: HeaderMap| {
+                let hit_flag = hit_get.clone();
+                let leak_flag = leak_get.clone();
+                async move {
+                    hit_flag.store(true, Ordering::SeqCst);
+                    if headers.contains_key("authorization") {
+                        leak_flag.store(true, Ordering::SeqCst);
+                    }
+                    Json(serde_json::json!({"record_hash": "00".repeat(32)}))
+                }
+            }),
+        );
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_server = tokio::spawn(async move {
+            let _ = axum::serve(target_listener, target_app).await;
+        });
+        let redirect_location = format!("http://{target_addr}/sink");
+        let redirect_location_simple = redirect_location.clone();
+        let redirect_target_hit_check = redirect_target_hit;
+        let redirect_auth_leaked_check = redirect_auth_leaked;
+
         let app = Router::new()
             .route(
                 "/v1/work/simple",
                 post(
-                    move |headers: HeaderMap, Json(req): Json<SimpleWorkRequest>| async move {
-                        if !verify_hdr(&headers, &key_simple, "tui-operator") {
-                            return (
-                                StatusCode::UNAUTHORIZED,
-                                Json(serde_json::json!({"error": "unauth"})),
-                            );
+                    move |headers: HeaderMap, Json(req): Json<SimpleWorkRequest>| {
+                        let key_simple = key_simple.clone();
+                        let redirect_location_simple = redirect_location_simple.clone();
+                        async move {
+                            if !verify_hdr(&headers, &key_simple, "tui-operator") {
+                                return (
+                                    StatusCode::UNAUTHORIZED,
+                                    [(LOCATION, String::new())],
+                                    serde_json::json!({"error": "unauth"}).to_string(),
+                                );
+                            }
+                            if req.prompt == "__trigger_redirect_302__" {
+                                return (
+                                    StatusCode::FOUND,
+                                    [(LOCATION, redirect_location_simple)],
+                                    String::new(),
+                                );
+                            }
+                            if req.prompt == "__trigger_oversized__" {
+                                let huge = "z".repeat(MAX_RUNTIME_RESPONSE_BYTES + 1024);
+                                return (
+                                    StatusCode::OK,
+                                    [(LOCATION, String::new())],
+                                    serde_json::json!({
+                                        "record_hash": "aa".repeat(32),
+                                        "formal_verdict": "OK",
+                                        "output": huge,
+                                    })
+                                    .to_string(),
+                                );
+                            }
+                            (
+                                StatusCode::OK,
+                                [(LOCATION, String::new())],
+                                serde_json::json!({
+                                    "record_hash": "aa".repeat(32),
+                                    "formal_verdict": "OK",
+                                    "output": format!("ack:{}", req.prompt),
+                                })
+                                .to_string(),
+                            )
                         }
-                        (
-                            StatusCode::OK,
-                            Json(serde_json::json!({
-                                "record_hash": "aa".repeat(32),
-                                "formal_verdict": "OK",
-                                "output": format!("ack:{}", req.prompt),
-                            })),
-                        )
                     },
                 ),
             )
@@ -2076,6 +2431,55 @@ mod tests {
             .unwrap();
         assert_eq!(simple.output.as_deref(), Some("ack:verificar status"));
 
+        // HTTP 302 com credencial delegada HMAC não deve seguir redirect nem vazar Authorization.
+        let redirect_err = client
+            .submit_simple_work(&SimpleWorkRequest {
+                prompt: "__trigger_redirect_302__".into(),
+                capability: "simulate".into(),
+                trust_anchor: None,
+                telemetry: None,
+                telemetry_attestation: None,
+                worker_record: None,
+                review_decision: None,
+                human_review: None,
+            })
+            .await
+            .expect_err("HTTP 302 com auth delegada deve ser bloqueado");
+        assert!(
+            matches!(
+                redirect_err,
+                RuntimeClientError::HttpStatus { status: 302, .. }
+            ),
+            "esperado HttpStatus 302, obtido {redirect_err:?}"
+        );
+        assert!(
+            !redirect_target_hit_check.load(Ordering::SeqCst),
+            "destino do redirect 302 não pode ser contatado"
+        );
+        assert!(
+            !redirect_auth_leaked_check.load(Ordering::SeqCst),
+            "token delegado HMAC não pode vazar em redirect 302"
+        );
+
+        // Resposta > 2 MiB deve ser rejeitada antes de alocar ilimitadamente.
+        let oversized_err = client
+            .submit_simple_work(&SimpleWorkRequest {
+                prompt: "__trigger_oversized__".into(),
+                capability: "simulate".into(),
+                trust_anchor: None,
+                telemetry: None,
+                telemetry_attestation: None,
+                worker_record: None,
+                review_decision: None,
+                human_review: None,
+            })
+            .await
+            .expect_err("resposta > 2 MiB deve ser rejeitada");
+        assert!(
+            matches!(oversized_err, RuntimeClientError::InvalidResponse(ref msg) if msg.contains("limite máximo")),
+            "esperado InvalidResponse por excesso de tamanho, obtido {oversized_err:?}"
+        );
+
         let d1 = Digest32::blake3(b"eval", b"1");
         let d2 = Digest32::blake3(b"rollback", b"2");
         let handoff = client
@@ -2124,6 +2528,7 @@ mod tests {
         assert_eq!(fed["status"], "EXECUTED");
 
         server.abort();
+        target_server.abort();
     }
 
     #[tokio::test]

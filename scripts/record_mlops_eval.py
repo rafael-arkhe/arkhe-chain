@@ -29,12 +29,36 @@ ARKHE_RUNTIME_DIR = REPO_ROOT / "cognition" / "arkhe-runtime"
 if str(ARKHE_RUNTIME_DIR) not in sys.path:
     sys.path.insert(0, str(ARKHE_RUNTIME_DIR))
 
+from arkhe_runtime.aaca_algorithm_card import (  # noqa: E402
+    ALGORITHM_CARD_SCHEMA_VERSION,
+    AdmissionGateId,
+    AdversarialMechanismTest,
+    AlgorithmCardError,
+    AlgorithmCardV1,
+    AlgorithmFamily,
+    EpistemicState,
+    ImpossibilityBound,
+    ImpossibilityBoundKind,
+    validate_algorithm_card,
+    verify_claimed_epistemic_state,
+)
+from arkhe_runtime.aaca_calibration_conformal import (  # noqa: E402
+    BinningStrategy,
+    CalibrationConformalError,
+    CalibrationShiftEvidence,
+    ConformalMethod,
+    ConformalShiftSpec,
+    DeterministicCalibrationShiftEvaluator,
+    EceBinningSpec,
+    ShiftKind,
+)
 from arkhe_runtime.eval_receipt import (  # noqa: E402
     METRIC_SCALE_E6,
     EvaluationReceipt,
     EvaluationReceiptError,
     EvaluatorKeyRegistry,
     canonical_json_bytes,
+    sha256_canonical,
     verify_evaluation_receipt,
 )
 from arkhe_runtime.mlops_tracking import (  # noqa: E402
@@ -68,6 +92,9 @@ _ALLOWED_ENVELOPE_FIELDS: frozenset[str] = frozenset(
         "max_cost_per_request_usd",
         "baseline_latency_p99_ms",
         "baseline_refusal_rate",
+        "max_ece",
+        "min_conformal_coverage_under_shift",
+        "require_algorithm_card_digest",
         "schema_version",
     }
 )
@@ -151,6 +178,21 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Caminho opcional de saída para persistir o DriftCheckVerdict canônico em JSON.",
+    )
+    parser.add_argument(
+        "--algorithm-card-json",
+        type=Path,
+        default=None,
+        help="Caminho opcional de JSON de AlgorithmCardV1 validado via validate_algorithm_card.",
+    )
+    parser.add_argument(
+        "--calibration-evidence-json",
+        type=Path,
+        default=None,
+        help=(
+            "Caminho opcional de JSON de CalibrationShiftEvidence auditado "
+            "para ECE e cobertura conformal sob shift."
+        ),
     )
     parser.add_argument(
         "--tracking-uri",
@@ -312,6 +354,277 @@ def _load_receipt_payload(
     return receipt, wrapper_meta
 
 
+def _load_algorithm_card(card_path: Path) -> AlgorithmCardV1:
+    """Carrega e valida um `AlgorithmCardV1` JSON via `validate_algorithm_card`."""
+    raw = _read_json_object(card_path, label="algorithm_card")
+    raw_adv = raw.get("adversarial_test")
+    if not isinstance(raw_adv, Mapping):
+        raise AlgorithmCardError(
+            "Campo 'adversarial_test' deve ser um objeto JSON válido em AlgorithmCardV1.",
+            reason="invalid_adversarial_test",
+            invariant="AACA-I2",
+        )
+    raw_bound = raw.get("impossibility_bound")
+    if not isinstance(raw_bound, Mapping):
+        raise AlgorithmCardError(
+            "Campo 'impossibility_bound' deve ser um objeto JSON válido em AlgorithmCardV1.",
+            reason="invalid_impossibility_bound",
+            invariant="AACA-I3",
+        )
+    raw_failure_modes = raw.get("failure_modes")
+    if not isinstance(raw_failure_modes, list):
+        raise AlgorithmCardError(
+            "Campo 'failure_modes' deve ser lista de strings em AlgorithmCardV1.",
+            reason="missing_failure_modes",
+            invariant="AACA-I1",
+        )
+    raw_evidence = raw.get("evidence_digests", [])
+    if not isinstance(raw_evidence, list):
+        raise AlgorithmCardError(
+            "Campo 'evidence_digests' deve ser lista de digests SHA-256 em AlgorithmCardV1.",
+            reason="invalid_evidence_digests",
+            invariant="AACA-I9",
+        )
+
+    try:
+        family = AlgorithmFamily(raw.get("family"))
+    except ValueError as exc:
+        raise AlgorithmCardError(
+            f"family inválida em AlgorithmCardV1: {raw.get('family')!r}.",
+            reason="invalid_algorithm_family",
+            invariant="AACA-I1",
+        ) from exc
+
+    try:
+        admission_gate = AdmissionGateId(raw.get("admission_gate", AdmissionGateId.A_G0.value))
+    except ValueError as exc:
+        raise AlgorithmCardError(
+            f"admission_gate inválido em AlgorithmCardV1: {raw.get('admission_gate')!r}.",
+            reason="invalid_admission_gate",
+            invariant="AACA-I12",
+        ) from exc
+
+    try:
+        bound_kind = ImpossibilityBoundKind(raw_bound.get("kind"))
+    except ValueError as exc:
+        raise AlgorithmCardError(
+            f"impossibility_bound.kind inválido: {raw_bound.get('kind')!r}.",
+            reason="invalid_impossibility_bound_kind",
+            invariant="AACA-I3",
+        ) from exc
+
+    card = AlgorithmCardV1(
+        algorithm_id=raw.get("algorithm_id", ""),
+        family=family,
+        problem_class=raw.get("problem_class", ""),
+        inductive_bias=raw.get("inductive_bias", ""),
+        invariant_derivation=raw.get("invariant_derivation", ""),
+        failure_modes=tuple(raw_failure_modes),
+        adversarial_test=AdversarialMechanismTest(
+            test_name=raw_adv.get("test_name", ""),
+            mechanism_removed=raw_adv.get("mechanism_removed", ""),
+            expected_failure=raw_adv.get("expected_failure", ""),
+        ),
+        impossibility_bound=ImpossibilityBound(
+            kind=bound_kind,
+            statement=raw_bound.get("statement", ""),
+            sample_complexity_condition=raw_bound.get("sample_complexity_condition", ""),
+            min_samples_n=raw_bound.get("min_samples_n"),
+        ),
+        admission_gate=admission_gate,
+        name=raw.get("name", ""),
+        evidence_digests=tuple(raw_evidence),
+        formal_proof_digest=raw.get("formal_proof_digest"),
+        schema_version=raw.get("schema_version", ALGORITHM_CARD_SCHEMA_VERSION),
+    )
+    validate_algorithm_card(card)
+
+    if "epistemic_state" in raw and raw["epistemic_state"] is not None:
+        try:
+            claimed = EpistemicState(raw["epistemic_state"])
+        except ValueError as exc:
+            raise AlgorithmCardError(
+                f"epistemic_state inválido em AlgorithmCardV1: {raw['epistemic_state']!r}.",
+                reason="REJECTED_UNLABELED_CLAIM",
+                invariant="AACA-I9",
+            ) from exc
+        verify_claimed_epistemic_state(card, claimed)
+
+    return card
+
+
+def _parse_optional_float_tuple(value: Any, *, field_name: str) -> tuple[float, ...] | None:
+    if value is None:
+        return None
+    if isinstance(value, (str, bytes)) or not isinstance(value, list):
+        raise CalibrationConformalError(
+            f"Campo '{field_name}' deve ser lista numérica em CalibrationShiftEvidence.",
+            reason=f"invalid_{field_name}",
+            invariant="AACA-I11",
+        )
+    return tuple(value)
+
+
+def _load_and_audit_calibration_evidence(
+    evidence_path: Path,
+    *,
+    envelope: DriftEnvelope,
+) -> tuple[str, float, float]:
+    """Carrega `CalibrationShiftEvidence`, audita ECE e conformal sob shift e retorna digest + métricas."""
+    raw = _read_json_object(evidence_path, label="calibration_evidence")
+
+    raw_confidences = raw.get("confidences")
+    raw_outcomes = raw.get("outcomes")
+    if not isinstance(raw_confidences, list) or not isinstance(raw_outcomes, list):
+        raise CalibrationConformalError(
+            "CalibrationShiftEvidence exige listas 'confidences' e 'outcomes'.",
+            reason="invalid_ece_inputs",
+            invariant="AACA-I4",
+        )
+
+    raw_abstained = raw.get("abstained")
+    if raw_abstained is not None and not isinstance(raw_abstained, list):
+        raise CalibrationConformalError(
+            "Campo 'abstained' deve ser lista de booleanos em CalibrationShiftEvidence.",
+            reason="invalid_abstained",
+            invariant="AACA-I4",
+        )
+
+    raw_ece_spec = raw.get("ece_spec") or {}
+    if not isinstance(raw_ece_spec, Mapping):
+        raise CalibrationConformalError(
+            "Campo 'ece_spec' deve ser objeto JSON em CalibrationShiftEvidence.",
+            reason="invalid_ece_spec",
+            invariant="AACA-I4",
+        )
+    try:
+        strategy = BinningStrategy(raw_ece_spec.get("strategy", BinningStrategy.UNIFORM.value))
+    except ValueError as exc:
+        raise CalibrationConformalError(
+            f"Estratégia de binning inválida: {raw_ece_spec.get('strategy')!r}.",
+            reason="invalid_binning_strategy",
+            invariant="AACA-I4",
+        ) from exc
+
+    ece_spec = EceBinningSpec(
+        num_bins=raw_ece_spec.get("num_bins", 10),
+        strategy=strategy,
+        max_ece=raw_ece_spec.get(
+            "max_ece",
+            envelope.max_ece if envelope.max_ece is not None else 0.10,
+        ),
+        self_report_tolerance=raw_ece_spec.get("self_report_tolerance", 0.01),
+        min_samples=raw_ece_spec.get("min_samples", 5),
+    )
+
+    raw_conformal_spec = raw.get("conformal_spec") or {}
+    if not isinstance(raw_conformal_spec, Mapping):
+        raise CalibrationConformalError(
+            "Campo 'conformal_spec' deve ser objeto JSON em CalibrationShiftEvidence.",
+            reason="invalid_conformal_spec",
+            invariant="AACA-I11",
+        )
+    try:
+        conformal_method = ConformalMethod(
+            raw_conformal_spec.get("method", ConformalMethod.WEIGHTED.value)
+        )
+    except ValueError as exc:
+        raise CalibrationConformalError(
+            f"Método conformal inválido: {raw_conformal_spec.get('method')!r}.",
+            reason="invalid_conformal_method",
+            invariant="AACA-I11",
+        ) from exc
+    try:
+        shift_kind = ShiftKind(
+            raw_conformal_spec.get("shift_kind", ShiftKind.COVARIATE_SHIFT.value)
+        )
+    except ValueError as exc:
+        raise CalibrationConformalError(
+            f"Tipo de shift inválido: {raw_conformal_spec.get('shift_kind')!r}.",
+            reason="invalid_shift_kind",
+            invariant="AACA-I11",
+        ) from exc
+
+    conformal_spec = ConformalShiftSpec(
+        alpha=raw_conformal_spec.get("alpha", 0.10),
+        coverage_margin=raw_conformal_spec.get("coverage_margin", 0.02),
+        method=conformal_method,
+        shift_kind=shift_kind,
+        split_name=raw_conformal_spec.get("split_name", "held_out"),
+        min_calibration_samples=raw_conformal_spec.get("min_calibration_samples", 5),
+        min_eval_samples=raw_conformal_spec.get("min_eval_samples", 5),
+        max_weight_ratio=raw_conformal_spec.get("max_weight_ratio", 100.0),
+        require_comparable_baseline=raw_conformal_spec.get("require_comparable_baseline", True),
+        drift_envelope=envelope,
+    )
+
+    cal_scores = _parse_optional_float_tuple(
+        raw.get("calibration_nonconformity_scores", []),
+        field_name="calibration_nonconformity_scores",
+    )
+    eval_scores = _parse_optional_float_tuple(
+        raw.get("eval_nonconformity_scores", []),
+        field_name="eval_nonconformity_scores",
+    )
+    assert cal_scores is not None and eval_scores is not None
+
+    evidence = CalibrationShiftEvidence(
+        confidences=tuple(raw_confidences),
+        outcomes=tuple(raw_outcomes),
+        abstained=tuple(raw_abstained) if raw_abstained is not None else None,
+        ece_spec=ece_spec,
+        calibration_nonconformity_scores=cal_scores,
+        eval_nonconformity_scores=eval_scores,
+        calibration_likelihood_weights=_parse_optional_float_tuple(
+            raw.get("calibration_likelihood_weights"),
+            field_name="calibration_likelihood_weights",
+        ),
+        eval_likelihood_weights=_parse_optional_float_tuple(
+            raw.get("eval_likelihood_weights"),
+            field_name="eval_likelihood_weights",
+        ),
+        baseline_nonconformity_scores=_parse_optional_float_tuple(
+            raw.get("baseline_nonconformity_scores"),
+            field_name="baseline_nonconformity_scores",
+        ),
+        conformal_spec=conformal_spec,
+        observed_drift_psi=raw.get("observed_drift_psi"),
+    )
+
+    evaluator = DeterministicCalibrationShiftEvaluator()
+    ece_result = evaluator.audit_ece(
+        evidence.confidences,
+        evidence.outcomes,
+        abstained=evidence.abstained,
+        reported_ece=raw.get("reported_ece"),
+        spec=evidence.ece_spec,
+    )
+    if ece_result.self_report_rejected:
+        raise CalibrationConformalError(
+            "Divergência detectada entre ECE auto-relatado e ECE recalculado.",
+            reason="calibration_ece_self_report_divergence",
+            invariant="AACA-I4",
+        )
+
+    conformal_report = evaluator.evaluate_conformal_shift(
+        evidence.calibration_nonconformity_scores,
+        evidence.eval_nonconformity_scores,
+        spec=evidence.conformal_spec,
+        calibration_weights=evidence.calibration_likelihood_weights,
+        eval_weights=evidence.eval_likelihood_weights,
+        baseline_scores=evidence.baseline_nonconformity_scores,
+        observed_drift_psi=evidence.observed_drift_psi,
+    )
+
+    evidence_digest = sha256_canonical(
+        {
+            "ece_audit_digest": ece_result.audit_digest,
+            "conformal_report_digest": conformal_report.report_digest,
+        }
+    )
+    return evidence_digest, ece_result.computed_ece, conformal_report.empirical_coverage
+
+
 def load_drift_envelope(envelope_path: Path) -> DriftEnvelope:
     """Carrega e valida um `DriftEnvelope` JSON em modo fail-closed."""
     raw = _read_json_object(envelope_path, label="envelope")
@@ -337,6 +650,9 @@ def build_eval_run_record_from_receipt(
     model_version: str | None = None,
     extra_metrics: Mapping[str, float] | None = None,
     dvc_config_path: Path | None = None,
+    algorithm_card_digest: str | None = None,
+    calibration_shift_evidence_digest: str | None = None,
+    extra_artifact_digests: Mapping[str, str] | None = None,
 ) -> EvalRunRecord:
     """Converte `EvaluationReceipt` verificado em `EvalRunRecord` canônico."""
     if not isinstance(receipt, EvaluationReceipt):
@@ -381,6 +697,8 @@ def build_eval_run_record_from_receipt(
         "evaluation_receipt_sha256": receipt_hash,
         "parent_checkpoint_sha256": receipt.parent_digest,
     }
+    if extra_artifact_digests:
+        artifact_digests.update(extra_artifact_digests)
     tags: dict[str, str] = {
         "arkhe.cli_contract": CLI_CONTRACT_VERSION,
         "arkhe.evaluator_key_id": receipt.evaluator_key_id,
@@ -411,6 +729,8 @@ def build_eval_run_record_from_receipt(
         params=params,
         metrics=metrics,
         recorded_at=receipt.issued_at,
+        algorithm_card_digest=algorithm_card_digest,
+        calibration_shift_evidence_digest=calibration_shift_evidence_digest,
         artifact_digests=artifact_digests,
         tags=tags,
     )
@@ -432,6 +752,8 @@ def ingest_eval_receipt(
     metric_overrides: Sequence[str] = (),
     trusted_pubkeys: Sequence[str] = (),
     verdict_out_path: Path | None = None,
+    algorithm_card_json_path: Path | None = None,
+    calibration_evidence_json_path: Path | None = None,
     tracking_uri: str | None = None,
     require_mlflow: bool = False,
     checked_at: int | None = None,
@@ -462,6 +784,28 @@ def ingest_eval_receipt(
     if metric_overrides:
         extra_metrics.update(_parse_metric_overrides(metric_overrides))
 
+    algorithm_card_digest: str | None = None
+    extra_artifact_digests: dict[str, str] = {}
+    if algorithm_card_json_path is not None:
+        card = _load_algorithm_card(algorithm_card_json_path)
+        algorithm_card_digest = card.canonical_digest()
+        if card.formal_proof_digest is not None:
+            extra_artifact_digests["formal_proof_digest"] = card.formal_proof_digest
+
+    calibration_shift_evidence_digest: str | None = None
+    if calibration_evidence_json_path is not None:
+        (
+            calibration_shift_evidence_digest,
+            audited_ece,
+            audited_conformal_coverage,
+        ) = _load_and_audit_calibration_evidence(
+            calibration_evidence_json_path,
+            envelope=envelope,
+        )
+        # Métricas auditadas sobrescrevem qualquer auto-relato fornecido via CLI/wrapper.
+        extra_metrics["ece"] = audited_ece
+        extra_metrics["conformal_coverage_under_shift"] = audited_conformal_coverage
+
     resolved_commit_sha = _resolve_commit_sha(commit_sha, wrapper_meta)
     resolved_model_id = (
         model_id
@@ -482,6 +826,9 @@ def ingest_eval_receipt(
         model_version=resolved_model_version,
         extra_metrics=extra_metrics,
         dvc_config_path=dvc_config_path,
+        algorithm_card_digest=algorithm_card_digest,
+        calibration_shift_evidence_digest=calibration_shift_evidence_digest,
+        extra_artifact_digests=extra_artifact_digests,
     )
 
     tracker = MlflowOrLocalTracker(
@@ -536,10 +883,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             metric_overrides=args.metric,
             trusted_pubkeys=args.trusted_pubkey,
             verdict_out_path=args.verdict_out,
+            algorithm_card_json_path=args.algorithm_card_json,
+            calibration_evidence_json_path=args.calibration_evidence_json,
             tracking_uri=args.tracking_uri,
             require_mlflow=args.require_mlflow,
         )
-    except (EvaluationReceiptError, MlopsConfigError, MlopsTrackingError) as exc:
+    except (
+        AlgorithmCardError,
+        CalibrationConformalError,
+        EvaluationReceiptError,
+        MlopsConfigError,
+        MlopsTrackingError,
+    ) as exc:
         sys.stderr.write(f"FAIL_CLOSED: {exc}\n")
         return EXIT_CONTRACT_ERROR
 

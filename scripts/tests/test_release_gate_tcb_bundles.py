@@ -303,6 +303,8 @@ class ReleaseGateConsumerIntegrationTests(unittest.TestCase):
                 rg.ACAL_EVIDENCE_SCHEMA_REL,
                 rg.ACAL_AGENT_LIB_REL,
                 rg.ACAL_EVAL_WORKER_REL,
+                rg.AACA_EVIDENCE_SCHEMA_REL,
+                *rg.AACA_REQUIRED_RUNTIME_MODULES,
                 rg.EVIDENCE_VERIFIER_REL,
                 "integration/arkhe-crm-bridge/salesforce/package.json",
                 "integration/arkhe-crm-bridge/salesforce/scripts/check_metadata.py",

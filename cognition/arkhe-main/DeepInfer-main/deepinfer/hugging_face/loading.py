@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import pickletools
 import re
 from dataclasses import replace
 from pathlib import Path
@@ -29,10 +30,56 @@ _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _DIGEST_CHUNK_BYTES = 1024 * 1024
 
 MODEL_DIGEST_DOMAIN = b"DEEPINFER_MODEL_DIGEST_V1\0"
+_FORBIDDEN_PICKLE_SUFFIXES = frozenset({".pkl", ".pickle", ".dill", ".joblib", ".cloudpickle"})
 
 
 class ModelDigestError(ValueError):
     """Erro fail-closed para verificação estática de digest do modelo no boot."""
+
+
+def _assert_not_pickle_checkpoint_file(path: Path, *, error_cls: type[Exception] = ModelDigestError) -> None:
+    """Rejeita em modo fail-closed artefatos `.pkl`/`.pickle` por extensão e magic bytes (protocolos 0–5)."""
+    try:
+        from arkhe_runtime.artifact_security_validation import (
+            PickleDeserializationBlockedError,
+            assert_not_pickle_artifact,
+        )
+
+        try:
+            assert_not_pickle_artifact(path=path)
+            return
+        except PickleDeserializationBlockedError as exc:
+            raise error_cls(f"FAIL_CLOSED: artefato pickle rejeitado ({exc.reason}): '{path}'") from exc
+    except ImportError:
+        pass
+
+    for suffix in path.suffixes:
+        if suffix.lower() in _FORBIDDEN_PICKLE_SUFFIXES:
+            raise error_cls(f"FAIL_CLOSED: extensão pickle proibida ({suffix.lower()}) no checkpoint: '{path}'")
+    if not path.is_file():
+        return
+    try:
+        with path.open("rb") as handle:
+            head = handle.read(4096)
+    except OSError:
+        return
+    if not head or head.startswith(b"\x93NUMPY"):
+        return
+    if len(head) >= 2 and head[0] == 0x80 and 2 <= head[1] <= 15 and (len(head) == 2 or head[2] != 0x00):
+        raise error_cls(f"FAIL_CLOSED: magic bytes de pickle protocol {head[1]} detectados em '{path}'")
+    stripped = head.lstrip()
+    if stripped and stripped[0] in (ord("{"), ord("[")):
+        try:
+            json.loads(stripped.decode("utf-8"))
+            return
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            pass
+    try:
+        ops = [op.name for op, _arg, _pos in pickletools.genops(head)]
+    except Exception:
+        ops = []
+    if len(ops) >= 2 and ops[-1] == "STOP":
+        raise error_cls(f"FAIL_CLOSED: stream pickle protocol 0/1 detectado em '{path}'")
 
 
 def normalize_expected_model_digest(expected_digest: str) -> str:
@@ -96,6 +143,11 @@ def compute_hf_model_digest(hf_dir: Path) -> str:
         raise ModelDigestError(f"FAIL_CLOSED: caminho do modelo não é um diretório: '{hf_dir}'")
 
     entries: dict[str, Path] = {}
+    for item in sorted(base_dir.iterdir()):
+        if any(s.lower() in _FORBIDDEN_PICKLE_SUFFIXES for s in item.suffixes):
+            raise ModelDigestError(
+                f"FAIL_CLOSED: arquivo pickle proibido encontrado no diretório do modelo '{base_dir}': {item.name!r}"
+            )
     cfg_rel, cfg_path = _resolve_confined_file(base_dir, "config.json")
     entries[cfg_rel] = cfg_path
 
@@ -113,6 +165,7 @@ def compute_hf_model_digest(hf_dir: Path) -> str:
         shard_names = sorted(set(weight_map.values()))
         for shard in shard_names:
             shard_rel, shard_path = _resolve_confined_file(base_dir, shard)
+            _assert_not_pickle_checkpoint_file(shard_path, error_cls=ModelDigestError)
             entries[shard_rel] = shard_path
     else:
         direct_shards = sorted(p.name for p in base_dir.iterdir() if p.name.endswith(".safetensors"))
@@ -120,6 +173,7 @@ def compute_hf_model_digest(hf_dir: Path) -> str:
             raise ModelDigestError(f"FAIL_CLOSED: nenhum shard '.safetensors' nem '{INDEX_FILE}' encontrado em '{base_dir}'")
         for shard in direct_shards:
             shard_rel, shard_path = _resolve_confined_file(base_dir, shard)
+            _assert_not_pickle_checkpoint_file(shard_path, error_cls=ModelDigestError)
             entries[shard_rel] = shard_path
 
     outer = hashlib.sha256(MODEL_DIGEST_DOMAIN)
@@ -163,6 +217,7 @@ def prepare_hf_coverage(gpt_cfg: Any, *, hf_dir: Path) -> HFCoverage:
     available: set[str] = set()
     for shard, indexed_names in _group_by_shard(index, list(index)).items():
         path = hf_dir / shard
+        _assert_not_pickle_checkpoint_file(path, error_cls=ValueError)
         try:
             with safe_open(str(path), framework="pt", device="cpu") as handle:
                 keys = set(handle.keys())
