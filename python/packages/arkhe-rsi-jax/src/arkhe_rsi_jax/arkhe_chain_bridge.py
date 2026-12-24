@@ -11,6 +11,7 @@ Never bypasses containment review or shadow-run policies enforced by ``arkhe-lea
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
 import tempfile
@@ -20,6 +21,8 @@ from pathlib import Path
 from typing import Any
 
 import blake3
+
+from arkhe_rsi_jax._canonical_jcs import canonical_jcs_bytes
 
 WORLD_SCENARIO_DOMAIN = b"AKG:WORLD:SCENARIO:v0\0"
 WORLD_FORECAST_DOMAIN = b"AKG:WORLD:FORECAST:v0\0"
@@ -258,15 +261,37 @@ def _maybe_hex64(value: Any) -> str | None:
     return None
 
 
+def _validate_finite_metric(name: str, value: Any) -> float:
+    """Valida que uma métrica de telemetria é numérica finita (rejeita bool e NaN/Inf)."""
+    if isinstance(value, bool):
+        raise ValueError(f"Métrica de telemetria '{name}' não pode ser booleano: {value!r}")
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"Métrica de telemetria '{name}' deve ser número finito, recebido {value!r}"
+        ) from exc
+    if not math.isfinite(numeric):
+        raise ValueError(
+            f"Métrica de telemetria '{name}' deve ser finita (NaN/Inf proibido), recebido {value!r}"
+        )
+    return numeric
+
+
 def _validate_finite_telemetry(
     telemetry: Mapping[str, Any],
 ) -> tuple[float, float, float, float]:
     """Contrato fail-closed para validar finitude das 4 métricas canônicas de telemetria.
 
-    Deve rejeitar booleanos, valores não numéricos e não finitos (``NaN``/``Inf``/``-Inf``)
+    Rejeita booleanos, valores não numéricos e não finitos (``NaN``/``Inf``/``-Inf``)
     levantando ``ValueError`` antes de construir o payload canônico ou classificar ações.
     """
-    raise NotImplementedError("contrato _validate_finite_telemetry pendente de implementação")
+    return (
+        _validate_finite_metric("cpu_usage", telemetry.get("cpu_usage", 0.0)),
+        _validate_finite_metric("network_latency", telemetry.get("network_latency", 0.0)),
+        _validate_finite_metric("active_connections", telemetry.get("active_connections", 0.0)),
+        _validate_finite_metric("memory_usage", telemetry.get("memory_usage", 0.0)),
+    )
 
 
 def propose_from_telemetry(
@@ -280,10 +305,9 @@ def propose_from_telemetry(
     """
     from arkhe_rsi_jax.arkhe_chain_handoff import build_worker_execution_record
 
-    cpu_usage = float(telemetry.get("cpu_usage", 0.0))
-    network_latency = float(telemetry.get("network_latency", 0.0))
-    active_connections = float(telemetry.get("active_connections", 0.0))
-    memory_usage = float(telemetry.get("memory_usage", 0.0))
+    cpu_usage, network_latency, active_connections, memory_usage = _validate_finite_telemetry(
+        telemetry
+    )
     scenario_id = telemetry.get("scenario_id")
     scenario_metadata = telemetry.get("scenario_metadata")
     if not isinstance(scenario_metadata, Mapping):
@@ -298,9 +322,7 @@ def propose_from_telemetry(
         "scenario_id": scenario_id,
         "scenario_metadata": dict(scenario_metadata),
     }
-    scenario_bytes = json.dumps(scenario_payload, sort_keys=True, separators=(",", ":")).encode(
-        "utf-8"
-    )
+    scenario_bytes = canonical_jcs_bytes(scenario_payload)
 
     forecast, world_record = world_model_simulate(
         scenario_bytes,

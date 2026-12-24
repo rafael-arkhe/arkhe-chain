@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import signal
 import socket
@@ -30,6 +31,8 @@ import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
+
+from arkhe_rsi_jax._canonical_jcs import canonical_jcs_bytes
 
 try:
     import resource
@@ -171,8 +174,25 @@ def _fallback_hex64(domain: bytes, payload: bytes) -> str:
 
 
 def _reject_json_constant(constant: str) -> Any:
-    """Contrato fail-closed para rejeitar constantes JSON não padrão (NaN/Infinity/-Infinity)."""
-    raise NotImplementedError("contrato _reject_json_constant pendente de implementação")
+    """Rejeita constantes JSON não padrão (NaN/Infinity/-Infinity) em modo fail-closed."""
+    raise ValueError(f"Constante JSON não finita proibida no protocolo sidecar: {constant!r}")
+
+
+def _validate_finite_metric(name: str, value: Any) -> float:
+    """Valida que uma métrica de telemetria é numérica finita (rejeita bool e NaN/Inf)."""
+    if isinstance(value, bool):
+        raise ValueError(f"Métrica de telemetria '{name}' não pode ser booleano: {value!r}")
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"Métrica de telemetria '{name}' deve ser número finito, recebido {value!r}"
+        ) from exc
+    if not math.isfinite(numeric):
+        raise ValueError(
+            f"Métrica de telemetria '{name}' deve ser finita (NaN/Inf proibido), recebido {value!r}"
+        )
+    return numeric
 
 
 def _validate_finite_telemetry(
@@ -180,10 +200,15 @@ def _validate_finite_telemetry(
 ) -> tuple[float, float, float, float]:
     """Contrato fail-closed para validar finitude das 4 métricas de telemetria do sidecar.
 
-    Deve rejeitar booleanos, valores não numéricos e não finitos (``NaN``/``Inf``/``-Inf``)
+    Rejeita booleanos, valores não numéricos e não finitos (``NaN``/``Inf``/``-Inf``)
     levantando ``ValueError`` antes de computar saturação ou serializar o cenário.
     """
-    raise NotImplementedError("contrato _validate_finite_telemetry pendente de implementação")
+    return (
+        _validate_finite_metric("cpu_usage", telemetry.get("cpu_usage", 0.0)),
+        _validate_finite_metric("network_latency", telemetry.get("network_latency", 0.0)),
+        _validate_finite_metric("active_connections", telemetry.get("active_connections", 0.0)),
+        _validate_finite_metric("memory_usage", telemetry.get("memory_usage", 0.0)),
+    )
 
 
 class ResidentJaxCognitionEngine:
@@ -305,14 +330,15 @@ class ResidentJaxCognitionEngine:
         if external_goal is not None and not isinstance(external_goal, str):
             raise ValueError("campo 'external_goal' deve ser string ou null")
 
-        cpu_usage = float(telemetry.get("cpu_usage", 0.0))
-        network_latency = float(telemetry.get("network_latency", 0.0))
-        active_connections = float(telemetry.get("active_connections", 0.0))
-        memory_usage = float(telemetry.get("memory_usage", 0.0))
+        cpu_usage, network_latency, active_connections, memory_usage = _validate_finite_telemetry(
+            telemetry
+        )
 
         saturation = self._compute_saturation(
             cpu_usage, network_latency, active_connections, memory_usage
         )
+        if not math.isfinite(saturation):
+            raise ValueError(f"Saturação computada não finita: {saturation!r}")
         if cpu_usage > 85.0 or network_latency > 400.0 or saturation >= 0.85:
             anchor = "CRITICAL_STRESS"
             action = "SHED_LIGHT_LOAD"
@@ -332,16 +358,15 @@ class ResidentJaxCognitionEngine:
             else "VIABILITY"
         )
         prediction_error = round(abs(saturation - (cpu_usage / 100.0)), 6)
-        scenario_bytes = json.dumps(
+        scenario_bytes = canonical_jcs_bytes(
             {
                 "cpu_usage": cpu_usage,
                 "network_latency": network_latency,
                 "active_connections": active_connections,
                 "memory_usage": memory_usage,
                 "goal": goal,
-            },
-            sort_keys=True,
-        ).encode("utf-8")
+            }
+        )
         worker_record = self._build_handoff_record(
             scenario_bytes=scenario_bytes,
             anchor=anchor,
@@ -424,13 +449,13 @@ class JaxSidecarServer:
                     if not raw:
                         continue
                     try:
-                        payload = json.loads(raw)
+                        payload = json.loads(raw, parse_constant=_reject_json_constant)
                         if not isinstance(payload, dict):
                             raise ValueError("requisição deve ser um objeto JSON")
                         response = self.handle_message(payload)
                     except Exception as exc:
                         response = {"error": str(exc), "pid": os.getpid()}
-                    writer.write(json.dumps(response, sort_keys=True) + "\n")
+                    writer.write(json.dumps(response, sort_keys=True, allow_nan=False) + "\n")
                     writer.flush()
                     if self._stop_requested:
                         break
@@ -489,7 +514,7 @@ def query_sidecar(
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(timeout)
         client.connect(str(socket_path))
-        data = (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
+        data = (json.dumps(payload, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
         client.sendall(data)
         buf = bytearray()
         while True:
@@ -502,7 +527,7 @@ def query_sidecar(
     raw = bytes(buf).decode("utf-8").strip()
     if not raw:
         raise RuntimeError("sidecar retornou resposta vazia")
-    return json.loads(raw)
+    return json.loads(raw, parse_constant=_reject_json_constant)
 
 
 class SidecarSupervisor:
