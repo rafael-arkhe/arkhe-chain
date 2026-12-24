@@ -18,11 +18,18 @@ Componentes:
     compare_quantum_classical  comparação honesta com SVC-RBF
 """
 
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import Any
+
 import numpy as np
 from sklearn.decomposition import PCA
 from sklearn.metrics import accuracy_score
 from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVC
+
+from .elt_contract import REASON_REJECTED_LEAKAGE, ELTContractError
 
 __all__ = [
     "QISKIT_AVAILABLE",
@@ -70,7 +77,7 @@ class QuantumKernel:
         self.feature_map = zz_feature_map(feature_dimension=self.n_qubits, reps=self.reps)
         self._data_params = list(self.feature_map.parameters)
 
-    def _state(self, x: np.ndarray) -> "Statevector":
+    def _state(self, x: np.ndarray) -> Statevector:
         params = np.asarray(x, dtype=float).reshape(-1)
         if params.size != self.n_qubits:
             raise ValueError(f"embedding precisa de {self.n_qubits} coordenadas, recebeu {params.size}")
@@ -96,7 +103,7 @@ class QuantumKernel:
         return np.array([_fidelity(sx, self._state(row)) for row in X])
 
 
-def _fidelity(a: "Statevector", b: "Statevector") -> float:
+def _fidelity(a: Statevector, b: Statevector) -> float:
     """|⟨a|b⟩|² entre dois estados puros."""
     v = a.conjugate().data @ b.data
     return float(np.abs(v) ** 2)
@@ -130,7 +137,7 @@ class QuantumSVMPipeline:
         p = self.pca.transform(z)
         return _wrap_transform(p)
 
-    def fit(self, X: np.ndarray, y: np.ndarray) -> "QuantumSVMPipeline":
+    def fit(self, X: np.ndarray, y: np.ndarray) -> QuantumSVMPipeline:
         X = np.atleast_2d(np.asarray(X, dtype=float))
         self.scaler.fit(X)
         self.pca.fit(self.scaler.transform(X))
@@ -188,7 +195,7 @@ class VQClassifier:
         self.theta_ = np.random.uniform(-np.pi, np.pi, len(self._theta_params))
         self.fitted_ = False
 
-    def _state(self, x: np.ndarray, theta: np.ndarray) -> "Statevector":
+    def _state(self, x: np.ndarray, theta: np.ndarray) -> Statevector:
         qc = self.feature_map.assign_parameters(
             dict(zip(self._data_params, np.asarray(x, float).reshape(-1).tolist()))
         )
@@ -237,26 +244,130 @@ class VQClassifier:
         return float(accuracy_score(np.asarray(y), self.predict(X)))
 
 
+def _validate_split_vector(
+    values: np.ndarray | Sequence[Any], expected_len: int, *, field_name: str
+) -> np.ndarray:
+    """Valida vetor auxiliar de partição (grupos/timestamps) em modo fail-closed."""
+    arr = np.asarray(values)
+    if arr.ndim != 1 or len(arr) != expected_len:
+        raise ELTContractError(
+            f"{REASON_REJECTED_LEAKAGE}: `{field_name}` deve ser 1D com tamanho {expected_len}; "
+            f"recebido shape={arr.shape}."
+        )
+    if arr.dtype == object and any(item is None for item in arr.tolist()):
+        raise ELTContractError(f"{REASON_REJECTED_LEAKAGE}: `{field_name}` contém valor(es) None.")
+    if np.issubdtype(arr.dtype, np.floating) and not np.all(np.isfinite(arr)):
+        raise ELTContractError(f"{REASON_REJECTED_LEAKAGE}: `{field_name}` contém valor(es) NaN/Inf.")
+    return arr
+
+
+def _split_train_test_indices(
+    X: np.ndarray,
+    y: np.ndarray,
+    *,
+    test_size: float,
+    seed: int,
+    groups: np.ndarray | Sequence[Any] | None = None,
+    timestamps: np.ndarray | Sequence[Any] | None = None,
+) -> tuple[np.ndarray, np.ndarray, str]:
+    """Seleciona índices treino/teste com suporte a split por grupo e/ou temporal fail-closed."""
+    from sklearn.model_selection import GroupShuffleSplit, train_test_split
+
+    n_samples = len(y)
+    if len(X) != n_samples or n_samples < 2:
+        raise ELTContractError(f"`X` ({len(X)}) e `y` ({n_samples}) devem ter o mesmo tamanho (>= 2).")
+
+    if groups is None and timestamps is None:
+        all_idx = np.arange(n_samples)
+        train_idx, test_idx = train_test_split(all_idx, test_size=test_size, random_state=seed, stratify=y)
+        return np.asarray(train_idx, dtype=int), np.asarray(test_idx, dtype=int), "stratified_random"
+
+    grp = _validate_split_vector(groups, n_samples, field_name="groups") if groups is not None else None
+    ts = (
+        _validate_split_vector(timestamps, n_samples, field_name="timestamps")
+        if timestamps is not None
+        else None
+    )
+
+    if ts is not None:
+        if isinstance(test_size, float) and 0.0 < test_size < 1.0:
+            n_test = max(1, int(round(n_samples * test_size)))
+        elif isinstance(test_size, int) and not isinstance(test_size, bool):
+            n_test = test_size
+        else:
+            raise ELTContractError(f"`test_size` inválido para corte temporal: {test_size!r}.")
+        if n_test <= 0 or n_test >= n_samples:
+            raise ELTContractError(
+                f"`test_size` produziu partição temporal degenerada (n_samples={n_samples}, n_test={n_test})."
+            )
+        order = np.argsort(ts, kind="mergesort")
+        n_train = n_samples - n_test
+        train_idx = order[:n_train]
+        test_idx = order[n_train:]
+
+        if ts[train_idx].max() > ts[test_idx].min():
+            raise ELTContractError(
+                f"{REASON_REJECTED_LEAKAGE}: violação temporal detectada no corte determinístico."
+            )
+
+        if grp is not None:
+            overlap = set(grp[train_idx].tolist()) & set(grp[test_idx].tolist())
+            if overlap:
+                raise ELTContractError(
+                    f"{REASON_REJECTED_LEAKAGE}: sobreposição de grupo entre treino e teste no corte "
+                    f"temporal: {sorted(overlap, key=str)!r}."
+                )
+            return train_idx, test_idx, "temporal_group"
+        return train_idx, test_idx, "temporal"
+
+    assert grp is not None
+    if len(np.unique(grp)) < 2:
+        raise ELTContractError(
+            f"{REASON_REJECTED_LEAKAGE}: `groups` precisa de ao menos 2 grupos distintos para split disjunto."
+        )
+    splitter = GroupShuffleSplit(n_splits=1, test_size=test_size, random_state=seed)
+    train_idx, test_idx = next(splitter.split(X, y, groups=grp))
+    overlap = set(grp[train_idx].tolist()) & set(grp[test_idx].tolist())
+    if overlap:
+        raise ELTContractError(
+            f"{REASON_REJECTED_LEAKAGE}: sobreposição de grupo detectada entre treino e teste: "
+            f"{sorted(overlap, key=str)!r}."
+        )
+    return np.asarray(train_idx, dtype=int), np.asarray(test_idx, dtype=int), "group"
+
+
 def compare_quantum_classical(
     X: np.ndarray,
     y: np.ndarray,
     n_qubits: int = 6,
     test_size: float = 0.25,
     seed: int = 0,
+    groups: np.ndarray | Sequence[Any] | None = None,
+    timestamps: np.ndarray | Sequence[Any] | None = None,
 ) -> dict:
     """
     Comparação clássico vs. quântico sobre o MESMO feature space.
 
     - Quântico: QKM (ZZFeatureMap) + SVM pré-computado.
     - Clássico: SVC-RBF sobre as MESMAS componentes PCA.
+    Quando `groups` e/ou `timestamps` são fornecidos, substitui o split
+    aleatório por `GroupShuffleSplit` ou corte temporal determinístico
+    com verificação fail-closed de disjuntividade.
     Retorna acurácias de hold-out e os parâmetros usados, sem juízo de
     vantagem — o regime dos dados é declarado.
     """
-    from sklearn.model_selection import train_test_split
-
     X = np.atleast_2d(np.asarray(X, float))
     y = np.asarray(y)
-    X_tr, X_te, y_tr, y_te = train_test_split(X, y, test_size=test_size, random_state=seed, stratify=y)
+    train_idx, test_idx, split_strategy = _split_train_test_indices(
+        X,
+        y,
+        test_size=test_size,
+        seed=seed,
+        groups=groups,
+        timestamps=timestamps,
+    )
+    X_tr, X_te = X[train_idx], X[test_idx]
+    y_tr, y_te = y[train_idx], y[test_idx]
 
     # Pipeline quântico.
     qpipe = QuantumSVMPipeline(n_qubits=n_qubits, seed=seed)
@@ -279,6 +390,7 @@ def compare_quantum_classical(
         "n_qubits": int(n_qubits),
         "n_train": int(len(y_tr)),
         "n_test": int(len(y_te)),
+        "split_strategy": split_strategy,
         "dataset_regime": "sintético (rotulagem controlada) — sem dados reais",
         "conclusion": (
             "Mesmo feature space; diferença observada NÃO constitui "

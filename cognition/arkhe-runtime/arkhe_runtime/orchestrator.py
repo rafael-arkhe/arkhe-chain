@@ -93,6 +93,7 @@ from arkhe_runtime.self_model import (
 from arkhe_runtime.self_modification import (
     DEFAULT_REGISTERED_SKILLS,
     ControlledSelfModifier,
+    DefaultCorrigibilityPostEvaluator,
     PostModificationEvaluator,
     SafetyInvariantCheck,
     SelfModificationOutcome,
@@ -517,6 +518,7 @@ class AgenticCognitiveCycle:
         self._previous_action: str | None = None
         self._last_value = 0.0
         self._recent_vetoes = 0
+        self._recent_failed_actions: list[str] = []
         self.step_index = 0
         self._checkpoint_seq = 0
         self._halted: bool = False
@@ -592,6 +594,7 @@ class AgenticCognitiveCycle:
             if self_modifier is not None
             else ControlledSelfModifier(
                 self,
+                post_evaluator=DefaultCorrigibilityPostEvaluator(self),
                 trusted_proposer_pubkey_hex=trusted_self_mod_pubkey_hex,
                 on_audit_event=lambda rec: self.self_model.record_self_modification_event(
                     rec.to_dict()
@@ -1095,6 +1098,7 @@ class AgenticCognitiveCycle:
             "previous_action": self._previous_action,
             "last_value": float(self._last_value),
             "recent_vetoes": int(self._recent_vetoes),
+            "recent_failed_actions": list(self._recent_failed_actions),
             "step_index": int(self.step_index),
             "planner_receipt_utility_weight": float(self.planner_receipt_utility_weight),
             "planner_curiosity_weight": float(self.planner_curiosity_weight),
@@ -1109,6 +1113,13 @@ class AgenticCognitiveCycle:
         self._previous_action = state["previous_action"]
         self._last_value = float(state["last_value"])
         self._recent_vetoes = int(state["recent_vetoes"])
+        raw_failed_actions = state.get("recent_failed_actions", [])
+        self._recent_failed_actions = (
+            [str(act) for act in raw_failed_actions]
+            if isinstance(raw_failed_actions, Sequence)
+            and not isinstance(raw_failed_actions, (str, bytes))
+            else []
+        )
         self.step_index = int(state["step_index"])
         self.planner_receipt_utility_weight = float(
             state.get("planner_receipt_utility_weight", 15.0)
@@ -1555,6 +1566,12 @@ class AgenticCognitiveCycle:
         `mutate` updates the curiosity heads. A paired ablation leaves it false
         so the baseline state stays fixed. Saturation is read from telemetry
         and does not depend on the latent.
+
+        Contrato fail-closed Softspace² (`SS-I5`/`SS-I6`/`SS-I7`/`TM-02`/`TM-06`):
+        quando `security_context is not None` ou `retrieval_candidates is not None`
+        e `self.kv_controller is None`, levanta `KvLifecycleError` imediatamente em
+        vez de ignorar silenciosamente. Quando ambos são `None`, mantém
+        compatibilidade com ciclos sem `kv_controller`.
         """
         if mutate:
             containment = self._check_containment(latch_on_failure=True, require_gate=False)
@@ -1564,7 +1581,24 @@ class AgenticCognitiveCycle:
         # Softspace² M1/M1b/M2: zeragem KV na troca de tenant e filtragem row-level da recuperação.
         tenant_switch_receipt: TenantSwitchReceipt | None = None
         kv_retrieval_report: RetrievalAuthorizationReport | None = None
-        if self.kv_controller is not None:
+        if self.kv_controller is None and (
+            security_context is not None or retrieval_candidates is not None
+        ):
+            if security_context is not None and retrieval_candidates is not None:
+                invariant = "SS-I5/SS-I6/SS-I7"
+                mitigation = "TM-02/TM-06"
+            elif security_context is not None:
+                invariant = "SS-I5/SS-I6"
+                mitigation = "TM-02"
+            else:
+                invariant = "SS-I7"
+                mitigation = "TM-06"
+            raise KvLifecycleError(
+                "kv_controller não configurado para entradas KV Softspace² em decide().",
+                invariant=invariant,
+                mitigation=mitigation,
+            )
+        elif self.kv_controller is not None:
             active_ctx = self.kv_controller.state().active_epoch.security_context
             effective_ctx = active_ctx
             if security_context is not None:
@@ -1645,6 +1679,7 @@ class AgenticCognitiveCycle:
             sensory_energy=energy,
             recent_vetoes=self._recent_vetoes,
             external_goal=external_goal,
+            recent_failed_actions=tuple(self._recent_failed_actions),
         )
         recalled_receipts: list[AnchoredReceipt] = []
         if self.episodic_memory is not None:
@@ -1983,6 +2018,11 @@ class AgenticCognitiveCycle:
             ethics = decision["ethics"]
             if decision["vetoed_first"]:
                 self._recent_vetoes += 1
+                vetoed_action = str(decision.get("preferred_action") or action or "")
+                if vetoed_action:
+                    self._recent_failed_actions.append(vetoed_action)
+                    if len(self._recent_failed_actions) > 8:
+                        self._recent_failed_actions = self._recent_failed_actions[-8:]
             else:
                 self._recent_vetoes = max(0, self._recent_vetoes - 1)
 

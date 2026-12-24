@@ -29,7 +29,7 @@ import {
   type AuditDatePreset,
   type AuditOrder,
 } from '@/lib/audit-client';
-import { api, signLocally } from '@/lib/client';
+import { api, copyTextToClipboard, signLocally } from '@/lib/client';
 import {
   canAccessRoute,
   type AuditEvent,
@@ -147,6 +147,7 @@ function AuditTrail() {
   const announce = useAnnounce();
   const exportTriggerRef = useRef<HTMLButtonElement>(null);
   const copyLinkTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
 
   const [initialQuery] = useState(() => parseAuditQueryParams(searchParams));
   const [searchInput, setSearchInput] = useState(initialQuery.q);
@@ -158,6 +159,7 @@ function AuditTrail() {
   const [order, setOrder] = useState<AuditOrder>(initialQuery.order);
   const [page, setPage] = useState(initialQuery.page);
   const [linkCopied, setLinkCopied] = useState(false);
+  const [linkCopyError, setLinkCopyError] = useState('');
 
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [exportFormat, setExportFormat] = useState<AuditExportFormat>('bundle-json');
@@ -190,8 +192,13 @@ function AuditTrail() {
   }, [searchInput, debouncedSearch]);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
-      if (copyLinkTimerRef.current) clearTimeout(copyLinkTimerRef.current);
+      mountedRef.current = false;
+      if (copyLinkTimerRef.current) {
+        clearTimeout(copyLinkTimerRef.current);
+        copyLinkTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -344,17 +351,33 @@ function AuditTrail() {
       typeof window !== 'undefined' && window.location?.origin
         ? `${window.location.origin}${path}`
         : path;
-    try {
-      await navigator.clipboard.writeText(fullUrl);
+    if (copyLinkTimerRef.current) {
+      clearTimeout(copyLinkTimerRef.current);
+      copyLinkTimerRef.current = null;
+    }
+    const result = await copyTextToClipboard(fullUrl);
+    if (!mountedRef.current) return;
+    if (result.ok) {
+      setLinkCopyError('');
       setLinkCopied(true);
       announce('Link da consulta copiado para a área de transferência.');
-      if (copyLinkTimerRef.current) clearTimeout(copyLinkTimerRef.current);
       copyLinkTimerRef.current = setTimeout(() => {
-        setLinkCopied(false);
+        if (mountedRef.current) {
+          setLinkCopied(false);
+        }
         copyLinkTimerRef.current = null;
       }, 2000);
-    } catch {
-      announce('Não foi possível copiar o link da consulta.');
+    } else {
+      setLinkCopied(false);
+      const errorMessage = result.error || 'Não foi possível copiar o link da consulta.';
+      setLinkCopyError(errorMessage);
+      announce(errorMessage);
+      copyLinkTimerRef.current = setTimeout(() => {
+        if (mountedRef.current) {
+          setLinkCopyError('');
+        }
+        copyLinkTimerRef.current = null;
+      }, 4000);
     }
   }
 
@@ -699,6 +722,8 @@ function AuditTrail() {
               </button>
             ) : null}
           </section>
+
+          {linkCopyError ? <Notice error>{linkCopyError}</Notice> : null}
 
           {auditQuery.error ? (
             <Notice error>{auditQuery.error.message}</Notice>

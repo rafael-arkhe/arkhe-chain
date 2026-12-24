@@ -6,6 +6,7 @@ import {
   AUDIT_DATE_PRESETS,
   AUDIT_MAX_PEM_BYTES,
   DEFAULT_AUDIT_QUERY_STATE,
+  DEFAULT_BLOB_REVOKE_DELAY_MS,
   buildAuditCsv,
   buildAuditJson,
   buildAuditQueryParams,
@@ -173,23 +174,27 @@ test('buildAuditCsv and buildAuditJson include localized request_changes label a
   assert.equal(parsed.events[0].documentId, null);
 });
 
-test('triggerBlobDownload immediately revokes created object URL', () => {
+test('triggerBlobDownload revokes object URL asynchronously after revokeDelayMs (not synchronously)', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const created = [];
   const revoked = [];
+  let appended = false;
   let clicked = false;
   let removed = false;
 
+  class MockBlob {
+    constructor(parts, opts) {
+      this.parts = parts;
+      this.opts = opts;
+    }
+  }
+
   const mockEnv = {
-    Blob: class MockBlob {
-      constructor(parts, opts) {
-        this.parts = parts;
-        this.opts = opts;
-      }
-    },
+    Blob: MockBlob,
     URL: {
       createObjectURL(blob) {
         created.push(blob);
-        return 'blob:mock-1';
+        return `blob:mock-${created.length}`;
       },
       revokeObjectURL(url) {
         revoked.push(url);
@@ -197,7 +202,9 @@ test('triggerBlobDownload immediately revokes created object URL', () => {
     },
     document: {
       body: {
-        appendChild() {},
+        appendChild() {
+          appended = true;
+        },
       },
       createElement() {
         return {
@@ -213,12 +220,52 @@ test('triggerBlobDownload immediately revokes created object URL', () => {
     },
   };
 
-  const ok = triggerBlobDownload('a,b', 'text/csv', 'test.csv', mockEnv);
-  assert.equal(ok, true);
+  // 1) Assinatura legada (content, mimeType, filename, env)
+  const okLegacy = triggerBlobDownload('a,b', 'text/csv', 'test.csv', mockEnv);
+  assert.equal(okLegacy, true);
+  assert.equal(appended, true);
   assert.equal(clicked, true);
   assert.equal(removed, true);
   assert.equal(created.length, 1);
+  assert.deepEqual(revoked, [], 'URL.revokeObjectURL não deve ser chamado sincronamente');
+
+  t.mock.timers.tick(DEFAULT_BLOB_REVOKE_DELAY_MS - 1);
+  assert.deepEqual(revoked, [], 'URL.revokeObjectURL não deve ser chamado antes do atraso configurado');
+
+  t.mock.timers.tick(1);
+  assert.deepEqual(revoked, ['blob:mock-1'], 'URL.revokeObjectURL deve ser chamado 1 vez após 1000ms');
+
+  // 2) Nova assinatura (blob, filename, { revokeDelayMs, env })
+  const directBlob = new MockBlob(['{"ok":true}'], { type: 'application/json' });
+  const okDirect = triggerBlobDownload(directBlob, 'report.json', {
+    env: mockEnv,
+    revokeDelayMs: 250,
+  });
+  assert.equal(okDirect, true);
+  assert.equal(created.length, 2);
+  assert.deepEqual(revoked, ['blob:mock-1'], 'nova assinatura não deve revogar sincronamente');
+
+  t.mock.timers.tick(249);
   assert.deepEqual(revoked, ['blob:mock-1']);
+  t.mock.timers.tick(1);
+  assert.deepEqual(revoked, ['blob:mock-1', 'blob:mock-2']);
+});
+
+test('arkhe-intra consumers delegate blob downloads to triggerBlobDownload without inline URL.revokeObjectURL', () => {
+  const consumers = [
+    new URL('../components/pix-verifier.tsx', import.meta.url),
+    new URL('../components/solana-swap-verifier.tsx', import.meta.url),
+    new URL('../app/faturamento/page.tsx', import.meta.url),
+  ];
+  for (const fileUrl of consumers) {
+    const src = readFileSync(fileUrl, 'utf8');
+    assert.match(src, /triggerBlobDownload\(/, `${fileUrl.pathname} deve usar triggerBlobDownload`);
+    assert.doesNotMatch(
+      src,
+      /URL\.revokeObjectURL\(/,
+      `${fileUrl.pathname} não deve conter URL.revokeObjectURL síncrono inline`,
+    );
+  }
 });
 
 test('parseAuditQueryParams and buildAuditQueryParams round-trip all supported query filters faithfully', () => {
@@ -410,4 +457,91 @@ test('validateAuditGovernancePemFile enforces 2 KiB limit and auditoria page res
       'cada input .pem deve delegar onChange para handlePemFileSelection(event, ...)',
     );
   }
+});
+
+test('test_auditoria_copy_query_link_handles_clipboard_failure_and_cleans_timers', async () => {
+  const {
+    CLIPBOARD_UNAVAILABLE_ERROR,
+    CLIPBOARD_WRITE_ERROR,
+    copyTextToClipboard,
+  } = await import('../lib/client.ts');
+
+  // 1. Simula navigator.clipboard = undefined e writeText rejeitado sem rejeição não tratada
+  const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  try {
+    Object.defineProperty(globalThis, 'navigator', {
+      value: { clipboard: undefined },
+      configurable: true,
+    });
+    assert.deepEqual(await copyTextToClipboard('/auditoria?page=2'), {
+      ok: false,
+      error: CLIPBOARD_UNAVAILABLE_ERROR,
+    });
+
+    Object.defineProperty(globalThis, 'navigator', {
+      value: {
+        clipboard: {
+          async writeText() {
+            throw new Error('NotAllowedError');
+          },
+        },
+      },
+      configurable: true,
+    });
+    assert.deepEqual(await copyTextToClipboard('/auditoria?page=2'), {
+      ok: false,
+      error: CLIPBOARD_WRITE_ERROR,
+    });
+  } finally {
+    if (originalNavigator) {
+      Object.defineProperty(globalThis, 'navigator', originalNavigator);
+    } else {
+      delete globalThis.navigator;
+    }
+  }
+
+  // 2. Contrato consumidor em app/auditoria/page.tsx
+  const pageSource = readFileSync(new URL('../app/auditoria/page.tsx', import.meta.url), 'utf8');
+  assert.match(
+    pageSource,
+    /import\s*\{[^}]*\bcopyTextToClipboard\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+    'app/auditoria/page.tsx deve importar copyTextToClipboard de @/lib/client',
+  );
+  assert.equal(
+    pageSource.includes('navigator.clipboard'),
+    false,
+    'app/auditoria/page.tsx não deve chamar navigator.clipboard diretamente',
+  );
+
+  const handlerMatch = pageSource.match(
+    /async function handleCopyQueryLink\s*\(\)\s*\{([\s\S]*?)\n  \}/,
+  );
+  assert.ok(handlerMatch, 'handleCopyQueryLink deve existir em app/auditoria/page.tsx');
+  const handlerBody = handlerMatch[1];
+
+  assert.match(
+    handlerBody,
+    /const\s+result\s*=\s*await\s+copyTextToClipboard\(\s*fullUrl\s*\);/,
+    'handleCopyQueryLink deve usar copyTextToClipboard(fullUrl)',
+  );
+  assert.match(
+    handlerBody,
+    /if\s*\(\s*result\.ok\s*\)[\s\S]*?setLinkCopyError\(['"]['"]\)[\s\S]*?setLinkCopied\(\s*true\s*\)/,
+    'handleCopyQueryLink deve limpar linkCopyError e marcar linkCopied = true no sucesso',
+  );
+  assert.match(
+    handlerBody,
+    /else\s*\{[\s\S]*?setLinkCopied\(\s*false\s*\)[\s\S]*?setLinkCopyError\(/,
+    'handleCopyQueryLink deve resetar linkCopied = false e exibir erro amigável em pt-BR quando a cópia falhar',
+  );
+  assert.match(
+    pageSource,
+    /useEffect\(\(\)\s*=>\s*\{[\s\S]*?return\s*\(\)\s*=>\s*\{[\s\S]*?clearTimeout\(\s*copyLinkTimerRef\.current\s*\)/,
+    'app/auditoria/page.tsx deve limpar copyLinkTimerRef.current no useEffect de desmontagem',
+  );
+  assert.match(
+    pageSource,
+    /\{linkCopyError\s*\?\s*<Notice error>\{linkCopyError\}<\/Notice>\s*:\s*null\}/,
+    'app/auditoria/page.tsx deve exibir linkCopyError em Notice error amigável em pt-BR',
+  );
 });

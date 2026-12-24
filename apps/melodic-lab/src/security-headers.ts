@@ -1,37 +1,38 @@
 import { randomBytes } from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
+import {
+  REPORTING_ENDPOINT_GROUP,
+  REPORT_URI,
+  buildOfflineCsp,
+  buildReportingEndpointsHeader,
+  buildTrustedTypesReportOnlyCsp,
+} from '@arkhe/offline-web-policy';
 
-const NONCE_PATTERN = /^[0-9a-f]{32}$/;
+export const OFFLINE_CSP = buildOfflineCsp({
+  allowInlineStyle: true,
+  allowLocalhostConnect: false,
+});
 
-function buildMelodicLabCsp(nonce?: string): string {
-  const scriptSrc = nonce ? `script-src 'self' 'nonce-${nonce}'` : "script-src 'self'";
-  return [
-    "default-src 'self'",
-    scriptSrc,
-    "script-src-attr 'none'",
-    "style-src 'self' 'unsafe-inline'",
-    "font-src 'self'",
-    "img-src 'self' data: blob:",
-    "media-src 'self' blob:",
-    "connect-src 'self'",
-    "frame-ancestors 'none'",
-    "base-uri 'none'",
-    "object-src 'none'",
-    "form-action 'self'",
-  ].join('; ');
-}
+export const TRUSTED_TYPES_REPORT_ONLY_CSP = buildTrustedTypesReportOnlyCsp({
+  reportUri: REPORT_URI,
+  reportTo: REPORTING_ENDPOINT_GROUP,
+});
 
-export const OFFLINE_CSP = buildMelodicLabCsp();
+export const REPORTING_ENDPOINTS_HEADER = buildReportingEndpointsHeader(
+  REPORTING_ENDPOINT_GROUP,
+  REPORT_URI,
+);
 
 export function generateCspNonce(): string {
   return randomBytes(16).toString('hex');
 }
 
 export function buildRequestCsp(nonce: string): string {
-  if (!NONCE_PATTERN.test(nonce)) {
-    throw new Error('Nonce CSP inválido: esperado hexadecimal de 32 caracteres.');
-  }
-  return buildMelodicLabCsp(nonce);
+  return buildOfflineCsp({
+    scriptNonce: nonce,
+    allowInlineStyle: true,
+    allowLocalhostConnect: false,
+  });
 }
 
 export function securityHeadersMiddleware(_req: Request, res: Response, next: NextFunction): void {
@@ -40,6 +41,8 @@ export function securityHeadersMiddleware(_req: Request, res: Response, next: Ne
     res.locals['cspNonce'] = nonce;
   }
   res.setHeader('Content-Security-Policy', buildRequestCsp(nonce));
+  res.setHeader('Content-Security-Policy-Report-Only', TRUSTED_TYPES_REPORT_ONLY_CSP);
+  res.setHeader('Reporting-Endpoints', REPORTING_ENDPOINTS_HEADER);
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('Vary', 'Cookie, Authorization');

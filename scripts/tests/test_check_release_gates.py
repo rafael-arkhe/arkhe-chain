@@ -18,6 +18,7 @@ for _path in (str(SCRIPTS_DIR), str(TESTS_DIR)):
 
 import check_release_gates as rg  # noqa: E402
 import release_envelope_helpers as reh  # noqa: E402
+import release_governance_contract as rgc  # noqa: E402
 import verify_release_evidence as ev  # noqa: E402
 
 COMMIT_SHA = reh.DEFAULT_COMMIT_SHA
@@ -47,6 +48,8 @@ def _copy_minimal_repo(tmp: Path) -> Path:
         rg.ACAL_EVIDENCE_SCHEMA_REL,
         rg.ACAL_AGENT_LIB_REL,
         rg.ACAL_EVAL_WORKER_REL,
+        rgc.AACA_EVIDENCE_SCHEMA_REL,
+        *rgc.AACA_REQUIRED_RUNTIME_MODULES,
         rg.EVIDENCE_VERIFIER_REL,
         "integration/arkhe-crm-bridge/salesforce/package.json",
         "integration/arkhe-crm-bridge/salesforce/scripts/check_metadata.py",
@@ -199,6 +202,231 @@ class CheckReleaseGatesAcalTests(unittest.TestCase):
             )
             self.assertNotIn(
                 "acal_epistemic_qualification",
+                manifest_good["release_tier"]["commercial_ga"]["external_evidence"][
+                    "blocking_gates"
+                ],
+            )
+
+    def test_release_gates_and_ledger_require_aaca_algorithm_card_and_derived_epistemic_state(
+        self,
+    ) -> None:
+        manifest = rg.build_release_gate_manifest(ROOT)
+        ga = manifest["release_tier"]["commercial_ga"]
+        self.assertIn("aaca_algorithmic_competence", ga["required_gates"])
+        self.assertIn("aaca_algorithmic_competence", ga["external_evidence"]["blocking_gates"])
+
+        aaca = manifest["gates"]["aaca_algorithmic_competence"]
+        self.assertEqual(aaca["code_readiness"]["status"], "READY")
+        self.assertEqual(
+            aaca["external_evidence"]["evidence_schema"],
+            rgc.AACA_EVIDENCE_SCHEMA_REL,
+        )
+        self.assertEqual(aaca["external_evidence"]["status"], "OPEN")
+        self.assertFalse(aaca["external_evidence"]["competence_verified"])
+        self.assertEqual(aaca["overall_status"], "OPEN")
+
+        def _make_gate_verdicts(**overrides: dict) -> dict:
+            verdicts = {
+                gate_id: {
+                    "verdict": "PASS",
+                    "inferred_from_other_gate": False,
+                    "artifact_sha256": VALID_SHA256,
+                }
+                for gate_id in rgc.AACA_REQUIRED_GATES
+            }
+            verdicts.update(overrides)
+            return verdicts
+
+        def _make_tcb_manifest() -> dict:
+            return {
+                "schema": rgc.TRUSTED_BASE_MANIFEST_SCHEMA,
+                "gate_id": rgc.GATE_ID_AACA,
+                "source_hash": VALID_SHA256,
+                "binary_hash": VALID_SHA256,
+                "proof_hash": VALID_SHA256,
+                "compiler_version": "python-3.12.3+lean-4.12.0",
+                "trusted_keys": [
+                    {
+                        "key_id": "independent-aaca-auditor-key-01",
+                        "algorithm": "cosign-oidc-ecdsa-p256",
+                        "public_key_sha256": VALID_SHA256,
+                    }
+                ],
+                "tau_classification": "DERIVADO",
+            }
+
+        def _sign_aaca_bundle(
+            cosign_bundle_path: str = "valid-aaca.json.sigstore.json", **overrides
+        ) -> dict:
+            payload = {
+                "schema": rgc.SCHEMA_AACA,
+                "authority": False,
+                "gate": "aaca_algorithmic_competence",
+                "release_tag": "v0.2.0",
+                "commit_sha": COMMIT_SHA,
+                "ci_run_id": "99887770",
+                "synthetic": False,
+                "algorithm_cards": [
+                    {
+                        "id": "A3",
+                        "family": "F1",
+                        "invariant_derivation": "Score equation X^T(y - p) = 0 derived from strict concavity of L2-regularized log-likelihood.",
+                        "adversarial_test": {
+                            "name": "test_perfect_separation_regularization",
+                            "mechanism_removed": "l2_regularization_penalty",
+                            "expected_failure": "Weight norm diverges on linearly separable data without L2 penalty",
+                        },
+                        "impossibility_bound": {
+                            "kind": "VC",
+                            "statement": "VC dimension of linear separator in R^d is d + 1.",
+                            "sample_complexity_condition": "n >= O((d + 1 + log(1/delta)) / eps^2)",
+                        },
+                        "problem_class": "binary_probabilistic_classification_linear_logits",
+                        "inductive_bias": "log_odds_affine_in_features_with_l2_shrinkage",
+                    }
+                ],
+                "gate_verdicts": _make_gate_verdicts(),
+                "epistemic_state": "FORMALLY_VERIFIED",
+                "formal_proof_sha256": VALID_SHA256,
+                "executed_at_utc": "2026-12-20T12:00:00Z",
+                "trusted_base_manifest": _make_tcb_manifest(),
+            }
+            payload.update(overrides)
+            return reh.build_signed_ledger_envelope(
+                payload,
+                signer_identity="auditor@independent-aaca-lab.org",
+                signed_at_utc="2026-12-20T12:05:00Z",
+                certificate_identity=(
+                    "https://github.com/independent-aaca-lab/audit/.github/workflows/aaca-verify.yml@refs/tags/v0.2.0"
+                ),
+                cosign_bundle_path=cosign_bundle_path,
+                workload_id=VALID_SHA256,
+                trusted_base_manifest_sha256=VALID_SHA256,
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = _copy_minimal_repo(Path(td))
+            aaca_dir = repo / rg.EVIDENCE_LEDGER_REL / "aaca"
+            aaca_dir.mkdir(parents=True, exist_ok=True)
+
+            # 1. Cross-gate inference must fail closed (AACA-I12)
+            inferred_verdicts = _make_gate_verdicts(
+                **{
+                    "A-G2": {
+                        "verdict": "PASS",
+                        "inferred_from_other_gate": True,
+                        "artifact_sha256": VALID_SHA256,
+                    }
+                }
+            )
+            bad_inferred = _sign_aaca_bundle(
+                cosign_bundle_path="bad-inferred.json.sigstore.json",
+                gate_verdicts=inferred_verdicts,
+            )
+            reh.write_cosign_dsse(
+                aaca_dir,
+                "bad-inferred.json.sigstore.json",
+                "bad-inferred.json",
+                bad_inferred["signature"]["payload_sha256"],
+            )
+            res_inferred = ev.verify_evidence_bundle(bad_inferred, bundle_dir=aaca_dir)
+            self.assertFalse(res_inferred["ok"])
+            self.assertIn(rgc.EVIDENCE_AACA_GATE_INFERENCE_FORBIDDEN, res_inferred["error_codes"])
+
+            # 2. FORMALLY_VERIFIED without formal_proof_sha256 must fail closed (AACA-I9)
+            bad_unverified = _sign_aaca_bundle(
+                cosign_bundle_path="bad-unverified.json.sigstore.json",
+                epistemic_state="FORMALLY_VERIFIED",
+                formal_proof_sha256=None,
+            )
+            reh.write_cosign_dsse(
+                aaca_dir,
+                "bad-unverified.json.sigstore.json",
+                "bad-unverified.json",
+                bad_unverified["signature"]["payload_sha256"],
+            )
+            res_unverified = ev.verify_evidence_bundle(bad_unverified, bundle_dir=aaca_dir)
+            self.assertFalse(res_unverified["ok"])
+            self.assertIn(
+                rgc.EVIDENCE_AACA_EPISTEMIC_STATE_UNVERIFIED, res_unverified["error_codes"]
+            )
+
+            # 3. AlgorithmCard missing adversarial_test.mechanism_removed must fail closed (AACA-I2)
+            bad_card = _sign_aaca_bundle(
+                cosign_bundle_path="bad-card.json.sigstore.json",
+                algorithm_cards=[
+                    {
+                        "id": "A3",
+                        "family": "F1",
+                        "invariant_derivation": "Score equation derived.",
+                        "adversarial_test": {
+                            "name": "test_missing_mech",
+                            "mechanism_removed": "",
+                            "expected_failure": "divergence",
+                        },
+                        "impossibility_bound": {
+                            "kind": "VC",
+                            "statement": "VC d+1",
+                        },
+                        "problem_class": "linear_binary",
+                        "inductive_bias": "l2_affine",
+                    }
+                ],
+            )
+            reh.write_cosign_dsse(
+                aaca_dir,
+                "bad-card.json.sigstore.json",
+                "bad-card.json",
+                bad_card["signature"]["payload_sha256"],
+            )
+            res_card = ev.verify_evidence_bundle(bad_card, bundle_dir=aaca_dir)
+            self.assertFalse(res_card["ok"])
+            self.assertIn(rgc.EVIDENCE_AACA_CARD_INVALID, res_card["error_codes"])
+
+            # Invalid bundles in ledger must keep gate OPEN
+            (aaca_dir / "bad-unverified.json").write_text(
+                json.dumps(bad_unverified), encoding="utf-8"
+            )
+            manifest_bad = rg.build_release_gate_manifest(repo)
+            self.assertEqual(
+                manifest_bad["gates"]["aaca_algorithmic_competence"]["overall_status"],
+                "OPEN",
+            )
+            self.assertIn(
+                "aaca_algorithmic_competence",
+                manifest_bad["release_tier"]["commercial_ga"]["external_evidence"][
+                    "blocking_gates"
+                ],
+            )
+
+            # 4. Valid signed AACA bundle closes aaca_algorithmic_competence
+            (aaca_dir / "bad-unverified.json").unlink()
+            valid_aaca = _sign_aaca_bundle()
+            reh.write_cosign_dsse(
+                aaca_dir,
+                "valid-aaca.json.sigstore.json",
+                "valid-aaca.json",
+                valid_aaca["signature"]["payload_sha256"],
+            )
+            (aaca_dir / "valid-aaca.json").write_text(json.dumps(valid_aaca), encoding="utf-8")
+            manifest_good = rg.build_release_gate_manifest(repo)
+            self.assertEqual(
+                manifest_good["gates"]["aaca_algorithmic_competence"]["external_evidence"][
+                    "status"
+                ],
+                "CLOSED",
+            )
+            self.assertTrue(
+                manifest_good["gates"]["aaca_algorithmic_competence"]["external_evidence"][
+                    "competence_verified"
+                ]
+            )
+            self.assertEqual(
+                manifest_good["gates"]["aaca_algorithmic_competence"]["overall_status"],
+                "CLOSED",
+            )
+            self.assertNotIn(
+                "aaca_algorithmic_competence",
                 manifest_good["release_tier"]["commercial_ga"]["external_evidence"][
                     "blocking_gates"
                 ],

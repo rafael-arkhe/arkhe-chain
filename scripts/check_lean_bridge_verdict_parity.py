@@ -68,6 +68,7 @@ CANONICAL_AACA_VERDICT_CODES: dict[int, str] = {
     36: "ERR_AACA_RL_KERNEL",
     37: "ERR_AACA_RL_SAFETY_FLOOR",
     38: "ERR_AACA_VANILLA_GAP_MISSING",
+    39: "ERR_AACA_UNSCOPED_PROOF",
 }
 
 PY_VERDICT_ENTRY_RE = re.compile(r'^\s*(\d+)\s*:\s*"([A-Z0-9_]+)"\s*,?\s*$')
