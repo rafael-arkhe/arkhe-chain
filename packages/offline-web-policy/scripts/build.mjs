@@ -95,10 +95,51 @@ export interface TrustedTypesReportOnlyOptions {
   readonly reportUri?: string;
   readonly reportTo?: string;
 }
+export declare const CSP_VIOLATION_NOISE_CATEGORIES: readonly ["legitimate", "extension", "browser_quirk", "low_volume"];
+export type CspViolationNoiseCategory = (typeof CSP_VIOLATION_NOISE_CATEGORIES)[number];
+export declare const CSP_REPORT_ACCEPTED_CONTENT_TYPES: readonly ["application/csp-report", "application/reports+json", "application/json"];
+export type CspReportContentType = (typeof CSP_REPORT_ACCEPTED_CONTENT_TYPES)[number];
+export declare const MAX_CSP_REPORT_BYTES = 65536;
+export declare const DEDUP_WINDOW_MS = 600000;
+export declare const REPORTING_ENDPOINT_GROUP = "csp-endpoint";
+export declare const REPORT_URI = "/api/csp-report";
+export interface CspReportCollectorContract {
+  readonly maxReportBytes: typeof MAX_CSP_REPORT_BYTES;
+  readonly dedupWindowMs: typeof DEDUP_WINDOW_MS;
+  readonly reportingEndpointGroup: typeof REPORTING_ENDPOINT_GROUP;
+  readonly reportUri: typeof REPORT_URI;
+  readonly noiseCategories: readonly CspViolationNoiseCategory[];
+  readonly acceptedContentTypes: readonly CspReportContentType[];
+}
+export declare const CSP_REPORT_COLLECTOR_CONTRACT: CspReportCollectorContract;
+export interface CanonicalCspViolation {
+  readonly documentUri: string;
+  readonly violatedDirective: string;
+  readonly blockedUri: string;
+  readonly scriptSample: string;
+  readonly sourceFile: string;
+  readonly disposition: string;
+}
+export interface CspReportRecord {
+  readonly appScope: string;
+  readonly fingerprint: string;
+  readonly category: CspViolationNoiseCategory;
+  readonly receivedAt: string;
+  readonly violation: CanonicalCspViolation;
+}
+export interface CspReportHandlerOptions {
+  readonly appScope: string;
+  readonly maxBytes?: number;
+  readonly dedupWindowMs?: number;
+  readonly maxDedupEntries?: number;
+  readonly now?: () => number;
+  readonly onReport?: (record: CspReportRecord) => void;
+}
 export declare const DEFAULT_TRUSTED_TYPES_POLICIES: readonly string[];
 export declare const FORBIDDEN_REMOTE_HOST_PATTERNS: readonly RegExp[];
 export declare const OFFLINE_CSP: string;
 export declare function buildOfflineCsp(options?: CspOptions): string;
+export declare function buildReportingEndpointsHeader(group?: string, uri?: string): string;
 export declare function buildTrustedTypesReportOnlyCsp(options?: TrustedTypesReportOnlyOptions): string;
 export declare function buildCspMetaTag(options?: CspOptions): string;
 export declare function buildVercelSecurityHeaders(options?: CspOptions, source?: string): VercelHeaderRule;
@@ -174,8 +215,8 @@ export declare function verifyOfflinePolicy(options: VerifyOfflinePolicyOptions)
   if (file === "cli.ts") {
     return `export {};\n`;
   }
-  return `export { DEFAULT_TRUSTED_TYPES_POLICIES, FORBIDDEN_REMOTE_HOST_PATTERNS, OFFLINE_CSP, buildCspMetaTag, buildOfflineCsp, buildTrustedTypesReportOnlyCsp, buildVercelSecurityHeaders, parseCsp } from "./csp.js";
-export type { CspOptions, CspTarget, TrustedTypesReportOnlyOptions, VercelHeaderItem, VercelHeaderRule } from "./csp.js";
+  return `export { CSP_REPORT_ACCEPTED_CONTENT_TYPES, CSP_REPORT_COLLECTOR_CONTRACT, CSP_VIOLATION_NOISE_CATEGORIES, DEDUP_WINDOW_MS, DEFAULT_TRUSTED_TYPES_POLICIES, FORBIDDEN_REMOTE_HOST_PATTERNS, MAX_CSP_REPORT_BYTES, OFFLINE_CSP, REPORTING_ENDPOINT_GROUP, REPORT_URI, buildCspMetaTag, buildOfflineCsp, buildReportingEndpointsHeader, buildTrustedTypesReportOnlyCsp, buildVercelSecurityHeaders, parseCsp } from "./csp.js";
+export type { CanonicalCspViolation, CspOptions, CspReportCollectorContract, CspReportContentType, CspReportHandlerOptions, CspReportRecord, CspTarget, CspViolationNoiseCategory, TrustedTypesReportOnlyOptions, VercelHeaderItem, VercelHeaderRule } from "./csp.js";
 export { ARKHE_WORKER_TRUSTED_TYPES_POLICY_NAME, createTrustedWorkerScriptUrl } from "./trusted-types.js";
 export type { TrustedScriptURLLike, TrustedTypePolicyFactoryLike, TrustedTypePolicyLike, TrustedWorkerScriptUrlOptions } from "./trusted-types.js";
 export { FONT_STACKS } from "./fonts.js";

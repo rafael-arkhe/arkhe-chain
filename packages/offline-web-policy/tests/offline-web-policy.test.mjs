@@ -8,10 +8,18 @@ import { fileURLToPath } from "node:url";
 
 import {
   ARKHE_WORKER_TRUSTED_TYPES_POLICY_NAME,
+  CSP_REPORT_ACCEPTED_CONTENT_TYPES,
+  CSP_REPORT_COLLECTOR_CONTRACT,
+  CSP_VIOLATION_NOISE_CATEGORIES,
+  DEDUP_WINDOW_MS,
   FONT_STACKS,
+  MAX_CSP_REPORT_BYTES,
   OFFLINE_CSP,
+  REPORTING_ENDPOINT_GROUP,
+  REPORT_URI,
   buildCspMetaTag,
   buildOfflineCsp,
+  buildReportingEndpointsHeader,
   buildTrustedTypesReportOnlyCsp,
   buildVercelSecurityHeaders,
   createTrustedWorkerScriptUrl,
@@ -317,4 +325,85 @@ test("createTrustedWorkerScriptUrl valida mesma origem e cria política singleto
   });
   assert.ok(fallbackUrl instanceof URL);
   assert.equal(fallbackUrl.href, "https://app.arkhe.local/worker-c.js");
+});
+
+test("CSP_REPORT_COLLECTOR_CONTRACT expõe limites fechados, taxonomia sem placeholders e buildReportingEndpointsHeader", () => {
+  assert.equal(MAX_CSP_REPORT_BYTES, 65536);
+  assert.equal(DEDUP_WINDOW_MS, 600_000);
+  assert.equal(REPORTING_ENDPOINT_GROUP, "csp-endpoint");
+  assert.equal(REPORT_URI, "/api/csp-report");
+
+  assert.deepEqual(CSP_VIOLATION_NOISE_CATEGORIES, [
+    "legitimate",
+    "extension",
+    "browser_quirk",
+    "low_volume",
+  ]);
+  assert.deepEqual(CSP_REPORT_ACCEPTED_CONTENT_TYPES, [
+    "application/csp-report",
+    "application/reports+json",
+    "application/json",
+  ]);
+
+  assert.equal(CSP_REPORT_COLLECTOR_CONTRACT.maxReportBytes, 65536);
+  assert.equal(CSP_REPORT_COLLECTOR_CONTRACT.dedupWindowMs, 600_000);
+  assert.equal(CSP_REPORT_COLLECTOR_CONTRACT.reportingEndpointGroup, "csp-endpoint");
+  assert.equal(CSP_REPORT_COLLECTOR_CONTRACT.reportUri, "/api/csp-report");
+  assert.deepEqual(CSP_REPORT_COLLECTOR_CONTRACT.noiseCategories, [
+    "legitimate",
+    "extension",
+    "browser_quirk",
+    "low_volume",
+  ]);
+  assert.ok(Object.isFrozen(CSP_REPORT_COLLECTOR_CONTRACT));
+  assert.ok(Object.isFrozen(CSP_REPORT_COLLECTOR_CONTRACT.noiseCategories));
+
+  assert.equal(
+    buildReportingEndpointsHeader(),
+    'csp-endpoint="/api/csp-report"',
+  );
+  assert.equal(
+    buildReportingEndpointsHeader(REPORTING_ENDPOINT_GROUP, REPORT_URI),
+    'csp-endpoint="/api/csp-report"',
+  );
+});
+
+test("buildTrustedTypesReportOnlyCsp e buildReportingEndpointsHeader rejeitam injeção de CRLF em reportUri e reportTo", () => {
+  for (const maliciousUri of [
+    "/api/csp-report\r\nX-Injected: 1",
+    "/api/csp-report\r\n",
+    "/api/csp-report\nSet-Cookie: evil=1",
+    "//evil.example/csp",
+    '/api/csp-report"; evil="1',
+  ]) {
+    assert.throws(
+      () => buildTrustedTypesReportOnlyCsp({ reportUri: maliciousUri }),
+      /reportUri inválido/i,
+      `buildTrustedTypesReportOnlyCsp deveria rejeitar reportUri: ${JSON.stringify(maliciousUri)}`,
+    );
+    assert.throws(
+      () => buildReportingEndpointsHeader("csp-endpoint", maliciousUri),
+      /reportUri inválido/i,
+      `buildReportingEndpointsHeader deveria rejeitar uri: ${JSON.stringify(maliciousUri)}`,
+    );
+  }
+
+  for (const maliciousGroup of [
+    "csp-endpoint\r\nX-Injected: 1",
+    "csp-endpoint\r\n",
+    "csp-endpoint\n",
+    "csp endpoint",
+    'csp="evil"',
+  ]) {
+    assert.throws(
+      () => buildTrustedTypesReportOnlyCsp({ reportTo: maliciousGroup }),
+      /reportTo inválido/i,
+      `buildTrustedTypesReportOnlyCsp deveria rejeitar reportTo: ${JSON.stringify(maliciousGroup)}`,
+    );
+    assert.throws(
+      () => buildReportingEndpointsHeader(maliciousGroup, "/api/csp-report"),
+      /reportTo inválido/i,
+      `buildReportingEndpointsHeader deveria rejeitar group: ${JSON.stringify(maliciousGroup)}`,
+    );
+  }
 });
