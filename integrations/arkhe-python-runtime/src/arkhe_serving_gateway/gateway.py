@@ -816,11 +816,11 @@ class GatewayConfig:
         if self.upstream_max_connections < 1:
             raise ValueError("FAIL_CLOSED: upstream_max_connections deve ser >= 1.")
         if (
-            self.upstream_max_keepalive_connections < 0
+            self.upstream_max_keepalive_connections < 1
             or self.upstream_max_keepalive_connections > self.upstream_max_connections
         ):
             raise ValueError(
-                "FAIL_CLOSED: upstream_max_keepalive_connections deve estar entre 0 e "
+                "FAIL_CLOSED: upstream_max_keepalive_connections deve estar entre 1 e "
                 "upstream_max_connections."
             )
         if (
@@ -1163,6 +1163,7 @@ class ArkheAskCitationVerifier:
         base_url: str,
         *,
         client: httpx.AsyncClient | None = None,
+        client_provider: Callable[[], httpx.AsyncClient | None] | None = None,
         timeout_seconds: float = 10.0,
         algorithm_card_digest: str | None = None,
         limits: httpx.Limits | None = None,
@@ -1170,6 +1171,7 @@ class ArkheAskCitationVerifier:
         self._base_url = validate_upstream_url(base_url, field_name="arkhe_ask_url")
         self._client = client
         self._owns_client = client is None
+        self._client_provider = client_provider
         self._timeout_seconds = timeout_seconds
         self._limits = limits or _default_httpx_limits()
         self._algorithm_card_digest = (
@@ -1179,11 +1181,17 @@ class ArkheAskCitationVerifier:
         )
 
     def _get_client(self) -> httpx.AsyncClient:
-        if self._client is None:
-            self._client = httpx.AsyncClient(
-                timeout=self._timeout_seconds,
-                limits=self._limits,
-            )
+        if self._client is not None:
+            return self._client
+        if self._client_provider is not None:
+            shared = self._client_provider()
+            if shared is not None and not shared.is_closed:
+                return shared
+        self._client = httpx.AsyncClient(
+            timeout=self._timeout_seconds,
+            limits=self._limits,
+            follow_redirects=False,
+        )
         return self._client
 
     async def aclose(self) -> None:
@@ -1488,6 +1496,7 @@ class UpstreamInferenceProxy:
         vllm_base_url: str,
         ollama_base_url: str,
         client: httpx.AsyncClient | None = None,
+        client_provider: Callable[[], httpx.AsyncClient | None] | None = None,
         timeout_seconds: float = 30.0,
         limits: httpx.Limits | None = None,
     ) -> None:
@@ -1495,15 +1504,22 @@ class UpstreamInferenceProxy:
         self._ollama_base_url = validate_upstream_url(ollama_base_url, field_name="ollama_base_url")
         self._client = client
         self._owns_client = client is None
+        self._client_provider = client_provider
         self._timeout_seconds = timeout_seconds
         self._limits = limits or _default_httpx_limits()
 
     def _get_client(self) -> httpx.AsyncClient:
-        if self._client is None:
-            self._client = httpx.AsyncClient(
-                timeout=self._timeout_seconds,
-                limits=self._limits,
-            )
+        if self._client is not None:
+            return self._client
+        if self._client_provider is not None:
+            shared = self._client_provider()
+            if shared is not None and not shared.is_closed:
+                return shared
+        self._client = httpx.AsyncClient(
+            timeout=self._timeout_seconds,
+            limits=self._limits,
+            follow_redirects=False,
+        )
         return self._client
 
     async def aclose(self) -> None:
@@ -1903,7 +1919,6 @@ class RedisJobQueue:
         self._ttl_seconds = ttl_seconds
         self._celery_task_name = celery_task_name
         self._redis_client = redis_client
-        self._owns_redis_client = redis_client is None
         self._celery_dispatcher = celery_dispatcher
 
     def _get_redis(self) -> Any:
@@ -2091,15 +2106,22 @@ class RedisJobQueue:
         return {"backend": "redis", "ready": bool(pong)}
 
     async def aclose(self) -> None:
-        """Libera o pool Redis criado lazily por esta instância."""
-        if self._owns_redis_client and self._redis_client is not None:
-            client = self._redis_client
-            self._redis_client = None
-            close_fn = getattr(client, "aclose", None) or getattr(client, "close", None)
-            if callable(close_fn):
-                result = close_fn()
-                if inspect.isawaitable(result):
-                    await result
+        """Fecha ordenadamente o cliente Redis interno quando inicializado."""
+        client = self._redis_client
+        if client is None:
+            return
+        self._redis_client = None
+        aclose_fn = getattr(client, "aclose", None)
+        if callable(aclose_fn):
+            result = aclose_fn()
+            if inspect.isawaitable(result):
+                await result
+            return
+        close_fn = getattr(client, "close", None)
+        if callable(close_fn):
+            result = close_fn()
+            if inspect.isawaitable(result):
+                await result
 
     async def __aenter__(self) -> RedisJobQueue:
         return self
@@ -2121,6 +2143,7 @@ class WhisperStreamingSttAdapter:
         base_url: str | None = None,
         *,
         client: httpx.AsyncClient | None = None,
+        client_provider: Callable[[], httpx.AsyncClient | None] | None = None,
         timeout_seconds: float = 15.0,
         transcribe_fn: Callable[[bytes, str, str, int], str] | None = None,
         limits: httpx.Limits | None = None,
@@ -2130,16 +2153,23 @@ class WhisperStreamingSttAdapter:
         )
         self._client = client
         self._owns_client = client is None
+        self._client_provider = client_provider
         self._timeout_seconds = timeout_seconds
         self._transcribe_fn = transcribe_fn
         self._limits = limits or _default_httpx_limits()
 
     def _get_client(self) -> httpx.AsyncClient:
-        if self._client is None:
-            self._client = httpx.AsyncClient(
-                timeout=self._timeout_seconds,
-                limits=self._limits,
-            )
+        if self._client is not None:
+            return self._client
+        if self._client_provider is not None:
+            shared = self._client_provider()
+            if shared is not None and not shared.is_closed:
+                return shared
+        self._client = httpx.AsyncClient(
+            timeout=self._timeout_seconds,
+            limits=self._limits,
+            follow_redirects=False,
+        )
         return self._client
 
     async def aclose(self) -> None:
@@ -2652,6 +2682,7 @@ class PiperStreamingTtsAdapter:
         base_url: str | None = None,
         *,
         client: httpx.AsyncClient | None = None,
+        client_provider: Callable[[], httpx.AsyncClient | None] | None = None,
         timeout_seconds: float = 15.0,
         mime_type: str = "audio/pcm;rate=16000",
         synthesize_fn: Callable[[str, str, str], bytes] | None = None,
@@ -2664,6 +2695,7 @@ class PiperStreamingTtsAdapter:
         )
         self._client = client
         self._owns_client = client is None
+        self._client_provider = client_provider
         self._timeout_seconds = timeout_seconds
         self._mime_type = mime_type
         self._synthesize_fn = synthesize_fn
@@ -2671,11 +2703,17 @@ class PiperStreamingTtsAdapter:
         self._limits = limits or _default_httpx_limits()
 
     def _get_client(self) -> httpx.AsyncClient:
-        if self._client is None:
-            self._client = httpx.AsyncClient(
-                timeout=self._timeout_seconds,
-                limits=self._limits,
-            )
+        if self._client is not None:
+            return self._client
+        if self._client_provider is not None:
+            shared = self._client_provider()
+            if shared is not None and not shared.is_closed:
+                return shared
+        self._client = httpx.AsyncClient(
+            timeout=self._timeout_seconds,
+            limits=self._limits,
+            follow_redirects=False,
+        )
         return self._client
 
     async def aclose(self) -> None:
@@ -3647,10 +3685,16 @@ def create_serving_gateway_app(
     """Cria a aplicação FastAPI do gateway de serving com SSE, WebSocket e fila assíncrona."""
     cfg = config or GatewayConfig()
     upstream_limits = cfg.to_httpx_limits()
+    shared_client_ref: list[httpx.AsyncClient | None] = [upstream_client]
+
+    def _get_shared_upstream_client() -> httpx.AsyncClient | None:
+        return shared_client_ref[0]
+
     proxy = UpstreamInferenceProxy(
         vllm_base_url=cfg.vllm_base_url,
         ollama_base_url=cfg.ollama_base_url,
         client=upstream_client,
+        client_provider=_get_shared_upstream_client,
         timeout_seconds=cfg.default_timeout_seconds,
         limits=upstream_limits,
     )
@@ -3664,6 +3708,7 @@ def create_serving_gateway_app(
         active_verifier = ArkheAskCitationVerifier(
             cfg.arkhe_ask_url,
             client=upstream_client,
+            client_provider=_get_shared_upstream_client,
             timeout_seconds=cfg.default_timeout_seconds,
             algorithm_card_digest=cfg.algorithm_card_digest,
             limits=upstream_limits,
@@ -3705,6 +3750,7 @@ def create_serving_gateway_app(
         else WhisperStreamingSttAdapter(
             base_url=cfg.whisper_base_url,
             client=upstream_client,
+            client_provider=_get_shared_upstream_client,
             timeout_seconds=cfg.default_timeout_seconds,
             limits=upstream_limits,
         )
@@ -3716,6 +3762,7 @@ def create_serving_gateway_app(
         else PiperStreamingTtsAdapter(
             base_url=cfg.piper_base_url,
             client=upstream_client,
+            client_provider=_get_shared_upstream_client,
             timeout_seconds=cfg.default_timeout_seconds,
             tts_gate=tts_gate,
             limits=upstream_limits,
@@ -3729,8 +3776,27 @@ def create_serving_gateway_app(
     started_job_ids: set[str] = set()
 
     @asynccontextmanager
-    async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    async def _lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
+        owns_http_client = upstream_client is None
+        if owns_http_client:
+            active_http_client = httpx.AsyncClient(
+                timeout=cfg.default_timeout_seconds,
+                limits=upstream_limits,
+                follow_redirects=False,
+            )
+        else:
+            active_http_client = upstream_client
+        shared_client_ref[0] = active_http_client
+        fastapi_app.state.shared_upstream_client = active_http_client
+
+        async def _close_shared_http_client() -> None:
+            if owns_http_client and active_http_client is not None:
+                with suppress(Exception):
+                    await active_http_client.aclose()
+                shared_client_ref[0] = None
+
         async with AsyncExitStack() as stack:
+            stack.push_async_callback(_close_shared_http_client)
             for resource in (proxy, active_verifier, active_queue, active_stt, active_tts):
                 if hasattr(resource, "__aenter__") and hasattr(resource, "__aexit__"):
                     await stack.enter_async_context(resource)
@@ -3741,7 +3807,8 @@ def create_serving_gateway_app(
             finally:
                 pending_tasks = list(background_tasks)
                 for task in pending_tasks:
-                    task.cancel()
+                    if not task.done():
+                        task.cancel()
                 if pending_tasks:
                     await asyncio.gather(*pending_tasks, return_exceptions=True)
                 background_tasks.clear()
@@ -3760,6 +3827,7 @@ def create_serving_gateway_app(
     app.state.dlp_scanner = active_dlp_scanner
     app.state.quota_guard = quota_guard
     app.state.tts_gate = tts_gate
+    app.state.shared_upstream_client = upstream_client
     app.state.upstream_proxy = proxy
     app.state.citation_verifier = active_verifier
     app.state.job_queue = active_queue

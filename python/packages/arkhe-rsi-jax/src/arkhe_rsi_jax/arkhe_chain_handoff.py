@@ -16,6 +16,7 @@ import json
 import math
 import os
 import sys
+import urllib.parse
 from collections.abc import Collection, Mapping
 from pathlib import Path
 from typing import Any
@@ -310,6 +311,9 @@ def load_and_validate_worker_execution_record(path: str | Path) -> dict[str, Any
     return raw
 
 
+MAX_HANDOFF_RESPONSE_BYTES: int = 2 * 1024 * 1024
+
+
 class HandoffSubmissionError(RuntimeError):
     """Erro disparado ao submeter ``WorkerExecutionRecord`` via HTTP ao ``arkhe-runtime``."""
 
@@ -322,6 +326,33 @@ def _load_http_egress() -> Any:
             "FAIL_CLOSED: helper HTTP compartilhado arkhe_runtime.http_egress indisponível."
         ) from exc
     return http_egress
+
+
+def validate_runtime_url(runtime_url: str) -> str:
+    """Valida e normaliza a URL base do ``arkhe-runtime`` em modo fail-closed."""
+    if not isinstance(runtime_url, str):
+        raise HandoffSubmissionError("FAIL_CLOSED: runtime_url deve ser uma URL HTTP(S) válida.")
+    cleaned = runtime_url.strip().rstrip("/")
+    if not cleaned or any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        raise HandoffSubmissionError("FAIL_CLOSED: runtime_url deve ser uma URL HTTP(S) não vazia.")
+
+    parsed = urllib.parse.urlsplit(cleaned)
+    if "@" in parsed.netloc:
+        raise HandoffSubmissionError(
+            "FAIL_CLOSED: credenciais embutidas em runtime_url são proibidas."
+        )
+    if parsed.query or parsed.fragment:
+        raise HandoffSubmissionError("FAIL_CLOSED: runtime_url não pode conter query ou fragmento.")
+    hostname = (parsed.hostname or "").rstrip(".").lower()
+    if hostname.endswith(".metadata.google.internal"):
+        raise HandoffSubmissionError("FAIL_CLOSED: host de metadados bloqueado em runtime_url.")
+
+    http_egress = _load_http_egress()
+    try:
+        http_egress.validate_egress_url(cleaned, allow_loopback_http=True)
+    except http_egress.HttpEgressError as exc:
+        raise HandoffSubmissionError(f"FAIL_CLOSED: runtime_url inválida: {exc}") from exc
+    return cleaned
 
 
 def submit_worker_execution_record(
@@ -339,9 +370,7 @@ def submit_worker_execution_record(
     ``arkhe_runtime.http_egress.post_bounded_json_object``.
     """
     validate_worker_execution_record(record)
-    base = runtime_url.strip().rstrip("/")
-    if not base:
-        raise HandoffSubmissionError("runtime_url deve ser uma URL HTTP(S) não vazia.")
+    base = validate_runtime_url(runtime_url)
 
     http_egress = _load_http_egress()
     endpoint = f"{base}/v1/cognition/handoff"
@@ -356,6 +385,7 @@ def submit_worker_execution_record(
             payload,
             headers=headers,
             timeout_secs=timeout_secs,
+            max_bytes=MAX_HANDOFF_RESPONSE_BYTES,
             allow_loopback_http=True,
         )
     except http_egress.HttpStatusError as exc:
