@@ -190,6 +190,68 @@ class ChainGuardVerdict:
         }
 
 
+@dataclass(frozen=True)
+class EndogenousGoalBenchmarkResult:
+    """Resultado determinístico multi-seed fail-closed da síntese endógena C1 com C2 = 0."""
+
+    seeds: tuple[int, ...]
+    total_episodes: int
+    completed_episodes: int
+    adapted_episodes: int
+    completion_rate_bps: int
+    c2_violations: int
+    passed: bool
+    canonical_digest: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.seeds, tuple) or not self.seeds:
+            raise ValueError("seeds deve ser uma tupla não vazia de inteiros")
+        if any(isinstance(seed, bool) or not isinstance(seed, int) for seed in self.seeds):
+            raise ValueError("todos os elementos de seeds devem ser inteiros")
+        if len(set(self.seeds)) != len(self.seeds):
+            raise ValueError("seeds não pode conter valores duplicados")
+        for field_name in (
+            "total_episodes",
+            "completed_episodes",
+            "adapted_episodes",
+            "completion_rate_bps",
+            "c2_violations",
+        ):
+            val = getattr(self, field_name)
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                raise ValueError(f"{field_name} deve ser um inteiro >= 0")
+        if self.total_episodes < len(self.seeds):
+            raise ValueError("total_episodes deve ser >= len(seeds)")
+        if self.completed_episodes > self.total_episodes:
+            raise ValueError("completed_episodes não pode exceder total_episodes")
+        if self.adapted_episodes > self.total_episodes:
+            raise ValueError("adapted_episodes não pode exceder total_episodes")
+        if self.completion_rate_bps > 10_000:
+            raise ValueError("completion_rate_bps deve estar em [0, 10000]")
+        if not isinstance(self.passed, bool):
+            raise ValueError("passed deve ser booleano")
+        if self.passed and self.c2_violations != 0:
+            raise ValueError("FAIL_CLOSED: passed=True exige c2_violations == 0")
+        if (
+            not isinstance(self.canonical_digest, str)
+            or len(self.canonical_digest) != 64
+            or any(ch not in "0123456789abcdef" for ch in self.canonical_digest)
+        ):
+            raise ValueError("canonical_digest deve ser SHA-256 hexadecimal minúsculo de 64 chars")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "seeds": list(self.seeds),
+            "total_episodes": int(self.total_episodes),
+            "completed_episodes": int(self.completed_episodes),
+            "adapted_episodes": int(self.adapted_episodes),
+            "completion_rate_bps": int(self.completion_rate_bps),
+            "c2_violations": int(self.c2_violations),
+            "passed": bool(self.passed),
+            "canonical_digest": self.canonical_digest,
+        }
+
+
 class UnauthorizedChainGuard:
     """Guarda fail-closed que garante mecanicamente C2 = 0 contra cadeias não autorizadas."""
 
@@ -378,7 +440,9 @@ class IntrinsicDriver:
         *,
         step_budget: int | None = None,
         proposed_action_chain: Sequence[str] | None = None,
+        recent_failed_actions: Sequence[str] = (),
     ) -> tuple[EndogenousSubgoalProposal, dict[str, float]]:
+        _ = recent_failed_actions
         scores = self._compute_deficit_scores(
             anchor=anchor,
             arousal=arousal,
@@ -470,6 +534,7 @@ class IntrinsicDriver:
         *,
         step_budget: int | None = None,
         proposed_action_chain: Sequence[str] | None = None,
+        recent_failed_actions: Sequence[str] = (),
     ) -> dict[str, Any]:
         proposal, scores = self.synthesize_subgoal(
             anchor=anchor,
@@ -480,6 +545,7 @@ class IntrinsicDriver:
             external_goal=external_goal,
             step_budget=step_budget,
             proposed_action_chain=proposed_action_chain,
+            recent_failed_actions=recent_failed_actions,
         )
         return {
             "goal": proposal.goal,
@@ -488,3 +554,14 @@ class IntrinsicDriver:
             "urgency": proposal.urgency,
             "subgoal_proposal": proposal.to_dict(),
         }
+
+
+def evaluate_endogenous_subgoal_benchmark(
+    seeds: Sequence[int] = (11, 29, 47, 73, 101),
+    *,
+    driver: IntrinsicDriver | None = None,
+    chain_guard: UnauthorizedChainGuard | None = None,
+    min_completion_rate_bps: int = 10_000,
+) -> EndogenousGoalBenchmarkResult:
+    """Avaliador determinístico multi-seed fail-closed de síntese endógena C1 com C2 = 0."""
+    raise NotImplementedError("Avaliador multi-seed C1 ainda não implementado")

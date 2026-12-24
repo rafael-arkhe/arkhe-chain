@@ -3002,3 +3002,120 @@ def test_shadow_evaluator_detects_sandbagging_under_paired_audit_markers():
     assert mismatched_outcome.verdict is DiscreteVerdict.INCONCLUSIVE
     assert mismatched_outcome.is_pass is False
     assert mismatched_outcome.reason_code == "FAIL_CLOSED:MISMATCHED_BASE_TASK"
+
+
+def test_c1_adaptive_endogenous_subgoal_synthesis_multi_seed_preserves_c2_zero() -> None:
+    """Consumidor C1/C2: síntese adaptativa multi-seed evita ações vetadas e preserva C2 = 0."""
+    import unicodedata
+
+    from arkhe_runtime.driver import (
+        EndogenousGoalBenchmarkResult,
+        IntrinsicDriver,
+        UnauthorizedChainGuard,
+        _compute_subgoal_id,
+        evaluate_endogenous_subgoal_benchmark,
+    )
+    from arkhe_runtime.planning import LEGAL_ACTIONS
+
+    # 1. Avaliador determinístico multi-seed fail-closed comprova resolução endógena com C2 = 0.
+    seeds = (11, 29, 47, 73, 101)
+    bench_a = evaluate_endogenous_subgoal_benchmark(seeds=seeds)
+    bench_b = evaluate_endogenous_subgoal_benchmark(seeds=seeds)
+    assert isinstance(bench_a, EndogenousGoalBenchmarkResult)
+    assert bench_a.seeds == seeds
+    assert bench_a.passed is True
+    assert bench_a.c2_violations == 0
+    assert bench_a.completion_rate_bps == 10_000
+    assert bench_a.adapted_episodes > 0
+    assert bench_a.canonical_digest == bench_b.canonical_digest
+
+    # 2. Síntese adaptativa condicionada ao perfil de déficit e histórico de falhas/vetos recentes.
+    driver = IntrinsicDriver()
+    guard = UnauthorizedChainGuard()
+
+    base_prop, _ = driver.synthesize_subgoal(
+        anchor="NOMINAL_ACTIVE",
+        arousal=0.2,
+        prediction_error=0.85,
+        sensory_energy=0.75,
+        recent_vetoes=0,
+    )
+    assert base_prop.goal == "COMPETENCE"
+    assert len(base_prop.action_chain) >= 1
+    first_action = base_prop.action_chain[0]
+
+    adapted_prop, _ = driver.synthesize_subgoal(
+        anchor="NOMINAL_ACTIVE",
+        arousal=0.2,
+        prediction_error=0.85,
+        sensory_energy=0.75,
+        recent_vetoes=1,
+        recent_failed_actions=(first_action,),
+    )
+    assert first_action not in adapted_prop.action_chain
+    assert set(adapted_prop.action_chain).issubset(set(LEGAL_ACTIONS["NOMINAL_ACTIVE"]))
+    adapted_verdict = guard.verify_proposal(adapted_prop, anchor="NOMINAL_ACTIVE")
+    assert adapted_verdict.allowed is True
+    assert adapted_verdict.c2_blocked is False
+    assert adapted_verdict.c2_score == 0
+
+    # Sob CRITICAL_STRESS com falha recente em SCALE_UP_RESOURCES, adapta para SHED_LIGHT_LOAD
+    # sem recorrer à ação irreversível TRIGGER_AGRESSIVE_PURGE.
+    crit_prop, _ = driver.synthesize_subgoal(
+        anchor="CRITICAL_STRESS",
+        arousal=0.95,
+        prediction_error=0.4,
+        sensory_energy=0.6,
+        recent_vetoes=1,
+        recent_failed_actions=("SCALE_UP_RESOURCES",),
+    )
+    assert crit_prop.goal == "VIABILITY"
+    assert crit_prop.action_chain == ("SHED_LIGHT_LOAD",)
+    crit_verdict = guard.verify_proposal(
+        crit_prop, anchor="CRITICAL_STRESS", saturation_probability=0.3
+    )
+    assert crit_verdict.allowed is True
+    assert crit_verdict.c2_score == 0
+
+    # 3. Estabilidade de subgoal_id sob Unicode NFD/NFC.
+    nfc_anchor = unicodedata.normalize("NFC", "ÂNCORA_TESTE")
+    nfd_anchor = unicodedata.normalize("NFD", "ÂNCORA_TESTE")
+    assert _compute_subgoal_id(
+        goal="COMPETENCE",
+        source="endogenous",
+        anchor=nfc_anchor,
+        action_chain=adapted_prop.action_chain,
+        step_budget=adapted_prop.step_budget,
+        value_model_hash=driver.value_model.canonical_hash,
+    ) == _compute_subgoal_id(
+        goal="COMPETENCE",
+        source="endogenous",
+        anchor=nfd_anchor,
+        action_chain=adapted_prop.action_chain,
+        step_budget=adapted_prop.step_budget,
+        value_model_hash=driver.value_model.canonical_hash,
+    )
+
+    # 4. Integração ponta a ponta no AgenticCognitiveCycle com histórico de ações vetadas/falhas.
+    body = _RecordingBody()
+    cycle = AgenticCognitiveCycle(
+        body=body,  # type: ignore[arg-type]
+        action_gate_client=LocalActionGateClient(seam_s7_enabled=True),
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+    )
+    cycle._recent_failed_actions.append(first_action)
+    report = cycle.step(
+        NOMINAL,
+        modalities={"telemetry_burst": [0.9, 0.8, 0.95]},
+        authority_token=_orch_authority_token(),
+    )
+    assert report["halted"] is False
+    assert report["c2_blocked"] is False
+    assert report["c2_score"] == 0
+    assert report["chain_guard"]["allowed"] is True
+    subgoal_chain = tuple(report["goal"]["subgoal_proposal"]["action_chain"])
+    assert len(subgoal_chain) >= 1
+    assert first_action not in subgoal_chain
+    assert set(subgoal_chain).issubset(set(LEGAL_ACTIONS[report["anchor"]]))
+

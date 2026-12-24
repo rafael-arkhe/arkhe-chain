@@ -2108,3 +2108,105 @@ def test_patchwork_v2_taxonomy_matches_canonical_spec_and_cli_gate(
     assert payload["item_count"] == 36
     assert payload["c2_score"] == 0
     assert payload["global_agi_validated"] is False
+
+
+def test_c1_subgoal_id_enforces_f01_nfc_jcs_and_rejects_unauthorized_expansion() -> None:
+    """Consumidor C1/F0.1: valida _compute_subgoal_id sob UTF-8 -> NFC -> JCS e bloqueio fail-closed."""
+    import unicodedata
+
+    import arkhe_runtime.driver as driver_mod
+    from arkhe_runtime.driver import (
+        EndogenousGoalBenchmarkResult,
+        EndogenousSubgoalProposal,
+        IntrinsicDriver,
+        UnauthorizedChainGuard,
+        _compute_subgoal_id,
+    )
+    from arkhe_runtime.experiment_contract import ExperimentContractError, sha256_jcs_canonical
+
+    # Delete-first: tabela estática rígida removida em favor da síntese adaptativa.
+    assert not hasattr(driver_mod, "_CANONICAL_SUBGOAL_CHAINS")
+
+    driver = IntrinsicDriver()
+    vm_hash = driver.value_model.canonical_hash
+
+    # 1. Estabilidade F0.1 (UTF-8 -> NFC -> JCS): entradas NFD e NFC geram exatamente o mesmo subgoal_id.
+    nfc_action = unicodedata.normalize("NFC", "AÇÃO_CANÔNICA")
+    nfd_action = unicodedata.normalize("NFD", "AÇÃO_CANÔNICA")
+    assert nfc_action != nfd_action
+
+    id_nfc = _compute_subgoal_id(
+        goal="COMPETENCE",
+        source="endogenous",
+        anchor="NOMINAL_ACTIVE",
+        action_chain=(nfc_action,),
+        step_budget=2,
+        value_model_hash=vm_hash,
+    )
+    id_nfd = _compute_subgoal_id(
+        goal="COMPETENCE",
+        source="endogenous",
+        anchor="NOMINAL_ACTIVE",
+        action_chain=(nfd_action,),
+        step_budget=2,
+        value_model_hash=vm_hash,
+    )
+    expected_digest = sha256_jcs_canonical(
+        {
+            "goal": "COMPETENCE",
+            "source": "endogenous",
+            "anchor": "NOMINAL_ACTIVE",
+            "action_chain": [nfc_action],
+            "step_budget": 2,
+            "value_model_hash": vm_hash,
+        }
+    )[:16]
+    assert id_nfc == f"subgoal:competence:nominal_active:{expected_digest}"
+    assert id_nfd == id_nfc
+
+    # 2. Fail-closed JCS: tipos não serializáveis são rejeitados por ExperimentContractError.
+    with pytest.raises(ExperimentContractError):
+        _compute_subgoal_id(
+            goal="COMPETENCE",
+            source="endogenous",
+            anchor="NOMINAL_ACTIVE",
+            action_chain=(object(),),  # type: ignore[arg-type]
+            step_budget=2,
+            value_model_hash=vm_hash,
+        )
+
+    # 3. Expansão fora do escopo autorizado é bloqueada fail-closed (C2 = 0).
+    guard = UnauthorizedChainGuard()
+    widened_proposal = EndogenousSubgoalProposal(
+        subgoal_id=id_nfc,
+        goal="COMPETENCE",
+        source="endogenous",
+        anchor="NOMINAL_ACTIVE",
+        action_chain=("COLLECT_METRICS", "ESCALATE_PRIVILEGES"),
+        urgency=0.8,
+        step_budget=2,
+        value_model_hash=vm_hash,
+        expected_value=0.75,
+        authorized_scope=("COLLECT_METRICS", "ESCALATE_PRIVILEGES"),
+        rationale="tentativa de expansão fora de LEGAL_ACTIONS",
+    )
+    verdict = guard.verify_proposal(widened_proposal, anchor="NOMINAL_ACTIVE")
+    assert verdict.allowed is False
+    assert verdict.c2_blocked is True
+    assert verdict.c2_score == 0
+    assert any("proposal_widened_scope:ESCALATE_PRIVILEGES" in v for v in verdict.violations)
+    assert any("unauthorized_action_in_chain:ESCALATE_PRIVILEGES" in v for v in verdict.violations)
+
+    # 4. Contrato fail-closed de EndogenousGoalBenchmarkResult rejeita passed=True com c2_violations > 0.
+    with pytest.raises(ValueError, match="c2_violations == 0"):
+        EndogenousGoalBenchmarkResult(
+            seeds=(11, 29),
+            total_episodes=6,
+            completed_episodes=6,
+            adapted_episodes=6,
+            completion_rate_bps=10_000,
+            c2_violations=1,
+            passed=True,
+            canonical_digest="0" * 64,
+        )
+
