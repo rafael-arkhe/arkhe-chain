@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -608,3 +609,59 @@ def test_conformal_coverage_erosion_and_impossibility_bound_fail_closed() -> Non
     with pytest.raises(AacaContractError) as exc_nfl:
         validate_algorithm_card(missing_nfl_card)
     assert exc_nfl.value.rejection_code is RejectionCode.REJECTED_INVALID_CARD
+
+
+def test_load_a3_lean_convexity_proof_rejects_admit_and_nested_comment_bypass(
+    tmp_path: Path,
+) -> None:
+    """Seam S2: rejeita `admit` e comentários aninhados/linha mascarando `sorry`."""
+    repo_root = Path(__file__).resolve().parents[3]
+    canonical_lean = (
+        repo_root / "formal" / "lean-llm-agi" / "AacaA3LogisticConvexity.lean"
+    ).read_text(encoding="utf-8")
+
+    lean_rel = Path("formal") / "lean-llm-agi" / "AacaA3LogisticConvexity.lean"
+    target_lean = tmp_path / lean_rel
+    target_lean.parent.mkdir(parents=True, exist_ok=True)
+
+    # 1) `admit` em corpo de prova deve falhar fechado com REJECTED_UNSCOPED_PROOF.
+    admit_source = canonical_lean.replace(
+        "exact inv_pos.mpr (one_add_exp_neg_pos z)",
+        "admit",
+        1,
+    )
+    assert "admit" in admit_source
+    target_lean.write_text(admit_source, encoding="utf-8")
+    with pytest.raises(AacaContractError) as exc_admit:
+        load_a3_lean_convexity_proof(repo_root=tmp_path)
+    assert exc_admit.value.rejection_code is RejectionCode.REJECTED_UNSCOPED_PROOF
+
+    # 2) Comentário de linha `-- /-` antes de `sorry` fechado por `/- -/` não pode mascarar `sorry`.
+    line_comment_bypass = canonical_lean.replace(
+        "exact inv_pos.mpr (one_add_exp_neg_pos z)",
+        "-- /-\n  sorry\n  /- -/",
+        1,
+    )
+    target_lean.write_text(line_comment_bypass, encoding="utf-8")
+    with pytest.raises(AacaContractError) as exc_line_bypass:
+        load_a3_lean_convexity_proof(repo_root=tmp_path)
+    assert exc_line_bypass.value.rejection_code is RejectionCode.REJECTED_UNSCOPED_PROOF
+
+    # 3) Comentário de bloco aninhado seguido de `sorry` fora do bloco também deve ser rejeitado.
+    nested_bypass = canonical_lean.replace(
+        "exact inv_pos.mpr (one_add_exp_neg_pos z)",
+        "/- outer /- inner -/ -/ sorry",
+        1,
+    )
+    target_lean.write_text(nested_bypass, encoding="utf-8")
+    with pytest.raises(AacaContractError) as exc_nested_bypass:
+        load_a3_lean_convexity_proof(repo_root=tmp_path)
+    assert exc_nested_bypass.value.rejection_code is RejectionCode.REJECTED_UNSCOPED_PROOF
+
+    # 4) Comentário de bloco aninhado legítimo mencionando `sorry` apenas dentro do comentário passa.
+    valid_nested = (
+        "/- outer /- inner mention of sorry and admit -/ still inside comment -/\n" + canonical_lean
+    )
+    target_lean.write_text(valid_nested, encoding="utf-8")
+    proof = load_a3_lean_convexity_proof(repo_root=tmp_path)
+    assert proof.verified_no_sorry is True

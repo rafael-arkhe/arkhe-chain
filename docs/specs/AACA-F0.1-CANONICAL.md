@@ -1,25 +1,28 @@
-# Especificação Canônica `AACA-F0.1 v2.2.16-R4` (Consolidada)
+# Especificação Canônica `AACA-F0.1 v2.2.16-R5` (Consolidada)
 
 - **Identificador canônico:** `AACA-F0.1`
-- **Versão consolidada:** `v2.2.16-R4`
-- **Status normativo:** `READY_FOR_IMPLEMENTATION` *(elevado a partir de `REVISION REQUIRED` após o fechamento integral dos 5 addenda bloqueantes nos blocos `B22–B28`)*
+- **Versão consolidada:** `v2.2.16-R5` *(fusão integral e definitiva da base `v2.2.16-R4` e dos cinco fechamentos bloqueadores `R4-01..R4-05` em documento único, sem adendos paralelos)*
+- **Status normativo:** `READY_FOR_IMPLEMENTATION` *(elevado a partir de `REVISION REQUIRED` após o fechamento integral e sem contradições internas dos blocos `B22–B28`)*
+- **Fonte única de verdade de schemas:** `schemas/aaca/aaca-f0.v1.schema.json` (`$id: https://arkhe.dev/schemas/aaca/aaca-f0.v1.schema.json`, Draft 2020-12: `P_v1`, `exit_status`, `BootstrapManifest`, `CauseResolutionEvent`, `AlgorithmCardV1`)
 - **Invariante epistêmica de estágio:** `SPECIFIED != IMPLEMENTED != VERIFIED != INDEPENDENTLY_VERIFIED`
 - **Estágio epistêmico atual deste documento:** `SPECIFIED` (este documento fecha a especificação normativa; não constitui evidência de implementação, verificação automatizada de runtime ou auditoria independente).
-- **Escopo:** Contratos normativos determinísticos e *fail-closed* do núcleo de persistência, serialização canônica, framing binário de preimages, causalidade de resolução e provas de inclusão Merkle da camada `AACA-F0.1` em `rafael-arkhe/arkhe-chain`.
+- **Escopo:** Contratos normativos determinísticos e *fail-closed* do núcleo de persistência, serialização canônica, bootstrap Ed25519, framing binário de preimages, causalidade de resolução, provas Merkle RFC 9162 iterativas e deduplicação em 5 fases sem perda de atestação da camada `AACA-F0.1` em `rafael-arkhe/arkhe-chain`.
 
 ---
 
-## 1. Disciplina Epistêmica e Escopo de Fechamento
+## 1. Disciplina Epistêmica e Escopo Consolidado (`v2.2.16-R5`)
 
-Esta especificação consolida os cinco addenda bloqueantes de `AACA-F0.1 v2.2.16-R4` em um documento único, versionado e testável automaticamente:
+Esta especificação é o **único documento normativo canônico** de `AACA-F0.1` (`v2.2.16-R5`), estruturado em 9 seções com numeração única e não-sobreposta cobrindo integralmente os blocos `B22–B28` e alinhado 1-para-1 aos 5 contratos de `schemas/aaca/aaca-f0.v1.schema.json`:
 
-1. **B22 (`P1–P13` + Domínio Numérico + Limites Agregados):** restauração da matriz exaustiva `P1–P13`, fechamento do domínio numérico decimal→IEEE 754 `binary64` e tabela normativa de limites agregados.
-2. **B23 (SQLite WAL + `synchronous=FULL`):** correção da ordem de checagem em `Confirm()` e `Abandon()` para consultar `idempotency_key` **antes** do estado `RESERVED`, garantindo transições atômicas e *crash-safety*.
-3. **B24 (`CauseResolutionEvent` / `TC-236`):** imposição estrita de `resolved_index > introduced_index`, proibindo igualdade (`resolved_index == introduced_index`) e inversão (`resolved_index < introduced_index`).
-4. **B25 (Merkle RFC 9162 §2.1.4.2):** substituição integral do `Reconstruct()` recursivo pelo algoritmo **iterativo** compatível com RFC 9162 §2.1.4.2, com separação de domínio `0x00`/`0x01` e vetores de teste completos `1..9`.
-5. **B26 (Framing Binário de Preimages):** especificação inequívoca por prefixo de domínio e prefixo de comprimento para `ResultDigestInput` e `TransitionDigestInput`.
-6. **B27 (Unicode 15.0.0 NFC → JCS RFC 8785):** fechamento da cadeia normativa de normalização e substituição definitiva do digest abreviado legado pelo SHA-256 real e verificado de `NormalizationTest.txt` Unicode 15.0.0.
-7. **B28 (Prontidão e Separação de Estágios):** critérios de promoção de `REVISION REQUIRED` para `READY_FOR_IMPLEMENTATION` sob a disciplina `SPECIFIED != IMPLEMENTED != VERIFIED != INDEPENDENTLY_VERIFIED`.
+1. **Seção 1 (Disciplina Epistêmica e Escopo):** governança de documento único, disciplina `τ` fail-closed e rastreabilidade direta para `schemas/aaca/aaca-f0.v1.schema.json`.
+2. **Seção 2 (Tabelas Normativas de Estados `Q/R`):** máquinas de estados determinísticas para reserva/comprometimento (`Q`) e resultado/resolução causal (`R`).
+3. **Seção 3 — Bloco B22 (`P1–P13` + Domínio Numérico + Limites Agregados):** matriz exaustiva unificada `P1–P13` em bijeção exata com `exit_status` (`ERR_B22_P01..P13`), fechamento numérico decimal→IEEE 754 `binary64` e tabela normativa de limites agregados.
+4. **Seção 4 — Bloco B23 (SQLite WAL + `synchronous=FULL` + `IDEMP-BEFORE-RESERVED-01`):** persistência durável *crash-safe* e precedência obrigatória da consulta de `idempotency_key` **antes** da guarda de estado `RESERVED` em `Reserve()`, `Confirm()` e `Abandon()`.
+5. **Seção 5 — Bloco B24 (`CauseResolutionEvent` Imutável / `TC-236`):** invariante causal estrito `0 <= introduced_index < resolved_index < tree_size` (`resolved_index > introduced_index`, `causal_delta == resolved_index - introduced_index >= 1`, `immutable: true`), alinhado a `CauseResolutionEvent` em `aaca-f0.v1.schema.json`.
+6. **Seção 6 — Bloco B25 (Merkle RFC 9162 Iterativo — `RFC9162-ITER-01`):** construção iterativa de `MTH` (`O(log n)`, zero recursão), verificação iterativa de prova de inclusão (**RFC 9162 §2.1.3.2**), verificação iterativa de prova de consistência (**RFC 9162 §2.1.4.2**), separação de domínio `0x00`/`0x01` e vetores normativos completos `1..9`.
+7. **Seção 7 — Bloco B26 (Bootstrap Ed25519 + Disponibilidade e Framing Binário `B26.2`):** restauração do contrato de bootstrap Ed25519 e estados de disponibilidade (`AVAILABLE`, `DEGRADED`, `UNAVAILABLE`) alinhado a `BootstrapManifest`, mais subseção explícita `B26.2` com gramática única prefix-free (`LP32_BE`) para `ResultDigestInput`, `TransitionDigestInput` e `BootstrapManifestInput`.
+8. **Seção 8 — Bloco B27 (Unicode 15.0.0 NFC → JCS RFC 8785 e Âncoras Verificadas):** registro explícito e sem conflito das duas âncoras verificadas — projeção offline `ucd15_projection_sha256` sobre `286719` codepoints (`τ: LEMMA`) e referência `NormalizationTest.txt` Unicode 15.0.0.
+9. **Seção 9 — Bloco B28 (Deduplicação em 5 Fases sem Perda de Atestação e Fronteira Epistêmica):** restauração do protocolo determinístico de deduplicação em 5 fases preservando integralmente a atestação, aliado à disciplina `SPECIFIED != IMPLEMENTED != VERIFIED != INDEPENDENTLY_VERIFIED` (`AACA-I9`, `AACA-I12`).
 
 ---
 
@@ -31,47 +34,49 @@ Todas as transições das máquinas de estados `Q` (Reserva/Comprometimento) e `
 
 | Estado Origem (`Q`) | Operação | Pré-condição Normativa | Estado Destino (`Q'`) | Efeito / Código de Erro |
 | :--- | :--- | :--- | :--- | :--- |
-| `UNRESERVED` | `Reserve(idempotency_key, spec_digest)` | `idempotency_key` inédita; limites `B22` satisfeitos | `RESERVED` | Persiste reserva + `idempotency_key` atomicamente |
+| `UNRESERVED` | `Reserve(idempotency_key, spec_digest)` | `idempotency_key` inédita (verificada **antes** de `RESERVED`); limites `B22` satisfeitos | `RESERVED` | Persiste reserva + `idempotency_key` atomicamente |
+| `RESERVED` | `Reserve(idempotency_key, spec_digest)` | Mesma `idempotency_key` e mesmo `request_digest` | `RESERVED` | Replay idempotente: retorna recibo persistido (`B23`) |
 | `RESERVED` | `Confirm(idempotency_key, result_digest)` | `idempotency_key` inédita (verificada **antes** do estado `RESERVED` em `B23`) | `CONFIRMED` | Persiste confirmação + `idempotency_key` atomicamente |
 | `RESERVED` | `Abandon(idempotency_key, reason_code)` | `idempotency_key` inédita (verificada **antes** do estado `RESERVED` em `B23`) | `ABANDONED` | Persiste abandono + `idempotency_key` atomicamente |
 | `CONFIRMED` | `Confirm(idempotency_key, result_digest)` | Mesma `idempotency_key` e mesmo `request_digest` | `CONFIRMED` | Replay idempotente: retorna recibo persistido (`B23`) |
 | `ABANDONED` | `Abandon(idempotency_key, reason_code)` | Mesma `idempotency_key` e mesmo `request_digest` | `ABANDONED` | Replay idempotente: retorna recibo persistido (`B23`) |
-| `CONFIRMED` / `ABANDONED` | `Confirm(...)` / `Abandon(...)` | Mesma `idempotency_key` com `request_digest` divergente | Inalterado | Rejeita com `ERR_IDEMPOTENCY_CONFLICT` |
-| `UNRESERVED` / `CONFIRMED` / `ABANDONED` | `Confirm(...)` / `Abandon(...)` | `idempotency_key` inédita e estado atual `!= RESERVED` | Inalterado | Rejeita com `ERR_INVALID_STATE_TRANSITION` |
+| `RESERVED` / `CONFIRMED` / `ABANDONED` | `Reserve(...)` / `Confirm(...)` / `Abandon(...)` | Mesma `idempotency_key` com `request_digest` ou operação divergente | Inalterado | Rejeita *fail-closed* com `ERR_IDEMPOTENCY_CONFLICT` |
+| `UNRESERVED` / `CONFIRMED` / `ABANDONED` | `Confirm(...)` / `Abandon(...)` | `idempotency_key` inédita e estado atual `!= RESERVED` | Inalterado | Rejeita *fail-closed* com `ERR_INVALID_STATE_TRANSITION` |
+| `RESERVED` | `Reserve(...)` | `idempotency_key` inédita e recurso já em `RESERVED` | Inalterado | Rejeita *fail-closed* com `ERR_INVALID_STATE_TRANSITION` (`REJECTED_RESERVED`) |
 
 ### 2.2 Tabela de Estados `R` — Ciclo de Resultado e Resolução Causal
 
 | Estado Origem (`R`) | Evento / Operação | Pré-condição Normativa | Estado Destino (`R'`) | Efeito / Código de Erro |
 | :--- | :--- | :--- | :--- | :--- |
-| `PENDING` | `CauseResolutionEvent(introduced_index, resolved_index)` | `resolved_index > introduced_index` (`B24` / `TC-236`) e `Q == CONFIRMED` | `RESOLVED` | Emite recibo encadeado com `TransitionDigestInput` (`B26`) |
-| `PENDING` | `CauseResolutionEvent(introduced_index, resolved_index)` | `resolved_index <= introduced_index` | Inalterado | Rejeita *fail-closed* com `ERR_CAUSE_RESOLUTION_ORDER` |
+| `PENDING` | `CauseResolutionEvent(introduced_index, resolved_index)` | `0 <= introduced_index < resolved_index < tree_size` (`B24` / `TC-236`) e `Q == CONFIRMED` | `RESOLVED` | Emite recibo encadeado com `TransitionDigestInput` (`B26.2`) |
+| `PENDING` | `CauseResolutionEvent(introduced_index, resolved_index)` | `resolved_index <= introduced_index` ou `resolved_index >= tree_size` | Inalterado | Rejeita *fail-closed* com `ERR_CAUSE_RESOLUTION_ORDER` |
 | `PENDING` | `RejectResult(reason_code)` | Violação de `P1–P13` (`B22`) ou falha de prova `B25` | `REJECTED` | Persiste rejeição assinável com código determinístico |
-| `RESOLVED` / `REJECTED` | `Reconcile(audit_receipt)` | Recibo verificado com inclusão Merkle `B25` | `RECONCILED` | Estado terminal auditável (`Seam S6`) |
-| `RECONCILED` | Qualquer mutação | Estado terminal imutável | Inalterado | Rejeita com `ERR_TERMINAL_STATE` |
+| `RESOLVED` / `REJECTED` | `Reconcile(audit_receipt)` | Recibo verificado com inclusão/consistência Merkle `B25` | `RECONCILED` | Estado terminal auditável (`Seam S6`) |
+| `RECONCILED` | Qualquer mutação | Estado terminal imutável | Inalterado | Rejeita *fail-closed* com `ERR_TERMINAL_STATE` |
 
 ---
 
-## 3. Bloco B22 — Matriz Exaustiva `P1–P13`, Domínio Numérico Decimal→`binary64` e Limites Agregados
+## 3. Bloco B22 — Matriz Exaustiva Unificada `P1–P13`, Domínio Numérico Decimal→`binary64` e Limites Agregados
 
-### 3.1 Matriz Exaustiva `P1–P13`
+### 3.1 Matriz Exaustiva `P1–P13` (Bijeção 1-para-1 com `exit_status` em `aaca-f0.v1.schema.json`)
 
-Todo artefato de entrada JSON submetido ao pipeline `AACA-F0.1` DEVE satisfazer integralmente os predicados normativos `P1` a `P13`. A violação de qualquer predicado resulta em rejeição *fail-closed* antes de qualquer escrita em ledger ou cálculo de digest.
+Todo artefato de entrada JSON submetido ao pipeline `AACA-F0.1` DEVE satisfazer integralmente os 13 predicados normativos `P1` a `P13`. A violação de qualquer predicado resulta em rejeição *fail-closed* antes de qualquer escrita em ledger ou cálculo de digest, emitindo o objeto `exit_status` (`schema_version = "arkhe.aaca.exit-status.v1"`) com mapeamento bijetivo entre `failed_predicate` e `rejection_code`:
 
-| ID | Predicado Normativo | Regra de Validação | Código de Rejeição |
-| :--- | :--- | :--- | :--- |
-| `P1` | Codificação UTF-8 estrita | Sequência de bytes DEVE ser UTF-8 válido (RFC 3629), sem *overlong encodings* nem *lone surrogates* (`U+D800..U+DFFF`). | `ERR_B22_P01_INVALID_UTF8` |
-| `P2` | Normalização Unicode 15.0.0 NFC | Toda string JSON (chaves e valores) DEVE ser normalizada para NFC conforme Unicode 15.0.0 (`B27`) antes da ordenação de chaves. | `ERR_B22_P02_NFC_REQUIRED` |
-| `P3` | Ausência de chaves duplicadas pós-NFC | Após normalização NFC, um objeto JSON NÃO PODE conter duas chaves com a mesma sequência de unidades de código UTF-16. | `ERR_B22_P03_DUPLICATE_KEY` |
-| `P4` | Gramática JSON estrita (RFC 8259) | Sem vírgulas finais, sem comentários, sem strings com aspas simples e sem bytes remanescentes após o valor raiz. | `ERR_B22_P04_INVALID_JSON` |
-| `P5` | Fechamento numérico decimal→`binary64` | Todo literal numérico decimal DEVE mapear sem perda para um IEEE 754 `binary64` finito com *round-trip* exato conforme §3.2. | `ERR_B22_P05_NUMERIC_DOMAIN` |
-| `P6` | Proibição de `NaN` e `±Infinity` | Valores não finitos (`NaN`, `+Infinity`, `-Infinity`) e literais que causem *overflow* para `±Infinity` são estritamente proibidos. | `ERR_B22_P06_NON_FINITE` |
-| `P7` | Normalização canônica de `-0.0` | Qualquer representação numérica de zero negativo (`-0`, `-0.0`, `-0e0`) DEVE ser normalizada para `0` antes do cálculo de digest. | `ERR_B22_P07_NEGATIVE_ZERO` |
-| `P8` | Faixa segura para inteiros normativos | Campos declarados como inteiros (`leaf_index`, `tree_size`, `introduced_index`, `resolved_index`, contadores) DEVEM pertencer ao intervalo exato `[-9007199254740991, 9007199254740991]` (`±(2^53 - 1)`), ou `>= 0` quando não-assinados. | `ERR_B22_P08_UNSAFE_INTEGER` |
-| `P9` | Profundidade máxima de aninhamento | Profundidade estrutural de objetos/arrays aninhados DEVE ser `<= MAX_JSON_DEPTH`. | `ERR_B22_P09_MAX_DEPTH` |
-| `P10` | Limite agregado de bytes do payload | Tamanho total do payload UTF-8 de entrada e da saída JCS DEVE ser `<= MAX_PAYLOAD_BYTES`. | `ERR_B22_P10_MAX_BYTES` |
-| `P11` | Limites de cardinalidade e nós totais | Número de chaves por objeto, elementos por array, bytes por string e nós JSON totais DEVEM respeitar §3.3. | `ERR_B22_P11_AGGREGATE_LIMIT` |
-| `P12` | Ordenação determinística JCS (RFC 8785) | Chaves de objeto DEVEM ser ordenadas lexicograficamente por unidades de código UTF-16 (RFC 8785 §3.2.3), sem espaços em branco insignificantes. | `ERR_B22_P12_JCS_ORDER` |
-| `P13` | Idempotência de canonicalização | Para toda entrada válida `x`, `JCS(NFC(JCS(NFC(x)))) == JCS(NFC(x))` bit a bit. | `ERR_B22_P13_NON_IDEMPOTENT` |
+| ID | Predicado Normativo | Regra de Validação | Código de Rejeição (`exit_status.rejection_code`) | Status |
+| :--- | :--- | :--- | :--- | :--- |
+| `P1` | Codificação UTF-8 estrita | Sequência de bytes DEVE ser UTF-8 válido (RFC 3629), sem *overlong encodings* nem *lone surrogates* (`U+D800..U+DFFF`). | `ERR_B22_P01_INVALID_UTF8` | `CLOSED` |
+| `P2` | Normalização Unicode 15.0.0 NFC | Toda string JSON (chaves e valores) DEVE ser normalizada para NFC conforme Unicode 15.0.0 (`B27`, ancorado por `4ac0340e6d163db285c99178b365193115df0cb0ed5167bc506adf9a138ae02d`) antes da ordenação de chaves. | `ERR_B22_P02_NFC_REQUIRED` | `CLOSED` |
+| `P3` | Ausência de chaves duplicadas pós-NFC | Após normalização NFC, um objeto JSON NÃO PODE conter duas chaves com a mesma sequência de unidades de código UTF-16. | `ERR_B22_P03_DUPLICATE_KEY` | `CLOSED` |
+| `P4` | Gramática JSON estrita (RFC 8259) | Sem vírgulas finais, sem comentários, sem strings com aspas simples e sem bytes remanescentes após o valor raiz. | `ERR_B22_P04_INVALID_JSON` | `CLOSED` |
+| `P5` | Fechamento numérico decimal→`binary64` | Todo literal numérico decimal DEVE mapear sem perda para um IEEE 754 `binary64` finito com *round-trip* exato conforme §3.2. | `ERR_B22_P05_NUMERIC_DOMAIN` | `CLOSED` |
+| `P6` | Proibição de `NaN` e `±Infinity` | Valores não finitos (`NaN`, `+Infinity`, `-Infinity`) e literais que causem *overflow* para `±Infinity` são estritamente proibidos. | `ERR_B22_P06_NON_FINITE` | `CLOSED` |
+| `P7` | Normalização canônica de `-0.0` | Qualquer representação numérica de zero negativo (`-0`, `-0.0`, `-0e0`) DEVE ser normalizada para `0` antes do cálculo de digest. | `ERR_B22_P07_NEGATIVE_ZERO` | `CLOSED` |
+| `P8` | Faixa segura para inteiros normativos | Campos declarados como inteiros (`leaf_index`, `tree_size`, `introduced_index`, `resolved_index`, contadores) DEVEM pertencer ao intervalo exato `[-9007199254740991, 9007199254740991]` (`±(2^53 - 1)`), ou `>= 0` quando não-assinados (`SafeUInt53`). | `ERR_B22_P08_UNSAFE_INTEGER` | `CLOSED` |
+| `P9` | Profundidade máxima de aninhamento | Profundidade estrutural de objetos/arrays aninhados DEVE ser `<= MAX_JSON_DEPTH`. | `ERR_B22_P09_MAX_DEPTH` | `CLOSED` |
+| `P10` | Limite agregado de bytes do payload | Tamanho total do payload UTF-8 de entrada e da saída JCS DEVE ser `<= MAX_PAYLOAD_BYTES`. | `ERR_B22_P10_MAX_BYTES` | `CLOSED` |
+| `P11` | Limites de cardinalidade e nós totais | Número de chaves por objeto, elementos por array, bytes por string e nós JSON totais DEVEM respeitar §3.3. | `ERR_B22_P11_AGGREGATE_LIMIT` | `CLOSED` |
+| `P12` | Ordenação determinística JCS (RFC 8785) | Chaves de objeto DEVEM ser ordenadas lexicograficamente por unidades de código UTF-16 (RFC 8785 §3.2.3), sem espaços em branco insignificantes. | `ERR_B22_P12_JCS_ORDER` | `CLOSED` |
+| `P13` | Idempotência de canonicalização | Para toda entrada válida `x`, `JCS(NFC(JCS(NFC(x)))) == JCS(NFC(x))` bit a bit. | `ERR_B22_P13_NON_IDEMPOTENT` | `CLOSED` |
 
 ### 3.2 Fechamento do Domínio Numérico Decimal→IEEE 754 `binary64`
 
@@ -80,14 +85,14 @@ Todo artefato de entrada JSON submetido ao pipeline `AACA-F0.1` DEVE satisfazer 
 3. **Rejeição de perda silenciosa:**
    - Literais decimais cujo valor absoluto exceda `1.7976931348623157e+308` (*overflow* para `±Infinity`) DEVEM ser rejeitados (`ERR_B22_P06_NON_FINITE`).
    - Literais decimais não nulos que sofram *underflow* para `0.0` (magnitude `< 2^-1075`, ou seja, `< 2.4703282292062327e-324`) DEVEM ser rejeitados (`ERR_B22_P05_NUMERIC_DOMAIN`), evitando colapso silencioso para zero.
-   - Campos de domínio inteiro NÃO PODEM conter parte fracionária não nula nem exceder `2^53 - 1` (`9007199254740991`); inteiros de 64 bits completos em preimages binários (`B26`) são codificados em `u64` big-endian fora da camada JSON ou como strings decimais ASCII exatas quando transportados em JSON.
+   - Campos de domínio inteiro NÃO PODEM conter parte fracionária não nula nem exceder `2^53 - 1` (`9007199254740991`); inteiros de 64 bits completos em preimages binários (`B26.2`) são codificados em `u64_be` fora da camada JSON ou como strings decimais ASCII exatas quando transportados em JSON.
    - Zero negativo (`-0.0`) é obrigatoriamente colapsado para `0` (sem sinal negativo).
 
 ### 3.3 Limites Agregados Normativos
 
 | Parâmetro | Constante Normativa | Valor Máximo Permitido | Observação |
 | :--- | :--- | ---: | :--- |
-| Tamanho total do payload UTF-8 | `MAX_PAYLOAD_BYTES` | `1.048.576` bytes (1 MiB) | Verificado antes do parse completo |
+| Tamanho total do payload UTF-8 | `MAX_PAYLOAD_BYTES` | `1.048.576` bytes (1 MiB) | Verificado antes do parse completo e após serialização JCS |
 | Profundidade de aninhamento | `MAX_JSON_DEPTH` | `32` níveis | Raiz = nível 1 |
 | Chaves por objeto JSON | `MAX_OBJECT_KEYS` | `1.024` chaves | Contadas após normalização NFC |
 | Elementos por array JSON | `MAX_ARRAY_ELEMENTS` | `4.096` elementos | Aplicado a cada array individualmente |
@@ -96,7 +101,7 @@ Todo artefato de entrada JSON submetido ao pipeline `AACA-F0.1` DEVE satisfazer 
 
 ---
 
-## 4. Bloco B23 — Persistência SQLite WAL + `synchronous=FULL` e Idempotência Atômica
+## 4. Bloco B23 — Persistência SQLite WAL + `synchronous=FULL` e Precedência de Idempotência antes de `RESERVED`
 
 ### 4.1 Configuração Obrigatória do Motor SQLite
 
@@ -112,11 +117,11 @@ PRAGMA busy_timeout = 5000;
 - `journal_mode = WAL` com `synchronous = FULL` garante durabilidade contra queda de energia (*crash-safety*) e isolamento de leitores concorrentes sem corrupção de checkpoint.
 - Toda escrita de estado (`Reserve`, `Confirm`, `Abandon`) DEVE executar dentro de uma transação explícita `BEGIN IMMEDIATE ... COMMIT` (nunca `BEGIN DEFERRED`), eliminando *deadlocks* de promoção de trava sob concorrência.
 
-### 4.2 Ordem Obrigatória em `Confirm()` e `Abandon()` (Correção do Addendum B23)
+### 4.2 Ordem Obrigatória de Avaliação (`IDEMP-BEFORE-RESERVED-01`)
 
-Em revisões anteriores, a verificação do estado `RESERVED` precedia a consulta à tabela de idempotência, provocando falso erro `ERR_INVALID_STATE_TRANSITION` quando um cliente repetia `Confirm(idempotency_key, ...)` ou `Abandon(idempotency_key, ...)` após uma falha ocorrida **depois** do `COMMIT` e **antes** da entrega da resposta.
+Quando a guarda de estado `RESERVED` precede a consulta à tabela de idempotência, reenvios legítimos (*retries* pós-crash ocorridos **depois** do `COMMIT` e **antes** da entrega da resposta) falham espuriamente com erro de transição de estado.
 
-**Regra normativa corrigida (`B23`):** `Confirm()` e `Abandon()` DEVEM verificar a chave de idempotência (`idempotency_key`) **antes** de verificar se o registro está no estado `RESERVED`, dentro da mesma transação `BEGIN IMMEDIATE`:
+**Regra normativa (`IDEMP-BEFORE-RESERVED-01`):** `Reserve()`, `Confirm()` e `Abandon()` DEVEM consultar `idempotency_log` por `idempotency_key` (comparando `request_digest` em tempo constante) **antes** de inspecionar o estado `RESERVED`, dentro da mesma transação `BEGIN IMMEDIATE`:
 
 ```text
 FUNC Confirm(tx_id, idempotency_key, request_digest, result_digest):
@@ -125,7 +130,7 @@ FUNC Confirm(tx_id, idempotency_key, request_digest, result_digest):
                      FROM idempotency_log
                     WHERE idempotency_key = :idempotency_key
     2. IF existing IS NOT NULL:
-           IF existing.op == 'CONFIRM' AND existing.request_digest == request_digest:
+           IF existing.op == 'CONFIRM' AND constant_time_eq(existing.request_digest, request_digest):
                COMMIT
                RETURN existing.receipt_blob   -- Replay idempotente pós-crash (mesmo com state == CONFIRMED)
            ELSE:
@@ -147,47 +152,63 @@ O procedimento `Abandon(tx_id, idempotency_key, request_digest, reason_code)` se
 1. Consulta `idempotency_log` por `idempotency_key` **antes** de inspecionar `reservations.state`.
 2. Se `idempotency_key` existir com `op == 'ABANDON'` e mesmo `request_digest`, retorna o recibo persistido de forma idempotente; se houver divergência de operação ou `request_digest`, executa `ROLLBACK` e retorna `ERR_IDEMPOTENCY_CONFLICT`.
 3. Somente para `idempotency_key` inédita, exige `reservations.state == 'RESERVED'`, atualiza atomicamente para `'ABANDONED'` e registra `idempotency_key` no mesmo `COMMIT`.
+4. Em `Reserve(tx_id, idempotency_key, request_digest, spec_digest)`, a consulta de idempotência igualmente precede a verificação de recurso já `RESERVED`: replay com mesmo `request_digest` retorna o recibo armazenado (`idempotent_replay = true`); chave inédita sobre recurso `RESERVED` falha fechado (`ERR_INVALID_STATE_TRANSITION` / `REJECTED_RESERVED`).
+
+- **Classificação `τ`:** `τ: LEMMA` (propriedade verificável por máquina de estados determinística e *crash-injection* SQLite WAL).
 
 ---
 
-## 5. Bloco B24 — `CauseResolutionEvent` e Caso Normativo `TC-236`
+## 5. Bloco B24 — `CauseResolutionEvent` Imutável e Caso Normativo `TC-236`
 
-Todo `CauseResolutionEvent` vincula o índice lógico em que uma causa/pendência foi introduzida (`introduced_index`, inteiro não-negativo) ao índice lógico em que ela foi resolvida (`resolved_index`, inteiro não-negativo).
+Todo `CauseResolutionEvent` (`schema_version = "arkhe.aaca.cause-resolution-event.v1"` em `schemas/aaca/aaca-f0.v1.schema.json`) é um registro append-only **estritamente imutável** (`immutable: true`) que vincula o índice lógico de introdução de uma causa (`introduced_index`, `SafeUInt53`) ao índice lógico de resolução (`resolved_index`, `SafeUInt53`) sob uma árvore de tamanho `tree_size`.
 
-### 5.1 Invariante Causal Estrita
+### 5.1 Invariante Causal Estrito (`CAUSAL-INDEX-01`)
 
 ```text
+0 <= introduced_index < resolved_index < tree_size
 resolved_index > introduced_index
+causal_delta == resolved_index - introduced_index >= 1
 ```
 
-- A desigualdade é **estrita**: igualdade (`resolved_index == introduced_index`) e inversão temporal (`resolved_index < introduced_index`) são **PROIBIDAS** e DEVEM ser rejeitadas em modo *fail-closed* com `ERR_CAUSE_RESOLUTION_ORDER`.
-- Nenhum evento pode introduzir e resolver a mesma causa no mesmo índice lógico; a resolução requer ao menos um passo causal estritamente posterior (`resolved_index >= introduced_index + 1`).
+- A desigualdade é **estrita**: igualdade (`resolved_index == introduced_index`) e inversão temporal (`resolved_index < introduced_index`), bem como `resolved_index >= tree_size`, `causal_delta != resolved_index - introduced_index` ou `immutable != true`, são **PROIBIDAS** e DEVEM ser rejeitadas em modo *fail-closed* com `ERR_CAUSE_RESOLUTION_ORDER`.
+- Para registros abertos (ainda não resolvidos no log), `resolved_index` é ausente/`null`; ao emitir um `CauseResolutionEvent`, exige-se ao menos um passo causal posterior (`resolved_index >= introduced_index + 1`).
+- Quando acompanhado de prova de consistência RFC 9162 (`B25`) entre o snapshot de introdução (`first = introduced_index + 1`) e o snapshot de resolução (`second = resolved_index + 1`), a condição `0 < first < second <= tree_size` decorre diretamente de `resolved_index > introduced_index`.
 
 ### 5.2 Matriz de Casos Normativos `TC-236`
 
-| Caso `TC-236` | `introduced_index` | `resolved_index` | Condição | Veredito Normativo | Código |
-| :--- | ---: | ---: | :--- | :--- | :--- |
-| `TC-236a` | `5` | `5` | `resolved_index == introduced_index` | `REJECT` (proibido) | `ERR_CAUSE_RESOLUTION_ORDER` |
-| `TC-236b` | `5` | `4` | `resolved_index < introduced_index` | `REJECT` (inversão causal) | `ERR_CAUSE_RESOLUTION_ORDER` |
-| `TC-236c` | `0` | `0` | `resolved_index == introduced_index` (origem) | `REJECT` (proibido) | `ERR_CAUSE_RESOLUTION_ORDER` |
-| `TC-236d` | `4` | `5` | `resolved_index > introduced_index` | `ACCEPT` | `OK` |
-| `TC-236e` | `0` | `8` | `resolved_index > introduced_index` | `ACCEPT` | `OK` |
+| Caso `TC-236` | `introduced_index` | `resolved_index` | `tree_size` | Condição | Veredito Normativo | Código |
+| :--- | ---: | ---: | ---: | :--- | :--- | :--- |
+| `TC-236a` | `5` | `5` | `9` | `resolved_index == introduced_index` | `REJECT` (proibido) | `ERR_CAUSE_RESOLUTION_ORDER` |
+| `TC-236b` | `5` | `4` | `9` | `resolved_index < introduced_index` | `REJECT` (inversão causal) | `ERR_CAUSE_RESOLUTION_ORDER` |
+| `TC-236c` | `0` | `0` | `9` | `resolved_index == introduced_index` (origem) | `REJECT` (proibido) | `ERR_CAUSE_RESOLUTION_ORDER` |
+| `TC-236d` | `4` | `5` | `9` | `resolved_index > introduced_index` (`causal_delta = 1`) | `ACCEPT` | `OK` |
+| `TC-236e` | `0` | `8` | `9` | `resolved_index > introduced_index` (`causal_delta = 8`) | `ACCEPT` | `OK` |
+
+- **Classificação `τ`:** `τ: LEMMA` (desigualdade estrita e imutabilidade verificáveis mecanicamente via schema + invariante semântico).
 
 ---
 
-## 6. Bloco B25 — Árvore de Merkle RFC 9162 §2.1.4.2 (`Reconstruct()` Iterativo + Vetores 1..9)
+## 6. Bloco B25 — Árvore de Merkle RFC 9162 Estritamente Iterativa (`RFC9162-ITER-01` + Vetores `1..9`)
 
-### 6.1 Separação de Domínio Criptográfico (RFC 9162 §2.1)
+### 6.1 Separação de Domínio Criptográfico (RFC 9162 §2.1.1)
 
 Todas as funções de resumo usam `SHA-256` (32 bytes) com prefixo de 1 byte obrigatório para prevenção de ataque de segunda pré-imagem entre folhas e nós internos:
 
 - **Árvore vazia:** `MTH({}) = SHA-256(b"") = e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`
 - **Folha (`0x00`):** `HashLeaf(d) = SHA-256(0x00 || d)`
-- **Nó interno (`0x01`):** `HashNode(l, r) = SHA-256(0x01 || l || r)`
+- **Nó interno (`0x01`):** `HashNode(l, r) = SHA-256(0x01 || l || r)` com `len(l) == 32` e `len(r) == 32`
 
-### 6.2 Algoritmo Iterativo `Reconstruct()` Compatível com RFC 9162 §2.1.4.2
+### 6.2 Construção Iterativa de `MTH` (`O(log n)` em pilha explícita, zero recursão)
 
-O algoritmo recursivo anterior é **substituído integralmente** pelo procedimento iterativo abaixo (compatível com RFC 9162 §2.1.4.2, complexidade `O(log n)` em tempo e `O(1)` em espaço de pilha):
+Para evitar esgotamento de pilha em árvores profundas ou índices adversariais (`u64`):
+
+1. Mantém uma pilha explícita de pares `(altura, digest)`.
+2. Para cada folha `d_i`, empilha `(0, HashLeaf(d_i))` e reduz iterativamente enquanto os dois elementos do topo possuírem a mesma altura `h`, substituindo-os por `(h + 1, HashNode(left, right))`.
+3. Ao final, dobra os picos remanescentes da direita para a esquerda com `HashNode(left, right)`.
+
+### 6.3 Verificação Iterativa de Prova de Inclusão — RFC 9162 §2.1.3.2 (`reconstruct_iterative()`)
+
+O procedimento iterativo abaixo substitui integralmente qualquer reconstrução recursiva (complexidade `O(log n)` em tempo e `O(1)` em espaço de pilha):
 
 ```python
 def reconstruct_iterative(
@@ -196,7 +217,7 @@ def reconstruct_iterative(
     tree_size: int,
     audit_path: list[bytes],
 ) -> bytes:
-    """Reconstrução iterativa de raiz Merkle conforme RFC 9162 §2.1.4.2."""
+    """Reconstrução iterativa de raiz Merkle conforme RFC 9162 §2.1.3.2."""
     if tree_size <= 0 or leaf_index < 0 or leaf_index >= tree_size:
         raise ValueError("ERR_B25_INVALID_INDEX")
     if len(leaf_hash) != 32:
@@ -226,14 +247,34 @@ def reconstruct_iterative(
     return r
 ```
 
-### 6.3 Vetores de Teste Normativos Completos `1..9`
+A verificação de inclusão exige `constant_time_eq(r, expected_root)`; qualquer falha de pré-condição, comprimento de nó, nó excedente, caminho incompleto ou divergência de raiz falha fechado com `REJECTED_RFC9162_INCLUSION`.
+
+### 6.4 Verificação Iterativa de Prova de Consistência — RFC 9162 §2.1.4.2
+
+1. **Pré-condições fail-closed:** `0 < first <= second` e `len(first_hash) == len(second_hash) == 32`. Caso contrário, rejeitar com `REJECTED_RFC9162_CONSISTENCY`.
+2. **Igualdade (`first == second`):** válido se e somente se `len(proof) == 0` e `constant_time_eq(first_hash, second_hash)`.
+3. **Extensão estrita (`first < second`):**
+   - Exigir `len(proof) >= 1` e todos os elementos com exatos 32 bytes.
+   - Se `first` é potência exata de 2 (`(first & (first - 1)) == 0`), definir `path = [first_hash] + proof`; caso contrário, `path = list(proof)`.
+   - Inicializar `fn = first - 1`, `sn = second - 1`; enquanto `(fn & 1) == 1`: `fn >>= 1; sn >>= 1`.
+   - Inicializar `fr = path[0]`, `sr = path[0]`.
+   - Para cada `c` em `path[1:]`:
+     - Se `sn == 0`: rejeitar com `REJECTED_RFC9162_CONSISTENCY`.
+     - Se `(fn & 1) == 1` ou `fn == sn`: `fr = HashNode(c, fr)`, `sr = HashNode(c, sr)`, e enquanto `fn != 0` e `(fn & 1) == 0`: `fn >>= 1; sn >>= 1`.
+     - Caso contrário: `sr = HashNode(sr, c)`.
+     - `fn >>= 1; sn >>= 1`.
+   - **Pós-condição fail-closed:** exigir `sn == 0`, `constant_time_eq(fr, first_hash)` e `constant_time_eq(sr, second_hash)`.
+
+- **Classificação `τ`:** `τ: LEMMA` (equivalência direta à RFC 9162 §2.1.1, §2.1.3.2 e §2.1.4.2, verificada por vetores executáveis).
+
+### 6.5 Vetores de Teste Normativos Completos `1..9`
 
 Os 9 vetores abaixo utilizam folhas canônicas ASCII `leaf_i = "aaca-f01-leaf-" || str(i)` para `i ∈ {0..8}` com `HashLeaf(leaf_i) = SHA-256(0x00 || leaf_i)` e `HashNode(l, r) = SHA-256(0x01 || l || r)`. Cada vetor cobre `tree_size = 1..9` e é verificável deterministicamente por `reconstruct_iterative()`.
 
 <!-- AACA-F0.1-MERKLE-VECTORS-1-9:START -->
 ```json
 {
-  "rfc": "RFC 9162 §2.1.4.2",
+  "rfc": "RFC 9162 §2.1.3.2 / §2.1.4.2",
   "hash_algorithm": "SHA-256",
   "leaf_prefix_hex": "00",
   "node_prefix_hex": "01",
@@ -348,15 +389,35 @@ Os 9 vetores abaixo utilizam folhas canônicas ASCII `leaf_i = "aaca-f01-leaf-" 
 
 ---
 
-## 7. Bloco B26 — Framing Binário Inequívoco de Preimages (`ResultDigestInput` e `TransitionDigestInput`)
+## 7. Bloco B26 — Bootstrap Ed25519, Estados de Disponibilidade e Framing Binário de Preimages (`B26.2`)
 
-Para eliminar colisões por ambiguidade de concatenação (ex.: `("ab", "c")` vs `("a", "bc")`), todo preimage submetido a `SHA-256` DEVE usar **framing binário injetivo** composto por:
+### 7.1 `B26.1` — Bootstrap Ed25519 e Estados de Disponibilidade (`BootstrapManifest`)
 
-1. **Tag de domínio ASCII terminada em `0x00`** (única por tipo de preimage e versão de protocolo).
-2. **Campos de largura fixa** em *big-endian* (`u8`, `u32`, `u64`, `bytes32`).
-3. **Campos de largura variável** prefixados obrigatoriamente por `LP32(x) = u32_be(len(x)) || x`, onde `len(x)` é o número exato de bytes de `x`.
+Todo nó ou verificador `AACA-F0.1` inicializa sua raiz de confiança a partir de um `BootstrapManifest` fechado (`schema_version = "arkhe.aaca.bootstrap-manifest.v1"` em `schemas/aaca/aaca-f0.v1.schema.json`), proibindo qualquer campo `classification` autodeclarado ou propriedades extras:
 
-### 7.1 `ResultDigestInput`
+1. **Âncora criptográfica Ed25519 (RFC 8032):**
+   - `ed25519.algorithm = "Ed25519"`, com `key_id` não vazio, `public_key_hex` de 32 bytes (64 hex minúsculos, nunca 64 zeros), `signature_hex` de 64 bytes (128 hex minúsculos, nunca 128 zeros) e `signed_at_utc` em RFC 3339 UTC (`Z`).
+   - A assinatura cobre estritamente o preimage enquadrado de `BootstrapManifestInput` definido em §7.2 (`B26.2`), com `subject_digest.subject_type = "bootstrap_bundle"` e `domain_tag = "AACA:SUBJECT:BOOTSTRAP_BUNDLE:v1"`.
+2. **Estados normativos de disponibilidade de espelhos (`availability`):**
+   - `mirrors`: lista não vazia de 1 a 64 URIs HTTPS canônicas únicas (`https://...`), acompanhada de `min_quorum` (`1..64`), `reachable_mirrors` (`0..64`), `checked_at_utc` e `ttl_seconds` (`1..86400`).
+   - A coerência de disponibilidade é **fail-closed**:
+
+| Estado (`availability.status`) | Condição Normativa Obrigatória | Comportamento do Verificador |
+| :--- | :--- | :--- |
+| `AVAILABLE` | `reachable_mirrors >= 1` (e idealmente `>= min_quorum`) | Bootstrap permitido após verificação Ed25519 bem-sucedida |
+| `DEGRADED` | Quórum parcial ou espelhos reduzidos (`0 <= reachable_mirrors < min_quorum` ou degradação sinalizada) | Operação restrita com alerta explícito; exige assinatura Ed25519 válida e TTL não expirado |
+| `UNAVAILABLE` | `reachable_mirrors == 0` (qualquer `reachable_mirrors > 0` é rejeitado pelo schema) | Modo *fail-closed*: bloqueia novas admissões até restauração de quórum |
+
+### 7.2 `B26.2` — Framing Binário Inequívoco de Preimages (Gramática Única `LP32_BE`)
+
+Para eliminar colisões por ambiguidade de concatenação (ex.: `("ab", "c")` vs `("a", "bc")` ou `("a:b", "c")` vs `("a", "b:c")`) e evitar qualquer conflito entre gramáticas concorrentes, todo preimage estruturado submetido a `SHA-256` ou assinatura Ed25519 em `AACA-F0.1` DEVE obedecer à **gramática binária única `LP32_BE`**:
+
+1. **Tag de domínio ASCII terminada em `0x00`** no padrão `AACA-F0.1:<TIPO>:v<N>\x00` (única por tipo de preimage e versão de protocolo, alinhada a `BootstrapManifest.preimage_framing.domain_tag`).
+2. **Campos de largura fixa** em *big-endian* (`u8`, `u32_be`, `u64_be`, `bytes32`).
+3. **Campos de largura variável** prefixados obrigatoriamente por `LP32(x) = u32_be(len(x)) || x`, onde `len(x)` é o número exato de bytes de `x` (strings UTF-8 obrigatoriamente em Unicode 15.0.0 NFC).
+4. **Proibição fail-closed:** concatenação direta sem prefixo de comprimento, framing baseado em delimitadores textuais (`:`, `|`, `\n`) ou tag de domínio vazia/desconhecida é estritamente proibida e DEVE falhar fechado com `REJECTED_AMBIGUOUS_PREIMAGE`.
+
+#### `ResultDigestInput`
 
 ```text
 ResultDigestInput :=
@@ -371,7 +432,7 @@ ResultDigestInput :=
 ResultDigest := SHA-256(ResultDigestInput)
 ```
 
-### 7.2 `TransitionDigestInput`
+#### `TransitionDigestInput`
 
 ```text
 TransitionDigestInput :=
@@ -379,7 +440,7 @@ TransitionDigestInput :=
  || u64_be(introduced_index)          -- 8 bytes big-endian (B24)
  || u64_be(resolved_index)            -- 8 bytes big-endian (exige resolved_index > introduced_index)
  || bytes32(prev_state_root)          -- 32 bytes fixos (raiz Merkle RFC 9162 anterior)
- || bytes32(result_digest)            -- 32 bytes fixos (ResultDigest de §7.1)
+ || bytes32(result_digest)            -- 32 bytes fixos (ResultDigest acima)
  || LP32(from_state_q_utf8)           -- u32_be(len) || estado origem Q
  || LP32(to_state_q_utf8)             -- u32_be(len) || estado destino Q'
  || LP32(from_state_r_utf8)           -- u32_be(len) || estado origem R
@@ -389,11 +450,27 @@ TransitionDigestInput :=
 TransitionDigest := SHA-256(TransitionDigestInput)
 ```
 
-**Propriedade de injetividade:** como a tag de domínio termina em `0x00` (fixa), todos os campos de tamanho fixo possuem largura constante e todos os campos variáveis carregam prefixo exato `u32_be(len)`, o decodificador binário recupera unicamente cada campo sem ambiguidade de fronteira; portanto, duas tuplas distintas nunca produzem a mesma sequência de bytes `ResultDigestInput` ou `TransitionDigestInput`.
+#### `BootstrapManifestInput`
+
+```text
+BootstrapManifestInput :=
+    b"AACA-F0.1:BOOTSTRAP_MANIFEST:v1\x00"
+ || LP32(manifest_id_utf8)            -- u32_be(len) || UUID canônico
+ || bytes32(bootstrap_bundle_sha256)  -- 32 bytes fixos (subject_digest.digest_hex)
+ || LP32(availability_status_utf8)    -- u32_be(len) || "AVAILABLE" | "DEGRADED" | "UNAVAILABLE"
+ || u32_be(min_quorum)                -- 4 bytes big-endian
+ || u32_be(reachable_mirrors)         -- 4 bytes big-endian
+ || u32_be(ttl_seconds)               -- 4 bytes big-endian
+ || LP32(canonical_mirrors_jcs_bytes) -- u32_be(len) || JCS(mirrors)
+
+BootstrapSignature := Ed25519_Sign(sk, BootstrapManifestInput)
+```
+
+**Propriedade de injetividade (`τ: LEMMA`):** como a tag de domínio termina em `0x00` (fixa), todos os campos de tamanho fixo possuem largura constante e todos os campos variáveis carregam prefixo exato `u32_be(len)`, o decodificador binário recupera unicamente cada campo da esquerda para a direita sem ambiguidade de fronteira; portanto, duas tuplas distintas nunca produzem a mesma sequência de bytes. Os hashes da árvore Merkle RFC 9162 (`B25`) preservam seus prefixos de 1 byte (`0x00` folha, `0x01` nó interno com dois filhos fixos de 32 bytes), já estruturalmente injetivos.
 
 ---
 
-## 8. Bloco B27 — Pipeline Unicode 15.0.0 NFC → JCS (RFC 8785) e Digest Verificado
+## 8. Bloco B27 — Pipeline Unicode 15.0.0 NFC → JCS (RFC 8785) e Âncoras Verificadas
 
 ### 8.1 Cadeia Canônica de Normalização
 
@@ -401,31 +478,64 @@ TransitionDigest := SHA-256(TransitionDigestInput)
 2. Aplicar normalização **Unicode 15.0.0 NFC** (UAX #15) a todas as chaves e strings de valor (`P2`), rejeitando duplicação de chaves pós-NFC (`P3`).
 3. Serializar o documento JSON resultante em **RFC 8785 (JCS)** com ordenação lexicográfica de chaves por unidades de código UTF-16 (`P12`) e serialização numérica ECMAScript `binary64` (`P5–P8`).
 
-### 8.2 Âncora Normativa Unicode 15.0.0 (`NormalizationTest.txt`)
+### 8.2 Âncoras Normativas Verificadas Unicode 15.0.0 (Complementares, Sem Conflito)
 
-Qualquer implementação da camada `NFC` de `AACA-F0.1` DEVE passar integralmente na suíte oficial `NormalizationTest.txt` do **Unicode 15.0.0**, identificada pelo digest SHA-256 verificado abaixo (substituindo definitivamente o marcador truncado de revisões preliminares):
+Para garantir reprodutibilidade 100% offline **e** rastreabilidade contra o artefato oficial do Unicode Consortium sem nenhum conflito de digest, esta especificação fixa explicitamente **ambas as âncoras verificadas**:
 
-- **URL oficial:** `https://www.unicode.org/Public/15.0.0/ucd/NormalizationTest.txt`
-- **Versão Unicode:** `15.0.0` (2022-04-02, 19.129 linhas, 2.625.136 bytes)
-- **SHA-256 verificado (64 hex):** `fb9ac8cc154a80cad6caac9897af55a4e75176af6f4e2bb6edc2bf8b1d57f326`
+1. **Âncora Offline Recomputável — Projeção UCD 15.0.0 (`AACA-UCD15-PROJECTION-V1`, `τ: LEMMA`):**
+   - Alinhada diretamente ao campo `P_v1.canonicalization.ucd_projection_sha256` em `schemas/aaca/aaca-f0.v1.schema.json`.
+   - Algoritmo determinístico:
+     1. Verificar `unicodedata.unidata_version == "15.0.0"`.
+     2. Percorrer todos os valores escalares `cp` em `0x0000..0x10FFFF` excluindo surrogates (`0xD800..0xDFFF`).
+     3. Descartar pontos não atribuídos (`unicodedata.category(chr(cp)) == "Cn"`).
+     4. Para cada ponto atribuído (exatos **`286719`** codepoints em Unicode `15.0.0`), emitir a linha UTF-8 terminada por `\n`:
+        ```text
+        {cp:04X};{category};{combining};{bidirectional};{decomposition};{nfc_codepoints_hex}\n
+        ```
+        onde `nfc_codepoints_hex` é a junção por espaço simples de `{ord(c):04X}` para `c` em `unicodedata.normalize("NFC", chr(cp))`.
+     5. Calcular `SHA-256` sobre o fluxo contínuo de bytes UTF-8 das `286719` linhas em ordem crescente de `cp`.
+   - **Valores verificados:**
+     - `unicode_version`: `15.0.0`
+     - `assigned_codepoints`: `286719`
+     - `ucd15_projection_sha256`: `4ac0340e6d163db285c99178b365193115df0cb0ed5167bc506adf9a138ae02d`
+     - **Classificação `τ`:** `τ: LEMMA` (recomputável offline contra o banco Unicode `15.0.0` e validada ao vivo pela suíte consumidora).
+
+2. **Âncora Oficial Externa — Suíte `NormalizationTest.txt` Unicode 15.0.0:**
+   - Qualquer implementação da camada `NFC` de `AACA-F0.1` DEVE passar integralmente na suíte oficial `NormalizationTest.txt` do **Unicode 15.0.0**:
+     - **URL oficial:** `https://www.unicode.org/Public/15.0.0/ucd/NormalizationTest.txt`
+     - **Versão Unicode:** `15.0.0` (2022-04-02, 19.129 linhas, 2.625.136 bytes)
+     - **SHA-256 verificado (64 hex):** `fb9ac8cc154a80cad6caac9897af55a4e75176af6f4e2bb6edc2bf8b1d57f326`
+
+3. **Transparência Epistêmica para Espelhos Externos Adicionais:**
+   - Hashes de pacotes externos não verificados localmente (como `unicode.org/Public/15.0.0/ucd/UCD.zip`) **jamais são fabricados offline** e permanecem explicitamente marcados como **`τ: PENDING`** até verificação criptográfica direta.
 
 ---
 
-## 9. Bloco B28 — Fechamento de Prontidão e Fronteira Epistêmica AACA
+## 9. Bloco B28 — Deduplicação em 5 Fases sem Perda de Atestação e Fronteira Epistêmica AACA
 
-### 9.1 Promoção de Status Normativo
+### 9.1 Protocolo de Deduplicação em 5 Fases sem Perda de Atestação
 
-Com o fechamento integral dos blocos `B22`, `B23`, `B24`, `B25`, `B26` e `B27` nesta especificação consolidada e a verificação automatizada de integridade normativa em `scripts/tests/test_aaca_f01_canonical_spec.py`:
+Em cenários de reenvio concorrente, *crash* pós-commit (`B23`) ou ingestão redundante de evidências equivalentes, a deduplicação **nunca** pode descartar silenciosamente assinaturas, recibos ou âncoras de atestação já comprometidos. Toda operação de ingestão e reconciliação em `AACA-F0.1` DEVE executar estritamente as **5 fases determinísticas** abaixo:
 
-- **Status anterior:** `REVISION REQUIRED` (bloqueado pelos 5 addenda).
+| Fase | Nome Normativo | Ação Determinística | Garantia de Preservação de Atestação |
+| :--- | :--- | :--- | :--- |
+| **Fase 1** | **Canonicalização & Digest de Identidade** | Aplica o pipeline `B22/B27` (UTF-8 → Unicode 15.0.0 NFC → JCS RFC 8785) e calcula `request_digest` e `subject_digest` tipado (`aaca-f0.v1.schema.json`). | Impede colisões superficiais por formatação ou ordem de chaves. |
+| **Fase 2** | **Lookup Idempotente Pré-Estado (`B23`)** | Dentro de `BEGIN IMMEDIATE`, consulta `idempotency_log` por `idempotency_key` **antes** da guarda `RESERVED`. | Diferencia replay legítimo (mesmo `request_digest`) de conflito (`ERR_IDEMPOTENCY_CONFLICT`) sem mutação. |
+| **Fase 3** | **Mesclagem Aditiva de Atestações** | Quando o `subject_digest` já existe no ledger, preserva integralmente o recibo original e anexa novas atestações/provas Merkle não duplicadas (conjunto aditivo monotônico; nunca sobrescreve nem apaga atestação prévia). | **Zero perda de atestação:** toda assinatura Ed25519, prova RFC 9162 e `receipt_digest` comprometido permanece acessível. |
+| **Fase 4** | **Commit Atômico WAL + Reconciliação** | Persiste estado atualizado e entrada em `idempotency_log` em um único `COMMIT` sob `journal_mode=WAL` e `synchronous=FULL` (`B23`). | Elimina janelas de estado parcial entre reserva, recibo e log de idempotência. |
+| **Fase 5** | **Verificação Pós-Reabertura & Auditoria** | Após reabertura de conexão SQLite WAL ou reinício de processo, valida que o estado persistido e o último `receipt_digest` coincidem bit a bit com o recibo emitido antes do *crash*. | Prova executável de durabilidade e ausência de perda de atestação após falha. |
+
+### 9.2 Promoção de Status Normativo e Invariante de Separação Epistêmica (`AACA-I9` e `AACA-I12`)
+
+Com a consolidação integral dos blocos `B22`, `B23`, `B24`, `B25`, `B26`, `B27` e `B28` neste documento único `v2.2.16-R5` e a validação automatizada contra `schemas/aaca/aaca-f0.v1.schema.json` em `scripts/tests/test_aaca_f01_canonical_spec.py`:
+
+- **Status anterior:** `REVISION REQUIRED` (bloqueado pelos 5 achados R4 e fragmentação em adendo separado).
 - **Status atual:** `READY_FOR_IMPLEMENTATION`.
-
-### 9.2 Invariante de Separação Epistêmica (`AACA-I9` e `AACA-I12`)
 
 ```text
 SPECIFIED != IMPLEMENTED != VERIFIED != INDEPENDENTLY_VERIFIED
 ```
 
-- `READY_FOR_IMPLEMENTATION` atesta exclusivamente que o estágio **`SPECIFIED`** está completo, consistente, livre de lacunas e pronto para implementação.
+- `READY_FOR_IMPLEMENTATION` atesta exclusivamente que o estágio **`SPECIFIED`** está completo, unificado, sem contradições internas e pronto para implementação.
 - Nenhum artefato ou gate pode promover automaticamente `AACA-F0.1` para `IMPLEMENTED`, `VERIFIED` ou `INDEPENDENTLY_VERIFIED` por inferência a partir deste documento (`AACA-I12` / `REJECTED_GATE_INFERENCE`).
-- Todo avanço de `epistemic_state` DEVE ser derivado de artefatos executáveis e recibos verificáveis (`AACA-I9`).
+- Todo avanço de `epistemic_state` DEVE ser derivado de artefatos executáveis e recibos verificáveis (`AACA-I9` / Seam `S4`), sendo estritamente proibido declarar `epistemic_state` ou `classification` nos manifestos de entrada `P_v1` e `AlgorithmCardV1`.

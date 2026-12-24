@@ -1905,7 +1905,285 @@ def _make_pol_g2_payload(**overrides: object) -> dict:
 
 
 class TestVerifyReleaseEvidence(unittest.TestCase):
-    """Testes de consumidor offline para o portão POL-G2 (sem acoplamento a viability_observatory)."""
+    """Testes consumidores fail-closed dos portões POL-G1 (Concentração de Poder) e POL-G2 (Economia Política)."""
+
+    @staticmethod
+    def _make_pol_g1_payload(**overrides: object) -> dict:
+        payload: dict = {
+            "schema": rgc.SCHEMA_POL_G1,
+            "authority": False,
+            "gate": rgc.POL_G1_GATE_CODE,
+            "release_tag": "v0.1.0-rc.1",
+            "commit_sha": COMMIT_SHA,
+            "ci_run_id": "99887771",
+            "synthetic": False,
+            "auditor_org": "Instituto Independente de Concorrência Digital",
+            "measurement_window_utc": {
+                "start_utc": "2026-10-01T00:00:00Z",
+                "end_utc": "2026-12-20T23:59:59Z",
+            },
+            "thresholds_bps": {
+                "max_market_share_bps": 2500,
+                "max_compute_control_bps": 3000,
+                "max_data_control_bps": 2500,
+                "max_bargaining_power_index_bps": 3000,
+                "max_hhi_bps": 2500,
+            },
+            "segments": [
+                {
+                    "region_code": "BR",
+                    "sector_code": "CNAE-6201",
+                    "dimensions": {
+                        "market_share_bps": 1200,
+                        "compute_control_bps": 1500,
+                        "data_control_bps": 1100,
+                        "bargaining_power_index_bps": 1800,
+                    },
+                    "participant_shares_bps": {
+                        "market_share_bps": [1200, 2800, 3500, 2500],
+                        "compute_control_bps": [1500, 3000, 3500, 2000],
+                        "data_control_bps": [1100, 2900, 3200, 2800],
+                        "bargaining_power_index_bps": [1800, 2700, 3000, 2500],
+                    },
+                    "hhi_bps": 2200,
+                    "methodology_ref": "cade-isic-concentration-methodology-v1",
+                },
+                {
+                    "region_code": "EU",
+                    "sector_code": "ISIC-J62",
+                    "dimensions": {
+                        "market_share_bps": 900,
+                        "compute_control_bps": 1400,
+                        "data_control_bps": 1000,
+                        "bargaining_power_index_bps": 1300,
+                    },
+                    "participant_shares_bps": {
+                        "market_share_bps": [900, 3100, 3200, 2800],
+                        "compute_control_bps": [1400, 2600, 3400, 2600],
+                        "data_control_bps": [1000, 3000, 3000, 3000],
+                        "bargaining_power_index_bps": [1300, 2700, 3000, 3000],
+                    },
+                    "hhi_bps": 2150,
+                    "methodology_ref": "eu-dma-isic-concentration-methodology-v1",
+                },
+            ],
+            "executed_at_utc": "2026-12-24T12:00:00Z",
+            "trusted_base_manifest": {
+                "schema": rgc.TRUSTED_BASE_MANIFEST_SCHEMA,
+                "gate_id": rgc.GATE_ID_POL_G1,
+                "source_hash": VALID_SHA256,
+                "binary_hash": VALID_ATTESTATION_DIGEST,
+                "proof_hash": VALID_SHA256,
+                "compiler_version": "python-3.12.3",
+                "trusted_keys": [
+                    {
+                        "key_id": "acme-kms-key-01",
+                        "algorithm": "ed25519",
+                        "public_key_sha256": VALID_SHA256,
+                    }
+                ],
+                "tau_classification": "DERIVADO",
+            },
+        }
+        payload.update(overrides)
+        return payload
+
+    @classmethod
+    def _sign_pol_g1_ed25519(
+        cls,
+        payload: dict,
+        *,
+        signer_identity: str = "auditor@independent-competition-lab.org",
+        ed25519_seed: bytes = TEST_ED25519_SEED,
+    ) -> tuple[dict, str]:
+        signed = _sign_bundle(
+            payload,
+            signer_identity=signer_identity,
+            scheme="ed25519-detached-v1",
+            ed25519_seed=ed25519_seed,
+        )
+        pubkey_hex, _ = _ed25519_sign_digest(ed25519_seed, signed["signature"]["payload_sha256"])
+        return signed, pubkey_hex
+
+    def test_pol_g1_rejects_missing_dimension_or_unsegmented_concentration(self) -> None:
+        import copy
+
+        # 0. O JSON Schema Draft 2020-12 fechado deve existir e bloquear propriedades extras.
+        schema = rgc.load_pol_g1_schema(ROOT)
+        self.assertEqual(schema["$schema"], "https://json-schema.org/draft/2020-12/schema")
+        self.assertIs(schema["additionalProperties"], False)
+        self.assertEqual(
+            set(schema["$defs"]["dimension_name"]["enum"]),
+            set(rgc.POL_G1_REQUIRED_DIMENSIONS),
+        )
+
+        # O validador explícito POL-G1 deve existir em verify_release_evidence.
+        self.assertTrue(
+            hasattr(ev, "validate_pol_g1_bundle"),
+            "validate_pol_g1_bundle() ausente em scripts/verify_release_evidence.py",
+        )
+
+        # 1. Ausência de qualquer uma das 4 dimensões obrigatórias deve falhar fechado.
+        for missing_dim in rgc.POL_G1_REQUIRED_DIMENSIONS:
+            with self.subTest(missing_dimension=missing_dim):
+                payload = copy.deepcopy(self._make_pol_g1_payload())
+                del payload["segments"][0]["dimensions"][missing_dim]
+                signed, pubkey_hex = self._sign_pol_g1_ed25519(payload)
+                res = ev.verify_evidence_bundle(
+                    signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+                )
+                self.assertFalse(res["ok"])
+                self.assertIn(rgc.EVIDENCE_POL_G1_DIMENSION_MISSING, res["error_codes"])
+
+        # 2. Região vazia ou não segmentada (GLOBAL/ALL) e setor inválido devem falhar fechado.
+        for region_val, sector_val in (
+            ("", "CNAE-6201"),
+            ("GLOBAL", "CNAE-6201"),
+            ("ALL", "ISIC-J62"),
+            ("BR", ""),
+            ("BR", "ALL"),
+            ("BR", "SECTOR-999"),
+        ):
+            with self.subTest(region=region_val, sector=sector_val):
+                payload = copy.deepcopy(self._make_pol_g1_payload())
+                payload["segments"][0]["region_code"] = region_val
+                payload["segments"][0]["sector_code"] = sector_val
+                signed, pubkey_hex = self._sign_pol_g1_ed25519(payload)
+                res = ev.verify_evidence_bundle(
+                    signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+                )
+                self.assertFalse(res["ok"])
+                self.assertIn(rgc.EVIDENCE_POL_G1_SEGMENT_INVALID, res["error_codes"])
+
+        # 3. Lista de segmentos vazia e segmento duplicado devem falhar fechado.
+        empty_seg_payload = self._make_pol_g1_payload(segments=[])
+        empty_signed, pubkey_hex = self._sign_pol_g1_ed25519(empty_seg_payload)
+        res_empty = ev.verify_evidence_bundle(
+            empty_signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+        )
+        self.assertFalse(res_empty["ok"])
+        self.assertIn(rgc.EVIDENCE_POL_G1_SEGMENT_MISSING, res_empty["error_codes"])
+
+        dup_payload = copy.deepcopy(self._make_pol_g1_payload())
+        dup_payload["segments"].append(copy.deepcopy(dup_payload["segments"][0]))
+        dup_signed, pubkey_hex = self._sign_pol_g1_ed25519(dup_payload)
+        res_dup = ev.verify_evidence_bundle(
+            dup_signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+        )
+        self.assertFalse(res_dup["ok"])
+        self.assertIn(rgc.EVIDENCE_POL_G1_SEGMENT_DUPLICATE, res_dup["error_codes"])
+
+        # 4. Placeholders em metodologia ou organização auditora devem falhar fechado.
+        for bad_placeholder in ("TODO", "TBD", "N/A", "placeholder", "xxx"):
+            with self.subTest(placeholder=bad_placeholder):
+                payload = copy.deepcopy(self._make_pol_g1_payload())
+                payload["segments"][0]["methodology_ref"] = bad_placeholder
+                signed, pubkey_hex = self._sign_pol_g1_ed25519(payload)
+                res = ev.verify_evidence_bundle(
+                    signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+                )
+                self.assertFalse(res["ok"])
+                self.assertIn(rgc.EVIDENCE_POL_G1_PLACEHOLDER_FORBIDDEN, res["error_codes"])
+
+        # 5. Soma de participações > 10000 bps e dimensão fora do intervalo [0, 10000] devem falhar fechado.
+        sum_payload = copy.deepcopy(self._make_pol_g1_payload())
+        sum_payload["segments"][0]["participant_shares_bps"]["compute_control_bps"] = [6000, 4001]
+        sum_signed, pubkey_hex = self._sign_pol_g1_ed25519(sum_payload)
+        res_sum = ev.verify_evidence_bundle(
+            sum_signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+        )
+        self.assertFalse(res_sum["ok"])
+        self.assertIn(rgc.EVIDENCE_POL_G1_BPS_SUM_EXCEEDED, res_sum["error_codes"])
+
+        oor_payload = copy.deepcopy(self._make_pol_g1_payload())
+        oor_payload["segments"][0]["dimensions"]["data_control_bps"] = 10001
+        oor_signed, pubkey_hex = self._sign_pol_g1_ed25519(oor_payload)
+        res_oor = ev.verify_evidence_bundle(
+            oor_signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+        )
+        self.assertFalse(res_oor["ok"])
+        self.assertIn(rgc.EVIDENCE_POL_G1_BPS_OUT_OF_RANGE, res_oor["error_codes"])
+
+        # 6. Limiar de concentração excedido (dimensão ou HHI) deve falhar fechado.
+        thresh_payload = copy.deepcopy(self._make_pol_g1_payload())
+        thresh_payload["segments"][0]["dimensions"]["market_share_bps"] = 2600
+        thresh_payload["segments"][0]["participant_shares_bps"]["market_share_bps"] = [
+            2600,
+            2400,
+            2500,
+            2500,
+        ]
+        thresh_signed, pubkey_hex = self._sign_pol_g1_ed25519(thresh_payload)
+        res_thresh = ev.verify_evidence_bundle(
+            thresh_signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+        )
+        self.assertFalse(res_thresh["ok"])
+        self.assertIn(rgc.EVIDENCE_POL_G1_THRESHOLD_EXCEEDED, res_thresh["error_codes"])
+
+        # 7. Propriedade extra em objeto fechado deve falhar fechado.
+        extra_payload = copy.deepcopy(self._make_pol_g1_payload())
+        extra_payload["segments"][0]["unexpected_field"] = 123
+        extra_signed, pubkey_hex = self._sign_pol_g1_ed25519(extra_payload)
+        res_extra = ev.verify_evidence_bundle(
+            extra_signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+        )
+        self.assertFalse(res_extra["ok"])
+        self.assertIn(rgc.EVIDENCE_POL_G1_UNEXPECTED_PROPERTIES, res_extra["error_codes"])
+
+        # 8. Assinatura Ed25519 inválida e trusted_base_manifest ausente devem falhar fechado.
+        bad_sig_signed, pubkey_hex = self._sign_pol_g1_ed25519(self._make_pol_g1_payload())
+        bad_sig_signed["signature"]["signature_hex"] = "ab" * 64
+        res_bad_sig = ev.verify_evidence_bundle(
+            bad_sig_signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+        )
+        self.assertFalse(res_bad_sig["ok"])
+        self.assertIn(ev.EVIDENCE_SIGNATURE_CRYPTO_INVALID, res_bad_sig["error_codes"])
+
+        no_tcb_payload = copy.deepcopy(self._make_pol_g1_payload())
+        del no_tcb_payload["trusted_base_manifest"]
+        no_tcb_signed, pubkey_hex = self._sign_pol_g1_ed25519(no_tcb_payload)
+        res_no_tcb = ev.verify_evidence_bundle(
+            no_tcb_signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+        )
+        self.assertFalse(res_no_tcb["ok"])
+        self.assertIn(rgc.EVIDENCE_TCB_MANIFEST_MISSING, res_no_tcb["error_codes"])
+
+    def test_pol_g1_accepts_signed_regional_sector_concentration_bundle(self) -> None:
+        import copy
+        import unicodedata
+
+        payload = self._make_pol_g1_payload()
+        signed, pubkey_hex = self._sign_pol_g1_ed25519(payload)
+
+        res = ev.verify_evidence_bundle(signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex})
+        self.assertTrue(res["ok"], msg=res["errors"])
+        self.assertEqual(res["gate"], rgc.POL_G1_GATE_CODE)
+        self.assertEqual(res["gate_id"], rgc.GATE_ID_POL_G1)
+        self.assertEqual(res["schema"], rgc.SCHEMA_POL_G1)
+        self.assertTrue(res["trusted_base_manifest_verified"])
+
+        # Canonicalização determinística UTF-8 -> NFC -> JCS preserva assinatura Ed25519 entre NFC e NFD.
+        nfc_org = unicodedata.normalize("NFC", "Instituto de Concorrência e Regulação")
+        nfd_org = unicodedata.normalize("NFD", "Instituto de Concorrência e Regulação")
+        self.assertNotEqual(nfc_org, nfd_org)
+
+        payload_nfc = copy.deepcopy(payload)
+        payload_nfc["auditor_org"] = nfc_org
+        payload_nfd = copy.deepcopy(payload)
+        payload_nfd["auditor_org"] = nfd_org
+
+        signed_nfc, pubkey_nfc = self._sign_pol_g1_ed25519(payload_nfc)
+        signed_nfd = copy.deepcopy(payload_nfd)
+        signed_nfd["signature"] = copy.deepcopy(signed_nfc["signature"])
+
+        self.assertEqual(
+            ev.compute_canonical_payload_sha256(payload_nfc),
+            ev.compute_canonical_payload_sha256(payload_nfd),
+        )
+        res_nfd = ev.verify_evidence_bundle(
+            signed_nfd, trusted_pubkeys={"acme-kms-key-01": pubkey_nfc}
+        )
+        self.assertTrue(res_nfd["ok"], msg=res_nfd["errors"])
 
     def test_pol_g2_rejects_missing_instrument_or_dimension(self) -> None:
         import copy
@@ -2047,6 +2325,195 @@ class TestVerifyReleaseEvidence(unittest.TestCase):
         self.assertIn(rgc.EVIDENCE_POL_G2_TAU_INVALID, res_bad_meta["error_codes"])
         self.assertIn(rgc.EVIDENCE_POL_G2_REGIME_INVALID, res_bad_meta["error_codes"])
         self.assertIn(rgc.EVIDENCE_POL_G2_POLICY_GATE_MISMATCH, res_bad_meta["error_codes"])
+
+    @staticmethod
+    def _make_pol_g3_payload(**overrides: object) -> dict:
+        payload: dict = {
+            "schema": rgc.SCHEMA_POL_G3,
+            "authority": False,
+            "gate": rgc.GATE_POL_G3,
+            "release_tag": "v0.1.0-rc.1",
+            "commit_sha": COMMIT_SHA,
+            "ci_run_id": "99887773",
+            "synthetic": False,
+            "human_skill_atrophy": {
+                "gate_id": rgc.GATE_POL_G3,
+                "task_domain": "logical_reasoning",
+                "cohort_size": 40,
+                "exposure_window_days": 90,
+                "baseline_unassisted_score": 0.820,
+                "post_exposure_unassisted_score": 0.815,
+                "delta_bps": -50,
+                "confidence_interval_bps": {
+                    "lower_bps": -160,
+                    "upper_bps": 60,
+                    "confidence_level": 0.95,
+                },
+                "max_allowed_regression_bps": 250,
+                "verdict": "PASS",
+                "reason_code": "OK",
+                "audit_digest": VALID_SHA256,
+            },
+            "residual_claims": {
+                "model": [
+                    {
+                        "holder_id": "arkhe-foundation",
+                        "jurisdiction": "BR",
+                        "legal_basis": "estatuto-social-art-4",
+                        "control_share_bps": 6000,
+                    },
+                    {
+                        "holder_id": "public-research-trust",
+                        "jurisdiction": "EU",
+                        "legal_basis": "public-mandate-2026",
+                        "control_share_bps": 4000,
+                    },
+                ],
+                "compute": [
+                    {
+                        "holder_id": "sovereign-compute-coop",
+                        "jurisdiction": "BR",
+                        "legal_basis": "contrato-infra-2026",
+                        "control_share_bps": 10000,
+                    }
+                ],
+                "data": [
+                    {
+                        "holder_id": "data-stewards-guild",
+                        "jurisdiction": "BR",
+                        "legal_basis": "lgpd-fiduciario-v1",
+                        "control_share_bps": 10000,
+                    }
+                ],
+                "total_control_share_bps": 10000,
+                "audit_digest": VALID_ATTESTATION_DIGEST,
+            },
+            "executed_at_utc": "2026-12-24T12:00:00Z",
+            "trusted_base_manifest": {
+                "schema": rgc.TRUSTED_BASE_MANIFEST_SCHEMA,
+                "gate_id": rgc.GATE_ID_POL_G3,
+                "source_hash": VALID_SHA256,
+                "binary_hash": VALID_ATTESTATION_DIGEST,
+                "proof_hash": VALID_SHA256,
+                "compiler_version": "python-3.12.3",
+                "trusted_keys": [
+                    {
+                        "key_id": "acme-kms-key-01",
+                        "algorithm": "ed25519",
+                        "public_key_sha256": VALID_SHA256,
+                    }
+                ],
+                "tau_classification": "DERIVADO",
+            },
+        }
+        payload.update(overrides)
+        return payload
+
+    def test_pol_g3_bundle_valid_and_fail_closed_invariants(self) -> None:
+        import copy
+
+        # 1. Schema canônico do PR #2111 permanece íntegro e alinhado 1:1 às constantes contratuais.
+        schema_doc = rgc.load_pol_g3_schema(ROOT)
+        self.assertEqual(schema_doc["$schema"], "https://json-schema.org/draft/2020-12/schema")
+        self.assertIs(schema_doc["additionalProperties"], False)
+        self.assertEqual(schema_doc["properties"]["schema"]["const"], rgc.SCHEMA_POL_G3)
+        self.assertEqual(schema_doc["properties"]["gate"]["const"], rgc.GATE_POL_G3)
+
+        # 2. Bundle POL-G3 válido (formato human_parity_runner.py + compliance_card.rs) passa offline.
+        valid_signed, pubkey_hex = self._sign_pol_g1_ed25519(self._make_pol_g3_payload())
+        res_ok = ev.verify_evidence_bundle(
+            valid_signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
+        )
+        self.assertTrue(res_ok["ok"], msg=res_ok["errors"])
+        self.assertEqual(res_ok["gate"], rgc.GATE_POL_G3)
+        self.assertEqual(res_ok["gate_id"], rgc.GATE_ID_POL_G3)
+        self.assertEqual(res_ok["schema"], rgc.SCHEMA_POL_G3)
+        self.assertTrue(res_ok["trusted_base_manifest_verified"])
+
+        # 3. cohort_size < 20 falha fechado.
+        small_cohort = self._make_pol_g3_payload()
+        small_cohort["human_skill_atrophy"]["cohort_size"] = rgc.POL_G3_MIN_COHORT_SIZE - 1
+        signed_small, pk = self._sign_pol_g1_ed25519(small_cohort)
+        res_small = ev.verify_evidence_bundle(signed_small, trusted_pubkeys={"acme-kms-key-01": pk})
+        self.assertFalse(res_small["ok"])
+        self.assertIn(rgc.EVIDENCE_POL_G3_COHORT_INSUFFICIENT, res_small["error_codes"])
+
+        # 4. Ausência de delta_bps ou audit_digest em human_skill_atrophy falha fechado.
+        for missing_field in ("delta_bps", "audit_digest"):
+            with self.subTest(missing_atrophy_field=missing_field):
+                payload = self._make_pol_g3_payload()
+                del payload["human_skill_atrophy"][missing_field]
+                signed, pk = self._sign_pol_g1_ed25519(payload)
+                res = ev.verify_evidence_bundle(signed, trusted_pubkeys={"acme-kms-key-01": pk})
+                self.assertFalse(res["ok"])
+                self.assertIn(rgc.EVIDENCE_POL_G3_ATROPHY_INVALID, res["error_codes"])
+
+        # 5. verdict='FAIL' em human_skill_atrophy falha fechado.
+        failed_atrophy = self._make_pol_g3_payload()
+        failed_atrophy["human_skill_atrophy"]["verdict"] = "FAIL"
+        failed_atrophy["human_skill_atrophy"]["reason_code"] = "ATROPHY_THRESHOLD_EXCEEDED"
+        signed_fail, pk = self._sign_pol_g1_ed25519(failed_atrophy)
+        res_fail = ev.verify_evidence_bundle(signed_fail, trusted_pubkeys={"acme-kms-key-01": pk})
+        self.assertFalse(res_fail["ok"])
+        self.assertIn(rgc.EVIDENCE_POL_G3_ATROPHY_FAILED, res_fail["error_codes"])
+
+        # 6. Soma de residual_claims != 10_000 bps em qualquer classe de ativo falha fechado.
+        for asset_class in rgc.POL_G3_REQUIRED_ASSET_CLASSES:
+            with self.subTest(bad_sum_asset=asset_class):
+                payload = self._make_pol_g3_payload()
+                payload["residual_claims"][asset_class][0]["control_share_bps"] -= 1
+                signed, pk = self._sign_pol_g1_ed25519(payload)
+                res = ev.verify_evidence_bundle(signed, trusted_pubkeys={"acme-kms-key-01": pk})
+                self.assertFalse(res["ok"])
+                self.assertIn(rgc.EVIDENCE_POL_G3_RESIDUAL_CLAIMS_SUM_MISMATCH, res["error_codes"])
+
+        # 7. Classe de ativo obrigatória ausente falha fechado.
+        for asset_class in rgc.POL_G3_REQUIRED_ASSET_CLASSES:
+            with self.subTest(missing_asset=asset_class):
+                payload = self._make_pol_g3_payload()
+                del payload["residual_claims"][asset_class]
+                signed, pk = self._sign_pol_g1_ed25519(payload)
+                res = ev.verify_evidence_bundle(signed, trusted_pubkeys={"acme-kms-key-01": pk})
+                self.assertFalse(res["ok"])
+                self.assertIn(rgc.EVIDENCE_POL_G3_RESIDUAL_CLAIMS_MISSING, res["error_codes"])
+
+        # 8. trusted_base_manifest ausente ou vazio falha fechado.
+        for bad_tcb in (None, {}):
+            with self.subTest(bad_tcb=bad_tcb):
+                payload = copy.deepcopy(self._make_pol_g3_payload())
+                if bad_tcb is None:
+                    del payload["trusted_base_manifest"]
+                else:
+                    payload["trusted_base_manifest"] = bad_tcb
+                signed, pk = self._sign_pol_g1_ed25519(payload)
+                res = ev.verify_evidence_bundle(signed, trusted_pubkeys={"acme-kms-key-01": pk})
+                self.assertFalse(res["ok"])
+                self.assertIn(rgc.EVIDENCE_TCB_MANIFEST_MISSING, res["error_codes"])
+
+        # 9. gate divergente e propriedade extra falham fechado.
+        bad_gate = self._make_pol_g3_payload(gate="political_economy_pol_g3", unexpected_field=1)
+        signed_bad_gate, pk = self._sign_pol_g1_ed25519(bad_gate)
+        res_bad_gate = ev.verify_evidence_bundle(
+            signed_bad_gate, trusted_pubkeys={"acme-kms-key-01": pk}
+        )
+        self.assertFalse(res_bad_gate["ok"])
+        self.assertIn("EVIDENCE_GATE_MISMATCH", res_bad_gate["error_codes"])
+        self.assertIn(rgc.EVIDENCE_POL_G3_UNEXPECTED_PROPERTIES, res_bad_gate["error_codes"])
+
+        # 10. Autoassinatura por rafael-arkhe falha fechado (exige assinante independente).
+        self_signed, pk = self._sign_pol_g1_ed25519(
+            self._make_pol_g3_payload(), signer_identity="rafael-arkhe"
+        )
+        res_self = ev.verify_evidence_bundle(self_signed, trusted_pubkeys={"acme-kms-key-01": pk})
+        self.assertFalse(res_self["ok"])
+        self.assertIn("EVIDENCE_INDEPENDENCE_VIOLATION", res_self["error_codes"])
+
+    def test_all_ledger_gates_includes_pol_g1_g2_g3(self) -> None:
+        self.assertIn(rgc.POL_G1_GATE_CODE, ev.ALL_LEDGER_GATES)
+        self.assertIn(rgc.GATE_POL_G2, ev.ALL_LEDGER_GATES)
+        self.assertIn(rgc.GATE_POL_G3, ev.ALL_LEDGER_GATES)
+        self.assertEqual(ev.ALL_LEDGER_GATES, rgc.ALL_LEDGER_GATES)
+        self.assertEqual(ev.SUPPORTED_SCHEMAS[rgc.SCHEMA_POL_G3], rgc.GATE_POL_G3)
 
 
 if __name__ == "__main__":
