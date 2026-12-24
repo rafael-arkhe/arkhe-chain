@@ -272,13 +272,13 @@
 /* Card de pré-validação da cadeia PEM antes da assinatura do challenge */
 .ent-pem-summary {
   margin: 16px 0;
-  padding: 14px 16px;
+  padding: 16px;
   border: 1px solid var(--arkhe-input-border);
   border-radius: 8px;
   background: var(--arkhe-surface-low);
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
 }
 
 .ent-pem-summary.invalid {
@@ -309,12 +309,12 @@
 .ent-pem-badge {
   display: inline-flex;
   align-items: center;
-  padding: 3px 10px;
+  padding: 4px 12px;
   border-radius: 999px;
   border: 1px solid var(--arkhe-input-border);
   background: var(--arkhe-surface-lowest);
   color: var(--arkhe-on-surface);
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 600;
 }
 
@@ -332,20 +332,20 @@
   margin: 0;
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  gap: 10px 16px;
+  gap: 12px 16px;
 }
 
 .ent-pem-metrics > div {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  gap: 2px;
+  gap: 4px;
   padding: 0;
   border: 0;
 }
 
 .ent-pem-metrics dt {
-  font-size: 11px;
+  font-size: 13px;
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.03em;
@@ -363,17 +363,17 @@
 .ent-pem-order {
   list-style: decimal;
   margin: 0;
-  padding-left: 18px;
+  padding-left: 20px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
 }
 
 .ent-pem-entry {
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
-  gap: 6px 10px;
+  gap: 8px 12px;
   font-size: 13px;
   color: var(--arkhe-on-surface);
 }
@@ -387,7 +387,7 @@
 }
 
 .ent-pem-entry-meta {
-  font-size: 12px;
+  font-size: 13px;
   color: var(--arkhe-on-surface-variant);
 }
 
@@ -398,7 +398,7 @@
 
 .ent-pem-errors {
   margin: 0;
-  padding-left: 18px;
+  padding-left: 20px;
   font-size: 13px;
   color: var(--arkhe-on-error-container);
   display: flex;

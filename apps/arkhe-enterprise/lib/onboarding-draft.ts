@@ -620,7 +620,7 @@ export function validatePemChainDraft(draft: PemChainDraft): PemChainValidationR
       ? 'Aguardando certificado ICP-Brasil (leaf)'
       : status === 'ready'
         ? 'Cadeia PEM pronta para assinatura do challenge'
-        : 'Cadeia PEM inválida — corrija antes de assinar o challenge';
+        : 'Cadeia PEM inválida: corrija antes de assinar o challenge';
 
   const orderParts: string[] = [];
   if (leaf) {
