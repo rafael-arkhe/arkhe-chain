@@ -305,6 +305,8 @@ export interface CspReportRecord {
   readonly violation: CanonicalCspViolation;
 }
 
+import type { CspReportStore } from "./csp-report-handler.js";
+
 export interface CspReportHandlerOptions {
   readonly appScope: string;
   readonly maxBytes?: number;
@@ -312,6 +314,8 @@ export interface CspReportHandlerOptions {
   readonly maxDedupEntries?: number;
   readonly now?: () => number;
   readonly onReport?: (record: CspReportRecord) => void;
+  readonly storePath?: string;
+  readonly store?: CspReportStore;
 }
 
 function assertValidReportUri(uri: string, callerName: string): string {

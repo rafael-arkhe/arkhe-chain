@@ -35,6 +35,17 @@ from arkhe_runtime.aaca_algorithm_card import (
     ImpossibilityBound,
     ImpossibilityBoundKind,
 )
+from arkhe_runtime.aaca_calibration_conformal import (
+    CalibrationConformalError,
+    CalibrationShiftEvidence,
+    ConformalCoverageReport,
+    ConformalShiftSpec,
+    EceBinningSpec,
+    EceReport,
+    NonconformityMode,
+    evaluate_conformal_shift,
+    evaluate_ece,
+)
 from arkhe_runtime.experiment_contract import sha256_jcs_canonical
 
 AACA_GATES_AG5_AG7_SCHEMA_VERSION = "arkhe.aaca-gates-ag5-ag7.v1"
@@ -123,19 +134,6 @@ class AacaGateStatus(str, Enum):
 
 
 @dataclass(frozen=True)
-class EceConformalShiftReport:
-    """Relatório de calibração ECE e cobertura conformal sob shift (`S3`, `AACA-I4`, `AACA-I11`)."""
-
-    ece_in_domain: float
-    ece_under_shift: float
-    conformal_target_coverage: float
-    conformal_observed_coverage: float
-    shift_magnitude: float
-    n_calibration: int
-    n_shifted: int
-
-
-@dataclass(frozen=True)
 class IdentifiabilityTestSpec:
     """Evidência obrigatória de teste de identificabilidade para `A13`–`A16` (`AACA-I10`)."""
 
@@ -159,7 +157,9 @@ class Ag5TreeEvidence:
     clean_accuracy: float | None = None
     noisy_accuracy: float | None = None
     max_sample_weight_ratio: float | None = None
-    ece_conformal_shift: EceConformalShiftReport | None = None
+    ece_report: EceReport | None = None
+    conformal_report: ConformalCoverageReport | None = None
+    calibration_evidence: CalibrationShiftEvidence | None = None
 
 
 @dataclass(frozen=True)
@@ -198,6 +198,10 @@ class Ag7UnsupervisedEvidence:
     # A16: HMM identificabilidade perto da fronteira i.i.d.
     hmm_iid_boundary_distance: float | None = None
     hmm_min_emission_separation: float | None = None
+    # Seam S3 (F5): calibração ECE e cobertura conformal sob shift (latente/OOD)
+    ece_report: EceReport | None = None
+    conformal_report: ConformalCoverageReport | None = None
+    calibration_evidence: CalibrationShiftEvidence | None = None
 
 
 @dataclass(frozen=True)
@@ -606,96 +610,6 @@ def measure_forest_ood_separation(
     in_mean = float(np.mean(in_arr))
     ood_mean = float(np.mean(ood_arr))
     return ood_mean - in_mean, in_mean, ood_mean
-
-
-def _compute_binary_ece(probs: np.ndarray, labels: np.ndarray, *, n_bins: int = 10) -> float:
-    """Calcula Expected Calibration Error (ECE) em bins uniformes em [0, 1]."""
-    edges = np.linspace(0.0, 1.0, n_bins + 1)
-    ece = 0.0
-    n = float(probs.size)
-    for b in range(n_bins):
-        low = edges[b]
-        high = edges[b + 1]
-        mask = (
-            (probs >= low) & (probs <= high) if b == n_bins - 1 else (probs >= low) & (probs < high)
-        )
-        count = int(np.sum(mask))
-        if count == 0:
-            continue
-        avg_conf = float(np.mean(probs[mask]))
-        avg_acc = float(np.mean(labels[mask]))
-        ece += (count / n) * abs(avg_acc - avg_conf)
-    return float(ece)
-
-
-def compute_ece_and_conformal_shift(
-    probs_cal: Sequence[float] | np.ndarray,
-    y_cal: Sequence[int] | np.ndarray,
-    probs_shift: Sequence[float] | np.ndarray,
-    y_shift: Sequence[int] | np.ndarray,
-    *,
-    alpha: float = 0.10,
-    n_bins: int = 10,
-    shift_magnitude: float = 0.0,
-) -> EceConformalShiftReport:
-    """Calcula ECE e cobertura conformal split sob shift (`A12`, `AACA-I11`).
-
-    Usa escore de não-conformidade binário $s_i = |y_i - p_i|$ calibrado no conjunto
-    `cal` com quantil finito $\\lceil (n+1)(1-\\alpha) \\rceil / n$ e avaliado sob shift.
-    """
-    p_cal = np.asarray(probs_cal, dtype=np.float64).reshape(-1)
-    l_cal = np.asarray(y_cal, dtype=np.float64).reshape(-1)
-    p_sh = np.asarray(probs_shift, dtype=np.float64).reshape(-1)
-    l_sh = np.asarray(y_shift, dtype=np.float64).reshape(-1)
-
-    if p_cal.size < 5 or p_sh.size < 5 or p_cal.size != l_cal.size or p_sh.size != l_sh.size:
-        raise AacaGateError(
-            "Conjuntos de calibração e shift devem ser alinhados e ter ao menos 5 amostras.",
-            reason="invalid_conformal_input",
-            invariant="AACA-I11",
-        )
-    if not (0.0 < alpha < 0.5):
-        raise AacaGateError(
-            "alpha conformal deve estar em (0, 0.5).",
-            reason="invalid_conformal_alpha",
-            invariant="AACA-I11",
-        )
-    if not (
-        np.all(np.isfinite(p_cal))
-        and np.all(np.isfinite(l_cal))
-        and np.all(np.isfinite(p_sh))
-        and np.all(np.isfinite(l_sh))
-    ):
-        raise AacaGateError(
-            "Probabilidades ou rótulos contêm valores não finitos.",
-            reason="non_finite_conformal_input",
-            invariant="AACA-I11",
-        )
-
-    p_cal_c = np.clip(p_cal, 0.0, 1.0)
-    p_sh_c = np.clip(p_sh, 0.0, 1.0)
-
-    ece_in = _compute_binary_ece(p_cal_c, l_cal, n_bins=n_bins)
-    ece_sh = _compute_binary_ece(p_sh_c, l_sh, n_bins=n_bins)
-
-    # Split conformal: escore s_i = 1 - p(y_i | x_i) = |y_i - p_i|
-    cal_scores = np.abs(l_cal - p_cal_c)
-    n_cal = cal_scores.size
-    q_level = min(1.0, math.ceil((n_cal + 1) * (1.0 - alpha)) / float(n_cal))
-    q_hat = float(np.quantile(cal_scores, q_level, method="higher"))
-
-    shift_scores = np.abs(l_sh - p_sh_c)
-    observed_coverage = float(np.mean(shift_scores <= q_hat))
-
-    return EceConformalShiftReport(
-        ece_in_domain=ece_in,
-        ece_under_shift=ece_sh,
-        conformal_target_coverage=1.0 - alpha,
-        conformal_observed_coverage=observed_coverage,
-        shift_magnitude=float(shift_magnitude),
-        n_calibration=int(n_cal),
-        n_shifted=int(p_sh.size),
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -1296,8 +1210,14 @@ class GateAG5TreeEnsembles:
 
         elif alg is AacaAlgorithmId.A12_XGBOOST:
             invariants.append("AACA-I11")
-            report = evidence.ece_conformal_shift
-            if report is None:
+            ece_rep, conf_rep, eval_error = _resolve_canonical_calibration_reports(
+                ece_report=evidence.ece_report,
+                conformal_report=evidence.conformal_report,
+                calibration_evidence=evidence.calibration_evidence,
+                family=AlgorithmFamily.F3,
+                default_mode=NonconformityMode.PROBABILITY_RESIDUAL,
+            )
+            if eval_error is not None or ece_rep is None or conf_rep is None:
                 return _build_verdict(
                     gate_id=AacaGateId.AG5,
                     algorithm_id=alg,
@@ -1306,24 +1226,30 @@ class GateAG5TreeEnsembles:
                     epistemic_state=EpistemicState.NOT_DEMONSTRATED,
                     invariants_checked=invariants,
                     metrics=metrics,
-                    reasons=("A12/AACA-I11: ece_conformal_shift obrigatório ausente.",),
+                    reasons=(
+                        eval_error
+                        or "A12/AACA-I11: ece_report e conformal_report canônicos são obrigatórios.",
+                    ),
                 )
-            coverage_gap = report.conformal_target_coverage - report.conformal_observed_coverage
+            ece_under_shift = (
+                ece_rep.shifted_ece if ece_rep.shifted_ece is not None else ece_rep.computed_ece
+            )
             metrics.update(
                 {
-                    "ece_in_domain": report.ece_in_domain,
-                    "ece_under_shift": report.ece_under_shift,
-                    "conformal_target_coverage": report.conformal_target_coverage,
-                    "conformal_observed_coverage": report.conformal_observed_coverage,
-                    "conformal_coverage_gap": coverage_gap,
-                    "shift_magnitude": report.shift_magnitude,
+                    "ece_in_domain": ece_rep.computed_ece,
+                    "ece_under_shift": ece_under_shift,
+                    "conformal_target_coverage": conf_rep.target_coverage,
+                    "conformal_observed_coverage": conf_rep.empirical_coverage,
+                    "conformal_coverage_gap": conf_rep.coverage_gap,
+                    "conformal_nonconformity_mode": conf_rep.nonconformity_mode.value,
+                    "conformal_report_digest": conf_rep.report_digest,
                 }
             )
             if (
-                not _is_finite_number(report.ece_under_shift)
-                or not _is_finite_number(report.conformal_observed_coverage)
-                or report.ece_under_shift > self.max_shift_ece
-                or coverage_gap > self.max_conformal_coverage_gap
+                not ece_rep.passed
+                or not conf_rep.passed
+                or ece_under_shift > self.max_shift_ece + 1e-12
+                or conf_rep.coverage_gap > self.max_conformal_coverage_gap + 1e-12
             ):
                 return _build_verdict(
                     gate_id=AacaGateId.AG5,
@@ -1335,9 +1261,9 @@ class GateAG5TreeEnsembles:
                     metrics=metrics,
                     reasons=(
                         "A12/AACA-I11: erosão de calibração/cobertura sob shift "
-                        f"(ece_shift={report.ece_under_shift:.3f}, "
-                        f"cobertura={report.conformal_observed_coverage:.3f}, "
-                        f"alvo={report.conformal_target_coverage:.3f}).",
+                        f"(ece_shift={ece_under_shift:.3f}, "
+                        f"cobertura={conf_rep.empirical_coverage:.3f}, "
+                        f"alvo={conf_rep.target_coverage:.3f}).",
                     ),
                 )
 
@@ -1477,7 +1403,7 @@ class GateAG6MarginSvm:
 
 
 class GateAG7UnsupervisedLatent:
-    """Portão `A-G7` (F5 Não Supervisionado/Latente: `A13–A16`, `AACA-I10`)."""
+    """Portão `A-G7` (F5 Não Supervisionado/Latente: `A13–A16`, `AACA-I10`, Seam `S3`)."""
 
     def __init__(
         self,
@@ -1489,6 +1415,9 @@ class GateAG7UnsupervisedLatent:
         max_pca_subspace_drift: float = DEFAULT_MAX_PCA_SUBSPACE_DRIFT,
         min_hmm_iid_gap: float = DEFAULT_MIN_HMM_IID_GAP,
         min_hmm_emission_separation: float = DEFAULT_MIN_HMM_EMISSION_SEPARATION,
+        max_shift_ece: float = DEFAULT_MAX_SHIFT_ECE,
+        max_conformal_coverage_gap: float = DEFAULT_MAX_CONFORMAL_COVERAGE_GAP,
+        require_calibration_conformal: bool = False,
     ) -> None:
         self.min_kmeans_high_dim = min_kmeans_high_dim
         self.min_kmeans_restarts = min_kmeans_restarts
@@ -1497,6 +1426,9 @@ class GateAG7UnsupervisedLatent:
         self.max_pca_subspace_drift = max_pca_subspace_drift
         self.min_hmm_iid_gap = min_hmm_iid_gap
         self.min_hmm_emission_separation = min_hmm_emission_separation
+        self.max_shift_ece = max_shift_ece
+        self.max_conformal_coverage_gap = max_conformal_coverage_gap
+        self.require_calibration_conformal = require_calibration_conformal
 
     def evaluate(
         self,
@@ -1734,6 +1666,99 @@ class GateAG7UnsupervisedLatent:
                     ),
                 )
 
+        has_s3_input = (
+            evidence.ece_report is not None
+            or evidence.conformal_report is not None
+            or evidence.calibration_evidence is not None
+        )
+        if self.require_calibration_conformal or has_s3_input:
+            invariants.extend(["AACA-I4", "AACA-I11", "SEAM-S3"])
+            ece_rep, conf_rep, eval_error = _resolve_canonical_calibration_reports(
+                ece_report=evidence.ece_report,
+                conformal_report=evidence.conformal_report,
+                calibration_evidence=evidence.calibration_evidence,
+                family=AlgorithmFamily.F5,
+                default_mode=NonconformityMode.LATENT_OOD_SCORE,
+            )
+            if eval_error is not None:
+                return _build_verdict(
+                    gate_id=AacaGateId.AG7,
+                    algorithm_id=alg,
+                    approved=False,
+                    status=AacaGateStatus.REJECTED_COVERAGE_EROSION,
+                    epistemic_state=EpistemicState.NOT_DEMONSTRATED,
+                    invariants_checked=invariants,
+                    metrics=metrics,
+                    reasons=(eval_error,),
+                )
+            if self.require_calibration_conformal and (ece_rep is None or conf_rep is None):
+                return _build_verdict(
+                    gate_id=AacaGateId.AG7,
+                    algorithm_id=alg,
+                    approved=False,
+                    status=AacaGateStatus.REJECTED_COVERAGE_EROSION,
+                    epistemic_state=EpistemicState.NOT_DEMONSTRATED,
+                    invariants_checked=invariants,
+                    metrics=metrics,
+                    reasons=(
+                        f"{alg.value}/S3: ece_report e conformal_report (F5 latente/OOD) "
+                        "são obrigatórios.",
+                    ),
+                )
+            if ece_rep is not None:
+                ece_under_shift = (
+                    ece_rep.shifted_ece if ece_rep.shifted_ece is not None else ece_rep.computed_ece
+                )
+                metrics.update(
+                    {
+                        "ece_computed": ece_rep.computed_ece,
+                        "ece_under_shift": ece_under_shift,
+                        "ece_audit_digest": ece_rep.audit_digest,
+                    }
+                )
+                if not ece_rep.passed or ece_under_shift > self.max_shift_ece + 1e-12:
+                    return _build_verdict(
+                        gate_id=AacaGateId.AG7,
+                        algorithm_id=alg,
+                        approved=False,
+                        status=AacaGateStatus.REJECTED_COVERAGE_EROSION,
+                        epistemic_state=EpistemicState.NOT_DEMONSTRATED,
+                        invariants_checked=invariants,
+                        metrics=metrics,
+                        reasons=(
+                            f"{alg.value}/S3/AACA-I4: ECE latente/OOD acima do limiar "
+                            f"(ece={ece_under_shift:.3f} > {self.max_shift_ece:.3f}).",
+                        ),
+                    )
+            if conf_rep is not None:
+                metrics.update(
+                    {
+                        "conformal_target_coverage": conf_rep.target_coverage,
+                        "conformal_observed_coverage": conf_rep.empirical_coverage,
+                        "conformal_coverage_gap": conf_rep.coverage_gap,
+                        "conformal_nonconformity_mode": conf_rep.nonconformity_mode.value,
+                        "conformal_report_digest": conf_rep.report_digest,
+                    }
+                )
+                if (
+                    not conf_rep.passed
+                    or conf_rep.coverage_gap > self.max_conformal_coverage_gap + 1e-12
+                ):
+                    return _build_verdict(
+                        gate_id=AacaGateId.AG7,
+                        algorithm_id=alg,
+                        approved=False,
+                        status=AacaGateStatus.REJECTED_COVERAGE_EROSION,
+                        epistemic_state=EpistemicState.NOT_DEMONSTRATED,
+                        invariants_checked=invariants,
+                        metrics=metrics,
+                        reasons=(
+                            f"{alg.value}/S3/AACA-I11: erosão de cobertura conformal latente/OOD "
+                            f"sob shift (cobertura={conf_rep.empirical_coverage:.3f}, "
+                            f"alvo={conf_rep.target_coverage:.3f}).",
+                        ),
+                    )
+
         return _build_verdict(
             gate_id=AacaGateId.AG7,
             algorithm_id=alg,
@@ -1744,3 +1769,88 @@ class GateAG7UnsupervisedLatent:
             metrics=metrics,
             reasons=(),
         )
+
+
+def _resolve_canonical_calibration_reports(
+    *,
+    ece_report: EceReport | None,
+    conformal_report: ConformalCoverageReport | None,
+    calibration_evidence: CalibrationShiftEvidence | None,
+    family: AlgorithmFamily,
+    default_mode: NonconformityMode,
+) -> tuple[EceReport | None, ConformalCoverageReport | None, str | None]:
+    """Resolve ou calcula `EceReport` e `ConformalCoverageReport` pelo motor canônico S3."""
+    if ece_report is not None and not isinstance(ece_report, EceReport):
+        return None, None, "Seam S3: ece_report deve ser instância canônica de EceReport."
+    if conformal_report is not None and not isinstance(conformal_report, ConformalCoverageReport):
+        return (
+            None,
+            None,
+            "Seam S3: conformal_report deve ser instância canônica de ConformalCoverageReport.",
+        )
+
+    resolved_ece = ece_report
+    resolved_conf = conformal_report
+
+    if calibration_evidence is not None:
+        if not isinstance(calibration_evidence, CalibrationShiftEvidence):
+            return (
+                None,
+                None,
+                "Seam S3: calibration_evidence deve ser instância de CalibrationShiftEvidence.",
+            )
+        ev_family = calibration_evidence.family or family
+        ev_mode = calibration_evidence.nonconformity_mode or default_mode
+        try:
+            if resolved_ece is None:
+                ece_spec = calibration_evidence.ece_spec
+                if ece_spec.family is None or ece_spec.nonconformity_mode is None:
+                    ece_spec = EceBinningSpec(
+                        num_bins=ece_spec.num_bins,
+                        strategy=ece_spec.strategy,
+                        max_ece=ece_spec.max_ece,
+                        self_report_tolerance=ece_spec.self_report_tolerance,
+                        min_samples=ece_spec.min_samples,
+                        family=ece_spec.family or ev_family,
+                        nonconformity_mode=ece_spec.nonconformity_mode or ev_mode,
+                    )
+                resolved_ece = evaluate_ece(
+                    calibration_evidence.confidences,
+                    calibration_evidence.outcomes,
+                    abstained=calibration_evidence.abstained,
+                    spec=ece_spec,
+                )
+            if resolved_conf is None:
+                conf_spec = calibration_evidence.conformal_spec
+                if conf_spec.family is None or conf_spec.nonconformity_mode is None:
+                    conf_spec = ConformalShiftSpec(
+                        alpha=conf_spec.alpha,
+                        coverage_margin=conf_spec.coverage_margin,
+                        method=conf_spec.method,
+                        shift_kind=conf_spec.shift_kind,
+                        split_name=conf_spec.split_name,
+                        min_calibration_samples=conf_spec.min_calibration_samples,
+                        min_eval_samples=conf_spec.min_eval_samples,
+                        max_weight_ratio=conf_spec.max_weight_ratio,
+                        require_comparable_baseline=conf_spec.require_comparable_baseline,
+                        drift_envelope=conf_spec.drift_envelope,
+                        family=conf_spec.family or ev_family,
+                        nonconformity_mode=conf_spec.nonconformity_mode or ev_mode,
+                    )
+                resolved_conf = evaluate_conformal_shift(
+                    calibration_evidence.calibration_nonconformity_scores,
+                    calibration_evidence.eval_nonconformity_scores,
+                    spec=conf_spec,
+                    calibration_weights=calibration_evidence.calibration_likelihood_weights,
+                    eval_weights=calibration_evidence.eval_likelihood_weights,
+                    baseline_scores=calibration_evidence.baseline_nonconformity_scores,
+                    observed_drift_psi=calibration_evidence.observed_drift_psi,
+                )
+        except CalibrationConformalError as exc:
+            return (
+                None,
+                None,
+                f"Seam S3: falha na avaliação canônica ECE/Conformal ({exc.reason}): {exc}",
+            )
+
+    return resolved_ece, resolved_conf, None

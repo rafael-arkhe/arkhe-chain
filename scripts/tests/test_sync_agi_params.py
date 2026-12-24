@@ -427,6 +427,61 @@ class SyncAgiParamsTests(unittest.TestCase):
                 ),
             )
 
+    def test_check_fails_closed_on_lakefile_toml_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = Path(tmpdir)
+            lock = json.loads((ROOT / "formal" / "bundle.lock.json").read_text(encoding="utf-8"))
+            for rel in (
+                "formal/bundle.lock.json",
+                lock["cache_path"],
+                "formal/lean-llm-agi/AGIKernel.lean",
+                "formal/lean-llm-agi/lakefile.toml",
+                "formal/lean-llm-agi/lean-toolchain",
+                "formal/lean-llm-agi/build-manifest.json",
+                "verification/artifacts/arkhe_verify_invariants.wasm",
+                "verification/artifacts/arkhe_verify_invariants.sha256.json",
+            ):
+                dst = tmp_root / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ROOT / rel, dst)
+
+            gen_proc = subprocess.run(
+                [sys.executable, str(SYNC_SCRIPT), "--generate", "--root", str(tmp_root)],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(gen_proc.returncode, 0, msg=gen_proc.stdout + gen_proc.stderr)
+
+            ok_proc = subprocess.run(
+                [sys.executable, str(SYNC_SCRIPT), "--check", "--root", str(tmp_root)],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(ok_proc.returncode, 0, msg=ok_proc.stdout + ok_proc.stderr)
+
+            # Simula adição de uma nova [[lean_lib]] em lakefile.toml sem regenerar build-manifest.json
+            lakefile_path = tmp_root / "formal" / "lean-llm-agi" / "lakefile.toml"
+            lakefile_path.write_text(
+                lakefile_path.read_text(encoding="utf-8")
+                + '\n[[lean_lib]]\nname = "SimulatedDriftLib"\n',
+                encoding="utf-8",
+            )
+
+            drift_proc = subprocess.run(
+                [sys.executable, str(SYNC_SCRIPT), "--check", "--root", str(tmp_root)],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(drift_proc.returncode, 1, msg=drift_proc.stdout + drift_proc.stderr)
+            self.assertIn("FAIL_CLOSED: SHA-256 divergente", drift_proc.stderr)
+            self.assertIn("lakefile.toml", drift_proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

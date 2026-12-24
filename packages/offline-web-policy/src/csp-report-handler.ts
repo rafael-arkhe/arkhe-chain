@@ -1,5 +1,8 @@
 import { createHash } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { createRequire } from "node:module";
+import { dirname, resolve } from "node:path";
 import {
   CSP_REPORT_ACCEPTED_CONTENT_TYPES,
   DEDUP_WINDOW_MS,
@@ -17,6 +20,31 @@ const ACCEPTED_CONTENT_TYPE_SET: ReadonlySet<string> = new Set(
 const DEFAULT_MAX_DEDUP_ENTRIES = 4096;
 const MAX_URI_FIELD_CHARS = 2048;
 const MAX_SAMPLE_FIELD_CHARS = 256;
+const DAY_MS = 86_400_000;
+const SQLITE_RETENTION_DAYS = 30;
+const SQLITE_TELEMETRY_SOURCE = "csp_report_sqlite";
+
+interface SqliteStatementLike {
+  run(...params: unknown[]): unknown;
+  get(...params: unknown[]): Record<string, unknown> | undefined;
+  all(...params: unknown[]): Record<string, unknown>[];
+}
+
+interface SqliteDatabaseLike {
+  exec(sql: string): void;
+  prepare(sql: string): SqliteStatementLike;
+  close(): void;
+}
+
+interface NodeSqliteModuleLike {
+  DatabaseSync: new (location: string) => SqliteDatabaseLike;
+}
+
+const nodeRequire = createRequire(import.meta.url);
+
+function loadNodeSqlite(): NodeSqliteModuleLike {
+  return nodeRequire("node:sqlite") as NodeSqliteModuleLike;
+}
 
 const EXTENSION_URI_PATTERN =
   /^(?:chrome-extension|moz-extension|safari-extension|safari-web-extension|ms-browser-extension|edge-extension|extension|chrome):\/\/|^about:extension\b/i;
@@ -30,6 +58,293 @@ const SCRIPT_OR_TRUSTED_TYPES_DIRECTIVE_PATTERN =
 type NodeRequestWithOptionalBody = IncomingMessage & {
   body?: unknown;
 };
+
+export const CSP_TELEMETRY_WINDOW_DAYS = 7 as const;
+export const CSP_TELEMETRY_SCHEMA_SUFFIX =
+  "trusted-types-telemetry-7d/v1" as const;
+
+const APP_SCOPE_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+
+const CSP_TELEMETRY_7D_CLOSED_KEYS: ReadonlySet<string> = new Set([
+  "schema",
+  "app_scope",
+  "window_days",
+  "violations_legitimate",
+  "sources_independent",
+  "eligible_for_enforce",
+]);
+
+/**
+ * Schema fechado do artefato de telemetria CSP/Trusted Types de 7 dias.
+ */
+export interface CspTelemetry7dArtifact {
+  readonly schema: `${string}/${typeof CSP_TELEMETRY_SCHEMA_SUFFIX}`;
+  readonly app_scope: string;
+  readonly window_days: number;
+  readonly violations_legitimate: number;
+  readonly sources_independent: readonly string[];
+  readonly eligible_for_enforce: boolean;
+}
+
+export interface ExportCspTelemetry7dOptions {
+  readonly appScope?: string;
+  readonly storePath?: string;
+  readonly store?: CspReportStore;
+  readonly now?: number;
+  readonly windowDays?: number;
+  readonly outputPath?: string;
+}
+
+/**
+ * Contrato de persistência e deduplicação para relatórios CSP em janela de 7 dias.
+ */
+export interface CspReportStore {
+  readonly appScope: string;
+  recordIfNotDuplicate(
+    record: CspReportRecord,
+    nowMs: number,
+    dedupWindowMs: number,
+  ): boolean;
+  exportTelemetry7d(
+    options?: Omit<ExportCspTelemetry7dOptions, "store" | "storePath">,
+  ): CspTelemetry7dArtifact;
+  close(): void;
+}
+
+export type CspReportRequestHandler = ((
+  req: NodeRequestWithOptionalBody,
+  res: ServerResponse,
+) => Promise<void>) & {
+  close(): void;
+};
+
+/**
+ * Normaliza e valida um `appScope` em modo fail-closed (UTF-8 -> NFC -> lowercase).
+ */
+export function normalizeCspAppScope(appScope: unknown): string {
+  const canonical = canonicalizeCspField(appScope, 128).toLowerCase();
+  if (!canonical || !APP_SCOPE_PATTERN.test(canonical)) {
+    throw new Error(
+      `FAIL_CLOSED: appScope inválido em csp-report-handler: "${String(appScope ?? "")}".`,
+    );
+  }
+  return canonical;
+}
+
+function compareUtf16CodeUnits(a: string, b: string): number {
+  if (a === b) return 0;
+  return a < b ? -1 : 1;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function canonicalizeJcsValue(
+  value: unknown,
+  seen: WeakSet<object> = new WeakSet(),
+): unknown {
+  if (value === null) return null;
+  const kind = typeof value;
+  if (kind === "boolean") return value;
+  if (kind === "string") return (value as string).normalize("NFC");
+  if (kind === "number") {
+    const num = value as number;
+    if (!Number.isFinite(num)) {
+      throw new RangeError(
+        "FAIL_CLOSED: número não finito (NaN/Infinity) rejeitado na canonicalização JCS.",
+      );
+    }
+    return Object.is(num, -0) ? 0 : num;
+  }
+  if (
+    kind === "undefined" ||
+    kind === "bigint" ||
+    kind === "symbol" ||
+    kind === "function"
+  ) {
+    throw new TypeError(
+      `FAIL_CLOSED: tipo não suportado na canonicalização JCS: ${kind}.`,
+    );
+  }
+  if (Array.isArray(value)) {
+    if (seen.has(value)) {
+      throw new TypeError(
+        "FAIL_CLOSED: referência cíclica detectada na canonicalização JCS.",
+      );
+    }
+    seen.add(value);
+    const out: unknown[] = new Array(value.length);
+    try {
+      for (let i = 0; i < value.length; i += 1) {
+        if (!Object.prototype.hasOwnProperty.call(value, i)) {
+          throw new TypeError(
+            "FAIL_CLOSED: array esparso rejeitado na canonicalização JCS.",
+          );
+        }
+        out[i] = canonicalizeJcsValue(value[i], seen);
+      }
+      return out;
+    } finally {
+      seen.delete(value);
+    }
+  }
+  if (!isPlainObject(value)) {
+    throw new TypeError(
+      "FAIL_CLOSED: objeto não plano rejeitado na canonicalização JCS.",
+    );
+  }
+  if (seen.has(value)) {
+    throw new TypeError(
+      "FAIL_CLOSED: referência cíclica detectada na canonicalização JCS.",
+    );
+  }
+  seen.add(value);
+  try {
+    const normalizedEntries = new Map<string, unknown>();
+    for (const rawKey of Object.keys(value)) {
+      const nfcKey = rawKey.normalize("NFC");
+      if (normalizedEntries.has(nfcKey)) {
+        throw new Error(
+          `FAIL_CLOSED: colisão de chaves pós-NFC detectada na canonicalização JCS: "${nfcKey}".`,
+        );
+      }
+      normalizedEntries.set(nfcKey, value[rawKey]);
+    }
+    const sortedKeys = [...normalizedEntries.keys()].sort(
+      compareUtf16CodeUnits,
+    );
+    const out: Record<string, unknown> = {};
+    for (const key of sortedKeys) {
+      out[key] = canonicalizeJcsValue(normalizedEntries.get(key), seen);
+    }
+    return out;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+/**
+ * Serializa um valor JSON de forma determinística seguindo UTF-8 -> NFC -> RFC 8785 JCS.
+ */
+export function canonicalizeJcs(value: unknown): string {
+  return JSON.stringify(canonicalizeJcsValue(value));
+}
+
+/**
+ * Valida em modo fail-closed o schema fechado `CspTelemetry7dArtifact`,
+ * incluindo vinculação estrita de `app_scope` e `schema` contra spoofing cross-app.
+ */
+export function validateCspTelemetry7dArtifact(
+  artifact: unknown,
+  expectedAppScope?: string,
+): CspTelemetry7dArtifact {
+  if (!isPlainObject(artifact)) {
+    throw new Error(
+      "FAIL_CLOSED: artefato CspTelemetry7dArtifact deve ser um objeto JSON plano.",
+    );
+  }
+
+  const keys = Object.keys(artifact);
+  if (keys.length !== CSP_TELEMETRY_7D_CLOSED_KEYS.size) {
+    throw new Error(
+      `FAIL_CLOSED: schema fechado CspTelemetry7dArtifact violado (chaves recebidas: ${keys.join(", ")}).`,
+    );
+  }
+  for (const key of keys) {
+    if (!CSP_TELEMETRY_7D_CLOSED_KEYS.has(key)) {
+      throw new Error(
+        `FAIL_CLOSED: chave não permitida no schema fechado CspTelemetry7dArtifact: "${key}".`,
+      );
+    }
+  }
+
+  const appScope = normalizeCspAppScope(artifact["app_scope"]);
+  if (expectedAppScope !== undefined) {
+    const expected = normalizeCspAppScope(expectedAppScope);
+    if (appScope !== expected) {
+      throw new Error(
+        `FAIL_CLOSED: spoofing de app_scope rejeitado (esperado "${expected}", recebido "${appScope}").`,
+      );
+    }
+  }
+
+  const expectedSchema = `${appScope}/${CSP_TELEMETRY_SCHEMA_SUFFIX}`;
+  const rawSchema =
+    typeof artifact["schema"] === "string"
+      ? artifact["schema"].normalize("NFC").trim()
+      : "";
+  if (rawSchema !== expectedSchema) {
+    throw new Error(
+      `FAIL_CLOSED: schema inválido em CspTelemetry7dArtifact (esperado "${expectedSchema}", recebido "${rawSchema}").`,
+    );
+  }
+
+  const windowDays = artifact["window_days"];
+  if (
+    typeof windowDays !== "number" ||
+    !Number.isInteger(windowDays) ||
+    windowDays < 0
+  ) {
+    throw new Error(
+      "FAIL_CLOSED: window_days inválido em CspTelemetry7dArtifact.",
+    );
+  }
+
+  const violationsLegitimate = artifact["violations_legitimate"];
+  if (
+    typeof violationsLegitimate !== "number" ||
+    !Number.isInteger(violationsLegitimate) ||
+    violationsLegitimate < 0
+  ) {
+    throw new Error(
+      "FAIL_CLOSED: violations_legitimate inválido em CspTelemetry7dArtifact.",
+    );
+  }
+
+  const sourcesIndependent = artifact["sources_independent"];
+  if (
+    !Array.isArray(sourcesIndependent) ||
+    sourcesIndependent.length === 0 ||
+    !sourcesIndependent.every(
+      (entry) => typeof entry === "string" && entry.trim().length > 0,
+    )
+  ) {
+    throw new Error(
+      "FAIL_CLOSED: sources_independent inválido em CspTelemetry7dArtifact.",
+    );
+  }
+
+  const eligibleForEnforce = artifact["eligible_for_enforce"];
+  if (typeof eligibleForEnforce !== "boolean") {
+    throw new Error(
+      "FAIL_CLOSED: eligible_for_enforce inválido em CspTelemetry7dArtifact.",
+    );
+  }
+  if (
+    eligibleForEnforce &&
+    (windowDays < CSP_TELEMETRY_WINDOW_DAYS || violationsLegitimate > 0)
+  ) {
+    throw new Error(
+      "FAIL_CLOSED: eligible_for_enforce inconsistente com window_days ou violations_legitimate.",
+    );
+  }
+
+  return {
+    schema: expectedSchema as CspTelemetry7dArtifact["schema"],
+    app_scope: appScope,
+    window_days: windowDays,
+    violations_legitimate: violationsLegitimate,
+    sources_independent: sourcesIndependent.map((entry) =>
+      entry.normalize("NFC").trim(),
+    ),
+    eligible_for_enforce: eligibleForEnforce,
+  };
+}
 
 /**
  * Canonicaliza um campo textual de relatório CSP em UTF-8/NFC, removendo bytes NUL
@@ -307,30 +622,416 @@ function defaultOnReport(record: CspReportRecord): void {
   );
 }
 
+function normalizeStorePath(storePath: unknown): string {
+  if (typeof storePath !== "string") {
+    throw new Error("FAIL_CLOSED: storePath inválido em csp-report-handler.");
+  }
+  const trimmed = storePath.trim();
+  if (!trimmed || trimmed.includes("\0")) {
+    throw new Error("FAIL_CLOSED: storePath inválido em csp-report-handler.");
+  }
+  return trimmed === ":memory:" ? ":memory:" : resolve(trimmed);
+}
+
+function extractDeclaredAppScopes(payload: unknown): string[] {
+  const scopes: string[] = [];
+  const inspectRecord = (obj: Record<string, unknown> | null): void => {
+    if (!obj) return;
+    for (const key of ["app_scope", "appScope"]) {
+      if (obj[key] !== undefined && obj[key] !== null) {
+        scopes.push(
+          typeof obj[key] === "string"
+            ? canonicalizeCspField(obj[key], 128).toLowerCase()
+            : "__invalid__",
+        );
+      }
+    }
+  };
+
+  if (Array.isArray(payload)) {
+    for (const entry of payload) {
+      const item = asRecord(entry);
+      if (!item) continue;
+      inspectRecord(item);
+      inspectRecord(asRecord(item["body"]));
+      inspectRecord(asRecord(item["csp-report"]));
+    }
+    return scopes;
+  }
+
+  const root = asRecord(payload);
+  if (!root) return scopes;
+  inspectRecord(root);
+  inspectRecord(asRecord(root["csp-report"]));
+  inspectRecord(asRecord(root["body"]));
+  return scopes;
+}
+
+function hasCrossAppScopeSpoofing(
+  payload: unknown,
+  expectedAppScope: string,
+): boolean {
+  const declaredScopes = extractDeclaredAppScopes(payload);
+  return declaredScopes.some((scope) => scope !== expectedAppScope);
+}
+
+/**
+ * Cria um store persistente em `node:sqlite` (WAL + transações `BEGIN IMMEDIATE`)
+ * particionado por `appScope` para deduplicação entre reinícios e exportação 7d.
+ */
+export function createSqliteCspReportStore(
+  appScope: string,
+  storePath: string,
+  options: { readonly maxDedupEntries?: number } = {},
+): CspReportStore {
+  const normalizedScope = normalizeCspAppScope(appScope);
+  const resolvedPath = normalizeStorePath(storePath);
+  const maxDedupEntries = options.maxDedupEntries ?? DEFAULT_MAX_DEDUP_ENTRIES;
+
+  let db: SqliteDatabaseLike | null = null;
+
+  function ensureDb(): SqliteDatabaseLike {
+    if (db) return db;
+    if (resolvedPath !== ":memory:") {
+      mkdirSync(dirname(resolvedPath), { recursive: true });
+    }
+    const { DatabaseSync } = loadNodeSqlite();
+    const instance = new DatabaseSync(resolvedPath);
+    instance.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA busy_timeout = 5000;
+      CREATE TABLE IF NOT EXISTS csp_report_meta (
+        app_scope TEXT NOT NULL,
+        key TEXT NOT NULL,
+        value TEXT NOT NULL,
+        PRIMARY KEY (app_scope, key)
+      );
+      CREATE TABLE IF NOT EXISTS csp_report_dedup (
+        app_scope TEXT NOT NULL,
+        fingerprint TEXT NOT NULL,
+        last_seen_ms INTEGER NOT NULL,
+        PRIMARY KEY (app_scope, fingerprint)
+      );
+      CREATE TABLE IF NOT EXISTS csp_report_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        app_scope TEXT NOT NULL,
+        fingerprint TEXT NOT NULL,
+        category TEXT NOT NULL,
+        received_at TEXT NOT NULL,
+        received_at_ms INTEGER NOT NULL,
+        document_uri TEXT NOT NULL,
+        violated_directive TEXT NOT NULL,
+        blocked_uri TEXT NOT NULL,
+        script_sample TEXT NOT NULL,
+        source_file TEXT NOT NULL,
+        disposition TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_csp_report_events_scope_time
+        ON csp_report_events (app_scope, received_at_ms);
+      CREATE INDEX IF NOT EXISTS idx_csp_report_dedup_scope_time
+        ON csp_report_dedup (app_scope, last_seen_ms);
+    `);
+    db = instance;
+    return instance;
+  }
+
+  return {
+    appScope: normalizedScope,
+
+    recordIfNotDuplicate(
+      record: CspReportRecord,
+      nowMs: number,
+      dedupWindowMs: number,
+    ): boolean {
+      const recordScope = normalizeCspAppScope(record.appScope);
+      if (recordScope !== normalizedScope) {
+        throw new Error(
+          `FAIL_CLOSED: spoofing de appScope rejeitado no store (esperado "${normalizedScope}", recebido "${recordScope}").`,
+        );
+      }
+      if (!Number.isFinite(nowMs) || nowMs < 0) {
+        throw new RangeError(
+          "FAIL_CLOSED: timestamp inválido em recordIfNotDuplicate.",
+        );
+      }
+      const ts = Math.trunc(nowMs);
+      const instance = ensureDb();
+      instance.exec("BEGIN IMMEDIATE");
+      try {
+        instance
+          .prepare(
+            `INSERT INTO csp_report_meta (app_scope, key, value)
+             VALUES (?, 'collection_started_at', ?)
+             ON CONFLICT (app_scope, key) DO UPDATE SET
+               value = CASE
+                 WHEN CAST(excluded.value AS INTEGER) < CAST(csp_report_meta.value AS INTEGER)
+                   THEN excluded.value
+                 ELSE csp_report_meta.value
+               END`,
+          )
+          .run(normalizedScope, String(ts));
+
+        const existing = instance
+          .prepare(
+            `SELECT last_seen_ms FROM csp_report_dedup
+             WHERE app_scope = ? AND fingerprint = ?`,
+          )
+          .get(normalizedScope, record.fingerprint);
+
+        if (
+          existing !== undefined &&
+          ts - Number(existing["last_seen_ms"]) < dedupWindowMs
+        ) {
+          instance.exec("COMMIT");
+          return false;
+        }
+
+        instance
+          .prepare(
+            `INSERT INTO csp_report_dedup (app_scope, fingerprint, last_seen_ms)
+             VALUES (?, ?, ?)
+             ON CONFLICT (app_scope, fingerprint) DO UPDATE SET
+               last_seen_ms = excluded.last_seen_ms`,
+          )
+          .run(normalizedScope, record.fingerprint, ts);
+
+        instance
+          .prepare(
+            `INSERT INTO csp_report_events (
+               app_scope,
+               fingerprint,
+               category,
+               received_at,
+               received_at_ms,
+               document_uri,
+               violated_directive,
+               blocked_uri,
+               script_sample,
+               source_file,
+               disposition
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            normalizedScope,
+            record.fingerprint,
+            record.category,
+            record.receivedAt,
+            ts,
+            record.violation.documentUri,
+            record.violation.violatedDirective,
+            record.violation.blockedUri,
+            record.violation.scriptSample,
+            record.violation.sourceFile,
+            record.violation.disposition,
+          );
+
+        const dedupCountRow = instance
+          .prepare(
+            `SELECT COUNT(*) AS total FROM csp_report_dedup WHERE app_scope = ?`,
+          )
+          .get(normalizedScope);
+        if (Number(dedupCountRow?.["total"] ?? 0) > maxDedupEntries) {
+          instance
+            .prepare(
+              `DELETE FROM csp_report_dedup
+               WHERE app_scope = ? AND last_seen_ms <= ?`,
+            )
+            .run(normalizedScope, ts - dedupWindowMs);
+        }
+
+        const retentionCutoff = ts - SQLITE_RETENTION_DAYS * DAY_MS;
+        if (retentionCutoff > 0) {
+          instance
+            .prepare(
+              `DELETE FROM csp_report_events
+               WHERE app_scope = ? AND received_at_ms < ?`,
+            )
+            .run(normalizedScope, retentionCutoff);
+        }
+
+        instance.exec("COMMIT");
+        return true;
+      } catch (error) {
+        try {
+          instance.exec("ROLLBACK");
+        } catch {
+          // Ignora falha secundária de rollback.
+        }
+        throw error;
+      }
+    },
+
+    exportTelemetry7d(
+      exportOptions: Omit<
+        ExportCspTelemetry7dOptions,
+        "store" | "storePath"
+      > = {},
+    ): CspTelemetry7dArtifact {
+      if (exportOptions.appScope !== undefined) {
+        const requestedScope = normalizeCspAppScope(exportOptions.appScope);
+        if (requestedScope !== normalizedScope) {
+          throw new Error(
+            `FAIL_CLOSED: spoofing de appScope rejeitado em exportTelemetry7d (esperado "${normalizedScope}", recebido "${requestedScope}").`,
+          );
+        }
+      }
+
+      const targetWindowDays =
+        exportOptions.windowDays ?? CSP_TELEMETRY_WINDOW_DAYS;
+      if (!Number.isInteger(targetWindowDays) || targetWindowDays <= 0) {
+        throw new RangeError(
+          "FAIL_CLOSED: windowDays deve ser um inteiro positivo.",
+        );
+      }
+
+      const nowMs = exportOptions.now ?? Date.now();
+      if (!Number.isFinite(nowMs) || nowMs < 0) {
+        throw new RangeError(
+          "FAIL_CLOSED: timestamp now inválido em exportTelemetry7d.",
+        );
+      }
+
+      const instance = ensureDb();
+      const windowStartMs = nowMs - targetWindowDays * DAY_MS;
+
+      const metaRow = instance
+        .prepare(
+          `SELECT value FROM csp_report_meta
+           WHERE app_scope = ? AND key = 'collection_started_at'`,
+        )
+        .get(normalizedScope);
+
+      const startedAtMs =
+        metaRow !== undefined ? Number(metaRow["value"]) : Number.NaN;
+      const elapsedDays = Number.isFinite(startedAtMs)
+        ? Math.floor(Math.max(0, nowMs - startedAtMs) / DAY_MS)
+        : 0;
+
+      const legitimateRow = instance
+        .prepare(
+          `SELECT COUNT(*) AS count FROM csp_report_events
+           WHERE app_scope = ?
+             AND category = 'legitimate'
+             AND received_at_ms >= ?
+             AND received_at_ms <= ?`,
+        )
+        .get(normalizedScope, windowStartMs, nowMs);
+
+      const violationsLegitimate = Number(legitimateRow?.["count"] ?? 0);
+      const eligibleForEnforce =
+        elapsedDays >= targetWindowDays && violationsLegitimate === 0;
+
+      const artifact = validateCspTelemetry7dArtifact(
+        {
+          schema: `${normalizedScope}/${CSP_TELEMETRY_SCHEMA_SUFFIX}`,
+          app_scope: normalizedScope,
+          window_days: elapsedDays,
+          violations_legitimate: violationsLegitimate,
+          sources_independent: [SQLITE_TELEMETRY_SOURCE],
+          eligible_for_enforce: eligibleForEnforce,
+        },
+        normalizedScope,
+      );
+
+      if (exportOptions.outputPath !== undefined) {
+        const outPath = normalizeStorePath(exportOptions.outputPath);
+        if (outPath === ":memory:") {
+          throw new Error(
+            "FAIL_CLOSED: outputPath inválido em exportTelemetry7d.",
+          );
+        }
+        mkdirSync(dirname(outPath), { recursive: true });
+        writeFileSync(outPath, `${canonicalizeJcs(artifact)}\n`, "utf8");
+      }
+
+      return artifact;
+    },
+
+    close(): void {
+      if (db) {
+        db.close();
+        db = null;
+      }
+    },
+  };
+}
+
+/**
+ * Exporta o resumo fechado de 7 dias (`CspTelemetry7dArtifact`) a partir de um
+ * `CspReportStore` ou caminho SQLite (`storePath`), com canonicalização JCS opcional em `outputPath`.
+ */
+export function exportCspTelemetry7d(
+  options: ExportCspTelemetry7dOptions,
+): CspTelemetry7dArtifact {
+  if (options.store) {
+    return options.store.exportTelemetry7d({
+      appScope: options.appScope,
+      now: options.now,
+      windowDays: options.windowDays,
+      outputPath: options.outputPath,
+    });
+  }
+  if (!options.storePath) {
+    throw new Error(
+      "FAIL_CLOSED: exportCspTelemetry7d exige store ou storePath.",
+    );
+  }
+  const appScope = normalizeCspAppScope(options.appScope);
+  const store = createSqliteCspReportStore(appScope, options.storePath);
+  try {
+    return store.exportTelemetry7d({
+      appScope,
+      now: options.now,
+      windowDays: options.windowDays,
+      outputPath: options.outputPath,
+    });
+  } finally {
+    store.close();
+  }
+}
+
 /**
  * Cria um handler HTTP/Express para `POST /api/csp-report`:
  * - Aceita `application/csp-report`, `application/reports+json` e `application/json` até `maxBytes` (64 KiB);
- * - Retorna `413` quando excede o limite, `415` para Content-Type não suportado, `400` para JSON malformado (fail-closed);
- * - Deduplica por fingerprint UTF-8/NFC dentro de `dedupWindowMs` (10 minutos);
+ * - Retorna `413` quando excede o limite, `415` para Content-Type não suportado, `400` para JSON malformado e `403` para spoofing cross-app (fail-closed);
+ * - Deduplica por fingerprint UTF-8/NFC dentro de `dedupWindowMs` (10 minutos), usando SQLite como fonte única quando `store`/`storePath` está configurado;
  * - Retorna `204 No Content` fire-and-forget.
  */
 export function createCspReportHandler(
   options: CspReportHandlerOptions,
-): (req: NodeRequestWithOptionalBody, res: ServerResponse) => Promise<void> {
-  const appScope = canonicalizeCspField(options.appScope, 128);
-  if (!appScope) {
-    throw new Error("appScope obrigatório em createCspReportHandler.");
-  }
-
+): CspReportRequestHandler {
+  const appScope = normalizeCspAppScope(options.appScope);
   const maxBytes = options.maxBytes ?? MAX_CSP_REPORT_BYTES;
   const dedupWindowMs = options.dedupWindowMs ?? DEDUP_WINDOW_MS;
   const maxDedupEntries = options.maxDedupEntries ?? DEFAULT_MAX_DEDUP_ENTRIES;
   const now = options.now ?? (() => Date.now());
-  const onReport = options.onReport ?? defaultOnReport;
 
-  const dedupCache = new Map<string, number>();
+  let activeStore: CspReportStore | null = null;
+  let ownsStore = false;
+
+  if (options.store) {
+    const storeScope = normalizeCspAppScope(options.store.appScope);
+    if (storeScope !== appScope) {
+      throw new Error(
+        `FAIL_CLOSED: spoofing de appScope rejeitado em createCspReportHandler (handler "${appScope}", store "${storeScope}").`,
+      );
+    }
+    activeStore = options.store;
+  } else if (options.storePath !== undefined) {
+    activeStore = createSqliteCspReportStore(appScope, options.storePath, {
+      maxDedupEntries,
+    });
+    ownsStore = true;
+  }
+
+  const onReport = activeStore
+    ? options.onReport
+    : (options.onReport ?? defaultOnReport);
+
+  const dedupCache = activeStore ? null : new Map<string, number>();
 
   function pruneDedupCache(nowMs: number): void {
+    if (!dedupCache) return;
     for (const [key, timestamp] of dedupCache) {
       if (nowMs - timestamp >= dedupWindowMs) {
         dedupCache.delete(key);
@@ -343,7 +1044,7 @@ export function createCspReportHandler(
     }
   }
 
-  return async function cspReportHandler(
+  const cspReportHandler = async function cspReportHandler(
     req: NodeRequestWithOptionalBody,
     res: ServerResponse,
   ): Promise<void> {
@@ -351,7 +1052,11 @@ export function createCspReportHandler(
     if (!ACCEPTED_CONTENT_TYPE_SET.has(contentType)) {
       res.statusCode = 415;
       res.setHeader("Content-Type", "application/json; charset=utf-8");
-      res.end(JSON.stringify({ error: "Content-Type não suportado para relatório CSP." }));
+      res.end(
+        JSON.stringify({
+          error: "Content-Type não suportado para relatório CSP.",
+        }),
+      );
       return;
     }
 
@@ -363,7 +1068,9 @@ export function createCspReportHandler(
     if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
       res.statusCode = 413;
       res.setHeader("Content-Type", "application/json; charset=utf-8");
-      res.end(JSON.stringify({ error: "Relatório CSP excede o limite de 64 KiB." }));
+      res.end(
+        JSON.stringify({ error: "Relatório CSP excede o limite de 64 KiB." }),
+      );
       return;
     }
 
@@ -392,22 +1099,23 @@ export function createCspReportHandler(
       return;
     }
 
+    if (hasCrossAppScopeSpoofing(parsed, appScope)) {
+      res.statusCode = 403;
+      res.setHeader("Content-Type", "application/json; charset=utf-8");
+      res.end(
+        JSON.stringify({
+          error: "Escopo de aplicação divergente em relatório CSP.",
+        }),
+      );
+      return;
+    }
+
     const violations = extractCspViolations(parsed);
     const nowMs = now();
     const receivedAt = new Date(nowMs).toISOString();
 
     for (const violation of violations) {
       const fingerprint = computeCspViolationFingerprint(appScope, violation);
-      const previousSeen = dedupCache.get(fingerprint);
-      if (previousSeen !== undefined && nowMs - previousSeen < dedupWindowMs) {
-        continue;
-      }
-
-      if (dedupCache.size >= maxDedupEntries) {
-        pruneDedupCache(nowMs);
-      }
-      dedupCache.set(fingerprint, nowMs);
-
       const record: CspReportRecord = {
         appScope,
         fingerprint,
@@ -416,14 +1124,50 @@ export function createCspReportHandler(
         violation,
       };
 
-      try {
-        onReport(record);
-      } catch {
-        // Telemetria fire-and-forget não pode interromper a resposta HTTP.
+      if (activeStore) {
+        let persisted = false;
+        try {
+          persisted = activeStore.recordIfNotDuplicate(
+            record,
+            nowMs,
+            dedupWindowMs,
+          );
+        } catch {
+          // Telemetria fire-and-forget não pode interromper a resposta HTTP.
+          continue;
+        }
+        if (!persisted) {
+          continue;
+        }
+      } else if (dedupCache) {
+        const previousSeen = dedupCache.get(fingerprint);
+        if (previousSeen !== undefined && nowMs - previousSeen < dedupWindowMs) {
+          continue;
+        }
+        if (dedupCache.size >= maxDedupEntries) {
+          pruneDedupCache(nowMs);
+        }
+        dedupCache.set(fingerprint, nowMs);
+      }
+
+      if (onReport) {
+        try {
+          onReport(record);
+        } catch {
+          // Telemetria fire-and-forget não pode interromper a resposta HTTP.
+        }
       }
     }
 
     res.statusCode = 204;
     res.end();
+  } as CspReportRequestHandler;
+
+  cspReportHandler.close = () => {
+    if (ownsStore && activeStore) {
+      activeStore.close();
+    }
   };
+
+  return cspReportHandler;
 }

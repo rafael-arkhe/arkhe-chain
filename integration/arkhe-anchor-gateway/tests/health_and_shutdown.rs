@@ -1,7 +1,7 @@
 use arkhe_anchor_gateway::{
     build_health_registry, router_with_health, AnchorGateway, BitcoinRpcQuorum, GatewayAuth,
-    HttpRfc3161TsaProvider, HttpWitnessSigner, RpcQuorumConfig, WitnessQuorumCollector,
-    WitnessSignRequest, WitnessSigner, MAX_WITNESS_RESPONSE_BYTES,
+    HttpRfc3161TsaProvider, HttpWitnessSigner, RpcQuorumConfig, TimestampProvider,
+    WitnessQuorumCollector, WitnessSignRequest, WitnessSigner, MAX_WITNESS_RESPONSE_BYTES,
 };
 use arkhe_verify_core::anchor_attestation::{AnchorTrustPolicy, AnchorWitnessSignature};
 use axum::body::Body;
@@ -305,6 +305,209 @@ async fn anchor_gateway_healthz_and_readyz_reflect_upstreams_and_draining() {
     redirect_handle.abort();
     leak_handle.abort();
     huge_handle.abort();
+
+    // 5. Casos negativos de segurança HTTP em RpcQuorumConfig (RPC) e HttpRfc3161TsaProvider (TSA):
+    //    rejeição anti-SSRF (169.254.169.254, user:pass@, http:// não-loopback),
+    //    bloqueio de HTTP 302 sem seguir redirecionamento e rejeição de resposta > 2 MiB.
+    for forbidden_endpoint in [
+        "http://169.254.169.254/latest/meta-data",
+        "https://169.254.169.254/rpc",
+        "https://user:pass@rpc.example/v1",
+        "http://rpc.example/v1",
+    ] {
+        let rpc_cfg = RpcQuorumConfig {
+            endpoints: vec![forbidden_endpoint.to_string()],
+            min_agreement: 1,
+            timeout_ms: 1_000,
+        };
+        assert!(
+            rpc_cfg.validate().is_err(),
+            "RpcQuorumConfig::validate deve rejeitar endpoint proibido: {forbidden_endpoint}"
+        );
+        assert!(
+            !rpc_cfg.health_check().await,
+            "RpcQuorumConfig::health_check deve falhar fechado para endpoint proibido: {forbidden_endpoint}"
+        );
+
+        let tsa = HttpRfc3161TsaProvider {
+            tsa_id: "ssrf-tsa".into(),
+            endpoint: forbidden_endpoint.to_string(),
+            pinned_root_certs_der: vec![vec![0x30, 0x03, 0x01, 0x01, 0xff]],
+            timeout_ms: 1_000,
+        };
+        let tsa_err = tsa
+            .timestamp(&[0x42u8; 32])
+            .await
+            .expect_err("HttpRfc3161TsaProvider::timestamp deve rejeitar endpoint proibido");
+        assert!(
+            tsa_err.to_string().contains("anti-SSRF")
+                || tsa_err.to_string().contains("userinfo")
+                || tsa_err.to_string().contains("loopback"),
+            "erro anti-SSRF esperado na TSA para {forbidden_endpoint}, obtido: {tsa_err}"
+        );
+        assert!(
+            !tsa.health_check().await,
+            "HttpRfc3161TsaProvider::health_check deve falhar fechado para endpoint proibido: {forbidden_endpoint}"
+        );
+    }
+
+    // Bloqueio de HTTP 302 em RPC e TSA (Policy::none()).
+    let egress_redirect_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (egress_target_url, egress_target_handle) = spawn_mock_server(
+        Router::new().route(
+            "/secret",
+            axum::routing::post({
+                let hits = Arc::clone(&egress_redirect_hits);
+                move || async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        r#"{"jsonrpc":"2.0","id":1,"result":42}"#,
+                    )
+                }
+            })
+            .get({
+                let hits = Arc::clone(&egress_redirect_hits);
+                move || async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        r#"{"jsonrpc":"2.0","id":1,"result":42}"#,
+                    )
+                }
+            })
+            .head({
+                let hits = Arc::clone(&egress_redirect_hits);
+                move || async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::OK
+                }
+            }),
+        ),
+    )
+    .await;
+
+    let egress_redirect_target = format!("{egress_target_url}/secret");
+    let (egress_redirect_url, egress_redirect_handle) = spawn_mock_server(
+        Router::new().route(
+            "/endpoint",
+            axum::routing::post({
+                let target = egress_redirect_target.clone();
+                move || async move { (StatusCode::FOUND, [(axum::http::header::LOCATION, target)]) }
+            })
+            .head({
+                let target = egress_redirect_target.clone();
+                move || async move { (StatusCode::FOUND, [(axum::http::header::LOCATION, target)]) }
+            }),
+        ),
+    )
+    .await;
+
+    let redirect_rpc = RpcQuorumConfig {
+        endpoints: vec![format!("{egress_redirect_url}/endpoint")],
+        min_agreement: 1,
+        timeout_ms: 1_000,
+    };
+    assert!(
+        !redirect_rpc.health_check().await,
+        "RpcQuorumConfig::health_check deve rejeitar HTTP 302"
+    );
+    assert!(
+        !redirect_rpc.check_quorum_readiness("getblockcount").await,
+        "RpcQuorumConfig::check_quorum_readiness deve rejeitar HTTP 302"
+    );
+
+    let redirect_tsa = HttpRfc3161TsaProvider {
+        tsa_id: "redirect-tsa".into(),
+        endpoint: format!("{egress_redirect_url}/endpoint"),
+        pinned_root_certs_der: vec![vec![0x30, 0x03, 0x01, 0x01, 0xff]],
+        timeout_ms: 1_000,
+    };
+    assert!(
+        !redirect_tsa.health_check().await,
+        "HttpRfc3161TsaProvider::health_check deve rejeitar HTTP 302"
+    );
+    let redirect_tsa_err = redirect_tsa
+        .timestamp(&[0x42u8; 32])
+        .await
+        .expect_err("HttpRfc3161TsaProvider::timestamp deve rejeitar HTTP 302");
+    assert!(
+        redirect_tsa_err.to_string().contains("302"),
+        "erro HTTP 302 esperado na TSA, obtido: {redirect_tsa_err}"
+    );
+    assert_eq!(
+        egress_redirect_hits.load(Ordering::SeqCst),
+        0,
+        "RPC e TSA não podem seguir redirecionamento HTTP 302"
+    );
+
+    // Rejeição de resposta > 2 MiB em RPC e TSA.
+    let oversized_rpc_json = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"result":42,"pad":"{}"}}"#,
+        "r".repeat(MAX_WITNESS_RESPONSE_BYTES + 1024)
+    );
+    let oversized_tsa_bytes = vec![0x30u8; MAX_WITNESS_RESPONSE_BYTES + 1024];
+    let (oversized_egress_url, oversized_egress_handle) = spawn_mock_server(
+        Router::new()
+            .route(
+                "/rpc",
+                axum::routing::post({
+                    let body = oversized_rpc_json.clone();
+                    move || async move {
+                        (
+                            [(axum::http::header::CONTENT_TYPE, "application/json")],
+                            body.clone(),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/tsa",
+                axum::routing::post({
+                    let body = oversized_tsa_bytes.clone();
+                    move || async move {
+                        (
+                            [(
+                                axum::http::header::CONTENT_TYPE,
+                                "application/timestamp-reply",
+                            )],
+                            body.clone(),
+                        )
+                    }
+                }),
+            ),
+    )
+    .await;
+
+    let oversized_rpc = RpcQuorumConfig {
+        endpoints: vec![format!("{oversized_egress_url}/rpc")],
+        min_agreement: 1,
+        timeout_ms: 2_000,
+    };
+    assert!(
+        !oversized_rpc.check_quorum_readiness("getblockcount").await,
+        "RpcQuorumConfig deve rejeitar resposta JSON-RPC acima de 2 MiB"
+    );
+
+    let oversized_tsa = HttpRfc3161TsaProvider {
+        tsa_id: "oversized-tsa".into(),
+        endpoint: format!("{oversized_egress_url}/tsa"),
+        pinned_root_certs_der: vec![vec![0x30, 0x03, 0x01, 0x01, 0xff]],
+        timeout_ms: 2_000,
+    };
+    let oversized_tsa_err = oversized_tsa
+        .timestamp(&[0x42u8; 32])
+        .await
+        .expect_err("HttpRfc3161TsaProvider::timestamp deve rejeitar resposta acima de 2 MiB");
+    assert!(
+        oversized_tsa_err.to_string().contains("2 MiB")
+            || oversized_tsa_err.to_string().contains("limite"),
+        "erro de limite de 2 MiB esperado na TSA, obtido: {oversized_tsa_err}"
+    );
+
+    egress_redirect_handle.abort();
+    egress_target_handle.abort();
+    oversized_egress_handle.abort();
 }
 
 #[tokio::test]

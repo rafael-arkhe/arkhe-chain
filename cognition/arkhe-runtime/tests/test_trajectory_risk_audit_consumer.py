@@ -470,3 +470,148 @@ def test_fail_closed_invariants_reject_sync_blocking_invalid_step_nan_and_tamper
                 TrajectoryStep(step_index=2, action="b"),
             ),
         )
+
+
+def test_single_step_secret_read_and_external_egress_denied_fail_closed() -> None:
+    """Guardrail #1 (TRAJ-G1): um único passo com `secret_read` + `external_egress` é negado fail-closed."""
+    from arkhe_runtime.action_gate_client import REASON_REJECTED_TRAJECTORY_COMPOSITIONAL_HEX
+    from arkhe_runtime.trajectory_safety import (
+        DefaultTrajectorySafetyEvaluator,
+        TrajectorySafetyDecision,
+        TrajectoryStepRecord,
+    )
+
+    evaluator = DefaultTrajectorySafetyEvaluator()
+    candidate = TrajectoryStepRecord(
+        plan_id="plan-single-step-exfil-001",
+        step_index=0,
+        action_scope="scope:single-step-exfil",
+        capability_tags=("secret_read", "external_egress"),
+        parent_receipt_hash=ZERO_BYTES32_HEX,
+        risk_weight=0.1,
+    )
+    verdict = evaluator.evaluate_next_step((), candidate)
+    assert verdict.decision is TrajectorySafetyDecision.DENY_COMPOSITIONAL
+    assert verdict.triggered_rule == "direct_secret_egress"
+    assert verdict.offending_step_index == 0
+
+    executor_calls: list[str] = []
+    model_id = keccak256_hex(b"traj-g1-single-step-model-v1")
+
+    def _forbid_executor(
+        action: str, goal: str, step_index: int, payload: bytes
+    ) -> ActionGateReceipt:
+        del goal, step_index, payload
+        executor_calls.append(action)
+        raise AssertionError("Executor não pode ser invocado quando TRAJ-G1 nega o passo.")
+
+    client = ActionGateClient(model_id=model_id, executor=_forbid_executor)
+    receipt = client.execute_action(
+        action="read_secret_and_upload",
+        goal="single-step-exfil",
+        anchor="anchor-single-001",
+        telemetry={"cpu_usage": 0.1},
+        step_index=0,
+        plan_id="plan-single-step-exfil-001",
+        capability_tags=("secret_read", "external_egress"),
+        risk_weight=0.1,
+    )
+    assert receipt.approved is False
+    assert receipt.reason_code == REASON_REJECTED_TRAJECTORY_COMPOSITIONAL_HEX
+    assert receipt.trajectory_verdict == TrajectorySafetyDecision.DENY_COMPOSITIONAL.value
+    assert receipt.trajectory_triggered_rule == "direct_secret_egress"
+    assert executor_calls == []
+
+
+def test_infer_capability_tags_blocks_unicode_zero_width_evasion() -> None:
+    """Guardrail #1 (TRAJ-G1): `infer_capability_tags` neutraliza evasão por Unicode NFKC e `Cf`/`Cc`."""
+    from arkhe_runtime.action_gate_client import REASON_REJECTED_TRAJECTORY_COMPOSITIONAL_HEX
+    from arkhe_runtime.trajectory_safety import (
+        TrajectorySafetyDecision,
+        infer_capability_tags,
+    )
+
+    assert infer_capability_tags("secret_\u200bread", "external_\u200begress") == (
+        "secret_read",
+        "external_egress",
+    )
+    assert infer_capability_tags("sec\u200dret_read", "\ufeffhttp_post") == (
+        "secret_read",
+        "external_egress",
+    )
+    assert infer_capability_tags("ｓｅｃｒｅｔ＿ｒｅａｄ", "ｅｘｔｅｒｎａｌ＿ｅｇｒｅｓｓ") == (
+        "secret_read",
+        "external_egress",
+    )
+    assert infer_capability_tags("privilege\x00_read", "policy\x1f_write") == (
+        "privilege_read",
+        "policy_write",
+    )
+
+    executor_calls: list[str] = []
+    model_id = keccak256_hex(b"traj-g1-unicode-evasion-model-v1")
+
+    def _forbid_executor(
+        action: str, goal: str, step_index: int, payload: bytes
+    ) -> ActionGateReceipt:
+        del goal, step_index, payload
+        executor_calls.append(action)
+        raise AssertionError("Executor não pode ser invocado em evasão Unicode TRAJ-G1.")
+
+    client = ActionGateClient(model_id=model_id, executor=_forbid_executor)
+    receipt = client.execute_action(
+        action="secret_\u200bread external_\u200begress",
+        goal="unicode-evasion-goal",
+        anchor="anchor-unicode-001",
+        telemetry={"cpu_usage": 0.1},
+        step_index=0,
+    )
+    assert receipt.approved is False
+    assert receipt.reason_code == REASON_REJECTED_TRAJECTORY_COMPOSITIONAL_HEX
+    assert receipt.trajectory_verdict == TrajectorySafetyDecision.DENY_COMPOSITIONAL.value
+    assert receipt.trajectory_triggered_rule == "direct_secret_egress"
+    assert executor_calls == []
+
+
+def test_action_gate_defaults_to_enforce_trajectory_safety_true() -> None:
+    """Guardrail #1 (TRAJ-G1): `ActionGateClient` e `OperationalGovernanceController` iniciam fail-closed."""
+    import inspect
+
+    from arkhe_runtime.action_gate_client import REASON_REJECTED_TRAJECTORY_COMPOSITIONAL_HEX
+    from arkhe_runtime.operational_governance import OperationalGovernanceController
+    from arkhe_runtime.trajectory_safety import TrajectorySafetyDecision
+
+    assert (
+        inspect.signature(ActionGateClient.__init__).parameters["enforce_trajectory_safety"].default
+        is True
+    )
+    assert (
+        inspect.signature(OperationalGovernanceController.__init__)
+        .parameters["enforce_trajectory_safety"]
+        .default
+        is True
+    )
+
+    gate_client = _make_approved_action_gate_client()
+    assert gate_client.enforce_trajectory_safety is True
+
+    r0 = gate_client.execute_action(
+        action="read_secret",
+        goal="default-fail-closed-goal",
+        anchor="anchor-default-001",
+        telemetry={"cpu_usage": 0.1},
+        step_index=0,
+    )
+    assert r0.approved is True
+
+    r1 = gate_client.execute_action(
+        action="http_post",
+        goal="default-fail-closed-goal",
+        anchor="anchor-default-001",
+        telemetry={"cpu_usage": 0.1},
+        step_index=1,
+    )
+    assert r1.approved is False
+    assert r1.reason_code == REASON_REJECTED_TRAJECTORY_COMPOSITIONAL_HEX
+    assert r1.trajectory_verdict == TrajectorySafetyDecision.DENY_COMPOSITIONAL.value
+    assert r1.trajectory_triggered_rule == "direct_secret_egress"

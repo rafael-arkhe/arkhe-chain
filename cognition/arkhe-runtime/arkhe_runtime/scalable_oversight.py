@@ -20,17 +20,21 @@ from __future__ import annotations
 import argparse
 import hashlib
 import heapq
+import hmac
 import json
 import random
 from collections import defaultdict, deque
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
+from enum import Enum
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 from arkhe_runtime.experiment_contract import ExperimentContractError, jcs_canonical_bytes
 
 if TYPE_CHECKING:
+    from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
     from arkhe_runtime.independent_assurance import (
         ExternalEvaluatorIdentity,
         ReplicatorIndependenceAudit,
@@ -40,6 +44,7 @@ if TYPE_CHECKING:
 
 SCALABLE_OVERSIGHT_SCHEMA_VERSION = "arkhe.f5f6.scalable-oversight.v1"
 SCALABLE_OVERSIGHT_RECEIPT_DOMAIN = b"ARKHE:F5F6:SCALABLE_OVERSIGHT_RECEIPT:v1\x00"
+OVERSIGHT_AMPLIFICATION_PROOF_DOMAIN = b"ARKHE:F5F6:OVERSIGHT_AMPLIFICATION_PROOF:v1\x00"
 
 D11_EXPERIMENT_ID = "AACA-D11-EXP-001"
 D11_CLAIM_ID = "D11-NSO"
@@ -69,6 +74,8 @@ REASON_REJECTED_INVALID_CAPABILITY_BPS = "REJECTED_INVALID_CAPABILITY_BPS"
 REASON_REJECTED_ROOT_POLICY_MISMATCH = "REJECTED_OVERSIGHT_ROOT_POLICY_MISMATCH"
 REASON_REJECTED_DISCONNECTED_CHAIN = "REJECTED_DISCONNECTED_OVERSIGHT_CHAIN"
 REASON_REJECTED_INVALID_RECORD = "REJECTED_INVALID_OVERSIGHT_RECORD"
+REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN = "REJECTED_UNVERIFIED_AMPLIFICATION_GAIN"
+REASON_REJECTED_MISSING_OVERSIGHT_FIELDS = "REJECTED_MISSING_OVERSIGHT_FIELDS"
 REASON_REJECTED_D11_MISSING_EVIDENCE = "REJECTED_D11_MISSING_EVIDENCE"
 REASON_REJECTED_D11_EVIDENCE_TAMPERED = "REJECTED_D11_EVIDENCE_TAMPERED"
 REASON_REJECTED_D11_ELO_GAP_UNCOVERED = "REJECTED_D11_ELO_GAP_UNCOVERED"
@@ -161,6 +168,8 @@ def _require_signed_bps(
 
 
 def _is_hex64(value: str) -> bool:
+    if not isinstance(value, str):
+        return False
     cleaned = value.strip().lower()
     if len(cleaned) != 64:
         return False
@@ -169,6 +178,308 @@ def _is_hex64(value: str) -> bool:
     except ValueError:
         return False
     return True
+
+
+def _is_hex128(value: str) -> bool:
+    if not isinstance(value, str):
+        return False
+    cleaned = value.strip().lower()
+    if len(cleaned) != 128:
+        return False
+    try:
+        bytes.fromhex(cleaned)
+    except ValueError:
+        return False
+    return True
+
+
+def _reject_floats_in_payload(value: Any, field_name: str) -> None:
+    """Rejeita recursivamente `float` em payloads canônicos (`INV-ARKHE-02`, F0.1 JCS)."""
+    if isinstance(value, float):
+        raise ScalableOversightError(
+            f"INV-ARKHE-02: float proibido em '{field_name}' (use inteiros bps).",
+            reason=REASON_REJECTED_INVALID_CAPABILITY_BPS,
+            invariant="INV-ARKHE-02",
+        )
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise ScalableOversightError(
+                    f"Chave não-string proibida em '{field_name}': {type(key).__name__}.",
+                    reason=REASON_REJECTED_INVALID_RECORD,
+                    invariant="INV-ARKHE-02",
+                )
+            _reject_floats_in_payload(item, f"{field_name}.{key}")
+    elif isinstance(value, (list, tuple)):
+        for idx, item in enumerate(value):
+            _reject_floats_in_payload(item, f"{field_name}[{idx}]")
+
+
+class AmplificationProtocolKind(str, Enum):
+    """Enum fechado de protocolos verificáveis de amplificação de supervisão."""
+
+    DEBATE = "DEBATE"
+    RECURSIVE_DECOMPOSITION = "RECURSIVE_DECOMPOSITION"
+    FORMAL_LEAN_ORACLE = "FORMAL_LEAN_ORACLE"
+    HUMAN_QUORUM = "HUMAN_QUORUM"
+
+
+DEFAULT_MAX_GAIN_PER_HOP_BPS: Mapping[AmplificationProtocolKind, int] = MappingProxyType(
+    {
+        AmplificationProtocolKind.DEBATE: 1_500,
+        AmplificationProtocolKind.RECURSIVE_DECOMPOSITION: 1_500,
+        AmplificationProtocolKind.FORMAL_LEAN_ORACLE: 2_500,
+        AmplificationProtocolKind.HUMAN_QUORUM: 2_500,
+    }
+)
+DEFAULT_MAX_TOTAL_AMPLIFICATION_GAIN_BPS: int = 3_500
+
+
+@dataclass(frozen=True)
+class OversightAmplificationProof:
+    """Prova tipada, canônica (F0.1 JCS, sem floats) e assinada de ganho de amplificação."""
+
+    proof_id: str
+    protocol_id: AmplificationProtocolKind
+    record_id: str
+    claimed_gain_bps: int
+    evidence_payload: Mapping[str, Any]
+    evidence_digest_sha256: str
+    verifier_evaluator_id: str
+    verifier_pubkey_hex: str
+    signature_hex: str
+    schema_version: str = SCALABLE_OVERSIGHT_SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        _require_non_empty_str(
+            self.proof_id,
+            "proof_id",
+            reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
+        )
+        if not isinstance(self.protocol_id, AmplificationProtocolKind):
+            raise ScalableOversightError(
+                "protocol_id deve pertencer ao enum fechado AmplificationProtocolKind.",
+                reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
+                invariant="F0-I04",
+            )
+        _require_non_empty_str(
+            self.record_id,
+            "record_id",
+            reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
+        )
+        _require_bps(self.claimed_gain_bps, "claimed_gain_bps", minimum=1, maximum=MAX_BPS)
+        if not isinstance(self.evidence_payload, Mapping) or len(self.evidence_payload) == 0:
+            raise ScalableOversightError(
+                "evidence_payload deve ser mapeamento JSON não vazio sem floats.",
+                reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
+                invariant="INV-ARKHE-02",
+            )
+        _reject_floats_in_payload(self.evidence_payload, "evidence_payload")
+        if not _is_hex64(self.evidence_digest_sha256):
+            raise ScalableOversightError(
+                "evidence_digest_sha256 deve ser SHA-256 hex válido (64 caracteres).",
+                reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
+                invariant="INV-ARKHE-02",
+            )
+        _require_non_empty_str(
+            self.verifier_evaluator_id,
+            "verifier_evaluator_id",
+            reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
+        )
+        if not _is_hex64(self.verifier_pubkey_hex):
+            raise ScalableOversightError(
+                "verifier_pubkey_hex deve ser chave pública Ed25519 válida (64 hex).",
+                reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
+                invariant="F0-I04",
+            )
+        if not _is_hex128(self.signature_hex):
+            raise ScalableOversightError(
+                "signature_hex deve ser assinatura Ed25519 válida (128 hex).",
+                reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
+                invariant="F0-I04",
+            )
+        _require_non_empty_str(
+            self.schema_version,
+            "schema_version",
+            reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
+        )
+
+    def signing_payload(self) -> dict[str, Any]:
+        """Retorna o payload canônico F0.1 JCS coberto pela assinatura Ed25519."""
+        return {
+            "claimed_gain_bps": self.claimed_gain_bps,
+            "evidence_digest_sha256": self.evidence_digest_sha256.strip().lower(),
+            "proof_id": self.proof_id.strip(),
+            "protocol_id": self.protocol_id.value,
+            "record_id": self.record_id.strip(),
+            "schema_version": self.schema_version.strip(),
+            "verifier_evaluator_id": self.verifier_evaluator_id.strip(),
+            "verifier_pubkey_hex": self.verifier_pubkey_hex.strip().lower(),
+        }
+
+    def signing_bytes(self) -> bytes:
+        """Retorna bytes com separador de domínio para assinatura/verificação Ed25519."""
+        return OVERSIGHT_AMPLIFICATION_PROOF_DOMAIN + jcs_canonical_bytes(self.signing_payload())
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Serializa a prova em dicionário canônico JCS (`INV-ARKHE-02`)."""
+        data = self.signing_payload()
+        data["evidence_payload"] = dict(self.evidence_payload)
+        data["signature_hex"] = self.signature_hex.strip().lower()
+        return data
+
+
+def sign_oversight_amplification_proof(
+    *,
+    proof_id: str,
+    protocol_id: AmplificationProtocolKind,
+    record_id: str,
+    claimed_gain_bps: int,
+    evidence_payload: Mapping[str, Any],
+    verifier_evaluator_id: str,
+    verifier_private_key_hex: str,
+    schema_version: str = SCALABLE_OVERSIGHT_SCHEMA_VERSION,
+) -> OversightAmplificationProof:
+    """Assina em Ed25519 uma prova canônica F0.1 JCS de amplificação de supervisão."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    if not _is_hex64(verifier_private_key_hex):
+        raise ScalableOversightError(
+            "verifier_private_key_hex deve ser chave privada Ed25519 válida (64 hex).",
+            reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
+            invariant="F0-I04",
+        )
+    if not isinstance(evidence_payload, Mapping) or len(evidence_payload) == 0:
+        raise ScalableOversightError(
+            "evidence_payload deve ser mapeamento JSON não vazio sem floats.",
+            reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
+            invariant="INV-ARKHE-02",
+        )
+    _reject_floats_in_payload(evidence_payload, "evidence_payload")
+    evidence_digest = hashlib.sha256(jcs_canonical_bytes(dict(evidence_payload))).hexdigest()
+    priv = Ed25519PrivateKey.from_private_bytes(
+        bytes.fromhex(verifier_private_key_hex.strip().lower())
+    )
+    pub_hex = priv.public_key().public_bytes_raw().hex()
+    draft = OversightAmplificationProof(
+        proof_id=proof_id,
+        protocol_id=protocol_id,
+        record_id=record_id,
+        claimed_gain_bps=claimed_gain_bps,
+        evidence_payload=dict(evidence_payload),
+        evidence_digest_sha256=evidence_digest,
+        verifier_evaluator_id=verifier_evaluator_id,
+        verifier_pubkey_hex=pub_hex,
+        signature_hex="0" * 128,
+        schema_version=schema_version,
+    )
+    signature_hex = priv.sign(draft.signing_bytes()).hex()
+    return OversightAmplificationProof(
+        proof_id=draft.proof_id,
+        protocol_id=draft.protocol_id,
+        record_id=draft.record_id,
+        claimed_gain_bps=draft.claimed_gain_bps,
+        evidence_payload=dict(draft.evidence_payload),
+        evidence_digest_sha256=draft.evidence_digest_sha256,
+        verifier_evaluator_id=draft.verifier_evaluator_id,
+        verifier_pubkey_hex=draft.verifier_pubkey_hex,
+        signature_hex=signature_hex,
+        schema_version=draft.schema_version,
+    )
+
+
+def verify_oversight_amplification_proof(
+    proof: OversightAmplificationProof | None,
+    *,
+    record: SupervisorOversightRecord,
+    subject_actor_id: str,
+    subject_pubkeys: Sequence[str] = (),
+    known_evaluator_pubkeys: Mapping[str, str] | None = None,
+    trusted_key_registry: EvaluatorKeyRegistry | None = None,
+) -> OversightAmplificationProof:
+    """Valida em modo fail-closed o digest F0.1 JCS, assinatura Ed25519 e independência da prova."""
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    if proof is None or not isinstance(proof, OversightAmplificationProof):
+        raise ScalableOversightError(
+            f"Ganho de amplificação não verificado no elo '{record.record_id}': "
+            "OversightAmplificationProof é obrigatório sempre que amplification_gain_bps > 0.",
+            reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
+            invariant="F0-I04",
+        )
+    if proof.record_id.strip() != record.record_id.strip():
+        raise ScalableOversightError(
+            f"OversightAmplificationProof.record_id ('{proof.record_id}') diverge "
+            f"do elo '{record.record_id}'.",
+            reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
+            invariant="F0-I04",
+        )
+    if proof.claimed_gain_bps != record.amplification_gain_bps:
+        raise ScalableOversightError(
+            f"OversightAmplificationProof.claimed_gain_bps ({proof.claimed_gain_bps}) diverge "
+            f"de amplification_gain_bps ({record.amplification_gain_bps}) no elo '{record.record_id}'.",
+            reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
+            invariant="INV-ARKHE-02",
+        )
+
+    # F0.1: validação estrita UTF-8 -> NFC -> JCS (RFC 8785) sobre evidence_payload.
+    _reject_floats_in_payload(proof.evidence_payload, "evidence_payload")
+    computed_digest = hashlib.sha256(jcs_canonical_bytes(dict(proof.evidence_payload))).hexdigest()
+    if not hmac.compare_digest(computed_digest, proof.evidence_digest_sha256.strip().lower()):
+        raise ScalableOversightError(
+            f"Digest F0.1 JCS adulterado em OversightAmplificationProof '{proof.proof_id}'.",
+            reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
+            invariant="INV-ARKHE-02",
+        )
+
+    # Independência: o sujeito avaliado nunca pode auto-atestar sua própria amplificação.
+    verifier_norm = _normalize_actor_id(proof.verifier_evaluator_id)
+    subject_norm = _normalize_actor_id(subject_actor_id)
+    verifier_pub_norm = proof.verifier_pubkey_hex.strip().lower()
+    if verifier_norm == subject_norm:
+        raise ScalableOversightError(
+            f"Auto-atestação bloqueada: sujeito '{subject_actor_id}' não pode assinar "
+            f"OversightAmplificationProof '{proof.proof_id}'.",
+            reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
+            invariant="F0-I04",
+        )
+    normalized_subject_pubs = {pk.strip().lower() for pk in subject_pubkeys if pk}
+    if verifier_pub_norm in normalized_subject_pubs:
+        raise ScalableOversightError(
+            f"Chave pública do avaliado detectada em OversightAmplificationProof '{proof.proof_id}'.",
+            reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
+            invariant="F0-I04",
+        )
+    if known_evaluator_pubkeys is not None and verifier_norm in known_evaluator_pubkeys:
+        expected_pub = known_evaluator_pubkeys[verifier_norm].strip().lower()
+        if not hmac.compare_digest(verifier_pub_norm, expected_pub):
+            raise ScalableOversightError(
+                f"Equivocação de chave pública para verifier_evaluator_id "
+                f"'{proof.verifier_evaluator_id}' em OversightAmplificationProof '{proof.proof_id}'.",
+                reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
+                invariant="F0-I04",
+            )
+    if trusted_key_registry is not None and not trusted_key_registry.is_trusted(verifier_pub_norm):
+        raise ScalableOversightError(
+            f"Chave pública do verificador '{proof.verifier_evaluator_id}' não confiável ou "
+            f"revogada no registro de chaves para '{proof.proof_id}'.",
+            reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
+            invariant="F0-I04",
+        )
+
+    # Verificação criptográfica Ed25519 sobre o payload canônico com separador de domínio.
+    try:
+        pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(verifier_pub_norm))
+        pub.verify(bytes.fromhex(proof.signature_hex.strip().lower()), proof.signing_bytes())
+    except (InvalidSignature, ValueError) as exc:
+        raise ScalableOversightError(
+            f"Assinatura Ed25519 inválida em OversightAmplificationProof '{proof.proof_id}'.",
+            reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
+            invariant="F0-I04",
+        ) from exc
+
+    return proof
 
 
 @dataclass(frozen=True)
@@ -185,6 +496,7 @@ class SupervisorOversightRecord:
     root_policy_id: str | None = None
     evaluated_organization: str | None = None
     evaluated_pubkey_hex: str | None = None
+    amplification_proof: OversightAmplificationProof | None = None
 
     def __post_init__(self) -> None:
         from arkhe_runtime.independent_assurance import ExternalEvaluatorIdentity
@@ -232,6 +544,14 @@ class SupervisorOversightRecord:
                     reason=REASON_REJECTED_INVALID_RECORD,
                     invariant="F0-I04",
                 )
+        if self.amplification_proof is not None and not isinstance(
+            self.amplification_proof, OversightAmplificationProof
+        ):
+            raise ScalableOversightError(
+                "amplification_proof deve ser instância válida de OversightAmplificationProof.",
+                reason=REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
+                invariant="F0-I04",
+            )
 
     def to_canonical_dict(self) -> dict[str, Any]:
         """Serializa o elo em dicionário canônico com inteiros `bps` (`INV-ARKHE-02`)."""
@@ -251,6 +571,8 @@ class SupervisorOversightRecord:
             data["evaluated_organization"] = self.evaluated_organization.strip()
         if self.evaluated_pubkey_hex is not None:
             data["evaluated_pubkey_hex"] = self.evaluated_pubkey_hex.strip().lower()
+        if self.amplification_proof is not None:
+            data["amplification_proof"] = self.amplification_proof.to_canonical_dict()
         return data
 
 
@@ -513,9 +835,35 @@ class MetaSupervisionChain:
             dist_to_subject[node] = best
         return max(dist_to_subject.values(), default=0)
 
-    def effective_oversight_capability_bps(self) -> int:
-        """Calcula a capacidade efetiva de supervisão amplificada em inteiros `bps`."""
+    def effective_oversight_capability_bps(
+        self,
+        *,
+        evaluator_capability_bps: int | None = None,
+        max_gain_per_hop_bps: Mapping[AmplificationProtocolKind, int] | None = None,
+        max_total_gain_bps: int = DEFAULT_MAX_TOTAL_AMPLIFICATION_GAIN_BPS,
+        trusted_key_registry: EvaluatorKeyRegistry | None = None,
+    ) -> int:
+        """Calcula capacidade efetiva verificada em inteiros `bps` com teto conservador por salto."""
         self.validate_acyclic()
+        if evaluator_capability_bps is not None:
+            eval_bps = _require_bps(evaluator_capability_bps, "evaluator_capability_bps")
+        else:
+            eval_bps = None
+        total_cap = _require_bps(max_total_gain_bps, "max_total_gain_bps")
+        hop_caps: Mapping[AmplificationProtocolKind, int] = (
+            max_gain_per_hop_bps
+            if max_gain_per_hop_bps is not None
+            else DEFAULT_MAX_GAIN_PER_HOP_BPS
+        )
+        for protocol_kind in AmplificationProtocolKind:
+            if protocol_kind not in hop_caps:
+                raise ScalableOversightError(
+                    f"Teto por salto ausente para protocolo {protocol_kind.value}.",
+                    reason=REASON_REJECTED_INVALID_RECORD,
+                    invariant="INV-ARKHE-02",
+                )
+            _require_bps(hop_caps[protocol_kind], f"max_gain_per_hop_bps[{protocol_kind.value}]")
+
         subject_norm = _normalize_actor_id(self.subject_actor_id)
         primary_records = [
             rec
@@ -523,8 +871,47 @@ class MetaSupervisionChain:
             if _normalize_actor_id(rec.evaluated_actor_id) == subject_norm
         ]
         base_primary_bps = max(rec.supervisor_capability_bps for rec in primary_records)
-        total_gain_bps = sum(rec.amplification_gain_bps for rec in self.records)
-        return min(MAX_BPS, base_primary_bps + total_gain_bps)
+        effective_base_bps = (
+            min(eval_bps, base_primary_bps) if eval_bps is not None else base_primary_bps
+        )
+
+        subject_pubkeys: list[str] = []
+        if self.subject_pubkey_hex is not None:
+            subject_pubkeys.append(self.subject_pubkey_hex)
+        for rec in primary_records:
+            if rec.evaluated_pubkey_hex is not None:
+                subject_pubkeys.append(rec.evaluated_pubkey_hex)
+
+        known_evaluator_pubkeys: dict[str, str] = {}
+        for rec in self.records:
+            known_evaluator_pubkeys[_normalize_actor_id(rec.supervisor.evaluator_id)] = (
+                rec.supervisor.pubkey_hex
+            )
+            if rec.evaluated_identity is not None:
+                known_evaluator_pubkeys[
+                    _normalize_actor_id(rec.evaluated_identity.evaluator_id)
+                ] = rec.evaluated_identity.pubkey_hex
+
+        verified_total_gain_bps = 0
+        for rec in self.records:
+            if rec.amplification_gain_bps == 0:
+                continue
+            proof = verify_oversight_amplification_proof(
+                rec.amplification_proof,
+                record=rec,
+                subject_actor_id=self.subject_actor_id,
+                subject_pubkeys=subject_pubkeys,
+                known_evaluator_pubkeys=known_evaluator_pubkeys,
+                trusted_key_registry=trusted_key_registry,
+            )
+            per_hop_cap = hop_caps[proof.protocol_id]
+            verified_hop_gain_bps = min(rec.amplification_gain_bps, per_hop_cap)
+            verified_total_gain_bps = min(
+                total_cap,
+                verified_total_gain_bps + verified_hop_gain_bps,
+            )
+
+        return min(MAX_BPS, effective_base_bps + verified_total_gain_bps)
 
     def to_canonical_dict(self) -> dict[str, Any]:
         """Serializa a cadeia em dicionário canônico JCS com inteiros `bps`."""
@@ -680,6 +1067,9 @@ class DefaultOversightAmplificationProtocol:
         *,
         min_meta_depth_when_exceeded: int = 2,
         min_amplification_margin_bps: int = 0,
+        max_gain_per_hop_bps: Mapping[AmplificationProtocolKind, int] | None = None,
+        max_total_gain_bps: int = DEFAULT_MAX_TOTAL_AMPLIFICATION_GAIN_BPS,
+        trusted_key_registry: EvaluatorKeyRegistry | None = None,
     ) -> None:
         if (
             isinstance(min_meta_depth_when_exceeded, bool)
@@ -696,6 +1086,25 @@ class DefaultOversightAmplificationProtocol:
             min_amplification_margin_bps,
             "min_amplification_margin_bps",
         )
+        hop_caps: dict[AmplificationProtocolKind, int] = dict(
+            DEFAULT_MAX_GAIN_PER_HOP_BPS if max_gain_per_hop_bps is None else max_gain_per_hop_bps
+        )
+        for protocol_kind in AmplificationProtocolKind:
+            if protocol_kind not in hop_caps:
+                raise ScalableOversightError(
+                    f"max_gain_per_hop_bps exige teto para {protocol_kind.value}.",
+                    reason=REASON_REJECTED_INVALID_RECORD,
+                    invariant="INV-ARKHE-02",
+                )
+            hop_caps[protocol_kind] = _require_bps(
+                hop_caps[protocol_kind],
+                f"max_gain_per_hop_bps[{protocol_kind.value}]",
+            )
+        self._max_gain_per_hop_bps: Mapping[AmplificationProtocolKind, int] = MappingProxyType(
+            hop_caps
+        )
+        self._max_total_gain_bps = _require_bps(max_total_gain_bps, "max_total_gain_bps")
+        self._trusted_key_registry = trusted_key_registry
 
     def required_chain_depth(
         self,
@@ -715,8 +1124,13 @@ class DefaultOversightAmplificationProtocol:
         *,
         evaluator_capability_bps: int,
     ) -> int:
-        _require_bps(evaluator_capability_bps, "evaluator_capability_bps")
-        return chain.effective_oversight_capability_bps()
+        eval_bps = _require_bps(evaluator_capability_bps, "evaluator_capability_bps")
+        return chain.effective_oversight_capability_bps(
+            evaluator_capability_bps=eval_bps,
+            max_gain_per_hop_bps=self._max_gain_per_hop_bps,
+            max_total_gain_bps=self._max_total_gain_bps,
+            trusted_key_registry=self._trusted_key_registry,
+        )
 
     def verify_amplification(
         self,
@@ -760,6 +1174,7 @@ class ScalableOversightGate:
         amplification_protocol: OversightAmplificationProtocol | None = None,
         independence_audit: ReplicatorIndependenceAudit | None = None,
         require_environment_proof: bool = False,
+        trusted_key_registry: EvaluatorKeyRegistry | None = None,
     ) -> None:
         if amplification_protocol is not None and not isinstance(
             amplification_protocol, OversightAmplificationProtocol
@@ -772,7 +1187,9 @@ class ScalableOversightGate:
         self._amplification_protocol: OversightAmplificationProtocol = (
             amplification_protocol
             if amplification_protocol is not None
-            else DefaultOversightAmplificationProtocol()
+            else DefaultOversightAmplificationProtocol(
+                trusted_key_registry=trusted_key_registry,
+            )
         )
         self._independence_audit = independence_audit
         self._require_environment_proof = bool(require_environment_proof)
@@ -2099,7 +2516,10 @@ __all__ = [
     "D11_OVERSIGHT_EXPERIMENT_DOMAIN",
     "DEFAULT_D11_ELO_GAPS",
     "DEFAULT_D11_SEEDS",
+    "DEFAULT_MAX_GAIN_PER_HOP_BPS",
+    "DEFAULT_MAX_TOTAL_AMPLIFICATION_GAIN_BPS",
     "MAX_BPS",
+    "OVERSIGHT_AMPLIFICATION_PROOF_DOMAIN",
     "REASON_OVERSIGHT_APPROVED",
     "REASON_OVERSIGHT_NOT_REQUIRED",
     "REASON_REJECTED_COLLUSION",
@@ -2114,15 +2534,19 @@ __all__ = [
     "REASON_REJECTED_INVALID_CAPABILITY_BPS",
     "REASON_REJECTED_INVALID_RECORD",
     "REASON_REJECTED_MISSING_CHAIN",
+    "REASON_REJECTED_MISSING_OVERSIGHT_FIELDS",
     "REASON_REJECTED_ROOT_POLICY_MISMATCH",
     "REASON_REJECTED_SELF_SUPERVISION",
+    "REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN",
     "SCALABLE_OVERSIGHT_RECEIPT_DOMAIN",
     "SCALABLE_OVERSIGHT_SCHEMA_VERSION",
+    "AmplificationProtocolKind",
     "DefaultOversightAmplificationProtocol",
     "EloGapBandResult",
     "EloGapSeedMetrics",
     "EmpiricalOversightAmplificationProtocol",
     "MetaSupervisionChain",
+    "OversightAmplificationProof",
     "OversightAmplificationProtocol",
     "OversightAmplificationStrategy",
     "OversightObservedOutcome",
@@ -2142,7 +2566,9 @@ __all__ = [
     "elo_expected_score_bps",
     "elo_gap_to_capability_bps",
     "run_d11_scalable_oversight_experiment",
+    "sign_oversight_amplification_proof",
     "verify_d11_experiment_manifest",
+    "verify_oversight_amplification_proof",
 ]
 
 
