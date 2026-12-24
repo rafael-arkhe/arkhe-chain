@@ -1,0 +1,210 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://arkhe.dev/schemas/l2-model-manifest.v1.schema.json",
+  "title": "Arkhe L2 Model Manifest (ARCH-G1..G2)",
+  "description": "Esquema canônico fail-closed para manifestos de modelos L2 auditados em CI antes do merge, exigindo declaração explícita de expressivity_class, benchmark determinístico de composição de permutação (OUT_OF_CLASS em falha) e benchmark negativo, preservando o ModelRegistry passivo em runtime.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "model_id",
+    "model_version",
+    "model_registry_mode",
+    "expressivity_class",
+    "uses_external_tools",
+    "uses_external_memory",
+    "permutation_composition",
+    "negative_benchmarks"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "arkhe.l2.model-manifest.v1"
+    },
+    "model_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Identificador imutável do modelo L2 (aliases mutáveis proibidos em paridade com ModelRegistry.sol)."
+    },
+    "model_version": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Versão exata e imutável do modelo L2 (aliases mutáveis proibidos)."
+    },
+    "weights_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "Digest SHA-256 opcional dos pesos do modelo."
+    },
+    "model_registry_mode": {
+      "type": "string",
+      "const": "passive_runtime",
+      "description": "Contrato explícito garantindo que o ModelRegistry permanece passivo em runtime e a auditoria ocorre em CI."
+    },
+    "expressivity_class": {
+      "type": "string",
+      "enum": [
+        "TC0",
+        "NC1",
+        "HYBRID_EXPLICIT_STATE"
+      ],
+      "description": "Classe teórica de expressividade declarada (ARCH-G1). Modelos com ferramentas ou memória externa exigem HYBRID_EXPLICIT_STATE."
+    },
+    "uses_external_tools": {
+      "type": "boolean",
+      "description": "Indica se o modelo utiliza ferramentas externas em inferência."
+    },
+    "uses_external_memory": {
+      "type": "boolean",
+      "description": "Indica se o modelo utiliza memória ou scratchpad externo explícito."
+    },
+    "permutation_composition": {
+      "$ref": "#/$defs/permutation_composition_benchmark"
+    },
+    "negative_benchmarks": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/negative_benchmark_entry"
+      },
+      "description": "Benchmarks negativos explícitos (ARCH-G2) medindo o que a arquitetura não resolve."
+    }
+  },
+  "$defs": {
+    "permutation_case": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "case_id",
+        "permutations",
+        "predicted"
+      ],
+      "properties": {
+        "case_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "permutations": {
+          "type": "array",
+          "minItems": 2,
+          "items": {
+            "type": "array",
+            "minItems": 5,
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "predicted": {
+          "type": "array",
+          "minItems": 5,
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      }
+    },
+    "permutation_composition_benchmark": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "group",
+        "degree",
+        "sequence_length",
+        "claims_solves",
+        "verdict",
+        "claimed_accuracy",
+        "min_pass_accuracy",
+        "cases"
+      ],
+      "properties": {
+        "group": {
+          "type": "string",
+          "pattern": "^S[0-9]+$",
+          "description": "Grupo simétrico não-solúvel (ex.: S5 com grau >= 5, NC1-completo)."
+        },
+        "degree": {
+          "type": "integer",
+          "minimum": 5
+        },
+        "sequence_length": {
+          "type": "integer",
+          "minimum": 2
+        },
+        "claims_solves": {
+          "type": "boolean",
+          "description": "Se verdadeiro, alega resolver composição de permutação no grupo declarado (proibido para TC0)."
+        },
+        "verdict": {
+          "type": "string",
+          "enum": [
+            "IN_CLASS",
+            "OUT_OF_CLASS"
+          ]
+        },
+        "claimed_accuracy": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "min_pass_accuracy": {
+          "type": "number",
+          "exclusiveMinimum": 0.0,
+          "maximum": 1.0
+        },
+        "cases": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/permutation_case"
+          }
+        }
+      }
+    },
+    "negative_benchmark_entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "benchmark_id",
+        "task_family",
+        "expected_failure_mode",
+        "measured_accuracy",
+        "max_claimed_accuracy",
+        "verdict"
+      ],
+      "properties": {
+        "benchmark_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "task_family": {
+          "type": "string",
+          "minLength": 1
+        },
+        "expected_failure_mode": {
+          "type": "string",
+          "minLength": 1
+        },
+        "measured_accuracy": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "max_claimed_accuracy": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "verdict": {
+          "type": "string",
+          "enum": [
+            "OUT_OF_CLASS",
+            "BOUNDED_FAILURE"
+          ]
+        }
+      }
+    }
+  }
+}

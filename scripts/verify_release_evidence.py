@@ -57,6 +57,17 @@ from release_governance_contract import (  # noqa: E402
     EVIDENCE_AACA_GATE_INFERENCE_FORBIDDEN,
     EVIDENCE_AACA_UNEXPECTED_PROPERTIES,
     EVIDENCE_CANONICAL_PAYLOAD_INVALID,
+    EVIDENCE_POL_G1_BPS_OUT_OF_RANGE,
+    EVIDENCE_POL_G1_BPS_SUM_EXCEEDED,
+    EVIDENCE_POL_G1_DIMENSION_MISSING,
+    EVIDENCE_POL_G1_PLACEHOLDER_FORBIDDEN,
+    EVIDENCE_POL_G1_SEGMENT_DUPLICATE,
+    EVIDENCE_POL_G1_SEGMENT_INVALID,
+    EVIDENCE_POL_G1_SEGMENT_MISSING,
+    EVIDENCE_POL_G1_THRESHOLD_EXCEEDED,
+    EVIDENCE_POL_G1_THRESHOLD_INVALID,
+    EVIDENCE_POL_G1_UNEXPECTED_PROPERTIES,
+    EVIDENCE_POL_G1_WINDOW_INVALID,
     EVIDENCE_POL_G2_DIMENSION_FAILED,
     EVIDENCE_POL_G2_DIMENSION_INVALID,
     EVIDENCE_POL_G2_DIMENSION_MISSING,
@@ -78,7 +89,18 @@ from release_governance_contract import (  # noqa: E402
     GATE_ID_AACA,
     GATE_ID_M1,
     GATE_ID_M4,
+    GATE_ID_POL_G1,
     GATE_POL_G2,
+    POL_G1_BPS_MAX,
+    POL_G1_BUNDLE_ALLOWED_KEYS,
+    POL_G1_FORBIDDEN_UNSEGMENTED_CODES,
+    POL_G1_GATE_CODE,
+    POL_G1_MEASUREMENT_WINDOW_ALLOWED_KEYS,
+    POL_G1_REGION_CODE_PATTERN,
+    POL_G1_REQUIRED_DIMENSIONS,
+    POL_G1_SECTOR_CODE_PATTERN,
+    POL_G1_SEGMENT_ALLOWED_KEYS,
+    POL_G1_THRESHOLD_KEYS,
     POL_G2_ALLOWED_DIMENSION_STATUSES,
     POL_G2_ALLOWED_REGIMES,
     POL_G2_ALLOWED_TAU_CLASSIFICATIONS,
@@ -89,6 +111,7 @@ from release_governance_contract import (  # noqa: E402
     POL_G2_REQUIRED_DIMENSIONS,
     RELEASE_GATE_ID_BY_CODE,
     SCHEMA_AACA,
+    SCHEMA_POL_G1,
     SCHEMA_POL_G2,
     TAU_CLASSIFICATIONS,
     TAU_RELEASE_BLOCKED,
@@ -136,6 +159,7 @@ SUPPORTED_SCHEMAS = {
     SCHEMA_PODMAN: "podman_runtime_containment",
     SCHEMA_ACAL: "acal_epistemic_qualification",
     SCHEMA_AACA: "aaca_algorithmic_competence",
+    SCHEMA_POL_G1: POL_G1_GATE_CODE,
     SCHEMA_POL_G2: GATE_POL_G2,
     SCHEMA_POLITICAL_ECONOMY_REGIME: GATE_POL_G2,
 }
@@ -4018,6 +4042,381 @@ def _validate_aaca_bundle(
     validate_trusted_base_manifest(bundle, expected_gate_id=GATE_ID_AACA, errors=errors)
 
 
+def _is_strict_bps_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= POL_G1_BPS_MAX
+
+
+def _is_pol_g1_placeholder(value: Any) -> bool:
+    if not isinstance(value, str):
+        return True
+    normalized = unicodedata.normalize("NFC", value).strip().lower()
+    if not normalized:
+        return True
+    if normalized in AACA_FORBIDDEN_PLACEHOLDERS or normalized.startswith(
+        ("todo:", "tbd:", "placeholder:")
+    ):
+        return True
+    return _contains_forbidden_token(normalized) is not None
+
+
+def validate_pol_g1_bundle(
+    bundle: dict[str, Any],
+    errors: list[dict[str, Any]],
+) -> None:
+    """Valida em modo fail-closed um bundle POL-G1 (Concentração de Poder)."""
+    extra_root_keys = sorted(set(bundle.keys()) - POL_G1_BUNDLE_ALLOWED_KEYS)
+    if extra_root_keys:
+        _add_error(
+            errors,
+            EVIDENCE_POL_G1_UNEXPECTED_PROPERTIES,
+            "$",
+            f"Propriedades inesperadas no bundle POL-G1: {extra_root_keys!r}",
+        )
+
+    if bundle.get("gate") != POL_G1_GATE_CODE:
+        _add_error(
+            errors,
+            "EVIDENCE_GATE_MISMATCH",
+            "gate",
+            f"Esperado gate={POL_G1_GATE_CODE!r}",
+        )
+
+    release_tag = bundle.get("release_tag")
+    if not isinstance(release_tag, str) or len(release_tag.strip()) < 2:
+        _add_error(errors, "EVIDENCE_FIELD_MISSING", "release_tag", "release_tag é obrigatório")
+    elif _is_pol_g1_placeholder(release_tag):
+        _add_error(
+            errors,
+            EVIDENCE_POL_G1_PLACEHOLDER_FORBIDDEN,
+            "release_tag",
+            f"Placeholder proibido em release_tag: {release_tag!r}",
+        )
+
+    if not isinstance(bundle.get("commit_sha"), str) or not HEX40_RE.match(bundle["commit_sha"]):
+        _add_error(
+            errors,
+            "EVIDENCE_COMMIT_SHA_INVALID",
+            "commit_sha",
+            "commit_sha deve ser hexadecimal minúsculo de 40 caracteres",
+        )
+
+    if not isinstance(bundle.get("ci_run_id"), str) or not DIGITS_RE.match(bundle["ci_run_id"]):
+        _add_error(
+            errors,
+            "EVIDENCE_CI_RUN_ID_INVALID",
+            "ci_run_id",
+            "ci_run_id deve ser string numérica",
+        )
+
+    if bundle.get("synthetic") is not False:
+        _add_error(
+            errors,
+            "EVIDENCE_SYNTHETIC_FORBIDDEN",
+            "synthetic",
+            "synthetic deve ser false para evidência POL-G1",
+        )
+
+    if not _is_valid_utc_iso8601(bundle.get("executed_at_utc")):
+        _add_error(
+            errors,
+            "EVIDENCE_TIMESTAMP_INVALID",
+            "executed_at_utc",
+            "Timestamp UTC ISO-8601 inválido",
+        )
+
+    auditor_org = bundle.get("auditor_org")
+    if (
+        not isinstance(auditor_org, str)
+        or len(auditor_org.strip()) < 3
+        or _is_pol_g1_placeholder(auditor_org)
+    ):
+        _add_error(
+            errors,
+            EVIDENCE_POL_G1_PLACEHOLDER_FORBIDDEN,
+            "auditor_org",
+            "auditor_org deve identificar uma organização auditora independente sem placeholders",
+        )
+
+    window = bundle.get("measurement_window_utc")
+    if not isinstance(window, dict):
+        _add_error(
+            errors,
+            EVIDENCE_POL_G1_WINDOW_INVALID,
+            "measurement_window_utc",
+            "measurement_window_utc deve ser um objeto JSON fechado com start_utc e end_utc",
+        )
+    else:
+        extra_win_keys = sorted(set(window.keys()) - POL_G1_MEASUREMENT_WINDOW_ALLOWED_KEYS)
+        if extra_win_keys:
+            _add_error(
+                errors,
+                EVIDENCE_POL_G1_UNEXPECTED_PROPERTIES,
+                "measurement_window_utc",
+                f"Propriedades inesperadas em measurement_window_utc: {extra_win_keys!r}",
+            )
+        start_dt = _parse_utc_iso8601(window.get("start_utc"))
+        end_dt = _parse_utc_iso8601(window.get("end_utc"))
+        if start_dt is None or end_dt is None or start_dt > end_dt:
+            _add_error(
+                errors,
+                EVIDENCE_POL_G1_WINDOW_INVALID,
+                "measurement_window_utc",
+                "Janela measurement_window_utc inválida (start_utc <= end_utc em UTC ISO-8601)",
+            )
+
+    thresholds = bundle.get("thresholds_bps")
+    valid_thresholds: dict[str, int] = {}
+    if not isinstance(thresholds, dict):
+        _add_error(
+            errors,
+            EVIDENCE_POL_G1_THRESHOLD_INVALID,
+            "thresholds_bps",
+            "thresholds_bps deve ser um objeto JSON fechado com limiares em inteiros bps",
+        )
+    else:
+        extra_thresh_keys = sorted(set(thresholds.keys()) - set(POL_G1_THRESHOLD_KEYS))
+        if extra_thresh_keys:
+            _add_error(
+                errors,
+                EVIDENCE_POL_G1_UNEXPECTED_PROPERTIES,
+                "thresholds_bps",
+                f"Propriedades inesperadas em thresholds_bps: {extra_thresh_keys!r}",
+            )
+        for t_key in POL_G1_THRESHOLD_KEYS:
+            t_val = thresholds.get(t_key)
+            if not _is_strict_bps_int(t_val):
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G1_THRESHOLD_INVALID,
+                    f"thresholds_bps.{t_key}",
+                    f"thresholds_bps.{t_key} deve ser inteiro em [0, {POL_G1_BPS_MAX}]",
+                )
+            else:
+                valid_thresholds[t_key] = t_val
+
+    segments = bundle.get("segments")
+    if not isinstance(segments, list) or len(segments) == 0:
+        _add_error(
+            errors,
+            EVIDENCE_POL_G1_SEGMENT_MISSING,
+            "segments",
+            "segments deve conter ao menos um segmento (region_code, sector_code) válido",
+        )
+    else:
+        seen_segments: set[tuple[str, str]] = set()
+        required_dim_set = set(POL_G1_REQUIRED_DIMENSIONS)
+        for idx, seg in enumerate(segments):
+            prefix = f"segments[{idx}]"
+            if not isinstance(seg, dict):
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G1_SEGMENT_INVALID,
+                    prefix,
+                    "Cada entrada de segments deve ser um objeto JSON",
+                )
+                continue
+
+            extra_seg_keys = sorted(set(seg.keys()) - POL_G1_SEGMENT_ALLOWED_KEYS)
+            if extra_seg_keys:
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G1_UNEXPECTED_PROPERTIES,
+                    prefix,
+                    f"Propriedades inesperadas em {prefix}: {extra_seg_keys!r}",
+                )
+
+            raw_region = seg.get("region_code")
+            region_ok = False
+            region_norm = ""
+            if isinstance(raw_region, str):
+                region_norm = unicodedata.normalize("NFC", raw_region).strip()
+                if (
+                    region_norm.upper() not in POL_G1_FORBIDDEN_UNSEGMENTED_CODES
+                    and POL_G1_REGION_CODE_PATTERN.fullmatch(region_norm) is not None
+                ):
+                    region_ok = True
+            if not region_ok:
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G1_SEGMENT_INVALID,
+                    f"{prefix}.region_code",
+                    f"region_code inválido ou não segmentado: {raw_region!r}",
+                )
+
+            raw_sector = seg.get("sector_code")
+            sector_ok = False
+            sector_norm = ""
+            if isinstance(raw_sector, str):
+                sector_norm = unicodedata.normalize("NFC", raw_sector).strip()
+                if (
+                    sector_norm.upper() not in POL_G1_FORBIDDEN_UNSEGMENTED_CODES
+                    and POL_G1_SECTOR_CODE_PATTERN.fullmatch(sector_norm) is not None
+                ):
+                    sector_ok = True
+            if not sector_ok:
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G1_SEGMENT_INVALID,
+                    f"{prefix}.sector_code",
+                    f"sector_code inválido ou não segmentado (esperado CNAE/ISIC): {raw_sector!r}",
+                )
+
+            if region_ok and sector_ok:
+                seg_key = (region_norm, sector_norm)
+                if seg_key in seen_segments:
+                    _add_error(
+                        errors,
+                        EVIDENCE_POL_G1_SEGMENT_DUPLICATE,
+                        prefix,
+                        f"Segmento duplicado (region_code={region_norm!r}, sector_code={sector_norm!r})",
+                    )
+                else:
+                    seen_segments.add(seg_key)
+
+            methodology_ref = seg.get("methodology_ref")
+            if (
+                not isinstance(methodology_ref, str)
+                or len(methodology_ref.strip()) < 3
+                or _is_pol_g1_placeholder(methodology_ref)
+            ):
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G1_PLACEHOLDER_FORBIDDEN,
+                    f"{prefix}.methodology_ref",
+                    "methodology_ref deve ser uma referência metodológica válida sem placeholders",
+                )
+
+            dimensions = seg.get("dimensions")
+            parsed_dims: dict[str, int] = {}
+            if not isinstance(dimensions, dict):
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G1_DIMENSION_MISSING,
+                    f"{prefix}.dimensions",
+                    "dimensions deve ser um objeto JSON contendo todas as 4 dimensões obrigatórias",
+                )
+            else:
+                extra_dim_keys = sorted(set(dimensions.keys()) - required_dim_set)
+                if extra_dim_keys:
+                    _add_error(
+                        errors,
+                        EVIDENCE_POL_G1_UNEXPECTED_PROPERTIES,
+                        f"{prefix}.dimensions",
+                        f"Dimensões inesperadas em {prefix}.dimensions: {extra_dim_keys!r}",
+                    )
+                for dim in POL_G1_REQUIRED_DIMENSIONS:
+                    if dim not in dimensions:
+                        _add_error(
+                            errors,
+                            EVIDENCE_POL_G1_DIMENSION_MISSING,
+                            f"{prefix}.dimensions.{dim}",
+                            f"Dimensão obrigatória ausente em POL-G1: {dim}",
+                        )
+                        continue
+                    dim_val = dimensions[dim]
+                    if not _is_strict_bps_int(dim_val):
+                        _add_error(
+                            errors,
+                            EVIDENCE_POL_G1_BPS_OUT_OF_RANGE,
+                            f"{prefix}.dimensions.{dim}",
+                            f"{dim} deve ser inteiro em [0, {POL_G1_BPS_MAX}] (obtido {dim_val!r})",
+                        )
+                        continue
+                    parsed_dims[dim] = dim_val
+                    threshold_key = f"max_{dim}"
+                    if (
+                        threshold_key in valid_thresholds
+                        and dim_val > valid_thresholds[threshold_key]
+                    ):
+                        _add_error(
+                            errors,
+                            EVIDENCE_POL_G1_THRESHOLD_EXCEEDED,
+                            f"{prefix}.dimensions.{dim}",
+                            (
+                                f"Concentração em {dim}={dim_val} bps excede limiar "
+                                f"{threshold_key}={valid_thresholds[threshold_key]} bps"
+                            ),
+                        )
+
+            participant_shares = seg.get("participant_shares_bps")
+            if not isinstance(participant_shares, dict):
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G1_DIMENSION_MISSING,
+                    f"{prefix}.participant_shares_bps",
+                    "participant_shares_bps deve ser um objeto JSON com as 4 dimensões obrigatórias",
+                )
+            else:
+                extra_share_keys = sorted(set(participant_shares.keys()) - required_dim_set)
+                if extra_share_keys:
+                    _add_error(
+                        errors,
+                        EVIDENCE_POL_G1_UNEXPECTED_PROPERTIES,
+                        f"{prefix}.participant_shares_bps",
+                        f"Chaves inesperadas em {prefix}.participant_shares_bps: {extra_share_keys!r}",
+                    )
+                for dim in POL_G1_REQUIRED_DIMENSIONS:
+                    shares = participant_shares.get(dim)
+                    if not isinstance(shares, list) or len(shares) == 0:
+                        _add_error(
+                            errors,
+                            EVIDENCE_POL_G1_DIMENSION_MISSING,
+                            f"{prefix}.participant_shares_bps.{dim}",
+                            f"Lista de participações obrigatória ausente ou vazia para {dim}",
+                        )
+                        continue
+                    invalid_share = False
+                    for s_idx, share_val in enumerate(shares):
+                        if not _is_strict_bps_int(share_val):
+                            invalid_share = True
+                            _add_error(
+                                errors,
+                                EVIDENCE_POL_G1_BPS_OUT_OF_RANGE,
+                                f"{prefix}.participant_shares_bps.{dim}[{s_idx}]",
+                                f"Participação bps inválida: {share_val!r}",
+                            )
+                    if not invalid_share:
+                        total_bps = sum(shares)
+                        if total_bps > POL_G1_BPS_MAX:
+                            _add_error(
+                                errors,
+                                EVIDENCE_POL_G1_BPS_SUM_EXCEEDED,
+                                f"{prefix}.participant_shares_bps.{dim}",
+                                (
+                                    f"Soma de participações em {dim} ({total_bps} bps) "
+                                    f"excede o máximo permitido de {POL_G1_BPS_MAX} bps"
+                                ),
+                            )
+                        elif dim in parsed_dims and parsed_dims[dim] > total_bps:
+                            _add_error(
+                                errors,
+                                EVIDENCE_POL_G1_BPS_SUM_EXCEEDED,
+                                f"{prefix}.participant_shares_bps.{dim}",
+                                (
+                                    f"Valor declarado {dim}={parsed_dims[dim]} bps excede "
+                                    f"soma das participações ({total_bps} bps)"
+                                ),
+                            )
+
+            hhi_bps = seg.get("hhi_bps")
+            if not _is_strict_bps_int(hhi_bps):
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G1_BPS_OUT_OF_RANGE,
+                    f"{prefix}.hhi_bps",
+                    f"hhi_bps deve ser inteiro em [0, {POL_G1_BPS_MAX}] (obtido {hhi_bps!r})",
+                )
+            elif "max_hhi_bps" in valid_thresholds and hhi_bps > valid_thresholds["max_hhi_bps"]:
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G1_THRESHOLD_EXCEEDED,
+                    f"{prefix}.hhi_bps",
+                    f"hhi_bps={hhi_bps} bps excede max_hhi_bps={valid_thresholds['max_hhi_bps']} bps",
+                )
+
+    validate_trusted_base_manifest(bundle, expected_gate_id=GATE_ID_POL_G1, errors=errors)
+
+
 def _is_finite_json_number(value: Any) -> bool:
     return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
 
@@ -4330,6 +4729,7 @@ def verify_evidence_bundle(
         "M4",
         "acal_epistemic_qualification",
         "aaca_algorithmic_competence",
+        POL_G1_GATE_CODE,
         GATE_POL_G2,
     )
     _verify_signature_envelope(
@@ -4363,6 +4763,8 @@ def verify_evidence_bundle(
         )
     elif schema == SCHEMA_AACA:
         _validate_aaca_bundle(bundle, errors)
+    elif schema == SCHEMA_POL_G1:
+        validate_pol_g1_bundle(bundle, errors)
     elif schema == SCHEMA_POL_G2:
         _validate_pol_g2_bundle(bundle, errors)
     elif schema == SCHEMA_POLITICAL_ECONOMY_REGIME:
