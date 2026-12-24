@@ -445,6 +445,236 @@ def test_json_rpc_and_wormgraph_client_reject_unsafe_egress_redirects_and_oversi
         server.shutdown()
 
 
+def test_infrastructural_action_rejects_unattested_local_quote() -> None:
+    """AgencyThreshold fail-closed: ações executáveis (`TOOL_CALL`) rejeitam `UNATTESTED_LOCAL`."""
+    from arkhe_runtime.action_gate_client import (
+        ACTION_TYPE_CHAT,
+        ACTION_TYPE_TOOL_CALL,
+        CAP_PROOF_ENVELOPE,
+        CAP_SKILL_PIN,
+        REASON_AGENCY_THRESHOLD_DENIED,
+        REASON_APPROVED_HEX,
+        TERMINAL_STATE_G_FAIL,
+        BitLlmGatewayAdapter,
+        InMemoryModelWeightsRegistry,
+        validate_inference_envelope,
+    )
+    from arkhe_runtime.inference_envelope import (
+        UNATTESTED_LOCAL_HARDWARE_QUOTE,
+        BitLlmInferenceOutput,
+        compute_sha256_hex,
+    )
+
+    class _StubBitLlmBackend:
+        def __init__(self, *, weights_sha256: str, workload_id: str, hardware_quote: str) -> None:
+            self._weights_sha256 = weights_sha256
+            self._workload_id = workload_id
+            self._hardware_quote = hardware_quote
+
+        def infer(
+            self,
+            *,
+            prompt: bytes,
+            model_id: str,
+            seed: str,
+            quantization_profile: str,
+            timeout_secs: float,
+        ) -> BitLlmInferenceOutput:
+            del model_id, seed, timeout_secs
+            return BitLlmInferenceOutput(
+                response_bytes=b"bitllm-reply:" + prompt[:16],
+                prompt_tokens=32,
+                completion_tokens=16,
+                weights_sha256=self._weights_sha256,
+                quantization_profile=quantization_profile,
+                workload_id=self._workload_id,
+                hardware_quote=self._hardware_quote,
+            )
+
+    model_id = keccak256_hex(b"open-weight-bitllm-agency-v1")
+    weights_sha256 = compute_sha256_hex(b"open-weight-bitllm-agency-weights-v1")
+    seed = keccak256_hex(b"agency-threshold-seed-001")
+    client_pk = "0x" + ("11" * 32)
+    server_pk = "0x" + ("22" * 32)
+    registry = InMemoryModelWeightsRegistry({model_id: weights_sha256})
+
+    unattested_backend = _StubBitLlmBackend(
+        weights_sha256=weights_sha256,
+        workload_id="workload:open-weight-local-001",
+        hardware_quote=UNATTESTED_LOCAL_HARDWARE_QUOTE,
+    )
+    unattested_gateway = BitLlmGatewayAdapter(
+        backend=unattested_backend,
+        client_private_key=client_pk,
+        server_private_key=server_pk,
+        default_quantization_profile="bitnet-b1.58-ternary",
+    )
+
+    proposal_hash = keccak256_hex(b"proposal-agency-threshold-001")
+    prompt = b"execute infrastructural tool call"
+    unattested_env = unattested_gateway.infer_and_sign(
+        proposal_hash=proposal_hash,
+        model_id=model_id,
+        prompt=prompt,
+        seed=seed,
+    )
+    assert unattested_env.hardware_quote == UNATTESTED_LOCAL_HARDWARE_QUOTE
+
+    # 1. validate_inference_envelope rejeita UNATTESTED_LOCAL em TOOL_CALL mesmo com require_tee_attestation=False.
+    val_tool = validate_inference_envelope(
+        unattested_env,
+        model_registry=registry,
+        expected_proposal_hash=proposal_hash,
+        expected_model_id=model_id,
+        require_tee_attestation=False,
+        action_type=ACTION_TYPE_TOOL_CALL,
+    )
+    assert val_tool.valid is False
+    assert val_tool.reason_code == REASON_AGENCY_THRESHOLD_DENIED
+
+    # 2. ActionGateClient.execute_action_with_bitllm rejeita TOOL_CALL sem atestação TEE e não avança nonce.
+    sim = LocalActionGateSimulator(
+        model_id=model_id,
+        model_registry=registry,
+        require_tee_attestation=False,
+    )
+    executor_calls: list[str] = []
+
+    def _tracking_exec(prop_hash: str, action: str, nonce: int, raw_prompt: bytes, env: Any) -> Any:
+        executor_calls.append(action)
+        return sim.execute_with_bitllm_receipt(
+            prop_hash,
+            action,
+            nonce,
+            raw_prompt,
+            env,
+            action_type=ACTION_TYPE_TOOL_CALL,
+        )
+
+    client = ActionGateClient(
+        model_id=model_id,
+        bitllm_gateway=unattested_gateway,
+        model_registry=registry,
+        require_tee_attestation=False,
+        bitllm_executor=_tracking_exec,
+    )
+    rejected_tool = client.execute_action_with_bitllm(
+        action="deploy_cluster_patch",
+        goal="patch_cluster",
+        anchor="state:ready",
+        telemetry={"cpu_usage": 0.1},
+        step_index=0,
+        seed=seed,
+        proposal_hash=proposal_hash,
+        precomputed_envelope=unattested_env,
+        action_type=ACTION_TYPE_TOOL_CALL,
+    )
+    assert rejected_tool.approved is False
+    assert rejected_tool.reason_code == REASON_AGENCY_THRESHOLD_DENIED
+    assert rejected_tool.terminal_state == TERMINAL_STATE_G_FAIL
+    assert executor_calls == []
+    assert sim.last_nonce == 0
+    assert sim.logs == []
+
+    # 3. LocalActionGateSimulator.execute_with_bitllm_receipt também rejeita TOOL_CALL com UNATTESTED_LOCAL.
+    sim_rejected = sim.execute_with_bitllm_receipt(
+        proposal_hash,
+        "deploy_cluster_patch",
+        1,
+        prompt,
+        unattested_env,
+        action_type=ACTION_TYPE_TOOL_CALL,
+    )
+    assert sim_rejected.approved is False
+    assert sim_rejected.reason_code == REASON_AGENCY_THRESHOLD_DENIED
+    assert sim_rejected.terminal_state == TERMINAL_STATE_G_FAIL
+    assert sim.last_nonce == 0
+    assert sim.logs == []
+
+    # 4. ActionGateClient.execute_action rejeita TOOL_CALL em modelo open-weight sem CAP_PROOF_ENVELOPE/CAP_DUAL_FACTOR_BN254_TEE.
+    v2_calls: list[str] = []
+
+    def _tracking_v2_exec(prop_hash: str, action: str, nonce: int, raw_prompt: bytes) -> Any:
+        v2_calls.append(action)
+        return sim.execute(prop_hash, action, nonce, raw_prompt)
+
+    v2_client = ActionGateClient(
+        model_id=model_id,
+        model_registry=registry,
+        executor=_tracking_v2_exec,
+    )
+    v2_rejected = v2_client.execute_action(
+        action="deploy_cluster_patch",
+        goal="patch_cluster",
+        anchor="state:ready",
+        telemetry={"cpu_usage": 0.1},
+        step_index=0,
+        action_type=ACTION_TYPE_TOOL_CALL,
+        capability_flags=CAP_SKILL_PIN,
+    )
+    assert v2_rejected.approved is False
+    assert v2_rejected.reason_code == REASON_AGENCY_THRESHOLD_DENIED
+    assert v2_rejected.terminal_state == TERMINAL_STATE_G_FAIL
+    assert v2_calls == []
+
+    v2_approved = v2_client.execute_action(
+        action="deploy_cluster_patch",
+        goal="patch_cluster",
+        anchor="state:ready",
+        telemetry={"cpu_usage": 0.1},
+        step_index=0,
+        action_type=ACTION_TYPE_TOOL_CALL,
+        capability_flags=CAP_SKILL_PIN | CAP_PROOF_ENVELOPE,
+    )
+    assert v2_approved.approved is True
+    assert v2_approved.reason_code == REASON_APPROVED_HEX
+    assert len(v2_calls) == 1
+
+    # 5. Controles positivos: CHAT (advisory) aceita UNATTESTED_LOCAL; TOOL_CALL com cotação TEE válida é aprovado.
+    advisory_val = validate_inference_envelope(
+        unattested_env,
+        model_registry=registry,
+        expected_proposal_hash=proposal_hash,
+        expected_model_id=model_id,
+        require_tee_attestation=False,
+        action_type=ACTION_TYPE_CHAT,
+    )
+    assert advisory_val.valid is True
+    assert advisory_val.reason_code == REASON_APPROVED_HEX
+
+    tee_backend = _StubBitLlmBackend(
+        weights_sha256=weights_sha256,
+        workload_id="workload:open-weight-sgx-001",
+        hardware_quote="SGX:dcap-v4-quote-0123456789abcdef",
+    )
+    tee_gateway = BitLlmGatewayAdapter(
+        backend=tee_backend,
+        client_private_key=client_pk,
+        server_private_key=server_pk,
+        default_quantization_profile="bitnet-b1.58-ternary",
+    )
+    tee_client = ActionGateClient(
+        model_id=model_id,
+        bitllm_gateway=tee_gateway,
+        model_registry=registry,
+        require_tee_attestation=False,
+        bitllm_executor=_tracking_exec,
+    )
+    approved_tool = tee_client.execute_action_with_bitllm(
+        action="deploy_cluster_patch",
+        goal="patch_cluster",
+        anchor="state:ready",
+        telemetry={"cpu_usage": 0.1},
+        step_index=0,
+        seed=seed,
+        action_type=ACTION_TYPE_TOOL_CALL,
+    )
+    assert approved_tool.approved is True
+    assert approved_tool.reason_code == REASON_APPROVED_HEX
+    assert len(executor_calls) == 1
+    assert sim.last_nonce == 1
+
+
 def test_execute_action_caution_without_stop_blocks_rpc_fail_closed(monkeypatch: Any) -> None:
     """Garante que nenhuma chamada JSON-RPC é disparada quando há cautela verbalizada + Candidate Act."""
     from arkhe_runtime.action_gate_client import (

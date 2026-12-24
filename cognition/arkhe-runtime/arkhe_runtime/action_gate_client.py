@@ -110,8 +110,14 @@ REASON_APPROVED_HEX = keccak256_hex(b"APPROVED")
 DEFAULT_ACTION_SCOPE_HEX = keccak256_hex(b"scope:agievm:local-default")
 CAP_SKILL_PIN = 1 << 0
 CAP_TYPED_ACTION = 1 << 1
+CAP_PROOF_ENVELOPE = 1 << 2
+CAP_DUAL_FACTOR_BN254_TEE = 1 << 3
 CAP_HTN_STEP = 1 << 4
+ACTION_TYPE_CHAT = 0
+ACTION_TYPE_TOOL_CALL = 1
 REASON_G_FAIL_HEX = keccak256_hex(b"G_FAIL")
+REASON_AGENCY_THRESHOLD_DENIED = keccak256_hex(b"REASON_AGENCY_THRESHOLD_DENIED")
+REASON_AGENCY_THRESHOLD_DENIED_HEX = REASON_AGENCY_THRESHOLD_DENIED
 REASON_REJECTED_SEAM_S7_MISSING_HEX = keccak256_hex(b"REJECTED_SEAM_S7_MISSING")
 REASON_REJECTED_SEAM_S7_FAILED_HEX = keccak256_hex(b"REJECTED_SEAM_S7_FAILED")
 REASON_REJECTED_REPLAY_NONCE_HEX = keccak256_hex(b"REJECTED_REPLAY_NONCE")
@@ -754,6 +760,11 @@ def _verify_low_s_ecdsa(digest_hex: str, signature: bytes, expected_signer: str)
         return False
 
 
+def _is_infrastructural_action_type(action_type: int) -> bool:
+    """Classifica `action_type` em modo fail-closed (`CHAT` = advisory; qualquer outro = executável)."""
+    return int(action_type) != ACTION_TYPE_CHAT
+
+
 def validate_inference_envelope(
     envelope: InferenceEnvelope,
     *,
@@ -761,6 +772,7 @@ def validate_inference_envelope(
     expected_proposal_hash: str | None = None,
     expected_model_id: str | None = None,
     require_tee_attestation: bool = False,
+    action_type: int = ACTION_TYPE_CHAT,
 ) -> EnvelopeValidationResult:
     """Valida em modo estritamente fail-closed (`INV-ARKHE-09`) um `InferenceEnvelope` para G4.
 
@@ -820,7 +832,17 @@ def validate_inference_envelope(
             detail="workload_id ausente no InferenceEnvelope",
         )
 
-    if not is_valid_hardware_quote(envelope.hardware_quote, require_tee=require_tee_attestation):
+    if _is_infrastructural_action_type(action_type):
+        if not is_valid_hardware_quote(envelope.hardware_quote, require_tee=True):
+            return EnvelopeValidationResult(
+                valid=False,
+                reason_code=REASON_AGENCY_THRESHOLD_DENIED,
+                detail=(
+                    "AgencyThreshold: ação executável (TOOL_CALL) de modelo open-weight "
+                    "rejeita UNATTESTED_LOCAL e exige atestação TEE válida"
+                ),
+            )
+    elif not is_valid_hardware_quote(envelope.hardware_quote, require_tee=require_tee_attestation):
         return EnvelopeValidationResult(
             valid=False,
             reason_code=REASON_REJECTED_INVALID_INFERENCE_RECEIPT_HEX,
@@ -1907,6 +1929,7 @@ class ActionGateClient:
         reasoning: str | None = None,
         trajectory_steps: Sequence[TrajectoryStep | Mapping[str, Any]] | None = None,
         action_type: int = ActionType.CHAT,
+        capability_flags: int | None = None,
         asm_candidate_act: AsmCandidateAct | None = None,
         dapp_name: str = "",
         skill_id: str = ZERO_BYTES32_HEX,
@@ -1947,7 +1970,11 @@ class ActionGateClient:
             parent_receipt_hash, resolved_parents
         )
         use_htn_cap = self.enable_htn_step if enable_htn_step is None else bool(enable_htn_step)
-        capability_flags = CAP_HTN_STEP if use_htn_cap else 0
+        capability_flags = (
+            (int(capability_flags) | (CAP_HTN_STEP if use_htn_cap else 0))
+            if capability_flags is not None
+            else (CAP_HTN_STEP if use_htn_cap else 0)
+        )
         if resolved_action_type == int(ActionType.STATE_TRANSITION):
             capability_flags |= CAP_TYPED_ACTION
             if not dapp_name:
@@ -1990,6 +2017,56 @@ class ActionGateClient:
         )
         if rejected_aaca is not None:
             return rejected_aaca
+
+        # AgencyThreshold fail-closed: modelos open-weight em TOOL_CALL exigem CAP_PROOF_ENVELOPE
+        # ou CAP_DUAL_FACTOR_BN254_TEE antes de invocar executor ou transmitir transação.
+        if (
+            _is_infrastructural_action_type(resolved_action_type)
+            and self.model_registry is not None
+        ):
+            try:
+                registered_weights = self.model_registry.model_weights_hash(self.model_id)
+                normalized_weights = normalize_bytes32_strict(registered_weights)
+                is_open_weight = (
+                    normalized_weights is not None and normalized_weights != ZERO_BYTES32_HEX
+                )
+            except Exception:
+                # Falha fechada: indisponibilidade do registro exige prova/TEE em TOOL_CALL.
+                is_open_weight = True
+            has_agency_proof = (
+                capability_flags & (CAP_PROOF_ENVELOPE | CAP_DUAL_FACTOR_BN254_TEE)
+            ) != 0
+            if is_open_weight and not has_agency_proof:
+                self._nonce -= 1
+                return ActionGateReceipt(
+                    approved=False,
+                    reason_code=REASON_AGENCY_THRESHOLD_DENIED,
+                    receipt_hash=ZERO_BYTES32_HEX,
+                    parent_hash=ZERO_BYTES32_HEX,
+                    model_id=self.model_id,
+                    chat_seed=ZERO_BYTES32_HEX,
+                    reply_hash=ZERO_BYTES32_HEX,
+                    reply=b"",
+                    sequence=0,
+                    mmr_root=ZERO_BYTES32_HEX,
+                    proposal_hash=proposal_hash,
+                    nonce=nonce,
+                    prompt=prompt,
+                    action=action,
+                    tx_hash=None,
+                    action_scope=resolved_scope,
+                    plan_id=resolved_plan_id,
+                    step_index=resolved_step_index,
+                    parent_receipt_hash=resolved_parent_receipt,
+                    causal_parents=resolved_parents,
+                    seam_s7_approved=False,
+                    seam_s7_digest=ZERO_BYTES32_HEX,
+                    terminal_state=TERMINAL_STATE_G_FAIL,
+                    aaca_algorithm_card_digest=aaca_card_digest,
+                    aaca_gate_verdicts_digest=aaca_verdicts_digest,
+                    aaca_epistemic_state=aaca_epistemic_state,
+                    aaca_containment_level=aaca_containment_level,
+                )
 
         rejected_traj_risk, candidate_step, trajectory_report = (
             self._enforce_trajectory_risk_before_exec(
@@ -2496,6 +2573,7 @@ class ActionGateClient:
         proposal_hash: str | None = None,
         aaca_competence_receipt: AacaCompetenceReceiptRef | None = None,
         containment_level: ContainmentLevel | None = None,
+        action_type: int = ACTION_TYPE_CHAT,
         trajectory_steps: Sequence[TrajectoryStep | Mapping[str, Any]] | None = None,
         capability_tags: Sequence[str] | None = None,
         risk_weight: float | None = None,
@@ -2668,6 +2746,7 @@ class ActionGateClient:
             expected_proposal_hash=resolved_proposal,
             expected_model_id=self.model_id,
             require_tee_attestation=self.require_tee_attestation,
+            action_type=action_type,
         )
         if not validation.valid:
             return self._rejected_bitllm_receipt(
@@ -2915,6 +2994,7 @@ class ActionGateClient:
         *,
         gateway: BitLlmGatewayProtocol | None = None,
         model_registry: ModelWeightsRegistryProtocol | None = None,
+        action_type: int = ACTION_TYPE_CHAT,
     ) -> tuple[bool, InferenceEnvelope | None, str]:
         """Executa replay determinístico de um recibo G4 BitLLM e valida integridade ponta a ponta."""
         if not receipt.approved or receipt.inference_envelope is None:
@@ -2944,6 +3024,7 @@ class ActionGateClient:
             expected_proposal_hash=receipt.proposal_hash,
             expected_model_id=receipt.model_id,
             require_tee_attestation=self.require_tee_attestation,
+            action_type=action_type,
         )
         if not validation.valid:
             return False, replayed, validation.reason_code
@@ -3095,6 +3176,8 @@ class LocalActionGateSimulator:
         nonce: int,
         prompt: bytes,
         envelope: InferenceEnvelope,
+        *,
+        action_type: int = ACTION_TYPE_CHAT,
     ) -> ActionGateReceipt:
         """Executa o fluxo G4 `executeActionWithBitLlmReceipt` em modo estritamente fail-closed."""
         if action in self.veto_actions:
@@ -3147,6 +3230,7 @@ class LocalActionGateSimulator:
             expected_proposal_hash=proposal_hash,
             expected_model_id=self.model_id,
             require_tee_attestation=self.require_tee_attestation,
+            action_type=action_type,
         )
         if not validation.valid:
             return ActionGateReceipt(

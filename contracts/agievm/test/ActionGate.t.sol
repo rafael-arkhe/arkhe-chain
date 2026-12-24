@@ -2457,6 +2457,162 @@ contract ActionGateTest is Test {
         assertFalse(leanImt.isNullifierConsumed(address(gate), POLICY_ID, nullifierProofOnly));
     }
 
+    /// 14. AgencyThreshold fail-closed: modelos open-weight (com `weightsHash` vinculado no `ModelRegistry`)
+    ///     em `ActionType.TOOL_CALL` exigem obrigatoriamente `CAP_PROOF_ENVELOPE` ou `CAP_DUAL_FACTOR_BN254_TEE`
+    ///     com atestação TEE válida, enquanto `ActionType.CHAT` (advisory) permanece permitido sem TEE.
+    function testOpenWeightToolCallRejectedWithoutTeeAttestation() public {
+        vm.warp(1_800_000_000);
+
+        bytes32 openWeightModelId = keccak256("open-weight-bitllm-v1");
+        bytes32 canonicalWeights = sha256("open-weight-bitllm-weights-v1");
+        registry.setModel(openWeightModelId, address(mockModel));
+        registry.bindModelWeightsHash(openWeightModelId, canonicalWeights);
+
+        // Configura skill pinado para que o passo 5 (CAP_SKILL_PIN) seja aprovado e o bloqueio ocorra no AgencyThreshold.
+        bytes32 skillId = keccak256("skill.openweight.infra.v1");
+        bytes32 skillHash = sha256("skill-manifest-openweight-infra-v1");
+        AegisPolicyRegistry policyReg = new AegisPolicyRegistry();
+        address skillGov = address(0x607E);
+        policyReg.setGovernance(skillGov);
+        vm.prank(skillGov);
+        policyReg.pinSkill(skillId, skillHash);
+        gate.setPolicyRegistry(policyReg);
+
+        bytes memory pubkey = abi.encodePacked(signer);
+        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
+
+        // 1. TOOL_CALL de modelo open-weight apenas com CAP_SKILL_PIN (sem CAP_PROOF_ENVELOPE/CAP_DUAL_FACTOR_BN254_TEE)
+        //    deve falhar fechado com REASON_AGENCY_THRESHOLD_DENIED sem consumir orçamento, nonce ou chamar chat().
+        //    Ao longo do teste: 0 chamadas nos 2 casos rejeitados + exatamente 2 chamadas nos 2 controles positivos finais.
+        vm.expectCall(address(safetyPlane), abi.encodeWithSelector(ISafetyPlane.consumeActionBudget.selector), 2);
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 2);
+
+        (ActionGate.ActionRequestV2 memory noProofReq,) =
+            _buildSignedBasicRequestV2(PROPOSAL_HASH, openWeightModelId, 1, PROMPT);
+        noProofReq.actionType = ActionGate.ActionType.TOOL_CALL;
+        noProofReq.capabilityFlags = gate.CAP_SKILL_PIN();
+        noProofReq.skillId = skillId;
+        noProofReq.skillHash = skillHash;
+        bytes32 noProofHash = gate.computeRequestV2MessageHash(noProofReq);
+        {
+            (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, noProofHash);
+            noProofReq.signature = abi.encodePacked(r, s, v);
+        }
+
+        ActionGate.GateResult memory resNoProof = gate.executeRequestV2(noProofReq);
+        assertFalse(resNoProof.approved);
+        assertEq(resNoProof.reasonCode, ReasonCodes.REASON_AGENCY_THRESHOLD_DENIED);
+        assertEq(resNoProof.receiptHash, bytes32(0));
+        assertEq(gate.lastNonce(signerKey), 0);
+
+        // 2. TOOL_CALL de modelo open-weight com CAP_SKILL_PIN | CAP_PROOF_ENVELOPE mas sem teeAttestation falha fechado.
+        AlwaysValidProofVerifier proofVerifier = new AlwaysValidProofVerifier();
+        ProofSchemeRouter router = new ProofSchemeRouter(address(this));
+        router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, address(proofVerifier));
+        router.setSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, ProofSchemeRouter.ProofSchemeStatus.ACTIVE, 0, true
+        );
+        registry.setProofSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, ModelRegistry.ProofSchemeStatus.ACTIVE, 0, true
+        );
+        gate.setProofSchemeRouter(router);
+
+        uint256 attestorPk = 0x7EE9;
+        address attestor = vm.addr(attestorPk);
+        bytes32 mrEnclave = keccak256("agency-threshold-mrenclave");
+        bytes32 mrSigner = keccak256("agency-threshold-mrsigner");
+        bytes32 tcbUpToDate = keccak256("UpToDate");
+        bytes memory sampleQuote = hex"0300020000000000aabbccdd";
+
+        WavsSgxTeeVerifier tee = new WavsSgxTeeVerifier(address(this), 3600);
+        MockDcapQuoteVerifier mockDcap = new MockDcapQuoteVerifier(true, tcbUpToDate);
+        tee.setDcapQuoteVerifier(address(mockDcap), true);
+        tee.setPinnedMeasurement(mrEnclave, mrSigner, true);
+        tee.setPinnedMeasurement(mrEnclave, true);
+        tee.setAuthorizedAttestor(attestor, true);
+        gate.setTeeAttestationVerifier(tee);
+
+        bytes32 workloadId = keccak256("agency-threshold-workload-001");
+        bytes memory proofEnvelope = abi.encode(bytes32(uint256(7)));
+        (ActionGate.ActionRequestV2 memory missingTeeReq,) =
+            _buildSignedBasicRequestV2(PROPOSAL_HASH, openWeightModelId, 1, PROMPT);
+        missingTeeReq.actionType = ActionGate.ActionType.TOOL_CALL;
+        missingTeeReq.capabilityFlags = gate.CAP_SKILL_PIN() | gate.CAP_PROOF_ENVELOPE();
+        missingTeeReq.skillId = skillId;
+        missingTeeReq.skillHash = skillHash;
+        missingTeeReq.proofSchemeId = ReasonCodes.PROOF_SCHEME_BN254_GROTH16;
+        missingTeeReq.workloadId = workloadId;
+        missingTeeReq.proofEnvelope = proofEnvelope;
+        bytes32 missingTeeHash = gate.computeRequestV2MessageHash(missingTeeReq);
+        missingTeeReq.proofPublicInputs = gate.computeExpectedProofPublicInputs(
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, missingTeeHash, openWeightModelId, workloadId
+        );
+        {
+            (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, missingTeeHash);
+            missingTeeReq.signature = abi.encodePacked(r, s, v);
+        }
+
+        ActionGate.GateResult memory resMissingTee = gate.executeRequestV2(missingTeeReq);
+        assertFalse(resMissingTee.approved);
+        assertEq(resMissingTee.reasonCode, ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION);
+        assertEq(gate.lastNonce(signerKey), 0);
+
+        // 3. Controle positivo 1: ActionType.CHAT (advisory) no mesmo modelo open-weight passa sem TEE.
+        (ActionGate.ActionRequestV2 memory advisoryReq,) =
+            _buildSignedBasicRequestV2(PROPOSAL_HASH, openWeightModelId, 1, PROMPT);
+        advisoryReq.actionType = ActionGate.ActionType.CHAT;
+        advisoryReq.capabilityFlags = 0;
+        bytes32 advisoryHash = gate.computeRequestV2MessageHash(advisoryReq);
+        {
+            (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, advisoryHash);
+            advisoryReq.signature = abi.encodePacked(r, s, v);
+        }
+        ActionGate.GateResult memory resAdvisory = gate.executeRequestV2(advisoryReq);
+        assertTrue(resAdvisory.approved);
+        assertEq(resAdvisory.reasonCode, ReasonCodes.APPROVED);
+        assertEq(gate.lastNonce(signerKey), 1);
+
+        // 4. Controle positivo 2: TOOL_CALL de modelo open-weight com CAP_SKILL_PIN | CAP_PROOF_ENVELOPE
+        //    e atestação TEE válida é aprovado.
+        (ActionGate.ActionRequestV2 memory attestedReq,) =
+            _buildSignedBasicRequestV2(PROPOSAL_HASH, openWeightModelId, 2, PROMPT);
+        attestedReq.actionType = ActionGate.ActionType.TOOL_CALL;
+        attestedReq.capabilityFlags = gate.CAP_SKILL_PIN() | gate.CAP_PROOF_ENVELOPE();
+        attestedReq.skillId = skillId;
+        attestedReq.skillHash = skillHash;
+        attestedReq.proofSchemeId = ReasonCodes.PROOF_SCHEME_BN254_GROTH16;
+        attestedReq.workloadId = workloadId;
+        attestedReq.proofEnvelope = proofEnvelope;
+        bytes32 attestedHash = gate.computeRequestV2MessageHash(attestedReq);
+        bytes32[] memory attestedInputs = gate.computeExpectedProofPublicInputs(
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, attestedHash, openWeightModelId, workloadId
+        );
+        attestedReq.proofPublicInputs = attestedInputs;
+        bytes32 proofDigest = keccak256(abi.encode(proofEnvelope, attestedInputs));
+        {
+            (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, attestedHash);
+            attestedReq.signature = abi.encodePacked(r, s, v);
+        }
+        attestedReq.teeAttestation = _makeV2CoAttestation(
+            tee,
+            attestorPk,
+            mrEnclave,
+            mrSigner,
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
+            attestedHash,
+            proofDigest,
+            workloadId,
+            uint64(block.timestamp),
+            tcbUpToDate,
+            sampleQuote
+        );
+
+        ActionGate.GateResult memory resAttested = gate.executeRequestV2(attestedReq);
+        assertTrue(resAttested.approved);
+        assertEq(resAttested.reasonCode, ReasonCodes.APPROVED);
+        assertEq(gate.lastNonce(signerKey), 2);
+    }
+
     /// @notice Saídas de modelos open-weight em `ActionType.TOOL_CALL` devem reverter sem
     ///         `WormGraphReceiptAnchor` (fail-closed) e rejeitar recibos sem `teeQuoteHash` ou
     ///         `microkernelPolicyHash` vinculados.
@@ -2634,8 +2790,7 @@ contract ActionGateTest is Test {
         assertEq(gate.lastNonce(signerKey), 0);
 
         // 4. STATE_TRANSITION autorizada (skill pinada + actionScope não nulo) executa e emite ActionReceiptV2Anchored com STATE_TRANSITION.
-        (ActionGate.ActionRequestV2 memory authReq,) =
-            _buildSignedBasicRequestV2(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+        (ActionGate.ActionRequestV2 memory authReq,) = _buildSignedBasicRequestV2(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
         authReq.actionType = ActionGate.ActionType.STATE_TRANSITION;
         authReq.capabilityFlags = gate.CAP_TYPED_ACTION();
         authReq.dappName = asmDapp;
@@ -2660,7 +2815,8 @@ contract ActionGateTest is Test {
         );
         bool foundStateTransitionEvent = false;
         for (uint256 i = 0; i < logs.length; i++) {
-            if (logs[i].topics.length == 4 && logs[i].topics[0] == v2Topic && logs[i].topics[1] == resAuth.receiptHash) {
+            if (logs[i].topics.length == 4 && logs[i].topics[0] == v2Topic && logs[i].topics[1] == resAuth.receiptHash)
+            {
                 // O campo actionType ocupa a palavra 9 (índice 8, offset 256 bytes) em ActionReceiptV2Anchored.
                 uint256 rawActionTypeWord;
                 bytes memory logData = logs[i].data;
