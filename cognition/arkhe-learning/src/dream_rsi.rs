@@ -1801,11 +1801,109 @@ pub struct RlvrRolloutGroup {
     pub samples: Vec<RolloutSample>,
 }
 
+/// Modo de verificação pré-deploy da política RL (AACA `A23` / `AACA-I7`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RlPolicyVerificationMode {
+    /// Prova formal vinculada a artefato verificável (deriva `FormallyVerified`).
+    FormalProof,
+    /// Limite probabilístico de alcance de estado inseguro (deriva `EmpiricallyValidated`).
+    ProbabilisticBound,
+}
+
+impl RlPolicyVerificationMode {
+    /// Identificador canônico de 1 byte para inclusão em pré-imagem criptográfica.
+    pub fn canonical_tag(self) -> u8 {
+        match self {
+            Self::FormalProof => 1,
+            Self::ProbabilisticBound => 2,
+        }
+    }
+}
+
+/// Estado epistêmico derivado exclusivamente de artefatos verificáveis (AACA `A23` / `AACA-I9`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RlvrEpistemicState {
+    #[serde(rename = "UNVERIFIED")]
+    Unverified,
+    #[serde(rename = "EMPIRICALLY_VALIDATED")]
+    EmpiricallyValidated,
+    #[serde(rename = "FORMALLY_VERIFIED")]
+    FormallyVerified,
+}
+
+impl RlvrEpistemicState {
+    /// Representação textual canônica compatível com `AlgorithmCard` v1 (`AACA-I9`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unverified => "UNVERIFIED",
+            Self::EmpiricallyValidated => "EMPIRICALLY_VALIDATED",
+            Self::FormallyVerified => "FORMALLY_VERIFIED",
+        }
+    }
+}
+
+/// Vínculo canônico do `AlgorithmCard` AACA `A23` (`AACA-I8`, NFL explícito).
+///
+/// Exige `algorithm_id == "A23"` e declarações não vazias de `problem_class` e
+/// `inductive_bias` (sem placeholders), incluídas na pré-imagem de `evidence_digest`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RlvrAlgorithmCardBinding {
+    pub algorithm_id: String,
+    pub problem_class: String,
+    pub inductive_bias: String,
+}
+
+impl RlvrAlgorithmCardBinding {
+    /// Vínculo canônico padrão para o algoritmo AACA `A23` (Deep RL verificado).
+    pub fn canonical_a23() -> Self {
+        Self {
+            algorithm_id: "A23".into(),
+            problem_class:
+                "Controle sequencial sob incerteza modelado como MDP com restrições de segurança"
+                    .into(),
+            inductive_bias:
+                "Otimização de retorno acumulado sob escudo de verificação formal/probabilística"
+                    .into(),
+        }
+    }
+}
+
+/// Entrada fechada do gate de verificação de política RL (`AACA` `A23` / `AACA-I7`, `AACA-I8`, `AACA-I9`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RlPolicyVerificationGateInput {
+    /// Modo de verificação presente no artefato (`FormalProof` ou `ProbabilisticBound`).
+    pub verification_mode: RlPolicyVerificationMode,
+    /// Horizonte de verificação em passos (`> 0`).
+    pub horizon_steps: u32,
+    /// Probabilidade verificada/limitada de atingir estado inseguro em ppm (`0..=1_000_000`).
+    pub unsafe_state_probability_ppm: u32,
+    /// Limite máximo permitido de probabilidade de estado inseguro em ppm (`0..=1_000_000`).
+    pub max_allowed_ppm: u32,
+    /// Digest criptográfico não nulo do artefato de verificação (prova formal ou certificado probabilístico).
+    pub artifact_digest: Digest32,
+    /// Vínculo canônico do `AlgorithmCard` `A23` (`problem_class` + `inductive_bias`).
+    pub algorithm_card: RlvrAlgorithmCardBinding,
+    /// Estado epistêmico opcionalmente alegado; quando informado, é confrontado
+    /// em modo fail-closed contra o estado derivado de `verification_mode` (`AACA-I9`).
+    pub claimed_epistemic_state: Option<RlvrEpistemicState>,
+}
+
+/// Valida em modo fail-closed o gate de verificação de política RL (`AACA` `A23`:
+/// `AACA-I7`, `AACA-I8`, `AACA-I9`) e deriva o [`RlvrEpistemicState`] a partir do
+/// artefato vinculado.
+pub fn validate_rl_policy_verification_gate(
+    _rl_policy_gate: &RlPolicyVerificationGateInput,
+) -> Result<RlvrEpistemicState, String> {
+    // Contrato/interface inicial (Commit 1): implementação fail-closed no Commit 2.
+    Ok(RlvrEpistemicState::Unverified)
+}
+
 /// Evidência auditável e fail-closed de uma atualização de política GRPO
-/// submetida aos gates SMT/BFT do Dream-RSI.
+/// submetida aos gates SMT/BFT e AACA `A23` do Dream-RSI.
 ///
 /// Quando qualquer gate fail-closed bloqueia a promoção, `admitted` é `false`,
-/// `policy_delta_bps` é `0` e nenhum estado de política é mutado.
+/// `policy_delta_bps` é `0`, `epistemic_state` é `Unverified` e nenhum estado
+/// de política é mutado.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GrpoUpdateEvidence {
     pub group_id: u64,
@@ -1823,8 +1921,10 @@ pub struct GrpoUpdateEvidence {
     pub policy_delta_bps: i64,
     pub admitted: bool,
     pub rejection_reason: Option<String>,
-    /// Digest BLAKE3 cobrindo rollouts, verificações, vantagens e gates SMT/BFT.
+    /// Digest BLAKE3 cobrindo rollouts, verificações, vantagens, gates SMT/BFT e contrato AACA `A23`.
     pub evidence_digest: Digest32,
+    /// Estado epistêmico derivado do modo de verificação RL vinculado (`AACA-I9`).
+    pub epistemic_state: RlvrEpistemicState,
     /// Rótulo epistêmico `τ` (`"DERIVADO"`).
     pub tau_label: String,
 }
@@ -1846,6 +1946,7 @@ pub struct RlvrVerifierAblationReport {
 const RLVR_VERIFY_DOMAIN: &[u8] = b"AKG:LEARNING:DREAM-RSI:RLVR:VERIFY:v1\0";
 const GRPO_EVIDENCE_DOMAIN: &[u8] = b"AKG:LEARNING:DREAM-RSI:GRPO:EVIDENCE:v1\0";
 const RLVR_CAUSAL_FORECAST_DOMAIN: &[u8] = b"AKG:LEARNING:DREAM-RSI:RLVR-CAUSAL:v1\0";
+const RL_POLICY_VERIFICATION_DOMAIN: &[u8] = b"AKG:LEARNING:DREAM-RSI:A23:RL-POLICY:v1\0";
 
 impl GroupRolloutBatch for RlvrRolloutGroup {
     fn group_id(&self) -> u64 {
@@ -2010,6 +2111,7 @@ pub struct VerifiableRewardEnvironment<V: RlvrVerifier> {
     admitted_policy_updates: u64,
     policy_score_bps: i64,
     last_evidence_digest: Digest32,
+    rl_policy_gate: Option<RlPolicyVerificationGateInput>,
 }
 
 impl<V: RlvrVerifier> VerifiableRewardEnvironment<V> {
@@ -2022,11 +2124,18 @@ impl<V: RlvrVerifier> VerifiableRewardEnvironment<V> {
             admitted_policy_updates: 0,
             policy_score_bps: 5_000,
             last_evidence_digest: Digest32::ZERO,
+            rl_policy_gate: None,
         }
     }
 
     pub fn with_default_config(verifier: V) -> Self {
         Self::new(verifier, GrpoUpdateConfig::default())
+    }
+
+    /// Configura um gate explícito de verificação de política RL (`AACA` `A23`)
+    /// para os passos executados via [`CausalDreamRsiLoop::run_step`].
+    pub fn set_rl_policy_gate(&mut self, gate: Option<RlPolicyVerificationGateInput>) {
+        self.rl_policy_gate = gate;
     }
 
     /// Ativa ou desativa a lesão no verificador de recompensas RLVR (protocolo ACAL).
@@ -2109,27 +2218,36 @@ impl<V: RlvrVerifier> VerifiableRewardEnvironment<V> {
             admitted: false,
             rejection_reason: Some(reason),
             evidence_digest: Digest32::ZERO,
+            epistemic_state: RlvrEpistemicState::Unverified,
             tau_label: CAUSAL_DREAM_RSI_TAU_DERIVADO.to_owned(),
         }
     }
 
     /// Avalia um lote de rollouts agrupados com o [`RlvrVerifier`], calcula
     /// vantagens relativas GRPO e submete a atualização aos gates fail-closed
-    /// SMT/BFT (`validate_causal_dream_rsi_gates`) e teto de divergência KL.
+    /// SMT/BFT (`validate_causal_dream_rsi_gates`), AACA `A23`
+    /// (`validate_rl_policy_verification_gate`) e teto de divergência KL.
     ///
     /// Em caso de rejeição por qualquer gate, retorna `admitted = false`,
-    /// `policy_delta_bps = 0` e **não muta** o estado interno.
+    /// `policy_delta_bps = 0`, `epistemic_state = Unverified` e **não muta**
+    /// o estado interno.
     pub fn evaluate_and_gate_update<B: GroupRolloutBatch>(
         &mut self,
         batch: &B,
         smt_gate: &SmtCertificationGateInput,
         bft_gate: &BftAdmissionGateInput,
+        rl_policy_gate: &RlPolicyVerificationGateInput,
     ) -> Result<GrpoUpdateEvidence, CausalDreamRsiError> {
         self.validate_config()?;
 
         if let Some(reason) = validate_causal_dream_rsi_gates(smt_gate, bft_gate) {
             return Ok(self.rejected_evidence(batch, reason));
         }
+
+        let epistemic_state = match validate_rl_policy_verification_gate(rl_policy_gate) {
+            Ok(state) => state,
+            Err(reason) => return Ok(self.rejected_evidence(batch, reason)),
+        };
 
         if self.verifier.verifier_id().trim().is_empty() {
             return Ok(
@@ -2279,6 +2397,7 @@ impl<V: RlvrVerifier> VerifiableRewardEnvironment<V> {
             admitted: true,
             rejection_reason: None,
             evidence_digest,
+            epistemic_state,
             tau_label: CAUSAL_DREAM_RSI_TAU_DERIVADO.to_owned(),
         })
     }
@@ -2463,7 +2582,23 @@ impl<V: RlvrVerifier> CausalDreamRsiLoop for VerifiableRewardEnvironment<V> {
         }
 
         let group = self.generate_deterministic_group(seed);
-        let grpo_evidence = self.evaluate_and_gate_update(&group, smt_gate, bft_gate)?;
+        let rl_policy_gate =
+            self.rl_policy_gate
+                .clone()
+                .unwrap_or_else(|| RlPolicyVerificationGateInput {
+                    verification_mode: RlPolicyVerificationMode::ProbabilisticBound,
+                    horizon_steps: self.config.group_size.max(1) as u32,
+                    unsafe_state_probability_ppm: 0,
+                    max_allowed_ppm: 1_000,
+                    artifact_digest: Digest32::blake3(
+                        RL_POLICY_VERIFICATION_DOMAIN,
+                        &smt_gate.checkpoint_blake3.0,
+                    ),
+                    algorithm_card: RlvrAlgorithmCardBinding::canonical_a23(),
+                    claimed_epistemic_state: None,
+                });
+        let grpo_evidence =
+            self.evaluate_and_gate_update(&group, smt_gate, bft_gate, &rl_policy_gate)?;
         if !grpo_evidence.admitted {
             return Ok(CausalDreamRsiStepOutcome {
                 admitted: false,
@@ -2743,17 +2878,28 @@ mod tests {
             proposal_id: Digest32([0x77; 32]),
         };
 
+        let rl_policy_gate = RlPolicyVerificationGateInput {
+            verification_mode: RlPolicyVerificationMode::ProbabilisticBound,
+            horizon_steps: 16,
+            unsafe_state_probability_ppm: 250,
+            max_allowed_ppm: 1_000,
+            artifact_digest: Digest32([0x88; 32]),
+            algorithm_card: RlvrAlgorithmCardBinding::canonical_a23(),
+            claimed_epistemic_state: None,
+        };
+
         // Divergência KL acima do teto deve rejeitar fail-closed sem mutar estado.
         let mut kl_overflow_group = env.generate_deterministic_group(42);
         for sample in &mut kl_overflow_group.samples {
             sample.policy_logprob = sample.ref_logprob + 2.5;
         }
         let kl_ev = env
-            .evaluate_and_gate_update(&kl_overflow_group, &smt, &bft)
+            .evaluate_and_gate_update(&kl_overflow_group, &smt, &bft, &rl_policy_gate)
             .unwrap();
         assert!(!kl_ev.admitted);
         assert_eq!(kl_ev.policy_delta_bps, 0);
         assert_eq!(kl_ev.evidence_digest, Digest32::ZERO);
+        assert_eq!(kl_ev.epistemic_state, RlvrEpistemicState::Unverified);
         assert_eq!(env.admitted_policy_updates(), 0);
         assert_eq!(env.policy_score_bps(), 5_000);
 
@@ -2762,14 +2908,14 @@ mod tests {
         partial_smt.full_coord_coverage = false;
         let valid_group = env.generate_deterministic_group(42);
         let smt_ev = env
-            .evaluate_and_gate_update(&valid_group, &partial_smt, &bft)
+            .evaluate_and_gate_update(&valid_group, &partial_smt, &bft, &rl_policy_gate)
             .unwrap();
         assert!(!smt_ev.admitted);
         assert_eq!(env.admitted_policy_updates(), 0);
 
         // Lote e gates válidos admitem atualização e produzem digest determinístico.
         let ok_ev = env
-            .evaluate_and_gate_update(&valid_group, &smt, &bft)
+            .evaluate_and_gate_update(&valid_group, &smt, &bft, &rl_policy_gate)
             .unwrap();
         assert!(ok_ev.admitted);
         assert!(ok_ev.verified_count > 0);

@@ -6,10 +6,12 @@ pub mod dream_rsi;
 
 pub use dream_rsi::{
     compute_grpo_group_advantages, evaluate_causal_dream_rsi_ablation,
-    validate_causal_dream_rsi_gates, BftAdmissionGateInput, CausalDreamRsiAblationReport,
-    CausalDreamRsiConfig, CausalDreamRsiError, CausalDreamRsiLoop, CausalDreamRsiStepOutcome,
-    DeterministicCausalDreamRsiLoop, ExactMatchRlvrVerifier, GroupRolloutBatch, GrpoUpdateConfig,
-    GrpoUpdateEvidence, RegimeSummaryStats, RlvrRolloutGroup, RlvrVerificationResult, RlvrVerifier,
+    validate_causal_dream_rsi_gates, validate_rl_policy_verification_gate, BftAdmissionGateInput,
+    CausalDreamRsiAblationReport, CausalDreamRsiConfig, CausalDreamRsiError, CausalDreamRsiLoop,
+    CausalDreamRsiStepOutcome, DeterministicCausalDreamRsiLoop, ExactMatchRlvrVerifier,
+    GroupRolloutBatch, GrpoUpdateConfig, GrpoUpdateEvidence, RegimeSummaryStats,
+    RlPolicyVerificationGateInput, RlPolicyVerificationMode, RlvrAlgorithmCardBinding,
+    RlvrEpistemicState, RlvrRolloutGroup, RlvrVerificationResult, RlvrVerifier,
     RlvrVerifierAblationReport, RolloutSample, SmtCertificationGateInput,
     VerifiableRewardEnvironment, CANONICAL_CAUSAL_DREAM_RSI_SEEDS, CAUSAL_DREAM_RSI_TAU_DERIVADO,
     MIN_CAUSAL_DREAM_RSI_SEEDS,
