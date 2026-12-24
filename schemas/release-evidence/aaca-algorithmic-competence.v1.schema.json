@@ -203,7 +203,7 @@
       "if": {
         "properties": {
           "epistemic_state": {
-            "const": "FORMALLY_VERIFIED"
+            "enum": ["FORMALLY_VERIFIED", "PRODUCTION_CONTAINED"]
           }
         },
         "required": ["epistemic_state"]

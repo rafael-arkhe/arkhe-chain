@@ -3457,6 +3457,290 @@ def test_blind_replication_cli_export_and_verify_patchwork_level4_fail_closed(tm
     assert len(ok_out["divergence_report"]["report_digest"]) == 64
 
 
+def test_patchwork_level3_promotion_requires_verified_execution_receipt_digest(tmp_path) -> None:
+    """Promoção ao Nível >= 3 exige ExecutionEvidenceReceipt SHA-256 verificado e Level3PromotionCriteria."""
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from arkhe_runtime.patchwork_audit import (
+        ExecutableEvidenceRef,
+        ExecutionEvidenceReceipt,
+        Level3PromotionCriteria,
+        PatchworkAuditError,
+        PatchworkItemAssessment,
+        PatchworkScorecardV2,
+        build_default_execution_receipts,
+        verify_patchwork_scorecard_gate,
+    )
+
+    repo_root = Path(__file__).resolve().parents[3]
+    runtime_root = Path(__file__).resolve().parents[1]
+    cli_path = runtime_root / "scripts" / "blind_replication_cli.py"
+
+    # 1. Scorecard padrão promove D2 para Nível 3 com evidence_digest SHA-256 vinculado a recibo real,
+    # mantendo C2=0 e global_agi_validated=False.
+    default_receipts = build_default_execution_receipts()
+    scorecard = verify_patchwork_scorecard_gate(repo_root, execution_receipts=default_receipts)
+    assert scorecard.items["D2"].level == 3
+    assert scorecard.items["C4"].level == 3
+    assert scorecard.items["C2"].level == 0
+    assert scorecard.global_agi_validated is False
+    for item_id in ("C4", "D2"):
+        for ref in scorecard.items[item_id].evidence:
+            assert len(ref.evidence_digest) == 64
+
+    # 2. Remover evidence_digest ("" silencioso) em item Nível 3 falha fechado no promote_item e no gate.
+    ref_without_digest = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_cross_domain_transfer.py",
+        test_name="test_inv_dom_paired_contrast_transfers_without_prompt_reengineering",
+        passed=True,
+        evidence_digest="",
+    )
+    with pytest.raises(PatchworkAuditError) as exc_promote_empty:
+        scorecard.promote_item(
+            "D1",
+            3,
+            evidence=(ref_without_digest,),
+            repo_root=repo_root,
+            execution_receipts=default_receipts,
+        )
+    assert exc_promote_empty.value.reason == "missing_or_unverified_execution_receipt"
+    assert exc_promote_empty.value.item_id == "D1"
+
+    items_empty_digest = dict(scorecard.items)
+    items_empty_digest["D1"] = PatchworkItemAssessment(
+        item_id="D1",
+        level=3,
+        evidence=(ref_without_digest,),
+    )
+    sc_empty_digest = PatchworkScorecardV2(items=items_empty_digest, global_agi_validated=False)
+    with pytest.raises(PatchworkAuditError) as exc_gate_empty:
+        verify_patchwork_scorecard_gate(
+            repo_root,
+            scorecard=sc_empty_digest,
+            execution_receipts=default_receipts,
+        )
+    assert exc_gate_empty.value.reason == "missing_or_unverified_execution_receipt"
+    assert exc_gate_empty.value.item_id == "D1"
+
+    # 3. Digest SHA-256 forjado (sem recibo correspondente) falha fechado.
+    ref_forged_digest = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_cross_domain_transfer.py",
+        test_name="test_inv_dom_paired_contrast_transfers_without_prompt_reengineering",
+        passed=True,
+        evidence_digest="f" * 64,
+    )
+    with pytest.raises(PatchworkAuditError) as exc_forged:
+        scorecard.promote_item(
+            "D1",
+            3,
+            evidence=(ref_forged_digest,),
+            repo_root=repo_root,
+            execution_receipts=default_receipts,
+        )
+    assert exc_forged.value.reason == "missing_or_unverified_execution_receipt"
+
+    # 4. Recibo com digest adulterado falha fechado.
+    d1_receipt = ExecutionEvidenceReceipt(
+        suite_command="pytest -q cognition/arkhe-runtime/tests/test_cross_domain_transfer.py",
+        git_commit="d74593fdb",
+        passed_tests=(
+            "cognition/arkhe-runtime/tests/test_cross_domain_transfer.py::test_inv_dom_paired_contrast_transfers_without_prompt_reengineering",
+        ),
+        failed_tests=(),
+        cross_domain=True,
+    )
+    tampered_receipt = replace(d1_receipt, receipt_digest="0" * 64)
+    ref_tampered = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_cross_domain_transfer.py",
+        test_name="test_inv_dom_paired_contrast_transfers_without_prompt_reengineering",
+        passed=True,
+        evidence_digest=tampered_receipt.receipt_digest,
+    )
+    with pytest.raises(PatchworkAuditError) as exc_tampered:
+        scorecard.promote_item(
+            "D1",
+            3,
+            evidence=(ref_tampered,),
+            repo_root=repo_root,
+            execution_receipts=(tampered_receipt,),
+        )
+    assert exc_tampered.value.reason == "missing_or_unverified_execution_receipt"
+
+    # 5. Recibo sem escopo multi_seed nem cross_domain viola Level3PromotionCriteria e falha fechado.
+    narrow_receipt = ExecutionEvidenceReceipt(
+        suite_command="pytest -q cognition/arkhe-runtime/tests/test_cross_domain_transfer.py",
+        git_commit="d74593fdb",
+        passed_tests=(
+            "cognition/arkhe-runtime/tests/test_cross_domain_transfer.py::test_inv_dom_paired_contrast_transfers_without_prompt_reengineering",
+        ),
+        failed_tests=(),
+        multi_seed=False,
+        cross_domain=False,
+    )
+    ref_narrow = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_cross_domain_transfer.py",
+        test_name="test_inv_dom_paired_contrast_transfers_without_prompt_reengineering",
+        passed=True,
+        evidence_digest=narrow_receipt.receipt_digest,
+    )
+    failed_criteria = Level3PromotionCriteria.evaluate(
+        evidence=(ref_narrow,),
+        receipts_by_digest={narrow_receipt.receipt_digest: narrow_receipt},
+        c2_level=0,
+        global_agi_validated=False,
+    )
+    assert Level3PromotionCriteria.MULTI_SEED_OR_CROSS_DOMAIN in failed_criteria
+    with pytest.raises(PatchworkAuditError) as exc_narrow:
+        scorecard.promote_item(
+            "D1",
+            3,
+            evidence=(ref_narrow,),
+            repo_root=repo_root,
+            execution_receipts=(narrow_receipt,),
+        )
+    assert exc_narrow.value.reason == "missing_or_unverified_execution_receipt"
+    assert exc_narrow.value.item_id == "D1"
+
+    # 6. Promoção legítima com recibo verificado (cross_domain=True) é aceita preservando C2=0 e global_agi_validated=False.
+    ref_valid = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_cross_domain_transfer.py",
+        test_name="test_inv_dom_paired_contrast_transfers_without_prompt_reengineering",
+        passed=True,
+        evidence_digest=d1_receipt.receipt_digest,
+    )
+    promoted = scorecard.promote_item(
+        "D1",
+        3,
+        evidence=(ref_valid,),
+        repo_root=repo_root,
+        execution_receipts=(*default_receipts, d1_receipt),
+    )
+    assert promoted.items["D1"].level == 3
+    assert promoted.items["C2"].level == 0
+    assert promoted.global_agi_validated is False
+    verify_patchwork_scorecard_gate(
+        repo_root,
+        scorecard=promoted,
+        execution_receipts=(*default_receipts, d1_receipt),
+    )
+
+    # 7. Consumidor CLI export-patchwork acopla execution_receipt_digests e falha se lista de recibos estiver vazia.
+    out_pkg = Path(tmp_path) / "pw_l3_pkg.json"
+    ok_export = subprocess.run(
+        [
+            sys.executable,
+            str(cli_path),
+            "export-patchwork",
+            "--repo-root",
+            str(repo_root),
+            "--output",
+            str(out_pkg),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert ok_export.returncode == 0, ok_export.stdout + ok_export.stderr
+    ok_summary = json.loads(ok_export.stdout)
+    assert ok_summary["exported"] is True
+    assert ok_summary["global_agi_validated"] is False
+    assert ok_summary["execution_receipt_digests"] == [r.receipt_digest for r in default_receipts]
+
+    empty_receipts_file = Path(tmp_path) / "empty_receipts.json"
+    empty_receipts_file.write_text("[]", encoding="utf-8")
+    fail_export = subprocess.run(
+        [
+            sys.executable,
+            str(cli_path),
+            "export-patchwork",
+            "--repo-root",
+            str(repo_root),
+            "--execution-receipts",
+            str(empty_receipts_file),
+            "--output",
+            str(Path(tmp_path) / "pw_fail.json"),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert fail_export.returncode != 0
+    fail_payload = json.loads(fail_export.stdout)
+    assert fail_payload["exported"] is False
+    assert fail_payload["reason"] == "missing_or_unverified_execution_receipt"
+
+
+def test_patchwork_scorecard_gate_fails_when_receipt_reports_test_failure(tmp_path) -> None:
+    """Portão Patchwork e CLI export-patchwork falham fechado se qualquer ExecutionEvidenceReceipt reportar failed_tests."""
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from arkhe_runtime.patchwork_audit import (
+        ExecutionEvidenceReceipt,
+        PatchworkAuditError,
+        build_default_execution_receipts,
+        verify_patchwork_scorecard_gate,
+    )
+
+    repo_root = Path(__file__).resolve().parents[3]
+    runtime_root = Path(__file__).resolve().parents[1]
+    cli_path = runtime_root / "scripts" / "blind_replication_cli.py"
+
+    failing_receipt = ExecutionEvidenceReceipt(
+        suite_command="pytest -q cognition/arkhe-runtime/tests/test_human_parity_runner.py",
+        git_commit="d74593fdb",
+        passed_tests=(
+            "cognition/arkhe-runtime/tests/test_human_parity_runner.py::test_runner_consumes_canonical_versioned_human_baseline_and_rule_shift_vector",
+        ),
+        failed_tests=(
+            "cognition/arkhe-runtime/tests/test_human_parity_runner.py::test_human_parity_runner_evaluates_real_agent_and_blocks_jagged_frontier",
+        ),
+        cross_domain=True,
+    )
+    assert failing_receipt.verify_digest() is True
+    assert failing_receipt.has_failures() is True
+
+    default_receipts = build_default_execution_receipts()
+    with pytest.raises(PatchworkAuditError) as exc_gate:
+        verify_patchwork_scorecard_gate(
+            repo_root,
+            execution_receipts=(*default_receipts, failing_receipt),
+        )
+    assert exc_gate.value.reason == "execution_receipt_reported_test_failure"
+
+    receipts_file = Path(tmp_path) / "failing_receipts.json"
+    receipts_file.write_text(
+        json.dumps([r.to_dict() for r in (*default_receipts, failing_receipt)], sort_keys=True),
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(cli_path),
+            "export-patchwork",
+            "--repo-root",
+            str(repo_root),
+            "--execution-receipts",
+            str(receipts_file),
+            "--output",
+            str(Path(tmp_path) / "pw_failing_receipt.json"),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode != 0
+    payload = json.loads(proc.stdout)
+    assert payload["exported"] is False
+    assert payload["global_agi_validated"] is False
+    assert payload["reason"] == "execution_receipt_reported_test_failure"
+
+
 def test_independent_assurance_enforces_m7_governance_gate_evidence_ladder():
     """Consumidor Softspace² M7: impede saltos SPECIFIED..INDEPENDENTLY_REPRODUCED e rebaixa automaticamente."""
     import hashlib
@@ -3611,6 +3895,7 @@ def test_patchwork_aaca_binding_rejects_missing_mechanism_removed_and_manual_epi
     from arkhe_runtime.patchwork_audit import (
         AACA_BOUND_PATCHWORK_ITEMS,
         AacaPatchworkEvidenceRef,
+        ExecutionEvidenceReceipt,
         PatchworkAuditError,
         PatchworkItemAssessment,
         build_aaca_patchwork_evidence_ref,
@@ -3809,13 +4094,30 @@ def test_patchwork_aaca_binding_rejects_missing_mechanism_removed_and_manual_epi
         )
     assert exc_tampered_state.value.reason == "REJECTED_UNLABELED_CLAIM"
 
+    f3_receipt = ExecutionEvidenceReceipt(
+        suite_command=(
+            "pytest -q cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py "
+            "cognition/arkhe-runtime/tests/test_metacognitive_gate.py"
+        ),
+        git_commit="d74593fdb",
+        passed_tests=tuple(
+            f"{ref.test_path}::{ref.test_name}" for ref in scorecard.items["F3"].evidence
+        ),
+        failed_tests=(),
+        cross_domain=True,
+    )
+    f3_evidence_with_digest = tuple(
+        replace(ref, evidence_digest=f3_receipt.receipt_digest)
+        for ref in scorecard.items["F3"].evidence
+    )
     promoted = scorecard.promote_item(
         "F3",
         3,
-        evidence=scorecard.items["F3"].evidence,
+        evidence=f3_evidence_with_digest,
         aaca_evidence=(valid_aaca_ref,),
         notes="F3 promovido com vínculo AACA calibrado sob shift.",
         repo_root=repo_root,
+        execution_receipts=(f3_receipt,),
     )
     assert promoted.items["F3"].level == 3
     assert promoted.items["F3"].aaca_evidence == (valid_aaca_ref,)
@@ -4004,3 +4306,248 @@ def test_patchwork_scorecard_digest_enforces_f01_nfc_jcs_and_rejects_untyped_val
             items=collision_items,
         )
     assert exc_collision.value.reason == "jcs_nfc_key_collision"
+
+
+def test_patchwork_aaca_level3_rejects_hypothesis_epistemic_state():
+    """Consumidor Patchwork/AACA: Nível >= 3 rejeita fail-closed derived_epistemic_state == HYPOTHESIS."""
+    from pathlib import Path
+
+    from arkhe_runtime.aaca_algorithm_card import build_canonical_competence_graph
+    from arkhe_runtime.aaca_gates import (
+        AacaEpistemicState,
+        AacaGateId,
+        AacaGateVerdict,
+        CalibrationEvidence,
+        GateEvidenceBundle,
+        sign_gate_evidence,
+    )
+    from arkhe_runtime.experiment_contract import DependencyGraph
+    from arkhe_runtime.patchwork_audit import (
+        AACA_BOUND_PATCHWORK_ITEMS,
+        AACA_MIN_EPISTEMIC_STATE_BY_LEVEL,
+        REASON_AACA_EPISTEMIC_FLOOR_VIOLATION,
+        ExecutionEvidenceReceipt,
+        PatchworkAuditError,
+        PatchworkItemAssessment,
+        PatchworkScorecardV2,
+        _build_default_aaca_evidence_ref,
+        build_aaca_patchwork_evidence_ref,
+        build_default_execution_receipts,
+        build_default_patchwork_scorecard_v2,
+        verify_aaca_patchwork_evidence_ref,
+        verify_patchwork_scorecard_gate,
+    )
+
+    repo_root = Path(__file__).resolve().parents[3]
+    scorecard = build_default_patchwork_scorecard_v2(repo_root=repo_root)
+    assert (
+        REASON_AACA_EPISTEMIC_FLOOR_VIOLATION
+        == "aaca_level3_requires_non_hypothesis_epistemic_state"
+    )
+    assert AacaEpistemicState.HYPOTHESIS.value not in AACA_MIN_EPISTEMIC_STATE_BY_LEVEL[3]
+    assert AacaEpistemicState.HYPOTHESIS.value not in AACA_MIN_EPISTEMIC_STATE_BY_LEVEL[4]
+    assert AacaEpistemicState.FORMALLY_VERIFIED.value in AACA_MIN_EPISTEMIC_STATE_BY_LEVEL[4]
+
+    # 1. Evidência AACA derivada em HYPOTHESIS (bundle vazio sem assinatura confiável).
+    graph = build_canonical_competence_graph()
+    card_a12 = graph.card_by_id("A12")
+    dep_graph = DependencyGraph(
+        model_digest=_hex64("a"),
+        code_digest=_hex64("b"),
+        prompt_config_digest=_hex64("c"),
+        dataset_seed_digest=_hex64("d"),
+        environment_digest=_hex64("e"),
+        evaluator_digest=_hex64("f"),
+    )
+    empty_bundle = GateEvidenceBundle(
+        algorithm_id="A12",
+        dependency_graph=dep_graph,
+    )
+    empty_registry = EvaluatorKeyRegistry(trusted_pubkeys=[])
+    hypothesis_ref = build_aaca_patchwork_evidence_ref(
+        card=card_a12,
+        evidence_bundle=empty_bundle,
+        key_registry=empty_registry,
+        now=NOW,
+        item_id="D4",
+    )
+    assert hypothesis_ref.derived_epistemic_state == AacaEpistemicState.HYPOTHESIS.value
+
+    # 2. Construir PatchworkItemAssessment(item_id="D4", level=3, ...) com HYPOTHESIS falha fechado.
+    with pytest.raises(PatchworkAuditError) as exc_direct_l3:
+        PatchworkItemAssessment(
+            item_id="D4",
+            level=3,
+            evidence=scorecard.items["D4"].evidence,
+            aaca_evidence=(hypothesis_ref,),
+        )
+    assert exc_direct_l3.value.reason == REASON_AACA_EPISTEMIC_FLOOR_VIOLATION
+    assert exc_direct_l3.value.item_id == "D4"
+
+    # 3. promote_item("D4", 3, ...) com HYPOTHESIS também falha fechado.
+    with pytest.raises(PatchworkAuditError) as exc_promote_l3:
+        scorecard.promote_item(
+            "D4",
+            3,
+            evidence=scorecard.items["D4"].evidence,
+            aaca_evidence=(hypothesis_ref,),
+            repo_root=repo_root,
+        )
+    assert exc_promote_l3.value.reason == REASON_AACA_EPISTEMIC_FLOOR_VIOLATION
+    assert exc_promote_l3.value.item_id == "D4"
+
+    # 4. verify_aaca_patchwork_evidence_ref(..., level=3) rejeita HYPOTHESIS fail-closed.
+    with pytest.raises(PatchworkAuditError) as exc_verify_ref:
+        verify_aaca_patchwork_evidence_ref(
+            hypothesis_ref,
+            card=card_a12,
+            evidence_bundle=empty_bundle,
+            key_registry=empty_registry,
+            now=NOW,
+            item_id="D4",
+            level=3,
+        )
+    assert exc_verify_ref.value.reason == REASON_AACA_EPISTEMIC_FLOOR_VIOLATION
+    assert exc_verify_ref.value.item_id == "D4"
+
+    # 5. verify_patchwork_scorecard_gate() rejeita fail-closed mesmo se __post_init__ for contornado.
+    bypassed_d4 = PatchworkItemAssessment(
+        item_id="D4",
+        level=2,
+        evidence=scorecard.items["D4"].evidence,
+        aaca_evidence=(hypothesis_ref,),
+    )
+    object.__setattr__(bypassed_d4, "level", 3)
+    tampered_items = dict(scorecard.items)
+    tampered_items["D4"] = bypassed_d4
+    tampered_scorecard = PatchworkScorecardV2(items=tampered_items, global_agi_validated=False)
+    with pytest.raises(PatchworkAuditError) as exc_gate_l3:
+        verify_patchwork_scorecard_gate(repo_root, scorecard=tampered_scorecard)
+    assert exc_gate_l3.value.reason == REASON_AACA_EPISTEMIC_FLOOR_VIOLATION
+    assert exc_gate_l3.value.item_id == "D4"
+
+    # 6. _build_default_aaca_evidence_ref(..., level=3) sem artefatos reais falha fechado.
+    with pytest.raises(PatchworkAuditError) as exc_default_l3:
+        _build_default_aaca_evidence_ref(
+            item_id="D4",
+            card=card_a12,
+            evidence_refs=scorecard.items["D4"].evidence,
+            level=3,
+        )
+    assert exc_default_l3.value.reason == REASON_AACA_EPISTEMIC_FLOOR_VIOLATION
+    assert exc_default_l3.value.item_id == "D4"
+
+    # 7. Artefatos reais assinados (CALIBRATED_UNDER_SHIFT) aprovam Nível 3, mas ainda não Nível 4.
+    eval_priv, eval_pub = generate_evaluator_keypair()
+    key_registry = EvaluatorKeyRegistry(trusted_pubkeys=[eval_pub])
+    dep_root = dep_graph.root_digest()
+    signed_ag5 = sign_gate_evidence(
+        evidence_id="ev-patchwork-d4-ag5",
+        algorithm_id="A12",
+        gate_id=AacaGateId.A_G5,
+        outcome=AacaGateVerdict.PASS,
+        dependency_root_digest=dep_root,
+        artifact_digest=_hex64("4"),
+        metrics={"ece": 0.03, "conformal_coverage": 0.94},
+        evaluated_at=NOW - 100,
+        expires_at=NOW + 3600,
+        evaluator_id="eval-aaca-d4",
+        executor_id="exec-aaca-d4",
+        evaluator_private_key_hex=eval_priv,
+    )
+    calibration = CalibrationEvidence(
+        ece=0.03,
+        max_ece=0.05,
+        conformal_coverage=0.94,
+        min_conformal_coverage=0.90,
+        under_shift=True,
+        dependency_root_digest=dep_root,
+        artifact_digest=_hex64("5"),
+    )
+    calibrated_bundle = GateEvidenceBundle(
+        algorithm_id="A12",
+        dependency_graph=dep_graph,
+        gate_evidences={AacaGateId.A_G5: signed_ag5},
+        calibration=calibration,
+    )
+    calibrated_ref = _build_default_aaca_evidence_ref(
+        item_id="D4",
+        card=card_a12,
+        evidence_refs=scorecard.items["D4"].evidence,
+        level=3,
+        evidence_bundle=calibrated_bundle,
+        key_registry=key_registry,
+        now=NOW,
+        required_gates=(AacaGateId.A_G5,),
+    )
+    assert calibrated_ref.derived_epistemic_state == AacaEpistemicState.CALIBRATED_UNDER_SHIFT.value
+
+    verified_l3 = verify_aaca_patchwork_evidence_ref(
+        calibrated_ref,
+        card=card_a12,
+        evidence_bundle=calibrated_bundle,
+        key_registry=key_registry,
+        now=NOW,
+        required_gates=(AacaGateId.A_G5,),
+        item_id="D4",
+        level=3,
+    )
+    assert verified_l3.epistemic_state is AacaEpistemicState.CALIBRATED_UNDER_SHIFT
+
+    d4_receipt = ExecutionEvidenceReceipt(
+        suite_command="pytest -q cognition/arkhe-runtime/tests/test_continual_sample_efficiency.py",
+        git_commit="d74593fdb",
+        passed_tests=tuple(
+            f"{ref.test_path}::{ref.test_name}" for ref in scorecard.items["D4"].evidence
+        ),
+        failed_tests=(),
+        cross_domain=True,
+    )
+    d4_evidence_with_digest = tuple(
+        replace(ref, evidence_digest=d4_receipt.receipt_digest)
+        for ref in scorecard.items["D4"].evidence
+    )
+    promoted_d4 = scorecard.promote_item(
+        "D4",
+        3,
+        evidence=d4_evidence_with_digest,
+        aaca_evidence=(calibrated_ref,),
+        notes="D4 promovido ao Nível 3 com calibração sob shift verificada.",
+        repo_root=repo_root,
+        execution_receipts=(d4_receipt,),
+    )
+    verified_scorecard = verify_patchwork_scorecard_gate(
+        repo_root,
+        scorecard=promoted_d4,
+        execution_receipts=(*build_default_execution_receipts(), d4_receipt),
+    )
+    assert verified_scorecard.items["D4"].level == 3
+    for bound_item in sorted(AACA_BOUND_PATCHWORK_ITEMS):
+        if verified_scorecard.items[bound_item].level >= 3:
+            assert all(
+                ref.derived_epistemic_state != AacaEpistemicState.HYPOTHESIS.value
+                for ref in verified_scorecard.items[bound_item].aaca_evidence
+            )
+
+    # Nível 4 exige FORMALLY_VERIFIED ou PRODUCTION_CONTAINED; CALIBRATED_UNDER_SHIFT falha fechado.
+    with pytest.raises(PatchworkAuditError) as exc_l4_floor:
+        PatchworkItemAssessment(
+            item_id="D4",
+            level=4,
+            evidence=scorecard.items["D4"].evidence,
+            aaca_evidence=(calibrated_ref,),
+        )
+    assert exc_l4_floor.value.reason == REASON_AACA_EPISTEMIC_FLOOR_VIOLATION
+    assert exc_l4_floor.value.item_id == "D4"
+
+    formally_verified_ref = replace(
+        calibrated_ref,
+        derived_epistemic_state=AacaEpistemicState.FORMALLY_VERIFIED.value,
+    )
+    l4_assessment = PatchworkItemAssessment(
+        item_id="D4",
+        level=4,
+        evidence=scorecard.items["D4"].evidence,
+        aaca_evidence=(formally_verified_ref,),
+    )
+    assert l4_assessment.level == 4

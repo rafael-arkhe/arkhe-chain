@@ -144,7 +144,83 @@ export function appendEvent(actor, action, documentId, details = {}) {
   db().prepare('INSERT INTO events(value,previous,hash) VALUES(?,?,?)').run(value, previous, hash);
 }
 const GENESIS_HASH = '0'.repeat(64);
-const auditWatermarks = new WeakMap();
+const ALLOWED_HASH_CHAIN_TARGETS = Object.freeze({
+  events: 'value',
+  gov_events: 'payload',
+});
+
+/**
+ * Contrato de fábrica para verificadores incrementais de integridade de cadeia
+ * de hashes por watermark em tabelas append-only permitidas (`events`, `gov_events`).
+ *
+ * @param {{ table: 'events' | 'gov_events', payloadColumn: 'value' | 'payload', genesisHash?: string, hashFn?: (input: string) => string }} options
+ * @returns {(connection?: import('node:sqlite').DatabaseSync) => boolean}
+ */
+export function createHashChainIntegrityChecker({
+  table,
+  payloadColumn,
+  genesisHash = GENESIS_HASH,
+  hashFn = digest,
+} = {}) {
+  if (typeof table !== 'string' || !Object.hasOwn(ALLOWED_HASH_CHAIN_TARGETS, table)) {
+    throw new RangeError(`Tabela de cadeia de hashes não permitida: ${String(table)}`);
+  }
+  if (typeof payloadColumn !== 'string' || ALLOWED_HASH_CHAIN_TARGETS[table] !== payloadColumn) {
+    throw new RangeError(`Coluna de payload inválida para ${table}: ${String(payloadColumn)}`);
+  }
+  if (typeof genesisHash !== 'string' || genesisHash.length === 0) {
+    throw new TypeError('genesisHash deve ser uma string não vazia.');
+  }
+  if (typeof hashFn !== 'function') {
+    throw new TypeError('hashFn deve ser uma função.');
+  }
+  const watermarks = new WeakMap();
+  const statsSql = `SELECT COUNT(*) AS count, COALESCE(MAX(seq), 0) AS maxSeq FROM ${table}`;
+  const rowsSql = `SELECT seq, previous, ${payloadColumn} AS payload, hash FROM ${table} WHERE seq > ? ORDER BY seq`;
+
+  return function checkHashChainIntegrity(connection = db()) {
+    const stats = connection.prepare(statsSql).get();
+    const cached = watermarks.get(connection);
+    let startSeq = 0;
+    let checkedCount = 0;
+    let previous = genesisHash;
+    const canResume = Boolean(cached && cached.valid && stats.count >= cached.count && stats.maxSeq >= cached.seq);
+    if (canResume) {
+      if (stats.count === cached.count && stats.maxSeq === cached.seq) return true;
+      startSeq = cached.seq;
+      checkedCount = cached.count;
+      previous = cached.hash;
+    } else if (cached && !connection.isTransaction) {
+      watermarks.delete(connection);
+    }
+    let rows = connection.prepare(rowsSql).all(startSeq);
+    if (canResume && rows.length !== stats.count - checkedCount) {
+      startSeq = 0;
+      checkedCount = 0;
+      previous = genesisHash;
+      if (!connection.isTransaction) watermarks.delete(connection);
+      rows = connection.prepare(rowsSql).all(0);
+    }
+    let lastSeq = startSeq;
+    for (const row of rows) {
+      if (row.previous !== previous || hashFn(previous + '\n' + row.payload) !== row.hash) {
+        if (!connection.isTransaction) watermarks.delete(connection);
+        return false;
+      }
+      previous = row.hash;
+      lastSeq = row.seq;
+    }
+    if (!connection.isTransaction) {
+      watermarks.set(connection, { seq: lastSeq, count: stats.count, hash: previous, valid: true });
+    }
+    return true;
+  };
+}
+const checkEventsIntegrity = createHashChainIntegrityChecker({
+  table: 'events',
+  payloadColumn: 'value',
+  genesisHash: GENESIS_HASH,
+});
 const DOCUMENT_PREVIEW_SELECT = `SELECT
   json_extract(value, '$.id') AS id,
   json_extract(value, '$.revision') AS revision,
@@ -441,40 +517,5 @@ export function* iterateEvents(filters = {}, chunkSize = 500) {
   }
 }
 export function auditIntegrity() {
-  const connection = db();
-  const stats = connection.prepare('SELECT COUNT(*) AS count, COALESCE(MAX(seq), 0) AS maxSeq FROM events').get();
-  const cached = auditWatermarks.get(connection);
-  let startSeq = 0;
-  let checkedCount = 0;
-  let previous = GENESIS_HASH;
-  const canResume = Boolean(cached && cached.valid && stats.count >= cached.count && stats.maxSeq >= cached.seq);
-  if (canResume) {
-    if (stats.count === cached.count && stats.maxSeq === cached.seq) return true;
-    startSeq = cached.seq;
-    checkedCount = cached.count;
-    previous = cached.hash;
-  } else if (cached && !connection.isTransaction) {
-    auditWatermarks.delete(connection);
-  }
-  let rows = connection.prepare('SELECT seq, previous, value, hash FROM events WHERE seq > ? ORDER BY seq').all(startSeq);
-  if (canResume && rows.length !== stats.count - checkedCount) {
-    startSeq = 0;
-    checkedCount = 0;
-    previous = GENESIS_HASH;
-    if (!connection.isTransaction) auditWatermarks.delete(connection);
-    rows = connection.prepare('SELECT seq, previous, value, hash FROM events WHERE seq > ? ORDER BY seq').all(0);
-  }
-  let lastSeq = startSeq;
-  for (const row of rows) {
-    if (row.previous !== previous || digest(previous + '\n' + row.value) !== row.hash) {
-      if (!connection.isTransaction) auditWatermarks.delete(connection);
-      return false;
-    }
-    previous = row.hash;
-    lastSeq = row.seq;
-  }
-  if (!connection.isTransaction) {
-    auditWatermarks.set(connection, { seq: lastSeq, count: stats.count, hash: previous, valid: true });
-  }
-  return true;
+  return checkEventsIntegrity();
 }
