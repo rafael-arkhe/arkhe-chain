@@ -1874,6 +1874,7 @@ def _make_full_agi_preconditions() -> TransitionGatePreconditions:
         evidence_digests=digests,
         evidence_source="verified_external_probe",
         aaca_evidence=_make_full_aaca_transition_evidence(),
+        go_no_go_snapshot=_make_full_precondition_snapshot(),
     )
 
 
@@ -3508,4 +3509,3 @@ def test_agi_to_asi_transition_gate_requires_go_no_go_snapshot_fail_closed() -> 
         now_unix_secs=float(NOW + 10),
         require_non_shadow=True,
     )
-
