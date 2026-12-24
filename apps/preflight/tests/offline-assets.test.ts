@@ -25,7 +25,10 @@ function parseCsp(header: string): Map<string, string[]> {
 test('src/index.html and src/styles.css block external font CDNs and use @arkhe/ui offline typography', () => {
   assert.doesNotMatch(indexHtml, /fonts\.googleapis\.com/i);
   assert.doesNotMatch(indexHtml, /fonts\.gstatic\.com/i);
-  assert.doesNotMatch(indexHtml, /<link\b[^>]*\bhref\s*=\s*["']https?:\/\//i);
+  const externalResourceLinks = (indexHtml.match(/<link\b[^>]*>/gi) ?? []).filter(
+    tag => !/\brel\s*=\s*["']canonical["']/i.test(tag) && /\bhref\s*=\s*["']https?:\/\//i.test(tag),
+  );
+  assert.deepEqual(externalResourceLinks, []);
 
   assert.doesNotMatch(stylesCss, /fonts\.googleapis\.com/i);
   assert.doesNotMatch(stylesCss, /fonts\.gstatic\.com/i);

@@ -64,34 +64,60 @@ export function generateMusicalWav(theme: 'vivaldi' | 'richter'): Uint8Array {
   ];
 
   const notes = theme === 'vivaldi' ? vivaldiNotes : richterNotes;
+  const pcmSamples = new Int16Array(buffer, 44, numSamples);
+  const attackSamples = sampleRate * 0.05;
+  const invAttackSamples = 1 / attackSamples;
+  const releaseSamples = sampleRate * 0.08;
+  const invReleaseSamples = 1 / releaseSamples;
+  const isVivaldi = theme === 'vivaldi';
 
   let sampleOffset = 0;
   for (const note of notes) {
     const noteSamples = Math.floor(sampleRate * note.dur);
-    for (let i = 0; i < noteSamples && sampleOffset < numSamples; i++) {
-      const t = i / sampleRate;
-      // Envelope: attack & decay
-      const attack = Math.min(1.0, i / (sampleRate * 0.05));
-      const release = Math.min(1.0, (noteSamples - i) / (sampleRate * 0.08));
-      const env = Math.max(0, attack * release);
+    const omega = (2 * Math.PI * note.freq) / sampleRate;
+    const cosStep = Math.cos(omega);
+    const sinStep = Math.sin(omega);
+    let sinT = 0;
+    let cosT = 1;
 
-      // Synthesis: fundamental + overtone harmonic richness
-      let sampleVal = 0;
-      if (theme === 'vivaldi') {
+    // For Richter theme we also need the sub-octave (omega / 2)
+    const halfOmega = omega * 0.5;
+    const cosHalfStep = isVivaldi ? 1 : Math.cos(halfOmega);
+    const sinHalfStep = isVivaldi ? 0 : Math.sin(halfOmega);
+    let sinHalfT = 0;
+    let cosHalfT = 1;
+
+    const limit = Math.min(noteSamples, numSamples - sampleOffset);
+    for (let i = 0; i < limit; i++) {
+      // Envelope: attack & decay
+      const attack = i < attackSamples ? i * invAttackSamples : 1.0;
+      const rem = noteSamples - i;
+      const release = rem < releaseSamples ? rem * invReleaseSamples : 1.0;
+      const env = attack * release;
+
+      // Exact Chebyshev identities: sin(2x) = 2*sin(x)*cos(x), sin(3x) = sin(x)*(3 - 4*sin(x)^2)
+      const sin2T = 2 * sinT * cosT;
+      let sampleVal: number;
+      if (isVivaldi) {
         // Violin string bite (sawtooth-like partials)
-        sampleVal = Math.sin(2 * Math.PI * note.freq * t) * 0.6 +
-                    Math.sin(2 * Math.PI * note.freq * 2 * t) * 0.25 +
-                    Math.sin(2 * Math.PI * note.freq * 3 * t) * 0.15;
+        const sin3T = sinT * (3 - 4 * sinT * sinT);
+        sampleVal = sinT * 0.6 + sin2T * 0.25 + sin3T * 0.15;
       } else {
         // Richter cinematic ambient minimalist warmth (soft sines + gentle sub)
-        sampleVal = Math.sin(2 * Math.PI * note.freq * t) * 0.7 +
-                    Math.sin(2 * Math.PI * (note.freq / 2) * t) * 0.2 +
-                    Math.sin(2 * Math.PI * (note.freq * 2) * t) * 0.1;
+        sampleVal = sinT * 0.7 + sinHalfT * 0.2 + sin2T * 0.1;
+        const nextSinHalf = sinHalfT * cosHalfStep + cosHalfT * sinHalfStep;
+        const nextCosHalf = cosHalfT * cosHalfStep - sinHalfT * sinHalfStep;
+        sinHalfT = nextSinHalf;
+        cosHalfT = nextCosHalf;
       }
 
-      const sample16 = Math.max(-32768, Math.min(32767, Math.floor(sampleVal * env * 18000)));
-      view.setInt16(44 + sampleOffset * 2, sample16, true);
-      sampleOffset++;
+      const scaled = Math.floor(sampleVal * env * 18000);
+      pcmSamples[sampleOffset++] = scaled > 32767 ? 32767 : scaled < -32768 ? -32768 : scaled;
+
+      const nextSin = sinT * cosStep + cosT * sinStep;
+      const nextCos = cosT * cosStep - sinT * sinStep;
+      sinT = nextSin;
+      cosT = nextCos;
     }
   }
 
