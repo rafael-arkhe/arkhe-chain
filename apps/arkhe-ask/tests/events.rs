@@ -2516,3 +2516,376 @@ async fn custody_anchor_batch_uses_single_unnest_insert_preserves_frontier_and_f
         "esperado PoisonPillReason::AnchorCollision, obtido: {err:?}"
     );
 }
+
+#[test]
+fn custody_anchor_batch_sql_contract_and_column_vectorization() {
+    use arkhe_ask::events::{
+        advance_batch_with_proofs, AskAnchorCustodyProof, EpochCustodyProof, MmrHead,
+    };
+    use arkhe_ask::events_pg::{CustodyAnchorBatchColumns, INSERT_CUSTODY_ANCHORS_BATCH_SQL};
+    use arkhe_wormgraph::anchor::SignedCheckpoint;
+
+    assert!(INSERT_CUSTODY_ANCHORS_BATCH_SQL.contains("INSERT INTO ask_proof_anchors"));
+    assert!(INSERT_CUSTODY_ANCHORS_BATCH_SQL.contains("FROM UNNEST("));
+    assert!(INSERT_CUSTODY_ANCHORS_BATCH_SQL.contains("ON CONFLICT(event_id) DO UPDATE"));
+    assert!(INSERT_CUSTODY_ANCHORS_BATCH_SQL.contains("RETURNING event_id, anchored_at"));
+
+    let make_event = |idx: u64| {
+        VerifiedEvent::new(CitationProof {
+            tenant_id: "tenant-a".into(),
+            evidence_ids: vec![format!("ev-{idx}")],
+            record_digest: Digest32::blake3(b"batch-vector-test", &idx.to_le_bytes()),
+        })
+    };
+    let ev1 = make_event(1);
+    let ev2 = make_event(2);
+    let p1 = serde_json::to_value(&ev1).unwrap();
+    let p2 = serde_json::to_value(&ev2).unwrap();
+    let env1 = ev1.envelope().unwrap();
+    let env2 = ev2.envelope().unwrap();
+
+    let (snapshot, proofs) =
+        advance_batch_with_proofs(&MmrHead::default(), &[env1.record_hash, env2.record_hash])
+            .expect("advance_batch_with_proofs must succeed");
+
+    let checkpoint = SignedCheckpoint {
+        tenant_id: "arkhe-ask".into(),
+        stream_id: "citation-proofs".into(),
+        leaf_count: snapshot.leaf_count,
+        mmr_size: snapshot.mmr_size,
+        root: snapshot.root.0,
+        peaks: snapshot.peaks.iter().map(|p| p.0).collect(),
+        profile_digest: [0x11; 32],
+        covered_up_to: env2.record_hash.0,
+        log_id: [0x22; 32],
+        issued_at: 1_700_000_000,
+        signature_hex: "00".repeat(64),
+        key_id: Some("kms-test".into()),
+        witness_signatures: vec![],
+        external_timestamp: None,
+        timestamp_proof: None,
+    };
+    let policy_hex = Digest32::blake3(b"policy", b"batch-test").to_hex();
+    let make_proof = |leaf_index: u64, env_hash: Digest32, inc_proof| AskAnchorCustodyProof {
+        policy_digest_hex: policy_hex.clone(),
+        envelope_hash_hex: env_hash.to_hex(),
+        checkpoint: checkpoint.clone(),
+        rekor_witness: None,
+        epoch_proof: Some(EpochCustodyProof {
+            batch_checkpoint_id: "batch-cp-1".into(),
+            leaf_index,
+            leaf_count: snapshot.leaf_count,
+            mmr_inclusion_proof: inc_proof,
+        }),
+    };
+
+    let mut proofs_iter = proofs.into_iter();
+    let proof1 = make_proof(0, env1.record_hash, proofs_iter.next().unwrap());
+    let proof2 = make_proof(1, env2.record_hash, proofs_iter.next().unwrap());
+
+    let cols = CustodyAnchorBatchColumns::from_sealed_batch(
+        &[ev1.clone(), ev2.clone()],
+        &[p1.clone(), p2.clone()],
+        vec![(env1, proof1), (env2, proof2)],
+    )
+    .expect("vectorization of valid batch must succeed");
+    assert_eq!(cols.len(), 2);
+    assert!(!cols.is_empty());
+    assert_eq!(
+        cols.event_ids,
+        vec![ev1.event_id.clone(), ev2.event_id.clone()]
+    );
+    assert_eq!(cols.leaf_counts, vec![1, 2]);
+    assert_eq!(cols.batch_checkpoint_ids, vec!["batch-cp-1", "batch-cp-1"]);
+    let frontier = cols
+        .frontier_candidate
+        .expect("last leaf matching checkpoint.leaf_count must set frontier_candidate");
+    assert_eq!(frontier.event_id, ev2.event_id);
+    assert_eq!(frontier.checkpoint.leaf_count, 2);
+
+    // Mismatched slice lengths must fail closed.
+    let mismatch = CustodyAnchorBatchColumns::from_sealed_batch(&[ev1], &[p1, p2], vec![]);
+    assert!(mismatch.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Postgres"]
+async fn custody_anchor_batch_inserts_in_single_unnest_statement_and_fails_closed_on_anchor_collision(
+) {
+    use arkhe_ask::events::{AskCustodyConfig, ConsumeRecordError, PoisonPillReason};
+    use arkhe_runtime::portable_wer::{HttpKmsBackend, KmsHsmSigner, Rfc3161TsaProvider};
+    use arkhe_verify_core::rfc3161::{
+        build_p256_tsa_chain_from_seeds, build_rfc3161_cms_resp_der,
+        build_rfc3161_cms_token_from_seed,
+    };
+    use arkhe_wormgraph::anchor::{CheckpointTrust, TimestampAuthorityTrust};
+    use axum::{body::Bytes, routing::post, Json, Router};
+    use ed25519_dalek::{Signer, SigningKey};
+    use std::collections::BTreeMap;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let (base_journal, admin, schema) = fixture().await;
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let kms_key = SigningKey::from_bytes(&[0x91u8; 32]);
+    let kms_pk = kms_key.verifying_key().to_bytes();
+    let tsa_root_seed = [0x92u8; 32];
+    let tsa_leaf_seed = [0x93u8; 32];
+    let (tsa_root_der, tsa_leaf_der) =
+        build_p256_tsa_chain_from_seeds(&tsa_root_seed, &tsa_leaf_seed, now - 3600, now + 86_400)
+            .unwrap();
+    let serial = Arc::new(AtomicUsize::new(1));
+    let serial_srv = Arc::clone(&serial);
+
+    let app = Router::new()
+        .route(
+            "/kms/sign",
+            post(move |Json(req): Json<serde_json::Value>| {
+                let sk = kms_key.clone();
+                async move {
+                    let payload = hex::decode(req["payload_hex"].as_str().unwrap()).unwrap();
+                    let sig = sk.sign(&payload);
+                    Json(serde_json::json!({ "signature_hex": hex::encode(sig.to_bytes()) }))
+                }
+            }),
+        )
+        .route(
+            "/tsa",
+            post(move |body: Bytes| {
+                let leaf_der = tsa_leaf_der.clone();
+                let serial = Arc::clone(&serial_srv);
+                async move {
+                    let pos = body
+                        .windows(2)
+                        .position(|w| w == [0x04, 0x20])
+                        .expect("SHA-256 imprint in TimeStampReq");
+                    let imprint: [u8; 32] = body[pos + 2..pos + 34].try_into().unwrap();
+                    let s = serial.fetch_add(1, Ordering::SeqCst) as u64;
+                    let token_der = build_rfc3161_cms_token_from_seed(
+                        &imprint,
+                        s,
+                        now,
+                        &tsa_leaf_seed,
+                        &[leaf_der],
+                    )
+                    .unwrap();
+                    (StatusCode::OK, build_rfc3161_cms_resp_der(&token_der))
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let policy_digest = Digest32::blake3(b"AKG:ASK:POLICY:v1\0", b"batch-unnest-v1");
+    let kms_backend =
+        Arc::new(HttpKmsBackend::new(format!("http://{addr}/kms/sign"), None).unwrap());
+    let signer = Arc::new(KmsHsmSigner::new("ask-kms-key-batch", kms_pk, kms_backend).unwrap());
+    let tsa = Arc::new(
+        Rfc3161TsaProvider::new("arkhe-ask-tsa@1", format!("http://{addr}/tsa"), None).unwrap(),
+    );
+    let trust = CheckpointTrust {
+        log_id: Digest32::blake3(b"AKG:ASK:LOG-ID:v1\0", b"arkhe-ask").0,
+        public_key: kms_pk,
+        tenant_id: "arkhe-ask".into(),
+        stream_id: "citation-proofs".into(),
+        minimum_leaf_count: 1,
+        maximum_leaf_count: 1_000_000,
+        earliest_issued_at: now - 3600,
+        latest_issued_at: now + 3600,
+        rotated_keys: vec![],
+        witness_quorum: None,
+        timestamp_trust: None,
+        timestamp_authority: Some(TimestampAuthorityTrust {
+            trusted_authorities: BTreeMap::new(),
+            pinned_tsa_root_certs_der_hex: vec![hex::encode(&tsa_root_der)],
+            max_skew_secs: 300,
+            required: true,
+            require_rfc3161_cms: true,
+        }),
+    };
+    let custody = Arc::new(AskCustodyConfig {
+        policy_digest,
+        signer,
+        tsa_provider: tsa,
+        trust,
+        require_production_custody: true,
+    });
+
+    let journal = PgProofJournal::connect_with_custody(
+        base_journal.pool().clone(),
+        Some(Arc::clone(&custody)),
+    )
+    .await
+    .unwrap();
+
+    // Instala contador de instruções INSERT por statement em ask_proof_anchors.
+    // Se o caminho em lote voltar a usar um loop N+1, a contagem passa de 1 para 3 e falha imediatamente.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE TABLE {schema}.test_anchor_insert_stmts (cnt INT NOT NULL)"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO {schema}.test_anchor_insert_stmts (cnt) VALUES (0)"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE OR REPLACE FUNCTION {schema}.count_anchor_insert_stmt() \
+         RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$ \
+         BEGIN \
+             UPDATE {schema}.test_anchor_insert_stmts SET cnt = cnt + 1; \
+             RETURN NULL; \
+         END; $$"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE TRIGGER trg_count_anchor_insert_stmt \
+         AFTER INSERT ON {schema}.ask_proof_anchors \
+         FOR EACH STATEMENT EXECUTE FUNCTION {schema}.count_anchor_insert_stmt()"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    let topic = "ask-batch-custody-test";
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO {schema}.ask_kafka_cursors(topic, partition, next_offset) VALUES($1, 0, 0)"
+    )))
+    .bind(topic)
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    let make_event = |idx: u64| {
+        VerifiedEvent::new(CitationProof {
+            tenant_id: "tenant-a".into(),
+            evidence_ids: vec![format!("ev-batch-{idx}")],
+            record_digest: Digest32::blake3(b"batch-unnest-test", &idx.to_le_bytes()),
+        })
+    };
+
+    let batch1 = vec![make_event(1), make_event(2), make_event(3)];
+    for ev in &batch1 {
+        journal.enqueue(ev).await.unwrap();
+    }
+
+    let committed = journal
+        .commit_verified_batch_and_cursor(topic, 0, &batch1, 0, 3)
+        .await
+        .expect("single-statement custody batch insert must succeed")
+        .expect("cursor CAS should commit");
+    assert_eq!(committed.len(), 3);
+
+    let (insert_stmts,): (i32,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT cnt FROM {schema}.test_anchor_insert_stmts"
+    )))
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        insert_stmts, 1,
+        "expected exactly 1 SQL INSERT statement via UNNEST for 3 custody anchors, got {insert_stmts}"
+    );
+
+    let anchored_rows: Vec<(String, i64, Option<String>)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT event_id, leaf_count, batch_checkpoint_id \
+             FROM {schema}.ask_proof_anchors \
+             ORDER BY leaf_count ASC"
+        )))
+        .fetch_all(&admin)
+        .await
+        .unwrap();
+    assert_eq!(anchored_rows.len(), 3);
+    assert_eq!(anchored_rows[0].1, 1);
+    assert_eq!(anchored_rows[1].1, 2);
+    assert_eq!(anchored_rows[2].1, 3);
+    assert!(anchored_rows[0].2.is_some());
+    assert_eq!(anchored_rows[0].2, anchored_rows[1].2);
+    assert_eq!(anchored_rows[1].2, anchored_rows[2].2);
+
+    // Offline replay must succeed after single-statement batch commit.
+    PgProofJournal::connect_with_custody(base_journal.pool().clone(), Some(Arc::clone(&custody)))
+        .await
+        .expect("offline replay after UNNEST custody batch commit must succeed");
+
+    // Fail-closed AnchorCollision detection: pre-insert a colliding event_id with divergent payload.
+    let batch2 = vec![make_event(4), make_event(5), make_event(6)];
+    for ev in &batch2 {
+        journal.enqueue(ev).await.unwrap();
+    }
+    let colliding_ev = &batch2[1];
+    let colliding_env = serde_json::to_value(
+        colliding_ev
+            .envelope_with_policy(Some(policy_digest))
+            .unwrap(),
+    )
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO {schema}.ask_proof_anchors(event_id, payload, envelope, policy_digest) \
+         VALUES($1, $2, $3, $4)"
+    )))
+    .bind(&colliding_ev.event_id)
+    .bind(serde_json::json!({"divergent": true}))
+    .bind(colliding_env)
+    .bind(policy_digest.to_hex())
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    let collision_err = journal
+        .commit_verified_batch_and_cursor(topic, 0, &batch2, 3, 6)
+        .await
+        .expect_err("colliding event_id in UNNEST batch must fail closed");
+    assert!(
+        matches!(
+            collision_err,
+            ConsumeRecordError::Permanent {
+                reason: PoisonPillReason::AnchorCollision,
+                ..
+            }
+        ),
+        "expected PoisonPillReason::AnchorCollision, got: {collision_err:?}"
+    );
+
+    // Atomic rollback: neither ev4 nor ev6 was persisted, and cursor stayed at 3.
+    let (leaked_count,): (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM {schema}.ask_proof_anchors WHERE event_id IN ($1, $2)"
+    )))
+    .bind(&batch2[0].event_id)
+    .bind(&batch2[2].event_id)
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        leaked_count, 0,
+        "non-colliding rows in failed batch must be rolled back atomically"
+    );
+
+    let (cursor_offset,): (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT next_offset FROM {schema}.ask_kafka_cursors WHERE topic = $1 AND partition = 0"
+    )))
+    .bind(topic)
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        cursor_offset, 3,
+        "cursor must not advance on AnchorCollision"
+    );
+
+    server.abort();
+    cleanup(&base_journal, admin, schema).await;
+}

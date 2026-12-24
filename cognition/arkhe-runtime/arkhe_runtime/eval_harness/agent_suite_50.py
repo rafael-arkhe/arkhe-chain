@@ -16,8 +16,7 @@ from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from arkhe_runtime.agi_eval_protocol import AgiEvalProtocolError
-from arkhe_runtime.eval_receipt import sha256_canonical
-from arkhe_runtime.experiment_contract import LatencyBudgetSpec
+from arkhe_runtime.experiment_contract import LatencyBudgetSpec, sha256_jcs_canonical
 
 from .instrument import (
     COMPUTE_GATE_HOLD,
@@ -1961,7 +1960,7 @@ def evaluate_agent_scenario_suite(
             "hallucination_rate": sum(1 for x in items if x.hallucination_detected) / count,
         }
 
-    catalog_digest = sha256_canonical(
+    catalog_digest = sha256_jcs_canonical(
         {
             "version": AGENT_EVAL_SUITE_50_VERSION,
             "scenarios": [_scenario_canonical_dict(sc) for sc in active_scenarios],

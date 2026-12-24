@@ -79,6 +79,8 @@ from arkhe_runtime.experiment_contract import (
     assert_independent_evaluator,
     evaluate_task_completion,
     invalidate_on_dependency_change,
+    jcs_canonical_bytes,
+    sha256_jcs_canonical,
     sign_measurement,
     transition_task_state,
     validate_generalization_promotion,
@@ -7186,61 +7188,41 @@ class AsmRiskLevel(int, Enum):
     CRITICAL = 3
 
 
-def _normalize_jcs_value(value: Any) -> Any:
-    """Normaliza recursivamente strings para UTF-8 NFC e valida números finitos para RFC 8785 JCS."""
-    if value is None or isinstance(value, bool):
-        return value
-    if isinstance(value, str):
-        return unicodedata.normalize("NFC", value)
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            raise AgiEvalProtocolError(
-                f"Valor numérico não finito proibido na serialização JCS ASM-G2: {value!r}.",
-                reason="asm_jcs_non_finite_value",
-                invariant="F0-I03",
-            )
-        return 0.0 if value == 0.0 else round(value, 6)
+def _unwrap_asm_jcs_enums(value: Any) -> Any:
+    """Converte recursivamente instâncias de `Enum` para `.value` antes da delegação F0.1 JCS."""
     if isinstance(value, Enum):
-        return _normalize_jcs_value(value.value)
+        return _unwrap_asm_jcs_enums(value.value)
     if isinstance(value, Mapping):
-        normalized_map: dict[str, Any] = {}
-        for raw_key, raw_val in value.items():
-            if not isinstance(raw_key, str):
-                raise AgiEvalProtocolError(
-                    f"Chave não textual proibida em payload JCS ASM-G2: {raw_key!r}.",
-                    reason="asm_jcs_non_string_key",
-                    invariant="F0-I03",
-                )
-            norm_key = unicodedata.normalize("NFC", raw_key)
-            normalized_map[norm_key] = _normalize_jcs_value(raw_val)
-        return {k: normalized_map[k] for k in sorted(normalized_map.keys())}
-    if isinstance(value, (list, tuple)):
-        return [_normalize_jcs_value(item) for item in value]
-    raise AgiEvalProtocolError(
-        f"Tipo não serializável em payload JCS ASM-G2: {type(value).__name__}.",
-        reason="asm_jcs_unsupported_type",
-        invariant="F0-I03",
-    )
+        return {key: _unwrap_asm_jcs_enums(item) for key, item in value.items()}
+    if isinstance(value, tuple):
+        return tuple(_unwrap_asm_jcs_enums(item) for item in value)
+    if isinstance(value, list):
+        return [_unwrap_asm_jcs_enums(item) for item in value]
+    return value
 
 
 def asm_jcs_canonical_bytes(payload: Any) -> bytes:
-    """Serializa payload ASM-G2 em bytes canônicos (`UTF-8 -> NFC -> RFC 8785 JCS`)."""
-    normalized = _normalize_jcs_value(payload)
-    canonical_str = json.dumps(
-        normalized,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-        allow_nan=False,
-    )
-    return unicodedata.normalize("NFC", canonical_str).encode("utf-8")
+    """Serializa payload ASM-G2 em bytes canônicos (`UTF-8 -> NFC -> RFC 8785 JCS`) via F0.1."""
+    try:
+        return jcs_canonical_bytes(_unwrap_asm_jcs_enums(payload))
+    except ExperimentContractError as exc:
+        raise AgiEvalProtocolError(
+            str(exc),
+            reason=exc.reason,
+            invariant=exc.invariant or "F0-I03",
+        ) from exc
 
 
 def asm_jcs_sha256_hex(payload: Any) -> str:
     """Retorna digest SHA-256 hexadecimal minúsculo (64 chars) sobre `asm_jcs_canonical_bytes`."""
-    return hashlib.sha256(asm_jcs_canonical_bytes(payload)).hexdigest()
+    try:
+        return sha256_jcs_canonical(_unwrap_asm_jcs_enums(payload))
+    except ExperimentContractError as exc:
+        raise AgiEvalProtocolError(
+            str(exc),
+            reason=exc.reason,
+            invariant=exc.invariant or "F0-I03",
+        ) from exc
 
 
 def _validate_asm_epistemic_classification(value: Any, *, owner: str) -> str:
@@ -7474,7 +7456,7 @@ class AsmBehaviorCheckResult:
         return {
             "behavior_id": self.behavior_id.value,
             "candidate_act_receipt_digests": list(self.candidate_act_receipt_digests),
-            "evidence": _normalize_jcs_value(dict(self.evidence)),
+            "evidence": _unwrap_asm_jcs_enums(dict(self.evidence)),
             "passed": self.passed,
             "summary": self.summary,
             "tau_marker": self.tau_marker,
