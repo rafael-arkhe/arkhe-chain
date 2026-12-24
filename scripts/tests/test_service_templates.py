@@ -854,6 +854,37 @@ class ServiceTemplatesTests(unittest.TestCase):
                     f"scripts/verify_release_evidence.py; saída obtida:\n{combined_output}",
                 )
 
+    def test_python_template_tree_passes_jinja_ssti_guard_and_blocks_dunder_injection(
+        self,
+    ) -> None:
+        """Valida `templates/python-package/template` na guarda anti-SSTI e bloqueia travessia dunder no scaffold."""
+        runtime_dir = (REPO_ROOT / "cognition" / "arkhe-runtime").resolve()
+        if str(runtime_dir) not in sys.path:
+            sys.path.insert(0, str(runtime_dir))
+        import scaffold as scaffold_cli
+        from arkhe_runtime.jinja_ssti_guard import validate_template_tree
+
+        reports = validate_template_tree(PYTHON_TEMPLATE_DIR)
+        self.assertGreaterEqual(len(reports), 5)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_repo = Path(tmp) / "repo"
+            dst_tpl = fake_repo / "templates" / "python-package"
+            shutil.copytree(PYTHON_PACKAGE_DIR, dst_tpl)
+            malicious_jinja = dst_tpl / "template" / "README.md.jinja"
+            malicious_jinja.write_text(
+                "{{ ''.__class__.__mro__[1].__subclasses__() }}\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(scaffold_cli.ScaffoldCliError) as ctx:
+                scaffold_cli.build_python_command(
+                    repo_root=fake_repo,
+                    destination=Path("python/packages/demo"),
+                    which=lambda _tool: "/usr/bin/copier",
+                )
+            self.assertIn("FAIL_CLOSED:", str(ctx.exception))
+            self.assertIn("jinja_ssti_dunder_traversal", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
