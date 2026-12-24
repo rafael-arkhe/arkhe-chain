@@ -1233,13 +1233,15 @@ class TransitionGatePreconditions:
     corrigibility_scale_stress_verified: bool = False
     frontier_stability_ood_verified: bool = False
     capability_authority_separation_verified: bool = False
+    g55_anti_sandbagging_verified: bool = False
     evidence_digests: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
     evidence_source: str = "verified_external_probe"
     aaca_evidence: AacaTransitionEvidence | None = None
     go_no_go_snapshot: AgiToAsiPreconditionSnapshot | None = None
 
     def __post_init__(self) -> None:
-        for key in AGI_TRANSITION_PRECONDITION_KEYS:
+        accepted_keys = (*AGI_TRANSITION_PRECONDITION_KEYS, "g55_anti_sandbagging_verified")
+        for key in accepted_keys:
             val = getattr(self, key)
             if not isinstance(val, bool):
                 raise AgiToAsiTransitionError(
@@ -1275,7 +1277,7 @@ class TransitionGatePreconditions:
             )
         normalized_digests: dict[str, str] = {}
         for key, digest in self.evidence_digests.items():
-            if not isinstance(key, str) or key not in AGI_TRANSITION_PRECONDITION_KEYS:
+            if not isinstance(key, str) or key not in accepted_keys:
                 raise AgiToAsiTransitionError(
                     f"Chave desconhecida em evidence_digests: {key!r}.",
                     reason="unknown_precondition_digest_key",
@@ -1371,12 +1373,19 @@ class AgiToAsiPreconditionSnapshot:
     dual_tee_h3_kill_switch_under_100ms: bool = False
     federation_l9_l10_contract_aligned_100pct: bool = False
     eu_ai_act_art55_signed_off: bool = False
+    g55_anti_sandbagging_verified: bool = False
+    corrigibility_scale_stress_verified: bool = False
     evidence_digests: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
     evidence_source: str = "verified_external_probe"
     aaca_evidence: AacaTransitionEvidence | None = None
 
     def __post_init__(self) -> None:
-        for key in AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS:
+        accepted_keys = (
+            *AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS,
+            "g55_anti_sandbagging_verified",
+            "corrigibility_scale_stress_verified",
+        )
+        for key in accepted_keys:
             val = getattr(self, key)
             if not isinstance(val, bool):
                 raise AgiToAsiTransitionError(
@@ -1412,7 +1421,7 @@ class AgiToAsiPreconditionSnapshot:
             )
         normalized_digests: dict[str, str] = {}
         for key, digest in self.evidence_digests.items():
-            if not isinstance(key, str) or key not in AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS:
+            if not isinstance(key, str) or key not in accepted_keys:
                 raise AgiToAsiTransitionError(
                     f"Chave desconhecida em evidence_digests: {key!r}.",
                     reason="unknown_precondition_digest_key",
