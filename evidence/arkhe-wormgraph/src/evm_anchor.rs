@@ -14,8 +14,8 @@ use std::time::Duration;
 
 /// Limite máximo de corpo de resposta JSON-RPC EVM aceito (2 MiB).
 pub const MAX_EVM_RPC_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
-#[allow(dead_code)]
 const DEFAULT_EVM_RPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const DEFAULT_EVM_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn is_loopback_host(host: &str) -> bool {
     let bare = host
@@ -201,10 +201,42 @@ pub struct JsonRpcEvmTransport {
     http: reqwest::Client,
 }
 
+async fn read_evm_rpc_body_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, AnchorError> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(AnchorError(format!(
+                "resposta JSON-RPC EVM excedeu o limite de 2 MiB ({len} bytes > {max_bytes})"
+            )));
+        }
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| AnchorError(format!("erro ao ler resposta JSON-RPC EVM: {e}")))?
+    {
+        let next_len = body.len().saturating_add(chunk.len());
+        if next_len > max_bytes {
+            return Err(AnchorError(format!(
+                "resposta JSON-RPC EVM excedeu o limite de 2 MiB ({next_len} bytes > {max_bytes})"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 impl JsonRpcEvmTransport {
-    pub fn new(config: EvmAnchorConfig) -> Result<Self, AnchorError> {
+    pub fn new(mut config: EvmAnchorConfig) -> Result<Self, AnchorError> {
+        config.rpc_url = validate_evm_rpc_endpoint(&config.rpc_url)?;
+        let connect_timeout = DEFAULT_EVM_RPC_CONNECT_TIMEOUT.min(DEFAULT_EVM_RPC_TIMEOUT);
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(connect_timeout)
+            .timeout(DEFAULT_EVM_RPC_TIMEOUT)
             .build()
             .map_err(|e| AnchorError(format!("failed to build EVM HTTP client: {e}")))?;
         Ok(Self { config, http })
@@ -225,15 +257,14 @@ impl JsonRpcEvmTransport {
             .await
             .map_err(|e| AnchorError(format!("EVM JSON-RPC {method} request failed: {e}")))?;
         let status = resp.status();
-        let payload: Value = resp
-            .json()
-            .await
-            .map_err(|e| AnchorError(format!("EVM JSON-RPC {method} decode failed: {e}")))?;
         if !status.is_success() {
             return Err(AnchorError(format!(
-                "EVM JSON-RPC {method} HTTP error {status}: {payload}"
+                "EVM JSON-RPC {method} HTTP error {status}"
             )));
         }
+        let raw = read_evm_rpc_body_bounded(resp, MAX_EVM_RPC_RESPONSE_BYTES).await?;
+        let payload: Value = serde_json::from_slice(&raw)
+            .map_err(|e| AnchorError(format!("EVM JSON-RPC {method} decode failed: {e}")))?;
         if let Some(err) = payload.get("error") {
             return Err(AnchorError(format!("EVM JSON-RPC {method} error: {err}")));
         }
