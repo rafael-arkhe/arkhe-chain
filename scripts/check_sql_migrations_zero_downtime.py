@@ -8,10 +8,15 @@ Bloqueia novas migrações em ``apps/arkhe-ask/migrations/``,
 
 1. ``MISSING_LOCK_TIMEOUT``: DDL sem ``SET [LOCAL|SESSION] lock_timeout`` ou ``set_config('lock_timeout', ...)``;
 2. ``NON_CONCURRENT_INDEX``: ``CREATE [UNIQUE] INDEX`` sem ``CONCURRENTLY``;
-3. ``BLOCKING_ADD_CONSTRAINT``: ``ALTER TABLE ... ADD CONSTRAINT`` sem ``NOT VALID``;
-4. ``UNSAFE_ADD_NOT_NULL``: ``ALTER TABLE ... ADD COLUMN ... NOT NULL`` sem ``DEFAULT``;
-5. ``UNPAGINATED_UPDATE``: ``UPDATE``/``DELETE`` de nível superior sem paginação (``LIMIT``/lote por ``ctid``);
-6. ``DUPLICATE_INDEX_DEFINITION``: ``CREATE [UNIQUE] INDEX`` redeclarando nome de índice já ativo na mesma migração ou em migração anterior sem ``DROP INDEX`` intermediário.
+3. ``NON_CONCURRENT_DROP_INDEX``: ``DROP INDEX`` sem ``CONCURRENTLY``;
+4. ``BLOCKING_ADD_CONSTRAINT``: ``ALTER TABLE ... ADD CONSTRAINT`` sem ``NOT VALID``;
+5. ``UNSAFE_ADD_NOT_NULL``: ``ALTER TABLE ... ADD COLUMN ... NOT NULL`` sem ``DEFAULT``;
+6. ``BLOCKING_SET_NOT_NULL``: ``ALTER TABLE ... ALTER [COLUMN] ... SET NOT NULL``;
+7. ``BLOCKING_ALTER_COLUMN_TYPE``: ``ALTER TABLE ... ALTER [COLUMN] ... [SET DATA] TYPE``;
+8. ``UNPAGINATED_UPDATE``: ``UPDATE``/``DELETE`` de nível superior sem paginação (``LIMIT``/lote por ``ctid``);
+9. ``DUPLICATE_INDEX_DEFINITION``: ``CREATE [UNIQUE] INDEX`` redeclarando nome de índice já ativo na mesma migração ou em migração anterior sem ``DROP INDEX`` intermediário;
+10. ``UNKNOWN_ALLOW_PRAGMA``: diretiva ``-- zero-downtime-allow: <TOKEN>`` fora do enum fechado ``KNOWN_RULES`` / ``LEGACY_RULE_ALIASES``;
+11. ``MISSING_MIGRATIONS_DIR``: diretório configurado em ``--migrations-dir`` ausente ou inacessível.
 
 Migrações históricas imutáveis já seladas antes da introdução deste gate são
 isoladas na allowlist congelada (``HISTORICAL_MIGRATIONS_ALLOWLIST`` /
@@ -24,6 +29,7 @@ import argparse
 import json
 import re
 import sys
+import unicodedata
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -192,7 +198,7 @@ LEGACY_RULE_ALIASES: dict[str, str] = {
     "BLOCKING_CREATE_INDEX": RULE_NON_CONCURRENT_INDEX,
 }
 
-ALLOW_PRAGMA_RE = re.compile(r"--\s*zero-downtime-allow:\s*([A-Z0-9_]+)", re.IGNORECASE)
+ALLOW_PRAGMA_RE = re.compile(r"--\s*zero-downtime-allow:\s*([^\s(,;]+)", re.IGNORECASE)
 SET_LOCK_TIMEOUT_RE = re.compile(
     r"(?:^\s*SET\s+(?:LOCAL\s+|SESSION\s+)?lock_timeout\s*(?:=|TO)\s*|\bset_config\s*\(\s*'lock_timeout'\s*,)",
     re.IGNORECASE,
@@ -214,6 +220,8 @@ CREATE_INDEX_NAME_RE = re.compile(
     r"ON\b",
     re.IGNORECASE,
 )
+DROP_INDEX_STMT_RE = re.compile(r"\bDROP\s+INDEX\b", re.IGNORECASE)
+DROP_INDEX_CONCURRENTLY_RE = re.compile(r"\bDROP\s+INDEX\s+CONCURRENTLY\b", re.IGNORECASE)
 DROP_INDEX_RE = re.compile(
     r"\bDROP\s+INDEX\s+"
     r"(?:CONCURRENTLY\s+)?"
@@ -226,6 +234,14 @@ ADD_CONSTRAINT_RE = re.compile(r"\bADD\s+CONSTRAINT\b", re.IGNORECASE)
 NOT_VALID_RE = re.compile(r"\bNOT\s+VALID\b", re.IGNORECASE)
 ADD_COLUMN_NOT_NULL_RE = re.compile(
     r"\bADD\s+COLUMN\b[^;]*\bNOT\s+NULL\b",
+    re.IGNORECASE,
+)
+SET_NOT_NULL_RE = re.compile(
+    r"\bALTER\s+(?:COLUMN\s+)?(?:\"?[A-Za-z_][A-Za-z0-9_]*\"?)\s+SET\s+NOT\s+NULL\b",
+    re.IGNORECASE,
+)
+ALTER_COLUMN_TYPE_RE = re.compile(
+    r"\bALTER\s+(?:COLUMN\s+)?(?:\"?[A-Za-z_][A-Za-z0-9_]*\"?)\s+(?:SET\s+DATA\s+)?TYPE\b",
     re.IGNORECASE,
 )
 DEFAULT_CLAUSE_RE = re.compile(r"\bDEFAULT\b", re.IGNORECASE)
@@ -286,13 +302,49 @@ class LintReport:
         }
 
 
+def _normalize_nfc(value: Any) -> Any:
+    """Normaliza recursivamente strings para Unicode NFC."""
+    if isinstance(value, str):
+        return unicodedata.normalize("NFC", value)
+    if isinstance(value, list):
+        return [_normalize_nfc(item) for item in value]
+    if isinstance(value, dict):
+        return {_normalize_nfc(k): _normalize_nfc(v) for k, v in value.items()}
+    return value
+
+
 def canonical_json(payload: Any) -> str:
     """Serializa payload em JSON determinístico (UTF-8 -> NFC -> sort_keys=True)."""
-    return json.dumps(payload, indent=2, ensure_ascii=False)
+    return json.dumps(_normalize_nfc(payload), indent=2, sort_keys=True, ensure_ascii=False)
 
 
-def _allowed_rules(raw_sql: str) -> set[str]:
-    return {m.group(1).upper() for m in ALLOW_PRAGMA_RE.finditer(raw_sql)}
+def _parse_allow_pragmas(filename: str, raw_sql: str) -> tuple[set[str], list[LintFinding]]:
+    """Extrai e valida pragmas `-- zero-downtime-allow:` contra o enum fechado KNOWN_RULES."""
+    allowed: set[str] = set()
+    unknown_findings: list[LintFinding] = []
+    valid_tokens = KNOWN_RULES | set(LEGACY_RULE_ALIASES)
+
+    for line_no, raw_line in enumerate(raw_sql.splitlines(), start=1):
+        for match in ALLOW_PRAGMA_RE.finditer(raw_line):
+            token = unicodedata.normalize("NFC", match.group(1)).upper()
+            if token in LEGACY_RULE_ALIASES:
+                allowed.add(LEGACY_RULE_ALIASES[token])
+            elif token in KNOWN_RULES:
+                allowed.add(token)
+            elif token not in valid_tokens:
+                unknown_findings.append(
+                    LintFinding(
+                        file=filename,
+                        line=line_no,
+                        rule=RULE_UNKNOWN_ALLOW_PRAGMA,
+                        message=(
+                            f"Pragma `-- zero-downtime-allow: {token}` desconhecido; "
+                            f"apenas regras do enum fechado KNOWN_RULES são permitidas."
+                        ),
+                    )
+                )
+
+    return allowed, unknown_findings
 
 
 def _strip_comments_and_split_statements(sql: str) -> list[Statement]:
@@ -451,9 +503,11 @@ def lint_migration_text(
     prior_indexes: dict[str, str] | None = None,
 ) -> list[LintFinding]:
     """Audita o conteúdo SQL de uma única migração contra regras zero-downtime."""
+    filename = unicodedata.normalize("NFC", filename)
+    raw_sql = unicodedata.normalize("NFC", raw_sql)
     statements = _strip_comments_and_split_statements(raw_sql)
-    allowed = _allowed_rules(raw_sql)
-    findings: list[LintFinding] = []
+    allowed, pragma_findings = _parse_allow_pragmas(filename, raw_sql)
+    findings: list[LintFinding] = list(pragma_findings)
     active_indexes: dict[str, str] = dict(prior_indexes) if prior_indexes is not None else {}
 
     has_lock_timeout = any(SET_LOCK_TIMEOUT_RE.search(stmt.text) for stmt in statements)
@@ -494,7 +548,6 @@ def lint_migration_text(
 
         if (
             RULE_NON_CONCURRENT_INDEX not in allowed
-            and "BLOCKING_CREATE_INDEX" not in allowed
             and CREATE_INDEX_RE.search(text)
             and not CREATE_INDEX_CONCURRENTLY_RE.search(text)
         ):
@@ -506,6 +559,23 @@ def lint_migration_text(
                     message=(
                         "CREATE [UNIQUE] INDEX sem CONCURRENTLY adquire SHARE lock e bloqueia "
                         "escritas; use CREATE [UNIQUE] INDEX CONCURRENTLY."
+                    ),
+                )
+            )
+
+        if (
+            RULE_NON_CONCURRENT_DROP_INDEX not in allowed
+            and DROP_INDEX_STMT_RE.search(text)
+            and not DROP_INDEX_CONCURRENTLY_RE.search(text)
+        ):
+            findings.append(
+                LintFinding(
+                    file=filename,
+                    line=stmt.start_line,
+                    rule=RULE_NON_CONCURRENT_DROP_INDEX,
+                    message=(
+                        "DROP INDEX sem CONCURRENTLY adquire ACCESS EXCLUSIVE lock e bloqueia "
+                        "leituras/escritas; use DROP INDEX CONCURRENTLY."
                     ),
                 )
             )
@@ -570,6 +640,42 @@ def lint_migration_text(
                     )
 
         if (
+            RULE_BLOCKING_SET_NOT_NULL not in allowed
+            and ALTER_TABLE_RE.search(text)
+            and SET_NOT_NULL_RE.search(text)
+        ):
+            findings.append(
+                LintFinding(
+                    file=filename,
+                    line=stmt.start_line,
+                    rule=RULE_BLOCKING_SET_NOT_NULL,
+                    message=(
+                        "`ALTER TABLE ... ALTER [COLUMN] ... SET NOT NULL` adquire ACCESS EXCLUSIVE "
+                        "e realiza varredura completa da tabela; use CHECK (...) NOT VALID seguido "
+                        "de VALIDATE CONSTRAINT."
+                    ),
+                )
+            )
+
+        if (
+            RULE_BLOCKING_ALTER_COLUMN_TYPE not in allowed
+            and ALTER_TABLE_RE.search(text)
+            and ALTER_COLUMN_TYPE_RE.search(text)
+        ):
+            findings.append(
+                LintFinding(
+                    file=filename,
+                    line=stmt.start_line,
+                    rule=RULE_BLOCKING_ALTER_COLUMN_TYPE,
+                    message=(
+                        "`ALTER TABLE ... ALTER [COLUMN] ... [SET DATA] TYPE` adquire ACCESS "
+                        "EXCLUSIVE e pode reescrever a tabela; aplique expand-and-contract com "
+                        "nova coluna e backfill em lotes."
+                    ),
+                )
+            )
+
+        if (
             RULE_UNPAGINATED_UPDATE not in allowed
             and TOP_LEVEL_DML_RE.search(text)
             and not PAGINATION_GUARD_RE.search(text)
@@ -630,6 +736,21 @@ def run_lint(
         candidate = Path(rel_dir)
         dir_path = candidate if candidate.is_absolute() else (repo_root / candidate)
         if not dir_path.is_dir():
+            try:
+                display_dir = dir_path.relative_to(repo_root).as_posix()
+            except ValueError:
+                display_dir = str(rel_dir)
+            violations.append(
+                LintFinding(
+                    file=unicodedata.normalize("NFC", display_dir),
+                    line=0,
+                    rule=RULE_MISSING_MIGRATIONS_DIR,
+                    message=(
+                        f"Diretório de migrações ausente ou inacessível: '{rel_dir}' "
+                        f"(resolvido para '{dir_path}')."
+                    ),
+                )
+            )
             continue
         active_indexes: dict[str, str] = {}
         for sql_file in sorted(dir_path.glob("*.sql")):
@@ -710,7 +831,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     if args.json or args.format == "json":
-        print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+        print(canonical_json(report.to_dict()))
     elif report.violations:
         for violation in report.violations:
             print(violation.format_text(), file=sys.stderr)
