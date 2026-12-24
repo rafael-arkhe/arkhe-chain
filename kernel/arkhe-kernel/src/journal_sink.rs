@@ -5,6 +5,7 @@
 //! Mantém `#![deny(unsafe_code)]` e garante semântica fail-closed quando o backlog
 //! de replicação excede o limite configurado ou quando o worker de checkpoint falha.
 
+use crate::authorized_action_executor::CachePadded;
 use crate::authorized_action_executor::{
     write_exact_at, JOURNAL_ENTRY_BYTES, JOURNAL_HEADER_BYTES,
 };
@@ -244,7 +245,7 @@ struct CheckpointSharedState {
     ring: Arc<RtFrameShm>,
     queue: Mutex<PendingDiskWrites>,
     queue_cv: Condvar,
-    pending_entries: AtomicUsize,
+    pending_entries: CachePadded<AtomicUsize>,
     urgent_ops: AtomicUsize,
     notify_threshold: usize,
     healthy: AtomicBool,
@@ -732,7 +733,7 @@ impl ShmDiskCheckpointSink {
                 JOURNAL_ENTRY_BYTES * 2_048,
             )),
             queue_cv: Condvar::new(),
-            pending_entries: AtomicUsize::new(0),
+            pending_entries: CachePadded(AtomicUsize::new(0)),
             urgent_ops: AtomicUsize::new(0),
             notify_threshold,
             healthy: AtomicBool::new(true),

@@ -707,7 +707,6 @@ impl<T> std::ops::Deref for CachePadded<T> {
 /// anti-replay de 1024 slots de [`FastNonceWindow`]. O método [`Self::next_strict`] reserva
 /// diretamente no contador global para caminhos frios que exigem ordenação estrita entre
 /// threads (ex.: handshake de sessão CAN FD).
-#[allow(dead_code)]
 #[repr(align(64))]
 pub(crate) struct ShardedSequenceAllocator {
     allocator_id: u64,
@@ -715,7 +714,6 @@ pub(crate) struct ShardedSequenceAllocator {
     global_next: CachePadded<AtomicU64>,
 }
 
-#[allow(dead_code)]
 impl ShardedSequenceAllocator {
     /// Tamanho padrão de lote thread-local: reduz RMWs globais em 16× mantendo dispersão
     /// máxima sob 16 threads em `<= 256 << 1024`.
@@ -735,6 +733,7 @@ impl ShardedSequenceAllocator {
         Self::new(Self::DEFAULT_BATCH_SIZE)
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn batch_size(&self) -> u64 {
         self.batch_size
@@ -785,14 +784,14 @@ impl ShardedSequenceAllocator {
 /// - qualquer `seq` fora da janela (`seq + 1024 <= max_seen`) é rejeitado fail-closed;
 /// - o mapeamento `(seq * 9) & 1023` é bijeção em `0..1024` (`gcd(9, 1024) == 1`),
 ///   separando 8 sequências consecutivas em 8 linhas de cache distintas em apenas 8 KiB.
-#[allow(dead_code)]
+#[cfg(any(test, feature = "test-utils"))]
 #[repr(align(64))]
 pub(crate) struct FastNonceWindow {
     max_seen: CachePadded<AtomicU64>,
     slots: Box<[AtomicU64]>,
 }
 
-#[allow(dead_code)]
+#[cfg(any(test, feature = "test-utils"))]
 impl FastNonceWindow {
     pub(crate) const WINDOW_SIZE: usize = 1024;
     pub(crate) const MAX_AMORTIZE_STRIDE: u64 = 32;
@@ -824,6 +823,7 @@ impl FastNonceWindow {
     }
 
     /// Retorna o limite superior amortizado observado na janela.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn max_seen(&self) -> u64 {
         self.max_seen.load(Ordering::Acquire)
@@ -956,6 +956,40 @@ impl LockFreeSlotCodec<10> for FastSessionSnapshot {
 }
 
 #[cfg(any(test, feature = "test-utils"))]
+#[derive(Clone, Copy)]
+struct NominalAdmitReceiptSlot {
+    verified_at_us: u64,
+    receipt_hash: [u8; 32],
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl LockFreeSlotCodec<5> for NominalAdmitReceiptSlot {
+    #[inline]
+    fn encode_slot_words(&self) -> [u64; 5] {
+        [
+            self.verified_at_us,
+            u64::from_le_bytes(self.receipt_hash[0..8].try_into().unwrap()),
+            u64::from_le_bytes(self.receipt_hash[8..16].try_into().unwrap()),
+            u64::from_le_bytes(self.receipt_hash[16..24].try_into().unwrap()),
+            u64::from_le_bytes(self.receipt_hash[24..32].try_into().unwrap()),
+        ]
+    }
+
+    #[inline]
+    fn decode_slot_words(words: [u64; 5]) -> Self {
+        let mut receipt_hash = [0u8; 32];
+        receipt_hash[0..8].copy_from_slice(&words[1].to_le_bytes());
+        receipt_hash[8..16].copy_from_slice(&words[2].to_le_bytes());
+        receipt_hash[16..24].copy_from_slice(&words[3].to_le_bytes());
+        receipt_hash[24..32].copy_from_slice(&words[4].to_le_bytes());
+        Self {
+            verified_at_us: words[0],
+            receipt_hash,
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-utils"))]
 struct LoopbackMcuState {
     mcu: SafetyMcuController,
     last_now_ns: i64,
@@ -972,13 +1006,12 @@ pub struct LoopbackMcuTransport {
     joint_limits: [SafetyLimits; MCU_DOF_COUNT],
     zero_joints_unclamped: bool,
     fast_session: SessionFastSlot<10>,
+    nominal_admit_cache: SessionFastSlot<5>,
     last_now_ns: AtomicI64,
     fast_path_permitted: AtomicBool,
     fast_epoch: AtomicU64,
-    fast_cycle_seq: CachePadded<AtomicU64>,
     fast_clamp_activations: CachePadded<AtomicU64>,
-    fast_nonce_max: CachePadded<AtomicU64>,
-    fast_nonce_slots: Box<[AtomicU64]>,
+    fast_nonce_window: FastNonceWindow,
     connected: AtomicBool,
     force_timeout: AtomicBool,
     corrupt_receipt_signature: AtomicBool,
@@ -1040,10 +1073,6 @@ impl LoopbackMcuTransport {
         let safety_layer = mcu.safety_layer().clone();
         let fast_path_permitted =
             mcu.is_contactor_energized() && mcu.stage() == WatchdogStage::Nominal;
-        let fast_nonce_slots = (0..1024)
-            .map(|_| AtomicU64::new(0))
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
         let zero_joints_unclamped = joint_limits
             .iter()
             .all(|lim| lim.min_position_rad() <= 0.0 && lim.max_position_rad() >= 0.0);
@@ -1056,13 +1085,12 @@ impl LoopbackMcuTransport {
             joint_limits,
             zero_joints_unclamped,
             fast_session: SessionFastSlot::new(),
+            nominal_admit_cache: SessionFastSlot::new(),
             last_now_ns: AtomicI64::new(initial_now_ns),
             fast_path_permitted: AtomicBool::new(fast_path_permitted),
             fast_epoch: AtomicU64::new(0),
-            fast_cycle_seq: CachePadded(AtomicU64::new(0)),
             fast_clamp_activations: CachePadded(AtomicU64::new(0)),
-            fast_nonce_max: CachePadded(AtomicU64::new(0)),
-            fast_nonce_slots,
+            fast_nonce_window: FastNonceWindow::new(),
             connected: AtomicBool::new(true),
             force_timeout: AtomicBool::new(false),
             corrupt_receipt_signature: AtomicBool::new(false),
@@ -1083,38 +1111,32 @@ impl LoopbackMcuTransport {
         }
     }
 
-    fn reset_fast_nonce_window(&self) {
-        self.fast_nonce_max.store(0, Ordering::Release);
-        for slot in self.fast_nonce_slots.iter() {
-            slot.store(0, Ordering::Release);
-        }
-    }
-
     #[inline]
-    fn fast_nonce_check_and_record(&self, seq: u64) -> bool {
-        if seq == 0 {
-            return false;
-        }
-        let slot = &self.fast_nonce_slots[(seq as usize) & 1023];
-        loop {
-            let prev = slot.load(Ordering::Acquire);
-            if prev >= seq {
-                return false;
-            }
-            let max_seen = self.fast_nonce_max.load(Ordering::Acquire);
-            if seq.saturating_add(1024) <= max_seen {
-                return false;
-            }
-            if slot
-                .compare_exchange_weak(prev, seq, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                if seq > max_seen {
-                    self.fast_nonce_max.fetch_max(seq, Ordering::AcqRel);
-                }
-                return true;
+    fn verify_dual_channel_nominal_cached(
+        &self,
+        sample_now_us: u64,
+    ) -> Option<DualChannelAdmitReceipt> {
+        if let Some(cached) = self.nominal_admit_cache.load::<NominalAdmitReceiptSlot>() {
+            if cached.verified_at_us == sample_now_us {
+                return Some(DualChannelAdmitReceipt {
+                    decision: arkhe_safety_core::SafetyLayerDecision::Admit,
+                    receipt_hash: cached.receipt_hash,
+                    verified_joints: MCU_DOF_COUNT,
+                    max_divergence_nm: 0.0,
+                    max_sample_age_us: 0,
+                    verified_at_us: sample_now_us,
+                });
             }
         }
+        let receipt = self
+            .safety_layer
+            .verify_dual_channel_nominal(sample_now_us)
+            .ok()?;
+        self.nominal_admit_cache.publish(&NominalAdmitReceiptSlot {
+            verified_at_us: sample_now_us,
+            receipt_hash: receipt.receipt_hash,
+        });
+        Some(receipt)
     }
 
     /// Aplica clamps nominais 33-DOF sem adquirir `self.state` (`WatchdogStage::Nominal`).
@@ -1367,7 +1389,7 @@ impl McuTransport for LoopbackMcuTransport {
             .establish_authenticated_session(frame, client_eph_pk)
             .map_err(McuTransportError::McuRejected)?;
         drain_mcu_audit_ring(&mut guard.mcu);
-        self.reset_fast_nonce_window();
+        self.fast_nonce_window.reset();
         if let Some(snap) = guard.mcu.fast_session_snapshot() {
             self.fast_session.publish(&snap);
         } else {
@@ -1432,13 +1454,12 @@ impl McuTransport for LoopbackMcuTransport {
                                     self.last_now_ns.load(Ordering::Acquire),
                                 ) == 0
                             {
-                                if !self.fast_nonce_check_and_record(sequence) {
+                                if !self.fast_nonce_window.check_and_record(sequence) {
                                     return Err(McuTransportError::McuRejected(
                                         McuCommandError::InvalidProceedToken,
                                     ));
                                 }
-                                let cycle_seq =
-                                    self.fast_cycle_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                                let cycle_seq = sequence;
                                 if clamped_joints_count > 0 {
                                     self.fast_clamp_activations
                                         .fetch_add(clamped_joints_count as u64, Ordering::Relaxed);
@@ -1539,80 +1560,82 @@ impl McuTransport for LoopbackMcuTransport {
             let uptime_ms = self.uptime_ms_cached.load(Ordering::Acquire);
             if let Some(snap) = self.fast_session.load::<FastSessionSnapshot>() {
                 if snap.session_id() == session_id && uptime_ms < snap.expires_at_ms() {
-                    if let Some(token) = snap.precompute_fast_single_joint_nominal_cycle(
-                        &self.safety_layer,
-                        sample_now_us,
-                        session_id,
-                        sequence,
-                        intent_digest,
-                        request_mac,
-                        joint_idx,
-                        requested_joint,
-                    ) {
-                        let lim = self.joint_limits[joint_idx];
-                        let t = requested_joint
-                            .torque_nm
-                            .clamp(-lim.max_torque_nm(), lim.max_torque_nm());
-                        let v = requested_joint
-                            .velocity_radps
-                            .clamp(-lim.max_velocity_radps(), lim.max_velocity_radps());
-                        let p = requested_joint
-                            .position_rad
-                            .clamp(lim.min_position_rad(), lim.max_position_rad());
-                        let was_clamped = t != requested_joint.torque_nm
-                            || v != requested_joint.velocity_radps
-                            || p != requested_joint.position_rad;
-                        let clamped_joints_count = usize::from(was_clamped);
-                        let clamped_joint = ClampedJointCommand {
-                            joint_index: joint_idx as u8,
-                            torque_nm: t,
-                            velocity_radps: v,
-                            position_rad: p,
-                            was_clamped,
-                            stage: WatchdogStage::Nominal,
-                        };
+                    if let Some(admit_receipt) =
+                        self.verify_dual_channel_nominal_cached(sample_now_us)
+                    {
+                        if snap.verify_fast_single_joint_request_mac(
+                            session_id,
+                            sequence,
+                            intent_digest,
+                            request_mac,
+                            joint_idx,
+                            requested_joint,
+                        ) {
+                            let lim = self.joint_limits[joint_idx];
+                            let t = requested_joint
+                                .torque_nm
+                                .clamp(-lim.max_torque_nm(), lim.max_torque_nm());
+                            let v = requested_joint
+                                .velocity_radps
+                                .clamp(-lim.max_velocity_radps(), lim.max_velocity_radps());
+                            let p = requested_joint
+                                .position_rad
+                                .clamp(lim.min_position_rad(), lim.max_position_rad());
+                            let was_clamped = t != requested_joint.torque_nm
+                                || v != requested_joint.velocity_radps
+                                || p != requested_joint.position_rad;
+                            let clamped_joints_count = usize::from(was_clamped);
+                            let clamped_joint = ClampedJointCommand {
+                                joint_index: joint_idx as u8,
+                                torque_nm: t,
+                                velocity_radps: v,
+                                position_rad: p,
+                                was_clamped,
+                                stage: WatchdogStage::Nominal,
+                            };
 
-                        if self.fast_path_permitted.load(Ordering::Acquire)
-                            && self.fast_epoch.load(Ordering::Acquire) == epoch_before
-                            && elapsed_since_heartbeat_ms(
-                                now_ns,
-                                self.last_now_ns.load(Ordering::Acquire),
-                            ) == 0
-                        {
-                            if !self.fast_nonce_check_and_record(sequence) {
-                                return Err(McuTransportError::McuRejected(
-                                    McuCommandError::InvalidProceedToken,
-                                ));
+                            if self.fast_path_permitted.load(Ordering::Acquire)
+                                && self.fast_epoch.load(Ordering::Acquire) == epoch_before
+                                && elapsed_since_heartbeat_ms(
+                                    now_ns,
+                                    self.last_now_ns.load(Ordering::Acquire),
+                                ) == 0
+                            {
+                                if !self.fast_nonce_window.check_and_record(sequence) {
+                                    return Err(McuTransportError::McuRejected(
+                                        McuCommandError::InvalidProceedToken,
+                                    ));
+                                }
+                                let cycle_seq = sequence;
+                                if was_clamped {
+                                    self.fast_clamp_activations.fetch_add(1, Ordering::Relaxed);
+                                }
+                                let mut receipt = EtherCatMailboxReceipt {
+                                    cycle_seq,
+                                    mcu_uptime_ms: uptime_ms,
+                                    intent_digest,
+                                    stage: WatchdogStage::Nominal,
+                                    estop_tripped: false,
+                                    contactor_energized: true,
+                                    clamped_joints_count: clamped_joints_count as u8,
+                                    actuation_permitted: true,
+                                    mcu_signature: [0u8; 64],
+                                };
+                                snap.sign_receipt_in_place(&mut receipt);
+                                if self.corrupt_receipt_signature.load(Ordering::Acquire) {
+                                    receipt.mcu_signature[0] ^= 0xFF;
+                                }
+                                let outcome = CycleOutcome {
+                                    cycle_seq,
+                                    mcu_uptime_ms: uptime_ms,
+                                    stage: WatchdogStage::Nominal,
+                                    contactor_energized: true,
+                                    clamped_joints_count,
+                                    actuation_permitted: true,
+                                    receipt,
+                                };
+                                return Ok(Some((outcome, clamped_joint, admit_receipt)));
                             }
-                            let cycle_seq = self.fast_cycle_seq.fetch_add(1, Ordering::AcqRel) + 1;
-                            if was_clamped {
-                                self.fast_clamp_activations.fetch_add(1, Ordering::Relaxed);
-                            }
-                            let mut receipt = EtherCatMailboxReceipt {
-                                cycle_seq,
-                                mcu_uptime_ms: uptime_ms,
-                                intent_digest,
-                                stage: WatchdogStage::Nominal,
-                                estop_tripped: false,
-                                contactor_energized: true,
-                                clamped_joints_count: clamped_joints_count as u8,
-                                actuation_permitted: true,
-                                mcu_signature: [0u8; 64],
-                            };
-                            snap.sign_receipt_in_place(&mut receipt);
-                            if self.corrupt_receipt_signature.load(Ordering::Acquire) {
-                                receipt.mcu_signature[0] ^= 0xFF;
-                            }
-                            let outcome = CycleOutcome {
-                                cycle_seq,
-                                mcu_uptime_ms: uptime_ms,
-                                stage: WatchdogStage::Nominal,
-                                contactor_energized: true,
-                                clamped_joints_count,
-                                actuation_permitted: true,
-                                receipt,
-                            };
-                            return Ok(Some((outcome, clamped_joint, token.into_admit_receipt())));
                         }
                     }
                 }
@@ -1726,7 +1749,7 @@ pub struct McuSafetyPlaneClient<T: McuTransport = UnixSocketMcuTransport> {
     governance_signing_key: SigningKey,
     mcu_verifying_key: VerifyingKey,
     policy_digest: [u8; 32],
-    sequence: CachePadded<AtomicU64>,
+    sequence: ShardedSequenceAllocator,
     session_slot: SessionFastSlot<12>,
     session_handshake_lock: Mutex<()>,
     has_dual_channel_override: AtomicBool,
@@ -1785,7 +1808,7 @@ impl<T: McuTransport> McuSafetyPlaneClient<T> {
             governance_signing_key,
             mcu_verifying_key,
             policy_digest,
-            sequence: CachePadded(AtomicU64::new(0)),
+            sequence: ShardedSequenceAllocator::with_default_batch(),
             session_slot: SessionFastSlot::new(),
             session_handshake_lock: Mutex::new(()),
             has_dual_channel_override: AtomicBool::new(false),
@@ -1855,7 +1878,7 @@ impl<T: McuTransport> McuSafetyPlaneClient<T> {
             }
             self.session_slot.clear();
         }
-        let seq = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+        let seq = self.sequence.next_strict();
         let uptime_ms = self
             .transport
             .uptime_ms()
@@ -2028,7 +2051,7 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
     }
 
     fn forward_heartbeat(&self, now_ns: i64) -> Result<WatchdogStage, (BlockedCode, String)> {
-        let seq = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+        let seq = self.sequence.next_strict();
         let frame = CanFdIntentFrame {
             kind: CanFdCommandKind::Heartbeat,
             sequence: seq,
@@ -2051,7 +2074,7 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
         cmd: SafetyCommand,
         now_ns: i64,
     ) -> Result<SafetyDecision, (BlockedCode, String)> {
-        let seq = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+        let seq = self.sequence.next_strict();
         match cmd {
             SafetyCommand::Heartbeat => {
                 let stage = self.forward_heartbeat(now_ns)?;
@@ -2196,7 +2219,7 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
         if let Some(active) = self.session_slot.load::<ClientAuthSession>() {
             if !active.is_expired_at(now_ns) {
                 if !self.has_dual_channel_override.load(Ordering::Acquire) {
-                    let seq = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+                    let seq = self.sequence.next();
                     let req_mac = active.mac_state.compute_request_mac_single_joint(
                         seq,
                         &intent_digest,
@@ -2257,7 +2280,7 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
                     let mut requested = [JointActuationCommand::default(); MCU_DOF_COUNT];
                     requested[joint_idx] = requested_joint;
                     let dual_channel = self.resolve_dual_channel_input(now_ns);
-                    let seq = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+                    let seq = self.sequence.next();
                     let req_mac =
                         active
                             .mac_state
@@ -2332,7 +2355,7 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
 
             if let Some(ref active) = session_opt {
                 let active_session_id = active.session_id;
-                let seq = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+                let seq = self.sequence.next();
                 let req_mac = active
                     .mac_state
                     .compute_request_mac(seq, &intent_digest, &requested);
@@ -2364,7 +2387,7 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
                             let Some(cur) = current_session else {
                                 break;
                             };
-                            let fresh_seq = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+                            let fresh_seq = self.sequence.next_strict();
                             let fresh_mac = cur.mac_state.compute_request_mac(
                                 fresh_seq,
                                 &intent_digest,
@@ -2398,7 +2421,7 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
                             self.invalidate_session_if_matches(active_session_id);
                             session_opt = self.ensure_authenticated_session(now_ns)?;
                             if let Some(renewed) = session_opt.as_ref() {
-                                let retry_seq = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+                                let retry_seq = self.sequence.next_strict();
                                 let retry_mac = renewed.mac_state.compute_request_mac(
                                     retry_seq,
                                     &intent_digest,
@@ -2436,7 +2459,7 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
             if let Some((outcome, clamped_joints, admit_receipt)) = fast_result {
                 (outcome, clamped_joints, admit_receipt, session_opt)
             } else {
-                let seq = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+                let seq = self.sequence.next_strict();
                 let uptime_ms = self
                     .transport
                     .uptime_ms()
@@ -2842,7 +2865,7 @@ pub struct MmapNonceJournal {
     path: PathBuf,
     durability_policy: JournalDurabilityPolicy,
     capacity_entries: AtomicU64,
-    next_sequence: AtomicU64,
+    next_sequence: CachePadded<AtomicU64>,
     expand_lock: Mutex<()>,
     inner: Mutex<MmapJournalInner>,
     sink: Box<dyn JournalSink>,
@@ -3097,7 +3120,7 @@ impl MmapNonceJournal {
             path,
             durability_policy,
             capacity_entries: AtomicU64::new(capacity_entries),
-            next_sequence: AtomicU64::new(next_sequence),
+            next_sequence: CachePadded(AtomicU64::new(next_sequence)),
             expand_lock: Mutex::new(()),
             inner: Mutex::new(MmapJournalInner {
                 scanned_sequence: next_sequence,
@@ -4588,19 +4611,19 @@ impl ExtendedPoint {
 }
 
 /// Tabela comb assinada de 8 passagens sobre `Fe64` (`11 + 11 + 10 = 32` dentes,
-/// `1024 + 1024 + 512 = 2.560` pontos afins de Niels = **240 KiB por tabela / 480 KiB no total**,
-/// 5× menor que a tabela original de 2,45 MiB).
+/// `1024 + 1024 + 512 = 2.560` pontos afins de Niels em alocação contígua única = **240 KiB por tabela**).
 ///
-/// Executa apenas `7D + 47A` (~371M) com extração SWAR de 8 dentes em 1 multiplicação (`imul`).
+/// Executa apenas `7D + 47A` (~385 ops de corpo) com extração SWAR de 32 dentes em 4 multiplicações,
+/// mantendo verificação Ed25519 bit-a-bit idêntica.
 struct AffineNielsTable {
-    w0: Box<[AffineNielsPoint; 1024]>,
-    w1: Box<[AffineNielsPoint; 1024]>,
-    w2: Box<[AffineNielsPoint; 512]>,
+    entries: Box<[AffineNielsPoint; 2560]>,
 }
 
 impl AffineNielsTable {
     const PASSES: usize = 8;
     const TEETH: usize = 32; // 32 * 8 = 256 bits exatos
+    const W1_OFF: usize = 1024;
+    const W2_OFF: usize = 2048;
 
     fn create(point: &EdwardsPoint) -> Self {
         let start = ExtendedPoint::from_compressed(&point.compress().to_bytes())
@@ -4625,7 +4648,7 @@ impl AffineNielsTable {
             }
         }
 
-        let mut raw = Vec::with_capacity(1024 + 1024 + 512);
+        let mut raw = Vec::with_capacity(2560);
         // Sub-comb 0: dentes 0..11 (1024 entradas)
         for idx in 0..1024usize {
             let mut acc = tooth_pos[10];
@@ -4673,27 +4696,21 @@ impl AffineNielsTable {
         }
         let mut inv_acc = acc.invert_vartime();
         let d2 = Fe64::edwards_d2();
-        let mut niels = vec![AffineNielsPoint::IDENTITY; n];
+        let mut entries = Box::new([AffineNielsPoint::IDENTITY; 2560]);
         for i in (0..n).rev() {
             let prev = if i == 0 { Fe64::ONE } else { prefix[i - 1] };
             let z_inv = inv_acc.mul(&prev);
             inv_acc = inv_acc.mul(&raw[i].z);
             let x = raw[i].x.mul(&z_inv);
             let y = raw[i].y.mul(&z_inv);
-            niels[i] = AffineNielsPoint {
+            entries[i] = AffineNielsPoint {
                 y_plus_x: y.add(&x),
                 y_minus_x: y.sub(&x),
                 xy2d: x.mul(&y).mul(&d2),
             };
         }
 
-        let mut w0 = Box::new([AffineNielsPoint::IDENTITY; 1024]);
-        let mut w1 = Box::new([AffineNielsPoint::IDENTITY; 1024]);
-        let mut w2 = Box::new([AffineNielsPoint::IDENTITY; 512]);
-        w0.copy_from_slice(&niels[0..1024]);
-        w1.copy_from_slice(&niels[1024..2048]);
-        w2.copy_from_slice(&niels[2048..2560]);
-        Self { w0, w1, w2 }
+        Self { entries }
     }
 
     /// Converte um escalar canônico `0 <= s < L` para 4 limbs `u64` de bits assinados
@@ -4743,7 +4760,7 @@ impl AffineNielsTable {
         t0 | (t1 << 8) | (t2 << 16) | (t3 << 24)
     }
 
-    /// Calcula `s * base_table + k * neg_pk_table` em 8 passagens (`7D + 47A`, ~371M).
+    /// Calcula `s * base_table + k * neg_pk_table` em 8 passagens (`7D + 47A`, ~385 ops de corpo).
     #[inline]
     fn mul_two_scalars(
         base_table: &Self,
@@ -4759,39 +4776,39 @@ impl AffineNielsTable {
 
         let c0 = (sb7 & 0x7FF) as usize;
         let mut acc = if (c0 & 0x400) != 0 {
-            ExtendedPoint::from_niels_pos(&base_table.w0[c0 & 0x3FF])
+            ExtendedPoint::from_niels_pos(&base_table.entries[c0 & 0x3FF])
         } else {
-            ExtendedPoint::from_niels_neg(&base_table.w0[(!c0) & 0x3FF])
+            ExtendedPoint::from_niels_neg(&base_table.entries[(!c0) & 0x3FF])
         };
         let c1 = ((sb7 >> 11) & 0x7FF) as usize;
         acc = if (c1 & 0x400) != 0 {
-            acc.add_niels(&base_table.w1[c1 & 0x3FF])
+            acc.add_niels(&base_table.entries[Self::W1_OFF + (c1 & 0x3FF)])
         } else {
-            acc.sub_niels(&base_table.w1[(!c1) & 0x3FF])
+            acc.sub_niels(&base_table.entries[Self::W1_OFF + ((!c1) & 0x3FF)])
         };
         let c2 = ((sb7 >> 22) & 0x3FF) as usize;
         acc = if (c2 & 0x200) != 0 {
-            acc.add_niels(&base_table.w2[c2 & 0x1FF])
+            acc.add_niels(&base_table.entries[Self::W2_OFF + (c2 & 0x1FF)])
         } else {
-            acc.sub_niels(&base_table.w2[(!c2) & 0x1FF])
+            acc.sub_niels(&base_table.entries[Self::W2_OFF + ((!c2) & 0x1FF)])
         };
         let k0 = (kb7 & 0x7FF) as usize;
         acc = if (k0 & 0x400) != 0 {
-            acc.add_niels(&neg_pk_table.w0[k0 & 0x3FF])
+            acc.add_niels(&neg_pk_table.entries[k0 & 0x3FF])
         } else {
-            acc.sub_niels(&neg_pk_table.w0[(!k0) & 0x3FF])
+            acc.sub_niels(&neg_pk_table.entries[(!k0) & 0x3FF])
         };
         let k1 = ((kb7 >> 11) & 0x7FF) as usize;
         acc = if (k1 & 0x400) != 0 {
-            acc.add_niels(&neg_pk_table.w1[k1 & 0x3FF])
+            acc.add_niels(&neg_pk_table.entries[Self::W1_OFF + (k1 & 0x3FF)])
         } else {
-            acc.sub_niels(&neg_pk_table.w1[(!k1) & 0x3FF])
+            acc.sub_niels(&neg_pk_table.entries[Self::W1_OFF + ((!k1) & 0x3FF)])
         };
         let k2 = ((kb7 >> 22) & 0x3FF) as usize;
         acc = if (k2 & 0x200) != 0 {
-            acc.add_niels_xyz_only(&neg_pk_table.w2[k2 & 0x1FF])
+            acc.add_niels_xyz_only(&neg_pk_table.entries[Self::W2_OFF + (k2 & 0x1FF)])
         } else {
-            acc.sub_niels_xyz_only(&neg_pk_table.w2[(!k2) & 0x1FF])
+            acc.sub_niels_xyz_only(&neg_pk_table.entries[Self::W2_OFF + ((!k2) & 0x1FF)])
         };
 
         for pass in (0..7).rev() {
@@ -4801,39 +4818,39 @@ impl AffineNielsTable {
 
             let c0 = (sb & 0x7FF) as usize;
             acc = if (c0 & 0x400) != 0 {
-                acc.add_niels(&base_table.w0[c0 & 0x3FF])
+                acc.add_niels(&base_table.entries[c0 & 0x3FF])
             } else {
-                acc.sub_niels(&base_table.w0[(!c0) & 0x3FF])
+                acc.sub_niels(&base_table.entries[(!c0) & 0x3FF])
             };
             let c1 = ((sb >> 11) & 0x7FF) as usize;
             acc = if (c1 & 0x400) != 0 {
-                acc.add_niels(&base_table.w1[c1 & 0x3FF])
+                acc.add_niels(&base_table.entries[Self::W1_OFF + (c1 & 0x3FF)])
             } else {
-                acc.sub_niels(&base_table.w1[(!c1) & 0x3FF])
+                acc.sub_niels(&base_table.entries[Self::W1_OFF + ((!c1) & 0x3FF)])
             };
             let c2 = ((sb >> 22) & 0x3FF) as usize;
             acc = if (c2 & 0x200) != 0 {
-                acc.add_niels(&base_table.w2[c2 & 0x1FF])
+                acc.add_niels(&base_table.entries[Self::W2_OFF + (c2 & 0x1FF)])
             } else {
-                acc.sub_niels(&base_table.w2[(!c2) & 0x1FF])
+                acc.sub_niels(&base_table.entries[Self::W2_OFF + ((!c2) & 0x1FF)])
             };
             let k0 = (kb & 0x7FF) as usize;
             acc = if (k0 & 0x400) != 0 {
-                acc.add_niels(&neg_pk_table.w0[k0 & 0x3FF])
+                acc.add_niels(&neg_pk_table.entries[k0 & 0x3FF])
             } else {
-                acc.sub_niels(&neg_pk_table.w0[(!k0) & 0x3FF])
+                acc.sub_niels(&neg_pk_table.entries[(!k0) & 0x3FF])
             };
             let k1 = ((kb >> 11) & 0x7FF) as usize;
             acc = if (k1 & 0x400) != 0 {
-                acc.add_niels(&neg_pk_table.w1[k1 & 0x3FF])
+                acc.add_niels(&neg_pk_table.entries[Self::W1_OFF + (k1 & 0x3FF)])
             } else {
-                acc.sub_niels(&neg_pk_table.w1[(!k1) & 0x3FF])
+                acc.sub_niels(&neg_pk_table.entries[Self::W1_OFF + ((!k1) & 0x3FF)])
             };
             let k2 = ((kb >> 22) & 0x3FF) as usize;
             acc = if (k2 & 0x200) != 0 {
-                acc.add_niels_xyz_only(&neg_pk_table.w2[k2 & 0x1FF])
+                acc.add_niels_xyz_only(&neg_pk_table.entries[Self::W2_OFF + (k2 & 0x1FF)])
             } else {
-                acc.sub_niels_xyz_only(&neg_pk_table.w2[(!k2) & 0x1FF])
+                acc.sub_niels_xyz_only(&neg_pk_table.entries[Self::W2_OFF + ((!k2) & 0x1FF)])
             };
         }
 
@@ -8030,5 +8047,116 @@ mod tests {
         assert_eq!(slot.load::<TestPayload>(), None);
         let padded = CachePadded(AtomicU64::new(42));
         assert_eq!(padded.load(Ordering::Relaxed), 42);
+    }
+
+    #[test]
+    fn sharded_sequence_allocator_16_threads_monotonic_and_unique() {
+        let alloc = Arc::new(ShardedSequenceAllocator::with_default_batch());
+        assert_eq!(
+            alloc.batch_size(),
+            ShardedSequenceAllocator::DEFAULT_BATCH_SIZE
+        );
+
+        let other = ShardedSequenceAllocator::with_default_batch();
+        assert_eq!(other.next(), 1);
+
+        let threads = 16usize;
+        let per_thread = 250usize;
+        let barrier = Arc::new(std::sync::Barrier::new(threads));
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let a = Arc::clone(&alloc);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let mut seqs = Vec::with_capacity(per_thread);
+                let mut prev = 0u64;
+                for _ in 0..per_thread {
+                    let s = a.next();
+                    assert!(
+                        s > prev,
+                        "sequência deve ser estritamente crescente por thread"
+                    );
+                    prev = s;
+                    seqs.push(s);
+                }
+                seqs
+            }));
+        }
+
+        let mut all = Vec::with_capacity(threads * per_thread);
+        for h in handles {
+            all.extend(h.join().unwrap());
+        }
+        all.sort_unstable();
+        let max_seen = *all.last().unwrap();
+        all.dedup();
+        assert_eq!(
+            all.len(),
+            threads * per_thread,
+            "todas as sequências alocadas sob 16 threads devem ser globalmente únicas"
+        );
+        assert!(
+            alloc.next_strict() > max_seen,
+            "next_strict deve ser estritamente maior que qualquer lote já reservado"
+        );
+    }
+
+    #[test]
+    fn fast_nonce_window_rejects_zero_replays_and_expired_under_16_threads() {
+        let window = Arc::new(FastNonceWindow::new());
+        assert!(!window.check_and_record(0), "seq == 0 deve ser rejeitado");
+        assert!(window.check_and_record(1));
+        assert!(
+            !window.check_and_record(1),
+            "replay imediato deve ser rejeitado"
+        );
+
+        // Avança além de 1024 slots e valida rejeição de sequência expirada.
+        assert!(window.check_and_record(1_100));
+        assert!(window.max_seen() >= 1_100);
+        assert!(
+            !window.check_and_record(50),
+            "sequência fora da janela de 1024 slots deve ser rejeitada"
+        );
+        assert!(
+            window.check_and_record(200),
+            "sequência inédita dentro da janela de 1024 slots deve ser aceita"
+        );
+        assert!(
+            !window.check_and_record(200),
+            "replay dentro da janela de 1024 slots deve ser rejeitado"
+        );
+
+        // Reset limpa janela para nova sessão.
+        window.reset();
+        assert_eq!(window.max_seen(), 0);
+        assert!(window.check_and_record(1));
+        window.reset();
+
+        // Concorrência de 16 threads disputando exatamente as mesmas sequências: apenas 1 aceita cada.
+        let threads = 16usize;
+        let count = 512u64;
+        let barrier = Arc::new(std::sync::Barrier::new(threads));
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let w = Arc::clone(&window);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let mut accepted = 0u64;
+                for seq in 1..=count {
+                    if w.check_and_record(seq) {
+                        accepted += 1;
+                    }
+                }
+                accepted
+            }));
+        }
+        let total_accepted: u64 = handles.into_iter().map(|h| h.join().unwrap()).sum();
+        assert_eq!(
+            total_accepted, count,
+            "cada sequência na janela deve ser aceita exatamente uma vez sob 16 threads"
+        );
     }
 }
