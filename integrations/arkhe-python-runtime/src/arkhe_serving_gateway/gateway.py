@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import decimal
 import hashlib
 import hmac
 import importlib
@@ -17,7 +18,7 @@ import time
 import unicodedata
 import uuid
 from collections import deque
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -29,7 +30,7 @@ import httpx
 from fastapi import FastAPI, Header, Request, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.utils import get_openapi
-from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
 from pydantic import ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -106,6 +107,149 @@ from .observability import (
 _ASK_PROOF_DOMAIN_V2 = b"AKG:ASK:PROOF:v2\0"
 _VISION_EXTRACT_DOMAIN_V1 = b"AKG:VISION:EXTRACT:v1\0"
 _VISION_SIGN_DOMAIN_V1 = b"AKG:VISION:SIGN:v1\0"
+_ALLOWED_ASK_PROOF_KEYS: frozenset[str] = frozenset(
+    {
+        "tenant_id",
+        "evidence_ids",
+        "record_digest",
+        "algorithm_card_digest",
+    }
+)
+
+
+_JCS_MAX_SAFE_INT = 9_007_199_254_740_991
+
+
+def _jcs_normalize_utf8_nfc(text: str) -> str:
+    """Valida UTF-8 estrito e normaliza string em Unicode NFC (`UTF-8 -> NFC -> JCS`)."""
+    try:
+        text.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise ValueError(
+            f"FAIL_CLOSED: string inválida em UTF-8 proibida em JCS (RFC 8785): {text!r}"
+        ) from exc
+    return unicodedata.normalize("NFC", text)
+
+
+def _jcs_encode_number(value: int | float) -> str:
+    """Serializa número JSON segundo ECMAScript `Number::toString` (RFC 8785 §3.2.2.3)."""
+    if isinstance(value, bool):
+        raise ValueError(f"FAIL_CLOSED: booleano não é número JCS válido: {value!r}")
+    if isinstance(value, int):
+        if abs(value) > _JCS_MAX_SAFE_INT:
+            raise ValueError(
+                f"FAIL_CLOSED: inteiro fora da faixa segura IEEE-754 (±{_JCS_MAX_SAFE_INT}) em JCS: {value!r}"
+            )
+        return str(value)
+    if not math.isfinite(value):
+        raise ValueError(
+            f"FAIL_CLOSED: valor numérico não finito (NaN/Inf) proibido em JCS (RFC 8785): {value!r}"
+        )
+    if value == 0.0:
+        return "0"
+    sign = "-" if value < 0.0 else ""
+    _, digit_tuple, exp = decimal.Decimal(repr(abs(value))).as_tuple()
+    if not isinstance(exp, int):
+        raise ValueError(
+            f"FAIL_CLOSED: valor numérico não finito proibido em JCS (RFC 8785): {value!r}"
+        )
+    raw_digits = "".join(str(d) for d in digit_tuple)
+    digits = raw_digits.rstrip("0")
+    exp += len(raw_digits) - len(digits)
+    k = len(digits)
+    n = k + exp
+    if k <= n <= 21:
+        return sign + digits + ("0" * (n - k))
+    if 0 < n <= 21:
+        return sign + digits[:n] + "." + digits[n:]
+    if -6 < n <= 0:
+        return sign + "0." + ("0" * (-n)) + digits
+    e = n - 1
+    mantissa = digits if k == 1 else f"{digits[0]}.{digits[1:]}"
+    return f"{sign}{mantissa}e{'+' if e > 0 else '-'}{abs(e)}"
+
+
+def _jcs_encode_value(value: Any) -> str:
+    """Serializa valor JSON sob disciplina `UTF-8 -> NFC -> JCS` (RFC 8785) com `allow_nan=False`."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, Enum):
+        return _jcs_encode_value(value.value)
+    if isinstance(value, (int, float)):
+        return _jcs_encode_number(value)
+    if isinstance(value, str):
+        return json.dumps(_jcs_normalize_utf8_nfc(value), ensure_ascii=False, allow_nan=False)
+    if isinstance(value, (list, tuple)):
+        return "[" + ",".join(_jcs_encode_value(item) for item in value) + "]"
+    if isinstance(value, Mapping):
+        normalized_items: dict[str, Any] = {}
+        for key, item_value in value.items():
+            if not isinstance(key, str):
+                raise ValueError(f"FAIL_CLOSED: chave de objeto JCS deve ser string: {key!r}")
+            normalized_key = _jcs_normalize_utf8_nfc(key)
+            if normalized_key in normalized_items:
+                raise ValueError(
+                    f"FAIL_CLOSED: colisão de chaves após normalização NFC em JCS (RFC 8785): {normalized_key!r}"
+                )
+            normalized_items[normalized_key] = item_value
+        sorted_keys = sorted(normalized_items, key=lambda k: k.encode("utf-16-be"))
+        members = [
+            f"{json.dumps(k, ensure_ascii=False, allow_nan=False)}:{_jcs_encode_value(normalized_items[k])}"
+            for k in sorted_keys
+        ]
+        return "{" + ",".join(members) + "}"
+    raise ValueError(
+        f"FAIL_CLOSED: tipo não suportado para serialização JCS (RFC 8785): {type(value).__name__}"
+    )
+
+
+def _jcs_canonical_bytes(payload: Any) -> bytes:
+    """Serializa payload em bytes UTF-8 canônicos sob disciplina `UTF-8 -> NFC -> JCS` (RFC 8785)."""
+    return _jcs_encode_value(payload).encode("utf-8")
+
+
+_CACHE_CONTROL_NO_STORE = "no-store"
+_CACHE_CONTROL_JOB_ACTIVE = "private, no-cache"
+_CACHE_CONTROL_JOB_TERMINAL = "private, max-age=60, immutable"
+_VARY_JOB_STATUS = "Authorization, X-Tenant-Id"
+_TERMINAL_JOB_STATUSES = frozenset({JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.REJECTED})
+
+
+def _canonical_json_bytes(payload: Any) -> bytes:
+    """Serializa payload JSON de forma canônica e determinística para cálculo de ETag."""
+    return json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+
+
+def _compute_strong_etag(payload_bytes: bytes) -> str:
+    """Calcula um ETag forte entre aspas (`\"<sha256_hex>\"`) a partir dos bytes da representação."""
+    return f'"{hashlib.sha256(payload_bytes).hexdigest()}"'
+
+
+def _if_none_match_matches(header_value: str | None, etag: str) -> bool:
+    """Avalia `If-None-Match` seguindo a comparação fraca definida na RFC 9110 §13.1.2."""
+    target = etag.strip()
+    if not header_value or not target:
+        return False
+    target_normalized = target[2:].strip() if target.startswith("W/") else target
+    for candidate in header_value.split(","):
+        trimmed = candidate.strip()
+        if not trimmed:
+            continue
+        if trimmed == "*":
+            return True
+        normalized = trimmed[2:].strip() if trimmed.startswith("W/") else trimmed
+        if hmac.compare_digest(normalized, target_normalized):
+            return True
+    return False
+
+
 _NEGATION_TOKENS = frozenset(
     {
         "not",
@@ -1262,6 +1406,16 @@ class ArkheAskCitationVerifier:
                     "Rótulo epistêmico auto-declarado pelo gate arkhe-ask rejeitado em modo fail-closed.",
                 )
 
+            if not (set(proof_raw.keys()) <= _ALLOWED_ASK_PROOF_KEYS):
+                unknown_keys = sorted(
+                    str(k) for k in set(proof_raw.keys()) - _ALLOWED_ASK_PROOF_KEYS
+                )
+                raise UpstreamServingError(
+                    "unknown_citation_proof_fields",
+                    "FAIL_CLOSED: chaves desconhecidas em citation_proof do gate arkhe-ask: "
+                    f"{', '.join(unknown_keys)}.",
+                )
+
             try:
                 raw_card_digest = proof_raw.get("algorithm_card_digest")
                 upstream_card_digest = (
@@ -1844,14 +1998,9 @@ class UpstreamInferenceProxy:
 
 
 def _compute_job_payload_sha256(job_request: AsyncInferenceJobRequest) -> str:
-    """Calcula SHA-256 canônico determinístico do payload do job (excluindo `idempotency_key`)."""
-    canonical_payload = job_request.model_dump(mode="json", exclude={"idempotency_key"})
-    encoded = json.dumps(
-        canonical_payload,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-    ).encode("utf-8")
+    """Calcula SHA-256 canônico determinístico (`UTF-8 -> NFC -> JCS`) do payload do job."""
+    canonical_payload = job_request.model_dump(mode="python", exclude={"idempotency_key"})
+    encoded = _jcs_canonical_bytes(canonical_payload)
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -2295,7 +2444,7 @@ class TtsAntiDeepfakeGate:
         tenant_id: str,
         turn_id: str,
     ) -> str:
-        payload = json.dumps(
+        payload = _jcs_canonical_bytes(
             {
                 "stage": "G0",
                 "voice": voice.strip(),
@@ -2303,10 +2452,8 @@ class TtsAntiDeepfakeGate:
                 "consent_scope": consent_scope.strip(),
                 "tenant_id": tenant_id.strip(),
                 "turn_id": turn_id.strip(),
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8")
+            }
+        )
         return hashlib.sha256(b"ARKHE:TTS:G0:CANDIDATE:v7\0" + payload).hexdigest()
 
     def _compute_gate_chain(
@@ -2582,7 +2729,7 @@ class TtsAntiDeepfakeGate:
     ) -> SyntheticProvenanceTag:
         """Anexa marcador de proveniência sintética C4/C2PA determinístico ao áudio TTS."""
         audio_sha256 = hashlib.sha256(audio_bytes).hexdigest()
-        manifest_payload = json.dumps(
+        manifest_payload = _jcs_canonical_bytes(
             {
                 "ring_stage": "C4",
                 "standard": "C2PA-v2.1",
@@ -2596,10 +2743,8 @@ class TtsAntiDeepfakeGate:
                 "receipt_digest": receipt_header.receipt_digest,
                 "policy_epoch": receipt_header.policy_epoch,
                 "safety_plane_epoch": receipt_header.safety_plane_epoch,
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8")
+            }
+        )
         c2pa_manifest_digest = hashlib.sha256(
             b"ARKHE:C4:C2PA:TTS:v7\0" + manifest_payload
         ).hexdigest()
@@ -4092,7 +4237,20 @@ def create_serving_gateway_app(
             else:
                 quota_guard.settle(reservation_id, answer, interrupted=interrupted)
 
-    @app.get("/metrics", response_class=PlainTextResponse)
+    @app.get(
+        "/metrics",
+        response_class=PlainTextResponse,
+        responses={
+            200: {
+                "headers": {
+                    "Cache-Control": {
+                        "description": "Diretiva de cache HTTP para métricas operacionais sem armazenamento intermediário",
+                        "schema": {"type": "string", "const": _CACHE_CONTROL_NO_STORE},
+                    }
+                }
+            }
+        },
+    )
     async def prometheus_metrics() -> PlainTextResponse:
         parts = [
             part.rstrip("\n")
@@ -4107,11 +4265,22 @@ def create_serving_gateway_app(
         return PlainTextResponse(
             content=content,
             media_type=PROMETHEUS_CONTENT_TYPE,
+            headers={"Cache-Control": _CACHE_CONTROL_NO_STORE},
         )
 
     @app.get(
         "/healthz",
-        responses={503: _problem_openapi_response("Dependência ou fila indisponível")},
+        responses={
+            200: {
+                "headers": {
+                    "Cache-Control": {
+                        "description": "Diretiva de cache HTTP para diagnóstico de saúde sem armazenamento intermediário",
+                        "schema": {"type": "string", "const": _CACHE_CONTROL_NO_STORE},
+                    }
+                }
+            },
+            503: _problem_openapi_response("Dependência ou fila indisponível"),
+        },
     )
     async def healthz() -> JSONResponse:
         try:
@@ -4123,6 +4292,7 @@ def create_serving_gateway_app(
                 detail=exc.detail,
                 instance="/healthz",
                 health_status="degraded",
+                headers={"Cache-Control": _CACHE_CONTROL_NO_STORE},
             )
         return JSONResponse(
             status_code=200,
@@ -4133,6 +4303,7 @@ def create_serving_gateway_app(
                 "default_max_context_tokens": cfg.default_max_context_tokens,
                 "queue": queue_status,
             },
+            headers={"Cache-Control": _CACHE_CONTROL_NO_STORE},
         )
 
     @app.post(
@@ -5355,10 +5526,30 @@ def create_serving_gateway_app(
             celery_task_id=record.celery_task_id,
         )
 
+    _job_cache_openapi_headers: dict[str, Any] = {
+        "Cache-Control": {
+            "description": "Política de cache HTTP (`private, no-cache` enquanto ativo; `private, max-age=60, immutable` em estado terminal)",
+            "schema": {"type": "string"},
+        },
+        "ETag": {
+            "description": "ETag forte entre aspas baseado no SHA-256 da serialização canônica do AsyncJobRecord",
+            "schema": {"type": "string"},
+        },
+        "Vary": {
+            "description": "Cabeçalhos de autenticação e isolamento de tenant que variam a representação (`Authorization, X-Tenant-Id`)",
+            "schema": {"type": "string", "const": _VARY_JOB_STATUS},
+        },
+    }
+
     @app.get(
         "/v1/serving/jobs/{job_id}",
         response_model=AsyncJobRecord,
         responses={
+            200: {"headers": _job_cache_openapi_headers},
+            304: {
+                "description": "Not Modified",
+                "headers": _job_cache_openapi_headers,
+            },
             401: _problem_openapi_response("Não autorizado"),
             403: _problem_openapi_response("Cabeçalho X-Tenant-Id obrigatório ausente"),
             404: _problem_openapi_response("Job não encontrado"),
@@ -5372,6 +5563,7 @@ def create_serving_gateway_app(
         request: Request,
         authorization: str | None = Header(default=None),
         x_tenant_id: str | None = Header(default=None, alias="X-Tenant-Id"),
+        if_none_match: str | None = Header(default=None, alias="If-None-Match"),
     ) -> Any:
         _enforce_auth(authorization)
         tenant_id = (x_tenant_id or "").strip()
@@ -5408,7 +5600,29 @@ def create_serving_gateway_app(
                 detail="Job não encontrado.",
                 http_status=404,
             )
-        return record
+        payload_bytes = _canonical_json_bytes(record.model_dump(mode="json"))
+        etag = _compute_strong_etag(payload_bytes)
+        cache_control = (
+            _CACHE_CONTROL_JOB_TERMINAL
+            if record.status in _TERMINAL_JOB_STATUSES
+            else _CACHE_CONTROL_JOB_ACTIVE
+        )
+        cache_headers = {
+            "ETag": etag,
+            "Cache-Control": cache_control,
+            "Vary": _VARY_JOB_STATUS,
+        }
+        raw_if_none_match_values = request.headers.getlist("if-none-match")
+        effective_if_none_match = (
+            ", ".join(raw_if_none_match_values) if raw_if_none_match_values else if_none_match
+        )
+        if _if_none_match_matches(effective_if_none_match, etag):
+            return Response(status_code=304, headers=cache_headers)
+        return JSONResponse(
+            status_code=200,
+            content=json.loads(payload_bytes),
+            headers=cache_headers,
+        )
 
     @app.post(
         "/v1/serving/vision/extract",

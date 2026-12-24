@@ -49,24 +49,22 @@ from arkhe_runtime.aaca_gates_ag5_ag7 import (
     AacaAlgorithmId,
     AacaFamilyId,
     AacaGateStatus,
-    AdversarialTestSpec,
+    AdversarialMechanismTest,
     Ag5TreeEvidence,
     Ag6SvmEvidence,
     Ag7UnsupervisedEvidence,
+    AlgorithmCardV1,
     GateAG5TreeEnsembles,
     GateAG6MarginSvm,
     GateAG7UnsupervisedLatent,
     IdentifiabilityTestSpec,
-    ImpossibilityBoundSpec,
-    ImpossibilityBoundType,
+    ImpossibilityBound,
+    ImpossibilityBoundKind,
     _canonical_digest,
     measure_tree_split_stability,
 )
 from arkhe_runtime.aaca_gates_ag5_ag7 import (
     AacaGateId as Ag57GateId,
-)
-from arkhe_runtime.aaca_gates_ag5_ag7 import (
-    AlgorithmCard as Ag57Card,
 )
 from arkhe_runtime.aaca_operational_seams import (
     AACA_RECEIPT_REF_DOMAIN,
@@ -78,7 +76,6 @@ from arkhe_runtime.ag8_neural_rl_gate import (
     Ag8NeuralRlGate,
     NeuralVerificationArtifact,
     NeuralVerificationMethod,
-    RobustnessVanillaGapReport,
 )
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
 from arkhe_runtime.experiment_contract import (
@@ -103,27 +100,30 @@ def _build_ag57_card(
     gate: Ag57GateId,
     *,
     mechanism_removed: str,
-) -> Ag57Card:
-    return Ag57Card(
-        algorithm_id=alg,
-        family_id=fam,
-        gate_id=gate,
-        invariant_statement=f"Invariante operacional verificado para {alg.value}",
-        invariant_derivation="Derivado via análise de estabilidade, margem e cobertura sob shift.",
+) -> AlgorithmCardV1:
+    return AlgorithmCardV1(
+        algorithm_id=alg.value,
+        family=fam,
+        admission_gate=gate,
+        problem_class="tabular_structured_and_latent_estimation",
+        inductive_bias="regularizacao_explicita_e_fronteira_controlada",
+        invariant_derivation=(
+            f"Invariante operacional verificado para {alg.value}: "
+            "derivado via análise de estabilidade, margem e cobertura sob shift."
+        ),
         failure_modes=("shift_distribuicao", "colapso_identificabilidade"),
-        adversarial_test=AdversarialTestSpec(
-            name=f"adv_{alg.value.lower()}",
+        adversarial_test=AdversarialMechanismTest(
+            test_name=f"adv_{alg.value.lower()}",
             mechanism_removed=mechanism_removed,
             expected_failure="degradacao_detectada_fail_closed",
         ),
-        impossibility_bound=ImpossibilityBoundSpec(
-            bound_type=ImpossibilityBoundType.PAC,
+        impossibility_bound=ImpossibilityBound(
+            kind=ImpossibilityBoundKind.PAC,
             statement="n >= O((d + log(1/delta)) / eps^2)",
-            required_sample_size=100,
-            observed_sample_size=500,
+            sample_complexity_condition="n >= min_samples_n",
+            min_samples_n=100,
+            observed_samples_n=500,
         ),
-        problem_class="tabular_structured_and_latent_estimation",
-        inductive_bias="regularizacao_explicita_e_fronteira_controlada",
     )
 
 
@@ -452,6 +452,8 @@ def test_aaca_conformance_v1_golden_vectors() -> None:
 
     # 4. Veredito A-G8 (A20 CNN robusta com vanilla_gap explícito + CROWN-LiRPA)
     ag8_vec = gates_vec["ag8_a20_cnn_robust"]
+    ag8_formal_vec = doc["jcs_unicode_parity"]["aaca_formal_bridge"]
+    ag8_formal_cert = _build_formal_cert_from_vector(ag8_formal_vec["certificate"])
     v_ag8 = Ag8NeuralRlGate().evaluate(
         Ag8ModelSubmission(
             algorithm_id=Ag8AlgorithmId.A20_CNN,
@@ -464,12 +466,12 @@ def test_aaca_conformance_v1_golden_vectors() -> None:
                 artifact_hash="5" * 64,
                 verifier_version="auto-lirpa-0.6.0",
                 verified=True,
-                formal_proof_ref="lean4://Arkhe/CROWN/A20.lean",
+                formal_proof_ref=ag8_formal_vec["sha256_hex"],
                 crown_lirpa_epsilon=Decimal("0.03137"),
             ),
-            vanilla_gap_report=RobustnessVanillaGapReport(
-                vanilla_clean_accuracy=Decimal("0.935"),
-                robust_clean_accuracy=Decimal("0.842"),
+            vanilla_gap_report=VanillaGapReport(
+                clean_metric=Decimal("0.935"),
+                robust_metric=Decimal("0.842"),
                 robust_adversarial_accuracy=Decimal("0.541"),
                 vanilla_gap=Decimal("-0.093"),
                 perturbation_norm="L_inf",
@@ -478,6 +480,7 @@ def test_aaca_conformance_v1_golden_vectors() -> None:
                 evaluated_samples=10_000,
                 explicitly_reported=True,
             ),
+            formal_certificate=ag8_formal_cert,
         )
     )
     assert v_ag8.status.value == ag8_vec["expected_status"]

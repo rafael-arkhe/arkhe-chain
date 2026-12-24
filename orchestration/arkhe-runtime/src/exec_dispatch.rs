@@ -16,10 +16,6 @@ use crate::{
         validate_effect_transition, EffectLedgerError, EffectLedgerState,
         EffectLedgerTransitionRecord,
     },
-    portable_wer::{
-        build_hardened_http_client, read_http_body_bounded, validate_service_url_with_loopback,
-        MAX_HTTP_RESPONSE_BYTES,
-    },
     readiness_barrier::{
         PostCrashReconciliationSource, DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED,
     },
@@ -1320,6 +1316,11 @@ struct ProviderHttpResponse {
     extra: BTreeMap<String, Value>,
 }
 
+use arkhe_runtime_client::http_egress::{
+    build_hardened_http_client, read_http_body_bounded, validate_service_url_with_loopback,
+    MAX_HTTP_RESPONSE_BYTES,
+};
+
 /// Direct HTTP external provider client sending `Idempotency-Key` derived from
 /// `WorkIntent::operation_id()` and bearer credentials held on the host runtime.
 pub struct HttpExternalProviderClient {
@@ -1427,9 +1428,9 @@ impl ExternalProviderClient for HttpExternalProviderClient {
             ));
         }
 
-        let body_bytes =
-            read_http_body_bounded(resp, MAX_HTTP_RESPONSE_BYTES, "external provider").await?;
-        let parsed = serde_json::from_slice::<ProviderHttpResponse>(&body_bytes).map_err(|e| {
+        let body =
+            read_http_body_bounded(resp, MAX_HTTP_RESPONSE_BYTES, &endpoint.provider_id).await?;
+        let parsed = serde_json::from_slice::<ProviderHttpResponse>(&body).map_err(|e| {
             format!(
                 "invalid response JSON from external provider '{}': {e}",
                 endpoint.provider_id

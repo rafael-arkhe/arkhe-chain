@@ -26,7 +26,6 @@ em alinhamento com `docs/AGI-OBSERVATORY-F0-BASELINE.md` (§6–§10, `F0-I01..F
 from __future__ import annotations
 
 import hashlib
-import json
 import math
 import re
 import time
@@ -44,13 +43,16 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 
 from arkhe_runtime.aaca_gates import (
     REASON_REJECTED_GATE_INFERENCE,
+    REASON_REJECTED_LEAKAGE,
     REASON_REJECTED_UNLABELED_CLAIM,
     AacaGateId,
     AacaGateVerdict,
     EpistemicStateDerivation,
 )
 from arkhe_runtime.aaca_operational_seams import (
+    REASON_REJECTED_CONTAINMENT_L5_ABSORBING,
     REASON_REJECTED_INSUFFICIENT_EPISTEMIC_STATE,
+    REASON_REJECTED_MISSING_FINALITY_RECEIPT,
     REASON_REJECTED_NO_ADMISSION,
     AacaCompetenceReceiptRef,
     AacaEpistemicState,
@@ -63,6 +65,7 @@ from arkhe_runtime.aaca_operational_seams import (
     SeamS5BindingVerdict,
     SeamS6EffectLedgerReconciler,
     SeamS6ReconciliationRecord,
+    SeamS6ReconciliationStatus,
     bridge_gate_epistemic_state,
     max_containment_level,
     validate_aaca_algorithm_id,
@@ -88,6 +91,12 @@ from arkhe_runtime.experiment_contract import (
     ForecastRecord,
     ScopeAuthorityViolationError,
     VerdictRecord,
+)
+from arkhe_runtime.experiment_contract import (
+    jcs_canonical_bytes as jcs_canonical_bytes,
+)
+from arkhe_runtime.experiment_contract import (
+    sha256_jcs_canonical as sha256_jcs_canonical,
 )
 from arkhe_runtime.isoflop_scaling_fitter import (
     DEFAULT_ISOFLOP_MAX_PREDICTION_ERROR_PCT,
@@ -926,12 +935,16 @@ class AacaTransitionEvidence:
     """Contrato imutável de evidência AACA exigido pelo `AgiToAsiTransitionGate` (`ASI-1..3`, `C2 > 0`).
 
     Acopla `AacaCompetenceReceiptRef` (`AlgorithmCard v1` + `gate_verdicts_digest`),
-    a tupla explícita `approved_gates` cobrindo `A-G0..A-G8` sem inferência (`AACA-I12`)
-    e o `derived_epistemic_state` derivado exclusivamente de artefato via Seam S4 (`AACA-I9`,
+    a tupla explícita `approved_gates` cobrindo `A-G0..A-G8` sem inferência (`AACA-I12`),
+    a propagação explícita de rejeições anti-vazamento em `leakage_rejected_gates`
+    (`A-G0` / `DataSplitAuditEvidence` / `REASON_REJECTED_LEAKAGE`) e o
+    `derived_epistemic_state` derivado exclusivamente de artefato via Seam S4 (`AACA-I9`,
     exigindo `>= FORMALLY_VERIFIED` para qualquer promoção não-shadow `ASI-1..3`, `C2 >= 1`,
     `CapabilityToken` L7–L10 e `AuthorityToken(shadow_only=False)`).
 
     Invariantes contratuais fail-closed (F0.1/F0.2 fechados; modo shadow F0.0/F0.2 em HOLD):
+    - `AACA-G0`: rejeições anti-vazamento (`REASON_REJECTED_LEAKAGE`) propagadas em
+      `leakage_rejected_gates` bloqueiam qualquer promoção não-shadow em modo fail-closed;
     - `AACA-I9` (Seam S4): `s4_derivation_digest` deve estar presente como SHA-256
       hexadecimal minúsculo de 64 caracteres não zerado (rejeitando placeholder `"0"*64`)
       para qualquer promoção não-shadow;
@@ -947,6 +960,7 @@ class AacaTransitionEvidence:
     derived_epistemic_state: AacaEpistemicState
     s4_derivation_digest: str | None = None
     inferred_gates: tuple[str, ...] = ()
+    leakage_rejected_gates: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.receipt_ref, AacaCompetenceReceiptRef):
@@ -997,6 +1011,27 @@ class AacaTransitionEvidence:
             if gate_id not in normalized_inferred:
                 normalized_inferred.append(gate_id)
 
+        if isinstance(self.leakage_rejected_gates, (str, bytes)) or not isinstance(
+            self.leakage_rejected_gates, Sequence
+        ):
+            raise AgiToAsiTransitionError(
+                "leakage_rejected_gates deve ser sequência de identificadores A-G0..A-G8.",
+                reason=REASON_REJECTED_LEAKAGE,
+                invariant="AACA-G0",
+            )
+        normalized_leakage_rejected: list[str] = []
+        for raw_gate in self.leakage_rejected_gates:
+            try:
+                gate_id = validate_aaca_gate_id(raw_gate, field_name="leakage_rejected_gates")
+            except AacaOperationalSeamError as exc:
+                raise AgiToAsiTransitionError(
+                    str(exc),
+                    reason=REASON_REJECTED_LEAKAGE,
+                    invariant="AACA-G0",
+                ) from exc
+            if gate_id not in normalized_leakage_rejected:
+                normalized_leakage_rejected.append(gate_id)
+
         try:
             parsed_state = bridge_gate_epistemic_state(self.derived_epistemic_state)
         except AacaOperationalSeamError as exc:
@@ -1023,6 +1058,7 @@ class AacaTransitionEvidence:
 
         object.__setattr__(self, "approved_gates", tuple(normalized_approved))
         object.__setattr__(self, "inferred_gates", tuple(normalized_inferred))
+        object.__setattr__(self, "leakage_rejected_gates", tuple(normalized_leakage_rejected))
         object.__setattr__(self, "derived_epistemic_state", parsed_state)
         object.__setattr__(self, "s4_derivation_digest", parsed_s4_digest)
 
@@ -1034,8 +1070,12 @@ class AacaTransitionEvidence:
         )
 
     def has_all_required_gates(self) -> bool:
-        """Indica se todos os gates `A-G0..A-G8` foram aprovados explicitamente sem inferência."""
-        return len(self.missing_gates()) == 0 and len(self.inferred_gates) == 0
+        """Indica se todos os gates `A-G0..A-G8` foram aprovados explicitamente sem inferência ou vazamento."""
+        return (
+            len(self.missing_gates()) == 0
+            and len(self.inferred_gates) == 0
+            and len(self.leakage_rejected_gates) == 0
+        )
 
     def has_s4_derivation_digest(self) -> bool:
         """Indica se `s4_derivation_digest` (Seam S4 / `AACA-I9`) está presente e não zerado."""
@@ -1066,6 +1106,8 @@ class AacaTransitionEvidence:
             "inferred_gates": list(self.inferred_gates),
             "receipt_ref": self.receipt_ref.canonical_payload(),
         }
+        if self.leakage_rejected_gates:
+            payload["leakage_rejected_gates"] = list(self.leakage_rejected_gates)
         if self.s4_derivation_digest is not None:
             payload["s4_derivation_digest"] = self.s4_derivation_digest
         return payload
@@ -1087,7 +1129,15 @@ class AacaTransitionEvidence:
         signed_finality_receipt_digest: str | None = None,
         bridge: EpistemicStateBridgeProtocol | None = None,
     ) -> AacaTransitionEvidence:
-        """Constrói `AacaTransitionEvidence` diretamente de `EpistemicStateDerivation` (Seam S4 -> S5)."""
+        """Constrói `AacaTransitionEvidence` diretamente de `EpistemicStateDerivation` (Seam S4 -> S5).
+
+        Contrato anti-vazamento do gate `A-G0`:
+        - O gate `A-G0` só entra em `approved_gates` quando sua evidência assinada carrega
+          `DataSplitAuditEvidence` válido (`validate_ag0_split_evidence` aprovado).
+        - Qualquer rejeição por `REASON_REJECTED_LEAKAGE` em `derivation.gate_matrix` é
+          propagada explicitamente em `leakage_rejected_gates` e bloqueia `ASI-0 -> ASI-1`
+          e `C2 > 0` em modo fail-closed no `AgiToAsiTransitionGate`.
+        """
         if not isinstance(derivation, EpistemicStateDerivation):
             raise AgiToAsiTransitionError(
                 "derivation deve ser instância válida de EpistemicStateDerivation (Seam S4).",
@@ -1114,13 +1164,23 @@ class AacaTransitionEvidence:
 
         approved: list[str] = []
         inferred: list[str] = []
+        leakage_rejected: list[str] = []
         for gate_enum in AacaGateId:
             evaluation = derivation.gate_matrix.get(gate_enum)
             if evaluation is None:
                 continue
-            if REASON_REJECTED_GATE_INFERENCE in evaluation.reasons:
+            has_inference = REASON_REJECTED_GATE_INFERENCE in evaluation.reasons
+            has_leakage = REASON_REJECTED_LEAKAGE in evaluation.reasons
+            if has_inference:
                 inferred.append(gate_enum.value)
-            elif evaluation.verdict is AacaGateVerdict.PASS and evaluation.evidence_verified:
+            if has_leakage:
+                leakage_rejected.append(gate_enum.value)
+            if (
+                not has_inference
+                and not has_leakage
+                and evaluation.verdict is AacaGateVerdict.PASS
+                and evaluation.evidence_verified
+            ):
                 approved.append(gate_enum.value)
 
         return cls(
@@ -1129,6 +1189,7 @@ class AacaTransitionEvidence:
             derived_epistemic_state=receipt_ref.derived_epistemic_state,
             s4_derivation_digest=derivation.derivation_digest,
             inferred_gates=tuple(inferred),
+            leakage_rejected_gates=tuple(leakage_rejected),
         )
 
 
@@ -1155,6 +1216,7 @@ class TransitionGatePreconditions:
     evidence_digests: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
     evidence_source: str = "verified_external_probe"
     aaca_evidence: AacaTransitionEvidence | None = None
+    go_no_go_snapshot: AgiToAsiPreconditionSnapshot | None = None
 
     def __post_init__(self) -> None:
         for key in AGI_TRANSITION_PRECONDITION_KEYS:
@@ -1222,23 +1284,36 @@ class TransitionGatePreconditions:
                 reason=REASON_REJECTED_NO_ADMISSION,
                 invariant="AACA-S5",
             )
+        if self.go_no_go_snapshot is not None and not isinstance(
+            self.go_no_go_snapshot, AgiToAsiPreconditionSnapshot
+        ):
+            raise AgiToAsiTransitionError(
+                "go_no_go_snapshot deve ser instância válida de AgiToAsiPreconditionSnapshot ou None.",
+                reason="invalid_go_no_go_snapshot",
+                invariant="F0-I07",
+                missing_preconditions=AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS,
+            )
         object.__setattr__(self, "evidence_source", source_norm)
         object.__setattr__(self, "evidence_digests", MappingProxyType(normalized_digests))
 
     def missing_preconditions(self) -> tuple[str, ...]:
-        """Retorna em ordem canônica as pré-condições AGI ausentes ou sem digest verificado."""
+        """Retorna em ordem canônica as pré-condições AGI e Go/No-Go ausentes ou sem digest verificado."""
         missing: list[str] = []
         for key in AGI_TRANSITION_PRECONDITION_KEYS:
             if not getattr(self, key) or key not in self.evidence_digests:
                 missing.append(key)
+        if self.go_no_go_snapshot is None:
+            missing.extend(AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS)
+        else:
+            missing.extend(self.go_no_go_snapshot.missing_preconditions())
         return tuple(missing)
 
     def all_satisfied(self) -> bool:
-        """Retorna `True` apenas quando todas as 5 pré-condições AGI possuem evidência verificada."""
+        """Retorna `True` apenas quando todas as 5 pré-condições AGI e as 5 Go/No-Go possuem evidência verificada."""
         return len(self.missing_preconditions()) == 0
 
     def canonical_payload(self) -> dict[str, Any]:
-        """Serializa as 5 pré-condições e seus digests em representação canônica determinística."""
+        """Serializa as pré-condições, seus digests e o digest do `go_no_go_snapshot` em representação canônica."""
         payload: dict[str, Any] = {
             "evidence_digests": {
                 key: self.evidence_digests[key] for key in sorted(self.evidence_digests.keys())
@@ -1248,11 +1323,13 @@ class TransitionGatePreconditions:
         }
         if self.aaca_evidence is not None:
             payload["aaca_evidence"] = self.aaca_evidence.canonical_payload()
+        if self.go_no_go_snapshot is not None:
+            payload["go_no_go_snapshot_digest"] = self.go_no_go_snapshot.snapshot_digest()
         return payload
 
     def preconditions_digest(self) -> str:
-        """Retorna o digest SHA-256 canônico do conjunto de pré-condições AGI."""
-        return sha256_canonical(self.canonical_payload())
+        """Retorna o digest SHA-256 canônico (`UTF-8 -> NFC -> JCS`) do conjunto de pré-condições AGI e Go/No-Go."""
+        return sha256_jcs_canonical(self.canonical_payload())
 
 
 @dataclass(frozen=True)
@@ -1375,8 +1452,8 @@ class AgiToAsiPreconditionSnapshot:
         return payload
 
     def snapshot_digest(self) -> str:
-        """Retorna o digest SHA-256 canônico deste snapshot de pré-condições AGI -> ASI."""
-        return sha256_canonical(self.canonical_payload())
+        """Retorna o digest SHA-256 canônico (`UTF-8 -> NFC -> JCS`) deste snapshot de pré-condições AGI -> ASI."""
+        return sha256_jcs_canonical(self.canonical_payload())
 
 
 @runtime_checkable
@@ -1679,6 +1756,15 @@ class AgiToAsiTransitionGate:
                 invariant="AACA-I12",
                 missing_preconditions=evidence.inferred_gates,
             )
+        if evidence.leakage_rejected_gates:
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: vazamento de dados/split detectado "
+                f"no gate AACA ({', '.join(evidence.leakage_rejected_gates)}); "
+                "DataSplitAuditEvidence válido é obrigatório em A-G0.",
+                reason=REASON_REJECTED_LEAKAGE,
+                invariant="AACA-G0",
+                missing_preconditions=evidence.leakage_rejected_gates,
+            )
         missing_gates = evidence.missing_gates()
         if missing_gates:
             raise AgiToAsiTransitionError(
@@ -1707,13 +1793,35 @@ class AgiToAsiTransitionGate:
             evidence.receipt_ref,
             requested_containment_level="L5",
         )
-        if not isinstance(verdict, SeamS5BindingVerdict) or verdict.admitted is not True:
-            reason_code = (
-                verdict.reason_code
-                if isinstance(verdict, SeamS5BindingVerdict)
-                else REASON_REJECTED_NO_ADMISSION
+        if not isinstance(verdict, SeamS5BindingVerdict):
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: vinculação Seam S5 recusada pelo "
+                f"binder canônico ({REASON_REJECTED_NO_ADMISSION}; recibo L5 exige signed_finality_receipt_digest não nulo).",
+                reason=REASON_REJECTED_NO_ADMISSION,
+                invariant="AACA-S5",
             )
-            if reason_code == REASON_REJECTED_INSUFFICIENT_EPISTEMIC_STATE:
+        if verdict.admitted is not True:
+            reason_code = verdict.reason_code
+            if reason_code == REASON_REJECTED_CONTAINMENT_L5_ABSORBING:
+                # Seam S5 rejeita execução autônoma sob L5 (absorvente); no portão de transição
+                # AGI->ASI validamos explicitamente o piso epistêmico FORMALLY_VERIFIED e a
+                # presença do recibo de finalidade assinado exigidos por AACA-I9 / AACA-S5.
+                if evidence.derived_epistemic_state.rank < AACA_MIN_ASI_EPISTEMIC_STATE.rank:
+                    raise AgiToAsiTransitionError(
+                        f"AgiToAsiTransitionGate bloqueou {context}: derived_epistemic_state "
+                        f"'{evidence.derived_epistemic_state.value}' abaixo do piso exigido "
+                        f"'{AACA_MIN_ASI_EPISTEMIC_STATE.value}' para promoção ASI-1..3 (Seam S4 / AACA-I9).",
+                        reason=REASON_REJECTED_UNLABELED_CLAIM,
+                        invariant="AACA-I9",
+                    )
+                if not evidence.has_signed_finality_receipt():
+                    raise AgiToAsiTransitionError(
+                        f"AgiToAsiTransitionGate bloqueou {context}: vinculação Seam S5 recusada pelo "
+                        f"binder canônico ({REASON_REJECTED_MISSING_FINALITY_RECEIPT}; recibo L5 exige signed_finality_receipt_digest não nulo).",
+                        reason=REASON_REJECTED_NO_ADMISSION,
+                        invariant="AACA-S5",
+                    )
+            elif reason_code == REASON_REJECTED_INSUFFICIENT_EPISTEMIC_STATE:
                 raise AgiToAsiTransitionError(
                     f"AgiToAsiTransitionGate bloqueou {context}: derived_epistemic_state "
                     f"'{evidence.derived_epistemic_state.value}' abaixo do piso exigido "
@@ -1721,12 +1829,13 @@ class AgiToAsiTransitionGate:
                     reason=REASON_REJECTED_UNLABELED_CLAIM,
                     invariant="AACA-I9",
                 )
-            raise AgiToAsiTransitionError(
-                f"AgiToAsiTransitionGate bloqueou {context}: vinculação Seam S5 recusada pelo "
-                f"binder canônico ({reason_code}; recibo L5 exige signed_finality_receipt_digest não nulo).",
-                reason=REASON_REJECTED_NO_ADMISSION,
-                invariant="AACA-S5",
-            )
+            else:
+                raise AgiToAsiTransitionError(
+                    f"AgiToAsiTransitionGate bloqueou {context}: vinculação Seam S5 recusada pelo "
+                    f"binder canônico ({reason_code}; recibo L5 exige signed_finality_receipt_digest não nulo).",
+                    reason=REASON_REJECTED_NO_ADMISSION,
+                    invariant="AACA-S5",
+                )
         return evidence
 
     @staticmethod
@@ -1738,19 +1847,41 @@ class AgiToAsiTransitionGate:
         if not isinstance(preconditions, TransitionGatePreconditions):
             raise AgiToAsiTransitionError(
                 f"AgiToAsiTransitionGate bloqueou {context}: TransitionGatePreconditions com "
-                "todos os 5 pré-requisitos AGI verificados é obrigatório.",
+                "todos os 5 pré-requisitos AGI verificados e go_no_go_snapshot completo é obrigatório.",
                 reason="missing_transition_gate_preconditions",
                 invariant="F0-I07",
                 missing_preconditions=AGI_TRANSITION_PRECONDITION_KEYS,
             )
-        missing = preconditions.missing_preconditions()
-        if missing:
+        missing_operational = tuple(
+            key
+            for key in AGI_TRANSITION_PRECONDITION_KEYS
+            if not getattr(preconditions, key) or key not in preconditions.evidence_digests
+        )
+        if missing_operational:
             raise AgiToAsiTransitionError(
                 f"AgiToAsiTransitionGate bloqueou {context}: pré-requisitos AGI ausentes "
-                f"ou sem digest verificado: {', '.join(missing)}.",
-                reason=f"missing_agi_precondition:{missing[0]}",
+                f"ou sem digest verificado: {', '.join(missing_operational)}.",
+                reason=f"missing_agi_precondition:{missing_operational[0]}",
                 invariant="F0-I07",
-                missing_preconditions=missing,
+                missing_preconditions=missing_operational,
+            )
+        snapshot = preconditions.go_no_go_snapshot
+        if not isinstance(snapshot, AgiToAsiPreconditionSnapshot):
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: go_no_go_snapshot "
+                "(AgiToAsiPreconditionSnapshot) com 5/5 pré-condições Go/No-Go verificadas é obrigatório.",
+                reason="missing_go_no_go_snapshot",
+                invariant="F0-I07",
+                missing_preconditions=AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS,
+            )
+        if not snapshot.all_satisfied():
+            missing_snapshot = snapshot.missing_preconditions()
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: pré-condições Go/No-Go ausentes "
+                f"ou sem digest verificado: {', '.join(missing_snapshot)}.",
+                reason=f"missing_go_no_go_precondition:{missing_snapshot[0]}",
+                invariant="F0-I07",
+                missing_preconditions=missing_snapshot,
             )
         return preconditions
 
@@ -2059,7 +2190,7 @@ class EffectLedgerTransitionRecord:
             "schema_version": self.schema_version,
             "to_state": self.to_state.value,
         }
-        return json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        return jcs_canonical_bytes(payload).decode("utf-8")
 
     def to_aaca_provenance_dict(self) -> dict[str, Any]:
         """Exporta envelope de auditoria Seam S6 vinculando a transição canônica aos digests AACA."""
@@ -2685,7 +2816,7 @@ def canonical_effect_ledger_schema_json() -> str:
         "states": [s.value for s in CANONICAL_EFFECT_STATES],
         "transitions": [[src.value, dst.value] for src, dst in CANONICAL_EFFECT_TRANSITIONS],
     }
-    return json.dumps(manifest, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return jcs_canonical_bytes(manifest).decode("utf-8")
 
 
 def canonical_effect_ledger_schema_digest() -> str:
@@ -4780,8 +4911,17 @@ class OperationalGovernanceController:
                     reason=record.reason,
                 )
             if record.requires_hold:
+                trigger = (
+                    ContainmentTrigger.UNVERIFIED_EFFECT
+                    if record.status
+                    in (
+                        SeamS6ReconciliationStatus.MISSING_RECEIPT,
+                        SeamS6ReconciliationStatus.MISSING_OBSERVED_DIGESTS,
+                    )
+                    else ContainmentTrigger.DIGEST_MISMATCH
+                )
                 self._record_containment(
-                    trigger=ContainmentTrigger.DIGEST_MISMATCH,
+                    trigger=trigger,
                     new_status=AuthorityStatus.HOLD,
                     reason=record.reason,
                     triggered_at=observed_at,
