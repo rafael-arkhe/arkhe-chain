@@ -160,3 +160,106 @@ fn optional_regulatory_evidence_defaults_to_pending_review_without_false_attesta
         .expect("controle do Decreto 13.135/2026 deve constar no cartão");
     assert_eq!(decree_control.status, "pending_review");
 }
+
+#[test]
+fn pol_g1_concentration_card_fails_closed_on_missing_dimension() {
+    use arkhe_governance::political_economy::{
+        compute_hhi_bps, ConcentrationSnapshot, DimensionConcentration, PoliticalEconomyError,
+        PowerDimension, SignedConcentrationCard, POL_G1_SCHEMA_VERSION,
+    };
+    use ed25519_dalek::SigningKey;
+
+    let signing_key = SigningKey::from_bytes(&[42u8; 32]);
+    let verifying_key = signing_key.verifying_key();
+
+    // Cálculo determinístico de HHI em inteiros bps (duopólio 60%/40% => 5200 bps).
+    assert_eq!(compute_hhi_bps(&[6_000, 4_000]), Ok(5_200));
+    assert_eq!(compute_hhi_bps(&[5_000, 5_000]), Ok(5_000));
+    assert_eq!(compute_hhi_bps(&[10_000]), Ok(10_000));
+    assert_eq!(
+        compute_hhi_bps(&[6_000, 3_000]),
+        Err(PoliticalEconomyError::InvalidSharesSum {
+            expected: 10_000,
+            actual: 9_000,
+        })
+    );
+
+    let full_dimensions = vec![
+        DimensionConcentration::from_shares(PowerDimension::Market, &[5_000, 3_000, 2_000])
+            .expect("dimensão Market válida"),
+        DimensionConcentration::from_shares(PowerDimension::Compute, &[7_000, 3_000])
+            .expect("dimensão Compute válida"),
+        DimensionConcentration::from_shares(PowerDimension::Data, &[4_000, 4_000, 2_000])
+            .expect("dimensão Data válida"),
+        DimensionConcentration::from_shares(
+            PowerDimension::BargainingPower,
+            &[6_000, 2_500, 1_500],
+        )
+        .expect("dimensão BargainingPower válida"),
+    ];
+
+    let valid_snapshot = ConcentrationSnapshot {
+        snapshot_id: "pol-g1-2026-q4-br-ai".to_string(),
+        region: "br".to_string(),
+        sector: "ai_foundation".to_string(),
+        observed_at_utc: "2026-12-24T12:00:00Z".to_string(),
+        dimensions: full_dimensions.clone(),
+    };
+
+    let card = SignedConcentrationCard::issue(&valid_snapshot, "gov-key-v1", &signing_key)
+        .expect("snapshot completo e válido deve emitir cartão assinado");
+    assert_eq!(card.schema_version, POL_G1_SCHEMA_VERSION);
+    assert_eq!(card.sha256_digest.len(), 64);
+    assert_eq!(card.signature_hex.len(), 128);
+    assert!(
+        card.verify(&verifying_key).is_ok(),
+        "assinatura Ed25519 válida deve passar na verificação"
+    );
+
+    // Qualquer adulteração no conteúdo do cartão deve falhar fechado na verificação.
+    let mut tampered = card.clone();
+    tampered.snapshot.dimensions[0].hhi_bps = 9_999;
+    assert_eq!(
+        tampered.verify(&verifying_key),
+        Err(PoliticalEconomyError::InvalidSignature)
+    );
+
+    // Fail-closed: remover qualquer uma das 4 dimensões obrigatórias bloqueia a emissão.
+    for missing in PowerDimension::ALL {
+        let incomplete_dims: Vec<DimensionConcentration> = full_dimensions
+            .iter()
+            .filter(|d| d.dimension != missing)
+            .cloned()
+            .collect();
+        let incomplete_snapshot = ConcentrationSnapshot {
+            dimensions: incomplete_dims,
+            ..valid_snapshot.clone()
+        };
+        assert_eq!(
+            SignedConcentrationCard::issue(&incomplete_snapshot, "gov-key-v1", &signing_key),
+            Err(PoliticalEconomyError::MissingDimension { dimension: missing }),
+            "snapshot sem a dimensão {:?} deve falhar fechado",
+            missing
+        );
+    }
+
+    // Fail-closed: região fora da allowlist e bps acima de 10_000 devem ser rejeitados.
+    let mut bad_region = valid_snapshot.clone();
+    bad_region.region = "unlisted-region-tenant-42".to_string();
+    assert_eq!(
+        SignedConcentrationCard::issue(&bad_region, "gov-key-v1", &signing_key),
+        Err(PoliticalEconomyError::UnlistedRegion {
+            region: "unlisted-region-tenant-42".to_string(),
+        })
+    );
+
+    let mut bad_bps = valid_snapshot;
+    bad_bps.dimensions[0].hhi_bps = 10_001;
+    assert_eq!(
+        SignedConcentrationCard::issue(&bad_bps, "gov-key-v1", &signing_key),
+        Err(PoliticalEconomyError::OutOfRangeBps {
+            field: "market.hhi_bps".to_string(),
+            value: 10_001,
+        })
+    );
+}
