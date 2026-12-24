@@ -1,9 +1,11 @@
-import {randomBytes,randomUUID,createPublicKey,scryptSync} from 'node:crypto';
+import {randomBytes,randomUUID,createPublicKey,scrypt,scryptSync} from 'node:crypto';
+import {promisify} from 'node:util';
 import {accounts,publicUser} from './auth.mjs';
 import {stateHash} from './account-state.mjs';
 import {db,transaction,appendEvent} from './store.mjs';
 import {verifySignature} from './crypto.mjs';
 import {keyFingerprint} from './credentials.mjs';
+const scryptAsync=promisify(scrypt);
 const check=(condition,status,message)=>{if(!condition)throw Object.assign(new Error(message),{status});};
 const owner=user=>check(user?.role==='owner',403,'Esta ação exige governança.');
 function target(id) {const user=accounts().find(user=>user.id===id);check(user,404,'Conta não encontrada.');check(user.role!=='owner',403,'Raízes de governança exigem recuperação operacional independente.');return user;}
@@ -31,20 +33,31 @@ export function recoveryPossession(row,publicKey) {
  return JSON.stringify({domain:'arkhe-intra/recovery-possession/v1',grantId:row.id,targetId:row.target_id,revision:row.revision,challenge:row.challenge,publicKey});
 }
 export function inspectRecovery(input) {throttle();const row=grant(input.token);return {grantId:row.id,targetId:row.target_id,revision:row.revision,challenge:row.challenge,expiresAt:row.expires};}
-export function submitRecovery(input) {
+function ensureRecoveryKeyAvailable(targetId,publicKey) {
+ check(!accounts().some(user=>user.id!==targetId&&(user.publicKey===publicKey||user.keyHistory.some(key=>key.publicKey===publicKey))),409,'Chave vinculada a outra identidade.');
+}
+function prepareRecoverySubmission(input) {
  throttle();check(Object.keys(input).every(key=>['token','password','publicKey','signature'].includes(key)),400,'Campos de recuperação inválidos.');
  check(typeof input.password==='string'&&input.password.length>=12&&input.password.length<=128&&Buffer.byteLength(input.password)<=512,400,'Use uma senha de 12 a 128 caracteres.');
  const publicKey=normalizeKey(input.publicKey),row=grant(input.token);
  check(verifySignature(recoveryPossession(row,publicKey),input.signature,publicKey),422,'Prova de posse inválida.');
- check(!accounts().some(user=>user.id!==row.target_id&&(user.publicKey===publicKey||user.keyHistory.some(key=>key.publicKey===publicKey))),409,'Chave vinculada a outra identidade.');
- const salt=randomBytes(16).toString('hex'),passwordHash=scryptSync(input.password,salt,64).toString('hex');
+ ensureRecoveryKeyAvailable(row.target_id,publicKey);
+ const salt=randomBytes(16).toString('hex');
+ return {token:input.token,password:input.password,signature:input.signature,publicKey,row,salt};
+}
+function persistRecoverySubmission({token,signature,publicKey,row,salt},passwordHash) {
  return transaction(()=>{
-  grant(input.token);const id=randomUUID();
-  db().prepare('INSERT INTO account_recovery_requests(id,grant_id,target_id,revision,public_key,salt,password_hash,proof) VALUES(?,?,?,?,?,?,?,?)').run(id,row.id,row.target_id,row.revision,publicKey,salt,passwordHash,input.signature);
+  grant(token);ensureRecoveryKeyAvailable(row.target_id,publicKey);const id=randomUUID();
+  db().prepare('INSERT INTO account_recovery_requests(id,grant_id,target_id,revision,public_key,salt,password_hash,proof) VALUES(?,?,?,?,?,?,?,?)').run(id,row.id,row.target_id,row.revision,publicKey,salt,passwordHash,signature);
   db().prepare('UPDATE account_recovery_grants SET consumed=1 WHERE id=?').run(row.id);
   appendEvent(row.target_id,'account-recovery-requested','account:'+row.target_id,{requestId:id,publicKey});
   return {id,status:'pending',message:'A recuperação exige aprovação assinada da governança.'};
  });
+}
+export function submitRecovery(input) {
+ const prepared=prepareRecoverySubmission(input);
+ const passwordHash=scryptSync(prepared.password,prepared.salt,64).toString('hex');
+ return persistRecoverySubmission(prepared,passwordHash);
 }
 /**
  * Submete uma solicitação de recuperação derivando a nova senha de forma assíncrona fora do event loop (libuv threadpool).
@@ -53,8 +66,9 @@ export function submitRecovery(input) {
  * @returns {Promise<{ id: string, status: 'pending', message: string }>}
  */
 export async function submitRecoveryAsync(input) {
- void input;
- throw Object.assign(new Error('submitRecoveryAsync ainda não implementado.'),{status:501});
+ const prepared=prepareRecoverySubmission(input);
+ const passwordHash=(await scryptAsync(prepared.password,prepared.salt,64)).toString('hex');
+ return persistRecoverySubmission(prepared,passwordHash);
 }
 function pending(id,account) {
  const row=db().prepare("SELECT * FROM account_recovery_requests WHERE id=? AND status='pending'").get(id);

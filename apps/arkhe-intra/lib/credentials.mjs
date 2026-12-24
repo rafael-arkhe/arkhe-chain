@@ -1,8 +1,11 @@
-import { randomBytes, randomUUID, createHash, createPublicKey, scryptSync } from 'node:crypto';
+import { randomBytes, randomUUID, createHash, createPublicKey, scrypt, scryptSync } from 'node:crypto';
+import { promisify } from 'node:util';
 import { trustAccounts, trustAccountsV2 } from './account-state.mjs';
 import { accounts, publicUser } from './auth.mjs';
 import { db, transaction, appendEvent } from './store.mjs';
 import { digest, verifySignature } from './crypto.mjs';
+
+const scryptAsync = promisify(scrypt);
 
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 const check = (condition, status, message) => { if (!condition) throw Object.assign(new Error(message), { status }); };
@@ -65,24 +68,33 @@ export function inspectInvitation(input) {
 export function possessionStatement(invite, name, publicKey) {
   return JSON.stringify({ domain: 'arkhe-intra/credential-possession/v1', invitationId: invite.id, challenge: invite.challenge, email: invite.email, role: invite.role, name, publicKey });
 }
-export function requestCredential(input) {
+function prepareCredentialRequest(input) {
   rateLimit();
   check(Object.keys(input).every(key => ['token', 'name', 'password', 'publicKey', 'signature'].includes(key)), 400, 'O papel e o e-mail são definidos pelo convite.');
   check(typeof input.name === 'string' && input.name.trim().length >= 2 && input.name.trim().length <= 120, 400, 'Informe seu nome completo (2 a 120 caracteres).');
   check(typeof input.password === 'string' && input.password.length >= 12 && input.password.length <= 128 && Buffer.byteLength(input.password) <= 512, 400, 'Use uma senha de 12 a 128 caracteres.');
   const row = invitation(input.token), name = input.name.trim(), publicKey = normalizedKey(input.publicKey);
   check(verifySignature(possessionStatement(row, name, publicKey), input.signature, publicKey), 422, 'Não foi possível comprovar a posse desta chave Ed25519.');
-  const salt = randomBytes(16).toString('hex'), passwordHash = scryptSync(input.password, salt, 64).toString('hex');
+  const salt = randomBytes(16).toString('hex');
+  return { token: input.token, password: input.password, signature: input.signature, row, name, publicKey, salt };
+}
+function persistCredentialRequest({ token, signature, row, name, publicKey, salt }, passwordHash) {
   return transaction(() => {
-    invitation(input.token); available(row.email, publicKey);
+    invitation(token); available(row.email, publicKey);
     const id = randomUUID(), createdAt = new Date().toISOString();
     const statement = possessionStatement(row, name, publicKey);
+    const fingerprint = keyFingerprint(publicKey);
     db().prepare("INSERT INTO credential_requests(id,invitation_id,email,name,role,public_key,salt,password_hash,possession_statement,possession_signature,created_at,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,'pending')")
-      .run(id, row.id, row.email, name, row.role, publicKey, salt, passwordHash, statement, input.signature, createdAt);
+      .run(id, row.id, row.email, name, row.role, publicKey, salt, passwordHash, statement, signature, createdAt);
     db().prepare("UPDATE credential_invitations SET consumed_at=?, status='consumed' WHERE id=?").run(createdAt, row.id);
-    appendEvent(id, 'credential-requested', resource(id), { email: row.email, role: row.role, fingerprint: keyFingerprint(publicKey), statement, signature: input.signature });
-    return { id, status: 'pending', email: row.email, role: row.role, fingerprint: keyFingerprint(publicKey) };
+    appendEvent(id, 'credential-requested', resource(id), { email: row.email, role: row.role, fingerprint, statement, signature });
+    return { id, status: 'pending', email: row.email, role: row.role, fingerprint };
   });
+}
+export function requestCredential(input) {
+  const prepared = prepareCredentialRequest(input);
+  const passwordHash = scryptSync(prepared.password, prepared.salt, 64).toString('hex');
+  return persistCredentialRequest(prepared, passwordHash);
 }
 /**
  * Registra uma solicitação de credencial derivando a senha de forma assíncrona fora do event loop (libuv threadpool).
@@ -91,8 +103,9 @@ export function requestCredential(input) {
  * @returns {Promise<{ id: string, status: 'pending', email: string, role: string, fingerprint: string }>}
  */
 export async function requestCredentialAsync(input) {
-  void input;
-  throw Object.assign(new Error('requestCredentialAsync ainda não implementado.'), { status: 501 });
+  const prepared = prepareCredentialRequest(input);
+  const passwordHash = (await scryptAsync(prepared.password, prepared.salt, 64)).toString('hex');
+  return persistCredentialRequest(prepared, passwordHash);
 }
 function publicRequest(row) {
   return { id: row.id, email: row.email, name: row.name, role: row.role, publicKey: row.public_key, fingerprint: keyFingerprint(row.public_key), createdAt: row.created_at, status: row.status, reviewedBy: row.reviewed_by, reviewedAt: row.reviewed_at };
