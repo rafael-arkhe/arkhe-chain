@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
+import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -11,6 +13,50 @@ import pytest
 
 MELODIC_LAB_DIR = Path(__file__).resolve().parents[1]
 PIPELINE_PATH = MELODIC_LAB_DIR / "arkhe_melodic_pipeline.py"
+
+SENSITIVE_CONFIG_KEYS = frozenset(
+    {
+        "acoustid_api_key",
+        "acrcloud_access_key",
+        "acrcloud_access_secret",
+        "acrcloud_token",
+    }
+)
+
+MELODIC_LAB_SECRET_SCAN_ARTIFACTS = (
+    "arkhe_config.json",
+    "arkhe_report.json",
+    "README.md",
+)
+
+BLOCKED_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "jwt_token",
+        re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
+    ),
+    (
+        "non_empty_json_credential",
+        re.compile(
+            r'"(?:acoustid_api_key|acrcloud_token|acrcloud_access_key|acrcloud_access_secret)"'
+            r'\s*:\s*"[^"\s][^"]*"'
+        ),
+    ),
+    (
+        "readme_acoustid_inline_key",
+        re.compile(r"(?i)acoustid[^\n]*chave\s+`[A-Za-z0-9_-]{6,}`"),
+    ),
+    (
+        "readme_acrcloud_subject_id",
+        re.compile(r"(?i)\bsubject\s+`?\d{5,}`?"),
+    ),
+)
+
+# Digests SHA-256 de identificadores/credenciais expostos anteriormente, evitando
+# versionar os valores em texto claro no próprio teste.
+BLOCKED_SECRET_TOKEN_SHA256: dict[str, str] = {
+    "44504264cee8c7b2b2a35d746b4175d36a87eb5a5e468ce5df71c1ae4327b0ab": "exposed_acoustid_api_key",
+    "c741c25901d67ffc3aac532db0905bed6890485ba5cfad6f1a2b66aaaaaf7c43": "exposed_acrcloud_subject",
+}
 
 
 def _load_pipeline_module():
@@ -183,3 +229,41 @@ def test_calibrate_threshold_prevents_work_group_leakage_and_validates_schema(
     rejected = pipeline.calibrate_threshold(pairs_single_component, cache=None, alpha=0.05, seed=0)
     assert rejected["calibration_valid"] is False
     assert rejected["reason"] == "REJECTED_LEAKAGE: obras compartilhadas impedem split disjunto"
+
+
+def test_no_committed_secrets_in_melodic_lab_artifacts() -> None:
+    """Falha imediatamente se segredos ou identificadores expostos retornarem aos artefatos."""
+    violations: list[str] = []
+
+    for rel_path in MELODIC_LAB_SECRET_SCAN_ARTIFACTS:
+        artifact_path = MELODIC_LAB_DIR / rel_path
+        assert artifact_path.exists(), f"Artefato esperado ausente: {rel_path}"
+        content = artifact_path.read_text(encoding="utf-8")
+
+        for pattern_name, pattern in BLOCKED_SECRET_PATTERNS:
+            if pattern.search(content):
+                violations.append(f"{rel_path}: padrão bloqueado detectado ({pattern_name})")
+
+        for token in set(re.findall(r"[A-Za-z0-9_-]{6,}", content)):
+            digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+            if digest in BLOCKED_SECRET_TOKEN_SHA256:
+                label = BLOCKED_SECRET_TOKEN_SHA256[digest]
+                violations.append(f"{rel_path}: credencial/identificador exposto ({label})")
+
+    config_data = json.loads((MELODIC_LAB_DIR / "arkhe_config.json").read_text(encoding="utf-8"))
+    for key in sorted(SENSITIVE_CONFIG_KEYS):
+        value = config_data.get(key)
+        if value not in (None, ""):
+            violations.append(f"arkhe_config.json: campo sensível '{key}' deve permanecer vazio")
+
+    report_data = json.loads((MELODIC_LAB_DIR / "arkhe_report.json").read_text(encoding="utf-8"))
+    manifest_config = report_data.get("manifest", {}).get("config", {})
+    leaked_manifest_keys = sorted(SENSITIVE_CONFIG_KEYS & set(manifest_config.keys()))
+    if leaked_manifest_keys:
+        violations.append(
+            f"arkhe_report.json: manifest.config não deve conter chaves sensíveis: {leaked_manifest_keys}"
+        )
+
+    assert not violations, "Segredos versionados detectados em apps/melodic-lab:\n- " + "\n- ".join(
+        violations
+    )
