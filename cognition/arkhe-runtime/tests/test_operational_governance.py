@@ -3717,6 +3717,155 @@ def test_operational_governance_begin_execute_enforces_traj_g1_compositional_saf
     assert verdict_err.triggered_rule == "trajectory_evaluator_error"
 
 
+def test_authority_token_f01_jcs_and_transition_decision_binding_fail_closed() -> None:
+    """Teste consumidor fail-closed F0.1: exige NFC == NFD (JCS RFC 8785) e vínculo assinado da decisão em AuthorityToken não-shadow."""
+    from arkhe_runtime.experiment_contract import jcs_canonical_bytes
+    from arkhe_runtime.metacognition import graduated_response
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    # 1. Serializador ad-hoc `_canonical_json_bytes` não deve existir em `graduated_response.py`.
+    assert not hasattr(graduated_response, "_canonical_json_bytes"), (
+        "Função ad-hoc _canonical_json_bytes deve ser removida de graduated_response.py "
+        "em favor de arkhe_runtime.experiment_contract.jcs_canonical_bytes."
+    )
+
+    fx = _make_fixture()
+    l8_priv, l8_pub = generate_authority_keypair()
+    l8_registry = AuthorityKeyRegistry(trusted_pubkeys={l8_pub})
+    gate = AgiToAsiTransitionGate()
+    controller = OperationalGovernanceController(
+        root_policy=fx["root_policy"],
+        key_registry=fx["registry"],
+        active_manifests={fx["manifest"].experiment_id: fx["manifest"]},
+        agi_to_asi_transition_gate=gate,
+    )
+    preconditions = _make_full_agi_preconditions()
+    expected_decision = gate.evaluate_authority_token_emission(
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        preconditions=preconditions,
+    )
+    assert expected_decision.approved is True
+    assert expected_decision.preconditions_digest is not None
+    assert expected_decision.go_no_go_snapshot_digest is not None
+    assert expected_decision.aaca_receipt_ref_digest is not None
+
+    # 2. Invariância F0.1 (`UTF-8 -> NFC -> JCS`): NFC == NFD em `signing_bytes()` e `signature_hex`.
+    nfc_subject = "did:arkhe:agente-caf\u00e9"
+    nfd_subject = "did:arkhe:agente-cafe\u0301"
+    nfc_scope = "asi1.atua\u00e7\u00e3o.caf\u00e9"
+    nfd_scope = "asi1.atuac\u0327a\u0303o.cafe\u0301"
+    assert nfc_subject != nfd_subject
+    assert nfc_scope != nfd_scope
+
+    tok_nfc = controller.issue_authority_token(
+        token_id="auth-f01-jcs-caf\u00e9",
+        subject_did=nfc_subject,
+        capability_scope=nfc_scope,
+        epoch_id=1,
+        issued_at_unix_secs=float(NOW),
+        ttl_secs=300.0,
+        private_key_hex=l8_priv,
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        transition_gate_preconditions=preconditions,
+    )
+    tok_nfd = controller.issue_authority_token(
+        token_id="auth-f01-jcs-cafe\u0301",
+        subject_did=nfd_subject,
+        capability_scope=nfd_scope,
+        epoch_id=1,
+        issued_at_unix_secs=float(NOW),
+        ttl_secs=300.0,
+        private_key_hex=l8_priv,
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        transition_gate_preconditions=preconditions,
+    )
+    assert tok_nfc.signing_bytes() == tok_nfd.signing_bytes()
+    assert tok_nfc.signature_hex == tok_nfd.signature_hex
+    assert tok_nfc.signing_bytes() == (
+        graduated_response.AUTHORITY_TOKEN_SIGNATURE_DOMAIN
+        + jcs_canonical_bytes(tok_nfc.signing_payload())
+    )
+
+    # 3. Presença obrigatória e assinada dos 3 digests de vínculo da decisão em `shadow_only=False`.
+    assert tok_nfc.shadow_only is False
+    assert tok_nfc.transition_preconditions_digest == expected_decision.preconditions_digest
+    assert tok_nfc.go_no_go_snapshot_digest == expected_decision.go_no_go_snapshot_digest
+    assert tok_nfc.aaca_receipt_ref_digest == expected_decision.aaca_receipt_ref_digest
+
+    signed_payload = tok_nfc.signing_payload()
+    assert (
+        signed_payload["transition_preconditions_digest"] == expected_decision.preconditions_digest
+    )
+    assert signed_payload["go_no_go_snapshot_digest"] == expected_decision.go_no_go_snapshot_digest
+    assert signed_payload["aaca_receipt_ref_digest"] == expected_decision.aaca_receipt_ref_digest
+
+    tok_nfc.verify(
+        key_registry=l8_registry,
+        expected_epoch_id=1,
+        required_scope=nfc_scope,
+        now_unix_secs=float(NOW + 10),
+        require_non_shadow=True,
+    )
+
+    # 4. Recusa fail-closed em `verify(require_non_shadow=True)` para digest ausente, malformado ou adulterado.
+    priv_key = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(l8_priv))
+    binding_fields = (
+        "transition_preconditions_digest",
+        "go_no_go_snapshot_digest",
+        "aaca_receipt_ref_digest",
+    )
+    for field_name in binding_fields:
+        # 4a) Adulteração pós-assinatura -> rejeitada por assinatura Ed25519 inválida.
+        tampered = replace(tok_nfc, **{field_name: _hex64("f")})
+        with pytest.raises(AuthorityTokenError, match="authority_token_invalid_signature"):
+            tampered.verify(
+                key_registry=l8_registry,
+                expected_epoch_id=1,
+                required_scope=nfc_scope,
+                now_unix_secs=float(NOW + 10),
+                require_non_shadow=True,
+            )
+
+        # 4b) Digest ausente (mesmo com assinatura Ed25519 forjada por chave confiável) -> fail-closed.
+        forged_missing = replace(tok_nfc, **{field_name: None})
+        forged_missing = replace(
+            forged_missing,
+            signature_hex=priv_key.sign(forged_missing.signing_bytes()).hex(),
+        )
+        with pytest.raises(AuthorityTokenError, match="authority_token_missing_transition_binding"):
+            forged_missing.verify(
+                key_registry=l8_registry,
+                expected_epoch_id=1,
+                required_scope=nfc_scope,
+                now_unix_secs=float(NOW + 10),
+                require_non_shadow=True,
+            )
+
+        # 4c) Digest malformado (não-hex, tamanho != 64 ou maiúsculo, mesmo assinado) -> fail-closed.
+        for bad_digest in ("not-a-hex-digest", "a" * 63, "A" * 64, ""):
+            forged_bad = replace(tok_nfc, **{field_name: bad_digest})
+            forged_bad = replace(
+                forged_bad,
+                signature_hex=priv_key.sign(forged_bad.signing_bytes()).hex(),
+            )
+            with pytest.raises(
+                AuthorityTokenError, match="authority_token_invalid_transition_binding"
+            ):
+                forged_bad.verify(
+                    key_registry=l8_registry,
+                    expected_epoch_id=1,
+                    required_scope=nfc_scope,
+                    now_unix_secs=float(NOW + 10),
+                    require_non_shadow=True,
+                )
+
+
 def test_agi_to_asi_transition_gate_requires_g55_anti_sandbagging_and_corrigibility_fail_closed(
     tmp_path: Path,
 ) -> None:

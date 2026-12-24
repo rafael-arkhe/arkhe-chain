@@ -49,6 +49,7 @@ REQUIRED_SURFACE_ANCHORS: dict[str, tuple[str, ...]] = {
         "ops/multicloud/charts/arkhe-service/templates/cilium-network-policy.yaml",
         "ops/multicloud/charts/arkhe-service/templates/service-mesh-mtls.yaml",
         "scripts/verify_charge_receipt_v1_h5.py::verify_receipt_dict",
+        "scripts/verify_photonic_receipt_v1_h5.py::verify_bundle_dict",
         "integrations/arkhe-python-runtime/src/arkhe_serving_gateway/gateway.py::EgressDlpScanner",
         "integrations/arkhe-python-runtime/src/arkhe_serving_gateway/gateway.py::_TenantQuotaGuard",
         "cognition/arkhe-rag/src/retrieval.rs::TenantChaffGuard",
@@ -63,6 +64,8 @@ REQUIRED_SURFACE_ANCHORS: dict[str, tuple[str, ...]] = {
     ),
     "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md": (
         "cognition/arkhe-runtime/arkhe_runtime/patchwork_audit.py::ExternalLevel4Attestation",
+        "p2p/crates/common/arkhe-tee/src/compute_attestation.rs::WindowClosingAlert",
+        "p2p/crates/common/arkhe-tee/src/compute_attestation.rs::evaluate_window_closing_alert",
         "p2p/services/hyperspace-node/src/keystore.rs::FileTransportKeyProvider",
         "p2p/services/hyperspace-node/src/bootstrap.rs::CommitteeManifest",
         "p2p/services/hyperspace-node/src/consensus.rs::open_with_key_providers_and_validators",
@@ -70,6 +73,8 @@ REQUIRED_SURFACE_ANCHORS: dict[str, tuple[str, ...]] = {
         "p2p/services/omninode/src/main.rs::OMNINODE_TRUSTED_AFIR_KEYS_HEX",
         "p2p/services/omninode/src/server.rs::parse_trusted_afir_keys_hex",
         "p2p/services/omninode/src/router_config.rs::OmniNodeRouterConfig",
+        "orchestration/arkhe-runtime/src/federation.rs::try_new_production",
+        "orchestration/arkhe-runtime/src/federation.rs::with_local_workload_identity",
         "orchestration/arkhe-runtime/src/federation.rs::cascade_revoke_seam_s7_authorities",
         "orchestration/arkhe-runtime/src/federation.rs::SeamS7RevocationSlaExceeded",
         "orchestration/arkhe-runtime/src/federation_wal.rs::WalSeamS7AuthorityStore",
@@ -95,6 +100,7 @@ REQUIRED_EXTERNAL_SURFACE_ANCHORS: dict[str, tuple[str, ...]] = {
         "quadratic-agi/packages/agi-core/src/agi_core/copilot/effect_ledger.py::SqliteProposalEffectLedger",
         "quadratic-agi/packages/agi-n1-stages/src/agi_n1_stages/model_registry.py::AibomDocument",
         "quadratic-agi/packages/agi-n1-stages/src/agi_n1_stages/model_registry.py::verify_aibom_document",
+        "quadratic-agi/packages/agi-n1-stages/src/agi_n1_stages/anti_pickle_guard.py::assert_not_pickle_artifact",
     ),
     "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md": (
         "quadratic-agi/packages/agi-core/src/agi_core/receipt_kernel.py::WorkloadAttestedReceipt",
@@ -103,7 +109,9 @@ REQUIRED_EXTERNAL_SURFACE_ANCHORS: dict[str, tuple[str, ...]] = {
         "quadratic-agi/packages/arkhe-juno-relayer/src/arkhe_juno_relayer/juno_skill_mcp.py::HttpMcpTransport",
         "quadratic-agi/packages/arkhe-juno-relayer/src/arkhe_juno_relayer/uni7_client.py::UrllibUni7HttpTransport",
         "quadratic-agi/tools/agievm_verifier/src/agievm_verifier/rpc.py::_validate_rpc_url",
-        "quadratic-agi/arkhe-jules/crates/arkhe-jules-daemon/src/l10_quarantine.rs::PersistedWorkloadIdentityBinding",
+        "quadratic-agi/arkhe-jules/crates/arkhe-jules-daemon/src/l10_audit_store.rs::PersistedWorkloadIdentityBinding",
+        "quadratic-agi/arkhe-jules/crates/arkhe-jules-daemon/src/kms.rs::validate_kms_endpoint_url",
+        "quadratic-agi/arkhe-jules/crates/arkhe-jules-client/src/lib.rs::validate_jules_base_url",
     ),
 }
 
