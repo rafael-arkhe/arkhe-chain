@@ -13,7 +13,7 @@ import hashlib
 import json
 import math
 import struct
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -24,13 +24,48 @@ from .etl_contract import (
     ELTContractError,
     FeatureDatasetManifest,
     QualityInvariant,
+    _jcs_normalize_utf8_nfc,
+    canonical_jcs_bytes,
     validate_column_identifier,
     validate_sha256_hex,
 )
 
 ELT_MANIFEST_SCHEMA_VERSION = "arkhe.rf.elt.parquet.v1"
+REASON_REJECTED_LEAKAGE = "REJECTED_LEAKAGE"
 
 NormalizationMethod = Literal["zscore", "minmax"]
+
+
+@dataclass(frozen=True)
+class SplitContract:
+    """Contrato fail-closed de partição treino/avaliação para prevenção de vazamento de dados."""
+
+    split_column: str
+    train_label: str = "train"
+    time_column: str | None = None
+    group_column: str | None = None
+
+    def __post_init__(self) -> None:
+        validate_column_identifier(self.split_column, field_name="SplitContract.split_column")
+        if not isinstance(self.train_label, str) or not self.train_label.strip():
+            raise ELTContractError("`train_label` em SplitContract deve ser uma string não vazia.")
+        if self.time_column is not None:
+            validate_column_identifier(self.time_column, field_name="SplitContract.time_column")
+            if self.time_column == self.split_column:
+                raise ELTContractError("`time_column` em SplitContract não pode ser igual a `split_column`.")
+        if self.group_column is not None:
+            validate_column_identifier(self.group_column, field_name="SplitContract.group_column")
+            if self.group_column == self.split_column:
+                raise ELTContractError("`group_column` em SplitContract não pode ser igual a `split_column`.")
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o contrato de partição em dicionário determinístico."""
+        return {
+            "split_column": self.split_column,
+            "train_label": self.train_label,
+            "time_column": self.time_column,
+            "group_column": self.group_column,
+        }
 
 
 def compute_file_sha256(path: str | Path, *, chunk_size: int = 65536) -> str:
@@ -106,6 +141,7 @@ class TabularFeatureSpec:
     quality_invariant: QualityInvariant | None = None
     parent_manifest_sha256: str | None = None
     upstream_stage: str | None = None
+    split_contract: SplitContract | None = None
 
     def __post_init__(self) -> None:
         if not self.feature_columns:
@@ -163,10 +199,63 @@ class TabularFeatureSpec:
                     "`upstream_stage` exige `parent_manifest_sha256` para preservar linhagem fail-closed."
                 )
 
+        if self.split_contract is not None and not isinstance(self.split_contract, SplitContract):
+            raise ELTContractError(
+                f"`split_contract` deve ser SplitContract ou None; recebido: {self.split_contract!r}"
+            )
+
     @property
     def normalized_columns(self) -> tuple[str, ...]:
         """Nomes determinísticos das colunas normalizadas emitidas."""
         return tuple(f"{self.normalized_prefix}{col}" for col in self.feature_columns)
+
+
+def _validate_manifest_stats(stats: Any) -> None:
+    """Valida fail-closed `ParquetFeatureManifest.stats` contra NaN/±Inf e colisão pós-NFC."""
+    if not isinstance(stats, Mapping):
+        raise ELTContractError(
+            f"`stats` em ParquetFeatureManifest deve ser um mapeamento; recebido: {type(stats).__name__}"
+        )
+    seen_cols: set[str] = set()
+    for col_name, col_stats in stats.items():
+        if not isinstance(col_name, str):
+            raise ELTContractError(
+                f"Chave de coluna em `ParquetFeatureManifest.stats` deve ser string; recebido: {col_name!r}"
+            )
+        norm_col = _jcs_normalize_utf8_nfc(col_name)
+        if norm_col in seen_cols:
+            raise ELTContractError(
+                f"Colisão de chaves após normalização NFC em `ParquetFeatureManifest.stats`: {norm_col!r}"
+            )
+        seen_cols.add(norm_col)
+
+        if not isinstance(col_stats, Mapping):
+            raise ELTContractError(
+                f"Estatísticas da coluna {col_name!r} em `ParquetFeatureManifest.stats` devem ser mapeamento."
+            )
+        seen_metrics: set[str] = set()
+        for metric_name, metric_val in col_stats.items():
+            if not isinstance(metric_name, str):
+                raise ELTContractError(
+                    f"Nome de métrica em `ParquetFeatureManifest.stats[{col_name!r}]` deve ser string; "
+                    f"recebido: {metric_name!r}"
+                )
+            norm_metric = _jcs_normalize_utf8_nfc(metric_name)
+            if norm_metric in seen_metrics:
+                raise ELTContractError(
+                    f"Colisão de chaves após normalização NFC em "
+                    f"`ParquetFeatureManifest.stats[{col_name!r}]`: {norm_metric!r}"
+                )
+            seen_metrics.add(norm_metric)
+            if (
+                isinstance(metric_val, bool)
+                or not isinstance(metric_val, (int, float))
+                or not math.isfinite(float(metric_val))
+            ):
+                raise ELTContractError(
+                    f"Valor não finito ou inválido em `ParquetFeatureManifest.stats[{col_name!r}][{metric_name!r}]`: "
+                    f"{metric_val!r} (NaN/±Inf proibidos)."
+                )
 
 
 @dataclass(frozen=True)
@@ -187,6 +276,8 @@ class ParquetFeatureManifest:
     stats: dict[str, dict[str, float]] = field(default_factory=dict)
     parent_manifest_sha256: str | None = None
     upstream_stage: str | None = None
+    split_contract: SplitContract | None = None
+    fit_row_count: int | None = None
 
     def __post_init__(self) -> None:
         if not self.schema_version:
@@ -211,6 +302,22 @@ class ParquetFeatureManifest:
                 raise ELTContractError(
                     "`upstream_stage` exige `parent_manifest_sha256` para preservar linhagem fail-closed."
                 )
+        if self.split_contract is not None and not isinstance(self.split_contract, SplitContract):
+            raise ELTContractError(
+                f"`split_contract` deve ser SplitContract ou None; recebido: {self.split_contract!r}"
+            )
+        if self.fit_row_count is not None:
+            if (
+                isinstance(self.fit_row_count, bool)
+                or not isinstance(self.fit_row_count, int)
+                or self.fit_row_count <= 0
+                or self.fit_row_count > self.row_count
+            ):
+                raise ELTContractError(
+                    "`fit_row_count` deve ser um inteiro entre 1 e `row_count`; "
+                    f"recebido: {self.fit_row_count!r} (row_count={self.row_count})."
+                )
+        _validate_manifest_stats(self.stats)
 
     def to_dict(self) -> dict[str, Any]:
         """Converte o manifesto para dicionário serializável em JSON."""
@@ -229,15 +336,17 @@ class ParquetFeatureManifest:
             "stats": {col: dict(col_stats) for col, col_stats in sorted(self.stats.items())},
             "parent_manifest_sha256": self.parent_manifest_sha256,
             "upstream_stage": self.upstream_stage,
+            "split_contract": self.split_contract.to_dict() if self.split_contract is not None else None,
+            "fit_row_count": self.fit_row_count,
         }
 
     def to_json(self) -> str:
-        """Serializa o manifesto em JSON canônico (chaves ordenadas)."""
-        return json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":"))
+        """Serializa o manifesto em JSON canônico `UTF-8 -> NFC -> JCS` (RFC 8785)."""
+        return canonical_jcs_bytes(self.to_dict()).decode("utf-8")
 
     def manifest_sha256(self) -> str:
-        """Calcula o digest SHA-256 canônico deste manifesto Parquet."""
-        return hashlib.sha256(self.to_json().encode("utf-8")).hexdigest()
+        """Calcula o digest SHA-256 canônico (`UTF-8 -> NFC -> JCS`) deste manifesto Parquet."""
+        return hashlib.sha256(canonical_jcs_bytes(self.to_dict())).hexdigest()
 
 
 @runtime_checkable
@@ -287,8 +396,11 @@ __all__ = [
     "NormalizationMethod",
     "ParquetFeatureManifest",
     "QualityInvariant",
+    "REASON_REJECTED_LEAKAGE",
+    "SplitContract",
     "TabularFeatureExtractor",
     "TabularFeatureSpec",
+    "canonical_jcs_bytes",
     "compute_canonical_features_sha256",
     "compute_file_sha256",
     "validate_column_identifier",

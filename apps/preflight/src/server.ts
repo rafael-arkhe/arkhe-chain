@@ -11,6 +11,7 @@ import { preflightApi } from './preflight-api';
 import { OFFLINE_CSP as CONTENT_SECURITY_POLICY, securityHeadersMiddleware } from './security-headers';
 import { solanaApi } from './solana-api';
 import { createPrometheusMetrics } from './metrics';
+import { REPORT_URI, createCspReportHandler } from '@arkhe/offline-web-policy';
 import {join} from 'node:path';
 
 const browserDistFolder = join(import.meta.dirname, '../browser');
@@ -21,6 +22,7 @@ const prometheusMetrics = createPrometheusMetrics('arkhe-preflight', new Set([
   '/',
   '/metrics',
   '/api/health',
+  '/api/csp-report',
   '/api/verify',
   '/api/preflight',
   '/api/c2pa/inspect',
@@ -41,6 +43,8 @@ app.use((req, res, next) => {
 app.use(securityHeadersMiddleware);
 app.use(prometheusMetrics.middleware);
 app.get('/metrics', prometheusMetrics.handler);
+
+app.post(REPORT_URI, createCspReportHandler({ appScope: 'preflight' }));
 
 app.use(express.json({limit: '25mb'}));
 

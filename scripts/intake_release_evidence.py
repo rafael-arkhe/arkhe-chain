@@ -45,6 +45,7 @@ GATE_SUBDIRS: dict[str, str] = {
     "podman_runtime_containment": "podman",
     "onprem_production_profile": "onprem",
     "acal_epistemic_qualification": "acal",
+    "aaca_algorithmic_competence": "aaca",
     "onprem_staging_rehearsal": "onprem-staging",
 }
 

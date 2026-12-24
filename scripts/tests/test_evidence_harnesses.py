@@ -718,6 +718,388 @@ class SourceManifestMetadataTests(unittest.TestCase):
                 )
             self.assertIn("ed25519_mislabeled_as_pqc", str(ctx.exception))
 
+    def test_prunes_ephemeral_caches_and_verifies_clean(self) -> None:
+        test_source_manifest_prunes_ephemeral_caches_and_verifies_clean()
+
+
+def test_source_manifest_prunes_ephemeral_caches_and_verifies_clean() -> None:
+    """Teste consumidor (SS-I18 / OD-18): ignora caches efêmeros no manifesto e verifica limpo."""
+    import contextlib
+    import io
+    import shutil
+
+    import source_manifest as sm
+
+    with tempfile.TemporaryDirectory() as td:
+        workspace = Path(td) / "workspace"
+        workspace.mkdir(parents=True)
+        (workspace / "README.md").write_text("# Raiz canônica\n", encoding="utf-8")
+        nested_pkg = workspace / "subpkg"
+        nested_pkg.mkdir(parents=True)
+        (nested_pkg / "module.py").write_text("VALUE = 1\n", encoding="utf-8")
+
+        cache_dirs = [
+            workspace / ".pytest_cache" / "v" / "cache",
+            workspace / ".ruff_cache" / "0.17.6",
+            workspace / ".mypy_cache" / "3.12",
+            workspace / ".hypothesis" / "examples",
+            workspace / "arkhe_demo.egg-info",
+            nested_pkg / ".pytest_cache",
+            nested_pkg / "nested_demo.egg-info",
+        ]
+        for cache_dir in cache_dirs:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            (cache_dir / "ephemeral.txt").write_text("cache efêmero\n", encoding="utf-8")
+
+        assert sm.is_pruned_dir(".pytest_cache") is True
+        assert sm.is_pruned_dir(".ruff_cache") is True
+        assert sm.is_pruned_dir(".mypy_cache") is True
+        assert sm.is_pruned_dir(".hypothesis") is True
+        assert sm.is_pruned_dir("arkhe_demo.egg-info") is True
+        assert sm.is_pruned_dir("subpkg") is False
+
+        meta_file = Path(td) / "metadata.json"
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+            sm.main(
+                [
+                    "--root",
+                    str(workspace),
+                    "--write",
+                    "--emit-metadata",
+                    str(meta_file),
+                ]
+            )
+
+        manifest_lines = (workspace / "MANIFEST.sha256").read_text(encoding="utf-8").splitlines()
+        manifest_paths = [line.split("  ", 1)[1] for line in manifest_lines]
+        assert manifest_paths == ["README.md", "subpkg/module.py"]
+        for forbidden in (
+            ".pytest_cache",
+            ".ruff_cache",
+            ".mypy_cache",
+            ".hypothesis",
+            ".egg-info",
+        ):
+            assert not any(forbidden in entry for entry in manifest_paths), manifest_paths
+
+        payload = json.loads(meta_file.read_text(encoding="utf-8"))
+        assert payload["signature_label"] == "CLASSICAL_ED25519"
+        assert payload["algorithm"] == "ed25519"
+        assert payload["claimed_pqc"] is False
+
+        # Simula um git clone limpo removendo os caches efêmeros e revalidando o manifesto.
+        for top_cache in (
+            workspace / ".pytest_cache",
+            workspace / ".ruff_cache",
+            workspace / ".mypy_cache",
+            workspace / ".hypothesis",
+            workspace / "arkhe_demo.egg-info",
+            nested_pkg / ".pytest_cache",
+            nested_pkg / "nested_demo.egg-info",
+        ):
+            shutil.rmtree(top_cache)
+
+        verify_stdout = io.StringIO()
+        verify_stderr = io.StringIO()
+        with contextlib.redirect_stdout(verify_stdout), contextlib.redirect_stderr(verify_stderr):
+            sm.main(["--root", str(workspace), "--emit-metadata"])
+        verified_payload = json.loads(verify_stdout.getvalue())
+        assert verified_payload == payload
+
+
+def test_verify_softspace2_contract_emits_deterministic_m7_bundle() -> None:
+    """Teste consumidor obrigatório (`SS-I19`): invoca `verify_softspace2_contract.py --json`
+    e alimenta o resultado diretamente em `M7GovernanceGate.evaluate_claim()`.
+    """
+    import subprocess
+
+    script_path = ROOT / "scripts" / "verify_softspace2_contract.py"
+    assert script_path.is_file(), "scripts/verify_softspace2_contract.py ausente"
+
+    env = dict(os.environ)
+    runtime_dir = str(ROOT / "cognition" / "arkhe-runtime")
+    existing_pythonpath = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = (
+        f"{runtime_dir}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else runtime_dir
+    )
+
+    cmd = [sys.executable, str(script_path), "--json"]
+    run_one = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True, check=False)
+    assert run_one.returncode == 0, f"stderr={run_one.stderr!r}\nstdout={run_one.stdout!r}"
+
+    run_two = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True, check=False)
+    assert run_two.returncode == 0, f"stderr={run_two.stderr!r}\nstdout={run_two.stdout!r}"
+
+    # Saída JSON deve ser 100% determinística byte a byte entre execuções consecutivas.
+    assert run_one.stdout == run_two.stdout
+
+    bundle = json.loads(run_one.stdout)
+    assert bundle["schema_version"] == "arkhe.softspace2.contract-verification.v1"
+    assert bundle["invariant"] == "SS-I19"
+    assert isinstance(bundle["bundle_sha256"], str) and len(bundle["bundle_sha256"]) == 64
+
+    # 1. Phase 0 (25/25 ODs FROZEN)
+    phase0 = bundle["phase0"]
+    assert phase0["contract_status"] == "FROZEN"
+    assert phase0["promotion_allowed"] is True
+    assert phase0["closed_count"] == 25
+    assert phase0["total_decisions"] == 25
+    assert phase0["open_count"] == 0
+    assert phase0["missing_count"] == 0
+    assert len(phase0["freeze_manifest_sha256"]) == 64
+
+    # 2. Source manifest (SS-I18 CLASSICAL_ED25519)
+    sm_block = bundle["source_manifest"]
+    meta = sm_block["metadata"]
+    assert meta["signature_label"] == "CLASSICAL_ED25519"
+    assert meta["algorithm"] == "ed25519"
+    assert meta["claimed_pqc"] is False
+    assert len(meta["manifest_digest_sha256"]) == 64
+    assert sm_block["signature_label_valid"] is True
+
+    # 3. Digests SHA-256 dos artefatos formais TLA+/TLC e Kani
+    formal = bundle["formal_artifacts"]
+    expected_formal_files = (
+        "formal/spec/Softspace2KvLifecycle.tla",
+        "formal/spec/Softspace2KvLifecycle.cfg",
+        "evidence/arkhe-wormgraph/src/akg_mmr.rs",
+    )
+    for rel_path in expected_formal_files:
+        assert rel_path in formal["files"], f"digest ausente para {rel_path}"
+        digest_hex = formal["files"][rel_path]["sha256"]
+        assert digest_hex == _sha256_file(ROOT / rel_path)
+    assert formal["tla_invariants_present"] is True
+    assert formal["kani_harness_present"] is True
+    assert len(formal["formal_proof_bundle_sha256"]) == 64
+
+    # 4. Resultado da suíte test_softspace2_*.py
+    suite = bundle["test_suite"]
+    assert suite["passed"] is True
+    assert suite["returncode"] == 0
+    assert suite["failed_count"] == 0
+    assert suite["errors_count"] == 0
+    assert suite["passed_count"] >= 24
+    assert len(suite["files"]) >= 4
+
+    # 5. Alimentação direta no M7GovernanceGate.evaluate_claim()
+    m7_block = bundle["m7_governance"]
+    assert m7_block["claimed_state"] in {"TESTED", "VERIFIED"}
+    assert m7_block["effective_state"] in {"TESTED", "VERIFIED"}
+    assert m7_block["independent_reproduction_eligible"] is False
+
+    had_arkhe_runtime = any(
+        mod == "arkhe_runtime" or mod.startswith("arkhe_runtime.") for mod in sys.modules
+    )
+    inserted_path = False
+    if runtime_dir not in sys.path:
+        sys.path.insert(0, runtime_dir)
+        inserted_path = True
+    try:
+        import unicodedata
+
+        from arkhe_runtime.experiment_contract import (
+            ArtifactKind,
+            ExperimentContractError,
+            sha256_jcs_canonical,
+        )
+        from arkhe_runtime.independent_assurance import AssuranceGateStatus
+        from arkhe_runtime.softspace2_governance import (
+            EvidenceArtifact,
+            EvidenceState,
+            M7GovernanceGate,
+        )
+
+        # F0-I03: bundle_sha256 deve coincidir exatamente com UTF-8 -> NFC -> RFC 8785 JCS
+        bundle_without_sha = {k: v for k, v in bundle.items() if k != "bundle_sha256"}
+        assert bundle["bundle_sha256"] == sha256_jcs_canonical(bundle_without_sha)
+
+        # F0-I03: helpers canônicos do verificador SS-I19 impõem NFC, rejeitam NaN/Inf e colisão NFC
+        vsc = _load_module("_test_verify_softspace2_contract", script_path)
+        nfc_word = unicodedata.normalize("NFC", "Decisão")
+        nfd_word = unicodedata.normalize("NFD", "Decisão")
+        assert nfc_word != nfd_word
+        assert vsc._canonical_sha256({"label": nfc_word}) == vsc._canonical_sha256(
+            {"label": nfd_word}
+        )
+        assert vsc._canonical_sha256({"label": nfd_word}) == sha256_jcs_canonical(
+            {"label": nfc_word}
+        )
+        for bad_value in (float("nan"), float("inf"), float("-inf")):
+            try:
+                vsc._canonical_sha256({"metric": bad_value})
+            except (ExperimentContractError, ValueError):
+                pass
+            else:
+                raise AssertionError(f"Esperada rejeição fail-closed para {bad_value!r}")
+        nfc_key = unicodedata.normalize("NFC", "café")
+        nfd_key = unicodedata.normalize("NFD", "café")
+        try:
+            vsc._canonical_sha256({nfc_key: 1, nfd_key: 2})
+        except (ExperimentContractError, ValueError):
+            pass
+        else:
+            raise AssertionError("Esperada rejeição fail-closed para colisão de chaves NFC")
+
+        artifacts = {
+            EvidenceState(stage_name): EvidenceArtifact(
+                artifact_id=art["artifact_id"],
+                stage=EvidenceState(art["stage"]),
+                reproducible_command=art["reproducible_command"],
+                artifact_sha256=art["artifact_sha256"],
+                artifact_kind=ArtifactKind(art["artifact_kind"]),
+                external_verifier_id=art.get("external_verifier_id"),
+                assurance_status=(
+                    AssuranceGateStatus(art["assurance_status"])
+                    if art.get("assurance_status") is not None
+                    else None
+                ),
+            )
+            for stage_name, art in m7_block["artifacts"].items()
+        }
+
+        claimed = EvidenceState(m7_block["claimed_state"])
+        gate = M7GovernanceGate()
+        decision = gate.evaluate_claim(claimed, artifacts=artifacts)
+        assert decision.allowed is True
+        assert decision.demoted is False
+        assert decision.effective_state is claimed
+        assert decision.receipt_digest == m7_block["gate_decision"]["receipt_digest"]
+
+        # Fail-closed: tentativa local de alegar INDEPENDENTLY_REPRODUCED deve ser rebaixada.
+        overclaim_gate = M7GovernanceGate()
+        overclaim = overclaim_gate.evaluate_claim(
+            EvidenceState.INDEPENDENTLY_REPRODUCED,
+            artifacts=artifacts,
+        )
+        assert overclaim.allowed is False
+        assert overclaim.demoted is True
+        assert overclaim.effective_state is claimed
+    finally:
+        if inserted_path:
+            try:
+                sys.path.remove(runtime_dir)
+            except ValueError:
+                pass
+        if not had_arkhe_runtime:
+            for mod_name in [
+                key
+                for key in list(sys.modules.keys())
+                if key == "arkhe_runtime" or key.startswith("arkhe_runtime.")
+            ]:
+                sys.modules.pop(mod_name, None)
+
+    # Caso negativo fail-closed: --strict com --independent-run-json inválido deve falhar.
+    with tempfile.TemporaryDirectory() as td:
+        bad_run = Path(td) / "bad_independent_run.json"
+        bad_run.write_text(
+            json.dumps(
+                {
+                    "external_verifier_id": "ci-independent",
+                    "tlc_passed": True,
+                    "kani_passed": False,
+                    "assurance_status": "VERIFIED_IN_PROTOCOL_SCOPE",
+                    "run_digest_sha256": "aa" * 32,
+                }
+            ),
+            encoding="utf-8",
+        )
+        bad_proc = subprocess.run(
+            [
+                sys.executable,
+                str(script_path),
+                "--json",
+                "--strict",
+                "--independent-run-json",
+                str(bad_run),
+            ],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert bad_proc.returncode != 0
+
+
+def test_verify_softspace2_contract_fails_closed_on_tampered_manifest() -> None:
+    """Teste adversarial fail-closed (`SS-I18` / `SS-I19`): adulteração sob `manifest_root`
+    deve impedir promoção de `m7_governance` para `TESTED`/`VERIFIED` em `--json` e `--strict`.
+    """
+    import subprocess
+
+    import source_manifest as sm
+
+    script_path = ROOT / "scripts" / "verify_softspace2_contract.py"
+    assert script_path.is_file(), "scripts/verify_softspace2_contract.py ausente"
+
+    env = dict(os.environ)
+    runtime_dir = str(ROOT / "cognition" / "arkhe-runtime")
+    existing_pythonpath = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = (
+        f"{runtime_dir}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else runtime_dir
+    )
+
+    with tempfile.TemporaryDirectory() as td:
+        manifest_root = Path(td) / "workspace"
+        manifest_root.mkdir(parents=True)
+        tracked_file = manifest_root / "tracked.txt"
+        tracked_file.write_text("conteudo original\n", encoding="utf-8")
+
+        # Gera MANIFEST.sha256 válido inicialmente e adultera o arquivo rastreado em seguida.
+        sm.main(["--root", str(manifest_root), "--write"])
+        tracked_file.write_text("conteudo adulterado\n", encoding="utf-8")
+
+        # Confirma que source_manifest.py falha fechado com EXIT=1 no workspace adulterado.
+        sm_proc = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "scripts" / "source_manifest.py"),
+                "--root",
+                str(manifest_root),
+                "--emit-metadata",
+            ],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert sm_proc.returncode == 1
+
+        for extra_flags in (["--json"], ["--json", "--strict"]):
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(script_path),
+                    *extra_flags,
+                    "--manifest-root",
+                    str(manifest_root),
+                ],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode != 0, (
+                f"flags={extra_flags} deveria falhar fechado; stdout={proc.stdout!r}"
+            )
+            bundle = json.loads(proc.stdout)
+            sm_block = bundle["source_manifest"]
+            assert sm_block["manifest_identity_verified"] is False
+            assert sm_block["cli_returncode"] != 0
+
+            m7_block = bundle["m7_governance"]
+            assert m7_block["claimed_state"] == "SPECIFIED"
+            assert m7_block["effective_state"] == "SPECIFIED"
+            assert m7_block["effective_state"] not in {"TESTED", "VERIFIED"}
+            assert m7_block["allowed"] is False
+            assert m7_block["demoted"] is True
+            assert m7_block["artifacts"] == {}
+            assert "source_manifest_identity_failed" in m7_block["gate_decision"]["reasons"]
+
 
 if __name__ == "__main__":
     unittest.main()

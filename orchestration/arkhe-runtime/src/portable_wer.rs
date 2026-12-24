@@ -206,8 +206,11 @@ fn is_strict_loopback_host(host: &str) -> bool {
     }
 }
 
-/// Valida a URL de egresso HTTP para serviços externos (KMS, TSA e webhooks governados).
-pub fn validate_service_url(endpoint: &str) -> Result<()> {
+/// Valida a URL de egresso HTTP para serviços externos com controle explícito de loopback `http://`.
+pub(crate) fn validate_service_url_with_loopback(
+    endpoint: &str,
+    allow_loopback_http: bool,
+) -> Result<()> {
     if endpoint.is_empty()
         || endpoint.trim() != endpoint
         || endpoint.bytes().any(|b| b < 0x20 || b == 0x7f)
@@ -221,7 +224,7 @@ pub fn validate_service_url(endpoint: &str) -> Result<()> {
     }
     let scheme = parsed.scheme();
     if scheme != "https" && scheme != "http" {
-        return Err("external KMS/TSA endpoint must use https:// or loopback http://".into());
+        return Err("external endpoint must use https:// or loopback http://".into());
     }
     let host = parsed
         .host_str()
@@ -232,10 +235,21 @@ pub fn validate_service_url(endpoint: &str) -> Result<()> {
     if is_forbidden_link_local_or_metadata_host(host) {
         return Err("external endpoint URL targets forbidden link-local or metadata host".into());
     }
-    if scheme == "http" && !is_strict_loopback_host(host) {
-        return Err("external KMS/TSA endpoint must use https:// or loopback http://".into());
+    if scheme == "http" && (!allow_loopback_http || !is_strict_loopback_host(host)) {
+        if allow_loopback_http {
+            return Err("external KMS/TSA endpoint must use https:// or loopback http://".into());
+        }
+        return Err(
+            "external endpoint must use https:// (raw http:// rejected outside explicit local test loopback)"
+                .into(),
+        );
     }
     Ok(())
+}
+
+/// Valida a URL de egresso HTTP para serviços externos (KMS, TSA e webhooks governados).
+pub fn validate_service_url(endpoint: &str) -> Result<()> {
+    validate_service_url_with_loopback(endpoint, true)
 }
 
 pub(crate) fn build_hardened_http_client(
@@ -335,6 +349,11 @@ impl KmsSigningBackend for HttpKmsBackend {
         if let Some(tok) = token {
             req = req.bearer_auth(tok);
         }
+        let req = arkhe_telemetry::apply_w3c_trace_headers(
+            req,
+            |_, _| false,
+            |req, name, value| req.header(name, value),
+        );
         let resp = req
             .send()
             .await
@@ -433,6 +452,11 @@ impl TimestampProvider for Rfc3161TsaProvider {
         if let Some(tok) = token {
             req = req.bearer_auth(tok);
         }
+        let req = arkhe_telemetry::apply_w3c_trace_headers(
+            req,
+            |_, _| false,
+            |req, name, value| req.header(name, value),
+        );
         let resp = req
             .send()
             .await
@@ -573,6 +597,11 @@ impl TimestampProvider for HttpTimestampProvider {
         if let Some(tok) = token {
             req = req.bearer_auth(tok);
         }
+        let req = arkhe_telemetry::apply_w3c_trace_headers(
+            req,
+            |_, _| false,
+            |req, name, value| req.header(name, value),
+        );
         let resp = req
             .send()
             .await

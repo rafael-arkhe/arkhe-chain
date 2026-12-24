@@ -132,7 +132,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Configurar Rust 1.100.1
-        uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@3f62b0117b6b49a1c4d04c5c69ba609c08a6a4df
+        uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@6557b598a55d364db3ca9598356ed0f0039bf3db # main
         with:
           toolchain: "1.100.1"
           components: rustfmt, clippy
@@ -194,7 +194,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Configurar Rust 1.100.1
-        uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@3f62b0117b6b49a1c4d04c5c69ba609c08a6a4df
+        uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@6557b598a55d364db3ca9598356ed0f0039bf3db # main
         with:
           toolchain: "1.100.1"
           components: rustfmt, clippy
@@ -300,7 +300,7 @@ jobs:
           persist-credentials: false
           submodules: true
       - name: Configurar Rust 1.100.1
-        uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@3f62b0117b6b49a1c4d04c5c69ba609c08a6a4df
+        uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@6557b598a55d364db3ca9598356ed0f0039bf3db # main
         with:
           toolchain: "1.100.1"
           components: rustfmt, clippy
@@ -364,7 +364,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Configurar Rust 1.100.1
-        uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@3f62b0117b6b49a1c4d04c5c69ba609c08a6a4df
+        uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@6557b598a55d364db3ca9598356ed0f0039bf3db # main
         with:
           toolchain: "1.100.1"
           enable-sccache: "true"

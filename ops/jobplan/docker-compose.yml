@@ -31,8 +31,9 @@ services:
       start_period: 10s
 
   pgbouncer:
-    image: docker.io/edoburu/pgbouncer:v1.24.1-p0@sha256:41f577f8a9626c0c1f597d7f9f5d00c2f0c3a8d8e6b4f2a1c3d5e7f9a0b1c2d3
+    image: docker.io/edoburu/pgbouncer:v1.24.1-p0@sha256:53d98b3174b0842c475b9842fb0a733b2d9f7ec9da834ec42252aa553f48c628
     container_name: arkhe-jobplan-pgbouncer
+    security_opt: ["no-new-privileges:true"]
     environment:
       DB_HOST: postgres
       DB_PORT: "5432"

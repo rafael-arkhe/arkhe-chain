@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -122,3 +123,182 @@ def test_prereg_jcs_rejects_tampered_digest_and_invalid_values_fail_closed() -> 
     with pytest.raises(ExperimentContractError) as exc_key:
         ec.jcs_canonical_bytes({1: "invalid"})
     assert exc_key.value.reason == "invalid_jcs_object_key"
+
+
+def test_prereg_jcs_nfc_canonicalization_and_closed_semantics_fail_closed() -> None:
+    """Garante disciplina canônica `UTF-8 -> NFC -> JCS` e semântica fechada (AACA-I2).
+
+    Falha imediatamente se `unicodedata.normalize("NFC", ...)` for removido de
+    `jcs_canonical_bytes` (digest NFD diverge de NFC), se colisões de chave pós-NFC
+    ou surrogates UTF-16 forem aceitos, ou se objetos não tipados / placeholders
+    passarem sem `ExperimentContractError`.
+    """
+    doc = _load_golden_vectors()
+    cross = doc["prereg_integer_utf16_cross_language"]
+
+    # 1. Equivalência NFC vs NFD em valores string e chaves de objeto contra vetor dourado
+    nfd_payload = {
+        "metric_names": [unicodedata.normalize("NFD", m) for m in cross["payload"]["metric_names"]],
+        "thresholds": {
+            unicodedata.normalize("NFD", k): v for k, v in cross["payload"]["thresholds"].items()
+        },
+    }
+    # Garante que o payload NFD difere byte-a-byte de NFC antes da normalização canônica
+    assert json.dumps(nfd_payload, ensure_ascii=False).encode("utf-8") != json.dumps(
+        cross["payload"], ensure_ascii=False
+    ).encode("utf-8")
+
+    assert ec.jcs_canonical_bytes(nfd_payload) == cross["canonical_jcs_utf8"].encode("utf-8")
+    assert ec.sha256_jcs_canonical(nfd_payload) == cross["sha256_hex"]
+    assert (
+        ec.verify_prereg_jcs_digest(
+            nfd_payload,
+            cross["sha256_hex"],
+            field_name="prereg_nfd_canonical_equivalence",
+        )
+        == cross["sha256_hex"]
+    )
+
+    # 2. Chaves equivalentes após NFC devem produzir exatamente os mesmos bytes e digest
+    nfc_key = unicodedata.normalize("NFC", "calibração_café")
+    nfd_key = unicodedata.normalize("NFD", "calibração_café")
+    nfc_val = unicodedata.normalize("NFC", "pré-registro_violações")
+    nfd_val = unicodedata.normalize("NFD", "pré-registro_violações")
+    assert nfc_key != nfd_key
+    assert nfc_val != nfd_val
+
+    assert ec.jcs_canonical_bytes({nfd_key: nfd_val}) == ec.jcs_canonical_bytes({nfc_key: nfc_val})
+    assert ec.sha256_jcs_canonical({nfd_key: nfd_val}) == ec.sha256_jcs_canonical(
+        {nfc_key: nfc_val}
+    )
+
+    # 3. Colisão de chaves após normalização NFC deve falhar fechado (anti-smuggling)
+    with pytest.raises(ExperimentContractError) as exc_collision:
+        ec.jcs_canonical_bytes({nfc_key: 1, nfd_key: 2})
+    assert exc_collision.value.reason == "jcs_nfc_key_collision"
+
+    # 4. String inválida em UTF-8 (surrogate isolado em valor ou chave) deve falhar fechado
+    with pytest.raises(ExperimentContractError) as exc_utf8:
+        ec.jcs_canonical_bytes({"texto": "\ud800"})
+    assert exc_utf8.value.reason == "invalid_jcs_utf8_string"
+
+    with pytest.raises(ExperimentContractError) as exc_utf8_key:
+        ec.jcs_canonical_bytes({"\ud800": "valor"})
+    assert exc_utf8_key.value.reason == "invalid_jcs_utf8_string"
+
+    # 5. Semântica fechada: objetos não tipados e placeholders devem falhar fechado
+    class _UntypedPlaceholder:
+        def __str__(self) -> str:
+            return "placeholder-nao-tipado"
+
+    for invalid_obj in (
+        object(),
+        _UntypedPlaceholder(),
+        {"placeholder"},
+        b"raw-bytes",
+        Path("/tmp/placeholder"),
+    ):
+        with pytest.raises(ExperimentContractError) as exc_untyped:
+            ec.jcs_canonical_bytes({"campo": invalid_obj})
+        assert exc_untyped.value.reason == "unsupported_jcs_value_type"
+
+
+def test_rvf_rvqs_golden_vectors_cross_language_fail_closed() -> None:
+    """Valida em Python os vetores dourados binários `.rvqs` (64B) e `.rvf` compartilhados com Rust."""
+    import hashlib
+    import struct
+
+    vectors_path = Path(__file__).resolve().parents[3] / "tests" / "vectors" / "rvf_rvqs_v1.json"
+    assert vectors_path.is_file(), f"Vetor dourado RVF/RVQS ausente: {vectors_path}"
+    doc = json.loads(vectors_path.read_text(encoding="utf-8"))
+    assert doc["schema_version"] == "arkhe.verify.rvf-rvqs-golden-vectors.v1"
+    assert doc["rvqs_header_len"] == 64
+    assert doc["rvf_header_len"] == 48
+
+    rvqs_domain = bytes.fromhex(doc["rvqs_digest_domain_hex"])
+    rvf_domain = bytes.fromhex(doc["rvf_digest_domain_hex"])
+
+    def _verify_rvqs_segment_py(raw: bytes) -> str | None:
+        if len(raw) < 64:
+            return "truncated_header"
+        magic, ver, flags, dim, count, codec, metric, res, plen, _seg_id = struct.unpack(
+            "<4sHHIIBB2sIQ", raw[:32]
+        )
+        if magic != b"RVQS":
+            return "invalid_magic"
+        if ver != 1:
+            return "unsupported_version"
+        if flags & ~0x0001:
+            return "unknown_flags"
+        if codec not in (1, 2, 3):
+            return "unknown_quantization_codec"
+        if metric not in (1, 2, 3):
+            return "unknown_metric_kind"
+        if res != b"\x00\x00":
+            return "non_zero_reserved"
+        if dim == 0 or dim > 65_536:
+            return "invalid_dimension"
+        bpv = dim if codec == 1 else ((dim + 7) // 8 if codec == 2 else (dim + 1) // 2)
+        if plen != count * bpv or plen > 64 * 1024 * 1024:
+            return "payload_length_mismatch"
+        if len(raw) < 64 + plen:
+            return "truncated_payload"
+        if len(raw) > 64 + plen:
+            return "trailing_bytes"
+        expected_digest = hashlib.sha256(rvqs_domain + raw[:32] + raw[64 : 64 + plen]).digest()
+        if raw[32:64] != expected_digest:
+            return "payload_digest_mismatch"
+        return None
+
+    def _verify_rvf_container_py(raw: bytes) -> str | None:
+        if len(raw) < 48:
+            return "truncated_header"
+        magic, ver, flags, seg_count, res = struct.unpack("<4sHHI4s", raw[:16])
+        if magic != b"RVF1":
+            return "invalid_magic"
+        if ver != 1:
+            return "unsupported_version"
+        if flags & ~0x0001:
+            return "unknown_flags"
+        if seg_count == 0:
+            return "empty_container"
+        if res != b"\x00\x00\x00\x00":
+            return "non_zero_reserved"
+        expected_digest = hashlib.sha256(rvf_domain + raw[:16] + raw[48:]).digest()
+        if raw[16:48] != expected_digest:
+            return "container_digest_mismatch"
+        offset = 48
+        for _ in range(seg_count):
+            if len(raw) - offset < 64:
+                return "truncated_header"
+            plen = struct.unpack("<I", raw[offset + 20 : offset + 24])[0]
+            seg_end = offset + 64 + plen
+            if seg_end > len(raw):
+                return "truncated_payload"
+            err = _verify_rvqs_segment_py(raw[offset:seg_end])
+            if err is not None:
+                return err
+            offset = seg_end
+        if offset != len(raw):
+            return "trailing_bytes"
+        return None
+
+    # 1. Vetores positivos .rvqs
+    for entry in doc["valid_rvqs_segments"]:
+        seg_bytes = bytes.fromhex(entry["segment_hex"])
+        assert len(bytes.fromhex(entry["header_hex"])) == 64
+        assert _verify_rvqs_segment_py(seg_bytes) is None, entry["id"]
+
+    # 2. Vetor positivo .rvf
+    rvf_bytes = bytes.fromhex(doc["valid_rvf_container"]["container_hex"])
+    assert _verify_rvf_container_py(rvf_bytes) is None
+
+    # 3. Vetores negativos .rvqs fail-closed
+    for neg in doc["negative_rvqs_vectors"]:
+        err = _verify_rvqs_segment_py(bytes.fromhex(neg["bytes_hex"]))
+        assert err == neg["expected_error"], neg["id"]
+
+    # 4. Vetores negativos .rvf fail-closed
+    for neg in doc["negative_rvf_vectors"]:
+        err = _verify_rvf_container_py(bytes.fromhex(neg["bytes_hex"]))
+        assert err == neg["expected_error"], neg["id"]
