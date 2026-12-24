@@ -35,6 +35,12 @@ export const AUDIT_ACTION_LABELS = Object.freeze({
   'account-recovery-issued': 'Recuperação emitida',
   'account-recovery-requested': 'Recuperação solicitada',
 
+  // Authentication 2FA & security alerts
+  'security-totp-setup-started': 'Configuração de 2FA (TOTP) iniciada',
+  'security-totp-enabled': 'Autenticação 2FA (TOTP) ativada',
+  'security-totp-disabled': 'Autenticação 2FA (TOTP) desativada',
+  'security-suspicious-activity': 'Alerta de atividade suspeita',
+
   // API keys
   'api-key-created': 'Chave de API criada',
   'api-key-rotated': 'Chave de API rotacionada',

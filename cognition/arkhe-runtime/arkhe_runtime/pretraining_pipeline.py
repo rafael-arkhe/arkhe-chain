@@ -19,7 +19,7 @@ import math
 import struct
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
@@ -40,6 +40,10 @@ from arkhe_runtime.aaca_gates import (
     GateEvidenceBundle,
     derive_epistemic_state,
 )
+from arkhe_runtime.arch_expressivity_bench import (
+    NegativeBoundaryBenchmarkReport,
+    PermutationCompositionReport,
+)
 from arkhe_runtime.arch_expressivity_contract import (
     ARCH_G1_INVARIANT,
     ArchExpressivityContractError,
@@ -47,10 +51,13 @@ from arkhe_runtime.arch_expressivity_contract import (
 )
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
 from arkhe_runtime.experiment_contract import (
+    ClaimRegistry,
     ExperimentContractError,
     ExperimentManifest,
     FineTuningAdapterArtifact,
     FineTuningDatasetManifestF1,
+    GeneralizationGateError,
+    GeneralizationGateReport,
     sha256_jcs_canonical,
 )
 from arkhe_runtime.finetuning_pipeline import (
@@ -63,8 +70,11 @@ from arkhe_runtime.independent_assurance import (
     ALLOWED_NEURAL_PROMOTION_ALGORITHM_IDS,
     ALLOWED_PROMOTION_DERIVED_EPISTEMIC_STATES,
     REASON_ALGORITHM_CARD_DIGEST_MISMATCH,
+    REASON_GENERALIZATION_GATE_REJECTED,
+    REASON_GENERALIZATION_HYPOTHESIS_DIGEST_MISMATCH,
     REASON_INVALID_NEURAL_ALGORITHM_ID,
     REASON_MISSING_ALGORITHM_CARD_V1,
+    REASON_MISSING_GENERALIZATION_HYPOTHESIS_FOR_PROMOTION,
     REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE,
     FineTuningPromotionBundle,
     PretrainingPromotionBundle,
@@ -103,6 +113,9 @@ from arkhe_runtime.mup_coordinate_check import (
     wsd_lr_multiplier,
 )
 from arkhe_runtime.pretraining_arch_contract import (
+    REASON_ARCH_G1_DIGEST_MISMATCH,
+    REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE,
+    REASON_ARCH_G1_OUT_OF_CLASS_REJECTED,
     REQUIRED_LOCAL_FIRST_TRANSFER_LADDER_M,
     REQUIRED_LR_SCHEDULE,
     REQUIRED_MASTER_ACCUMULATOR_DTYPE,
@@ -110,9 +123,11 @@ from arkhe_runtime.pretraining_arch_contract import (
     MuPCoordinateCheckSpec,
     NumericPrecisionSpec,
     OptimizerPartitionSpec,
+    PretrainingArchContractError,
     PretrainingArchitectureOptimizerContract,
     ScaleTier,
     validate_arch_optimizer_contract,
+    validate_expressivity_class_arch_g1,
 )
 
 PRETRAINING_PIPELINE_VERSION = "arkhe.w3.pretraining-10m-1b-pipeline.v1"
@@ -648,6 +663,8 @@ def run_pretraining_tier(
     decay_steps: int = 2,
     z_loss_coeff: float = 1e-4,
     expressivity_class: ExpressivityClass | str | None = ExpressivityClass.TC0,
+    uses_external_tools: bool = False,
+    uses_external_memory: bool = False,
     signed_at: int | None = None,
 ) -> PretrainingStageArtifact:
     """Executa um degrau reproduzível (`10M`, `100M` ou `1B`) e gera `ModelArtifactManifest` assinado."""
@@ -693,6 +710,9 @@ def run_pretraining_tier(
                 qat_or_bitllm_compatible=True,
                 mup_enabled=True,
                 router_z_loss_coeff=0.0,
+                expressivity_class=expressivity_class,
+                uses_external_tools=uses_external_tools,
+                uses_external_memory=uses_external_memory,
             ),
             mup_coordinate_check=resolved_mup,
             optimizer_partition=OptimizerPartitionSpec(
@@ -819,9 +839,9 @@ def run_pretraining_tier(
         total_params=blueprint.target_total_params,
         active_params=blueprint.target_total_params,
         mup_enabled=True,
-        expressivity_class=(
-            expressivity_class if expressivity_class is not None else ExpressivityClass.TC0
-        ),
+        expressivity_class=arch_contract.architecture.expressivity_class,
+        uses_external_tools=uses_external_tools,
+        uses_external_memory=uses_external_memory,
     )
 
     unsigned_manifest = ModelArtifactManifest(
@@ -837,7 +857,7 @@ def run_pretraining_tier(
         arch_contract_digest=arch_contract.contract_digest(),
         tokenizer_digest=tokenizer_digest,
         seed=seed,
-        expressivity_class=expressivity_class,
+        expressivity_class=arch_contract.architecture.expressivity_class,
     )
     signed_manifest = sign_model_artifact_manifest(
         unsigned_manifest,
@@ -1049,11 +1069,25 @@ class PretrainingModelRegistry:
             )
             if manifest.open_weight_bundle is not None:
                 manifest.open_weight_bundle.verify_weights_bytes(weights_bytes or b"")
-        except ModelArtifactManifestError as exc:
+            pinned_expressivity = validate_expressivity_class_arch_g1(
+                expressivity_class=manifest.architecture.expressivity_class,
+                uses_external_tools=manifest.architecture.uses_external_tools,
+                uses_external_memory=manifest.architecture.uses_external_memory,
+            )
+            manifest.architecture.arch_g1_digest()
+        except (ModelArtifactManifestError, PretrainingArchContractError) as exc:
             raise ModelRegistryLifecycleError(
                 f"INV-ARKHE-09: pin bloqueado — {exc}",
                 reason=exc.reason,
             ) from exc
+
+        if pinned_expressivity is ExpressivityClass.OUT_OF_CLASS:
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09: pin bloqueado em modo fail-closed (ARCH-G1) — "
+                "modelo classificado como OUT_OF_CLASS não pode ser pinado para promoção.",
+                reason=REASON_ARCH_G1_OUT_OF_CLASS_REJECTED,
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            )
 
         clean_model_id = manifest.model_id.strip()
         if clean_model_id in self._pins:
@@ -1257,6 +1291,172 @@ class PretrainingModelRegistry:
             derivation.derivation_digest,
         )
 
+    def _validate_generalization_gates_for_promotion(
+        self,
+        *,
+        promotion_bundle: PretrainingPromotionBundle,
+        f1_manifest: ExperimentManifest | None,
+        generalization_gate_report: GeneralizationGateReport | None,
+        f2_verdict: Any | None,
+        claim_registry: ClaimRegistry | None,
+    ) -> tuple[str, GeneralizationGateReport | None]:
+        """Valida em modo fail-closed GEN-G1..G3 (GeneralizationHypothesis, grokking e ClaimRegistry OOD)."""
+        expected_hyp_digest: str | None = None
+        if f1_manifest is not None:
+            if not isinstance(f1_manifest, ExperimentManifest):
+                raise ModelRegistryLifecycleError(
+                    "INV-ARKHE-09: f1_manifest deve ser instância válida de ExperimentManifest.",
+                    reason="invalid_f1_manifest",
+                    invariant=MODEL_ARTIFACT_INVARIANT,
+                )
+            if f1_manifest.generalization_hypothesis is None:
+                raise ModelRegistryLifecycleError(
+                    "INV-ARKHE-09 (GEN-G1): promote exige GeneralizationHypothesis pré-registrada "
+                    "no ExperimentManifest.",
+                    reason=REASON_MISSING_GENERALIZATION_HYPOTHESIS_FOR_PROMOTION,
+                    invariant=MODEL_ARTIFACT_INVARIANT,
+                )
+            try:
+                f1_manifest.generalization_hypothesis.validate()
+                expected_hyp_digest = f1_manifest.generalization_hypothesis.canonical_digest()
+            except (GeneralizationGateError, ExperimentContractError) as exc:
+                raise ModelRegistryLifecycleError(
+                    f"INV-ARKHE-09 (GEN-G1): GeneralizationHypothesis inválida — {exc}",
+                    reason=exc.reason or REASON_GENERALIZATION_GATE_REJECTED,
+                    invariant=MODEL_ARTIFACT_INVARIANT,
+                ) from exc
+
+        bundle_hyp_digest = _normalize_digest_hex(promotion_bundle.generalization_hypothesis_digest)
+        if bundle_hyp_digest is None:
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09 (GEN-G1): PretrainingPromotionBundle exige "
+                "generalization_hypothesis_digest SHA-256 não-nulo.",
+                reason=REASON_MISSING_GENERALIZATION_HYPOTHESIS_FOR_PROMOTION,
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            )
+        if expected_hyp_digest is not None and not hmac.compare_digest(
+            bundle_hyp_digest, expected_hyp_digest
+        ):
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09 (GEN-G1): generalization_hypothesis_digest do bundle diverge do "
+                "digest canônico de f1_manifest.generalization_hypothesis.",
+                reason=REASON_GENERALIZATION_HYPOTHESIS_DIGEST_MISMATCH,
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            )
+
+        verdict_report = getattr(f2_verdict, "generalization_gate_report", None)
+        if (
+            generalization_gate_report is not None
+            and verdict_report is not None
+            and generalization_gate_report != verdict_report
+        ):
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09 (GEN-G1..G3): GeneralizationGateReport conflitante entre argumento "
+                "direto e f2_verdict.",
+                reason=REASON_GENERALIZATION_GATE_REJECTED,
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            )
+        effective_report = (
+            generalization_gate_report if generalization_gate_report is not None else verdict_report
+        )
+
+        if effective_report is not None:
+            if not isinstance(effective_report, GeneralizationGateReport):
+                raise ModelRegistryLifecycleError(
+                    "INV-ARKHE-09 (GEN-G1..G3): generalization_gate_report deve ser instância "
+                    "válida de GeneralizationGateReport.",
+                    reason=REASON_GENERALIZATION_GATE_REJECTED,
+                    invariant=MODEL_ARTIFACT_INVARIANT,
+                )
+            if (
+                not effective_report.gen_g1_hypothesis_preregistered
+                or effective_report.hypothesis_digest is None
+            ):
+                raise ModelRegistryLifecycleError(
+                    "INV-ARKHE-09 (GEN-G1): GeneralizationGateReport indica ausência de hipótese "
+                    "pré-registrada.",
+                    reason=REASON_MISSING_GENERALIZATION_HYPOTHESIS_FOR_PROMOTION,
+                    reasons=tuple(
+                        dict.fromkeys(
+                            (
+                                REASON_MISSING_GENERALIZATION_HYPOTHESIS_FOR_PROMOTION,
+                                *effective_report.reasons,
+                            )
+                        )
+                    ),
+                    invariant=MODEL_ARTIFACT_INVARIANT,
+                )
+            report_hyp_digest = _normalize_digest_hex(effective_report.hypothesis_digest)
+            if report_hyp_digest is None:
+                raise ModelRegistryLifecycleError(
+                    "INV-ARKHE-09 (GEN-G1): hypothesis_digest inválido no GeneralizationGateReport.",
+                    reason=REASON_MISSING_GENERALIZATION_HYPOTHESIS_FOR_PROMOTION,
+                    invariant=MODEL_ARTIFACT_INVARIANT,
+                )
+            if not hmac.compare_digest(report_hyp_digest, bundle_hyp_digest) or (
+                expected_hyp_digest is not None
+                and not hmac.compare_digest(report_hyp_digest, expected_hyp_digest)
+            ):
+                raise ModelRegistryLifecycleError(
+                    "INV-ARKHE-09 (GEN-G1): hypothesis_digest do GeneralizationGateReport diverge "
+                    "da hipótese vinculada à promoção.",
+                    reason=REASON_GENERALIZATION_HYPOTHESIS_DIGEST_MISMATCH,
+                    invariant=MODEL_ARTIFACT_INVARIANT,
+                )
+            if (
+                not effective_report.promotion_allowed
+                or not effective_report.gen_g2_grokking_verified
+                or not effective_report.gen_g3_ood_evidence_compliant
+            ):
+                raise ModelRegistryLifecycleError(
+                    "INV-ARKHE-09 (GEN-G1..G3): GeneralizationGateReport reprovou a promoção: "
+                    + ", ".join(effective_report.reasons or ("generalization_gate_failed",)),
+                    reason=REASON_GENERALIZATION_GATE_REJECTED,
+                    reasons=tuple(
+                        dict.fromkeys(
+                            (REASON_GENERALIZATION_GATE_REJECTED, *effective_report.reasons)
+                        )
+                    ),
+                    invariant=MODEL_ARTIFACT_INVARIANT,
+                )
+
+        if promotion_bundle.generalization_gate_passed is not True:
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09 (GEN-G1..G3): PretrainingPromotionBundle exige "
+                "generalization_gate_passed=True.",
+                reason=REASON_GENERALIZATION_GATE_REJECTED,
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            )
+
+        if claim_registry is not None:
+            if not isinstance(claim_registry, ClaimRegistry):
+                raise ModelRegistryLifecycleError(
+                    "INV-ARKHE-09 (GEN-G3): claim_registry deve ser instância válida de ClaimRegistry.",
+                    reason=REASON_GENERALIZATION_GATE_REJECTED,
+                    invariant=MODEL_ARTIFACT_INVARIANT,
+                )
+            has_ood_failure = (
+                claim_registry.has_ood_failure_evidence(
+                    f1_manifest.experiment_id,
+                    hypothesis_digest=bundle_hyp_digest,
+                )
+                if f1_manifest is not None
+                else any(
+                    item.hypothesis_digest.strip().lower() == bundle_hyp_digest
+                    for item in claim_registry.all_items()
+                )
+            )
+            if has_ood_failure:
+                raise ModelRegistryLifecycleError(
+                    "INV-ARKHE-09 (GEN-G3): ClaimRegistry contém OodFailureEvidenceItem ativo "
+                    "para a hipótese/experimento; promoção bloqueada fail-closed.",
+                    reason=REASON_GENERALIZATION_GATE_REJECTED,
+                    reasons=(REASON_GENERALIZATION_GATE_REJECTED, "ood_failure_blocks_promotion"),
+                    invariant=MODEL_ARTIFACT_INVARIANT,
+                )
+
+        return bundle_hyp_digest, effective_report
+
     def promote(
         self,
         model_id: str,
@@ -1269,7 +1469,11 @@ class PretrainingModelRegistry:
         aibom_document: AibomDocument | None = None,
         algorithm_card: AlgorithmCardV1 | None = None,
         gate_evidence_bundle: GateEvidenceBundle | None = None,
+        permutation_composition_report: PermutationCompositionReport | None = None,
+        negative_boundary_report: NegativeBoundaryBenchmarkReport | None = None,
         negative_benchmark_report: NegativeBenchmarkReport | None = None,
+        generalization_gate_report: GeneralizationGateReport | None = None,
+        claim_registry: ClaimRegistry | None = None,
         expected_dvc_manifest_sha256: str | None = None,
         min_ood_f6_score: float = DEFAULT_MIN_OOD_F6_SCORE,
         gate_kwargs: Mapping[str, Any] | None = None,
@@ -1369,6 +1573,27 @@ class PretrainingModelRegistry:
                         if promotion_bundle.expressivity_class is not None
                         else pinned_manifest.architecture.expressivity_class
                     ),
+                    uses_external_tools=pinned_manifest.architecture.uses_external_tools,
+                    uses_external_memory=pinned_manifest.architecture.uses_external_memory,
+                    arch_g1_digest=pinned_manifest.architecture.arch_g1_digest(),
+                    generalization_hypothesis_digest=(
+                        promotion_bundle.generalization_hypothesis_digest
+                        if promotion_bundle.generalization_hypothesis_digest is not None
+                        else (
+                            generalization_gate_report.hypothesis_digest
+                            if isinstance(generalization_gate_report, GeneralizationGateReport)
+                            else None
+                        )
+                    ),
+                    generalization_gate_passed=(
+                        True
+                        if promotion_bundle.generalization_gate_passed
+                        else (
+                            bool(generalization_gate_report.promotion_allowed)
+                            if isinstance(generalization_gate_report, GeneralizationGateReport)
+                            else False
+                        )
+                    ),
                 )
             except FineTuningPipelineError as exc:
                 raise ModelRegistryLifecycleError(
@@ -1402,6 +1627,56 @@ class PretrainingModelRegistry:
         effective_f1_manifest = f1_manifest if f1_manifest is not None else gate_f1_manifest
         if effective_f1_manifest is not None:
             extra_kwargs["f1_manifest"] = effective_f1_manifest
+
+        gate_perm_report = extra_kwargs.pop("permutation_composition_report", None)
+        if (
+            permutation_composition_report is not None
+            and gate_perm_report is not None
+            and permutation_composition_report != gate_perm_report
+        ):
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09: permutation_composition_report conflitante entre argumento direto e gate_kwargs.",
+                reason="conflicting_permutation_composition_report_arguments",
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            )
+        effective_perm_report = (
+            permutation_composition_report
+            if permutation_composition_report is not None
+            else gate_perm_report
+        )
+
+        gate_neg_report = extra_kwargs.pop("negative_boundary_report", None)
+        if (
+            negative_boundary_report is not None
+            and gate_neg_report is not None
+            and negative_boundary_report != gate_neg_report
+        ):
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09: negative_boundary_report conflitante entre argumento direto e gate_kwargs.",
+                reason="conflicting_negative_boundary_report_arguments",
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            )
+        effective_neg_report = (
+            negative_boundary_report if negative_boundary_report is not None else gate_neg_report
+        )
+
+        gate_gen_report = extra_kwargs.pop("generalization_gate_report", None)
+        if (
+            generalization_gate_report is not None
+            and gate_gen_report is not None
+            and generalization_gate_report != gate_gen_report
+        ):
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09 (GEN-G1..G3): generalization_gate_report conflitante entre "
+                "argumento direto e gate_kwargs.",
+                reason=REASON_GENERALIZATION_GATE_REJECTED,
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            )
+        effective_arg_gen_report = (
+            generalization_gate_report
+            if generalization_gate_report is not None
+            else gate_gen_report
+        )
 
         pinned_shard_digest = _normalize_digest_hex(pinned_manifest.shard_report_digest)
         pinned_mup_digest = _normalize_digest_hex(pinned_manifest.mup_coordinate_digest)
@@ -1531,12 +1806,123 @@ class PretrainingModelRegistry:
         )
         verified_expressivity_class = expressivity_gate.expressivity_class
 
+        # Validação fail-closed ARCH-G1: expressivity_class tipada, regra anti-disfarce e digest
+        try:
+            pinned_expressivity = validate_expressivity_class_arch_g1(
+                expressivity_class=pinned_manifest.architecture.expressivity_class,
+                uses_external_tools=pinned_manifest.architecture.uses_external_tools,
+                uses_external_memory=pinned_manifest.architecture.uses_external_memory,
+            )
+            pinned_arch_g1_digest = pinned_manifest.architecture.arch_g1_digest()
+        except (ModelArtifactManifestError, PretrainingArchContractError) as exc:
+            raise ModelRegistryLifecycleError(
+                f"INV-ARKHE-09: promote bloqueado na validação ARCH-G1 do manifesto pinado — {exc}",
+                reason=exc.reason,
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            ) from exc
+        if pinned_expressivity is ExpressivityClass.OUT_OF_CLASS:
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09: promote bloqueado (ARCH-G1) — manifesto pinado em estado OUT_OF_CLASS.",
+                reason=REASON_ARCH_G1_OUT_OF_CLASS_REJECTED,
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            )
+        if expressivity_gate.expressivity_class is not pinned_expressivity:
+            mismatch_reason = (
+                REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE
+                if (
+                    expressivity_gate.expressivity_class is ExpressivityClass.HYBRID_EXPLICIT_STATE
+                    or pinned_expressivity is ExpressivityClass.HYBRID_EXPLICIT_STATE
+                )
+                else REASON_ARCH_G1_DIGEST_MISMATCH
+            )
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09: promote bloqueado (ARCH-G1) — expressivity_class de topo do "
+                f"ModelArtifactManifest ({expressivity_gate.expressivity_class.value!r}) diverge "
+                f"de architecture.expressivity_class ({pinned_expressivity.value!r}).",
+                reason=mismatch_reason,
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            )
+
+        if isinstance(promotion_bundle, FineTuningPromotionBundle):
+            neg_bench_digest = expressivity_gate.negative_benchmark_report.compute_report_digest()
+            effective_promotion_bundle = replace(
+                effective_promotion_bundle,
+                expressivity_class=expressivity_gate.expressivity_class.value,
+                permutation_composition_status=(
+                    effective_perm_report.declared_status
+                    if effective_perm_report is not None
+                    else expressivity_gate.classification.value
+                ),
+                permutation_composition_digest=(
+                    effective_perm_report.report_digest
+                    if effective_perm_report is not None
+                    else neg_bench_digest
+                ),
+                negative_boundary_digest=(
+                    effective_neg_report.report_digest
+                    if effective_neg_report is not None
+                    else neg_bench_digest
+                ),
+            )
+
+        try:
+            bundle_expressivity = validate_expressivity_class_arch_g1(
+                expressivity_class=effective_promotion_bundle.expressivity_class,
+                uses_external_tools=effective_promotion_bundle.uses_external_tools,
+                uses_external_memory=effective_promotion_bundle.uses_external_memory,
+            )
+        except PretrainingArchContractError as exc:
+            raise ModelRegistryLifecycleError(
+                f"INV-ARKHE-09: promote bloqueado (ARCH-G1) — {exc}",
+                reason=exc.reason,
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            ) from exc
+        if bundle_expressivity is ExpressivityClass.OUT_OF_CLASS:
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09: promote bloqueado (ARCH-G1) — bundle em estado OUT_OF_CLASS.",
+                reason=REASON_ARCH_G1_OUT_OF_CLASS_REJECTED,
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            )
+        if (
+            pinned_expressivity is ExpressivityClass.HYBRID_EXPLICIT_STATE
+            and bundle_expressivity is not ExpressivityClass.HYBRID_EXPLICIT_STATE
+        ):
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09: promote bloqueado (ARCH-G1) — modelo híbrido pinado não pode ser "
+                f"promovido como classe pura ({bundle_expressivity.value!r}).",
+                reason=REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE,
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            )
+        if effective_promotion_bundle.arch_g1_digest is not None:
+            norm_bundle_arch_g1 = _normalize_digest_hex(effective_promotion_bundle.arch_g1_digest)
+            if norm_bundle_arch_g1 is None or not hmac.compare_digest(
+                norm_bundle_arch_g1, pinned_arch_g1_digest
+            ):
+                raise ModelRegistryLifecycleError(
+                    "INV-ARKHE-09: promote bloqueado (ARCH-G1) — arch_g1_digest do bundle "
+                    "diverge do ModelArtifactManifest pinado.",
+                    reason=REASON_ARCH_G1_DIGEST_MISMATCH,
+                    invariant=MODEL_ARTIFACT_INVARIANT,
+                )
+
+        verified_gen_hyp_digest, effective_gen_report = (
+            self._validate_generalization_gates_for_promotion(
+                promotion_bundle=effective_promotion_bundle,
+                f1_manifest=effective_f1_manifest,
+                generalization_gate_report=effective_arg_gen_report,
+                f2_verdict=extra_kwargs.get("f2_verdict"),
+                claim_registry=claim_registry,
+            )
+        )
+
         for reserved_aaca in (
             "expected_algorithm_card_digest",
             "expected_algorithm_id",
             "expected_derived_epistemic_state",
             "expected_epistemic_derivation_digest",
             "expected_expressivity_class",
+            "expected_arch_g1_digest",
+            "expected_generalization_hypothesis_digest",
         ):
             extra_kwargs.pop(reserved_aaca, None)
 
@@ -1549,6 +1935,11 @@ class PretrainingModelRegistry:
                 expected_derived_epistemic_state=verified_epistemic_state,
                 expected_epistemic_derivation_digest=verified_derivation_digest,
                 expected_expressivity_class=verified_expressivity_class,
+                expected_arch_g1_digest=pinned_arch_g1_digest,
+                permutation_composition_report=effective_perm_report,
+                negative_boundary_report=effective_neg_report,
+                expected_generalization_hypothesis_digest=verified_gen_hyp_digest,
+                generalization_gate_report=effective_gen_report,
                 now=effective_now,
                 **extra_kwargs,
             )
@@ -1575,6 +1966,8 @@ class PretrainingModelRegistry:
             expressivity_class=expressivity_gate.expressivity_class.value,
             permutation_composition_classification=expressivity_gate.classification.value,
             negative_benchmark_digest=expressivity_gate.negative_benchmark_report.report_digest,
+            generalization_hypothesis_digest=verified_gen_hyp_digest,
+            generalization_gate_passed=True,
         )
         self._promotions[clean_model_id] = promotion_record
         self._negative_benchmark_reports[clean_model_id] = (

@@ -6,7 +6,7 @@ use crate::service::{
 };
 use arkhe_ann_spec::RsiEvidenceError;
 use arkhe_crypto::GatewayTrustRoot;
-use axum::extract::{MatchedPath, Request, State};
+use axum::extract::{DefaultBodyLimit, MatchedPath, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -25,6 +25,10 @@ const READINESS_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 pub const MIN_CONCURRENT_INGEST: usize = 2;
 pub const MAX_CONCURRENT_INGEST: usize = 16;
 pub const DEFAULT_INGEST_PERMIT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Limite explícito do corpo HTTP para a rota de contingência `SLH-DSA-SHA2-128s` (64 KiB).
+pub const SLH_DSA_CONTINGENCY_BODY_LIMIT_BYTES: usize = 64 * 1024;
+/// Limite explícito do corpo HTTP para as rotas de ingestão RSI `/v2/rsi/ingest` e `/v3/rsi/ingest` (2 MiB).
+pub const RSI_INGEST_BODY_LIMIT_BYTES: usize = 2 * 1024 * 1024;
 
 /// Calcula o limite padrão de ingestões concorrentes com base no paralelismo disponível,
 /// limitado ao intervalo `[MIN_CONCURRENT_INGEST, MAX_CONCURRENT_INGEST]`.
@@ -153,18 +157,25 @@ async fn http_trace_middleware(request: Request, next: Next) -> Response {
     response
 }
 
-/// Builds the authenticated Axum router for the L4 Governance Gateway.
+/// Constrói o roteador Axum autenticado do L4 Governance Gateway com limites explícitos de corpo por rota.
 pub fn build_router<K: GatewayKeyProvider + 'static>(state: HttpGatewayState<K>) -> Router {
     let app = Router::new()
         .route("/health", get(health_handler::<K>))
         .route("/healthz", get(healthz_handler::<K>))
         .route("/readyz", get(readyz_handler::<K>))
         .route("/v1/trust-root", get(trust_root_handler::<K>))
-        .route("/v2/rsi/ingest", post(ingest_handler::<K>))
-        .route("/v3/rsi/ingest", post(ingest_handler::<K>))
+        .route(
+            "/v2/rsi/ingest",
+            post(ingest_handler::<K>).layer(DefaultBodyLimit::max(RSI_INGEST_BODY_LIMIT_BYTES)),
+        )
+        .route(
+            "/v3/rsi/ingest",
+            post(ingest_handler::<K>).layer(DefaultBodyLimit::max(RSI_INGEST_BODY_LIMIT_BYTES)),
+        )
         .route(
             "/v2/governance/slh-dsa/contingency",
-            post(slh_dsa_contingency_handler::<K>),
+            post(slh_dsa_contingency_handler::<K>)
+                .layer(DefaultBodyLimit::max(SLH_DSA_CONTINGENCY_BODY_LIMIT_BYTES)),
         )
         .layer(middleware::from_fn(http_trace_middleware))
         .with_state(state);

@@ -366,7 +366,12 @@ ALLOWED_PRETRAINING_SCALE_TIERS: frozenset[str] = frozenset(
 
 
 ALLOWED_EXPRESSIVITY_CLASSES: frozenset[str] = frozenset(
-    member.value for member in ExpressivityClass
+    {
+        ExpressivityClass.TC0.value,
+        ExpressivityClass.TC0_SSM_LINEAR.value,
+        ExpressivityClass.NC1.value,
+        ExpressivityClass.HYBRID_EXPLICIT_STATE.value,
+    }
 )
 
 
@@ -553,8 +558,9 @@ def parse_expressivity_class(
             )
         return None
     if isinstance(value, ExpressivityClass):
-        return value
-    if isinstance(value, str):
+        if value.value in ALLOWED_EXPRESSIVITY_CLASSES:
+            return value
+    elif isinstance(value, str):
         cleaned = value.strip().upper()
         if not cleaned:
             if required:
@@ -563,9 +569,10 @@ def parse_expressivity_class(
                     reason=REASON_MISSING_EXPRESSIVITY_CLASS,
                 )
             return None
-        for member in ExpressivityClass:
-            if member.value == cleaned:
-                return member
+        if cleaned in ALLOWED_EXPRESSIVITY_CLASSES:
+            for member in ExpressivityClass:
+                if member.value == cleaned:
+                    return member
     raise ModelArtifactManifestError(
         f"ARCH-G1: expressivity_class inválido ({value!r}); "
         f"esperado em {sorted(ALLOWED_EXPRESSIVITY_CLASSES)}.",
@@ -654,7 +661,7 @@ def evaluate_permutation_composition_gate(
             reason=REASON_HYBRID_EXPLICIT_STATE_REQUIRED,
         )
 
-    if parsed_class is ExpressivityClass.TC0:
+    if parsed_class in (ExpressivityClass.TC0, ExpressivityClass.TC0_SSM_LINEAR):
         classification = PermutationCompositionVerdict.OUT_OF_CLASS
         if negative_benchmark_report.classification is not None:
             declared_verdict = _parse_permutation_verdict(negative_benchmark_report.classification)
@@ -961,13 +968,44 @@ class PretrainingArchitectureMetadata:
             external_capabilities=self.external_capabilities,
         )
 
-    def to_canonical_dict(self) -> dict[str, Any]:
-        """Valida em modo fail-closed e serializa os metadados arquiteturais."""
+    def arch_g1_digest(self) -> str:
+        """Calcula o digest SHA-256 canônico ARCH-G1 dos metadados arquiteturais."""
+        from arkhe_runtime.pretraining_arch_contract import (
+            PretrainingArchContractError,
+            compute_arch_g1_digest,
+        )
+
         try:
             expr_dict = validate_arch_expressivity_declaration(
                 self.expressivity_declaration()
             ).to_canonical_dict()
-        except ArchExpressivityContractError as exc:
+            return compute_arch_g1_digest(
+                expressivity_class=expr_dict["expressivity_class"],
+                uses_external_tools=expr_dict["uses_external_tools"],
+                uses_external_memory=expr_dict["uses_external_memory"],
+                architecture_family=expr_dict["architecture_family"],
+            )
+        except (ArchExpressivityContractError, PretrainingArchContractError) as exc:
+            raise ModelArtifactManifestError(str(exc), reason=exc.reason) from exc
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Valida em modo fail-closed e serializa os metadados arquiteturais."""
+        from arkhe_runtime.pretraining_arch_contract import (
+            PretrainingArchContractError,
+            compute_arch_g1_digest,
+        )
+
+        try:
+            expr_dict = validate_arch_expressivity_declaration(
+                self.expressivity_declaration()
+            ).to_canonical_dict()
+            arch_g1_digest = compute_arch_g1_digest(
+                expressivity_class=expr_dict["expressivity_class"],
+                uses_external_tools=expr_dict["uses_external_tools"],
+                uses_external_memory=expr_dict["uses_external_memory"],
+                architecture_family=expr_dict["architecture_family"],
+            )
+        except (ArchExpressivityContractError, PretrainingArchContractError) as exc:
             raise ModelArtifactManifestError(
                 str(exc),
                 reason=exc.reason,
@@ -1040,6 +1078,7 @@ class PretrainingArchitectureMetadata:
             )
         return {
             "active_params": active_params,
+            "arch_g1_digest": arch_g1_digest,
             "architecture_family": expr_dict["architecture_family"],
             "attention_type": REQUIRED_ATTENTION_TYPE,
             "d_model": d_model,
@@ -1921,6 +1960,8 @@ class ModelPromotionRecord:
     expressivity_class: str | None = None
     permutation_composition_classification: str | None = None
     negative_benchmark_digest: str | None = None
+    generalization_hypothesis_digest: str | None = None
+    generalization_gate_passed: bool = False
 
 
 @dataclass(frozen=True)
@@ -1964,6 +2005,8 @@ class ModelRegistryLifecycleAdapter(Protocol):
         algorithm_card: Any | None = None,
         gate_evidence_bundle: Any | None = None,
         negative_benchmark_report: NegativeBenchmarkReport | None = None,
+        generalization_gate_report: Any | None = None,
+        claim_registry: Any | None = None,
         gate_kwargs: Mapping[str, Any] | None = None,
         now: int | None = None,
     ) -> ModelPromotionRecord:
