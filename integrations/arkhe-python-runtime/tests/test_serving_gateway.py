@@ -3222,3 +3222,179 @@ def test_serving_gateway_derives_epistemic_state_from_verified_citation_and_card
         await mock_forged_ask.aclose()
 
     asyncio.run(_run())
+
+
+def test_serving_gateway_http_caching_etag_304_and_cache_control() -> None:
+    """Teste consumidor: caching HTTP condicional (ETag forte, If-None-Match -> 304, Cache-Control, Vary)."""
+
+    async def _run() -> None:
+        mock_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(200, content=_vllm_sse_bytes(["Resposta ok."]))
+            )
+        )
+        queue = InMemoryJobQueue()
+        app = create_serving_gateway_app(
+            GatewayConfig(
+                vllm_base_url="http://vllm.local",
+                api_bearer_token="secret-http-cache-token",
+                rate_limit_requests=30,
+            ),
+            upstream_client=mock_client,
+            verifier=ArkheNativeCitationVerifier(),
+            job_queue=queue,
+            run_background_worker=False,
+        )
+
+        auth_headers = {
+            "Authorization": "Bearer secret-http-cache-token",
+            "X-Tenant-Id": "tenant-cache",
+        }
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://gateway.test"
+        ) as client:
+            # 1) /healthz e /metrics emitem Cache-Control: no-store.
+            health_resp = await client.get("/healthz")
+            assert health_resp.status_code == 200
+            assert health_resp.headers.get("cache-control") == "no-store"
+
+            metrics_resp = await client.get("/metrics")
+            assert metrics_resp.status_code == 200
+            assert metrics_resp.headers.get("cache-control") == "no-store"
+
+            # 2) Enfileira job (estado inicial: queued) e consulta status.
+            enqueue_resp = await client.post(
+                "/v1/serving/jobs",
+                headers={"Authorization": "Bearer secret-http-cache-token"},
+                json={
+                    "request": {
+                        "tenant_id": "tenant-cache",
+                        "model": "qwen2.5",
+                        "prompt": "Resumo do cache HTTP",
+                    }
+                },
+            )
+            assert enqueue_resp.status_code == 202
+            job_id = enqueue_resp.json()["job_id"]
+
+            resp_200 = await client.get(f"/v1/serving/jobs/{job_id}", headers=auth_headers)
+            assert resp_200.status_code == 200
+            etag_queued = resp_200.headers.get("etag")
+            assert etag_queued is not None
+            assert etag_queued.startswith('"') and etag_queued.endswith('"')
+            assert len(etag_queued) == 66  # "<64 hex chars>"
+
+            expected_canonical = json.dumps(
+                resp_200.json(),
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+            ).encode("utf-8")
+            expected_etag = f'"{hashlib.sha256(expected_canonical).hexdigest()}"'
+            assert etag_queued == expected_etag
+            assert resp_200.headers.get("cache-control") == "private, no-cache"
+            assert resp_200.headers.get("vary") == "Authorization, X-Tenant-Id"
+
+            # 3) If-None-Match exato -> 304 Not Modified com corpo vazio e cabeçalhos preservados.
+            resp_304 = await client.get(
+                f"/v1/serving/jobs/{job_id}",
+                headers={**auth_headers, "If-None-Match": etag_queued},
+            )
+            assert resp_304.status_code == 304
+            assert resp_304.content == b""
+            assert resp_304.headers.get("etag") == etag_queued
+            assert resp_304.headers.get("cache-control") == "private, no-cache"
+            assert resp_304.headers.get("vary") == "Authorization, X-Tenant-Id"
+
+            # 4) If-None-Match com formato fraco W/<etag> (RFC 9110 §13.1.2) -> 304 Not Modified.
+            resp_304_weak = await client.get(
+                f"/v1/serving/jobs/{job_id}",
+                headers={**auth_headers, "If-None-Match": f"W/{etag_queued}"},
+            )
+            assert resp_304_weak.status_code == 304
+            assert resp_304_weak.content == b""
+            assert resp_304_weak.headers.get("etag") == etag_queued
+            assert resp_304_weak.headers.get("cache-control") == "private, no-cache"
+            assert resp_304_weak.headers.get("vary") == "Authorization, X-Tenant-Id"
+
+            # 5) If-None-Match com lista de ETags contendo match fraco -> 304 Not Modified.
+            resp_304_list = await client.get(
+                f"/v1/serving/jobs/{job_id}",
+                headers={
+                    **auth_headers,
+                    "If-None-Match": f'"{"0" * 64}", W/{etag_queued}',
+                },
+            )
+            assert resp_304_list.status_code == 304
+            assert resp_304_list.content == b""
+
+            # 6) If-None-Match divergente -> 200 OK com mesmo ETag atual.
+            resp_mismatch = await client.get(
+                f"/v1/serving/jobs/{job_id}",
+                headers={**auth_headers, "If-None-Match": f'"{"f" * 64}"'},
+            )
+            assert resp_mismatch.status_code == 200
+            assert resp_mismatch.headers.get("etag") == etag_queued
+            assert resp_mismatch.json()["job_id"] == job_id
+
+            # 7) Mudança de estado para terminal (completed) gera novo ETag e Cache-Control imutável.
+            record = await queue.get(job_id)
+            assert record is not None
+            await queue.update(
+                record.model_copy(
+                    update={
+                        "status": JobStatus.COMPLETED,
+                        "answer": "Resposta final concluída.",
+                    }
+                )
+            )
+            resp_completed = await client.get(
+                f"/v1/serving/jobs/{job_id}",
+                headers={**auth_headers, "If-None-Match": etag_queued},
+            )
+            assert resp_completed.status_code == 200
+            etag_completed = resp_completed.headers.get("etag")
+            assert etag_completed is not None
+            assert etag_completed != etag_queued
+            assert resp_completed.headers.get("cache-control") == "private, max-age=60, immutable"
+            assert resp_completed.headers.get("vary") == "Authorization, X-Tenant-Id"
+
+            # 8) Revalidação com o novo ETag em estado terminal -> 304 Not Modified com cache imutável.
+            resp_completed_304 = await client.get(
+                f"/v1/serving/jobs/{job_id}",
+                headers={**auth_headers, "If-None-Match": etag_completed},
+            )
+            assert resp_completed_304.status_code == 304
+            assert resp_completed_304.content == b""
+            assert resp_completed_304.headers.get("etag") == etag_completed
+            assert (
+                resp_completed_304.headers.get("cache-control") == "private, max-age=60, immutable"
+            )
+            assert resp_completed_304.headers.get("vary") == "Authorization, X-Tenant-Id"
+
+            # 9) Estado terminal failed também usa Cache-Control imutável e invalida ETag anterior.
+            record_after = await queue.get(job_id)
+            assert record_after is not None
+            await queue.update(
+                record_after.model_copy(
+                    update={
+                        "status": JobStatus.FAILED,
+                        "error_code": "worker_error",
+                        "detail": "Falha simulada",
+                    }
+                )
+            )
+            resp_failed = await client.get(
+                f"/v1/serving/jobs/{job_id}",
+                headers={**auth_headers, "If-None-Match": etag_completed},
+            )
+            assert resp_failed.status_code == 200
+            etag_failed = resp_failed.headers.get("etag")
+            assert etag_failed is not None
+            assert etag_failed != etag_completed
+            assert resp_failed.headers.get("cache-control") == "private, max-age=60, immutable"
+            assert resp_failed.headers.get("vary") == "Authorization, X-Tenant-Id"
+
+        await mock_client.aclose()
+
+    asyncio.run(_run())

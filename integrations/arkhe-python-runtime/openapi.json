@@ -814,7 +814,16 @@
                 "schema": {}
               }
             },
-            "description": "Successful Response"
+            "description": "Successful Response",
+            "headers": {
+              "Cache-Control": {
+                "description": "Diretiva de cache HTTP para diagnóstico de saúde sem armazenamento intermediário",
+                "schema": {
+                  "const": "no-store",
+                  "type": "string"
+                }
+              }
+            }
           },
           "503": {
             "content": {
@@ -842,7 +851,16 @@
                 }
               }
             },
-            "description": "Successful Response"
+            "description": "Successful Response",
+            "headers": {
+              "Cache-Control": {
+                "description": "Diretiva de cache HTTP para métricas operacionais sem armazenamento intermediário",
+                "schema": {
+                  "const": "no-store",
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "summary": "Prometheus Metrics"
@@ -1005,6 +1023,22 @@
               ],
               "title": "X-Tenant-Id"
             }
+          },
+          {
+            "in": "header",
+            "name": "If-None-Match",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "If-None-Match"
+            }
           }
         ],
         "responses": {
@@ -1016,7 +1050,52 @@
                 }
               }
             },
-            "description": "Successful Response"
+            "description": "Successful Response",
+            "headers": {
+              "Cache-Control": {
+                "description": "Política de cache HTTP (`private, no-cache` enquanto ativo; `private, max-age=60, immutable` em estado terminal)",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "ETag": {
+                "description": "ETag forte entre aspas baseado no SHA-256 da serialização canônica do AsyncJobRecord",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Cabeçalhos de autenticação e isolamento de tenant que variam a representação (`Authorization, X-Tenant-Id`)",
+                "schema": {
+                  "const": "Authorization, X-Tenant-Id",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "Not Modified",
+            "headers": {
+              "Cache-Control": {
+                "description": "Política de cache HTTP (`private, no-cache` enquanto ativo; `private, max-age=60, immutable` em estado terminal)",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "ETag": {
+                "description": "ETag forte entre aspas baseado no SHA-256 da serialização canônica do AsyncJobRecord",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Cabeçalhos de autenticação e isolamento de tenant que variam a representação (`Authorization, X-Tenant-Id`)",
+                "schema": {
+                  "const": "Authorization, X-Tenant-Id",
+                  "type": "string"
+                }
+              }
+            }
           },
           "401": {
             "content": {
