@@ -243,6 +243,29 @@
         "additionalProperties": false,
         "description": "Prova determinística de citação compatível com o contrato `arkhe-ask`.",
         "properties": {
+          "algorithm_card_digest": {
+            "anyOf": [
+              {
+                "maxLength": 66,
+                "minLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Algorithm Card Digest"
+          },
+          "derived_epistemic_state": {
+            "default": "UNVERIFIED",
+            "enum": [
+              "UNVERIFIED",
+              "EMPIRICALLY_VALIDATED",
+              "CALIBRATED_UNDER_SHIFT"
+            ],
+            "title": "Derived Epistemic State",
+            "type": "string"
+          },
           "evidence_ids": {
             "items": {
               "type": "string"

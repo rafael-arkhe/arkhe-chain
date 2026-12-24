@@ -68,17 +68,29 @@ describe('App (Web Worker Offload & Debounce)', () => {
     expect(app.audioAComputedSha()).toBe(sha256Sync(audioABefore));
     expect(app.audioBComputedSha()).toBe(sha256Sync(audioBBefore));
 
-    // downloadAudio reads intact buffer and produces non-empty Blob
+    // downloadAudio reads intact buffer, produces non-empty Blob, and revokes URL asynchronously
     const createObjectURLSpy = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock-wav');
     const revokeObjectURLSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
     const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
 
-    app.downloadAudio('A');
-    expect(createObjectURLSpy).toHaveBeenCalledTimes(1);
-    const blobArg = createObjectURLSpy.mock.calls[0][0] as Blob;
-    expect(blobArg.size).toBe(audioABefore.byteLength);
-    expect(revokeObjectURLSpy).toHaveBeenCalledWith('blob:mock-wav');
-    expect(clickSpy).toHaveBeenCalledTimes(1);
+    vi.useFakeTimers();
+    try {
+      app.downloadAudio('A');
+      expect(createObjectURLSpy).toHaveBeenCalledTimes(1);
+      const blobArg = createObjectURLSpy.mock.calls[0][0] as Blob;
+      expect(blobArg.size).toBe(audioABefore.byteLength);
+      expect(clickSpy).toHaveBeenCalledTimes(1);
+      expect(revokeObjectURLSpy).not.toHaveBeenCalled();
+
+      vi.advanceTimersByTime(999);
+      expect(revokeObjectURLSpy).not.toHaveBeenCalled();
+
+      vi.advanceTimersByTime(1);
+      expect(revokeObjectURLSpy).toHaveBeenCalledTimes(1);
+      expect(revokeObjectURLSpy).toHaveBeenCalledWith('blob:mock-wav');
+    } finally {
+      vi.useRealTimers();
+    }
 
     // playAudio reads intact buffer and passes copied ArrayBuffer to AudioContext.decodeAudioData
     let decodedByteLength = 0;

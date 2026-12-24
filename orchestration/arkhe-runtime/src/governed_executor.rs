@@ -14,6 +14,11 @@ use serde_json::json;
 use std::path::Path;
 use std::time::Duration;
 
+use crate::portable_wer::{build_hardened_http_client, read_http_body_bounded};
+pub use crate::portable_wer::{
+    validate_service_url, DEFAULT_HTTP_CONNECT_TIMEOUT, MAX_HTTP_RESPONSE_BYTES,
+};
+
 /// Host-configured target for a single allowlisted capability.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -78,12 +83,8 @@ impl AllowlistedCapabilitiesConfig {
                 url, timeout_ms, ..
             } = &entry.target
             {
-                if !(url.starts_with("https://") || url.starts_with("http://")) {
-                    return Err(format!(
-                        "capability {:?} url must start with http:// or https://",
-                        entry.intent_type
-                    ));
-                }
+                validate_service_url(url)
+                    .map_err(|e| format!("capability {:?} invalid url: {e}", entry.intent_type))?;
                 if *timeout_ms == 0 || *timeout_ms > 300_000 {
                     return Err(format!(
                         "capability {:?} timeout_ms must be between 1 and 300000",
@@ -115,9 +116,7 @@ pub struct AllowlistedCapabilityExecutor {
 impl AllowlistedCapabilityExecutor {
     pub fn new(config: AllowlistedCapabilitiesConfig) -> Result<Self, String> {
         config.validate()?;
-        let http_client = reqwest::Client::builder()
-            .build()
-            .map_err(|e| format!("failed to build webhook http client: {e}"))?;
+        let http_client = build_hardened_http_client(None, "webhook")?;
         Ok(Self {
             config,
             agi_gate: AgiGateBinding::embedded_wasm(),
@@ -251,6 +250,7 @@ async fn dispatch_http_webhook_async(
     operation_id_hex: &str,
     action_input: &[u8],
 ) -> Result<Vec<u8>, String> {
+    validate_service_url(url).map_err(|e| format!("upstream capability invalid url: {e}"))?;
     let payload = json!({
         "operation_id": operation_id_hex,
         "intent_digest": intent.digest().to_hex(),
@@ -269,15 +269,23 @@ async fn dispatch_http_webhook_async(
     if let Some(auth_val) = authorization_header {
         req = req.header("Authorization", auth_val);
     }
+    let req = arkhe_telemetry::apply_w3c_trace_headers(
+        req,
+        |_, _| false,
+        |req, name, value| req.header(name, value),
+    );
     let resp = req
         .send()
         .await
         .map_err(|e| format!("upstream capability dispatch failed: {e}"))?;
     let status = resp.status();
-    let body = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("upstream capability response read failed: {e}"))?;
+    if status.is_redirection() {
+        return Err(format!(
+            "upstream capability redirect HTTP {} rejected (fail-closed)",
+            status.as_u16()
+        ));
+    }
+    let body = read_http_body_bounded(resp, MAX_HTTP_RESPONSE_BYTES, "upstream capability").await?;
     if !status.is_success() {
         return Err(format!(
             "upstream capability returned HTTP {}: {}",
@@ -285,7 +293,7 @@ async fn dispatch_http_webhook_async(
             String::from_utf8_lossy(&body)
         ));
     }
-    Ok(body.to_vec())
+    Ok(body)
 }
 
 fn dispatch_http_webhook(
@@ -301,28 +309,31 @@ fn dispatch_http_webhook(
     let op_id = operation_id_hex.to_string();
     let intent = intent.clone();
     let action_input = action_input.to_vec();
+    let span = tracing::Span::current();
 
     // Sync fallback for non-async callers: runs on an isolated thread/runtime.
     let handle = std::thread::spawn(move || -> Result<Vec<u8>, String> {
+        use tracing::Instrument;
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| format!("failed to build webhook runtime: {e}"))?;
-        rt.block_on(async move {
-            let client = reqwest::Client::builder()
-                .build()
-                .map_err(|e| format!("failed to build webhook http client: {e}"))?;
-            dispatch_http_webhook_async(
-                &client,
-                &url,
-                timeout_ms,
-                auth.as_deref(),
-                &intent,
-                &op_id,
-                &action_input,
-            )
-            .await
-        })
+        rt.block_on(
+            async move {
+                let client = build_hardened_http_client(None, "webhook")?;
+                dispatch_http_webhook_async(
+                    &client,
+                    &url,
+                    timeout_ms,
+                    auth.as_deref(),
+                    &intent,
+                    &op_id,
+                    &action_input,
+                )
+                .await
+            }
+            .instrument(span),
+        )
     });
 
     handle

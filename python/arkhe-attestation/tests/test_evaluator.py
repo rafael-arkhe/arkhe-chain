@@ -2,6 +2,7 @@ from dataclasses import replace
 
 import pytest
 from arkhe_attestation import (
+    AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED,
     ACAL_PROVENANCE_HARDWARE_ATTESTED,
     ACAL_PROVENANCE_IN_MEMORY_SIMULATION,
     RFC0002_VERIFICATION_RECORD_V2_SCHEMA,
@@ -203,3 +204,100 @@ def test_rejects_tampered_acal_digest_in_signed_attestation(algorithm: str) -> N
     decision_embedded = evaluate(tampered_embedded, trusted_keys=[pk])
     assert decision_embedded.allowed is False
     assert "assinatura" in decision_embedded.reason
+
+
+@pytest.mark.parametrize(
+    (
+        "aaca_epistemic_state",
+        "aaca_formal_proof_digest",
+        "aaca_formal_proof_property_id",
+        "aaca_formal_proof_artifact_hash",
+    ),
+    [
+        # FORMALLY_VERIFIED sem prova formal
+        (AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED, None, "AACA-A3-CONVEXITY", "a" * 64),
+        (AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED, "", "AACA-A3-CONVEXITY", "a" * 64),
+        (AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED, "1234", "AACA-A3-CONVEXITY", "a" * 64),
+        (AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED, "00" * 32, "AACA-A3-CONVEXITY", "a" * 64),
+        (
+            AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED,
+            "blake3:" + ("00" * 32),
+            "AACA-A3-CONVEXITY",
+            "a" * 64,
+        ),
+        (AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED, "zz" * 32, "AACA-A3-CONVEXITY", "a" * 64),
+        # FORMALLY_VERIFIED sem property_id
+        (AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED, "ef" * 32, None, "a" * 64),
+        (AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED, "ef" * 32, "", "a" * 64),
+        (AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED, "ef" * 32, "   ", "a" * 64),
+        # FORMALLY_VERIFIED sem artifact_hash ou vinculado a outro artefato
+        (AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED, "ef" * 32, "AACA-A3-CONVEXITY", None),
+        (AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED, "ef" * 32, "AACA-A3-CONVEXITY", ""),
+        (AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED, "ef" * 32, "AACA-A3-CONVEXITY", "c" * 64),
+        # Estado epistêmico desconhecido
+        ("UNLISTED_STATE", "ef" * 32, "AACA-A3-CONVEXITY", "a" * 64),
+        # artifact_hash divergente mesmo em estado não-formal
+        ("EMPIRICALLY_TESTED", "ef" * 32, "AACA-A3-CONVEXITY", "c" * 64),
+    ],
+)
+def test_aaca_formally_verified_requires_matching_formal_proof_and_artifact_hash(
+    aaca_epistemic_state: str,
+    aaca_formal_proof_digest: str | None,
+    aaca_formal_proof_property_id: str | None,
+    aaca_formal_proof_artifact_hash: str | None,
+) -> None:
+    """
+    Atestação AACA com `aaca_epistemic_state="FORMALLY_VERIFIED"` sem
+    `aaca_formal_proof_digest` 64-hex não-zero, sem `aaca_formal_proof_property_id`
+    ou com `aaca_formal_proof_artifact_hash != att.artifact_hash` deve falhar em
+    modo fail-closed tanto em `evaluate_signed` quanto em `evaluate`.
+    """
+    pq_pk, pq_sk = generate_mldsa65_keypair()
+    invalid_att = _make_base_attestation(
+        aaca_epistemic_state=aaca_epistemic_state,
+        aaca_formal_proof_digest=aaca_formal_proof_digest,
+        aaca_formal_proof_property_id=aaca_formal_proof_property_id,
+        aaca_formal_proof_artifact_hash=aaca_formal_proof_artifact_hash,
+    )
+    signed_invalid = SignedAttestation.sign(invalid_att, SIG_ALG_MLDSA65, pq_pk, pq_sk)
+
+    decision_signed = evaluate_signed(signed_invalid, trusted_keys=[pq_pk])
+    assert decision_signed.allowed is False
+    assert "FAIL_CLOSED" in decision_signed.reason
+
+    decision_eval = evaluate(signed_invalid, trusted_keys=[pq_pk])
+    assert decision_eval.allowed is False
+    assert "FAIL_CLOSED" in decision_eval.reason
+
+    # Caminho positivo: FORMALLY_VERIFIED com prova formal 64-hex não-zero vinculada ao mesmo artifact_hash.
+    valid_proof_digest = "ef" * 32
+    valid_att = _make_base_attestation(
+        aaca_epistemic_state=AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED,
+        aaca_formal_proof_digest=valid_proof_digest,
+        aaca_formal_proof_property_id="AACA-A3-CONVEXITY",
+        aaca_formal_proof_artifact_hash="a" * 64,
+    )
+    v2_dict = valid_att.to_rfc0002_record()
+    assert v2_dict["schema_version"] == 2
+    assert v2_dict["aaca_epistemic_state"] == AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED
+    assert v2_dict["aaca_formal_proof_digest"] == valid_proof_digest
+    assert v2_dict["aaca_formal_proof_property_id"] == "AACA-A3-CONVEXITY"
+    assert v2_dict["aaca_formal_proof_artifact_hash"] == valid_att.artifact_hash
+
+    signed_valid = SignedAttestation.sign(valid_att, SIG_ALG_MLDSA65, pq_pk, pq_sk)
+    assert evaluate_signed(signed_valid, trusted_keys=[pq_pk]).allowed is True
+    assert evaluate(signed_valid, trusted_keys=[pq_pk]).allowed is True
+
+    # Round-trip CBOR canônico e JSON preservam os campos AACA e o digest.
+    cbor_roundtrip = Attestation.from_canonical_cbor(valid_att.to_canonical_cbor())
+    assert cbor_roundtrip == valid_att
+
+    restored = SignedAttestation.from_dict(signed_valid.to_dict())
+    assert restored.attestation == valid_att
+    assert evaluate_signed(restored, trusted_keys=[pq_pk]).allowed is True
+
+    # Adulterar aaca_formal_proof_artifact_hash após assinatura invalida digest e assinatura.
+    tampered = replace(valid_att, aaca_formal_proof_artifact_hash="d" * 64)
+    assert tampered.compute_digest() != valid_att.record_hash
+    tampered_signed = replace(signed_valid, attestation=tampered)
+    assert evaluate_signed(tampered_signed, trusted_keys=[pq_pk]).allowed is False

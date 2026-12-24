@@ -23,7 +23,8 @@
       "type": "string",
       "enum": [
         "M1/Gate 0",
-        "M4/Gate 1"
+        "M4/Gate 1",
+        "aaca_algorithmic_competence"
       ]
     },
     "source_hash": {
