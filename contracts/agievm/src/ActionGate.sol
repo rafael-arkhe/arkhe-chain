@@ -1075,7 +1075,12 @@ contract ActionGate {
             }
         }
 
-        // 6a. G4: Validação fail-closed do recibo de inferência BitLLM (incluindo `weights` como claim, not a proof)
+        // 6a. G4: Validação fail-closed do recibo de inferência BitLLM e exigência de ancoragem probatória atestada
+        bool requiresAttestedAnchoring =
+            req.actionType == ActionType.TOOL_CALL && (hasBitLlmReceipt || _isOpenWeightModel(req.modelId));
+        if (requiresAttestedAnchoring && (!hasBitLlmReceipt || address(receiptAnchor) == address(0))) {
+            revert MissingAttestedEvidentiaryAnchor();
+        }
         if (hasBitLlmReceipt) {
             bool bitLlmOk;
             bytes32 bitLlmReason;
@@ -1169,7 +1174,35 @@ contract ActionGate {
 
         receiptSeamS7Digest[receiptHash] = digests.seamS7Digest;
 
-        if (address(receiptAnchor) != address(0)) {
+        if (requiresAttestedAnchoring) {
+            if (
+                address(receiptAnchor) == address(0) || !hasBitLlmReceipt
+                    || bitLlmReceipt.teeQuoteHash == bytes32(0) || bitLlmReceipt.microkernelPolicyHash == bytes32(0)
+            ) {
+                revert MissingAttestedEvidentiaryAnchor();
+            }
+            (uint64 anchoredSeq, bytes32 parentHash, bytes32 newMmrRoot) =
+                receiptAnchor.anchorReceipt(receiptHash, req.modelId, digests.chatSeed);
+            assert(anchoredSeq > 0 && newMmrRoot != bytes32(0) && (anchoredSeq == 1 || parentHash != bytes32(0)));
+            receiptEvidentiaryAnchoring[receiptHash] = AttestedEvidentiaryAnchoring({
+                receiptHash: receiptHash,
+                modelWeightsHash: bitLlmReceipt.weights,
+                teeQuoteHash: bitLlmReceipt.teeQuoteHash,
+                microkernelPolicyHash: bitLlmReceipt.microkernelPolicyHash,
+                anchoredSeq: anchoredSeq,
+                mmrRoot: newMmrRoot
+            });
+            // forge-lint: disable-next-line(reentrancy-events)
+            emit AttestedEvidentiaryAnchored(
+                receiptHash,
+                req.modelId,
+                bitLlmReceipt.weights,
+                bitLlmReceipt.teeQuoteHash,
+                bitLlmReceipt.microkernelPolicyHash,
+                anchoredSeq,
+                newMmrRoot
+            );
+        } else if (address(receiptAnchor) != address(0)) {
             (uint64 anchoredSeq, bytes32 parentHash, bytes32 newMmrRoot) =
                 receiptAnchor.anchorReceipt(receiptHash, req.modelId, digests.chatSeed);
             assert(anchoredSeq > 0 && newMmrRoot != bytes32(0) && (anchoredSeq == 1 || parentHash != bytes32(0)));
@@ -1187,6 +1220,15 @@ contract ActionGate {
             replyHash: digests.replyHash,
             reply: digests.replyBytes
         });
+    }
+
+    /// @dev Indica se `modelId` possui hash de pesos open-weight registrado no `ModelRegistry`.
+    function _isOpenWeightModel(bytes32 modelId) internal view returns (bool) {
+        try modelRegistry.modelWeightsHash(modelId) returns (bytes32 weightsHash) {
+            return weightsHash != bytes32(0);
+        } catch {
+            return false;
+        }
     }
 
     /// @dev Valida o recibo BitLLM na camada G4 em modo estritamente fail-closed.
