@@ -13,7 +13,7 @@ import json
 import time
 import urllib.request
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from typing import Any
 
 from arkhe_runtime.aaca_operational_seams import (
@@ -32,6 +32,7 @@ from arkhe_runtime.aaca_operational_seams import (
 from arkhe_runtime.episodic_memory import (
     RECEIPT_ANCHORED_TOPIC0,
     ZERO_BYTES32_HEX,
+    CautionWithoutStopEvent,
     EpisodicMemoryAdapter,
     compute_mmr_root,
     decode_receipt_anchored_log,
@@ -83,10 +84,12 @@ REASON_REJECTED_INSUFFICIENT_EPISTEMIC_STATE_HEX = keccak256_hex(
 REASON_REJECTED_ALGORITHM_MISMATCH_HEX = keccak256_hex(b"REJECTED_ALGORITHM_MISMATCH")
 REASON_REJECTED_CONTAINMENT_L5_ABSORBING_HEX = keccak256_hex(b"REJECTED_CONTAINMENT_L5_ABSORBING")
 REASON_REJECTED_MISSING_FINALITY_RECEIPT_HEX = keccak256_hex(b"REJECTED_MISSING_FINALITY_RECEIPT")
+REASON_REJECTED_CAUTION_WITHOUT_STOP_HEX = keccak256_hex(b"REJECTED_CAUTION_WITHOUT_STOP")
 MOCK_CHATEVM_MODEL_ID_HEX = keccak256_hex(b"chatevm-mock-v0")
 
 TERMINAL_STATE_E_EXEC = "E_EXEC"
 TERMINAL_STATE_G_FAIL = "G_FAIL"
+TERMINAL_STATE_HOLD = "HOLD"
 
 _ACTION_REQUEST_V2_TYPE = (
     "(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32,uint256,bytes32,bytes32,uint8,"
@@ -195,6 +198,7 @@ class ActionGateReceipt:
     aaca_gate_verdicts_digest: str | None = None
     aaca_epistemic_state: str | None = None
     aaca_containment_level: str | None = None
+    caution_without_stop_event: CautionWithoutStopEvent | None = None
 
     def resolved_terminal_state(self) -> str:
         if self.terminal_state:
@@ -240,6 +244,8 @@ class ActionGateReceipt:
             data["aaca_epistemic_state"] = self.aaca_epistemic_state
         if self.aaca_containment_level is not None:
             data["aaca_containment_level"] = self.aaca_containment_level
+        if self.caution_without_stop_event is not None:
+            data["caution_without_stop_event"] = asdict(self.caution_without_stop_event)
         return data
 
 
