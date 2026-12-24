@@ -601,7 +601,10 @@ export function queryEvents(filters = {}, pagination = {}) {
   const pageSize = Math.max(1, Math.min(200, Number(pagination.pageSize) || 50));
   const requestedPage = Math.max(1, Number(pagination.page) || 1);
 
-  const total = connection.prepare(`SELECT COUNT(*) AS count FROM events ${where}`).get(...params).count;
+  const { facets, summary } = getAuditSummaryAndFacets(connection);
+  const total = where
+    ? connection.prepare(`SELECT COUNT(*) AS count FROM events ${where}`).get(...params).count
+    : summary.totalEvents;
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
   const page = Math.min(requestedPage, totalPages);
   const offset = (page - 1) * pageSize;
@@ -611,30 +614,14 @@ export function queryEvents(filters = {}, pagination = {}) {
     .all(...params, pageSize, offset)
     .map(row => ({ ...row, event: JSON.parse(row.value) }));
 
-  const actors = connection
-    .prepare(`SELECT DISTINCT json_extract(value, '$.actor') AS actor FROM events WHERE json_extract(value, '$.actor') IS NOT NULL ORDER BY actor ASC`)
-    .all()
-    .map(row => row.actor);
-
-  const actions = connection
-    .prepare(`SELECT DISTINCT json_extract(value, '$.action') AS action FROM events WHERE json_extract(value, '$.action') IS NOT NULL ORDER BY action ASC`)
-    .all()
-    .map(row => row.action);
-
-  const totalEvents = connection.prepare('SELECT COUNT(*) AS count FROM events').get().count;
-  const distinctDocuments = connection
-    .prepare(`SELECT COUNT(DISTINCT json_extract(value, '$.documentId')) AS count FROM events WHERE json_extract(value, '$.documentId') IS NOT NULL AND instr(json_extract(value, '$.documentId'), ':') = 0`)
-    .get().count;
-  const latestAt = connection.prepare(`SELECT json_extract(value, '$.at') AS at FROM events ORDER BY seq DESC LIMIT 1`).get()?.at ?? null;
-
   return {
     events: rows,
     total,
     page,
     pageSize,
     totalPages,
-    facets: { actors, actions },
-    summary: { totalEvents, distinctDocuments, latestAt },
+    facets,
+    summary,
   };
 }
 
