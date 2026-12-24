@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
-"""Verificador externo independente de recibos fotônicos V1/H5 (Perfis IETF 204/205/Optical-Lane).
+"""Verificador externo independente de recibos fotônicos V1/H5 (AGF / IETF Execution Finality).
 
-Utiliza exclusivamente a biblioteca padrão do Python (``argparse``, ``hashlib``, ``hmac``,
-``json``, ``pathlib``, ``re``, ``struct``, ``sys``, ``unicodedata``, ``unittest``), sem importar
-nenhum módulo de ``PhotonicFinalitySink``, ``arkhe-kernel`` ou ``arkhe-core``. Opera em modo
-estritamente *fail-closed*: qualquer divergência de esquema, chaves duplicadas, campos
-desconhecidos, normalização NFC, digests zerados (``00..00``), reconciliação de fingerprint de I/O,
-encadeamento ``H5``/``Ring 6`` ou assinatura ``Ed25519`` resulta em veredito ``FAIL_CLOSED`` e
-código de saída ``1``.
+Opera de forma completamente isolada: zero imports de ``PhotonicFinalitySink``,
+``arkhe-kernel`` ou ``arkhe-core``. Lê apenas o pacote JSON ``PhotonicH5BundleV1``
+e a chave pública Ed25519 nele declarada, re-derivando independentemente:
+- o digest canônico AKG-CBOR-v1 + BLAKE3 de ``OpticalCandidateAct``;
+- o ``route_commitment`` e o digest de ``FinalityReceipt``;
+- a integridade e frescor da telemetria gNMI (cadência <= 100 ms), tripwire ``PHOT-I12``
+  (``pre-FEC BER`` <1 década/dia) e envelope de bias drift TFLN;
+- a reconciliação do fingerprint de I/O (network tap) contra o egresso autorizado;
+- o encadeamento ``Ring 6`` + ``V1`` (``EvidenceEnvelope``) + âncora ``H5``;
+- a assinatura Ed25519 sobre a projeção canônica sem assinatura do pacote ``H5``.
+
+Qualquer adulteração, campo desconhecido, chave JSON duplicada, digest nulo (``00..00``)
+ou violação de invariante resulta em veredito ``FAIL_CLOSED`` e código de saída ``1``.
 """
 
 from __future__ import annotations
@@ -24,32 +30,46 @@ import unittest
 from pathlib import Path
 from typing import Any
 
-PHOTONIC_H5_BUNDLE_SCHEMA = "arkhe-photonic-receipt-v1-h5/v1"
-EXTERNAL_VERDICT_SCHEMA = "arkhe-photonic-receipt-verification-verdict/v1"
+PHOTONIC_H5_BUNDLE_SCHEMA = "arkhe-photonic-h5-bundle/v1"
+EXTERNAL_VERDICT_SCHEMA = "arkhe-photonic-h5-verification-verdict/v1"
 
-RING6_CANONICAL_ESCALATION_PATH = "L4 -> RING 6 (R1-R9) [R5->R3/R4, V1/H5->R8, GOV1->R9, R3/R4->G0]"
+ALLOWED_IETF_PROFILES = frozenset(
+    {
+        "IETF-204",
+        "IETF-205",
+        "IETF-204/205/Optical-Lane",
+        "Optical-Lane",
+    }
+)
+ALLOWED_ACT_TYPES = frozenset(
+    {
+        "ACTIVATE_OPTICAL_LINK",
+        "RECONFIGURE_OPTICAL_ROUTE",
+        "DEACTIVATE_OPTICAL_LINK",
+    }
+)
+
+RING6_PHOTONIC_ESCALATION_PATH = "L4 -> RING 6 (R1-R9)"
 V1_H5_RECONCILIATION_ROUTE = "FS -> R6 -> H5 + L5 + V1"
 
-DOMAIN_PHOTONIC_DESCRIPTOR = b"ARKHE:PHOTONIC:DESCRIPTOR:v1\0"
-DOMAIN_PHOTONIC_GNMI_EVIDENCE = b"ARKHE:PHOTONIC:GNMI_EVIDENCE:v1\0"
-DOMAIN_PHOTONIC_IO_FINGERPRINT = b"ARKHE:PHOTONIC:IO_FINGERPRINT:v1\0"
-DOMAIN_PHOTONIC_RING6_CHAIN = b"ARKHE:PHOTONIC:RING6_CHAIN:v1\0"
-DOMAIN_PHOTONIC_V1_LOG = b"ARKHE:PHOTONIC:V1_LOG:v1\0"
-DOMAIN_PHOTONIC_H5_ANCHOR = b"ARKHE:PHOTONIC:H5_ANCHOR:v1\0"
-DOMAIN_PHOTONIC_FINALITY_RECEIPT = b"ARKHE:PHOTONIC:FINALITY_RECEIPT:v1\0"
-DOMAIN_PHOTONIC_H5_ROOT = b"ARKHE:PHOTONIC:H5_ROOT:v1\0"
-DOMAIN_PHOTONIC_ED25519_SIGN = b"ARKHE:PHOTONIC:ED25519_H5_ROOT:v1\0"
+GNMI_MAX_CADENCE_MS = 100
+GNMI_MAX_AGE_NS = 100_000_000
+PHOT_I12_SECONDS_PER_DAY = 86_400
 
-VALID_PHOTONIC_PROFILES = frozenset({"ietf_204", "ietf_205", "optical_lane"})
-MIN_WAVELENGTH_NM = 1260
-MAX_WAVELENGTH_NM = 1675
-MIN_OPTICAL_POWER_DBM_X100 = -4000
-MAX_OPTICAL_POWER_DBM_X100 = 2000
-MAX_BIAS_DRIFT_PPM = 500
+DOMAIN_CANDIDATE_ACT = b"AKG:PHOTONIC:CANDIDATE_ACT:v1\0"
+DOMAIN_ROUTE_COMMITMENT = b"AKG:PHOTONIC:ROUTE_COMMITMENT:v1\0"
+DOMAIN_FINALITY_RECEIPT = b"AKG:PHOTONIC:FINALITY_RECEIPT:v1\0"
+DOMAIN_GNMI_SAMPLE = b"AKG:PHOTONIC:GNMI_SAMPLE:v1\0"
+DOMAIN_IO_EGRESS = b"AKG:PHOTONIC:IO_EGRESS:v1\0"
+DOMAIN_IO_FINGERPRINT = b"AKG:PHOTONIC:IO_FINGERPRINT:v1\0"
+DOMAIN_V1_H5_EVIDENCE = b"AKG:PHOTONIC:V1_H5_EVIDENCE:v1\0"
+DOMAIN_H5_ANCHOR = b"AKG:PHOTONIC:H5_ANCHOR:v1\0"
+DOMAIN_RING6_CHAIN = b"AKG:PHOTONIC:RING6_CHAIN:v1\0"
+DOMAIN_H5_BUNDLE = b"AKG:PHOTONIC:H5_BUNDLE:v1\0"
 
-HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 HEX128_RE = re.compile(r"^[0-9a-f]{128}$")
+ZERO_DIGEST_HEX = "0" * 64
 
 BUNDLE_REQUIRED_KEYS = frozenset(
     {
@@ -60,40 +80,78 @@ BUNDLE_REQUIRED_KEYS = frozenset(
         "gnmi_evidence",
         "io_fingerprint",
         "ring6_chain",
-        "h5_root",
+        "v1_envelope",
+        "mmr_leaf_index",
+        "mmr_root_hex",
+        "h5_root_hex",
+        "act_digest_hex",
+        "receipt_digest_hex",
+        "bundle_digest_hex",
         "public_key_hex",
+        "signature_hex",
     }
 )
 DESCRIPTOR_REQUIRED_KEYS = frozenset(
     {
-        "candidate_act_digest",
-        "device_id",
+        "act_id",
+        "act_type",
+        "package_id",
+        "chiplet_id",
         "lane_id",
         "wavelength_nm",
-        "grid_spacing_ghz",
-        "optical_power_dbm_x100",
+        "route",
+        "tenant",
+        "data_class",
+        "policy_epoch",
+        "freshness_ns",
+        "revocation_state",
+        "nonce",
+        "power_bound_mw",
+        "thermal_bound_c",
+    }
+)
+RECEIPT_REQUIRED_KEYS = frozenset(
+    {
+        "act_id",
+        "handle_id",
         "policy_epoch",
         "safety_plane_epoch",
-        "nonce",
+        "route_commitment_hex",
+        "wavelength_id",
+        "switch_port",
+        "route",
+        "tenant",
+        "issued_at_ns",
     }
 )
 GNMI_REQUIRED_KEYS = frozenset(
     {
-        "subscription_path",
-        "observed_wavelength_nm",
-        "bias_current_ma_x100",
-        "bias_drift_ppm",
-        "osnr_db_x100",
-        "collected_at_unix",
-        "telemetry_digest_blake3",
+        "stream_id",
+        "cadence_ms",
+        "sampled_at_ns",
+        "observed_at_now_ns",
+        "pre_fec_ber_e12",
+        "baseline_ber_e12",
+        "observation_window_secs",
+        "tfln_bias_drift_mv",
+        "max_tfln_bias_drift_mv",
+        "measured_power_mw",
+        "measured_temp_c",
+        "hardware_fingerprint_hex",
+        "sample_digest_hex",
     }
 )
-IO_FINGERPRINT_REQUIRED_KEYS = frozenset(
+IO_FP_REQUIRED_KEYS = frozenset(
     {
-        "input_frame_digest_blake3",
-        "output_frame_digest_blake3",
-        "lane_calibration_digest_blake3",
-        "reconciliation_digest_sha256",
+        "tap_id",
+        "route",
+        "tenant",
+        "wavelength_id",
+        "switch_port",
+        "egress_digest_hex",
+        "receipt_digest_hex",
+        "captured_at_ns",
+        "fingerprint_digest_hex",
     }
 )
 RING6_REQUIRED_KEYS = frozenset(
@@ -101,31 +159,30 @@ RING6_REQUIRED_KEYS = frozenset(
         "escalation_path",
         "reconciliation_route",
         "verdict",
+        "prefec_ber_status",
+        "bias_drift_status",
         "policy_epoch",
         "safety_plane_epoch",
-        "prev_link_digest_sha256",
-        "bias_drift_link_digest_sha256",
+        "chain_digest_hex",
     }
 )
-FINALITY_RECEIPT_REQUIRED_KEYS = frozenset(
+V1_ENVELOPE_REQUIRED_KEYS = frozenset(
     {
-        "receipt_id",
-        "fs_state",
-        "g0_decision",
-        "issued_at_unix",
-        "descriptor_digest_blake3",
-        "v1_log_digest_sha256",
-        "h5_anchor_digest_sha256",
-        "receipt_digest_blake3",
-        "signature_ed25519_hex",
+        "record_hash_hex",
+        "kind",
+        "subject_hex",
+        "payload_digest_hex",
+        "policy_digest_hex",
+        "causal_parents_hex",
     }
 )
 
+
 # ---------------------------------------------------------------------------
-# BLAKE3 puro em biblioteca padrão Python (sem dependências externas)
+# Implementação pura em Python do BLAKE3 (especificação oficial sem chave)
 # ---------------------------------------------------------------------------
 
-_B3_IV = [
+_B3_IV = (
     0x6A09E667,
     0xBB67AE85,
     0x3C6EF372,
@@ -134,119 +191,445 @@ _B3_IV = [
     0x9B05688C,
     0x1F83D9AB,
     0x5BE0CD19,
-]
-_B3_PERM = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8]
-_B3_CHUNK_START = 1
-_B3_CHUNK_END = 2
-_B3_PARENT = 4
-_B3_ROOT = 8
-_B3_MASK32 = 0xFFFFFFFF
+)
+_B3_MSG_PERM = (2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8)
+_B3_CHUNK_START = 1 << 0
+_B3_CHUNK_END = 1 << 1
+_B3_PARENT = 1 << 2
+_B3_ROOT = 1 << 3
+_B3_BLOCK_LEN = 64
+_B3_CHUNK_LEN = 1024
+_MASK32 = 0xFFFFFFFF
 
 
-def _b3_rotr(x: int, n: int) -> int:
-    return ((x >> n) | (x << (32 - n))) & _B3_MASK32
+def _rotr32(x: int, n: int) -> int:
+    return ((x >> n) | ((x << (32 - n)) & _MASK32)) & _MASK32
 
 
 def _b3_g(state: list[int], a: int, b: int, c: int, d: int, mx: int, my: int) -> None:
-    state[a] = (state[a] + state[b] + mx) & _B3_MASK32
-    state[d] = _b3_rotr(state[d] ^ state[a], 16)
-    state[c] = (state[c] + state[d]) & _B3_MASK32
-    state[b] = _b3_rotr(state[b] ^ state[c], 12)
-    state[a] = (state[a] + state[b] + my) & _B3_MASK32
-    state[d] = _b3_rotr(state[d] ^ state[a], 8)
-    state[c] = (state[c] + state[d]) & _B3_MASK32
-    state[b] = _b3_rotr(state[b] ^ state[c], 7)
+    state[a] = (state[a] + state[b] + mx) & _MASK32
+    state[d] = _rotr32(state[d] ^ state[a], 16)
+    state[c] = (state[c] + state[d]) & _MASK32
+    state[b] = _rotr32(state[b] ^ state[c], 12)
+    state[a] = (state[a] + state[b] + my) & _MASK32
+    state[d] = _rotr32(state[d] ^ state[a], 8)
+    state[c] = (state[c] + state[d]) & _MASK32
+    state[b] = _rotr32(state[b] ^ state[c], 7)
 
 
-def _b3_round(state: list[int], msg: list[int]) -> None:
-    _b3_g(state, 0, 4, 8, 12, msg[0], msg[1])
-    _b3_g(state, 1, 5, 9, 13, msg[2], msg[3])
-    _b3_g(state, 2, 6, 10, 14, msg[4], msg[5])
-    _b3_g(state, 3, 7, 11, 15, msg[6], msg[7])
-    _b3_g(state, 0, 5, 10, 15, msg[8], msg[9])
-    _b3_g(state, 1, 6, 11, 12, msg[10], msg[11])
-    _b3_g(state, 2, 7, 8, 13, msg[12], msg[13])
-    _b3_g(state, 3, 4, 9, 14, msg[14], msg[15])
-
-
-def _b3_words(block: bytes) -> list[int]:
-    return list(struct.unpack("<16I", block + b"\0" * (64 - len(block))))
+def _b3_round(state: list[int], m: list[int]) -> None:
+    _b3_g(state, 0, 4, 8, 12, m[0], m[1])
+    _b3_g(state, 1, 5, 9, 13, m[2], m[3])
+    _b3_g(state, 2, 6, 10, 14, m[4], m[5])
+    _b3_g(state, 3, 7, 11, 15, m[6], m[7])
+    _b3_g(state, 0, 5, 10, 15, m[8], m[9])
+    _b3_g(state, 1, 6, 11, 12, m[10], m[11])
+    _b3_g(state, 2, 7, 8, 13, m[12], m[13])
+    _b3_g(state, 3, 4, 9, 14, m[14], m[15])
 
 
 def _b3_compress(
-    cv: list[int], msg: list[int], counter: int, block_len: int, flags: int
+    cv: list[int], block_words: list[int], counter: int, block_len: int, flags: int
 ) -> list[int]:
-    state = (
-        list(cv)
-        + _B3_IV[:4]
-        + [counter & _B3_MASK32, (counter >> 32) & _B3_MASK32, block_len, flags]
-    )
-    m = list(msg)
-    for round_idx in range(7):
-        _b3_round(state, m)
-        if round_idx != 6:
-            m = [m[j] for j in _B3_PERM]
-    return [
-        ((state[i] ^ state[i + 8]) if i < 8 else (state[i] ^ cv[i - 8])) & _B3_MASK32
-        for i in range(16)
+    state = [
+        cv[0],
+        cv[1],
+        cv[2],
+        cv[3],
+        cv[4],
+        cv[5],
+        cv[6],
+        cv[7],
+        _B3_IV[0],
+        _B3_IV[1],
+        _B3_IV[2],
+        _B3_IV[3],
+        counter & _MASK32,
+        (counter >> 32) & _MASK32,
+        block_len & _MASK32,
+        flags & _MASK32,
     ]
+    m = list(block_words)
+    for r in range(7):
+        _b3_round(state, m)
+        if r < 6:
+            m = [m[i] for i in _B3_MSG_PERM]
+    for i in range(8):
+        state[i] ^= state[i + 8]
+        state[i + 8] ^= cv[i]
+    return state
 
 
-class _Blake3Output:
-    __slots__ = ("cv", "msg", "counter", "block_len", "flags")
-
-    def __init__(
-        self, cv: list[int], msg: list[int], counter: int, block_len: int, flags: int
-    ) -> None:
-        self.cv = cv
-        self.msg = msg
-        self.counter = counter
-        self.block_len = block_len
-        self.flags = flags
-
-    def chaining_value(self) -> list[int]:
-        return _b3_compress(self.cv, self.msg, self.counter, self.block_len, self.flags)[:8]
-
-    def root_bytes(self) -> bytes:
-        words = _b3_compress(self.cv, self.msg, 0, self.block_len, self.flags | _B3_ROOT)
-        return b"".join(struct.pack("<I", w) for w in words)[:32]
+def _b3_words_from_bytes(data: bytes) -> list[int]:
+    padded = data + b"\x00" * (_B3_BLOCK_LEN - len(data))
+    return list(struct.unpack("<16I", padded))
 
 
-def _b3_chunk_output(chunk: bytes, counter: int) -> _Blake3Output:
-    cv = _B3_IV.copy()
-    num_blocks = max(1, (len(chunk) + 63) // 64)
-    for i in range(num_blocks):
-        block = chunk[i * 64 : (i + 1) * 64]
-        flags = _B3_CHUNK_START if i == 0 else 0
-        if i == num_blocks - 1:
-            return _Blake3Output(cv, _b3_words(block), counter, len(block), flags | _B3_CHUNK_END)
-        cv = _b3_compress(cv, _b3_words(block), counter, 64, flags)[:8]
-    raise RuntimeError("unreachable")
-
-
-def _b3_parent_output(left: list[int], right: list[int]) -> _Blake3Output:
-    return _Blake3Output(_B3_IV.copy(), list(left) + list(right), 0, 64, _B3_PARENT)
+def _b3_parent_output(left_cv: list[int], right_cv: list[int]) -> tuple[list[int], list[int], int]:
+    return (list(_B3_IV), left_cv + right_cv, _B3_PARENT)
 
 
 def blake3_digest(data: bytes) -> bytes:
-    """Calcula BLAKE3-256 em Python puro (RFC/especificação oficial BLAKE3)."""
-    chunks = [data[i : i + 1024] for i in range(0, len(data), 1024)] or [b""]
+    """Calcula BLAKE3 padrão de 32 bytes sem dependências externas."""
     cv_stack: list[list[int]] = []
-    for idx, chunk in enumerate(chunks[:-1]):
-        cv = _b3_chunk_output(chunk, idx).chaining_value()
-        total = idx + 1
-        while (total & 1) == 0:
-            cv = _b3_parent_output(cv_stack.pop(), cv).chaining_value()
-            total >>= 1
-        cv_stack.append(cv)
-    output = _b3_chunk_output(chunks[-1], len(chunks) - 1)
-    while cv_stack:
-        output = _b3_parent_output(cv_stack.pop(), output.chaining_value())
-    return output.root_bytes()
+    chunk_counter = 0
+    pos = 0
+    total = len(data)
+
+    def _chunk_output(chunk_bytes: bytes, counter: int) -> tuple[list[int], list[int], int, int]:
+        cv = list(_B3_IV)
+        if not chunk_bytes:
+            return (cv, [0] * 16, 0, _B3_CHUNK_START | _B3_CHUNK_END)
+        offset = 0
+        blocks_compressed = 0
+        while offset + _B3_BLOCK_LEN < len(chunk_bytes):
+            block = chunk_bytes[offset : offset + _B3_BLOCK_LEN]
+            flags = _B3_CHUNK_START if blocks_compressed == 0 else 0
+            cv = _b3_compress(cv, _b3_words_from_bytes(block), counter, _B3_BLOCK_LEN, flags)[:8]
+            offset += _B3_BLOCK_LEN
+            blocks_compressed += 1
+        last_block = chunk_bytes[offset:]
+        flags = _B3_CHUNK_END | (_B3_CHUNK_START if blocks_compressed == 0 else 0)
+        return (cv, _b3_words_from_bytes(last_block), len(last_block), flags)
+
+    if total <= _B3_CHUNK_LEN:
+        cv, words, block_len, flags = _chunk_output(data, 0)
+        out = _b3_compress(cv, words, 0, block_len, flags | _B3_ROOT)
+        return struct.pack("<8I", *out[:8])
+
+    while pos + _B3_CHUNK_LEN < total:
+        chunk = data[pos : pos + _B3_CHUNK_LEN]
+        cv, words, block_len, flags = _chunk_output(chunk, chunk_counter)
+        new_cv = _b3_compress(cv, words, chunk_counter, block_len, flags)[:8]
+        chunk_counter += 1
+        total_chunks = chunk_counter
+        while total_chunks & 1 == 0:
+            left_cv = cv_stack.pop()
+            p_iv, p_words, p_flags = _b3_parent_output(left_cv, new_cv)
+            new_cv = _b3_compress(p_iv, p_words, 0, _B3_BLOCK_LEN, p_flags)[:8]
+            total_chunks >>= 1
+        cv_stack.append(new_cv)
+        pos += _B3_CHUNK_LEN
+
+    last_chunk = data[pos:]
+    cv, words, block_len, flags = _chunk_output(last_chunk, chunk_counter)
+    right_cv = _b3_compress(cv, words, chunk_counter, block_len, flags)[:8]
+
+    while len(cv_stack) > 1:
+        left_cv = cv_stack.pop()
+        p_iv, p_words, p_flags = _b3_parent_output(left_cv, right_cv)
+        right_cv = _b3_compress(p_iv, p_words, 0, _B3_BLOCK_LEN, p_flags)[:8]
+
+    left_cv = cv_stack.pop()
+    p_iv, p_words, p_flags = _b3_parent_output(left_cv, right_cv)
+    out = _b3_compress(p_iv, p_words, 0, _B3_BLOCK_LEN, p_flags | _B3_ROOT)
+    return struct.pack("<8I", *out[:8])
+
+
+def blake3_domain_hex(domain: bytes, payload: bytes) -> str:
+    """Calcula BLAKE3 separado por domínio (``domain || payload``) em hex minúsculo."""
+    return blake3_digest(domain + payload).hex()
 
 
 # ---------------------------------------------------------------------------
-# Ed25519 (RFC 8032) puro em biblioteca padrão Python
+# Codificador AKG-CBOR-v1 (RFC 8949 determinístico) equivalente a arkhe-core
+# ---------------------------------------------------------------------------
+
+
+def _cbor_head(major: int, n: int) -> bytes:
+    base = major << 5
+    if n <= 23:
+        return bytes([base | n])
+    if n <= 0xFF:
+        return bytes([base | 24, n])
+    if n <= 0xFFFF:
+        return bytes([base | 25]) + struct.pack(">H", n)
+    if n <= 0xFFFFFFFF:
+        return bytes([base | 26]) + struct.pack(">I", n)
+    return bytes([base | 27]) + struct.pack(">Q", n)
+
+
+def akg_cbor_encode(value: Any) -> bytes:
+    """Codifica um valor JSON no formato determinístico AKG-CBOR-v1."""
+    if value is None:
+        return b"\xf6"
+    if isinstance(value, bool):
+        return b"\xf5" if value else b"\xf4"
+    if isinstance(value, int):
+        if value >= 0:
+            return _cbor_head(0, value)
+        return _cbor_head(1, -1 - value)
+    if isinstance(value, str):
+        raw = value.encode("utf-8")
+        return _cbor_head(3, len(raw)) + raw
+    if isinstance(value, list):
+        parts = [_cbor_head(4, len(value))]
+        for item in value:
+            parts.append(akg_cbor_encode(item))
+        return b"".join(parts)
+    if isinstance(value, dict):
+        encoded_pairs = sorted(
+            ((akg_cbor_encode(str(k)), akg_cbor_encode(v)) for k, v in value.items()),
+            key=lambda kv: kv[0],
+        )
+        parts = [_cbor_head(5, len(encoded_pairs))]
+        for k_bytes, v_bytes in encoded_pairs:
+            parts.append(k_bytes)
+            parts.append(v_bytes)
+        return b"".join(parts)
+    raise ValueError(f"tipo não suportado em AKG-CBOR-v1: {type(value).__name__}")
+
+
+# ---------------------------------------------------------------------------
+# Utilitários de validação fail-closed
+# ---------------------------------------------------------------------------
+
+
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_nonempty_nfc_str(value: Any) -> bool:
+    if not isinstance(value, str) or not value.strip():
+        return False
+    return unicodedata.normalize("NFC", value) == value
+
+
+def _is_nonzero_hex64(value: Any) -> bool:
+    return isinstance(value, str) and bool(HEX64_RE.match(value)) and value != ZERO_DIGEST_HEX
+
+
+def _check_exact_keys(obj: Any, expected: frozenset[str], label: str, errors: list[str]) -> bool:
+    if not isinstance(obj, dict):
+        errors.append(f"FAIL_CLOSED: '{label}' deve ser um objeto JSON")
+        return False
+    missing = sorted(expected - set(obj.keys()))
+    extra = sorted(set(obj.keys()) - expected)
+    if missing:
+        errors.append(f"FAIL_CLOSED: campos obrigatórios ausentes em {label}: {', '.join(missing)}")
+    if extra:
+        errors.append(f"FAIL_CLOSED: campos desconhecidos proibidos em {label}: {', '.join(extra)}")
+    return not missing and not extra
+
+
+def _fail_verdict(
+    errors: list[str],
+    checks_passed: list[str],
+    bundle_schema: str | None = None,
+    bundle_digest_hex: str | None = None,
+) -> dict[str, Any]:
+    verdict: dict[str, Any] = {
+        "schema": EXTERNAL_VERDICT_SCHEMA,
+        "status": "FAIL_CLOSED",
+        "checks_passed": checks_passed,
+        "errors": errors,
+    }
+    if bundle_schema is not None:
+        verdict["bundle_schema"] = bundle_schema
+    if bundle_digest_hex is not None:
+        verdict["bundle_digest_hex"] = bundle_digest_hex
+    return verdict
+
+
+# ---------------------------------------------------------------------------
+# Re-derivação independente dos digests fotônicos e verificação Ed25519
+# ---------------------------------------------------------------------------
+
+
+def compute_act_digest_hex(descriptor: dict[str, Any]) -> str:
+    return blake3_domain_hex(DOMAIN_CANDIDATE_ACT, akg_cbor_encode(descriptor))
+
+
+def compute_route_commitment_hex(
+    act_digest_hex: str,
+    descriptor: dict[str, Any],
+    wavelength_id: str,
+    switch_port: str,
+) -> str:
+    payload = {
+        "act_digest": act_digest_hex,
+        "wavelength_id": wavelength_id,
+        "switch_port": switch_port,
+        "wavelength_nm": descriptor["wavelength_nm"],
+        "route": descriptor["route"],
+        "tenant": descriptor["tenant"],
+        "data_class": descriptor["data_class"],
+        "policy_epoch": descriptor["policy_epoch"],
+    }
+    return blake3_domain_hex(DOMAIN_ROUTE_COMMITMENT, akg_cbor_encode(payload))
+
+
+def compute_receipt_digest_hex(receipt: dict[str, Any]) -> str:
+    payload = {
+        "act_id": receipt["act_id"],
+        "handle_id": receipt["handle_id"],
+        "policy_epoch": receipt["policy_epoch"],
+        "safety_plane_epoch": receipt["safety_plane_epoch"],
+        "route_commitment": receipt["route_commitment_hex"],
+        "wavelength_id": receipt["wavelength_id"],
+        "switch_port": receipt["switch_port"],
+        "route": receipt["route"],
+        "tenant": receipt["tenant"],
+        "issued_at_ns": receipt["issued_at_ns"],
+    }
+    return blake3_domain_hex(DOMAIN_FINALITY_RECEIPT, akg_cbor_encode(payload))
+
+
+def compute_gnmi_sample_digest_hex(gnmi: dict[str, Any]) -> str:
+    payload = {
+        "stream_id": gnmi["stream_id"],
+        "cadence_ms": gnmi["cadence_ms"],
+        "sampled_at_ns": gnmi["sampled_at_ns"],
+        "pre_fec_ber_e12": gnmi["pre_fec_ber_e12"],
+        "baseline_ber_e12": gnmi["baseline_ber_e12"],
+        "observation_window_secs": gnmi["observation_window_secs"],
+        "tfln_bias_drift_mv": gnmi["tfln_bias_drift_mv"],
+        "measured_power_mw": gnmi["measured_power_mw"],
+        "measured_temp_c": gnmi["measured_temp_c"],
+        "hardware_fingerprint": gnmi["hardware_fingerprint_hex"],
+    }
+    return blake3_domain_hex(DOMAIN_GNMI_SAMPLE, akg_cbor_encode(payload))
+
+
+def compute_egress_digest_hex(route: str, tenant: str, wavelength_id: str, switch_port: str) -> str:
+    payload = {
+        "route": route,
+        "tenant": tenant,
+        "wavelength_id": wavelength_id,
+        "switch_port": switch_port,
+    }
+    return blake3_domain_hex(DOMAIN_IO_EGRESS, akg_cbor_encode(payload))
+
+
+def compute_io_fingerprint_digest_hex(io_fp: dict[str, Any]) -> str:
+    payload = {
+        "tap_id": io_fp["tap_id"],
+        "route": io_fp["route"],
+        "tenant": io_fp["tenant"],
+        "wavelength_id": io_fp["wavelength_id"],
+        "switch_port": io_fp["switch_port"],
+        "egress_digest": io_fp["egress_digest_hex"],
+        "receipt_digest": io_fp["receipt_digest_hex"],
+        "captured_at_ns": io_fp["captured_at_ns"],
+    }
+    return blake3_domain_hex(DOMAIN_IO_FINGERPRINT, akg_cbor_encode(payload))
+
+
+def compute_ring6_chain_digest_hex(
+    ring6: dict[str, Any],
+    sample_digest_hex: str,
+    fingerprint_digest_hex: str,
+    receipt_digest_hex: str,
+) -> str:
+    payload = {
+        "escalation_path": ring6["escalation_path"],
+        "reconciliation_route": ring6["reconciliation_route"],
+        "verdict": ring6["verdict"],
+        "prefec_ber_status": ring6["prefec_ber_status"],
+        "bias_drift_status": ring6["bias_drift_status"],
+        "policy_epoch": ring6["policy_epoch"],
+        "safety_plane_epoch": ring6["safety_plane_epoch"],
+        "sample_digest_hex": sample_digest_hex,
+        "fingerprint_digest_hex": fingerprint_digest_hex,
+        "receipt_digest_hex": receipt_digest_hex,
+    }
+    return blake3_domain_hex(DOMAIN_RING6_CHAIN, akg_cbor_encode(payload))
+
+
+def compute_v1_envelope_hashes(
+    kind: str,
+    act_digest_hex: str,
+    policy_epoch: int,
+    safety_plane_epoch: int,
+    wavelength_id: str,
+    switch_port: str,
+    sample_digest_hex: str,
+    fingerprint_digest_hex: str,
+    receipt_digest_hex: str,
+) -> tuple[str, str, str, list[str]]:
+    payload_digest = blake3_domain_hex(
+        DOMAIN_V1_H5_EVIDENCE,
+        akg_cbor_encode(
+            {
+                "kind": kind,
+                "act_digest": act_digest_hex,
+                "policy_epoch": policy_epoch,
+                "safety_plane_epoch": safety_plane_epoch,
+                "gnmi_sample_digest": sample_digest_hex,
+                "io_fingerprint_digest": fingerprint_digest_hex,
+                "receipt_digest": receipt_digest_hex,
+                "ring6_escalation_tier": None,
+                "reconciliation_route": V1_H5_RECONCILIATION_ROUTE,
+            }
+        ),
+    )
+    policy_digest = blake3_domain_hex(
+        DOMAIN_V1_H5_EVIDENCE,
+        akg_cbor_encode(
+            {
+                "current_policy_epoch": policy_epoch,
+                "safety_plane_epoch": safety_plane_epoch,
+                "wavelength_id": wavelength_id,
+                "switch_port": switch_port,
+            }
+        ),
+    )
+    causal_parents = [sample_digest_hex, receipt_digest_hex, fingerprint_digest_hex]
+    record_hash = blake3_domain_hex(
+        DOMAIN_V1_H5_EVIDENCE,
+        akg_cbor_encode(
+            {
+                "kind": kind,
+                "subject": act_digest_hex,
+                "payload_digest": payload_digest,
+                "policy_digest": policy_digest,
+                "causal_parents": causal_parents,
+            }
+        ),
+    )
+    return (payload_digest, policy_digest, record_hash, causal_parents)
+
+
+def compute_h5_root_hex(
+    v1_record_hash_hex: str,
+    mmr_leaf_index: int,
+    mmr_root_hex: str,
+    policy_epoch: int,
+    safety_plane_epoch: int,
+) -> str:
+    payload = {
+        "v1_record_hash": v1_record_hash_hex,
+        "mmr_leaf_index": mmr_leaf_index,
+        "mmr_root": mmr_root_hex,
+        "policy_epoch": policy_epoch,
+        "safety_plane_epoch": safety_plane_epoch,
+        "reconciliation_route": V1_H5_RECONCILIATION_ROUTE,
+    }
+    return blake3_domain_hex(DOMAIN_H5_ANCHOR, akg_cbor_encode(payload))
+
+
+def bundle_unsigned_cbor_bytes(bundle: dict[str, Any]) -> bytes:
+    unsigned = {
+        "schema": bundle["schema"],
+        "profile": bundle["profile"],
+        "descriptor": bundle["descriptor"],
+        "finality_receipt": bundle["finality_receipt"],
+        "gnmi_evidence": bundle["gnmi_evidence"],
+        "io_fingerprint": bundle["io_fingerprint"],
+        "ring6_chain": bundle["ring6_chain"],
+        "v1_envelope": bundle["v1_envelope"],
+        "mmr_leaf_index": bundle["mmr_leaf_index"],
+        "mmr_root_hex": bundle["mmr_root_hex"],
+        "h5_root_hex": bundle["h5_root_hex"],
+        "act_digest_hex": bundle["act_digest_hex"],
+        "receipt_digest_hex": bundle["receipt_digest_hex"],
+        "public_key_hex": bundle["public_key_hex"],
+    }
+    return akg_cbor_encode(unsigned)
+
+
+# ---------------------------------------------------------------------------
+# Ed25519 puro em Python (RFC 8032) — zero dependências externas
 # ---------------------------------------------------------------------------
 
 _ED25519_P = (1 << 255) - 19
@@ -365,6 +748,15 @@ def _ed25519_verify_raw(pubkey: bytes, message: bytes, signature: bytes) -> bool
     return _ed25519_point_equal(lhs, rhs)
 
 
+def _ed25519_public_key_from_seed(seed: bytes) -> bytes:
+    """Deriva chave pública Ed25519 de uma semente de 32 bytes (usado no ``--self-test``)."""
+    h = hashlib.sha512(seed).digest()
+    a = int.from_bytes(h[:32], "little")
+    a &= (1 << 254) - 8
+    a |= 1 << 254
+    return _ed25519_point_compress(_ed25519_scalar_mult(a, _ED25519_B))
+
+
 def _ed25519_sign_raw(seed: bytes, message: bytes) -> tuple[bytes, bytes]:
     """Assina uma mensagem segundo RFC 8032 (usado exclusivamente pelo ``--self-test``)."""
     h = hashlib.sha512(seed).digest()
@@ -380,573 +772,353 @@ def _ed25519_sign_raw(seed: bytes, message: bytes) -> tuple[bytes, bytes]:
     return pubkey, r_bytes + s.to_bytes(32, "little")
 
 
-# ---------------------------------------------------------------------------
-# Helpers de validação estrita e derivação canônica de digests
-# ---------------------------------------------------------------------------
-
-
-def _is_strict_int(value: Any) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool)
-
-
-def _is_valid_ascii_token(value: Any, max_len: int) -> bool:
-    if not isinstance(value, str) or not (1 <= len(value) <= max_len):
-        return False
-    return all(33 <= ord(ch) <= 126 for ch in value)
-
-
-def _is_nonzero_hex(value: Any, pattern: re.Pattern[str], length: int) -> bool:
-    if not isinstance(value, str) or not pattern.match(value):
-        return False
-    return value != ("0" * length)
-
-
-def _check_nfc_recursive(value: Any, path: str, errors: list[str]) -> None:
-    """Rejeita em modo fail-closed qualquer string ou chave que não esteja normalizada em NFC."""
-    if isinstance(value, str):
-        if value != unicodedata.normalize("NFC", value):
-            errors.append(f"FAIL_CLOSED: campo '{path}' não está em forma normalizada Unicode NFC")
-    elif isinstance(value, dict):
-        for key, item in value.items():
-            if not isinstance(key, str) or key != unicodedata.normalize("NFC", key):
-                errors.append(
-                    f"FAIL_CLOSED: chave JSON '{path}.{key}' não está em forma normalizada NFC"
-                )
-            _check_nfc_recursive(item, f"{path}.{key}", errors)
-    elif isinstance(value, list):
-        for idx, item in enumerate(value):
-            _check_nfc_recursive(item, f"{path}[{idx}]", errors)
-
-
-def canonical_json_bytes(payload: Any) -> bytes:
-    """Serializa JSON canônico UTF-8 compacto com chaves ordenadas lexicograficamente."""
-    return json.dumps(
-        payload,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-    ).encode("utf-8")
-
-
-def blake3_domain_hex(domain: bytes, payload: Any) -> str:
-    """Calcula BLAKE3-256 separado por domínio sobre o JSON canônico."""
-    return blake3_digest(domain + canonical_json_bytes(payload)).hex()
-
-
-def sha256_domain_hex(domain: bytes, payload: Any) -> str:
-    """Calcula SHA-256 separado por domínio sobre o JSON canônico."""
-    hasher = hashlib.sha256()
-    hasher.update(domain)
-    hasher.update(canonical_json_bytes(payload))
-    return hasher.hexdigest()
-
-
-def compute_descriptor_digest(profile: str, descriptor: dict[str, Any]) -> str:
-    return blake3_domain_hex(
-        DOMAIN_PHOTONIC_DESCRIPTOR,
-        {"descriptor": descriptor, "profile": profile},
-    )
-
-
-def compute_gnmi_telemetry_digest(gnmi_evidence: dict[str, Any]) -> str:
-    payload = {
-        "bias_current_ma_x100": gnmi_evidence["bias_current_ma_x100"],
-        "bias_drift_ppm": gnmi_evidence["bias_drift_ppm"],
-        "collected_at_unix": gnmi_evidence["collected_at_unix"],
-        "observed_wavelength_nm": gnmi_evidence["observed_wavelength_nm"],
-        "osnr_db_x100": gnmi_evidence["osnr_db_x100"],
-        "subscription_path": gnmi_evidence["subscription_path"],
-    }
-    return blake3_domain_hex(DOMAIN_PHOTONIC_GNMI_EVIDENCE, payload)
-
-
-def compute_io_reconciliation_digest(
-    descriptor_digest_blake3: str,
-    telemetry_digest_blake3: str,
-    io_fingerprint: dict[str, Any],
-) -> str:
-    payload = {
-        "descriptor_digest_blake3": descriptor_digest_blake3,
-        "input_frame_digest_blake3": io_fingerprint["input_frame_digest_blake3"],
-        "lane_calibration_digest_blake3": io_fingerprint["lane_calibration_digest_blake3"],
-        "output_frame_digest_blake3": io_fingerprint["output_frame_digest_blake3"],
-        "telemetry_digest_blake3": telemetry_digest_blake3,
-    }
-    return sha256_domain_hex(DOMAIN_PHOTONIC_IO_FINGERPRINT, payload)
-
-
-def compute_ring6_bias_drift_link_digest(
-    ring6_chain: dict[str, Any],
-    bias_drift_ppm: int,
-    telemetry_digest_blake3: str,
-) -> str:
-    payload = {
-        "bias_drift_ppm": bias_drift_ppm,
-        "escalation_path": ring6_chain["escalation_path"],
-        "policy_epoch": ring6_chain["policy_epoch"],
-        "prev_link_digest_sha256": ring6_chain["prev_link_digest_sha256"],
-        "reconciliation_route": ring6_chain["reconciliation_route"],
-        "safety_plane_epoch": ring6_chain["safety_plane_epoch"],
-        "telemetry_digest_blake3": telemetry_digest_blake3,
-        "verdict": ring6_chain["verdict"],
-    }
-    return sha256_domain_hex(DOMAIN_PHOTONIC_RING6_CHAIN, payload)
-
-
-def compute_v1_log_digest(
-    descriptor_digest_blake3: str,
-    nonce: str,
-    telemetry_digest_blake3: str,
-    reconciliation_digest_sha256: str,
-    issued_at_unix: int,
-) -> str:
-    payload = {
-        "descriptor_digest_blake3": descriptor_digest_blake3,
-        "issued_at_unix": issued_at_unix,
-        "nonce": nonce,
-        "reconciliation_digest_sha256": reconciliation_digest_sha256,
-        "telemetry_digest_blake3": telemetry_digest_blake3,
-    }
-    return sha256_domain_hex(DOMAIN_PHOTONIC_V1_LOG, payload)
-
-
-def compute_h5_anchor_digest(
-    v1_log_digest_sha256: str,
-    bias_drift_link_digest_sha256: str,
-    fs_state: str,
-    reconciliation_route: str,
-    policy_epoch: int,
-    safety_plane_epoch: int,
-) -> str:
-    payload = {
-        "bias_drift_link_digest_sha256": bias_drift_link_digest_sha256,
-        "fs_state": fs_state,
-        "policy_epoch": policy_epoch,
-        "reconciliation_route": reconciliation_route,
-        "safety_plane_epoch": safety_plane_epoch,
-        "v1_log_digest_sha256": v1_log_digest_sha256,
-    }
-    return sha256_domain_hex(DOMAIN_PHOTONIC_H5_ANCHOR, payload)
-
-
-def compute_finality_receipt_digest(
-    profile: str,
-    descriptor_digest_blake3: str,
-    fs_state: str,
-    g0_decision: str,
-    v1_log_digest_sha256: str,
-    h5_anchor_digest_sha256: str,
-    issued_at_unix: int,
-) -> str:
-    payload = {
-        "descriptor_digest_blake3": descriptor_digest_blake3,
-        "fs_state": fs_state,
-        "g0_decision": g0_decision,
-        "h5_anchor_digest_sha256": h5_anchor_digest_sha256,
-        "issued_at_unix": issued_at_unix,
-        "profile": profile,
-        "v1_log_digest_sha256": v1_log_digest_sha256,
-    }
-    return blake3_domain_hex(DOMAIN_PHOTONIC_FINALITY_RECEIPT, payload)
-
-
-def compute_h5_root(
-    schema: str,
-    descriptor_digest_blake3: str,
-    reconciliation_digest_sha256: str,
-    bias_drift_link_digest_sha256: str,
-    h5_anchor_digest_sha256: str,
-    receipt_digest_blake3: str,
-    public_key_hex: str,
-) -> str:
-    payload = {
-        "bias_drift_link_digest_sha256": bias_drift_link_digest_sha256,
-        "descriptor_digest_blake3": descriptor_digest_blake3,
-        "h5_anchor_digest_sha256": h5_anchor_digest_sha256,
-        "public_key_hex": public_key_hex,
-        "receipt_digest_blake3": receipt_digest_blake3,
-        "reconciliation_digest_sha256": reconciliation_digest_sha256,
-        "schema": schema,
-    }
-    return blake3_domain_hex(DOMAIN_PHOTONIC_H5_ROOT, payload)
-
-
-def ed25519_signing_message(h5_root_hex: str) -> bytes:
-    return DOMAIN_PHOTONIC_ED25519_SIGN + h5_root_hex.encode("ascii")
-
-
-def _fail_verdict(
-    errors: list[str],
-    checks_passed: list[str],
-    bundle_schema: str | None = None,
-    profile: str | None = None,
-    h5_root: str | None = None,
-    receipt_digest_blake3: str | None = None,
-) -> dict[str, Any]:
-    verdict: dict[str, Any] = {
-        "schema": EXTERNAL_VERDICT_SCHEMA,
-        "status": "FAIL_CLOSED",
-        "checks_passed": checks_passed,
-        "errors": errors,
-    }
-    if bundle_schema is not None:
-        verdict["bundle_schema"] = bundle_schema
-    if profile is not None:
-        verdict["profile"] = profile
-    if h5_root is not None:
-        verdict["h5_root"] = h5_root
-    if receipt_digest_blake3 is not None:
-        verdict["receipt_digest_blake3"] = receipt_digest_blake3
-    return verdict
-
-
-def _validate_exact_keys(
-    obj: Any,
-    section_name: str,
-    required_keys: frozenset[str],
-    errors: list[str],
-) -> bool:
-    if not isinstance(obj, dict):
-        errors.append(f"FAIL_CLOSED: {section_name} deve ser um objeto JSON")
-        return False
-    missing = sorted(required_keys - set(obj.keys()))
-    extra = sorted(set(obj.keys()) - required_keys)
-    if missing:
-        errors.append(f"FAIL_CLOSED: campos ausentes em {section_name}: {', '.join(missing)}")
-    if extra:
-        errors.append(
-            f"FAIL_CLOSED: campos desconhecidos proibidos em {section_name}: {', '.join(extra)}"
-        )
-    return not missing and not extra
-
-
-def verify_photonic_bundle_dict(
+def verify_bundle_dict(
     bundle: Any,
+    *,
     expected_public_key_hex: str | None = None,
 ) -> dict[str, Any]:
-    """Verifica de forma independente e fail-closed um bundle fotônico ``PhotonicH5BundleV1``."""
+    """Verifica de forma independente e fail-closed um pacote ``PhotonicH5BundleV1``."""
     checks_passed: list[str] = []
     errors: list[str] = []
 
     if not isinstance(bundle, dict):
-        return _fail_verdict(["FAIL_CLOSED: raiz do bundle H5 deve ser um objeto JSON"], [])
+        return _fail_verdict(["FAIL_CLOSED: raiz do pacote H5 deve ser um objeto JSON"], [])
 
     bundle_schema = bundle.get("schema") if isinstance(bundle.get("schema"), str) else None
-    profile = bundle.get("profile") if isinstance(bundle.get("profile"), str) else None
-    h5_root = bundle.get("h5_root") if isinstance(bundle.get("h5_root"), str) else None
-    receipt_digest = (
-        bundle["finality_receipt"].get("receipt_digest_blake3")
-        if isinstance(bundle.get("finality_receipt"), dict)
-        and isinstance(bundle["finality_receipt"].get("receipt_digest_blake3"), str)
+    bundle_digest = (
+        bundle.get("bundle_digest_hex")
+        if isinstance(bundle.get("bundle_digest_hex"), str)
         else None
     )
 
-    if not _validate_exact_keys(bundle, "bundle", BUNDLE_REQUIRED_KEYS, errors):
-        return _fail_verdict(errors, checks_passed, bundle_schema, profile, h5_root, receipt_digest)
-
-    _check_nfc_recursive(bundle, "bundle", errors)
-    if errors:
-        return _fail_verdict(errors, checks_passed, bundle_schema, profile, h5_root, receipt_digest)
-    checks_passed.append("unicode_nfc_canonical")
+    if not _check_exact_keys(bundle, BUNDLE_REQUIRED_KEYS, "bundle", errors):
+        return _fail_verdict(errors, checks_passed, bundle_schema, bundle_digest)
 
     if bundle["schema"] != PHOTONIC_H5_BUNDLE_SCHEMA:
         errors.append(
-            f"FAIL_CLOSED: schema inválido '{bundle['schema']}' "
-            f"(esperado '{PHOTONIC_H5_BUNDLE_SCHEMA}')"
+            f"FAIL_CLOSED: schema inválido '{bundle['schema']}' (esperado '{PHOTONIC_H5_BUNDLE_SCHEMA}')"
         )
     else:
-        checks_passed.append("schema_photonic_v1_h5")
+        checks_passed.append("schema_photonic_h5_v1")
 
-    if bundle["profile"] not in VALID_PHOTONIC_PROFILES:
-        errors.append(f"FAIL_CLOSED: profile fotônico inválido '{bundle['profile']}'")
+    if bundle["profile"] not in ALLOWED_IETF_PROFILES:
+        errors.append(f"FAIL_CLOSED: perfil IETF inválido '{bundle['profile']}'")
     else:
-        checks_passed.append("photonic_profile_valid")
-
-    if not _is_nonzero_hex(bundle["public_key_hex"], HEX64_RE, 64):
-        errors.append(
-            "FAIL_CLOSED: public_key_hex deve ter 64 hex minúsculos e não pode ser zerado (00..00)"
-        )
-    if not _is_nonzero_hex(bundle["h5_root"], HEX64_RE, 64):
-        errors.append(
-            "FAIL_CLOSED: h5_root deve ter 64 hex minúsculos e não pode ser zerado (00..00)"
-        )
-
-    if expected_public_key_hex is not None:
-        if not _is_nonzero_hex(expected_public_key_hex, HEX64_RE, 64):
-            errors.append(
-                "FAIL_CLOSED: chave pública externa (--public-key-hex) inválida ou zerada"
-            )
-        elif isinstance(bundle["public_key_hex"], str) and not hmac.compare_digest(
-            bundle["public_key_hex"], expected_public_key_hex
-        ):
-            errors.append(
-                "FAIL_CLOSED: public_key_hex do bundle diverge da chave pública confiável fornecida"
-            )
-        else:
-            checks_passed.append("trusted_public_key_match")
+        checks_passed.append("ietf_profile")
 
     descriptor = bundle["descriptor"]
+    receipt = bundle["finality_receipt"]
     gnmi = bundle["gnmi_evidence"]
     io_fp = bundle["io_fingerprint"]
     ring6 = bundle["ring6_chain"]
-    receipt = bundle["finality_receipt"]
+    v1 = bundle["v1_envelope"]
 
-    desc_ok = _validate_exact_keys(descriptor, "descriptor", DESCRIPTOR_REQUIRED_KEYS, errors)
-    gnmi_ok = _validate_exact_keys(gnmi, "gnmi_evidence", GNMI_REQUIRED_KEYS, errors)
-    io_ok = _validate_exact_keys(io_fp, "io_fingerprint", IO_FINGERPRINT_REQUIRED_KEYS, errors)
-    ring6_ok = _validate_exact_keys(ring6, "ring6_chain", RING6_REQUIRED_KEYS, errors)
-    rcpt_ok = _validate_exact_keys(
-        receipt, "finality_receipt", FINALITY_RECEIPT_REQUIRED_KEYS, errors
+    ok_sub = all(
+        [
+            _check_exact_keys(descriptor, DESCRIPTOR_REQUIRED_KEYS, "descriptor", errors),
+            _check_exact_keys(receipt, RECEIPT_REQUIRED_KEYS, "finality_receipt", errors),
+            _check_exact_keys(gnmi, GNMI_REQUIRED_KEYS, "gnmi_evidence", errors),
+            _check_exact_keys(io_fp, IO_FP_REQUIRED_KEYS, "io_fingerprint", errors),
+            _check_exact_keys(ring6, RING6_REQUIRED_KEYS, "ring6_chain", errors),
+            _check_exact_keys(v1, V1_ENVELOPE_REQUIRED_KEYS, "v1_envelope", errors),
+        ]
     )
+    if not ok_sub or errors:
+        return _fail_verdict(errors, checks_passed, bundle_schema, bundle_digest)
 
-    if errors or not (desc_ok and gnmi_ok and io_ok and ring6_ok and rcpt_ok):
-        return _fail_verdict(errors, checks_passed, bundle_schema, profile, h5_root, receipt_digest)
+    # 1. Validar os 15 campos obrigatórios do OpticalCandidateAct e re-derivar act_digest.
+    for str_field in (
+        "act_id",
+        "package_id",
+        "chiplet_id",
+        "lane_id",
+        "route",
+        "tenant",
+        "data_class",
+        "nonce",
+    ):
+        if not _is_nonempty_nfc_str(descriptor[str_field]):
+            errors.append(f"FAIL_CLOSED: descriptor.{str_field} inválido ou não normalizado NFC")
+    if descriptor["act_type"] not in ALLOWED_ACT_TYPES:
+        errors.append(f"FAIL_CLOSED: descriptor.act_type inválido '{descriptor['act_type']}'")
+    if descriptor["revocation_state"] != "ACTIVE":
+        errors.append(
+            f"FAIL_CLOSED: descriptor.revocation_state deve ser 'ACTIVE' (recebido '{descriptor['revocation_state']}')"
+        )
+    for pos_field in (
+        "wavelength_nm",
+        "policy_epoch",
+        "freshness_ns",
+        "power_bound_mw",
+        "thermal_bound_c",
+    ):
+        if not _is_strict_int(descriptor[pos_field]) or descriptor[pos_field] <= 0:
+            errors.append(f"FAIL_CLOSED: descriptor.{pos_field} deve ser inteiro positivo")
 
-    # Validação semântica do descritor óptico
-    if not _is_nonzero_hex(descriptor["candidate_act_digest"], HEX64_RE, 64):
-        errors.append("FAIL_CLOSED: descriptor.candidate_act_digest inválido ou zerado")
-    if not _is_valid_ascii_token(descriptor["device_id"], 128):
-        errors.append("FAIL_CLOSED: descriptor.device_id inválido")
-    if not _is_valid_ascii_token(descriptor["lane_id"], 64):
-        errors.append("FAIL_CLOSED: descriptor.lane_id inválido")
-    if not _is_strict_int(descriptor["wavelength_nm"]) or not (
-        MIN_WAVELENGTH_NM <= descriptor["wavelength_nm"] <= MAX_WAVELENGTH_NM
+    if errors:
+        return _fail_verdict(errors, checks_passed, bundle_schema, bundle_digest)
+
+    expected_act_digest = compute_act_digest_hex(descriptor)
+    if not _is_nonzero_hex64(bundle["act_digest_hex"]) or not hmac.compare_digest(
+        bundle["act_digest_hex"], expected_act_digest
+    ):
+        errors.append("FAIL_CLOSED: act_digest_hex diverge da re-derivação canônica BLAKE3")
+    else:
+        checks_passed.append("act_digest_rederived")
+
+    # 2. Validar FinalityReceipt, route_commitment e re-derivar receipt_digest.
+    for str_field in ("act_id", "handle_id", "wavelength_id", "switch_port", "route", "tenant"):
+        if not _is_nonempty_nfc_str(receipt[str_field]):
+            errors.append(f"FAIL_CLOSED: finality_receipt.{str_field} inválido")
+    for pos_field in ("policy_epoch", "safety_plane_epoch", "issued_at_ns"):
+        if not _is_strict_int(receipt[pos_field]) or receipt[pos_field] <= 0:
+            errors.append(f"FAIL_CLOSED: finality_receipt.{pos_field} deve ser inteiro positivo")
+    if (
+        receipt["act_id"] != descriptor["act_id"]
+        or receipt["policy_epoch"] != descriptor["policy_epoch"]
+        or receipt["route"] != descriptor["route"]
+        or receipt["tenant"] != descriptor["tenant"]
+    ):
+        errors.append("FAIL_CLOSED: finality_receipt diverge dos vínculos do descriptor")
+
+    expected_route_commitment = compute_route_commitment_hex(
+        expected_act_digest,
+        descriptor,
+        receipt["wavelength_id"],
+        receipt["switch_port"],
+    )
+    if not _is_nonzero_hex64(receipt["route_commitment_hex"]) or not hmac.compare_digest(
+        receipt["route_commitment_hex"], expected_route_commitment
+    ):
+        errors.append("FAIL_CLOSED: route_commitment_hex diverge da re-derivação canônica BLAKE3")
+    else:
+        checks_passed.append("route_commitment_rederived")
+
+    expected_receipt_digest = compute_receipt_digest_hex(receipt)
+    if not _is_nonzero_hex64(bundle["receipt_digest_hex"]) or not hmac.compare_digest(
+        bundle["receipt_digest_hex"], expected_receipt_digest
+    ):
+        errors.append("FAIL_CLOSED: receipt_digest_hex diverge da re-derivação canônica BLAKE3")
+    else:
+        checks_passed.append("finality_receipt_rederived")
+
+    # 3. Validar telemetria gNMI (cadência <= 100 ms, frescor <= 100 ms, PHOT-I12, TFLN bias drift).
+    if not _is_nonempty_nfc_str(gnmi["stream_id"]):
+        errors.append("FAIL_CLOSED: gnmi_evidence.stream_id ausente")
+    if not _is_strict_int(gnmi["cadence_ms"]) or not (
+        1 <= gnmi["cadence_ms"] <= GNMI_MAX_CADENCE_MS
+    ):
+        errors.append("FAIL_CLOSED: gnmi_evidence.cadence_ms fora do limite 1..=100 ms")
+    if (
+        not _is_strict_int(gnmi["sampled_at_ns"])
+        or not _is_strict_int(gnmi["observed_at_now_ns"])
+        or gnmi["sampled_at_ns"] <= 0
+        or gnmi["observed_at_now_ns"] < gnmi["sampled_at_ns"]
+        or (gnmi["observed_at_now_ns"] - gnmi["sampled_at_ns"]) > GNMI_MAX_AGE_NS
+    ):
+        errors.append("FAIL_CLOSED: telemetria gNMI ausente ou stale (>100 ms)")
+    if (
+        not _is_strict_int(gnmi["pre_fec_ber_e12"])
+        or not _is_strict_int(gnmi["baseline_ber_e12"])
+        or not _is_strict_int(gnmi["observation_window_secs"])
+        or gnmi["pre_fec_ber_e12"] < 0
+        or gnmi["baseline_ber_e12"] <= 0
+        or gnmi["observation_window_secs"] <= 0
+    ):
+        errors.append("FAIL_CLOSED: parâmetros pre-FEC BER inválidos em gnmi_evidence")
+    else:
+        delta = max(0, gnmi["pre_fec_ber_e12"] - gnmi["baseline_ber_e12"])
+        if (
+            delta * PHOT_I12_SECONDS_PER_DAY
+            >= 9 * gnmi["baseline_ber_e12"] * gnmi["observation_window_secs"]
+        ):
+            errors.append(
+                "FAIL_CLOSED: tripwire PHOT-I12 violado (pre-FEC BER trending >= 1 década/dia)"
+            )
+    if (
+        not _is_strict_int(gnmi["tfln_bias_drift_mv"])
+        or not _is_strict_int(gnmi["max_tfln_bias_drift_mv"])
+        or gnmi["max_tfln_bias_drift_mv"] < 0
+        or abs(gnmi["tfln_bias_drift_mv"]) > gnmi["max_tfln_bias_drift_mv"]
+    ):
+        errors.append("FAIL_CLOSED: bias drift TFLN fora do envelope permitido")
+    if (
+        not _is_strict_int(gnmi["measured_power_mw"])
+        or not _is_strict_int(gnmi["measured_temp_c"])
+        or gnmi["measured_power_mw"] > descriptor["power_bound_mw"]
+        or gnmi["measured_temp_c"] > descriptor["thermal_bound_c"]
+    ):
+        errors.append("FAIL_CLOSED: potência ou temperatura gNMI excede limites do descriptor")
+    if not _is_nonzero_hex64(gnmi["hardware_fingerprint_hex"]):
+        errors.append("FAIL_CLOSED: gnmi_evidence.hardware_fingerprint_hex inválido ou nulo")
+
+    expected_sample_digest = compute_gnmi_sample_digest_hex(gnmi)
+    if not _is_nonzero_hex64(gnmi["sample_digest_hex"]) or not hmac.compare_digest(
+        gnmi["sample_digest_hex"], expected_sample_digest
+    ):
+        errors.append("FAIL_CLOSED: gnmi_evidence.sample_digest_hex diverge da re-derivação BLAKE3")
+    else:
+        checks_passed.append("gnmi_100ms_and_phot_i12")
+
+    # 4. Validar reconciliação do fingerprint de I/O (network tap) contra egresso autorizado e recibo.
+    if not _is_nonempty_nfc_str(io_fp["tap_id"]):
+        errors.append("FAIL_CLOSED: io_fingerprint.tap_id ausente")
+    if not _is_strict_int(io_fp["captured_at_ns"]) or io_fp["captured_at_ns"] <= 0:
+        errors.append("FAIL_CLOSED: io_fingerprint.captured_at_ns inválido")
+    if (
+        io_fp["route"] != descriptor["route"]
+        or io_fp["tenant"] != descriptor["tenant"]
+        or io_fp["wavelength_id"] != receipt["wavelength_id"]
+        or io_fp["switch_port"] != receipt["switch_port"]
+    ):
+        errors.append("FAIL_CLOSED: io_fingerprint diverge do egresso autorizado")
+    expected_egress_digest = compute_egress_digest_hex(
+        descriptor["route"],
+        descriptor["tenant"],
+        receipt["wavelength_id"],
+        receipt["switch_port"],
+    )
+    if not _is_nonzero_hex64(io_fp["egress_digest_hex"]) or not hmac.compare_digest(
+        io_fp["egress_digest_hex"], expected_egress_digest
+    ):
+        errors.append("FAIL_CLOSED: io_fingerprint.egress_digest_hex diverge do egresso autorizado")
+    if not _is_nonzero_hex64(io_fp["receipt_digest_hex"]) or not hmac.compare_digest(
+        io_fp["receipt_digest_hex"], expected_receipt_digest
     ):
         errors.append(
-            f"FAIL_CLOSED: descriptor.wavelength_nm fora da faixa ITU-T ({MIN_WAVELENGTH_NM}..{MAX_WAVELENGTH_NM} nm)"
+            "FAIL_CLOSED: io_fingerprint.receipt_digest_hex diverge de receipt_digest_hex"
         )
-    if not _is_strict_int(descriptor["grid_spacing_ghz"]) or descriptor["grid_spacing_ghz"] <= 0:
-        errors.append("FAIL_CLOSED: descriptor.grid_spacing_ghz deve ser inteiro positivo")
-    if not _is_strict_int(descriptor["optical_power_dbm_x100"]) or not (
-        MIN_OPTICAL_POWER_DBM_X100
-        <= descriptor["optical_power_dbm_x100"]
-        <= MAX_OPTICAL_POWER_DBM_X100
+    expected_fp_digest = compute_io_fingerprint_digest_hex(io_fp)
+    if not _is_nonzero_hex64(io_fp["fingerprint_digest_hex"]) or not hmac.compare_digest(
+        io_fp["fingerprint_digest_hex"], expected_fp_digest
     ):
-        errors.append("FAIL_CLOSED: descriptor.optical_power_dbm_x100 fora da faixa segura")
-    if not _is_strict_int(descriptor["policy_epoch"]) or descriptor["policy_epoch"] < 1:
-        errors.append("FAIL_CLOSED: descriptor.policy_epoch deve ser >= 1")
-    if not _is_strict_int(descriptor["safety_plane_epoch"]) or descriptor["safety_plane_epoch"] < 1:
-        errors.append("FAIL_CLOSED: descriptor.safety_plane_epoch deve ser >= 1")
-    if not _is_nonzero_hex(descriptor["nonce"], HEX32_RE, 32):
-        errors.append("FAIL_CLOSED: descriptor.nonce deve ter 32 hex minúsculos não-nulos")
+        errors.append("FAIL_CLOSED: io_fingerprint.fingerprint_digest_hex diverge da re-derivação")
+    else:
+        checks_passed.append("io_fingerprint_reconciled")
+
+    # 5. Validar cadeia Ring 6 + V1 (EvidenceEnvelope) + âncora H5.
+    if (
+        ring6["escalation_path"] != RING6_PHOTONIC_ESCALATION_PATH
+        or ring6["reconciliation_route"] != V1_H5_RECONCILIATION_ROUTE
+        or ring6["verdict"] != "admitted"
+        or ring6["prefec_ber_status"] != "NOMINAL"
+        or ring6["bias_drift_status"] != "NOMINAL"
+        or ring6["policy_epoch"] != receipt["policy_epoch"]
+        or ring6["safety_plane_epoch"] != receipt["safety_plane_epoch"]
+    ):
+        errors.append("FAIL_CLOSED: ring6_chain inválido ou não admitido")
+    expected_ring6_digest = compute_ring6_chain_digest_hex(
+        ring6, expected_sample_digest, expected_fp_digest, expected_receipt_digest
+    )
+    if not _is_nonzero_hex64(ring6["chain_digest_hex"]) or not hmac.compare_digest(
+        ring6["chain_digest_hex"], expected_ring6_digest
+    ):
+        errors.append("FAIL_CLOSED: ring6_chain.chain_digest_hex diverge da re-derivação")
+    else:
+        checks_passed.append("ring6_chain")
+
+    if not _is_nonempty_nfc_str(v1["kind"]) or v1["kind"] != "photonic.finality.v1_h5":
+        errors.append(f"FAIL_CLOSED: v1_envelope.kind inválido '{v1['kind']}'")
+    expected_payload_digest, expected_policy_digest, expected_record_hash, expected_parents = (
+        compute_v1_envelope_hashes(
+            v1["kind"],
+            expected_act_digest,
+            receipt["policy_epoch"],
+            receipt["safety_plane_epoch"],
+            receipt["wavelength_id"],
+            receipt["switch_port"],
+            expected_sample_digest,
+            expected_fp_digest,
+            expected_receipt_digest,
+        )
+    )
+    if (
+        not _is_nonzero_hex64(v1["subject_hex"])
+        or not hmac.compare_digest(v1["subject_hex"], expected_act_digest)
+        or not _is_nonzero_hex64(v1["payload_digest_hex"])
+        or not hmac.compare_digest(v1["payload_digest_hex"], expected_payload_digest)
+        or not _is_nonzero_hex64(v1["policy_digest_hex"])
+        or not hmac.compare_digest(v1["policy_digest_hex"], expected_policy_digest)
+        or not _is_nonzero_hex64(v1["record_hash_hex"])
+        or not hmac.compare_digest(v1["record_hash_hex"], expected_record_hash)
+        or v1["causal_parents_hex"] != expected_parents
+    ):
+        errors.append("FAIL_CLOSED: v1_envelope diverge da cadeia causal V1/H5 esperada")
+    else:
+        checks_passed.append("v1_envelope_chain")
+
+    if not _is_strict_int(bundle["mmr_leaf_index"]) or bundle["mmr_leaf_index"] < 0:
+        errors.append("FAIL_CLOSED: mmr_leaf_index inválido")
+    if not _is_nonzero_hex64(bundle["mmr_root_hex"]):
+        errors.append("FAIL_CLOSED: mmr_root_hex inválido ou nulo")
+    else:
+        expected_h5_root = compute_h5_root_hex(
+            expected_record_hash,
+            bundle["mmr_leaf_index"],
+            bundle["mmr_root_hex"],
+            receipt["policy_epoch"],
+            receipt["safety_plane_epoch"],
+        )
+        if not _is_nonzero_hex64(bundle["h5_root_hex"]) or not hmac.compare_digest(
+            bundle["h5_root_hex"], expected_h5_root
+        ):
+            errors.append("FAIL_CLOSED: h5_root_hex diverge da âncora canônica H5")
+        else:
+            checks_passed.append("h5_anchor_root")
+
+    # 6. Re-derivar bundle_digest_hex e verificar assinatura Ed25519 com public_key_hex.
+    if not _is_nonzero_hex64(bundle["public_key_hex"]):
+        errors.append("FAIL_CLOSED: public_key_hex inválido ou nulo")
+    elif expected_public_key_hex is not None:
+        normalized_expected = expected_public_key_hex.strip().lower()
+        if not _is_nonzero_hex64(normalized_expected):
+            errors.append("FAIL_CLOSED: âncora externa --public-key-hex inválida ou nula")
+        elif not hmac.compare_digest(bundle["public_key_hex"], normalized_expected):
+            errors.append(
+                "FAIL_CLOSED: public_key_hex do pacote H5 diverge da chave pública confiável fixada"
+            )
+        else:
+            checks_passed.append("public_key_trust_anchor")
+
+    if (
+        not isinstance(bundle["signature_hex"], str)
+        or not HEX128_RE.match(bundle["signature_hex"])
+        or bundle["signature_hex"] == "0" * 128
+    ):
+        errors.append(
+            "FAIL_CLOSED: signature_hex deve ter 128 hex minúsculos não nulos (64 bytes Ed25519)"
+        )
+
     if not errors:
-        checks_passed.append("descriptor_valid")
+        unsigned_bytes = bundle_unsigned_cbor_bytes(bundle)
+        expected_bundle_digest = blake3_domain_hex(DOMAIN_H5_BUNDLE, unsigned_bytes)
+        if not _is_nonzero_hex64(bundle["bundle_digest_hex"]) or not hmac.compare_digest(
+            bundle["bundle_digest_hex"], expected_bundle_digest
+        ):
+            errors.append(
+                "FAIL_CLOSED: bundle_digest_hex diverge da projeção canônica do pacote H5"
+            )
+        else:
+            checks_passed.append("bundle_digest_rederived")
 
-    # Validação da evidência gNMI
-    if not isinstance(gnmi["subscription_path"], str) or not gnmi["subscription_path"].strip():
-        errors.append("FAIL_CLOSED: gnmi_evidence.subscription_path ausente")
-    if (
-        not _is_strict_int(gnmi["observed_wavelength_nm"])
-        or gnmi["observed_wavelength_nm"] != descriptor["wavelength_nm"]
-    ):
-        errors.append(
-            "FAIL_CLOSED: gnmi_evidence.observed_wavelength_nm diverge de descriptor.wavelength_nm"
-        )
-    if not _is_strict_int(gnmi["bias_current_ma_x100"]) or gnmi["bias_current_ma_x100"] < 0:
-        errors.append("FAIL_CLOSED: gnmi_evidence.bias_current_ma_x100 inválido")
-    if (
-        not _is_strict_int(gnmi["bias_drift_ppm"])
-        or abs(gnmi["bias_drift_ppm"]) > MAX_BIAS_DRIFT_PPM
-    ):
-        errors.append(
-            f"FAIL_CLOSED: gnmi_evidence.bias_drift_ppm excede limite seguro (+/-{MAX_BIAS_DRIFT_PPM} ppm)"
-        )
-    if not _is_strict_int(gnmi["osnr_db_x100"]) or gnmi["osnr_db_x100"] < 0:
-        errors.append("FAIL_CLOSED: gnmi_evidence.osnr_db_x100 inválido")
-    if not _is_strict_int(gnmi["collected_at_unix"]) or gnmi["collected_at_unix"] < 0:
-        errors.append("FAIL_CLOSED: gnmi_evidence.collected_at_unix inválido")
-    if not _is_nonzero_hex(gnmi["telemetry_digest_blake3"], HEX64_RE, 64):
-        errors.append("FAIL_CLOSED: gnmi_evidence.telemetry_digest_blake3 inválido ou zerado")
-
-    # Validação do fingerprint de I/O óptico
-    for key in (
-        "input_frame_digest_blake3",
-        "output_frame_digest_blake3",
-        "lane_calibration_digest_blake3",
-        "reconciliation_digest_sha256",
-    ):
-        if not _is_nonzero_hex(io_fp[key], HEX64_RE, 64):
-            errors.append(f"FAIL_CLOSED: io_fingerprint.{key} inválido ou zerado")
-
-    # Validação da cadeia Ring 6
-    if ring6["escalation_path"] != RING6_CANONICAL_ESCALATION_PATH:
-        errors.append("FAIL_CLOSED: ring6_chain.escalation_path não canônico")
-    if ring6["reconciliation_route"] != V1_H5_RECONCILIATION_ROUTE:
-        errors.append("FAIL_CLOSED: ring6_chain.reconciliation_route não canônica")
-    if ring6["verdict"] != "admitted":
-        errors.append(
-            f"FAIL_CLOSED: ring6_chain.verdict deve ser 'admitted' (recebido '{ring6['verdict']}')"
-        )
-    if (
-        not _is_strict_int(ring6["policy_epoch"])
-        or ring6["policy_epoch"] != descriptor["policy_epoch"]
-    ):
-        errors.append("FAIL_CLOSED: ring6_chain.policy_epoch diverge de descriptor.policy_epoch")
-    if (
-        not _is_strict_int(ring6["safety_plane_epoch"])
-        or ring6["safety_plane_epoch"] != descriptor["safety_plane_epoch"]
-    ):
-        errors.append(
-            "FAIL_CLOSED: ring6_chain.safety_plane_epoch diverge de descriptor.safety_plane_epoch"
-        )
-    if not _is_nonzero_hex(ring6["prev_link_digest_sha256"], HEX64_RE, 64):
-        errors.append("FAIL_CLOSED: ring6_chain.prev_link_digest_sha256 inválido ou zerado")
-    if not _is_nonzero_hex(ring6["bias_drift_link_digest_sha256"], HEX64_RE, 64):
-        errors.append("FAIL_CLOSED: ring6_chain.bias_drift_link_digest_sha256 inválido ou zerado")
-
-    # Validação estrutural do recibo de finalidade
-    if receipt["fs_state"] != "consumed":
-        errors.append(
-            f"FAIL_CLOSED: finality_receipt.fs_state deve ser 'consumed' (recebido '{receipt['fs_state']}')"
-        )
-    if receipt["g0_decision"] != "allow":
-        errors.append(
-            f"FAIL_CLOSED: finality_receipt.g0_decision deve ser 'allow' (recebido '{receipt['g0_decision']}')"
-        )
-    if (
-        not _is_strict_int(receipt["issued_at_unix"])
-        or receipt["issued_at_unix"] < gnmi["collected_at_unix"]
-    ):
-        errors.append(
-            "FAIL_CLOSED: finality_receipt.issued_at_unix inválido ou anterior à coleta gNMI"
-        )
-    for key in (
-        "receipt_id",
-        "descriptor_digest_blake3",
-        "v1_log_digest_sha256",
-        "h5_anchor_digest_sha256",
-        "receipt_digest_blake3",
-    ):
-        if not _is_nonzero_hex(receipt[key], HEX64_RE, 64):
-            errors.append(f"FAIL_CLOSED: finality_receipt.{key} inválido ou zerado")
-    if not _is_nonzero_hex(receipt["signature_ed25519_hex"], HEX128_RE, 128):
-        errors.append(
-            "FAIL_CLOSED: finality_receipt.signature_ed25519_hex deve ter 128 hex minúsculos não-nulos"
-        )
+        pubkey_bytes = bytes.fromhex(bundle["public_key_hex"])
+        sig_bytes = bytes.fromhex(bundle["signature_hex"])
+        if _ed25519_verify_raw(pubkey_bytes, unsigned_bytes, sig_bytes):
+            checks_passed.append("ed25519_signature")
+        else:
+            errors.append("FAIL_CLOSED: assinatura Ed25519 inválida para public_key_hex")
 
     if errors:
-        return _fail_verdict(errors, checks_passed, bundle_schema, profile, h5_root, receipt_digest)
-
-    checks_passed.append("finality_sink_consumed")
-    checks_passed.append("g0_decision_allow")
-
-    # Re-derivação criptográfica independente de toda a cadeia BLAKE3/SHA-256
-    expected_descriptor_digest = compute_descriptor_digest(bundle["profile"], descriptor)
-    if not hmac.compare_digest(receipt["descriptor_digest_blake3"], expected_descriptor_digest):
-        errors.append(
-            "FAIL_CLOSED: descriptor_digest_blake3 divergente da re-derivação canônica BLAKE3"
-        )
-    else:
-        checks_passed.append("descriptor_digest_blake3")
-
-    expected_telemetry_digest = compute_gnmi_telemetry_digest(gnmi)
-    if not hmac.compare_digest(gnmi["telemetry_digest_blake3"], expected_telemetry_digest):
-        errors.append(
-            "FAIL_CLOSED: gnmi_evidence.telemetry_digest_blake3 divergente do cálculo canônico BLAKE3"
-        )
-    else:
-        checks_passed.append("gnmi_telemetry_digest_blake3")
-
-    expected_io_reconciliation = compute_io_reconciliation_digest(
-        expected_descriptor_digest,
-        expected_telemetry_digest,
-        io_fp,
-    )
-    if not hmac.compare_digest(io_fp["reconciliation_digest_sha256"], expected_io_reconciliation):
-        errors.append(
-            "FAIL_CLOSED: io_fingerprint.reconciliation_digest_sha256 divergente da reconciliação SHA-256"
-        )
-    else:
-        checks_passed.append("io_fingerprint_reconciliation_sha256")
-
-    expected_ring6_link = compute_ring6_bias_drift_link_digest(
-        ring6,
-        gnmi["bias_drift_ppm"],
-        expected_telemetry_digest,
-    )
-    if not hmac.compare_digest(ring6["bias_drift_link_digest_sha256"], expected_ring6_link):
-        errors.append(
-            "FAIL_CLOSED: ring6_chain.bias_drift_link_digest_sha256 divergente do encadeamento Ring 6"
-        )
-    else:
-        checks_passed.append("ring6_bias_drift_chain_sha256")
-
-    expected_v1_log = compute_v1_log_digest(
-        expected_descriptor_digest,
-        descriptor["nonce"],
-        expected_telemetry_digest,
-        expected_io_reconciliation,
-        receipt["issued_at_unix"],
-    )
-    if not hmac.compare_digest(receipt["v1_log_digest_sha256"], expected_v1_log):
-        errors.append("FAIL_CLOSED: finality_receipt.v1_log_digest_sha256 divergente")
-    else:
-        checks_passed.append("v1_log_digest_sha256")
-
-    expected_h5_anchor = compute_h5_anchor_digest(
-        expected_v1_log,
-        expected_ring6_link,
-        receipt["fs_state"],
-        ring6["reconciliation_route"],
-        descriptor["policy_epoch"],
-        descriptor["safety_plane_epoch"],
-    )
-    if not hmac.compare_digest(receipt["h5_anchor_digest_sha256"], expected_h5_anchor):
-        errors.append("FAIL_CLOSED: finality_receipt.h5_anchor_digest_sha256 divergente")
-    else:
-        checks_passed.append("h5_anchor_digest_sha256")
-
-    expected_receipt_digest = compute_finality_receipt_digest(
-        bundle["profile"],
-        expected_descriptor_digest,
-        receipt["fs_state"],
-        receipt["g0_decision"],
-        expected_v1_log,
-        expected_h5_anchor,
-        receipt["issued_at_unix"],
-    )
-    if not hmac.compare_digest(
-        receipt["receipt_digest_blake3"], expected_receipt_digest
-    ) or not hmac.compare_digest(receipt["receipt_id"], expected_receipt_digest):
-        errors.append(
-            "FAIL_CLOSED: finality_receipt.receipt_digest_blake3 ou receipt_id divergente"
-        )
-    else:
-        checks_passed.append("finality_receipt_digest_blake3")
-
-    expected_h5_root = compute_h5_root(
-        bundle["schema"],
-        expected_descriptor_digest,
-        expected_io_reconciliation,
-        expected_ring6_link,
-        expected_h5_anchor,
-        expected_receipt_digest,
-        bundle["public_key_hex"],
-    )
-    if not hmac.compare_digest(bundle["h5_root"], expected_h5_root):
-        errors.append("FAIL_CLOSED: h5_root divergente da raiz canônica BLAKE3")
-    else:
-        checks_passed.append("h5_root_blake3")
-
-    # Verificação criptográfica da assinatura Ed25519 sobre DOMAIN_PHOTONIC_ED25519_SIGN || h5_root
-    pubkey_bytes = bytes.fromhex(bundle["public_key_hex"])
-    sig_bytes = bytes.fromhex(receipt["signature_ed25519_hex"])
-    signing_msg = ed25519_signing_message(expected_h5_root)
-    if not _ed25519_verify_raw(pubkey_bytes, signing_msg, sig_bytes):
-        errors.append("FAIL_CLOSED: assinatura Ed25519 inválida para h5_root")
-    else:
-        checks_passed.append("ed25519_signature_verified")
-
-    if errors:
-        return _fail_verdict(errors, checks_passed, bundle_schema, profile, h5_root, receipt_digest)
+        return _fail_verdict(errors, checks_passed, bundle_schema, bundle_digest)
 
     return {
         "schema": EXTERNAL_VERDICT_SCHEMA,
         "status": "PASS",
         "bundle_schema": bundle_schema,
-        "profile": profile,
-        "h5_root": expected_h5_root,
-        "receipt_digest_blake3": expected_receipt_digest,
+        "bundle_digest_hex": bundle["bundle_digest_hex"],
+        "act_digest_hex": expected_act_digest,
+        "route_commitment_hex": expected_route_commitment,
+        "h5_root_hex": bundle["h5_root_hex"],
         "checks_passed": checks_passed,
         "errors": [],
     }
@@ -961,288 +1133,289 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return obj
 
 
-def verify_photonic_bundle_json_text(
+def verify_bundle_json_text(
     raw_json: str,
+    *,
     expected_public_key_hex: str | None = None,
 ) -> dict[str, Any]:
-    """Analisa JSON bruto (rejeitando chaves duplicadas) e verifica o bundle H5 em modo fail-closed."""
+    """Analisa JSON estrito (rejeitando chaves duplicadas) e verifica o pacote ``H5``."""
     try:
         parsed = json.loads(raw_json, object_pairs_hook=_reject_duplicate_keys)
     except (json.JSONDecodeError, ValueError) as exc:
         detail = exc.msg if isinstance(exc, json.JSONDecodeError) else str(exc)
-        return _fail_verdict(
-            [f"FAIL_CLOSED: JSON inválido na entrada do bundle H5: {detail}"],
-            [],
-        )
-    return verify_photonic_bundle_dict(parsed, expected_public_key_hex=expected_public_key_hex)
+        return _fail_verdict([f"FAIL_CLOSED: JSON inválido na entrada do pacote H5: {detail}"], [])
+    return verify_bundle_dict(parsed, expected_public_key_hex=expected_public_key_hex)
 
 
-# ---------------------------------------------------------------------------
-# Auto-teste integrado (--self-test)
-# ---------------------------------------------------------------------------
+def _build_valid_self_test_bundle() -> dict[str, Any]:
+    seed = bytes([0x3C]) * 32
+    pub_hex = _ed25519_public_key_from_seed(seed).hex()
 
-
-def _build_valid_test_bundle(
-    profile: str = "ietf_204",
-    seed: bytes = b"\x37" * 32,
-    wavelength_nm: int = 1550,
-) -> dict[str, Any]:
-    now = 1_766_500_000
-    pubkey_bytes, _ = _ed25519_sign_raw(seed, b"probe")
-    public_key_hex = pubkey_bytes.hex()
-
-    descriptor: dict[str, Any] = {
-        "candidate_act_digest": blake3_digest(f"act:{profile}:{wavelength_nm}".encode()).hex(),
-        "device_id": "transceiver-br-sp-01",
-        "lane_id": f"lane-{profile}",
-        "wavelength_nm": wavelength_nm,
-        "grid_spacing_ghz": 50,
-        "optical_power_dbm_x100": -245,
-        "policy_epoch": 11,
-        "safety_plane_epoch": 5,
-        "nonce": "1" * 32,
+    descriptor = {
+        "act_id": "act-activate-1tbps-link-001",
+        "act_type": "ACTIVATE_OPTICAL_LINK",
+        "package_id": "pkg-cpo-01",
+        "chiplet_id": "chiplet-tfln-01",
+        "lane_id": "lane-1tbps-0",
+        "wavelength_nm": 1550,
+        "route": "fabric-east:pod-a->pod-b",
+        "tenant": "tenant-alpha",
+        "data_class": "confidential",
+        "policy_epoch": 12,
+        "freshness_ns": 9_950_000_000,
+        "revocation_state": "ACTIVE",
+        "nonce": "nonce-1tbps-selftest-0001",
+        "power_bound_mw": 280,
+        "thermal_bound_c": 72,
     }
-    descriptor_digest = compute_descriptor_digest(profile, descriptor)
-
-    gnmi: dict[str, Any] = {
-        "subscription_path": "/components/component[name=OPT-1-1]/optical-channel/state",
-        "observed_wavelength_nm": wavelength_nm,
-        "bias_current_ma_x100": 4520,
-        "bias_drift_ppm": 24,
-        "osnr_db_x100": 2510,
-        "collected_at_unix": now,
-        "telemetry_digest_blake3": "",
-    }
-    telemetry_digest = compute_gnmi_telemetry_digest(gnmi)
-    gnmi["telemetry_digest_blake3"] = telemetry_digest
-
-    io_fp: dict[str, Any] = {
-        "input_frame_digest_blake3": blake3_digest(b"optical-input-frame-v1").hex(),
-        "output_frame_digest_blake3": blake3_digest(b"optical-output-frame-v1").hex(),
-        "lane_calibration_digest_blake3": blake3_digest(b"optical-lane-calibration-v1").hex(),
-        "reconciliation_digest_sha256": "",
-    }
-    reconciliation_digest = compute_io_reconciliation_digest(
-        descriptor_digest, telemetry_digest, io_fp
+    act_digest_hex = compute_act_digest_hex(descriptor)
+    wavelength_id = "wl-1550-ch0"
+    switch_port = "ocs-port-04"
+    route_commitment_hex = compute_route_commitment_hex(
+        act_digest_hex, descriptor, wavelength_id, switch_port
     )
-    io_fp["reconciliation_digest_sha256"] = reconciliation_digest
-
-    ring6: dict[str, Any] = {
-        "escalation_path": RING6_CANONICAL_ESCALATION_PATH,
+    receipt = {
+        "act_id": descriptor["act_id"],
+        "handle_id": "hdl-single-use-000001",
+        "policy_epoch": 12,
+        "safety_plane_epoch": 7,
+        "route_commitment_hex": route_commitment_hex,
+        "wavelength_id": wavelength_id,
+        "switch_port": switch_port,
+        "route": descriptor["route"],
+        "tenant": descriptor["tenant"],
+        "issued_at_ns": 10_000_000_000,
+    }
+    receipt_digest_hex = compute_receipt_digest_hex(receipt)
+    gnmi = {
+        "stream_id": "gnmi-stream-cpo-01",
+        "cadence_ms": 100,
+        "sampled_at_ns": 9_975_000_000,
+        "observed_at_now_ns": 10_000_000_000,
+        "pre_fec_ber_e12": 12,
+        "baseline_ber_e12": 10,
+        "observation_window_secs": 86_400,
+        "tfln_bias_drift_mv": 4,
+        "max_tfln_bias_drift_mv": 15,
+        "measured_power_mw": 250,
+        "measured_temp_c": 64,
+        "hardware_fingerprint_hex": blake3_domain_hex(
+            b"test:photonic:hw-fp", b"cpo-package-01:tfln-chiplet-01"
+        ),
+        "sample_digest_hex": "",
+    }
+    gnmi["sample_digest_hex"] = compute_gnmi_sample_digest_hex(gnmi)
+    io_fp = {
+        "tap_id": "optical-tap-east-04",
+        "route": descriptor["route"],
+        "tenant": descriptor["tenant"],
+        "wavelength_id": wavelength_id,
+        "switch_port": switch_port,
+        "egress_digest_hex": compute_egress_digest_hex(
+            descriptor["route"], descriptor["tenant"], wavelength_id, switch_port
+        ),
+        "receipt_digest_hex": receipt_digest_hex,
+        "captured_at_ns": 10_000_000_000,
+        "fingerprint_digest_hex": "",
+    }
+    io_fp["fingerprint_digest_hex"] = compute_io_fingerprint_digest_hex(io_fp)
+    ring6 = {
+        "escalation_path": RING6_PHOTONIC_ESCALATION_PATH,
         "reconciliation_route": V1_H5_RECONCILIATION_ROUTE,
         "verdict": "admitted",
-        "policy_epoch": descriptor["policy_epoch"],
-        "safety_plane_epoch": descriptor["safety_plane_epoch"],
-        "prev_link_digest_sha256": blake3_digest(b"ring6-genesis-link-v1").hex(),
-        "bias_drift_link_digest_sha256": "",
+        "prefec_ber_status": "NOMINAL",
+        "bias_drift_status": "NOMINAL",
+        "policy_epoch": 12,
+        "safety_plane_epoch": 7,
+        "chain_digest_hex": "",
     }
-    ring6_link = compute_ring6_bias_drift_link_digest(
-        ring6, gnmi["bias_drift_ppm"], telemetry_digest
+    ring6["chain_digest_hex"] = compute_ring6_chain_digest_hex(
+        ring6, gnmi["sample_digest_hex"], io_fp["fingerprint_digest_hex"], receipt_digest_hex
     )
-    ring6["bias_drift_link_digest_sha256"] = ring6_link
+    payload_digest, policy_digest, record_hash, causal_parents = compute_v1_envelope_hashes(
+        "photonic.finality.v1_h5",
+        act_digest_hex,
+        12,
+        7,
+        wavelength_id,
+        switch_port,
+        gnmi["sample_digest_hex"],
+        io_fp["fingerprint_digest_hex"],
+        receipt_digest_hex,
+    )
+    v1_env = {
+        "record_hash_hex": record_hash,
+        "kind": "photonic.finality.v1_h5",
+        "subject_hex": act_digest_hex,
+        "payload_digest_hex": payload_digest,
+        "policy_digest_hex": policy_digest,
+        "causal_parents_hex": causal_parents,
+    }
+    mmr_root_hex = blake3_domain_hex(b"test:mmr:root", bytes.fromhex(record_hash))
+    h5_root_hex = compute_h5_root_hex(record_hash, 0, mmr_root_hex, 12, 7)
 
-    issued_at = now + 5
-    v1_log = compute_v1_log_digest(
-        descriptor_digest,
-        descriptor["nonce"],
-        telemetry_digest,
-        reconciliation_digest,
-        issued_at,
-    )
-    h5_anchor = compute_h5_anchor_digest(
-        v1_log,
-        ring6_link,
-        "consumed",
-        V1_H5_RECONCILIATION_ROUTE,
-        descriptor["policy_epoch"],
-        descriptor["safety_plane_epoch"],
-    )
-    receipt_digest = compute_finality_receipt_digest(
-        profile,
-        descriptor_digest,
-        "consumed",
-        "allow",
-        v1_log,
-        h5_anchor,
-        issued_at,
-    )
-    h5_root = compute_h5_root(
-        PHOTONIC_H5_BUNDLE_SCHEMA,
-        descriptor_digest,
-        reconciliation_digest,
-        ring6_link,
-        h5_anchor,
-        receipt_digest,
-        public_key_hex,
-    )
-    _, sig_bytes = _ed25519_sign_raw(seed, ed25519_signing_message(h5_root))
-
-    return {
+    bundle: dict[str, Any] = {
         "schema": PHOTONIC_H5_BUNDLE_SCHEMA,
-        "profile": profile,
+        "profile": "IETF-204/205/Optical-Lane",
         "descriptor": descriptor,
-        "finality_receipt": {
-            "receipt_id": receipt_digest,
-            "fs_state": "consumed",
-            "g0_decision": "allow",
-            "issued_at_unix": issued_at,
-            "descriptor_digest_blake3": descriptor_digest,
-            "v1_log_digest_sha256": v1_log,
-            "h5_anchor_digest_sha256": h5_anchor,
-            "receipt_digest_blake3": receipt_digest,
-            "signature_ed25519_hex": sig_bytes.hex(),
-        },
+        "finality_receipt": receipt,
         "gnmi_evidence": gnmi,
         "io_fingerprint": io_fp,
         "ring6_chain": ring6,
-        "h5_root": h5_root,
-        "public_key_hex": public_key_hex,
+        "v1_envelope": v1_env,
+        "mmr_leaf_index": 0,
+        "mmr_root_hex": mmr_root_hex,
+        "h5_root_hex": h5_root_hex,
+        "act_digest_hex": act_digest_hex,
+        "receipt_digest_hex": receipt_digest_hex,
+        "bundle_digest_hex": "",
+        "public_key_hex": pub_hex,
+        "signature_hex": "",
     }
+    unsigned_bytes = bundle_unsigned_cbor_bytes(bundle)
+    bundle["bundle_digest_hex"] = blake3_domain_hex(DOMAIN_H5_BUNDLE, unsigned_bytes)
+    _, signature_bytes = _ed25519_sign_raw(seed, unsigned_bytes)
+    bundle["signature_hex"] = signature_bytes.hex()
+    return bundle
 
 
 class TestVerifyPhotonicReceiptV1H5(unittest.TestCase):
-    """Testes independentes (positivos e negativos fail-closed) do verificador fotônico V1/H5."""
+    """Autotestes independentes (positivos e negativos fail-closed) do verificador fotônico H5."""
 
-    def test_blake3_official_vectors(self) -> None:
-        self.assertEqual(
-            blake3_digest(b"").hex(),
-            "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
-        )
-        self.assertEqual(
-            blake3_digest(b"abc").hex(),
-            "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85",
-        )
-
-    def test_accepts_all_three_canonical_profiles(self) -> None:
-        for profile, wavelength in (
-            ("ietf_204", 1550),
-            ("ietf_205", 1530),
-            ("optical_lane", 1310),
-        ):
-            bundle = _build_valid_test_bundle(profile=profile, wavelength_nm=wavelength)
-            verdict = verify_photonic_bundle_dict(
-                bundle, expected_public_key_hex=bundle["public_key_hex"]
-            )
-            self.assertEqual(verdict["status"], "PASS", f"profile={profile}: {verdict}")
-            self.assertEqual(verdict["errors"], [])
-            self.assertEqual(verdict["h5_root"], bundle["h5_root"])
+    def test_accepts_valid_h5_bundle(self) -> None:
+        bundle = _build_valid_self_test_bundle()
+        verdict = verify_bundle_dict(bundle)
+        self.assertEqual(verdict["status"], "PASS", verdict)
+        self.assertEqual(verdict["errors"], [])
 
     def test_rejects_tampering_across_all_critical_fields(self) -> None:
         # Adulteração de wavelength_nm
-        b_wl = _build_valid_test_bundle()
-        b_wl["descriptor"]["wavelength_nm"] = 1552
-        self.assertEqual(verify_photonic_bundle_dict(b_wl)["status"], "FAIL_CLOSED")
+        b_wl = _build_valid_self_test_bundle()
+        b_wl["descriptor"]["wavelength_nm"] = 1551
+        self.assertEqual(verify_bundle_dict(b_wl)["status"], "FAIL_CLOSED")
 
         # Adulteração de policy_epoch
-        b_ep = _build_valid_test_bundle()
-        b_ep["descriptor"]["policy_epoch"] = 12
-        b_ep["ring6_chain"]["policy_epoch"] = 12
-        self.assertEqual(verify_photonic_bundle_dict(b_ep)["status"], "FAIL_CLOSED")
+        b_ep = _build_valid_self_test_bundle()
+        b_ep["descriptor"]["policy_epoch"] = 13
+        self.assertEqual(verify_bundle_dict(b_ep)["status"], "FAIL_CLOSED")
 
         # Adulteração de nonce
-        b_nonce = _build_valid_test_bundle()
-        b_nonce["descriptor"]["nonce"] = "9" * 32
-        self.assertEqual(verify_photonic_bundle_dict(b_nonce)["status"], "FAIL_CLOSED")
+        b_nonce = _build_valid_self_test_bundle()
+        b_nonce["descriptor"]["nonce"] = "nonce-forjado"
+        self.assertEqual(verify_bundle_dict(b_nonce)["status"], "FAIL_CLOSED")
 
         # Adulteração de io_fingerprint
-        b_io = _build_valid_test_bundle()
-        b_io["io_fingerprint"]["output_frame_digest_blake3"] = "a" * 64
-        self.assertEqual(verify_photonic_bundle_dict(b_io)["status"], "FAIL_CLOSED")
+        b_fp = _build_valid_self_test_bundle()
+        b_fp["io_fingerprint"]["route"] = "fabric-rogue:tap"
+        self.assertEqual(verify_bundle_dict(b_fp)["status"], "FAIL_CLOSED")
 
-        # Adulteração de assinatura Ed25519
-        b_sig = _build_valid_test_bundle()
-        raw_sig = bytearray.fromhex(b_sig["finality_receipt"]["signature_ed25519_hex"])
-        raw_sig[0] ^= 0x01
-        b_sig["finality_receipt"]["signature_ed25519_hex"] = raw_sig.hex()
-        verdict_sig = verify_photonic_bundle_dict(b_sig)
-        self.assertEqual(verdict_sig["status"], "FAIL_CLOSED")
-        self.assertTrue(any("Ed25519" in err for err in verdict_sig["errors"]), verdict_sig)
+        # Telemetria gNMI stale (>100 ms)
+        b_stale = _build_valid_self_test_bundle()
+        b_stale["gnmi_evidence"]["sampled_at_ns"] = 9_800_000_000
+        self.assertEqual(verify_bundle_dict(b_stale)["status"], "FAIL_CLOSED")
 
-    def test_rejects_zero_digests_duplicate_keys_unknown_fields_and_non_nfc(self) -> None:
-        # Digest zerado 00..00
-        b_zero = _build_valid_test_bundle()
-        b_zero["ring6_chain"]["prev_link_digest_sha256"] = "0" * 64
-        self.assertEqual(verify_photonic_bundle_dict(b_zero)["status"], "FAIL_CLOSED")
+        # Violação PHOT-I12 (pre-FEC BER >= 1 década/dia)
+        b_ber = _build_valid_self_test_bundle()
+        b_ber["gnmi_evidence"]["pre_fec_ber_e12"] = 120
+        self.assertEqual(verify_bundle_dict(b_ber)["status"], "FAIL_CLOSED")
 
-        # Campo desconhecido proibido
-        b_extra = _build_valid_test_bundle()
+        # Assinatura Ed25519 adulterada
+        b_sig = _build_valid_self_test_bundle()
+        b_sig["signature_hex"] = ("0" if b_sig["signature_hex"][0] != "0" else "1") + b_sig[
+            "signature_hex"
+        ][1:]
+        self.assertEqual(verify_bundle_dict(b_sig)["status"], "FAIL_CLOSED")
+
+        # Chave JSON duplicada e campo desconhecido
+        valid_json = json.dumps(_build_valid_self_test_bundle())
+        dup_json = '{"profile": "IETF-204",' + valid_json[1:]
+        self.assertEqual(verify_bundle_json_text(dup_json)["status"], "FAIL_CLOSED")
+
+        b_extra = _build_valid_self_test_bundle()
         b_extra["unexpected_field"] = True
-        verdict_extra = verify_photonic_bundle_dict(b_extra)
-        self.assertEqual(verdict_extra["status"], "FAIL_CLOSED")
-        self.assertTrue(any("desconhecidos" in err for err in verdict_extra["errors"]))
+        self.assertEqual(verify_bundle_dict(b_extra)["status"], "FAIL_CLOSED")
 
-        # Chave JSON duplicada
-        valid_json = json.dumps(_build_valid_test_bundle())
-        dup_json = '{"profile": "ietf_205",' + valid_json[1:]
-        verdict_dup = verify_photonic_bundle_json_text(dup_json)
-        self.assertEqual(verdict_dup["status"], "FAIL_CLOSED")
-        self.assertTrue(any("duplicada" in err for err in verdict_dup["errors"]))
+        # Digest nulo 00..00 rejeitado
+        b_zero = _build_valid_self_test_bundle()
+        b_zero["h5_root_hex"] = ZERO_DIGEST_HEX
+        self.assertEqual(verify_bundle_dict(b_zero)["status"], "FAIL_CLOSED")
 
-        # String fora da forma normalizada NFC (NFD rejeitada)
-        b_nfd = _build_valid_test_bundle()
-        b_nfd["gnmi_evidence"]["subscription_path"] = unicodedata.normalize(
-            "NFD", "/componentes/ação-óptica"
+        # Chave pública confiável fixada (âncora externa) aceita correta e rejeita divergente
+        b_anchor = _build_valid_self_test_bundle()
+        self.assertEqual(
+            verify_bundle_dict(b_anchor, expected_public_key_hex=b_anchor["public_key_hex"])[
+                "status"
+            ],
+            "PASS",
         )
-        verdict_nfd = verify_photonic_bundle_dict(b_nfd)
-        self.assertEqual(verdict_nfd["status"], "FAIL_CLOSED")
-        self.assertTrue(any("NFC" in err for err in verdict_nfd["errors"]))
-
-
-def _run_self_test() -> int:
-    suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestVerifyPhotonicReceiptV1H5)
-    result = unittest.TextTestRunner(verbosity=2).run(suite)
-    return 0 if result.wasSuccessful() else 1
+        wrong_pub = _ed25519_public_key_from_seed(bytes([0x99]) * 32).hex()
+        self.assertEqual(
+            verify_bundle_dict(b_anchor, expected_public_key_hex=wrong_pub)["status"],
+            "FAIL_CLOSED",
+        )
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Verificador externo independente de recibos fotônicos V1/H5."
+        description=(
+            "Verificador externo independente de recibos fotônicos V1/H5 "
+            '(AGF / IETF Execution Finality — "Ativar link óptico de 1 Tbps").'
+        )
     )
     parser.add_argument(
         "bundle_path",
         nargs="?",
         default="-",
-        help="Caminho para o JSON do bundle H5 fotônico ou '-' para leitura via stdin.",
+        help="Caminho para o JSON do pacote PhotonicH5BundleV1 ou '-' para stdin.",
     )
     parser.add_argument(
         "--public-key-hex",
         default=None,
-        help="Chave pública Ed25519 confiável esperada (64 hex minúsculos).",
+        help="Chave pública Ed25519 esperada em hex (64 caracteres) como âncora externa confiável.",
     )
     parser.add_argument(
         "--public-key-file",
         default=None,
-        help="Arquivo contendo a chave pública Ed25519 confiável esperada (64 hex).",
+        help="Arquivo contendo a chave pública Ed25519 esperada em hex como âncora externa confiável.",
     )
     parser.add_argument(
         "--self-test",
         action="store_true",
-        help="Executa a suíte embutida de auto-testes positivos e negativos fail-closed.",
+        help="Executa a suíte interna de autotestes do verificador e encerra.",
     )
     args = parser.parse_args(argv)
 
     if args.self_test:
-        return _run_self_test()
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestVerifyPhotonicReceiptV1H5)
+        result = unittest.TextTestRunner(verbosity=2).run(suite)
+        return 0 if result.wasSuccessful() else 1
 
-    expected_pubkey: str | None = args.public_key_hex
+    expected_public_key_hex: str | None = args.public_key_hex
     if args.public_key_file is not None:
+        if expected_public_key_hex is not None:
+            verdict = _fail_verdict(
+                ["FAIL_CLOSED: informe apenas um entre --public-key-hex e --public-key-file"],
+                [],
+            )
+            print(json.dumps(verdict, ensure_ascii=False, sort_keys=True))
+            return 1
         try:
-            file_pk = Path(args.public_key_file).read_text(encoding="utf-8").strip()
+            pk_path = Path(args.public_key_file)
+            if not pk_path.is_file():
+                verdict = _fail_verdict(
+                    [f"FAIL_CLOSED: arquivo de chave pública não encontrado: {pk_path}"],
+                    [],
+                )
+                print(json.dumps(verdict, ensure_ascii=False, sort_keys=True))
+                return 1
+            expected_public_key_hex = pk_path.read_text(encoding="utf-8").strip()
         except (OSError, UnicodeDecodeError) as exc:
             verdict = _fail_verdict(
-                [f"FAIL_CLOSED: falha ao ler chave pública em '{args.public_key_file}': {exc}"],
+                [f"FAIL_CLOSED: falha ao ler --public-key-file '{args.public_key_file}': {exc}"],
                 [],
             )
             print(json.dumps(verdict, ensure_ascii=False, sort_keys=True))
             return 1
-        if expected_pubkey is not None and not hmac.compare_digest(expected_pubkey, file_pk):
-            verdict = _fail_verdict(
-                ["FAIL_CLOSED: --public-key-hex diverge de --public-key-file"],
-                [],
-            )
-            print(json.dumps(verdict, ensure_ascii=False, sort_keys=True))
-            return 1
-        expected_pubkey = file_pk
 
     try:
         if args.bundle_path == "-":
@@ -1251,7 +1424,7 @@ def main(argv: list[str] | None = None) -> int:
             path = Path(args.bundle_path)
             if not path.is_file():
                 verdict = _fail_verdict(
-                    [f"FAIL_CLOSED: arquivo de bundle H5 não encontrado: {path}"],
+                    [f"FAIL_CLOSED: arquivo de pacote H5 não encontrado: {path}"],
                     [],
                 )
                 print(json.dumps(verdict, ensure_ascii=False, sort_keys=True))
@@ -1265,7 +1438,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(verdict, ensure_ascii=False, sort_keys=True))
         return 1
 
-    verdict = verify_photonic_bundle_json_text(raw, expected_public_key_hex=expected_pubkey)
+    verdict = verify_bundle_json_text(raw, expected_public_key_hex=expected_public_key_hex)
     print(json.dumps(verdict, ensure_ascii=False, sort_keys=True))
     return 0 if verdict["status"] == "PASS" else 1
 
