@@ -891,3 +891,159 @@ async fn http_cross_encoder_reuses_pooled_connection_without_blocking_tokio() {
 
     server.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reqwest_cross_encoder_propagates_w3c_traceparent_across_runtime() {
+    use arkhe_ask::providers::invariant::ReqwestCrossEncoderTransport;
+    use arkhe_rag::retrieval::{
+        CrossEncoderDocument, CrossEncoderRequest, CrossEncoderResponse, CrossEncoderScoredDoc,
+        CrossEncoderTransport,
+    };
+    use axum::{http::HeaderMap, routing::post, Json, Router};
+    use opentelemetry::{global, trace::TracerProvider as _};
+    use opentelemetry_sdk::propagation::TraceContextPropagator;
+    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tracing::instrument::WithSubscriber;
+    use tracing::Instrument;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    global::set_text_map_propagator(TraceContextPropagator::new());
+    let span_exporter = InMemorySpanExporter::default();
+    let tracer_provider = SdkTracerProvider::builder()
+        .with_simple_exporter(span_exporter)
+        .build();
+    let subscriber = tracing_subscriber::registry()
+        .with(tracing_opentelemetry::layer().with_tracer(tracer_provider.tracer("cross-encoder")));
+
+    let expected_trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let expected_tracestate = "arkhe=cross-encoder-w3c";
+
+    type CapturedW3cHeaders = Arc<Mutex<Vec<(Option<String>, Option<String>)>>>;
+    let captured_headers: CapturedW3cHeaders = Arc::new(Mutex::new(Vec::new()));
+    let captured_state = Arc::clone(&captured_headers);
+
+    let app = Router::new().route(
+        "/score",
+        post(
+            move |headers: HeaderMap, Json(req): Json<CrossEncoderRequest>| {
+                let captured = Arc::clone(&captured_state);
+                async move {
+                    let tp = headers
+                        .get("traceparent")
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToOwned::to_owned);
+                    let ts = headers
+                        .get("tracestate")
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToOwned::to_owned);
+                    captured.lock().unwrap().push((tp, ts));
+                    let results = req
+                        .documents
+                        .into_iter()
+                        .map(|doc| CrossEncoderScoredDoc {
+                            id: doc.id,
+                            score: 0.95,
+                        })
+                        .collect();
+                    Json(CrossEncoderResponse { results })
+                }
+            },
+        ),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let endpoint = format!("http://{addr}/score");
+    let transport = ReqwestCrossEncoderTransport::new_with_policy(
+        endpoint,
+        Duration::from_secs(5),
+        None,
+        true,
+    )
+    .unwrap();
+    let payload = CrossEncoderRequest {
+        query: "pagamentos exigem aprovação".to_string(),
+        documents: vec![CrossEncoderDocument {
+            id: "pay".to_string(),
+            text: "Pagamentos exigem aprovação humana.".to_string(),
+        }],
+    };
+
+    async {
+        let mut incoming = HashMap::new();
+        incoming.insert(
+            "traceparent".to_string(),
+            format!("00-{expected_trace_id}-00f067aa0ba902b7-01"),
+        );
+        incoming.insert("tracestate".to_string(), expected_tracestate.to_string());
+        let span = tracing::info_span!("ask.cross_encoder.w3c");
+        arkhe_telemetry::restore_parent(&span, &incoming);
+
+        // 1. Chamada assíncrona (score_async) dentro do span OTel ativo.
+        let async_resp = transport
+            .score_async(&payload)
+            .instrument(span.clone())
+            .await
+            .unwrap();
+        assert_eq!(async_resp.results.len(), 1);
+
+        // 2. Chamada síncrona cross-runtime (CrossEncoderTransport::score) dentro do mesmo span.
+        let sync_resp = span.in_scope(|| transport.score(&payload)).unwrap();
+        assert_eq!(sync_resp.results.len(), 1);
+    }
+    .with_subscriber(subscriber)
+    .await;
+
+    server.abort();
+    tracer_provider.shutdown().unwrap();
+
+    let seen = captured_headers.lock().unwrap().clone();
+    assert_eq!(
+        seen.len(),
+        2,
+        "esperadas 2 requisições ao mock cross-encoder (score_async + score)"
+    );
+
+    for (idx, (label, (tp, ts))) in ["score_async", "score"]
+        .into_iter()
+        .zip(seen.into_iter())
+        .enumerate()
+    {
+        let traceparent = tp.unwrap_or_else(|| {
+            panic!("chamada #{idx} ({label}) deve enviar cabeçalho W3C traceparent")
+        });
+        let parts: Vec<&str> = traceparent.split('-').collect();
+        assert_eq!(
+            parts.len(),
+            4,
+            "traceparent inválido em {label}: {traceparent}"
+        );
+        assert_eq!(parts[0], "00", "versão W3C inesperada em {label}");
+        assert_eq!(
+            parts[1], expected_trace_id,
+            "trace_id divergente em {label}: {traceparent}"
+        );
+        assert_eq!(parts[2].len(), 16, "span_id inválido em {label}");
+        assert_ne!(
+            parts[2], "0000000000000000",
+            "span_id zerado em {label}: {traceparent}"
+        );
+        assert!(
+            parts[2].chars().all(|c| c.is_ascii_hexdigit()),
+            "span_id não-hex em {label}: {traceparent}"
+        );
+        assert_eq!(parts[3].len(), 2, "trace-flags inválido em {label}");
+        assert_eq!(
+            ts.as_deref(),
+            Some(expected_tracestate),
+            "tracestate divergente em {label}"
+        );
+    }
+}

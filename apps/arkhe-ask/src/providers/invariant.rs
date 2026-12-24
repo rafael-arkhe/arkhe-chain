@@ -41,6 +41,7 @@ async fn send_cross_encoder_request(
     allow_loopback: bool,
     bearer_token: Option<&str>,
     request: &CrossEncoderRequest,
+    _w3c_headers: &[(&'static str, String)],
 ) -> Result<CrossEncoderResponse, String> {
     let validated = crate::validate_outbound_url(endpoint, allow_loopback)
         .map_err(|e| format!("ARKHE_RERANKER_URL rejeitada: {e}"))?;
@@ -161,6 +162,7 @@ impl ReqwestCrossEncoderTransport {
             self.allow_loopback,
             self.bearer_token.as_deref(),
             request,
+            &[],
         )
         .await
     }
@@ -182,6 +184,7 @@ impl CrossEncoderTransport for ReqwestCrossEncoderTransport {
                 allow_loopback,
                 bearer_token.as_deref(),
                 &payload,
+                &[],
             )
             .await;
             let _ = tx.send(result);
