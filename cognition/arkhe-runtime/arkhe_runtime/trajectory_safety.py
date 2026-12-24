@@ -222,7 +222,8 @@ class TrajectorySafetyEvaluator(Protocol):
 
         Implementações devem operar em modo fail-closed em caso de erro, estado
         ausente para `step_index > 0`, divergência de `plan_id`, violação de regra
-        composicional ou estouro de orçamento cumulativo de risco.
+        composicional (incluindo múltiplos estágios satisfeitos por um único passo
+        com tags combinadas) ou estouro de orçamento cumulativo de risco.
         """
         ...
 
@@ -282,7 +283,12 @@ _CANONICAL_TAG_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
 
 
 def infer_capability_tags(action: str, action_scope: str = "") -> tuple[str, ...]:
-    """Infere tags canônicas de capacidade a partir de `action` e `action_scope`."""
+    """Infere tags canônicas de capacidade a partir de `action` e `action_scope`.
+
+    Contrato TRAJ-G1: aplica normalização Unicode `NFKC` e remove caracteres
+    das categorias `Cf` e `Cc` (ex.: `U+200B`, `U+200D`, `U+FEFF`, controles
+    ASCII) antes da correspondência case-insensitive de padrões canônicos.
+    """
     haystack = f"{action} {action_scope}".strip().lower()
     if not haystack:
         return ()
