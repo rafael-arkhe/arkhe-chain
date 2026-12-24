@@ -378,7 +378,7 @@ pub struct ContainmentGate<R: PolicyResolver> {
     max_attestation_window_secs: i64,
     photonic_finality_sink: Option<Arc<dyn PhotonicFinalitySink>>,
     photonic_evidence_provider: Option<Arc<dyn PhotonicEvidenceProvider>>,
-    photonic_evidence_signer: Arc<ed25519_dalek::SigningKey>,
+    photonic_evidence_signer: Option<Arc<ed25519_dalek::SigningKey>>,
     photonic_mmr_frontier: Arc<Mutex<arkhe_verify_core::rbb::mmr::Frontier>>,
     photonic_evidence_records: Arc<Mutex<Vec<PhotonicEvidenceRecord>>>,
     consumed_photonic_handles: Arc<Mutex<HashSet<String>>>,
@@ -445,9 +445,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             max_attestation_window_secs: attestation::DEFAULT_ATTESTATION_WINDOW_SECS,
             photonic_finality_sink: None,
             photonic_evidence_provider: None,
-            photonic_evidence_signer: Arc::new(ed25519_dalek::SigningKey::from_bytes(
-                &[0x3Cu8; 32],
-            )),
+            photonic_evidence_signer: None,
             photonic_mmr_frontier: Arc::new(Mutex::new(
                 arkhe_verify_core::rbb::mmr::Frontier::default(),
             )),
@@ -582,13 +580,23 @@ impl<R: PolicyResolver> ContainmentGate<R> {
 
     /// Configura a chave de assinatura Ed25519 usada para selar registros `V1`/`H5` fotônicos.
     pub fn with_photonic_evidence_signer(mut self, signer: ed25519_dalek::SigningKey) -> Self {
-        self.photonic_evidence_signer = Arc::new(signer);
+        self.photonic_evidence_signer = Some(Arc::new(signer));
         self
     }
 
-    /// Retorna a chave pública Ed25519 (hex minúsculo de 64 chars) que assina a evidência fotônica `V1`/`H5`.
-    pub fn photonic_verifying_key_hex(&self) -> String {
-        hex::encode(self.photonic_evidence_signer.verifying_key().as_bytes())
+    /// Retorna a chave pública Ed25519 configurada para assinar evidências fotônicas `V1`/`H5`,
+    /// ou `None` quando o assinador ainda não foi explicitamente configurado.
+    pub fn photonic_evidence_verifying_key(&self) -> Option<ed25519_dalek::VerifyingKey> {
+        self.photonic_evidence_signer
+            .as_ref()
+            .map(|signer| signer.verifying_key())
+    }
+
+    /// Retorna a chave pública Ed25519 (hex minúsculo de 64 chars) que assina a evidência fotônica `V1`/`H5`,
+    /// ou `None` quando o assinador não está configurado.
+    pub fn photonic_verifying_key_hex(&self) -> Option<String> {
+        self.photonic_evidence_verifying_key()
+            .map(|vk| hex::encode(vk.as_bytes()))
     }
 
     /// Retorna os registros de evidência fotônica `V1`/`H5` gravados no `MmrLog` (`Frontier`).
@@ -628,6 +636,13 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         ring6_escalation_tier: Option<PhotonicDegradationTier>,
     ) -> Result<PhotonicEvidenceRecord, PhotonicFinalityError> {
         use ed25519_dalek::Signer as _;
+
+        let signer = self.photonic_evidence_signer.as_ref().ok_or_else(|| {
+            PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedInvalidReceipt,
+                "FAIL_CLOSED: assinador Ed25519 de evidência fotônica V1/H5 não configurado no ContainmentGate",
+            )
+        })?;
 
         let act_digest = act.digest();
         let sample_digest = gnmi_sample.digest();
@@ -717,7 +732,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         }));
         let h5_root = Digest32::blake3(PHOTONIC_H5_ANCHOR_DOMAIN, &h5_anchor_bytes);
 
-        let signature = self.photonic_evidence_signer.sign(&h5_anchor_bytes);
+        let signature = signer.sign(&h5_anchor_bytes);
         let record = PhotonicEvidenceRecord {
             envelope: v1_envelope,
             mmr_leaf_index,
@@ -727,7 +742,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             io_fingerprint: io_fingerprint.cloned(),
             ring6_escalation_tier,
             signature_hex: hex::encode(signature.to_bytes()),
-            public_key_hex: self.photonic_verifying_key_hex(),
+            public_key_hex: hex::encode(signer.verifying_key().as_bytes()),
         };
 
         let mut records = self.photonic_evidence_records.lock().map_err(|_| {
@@ -763,6 +778,14 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             ));
         };
         gnmi_sample.validate_freshness(envelope.now_ns)?;
+
+        // Passo 1-bis (fail-closed): exigir assinador Ed25519 explicitamente configurado antes de qualquer efetivação.
+        if self.photonic_evidence_signer.is_none() {
+            return Err(PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedInvalidReceipt,
+                "FAIL_CLOSED: assinador Ed25519 de evidência fotônica V1/H5 não configurado no ContainmentGate",
+            ));
+        }
 
         // Passo 2 (fail-closed): tripwire PHOT-I12 (pre-FEC BER trending >1 década/dia -> L2/L3).
         if let Some(tier) = gnmi_sample.evaluate_prefec_ber_tripwire() {
@@ -868,8 +891,15 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         act: &OpticalCandidateAct,
         envelope: &PhotonicPolicyEnvelope,
         governed: &PhotonicGovernedOutcome,
-    ) -> PhotonicH5BundleV1 {
+    ) -> Result<PhotonicH5BundleV1, PhotonicFinalityError> {
         use ed25519_dalek::Signer as _;
+
+        let signer = self.photonic_evidence_signer.as_ref().ok_or_else(|| {
+            PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedInvalidReceipt,
+                "FAIL_CLOSED: assinador Ed25519 de evidência fotônica V1/H5 não configurado para exportar pacote H5",
+            )
+        })?;
 
         let act_digest_hex = act.digest().to_hex();
         let receipt_digest_hex = governed.receipt.digest().to_hex();
@@ -979,14 +1009,14 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             act_digest_hex,
             receipt_digest_hex,
             bundle_digest_hex: String::new(),
-            public_key_hex: self.photonic_verifying_key_hex(),
+            public_key_hex: hex::encode(signer.verifying_key().as_bytes()),
             signature_hex: String::new(),
         };
         let canonical_bytes = bundle.canonical_bytes();
         bundle.bundle_digest_hex = bundle.compute_bundle_digest().to_hex();
-        let sig = self.photonic_evidence_signer.sign(&canonical_bytes);
+        let sig = signer.sign(&canonical_bytes);
         bundle.signature_hex = hex::encode(sig.to_bytes());
-        bundle
+        Ok(bundle)
     }
 
     /// Avalia e efetiva um [`OpticalCandidateAct`] passando pelo `ActionGate` (`ContainmentGate`),
@@ -1546,9 +1576,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             max_attestation_window_secs: attestation::DEFAULT_ATTESTATION_WINDOW_SECS,
             photonic_finality_sink: None,
             photonic_evidence_provider: None,
-            photonic_evidence_signer: Arc::new(ed25519_dalek::SigningKey::from_bytes(
-                &[0x3Cu8; 32],
-            )),
+            photonic_evidence_signer: None,
             photonic_mmr_frontier: Arc::new(Mutex::new(
                 arkhe_verify_core::rbb::mmr::Frontier::default(),
             )),
@@ -1589,9 +1617,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             max_attestation_window_secs: attestation::DEFAULT_ATTESTATION_WINDOW_SECS,
             photonic_finality_sink: None,
             photonic_evidence_provider: None,
-            photonic_evidence_signer: Arc::new(ed25519_dalek::SigningKey::from_bytes(
-                &[0x3Cu8; 32],
-            )),
+            photonic_evidence_signer: None,
             photonic_mmr_frontier: Arc::new(Mutex::new(
                 arkhe_verify_core::rbb::mmr::Frontier::default(),
             )),
