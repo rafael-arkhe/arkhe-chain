@@ -22,8 +22,8 @@ import {
   CopyButton,
   Empty,
   LoadingCards,
-  Notice,
   PageTitle,
+  QueryPanelState,
   SearchFilterField,
 } from './ui';
 
@@ -264,66 +264,50 @@ function DocumentListContent({ legal = false }: { legal?: boolean }) {
           </button>
         ) : null}
       </div>
-      {dashboard.isPending ? (
-        <LoadingCards />
-      ) : dashboard.error ? (
-        <Notice error>
-          <div
-            style={{
-              display: 'flex',
-              flexWrap: 'wrap',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 12,
-            }}
-          >
-            <span>{dashboard.error.message}</span>
-            <button
-              type="button"
-              className="button secondary"
-              disabled={dashboard.isFetching}
-              onClick={() => void dashboard.refetch()}
-            >
-              <RotateCcw size={16} aria-hidden="true" />
-              Tentar novamente
-            </button>
+      <QueryPanelState
+        isPending={dashboard.isPending}
+        isError={Boolean(dashboard.error)}
+        error={dashboard.error}
+        errorMessage="Não foi possível carregar a lista de documentos."
+        onRetry={() => void dashboard.refetch()}
+        retryDisabled={dashboard.isFetching}
+      >
+        {docs.length ? (
+          <div className="document-grid">
+            {docs.map(document => (
+              <DocumentCard key={document.id} document={document} />
+            ))}
           </div>
-        </Notice>
-      ) : docs.length ? (
-        <div className="document-grid">
-          {docs.map(document => (
-            <DocumentCard key={document.id} document={document} />
-          ))}
-        </div>
-      ) : (
-        <Empty
-          title={
-            hasActiveFilters
-              ? 'Nenhum documento com estes filtros'
-              : 'Seu repositório está pronto para começar'
-          }
-        >
-          <p>
-            {hasActiveFilters
-              ? 'Ajuste a busca ou selecione outro estado ou departamento para continuar.'
-              : 'Crie uma minuta para iniciar o fluxo de revisão e assinaturas.'}
-          </p>
-          {hasActiveFilters ? (
-            <button
-              type="button"
-              className="button secondary"
-              onClick={handleClearFilters}
-            >
-              Limpar filtros
-            </button>
-          ) : user.data?.role === 'author' ? (
-            <Link className="button" href="/documentos/novo">
-              <Plus size={16} aria-hidden="true" />
-              Criar primeira minuta
-            </Link>
-          ) : null}
-        </Empty>
-      )}
+        ) : (
+          <Empty
+            title={
+              hasActiveFilters
+                ? 'Nenhum documento com estes filtros'
+                : 'Seu repositório está pronto para começar'
+            }
+          >
+            <p>
+              {hasActiveFilters
+                ? 'Ajuste a busca ou selecione outro estado ou departamento para continuar.'
+                : 'Crie uma minuta para iniciar o fluxo de revisão e assinaturas.'}
+            </p>
+            {hasActiveFilters ? (
+              <button
+                type="button"
+                className="button secondary"
+                onClick={handleClearFilters}
+              >
+                Limpar filtros
+              </button>
+            ) : user.data?.role === 'author' ? (
+              <Link className="button" href="/documentos/novo">
+                <Plus size={16} aria-hidden="true" />
+                Criar primeira minuta
+              </Link>
+            ) : null}
+          </Empty>
+        )}
+      </QueryPanelState>
     </>
   );
 }
