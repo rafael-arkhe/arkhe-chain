@@ -1,10 +1,11 @@
 import hmac
+import unicodedata
 from collections.abc import Sequence
 
 from . import contract as _contract
 from .contract import (
-    AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED,
     AACA_EPISTEMIC_STATES,
+    AACA_FORMAL_PROOF_REQUIRED_STATES,
     ACAL_PROVENANCE_HARDWARE_ATTESTED,
     ACAL_PROVENANCE_IN_MEMORY_SIMULATION,
     ACAL_PROVENANCE_VALUES,
@@ -128,9 +129,11 @@ def _evaluate_aaca_fields(att: Attestation) -> GateDecision:
     """
     Valida campos AACA opcionais em modo fail-closed preservando retrocompatibilidade v1/v2.
 
-    Bloqueia `aaca_epistemic_state="FORMALLY_VERIFIED"` sem `aaca_formal_proof_digest`
-    hexadecimal de 64 caracteres não-zero, sem `aaca_formal_proof_property_id` não vazio
-    ou com `aaca_formal_proof_artifact_hash != att.artifact_hash`.
+    Bloqueia estados em `AACA_FORMAL_PROOF_REQUIRED_STATES` (`FORMALLY_VERIFIED` e
+    `PRODUCTION_CONTAINED`) sem `aaca_formal_proof_digest` hexadecimal de 64 caracteres
+    não-zero, sem `aaca_formal_proof_property_id` não vazio normalizado em Unicode NFC ou
+    sem `aaca_formal_proof_artifact_hash` hexadecimal de 64 caracteres não-zero igual a
+    `att.artifact_hash`.
     """
     if (
         att.aaca_epistemic_state is None
@@ -168,17 +171,19 @@ def _evaluate_aaca_fields(att: Attestation) -> GateDecision:
                 False,
                 "FAIL_CLOSED: aaca_formal_proof_property_id vazio ou inválido",
             )
-
-    if att.aaca_formal_proof_artifact_hash is not None:
-        if (
-            not isinstance(att.aaca_formal_proof_artifact_hash, str)
-            or not att.aaca_formal_proof_artifact_hash
-            or att.aaca_formal_proof_artifact_hash != att.aaca_formal_proof_artifact_hash.strip()
-        ):
+        if not unicodedata.is_normalized("NFC", att.aaca_formal_proof_property_id):
             return GateDecision(
                 False,
-                "FAIL_CLOSED: aaca_formal_proof_artifact_hash vazio ou inválido",
+                "FAIL_CLOSED: aaca_formal_proof_property_id deve estar normalizado em Unicode NFC",
             )
+
+    if att.aaca_formal_proof_artifact_hash is not None:
+        artifact_hash_ok, artifact_hash_err = _validate_hex_digest(
+            att.aaca_formal_proof_artifact_hash,
+            "aaca_formal_proof_artifact_hash",
+        )
+        if not artifact_hash_ok:
+            return GateDecision(False, f"FAIL_CLOSED: {artifact_hash_err}")
         if not hmac.compare_digest(att.aaca_formal_proof_artifact_hash, att.artifact_hash):
             return GateDecision(
                 False,
@@ -186,25 +191,26 @@ def _evaluate_aaca_fields(att: Attestation) -> GateDecision:
                 "aaca_formal_proof_artifact_hash diverge de artifact_hash",
             )
 
-    if att.aaca_epistemic_state == AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED:
+    if att.aaca_epistemic_state in AACA_FORMAL_PROOF_REQUIRED_STATES:
+        state = att.aaca_epistemic_state
         if att.aaca_formal_proof_digest is None:
             return GateDecision(
                 False,
                 "FAIL_CLOSED: REJECTED_UNLABELED_CLAIM — "
-                "aaca_epistemic_state=FORMALLY_VERIFIED exige aaca_formal_proof_digest válido",
+                f"aaca_epistemic_state={state} exige aaca_formal_proof_digest válido",
             )
         if att.aaca_formal_proof_property_id is None:
             return GateDecision(
                 False,
                 "FAIL_CLOSED: REJECTED_UNSCOPED_PROOF — "
-                "aaca_epistemic_state=FORMALLY_VERIFIED exige "
+                f"aaca_epistemic_state={state} exige "
                 "aaca_formal_proof_property_id não vazio",
             )
         if att.aaca_formal_proof_artifact_hash is None:
             return GateDecision(
                 False,
                 "FAIL_CLOSED: REJECTED_UNSCOPED_PROOF — "
-                "aaca_epistemic_state=FORMALLY_VERIFIED exige "
+                f"aaca_epistemic_state={state} exige "
                 "aaca_formal_proof_artifact_hash igual a artifact_hash",
             )
 
