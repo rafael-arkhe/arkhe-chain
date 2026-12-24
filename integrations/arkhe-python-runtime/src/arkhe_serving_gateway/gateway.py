@@ -5,17 +5,19 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import decimal
 import hashlib
 import hmac
 import importlib
 import json
+import math
 import re
 import struct
 import time
 import unicodedata
 import uuid
 from collections import deque
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -113,9 +115,97 @@ _ALLOWED_ASK_PROOF_KEYS: frozenset[str] = frozenset(
 )
 
 
+_JCS_MAX_SAFE_INT = 9_007_199_254_740_991
+
+
+def _jcs_normalize_utf8_nfc(text: str) -> str:
+    """Valida UTF-8 estrito e normaliza string em Unicode NFC (`UTF-8 -> NFC -> JCS`)."""
+    try:
+        text.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise ValueError(
+            f"FAIL_CLOSED: string inválida em UTF-8 proibida em JCS (RFC 8785): {text!r}"
+        ) from exc
+    return unicodedata.normalize("NFC", text)
+
+
+def _jcs_encode_number(value: int | float) -> str:
+    """Serializa número JSON segundo ECMAScript `Number::toString` (RFC 8785 §3.2.2.3)."""
+    if isinstance(value, bool):
+        raise ValueError(f"FAIL_CLOSED: booleano não é número JCS válido: {value!r}")
+    if isinstance(value, int):
+        if abs(value) > _JCS_MAX_SAFE_INT:
+            raise ValueError(
+                f"FAIL_CLOSED: inteiro fora da faixa segura IEEE-754 (±{_JCS_MAX_SAFE_INT}) em JCS: {value!r}"
+            )
+        return str(value)
+    if not math.isfinite(value):
+        raise ValueError(
+            f"FAIL_CLOSED: valor numérico não finito (NaN/Inf) proibido em JCS (RFC 8785): {value!r}"
+        )
+    if value == 0.0:
+        return "0"
+    sign = "-" if value < 0.0 else ""
+    _, digit_tuple, exp = decimal.Decimal(repr(abs(value))).as_tuple()
+    if not isinstance(exp, int):
+        raise ValueError(
+            f"FAIL_CLOSED: valor numérico não finito proibido em JCS (RFC 8785): {value!r}"
+        )
+    raw_digits = "".join(str(d) for d in digit_tuple)
+    digits = raw_digits.rstrip("0")
+    exp += len(raw_digits) - len(digits)
+    k = len(digits)
+    n = k + exp
+    if k <= n <= 21:
+        return sign + digits + ("0" * (n - k))
+    if 0 < n <= 21:
+        return sign + digits[:n] + "." + digits[n:]
+    if -6 < n <= 0:
+        return sign + "0." + ("0" * (-n)) + digits
+    e = n - 1
+    mantissa = digits if k == 1 else f"{digits[0]}.{digits[1:]}"
+    return f"{sign}{mantissa}e{'+' if e > 0 else '-'}{abs(e)}"
+
+
+def _jcs_encode_value(value: Any) -> str:
+    """Serializa valor JSON sob disciplina `UTF-8 -> NFC -> JCS` (RFC 8785) com `allow_nan=False`."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, Enum):
+        return _jcs_encode_value(value.value)
+    if isinstance(value, (int, float)):
+        return _jcs_encode_number(value)
+    if isinstance(value, str):
+        return json.dumps(_jcs_normalize_utf8_nfc(value), ensure_ascii=False, allow_nan=False)
+    if isinstance(value, (list, tuple)):
+        return "[" + ",".join(_jcs_encode_value(item) for item in value) + "]"
+    if isinstance(value, Mapping):
+        normalized_items: dict[str, Any] = {}
+        for key, item_value in value.items():
+            if not isinstance(key, str):
+                raise ValueError(f"FAIL_CLOSED: chave de objeto JCS deve ser string: {key!r}")
+            normalized_key = _jcs_normalize_utf8_nfc(key)
+            if normalized_key in normalized_items:
+                raise ValueError(
+                    f"FAIL_CLOSED: colisão de chaves após normalização NFC em JCS (RFC 8785): {normalized_key!r}"
+                )
+            normalized_items[normalized_key] = item_value
+        sorted_keys = sorted(normalized_items, key=lambda k: k.encode("utf-16-be"))
+        members = [
+            f"{json.dumps(k, ensure_ascii=False, allow_nan=False)}:{_jcs_encode_value(normalized_items[k])}"
+            for k in sorted_keys
+        ]
+        return "{" + ",".join(members) + "}"
+    raise ValueError(
+        f"FAIL_CLOSED: tipo não suportado para serialização JCS (RFC 8785): {type(value).__name__}"
+    )
+
+
 def _jcs_canonical_bytes(payload: Any) -> bytes:
     """Serializa payload em bytes UTF-8 canônicos sob disciplina `UTF-8 -> NFC -> JCS` (RFC 8785)."""
-    raise NotImplementedError("FAIL_CLOSED: _jcs_canonical_bytes ainda não implementado.")
+    return _jcs_encode_value(payload).encode("utf-8")
 
 
 _NEGATION_TOKENS = frozenset(
@@ -1204,6 +1294,16 @@ class ArkheAskCitationVerifier:
                     "Rótulo epistêmico auto-declarado pelo gate arkhe-ask rejeitado em modo fail-closed.",
                 )
 
+            if not (set(proof_raw.keys()) <= _ALLOWED_ASK_PROOF_KEYS):
+                unknown_keys = sorted(
+                    str(k) for k in set(proof_raw.keys()) - _ALLOWED_ASK_PROOF_KEYS
+                )
+                raise UpstreamServingError(
+                    "unknown_citation_proof_fields",
+                    "FAIL_CLOSED: chaves desconhecidas em citation_proof do gate arkhe-ask: "
+                    f"{', '.join(unknown_keys)}.",
+                )
+
             try:
                 raw_card_digest = proof_raw.get("algorithm_card_digest")
                 upstream_card_digest = (
@@ -1756,14 +1856,9 @@ class UpstreamInferenceProxy:
 
 
 def _compute_job_payload_sha256(job_request: AsyncInferenceJobRequest) -> str:
-    """Calcula SHA-256 canônico determinístico do payload do job (excluindo `idempotency_key`)."""
-    canonical_payload = job_request.model_dump(mode="json", exclude={"idempotency_key"})
-    encoded = json.dumps(
-        canonical_payload,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-    ).encode("utf-8")
+    """Calcula SHA-256 canônico determinístico (`UTF-8 -> NFC -> JCS`) do payload do job."""
+    canonical_payload = job_request.model_dump(mode="python", exclude={"idempotency_key"})
+    encoded = _jcs_canonical_bytes(canonical_payload)
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -2150,7 +2245,7 @@ class TtsAntiDeepfakeGate:
         tenant_id: str,
         turn_id: str,
     ) -> str:
-        payload = json.dumps(
+        payload = _jcs_canonical_bytes(
             {
                 "stage": "G0",
                 "voice": voice.strip(),
@@ -2158,10 +2253,8 @@ class TtsAntiDeepfakeGate:
                 "consent_scope": consent_scope.strip(),
                 "tenant_id": tenant_id.strip(),
                 "turn_id": turn_id.strip(),
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8")
+            }
+        )
         return hashlib.sha256(b"ARKHE:TTS:G0:CANDIDATE:v7\0" + payload).hexdigest()
 
     def _compute_gate_chain(
@@ -2437,7 +2530,7 @@ class TtsAntiDeepfakeGate:
     ) -> SyntheticProvenanceTag:
         """Anexa marcador de proveniência sintética C4/C2PA determinístico ao áudio TTS."""
         audio_sha256 = hashlib.sha256(audio_bytes).hexdigest()
-        manifest_payload = json.dumps(
+        manifest_payload = _jcs_canonical_bytes(
             {
                 "ring_stage": "C4",
                 "standard": "C2PA-v2.1",
@@ -2451,10 +2544,8 @@ class TtsAntiDeepfakeGate:
                 "receipt_digest": receipt_header.receipt_digest,
                 "policy_epoch": receipt_header.policy_epoch,
                 "safety_plane_epoch": receipt_header.safety_plane_epoch,
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8")
+            }
+        )
         c2pa_manifest_digest = hashlib.sha256(
             b"ARKHE:C4:C2PA:TTS:v7\0" + manifest_payload
         ).hexdigest()

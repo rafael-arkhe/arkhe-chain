@@ -4,6 +4,7 @@ use crate::lgpd_retention::{
     PiiSanitizer,
 };
 use async_trait::async_trait;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
@@ -12,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use unicode_normalization::UnicodeNormalization;
 
 /// Comprimento padrão máximo de sequência para modelos cross-encoder.
 pub const DEFAULT_RERANKER_MAX_SEQ_LEN: usize = 256;
@@ -1882,23 +1884,159 @@ pub struct RagEvalReport {
     pub derived_epistemic_state: RagEpistemicState,
 }
 
+fn write_jcs_string(s: &str, out: &mut Vec<u8>) {
+    let normalized: String = s.nfc().collect();
+    out.push(b'"');
+    for ch in normalized.chars() {
+        match ch {
+            '"' => out.extend_from_slice(b"\\\""),
+            '\\' => out.extend_from_slice(b"\\\\"),
+            '\u{8}' => out.extend_from_slice(b"\\b"),
+            '\u{9}' => out.extend_from_slice(b"\\t"),
+            '\u{a}' => out.extend_from_slice(b"\\n"),
+            '\u{c}' => out.extend_from_slice(b"\\f"),
+            '\u{d}' => out.extend_from_slice(b"\\r"),
+            c if (c as u32) < 0x20 => {
+                out.extend_from_slice(format!("\\u{:04x}", c as u32).as_bytes());
+            }
+            c => {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+    }
+    out.push(b'"');
+}
+
+fn write_jcs_number(n: &serde_json::Number, out: &mut Vec<u8>) -> Result<(), String> {
+    if let Some(i) = n.as_i64() {
+        out.extend_from_slice(i.to_string().as_bytes());
+        return Ok(());
+    }
+    if let Some(u) = n.as_u64() {
+        out.extend_from_slice(u.to_string().as_bytes());
+        return Ok(());
+    }
+    let f = n
+        .as_f64()
+        .ok_or_else(|| format!("FAIL_CLOSED: número JSON inválido em JCS: {n}"))?;
+    if !f.is_finite() {
+        return Err(format!(
+            "FAIL_CLOSED: número não finito (NaN/Inf) proibido em JCS: {f}"
+        ));
+    }
+    if f == 0.0 {
+        out.push(b'0');
+        return Ok(());
+    }
+    if f.fract() == 0.0 && f.abs() < 1e21 {
+        out.extend_from_slice(format!("{f:.0}").as_bytes());
+        return Ok(());
+    }
+    let formatted = serde_json::to_string(&f)
+        .map_err(|e| format!("FAIL_CLOSED: falha ao formatar float em JCS: {e}"))?;
+    out.extend_from_slice(formatted.as_bytes());
+    Ok(())
+}
+
+fn write_jcs_value(value: &serde_json::Value, out: &mut Vec<u8>) -> Result<(), String> {
+    match value {
+        serde_json::Value::Null => {
+            out.extend_from_slice(b"null");
+            Ok(())
+        }
+        serde_json::Value::Bool(true) => {
+            out.extend_from_slice(b"true");
+            Ok(())
+        }
+        serde_json::Value::Bool(false) => {
+            out.extend_from_slice(b"false");
+            Ok(())
+        }
+        serde_json::Value::Number(n) => write_jcs_number(n, out),
+        serde_json::Value::String(s) => {
+            write_jcs_string(s, out);
+            Ok(())
+        }
+        serde_json::Value::Array(items) => {
+            out.push(b'[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                write_jcs_value(item, out)?;
+            }
+            out.push(b']');
+            Ok(())
+        }
+        serde_json::Value::Object(map) => {
+            let mut normalized_entries: Vec<(String, &serde_json::Value)> =
+                Vec::with_capacity(map.len());
+            let mut seen_keys: BTreeSet<String> = BTreeSet::new();
+            for (key, val) in map {
+                let norm_key: String = key.nfc().collect();
+                if !seen_keys.insert(norm_key.clone()) {
+                    return Err(format!(
+                        "FAIL_CLOSED: colisão de chaves após normalização NFC em JCS: {norm_key:?}"
+                    ));
+                }
+                normalized_entries.push((norm_key, val));
+            }
+            normalized_entries.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
+            out.push(b'{');
+            for (idx, (key, val)) in normalized_entries.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                write_jcs_string(key, out);
+                out.push(b':');
+                write_jcs_value(val, out)?;
+            }
+            out.push(b'}');
+            Ok(())
+        }
+    }
+}
+
 /// Serializa um valor JSON em bytes UTF-8 canônicos sob disciplina `UTF-8 -> NFC -> JCS` (RFC 8785),
 /// rejeitando floats não finitos (`NaN`/`Inf`) e colisões de chaves após normalização NFC.
-pub fn canonical_jcs_bytes(_value: &serde_json::Value) -> Result<Vec<u8>, String> {
-    Err("FAIL_CLOSED: canonical_jcs_bytes ainda não implementado".into())
+pub fn canonical_jcs_bytes(value: &serde_json::Value) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    write_jcs_value(value, &mut out)?;
+    Ok(out)
 }
 
 /// Calcula o digest SHA-256 hexadecimal (64 chars minúsculos) sobre `UTF-8 -> NFC -> JCS` (RFC 8785).
 pub fn sha256_jcs_canonical(value: &serde_json::Value) -> Result<String, String> {
-    let _bytes = canonical_jcs_bytes(value)?;
-    Err("FAIL_CLOSED: sha256_jcs_canonical ainda não implementado".into())
+    let bytes = canonical_jcs_bytes(value)?;
+    Ok(hex::encode(Sha256::digest(&bytes)))
 }
 
 impl RagEvalReport {
     /// Emite o digest SHA-256 canônico (`UTF-8 -> NFC -> JCS`, RFC 8785) do relatório de avaliação,
     /// falhando fechado se qualquer métrica numérica for não finita (`NaN`/`Inf`).
     pub fn canonical_jcs_digest(&self) -> Result<String, String> {
-        Err("FAIL_CLOSED: RagEvalReport::canonical_jcs_digest ainda não implementado".into())
+        let metrics = [
+            ("recall_at_k", self.recall_at_k),
+            ("mrr", self.mrr),
+            ("ndcg", self.ndcg),
+            ("faithfulness_rate", self.faithfulness_rate),
+            ("ece", self.ece),
+            (
+                "conformal_coverage_under_shift",
+                self.conformal_coverage_under_shift,
+            ),
+        ];
+        for (name, val) in metrics {
+            if !val.is_finite() {
+                return Err(format!(
+                    "FAIL_CLOSED: métrica '{name}' não finita ({val}) proibida em canonical_jcs_digest"
+                ));
+            }
+        }
+        let value = serde_json::to_value(self)
+            .map_err(|e| format!("FAIL_CLOSED: erro ao serializar RagEvalReport: {e}"))?;
+        sha256_jcs_canonical(&value)
     }
 
     /// Verifica de forma fail-closed se todas as métricas são finitas e atendem

@@ -3233,7 +3233,7 @@ def test_gateway_job_and_tts_digests_enforce_nfc_jcs_and_reject_nan() -> None:
         TtsVoicePolicy,
     )
     from arkhe_serving_gateway.gateway import (
-        TtsAntiDeepfakeGovernor,
+        TtsAntiDeepfakeGate,
         _compute_job_payload_sha256,
         _jcs_canonical_bytes,
     )
@@ -3291,14 +3291,14 @@ def test_gateway_job_and_tts_digests_enforce_nfc_jcs_and_reject_nan() -> None:
             _compute_job_payload_sha256(bad_job)
 
     # 2) TTS G0 (_candidate_digest): equivalência NFC/NFD e rejeição fail-closed de NaN/Infinity.
-    g0_nfc = TtsAntiDeepfakeGovernor._candidate_digest(
+    g0_nfc = TtsAntiDeepfakeGate._candidate_digest(
         voice=f"voz-{nfc_text}",
         language="pt-BR",
         consent_scope=f"escopo-{nfc_text}",
         tenant_id=f"tenant-{nfc_text}",
         turn_id=f"turn-{nfc_text}",
     )
-    g0_nfd = TtsAntiDeepfakeGovernor._candidate_digest(
+    g0_nfd = TtsAntiDeepfakeGate._candidate_digest(
         voice=f"voz-{nfd_text}",
         language="pt-BR",
         consent_scope=f"escopo-{nfd_text}",
@@ -3313,7 +3313,7 @@ def test_gateway_job_and_tts_digests_enforce_nfc_jcs_and_reject_nan() -> None:
         allowed_tts_voices=(f"voz-{nfc_text}", f"voz-{nfd_text}"),
         allowed_consent_scopes=(f"escopo-{nfc_text}", f"escopo-{nfd_text}"),
     )
-    gov = TtsAntiDeepfakeGovernor(policy)
+    gov = TtsAntiDeepfakeGate(policy)
     receipt = gov.evaluate_candidate_act(
         voice=f"voz-{nfc_text}",
         language="pt-BR",
@@ -3321,13 +3321,13 @@ def test_gateway_job_and_tts_digests_enforce_nfc_jcs_and_reject_nan() -> None:
         tenant_id="tenant-tts",
         turn_id="turn-tts-1",
     )
-    tag_nfc = TtsAntiDeepfakeGovernor.tag_synthetic_audio(
+    tag_nfc = TtsAntiDeepfakeGate.tag_synthetic_audio(
         audio_bytes=b"pcm-audio-frame",
         voice=f"voz-{nfc_text}",
         consent_scope=f"escopo-{nfc_text}",
         receipt_header=receipt,
     )
-    tag_nfd = TtsAntiDeepfakeGovernor.tag_synthetic_audio(
+    tag_nfd = TtsAntiDeepfakeGate.tag_synthetic_audio(
         audio_bytes=b"pcm-audio-frame",
         voice=f"voz-{nfd_text}",
         consent_scope=f"escopo-{nfd_text}",
@@ -3349,7 +3349,7 @@ def test_gateway_job_and_tts_digests_enforce_nfc_jcs_and_reject_nan() -> None:
         receipt_digest=receipt.receipt_digest,
     )
     with pytest.raises(ValueError):
-        TtsAntiDeepfakeGovernor.tag_synthetic_audio(
+        TtsAntiDeepfakeGate.tag_synthetic_audio(
             audio_bytes=b"pcm-audio-frame",
             voice=f"voz-{nfc_text}",
             consent_scope=f"escopo-{nfc_text}",
@@ -3404,4 +3404,3 @@ def test_ask_citation_verifier_rejects_unknown_proof_keys() -> None:
         await mock_unknown_key_ask.aclose()
 
     asyncio.run(_run())
-
