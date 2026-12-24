@@ -8,8 +8,9 @@ import hashlib
 import json
 import re
 import sys
+import unicodedata
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MANIFEST_PATH = REPO_ROOT / "docs/humanoid/humanoid-invariants-v1.json"
@@ -19,6 +20,73 @@ SPEC_LOCK_SCHEMA_VERSION = "humanoid-spec-lock/v1"
 REQUIRED_ADR_IDS: tuple[str, ...] = ("ADR-001",)
 REQUIRED_TRACEABILITY_FIELDS: tuple[str, ...] = ("crate", "test_file", "test_fn", "status")
 ALLOWED_TRACEABILITY_STATUSES: frozenset[str] = frozenset({"verified"})
+ALLOWED_MANIFEST_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "spec_version",
+        "canonical_repository",
+        "document_path",
+        "document_sha256",
+        "sections",
+        "invariants",
+        "release_blockers",
+        "traceability_graph",
+    }
+)
+ALLOWED_TRACEABILITY_ENTRY_KEYS: frozenset[str] = frozenset(REQUIRED_TRACEABILITY_FIELDS)
+ALLOWED_SPEC_LOCK_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "spec_version",
+        "canonical_repository",
+        "canonical_document_path",
+        "canonical_manifest_path",
+        "document_sha256",
+        "aae_section_range",
+        "aae_section_sha256",
+    }
+)
+
+
+def _reject_non_finite_json_constant(token: str) -> NoReturn:
+    """Rejeita em modo fail-closed constantes JSON não-finitas (`NaN`, `Infinity`, `-Infinity`)."""
+    raise ValueError(f"FAIL_CLOSED: constante JSON não-finita proibida (AACA/F0.1): {token}")
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Rejeita em modo fail-closed chaves duplicadas (incluindo colisões pós-NFC)."""
+    result: dict[str, Any] = {}
+    seen_nfc: set[str] = set()
+    for key, value in pairs:
+        nfc_key = unicodedata.normalize("NFC", key)
+        if key in result or nfc_key in seen_nfc:
+            raise ValueError(f"FAIL_CLOSED: chave JSON duplicada proibida (AACA/F0.1): {key!r}")
+        seen_nfc.add(nfc_key)
+        result[key] = value
+    return result
+
+
+def load_strict_json(raw: str) -> Any:
+    """Parser JSON fail-closed (AACA/F0.1): rejeita NaN/Infinity e chaves duplicadas."""
+    return json.loads(
+        raw,
+        parse_constant=_reject_non_finite_json_constant,
+        object_pairs_hook=_reject_duplicate_json_keys,
+    )
+
+
+def _validate_allowed_keys(
+    obj: dict[str, Any],
+    allowed_keys: frozenset[str],
+    context: str,
+) -> None:
+    """Enforça schema fechado (`additionalProperties: false`) em modo fail-closed."""
+    unknown_keys = sorted(set(obj.keys()) - allowed_keys)
+    if unknown_keys:
+        raise RuntimeError(
+            f"FAIL_CLOSED: chaves desconhecidas proibidas em {context} (AACA/F0.1): "
+            + ", ".join(unknown_keys)
+        )
 
 
 def compute_spec_digests(
@@ -48,9 +116,13 @@ def verify_canonical_manifest(
         raise RuntimeError(f"FAIL_CLOSED: especificação canônica ausente: {spec_path}")
 
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        manifest = load_strict_json(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
         raise RuntimeError(f"FAIL_CLOSED: manifesto canônico corrompido: {exc}") from exc
+
+    if not isinstance(manifest, dict):
+        raise RuntimeError("FAIL_CLOSED: manifesto canônico deve ser um objeto JSON")
+    _validate_allowed_keys(manifest, ALLOWED_MANIFEST_KEYS, "manifesto canônico")
 
     if manifest.get("schema_version") != MANIFEST_SCHEMA_VERSION:
         raise RuntimeError(
@@ -161,6 +233,11 @@ def validate_traceability_graph(
             raise RuntimeError(
                 f"FAIL_CLOSED: entrada de rastreabilidade inválida para {inv_id!r} (esperado objeto JSON)"
             )
+        _validate_allowed_keys(
+            entry,
+            ALLOWED_TRACEABILITY_ENTRY_KEYS,
+            f"traceability_graph[{inv_id!r}]",
+        )
         normalized: dict[str, str] = {}
         for field in REQUIRED_TRACEABILITY_FIELDS:
             value = entry.get(field)
@@ -202,12 +279,13 @@ def verify_satellite_spec_lock(
     if not lock_path.is_file():
         raise RuntimeError(f"FAIL_CLOSED: spec.lock.json ausente: {lock_path}")
     try:
-        lock = json.loads(lock_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        lock = load_strict_json(lock_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
         raise RuntimeError(f"FAIL_CLOSED: spec.lock.json corrompido ({lock_path}): {exc}") from exc
 
     if not isinstance(lock, dict):
         raise RuntimeError("FAIL_CLOSED: spec.lock.json deve ser um objeto JSON")
+    _validate_allowed_keys(lock, ALLOWED_SPEC_LOCK_KEYS, "spec.lock.json")
     if lock.get("schema_version") != SPEC_LOCK_SCHEMA_VERSION:
         raise RuntimeError(
             f"FAIL_CLOSED: schema_version inválido em spec.lock.json: {lock.get('schema_version')!r}"

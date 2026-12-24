@@ -90,7 +90,41 @@ export function db() {
       key_prefix TEXT NOT NULL, secret_hash TEXT NOT NULL UNIQUE, scopes TEXT NOT NULL,
       status TEXT NOT NULL CHECK(status IN ('active','rotating','revoked')),
       created_at TEXT NOT NULL, expires_at TEXT, grace_expires_at TEXT, revoked_at TEXT, last_used_at TEXT, rotated_to_key_id TEXT);
-    CREATE INDEX IF NOT EXISTS api_keys_tenant_created ON api_keys(tenant_id, created_at DESC);`);
+    CREATE INDEX IF NOT EXISTS api_keys_tenant_created ON api_keys(tenant_id, created_at DESC);
+    CREATE TABLE IF NOT EXISTS account_totp(
+      user_id TEXT PRIMARY KEY,
+      secret TEXT NOT NULL,
+      pending_secret TEXT,
+      algorithm TEXT NOT NULL DEFAULT 'SHA1' CHECK(algorithm IN ('SHA1','SHA256')),
+      digits INTEGER NOT NULL DEFAULT 6 CHECK(digits IN (6, 8)),
+      period INTEGER NOT NULL DEFAULT 30 CHECK(period >= 15 AND period <= 120),
+      enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0, 1)),
+      last_used_step INTEGER,
+      enrolled_at TEXT,
+      verified_at TEXT,
+      updated_at TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS auth_login_history(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id TEXT NOT NULL,
+      ip TEXT,
+      user_agent TEXT,
+      origin TEXT,
+      logged_in_at TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS auth_login_history_user ON auth_login_history(user_id, id DESC);
+    CREATE TABLE IF NOT EXISTS security_alerts(
+      id TEXT PRIMARY KEY,
+      kind TEXT NOT NULL,
+      severity TEXT NOT NULL CHECK(severity IN ('low','medium','high')),
+      user_id TEXT,
+      email TEXT,
+      message TEXT NOT NULL,
+      detected_at TEXT NOT NULL,
+      ip TEXT,
+      user_agent TEXT,
+      origin TEXT,
+      metadata_json TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS security_alerts_detected ON security_alerts(detected_at DESC);
+    CREATE INDEX IF NOT EXISTS security_alerts_user ON security_alerts(user_id, detected_at DESC);`);
   const auditExportColumns = new Set(
     instance.prepare('PRAGMA table_info(audit_export_jobs)').all().map(col => col.name),
   );
@@ -454,6 +488,146 @@ function buildEventWhere(filters = {}, extra = {}) {
   };
 }
 
+const auditSummaryCache = new WeakMap();
+const compareBinary = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+
+function formatAuditSummaryAndFacets(state) {
+  return {
+    facets: {
+      actors: [...state.sortedActors],
+      actions: [...state.sortedActions],
+    },
+    summary: {
+      totalEvents: state.count,
+      distinctDocuments: state.documentIds.size,
+      latestAt: state.latestAt,
+    },
+  };
+}
+
+function rebuildAuditSummaryAndFacets(connection, stats) {
+  if (stats.count === 0) {
+    return {
+      maxSeq: 0,
+      count: 0,
+      actors: new Set(),
+      actions: new Set(),
+      documentIds: new Set(),
+      sortedActors: [],
+      sortedActions: [],
+      latestAt: null,
+    };
+  }
+  const sortedActors = connection
+    .prepare(`SELECT DISTINCT json_extract(value, '$.actor') AS actor FROM events WHERE json_extract(value, '$.actor') IS NOT NULL ORDER BY actor ASC`)
+    .all()
+    .map(row => row.actor);
+  const sortedActions = connection
+    .prepare(`SELECT DISTINCT json_extract(value, '$.action') AS action FROM events WHERE json_extract(value, '$.action') IS NOT NULL ORDER BY action ASC`)
+    .all()
+    .map(row => row.action);
+  const documentIds = new Set(
+    connection
+      .prepare(`SELECT DISTINCT json_extract(value, '$.documentId') AS documentId FROM events WHERE json_extract(value, '$.documentId') IS NOT NULL AND instr(json_extract(value, '$.documentId'), ':') = 0`)
+      .all()
+      .map(row => row.documentId),
+  );
+  const latestAt = connection
+    .prepare(`SELECT json_extract(value, '$.at') AS at FROM events ORDER BY seq DESC LIMIT 1`)
+    .get()?.at ?? null;
+  return {
+    maxSeq: stats.maxSeq,
+    count: stats.count,
+    actors: new Set(sortedActors),
+    actions: new Set(sortedActions),
+    documentIds,
+    sortedActors,
+    sortedActions,
+    latestAt,
+  };
+}
+
+/**
+ * Retorna facetas (`actors`, `actions`) e resumo (`totalEvents`,
+ * `distinctDocuments`, `latestAt`) da tabela append-only `events` com cache
+ * incremental por watermark `(connection, maxSeq, count)` em `WeakMap`.
+ *
+ * Invalida explicitamente o cache quando `connection.isTransaction` está ativo
+ * ou quando há regressão/inconsistência em `count`/`maxSeq`.
+ *
+ * @param {import('node:sqlite').DatabaseSync} [connection=db()]
+ * @returns {{ facets: { actors: string[], actions: string[] }, summary: { totalEvents: number, distinctDocuments: number, latestAt: string | null } }}
+ */
+export function getAuditSummaryAndFacets(connection = db()) {
+  if (!connection || typeof connection !== 'object') {
+    throw new TypeError('getAuditSummaryAndFacets requer uma conexão SQLite válida.');
+  }
+  const stats = connection
+    .prepare('SELECT COUNT(*) AS count, COALESCE(MAX(seq), 0) AS maxSeq FROM events')
+    .get();
+  if (connection.isTransaction) {
+    auditSummaryCache.delete(connection);
+    return formatAuditSummaryAndFacets(rebuildAuditSummaryAndFacets(connection, stats));
+  }
+  const cached = auditSummaryCache.get(connection);
+  if (cached) {
+    const regressed =
+      stats.count < cached.count ||
+      stats.maxSeq < cached.maxSeq ||
+      (stats.count === cached.count && stats.maxSeq !== cached.maxSeq) ||
+      (stats.count > cached.count && stats.maxSeq === cached.maxSeq);
+    if (regressed) {
+      auditSummaryCache.delete(connection);
+    } else if (stats.count === cached.count && stats.maxSeq === cached.maxSeq) {
+      return formatAuditSummaryAndFacets(cached);
+    } else {
+      const deltaRows = connection
+        .prepare(
+          `SELECT seq,
+            json_extract(value, '$.actor') AS actor,
+            json_extract(value, '$.action') AS action,
+            json_extract(value, '$.documentId') AS documentId,
+            json_extract(value, '$.at') AS at
+          FROM events
+          WHERE seq > ?
+          ORDER BY seq ASC`,
+        )
+        .all(cached.maxSeq);
+      if (deltaRows.length === stats.count - cached.count) {
+        let actorsGrew = false;
+        let actionsGrew = false;
+        let lastSeq = cached.maxSeq;
+        let latestAt = cached.latestAt;
+        for (const row of deltaRows) {
+          if (row.actor !== null && row.actor !== undefined && !cached.actors.has(row.actor)) {
+            cached.actors.add(row.actor);
+            actorsGrew = true;
+          }
+          if (row.action !== null && row.action !== undefined && !cached.actions.has(row.action)) {
+            cached.actions.add(row.action);
+            actionsGrew = true;
+          }
+          if (row.documentId !== null && row.documentId !== undefined && !String(row.documentId).includes(':')) {
+            cached.documentIds.add(row.documentId);
+          }
+          latestAt = row.at ?? null;
+          lastSeq = row.seq;
+        }
+        if (actorsGrew) cached.sortedActors = [...cached.actors].sort(compareBinary);
+        if (actionsGrew) cached.sortedActions = [...cached.actions].sort(compareBinary);
+        cached.maxSeq = lastSeq;
+        cached.count = stats.count;
+        cached.latestAt = latestAt;
+        return formatAuditSummaryAndFacets(cached);
+      }
+      auditSummaryCache.delete(connection);
+    }
+  }
+  const rebuilt = rebuildAuditSummaryAndFacets(connection, stats);
+  auditSummaryCache.set(connection, rebuilt);
+  return formatAuditSummaryAndFacets(rebuilt);
+}
+
 export function queryEvents(filters = {}, pagination = {}) {
   const connection = db();
   const { where, params } = buildEventWhere(filters);
@@ -461,7 +635,10 @@ export function queryEvents(filters = {}, pagination = {}) {
   const pageSize = Math.max(1, Math.min(200, Number(pagination.pageSize) || 50));
   const requestedPage = Math.max(1, Number(pagination.page) || 1);
 
-  const total = connection.prepare(`SELECT COUNT(*) AS count FROM events ${where}`).get(...params).count;
+  const { facets, summary } = getAuditSummaryAndFacets(connection);
+  const total = where
+    ? connection.prepare(`SELECT COUNT(*) AS count FROM events ${where}`).get(...params).count
+    : summary.totalEvents;
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
   const page = Math.min(requestedPage, totalPages);
   const offset = (page - 1) * pageSize;
@@ -471,32 +648,14 @@ export function queryEvents(filters = {}, pagination = {}) {
     .all(...params, pageSize, offset)
     .map(row => ({ ...row, event: JSON.parse(row.value) }));
 
-  const actors = connection
-    .prepare(`SELECT DISTINCT json_extract(value, '$.actor') AS actor FROM events WHERE json_extract(value, '$.actor') IS NOT NULL ORDER BY actor ASC`)
-    .all()
-    .map(row => row.actor);
-
-  const actions = connection
-    .prepare(`SELECT DISTINCT json_extract(value, '$.action') AS action FROM events WHERE json_extract(value, '$.action') IS NOT NULL ORDER BY action ASC`)
-    .all()
-    .map(row => row.action);
-
-  const totalEvents = where === ''
-    ? total
-    : connection.prepare('SELECT COUNT(*) AS count FROM events').get().count;
-  const distinctDocuments = connection
-    .prepare(`SELECT COUNT(DISTINCT json_extract(value, '$.documentId')) AS count FROM events WHERE json_extract(value, '$.documentId') IS NOT NULL AND instr(json_extract(value, '$.documentId'), ':') = 0`)
-    .get().count;
-  const latestAt = connection.prepare(`SELECT json_extract(value, '$.at') AS at FROM events ORDER BY seq DESC LIMIT 1`).get()?.at ?? null;
-
   return {
     events: rows,
     total,
     page,
     pageSize,
     totalPages,
-    facets: { actors, actions },
-    summary: { totalEvents, distinctDocuments, latestAt },
+    facets,
+    summary,
   };
 }
 

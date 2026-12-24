@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import re
 import zipfile
 from dataclasses import replace
 from pathlib import Path
@@ -21,20 +22,35 @@ from arkhe_attestation import (
     REJECTED_SECRET_LEAKAGE,
     REJECTED_UNKNOWN_VERIFYING_KEY,
     REJECTED_UNSUPPORTED_PROOF_SCHEME,
+    SUPPORTED_ZKAGENT_PROOF_SCHEMES,
     ZKAGENT_APPROVED,
+    ZKAGENT_ENVELOPE_MAX_BYTES,
+    ZKAGENT_ENVELOPE_SCHEMA,
+    ZKAGENT_FORMAT_VERSION,
+    ZKAGENT_MAGIC,
+    ZKAGENT_MAX_PROOF_BYTES,
+    ZKAGENT_MMR_LEAF_DOMAIN,
+    ZKAGENT_RECEIPT_ID_DOMAIN,
+    ZKAGENT_STATEMENT_DOMAIN,
     DefaultZkAgentVerifier,
     ProofSchemeId,
     ZkAgentEnvelope,
     ZkAgentSecretLeakageError,
+    blake3_digest_hex,
     compute_ovb_mmr_root,
     compute_zkagent_binding_digest,
+    compute_zkagent_statement_digest,
+    decode_zkagent_bytes,
+    encode_zkagent_bytes,
     package_zkagent_envelope,
     read_zkagent_package,
     write_zkagent_package,
 )
 
-SCHEME_VECTORS_PATH = (
-    Path(__file__).resolve().parents[3] / "circuits" / "schemes" / "test_vectors.json"
+REPO_ROOT = Path(__file__).resolve().parents[3]
+SCHEME_VECTORS_PATH = REPO_ROOT / "circuits" / "schemes" / "test_vectors.json"
+RUST_ZKAGENT_RS_PATH = (
+    REPO_ROOT / "verification" / "crates" / "arkhe-verify-core" / "src" / "zkagent.rs"
 )
 
 
@@ -117,9 +133,9 @@ def _build_valid_envelope_and_context() -> tuple[
 ]:
     groth16_proof_prefix, vk_bytes = _load_bn254_vector()
     vk_id = "vk:bn254:groth16:agent-exec:v1"
-    afir_receipt_id = hashlib.sha256(b'ARKHE-RECEIPT-V1\n{"action":"exec-1"}').hexdigest()
+    afir_receipt_id = blake3_digest_hex(b'ARKHE-RECEIPT-V1\n{"action":"exec-1"}')
     mmr_leaves = [
-        hashlib.sha256(b'ARKHE-RECEIPT-V1\n{"action":"exec-0"}').hexdigest(),
+        blake3_digest_hex(b'ARKHE-RECEIPT-V1\n{"action":"exec-0"}'),
         afir_receipt_id,
     ]
     mmr_root = compute_ovb_mmr_root(mmr_leaves)
@@ -135,8 +151,8 @@ def _build_valid_envelope_and_context() -> tuple[
 
     binding_digest = compute_zkagent_binding_digest(
         execution_metadata=metadata,
-        input_sha256=hashlib.sha256(input_payload).hexdigest(),
-        output_sha256=hashlib.sha256(output_payload).hexdigest(),
+        input_digest=blake3_digest_hex(input_payload),
+        output_digest=blake3_digest_hex(output_payload),
         proof_scheme=ProofSchemeId.BN254_GROTH16.value,
         verifying_key_id=vk_id,
         afir_receipt_id=afir_receipt_id,
@@ -213,8 +229,8 @@ def test_zkagent_package_verifies_snark_and_afir_mmr_binding_fail_closed(tmp_pat
     # Mesmo recomputando `binding_digest` com `mmr_root` forjado, falha contra as folhas MMR reais.
     forged_binding = compute_zkagent_binding_digest(
         execution_metadata=envelope.execution_metadata,
-        input_sha256=envelope.input_sha256,
-        output_sha256=envelope.output_sha256,
+        input_digest=envelope.input_digest,
+        output_digest=envelope.output_digest,
         proof_scheme=envelope.proof_scheme,
         verifying_key_id=envelope.verifying_key_id,
         afir_receipt_id=envelope.afir_receipt_id,
@@ -273,12 +289,12 @@ def test_zkagent_verifier_rejects_unsupported_scheme_missing_anchor_and_backend_
     assert no_anchor_res.reason == REJECTED_MISSING_MMR_ANCHOR
 
     # Recibo AFiR ausente nas folhas MMR -> falha fechado.
-    unrelated_leaves = [hashlib.sha256(b"outra-folha").hexdigest()]
+    unrelated_leaves = [blake3_digest_hex(b"outra-folha")]
     unrelated_root = compute_ovb_mmr_root(unrelated_leaves)
     rebound_digest = compute_zkagent_binding_digest(
         execution_metadata=envelope.execution_metadata,
-        input_sha256=envelope.input_sha256,
-        output_sha256=envelope.output_sha256,
+        input_digest=envelope.input_digest,
+        output_digest=envelope.output_digest,
         proof_scheme=envelope.proof_scheme,
         verifying_key_id=envelope.verifying_key_id,
         afir_receipt_id=afir_receipt_id,
@@ -338,23 +354,123 @@ def test_zkagent_archive_integrity_and_zero_secret_leakage(tmp_path: Path) -> No
     assert leaked_res.allowed is False
     assert leaked_res.reason == REJECTED_SECRET_LEAKAGE
 
-    # Pacote `.zkagent` com `proof.bin` corrompido (sem atualizar SHA256SUMS) falha fechado.
+    # Pacote `.zkagent` no formato legado ZIP (sem cabeçalho mágico ARKHE:ZKAGENT:v1) falha fechado.
+    legacy_zip_pkg = tmp_path / "legado-zip.zkagent"
+    with zipfile.ZipFile(legacy_zip_pkg, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("envelope.json", json.dumps(envelope.to_dict()))
+    legacy_res = verifier.verify_package(legacy_zip_pkg, mmr_leaves=mmr_leaves)
+    assert legacy_res.allowed is False
+    assert legacy_res.reason == REJECTED_INVALID_ENVELOPE
+
+    # Pacote `.zkagent` com payload JSON truncado/corrompido falha fechado.
     pkg_path = tmp_path / "adulterado.zkagent"
     write_zkagent_package(envelope, pkg_path)
-    tampered_pkg = tmp_path / "adulterado-checksum.zkagent"
-    with (
-        zipfile.ZipFile(pkg_path, "r") as zin,
-        zipfile.ZipFile(tampered_pkg, "w", compression=zipfile.ZIP_DEFLATED) as zout,
-    ):
-        for name in zin.namelist():
-            data = zin.read(name)
-            if name == "proof.bin":
-                data = data[:-1] + bytes([data[-1] ^ 0xFF])
-            zout.writestr(name, data)
+    raw_wire = pkg_path.read_bytes()
+    assert raw_wire.startswith(ZKAGENT_MAGIC)
+    tampered_pkg = tmp_path / "adulterado-json.zkagent"
+    tampered_pkg.write_bytes(raw_wire[:-4] + b"????")
 
     corrupted_res = verifier.verify_package(tampered_pkg, mmr_leaves=mmr_leaves)
     assert corrupted_res.allowed is False
     assert corrupted_res.reason == REJECTED_INVALID_ENVELOPE
 
-    # Round-trip JSON canônico preserva igualdade estrutural.
+    # Round-trip binário e JSON canônico preservam igualdade estrutural.
     assert ZkAgentEnvelope.from_dict(envelope.to_dict()) == envelope
+    assert decode_zkagent_bytes(encode_zkagent_bytes(envelope)) == envelope
+
+
+def test_python_packed_zkagent_verified_by_rust_core(tmp_path: Path) -> None:
+    """Teste consumidor cross-language: valida contrato wire compartilhado entre Python e Rust."""
+    envelope, verifier, mmr_leaves, mmr_root, afir_receipt_id = _build_valid_envelope_and_context()
+
+    # 1. Empacota `.zkagent` em Python e verifica enquadramento canônico `ARKHE:ZKAGENT:v1` + JSON.
+    pkg_path = tmp_path / "cross-language.zkagent"
+    write_zkagent_package(envelope, pkg_path)
+    wire_bytes = pkg_path.read_bytes()
+    assert wire_bytes.startswith(ZKAGENT_MAGIC)
+    assert not wire_bytes.startswith(b"PK\x03\x04")
+
+    decoded_json = json.loads(wire_bytes[len(ZKAGENT_MAGIC) :].decode("utf-8"))
+    assert decoded_json["schema"] == ZKAGENT_ENVELOPE_SCHEMA
+    assert decoded_json["version"] == ZKAGENT_FORMAT_VERSION
+    assert decoded_json["proof_scheme"] == ProofSchemeId.BN254_GROTH16.value
+
+    verified = verifier.verify_package(
+        pkg_path,
+        mmr_leaves=mmr_leaves,
+        expected_mmr_root=mmr_root,
+        expected_afir_receipt_id=afir_receipt_id,
+    )
+    assert verified.allowed is True
+    assert verified.reason == ZKAGENT_APPROVED
+
+    # 2. Paridade estrita de constantes e `#[serde(deny_unknown_fields)]` com `arkhe-verify-core/src/zkagent.rs`.
+    rust_src = RUST_ZKAGENT_RS_PATH.read_text(encoding="utf-8")
+    assert f"pub const ZKAGENT_FORMAT_VERSION: u8 = {ZKAGENT_FORMAT_VERSION};" in rust_src
+    assert f'pub const ZKAGENT_ENVELOPE_SCHEMA: &str = "{ZKAGENT_ENVELOPE_SCHEMA}";' in rust_src
+    assert f'pub const ZKAGENT_MAGIC: &[u8; 16] = b"{ZKAGENT_MAGIC.decode("ascii")}";' in rust_src
+    assert "pub const ZKAGENT_ENVELOPE_MAX_BYTES: usize = 8 * 1024 * 1024;" in rust_src
+    assert ZKAGENT_ENVELOPE_MAX_BYTES == 8 * 1024 * 1024
+    assert "pub const ZKAGENT_MAX_PROOF_BYTES: usize = 4 * 1024 * 1024;" in rust_src
+    assert ZKAGENT_MAX_PROOF_BYTES == 4 * 1024 * 1024
+    assert 'b"ARKHE:ZKAGENT:RECEIPT_ID:v1\\0"' in rust_src
+    assert ZKAGENT_RECEIPT_ID_DOMAIN == b"ARKHE:ZKAGENT:RECEIPT_ID:v1\x00"
+    assert 'b"ARKHE:ZKAGENT:MMR_LEAF:v1\\0"' in rust_src
+    assert ZKAGENT_MMR_LEAF_DOMAIN == b"ARKHE:ZKAGENT:MMR_LEAF:v1\x00"
+    assert 'b"ARKHE:ZKAGENT:STATEMENT:v1\\0"' in rust_src
+    assert ZKAGENT_STATEMENT_DOMAIN == b"ARKHE:ZKAGENT:STATEMENT:v1\x00"
+
+    for scheme in SUPPORTED_ZKAGENT_PROOF_SCHEMES:
+        assert f'"{scheme}"' in rust_src
+
+    for struct_name in (
+        "AgentExecutionMetadata",
+        "AgentIoCommitments",
+        "AfirMmrBinding",
+        "SnarkProofEnvelope",
+        "ZkAgentPackage",
+        "PinnedVerifyingKey",
+        "ZkAgentTrustPolicy",
+    ):
+        pattern = rf"#\[serde\(deny_unknown_fields\)\]\s*pub struct {struct_name}\b"
+        assert re.search(pattern, rust_src), (
+            f"FAIL_CLOSED: struct Rust `{struct_name}` sem #[serde(deny_unknown_fields)]"
+        )
+
+    # 3. Paridade determinística BLAKE3 do statement digest com o vetor canônico de `zkagent.rs`.
+    statement_digest = compute_zkagent_statement_digest(
+        agent_id="agent-fiduciario-01",
+        session_id="sess-cross-lang-001",
+        sequence_number=7,
+        model_weights_cid="bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+        executed_at_unix_secs=1_800_000_000,
+        policy_digest=bytes([0x11] * 32),
+        trace_digest=bytes([0x22] * 32),
+        input_digest=bytes([0x33] * 32),
+        output_digest=bytes([0x44] * 32),
+        state_before_digest=bytes([0x55] * 32),
+        state_after_digest=bytes([0x66] * 32),
+        receipt_id=bytes([0x77] * 32),
+        mmr_root=bytes([0x88] * 32),
+        inference_root=bytes([0x99] * 32),
+        proof_scheme=ProofSchemeId.BN254_GROTH16,
+        verifying_key_id="vk:bn254:groth16:agent-exec:v1",
+        verifying_key_digest=bytes([0xAA] * 32),
+    )
+    assert statement_digest == "c19d0f128f465d7ddd93a712da49aff9edea90dfdfbc999132693a02e52af64d"
+
+    # 4. Injeção de campo desconhecido no envelope wire `.zkagent` deve falhar fechado (F0.1).
+    decoded_json["campo_desconhecido_f01"] = True
+    unknown_field_pkg = tmp_path / "unknown-field.zkagent"
+    unknown_field_pkg.write_bytes(
+        ZKAGENT_MAGIC
+        + json.dumps(decoded_json, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    )
+    unknown_res = verifier.verify_package(
+        unknown_field_pkg,
+        mmr_leaves=mmr_leaves,
+        expected_mmr_root=mmr_root,
+        expected_afir_receipt_id=afir_receipt_id,
+    )
+    assert unknown_res.allowed is False
+    assert unknown_res.reason == REJECTED_INVALID_ENVELOPE

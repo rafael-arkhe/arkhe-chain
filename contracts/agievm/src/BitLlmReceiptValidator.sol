@@ -42,7 +42,9 @@ contract BitLlmReceiptValidator is IBitLlmReceiptValidator {
         uint64 completionTokens,
         uint64 accountedTokens,
         address clientSigner,
-        address serverSigner
+        address serverSigner,
+        bytes32 teeQuoteHash,
+        bytes32 microkernelPolicyHash
     ) public pure override returns (bytes32) {
         return keccak256(
             abi.encode(
@@ -55,7 +57,9 @@ contract BitLlmReceiptValidator is IBitLlmReceiptValidator {
                 completionTokens,
                 accountedTokens,
                 clientSigner,
-                serverSigner
+                serverSigner,
+                teeQuoteHash,
+                microkernelPolicyHash
             )
         );
     }
@@ -67,12 +71,20 @@ contract BitLlmReceiptValidator is IBitLlmReceiptValidator {
         bytes32 modelId,
         BitLlmInferenceReceipt calldata receipt
     ) external view override returns (bool valid, bytes32 reasonCode, bytes32 receiptDigest) {
-        // 1. Checagens estruturais e integridade SHA-256(responseBytes)
+        // 1. Checagens estruturais, atestação TEE, política zero-trust de microkernel e integridade SHA-256(responseBytes)
         if (
             proposalHash == bytes32(0) || modelId == bytes32(0) || receipt.responseBytes.length == 0
                 || receipt.responseSha256 == bytes32(0)
         ) {
             return (false, ReasonCodes.REJECTED_INVALID_INFERENCE_RECEIPT, bytes32(0));
+        }
+
+        if (receipt.teeQuoteHash == bytes32(0)) {
+            return (false, ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION, bytes32(0));
+        }
+
+        if (receipt.microkernelPolicyHash == bytes32(0)) {
+            return (false, ReasonCodes.REJECTED_POLICY_VIOLATION, bytes32(0));
         }
 
         if (sha256(receipt.responseBytes) != receipt.responseSha256) {
@@ -105,7 +117,9 @@ contract BitLlmReceiptValidator is IBitLlmReceiptValidator {
             receipt.completionTokens,
             receipt.accountedTokens,
             receipt.clientSigner,
-            receipt.serverSigner
+            receipt.serverSigner,
+            receipt.teeQuoteHash,
+            receipt.microkernelPolicyHash
         );
 
         if (!_verifyLowSEcdsa(digest, receipt.clientSig, receipt.clientSigner)) {

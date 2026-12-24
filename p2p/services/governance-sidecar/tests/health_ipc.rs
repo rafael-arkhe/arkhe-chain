@@ -822,3 +822,223 @@ async fn audit_ledger_open_rejects_tampered_entry_and_opt_in_verify_full_succeed
     let _ = handle.await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn policy_manifest_digest_fails_closed_on_non_finite_and_rejects_unknown_fields() {
+    use arkhe_core::hash_blake3;
+    use governance_sidecar::{
+        AuthorityPolicyManifest, ConstitutionalEnvelopeSummary, EvaluationReceipt,
+        EvaluatorKeyRegistry, GuardrailPolicyDeltaSummary, MetacognitiveProfile,
+        StepMetricsSummary, VerificationOutcome, RECEIPT_SCHEMA_VERSION,
+    };
+    use std::collections::BTreeMap;
+
+    let empty_digest = hash_blake3(b"").to_hex();
+
+    // 1. Verifica consumidor IPC GetPolicyManifest: o digest retornado coincide com try_digest_hex().
+    let dir = std::env::temp_dir().join(format!(
+        "arkhe-gov-sidecar-policy-digest-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket_path = dir.join("sidecar.sock");
+
+    let engine = build_test_engine(None);
+    let expected_digest = engine
+        .policy_manifest()
+        .try_digest_hex()
+        .expect("manifesto válido deve produzir digest canônico");
+    assert_eq!(expected_digest.len(), 64);
+    assert_ne!(expected_digest, empty_digest);
+
+    let server = SidecarServer::bind(&socket_path, engine).unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let handle = tokio::spawn(async move {
+        let _ = server.serve(shutdown_rx).await;
+    });
+
+    let client = SidecarIpcClient::new(&socket_path);
+    match client.send(&IpcRequest::GetPolicyManifest).await.unwrap() {
+        IpcResponse::PolicyManifest {
+            policy_digest,
+            manifest,
+            ..
+        } => {
+            assert_eq!(policy_digest, expected_digest);
+            assert_eq!(manifest.try_digest_hex().unwrap(), expected_digest);
+        }
+        other => panic!("esperado IpcResponse::PolicyManifest, obtido {other:?}"),
+    }
+
+    let _ = shutdown_tx.send(());
+    let _ = handle.await;
+
+    // 2. f64 não-finito (NaN / +Inf / -Inf) deve falhar fechado e nunca retornar hash_blake3(b"").
+    let base_manifest = AuthorityPolicyManifest::with_trusted_pubkeys(vec![[0x11u8; 32]]);
+    let non_finite_values = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+    for bad in non_finite_values {
+        let mut m1 = base_manifest.clone();
+        m1.max_delta_norm = bad;
+        assert!(
+            m1.try_digest_hex().is_err(),
+            "try_digest_hex deve rejeitar max_delta_norm={bad}"
+        );
+
+        let mut m2 = base_manifest.clone();
+        m2.max_budget_ratio = bad;
+        assert!(
+            m2.try_digest_hex().is_err(),
+            "try_digest_hex deve rejeitar max_budget_ratio={bad}"
+        );
+
+        let mut m3 = base_manifest.clone();
+        m3.max_forgetting_tolerance = bad;
+        assert!(
+            m3.try_digest_hex().is_err(),
+            "try_digest_hex deve rejeitar max_forgetting_tolerance={bad}"
+        );
+
+        let mut m4 = base_manifest.clone();
+        m4.max_cumulative_delta_norm = bad;
+        assert!(
+            m4.try_digest_hex().is_err(),
+            "try_digest_hex deve rejeitar max_cumulative_delta_norm={bad}"
+        );
+
+        let mut m5 = base_manifest.clone();
+        m5.delta_tolerance = bad;
+        assert!(
+            m5.try_digest_hex().is_err(),
+            "try_digest_hex deve rejeitar delta_tolerance={bad}"
+        );
+    }
+
+    // 3. String não-NFC (NFD: 'e' + U+0301) deve falhar fechado em try_digest_hex().
+    let mut non_nfc_manifest = base_manifest.clone();
+    non_nfc_manifest.allowed_scopes = vec!["scope_e\u{0301}".to_string()];
+    assert!(
+        non_nfc_manifest.try_digest_hex().is_err(),
+        "try_digest_hex deve rejeitar strings fora da forma normal Unicode NFC"
+    );
+
+    let mut non_nfc_path_manifest = base_manifest.clone();
+    non_nfc_path_manifest.agi_kernel_lib_path = Some(PathBuf::from("/tmp/ke\u{0301}rnel.so"));
+    assert!(
+        non_nfc_path_manifest.try_digest_hex().is_err(),
+        "try_digest_hex deve rejeitar agi_kernel_lib_path fora da forma normal Unicode NFC"
+    );
+
+    // 4. deny_unknown_fields em AuthorityPolicyManifest e PolicyStepDeltaBounds.
+    let mut manifest_json = serde_json::to_value(&base_manifest).unwrap();
+    manifest_json
+        .as_object_mut()
+        .unwrap()
+        .insert("unexpected_field".to_string(), serde_json::json!(true));
+    assert!(
+        serde_json::from_value::<AuthorityPolicyManifest>(manifest_json).is_err(),
+        "AuthorityPolicyManifest deve rejeitar campos desconhecidos"
+    );
+
+    let mut manifest_nested_json = serde_json::to_value(&base_manifest).unwrap();
+    manifest_nested_json["step_delta_bounds"]
+        .as_object_mut()
+        .unwrap()
+        .insert("extra_bound".to_string(), serde_json::json!(123));
+    assert!(
+        serde_json::from_value::<AuthorityPolicyManifest>(manifest_nested_json).is_err(),
+        "PolicyStepDeltaBounds deve rejeitar campos desconhecidos"
+    );
+
+    // 5. deny_unknown_fields em KeyRegistryFile via EvaluatorKeyRegistry::load_from_json_file.
+    let key_registry_path = dir.join("key_registry_unknown.json");
+    std::fs::write(
+        &key_registry_path,
+        serde_json::json!({
+            "trusted_pubkeys": ["11".repeat(32)],
+            "revoked_pubkeys": [],
+            "rogue_field": "injected"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(
+        EvaluatorKeyRegistry::load_from_json_file(&key_registry_path).is_err(),
+        "KeyRegistryFile deve rejeitar campos desconhecidos"
+    );
+
+    // 6. deny_unknown_fields em EvaluationReceipt e suas structs aninhadas.
+    let mut constraints = BTreeMap::new();
+    constraints.insert("safety".to_string(), VerificationOutcome::Pass);
+    let receipt = EvaluationReceipt {
+        benchmark_suite_digest: "c".repeat(64),
+        budget_ratio_e6: 100_000,
+        checkpoint_digest: "a".repeat(64),
+        constitutional_envelope: ConstitutionalEnvelopeSummary {
+            allowed_capability_scope: vec!["model.update".to_string()],
+            max_weight_delta_bps: 5000,
+            observed_weight_delta_bps: 250,
+            requested_capability_scope: vec!["model.update".to_string()],
+            within_constitutional_bounds: true,
+        },
+        constraint_outcomes: constraints,
+        delta_norm_e6: 50_000,
+        evaluator_key_id: "eval-kms-1".to_string(),
+        evaluator_pubkey_hex: "22".repeat(32),
+        forgetting_estimate_e6: 10_000,
+        guardrail_policy_delta: GuardrailPolicyDeltaSummary {
+            previous_min_quorum: 2,
+            previous_required_invariants: vec!["INV-ARKHE-15".to_string()],
+            proposed_min_quorum: 2,
+            proposed_required_invariants: vec!["INV-ARKHE-15".to_string()],
+            weakens_rejecting_guardrail: false,
+        },
+        issued_at: 1_700_000_000,
+        metacognitive_profile: MetacognitiveProfile {
+            metacognitive_accuracy: VerificationOutcome::Pass,
+            error_recovery: VerificationOutcome::Pass,
+        },
+        parent_digest: "b".repeat(64),
+        receipt_id: "eval-test-1".to_string(),
+        schema_version: RECEIPT_SCHEMA_VERSION.to_string(),
+        step_metrics: StepMetricsSummary {
+            entropy_e6: 1_000_000,
+            loss_after_e6: 100_000,
+            loss_before_e6: 120_000,
+            loss_delta_e6: -20_000,
+            weight_norm_e6: 2_000_000,
+        },
+        signature_hex: "00".repeat(64),
+    };
+
+    let mut receipt_json = serde_json::to_value(&receipt).unwrap();
+    receipt_json
+        .as_object_mut()
+        .unwrap()
+        .insert("extra_receipt_field".to_string(), serde_json::json!(1));
+    assert!(
+        serde_json::from_value::<EvaluationReceipt>(receipt_json).is_err(),
+        "EvaluationReceipt deve rejeitar campos desconhecidos"
+    );
+
+    for nested_key in [
+        "step_metrics",
+        "guardrail_policy_delta",
+        "constitutional_envelope",
+    ] {
+        let mut nested_json = serde_json::to_value(&receipt).unwrap();
+        nested_json[nested_key]
+            .as_object_mut()
+            .unwrap()
+            .insert("unknown_nested".to_string(), serde_json::json!("x"));
+        assert!(
+            serde_json::from_value::<EvaluationReceipt>(nested_json).is_err(),
+            "EvaluationReceipt.{nested_key} deve rejeitar campos desconhecidos"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

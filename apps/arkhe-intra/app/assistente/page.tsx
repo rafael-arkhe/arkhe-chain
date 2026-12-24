@@ -1,7 +1,7 @@
 'use client';
 import { useEffect, useState, useRef } from 'react';
 import { Send, Cpu, Trash2, ArrowUpRight, MessageSquareText, Square } from 'lucide-react';
-import { api, isAbortError, shouldSubmitAssistantShortcut } from '@/lib/client';
+import { api, formatUiError, isAbortError, shouldSubmitAssistantShortcut } from '@/lib/client';
 import { PageTitle, Notice, TauBadge, isTau, type Tau } from '@/components/ui';
 import { ConfirmDialog } from '@/components/confirm-dialog';
 import { CopyButton } from '../../components/copy-button';
@@ -89,7 +89,7 @@ export default function Assistant() {
         setCancelNotice('Geração cancelada. Sua pergunta foi preservada para edição.');
         requestAnimationFrame(() => promptInput.current?.focus());
       } else {
-        setError((error as Error).message);
+        setError(formatUiError(error, 'Não foi possível obter resposta do assistente. Tente novamente.'));
       }
     } finally {
       if (abortControllerRef.current === controller) {

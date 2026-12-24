@@ -4,9 +4,9 @@
 use crate::pipeline::{ChunkStore, RetrievalBatch, StoredChunk};
 use arkhe_core::{canonical::encode_value, Digest32};
 use arkhe_rag::retrieval::{
-    Bm25Index, CalibratedScoreReranker, CrossEncoderHttpReranker, CrossEncoderRequest,
-    CrossEncoderResponse, CrossEncoderTransport, Document, Hit, HybridRetriever, OverlapReranker,
-    Reranker,
+    AsyncCrossEncoderTransport, AsyncReranker, Bm25Index, CalibratedScoreReranker,
+    CrossEncoderHttpReranker, CrossEncoderRequest, CrossEncoderResponse, CrossEncoderTransport,
+    Document, Hit, HybridRetriever, OverlapReranker, Reranker,
 };
 use arkhe_verify_core::mmr::{
     verify_inclusion_proof_bytes_checked, InclusionProof as MmrInclusionProof, Mmr,
@@ -17,23 +17,8 @@ pub use arkhe_verify_core::snapshot_checkpoint::{
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
-
-fn cross_encoder_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
-    static RUNTIME: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
-    RUNTIME
-        .get_or_init(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .thread_name("arkhe-reranker-http")
-                .enable_all()
-                .build()
-                .map_err(|e| format!("falha ao inicializar runtime HTTP do cross-encoder: {e}"))
-        })
-        .as_ref()
-        .map_err(Clone::clone)
-}
 
 async fn send_cross_encoder_request(
     client: &reqwest::Client,
@@ -77,8 +62,37 @@ async fn send_cross_encoder_request(
         .map_err(|e| format!("JSON inválido retornado pelo cross-encoder HTTP: {e}"))
 }
 
+/// Erro explícito retornado quando [`ReqwestCrossEncoderTransport`] exige um
+/// handle Tokio ativo (por exemplo, dentro de `tokio::task::spawn_blocking`)
+/// e é invocado fora de um runtime Tokio.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CrossEncoderRuntimeError {
+    /// Nenhum handle de runtime Tokio ativo foi encontrado na thread atual.
+    MissingTokioHandle,
+}
+
+impl std::fmt::Display for CrossEncoderRuntimeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingTokioHandle => write!(
+                f,
+                "ReqwestCrossEncoderTransport::score exige execução sob um handle Tokio ativo (ex.: tokio::task::spawn_blocking)"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CrossEncoderRuntimeError {}
+
 /// Transporte HTTP/HTTPS com cliente `reqwest::Client` assíncrono/pooled compartilhado,
 /// endurecido contra SSRF (`SafeEgressResolver` + `Policy::none()`).
+///
+/// # Contrato de Execução
+///
+/// A implementação síncrona de [`CrossEncoderTransport::score`] exige execução sob um
+/// handle Tokio ativo (tipicamente dentro de `tokio::task::spawn_blocking`), reutilizando
+/// o runtime existente sem criar um runtime secundário dedicado. Invocações fora de um
+/// runtime Tokio falham fechado com [`CrossEncoderRuntimeError::MissingTokioHandle`].
 pub struct ReqwestCrossEncoderTransport {
     endpoint: String,
     timeout: Duration,
@@ -88,6 +102,14 @@ pub struct ReqwestCrossEncoderTransport {
 }
 
 impl ReqwestCrossEncoderTransport {
+    /// Obtém o handle do runtime Tokio ativo exigido por [`CrossEncoderTransport::score`],
+    /// falhando fechado com [`CrossEncoderRuntimeError::MissingTokioHandle`] caso a thread
+    /// atual não esteja associada a um runtime Tokio.
+    pub fn current_runtime_handle() -> Result<tokio::runtime::Handle, CrossEncoderRuntimeError> {
+        tokio::runtime::Handle::try_current()
+            .map_err(|_| CrossEncoderRuntimeError::MissingTokioHandle)
+    }
+
     pub fn new(
         endpoint: impl Into<String>,
         timeout: Duration,
@@ -115,7 +137,6 @@ impl ReqwestCrossEncoderTransport {
         let endpoint = endpoint.into().trim().to_string();
         let validated = crate::validate_outbound_url(&endpoint, allow_loopback)
             .map_err(|e| format!("ARKHE_RERANKER_URL rejeitada: {e}"))?;
-        let _ = cross_encoder_runtime()?;
         let client = crate::build_egress_client(timeout, allow_loopback, None)
             .map_err(|e| format!("falha ao construir cliente HTTP do cross-encoder: {e}"))?;
         Ok(Self {
@@ -182,34 +203,71 @@ impl ReqwestCrossEncoderTransport {
     }
 }
 
-impl CrossEncoderTransport for ReqwestCrossEncoderTransport {
-    fn score(&self, request: &CrossEncoderRequest) -> Result<CrossEncoderResponse, String> {
-        let client = self.client.clone();
-        let endpoint = self.endpoint.clone();
-        let allow_loopback = self.allow_loopback;
-        let bearer_token = self.bearer_token.clone();
-        let payload = request.clone();
-        let w3c_headers = arkhe_telemetry::current_w3c_headers();
-        let rt = cross_encoder_runtime()?;
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        rt.spawn(async move {
-            let result = send_cross_encoder_request(
-                &client,
-                &endpoint,
-                allow_loopback,
-                bearer_token.as_deref(),
-                &payload,
-                &w3c_headers,
-            )
-            .await;
-            let _ = tx.send(result);
-        });
-        rx.recv()
-            .map_err(|_| "tarefa HTTP do cross-encoder foi cancelada".to_string())?
+#[async_trait]
+impl AsyncCrossEncoderTransport for ReqwestCrossEncoderTransport {
+    async fn score_async(
+        &self,
+        request: &CrossEncoderRequest,
+    ) -> Result<CrossEncoderResponse, String> {
+        ReqwestCrossEncoderTransport::score_async(self, request).await
     }
 }
 
-/// Constrói o `Reranker` configurado por variáveis de ambiente:
+impl CrossEncoderTransport for ReqwestCrossEncoderTransport {
+    fn score(&self, request: &CrossEncoderRequest) -> Result<CrossEncoderResponse, String> {
+        let handle = Self::current_runtime_handle().map_err(|e| e.to_string())?;
+        handle.block_on(self.score_async(request))
+    }
+}
+
+fn build_http_reranker_from_env(
+    mode: &str,
+    async_mode: bool,
+) -> Result<CrossEncoderHttpReranker, String> {
+    let endpoint = std::env::var("ARKHE_RERANKER_URL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| format!("ARKHE_RERANKER={mode} exige ARKHE_RERANKER_URL configurado"))?;
+    let allow_loopback = crate::allow_loopback_upstreams_from_env();
+    crate::validate_outbound_url(&endpoint, allow_loopback)
+        .map_err(|e| format!("ARKHE_RERANKER_URL rejeitada: {e}"))?;
+    let timeout_ms: u64 = std::env::var("ARKHE_RERANKER_TIMEOUT_MS")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| {
+            v.trim()
+                .parse::<u64>()
+                .map_err(|_| format!("ARKHE_RERANKER_TIMEOUT_MS inválido: {v}"))
+        })
+        .transpose()?
+        .unwrap_or(3_000);
+    let timeout = Duration::from_millis(timeout_ms);
+    let bearer_token = std::env::var("ARKHE_RERANKER_TOKEN")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let transport = Arc::new(ReqwestCrossEncoderTransport::new_with_policy(
+        endpoint.clone(),
+        timeout,
+        bearer_token.clone(),
+        allow_loopback,
+    )?);
+    let mut reranker = CrossEncoderHttpReranker::new(endpoint, timeout)?;
+    reranker = if async_mode {
+        reranker.with_async_transport(transport)
+    } else {
+        reranker.with_transport(transport)
+    };
+    if let Some(token) = bearer_token {
+        reranker = reranker.with_bearer_token(token);
+    }
+    if mode == "http" {
+        reranker = reranker.with_calibrated_fallback();
+    }
+    Ok(reranker)
+}
+
+/// Constrói o `Reranker` síncrono configurado por variáveis de ambiente:
 /// - `ARKHE_RERANKER=calibrated` (padrão): [`CalibratedScoreReranker`] determinístico;
 /// - `ARKHE_RERANKER=overlap`: [`OverlapReranker`];
 /// - `ARKHE_RERANKER=http`: [`CrossEncoderHttpReranker`] com fallback calibrado determinístico;
@@ -220,45 +278,24 @@ pub fn reranker_from_env() -> Result<Arc<dyn Reranker>, String> {
         "" | "calibrated" => Ok(Arc::new(CalibratedScoreReranker::default())),
         "overlap" => Ok(Arc::new(OverlapReranker)),
         "http" | "http-fail-closed" => {
-            let endpoint = std::env::var("ARKHE_RERANKER_URL")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-                .ok_or_else(|| {
-                    format!("ARKHE_RERANKER={mode} exige ARKHE_RERANKER_URL configurado")
-                })?;
-            let allow_loopback = crate::allow_loopback_upstreams_from_env();
-            crate::validate_outbound_url(&endpoint, allow_loopback)
-                .map_err(|e| format!("ARKHE_RERANKER_URL rejeitada: {e}"))?;
-            let timeout_ms: u64 = std::env::var("ARKHE_RERANKER_TIMEOUT_MS")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-                .map(|v| {
-                    v.trim()
-                        .parse::<u64>()
-                        .map_err(|_| format!("ARKHE_RERANKER_TIMEOUT_MS inválido: {v}"))
-                })
-                .transpose()?
-                .unwrap_or(3_000);
-            let timeout = Duration::from_millis(timeout_ms);
-            let bearer_token = std::env::var("ARKHE_RERANKER_TOKEN")
-                .ok()
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty());
-            let transport = Arc::new(ReqwestCrossEncoderTransport::new_with_policy(
-                endpoint.clone(),
-                timeout,
-                bearer_token.clone(),
-                allow_loopback,
-            )?);
-            let mut reranker =
-                CrossEncoderHttpReranker::new(endpoint, timeout)?.with_transport(transport);
-            if let Some(token) = bearer_token {
-                reranker = reranker.with_bearer_token(token);
-            }
-            if mode.trim() == "http" {
-                reranker = reranker.with_calibrated_fallback();
-            }
-            Ok(Arc::new(reranker))
+            Ok(Arc::new(build_http_reranker_from_env(mode.trim(), false)?))
+        }
+        other => Err(format!("ARKHE_RERANKER desconhecido: {other}")),
+    }
+}
+
+/// Constrói o [`AsyncReranker`] configurado por variáveis de ambiente:
+/// - `ARKHE_RERANKER=calibrated` (padrão): [`CalibratedScoreReranker`] determinístico;
+/// - `ARKHE_RERANKER=overlap`: [`OverlapReranker`];
+/// - `ARKHE_RERANKER=http`: [`CrossEncoderHttpReranker`] assíncrono com fallback calibrado determinístico;
+/// - `ARKHE_RERANKER=http-fail-closed`: [`CrossEncoderHttpReranker`] assíncrono sem fallback (fail-closed).
+pub fn async_reranker_from_env() -> Result<Arc<dyn AsyncReranker>, String> {
+    let mode = std::env::var("ARKHE_RERANKER").unwrap_or_else(|_| "calibrated".into());
+    match mode.trim() {
+        "" | "calibrated" => Ok(Arc::new(CalibratedScoreReranker::default())),
+        "overlap" => Ok(Arc::new(OverlapReranker)),
+        "http" | "http-fail-closed" => {
+            Ok(Arc::new(build_http_reranker_from_env(mode.trim(), true)?))
         }
         other => Err(format!("ARKHE_RERANKER desconhecido: {other}")),
     }
@@ -385,7 +422,7 @@ struct TenantSnapshot {
 pub struct InvariantRetriever<S> {
     dense: S,
     snapshots: BTreeMap<String, Arc<TenantSnapshot>>,
-    reranker: Arc<dyn Reranker>,
+    reranker: Arc<dyn AsyncReranker>,
 }
 
 impl<S: ChunkStore> InvariantRetriever<S> {
@@ -451,8 +488,8 @@ impl<S: ChunkStore> InvariantRetriever<S> {
         })
     }
 
-    /// Substitui o `Reranker` aplicado após a fusão RRF.
-    pub fn with_reranker(mut self, reranker: Arc<dyn Reranker>) -> Self {
+    /// Substitui o [`AsyncReranker`] aplicado após a fusão RRF.
+    pub fn with_reranker(mut self, reranker: Arc<dyn AsyncReranker>) -> Self {
         self.reranker = reranker;
         self
     }
@@ -488,24 +525,6 @@ impl<S: ChunkStore> InvariantRetriever<S> {
         self.snapshots
             .get(tenant)
             .and_then(|s| s.checkpoint.as_ref())
-    }
-
-    /// Isola o estágio de reranking via `tokio::task::spawn_blocking` para nunca
-    /// bloquear workers assíncronos do runtime Tokio durante chamadas HTTP ou CPU.
-    async fn rerank_isolated(
-        &self,
-        snapshot: &Arc<TenantSnapshot>,
-        query: &str,
-        fused: Vec<Hit>,
-    ) -> Result<Vec<Hit>, String> {
-        let reranker = Arc::clone(&self.reranker);
-        let snapshot = Arc::clone(snapshot);
-        let query_owned = query.to_string();
-        tokio::task::spawn_blocking(move || {
-            reranker.rerank(&query_owned, fused, &snapshot.retriever.lexical)
-        })
-        .await
-        .map_err(|e| format!("tarefa de reranking falhou: {e}"))?
     }
 
     async fn search(&self, tenant: &str, query: &str, k: usize) -> Result<RetrievalBatch, String> {
@@ -552,7 +571,10 @@ impl<S: ChunkStore> InvariantRetriever<S> {
         }
         let dense_ids = dense.map(|chunks| chunks.into_iter().map(|c| c.id).collect());
         let fused = snapshot.retriever.retrieve(query, dense_ids)?;
-        let mut ranked = self.rerank_isolated(snapshot, query, fused).await?;
+        let mut ranked = self
+            .reranker
+            .rerank_async(query, fused, &snapshot.retriever.lexical)
+            .await?;
         ranked.truncate(k);
         if ranked.is_empty() {
             return Ok(batch);
