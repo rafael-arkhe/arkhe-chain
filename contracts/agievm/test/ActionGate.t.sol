@@ -1156,6 +1156,30 @@ contract ActionGateTest is Test {
         uint64 promptTokens,
         uint64 completionTokens
     ) internal pure returns (IBitLlmReceiptValidator.BitLlmInferenceReceipt memory receipt) {
+        return _buildBitLlmReceiptWithAttestation(
+            bitLlmValidator,
+            proposalHash,
+            modelId,
+            weightsClaim,
+            responseBytes,
+            promptTokens,
+            completionTokens,
+            keccak256("bitllm-tee-quote-v1"),
+            keccak256("bitllm-microkernel-policy-allow-v1")
+        );
+    }
+
+    function _buildBitLlmReceiptWithAttestation(
+        BitLlmReceiptValidator bitLlmValidator,
+        bytes32 proposalHash,
+        bytes32 modelId,
+        bytes32 weightsClaim,
+        bytes memory responseBytes,
+        uint64 promptTokens,
+        uint64 completionTokens,
+        bytes32 teeQuoteHash,
+        bytes32 microkernelPolicyHash
+    ) internal pure returns (IBitLlmReceiptValidator.BitLlmInferenceReceipt memory receipt) {
         uint256 clientPk = 0xC11E17;
         uint256 serverPk = 0x5E20E2;
         address clientSigner = vm.addr(clientPk);
@@ -1171,7 +1195,9 @@ contract ActionGateTest is Test {
             completionTokens,
             accountedTokens,
             clientSigner,
-            serverSigner
+            serverSigner,
+            teeQuoteHash,
+            microkernelPolicyHash
         );
         (uint8 cv, bytes32 cr, bytes32 cs) = vm.sign(clientPk, digest);
         (uint8 sv, bytes32 sr, bytes32 ss) = vm.sign(serverPk, digest);
@@ -1186,7 +1212,9 @@ contract ActionGateTest is Test {
             clientSigner: clientSigner,
             serverSigner: serverSigner,
             clientSig: abi.encodePacked(cr, cs, cv),
-            serverSig: abi.encodePacked(sr, ss, sv)
+            serverSig: abi.encodePacked(sr, ss, sv),
+            teeQuoteHash: teeQuoteHash,
+            microkernelPolicyHash: microkernelPolicyHash
         });
     }
 
@@ -2429,9 +2457,112 @@ contract ActionGateTest is Test {
         assertFalse(leanImt.isNullifierConsumed(address(gate), POLICY_ID, nullifierProofOnly));
     }
 
+    /// @notice Saídas de modelos open-weight em `ActionType.TOOL_CALL` devem reverter sem
+    ///         `WormGraphReceiptAnchor` (fail-closed) e rejeitar recibos sem `teeQuoteHash` ou
+    ///         `microkernelPolicyHash` vinculados.
+    function testOpenWeightEffectRevertsWithoutAttestedEvidentiaryAnchoring() public {
+        BitLlmReceiptValidator bitLlmValidator = new BitLlmReceiptValidator();
+        AegisPolicyRegistry policyReg = new AegisPolicyRegistry();
+        bytes32 canonicalWeights = sha256("open-weight-tool-call-weights-v1");
+        bytes32 skillId = keccak256("skill-open-weight-exec");
+        bytes32 skillHash = keccak256("skill-open-weight-exec-hash-v1");
+        address skillGov = address(0x607E);
+
+        policyReg.setGovernance(skillGov);
+        vm.prank(skillGov);
+        policyReg.pinSkill(skillId, skillHash);
+        registry.bindModelWeightsHash(MODEL_ID, canonicalWeights);
+        gate.setPolicyRegistry(policyReg);
+        gate.setBitLlmReceiptValidator(bitLlmValidator);
+
+        (ActionGate.ActionRequestV2 memory req,) =
+            _buildSignedBasicRequestV2(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+        req.actionType = ActionGate.ActionType.TOOL_CALL;
+        req.capabilityFlags = gate.CAP_SKILL_PIN();
+        req.skillId = skillId;
+        req.skillHash = skillHash;
+        bytes32 reqHash = gate.computeRequestV2MessageHash(req);
+        {
+            (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, reqHash);
+            req.signature = abi.encodePacked(r, s, v);
+        }
+
+        IBitLlmReceiptValidator.BitLlmInferenceReceipt memory validReceipt = _buildBitLlmReceipt(
+            bitLlmValidator, PROPOSAL_HASH, MODEL_ID, canonicalWeights, bytes("tool-call-open-weight-out"), 80, 20
+        );
+
+        // 1. Sem `WormGraphReceiptAnchor` configurado (`receiptAnchor == address(0)`), DEVE reverter fail-closed.
+        vm.expectRevert(ActionGate.MissingAttestedEvidentiaryAnchor.selector);
+        gate.executeRequestV2WithBitLlmReceipt(req, validReceipt);
+
+        // 2. Modelo open-weight tentando `TOOL_CALL` sem recibo atestado também DEVE reverter fail-closed.
+        WormGraphReceiptAnchor anchor = new WormGraphReceiptAnchor(address(gate));
+        gate.setReceiptAnchor(anchor);
+
+        vm.expectRevert(ActionGate.MissingAttestedEvidentiaryAnchor.selector);
+        gate.executeRequestV2(req);
+
+        // 3. Recibo apenas com ECDSA + modelWeightsHash mas sem `teeQuoteHash` (bytes32(0)) rejeita fail-closed.
+        IBitLlmReceiptValidator.BitLlmInferenceReceipt memory noTeeReceipt = _buildBitLlmReceiptWithAttestation(
+            bitLlmValidator,
+            PROPOSAL_HASH,
+            MODEL_ID,
+            canonicalWeights,
+            bytes("tool-call-no-tee"),
+            80,
+            20,
+            bytes32(0),
+            keccak256("bitllm-microkernel-policy-allow-v1")
+        );
+        ActionGate.GateResult memory resNoTee = gate.executeRequestV2WithBitLlmReceipt(req, noTeeReceipt);
+        assertFalse(resNoTee.approved);
+        assertEq(resNoTee.reasonCode, ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION);
+        assertEq(anchor.sequence(), 0);
+
+        // 4. Recibo sem `microkernelPolicyHash` (bytes32(0)) rejeita fail-closed.
+        IBitLlmReceiptValidator.BitLlmInferenceReceipt memory noPolicyReceipt = _buildBitLlmReceiptWithAttestation(
+            bitLlmValidator,
+            PROPOSAL_HASH,
+            MODEL_ID,
+            canonicalWeights,
+            bytes("tool-call-no-policy"),
+            80,
+            20,
+            keccak256("bitllm-tee-quote-v1"),
+            bytes32(0)
+        );
+        ActionGate.GateResult memory resNoPolicy = gate.executeRequestV2WithBitLlmReceipt(req, noPolicyReceipt);
+        assertFalse(resNoPolicy.approved);
+        assertEq(resNoPolicy.reasonCode, ReasonCodes.REJECTED_POLICY_VIOLATION);
+        assertEq(anchor.sequence(), 0);
+
+        // 5. Com `WormGraphReceiptAnchor`, `teeQuoteHash` e `microkernelPolicyHash` válidos -> aprova e ancora.
+        ActionGate.GateResult memory resOk = gate.executeRequestV2WithBitLlmReceipt(req, validReceipt);
+        assertTrue(resOk.approved);
+        assertEq(resOk.reasonCode, ReasonCodes.APPROVED);
+        assertEq(anchor.sequence(), 1);
+
+        (
+            bytes32 anchoredReceiptHash,
+            bytes32 anchoredWeights,
+            bytes32 anchoredTeeQuote,
+            bytes32 anchoredPolicy,
+            uint64 anchoredSeq,
+            bytes32 anchoredMmrRoot
+        ) = gate.receiptEvidentiaryAnchoring(resOk.receiptHash);
+        assertEq(anchoredReceiptHash, resOk.receiptHash);
+        assertEq(anchoredWeights, canonicalWeights);
+        assertEq(anchoredTeeQuote, validReceipt.teeQuoteHash);
+        assertEq(anchoredPolicy, validReceipt.microkernelPolicyHash);
+        assertEq(anchoredSeq, 1);
+        assertTrue(anchoredMmrRoot != bytes32(0));
+    }
+
     function test_asm_state_transition_emits_receipt_and_blocks_unauthorized() public {
-        AegisPolicyRegistry registry = new AegisPolicyRegistry(address(this));
-        gate.setPolicyRegistry(registry);
+        AegisPolicyRegistry policyReg = new AegisPolicyRegistry();
+        address asmGov = address(0xA5A1);
+        policyReg.setGovernance(asmGov);
+        gate.setPolicyRegistry(policyReg);
 
         string memory asmDapp = "asm.working_memory";
         bytes32 asmSkillId = keccak256(bytes(asmDapp));
@@ -2439,6 +2570,9 @@ contract ActionGateTest is Test {
         bytes32 asmScope = keccak256("scope:asm:working-memory:v1");
         bytes memory pubkey = abi.encodePacked(signer);
         bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
+
+        // Nas etapas 1..3 (rejeitadas), chat() não deve ser chamado; apenas a etapa 4 (autorizada) chama chat() uma vez.
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 1);
 
         // 1. STATE_TRANSITION sem CAP_SKILL_PIN nem CAP_TYPED_ACTION falha fechado sem chamar chat() nem avançar nonce.
         (ActionGate.ActionRequestV2 memory unauthFlagsReq,) =
@@ -2451,7 +2585,6 @@ contract ActionGateTest is Test {
             (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, unauthFlagsHash);
             unauthFlagsReq.signature = abi.encodePacked(r, s, v);
         }
-        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
         ActionGate.GateResult memory resNoFlags = gate.executeRequestV2(unauthFlagsReq);
         assertFalse(resNoFlags.approved);
         assertEq(resNoFlags.reasonCode, ReasonCodes.REJECTED_UNPINNED_SKILL);
@@ -2471,7 +2604,6 @@ contract ActionGateTest is Test {
             (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, unpinnedHash);
             unpinnedReq.signature = abi.encodePacked(r, s, v);
         }
-        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
         ActionGate.GateResult memory resUnpinned = gate.executeRequestV2(unpinnedReq);
         assertFalse(resUnpinned.approved);
         assertEq(resUnpinned.reasonCode, ReasonCodes.REJECTED_UNPINNED_SKILL);
@@ -2479,7 +2611,8 @@ contract ActionGateTest is Test {
         assertEq(gate.lastNonce(signerKey), 0);
 
         // Pinagem autorizada da skill ASM no AegisPolicyRegistry.
-        registry.pinSkill(asmSkillId, asmSkillHash);
+        vm.prank(asmGov);
+        policyReg.pinSkill(asmSkillId, asmSkillHash);
 
         // 3. STATE_TRANSITION com skill pinada mas actionScope == bytes32(0) falha fechado (REJECTED_POLICY_SCOPE_MISMATCH).
         (ActionGate.ActionRequestV2 memory zeroScopeReq,) =
@@ -2494,7 +2627,6 @@ contract ActionGateTest is Test {
             (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, zeroScopeHash);
             zeroScopeReq.signature = abi.encodePacked(r, s, v);
         }
-        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
         ActionGate.GateResult memory resZeroScope = gate.executeRequestV2(zeroScopeReq);
         assertFalse(resZeroScope.approved);
         assertEq(resZeroScope.reasonCode, ReasonCodes.REJECTED_POLICY_SCOPE_MISMATCH);
