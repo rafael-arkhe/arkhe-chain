@@ -37,11 +37,17 @@ use subtle::ConstantTimeEq;
 use tokio::sync::{mpsc, Mutex};
 use tracing::warn;
 
+/// Timeout padrão de conexão TCP/TLS para clientes HTTP de KMS e TSA.
+pub const DEFAULT_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Tamanho máximo permitido (64 KiB) para corpo de resposta JSON do KMS.
+pub const MAX_KMS_RESPONSE_BYTES: usize = 64 * 1024;
+
+/// Tamanho máximo permitido (1 MiB) para corpo de resposta DER da TSA RFC 3161.
+pub const MAX_TSA_RESPONSE_BYTES: usize = 1024 * 1024;
+
 /// Teto máximo de bytes lidos por resposta HTTP de serviços KMS/TSA (1 MiB).
 pub const MAX_CUSTODY_HTTP_RESPONSE_BYTES: usize = 1024 * 1024;
-
-/// Timeout de conexão TCP/TLS para egresso HTTP de KMS/TSA.
-const CUSTODY_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn is_metadata_hostname(host_lower: &str) -> bool {
     matches!(
@@ -123,32 +129,63 @@ pub fn validate_custody_service_url(raw: &str) -> Result<reqwest::Url, CustodyEr
     Ok(parsed)
 }
 
-async fn read_bounded_http_body(
-    mut resp: reqwest::Response,
-    max_bytes: usize,
-) -> Result<Vec<u8>, String> {
-    if let Some(content_len) = resp.content_length() {
-        if content_len > max_bytes as u64 {
-            return Err(format!(
-                "response body exceeds limit of {max_bytes} bytes (Content-Length: {content_len})"
-            ));
-        }
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
-        if bytes.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(format!("response body exceeds limit of {max_bytes} bytes"));
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
-}
-
 fn apply_w3c_headers(mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
     for (name, value) in arkhe_telemetry::current_w3c_headers() {
         req = req.header(name, value);
     }
     req
+}
+
+fn build_hardened_http_client(
+    timeout: Duration,
+    label: &str,
+    err_ctor: fn(String) -> CustodyError,
+) -> Result<reqwest::Client, CustodyError> {
+    let connect_timeout = DEFAULT_HTTP_CONNECT_TIMEOUT.min(timeout);
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(connect_timeout)
+        .timeout(timeout)
+        .build()
+        .map_err(|e| err_ctor(format!("{label} HTTP client error: {e}")))
+}
+
+async fn read_bounded_response_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+    err_ctor: fn(String) -> CustodyError,
+) -> Result<Vec<u8>, CustodyError> {
+    if resp.status().is_redirection() {
+        return Err(err_ctor(format!(
+            "{label} rejected HTTP redirect {}",
+            resp.status()
+        )));
+    }
+    if !resp.status().is_success() {
+        return Err(err_ctor(format!("{label} returned HTTP {}", resp.status())));
+    }
+    if let Some(content_len) = resp.content_length() {
+        if content_len > max_bytes as u64 {
+            return Err(err_ctor(format!(
+                "{label} Content-Length {content_len} exceeds limit of {max_bytes} bytes"
+            )));
+        }
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| err_ctor(format!("{label} body read failed: {e}")))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(err_ctor(format!(
+                "{label} response body exceeds limit of {max_bytes} bytes"
+            )));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 /// Remote KMS/HSM signer for custody commitment checkpoints.
@@ -184,12 +221,7 @@ impl HttpKmsCheckpointSigner {
         let endpoint = endpoint.into();
         let validated = validate_custody_service_url(&endpoint)
             .map_err(|e| CustodyError::Kms(format!("KMS endpoint rejected: {e}")))?;
-        let client = reqwest::Client::builder()
-            .timeout(timeout)
-            .connect_timeout(CUSTODY_HTTP_CONNECT_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| CustodyError::Kms(format!("KMS HTTP client error: {e}")))?;
+        let client = build_hardened_http_client(timeout, "KMS", CustodyError::Kms)?;
         Ok(Self {
             endpoint: validated.to_string(),
             bearer_token: bearer_token.into(),
@@ -229,16 +261,10 @@ impl KmsCheckpointSigner for HttpKmsCheckpointSigner {
         .send()
         .await
         .map_err(|e| CustodyError::Kms(format!("KMS request failed: {e}")))?;
-        if !resp.status().is_success() {
-            return Err(CustodyError::Kms(format!(
-                "KMS returned HTTP {}",
-                resp.status()
-            )));
-        }
-        let raw_body = read_bounded_http_body(resp, MAX_CUSTODY_HTTP_RESPONSE_BYTES)
-            .await
-            .map_err(|e| CustodyError::Kms(format!("KMS body read failed: {e}")))?;
-        let body: Resp = serde_json::from_slice(&raw_body)
+        let raw_bytes =
+            read_bounded_response_bytes(resp, MAX_KMS_RESPONSE_BYTES, "KMS", CustodyError::Kms)
+                .await?;
+        let body: Resp = serde_json::from_slice(&raw_bytes)
             .map_err(|e| CustodyError::Kms(format!("invalid KMS response JSON: {e}")))?;
         Ok((
             body.signature_b64,
@@ -288,12 +314,7 @@ impl HttpTsaClient {
         let endpoint = endpoint.into();
         let validated = validate_custody_service_url(&endpoint)
             .map_err(|e| CustodyError::Tsa(format!("TSA endpoint rejected: {e}")))?;
-        let client = reqwest::Client::builder()
-            .timeout(timeout)
-            .connect_timeout(CUSTODY_HTTP_CONNECT_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| CustodyError::Tsa(format!("TSA HTTP client error: {e}")))?;
+        let client = build_hardened_http_client(timeout, "TSA", CustodyError::Tsa)?;
         Ok(Self {
             endpoint: validated.to_string(),
             bearer_token,
@@ -319,15 +340,9 @@ impl TsaClient for HttpTsaClient {
             .send()
             .await
             .map_err(|e| CustodyError::Tsa(format!("TSA request failed: {e}")))?;
-        if !resp.status().is_success() {
-            return Err(CustodyError::Tsa(format!(
-                "TSA returned HTTP {}",
-                resp.status()
-            )));
-        }
-        let tsr_bytes = read_bounded_http_body(resp, MAX_CUSTODY_HTTP_RESPONSE_BYTES)
-            .await
-            .map_err(|e| CustodyError::Tsa(format!("TSA body read failed: {e}")))?;
+        let tsr_bytes =
+            read_bounded_response_bytes(resp, MAX_TSA_RESPONSE_BYTES, "TSA", CustodyError::Tsa)
+                .await?;
         parse_timestamp_resp_der(&tsr_bytes)
             .map_err(|e| CustodyError::Tsa(format!("invalid RFC 3161 TimeStampResp: {e}")))
     }
@@ -1836,5 +1851,122 @@ mod tests {
 
         handle.abort();
         provider.shutdown().unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_kms_and_tsa_clients_reject_redirects_and_oversized_responses() {
+        use std::sync::atomic::AtomicUsize;
+
+        let redirect_target_hits = Arc::new(AtomicUsize::new(0));
+        let hits_kms = Arc::clone(&redirect_target_hits);
+        let hits_tsa = Arc::clone(&redirect_target_hits);
+
+        let mock_app = Router::new()
+            .route(
+                "/kms/redirect",
+                post(|| async { (StatusCode::FOUND, [(header::LOCATION, "/kms/secret")], "") }),
+            )
+            .route(
+                "/kms/secret",
+                post(move || {
+                    let hits = Arc::clone(&hits_kms);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        Json(serde_json::json!({
+                            "signature_b64": "AAAA",
+                            "key_id": "kms-secret-key"
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/kms/oversized",
+                post(|| async {
+                    let pad = "A".repeat(MAX_KMS_RESPONSE_BYTES + 128);
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        format!(r#"{{"signature_b64":"{pad}","key_id":"k"}}"#),
+                    )
+                }),
+            )
+            .route(
+                "/tsa/redirect",
+                post(|| async { (StatusCode::FOUND, [(header::LOCATION, "/tsa/secret")], "") }),
+            )
+            .route(
+                "/tsa/secret",
+                post(move || {
+                    let hits = Arc::clone(&hits_tsa);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        (StatusCode::OK, vec![0x30u8, 0x00])
+                    }
+                }),
+            )
+            .route(
+                "/tsa/oversized",
+                post(|| async { (StatusCode::OK, vec![0x30u8; MAX_TSA_RESPONSE_BYTES + 1]) }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let kms_redirect = HttpKmsCheckpointSigner::new(
+            format!("http://{addr}/kms/redirect"),
+            "kms-token",
+            "kms-test-key",
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(
+            kms_redirect.sign_commitment(&[0x11; 32]).await.is_err(),
+            "HttpKmsCheckpointSigner deve rejeitar redirect 302 com Policy::none()"
+        );
+
+        let kms_oversized = HttpKmsCheckpointSigner::new(
+            format!("http://{addr}/kms/oversized"),
+            "kms-token",
+            "kms-test-key",
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(
+            kms_oversized.sign_commitment(&[0x22; 32]).await.is_err(),
+            "HttpKmsCheckpointSigner deve rejeitar corpo acima de MAX_KMS_RESPONSE_BYTES"
+        );
+
+        let tsa_redirect = HttpTsaClient::new(
+            format!("http://{addr}/tsa/redirect"),
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(
+            tsa_redirect.timestamp_digest(&[0x33; 32]).await.is_err(),
+            "HttpTsaClient deve rejeitar redirect 302 com Policy::none()"
+        );
+
+        let tsa_oversized = HttpTsaClient::new(
+            format!("http://{addr}/tsa/oversized"),
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(
+            tsa_oversized.timestamp_digest(&[0x44; 32]).await.is_err(),
+            "HttpTsaClient deve rejeitar corpo acima de MAX_TSA_RESPONSE_BYTES"
+        );
+
+        assert_eq!(
+            redirect_target_hits.load(Ordering::SeqCst),
+            0,
+            "Policy::none() não pode seguir redirecionamentos em KMS ou TSA"
+        );
+
+        handle.abort();
     }
 }

@@ -1501,7 +1501,7 @@ test('test_roleplay_tables_caches_schema_per_connection_consolidates_pragmas_and
       'roleplay_n1_verification_events',
     ]);
 
-    // 4. Transação revertida (ROLLBACK) não envenena o cache WeakSet
+    // 4. Transação revertida (ROLLBACK) não envenena o cache de runSchemaInitOnce
     txConn.exec('BEGIN IMMEDIATE');
     assert.equal(txConn.isTransaction, true);
     roleplayTables(txConn);

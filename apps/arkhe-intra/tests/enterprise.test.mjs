@@ -24,7 +24,7 @@ const {
 } = await import('../lib/pix-gateway-client.mjs');
 const { handle } = await import('../lib/http.mjs');
 const { db, auditIntegrity, events } = await import('../lib/store.mjs');
-const { ENTERPRISE_TTL_MS, purgeExpiredEnterpriseRecords, tables } = await import('../lib/enterprise.mjs');
+const { ENTERPRISE_TTL_MS, enterpriseTables, purgeExpiredEnterpriseRecords, tables } = await import('../lib/enterprise.mjs');
 const { suggestSector, resolveSector, CNAE_PRIORITY, enterpriseOperationalPolicies } = await import('../lib/enterprise-catalog.mjs');
 const { buildPurgeReceipt, sha256Canonical, canonicalizeJcsValue } = await import('../lib/lgpd-retention.mjs');
 const credentials = JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, 'credentials.json')));
@@ -783,6 +783,7 @@ test('buildPurgeReceipt enforces NFC-JCS canonicalization, rejects NaN/negative 
 });
 
 test('enterprise tables caches schema DDL per connection and handles rollback', () => {
+  assert.equal(enterpriseTables, tables);
   const instrument = (conn) => {
     const counts = { ddl: 0, pragmaTableInfo: 0 };
     const origExec = conn.exec.bind(conn);
@@ -809,7 +810,7 @@ test('enterprise tables caches schema DDL per connection and handles rollback', 
 
     spy.reset();
     tables(conn);
-    tables(conn);
+    enterpriseTables(conn);
     assert.equal(spy.counts.ddl, 0, 'chamadas repetidas na mesma conexão não devem reexecutar DDL');
     assert.equal(spy.counts.pragmaTableInfo, 0);
 
@@ -844,7 +845,7 @@ test('enterprise tables caches schema DDL per connection and handles rollback', 
       'enterprise_representation_challenges',
     ]);
 
-    // 4. Transação revertida (ROLLBACK) não envenena o cache WeakSet
+    // 4. Transação revertida (ROLLBACK) não envenena o cache de runSchemaInitOnce
     txConn.exec('BEGIN IMMEDIATE');
     assert.equal(txConn.isTransaction, true);
     tables(txConn);
