@@ -511,31 +511,48 @@ test('api_keys_tab_clears_error_on_copy_success_and_cleans_up_copy_timers', () =
     /useEffect\(\(\)\s*=>\s*\{\s*return\s*\(\)\s*=>\s*\{[\s\S]*?clearResettableTimer\(secretCopyTimerRef\)[\s\S]*?clearResettableTimer\(curlCopyTimerRef\)[\s\S]*?\};\s*\},\s*\[\]\);/,
   );
 
-  // handleCopySecret clears stale error on success and schedules resettable 2000ms timer
+  // Imports canonical copyTextToClipboard helper and avoids direct navigator.clipboard access
+  assert.match(
+    tabSource,
+    /import\s*\{[^}]*\bcopyTextToClipboard\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+    'api-keys-tab.tsx deve importar copyTextToClipboard de @/lib/client',
+  );
+  assert.doesNotMatch(
+    tabSource,
+    /navigator\.clipboard\.writeText/,
+    'api-keys-tab.tsx não deve chamar navigator.clipboard.writeText diretamente',
+  );
+  assert.equal(
+    tabSource.includes('navigator.clipboard'),
+    false,
+    'api-keys-tab.tsx não deve acessar navigator.clipboard diretamente',
+  );
+
+  // handleCopySecret delegates to copyTextToClipboard, clears stale error on success, and uses result.error on failure
   const secretHandlerMatch = tabSource.match(
     /async function handleCopySecret\(\)\s*\{[\s\S]*?\n  \}/,
   );
   assert.ok(secretHandlerMatch, 'handleCopySecret deve existir em api-keys-tab.tsx');
   assert.match(
     secretHandlerMatch[0],
-    /await navigator\.clipboard\.writeText\(reveal\.secret\);[\s\S]*?setError\(''\);[\s\S]*?setCopied\(true\);[\s\S]*?scheduleResettableTimer\(secretCopyTimerRef,\s*\(\)\s*=>\s*setCopied\(false\),\s*2000\);/,
+    /const\s+result\s*=\s*await\s+copyTextToClipboard\(reveal\.secret\);[\s\S]*?if\s*\(\s*result\.ok\s*\)[\s\S]*?setError\(''\);[\s\S]*?setCopied\(true\);[\s\S]*?scheduleResettableTimer\(secretCopyTimerRef,\s*\(\)\s*=>\s*setCopied\(false\),\s*2000\);/,
   );
   assert.match(
     secretHandlerMatch[0],
-    /catch\s*\{[\s\S]*?clearResettableTimer\(secretCopyTimerRef\);[\s\S]*?setCopied\(false\);/,
+    /else\s*\{[\s\S]*?clearResettableTimer\(secretCopyTimerRef\);[\s\S]*?setCopied\(false\);[\s\S]*?setError\(result\.error\);[\s\S]*?setCopyAnnouncement\(result\.error\);/,
   );
 
-  // handleCopyCurl clears stale error on success and schedules resettable 2000ms timer
+  // handleCopyCurl delegates to copyTextToClipboard, clears stale error on success, and uses result.error on failure
   const curlHandlerMatch = tabSource.match(
     /async function handleCopyCurl\(\)\s*\{[\s\S]*?\n  \}/,
   );
   assert.ok(curlHandlerMatch, 'handleCopyCurl deve existir em api-keys-tab.tsx');
   assert.match(
     curlHandlerMatch[0],
-    /await navigator\.clipboard\.writeText\(buildVerifyCurlSnippet\(reveal\.secret,\s*reveal\.seat\)\);[\s\S]*?setError\(''\);[\s\S]*?setCopiedCurl\(true\);[\s\S]*?scheduleResettableTimer\(curlCopyTimerRef,\s*\(\)\s*=>\s*setCopiedCurl\(false\),\s*2000\);/,
+    /const\s+result\s*=\s*await\s+copyTextToClipboard\(buildVerifyCurlSnippet\(reveal\.secret,\s*reveal\.seat\)\);[\s\S]*?if\s*\(\s*result\.ok\s*\)[\s\S]*?setError\(''\);[\s\S]*?setCopiedCurl\(true\);[\s\S]*?scheduleResettableTimer\(curlCopyTimerRef,\s*\(\)\s*=>\s*setCopiedCurl\(false\),\s*2000\);/,
   );
   assert.match(
     curlHandlerMatch[0],
-    /catch\s*\{[\s\S]*?clearResettableTimer\(curlCopyTimerRef\);[\s\S]*?setCopiedCurl\(false\);/,
+    /else\s*\{[\s\S]*?clearResettableTimer\(curlCopyTimerRef\);[\s\S]*?setCopiedCurl\(false\);[\s\S]*?setError\(result\.error\);[\s\S]*?setCopyAnnouncement\(result\.error\);/,
   );
 });

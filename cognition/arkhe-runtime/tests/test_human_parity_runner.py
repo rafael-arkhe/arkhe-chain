@@ -145,12 +145,13 @@ def test_human_parity_runner_evaluates_real_agent_and_blocks_jagged_frontier() -
     assert jagged_result.global_agi_validated is False
     assert jagged_result.parity_report.global_agi_validated is False
 
-    # 3. Scorecard Patchwork AGI v2.0 promove D2 para nível 2 ancorado neste teste executável.
+    # 3. Scorecard Patchwork AGI v2.0 promove D2 para nível 3 ancorado neste teste executável com recibo SHA-256.
     repo_root = Path(__file__).resolve().parents[3]
     scorecard = build_default_patchwork_scorecard_v2(repo_root=repo_root)
-    assert scorecard.items["D2"].level == 2
+    assert scorecard.items["D2"].level == 3
     assert any(
         ref.test_name == "test_human_parity_runner_evaluates_real_agent_and_blocks_jagged_frontier"
+        and len(ref.evidence_digest) == 64
         for ref in scorecard.items["D2"].evidence
     )
     assert scorecard.global_agi_validated is False

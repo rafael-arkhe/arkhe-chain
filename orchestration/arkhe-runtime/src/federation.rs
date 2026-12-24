@@ -28,8 +28,9 @@ pub use crate::federation_config::{
     EffectProfile, EvidenceAnchorEndpoint, FederatedExecutionOutcome, FederationAuditEvent,
     FederationConfig, FederationError, FleetOodReporterConfig, PrewarmReport,
     PublishedSeamS7Authority, RegionalHubEndpoint, SeamS7EnvelopeConfig, SeamS7PublisherConfig,
-    DEFAULT_FLEET_OOD_CONNECT_TIMEOUT_MS, DEFAULT_FLEET_OOD_REQUEST_TIMEOUT_MS,
-    DEFAULT_MAX_ACAL_CALIBRATION_ERROR_E6, DEFAULT_MAX_CROSS_INSTANCE_CALIBRATION_DIVERGENCE_E6,
+    DEFAULT_CASCADE_REVOCATION_SLA_MS, DEFAULT_FLEET_OOD_CONNECT_TIMEOUT_MS,
+    DEFAULT_FLEET_OOD_REQUEST_TIMEOUT_MS, DEFAULT_MAX_ACAL_CALIBRATION_ERROR_E6,
+    DEFAULT_MAX_CROSS_INSTANCE_CALIBRATION_DIVERGENCE_E6, PHYSICAL_CASCADE_REVOCATION_SLA_MS,
 };
 use crate::federation_pool::{
     spawn_mtls_refresher, EwmaHubHealthTracker, HubHealthConfig, HubHealthSnapshot,
@@ -447,6 +448,20 @@ impl FederationCoordinator {
         self
     }
 
+    /// Configura o budget global de SLA (ms) aplicado à revogação em cascata de autoridades Seam S7
+    /// (padrão `500 ms` em modo federado; configurável para `100 ms` em modo físico).
+    #[must_use]
+    pub fn with_cascade_revocation_sla_ms(mut self, sla_ms: u64) -> Self {
+        self.config.cascade_revocation_sla_ms = sla_ms;
+        self
+    }
+
+    /// Retorna o budget global de SLA (ms) configurado para revogação em cascata Seam S7.
+    #[must_use]
+    pub fn cascade_revocation_sla_ms(&self) -> u64 {
+        self.config.cascade_revocation_sla_ms
+    }
+
     /// Acopla um [`FleetOodDemotionReporter`] para reportar desvios OOD/quarentena da frota L10
     /// ao gancho `AegisPolicyRegistry.reportFleetOodShift`.
     #[must_use]
@@ -568,63 +583,179 @@ impl FederationCoordinator {
             return Ok(Vec::new());
         };
 
-        let mut revoked_txs = Vec::new();
-        let mut errors = Vec::new();
+        let started_at = Instant::now();
+        let sla_ms = self.config.cascade_revocation_sla_ms;
+        let sla_budget = Duration::from_millis(sla_ms);
+        let total_tokens = active_tokens.len();
 
-        for token in &active_tokens {
-            match publisher
-                .revoke_authority_token(
-                    token.proposal_hash,
-                    token.model_id,
-                    token.message_hash,
-                    token.signer_key,
-                )
-                .await
-            {
-                Ok(tx_hash) => {
-                    let revoked_at_unix = current_unix_secs();
-                    if let Err(wal_err) = self.seam_s7_authority_store.record_revoked(
-                        &token.token_id,
-                        revoked_at_unix,
-                        &tx_hash,
-                    ) {
-                        errors.push(format!(
-                            "token={} (WAL revoke persist failed): {wal_err}",
-                            token.token_id
-                        ));
-                    } else {
-                        revoked_txs.push(tx_hash);
-                    }
-                }
-                Err(pub_err) => {
-                    errors.push(format!("token={}: {pub_err}", token.token_id));
-                }
-            }
-        }
-
-        if !errors.is_empty() {
-            let err = FederationError::SeamS7RevocationFailed {
+        if sla_ms == 0 {
+            let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+            metrics::histogram!("arkhe_federation_cascade_revocation_latency_ms")
+                .record(elapsed_ms as f64);
+            let err = FederationError::SeamS7RevocationSlaExceeded {
+                elapsed_ms,
+                sla_ms,
+                revoked_count: 0,
+                total_tokens,
                 reason: format!(
-                    "cascade revocation failed for {}/{} tokens (trigger={trigger_reason}): {}",
-                    errors.len(),
-                    active_tokens.len(),
-                    errors.join("; ")
+                    "cascade revocation SLA budget must be > 0 (trigger={trigger_reason})"
                 ),
             };
+            let detail = format!(
+                "elapsed_ms={elapsed_ms};sla_ms={sla_ms};revoked_count=0;total_tokens={total_tokens};trigger={trigger_reason};error={err}"
+            );
             let _ = self
                 .emit_correlated_audit(
                     correlation_id,
                     "seam_s7_cascade_revocation",
                     trigger_digest,
                     err.error_code(),
-                    &err.to_string(),
+                    &detail,
+                )
+                .await;
+            return Err(err);
+        }
+
+        let mut join_set = tokio::task::JoinSet::new();
+        for (idx, token) in active_tokens.iter().cloned().enumerate() {
+            let publisher = Arc::clone(publisher);
+            join_set.spawn(async move {
+                let outcome = tokio::time::timeout(
+                    sla_budget,
+                    publisher.revoke_authority_token(
+                        token.proposal_hash,
+                        token.model_id,
+                        token.message_hash,
+                        token.signer_key,
+                    ),
+                )
+                .await;
+                (idx, token.token_id, outcome)
+            });
+        }
+
+        let mut revoked_by_idx: Vec<(usize, String)> = Vec::with_capacity(total_tokens);
+        let mut errors: Vec<String> = Vec::new();
+        let mut sla_timed_out = false;
+
+        while !join_set.is_empty() {
+            let Some(remaining) = sla_budget.checked_sub(started_at.elapsed()) else {
+                sla_timed_out = true;
+                let pending = join_set.len();
+                join_set.abort_all();
+                errors.push(format!(
+                    "global SLA budget ({sla_ms}ms) exceeded with {pending} pending token(s)"
+                ));
+                break;
+            };
+
+            match tokio::time::timeout(remaining, join_set.join_next()).await {
+                Ok(Some(Ok((idx, token_id, Ok(Ok(tx_hash)))))) => {
+                    let revoked_at_unix = current_unix_secs();
+                    if let Err(wal_err) = self.seam_s7_authority_store.record_revoked(
+                        &token_id,
+                        revoked_at_unix,
+                        &tx_hash,
+                    ) {
+                        errors.push(format!(
+                            "token={token_id} (WAL revoke persist failed): {wal_err}"
+                        ));
+                    } else {
+                        revoked_by_idx.push((idx, tx_hash));
+                    }
+                }
+                Ok(Some(Ok((_idx, token_id, Ok(Err(pub_err)))))) => {
+                    errors.push(format!("token={token_id}: {pub_err}"));
+                }
+                Ok(Some(Ok((_idx, token_id, Err(_elapsed))))) => {
+                    sla_timed_out = true;
+                    errors.push(format!(
+                        "token={token_id}: revocation timed out after {sla_ms}ms SLA"
+                    ));
+                }
+                Ok(Some(Err(join_err))) => {
+                    errors.push(format!("revocation task failed: {join_err}"));
+                }
+                Ok(None) => break,
+                Err(_elapsed) => {
+                    sla_timed_out = true;
+                    let pending = join_set.len();
+                    join_set.abort_all();
+                    errors.push(format!(
+                        "global SLA budget ({sla_ms}ms) exceeded with {pending} pending token(s)"
+                    ));
+                    break;
+                }
+            }
+        }
+
+        revoked_by_idx.sort_by_key(|(idx, _)| *idx);
+        let revoked_txs: Vec<String> = revoked_by_idx.into_iter().map(|(_, tx)| tx).collect();
+        let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        metrics::histogram!("arkhe_federation_cascade_revocation_latency_ms")
+            .record(elapsed_ms as f64);
+
+        if sla_timed_out || elapsed_ms > sla_ms {
+            let reason = if errors.is_empty() {
+                format!(
+                    "cascade revocation exceeded SLA budget (elapsed_ms={elapsed_ms}, sla_ms={sla_ms}, trigger={trigger_reason})"
+                )
+            } else {
+                format!(
+                    "cascade revocation exceeded SLA budget for {}/{total_tokens} tokens (elapsed_ms={elapsed_ms}, sla_ms={sla_ms}, trigger={trigger_reason}): {}",
+                    total_tokens.saturating_sub(revoked_txs.len()),
+                    errors.join("; ")
+                )
+            };
+            let err = FederationError::SeamS7RevocationSlaExceeded {
+                elapsed_ms,
+                sla_ms,
+                revoked_count: revoked_txs.len(),
+                total_tokens,
+                reason,
+            };
+            let detail = format!(
+                "elapsed_ms={elapsed_ms};sla_ms={sla_ms};revoked_count={};total_tokens={total_tokens};trigger={trigger_reason};error={err}",
+                revoked_txs.len()
+            );
+            let _ = self
+                .emit_correlated_audit(
+                    correlation_id,
+                    "seam_s7_cascade_revocation",
+                    trigger_digest,
+                    err.error_code(),
+                    &detail,
+                )
+                .await;
+            return Err(err);
+        }
+
+        if !errors.is_empty() {
+            let err = FederationError::SeamS7RevocationFailed {
+                reason: format!(
+                    "cascade revocation failed for {}/{total_tokens} tokens (elapsed_ms={elapsed_ms}, sla_ms={sla_ms}, trigger={trigger_reason}): {}",
+                    errors.len(),
+                    errors.join("; ")
+                ),
+            };
+            let detail = format!(
+                "elapsed_ms={elapsed_ms};sla_ms={sla_ms};revoked_count={};total_tokens={total_tokens};trigger={trigger_reason};error={err}",
+                revoked_txs.len()
+            );
+            let _ = self
+                .emit_correlated_audit(
+                    correlation_id,
+                    "seam_s7_cascade_revocation",
+                    trigger_digest,
+                    err.error_code(),
+                    &detail,
                 )
                 .await;
             return Err(err);
         }
 
         let detail = format!(
-            "revoked_count={};trigger={trigger_reason};txs={}",
+            "revoked_count={};elapsed_ms={elapsed_ms};sla_ms={sla_ms};trigger={trigger_reason};txs={}",
             revoked_txs.len(),
             revoked_txs.join(",")
         );
@@ -3802,6 +3933,7 @@ mod tests {
             emergent_policy_budget: EmergentPolicyBudget::default(),
             seam_s7: None,
             fleet_ood_reporter: None,
+            cascade_revocation_sla_ms: DEFAULT_CASCADE_REVOCATION_SLA_MS,
         };
 
         let trusted_binding = WorkloadIdentityBinding {

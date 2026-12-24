@@ -220,24 +220,39 @@ test('contrato .lighthouserc.json cobre site e apps Next.js e esta acoplado ao p
   const ciWorkflowPath = path.join(ROOT_DIR, '.github', 'workflows', 'ci.yml');
   assert.ok(existsSync(ciWorkflowPath), '.github/workflows/ci.yml ausente');
   const ciWorkflow = readFileSync(ciWorkflowPath, 'utf8');
-  const surfacesJob = extractActiveYamlJobBlock(ciWorkflow, 'surfaces-and-wasm');
-  assert.ok(surfacesJob, '.github/workflows/ci.yml deve declarar job surfaces-and-wasm');
-  assert.match(
-    surfacesJob,
-    /\bpnpm\s+test:seo\b/,
-    '.github/workflows/ci.yml (job surfaces-and-wasm) deve invocar pnpm test:seo',
+  const surfacesBody = extractActiveYamlJobBlock(ciWorkflow, 'surfaces-and-wasm');
+  assert.ok(surfacesBody, 'Job `surfaces-and-wasm` não encontrado em .github/workflows/ci.yml');
+
+  const buildAppsMatch = surfacesBody.match(/^[ \t]*-[ \t]+run:[ \t]+[^\r\n]*\bpnpm build:apps\b/m);
+  const seoStepMatch = surfacesBody.match(/^[ \t]*-[ \t]+run:[ \t]+[^\r\n]*\bpnpm test:seo\b/m);
+  const lhciStepMatch = surfacesBody.match(/^[ \t]*-[ \t]+run:[ \t]+[^\r\n]*\bpnpm check:lhci\b/m);
+
+  assert.ok(
+    buildAppsMatch,
+    'Job `surfaces-and-wasm` em .github/workflows/ci.yml deve invocar `pnpm build:apps`',
+  );
+  assert.ok(
+    seoStepMatch,
+    'Job `surfaces-and-wasm` em .github/workflows/ci.yml deve invocar `pnpm test:seo`',
+  );
+  assert.ok(
+    lhciStepMatch,
+    'Job `surfaces-and-wasm` em .github/workflows/ci.yml deve invocar `pnpm check:lhci`',
+  );
+  assert.ok(
+    lhciStepMatch.index > buildAppsMatch.index,
+    'Passo `pnpm check:lhci` em .github/workflows/ci.yml deve rodar após `pnpm build:apps`',
+  );
+
+  const aggregatorBody = extractActiveYamlJobBlock(ciWorkflow, 'ci-evidence-gate');
+  assert.ok(
+    aggregatorBody,
+    'Job agregador `ci-evidence-gate` não encontrado em .github/workflows/ci.yml',
   );
   assert.match(
-    surfacesJob,
-    /\bpnpm\s+check:lhci\b/,
-    '.github/workflows/ci.yml (job surfaces-and-wasm) deve invocar pnpm check:lhci',
-  );
-  const aggregatorJob = extractActiveYamlJobBlock(ciWorkflow, 'ci-evidence-gate');
-  assert.ok(aggregatorJob, '.github/workflows/ci.yml deve declarar job agregador ci-evidence-gate');
-  assert.match(
-    aggregatorJob,
-    /^\s*-\s*surfaces-and-wasm\s*$/m,
-    '.github/workflows/ci.yml (ci-evidence-gate) deve exigir o job surfaces-and-wasm em needs',
+    aggregatorBody,
+    /^[ \t]*-[ \t]+surfaces-and-wasm\b/m,
+    'Job agregador `ci-evidence-gate` em .github/workflows/ci.yml deve listar `surfaces-and-wasm` em `needs`',
   );
 });
 

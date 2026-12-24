@@ -269,6 +269,11 @@ async fn dispatch_http_webhook_async(
     if let Some(auth_val) = authorization_header {
         req = req.header("Authorization", auth_val);
     }
+    let req = arkhe_telemetry::apply_w3c_trace_headers(
+        req,
+        |_, _| false,
+        |req, name, value| req.header(name, value),
+    );
     let resp = req
         .send()
         .await
@@ -304,26 +309,31 @@ fn dispatch_http_webhook(
     let op_id = operation_id_hex.to_string();
     let intent = intent.clone();
     let action_input = action_input.to_vec();
+    let span = tracing::Span::current();
 
     // Sync fallback for non-async callers: runs on an isolated thread/runtime.
     let handle = std::thread::spawn(move || -> Result<Vec<u8>, String> {
+        use tracing::Instrument;
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| format!("failed to build webhook runtime: {e}"))?;
-        rt.block_on(async move {
-            let client = build_hardened_http_client(None, "webhook")?;
-            dispatch_http_webhook_async(
-                &client,
-                &url,
-                timeout_ms,
-                auth.as_deref(),
-                &intent,
-                &op_id,
-                &action_input,
-            )
-            .await
-        })
+        rt.block_on(
+            async move {
+                let client = build_hardened_http_client(None, "webhook")?;
+                dispatch_http_webhook_async(
+                    &client,
+                    &url,
+                    timeout_ms,
+                    auth.as_deref(),
+                    &intent,
+                    &op_id,
+                    &action_input,
+                )
+                .await
+            }
+            .instrument(span),
+        )
     });
 
     handle
