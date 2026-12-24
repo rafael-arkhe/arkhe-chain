@@ -454,6 +454,7 @@ pub mod detection;
 pub mod episodic;
 #[cfg(feature = "evm-anchor")]
 pub mod evm_anchor;
+pub mod export;
 pub mod fencing;
 pub mod identity;
 pub mod postgres;
