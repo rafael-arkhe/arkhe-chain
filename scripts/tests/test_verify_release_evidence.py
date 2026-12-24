@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import sys
 import tempfile
 import unittest
@@ -1271,13 +1272,23 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
 
         # 2. Subfloor tau_floor (< 0.05) and non-finite tau_floor are rejected
         for bad_tau in (0.0, 0.01, 0.0499, float("nan"), float("inf"), float("-inf")):
-            subfloor_bundle = _sign_bundle(
-                _make_m1_payload(
-                    packages_cognitive_modules=True,
-                    acal_epistemic_attestation=_make_acal_attestation(tau_floor=bad_tau),
-                ),
-                signer_identity="auditor@acme.org",
-            )
+            if math.isfinite(bad_tau):
+                subfloor_bundle = _sign_bundle(
+                    _make_m1_payload(
+                        packages_cognitive_modules=True,
+                        acal_epistemic_attestation=_make_acal_attestation(tau_floor=bad_tau),
+                    ),
+                    signer_identity="auditor@acme.org",
+                )
+            else:
+                subfloor_bundle = _sign_bundle(
+                    _make_m1_payload(
+                        packages_cognitive_modules=True,
+                        acal_epistemic_attestation=_make_acal_attestation(tau_floor=0.05),
+                    ),
+                    signer_identity="auditor@acme.org",
+                )
+                subfloor_bundle["acal_epistemic_attestation"]["tau_floor"] = bad_tau
             res_subfloor = ev.verify_evidence_bundle(subfloor_bundle)
             self.assertFalse(res_subfloor["ok"], msg=f"Expected tau_floor={bad_tau!r} to fail")
             self.assertIn(
