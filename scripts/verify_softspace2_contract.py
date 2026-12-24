@@ -40,6 +40,22 @@ SCHEMA_VERSION = "arkhe.softspace2.contract-verification.v1"
 INVARIANT_ID = "SS-I19"
 REQUIRED_PHASE0_DECISIONS = 25
 
+SOFTSPACE2_MANIFEST_SCOPE = "softspace2"
+SOFTSPACE2_MANIFEST_REL_PATH = "docs/contracts/SOFTSPACE2-MANIFEST.sha256"
+SOFTSPACE2_SCOPED_FILES: tuple[str, ...] = (
+    "architecture-registry.toml",
+    "cognition/arkhe-runtime/arkhe_runtime/episodic_memory.py",
+    "cognition/arkhe-runtime/arkhe_runtime/softspace2_governance.py",
+    "cognition/arkhe-runtime/arkhe_runtime/softspace2_kv_lifecycle.py",
+    "cognition/arkhe-runtime/arkhe_runtime/softspace2_phase0.py",
+    "docs/contracts/SOFTSPACE2-CORE-CONTRACT.md",
+    "evidence/arkhe-wormgraph/src/akg_mmr.rs",
+    "formal/spec/Softspace2KvLifecycle.cfg",
+    "formal/spec/Softspace2KvLifecycle.tla",
+    "scripts/source_manifest.py",
+    "scripts/verify_softspace2_contract.py",
+)
+
 FORMAL_TLA_REL_PATH = "formal/spec/Softspace2KvLifecycle.tla"
 FORMAL_CFG_REL_PATH = "formal/spec/Softspace2KvLifecycle.cfg"
 KANI_MMR_REL_PATH = "evidence/arkhe-wormgraph/src/akg_mmr.rs"
@@ -229,12 +245,16 @@ def _collect_source_manifest(repo_root: Path, manifest_root: Path | None) -> dic
     )
 
     script_path = repo_root / "scripts" / "source_manifest.py"
-    target_root = repo_root if manifest_root is None else manifest_root.resolve()
-    manifest_file = target_root / "MANIFEST.sha256"
-
     cli_args = [sys.executable, str(script_path)]
     display_cmd = "python3 scripts/source_manifest.py"
-    if manifest_root is not None:
+    if manifest_root is None:
+        target_root = repo_root
+        manifest_file = repo_root / SOFTSPACE2_MANIFEST_REL_PATH
+        cli_args.extend(["--scope", SOFTSPACE2_MANIFEST_SCOPE])
+        display_cmd += f" --scope {SOFTSPACE2_MANIFEST_SCOPE}"
+    else:
+        target_root = manifest_root.resolve()
+        manifest_file = target_root / "MANIFEST.sha256"
         cli_args.extend(["--root", str(target_root)])
         display_cmd += f" --root {_rel_posix(target_root, repo_root)}"
     cli_args.append("--emit-metadata")

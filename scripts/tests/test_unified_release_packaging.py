@@ -6,6 +6,9 @@ Guardrail "Se eu deletar isto, qual teste falha?":
   `test_manifest_covers_all_required_interface_families_and_fails_on_removal` falha imediatamente.
 - Se a validação SHA-256 for removida, desabilitada ou corrompida,
   `test_manifest_fails_closed_when_sha256_validation_removed_or_corrupted` falha imediatamente.
+- Se o hook `unified-release-manifest-check` for removido de `.pre-commit-config.yaml` ou se
+  `scripts/unified_release_packaging.py --check` for removido de `Makefile:verify`,
+  `test_release_manifest_check_wired_in_precommit_and_makefile` falha imediatamente.
 """
 
 from __future__ import annotations
@@ -13,6 +16,7 @@ from __future__ import annotations
 import copy
 import importlib.util
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -158,6 +162,112 @@ class UnifiedReleasePackagingConsumerTests(unittest.TestCase):
         )
         for family, entry in smoke_report["results"].items():
             self.assertEqual(entry["status"], "PASS", msg=f"Falha no smoke test de {family}")
+
+    def test_release_manifest_check_wired_in_precommit_and_makefile(self) -> None:
+        # 1. Makefile: alvo `verify:` deve executar `scripts/unified_release_packaging.py --check`.
+        makefile_path = ROOT / "Makefile"
+        self.assertTrue(makefile_path.is_file(), msg=f"Makefile ausente: {makefile_path}")
+        verify_recipe: list[str] = []
+        in_verify_target = False
+        for line in makefile_path.read_text(encoding="utf-8").splitlines():
+            if line.startswith("verify:"):
+                in_verify_target = True
+                continue
+            if in_verify_target:
+                if line.startswith("\t"):
+                    verify_recipe.append(line.strip())
+                else:
+                    break
+        expected_check_cmd = f"{UNIFIED_RELEASE_PACKAGING_SCRIPT_REL} --check"
+        self.assertTrue(
+            any(expected_check_cmd in cmd for cmd in verify_recipe),
+            msg=f"Alvo `verify` em Makefile deve executar `{expected_check_cmd}`.",
+        )
+
+        # 2. .pre-commit-config.yaml: deve declarar o hook local `unified-release-manifest-check`.
+        precommit_path = ROOT / ".pre-commit-config.yaml"
+        self.assertTrue(
+            precommit_path.is_file(), msg=f".pre-commit-config.yaml ausente: {precommit_path}"
+        )
+        hook_fields: dict[str, str] | None = None
+        hook_indent: int | None = None
+        for raw_line in precommit_path.read_text(encoding="utf-8").splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            indent = len(raw_line) - len(raw_line.lstrip(" "))
+            if hook_fields is None:
+                if stripped == "- id: unified-release-manifest-check":
+                    hook_fields = {"id": "unified-release-manifest-check"}
+                    hook_indent = indent
+                continue
+            assert hook_indent is not None
+            if indent <= hook_indent:
+                break
+            key, sep, raw_value = stripped.partition(":")
+            if not sep:
+                continue
+            value = raw_value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                value = value[1:-1]
+            hook_fields[key.strip()] = value
+
+        self.assertIsNotNone(
+            hook_fields,
+            msg="Hook `unified-release-manifest-check` não encontrado em `.pre-commit-config.yaml`.",
+        )
+        assert hook_fields is not None
+        self.assertIn(
+            expected_check_cmd,
+            hook_fields.get("entry", ""),
+            msg=f"Entry inesperada no hook unified-release-manifest-check: {hook_fields!r}",
+        )
+        self.assertEqual(
+            hook_fields.get("pass_filenames"),
+            "false",
+            msg=(
+                "Hook `unified-release-manifest-check` deve definir `pass_filenames: false` "
+                f"({hook_fields!r})."
+            ),
+        )
+        self.assertNotIn(
+            "manual",
+            hook_fields.get("stages", ""),
+            msg=(
+                "Hook `unified-release-manifest-check` não pode ficar restrito a "
+                "`stages: [manual]`; deve executar fail-closed em commits normais."
+            ),
+        )
+
+        files_regex = hook_fields.get("files")
+        self.assertTrue(
+            files_regex,
+            msg=(
+                "Hook `unified-release-manifest-check` deve definir `files:` cobrindo "
+                f"`{RELEASE_MANIFEST_REL}` e todos os artefatos referenciados no manifesto."
+            ),
+        )
+        assert files_regex is not None
+        compiled = re.compile(files_regex)
+
+        manifest = _load_manifest()
+        watched_paths = {RELEASE_MANIFEST_REL}
+        for iface in manifest.get("interfaces", []):
+            for artifact in iface.get("artifacts", []):
+                rel_path = artifact.get("path")
+                if isinstance(rel_path, str) and rel_path:
+                    watched_paths.add(rel_path)
+
+        uncovered = sorted(path for path in watched_paths if compiled.search(path) is None)
+        self.assertEqual(
+            uncovered,
+            [],
+            msg=(
+                "O filtro `files:` do hook `unified-release-manifest-check` em "
+                "`.pre-commit-config.yaml` não cobre todos os artefatos do manifesto: "
+                f"{uncovered}"
+            ),
+        )
 
 
 if __name__ == "__main__":

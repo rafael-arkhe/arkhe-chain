@@ -490,6 +490,7 @@ class A3LogisticRegressionProtocol(Protocol):
 
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_FORBIDDEN_LEAN_PROOF_TOKENS_RE = re.compile(r"\b(?:sorry|sorryAx|admit)\b")
 _A3_LEAN_RELPATH = Path("formal/lean-llm-agi/AacaA3LogisticConvexity.lean")
 _A3_REQUIRED_THEOREMS: tuple[str, ...] = (
     "sigmoid_pos",
@@ -524,9 +525,38 @@ def _require_non_empty_text(
 
 
 def _strip_lean_comments(source: str) -> str:
-    """Remove comentários de bloco `/- ... -/` e comentários de linha `-- ...` em Lean 4."""
-    no_blocks = re.sub(r"/-.*?-/", "", source, flags=re.DOTALL)
-    return re.sub(r"--[^\n]*", "", no_blocks)
+    """Remove comentários de bloco aninhados `/- ... -/` e de linha `-- ...` em Lean 4."""
+    out: list[str] = []
+    i = 0
+    n = len(source)
+    block_depth = 0
+    while i < n:
+        if block_depth > 0:
+            if source.startswith("/-", i):
+                block_depth += 1
+                i += 2
+            elif source.startswith("-/", i):
+                block_depth -= 1
+                i += 2
+                if block_depth == 0:
+                    out.append(" ")
+            else:
+                if source[i] == "\n":
+                    out.append("\n")
+                i += 1
+        elif source.startswith("/-", i):
+            block_depth = 1
+            i += 2
+        elif source.startswith("--", i):
+            newline_idx = source.find("\n", i + 2)
+            if newline_idx == -1:
+                break
+            out.append("\n")
+            i = newline_idx + 1
+        else:
+            out.append(source[i])
+            i += 1
+    return "".join(out)
 
 
 def validate_formal_proof_artifact(proof: FormalProofArtifact) -> None:
@@ -597,9 +627,9 @@ def load_a3_lean_convexity_proof(repo_root: Path | None = None) -> FormalProofAr
     source = raw_bytes.decode("utf-8")
     code_only = _strip_lean_comments(source)
 
-    if re.search(r"\bsorry\b|\bsorryAx\b", code_only):
+    if _FORBIDDEN_LEAN_PROOF_TOKENS_RE.search(code_only):
         raise AacaContractError(
-            "Prova Lean 4 A3 contém `sorry` ou `sorryAx` fora de comentários.",
+            "Prova Lean 4 A3 contém `sorry`, `sorryAx` ou `admit` fora de comentários.",
             rejection_code=RejectionCode.REJECTED_UNSCOPED_PROOF,
             invariant="S2",
         )

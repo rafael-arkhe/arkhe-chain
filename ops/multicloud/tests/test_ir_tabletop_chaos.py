@@ -15,11 +15,13 @@ Cobre alertas reais definidos em ``ops/prometheus/soc-security-rules.yml``:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import unittest
 from pathlib import Path
 from typing import Any
@@ -1329,6 +1331,148 @@ def test_ir_playbooks_pb_ir_07_enforces_absorbing_l5_invariant() -> None:
     ) in playbook_text
 
 
+def test_pb_ir_07_downgrade_includes_l1_before_l0() -> None:
+    """PB-IR-07 em ops/runbooks/ir-playbooks.md exige downgrade L3 -> L2 -> L1 -> L0 (sem pular L1)."""
+    playbook_text = ir.DEFAULT_IR_PLAYBOOK_PATH.read_text(encoding="utf-8")
+    assert "L3 -> L2 -> L0" not in playbook_text, (
+        "ops/runbooks/ir-playbooks.md não pode conter transição inválida 'L3 -> L2 -> L0' (pulando L1)."
+    )
+    section_match = re.search(
+        r"## ArkheSocRagSecurityCollectionSpike\b[\s\S]*?(?=\n---\n|\Z)",
+        playbook_text,
+    )
+    assert section_match is not None, (
+        "Seção 'ArkheSocRagSecurityCollectionSpike' (PB-IR-07) ausente em ops/runbooks/ir-playbooks.md."
+    )
+    assert "`L3 -> L2 -> L1 -> L0`" in section_match.group(0), (
+        "Seção PB-IR-07 deve documentar downgrade explícito `L3 -> L2 -> L1 -> L0` alinhado a episodic_memory.py."
+    )
+
+
+def test_canonical_json_bytes_enforces_f01_nfc_and_disallows_nan() -> None:
+    """_canonical_json_bytes cumpre contrato F0.1 (UTF-8 -> NFC -> RFC 8785 JCS) e rejeita NaN/Infinity."""
+    nfc_key = unicodedata.normalize("NFC", "ação_contenção")
+    nfd_key = unicodedata.normalize("NFD", "ação_contenção")
+    nfc_val = unicodedata.normalize("NFC", "resolução-é-100%")
+    nfd_val = unicodedata.normalize("NFD", "resolução-é-100%")
+    assert nfc_key != nfd_key
+    assert nfc_val != nfd_val
+
+    payload_nfc = {"z": 1, nfc_key: [nfc_val, {"detalhe": nfc_val}]}
+    payload_nfd = {nfd_key: [nfd_val, {"detalhe": nfd_val}], "z": 1}
+
+    canonical_nfc = ir._canonical_json_bytes(payload_nfc)
+    canonical_nfd = ir._canonical_json_bytes(payload_nfd)
+    assert canonical_nfc == canonical_nfd, (
+        "Canonicalização F0.1 deve produzir bytes idênticos para entradas equivalentes em NFC e NFD."
+    )
+    assert hashlib.sha256(canonical_nfc).hexdigest() == hashlib.sha256(canonical_nfd).hexdigest()
+    decoded = canonical_nfc.decode("utf-8")
+    assert decoded == unicodedata.normalize("NFC", decoded)
+    assert decoded == '{"ação_contenção":["resolução-é-100%",{"detalhe":"resolução-é-100%"}],"z":1}'
+
+    for non_finite in (float("nan"), float("inf"), float("-inf")):
+        try:
+            ir._canonical_json_bytes({"mttr_containment_seconds": non_finite})
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(
+                f"_canonical_json_bytes deveria rejeitar valor não finito {non_finite!r} com ValueError."
+            )
+
+
+def test_verify_forensic_bundle_rejects_nan_mttr_and_duplicate_keys() -> None:
+    """verify_forensic_bundle rejeita NaN/Infinity em timeline.json e chaves duplicadas em quarantine-plan.json."""
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    rule = soc_rules["ArkheSocFalcoShellInContainer"]
+    webhook = _build_alertmanager_webhook(
+        rule,
+        namespace="arkhe-prod",
+        pod="arkhe-api-7d9f8c6b4-x9k2p",
+        starts_at="2026-12-20T18:00:15Z",
+    )
+
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-adversarial-json-") as tmp:
+        bundle_dir = Path(tmp) / "bundle"
+        _, baseline = ir.execute_incident_response(
+            webhook,
+            mode="dry-run",
+            output_dir=bundle_dir,
+            detected_at="2026-12-20T18:00:00Z",
+            contained_at="2026-12-20T18:00:30Z",
+        )
+        assert baseline.ok, f"Bundle baseline deveria ser válido: {baseline.findings}"
+
+        timeline_path = bundle_dir / "timeline.json"
+        plan_path = bundle_dir / "quarantine-plan.json"
+        sums_path = bundle_dir / ir.SHA256SUMS_FILENAME
+        original_timeline = timeline_path.read_text(encoding="utf-8")
+        original_plan = plan_path.read_text(encoding="utf-8")
+
+        # 1. Adulterar timeline.json com NaN, Infinity e -Infinity e recalcular SHA256SUMS
+        for bad_literal in ("NaN", "Infinity", "-Infinity"):
+            tampered_timeline = re.sub(
+                r'("mttr_containment_seconds"\s*:\s*)[0-9.]+',
+                rf"\g<1>{bad_literal}",
+                original_timeline,
+                count=1,
+            )
+            assert bad_literal in tampered_timeline
+            timeline_path.write_text(tampered_timeline, encoding="utf-8")
+            recomputed = ir.build_sha256sums_manifest(bundle_dir)
+            sums_path.write_text(
+                json.dumps(recomputed, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+
+            result = ir.verify_forensic_bundle(bundle_dir)
+            assert not result.ok, (
+                f"verify_forensic_bundle aceitou indevidamente mttr_containment_seconds={bad_literal}."
+            )
+            codes = {finding.code for finding in result.findings}
+            assert ir.FORENSIC_NON_FINITE_NUMBER_CODE in codes, (
+                f"Esperado {ir.FORENSIC_NON_FINITE_NUMBER_CODE} para {bad_literal}, obtido {codes}."
+            )
+
+        # 1b. Defesa em profundidade: _verify_timeline deve rejeitar NaN/Infinity mesmo em dict em memória
+        in_memory_timeline = json.loads(original_timeline)
+        in_memory_timeline["mttd_seconds"] = float("nan")
+        in_memory_timeline["mttr_containment_seconds"] = float("inf")
+        direct_findings: list[ir.VerificationFinding] = []
+        ir._verify_timeline(in_memory_timeline, direct_findings)
+        direct_codes = {finding.code for finding in direct_findings}
+        assert ir.FORENSIC_NON_FINITE_NUMBER_CODE in direct_codes, (
+            f"_verify_timeline deve rejeitar floats não finitos com {ir.FORENSIC_NON_FINITE_NUMBER_CODE}, "
+            f"obtido {direct_codes}."
+        )
+
+        # Restaurar timeline.json válido antes de testar chaves duplicadas
+        timeline_path.write_text(original_timeline, encoding="utf-8")
+
+        # 2. Injetar chave duplicada em quarantine-plan.json (nível raiz e aninhado) e recalcular SHA256SUMS
+        for duplicate_patch in (
+            original_plan.replace('"mode":', '"mode": "tampered",\n  "mode":', 1),
+            original_plan.replace('"namespace":', '"namespace": "tampered",\n    "namespace":', 1),
+        ):
+            assert duplicate_patch != original_plan
+            plan_path.write_text(duplicate_patch, encoding="utf-8")
+            recomputed = ir.build_sha256sums_manifest(bundle_dir)
+            sums_path.write_text(
+                json.dumps(recomputed, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+
+            result = ir.verify_forensic_bundle(bundle_dir)
+            assert not result.ok, (
+                "verify_forensic_bundle aceitou indevidamente quarantine-plan.json com chaves duplicadas."
+            )
+            codes = {finding.code for finding in result.findings}
+            assert ir.FORENSIC_DUPLICATE_JSON_KEY_CODE in codes, (
+                f"Esperado {ir.FORENSIC_DUPLICATE_JSON_KEY_CODE}, obtido {codes}."
+            )
+
+
 def _load_soc_alert_rules(path: Path) -> dict[str, dict[str, str]]:
     """Extrai regras de alerta de ``soc-security-rules.yml`` usando apenas stdlib."""
     text = path.read_text(encoding="utf-8")
@@ -1801,6 +1945,18 @@ class IncidentResponseTabletopChaosTests(unittest.TestCase):
     def test_ir_playbooks_pb_ir_07_enforces_absorbing_l5_invariant(self) -> None:
         """Invariante de runbook: L5 é estado absorvente em ops/runbooks/ir-playbooks.md."""
         test_ir_playbooks_pb_ir_07_enforces_absorbing_l5_invariant()
+
+    def test_pb_ir_07_downgrade_includes_l1_before_l0(self) -> None:
+        """Invariante de runbook: PB-IR-07 documenta downgrade L3 -> L2 -> L1 -> L0."""
+        test_pb_ir_07_downgrade_includes_l1_before_l0()
+
+    def test_canonical_json_bytes_enforces_f01_nfc_and_disallows_nan(self) -> None:
+        """Canonicalização F0.1 normaliza NFC e rejeita NaN/Infinity."""
+        test_canonical_json_bytes_enforces_f01_nfc_and_disallows_nan()
+
+    def test_verify_forensic_bundle_rejects_nan_mttr_and_duplicate_keys(self) -> None:
+        """Verificador forense rejeita NaN/Infinity em timeline.json e chaves duplicadas em JSON."""
+        test_verify_forensic_bundle_rejects_nan_mttr_and_duplicate_keys()
 
     def test_containment_ceiling_contract_aligned_with_ir_playbooks(self) -> None:
         """PLAYBOOK_CONTAINMENT_CEILING_SECONDS bate com ir-playbooks.md e preserva alias legado."""

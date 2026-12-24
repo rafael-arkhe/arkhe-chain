@@ -150,6 +150,9 @@ members = [
   "p2p/arkhe-p2p-test",
   "p2p/tests",
 
+  # Standalone Verification Tools
+  "tools/photonic-h5-verifier",
+
   # OSEE Continuous Fuzzing Targets
   "fuzz",
 ]

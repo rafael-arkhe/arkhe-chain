@@ -17,6 +17,7 @@ projects:
       aws_administrator_role_arn: arn:aws:iam::123456789012:role/arkhe-eks-admin
       azure_subnet_id: /subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/arkhe-dev-rg/providers/Microsoft.Network/virtualNetworks/arkhe-dev-vnet/subnets/workload
       azure_data_subnet_id: /subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/arkhe-dev-rg/providers/Microsoft.Network/virtualNetworks/arkhe-dev-vnet/subnets/data
+      azure_flow_logs_storage_account_id: /subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/arkhe-dev-rg/providers/Microsoft.Storage/storageAccounts/arkhedevflowlogs01
       azure_administrator_group_ids:
         - 00000000-0000-0000-0000-000000000001
       azure_resource_group_name: arkhe-dev-rg

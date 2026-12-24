@@ -4481,3 +4481,140 @@ def test_serving_gateway_cleans_started_job_ids_and_closes_redis_on_shutdown() -
         assert fake_redis.closed is False
 
     assert fake_redis.closed is True
+
+
+def test_job_etag_and_redis_queue_enforce_nfc_jcs_and_reject_non_finite() -> None:
+    """Teste consumidor F0.1: ETag NFC+JCS em /v1/serving/jobs/{job_id} e RedisJobQueue fail-closed."""
+    import unicodedata  # noqa: PLC0415
+    from datetime import UTC, datetime  # noqa: PLC0415
+
+    from arkhe_serving_gateway import gateway as gateway_mod  # noqa: PLC0415
+    from arkhe_serving_gateway.contracts import AsyncJobRecord  # noqa: PLC0415
+    from arkhe_serving_gateway.gateway import (  # noqa: PLC0415
+        QueueUnavailableError,
+        _jcs_canonical_bytes,
+    )
+
+    # 1. `_canonical_json_bytes` duplicado deve ter sido deletado de gateway.py.
+    assert not hasattr(gateway_mod, "_canonical_json_bytes"), (
+        "Função duplicada _canonical_json_bytes deve ser removida de gateway.py"
+    )
+
+    # 2. ETag de GET /v1/serving/jobs/{job_id} deve ser invariante entre NFC e NFD via _jcs_canonical_bytes.
+    answer_nfc = unicodedata.normalize("NFC", "Relatório técnico: ação e revisão")
+    answer_nfd = unicodedata.normalize("NFD", "Relatório técnico: ação e revisão")
+    assert answer_nfc != answer_nfd
+
+    fixed_ts = datetime(2026, 12, 24, 12, 0, 0, tzinfo=UTC)
+    record_nfc = AsyncJobRecord(
+        job_id="job-f01-nfc",
+        queue_name="arkhe.serving.f01",
+        status=JobStatus.COMPLETED,
+        backend=ServingBackend.VLLM,
+        model="qwen2.5",
+        tenant_id="tenant-f01",
+        created_at=fixed_ts,
+        updated_at=fixed_ts,
+        answer=answer_nfc,
+    )
+    record_nfd = record_nfc.model_copy(update={"answer": answer_nfd})
+
+    class _StaticQueue(InMemoryJobQueue):
+        def __init__(self, record: AsyncJobRecord) -> None:
+            super().__init__()
+            self._record = record
+
+        async def get(self, job_id: str) -> AsyncJobRecord | None:
+            return self._record if job_id == self._record.job_id else None
+
+    async def _run() -> None:
+        app_nfc = create_serving_gateway_app(
+            GatewayConfig(vllm_base_url="http://vllm.local", allow_insecure_unauthenticated=True),
+            job_queue=_StaticQueue(record_nfc),
+            run_background_worker=False,
+        )
+        app_nfd = create_serving_gateway_app(
+            GatewayConfig(vllm_base_url="http://vllm.local", allow_insecure_unauthenticated=True),
+            job_queue=_StaticQueue(record_nfd),
+            run_background_worker=False,
+        )
+        headers = {"X-Tenant-Id": "tenant-f01"}
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app_nfc), base_url="http://gateway.test"
+        ) as client_nfc:
+            resp_nfc = await client_nfc.get("/v1/serving/jobs/job-f01-nfc", headers=headers)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app_nfd), base_url="http://gateway.test"
+        ) as client_nfd:
+            resp_nfd = await client_nfd.get("/v1/serving/jobs/job-f01-nfc", headers=headers)
+
+        assert resp_nfc.status_code == 200
+        assert resp_nfd.status_code == 200
+        expected_etag = f'"{hashlib.sha256(_jcs_canonical_bytes(record_nfc.model_dump(mode="json"))).hexdigest()}"'
+        assert resp_nfc.headers.get("etag") == expected_etag
+        assert resp_nfd.headers.get("etag") == expected_etag
+
+        # 3. RedisJobQueue._serialize_redis_record deve rejeitar float não finito (allow_nan=False).
+        class _NonFiniteRecord:
+            def model_dump(self, mode: str = "json") -> dict[str, Any]:
+                assert mode == "json"
+                return {"job_id": "job-nan", "score": float("nan")}
+
+        with pytest.raises(ValueError):
+            RedisJobQueue._serialize_redis_record(_NonFiniteRecord())  # type: ignore[arg-type]
+
+        # 4. RedisJobQueue.get e RedisJobQueue.enqueue devem rejeitar NaN/Infinity via parse_constant.
+        class _PoisonedRedis:
+            def __init__(self, store: dict[str, str]) -> None:
+                self._store = store
+
+            async def set(
+                self, key: str, value: str, *, nx: bool = False, ex: int | None = None
+            ) -> bool:
+                if nx and key in self._store:
+                    return False
+                self._store[key] = value
+                return True
+
+            async def get(self, key: str) -> str | None:
+                return self._store.get(key)
+
+            async def rpush(self, _queue: str, _value: str) -> int:
+                return 1
+
+        poisoned_job_json = json.dumps(record_nfc.model_dump(mode="json")).replace(
+            '"answer":', '"score": NaN, "answer":', 1
+        )
+        poisoned_idem_json = (
+            '{"tenant_id":"tenant-f01","idempotency_key":"idem-nan",'
+            '"job_id":"job-f01-nfc","payload_sha256":Infinity}'
+        )
+        poisoned_redis = _PoisonedRedis(
+            {
+                "arkhe:serving:job:job-f01-nfc": poisoned_job_json,
+                "arkhe:serving:job:idem:tenant-f01:idem-nan": poisoned_idem_json,
+            }
+        )
+        redis_queue = RedisJobQueue(
+            "redis://127.0.0.1:6379/0",
+            redis_client=poisoned_redis,
+        )
+
+        with pytest.raises(ValueError, match="FAIL_CLOSED"):
+            await redis_queue.get("job-f01-nfc")
+
+        req = AsyncInferenceJobRequest(
+            queue_name="arkhe.serving.f01",
+            idempotency_key="idem-nan",
+            request=ServingStreamRequest(
+                tenant_id="tenant-f01",
+                model="qwen2.5",
+                backend=ServingBackend.VLLM,
+                prompt="Teste fail-closed",
+            ),
+        )
+        with pytest.raises(QueueUnavailableError) as exc_info:
+            await redis_queue.enqueue(req)
+        assert isinstance(exc_info.value.__cause__, ValueError)
+
+    asyncio.run(_run())
