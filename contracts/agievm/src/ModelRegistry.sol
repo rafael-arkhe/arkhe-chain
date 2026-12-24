@@ -93,6 +93,7 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     );
     event ModelWeightsHashBound(bytes32 indexed modelId, bytes32 indexed weightsHash);
     event RequireAssuranceBundleBeforePromoteUpdated(bool required);
+    event RequireProvenanceAndIntegrityOnActivateUpdated(bool required);
 
     bytes32 public constant PROOF_SCHEME_BN254_GROTH16_TEE_V1 = keccak256("PROOF_SCHEME_BN254_GROTH16_TEE_V1");
 
@@ -101,6 +102,7 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     bool public uni7BridgeBound;
     bool public requirePinBeforePromote;
     bool public requireAssuranceBundleBeforePromote;
+    bool public requireProvenanceAndIntegrityOnActivate;
     bytes32 public activeModelId;
 
     mapping(bytes32 => address) private _models;
@@ -119,6 +121,7 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     mapping(bytes32 => bytes32) private _modelRefutationHashes;
     mapping(bytes32 => bytes32) private _modelAssuranceBundleHashes;
     mapping(bytes32 => bytes32) private _assuranceBundleByModelAndWeights;
+    mapping(bytes32 => OpenWeightBundleSpec) private _openWeightBundleSpecs;
 
     constructor() {
         deployer = msg.sender;
@@ -361,6 +364,87 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     /// @inheritdoc IModelVersionPromotionTarget
     function modelRefutationHash(bytes32 modelId) external view override returns (bytes32) {
         return _modelRefutationHashes[modelId];
+    }
+
+    /// @inheritdoc IModelVersionPromotionTarget
+    function openWeightBundleSpec(bytes32 modelId) external view override returns (OpenWeightBundleSpec memory) {
+        return _openWeightBundleSpecs[modelId];
+    }
+
+    /// @inheritdoc IModelVersionPromotionTarget
+    function isOpenWeightAdvisoryOnly(bytes32 modelId) external view override returns (bool) {
+        OpenWeightBundleSpec storage spec = _openWeightBundleSpecs[modelId];
+        return spec.configured && (spec.isOpenWeight || spec.allowedInterface == AgencyThreshold.ADVISORY_ONLY);
+    }
+
+    /// @notice Exige `provenanceHash` e `integrityHash` não nulos na ativação/promoção de qualquer modelo.
+    function setRequireProvenanceAndIntegrityOnActivate(bool required) external onlyGovernance {
+        requireProvenanceAndIntegrityOnActivate = required;
+        emit RequireProvenanceAndIntegrityOnActivateUpdated(required);
+    }
+
+    /// @notice Registra de forma append-only um modelo *open-weight* com `provenanceHash`, `integrityHash`
+    ///         e trava obrigatória `AgencyThreshold.ADVISORY_ONLY` (sem mediação TEE executável).
+    /// @dev Não promove o modelo para `activeModelId`; qualquer tentativa de efeito no `ActionGate` é rejeitada.
+    function registerOpenWeightModel(
+        bytes32 modelId,
+        address model,
+        bytes32 provenanceHash,
+        bytes32 integrityHash,
+        AgencyThreshold allowedInterface
+    ) external onlyGovernance {
+        if (provenanceHash == bytes32(0)) revert InvalidProvenanceHash();
+        if (integrityHash == bytes32(0)) revert InvalidIntegrityHash();
+        if (allowedInterface != AgencyThreshold.ADVISORY_ONLY) revert OpenWeightRequiresAdvisoryOnly();
+
+        _registerAppendOnly(modelId, model, bytes32(0), bytes32(0), false, false);
+        _modelWeightsHashes[modelId] = integrityHash;
+        emit ModelWeightsHashBound(modelId, integrityHash);
+
+        _openWeightBundleSpecs[modelId] = OpenWeightBundleSpec({
+            provenanceHash: provenanceHash,
+            integrityHash: integrityHash,
+            allowedInterface: AgencyThreshold.ADVISORY_ONLY,
+            isOpenWeight: true,
+            configured: true
+        });
+        emit OpenWeightBundleBound(modelId, provenanceHash, integrityHash, AgencyThreshold.ADVISORY_ONLY, true);
+    }
+
+    /// @notice Vincula imutavelmente `provenanceHash`, `integrityHash` e `allowedInterface` a um `modelId` registrado.
+    /// @dev Modelos `isOpenWeight == true` só podem ser vinculados com `allowedInterface == AgencyThreshold.ADVISORY_ONLY`.
+    function bindOpenWeightBundleSpec(
+        bytes32 modelId,
+        bytes32 provenanceHash,
+        bytes32 integrityHash,
+        AgencyThreshold allowedInterface,
+        bool isOpenWeight
+    ) external onlyGovernance {
+        if (_models[modelId] == address(0)) revert ModelNotRegistered(modelId);
+        if (provenanceHash == bytes32(0)) revert InvalidProvenanceHash();
+        if (integrityHash == bytes32(0)) revert InvalidIntegrityHash();
+        if (allowedInterface == AgencyThreshold.UNSPECIFIED) revert OpenWeightRequiresAdvisoryOnly();
+        if (isOpenWeight && allowedInterface != AgencyThreshold.ADVISORY_ONLY) {
+            revert OpenWeightRequiresAdvisoryOnly();
+        }
+        if (_openWeightBundleSpecs[modelId].configured) revert OpenWeightBundleAlreadyBound(modelId);
+
+        bytes32 existingWeights = _modelWeightsHashes[modelId];
+        if (existingWeights == bytes32(0)) {
+            _modelWeightsHashes[modelId] = integrityHash;
+            emit ModelWeightsHashBound(modelId, integrityHash);
+        } else if (existingWeights != integrityHash) {
+            revert ModelWeightsHashMismatch(modelId, existingWeights, integrityHash);
+        }
+
+        _openWeightBundleSpecs[modelId] = OpenWeightBundleSpec({
+            provenanceHash: provenanceHash,
+            integrityHash: integrityHash,
+            allowedInterface: allowedInterface,
+            isOpenWeight: isOpenWeight,
+            configured: true
+        });
+        emit OpenWeightBundleBound(modelId, provenanceHash, integrityHash, allowedInterface, isOpenWeight);
     }
 
     /// @notice Marca de forma append-only e irreversível um `modelId` registrado como refutado,
@@ -625,6 +709,7 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         if (requireAssuranceBundleBeforePromote && _modelAssuranceBundleHashes[modelId] == bytes32(0)) {
             revert InvalidAssuranceBundleHash();
         }
+        _checkProvenanceAndIntegrityOnActivate(modelId);
 
         record.promoted = true;
         _activeVersionByNameHash[keccak256(bytes(modelName))] = modelVersion;
@@ -670,6 +755,7 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         } else if (existingAssurance != assuranceBundleHash) {
             revert ModelAssuranceBundleHashAlreadyBound(modelId);
         }
+        _checkProvenanceAndIntegrityOnActivate(modelId);
 
         record.promoted = true;
         _activeVersionByNameHash[keccak256(bytes(modelName))] = modelVersion;
@@ -855,6 +941,7 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         if (requireAssuranceBundleBeforePromote && _modelAssuranceBundleHashes[modelId] == bytes32(0)) {
             revert InvalidAssuranceBundleHash();
         }
+        _checkProvenanceAndIntegrityOnActivate(modelId);
 
         record.promoted = true;
         _activeVersionByNameHash[nameHash] = modelVersion;
@@ -862,6 +949,18 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         activeModelId = modelId;
         emit ActiveModelUpdated(previous, modelId, _models[modelId]);
         emit ModelVersionPromoted(modelId, modelName, modelVersion, _models[modelId]);
+    }
+
+    function _checkProvenanceAndIntegrityOnActivate(bytes32 modelId) private view {
+        OpenWeightBundleSpec storage spec = _openWeightBundleSpecs[modelId];
+        if (requireProvenanceAndIntegrityOnActivate || spec.isOpenWeight) {
+            if (!spec.configured || spec.provenanceHash == bytes32(0) || spec.integrityHash == bytes32(0)) {
+                revert MissingProvenanceOrIntegrity(modelId);
+            }
+            if (spec.isOpenWeight && spec.allowedInterface != AgencyThreshold.ADVISORY_ONLY) {
+                revert OpenWeightRequiresAdvisoryOnly();
+            }
+        }
     }
 
     function _bindModelAssuranceBundleHash(bytes32 modelId, bytes32 weightsHash, bytes32 assuranceBundleHash) private {

@@ -707,6 +707,8 @@ class ModelArtifactManifest:
     seed: int
     provenance: ArtifactProvenanceBlock | None = None
     harness: HarnessArtifactBlock | None = None
+    is_open_weight: bool = False
+    allowed_interface: AgencyThreshold | str | None = None
     schema_version: str = MODEL_ARTIFACT_MANIFEST_SCHEMA_VERSION
     signature_label: str | CryptoSignatureLabel = MODEL_ARTIFACT_SIGNATURE_LABEL
 
@@ -782,6 +784,46 @@ class ModelArtifactManifest:
                     reason="invalid_harness_artifact_block",
                 )
             payload["harness"] = self.harness.to_canonical_dict()
+        if not isinstance(self.is_open_weight, bool):
+            raise ModelArtifactManifestError(
+                "is_open_weight deve ser booleano.",
+                reason="invalid_is_open_weight",
+            )
+        if self.is_open_weight:
+            resolved_iface = (
+                self.allowed_interface.value
+                if isinstance(self.allowed_interface, AgencyThreshold)
+                else (
+                    self.allowed_interface.strip().upper()
+                    if isinstance(self.allowed_interface, str)
+                    else ""
+                )
+            )
+            if resolved_iface != AgencyThreshold.ADVISORY_ONLY.value:
+                raise ModelArtifactManifestError(
+                    "INV-ARKHE-09: modelos open-weight exigem allowed_interface='ADVISORY_ONLY' "
+                    "(sem mediação executável via TEE).",
+                    reason=REASON_OPEN_WEIGHT_REQUIRES_ADVISORY_ONLY,
+                )
+            payload["is_open_weight"] = True
+            payload["allowed_interface"] = AgencyThreshold.ADVISORY_ONLY.value
+        elif self.allowed_interface is not None:
+            resolved_iface = (
+                self.allowed_interface.value
+                if isinstance(self.allowed_interface, AgencyThreshold)
+                else (
+                    self.allowed_interface.strip().upper()
+                    if isinstance(self.allowed_interface, str)
+                    else ""
+                )
+            )
+            if resolved_iface not in ALLOWED_AGENCY_THRESHOLDS:
+                raise ModelArtifactManifestError(
+                    f"allowed_interface inválido: esperado um de {sorted(ALLOWED_AGENCY_THRESHOLDS)}, "
+                    f"recebido {self.allowed_interface!r}.",
+                    reason="invalid_allowed_interface",
+                )
+            payload["allowed_interface"] = resolved_iface
         return payload
 
     def compute_manifest_digest(self) -> str:
@@ -1325,6 +1367,8 @@ class ModelPinRecord:
     manifest_digest: str
     pinned_at: int
     pinned_by: str
+    is_open_weight: bool = False
+    allowed_interface: str = AgencyThreshold.GATED_EXECUTION.value
 
 
 @dataclass(frozen=True)

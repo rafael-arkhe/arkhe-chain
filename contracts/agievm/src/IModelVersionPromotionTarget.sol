@@ -51,6 +51,10 @@ interface IModelVersionPromotionTarget {
 
     function modelRefutationHash(bytes32 modelId) external view returns (bytes32);
 
+    function openWeightBundleSpec(bytes32 modelId) external view returns (OpenWeightBundleSpec memory);
+
+    function isOpenWeightAdvisoryOnly(bytes32 modelId) external view returns (bool);
+
     function modelPreregHash(bytes32 modelId) external view returns (bytes32);
 
     function modelAssuranceBundleHash(bytes32 modelId) external view returns (bytes32);

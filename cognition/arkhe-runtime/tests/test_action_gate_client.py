@@ -442,3 +442,145 @@ def test_json_rpc_and_wormgraph_client_reject_unsafe_egress_redirects_and_oversi
         assert redirect_hits == []
     finally:
         server.shutdown()
+
+
+def test_action_gate_rejects_any_effect_from_open_weight_model_and_enforces_manifest_lock() -> None:
+    """Teste consumidor: qualquer efeito originado de modelo open-weight é rejeitado no ActionGate
+    e `ModelArtifactManifest` + `PretrainingModelRegistry.pin()` exigem `provenance`, `weights_sha256`
+    e trava exclusiva `ADVISORY_ONLY`."""
+    import pytest
+    from arkhe_runtime.action_gate_client import (
+        REASON_REJECTED_OPEN_WEIGHT_ADVISORY_ONLY_HEX,
+        TERMINAL_STATE_G_FAIL,
+    )
+    from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, pubkey_hex_from_private_hex
+    from arkhe_runtime.model_artifact_manifest import (
+        REASON_OPEN_WEIGHT_REQUIRES_ADVISORY_ONLY,
+        AgencyThreshold,
+        ModelArtifactManifest,
+        ModelArtifactManifestError,
+        PretrainingArchitectureMetadata,
+        QatProfileMetadata,
+        compute_weights_sha256,
+        sign_model_artifact_manifest,
+    )
+    from arkhe_runtime.pretraining_pipeline import PretrainingModelRegistry
+
+    weights_bytes = b"open-weight-model-weights-v1"
+    weights_sha256 = compute_weights_sha256(weights_bytes)
+    digest_hex = "a" * 64
+    arch = PretrainingArchitectureMetadata(
+        attention_type="GQA",
+        qk_norm=True,
+        rope_enabled=True,
+        rope_theta=10000.0,
+        d_model=512,
+        n_layers=8,
+        n_heads=8,
+        n_kv_heads=2,
+        ffn_hidden_dim=1408,
+        vocab_size=32000,
+        max_seq_len=2048,
+        total_params=10_000_000,
+        active_params=10_000_000,
+    )
+    qat = QatProfileMetadata(
+        scheme="1.58-bit/BitLLM",
+        weight_bits=1.58,
+        quantization_levels=(-1, 0, 1),
+        absmean_scaling=True,
+        quantized_layer_count=8,
+        quantized_params=8_000_000,
+        export_digest="b" * 64,
+    )
+
+    # 1. Open-weight tentando GATED_EXECUTION ou omitindo allowed_interface falha fechado.
+    for bad_iface in (None, AgencyThreshold.GATED_EXECUTION):
+        bad_manifest = ModelArtifactManifest(
+            model_id="open-weight-llama-3-8b",
+            model_version="1.0.0",
+            scale_tier="10M",
+            architecture=arch,
+            qat_profile=qat,
+            weights_sha256=weights_sha256,
+            dataset_manifest_blake3=digest_hex,
+            mup_coordinate_digest=digest_hex,
+            shard_report_digest=digest_hex,
+            arch_contract_digest=digest_hex,
+            tokenizer_digest=digest_hex,
+            seed=42,
+            is_open_weight=True,
+            allowed_interface=bad_iface,
+        )
+        with pytest.raises(ModelArtifactManifestError) as exc_info:
+            bad_manifest.canonical_unsigned_payload()
+        assert exc_info.value.reason == REASON_OPEN_WEIGHT_REQUIRES_ADVISORY_ONLY
+
+    # 2. Manifesto open-weight válido com proveniência assinada + weights_sha256 + ADVISORY_ONLY pina no registry.
+    priv_hex = "11" * 32
+    pub_hex = pubkey_hex_from_private_hex(priv_hex)
+    key_registry = EvaluatorKeyRegistry(trusted_pubkeys=(pub_hex,))
+    registry = PretrainingModelRegistry(key_registry=key_registry)
+
+    valid_manifest = sign_model_artifact_manifest(
+        ModelArtifactManifest(
+            model_id="open-weight-llama-3-8b",
+            model_version="1.0.0",
+            scale_tier="10M",
+            architecture=arch,
+            qat_profile=qat,
+            weights_sha256=weights_sha256,
+            dataset_manifest_blake3=digest_hex,
+            mup_coordinate_digest=digest_hex,
+            shard_report_digest=digest_hex,
+            arch_contract_digest=digest_hex,
+            tokenizer_digest=digest_hex,
+            seed=42,
+            is_open_weight=True,
+            allowed_interface=AgencyThreshold.ADVISORY_ONLY,
+        ),
+        private_key_hex=priv_hex,
+        signer_id="eval-1",
+        signed_at=1_700_000_000,
+    )
+    pin_record = registry.pin(valid_manifest, actor_id="gov-1", weights_bytes=weights_bytes, now=1_700_000_001)
+    assert pin_record.is_open_weight is True
+    assert pin_record.allowed_interface == AgencyThreshold.ADVISORY_ONLY.value
+    assert registry.is_open_weight_advisory_only("open-weight-llama-3-8b") is True
+
+    # 3. ActionGateClient conectado ao registry rejeita qualquer efeito do modelo open-weight (zero execuções).
+    executor_calls: list[str] = []
+
+    def _forbidden_executor(proposal_hash: str, action: str, nonce: int, prompt: bytes) -> Any:
+        executor_calls.append(action)
+        raise AssertionError("Executor não pode ser invocado para modelo open-weight ADVISORY_ONLY")
+
+    client = ActionGateClient(
+        model_id="open-weight-llama-3-8b",
+        model_registry=registry,  # type: ignore[arg-type]
+        executor=_forbidden_executor,
+    )
+    receipt = client.execute_action(
+        action="transfer_funds",
+        goal="test-open-weight-lock",
+        anchor="anchor-1",
+        telemetry={},
+        step_index=0,
+    )
+    assert receipt.approved is False
+    assert receipt.reason_code == REASON_REJECTED_OPEN_WEIGHT_ADVISORY_ONLY_HEX
+    assert receipt.terminal_state == TERMINAL_STATE_G_FAIL
+    assert executor_calls == []
+
+    # 4. LocalActionGateSimulator travado em ADVISORY_ONLY também rejeita fail-closed sem ancorar logs.
+    sim = LocalActionGateSimulator(
+        model_id="open-weight-llama-3-8b",
+        is_open_weight=True,
+        allowed_interface=AgencyThreshold.ADVISORY_ONLY,
+    )
+    sim_receipt = sim.execute("0x" + "12" * 32, "tool_exec", 1, b"prompt")
+    assert sim_receipt.approved is False
+    assert sim_receipt.reason_code == REASON_REJECTED_OPEN_WEIGHT_ADVISORY_ONLY_HEX
+    assert sim_receipt.terminal_state == TERMINAL_STATE_G_FAIL
+    assert sim.logs == []
+

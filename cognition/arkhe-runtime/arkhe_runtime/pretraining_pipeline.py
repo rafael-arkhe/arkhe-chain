@@ -68,8 +68,10 @@ from arkhe_runtime.independent_assurance import (
 )
 from arkhe_runtime.model_artifact_manifest import (
     MODEL_ARTIFACT_INVARIANT,
+    REASON_OPEN_WEIGHT_REQUIRES_ADVISORY_ONLY,
     REQUIRED_ATTENTION_TYPE,
     REQUIRED_QAT_TERNARY_LEVELS,
+    AgencyThreshold,
     AibomDocument,
     ModelArtifactManifest,
     ModelArtifactManifestError,
@@ -1003,6 +1005,31 @@ class PretrainingModelRegistry:
                 reason="model_already_pinned",
             )
 
+        resolved_iface = (
+            manifest.allowed_interface.value
+            if isinstance(manifest.allowed_interface, AgencyThreshold)
+            else (
+                manifest.allowed_interface.strip().upper()
+                if isinstance(manifest.allowed_interface, str)
+                else (
+                    AgencyThreshold.ADVISORY_ONLY.value
+                    if manifest.is_open_weight
+                    else AgencyThreshold.GATED_EXECUTION.value
+                )
+            )
+        )
+        if manifest.is_open_weight:
+            if manifest.provenance is None:
+                raise ModelRegistryLifecycleError(
+                    "INV-ARKHE-09: modelo open-weight exige bloco de provenance assinado.",
+                    reason="missing_provenance",
+                )
+            if resolved_iface != AgencyThreshold.ADVISORY_ONLY.value:
+                raise ModelRegistryLifecycleError(
+                    "INV-ARKHE-09: modelos open-weight são travados exclusivamente em ADVISORY_ONLY.",
+                    reason=REASON_OPEN_WEIGHT_REQUIRES_ADVISORY_ONLY,
+                )
+
         effective_now = int(time.time()) if now is None else int(now)
         pin_record = ModelPinRecord(
             model_id=clean_model_id,
@@ -1012,12 +1039,24 @@ class PretrainingModelRegistry:
             manifest_digest=manifest_digest,
             pinned_at=effective_now,
             pinned_by=actor_id.strip(),
+            is_open_weight=bool(manifest.is_open_weight),
+            allowed_interface=resolved_iface,
         )
         self._manifests[clean_model_id] = manifest
         self._pins[clean_model_id] = pin_record
         if weights_bytes is not None:
             self._weights[clean_model_id] = bytes(weights_bytes)
         return pin_record
+
+    def is_open_weight_advisory_only(self, model_id: str) -> bool:
+        """Retorna True se o modelo pinado for open-weight ou travado em `ADVISORY_ONLY`."""
+        pin_record = self._pins.get(model_id.strip())
+        if pin_record is None:
+            return False
+        return bool(
+            pin_record.is_open_weight
+            or pin_record.allowed_interface == AgencyThreshold.ADVISORY_ONLY.value
+        )
 
     def _validate_aaca_promotion_prerequisites(
         self,

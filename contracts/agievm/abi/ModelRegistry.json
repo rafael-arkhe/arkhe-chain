@@ -155,6 +155,39 @@
     {
       "inputs": [
         {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "provenanceHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "integrityHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "enum IModelVersionPromotionTarget.AgencyThreshold",
+          "name": "allowedInterface",
+          "type": "uint8"
+        },
+        {
+          "internalType": "bool",
+          "name": "isOpenWeight",
+          "type": "bool"
+        }
+      ],
+      "name": "bindOpenWeightBundleSpec",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
           "internalType": "address",
           "name": "bridgeReceiver",
           "type": "address"
@@ -390,6 +423,25 @@
     {
       "inputs": [
         {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        }
+      ],
+      "name": "isOpenWeightAdvisoryOnly",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
           "internalType": "string",
           "name": "modelName",
           "type": "string"
@@ -552,6 +604,52 @@
           "internalType": "bytes32",
           "name": "",
           "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        }
+      ],
+      "name": "openWeightBundleSpec",
+      "outputs": [
+        {
+          "components": [
+            {
+              "internalType": "bytes32",
+              "name": "provenanceHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "integrityHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "enum IModelVersionPromotionTarget.AgencyThreshold",
+              "name": "allowedInterface",
+              "type": "uint8"
+            },
+            {
+              "internalType": "bool",
+              "name": "isOpenWeight",
+              "type": "bool"
+            },
+            {
+              "internalType": "bool",
+              "name": "configured",
+              "type": "bool"
+            }
+          ],
+          "internalType": "struct IModelVersionPromotionTarget.OpenWeightBundleSpec",
+          "name": "",
+          "type": "tuple"
         }
       ],
       "stateMutability": "view",
@@ -949,6 +1047,39 @@
       "inputs": [
         {
           "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "address",
+          "name": "model",
+          "type": "address"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "provenanceHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "integrityHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "enum IModelVersionPromotionTarget.AgencyThreshold",
+          "name": "allowedInterface",
+          "type": "uint8"
+        }
+      ],
+      "name": "registerOpenWeightModel",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
           "name": "schemeId",
           "type": "bytes32"
         },
@@ -1002,6 +1133,19 @@
     {
       "inputs": [],
       "name": "requirePinBeforePromote",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "requireProvenanceAndIntegrityOnActivate",
       "outputs": [
         {
           "internalType": "bool",
@@ -1242,6 +1386,19 @@
         }
       ],
       "name": "setRequirePinBeforePromote",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bool",
+          "name": "required",
+          "type": "bool"
+        }
+      ],
+      "name": "setRequireProvenanceAndIntegrityOnActivate",
       "outputs": [],
       "stateMutability": "nonpayable",
       "type": "function"
@@ -1649,6 +1806,43 @@
         {
           "indexed": true,
           "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "provenanceHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "integrityHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "enum IModelVersionPromotionTarget.AgencyThreshold",
+          "name": "allowedInterface",
+          "type": "uint8"
+        },
+        {
+          "indexed": false,
+          "internalType": "bool",
+          "name": "isOpenWeight",
+          "type": "bool"
+        }
+      ],
+      "name": "OpenWeightBundleBound",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
           "name": "proofSchemeId",
           "type": "bytes32"
         }
@@ -1761,6 +1955,19 @@
       "anonymous": false,
       "inputs": [
         {
+          "indexed": false,
+          "internalType": "bool",
+          "name": "required",
+          "type": "bool"
+        }
+      ],
+      "name": "RequireProvenanceAndIntegrityOnActivateUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
           "indexed": true,
           "internalType": "address",
           "name": "stylusGate",
@@ -1816,6 +2023,11 @@
     },
     {
       "inputs": [],
+      "name": "InvalidIntegrityHash",
+      "type": "error"
+    },
+    {
+      "inputs": [],
       "name": "InvalidModelId",
       "type": "error"
     },
@@ -1863,12 +2075,28 @@
     },
     {
       "inputs": [],
+      "name": "InvalidProvenanceHash",
+      "type": "error"
+    },
+    {
+      "inputs": [],
       "name": "InvalidRefutationHash",
       "type": "error"
     },
     {
       "inputs": [],
       "name": "InvalidWeightsHash",
+      "type": "error"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        }
+      ],
+      "name": "MissingProvenanceOrIntegrity",
       "type": "error"
     },
     {
@@ -2037,6 +2265,22 @@
       "inputs": [
         {
           "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        }
+      ],
+      "name": "OpenWeightBundleAlreadyBound",
+      "type": "error"
+    },
+    {
+      "inputs": [],
+      "name": "OpenWeightRequiresAdvisoryOnly",
+      "type": "error"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
           "name": "schemeId",
           "type": "bytes32"
         }
@@ -2086,7 +2330,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "83277a6ac73600ccde66087c5ebf029cd8efc3b297b45b0f54418a34d0c0b78c",
+  "abi_sha256": "ecbf4f724612fb9c4ef888c773c45e163f6306c63405825a0c6c03db04f9d06d",
   "contract": "ModelRegistry",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",
