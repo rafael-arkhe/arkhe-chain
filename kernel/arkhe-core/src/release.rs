@@ -306,20 +306,20 @@ impl CanonicalEncode for ReleaseManifest {
     }
 }
 
-fn bytes(d: Digest32) -> Cbor {
+pub(crate) fn bytes(d: Digest32) -> Cbor {
     Cbor::Bytes(d.0.to_vec())
 }
 
-struct Fields(Vec<(String, Cbor)>);
+pub(crate) struct Fields(Vec<(String, Cbor)>);
 
 impl Fields {
-    fn new(value: Cbor) -> Result<Self, ReleaseError> {
+    pub(crate) fn new(value: Cbor) -> Result<Self, ReleaseError> {
         match value {
             Cbor::Map(pairs) => Ok(Self(pairs)),
             _ => Err(ReleaseError::Schema("expected map")),
         }
     }
-    fn take(&mut self, key: &'static str) -> Result<Cbor, ReleaseError> {
+    pub(crate) fn take(&mut self, key: &'static str) -> Result<Cbor, ReleaseError> {
         let index = self
             .0
             .iter()
@@ -327,7 +327,7 @@ impl Fields {
             .ok_or(ReleaseError::Schema("missing field"))?;
         Ok(self.0.swap_remove(index).1)
     }
-    fn finish(self) -> Result<(), ReleaseError> {
+    pub(crate) fn finish(self) -> Result<(), ReleaseError> {
         if self.0.is_empty() {
             Ok(())
         } else {
@@ -336,19 +336,19 @@ impl Fields {
     }
 }
 
-fn uint(v: Cbor) -> Result<u64, ReleaseError> {
+pub(crate) fn uint(v: Cbor) -> Result<u64, ReleaseError> {
     match v {
         Cbor::Uint(n) => Ok(n),
         _ => Err(ReleaseError::Schema("expected unsigned integer")),
     }
 }
-fn text(v: Cbor) -> Result<String, ReleaseError> {
+pub(crate) fn text(v: Cbor) -> Result<String, ReleaseError> {
     match v {
         Cbor::Text(s) => Ok(s),
         _ => Err(ReleaseError::Schema("expected text")),
     }
 }
-fn digest(v: Cbor) -> Result<Digest32, ReleaseError> {
+pub(crate) fn digest(v: Cbor) -> Result<Digest32, ReleaseError> {
     match v {
         Cbor::Bytes(b) => Ok(Digest32(
             b.try_into()
@@ -357,7 +357,7 @@ fn digest(v: Cbor) -> Result<Digest32, ReleaseError> {
         _ => Err(ReleaseError::Schema("expected byte string")),
     }
 }
-fn nullable<T>(
+pub(crate) fn nullable<T>(
     v: Cbor,
     f: impl FnOnce(Cbor) -> Result<T, ReleaseError>,
 ) -> Result<Option<T>, ReleaseError> {
@@ -367,7 +367,7 @@ fn nullable<T>(
     }
 }
 
-fn is_id(s: &str) -> bool {
+pub(crate) fn is_id(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= MAX_ID_BYTES
         && s.bytes()

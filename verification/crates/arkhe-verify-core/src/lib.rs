@@ -92,6 +92,12 @@ pub mod release_keyset;
 pub mod rfc3161;
 #[cfg(feature = "full")]
 pub mod rfc9421;
+#[cfg(any(feature = "full", feature = "wasm-verifier"))]
+pub mod ruvector;
+#[cfg(feature = "full")]
+pub use ruvector::rvf;
+#[cfg(any(feature = "full", feature = "wasm-verifier"))]
+pub use ruvector::rvqs;
 #[cfg(feature = "full")]
 pub mod snapshot_checkpoint;
 #[cfg(feature = "full")]
@@ -108,3 +114,5 @@ pub mod tee_attestation;
 pub mod types;
 #[cfg(feature = "full")]
 pub mod verification;
+#[cfg(feature = "full")]
+pub mod zkagent;
