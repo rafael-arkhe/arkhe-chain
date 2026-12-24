@@ -1655,10 +1655,9 @@ async fn test_io_fingerprint_mismatch_rejected_and_valid_reconciled_in_h5() {
         envelope.now_ns,
     ));
     let provider = Arc::new(MockPhotonicEvidenceProvider::nominal(&envelope));
-    let gate =
-        build_gate(Arc::clone(&sink)).with_photonic_evidence_provider(
-            Arc::clone(&provider) as Arc<dyn PhotonicEvidenceProvider>
-        );
+    let gate = build_gate(Arc::clone(&sink))
+        .with_photonic_evidence_provider(Arc::clone(&provider) as Arc<dyn PhotonicEvidenceProvider>)
+        .with_photonic_evidence_signer(SigningKey::from_bytes(&[0x7Eu8; 32]));
 
     // 1. Divergência no network tap -> REJECTED_FINGERPRINT_MISMATCH + auditoria gravada em V1/H5.
     provider.tamper_io_tap_route("fabric-rogue:mirror->external-tap");
@@ -1680,7 +1679,8 @@ async fn test_io_fingerprint_mismatch_rejected_and_valid_reconciled_in_h5() {
     let clean_gate = build_gate(Arc::clone(&sink))
         .with_photonic_evidence_provider(
             Arc::clone(&clean_provider) as Arc<dyn PhotonicEvidenceProvider>
-        );
+        )
+        .with_photonic_evidence_signer(SigningKey::from_bytes(&[0x7Eu8; 32]));
     let mut act_ok = fixture_act();
     act_ok.nonce = "nonce-1tbps-tap-reconciled".into();
     let governed = clean_gate
@@ -1719,10 +1719,9 @@ async fn test_prefec_ber_tripwire_escalates_to_l2_l3_ring6() {
         envelope.now_ns,
     ));
     let provider = Arc::new(MockPhotonicEvidenceProvider::nominal(&envelope));
-    let gate =
-        build_gate(Arc::clone(&sink)).with_photonic_evidence_provider(
-            Arc::clone(&provider) as Arc<dyn PhotonicEvidenceProvider>
-        );
+    let gate = build_gate(Arc::clone(&sink))
+        .with_photonic_evidence_provider(Arc::clone(&provider) as Arc<dyn PhotonicEvidenceProvider>)
+        .with_photonic_evidence_signer(SigningKey::from_bytes(&[0x7Eu8; 32]));
 
     // 1. Série temporal com pre-FEC BER subindo 12x em 24h (>1 década/dia) -> L2 + REJECTED_LINK_DEGRADATION.
     provider.set_gnmi_sample(GnmiTelemetrySample {
@@ -1834,7 +1833,9 @@ async fn test_external_h5_verifier_rederives_authorization_and_rejects_tampering
     assert!(gate.ring6_photonic_escalations().is_empty());
 
     // Exportar pacote H5 canônico assinado com Ed25519
-    let bundle = gate.export_photonic_h5_bundle(&act, &envelope, &governed);
+    let bundle = gate
+        .export_photonic_h5_bundle(&act, &envelope, &governed)
+        .expect("exportação do pacote H5 com assinador configurado deve ter sucesso");
     let bundle_json = serde_json::to_string_pretty(&bundle).expect("serializar PhotonicH5BundleV1");
 
     let verifier_script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1875,10 +1876,25 @@ async fn test_external_h5_verifier_rederives_authorization_and_rejects_tampering
             });
             (output.status.success(), verdict)
         };
-    let run_verifier =
-        |payload: &str| -> (bool, serde_json::Value) { run_verifier_with_args(payload, &[]) };
+    let trusted_pubkey_hex = bundle.public_key_hex.clone();
+    let run_verifier = |payload: &str| -> (bool, serde_json::Value) {
+        run_verifier_with_args(payload, &["--trusted-pubkey-hex", &trusted_pubkey_hex])
+    };
 
-    // Passo 7a: Invocação real do verificador externo no caminho válido -> exit 0 + PASS
+    // Passo 7a: Sem âncora externa (--trusted-pubkey-hex / --trusted-pubkey-file) deve falhar fechado
+    let (ok_no_anchor, v_no_anchor) = run_verifier_with_args(&bundle_json, &[]);
+    assert!(
+        !ok_no_anchor && v_no_anchor["status"] == "FAIL_CLOSED",
+        "verificador sem âncora externa obrigatória deve falhar fechado: {v_no_anchor}"
+    );
+    assert!(
+        v_no_anchor["rejection_codes"]
+            .as_array()
+            .is_some_and(|codes| codes.iter().any(|c| c == "TRUSTED_PUBKEY_MISSING")),
+        "esperado código TRUSTED_PUBKEY_MISSING: {v_no_anchor}"
+    );
+
+    // Passo 7a-bis: Invocação real do verificador externo com --trusted-pubkey-hex no caminho válido -> exit 0 + PASS
     let (ok, verdict) = run_verifier(&bundle_json);
     assert!(
         ok,
@@ -1892,13 +1908,38 @@ async fn test_external_h5_verifier_rederives_authorization_and_rejects_tampering
     );
     assert_eq!(verdict["h5_root_hex"], bundle.h5_root_hex);
 
-    // Passo 7a-bis: Fixação de âncora externa --public-key-hex deve aprovar chave correta e rejeitar chave divergente
-    let (ok_pin, v_pin) =
-        run_verifier_with_args(&bundle_json, &["--public-key-hex", &bundle.public_key_hex]);
+    // Passo 7a-ter: Bundle autoassinado com chave atacante (0x99 * 32) deve ser rejeitado com UNTRUSTED_SIGNER_PUBKEY
+    let attacker_sink = Arc::new(AssertivePhotonicFinalitySink::new(
+        envelope.current_policy_epoch,
+        envelope.safety_plane_epoch,
+        envelope.now_ns,
+    ));
+    let attacker_provider = Arc::new(MockPhotonicEvidenceProvider::nominal(&envelope));
+    let attacker_gate = build_gate(Arc::clone(&attacker_sink))
+        .with_photonic_evidence_provider(
+            Arc::clone(&attacker_provider) as Arc<dyn PhotonicEvidenceProvider>
+        )
+        .with_photonic_evidence_signer(SigningKey::from_bytes(&[0x99u8; 32]));
+    let attacker_governed = attacker_gate
+        .authorize_photonic_act_with_evidence(&act, &envelope)
+        .await
+        .expect("gate atacante emite bundle autoassinado");
+    let attacker_bundle = attacker_gate
+        .export_photonic_h5_bundle(&act, &envelope, &attacker_governed)
+        .expect("exportação de bundle autoassinado pelo atacante");
+    let (ok_attacker, v_attacker) = run_verifier(&serde_json::to_string(&attacker_bundle).unwrap());
     assert!(
-        ok_pin && v_pin["status"] == "PASS",
-        "âncora externa compatível deve aprovar: {v_pin}"
+        !ok_attacker && v_attacker["status"] == "FAIL_CLOSED",
+        "bundle autoassinado por chave atacante deve falhar fechado: {v_attacker}"
     );
+    assert!(
+        v_attacker["rejection_codes"]
+            .as_array()
+            .is_some_and(|codes| codes.iter().any(|c| c == "UNTRUSTED_SIGNER_PUBKEY")),
+        "esperado código UNTRUSTED_SIGNER_PUBKEY: {v_attacker}"
+    );
+
+    // Passo 7a-quater: Chave confiável divergente fornecida via --trusted-pubkey-hex deve falhar fechado
     let wrong_pubkey_hex = SigningKey::from_bytes(&[0x11u8; 32])
         .verifying_key()
         .to_bytes()
@@ -1906,8 +1947,27 @@ async fn test_external_h5_verifier_rederives_authorization_and_rejects_tampering
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
     let (ok_wrong_pin, v_wrong_pin) =
-        run_verifier_with_args(&bundle_json, &["--public-key-hex", &wrong_pubkey_hex]);
+        run_verifier_with_args(&bundle_json, &["--trusted-pubkey-hex", &wrong_pubkey_hex]);
     assert!(!ok_wrong_pin && v_wrong_pin["status"] == "FAIL_CLOSED");
+    assert!(
+        v_wrong_pin["rejection_codes"]
+            .as_array()
+            .is_some_and(|codes| codes.iter().any(|c| c == "UNTRUSTED_SIGNER_PUBKEY")),
+        "esperado código UNTRUSTED_SIGNER_PUBKEY: {v_wrong_pin}"
+    );
+
+    // Passo 7a-quinquies: Expiração descriptor.freshness_ns > gnmi_evidence.observed_at_now_ns deve falhar fechado
+    let mut tampered_freshness = bundle.clone();
+    tampered_freshness.descriptor.freshness_ns =
+        tampered_freshness.gnmi_evidence.observed_at_now_ns + 1;
+    let (ok_fresh, v_fresh) = run_verifier(&serde_json::to_string(&tampered_freshness).unwrap());
+    assert!(!ok_fresh && v_fresh["status"] == "FAIL_CLOSED");
+    assert!(
+        v_fresh["rejection_codes"]
+            .as_array()
+            .is_some_and(|codes| codes.iter().any(|c| c == "FRESHNESS_EXPIRED")),
+        "esperado código FRESHNESS_EXPIRED: {v_fresh}"
+    );
 
     // Passo 7b: Adulterações obrigatórias devem falhar fechado (exit != 0 + FAIL_CLOSED)
     let mut tampered_wl = bundle.clone();
@@ -1951,6 +2011,75 @@ async fn test_external_h5_verifier_rederives_authorization_and_rejects_tampering
         .replace_range(0..1, &flipped.to_string());
     let (ok_sig, v_sig) = run_verifier(&serde_json::to_string(&tampered_sig).unwrap());
     assert!(!ok_sig && v_sig["status"] == "FAIL_CLOSED");
+}
+
+#[tokio::test]
+async fn test_unconfigured_photonic_evidence_signer_fails_closed() {
+    let envelope = fixture_envelope();
+    let act = fixture_act();
+    let sink = Arc::new(AssertivePhotonicFinalitySink::new(
+        envelope.current_policy_epoch,
+        envelope.safety_plane_epoch,
+        envelope.now_ns,
+    ));
+    let provider = Arc::new(MockPhotonicEvidenceProvider::nominal(&envelope));
+
+    // Gate criado via ContainmentGate::new sem with_photonic_evidence_signer deve falhar fechado.
+    let unconfigured_gate =
+        build_gate(Arc::clone(&sink)).with_photonic_evidence_provider(
+            Arc::clone(&provider) as Arc<dyn PhotonicEvidenceProvider>
+        );
+    assert!(
+        unconfigured_gate
+            .photonic_evidence_verifying_key()
+            .is_none(),
+        "ContainmentGate::new não pode inicializar chave de assinatura hardcoded"
+    );
+    assert!(
+        unconfigured_gate.photonic_verifying_key_hex().is_none(),
+        "photonic_verifying_key_hex deve ser None quando o assinador não foi configurado"
+    );
+
+    let err_auth = unconfigured_gate
+        .authorize_photonic_act_with_evidence(&act, &envelope)
+        .await
+        .expect_err(
+            "authorize_photonic_act_with_evidence sem assinador configurado deve falhar fechado",
+        );
+    assert_eq!(err_auth.code, PhotonicRejectionCode::RejectedInvalidReceipt);
+    assert_eq!(
+        sink.issued_count(),
+        0,
+        "nenhum handle deve ser emitido quando o assinador H5 não está configurado"
+    );
+    assert_eq!(sink.consumed_count(), 0);
+    assert!(
+        unconfigured_gate.photonic_evidence_records().is_empty(),
+        "nenhum registro V1/H5 deve ser gravado sem assinador configurado"
+    );
+
+    // Mesmo com um PhotonicGovernedOutcome válido de outro gate, export_photonic_h5_bundle
+    // deve recusar exportar sem assinador configurado.
+    let signed_sink = Arc::new(AssertivePhotonicFinalitySink::new(
+        envelope.current_policy_epoch,
+        envelope.safety_plane_epoch,
+        envelope.now_ns,
+    ));
+    let signed_gate = build_gate(Arc::clone(&signed_sink))
+        .with_photonic_evidence_provider(Arc::clone(&provider) as Arc<dyn PhotonicEvidenceProvider>)
+        .with_photonic_evidence_signer(SigningKey::from_bytes(&[0x7Eu8; 32]));
+    let governed = signed_gate
+        .authorize_photonic_act_with_evidence(&act, &envelope)
+        .await
+        .expect("gate com assinador configurado deve autorizar normalmente");
+
+    let err_export = unconfigured_gate
+        .export_photonic_h5_bundle(&act, &envelope, &governed)
+        .expect_err("export_photonic_h5_bundle sem assinador configurado deve falhar fechado");
+    assert_eq!(
+        err_export.code,
+        PhotonicRejectionCode::RejectedInvalidReceipt
+    );
 }
 
 // ============================================================================

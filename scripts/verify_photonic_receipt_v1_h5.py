@@ -2,8 +2,10 @@
 """Verificador externo independente de recibos fotônicos V1/H5 (AGF / IETF Execution Finality).
 
 Opera de forma completamente isolada: zero imports de ``PhotonicFinalitySink``,
-``arkhe-kernel`` ou ``arkhe-core``. Lê apenas o pacote JSON ``PhotonicH5BundleV1``
-e a chave pública Ed25519 nele declarada, re-derivando independentemente:
+``arkhe-kernel`` ou ``arkhe-core``. Lê o pacote JSON ``PhotonicH5BundleV1`` e exige
+obrigatoriamente uma âncora externa confiável (``--trusted-pubkey-hex`` ou
+``--trusted-pubkey-file``), rejeitando fail-closed qualquer pacote sem chave confiável
+fornecida fora do JSON ou cujo ``public_key_hex`` divirja, e re-derivando independentemente:
 - o digest canônico AKG-CBOR-v1 + BLAKE3 de ``OpticalCandidateAct``;
 - o ``route_commitment`` e o digest de ``FinalityReceipt``;
 - a integridade e frescor da telemetria gNMI (cadência <= 100 ms), tripwire ``PHOT-I12``
@@ -784,9 +786,30 @@ def verify_photonic_bundle(
     trusted_public_key_hex: str,
 ) -> dict[str, Any]:
     """Verifica de forma independente e fail-closed um pacote ``PhotonicH5BundleV1``."""
-    expected_public_key_hex: str | None = trusted_public_key_hex
     checks_passed: list[str] = []
     errors: list[str] = []
+    rejection_codes: list[str] = []
+
+    def _add_rejection(code: str, message: str) -> None:
+        if code not in rejection_codes:
+            rejection_codes.append(code)
+        errors.append(f"FAIL_CLOSED [{code}]: {message}")
+
+    # 0. Validar âncora externa confiável ANTES de confiar em qualquer campo do JSON.
+    if not isinstance(trusted_public_key_hex, str) or not trusted_public_key_hex.strip():
+        _add_rejection(
+            REJECTION_TRUSTED_PUBKEY_MISSING,
+            "âncora externa confiável (trusted_public_key_hex) ausente",
+        )
+        return _fail_verdict(errors, checks_passed, rejection_codes=rejection_codes)
+
+    normalized_trusted = trusted_public_key_hex.strip().lower()
+    if not _is_nonzero_hex64(normalized_trusted):
+        _add_rejection(
+            REJECTION_TRUSTED_PUBKEY_MISSING,
+            "âncora externa confiável (trusted_public_key_hex) inválida ou nula (esperados 32 bytes hex)",
+        )
+        return _fail_verdict(errors, checks_passed, rejection_codes=rejection_codes)
 
     if not isinstance(bundle, dict):
         return _fail_verdict(["FAIL_CLOSED: raiz do pacote H5 deve ser um objeto JSON"], [])
@@ -924,6 +947,13 @@ def verify_photonic_bundle(
         or (gnmi["observed_at_now_ns"] - gnmi["sampled_at_ns"]) > GNMI_MAX_AGE_NS
     ):
         errors.append("FAIL_CLOSED: telemetria gNMI ausente ou stale (>100 ms)")
+    elif descriptor["freshness_ns"] > gnmi["observed_at_now_ns"]:
+        _add_rejection(
+            REJECTION_FRESHNESS_EXPIRED,
+            "descriptor.freshness_ns excede gnmi_evidence.observed_at_now_ns (descritor expirado/futuro)",
+        )
+    else:
+        checks_passed.append("descriptor_freshness_valid")
     if (
         not _is_strict_int(gnmi["pre_fec_ber_e12"])
         or not _is_strict_int(gnmi["baseline_ber_e12"])
@@ -1073,19 +1103,20 @@ def verify_photonic_bundle(
         else:
             checks_passed.append("h5_anchor_root")
 
-    # 6. Re-derivar bundle_digest_hex e verificar assinatura Ed25519 com public_key_hex.
-    if not _is_nonzero_hex64(bundle["public_key_hex"]):
-        errors.append("FAIL_CLOSED: public_key_hex inválido ou nulo")
-    elif expected_public_key_hex is not None:
-        normalized_expected = expected_public_key_hex.strip().lower()
-        if not _is_nonzero_hex64(normalized_expected):
-            errors.append("FAIL_CLOSED: âncora externa --public-key-hex inválida ou nula")
-        elif not hmac.compare_digest(bundle["public_key_hex"], normalized_expected):
-            errors.append(
-                "FAIL_CLOSED: public_key_hex do pacote H5 diverge da chave pública confiável fixada"
-            )
-        else:
-            checks_passed.append("public_key_trust_anchor")
+    # 6. Validar vínculo com âncora externa confiável, re-derivar bundle_digest_hex e verificar Ed25519.
+    bundle_pubkey_raw = bundle["public_key_hex"]
+    if not isinstance(bundle_pubkey_raw, str) or not _is_nonzero_hex64(bundle_pubkey_raw.lower()):
+        _add_rejection(
+            REJECTION_UNTRUSTED_SIGNER_PUBKEY,
+            "public_key_hex do pacote H5 inválido ou nulo",
+        )
+    elif not hmac.compare_digest(normalized_trusted, bundle_pubkey_raw.lower()):
+        _add_rejection(
+            REJECTION_UNTRUSTED_SIGNER_PUBKEY,
+            "public_key_hex do pacote H5 diverge da chave pública confiável fixada",
+        )
+    else:
+        checks_passed.append("public_key_trust_anchor")
 
     if (
         not isinstance(bundle["signature_hex"], str)
@@ -1108,15 +1139,21 @@ def verify_photonic_bundle(
         else:
             checks_passed.append("bundle_digest_rederived")
 
-        pubkey_bytes = bytes.fromhex(bundle["public_key_hex"])
+        pubkey_bytes = bytes.fromhex(normalized_trusted)
         sig_bytes = bytes.fromhex(bundle["signature_hex"])
         if _ed25519_verify_raw(pubkey_bytes, unsigned_bytes, sig_bytes):
             checks_passed.append("ed25519_signature")
         else:
-            errors.append("FAIL_CLOSED: assinatura Ed25519 inválida para public_key_hex")
+            errors.append("FAIL_CLOSED: assinatura Ed25519 inválida para a chave pública confiável")
 
     if errors:
-        return _fail_verdict(errors, checks_passed, bundle_schema, bundle_digest)
+        return _fail_verdict(
+            errors,
+            checks_passed,
+            bundle_schema,
+            bundle_digest,
+            rejection_codes=rejection_codes,
+        )
 
     return {
         "schema": EXTERNAL_VERDICT_SCHEMA,
@@ -1164,9 +1201,13 @@ def verify_bundle_json_text(
     return verify_photonic_bundle(parsed, trusted_public_key_hex=trusted_public_key_hex)
 
 
-def _build_valid_self_test_bundle() -> dict[str, Any]:
-    seed = bytes([0x3C]) * 32
-    pub_hex = _ed25519_public_key_from_seed(seed).hex()
+def _build_valid_self_test_bundle(
+    *,
+    seed: bytes | None = None,
+    freshness_ns: int = 9_950_000_000,
+) -> dict[str, Any]:
+    signer_seed = seed if seed is not None else bytes([0x3C]) * 32
+    pub_hex = _ed25519_public_key_from_seed(signer_seed).hex()
 
     descriptor = {
         "act_id": "act-activate-1tbps-link-001",
@@ -1179,7 +1220,7 @@ def _build_valid_self_test_bundle() -> dict[str, Any]:
         "tenant": "tenant-alpha",
         "data_class": "confidential",
         "policy_epoch": 12,
-        "freshness_ns": 9_950_000_000,
+        "freshness_ns": freshness_ns,
         "revocation_state": "ACTIVE",
         "nonce": "nonce-1tbps-selftest-0001",
         "power_bound_mw": 280,
@@ -1291,7 +1332,7 @@ def _build_valid_self_test_bundle() -> dict[str, Any]:
     }
     unsigned_bytes = bundle_unsigned_cbor_bytes(bundle)
     bundle["bundle_digest_hex"] = blake3_domain_hex(DOMAIN_H5_BUNDLE, unsigned_bytes)
-    _, signature_bytes = _ed25519_sign_raw(seed, unsigned_bytes)
+    _, signature_bytes = _ed25519_sign_raw(signer_seed, unsigned_bytes)
     bundle["signature_hex"] = signature_bytes.hex()
     return bundle
 
@@ -1301,75 +1342,128 @@ class TestVerifyPhotonicReceiptV1H5(unittest.TestCase):
 
     def test_accepts_valid_h5_bundle(self) -> None:
         bundle = _build_valid_self_test_bundle()
-        verdict = verify_bundle_dict(bundle)
+        verdict = verify_photonic_bundle(bundle, trusted_public_key_hex=bundle["public_key_hex"])
         self.assertEqual(verdict["status"], "PASS", verdict)
         self.assertEqual(verdict["errors"], [])
+        self.assertEqual(verdict["rejection_codes"], [])
+
+    def test_rejects_missing_or_invalid_trusted_pubkey(self) -> None:
+        bundle = _build_valid_self_test_bundle()
+        for bad_key in ("", "   ", ZERO_DIGEST_HEX, "not-valid-hex"):
+            verdict = verify_photonic_bundle(bundle, trusted_public_key_hex=bad_key)
+            self.assertEqual(verdict["status"], "FAIL_CLOSED", verdict)
+            self.assertIn(REJECTION_TRUSTED_PUBKEY_MISSING, verdict["rejection_codes"])
+
+    def test_rejects_self_signed_attacker_bundle_with_untrusted_key(self) -> None:
+        trusted_pub = _ed25519_public_key_from_seed(bytes([0x3C]) * 32).hex()
+        attacker_bundle = _build_valid_self_test_bundle(seed=bytes([0x99]) * 32)
+        verdict = verify_photonic_bundle(attacker_bundle, trusted_public_key_hex=trusted_pub)
+        self.assertEqual(verdict["status"], "FAIL_CLOSED", verdict)
+        self.assertIn(REJECTION_UNTRUSTED_SIGNER_PUBKEY, verdict["rejection_codes"])
+
+    def test_rejects_expired_descriptor_freshness(self) -> None:
+        expired_bundle = _build_valid_self_test_bundle(freshness_ns=10_000_000_001)
+        verdict = verify_photonic_bundle(
+            expired_bundle, trusted_public_key_hex=expired_bundle["public_key_hex"]
+        )
+        self.assertEqual(verdict["status"], "FAIL_CLOSED", verdict)
+        self.assertIn(REJECTION_FRESHNESS_EXPIRED, verdict["rejection_codes"])
 
     def test_rejects_tampering_across_all_critical_fields(self) -> None:
         # Adulteração de wavelength_nm
         b_wl = _build_valid_self_test_bundle()
+        trusted_pub = b_wl["public_key_hex"]
         b_wl["descriptor"]["wavelength_nm"] = 1551
-        self.assertEqual(verify_bundle_dict(b_wl)["status"], "FAIL_CLOSED")
+        self.assertEqual(
+            verify_photonic_bundle(b_wl, trusted_public_key_hex=trusted_pub)["status"],
+            "FAIL_CLOSED",
+        )
 
         # Adulteração de policy_epoch
         b_ep = _build_valid_self_test_bundle()
         b_ep["descriptor"]["policy_epoch"] = 13
-        self.assertEqual(verify_bundle_dict(b_ep)["status"], "FAIL_CLOSED")
+        self.assertEqual(
+            verify_photonic_bundle(b_ep, trusted_public_key_hex=trusted_pub)["status"],
+            "FAIL_CLOSED",
+        )
 
         # Adulteração de nonce
         b_nonce = _build_valid_self_test_bundle()
         b_nonce["descriptor"]["nonce"] = "nonce-forjado"
-        self.assertEqual(verify_bundle_dict(b_nonce)["status"], "FAIL_CLOSED")
+        self.assertEqual(
+            verify_photonic_bundle(b_nonce, trusted_public_key_hex=trusted_pub)["status"],
+            "FAIL_CLOSED",
+        )
 
         # Adulteração de io_fingerprint
         b_fp = _build_valid_self_test_bundle()
         b_fp["io_fingerprint"]["route"] = "fabric-rogue:tap"
-        self.assertEqual(verify_bundle_dict(b_fp)["status"], "FAIL_CLOSED")
+        self.assertEqual(
+            verify_photonic_bundle(b_fp, trusted_public_key_hex=trusted_pub)["status"],
+            "FAIL_CLOSED",
+        )
 
         # Telemetria gNMI stale (>100 ms)
         b_stale = _build_valid_self_test_bundle()
         b_stale["gnmi_evidence"]["sampled_at_ns"] = 9_800_000_000
-        self.assertEqual(verify_bundle_dict(b_stale)["status"], "FAIL_CLOSED")
+        self.assertEqual(
+            verify_photonic_bundle(b_stale, trusted_public_key_hex=trusted_pub)["status"],
+            "FAIL_CLOSED",
+        )
 
         # Violação PHOT-I12 (pre-FEC BER >= 1 década/dia)
         b_ber = _build_valid_self_test_bundle()
         b_ber["gnmi_evidence"]["pre_fec_ber_e12"] = 120
-        self.assertEqual(verify_bundle_dict(b_ber)["status"], "FAIL_CLOSED")
+        self.assertEqual(
+            verify_photonic_bundle(b_ber, trusted_public_key_hex=trusted_pub)["status"],
+            "FAIL_CLOSED",
+        )
 
         # Assinatura Ed25519 adulterada
         b_sig = _build_valid_self_test_bundle()
         b_sig["signature_hex"] = ("0" if b_sig["signature_hex"][0] != "0" else "1") + b_sig[
             "signature_hex"
         ][1:]
-        self.assertEqual(verify_bundle_dict(b_sig)["status"], "FAIL_CLOSED")
+        self.assertEqual(
+            verify_photonic_bundle(b_sig, trusted_public_key_hex=trusted_pub)["status"],
+            "FAIL_CLOSED",
+        )
 
         # Chave JSON duplicada e campo desconhecido
         valid_json = json.dumps(_build_valid_self_test_bundle())
         dup_json = '{"profile": "IETF-204",' + valid_json[1:]
-        self.assertEqual(verify_bundle_json_text(dup_json)["status"], "FAIL_CLOSED")
+        self.assertEqual(
+            verify_bundle_json_text(dup_json, trusted_public_key_hex=trusted_pub)["status"],
+            "FAIL_CLOSED",
+        )
 
         b_extra = _build_valid_self_test_bundle()
         b_extra["unexpected_field"] = True
-        self.assertEqual(verify_bundle_dict(b_extra)["status"], "FAIL_CLOSED")
+        self.assertEqual(
+            verify_photonic_bundle(b_extra, trusted_public_key_hex=trusted_pub)["status"],
+            "FAIL_CLOSED",
+        )
 
         # Digest nulo 00..00 rejeitado
         b_zero = _build_valid_self_test_bundle()
         b_zero["h5_root_hex"] = ZERO_DIGEST_HEX
-        self.assertEqual(verify_bundle_dict(b_zero)["status"], "FAIL_CLOSED")
+        self.assertEqual(
+            verify_photonic_bundle(b_zero, trusted_public_key_hex=trusted_pub)["status"],
+            "FAIL_CLOSED",
+        )
 
-        # Chave pública confiável fixada (âncora externa) aceita correta e rejeita divergente
+        # Chave pública confiável fixada (âncora externa) aceita correta (case-insensitive) e rejeita divergente
         b_anchor = _build_valid_self_test_bundle()
         self.assertEqual(
-            verify_bundle_dict(b_anchor, expected_public_key_hex=b_anchor["public_key_hex"])[
-                "status"
-            ],
+            verify_photonic_bundle(
+                b_anchor, trusted_public_key_hex=b_anchor["public_key_hex"].upper()
+            )["status"],
             "PASS",
         )
         wrong_pub = _ed25519_public_key_from_seed(bytes([0x99]) * 32).hex()
-        self.assertEqual(
-            verify_bundle_dict(b_anchor, expected_public_key_hex=wrong_pub)["status"],
-            "FAIL_CLOSED",
-        )
+        wrong_verdict = verify_photonic_bundle(b_anchor, trusted_public_key_hex=wrong_pub)
+        self.assertEqual(wrong_verdict["status"], "FAIL_CLOSED")
+        self.assertIn(REJECTION_UNTRUSTED_SIGNER_PUBKEY, wrong_verdict["rejection_codes"])
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -637,6 +637,13 @@ impl<R: PolicyResolver> ContainmentGate<R> {
     ) -> Result<PhotonicEvidenceRecord, PhotonicFinalityError> {
         use ed25519_dalek::Signer as _;
 
+        let signer = self.photonic_evidence_signer.as_ref().ok_or_else(|| {
+            PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedInvalidReceipt,
+                "FAIL_CLOSED: assinador Ed25519 de evidência fotônica V1/H5 não configurado no ContainmentGate",
+            )
+        })?;
+
         let act_digest = act.digest();
         let sample_digest = gnmi_sample.digest();
         let receipt_digest_hex = receipt.map(|r| r.digest().to_hex());
@@ -725,11 +732,6 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         }));
         let h5_root = Digest32::blake3(PHOTONIC_H5_ANCHOR_DOMAIN, &h5_anchor_bytes);
 
-        let fallback_signer = ed25519_dalek::SigningKey::from_bytes(&[0x3Cu8; 32]);
-        let signer = self
-            .photonic_evidence_signer
-            .as_deref()
-            .unwrap_or(&fallback_signer);
         let signature = signer.sign(&h5_anchor_bytes);
         let record = PhotonicEvidenceRecord {
             envelope: v1_envelope,
@@ -776,6 +778,14 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             ));
         };
         gnmi_sample.validate_freshness(envelope.now_ns)?;
+
+        // Passo 1-bis (fail-closed): exigir assinador Ed25519 explicitamente configurado antes de qualquer efetivação.
+        if self.photonic_evidence_signer.is_none() {
+            return Err(PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedInvalidReceipt,
+                "FAIL_CLOSED: assinador Ed25519 de evidência fotônica V1/H5 não configurado no ContainmentGate",
+            ));
+        }
 
         // Passo 2 (fail-closed): tripwire PHOT-I12 (pre-FEC BER trending >1 década/dia -> L2/L3).
         if let Some(tier) = gnmi_sample.evaluate_prefec_ber_tripwire() {
@@ -884,6 +894,13 @@ impl<R: PolicyResolver> ContainmentGate<R> {
     ) -> Result<PhotonicH5BundleV1, PhotonicFinalityError> {
         use ed25519_dalek::Signer as _;
 
+        let signer = self.photonic_evidence_signer.as_ref().ok_or_else(|| {
+            PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedInvalidReceipt,
+                "FAIL_CLOSED: assinador Ed25519 de evidência fotônica V1/H5 não configurado para exportar pacote H5",
+            )
+        })?;
+
         let act_digest_hex = act.digest().to_hex();
         let receipt_digest_hex = governed.receipt.digest().to_hex();
         let sample_digest_hex = governed.gnmi_sample.digest().to_hex();
@@ -977,11 +994,6 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 .collect(),
         };
 
-        let fallback_signer = ed25519_dalek::SigningKey::from_bytes(&[0x3Cu8; 32]);
-        let signer = self
-            .photonic_evidence_signer
-            .as_deref()
-            .unwrap_or(&fallback_signer);
         let mut bundle = PhotonicH5BundleV1 {
             schema: PHOTONIC_H5_BUNDLE_SCHEMA.to_string(),
             profile: PHOTONIC_H5_DEFAULT_PROFILE.to_string(),
