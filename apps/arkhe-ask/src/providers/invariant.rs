@@ -4,9 +4,9 @@
 use crate::pipeline::{ChunkStore, RetrievalBatch, StoredChunk};
 use arkhe_core::{canonical::encode_value, Digest32};
 use arkhe_rag::retrieval::{
-    Bm25Index, CalibratedScoreReranker, CrossEncoderHttpReranker, CrossEncoderRequest,
-    CrossEncoderResponse, CrossEncoderTransport, Document, Hit, HybridRetriever, OverlapReranker,
-    Reranker,
+    AsyncReranker, Bm25Index, CalibratedScoreReranker, CrossEncoderHttpReranker,
+    CrossEncoderRequest, CrossEncoderResponse, CrossEncoderTransport, Document, Hit,
+    HybridRetriever, OverlapReranker, Reranker,
 };
 use arkhe_verify_core::mmr::{
     verify_inclusion_proof_bytes_checked, InclusionProof as MmrInclusionProof, Mmr,
@@ -209,7 +209,46 @@ impl CrossEncoderTransport for ReqwestCrossEncoderTransport {
     }
 }
 
-/// Constrói o `Reranker` configurado por variáveis de ambiente:
+fn build_http_reranker_from_env(mode: &str) -> Result<CrossEncoderHttpReranker, String> {
+    let endpoint = std::env::var("ARKHE_RERANKER_URL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| format!("ARKHE_RERANKER={mode} exige ARKHE_RERANKER_URL configurado"))?;
+    let allow_loopback = crate::allow_loopback_upstreams_from_env();
+    crate::validate_outbound_url(&endpoint, allow_loopback)
+        .map_err(|e| format!("ARKHE_RERANKER_URL rejeitada: {e}"))?;
+    let timeout_ms: u64 = std::env::var("ARKHE_RERANKER_TIMEOUT_MS")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| {
+            v.trim()
+                .parse::<u64>()
+                .map_err(|_| format!("ARKHE_RERANKER_TIMEOUT_MS inválido: {v}"))
+        })
+        .transpose()?
+        .unwrap_or(3_000);
+    let timeout = Duration::from_millis(timeout_ms);
+    let bearer_token = std::env::var("ARKHE_RERANKER_TOKEN")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let transport = Arc::new(ReqwestCrossEncoderTransport::new_with_policy(
+        endpoint.clone(),
+        timeout,
+        bearer_token.clone(),
+        allow_loopback,
+    )?);
+    let mut reranker = CrossEncoderHttpReranker::new(endpoint, timeout)?.with_transport(transport);
+    if let Some(token) = bearer_token {
+        reranker = reranker.with_bearer_token(token);
+    }
+    if mode == "http" {
+        reranker = reranker.with_calibrated_fallback();
+    }
+    Ok(reranker)
+}
+
+/// Constrói o `Reranker` síncrono configurado por variáveis de ambiente:
 /// - `ARKHE_RERANKER=calibrated` (padrão): [`CalibratedScoreReranker`] determinístico;
 /// - `ARKHE_RERANKER=overlap`: [`OverlapReranker`];
 /// - `ARKHE_RERANKER=http`: [`CrossEncoderHttpReranker`] com fallback calibrado determinístico;
@@ -219,47 +258,22 @@ pub fn reranker_from_env() -> Result<Arc<dyn Reranker>, String> {
     match mode.trim() {
         "" | "calibrated" => Ok(Arc::new(CalibratedScoreReranker::default())),
         "overlap" => Ok(Arc::new(OverlapReranker)),
-        "http" | "http-fail-closed" => {
-            let endpoint = std::env::var("ARKHE_RERANKER_URL")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-                .ok_or_else(|| {
-                    format!("ARKHE_RERANKER={mode} exige ARKHE_RERANKER_URL configurado")
-                })?;
-            let allow_loopback = crate::allow_loopback_upstreams_from_env();
-            crate::validate_outbound_url(&endpoint, allow_loopback)
-                .map_err(|e| format!("ARKHE_RERANKER_URL rejeitada: {e}"))?;
-            let timeout_ms: u64 = std::env::var("ARKHE_RERANKER_TIMEOUT_MS")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-                .map(|v| {
-                    v.trim()
-                        .parse::<u64>()
-                        .map_err(|_| format!("ARKHE_RERANKER_TIMEOUT_MS inválido: {v}"))
-                })
-                .transpose()?
-                .unwrap_or(3_000);
-            let timeout = Duration::from_millis(timeout_ms);
-            let bearer_token = std::env::var("ARKHE_RERANKER_TOKEN")
-                .ok()
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty());
-            let transport = Arc::new(ReqwestCrossEncoderTransport::new_with_policy(
-                endpoint.clone(),
-                timeout,
-                bearer_token.clone(),
-                allow_loopback,
-            )?);
-            let mut reranker =
-                CrossEncoderHttpReranker::new(endpoint, timeout)?.with_transport(transport);
-            if let Some(token) = bearer_token {
-                reranker = reranker.with_bearer_token(token);
-            }
-            if mode.trim() == "http" {
-                reranker = reranker.with_calibrated_fallback();
-            }
-            Ok(Arc::new(reranker))
-        }
+        "http" | "http-fail-closed" => Ok(Arc::new(build_http_reranker_from_env(mode.trim())?)),
+        other => Err(format!("ARKHE_RERANKER desconhecido: {other}")),
+    }
+}
+
+/// Constrói o [`AsyncReranker`] configurado por variáveis de ambiente:
+/// - `ARKHE_RERANKER=calibrated` (padrão): [`CalibratedScoreReranker`] determinístico;
+/// - `ARKHE_RERANKER=overlap`: [`OverlapReranker`];
+/// - `ARKHE_RERANKER=http`: [`CrossEncoderHttpReranker`] assíncrono com fallback calibrado determinístico;
+/// - `ARKHE_RERANKER=http-fail-closed`: [`CrossEncoderHttpReranker`] assíncrono sem fallback (fail-closed).
+pub fn async_reranker_from_env() -> Result<Arc<dyn AsyncReranker>, String> {
+    let mode = std::env::var("ARKHE_RERANKER").unwrap_or_else(|_| "calibrated".into());
+    match mode.trim() {
+        "" | "calibrated" => Ok(Arc::new(CalibratedScoreReranker::default())),
+        "overlap" => Ok(Arc::new(OverlapReranker)),
+        "http" | "http-fail-closed" => Ok(Arc::new(build_http_reranker_from_env(mode.trim())?)),
         other => Err(format!("ARKHE_RERANKER desconhecido: {other}")),
     }
 }

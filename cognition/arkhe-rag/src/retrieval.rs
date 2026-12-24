@@ -1137,6 +1137,16 @@ pub trait CrossEncoderTransport: Send + Sync {
     fn score(&self, request: &CrossEncoderRequest) -> Result<CrossEncoderResponse, String>;
 }
 
+/// Abstração assíncrona de transporte HTTP para clientes não bloqueantes (ex.: `reqwest`),
+/// eliminando `spawn_blocking`, canais síncronos e runtimes secundários no caminho assíncrono.
+#[async_trait]
+pub trait AsyncCrossEncoderTransport: Send + Sync {
+    async fn score_async(
+        &self,
+        request: &CrossEncoderRequest,
+    ) -> Result<CrossEncoderResponse, String>;
+}
+
 /// Pool limitado de conexões TCP HTTP/1.1 keep-alive reutilizáveis para [`CrossEncoderHttpReranker`].
 struct KeepAliveHttpPool {
     idle: Mutex<Vec<TcpStream>>,
@@ -1178,6 +1188,8 @@ pub struct CrossEncoderHttpReranker {
     timeout: Duration,
     bearer_token: Option<String>,
     transport: Option<Arc<dyn CrossEncoderTransport>>,
+    #[allow(dead_code)]
+    async_transport: Option<Arc<dyn AsyncCrossEncoderTransport>>,
     fallback: Option<Arc<dyn Reranker>>,
     pool: Arc<KeepAliveHttpPool>,
 }
@@ -1198,6 +1210,7 @@ impl CrossEncoderHttpReranker {
             timeout,
             bearer_token: None,
             transport: None,
+            async_transport: None,
             fallback: None,
             pool: Arc::new(KeepAliveHttpPool::new(KeepAliveHttpPool::DEFAULT_MAX_IDLE)),
         })
@@ -1213,6 +1226,13 @@ impl CrossEncoderHttpReranker {
 
     pub fn with_transport(mut self, transport: Arc<dyn CrossEncoderTransport>) -> Self {
         self.transport = Some(transport);
+        self
+    }
+
+    /// Configura um transporte HTTP assíncrono nativo para [`AsyncReranker::rerank_async`],
+    /// evitando `spawn_blocking` no hot-path assíncrono.
+    pub fn with_async_transport(mut self, transport: Arc<dyn AsyncCrossEncoderTransport>) -> Self {
+        self.async_transport = Some(transport);
         self
     }
 
@@ -1738,6 +1758,18 @@ impl AsyncReranker for CrossEncoderHttpReranker {
 
 #[async_trait]
 impl AsyncReranker for OverlapReranker {
+    async fn rerank_async(
+        &self,
+        query: &str,
+        hits: Vec<Hit>,
+        index: &Bm25Index,
+    ) -> Result<Vec<Hit>, String> {
+        self.rerank(query, hits, index)
+    }
+}
+
+#[async_trait]
+impl AsyncReranker for CalibratedScoreReranker {
     async fn rerank_async(
         &self,
         query: &str,
