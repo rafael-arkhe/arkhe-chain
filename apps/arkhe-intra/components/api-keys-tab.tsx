@@ -12,7 +12,7 @@ import {
   type ApiKeyStatusFilter,
 } from '@/lib/api-keys-client.mjs';
 import type { ApiKeySecretSyncStatus, SecretProviderHealth } from '@/lib/types';
-import { Empty, LoadingCards, Notice, SearchFilterField } from '@/components/ui';
+import { Empty, Notice, QueryPanelState, SearchFilterField } from '@/components/ui';
 import { SlideOverDialog } from '@/components/slide-over-dialog';
 
 export type ApiKeyItem = {
@@ -535,15 +535,15 @@ export function ApiKeysTab() {
           </button>
         </div>
 
-        {keysQuery.isPending ? (
-          <div className="api-keys-loading">
-            <LoadingCards />
-          </div>
-        ) : keysQuery.error ? (
-          <div className="api-keys-loading">
-            <Notice error>{keysQuery.error.message}</Notice>
-          </div>
-        ) : keys.length === 0 ? (
+        <QueryPanelState
+          isPending={keysQuery.isPending}
+          isError={Boolean(keysQuery.error)}
+          error={keysQuery.error}
+          errorMessage="Não foi possível carregar as chaves de API."
+          onRetry={() => void keysQuery.refetch()}
+          retryDisabled={keysQuery.isFetching}
+        >
+          {keys.length === 0 ? (
           <div className="api-keys-empty">
             <Empty title="Nenhuma chave de API emitida">
               <p>Clique em &ldquo;+ Nova chave de API&rdquo; para criar sua primeira credencial do Verifiable API.</p>
@@ -705,7 +705,8 @@ export function ApiKeysTab() {
               </div>
             )}
           </>
-        )}
+          )}
+        </QueryPanelState>
       </section>
 
       <SlideOverDialog
