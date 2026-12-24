@@ -8,15 +8,18 @@ a linhagem encadeada e o protocolo de estágio (`FeaturePipelineStage`).
 
 from __future__ import annotations
 
+import decimal
 import hashlib
 import json
 import math
 import re
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol, runtime_checkable
 
 ETL_MANIFEST_SCHEMA_VERSION = "1.0.0"
+JCS_MAX_SAFE_INT = (1 << 53) - 1
 
 _VALID_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -48,6 +51,101 @@ def validate_sha256_hex(digest: str, *, field_name: str = "digest") -> str:
             f"recebido: {digest!r}"
         )
     return digest
+
+
+def _jcs_normalize_utf8_nfc(text: str) -> str:
+    """Valida codificação UTF-8 estrita e normaliza string em Unicode NFC (UTF-8 -> NFC -> JCS)."""
+    try:
+        text.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise ELTContractError(
+            f"String inválida em UTF-8 proibida em JCS (RFC 8785): {text!r}"
+        ) from exc
+    return unicodedata.normalize("NFC", text)
+
+
+def _jcs_encode_number(value: int | float) -> str:
+    """Serializa número JSON segundo ECMAScript `Number::toString` (RFC 8785 §3.2.2.3)."""
+    if isinstance(value, bool):
+        raise ELTContractError(f"Booleano não é número JCS válido: {value!r}")
+    if isinstance(value, int):
+        if abs(value) > JCS_MAX_SAFE_INT:
+            raise ELTContractError(
+                f"Inteiro fora da faixa segura IEEE-754 (±{JCS_MAX_SAFE_INT}) em JCS: {value!r}"
+            )
+        return str(value)
+    if not math.isfinite(value):
+        raise ELTContractError(
+            f"Valor numérico não finito (NaN/Inf) proibido em JCS (RFC 8785): {value!r}"
+        )
+    if value == 0.0:
+        return "0"
+    sign = "-" if value < 0.0 else ""
+    _, digit_tuple, exp = decimal.Decimal(repr(abs(value))).as_tuple()
+    if not isinstance(exp, int):
+        raise ELTContractError(
+            f"Valor numérico não finito proibido em JCS (RFC 8785): {value!r}"
+        )
+    raw_digits = "".join(str(d) for d in digit_tuple)
+    digits = raw_digits.rstrip("0")
+    exp += len(raw_digits) - len(digits)
+    k = len(digits)
+    n = k + exp
+    if k <= n <= 21:
+        return sign + digits + ("0" * (n - k))
+    if 0 < n <= 21:
+        return sign + digits[:n] + "." + digits[n:]
+    if -6 < n <= 0:
+        return sign + "0." + ("0" * (-n)) + digits
+    e = n - 1
+    mantissa = digits if k == 1 else f"{digits[0]}.{digits[1:]}"
+    return f"{sign}{mantissa}e{'+' if e > 0 else '-'}{abs(e)}"
+
+
+def _jcs_encode_value(value: Any) -> str:
+    """Serializa valor JSON sob disciplina `UTF-8 -> NFC -> JCS` (RFC 8785) fail-closed.
+
+    Invariantes (F0.1/F0.2):
+    - Toda string (chave ou valor) deve ser UTF-8 válida e normalizada em Unicode NFC;
+    - Números não finitos (`NaN`, `±Inf`) e inteiros fora de ±(2^53 - 1) falham fechado;
+    - Colisões de chaves após normalização NFC falham fechado (`ELTContractError`);
+    - Chaves de objeto devem ser strings ordenadas por unidades de código UTF-16-BE.
+    """
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return _jcs_encode_number(value)
+    if isinstance(value, str):
+        return json.dumps(_jcs_normalize_utf8_nfc(value), ensure_ascii=False, allow_nan=False)
+    if isinstance(value, (list, tuple)):
+        return "[" + ",".join(_jcs_encode_value(item) for item in value) + "]"
+    if isinstance(value, Mapping):
+        normalized_items: dict[str, Any] = {}
+        for key, item_value in value.items():
+            if not isinstance(key, str):
+                raise ELTContractError(f"Chave de objeto JCS deve ser string: {key!r}")
+            normalized_key = _jcs_normalize_utf8_nfc(key)
+            if normalized_key in normalized_items:
+                raise ELTContractError(
+                    f"Colisão de chaves após normalização NFC em JCS (RFC 8785): {normalized_key!r}"
+                )
+            normalized_items[normalized_key] = item_value
+        sorted_keys = sorted(normalized_items, key=lambda k: k.encode("utf-16-be"))
+        members = [
+            f"{json.dumps(k, ensure_ascii=False, allow_nan=False)}:{_jcs_encode_value(normalized_items[k])}"
+            for k in sorted_keys
+        ]
+        return "{" + ",".join(members) + "}"
+    raise ELTContractError(
+        f"Tipo não suportado para serialização JCS (RFC 8785): {type(value).__name__}"
+    )
+
+
+def canonical_jcs_bytes(payload: Any) -> bytes:
+    """Serializa payload em bytes UTF-8 canônicos sob disciplina `UTF-8 -> NFC -> JCS` (RFC 8785)."""
+    return _jcs_encode_value(payload).encode("utf-8")
 
 
 @dataclass(frozen=True)
@@ -259,7 +357,9 @@ __all__ = [
     "FeatureDatasetManifest",
     "FeaturePipelineResult",
     "FeaturePipelineStage",
+    "JCS_MAX_SAFE_INT",
     "QualityInvariant",
+    "canonical_jcs_bytes",
     "validate_column_identifier",
     "validate_sha256_hex",
 ]

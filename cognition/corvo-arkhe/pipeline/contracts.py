@@ -10,14 +10,19 @@ Define as fronteiras fail-closed entre os estágios do pipeline:
 
 from __future__ import annotations
 
+import decimal
 import hashlib
+import json
+import math
 import os
 import re
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, ClassVar
 
 LINEAGE_SCHEMA_VERSION = "corvo-arkhe.lineage.v1"
+JCS_MAX_SAFE_INT = (1 << 53) - 1
 VALID_VERDICTS = frozenset({"Allow", "Reject"})
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -43,6 +48,118 @@ _PHONE_RE = re.compile(
 
 class SchemaValidationError(ValueError):
     """Erro fail-closed para violação de contrato de schema ou linhagem."""
+
+
+def _jcs_normalize_utf8_nfc(text: str) -> str:
+    """Valida codificação UTF-8 estrita e normaliza string em Unicode NFC (UTF-8 -> NFC -> JCS)."""
+    try:
+        text.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise SchemaValidationError(
+            f"string inválida em UTF-8 proibida em JCS (RFC 8785): {text!r}"
+        ) from exc
+    return unicodedata.normalize("NFC", text)
+
+
+def _jcs_encode_number(value: int | float) -> str:
+    """Serializa número JSON segundo ECMAScript `Number::toString` (RFC 8785 §3.2.2.3)."""
+    if isinstance(value, bool):
+        raise SchemaValidationError(f"booleano não é número JCS válido: {value!r}")
+    if isinstance(value, int):
+        if abs(value) > JCS_MAX_SAFE_INT:
+            raise SchemaValidationError(
+                f"inteiro fora da faixa segura IEEE-754 (±{JCS_MAX_SAFE_INT}) em JCS: {value!r}"
+            )
+        return str(value)
+    if not math.isfinite(value):
+        raise SchemaValidationError(
+            f"valor numérico não finito (NaN/Inf) proibido em JCS (RFC 8785): {value!r}"
+        )
+    if value == 0.0:
+        return "0"
+    sign = "-" if value < 0.0 else ""
+    _, digit_tuple, exp = decimal.Decimal(repr(abs(value))).as_tuple()
+    if not isinstance(exp, int):
+        raise SchemaValidationError(
+            f"valor numérico não finito proibido em JCS (RFC 8785): {value!r}"
+        )
+    raw_digits = "".join(str(d) for d in digit_tuple)
+    digits = raw_digits.rstrip("0")
+    exp += len(raw_digits) - len(digits)
+    k = len(digits)
+    n = k + exp
+    if k <= n <= 21:
+        return sign + digits + ("0" * (n - k))
+    if 0 < n <= 21:
+        return sign + digits[:n] + "." + digits[n:]
+    if -6 < n <= 0:
+        return sign + "0." + ("0" * (-n)) + digits
+    e = n - 1
+    mantissa = digits if k == 1 else f"{digits[0]}.{digits[1:]}"
+    return f"{sign}{mantissa}e{'+' if e > 0 else '-'}{abs(e)}"
+
+
+def _jcs_encode_value(value: Any) -> str:
+    """Serializa valor JSON sob disciplina `UTF-8 -> NFC -> JCS` (RFC 8785) com semântica fechada."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return _jcs_encode_number(value)
+    if isinstance(value, str):
+        return json.dumps(_jcs_normalize_utf8_nfc(value), ensure_ascii=False, allow_nan=False)
+    if isinstance(value, (list, tuple)):
+        return "[" + ",".join(_jcs_encode_value(item) for item in value) + "]"
+    if isinstance(value, Mapping):
+        normalized_items: dict[str, Any] = {}
+        for key, item_value in value.items():
+            if not isinstance(key, str):
+                raise SchemaValidationError(f"chave de objeto JCS deve ser string: {key!r}")
+            normalized_key = _jcs_normalize_utf8_nfc(key)
+            if normalized_key in normalized_items:
+                raise SchemaValidationError(
+                    f"colisão de chaves após normalização NFC em JCS (RFC 8785): {normalized_key!r}"
+                )
+            normalized_items[normalized_key] = item_value
+        sorted_keys = sorted(normalized_items, key=lambda k: k.encode("utf-16-be"))
+        members = [
+            f"{json.dumps(k, ensure_ascii=False, allow_nan=False)}:{_jcs_encode_value(normalized_items[k])}"
+            for k in sorted_keys
+        ]
+        return "{" + ",".join(members) + "}"
+    raise SchemaValidationError(
+        f"tipo não suportado para serialização JCS (RFC 8785): {type(value).__name__}"
+    )
+
+
+def canonical_jcs_bytes(payload: Any) -> bytes:
+    """Serializa payload em bytes UTF-8 canônicos sob disciplina `UTF-8 -> NFC -> JCS` (RFC 8785)."""
+    return _jcs_encode_value(payload).encode("utf-8")
+
+
+def _reject_unknown_keys(
+    data: Mapping[str, Any],
+    allowed_keys: frozenset[str],
+    *,
+    record_name: str,
+) -> None:
+    """Valida semântica fechada de chaves: UTF-8 estrito, sem colisão pós-NFC e sem chaves desconhecidas."""
+    normalized_keys: set[str] = set()
+    for raw_key in data:
+        if not isinstance(raw_key, str):
+            raise SchemaValidationError(f"chave inválida em {record_name}: {raw_key!r}")
+        norm_key = _jcs_normalize_utf8_nfc(raw_key)
+        if norm_key in normalized_keys:
+            raise SchemaValidationError(
+                f"colisão de chaves após normalização NFC em {record_name}: {norm_key!r}"
+            )
+        normalized_keys.add(norm_key)
+    unknown = sorted(normalized_keys - allowed_keys)
+    if unknown:
+        raise SchemaValidationError(
+            f"chaves desconhecidas ou placeholders rejeitados em {record_name}: {unknown}"
+        )
 
 
 def _is_strict_int(value: Any) -> bool:
@@ -112,6 +229,10 @@ def redact_pii_line(text: str) -> tuple[str, int]:
 class NormalizedLineRecord:
     """Contrato estrito de um registro em `out/corpus/normalized.jsonl`."""
 
+    ALLOWED_KEYS: ClassVar[frozenset[str]] = frozenset(
+        {"ln", "epoch", "text", "topics", "sens", "moves", "fp"}
+    )
+
     ln: int
     epoch: int
     text: str
@@ -177,6 +298,27 @@ class NormalizedLineRecord:
 @dataclass(frozen=True)
 class AtomRecord:
     """Contrato estrito de um átomo em `atoms.jsonl` e `atoms.restricted.jsonl`."""
+
+    REQUIRED_KEYS: ClassVar[frozenset[str]] = frozenset(
+        {"atom_id", "kind", "claim", "verdict", "reject_reason", "support"}
+    )
+    OPTIONAL_KEYS: ClassVar[frozenset[str]] = frozenset(
+        {
+            "kinds",
+            "topics",
+            "moves",
+            "epoch_first",
+            "epoch_last",
+            "support_n",
+            "salience",
+            "tier",
+            "sens",
+            "register",
+            "cheer",
+            "replies_to",
+        }
+    )
+    ALLOWED_KEYS: ClassVar[frozenset[str]] = REQUIRED_KEYS | OPTIONAL_KEYS
 
     atom_id: str
     kind: str
@@ -277,6 +419,17 @@ def hash_artifacts(paths: Sequence[str]) -> str:
 class StageLineageEntry:
     """Entrada de linhagem criptográfica para um estágio do pipeline."""
 
+    ALLOWED_KEYS: ClassVar[frozenset[str]] = frozenset(
+        {
+            "stage",
+            "input_sha256",
+            "output_sha256",
+            "parent_stage_sha256",
+            "row_count",
+            "pii_redacted_count",
+        }
+    )
+
     stage: str
     input_sha256: str
     output_sha256: str
@@ -334,6 +487,8 @@ class StageLineageEntry:
 class PipelineLineageManifest:
     """Manifesto completo de linhagem encadeada dos estágios do pipeline."""
 
+    ALLOWED_KEYS: ClassVar[frozenset[str]] = frozenset({"schema_version", "stages"})
+
     stages: tuple[StageLineageEntry, ...]
     schema_version: str = LINEAGE_SCHEMA_VERSION
 
@@ -379,3 +534,11 @@ class PipelineLineageManifest:
             "schema_version": self.schema_version,
             "stages": [entry.to_dict() for entry in self.stages],
         }
+
+    def to_canonical_json(self) -> str:
+        """Serializa o manifesto em JSON canônico `UTF-8 -> NFC -> JCS` (RFC 8785)."""
+        return canonical_jcs_bytes(self.to_dict()).decode("utf-8")
+
+    def manifest_sha256(self) -> str:
+        """Calcula o digest SHA-256 determinístico sobre `UTF-8 -> NFC -> JCS`."""
+        return hashlib.sha256(canonical_jcs_bytes(self.to_dict())).hexdigest()
