@@ -4,6 +4,7 @@
 services:
   postgres:
     image: postgres:16
+    security_opt: ["no-new-privileges:true"]
     environment:
       POSTGRES_USER: arkhe
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in untracked .env}
@@ -22,6 +23,10 @@ services:
     build:
       context: ../../..
       dockerfile: packaging/core/deploy/Dockerfile
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    read_only: true
+    tmpfs: ["/tmp"]
     environment:
       DATABASE_URL: postgres://arkhe:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in untracked .env}@postgres:5432/arkhe
       ARKHE_SEATS: /config/seats.json

@@ -58,6 +58,7 @@
     "build:govtech": "pnpm --filter @arkhe/govtech... build",
     "test:govtech": "pnpm --filter @arkhe/govtech test && pnpm --filter @arkhe/intra exec node --test tests/govtech.test.mjs",
     "test:e2e:govtech": "pnpm --filter @arkhe/govtech test:e2e",
+    "test:e2e:lint": "node --test tests/playwright-determinism.test.mjs",
     "i18n:install": "npm ci --prefix packages/i18n-kit",
     "i18n:build": "node packages/i18n-kit/bin/arkhe-i18n.mjs build",
     "i18n:check": "node packages/i18n-kit/bin/arkhe-i18n.mjs check",
