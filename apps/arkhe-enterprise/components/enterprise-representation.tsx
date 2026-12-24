@@ -337,7 +337,7 @@ export function RepresentationDeclaration({
               resetFileInputs('intermediates');
             }}
           />
-          <div
+          <section
             className={`ent-pem-summary ${pemChain.status}`}
             aria-labelledby="ent-pem-summary-heading"
           >
@@ -395,7 +395,7 @@ export function RepresentationDeclaration({
                 ))}
               </ul>
             ) : null}
-          </div>
+          </section>
           <AttachmentField
             id="ent-account-key"
             label="Chave Ed25519 da sua conta (.pem)"
