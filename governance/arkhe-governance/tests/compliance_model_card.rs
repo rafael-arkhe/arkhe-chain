@@ -1,7 +1,48 @@
 use arkhe_governance::compliance_card::{
     ComplianceCardError, ComplianceCardInput, ComplianceModelCard, RegulatoryControlStatus,
-    COMPLIANCE_CARD_SCHEMA_VERSION,
+    ResidualClaimHolder, ResidualClaimsRegistry, COMPLIANCE_CARD_SCHEMA_VERSION,
+    POL_G3_TOTAL_CONTROL_SHARE_BPS,
 };
+
+fn valid_residual_claims() -> ResidualClaimsRegistry {
+    ResidualClaimsRegistry::new(
+        vec![
+            ResidualClaimHolder {
+                holder_id: "arkhe-foundation".to_string(),
+                jurisdiction: "BR".to_string(),
+                legal_basis: "estatuto-social-art-4".to_string(),
+                control_share_bps: 6_000,
+            },
+            ResidualClaimHolder {
+                holder_id: "public-research-trust".to_string(),
+                jurisdiction: "EU".to_string(),
+                legal_basis: "public-mandate-2026".to_string(),
+                control_share_bps: 4_000,
+            },
+        ],
+        vec![ResidualClaimHolder {
+            holder_id: "sovereign-compute-coop".to_string(),
+            jurisdiction: "BR".to_string(),
+            legal_basis: "contrato-infra-2026".to_string(),
+            control_share_bps: POL_G3_TOTAL_CONTROL_SHARE_BPS,
+        }],
+        vec![
+            ResidualClaimHolder {
+                holder_id: "data-stewards-guild".to_string(),
+                jurisdiction: "BR".to_string(),
+                legal_basis: "lgpd-fiduciario-v1".to_string(),
+                control_share_bps: 7_500,
+            },
+            ResidualClaimHolder {
+                holder_id: "open-commons-trust".to_string(),
+                jurisdiction: "EU".to_string(),
+                legal_basis: "data-governance-act-2026".to_string(),
+                control_share_bps: 2_500,
+            },
+        ],
+    )
+    .expect("registro válido de residual_claims deve ser aceito")
+}
 
 fn valid_input() -> ComplianceCardInput {
     ComplianceCardInput {
@@ -12,6 +53,7 @@ fn valid_input() -> ComplianceCardInput {
             "consent_scope=atendimento-v2;base_legal=art7-I;pii_sanitized=true".to_string(),
         ),
         generated_at_utc: "2026-12-22T12:00:00Z".to_string(),
+        residual_claims: Some(valid_residual_claims()),
         eu_ai_act_risk_tier: Some("limited-risk".to_string()),
         nist_ai_rmf_profile: Some("nist-ai-rmf-1.0:govern-map-measure-manage".to_string()),
         decree_13135_human_oversight: Some("human-oversight-policy-v1:dual-control".to_string()),
@@ -159,6 +201,189 @@ fn optional_regulatory_evidence_defaults_to_pending_review_without_false_attesta
         .find(|c| c.framework == "Decreto 13.135/2026")
         .expect("controle do Decreto 13.135/2026 deve constar no cartão");
     assert_eq!(decree_control.status, "pending_review");
+}
+
+#[test]
+fn pol_g3_rejects_incomplete_residual_claims_for_model_compute_or_data() {
+    // 1. Ausência completa de residual_claims falha de modo fechado.
+    let mut missing_all = valid_input();
+    missing_all.residual_claims = None;
+    assert_eq!(
+        ComplianceModelCard::generate(&missing_all),
+        Err(ComplianceCardError::MissingMandatoryEvidence {
+            field: "residual_claims".to_string(),
+        })
+    );
+
+    // 2. Ausência de detentores em qualquer um dos 3 ativos críticos (`model`, `compute`, `data`) falha.
+    let mut missing_model = valid_residual_claims();
+    missing_model.model.clear();
+    let mut input_missing_model = valid_input();
+    input_missing_model.residual_claims = Some(missing_model);
+    assert_eq!(
+        ComplianceModelCard::generate(&input_missing_model),
+        Err(ComplianceCardError::MissingMandatoryEvidence {
+            field: "residual_claims.model".to_string(),
+        })
+    );
+
+    let mut missing_compute = valid_residual_claims();
+    missing_compute.compute.clear();
+    let mut input_missing_compute = valid_input();
+    input_missing_compute.residual_claims = Some(missing_compute);
+    assert_eq!(
+        ComplianceModelCard::generate(&input_missing_compute),
+        Err(ComplianceCardError::MissingMandatoryEvidence {
+            field: "residual_claims.compute".to_string(),
+        })
+    );
+
+    let mut missing_data = valid_residual_claims();
+    missing_data.data.clear();
+    let mut input_missing_data = valid_input();
+    input_missing_data.residual_claims = Some(missing_data);
+    assert_eq!(
+        ComplianceModelCard::generate(&input_missing_data),
+        Err(ComplianceCardError::MissingMandatoryEvidence {
+            field: "residual_claims.data".to_string(),
+        })
+    );
+
+    // 3. Soma de control_share_bps diferente de 10_000 bps falha de modo fechado.
+    let invalid_sum = ResidualClaimsRegistry::new(
+        vec![ResidualClaimHolder {
+            holder_id: "arkhe-foundation".to_string(),
+            jurisdiction: "BR".to_string(),
+            legal_basis: "estatuto-social-art-4".to_string(),
+            control_share_bps: 9_500,
+        }],
+        vec![ResidualClaimHolder {
+            holder_id: "sovereign-compute-coop".to_string(),
+            jurisdiction: "BR".to_string(),
+            legal_basis: "contrato-infra-2026".to_string(),
+            control_share_bps: 10_000,
+        }],
+        vec![ResidualClaimHolder {
+            holder_id: "data-stewards-guild".to_string(),
+            jurisdiction: "BR".to_string(),
+            legal_basis: "lgpd-fiduciario-v1".to_string(),
+            control_share_bps: 10_000,
+        }],
+    );
+    assert!(matches!(
+        invalid_sum,
+        Err(ComplianceCardError::InvalidEvidence { ref field, .. })
+            if field == "residual_claims.model.control_share_bps"
+    ));
+
+    // 4. Campos obrigatórios em branco (`holder_id`, `jurisdiction`, `legal_basis`) falham.
+    let blank_legal_basis = ResidualClaimsRegistry::new(
+        vec![ResidualClaimHolder {
+            holder_id: "arkhe-foundation".to_string(),
+            jurisdiction: "BR".to_string(),
+            legal_basis: "   ".to_string(),
+            control_share_bps: 10_000,
+        }],
+        vec![ResidualClaimHolder {
+            holder_id: "sovereign-compute-coop".to_string(),
+            jurisdiction: "BR".to_string(),
+            legal_basis: "contrato-infra-2026".to_string(),
+            control_share_bps: 10_000,
+        }],
+        vec![ResidualClaimHolder {
+            holder_id: "data-stewards-guild".to_string(),
+            jurisdiction: "BR".to_string(),
+            legal_basis: "lgpd-fiduciario-v1".to_string(),
+            control_share_bps: 10_000,
+        }],
+    );
+    assert!(matches!(
+        blank_legal_basis,
+        Err(ComplianceCardError::InvalidEvidence { ref field, .. })
+            if field == "residual_claims.model.legal_basis"
+    ));
+}
+
+#[test]
+fn pol_g3_residual_claims_digest_is_deterministic_under_permutation_and_nfc() {
+    // Normalização Unicode NFC: NFD ("Fundac\u{0327}a\u{0303}o") vs NFC ("Fundação")
+    // e permutação de detentores devem gerar exatamente o mesmo audit_digest.
+    let reg_a = ResidualClaimsRegistry::new(
+        vec![
+            ResidualClaimHolder {
+                holder_id: "Fundac\u{0327}a\u{0303}o Arkhe".to_string(),
+                jurisdiction: "BR".to_string(),
+                legal_basis: "estatuto-social-art-4".to_string(),
+                control_share_bps: 6_000,
+            },
+            ResidualClaimHolder {
+                holder_id: "public-research-trust".to_string(),
+                jurisdiction: "EU".to_string(),
+                legal_basis: "public-mandate-2026".to_string(),
+                control_share_bps: 4_000,
+            },
+        ],
+        vec![ResidualClaimHolder {
+            holder_id: "sovereign-compute-coop".to_string(),
+            jurisdiction: "BR".to_string(),
+            legal_basis: "contrato-infra-2026".to_string(),
+            control_share_bps: 10_000,
+        }],
+        vec![ResidualClaimHolder {
+            holder_id: "data-stewards-guild".to_string(),
+            jurisdiction: "BR".to_string(),
+            legal_basis: "lgpd-fiduciario-v1".to_string(),
+            control_share_bps: 10_000,
+        }],
+    )
+    .expect("registro NFD válido deve normalizar para NFC");
+
+    let reg_b = ResidualClaimsRegistry::new(
+        vec![
+            ResidualClaimHolder {
+                holder_id: "public-research-trust".to_string(),
+                jurisdiction: "EU".to_string(),
+                legal_basis: "public-mandate-2026".to_string(),
+                control_share_bps: 4_000,
+            },
+            ResidualClaimHolder {
+                holder_id: "Fundação Arkhe".to_string(),
+                jurisdiction: "BR".to_string(),
+                legal_basis: "estatuto-social-art-4".to_string(),
+                control_share_bps: 6_000,
+            },
+        ],
+        vec![ResidualClaimHolder {
+            holder_id: "sovereign-compute-coop".to_string(),
+            jurisdiction: "BR".to_string(),
+            legal_basis: "contrato-infra-2026".to_string(),
+            control_share_bps: 10_000,
+        }],
+        vec![ResidualClaimHolder {
+            holder_id: "data-stewards-guild".to_string(),
+            jurisdiction: "BR".to_string(),
+            legal_basis: "lgpd-fiduciario-v1".to_string(),
+            control_share_bps: 10_000,
+        }],
+    )
+    .expect("registro NFC permutado deve ser válido");
+
+    assert_eq!(reg_a.audit_digest.len(), 64);
+    assert_eq!(reg_a.audit_digest, reg_b.audit_digest);
+    assert_eq!(reg_a.model, reg_b.model);
+    assert!(reg_a.verify_audit_digest());
+
+    // Qualquer adulteração no digest é detectada fail-closed.
+    let mut tampered = reg_a.clone();
+    tampered.audit_digest = "0".repeat(64);
+    assert!(!tampered.verify_audit_digest());
+    let mut tampered_input = valid_input();
+    tampered_input.residual_claims = Some(tampered);
+    assert!(matches!(
+        ComplianceModelCard::generate(&tampered_input),
+        Err(ComplianceCardError::InvalidEvidence { ref field, .. })
+            if field == "residual_claims.audit_digest"
+    ));
 }
 
 #[test]
