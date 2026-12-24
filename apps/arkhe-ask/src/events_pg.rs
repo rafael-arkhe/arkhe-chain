@@ -29,6 +29,120 @@ use tracing::Instrument;
 
 const MAX_ANCHOR_COMMIT_RETRIES: usize = 5;
 
+/// Consulta SQL em lote para inserir âncoras de custódia em uma única instrução `INSERT ... SELECT FROM UNNEST`.
+pub const INSERT_CUSTODY_ANCHORS_BATCH_SQL: &str = "INSERT INTO ask_proof_anchors( \
+        event_id, payload, envelope, policy_digest, custody_proof, leaf_count, batch_checkpoint_id \
+     ) \
+     SELECT u.event_id, u.payload, u.envelope, $1::text, u.custody_proof, u.leaf_count, u.batch_checkpoint_id \
+     FROM UNNEST( \
+         $2::text[], \
+         $3::jsonb[], \
+         $4::jsonb[], \
+         $5::jsonb[], \
+         $6::bigint[], \
+         $7::text[] \
+     ) AS u(event_id, payload, envelope, custody_proof, leaf_count, batch_checkpoint_id) \
+     ON CONFLICT(event_id) DO UPDATE SET event_id = EXCLUDED.event_id \
+     WHERE ask_proof_anchors.payload = EXCLUDED.payload \
+       AND ask_proof_anchors.envelope = EXCLUDED.envelope \
+       AND ask_proof_anchors.policy_digest = EXCLUDED.policy_digest \
+     RETURNING event_id, anchored_at";
+
+/// Candidato de fronteira MMR identificado durante a vetorização de um lote de custódia.
+#[derive(Debug, Clone)]
+pub struct CustodyAnchorFrontierCandidate {
+    pub event_id: String,
+    pub checkpoint: SignedCheckpoint,
+}
+
+/// Colunas vetorizadas para inserção em lote único via [`INSERT_CUSTODY_ANCHORS_BATCH_SQL`].
+#[derive(Debug, Clone)]
+pub struct CustodyAnchorBatchColumns {
+    pub event_ids: Vec<String>,
+    pub payloads: Vec<serde_json::Value>,
+    pub envelopes: Vec<serde_json::Value>,
+    pub custody_proofs: Vec<serde_json::Value>,
+    pub leaf_counts: Vec<i64>,
+    pub batch_checkpoint_ids: Vec<String>,
+    pub committed_envelopes: Vec<EvidenceEnvelope>,
+    pub frontier_candidate: Option<CustodyAnchorFrontierCandidate>,
+}
+
+impl CustodyAnchorBatchColumns {
+    /// Vetoriza eventos, payloads e provas de custódia seladas para execução em lote único.
+    pub fn from_sealed_batch(
+        new_events: &[VerifiedEvent],
+        new_payloads: &[serde_json::Value],
+        sealed_batch: Vec<(EvidenceEnvelope, AskAnchorCustodyProof)>,
+    ) -> Result<Self, String> {
+        if new_events.len() != new_payloads.len() || new_events.len() != sealed_batch.len() {
+            return Err("custody batch vector length mismatch".into());
+        }
+
+        let cap = sealed_batch.len();
+        let mut event_ids = Vec::with_capacity(cap);
+        let mut payloads = Vec::with_capacity(cap);
+        let mut envelopes = Vec::with_capacity(cap);
+        let mut custody_proofs = Vec::with_capacity(cap);
+        let mut leaf_counts = Vec::with_capacity(cap);
+        let mut batch_checkpoint_ids = Vec::with_capacity(cap);
+        let mut committed_envelopes = Vec::with_capacity(cap);
+        let mut frontier_candidate = None;
+
+        for ((event, payload_json), (envelope, custody_proof)) in
+            new_events.iter().zip(new_payloads.iter()).zip(sealed_batch)
+        {
+            let epoch = custody_proof
+                .epoch_proof
+                .as_ref()
+                .ok_or_else(|| "batch seal missing epoch_proof".to_string())?;
+            let leaf_pos = i64::try_from(
+                epoch
+                    .leaf_index
+                    .checked_add(1)
+                    .ok_or_else(|| "leaf_index overflow".to_string())?,
+            )
+            .map_err(|_| "leaf_count exceeds i64::MAX".to_string())?;
+            let env_json = serde_json::to_value(&envelope).map_err(|e| e.to_string())?;
+            let proof_json = serde_json::to_value(&custody_proof).map_err(|e| e.to_string())?;
+
+            if leaf_pos as u64 == custody_proof.checkpoint.leaf_count {
+                frontier_candidate = Some(CustodyAnchorFrontierCandidate {
+                    event_id: event.event_id.clone(),
+                    checkpoint: custody_proof.checkpoint,
+                });
+            }
+
+            event_ids.push(event.event_id.clone());
+            payloads.push(payload_json.clone());
+            envelopes.push(env_json);
+            custody_proofs.push(proof_json);
+            leaf_counts.push(leaf_pos);
+            batch_checkpoint_ids.push(epoch.batch_checkpoint_id.clone());
+            committed_envelopes.push(envelope);
+        }
+
+        Ok(Self {
+            event_ids,
+            payloads,
+            envelopes,
+            custody_proofs,
+            leaf_counts,
+            batch_checkpoint_ids,
+            committed_envelopes,
+            frontier_candidate,
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.event_ids.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.event_ids.is_empty()
+    }
+}
+
 enum BatchCandidate {
     AlreadyAnchored {
         envelope: EvidenceEnvelope,
