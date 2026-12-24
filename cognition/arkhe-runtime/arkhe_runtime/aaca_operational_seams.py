@@ -19,7 +19,6 @@ paralelo de `ActionGate`, contenção ou `Effect Ledger`).
 from __future__ import annotations
 
 import hashlib
-import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -41,6 +40,7 @@ from arkhe_runtime.aaca_gates import (
 from arkhe_runtime.aaca_gates import (
     EpistemicStateDerivation,
 )
+from arkhe_runtime.experiment_contract import jcs_canonical_bytes
 
 AACA_OPERATIONAL_SEAMS_VERSION = "arkhe.aaca.operational-seams.v1"
 AACA_RECEIPT_REF_DOMAIN = b"ARKHE:AACA:COMPETENCE_RECEIPT_REF:v1\x00"
@@ -109,6 +109,7 @@ GATE_TO_OPERATIONAL_EPISTEMIC_STATE: Mapping[EpistemicState, EpistemicState] = M
         EpistemicState.EMPIRICALLY_MEASURED: EpistemicState.EMPIRICALLY_TESTED,
         EpistemicState.EMPIRICALLY_VALIDATED: EpistemicState.EMPIRICALLY_TESTED,
         EpistemicState.EMPIRICALLY_CALIBRATED: EpistemicState.EMPIRICALLY_CALIBRATED,
+        EpistemicState.CALIBRATED_AND_CONFORMAL: EpistemicState.EMPIRICALLY_CALIBRATED,
         EpistemicState.CALIBRATED_UNDER_SHIFT: EpistemicState.EMPIRICALLY_CALIBRATED,
         EpistemicState.EMPIRICALLY_BOUNDED: EpistemicState.BOUNDED_VERIFIED,
         EpistemicState.BOUNDED_VERIFIED: EpistemicState.BOUNDED_VERIFIED,
@@ -133,6 +134,7 @@ def _parse_operational_epistemic_state(value: EpistemicState | str) -> Epistemic
             reason=REASON_REJECTED_NO_ADMISSION,
             invariant="AACA-I9",
         ) from exc
+
 
 MIN_EPISTEMIC_STATE_BY_CONTAINMENT_LEVEL: Mapping[ContainmentLevel, AacaEpistemicState] = {
     "L0": AacaEpistemicState.EMPIRICALLY_TESTED,
@@ -327,13 +329,8 @@ class AacaCompetenceReceiptRef:
         return payload
 
     def receipt_ref_digest(self) -> str:
-        """Calcula o digest SHA-256 canônico desta referência de recibo AACA."""
-        encoded = json.dumps(
-            self.canonical_payload(),
-            sort_keys=True,
-            separators=(",", ":"),
-            allow_nan=False,
-        ).encode("utf-8")
+        """Calcula o digest SHA-256 canônico (RFC 8785 JCS) desta referência de recibo AACA."""
+        encoded = jcs_canonical_bytes(self.canonical_payload())
         return hashlib.sha256(AACA_RECEIPT_REF_DOMAIN + encoded).hexdigest()
 
     def satisfies_containment_level(self, requested_level: ContainmentLevel) -> bool:

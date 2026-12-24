@@ -46,6 +46,8 @@ class AlgorithmFamily(str, Enum):
     F7 = "F7"  # Deep RL
 
     # Aliases explícitos de compatibilidade (mesmo valor e identidade `is`).
+    F1_LINEAR = "F1"
+    F2_INSTANCE_PROBABILISTIC = "F2"
     F3_TREES_ENSEMBLES = "F3"
     F4_MARGIN = "F4"
     F5_UNSUPERVISED_LATENT = "F5"
@@ -99,6 +101,7 @@ class EpistemicState(str, Enum):
     EMPIRICALLY_MEASURED = "EMPIRICALLY_MEASURED"
     EMPIRICALLY_VALIDATED = "EMPIRICALLY_VALIDATED"
     EMPIRICALLY_CALIBRATED = "EMPIRICALLY_CALIBRATED"
+    CALIBRATED_AND_CONFORMAL = "CALIBRATED_AND_CONFORMAL"
     CALIBRATED_UNDER_SHIFT = "CALIBRATED_UNDER_SHIFT"
     EMPIRICALLY_BOUNDED = "EMPIRICALLY_BOUNDED"
     BOUNDED_VERIFIED = "BOUNDED_VERIFIED"
@@ -143,6 +146,7 @@ EPISTEMIC_STATE_RANK: Mapping[EpistemicState, int] = {
     EpistemicState.EMPIRICALLY_MEASURED: 1,
     EpistemicState.EMPIRICALLY_VALIDATED: 1,
     EpistemicState.EMPIRICALLY_CALIBRATED: 2,
+    EpistemicState.CALIBRATED_AND_CONFORMAL: 2,
     EpistemicState.CALIBRATED_UNDER_SHIFT: 2,
     EpistemicState.EMPIRICALLY_BOUNDED: 3,
     EpistemicState.BOUNDED_VERIFIED: 3,
@@ -575,13 +579,17 @@ class AlgorithmCardV1:
     claimed_epistemic_state: EpistemicState | None = None
     formal_proof_ref: str | None = None
     inferred_from_gate: str | None = None
+    invariant: Any = None
+    evidence: Any = None
     family_id: InitVar[AlgorithmFamily | None] = None
     gate_id: InitVar[AdmissionGateId | None] = None
+    gate: InitVar[AdmissionGateId | None] = None
 
     def __post_init__(
         self,
         family_id: AlgorithmFamily | None,
         gate_id: AdmissionGateId | None,
+        gate: AdmissionGateId | None,
     ) -> None:
         if family_id is not None and self.family is None:
             resolved_family = (
@@ -590,13 +598,45 @@ class AlgorithmCardV1:
                 else AlgorithmFamily(family_id.value if isinstance(family_id, Enum) else family_id)
             )
             object.__setattr__(self, "family", resolved_family)
-        if gate_id is not None:
+        effective_gate = gate_id if gate_id is not None else gate
+        if effective_gate is not None:
             resolved_gate = (
-                gate_id
-                if isinstance(gate_id, AdmissionGateId)
-                else AdmissionGateId(gate_id.value if isinstance(gate_id, Enum) else gate_id)
+                effective_gate
+                if isinstance(effective_gate, AdmissionGateId)
+                else AdmissionGateId(
+                    effective_gate.value if isinstance(effective_gate, Enum) else effective_gate
+                )
             )
             object.__setattr__(self, "admission_gate", resolved_gate)
+        if self.invariant is not None:
+            if not self.invariant_statement and isinstance(
+                getattr(self.invariant, "statement", None), str
+            ):
+                object.__setattr__(self, "invariant_statement", self.invariant.statement)
+            if not self.invariant_derivation and isinstance(
+                getattr(self.invariant, "derivation", None), str
+            ):
+                object.__setattr__(self, "invariant_derivation", self.invariant.derivation)
+
+    @property
+    def epistemic_state(self) -> EpistemicState:
+        """Deriva `epistemic_state` exclusivamente dos artefatos de evidência."""
+        if self.evidence is not None and hasattr(self.evidence, "empirical_passed"):
+            formal_proof = getattr(self.evidence, "formal_proof", None)
+            if isinstance(formal_proof, str) and formal_proof.strip():
+                return EpistemicState.FORMALLY_VERIFIED
+            ece_report = getattr(self.evidence, "ece_report", None)
+            has_ece = ece_report is not None and bool(getattr(ece_report, "calibrated", False))
+            conformal_cov = getattr(self.evidence, "conformal_coverage", None)
+            has_conformal = conformal_cov is not None and bool(
+                getattr(conformal_cov, "coverage_preserved", False)
+            )
+            if getattr(self.evidence, "empirical_passed", False) and (has_ece or has_conformal):
+                return EpistemicState.CALIBRATED_AND_CONFORMAL
+            if getattr(self.evidence, "empirical_passed", False):
+                return EpistemicState.EMPIRICALLY_VALIDATED
+            return EpistemicState.UNVERIFIED
+        return self.derived_epistemic_state()
 
     def derived_epistemic_state(self) -> EpistemicState:
         """Deriva o estado epistêmico exclusivamente a partir dos artefatos presentes (AACA-I9)."""

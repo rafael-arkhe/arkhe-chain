@@ -16,9 +16,7 @@ Ancora os invariantes transversais da Arquitetura de Competência Algorítmica (
 
 from __future__ import annotations
 
-import hashlib
 import hmac
-import json
 import re
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -41,6 +39,7 @@ from arkhe_runtime.aaca_formal_bridge import (
     RobustModelPromotionRequest,
     RobustModelPromotionVerdict,
 )
+from arkhe_runtime.experiment_contract import sha256_jcs_canonical
 
 AG8_SCHEMA_VERSION = "arkhe.aaca.ag8-neural-rl-gate.v1"
 AG8_GATE_ID = "A-G8"
@@ -488,7 +487,7 @@ def compute_ag8_decision_digest(
     reason_codes: tuple[str, ...],
     artifact_hash: str | None = None,
 ) -> str:
-    """Computa digest SHA-256 determinístico e separado por domínio para o veredito `A-G8`."""
+    """Computa digest SHA-256 determinístico (`UTF-8 -> NFC -> JCS`, RFC 8785) para o veredito `A-G8`."""
     payload = {
         "domain": AG8_DECISION_DIGEST_DOMAIN,
         "schema_version": AG8_SCHEMA_VERSION,
@@ -502,8 +501,7 @@ def compute_ag8_decision_digest(
         "reason_codes": list(reason_codes),
         "artifact_hash": (artifact_hash or "").strip().lower(),
     }
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(canonical).hexdigest()
+    return sha256_jcs_canonical(payload)
 
 
 def _has_valid_scope(
