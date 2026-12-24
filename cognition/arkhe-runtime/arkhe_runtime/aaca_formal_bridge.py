@@ -26,6 +26,7 @@ import re
 from dataclasses import dataclass
 from decimal import Decimal
 from enum import Enum, IntEnum
+from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from arkhe_runtime.aaca_algorithm_card import (
@@ -40,6 +41,15 @@ HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 AACA_FORMAL_BRIDGE_SCHEMA_VERSION: str = "arkhe.aaca-formal-bridge.v1"
 AACA_FORMAL_CERT_DOMAIN: bytes = b"ARKHE:AACA:FORMAL-CERT:v1\x00"
 AACA_LEAN_MODULE_CANONICAL: str = "AacaFormalVerification"
+INTERNAL_ATTENTION_LEAN_MODULE_CANONICAL: str = "InternalAttentionInvariants"
+INTERNAL_ATTENTION_INVARIANT_ID: str = "INV-ARKHE-02"
+INTERNAL_ATTENTION_REQUIRED_THEOREMS: tuple[str, ...] = (
+    "softmax_weights_simplex",
+    "softmax_shift_invariant",
+    "causal_mask_zero_future",
+    "causal_attention_in_convex_envelope",
+    "rmsnorm_scale_invariance",
+)
 
 AACA_FIXED_POINT_SCALE: int = 1_000_000
 AACA_MAX_SAFE_FIXED_U64: int = 1_000_000_000_000
@@ -202,6 +212,42 @@ class RobustModelPromotionVerdict:
     rejection_status: AacaFormalBridgeRejectionStatus = AacaFormalBridgeRejectionStatus.NONE
 
 
+@dataclass(frozen=True)
+class InternalAttentionFixedVector:
+    """Vetor golden determinístico em ponto fixo (`1_000_000`) para `INV-ARKHE-02`."""
+
+    name: str
+    weights_sum_e6: int
+    future_mass_e6: int
+    val_lo_e6: int
+    val_hi_e6: int
+    out_e6: int
+    expected_code: AacaLeanVerdictCode
+
+
+@dataclass(frozen=True)
+class InternalAttentionTheoremManifest:
+    """Manifesto canônico dos teoremas internos de atenção e vetores determinísticos."""
+
+    invariant_id: str
+    lean_module: str
+    theorems: tuple[str, ...]
+    golden_vectors: tuple[InternalAttentionFixedVector, ...]
+
+
+@dataclass(frozen=True)
+class InternalAttentionManifestVerdict:
+    """Resultado determinístico fail-closed da validação do manifesto de atenção interna."""
+
+    valid: bool
+    invariant_id: str
+    lean_module: str
+    verdict_code: AacaLeanVerdictCode
+    checked_theorems: int
+    checked_vectors: int
+    failure_reasons: tuple[str, ...] = ()
+
+
 @runtime_checkable
 class AacaFormalBridgeProtocol(Protocol):
     """Protocolo de validação formal AACA e enforçamento fail-closed de `vanilla_gap`."""
@@ -226,6 +272,15 @@ class AacaFormalBridgeProtocol(Protocol):
         raise_on_reject: bool = False,
     ) -> RobustModelPromotionVerdict:
         """Avalia a promoção de modelo robusto em modo fail-closed."""
+        ...
+
+    def validate_internal_attention_manifest(
+        self,
+        manifest: InternalAttentionTheoremManifest,
+        *,
+        lean_source_path: Path | None = None,
+    ) -> InternalAttentionManifestVerdict:
+        """Valida o manifesto de teoremas internos e vetores golden em ponto fixo (`INV-ARKHE-02`)."""
         ...
 
 
@@ -411,6 +466,257 @@ def validate_aaca_formal_certificate(
     return validate_rl_policy_safety(cert.rl_policy_bound)
 
 
+# Vetores golden determinísticos sincronizados com
+# `rafael-arkhe/arkhe/lean-llm-agi/InternalAttentionInvariants.lean` (`INV-ARKHE-02`).
+CANONICAL_INTERNAL_ATTENTION_GOLDEN_VECTORS: tuple[InternalAttentionFixedVector, ...] = (
+    InternalAttentionFixedVector(
+        name="valid_causal_attention_simplex_and_envelope",
+        weights_sum_e6=1_000_000,
+        future_mass_e6=0,
+        val_lo_e6=100_000,
+        val_hi_e6=900_000,
+        out_e6=500_000,
+        expected_code=AacaLeanVerdictCode.OK,
+    ),
+    InternalAttentionFixedVector(
+        name="reject_internal_attention_non_simplex",
+        weights_sum_e6=990_000,
+        future_mass_e6=0,
+        val_lo_e6=100_000,
+        val_hi_e6=900_000,
+        out_e6=500_000,
+        expected_code=AacaLeanVerdictCode.ERR_AACA_ATTN_SIMPLEX,
+    ),
+    InternalAttentionFixedVector(
+        name="reject_internal_attention_future_leak",
+        weights_sum_e6=1_000_000,
+        future_mass_e6=1,
+        val_lo_e6=100_000,
+        val_hi_e6=900_000,
+        out_e6=500_000,
+        expected_code=AacaLeanVerdictCode.ERR_AACA_ATTN_ENVELOPE,
+    ),
+    InternalAttentionFixedVector(
+        name="reject_internal_attention_envelope_breach_upper",
+        weights_sum_e6=1_000_000,
+        future_mass_e6=0,
+        val_lo_e6=100_000,
+        val_hi_e6=900_000,
+        out_e6=950_000,
+        expected_code=AacaLeanVerdictCode.ERR_AACA_ATTN_ENVELOPE,
+    ),
+    InternalAttentionFixedVector(
+        name="reject_internal_attention_envelope_breach_lower",
+        weights_sum_e6=1_000_000,
+        future_mass_e6=0,
+        val_lo_e6=100_000,
+        val_hi_e6=900_000,
+        out_e6=50_000,
+        expected_code=AacaLeanVerdictCode.ERR_AACA_ATTN_ENVELOPE,
+    ),
+    InternalAttentionFixedVector(
+        name="reject_internal_attention_overflow",
+        weights_sum_e6=1_000_000_000_001,
+        future_mass_e6=0,
+        val_lo_e6=100_000,
+        val_hi_e6=900_000,
+        out_e6=500_000,
+        expected_code=AacaLeanVerdictCode.ERR_AACA_OVERFLOW,
+    ),
+)
+
+_LEAN_FORBIDDEN_PROOF_RE = re.compile(r"\b(sorry|axiom|admit)\b")
+
+
+def canonical_internal_attention_manifest() -> InternalAttentionTheoremManifest:
+    """Retorna o manifesto canônico de teoremas internos e vetores golden (`INV-ARKHE-02`)."""
+    return InternalAttentionTheoremManifest(
+        invariant_id=INTERNAL_ATTENTION_INVARIANT_ID,
+        lean_module=INTERNAL_ATTENTION_LEAN_MODULE_CANONICAL,
+        theorems=INTERNAL_ATTENTION_REQUIRED_THEOREMS,
+        golden_vectors=CANONICAL_INTERNAL_ATTENTION_GOLDEN_VECTORS,
+    )
+
+
+def _is_safe_fixed_u64_int(value: Any) -> bool:
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, int)
+        and 0 <= value <= AACA_MAX_SAFE_FIXED_U64
+    )
+
+
+def validate_internal_attention_fixed_vector(
+    vec: InternalAttentionFixedVector,
+) -> AacaLeanVerdictCode:
+    """Espelha `InternalAttentionInvariants.validateInternalAttentionFixedC` em ponto fixo."""
+    if not (
+        _is_safe_fixed_u64_int(vec.weights_sum_e6)
+        and _is_safe_fixed_u64_int(vec.future_mass_e6)
+        and _is_safe_fixed_u64_int(vec.val_lo_e6)
+        and _is_safe_fixed_u64_int(vec.val_hi_e6)
+        and _is_safe_fixed_u64_int(vec.out_e6)
+    ):
+        return AacaLeanVerdictCode.ERR_AACA_OVERFLOW
+    if vec.weights_sum_e6 != AACA_FIXED_POINT_SCALE:
+        return AacaLeanVerdictCode.ERR_AACA_ATTN_SIMPLEX
+    if vec.future_mass_e6 != 0:
+        return AacaLeanVerdictCode.ERR_AACA_ATTN_ENVELOPE
+    if not (vec.val_lo_e6 <= vec.out_e6 <= vec.val_hi_e6):
+        return AacaLeanVerdictCode.ERR_AACA_ATTN_ENVELOPE
+    return AacaLeanVerdictCode.OK
+
+
+def _strip_lean_comments_and_strings(src: str) -> str:
+    """Remove comentários e literais de string Lean 4 para varredura estrutural segura."""
+    out: list[str] = []
+    i = 0
+    n = len(src)
+    block_depth = 0
+    in_string = False
+    while i < n:
+        if in_string:
+            if src[i] == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if src[i] == '"':
+                in_string = False
+                out.append(" ")
+            elif src[i] == "\n":
+                out.append("\n")
+            i += 1
+            continue
+        if block_depth > 0:
+            if src[i : i + 2] == "/-":
+                block_depth += 1
+                i += 2
+                continue
+            if src[i : i + 2] == "-/":
+                block_depth -= 1
+                i += 2
+                continue
+            if src[i] == "\n":
+                out.append("\n")
+            i += 1
+            continue
+        if src[i : i + 2] == "--":
+            while i < n and src[i] != "\n":
+                i += 1
+            continue
+        if src[i : i + 2] == "/-":
+            block_depth = 1
+            i += 2
+            continue
+        if src[i] == '"':
+            in_string = True
+            out.append(" ")
+            i += 1
+            continue
+        out.append(src[i])
+        i += 1
+    return "".join(out)
+
+
+def validate_internal_attention_manifest(
+    manifest: InternalAttentionTheoremManifest,
+    *,
+    lean_source_path: Path | None = None,
+) -> InternalAttentionManifestVerdict:
+    """Valida o manifesto de teoremas internos e vetores golden em modo fail-closed (`INV-ARKHE-02`)."""
+    failures: list[str] = []
+    verdict_code = AacaLeanVerdictCode.OK
+
+    if manifest.invariant_id != INTERNAL_ATTENTION_INVARIANT_ID:
+        failures.append(
+            f"invariant_id inválido: esperado {INTERNAL_ATTENTION_INVARIANT_ID!r}, "
+            f"obtido {manifest.invariant_id!r}"
+        )
+        verdict_code = AacaLeanVerdictCode.ERR_AACA_UNSCOPED_PROOF
+
+    if manifest.lean_module != INTERNAL_ATTENTION_LEAN_MODULE_CANONICAL:
+        failures.append(
+            f"lean_module inválido: esperado {INTERNAL_ATTENTION_LEAN_MODULE_CANONICAL!r}, "
+            f"obtido {manifest.lean_module!r}"
+        )
+        verdict_code = AacaLeanVerdictCode.ERR_AACA_UNSCOPED_PROOF
+
+    declared_theorems = set(manifest.theorems)
+    missing_theorems = [
+        t for t in INTERNAL_ATTENTION_REQUIRED_THEOREMS if t not in declared_theorems
+    ]
+    if missing_theorems:
+        failures.append(
+            f"teoremas obrigatórios ausentes no manifesto: {', '.join(missing_theorems)}"
+        )
+        verdict_code = AacaLeanVerdictCode.ERR_AACA_UNSCOPED_PROOF
+
+    if not manifest.golden_vectors:
+        failures.append("manifesto sem vetores golden determinísticos em ponto fixo")
+        verdict_code = AacaLeanVerdictCode.ERR_AACA_ATTN_ENVELOPE
+    else:
+        seen_codes: set[AacaLeanVerdictCode] = set()
+        for vec in manifest.golden_vectors:
+            actual = validate_internal_attention_fixed_vector(vec)
+            seen_codes.add(actual)
+            if actual is not vec.expected_code:
+                failures.append(
+                    f"vetor golden '{vec.name}' divergiu: obtido {actual.name}, "
+                    f"esperado {vec.expected_code.name}"
+                )
+                if verdict_code is AacaLeanVerdictCode.OK:
+                    verdict_code = (
+                        actual if actual is not AacaLeanVerdictCode.OK else vec.expected_code
+                    )
+        required_codes = {
+            AacaLeanVerdictCode.OK,
+            AacaLeanVerdictCode.ERR_AACA_ATTN_SIMPLEX,
+            AacaLeanVerdictCode.ERR_AACA_ATTN_ENVELOPE,
+        }
+        missing_codes = sorted(c.name for c in (required_codes - seen_codes))
+        if missing_codes:
+            failures.append(
+                f"vetores golden sem cobertura obrigatória para: {', '.join(missing_codes)}"
+            )
+            if verdict_code is AacaLeanVerdictCode.OK:
+                verdict_code = AacaLeanVerdictCode.ERR_AACA_ATTN_ENVELOPE
+
+    if lean_source_path is not None:
+        if not lean_source_path.is_file():
+            failures.append(f"módulo Lean não encontrado: {lean_source_path}")
+            verdict_code = AacaLeanVerdictCode.ERR_AACA_UNSCOPED_PROOF
+        else:
+            raw_lean = lean_source_path.read_text(encoding="utf-8")
+            cleaned_lean = _strip_lean_comments_and_strings(raw_lean)
+            forbidden = _LEAN_FORBIDDEN_PROOF_RE.search(cleaned_lean)
+            if forbidden is not None:
+                failures.append(
+                    f"módulo Lean {lean_source_path.name} contém palavra-chave proibida "
+                    f"'{forbidden.group(1)}'"
+                )
+                verdict_code = AacaLeanVerdictCode.ERR_AACA_UNSCOPED_PROOF
+            for thm in INTERNAL_ATTENTION_REQUIRED_THEOREMS:
+                if not re.search(rf"\b(?:theorem|lemma)\s+{re.escape(thm)}\b", cleaned_lean):
+                    failures.append(
+                        f"teorema obrigatório '{thm}' ausente em {lean_source_path.name}"
+                    )
+                    verdict_code = AacaLeanVerdictCode.ERR_AACA_UNSCOPED_PROOF
+            for vec in manifest.golden_vectors:
+                if f'name := "{vec.name}"' not in raw_lean:
+                    failures.append(f"vetor golden '{vec.name}' ausente em {lean_source_path.name}")
+                    if verdict_code is AacaLeanVerdictCode.OK:
+                        verdict_code = AacaLeanVerdictCode.ERR_AACA_ATTN_ENVELOPE
+
+    return InternalAttentionManifestVerdict(
+        valid=not failures,
+        invariant_id=manifest.invariant_id,
+        lean_module=manifest.lean_module,
+        verdict_code=verdict_code,
+        checked_theorems=len(INTERNAL_ATTENTION_REQUIRED_THEOREMS) - len(missing_theorems),
+        checked_vectors=len(manifest.golden_vectors),
+        failure_reasons=tuple(failures),
+    )
+
+
 class AacaFormalBridge:
     """Implementação fail-closed de `AacaFormalBridgeProtocol`."""
 
@@ -424,6 +730,17 @@ class AacaFormalBridge:
         has_vanilla_gap: bool = True,
     ) -> AacaLeanVerdictCode:
         return validate_aaca_formal_certificate(cert, has_vanilla_gap=has_vanilla_gap)
+
+    def validate_internal_attention_manifest(
+        self,
+        manifest: InternalAttentionTheoremManifest,
+        *,
+        lean_source_path: Path | None = None,
+    ) -> InternalAttentionManifestVerdict:
+        return validate_internal_attention_manifest(
+            manifest,
+            lean_source_path=lean_source_path,
+        )
 
     def evaluate_robust_model_promotion(
         self,
