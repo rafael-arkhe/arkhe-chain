@@ -7,6 +7,7 @@
 //! regression verdicts MUST originate from Ed25519-signed host evaluation
 //! attestations whose payloads are verified against admitted evidence digests
 //! via `EvidenceReader::verify_payload`.
+use crate::causal_meta::{MetaLearningGateConfig, OodAdaptationRequest};
 use crate::{build_proposal_record, Proposal};
 use arkhe_agi_invariant_plane::{
     AgiInvariantVerifier, AgiMetaGeneralizationInput, FormalInvariantProofRef, InvariantError,
@@ -2199,6 +2200,8 @@ pub struct VerifiableRewardEnvironment<V: RlvrVerifier> {
     policy_score_bps: i64,
     last_evidence_digest: Digest32,
     rl_policy_gate: Option<RlPolicyVerificationGateInput>,
+    #[allow(dead_code)]
+    meta_ood_gate: Option<(OodAdaptationRequest, MetaLearningGateConfig)>,
 }
 
 impl<V: RlvrVerifier> VerifiableRewardEnvironment<V> {
@@ -2212,6 +2215,7 @@ impl<V: RlvrVerifier> VerifiableRewardEnvironment<V> {
             policy_score_bps: 5_000,
             last_evidence_digest: Digest32::ZERO,
             rl_policy_gate: None,
+            meta_ood_gate: None,
         }
     }
 
@@ -2223,6 +2227,15 @@ impl<V: RlvrVerifier> VerifiableRewardEnvironment<V> {
     /// para os passos executados via [`CausalDreamRsiLoop::run_step`].
     pub fn set_rl_policy_gate(&mut self, gate: Option<RlPolicyVerificationGateInput>) {
         self.rl_policy_gate = gate;
+    }
+
+    /// Configura os portões causais de meta-learning OOD (`META-G1..G3`)
+    /// aplicados em modo fail-closed em [`Self::evaluate_and_gate_update`].
+    pub fn set_meta_ood_gate(
+        &mut self,
+        gate: Option<(OodAdaptationRequest, MetaLearningGateConfig)>,
+    ) {
+        self.meta_ood_gate = gate;
     }
 
     /// Ativa ou desativa a lesão no verificador de recompensas RLVR (protocolo ACAL).
