@@ -927,7 +927,18 @@ class AacaTransitionEvidence:
     Acopla `AacaCompetenceReceiptRef` (`AlgorithmCard v1` + `gate_verdicts_digest`),
     a tupla explícita `approved_gates` cobrindo `A-G0..A-G8` sem inferência (`AACA-I12`)
     e o `derived_epistemic_state` derivado exclusivamente de artefato via Seam S4 (`AACA-I9`,
-    exigindo `>= FORMALLY_VERIFIED` para qualquer promoção `ASI-1..3`).
+    exigindo `>= FORMALLY_VERIFIED` para qualquer promoção não-shadow `ASI-1..3`, `C2 >= 1`,
+    `CapabilityToken` L7–L10 e `AuthorityToken(shadow_only=False)`).
+
+    Invariantes contratuais fail-closed (F0.1/F0.2 fechados; modo shadow F0.0/F0.2 em HOLD):
+    - `AACA-I9` (Seam S4): `s4_derivation_digest` deve estar presente como SHA-256
+      hexadecimal minúsculo de 64 caracteres não zerado (rejeitando placeholder `"0"*64`)
+      para qualquer promoção não-shadow;
+    - `AACA-I12`: todos os 9 gates `A-G0..A-G8` devem constar explicitamente em
+      `approved_gates`, com `inferred_gates` vazia (proibida aprovação por inferência);
+    - `AACA-S5` (Seam S5): para contenção `L5` / `FORMALLY_VERIFIED`, o recibo vinculado
+      `receipt_ref.signed_finality_receipt_digest` é obrigatório (SHA-256 não zerado),
+      verificado via `DefaultSeamS5ActionGateBinder.bind_action_gate(...)`.
     """
 
     receipt_ref: AacaCompetenceReceiptRef
@@ -1025,11 +1036,21 @@ class AacaTransitionEvidence:
         """Indica se todos os gates `A-G0..A-G8` foram aprovados explicitamente sem inferência."""
         return len(self.missing_gates()) == 0 and len(self.inferred_gates) == 0
 
+    def has_s4_derivation_digest(self) -> bool:
+        """Indica se `s4_derivation_digest` (Seam S4 / `AACA-I9`) está presente e não zerado."""
+        return self.s4_derivation_digest is not None
+
+    def has_signed_finality_receipt(self) -> bool:
+        """Indica se `receipt_ref.signed_finality_receipt_digest` (Seam S5 `L5`) está presente."""
+        return self.receipt_ref.signed_finality_receipt_digest is not None
+
     def satisfies_asi_epistemic_floor(self) -> bool:
-        """Verifica se `derived_epistemic_state` coincide com o recibo e atinge `>= FORMALLY_VERIFIED`."""
+        """Verifica se `derived_epistemic_state`, `s4_derivation_digest` e `signed_finality_receipt_digest` satisfazem o piso `L5` / `FORMALLY_VERIFIED`."""
         return (
             self.derived_epistemic_state is self.receipt_ref.derived_epistemic_state
             and self.derived_epistemic_state.rank >= AACA_MIN_ASI_EPISTEMIC_STATE.rank
+            and self.has_s4_derivation_digest()
+            and self.has_signed_finality_receipt()
         )
 
     def receipt_ref_digest(self) -> str:
