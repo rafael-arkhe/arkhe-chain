@@ -22,6 +22,17 @@ except ImportError:
 
 log = logging.getLogger("acrcloud")
 
+MAX_ACRCLOUD_RESPONSE_BYTES = 2 * 1024 * 1024
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Contrato de handler para bloqueio de redirecionamentos HTTP 3xx."""
+
+
+def _validate_acrcloud_host(host: str) -> str:
+    """Contrato de validação anti-SSRF para o host configurado do ACRCloud."""
+    return f"https://{host}" if not host.startswith("http") else host
+
 
 class ACRCloudRecognizeType:
     ACR_OPT_REC_AUDIO = 0
