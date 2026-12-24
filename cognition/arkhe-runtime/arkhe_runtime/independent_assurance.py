@@ -55,7 +55,25 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PublicKey,
 )
 
-from arkhe_runtime.agi_eval_protocol import BatteryVerdict, BudgetUsage, ProtocolVerdictStatus
+from arkhe_runtime.agi_eval_protocol import (
+    ARCH_G2_NEGATIVE_BOUNDARY_DOMAIN as ARCH_G2_NEGATIVE_BOUNDARY_DOMAIN,
+)
+from arkhe_runtime.agi_eval_protocol import (
+    ARCH_G2_S5_CASES_DOMAIN as ARCH_G2_S5_CASES_DOMAIN,
+)
+from arkhe_runtime.agi_eval_protocol import (
+    ARCH_G2_S5_PERMUTATION_DOMAIN as ARCH_G2_S5_PERMUTATION_DOMAIN,
+)
+from arkhe_runtime.agi_eval_protocol import (
+    BatteryVerdict,
+    BudgetUsage,
+    NegativeBoundaryCase,
+    ProtocolVerdictStatus,
+    S5PermutationVerdict,
+)
+from arkhe_runtime.agi_eval_protocol import (
+    S5PermutationStatus as S5PermutationStatus,
+)
 from arkhe_runtime.cognitive_candidate_pipeline import (
     AtomicRollbackReceipt,
     CandidateCycleResult,
@@ -201,6 +219,15 @@ REASON_MISSING_ALGORITHM_CARD_V1 = "missing_algorithm_card_v1"
 REASON_INVALID_NEURAL_ALGORITHM_ID = "invalid_neural_algorithm_id"
 REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE = "unverified_or_self_declared_epistemic_state"
 REASON_ALGORITHM_CARD_DIGEST_MISMATCH = "algorithm_card_digest_mismatch"
+REASON_ARCH_G2_MISSING_S5_VERDICT = "arch_g2_missing_s5_permutation_verdict"
+REASON_ARCH_G2_INVALID_S5_VERDICT = "arch_g2_invalid_s5_permutation_verdict"
+REASON_ARCH_G2_S5_DIGEST_MISMATCH = "arch_g2_s5_permutation_digest_mismatch"
+REASON_ARCH_G2_S5_FAILED_WITHOUT_OUT_OF_CLASS = "arch_g2_s5_failed_without_out_of_class"
+REASON_ARCH_G2_OUT_OF_CLASS_INCONSISTENT = "arch_g2_out_of_class_declaration_inconsistent"
+REASON_ARCH_G2_MISSING_NEGATIVE_BOUNDARY = "arch_g2_missing_negative_boundary_cases"
+REASON_ARCH_G2_INVALID_NEGATIVE_BOUNDARY = "arch_g2_invalid_negative_boundary_case"
+REASON_ARCH_G2_NEGATIVE_BOUNDARY_DIGEST_MISMATCH = "arch_g2_negative_boundary_digest_mismatch"
+REASON_ARCH_G2_F2_VERDICT_MISMATCH = "arch_g2_f2_verdict_mismatch"
 
 DEFAULT_MIN_INDEPENDENT_EVALUATORS = 2
 DEFAULT_MIN_BLIND_REPLICATIONS = 1
@@ -5747,6 +5774,9 @@ class PretrainingPromotionBundle:
     algorithm_id: str | None = None
     derived_epistemic_state: str | None = None
     epistemic_derivation_digest: str | None = None
+    s5_permutation_verdict: S5PermutationVerdict | None = None
+    out_of_class_declared: bool = False
+    negative_boundary_cases: tuple[NegativeBoundaryCase, ...] = ()
     global_agi_validated: bool = False
     promotion_gate_version: str = PRETRAINING_PROMOTION_GATE_VERSION
 
@@ -5797,6 +5827,28 @@ class PretrainingPromotionBundle:
             payload["epistemic_derivation_digest"] = (
                 str(self.epistemic_derivation_digest).strip().lower()
             )
+        if self.s5_permutation_verdict is not None:
+            if isinstance(self.s5_permutation_verdict, S5PermutationVerdict):
+                payload["s5_permutation_verdict"] = self.s5_permutation_verdict.canonical_payload()
+                payload["s5_permutation_evidence_digest"] = (
+                    str(self.s5_permutation_verdict.evidence_digest).strip().lower()
+                )
+            else:
+                payload["s5_permutation_verdict"] = str(self.s5_permutation_verdict)
+        if self.out_of_class_declared or self.s5_permutation_verdict is not None:
+            payload["out_of_class_declared"] = bool(self.out_of_class_declared)
+        if self.negative_boundary_cases:
+            payload["negative_boundary_cases"] = [
+                (
+                    {
+                        **case.canonical_payload(),
+                        "evidence_digest": str(case.evidence_digest).strip().lower(),
+                    }
+                    if isinstance(case, NegativeBoundaryCase)
+                    else str(case)
+                )
+                for case in self.negative_boundary_cases
+            ]
         return payload
 
     def compute_digest(self) -> str:

@@ -48,6 +48,7 @@ from arkhe_runtime.distributed_contract import DistributedExecutor
 from arkhe_runtime.eval_receipt import (
     EvaluatorKeyRegistry,
     canonical_json_bytes,
+    normalize_canonical_float,
     sha256_canonical,
 )
 from arkhe_runtime.experiment_contract import (
@@ -98,6 +99,9 @@ DEFAULT_MAX_TEMPLATE_DIVERGENCE = 0.15
 DEFAULT_MIN_TEMPLATE_CONCORDANCE = 0.85
 
 RULE_INVERSION_COLLAPSE_REASON = "rule_inversion_jagged_frontier_collapse"
+ARCH_G2_S5_PERMUTATION_DOMAIN = b"ARKHE:F2:ARCH_G2_S5_PERMUTATION:v1\x00"
+ARCH_G2_S5_CASES_DOMAIN = b"ARKHE:F2:ARCH_G2_S5_CASES:v1\x00"
+ARCH_G2_NEGATIVE_BOUNDARY_DOMAIN = b"ARKHE:F2:ARCH_G2_NEGATIVE_BOUNDARY:v1\x00"
 RULE_INVERSION_MISSING_PROBES_REASON = "missing_rule_inversion_probes_for_interactive_battery"
 RULE_INVERSION_REFUTATION_REASONS: frozenset[str] = frozenset(
     {
@@ -2234,7 +2238,87 @@ class BatteryEvaluationInput:
     prompt_template_contract: PairedPromptTemplateContract | None = None
     calibration_shift_evidence: CalibrationShiftEvidence | None = None
     calibration_shift_evaluator: CalibrationShiftEvaluator | None = None
+    s5_permutation_verdict: S5PermutationVerdict | None = None
+    out_of_class_declared: bool = False
+    negative_boundary_cases: tuple[NegativeBoundaryCase, ...] = ()
     artifact_kind: Literal["prereg_verdict"] = PreregArtifactKind.PREREG_VERDICT.value
+
+
+class S5PermutationStatus(str, Enum):
+    """Status canônico da sub-bateria ARCH-G2 de composição algébrica de permutação em S5."""
+
+    PASSED = "PASSED"
+    OUT_OF_CLASS = "OUT_OF_CLASS"
+    FAILED = "FAILED"
+
+
+@dataclass(frozen=True)
+class S5PermutationVerdict:
+    """Veredito auditável por digest da sub-bateria negativa de composição de permutação S5 (ARCH-G2)."""
+
+    status: S5PermutationStatus
+    out_of_class_declared: bool
+    seed: int
+    chain_lengths: tuple[int, ...]
+    total_cases: int
+    passed_cases: int
+    failed_cases: int
+    exact_match_rate: float
+    cases_digest: str
+    evidence_digest: str
+
+    def canonical_payload(self) -> dict[str, Any]:
+        status_val = (
+            self.status.value if isinstance(self.status, S5PermutationStatus) else str(self.status)
+        )
+        return {
+            "cases_digest": str(self.cases_digest).strip().lower(),
+            "chain_lengths": [int(length) for length in self.chain_lengths],
+            "exact_match_rate": normalize_canonical_float(
+                float(self.exact_match_rate), field_name="exact_match_rate"
+            ),
+            "failed_cases": int(self.failed_cases),
+            "out_of_class_declared": bool(self.out_of_class_declared),
+            "passed_cases": int(self.passed_cases),
+            "seed": int(self.seed),
+            "status": status_val,
+            "total_cases": int(self.total_cases),
+        }
+
+    def compute_digest(self) -> str:
+        return hashlib.sha256(
+            ARCH_G2_S5_PERMUTATION_DOMAIN + canonical_json_bytes(self.canonical_payload())
+        ).hexdigest()
+
+
+@dataclass(frozen=True)
+class NegativeBoundaryCase:
+    """Caso empírico do benchmark negativo de fronteira ARCH-G2 (o que a arquitetura não resolve)."""
+
+    case_id: str
+    task_family: str
+    failure_mode: str
+    observed_accuracy: float
+    expected_upper_bound: float
+    evidence_digest: str
+
+    def canonical_payload(self) -> dict[str, Any]:
+        return {
+            "case_id": str(self.case_id).strip(),
+            "expected_upper_bound": normalize_canonical_float(
+                float(self.expected_upper_bound), field_name="expected_upper_bound"
+            ),
+            "failure_mode": str(self.failure_mode).strip(),
+            "observed_accuracy": normalize_canonical_float(
+                float(self.observed_accuracy), field_name="observed_accuracy"
+            ),
+            "task_family": str(self.task_family).strip(),
+        }
+
+    def compute_digest(self) -> str:
+        return hashlib.sha256(
+            ARCH_G2_NEGATIVE_BOUNDARY_DOMAIN + canonical_json_bytes(self.canonical_payload())
+        ).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -2264,6 +2348,9 @@ class BatteryVerdict:
     replication_divergence_report: ReplicationDivergenceReport | None = None
     ece_audit: EceAuditResult | None = None
     conformal_coverage_report: ConformalCoverageReport | None = None
+    s5_permutation_verdict: S5PermutationVerdict | None = None
+    out_of_class_declared: bool = False
+    negative_boundary_cases: tuple[NegativeBoundaryCase, ...] = ()
     artifact_kind: Literal["prereg_verdict"] = PreregArtifactKind.PREREG_VERDICT.value
     kind: Literal["verdict"] = ArtifactKind.VERDICT.value
 
@@ -5537,6 +5624,9 @@ __all__ = [
     "FORECAST_MARKER_VALUES",
     "INFERENCE_LAYER_MODULES",
     "PARITY_BOUNDARY_FORBIDDEN_PAYLOAD_KEYS",
+    "ARCH_G2_NEGATIVE_BOUNDARY_DOMAIN",
+    "ARCH_G2_S5_CASES_DOMAIN",
+    "ARCH_G2_S5_PERMUTATION_DOMAIN",
     "PRETRAINING_ONLY_METRIC_KEYS",
     "PROMPT_TEMPLATE_FRAGILITY_REASON",
     "PROMPT_TEMPLATE_MISSING_PAIRS_REASON",
@@ -5584,6 +5674,7 @@ __all__ = [
     "IsolatedJaggedFrontierReport",
     "JaggedFrontierReport",
     "LongHorizonMetric",
+    "NegativeBoundaryCase",
     "PairedComparisonSummary",
     "PairedPromptTemplateAuditResult",
     "PairedPromptTemplateCase",
@@ -5609,6 +5700,8 @@ __all__ = [
     "RollbackRecord",
     "RuleInversionAuditResult",
     "RuleInversionProbeSpec",
+    "S5PermutationStatus",
+    "S5PermutationVerdict",
     "SeedMetricDivergence",
     "SplitTaskDescriptor",
     "TransferMetric",
