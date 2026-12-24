@@ -2180,6 +2180,56 @@ def test_mup_and_isoflop_contracts_separate_numeric_tolerance_from_exact_digest(
         )
     assert exc_iso_digest.value.reason == "isoflop_empirical_report_digest_mismatch"
 
+    # 3. Paridade exata JCS (RFC 8785) em CoordinateCheckEvidence e PretrainingArchitectureOptimizerContract
+    from arkhe_runtime.experiment_contract import sha256_jcs_canonical
+    from arkhe_runtime.mup_coordinate_check import (
+        ADAMW_PROXY_PARAM_GROUPS,
+        MUON_PROXY_PARAM_GROUPS,
+    )
+    from arkhe_runtime.pretraining_arch_contract import (
+        REQUIRED_LR_SCHEDULE,
+        REQUIRED_MASTER_ACCUMULATOR_DTYPE,
+        ArchitectureSpec,
+        NumericPrecisionSpec,
+        OptimizerPartitionSpec,
+        PretrainingArchitectureOptimizerContract,
+        ScaleTier,
+    )
+
+    assert mup_spec.evidence.canonical_digest() == sha256_jcs_canonical(
+        mup_spec.evidence.to_canonical_dict()
+    )
+    arch_contract = PretrainingArchitectureOptimizerContract(
+        architecture=ArchitectureSpec(
+            scale_tier=ScaleTier.DEBUG_MUP,
+            architecture_family="dense_transformer",
+            total_params=50_000_000,
+            active_params=50_000_000,
+            attention_type="GQA",
+            qk_norm=True,
+            qat_or_bitllm_compatible=True,
+            mup_enabled=True,
+            router_z_loss_coeff=0.0,
+        ),
+        mup_coordinate_check=mup_spec,
+        optimizer_partition=OptimizerPartitionSpec(
+            lr_schedule=REQUIRED_LR_SCHEDULE,
+            warmup_steps=10,
+            stable_steps=50,
+            decay_steps=10,
+            muon_param_groups=MUON_PROXY_PARAM_GROUPS,
+            adamw_param_groups=ADAMW_PROXY_PARAM_GROUPS,
+        ),
+        numeric_precision=NumericPrecisionSpec(
+            compute_dtype="BF16",
+            master_accumulator_dtype=REQUIRED_MASTER_ACCUMULATOR_DTYPE,
+            z_loss_coeff=1e-4,
+        ),
+    )
+    assert arch_contract.contract_digest() == sha256_jcs_canonical(
+        arch_contract.to_canonical_dict()
+    )
+
 
 def test_finetuning_f1_dataset_manifest_and_adapter_artifact_fail_closed() -> None:
     """Valida invariantes fail-closed de FineTuningDatasetManifestF1 e FineTuningAdapterArtifact."""

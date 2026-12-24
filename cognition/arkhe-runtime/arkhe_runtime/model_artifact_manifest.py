@@ -19,7 +19,9 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 import time
+import unicodedata
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from enum import Enum
@@ -58,6 +60,51 @@ AIBOM_BOM_FORMAT = "CycloneDX"
 AIBOM_SPEC_VERSION = "1.5"
 AIBOM_OFFLINE_VERIFIER_PATH = "H5 -> V2"
 ALLOWED_AI_ARTIFACT_KINDS: frozenset[str] = frozenset({"model", "tokenizer", "dataset", "engine"})
+ALLOWED_AI_ARTIFACT_PIN_KEYS: frozenset[str] = frozenset(
+    {
+        "artifact_kind",
+        "artifact_uri",
+        "hf_commit_sha",
+        "model_id",
+        "policy_epoch",
+        "safety_plane_epoch",
+        "signature_ref",
+        "weights_sha256",
+    }
+)
+ALLOWED_AIBOM_DOCUMENT_KEYS: frozenset[str] = frozenset(
+    {
+        "aibom_digest",
+        "artifacts",
+        "bom_format",
+        "canonical_escalation_path",
+        "components",
+        "gov2_targets",
+        "offline_verifier_path",
+        "ring0_fs_escalation_chain",
+        "ring0_fs_state",
+        "ring0_mtace_targets",
+        "ring6_stages",
+        "schema_version",
+        "signature_ref",
+        "spec_version",
+        "v0_formal_anchor_digest",
+    }
+)
+FORBIDDEN_PLACEHOLDER_TOKENS: frozenset[str] = frozenset(
+    {
+        "todo",
+        "tbd",
+        "n/a",
+        "placeholder",
+        "dummy",
+        "mock",
+        "changeme",
+    }
+)
+REASON_UNKNOWN_ARTIFACT_PIN_KEYS = "unknown_artifact_pin_keys"
+REASON_UNKNOWN_AIBOM_KEYS = "unknown_aibom_keys"
+REASON_FORBIDDEN_PLACEHOLDER_VALUE = "forbidden_placeholder_value"
 RING0_MTACE_TARGETS: tuple[str, str] = ("H4", "FS")
 RING0_FS_STATES: frozenset[str] = frozenset({"in-flight", "consumed"})
 RING0_FS_ESCALATION_CHAIN: tuple[str, ...] = ("FS", "R6", "H5", "L5", "V1")
@@ -128,6 +175,24 @@ class ModelRegistryLifecycleError(ValueError):
         self.reason = reason
         self.reasons = reasons if reasons is not None else (reason,)
         self.invariant = invariant
+
+
+def _reject_placeholder_str(value: str, field_name: str) -> str:
+    """Rejeita em modo fail-closed valores placeholder proibidos em campos canônicos."""
+    cleaned = unicodedata.normalize("NFC", value).strip()
+    lowered = cleaned.lower()
+    if lowered in FORBIDDEN_PLACEHOLDER_TOKENS:
+        raise ModelArtifactManifestError(
+            f"Valor placeholder proibido em '{field_name}': {cleaned!r}.",
+            reason=REASON_FORBIDDEN_PLACEHOLDER_VALUE,
+        )
+    tokens = [tok for tok in re.split(r"[\s:_\-.]+", lowered) if tok]
+    if any(tok in FORBIDDEN_PLACEHOLDER_TOKENS for tok in tokens):
+        raise ModelArtifactManifestError(
+            f"Valor placeholder proibido em '{field_name}': {cleaned!r}.",
+            reason=REASON_FORBIDDEN_PLACEHOLDER_VALUE,
+        )
+    return cleaned
 
 
 def is_mutable_model_alias(value: Any) -> bool:
@@ -1136,16 +1201,22 @@ __all__ = [
     "AIBOM_OFFLINE_VERIFIER_PATH",
     "AIBOM_SCHEMA_VERSION",
     "AIBOM_SPEC_VERSION",
+    "ALLOWED_AIBOM_DOCUMENT_KEYS",
     "ALLOWED_AI_ARTIFACT_KINDS",
+    "ALLOWED_AI_ARTIFACT_PIN_KEYS",
     "ALLOWED_PRETRAINING_SCALE_TIERS",
     "ALLOWED_QAT_SCHEMES",
     "FORBIDDEN_MUTABLE_MODEL_ALIASES",
+    "FORBIDDEN_PLACEHOLDER_TOKENS",
     "GOV2_TARGETS",
     "MODEL_ARTIFACT_INVARIANT",
     "MODEL_ARTIFACT_MANIFEST_SCHEMA_VERSION",
     "MODEL_ARTIFACT_SIGNATURE_ALGORITHM",
     "MODEL_ARTIFACT_SIGNATURE_DOMAIN",
     "MODEL_ARTIFACT_SIGNATURE_LABEL",
+    "REASON_FORBIDDEN_PLACEHOLDER_VALUE",
+    "REASON_UNKNOWN_AIBOM_KEYS",
+    "REASON_UNKNOWN_ARTIFACT_PIN_KEYS",
     "REQUIRED_ATTENTION_TYPE",
     "REQUIRED_QAT_TERNARY_LEVELS",
     "RING0_FS_ESCALATION_CHAIN",

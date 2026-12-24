@@ -1756,6 +1756,62 @@ def test_finetuning_sft_qlora_dpo_pipeline_fail_closed_and_registry_promotion() 
     assert promoted.aibom_digest == valid_aibom.compute_aibom_digest()
     assert promoted.global_agi_validated is False
 
+    # 8. Invariância NFC=NFD e JCS (RFC 8785) em FineTuningJobSpec e FineTuningPromotionBundle,
+    #    mais rejeição fail-closed de placeholders em experiment_name e job_id
+    import unicodedata
+
+    from arkhe_runtime.experiment_contract import jcs_canonical_bytes, sha256_jcs_canonical
+    from arkhe_runtime.finetuning_pipeline import (
+        FINETUNING_PROMOTION_SIGNATURE_DOMAIN,
+        FineTuningJobSpec,
+        FineTuningPipelineError,
+        _bundle_signing_message,
+    )
+
+    exp_nfc = unicodedata.normalize("NFC", "exp-avaliação-qlora-v1")
+    exp_nfd = unicodedata.normalize("NFD", "exp-avaliação-qlora-v1")
+    assert exp_nfc != exp_nfd
+
+    spec_nfc = FineTuningJobSpec(
+        job_id="ft-job-avaliação-01",
+        method=FineTuningMethod.QLORA,
+        base_model_id=base_model_id,
+        target_model_id="arkhe-adapter-qlora-jcs-v1",
+        target_model_version="1.0.1",
+        base_weights_sha256=base_1b.weights_sha256,
+        f1_dataset_manifest_blake3=DATASET_MANIFEST_BLAKE3,
+        f1_experiment_hash=SHARD_REPORT_DIGEST,
+        dvc_manifest_sha256=F2_INDEPENDENT_EVAL_DIGEST,
+        commit_sha=IMMUTABLE_HF_COMMIT_SHA,
+        experiment_name=exp_nfc,
+        tokenizer_digest=TOKENIZER_DIGEST,
+    )
+    spec_nfd = replace(
+        spec_nfc,
+        job_id=unicodedata.normalize("NFD", "ft-job-avaliação-01"),
+        experiment_name=exp_nfd,
+    )
+    assert spec_nfc.compute_spec_digest() == spec_nfd.compute_spec_digest()
+    assert spec_nfc.compute_spec_digest() == sha256_jcs_canonical(spec_nfc.to_canonical_dict())
+
+    bundle_nfc = replace(unsigned_bundle, mlflow_run_id=unicodedata.normalize("NFC", "run-ação-01"))
+    bundle_nfd = replace(unsigned_bundle, mlflow_run_id=unicodedata.normalize("NFD", "run-ação-01"))
+    msg_nfc, _ = _bundle_signing_message(bundle_nfc)
+    msg_nfd, _ = _bundle_signing_message(bundle_nfd)
+    assert msg_nfc == msg_nfd
+    assert msg_nfc == FINETUNING_PROMOTION_SIGNATURE_DOMAIN + jcs_canonical_bytes(
+        bundle_nfc.canonical_payload()
+    )
+
+    for bad_field, bad_value in (
+        ("experiment_name", "TODO"),
+        ("job_id", "placeholder"),
+    ):
+        bad_spec = replace(spec_nfc, **{bad_field: bad_value})
+        with pytest.raises(FineTuningPipelineError) as exc_placeholder:
+            bad_spec.compute_spec_digest()
+        assert exc_placeholder.value.reason == "forbidden_placeholder_value"
+
 
 def test_promote_finetuned_adapter_rejects_missing_aibom_and_no_bypass_flag() -> None:
     """Teste consumidor obrigatório: falha se `require_aibom=False` for aceito ou `aibom_document=None` passar."""
@@ -2479,3 +2535,64 @@ def test_aibom_and_immutable_revision_required_for_promotion(
     resolved = registry.resolve(model_id, weights_bytes=artifact_1b.weights_bytes)
     assert resolved.verified is True
     assert resolved.promotion_record.aibom_digest == verified_digest
+
+    # 6. Invariância NFC=NFD sob JCS (RFC 8785) em AibomDocument e ModelArtifactManifest,
+    #    rejeição fail-closed de chaves desconhecidas e rejeição de placeholders antes da promoção
+    import unicodedata
+
+    from arkhe_runtime.experiment_contract import sha256_jcs_canonical
+    from arkhe_runtime.model_artifact_manifest import ModelArtifactManifestError
+
+    nfc_model_id = unicodedata.normalize("NFC", "arkhe-modelo-avaliação-1b")
+    nfd_model_id = unicodedata.normalize("NFD", "arkhe-modelo-avaliação-1b")
+    assert nfc_model_id != nfd_model_id
+
+    aibom_nfc = _make_valid_aibom_document(nfc_model_id, artifact_1b.weights_sha256)
+    aibom_nfd = _make_valid_aibom_document(nfd_model_id, artifact_1b.weights_sha256)
+    assert aibom_nfc.compute_aibom_digest() == aibom_nfd.compute_aibom_digest()
+    assert aibom_nfc.compute_aibom_digest() == sha256_jcs_canonical(aibom_nfc.to_canonical_dict())
+
+    manifest_nfc = replace(artifact_1b.manifest, model_id=nfc_model_id)
+    manifest_nfd = replace(artifact_1b.manifest, model_id=nfd_model_id)
+    assert manifest_nfc.compute_manifest_digest() == manifest_nfd.compute_manifest_digest()
+    assert manifest_nfc.compute_manifest_digest() == sha256_jcs_canonical(
+        manifest_nfc.canonical_unsigned_payload()
+    )
+
+    pin_with_extra = dict(generated_raw["artifacts"][0])
+    pin_with_extra["unexpected_pin_key"] = "bypass"
+    with pytest.raises(ModelArtifactManifestError) as exc_pin_keys:
+        AiArtifactPin.from_dict(pin_with_extra)
+    assert exc_pin_keys.value.reason == "unknown_artifact_pin_keys"
+
+    aibom_with_extra = dict(generated_raw)
+    aibom_with_extra["unexpected_aibom_key"] = True
+    with pytest.raises(ModelArtifactManifestError) as exc_aibom_keys:
+        AibomDocument.from_dict(aibom_with_extra)
+    assert exc_aibom_keys.value.reason == "unknown_aibom_keys"
+
+    for placeholder_val in ("TODO", "placeholder"):
+        bad_placeholder_aibom = AibomDocument(
+            artifacts=(
+                AiArtifactPin(
+                    model_id=model_id,
+                    hf_commit_sha=IMMUTABLE_HF_COMMIT_SHA,
+                    weights_sha256=artifact_1b.weights_sha256,
+                    policy_epoch=3,
+                    safety_plane_epoch=5,
+                    signature_ref=placeholder_val,
+                ),
+            ),
+            v0_formal_anchor_digest=V0_FORMAL_ANCHOR_DIGEST,
+            signature_ref="sig:ed25519:h5-v2-aibom",
+        )
+        with pytest.raises(ModelRegistryLifecycleError) as exc_promo_placeholder:
+            registry.promote(
+                model_id,
+                promotion_bundle=bundle,
+                actor_id="aibom-promoter-01",
+                weights_bytes=artifact_1b.weights_bytes,
+                aibom_document=bad_placeholder_aibom,
+                now=FIXED_NOW + 25,
+            )
+        assert exc_promo_placeholder.value.reason == "forbidden_placeholder_value"
