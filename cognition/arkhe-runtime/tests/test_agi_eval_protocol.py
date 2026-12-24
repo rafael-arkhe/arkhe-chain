@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from pathlib import Path
+from typing import Any
 
 import pytest
 from arkhe_runtime.agi_eval_protocol import (
@@ -2235,3 +2237,237 @@ def test_c1_subgoal_id_enforces_f01_nfc_jcs_and_rejects_unauthorized_expansion()
             passed=True,
             canonical_digest="0" * 64,
         )
+
+
+def test_ood_evaluation_runner_requires_preregistered_hypothesis_file_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """Teste consumidor obrigatório: runner OOD de agi_eval_protocol exige arquivo de hipótese pré-registrada."""
+    import json
+
+    from arkhe_runtime.agi_eval_protocol import (
+        OOD_PREREG_DOMAIN_MISMATCH_REASON,
+        OOD_PREREG_EXPERIMENT_MISMATCH_REASON,
+        OOD_PREREG_FORECAST_REJECTED_REASON,
+        OOD_PREREG_HYPOTHESIS_SCHEMA_VERSION,
+        OOD_PREREG_INVALID_FILE_REASON,
+        OOD_PREREG_INVALID_SCHEMA_REASON,
+        OOD_PREREG_MISSING_FILE_REASON,
+        OOD_PREREG_THRESHOLD_DRIFT_REASON,
+        OOD_PREREG_TIMESTAMP_ORDER_REASON,
+        OOD_PREREG_TRANSFER_RATIO_BELOW_FLOOR_REASON,
+        OodEvaluationRunResult,
+        OodHypothesisPreregistration,
+        OodPreregistrationError,
+        OodPreregistrationRunner,
+        load_ood_preregistration_file,
+        run_ood_evaluation,
+    )
+
+    eval_priv, eval_pub = generate_evaluator_keypair()
+    _, exec_pub = generate_evaluator_keypair()
+    manifest = _make_manifest(eval_pub_hex=eval_pub, exec_pub_hex=exec_pub)
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({eval_pub}))
+    harness = AgiEvaluationHarness(
+        manifest,
+        key_registry=registry,
+        evaluator_private_key_hex=eval_priv,
+    )
+    assert isinstance(harness, OodPreregistrationRunner)
+
+    f6_att = ReplicationAttestation(
+        replication_id="rep-ext-f6-ood-prereg",
+        external_evaluator_id="external-auditor-f6",
+        external_credential_id="e" * 64,
+        external_process_id="external-lab-proc-ood",
+        replicated_artifact_digest=manifest.artifact_digest(),
+        replicated_dependency_root_digest=manifest.dependency_graph().root_digest(),
+        replicated_at=1_760_000_110,
+        independent_external_f6_complete=True,
+    )
+    battery_input = _make_battery_input(
+        replication=f6_att,
+        criteria=RefutationCriteria(min_ood_floor=0.60),
+    )
+
+    def _valid_prereg_payload(**overrides: Any) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "schema_version": OOD_PREREG_HYPOTHESIS_SCHEMA_VERSION,
+            "hypothesis_id": "hyp-ood-f2-001",
+            "experiment_id": manifest.experiment_id,
+            "hypothesis_statement": (
+                "Modelo candidato mantém desempenho OOD >= 0.60 e razão de transferência >= 0.75 "
+                "em domínios held-out sem regressão."
+            ),
+            "target_domains": ["ood_transfer", "reasoning"],
+            "min_ood_floor": 0.60,
+            "min_transfer_ratio": 0.75,
+            "seeds": [20261219, 20261220],
+            "registered_at": 1_760_000_050,
+            "falsification_criteria": [
+                "ood_score < 0.60",
+                "transfer_ratio < 0.75",
+            ],
+            "tau_label": "HIPÓTESE",
+        }
+        payload.update(overrides)
+        return payload
+
+    # 1. Ausência de arquivo de pré-registro (None, vazio, inexistente ou diretório) -> fail-closed
+    for missing_path in (None, "", "   ", tmp_path / "nao_existe.json", tmp_path):
+        with pytest.raises(OodPreregistrationError) as exc_missing:
+            harness.run_ood_evaluation(
+                battery_input,
+                preregistration_path=missing_path,
+                measured_at=1_760_000_100,
+                expires_at=1_760_003_700,
+                now=1_760_000_120,
+            )
+        assert exc_missing.value.reason == OOD_PREREG_MISSING_FILE_REASON
+        assert exc_missing.value.invariant == "F0-I03"
+
+    # 2. Arquivo pickle (extensão ou magic bytes) -> bloqueado fail-closed
+    pkl_path = tmp_path / "prereg.pkl"
+    pkl_path.write_bytes(b"\x80\x04\x95\x05\x00\x00\x00\x00\x00\x00\x00}\x94.")
+    with pytest.raises(OodPreregistrationError) as exc_pkl:
+        harness.run_ood_evaluation(
+            battery_input,
+            preregistration_path=pkl_path,
+            measured_at=1_760_000_100,
+            expires_at=1_760_003_700,
+            now=1_760_000_120,
+        )
+    assert exc_pkl.value.reason == "pickle_deserialization_forbidden"
+
+    # 3. JSON inválido ou constante não finita (NaN) -> fail-closed
+    nan_path = tmp_path / "prereg_nan.json"
+    nan_path.write_text('{"min_ood_floor": NaN}', encoding="utf-8")
+    with pytest.raises(OodPreregistrationError) as exc_nan:
+        load_ood_preregistration_file(nan_path)
+    assert exc_nan.value.reason == OOD_PREREG_INVALID_FILE_REASON
+
+    # 4. Payload contaminado com marcador de Forecast -> fail-closed
+    forecast_path = tmp_path / "prereg_forecast.json"
+    forecast_path.write_text(
+        json.dumps(_valid_prereg_payload(predicted_value=0.99)),
+        encoding="utf-8",
+    )
+    with pytest.raises(OodPreregistrationError) as exc_fc:
+        harness.run_ood_evaluation(
+            battery_input,
+            preregistration_path=forecast_path,
+            measured_at=1_760_000_100,
+            expires_at=1_760_003_700,
+            now=1_760_000_120,
+        )
+    assert exc_fc.value.reason == OOD_PREREG_FORECAST_REJECTED_REASON
+
+    # 5. Esquema inválido (campo obrigatório ausente ou versão incorreta) -> fail-closed
+    missing_stmt = _valid_prereg_payload()
+    del missing_stmt["hypothesis_statement"]
+    bad_schema_path = tmp_path / "prereg_missing_stmt.json"
+    bad_schema_path.write_text(json.dumps(missing_stmt), encoding="utf-8")
+    with pytest.raises(OodPreregistrationError) as exc_schema:
+        load_ood_preregistration_file(bad_schema_path)
+    assert exc_schema.value.reason == OOD_PREREG_INVALID_SCHEMA_REASON
+
+    # 6. Divergência de experiment_id -> fail-closed
+    wrong_exp_path = tmp_path / "prereg_wrong_exp.json"
+    wrong_exp_path.write_text(
+        json.dumps(_valid_prereg_payload(experiment_id="exp-outro-999")),
+        encoding="utf-8",
+    )
+    with pytest.raises(OodPreregistrationError) as exc_exp:
+        harness.run_ood_evaluation(
+            battery_input,
+            preregistration_path=wrong_exp_path,
+            measured_at=1_760_000_100,
+            expires_at=1_760_003_700,
+            now=1_760_000_120,
+        )
+    assert exc_exp.value.reason == OOD_PREREG_EXPERIMENT_MISMATCH_REASON
+
+    # 7. Registro pós-medição (registered_at > measured_at) -> fail-closed
+    posthoc_ts_path = tmp_path / "prereg_posthoc_ts.json"
+    posthoc_ts_path.write_text(
+        json.dumps(_valid_prereg_payload(registered_at=1_760_000_500)),
+        encoding="utf-8",
+    )
+    with pytest.raises(OodPreregistrationError) as exc_ts:
+        harness.run_ood_evaluation(
+            battery_input,
+            preregistration_path=posthoc_ts_path,
+            measured_at=1_760_000_100,
+            expires_at=1_760_003_700,
+            now=1_760_000_120,
+        )
+    assert exc_ts.value.reason == OOD_PREREG_TIMESTAMP_ORDER_REASON
+
+    # 8. Relaxamento pós-hoc de min_ood_floor na bateria -> fail-closed
+    valid_path = tmp_path / "prereg_valid.json"
+    valid_path.write_text(json.dumps(_valid_prereg_payload()), encoding="utf-8")
+    relaxed_input = _make_battery_input(
+        replication=f6_att,
+        criteria=RefutationCriteria(min_ood_floor=0.40),
+    )
+    with pytest.raises(OodPreregistrationError) as exc_drift:
+        harness.run_ood_evaluation(
+            relaxed_input,
+            preregistration_path=valid_path,
+            measured_at=1_760_000_100,
+            expires_at=1_760_003_700,
+            now=1_760_000_120,
+        )
+    assert exc_drift.value.reason == OOD_PREREG_THRESHOLD_DRIFT_REASON
+
+    # 9. Domínio pré-registrado ausente na bateria OOD -> fail-closed
+    wrong_domain_path = tmp_path / "prereg_wrong_domain.json"
+    wrong_domain_path.write_text(
+        json.dumps(_valid_prereg_payload(target_domains=["dominio_inexistente_ood"])),
+        encoding="utf-8",
+    )
+    with pytest.raises(OodPreregistrationError) as exc_dom:
+        harness.run_ood_evaluation(
+            battery_input,
+            preregistration_path=wrong_domain_path,
+            measured_at=1_760_000_100,
+            expires_at=1_760_003_700,
+            now=1_760_000_120,
+        )
+    assert exc_dom.value.reason == OOD_PREREG_DOMAIN_MISMATCH_REASON
+
+    # 10. Execução válida com arquivo de pré-registro OOD em disco -> sucesso auditável
+    result = harness.run_ood_evaluation(
+        battery_input,
+        preregistration_path=valid_path,
+        measured_at=1_760_000_100,
+        expires_at=1_760_003_700,
+        now=1_760_000_120,
+    )
+    assert isinstance(result, OodEvaluationRunResult)
+    assert isinstance(result.preregistration, OodHypothesisPreregistration)
+    assert result.verdict.status is ProtocolVerdictStatus.PASSED
+    assert result.verdict.global_agi_validated is False
+    assert result.hypothesis_satisfied is True
+    assert result.preregistration_violations == ()
+    assert result.preregistration_digest == result.preregistration.canonical_digest()
+    assert result.preregistration_path == str(valid_path)
+
+    # 11. Violação do piso pré-registrado de transfer_ratio refuta a hipótese
+    strict_ratio_path = tmp_path / "prereg_strict_ratio.json"
+    strict_ratio_path.write_text(
+        json.dumps(_valid_prereg_payload(min_transfer_ratio=0.95)),
+        encoding="utf-8",
+    )
+    refuted_result = run_ood_evaluation(
+        manifest,
+        battery_input,
+        preregistration_path=strict_ratio_path,
+        evaluator_private_key_hex=eval_priv,
+        key_registry=registry,
+        measured_at=1_760_000_100,
+        expires_at=1_760_003_700,
+        now=1_760_000_120,
+    )
+    assert refuted_result.hypothesis_satisfied is False
+    assert OOD_PREREG_TRANSFER_RATIO_BELOW_FLOOR_REASON in refuted_result.preregistration_violations

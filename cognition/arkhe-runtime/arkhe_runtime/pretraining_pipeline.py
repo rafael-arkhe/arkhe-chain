@@ -40,6 +40,11 @@ from arkhe_runtime.aaca_gates import (
     GateEvidenceBundle,
     derive_epistemic_state,
 )
+from arkhe_runtime.arch_expressivity_contract import (
+    ARCH_G1_INVARIANT,
+    ArchExpressivityContractError,
+    validate_arch_expressivity_declaration,
+)
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
 from arkhe_runtime.experiment_contract import (
     ExperimentContractError,
@@ -71,16 +76,20 @@ from arkhe_runtime.model_artifact_manifest import (
     REQUIRED_ATTENTION_TYPE,
     REQUIRED_QAT_TERNARY_LEVELS,
     AibomDocument,
+    ExpressivityClass,
     ModelArtifactManifest,
     ModelArtifactManifestError,
     ModelPinRecord,
     ModelPromotionRecord,
     ModelRegistryLifecycleError,
+    NegativeBenchmarkReport,
+    PermutationCompositionGateResult,
     PretrainingArchitectureMetadata,
     PretrainingScaleTier,
     QatProfileMetadata,
     ResolvedModelArtifact,
     compute_weights_sha256,
+    evaluate_permutation_composition_gate,
     is_mutable_model_alias,
     sign_model_artifact_manifest,
     verify_model_artifact_manifest,
@@ -638,6 +647,7 @@ def run_pretraining_tier(
     stable_steps: int = 4,
     decay_steps: int = 2,
     z_loss_coeff: float = 1e-4,
+    expressivity_class: ExpressivityClass | str | None = ExpressivityClass.TC0,
     signed_at: int | None = None,
 ) -> PretrainingStageArtifact:
     """Executa um degrau reproduzível (`10M`, `100M` ou `1B`) e gera `ModelArtifactManifest` assinado."""
@@ -809,6 +819,9 @@ def run_pretraining_tier(
         total_params=blueprint.target_total_params,
         active_params=blueprint.target_total_params,
         mup_enabled=True,
+        expressivity_class=(
+            expressivity_class if expressivity_class is not None else ExpressivityClass.TC0
+        ),
     )
 
     unsigned_manifest = ModelArtifactManifest(
@@ -824,6 +837,7 @@ def run_pretraining_tier(
         arch_contract_digest=arch_contract.contract_digest(),
         tokenizer_digest=tokenizer_digest,
         seed=seed,
+        expressivity_class=expressivity_class,
     )
     signed_manifest = sign_model_artifact_manifest(
         unsigned_manifest,
@@ -857,6 +871,7 @@ def run_pretraining_ladder_10m_to_1b(
     signer_id: str,
     seed: int = DEFAULT_SEED,
     scale_tiers: Sequence[str] = CANONICAL_SCALE_LADDER,
+    expressivity_class: ExpressivityClass | str | None = ExpressivityClass.TC0,
     signed_at: int | None = None,
 ) -> PretrainingLadderResult:
     """Executa a escada reproduzível completa `10M → 100M → 1B` com `ModelArtifactManifest` assinado."""
@@ -895,6 +910,7 @@ def run_pretraining_ladder_10m_to_1b(
             signer_id=signer_id,
             mup_spec=shared_mup_spec,
             seed=seed,
+            expressivity_class=expressivity_class,
             signed_at=signed_at,
         )
         stages.append(stage)
@@ -948,6 +964,7 @@ class PretrainingModelRegistry:
         self._pins: dict[str, ModelPinRecord] = {}
         self._weights: dict[str, bytes] = {}
         self._promotions: dict[str, ModelPromotionRecord] = {}
+        self._negative_benchmark_reports: dict[str, NegativeBenchmarkReport] = {}
         self._active_model_id: str | None = None
         self._adapter_artifacts: dict[str, FineTuningAdapterArtifact] = {}
         self._adapter_weights: dict[str, bytes] = {}
@@ -957,6 +974,43 @@ class PretrainingModelRegistry:
     def active_model_id(self) -> str | None:
         """Retorna o `model_id` atualmente promovido (ou `None` se nenhum modelo foi promovido)."""
         return self._active_model_id
+
+    def get_negative_benchmark_report(self, model_id: str) -> NegativeBenchmarkReport | None:
+        """Retorna o `NegativeBenchmarkReport` persistido para `model_id` após promoção L2."""
+        if not isinstance(model_id, str) or not model_id.strip():
+            return None
+        return self._negative_benchmark_reports.get(model_id.strip())
+
+    def _validate_expressivity_and_negative_benchmark(
+        self,
+        *,
+        manifest: ModelArtifactManifest,
+        negative_benchmark_report: NegativeBenchmarkReport | None,
+    ) -> PermutationCompositionGateResult:
+        """Valida incondicionalmente ARCH-G1 (`expressivity_class`) e ARCH-G2 (composição de permutação + benchmark negativo)."""
+        try:
+            gate_result = evaluate_permutation_composition_gate(
+                manifest.expressivity_class,
+                negative_benchmark_report,
+            )
+        except ModelArtifactManifestError as exc:
+            raise ModelRegistryLifecycleError(
+                f"INV-ARKHE-09: promoção L2 bloqueada na auditoria de expressividade (ARCH-G1..G2) — {exc}",
+                reason=exc.reason,
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            ) from exc
+
+        if not gate_result.allowed_for_promotion:
+            raise ModelRegistryLifecycleError(
+                f"INV-ARKHE-09: promoção L2 bloqueada pelo gate de composição de permutação "
+                f"({gate_result.classification.value}): classe {gate_result.expressivity_class.value} "
+                f"não sustenta reivindicação de composição de permutação sem estado explícito "
+                f"(reason={gate_result.reason}).",
+                reason=gate_result.reason,
+                reasons=(gate_result.reason, gate_result.classification.value),
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            )
+        return gate_result
 
     def pin(
         self,
@@ -1186,6 +1240,7 @@ class PretrainingModelRegistry:
         aibom_document: AibomDocument | None = None,
         algorithm_card: AlgorithmCardV1 | None = None,
         gate_evidence_bundle: GateEvidenceBundle | None = None,
+        negative_benchmark_report: NegativeBenchmarkReport | None = None,
         expected_dvc_manifest_sha256: str | None = None,
         min_ood_f6_score: float = DEFAULT_MIN_OOD_F6_SCORE,
         gate_kwargs: Mapping[str, Any] | None = None,
@@ -1280,6 +1335,11 @@ class PretrainingModelRegistry:
                 effective_promotion_bundle = promotion_bundle.to_pretraining_promotion_bundle(
                     shard_report_digest=pinned_manifest.shard_report_digest,
                     mup_evidence_digest=pinned_manifest.mup_coordinate_digest,
+                    expressivity_class=(
+                        promotion_bundle.expressivity_class
+                        if promotion_bundle.expressivity_class is not None
+                        else pinned_manifest.architecture.expressivity_class
+                    ),
                 )
             except FineTuningPipelineError as exc:
                 raise ModelRegistryLifecycleError(
@@ -1424,11 +1484,30 @@ class PretrainingModelRegistry:
             now=effective_now,
         )
 
+        # Portão ARCH-G1: exige classe de expressividade explícita e bloqueia híbridos disfarçados.
+        try:
+            validate_arch_expressivity_declaration(
+                pinned_manifest.architecture.expressivity_declaration()
+            )
+        except ArchExpressivityContractError as exc:
+            raise ModelRegistryLifecycleError(
+                f"ARCH-G1: promote bloqueado na validação de expressividade do manifesto pinado — {exc}",
+                reason=exc.reason,
+                invariant=ARCH_G1_INVARIANT,
+            ) from exc
+
+        expressivity_gate = self._validate_expressivity_and_negative_benchmark(
+            manifest=pinned_manifest,
+            negative_benchmark_report=negative_benchmark_report,
+        )
+        verified_expressivity_class = expressivity_gate.expressivity_class
+
         for reserved_aaca in (
             "expected_algorithm_card_digest",
             "expected_algorithm_id",
             "expected_derived_epistemic_state",
             "expected_epistemic_derivation_digest",
+            "expected_expressivity_class",
         ):
             extra_kwargs.pop(reserved_aaca, None)
 
@@ -1440,6 +1519,7 @@ class PretrainingModelRegistry:
                 expected_algorithm_id=verified_algorithm_id,
                 expected_derived_epistemic_state=verified_epistemic_state,
                 expected_epistemic_derivation_digest=verified_derivation_digest,
+                expected_expressivity_class=verified_expressivity_class,
                 now=effective_now,
                 **extra_kwargs,
             )
@@ -1463,8 +1543,14 @@ class PretrainingModelRegistry:
             aibom_digest=verified_aibom_digest,
             algorithm_card_digest=verified_card_digest,
             derived_epistemic_state=verified_epistemic_state,
+            expressivity_class=expressivity_gate.expressivity_class.value,
+            permutation_composition_classification=expressivity_gate.classification.value,
+            negative_benchmark_digest=expressivity_gate.negative_benchmark_report.report_digest,
         )
         self._promotions[clean_model_id] = promotion_record
+        self._negative_benchmark_reports[clean_model_id] = (
+            expressivity_gate.negative_benchmark_report
+        )
         self._active_model_id = clean_model_id
         return promotion_record
 
@@ -1546,6 +1632,7 @@ class PretrainingModelRegistry:
             weights_sha256=pin_record.weights_sha256,
             manifest_digest=manifest_digest,
             verified=True,
+            negative_benchmark_report=self._negative_benchmark_reports.get(clean_model_id),
         )
 
     def promote_finetuned_adapter(
