@@ -137,14 +137,13 @@ export async function api<T = any>(
   data?: unknown,
   method = 'POST',
   headers: Record<string, string> = {},
-  options?: ApiRequestOptions,
+  options: ApiRequestOptions = {},
 ): Promise<T> {
   const signal = options?.signal;
-  const init: RequestInit = data === undefined
-    ? (method === 'DELETE'
-      ? { method: 'DELETE', cache: 'no-store' as const, headers, ...(signal ? { signal } : {}) }
-      : { cache: 'no-store' as const, ...(signal ? { signal } : {}) })
-    : { method, headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(data), ...(signal ? { signal } : {}) };
+  const baseInit: RequestInit = data === undefined
+    ? (method === 'DELETE' ? { method: 'DELETE', cache: 'no-store' as const, headers } : { cache: 'no-store' as const })
+    : { method, headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(data) };
+  const init: RequestInit = signal ? { ...baseInit, signal } : baseInit;
   const response = await fetch('/api/' + path, init);
   return readApiResponseBody<T>(response);
 }

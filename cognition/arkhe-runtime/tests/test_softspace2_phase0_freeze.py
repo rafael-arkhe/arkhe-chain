@@ -445,3 +445,51 @@ def test_phase0_freeze_loads_normative_contract_and_validates_all_25_ods(
     )
     with pytest.raises(Phase0FreezeError, match="FAIL_CLOSED:.*evidence_sha256_mismatch"):
         load_phase0_contract_decisions(tampered_path)
+
+
+def test_phase0_evidence_and_manifest_enforce_utf8_nfc_jcs() -> None:
+    """Teste consumidor obrigatório (`F0-I03`): exige `UTF-8 -> NFC -> RFC 8785 JCS` na Phase 0."""
+    import unicodedata
+
+    from arkhe_runtime.experiment_contract import jcs_canonical_bytes
+    from arkhe_runtime.softspace2_phase0 import (
+        PHASE0_FREEZE_MANIFEST_DOMAIN,
+        _compute_freeze_manifest_sha256,
+        compute_decision_evidence_sha256,
+    )
+
+    nfc_word = unicodedata.normalize("NFC", "Decisão")
+    nfd_word = unicodedata.normalize("NFD", "Decisão")
+    assert nfc_word != nfd_word
+
+    # Equivalência NFC == NFD em compute_decision_evidence_sha256
+    ev_nfc = compute_decision_evidence_sha256("OD-01", f"Seção {nfc_word} congelada")
+    ev_nfd = compute_decision_evidence_sha256("OD-01", f"Seção {nfd_word} congelada")
+    assert ev_nfc == ev_nfd
+
+    # Validação UTF-8 estrita em compute_decision_evidence_sha256 (surrogate isolado falha fechado)
+    with pytest.raises(Phase0FreezeError, match="FAIL_CLOSED:"):
+        compute_decision_evidence_sha256("OD-01", "texto inválido \ud800")
+
+    # Equivalência NFC == NFD e paridade JCS em _compute_freeze_manifest_sha256
+    manifest_nfc = {"titulo": nfc_word, "versao": 1}
+    manifest_nfd = {"titulo": nfd_word, "versao": 1}
+    digest_nfc = _compute_freeze_manifest_sha256(manifest_nfc)
+    digest_nfd = _compute_freeze_manifest_sha256(manifest_nfd)
+    assert digest_nfc == digest_nfd
+    expected_jcs_digest = hashlib.sha256(
+        PHASE0_FREEZE_MANIFEST_DOMAIN + jcs_canonical_bytes(manifest_nfc)
+    ).hexdigest()
+    assert digest_nfd == expected_jcs_digest
+
+    # Rejeição fail-closed de NaN / +Inf / -Inf
+    for bad_value in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(Phase0FreezeError, match="FAIL_CLOSED:"):
+            _compute_freeze_manifest_sha256({"metric": bad_value})
+
+    # Rejeição fail-closed de colisão de chaves após normalização NFC
+    nfc_key = unicodedata.normalize("NFC", "café")
+    nfd_key = unicodedata.normalize("NFD", "café")
+    assert nfc_key != nfd_key
+    with pytest.raises(Phase0FreezeError, match="FAIL_CLOSED:"):
+        _compute_freeze_manifest_sha256({nfc_key: 1, nfd_key: 2})

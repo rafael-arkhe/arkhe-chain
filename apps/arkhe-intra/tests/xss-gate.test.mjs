@@ -13,8 +13,13 @@ import {
 } from '../scripts/check-sanitizer-version.mjs';
 import { checkRootLayoutSource } from '../scripts/check-root-layout-dynamic.mjs';
 import {
+  DEFAULT_APP_SCOPE,
+  SUPPORTED_APP_PROFILES,
+  SUPPORTED_APP_SCOPES,
   auditSecurityHeaders,
   exportTelemetry7d,
+  parseCliArgs,
+  resolveAppProfile,
   run,
   scanSourceText,
 } from '../scripts/xss-gate.mjs';
@@ -891,5 +896,203 @@ test('G0/G2: xss-gate varre public/offline/*.mjs e falha ao detectar sink bruto 
     if (prevTelemetry === undefined) delete process.env.ARKHE_TT_TELEMETRY_PATH;
     else process.env.ARKHE_TT_TELEMETRY_PATH = prevTelemetry;
     fs.rmSync(tmpApp, { recursive: true, force: true });
+  }
+});
+
+test('Contrato multi-app (AACA/F0.1): SUPPORTED_APP_PROFILES define enum fechado e resolveAppProfile/parseCliArgs falham fechado para appScope desconhecido', () => {
+  assert.equal(DEFAULT_APP_SCOPE, 'arkhe-intra');
+  assert.deepEqual(SUPPORTED_APP_SCOPES, ['arkhe-intra', 'arkhe-enterprise', 'arkhe-govtech']);
+  assert.equal(Object.isFrozen(SUPPORTED_APP_PROFILES), true);
+
+  for (const slug of ['arkhe-intra', 'arkhe-enterprise', 'arkhe-govtech']) {
+    const profile = resolveAppProfile(slug);
+    assert.equal(profile.appScope, slug);
+    assert.equal(profile.e2eSchema, `${slug}/trusted-types-e2e/v1`);
+    assert.equal(profile.telemetrySchema, `${slug}/trusted-types-telemetry-7d/v1`);
+    assert.equal(profile.reportFile, 'xss_audit_report.yaml');
+    assert.equal(Object.isFrozen(profile), true);
+  }
+
+  for (const invalidScope of ['', '   ', 'arkhe-unknown', 'enterprise', null, undefined]) {
+    assert.throws(
+      () => resolveAppProfile(invalidScope),
+      /FAIL_CLOSED:/,
+      `resolveAppProfile deve falhar fechado para appScope inválido: ${String(invalidScope)}`,
+    );
+  }
+
+  const parsedEnterprise = parseCliArgs(
+    ['--app-dir', '.', '--app-scope', 'arkhe-enterprise', '--report-only'],
+    path.resolve(APP_ROOT, '..', 'arkhe-enterprise'),
+  );
+  assert.equal(parsedEnterprise.mode, 'gate');
+  assert.equal(parsedEnterprise.appScope, 'arkhe-enterprise');
+  assert.equal(parsedEnterprise.profile.e2eSchema, 'arkhe-enterprise/trusted-types-e2e/v1');
+  assert.equal(parsedEnterprise.appDir, path.resolve(APP_ROOT, '..', 'arkhe-enterprise'));
+  assert.equal(parsedEnterprise.reportOnly, true);
+
+  const parsedGovtechExport = parseCliArgs([
+    '--export-telemetry',
+    '--app-scope',
+    'arkhe-govtech',
+    '--now',
+    '1700000000000',
+  ]);
+  assert.equal(parsedGovtechExport.mode, 'export-telemetry');
+  assert.equal(parsedGovtechExport.appScope, 'arkhe-govtech');
+  assert.equal(parsedGovtechExport.now, 1700000000000);
+
+  assert.throws(
+    () => parseCliArgs(['--app-scope', 'arkhe-inexistente']),
+    /FAIL_CLOSED:/,
+    'parseCliArgs deve rejeitar appScope desconhecido',
+  );
+  assert.throws(
+    () => parseCliArgs(['--app-scope']),
+    /FAIL_CLOSED:/,
+    'parseCliArgs deve rejeitar --app-scope sem valor',
+  );
+  assert.throws(
+    () => parseCliArgs(['--app-dir']),
+    /FAIL_CLOSED:/,
+    'parseCliArgs deve rejeitar --app-dir sem valor',
+  );
+});
+
+test('Multi-app G10/G15/G16: run() e CLI --app-dir/--app-scope validam schemas arkhe-enterprise e arkhe-govtech e bloqueiam cross-app schema spoofing e appScope desconhecido', () => {
+  const prevEvidence = process.env.ARKHE_TT_EVIDENCE_PATH;
+  const prevTelemetry = process.env.ARKHE_TT_TELEMETRY_PATH;
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'xss-gate-multiapp-'));
+
+  const makeFixtureApp = (slug) => {
+    const dir = path.join(tmpBase, slug);
+    fs.mkdirSync(path.join(dir, 'app'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'test-results'), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, 'package.json'),
+      JSON.stringify({ name: `@arkhe/${slug}`, dependencies: { next: '15.5.28', react: '19.3.0' } }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(dir, 'app', 'layout.tsx'),
+      `import { headers } from 'next/headers';\nexport default async function RootLayout({ children }: { children: React.ReactNode }) { await headers(); return <html><body>{children}</body></html>; }\n`,
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(dir, 'next.config.mjs'),
+      `export default { async headers() { return [{ source: '/:path*', headers: [{ key: 'X-Content-Type-Options', value: 'nosniff' }] }]; } };\n`,
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(dir, 'middleware.ts'),
+      `export function middleware(res) {\n` +
+        `  res.headers.set('Content-Security-Policy', "default-src 'self'; script-src 'self' 'strict-dynamic'; script-src-attr 'none'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types nextjs nextjs#bundler");\n` +
+        `  res.headers.set('Cache-Control', 'no-store');\n` +
+        `  res.headers.set('Vary', 'Cookie, Authorization');\n` +
+        `}\n`,
+      'utf8',
+    );
+    return dir;
+  };
+
+  const makeEvidence = (schema, app) =>
+    JSON.stringify({
+      schema,
+      app,
+      timestamp: new Date().toISOString(),
+      browser: 'chromium',
+      hydration_violations: 0,
+      isolated_worlds: {
+        iframe_about_blank_probed: true,
+        inner_html_blocked: true,
+        script_text_blocked: true,
+        worker_plain_string_blocked: true,
+        without_tt: 0,
+      },
+    });
+
+  const makeTelemetry = (schema, appScope) =>
+    JSON.stringify({
+      schema,
+      app_scope: appScope,
+      window_days: 7,
+      violations_legitimate: 0,
+      sources_independent: ['csp_report_sqlite'],
+      eligible_for_enforce: true,
+    });
+
+  try {
+    delete process.env.ARKHE_TT_EVIDENCE_PATH;
+    delete process.env.ARKHE_TT_TELEMETRY_PATH;
+
+    for (const slug of ['arkhe-enterprise', 'arkhe-govtech']) {
+      const appDir = makeFixtureApp(slug);
+      const evidenceFile = path.join(appDir, 'test-results', 'trusted-types-evidence.json');
+      const telemetryFile = path.join(appDir, 'test-results', 'trusted-types-telemetry-7d.json');
+
+      // 1) Artefatos válidos do próprio app -> PASS via CLI (--app-dir + --app-scope)
+      fs.writeFileSync(evidenceFile, makeEvidence(`${slug}/trusted-types-e2e/v1`, slug), 'utf8');
+      fs.writeFileSync(telemetryFile, makeTelemetry(`${slug}/trusted-types-telemetry-7d/v1`, slug), 'utf8');
+
+      execFileSync('node', [XSS_GATE, '--app-dir', appDir, '--app-scope', slug], {
+        cwd: appDir,
+        encoding: 'utf8',
+        stdio: 'pipe',
+      });
+      const report = fs.readFileSync(path.join(appDir, 'xss_audit_report.yaml'), 'utf8');
+      assert.match(report, new RegExp(`app_scope: "${slug}"`));
+      assert.match(report, /static_gate: true/);
+      assert.match(report, /e2e_playwright: true/);
+      assert.match(report, /telemetry_7d: true/);
+      assert.match(report, /verdict: "PASS"/);
+
+      // 2) Cross-app E2E schema spoofing (artefato de arkhe-intra submetido sob enterprise/govtech) -> fail-closed
+      fs.writeFileSync(
+        evidenceFile,
+        makeEvidence('arkhe-intra/trusted-types-e2e/v1', 'arkhe-intra'),
+        'utf8',
+      );
+      const spoofedE2e = run({ appDir, appScope: slug, exitOnFail: false });
+      assert.equal(spoofedE2e.verdict, 'FAIL_ISOLATED_WORLDS');
+      assert.ok(
+        spoofedE2e.violations.some(
+          (v) => v.gate === 'G15' && v.code === 'REJECTED_MISSING_E2E_EVIDENCE' && /invalid_schema/.test(v.match),
+        ),
+        `xss-gate deve rejeitar artefato E2E de arkhe-intra sob --app-scope ${slug}`,
+      );
+
+      // 3) Cross-app telemetry spoofing (telemetria de arkhe-intra submetida sob enterprise/govtech) -> fail-closed
+      fs.writeFileSync(evidenceFile, makeEvidence(`${slug}/trusted-types-e2e/v1`, slug), 'utf8');
+      fs.writeFileSync(
+        telemetryFile,
+        makeTelemetry('arkhe-intra/trusted-types-telemetry-7d/v1', 'arkhe-intra'),
+        'utf8',
+      );
+      const spoofedTelemetry = run({ appDir, appScope: slug, exitOnFail: false });
+      assert.equal(spoofedTelemetry.verdict, 'FAIL_TELEMETRY');
+      assert.ok(
+        spoofedTelemetry.violations.some(
+          (v) => v.gate === 'G16' && v.code === 'REJECTED_INVALID_TELEMETRY_SCHEMA',
+        ),
+        `xss-gate deve rejeitar telemetria 7d de arkhe-intra sob --app-scope ${slug}`,
+      );
+    }
+
+    // 4) appScope desconhecido via CLI -> exit != 0 (fail-closed)
+    assert.throws(
+      () =>
+        execFileSync('node', [XSS_GATE, '--app-dir', tmpBase, '--app-scope', 'arkhe-unknown'], {
+          cwd: APP_ROOT,
+          encoding: 'utf8',
+          stdio: 'pipe',
+        }),
+      'CLI deve falhar fechado (exit != 0) para --app-scope desconhecido',
+    );
+  } finally {
+    if (prevEvidence === undefined) delete process.env.ARKHE_TT_EVIDENCE_PATH;
+    else process.env.ARKHE_TT_EVIDENCE_PATH = prevEvidence;
+    if (prevTelemetry === undefined) delete process.env.ARKHE_TT_TELEMETRY_PATH;
+    else process.env.ARKHE_TT_TELEMETRY_PATH = prevTelemetry;
+    fs.rmSync(tmpBase, { recursive: true, force: true });
   }
 });
