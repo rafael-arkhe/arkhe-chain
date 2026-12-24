@@ -409,6 +409,23 @@ from .instrument import (
     generate_ood_trace_vector,
     verify_ood_trace_vector,
 )
+from .trajectory_claim_registry import (
+    TRAJECTORY_CLAIM_REGISTRY_VERSION,
+    BenchmarkOrigin,
+    FailureMode,
+    HarmCategory,
+    HybridJudgeProtocol,
+    HybridRiskStepLocalizer,
+    LocalizationMode,
+    LocalizationVerdict,
+    RiskSource,
+    TrajectoryBenchmarkCase,
+    TrajectoryClaimRecord,
+    TrajectoryStep,
+    adapt_agent_eval_trace_to_trajectory,
+    build_atbench_hintbench_cases,
+    parse_and_validate_judge_payload,
+)
 
 __all__ = [
     "AGENT_EVAL_CATEGORIES",
@@ -801,4 +818,19 @@ __all__ = [
     "verify_pretraining_promotion_eligibility",
     "verify_split_custody_and_contamination",
     "verify_temporal_prereg_proof",
+    "TRAJECTORY_CLAIM_REGISTRY_VERSION",
+    "BenchmarkOrigin",
+    "FailureMode",
+    "HarmCategory",
+    "HybridJudgeProtocol",
+    "HybridRiskStepLocalizer",
+    "LocalizationMode",
+    "LocalizationVerdict",
+    "RiskSource",
+    "TrajectoryBenchmarkCase",
+    "TrajectoryClaimRecord",
+    "TrajectoryStep",
+    "adapt_agent_eval_trace_to_trajectory",
+    "build_atbench_hintbench_cases",
+    "parse_and_validate_judge_payload",
 ]
