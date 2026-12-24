@@ -20,7 +20,7 @@ function syncClearTrustVisibility() {
 
 trustInput?.addEventListener('change', syncClearTrustVisibility);
 clearTrustButton?.addEventListener('click', () => {
-  if (!trustInput) return;
+  if (!trustInput || clearTrustButton.disabled) return;
   trustInput.value = '';
   syncClearTrustVisibility();
   trustInput.focus();
