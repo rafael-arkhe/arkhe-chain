@@ -9,6 +9,8 @@ Testes consumidores obrigatórios:
 from __future__ import annotations
 
 import hashlib
+import json
+import unicodedata
 from dataclasses import replace
 from decimal import Decimal
 
@@ -37,7 +39,17 @@ from arkhe_runtime.aaca_formal_bridge import (
     VjpCertSpec,
     compute_formal_cert_digest,
 )
-from arkhe_runtime.ag8_neural_rl_gate import Ag8FormalProofVerifier
+from arkhe_runtime.ag8_neural_rl_gate import (
+    AG8_DECISION_DIGEST_DOMAIN,
+    AG8_GATE_ID,
+    AG8_SCHEMA_VERSION,
+    Ag8FormalProofVerifier,
+    compute_ag8_decision_digest,
+)
+from arkhe_runtime.experiment_contract import (
+    ExperimentContractError,
+    sha256_jcs_canonical,
+)
 
 
 def _sha256_hex(label: str) -> str:
@@ -779,3 +791,90 @@ def test_ag8_rejects_a20_cnn_and_robust_a23_rl_without_vanilla_gap_and_forged_pr
     assert verdict_forged_rl.admitted is False
     assert verdict_forged_rl.status is Ag8GateStatus.REJECTED_UNVERIFIED_FORMAL_PROOF_REF
     assert verdict_forged_rl.derived_epistemic_state is Ag8EpistemicState.REJECTED
+
+
+def test_compute_ag8_decision_digest_matches_jcs_nfc_and_rejects_nan() -> None:
+    """Teste consumidor obrigatório que falha se `compute_ag8_decision_digest` voltar a usar `json.dumps` cru.
+
+    Valida:
+    1. Igualdade byte-a-byte com `sha256_jcs_canonical` para `model_id` NFC vs NFD (`"modelo-atenção-v1"`);
+    2. Divergência explícita contra o legado `json.dumps(..., sort_keys=True, separators=(",", ":"))`;
+    3. Rejeição fail-closed (`ExperimentContractError`) de valores inválidos (`NaN`, surrogate UTF-8).
+    """
+    model_id_nfc = unicodedata.normalize("NFC", "modelo-atenção-v1")
+    model_id_nfd = unicodedata.normalize("NFD", "modelo-atenção-v1")
+    assert model_id_nfc != model_id_nfd
+
+    artifact_hash = "5" * 64
+    invariants = ("AACA-I5", "AACA-I6", "AACA-I9")
+    reasons = ("admitted_robust_cnn_with_vanilla_gap",)
+
+    digest_nfc = compute_ag8_decision_digest(
+        algorithm_id=Ag8AlgorithmId.A20_CNN,
+        family=Ag8AlgorithmFamily.F6_NEURAL,
+        model_id=model_id_nfc,
+        status=Ag8GateStatus.ADMITTED,
+        derived_epistemic_state=Ag8EpistemicState.EMPIRICALLY_BOUNDED,
+        invariants_checked=invariants,
+        reason_codes=reasons,
+        artifact_hash=artifact_hash,
+    )
+    digest_nfd = compute_ag8_decision_digest(
+        algorithm_id=Ag8AlgorithmId.A20_CNN,
+        family=Ag8AlgorithmFamily.F6_NEURAL,
+        model_id=model_id_nfd,
+        status=Ag8GateStatus.ADMITTED,
+        derived_epistemic_state=Ag8EpistemicState.EMPIRICALLY_BOUNDED,
+        invariants_checked=invariants,
+        reason_codes=reasons,
+        artifact_hash=artifact_hash,
+    )
+
+    expected_payload = {
+        "domain": AG8_DECISION_DIGEST_DOMAIN,
+        "schema_version": AG8_SCHEMA_VERSION,
+        "gate_id": AG8_GATE_ID,
+        "algorithm_id": Ag8AlgorithmId.A20_CNN.value,
+        "family": Ag8AlgorithmFamily.F6_NEURAL.value,
+        "model_id": model_id_nfc,
+        "status": Ag8GateStatus.ADMITTED.value,
+        "derived_epistemic_state": Ag8EpistemicState.EMPIRICALLY_BOUNDED.value,
+        "invariants_checked": list(invariants),
+        "reason_codes": list(reasons),
+        "artifact_hash": artifact_hash,
+    }
+    expected_jcs_digest = sha256_jcs_canonical(expected_payload)
+
+    assert digest_nfc == expected_jcs_digest
+    assert digest_nfd == expected_jcs_digest
+
+    # Garante que o legado json.dumps cru diverge explicitamente (ensure_ascii=True + sem NFC)
+    legacy_raw_digest = hashlib.sha256(
+        json.dumps(expected_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    assert legacy_raw_digest != expected_jcs_digest
+
+    # Fail-closed: NaN e surrogate UTF-8 inválido devem ser rejeitados por sha256_jcs_canonical
+    with pytest.raises(ExperimentContractError):
+        compute_ag8_decision_digest(
+            algorithm_id=Ag8AlgorithmId.A20_CNN,
+            family=Ag8AlgorithmFamily.F6_NEURAL,
+            model_id=float("nan"),  # type: ignore[arg-type]
+            status=Ag8GateStatus.ADMITTED,
+            derived_epistemic_state=Ag8EpistemicState.EMPIRICALLY_BOUNDED,
+            invariants_checked=invariants,
+            reason_codes=reasons,
+            artifact_hash=artifact_hash,
+        )
+
+    with pytest.raises(ExperimentContractError):
+        compute_ag8_decision_digest(
+            algorithm_id=Ag8AlgorithmId.A20_CNN,
+            family=Ag8AlgorithmFamily.F6_NEURAL,
+            model_id="modelo-\ud800-invalido",
+            status=Ag8GateStatus.ADMITTED,
+            derived_epistemic_state=Ag8EpistemicState.EMPIRICALLY_BOUNDED,
+            invariants_checked=invariants,
+            reason_codes=reasons,
+            artifact_hash=artifact_hash,
+        )
