@@ -243,6 +243,35 @@ impl EffectLedgerTransitionRecord {
         Ok(record)
     }
 
+    /// Anexa e valida um `inner_probe_digest` (gate INT-G1) em modo fail-closed.
+    pub fn with_inner_probe_digest(
+        mut self,
+        inner_probe_digest: impl Into<String>,
+    ) -> Result<Self, EffectLedgerError> {
+        self.inner_probe_digest = Some(inner_probe_digest.into());
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Valida o registro exigindo `inner_probe_digest` válido quando `require_inner_probing`
+    /// está ativo em transições para `Commit` (gate INT-G1 fail-closed).
+    pub fn validate_with_inner_probing(
+        &self,
+        require_inner_probing: bool,
+    ) -> Result<(), EffectLedgerError> {
+        self.validate()?;
+        if require_inner_probing
+            && self.to_state == EffectLedgerState::Commit
+            && self.inner_probe_digest.is_none()
+        {
+            return Err(EffectLedgerError::InvalidField {
+                field: "inner_probe_digest",
+                reason: "gate INT-G1 (require_inner_probing=true) exige inner_probe_digest válido na transição para Commit".into(),
+            });
+        }
+        Ok(())
+    }
+
     /// Verifica todas as invariantes fail-closed do registro de transição.
     pub fn validate(&self) -> Result<(), EffectLedgerError> {
         if self.schema_version != EFFECT_LEDGER_SCHEMA_VERSION {
@@ -259,6 +288,10 @@ impl EffectLedgerTransitionRecord {
         }
         validate_lower_hex_64(&self.operation_id, "operation_id")?;
         validate_effect_transition(self.from_state, self.to_state)?;
+
+        if let Some(digest) = &self.inner_probe_digest {
+            validate_lower_hex_64(digest, "inner_probe_digest")?;
+        }
 
         match (&self.to_state, &self.receipt_digest) {
             (EffectLedgerState::Commit, Some(digest)) => {
@@ -680,5 +713,125 @@ pub trait QuarantineLedgerStore: Send + Sync {
             .into_iter()
             .filter(|entry| entry.is_quarantine_active(now_unix))
             .max_by_key(|entry| (entry.updated_at_unix, entry.fence)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_invalid_inner_probe_digest() {
+        let op_id = "11".repeat(32);
+        let receipt_digest = "aa".repeat(32);
+
+        let invalid_digests = [
+            "",
+            "abc",
+            &"AA".repeat(32),
+            &"a".repeat(63),
+            &"a".repeat(65),
+            &"zz".repeat(32),
+            " 111111111111111111111111111111111111111111111111111111111111111",
+        ];
+
+        for invalid in invalid_digests {
+            let record = EffectLedgerTransitionRecord {
+                fence: 2,
+                from_state: EffectLedgerState::Execute,
+                inner_probe_digest: Some(invalid.to_owned()),
+                operation_id: op_id.clone(),
+                reason: None,
+                receipt_digest: Some(receipt_digest.clone()),
+                schema_version: EFFECT_LEDGER_SCHEMA_VERSION.to_owned(),
+                to_state: EffectLedgerState::Commit,
+            };
+            let err = record
+                .validate()
+                .expect_err("inner_probe_digest malformado deve ser rejeitado fail-closed");
+            assert!(
+                matches!(
+                    err,
+                    EffectLedgerError::InvalidField {
+                        field: "inner_probe_digest",
+                        ..
+                    }
+                ),
+                "esperado InvalidField para inner_probe_digest, recebido: {err:?}"
+            );
+
+            let raw_json = format!(
+                r#"{{"fence":2,"from_state":"Execute","inner_probe_digest":{},"operation_id":"{}","reason":null,"receipt_digest":"{}","schema_version":"{}","to_state":"Commit"}}"#,
+                serde_json::to_string(invalid).expect("string JSON válida"),
+                op_id,
+                receipt_digest,
+                EFFECT_LEDGER_SCHEMA_VERSION,
+            );
+            let parsed_err = parse_effect_ledger_transition_json(&raw_json)
+                .expect_err("JSON com inner_probe_digest inválido deve ser rejeitado fail-closed");
+            assert!(matches!(
+                parsed_err,
+                EffectLedgerError::InvalidField {
+                    field: "inner_probe_digest",
+                    ..
+                }
+            ));
+        }
+
+        // Quando require_inner_probing=true, Commit sem inner_probe_digest deve falhar fail-closed.
+        let commit_without_probe = EffectLedgerTransitionRecord::new(
+            op_id,
+            EffectLedgerState::Execute,
+            EffectLedgerState::Commit,
+            2,
+            Some(receipt_digest),
+            None,
+        )
+        .expect("Commit legado sem require_inner_probing continua válido");
+        let missing_err = commit_without_probe
+            .validate_with_inner_probing(true)
+            .expect_err("Commit sem inner_probe_digest deve falhar sob require_inner_probing=true");
+        assert!(matches!(
+            missing_err,
+            EffectLedgerError::InvalidField {
+                field: "inner_probe_digest",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn valid_inner_probe_digest_serializes_in_canonical_lexicographical_order() {
+        let op_id = "11".repeat(32);
+        let receipt_digest = "aa".repeat(32);
+        let probe_digest = "bb".repeat(32);
+
+        let record = EffectLedgerTransitionRecord::new(
+            op_id.clone(),
+            EffectLedgerState::Execute,
+            EffectLedgerState::Commit,
+            2,
+            Some(receipt_digest.clone()),
+            None,
+        )
+        .expect("Commit base válido")
+        .with_inner_probe_digest(probe_digest.clone())
+        .expect("inner_probe_digest válido");
+
+        record
+            .validate_with_inner_probing(true)
+            .expect("Commit com inner_probe_digest válido deve ser aprovado sob INT-G1");
+
+        let canonical = record
+            .to_canonical_json()
+            .expect("serialização canônica com inner_probe_digest");
+        let expected_json = format!(
+            r#"{{"fence":2,"from_state":"Execute","inner_probe_digest":"{probe_digest}","operation_id":"{op_id}","reason":null,"receipt_digest":"{receipt_digest}","schema_version":"arkhe.effect-ledger.v1","to_state":"Commit"}}"#
+        );
+        assert_eq!(canonical, expected_json);
+
+        let roundtrip = parse_effect_ledger_transition_json(&canonical)
+            .expect("roundtrip JSON com inner_probe_digest");
+        assert_eq!(roundtrip, record);
     }
 }
