@@ -619,6 +619,7 @@ test('readPemFileDraft rejeita arquivo vazio ou acima de 64 KiB sem invocar file
     sizeBytes: MAX_REPRESENTATION_CERT_PEM_BYTES,
     pem: validPem,
   });
+  assert.equal(validatePemChainDraft({ leaf: validDraft, intermediates: [] }).ready, true);
 
   // Falha de leitura em file.text() retorna pem vazio sem lançar exceção.
   const failedReadDraft = await readPemFileDraft({
@@ -638,6 +639,7 @@ test('readPemFileDraft rejeita arquivo vazio ou acima de 64 KiB sem invocar file
   assert.equal(formatRepresentationError('   '), REPRESENTATION_ERROR_FALLBACK);
   assert.equal(formatRepresentationError(null), REPRESENTATION_ERROR_FALLBACK);
   assert.equal(formatRepresentationError(undefined), REPRESENTATION_ERROR_FALLBACK);
+  assert.equal(formatRepresentationError({ message: 'nao-error' }), REPRESENTATION_ERROR_FALLBACK);
   assert.equal(formatRepresentationError({ code: 500 }), REPRESENTATION_ERROR_FALLBACK);
 
   // Verificação de consumidor em enterprise-representation.tsx.
@@ -672,8 +674,8 @@ test('readPemFileDraft rejeita arquivo vazio ou acima de 64 KiB sem invocar file
   );
   assert.doesNotMatch(
     representationSource,
-    /intermediateFiles\.map\(readPemFileDraft\)/,
-    'intermediateFiles.map não deve passar o índice do array como maxBytes para readPemFileDraft',
+    /\.map\(readPemFileDraft\)/,
+    'map não deve passar o índice do array como maxBytes para readPemFileDraft',
   );
 
   const recordStart = representationSource.indexOf('async function record()');
