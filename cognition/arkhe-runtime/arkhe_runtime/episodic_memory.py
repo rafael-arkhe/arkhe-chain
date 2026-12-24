@@ -448,7 +448,15 @@ def _parse_int_hex(value: Any) -> int | None:
 
 
 def _normalize_for_triage(value: str) -> str:
-    """Normaliza Unicode (NFKC) e remove caracteres invisíveis/controle antes da triagem C3."""
+    """Normaliza texto antes da triagem C3 sob contrato adversarial explícito.
+
+    Contrato de normalização:
+    1. Remove caracteres de controle/formato (`Cf`/`Cc`, preservando `\\r`/`\\n`/`\\t` como espaço)
+       e fillers invisíveis não-`Cf`/`Cc` (`U+3164`, `U+2800`, `U+115F..U+1160`, `U+17B4..U+17B5`,
+       `U+180E`, `U+FFA0`, `U+FE00..U+FE0F`, `U+E0000..U+E01EF`) **antes e após** `NFKC`.
+    2. Aplica dobramento de homóglifos cirílicos e gregos (UTS #39) para ASCII latino.
+    3. Colapsa espaços em branco, remove bordas e converte para minúsculas.
+    """
     normalized = unicodedata.normalize("NFKC", value)
     cleaned = "".join(
         " " if ch in ("\r", "\n", "\t") else ch
