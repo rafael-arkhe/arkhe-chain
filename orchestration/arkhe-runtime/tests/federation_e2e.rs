@@ -790,6 +790,12 @@ async fn spawn_mesh_with_options(
         });
     }
 
+    let local_workload = arkhe_federation_proto::WorkloadIdentityBinding {
+        workload_id: "arkhe-runtime:runtime-e2e-1".into(),
+        binary_sha256: vec![0xa1u8; 32],
+        trusted_base_manifest_digest: vec![0xb2u8; 32],
+        compiler_version: "rustc-1.100.1".into(),
+    };
     let cfg = FederationConfig {
         instance_id: "runtime-e2e-1".into(),
         region_id: "us-east-1".into(),
@@ -809,6 +815,8 @@ async fn spawn_mesh_with_options(
         seam_s7: None,
         fleet_ood_reporter: None,
         cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
+        local_workload_identity: Some(local_workload.clone()),
+        trusted_workloads: vec![local_workload],
     };
     (cfg, gateway_key, cog_key, ver_keys, rt_key, cog_addr)
 }
@@ -1458,6 +1466,8 @@ async fn multiprocess_cross_repo_binaries_e2e() {
         seam_s7: None,
         fleet_ood_reporter: None,
         cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
+        local_workload_identity: None,
+        trusted_workloads: Vec::new(),
     };
 
     let coordinator = FederationCoordinator::try_new(cfg).unwrap();
@@ -1810,6 +1820,8 @@ async fn multi_hub_quorum_rejects_divergent_hub_and_propagates_network_quarantin
         seam_s7: None,
         fleet_ood_reporter: None,
         cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
+        local_workload_identity: None,
+        trusted_workloads: Vec::new(),
     };
     assert!(FederationCoordinator::try_new(bad_cfg.clone()).is_err());
     bad_cfg.quorum_k = 4;
@@ -1840,6 +1852,8 @@ async fn multi_hub_quorum_rejects_divergent_hub_and_propagates_network_quarantin
         seam_s7: None,
         fleet_ood_reporter: None,
         cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
+        local_workload_identity: None,
+        trusted_workloads: Vec::new(),
     };
     let coordinator = Arc::new(FederationCoordinator::try_new(cfg).unwrap());
     let gate = test_gate();
@@ -2521,6 +2535,8 @@ async fn federated_work_hedges_slow_cognition_and_fans_out_quorum_over_warm_chan
         seam_s7: None,
         fleet_ood_reporter: None,
         cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
+        local_workload_identity: None,
+        trusted_workloads: Vec::new(),
     };
     let coordinator = FederationCoordinator::try_new(cfg)
         .unwrap()
@@ -3420,6 +3436,8 @@ async fn federated_work_reaches_quorum_concurrently_despite_stalled_hub() {
         seam_s7: None,
         fleet_ood_reporter: None,
         cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
+        local_workload_identity: None,
+        trusted_workloads: Vec::new(),
     };
 
     let coordinator = FederationCoordinator::try_new(cfg).unwrap();
@@ -3666,6 +3684,8 @@ async fn federated_work_reuses_mtls_channels_across_requests() {
         seam_s7: None,
         fleet_ood_reporter: None,
         cascade_revocation_sla_ms: arkhe_runtime::federation::DEFAULT_CASCADE_REVOCATION_SLA_MS,
+        local_workload_identity: None,
+        trusted_workloads: Vec::new(),
     };
 
     let coordinator = FederationCoordinator::try_new(cfg).unwrap();
@@ -5243,10 +5263,25 @@ async fn test_production_coordinator_wires_fleet_ood_demotion_reporter_from_env(
         "ARKHE_FLEET_OOD_POLICY_ID",
         "ARKHE_FLEET_OOD_CONNECT_TIMEOUT_MS",
         "ARKHE_FLEET_OOD_REQUEST_TIMEOUT_MS",
+        "ARKHE_FEDERATION_WORKLOAD_IDENTITY_JSON",
+        "ARKHE_FEDERATION_WORKLOAD_IDENTITY_FILE",
+        "ARKHE_FEDERATION_TRUSTED_WORKLOADS_JSON",
+        "ARKHE_FEDERATION_TRUSTED_WORKLOADS_FILE",
     ];
     let _env_guard = EnvGuard::new(ENV_KEYS);
 
     let instance_id = "runtime-prod-ood-node-1";
+    let workload_json = format!(
+        r#"{{"workload_id":"arkhe-runtime:{instance_id}","binary_sha256":"{}","trusted_base_manifest_digest":"{}","compiler_version":"rustc-1.100.1"}}"#,
+        hex::encode([0x41u8; 32]),
+        hex::encode([0x42u8; 32]),
+    );
+    let trusted_workloads_json = format!("[{workload_json}]");
+    std::env::set_var("ARKHE_FEDERATION_WORKLOAD_IDENTITY_JSON", &workload_json);
+    std::env::set_var(
+        "ARKHE_FEDERATION_TRUSTED_WORKLOADS_JSON",
+        &trusted_workloads_json,
+    );
     let registry_address = "0x00000000000000000000000000000000000000a8";
     let reporter_sender = "0x00000000000000000000000000000000000000bb";
     let policy_id = keccak256_bytes(b"arkhe-prod-fleet-ood-policy-v1");
