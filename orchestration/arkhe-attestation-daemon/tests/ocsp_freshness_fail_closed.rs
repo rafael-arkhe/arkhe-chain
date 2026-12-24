@@ -122,6 +122,8 @@ fn build_request_with_ocsp(
         now_epoch: Some(now_epoch),
         ocsp_freshness_envelope,
         model_attestation: None,
+        compute_metering_receipt: None,
+        fab_concentration_snapshot: None,
     }
 }
 

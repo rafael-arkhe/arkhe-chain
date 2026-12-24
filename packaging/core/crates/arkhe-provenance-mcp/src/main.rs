@@ -1,7 +1,7 @@
 use arkhe_core::WorkloadIdentity;
 use arkhe_flow::{read_json, sha256_hex, AnchorCheckpoint, AnchorInclusionProof, Receipt, Trust};
 use arkhe_provenance_mcp::{
-    connect_if_configured, judge, router_with, runtime_client_from_env, serve_stdio_async,
+    connect_if_configured, judge, runtime_client_from_env, serve_stdio_async, try_router_with,
     verify_zkagent_bundle, AppState, TenantRosters, VerifyRequest, ZkAgentBundle,
     ZkAgentVerifyRequest,
 };
@@ -887,22 +887,24 @@ async fn main() -> anyhow::Result<()> {
             );
             let pricing_boot_config = match std::env::var("ARKHE_PRICING_BOOT_CONFIG") {
                 Ok(path) if !path.trim().is_empty() => {
-                    let raw = std::fs::read(path.trim()).map_err(|err| {
+                    let raw = std::fs::read(std::path::Path::new(path.trim())).map_err(|err| {
                         anyhow::anyhow!(
-                            "FAIL_CLOSED: falha ao ler ARKHE_PRICING_BOOT_CONFIG ({path}): {err}"
+                            "FAIL_CLOSED: falha ao ler ARKHE_PRICING_BOOT_CONFIG '{}': {err}",
+                            path.trim()
                         )
                     })?;
                     let parsed: arkhe_platform::PricingBootConfig = serde_json::from_slice(&raw)
                         .map_err(|err| {
                             anyhow::anyhow!(
-                                "FAIL_CLOSED: ARKHE_PRICING_BOOT_CONFIG JSON inválido: {err}"
+                                "FAIL_CLOSED: ARKHE_PRICING_BOOT_CONFIG JSON inválido '{}': {err}",
+                                path.trim()
                             )
                         })?;
                     Some(parsed)
                 }
                 _ => None,
             };
-            let mut app_state = AppState {
+            let app_state = AppState {
                 pool,
                 platform,
                 caller_auth,
@@ -925,24 +927,20 @@ async fn main() -> anyhow::Result<()> {
                     quota_alerts,
                     alert_email_relay_url,
                     billing_ledger,
-                    pricing_boot_config: None,
+                    pricing_boot_config,
                     enforce_billing_status,
                     api_keys,
                     metrics: std::sync::Arc::clone(&metrics),
                 },
             };
-            if let Some(cfg) = pricing_boot_config {
-                app_state = app_state
-                    .with_pricing_boot_config(cfg, chrono::Utc::now())
-                    .map_err(|err| {
-                        anyhow::anyhow!(
-                            "falha na validação de boot de pricing/flags (ARKHE_PRICING_BOOT_CONFIG): {err}"
-                        )
-                    })?;
-            }
+            let app_router = try_router_with(app_state).map_err(|err| {
+                anyhow::anyhow!(
+                    "FAIL_CLOSED: falha de governança de pricing/flags no boot (M-S21): {err}"
+                )
+            })?;
             let listener = tokio::net::TcpListener::bind(&bind).await?;
             tracing::info!(%bind, postgres, seats, auth, rosters, "verification endpoint listening");
-            axum::serve(listener, router_with(app_state))
+            axum::serve(listener, app_router)
                 .with_graceful_shutdown(arkhe_platform::telemetry::shutdown_signal())
                 .await?;
             let shutdown_report = supervisor.shutdown().await;

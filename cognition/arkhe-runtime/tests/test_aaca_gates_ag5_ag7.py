@@ -15,6 +15,15 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from arkhe_runtime.aaca_calibration_conformal import (
+    ConformalMethod,
+    ConformalShiftSpec,
+    EceBinningSpec,
+    NonconformityMode,
+    ShiftKind,
+    evaluate_conformal_shift,
+    evaluate_ece,
+)
 from arkhe_runtime.aaca_gates_ag5_ag7 import (
     AacaAlgorithmId,
     AacaFamilyId,
@@ -38,7 +47,6 @@ from arkhe_runtime.aaca_gates_ag5_ag7 import (
     UnsupervisedPipelineDescriptor,
     _build_verdict,
     _canonical_digest,
-    compute_ece_and_conformal_shift,
     evaluate_hmm_identifiability_near_iid,
     evaluate_nystrom_decision_preservation,
     evaluate_svm_adversarial_robustness,
@@ -175,19 +183,30 @@ def test_ag5_tree_shift_calibration() -> None:
     assert verdict_a11_fail.approved is False
     assert verdict_a11_fail.status is AacaGateStatus.REJECTED_LABEL_NOISE_COLLAPSE
 
-    # 4. A12 (XGBoost, AACA-I11): calibração ECE + cobertura conformal sob shift
+    # 4. A12 (XGBoost, AACA-I11): calibração ECE + cobertura conformal sob shift via motor canônico
     cal_probs = rng.uniform(0.05, 0.95, size=200)
     cal_y = (rng.uniform(0.0, 1.0, size=200) < cal_probs).astype(int)
     shift_probs_good = rng.uniform(0.05, 0.95, size=200)
     shift_y_good = (rng.uniform(0.0, 1.0, size=200) < shift_probs_good).astype(int)
 
-    good_report = compute_ece_and_conformal_shift(
-        cal_probs,
-        cal_y,
-        shift_probs_good,
-        shift_y_good,
-        alpha=0.10,
-        shift_magnitude=0.15,
+    good_ece = evaluate_ece(
+        confidences=[float(p) for p in shift_probs_good],
+        outcomes=[bool(y) for y in shift_y_good],
+        spec=EceBinningSpec(num_bins=10, max_ece=0.12),
+        family=AacaFamilyId.F3_TREES_ENSEMBLES,
+    )
+    good_conformal = evaluate_conformal_shift(
+        calibration_scores=[abs(float(p) - float(y)) for p, y in zip(cal_probs, cal_y)],
+        eval_scores=[abs(float(p) - float(y)) for p, y in zip(shift_probs_good, shift_y_good)],
+        spec=ConformalShiftSpec(
+            method=ConformalMethod.SPLIT,
+            alpha=0.10,
+            coverage_margin=0.05,
+            shift_kind=ShiftKind.COVARIATE_SHIFT,
+        ),
+        baseline_scores=[abs(float(p) - float(y)) for p, y in zip(cal_probs, cal_y)],
+        family=AacaFamilyId.F3_TREES_ENSEMBLES,
+        nonconformity_mode=NonconformityMode.PROBABILITY_RESIDUAL,
     )
     card_a12 = _make_card(
         AacaAlgorithmId.A12_XGBOOST,
@@ -195,22 +214,39 @@ def test_ag5_tree_shift_calibration() -> None:
         AacaGateId.AG5,
         mechanism_removed="xgboost_conformal_shift_calibration",
     )
-    verdict_a12_ok = gate.evaluate(card_a12, Ag5TreeEvidence(ece_conformal_shift=good_report))
+    verdict_a12_ok = gate.evaluate(
+        card_a12,
+        Ag5TreeEvidence(ece_report=good_ece, conformal_report=good_conformal),
+    )
     assert verdict_a12_ok.approved is True
     assert "AACA-I11" in verdict_a12_ok.invariants_checked
 
     # Erosão severa de calibração/cobertura sob shift -> REJECTED_COVERAGE_EROSION
     shift_probs_bad = np.full(200, 0.95)
     shift_y_bad = np.zeros(200, dtype=int)
-    bad_report = compute_ece_and_conformal_shift(
-        cal_probs,
-        cal_y,
-        shift_probs_bad,
-        shift_y_bad,
-        alpha=0.10,
-        shift_magnitude=0.85,
+    bad_ece = evaluate_ece(
+        confidences=[float(p) for p in shift_probs_bad],
+        outcomes=[bool(y) for y in shift_y_bad],
+        spec=EceBinningSpec(num_bins=10, max_ece=0.12),
+        family=AacaFamilyId.F3_TREES_ENSEMBLES,
     )
-    verdict_a12_fail = gate.evaluate(card_a12, Ag5TreeEvidence(ece_conformal_shift=bad_report))
+    bad_conformal = evaluate_conformal_shift(
+        calibration_scores=[abs(float(p) - float(y)) for p, y in zip(cal_probs, cal_y)],
+        eval_scores=[abs(float(p) - float(y)) for p, y in zip(shift_probs_bad, shift_y_bad)],
+        spec=ConformalShiftSpec(
+            method=ConformalMethod.SPLIT,
+            alpha=0.10,
+            coverage_margin=0.05,
+            shift_kind=ShiftKind.COVARIATE_SHIFT,
+        ),
+        baseline_scores=[abs(float(p) - float(y)) for p, y in zip(cal_probs, cal_y)],
+        family=AacaFamilyId.F3_TREES_ENSEMBLES,
+        nonconformity_mode=NonconformityMode.PROBABILITY_RESIDUAL,
+    )
+    verdict_a12_fail = gate.evaluate(
+        card_a12,
+        Ag5TreeEvidence(ece_report=bad_ece, conformal_report=bad_conformal),
+    )
     assert verdict_a12_fail.approved is False
     assert verdict_a12_fail.status is AacaGateStatus.REJECTED_COVERAGE_EROSION
     assert verdict_a12_fail.epistemic_state is EpistemicState.NOT_DEMONSTRATED
@@ -736,3 +772,170 @@ def test_ag5_ag7_canonical_digest_rejects_untyped_objects_fail_closed() -> None:
     assert verdict_no_mech.approved is False
     assert verdict_no_mech.status is AacaGateStatus.REJECTED_UNTESTED_MECHANISM
     assert verdict_no_mech.epistemic_state is EpistemicState.NOT_DEMONSTRATED
+
+
+def test_ag7_f5_unsupervised_ece_and_conformal_shift_fail_closed() -> None:
+    """Família F5 (A13–A16): validação canônica de ECE + conformal latente/OOD sob shift em A-G7."""
+    gate = GateAG7UnsupervisedLatent(require_calibration_conformal=True)
+    ident_ok = IdentifiabilityTestSpec(
+        method="latent_ood_identifiability_check",
+        statistic=0.91,
+        threshold=0.60,
+        passed=True,
+        near_iid_distance=0.65,
+    )
+    ece_ok = evaluate_ece(
+        confidences=[0.80] * 40,
+        outcomes=[True] * 32 + [False] * 8,
+        spec=EceBinningSpec(num_bins=10, max_ece=0.10),
+        family=AacaFamilyId.F5_UNSUPERVISED_LATENT,
+    )
+    conformal_ok = evaluate_conformal_shift(
+        calibration_scores=[0.10 + 0.01 * (i % 15) for i in range(40)],
+        eval_scores=[0.11 + 0.01 * (i % 15) for i in range(40)],
+        spec=ConformalShiftSpec(
+            method=ConformalMethod.SPLIT,
+            alpha=0.10,
+            coverage_margin=0.05,
+            shift_kind=ShiftKind.COVARIATE_SHIFT,
+        ),
+        baseline_scores=[0.10 + 0.01 * (i % 15) for i in range(40)],
+        family=AacaFamilyId.F5_UNSUPERVISED_LATENT,
+        nonconformity_mode=NonconformityMode.LATENT_OOD_SCORE,
+    )
+    assert conformal_ok.passed is True
+    assert conformal_ok.family is AacaFamilyId.F5_UNSUPERVISED_LATENT
+    assert conformal_ok.nonconformity_mode is NonconformityMode.LATENT_OOD_SCORE
+
+    conformal_eroded = evaluate_conformal_shift(
+        calibration_scores=[0.10 + 0.01 * (i % 10) for i in range(40)],
+        eval_scores=[0.85 + 0.02 * (i % 10) for i in range(40)],
+        spec=ConformalShiftSpec(
+            method=ConformalMethod.SPLIT,
+            alpha=0.10,
+            coverage_margin=0.05,
+            shift_kind=ShiftKind.COVARIATE_SHIFT,
+        ),
+        baseline_scores=[0.10 + 0.01 * (i % 10) for i in range(40)],
+        family=AacaFamilyId.F5_UNSUPERVISED_LATENT,
+        nonconformity_mode=NonconformityMode.LATENT_OOD_SCORE,
+    )
+    assert conformal_eroded.passed is False
+
+    f5_cases: list[tuple[AacaAlgorithmId, Ag7UnsupervisedEvidence, Ag7UnsupervisedEvidence]] = [
+        (
+            AacaAlgorithmId.A13_KMEANS,
+            Ag7UnsupervisedEvidence(
+                identifiability_test=ident_ok,
+                kmeans_dimension=24,
+                kmeans_n_restarts=8,
+                kmeans_hartigan_applied=True,
+                kmeans_single_restart_inertia=120.0,
+                kmeans_hartigan_inertia=105.0,
+                ece_report=ece_ok,
+                conformal_report=conformal_ok,
+            ),
+            Ag7UnsupervisedEvidence(
+                identifiability_test=ident_ok,
+                kmeans_dimension=24,
+                kmeans_n_restarts=8,
+                kmeans_hartigan_applied=True,
+                kmeans_single_restart_inertia=120.0,
+                kmeans_hartigan_inertia=105.0,
+                ece_report=ece_ok,
+                conformal_report=conformal_eroded,
+            ),
+        ),
+        (
+            AacaAlgorithmId.A14_GMM,
+            Ag7UnsupervisedEvidence(
+                identifiability_test=ident_ok,
+                gmm_reg_covar=1e-3,
+                gmm_min_eigenvalue=1e-3,
+                gmm_max_condition_number=500.0,
+                ece_report=ece_ok,
+                conformal_report=conformal_ok,
+            ),
+            Ag7UnsupervisedEvidence(
+                identifiability_test=ident_ok,
+                gmm_reg_covar=1e-3,
+                gmm_min_eigenvalue=1e-3,
+                gmm_max_condition_number=500.0,
+                ece_report=ece_ok,
+                conformal_report=conformal_eroded,
+            ),
+        ),
+        (
+            AacaAlgorithmId.A15_PCA,
+            Ag7UnsupervisedEvidence(
+                identifiability_test=ident_ok,
+                pca_outlier_diagnostic_applied=True,
+                pca_subspace_angle_sin=0.04,
+                ece_report=ece_ok,
+                conformal_report=conformal_ok,
+            ),
+            Ag7UnsupervisedEvidence(
+                identifiability_test=ident_ok,
+                pca_outlier_diagnostic_applied=True,
+                pca_subspace_angle_sin=0.04,
+                ece_report=ece_ok,
+                conformal_report=conformal_eroded,
+            ),
+        ),
+        (
+            AacaAlgorithmId.A16_HMM,
+            Ag7UnsupervisedEvidence(
+                identifiability_test=ident_ok,
+                hmm_iid_boundary_distance=0.65,
+                hmm_min_emission_separation=3.0,
+                ece_report=ece_ok,
+                conformal_report=conformal_ok,
+            ),
+            Ag7UnsupervisedEvidence(
+                identifiability_test=ident_ok,
+                hmm_iid_boundary_distance=0.65,
+                hmm_min_emission_separation=3.0,
+                ece_report=ece_ok,
+                conformal_report=conformal_eroded,
+            ),
+        ),
+    ]
+
+    for alg_id, ok_ev, eroded_ev in f5_cases:
+        card = _make_card(
+            alg_id,
+            AacaFamilyId.F5_UNSUPERVISED_LATENT,
+            AacaGateId.AG7,
+            mechanism_removed="f5_latent_ood_conformal_shift_guard",
+        )
+        v_ok = gate.evaluate(card, ok_ev)
+        assert v_ok.approved is True
+        assert v_ok.status is AacaGateStatus.APPROVED
+        assert v_ok.epistemic_state is EpistemicState.EMPIRICALLY_VALIDATED
+        assert "AACA-I11" in v_ok.invariants_checked
+
+        v_eroded = gate.evaluate(card, eroded_ev)
+        assert v_eroded.approved is False
+        assert v_eroded.status is AacaGateStatus.REJECTED_COVERAGE_EROSION
+        assert v_eroded.epistemic_state is EpistemicState.NOT_DEMONSTRATED
+        assert "AACA-I11" in v_eroded.invariants_checked
+
+    # Sem evidência de calibração/conformal quando exigida -> fail-closed REJECTED_COVERAGE_EROSION
+    card_a13 = _make_card(
+        AacaAlgorithmId.A13_KMEANS,
+        AacaFamilyId.F5_UNSUPERVISED_LATENT,
+        AacaGateId.AG7,
+    )
+    v_missing = gate.evaluate(
+        card_a13,
+        Ag7UnsupervisedEvidence(
+            identifiability_test=ident_ok,
+            kmeans_dimension=24,
+            kmeans_n_restarts=8,
+            kmeans_hartigan_applied=True,
+            kmeans_single_restart_inertia=120.0,
+            kmeans_hartigan_inertia=105.0,
+        ),
+    )
+    assert v_missing.approved is False
+    assert v_missing.status is AacaGateStatus.REJECTED_COVERAGE_EROSION

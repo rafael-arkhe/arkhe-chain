@@ -1900,11 +1900,26 @@ def test_benchmark_bpe_fertility_spec_passes_pretraining_promotion_gate(tmp_path
             ),
             tokenizer=tok_spec,
         )
+        from arkhe_runtime.experiment_contract import GeneralizationHypothesis
+
+        gen_hyp = GeneralizationHypothesis(
+            hypothesis_id="hyp-bpe-bench-001",
+            experiment_id=base_manifest.experiment_id,
+            architecture_family="transformer",
+            margin_bound=0.25,
+            norm_bound=12.0,
+            manifold_geometry="periodic_fourier_torus",
+            manifold_intrinsic_dim=4,
+            min_grokking_eval_accuracy=0.90,
+            max_ood_degradation=0.10,
+            preregistered_at=1_760_000_000,
+        )
         manifest = replace(
             base_manifest,
             is_pretraining=True,
             pretraining_data_contract=data_contract,
             pretraining_arch_contract=measured_arch_contract,
+            generalization_hypothesis=gen_hyp,
         )
         try:
             contract_digest = data_contract.canonical_digest()
@@ -1947,6 +1962,8 @@ def test_benchmark_bpe_fertility_spec_passes_pretraining_promotion_gate(tmp_path
             permutation_composition_status="OUT_OF_CLASS",
             permutation_composition_digest=HEX_C,
             negative_boundary_digest=HEX_D,
+            generalization_hypothesis_digest=gen_hyp.canonical_digest(),
+            generalization_gate_passed=True,
             global_agi_validated=False,
         )
         gate = PretrainingPromotionGate(min_external_replications=1)

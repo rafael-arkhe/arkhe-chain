@@ -81,6 +81,7 @@ from arkhe_runtime.experiment_contract import (
     ExperimentManifest,
     ForecastRecord,
     FrozenBpeTokenizerSpec,
+    GeneralizationHypothesis,
     MinHashLshConfig,
     ModelIdentity,
     OperationalLimits,
@@ -492,6 +493,7 @@ def _make_full_f1_to_f5_fixture():
         root_policy=root_policy,
         key_registry=internal_registry,
         active_manifests={manifest.experiment_id: manifest},
+        enforce_trajectory_safety=False,
     )
     request = OperationalActionRequest(
         operation_id=_hex64("6"),
@@ -1232,6 +1234,8 @@ def test_promotion_gate_blocks_cross_entropy_only_claim_and_keeps_global_agi_fal
         permutation_composition_status="OUT_OF_CLASS",
         permutation_composition_digest=_hex64("c"),
         negative_boundary_digest=_hex64("d"),
+        generalization_hypothesis_digest=_hex64("c"),
+        generalization_gate_passed=True,
         global_agi_validated=False,
     )
     dec_wrong_weights = gate.evaluate(
@@ -1380,23 +1384,38 @@ def test_promotion_gate_rejects_unmeasured_mup_and_contaminated_or_missing_shard
         numeric_precision=prec_spec,
     )
 
+    default_gen_hyp = GeneralizationHypothesis(
+        hypothesis_id="hyp-f6-mup-001",
+        experiment_id=fx["manifest"].experiment_id,
+        architecture_family="transformer",
+        margin_bound=0.25,
+        norm_bound=12.0,
+        manifold_geometry="periodic_fourier_torus",
+        manifold_intrinsic_dim=4,
+        min_grokking_eval_accuracy=0.90,
+        max_ood_degradation=0.10,
+        preregistered_at=NOW - 200,
+    )
     manifest_synthetic_mup = replace(
         fx["manifest"],
         is_pretraining=True,
         pretraining_data_contract=data_contract,
         pretraining_arch_contract=synthetic_arch_contract,
+        generalization_hypothesis=default_gen_hyp,
     )
     manifest_missing_arch = replace(
         fx["manifest"],
         is_pretraining=True,
         pretraining_data_contract=data_contract,
         pretraining_arch_contract=None,
+        generalization_hypothesis=default_gen_hyp,
     )
     manifest_measured_mup = replace(
         fx["manifest"],
         is_pretraining=True,
         pretraining_data_contract=data_contract,
         pretraining_arch_contract=measured_arch_contract,
+        generalization_hypothesis=default_gen_hyp,
     )
 
     def _build_shard_report(
@@ -1479,6 +1498,8 @@ def test_promotion_gate_rejects_unmeasured_mup_and_contaminated_or_missing_shard
             permutation_composition_status="OUT_OF_CLASS",
             permutation_composition_digest=_hex64("c"),
             negative_boundary_digest=_hex64("d"),
+            generalization_hypothesis_digest=default_gen_hyp.canonical_digest(),
+            generalization_gate_passed=True,
             global_agi_validated=False,
         )
 
@@ -1951,11 +1972,24 @@ def test_pretraining_promotion_gate_rejects_self_declared_tokenizer_fertility():
 
     # 3. Controle positivo: FrozenBpeTokenizerSpec construído via from_measured_report() -> aprovado
     measured_contract = _build_data_contract(measured_tokenizer)
+    measured_gen_hyp = GeneralizationHypothesis(
+        hypothesis_id="hyp-f6-tok-measured-001",
+        experiment_id=fx["manifest"].experiment_id,
+        architecture_family="transformer",
+        margin_bound=0.25,
+        norm_bound=12.0,
+        manifold_geometry="periodic_fourier_torus",
+        manifold_intrinsic_dim=4,
+        min_grokking_eval_accuracy=0.90,
+        max_ood_degradation=0.10,
+        preregistered_at=NOW - 200,
+    )
     manifest_measured = replace(
         fx["manifest"],
         is_pretraining=True,
         pretraining_data_contract=measured_contract,
         pretraining_arch_contract=measured_arch_contract,
+        generalization_hypothesis=measured_gen_hyp,
     )
     shard_report_measured = _build_clean_shard_report(measured_contract)
     forecast_measured = ForecastRecord(
@@ -1988,6 +2022,8 @@ def test_pretraining_promotion_gate_rejects_self_declared_tokenizer_fertility():
         permutation_composition_status="OUT_OF_CLASS",
         permutation_composition_digest=_hex64("c"),
         negative_boundary_digest=_hex64("d"),
+        generalization_hypothesis_digest=measured_gen_hyp.canonical_digest(),
+        generalization_gate_passed=True,
         global_agi_validated=False,
     )
     dec_measured = gate.enforce(
@@ -3044,6 +3080,8 @@ def test_pretraining_promotion_gate_separates_cross_cpu_numeric_tolerance_from_e
         permutation_composition_status="OUT_OF_CLASS",
         permutation_composition_digest=_hex64("c"),
         negative_boundary_digest=_hex64("d"),
+        generalization_hypothesis_digest=_hex64("c"),
+        generalization_gate_passed=True,
         global_agi_validated=False,
     )
     bundle_pos_zero = replace(
@@ -3978,6 +4016,8 @@ def test_pretraining_promotion_gate_rejects_unverified_epistemic_state():
         permutation_composition_status="OUT_OF_CLASS",
         permutation_composition_digest=_hex64("c"),
         negative_boundary_digest=_hex64("d"),
+        generalization_hypothesis_digest=_hex64("c"),
+        generalization_gate_passed=True,
         global_agi_validated=False,
     )
 
@@ -4869,8 +4909,21 @@ def test_pretraining_promotion_rejects_missing_or_disguised_hybrid_expressivity_
 
     gate = PretrainingPromotionGate(min_external_replications=1)
 
+    arch_gen_hyp = GeneralizationHypothesis(
+        hypothesis_id="hyp-arch-g1-001",
+        experiment_id=fx["manifest"].experiment_id,
+        architecture_family="transformer",
+        margin_bound=0.25,
+        norm_bound=12.0,
+        manifold_geometry="periodic_fourier_torus",
+        manifold_intrinsic_dim=4,
+        min_grokking_eval_accuracy=0.90,
+        max_ood_degradation=0.10,
+        preregistered_at=NOW - 200,
+    )
+    fx_manifest_with_hyp = replace(fx["manifest"], generalization_hypothesis=arch_gen_hyp)
     valid_bundle = PretrainingPromotionBundle(
-        f1_experiment_hash=fx["manifest"].artifact_digest(),
+        f1_experiment_hash=fx_manifest_with_hyp.artifact_digest(),
         isoflop_forecast_id=f4_forecast.forecast_id,
         f2_independent_eval_digest=fx["f2_verdict"].measurement.digest(),
         f6_assurance_verdict=f6_decision.status,
@@ -4889,6 +4942,8 @@ def test_pretraining_promotion_rejects_missing_or_disguised_hybrid_expressivity_
         permutation_composition_status="OUT_OF_CLASS",
         permutation_composition_digest=_hex64("c"),
         negative_boundary_digest=_hex64("d"),
+        generalization_hypothesis_digest=arch_gen_hyp.canonical_digest(),
+        generalization_gate_passed=True,
         global_agi_validated=False,
     )
 
@@ -5065,7 +5120,7 @@ def test_pretraining_promotion_rejects_missing_or_disguised_hybrid_expressivity_
         signature_ref="sig:ed25519:h5-v2-arch-g1",
     )
     gate_kwargs = {
-        "f1_manifest": fx["manifest"],
+        "f1_manifest": fx_manifest_with_hyp,
         "f2_verdict": fx["f2_verdict"],
         "f4_forecast": f4_forecast,
         "f6_decision": f6_decision,
@@ -5159,7 +5214,7 @@ def test_pretraining_promotion_rejects_missing_or_disguised_hybrid_expressivity_
     dec_hybrid_ok = gate.enforce(
         explicit_hybrid_bundle,
         expected_weights_sha256=weights_sha256,
-        f1_manifest=fx["manifest"],
+        f1_manifest=fx_manifest_with_hyp,
         f2_verdict=fx["f2_verdict"],
         f4_forecast=f4_forecast,
         f6_decision=f6_decision,
@@ -5286,8 +5341,31 @@ def test_pretraining_promotion_gate_blocks_s5_failure_without_out_of_class_and_m
     )
     assert neg_report.report_digest == neg_report.compute_digest()
 
+    from arkhe_runtime.agi_eval_protocol import GeneralizationGateReport
+
+    arch_g2_gen_hyp = GeneralizationHypothesis(
+        hypothesis_id="hyp-arch-g2-s5-001",
+        experiment_id=fx["manifest"].experiment_id,
+        architecture_family="transformer",
+        margin_bound=0.25,
+        norm_bound=12.0,
+        manifold_geometry="periodic_fourier_torus",
+        manifold_intrinsic_dim=4,
+        min_grokking_eval_accuracy=0.90,
+        max_ood_degradation=0.10,
+        preregistered_at=NOW - 200,
+    )
+    fx_manifest_with_hyp = replace(fx["manifest"], generalization_hypothesis=arch_g2_gen_hyp)
+    arch_g2_gen_report = GeneralizationGateReport(
+        gen_g1_hypothesis_preregistered=True,
+        gen_g2_grokking_verified=True,
+        gen_g3_ood_evidence_compliant=True,
+        promotion_allowed=True,
+        hypothesis_digest=arch_g2_gen_hyp.canonical_digest(),
+    )
+
     base_bundle = PretrainingPromotionBundle(
-        f1_experiment_hash=fx["manifest"].artifact_digest(),
+        f1_experiment_hash=fx_manifest_with_hyp.artifact_digest(),
         isoflop_forecast_id=f4_forecast.forecast_id,
         f2_independent_eval_digest=fx["f2_verdict"].measurement.digest(),
         f6_assurance_verdict=f6_decision.status,
@@ -5306,6 +5384,8 @@ def test_pretraining_promotion_gate_blocks_s5_failure_without_out_of_class_and_m
         permutation_composition_status=PERMUTATION_STATUS_OUT_OF_CLASS,
         permutation_composition_digest=s5_fail_report.report_digest,
         negative_boundary_digest=neg_report.report_digest,
+        generalization_hypothesis_digest=arch_g2_gen_hyp.canonical_digest(),
+        generalization_gate_passed=True,
         global_agi_validated=False,
     )
 
@@ -5430,12 +5510,13 @@ def test_pretraining_promotion_gate_blocks_s5_failure_without_out_of_class_and_m
     dec_approved = gate.enforce(
         base_bundle,
         expected_weights_sha256=weights_sha256,
-        f1_manifest=fx["manifest"],
+        f1_manifest=fx_manifest_with_hyp,
         f2_verdict=fx["f2_verdict"],
         f4_forecast=f4_forecast,
         f6_decision=f6_decision,
         permutation_composition_report=s5_fail_report,
         negative_boundary_report=neg_report,
+        generalization_gate_report=arch_g2_gen_report,
         now=NOW,
     )
     assert dec_approved.eligible is True
@@ -5467,12 +5548,13 @@ def test_pretraining_promotion_gate_blocks_s5_failure_without_out_of_class_and_m
     dec_nc1_ok = gate.enforce(
         nc1_ok_bundle,
         expected_weights_sha256=weights_sha256,
-        f1_manifest=fx["manifest"],
+        f1_manifest=fx_manifest_with_hyp,
         f2_verdict=fx["f2_verdict"],
         f4_forecast=f4_forecast,
         f6_decision=f6_decision,
         permutation_composition_report=s5_pass_report,
         negative_boundary_report=nc1_neg_report,
+        generalization_gate_report=arch_g2_gen_report,
         now=NOW,
     )
     assert dec_nc1_ok.eligible is True
@@ -5620,8 +5702,9 @@ def test_pretraining_promotion_gate_blocks_s5_failure_without_out_of_class_and_m
             permutation_composition_report=s5_fail_report,
             negative_boundary_report=neg_report,
             negative_benchmark_report=neg_bench_report,
+            generalization_gate_report=arch_g2_gen_report,
             gate_kwargs={
-                "f1_manifest": fx["manifest"],
+                "f1_manifest": fx_manifest_with_hyp,
                 "f2_verdict": fx["f2_verdict"],
                 "f4_forecast": f4_forecast,
                 "f6_decision": f6_decision,
@@ -5641,8 +5724,9 @@ def test_pretraining_promotion_gate_blocks_s5_failure_without_out_of_class_and_m
         permutation_composition_report=s5_fail_report,
         negative_boundary_report=neg_report,
         negative_benchmark_report=neg_bench_report,
+        generalization_gate_report=arch_g2_gen_report,
         gate_kwargs={
-            "f1_manifest": fx["manifest"],
+            "f1_manifest": fx_manifest_with_hyp,
             "f2_verdict": fx["f2_verdict"],
             "f4_forecast": f4_forecast,
             "f6_decision": f6_decision,

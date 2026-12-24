@@ -449,12 +449,11 @@ pub fn evaluate_meta_learning_ood_gates(
         ));
     }
 
-    // META-G1: validar integridade dos embeddings causais de treino e alvo.
-    if request.training_distribution.causal_embeddings.is_empty() {
-        return Err(MetaLearningGateError::InvalidCausalEmbedding(
-            "distribuição de treino sem embeddings causais".into(),
-        ));
-    }
+    // META-G1 / META-G3: validar integridade da distribuição de treino e do embedding alvo.
+    request
+        .training_distribution
+        .verify_integrity()
+        .map_err(|e| MetaLearningGateError::InvalidCausalEmbedding(e.to_string()))?;
     request
         .target_embedding
         .verify_integrity()
@@ -462,9 +461,6 @@ pub fn evaluate_meta_learning_ood_gates(
 
     let mut max_causal_similarity_bps = 0u16;
     for train_emb in &request.training_distribution.causal_embeddings {
-        train_emb
-            .verify_integrity()
-            .map_err(|e| MetaLearningGateError::InvalidCausalEmbedding(e.to_string()))?;
         let sim = train_emb.causal_similarity_bps(&request.target_embedding);
         if sim > max_causal_similarity_bps {
             max_causal_similarity_bps = sim;
@@ -487,6 +483,14 @@ pub fn evaluate_meta_learning_ood_gates(
             return Err(MetaLearningGateError::InvalidExpertEvidence(format!(
                 "EvidenceItem '{}' refere-se à tarefa '{}', esperada '{}'",
                 item.evidence_id, item.task_id, request.target_embedding.task_id
+            )));
+        }
+        if item.causal_graph_digest != request.target_embedding.causal_graph_digest {
+            return Err(MetaLearningGateError::InvalidExpertEvidence(format!(
+                "EvidenceItem '{}' possui causal_graph_digest divergente do target_embedding (esperado {}, obtido {})",
+                item.evidence_id,
+                request.target_embedding.causal_graph_digest.to_hex(),
+                item.causal_graph_digest.to_hex()
             )));
         }
         verified_expert_evidence_refs.push(item.record_hash);

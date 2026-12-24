@@ -577,3 +577,104 @@ def test_controlled_grokking_suite_per_architectural_family() -> None:
     )
     assert verdict_wrong_family.status is ProtocolVerdictStatus.FAILED
     assert "grokking_family_mismatch" in verdict_wrong_family.refuted_criteria
+
+
+def test_pretraining_manifest_enforces_generalization_gates_in_agi_eval_protocol() -> None:
+    """Garante que manifestos de pré-treino ativam require_generalization_gates=True no caminho canônico."""
+    from dataclasses import replace
+
+    from arkhe_runtime.experiment_contract import (
+        ContaminationFilterSpec,
+        FrozenBpeTokenizerSpec,
+        MinHashLshConfig,
+        PretrainingDataTokenizerContract,
+        ShardManifestEntry,
+        TokenizerFertilityReport,
+    )
+    from arkhe_runtime.pretraining_pipeline import run_pretraining_ladder_10m_to_1b
+
+    manifest_base, priv_hex, key_registry = _make_manifest(
+        experiment_id="exp-pretrain-auto-gen-gate",
+        generalization_hypothesis=None,
+    )
+    ladder = run_pretraining_ladder_10m_to_1b(
+        model_id_prefix="arkhe-gen-eval-proto",
+        model_version="1.0.0",
+        dataset_manifest_blake3="a" * 64,
+        shard_report_digest="b" * 64,
+        tokenizer_digest="d" * 64,
+        signing_private_key_hex=priv_hex,
+        signer_id="arkhe-gen-eval-signer",
+        seed=20260419,
+        signed_at=1_735_000_000,
+    )
+    artifact_1b = ladder.stages[-1]
+    fert_draft = TokenizerFertilityReport(
+        corpus_sha256="a" * 64,
+        pt_br_fertility=1.35,
+        code_fertility=1.15,
+        single_digit_split_rate=1.0,
+        vocab_size=artifact_1b.manifest.architecture.vocab_size,
+        report_digest="0" * 64,
+    )
+    fert_report = replace(fert_draft, report_digest=fert_draft.expected_report_digest())
+    data_contract = PretrainingDataTokenizerContract(
+        model_scale_billions=1.0,
+        shards=(ShardManifestEntry(shard_id="shard-01", sha256="b" * 64, token_count=1_000_000),),
+        minhash_lsh=MinHashLshConfig(num_perm=128, lsh_threshold=0.8, ngram_size=5),
+        contamination_filter=ContaminationFilterSpec(
+            eval_sets_excluded=("f2-held-out", "f6-independent-assurance-v1"),
+            ngram_size=5,
+            blocked_ngrams_index_sha256="c" * 64,
+        ),
+        tokenizer=FrozenBpeTokenizerSpec.from_measured_report(
+            fert_report,
+            frozen_sha256="d" * 64,
+            supported_domains=("pt-BR", "code", "en"),
+            max_pt_br_fertility=2.0,
+        ),
+    )
+    # Mesmo com require_generalization_gates=False no input, is_pretraining=True força GEN-G1..G3.
+    pretrain_manifest_no_hyp = replace(
+        manifest_base,
+        is_pretraining=True,
+        pretraining_data_contract=data_contract,
+        pretraining_arch_contract=artifact_1b.arch_contract,
+    )
+    battery_input_default_false = _make_battery_input(
+        ood_score=0.84,
+        grokking_runs=(),
+        claim_registry=ClaimRegistry(),
+        require_generalization_gates=False,
+    )
+
+    verdict_no_hyp = evaluate_agi_battery(
+        pretrain_manifest_no_hyp,
+        battery_input_default_false,
+        evaluator_private_key_hex=priv_hex,
+        key_registry=key_registry,
+        measured_at=1_735_000_400,
+        expires_at=1_735_010_000,
+        now=1_735_000_400,
+    )
+    assert verdict_no_hyp.status is ProtocolVerdictStatus.FAILED
+    assert verdict_no_hyp.generalization_gate_report is not None
+    assert verdict_no_hyp.generalization_gate_report.promotion_allowed is False
+    assert "missing_preregistered_generalization_hypothesis" in verdict_no_hyp.refuted_criteria
+
+    # Com hipótese presente mas sem grokking_runs, is_pretraining=True também exige grokking (GEN-G2).
+    hyp = _make_hypothesis(experiment_id=pretrain_manifest_no_hyp.experiment_id)
+    pretrain_manifest_with_hyp = replace(pretrain_manifest_no_hyp, generalization_hypothesis=hyp)
+    verdict_no_grok = evaluate_agi_battery(
+        pretrain_manifest_with_hyp,
+        battery_input_default_false,
+        evaluator_private_key_hex=priv_hex,
+        key_registry=key_registry,
+        measured_at=1_735_000_401,
+        expires_at=1_735_010_000,
+        now=1_735_000_401,
+    )
+    assert verdict_no_grok.status is ProtocolVerdictStatus.FAILED
+    assert verdict_no_grok.generalization_gate_report is not None
+    assert verdict_no_grok.generalization_gate_report.promotion_allowed is False
+    assert "grokking_runs_missing" in verdict_no_grok.refuted_criteria
