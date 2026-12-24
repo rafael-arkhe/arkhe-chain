@@ -815,7 +815,7 @@ test('readValidatedBulkCsvFile rejects empty and oversized CSV files before read
   );
 
   const handlerMatch = source.match(
-    /async function handleBulkCsvFileChange\([\s\S]*?\n  \}/,
+    /async function handleBulkCsvFileChange\([^)]*\)\s*\{([\s\S]*?)\r?\n  \}/,
   );
   assert.ok(handlerMatch, 'EquipePage must define handleBulkCsvFileChange');
   assert.match(
@@ -833,4 +833,98 @@ test('readValidatedBulkCsvFile rejects empty and oversized CSV files before read
     /setBatchDrawerError\(\s*cause instanceof Error && cause\.message\s*\?\s*cause\.message\s*:\s*'Não foi possível ler o arquivo CSV selecionado\.'/,
     'handleBulkCsvFileChange must surface validation error messages in setBatchDrawerError',
   );
+
+  const createHandler = new Function(
+    'bulkDefaultRole',
+    'readValidatedBulkCsvFile',
+    'setBulkInputText',
+    'applyBulkImport',
+    'setBatchDrawerError',
+    `return async event => {${handlerMatch[1]}\n};`,
+  );
+
+  let bulkInputText = '';
+  const appliedImports = [];
+  let batchDrawerError = '';
+  const handler = createHandler(
+    'author',
+    readValidatedBulkCsvFile,
+    next => {
+      bulkInputText = next;
+    },
+    (content, role) => {
+      appliedImports.push({ content, role });
+    },
+    next => {
+      batchDrawerError = next;
+    },
+  );
+
+  let emptyTextCalls = 0;
+  const emptyEvent = {
+    target: {
+      value: 'vazio.csv',
+      files: [
+        {
+          size: 0,
+          async text() {
+            emptyTextCalls += 1;
+            return '';
+          },
+        },
+      ],
+    },
+  };
+  await handler(emptyEvent);
+  assert.equal(emptyTextCalls, 0, 'empty CSV file must not invoke file.text()');
+  assert.equal(emptyEvent.target.value, '');
+  assert.equal(bulkInputText, '');
+  assert.equal(appliedImports.length, 0);
+  assert.match(batchDrawerError, /vazio/i, 'empty CSV error must be reported in pt-BR');
+
+  batchDrawerError = '';
+  let oversizedTextCalls = 0;
+  const oversizedEvent = {
+    target: {
+      value: 'grande.csv',
+      files: [
+        {
+          size: MAX_BULK_CSV_BYTES + 1,
+          async text() {
+            oversizedTextCalls += 1;
+            return 'a@corp.com';
+          },
+        },
+      ],
+    },
+  };
+  await handler(oversizedEvent);
+  assert.equal(oversizedTextCalls, 0, 'oversized CSV file must not invoke file.text()');
+  assert.equal(oversizedEvent.target.value, '');
+  assert.equal(bulkInputText, '');
+  assert.equal(appliedImports.length, 0);
+  assert.match(batchDrawerError, /512\s*KiB/i, 'oversized CSV error must report the 512 KiB limit in pt-BR');
+
+  batchDrawerError = '';
+  let validTextCalls = 0;
+  const validEvent = {
+    target: {
+      value: 'equipe.csv',
+      files: [
+        {
+          size: MAX_BULK_CSV_BYTES,
+          async text() {
+            validTextCalls += 1;
+            return 'ana@corp.com,author';
+          },
+        },
+      ],
+    },
+  };
+  await handler(validEvent);
+  assert.equal(validTextCalls, 1, 'valid 512 KiB CSV file must invoke file.text()');
+  assert.equal(validEvent.target.value, '');
+  assert.equal(bulkInputText, 'ana@corp.com,author');
+  assert.deepEqual(appliedImports, [{ content: 'ana@corp.com,author', role: 'author' }]);
+  assert.equal(batchDrawerError, '');
 });

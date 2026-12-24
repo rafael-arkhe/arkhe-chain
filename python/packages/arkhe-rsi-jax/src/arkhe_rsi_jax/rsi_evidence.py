@@ -35,6 +35,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PublicKey,
 )
 
+from arkhe_rsi_jax._canonical_jcs import canonical_jcs_bytes
+
 try:
     import arkhe_ann_py as _arkhe_ann_py
 except ImportError:
@@ -928,9 +930,7 @@ def evaluate_acal_calibration_gate(
             else min_ablation_delta_e6
         ),
         target_coverage_bps=(
-            base_policy.target_coverage_bps
-            if target_coverage_bps is None
-            else target_coverage_bps
+            base_policy.target_coverage_bps if target_coverage_bps is None else target_coverage_bps
         ),
         max_coverage_erosion_bps=(
             base_policy.max_coverage_erosion_bps
@@ -1837,14 +1837,8 @@ def scale_metric(value: float) -> int:
 
 
 def canonical_json_bytes(obj: Any) -> bytes:
-    """Serialize an object to deterministic, compact UTF-8 JSON with sorted keys."""
-    return json.dumps(
-        obj,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-        allow_nan=False,
-    ).encode("utf-8")
+    """Serialize an object to canonical UTF-8 -> NFC -> JCS (RFC 8785) JSON bytes."""
+    return canonical_jcs_bytes(obj)
 
 
 def blake3_hex(data: bytes) -> str:
