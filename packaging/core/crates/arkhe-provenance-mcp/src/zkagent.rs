@@ -1,13 +1,14 @@
 //! Contrato Rust para verificação offline de pacotes `.zkagent` contra
 //! `trust.json` e provas de inclusão `AKG-MMR-v2` do kit de auditoria.
 
-use crate::receipt_envelope_cbor_hex;
+use crate::{canonical_receipt_payload_digest, judge, receipt_envelope_cbor_hex, VerifyRequest};
 use arkhe_core::WorkloadIdentity;
-use arkhe_flow::{AnchorCheckpoint, Receipt, Trust, Verdict, VERDICT_SCHEMA};
-use arkhe_verify_core::mmr::InclusionProof as AkgMmrV2InclusionProof;
+use arkhe_flow::{AnchorCheckpoint, Receipt, Trust, Verdict, ANCHOR_CHECKPOINT_SCHEMA};
+use arkhe_verify_core::mmr::{
+    verify_inclusion_proof as verify_akg_mmr_v2_proof, InclusionProof as AkgMmrV2InclusionProof,
+};
 use arkhe_verify_primitives::ReceiptEnvelope;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 /// Schema canônico de um pacote offline `.zkagent` (`arkhe-zkagent/v1`).
 pub const ZKAGENT_BUNDLE_SCHEMA: &str = "arkhe-zkagent/v1";
@@ -64,29 +65,259 @@ pub struct ZkAgentVerifyRequest {
     pub workload_identity: Option<WorkloadIdentity>,
 }
 
+fn decode_root32(raw_hex: &str, label: &str) -> Result<[u8; 32], String> {
+    let bytes = hex::decode(raw_hex.trim())
+        .map_err(|_| format!("FAIL_CLOSED: {label} contém hexadecimal inválido"))?;
+    bytes
+        .try_into()
+        .map_err(|_| format!("FAIL_CLOSED: {label} deve ter exatamente 32 bytes"))
+}
+
+fn checkpoint_mmr_root(checkpoint: &AnchorCheckpoint) -> Result<[u8; 32], String> {
+    if checkpoint.schema != ANCHOR_CHECKPOINT_SCHEMA {
+        return Err(format!(
+            "FAIL_CLOSED: schema de anchor_checkpoint inválido (esperado {ANCHOR_CHECKPOINT_SCHEMA})"
+        ));
+    }
+    let root_hex = if let Some(sc) = &checkpoint.solana_checkpoint {
+        if !sc
+            .root_hex
+            .trim()
+            .eq_ignore_ascii_case(checkpoint.root_sha256.trim())
+        {
+            return Err(
+                "FAIL_CLOSED: solana_checkpoint.root_hex diverge de anchor_checkpoint.root_sha256"
+                    .to_string(),
+            );
+        }
+        sc.root_hex.as_str()
+    } else {
+        checkpoint.root_sha256.as_str()
+    };
+    decode_root32(root_hex, "raiz do anchor_checkpoint")
+}
+
+fn mmr_proofs_equal(a: &AkgMmrV2InclusionProof, b: &AkgMmrV2InclusionProof) -> bool {
+    a.profile == b.profile
+        && a.leaf_index == b.leaf_index
+        && a.total_leaves == b.total_leaves
+        && a.hashes == b.hashes
+        && a.directions == b.directions
+}
+
+fn resolve_workload_identity(
+    bundle_wi: Option<&WorkloadIdentity>,
+    cli_wi: Option<&WorkloadIdentity>,
+) -> Result<Option<WorkloadIdentity>, String> {
+    match (bundle_wi, cli_wi) {
+        (Some(a), Some(b)) if a != b => Err(
+            "FAIL_CLOSED: workload_identity do pacote .zkagent diverge da fornecida na linha de comando"
+                .to_string(),
+        ),
+        (Some(a), _) => Ok(Some(a.clone())),
+        (None, Some(b)) => Ok(Some(b.clone())),
+        (None, None) => Ok(None),
+    }
+}
+
 /// Verifica um pacote `.zkagent` contra `trust.json` e provas `AKG-MMR-v2`
 /// em modo estritamente *fail-closed* (sem banco de dados nem rede).
 pub fn verify_zkagent_bundle(request: &ZkAgentVerifyRequest) -> Verdict {
-    let mut components = BTreeMap::new();
-    components.insert("zkagent_schema".into(), "FAIL".into());
-    components.insert("mmr".into(), "FAIL".into());
-    let kind = request
-        .bundle
-        .receipt
-        .body
-        .get("kind")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("zkagent")
-        .to_string();
-    Verdict {
-        schema: VERDICT_SCHEMA.to_string(),
-        receipt_id: request.bundle.receipt.id.clone(),
-        kind,
-        overall: "FAIL".to_string(),
-        components,
-        persistence: "OFFLINE".to_string(),
-        notes: vec![
-            "FAIL_CLOSED: verificação nativa de pacotes .zkagent ainda não implementada".into(),
-        ],
+    let mut extra_notes: Vec<String> = Vec::new();
+
+    // 1. Validação de schema e identificador do pacote `.zkagent`.
+    let schema_ok = if request.bundle.schema != ZKAGENT_BUNDLE_SCHEMA {
+        extra_notes.push(format!(
+            "FAIL_CLOSED: schema do pacote .zkagent inválido (esperado {ZKAGENT_BUNDLE_SCHEMA})"
+        ));
+        false
+    } else if request.bundle.agent_id.trim().is_empty() {
+        extra_notes.push("FAIL_CLOSED: agent_id ausente ou vazio no pacote .zkagent".to_string());
+        false
+    } else {
+        true
+    };
+
+    // 2. Resolução e validação fail-closed da raiz MMR e da prova de inclusão AKG-MMR-v2.
+    let mut mmr_ok = true;
+    let bundle_root = match decode_root32(
+        &request.bundle.mmr_root_hex,
+        "mmr_root_hex do pacote .zkagent",
+    ) {
+        Ok(root) => Some(root),
+        Err(err) => {
+            mmr_ok = false;
+            extra_notes.push(err);
+            None
+        }
+    };
+
+    let expected_root_from_flag = match request.expect_mmr_root.as_deref() {
+        Some(raw) => match decode_root32(raw, "expect_mmr_root") {
+            Ok(root) => Some(root),
+            Err(err) => {
+                mmr_ok = false;
+                extra_notes.push(err);
+                None
+            }
+        },
+        None => None,
+    };
+
+    let expected_root_from_checkpoint = match request.anchor_checkpoint.as_ref() {
+        Some(cp) => match checkpoint_mmr_root(cp) {
+            Ok(root) => Some(root),
+            Err(err) => {
+                mmr_ok = false;
+                extra_notes.push(err);
+                None
+            }
+        },
+        None => None,
+    };
+
+    if let (Some(flag_root), Some(cp_root)) =
+        (expected_root_from_flag, expected_root_from_checkpoint)
+    {
+        if flag_root != cp_root {
+            mmr_ok = false;
+            extra_notes.push(
+                "FAIL_CLOSED: expect_mmr_root diverge da raiz MMR de anchor_checkpoint".to_string(),
+            );
+        }
     }
+
+    if let (Some(b_root), Some(flag_root)) = (bundle_root, expected_root_from_flag) {
+        if b_root != flag_root {
+            mmr_ok = false;
+            extra_notes.push(
+                "FAIL_CLOSED: raiz MMR do pacote .zkagent diverge de expect_mmr_root".to_string(),
+            );
+        }
+    }
+
+    if let (Some(b_root), Some(cp_root)) = (bundle_root, expected_root_from_checkpoint) {
+        if b_root != cp_root {
+            mmr_ok = false;
+            extra_notes.push(
+                "FAIL_CLOSED: raiz MMR do pacote .zkagent diverge do anchor_checkpoint".to_string(),
+            );
+        }
+    }
+
+    let resolved_proof: Option<&AkgMmrV2InclusionProof> = match (
+        request.bundle.mmr_proof.as_ref(),
+        request.external_mmr_proof.as_ref(),
+    ) {
+        (Some(embedded), Some(external)) => {
+            if !mmr_proofs_equal(embedded, external) {
+                mmr_ok = false;
+                extra_notes.push(
+                    "FAIL_CLOSED: prova MMR externa diverge da prova embarcada no pacote .zkagent"
+                        .to_string(),
+                );
+            }
+            Some(embedded)
+        }
+        (Some(embedded), None) => Some(embedded),
+        (None, Some(external)) => Some(external),
+        (None, None) => {
+            mmr_ok = false;
+            extra_notes.push(
+                "FAIL_CLOSED: prova de inclusão AKG-MMR-v2 ausente no pacote .zkagent".to_string(),
+            );
+            None
+        }
+    };
+
+    let leaf_digest = canonical_receipt_payload_digest(&request.bundle.receipt);
+    if let (Some(b_root), Some(proof)) = (bundle_root, resolved_proof) {
+        if !verify_akg_mmr_v2_proof(&leaf_digest, proof, &b_root) {
+            mmr_ok = false;
+            extra_notes.push(
+                "FAIL_CLOSED: prova de inclusão AKG-MMR-v2 rejeitada contra a raiz MMR do pacote .zkagent"
+                    .to_string(),
+            );
+        }
+
+        if let Some(env) = request.bundle.receipt_envelope.as_ref() {
+            if let Some(mmr_ref) = env.mmr_proof {
+                if mmr_ref.root != b_root
+                    || mmr_ref.leaf_index != proof.leaf_index
+                    || mmr_ref.total_leaves != proof.total_leaves
+                {
+                    mmr_ok = false;
+                    extra_notes.push(
+                        "FAIL_CLOSED: mmr_proof do ReceiptEnvelope diverge da raiz ou metadados MMR do pacote .zkagent"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+    }
+
+    // 3. Reconciliação de WorkloadIdentity entre pacote e CLI.
+    let (resolved_wi, wi_mismatch_note) = match resolve_workload_identity(
+        request.bundle.workload_identity.as_ref(),
+        request.workload_identity.as_ref(),
+    ) {
+        Ok(wi) => (wi, None),
+        Err(note) => (None, Some(note)),
+    };
+
+    let envelope_mmr_proof = match request.bundle.receipt_envelope.as_ref() {
+        Some(env) if env.mmr_proof.is_some() => resolved_proof.cloned(),
+        _ => None,
+    };
+
+    // 4. Verificação canônica do recibo contra trust.json, propósito esperado e envelope PQC.
+    let mut verdict = judge(&VerifyRequest {
+        receipt: request.bundle.receipt.clone(),
+        trust: request.trust.clone(),
+        expect_purpose: request.expect_purpose.clone(),
+        tenant: None,
+        subject_sha256: request.subject_sha256.clone(),
+        policy_sha256: request.policy_sha256.clone(),
+        admission_id: request.admission_id.clone(),
+        commit_id: request.commit_id.clone(),
+        artifact_sha256: request.artifact_sha256.clone(),
+        model_sha256: request.model_sha256.clone(),
+        data_sha256: request.data_sha256.clone(),
+        pipeline_sha256: request.pipeline_sha256.clone(),
+        plan_sha256: request.plan_sha256.clone(),
+        output_sha256: request.output_sha256.clone(),
+        action_id: request.action_id.clone(),
+        invariant: request.invariant.clone(),
+        expect_invariant: request.expect_invariant.clone(),
+        expect_invariant_version: request.expect_invariant_version.clone(),
+        anchor_checkpoint: request.anchor_checkpoint.clone(),
+        anchor_inclusion: None,
+        receipt_envelope: request.bundle.receipt_envelope.clone(),
+        receipt_envelope_mmr_proof: envelope_mmr_proof,
+        workload_identity: resolved_wi,
+    });
+
+    verdict.components.insert(
+        "zkagent_schema".into(),
+        if schema_ok { "PASS" } else { "FAIL" }.into(),
+    );
+    verdict
+        .components
+        .insert("mmr".into(), if mmr_ok { "PASS" } else { "FAIL" }.into());
+
+    if let Some(note) = wi_mismatch_note {
+        verdict
+            .components
+            .insert("workload_identity".into(), "FAIL".into());
+        verdict.notes.push(note);
+        verdict.overall = "FAIL".into();
+    }
+
+    verdict.notes.extend(extra_notes);
+
+    if !schema_ok || !mmr_ok || verdict.components.values().any(|status| status == "FAIL") {
+        verdict.overall = "FAIL".into();
+    }
+
+    verdict
 }
