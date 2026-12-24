@@ -482,7 +482,11 @@ async fn full_multi_rail_custody_commit_and_offline_verification_without_network
             HttpTsaClient::new(format!("{tsa_base}/tsa"), None, Duration::from_secs(5)).unwrap(),
         ),
         vec![root_cert_der.clone()],
-        Arc::new(HttpRevocationFetcher::new(Duration::from_secs(5), true).unwrap()),
+        Arc::new(
+            HttpRevocationFetcher::new(Duration::from_secs(5), true)
+                .unwrap()
+                .with_allowed_revocation_hosts(["127.0.0.1"]),
+        ),
         Some(Arc::new(LiveRekorRail::new(
             HttpRekorSubmitter::new(&rekor_base, rekor_origin)
                 .unwrap()
@@ -737,7 +741,11 @@ async fn revoked_tsa_leaf_in_crl_is_rejected_at_seal_and_offline() {
             HttpTsaClient::new(format!("{tsa_base}/tsa"), None, Duration::from_secs(5)).unwrap(),
         ),
         vec![root_cert_der],
-        Arc::new(HttpRevocationFetcher::new(Duration::from_secs(5), true).unwrap()),
+        Arc::new(
+            HttpRevocationFetcher::new(Duration::from_secs(5), true)
+                .unwrap()
+                .with_allowed_revocation_hosts(["127.0.0.1"]),
+        ),
         None,
         None,
     );
@@ -866,7 +874,11 @@ async fn commit_fails_closed_with_tsa_error_when_trust_anchors_empty() {
             HttpTsaClient::new(format!("{tsa_base}/tsa"), None, Duration::from_secs(5)).unwrap(),
         ),
         Vec::new(),
-        Arc::new(HttpRevocationFetcher::new(Duration::from_secs(5), true).unwrap()),
+        Arc::new(
+            HttpRevocationFetcher::new(Duration::from_secs(5), true)
+                .unwrap()
+                .with_allowed_revocation_hosts(["127.0.0.1"]),
+        ),
         None,
         None,
     );
@@ -909,7 +921,9 @@ async fn revocation_fetcher_fails_closed_without_cdp_crl_when_collateral_require
     )
     .unwrap();
 
-    let fetcher = HttpRevocationFetcher::new(Duration::from_secs(5), true).unwrap();
+    let fetcher = HttpRevocationFetcher::new(Duration::from_secs(5), true)
+        .unwrap()
+        .with_allowed_revocation_hosts(["127.0.0.1"]);
     let err = fetcher
         .fetch_for_cms_token(&token_der)
         .await
@@ -1135,7 +1149,11 @@ async fn single_wave_parallel_commit_beats_staged_sum_and_anchor_existing_is_par
             calls: Arc::clone(&tsa_calls),
         }),
         vec![root_cert_der.clone()],
-        Arc::new(HttpRevocationFetcher::new(Duration::from_secs(5), true).unwrap()),
+        Arc::new(
+            HttpRevocationFetcher::new(Duration::from_secs(5), true)
+                .unwrap()
+                .with_allowed_revocation_hosts(["127.0.0.1"]),
+        ),
         Some(Arc::new(DelayedRekor {
             delay: rekor_delay,
             calls: Arc::clone(&rekor_calls),
@@ -1184,7 +1202,11 @@ async fn single_wave_parallel_commit_beats_staged_sum_and_anchor_existing_is_par
             calls: Arc::new(AtomicUsize::new(0)),
         }),
         vec![root_cert_der.clone()],
-        Arc::new(HttpRevocationFetcher::new(Duration::from_secs(5), true).unwrap()),
+        Arc::new(
+            HttpRevocationFetcher::new(Duration::from_secs(5), true)
+                .unwrap()
+                .with_allowed_revocation_hosts(["127.0.0.1"]),
+        ),
         Some(Arc::new(DelayedRekor {
             delay: rekor_delay,
             calls: Arc::new(AtomicUsize::new(0)),
@@ -1246,7 +1268,11 @@ async fn single_wave_parallel_commit_beats_staged_sum_and_anchor_existing_is_par
             calls: Arc::clone(&precheck_tsa_calls),
         }),
         Vec::new(),
-        Arc::new(HttpRevocationFetcher::new(Duration::from_secs(5), true).unwrap()),
+        Arc::new(
+            HttpRevocationFetcher::new(Duration::from_secs(5), true)
+                .unwrap()
+                .with_allowed_revocation_hosts(["127.0.0.1"]),
+        ),
         Some(Arc::new(DelayedRekor {
             delay: Duration::from_millis(50),
             calls: Arc::clone(&precheck_rekor_calls),
@@ -1285,7 +1311,11 @@ async fn single_wave_parallel_commit_beats_staged_sum_and_anchor_existing_is_par
             calls: Arc::new(AtomicUsize::new(0)),
         }),
         vec![root_cert_der],
-        Arc::new(HttpRevocationFetcher::new(Duration::from_secs(5), true).unwrap()),
+        Arc::new(
+            HttpRevocationFetcher::new(Duration::from_secs(5), true)
+                .unwrap()
+                .with_allowed_revocation_hosts(["127.0.0.1"]),
+        ),
         Some(Arc::new(DelayedRekor {
             delay: Duration::from_millis(15),
             calls: Arc::new(AtomicUsize::new(0)),
@@ -1429,6 +1459,7 @@ async fn ocsp_only_tsa_commits_and_verifies_offline() {
         Arc::new(
             HttpRevocationFetcher::new(Duration::from_secs(5), true)
                 .unwrap()
+                .with_allowed_revocation_hosts(["127.0.0.1"])
                 .with_trust_anchors(vec![root_cert_der.clone()]),
         ),
         None,
@@ -1579,7 +1610,11 @@ async fn revoked_tsa_leaf_in_ocsp_is_rejected_at_seal_and_offline() {
             HttpTsaClient::new(format!("{tsa_base}/tsa"), None, Duration::from_secs(5)).unwrap(),
         ),
         vec![root_cert_der.clone()],
-        Arc::new(HttpRevocationFetcher::new(Duration::from_secs(5), true).unwrap()),
+        Arc::new(
+            HttpRevocationFetcher::new(Duration::from_secs(5), true)
+                .unwrap()
+                .with_allowed_revocation_hosts(["127.0.0.1"]),
+        ),
         None,
         None,
     );
@@ -1932,7 +1967,11 @@ async fn contract_openapi_parity() {
             HttpTsaClient::new(format!("{tsa_url}/tsa"), None, Duration::from_secs(5)).unwrap(),
         ),
         vec![root_cert_der],
-        Arc::new(HttpRevocationFetcher::new(Duration::from_secs(5), true).unwrap()),
+        Arc::new(
+            HttpRevocationFetcher::new(Duration::from_secs(5), true)
+                .unwrap()
+                .with_allowed_revocation_hosts(["127.0.0.1"]),
+        ),
         None,
         None,
     ));
@@ -2149,6 +2188,134 @@ async fn contract_openapi_parity() {
         serde_json::from_value(comp_json)
             .expect("consumer CustodyCompensateResponse deserialization");
     assert_eq!(parsed_comp.receipt_id, parsed_commit.receipt_id);
+
+    kms_handle.abort();
+    crl_handle.abort();
+    tsa_handle.abort();
+}
+
+#[tokio::test]
+async fn commit_rejects_disallowed_revocation_host_without_contacting_server() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let snapshot_sk = SigningKey::from_bytes(&[0xb1; 32]);
+    let snapshot_trust =
+        SnapshotCheckpointTrust::single_key("snap-key-1", snapshot_sk.verifying_key().to_bytes());
+    let kms_sk = SigningKey::from_bytes(&[0xb2; 32]);
+
+    let kms_sk_srv = kms_sk.clone();
+    let kms_router = Router::new().route(
+        "/v1/sign",
+        post(move |Json(body): Json<Value>| {
+            let sk = kms_sk_srv.clone();
+            async move {
+                let digest = STANDARD
+                    .decode(body["digest_b64"].as_str().unwrap())
+                    .unwrap();
+                let sig = sk.sign(&digest);
+                Json(json!({
+                    "signature_b64": STANDARD.encode(sig.to_bytes()),
+                    "key_id": "kms-key-allowlist-test"
+                }))
+            }
+        }),
+    );
+    let (kms_base, kms_handle) = spawn_axum(kms_router).await;
+
+    let root_seed = [0xb3u8; 32];
+    let leaf_seed = [0xb4u8; 32];
+    let gen_time = 1_770_000_000u64;
+
+    let crl_hits = Arc::new(AtomicUsize::new(0));
+    let crl_hits_srv = Arc::clone(&crl_hits);
+    let crl_router = Router::new().route(
+        "/disallowed.crl",
+        get(move || {
+            let hits = Arc::clone(&crl_hits_srv);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                (StatusCode::OK, vec![0x30u8; 32])
+            }
+        }),
+    );
+    let (crl_base, crl_handle) = spawn_axum(crl_router).await;
+    let crl_url = format!("{crl_base}/disallowed.crl");
+
+    let (root_cert_der, leaf_cert_der) = build_p256_tsa_chain_with_cdp_from_seeds(
+        &root_seed,
+        &leaf_seed,
+        gen_time - 3_600,
+        gen_time + 86_400,
+        Some(&crl_url),
+    )
+    .unwrap();
+
+    let root_for_tsa = root_cert_der.clone();
+    let leaf_for_tsa = leaf_cert_der.clone();
+    let tsa_router = Router::new().route(
+        "/tsa",
+        post(move |body: Bytes| {
+            let root = root_for_tsa.clone();
+            let leaf = leaf_for_tsa.clone();
+            async move {
+                let imprint = extract_tsq_imprint(&body);
+                let token_der = build_rfc3161_cms_token_from_seed(
+                    &imprint,
+                    99,
+                    gen_time,
+                    &leaf_seed,
+                    &[leaf, root],
+                )
+                .unwrap();
+                let resp_der = build_rfc3161_cms_resp_der(&token_der);
+                (
+                    [(header::CONTENT_TYPE, "application/timestamp-reply")],
+                    resp_der,
+                )
+            }
+        }),
+    );
+    let (tsa_base, tsa_handle) = spawn_axum(tsa_router).await;
+
+    // Allowlist restrita a um domínio homologado diferente de 127.0.0.1.
+    let service = CustodyService::new(
+        Arc::new(InMemoryCustodyStore::default()),
+        snapshot_trust,
+        Arc::new(
+            HttpKmsCheckpointSigner::new(
+                format!("{kms_base}/v1/sign"),
+                "tok",
+                "kms-key-allowlist-test",
+                Duration::from_secs(5),
+            )
+            .unwrap(),
+        ),
+        Arc::new(
+            HttpTsaClient::new(format!("{tsa_base}/tsa"), None, Duration::from_secs(5)).unwrap(),
+        ),
+        vec![root_cert_der],
+        Arc::new(
+            HttpRevocationFetcher::new(Duration::from_secs(5), true)
+                .unwrap()
+                .with_allowed_revocation_hosts(["crl.homologada.icpbrasil.gov.br"]),
+        ),
+        None,
+        None,
+    );
+
+    let err = service
+        .commit(make_signed_commit_request(&snapshot_sk))
+        .await
+        .expect_err("commit deve falhar fechado quando o host CDP não consta na allowlist");
+    assert!(
+        matches!(err, arkhe_custody::CustodyError::Revocation(_)),
+        "esperado CustodyError::Revocation, obtido: {err:?}"
+    );
+    assert_eq!(
+        crl_hits.load(Ordering::SeqCst),
+        0,
+        "servidor CRL fora da allowlist nunca pode ser contactado"
+    );
 
     kms_handle.abort();
     crl_handle.abort();

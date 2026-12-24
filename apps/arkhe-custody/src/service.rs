@@ -36,6 +36,15 @@ use subtle::ConstantTimeEq;
 use tokio::sync::{mpsc, Mutex};
 use tracing::warn;
 
+/// Timeout padrão de conexão TCP/TLS para clientes HTTP de KMS e TSA.
+pub const DEFAULT_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Tamanho máximo permitido (64 KiB) para corpo de resposta JSON do KMS.
+pub const MAX_KMS_RESPONSE_BYTES: usize = 64 * 1024;
+
+/// Tamanho máximo permitido (1 MiB) para corpo de resposta DER da TSA RFC 3161.
+pub const MAX_TSA_RESPONSE_BYTES: usize = 1024 * 1024;
+
 fn apply_w3c_headers(mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
     for (name, value) in arkhe_telemetry::current_w3c_headers() {
         req = req.header(name, value);
@@ -1517,5 +1526,122 @@ mod tests {
 
         handle.abort();
         provider.shutdown().unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_kms_and_tsa_clients_reject_redirects_and_oversized_responses() {
+        use std::sync::atomic::AtomicUsize;
+
+        let redirect_target_hits = Arc::new(AtomicUsize::new(0));
+        let hits_kms = Arc::clone(&redirect_target_hits);
+        let hits_tsa = Arc::clone(&redirect_target_hits);
+
+        let mock_app = Router::new()
+            .route(
+                "/kms/redirect",
+                post(|| async { (StatusCode::FOUND, [(header::LOCATION, "/kms/secret")], "") }),
+            )
+            .route(
+                "/kms/secret",
+                post(move || {
+                    let hits = Arc::clone(&hits_kms);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        Json(serde_json::json!({
+                            "signature_b64": "AAAA",
+                            "key_id": "kms-secret-key"
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/kms/oversized",
+                post(|| async {
+                    let pad = "A".repeat(MAX_KMS_RESPONSE_BYTES + 128);
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        format!(r#"{{"signature_b64":"{pad}","key_id":"k"}}"#),
+                    )
+                }),
+            )
+            .route(
+                "/tsa/redirect",
+                post(|| async { (StatusCode::FOUND, [(header::LOCATION, "/tsa/secret")], "") }),
+            )
+            .route(
+                "/tsa/secret",
+                post(move || {
+                    let hits = Arc::clone(&hits_tsa);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        (StatusCode::OK, vec![0x30u8, 0x00])
+                    }
+                }),
+            )
+            .route(
+                "/tsa/oversized",
+                post(|| async { (StatusCode::OK, vec![0x30u8; MAX_TSA_RESPONSE_BYTES + 1]) }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let kms_redirect = HttpKmsCheckpointSigner::new(
+            format!("http://{addr}/kms/redirect"),
+            "kms-token",
+            "kms-test-key",
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(
+            kms_redirect.sign_commitment(&[0x11; 32]).await.is_err(),
+            "HttpKmsCheckpointSigner deve rejeitar redirect 302 com Policy::none()"
+        );
+
+        let kms_oversized = HttpKmsCheckpointSigner::new(
+            format!("http://{addr}/kms/oversized"),
+            "kms-token",
+            "kms-test-key",
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(
+            kms_oversized.sign_commitment(&[0x22; 32]).await.is_err(),
+            "HttpKmsCheckpointSigner deve rejeitar corpo acima de MAX_KMS_RESPONSE_BYTES"
+        );
+
+        let tsa_redirect = HttpTsaClient::new(
+            format!("http://{addr}/tsa/redirect"),
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(
+            tsa_redirect.timestamp_digest(&[0x33; 32]).await.is_err(),
+            "HttpTsaClient deve rejeitar redirect 302 com Policy::none()"
+        );
+
+        let tsa_oversized = HttpTsaClient::new(
+            format!("http://{addr}/tsa/oversized"),
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(
+            tsa_oversized.timestamp_digest(&[0x44; 32]).await.is_err(),
+            "HttpTsaClient deve rejeitar corpo acima de MAX_TSA_RESPONSE_BYTES"
+        );
+
+        assert_eq!(
+            redirect_target_hits.load(Ordering::SeqCst),
+            0,
+            "Policy::none() não pode seguir redirecionamentos em KMS ou TSA"
+        );
+
+        handle.abort();
     }
 }

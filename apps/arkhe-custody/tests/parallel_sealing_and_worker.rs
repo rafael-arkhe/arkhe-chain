@@ -499,6 +499,7 @@ async fn bounded_parallel_crl_fetching_respects_semaphore_and_preserves_btreeset
 
     let fetcher = HttpRevocationFetcher::new(Duration::from_secs(5), true)
         .unwrap()
+        .with_allowed_revocation_hosts(["127.0.0.1"])
         .with_max_concurrent_fetches(2);
 
     let started = Instant::now();

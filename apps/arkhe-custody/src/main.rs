@@ -22,6 +22,14 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::{error, info};
 
+/// Timeout padrão de conexão TCP/TLS para o cliente KMS síncrono do trilho Rekor.
+#[allow(dead_code)]
+const REKOR_KMS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Tamanho máximo permitido (64 KiB) para corpo de resposta JSON do KMS do trilho Rekor.
+#[allow(dead_code)]
+const MAX_REKOR_KMS_RESPONSE_BYTES: usize = 64 * 1024;
+
 /// Remote HTTP KMS signer adapter for Rekor `hashedrekord` entries (zero raw keys in env).
 struct HttpRekorKmsSigner {
     endpoint: String,
@@ -82,6 +90,17 @@ fn parse_bool_env(raw: Option<&str>, default: bool) -> bool {
 }
 
 fn parse_sweep_tenants_env(raw: Option<&str>) -> Vec<String> {
+    raw.map(|v| {
+        v.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+fn parse_allowed_revocation_hosts_env(raw: Option<&str>) -> Vec<String> {
     raw.map(|v| {
         v.split(',')
             .map(str::trim)
@@ -261,10 +280,16 @@ async fn main() {
     let require_collateral = std::env::var("ARKHE_REQUIRE_REVOCATION_COLLATERAL")
         .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
         .unwrap_or(true);
+    let allowed_revocation_hosts = parse_allowed_revocation_hosts_env(
+        std::env::var("ARKHE_ALLOWED_REVOCATION_HOSTS")
+            .ok()
+            .as_deref(),
+    );
     let revocation_fetcher = Arc::new(
         HttpRevocationFetcher::new(Duration::from_secs(10), require_collateral)
             .expect("revocation fetcher init")
-            .with_trust_anchors(tsa_trust_anchors_der.clone()),
+            .with_trust_anchors(tsa_trust_anchors_der.clone())
+            .with_allowed_revocation_hosts(allowed_revocation_hosts),
     );
 
     let rekor_rail: Option<Arc<dyn RekorRail>> = match (
@@ -492,5 +517,115 @@ mod tests {
         );
 
         provider.shutdown().unwrap();
+    }
+
+    #[test]
+    fn parse_allowed_revocation_hosts_env_trims_and_skips_empty_entries() {
+        assert_eq!(
+            parse_allowed_revocation_hosts_env(Some(
+                " crl.icpbrasil.gov.br, , ocsp.digicert.com , *.ca.example.com "
+            )),
+            vec![
+                "crl.icpbrasil.gov.br",
+                "ocsp.digicert.com",
+                "*.ca.example.com"
+            ]
+        );
+        assert!(parse_allowed_revocation_hosts_env(None).is_empty());
+        assert!(parse_allowed_revocation_hosts_env(Some("  ,  ")).is_empty());
+    }
+
+    #[test]
+    fn http_rekor_kms_signer_rejects_redirect_and_oversized_body() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Redirect 302 não pode ser seguido (Policy::none()).
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        let target_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_srv = Arc::clone(&target_hits);
+
+        target_listener.set_nonblocking(true).unwrap();
+        let redirect_server = std::thread::spawn(move || {
+            let (mut stream, _) = redirect_listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+        let target_server = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_millis(300);
+            while std::time::Instant::now() < deadline {
+                if let Ok((mut stream, _)) = target_listener.accept() {
+                    target_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let body = r#"{"signature_b64":"U0lH"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        let redirect_signer = HttpRekorKmsSigner {
+            endpoint: format!("http://{redirect_addr}/v1/sign"),
+            bearer_token: "tok".into(),
+            key_id: "k1".into(),
+            public_key_pem_b64: "UEVN".into(),
+        };
+        assert!(
+            redirect_signer
+                .sign_hashedrekord_digest(&[0x11; 32])
+                .is_err(),
+            "HttpRekorKmsSigner deve rejeitar redirect 302 com Policy::none()"
+        );
+        redirect_server.join().unwrap();
+        target_server.join().unwrap();
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "Policy::none() não pode seguir redirect em HttpRekorKmsSigner"
+        );
+
+        // 2. Corpo acima de MAX_REKOR_KMS_RESPONSE_BYTES deve ser rejeitado.
+        let oversized_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let oversized_addr = oversized_listener.local_addr().unwrap();
+        let oversized_server = std::thread::spawn(move || {
+            let (mut stream, _) = oversized_listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let pad = "A".repeat(MAX_REKOR_KMS_RESPONSE_BYTES + 128);
+            let body = format!(r#"{{"signature_b64":"{pad}"}}"#);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+
+        let oversized_signer = HttpRekorKmsSigner {
+            endpoint: format!("http://{oversized_addr}/v1/sign"),
+            bearer_token: "tok".into(),
+            key_id: "k1".into(),
+            public_key_pem_b64: "UEVN".into(),
+        };
+        assert!(
+            oversized_signer
+                .sign_hashedrekord_digest(&[0x22; 32])
+                .is_err(),
+            "HttpRekorKmsSigner deve rejeitar resposta acima de MAX_REKOR_KMS_RESPONSE_BYTES"
+        );
+        oversized_server.join().unwrap();
     }
 }
