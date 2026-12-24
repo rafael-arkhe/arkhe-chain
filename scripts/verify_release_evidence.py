@@ -11,6 +11,7 @@ Validates versioned JSON evidence bundles against:
 - schemas/release-evidence/acal-epistemic-qualification.v1.schema.json
 - schemas/release-evidence/aaca-algorithmic-competence.v1.schema.json
 - schemas/release-evidence/political-economy-regime.v1.schema.json
+- schemas/release-evidence/political-economy-pol-g3.v1.schema.json
 - schemas/release-evidence/signature-envelope.v1.schema.json
 
 Operates 100% offline using Python standard library only (no DATABASE_URL, no private keys).
@@ -76,6 +77,14 @@ from release_governance_contract import (  # noqa: E402
     EVIDENCE_POL_G2_REGIME_INVALID,
     EVIDENCE_POL_G2_TAU_INVALID,
     EVIDENCE_POL_G2_UNEXPECTED_PROPERTIES,
+    EVIDENCE_POL_G3_ATROPHY_FAILED,
+    EVIDENCE_POL_G3_ATROPHY_INVALID,
+    EVIDENCE_POL_G3_ATROPHY_MISSING,
+    EVIDENCE_POL_G3_COHORT_INSUFFICIENT,
+    EVIDENCE_POL_G3_RESIDUAL_CLAIMS_INVALID,
+    EVIDENCE_POL_G3_RESIDUAL_CLAIMS_MISSING,
+    EVIDENCE_POL_G3_RESIDUAL_CLAIMS_SUM_MISMATCH,
+    EVIDENCE_POL_G3_UNEXPECTED_PROPERTIES,
     EVIDENCE_TCB_FIELD_INVALID,
     EVIDENCE_TCB_GATE_ID_MISMATCH,
     EVIDENCE_TCB_MANIFEST_MISSING,
@@ -90,7 +99,9 @@ from release_governance_contract import (  # noqa: E402
     GATE_ID_M1,
     GATE_ID_M4,
     GATE_ID_POL_G1,
+    GATE_ID_POL_G3,
     GATE_POL_G2,
+    GATE_POL_G3,
     POL_G1_BPS_MAX,
     POL_G1_BUNDLE_ALLOWED_KEYS,
     POL_G1_FORBIDDEN_UNSEGMENTED_CODES,
@@ -109,10 +120,21 @@ from release_governance_contract import (  # noqa: E402
     POL_G2_INSTRUMENT_ALLOWED_KEYS,
     POL_G2_POLICY_GATE,
     POL_G2_REQUIRED_DIMENSIONS,
+    POL_G3_ALLOWED_REASON_CODES,
+    POL_G3_ALLOWED_VERDICTS,
+    POL_G3_ATROPHY_ALLOWED_KEYS,
+    POL_G3_BUNDLE_ALLOWED_KEYS,
+    POL_G3_CI_ALLOWED_KEYS,
+    POL_G3_MIN_COHORT_SIZE,
+    POL_G3_REQUIRED_ASSET_CLASSES,
+    POL_G3_RESIDUAL_CLAIMS_ALLOWED_KEYS,
+    POL_G3_RESIDUAL_CLAIMS_TOTAL_BPS,
+    POL_G3_RESIDUAL_HOLDER_ALLOWED_KEYS,
     RELEASE_GATE_ID_BY_CODE,
     SCHEMA_AACA,
     SCHEMA_POL_G1,
     SCHEMA_POL_G2,
+    SCHEMA_POL_G3,
     TAU_CLASSIFICATIONS,
     TAU_RELEASE_BLOCKED,
     TRUSTED_BASE_MANIFEST_ALLOWED_KEYS,
@@ -161,6 +183,7 @@ SUPPORTED_SCHEMAS = {
     SCHEMA_AACA: "aaca_algorithmic_competence",
     SCHEMA_POL_G1: POL_G1_GATE_CODE,
     SCHEMA_POL_G2: GATE_POL_G2,
+    SCHEMA_POL_G3: GATE_POL_G3,
     SCHEMA_POLITICAL_ECONOMY_REGIME: GATE_POL_G2,
 }
 
@@ -180,7 +203,12 @@ COMMERCIAL_GA_GATES = (
     "aaca_algorithmic_competence",
 )
 
-ALL_LEDGER_GATES = COMMERCIAL_GA_GATES + ("onprem_staging_rehearsal", GATE_POL_G2)
+ALL_LEDGER_GATES = COMMERCIAL_GA_GATES + (
+    "onprem_staging_rehearsal",
+    POL_G1_GATE_CODE,
+    GATE_POL_G2,
+    GATE_POL_G3,
+)
 
 TIER_REQUIRED_GATES: dict[str, tuple[str, ...]] = {
     TIER_TECHNICAL_PREVIEW: (
@@ -4674,6 +4702,350 @@ def _validate_pol_g2_bundle(
                 )
 
 
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _validate_pol_g3_bundle(
+    bundle: dict[str, Any],
+    errors: list[dict[str, Any]],
+) -> None:
+    """Valida em modo fail-closed o bundle offline do portão POL-G3 (atrofia humana e residual claims)."""
+    extra_root_keys = sorted(set(bundle.keys()) - POL_G3_BUNDLE_ALLOWED_KEYS)
+    if extra_root_keys:
+        _add_error(
+            errors,
+            EVIDENCE_POL_G3_UNEXPECTED_PROPERTIES,
+            "$",
+            f"Propriedades inesperadas no bundle POL-G3: {extra_root_keys!r}",
+        )
+
+    if bundle.get("gate") != GATE_POL_G3:
+        _add_error(
+            errors,
+            "EVIDENCE_GATE_MISMATCH",
+            "gate",
+            f"Esperado gate={GATE_POL_G3!r}",
+        )
+    if not isinstance(bundle.get("release_tag"), str) or len(bundle["release_tag"].strip()) < 2:
+        _add_error(errors, "EVIDENCE_FIELD_MISSING", "release_tag", "release_tag é obrigatório")
+    if not isinstance(bundle.get("commit_sha"), str) or not HEX40_RE.match(bundle["commit_sha"]):
+        _add_error(
+            errors,
+            "EVIDENCE_COMMIT_SHA_INVALID",
+            "commit_sha",
+            "commit_sha deve ser SHA-1 hexadecimal minúsculo de 40 caracteres",
+        )
+    if not isinstance(bundle.get("ci_run_id"), str) or not DIGITS_RE.match(bundle["ci_run_id"]):
+        _add_error(
+            errors,
+            "EVIDENCE_CI_RUN_ID_INVALID",
+            "ci_run_id",
+            "ci_run_id deve ser string numérica",
+        )
+    if bundle.get("synthetic") is not False:
+        _add_error(
+            errors,
+            "EVIDENCE_SYNTHETIC_FORBIDDEN",
+            "synthetic",
+            "synthetic deve ser false para evidência offline POL-G3",
+        )
+    if not _is_valid_utc_iso8601(bundle.get("executed_at_utc")):
+        _add_error(
+            errors,
+            "EVIDENCE_TIMESTAMP_INVALID",
+            "executed_at_utc",
+            "Timestamp UTC ISO-8601 inválido",
+        )
+
+    atrophy = bundle.get("human_skill_atrophy")
+    if not isinstance(atrophy, dict) or not atrophy:
+        _add_error(
+            errors,
+            EVIDENCE_POL_G3_ATROPHY_MISSING,
+            "human_skill_atrophy",
+            "Avaliação longitudinal human_skill_atrophy é obrigatória para POL-G3",
+        )
+    else:
+        extra_atrophy_keys = sorted(set(atrophy.keys()) - POL_G3_ATROPHY_ALLOWED_KEYS)
+        if extra_atrophy_keys:
+            _add_error(
+                errors,
+                EVIDENCE_POL_G3_UNEXPECTED_PROPERTIES,
+                "human_skill_atrophy",
+                f"Propriedades inesperadas em human_skill_atrophy: {extra_atrophy_keys!r}",
+            )
+        if atrophy.get("gate_id") != GATE_POL_G3:
+            _add_error(
+                errors,
+                EVIDENCE_POL_G3_ATROPHY_INVALID,
+                "human_skill_atrophy.gate_id",
+                f"human_skill_atrophy.gate_id deve ser {GATE_POL_G3!r}",
+            )
+        task_domain = atrophy.get("task_domain")
+        if not isinstance(task_domain, str) or len(task_domain.strip()) < 1:
+            _add_error(
+                errors,
+                EVIDENCE_POL_G3_ATROPHY_INVALID,
+                "human_skill_atrophy.task_domain",
+                "human_skill_atrophy.task_domain deve ser string não vazia",
+            )
+        cohort_size = atrophy.get("cohort_size")
+        if not _is_strict_int(cohort_size) or cohort_size < POL_G3_MIN_COHORT_SIZE:
+            _add_error(
+                errors,
+                EVIDENCE_POL_G3_COHORT_INSUFFICIENT,
+                "human_skill_atrophy.cohort_size",
+                f"human_skill_atrophy.cohort_size deve ser inteiro >= {POL_G3_MIN_COHORT_SIZE} (recebido {cohort_size!r})",
+            )
+        exposure_days = atrophy.get("exposure_window_days")
+        if not _is_strict_int(exposure_days) or exposure_days < 1:
+            _add_error(
+                errors,
+                EVIDENCE_POL_G3_ATROPHY_INVALID,
+                "human_skill_atrophy.exposure_window_days",
+                "human_skill_atrophy.exposure_window_days deve ser inteiro >= 1",
+            )
+        for score_field in ("baseline_unassisted_score", "post_exposure_unassisted_score"):
+            score_val = atrophy.get(score_field)
+            if not _is_finite_json_number(score_val) or not (0.0 <= float(score_val) <= 1.0):
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G3_ATROPHY_INVALID,
+                    f"human_skill_atrophy.{score_field}",
+                    f"human_skill_atrophy.{score_field} deve ser número finito em [0.0, 1.0]",
+                )
+        delta_bps = atrophy.get("delta_bps")
+        if not _is_strict_int(delta_bps) or not (-10_000 <= delta_bps <= 10_000):
+            _add_error(
+                errors,
+                EVIDENCE_POL_G3_ATROPHY_INVALID,
+                "human_skill_atrophy.delta_bps",
+                "human_skill_atrophy.delta_bps é obrigatório e deve ser inteiro em [-10000, 10000]",
+            )
+        ci = atrophy.get("confidence_interval_bps")
+        if not isinstance(ci, dict):
+            _add_error(
+                errors,
+                EVIDENCE_POL_G3_ATROPHY_INVALID,
+                "human_skill_atrophy.confidence_interval_bps",
+                "human_skill_atrophy.confidence_interval_bps é obrigatório",
+            )
+        else:
+            extra_ci_keys = sorted(set(ci.keys()) - POL_G3_CI_ALLOWED_KEYS)
+            if extra_ci_keys:
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G3_UNEXPECTED_PROPERTIES,
+                    "human_skill_atrophy.confidence_interval_bps",
+                    f"Propriedades inesperadas em confidence_interval_bps: {extra_ci_keys!r}",
+                )
+            lower_bps = ci.get("lower_bps")
+            upper_bps = ci.get("upper_bps")
+            conf_level = ci.get("confidence_level")
+            if (
+                not _is_strict_int(lower_bps)
+                or not _is_strict_int(upper_bps)
+                or not (-10_000 <= lower_bps <= 10_000)
+                or not (-10_000 <= upper_bps <= 10_000)
+                or lower_bps > upper_bps
+            ):
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G3_ATROPHY_INVALID,
+                    "human_skill_atrophy.confidence_interval_bps",
+                    "lower_bps e upper_bps devem ser inteiros em [-10000, 10000] com lower_bps <= upper_bps",
+                )
+            if not _is_finite_json_number(conf_level) or not (0.0 < float(conf_level) < 1.0):
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G3_ATROPHY_INVALID,
+                    "human_skill_atrophy.confidence_interval_bps.confidence_level",
+                    "confidence_level deve ser número finito em (0.0, 1.0)",
+                )
+        max_reg = atrophy.get("max_allowed_regression_bps")
+        if not _is_strict_int(max_reg) or not (0 <= max_reg <= 10_000):
+            _add_error(
+                errors,
+                EVIDENCE_POL_G3_ATROPHY_INVALID,
+                "human_skill_atrophy.max_allowed_regression_bps",
+                "max_allowed_regression_bps deve ser inteiro em [0, 10000]",
+            )
+        verdict = atrophy.get("verdict")
+        if not isinstance(verdict, str) or verdict not in POL_G3_ALLOWED_VERDICTS:
+            _add_error(
+                errors,
+                EVIDENCE_POL_G3_ATROPHY_INVALID,
+                "human_skill_atrophy.verdict",
+                f"verdict deve estar em {sorted(POL_G3_ALLOWED_VERDICTS)} (recebido {verdict!r})",
+            )
+        elif verdict == "FAIL":
+            _add_error(
+                errors,
+                EVIDENCE_POL_G3_ATROPHY_FAILED,
+                "human_skill_atrophy.verdict",
+                "Avaliação de atrofia de habilidades humanas falhou no portão POL-G3 (verdict='FAIL')",
+            )
+        reason_code = atrophy.get("reason_code")
+        if not isinstance(reason_code, str) or reason_code not in POL_G3_ALLOWED_REASON_CODES:
+            _add_error(
+                errors,
+                EVIDENCE_POL_G3_ATROPHY_INVALID,
+                "human_skill_atrophy.reason_code",
+                f"reason_code inválido para POL-G3: {reason_code!r}",
+            )
+        elif verdict == "PASS" and reason_code != "OK":
+            _add_error(
+                errors,
+                EVIDENCE_POL_G3_ATROPHY_INVALID,
+                "human_skill_atrophy.reason_code",
+                f"verdict='PASS' exige reason_code='OK' (recebido {reason_code!r})",
+            )
+        atrophy_digest = atrophy.get("audit_digest")
+        if atrophy_digest == ZERO_SHA256:
+            _add_error(
+                errors,
+                EVIDENCE_ZERO_SHA256_FORBIDDEN,
+                "human_skill_atrophy.audit_digest",
+                "human_skill_atrophy.audit_digest não pode ser SHA-256 zerado",
+            )
+        elif not isinstance(atrophy_digest, str) or not HEX64_RE.match(atrophy_digest):
+            _add_error(
+                errors,
+                EVIDENCE_POL_G3_ATROPHY_INVALID,
+                "human_skill_atrophy.audit_digest",
+                "human_skill_atrophy.audit_digest é obrigatório e deve ser SHA-256 hexadecimal minúsculo de 64 caracteres",
+            )
+
+    residual = bundle.get("residual_claims")
+    if not isinstance(residual, dict) or not residual:
+        _add_error(
+            errors,
+            EVIDENCE_POL_G3_RESIDUAL_CLAIMS_MISSING,
+            "residual_claims",
+            "Registro residual_claims é obrigatório para POL-G3",
+        )
+    else:
+        extra_res_keys = sorted(set(residual.keys()) - POL_G3_RESIDUAL_CLAIMS_ALLOWED_KEYS)
+        if extra_res_keys:
+            _add_error(
+                errors,
+                EVIDENCE_POL_G3_UNEXPECTED_PROPERTIES,
+                "residual_claims",
+                f"Propriedades inesperadas em residual_claims: {extra_res_keys!r}",
+            )
+        total_bps_declared = residual.get("total_control_share_bps")
+        if (
+            not _is_strict_int(total_bps_declared)
+            or total_bps_declared != POL_G3_RESIDUAL_CLAIMS_TOTAL_BPS
+        ):
+            _add_error(
+                errors,
+                EVIDENCE_POL_G3_RESIDUAL_CLAIMS_SUM_MISMATCH,
+                "residual_claims.total_control_share_bps",
+                f"residual_claims.total_control_share_bps deve ser exatamente {POL_G3_RESIDUAL_CLAIMS_TOTAL_BPS} bps",
+            )
+        res_digest = residual.get("audit_digest")
+        if res_digest == ZERO_SHA256:
+            _add_error(
+                errors,
+                EVIDENCE_ZERO_SHA256_FORBIDDEN,
+                "residual_claims.audit_digest",
+                "residual_claims.audit_digest não pode ser SHA-256 zerado",
+            )
+        elif not isinstance(res_digest, str) or not HEX64_RE.match(res_digest):
+            _add_error(
+                errors,
+                EVIDENCE_POL_G3_RESIDUAL_CLAIMS_INVALID,
+                "residual_claims.audit_digest",
+                "residual_claims.audit_digest é obrigatório e deve ser SHA-256 hexadecimal minúsculo de 64 caracteres",
+            )
+        for asset_class in POL_G3_REQUIRED_ASSET_CLASSES:
+            asset_prefix = f"residual_claims.{asset_class}"
+            holders = residual.get(asset_class)
+            if not isinstance(holders, list) or len(holders) == 0:
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G3_RESIDUAL_CLAIMS_MISSING,
+                    asset_prefix,
+                    f"Lista obrigatória de detentores ausente ou vazia para {asset_class}",
+                )
+                continue
+            asset_sum_bps = 0
+            asset_valid = True
+            for idx, holder in enumerate(holders):
+                holder_prefix = f"{asset_prefix}[{idx}]"
+                if not isinstance(holder, dict):
+                    asset_valid = False
+                    _add_error(
+                        errors,
+                        EVIDENCE_POL_G3_RESIDUAL_CLAIMS_INVALID,
+                        holder_prefix,
+                        f"Detentor inválido em {holder_prefix}: esperado objeto JSON",
+                    )
+                    continue
+                extra_holder_keys = sorted(set(holder.keys()) - POL_G3_RESIDUAL_HOLDER_ALLOWED_KEYS)
+                if extra_holder_keys:
+                    _add_error(
+                        errors,
+                        EVIDENCE_POL_G3_UNEXPECTED_PROPERTIES,
+                        holder_prefix,
+                        f"Propriedades inesperadas em {holder_prefix}: {extra_holder_keys!r}",
+                    )
+                holder_id = holder.get("holder_id")
+                if not isinstance(holder_id, str) or len(holder_id.strip()) < 1:
+                    asset_valid = False
+                    _add_error(
+                        errors,
+                        EVIDENCE_POL_G3_RESIDUAL_CLAIMS_INVALID,
+                        f"{holder_prefix}.holder_id",
+                        "holder_id deve ser string não vazia",
+                    )
+                jurisdiction = holder.get("jurisdiction")
+                if not isinstance(jurisdiction, str) or len(jurisdiction.strip()) < 2:
+                    asset_valid = False
+                    _add_error(
+                        errors,
+                        EVIDENCE_POL_G3_RESIDUAL_CLAIMS_INVALID,
+                        f"{holder_prefix}.jurisdiction",
+                        "jurisdiction deve ser string com mínimo de 2 caracteres",
+                    )
+                legal_basis = holder.get("legal_basis")
+                if not isinstance(legal_basis, str) or len(legal_basis.strip()) < 2:
+                    asset_valid = False
+                    _add_error(
+                        errors,
+                        EVIDENCE_POL_G3_RESIDUAL_CLAIMS_INVALID,
+                        f"{holder_prefix}.legal_basis",
+                        "legal_basis deve ser string com mínimo de 2 caracteres",
+                    )
+                share_bps = holder.get("control_share_bps")
+                if not _is_strict_int(share_bps) or not (
+                    1 <= share_bps <= POL_G3_RESIDUAL_CLAIMS_TOTAL_BPS
+                ):
+                    asset_valid = False
+                    _add_error(
+                        errors,
+                        EVIDENCE_POL_G3_RESIDUAL_CLAIMS_INVALID,
+                        f"{holder_prefix}.control_share_bps",
+                        f"control_share_bps deve ser inteiro em [1, {POL_G3_RESIDUAL_CLAIMS_TOTAL_BPS}]",
+                    )
+                else:
+                    asset_sum_bps += share_bps
+            if asset_valid and asset_sum_bps != POL_G3_RESIDUAL_CLAIMS_TOTAL_BPS:
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G3_RESIDUAL_CLAIMS_SUM_MISMATCH,
+                    asset_prefix,
+                    (
+                        f"Soma de control_share_bps em {asset_class} ({asset_sum_bps} bps) "
+                        f"deve ser exatamente {POL_G3_RESIDUAL_CLAIMS_TOTAL_BPS} bps"
+                    ),
+                )
+
+    validate_trusted_base_manifest(bundle, expected_gate_id=GATE_ID_POL_G3, errors=errors)
+
+
 def verify_evidence_bundle(
     bundle: dict[str, Any],
     *,
@@ -4731,6 +5103,7 @@ def verify_evidence_bundle(
         "aaca_algorithmic_competence",
         POL_G1_GATE_CODE,
         GATE_POL_G2,
+        GATE_POL_G3,
     )
     _verify_signature_envelope(
         bundle,
@@ -4767,6 +5140,8 @@ def verify_evidence_bundle(
         validate_pol_g1_bundle(bundle, errors)
     elif schema == SCHEMA_POL_G2:
         _validate_pol_g2_bundle(bundle, errors)
+    elif schema == SCHEMA_POL_G3:
+        _validate_pol_g3_bundle(bundle, errors)
     elif schema == SCHEMA_POLITICAL_ECONOMY_REGIME:
         _validate_political_economy_regime_bundle(bundle, errors)
 
