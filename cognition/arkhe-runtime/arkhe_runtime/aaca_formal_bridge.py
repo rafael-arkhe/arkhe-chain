@@ -49,6 +49,18 @@ AACA_MIN_RL_HORIZON_STEPS: int = 1
 AACA_MIN_RL_DISCOUNTED_SAFETY_BOUND: float = 0.0
 AACA_MIN_FORMAL_ASSUMPTIONS: int = 1
 
+CAUSAL_ATTENTION_BPS_SCALE: int = 10_000
+CAUSAL_ATTENTION_DEFAULT_SIMPLEX_TOL_BPS: int = 1
+CAUSAL_ATTENTION_DEFAULT_SHIFT_TOL_BPS: int = 1
+CAUSAL_ATTENTION_INVARIANT_ID: str = "INV-ARKHE-02"
+CAUSAL_ATTENTION_PRIMARY_THEOREM_ID: str = "LLM.causal_attention_in_convex_envelope"
+CAUSAL_ATTENTION_LEAN_THEOREM_IDS: tuple[str, ...] = (
+    "LLM.softmax_weights_simplex",
+    "LLM.softmax_shift_invariant",
+    "LLM.causal_mask_zero_future",
+    "LLM.causal_attention_in_convex_envelope",
+)
+
 # Tabela canônica sincronizada com `rafael-arkhe/arkhe/lean-llm-agi/AacaFormalVerification.lean`.
 AACA_LEAN_VERDICT_CODES: dict[int, str] = {
     0: "OK",
@@ -176,6 +188,39 @@ class AacaFormalCertificate:
 
 
 @dataclass(frozen=True)
+class CausalAttentionInvariantCheck:
+    """Entrada determinística em pontos-base (`bps`) para verificar `INV-ARKHE-02`.
+
+    Espelha os teoremas internos de `LLM.lean` (`softmax_weights_simplex`,
+    `softmax_shift_invariant`, `causal_mask_zero_future` e
+    `causal_attention_in_convex_envelope`) em aritmética inteira/ponto-fixo.
+    """
+
+    query_index: int
+    weights_bps: tuple[int, ...]
+    shifted_weights_bps: tuple[int, ...] | None = None
+    simplex_tol_bps: int = CAUSAL_ATTENTION_DEFAULT_SIMPLEX_TOL_BPS
+    shift_tol_bps: int = CAUSAL_ATTENTION_DEFAULT_SHIFT_TOL_BPS
+    theorem_id: str = CAUSAL_ATTENTION_PRIMARY_THEOREM_ID
+    invariant_id: str = CAUSAL_ATTENTION_INVARIANT_ID
+
+
+@dataclass(frozen=True)
+class CausalAttentionInvariantReceipt:
+    """Recibo determinístico da ponte formal vinculando `INV-ARKHE-02` ao `theorem_id` Lean."""
+
+    passed: bool
+    verdict_code: AacaLeanVerdictCode
+    invariant_id: str
+    theorem_id: str
+    linked_theorems: tuple[str, ...]
+    simplex_sum_bps: int
+    future_leak_indices: tuple[int, ...]
+    max_shift_drift_bps: int
+    failure_reasons: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class RobustModelPromotionRequest:
     """Solicitação de promoção de modelo no gate formal AACA."""
 
@@ -185,6 +230,7 @@ class RobustModelPromotionRequest:
     formal_certificate: AacaFormalCertificate | None
     claimed_epistemic_state: EpistemicState | None = None
     algorithm_card: AlgorithmCardV1 | None = None
+    causal_attention_check: CausalAttentionInvariantCheck | None = None
 
 
 @dataclass(frozen=True)
@@ -200,6 +246,7 @@ class RobustModelPromotionVerdict:
     vanilla_gap: float | None
     failure_reasons: tuple[str, ...] = ()
     rejection_status: AacaFormalBridgeRejectionStatus = AacaFormalBridgeRejectionStatus.NONE
+    causal_attention_receipt: CausalAttentionInvariantReceipt | None = None
 
 
 @runtime_checkable
@@ -217,6 +264,13 @@ class AacaFormalBridgeProtocol(Protocol):
         has_vanilla_gap: bool = True,
     ) -> AacaLeanVerdictCode:
         """Valida o certificado formal em ponto fixo espelhando `AacaFormalVerification.lean`."""
+        ...
+
+    def verify_causal_attention_invariants(
+        self,
+        check: CausalAttentionInvariantCheck,
+    ) -> CausalAttentionInvariantReceipt:
+        """Valida invariantes internos de atenção causal em pontos-base (`INV-ARKHE-02`)."""
         ...
 
     def evaluate_robust_model_promotion(
@@ -333,6 +387,13 @@ def validate_attention_envelope(spec: AttentionEnvelopeCertSpec) -> AacaLeanVerd
     if out_lip * AACA_FIXED_POINT_SCALE < l1_pert * val_max:
         return AacaLeanVerdictCode.ERR_AACA_ATTN_ENVELOPE
     return AacaLeanVerdictCode.OK
+
+
+def verify_causal_attention_invariants_bps(
+    check: CausalAttentionInvariantCheck,
+) -> CausalAttentionInvariantReceipt:
+    """Valida invariantes de atenção causal em ponto fixo (`bps`, `INV-ARKHE-02`)."""
+    raise NotImplementedError("implementação pendente no commit 2")
 
 
 def validate_rl_policy_safety(spec: RlPolicySafetyCertSpec) -> AacaLeanVerdictCode:
