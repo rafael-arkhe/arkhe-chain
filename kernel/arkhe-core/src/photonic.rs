@@ -257,6 +257,33 @@ impl OpticalCandidateAct {
         }
         Ok(())
     }
+
+    /// Constrói um novo `OpticalCandidateAct` determinístico para escalonamento em Ring 6
+    /// (`L4 -> RING 6 (R1-R9)`) quando ocorre drift de bias TFLN fora do envelope,
+    /// substituindo qualquer ajuste silencioso por governança explícita.
+    pub fn ring6_bias_drift_escalation(
+        &self,
+        observed_drift_mv: i32,
+        now_ns: u64,
+    ) -> OpticalCandidateAct {
+        OpticalCandidateAct {
+            act_id: format!("ring6-bias-drift:{}:{observed_drift_mv}mv", self.act_id),
+            act_type: OpticalActType::Ring6BiasDriftEscalation,
+            package_id: self.package_id.clone(),
+            chiplet_id: self.chiplet_id.clone(),
+            lane_id: self.lane_id.clone(),
+            wavelength_nm: self.wavelength_nm,
+            route: format!("{}|{}", RING6_PHOTONIC_ESCALATION_PATH, self.route),
+            tenant: self.tenant.clone(),
+            data_class: self.data_class.clone(),
+            policy_epoch: self.policy_epoch,
+            freshness_ns: now_ns,
+            revocation_state: self.revocation_state,
+            nonce: format!("ring6-nonce:{}", self.digest().to_hex()),
+            power_bound_mw: self.power_bound_mw,
+            thermal_bound_c: self.thermal_bound_c,
+        }
+    }
 }
 
 /// Handle de efetivação com semântica estrita `SINGLE_USE`, vinculado a
@@ -302,6 +329,34 @@ impl ExecutionHandle {
     pub fn digest(&self) -> Digest32 {
         CanonicalEncode::object_digest(self)
     }
+
+    /// Verifica de forma fail-closed que o handle mantém semântica `SINGLE_USE` e está
+    /// vinculado exatamente ao ato, envelope e `route_commitment` esperados.
+    pub fn verify_binding(
+        &self,
+        act: &OpticalCandidateAct,
+        envelope: &PhotonicPolicyEnvelope,
+        expected_commitment: Digest32,
+    ) -> Result<(), PhotonicFinalityError> {
+        if self.handle_id.trim().is_empty()
+            || self.semantics != HandleSemantics::SingleUse
+            || self.act_id != act.act_id
+            || self.wavelength_id != envelope.wavelength_id
+            || self.switch_port != envelope.switch_port
+            || self.route != act.route
+            || self.tenant != act.tenant
+            || self.policy_epoch != envelope.current_policy_epoch
+            || self.safety_plane_epoch != envelope.safety_plane_epoch
+            || self.route_commitment != expected_commitment
+            || self.nonce != act.nonce
+        {
+            return Err(PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedInvalidReceipt,
+                "ExecutionHandle diverge da vinculação canônica SINGLE_USE esperada pelo ActionGate",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Recibo de finalidade fotônica contendo `policy_epoch`, `safety_plane_epoch` e `route_commitment`,
@@ -344,6 +399,34 @@ impl FinalityReceipt {
     /// Digest criptográfico canônico do recibo de finalidade.
     pub fn digest(&self) -> Digest32 {
         CanonicalEncode::object_digest(self)
+    }
+
+    /// Verifica de forma fail-closed que o recibo de finalidade preserva `policy_epoch`,
+    /// `safety_plane_epoch`, `route_commitment` e todos os vínculos de auditoria do handle.
+    pub fn verify_binding(
+        &self,
+        act: &OpticalCandidateAct,
+        handle: &ExecutionHandle,
+        envelope: &PhotonicPolicyEnvelope,
+        expected_commitment: Digest32,
+    ) -> Result<(), PhotonicFinalityError> {
+        if self.act_id != act.act_id
+            || self.handle_id != handle.handle_id
+            || self.policy_epoch != envelope.current_policy_epoch
+            || self.safety_plane_epoch != envelope.safety_plane_epoch
+            || self.route_commitment != expected_commitment
+            || self.wavelength_id != handle.wavelength_id
+            || self.switch_port != handle.switch_port
+            || self.route != act.route
+            || self.tenant != act.tenant
+            || self.issued_at_ns == 0
+        {
+            return Err(PhotonicFinalityError::new(
+                PhotonicRejectionCode::RejectedInvalidReceipt,
+                "FinalityReceipt diverge de policy_epoch, safety_plane_epoch ou route_commitment",
+            ));
+        }
+        Ok(())
     }
 }
 

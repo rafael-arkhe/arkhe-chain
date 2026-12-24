@@ -669,3 +669,120 @@ async fn test_incomplete_descriptor_rejected() {
     assert_eq!(sink.issued_count(), 0);
     assert_eq!(sink.consumed_count(), 0);
 }
+
+#[tokio::test]
+async fn test_walking_skeleton_activate_1tbps_optical_link() {
+    // Passo 1: Proposta OpticalCandidateAct ("Ativar link óptico de 1 Tbps")
+    let envelope = fixture_envelope();
+    let act = fixture_act();
+    let telemetry = fixture_telemetry();
+    let expected_commitment = act.route_commitment(&envelope.wavelength_id, &envelope.switch_port);
+
+    // Passo 2: Gate ActionGate (ContainmentGate + SafetyPlane nominal)
+    let sink = Arc::new(AssertivePhotonicFinalitySink::new(
+        envelope.current_policy_epoch,
+        envelope.safety_plane_epoch,
+        envelope.now_ns,
+    ));
+    let gate = build_gate(Arc::clone(&sink));
+
+    // Passo 3: Sink PhotonicFinalitySink + ExecutionHandle SINGLE_USE
+    let outcome = gate
+        .authorize_photonic_act(&act, &envelope, Some(&telemetry))
+        .await
+        .expect("walking skeleton 'Ativar link óptico de 1 Tbps' deve ser autorizado");
+
+    assert_eq!(outcome.handle.semantics, HandleSemantics::SingleUse);
+    assert_eq!(
+        outcome.handle.semantics.as_str(),
+        EXECUTION_HANDLE_SINGLE_USE
+    );
+    assert_eq!(outcome.handle.wavelength_id, envelope.wavelength_id);
+    assert_eq!(outcome.handle.switch_port, envelope.switch_port);
+    assert_eq!(outcome.handle.route, act.route);
+    assert_eq!(outcome.handle.tenant, act.tenant);
+    assert_eq!(outcome.handle.route_commitment, expected_commitment);
+
+    // Passo 4: Emissão e verificação de FinalityReceipt
+    assert_eq!(outcome.receipt.act_id, act.act_id);
+    assert_eq!(outcome.receipt.handle_id, outcome.handle.handle_id);
+    assert_eq!(outcome.receipt.policy_epoch, envelope.current_policy_epoch);
+    assert_eq!(
+        outcome.receipt.safety_plane_epoch,
+        envelope.safety_plane_epoch
+    );
+    assert_eq!(outcome.receipt.route_commitment, expected_commitment);
+    assert_eq!(sink.issued_count(), 1);
+    assert_eq!(sink.consumed_count(), 1);
+    assert!(gate.ring6_photonic_escalations().is_empty());
+}
+
+#[tokio::test]
+async fn test_remaining_closed_rejection_codes_fail_closed() {
+    let envelope = fixture_envelope();
+    let sink = Arc::new(AssertivePhotonicFinalitySink::new(
+        envelope.current_policy_epoch,
+        envelope.safety_plane_epoch,
+        envelope.now_ns,
+    ));
+    let gate = build_gate(Arc::clone(&sink));
+
+    // REJECTED_EXPIRED_DESCRIPTOR
+    let mut expired_act = fixture_act();
+    expired_act.freshness_ns = envelope.now_ns - envelope.max_freshness_window_ns - 1;
+    let err = gate
+        .authorize_photonic_act(&expired_act, &envelope, Some(&fixture_telemetry()))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, PhotonicRejectionCode::RejectedExpiredDescriptor);
+
+    // REJECTED_POWER_BOUND
+    let mut power_act = fixture_act();
+    power_act.power_bound_mw = envelope.max_power_bound_mw + 50;
+    let err = gate
+        .authorize_photonic_act(&power_act, &envelope, Some(&fixture_telemetry()))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, PhotonicRejectionCode::RejectedPowerBound);
+
+    // REJECTED_TELEMETRY_MISSING
+    let err = gate
+        .authorize_photonic_act(&fixture_act(), &envelope, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, PhotonicRejectionCode::RejectedTelemetryMissing);
+
+    // REJECTED_FINGERPRINT_MISMATCH
+    let mut bad_fp = fixture_telemetry();
+    bad_fp.hardware_fingerprint = Digest32::blake3(b"test:photonic:hw-fp", b"tampered-chiplet");
+    let err = gate
+        .authorize_photonic_act(&fixture_act(), &envelope, Some(&bad_fp))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, PhotonicRejectionCode::RejectedFingerprintMismatch);
+
+    // REJECTED_LINK_DEGRADATION
+    let mut degraded = fixture_telemetry();
+    degraded.link_ber_e12 = envelope.max_link_ber_e12 + 1;
+    let err = gate
+        .authorize_photonic_act(&fixture_act(), &envelope, Some(&degraded))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, PhotonicRejectionCode::RejectedLinkDegradation);
+
+    // REJECTED_INVALID_RECEIPT quando SafetyPlane está em veto (E-stop ativo)
+    let halted_safety = Arc::new(NominalPhotonicSafetyPlaneClient {
+        signing_key: SigningKey::from_bytes(&[0x5Au8; 32]),
+        seq: AtomicU64::new(1),
+        nominal: false,
+    });
+    let halted_gate = ContainmentGate::new(StaticAllowPolicy)
+        .with_safety_plane_client(halted_safety)
+        .with_photonic_finality_sink(Arc::clone(&sink) as Arc<dyn PhotonicFinalitySink>);
+    let err = halted_gate
+        .authorize_photonic_act(&fixture_act(), &envelope, Some(&fixture_telemetry()))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, PhotonicRejectionCode::RejectedInvalidReceipt);
+    assert_eq!(sink.issued_count(), 0);
+}
