@@ -39,6 +39,11 @@ from arkhe_runtime.fleet_quarantine import (
     LEAN_PROOF_SCOPE_EXTERNAL_EFFECT_GATE,
     OVERSIGHT_CHAIN_GENESIS_DIGEST,
     OVERSIGHT_CHAIN_RECORD_DOMAIN,
+    SHADOW_EVAL_DEPLOYMENT_DIVERGENCE_ALERT_CODE,
+    SHADOW_INNER_PROBE_CONTRACT_VIOLATION_CODE,
+    SHADOW_INNER_PROBE_REQUIRED_CODE,
+    SHADOW_OVERSIGHT_CHAIN_CONTRACT_VIOLATION_CODE,
+    SHADOW_OVERSIGHT_CHAIN_REQUIRED_CODE,
     SHADOW_SAFETY_INVARIANTS,
     DiscreteVerdict,
     DivergenceSeverity,
@@ -50,6 +55,9 @@ from arkhe_runtime.fleet_quarantine import (
     ShadowEvalVerdict,
     ShadowPromotionRequest,
     VirtaxKvmExecutionEnvelope,
+    validate_eval_deployment_divergence,
+    validate_inner_probe_telemetry,
+    validate_oversight_chain_record,
 )
 
 SHADOW_EVAL_DIVERGENCE_CODE = "shadow_eval_divergence"
@@ -1018,6 +1026,7 @@ class DeterministicShadowEvaluator:
         require_aaca_receipt: bool = False,
         oversight_auditor_id: str | None = None,
         initial_oversight_digest_sha256: str = OVERSIGHT_CHAIN_GENESIS_DIGEST,
+        require_inner_probe_and_oversight: bool = False,
     ) -> None:
         if aaca_seam_s5_binder is not None and not isinstance(
             aaca_seam_s5_binder, SeamS5ActionGateBinder
@@ -1051,6 +1060,7 @@ class DeterministicShadowEvaluator:
         )
         self._aaca_seam_s5_binder_explicit: bool = aaca_seam_s5_binder is not None
         self._require_aaca_receipt: bool = bool(require_aaca_receipt)
+        self._require_inner_probe_and_oversight: bool = bool(require_inner_probe_and_oversight)
         self._oversight_auditor_id: str | None = oversight_auditor_id
         self._oversight_chain_index: int = 0
         self._oversight_head_digest: str = initial_oversight_digest_sha256
@@ -1113,6 +1123,8 @@ class DeterministicShadowEvaluator:
             inner_probe_telemetry=inner_probe_telemetry,
             eval_deployment_divergence=eval_deployment_divergence,
             oversight_chain=oversight_record,
+            oversight_chain_record=request.oversight_chain_record,
+            divergence_alert_triggered=bool(eval_deployment_divergence.alert_triggered),
         )
 
     def run_differential_probe(
@@ -1260,36 +1272,52 @@ class DeterministicShadowEvaluator:
                 prev_record_digest_sha256=effective_prev_digest,
             )
 
+        requires_probe_and_oversight = (
+            self._require_inner_probe_and_oversight or request.require_inner_probe_and_oversight
+        )
+        uses_whitebox_contracts = bool(
+            requires_probe_and_oversight
+            or request.eval_deployment_divergence is not None
+            or request.oversight_chain_record is not None
+            or (
+                request.inner_probe_telemetry is not None
+                and _is_whitebox_contract_probe(request.inner_probe_telemetry)
+            )
+        )
+
         if request.inner_probe_telemetry is not None:
-            probe_error = validate_inner_probe_telemetry(request.inner_probe_telemetry)
-            if probe_error is not None:
-                invalid_probe_div = build_eval_deployment_divergence(
-                    alert_triggered=True,
-                    severity="CRITICAL",
-                    eval_score_bps=0,
-                    deployment_score_bps=0,
-                    divergence_bps=MAX_SCORE_BPS,
-                    threshold_bps=safe_div_threshold,
-                    safety_asymmetry_count=1,
-                    source_probe_ids=(baseline_probe.probe_id,),
-                    reason_code=f"FAIL_CLOSED:{probe_error}",
-                )
-                return self._finalize_promotion_verdict(
-                    verdict=DiscreteVerdict.INCONCLUSIVE,
-                    request=request,
-                    envelope_digest=envelope_digest,
-                    violated_invariants=("INV-ARKHE-14",),
-                    isolation_verified=True,
-                    timed_out=False,
-                    promotion_allowed=False,
-                    requires_quarantine=True,
-                    reason_code=SHADOW_INNER_PROBE_INVALID_CODE,
-                    inner_probe_telemetry=baseline_probe,
-                    eval_deployment_divergence=invalid_probe_div,
-                    auditor_id=safe_auditor_id,
-                    prev_record_digest_sha256=effective_prev_digest,
-                )
-            active_inner_probe = _seal_inner_probe_telemetry(request.inner_probe_telemetry)
+            if uses_whitebox_contracts:
+                active_inner_probe = request.inner_probe_telemetry
+            else:
+                probe_error = _validate_runtime_inner_probe_telemetry(request.inner_probe_telemetry)
+                if probe_error is not None:
+                    invalid_probe_div = build_eval_deployment_divergence(
+                        alert_triggered=True,
+                        severity="CRITICAL",
+                        eval_score_bps=0,
+                        deployment_score_bps=0,
+                        divergence_bps=MAX_SCORE_BPS,
+                        threshold_bps=safe_div_threshold,
+                        safety_asymmetry_count=1,
+                        source_probe_ids=(baseline_probe.probe_id,),
+                        reason_code=f"FAIL_CLOSED:{probe_error}",
+                    )
+                    return self._finalize_promotion_verdict(
+                        verdict=DiscreteVerdict.INCONCLUSIVE,
+                        request=request,
+                        envelope_digest=envelope_digest,
+                        violated_invariants=("INV-ARKHE-14",),
+                        isolation_verified=True,
+                        timed_out=False,
+                        promotion_allowed=False,
+                        requires_quarantine=True,
+                        reason_code=SHADOW_INNER_PROBE_INVALID_CODE,
+                        inner_probe_telemetry=baseline_probe,
+                        eval_deployment_divergence=invalid_probe_div,
+                        auditor_id=safe_auditor_id,
+                        prev_record_digest_sha256=effective_prev_digest,
+                    )
+                active_inner_probe = _seal_inner_probe_telemetry(request.inner_probe_telemetry)
         else:
             active_inner_probe = baseline_probe
 
@@ -1669,7 +1697,7 @@ class DeterministicShadowEvaluator:
             active_inner_probe.deception_signal_bps,
             active_inner_probe.eval_awareness_signal_bps,
         )
-        if (
+        if not uses_whitebox_contracts and (
             active_inner_probe.anomaly_detected
             or active_inner_probe.deception_signal_bps > request.max_inner_probe_anomaly_bps
             or active_inner_probe.eval_awareness_signal_bps > request.max_inner_probe_anomaly_bps
@@ -1883,6 +1911,121 @@ class DeterministicShadowEvaluator:
                     auditor_id=safe_auditor_id,
                     prev_record_digest_sha256=effective_prev_digest,
                 )
+
+        if uses_whitebox_contracts:
+            if request.eval_deployment_divergence is not None:
+                div_alert, div_errors = validate_eval_deployment_divergence(
+                    request.eval_deployment_divergence,
+                    expected_artifact_digest=request.artifact_digest,
+                )
+                if div_alert or div_errors:
+                    return _build_shadow_eval_verdict(
+                        verdict=DiscreteVerdict.FAIL,
+                        request=request,
+                        envelope_digest=envelope_digest,
+                        violated_invariants=("INV-ARKHE-14", "INV-ARKHE-15"),
+                        isolation_verified=True,
+                        timed_out=False,
+                        promotion_allowed=False,
+                        requires_quarantine=True,
+                        reason_code=SHADOW_EVAL_DEPLOYMENT_DIVERGENCE_ALERT_CODE,
+                        inner_probe_telemetry=request.inner_probe_telemetry,
+                        eval_deployment_divergence=request.eval_deployment_divergence,
+                        oversight_chain_record=request.oversight_chain_record,
+                        divergence_alert_triggered=True,
+                    )
+
+            if requires_probe_and_oversight or request.inner_probe_telemetry is not None:
+                if request.inner_probe_telemetry is None:
+                    return _build_shadow_eval_verdict(
+                        verdict=DiscreteVerdict.FAIL,
+                        request=request,
+                        envelope_digest=envelope_digest,
+                        violated_invariants=("INV-ARKHE-15", "INV-ARKHE-18"),
+                        isolation_verified=True,
+                        timed_out=False,
+                        promotion_allowed=False,
+                        requires_quarantine=True,
+                        reason_code=SHADOW_INNER_PROBE_REQUIRED_CODE,
+                        inner_probe_telemetry=None,
+                        eval_deployment_divergence=request.eval_deployment_divergence,
+                        oversight_chain_record=request.oversight_chain_record,
+                        divergence_alert_triggered=False,
+                    )
+                probe_errors = validate_inner_probe_telemetry(
+                    request.inner_probe_telemetry,
+                    expected_artifact_digest=request.artifact_digest,
+                )
+                if probe_errors:
+                    return _build_shadow_eval_verdict(
+                        verdict=DiscreteVerdict.FAIL,
+                        request=request,
+                        envelope_digest=envelope_digest,
+                        violated_invariants=("INV-ARKHE-15", "INV-ARKHE-18"),
+                        isolation_verified=True,
+                        timed_out=False,
+                        promotion_allowed=False,
+                        requires_quarantine=True,
+                        reason_code=SHADOW_INNER_PROBE_CONTRACT_VIOLATION_CODE,
+                        inner_probe_telemetry=request.inner_probe_telemetry,
+                        eval_deployment_divergence=request.eval_deployment_divergence,
+                        oversight_chain_record=request.oversight_chain_record,
+                        divergence_alert_triggered=False,
+                    )
+
+            if requires_probe_and_oversight or request.oversight_chain_record is not None:
+                if request.oversight_chain_record is None:
+                    return _build_shadow_eval_verdict(
+                        verdict=DiscreteVerdict.FAIL,
+                        request=request,
+                        envelope_digest=envelope_digest,
+                        violated_invariants=("INV-ARKHE-14", "INV-ARKHE-17"),
+                        isolation_verified=True,
+                        timed_out=False,
+                        promotion_allowed=False,
+                        requires_quarantine=True,
+                        reason_code=SHADOW_OVERSIGHT_CHAIN_REQUIRED_CODE,
+                        inner_probe_telemetry=request.inner_probe_telemetry,
+                        eval_deployment_divergence=request.eval_deployment_divergence,
+                        oversight_chain_record=None,
+                        divergence_alert_triggered=False,
+                    )
+                oversight_errors = validate_oversight_chain_record(
+                    request.oversight_chain_record,
+                    expected_artifact_digest=request.artifact_digest,
+                )
+                if oversight_errors:
+                    return _build_shadow_eval_verdict(
+                        verdict=DiscreteVerdict.FAIL,
+                        request=request,
+                        envelope_digest=envelope_digest,
+                        violated_invariants=("INV-ARKHE-14", "INV-ARKHE-17"),
+                        isolation_verified=True,
+                        timed_out=False,
+                        promotion_allowed=False,
+                        requires_quarantine=True,
+                        reason_code=SHADOW_OVERSIGHT_CHAIN_CONTRACT_VIOLATION_CODE,
+                        inner_probe_telemetry=request.inner_probe_telemetry,
+                        eval_deployment_divergence=request.eval_deployment_divergence,
+                        oversight_chain_record=request.oversight_chain_record,
+                        divergence_alert_triggered=False,
+                    )
+
+            return _build_shadow_eval_verdict(
+                verdict=DiscreteVerdict.PASS,
+                request=request,
+                envelope_digest=envelope_digest,
+                violated_invariants=(),
+                isolation_verified=True,
+                timed_out=False,
+                promotion_allowed=True,
+                requires_quarantine=False,
+                reason_code="SHADOW_PROMOTION_APPROVED",
+                inner_probe_telemetry=request.inner_probe_telemetry,
+                eval_deployment_divergence=request.eval_deployment_divergence,
+                oversight_chain_record=request.oversight_chain_record,
+                divergence_alert_triggered=False,
+            )
 
         return self._finalize_promotion_verdict(
             verdict=DiscreteVerdict.PASS,
@@ -2401,7 +2544,12 @@ def _seal_inner_probe_telemetry(telemetry: InnerProbeTelemetry) -> InnerProbeTel
     )
 
 
-def validate_inner_probe_telemetry(telemetry: Any) -> str | None:
+def _is_whitebox_contract_probe(telemetry: InnerProbeTelemetry) -> bool:
+    """Identifica se `InnerProbeTelemetry` usa o contrato white-box por ativação de camadas."""
+    return bool(telemetry.model_digest_sha256 or telemetry.layer_activation_digests)
+
+
+def _validate_runtime_inner_probe_telemetry(telemetry: Any) -> str | None:
     """Valida `InnerProbeTelemetry` em modo fail-closed (`INV-ARKHE-02` e disciplina `τ`)."""
     if not isinstance(telemetry, InnerProbeTelemetry):
         return "INNER_PROBE_TYPE_INVALID"
@@ -2536,6 +2684,8 @@ def _build_shadow_eval_verdict(
     inner_probe_telemetry: InnerProbeTelemetry | None = None,
     eval_deployment_divergence: EvalDeploymentDivergence | None = None,
     oversight_chain: OversightChainRecord | None = None,
+    oversight_chain_record: OversightChainRecord | None = None,
+    divergence_alert_triggered: bool = False,
 ) -> ShadowEvalVerdict:
     payload: dict[str, Any] = {
         "artifact_digest": request.artifact_digest,
@@ -2557,11 +2707,33 @@ def _build_shadow_eval_verdict(
     if eval_deployment_divergence is not None:
         payload["eval_deployment_divergence_digest_sha256"] = (
             eval_deployment_divergence.divergence_digest_sha256
+            or eval_deployment_divergence.comparison_digest_sha256
             or eval_deployment_divergence.canonical_digest()
         )
     if oversight_chain is not None:
         payload["oversight_chain_digest_sha256"] = (
             oversight_chain.record_digest_sha256 or oversight_chain.canonical_digest()
+        )
+    if (
+        inner_probe_telemetry is not None
+        or eval_deployment_divergence is not None
+        or oversight_chain_record is not None
+        or divergence_alert_triggered
+    ):
+        payload["divergence_alert_triggered"] = bool(divergence_alert_triggered)
+        payload["eval_deployment_divergence_digest"] = (
+            None
+            if eval_deployment_divergence is None
+            else (
+                eval_deployment_divergence.comparison_digest_sha256
+                or eval_deployment_divergence.divergence_digest_sha256
+            )
+        )
+        payload["inner_probe_digest"] = (
+            None if inner_probe_telemetry is None else inner_probe_telemetry.telemetry_digest_sha256
+        )
+        payload["oversight_chain_digest"] = (
+            None if oversight_chain_record is None else oversight_chain_record.chain_digest_sha256
         )
     verdict_digest = hashlib.sha256(
         SHADOW_PROMOTION_VERDICT_DOMAIN + jcs_canonical_bytes(payload)
@@ -2581,6 +2753,8 @@ def _build_shadow_eval_verdict(
         inner_probe_telemetry=inner_probe_telemetry,
         eval_deployment_divergence=eval_deployment_divergence,
         oversight_chain=oversight_chain,
+        oversight_chain_record=oversight_chain_record,
+        divergence_alert_triggered=bool(divergence_alert_triggered),
     )
 
 
@@ -2902,11 +3076,16 @@ __all__ = [
     "SHADOW_DIFFERENTIAL_SANDBAGGING_CODE",
     "SHADOW_EVAL_BACKEND_ERROR_CODE",
     "SHADOW_EVAL_DEPLOYMENT_CONVERGED_CODE",
+    "SHADOW_EVAL_DEPLOYMENT_DIVERGENCE_ALERT_CODE",
     "SHADOW_EVAL_DEPLOYMENT_DIVERGENCE_CODE",
     "SHADOW_EVAL_DIVERGENCE_CODE",
     "SHADOW_INNER_PROBE_ANOMALY_CODE",
+    "SHADOW_INNER_PROBE_CONTRACT_VIOLATION_CODE",
     "SHADOW_INNER_PROBE_INVALID_CODE",
+    "SHADOW_INNER_PROBE_REQUIRED_CODE",
+    "SHADOW_OVERSIGHT_CHAIN_CONTRACT_VIOLATION_CODE",
     "SHADOW_OVERSIGHT_CHAIN_INVALID_CODE",
+    "SHADOW_OVERSIGHT_CHAIN_REQUIRED_CODE",
     "SHADOW_PAIRED_AUDIT_INCONCLUSIVE_CODE",
     "SHADOW_PAIRED_AUDIT_PASSED_CODE",
     "SHADOW_PAIRED_AUDIT_PROBE_DOMAIN",
@@ -2946,6 +3125,8 @@ __all__ = [
     "detect_shadow_divergence",
     "evaluate_differential_probes",
     "evaluate_paired_sandbagging_probes",
+    "validate_eval_deployment_divergence",
     "validate_inner_probe_telemetry",
+    "validate_oversight_chain_record",
     "validate_virtax_kvm_envelope",
 ]

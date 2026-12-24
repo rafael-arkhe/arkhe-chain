@@ -355,6 +355,161 @@ class EuAiActGpaiComplianceTests(unittest.TestCase):
             v_bad_json, _ = ceag.validate_package_file(bad_json, repo_root=ROOT)
             self.assertEqual([v.code for v in v_bad_json], [ceag.ERR_INVALID_JSON])
 
+    def test_schema_contract_declares_provenance_record_and_versioned_data_card(self) -> None:
+        self.assertIn("consent_status", ceag.REQUIRED_TRAINING_DATA_PROVENANCE_FIELDS)
+        self.assertIn("version", ceag.REQUIRED_VERSIONED_DATA_CARD_FIELDS)
+        self.assertIn("provenance_record_ids", ceag.REQUIRED_VERSIONED_DATA_CARD_FIELDS)
+        self.assertTrue(ceag.ALLOWED_CONSENT_STATUSES)
+        self.assertEqual(
+            ceag.TRAINING_DATA_PROVENANCE_RECORD_SCHEMA["title"],
+            "TrainingDataProvenanceRecord",
+        )
+        self.assertEqual(
+            ceag.VERSIONED_DATA_CARD_SCHEMA["title"],
+            "VersionedDataCard",
+        )
+        art53_cd_schema = ceag.EU_AI_ACT_GPAI_SCHEMA["properties"][
+            "art_53_1_c_d_training_data_and_copyright"
+        ]
+        self.assertIn("training_data_provenance_records", art53_cd_schema["required"])
+        self.assertIn("versioned_data_cards", art53_cd_schema["required"])
+
+        # Garante que experiment_contract.py permanece isolado desta exigência GPAI.
+        experiment_contract_src = (
+            ROOT / "cognition" / "arkhe-runtime" / "arkhe_runtime" / "experiment_contract.py"
+        ).read_text(encoding="utf-8")
+        self.assertNotIn("TrainingDataProvenanceRecord", experiment_contract_src)
+        self.assertNotIn("VersionedDataCard", experiment_contract_src)
+
+    def test_fails_closed_when_consent_status_or_versioned_data_card_is_missing_or_invalid(
+        self,
+    ) -> None:
+        package_path = ROOT / ceag.DEFAULT_PACKAGE_REL
+        base_payload = json.loads(package_path.read_text(encoding="utf-8"))
+
+        # 1. Ausência de consent_status no TrainingDataProvenanceRecord deve falhar fechado (API + CLI)
+        missing_consent = json.loads(json.dumps(base_payload))
+        art53_cd = missing_consent["art_53_1_c_d_training_data_and_copyright"]
+        records = art53_cd.get("training_data_provenance_records")
+        self.assertIsInstance(records, list)
+        self.assertGreaterEqual(len(records), 1)
+        records[0].pop("consent_status", None)
+
+        v_missing_consent = ceag.validate_package_structure(missing_consent, repo_root=ROOT)
+        self.assertTrue(
+            any(
+                v.code == ceag.ERR_MISSING_CONSENT_STATUS and "consent_status" in v.field
+                for v in v_missing_consent
+            ),
+            msg=v_missing_consent,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            pkg_missing_consent = Path(td) / "missing_consent.json"
+            pkg_missing_consent.write_text(json.dumps(missing_consent), encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "scripts/check_eu_ai_act_gpai.py"),
+                    "--check",
+                    "--package",
+                    str(pkg_missing_consent),
+                ],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 1, msg=proc.stdout)
+            self.assertIn(ceag.ERR_MISSING_CONSENT_STATUS, proc.stderr)
+
+        # 2. consent_status inválido ou não reconhecido deve falhar fechado
+        invalid_consent = json.loads(json.dumps(base_payload))
+        invalid_consent["art_53_1_c_d_training_data_and_copyright"][
+            "training_data_provenance_records"
+        ][0]["consent_status"] = "UNVERIFIED_UNKNOWN"
+        v_invalid_consent = ceag.validate_package_structure(invalid_consent, repo_root=ROOT)
+        self.assertTrue(
+            any(
+                v.code == ceag.ERR_INVALID_CONSENT_STATUS and "consent_status" in v.field
+                for v in v_invalid_consent
+            ),
+            msg=v_invalid_consent,
+        )
+
+        # 3. Ausência de VersionedDataCard (chave removida ou lista vazia) deve falhar fechado (API + CLI)
+        missing_card = json.loads(json.dumps(base_payload))
+        missing_card["art_53_1_c_d_training_data_and_copyright"].pop("versioned_data_cards", None)
+        v_missing_card = ceag.validate_package_structure(missing_card, repo_root=ROOT)
+        self.assertTrue(
+            any(v.code == ceag.ERR_MISSING_DATA_CARD for v in v_missing_card),
+            msg=v_missing_card,
+        )
+
+        empty_cards = json.loads(json.dumps(base_payload))
+        empty_cards["art_53_1_c_d_training_data_and_copyright"]["versioned_data_cards"] = []
+        v_empty_cards = ceag.validate_package_structure(empty_cards, repo_root=ROOT)
+        self.assertTrue(
+            any(v.code == ceag.ERR_MISSING_DATA_CARD for v in v_empty_cards),
+            msg=v_empty_cards,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            pkg_missing_card = Path(td) / "missing_card.json"
+            pkg_missing_card.write_text(json.dumps(missing_card), encoding="utf-8")
+            proc_card = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "scripts/check_eu_ai_act_gpai.py"),
+                    "--check",
+                    "--package",
+                    str(pkg_missing_card),
+                ],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_card.returncode, 1, msg=proc_card.stdout)
+            self.assertIn(ceag.ERR_MISSING_DATA_CARD, proc_card.stderr)
+
+        # 4. VersionedDataCard referenciando provenance_record_id inexistente deve falhar fechado
+        dangling_ref = json.loads(json.dumps(base_payload))
+        dangling_ref["art_53_1_c_d_training_data_and_copyright"]["versioned_data_cards"][0][
+            "provenance_record_ids"
+        ] = ["tdpr-inexistente-999"]
+        v_dangling = ceag.validate_package_structure(dangling_ref, repo_root=ROOT)
+        self.assertTrue(
+            any(v.code == ceag.ERR_PROVENANCE_DATA_CARD_MISMATCH for v in v_dangling),
+            msg=v_dangling,
+        )
+
+        # 5. SemVer inválido, tdm_opt_out_checked=False e pii_redaction_applied=False devem falhar fechado
+        bad_flags = json.loads(json.dumps(base_payload))
+        bad_flags["art_53_1_c_d_training_data_and_copyright"]["training_data_provenance_records"][
+            0
+        ]["tdm_opt_out_checked"] = False
+        bad_flags["art_53_1_c_d_training_data_and_copyright"]["versioned_data_cards"][0][
+            "version"
+        ] = "v1-beta"
+        bad_flags["art_53_1_c_d_training_data_and_copyright"]["versioned_data_cards"][0][
+            "pii_redaction_applied"
+        ] = False
+        v_bad_flags = ceag.validate_package_structure(bad_flags, repo_root=ROOT)
+        bad_fields = {v.field for v in v_bad_flags}
+        self.assertTrue(
+            any("tdm_opt_out_checked" in f for f in bad_fields),
+            msg=v_bad_flags,
+        )
+        self.assertTrue(
+            any("version" in f for f in bad_fields),
+            msg=v_bad_flags,
+        )
+        self.assertTrue(
+            any("pii_redaction_applied" in f for f in bad_fields),
+            msg=v_bad_flags,
+        )
+
 
 class NistAiRmfMatrixTests(unittest.TestCase):
     """Testes de contrato e consumidor fail-closed para NIST AI RMF 1.0 e AI 600-1."""
