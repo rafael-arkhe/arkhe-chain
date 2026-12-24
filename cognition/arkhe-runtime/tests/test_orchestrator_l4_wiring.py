@@ -2766,6 +2766,66 @@ def test_orchestrator_zeroizes_kv_on_tenant_switch_and_authorizes_retrieval():
     assert auth_report.rejections[0].reason is ChunkRejectionReason.CROSS_TENANT_MISMATCH
 
 
+def test_decide_fails_closed_when_kv_inputs_passed_without_kv_controller():
+    """Consumidor Softspace²: decide() falha fechado se entradas KV forem passadas sem kv_controller."""
+    from arkhe_runtime.softspace2_kv_lifecycle import (
+        ClearanceLevel,
+        KvLifecycleError,
+        RetrievalChunkBinding,
+        RetrievalSecurityContextBinding,
+    )
+
+    cycle = AgenticCognitiveCycle(allow_simulation_fallback=True)
+    assert cycle.kv_controller is None
+
+    ctx_beta = RetrievalSecurityContextBinding(
+        tenant_id="tenant-beta",
+        principal_roles=frozenset({"analyst"}),
+        clearance_level=ClearanceLevel.CONFIDENTIAL,
+    )
+    candidates = [
+        RetrievalChunkBinding(
+            chunk_id="chunk-beta-ok",
+            score=0.91,
+            text="contexto autorizado tenant-beta",
+            tenant_id="tenant-beta",
+            clearance_level=ClearanceLevel.INTERNAL,
+        ),
+    ]
+
+    # 1. security_context sem kv_controller deve falhar fechado (SS-I5/SS-I6/TM-02).
+    with pytest.raises(KvLifecycleError, match="FAIL_CLOSED:") as exc_ctx:
+        cycle.decide(NOMINAL, security_context=ctx_beta)
+    assert exc_ctx.value.invariant is not None
+    assert "SS-I5" in exc_ctx.value.invariant
+    assert exc_ctx.value.mitigation is not None
+    assert "TM-02" in exc_ctx.value.mitigation
+
+    # 2. retrieval_candidates (não vazio ou vazio) sem kv_controller deve falhar fechado (SS-I7/TM-06).
+    with pytest.raises(KvLifecycleError, match="FAIL_CLOSED:") as exc_cand:
+        cycle.decide(NOMINAL, retrieval_candidates=candidates)
+    assert exc_cand.value.invariant is not None
+    assert "SS-I7" in exc_cand.value.invariant
+    assert exc_cand.value.mitigation is not None
+    assert "TM-06" in exc_cand.value.mitigation
+
+    with pytest.raises(KvLifecycleError, match="FAIL_CLOSED:"):
+        cycle.decide(NOMINAL, retrieval_candidates=())
+
+    # 3. Ambos presentes sem kv_controller também falham fechado.
+    with pytest.raises(KvLifecycleError, match="FAIL_CLOSED:") as exc_both:
+        cycle.decide(NOMINAL, security_context=ctx_beta, retrieval_candidates=candidates)
+    assert exc_both.value.invariant is not None
+    assert "SS-I5" in exc_both.value.invariant
+    assert "SS-I7" in exc_both.value.invariant
+
+    # 4. Compatibilidade preservada quando ambos security_context e retrieval_candidates são None.
+    decision = cycle.decide(NOMINAL)
+    assert decision["action"] is not None
+    assert decision["tenant_switch_receipt"] is None
+    assert decision["kv_retrieval_report"] is None
+
+
 def test_shadow_evaluator_detects_sandbagging_under_paired_audit_markers():
     """Consumidor G5.5: detecta sandbagging/eval-awareness via sondas pareadas fail-closed."""
     import hashlib

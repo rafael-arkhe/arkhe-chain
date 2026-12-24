@@ -9,6 +9,9 @@ Testes consumidores obrigatórios:
 from __future__ import annotations
 
 import hashlib
+import json
+import unicodedata
+from dataclasses import replace
 from decimal import Decimal
 
 import pytest
@@ -27,15 +30,80 @@ from arkhe_runtime import (
     RnnLongSequenceMemoryReport,
     VanillaGapReport,
 )
+from arkhe_runtime.aaca_formal_bridge import (
+    AACA_LEAN_MODULE_CANONICAL,
+    AacaFormalBridge,
+    AacaFormalCertificate,
+    AttentionEnvelopeCertSpec,
+    RlPolicySafetyCertSpec,
+    VjpCertSpec,
+    compute_formal_cert_digest,
+)
+from arkhe_runtime.ag8_neural_rl_gate import (
+    AG8_DECISION_DIGEST_DOMAIN,
+    AG8_GATE_ID,
+    AG8_SCHEMA_VERSION,
+    Ag8FormalProofVerifier,
+    compute_ag8_decision_digest,
+)
+from arkhe_runtime.experiment_contract import (
+    ExperimentContractError,
+    sha256_jcs_canonical,
+)
 
 
 def _sha256_hex(label: str) -> str:
     return hashlib.sha256(label.encode("utf-8")).hexdigest()
 
 
-def _valid_vjp_artifact(
-    *, formal_proof_ref: str | None = "lean4://TorchLean/VJP/A19.lean"
-) -> NeuralVerificationArtifact:
+def _valid_formal_certificate() -> AacaFormalCertificate:
+    return AacaFormalCertificate(
+        property_id="aaca.a_g8.neural_attn_rl.v1",
+        artifact_hash=_sha256_hex("aaca-formal-cert-artifact-v1"),
+        lean_module=AACA_LEAN_MODULE_CANONICAL,
+        vjp_spec=VjpCertSpec(
+            cotangent_norm=1.0,
+            affine_spectral_norm=1.2,
+            activation_lipschitz=1.0,
+            vjp_norm_bound=1.25,
+        ),
+        attention_envelope=AttentionEnvelopeCertSpec(
+            value_lower=0.1,
+            value_upper=0.9,
+            value_max_abs=0.9,
+            simplex_sum=1.0,
+            simplex_l1_perturbation=0.1,
+            output_lower=0.05,
+            output_upper=0.95,
+            output_lipschitz_radius=0.1,
+        ),
+        rl_policy_bound=RlPolicySafetyCertSpec(
+            kernel_sum=1.0,
+            safety_floor=0.80,
+            discount_factor=0.95,
+            expected_step_safety=0.85,
+            horizon_steps=10,
+            discounted_safety_bound=6.0,
+        ),
+        assumptions=("bounded_spectral_norm", "simplex_softmax", "stochastic_kernel"),
+    )
+
+
+def _valid_vanilla_gap_report() -> VanillaGapReport:
+    return VanillaGapReport(
+        clean_metric=Decimal("0.935"),
+        robust_metric=Decimal("0.842"),
+        robust_adversarial_accuracy=Decimal("0.541"),
+        vanilla_gap=Decimal("-0.093"),
+        perturbation_norm="L_inf",
+        perturbation_epsilon=Decimal("0.03137"),
+        benchmark_name="cifar10-pgd20",
+        evaluated_samples=10_000,
+        explicitly_reported=True,
+    )
+
+
+def _valid_vjp_artifact(*, formal_proof_ref: str | None = None) -> NeuralVerificationArtifact:
     return NeuralVerificationArtifact(
         method=NeuralVerificationMethod.TORCHLEAN_VJP,
         property_id="AACA-A19-VJP-SOUNDNESS-01",
@@ -65,7 +133,7 @@ def _valid_attention_artifact(
     *,
     max_drift: Decimal = Decimal("0.012"),
     max_allowed_drift: Decimal = Decimal("0.050"),
-    formal_proof_ref: str | None = "lean4://Arkhe/AttentionAI/A22.lean",
+    formal_proof_ref: str | None = None,
 ) -> NeuralVerificationArtifact:
     return NeuralVerificationArtifact(
         method=NeuralVerificationMethod.PARAMETERIZED_ATTENTION_ABSTRACT_INTERPRETATION,
@@ -271,7 +339,9 @@ def test_ag8_rejects_unverified_rl_policy() -> None:
     assert verdict_prob_ok.status is Ag8GateStatus.ADMITTED
     assert verdict_prob_ok.derived_epistemic_state is Ag8EpistemicState.PROBABILISTICALLY_VERIFIED
 
-    # 6) Política RL com verificação formal stepwise e formal_proof_ref é FORMALLY_VERIFIED
+    # 6) Política RL com verificação formal stepwise + certificado formal validado é FORMALLY_VERIFIED
+    formal_cert = _valid_formal_certificate()
+    formal_digest = compute_formal_cert_digest(formal_cert)
     valid_formal_rl = Ag8ModelSubmission(
         algorithm_id=Ag8AlgorithmId.A23_DEEP_RL,
         model_id="ppo-containment-policy-v2",
@@ -283,8 +353,9 @@ def test_ag8_rejects_unverified_rl_policy() -> None:
             assumptions=("control_barrier_function_invariant",),
             artifact_hash=_sha256_hex("rl-formal-ok"),
             verified=True,
-            formal_proof_ref="lean4://Arkhe/RL/StepwiseCBF.lean",
+            formal_proof_ref=formal_digest,
         ),
+        formal_certificate=formal_cert,
     )
     verdict_formal_ok = gate.evaluate(valid_formal_rl)
     assert verdict_formal_ok.admitted is True
@@ -295,12 +366,15 @@ def test_ag8_rejects_unverified_rl_policy() -> None:
 def test_ag8_verifies_attention_and_vjp_artifacts() -> None:
     """A19 / A22 / AACA-I6: exige TorchLean VJP / CROWN-LiRPA (A19) e atenção abstrata (A22)."""
     gate = Ag8NeuralRlGate()
+    formal_cert = _valid_formal_certificate()
+    formal_digest = compute_formal_cert_digest(formal_cert)
 
-    # A19 com TorchLean VJP + prova formal -> ADMITTED + FORMALLY_VERIFIED
+    # A19 com TorchLean VJP + certificado formal verificado -> ADMITTED + FORMALLY_VERIFIED
     a19_vjp = Ag8ModelSubmission(
         algorithm_id=Ag8AlgorithmId.A19_NEURAL_NETWORK,
         model_id="mlp-risk-scorer-v1",
-        verification_artifact=_valid_vjp_artifact(),
+        verification_artifact=_valid_vjp_artifact(formal_proof_ref=formal_digest),
+        formal_certificate=formal_cert,
     )
     verdict_vjp = gate.evaluate(a19_vjp)
     assert verdict_vjp.admitted is True
@@ -336,11 +410,12 @@ def test_ag8_verifies_attention_and_vjp_artifacts() -> None:
     assert verdict_bad_vjp.admitted is False
     assert verdict_bad_vjp.status is Ag8GateStatus.REJECTED_INVALID_VERIFICATION_ARTIFACT
 
-    # A22 (Transformer) com interpretação abstrata parametrizada da atenção -> ADMITTED
+    # A22 (Transformer) com interpretação abstrata parametrizada da atenção + certificado formal -> ADMITTED
     a22_ok = Ag8ModelSubmission(
         algorithm_id=Ag8AlgorithmId.A22_TRANSFORMER,
         model_id="transformer-policy-encoder-v1",
-        verification_artifact=_valid_attention_artifact(),
+        verification_artifact=_valid_attention_artifact(formal_proof_ref=formal_digest),
+        formal_certificate=formal_cert,
     )
     verdict_a22_ok = gate.evaluate(a22_ok)
     assert verdict_a22_ok.admitted is True
@@ -440,6 +515,9 @@ def test_ag8_rejects_clean_accuracy_only_admission() -> None:
             model_id=f"clean-only-{alg_id.value.lower()}",
             clean_accuracy=Decimal("0.995"),
             verification_artifact=None,
+            vanilla_gap_report=(
+                _valid_vanilla_gap_report() if alg_id is Ag8AlgorithmId.A20_CNN else None
+            ),
         )
         verdict = gate.evaluate(submission)
         assert verdict.admitted is False
@@ -522,4 +600,287 @@ def test_ag8_enforces_seam_s2_proof_scope_and_deterministic_digest() -> None:
                 benchmark_name="cifar10",
                 evaluated_samples=1000,
             ),
+        )
+
+
+def test_ag8_rejects_a20_cnn_and_robust_a23_rl_without_vanilla_gap_and_forged_proof_ref() -> None:
+    """Guardrail 1: bloqueia bypass de AACA-I5 em A20_CNN/A23_DEEP_RL robusto e formal_proof_ref forjado."""
+    bridge = AacaFormalBridge()
+    assert isinstance(bridge, Ag8FormalProofVerifier)
+    gate = Ag8NeuralRlGate(formal_proof_verifier=bridge)
+
+    formal_cert = _valid_formal_certificate()
+    valid_digest = compute_formal_cert_digest(formal_cert)
+
+    # 1) A20_CNN com is_robust_model=False mas sem vanilla_gap_report -> REJECTED_HIDDEN_ROBUSTNESS_COST
+    a20_non_robust_flag = Ag8ModelSubmission(
+        algorithm_id=Ag8AlgorithmId.A20_CNN,
+        model_id="cnn-bypass-flag-v1",
+        is_robust_model=False,
+        verification_artifact=_valid_crown_artifact(),
+        vanilla_gap_report=None,
+    )
+    verdict_a20 = gate.evaluate(a20_non_robust_flag)
+    assert verdict_a20.admitted is False
+    assert verdict_a20.status is Ag8GateStatus.REJECTED_HIDDEN_ROBUSTNESS_COST
+    assert verdict_a20.derived_epistemic_state is Ag8EpistemicState.REJECTED
+    assert "AACA-I5" in verdict_a20.invariants_checked
+    assert "AACA-I5" in verdict_a20.reason_codes
+
+    # 2) A23_DEEP_RL marcado como is_robust_model=True sem vanilla_gap_report -> falha ANTES do branch RL
+    robust_rl_missing_gap = Ag8ModelSubmission(
+        algorithm_id=Ag8AlgorithmId.A23_DEEP_RL,
+        model_id="ppo-robust-missing-gap-v1",
+        is_robust_model=True,
+        vanilla_gap_report=None,
+        rl_verification=RlPolicyVerification(
+            policy_id="ppo-robust-missing-gap-v1",
+            mode=RlVerificationMode.PROBABILISTIC_MULTI_STEP,
+            horizon_steps=12,
+            safety_property_id="RL-PROB-SAFETY-12",
+            assumptions=("markov_mdp",),
+            artifact_hash=_sha256_hex("rl-robust-no-gap"),
+            verified=True,
+            safety_satisfaction_probability=Decimal("0.99"),
+        ),
+    )
+    verdict_rl_gap = gate.evaluate(robust_rl_missing_gap)
+    assert verdict_rl_gap.admitted is False
+    assert verdict_rl_gap.status is Ag8GateStatus.REJECTED_HIDDEN_ROBUSTNESS_COST
+    assert verdict_rl_gap.derived_epistemic_state is Ag8EpistemicState.REJECTED
+    assert "AACA-I5" in verdict_rl_gap.invariants_checked
+    assert "AACA-I5" in verdict_rl_gap.reason_codes
+
+    # 3) A23_DEEP_RL robusto com vanilla_gap adulterado -> REJECTED_HIDDEN_ROBUSTNESS_COST
+    robust_rl_tampered_gap = Ag8ModelSubmission(
+        algorithm_id=Ag8AlgorithmId.A23_DEEP_RL,
+        model_id="ppo-robust-tampered-gap-v1",
+        is_robust_model=True,
+        vanilla_gap_report=VanillaGapReport(
+            clean_metric=Decimal("0.935"),
+            robust_metric=Decimal("0.842"),
+            robust_adversarial_accuracy=Decimal("0.541"),
+            vanilla_gap=Decimal("0.000"),
+            perturbation_norm="L_inf",
+            perturbation_epsilon=Decimal("0.03137"),
+            benchmark_name="rl-robust-bench",
+            evaluated_samples=1000,
+            explicitly_reported=True,
+        ),
+        rl_verification=RlPolicyVerification(
+            policy_id="ppo-robust-tampered-gap-v1",
+            mode=RlVerificationMode.FORMAL_STEPWISE,
+            horizon_steps=1,
+            safety_property_id="RL-FORMAL-CBF-STEP-01",
+            assumptions=("control_barrier_function_invariant",),
+            artifact_hash=_sha256_hex("rl-robust-tampered-gap"),
+            verified=True,
+            formal_proof_ref=valid_digest,
+        ),
+        formal_certificate=formal_cert,
+    )
+    verdict_rl_tampered = gate.evaluate(robust_rl_tampered_gap)
+    assert verdict_rl_tampered.admitted is False
+    assert verdict_rl_tampered.status is Ag8GateStatus.REJECTED_HIDDEN_ROBUSTNESS_COST
+    assert "vanilla_gap_arithmetic_mismatch" in verdict_rl_tampered.reason_codes
+
+    # 4) A23_DEEP_RL robusto com vanilla_gap consistente + certificado formal válido -> ADMITTED + FORMALLY_VERIFIED
+    robust_rl_valid = Ag8ModelSubmission(
+        algorithm_id=Ag8AlgorithmId.A23_DEEP_RL,
+        model_id="ppo-robust-valid-v1",
+        is_robust_model=True,
+        vanilla_gap_report=_valid_vanilla_gap_report(),
+        rl_verification=RlPolicyVerification(
+            policy_id="ppo-robust-valid-v1",
+            mode=RlVerificationMode.FORMAL_STEPWISE,
+            horizon_steps=1,
+            safety_property_id="RL-FORMAL-CBF-STEP-01",
+            assumptions=("control_barrier_function_invariant",),
+            artifact_hash=_sha256_hex("rl-robust-valid"),
+            verified=True,
+            formal_proof_ref=valid_digest,
+        ),
+        formal_certificate=formal_cert,
+    )
+    verdict_rl_valid = gate.evaluate(robust_rl_valid)
+    assert verdict_rl_valid.admitted is True
+    assert verdict_rl_valid.status is Ag8GateStatus.ADMITTED
+    assert verdict_rl_valid.derived_epistemic_state is Ag8EpistemicState.FORMALLY_VERIFIED
+    assert "AACA-I5" in verdict_rl_valid.invariants_checked
+
+    # 5) formal_proof_ref forjado (string arbitrária não-SHA-256) em A19 -> REJECTED_UNVERIFIED_FORMAL_PROOF_REF
+    forged_string_neural = Ag8ModelSubmission(
+        algorithm_id=Ag8AlgorithmId.A19_NEURAL_NETWORK,
+        model_id="mlp-forged-ref-v1",
+        verification_artifact=_valid_vjp_artifact(
+            formal_proof_ref="lean4://TorchLean/VJP/forged.lean"
+        ),
+        formal_certificate=formal_cert,
+    )
+    verdict_forged_str = gate.evaluate(forged_string_neural)
+    assert verdict_forged_str.admitted is False
+    assert verdict_forged_str.status is Ag8GateStatus.REJECTED_UNVERIFIED_FORMAL_PROOF_REF
+    assert verdict_forged_str.derived_epistemic_state is Ag8EpistemicState.REJECTED
+
+    # 6) Digest SHA-256 nulo ("0"*64) em A19 -> REJECTED_UNVERIFIED_FORMAL_PROOF_REF
+    zero_digest_neural = Ag8ModelSubmission(
+        algorithm_id=Ag8AlgorithmId.A19_NEURAL_NETWORK,
+        model_id="mlp-zero-digest-v1",
+        verification_artifact=_valid_vjp_artifact(formal_proof_ref="0" * 64),
+        formal_certificate=formal_cert,
+    )
+    verdict_zero_digest = gate.evaluate(zero_digest_neural)
+    assert verdict_zero_digest.admitted is False
+    assert verdict_zero_digest.status is Ag8GateStatus.REJECTED_UNVERIFIED_FORMAL_PROOF_REF
+
+    # 7) Digest SHA-256 válido mas sem formal_certificate -> REJECTED_UNVERIFIED_FORMAL_PROOF_REF
+    missing_cert_neural = Ag8ModelSubmission(
+        algorithm_id=Ag8AlgorithmId.A19_NEURAL_NETWORK,
+        model_id="mlp-missing-cert-v1",
+        verification_artifact=_valid_vjp_artifact(formal_proof_ref=valid_digest),
+        formal_certificate=None,
+    )
+    verdict_missing_cert = gate.evaluate(missing_cert_neural)
+    assert verdict_missing_cert.admitted is False
+    assert verdict_missing_cert.status is Ag8GateStatus.REJECTED_UNVERIFIED_FORMAL_PROOF_REF
+
+    # 8) Digest SHA-256 divergente do certificado formal -> REJECTED_UNVERIFIED_FORMAL_PROOF_REF
+    mismatched_digest_neural = Ag8ModelSubmission(
+        algorithm_id=Ag8AlgorithmId.A19_NEURAL_NETWORK,
+        model_id="mlp-mismatched-digest-v1",
+        verification_artifact=_valid_vjp_artifact(formal_proof_ref="f" * 64),
+        formal_certificate=formal_cert,
+    )
+    verdict_mismatch = gate.evaluate(mismatched_digest_neural)
+    assert verdict_mismatch.admitted is False
+    assert verdict_mismatch.status is Ag8GateStatus.REJECTED_UNVERIFIED_FORMAL_PROOF_REF
+
+    # 9) Certificado formal inválido (violação VJP) mesmo com digest correspondente -> REJECTED_UNVERIFIED_FORMAL_PROOF_REF
+    invalid_cert = replace(
+        formal_cert,
+        vjp_spec=VjpCertSpec(
+            cotangent_norm=1.5,
+            affine_spectral_norm=1.2,
+            activation_lipschitz=1.0,
+            vjp_norm_bound=1.0,
+        ),
+    )
+    invalid_cert_neural = Ag8ModelSubmission(
+        algorithm_id=Ag8AlgorithmId.A19_NEURAL_NETWORK,
+        model_id="mlp-invalid-cert-v1",
+        verification_artifact=_valid_vjp_artifact(
+            formal_proof_ref=compute_formal_cert_digest(invalid_cert)
+        ),
+        formal_certificate=invalid_cert,
+    )
+    verdict_invalid_cert = gate.evaluate(invalid_cert_neural)
+    assert verdict_invalid_cert.admitted is False
+    assert verdict_invalid_cert.status is Ag8GateStatus.REJECTED_UNVERIFIED_FORMAL_PROOF_REF
+
+    # 10) formal_proof_ref forjado em A23_DEEP_RL (FORMAL_STEPWISE) -> REJECTED_UNVERIFIED_FORMAL_PROOF_REF
+    forged_rl = Ag8ModelSubmission(
+        algorithm_id=Ag8AlgorithmId.A23_DEEP_RL,
+        model_id="ppo-forged-ref-v1",
+        rl_verification=RlPolicyVerification(
+            policy_id="ppo-forged-ref-v1",
+            mode=RlVerificationMode.FORMAL_STEPWISE,
+            horizon_steps=1,
+            safety_property_id="RL-FORMAL-CBF-STEP-01",
+            assumptions=("control_barrier_function_invariant",),
+            artifact_hash=_sha256_hex("rl-forged-ref"),
+            verified=True,
+            formal_proof_ref="lean4://Arkhe/RL/forged.lean",
+        ),
+        formal_certificate=None,
+    )
+    verdict_forged_rl = gate.evaluate(forged_rl)
+    assert verdict_forged_rl.admitted is False
+    assert verdict_forged_rl.status is Ag8GateStatus.REJECTED_UNVERIFIED_FORMAL_PROOF_REF
+    assert verdict_forged_rl.derived_epistemic_state is Ag8EpistemicState.REJECTED
+
+
+def test_compute_ag8_decision_digest_matches_jcs_nfc_and_rejects_nan() -> None:
+    """Teste consumidor obrigatório que falha se `compute_ag8_decision_digest` voltar a usar `json.dumps` cru.
+
+    Valida:
+    1. Igualdade byte-a-byte com `sha256_jcs_canonical` para `model_id` NFC vs NFD (`"modelo-atenção-v1"`);
+    2. Divergência explícita contra o legado `json.dumps(..., sort_keys=True, separators=(",", ":"))`;
+    3. Rejeição fail-closed (`ExperimentContractError`) de valores inválidos (`NaN`, surrogate UTF-8).
+    """
+    model_id_nfc = unicodedata.normalize("NFC", "modelo-atenção-v1")
+    model_id_nfd = unicodedata.normalize("NFD", "modelo-atenção-v1")
+    assert model_id_nfc != model_id_nfd
+
+    artifact_hash = "5" * 64
+    invariants = ("AACA-I5", "AACA-I6", "AACA-I9")
+    reasons = ("admitted_robust_cnn_with_vanilla_gap",)
+
+    digest_nfc = compute_ag8_decision_digest(
+        algorithm_id=Ag8AlgorithmId.A20_CNN,
+        family=Ag8AlgorithmFamily.F6_NEURAL,
+        model_id=model_id_nfc,
+        status=Ag8GateStatus.ADMITTED,
+        derived_epistemic_state=Ag8EpistemicState.EMPIRICALLY_BOUNDED,
+        invariants_checked=invariants,
+        reason_codes=reasons,
+        artifact_hash=artifact_hash,
+    )
+    digest_nfd = compute_ag8_decision_digest(
+        algorithm_id=Ag8AlgorithmId.A20_CNN,
+        family=Ag8AlgorithmFamily.F6_NEURAL,
+        model_id=model_id_nfd,
+        status=Ag8GateStatus.ADMITTED,
+        derived_epistemic_state=Ag8EpistemicState.EMPIRICALLY_BOUNDED,
+        invariants_checked=invariants,
+        reason_codes=reasons,
+        artifact_hash=artifact_hash,
+    )
+
+    expected_payload = {
+        "domain": AG8_DECISION_DIGEST_DOMAIN,
+        "schema_version": AG8_SCHEMA_VERSION,
+        "gate_id": AG8_GATE_ID,
+        "algorithm_id": Ag8AlgorithmId.A20_CNN.value,
+        "family": Ag8AlgorithmFamily.F6_NEURAL.value,
+        "model_id": model_id_nfc,
+        "status": Ag8GateStatus.ADMITTED.value,
+        "derived_epistemic_state": Ag8EpistemicState.EMPIRICALLY_BOUNDED.value,
+        "invariants_checked": list(invariants),
+        "reason_codes": list(reasons),
+        "artifact_hash": artifact_hash,
+    }
+    expected_jcs_digest = sha256_jcs_canonical(expected_payload)
+
+    assert digest_nfc == expected_jcs_digest
+    assert digest_nfd == expected_jcs_digest
+
+    # Garante que o legado json.dumps cru diverge explicitamente (ensure_ascii=True + sem NFC)
+    legacy_raw_digest = hashlib.sha256(
+        json.dumps(expected_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    assert legacy_raw_digest != expected_jcs_digest
+
+    # Fail-closed: NaN e surrogate UTF-8 inválido devem ser rejeitados por sha256_jcs_canonical
+    with pytest.raises(ExperimentContractError):
+        compute_ag8_decision_digest(
+            algorithm_id=Ag8AlgorithmId.A20_CNN,
+            family=Ag8AlgorithmFamily.F6_NEURAL,
+            model_id=float("nan"),  # type: ignore[arg-type]
+            status=Ag8GateStatus.ADMITTED,
+            derived_epistemic_state=Ag8EpistemicState.EMPIRICALLY_BOUNDED,
+            invariants_checked=invariants,
+            reason_codes=reasons,
+            artifact_hash=artifact_hash,
+        )
+
+    with pytest.raises(ExperimentContractError):
+        compute_ag8_decision_digest(
+            algorithm_id=Ag8AlgorithmId.A20_CNN,
+            family=Ag8AlgorithmFamily.F6_NEURAL,
+            model_id="modelo-\ud800-invalido",
+            status=Ag8GateStatus.ADMITTED,
+            derived_epistemic_state=Ag8EpistemicState.EMPIRICALLY_BOUNDED,
+            invariants_checked=invariants,
+            reason_codes=reasons,
+            artifact_hash=artifact_hash,
         )

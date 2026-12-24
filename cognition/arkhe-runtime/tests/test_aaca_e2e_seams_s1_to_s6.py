@@ -346,7 +346,8 @@ def test_aaca_canonical_pipeline_s1_to_s6_rejects_divergent_epistemic_state() ->
         explicitly_reported=True,
     )
 
-    formal_verdict = AacaFormalBridge().evaluate_robust_model_promotion(
+    formal_bridge = AacaFormalBridge()
+    formal_verdict = formal_bridge.evaluate_robust_model_promotion(
         RobustModelPromotionRequest(
             model_id="arkhe-a20-robust-cnn",
             is_robust_model=True,
@@ -357,7 +358,7 @@ def test_aaca_canonical_pipeline_s1_to_s6_rejects_divergent_epistemic_state() ->
     assert formal_verdict.approved is True
     assert formal_verdict.epistemic_state is AacaEpistemicState.FORMALLY_VERIFIED
 
-    ag8_verdict = Ag8NeuralRlGate().evaluate(
+    ag8_verdict = Ag8NeuralRlGate(formal_proof_verifier=formal_bridge).evaluate(
         Ag8ModelSubmission(
             algorithm_id=Ag8AlgorithmId.A20_CNN,
             model_id="arkhe-a20-robust-cnn",
@@ -369,10 +370,11 @@ def test_aaca_canonical_pipeline_s1_to_s6_rejects_divergent_epistemic_state() ->
                 artifact_hash=cert_digest,
                 verifier_version="auto-lirpa-0.6.0",
                 verified=True,
-                formal_proof_ref="lean4://Arkhe/AacaFormalVerification.lean",
+                formal_proof_ref=cert_digest,
                 crown_lirpa_epsilon=Decimal("0.03137"),
             ),
             vanilla_gap_report=shared_vanilla_gap,
+            formal_certificate=formal_cert,
         )
     )
     assert ag8_verdict.admitted is True

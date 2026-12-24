@@ -809,5 +809,182 @@ def test_source_manifest_prunes_ephemeral_caches_and_verifies_clean() -> None:
         assert verified_payload == payload
 
 
+def test_verify_softspace2_contract_emits_deterministic_m7_bundle() -> None:
+    """Teste consumidor obrigatório (`SS-I19`): invoca `verify_softspace2_contract.py --json`
+    e alimenta o resultado diretamente em `M7GovernanceGate.evaluate_claim()`.
+    """
+    import subprocess
+
+    script_path = ROOT / "scripts" / "verify_softspace2_contract.py"
+    assert script_path.is_file(), "scripts/verify_softspace2_contract.py ausente"
+
+    env = dict(os.environ)
+    runtime_dir = str(ROOT / "cognition" / "arkhe-runtime")
+    existing_pythonpath = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = (
+        f"{runtime_dir}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else runtime_dir
+    )
+
+    cmd = [sys.executable, str(script_path), "--json"]
+    run_one = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True, check=False)
+    assert run_one.returncode == 0, f"stderr={run_one.stderr!r}\nstdout={run_one.stdout!r}"
+
+    run_two = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True, check=False)
+    assert run_two.returncode == 0, f"stderr={run_two.stderr!r}\nstdout={run_two.stdout!r}"
+
+    # Saída JSON deve ser 100% determinística byte a byte entre execuções consecutivas.
+    assert run_one.stdout == run_two.stdout
+
+    bundle = json.loads(run_one.stdout)
+    assert bundle["schema_version"] == "arkhe.softspace2.contract-verification.v1"
+    assert bundle["invariant"] == "SS-I19"
+    assert isinstance(bundle["bundle_sha256"], str) and len(bundle["bundle_sha256"]) == 64
+
+    # 1. Phase 0 (25/25 ODs FROZEN)
+    phase0 = bundle["phase0"]
+    assert phase0["contract_status"] == "FROZEN"
+    assert phase0["promotion_allowed"] is True
+    assert phase0["closed_count"] == 25
+    assert phase0["total_decisions"] == 25
+    assert phase0["open_count"] == 0
+    assert phase0["missing_count"] == 0
+    assert len(phase0["freeze_manifest_sha256"]) == 64
+
+    # 2. Source manifest (SS-I18 CLASSICAL_ED25519)
+    sm_block = bundle["source_manifest"]
+    meta = sm_block["metadata"]
+    assert meta["signature_label"] == "CLASSICAL_ED25519"
+    assert meta["algorithm"] == "ed25519"
+    assert meta["claimed_pqc"] is False
+    assert len(meta["manifest_digest_sha256"]) == 64
+    assert sm_block["signature_label_valid"] is True
+
+    # 3. Digests SHA-256 dos artefatos formais TLA+/TLC e Kani
+    formal = bundle["formal_artifacts"]
+    expected_formal_files = (
+        "formal/spec/Softspace2KvLifecycle.tla",
+        "formal/spec/Softspace2KvLifecycle.cfg",
+        "evidence/arkhe-wormgraph/src/akg_mmr.rs",
+    )
+    for rel_path in expected_formal_files:
+        assert rel_path in formal["files"], f"digest ausente para {rel_path}"
+        digest_hex = formal["files"][rel_path]["sha256"]
+        assert digest_hex == _sha256_file(ROOT / rel_path)
+    assert formal["tla_invariants_present"] is True
+    assert formal["kani_harness_present"] is True
+    assert len(formal["formal_proof_bundle_sha256"]) == 64
+
+    # 4. Resultado da suíte test_softspace2_*.py
+    suite = bundle["test_suite"]
+    assert suite["passed"] is True
+    assert suite["returncode"] == 0
+    assert suite["failed_count"] == 0
+    assert suite["errors_count"] == 0
+    assert suite["passed_count"] >= 24
+    assert len(suite["files"]) >= 4
+
+    # 5. Alimentação direta no M7GovernanceGate.evaluate_claim()
+    m7_block = bundle["m7_governance"]
+    assert m7_block["claimed_state"] in {"TESTED", "VERIFIED"}
+    assert m7_block["effective_state"] in {"TESTED", "VERIFIED"}
+    assert m7_block["independent_reproduction_eligible"] is False
+
+    had_arkhe_runtime = any(
+        mod == "arkhe_runtime" or mod.startswith("arkhe_runtime.") for mod in sys.modules
+    )
+    inserted_path = False
+    if runtime_dir not in sys.path:
+        sys.path.insert(0, runtime_dir)
+        inserted_path = True
+    try:
+        from arkhe_runtime.experiment_contract import ArtifactKind
+        from arkhe_runtime.independent_assurance import AssuranceGateStatus
+        from arkhe_runtime.softspace2_governance import (
+            EvidenceArtifact,
+            EvidenceState,
+            M7GovernanceGate,
+        )
+
+        artifacts = {
+            EvidenceState(stage_name): EvidenceArtifact(
+                artifact_id=art["artifact_id"],
+                stage=EvidenceState(art["stage"]),
+                reproducible_command=art["reproducible_command"],
+                artifact_sha256=art["artifact_sha256"],
+                artifact_kind=ArtifactKind(art["artifact_kind"]),
+                external_verifier_id=art.get("external_verifier_id"),
+                assurance_status=(
+                    AssuranceGateStatus(art["assurance_status"])
+                    if art.get("assurance_status") is not None
+                    else None
+                ),
+            )
+            for stage_name, art in m7_block["artifacts"].items()
+        }
+
+        claimed = EvidenceState(m7_block["claimed_state"])
+        gate = M7GovernanceGate()
+        decision = gate.evaluate_claim(claimed, artifacts=artifacts)
+        assert decision.allowed is True
+        assert decision.demoted is False
+        assert decision.effective_state is claimed
+        assert decision.receipt_digest == m7_block["gate_decision"]["receipt_digest"]
+
+        # Fail-closed: tentativa local de alegar INDEPENDENTLY_REPRODUCED deve ser rebaixada.
+        overclaim_gate = M7GovernanceGate()
+        overclaim = overclaim_gate.evaluate_claim(
+            EvidenceState.INDEPENDENTLY_REPRODUCED,
+            artifacts=artifacts,
+        )
+        assert overclaim.allowed is False
+        assert overclaim.demoted is True
+        assert overclaim.effective_state is claimed
+    finally:
+        if inserted_path:
+            try:
+                sys.path.remove(runtime_dir)
+            except ValueError:
+                pass
+        if not had_arkhe_runtime:
+            for mod_name in [
+                key
+                for key in list(sys.modules.keys())
+                if key == "arkhe_runtime" or key.startswith("arkhe_runtime.")
+            ]:
+                sys.modules.pop(mod_name, None)
+
+    # Caso negativo fail-closed: --strict com --independent-run-json inválido deve falhar.
+    with tempfile.TemporaryDirectory() as td:
+        bad_run = Path(td) / "bad_independent_run.json"
+        bad_run.write_text(
+            json.dumps(
+                {
+                    "external_verifier_id": "ci-independent",
+                    "tlc_passed": True,
+                    "kani_passed": False,
+                    "assurance_status": "VERIFIED_IN_PROTOCOL_SCOPE",
+                    "run_digest_sha256": "aa" * 32,
+                }
+            ),
+            encoding="utf-8",
+        )
+        bad_proc = subprocess.run(
+            [
+                sys.executable,
+                str(script_path),
+                "--json",
+                "--strict",
+                "--independent-run-json",
+                str(bad_run),
+            ],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert bad_proc.returncode != 0
+
+
 if __name__ == "__main__":
     unittest.main()

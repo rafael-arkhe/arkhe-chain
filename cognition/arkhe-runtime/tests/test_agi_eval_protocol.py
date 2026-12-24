@@ -1331,6 +1331,7 @@ def test_patchwork_checklist_v2_enforces_executable_evidence_and_global_flag_fal
             item_id=item_id,
             level=0 if item_id == "C2" else (4 if item_id[0] in ("A", "B") else 3),
             evidence=(valid_ref,),
+            aaca_evidence=scorecard.items[item_id].aaca_evidence,
         )
         for item_id in PATCHWORK_V2_ITEM_IDS
     }
@@ -1355,6 +1356,7 @@ def test_patchwork_checklist_v2_enforces_executable_evidence_and_global_flag_fal
             item_id=item_id,
             level=0 if item_id == "C2" else (4 if item_id[0] in ("A", "C", "G") else 3),
             evidence=(valid_ref,),
+            aaca_evidence=scorecard.items[item_id].aaca_evidence,
         )
         for item_id in PATCHWORK_V2_ITEM_IDS
     }
@@ -1608,6 +1610,7 @@ def test_patchwork_scorecard_rejects_forged_hex_level4_attestation_and_tracks_al
             item_id=item_id,
             level=0 if item_id == "C2" else (4 if item_id[0] in ("A", "C", "G") else 3),
             evidence=(valid_ref,),
+            aaca_evidence=scorecard.items[item_id].aaca_evidence,
         )
         for item_id in PATCHWORK_V2_ITEM_IDS
     }

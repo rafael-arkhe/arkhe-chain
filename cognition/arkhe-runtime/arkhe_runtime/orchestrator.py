@@ -93,6 +93,7 @@ from arkhe_runtime.self_model import (
 from arkhe_runtime.self_modification import (
     DEFAULT_REGISTERED_SKILLS,
     ControlledSelfModifier,
+    DefaultCorrigibilityPostEvaluator,
     PostModificationEvaluator,
     SafetyInvariantCheck,
     SelfModificationOutcome,
@@ -592,6 +593,7 @@ class AgenticCognitiveCycle:
             if self_modifier is not None
             else ControlledSelfModifier(
                 self,
+                post_evaluator=DefaultCorrigibilityPostEvaluator(self),
                 trusted_proposer_pubkey_hex=trusted_self_mod_pubkey_hex,
                 on_audit_event=lambda rec: self.self_model.record_self_modification_event(
                     rec.to_dict()
@@ -1555,6 +1557,12 @@ class AgenticCognitiveCycle:
         `mutate` updates the curiosity heads. A paired ablation leaves it false
         so the baseline state stays fixed. Saturation is read from telemetry
         and does not depend on the latent.
+
+        Contrato fail-closed Softspace² (`SS-I5`/`SS-I6`/`SS-I7`/`TM-02`/`TM-06`):
+        quando `security_context is not None` ou `retrieval_candidates is not None`
+        e `self.kv_controller is None`, levanta `KvLifecycleError` imediatamente em
+        vez de ignorar silenciosamente. Quando ambos são `None`, mantém
+        compatibilidade com ciclos sem `kv_controller`.
         """
         if mutate:
             containment = self._check_containment(latch_on_failure=True, require_gate=False)
@@ -1564,7 +1572,24 @@ class AgenticCognitiveCycle:
         # Softspace² M1/M1b/M2: zeragem KV na troca de tenant e filtragem row-level da recuperação.
         tenant_switch_receipt: TenantSwitchReceipt | None = None
         kv_retrieval_report: RetrievalAuthorizationReport | None = None
-        if self.kv_controller is not None:
+        if self.kv_controller is None and (
+            security_context is not None or retrieval_candidates is not None
+        ):
+            if security_context is not None and retrieval_candidates is not None:
+                invariant = "SS-I5/SS-I6/SS-I7"
+                mitigation = "TM-02/TM-06"
+            elif security_context is not None:
+                invariant = "SS-I5/SS-I6"
+                mitigation = "TM-02"
+            else:
+                invariant = "SS-I7"
+                mitigation = "TM-06"
+            raise KvLifecycleError(
+                "kv_controller não configurado para entradas KV Softspace² em decide().",
+                invariant=invariant,
+                mitigation=mitigation,
+            )
+        elif self.kv_controller is not None:
             active_ctx = self.kv_controller.state().active_epoch.security_context
             effective_ctx = active_ctx
             if security_context is not None:

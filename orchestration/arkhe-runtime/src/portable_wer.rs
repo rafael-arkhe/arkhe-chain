@@ -330,6 +330,11 @@ impl KmsSigningBackend for HttpKmsBackend {
         if let Some(tok) = token {
             req = req.bearer_auth(tok);
         }
+        let req = arkhe_telemetry::apply_w3c_trace_headers(
+            req,
+            |_, _| false,
+            |req, name, value| req.header(name, value),
+        );
         let resp = req
             .send()
             .await
@@ -428,6 +433,11 @@ impl TimestampProvider for Rfc3161TsaProvider {
         if let Some(tok) = token {
             req = req.bearer_auth(tok);
         }
+        let req = arkhe_telemetry::apply_w3c_trace_headers(
+            req,
+            |_, _| false,
+            |req, name, value| req.header(name, value),
+        );
         let resp = req
             .send()
             .await
@@ -568,6 +578,11 @@ impl TimestampProvider for HttpTimestampProvider {
         if let Some(tok) = token {
             req = req.bearer_auth(tok);
         }
+        let req = arkhe_telemetry::apply_w3c_trace_headers(
+            req,
+            |_, _| false,
+            |req, name, value| req.header(name, value),
+        );
         let resp = req
             .send()
             .await

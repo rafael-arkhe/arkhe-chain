@@ -53,6 +53,9 @@ REQUIRED_SURFACE_ANCHORS: dict[str, tuple[str, ...]] = {
         "cognition/arkhe-rag/src/lgpd_retention.rs::LgpdTombstoneStore",
         "cognition/arkhe-rag/src/lgpd_retention.rs::ChunkRetentionMetadata",
         "cognition/arkhe-runtime/arkhe_runtime/episodic_memory.py::evaluate_gov2_tripwires",
+        "cognition/arkhe-runtime/arkhe_runtime/aaca_operational_seams.py::DefaultSeamS5ActionGateBinder",
+        "cognition/arkhe-runtime/arkhe_runtime/operational_governance.py::AgiToAsiTransitionGate",
+        "orchestration/arkhe-broker-daemon/src/temporal_guard.rs::DefaultTemporalReconciliationGuard",
     ),
     "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md": (
         "cognition/arkhe-runtime/arkhe_runtime/patchwork_audit.py::ExternalLevel4Attestation",
@@ -63,6 +66,8 @@ REQUIRED_SURFACE_ANCHORS: dict[str, tuple[str, ...]] = {
         "p2p/services/omninode/src/main.rs::OMNINODE_TRUSTED_AFIR_KEYS_HEX",
         "p2p/services/omninode/src/server.rs::parse_trusted_afir_keys_hex",
         "p2p/services/omninode/src/router_config.rs::OmniNodeRouterConfig",
+        "orchestration/arkhe-runtime/src/federation_wal.rs::WalSeamS7AuthorityStore",
+        "integration/arkhe-federation-proto/src/lib.rs::PersistentHubClientRegistry",
         "ops/multicloud/policies/kubernetes.rego::container_runs_as_non_root",
         "ops/multicloud/policies/terraform.rego::has_forbidden_cidr",
     ),
@@ -86,6 +91,9 @@ REQUIRED_EXTERNAL_SURFACE_ANCHORS: dict[str, tuple[str, ...]] = {
     "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md": (
         "quadratic-agi/packages/agi-core/src/agi_core/receipt_kernel.py::WorkloadAttestedReceipt",
         "quadratic-agi/packages/agi-core/src/agi_core/receipt_kernel.py::verify_workload_receipt",
+        "quadratic-agi/packages/arkhe-juno-relayer/src/arkhe_juno_relayer/transport.py::_validate_rpc_url",
+        "quadratic-agi/tools/agievm_verifier/src/agievm_verifier/rpc.py::_validate_rpc_url",
+        "quadratic-agi/arkhe-jules/crates/arkhe-jules-daemon/src/l10_quarantine.rs::PersistedWorkloadIdentityBinding",
     ),
 }
 

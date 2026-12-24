@@ -152,7 +152,7 @@ jobs:
           ARKHE_E2E_SKIP_GOVTECH: "1"
         run: pnpm --filter @arkhe/intra exec playwright test --project=chromium e2e/trusted-types.spec.mjs
       - name: Export persisted CSP 7d telemetry artifact
-        run: node apps/arkhe-intra/scripts/xss-gate.mjs --export-telemetry
+        run: node apps/arkhe-intra/scripts/xss-gate.mjs --export-telemetry --app-scope arkhe-intra
       - name: Run XSS-Gate v1.0 (fail-closed)
         run: pnpm --filter @arkhe/intra run xss:gate
       - name: Upload xss_audit_report.yaml

@@ -1,7 +1,7 @@
 import { govState, govCreate, govSettings, govChallenge, govAction, govExport, govPilot } from './govtech.mjs';
 import { pixPolicy, evaluatePixReceipt } from './pix.mjs';
 import { metricsAuthorized, metricsResponse, observeRequest, operationRoute } from './observability.mjs';
-import {accountOverview,accountChallenge,executeAccountAction,inspectRecovery,submitRecovery} from './account-management.mjs';
+import {accountOverview,accountChallenge,executeAccountAction,inspectRecovery,submitRecoveryAsync} from './account-management.mjs';
 import { loginAsync, session, logout } from './auth.mjs';
 import { enterpriseState, savePersonas, previewEnterprise, commitEnterprise } from './enterprise.mjs';
 import { representationChallenge, recordRepresentation } from './enterprise-representation.mjs';
@@ -17,7 +17,7 @@ import {previewStatus,previewChallenge,approvePreview} from './preview.mjs';
 import {nativeDraftStatus,registerNativeDraft,nativeDraftRecords} from './native-drafts.mjs';
 import { evaluationOverview, readEvaluation, createStudy, createCycle, replayBaseline, evaluationChallenge, decideEvaluation } from './evaluations.mjs';
 import { roleplayOverview, roleplayMetricsReport, roleplayChainStatus, roleplayEligibilityCheck, roleplayManifestChallenge, registerSignedScenarioManifest, evaluateRoleplayN1, verifyRoleplayReceipt, MAX_ROLEPLAY_BODY_BYTES } from './roleplay-n1.mjs';
-import { createInvitation, revokeInvitation as revokeCredentialInvitation, inspectInvitation, requestCredential, credentialOverview, approvalChallenge, approveCredential, rejectCredential, exportTrust, keyFingerprint } from './credentials.mjs';
+import { createInvitation, revokeInvitation as revokeCredentialInvitation, inspectInvitation, requestCredentialAsync, credentialOverview, approvalChallenge, approveCredential, rejectCredential, exportTrust, keyFingerprint } from './credentials.mjs';
 import { listTeamMembers, listTeamInvitations, createBatchInvitations, revokeInvitation, roleChangeChallenge, executeRoleChange } from './team.mjs';
 import { listApiKeys, createApiKey, rotateApiKey, revokeApiKey } from './api-keys.mjs';
 import { apiTokensConfig, listCallerTokens, mintApiToken, revokeApiToken } from './api-tokens.mjs';
@@ -202,9 +202,9 @@ async function dispatch(request, segments = []) {
     }
     if (path === 'health' && method === 'GET') return json({ status: 'ok', service: 'arkhe-intra', authority: false });
     if (path === 'registration/invitation' && method === 'POST') return json(inspectInvitation(await body(request)));
-    if (path === 'registration' && method === 'POST') return json(requestCredential(await body(request)), 202);
+    if (path === 'registration' && method === 'POST') return json(await requestCredentialAsync(await body(request)), 202);
     if (path === 'recovery/inspect' && method === 'POST') return json(inspectRecovery(await body(request)));
-    if (path === 'recovery/request' && method === 'POST') return json(submitRecovery(await body(request)),202);
+    if (path === 'recovery/request' && method === 'POST') return json(await submitRecoveryAsync(await body(request)),202);
     if (path === 'login' && method === 'POST') {
       const data = await body(request);
       demand(typeof data.email === 'string' && data.email.length <= 254 && typeof data.password === 'string' && data.password.length <= 256, 400, 'Credenciais inválidas.');

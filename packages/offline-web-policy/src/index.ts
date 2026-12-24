@@ -1,17 +1,31 @@
 export {
+  DEFAULT_TRUSTED_TYPES_POLICIES,
   FORBIDDEN_REMOTE_HOST_PATTERNS,
   OFFLINE_CSP,
   buildCspMetaTag,
   buildOfflineCsp,
+  buildTrustedTypesReportOnlyCsp,
   buildVercelSecurityHeaders,
   parseCsp,
 } from "./csp.js";
 export type {
   CspOptions,
   CspTarget,
+  TrustedTypesReportOnlyOptions,
   VercelHeaderItem,
   VercelHeaderRule,
 } from "./csp.js";
+
+export {
+  ARKHE_WORKER_TRUSTED_TYPES_POLICY_NAME,
+  createTrustedWorkerScriptUrl,
+} from "./trusted-types.js";
+export type {
+  TrustedScriptURLLike,
+  TrustedTypePolicyFactoryLike,
+  TrustedTypePolicyLike,
+  TrustedWorkerScriptUrlOptions,
+} from "./trusted-types.js";
 
 export { FONT_STACKS } from "./fonts.js";
 export type { SurfaceFontStacks } from "./fonts.js";

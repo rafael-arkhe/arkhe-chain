@@ -524,6 +524,21 @@ groups:
           description: "O worker de outbox do arkhe-ask acumulou >=10 retentativas em arkhe_outbox_worker_retries_total nos últimos 5m (stage={{ $labels.stage }}, sustentado por >5m). Inspecione saúde do PostgreSQL e do broker Kafka."
           runbook_url: "ops/runbooks/slo-alerts.md#arkheaskoutboxworkerretrieshigh"
 
+      # Consumidor/worker Kafka travado (halted) em modo fail-closed após poison pill permanente
+      - alert: ArkheAskKafkaConsumerHalted
+        expr: max(arkhe_kafka_consumer_halted) == 1
+        for: 1m
+        labels:
+          severity: critical
+          slo: kafka-consumer-halted
+          service: arkhe-ask
+          service_name: arkhe-ask
+          pager: oncall-sre
+        annotations:
+          summary: "Consumidor Kafka interrompido (halted) no arkhe-ask"
+          description: "O gauge arkhe_kafka_consumer_halted permaneceu em 1 por >1m, indicando que o consumidor/worker de outbox Kafka do arkhe-ask entrou em estado fail-closed (halted) após poison pill permanente e aguarda intervenção operacional."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkheaskkafkaconsumerhalted"
+
   - name: arkhe_serving_gateway_slo_rules
     interval: 30s
     rules:
@@ -767,6 +782,54 @@ groups:
           summary: "Latência p95 elevada no trabalho federado do arkhe-runtime (> 2000ms por 5m)"
           description: "A latência p95 da execução federada (arkhe_federation_work_latency_ms_bucket) excedeu 2000ms por >5m no arkhe-runtime. Correlacione com arkhe_federation_cognition_hedges_total e saúde dos hubs regionais."
           runbook_url: "ops/runbooks/slo-alerts.md#arkhefederationlatencyhigh"
+
+      # Violação do SLA canônico (500ms) na revogação em cascata de tokens de autoridade Seam S7
+      - alert: ArkheFederationCascadeRevocationSlaBreach
+        expr: histogram_quantile(0.95, sum by (le) (rate(arkhe_federation_cascade_revocation_latency_ms_bucket[5m]))) > 500
+        for: 2m
+        labels:
+          severity: critical
+          slo: federation-cascade-revocation-sla
+          service: arkhe-runtime
+          service_name: arkhe-runtime
+          pager: oncall-sre
+        annotations:
+          summary: "Violação do SLA de revogação em cascata Seam S7 no arkhe-runtime (p95 > 500ms por 2m)"
+          description: "A latência p95 da revogação em cascata de tokens de autoridade Seam S7 (arkhe_federation_cascade_revocation_latency_ms_bucket) excedeu o SLA canônico de 500ms por >2m no arkhe-runtime."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkhefederationcascaderevocationslabreach"
+
+  - name: arkhe_jules_daemon_slo_rules
+    interval: 30s
+    rules:
+      # Indisponibilidade operacional do arkhe-jules-daemon (health_ready == 0 por 1m)
+      - alert: ArkheJulesDaemonUnhealthy
+        expr: min(arkhe_jules_daemon_health_ready) == 0
+        for: 1m
+        labels:
+          severity: critical
+          slo: jules-daemon-readiness
+          service: arkhe-jules-daemon
+          service_name: arkhe-jules-daemon
+          pager: oncall-sre
+        annotations:
+          summary: "arkhe-jules-daemon indisponível (health_ready == 0 por 1m)"
+          description: "O gauge arkhe_jules_daemon_health_ready permaneceu em 0 por >1m, indicando que o arkhe-jules-daemon perdeu prontidão operacional e está bloqueando despachos em modo fail-closed."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkhejulesdaemonunhealthy"
+
+      # Erros recorrentes na avaliação IPC do plano de segurança pelo arkhe-jules-daemon
+      - alert: ArkheJulesDaemonSafetyPlaneErrors
+        expr: increase(arkhe_jules_daemon_safety_plane_evaluations_total{outcome="error"}[5m]) >= 3
+        for: 2m
+        labels:
+          severity: warning
+          slo: jules-daemon-safety-plane
+          service: arkhe-jules-daemon
+          service_name: arkhe-jules-daemon
+          pager: oncall-sre
+        annotations:
+          summary: "Erros recorrentes nas avaliações IPC do plano de segurança no arkhe-jules-daemon (>= 3 em 5m)"
+          description: 'O arkhe-jules-daemon registrou >=3 falhas em arkhe_jules_daemon_safety_plane_evaluations_total{outcome="error"} nos últimos 5m (sustentado por >2m), indicando degradação na comunicação IPC com o plano de segurança.'
+          runbook_url: "ops/runbooks/slo-alerts.md#arkhejulesdaemonsafetyplaneerrors"
 
 
 
