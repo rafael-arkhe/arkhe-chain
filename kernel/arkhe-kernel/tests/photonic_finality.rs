@@ -393,7 +393,7 @@ use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
 use arkhe_kernel::{
     kill_switch_model::EStopState, CanonicalSafetyReceipt, CapabilityChecker, ContainmentGate,
     GateDecision, PreDispatchActuatorCommand, PreDispatchClampResult, SafetyClientError,
-    SafetyPlaneClient, SafetyPlaneStatus, SignedSafetyReceipt,
+    SafetyPlaneClient, SafetyPlaneStatus, SignedSafetyReceipt, PHOTONIC_RING6_BIAS_DRIFT_EVENT,
 };
 use arkhe_safety_protocol::{SafetyEStopState, GENESIS_RECEIPT_HASH_HEX};
 use ed25519_dalek::{Signer, SigningKey};
@@ -992,6 +992,12 @@ async fn test_bias_drift_outside_envelope_rejected() {
     let mut telemetry = fixture_telemetry();
     telemetry.tfln_bias_drift_mv = (envelope.max_tfln_bias_drift_mv as i32) + 12;
 
+    let root_before = gate.photonic_mmr_root();
+    assert!(
+        root_before.is_none(),
+        "raiz MMR V1/H5 deve iniciar vazia antes do escalonamento"
+    );
+
     let err = gate
         .authorize_photonic_act(&act, &envelope, Some(&telemetry))
         .await
@@ -1013,9 +1019,138 @@ async fn test_bias_drift_outside_envelope_rejected() {
     assert_eq!(escalation.chiplet_id, act.chiplet_id);
     assert_eq!(escalation.lane_id, act.lane_id);
 
+    let records = gate.photonic_evidence_records();
+    assert_eq!(
+        records.len(),
+        1,
+        "escalonamento de bias drift em Ring 6 deve ancorar 1 registro no log V1/H5 MMR"
+    );
+    assert_eq!(records[0].envelope.kind, PHOTONIC_RING6_BIAS_DRIFT_EVENT);
+
+    let root_after = gate.photonic_mmr_root();
+    assert_ne!(
+        root_after, root_before,
+        "raiz do MMR V1/H5 deve mudar após escalonamento de bias drift em Ring 6"
+    );
+    assert_eq!(root_after, Some(records[0].mmr_root));
+
     let recorded = gate.ring6_photonic_escalations();
     assert_eq!(recorded.len(), 1);
     assert_eq!(recorded[0].act, *escalation);
+    assert_eq!(
+        recorded[0].evidence_hash,
+        *records[0].envelope.record_hash.as_bytes()
+    );
+    assert_eq!(recorded[0].mmr_leaf_index, records[0].mmr_leaf_index);
+}
+
+#[tokio::test]
+async fn test_bias_drift_outside_envelope_anchored_in_v1_h5_mmr() {
+    let envelope = fixture_envelope();
+    let sink = Arc::new(AssertivePhotonicFinalitySink::new(
+        envelope.current_policy_epoch,
+        envelope.safety_plane_epoch,
+        envelope.now_ns,
+    ));
+    let provider = Arc::new(MockPhotonicEvidenceProvider::nominal(&envelope));
+    let drifted_mv = (envelope.max_tfln_bias_drift_mv as i32) + 18;
+    provider.set_gnmi_sample(GnmiTelemetrySample {
+        stream_id: "gnmi-stream-cpo-bias-drift".into(),
+        cadence_ms: GNMI_TELEMETRY_CADENCE_MS,
+        sampled_at_ns: envelope.now_ns - 15_000_000,
+        pre_fec_ber_e12: 12,
+        baseline_ber_e12: 10,
+        observation_window_secs: 86_400,
+        tfln_bias_drift_mv: drifted_mv,
+        measured_power_mw: 245,
+        measured_temp_c: 64,
+        hardware_fingerprint: envelope.expected_fingerprint,
+    });
+    let gate = build_gate(Arc::clone(&sink))
+        .with_photonic_evidence_provider(Arc::clone(&provider) as Arc<dyn PhotonicEvidenceProvider>)
+        .with_photonic_evidence_signer(SigningKey::from_bytes(&[0x5Au8; 32]));
+
+    let root_before = gate.photonic_mmr_root();
+    assert!(root_before.is_none());
+
+    let act = fixture_act();
+    let err = gate
+        .authorize_photonic_act_with_evidence(&act, &envelope)
+        .await
+        .expect_err("bias drift TFLN fora do envelope via gNMI deve falhar fechado em Ring 6");
+
+    assert_eq!(err.code, PhotonicRejectionCode::RejectedBiasDrift);
+    assert_eq!(
+        sink.issued_count(),
+        0,
+        "nenhum ExecutionHandle pode ser emitido sob bias drift fora do envelope"
+    );
+    assert_eq!(
+        sink.consumed_count(),
+        0,
+        "atuador óptico não pode ser invocado sob bias drift fora do envelope"
+    );
+
+    let escalation = err
+        .ring6_escalation
+        .as_deref()
+        .expect("bias drift TFLN fora do envelope deve emitir Candidate Act para Ring 6");
+    assert_eq!(
+        escalation.act_type,
+        OpticalActType::Ring6BiasDriftEscalation
+    );
+
+    // (1) photonic_evidence_records() contém "photonic.ring6.bias_drift_escalation"
+    let records = gate.photonic_evidence_records();
+    assert_eq!(records.len(), 1);
+    assert_eq!(
+        records[0].envelope.kind,
+        "photonic.ring6.bias_drift_escalation"
+    );
+    assert_eq!(records[0].gnmi_sample.tfln_bias_drift_mv, drifted_mv);
+    assert_eq!(
+        records[0].gnmi_sample.stream_id,
+        "gnmi-stream-cpo-bias-drift"
+    );
+    assert_eq!(records[0].public_key_hex, gate.photonic_verifying_key_hex());
+    assert!(!records[0].signature_hex.is_empty());
+
+    // (2) photonic_mmr_root() muda após o escalonamento
+    let root_after_first = gate.photonic_mmr_root();
+    assert_ne!(root_after_first, root_before);
+    assert_eq!(root_after_first, Some(records[0].mmr_root));
+
+    // (3) ring6_photonic_escalations()[0].evidence_hash coincide com o hash do registro V1/H5
+    let escalations = gate.ring6_photonic_escalations();
+    assert_eq!(escalations.len(), 1);
+    assert_eq!(escalations[0].act, *escalation);
+    assert_eq!(
+        escalations[0].evidence_hash,
+        *records[0].envelope.record_hash.as_bytes()
+    );
+    assert_eq!(escalations[0].mmr_leaf_index, records[0].mmr_leaf_index);
+    assert_eq!(escalations[0].mmr_leaf_index, 0);
+
+    // (4) Segundo escalonamento deve avançar a raiz do MMR e incrementar mmr_leaf_index
+    let err2 = gate
+        .authorize_photonic_act_with_evidence(&act, &envelope)
+        .await
+        .expect_err("segundo bias drift TFLN fora do envelope também deve falhar fechado");
+    assert_eq!(err2.code, PhotonicRejectionCode::RejectedBiasDrift);
+    assert_eq!(sink.issued_count(), 0);
+    assert_eq!(sink.consumed_count(), 0);
+
+    let root_after_second = gate.photonic_mmr_root();
+    assert_ne!(root_after_second, root_after_first);
+    let escalations_after_second = gate.ring6_photonic_escalations();
+    let records_after_second = gate.photonic_evidence_records();
+    assert_eq!(escalations_after_second.len(), 2);
+    assert_eq!(records_after_second.len(), 2);
+    assert_eq!(escalations_after_second[1].mmr_leaf_index, 1);
+    assert_eq!(
+        escalations_after_second[1].evidence_hash,
+        *records_after_second[1].envelope.record_hash.as_bytes()
+    );
 }
 
 #[tokio::test]
