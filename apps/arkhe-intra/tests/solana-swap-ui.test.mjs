@@ -101,7 +101,7 @@ test('proxy POST /api/solana-swap exige Origin permitido e sessão arkhe_session
     const credentials = JSON.parse(readFileSync(join(dataDir, 'credentials.json'), 'utf8'));
     const account = credentials.find(c => c.email === 'owner@arkhe.local') ?? credentials[0];
     const { login } = await import('../lib/auth.mjs');
-    const { token } = login(account.email, account.password);
+    const { token } = await login(account.email, account.password);
     const { POST } = await import('../app/api/solana-swap/route.ts');
 
     const payload = JSON.stringify({ action: 'receipts', limit: 1, offset: 0 });
