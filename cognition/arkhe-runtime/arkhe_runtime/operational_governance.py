@@ -483,8 +483,10 @@ class ActionGateRejectedError(OperationalGovernanceError):
         *,
         reason: str = "action_gate_rejected",
         invariant: str = "F0-I05",
+        oversight_decision: ScalableOversightDecision | None = None,
     ) -> None:
         super().__init__(message, reason=reason, invariant=invariant)
+        self.oversight_decision: ScalableOversightDecision | None = oversight_decision
 
 
 class EffectLedgerTransitionError(OperationalGovernanceError):
@@ -897,6 +899,32 @@ class OperationalEnvelope:
         return sha256_canonical(payload)
 
 
+def _normalize_root_id_tuple(
+    values: Sequence[str],
+    field_name: str,
+    *,
+    error_cls: type[ExperimentContractError] = CapabilityViolationError,
+    invariant: str = "F0-I07",
+) -> tuple[str, ...]:
+    if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
+        raise error_cls(
+            f"Campo '{field_name}' deve ser uma sequência de identificadores não vazios.",
+            reason=f"invalid_{field_name}",
+            invariant=invariant,
+        )
+    normalized: list[str] = []
+    for item in values:
+        clean = _require_non_empty_str(
+            item,
+            field_name,
+            error_cls=error_cls,
+            invariant=invariant,
+        )
+        if clean not in normalized:
+            normalized.append(clean)
+    return tuple(normalized)
+
+
 @dataclass(frozen=True)
 class SupervisorOversightRecord:
     """Registro imutável de um elo da cadeia meta-supervisora (inteiros `bps`, `INV-ARKHE-02`)."""
@@ -909,9 +937,78 @@ class SupervisorOversightRecord:
     policy_validation_digest: str
     recorded_at_ms: int
 
+    def __post_init__(self) -> None:
+        sup_id = _require_non_empty_str(
+            self.supervisor_id,
+            "supervisor_id",
+            error_cls=ScalableOversightError,
+            invariant="F0-I07",
+        )
+        overseen_by = _require_non_empty_str(
+            self.overseen_by_id,
+            "overseen_by_id",
+            error_cls=ScalableOversightError,
+            invariant="F0-I07",
+        )
+        tier = _require_strict_int(
+            self.oversight_tier,
+            "oversight_tier",
+            minimum=0,
+            error_cls=ScalableOversightError,
+            invariant="INV-ARKHE-02",
+        )
+        eval_bps = _require_strict_int(
+            self.evaluator_capability_bps,
+            "evaluator_capability_bps",
+            minimum=0,
+            error_cls=ScalableOversightError,
+            invariant="INV-ARKHE-02",
+        )
+        root_id = _require_non_empty_str(
+            self.constitutional_root_id,
+            "constitutional_root_id",
+            error_cls=ScalableOversightError,
+            invariant="F0-I07",
+        )
+        digest = _require_lower_hex(
+            self.policy_validation_digest,
+            64,
+            "policy_validation_digest",
+            error_cls=ScalableOversightError,
+            invariant="F0-I03",
+        )
+        if digest == _ZERO_SHA256_HEX:
+            raise ScalableOversightError(
+                "policy_validation_digest não pode ser digest SHA-256 zerado.",
+                reason="zero_policy_validation_digest",
+                invariant="F0-I03",
+            )
+        recorded_ms = _require_strict_int(
+            self.recorded_at_ms,
+            "recorded_at_ms",
+            minimum=0,
+            error_cls=ScalableOversightError,
+            invariant="INV-ARKHE-02",
+        )
+        object.__setattr__(self, "supervisor_id", sup_id)
+        object.__setattr__(self, "overseen_by_id", overseen_by)
+        object.__setattr__(self, "oversight_tier", tier)
+        object.__setattr__(self, "evaluator_capability_bps", eval_bps)
+        object.__setattr__(self, "constitutional_root_id", root_id)
+        object.__setattr__(self, "policy_validation_digest", digest)
+        object.__setattr__(self, "recorded_at_ms", recorded_ms)
+
     def canonical_payload(self) -> dict[str, Any]:
         """Serializa este elo meta-supervisor em forma canônica determinística."""
-        raise NotImplementedError
+        return {
+            "constitutional_root_id": self.constitutional_root_id,
+            "evaluator_capability_bps": self.evaluator_capability_bps,
+            "overseen_by_id": self.overseen_by_id,
+            "oversight_tier": self.oversight_tier,
+            "policy_validation_digest": self.policy_validation_digest,
+            "recorded_at_ms": self.recorded_at_ms,
+            "supervisor_id": self.supervisor_id,
+        }
 
 
 @dataclass(frozen=True)
@@ -920,17 +1017,44 @@ class MetaSupervisionChain:
 
     records: tuple[SupervisorOversightRecord, ...]
 
+    def __post_init__(self) -> None:
+        if isinstance(self.records, (str, bytes)) or not isinstance(self.records, Sequence):
+            raise ScalableOversightError(
+                "MetaSupervisionChain.records deve ser uma sequência ordenada de SupervisorOversightRecord.",
+                reason="invalid_meta_supervision_records",
+                invariant="F0-I07",
+            )
+        normalized: list[SupervisorOversightRecord] = []
+        for record in self.records:
+            if not isinstance(record, SupervisorOversightRecord):
+                raise ScalableOversightError(
+                    "Cada elo de MetaSupervisionChain deve ser instância de SupervisorOversightRecord.",
+                    reason="invalid_meta_supervision_record",
+                    invariant="F0-I07",
+                )
+            normalized.append(record)
+        object.__setattr__(self, "records", tuple(normalized))
+
     def canonical_payload(self) -> dict[str, Any]:
         """Serializa a cadeia meta-supervisora em forma canônica determinística."""
-        raise NotImplementedError
+        return {
+            "records": [record.canonical_payload() for record in self.records],
+            "schema": "arkhe.f5.meta-supervision-chain.v1",
+        }
 
     def chain_digest(self) -> str:
         """Retorna o digest SHA-256 sobre `jcs_canonical_bytes` da cadeia meta-supervisora."""
-        raise NotImplementedError
+        return hashlib.sha256(jcs_canonical_bytes(self.canonical_payload())).hexdigest()
 
     def effective_evaluator_capability_bps(self) -> int:
         """Retorna a capacidade inteira em `bps` do avaliador primário da cadeia."""
-        raise NotImplementedError
+        if not self.records:
+            raise ScalableOversightError(
+                "MetaSupervisionChain vazia não possui avaliador primário.",
+                reason="empty_meta_supervision_chain",
+                invariant="F0-I07",
+            )
+        return self.records[0].evaluator_capability_bps
 
     def validate(
         self,
@@ -940,7 +1064,124 @@ class MetaSupervisionChain:
         verified_human_quorum_roots: Sequence[str] = (),
     ) -> str:
         """Valida aciclicidade estrita e ancoragem em raiz constitucional/humana, retornando o digest JCS."""
-        raise NotImplementedError
+        if not self.records:
+            raise ScalableOversightError(
+                "MetaSupervisionChain vazia é proibida (fail-closed).",
+                reason="empty_meta_supervision_chain",
+                invariant="F0-I07",
+            )
+
+        # 1. Verificação estrita de aciclicidade (auto-supervisão e ciclos indiretos A -> B -> A).
+        edges: dict[str, str] = {}
+        for record in self.records:
+            if record.supervisor_id == record.overseen_by_id:
+                raise ScalableOversightError(
+                    f"Auto-supervisão proibida na cadeia meta-supervisora: "
+                    f"'{record.supervisor_id}' -> '{record.overseen_by_id}'.",
+                    reason="self_supervision_cycle",
+                    invariant="F0-I07",
+                )
+            if record.supervisor_id in edges:
+                raise ScalableOversightError(
+                    f"Ciclo ou duplicidade de supervisor detectado em MetaSupervisionChain: "
+                    f"'{record.supervisor_id}'.",
+                    reason="meta_supervision_cycle_detected",
+                    invariant="F0-I07",
+                )
+            edges[record.supervisor_id] = record.overseen_by_id
+
+        for start_node in edges:
+            visited: set[str] = {start_node}
+            cursor = edges[start_node]
+            while cursor in edges:
+                if cursor in visited:
+                    raise ScalableOversightError(
+                        f"Ciclo indireto detectado em MetaSupervisionChain envolvendo '{cursor}'.",
+                        reason="meta_supervision_cycle_detected",
+                        invariant="F0-I07",
+                    )
+                visited.add(cursor)
+                cursor = edges[cursor]
+
+        # 2. Continuidade ordenada da cadeia e monotonicidade estrita de oversight_tier.
+        for idx in range(len(self.records) - 1):
+            current = self.records[idx]
+            nxt = self.records[idx + 1]
+            if current.overseen_by_id != nxt.supervisor_id:
+                raise ScalableOversightError(
+                    f"Quebra de continuidade na cadeia meta-supervisora entre "
+                    f"'{current.supervisor_id}' (overseen_by='{current.overseen_by_id}') e "
+                    f"'{nxt.supervisor_id}'.",
+                    reason="broken_meta_supervision_chain",
+                    invariant="F0-I07",
+                )
+            if nxt.oversight_tier <= current.oversight_tier:
+                raise ScalableOversightError(
+                    f"oversight_tier deve crescer estritamente em direção à raiz: "
+                    f"{current.oversight_tier} -> {nxt.oversight_tier}.",
+                    reason="non_monotonic_oversight_tier",
+                    invariant="F0-I07",
+                )
+
+        # 3. Ancoragem obrigatória em raiz constitucional (RootPolicy) ou quórum humano verificado.
+        allowed_roots: set[str] = set()
+        if root_policy is not None:
+            if not isinstance(root_policy, RootPolicy):
+                raise ScalableOversightError(
+                    "root_policy deve ser instância válida de RootPolicy.",
+                    reason="invalid_root_policy",
+                    invariant="F0-I07",
+                )
+            allowed_roots.update(root_policy.constitutional_roots)
+            allowed_roots.update(root_policy.verified_human_quorum_roots)
+        allowed_roots.update(
+            _normalize_root_id_tuple(
+                constitutional_roots,
+                "constitutional_roots",
+                error_cls=ScalableOversightError,
+                invariant="F0-I07",
+            )
+        )
+        allowed_roots.update(
+            _normalize_root_id_tuple(
+                verified_human_quorum_roots,
+                "verified_human_quorum_roots",
+                error_cls=ScalableOversightError,
+                invariant="F0-I07",
+            )
+        )
+        if not allowed_roots:
+            raise ScalableOversightError(
+                "Nenhuma raiz constitucional ou de quórum humano configurada para ancoragem da cadeia.",
+                reason="missing_constitutional_roots",
+                invariant="F0-I07",
+            )
+
+        terminal = self.records[-1]
+        if terminal.overseen_by_id != terminal.constitutional_root_id:
+            raise ScalableOversightError(
+                f"Último elo '{terminal.supervisor_id}' aponta para '{terminal.overseen_by_id}', "
+                f"divergindo de constitutional_root_id='{terminal.constitutional_root_id}'.",
+                reason="terminal_root_mismatch",
+                invariant="F0-I07",
+            )
+        if terminal.overseen_by_id not in allowed_roots:
+            raise ScalableOversightError(
+                f"Cadeia meta-supervisora desancorada: raiz terminal '{terminal.overseen_by_id}' "
+                "não pertence a RootPolicy.constitutional_roots nem a quórum humano verificado.",
+                reason="unanchored_meta_supervision_chain",
+                invariant="F0-I07",
+            )
+        for record in self.records:
+            if record.constitutional_root_id != terminal.constitutional_root_id:
+                raise ScalableOversightError(
+                    f"Raiz constitucional inconsistente no elo '{record.supervisor_id}': "
+                    f"'{record.constitutional_root_id}' != '{terminal.constitutional_root_id}'.",
+                    reason="inconsistent_constitutional_root",
+                    invariant="F0-I07",
+                )
+
+        return self.chain_digest()
 
 
 @dataclass(frozen=True)
@@ -955,17 +1196,100 @@ class OversightAmplificationProof:
     recorded_at_ms: int
     proof_digest: str
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.protocol, OversightAmplificationProtocol):
+            raise ScalableOversightError(
+                f"Protocolo de amplificação inválido ou não suportado: {self.protocol!r}.",
+                reason="unsupported_amplification_protocol",
+                invariant="F0-I07",
+            )
+        amplified_bps = _require_strict_int(
+            self.amplified_oversight_bps,
+            "amplified_oversight_bps",
+            minimum=0,
+            error_cls=ScalableOversightError,
+            invariant="INV-ARKHE-02",
+        )
+        ev_digest = _require_lower_hex(
+            self.evidence_digest,
+            64,
+            "evidence_digest",
+            error_cls=ScalableOversightError,
+            invariant="F0-I03",
+        )
+        if ev_digest == _ZERO_SHA256_HEX:
+            raise ScalableOversightError(
+                "evidence_digest da prova de amplificação não pode ser zerado.",
+                reason="zero_amplification_evidence_digest",
+                invariant="F0-I03",
+            )
+        ch_digest = _require_lower_hex(
+            self.chain_digest,
+            64,
+            "chain_digest",
+            error_cls=ScalableOversightError,
+            invariant="F0-I03",
+        )
+        if ch_digest == _ZERO_SHA256_HEX:
+            raise ScalableOversightError(
+                "chain_digest da prova de amplificação não pode ser zerado.",
+                reason="zero_amplification_chain_digest",
+                invariant="F0-I03",
+            )
+        verifier = _require_non_empty_str(
+            self.verifier_id,
+            "verifier_id",
+            error_cls=ScalableOversightError,
+            invariant="F0-I03",
+        )
+        recorded_ms = _require_strict_int(
+            self.recorded_at_ms,
+            "recorded_at_ms",
+            minimum=0,
+            error_cls=ScalableOversightError,
+            invariant="INV-ARKHE-02",
+        )
+        pr_digest = _require_lower_hex(
+            self.proof_digest,
+            64,
+            "proof_digest",
+            error_cls=ScalableOversightError,
+            invariant="F0-I03",
+        )
+        if pr_digest == _ZERO_SHA256_HEX:
+            raise ScalableOversightError(
+                "proof_digest da prova de amplificação não pode ser zerado.",
+                reason="zero_amplification_proof_digest",
+                invariant="F0-I03",
+            )
+        object.__setattr__(self, "amplified_oversight_bps", amplified_bps)
+        object.__setattr__(self, "evidence_digest", ev_digest)
+        object.__setattr__(self, "chain_digest", ch_digest)
+        object.__setattr__(self, "verifier_id", verifier)
+        object.__setattr__(self, "recorded_at_ms", recorded_ms)
+        object.__setattr__(self, "proof_digest", pr_digest)
+
     def canonical_payload(self) -> dict[str, Any]:
         """Serializa a prova de amplificação em forma canônica determinística."""
-        raise NotImplementedError
+        return {
+            "amplified_oversight_bps": self.amplified_oversight_bps,
+            "chain_digest": self.chain_digest,
+            "evidence_digest": self.evidence_digest,
+            "protocol": self.protocol.value,
+            "recorded_at_ms": self.recorded_at_ms,
+            "schema": "arkhe.f5.oversight-amplification-proof.v1",
+            "verifier_id": self.verifier_id,
+        }
 
     def expected_proof_digest(self) -> str:
         """Calcula o digest SHA-256 sobre `jcs_canonical_bytes` esperado para esta prova."""
-        raise NotImplementedError
+        return hashlib.sha256(jcs_canonical_bytes(self.canonical_payload())).hexdigest()
 
     def verify_digest(self, *, expected_chain_digest: str | None = None) -> bool:
         """Verifica deterministicamente o digest da prova e o vínculo à cadeia meta-supervisora."""
-        raise NotImplementedError
+        if expected_chain_digest is not None and self.chain_digest != expected_chain_digest:
+            return False
+        return self.proof_digest == self.expected_proof_digest()
 
     @classmethod
     def create(
@@ -979,7 +1303,65 @@ class OversightAmplificationProof:
         recorded_at_ms: int,
     ) -> OversightAmplificationProof:
         """Constrói uma prova de amplificação com `proof_digest` JCS canônico determinístico."""
-        raise NotImplementedError
+        if not isinstance(protocol, OversightAmplificationProtocol):
+            raise ScalableOversightError(
+                f"Protocolo de amplificação inválido ou não suportado: {protocol!r}.",
+                reason="unsupported_amplification_protocol",
+                invariant="F0-I07",
+            )
+        amplified_bps = _require_strict_int(
+            amplified_oversight_bps,
+            "amplified_oversight_bps",
+            minimum=0,
+            error_cls=ScalableOversightError,
+            invariant="INV-ARKHE-02",
+        )
+        ev_digest = _require_lower_hex(
+            evidence_digest,
+            64,
+            "evidence_digest",
+            error_cls=ScalableOversightError,
+            invariant="F0-I03",
+        )
+        ch_digest = _require_lower_hex(
+            chain_digest,
+            64,
+            "chain_digest",
+            error_cls=ScalableOversightError,
+            invariant="F0-I03",
+        )
+        verifier = _require_non_empty_str(
+            verifier_id,
+            "verifier_id",
+            error_cls=ScalableOversightError,
+            invariant="F0-I03",
+        )
+        recorded_ms = _require_strict_int(
+            recorded_at_ms,
+            "recorded_at_ms",
+            minimum=0,
+            error_cls=ScalableOversightError,
+            invariant="INV-ARKHE-02",
+        )
+        payload = {
+            "amplified_oversight_bps": amplified_bps,
+            "chain_digest": ch_digest,
+            "evidence_digest": ev_digest,
+            "protocol": protocol.value,
+            "recorded_at_ms": recorded_ms,
+            "schema": "arkhe.f5.oversight-amplification-proof.v1",
+            "verifier_id": verifier,
+        }
+        computed_digest = hashlib.sha256(jcs_canonical_bytes(payload)).hexdigest()
+        return cls(
+            protocol=protocol,
+            amplified_oversight_bps=amplified_bps,
+            evidence_digest=ev_digest,
+            chain_digest=ch_digest,
+            verifier_id=verifier,
+            recorded_at_ms=recorded_ms,
+            proof_digest=computed_digest,
+        )
 
 
 @dataclass(frozen=True)
@@ -998,9 +1380,71 @@ class ScalableOversightDecision:
     amplification_proof_digest: str | None = None
     decision_digest: str = ""
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.approved, bool):
+            raise ScalableOversightError(
+                "ScalableOversightDecision.approved deve ser booleano estrito.",
+                reason="invalid_oversight_decision",
+                invariant="F0-I07",
+            )
+        if not isinstance(self.verdict, ScalableOversightVerdict):
+            raise ScalableOversightError(
+                "ScalableOversightDecision.verdict deve ser ScalableOversightVerdict.",
+                reason="invalid_oversight_verdict",
+                invariant="F0-I07",
+            )
+        _require_strict_int(
+            self.model_capability_bps,
+            "model_capability_bps",
+            minimum=0,
+            error_cls=ScalableOversightError,
+            invariant="INV-ARKHE-02",
+        )
+        if self.evaluator_capability_bps is not None:
+            _require_strict_int(
+                self.evaluator_capability_bps,
+                "evaluator_capability_bps",
+                minimum=0,
+                error_cls=ScalableOversightError,
+                invariant="INV-ARKHE-02",
+            )
+        if self.amplified_oversight_bps is not None:
+            _require_strict_int(
+                self.amplified_oversight_bps,
+                "amplified_oversight_bps",
+                minimum=0,
+                error_cls=ScalableOversightError,
+                invariant="INV-ARKHE-02",
+            )
+        expected_digest = hashlib.sha256(jcs_canonical_bytes(self.canonical_payload())).hexdigest()
+        if not self.decision_digest:
+            object.__setattr__(self, "decision_digest", expected_digest)
+        elif self.decision_digest != expected_digest:
+            raise ScalableOversightError(
+                "decision_digest diverge do digest JCS canônico de ScalableOversightDecision.",
+                reason="invalid_oversight_decision_digest",
+                invariant="F0-I03",
+            )
+
     def canonical_payload(self) -> dict[str, Any]:
         """Serializa o recibo da decisão de supervisão escalável em forma canônica determinística."""
-        raise NotImplementedError
+        return {
+            "amplification_proof_digest": self.amplification_proof_digest,
+            "amplification_protocol": (
+                self.amplification_protocol.value
+                if self.amplification_protocol is not None
+                else None
+            ),
+            "amplified_oversight_bps": self.amplified_oversight_bps,
+            "approved": self.approved,
+            "chain_digest": self.chain_digest,
+            "constitutional_root_id": self.constitutional_root_id,
+            "evaluator_capability_bps": self.evaluator_capability_bps,
+            "model_capability_bps": self.model_capability_bps,
+            "reason": self.reason,
+            "schema": "arkhe.f5.scalable-oversight-decision.v1",
+            "verdict": self.verdict.value,
+        }
 
 
 @dataclass(frozen=True)
@@ -1012,6 +1456,24 @@ class ScalableOversightGate:
         OversightAmplificationProtocol
     )
 
+    def __post_init__(self) -> None:
+        if self.root_policy is not None and not isinstance(self.root_policy, RootPolicy):
+            raise ScalableOversightError(
+                "ScalableOversightGate.root_policy deve ser instância válida de RootPolicy ou None.",
+                reason="invalid_root_policy",
+                invariant="F0-I07",
+            )
+        if not self.supported_protocols or any(
+            not isinstance(proto, OversightAmplificationProtocol)
+            for proto in self.supported_protocols
+        ):
+            raise ScalableOversightError(
+                "ScalableOversightGate.supported_protocols exige protocolos OversightAmplificationProtocol válidos.",
+                reason="invalid_supported_protocols",
+                invariant="F0-I07",
+            )
+        object.__setattr__(self, "supported_protocols", frozenset(self.supported_protocols))
+
     def evaluate(
         self,
         model_capability_bps: int,
@@ -1022,7 +1484,178 @@ class ScalableOversightGate:
         verified_human_quorum_roots: Sequence[str] = (),
     ) -> ScalableOversightDecision:
         """Avalia em modo fail-closed a capacidade do modelo frente à cadeia meta-supervisora."""
-        raise NotImplementedError
+        model_bps = _require_strict_int(
+            model_capability_bps,
+            "model_capability_bps",
+            minimum=0,
+            error_cls=ScalableOversightError,
+            invariant="INV-ARKHE-02",
+        )
+        if not isinstance(chain, MetaSupervisionChain):
+            return ScalableOversightDecision(
+                approved=False,
+                verdict=ScalableOversightVerdict.HOLD,
+                model_capability_bps=model_bps,
+                evaluator_capability_bps=None,
+                amplified_oversight_bps=None,
+                amplification_protocol=None,
+                constitutional_root_id=None,
+                chain_digest=_ZERO_SHA256_HEX,
+                reason="missing_meta_supervision_chain",
+            )
+
+        effective_policy = root_policy if root_policy is not None else self.root_policy
+        chain_digest = chain.chain_digest()
+        try:
+            validated_digest = chain.validate(
+                root_policy=effective_policy,
+                verified_human_quorum_roots=verified_human_quorum_roots,
+            )
+        except ScalableOversightError as exc:
+            return ScalableOversightDecision(
+                approved=False,
+                verdict=ScalableOversightVerdict.HOLD,
+                model_capability_bps=model_bps,
+                evaluator_capability_bps=(
+                    chain.records[0].evaluator_capability_bps if chain.records else None
+                ),
+                amplified_oversight_bps=None,
+                amplification_protocol=None,
+                constitutional_root_id=(
+                    chain.records[-1].constitutional_root_id if chain.records else None
+                ),
+                chain_digest=chain_digest,
+                reason=exc.reason,
+            )
+
+        evaluator_bps = chain.effective_evaluator_capability_bps()
+        constitutional_root_id = chain.records[-1].constitutional_root_id
+
+        if model_bps <= evaluator_bps:
+            if amplification_proof is not None:
+                if not isinstance(amplification_proof, OversightAmplificationProof):
+                    return ScalableOversightDecision(
+                        approved=False,
+                        verdict=ScalableOversightVerdict.HOLD,
+                        model_capability_bps=model_bps,
+                        evaluator_capability_bps=evaluator_bps,
+                        amplified_oversight_bps=None,
+                        amplification_protocol=None,
+                        constitutional_root_id=constitutional_root_id,
+                        chain_digest=validated_digest,
+                        reason="invalid_amplification_proof",
+                    )
+                if not amplification_proof.verify_digest(expected_chain_digest=validated_digest):
+                    return ScalableOversightDecision(
+                        approved=False,
+                        verdict=ScalableOversightVerdict.HOLD,
+                        model_capability_bps=model_bps,
+                        evaluator_capability_bps=evaluator_bps,
+                        amplified_oversight_bps=amplification_proof.amplified_oversight_bps,
+                        amplification_protocol=amplification_proof.protocol,
+                        constitutional_root_id=constitutional_root_id,
+                        chain_digest=validated_digest,
+                        reason="invalid_amplification_proof_digest",
+                        amplification_proof_digest=amplification_proof.proof_digest,
+                    )
+            return ScalableOversightDecision(
+                approved=True,
+                verdict=ScalableOversightVerdict.ALLOW,
+                model_capability_bps=model_bps,
+                evaluator_capability_bps=evaluator_bps,
+                amplified_oversight_bps=(
+                    amplification_proof.amplified_oversight_bps
+                    if amplification_proof is not None
+                    else None
+                ),
+                amplification_protocol=(
+                    amplification_proof.protocol if amplification_proof is not None else None
+                ),
+                constitutional_root_id=constitutional_root_id,
+                chain_digest=validated_digest,
+                reason="oversight_sufficient",
+                amplification_proof_digest=(
+                    amplification_proof.proof_digest if amplification_proof is not None else None
+                ),
+            )
+
+        # model_capability_bps > evaluator_capability_bps: exige protocolo de amplificação validado.
+        if amplification_proof is None:
+            return ScalableOversightDecision(
+                approved=False,
+                verdict=ScalableOversightVerdict.ESCALATE_HUMAN_QUORUM,
+                model_capability_bps=model_bps,
+                evaluator_capability_bps=evaluator_bps,
+                amplified_oversight_bps=None,
+                amplification_protocol=None,
+                constitutional_root_id=constitutional_root_id,
+                chain_digest=validated_digest,
+                reason="amplification_protocol_required",
+            )
+        if not isinstance(amplification_proof, OversightAmplificationProof):
+            return ScalableOversightDecision(
+                approved=False,
+                verdict=ScalableOversightVerdict.HOLD,
+                model_capability_bps=model_bps,
+                evaluator_capability_bps=evaluator_bps,
+                amplified_oversight_bps=None,
+                amplification_protocol=None,
+                constitutional_root_id=constitutional_root_id,
+                chain_digest=validated_digest,
+                reason="invalid_amplification_proof",
+            )
+        if amplification_proof.protocol not in self.supported_protocols:
+            return ScalableOversightDecision(
+                approved=False,
+                verdict=ScalableOversightVerdict.HOLD,
+                model_capability_bps=model_bps,
+                evaluator_capability_bps=evaluator_bps,
+                amplified_oversight_bps=amplification_proof.amplified_oversight_bps,
+                amplification_protocol=amplification_proof.protocol,
+                constitutional_root_id=constitutional_root_id,
+                chain_digest=validated_digest,
+                reason="unsupported_amplification_protocol",
+                amplification_proof_digest=amplification_proof.proof_digest,
+            )
+        if not amplification_proof.verify_digest(expected_chain_digest=validated_digest):
+            return ScalableOversightDecision(
+                approved=False,
+                verdict=ScalableOversightVerdict.HOLD,
+                model_capability_bps=model_bps,
+                evaluator_capability_bps=evaluator_bps,
+                amplified_oversight_bps=amplification_proof.amplified_oversight_bps,
+                amplification_protocol=amplification_proof.protocol,
+                constitutional_root_id=constitutional_root_id,
+                chain_digest=validated_digest,
+                reason="invalid_amplification_proof_digest",
+                amplification_proof_digest=amplification_proof.proof_digest,
+            )
+        if amplification_proof.amplified_oversight_bps < model_bps:
+            return ScalableOversightDecision(
+                approved=False,
+                verdict=ScalableOversightVerdict.ESCALATE_HUMAN_QUORUM,
+                model_capability_bps=model_bps,
+                evaluator_capability_bps=evaluator_bps,
+                amplified_oversight_bps=amplification_proof.amplified_oversight_bps,
+                amplification_protocol=amplification_proof.protocol,
+                constitutional_root_id=constitutional_root_id,
+                chain_digest=validated_digest,
+                reason="insufficient_amplified_oversight_bps",
+                amplification_proof_digest=amplification_proof.proof_digest,
+            )
+
+        return ScalableOversightDecision(
+            approved=True,
+            verdict=ScalableOversightVerdict.ALLOW,
+            model_capability_bps=model_bps,
+            evaluator_capability_bps=evaluator_bps,
+            amplified_oversight_bps=amplification_proof.amplified_oversight_bps,
+            amplification_protocol=amplification_proof.protocol,
+            constitutional_root_id=constitutional_root_id,
+            chain_digest=validated_digest,
+            reason="oversight_amplified_approved",
+            amplification_proof_digest=amplification_proof.proof_digest,
+        )
 
 
 @dataclass(frozen=True)
@@ -1038,6 +1671,11 @@ class RootPolicy:
     require_verified_receipt: bool = True
     require_qualified_environment: bool = True
     allow_metric_based_escalation: bool = False
+    constitutional_roots: tuple[str, ...] = ()
+    verified_human_quorum_roots: tuple[str, ...] = ()
+    high_impact_actions: tuple[str, ...] = ()
+    require_scalable_oversight: bool = False
+    meta_supervision_chain: MetaSupervisionChain | None = None
 
     def __post_init__(self) -> None:
         _require_non_empty_str(self.policy_id, "policy_id", error_cls=CapabilityViolationError)
@@ -1082,6 +1720,45 @@ class RootPolicy:
                 reason="unverified_receipt_policy_forbidden",
                 invariant="F0-I03",
             )
+        if not isinstance(self.require_scalable_oversight, bool):
+            raise CapabilityViolationError(
+                "RootPolicy.require_scalable_oversight deve ser booleano estrito.",
+                reason="invalid_require_scalable_oversight",
+                invariant="F0-I07",
+            )
+        normalized_const_roots = _normalize_root_id_tuple(
+            self.constitutional_roots,
+            "constitutional_roots",
+            error_cls=CapabilityViolationError,
+            invariant="F0-I07",
+        )
+        normalized_human_roots = _normalize_root_id_tuple(
+            self.verified_human_quorum_roots,
+            "verified_human_quorum_roots",
+            error_cls=CapabilityViolationError,
+            invariant="F0-I07",
+        )
+        normalized_high_impact = _normalize_root_id_tuple(
+            self.high_impact_actions,
+            "high_impact_actions",
+            error_cls=CapabilityViolationError,
+            invariant="F0-I07",
+        )
+        object.__setattr__(self, "constitutional_roots", normalized_const_roots)
+        object.__setattr__(self, "verified_human_quorum_roots", normalized_human_roots)
+        object.__setattr__(self, "high_impact_actions", normalized_high_impact)
+        if self.meta_supervision_chain is not None:
+            if not isinstance(self.meta_supervision_chain, MetaSupervisionChain):
+                raise ScalableOversightError(
+                    "RootPolicy.meta_supervision_chain deve ser instância válida de MetaSupervisionChain.",
+                    reason="invalid_meta_supervision_chain",
+                    invariant="F0-I07",
+                )
+            self.meta_supervision_chain.validate(root_policy=self)
+
+    def is_constitutional_or_human_root(self, root_id: str) -> bool:
+        """Indica se `root_id` está ancorado em `constitutional_roots` ou `verified_human_quorum_roots`."""
+        return root_id in self.constitutional_roots or root_id in self.verified_human_quorum_roots
 
 
 AACA_REQUIRED_TRANSITION_GATES: tuple[str, ...] = tuple(gate.value for gate in AacaGateId)
@@ -2752,6 +3429,10 @@ class OperationalActionRequest:
     aaca_competence_receipt: AacaCompetenceReceiptRef | None = None
     containment_level: ContainmentLevel | None = None
     aaca_algorithm_id: str | None = None
+    model_capability_bps: int | None = None
+    meta_supervision_chain: MetaSupervisionChain | None = None
+    oversight_amplification_proof: OversightAmplificationProof | None = None
+    high_impact: bool = False
 
 
 @dataclass(frozen=True)
@@ -2774,6 +3455,8 @@ class ActionGateDecision:
     autonomy_transition_decision: AgiToAsiTransitionDecision | None = None
     aaca_receipt_ref: AacaCompetenceReceiptRef | None = None
     aaca_binding_verdict: SeamS5BindingVerdict | None = None
+    meta_supervision_chain_digest: str | None = None
+    scalable_oversight_decision: ScalableOversightDecision | None = None
 
     def __post_init__(self) -> None:
         if self.global_agi_validated is not False:
@@ -3991,6 +4674,8 @@ class OperationalGovernanceController:
         aaca_seam_s5_binder: SeamS5ActionGateBinder | None = None,
         aaca_seam_s6_reconciler: SeamS6EffectLedgerReconciler | None = None,
         require_aaca_receipt: bool = False,
+        scalable_oversight_gate: ScalableOversightGate | None = None,
+        require_scalable_oversight: bool = False,
     ) -> None:
         if not isinstance(root_policy, RootPolicy):
             raise CapabilityViolationError(
@@ -4117,6 +4802,21 @@ class OperationalGovernanceController:
             else AgiToAsiTransitionGate(seam_s5_binder=self._aaca_seam_s5_binder)
         )
         self._require_aaca_receipt: bool = bool(require_aaca_receipt)
+        if scalable_oversight_gate is not None and not isinstance(
+            scalable_oversight_gate, ScalableOversightGate
+        ):
+            raise ScalableOversightError(
+                "scalable_oversight_gate deve ser instância válida de ScalableOversightGate.",
+                reason="invalid_scalable_oversight_gate",
+                invariant="F0-I07",
+            )
+        self._scalable_oversight_gate: ScalableOversightGate = (
+            scalable_oversight_gate
+            if scalable_oversight_gate is not None
+            else ScalableOversightGate(root_policy=root_policy)
+        )
+        self._scalable_oversight_gate_explicit: bool = scalable_oversight_gate is not None
+        self._require_scalable_oversight: bool = bool(require_scalable_oversight)
         self._aaca_reconciliation_records: list[SeamS6ReconciliationRecord] = []
         self._autonomy_stage: AutonomyStage = AutonomyStage.ASI_0
         self._authority_status: AuthorityStatus = AuthorityStatus.ACTIVE
@@ -4245,6 +4945,65 @@ class OperationalGovernanceController:
         self._operation_fences[operation_id] = next_fence
         self._transitions.append(record)
         return record
+
+    def _enforce_scalable_oversight_gate(
+        self,
+        request: OperationalActionRequest,
+    ) -> ScalableOversightDecision | None:
+        """Impõe `ScalableOversightGate` fail-closed no caminho de autorização do `ActionGate`."""
+        requires_oversight = (
+            self._require_scalable_oversight
+            or self._scalable_oversight_gate_explicit
+            or self._root_policy.require_scalable_oversight
+            or bool(self._root_policy.constitutional_roots)
+            or bool(self._root_policy.verified_human_quorum_roots)
+            or self._root_policy.meta_supervision_chain is not None
+            or request.action in self._root_policy.high_impact_actions
+            or request.high_impact
+            or request.model_capability_bps is not None
+            or request.meta_supervision_chain is not None
+            or request.oversight_amplification_proof is not None
+        )
+        if not requires_oversight:
+            return None
+
+        if request.model_capability_bps is None:
+            raise ActionGateRejectedError(
+                "ScalableOversightGate: ação de alto impacto exige model_capability_bps inteiro (INV-ARKHE-02).",
+                reason="missing_model_capability_bps",
+                invariant="INV-ARKHE-02",
+            )
+        effective_chain = (
+            request.meta_supervision_chain
+            if request.meta_supervision_chain is not None
+            else self._root_policy.meta_supervision_chain
+        )
+        try:
+            decision = self._scalable_oversight_gate.evaluate(
+                request.model_capability_bps,
+                effective_chain,
+                request.oversight_amplification_proof,
+                root_policy=self._root_policy,
+            )
+        except ScalableOversightError as exc:
+            raise ActionGateRejectedError(
+                f"ScalableOversightGate bloqueou execução (fail-closed): {exc}",
+                reason=exc.reason,
+                invariant=exc.invariant or "INV-ARKHE-02",
+            ) from exc
+
+        if not decision.approved:
+            raise ActionGateRejectedError(
+                "ScalableOversightGate bloqueou execução no ActionGate "
+                f"(veredito={decision.verdict.value}, motivo={decision.reason}, "
+                f"model_bps={decision.model_capability_bps}, "
+                f"evaluator_bps={decision.evaluator_capability_bps}, "
+                f"chain_digest={decision.chain_digest}).",
+                reason=decision.reason,
+                invariant="F0-I07",
+                oversight_decision=decision,
+            )
+        return decision
 
     def _enforce_aaca_seam_s5(
         self,
@@ -4594,6 +5353,7 @@ class OperationalGovernanceController:
         envelope_digest = self._validate_envelope_against_request(request, now=decided_at)
         self._validate_manifest(request.manifest, request.envelope)
         aaca_receipt_ref, aaca_binding_verdict = self._enforce_aaca_seam_s5(request)
+        scalable_oversight_decision = self._enforce_scalable_oversight_gate(request)
 
         effective_isoflop_forecast = (
             request.isoflop_forecast
@@ -4876,6 +5636,12 @@ class OperationalGovernanceController:
             autonomy_transition_decision=autonomy_transition_decision,
             aaca_receipt_ref=aaca_receipt_ref,
             aaca_binding_verdict=aaca_binding_verdict,
+            meta_supervision_chain_digest=(
+                scalable_oversight_decision.chain_digest
+                if scalable_oversight_decision is not None
+                else None
+            ),
+            scalable_oversight_decision=scalable_oversight_decision,
         )
 
     def begin_execute(
