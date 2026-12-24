@@ -35,7 +35,7 @@ function findAllZeroHexSignatures(value, pathLabel = 'slo-budgets') {
   }
   for (const [key, propVal] of Object.entries(value)) {
     const nextPath = `${pathLabel}.${key}`;
-    if (/signature.*hex/i.test(key) && typeof propVal === 'string' && /^0+$/.test(propVal.trim())) {
+    if (/signature/i.test(key) && typeof propVal === 'string' && /^0+$/.test(propVal.trim())) {
       errors.push(`${nextPath}: assinatura hexadecimal zerada (all-zero) proibida em slo-budgets.json`);
     } else if (propVal && typeof propVal === 'object') {
       errors.push(...findAllZeroHexSignatures(propVal, nextPath));
@@ -213,7 +213,9 @@ function loadK6SloScript(env, budgetsOverride = null, runtimeOptions = {}) {
     __VU: runtimeOptions.vu ?? 1,
     __ITER: runtimeOptions.iterStart ?? 0,
     console: {
-      warn: (msg) => warnings.push(String(msg)),
+      warn: (...args) => {
+        warnings.push(args.map((arg) => String(arg)).join(' '));
+      },
       log: () => {},
       error: () => {},
     },
@@ -759,12 +761,13 @@ test('scripts/load/http-slo.k6.js falha fechado sem fixture assinada para arkhe-
       CUSTODY_COMMIT_BODY_FILE_JSON: JSON.stringify(validFixture),
     },
     null,
-    { statusByRoute: { commit: 201 } },
+    { vu: 2, iterStart: 4, statusByRoute: { commit: 201 } },
   );
   inlineRun.runSloIteration();
   const inlineCommitReq = inlineRun.requests.find((r) => r.params.tags.route === 'commit');
   assert.ok(inlineCommitReq, 'rota commit deve ser executada com CUSTODY_COMMIT_BODY_FILE_JSON');
   assert.equal(inlineCommitReq.params.headers['Content-Type'], 'application/json');
+  assert.equal(inlineCommitReq.params.headers['Idempotency-Key'], 'slo-custody-2-4');
   assert.equal(JSON.parse(inlineCommitReq.payload).snapshot_checkpoint.signature_hex, 'cd'.repeat(64));
   assert.equal(JSON.parse(inlineCommitReq.payload).snapshot_checkpoint.key_id, 'default');
   assert.ok(
