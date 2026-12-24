@@ -4,9 +4,9 @@
 use crate::pipeline::{ChunkStore, RetrievalBatch, StoredChunk};
 use arkhe_core::{canonical::encode_value, Digest32};
 use arkhe_rag::retrieval::{
-    AsyncReranker, Bm25Index, CalibratedScoreReranker, CrossEncoderHttpReranker,
-    CrossEncoderRequest, CrossEncoderResponse, CrossEncoderTransport, Document, Hit,
-    HybridRetriever, OverlapReranker, Reranker,
+    AsyncCrossEncoderTransport, AsyncReranker, Bm25Index, CalibratedScoreReranker,
+    CrossEncoderHttpReranker, CrossEncoderRequest, CrossEncoderResponse, CrossEncoderTransport,
+    Document, Hit, HybridRetriever, OverlapReranker, Reranker,
 };
 use arkhe_verify_core::mmr::{
     verify_inclusion_proof_bytes_checked, InclusionProof as MmrInclusionProof, Mmr,
@@ -17,10 +17,21 @@ pub use arkhe_verify_core::snapshot_checkpoint::{
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+static CROSS_ENCODER_RUNTIME_INVOCATIONS: AtomicUsize = AtomicUsize::new(0);
+
+/// Retorna quantas vezes o runtime secundário síncrono `cross_encoder_runtime()` foi invocado.
+/// Usado por testes de regressão para garantir que o caminho assíncrono não inicialize nem despache
+/// tarefas no runtime secundário.
+pub fn cross_encoder_runtime_invocations() -> usize {
+    CROSS_ENCODER_RUNTIME_INVOCATIONS.load(Ordering::SeqCst)
+}
+
 fn cross_encoder_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
+    CROSS_ENCODER_RUNTIME_INVOCATIONS.fetch_add(1, Ordering::SeqCst);
     static RUNTIME: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
     RUNTIME
         .get_or_init(|| {
@@ -115,7 +126,6 @@ impl ReqwestCrossEncoderTransport {
         let endpoint = endpoint.into().trim().to_string();
         let validated = crate::validate_outbound_url(&endpoint, allow_loopback)
             .map_err(|e| format!("ARKHE_RERANKER_URL rejeitada: {e}"))?;
-        let _ = cross_encoder_runtime()?;
         let client = crate::build_egress_client(timeout, allow_loopback, None)
             .map_err(|e| format!("falha ao construir cliente HTTP do cross-encoder: {e}"))?;
         Ok(Self {
@@ -182,6 +192,16 @@ impl ReqwestCrossEncoderTransport {
     }
 }
 
+#[async_trait]
+impl AsyncCrossEncoderTransport for ReqwestCrossEncoderTransport {
+    async fn score_async(
+        &self,
+        request: &CrossEncoderRequest,
+    ) -> Result<CrossEncoderResponse, String> {
+        ReqwestCrossEncoderTransport::score_async(self, request).await
+    }
+}
+
 impl CrossEncoderTransport for ReqwestCrossEncoderTransport {
     fn score(&self, request: &CrossEncoderRequest) -> Result<CrossEncoderResponse, String> {
         let client = self.client.clone();
@@ -209,7 +229,10 @@ impl CrossEncoderTransport for ReqwestCrossEncoderTransport {
     }
 }
 
-fn build_http_reranker_from_env(mode: &str) -> Result<CrossEncoderHttpReranker, String> {
+fn build_http_reranker_from_env(
+    mode: &str,
+    async_mode: bool,
+) -> Result<CrossEncoderHttpReranker, String> {
     let endpoint = std::env::var("ARKHE_RERANKER_URL")
         .ok()
         .filter(|v| !v.trim().is_empty())
@@ -238,7 +261,12 @@ fn build_http_reranker_from_env(mode: &str) -> Result<CrossEncoderHttpReranker, 
         bearer_token.clone(),
         allow_loopback,
     )?);
-    let mut reranker = CrossEncoderHttpReranker::new(endpoint, timeout)?.with_transport(transport);
+    let mut reranker = CrossEncoderHttpReranker::new(endpoint, timeout)?;
+    reranker = if async_mode {
+        reranker.with_async_transport(transport)
+    } else {
+        reranker.with_transport(transport)
+    };
     if let Some(token) = bearer_token {
         reranker = reranker.with_bearer_token(token);
     }
@@ -258,7 +286,9 @@ pub fn reranker_from_env() -> Result<Arc<dyn Reranker>, String> {
     match mode.trim() {
         "" | "calibrated" => Ok(Arc::new(CalibratedScoreReranker::default())),
         "overlap" => Ok(Arc::new(OverlapReranker)),
-        "http" | "http-fail-closed" => Ok(Arc::new(build_http_reranker_from_env(mode.trim())?)),
+        "http" | "http-fail-closed" => {
+            Ok(Arc::new(build_http_reranker_from_env(mode.trim(), false)?))
+        }
         other => Err(format!("ARKHE_RERANKER desconhecido: {other}")),
     }
 }
@@ -273,7 +303,9 @@ pub fn async_reranker_from_env() -> Result<Arc<dyn AsyncReranker>, String> {
     match mode.trim() {
         "" | "calibrated" => Ok(Arc::new(CalibratedScoreReranker::default())),
         "overlap" => Ok(Arc::new(OverlapReranker)),
-        "http" | "http-fail-closed" => Ok(Arc::new(build_http_reranker_from_env(mode.trim())?)),
+        "http" | "http-fail-closed" => {
+            Ok(Arc::new(build_http_reranker_from_env(mode.trim(), true)?))
+        }
         other => Err(format!("ARKHE_RERANKER desconhecido: {other}")),
     }
 }
@@ -399,7 +431,7 @@ struct TenantSnapshot {
 pub struct InvariantRetriever<S> {
     dense: S,
     snapshots: BTreeMap<String, Arc<TenantSnapshot>>,
-    reranker: Arc<dyn Reranker>,
+    reranker: Arc<dyn AsyncReranker>,
 }
 
 impl<S: ChunkStore> InvariantRetriever<S> {
@@ -465,8 +497,8 @@ impl<S: ChunkStore> InvariantRetriever<S> {
         })
     }
 
-    /// Substitui o `Reranker` aplicado após a fusão RRF.
-    pub fn with_reranker(mut self, reranker: Arc<dyn Reranker>) -> Self {
+    /// Substitui o [`AsyncReranker`] aplicado após a fusão RRF.
+    pub fn with_reranker(mut self, reranker: Arc<dyn AsyncReranker>) -> Self {
         self.reranker = reranker;
         self
     }
@@ -502,24 +534,6 @@ impl<S: ChunkStore> InvariantRetriever<S> {
         self.snapshots
             .get(tenant)
             .and_then(|s| s.checkpoint.as_ref())
-    }
-
-    /// Isola o estágio de reranking via `tokio::task::spawn_blocking` para nunca
-    /// bloquear workers assíncronos do runtime Tokio durante chamadas HTTP ou CPU.
-    async fn rerank_isolated(
-        &self,
-        snapshot: &Arc<TenantSnapshot>,
-        query: &str,
-        fused: Vec<Hit>,
-    ) -> Result<Vec<Hit>, String> {
-        let reranker = Arc::clone(&self.reranker);
-        let snapshot = Arc::clone(snapshot);
-        let query_owned = query.to_string();
-        tokio::task::spawn_blocking(move || {
-            reranker.rerank(&query_owned, fused, &snapshot.retriever.lexical)
-        })
-        .await
-        .map_err(|e| format!("tarefa de reranking falhou: {e}"))?
     }
 
     async fn search(&self, tenant: &str, query: &str, k: usize) -> Result<RetrievalBatch, String> {
@@ -566,7 +580,10 @@ impl<S: ChunkStore> InvariantRetriever<S> {
         }
         let dense_ids = dense.map(|chunks| chunks.into_iter().map(|c| c.id).collect());
         let fused = snapshot.retriever.retrieve(query, dense_ids)?;
-        let mut ranked = self.rerank_isolated(snapshot, query, fused).await?;
+        let mut ranked = self
+            .reranker
+            .rerank_async(query, fused, &snapshot.retriever.lexical)
+            .await?;
         ranked.truncate(k);
         if ranked.is_empty() {
             return Ok(batch);

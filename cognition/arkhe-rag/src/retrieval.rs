@@ -1188,7 +1188,6 @@ pub struct CrossEncoderHttpReranker {
     timeout: Duration,
     bearer_token: Option<String>,
     transport: Option<Arc<dyn CrossEncoderTransport>>,
-    #[allow(dead_code)]
     async_transport: Option<Arc<dyn AsyncCrossEncoderTransport>>,
     fallback: Option<Arc<dyn Reranker>>,
     pool: Arc<KeepAliveHttpPool>,
@@ -1729,22 +1728,34 @@ impl AsyncReranker for CrossEncoderHttpReranker {
         }
 
         let (req, rrf_by_id) = prepare_cross_encoder_request(query, &hits, index)?;
-        let endpoint = self.endpoint.clone();
-        let timeout = self.timeout;
-        let bearer_token = self.bearer_token.clone();
-        let transport = self.transport.clone();
-        let pool = Arc::clone(&self.pool);
 
-        let result = tokio::task::spawn_blocking(move || match transport {
-            Some(transport) => transport.score(&req),
-            None => {
-                post_http_json_with_pool(&endpoint, timeout, bearer_token.as_deref(), &pool, &req)
-            }
-        })
-        .await
-        .map_err(|err| format!("falha ao executar cross-encoder HTTP em spawn_blocking: {err}"))
-        .and_then(|resp| resp)
-        .and_then(|resp| apply_cross_encoder_response(&hits, &rrf_by_id, resp));
+        let result = if let Some(async_transport) = &self.async_transport {
+            async_transport
+                .score_async(&req)
+                .await
+                .and_then(|resp| apply_cross_encoder_response(&hits, &rrf_by_id, resp))
+        } else {
+            let endpoint = self.endpoint.clone();
+            let timeout = self.timeout;
+            let bearer_token = self.bearer_token.clone();
+            let transport = self.transport.clone();
+            let pool = Arc::clone(&self.pool);
+
+            tokio::task::spawn_blocking(move || match transport {
+                Some(transport) => transport.score(&req),
+                None => post_http_json_with_pool(
+                    &endpoint,
+                    timeout,
+                    bearer_token.as_deref(),
+                    &pool,
+                    &req,
+                ),
+            })
+            .await
+            .map_err(|err| format!("falha ao executar cross-encoder HTTP em spawn_blocking: {err}"))
+            .and_then(|resp| resp)
+            .and_then(|resp| apply_cross_encoder_response(&hits, &rrf_by_id, resp))
+        };
 
         match result {
             Ok(ranked) => Ok(ranked),
@@ -2438,5 +2449,121 @@ impl Bm25Index {
         hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
         hits.truncate(k);
         hits
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct PanicSyncTransport {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl CrossEncoderTransport for PanicSyncTransport {
+        fn score(&self, _request: &CrossEncoderRequest) -> Result<CrossEncoderResponse, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            panic!("transporte síncrono não pode ser chamado quando async_transport está presente");
+        }
+    }
+
+    struct StubAsyncTransport {
+        calls: Arc<AtomicUsize>,
+        fail: bool,
+    }
+
+    #[async_trait]
+    impl AsyncCrossEncoderTransport for StubAsyncTransport {
+        async fn score_async(
+            &self,
+            request: &CrossEncoderRequest,
+        ) -> Result<CrossEncoderResponse, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail {
+                return Err("falha simulada no transporte assíncrono".into());
+            }
+            let results = request
+                .documents
+                .iter()
+                .map(|doc| CrossEncoderScoredDoc {
+                    id: doc.id.clone(),
+                    score: if doc.id == "pay" { 0.99 } else { 0.12 },
+                })
+                .collect();
+            Ok(CrossEncoderResponse { results })
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cross_encoder_http_reranker_awaits_async_transport_without_sync_fallback() {
+        let index = Bm25Index::new(
+            vec![
+                Document::new("logs", "Logs de auditoria do sistema."),
+                Document::new("pay", "Pagamentos exigem aprovação humana."),
+            ],
+            1.2,
+            0.75,
+        )
+        .unwrap();
+        let hits = vec![
+            Hit {
+                id: "logs".into(),
+                score: 0.02,
+            },
+            Hit {
+                id: "pay".into(),
+                score: 0.01,
+            },
+        ];
+
+        let sync_calls = Arc::new(AtomicUsize::new(0));
+        let async_calls = Arc::new(AtomicUsize::new(0));
+        let reranker = CrossEncoderHttpReranker::new(
+            "https://reranker.example.com/score",
+            Duration::from_secs(2),
+        )
+        .unwrap()
+        .with_transport(Arc::new(PanicSyncTransport {
+            calls: Arc::clone(&sync_calls),
+        }))
+        .with_async_transport(Arc::new(StubAsyncTransport {
+            calls: Arc::clone(&async_calls),
+            fail: false,
+        }));
+
+        let ranked = reranker
+            .rerank_async("pagamentos aprovação", hits.clone(), &index)
+            .await
+            .unwrap();
+        assert_eq!(ranked[0].id, "pay");
+        assert_eq!(sync_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(async_calls.load(Ordering::SeqCst), 1);
+
+        // Falha em modo fail-closed propaga erro; com fallback calibrado retorna reordenação determinística.
+        let failing_fail_closed = CrossEncoderHttpReranker::new(
+            "https://reranker.example.com/score",
+            Duration::from_secs(2),
+        )
+        .unwrap()
+        .with_async_transport(Arc::new(StubAsyncTransport {
+            calls: Arc::new(AtomicUsize::new(0)),
+            fail: true,
+        }));
+        assert!(failing_fail_closed
+            .rerank_async("pagamentos aprovação", hits.clone(), &index)
+            .await
+            .is_err());
+
+        let failing_with_fallback = failing_fail_closed.with_calibrated_fallback();
+        let fallback_ranked = failing_with_fallback
+            .rerank_async("pagamentos aprovação", hits.clone(), &index)
+            .await
+            .unwrap();
+        let expected_calibrated = CalibratedScoreReranker::default()
+            .rerank_async("pagamentos aprovação", hits, &index)
+            .await
+            .unwrap();
+        assert_eq!(fallback_ranked, expected_calibrated);
     }
 }
