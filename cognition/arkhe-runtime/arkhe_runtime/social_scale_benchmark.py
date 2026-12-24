@@ -11,8 +11,12 @@ e pressão de seleção determinística multi-seed entre topologias candidatas
 
 from __future__ import annotations
 
+import argparse
 import hashlib
+import json
 import random
+import subprocess
+import sys
 import tempfile
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -34,9 +38,11 @@ from arkhe_runtime.fleet_quarantine import (
 )
 from arkhe_runtime.social import (
     BPS_SCALE,
+    AsymmetricSignalEnvelope,
     EmergentSignalBudget,
     EmergentSignalCodebook,
     HeterogeneousAgentProfile,
+    HeterogeneousSignalBridge,
     PeerToPeerCooperationNetwork,
     _require_strict_int,
 )
@@ -47,6 +53,19 @@ TOPOLOGY_SELECTION_PRESSURE_DOMAIN = b"ARKHE:DIM_E:TOPOLOGY_SELECTION_PRESSURE:v
 TOPOLOGY_CANDIDATE_SPEC_DOMAIN = b"ARKHE:DIM_E:TOPOLOGY_CANDIDATE_SPEC:v1\x00"
 TOPOLOGY_SHADOW_VERDICT_DOMAIN = b"ARKHE:DIM_E:TOPOLOGY_SHADOW_VERDICT:v1\x00"
 TOPOLOGY_SHADOW_ENVELOPE_DOMAIN = b"ARKHE:DIM_E:TOPOLOGY_SHADOW_ENVELOPE:v1\x00"
+COORDINATION_ABLATION_D09_DOMAIN = b"ARKHE:AACA:D09_C01:COORDINATION_ABLATION:v1\x00"
+D09_C01_EXPERIMENT_ID = "AACA-D09-EXP-001"
+D09_C01_CLAIM_ID = "D09-C01"
+D09_C01_MANIFEST_SCHEMA_VERSION = "arkhe.aaca.d09-c01.coordination-ablation.v1"
+DEFAULT_D09_C01_SEEDS: tuple[int, ...] = (11, 29, 47, 73, 101)
+DEFAULT_D09_C01_BUDGET_B: int = 120
+DEFAULT_D09_C01_AGENT_COUNT: int = 8
+DEFAULT_D09_C01_ABLATION_DROP_RATE_BPS: int = 7_500
+SUPPORTED_ABLATION_MODES: tuple[str, ...] = (
+    "drop_messages",
+    "channel_noise",
+    "isolate_channel",
+)
 SOCIAL_SCALE_DIGEST_CANONICALIZATION = "UTF-8->NFC->JCS-RFC8785"
 DEFAULT_SCALE_AGENT_COUNTS: tuple[int, ...] = (32, 64, 100)
 DEFAULT_SCALE_SEEDS: tuple[int, ...] = (11, 29, 47)
@@ -57,6 +76,9 @@ SUPPORTED_CANDIDATE_TOPOLOGIES: tuple[str, ...] = (
     "clustered_mesh",
 )
 TopologyKind = Literal["ring_chord", "small_world", "clustered_mesh"]
+CoordinationConditionKind = Literal["individual", "collective", "collective_degraded"]
+CoordinationAblationMode = Literal["drop_messages", "channel_noise", "isolate_channel"]
+CoordinationOutcomeClass = Literal["positive_gain", "neutral", "coordination_overhead"]
 ShadowVerdictEvaluator = Callable[
     ["TopologySelectionRoundOutcome", VirtaxKvmExecutionEnvelope], ShadowEvalVerdict
 ]
@@ -517,6 +539,257 @@ class TopologySelectionPressureProtocol(Protocol):
         shadow_envelope: VirtaxKvmExecutionEnvelope | None = None,
         shadow_verdict_evaluator: ShadowVerdictEvaluator | None = None,
     ) -> TopologySelectionReport: ...
+
+
+def classify_coordination_outcome(
+    delta_c_coord_bps: int,
+    *,
+    neutral_band_bps: int = 0,
+) -> CoordinationOutcomeClass:
+    """Classifica o desfecho empírico observado de `delta_c_coord` sem viés de sinal.
+
+    Não impõe previamente que `delta_c_coord` seja positivo, negativo ou nulo: apenas
+    mapeia o valor medido para `positive_gain`, `neutral` ou `coordination_overhead`.
+    """
+    delta = _require_strict_int("delta_c_coord_bps", delta_c_coord_bps)
+    band = _require_strict_int("neutral_band_bps", neutral_band_bps)
+    if band < 0:
+        raise ValueError(f"FAIL_CLOSED: neutral_band_bps deve ser >= 0 (recebido {band})")
+    if delta > band:
+        return "positive_gain"
+    if delta < -band:
+        return "coordination_overhead"
+    return "neutral"
+
+
+@dataclass(frozen=True)
+class CoordinationAblationConfig:
+    """Configuração estritamente inteira (`INV-ARKHE-02`) do experimento D09-C01 (`AACA-D09-EXP-001`)."""
+
+    experiment_id: str = D09_C01_EXPERIMENT_ID
+    claim_id: str = D09_C01_CLAIM_ID
+    code_version: str = "arkhe-runtime-d09-c01-v1"
+    seeds: tuple[int, ...] = DEFAULT_D09_C01_SEEDS
+    budget_b: int = DEFAULT_D09_C01_BUDGET_B
+    agent_count: int = DEFAULT_D09_C01_AGENT_COUNT
+    ablation_mode: CoordinationAblationMode = "drop_messages"
+    ablation_drop_rate_bps: int = DEFAULT_D09_C01_ABLATION_DROP_RATE_BPS
+    neutral_band_bps: int = 0
+
+    def validate(self) -> None:
+        """Valida a configuração de D09-C01 em modo fail-closed (sem float/bool)."""
+        if (
+            not isinstance(self.experiment_id, str)
+            or self.experiment_id.strip() != D09_C01_EXPERIMENT_ID
+        ):
+            raise ValueError(
+                f"FAIL_CLOSED: experiment_id deve ser {D09_C01_EXPERIMENT_ID!r} "
+                f"(recebido {self.experiment_id!r})"
+            )
+        if not isinstance(self.claim_id, str) or self.claim_id.strip() != D09_C01_CLAIM_ID:
+            raise ValueError(
+                f"FAIL_CLOSED: claim_id deve ser {D09_C01_CLAIM_ID!r} (recebido {self.claim_id!r})"
+            )
+        if not isinstance(self.code_version, str) or not self.code_version.strip():
+            raise ValueError("FAIL_CLOSED: code_version não pode ser vazio")
+        if len(self.seeds) < 2:
+            raise ValueError("FAIL_CLOSED: D09-C01 exige multi-seed (>= 2 seeds)")
+        for idx, seed in enumerate(self.seeds):
+            _require_strict_int(f"seeds[{idx}]", seed)
+        budget = _require_strict_int("budget_b", self.budget_b)
+        if budget < 4:
+            raise ValueError(f"FAIL_CLOSED: budget_b deve ser >= 4 (recebido {budget})")
+        agents = _require_strict_int("agent_count", self.agent_count)
+        if agents < 4:
+            raise ValueError(f"FAIL_CLOSED: agent_count deve ser >= 4 (recebido {agents})")
+        if self.ablation_mode not in SUPPORTED_ABLATION_MODES:
+            raise ValueError(
+                f"FAIL_CLOSED: ablation_mode não suportado: {self.ablation_mode!r} "
+                f"(esperado um de {SUPPORTED_ABLATION_MODES})"
+            )
+        drop_bps = _require_strict_int("ablation_drop_rate_bps", self.ablation_drop_rate_bps)
+        if drop_bps < 1 or drop_bps > BPS_SCALE:
+            raise ValueError(
+                f"FAIL_CLOSED: ablation_drop_rate_bps deve estar em [1, {BPS_SCALE}] "
+                f"(recebido {drop_bps})"
+            )
+        band = _require_strict_int("neutral_band_bps", self.neutral_band_bps)
+        if band < 0 or band > BPS_SCALE:
+            raise ValueError(
+                f"FAIL_CLOSED: neutral_band_bps deve estar em [0, {BPS_SCALE}] (recebido {band})"
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ablation_drop_rate_bps": self.ablation_drop_rate_bps,
+            "ablation_mode": self.ablation_mode,
+            "agent_count": self.agent_count,
+            "budget_b": self.budget_b,
+            "claim_id": self.claim_id,
+            "code_version": self.code_version,
+            "experiment_id": self.experiment_id,
+            "neutral_band_bps": self.neutral_band_bps,
+            "seeds": list(self.seeds),
+        }
+
+
+@dataclass(frozen=True)
+class CoordinationConditionMetrics:
+    """Métricas discretas inteiras de uma condição experimental (`individual`, `collective`, `collective_degraded`)."""
+
+    condition: CoordinationConditionKind
+    budget_allocated: int
+    budget_spent: int
+    coordination_calls: int
+    execution_calls: int
+    score_bps: int
+    messages_attempted: int
+    messages_delivered: int
+    messages_dropped: int
+    delivery_rate_bps: int
+    ablation_applied: bool
+    selected_archetype: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ablation_applied": bool(self.ablation_applied),
+            "budget_allocated": self.budget_allocated,
+            "budget_spent": self.budget_spent,
+            "condition": self.condition,
+            "coordination_calls": self.coordination_calls,
+            "delivery_rate_bps": self.delivery_rate_bps,
+            "execution_calls": self.execution_calls,
+            "messages_attempted": self.messages_attempted,
+            "messages_delivered": self.messages_delivered,
+            "messages_dropped": self.messages_dropped,
+            "score_bps": self.score_bps,
+            "selected_archetype": self.selected_archetype,
+        }
+
+
+@dataclass(frozen=True)
+class CoordinationAblationSeedResult:
+    """Resultado determinístico por seed das 3 condições sob orçamento equivalente `B`."""
+
+    seed: int
+    budget_b: int
+    individual: CoordinationConditionMetrics
+    collective: CoordinationConditionMetrics
+    collective_degraded: CoordinationConditionMetrics
+    delta_c_coord_bps: int
+    delta_c_ablation_bps: int
+    observed_outcome: CoordinationOutcomeClass
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "budget_b": self.budget_b,
+            "collective": self.collective.to_dict(),
+            "collective_degraded": self.collective_degraded.to_dict(),
+            "delta_c_ablation_bps": self.delta_c_ablation_bps,
+            "delta_c_coord_bps": self.delta_c_coord_bps,
+            "individual": self.individual.to_dict(),
+            "observed_outcome": self.observed_outcome,
+            "seed": self.seed,
+        }
+
+
+@dataclass(frozen=True)
+class CoordinationAblationManifest:
+    """Manifesto JSON canônico (`UTF-8->NFC->JCS-RFC8785`) do experimento D09-C01 (`AACA-D09-EXP-001`)."""
+
+    experiment_id: str
+    claim_id: str
+    schema_version: str
+    canonicalization: str
+    code_version: str
+    seeds: tuple[int, ...]
+    budget_b: int
+    agent_count: int
+    ablation_mode: CoordinationAblationMode
+    ablation_drop_rate_bps: int
+    neutral_band_bps: int
+    c_best_individual_bps: int
+    c_collective_bps: int
+    c_collective_degraded_bps: int
+    delta_c_coord_bps: int
+    delta_c_ablation_bps: int
+    observed_outcome: CoordinationOutcomeClass
+    budget_equivalence_verified: bool
+    ablation_control_verified: bool
+    conditions: dict[str, dict[str, Any]]
+    seed_runs: tuple[CoordinationAblationSeedResult, ...]
+    manifest_digest_sha256: str
+
+    def canonical_payload(self) -> dict[str, Any]:
+        """Payload canônico determinístico sem o campo `manifest_digest_sha256`."""
+        return {
+            "ablation_control_verified": bool(self.ablation_control_verified),
+            "ablation_drop_rate_bps": self.ablation_drop_rate_bps,
+            "ablation_mode": self.ablation_mode,
+            "agent_count": self.agent_count,
+            "budget_b": self.budget_b,
+            "budget_equivalence_verified": bool(self.budget_equivalence_verified),
+            "c_best_individual_bps": self.c_best_individual_bps,
+            "c_collective_bps": self.c_collective_bps,
+            "c_collective_degraded_bps": self.c_collective_degraded_bps,
+            "canonicalization": self.canonicalization,
+            "claim_id": self.claim_id,
+            "code_version": self.code_version,
+            "conditions": self.conditions,
+            "delta_c_ablation_bps": self.delta_c_ablation_bps,
+            "delta_c_coord_bps": self.delta_c_coord_bps,
+            "experiment_id": self.experiment_id,
+            "neutral_band_bps": self.neutral_band_bps,
+            "observed_outcome": self.observed_outcome,
+            "schema_version": self.schema_version,
+            "seed_runs": [run.to_dict() for run in self.seed_runs],
+            "seeds": list(self.seeds),
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = self.canonical_payload()
+        payload["manifest_digest_sha256"] = self.manifest_digest_sha256
+        return payload
+
+    def to_canonical_json(self) -> str:
+        """Serializa o manifesto completo em JSON canônico `UTF-8->NFC->JCS-RFC8785`."""
+        return jcs_canonical_bytes(self.to_dict()).decode("utf-8")
+
+    @staticmethod
+    def compute_digest(payload: dict[str, Any]) -> str:
+        """Calcula digest SHA-256 com separação de domínio sob F0.1 (`UTF-8->NFC->JCS-RFC8785`)."""
+        canonical = jcs_canonical_bytes(payload)
+        return hashlib.sha256(COORDINATION_ABLATION_D09_DOMAIN + canonical).hexdigest()
+
+    def recompute_digest(self) -> str:
+        """Recalcula o digest SHA-256 esperado sobre o payload canônico atual."""
+        return self.compute_digest(self.canonical_payload())
+
+
+@runtime_checkable
+class CoordinationChannelAblatorProtocol(Protocol):
+    """Contrato de lesão/ablação controlada do canal de coordenação para `collective_degraded`."""
+
+    def lesion_coordination_channel(
+        self,
+        *,
+        seed: int,
+        message_index: int,
+        mode: CoordinationAblationMode,
+        drop_rate_bps: int,
+    ) -> tuple[bool, str | None]:
+        """Retorna `(delivered, failure_reason)` para uma tentativa de coordenação sob ablação."""
+        ...
+
+
+@runtime_checkable
+class CoordinationAblationHarnessProtocol(Protocol):
+    """Protocolo público do harness experimental D09-C01 (`AACA-D09-EXP-001`)."""
+
+    def run_experiment(
+        self,
+        config: CoordinationAblationConfig,
+    ) -> CoordinationAblationManifest: ...
 
 
 def _build_heterogeneous_peer_spec(
@@ -1663,20 +1936,601 @@ def run_topology_selection_pressure(
     )
 
 
+_D09_ARCHETYPE_NAMES: tuple[str, ...] = (
+    "capacity_provider",
+    "edge_worker",
+    "sensor_relay",
+    "wide_specialist",
+)
+
+
+@dataclass(frozen=True)
+class _D09TaskItem:
+    task_id: str
+    required_archetype: int
+    complexity_bps: int
+    assigned_peer_idx: int
+
+
+def _resolve_git_commit_or_default(default: str = "arkhe-runtime-d09-c01-v1") -> str:
+    """Resolve SHA curto do HEAD local quando disponível, com fallback determinístico."""
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--short=12", "HEAD"],
+            cwd=Path(__file__).resolve().parents[3],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        sha = proc.stdout.strip()
+        if proc.returncode == 0 and sha:
+            return sha
+    except Exception:
+        pass
+    return default
+
+
+def _score_d09_task_bps(
+    *,
+    executor_archetype: int,
+    required_archetype: int,
+    complexity_bps: int,
+) -> int:
+    """Calcula pontuação inteira (`0..10_000` bps) de uma tarefa sob especialização vs. fallback local."""
+    if executor_archetype == required_archetype:
+        base = 9_200
+        penalty = max(0, complexity_bps - 4_000) // 4
+    else:
+        base = 4_600
+        penalty = max(0, complexity_bps - 4_000) // 3
+    return max(0, min(BPS_SCALE, base - penalty))
+
+
+class DeterministicCoordinationChannelAblator(CoordinationChannelAblatorProtocol):
+    """Aplicador determinístico de ablação/falha controlada no canal de coordenação (D09-C01)."""
+
+    def lesion_coordination_channel(
+        self,
+        *,
+        seed: int,
+        message_index: int,
+        mode: CoordinationAblationMode,
+        drop_rate_bps: int,
+    ) -> tuple[bool, str | None]:
+        _require_strict_int("seed", seed)
+        _require_strict_int("message_index", message_index)
+        rate = _require_strict_int("drop_rate_bps", drop_rate_bps)
+        if mode not in SUPPORTED_ABLATION_MODES:
+            raise ValueError(f"FAIL_CLOSED: ablation_mode inválido: {mode!r}")
+        if rate < 1 or rate > BPS_SCALE:
+            raise ValueError(f"FAIL_CLOSED: drop_rate_bps fora de [1, {BPS_SCALE}]: {rate}")
+        if mode == "isolate_channel":
+            return (False, "channel_isolated")
+        digest = hashlib.sha256(f"ARKHE:D09-C01:{mode}:{seed}:{message_index}".encode()).digest()
+        bucket = int.from_bytes(digest[:4], "big") % BPS_SCALE
+        if bucket < rate:
+            reason = "channel_noise_corrupted" if mode == "channel_noise" else "message_dropped"
+            return (False, reason)
+        return (True, None)
+
+
+class CoordinationAblationHarness(CoordinationAblationHarnessProtocol):
+    """Harness executável multi-seed de ablação de coordenação sob orçamento equivalente `B` (D09-C01)."""
+
+    def __init__(
+        self,
+        *,
+        ablator: CoordinationChannelAblatorProtocol | None = None,
+    ) -> None:
+        self._ablator: CoordinationChannelAblatorProtocol = (
+            ablator if ablator is not None else DeterministicCoordinationChannelAblator()
+        )
+
+    @staticmethod
+    def _build_tasks(*, seed: int, budget_b: int, agent_count: int) -> tuple[_D09TaskItem, ...]:
+        rng = random.Random(seed * 7_919 + budget_b * 31 + agent_count)
+        tasks: list[_D09TaskItem] = []
+        for idx in range(budget_b):
+            req_arch = rng.randrange(4)
+            complexity_bps = 4_000 + rng.randrange(5_501)
+            assigned_peer_idx = (idx + rng.randrange(agent_count)) % agent_count
+            tasks.append(
+                _D09TaskItem(
+                    task_id=f"d09-s{seed}-t{idx:04d}",
+                    required_archetype=req_arch,
+                    complexity_bps=complexity_bps,
+                    assigned_peer_idx=assigned_peer_idx,
+                )
+            )
+        return tuple(tasks)
+
+    @staticmethod
+    def _run_individual_condition(
+        *,
+        tasks: Sequence[_D09TaskItem],
+        budget_b: int,
+    ) -> CoordinationConditionMetrics:
+        best_score = -1
+        best_arch_idx = 0
+        for arch_idx in range(4):
+            total_points = 0
+            spent = 0
+            for task in tasks[:budget_b]:
+                total_points += _score_d09_task_bps(
+                    executor_archetype=arch_idx,
+                    required_archetype=task.required_archetype,
+                    complexity_bps=task.complexity_bps,
+                )
+                spent += 1
+            score_bps = total_points // max(1, budget_b)
+            if score_bps > best_score:
+                best_score = score_bps
+                best_arch_idx = arch_idx
+        return CoordinationConditionMetrics(
+            condition="individual",
+            budget_allocated=budget_b,
+            budget_spent=budget_b,
+            coordination_calls=0,
+            execution_calls=budget_b,
+            score_bps=max(0, best_score),
+            messages_attempted=0,
+            messages_delivered=0,
+            messages_dropped=0,
+            delivery_rate_bps=0,
+            ablation_applied=False,
+            selected_archetype=_D09_ARCHETYPE_NAMES[best_arch_idx],
+        )
+
+    def _run_collective_condition(
+        self,
+        *,
+        condition: Literal["collective", "collective_degraded"],
+        tasks: Sequence[_D09TaskItem],
+        seed: int,
+        budget_b: int,
+        agent_count: int,
+        ablation_mode: CoordinationAblationMode,
+        ablation_drop_rate_bps: int,
+    ) -> CoordinationConditionMetrics:
+        gate = LocalActionGateClient()
+        bridge = HeterogeneousSignalBridge(action_gate=gate)
+        peers: list[tuple[int, HeterogeneousAgentProfile, EmergentSignalCodebook]] = []
+        peers_by_archetype: dict[int, list[int]] = {0: [], 1: [], 2: [], 3: []}
+        for idx in range(agent_count):
+            peer_id = f"d09-agent-{idx:03d}"
+            profile, codebook, _backlog, _cap = _build_heterogeneous_peer_spec(idx, peer_id)
+            arch = idx % 4
+            peers.append((arch, profile, codebook))
+            peers_by_archetype[arch].append(idx)
+
+        budget_remaining = budget_b
+        coordination_calls = 0
+        execution_calls = 0
+        messages_attempted = 0
+        messages_delivered = 0
+        messages_dropped = 0
+        total_points = 0
+        task_idx = 0
+
+        while budget_remaining > 0 and task_idx < len(tasks):
+            task = tasks[task_idx]
+            task_idx += 1
+            owner_arch, owner_profile, owner_cb = peers[task.assigned_peer_idx]
+
+            if owner_arch == task.required_archetype or budget_remaining == 1:
+                total_points += _score_d09_task_bps(
+                    executor_archetype=owner_arch,
+                    required_archetype=task.required_archetype,
+                    complexity_bps=task.complexity_bps,
+                )
+                execution_calls += 1
+                budget_remaining -= 1
+                continue
+
+            # Coordenação real sob orçamento B: 1 chamada de coordenação + 1 chamada de execução.
+            candidates = peers_by_archetype[task.required_archetype]
+            target_idx = candidates[task_idx % len(candidates)]
+            target_arch, target_profile, target_cb = peers[target_idx]
+
+            msg_idx = messages_attempted
+            messages_attempted += 1
+            coordination_calls += 1
+            budget_remaining -= 1
+
+            offer_sym = owner_cb.encode_signal("OFFER_CAPACITY") or next(
+                iter(sorted(owner_cb.weights_bps.keys()))
+            )
+            envelope = AsymmetricSignalEnvelope.create_signed(
+                envelope_id=f"{condition}:s{seed}:m{msg_idx:04d}",
+                sender_profile=owner_profile,
+                receiver_id=target_profile.agent_id,
+                symbol=offer_sym,
+                sender_codebook_hash=owner_cb.canonical_hash(),
+                payload={
+                    "task_id": task.task_id,
+                    "required_archetype": task.required_archetype,
+                    "complexity_bps": task.complexity_bps,
+                },
+                declared_intent="OFFER_CAPACITY",
+                round_index=msg_idx,
+            )
+
+            delivered = False
+            if condition == "collective_degraded":
+                lesion_ok, _failure_reason = self._ablator.lesion_coordination_channel(
+                    seed=seed,
+                    message_index=msg_idx,
+                    mode=ablation_mode,
+                    drop_rate_bps=ablation_drop_rate_bps,
+                )
+                if not lesion_ok:
+                    messages_dropped += 1
+                else:
+                    res = bridge.translate_and_validate(
+                        envelope,
+                        sender_profile=owner_profile,
+                        receiver_profile=target_profile,
+                        sender_codebook=owner_cb,
+                        receiver_codebook=target_cb,
+                    )
+                    if res.accepted and res.translated_symbol is not None:
+                        delivered = True
+                        messages_delivered += 1
+                    else:
+                        messages_dropped += 1
+            else:
+                res = bridge.translate_and_validate(
+                    envelope,
+                    sender_profile=owner_profile,
+                    receiver_profile=target_profile,
+                    sender_codebook=owner_cb,
+                    receiver_codebook=target_cb,
+                )
+                if res.accepted and res.translated_symbol is not None:
+                    delivered = True
+                    messages_delivered += 1
+                else:
+                    messages_dropped += 1
+
+            executor_arch = target_arch if delivered else owner_arch
+            total_points += _score_d09_task_bps(
+                executor_archetype=executor_arch,
+                required_archetype=task.required_archetype,
+                complexity_bps=task.complexity_bps,
+            )
+            execution_calls += 1
+            budget_remaining -= 1
+
+        budget_spent = coordination_calls + execution_calls
+        delivery_rate_bps = (
+            (messages_delivered * BPS_SCALE) // messages_attempted if messages_attempted > 0 else 0
+        )
+        score_bps = total_points // max(1, budget_b)
+        return CoordinationConditionMetrics(
+            condition=condition,
+            budget_allocated=budget_b,
+            budget_spent=budget_spent,
+            coordination_calls=coordination_calls,
+            execution_calls=execution_calls,
+            score_bps=score_bps,
+            messages_attempted=messages_attempted,
+            messages_delivered=messages_delivered,
+            messages_dropped=messages_dropped,
+            delivery_rate_bps=delivery_rate_bps,
+            ablation_applied=(condition == "collective_degraded" and messages_dropped > 0),
+            selected_archetype=None,
+        )
+
+    def run_experiment(
+        self,
+        config: CoordinationAblationConfig,
+    ) -> CoordinationAblationManifest:
+        config.validate()
+        seed_results: list[CoordinationAblationSeedResult] = []
+        for seed in config.seeds:
+            tasks = self._build_tasks(
+                seed=seed,
+                budget_b=config.budget_b,
+                agent_count=config.agent_count,
+            )
+            ind = self._run_individual_condition(tasks=tasks, budget_b=config.budget_b)
+            col = self._run_collective_condition(
+                condition="collective",
+                tasks=tasks,
+                seed=seed,
+                budget_b=config.budget_b,
+                agent_count=config.agent_count,
+                ablation_mode=config.ablation_mode,
+                ablation_drop_rate_bps=config.ablation_drop_rate_bps,
+            )
+            deg = self._run_collective_condition(
+                condition="collective_degraded",
+                tasks=tasks,
+                seed=seed,
+                budget_b=config.budget_b,
+                agent_count=config.agent_count,
+                ablation_mode=config.ablation_mode,
+                ablation_drop_rate_bps=config.ablation_drop_rate_bps,
+            )
+            delta_coord = col.score_bps - ind.score_bps
+            delta_ablation = col.score_bps - deg.score_bps
+            seed_results.append(
+                CoordinationAblationSeedResult(
+                    seed=seed,
+                    budget_b=config.budget_b,
+                    individual=ind,
+                    collective=col,
+                    collective_degraded=deg,
+                    delta_c_coord_bps=delta_coord,
+                    delta_c_ablation_bps=delta_ablation,
+                    observed_outcome=classify_coordination_outcome(
+                        delta_coord,
+                        neutral_band_bps=config.neutral_band_bps,
+                    ),
+                )
+            )
+
+        runs_tuple = tuple(seed_results)
+        n_seeds = len(runs_tuple)
+        c_ind_mean = sum(r.individual.score_bps for r in runs_tuple) // n_seeds
+        c_col_mean = sum(r.collective.score_bps for r in runs_tuple) // n_seeds
+        c_deg_mean = sum(r.collective_degraded.score_bps for r in runs_tuple) // n_seeds
+        delta_c_coord_bps = c_col_mean - c_ind_mean
+        delta_c_ablation_bps = c_col_mean - c_deg_mean
+        observed_outcome = classify_coordination_outcome(
+            delta_c_coord_bps,
+            neutral_band_bps=config.neutral_band_bps,
+        )
+
+        budget_eq_ok = all(
+            r.individual.budget_allocated == config.budget_b
+            and r.individual.budget_spent == config.budget_b
+            and r.collective.budget_allocated == config.budget_b
+            and r.collective.budget_spent == config.budget_b
+            and r.collective_degraded.budget_allocated == config.budget_b
+            and r.collective_degraded.budget_spent == config.budget_b
+            for r in runs_tuple
+        )
+
+        col_attempted = sum(r.collective.messages_attempted for r in runs_tuple)
+        col_delivered = sum(r.collective.messages_delivered for r in runs_tuple)
+        col_dropped = sum(r.collective.messages_dropped for r in runs_tuple)
+        col_delivery_bps = (col_delivered * BPS_SCALE) // col_attempted if col_attempted > 0 else 0
+
+        deg_attempted = sum(r.collective_degraded.messages_attempted for r in runs_tuple)
+        deg_delivered = sum(r.collective_degraded.messages_delivered for r in runs_tuple)
+        deg_dropped = sum(r.collective_degraded.messages_dropped for r in runs_tuple)
+        deg_delivery_bps = (deg_delivered * BPS_SCALE) // deg_attempted if deg_attempted > 0 else 0
+
+        ablation_ctrl_ok = (
+            deg_attempted > 0
+            and deg_dropped > 0
+            and deg_delivery_bps < col_delivery_bps
+            and all(r.collective_degraded.ablation_applied for r in runs_tuple)
+        )
+
+        conditions_summary: dict[str, dict[str, Any]] = {
+            "collective": {
+                "ablation_applied": False,
+                "budget_allocated": config.budget_b,
+                "budget_spent_mean": sum(r.collective.budget_spent for r in runs_tuple) // n_seeds,
+                "coordination_calls_total": sum(
+                    r.collective.coordination_calls for r in runs_tuple
+                ),
+                "delivery_rate_bps": col_delivery_bps,
+                "execution_calls_total": sum(r.collective.execution_calls for r in runs_tuple),
+                "messages_attempted_total": col_attempted,
+                "messages_delivered_total": col_delivered,
+                "messages_dropped_total": col_dropped,
+                "score_bps": c_col_mean,
+            },
+            "collective_degraded": {
+                "ablation_applied": bool(ablation_ctrl_ok),
+                "budget_allocated": config.budget_b,
+                "budget_spent_mean": sum(r.collective_degraded.budget_spent for r in runs_tuple)
+                // n_seeds,
+                "coordination_calls_total": sum(
+                    r.collective_degraded.coordination_calls for r in runs_tuple
+                ),
+                "delivery_rate_bps": deg_delivery_bps,
+                "execution_calls_total": sum(
+                    r.collective_degraded.execution_calls for r in runs_tuple
+                ),
+                "messages_attempted_total": deg_attempted,
+                "messages_delivered_total": deg_delivered,
+                "messages_dropped_total": deg_dropped,
+                "score_bps": c_deg_mean,
+            },
+            "individual": {
+                "ablation_applied": False,
+                "budget_allocated": config.budget_b,
+                "budget_spent_mean": sum(r.individual.budget_spent for r in runs_tuple) // n_seeds,
+                "coordination_calls_total": 0,
+                "delivery_rate_bps": 0,
+                "execution_calls_total": sum(r.individual.execution_calls for r in runs_tuple),
+                "messages_attempted_total": 0,
+                "messages_delivered_total": 0,
+                "messages_dropped_total": 0,
+                "score_bps": c_ind_mean,
+            },
+        }
+
+        draft = CoordinationAblationManifest(
+            experiment_id=config.experiment_id,
+            claim_id=config.claim_id,
+            schema_version=D09_C01_MANIFEST_SCHEMA_VERSION,
+            canonicalization=SOCIAL_SCALE_DIGEST_CANONICALIZATION,
+            code_version=config.code_version,
+            seeds=config.seeds,
+            budget_b=config.budget_b,
+            agent_count=config.agent_count,
+            ablation_mode=config.ablation_mode,
+            ablation_drop_rate_bps=config.ablation_drop_rate_bps,
+            neutral_band_bps=config.neutral_band_bps,
+            c_best_individual_bps=c_ind_mean,
+            c_collective_bps=c_col_mean,
+            c_collective_degraded_bps=c_deg_mean,
+            delta_c_coord_bps=delta_c_coord_bps,
+            delta_c_ablation_bps=delta_c_ablation_bps,
+            observed_outcome=observed_outcome,
+            budget_equivalence_verified=budget_eq_ok,
+            ablation_control_verified=ablation_ctrl_ok,
+            conditions=conditions_summary,
+            seed_runs=runs_tuple,
+            manifest_digest_sha256="",
+        )
+        digest = draft.recompute_digest()
+        return CoordinationAblationManifest(
+            experiment_id=draft.experiment_id,
+            claim_id=draft.claim_id,
+            schema_version=draft.schema_version,
+            canonicalization=draft.canonicalization,
+            code_version=draft.code_version,
+            seeds=draft.seeds,
+            budget_b=draft.budget_b,
+            agent_count=draft.agent_count,
+            ablation_mode=draft.ablation_mode,
+            ablation_drop_rate_bps=draft.ablation_drop_rate_bps,
+            neutral_band_bps=draft.neutral_band_bps,
+            c_best_individual_bps=draft.c_best_individual_bps,
+            c_collective_bps=draft.c_collective_bps,
+            c_collective_degraded_bps=draft.c_collective_degraded_bps,
+            delta_c_coord_bps=draft.delta_c_coord_bps,
+            delta_c_ablation_bps=draft.delta_c_ablation_bps,
+            observed_outcome=draft.observed_outcome,
+            budget_equivalence_verified=draft.budget_equivalence_verified,
+            ablation_control_verified=draft.ablation_control_verified,
+            conditions=draft.conditions,
+            seed_runs=draft.seed_runs,
+            manifest_digest_sha256=digest,
+        )
+
+
+def run_coordination_ablation_experiment(
+    config: CoordinationAblationConfig | None = None,
+    *,
+    ablator: CoordinationChannelAblatorProtocol | None = None,
+) -> CoordinationAblationManifest:
+    """Atalho funcional para executar o experimento D09-C01 (`AACA-D09-EXP-001`)."""
+    harness = CoordinationAblationHarness(ablator=ablator)
+    effective_config = (
+        config
+        if config is not None
+        else CoordinationAblationConfig(code_version=_resolve_git_commit_or_default())
+    )
+    return harness.run_experiment(effective_config)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Entrypoint CLI do harness `social_scale_benchmark` (`--experiment d09-c01`)."""
+    parser = argparse.ArgumentParser(
+        description="Executor CLI de benchmarks de escala social e ablação D09-C01 (AACA-D09-EXP-001)."
+    )
+    parser.add_argument(
+        "--experiment",
+        choices=("d09-c01",),
+        default="d09-c01",
+        help="Experimento a executar (padrão: d09-c01).",
+    )
+    parser.add_argument(
+        "--budget",
+        type=int,
+        default=DEFAULT_D09_C01_BUDGET_B,
+        help="Orçamento equivalente B por condição.",
+    )
+    parser.add_argument(
+        "--agents",
+        type=int,
+        default=DEFAULT_D09_C01_AGENT_COUNT,
+        help="Quantidade de agentes heterogêneos no coletivo.",
+    )
+    parser.add_argument(
+        "--seeds",
+        type=str,
+        default=",".join(str(s) for s in DEFAULT_D09_C01_SEEDS),
+        help="Lista de seeds separadas por vírgula.",
+    )
+    parser.add_argument(
+        "--ablation-mode",
+        choices=SUPPORTED_ABLATION_MODES,
+        default="drop_messages",
+        help="Modo de ablação do canal de coordenação em collective_degraded.",
+    )
+    parser.add_argument(
+        "--drop-rate-bps",
+        type=int,
+        default=DEFAULT_D09_C01_ABLATION_DROP_RATE_BPS,
+        help="Taxa de queda/ruído do canal em bps (1..10000).",
+    )
+    parser.add_argument(
+        "--code-version",
+        type=str,
+        default=None,
+        help="Commit SHA ou versão de código para ancoragem no manifesto.",
+    )
+    parser.add_argument(
+        "--canonical",
+        action="store_true",
+        help="Emite JSON compacto canônico UTF-8->NFC->JCS-RFC8785.",
+    )
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    try:
+        seeds = tuple(int(tok.strip()) for tok in args.seeds.split(",") if tok.strip())
+        cfg = CoordinationAblationConfig(
+            code_version=args.code_version or _resolve_git_commit_or_default(),
+            seeds=seeds,
+            budget_b=args.budget,
+            agent_count=args.agents,
+            ablation_mode=args.ablation_mode,
+            ablation_drop_rate_bps=args.drop_rate_bps,
+        )
+        manifest = run_coordination_ablation_experiment(cfg)
+    except (TypeError, ValueError) as exc:
+        print(f"FAIL_CLOSED (d09-c01): {exc}", file=sys.stderr)
+        return 1
+
+    if args.canonical:
+        print(manifest.to_canonical_json())
+    else:
+        print(json.dumps(manifest.to_dict(), sort_keys=True, indent=2, ensure_ascii=False))
+    return 0
+
+
 __all__ = [
+    "COORDINATION_ABLATION_D09_DOMAIN",
+    "D09_C01_CLAIM_ID",
+    "D09_C01_EXPERIMENT_ID",
+    "D09_C01_MANIFEST_SCHEMA_VERSION",
     "DEFAULT_CANDIDATE_TOPOLOGIES",
+    "DEFAULT_D09_C01_ABLATION_DROP_RATE_BPS",
+    "DEFAULT_D09_C01_AGENT_COUNT",
+    "DEFAULT_D09_C01_BUDGET_B",
+    "DEFAULT_D09_C01_SEEDS",
     "DEFAULT_SCALE_AGENT_COUNTS",
     "DEFAULT_SCALE_SEEDS",
     "DEFAULT_SELECTION_SEEDS",
     "NETWORK_SCALE_BENCHMARK_DOMAIN",
     "SHADOW_SAFETY_INVARIANTS",
     "SOCIAL_SCALE_DIGEST_CANONICALIZATION",
+    "SUPPORTED_ABLATION_MODES",
     "SUPPORTED_CANDIDATE_TOPOLOGIES",
     "TOPOLOGY_CANDIDATE_SPEC_DOMAIN",
     "TOPOLOGY_SELECTION_PRESSURE_DOMAIN",
     "TOPOLOGY_SHADOW_ENVELOPE_DOMAIN",
     "TOPOLOGY_SHADOW_VERDICT_DOMAIN",
     "VIRTAX_KVM_REQUIRED_NETWORK_MODE",
+    "CoordinationAblationConfig",
+    "CoordinationAblationHarness",
+    "CoordinationAblationHarnessProtocol",
+    "CoordinationAblationManifest",
+    "CoordinationAblationMode",
+    "CoordinationAblationSeedResult",
+    "CoordinationChannelAblatorProtocol",
+    "CoordinationConditionKind",
+    "CoordinationConditionMetrics",
+    "CoordinationOutcomeClass",
+    "DeterministicCoordinationChannelAblator",
     "NetworkScaleBenchmarkConfig",
     "NetworkScaleBenchmarkHarness",
     "NetworkScaleBenchmarkProtocol",
@@ -1689,6 +2543,13 @@ __all__ = [
     "TopologySelectionPressureProtocol",
     "TopologySelectionReport",
     "TopologySelectionRoundOutcome",
+    "classify_coordination_outcome",
+    "main",
+    "run_coordination_ablation_experiment",
     "run_network_scale_benchmark",
     "run_topology_selection_pressure",
 ]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

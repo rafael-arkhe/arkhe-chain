@@ -40,6 +40,11 @@ from arkhe_runtime.aaca_gates import (
     GateEvidenceBundle,
     derive_epistemic_state,
 )
+from arkhe_runtime.arch_expressivity_contract import (
+    ARCH_G1_INVARIANT,
+    ArchExpressivityContractError,
+    validate_arch_expressivity_declaration,
+)
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
 from arkhe_runtime.experiment_contract import (
     ExperimentContractError,
@@ -814,6 +819,9 @@ def run_pretraining_tier(
         total_params=blueprint.target_total_params,
         active_params=blueprint.target_total_params,
         mup_enabled=True,
+        expressivity_class=(
+            expressivity_class if expressivity_class is not None else ExpressivityClass.TC0
+        ),
     )
 
     unsigned_manifest = ModelArtifactManifest(
@@ -1356,6 +1364,11 @@ class PretrainingModelRegistry:
                 effective_promotion_bundle = promotion_bundle.to_pretraining_promotion_bundle(
                     shard_report_digest=pinned_manifest.shard_report_digest,
                     mup_evidence_digest=pinned_manifest.mup_coordinate_digest,
+                    expressivity_class=(
+                        promotion_bundle.expressivity_class
+                        if promotion_bundle.expressivity_class is not None
+                        else pinned_manifest.architecture.expressivity_class
+                    ),
                 )
             except FineTuningPipelineError as exc:
                 raise ModelRegistryLifecycleError(
@@ -1500,16 +1513,30 @@ class PretrainingModelRegistry:
             now=effective_now,
         )
 
+        # Portão ARCH-G1: exige classe de expressividade explícita e bloqueia híbridos disfarçados.
+        try:
+            validate_arch_expressivity_declaration(
+                pinned_manifest.architecture.expressivity_declaration()
+            )
+        except ArchExpressivityContractError as exc:
+            raise ModelRegistryLifecycleError(
+                f"ARCH-G1: promote bloqueado na validação de expressividade do manifesto pinado — {exc}",
+                reason=exc.reason,
+                invariant=ARCH_G1_INVARIANT,
+            ) from exc
+
         expressivity_gate = self._validate_expressivity_and_negative_benchmark(
             manifest=pinned_manifest,
             negative_benchmark_report=negative_benchmark_report,
         )
+        verified_expressivity_class = expressivity_gate.expressivity_class
 
         for reserved_aaca in (
             "expected_algorithm_card_digest",
             "expected_algorithm_id",
             "expected_derived_epistemic_state",
             "expected_epistemic_derivation_digest",
+            "expected_expressivity_class",
         ):
             extra_kwargs.pop(reserved_aaca, None)
 
@@ -1521,6 +1548,7 @@ class PretrainingModelRegistry:
                 expected_algorithm_id=verified_algorithm_id,
                 expected_derived_epistemic_state=verified_epistemic_state,
                 expected_epistemic_derivation_digest=verified_derivation_digest,
+                expected_expressivity_class=verified_expressivity_class,
                 now=effective_now,
                 **extra_kwargs,
             )
