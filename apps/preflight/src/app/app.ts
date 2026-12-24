@@ -68,6 +68,7 @@ export type NavTab =
   | 'selftest' 
   | 'editor';
 
+export const MAX_LEDGER_JSON_BYTES = 5 * 1024 * 1024;
 export {MAX_LOCAL_AUDIO_BYTES};
 @Component({
   changeDetection: ChangeDetectionStrategy.OnPush,

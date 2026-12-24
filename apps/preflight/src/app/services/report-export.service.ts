@@ -370,16 +370,25 @@ export class ReportExportService {
     window.print();
   }
 
+  downloadJson(content: string, fileName: string, options: BlobDownloadOptions = {}): void {
+    this.triggerBlobDownload(content, fileName, 'application/json;charset=utf-8', options);
+  }
+
   downloadBlob(blob: Blob, fileName: string, options: BlobDownloadOptions = {}): void {
     this.triggerRawBlobDownload(blob, fileName, options);
   }
 
-  private triggerBlobDownload(content: string, fileName: string, mimeType: string): void {
+  private triggerBlobDownload(
+    content: string,
+    fileName: string,
+    mimeType: string,
+    options: BlobDownloadOptions = {},
+  ): void {
     if (typeof document === 'undefined' || typeof URL === 'undefined') {
       return;
     }
     const blob = new Blob([content], {type: mimeType});
-    this.downloadBlob(blob, fileName);
+    this.downloadBlob(blob, fileName, options);
   }
 
   private triggerRawBlobDownload(

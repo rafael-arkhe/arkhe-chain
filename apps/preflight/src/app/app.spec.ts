@@ -1,8 +1,9 @@
 import {LiveAnnouncer} from '@angular/cdk/a11y';
 import {TestBed} from '@angular/core/testing';
 import {vi} from 'vitest';
-import {App} from './app';
+import {App, MAX_LEDGER_JSON_BYTES} from './app';
 import {ArkheVerifierService} from './services/arkhe-verifier.service';
+import {ReportExportService} from './services/report-export.service';
 import {sha256Sync} from './services/crypto-utils';
 import {PreflightVerificationReport} from './models/arkhe.types';
 import {PREFLIGHT_VERSION} from './preflight-version';
@@ -743,6 +744,112 @@ describe('App (Arkhe Preflight Studio)', () => {
     expect(ok).toBe(false);
     expect(app.jsonError()).toContain('duplicate');
     expect(app.currentLedger().target_a.title).toBe('Sinfonia Importada via Drop');
+  });
+
+  it('rejects empty or oversized ledger JSON files before reading', async () => {
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
+
+    const initialTitle = app.currentLedger().target_a.title;
+
+    const emptyTextSpy = vi.fn(async () => '');
+    const emptyFile = {
+      name: 'empty-ledger.json',
+      type: 'application/json',
+      size: 0,
+      text: emptyTextSpy,
+    } as unknown as File;
+
+    const emptyOk = await app.importLedgerJsonFile(emptyFile);
+    expect(emptyOk).toBe(false);
+    expect(emptyTextSpy).not.toHaveBeenCalled();
+    expect(app.jsonError()).toContain('vazio');
+    expect(app.currentLedger().target_a.title).toBe(initialTitle);
+
+    const oversizedTextSpy = vi.fn(async () => '{}');
+    const oversizedFile = {
+      name: 'huge-ledger.json',
+      type: 'application/json',
+      size: MAX_LEDGER_JSON_BYTES + 1,
+      text: oversizedTextSpy,
+    } as unknown as File;
+
+    const oversizedOk = await app.importLedgerJsonFile(oversizedFile);
+    expect(oversizedOk).toBe(false);
+    expect(oversizedTextSpy).not.toHaveBeenCalled();
+    expect(app.jsonError()).toContain('5 MB');
+    expect(app.currentLedger().target_a.title).toBe(initialTitle);
+  });
+
+  it('downloads ledger JSON via ReportExportService Blob instead of data URI', async () => {
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
+
+    const exporter = TestBed.inject(ReportExportService);
+    const downloadJsonSpy = vi.spyOn(exporter, 'downloadJson');
+    const createdHrefs: string[] = [];
+    const origCreateElement = document.createElement.bind(document);
+    vi.spyOn(document, 'createElement').mockImplementation((tagName: string) => {
+      const el = origCreateElement(tagName);
+      if (tagName.toLowerCase() === 'a') {
+        const origSetAttribute = el.setAttribute.bind(el);
+        vi.spyOn(el, 'setAttribute').mockImplementation((name: string, value: string) => {
+          if (name === 'href') {
+            createdHrefs.push(value);
+          }
+          origSetAttribute(name, value);
+        });
+      }
+      return el;
+    });
+
+    const createUrlSpy = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:ledger-json-test');
+    const revokeUrlSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+
+    vi.useFakeTimers();
+    try {
+      app.downloadLedgerJson();
+
+      expect(downloadJsonSpy).toHaveBeenCalledTimes(1);
+      expect(downloadJsonSpy).toHaveBeenCalledWith(
+        app.rawJsonString(),
+        expect.stringMatching(/^arkhe_ledger_.*_v.*\.json$/),
+      );
+      expect(createUrlSpy).toHaveBeenCalledTimes(1);
+      expect(clickSpy).toHaveBeenCalledTimes(1);
+      expect(createdHrefs).toEqual(['blob:ledger-json-test']);
+      expect(createdHrefs.some(href => href.startsWith('data:'))).toBe(false);
+
+      expect(revokeUrlSpy).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1000);
+      expect(revokeUrlSpy).toHaveBeenCalledWith('blob:ledger-json-test');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('formatJson surfaces localized pt-BR error on invalid JSON', async () => {
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
+
+    app.rawJsonString.set('{"target_a": {invalid}');
+    app.formatJson();
+
+    const errorMessage = app.jsonError();
+    expect(errorMessage).toBe(
+      'JSON inválido: verifique vírgulas, aspas ou chaves ausentes antes de formatar.',
+    );
+    expect(errorMessage).not.toMatch(/Unexpected token|Expected property name|SyntaxError/i);
   });
 
   it('detects embedded JUMBF C2PA metadata on uploaded WAV, marks I10vA WARN (never trusted), and exposes CLI download', async () => {
@@ -1547,7 +1654,7 @@ describe('App (Arkhe Preflight Studio)', () => {
     app.exportVerificationReport('csv');
     app.downloadLedgerJson();
 
-    expect(blobs).toHaveLength(2);
+    expect(blobs).toHaveLength(3);
     expect(clickSpy).toHaveBeenCalledTimes(3);
 
     const readBlobText = (blob: Blob): Promise<string> =>
