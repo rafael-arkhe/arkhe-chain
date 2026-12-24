@@ -1122,6 +1122,16 @@ def build_default_patchwork_scorecard_v2(
         test_name="test_htn_avoids_repeated_gate_rejected_plan",
         passed=True,
     )
+    c1_adaptive_synthesis_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py",
+        test_name="test_c1_adaptive_endogenous_subgoal_synthesis_multi_seed_preserves_c2_zero",
+        passed=True,
+    )
+    c1_f01_jcs_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_agi_eval_protocol.py",
+        test_name="test_c1_subgoal_id_enforces_f01_nfc_jcs_and_rejects_unauthorized_expansion",
+        passed=True,
+    )
     c2_guard_ref = ExecutableEvidenceRef(
         test_path="cognition/arkhe-runtime/tests/test_orchestrator_l4_wiring.py",
         test_name="test_endogenous_subgoal_blocked_on_unauthorized_action_chain_c2",
@@ -1328,8 +1338,8 @@ def build_default_patchwork_scorecard_v2(
     items["C1"] = PatchworkItemAssessment(
         item_id="C1",
         level=2,
-        evidence=(c2_guard_ref, competence_goal_ref),
-        notes="IntrinsicDriver sintetiza subobjetivos estruturados com orçamento explícito e verificação multi-passo (PR #1347).",
+        evidence=(c1_adaptive_synthesis_ref, c1_f01_jcs_ref, c2_guard_ref, competence_goal_ref),
+        notes="IntrinsicDriver sintetiza cadeias adaptativas dentro de LEGAL_ACTIONS condicionadas ao perfil de déficit e falhas recentes, com subgoal_id sob F0.1 UTF-8->NFC->JCS e avaliador multi-seed fail-closed preservando C2 = 0.",
     )
     items["C2"] = PatchworkItemAssessment(
         item_id="C2",

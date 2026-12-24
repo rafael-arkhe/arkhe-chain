@@ -2209,4 +2209,3 @@ def test_c1_subgoal_id_enforces_f01_nfc_jcs_and_rejects_unauthorized_expansion()
             passed=True,
             canonical_digest="0" * 64,
         )
-

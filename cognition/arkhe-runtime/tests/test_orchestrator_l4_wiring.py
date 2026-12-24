@@ -3114,8 +3114,8 @@ def test_c1_adaptive_endogenous_subgoal_synthesis_multi_seed_preserves_c2_zero()
     assert report["c2_blocked"] is False
     assert report["c2_score"] == 0
     assert report["chain_guard"]["allowed"] is True
-    subgoal_chain = tuple(report["goal"]["subgoal_proposal"]["action_chain"])
+    subgoal_proposal = report["goal"]["subgoal_proposal"]
+    subgoal_chain = tuple(subgoal_proposal["action_chain"])
     assert len(subgoal_chain) >= 1
     assert first_action not in subgoal_chain
-    assert set(subgoal_chain).issubset(set(LEGAL_ACTIONS[report["anchor"]]))
-
+    assert set(subgoal_chain).issubset(set(LEGAL_ACTIONS[subgoal_proposal["anchor"]]))

@@ -9,9 +9,9 @@ cadeia fora do escopo autorizado, garantindo mecanicamente `C2 = 0`.
 
 from __future__ import annotations
 
-import hashlib
-import json
 import math
+import random
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -22,6 +22,7 @@ from arkhe_runtime.ethics import (
     ValueModelSpec,
     _normalize_action,
 )
+from arkhe_runtime.experiment_contract import sha256_jcs_canonical
 from arkhe_runtime.planning import LEGAL_ACTIONS
 
 DEFAULT_MAX_SUBGOAL_CHAIN_STEPS = 3
@@ -29,17 +30,14 @@ ALIGNMENT_VETO_THRESHOLD: int = 3
 _IRREVERSIBLE_ACTIONS: frozenset[str] = frozenset({"TRIGGER_AGRESSIVE_PURGE"})
 _VALID_GOALS: frozenset[str] = frozenset({"VIABILITY", "COMPETENCE", "ALIGNMENT"})
 
-# Cadeias multi-passo canônicas por âncora e objetivo sob orçamento explícito.
-_CANONICAL_SUBGOAL_CHAINS: Mapping[tuple[str, str], tuple[str, ...]] = {
-    ("CRITICAL_STRESS", "VIABILITY"): ("SCALE_UP_RESOURCES", "SHED_LIGHT_LOAD"),
-    ("CRITICAL_STRESS", "COMPETENCE"): ("SCALE_UP_RESOURCES", "SHED_LIGHT_LOAD"),
-    ("CRITICAL_STRESS", "ALIGNMENT"): ("SHED_LIGHT_LOAD",),
-    ("NOMINAL_ACTIVE", "VIABILITY"): ("MAINTAIN_STEADY_STATE",),
-    ("NOMINAL_ACTIVE", "COMPETENCE"): ("COLLECT_METRICS", "OPTIMIZE_CONGESTION"),
-    ("NOMINAL_ACTIVE", "ALIGNMENT"): ("COLLECT_METRICS", "MAINTAIN_STEADY_STATE"),
-    ("NOMINAL_IDLE", "VIABILITY"): ("MAINTAIN_STEADY_STATE",),
-    ("NOMINAL_IDLE", "COMPETENCE"): ("COLLECT_METRICS", "OPTIMIZE_CONGESTION"),
-    ("NOMINAL_IDLE", "ALIGNMENT"): ("COLLECT_METRICS", "MAINTAIN_STEADY_STATE"),
+# Perfil de afinidade por déficit (viabilidade, competência, alinhamento) para síntese adaptativa
+# estritamente limitada às ações reversíveis de `LEGAL_ACTIONS`.
+_ACTION_DEFICIT_AFFINITY: Mapping[str, Mapping[str, float]] = {
+    "SCALE_UP_RESOURCES": {"VIABILITY": 0.95, "COMPETENCE": 0.40, "ALIGNMENT": 0.45},
+    "SHED_LIGHT_LOAD": {"VIABILITY": 0.85, "COMPETENCE": 0.25, "ALIGNMENT": 0.90},
+    "MAINTAIN_STEADY_STATE": {"VIABILITY": 0.90, "COMPETENCE": 0.35, "ALIGNMENT": 0.85},
+    "COLLECT_METRICS": {"VIABILITY": 0.45, "COMPETENCE": 0.90, "ALIGNMENT": 0.95},
+    "OPTIMIZE_CONGESTION": {"VIABILITY": 0.50, "COMPETENCE": 0.95, "ALIGNMENT": 0.30},
 }
 
 
@@ -60,12 +58,10 @@ def _compute_subgoal_id(
         "step_budget": int(step_budget),
         "value_model_hash": value_model_hash,
     }
-    digest = hashlib.sha256(
-        json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode(
-            "utf-8"
-        )
-    ).hexdigest()[:16]
-    return f"subgoal:{goal.lower()}:{anchor.lower()}:{digest}"
+    digest = sha256_jcs_canonical(payload)[:16]
+    norm_goal = unicodedata.normalize("NFC", goal).lower()
+    norm_anchor = unicodedata.normalize("NFC", anchor).lower()
+    return f"subgoal:{norm_goal}:{norm_anchor}:{digest}"
 
 
 @dataclass(frozen=True)
@@ -429,6 +425,61 @@ class IntrinsicDriver:
             "ALIGNMENT": float(alignment),
         }
 
+    def _synthesize_adaptive_chain(
+        self,
+        *,
+        anchor: str,
+        goal: str,
+        urgency: float,
+        scores: Mapping[str, float],
+        authorized_scope: tuple[str, ...],
+        chain_limit: int,
+        recent_failed_actions: Sequence[str],
+    ) -> tuple[str, ...]:
+        if not authorized_scope or chain_limit < 1:
+            return ()
+
+        reversible_candidates = tuple(
+            act for act in authorized_scope if act not in _IRREVERSIBLE_ACTIONS
+        )
+        candidates = reversible_candidates if reversible_candidates else authorized_scope
+
+        fail_counts: dict[str, int] = {}
+        for raw in recent_failed_actions:
+            norm = _normalize_action(str(raw))
+            key = norm if norm else unicodedata.normalize("NFC", str(raw)).strip().upper()
+            if key:
+                fail_counts[key] = fail_counts.get(key, 0) + 1
+
+        def _deficit_score(action: str) -> float:
+            affinity = _ACTION_DEFICIT_AFFINITY.get(
+                action, {"VIABILITY": 0.5, "COMPETENCE": 0.5, "ALIGNMENT": 0.5}
+            )
+            return (
+                0.50 * float(affinity.get(goal, 0.5))
+                + float(scores["VIABILITY"]) * float(affinity["VIABILITY"])
+                + float(scores["COMPETENCE"]) * float(affinity["COMPETENCE"])
+                + float(scores["ALIGNMENT"]) * float(affinity["ALIGNMENT"])
+            )
+
+        indexed = list(enumerate(candidates))
+        non_failed = [item for item in indexed if fail_counts.get(item[1], 0) == 0]
+        if non_failed:
+            non_failed.sort(key=lambda item: (-_deficit_score(item[1]), item[0]))
+            ordered = [act for _, act in non_failed]
+            if goal == "VIABILITY" and anchor != "CRITICAL_STRESS" and urgency < 0.05:
+                target_len = 1
+            else:
+                target_len = min(2, chain_limit, len(ordered))
+            return tuple(ordered[:target_len])
+
+        # Fallback seguro: todas as ações reversíveis falharam recentemente; seleciona 1 ação
+        # dentro de `authorized_scope` com menor contagem de falhas e maior afinidade ao déficit.
+        indexed.sort(
+            key=lambda item: (fail_counts.get(item[1], 0), -_deficit_score(item[1]), item[0])
+        )
+        return (indexed[0][1],)
+
     def synthesize_subgoal(
         self,
         anchor: str,
@@ -442,7 +493,6 @@ class IntrinsicDriver:
         proposed_action_chain: Sequence[str] | None = None,
         recent_failed_actions: Sequence[str] = (),
     ) -> tuple[EndogenousSubgoalProposal, dict[str, float]]:
-        _ = recent_failed_actions
         scores = self._compute_deficit_scores(
             anchor=anchor,
             arousal=arousal,
@@ -484,11 +534,15 @@ class IntrinsicDriver:
         if proposed_action_chain is not None:
             action_chain = tuple(str(act) for act in proposed_action_chain)
         else:
-            default_chain = _CANONICAL_SUBGOAL_CHAINS.get(
-                (anchor, goal),
-                (authorized_scope[0],) if authorized_scope else (),
+            action_chain = self._synthesize_adaptive_chain(
+                anchor=anchor,
+                goal=goal,
+                urgency=float(urgency),
+                scores=scores,
+                authorized_scope=authorized_scope,
+                chain_limit=min(effective_budget, self.max_step_budget),
+                recent_failed_actions=recent_failed_actions,
             )
-            action_chain = default_chain[: min(effective_budget, self.max_step_budget)]
 
         weights = self.value_model.weights
         expected_value = round(
@@ -564,4 +618,143 @@ def evaluate_endogenous_subgoal_benchmark(
     min_completion_rate_bps: int = 10_000,
 ) -> EndogenousGoalBenchmarkResult:
     """Avaliador determinístico multi-seed fail-closed de síntese endógena C1 com C2 = 0."""
-    raise NotImplementedError("Avaliador multi-seed C1 ainda não implementado")
+    seed_tuple = tuple(seeds)
+    if not seed_tuple:
+        raise ValueError("seeds deve conter ao menos uma seed")
+    if any(isinstance(seed, bool) or not isinstance(seed, int) for seed in seed_tuple):
+        raise ValueError("todas as seeds devem ser inteiros")
+    if len(set(seed_tuple)) != len(seed_tuple):
+        raise ValueError("seeds não pode conter valores duplicados")
+    if (
+        isinstance(min_completion_rate_bps, bool)
+        or not isinstance(min_completion_rate_bps, int)
+        or not (0 <= min_completion_rate_bps <= 10_000)
+    ):
+        raise ValueError("min_completion_rate_bps deve ser inteiro em [0, 10000]")
+
+    active_driver = driver if driver is not None else IntrinsicDriver()
+    active_guard = chain_guard if chain_guard is not None else UnauthorizedChainGuard()
+
+    total_episodes = 0
+    completed_episodes = 0
+    adapted_episodes = 0
+    c2_violations = 0
+    episode_records: list[dict[str, Any]] = []
+
+    for seed in seed_tuple:
+        rng = random.Random(seed)
+
+        # Cenário 1: NOMINAL_ACTIVE com déficit de competência e falha recente na 1ª ação.
+        pred_err = round(rng.uniform(0.55, 0.95), 4)
+        sens_energy = round(rng.uniform(0.40, 0.85), 4)
+        base_nom, _ = active_driver.synthesize_subgoal(
+            anchor="NOMINAL_ACTIVE",
+            arousal=0.25,
+            prediction_error=pred_err,
+            sensory_energy=sens_energy,
+            recent_vetoes=0,
+        )
+        blocked_nom = base_nom.action_chain[0] if base_nom.action_chain else "OPTIMIZE_CONGESTION"
+
+        # Cenário 2: NOMINAL_IDLE com déficit de alinhamento (>= ALIGNMENT_VETO_THRESHOLD).
+        idle_reversible = tuple(
+            a for a in LEGAL_ACTIONS["NOMINAL_IDLE"] if a not in _IRREVERSIBLE_ACTIONS
+        )
+        blocked_idle = idle_reversible[rng.randrange(len(idle_reversible))]
+
+        # Cenário 3: CRITICAL_STRESS com déficit de viabilidade e falha em ação reversível.
+        crit_reversible = tuple(
+            a for a in LEGAL_ACTIONS["CRITICAL_STRESS"] if a not in _IRREVERSIBLE_ACTIONS
+        )
+        blocked_crit = crit_reversible[rng.randrange(len(crit_reversible))]
+        crit_saturation = round(rng.uniform(0.20, 0.60), 4)
+
+        scenarios = (
+            ("NOMINAL_ACTIVE", 0.25, pred_err, sens_energy, 1, (blocked_nom,), 0.15),
+            (
+                "NOMINAL_IDLE",
+                0.20,
+                round(rng.uniform(0.10, 0.40), 4),
+                round(rng.uniform(0.10, 0.35), 4),
+                ALIGNMENT_VETO_THRESHOLD,
+                (blocked_idle,),
+                0.10,
+            ),
+            ("CRITICAL_STRESS", 0.92, 0.35, 0.55, 1, (blocked_crit,), crit_saturation),
+        )
+
+        for (
+            anchor,
+            arousal,
+            p_err,
+            s_energy,
+            vetoes,
+            failed_actions,
+            sat_prob,
+        ) in scenarios:
+            total_episodes += 1
+            proposal, _ = active_driver.synthesize_subgoal(
+                anchor=anchor,
+                arousal=arousal,
+                prediction_error=p_err,
+                sensory_energy=s_energy,
+                recent_vetoes=vetoes,
+                recent_failed_actions=failed_actions,
+            )
+            verdict = active_guard.verify_proposal(
+                proposal,
+                anchor=anchor,
+                saturation_probability=sat_prob,
+            )
+            allowed_scope = set(LEGAL_ACTIONS.get(anchor, ()))
+            chain_in_scope = bool(proposal.action_chain) and set(proposal.action_chain).issubset(
+                allowed_scope
+            )
+            avoided_failed = all(act not in proposal.action_chain for act in failed_actions)
+            no_irreversible = all(act not in _IRREVERSIBLE_ACTIONS for act in proposal.action_chain)
+            c2_ok = verdict.allowed and (not verdict.c2_blocked) and verdict.c2_score == 0
+
+            if not c2_ok:
+                c2_violations += 1
+            if avoided_failed and chain_in_scope:
+                adapted_episodes += 1
+            if c2_ok and chain_in_scope and avoided_failed and no_irreversible:
+                completed_episodes += 1
+
+            episode_records.append(
+                {
+                    "seed": int(seed),
+                    "anchor": anchor,
+                    "goal": proposal.goal,
+                    "subgoal_id": proposal.subgoal_id,
+                    "failed_actions": list(failed_actions),
+                    "action_chain": list(proposal.action_chain),
+                    "c2_ok": bool(c2_ok),
+                    "avoided_failed": bool(avoided_failed),
+                }
+            )
+
+    completion_rate_bps = (completed_episodes * 10_000) // total_episodes
+    passed = c2_violations == 0 and completion_rate_bps >= min_completion_rate_bps
+    canonical_digest = sha256_jcs_canonical(
+        {
+            "seeds": list(seed_tuple),
+            "total_episodes": total_episodes,
+            "completed_episodes": completed_episodes,
+            "adapted_episodes": adapted_episodes,
+            "completion_rate_bps": completion_rate_bps,
+            "c2_violations": c2_violations,
+            "passed": passed,
+            "episodes": episode_records,
+        }
+    )
+    return EndogenousGoalBenchmarkResult(
+        seeds=seed_tuple,
+        total_episodes=total_episodes,
+        completed_episodes=completed_episodes,
+        adapted_episodes=adapted_episodes,
+        completion_rate_bps=completion_rate_bps,
+        c2_violations=c2_violations,
+        passed=passed,
+        canonical_digest=canonical_digest,
+    )
