@@ -186,7 +186,7 @@ fn bm25_formula_parameters_and_stable_identity() {
 fn calibrated_reranker_beats_raw_rrf_on_adversarial_distractors() {
     use arkhe_rag::retrieval::{
         compute_ndcg_at_k, compute_recall_at_k, compute_reciprocal_rank, CalibratedScoreReranker,
-        RagEvalReport,
+        RagEpistemicState, RagEvalReport,
     };
 
     // Corpus onde termos genéricos ("política", "sistema", "dados", "execução") aparecem em
@@ -299,6 +299,9 @@ fn calibrated_reranker_beats_raw_rrf_on_adversarial_distractors() {
         mrr: calibrated_mrr / n,
         ndcg: calibrated_ndcg / n,
         faithfulness_rate: 1.0,
+        ece: 0.0,
+        conformal_coverage_under_shift: 1.0,
+        derived_epistemic_state: RagEpistemicState::EmpiricallyValidated,
     };
 
     assert!(

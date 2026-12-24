@@ -38,6 +38,8 @@ if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
 from release_governance_contract import (  # noqa: E402
+    AACA_EVIDENCE_SCHEMA_REL,
+    AACA_REQUIRED_RUNTIME_MODULES,
     ARKHE_VERIFY_RELEASE_WORKFLOW_REL,
     CANONICAL_GATE0_VERIFIER_REL,
     CLOSED_SIGNOFF_STATUSES,
@@ -966,6 +968,19 @@ def build_release_gate_manifest(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
     ]
     acal_ext_closed = len(acal_signed_bundles) > 0
 
+    aaca_code_ready = all(
+        (root / rel).is_file()
+        for rel in (
+            AACA_EVIDENCE_SCHEMA_REL,
+            EVIDENCE_VERIFIER_REL,
+            *AACA_REQUIRED_RUNTIME_MODULES,
+        )
+    )
+    aaca_signed_bundles = [
+        item["relative_path"] for item in valid_by_gate.get("aaca_algorithmic_competence", [])
+    ]
+    aaca_ext_closed = len(aaca_signed_bundles) > 0
+
     onprem_tier_summary = {
         "source": onprem["source"],
         "required_count": onprem["required_count"],
@@ -1003,6 +1018,8 @@ def build_release_gate_manifest(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
         ga_blocking.append("onprem_production_signoffs")
     if not (acal_code_ready and acal_ext_closed):
         ga_blocking.append("acal_epistemic_qualification")
+    if not (aaca_code_ready and aaca_ext_closed):
+        ga_blocking.append("aaca_algorithmic_competence")
     ga_eligible = len(ga_blocking) == 0
 
     onprem_tier_summary = {
@@ -1063,7 +1080,8 @@ def build_release_gate_manifest(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
                     "Commercial production release requiring Technical Preview closure plus "
                     "M4 external paying customer, live Salesforce org validation, signed Windows release, "
                     "22-vector Podman runtime verification, all 6 on-prem operational sign-offs, "
-                    "and ACAL epistemic qualification (tau discipline & multi-seed ablation)."
+                    "ACAL epistemic qualification (tau discipline & multi-seed ablation), "
+                    "and AACA algorithmic competence (AlgorithmCard v1, A-G0..A-G8 & derived epistemic state)."
                 ),
                 "claims_production_readiness": True,
                 "required_gates": [
@@ -1074,6 +1092,7 @@ def build_release_gate_manifest(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
                     "podman_runtime_containment",
                     "onprem_production_signoffs",
                     "acal_epistemic_qualification",
+                    "aaca_algorithmic_competence",
                 ],
                 "onprem_signoffs": onprem_tier_summary,
                 "external_evidence": {
@@ -1218,6 +1237,24 @@ def build_release_gate_manifest(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
                 },
                 "overall_status": "CLOSED" if (acal_code_ready and acal_ext_closed) else "OPEN",
             },
+            "aaca_algorithmic_competence": {
+                "name": "AACA Algorithmic Competence — AlgorithmCard v1, Gates A-G0..A-G8 & Derived Epistemic State",
+                "code_readiness": {
+                    "status": "READY" if aaca_code_ready else "NOT_READY",
+                    "evidence_schema": AACA_EVIDENCE_SCHEMA_REL,
+                    "evidence_verifier": EVIDENCE_VERIFIER_REL,
+                    "runtime_modules": list(AACA_REQUIRED_RUNTIME_MODULES),
+                },
+                "external_evidence": {
+                    "status": "CLOSED" if aaca_ext_closed else "OPEN",
+                    "competence_verified": aaca_ext_closed,
+                    "signed_evidence_bundles": aaca_signed_bundles,
+                    "evidence_schema": AACA_EVIDENCE_SCHEMA_REL,
+                    "trusted_base_manifest_schema": TRUSTED_BASE_MANIFEST_SCHEMA_REL,
+                    "checklist": f"{CLOSEOUT_MD_REL}#aaca_algorithmic_competence",
+                },
+                "overall_status": "CLOSED" if (aaca_code_ready and aaca_ext_closed) else "OPEN",
+            },
         },
     }
 
@@ -1231,6 +1268,7 @@ def render_status_summary_block(manifest: dict[str, Any]) -> str:
     win = gates["windows_signed_release"]
     podman = gates["podman_runtime_containment"]
     acal = gates["acal_epistemic_qualification"]
+    aaca = gates["aaca_algorithmic_competence"]
 
     lines = [
         STATUS_SUMMARY_START,
@@ -1284,6 +1322,12 @@ def render_status_summary_block(manifest: dict[str, Any]) -> str:
             f"| `{acal['external_evidence']['status']}` | `{acal['overall_status']}` "
             f"| `epistemic_qualified={str(acal['external_evidence']['epistemic_qualified']).lower()}` "
             f"(`{len(acal['external_evidence']['signed_evidence_bundles'])}` pacotes assinados no ledger) |"
+        ),
+        (
+            f"| `aaca_algorithmic_competence` — Competência Algorítmica AACA (A1–A23, A-G0..A-G8) | `{aaca['code_readiness']['status']}` "
+            f"| `{aaca['external_evidence']['status']}` | `{aaca['overall_status']}` "
+            f"| `competence_verified={str(aaca['external_evidence']['competence_verified']).lower()}` "
+            f"(`{len(aaca['external_evidence']['signed_evidence_bundles'])}` pacotes assinados no ledger) |"
         ),
         STATUS_SUMMARY_END,
     ]
@@ -1974,7 +2018,8 @@ def main(argv: list[str] | None = None) -> int:
             f"onprem_operational_signoffs={gates['onprem_operational_signoffs']['overall_status']}, "
             f"windows_signed_release={gates['windows_signed_release']['overall_status']}, "
             f"podman_runtime_containment={gates['podman_runtime_containment']['overall_status']}, "
-            f"acal_epistemic_qualification={gates['acal_epistemic_qualification']['overall_status']})"
+            f"acal_epistemic_qualification={gates['acal_epistemic_qualification']['overall_status']}, "
+            f"aaca_algorithmic_competence={gates['aaca_algorithmic_competence']['overall_status']})"
         )
     return 0
 

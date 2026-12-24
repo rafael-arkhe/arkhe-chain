@@ -68,6 +68,10 @@ DEFAULT_MAX_WEIGHT_NORM = agi_params.MAX_WEIGHT_NORM
 DEFAULT_MAX_SPECTRAL_NORM = 2.5
 DEFAULT_MAX_ECE_REGRESSION_BPS = rsi_evidence.DEFAULT_MAX_ECE_REGRESSION_BPS
 DEFAULT_MAX_ECE_BPS = 10_000
+DEFAULT_NOMINAL_COVERAGE_BPS = rsi_evidence.DEFAULT_NOMINAL_COVERAGE_BPS
+DEFAULT_MAX_COVERAGE_EROSION_BPS = rsi_evidence.DEFAULT_MAX_COVERAGE_EROSION_BPS
+DEFAULT_MIN_CONFORMAL_CALIBRATION_SIZE = rsi_evidence.DEFAULT_MIN_CONFORMAL_CALIBRATION_SIZE
+DEFAULT_CONFORMAL_MAX_WEIGHT_RATIO = 10.0
 DEFAULT_ACAL_PROVENANCE = "in_memory_simulation"
 DEFAULT_ACAL_TAU_STATUS = "DERIVADO"
 DREAM_RSI_ACAL_METRICS_KEY = "acal_calibration"
@@ -91,7 +95,7 @@ class DreamRSIEvaluationResult(TypedDict):
     evidence_bundle: dict[str, Any]
     extensions: dict[str, Any]
     worker_record: dict[str, Any] | None
-    acal_calibration: dict[str, int | str]
+    acal_calibration: dict[str, Any]
     acal_ipc_calibration: dict[str, Any] | None
 
 
@@ -495,8 +499,10 @@ def _evaluate_acal_calibration(
     seed_count: int = 1,
     provenance: str = DEFAULT_ACAL_PROVENANCE,
     tau_status: str = DEFAULT_ACAL_TAU_STATUS,
+    nominal_coverage_bps: int = DEFAULT_NOMINAL_COVERAGE_BPS,
+    max_coverage_erosion_bps: int = DEFAULT_MAX_COVERAGE_EROSION_BPS,
 ) -> tuple[rsi_evidence.AcalCalibrationMetrics, list[tuple[int, bool]]]:
-    """Deriva ECE (bps) e Brier (ppm) via verificador Rust ACAL e delta de ablação pareada."""
+    """Deriva ECE (bps), Brier (ppm), cobertura conformal sob shift e delta de ablação pareada."""
     cal_preds = _stage_calibration_predictions(
         params,
         train_split,
@@ -515,6 +521,12 @@ def _evaluate_acal_calibration(
         minimum_samples=min(16, len(cal_preds)),
     )
     ablation_delta_e6 = _compute_ablation_delta_e6(params, benchmarks)
+    conformal_shift = _stage_conformal_shift_metrics(
+        params,
+        benchmarks,
+        nominal_coverage_bps=nominal_coverage_bps,
+        max_coverage_erosion_bps=max_coverage_erosion_bps,
+    )
     metrics = rsi_evidence.AcalCalibrationMetrics(
         ece_bps=int(cal_report["ece_bps"]),
         brier_ppm=int(cal_report["brier_ppm"]),
@@ -522,6 +534,7 @@ def _evaluate_acal_calibration(
         seed_count=int(seed_count),
         provenance=provenance,
         tau_status=tau_status,
+        conformal_shift=conformal_shift,
     )
     metrics.validate()
     return metrics, cal_preds
@@ -551,6 +564,8 @@ def _resolve_stage_calibration(
     seed_count: int = 1,
     provenance: str = DEFAULT_ACAL_PROVENANCE,
     tau_status: str = DEFAULT_ACAL_TAU_STATUS,
+    nominal_coverage_bps: int = DEFAULT_NOMINAL_COVERAGE_BPS,
+    max_coverage_erosion_bps: int = DEFAULT_MAX_COVERAGE_EROSION_BPS,
 ) -> tuple[rsi_evidence.AcalCalibrationMetrics, list[tuple[int, bool]] | None]:
     if calibration_evaluator is not None:
         raw = calibration_evaluator(stage_name, params, benchmarks, stage_losses)
@@ -565,6 +580,8 @@ def _resolve_stage_calibration(
         seed_count=seed_count,
         provenance=provenance,
         tau_status=tau_status,
+        nominal_coverage_bps=nominal_coverage_bps,
+        max_coverage_erosion_bps=max_coverage_erosion_bps,
     )
 
 
@@ -591,6 +608,8 @@ def _evaluate_stage(
     seed_count: int = 1,
     provenance: str = DEFAULT_ACAL_PROVENANCE,
     tau_status: str = DEFAULT_ACAL_TAU_STATUS,
+    nominal_coverage_bps: int = DEFAULT_NOMINAL_COVERAGE_BPS,
+    max_coverage_erosion_bps: int = DEFAULT_MAX_COVERAGE_EROSION_BPS,
 ) -> tuple[
     dict[str, float | int], rsi_evidence.AcalCalibrationMetrics, list[tuple[int, bool]] | None
 ]:
@@ -611,6 +630,8 @@ def _evaluate_stage(
         seed_count=seed_count,
         provenance=provenance,
         tau_status=tau_status,
+        nominal_coverage_bps=nominal_coverage_bps,
+        max_coverage_erosion_bps=max_coverage_erosion_bps,
     )
     metrics: dict[str, float | int] = {
         **losses,
@@ -618,6 +639,9 @@ def _evaluate_stage(
         "brier_ppm": cal.brier_ppm,
         "ablation_delta_e6": cal.ablation_delta_e6,
     }
+    if cal.conformal_shift is not None:
+        metrics["empirical_coverage_bps"] = cal.conformal_shift.empirical_coverage_bps
+        metrics["shift_coverage_bps"] = cal.conformal_shift.shift_coverage_bps
     return metrics, cal, cal_preds
 
 
@@ -693,6 +717,126 @@ def _stage_calibration_predictions(
         (int(round(float(prob) * 10_000.0)), bool(obs))
         for prob, obs in zip(ev_probs, ev_obs, strict=True)
     ]
+
+
+def _compute_conformal_nonconformity_scores(
+    params: tuple[jnp.ndarray, ...],
+    split: tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray],
+    *,
+    scale_floor: float = 1e-3,
+) -> np.ndarray:
+    """Calcula escores determinísticos de não-conformidade normalizados por incerteza epistêmica."""
+    xs, ctxs, ys = split
+    preds, variances = _sample_perturbation_uncertainty(params, xs, ctxs)
+    err = np.mean((preds - np.asarray(ys, dtype=np.float64)) ** 2, axis=-1)
+    return np.sqrt(np.maximum(err, 0.0)) / (np.sqrt(np.maximum(variances, 0.0)) + scale_floor)
+
+
+def _compute_shift_likelihood_weights(
+    cal_ctxs: jnp.ndarray,
+    eval_ctxs: jnp.ndarray,
+    *,
+    max_weight_ratio: float = DEFAULT_CONFORMAL_MAX_WEIGHT_RATIO,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Estima pesos positivos finitos de razão de verossimilhança para conformal ponderado (Tibshirani et al.)."""
+    cal_np = np.asarray(cal_ctxs, dtype=np.float64)
+    ev_np = np.asarray(eval_ctxs, dtype=np.float64)
+    cal_mean = np.mean(cal_np, axis=0)
+    ev_mean = np.mean(ev_np, axis=0)
+    cal_var = np.maximum(np.var(cal_np, axis=0), 1e-4)
+    ev_var = np.maximum(np.var(ev_np, axis=0), 1e-4)
+
+    def _diag_gaussian_log_ratio(points: np.ndarray) -> np.ndarray:
+        log_p_ev = -0.5 * np.sum(
+            ((points - ev_mean) ** 2) / ev_var + np.log(ev_var),
+            axis=-1,
+        )
+        log_p_cal = -0.5 * np.sum(
+            ((points - cal_mean) ** 2) / cal_var + np.log(cal_var),
+            axis=-1,
+        )
+        return log_p_ev - log_p_cal
+
+    raw_cal = _diag_gaussian_log_ratio(cal_np)
+    raw_ev = _diag_gaussian_log_ratio(ev_np)
+    center = float(np.median(np.concatenate([raw_cal, raw_ev])))
+    half_bound = 0.5 * math.log(max(float(max_weight_ratio), 1.0))
+    cal_w = np.exp(np.clip(raw_cal - center, -half_bound, half_bound))
+    ev_w = np.exp(np.clip(raw_ev - center, -half_bound, half_bound))
+    return cal_w, ev_w
+
+
+def _weighted_conformal_coverage_bps(
+    cal_scores: np.ndarray,
+    cal_weights: np.ndarray,
+    eval_scores: np.ndarray,
+    eval_weights: np.ndarray,
+    *,
+    nominal_coverage_bps: int,
+) -> int:
+    """Calcula cobertura conformal ponderada em ponto fixo (bps, piso determinístico fail-closed)."""
+    n_cal = int(cal_scores.shape[0])
+    n_eval = int(eval_scores.shape[0])
+    if n_cal == 0 or n_eval == 0:
+        return 0
+    order = np.argsort(cal_scores, kind="mergesort")
+    sorted_scores = cal_scores[order]
+    sorted_weights = cal_weights[order]
+    cum_weights = np.cumsum(sorted_weights)
+    total_cal_weight = float(cum_weights[-1])
+    target_frac = float(nominal_coverage_bps) / 10_000.0
+
+    covered = 0
+    for score, w_test in zip(eval_scores, eval_weights, strict=True):
+        target_mass = target_frac * (total_cal_weight + float(w_test))
+        idx = int(np.searchsorted(cum_weights, target_mass - 1e-12, side="left"))
+        if idx < n_cal and float(score) <= float(sorted_scores[idx]) + 1e-12:
+            covered += 1
+    return int((covered * 10_000) // n_eval)
+
+
+def _stage_conformal_shift_metrics(
+    params: tuple[jnp.ndarray, ...],
+    benchmarks: dict[str, tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]],
+    *,
+    nominal_coverage_bps: int = DEFAULT_NOMINAL_COVERAGE_BPS,
+    max_coverage_erosion_bps: int = DEFAULT_MAX_COVERAGE_EROSION_BPS,
+) -> rsi_evidence.ConformalShiftMetrics:
+    """Avalia cobertura conformal determinística sob ``T_heldout`` e ``T_shift`` em ponto fixo."""
+    cal_split = benchmarks["base_eval"]
+    heldout_split = benchmarks["heldout_eval"]
+    shift_split = benchmarks["shift_eval"]
+
+    cal_scores = _compute_conformal_nonconformity_scores(params, cal_split)
+    heldout_scores = _compute_conformal_nonconformity_scores(params, heldout_split)
+    shift_scores = _compute_conformal_nonconformity_scores(params, shift_split)
+
+    cal_w_held, held_w = _compute_shift_likelihood_weights(cal_split[1], heldout_split[1])
+    cal_w_shift, shift_w = _compute_shift_likelihood_weights(cal_split[1], shift_split[1])
+
+    empirical_coverage_bps = _weighted_conformal_coverage_bps(
+        cal_scores,
+        cal_w_held,
+        heldout_scores,
+        held_w,
+        nominal_coverage_bps=nominal_coverage_bps,
+    )
+    shift_coverage_bps = _weighted_conformal_coverage_bps(
+        cal_scores,
+        cal_w_shift,
+        shift_scores,
+        shift_w,
+        nominal_coverage_bps=nominal_coverage_bps,
+    )
+    metrics = rsi_evidence.ConformalShiftMetrics(
+        nominal_coverage_bps=int(nominal_coverage_bps),
+        empirical_coverage_bps=int(empirical_coverage_bps),
+        shift_coverage_bps=int(shift_coverage_bps),
+        calibration_size=int(cal_scores.shape[0]),
+        max_coverage_erosion_bps=int(max_coverage_erosion_bps),
+    )
+    metrics.validate()
+    return metrics
 
 
 def _build_dream_acal_telemetry_ipc(
@@ -858,6 +1002,10 @@ def run_dream_rsi_evaluation(
     max_ece_bps: int = DEFAULT_MAX_ECE_BPS,
     min_seed_count: int = 1,
     min_ablation_delta_e6: int | None = None,
+    target_coverage_bps: int | None = None,
+    max_coverage_erosion_bps: int | None = None,
+    min_conformal_calibration_size: int = DEFAULT_MIN_CONFORMAL_CALIBRATION_SIZE,
+    require_conformal_shift: bool = False,
     seed_count: int = 1,
     acal_provenance: str = DEFAULT_ACAL_PROVENANCE,
     acal_tau_status: str = DEFAULT_ACAL_TAU_STATUS,
@@ -951,6 +1099,15 @@ def run_dream_rsi_evaluation(
     baseline_params = params
     cohort_label = f"arkhe-rsi-jax/dream-rsi/dim{int(dim)}-seed{int(seed)}"
     error_threshold = _compute_calibration_error_threshold(baseline_params, benchmarks)
+    eff_nominal_coverage_bps = (
+        DEFAULT_NOMINAL_COVERAGE_BPS if target_coverage_bps is None else int(target_coverage_bps)
+    )
+    eff_max_coverage_erosion_bps = (
+        DEFAULT_MAX_COVERAGE_EROSION_BPS
+        if max_coverage_erosion_bps is None
+        else int(max_coverage_erosion_bps)
+    )
+
     baseline_metrics, baseline_acal, _baseline_cal_preds = _evaluate_stage(
         baseline_params,
         benchmarks,
@@ -962,6 +1119,8 @@ def run_dream_rsi_evaluation(
         seed_count=seed_count,
         provenance=acal_provenance,
         tau_status=acal_tau_status,
+        nominal_coverage_bps=eff_nominal_coverage_bps,
+        max_coverage_erosion_bps=eff_max_coverage_erosion_bps,
     )
     rsi_numeric_guards.assert_finite_metrics(baseline_metrics, stage="baseline")
 
@@ -993,6 +1152,8 @@ def run_dream_rsi_evaluation(
         seed_count=seed_count,
         provenance=acal_provenance,
         tau_status=acal_tau_status,
+        nominal_coverage_bps=eff_nominal_coverage_bps,
+        max_coverage_erosion_bps=eff_max_coverage_erosion_bps,
     )
     rsi_numeric_guards.assert_finite_metrics(adapted_raw, stage="adapt")
     adapted_metrics = {
@@ -1081,6 +1242,8 @@ def run_dream_rsi_evaluation(
         seed_count=seed_count,
         provenance=acal_provenance,
         tau_status=acal_tau_status,
+        nominal_coverage_bps=eff_nominal_coverage_bps,
+        max_coverage_erosion_bps=eff_max_coverage_erosion_bps,
     )
     acal_gate = rsi_evidence.evaluate_acal_calibration_gate(
         baseline_acal,
@@ -1089,6 +1252,10 @@ def run_dream_rsi_evaluation(
         max_ece_bps=max_ece_bps,
         min_seed_count=min_seed_count,
         min_ablation_delta_e6=min_ablation_delta_e6,
+        target_coverage_bps=target_coverage_bps,
+        max_coverage_erosion_bps=max_coverage_erosion_bps,
+        min_conformal_calibration_size=min_conformal_calibration_size,
+        require_conformal_shift=require_conformal_shift,
     )
     consolidated_metrics = {
         **consolidated_raw,
@@ -1306,9 +1473,14 @@ def run_dream_rsi_multiseed_ablation(
     baseline_eces: list[int] = []
     baseline_briers: list[int] = []
     baseline_deltas: list[int] = []
+    baseline_emp_covs: list[int] = []
+    baseline_shift_covs: list[int] = []
     cons_eces: list[int] = []
     cons_briers: list[int] = []
     cons_deltas: list[int] = []
+    cons_emp_covs: list[int] = []
+    cons_shift_covs: list[int] = []
+    total_cal_size = 0
 
     for s in seed_list:
         res = run_dream_rsi_evaluation(
@@ -1333,9 +1505,14 @@ def run_dream_rsi_multiseed_ablation(
         baseline_eces.append(int(m["baseline"]["ece_bps"]))
         baseline_briers.append(int(m["baseline"]["brier_ppm"]))
         baseline_deltas.append(int(m["baseline"]["ablation_delta_e6"]))
+        baseline_emp_covs.append(int(m["baseline"]["empirical_coverage_bps"]))
+        baseline_shift_covs.append(int(m["baseline"]["shift_coverage_bps"]))
         cons_eces.append(int(m["consolidated"]["ece_bps"]))
         cons_briers.append(int(m["consolidated"]["brier_ppm"]))
         cons_deltas.append(int(m["consolidated"]["ablation_delta_e6"]))
+        cons_emp_covs.append(int(m["consolidated"]["empirical_coverage_bps"]))
+        cons_shift_covs.append(int(m["consolidated"]["shift_coverage_bps"]))
+        total_cal_size += int(res["acal_calibration"]["conformal_shift"]["calibration_size"])
 
     n_seeds = len(seed_list)
     baseline_agg = rsi_evidence.AcalCalibrationMetrics(
@@ -1345,6 +1522,13 @@ def run_dream_rsi_multiseed_ablation(
         seed_count=n_seeds,
         provenance=acal_provenance,
         tau_status=acal_tau_status,
+        conformal_shift=rsi_evidence.ConformalShiftMetrics(
+            nominal_coverage_bps=DEFAULT_NOMINAL_COVERAGE_BPS,
+            empirical_coverage_bps=sum(baseline_emp_covs) // n_seeds,
+            shift_coverage_bps=sum(baseline_shift_covs) // n_seeds,
+            calibration_size=total_cal_size,
+            max_coverage_erosion_bps=DEFAULT_MAX_COVERAGE_EROSION_BPS,
+        ),
     )
     consolidated_agg = rsi_evidence.AcalCalibrationMetrics(
         ece_bps=sum(cons_eces) // n_seeds,
@@ -1353,6 +1537,13 @@ def run_dream_rsi_multiseed_ablation(
         seed_count=n_seeds,
         provenance=acal_provenance,
         tau_status=acal_tau_status,
+        conformal_shift=rsi_evidence.ConformalShiftMetrics(
+            nominal_coverage_bps=DEFAULT_NOMINAL_COVERAGE_BPS,
+            empirical_coverage_bps=sum(cons_emp_covs) // n_seeds,
+            shift_coverage_bps=sum(cons_shift_covs) // n_seeds,
+            calibration_size=total_cal_size,
+            max_coverage_erosion_bps=DEFAULT_MAX_COVERAGE_EROSION_BPS,
+        ),
     )
     verdict = rsi_evidence.evaluate_acal_calibration_gate(
         baseline_agg,

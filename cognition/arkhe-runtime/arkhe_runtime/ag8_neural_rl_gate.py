@@ -17,12 +17,25 @@ Ancora os invariantes transversais da Arquitetura de Competência Algorítmica (
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import re
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from enum import Enum
 from typing import Protocol, runtime_checkable
+
+from arkhe_runtime.aaca_formal_bridge import (
+    AacaEpistemicState,
+    AacaFormalBridge,
+    AacaFormalBridgeError,
+    AacaFormalCertificate,
+    AacaLeanVerdictCode,
+    AacaPromotionStatus,
+    RobustModelPromotionRequest,
+    RobustModelPromotionVerdict,
+    VanillaGapReport,
+)
 
 AG8_SCHEMA_VERSION = "arkhe.aaca.ag8-neural-rl-gate.v1"
 AG8_GATE_ID = "A-G8"
@@ -103,6 +116,7 @@ class Ag8GateStatus(str, Enum):
     REJECTED_RNN_MEMORY_RETENTION_FAILURE = "REJECTED_RNN_MEMORY_RETENTION_FAILURE"
     REJECTED_UNVERIFIED_POLICY = "REJECTED_UNVERIFIED_POLICY"
     REJECTED_UNLABELED_CLAIM = "REJECTED_UNLABELED_CLAIM"
+    REJECTED_UNVERIFIED_FORMAL_PROOF_REF = "REJECTED_UNVERIFIED_FORMAL_PROOF_REF"
 
 
 def _coerce_decimal(value: Decimal | int | str, *, field_name: str) -> Decimal:
@@ -427,6 +441,7 @@ class Ag8ModelSubmission:
     rl_verification: RlPolicyVerification | None = None
     claimed_epistemic_state: Ag8EpistemicState | None = None
     inferred_from_gate: str | None = None
+    formal_certificate: AacaFormalCertificate | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.algorithm_id, Ag8AlgorithmId):
@@ -456,6 +471,14 @@ class Ag8ModelSubmission:
                 "claimed_epistemic_state deve ser uma instância de Ag8EpistemicState.",
                 reason="invalid_claimed_epistemic_state",
             )
+        if self.formal_certificate is not None and not isinstance(
+            self.formal_certificate,
+            AacaFormalCertificate,
+        ):
+            raise Ag8GateError(
+                "formal_certificate deve ser uma instância de AacaFormalCertificate.",
+                reason="invalid_formal_certificate",
+            )
         object.__setattr__(self, "model_id", clean_model_id)
 
     @property
@@ -482,6 +505,37 @@ class Ag8GateVerdict:
     decision_digest_sha256: str
     gate_id: str = AG8_GATE_ID
     schema_version: str = AG8_SCHEMA_VERSION
+
+
+@runtime_checkable
+class Ag8FormalProofVerifier(Protocol):
+    """Protocolo de verificação estruturada de prova formal para o gate `A-G8`.
+
+    Compatível com `AacaFormalBridge` (`compute_formal_cert_digest`,
+    `validate_formal_certificate` e `evaluate_robust_model_promotion`).
+    """
+
+    def compute_formal_cert_digest(self, cert: AacaFormalCertificate) -> str:
+        """Calcula o digest SHA-256 canônico (domínio separado) do certificado formal."""
+        ...
+
+    def validate_formal_certificate(
+        self,
+        cert: AacaFormalCertificate,
+        *,
+        has_vanilla_gap: bool = True,
+    ) -> AacaLeanVerdictCode:
+        """Valida o certificado formal contra as invariantes Lean 4."""
+        ...
+
+    def evaluate_robust_model_promotion(
+        self,
+        request: RobustModelPromotionRequest,
+        *,
+        raise_on_reject: bool = False,
+    ) -> RobustModelPromotionVerdict:
+        """Avalia a promoção do certificado formal em modo fail-closed."""
+        ...
 
 
 @runtime_checkable
@@ -538,9 +592,12 @@ def _has_valid_scope(
     return _is_valid_sha256_hex(artifact_hash)
 
 
-def _has_non_empty_formal_proof_ref(formal_proof_ref: str | None) -> bool:
-    """Retorna True se houver referência não vazia a prova formal."""
-    return isinstance(formal_proof_ref, str) and bool(formal_proof_ref.strip())
+def _is_non_zero_sha256_hex(value: str | None) -> bool:
+    """Retorna True se `value` for um digest SHA-256 hexadecimal canônico e não nulo."""
+    if not isinstance(value, str):
+        return False
+    normalized = value.strip().lower()
+    return bool(_SHA256_HEX_RE.fullmatch(normalized)) and normalized != "0" * 64
 
 
 class Ag8NeuralRlGate:
@@ -567,6 +624,7 @@ class Ag8NeuralRlGate:
         min_rnn_sequence_length: int = DEFAULT_MIN_RNN_SEQUENCE_LENGTH,
         min_rnn_retention_accuracy: Decimal = DEFAULT_MIN_RNN_RETENTION_ACCURACY,
         min_rl_probabilistic_safety: Decimal = DEFAULT_MIN_RL_PROBABILISTIC_SAFETY,
+        formal_proof_verifier: Ag8FormalProofVerifier | None = None,
     ) -> None:
         tol = _coerce_decimal(vanilla_gap_tolerance, field_name="vanilla_gap_tolerance")
         if tol < Decimal("0"):
@@ -598,10 +656,20 @@ class Ag8NeuralRlGate:
                 reason="out_of_range_min_rl_probabilistic_safety",
             )
 
+        verifier: Ag8FormalProofVerifier = (
+            AacaFormalBridge() if formal_proof_verifier is None else formal_proof_verifier
+        )
+        if not isinstance(verifier, Ag8FormalProofVerifier):
+            raise Ag8GateError(
+                "formal_proof_verifier deve implementar o protocolo Ag8FormalProofVerifier.",
+                reason="invalid_formal_proof_verifier",
+            )
+
         self.vanilla_gap_tolerance = tol
         self.min_rnn_sequence_length = min_rnn_sequence_length
         self.min_rnn_retention_accuracy = rnn_acc
         self.min_rl_probabilistic_safety = rl_prob
+        self.formal_proof_verifier = verifier
 
     def _build_verdict(
         self,
@@ -640,15 +708,107 @@ class Ag8NeuralRlGate:
 
     def _invariants_for(self, submission: Ag8ModelSubmission) -> tuple[str, ...]:
         invariants: list[str] = ["AACA-I9", "AACA-I12", "SEAM-S2"]
+        if submission.is_robust_model or submission.algorithm_id is Ag8AlgorithmId.A20_CNN:
+            invariants.append("AACA-I5")
         if submission.algorithm_id is Ag8AlgorithmId.A23_DEEP_RL:
             invariants.append("AACA-I7")
         else:
             invariants.append("AACA-I6")
-            if submission.algorithm_id is Ag8AlgorithmId.A20_CNN or submission.is_robust_model:
-                invariants.append("AACA-I5")
             if submission.algorithm_id is Ag8AlgorithmId.A21_RNN:
                 invariants.append("A21-RNN-LONG-MEMORY")
         return tuple(invariants)
+
+    def _verify_formal_proof(
+        self,
+        submission: Ag8ModelSubmission,
+        formal_proof_ref: str | None,
+    ) -> tuple[bool, tuple[str, ...], str]:
+        """Valida `formal_proof_ref` (SHA-256 não nulo) e `formal_certificate` via `Ag8FormalProofVerifier`."""
+        if not _is_non_zero_sha256_hex(formal_proof_ref):
+            return (
+                False,
+                ("REJECTED_UNVERIFIED_FORMAL_PROOF_REF", "AACA-I9", "invalid_formal_proof_digest"),
+                "formal_proof_ref deve ser um digest SHA-256 hexadecimal não nulo de 64 caracteres.",
+            )
+        assert formal_proof_ref is not None
+        normalized_ref = formal_proof_ref.strip().lower()
+
+        if submission.formal_certificate is None:
+            return (
+                False,
+                ("REJECTED_UNVERIFIED_FORMAL_PROOF_REF", "AACA-I9", "missing_formal_certificate"),
+                "Promoção FORMALLY_VERIFIED exige formal_certificate validado via Ag8FormalProofVerifier.",
+            )
+
+        requires_vanilla_gap = (
+            submission.is_robust_model or submission.algorithm_id is Ag8AlgorithmId.A20_CNN
+        )
+        bridge_gap_report: VanillaGapReport | None = None
+        if submission.vanilla_gap_report is not None:
+            gap = submission.vanilla_gap_report
+            bridge_gap_report = VanillaGapReport(
+                clean_metric=float(gap.vanilla_clean_accuracy),
+                robust_metric=float(gap.robust_clean_accuracy),
+                vanilla_gap=float(gap.vanilla_gap),
+                verified_formal_cert_digest=normalized_ref,
+            )
+
+        promo_request = RobustModelPromotionRequest(
+            model_id=submission.model_id,
+            is_robust_model=requires_vanilla_gap,
+            vanilla_gap_report=bridge_gap_report,
+            formal_certificate=submission.formal_certificate,
+            claimed_epistemic_state=AacaEpistemicState.FORMALLY_VERIFIED,
+        )
+
+        try:
+            promo_verdict = self.formal_proof_verifier.evaluate_robust_model_promotion(
+                promo_request,
+                raise_on_reject=False,
+            )
+        except (AacaFormalBridgeError, Ag8GateError, ValueError, TypeError) as exc:
+            return (
+                False,
+                ("REJECTED_UNVERIFIED_FORMAL_PROOF_REF", "AACA-I9", "formal_verifier_error"),
+                f"Falha ao validar certificado formal via Ag8FormalProofVerifier: {exc}",
+            )
+
+        if (
+            not promo_verdict.approved
+            or promo_verdict.status is not AacaPromotionStatus.APPROVED
+            or promo_verdict.lean_verdict_code is not AacaLeanVerdictCode.OK
+            or promo_verdict.epistemic_state is not AacaEpistemicState.FORMALLY_VERIFIED
+        ):
+            return (
+                False,
+                (
+                    "REJECTED_UNVERIFIED_FORMAL_PROOF_REF",
+                    "AACA-I9",
+                    promo_verdict.status.value,
+                    promo_verdict.lean_verdict_code.name,
+                ),
+                (
+                    "Certificado formal rejeitado pelo Ag8FormalProofVerifier "
+                    f"({promo_verdict.status.value}, {promo_verdict.lean_verdict_code.name})."
+                ),
+            )
+
+        verified_digest = promo_verdict.verified_formal_cert_digest
+        if not _is_non_zero_sha256_hex(verified_digest) or not hmac.compare_digest(
+            verified_digest.strip().lower(),
+            normalized_ref,
+        ):
+            return (
+                False,
+                (
+                    "REJECTED_UNVERIFIED_FORMAL_PROOF_REF",
+                    "AACA-I9",
+                    "formal_cert_digest_mismatch",
+                ),
+                "formal_proof_ref não corresponde ao digest SHA-256 do certificado formal validado.",
+            )
+
+        return True, (), ""
 
     def _validate_neural_artifact(
         self,
@@ -856,21 +1016,37 @@ class Ag8NeuralRlGate:
                     ),
                     artifact_hash=rl.artifact_hash,
                 )
+            if rl.formal_proof_ref is not None:
+                proof_ok, proof_reasons, proof_detail = self._verify_formal_proof(
+                    submission,
+                    rl.formal_proof_ref,
+                )
+                if not proof_ok:
+                    return self._build_verdict(
+                        submission,
+                        admitted=False,
+                        status=Ag8GateStatus.REJECTED_UNVERIFIED_FORMAL_PROOF_REF,
+                        invariants_checked=invariants_checked,
+                        derived_epistemic_state=Ag8EpistemicState.REJECTED,
+                        reason_codes=tuple(dict.fromkeys((*proof_reasons, "AACA-I7"))),
+                        detail=proof_detail,
+                        artifact_hash=rl.artifact_hash,
+                    )
             derived_state = Ag8EpistemicState.PROBABILISTICALLY_VERIFIED
         else:
-            if not _has_non_empty_formal_proof_ref(rl.formal_proof_ref):
+            proof_ok, proof_reasons, proof_detail = self._verify_formal_proof(
+                submission,
+                rl.formal_proof_ref,
+            )
+            if not proof_ok:
                 return self._build_verdict(
                     submission,
                     admitted=False,
-                    status=Ag8GateStatus.REJECTED_UNVERIFIED_POLICY,
+                    status=Ag8GateStatus.REJECTED_UNVERIFIED_FORMAL_PROOF_REF,
                     invariants_checked=invariants_checked,
                     derived_epistemic_state=Ag8EpistemicState.REJECTED,
-                    reason_codes=(
-                        "REJECTED_UNVERIFIED_POLICY",
-                        "AACA-I7",
-                        "missing_formal_proof_ref",
-                    ),
-                    detail="Verificação formal de política RL exige formal_proof_ref.",
+                    reason_codes=tuple(dict.fromkeys((*proof_reasons, "AACA-I7"))),
+                    detail=proof_detail,
                     artifact_hash=rl.artifact_hash,
                 )
             derived_state = Ag8EpistemicState.FORMALLY_VERIFIED
@@ -926,18 +1102,20 @@ class Ag8NeuralRlGate:
                 ),
             )
 
-        # A23 (Deep RL — F7)
-        if submission.algorithm_id is Ag8AlgorithmId.A23_DEEP_RL:
-            return self._evaluate_deep_rl(submission, invariants_checked)
-
-        # AACA-I5 (A20 CNN / qualquer modelo robusto): vanilla_gap obrigatório
-        if submission.is_robust_model:
+        # AACA-I5 (A20 CNN ou qualquer modelo robusto, incluindo A23 Deep RL): vanilla_gap obrigatório
+        if submission.is_robust_model or submission.algorithm_id is Ag8AlgorithmId.A20_CNN:
             gap_report = submission.vanilla_gap_report
             if gap_report is None or not gap_report.explicitly_reported:
                 reasons = ["REJECTED_HIDDEN_ROBUSTNESS_COST", "AACA-I5"]
-                if (
-                    submission.clean_accuracy is not None
-                    and submission.verification_artifact is None
+                if submission.clean_accuracy is not None and (
+                    (
+                        submission.algorithm_id is Ag8AlgorithmId.A23_DEEP_RL
+                        and submission.rl_verification is None
+                    )
+                    or (
+                        submission.algorithm_id is not Ag8AlgorithmId.A23_DEEP_RL
+                        and submission.verification_artifact is None
+                    )
                 ):
                     reasons.append("REJECTED_CLEAN_ACCURACY_ONLY")
                 return self._build_verdict(
@@ -947,7 +1125,10 @@ class Ag8NeuralRlGate:
                     invariants_checked=invariants_checked,
                     derived_epistemic_state=Ag8EpistemicState.REJECTED,
                     reason_codes=tuple(reasons),
-                    detail="Modelo robusto rejeitado: relato explícito de vanilla_gap é obrigatório (AACA-I5).",
+                    detail=(
+                        "Modelo robusto ou A20 (CNN) rejeitado: relato explícito de "
+                        "vanilla_gap é obrigatório (AACA-I5)."
+                    ),
                 )
             expected_gap = gap_report.robust_clean_accuracy - gap_report.vanilla_clean_accuracy
             if abs(gap_report.vanilla_gap - expected_gap) > self.vanilla_gap_tolerance:
@@ -967,6 +1148,10 @@ class Ag8NeuralRlGate:
                         f"robust_clean_accuracy - vanilla_clean_accuracy ({expected_gap})."
                     ),
                 )
+
+        # A23 (Deep RL — F7)
+        if submission.algorithm_id is Ag8AlgorithmId.A23_DEEP_RL:
+            return self._evaluate_deep_rl(submission, invariants_checked)
 
         # AACA-I6 (A19–A22): artefato verification_artifact obrigatório
         artifact = submission.verification_artifact
@@ -1047,12 +1232,26 @@ class Ag8NeuralRlGate:
                     artifact_hash=artifact.artifact_hash,
                 )
 
-        # AACA-I9: derivar epistemic_state a partir do artefato verificado
-        derived_state = (
-            Ag8EpistemicState.FORMALLY_VERIFIED
-            if _has_non_empty_formal_proof_ref(artifact.formal_proof_ref)
-            else Ag8EpistemicState.EMPIRICALLY_BOUNDED
-        )
+        # AACA-I9: derivar epistemic_state a partir de certificado formal verificado
+        if artifact.formal_proof_ref is not None:
+            proof_ok, proof_reasons, proof_detail = self._verify_formal_proof(
+                submission,
+                artifact.formal_proof_ref,
+            )
+            if not proof_ok:
+                return self._build_verdict(
+                    submission,
+                    admitted=False,
+                    status=Ag8GateStatus.REJECTED_UNVERIFIED_FORMAL_PROOF_REF,
+                    invariants_checked=invariants_checked,
+                    derived_epistemic_state=Ag8EpistemicState.REJECTED,
+                    reason_codes=proof_reasons,
+                    detail=proof_detail,
+                    artifact_hash=artifact.artifact_hash,
+                )
+            derived_state = Ag8EpistemicState.FORMALLY_VERIFIED
+        else:
+            derived_state = Ag8EpistemicState.EMPIRICALLY_BOUNDED
         if (
             submission.claimed_epistemic_state is Ag8EpistemicState.FORMALLY_VERIFIED
             and derived_state is not Ag8EpistemicState.FORMALLY_VERIFIED
@@ -1091,6 +1290,7 @@ __all__ = [
     "Ag8AlgorithmFamily",
     "Ag8AlgorithmId",
     "Ag8EpistemicState",
+    "Ag8FormalProofVerifier",
     "Ag8GateError",
     "Ag8GateStatus",
     "Ag8GateVerdict",

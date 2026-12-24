@@ -33,13 +33,13 @@ mod production_excludes_energized_test_constructor {
 mod cross_process_consumers {
     use arkhe_core::Digest32;
     use arkhe_kernel::authorized_action_executor::{
-        journal_path_for_db, kill_switch_shm_path_for_db, sign_authorization_token,
-        update_cross_process_kill_switch, ActionProposal, ActuatorDispatcher,
-        AuthenticatedOperator, AuthorizedActionExecutor, BlockedCode, DualChannelCycleInput,
-        Ed25519AuthorizationStore, ExecutionDecision, McuSafetyPlaneClient, McuTransport,
-        McuTransportError, SafeActuatorCommand, SafetyCommand, SafetyDecision, SafetyLimits,
-        SafetyPlaneClient, SafetyRejection, UnixSocketMcuServer, UnixSocketMcuTransport,
-        WatchdogStage,
+        canonical_joint_actuator_id, journal_path_for_db, kill_switch_shm_path_for_db,
+        sign_authorization_token, update_cross_process_kill_switch, ActionProposal,
+        ActuatorDispatcher, AuthenticatedOperator, AuthorizedActionExecutor, BlockedCode,
+        DualChannelCycleInput, Ed25519AuthorizationStore, ExecutionDecision, McuSafetyPlaneClient,
+        McuTransport, McuTransportError, SafeActuatorCommand, SafetyCommand, SafetyDecision,
+        SafetyLimits, SafetyPlaneClient, SafetyRejection, UnixSocketMcuServer,
+        UnixSocketMcuTransport, WatchdogStage,
     };
     use arkhe_kernel::mcu_unix_transport::MAX_RPC_LINE_BYTES;
     use arkhe_kernel::rt_frame_shm::rt_frame_shm_path_for_journal;
@@ -677,7 +677,11 @@ mod cross_process_consumers {
         let state_hash = Digest32([0x99u8; 32]);
         let make_signed = |nonce_byte: u8, joint_index: u8| {
             let proposal = ActionProposal {
-                actuator_id: format!("joint_{joint_index}"),
+                actuator_id: canonical_joint_actuator_id(joint_index)
+                    .unwrap_or_else(|| {
+                        panic!("índice de junta fora da tabela canônica: {joint_index}")
+                    })
+                    .to_owned(),
                 joint_index,
                 proposal_hash: Digest32([nonce_byte; 32]),
                 nonce: Digest32([nonce_byte.wrapping_add(1); 32]),
