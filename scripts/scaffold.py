@@ -87,6 +87,27 @@ def build_rust_command(
     return cmd, repo_root.resolve()
 
 
+def _validate_python_template_anti_ssti(template_dir: Path, repo_root: Path) -> None:
+    """Valida a árvore de templates `.jinja`/`.j2` contra SSTI antes de invocar `copier`."""
+    runtime_dirs = [
+        (repo_root / "cognition" / "arkhe-runtime").resolve(),
+        (DEFAULT_REPO_ROOT / "cognition" / "arkhe-runtime").resolve(),
+    ]
+    for candidate in runtime_dirs:
+        if candidate.is_dir() and str(candidate) not in sys.path:
+            sys.path.insert(0, str(candidate))
+
+    from arkhe_runtime.jinja_ssti_guard import JinjaSstiGuardError, validate_template_tree
+
+    template_subdir = template_dir / "template"
+    try:
+        validate_template_tree(template_subdir)
+    except JinjaSstiGuardError as exc:
+        raise ScaffoldCliError(
+            f"FAIL_CLOSED: guarda anti-SSTI bloqueou template Python ({exc.reason}): {exc}"
+        ) from exc
+
+
 def build_python_command(
     *,
     repo_root: Path,
@@ -106,6 +127,7 @@ def build_python_command(
         raise ScaffoldCliError(
             f"FAIL_CLOSED: template Python (Copier) ausente ou incompleto em {template_dir}."
         )
+    _validate_python_template_anti_ssti(template_dir, repo_root)
 
     dest_dir = destination if destination.is_absolute() else (repo_root / destination)
     cmd = [

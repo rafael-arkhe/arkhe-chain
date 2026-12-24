@@ -442,6 +442,11 @@ export type GovCaseDraftItem = {
   amount: string;
 };
 
+export type GovCaseDraftItemInput = {
+  label?: string | null;
+  amount?: string | null;
+};
+
 export type GovCaseDraft = {
   title: string;
   reference: string;
@@ -453,7 +458,18 @@ export type GovCaseDraft = {
   updatedAt: string;
 };
 
-export type GovCaseDraftInput = Omit<GovCaseDraft, 'updatedAt'>;
+export type GovCaseDraftInput = {
+  title?: string | null;
+  reference?: string | null;
+  body?: string | null;
+  source?: string | null;
+  sourceDigest?: string | null;
+  items?: readonly GovCaseDraftItemInput[] | null;
+  agency?: string | null;
+  initialAgency?: string | null;
+  kind?: string | null;
+  initialKind?: string | null;
+};
 
 export interface GovCaseDraftStorageLike {
   getItem: (key: string) => string | null;
@@ -476,6 +492,10 @@ export interface GovSaveShortcutEventLike {
   readonly altKey?: boolean;
 }
 
+function hasNonEmptyText(value: unknown): boolean {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
 function resolveGovCaseDraftStorage(
   storage?: GovCaseDraftStorageLike | null,
 ): GovCaseDraftStorageLike | null {
@@ -492,12 +512,14 @@ function createEmptyGovCaseDraftItem(): GovCaseDraftItem {
   return { label: '', amount: '' };
 }
 
-function normalizeGovCaseDraftItemsForWrite(items: readonly GovCaseDraftItem[] | unknown): GovCaseDraftItem[] {
+function normalizeGovCaseDraftItemsForWrite(
+  items: readonly GovCaseDraftItemInput[] | null | undefined,
+): GovCaseDraftItem[] {
   if (!Array.isArray(items) || items.length === 0) {
     return [createEmptyGovCaseDraftItem()];
   }
   const normalized = items.slice(0, GOV_CASE_MAX_ITEMS).map(item => {
-    const record = item && typeof item === 'object' ? (item as Partial<GovCaseDraftItem>) : {};
+    const record = item && typeof item === 'object' ? (item as Partial<GovCaseDraftItemInput>) : {};
     return {
       label: typeof record.label === 'string' ? record.label : String(record.label ?? ''),
       amount: typeof record.amount === 'string' ? record.amount : String(record.amount ?? ''),
@@ -642,22 +664,36 @@ export function writeGovCaseDraft(
   }
 }
 
-export function hasGovCaseDraftContent(
-  draft: Partial<GovCaseDraftInput> | null | undefined,
-): boolean {
+export function hasGovCaseDraftContent(draft?: GovCaseDraftInput | null): boolean {
   if (!draft) return false;
   if (
-    Boolean(draft.title?.trim()) ||
-    Boolean(draft.reference?.trim()) ||
-    Boolean(draft.body?.trim()) ||
-    Boolean(draft.source?.trim())
+    hasNonEmptyText(draft.title) ||
+    hasNonEmptyText(draft.reference) ||
+    hasNonEmptyText(draft.body) ||
+    hasNonEmptyText(draft.source) ||
+    hasNonEmptyText(draft.sourceDigest)
   ) {
     return true;
   }
   if (Array.isArray(draft.items)) {
-    return draft.items.some(
-      item => Boolean(item?.label?.trim()) || Boolean(item?.amount?.trim()),
-    );
+    if (draft.items.length > 1) return true;
+    if (draft.items.some(item => hasNonEmptyText(item?.label) || hasNonEmptyText(item?.amount))) {
+      return true;
+    }
+  }
+  if (
+    draft.initialAgency !== undefined &&
+    draft.agency !== undefined &&
+    (draft.agency ?? '') !== (draft.initialAgency ?? '')
+  ) {
+    return true;
+  }
+  if (
+    draft.initialKind !== undefined &&
+    draft.kind !== undefined &&
+    (draft.kind ?? '') !== (draft.initialKind ?? '')
+  ) {
+    return true;
   }
   return false;
 }
@@ -677,4 +713,3 @@ export function formatGovDraftSavedTime(updatedAt: string): string {
   if (Number.isNaN(parsed.getTime())) return '';
   return parsed.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
 }
-

@@ -17,7 +17,7 @@ import {
 } from '../lib/govtech-tabs';
 import { GovDialog } from './govtech-operations';
 
-export function GovNewCase({ data, busy, cancel, submit }: { data: GovState; busy: boolean; cancel: () => void; submit: (v: unknown) => Promise<boolean> }) {
+export function GovNewCase({ data, busy, cancel, submit, onDirtyChange }: { data: GovState; busy: boolean; cancel: () => void; submit: (v: unknown) => Promise<boolean>; onDirtyChange?: (dirty: boolean) => void }) {
   const defaultAgency = data.agencies[0]?.id || '';
   const defaultKind = data.kinds.some(k => k.id === 'despesa') ? 'despesa' : (data.kinds[0]?.id || 'despesa');
   const [title, setTitle] = useState('');
@@ -46,7 +46,25 @@ export function GovNewCase({ data, busy, cancel, submit }: { data: GovState; bus
   });
 
   latestDraftRef.current = { title, reference, agency, kind, body, source, items };
-  const hasDraft = hasGovCaseDraftContent(latestDraftRef.current);
+  const dirty = hasGovCaseDraftContent({
+    title,
+    reference,
+    body,
+    source,
+    items,
+    agency,
+    initialAgency: defaultAgency,
+    kind,
+    initialKind: defaultKind,
+  });
+
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+  }, [dirty, onDirtyChange]);
+
+  useEffect(() => () => {
+    onDirtyChange?.(false);
+  }, [onDirtyChange]);
 
   useEffect(() => {
     const saved = readGovCaseDraft(undefined, {
@@ -93,7 +111,7 @@ export function GovNewCase({ data, busy, cancel, submit }: { data: GovState; bus
   }, [hydrated, title, reference, agency, kind, body, source, items]);
 
   useEffect(() => {
-    if (!hasDraft) return;
+    if (!dirty || typeof window === 'undefined') return;
     const handleBeforeUnload = (event: BeforeUnloadEvent) => {
       if (submittedRef.current) return;
       event.preventDefault();
@@ -101,7 +119,7 @@ export function GovNewCase({ data, busy, cancel, submit }: { data: GovState; bus
     };
     window.addEventListener('beforeunload', handleBeforeUnload);
     return () => window.removeEventListener('beforeunload', handleBeforeUnload);
-  }, [hasDraft]);
+  }, [dirty]);
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -128,7 +146,6 @@ export function GovNewCase({ data, busy, cancel, submit }: { data: GovState; bus
     setLastSavedAt(null);
     titleInputRef.current?.focus();
   }
-
   const policy = data.config.policies.find(p => p.agency === agency);
   let proposed: number | null = 0;
   for (const item of items) { if (!item.amount.trim()) { proposed = null; break; } try { proposed = (proposed ?? 0) + cents(item.amount); } catch { proposed = null; break; } }
@@ -176,7 +193,6 @@ export function GovNewCase({ data, busy, cancel, submit }: { data: GovState; bus
       e.target.value = '';
     }
   }
-
   const onTitleChange = (e: ChangeEvent<HTMLInputElement>) => setTitle(e.target.value);
   const onReferenceChange = (e: ChangeEvent<HTMLInputElement>) => setReference(e.target.value);
   const onBodyChange = (e: ChangeEvent<HTMLTextAreaElement>) => setBody(e.target.value);
