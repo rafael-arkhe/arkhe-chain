@@ -101,6 +101,7 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     bool public uni7BridgeBound;
     bool public requirePinBeforePromote;
     bool public requireAssuranceBundleBeforePromote;
+    bool public requireArchExpressivityDigestBeforePromote;
     bytes32 public activeModelId;
 
     mapping(bytes32 => address) private _models;
@@ -119,6 +120,7 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     mapping(bytes32 => bytes32) private _modelRefutationHashes;
     mapping(bytes32 => bytes32) private _modelAssuranceBundleHashes;
     mapping(bytes32 => bytes32) private _assuranceBundleByModelAndWeights;
+    mapping(bytes32 => bytes32) private _modelArchExpressivityDigests;
 
     constructor() {
         deployer = msg.sender;
@@ -392,6 +394,21 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     /// @inheritdoc IModelVersionPromotionTarget
     function assuranceBundleHashFor(bytes32 modelId, bytes32 weightsHash) external view override returns (bytes32) {
         return _assuranceBundleByModelAndWeights[keccak256(abi.encode(modelId, weightsHash))];
+    }
+
+    /// @inheritdoc IModelVersionPromotionTarget
+    function modelArchExpressivityDigest(bytes32 modelId) external view override returns (bytes32) {
+        return _modelArchExpressivityDigests[modelId];
+    }
+
+    /// @inheritdoc IModelVersionPromotionTarget
+    function bindModelArchExpressivityDigest(bytes32, bytes32) external override onlyGovernance {
+        revert InvalidArchExpressivityDigest();
+    }
+
+    /// @inheritdoc IModelVersionPromotionTarget
+    function setRequireArchExpressivityDigestBeforePromote(bool) external override onlyGovernance {
+        revert InvalidArchExpressivityDigest();
     }
 
     /// @notice Retorna o modelId ativo e seu contrato IChatModel correspondente.
