@@ -1015,7 +1015,7 @@ async fn test_bias_drift_outside_envelope_rejected() {
 
     let recorded = gate.ring6_photonic_escalations();
     assert_eq!(recorded.len(), 1);
-    assert_eq!(recorded[0], *escalation);
+    assert_eq!(recorded[0].act, *escalation);
 }
 
 #[tokio::test]

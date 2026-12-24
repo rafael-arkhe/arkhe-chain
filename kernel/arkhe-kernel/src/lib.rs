@@ -96,6 +96,20 @@ pub const SAFETY_DAEMON_TIMEOUT_MS_ENV: &str = "ARKHE_SAFETY_DAEMON_TIMEOUT_MS";
 /// Timeout padrão (500 ms) para verificação de capacidade via IPC antes de falhar fechado.
 pub const DEFAULT_SAFETY_IPC_TIMEOUT_MS: u64 = 500;
 
+/// Tipo de evento canônico `V1`/`H5` para escalonamento de bias drift TFLN em Ring 6.
+pub const PHOTONIC_RING6_BIAS_DRIFT_EVENT: &str = "photonic.ring6.bias_drift_escalation";
+
+/// Registro de escalonamento fotônico em Ring 6 vinculado à folha ancorada no log `V1`/`H5` MMR.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PhotonicRing6Escalation {
+    /// Novo `Candidate Act` emitido para governança explícita em Ring 6.
+    pub act: OpticalCandidateAct,
+    /// Hash BLAKE3 (32 bytes) do `EvidenceEnvelope` `V1`/`H5` ancorado no `MmrLog`.
+    pub evidence_hash: [u8; 32],
+    /// Índice da folha correspondente no `MmrLog` (`Frontier`) `V1`/`H5`.
+    pub mmr_leaf_index: u64,
+}
+
 /// Trait assíncrono de verificação de capacidade externa (ex.: `arkhe-safety-daemon` via IPC).
 #[async_trait::async_trait]
 pub trait CapabilityChecker: Send + Sync {
@@ -383,7 +397,7 @@ pub struct ContainmentGate<R: PolicyResolver> {
     photonic_evidence_records: Arc<Mutex<Vec<PhotonicEvidenceRecord>>>,
     consumed_photonic_handles: Arc<Mutex<HashSet<String>>>,
     consumed_photonic_nonces: Arc<Mutex<HashSet<String>>>,
-    ring6_photonic_escalations: Arc<Mutex<Vec<OpticalCandidateAct>>>,
+    ring6_photonic_escalations: Arc<Mutex<Vec<PhotonicRing6Escalation>>>,
 }
 
 impl<R: PolicyResolver> ContainmentGate<R> {
@@ -608,8 +622,9 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             .map(Digest32::new)
     }
 
-    /// Retorna os novos `Candidate Act` registrados em Ring 6 (ex.: desvio TFLN ou `PHOT-I12` fora do envelope).
-    pub fn ring6_photonic_escalations(&self) -> Vec<OpticalCandidateAct> {
+    /// Retorna os escalonamentos registrados em Ring 6 (ex.: desvio TFLN ou `PHOT-I12` fora do envelope),
+    /// vinculados às respectivas folhas ancoradas no log `V1`/`H5` MMR.
+    pub fn ring6_photonic_escalations(&self) -> Vec<PhotonicRing6Escalation> {
         self.ring6_photonic_escalations
             .lock()
             .map(|guard| guard.clone())
@@ -772,16 +787,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 gnmi_sample.baseline_ber_e12,
                 envelope.now_ns,
             );
-            {
-                let mut ring6 = self.ring6_photonic_escalations.lock().map_err(|_| {
-                    PhotonicFinalityError::new(
-                        PhotonicRejectionCode::RejectedInvalidReceipt,
-                        "lock do registrador Ring 6 envenenado (fail-closed)",
-                    )
-                })?;
-                ring6.push(escalation_act.clone());
-            }
-            self.append_photonic_v1_h5_evidence(
+            let evidence = self.append_photonic_v1_h5_evidence(
                 "photonic.tripwire.phot_i12_escalation",
                 act,
                 envelope,
@@ -790,6 +796,19 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 None,
                 Some(tier),
             )?;
+            {
+                let mut ring6 = self.ring6_photonic_escalations.lock().map_err(|_| {
+                    PhotonicFinalityError::new(
+                        PhotonicRejectionCode::RejectedInvalidReceipt,
+                        "lock do registrador Ring 6 envenenado (fail-closed)",
+                    )
+                })?;
+                ring6.push(PhotonicRing6Escalation {
+                    act: escalation_act.clone(),
+                    evidence_hash: *evidence.envelope.record_hash.as_bytes(),
+                    mmr_leaf_index: evidence.mmr_leaf_index,
+                });
+            }
             return Err(PhotonicFinalityError::with_link_degradation_escalation(
                 format!(
                     "PHOT-I12 disparado: pre-FEC BER trending >1 década/dia (baseline={} atual={} janela={}s); escalado para {} em {}",
@@ -1124,7 +1143,11 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                     "lock do registrador Ring 6 envenenado (fail-closed)",
                 )
             })?;
-            ring6.push(escalation_act.clone());
+            ring6.push(PhotonicRing6Escalation {
+                act: escalation_act.clone(),
+                evidence_hash: [0u8; 32],
+                mmr_leaf_index: 0,
+            });
             return Err(PhotonicFinalityError::with_ring6_escalation(
                 PhotonicRejectionCode::RejectedBiasDrift,
                 format!(
