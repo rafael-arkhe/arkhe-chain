@@ -57,6 +57,15 @@ REASON_EXPRESSIVITY_CLASS_MISMATCH = "expressivity_class_mismatch"
 REASON_INVALID_ARCHITECTURE_FAMILY = "invalid_architecture_family"
 REASON_FRONTIER_MOE_REQUIRES_MOE_FAMILY = "frontier_moe_requires_moe_family"
 REASON_INVALID_EXPRESSIVITY_DECLARATION = "invalid_expressivity_declaration"
+REASON_ARCH_G1_OUT_OF_CLASS_REJECTED = "ARCH_G1_OUT_OF_CLASS_REJECTED"
+REASON_ARCH_G1_DIGEST_MISMATCH = "ARCH_G1_DIGEST_MISMATCH"
+
+DISGUISED_PURE_EXPRESSIVITY_MARKERS: tuple[str, ...] = (
+    "ssm melhorado",
+    "improved ssm",
+    "enhanced ssm",
+    "super ssm",
+)
 
 _FORBIDDEN_PLACEHOLDER_TOKENS: frozenset[str] = frozenset(
     {
@@ -76,8 +85,10 @@ class ExpressivityClass(str, Enum):
     """Classe de expressividade teórica declarada para uma arquitetura (ARCH-G1)."""
 
     TC0 = "TC0"
+    TC0_SSM_LINEAR = "TC0_SSM_LINEAR"
     NC1 = "NC1"
     HYBRID_EXPLICIT_STATE = "HYBRID_EXPLICIT_STATE"
+    OUT_OF_CLASS = "OUT_OF_CLASS"
 
 
 class ArchExpressivityContractError(ExperimentContractError):
@@ -155,12 +166,20 @@ def parse_expressivity_class(value: ExpressivityClass | str | None) -> Expressiv
             f"ARCH-G1: expressivity_class inválido (tipo {type(value).__name__}): {value!r}.",
             reason=REASON_INVALID_EXPRESSIVITY_CLASS,
         )
-    cleaned = unicodedata.normalize("NFC", value).strip().upper()
-    if not cleaned:
+    cleaned_nfc = unicodedata.normalize("NFC", value).strip()
+    if not cleaned_nfc:
         raise ArchExpressivityContractError(
             "ARCH-G1: expressivity_class obrigatório vazio.",
             reason=REASON_MISSING_EXPRESSIVITY_CLASS,
         )
+    normalized_spaces = re.sub(r"[\s_\-]+", " ", cleaned_nfc.lower()).strip()
+    if any(marker in normalized_spaces for marker in DISGUISED_PURE_EXPRESSIVITY_MARKERS):
+        raise ArchExpressivityContractError(
+            f"ARCH-G1: rótulo não-canônico/disfarçado em expressivity_class: {cleaned_nfc!r}. "
+            "Declare classe teórica canônica em ExpressivityClass.",
+            reason=REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS,
+        )
+    cleaned = cleaned_nfc.upper()
     try:
         return ExpressivityClass(cleaned)
     except ValueError as exc:
@@ -225,6 +244,12 @@ def has_disguised_hybrid_signals(
         return True
     if external_capabilities:
         return True
+    if isinstance(architecture_family, str) and architecture_family.strip():
+        normalized_spaces = re.sub(
+            r"[\s_\-]+", " ", unicodedata.normalize("NFC", architecture_family).strip().lower()
+        ).strip()
+        if any(marker in normalized_spaces for marker in DISGUISED_PURE_EXPRESSIVITY_MARKERS):
+            return True
     return bool(_extract_family_hybrid_tokens(architecture_family))
 
 
@@ -361,6 +386,8 @@ def validate_expressivity_fields_for_promotion(
         reasons.append(exc.reason)
 
     if parsed_class is not None and valid_bools:
+        if parsed_class is ExpressivityClass.OUT_OF_CLASS:
+            reasons.append(REASON_ARCH_G1_OUT_OF_CLASS_REJECTED)
         if (
             has_disguised_hybrid_signals(
                 architecture_family=clean_family,
@@ -390,6 +417,9 @@ __all__ = [
     "ARCH_EXPRESSIVITY_CONTRACT_SCHEMA_VERSION",
     "ARCH_G1_INVARIANT",
     "DISGUISED_HYBRID_FAMILY_TOKENS",
+    "DISGUISED_PURE_EXPRESSIVITY_MARKERS",
+    "REASON_ARCH_G1_DIGEST_MISMATCH",
+    "REASON_ARCH_G1_OUT_OF_CLASS_REJECTED",
     "REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS",
     "REASON_EXPRESSIVITY_CLASS_MISMATCH",
     "REASON_FRONTIER_MOE_REQUIRES_MOE_FAMILY",

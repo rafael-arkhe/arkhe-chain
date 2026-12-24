@@ -735,8 +735,8 @@ async fn multi_hit_retrieval_produces_distinct_verified_mmr_proofs_against_singl
 async fn http_cross_encoder_reuses_pooled_connection_without_blocking_tokio() {
     use arkhe_ask::providers::invariant::{CrossEncoderRuntimeError, ReqwestCrossEncoderTransport};
     use arkhe_rag::retrieval::{
-        CrossEncoderHttpReranker, CrossEncoderRequest, CrossEncoderResponse, CrossEncoderScoredDoc,
-        CrossEncoderTransport,
+        AsyncCrossEncoderTransport, CrossEncoderHttpReranker, CrossEncoderRequest,
+        CrossEncoderResponse, CrossEncoderScoredDoc, CrossEncoderTransport,
     };
     use axum::{http::HeaderMap, routing::post, Json, Router};
     use std::sync::{
@@ -827,7 +827,7 @@ async fn http_cross_encoder_reuses_pooled_connection_without_blocking_tokio() {
     let reranker = Arc::new(
         CrossEncoderHttpReranker::new(endpoint, Duration::from_secs(5))
             .unwrap()
-            .with_transport(Arc::clone(&transport) as Arc<dyn CrossEncoderTransport>),
+            .with_async_transport(Arc::clone(&transport) as Arc<dyn AsyncCrossEncoderTransport>),
     );
     let snapshot = corpus();
     let retriever =
@@ -889,7 +889,6 @@ async fn http_cross_encoder_reuses_pooled_connection_without_blocking_tokio() {
         total_accepts < total_reqs,
         "pool HTTP deveria reutilizar conexões TCP (accepts={total_accepts}, requests={total_reqs})"
     );
-
     // Fase 3: nenhum runtime secundário `arkhe-reranker-http` pode ser instanciado,
     // e chamadas fora de um runtime Tokio devem falhar fechado explicitamente.
     #[cfg(target_os = "linux")]
@@ -923,6 +922,161 @@ async fn http_cross_encoder_reuses_pooled_connection_without_blocking_tokio() {
         outside_err,
         CrossEncoderRuntimeError::MissingTokioHandle.to_string()
     );
+
+    server.abort();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn invariant_retriever_concurrent_async_cross_encoder_never_uses_sync_or_secondary_runtime() {
+    use arkhe_ask::providers::invariant::ReqwestCrossEncoderTransport;
+    use arkhe_rag::retrieval::{
+        AsyncCrossEncoderTransport, CrossEncoderHttpReranker, CrossEncoderRequest,
+        CrossEncoderResponse, CrossEncoderScoredDoc, CrossEncoderTransport,
+    };
+    use axum::{routing::post, Json, Router};
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    };
+    use std::time::Duration;
+
+    struct ForbidSyncTransport {
+        sync_calls: Arc<AtomicUsize>,
+    }
+
+    impl CrossEncoderTransport for ForbidSyncTransport {
+        fn score(&self, _request: &CrossEncoderRequest) -> Result<CrossEncoderResponse, String> {
+            self.sync_calls.fetch_add(1, Ordering::SeqCst);
+            panic!("InvariantRetriever assíncrono não pode cair no transporte síncrono");
+        }
+    }
+
+    struct CountingAsyncTransport {
+        inner: ReqwestCrossEncoderTransport,
+        async_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl AsyncCrossEncoderTransport for CountingAsyncTransport {
+        async fn score_async(
+            &self,
+            request: &CrossEncoderRequest,
+        ) -> Result<CrossEncoderResponse, String> {
+            self.async_calls.fetch_add(1, Ordering::SeqCst);
+            <ReqwestCrossEncoderTransport as AsyncCrossEncoderTransport>::score_async(
+                &self.inner,
+                request,
+            )
+            .await
+        }
+    }
+
+    let app = Router::new().route(
+        "/score",
+        post(|Json(req): Json<CrossEncoderRequest>| async move {
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            let results = req
+                .documents
+                .into_iter()
+                .map(|doc| CrossEncoderScoredDoc {
+                    score: if doc.id == "logs" { 0.97 } else { 0.11 },
+                    id: doc.id,
+                })
+                .collect();
+            Json(CrossEncoderResponse { results })
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let endpoint = format!("http://{addr}/score");
+    let sync_calls = Arc::new(AtomicUsize::new(0));
+    let async_calls = Arc::new(AtomicUsize::new(0));
+    let reqwest_transport = ReqwestCrossEncoderTransport::new_with_policy(
+        endpoint.clone(),
+        Duration::from_secs(5),
+        None,
+        true,
+    )
+    .unwrap();
+    let reranker = Arc::new(
+        CrossEncoderHttpReranker::new(endpoint, Duration::from_secs(5))
+            .unwrap()
+            .with_transport(Arc::new(ForbidSyncTransport {
+                sync_calls: Arc::clone(&sync_calls),
+            }))
+            .with_async_transport(Arc::new(CountingAsyncTransport {
+                inner: reqwest_transport,
+                async_calls: Arc::clone(&async_calls),
+            })),
+    );
+
+    let snapshot = corpus();
+    let retriever =
+        Arc::new(store(Ok(vec![snapshot[0].clone(), snapshot[1].clone()])).with_reranker(reranker));
+    let root = retriever.snapshot_root("a").unwrap();
+
+    let done = Arc::new(AtomicBool::new(false));
+    let sibling_ticks = Arc::new(AtomicUsize::new(0));
+    let done_flag = Arc::clone(&done);
+    let ticks_counter = Arc::clone(&sibling_ticks);
+    let sibling = tokio::spawn(async move {
+        while !done_flag.load(Ordering::SeqCst) {
+            ticks_counter.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+
+    let (b1, b2, b3, b4, b5, b6) = tokio::try_join!(
+        retriever.retrieve_evidenced("a", "pagamentos logs", 2),
+        retriever.retrieve_evidenced("a", "pagamentos logs", 2),
+        retriever.retrieve_evidenced("a", "pagamentos logs", 2),
+        retriever.retrieve_evidenced("a", "pagamentos logs", 2),
+        retriever.retrieve_evidenced("a", "pagamentos logs", 2),
+        retriever.retrieve_evidenced("a", "pagamentos logs", 2),
+    )
+    .unwrap();
+    done.store(true, Ordering::SeqCst);
+    sibling.await.unwrap();
+
+    for batch in [b1, b2, b3, b4, b5, b6] {
+        assert_eq!(batch.chunks[0].id, "logs");
+        assert!(batch.evidence[0].verify("a", &root));
+    }
+    assert_eq!(
+        sync_calls.load(Ordering::SeqCst),
+        0,
+        "transporte síncrono não pode ser chamado no caminho assíncrono"
+    );
+    assert_eq!(
+        async_calls.load(Ordering::SeqCst),
+        6,
+        "todas as 6 chamadas concorrentes devem usar AsyncCrossEncoderTransport"
+    );
+    assert!(
+        sibling_ticks.load(Ordering::SeqCst) >= 3,
+        "task Tokio irmã não deve sofrer bloqueio durante chamadas concorrentes"
+    );
+    #[cfg(target_os = "linux")]
+    {
+        let mut secondary_threads = Vec::new();
+        for entry in std::fs::read_dir("/proc/self/task").unwrap().flatten() {
+            if let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) {
+                let name = comm.trim();
+                if name.starts_with("arkhe-reranker") {
+                    secondary_threads.push(name.to_string());
+                }
+            }
+        }
+        assert!(
+            secondary_threads.is_empty(),
+            "nenhuma thread do runtime secundário arkhe-reranker-http pode existir: {secondary_threads:?}"
+        );
+    }
 
     server.abort();
 }
