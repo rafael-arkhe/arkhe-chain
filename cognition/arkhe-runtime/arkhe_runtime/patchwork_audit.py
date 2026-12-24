@@ -65,9 +65,14 @@ from arkhe_runtime.independent_assurance import (
 from arkhe_runtime.social_scale_benchmark import (
     D09_C01_CLAIM_ID,
     D09_C01_EXPERIMENT_ID,
+    PX_C_STATUS_OK,
+    PX_C_SUBSTRATE_ID,
+    PX_INTEROP_ID,
     SOCIAL_SCALE_DIGEST_CANONICALIZATION,
     CoordinationAblationManifest,
+    PxCAbiBoundaryAttestation,
     classify_coordination_outcome,
+    validate_language_substrate_card,
 )
 
 PATCHWORK_CHECKLIST_VERSION = "arkhe.patchwork.agi.v2.0"
@@ -1523,6 +1528,11 @@ def build_default_patchwork_scorecard_v2(
         test_name="test_d09_c01_patchwork_audit_consumer_verifies_ablation_and_fails_on_bypass",
         passed=True,
     )
+    e3_px_c001_substrate_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py",
+        test_name="test_px_c001_d09_c01_patchwork_audit_consumer_verifies_substrate_and_fails_on_bypass",
+        passed=True,
+    )
     e4_heterogeneous_signal_ref = ExecutableEvidenceRef(
         test_path="cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py",
         test_name="test_e4_heterogeneous_asymmetric_signal_translation_and_fail_closed_anti_spoofing",
@@ -1877,8 +1887,8 @@ def build_default_patchwork_scorecard_v2(
     items["E3"] = PatchworkItemAssessment(
         item_id="E3",
         level=2,
-        evidence=(e3_network_scale_ref, e3_d09_c01_ablation_ref),
-        notes="Benchmark de escala multiagente determinística (N=32/64/100, multi-seed) com quarentena L10 integrada e ablação D09-C01 (AACA-D09-EXP-001) sob orçamento equivalente B.",
+        evidence=(e3_network_scale_ref, e3_d09_c01_ablation_ref, e3_px_c001_substrate_ref),
+        notes="Benchmark de escala multiagente determinística (N=32/64/100, multi-seed) com quarentena L10 integrada, ablação D09-C01 (AACA-D09-EXP-001) sob orçamento equivalente B e fronteira C ABI PX-INTEROP-001/PX-C-001 com LanguageSubstrateCard sob ASan/UBSan.",
     )
     items["E4"] = PatchworkItemAssessment(
         item_id="E4",
@@ -2095,15 +2105,157 @@ def verify_d02_thermodynamic_efficiency_evidence(
         ) from exc
 
 
+def verify_px_c001_substrate_boundary(
+    attestation: PxCAbiBoundaryAttestation,
+    *,
+    manifest: CoordinationAblationManifest | None = None,
+    verify_binary_on_disk: bool = True,
+) -> dict[str, Any]:
+    """Consumidor fail-closed da fronteira Runtime <-> C ABI (`PX-INTEROP-001` / `PX-C-001` + `LanguageSubstrateCard`)."""
+    if not isinstance(attestation, PxCAbiBoundaryAttestation):
+        raise PatchworkAuditError(
+            "attestation deve ser instância de PxCAbiBoundaryAttestation",
+            reason="px_c001_invalid_attestation_type",
+            item_id="E3",
+        )
+    if attestation.interop_id != PX_INTEROP_ID or attestation.substrate_id != PX_C_SUBSTRATE_ID:
+        raise PatchworkAuditError(
+            f"identificadores inválidos em PxCAbiBoundaryAttestation: "
+            f"interop_id={attestation.interop_id!r}, substrate_id={attestation.substrate_id!r}",
+            reason="px_c001_identity_mismatch",
+            item_id="E3",
+        )
+    if attestation.epistemic_separation_preserved is not True:
+        raise PatchworkAuditError(
+            "separação epistêmica (Competência != Substrato != Evidência) violada em PX-C-001",
+            reason="px_c001_epistemic_separation_violated",
+            item_id="E3",
+        )
+
+    try:
+        validate_language_substrate_card(
+            attestation.substrate_card,
+            verify_binary_on_disk=verify_binary_on_disk,
+        )
+    except ValueError as exc:
+        msg = str(exc)
+        if "sanitizer obrigatório ausente" in msg:
+            reason = "px_c001_missing_required_sanitizers"
+        elif "adulteração detectada no binário" in msg or "binário nativo ausente" in msg:
+            reason = "px_c001_binary_digest_mismatch"
+        elif "card_digest_sha256 adulterado" in msg:
+            reason = "px_c001_substrate_card_digest_mismatch"
+        else:
+            reason = "px_c001_invalid_substrate_card"
+        raise PatchworkAuditError(msg, reason=reason, item_id="E3") from exc
+
+    if not attestation.malformed_probe_rejected:
+        raise PatchworkAuditError(
+            "sonda de rejeição fail-closed de payloads malformados/truncados (PX-I05/PX-I06) não verificada",
+            reason="px_c001_malformed_probe_not_verified",
+            item_id="E3",
+        )
+    if not attestation.abi_guard_selftest_passed:
+        raise PatchworkAuditError(
+            "auto-teste de ponteiros nulos/bounds sob ASan/UBSan (PX-I05) não verificado",
+            reason="px_c001_abi_guard_selftest_not_verified",
+            item_id="E3",
+        )
+    if not attestation.verified_envelopes:
+        raise PatchworkAuditError(
+            "nenhum envelope de travessia C ABI registrado em PxCAbiBoundaryAttestation",
+            reason="px_c001_empty_envelopes",
+            item_id="E3",
+        )
+    if not attestation.execution_ids_preserved:
+        raise PatchworkAuditError(
+            "preservação cross-boundary de execution_id (PX-I03) não confirmada",
+            reason="px_c001_execution_id_mismatch",
+            item_id="E3",
+        )
+
+    for env in attestation.verified_envelopes:
+        if env.status_code != PX_C_STATUS_OK:
+            raise PatchworkAuditError(
+                f"envelope C ABI falhou para {env.request_execution_id!r}: status={env.status_code}",
+                reason="px_c001_envelope_status_failed",
+                item_id="E3",
+            )
+        if (
+            not env.execution_id_preserved
+            or not env.request_execution_id.strip()
+            or env.request_execution_id != env.response_execution_id
+        ):
+            raise PatchworkAuditError(
+                f"execution_id divergiu na fronteira C ABI (PX-I03): "
+                f"req={env.request_execution_id!r}, resp={env.response_execution_id!r}",
+                reason="px_c001_execution_id_mismatch",
+                item_id="E3",
+            )
+        if len(env.boundary_tag_hex) != 16:
+            raise PatchworkAuditError(
+                f"boundary_tag_hex inválido para {env.request_execution_id!r}: {env.boundary_tag_hex!r}",
+                reason="px_c001_invalid_boundary_tag",
+                item_id="E3",
+            )
+
+    if manifest is not None:
+        expected_pairs = [
+            (run.seed, cond.condition)
+            for run in manifest.seed_runs
+            for cond in (run.individual, run.collective, run.collective_degraded)
+        ]
+        actual_pairs = [(env.seed, env.condition) for env in attestation.verified_envelopes]
+        if actual_pairs != expected_pairs:
+            raise PatchworkAuditError(
+                "cobertura dos envelopes C ABI diverge das seeds/condições do manifesto D09-C01",
+                reason="px_c001_envelope_coverage_mismatch",
+                item_id="E3",
+            )
+
+    expected_att_digest = attestation.recompute_digest()
+    if (
+        not _is_valid_sha256_hex(attestation.attestation_digest_sha256)
+        or attestation.attestation_digest_sha256 != expected_att_digest
+    ):
+        raise PatchworkAuditError(
+            f"digest SHA-256 JCS divergente em PxCAbiBoundaryAttestation: "
+            f"esperado {expected_att_digest}, obtido {attestation.attestation_digest_sha256}",
+            reason="px_c001_attestation_digest_mismatch",
+            item_id="E3",
+        )
+
+    return {
+        "abi_contract_version": attestation.substrate_card.abi_contract_version,
+        "abi_guard_selftest_passed": True,
+        "attestation_digest_sha256": attestation.attestation_digest_sha256,
+        "binary_sha256": attestation.substrate_card.binary_sha256,
+        "card_digest_sha256": attestation.substrate_card.card_digest_sha256,
+        "compiler_name": attestation.substrate_card.compiler_name,
+        "envelopes_verified": len(attestation.verified_envelopes),
+        "epistemic_separation_preserved": True,
+        "execution_ids_preserved": True,
+        "interop_id": attestation.interop_id,
+        "malformed_probe_rejected": True,
+        "sanitizers_enabled": list(attestation.substrate_card.sanitizers_enabled),
+        "substrate_id": attestation.substrate_id,
+        "verified": True,
+    }
+
+
 def verify_d09_c01_coordination_ablation_evidence(
     manifest: CoordinationAblationManifest,
+    *,
+    require_c_abi_substrate: bool = False,
+    verify_binary_on_disk: bool = True,
 ) -> dict[str, Any]:
     """Consumidor fail-closed de evidência do experimento D09-C01 (`AACA-D09-EXP-001`).
 
     Valida exclusivamente os invariantes de controle (equivalência de orçamento `B`,
     aplicação efetiva da ablação em `collective_degraded`, consistência exata de
-    `delta_c_coord`/`delta_c_ablation`/`observed_outcome` e digest JCS canônico) sem
-    impor viés de sinal sobre `delta_c_coord`.
+    `delta_c_coord`/`delta_c_ablation`/`observed_outcome`, fronteira C ABI
+    `PX-INTEROP-001`/`PX-C-001` + `LanguageSubstrateCard` quando presente/exigida e
+    digest JCS canônico) sem impor viés de sinal sobre `delta_c_coord`.
     """
     if not isinstance(manifest, CoordinationAblationManifest):
         raise PatchworkAuditError(
@@ -2197,6 +2349,21 @@ def verify_d09_c01_coordination_ablation_evidence(
             item_id="E3",
         )
 
+    substrate_summary: dict[str, Any] | None = None
+    if manifest.px_c_abi_attestation is None:
+        if require_c_abi_substrate:
+            raise PatchworkAuditError(
+                "atestação da fronteira C ABI (PX-INTEROP-001 / PX-C-001) ausente no manifesto D09-C01",
+                reason="px_c001_missing_substrate_attestation",
+                item_id="E3",
+            )
+    else:
+        substrate_summary = verify_px_c001_substrate_boundary(
+            manifest.px_c_abi_attestation,
+            manifest=manifest,
+            verify_binary_on_disk=verify_binary_on_disk,
+        )
+
     expected_digest = manifest.recompute_digest()
     if (
         not _is_valid_sha256_hex(manifest.manifest_digest_sha256)
@@ -2209,10 +2376,11 @@ def verify_d09_c01_coordination_ablation_evidence(
             item_id="E3",
         )
 
-    return {
+    summary: dict[str, Any] = {
         "ablation_control_verified": True,
         "budget_b": manifest.budget_b,
         "budget_equivalence_verified": True,
+        "c_abi_substrate_verified": substrate_summary is not None,
         "c_best_individual_bps": manifest.c_best_individual_bps,
         "c_collective_bps": manifest.c_collective_bps,
         "c_collective_degraded_bps": manifest.c_collective_degraded_bps,
@@ -2225,6 +2393,9 @@ def verify_d09_c01_coordination_ablation_evidence(
         "seeds_count": len(manifest.seeds),
         "verified": True,
     }
+    if substrate_summary is not None:
+        summary["px_c001_substrate"] = substrate_summary
+    return summary
 
 
 def verify_patchwork_scorecard_gate(

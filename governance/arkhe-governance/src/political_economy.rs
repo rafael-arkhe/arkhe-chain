@@ -22,19 +22,49 @@ const POL_G1_SIGNATURE_DOMAIN: &[u8] = b"arkhe.pol_g1.concentration_card.v1:";
 /// Escala máxima em pontos-base inteiros (`10_000 bps = 100,00%`).
 pub const POL_G1_BPS_SCALE: u32 = 10_000;
 
-/// Allowlist estrita de regiões aceitas em snapshots `POL-G1`.
-pub const POL_G1_ALLOWED_REGIONS: &[&str] = &["apac", "br", "emea", "eu", "global", "latam", "na"];
+/// Códigos não segmentados explicitamente proibidos em snapshots `POL-G1`.
+pub const POL_G1_FORBIDDEN_UNSEGMENTED_CODES: &[&str] = &[
+    "",
+    "001",
+    "ALL",
+    "ANY",
+    "GLOBAL",
+    "WORLD",
+    "UNSEGMENTED",
+    "UNKNOWN",
+    "GENERAL",
+    "N/A",
+    "NA",
+    "NONE",
+    "TBD",
+    "TODO",
+    "PLACEHOLDER",
+];
 
-/// Allowlist estrita de setores aceitos em snapshots `POL-G1`.
+/// Allowlist estrita de regiões segmentadas (ISO-3166 alpha-2/subdivisão e UN M49,
+/// proibindo `"global"`, `"na"` e `"001"`) alinhada a `scripts/release_governance_contract.py`.
+pub const POL_G1_ALLOWED_REGIONS: &[&str] = &[
+    "142", "150", "419", "AU", "BR", "BR-SP", "CA", "DE", "EU", "FR", "GB", "IN", "JP", "MX", "SG",
+    "US",
+];
+
+/// Allowlist estrita de setores padronizados (`CNAE-*`/`ISIC-*`, proibindo slugs livres)
+/// alinhada a `scripts/release_governance_contract.py`.
 pub const POL_G1_ALLOWED_SECTORS: &[&str] = &[
-    "ai_foundation",
-    "cloud_compute",
-    "data_infrastructure",
-    "energy",
-    "financial_services",
-    "healthcare",
-    "public_sector",
-    "telecom",
+    "CNAE-3511",
+    "CNAE-6110",
+    "CNAE-6201",
+    "CNAE-6311",
+    "CNAE-6421",
+    "CNAE-8411",
+    "CNAE-8610",
+    "ISIC-D35",
+    "ISIC-J61",
+    "ISIC-J62",
+    "ISIC-J63",
+    "ISIC-K64",
+    "ISIC-O84",
+    "ISIC-Q86",
 ];
 
 /// Dimensões obrigatórias de concentração de poder avaliadas em `POL-G1`.
@@ -400,13 +430,23 @@ impl SignedConcentrationCard {
     }
 }
 
-/// Verifica se `region` pertence exatamente à allowlist estrita [`POL_G1_ALLOWED_REGIONS`].
+/// Verifica se `region` pertence exatamente à allowlist estrita [`POL_G1_ALLOWED_REGIONS`]
+/// e não corresponde a código não segmentado proibido (`"global"`, `"na"`, `"001"`, etc.).
 pub fn is_allowed_region(region: &str) -> bool {
+    let upper = region.trim().to_ascii_uppercase();
+    if POL_G1_FORBIDDEN_UNSEGMENTED_CODES.contains(&upper.as_str()) {
+        return false;
+    }
     POL_G1_ALLOWED_REGIONS.contains(&region)
 }
 
-/// Verifica se `sector` pertence exatamente à allowlist estrita [`POL_G1_ALLOWED_SECTORS`].
+/// Verifica se `sector` pertence exatamente à allowlist estrita [`POL_G1_ALLOWED_SECTORS`]
+/// e não corresponde a código não segmentado proibido.
 pub fn is_allowed_sector(sector: &str) -> bool {
+    let upper = sector.trim().to_ascii_uppercase();
+    if POL_G1_FORBIDDEN_UNSEGMENTED_CODES.contains(&upper.as_str()) {
+        return false;
+    }
     POL_G1_ALLOWED_SECTORS.contains(&sector)
 }
 
@@ -554,8 +594,8 @@ mod tests {
     fn sample_snapshot() -> ConcentrationSnapshot {
         ConcentrationSnapshot {
             snapshot_id: "pol-g1-unit-001".to_string(),
-            region: "latam".to_string(),
-            sector: "cloud_compute".to_string(),
+            region: "BR".to_string(),
+            sector: "ISIC-J63".to_string(),
             observed_at_utc: "2026-12-24T12:00:00Z".to_string(),
             dimensions: vec![
                 DimensionConcentration::from_shares(
@@ -573,6 +613,56 @@ mod tests {
                 )
                 .unwrap(),
             ],
+        }
+    }
+
+    #[test]
+    fn rejects_unsegmented_global_and_na_codes() {
+        for forbidden_region in [
+            "global", "GLOBAL", "na", "NA", "001", "all", "ALL", "latam", "apac", "emea", "br",
+        ] {
+            assert!(
+                !is_allowed_region(forbidden_region),
+                "região não segmentada ou fora do padrão ISO-3166/UN M49 deve ser rejeitada: {forbidden_region}"
+            );
+            let mut snap = sample_snapshot();
+            snap.region = forbidden_region.to_string();
+            assert_eq!(
+                snap.validate(),
+                Err(PoliticalEconomyError::UnlistedRegion {
+                    region: forbidden_region.to_string(),
+                })
+            );
+        }
+
+        for forbidden_sector in [
+            "global",
+            "na",
+            "ALL",
+            "ai_foundation",
+            "cloud_compute",
+            "data_infrastructure",
+            "healthcare",
+        ] {
+            assert!(
+                !is_allowed_sector(forbidden_sector),
+                "setor não padronizado fora de CNAE/ISIC deve ser rejeitado: {forbidden_sector}"
+            );
+            let mut snap = sample_snapshot();
+            snap.sector = forbidden_sector.to_string();
+            assert_eq!(
+                snap.validate(),
+                Err(PoliticalEconomyError::UnlistedSector {
+                    sector: forbidden_sector.to_string(),
+                })
+            );
+        }
+
+        for valid_region in ["BR", "BR-SP", "US", "DE", "419", "150"] {
+            assert!(is_allowed_region(valid_region));
+        }
+        for valid_sector in ["CNAE-6201", "CNAE-6311", "ISIC-J62", "ISIC-J63"] {
+            assert!(is_allowed_sector(valid_sector));
         }
     }
 
