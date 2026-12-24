@@ -35,7 +35,7 @@ pub trait WitnessSigner: Send + Sync {
     }
 }
 
-/// Limite máximo de corpo de resposta HTTP aceito de uma testemunha (2 MiB).
+/// Limite máximo de corpo de resposta HTTP aceito de upstreams do gateway (2 MiB).
 pub const MAX_WITNESS_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const DEFAULT_WITNESS_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -102,54 +102,74 @@ fn is_forbidden_witness_host(host: &str) -> bool {
     }
 }
 
-/// Valida o endpoint HTTP de uma testemunha contra SSRF: rejeita `userinfo`,
+/// Valida o endpoint HTTP de um upstream contra SSRF: rejeita `userinfo`,
 /// endereços link-local (`169.254.0.0/16`, `fe80::/10`), endpoints de metadados
 /// (`metadata.google.internal`, `fd00:ec2::254`) e `http://` não-loopback.
-pub fn validate_witness_endpoint(raw: &str) -> Result<String, GatewayError> {
+pub(crate) fn validate_upstream_endpoint(
+    raw: &str,
+    label: &str,
+    map_err: impl Fn(String) -> GatewayError,
+) -> Result<String, GatewayError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(GatewayError::WitnessQuorum(
-            "endpoint de testemunha vazio".into(),
-        ));
+        return Err(map_err(format!("endpoint de {label} vazio")));
     }
-    let parsed = reqwest::Url::parse(trimmed).map_err(|e| {
-        GatewayError::WitnessQuorum(format!("endpoint de testemunha inválido: {e}"))
-    })?;
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| map_err(format!("endpoint de {label} inválido: {e}")))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(GatewayError::WitnessQuorum(
-            "endpoint de testemunha não pode conter credenciais userinfo".into(),
-        ));
+        return Err(map_err(format!(
+            "endpoint de {label} não pode conter credenciais userinfo"
+        )));
     }
     let scheme = parsed.scheme();
     if scheme != "https" && scheme != "http" {
-        return Err(GatewayError::WitnessQuorum(
-            "endpoint de testemunha deve usar esquema https ou http (loopback)".into(),
-        ));
+        return Err(map_err(format!(
+            "endpoint de {label} deve usar esquema https ou http (loopback)"
+        )));
     }
-    let host = parsed.host_str().ok_or_else(|| {
-        GatewayError::WitnessQuorum("endpoint de testemunha deve incluir host válido".into())
-    })?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| map_err(format!("endpoint de {label} deve incluir host válido")))?;
     if is_forbidden_witness_host(host) {
-        return Err(GatewayError::WitnessQuorum(
-            "endpoint de testemunha bloqueado por proteção anti-SSRF (host proibido)".into(),
-        ));
+        return Err(map_err(format!(
+            "endpoint de {label} bloqueado por proteção anti-SSRF (host proibido)"
+        )));
     }
     if scheme == "http" && !is_loopback_host(host) {
-        return Err(GatewayError::WitnessQuorum(
-            "endpoint de testemunha com http em texto claro só é permitido em loopback".into(),
-        ));
+        return Err(map_err(format!(
+            "endpoint de {label} com http em texto claro só é permitido em loopback"
+        )));
     }
     Ok(parsed.to_string())
 }
 
-async fn read_witness_body_bounded(
+/// Constrói um `reqwest::Client` endurecido com `Policy::none()`, `connect_timeout`
+/// explícito e `timeout` total.
+pub(crate) fn build_hardened_http_client(
+    timeout: Duration,
+    map_err: impl FnOnce(String) -> GatewayError,
+) -> Result<reqwest::Client, GatewayError> {
+    let connect_timeout = DEFAULT_WITNESS_CONNECT_TIMEOUT.min(timeout);
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(connect_timeout)
+        .timeout(timeout)
+        .build()
+        .map_err(|e| map_err(format!("erro cliente HTTP: {e}")))
+}
+
+/// Lê o corpo de uma resposta HTTP respeitando o teto `max_bytes` tanto via
+/// `Content-Length` quanto por streaming incremental de chunks.
+pub(crate) async fn read_response_body_bounded(
     mut resp: reqwest::Response,
     max_bytes: usize,
+    label: &str,
+    map_err: impl Fn(String) -> GatewayError,
 ) -> Result<Vec<u8>, GatewayError> {
     if let Some(len) = resp.content_length() {
         if len > max_bytes as u64 {
-            return Err(GatewayError::WitnessQuorum(format!(
-                "resposta da testemunha excedeu o limite de 2 MiB ({len} bytes > {max_bytes})"
+            return Err(map_err(format!(
+                "resposta de {label} excedeu o limite de 2 MiB ({len} bytes > {max_bytes})"
             )));
         }
     }
@@ -157,17 +177,31 @@ async fn read_witness_body_bounded(
     while let Some(chunk) = resp
         .chunk()
         .await
-        .map_err(|e| GatewayError::WitnessQuorum(format!("erro ao ler corpo da testemunha: {e}")))?
+        .map_err(|e| map_err(format!("erro ao ler corpo de {label}: {e}")))?
     {
         let next_len = body.len().saturating_add(chunk.len());
         if next_len > max_bytes {
-            return Err(GatewayError::WitnessQuorum(format!(
-                "resposta da testemunha excedeu o limite de 2 MiB ({next_len} bytes > {max_bytes})"
+            return Err(map_err(format!(
+                "resposta de {label} excedeu o limite de 2 MiB ({next_len} bytes > {max_bytes})"
             )));
         }
         body.extend_from_slice(&chunk);
     }
     Ok(body)
+}
+
+/// Valida o endpoint HTTP de uma testemunha contra SSRF: rejeita `userinfo`,
+/// endereços link-local (`169.254.0.0/16`, `fe80::/10`), endpoints de metadados
+/// (`metadata.google.internal`, `fd00:ec2::254`) e `http://` não-loopback.
+pub fn validate_witness_endpoint(raw: &str) -> Result<String, GatewayError> {
+    validate_upstream_endpoint(raw, "testemunha", GatewayError::WitnessQuorum)
+}
+
+async fn read_witness_body_bounded(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, GatewayError> {
+    read_response_body_bounded(resp, max_bytes, "testemunha", GatewayError::WitnessQuorum).await
 }
 
 /// Cliente HTTP autenticado para um serviço de testemunha em host separado.
@@ -193,13 +227,7 @@ impl HttpWitnessSigner {
         let validated_endpoint = validate_witness_endpoint(&raw_endpoint)?;
         let timeout = Duration::from_millis(timeout_ms.max(500));
         let health_timeout = Duration::from_millis(timeout_ms.clamp(250, 1_500));
-        let connect_timeout = DEFAULT_WITNESS_CONNECT_TIMEOUT.min(timeout);
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(connect_timeout)
-            .timeout(timeout)
-            .build()
-            .map_err(|e| GatewayError::WitnessQuorum(format!("erro cliente HTTP: {e}")))?;
+        let client = build_hardened_http_client(timeout, GatewayError::WitnessQuorum)?;
         Ok(Self {
             endpoint: validated_endpoint,
             bearer_token: bearer_token.into(),
