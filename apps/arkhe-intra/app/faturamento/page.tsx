@@ -3,6 +3,7 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { triggerBlobDownload } from '@arkhe/offline-web-policy/blob-download';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -15,7 +16,6 @@ import {
   Trash2,
 } from 'lucide-react';
 import { api, ApiError } from '@/lib/client';
-import { triggerBlobDownload } from '@/lib/audit-client';
 import {
   canAccessRoute,
   type BillingCheckoutResponse,
@@ -707,10 +707,9 @@ function FaturamentoPageContent() {
   }
 
   function handleExportInvoicesCsv() {
-    if (filteredInvoices.length === 0 || typeof window === 'undefined') return;
+    if (filteredInvoices.length === 0) return;
     const csv = formatInvoicesCsv(filteredInvoices);
-    const blob = new Blob([`\uFEFF${csv}`], { type: 'text/csv;charset=utf-8;' });
-    triggerBlobDownload(blob, `faturas-${selectedCycle}.csv`);
+    triggerBlobDownload(`\uFEFF${csv}`, 'text/csv;charset=utf-8;', `faturas-${selectedCycle}.csv`);
   }
 
   async function handleStartCheckout(planTier: string) {
