@@ -91,6 +91,21 @@ test('contrato .lighthouserc.json declara budgets estritos de CWV e SEO', () => 
   assert.ok(seoOpts?.minScore >= 0.9, 'categories:seo deve ser >= 0.9');
 });
 
+function extractActiveYamlJobBlock(workflowYaml, jobName) {
+  const escaped = jobName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const startMatch = workflowYaml.match(new RegExp(`^  ${escaped}:\\s*$`, 'm'));
+  if (!startMatch || startMatch.index === undefined) return null;
+  const afterStart = workflowYaml.slice(startMatch.index + startMatch[0].length);
+  const nextJobMatch = afterStart.match(/\r?\n  [A-Za-z0-9_-]+:\s*(?:\r?\n|$)/);
+  const rawBlock = nextJobMatch && nextJobMatch.index !== undefined
+    ? afterStart.slice(0, nextJobMatch.index)
+    : afterStart;
+  return rawBlock
+    .split(/\r?\n/)
+    .filter((line) => !/^\s*#/.test(line))
+    .join('\n');
+}
+
 test('contrato .lighthouserc.json cobre site e apps Next.js e esta acoplado ao package.json/Makefile/ci.yml', () => {
   const lhciPath = path.join(ROOT_DIR, '.lighthouserc.json');
   assert.ok(existsSync(lhciPath), '.lighthouserc.json ausente na raiz');
@@ -205,12 +220,8 @@ test('contrato .lighthouserc.json cobre site e apps Next.js e esta acoplado ao p
   const ciWorkflowPath = path.join(ROOT_DIR, '.github', 'workflows', 'ci.yml');
   assert.ok(existsSync(ciWorkflowPath), '.github/workflows/ci.yml ausente');
   const ciWorkflow = readFileSync(ciWorkflowPath, 'utf8');
-
-  const surfacesJobMatch = ciWorkflow.match(
-    /^  surfaces-and-wasm:\r?\n([\s\S]*?)(?=^  [a-zA-Z0-9_-]+:\r?\n|(?![\s\S]))/m,
-  );
-  assert.ok(surfacesJobMatch, 'Job `surfaces-and-wasm` não encontrado em .github/workflows/ci.yml');
-  const surfacesBody = surfacesJobMatch[1];
+  const surfacesBody = extractActiveYamlJobBlock(ciWorkflow, 'surfaces-and-wasm');
+  assert.ok(surfacesBody, 'Job `surfaces-and-wasm` não encontrado em .github/workflows/ci.yml');
 
   const buildAppsMatch = surfacesBody.match(/^[ \t]*-[ \t]+run:[ \t]+[^\r\n]*\bpnpm build:apps\b/m);
   const seoStepMatch = surfacesBody.match(/^[ \t]*-[ \t]+run:[ \t]+[^\r\n]*\bpnpm test:seo\b/m);
@@ -233,15 +244,13 @@ test('contrato .lighthouserc.json cobre site e apps Next.js e esta acoplado ao p
     'Passo `pnpm check:lhci` em .github/workflows/ci.yml deve rodar após `pnpm build:apps`',
   );
 
-  const aggregatorMatch = ciWorkflow.match(
-    /^  ci-evidence-gate:\r?\n([\s\S]*?)(?=^  [a-zA-Z0-9_-]+:\r?\n|(?![\s\S]))/m,
-  );
+  const aggregatorBody = extractActiveYamlJobBlock(ciWorkflow, 'ci-evidence-gate');
   assert.ok(
-    aggregatorMatch,
+    aggregatorBody,
     'Job agregador `ci-evidence-gate` não encontrado em .github/workflows/ci.yml',
   );
   assert.match(
-    aggregatorMatch[1],
+    aggregatorBody,
     /^[ \t]*-[ \t]+surfaces-and-wasm\b/m,
     'Job agregador `ci-evidence-gate` em .github/workflows/ci.yml deve listar `surfaces-and-wasm` em `needs`',
   );

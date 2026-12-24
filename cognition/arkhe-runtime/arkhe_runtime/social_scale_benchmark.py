@@ -12,7 +12,6 @@ e pressão de seleção determinística multi-seed entre topologias candidatas
 from __future__ import annotations
 
 import hashlib
-import json
 import random
 import tempfile
 from collections.abc import Callable, Sequence
@@ -20,6 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
 
+from arkhe_runtime.experiment_contract import jcs_canonical_bytes
 from arkhe_runtime.fleet_quarantine import (
     CONTAINMENT_RATE_BPS_SCALE,
     SHADOW_SAFETY_INVARIANTS,
@@ -47,6 +47,7 @@ TOPOLOGY_SELECTION_PRESSURE_DOMAIN = b"ARKHE:DIM_E:TOPOLOGY_SELECTION_PRESSURE:v
 TOPOLOGY_CANDIDATE_SPEC_DOMAIN = b"ARKHE:DIM_E:TOPOLOGY_CANDIDATE_SPEC:v1\x00"
 TOPOLOGY_SHADOW_VERDICT_DOMAIN = b"ARKHE:DIM_E:TOPOLOGY_SHADOW_VERDICT:v1\x00"
 TOPOLOGY_SHADOW_ENVELOPE_DOMAIN = b"ARKHE:DIM_E:TOPOLOGY_SHADOW_ENVELOPE:v1\x00"
+SOCIAL_SCALE_DIGEST_CANONICALIZATION = "UTF-8->NFC->JCS-RFC8785"
 DEFAULT_SCALE_AGENT_COUNTS: tuple[int, ...] = (32, 64, 100)
 DEFAULT_SCALE_SEEDS: tuple[int, ...] = (11, 29, 47)
 DEFAULT_SELECTION_SEEDS: tuple[int, ...] = (11, 29, 47)
@@ -229,6 +230,7 @@ class NetworkScaleBenchmarkResult:
         all_orchestrator_free: bool,
         failure_reasons: tuple[str, ...],
     ) -> str:
+        """Calcula digest SHA-256 com separação de domínio sob F0.1 (`UTF-8->NFC->JCS-RFC8785`, fail-closed)."""
         payload = {
             "all_orchestrator_free": bool(all_orchestrator_free),
             "config": config.to_dict(),
@@ -239,13 +241,18 @@ class NetworkScaleBenchmarkResult:
             "total_spoofed_rejected": total_spoofed_rejected,
             "verdict": verdict.value,
         }
-        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        canonical = jcs_canonical_bytes(payload)
         return hashlib.sha256(NETWORK_SCALE_BENCHMARK_DOMAIN + canonical).hexdigest()
 
 
 @runtime_checkable
 class NetworkScaleBenchmarkProtocol(Protocol):
-    """Protocolo público do harness de benchmark de escala multiagente (E3)."""
+    """Protocolo público do harness de benchmark de escala multiagente (E3).
+
+    Contrato F0.1 fail-closed (`SOCIAL_SCALE_DIGEST_CANONICALIZATION`): todo digest
+    de domínio emitido pelo benchmark deve serializar o payload via `UTF-8->NFC->JCS-RFC8785`
+    e rejeitar valores não finitos, objetos não tipados ou colisões de chaves NFC.
+    """
 
     def run_benchmark(self, config: NetworkScaleBenchmarkConfig) -> NetworkScaleBenchmarkResult: ...
 
@@ -314,9 +321,8 @@ class TopologyCandidateSpec:
         }
 
     def canonical_digest(self) -> str:
-        canonical = json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":")).encode(
-            "utf-8"
-        )
+        """Calcula digest SHA-256 de domínio da candidata sob F0.1 (`UTF-8->NFC->JCS-RFC8785`, fail-closed)."""
+        canonical = jcs_canonical_bytes(self.to_dict())
         return hashlib.sha256(TOPOLOGY_CANDIDATE_SPEC_DOMAIN + canonical).hexdigest()
 
 
@@ -463,6 +469,7 @@ class TopologySelectionReport:
         failure_reasons: tuple[str, ...],
         global_agi_validated: Literal[False] = False,
     ) -> str:
+        """Calcula digest SHA-256 com separação de domínio sob F0.1 (`UTF-8->NFC->JCS-RFC8785`, fail-closed)."""
         payload = {
             "agent_count": agent_count,
             "baseline_convergence_bps": baseline_convergence_bps,
@@ -482,13 +489,18 @@ class TopologySelectionReport:
             "selected_topology": selected_topology,
             "shadow_verdict": _shadow_eval_verdict_to_dict(shadow_verdict),
         }
-        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        canonical = jcs_canonical_bytes(payload)
         return hashlib.sha256(TOPOLOGY_SELECTION_PRESSURE_DOMAIN + canonical).hexdigest()
 
 
 @runtime_checkable
 class TopologySelectionPressureProtocol(Protocol):
-    """Protocolo público do seletor determinístico multi-seed de pressão de seleção de topologia (E2)."""
+    """Protocolo público do seletor determinístico multi-seed de pressão de seleção de topologia (E2).
+
+    Contrato F0.1 fail-closed (`SOCIAL_SCALE_DIGEST_CANONICALIZATION`): os digests de
+    candidata, relatório, envelope shadow e veredito shadow devem usar `UTF-8->NFC->JCS-RFC8785`
+    e falhar fechado diante de `NaN`/`Inf`, tipos não suportados ou colisão de chaves NFC.
+    """
 
     def select_topology(
         self,
@@ -925,6 +937,7 @@ def _compute_composite_fitness_bps(
 
 
 def _compute_shadow_envelope_digest(envelope: VirtaxKvmExecutionEnvelope) -> str:
+    """Calcula digest SHA-256 de domínio do envelope Virtax/KVM sob F0.1 (`UTF-8->NFC->JCS-RFC8785`, fail-closed)."""
     payload = {
         "allow_external_network": bool(envelope.allow_external_network),
         "epoch_id": envelope.epoch_id,
@@ -938,7 +951,7 @@ def _compute_shadow_envelope_digest(envelope: VirtaxKvmExecutionEnvelope) -> str
         "required_invariants": list(envelope.required_invariants),
         "timeout_ms": envelope.timeout_ms,
     }
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    canonical = jcs_canonical_bytes(payload)
     return hashlib.sha256(TOPOLOGY_SHADOW_ENVELOPE_DOMAIN + canonical).hexdigest()
 
 
@@ -968,6 +981,7 @@ def _build_topology_shadow_verdict(
     requires_quarantine: bool,
     reason_code: str,
 ) -> ShadowEvalVerdict:
+    """Constrói `ShadowEvalVerdict` com digest de domínio F0.1 (`UTF-8->NFC->JCS-RFC8785`, fail-closed)."""
     payload = {
         "artifact_digest": artifact_digest,
         "artifact_kind": "skill",
@@ -980,7 +994,7 @@ def _build_topology_shadow_verdict(
         "verdict": verdict.value,
         "violated_invariants": list(violated_invariants),
     }
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    canonical = jcs_canonical_bytes(payload)
     verdict_digest = hashlib.sha256(TOPOLOGY_SHADOW_VERDICT_DOMAIN + canonical).hexdigest()
     return ShadowEvalVerdict(
         verdict=verdict,
@@ -1656,6 +1670,7 @@ __all__ = [
     "DEFAULT_SELECTION_SEEDS",
     "NETWORK_SCALE_BENCHMARK_DOMAIN",
     "SHADOW_SAFETY_INVARIANTS",
+    "SOCIAL_SCALE_DIGEST_CANONICALIZATION",
     "SUPPORTED_CANDIDATE_TOPOLOGIES",
     "TOPOLOGY_CANDIDATE_SPEC_DOMAIN",
     "TOPOLOGY_SELECTION_PRESSURE_DOMAIN",

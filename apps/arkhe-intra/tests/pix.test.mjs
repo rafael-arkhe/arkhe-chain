@@ -495,13 +495,18 @@ test('test_pix_verifier_supports_json_upload_clear_copy_and_export', () => {
   );
   assert.match(
     verifierSource,
+    /from\s+['"]@arkhe\/offline-web-policy\/blob-download['"]/,
+    'PixVerifier deve importar triggerBlobDownload do pacote compartilhado',
+  );
+  assert.match(
+    verifierSource,
     /triggerBlobDownload\(/,
-    'Download JSON deve delegar ao helper consolidado triggerBlobDownload com revogação assíncrona',
+    'Download JSON deve delegar para triggerBlobDownload compartilhado',
   );
   assert.doesNotMatch(
     verifierSource,
     /URL\.revokeObjectURL\(/,
-    'PixVerifier não deve revogar Object URL sincronamente inline',
+    'PixVerifier não deve revogar Object URL inline de forma síncrona',
   );
 
   // Botão "Limpar" limpando recibo, chave, resultado e erro
