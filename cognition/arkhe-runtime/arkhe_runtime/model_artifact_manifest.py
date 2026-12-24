@@ -126,6 +126,32 @@ FORBIDDEN_PLACEHOLDER_TOKENS: frozenset[str] = frozenset(
 REASON_UNKNOWN_ARTIFACT_PIN_KEYS = "unknown_artifact_pin_keys"
 REASON_UNKNOWN_AIBOM_KEYS = "unknown_aibom_keys"
 REASON_FORBIDDEN_PLACEHOLDER_VALUE = "forbidden_placeholder_value"
+
+EXPRESSIVITY_OUT_OF_CLASS = "OUT_OF_CLASS"
+REASON_MISSING_EXPRESSIVITY_CLASS = "missing_expressivity_class"
+REASON_INVALID_EXPRESSIVITY_CLASS = "invalid_expressivity_class"
+REASON_TC0_PERMUTATION_COMPOSITION_OUT_OF_CLASS = "tc0_permutation_composition_out_of_class"
+REASON_MISSING_NEGATIVE_BENCHMARK_REPORT = "missing_negative_benchmark_report"
+REASON_INVALID_NEGATIVE_BENCHMARK_REPORT = "invalid_negative_benchmark_report"
+REASON_EXPRESSIVITY_CLASS_MISMATCH = "expressivity_class_mismatch"
+REASON_HYBRID_EXPLICIT_STATE_REQUIRED = "hybrid_explicit_state_required"
+REASON_PERMUTATION_COMPOSITION_BENCHMARK_FAILED = "permutation_composition_benchmark_failed"
+ALLOWED_NEGATIVE_BENCHMARK_REPORT_KEYS: frozenset[str] = frozenset(
+    {
+        "benchmark_id",
+        "chance_baseline",
+        "claims_permutation_composition",
+        "classification",
+        "expressivity_class",
+        "has_explicit_external_state",
+        "measured_accuracy",
+        "permutation_group_order",
+        "report_digest",
+        "sequence_length",
+        "task_family",
+        "unresolved_failure_modes",
+    }
+)
 RING0_MTACE_TARGETS: tuple[str, str] = ("H4", "FS")
 RING0_FS_STATES: frozenset[str] = frozenset({"in-flight", "consumed"})
 RING0_FS_ESCALATION_CHAIN: tuple[str, ...] = ("FS", "R6", "H5", "L5", "V1")
@@ -164,6 +190,59 @@ class PretrainingScaleTier(str, Enum):
 ALLOWED_PRETRAINING_SCALE_TIERS: frozenset[str] = frozenset(
     tier.value for tier in PretrainingScaleTier
 )
+
+
+class ExpressivityClass(str, Enum):
+    """Classes teóricas de expressividade arquitetural exigidas no `ModelRegistry` (ARCH-G1)."""
+
+    TC0 = "TC0"
+    NC1 = "NC1"
+    HYBRID_EXPLICIT_STATE = "HYBRID_EXPLICIT_STATE"
+
+
+ALLOWED_EXPRESSIVITY_CLASSES: frozenset[str] = frozenset(
+    member.value for member in ExpressivityClass
+)
+
+
+class PermutationCompositionVerdict(str, Enum):
+    """Classificação do gate negativo de composição de permutação (ARCH-G2)."""
+
+    IN_CLASS = "IN_CLASS"
+    OUT_OF_CLASS = "OUT_OF_CLASS"
+
+
+@dataclass(frozen=True)
+class NegativeBenchmarkReport:
+    """Relatório estruturado de benchmark negativo obrigatório na promoção L2 (ARCH-G2).
+
+    Registra explicitamente os modos de falha que a arquitetura não resolve e a
+    avaliação de composição de permutação (ex.: grupo simétrico S_5).
+    """
+
+    benchmark_id: str
+    expressivity_class: ExpressivityClass | str
+    task_family: str
+    permutation_group_order: int
+    sequence_length: int
+    measured_accuracy: float
+    chance_baseline: float
+    claims_permutation_composition: bool = False
+    has_explicit_external_state: bool = False
+    unresolved_failure_modes: tuple[str, ...] = ()
+    classification: PermutationCompositionVerdict | str | None = None
+    report_digest: str | None = None
+
+
+@dataclass(frozen=True)
+class PermutationCompositionGateResult:
+    """Resultado auditável do gate de expressividade e composição de permutação (ARCH-G1..G2)."""
+
+    expressivity_class: ExpressivityClass
+    classification: PermutationCompositionVerdict
+    allowed_for_promotion: bool
+    reason: str
+    negative_benchmark_report: NegativeBenchmarkReport
 
 
 class ModelArtifactManifestError(ValueError):
@@ -692,6 +771,7 @@ class ModelArtifactManifest:
     seed: int
     provenance: ArtifactProvenanceBlock | None = None
     harness: HarnessArtifactBlock | None = None
+    expressivity_class: ExpressivityClass | str | None = None
     schema_version: str = MODEL_ARTIFACT_MANIFEST_SCHEMA_VERSION
     signature_label: str | CryptoSignatureLabel = MODEL_ARTIFACT_SIGNATURE_LABEL
 
@@ -1328,6 +1408,9 @@ class ModelPromotionRecord:
     aibom_digest: str | None = None
     algorithm_card_digest: str | None = None
     derived_epistemic_state: str | None = None
+    expressivity_class: str | None = None
+    permutation_composition_classification: str | None = None
+    negative_benchmark_digest: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1340,6 +1423,7 @@ class ResolvedModelArtifact:
     weights_sha256: str
     manifest_digest: str
     verified: bool = True
+    negative_benchmark_report: NegativeBenchmarkReport | None = None
 
 
 @runtime_checkable
@@ -1369,6 +1453,7 @@ class ModelRegistryLifecycleAdapter(Protocol):
         aibom_document: AibomDocument | None = None,
         algorithm_card: Any | None = None,
         gate_evidence_bundle: Any | None = None,
+        negative_benchmark_report: NegativeBenchmarkReport | None = None,
         gate_kwargs: Mapping[str, Any] | None = None,
         now: int | None = None,
     ) -> ModelPromotionRecord:
@@ -1394,8 +1479,11 @@ __all__ = [
     "ALLOWED_AIBOM_DOCUMENT_KEYS",
     "ALLOWED_AI_ARTIFACT_KINDS",
     "ALLOWED_AI_ARTIFACT_PIN_KEYS",
+    "ALLOWED_EXPRESSIVITY_CLASSES",
+    "ALLOWED_NEGATIVE_BENCHMARK_REPORT_KEYS",
     "ALLOWED_PRETRAINING_SCALE_TIERS",
     "ALLOWED_QAT_SCHEMES",
+    "EXPRESSIVITY_OUT_OF_CLASS",
     "FORBIDDEN_MUTABLE_MODEL_ALIASES",
     "FORBIDDEN_PLACEHOLDER_TOKENS",
     "GOV2_TARGETS",
@@ -1404,7 +1492,15 @@ __all__ = [
     "MODEL_ARTIFACT_SIGNATURE_ALGORITHM",
     "MODEL_ARTIFACT_SIGNATURE_DOMAIN",
     "MODEL_ARTIFACT_SIGNATURE_LABEL",
+    "REASON_EXPRESSIVITY_CLASS_MISMATCH",
     "REASON_FORBIDDEN_PLACEHOLDER_VALUE",
+    "REASON_HYBRID_EXPLICIT_STATE_REQUIRED",
+    "REASON_INVALID_EXPRESSIVITY_CLASS",
+    "REASON_INVALID_NEGATIVE_BENCHMARK_REPORT",
+    "REASON_MISSING_EXPRESSIVITY_CLASS",
+    "REASON_MISSING_NEGATIVE_BENCHMARK_REPORT",
+    "REASON_PERMUTATION_COMPOSITION_BENCHMARK_FAILED",
+    "REASON_TC0_PERMUTATION_COMPOSITION_OUT_OF_CLASS",
     "REASON_UNKNOWN_AIBOM_KEYS",
     "REASON_UNKNOWN_ARTIFACT_PIN_KEYS",
     "REQUIRED_ATTENTION_TYPE",
@@ -1417,6 +1513,7 @@ __all__ = [
     "AiArtifactPin",
     "AibomDocument",
     "ArtifactProvenanceBlock",
+    "ExpressivityClass",
     "HarnessArtifactBlock",
     "ModelArtifactManifest",
     "ModelArtifactManifestError",
@@ -1424,6 +1521,9 @@ __all__ = [
     "ModelPromotionRecord",
     "ModelRegistryLifecycleAdapter",
     "ModelRegistryLifecycleError",
+    "NegativeBenchmarkReport",
+    "PermutationCompositionGateResult",
+    "PermutationCompositionVerdict",
     "PretrainingArchitectureMetadata",
     "PretrainingScaleTier",
     "QatProfileMetadata",
