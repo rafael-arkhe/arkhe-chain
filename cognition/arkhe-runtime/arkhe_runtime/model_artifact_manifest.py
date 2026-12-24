@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import os
 import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
@@ -31,6 +32,11 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PublicKey,
 )
 
+from arkhe_runtime.anti_pickle_guard import (
+    UnsafePickleArtifactError,
+    assert_not_pickle_artifact,
+    assert_not_pickle_file,
+)
 from arkhe_runtime.eval_receipt import (
     EvaluatorKeyRegistry,
     canonical_json_bytes,
@@ -257,13 +263,24 @@ def _require_ed25519_signature_label(value: Any, field_name: str = "signature_la
     return parsed.value
 
 
-def compute_weights_sha256(weights_bytes: bytes) -> str:
-    """Calcula o digest SHA-256 hexadecimal minúsculo dos bytes serializados de pesos."""
+def compute_weights_sha256(
+    weights_bytes: bytes,
+    *,
+    artifact_path: str | os.PathLike[str] | None = None,
+) -> str:
+    """Calcula o digest SHA-256 hexadecimal minúsculo dos bytes serializados de pesos.
+
+    Rejeita em modo fail-closed artefatos `.pkl`/`.pickle` ou payloads pickle protocol 0–5.
+    """
     if not isinstance(weights_bytes, (bytes, bytearray, memoryview)) or len(weights_bytes) == 0:
         raise ModelArtifactManifestError(
             "weights_bytes deve ser sequência não vazia de bytes.",
             reason="empty_weights_bytes",
         )
+    assert_not_pickle_artifact(
+        artifact_path if artifact_path is not None else "<weights_bytes>",
+        bytes(weights_bytes[:4096]),
+    )
     return hashlib.sha256(weights_bytes).hexdigest()
 
 
@@ -810,6 +827,7 @@ class AiArtifactPin:
                     reason="invalid_artifact_uri",
                 )
             uri = self.artifact_uri.strip()
+            assert_not_pickle_artifact(uri, b"")
             uri_lower = uri.lower()
             if "/resolve/" in uri_lower:
                 if (
@@ -1167,6 +1185,9 @@ __all__ = [
     "PretrainingScaleTier",
     "QatProfileMetadata",
     "ResolvedModelArtifact",
+    "UnsafePickleArtifactError",
+    "assert_not_pickle_artifact",
+    "assert_not_pickle_file",
     "compute_weights_sha256",
     "is_mutable_model_alias",
     "sign_model_artifact_manifest",

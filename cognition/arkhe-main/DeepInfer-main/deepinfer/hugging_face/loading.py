@@ -112,12 +112,9 @@ def _detect_pickle_magic_or_opcodes(head: bytes) -> str | None:
     if not head:
         return None
 
-    if (
-        len(head) >= 2
-        and head[0] == 0x80
-        and head[1] in PICKLE_PROTO_VERSIONS
-        and not (head[2:8] == b"\x00\x00\x00\x00\x00\x00" and _looks_like_safetensors_header(head))
-    ):
+    if len(head) >= 2 and head[0] == 0x80 and head[1] in PICKLE_PROTO_VERSIONS:
+        if head[2:8] == b"\x00\x00\x00\x00\x00\x00" and _looks_like_safetensors_header(head):
+            return None
         return f"pickle_protocol_{head[1]}_magic_bytes"
 
     seen: list[str] = []
@@ -301,6 +298,7 @@ def compute_hf_model_digest(hf_dir: Path) -> str:
 
     outer = hashlib.sha256(MODEL_DIGEST_DOMAIN)
     for rel_path in sorted(entries):
+        assert_not_pickle_file(entries[rel_path])
         size, file_hex = _sha256_file(entries[rel_path])
         outer.update(f"{rel_path}\0{size}\0{file_hex}\n".encode())
     return outer.hexdigest()

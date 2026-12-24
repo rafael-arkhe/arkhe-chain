@@ -331,3 +331,85 @@ def test_cli_entrypoints_declare_expected_model_digest_flag() -> None:
         content = (repo_root / rel).read_text(encoding="utf-8")
         assert '"--expected-model-digest"' in content, f"{rel} deve expor a flag --expected-model-digest"
         assert "expected_model_digest=args.expected_model_digest" in content, f"{rel} deve propagar args.expected_model_digest"
+
+
+class _PickleExploit:
+    def __reduce__(self) -> tuple[object, tuple[str]]:
+        return (os.system, ("echo should-never-execute",))
+
+
+def test_model_loaders_reject_pickle_extension_and_disguised_magic_bytes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Teste consumidor que falha ao remover o controle anti-pickle de `model_loader.get_model`."""
+    from deepinfer.hugging_face import UnsafePickleArtifactError
+
+    load_model_calls = 0
+
+    class _FakeLoadedModel:
+        def named_parameters(self) -> list[tuple[str, Any]]:
+            return []
+
+        def eval(self) -> _FakeLoadedModel:
+            return self
+
+        def requires_grad_(self, _flag: bool) -> _FakeLoadedModel:
+            return self
+
+    class _FakeModelCls:
+        @staticmethod
+        def load_model(_path: str, _cfg: Any, _skip: bool) -> _FakeLoadedModel:
+            nonlocal load_model_calls
+            load_model_calls += 1
+            return _FakeLoadedModel()
+
+    monkeypatch.setattr(model_loader, "_get_model_architecture", lambda _cfg: _FakeModelCls)
+
+    def _cfg_for(model_path: Path) -> Any:
+        return types.SimpleNamespace(
+            model=str(model_path),
+            expected_model_digest=None,
+            verified_model_digest=None,
+            architecture="DeepseekV4ForCausalLM",
+            dtype="bfloat16",
+            model_cfg=_stub_model_cfg(),
+        )
+
+    # 1. Arquivo `.pkl` / `.pickle` direto ou dentro de diretório de checkpoint falha antes de load_model.
+    for ext in (".pkl", ".pickle"):
+        bad_file = tmp_path / f"weights{ext}"
+        bad_file.write_bytes(b"not-pickle-bytes")
+        with pytest.raises(UnsafePickleArtifactError, match="FAIL_CLOSED"):
+            model_loader.get_model(_cfg_for(bad_file), skip_load=False)
+
+        ckpt_dir = tmp_path / f"ckpt_{ext.lstrip('.')}"
+        ckpt_dir.mkdir()
+        (ckpt_dir / "config.json").write_text('{"vocab_size": 1024}', encoding="utf-8")
+        (ckpt_dir / f"shard{ext}").write_bytes(b"not-pickle-bytes")
+        with pytest.raises(UnsafePickleArtifactError, match="FAIL_CLOSED"):
+            model_loader.get_model(_cfg_for(ckpt_dir), skip_load=False)
+
+    # 2. Payloads pickle (protocolos 0–5) renomeados como `.bin` ou `.pt` falham fechado.
+    for proto in range(6):
+        payload = pickle.dumps(_PickleExploit(), protocol=proto)
+        for disguised_name in (f"weights_p{proto}.bin", f"weights_p{proto}.pt"):
+            disguised_file = tmp_path / disguised_name
+            disguised_file.write_bytes(payload)
+            with pytest.raises(UnsafePickleArtifactError, match="FAIL_CLOSED"):
+                model_loader.get_model(_cfg_for(disguised_file), skip_load=False)
+
+            ckpt_dir = tmp_path / f"ckpt_disguised_{proto}_{disguised_file.suffix.lstrip('.')}"
+            ckpt_dir.mkdir()
+            (ckpt_dir / "config.json").write_text('{"vocab_size": 1024}', encoding="utf-8")
+            (ckpt_dir / disguised_name).write_bytes(payload)
+            with pytest.raises(UnsafePickleArtifactError, match="FAIL_CLOSED"):
+                model_loader.get_model(_cfg_for(ckpt_dir), skip_load=False)
+
+    assert load_model_calls == 0, "load_model jamais deve ser chamado para artefatos pickle"
+
+    # 3. Controle positivo: diretório safetensors válido passa pela guarda e chama load_model.
+    valid_ckpt = _write_indexed_checkpoint(tmp_path / "valid_case")
+    loaded = model_loader.get_model(_cfg_for(valid_ckpt), skip_load=False)
+    assert isinstance(loaded, _FakeLoadedModel)
+    assert load_model_calls == 1
