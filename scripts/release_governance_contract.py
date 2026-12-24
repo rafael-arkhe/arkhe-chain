@@ -11,6 +11,7 @@ Uses only the Python 3.12 standard library (zero external dependencies).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -160,6 +161,37 @@ CLOSEOUT_MD_REL = "docs/RELEASE-GATE-CLOSEOUT.md"
 MANIFEST_REL = "config/release-gates.json"
 RELEASE_POLICY_CONFIG_REL = "config/release-policy.json"
 
+RELEASE_MANIFEST_SCHEMA = "arkhe-release-manifest/v1"
+RELEASE_MANIFEST_SCHEMA_REL = "schemas/release-evidence/release-manifest.v1.schema.json"
+RELEASE_MANIFEST_REL = "config/release-manifest.json"
+RELEASE_MANIFEST_REPOSITORY = "rafael-arkhe/arkhe-chain"
+LINUX_PACKAGING_BUILD_REL = "packaging/linux/build.py"
+UNIFIED_RELEASE_PACKAGING_SCRIPT_REL = "scripts/unified_release_packaging.py"
+
+REQUIRED_RELEASE_INTERFACE_FAMILIES: tuple[str, ...] = (
+    "cli",
+    "desktop_windows",
+    "desktop_linux",
+    "docker_compose",
+    "api_http_grpc",
+    "mcp_server",
+    "sdks",
+)
+REQUIRED_RELEASE_SMOKE_STATUSES: frozenset[str] = frozenset({"PASS", "FAIL", "PENDING"})
+_ZERO_SHA256 = "0" * 64
+_HEX64_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+
+ERR_RELEASE_MANIFEST_SCHEMA_INVALID = "RELEASE_MANIFEST_SCHEMA_INVALID"
+ERR_RELEASE_MANIFEST_MISSING_INTERFACE_FAMILY = "RELEASE_MANIFEST_MISSING_INTERFACE_FAMILY"
+ERR_RELEASE_MANIFEST_DUPLICATE_INTERFACE_FAMILY = "RELEASE_MANIFEST_DUPLICATE_INTERFACE_FAMILY"
+ERR_RELEASE_MANIFEST_SHA256_VALIDATION_DISABLED = "RELEASE_MANIFEST_SHA256_VALIDATION_DISABLED"
+ERR_RELEASE_MANIFEST_SHA256_INVALID = "RELEASE_MANIFEST_SHA256_INVALID"
+ERR_RELEASE_MANIFEST_SHA256_MISMATCH = "RELEASE_MANIFEST_SHA256_MISMATCH"
+ERR_RELEASE_MANIFEST_ARTIFACT_MISSING = "RELEASE_MANIFEST_ARTIFACT_MISSING"
+ERR_RELEASE_MANIFEST_UNSAFE_PATH = "RELEASE_MANIFEST_UNSAFE_PATH"
+ERR_RELEASE_MANIFEST_CONTENT_DIGEST_MISMATCH = "RELEASE_MANIFEST_CONTENT_DIGEST_MISMATCH"
+ERR_RELEASE_MANIFEST_SMOKE_NOT_PASSED = "RELEASE_MANIFEST_SMOKE_NOT_PASSED"
+
 RELEASE_WORKFLOW_RELS = (
     ARKHE_VERIFY_RELEASE_WORKFLOW_REL,
     GATE0_WORKFLOW_REL,
@@ -308,6 +340,10 @@ def _validate_value_against_schema(value: Any, schema: dict[str, Any], path: str
         errors.append(f"{path}: expected constant {schema['const']!r}, got {value!r}")
         return errors
 
+    if "enum" in schema and value not in schema["enum"]:
+        errors.append(f"{path}: value {value!r} not in allowed enum {schema['enum']!r}")
+        return errors
+
     expected_types = schema.get("type")
     if expected_types is not None:
         type_list = [expected_types] if isinstance(expected_types, str) else list(expected_types)
@@ -332,6 +368,9 @@ def _validate_value_against_schema(value: Any, schema: dict[str, Any], path: str
             errors.append(f"{path}: integer {value} > maximum {maximum}")
 
     if isinstance(value, list):
+        min_items = schema.get("minItems")
+        if isinstance(min_items, int) and len(value) < min_items:
+            errors.append(f"{path}: array length {len(value)} < minItems {min_items}")
         item_schema = schema.get("items")
         if isinstance(item_schema, dict):
             for idx, item in enumerate(value):
@@ -367,3 +406,300 @@ def validate_gate0_payload_v2(
     """Validate a Gate 0 report verification payload against `gate0-report-check.v2.schema.json`."""
     resolved_schema = schema if schema is not None else load_gate0_v2_schema(root)
     return _validate_value_against_schema(payload, resolved_schema, "$")
+
+
+class ReleaseArtifactContract(NamedTuple):
+    """Contrato imutável de um artefato ou receita rastreado no manifesto único de release."""
+
+    id: str
+    path: str
+    kind: str
+    sha256: str
+    size_bytes: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "path": self.path,
+            "kind": self.kind,
+            "sha256": self.sha256,
+            "size_bytes": self.size_bytes,
+        }
+
+
+class ReleaseSmokeStatus(NamedTuple):
+    """Contrato imutável do resultado de smoke test de uma família de interface."""
+
+    command: str
+    status: str
+    checked_targets: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "command": self.command,
+            "status": self.status,
+            "checked_targets": list(self.checked_targets),
+        }
+
+
+class ReleaseManifestVerificationResult(NamedTuple):
+    """Resultado determinístico e fail-closed da verificação do manifesto único de release."""
+
+    ok: bool
+    checked_families: tuple[str, ...]
+    checked_artifacts: int
+    error_codes: tuple[str, ...]
+    errors: tuple[str, ...]
+
+
+def load_release_manifest_schema(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
+    """Carrega `schemas/release-evidence/release-manifest.v1.schema.json`."""
+    schema_path = root / RELEASE_MANIFEST_SCHEMA_REL
+    if not schema_path.is_file():
+        raise FileNotFoundError(f"Schema do manifesto de release não encontrado: {schema_path}")
+    data = json.loads(schema_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"Schema do manifesto de release deve ser objeto JSON: {schema_path}")
+    return data
+
+
+def compute_file_sha256(path: Path) -> str:
+    """Calcula o digest SHA-256 hexadecimal determinístico de um arquivo em disco."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def compute_manifest_content_sha256(interfaces: list[dict[str, Any]]) -> str:
+    """Calcula o digest SHA-256 determinístico sobre todas as famílias e artefatos ordenados."""
+    rows: list[str] = []
+    for iface in sorted(interfaces, key=lambda item: str(item.get("family", ""))):
+        family = str(iface.get("family", ""))
+        artifacts = iface.get("artifacts", [])
+        if not isinstance(artifacts, list):
+            continue
+        for artifact in sorted(artifacts, key=lambda item: str(item.get("path", ""))):
+            rows.append(
+                f"{family}:{artifact.get('id', '')}:{artifact.get('path', '')}:"
+                f"{artifact.get('sha256', '')}:{artifact.get('size_bytes', 0)}"
+            )
+    payload = ("\n".join(rows) + "\n").encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _record_manifest_error(
+    error_codes: list[str], errors: list[str], code: str, message: str
+) -> None:
+    if code not in error_codes:
+        error_codes.append(code)
+    errors.append(f"[{code}] {message}")
+
+
+def validate_release_manifest_contract(
+    manifest: dict[str, Any],
+    *,
+    root: Path = DEFAULT_ROOT,
+    schema: dict[str, Any] | None = None,
+    require_smoke_pass: bool = False,
+) -> ReleaseManifestVerificationResult:
+    """Valida o contrato do manifesto único de release contra o schema e invariantes fail-closed."""
+    error_codes: list[str] = []
+    errors: list[str] = []
+
+    if not isinstance(manifest, dict):
+        _record_manifest_error(
+            error_codes,
+            errors,
+            ERR_RELEASE_MANIFEST_SCHEMA_INVALID,
+            "Manifesto de release inválido: esperado objeto JSON.",
+        )
+        return ReleaseManifestVerificationResult(
+            ok=False,
+            checked_families=(),
+            checked_artifacts=0,
+            error_codes=tuple(error_codes),
+            errors=tuple(errors),
+        )
+
+    resolved_schema = schema if schema is not None else load_release_manifest_schema(root)
+    for err in _validate_value_against_schema(manifest, resolved_schema, "$"):
+        _record_manifest_error(error_codes, errors, ERR_RELEASE_MANIFEST_SCHEMA_INVALID, err)
+
+    verification = manifest.get("checksum_verification")
+    if (
+        not isinstance(verification, dict)
+        or verification.get("enabled") is not True
+        or verification.get("fail_closed") is not True
+        or verification.get("algorithm") != "sha256"
+    ):
+        _record_manifest_error(
+            error_codes,
+            errors,
+            ERR_RELEASE_MANIFEST_SHA256_VALIDATION_DISABLED,
+            "Validação SHA-256 obrigatória ausente ou desabilitada no manifesto de release.",
+        )
+
+    interfaces = manifest.get("interfaces")
+    seen_families: list[str] = []
+    artifact_count = 0
+    if isinstance(interfaces, list):
+        for iface in interfaces:
+            if not isinstance(iface, dict):
+                continue
+            family = iface.get("family")
+            if isinstance(family, str):
+                if family in seen_families:
+                    _record_manifest_error(
+                        error_codes,
+                        errors,
+                        ERR_RELEASE_MANIFEST_DUPLICATE_INTERFACE_FAMILY,
+                        f"Família de interface duplicada no manifesto: {family}",
+                    )
+                else:
+                    seen_families.append(family)
+            artifacts = iface.get("artifacts", [])
+            if isinstance(artifacts, list):
+                artifact_count += len(artifacts)
+                for art in artifacts:
+                    if not isinstance(art, dict):
+                        continue
+                    digest = art.get("sha256")
+                    if (
+                        not isinstance(digest, str)
+                        or _HEX64_PATTERN.fullmatch(digest) is None
+                        or digest == _ZERO_SHA256
+                    ):
+                        _record_manifest_error(
+                            error_codes,
+                            errors,
+                            ERR_RELEASE_MANIFEST_SHA256_INVALID,
+                            f"SHA-256 inválido ou zerado para artefato {art.get('path')!r}.",
+                        )
+            if require_smoke_pass:
+                smoke = iface.get("smoke_test")
+                if not isinstance(smoke, dict) or smoke.get("status") != "PASS":
+                    _record_manifest_error(
+                        error_codes,
+                        errors,
+                        ERR_RELEASE_MANIFEST_SMOKE_NOT_PASSED,
+                        f"Smoke test da família {family!r} não está com status PASS.",
+                    )
+
+        missing_families = [
+            fam for fam in REQUIRED_RELEASE_INTERFACE_FAMILIES if fam not in seen_families
+        ]
+        for fam in missing_families:
+            _record_manifest_error(
+                error_codes,
+                errors,
+                ERR_RELEASE_MANIFEST_MISSING_INTERFACE_FAMILY,
+                f"Família de interface obrigatória ausente no manifesto: {fam}",
+            )
+
+        if isinstance(verification, dict):
+            expected_digest = compute_manifest_content_sha256(interfaces)
+            declared_digest = verification.get("manifest_content_sha256")
+            if (
+                declared_digest != expected_digest
+                or verification.get("artifact_count") != artifact_count
+            ):
+                _record_manifest_error(
+                    error_codes,
+                    errors,
+                    ERR_RELEASE_MANIFEST_CONTENT_DIGEST_MISMATCH,
+                    "Digest consolidado ou contagem de artefatos diverge do conteúdo do manifesto.",
+                )
+
+    return ReleaseManifestVerificationResult(
+        ok=len(errors) == 0,
+        checked_families=tuple(seen_families),
+        checked_artifacts=artifact_count,
+        error_codes=tuple(error_codes),
+        errors=tuple(errors),
+    )
+
+
+def verify_release_manifest_checksums(
+    manifest: dict[str, Any],
+    *,
+    root: Path = DEFAULT_ROOT,
+    require_smoke_pass: bool = False,
+) -> ReleaseManifestVerificationResult:
+    """Verifica contrato, presença em disco e integridade SHA-256 real de todos os artefatos."""
+    contract_result = validate_release_manifest_contract(
+        manifest, root=root, require_smoke_pass=require_smoke_pass
+    )
+    error_codes = list(contract_result.error_codes)
+    errors = list(contract_result.errors)
+    resolved_root = root.resolve()
+
+    interfaces = manifest.get("interfaces", []) if isinstance(manifest, dict) else []
+    checked_artifacts = 0
+    if isinstance(interfaces, list):
+        for iface in interfaces:
+            if not isinstance(iface, dict):
+                continue
+            for rel_build in iface.get("build_paths", []):
+                if not isinstance(rel_build, str):
+                    continue
+                target = (resolved_root / rel_build).resolve()
+                if not target.is_relative_to(resolved_root):
+                    _record_manifest_error(
+                        error_codes,
+                        errors,
+                        ERR_RELEASE_MANIFEST_UNSAFE_PATH,
+                        f"Caminho de build fora do repositório: {rel_build}",
+                    )
+                elif not target.exists():
+                    _record_manifest_error(
+                        error_codes,
+                        errors,
+                        ERR_RELEASE_MANIFEST_ARTIFACT_MISSING,
+                        f"Caminho de build ausente no repositório: {rel_build}",
+                    )
+            for art in iface.get("artifacts", []):
+                if not isinstance(art, dict):
+                    continue
+                rel_path = art.get("path")
+                expected_sha = art.get("sha256")
+                expected_size = art.get("size_bytes")
+                if not isinstance(rel_path, str):
+                    continue
+                target = (resolved_root / rel_path).resolve()
+                if not target.is_relative_to(resolved_root):
+                    _record_manifest_error(
+                        error_codes,
+                        errors,
+                        ERR_RELEASE_MANIFEST_UNSAFE_PATH,
+                        f"Caminho de artefato fora do repositório: {rel_path}",
+                    )
+                    continue
+                if not target.is_file():
+                    _record_manifest_error(
+                        error_codes,
+                        errors,
+                        ERR_RELEASE_MANIFEST_ARTIFACT_MISSING,
+                        f"Artefato declarado no manifesto não encontrado em disco: {rel_path}",
+                    )
+                    continue
+                actual_sha = compute_file_sha256(target)
+                actual_size = target.stat().st_size
+                checked_artifacts += 1
+                if actual_sha != expected_sha or actual_size != expected_size:
+                    _record_manifest_error(
+                        error_codes,
+                        errors,
+                        ERR_RELEASE_MANIFEST_SHA256_MISMATCH,
+                        f"Divergência de integridade em {rel_path}: esperado sha256={expected_sha} "
+                        f"({expected_size} B), obtido sha256={actual_sha} ({actual_size} B).",
+                    )
+
+    return ReleaseManifestVerificationResult(
+        ok=len(errors) == 0,
+        checked_families=contract_result.checked_families,
+        checked_artifacts=checked_artifacts,
+        error_codes=tuple(error_codes),
+        errors=tuple(errors),
+    )
