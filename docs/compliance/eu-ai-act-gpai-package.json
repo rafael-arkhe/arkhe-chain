@@ -97,6 +97,23 @@
       "regulatory_alignment_doc": "docs/REGULATORY-ALIGNMENT-2026-10-24.md",
       "pii_redaction_and_tombstone_rule": "Redação determinística de CPF/CNPJ/e-mail/telefone, expiração fail-closed por expires_at_ms e eliminação lógica por doc_id/subject_id (LGPD Art. 18, VI); pisos de guarda em RetentionPolicy (366d total / 92d imediato) com automatic_deletion=false declarado explicitamente"
     },
+    "training_data_provenance_records": [
+      {
+        "source": "arkhe-curated/pt-br-tech-code-fertility-v2",
+        "license": "Apache-2.0",
+        "consent_status": "OPEN_LICENSE_VERIFIED",
+        "copyright_legal_basis": "EXPLICIT_LICENSE_GRANT",
+        "contamination_flags": [],
+        "benchmark_overlap_impact": "DECONTAMINATED_VERIFIED"
+      }
+    ],
+    "versioned_data_card": {
+      "version": "1.0.0",
+      "hash": "c705ac5052281963932588b08f085c293b393b593a9aca82d1219add4d4692c9",
+      "changelog": [
+        "v1.0.0: congelamento inicial do data card F1/GPAI com proveniência verificada, consent_status, base legal TDM/copyright e descontaminação F2/F6."
+      ]
+    },
     "artifacts": [
       "MANIFEST.sha256",
       "cognition/arkhe-runtime/arkhe_runtime/experiment_contract.py",

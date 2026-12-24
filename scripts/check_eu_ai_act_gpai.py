@@ -258,6 +258,214 @@ def _is_positive_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
 
 
+def _is_non_zero_sha256_hex(value: Any) -> bool:
+    if not isinstance(value, str) or len(value) != 64 or value != value.lower():
+        return False
+    if value == "0" * 64:
+        return False
+    try:
+        bytes.fromhex(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _validate_training_data_provenance_and_datacard(
+    art53_cd: Mapping[str, Any],
+    *,
+    violations: list[ComplianceViolation],
+) -> None:
+    section_prefix = "art_53_1_c_d_training_data_and_copyright"
+
+    # 1. training_data_provenance_records
+    prov_field = f"{section_prefix}.training_data_provenance_records"
+    raw_records = art53_cd.get("training_data_provenance_records")
+    if "training_data_provenance_records" not in art53_cd:
+        violations.append(
+            ComplianceViolation(
+                code=ERR_MISSING_TRAINING_DATA_PROVENANCE,
+                field=prov_field,
+                message=(
+                    "Campo obrigatório 'training_data_provenance_records' ausente em "
+                    "art_53_1_c_d_training_data_and_copyright."
+                ),
+            )
+        )
+    elif not isinstance(raw_records, list) or not raw_records:
+        violations.append(
+            ComplianceViolation(
+                code=ERR_MISSING_TRAINING_DATA_PROVENANCE,
+                field=prov_field,
+                message=(
+                    "training_data_provenance_records deve ser lista não vazia de registros "
+                    "TrainingDataProvenanceRecord."
+                ),
+            )
+        )
+    else:
+        for idx, raw_rec in enumerate(raw_records):
+            rec_prefix = f"{prov_field}[{idx}]"
+            if not isinstance(raw_rec, Mapping):
+                violations.append(
+                    ComplianceViolation(
+                        code=ERR_INVALID_FIELD_VALUE,
+                        field=rec_prefix,
+                        message="Registro de proveniência deve ser um objeto JSON.",
+                    )
+                )
+                continue
+
+            source = raw_rec.get("source")
+            if not _is_non_empty_str(source):
+                violations.append(
+                    ComplianceViolation(
+                        code=ERR_INVALID_FIELD_VALUE,
+                        field=f"{rec_prefix}.source",
+                        message="Campo obrigatório 'source' ausente ou vazio no registro de proveniência.",
+                    )
+                )
+
+            license_val = raw_rec.get("license")
+            if (
+                not _is_non_empty_str(license_val)
+                or license_val.strip().upper() in FORBIDDEN_PROVENANCE_LICENSES
+            ):
+                violations.append(
+                    ComplianceViolation(
+                        code=ERR_INVALID_FIELD_VALUE,
+                        field=f"{rec_prefix}.license",
+                        message=f"Licença de dados de treinamento inválida ou não declarada: {license_val!r}.",
+                    )
+                )
+
+            consent = raw_rec.get("consent_status")
+            if (
+                not _is_non_empty_str(consent)
+                or consent.strip().upper() not in ALLOWED_CONSENT_STATUSES
+            ):
+                violations.append(
+                    ComplianceViolation(
+                        code=ERR_INVALID_CONSENT_STATUS,
+                        field=f"{rec_prefix}.consent_status",
+                        message=(
+                            f"consent_status inválido ou bloqueado para promoção GPAI: {consent!r}. "
+                            f"Permitidos: {sorted(ALLOWED_CONSENT_STATUSES)}."
+                        ),
+                    )
+                )
+
+            legal_basis = raw_rec.get("copyright_legal_basis")
+            if (
+                not _is_non_empty_str(legal_basis)
+                or legal_basis.strip().upper() not in ALLOWED_COPYRIGHT_LEGAL_BASES
+            ):
+                violations.append(
+                    ComplianceViolation(
+                        code=ERR_INVALID_COPYRIGHT_LEGAL_BASIS,
+                        field=f"{rec_prefix}.copyright_legal_basis",
+                        message=(
+                            f"copyright_legal_basis inválida para promoção GPAI: {legal_basis!r}. "
+                            f"Permitidas: {sorted(ALLOWED_COPYRIGHT_LEGAL_BASES)}."
+                        ),
+                    )
+                )
+
+            flags = raw_rec.get("contamination_flags")
+            if not isinstance(flags, list) or any(not _is_non_empty_str(f) for f in flags):
+                violations.append(
+                    ComplianceViolation(
+                        code=ERR_INVALID_FIELD_VALUE,
+                        field=f"{rec_prefix}.contamination_flags",
+                        message="contamination_flags deve ser lista de strings não vazias (vazia se limpo).",
+                    )
+                )
+            elif flags:
+                violations.append(
+                    ComplianceViolation(
+                        code=ERR_CONTAMINATION_FLAGGED,
+                        field=f"{rec_prefix}.contamination_flags",
+                        message=(
+                            "Contaminação sinalizada em TrainingDataProvenanceRecord; "
+                            f"promoção GPAI bloqueada em modo fail-closed: {flags}."
+                        ),
+                    )
+                )
+
+            overlap_impact = raw_rec.get("benchmark_overlap_impact")
+            if (
+                not _is_non_empty_str(overlap_impact)
+                or overlap_impact.strip().upper() not in ALLOWED_BENCHMARK_OVERLAP_IMPACTS
+            ):
+                violations.append(
+                    ComplianceViolation(
+                        code=ERR_INVALID_BENCHMARK_OVERLAP_IMPACT,
+                        field=f"{rec_prefix}.benchmark_overlap_impact",
+                        message=(
+                            f"benchmark_overlap_impact inválido ou não mitigado: {overlap_impact!r}. "
+                            f"Permitidos: {sorted(ALLOWED_BENCHMARK_OVERLAP_IMPACTS)}."
+                        ),
+                    )
+                )
+
+    # 2. versioned_data_card
+    card_field = f"{section_prefix}.versioned_data_card"
+    raw_card = art53_cd.get("versioned_data_card")
+    if "versioned_data_card" not in art53_cd or raw_card is None:
+        violations.append(
+            ComplianceViolation(
+                code=ERR_MISSING_VERSIONED_DATA_CARD,
+                field=card_field,
+                message=(
+                    "Campo obrigatório 'versioned_data_card' ausente em "
+                    "art_53_1_c_d_training_data_and_copyright."
+                ),
+            )
+        )
+    elif not isinstance(raw_card, Mapping):
+        violations.append(
+            ComplianceViolation(
+                code=ERR_INVALID_VERSIONED_DATA_CARD,
+                field=card_field,
+                message="versioned_data_card deve ser um objeto JSON com version, hash e changelog.",
+            )
+        )
+    else:
+        version = raw_card.get("version")
+        if not _is_non_empty_str(version) or not _SEMVER_DATA_CARD_RE.match(version.strip()):
+            violations.append(
+                ComplianceViolation(
+                    code=ERR_INVALID_VERSIONED_DATA_CARD,
+                    field=f"{card_field}.version",
+                    message=f"Versão de versioned_data_card inválida (esperado SemVer): {version!r}.",
+                )
+            )
+        card_hash = raw_card.get("hash")
+        if not _is_non_zero_sha256_hex(card_hash):
+            violations.append(
+                ComplianceViolation(
+                    code=ERR_INVALID_VERSIONED_DATA_CARD,
+                    field=f"{card_field}.hash",
+                    message=(
+                        "hash de versioned_data_card deve ser SHA-256 hexadecimal minúsculo "
+                        "de 64 caracteres não nulo."
+                    ),
+                )
+            )
+        changelog = raw_card.get("changelog")
+        if (
+            not isinstance(changelog, list)
+            or not changelog
+            or any(not _is_non_empty_str(item) for item in changelog)
+        ):
+            violations.append(
+                ComplianceViolation(
+                    code=ERR_INVALID_VERSIONED_DATA_CARD,
+                    field=f"{card_field}.changelog",
+                    message="changelog de versioned_data_card deve ser lista não vazia de strings.",
+                )
+            )
+
+
 def _validate_repo_relative_path(
     raw_path: Any,
     *,
@@ -555,14 +763,11 @@ def _validate_package_internal(
     art53_cd = _validate_required_section_fields(
         payload.get("art_53_1_c_d_training_data_and_copyright"),
         section_name="art_53_1_c_d_training_data_and_copyright",
-        required_fields=tuple(
-            f
-            for f in REQUIRED_ART_53_1_C_D_FIELDS
-            if f not in {"training_data_provenance_records", "versioned_data_card"}
-        ),
+        required_fields=REQUIRED_ART_53_1_C_D_FIELDS,
         violations=violations,
     )
     if art53_cd is not None:
+        _validate_training_data_provenance_and_datacard(art53_cd, violations=violations)
         f1 = art53_cd.get("f1_sha256_manifests")
         if isinstance(f1, Mapping):
             for path_key in (
