@@ -102,6 +102,24 @@
         },
         {
           "internalType": "bytes32",
+          "name": "archExpressivityDigest",
+          "type": "bytes32"
+        }
+      ],
+      "name": "bindModelArchExpressivityDigest",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
           "name": "weightsHash",
           "type": "bytes32"
         },
@@ -112,6 +130,29 @@
         }
       ],
       "name": "bindModelAssuranceBundleHash",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "enum ModelRegistry.ExpressivityClass",
+          "name": "expressivityClass",
+          "type": "uint8"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "archExpressivityDigest",
+          "type": "bytes32"
+        }
+      ],
+      "name": "bindModelExpressivity",
       "outputs": [],
       "stateMutability": "nonpayable",
       "type": "function"
@@ -490,6 +531,25 @@
           "type": "bytes32"
         }
       ],
+      "name": "modelArchExpressivityDigest",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        }
+      ],
       "name": "modelAssuranceBundleHash",
       "outputs": [
         {
@@ -509,6 +569,25 @@
           "internalType": "uint256",
           "name": "",
           "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        }
+      ],
+      "name": "modelExpressivityClass",
+      "outputs": [
+        {
+          "internalType": "enum ModelRegistry.ExpressivityClass",
+          "name": "",
+          "type": "uint8"
         }
       ],
       "stateMutability": "view",
@@ -784,6 +863,34 @@
     {
       "inputs": [
         {
+          "internalType": "string",
+          "name": "modelName",
+          "type": "string"
+        },
+        {
+          "internalType": "string",
+          "name": "modelVersion",
+          "type": "string"
+        },
+        {
+          "internalType": "enum ModelRegistry.ExpressivityClass",
+          "name": "expressivityClass",
+          "type": "uint8"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "archExpressivityDigest",
+          "type": "bytes32"
+        }
+      ],
+      "name": "promoteWithExpressivity",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
           "internalType": "bytes32",
           "name": "modelId",
           "type": "bytes32"
@@ -995,6 +1102,50 @@
         },
         {
           "internalType": "bytes32",
+          "name": "preregHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "enum ModelRegistry.ExpressivityClass",
+          "name": "expressivityClass",
+          "type": "uint8"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "archExpressivityDigest",
+          "type": "bytes32"
+        }
+      ],
+      "name": "registerModelVersionWithExpressivity",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "string",
+          "name": "modelName",
+          "type": "string"
+        },
+        {
+          "internalType": "string",
+          "name": "modelVersion",
+          "type": "string"
+        },
+        {
+          "internalType": "address",
+          "name": "modelAddress",
+          "type": "address"
+        },
+        {
+          "internalType": "bytes32",
           "name": "proofSchemeId",
           "type": "bytes32"
         },
@@ -1012,6 +1163,39 @@
           "type": "bytes32"
         }
       ],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "address",
+          "name": "model",
+          "type": "address"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "preregHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "enum ModelRegistry.ExpressivityClass",
+          "name": "expressivityClass",
+          "type": "uint8"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "archExpressivityDigest",
+          "type": "bytes32"
+        }
+      ],
+      "name": "registerModelWithExpressivity",
+      "outputs": [],
       "stateMutability": "nonpayable",
       "type": "function"
     },
@@ -1119,7 +1303,33 @@
     },
     {
       "inputs": [],
+      "name": "requireArchExpressivityDigestBeforePromote",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "requireAssuranceBundleBeforePromote",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "requireExpressivityBeforePromote",
       "outputs": [
         {
           "internalType": "bool",
@@ -1372,7 +1582,33 @@
           "type": "bool"
         }
       ],
+      "name": "setRequireArchExpressivityDigestBeforePromote",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bool",
+          "name": "required",
+          "type": "bool"
+        }
+      ],
       "name": "setRequireAssuranceBundleBeforePromote",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bool",
+          "name": "required",
+          "type": "bool"
+        }
+      ],
+      "name": "setRequireExpressivityBeforePromote",
       "outputs": [],
       "stateMutability": "nonpayable",
       "type": "function"
@@ -1580,6 +1816,25 @@
         {
           "indexed": true,
           "internalType": "bytes32",
+          "name": "archExpressivityDigest",
+          "type": "bytes32"
+        }
+      ],
+      "name": "ModelArchExpressivityDigestBound",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
           "name": "weightsHash",
           "type": "bytes32"
         },
@@ -1591,6 +1846,31 @@
         }
       ],
       "name": "ModelAssuranceBundleHashBound",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "enum ModelRegistry.ExpressivityClass",
+          "name": "expressivityClass",
+          "type": "uint8"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "archExpressivityDigest",
+          "type": "bytes32"
+        }
+      ],
+      "name": "ModelExpressivityBound",
       "type": "event"
     },
     {
@@ -1948,7 +2228,33 @@
           "type": "bool"
         }
       ],
+      "name": "RequireArchExpressivityDigestBeforePromoteUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": false,
+          "internalType": "bool",
+          "name": "required",
+          "type": "bool"
+        }
+      ],
       "name": "RequireAssuranceBundleBeforePromoteUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": false,
+          "internalType": "bool",
+          "name": "required",
+          "type": "bool"
+        }
+      ],
+      "name": "RequireExpressivityBeforePromoteUpdated",
       "type": "event"
     },
     {
@@ -2018,7 +2324,17 @@
     },
     {
       "inputs": [],
+      "name": "InvalidArchExpressivityDigest",
+      "type": "error"
+    },
+    {
+      "inputs": [],
       "name": "InvalidAssuranceBundleHash",
+      "type": "error"
+    },
+    {
+      "inputs": [],
+      "name": "InvalidExpressivityClass",
       "type": "error"
     },
     {
@@ -2150,7 +2466,29 @@
           "type": "bytes32"
         }
       ],
+      "name": "ModelArchExpressivityDigestAlreadyBound",
+      "type": "error"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        }
+      ],
       "name": "ModelAssuranceBundleHashAlreadyBound",
+      "type": "error"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        }
+      ],
+      "name": "ModelExpressivityAlreadyBound",
       "type": "error"
     },
     {
@@ -2330,7 +2668,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "ecbf4f724612fb9c4ef888c773c45e163f6306c63405825a0c6c03db04f9d06d",
+  "abi_sha256": "b67cde1cbff8fb3bb1cace5ec7a23b111007ab6e5662ed86e0e4388468582600",
   "contract": "ModelRegistry",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

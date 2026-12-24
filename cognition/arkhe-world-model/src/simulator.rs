@@ -1396,6 +1396,358 @@ pub fn verify_interventions(
     Ok((verdict, forecast, record))
 }
 
+/// Domínio criptográfico BLAKE3 para o digest canônico do DAG causal de uma tarefa (`META-G1`).
+pub const CAUSAL_TASK_GRAPH_DOMAIN: &[u8] = b"AKG:WORLD:CAUSAL-TASK-GRAPH:v1\0";
+
+/// Domínio criptográfico BLAKE3 para o digest canônico de [`CausalTaskEmbedding`] (`META-G1`).
+pub const CAUSAL_TASK_EMBEDDING_DOMAIN: &[u8] = b"AKG:WORLD:CAUSAL-TASK-EMBEDDING:v1\0";
+
+/// Domínio criptográfico BLAKE3 para o digest canônico de [`TrainingTaskDistribution`] (`META-G3`).
+pub const TRAINING_TASK_DISTRIBUTION_DOMAIN: &[u8] = b"AKG:WORLD:TRAINING-TASK-DIST:v1\0";
+
+/// Assinatura estrutural de um mecanismo causal orientado para comparação entre tarefas (`META-G1`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CausalMechanismSignature {
+    pub from: String,
+    pub to: String,
+    /// Peso causal quantizado em basis points (`10_000` = `1.0x`).
+    pub weight_bps: i32,
+}
+
+/// Embedding causal de uma tarefa derivado de seu DAG causal (`META-G1`).
+///
+/// Representa a estrutura causal da tarefa além de similaridade de features,
+/// permitindo detectar divergência estrutural ou inversão de mecanismos em adaptação OOD.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CausalTaskEmbedding {
+    pub task_id: String,
+    /// Conjunto ordenado de variáveis pertencentes ao DAG causal da tarefa.
+    pub causal_variables: BTreeSet<String>,
+    /// Mecanismos causais orientados ordenados deterministicamente.
+    pub mechanisms: Vec<CausalMechanismSignature>,
+    /// Assinatura opcional de features observáveis (em bps) para contraste com similaridade causal.
+    pub feature_signature_bps: Vec<i32>,
+    /// Digest BLAKE3 canônico da estrutura do DAG causal.
+    pub causal_graph_digest: Digest32,
+    /// Digest BLAKE3 canônico do embedding causal completo.
+    pub embedding_digest: Digest32,
+}
+
+impl CausalTaskEmbedding {
+    fn compute_digests(
+        task_id: &str,
+        causal_variables: &BTreeSet<String>,
+        mechanisms: &[CausalMechanismSignature],
+        feature_signature_bps: &[i32],
+    ) -> Result<(Digest32, Digest32), SimulationError> {
+        let graph_bytes = serde_json::to_vec(&(causal_variables, mechanisms)).map_err(|_| {
+            SimulationError::MissingAlgorithmCardMetadata("causal_graph_digest".into())
+        })?;
+        let causal_graph_digest = Digest32::blake3(CAUSAL_TASK_GRAPH_DOMAIN, &graph_bytes);
+
+        let emb_bytes = serde_json::to_vec(&(task_id, causal_graph_digest, feature_signature_bps))
+            .map_err(|_| {
+                SimulationError::MissingAlgorithmCardMetadata("embedding_digest".into())
+            })?;
+        let embedding_digest = Digest32::blake3(CAUSAL_TASK_EMBEDDING_DOMAIN, &emb_bytes);
+        Ok((causal_graph_digest, embedding_digest))
+    }
+
+    /// Constrói um [`CausalTaskEmbedding`] determinístico a partir de um [`CausalGraph`] validado (`META-G1`).
+    pub fn from_causal_graph(
+        task_id: impl Into<String>,
+        graph: &CausalGraph,
+        feature_signature_bps: Vec<i32>,
+    ) -> Result<Self, SimulationError> {
+        let task_id = task_id.into();
+        if task_id.trim().is_empty() {
+            return Err(SimulationError::MissingAlgorithmCardMetadata(
+                "task_id".into(),
+            ));
+        }
+        let dag = validate_dag(graph)?;
+        let causal_variables = dag.nodes;
+        let mut mechanisms: Vec<CausalMechanismSignature> = graph
+            .edges
+            .iter()
+            .map(|e| CausalMechanismSignature {
+                from: e.from.clone(),
+                to: e.to.clone(),
+                weight_bps: e.weight_bps,
+            })
+            .collect();
+        mechanisms.sort();
+
+        let (causal_graph_digest, embedding_digest) = Self::compute_digests(
+            &task_id,
+            &causal_variables,
+            &mechanisms,
+            &feature_signature_bps,
+        )?;
+
+        Ok(Self {
+            task_id,
+            causal_variables,
+            mechanisms,
+            feature_signature_bps,
+            causal_graph_digest,
+            embedding_digest,
+        })
+    }
+
+    /// Calcula a similaridade causal estrutural e mecanística entre duas tarefas em basis points (`0..=10_000`).
+    #[must_use]
+    pub fn causal_similarity_bps(&self, other: &Self) -> u16 {
+        let self_edges: BTreeMap<(&str, &str), i32> = self
+            .mechanisms
+            .iter()
+            .map(|m| ((m.from.as_str(), m.to.as_str()), m.weight_bps))
+            .collect();
+        let other_edges: BTreeMap<(&str, &str), i32> = other
+            .mechanisms
+            .iter()
+            .map(|m| ((m.from.as_str(), m.to.as_str()), m.weight_bps))
+            .collect();
+
+        if self_edges.is_empty() && other_edges.is_empty() {
+            let union = self.causal_variables.union(&other.causal_variables).count() as u64;
+            if union == 0 {
+                return 0;
+            }
+            let inter = self
+                .causal_variables
+                .intersection(&other.causal_variables)
+                .count() as u64;
+            return ((inter.saturating_mul(10_000)) / union).min(10_000) as u16;
+        }
+
+        let mut keys: BTreeSet<(&str, &str)> = BTreeSet::new();
+        keys.extend(self_edges.keys().copied());
+        keys.extend(other_edges.keys().copied());
+
+        let mut total_sim_bps = 0u64;
+        for key in &keys {
+            if let (Some(&w1), Some(&w2)) = (self_edges.get(key), other_edges.get(key)) {
+                let opposite_sign = (w1 > 0 && w2 < 0) || (w1 < 0 && w2 > 0);
+                if !opposite_sign {
+                    let diff = (i64::from(w1) - i64::from(w2)).unsigned_abs();
+                    let denom = i64::from(w1)
+                        .unsigned_abs()
+                        .max(i64::from(w2).unsigned_abs())
+                        .max(10_000);
+                    let penalty = (diff.saturating_mul(10_000) / denom).min(10_000);
+                    total_sim_bps = total_sim_bps.saturating_add(10_000u64 - penalty);
+                }
+            }
+        }
+
+        let union_len = keys.len() as u64;
+        ((total_sim_bps / union_len).min(10_000)) as u16
+    }
+
+    /// Calcula a distância estrutural causal (`10_000 - causal_similarity_bps`) em basis points.
+    #[must_use]
+    pub fn structural_distance_bps(&self, other: &Self) -> u16 {
+        10_000u16.saturating_sub(self.causal_similarity_bps(other))
+    }
+
+    /// Calcula a similaridade L1 normalizada das assinaturas de features em basis points (`0..=10_000`).
+    #[must_use]
+    pub fn feature_similarity_bps(&self, other: &Self) -> Option<u16> {
+        if self.feature_signature_bps.is_empty()
+            || self.feature_signature_bps.len() != other.feature_signature_bps.len()
+        {
+            return None;
+        }
+        let mut total_dist_bps = 0u64;
+        for (&a, &b) in self
+            .feature_signature_bps
+            .iter()
+            .zip(other.feature_signature_bps.iter())
+        {
+            let diff = (i64::from(a) - i64::from(b)).unsigned_abs();
+            let scale = i64::from(a)
+                .unsigned_abs()
+                .max(i64::from(b).unsigned_abs())
+                .max(10_000);
+            let dist = (diff.saturating_mul(10_000) / scale).min(10_000);
+            total_dist_bps = total_dist_bps.saturating_add(dist);
+        }
+        let avg_dist = (total_dist_bps / (self.feature_signature_bps.len() as u64)).min(10_000);
+        Some((10_000u64 - avg_dist) as u16)
+    }
+
+    /// Recalcula os digests canônicos e valida a integridade estrutural do embedding causal.
+    pub fn verify_integrity(&self) -> Result<(), SimulationError> {
+        if self.task_id.trim().is_empty() {
+            return Err(SimulationError::MissingAlgorithmCardMetadata(
+                "task_id".into(),
+            ));
+        }
+        if self.causal_variables.is_empty() {
+            return Err(SimulationError::EmptyGraph);
+        }
+        let mut sorted_mechanisms = self.mechanisms.clone();
+        sorted_mechanisms.sort();
+        if sorted_mechanisms != self.mechanisms {
+            return Err(SimulationError::MissingAlgorithmCardMetadata(
+                "mechanisms_canonical_order".into(),
+            ));
+        }
+        let (expected_graph, expected_emb) = Self::compute_digests(
+            &self.task_id,
+            &self.causal_variables,
+            &self.mechanisms,
+            &self.feature_signature_bps,
+        )?;
+        if self.causal_graph_digest == Digest32::ZERO || self.causal_graph_digest != expected_graph
+        {
+            return Err(SimulationError::MissingAlgorithmCardMetadata(
+                "causal_graph_digest_mismatch".into(),
+            ));
+        }
+        if self.embedding_digest == Digest32::ZERO || self.embedding_digest != expected_emb {
+            return Err(SimulationError::MissingAlgorithmCardMetadata(
+                "embedding_digest_mismatch".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Declaração da distribuição de tarefas de treinamento usada pelo meta-learner (`META-G3`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrainingTaskDistribution {
+    pub distribution_id: String,
+    /// Embeddings causais das tarefas que compõem a distribuição de treinamento.
+    pub causal_embeddings: Vec<CausalTaskEmbedding>,
+    /// Digest BLAKE3 canônico da distribuição de treinamento.
+    pub distribution_digest: Digest32,
+}
+
+impl TrainingTaskDistribution {
+    /// Constrói e valida uma distribuição de tarefas de treinamento com digest determinístico (`META-G3`).
+    pub fn new(
+        distribution_id: impl Into<String>,
+        causal_embeddings: Vec<CausalTaskEmbedding>,
+    ) -> Result<Self, SimulationError> {
+        let distribution_id = distribution_id.into();
+        if distribution_id.trim().is_empty() {
+            return Err(SimulationError::MissingAlgorithmCardMetadata(
+                "distribution_id".into(),
+            ));
+        }
+        if causal_embeddings.is_empty() {
+            return Err(SimulationError::EmptyGraph);
+        }
+        let mut sorted_digests = Vec::with_capacity(causal_embeddings.len());
+        for emb in &causal_embeddings {
+            emb.verify_integrity()?;
+            sorted_digests.push(emb.embedding_digest);
+        }
+        sorted_digests.sort_by_key(|a| a.0);
+
+        let payload = serde_json::to_vec(&(&distribution_id, &sorted_digests)).map_err(|_| {
+            SimulationError::MissingAlgorithmCardMetadata("distribution_digest".into())
+        })?;
+        let distribution_digest = Digest32::blake3(TRAINING_TASK_DISTRIBUTION_DOMAIN, &payload);
+
+        Ok(Self {
+            distribution_id,
+            causal_embeddings,
+            distribution_digest,
+        })
+    }
+}
+
+/// Distância distribucional determinística entre a distribuição de treino e a tarefa alvo (`META-G3`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DistributionDistance {
+    pub training_distribution_id: String,
+    pub training_distribution_digest: Digest32,
+    pub target_task_id: String,
+    pub target_embedding_digest: Digest32,
+    /// Quantidade de tarefas na distribuição de treinamento avaliada.
+    pub training_task_count: usize,
+    /// Menor distância estrutural causal (em bps, `0..=10_000`) entre o alvo e o suporte de treino.
+    pub min_causal_distance_bps: u16,
+    /// Distância estrutural causal média (em bps, `0..=10_000`) entre o alvo e o suporte de treino.
+    pub mean_causal_distance_bps: u16,
+    /// Distância L1 média de features (em bps, `0..=10_000`), quando assinaturas compatíveis existem.
+    pub feature_distance_bps: Option<u16>,
+    /// Indica se a tarefa alvo está fora da distribuição (OOD) segundo `ood_threshold_bps`.
+    pub is_ood: bool,
+    /// Limiar de distância causal (em bps) utilizado para classificação OOD.
+    pub ood_threshold_bps: u16,
+}
+
+impl DistributionDistance {
+    /// Calcula a distância distribucional causal e de features entre a distribuição de treino e a tarefa alvo (`META-G3`).
+    pub fn compute(
+        training: &TrainingTaskDistribution,
+        target: &CausalTaskEmbedding,
+        ood_threshold_bps: u16,
+    ) -> Result<Self, SimulationError> {
+        if ood_threshold_bps > 10_000 {
+            return Err(SimulationError::MissingAlgorithmCardMetadata(
+                "ood_threshold_bps".into(),
+            ));
+        }
+        if training.causal_embeddings.is_empty() {
+            return Err(SimulationError::EmptyGraph);
+        }
+        target.verify_integrity()?;
+
+        let mut min_causal_distance_bps = u16::MAX;
+        let mut sum_causal_distance_bps = 0u64;
+        let mut sum_feature_distance_bps = 0u64;
+        let mut feature_pairs = 0usize;
+
+        for train_emb in &training.causal_embeddings {
+            train_emb.verify_integrity()?;
+            let dist = train_emb.structural_distance_bps(target);
+            if dist < min_causal_distance_bps {
+                min_causal_distance_bps = dist;
+            }
+            sum_causal_distance_bps = sum_causal_distance_bps.saturating_add(u64::from(dist));
+
+            if let Some(feat_sim) = train_emb.feature_similarity_bps(target) {
+                let feat_dist = 10_000u16.saturating_sub(feat_sim);
+                sum_feature_distance_bps =
+                    sum_feature_distance_bps.saturating_add(u64::from(feat_dist));
+                feature_pairs += 1;
+            }
+        }
+
+        let training_task_count = training.causal_embeddings.len();
+        let mean_causal_distance_bps =
+            (sum_causal_distance_bps / (training_task_count as u64)).min(10_000) as u16;
+        let feature_distance_bps = if feature_pairs == training_task_count {
+            Some((sum_feature_distance_bps / (feature_pairs as u64)).min(10_000) as u16)
+        } else {
+            None
+        };
+        let is_ood = min_causal_distance_bps > ood_threshold_bps;
+
+        Ok(Self {
+            training_distribution_id: training.distribution_id.clone(),
+            training_distribution_digest: training.distribution_digest,
+            target_task_id: target.task_id.clone(),
+            target_embedding_digest: target.embedding_digest,
+            training_task_count,
+            min_causal_distance_bps,
+            mean_causal_distance_bps,
+            feature_distance_bps,
+            is_ood,
+            ood_threshold_bps,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
