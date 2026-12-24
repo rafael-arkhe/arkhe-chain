@@ -1000,6 +1000,14 @@ def test_aaca_e2e_s1_to_s6_single_algorithm_card_v1_without_conversion() -> None
     from arkhe_runtime.aaca_algorithm_card import (
         validate_algorithm_card as validate_canonical_card,
     )
+    from arkhe_runtime.aaca_calibration_conformal import (
+        ConformalMethod,
+        ConformalShiftSpec,
+        EceBinningSpec,
+        ShiftKind,
+        evaluate_conformal_shift,
+        evaluate_ece,
+    )
     from arkhe_runtime.aaca_formal_bridge import (
         AACA_LEAN_MODULE_CANONICAL,
         AacaFormalCertificate,
@@ -1023,7 +1031,6 @@ def test_aaca_e2e_s1_to_s6_single_algorithm_card_v1_without_conversion() -> None
     from arkhe_runtime.aaca_gates_ag5_ag7 import (
         AacaGateStatus,
         Ag5TreeEvidence,
-        EceConformalShiftReport,
         GateAG5TreeEnsembles,
     )
     from arkhe_runtime.aaca_gates_ag5_ag7 import (
@@ -1100,14 +1107,23 @@ def test_aaca_e2e_s1_to_s6_single_algorithm_card_v1_without_conversion() -> None
     ag5_verdict = GateAG5TreeEnsembles().evaluate(
         card,
         Ag5TreeEvidence(
-            ece_conformal_shift=EceConformalShiftReport(
-                ece_in_domain=0.02,
-                ece_under_shift=0.04,
-                conformal_target_coverage=0.90,
-                conformal_observed_coverage=0.91,
-                shift_magnitude=0.25,
-                n_calibration=512,
-                n_shifted=512,
+            ece_report=evaluate_ece(
+                confidences=[0.80] * 50,
+                outcomes=[True] * 40 + [False] * 10,
+                spec=EceBinningSpec(num_bins=10, max_ece=0.10),
+                family=AlgorithmFamily.F3_TREES_ENSEMBLES,
+            ),
+            conformal_report=evaluate_conformal_shift(
+                calibration_scores=[0.10 + 0.01 * (i % 10) for i in range(40)],
+                eval_scores=[0.11 + 0.01 * (i % 10) for i in range(40)],
+                spec=ConformalShiftSpec(
+                    method=ConformalMethod.SPLIT,
+                    alpha=0.10,
+                    coverage_margin=0.05,
+                    shift_kind=ShiftKind.COVARIATE_SHIFT,
+                ),
+                baseline_scores=[0.10 + 0.01 * (i % 10) for i in range(40)],
+                family=AlgorithmFamily.F3_TREES_ENSEMBLES,
             ),
         ),
     )

@@ -13,19 +13,23 @@ Valida a consolidação da fonte única de verdade dos contratos AACA em `arkhe_
 
 from __future__ import annotations
 
+import ast
 import hashlib
 from decimal import Decimal
 from enum import Enum
+from pathlib import Path
 
 import numpy as np
 import pytest
 from arkhe_runtime import (
+    aaca,
     aaca_algorithm_card,
     aaca_calibration_conformal,
     aaca_formal_bridge,
     aaca_gates,
     aaca_gates_ag5_ag7,
     aaca_operational_seams,
+    ag1_ag3_ag4_gates,
     ag8_neural_rl_gate,
 )
 from arkhe_runtime.aaca_algorithm_card import (
@@ -33,16 +37,22 @@ from arkhe_runtime.aaca_algorithm_card import (
     AacaGateId,
     AlgorithmCardError,
     AlgorithmCardV1,
+    AlgorithmFamily,
     build_canonical_competence_graph,
 )
 from arkhe_runtime.aaca_calibration_conformal import (
     BinningStrategy,
     CalibrationAuditStatus,
+    ConformalCoverageReport,
     ConformalMethod,
     ConformalShiftSpec,
     DeterministicCalibrationShiftEvaluator,
     EceBinningSpec,
+    EceReport,
+    NonconformityMode,
     ShiftKind,
+    evaluate_conformal_shift,
+    evaluate_ece,
 )
 from arkhe_runtime.aaca_formal_bridge import (
     AACA_LEAN_MODULE_CANONICAL,
@@ -68,7 +78,6 @@ from arkhe_runtime.aaca_gates import (
 from arkhe_runtime.aaca_gates_ag5_ag7 import (
     Ag5TreeEvidence,
     GateAG5TreeEnsembles,
-    compute_ece_and_conformal_shift,
 )
 from arkhe_runtime.aaca_operational_seams import (
     REASON_REJECTED_INSUFFICIENT_EPISTEMIC_STATE,
@@ -157,6 +166,18 @@ def test_aaca_canonical_pipeline_s1_to_s6_rejects_divergent_epistemic_state() ->
     assert ag8_neural_rl_gate.VanillaGapReport is VanillaGapReport
     assert not hasattr(ag8_neural_rl_gate, "RobustnessVanillaGapReport")
 
+    # Fonte única de verdade para EceReport e ConformalCoverageReport (Plano B / Seam S3)
+    for cal_module in (
+        aaca,
+        ag1_ag3_ag4_gates,
+        aaca_gates_ag5_ag7,
+        ag8_neural_rl_gate,
+        aaca_calibration_conformal,
+    ):
+        assert cal_module.EceReport is EceReport
+        assert cal_module.ConformalCoverageReport is ConformalCoverageReport
+    assert not hasattr(aaca_gates_ag5_ag7, "EceConformalShiftReport")
+
     # Enum estrangeiro/divergente falha fechado mesmo herdando de (str, Enum)
     with pytest.raises(AlgorithmCardError):
         AacaEpistemicState.parse(_DivergentEpistemicState.FORMALLY_VERIFIED)
@@ -177,17 +198,28 @@ def test_aaca_canonical_pipeline_s1_to_s6_rejects_divergent_epistemic_state() ->
     cal_y = (rng.uniform(0.0, 1.0, size=200) < cal_probs).astype(int)
     shift_probs = rng.uniform(0.05, 0.95, size=200)
     shift_y = (rng.uniform(0.0, 1.0, size=200) < shift_probs).astype(int)
-    ag5_report = compute_ece_and_conformal_shift(
-        cal_probs,
-        cal_y,
-        shift_probs,
-        shift_y,
-        alpha=0.10,
-        shift_magnitude=0.12,
+    ag5_ece = evaluate_ece(
+        confidences=[float(p) for p in shift_probs],
+        outcomes=[bool(y) for y in shift_y],
+        spec=EceBinningSpec(num_bins=10, max_ece=0.12),
+        family=AlgorithmFamily.F3_TREES_ENSEMBLES,
+    )
+    ag5_conformal = evaluate_conformal_shift(
+        calibration_scores=[abs(float(p) - float(y)) for p, y in zip(cal_probs, cal_y)],
+        eval_scores=[abs(float(p) - float(y)) for p, y in zip(shift_probs, shift_y)],
+        spec=ConformalShiftSpec(
+            method=ConformalMethod.SPLIT,
+            alpha=0.10,
+            coverage_margin=0.05,
+            shift_kind=ShiftKind.COVARIATE_SHIFT,
+        ),
+        baseline_scores=[abs(float(p) - float(y)) for p, y in zip(cal_probs, cal_y)],
+        family=AlgorithmFamily.F3_TREES_ENSEMBLES,
+        nonconformity_mode=NonconformityMode.PROBABILITY_RESIDUAL,
     )
     verdict_a12 = GateAG5TreeEnsembles().evaluate(
         card_a12,
-        Ag5TreeEvidence(ece_conformal_shift=ag5_report),
+        Ag5TreeEvidence(ece_report=ag5_ece, conformal_report=ag5_conformal),
     )
     assert verdict_a12.approved is True
     assert verdict_a12.epistemic_state is AacaEpistemicState.EMPIRICALLY_VALIDATED
@@ -639,4 +671,36 @@ def test_aaca_canonical_pipeline_s1_to_s6_rejects_divergent_epistemic_state() ->
     assert controller.authority_status == AuthorityStatus.HOLD
     assert controller.aaca_reconciliation_records[-1].status == (
         SeamS6ReconciliationStatus.DIGEST_DIVERGENCE
+    )
+
+
+def test_ast_guard_forbids_duplicate_ece_or_conformal_report_definitions() -> None:
+    """Guarda AST: proíbe redefinição de EceReport/ConformalCoverageReport fora de aaca_calibration_conformal.py."""
+    runtime_pkg_dir = Path(__file__).resolve().parents[1] / "arkhe_runtime"
+    canonical_file = "aaca_calibration_conformal.py"
+    forbidden_classes = {
+        "EceReport",
+        "ConformalCoverageReport",
+        "EceConformalShiftReport",
+    }
+
+    canonical_defined: set[str] = set()
+    violations: list[str] = []
+
+    for py_file in sorted(runtime_pkg_dir.rglob("*.py")):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef) and node.name in forbidden_classes:
+                if py_file.name == canonical_file:
+                    canonical_defined.add(node.name)
+                else:
+                    rel = py_file.relative_to(runtime_pkg_dir).as_posix()
+                    violations.append(f"{rel}:{node.lineno}: class {node.name}")
+
+    assert {"EceReport", "ConformalCoverageReport"}.issubset(canonical_defined), (
+        f"Contratos canônicos ausentes em {canonical_file}: {sorted(canonical_defined)}"
+    )
+    assert not violations, (
+        "Redefinição paralela de EceReport/ConformalCoverageReport proibida fora de "
+        f"{canonical_file}: {violations}"
     )
