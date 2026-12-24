@@ -19,6 +19,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
 
+from arkhe_runtime.experiment_contract import (
+    jcs_canonical_bytes as jcs_canonical_bytes,
+)
+from arkhe_runtime.experiment_contract import (
+    sha256_jcs_canonical as sha256_jcs_canonical,
+)
 from arkhe_runtime.fleet_quarantine import (
     SHADOW_SAFETY_INVARIANTS,
     DiscreteVerdict,

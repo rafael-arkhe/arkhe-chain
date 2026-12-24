@@ -2852,3 +2852,147 @@ def test_agi_to_asi_transition_gate_blocks_asi1_and_c2_without_aaca_card_gates_a
         now_unix_secs=float(NOW + 10),
         require_non_shadow=True,
     )
+
+
+def test_l7_l10_digests_enforce_utf8_nfc_jcs_and_reject_nfc_key_collision(tmp_path) -> None:
+    """Contrato F0.1: digests L7–L10 devem usar `UTF-8 -> NFC -> JCS` (RFC 8785) fail-closed."""
+    import unicodedata
+
+    from arkhe_runtime.experiment_contract import jcs_canonical_bytes, sha256_jcs_canonical
+    from arkhe_runtime.fleet_quarantine import (
+        CredentialIsolationScope,
+        FleetQuarantineRequest,
+        L3ForensicStore,
+        QuarantineController,
+        WalFleetEffectLedger,
+    )
+    from arkhe_runtime.shadow_evaluator import canonical_effect_digest
+
+    nfc_label = unicodedata.normalize("NFC", "promoção-ação")
+    nfd_label = unicodedata.normalize("NFD", "promoção-ação")
+    assert nfc_label != nfd_label
+
+    # 1. shadow_evaluator.canonical_effect_digest: equivalência NFC vs NFD + RFC 8785 JCS.
+    shadow_digest_nfc = canonical_effect_digest(
+        action=nfc_label,
+        modified_targets=(nfc_label,),
+        safety_invariants_ok=True,
+        violated_invariants=(),
+        metrics={nfc_label: 0.25},
+    )
+    shadow_digest_nfd = canonical_effect_digest(
+        action=nfd_label,
+        modified_targets=(nfd_label,),
+        safety_invariants_ok=True,
+        violated_invariants=(),
+        metrics={nfd_label: 0.25},
+    )
+    assert shadow_digest_nfc == shadow_digest_nfd
+    assert shadow_digest_nfc == sha256_jcs_canonical(
+        {
+            "action": nfc_label,
+            "modified_targets": [nfc_label],
+            "safety_invariants_ok": True,
+            "violated_invariants": [],
+            "metrics": {nfc_label: 0.25},
+        }
+    )
+
+    # Ordenação de chaves por unidades de código UTF-16-BE (RFC 8785 §3.2.3):
+    # U+10000 (surrogate pair 0xD800 0xDC00) ordena ANTES de U+E000 (0xE000).
+    utf16_payload = {"\ue000": 1, "\U00010000": 2}
+    utf16_bytes = jcs_canonical_bytes(utf16_payload)
+    assert utf16_bytes == b'{"\xf0\x90\x80\x80":2,"\xee\x80\x80":1}'
+    shadow_utf16_digest = canonical_effect_digest(
+        action="utf16-order",
+        metrics={"\ue000": 1.0, "\U00010000": 2.0},
+    )
+    assert shadow_utf16_digest == sha256_jcs_canonical(
+        {
+            "action": "utf16-order",
+            "modified_targets": [],
+            "safety_invariants_ok": True,
+            "violated_invariants": [],
+            "metrics": {"\ue000": 1.0, "\U00010000": 2.0},
+        }
+    )
+
+    # 2. fleet_quarantine: ordens, recibos de quarentena e âncora forense L3 em NFC vs NFD.
+    creds = CredentialIsolationScope(
+        p2p_peer_ids=("peer-1",),
+        mcp_session_ids=("mcp-1",),
+        onchain_signer_keys=("signer-1",),
+    )
+    state_digest = _hex64("a")
+    ctrl_nfc = QuarantineController(
+        ledger=WalFleetEffectLedger(tmp_path / "wal_nfc.ndjson"),
+        forensic_store=L3ForensicStore(storage_path=tmp_path / "l3_nfc.jsonl"),
+    )
+    ctrl_nfd = QuarantineController(
+        ledger=WalFleetEffectLedger(tmp_path / "wal_nfd.ndjson"),
+        forensic_store=L3ForensicStore(storage_path=tmp_path / "l3_nfd.jsonl"),
+    )
+    receipt_nfc = ctrl_nfc.quarantine_instance(
+        FleetQuarantineRequest(
+            instance_id=f"inst-{nfc_label}",
+            order_id=f"ord-{nfc_label}",
+            reason=nfc_label,
+            epoch_id=7,
+            elapsed_epoch_fraction_e6=250_000,
+            credentials=creds,
+            forensic_state_digest_sha256=state_digest,
+            requested_at_unix=NOW,
+        )
+    )
+    receipt_nfd = ctrl_nfd.quarantine_instance(
+        FleetQuarantineRequest(
+            instance_id=f"inst-{nfd_label}",
+            order_id=f"ord-{nfd_label}",
+            reason=nfd_label,
+            epoch_id=7,
+            elapsed_epoch_fraction_e6=250_000,
+            credentials=creds,
+            forensic_state_digest_sha256=state_digest,
+            requested_at_unix=NOW,
+        )
+    )
+    assert (
+        receipt_nfc.forensic_snapshot.l3_anchor_digest_sha256
+        == receipt_nfd.forensic_snapshot.l3_anchor_digest_sha256
+    )
+    assert receipt_nfc.receipt_digest_sha256 == receipt_nfd.receipt_digest_sha256
+    assert nfc_label in (tmp_path / "wal_nfd.ndjson").read_text(encoding="utf-8")
+
+    # 3. operational_governance.EffectLedgerTransitionRecord.to_canonical_json: NFC vs NFD.
+    rec_nfc = EffectLedgerTransitionRecord(
+        operation_id=_hex64("b"),
+        fence=1,
+        from_state=EffectLedgerState.PREPARE,
+        to_state=EffectLedgerState.COMPENSATE,
+        reason=nfc_label,
+    )
+    rec_nfd = EffectLedgerTransitionRecord(
+        operation_id=_hex64("b"),
+        fence=1,
+        from_state=EffectLedgerState.PREPARE,
+        to_state=EffectLedgerState.COMPENSATE,
+        reason=nfd_label,
+    )
+    assert rec_nfc.to_canonical_json() == rec_nfd.to_canonical_json()
+    assert rec_nfc.canonical_digest_sha256() == rec_nfd.canonical_digest_sha256()
+    assert nfc_label in rec_nfd.to_canonical_json()
+
+    # 4. Falha fechada (ValueError) diante de colisão de chaves após normalização NFC e NaN/Inf.
+    with pytest.raises(ValueError, match="NFC"):
+        canonical_effect_digest(
+            action="collision-check",
+            metrics={nfc_label: 1.0, nfd_label: 2.0},
+        )
+    with pytest.raises(ValueError, match="NFC"):
+        jcs_canonical_bytes({nfc_label: 1, nfd_label: 2})
+
+    for bad_float in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            canonical_effect_digest(action="nan-check", metrics={"score": bad_float})
+        with pytest.raises(ValueError):
+            jcs_canonical_bytes({"score": bad_float})

@@ -88,6 +88,12 @@ from arkhe_runtime.experiment_contract import (
     ScopeAuthorityViolationError,
     VerdictRecord,
 )
+from arkhe_runtime.experiment_contract import (
+    jcs_canonical_bytes as jcs_canonical_bytes,
+)
+from arkhe_runtime.experiment_contract import (
+    sha256_jcs_canonical as sha256_jcs_canonical,
+)
 from arkhe_runtime.isoflop_scaling_fitter import (
     DEFAULT_ISOFLOP_MAX_PREDICTION_ERROR_PCT,
     AllocationRegime,
