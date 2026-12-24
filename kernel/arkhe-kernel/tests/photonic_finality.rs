@@ -12,11 +12,15 @@ use arkhe_core::photonic::{
     ExecutionHandle, FinalityReceipt, GnmiTelemetrySample, HandleSemantics, OpticalActType,
     OpticalCandidateAct, OpticalIoFingerprint, OpticalTelemetry, PhotonicDegradationTier,
     PhotonicEvidenceProvider, PhotonicFinalityError, PhotonicFinalitySink, PhotonicIetfProfile,
-    PhotonicPolicyEnvelope, PhotonicRejectionCode, RevocationState, EXECUTION_HANDLE_SINGLE_USE,
-    GNMI_MAX_AGE_NS, GNMI_TELEMETRY_CADENCE_MS,
+    PhotonicPolicyEnvelope, PhotonicPolicyRules, PhotonicRejectionCode, RevocationState,
+    EXECUTION_HANDLE_SINGLE_USE, GNMI_MAX_AGE_NS, GNMI_TELEMETRY_CADENCE_MS,
+    PHOTONIC_POLICY_SCHEMA,
 };
 use arkhe_core::work::WorkIntent;
 use arkhe_core::Digest32;
+use arkhe_governance::policy_bundle::{
+    sign_policy_bundle, PolicyPayload, SignedPolicyBundle, TrustStore,
+};
 use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
 use arkhe_kernel::{
     kill_switch_model::EStopState, CanonicalSafetyReceipt, CapabilityChecker, ContainmentGate,
@@ -520,10 +524,83 @@ fn fixture_telemetry() -> OpticalTelemetry {
     }
 }
 
-fn build_gate(sink: Arc<AssertivePhotonicFinalitySink>) -> ContainmentGate<StaticAllowPolicy> {
-    ContainmentGate::new(StaticAllowPolicy)
+const FIXTURE_NOW_SECS: i64 = 10;
+
+fn fixture_policy_signer() -> SigningKey {
+    SigningKey::from_bytes(&[0x11u8; 32])
+}
+
+fn fixture_policy_trust_store(signer: &SigningKey) -> TrustStore {
+    let mut store = TrustStore::new();
+    store
+        .insert_signing("photonic-policy-key-v1", signer)
+        .expect("inserir chave de política fotônica");
+    store
+}
+
+fn fixture_policy_rules() -> PhotonicPolicyRules {
+    PhotonicPolicyRules::from_value(serde_json::json!({
+        "schema": PHOTONIC_POLICY_SCHEMA,
+        "policy_epoch": 12,
+        "allowed_tenants": ["tenant-alpha"],
+        "allowed_data_classes": ["confidential", "tensor-egress"],
+        "power_bound_mw": 400,
+        "thermal_bound_c": 85,
+        "allowed_ietf_profiles": ["IETF-204", "IETF-205", "Optical-Lane-Activation"],
+        "max_freshness_secs": 1,
+        "revoked_device_ids": ["pkg-revoked-01"]
+    }))
+    .expect("regras padrão de política fotônica válidas")
+}
+
+fn build_signed_photonic_policy_bundle(
+    signer: &SigningKey,
+    rules: &PhotonicPolicyRules,
+    version: u64,
+    min_version: u64,
+    issued_at: i64,
+    expires_at: i64,
+) -> SignedPolicyBundle {
+    let payload = PolicyPayload {
+        policy_id: "photonic-prod-policy".into(),
+        statements: serde_json::to_value(rules).expect("serializar PhotonicPolicyRules"),
+    };
+    sign_policy_bundle(
+        payload,
+        version,
+        min_version,
+        "arkhe-governance-photonic",
+        "photonic-policy-key-v1",
+        issued_at,
+        expires_at,
+        signer,
+    )
+}
+
+fn build_gate_with_policy_rules(
+    sink: Arc<AssertivePhotonicFinalitySink>,
+    rules: &PhotonicPolicyRules,
+) -> ContainmentGate<StaticAllowPolicy> {
+    let signer = fixture_policy_signer();
+    let trust = fixture_policy_trust_store(&signer);
+    let bundle = build_signed_photonic_policy_bundle(
+        &signer,
+        rules,
+        2,
+        1,
+        FIXTURE_NOW_SECS - 10,
+        FIXTURE_NOW_SECS + 3600,
+    );
+    let mut gate = ContainmentGate::new(StaticAllowPolicy)
         .with_safety_plane_client(Arc::new(NominalPhotonicSafetyPlaneClient::nominal()))
-        .with_photonic_finality_sink(sink)
+        .with_photonic_finality_sink(sink);
+    gate.with_photonic_policy_bundle(&bundle, trust, 1, FIXTURE_NOW_SECS)
+        .expect("bundle de política fotônica válido deve ser acoplado ao ContainmentGate");
+    gate
+}
+
+fn build_gate(sink: Arc<AssertivePhotonicFinalitySink>) -> ContainmentGate<StaticAllowPolicy> {
+    build_gate_with_policy_rules(sink, &fixture_policy_rules())
 }
 
 #[tokio::test]
@@ -786,15 +863,337 @@ async fn test_remaining_closed_rejection_codes_fail_closed() {
         seq: AtomicU64::new(1),
         nominal: false,
     });
-    let halted_gate = ContainmentGate::new(StaticAllowPolicy)
+    let signer = fixture_policy_signer();
+    let trust = fixture_policy_trust_store(&signer);
+    let bundle = build_signed_photonic_policy_bundle(
+        &signer,
+        &fixture_policy_rules(),
+        2,
+        1,
+        FIXTURE_NOW_SECS - 10,
+        FIXTURE_NOW_SECS + 3600,
+    );
+    let mut halted_gate = ContainmentGate::new(StaticAllowPolicy)
         .with_safety_plane_client(halted_safety)
         .with_photonic_finality_sink(Arc::clone(&sink) as Arc<dyn PhotonicFinalitySink>);
+    halted_gate
+        .with_photonic_policy_bundle(&bundle, trust, 1, FIXTURE_NOW_SECS)
+        .expect("bundle válido deve acoplar no halted_gate");
     let err = halted_gate
         .authorize_photonic_act(&fixture_act(), &envelope, Some(&fixture_telemetry()))
         .await
         .unwrap_err();
     assert_eq!(err.code, PhotonicRejectionCode::RejectedInvalidReceipt);
     assert_eq!(sink.issued_count(), 0);
+}
+
+#[tokio::test]
+async fn test_containment_gate_rejects_unsigned_or_tampered_photonic_policy_bundle() {
+    let envelope = fixture_envelope();
+    let sink = Arc::new(AssertivePhotonicFinalitySink::new(
+        envelope.current_policy_epoch,
+        envelope.safety_plane_epoch,
+        envelope.now_ns,
+    ));
+    let rules = fixture_policy_rules();
+    let signer = fixture_policy_signer();
+    let act = fixture_act();
+    let telemetry = fixture_telemetry();
+
+    // 1. Gate sem policy bundle acoplado deve falhar fechado em authorize_photonic_act.
+    let mut unconfigured_gate = ContainmentGate::new(StaticAllowPolicy)
+        .with_safety_plane_client(Arc::new(NominalPhotonicSafetyPlaneClient::nominal()))
+        .with_photonic_finality_sink(Arc::clone(&sink) as Arc<dyn PhotonicFinalitySink>);
+    let err_missing = unconfigured_gate
+        .authorize_photonic_act(&act, &envelope, Some(&telemetry))
+        .await
+        .expect_err("ContainmentGate sem policy bundle deve falhar fechado");
+    assert_eq!(
+        err_missing.code,
+        PhotonicRejectionCode::RejectedInvalidReceipt
+    );
+
+    // 2. SignedPolicyBundle sem assinatura deve ser rejeitado (SignaturePolicy::Required).
+    let mut unsigned_bundle = build_signed_photonic_policy_bundle(
+        &signer,
+        &rules,
+        2,
+        1,
+        FIXTURE_NOW_SECS - 10,
+        FIXTURE_NOW_SECS + 3600,
+    );
+    unsigned_bundle.signature = None;
+    let err_unsigned = unconfigured_gate
+        .with_photonic_policy_bundle(
+            &unsigned_bundle,
+            fixture_policy_trust_store(&signer),
+            1,
+            FIXTURE_NOW_SECS,
+        )
+        .err()
+        .expect("bundle fotônico sem assinatura deve ser rejeitado");
+    assert_eq!(
+        err_unsigned.code,
+        PhotonicRejectionCode::RejectedInvalidReceipt
+    );
+
+    // 3. Assinatura adulterada (bit flip) deve ser rejeitada.
+    let mut tampered_bundle = build_signed_photonic_policy_bundle(
+        &signer,
+        &rules,
+        2,
+        1,
+        FIXTURE_NOW_SECS - 10,
+        FIXTURE_NOW_SECS + 3600,
+    );
+    tampered_bundle.signature.as_mut().expect("assinado")[0] ^= 0xff;
+    let err_tampered = unconfigured_gate
+        .with_photonic_policy_bundle(
+            &tampered_bundle,
+            fixture_policy_trust_store(&signer),
+            1,
+            FIXTURE_NOW_SECS,
+        )
+        .err()
+        .expect("bundle fotônico com assinatura adulterada deve ser rejeitado");
+    assert_eq!(
+        err_tampered.code,
+        PhotonicRejectionCode::RejectedInvalidReceipt
+    );
+
+    // 4. Assinante não confiável (rogue signer) deve ser rejeitado.
+    let rogue_signer = SigningKey::from_bytes(&[0x99u8; 32]);
+    let rogue_bundle = build_signed_photonic_policy_bundle(
+        &rogue_signer,
+        &rules,
+        2,
+        1,
+        FIXTURE_NOW_SECS - 10,
+        FIXTURE_NOW_SECS + 3600,
+    );
+    let err_rogue = unconfigured_gate
+        .with_photonic_policy_bundle(
+            &rogue_bundle,
+            fixture_policy_trust_store(&signer),
+            1,
+            FIXTURE_NOW_SECS,
+        )
+        .err()
+        .expect("bundle assinado por chave não confiável deve ser rejeitado");
+    assert_eq!(
+        err_rogue.code,
+        PhotonicRejectionCode::RejectedInvalidReceipt
+    );
+
+    // 5. Rollback de versão (`version < min_version`) deve ser rejeitado.
+    let valid_bundle = build_signed_photonic_policy_bundle(
+        &signer,
+        &rules,
+        2,
+        1,
+        FIXTURE_NOW_SECS - 10,
+        FIXTURE_NOW_SECS + 3600,
+    );
+    let err_rollback = unconfigured_gate
+        .with_photonic_policy_bundle(
+            &valid_bundle,
+            fixture_policy_trust_store(&signer),
+            3,
+            FIXTURE_NOW_SECS,
+        )
+        .err()
+        .expect("rollback de versão do policy bundle deve ser rejeitado");
+    assert_eq!(
+        err_rollback.code,
+        PhotonicRejectionCode::RejectedStalePolicy
+    );
+
+    // 6. Bundle que expira antes do instante de execução (`envelope.now_ns`) deve falhar fechado.
+    let expiring_bundle = build_signed_photonic_policy_bundle(
+        &signer,
+        &rules,
+        2,
+        1,
+        FIXTURE_NOW_SECS - 10,
+        FIXTURE_NOW_SECS + 5,
+    );
+    unconfigured_gate
+        .with_photonic_policy_bundle(
+            &expiring_bundle,
+            fixture_policy_trust_store(&signer),
+            1,
+            FIXTURE_NOW_SECS,
+        )
+        .expect("bundle ainda válido no momento da carga");
+    let mut future_envelope = envelope.clone();
+    future_envelope.now_ns = ((FIXTURE_NOW_SECS + 10) as u64) * 1_000_000_000;
+    let mut future_act = act.clone();
+    future_act.freshness_ns = future_envelope.now_ns - 50_000_000;
+    let err_expired = unconfigured_gate
+        .authorize_photonic_act(&future_act, &future_envelope, Some(&telemetry))
+        .await
+        .expect_err("bundle expirado no instante da autorização deve falhar fechado");
+    assert_eq!(err_expired.code, PhotonicRejectionCode::RejectedStalePolicy);
+
+    assert_eq!(sink.issued_count(), 0);
+    assert_eq!(sink.consumed_count(), 0);
+}
+
+#[tokio::test]
+async fn test_containment_gate_rejects_disallowed_data_class() {
+    let envelope = fixture_envelope();
+    let sink = Arc::new(AssertivePhotonicFinalitySink::new(
+        envelope.current_policy_epoch,
+        envelope.safety_plane_epoch,
+        envelope.now_ns,
+    ));
+    let gate = build_gate(Arc::clone(&sink));
+
+    let mut act = fixture_act();
+    act.data_class = "raw-unclassified-secrets".into();
+    let telemetry = fixture_telemetry();
+
+    let err = gate
+        .authorize_photonic_act(&act, &envelope, Some(&telemetry))
+        .await
+        .expect_err("data_class fora da allowlist deve falhar fechado");
+    assert_eq!(err.code, PhotonicRejectionCode::RejectedDataClassNotAllowed);
+    assert_eq!(sink.issued_count(), 0);
+    assert_eq!(sink.consumed_count(), 0);
+}
+
+#[tokio::test]
+async fn test_containment_gate_discriminates_ietf_204_205_and_optical_lane_profiles() {
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+
+    let envelope = fixture_envelope();
+    let sink = Arc::new(AssertivePhotonicFinalitySink::new(
+        envelope.current_policy_epoch,
+        envelope.safety_plane_epoch,
+        envelope.now_ns,
+    ));
+
+    // 1. Policy bundle permitindo apenas IETF-204 e Optical-Lane-Activation rejeita IETF-205.
+    let restricted_rules = PhotonicPolicyRules::from_value(serde_json::json!({
+        "schema": PHOTONIC_POLICY_SCHEMA,
+        "policy_epoch": 12,
+        "allowed_tenants": ["tenant-alpha"],
+        "allowed_data_classes": ["confidential", "tensor-egress"],
+        "power_bound_mw": 400,
+        "thermal_bound_c": 85,
+        "allowed_ietf_profiles": ["IETF-204", "Optical-Lane-Activation"],
+        "max_freshness_secs": 1,
+        "revoked_device_ids": []
+    }))
+    .expect("regras restritas válidas");
+    let restricted_gate = build_gate_with_policy_rules(Arc::clone(&sink), &restricted_rules);
+
+    let mut act_205 = fixture_act();
+    act_205.ietf_profile = PhotonicIetfProfile::Ietf205OpticalTensorEgress;
+    act_205.data_class = "tensor-egress".into();
+    let err_205 = restricted_gate
+        .authorize_photonic_act(&act_205, &envelope, Some(&fixture_telemetry()))
+        .await
+        .expect_err("IETF-205 fora da allowlist do policy bundle deve falhar fechado");
+    assert_eq!(
+        err_205.code,
+        PhotonicRejectionCode::RejectedIetfProfileNotAllowed
+    );
+
+    // 2. Profile IETF-204 (Wavelength Retune) rejeita wavelength fora da banda óptica padrão (1260..=1625 nm).
+    let mut act_204_bad_wl = fixture_act();
+    act_204_bad_wl.ietf_profile = PhotonicIetfProfile::Ietf204WavelengthRetune;
+    act_204_bad_wl.act_type = OpticalActType::ReconfigureOpticalRoute;
+    act_204_bad_wl.wavelength_nm = 532;
+    let err_204_wl = restricted_gate
+        .authorize_photonic_act(&act_204_bad_wl, &envelope, Some(&fixture_telemetry()))
+        .await
+        .expect_err("IETF-204 com comprimento de onda fora da banda óptica deve falhar fechado");
+    assert_eq!(
+        err_204_wl.code,
+        PhotonicRejectionCode::RejectedIetfProfileNotAllowed
+    );
+    assert_eq!(sink.issued_count(), 0);
+
+    // 3. Todos os 3 perfis válidos propagam o perfil real ao PhotonicH5BundleV1 (nunca string estática)
+    //    e passam no verificador externo Python scripts/verify_photonic_receipt_v1_h5.py.
+    let provider = Arc::new(MockPhotonicEvidenceProvider::nominal(&envelope));
+    let full_gate = build_gate(Arc::clone(&sink))
+        .with_photonic_evidence_provider(Arc::clone(&provider) as Arc<dyn PhotonicEvidenceProvider>)
+        .with_photonic_evidence_signer(SigningKey::from_bytes(&[0x7Eu8; 32]));
+
+    let verifier_script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/verify_photonic_receipt_v1_h5.py");
+
+    let cases = [
+        (
+            PhotonicIetfProfile::Ietf204WavelengthRetune,
+            OpticalActType::ReconfigureOpticalRoute,
+            "confidential",
+            "nonce-ietf-204-001",
+            "IETF-204",
+        ),
+        (
+            PhotonicIetfProfile::Ietf205OpticalTensorEgress,
+            OpticalActType::ActivateOpticalLink,
+            "tensor-egress",
+            "nonce-ietf-205-001",
+            "IETF-205",
+        ),
+        (
+            PhotonicIetfProfile::OpticalLaneActivation,
+            OpticalActType::ActivateOpticalLink,
+            "confidential",
+            "nonce-optical-lane-001",
+            "Optical-Lane-Activation",
+        ),
+    ];
+
+    for (profile, act_type, data_class, nonce, expected_profile_str) in cases {
+        let mut act = fixture_act();
+        act.ietf_profile = profile;
+        act.act_type = act_type;
+        act.data_class = data_class.into();
+        act.nonce = nonce.into();
+
+        let governed = full_gate
+            .authorize_photonic_act_with_evidence(&act, &envelope)
+            .await
+            .unwrap_or_else(|e| panic!("perfil {expected_profile_str} válido deve passar: {e}"));
+        let bundle = full_gate.export_photonic_h5_bundle(&act, &envelope, &governed);
+
+        assert_eq!(bundle.profile, expected_profile_str);
+        assert_eq!(bundle.descriptor.ietf_profile, profile);
+        assert_ne!(bundle.profile, "IETF-204/205/Optical-Lane");
+
+        let bundle_json = serde_json::to_string(&bundle).expect("serializar bundle H5");
+        let mut child = Command::new("python3")
+            .arg(&verifier_script)
+            .arg("-")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("invocar verificador H5");
+        {
+            use std::io::Write as _;
+            child
+                .stdin
+                .as_mut()
+                .expect("stdin")
+                .write_all(bundle_json.as_bytes())
+                .expect("escrever stdin");
+        }
+        let output = child.wait_with_output().expect("aguardar verificador H5");
+        let verdict: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("veredito JSON válido");
+        assert!(
+            output.status.success() && verdict["status"] == "PASS",
+            "verificador externo H5 deve aprovar perfil {expected_profile_str}: {verdict}"
+        );
+    }
+    assert_eq!(sink.consumed_count(), 3);
 }
 
 // ============================================================================

@@ -37,8 +37,7 @@ ALLOWED_IETF_PROFILES = frozenset(
     {
         "IETF-204",
         "IETF-205",
-        "IETF-204/205/Optical-Lane",
-        "Optical-Lane",
+        "Optical-Lane-Activation",
     }
 )
 ALLOWED_ACT_TYPES = frozenset(
@@ -95,6 +94,7 @@ DESCRIPTOR_REQUIRED_KEYS = frozenset(
     {
         "act_id",
         "act_type",
+        "ietf_profile",
         "package_id",
         "chiplet_id",
         "lane_id",
@@ -826,7 +826,7 @@ def verify_bundle_dict(
     if not ok_sub or errors:
         return _fail_verdict(errors, checks_passed, bundle_schema, bundle_digest)
 
-    # 1. Validar os 15 campos obrigatórios do OpticalCandidateAct e re-derivar act_digest.
+    # 1. Validar os 16 campos obrigatórios do OpticalCandidateAct e re-derivar act_digest.
     for str_field in (
         "act_id",
         "package_id",
@@ -841,6 +841,14 @@ def verify_bundle_dict(
             errors.append(f"FAIL_CLOSED: descriptor.{str_field} inválido ou não normalizado NFC")
     if descriptor["act_type"] not in ALLOWED_ACT_TYPES:
         errors.append(f"FAIL_CLOSED: descriptor.act_type inválido '{descriptor['act_type']}'")
+    if descriptor["ietf_profile"] not in ALLOWED_IETF_PROFILES:
+        errors.append(
+            f"FAIL_CLOSED: descriptor.ietf_profile inválido '{descriptor['ietf_profile']}'"
+        )
+    elif descriptor["ietf_profile"] != bundle["profile"]:
+        errors.append(
+            f"FAIL_CLOSED: bundle.profile '{bundle['profile']}' diverge de descriptor.ietf_profile '{descriptor['ietf_profile']}'"
+        )
     if descriptor["revocation_state"] != "ACTIVE":
         errors.append(
             f"FAIL_CLOSED: descriptor.revocation_state deve ser 'ACTIVE' (recebido '{descriptor['revocation_state']}')"
@@ -1147,13 +1155,14 @@ def verify_bundle_json_text(
     return verify_bundle_dict(parsed, expected_public_key_hex=expected_public_key_hex)
 
 
-def _build_valid_self_test_bundle() -> dict[str, Any]:
+def _build_valid_self_test_bundle(ietf_profile: str = "Optical-Lane-Activation") -> dict[str, Any]:
     seed = bytes([0x3C]) * 32
     pub_hex = _ed25519_public_key_from_seed(seed).hex()
 
     descriptor = {
         "act_id": "act-activate-1tbps-link-001",
         "act_type": "ACTIVATE_OPTICAL_LINK",
+        "ietf_profile": ietf_profile,
         "package_id": "pkg-cpo-01",
         "chiplet_id": "chiplet-tfln-01",
         "lane_id": "lane-1tbps-0",
@@ -1256,7 +1265,7 @@ def _build_valid_self_test_bundle() -> dict[str, Any]:
 
     bundle: dict[str, Any] = {
         "schema": PHOTONIC_H5_BUNDLE_SCHEMA,
-        "profile": "IETF-204/205/Optical-Lane",
+        "profile": ietf_profile,
         "descriptor": descriptor,
         "finality_receipt": receipt,
         "gnmi_evidence": gnmi,
@@ -1283,10 +1292,22 @@ class TestVerifyPhotonicReceiptV1H5(unittest.TestCase):
     """Autotestes independentes (positivos e negativos fail-closed) do verificador fotônico H5."""
 
     def test_accepts_valid_h5_bundle(self) -> None:
-        bundle = _build_valid_self_test_bundle()
-        verdict = verify_bundle_dict(bundle)
-        self.assertEqual(verdict["status"], "PASS", verdict)
-        self.assertEqual(verdict["errors"], [])
+        for profile in sorted(ALLOWED_IETF_PROFILES):
+            bundle = _build_valid_self_test_bundle(ietf_profile=profile)
+            verdict = verify_bundle_dict(bundle)
+            self.assertEqual(verdict["status"], "PASS", verdict)
+            self.assertEqual(verdict["errors"], [])
+
+    def test_rejects_legacy_static_or_mismatched_ietf_profile(self) -> None:
+        # Rejeita string estática legada "IETF-204/205/Optical-Lane"
+        b_legacy = _build_valid_self_test_bundle()
+        b_legacy["profile"] = "IETF-204/205/Optical-Lane"
+        self.assertEqual(verify_bundle_dict(b_legacy)["status"], "FAIL_CLOSED")
+
+        # Rejeita divergência entre bundle.profile e descriptor.ietf_profile
+        b_mismatch = _build_valid_self_test_bundle(ietf_profile="IETF-204")
+        b_mismatch["profile"] = "IETF-205"
+        self.assertEqual(verify_bundle_dict(b_mismatch)["status"], "FAIL_CLOSED")
 
     def test_rejects_tampering_across_all_critical_fields(self) -> None:
         # Adulteração de wavelength_nm
