@@ -52,6 +52,58 @@ fn apply_w3c_headers(mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilde
     req
 }
 
+fn build_hardened_http_client(
+    timeout: Duration,
+    label: &str,
+    err_ctor: fn(String) -> CustodyError,
+) -> Result<reqwest::Client, CustodyError> {
+    let connect_timeout = DEFAULT_HTTP_CONNECT_TIMEOUT.min(timeout);
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(connect_timeout)
+        .timeout(timeout)
+        .build()
+        .map_err(|e| err_ctor(format!("{label} HTTP client error: {e}")))
+}
+
+async fn read_bounded_response_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+    err_ctor: fn(String) -> CustodyError,
+) -> Result<Vec<u8>, CustodyError> {
+    if resp.status().is_redirection() {
+        return Err(err_ctor(format!(
+            "{label} rejected HTTP redirect {}",
+            resp.status()
+        )));
+    }
+    if !resp.status().is_success() {
+        return Err(err_ctor(format!("{label} returned HTTP {}", resp.status())));
+    }
+    if let Some(content_len) = resp.content_length() {
+        if content_len > max_bytes as u64 {
+            return Err(err_ctor(format!(
+                "{label} Content-Length {content_len} exceeded limit of {max_bytes} bytes"
+            )));
+        }
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| err_ctor(format!("{label} body read failed: {e}")))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(err_ctor(format!(
+                "{label} response body exceeded limit of {max_bytes} bytes"
+            )));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 /// Remote KMS/HSM signer for custody commitment checkpoints.
 #[async_trait]
 pub trait KmsCheckpointSigner: Send + Sync {
@@ -82,10 +134,7 @@ impl HttpKmsCheckpointSigner {
         key_id: impl Into<String>,
         timeout: Duration,
     ) -> Result<Self, CustodyError> {
-        let client = reqwest::Client::builder()
-            .timeout(timeout)
-            .build()
-            .map_err(|e| CustodyError::Kms(format!("KMS HTTP client error: {e}")))?;
+        let client = build_hardened_http_client(timeout, "KMS", CustodyError::Kms)?;
         Ok(Self {
             endpoint: endpoint.into(),
             bearer_token: bearer_token.into(),
@@ -125,15 +174,10 @@ impl KmsCheckpointSigner for HttpKmsCheckpointSigner {
         .send()
         .await
         .map_err(|e| CustodyError::Kms(format!("KMS request failed: {e}")))?;
-        if !resp.status().is_success() {
-            return Err(CustodyError::Kms(format!(
-                "KMS returned HTTP {}",
-                resp.status()
-            )));
-        }
-        let body: Resp = resp
-            .json()
-            .await
+        let raw_bytes =
+            read_bounded_response_bytes(resp, MAX_KMS_RESPONSE_BYTES, "KMS", CustodyError::Kms)
+                .await?;
+        let body: Resp = serde_json::from_slice(&raw_bytes)
             .map_err(|e| CustodyError::Kms(format!("invalid KMS response JSON: {e}")))?;
         Ok((
             body.signature_b64,
@@ -149,7 +193,7 @@ impl KmsCheckpointSigner for HttpKmsCheckpointSigner {
             .send()
             .await
         {
-            Ok(resp) => !resp.status().is_server_error(),
+            Ok(resp) => !resp.status().is_server_error() && !resp.status().is_redirection(),
             Err(_) => false,
         }
     }
@@ -180,10 +224,7 @@ impl HttpTsaClient {
         bearer_token: Option<String>,
         timeout: Duration,
     ) -> Result<Self, CustodyError> {
-        let client = reqwest::Client::builder()
-            .timeout(timeout)
-            .build()
-            .map_err(|e| CustodyError::Tsa(format!("TSA HTTP client error: {e}")))?;
+        let client = build_hardened_http_client(timeout, "TSA", CustodyError::Tsa)?;
         Ok(Self {
             endpoint: endpoint.into(),
             bearer_token,
@@ -209,16 +250,9 @@ impl TsaClient for HttpTsaClient {
             .send()
             .await
             .map_err(|e| CustodyError::Tsa(format!("TSA request failed: {e}")))?;
-        if !resp.status().is_success() {
-            return Err(CustodyError::Tsa(format!(
-                "TSA returned HTTP {}",
-                resp.status()
-            )));
-        }
-        let tsr_bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| CustodyError::Tsa(format!("TSA body read failed: {e}")))?;
+        let tsr_bytes =
+            read_bounded_response_bytes(resp, MAX_TSA_RESPONSE_BYTES, "TSA", CustodyError::Tsa)
+                .await?;
         parse_timestamp_resp_der(&tsr_bytes)
             .map_err(|e| CustodyError::Tsa(format!("invalid RFC 3161 TimeStampResp: {e}")))
     }
@@ -229,7 +263,7 @@ impl TsaClient for HttpTsaClient {
             req = req.bearer_auth(token);
         }
         match req.send().await {
-            Ok(resp) => !resp.status().is_server_error(),
+            Ok(resp) => !resp.status().is_server_error() && !resp.status().is_redirection(),
             Err(_) => false,
         }
     }

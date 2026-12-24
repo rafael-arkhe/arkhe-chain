@@ -23,11 +23,9 @@ use std::time::Duration;
 use tracing::{error, info};
 
 /// Timeout padrão de conexão TCP/TLS para o cliente KMS síncrono do trilho Rekor.
-#[allow(dead_code)]
 const REKOR_KMS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Tamanho máximo permitido (64 KiB) para corpo de resposta JSON do KMS do trilho Rekor.
-#[allow(dead_code)]
 const MAX_REKOR_KMS_RESPONSE_BYTES: usize = 64 * 1024;
 
 /// Remote HTTP KMS signer adapter for Rekor `hashedrekord` entries (zero raw keys in env).
@@ -38,12 +36,42 @@ struct HttpRekorKmsSigner {
     public_key_pem_b64: String,
 }
 
+fn read_blocking_body_bounded(
+    resp: &mut reqwest::blocking::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, arkhe_chain::ChainError> {
+    use std::io::Read as _;
+
+    if let Some(content_len) = resp.content_length() {
+        if content_len > max_bytes as u64 {
+            return Err(arkhe_chain::ChainError::RpcUnavailable);
+        }
+    }
+    let mut bytes = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = resp
+            .read(&mut buf)
+            .map_err(|_| arkhe_chain::ChainError::RpcUnavailable)?;
+        if n == 0 {
+            break;
+        }
+        if bytes.len().saturating_add(n) > max_bytes {
+            return Err(arkhe_chain::ChainError::RpcUnavailable);
+        }
+        bytes.extend_from_slice(&buf[..n]);
+    }
+    Ok(bytes)
+}
+
 impl RekorEntrySigner for HttpRekorKmsSigner {
     fn sign_hashedrekord_digest(
         &self,
         artifact_sha256: &[u8; 32],
     ) -> Result<(String, String), arkhe_chain::ChainError> {
         let client = reqwest::blocking::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(REKOR_KMS_CONNECT_TIMEOUT)
             .timeout(Duration::from_secs(10))
             .build()
             .map_err(|_| arkhe_chain::ChainError::RpcUnavailable)?;
@@ -57,18 +85,21 @@ impl RekorEntrySigner for HttpRekorKmsSigner {
         for (name, value) in arkhe_telemetry::current_w3c_headers() {
             req = req.header(name, value);
         }
-        let resp = req
+        let mut resp = req
             .send()
             .map_err(|_| arkhe_chain::ChainError::RpcUnavailable)?;
+        if resp.status().is_redirection() {
+            return Err(arkhe_chain::ChainError::RpcUnavailable);
+        }
         if !resp.status().is_success() {
             return Err(arkhe_chain::ChainError::RpcAuth);
         }
+        let raw_bytes = read_blocking_body_bounded(&mut resp, MAX_REKOR_KMS_RESPONSE_BYTES)?;
         #[derive(serde::Deserialize)]
         struct SignResp {
             signature_b64: String,
         }
-        let body: SignResp = resp
-            .json()
+        let body: SignResp = serde_json::from_slice(&raw_bytes)
             .map_err(|_| arkhe_chain::ChainError::RpcUnavailable)?;
         Ok((body.signature_b64, self.public_key_pem_b64.clone()))
     }
