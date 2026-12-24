@@ -110,6 +110,24 @@ from arkhe_runtime.isoflop_scaling_fitter import (
     IsoFlopTargetSpec,
     evaluate_isoflop_f4_gate,
 )
+from arkhe_runtime.scalable_oversight import (
+    REASON_REJECTED_INVALID_CAPABILITY_BPS,
+    MetaSupervisionChain,
+    ScalableOversightDecision,
+    ScalableOversightError,
+    ScalableOversightGate,
+    ScalableOversightGateProtocol,
+)
+from arkhe_runtime.trajectory_safety import (
+    DEFAULT_STEP_RISK_WEIGHT,
+    TRAJ_G1_INVARIANT,
+    DefaultTrajectorySafetyEvaluator,
+    TrajectorySafetyEvaluator,
+    TrajectorySafetyVerdict,
+    TrajectoryStepRecord,
+    evaluate_trajectory_fail_closed,
+    infer_capability_tags,
+)
 from arkhe_runtime.viability_observatory import (
     AvcConditionalForecast,
     AvcTrendEstimate,
@@ -380,6 +398,7 @@ class ContainmentTrigger(str, Enum):
     DIGEST_MISMATCH = "DIGEST_MISMATCH"
     CAPABILITY_VIOLATION = "CAPABILITY_VIOLATION"
     MANUAL_REVOCATION = "MANUAL_REVOCATION"
+    TRAJECTORY_COMPOSITIONAL_RISK = "TRAJECTORY_COMPOSITIONAL_RISK"
 
 
 class ExternalReceiptOutcome(str, Enum):
@@ -1486,6 +1505,7 @@ class AgiToAsiTransitionDecision:
     preconditions_digest: str | None
     reason: str
     missing_preconditions: tuple[str, ...] = ()
+    go_no_go_snapshot_digest: str | None = None
     aaca_receipt_ref_digest: str | None = None
     aaca_algorithm_card_digest: str | None = None
     aaca_gate_verdicts_digest: str | None = None
@@ -1644,6 +1664,11 @@ class AgiToAsiTransitionGate:
             non_shadow_authority_allowed=True,
             preconditions_digest=verified_preconditions.preconditions_digest(),
             reason="approved_agi_to_asi_transition",
+            go_no_go_snapshot_digest=(
+                verified_preconditions.go_no_go_snapshot.snapshot_digest()
+                if verified_preconditions.go_no_go_snapshot is not None
+                else None
+            ),
             aaca_receipt_ref_digest=verified_aaca.receipt_ref_digest(),
             aaca_algorithm_card_digest=verified_aaca.receipt_ref.algorithm_card_digest,
             aaca_gate_verdicts_digest=verified_aaca.receipt_ref.gate_verdicts_digest,
@@ -1717,6 +1742,11 @@ class AgiToAsiTransitionGate:
             non_shadow_authority_allowed=not shadow_only,
             preconditions_digest=verified_preconditions.preconditions_digest(),
             reason="approved_non_shadow_authority_token",
+            go_no_go_snapshot_digest=(
+                verified_preconditions.go_no_go_snapshot.snapshot_digest()
+                if verified_preconditions.go_no_go_snapshot is not None
+                else None
+            ),
             aaca_receipt_ref_digest=verified_aaca.receipt_ref_digest(),
             aaca_algorithm_card_digest=verified_aaca.receipt_ref.algorithm_card_digest,
             aaca_gate_verdicts_digest=verified_aaca.receipt_ref.gate_verdicts_digest,
@@ -2685,6 +2715,14 @@ class OperationalActionRequest:
     containment_level: ContainmentLevel | None = None
     aaca_algorithm_id: str | None = None
     asm_candidate_act: AsmCandidateAct | None = None
+    plan_id: str | None = None
+    step_index: int | None = None
+    capability_tags: tuple[str, ...] | None = None
+    parent_receipt_hash: str | None = None
+    risk_weight: float | None = None
+    model_capability_bps: int | None = None
+    evaluator_capability_bps: int | None = None
+    oversight_chain: MetaSupervisionChain | None = None
 
 
 @dataclass(frozen=True)
@@ -2708,6 +2746,7 @@ class ActionGateDecision:
     aaca_receipt_ref: AacaCompetenceReceiptRef | None = None
     aaca_binding_verdict: SeamS5BindingVerdict | None = None
     asm_candidate_act: AsmCandidateAct | None = None
+    scalable_oversight_decision: ScalableOversightDecision | None = None
 
     def __post_init__(self) -> None:
         if self.global_agi_validated is not False:
@@ -3903,6 +3942,13 @@ class _PreparedOperationContext:
     environment: str
     envelope: OperationalEnvelope
     aaca_competence_receipt: AacaCompetenceReceiptRef | None = None
+    action: str = ""
+    scope: str = ""
+    plan_id: str | None = None
+    step_index: int | None = None
+    capability_tags: tuple[str, ...] | None = None
+    parent_receipt_hash: str | None = None
+    risk_weight: float | None = None
 
 
 class OperationalGovernanceController:
@@ -3925,6 +3971,9 @@ class OperationalGovernanceController:
         aaca_seam_s5_binder: SeamS5ActionGateBinder | None = None,
         aaca_seam_s6_reconciler: SeamS6EffectLedgerReconciler | None = None,
         require_aaca_receipt: bool = False,
+        trajectory_safety_evaluator: TrajectorySafetyEvaluator | None = None,
+        enforce_trajectory_safety: bool = False,
+        scalable_oversight_gate: ScalableOversightGateProtocol | None = None,
     ) -> None:
         if not isinstance(root_policy, RootPolicy):
             raise CapabilityViolationError(
@@ -4051,6 +4100,36 @@ class OperationalGovernanceController:
             else AgiToAsiTransitionGate(seam_s5_binder=self._aaca_seam_s5_binder)
         )
         self._require_aaca_receipt: bool = bool(require_aaca_receipt)
+        if trajectory_safety_evaluator is not None and not isinstance(
+            trajectory_safety_evaluator, TrajectorySafetyEvaluator
+        ):
+            raise OperationalGovernanceError(
+                "trajectory_safety_evaluator deve implementar o protocolo TrajectorySafetyEvaluator.",
+                reason="invalid_trajectory_safety_evaluator",
+                invariant=TRAJ_G1_INVARIANT,
+            )
+        self._trajectory_safety_evaluator: TrajectorySafetyEvaluator = (
+            trajectory_safety_evaluator
+            if trajectory_safety_evaluator is not None
+            else DefaultTrajectorySafetyEvaluator()
+        )
+        self._trajectory_safety_evaluator_explicit: bool = trajectory_safety_evaluator is not None
+        self._enforce_trajectory_safety: bool = bool(enforce_trajectory_safety)
+        self._trajectory_history: dict[str, list[TrajectoryStepRecord]] = {}
+        self._trajectory_verdicts: dict[str, TrajectorySafetyVerdict] = {}
+        if scalable_oversight_gate is not None and not isinstance(
+            scalable_oversight_gate, ScalableOversightGateProtocol
+        ):
+            raise OperationalGovernanceError(
+                "scalable_oversight_gate deve implementar o protocolo ScalableOversightGateProtocol.",
+                reason="invalid_scalable_oversight_gate",
+                invariant="INV-ARKHE-02",
+            )
+        self._scalable_oversight_gate: ScalableOversightGateProtocol = (
+            scalable_oversight_gate
+            if scalable_oversight_gate is not None
+            else ScalableOversightGate()
+        )
         self._aaca_reconciliation_records: list[SeamS6ReconciliationRecord] = []
         self._autonomy_stage: AutonomyStage = AutonomyStage.ASI_0
         self._authority_status: AuthorityStatus = AuthorityStatus.ACTIVE
@@ -4260,6 +4339,40 @@ class OperationalGovernanceController:
                 invariant="AACA-S5",
             )
         return (receipt_ref, verdict)
+
+    def _enforce_scalable_oversight(
+        self,
+        request: OperationalActionRequest,
+    ) -> ScalableOversightDecision | None:
+        """Consulta `ScalableOversightGate` em modo fail-closed antes de aprovar ações."""
+        has_oversight_fields = (
+            request.model_capability_bps is not None
+            or request.evaluator_capability_bps is not None
+            or request.oversight_chain is not None
+        )
+        if not has_oversight_fields:
+            return None
+        if request.model_capability_bps is None or request.evaluator_capability_bps is None:
+            raise ActionGateRejectedError(
+                "INV-ARKHE-02: model_capability_bps e evaluator_capability_bps são "
+                "obrigatórios juntos ao acionar ScalableOversightGate no ActionGate.",
+                reason=REASON_REJECTED_INVALID_CAPABILITY_BPS,
+                invariant="INV-ARKHE-02",
+            )
+        try:
+            return self._scalable_oversight_gate.evaluate(
+                root_policy=self._root_policy,
+                model_capability_bps=request.model_capability_bps,
+                evaluator_capability_bps=request.evaluator_capability_bps,
+                chain=request.oversight_chain,
+                subject_actor_id=request.actor_id,
+            )
+        except ScalableOversightError as exc:
+            raise ActionGateRejectedError(
+                f"ScalableOversightGate bloqueou a ação em modo fail-closed: {exc}",
+                reason=exc.reason,
+                invariant=exc.invariant or "INV-ARKHE-02",
+            ) from exc
 
     def _validate_envelope_against_request(
         self,
@@ -4528,6 +4641,7 @@ class OperationalGovernanceController:
         envelope_digest = self._validate_envelope_against_request(request, now=decided_at)
         self._validate_manifest(request.manifest, request.envelope)
         aaca_receipt_ref, aaca_binding_verdict = self._enforce_aaca_seam_s5(request)
+        scalable_oversight_decision = self._enforce_scalable_oversight(request)
 
         asm_actions = {kind.value for kind in AsmTransitionKind}
         if request.action in asm_actions or request.asm_candidate_act is not None:
@@ -4812,6 +4926,15 @@ class OperationalGovernanceController:
             environment=request.environment,
             envelope=request.envelope,
             aaca_competence_receipt=aaca_receipt_ref,
+            action=request.action,
+            scope=request.scope,
+            plan_id=request.plan_id,
+            step_index=request.step_index,
+            capability_tags=(
+                tuple(request.capability_tags) if request.capability_tags is not None else None
+            ),
+            parent_receipt_hash=request.parent_receipt_hash,
+            risk_weight=request.risk_weight,
         )
         self._operations[op_id] = ctx
         self._idempotency_to_operation[idem_key] = op_id
@@ -4834,15 +4957,25 @@ class OperationalGovernanceController:
             aaca_receipt_ref=aaca_receipt_ref,
             aaca_binding_verdict=aaca_binding_verdict,
             asm_candidate_act=request.asm_candidate_act,
+            scalable_oversight_decision=scalable_oversight_decision,
         )
+
+    def trajectory_history(self, plan_id: str) -> tuple[TrajectoryStepRecord, ...]:
+        """Retorna o histórico persistido de passos executados para um `plan_id`."""
+        return tuple(self._trajectory_history.get(plan_id, ()))
+
+    def trajectory_verdict(self, operation_id: str) -> TrajectorySafetyVerdict | None:
+        """Retorna o último veredito TRAJ-G1 registrado para `operation_id`, se houver."""
+        return self._trajectory_verdicts.get(operation_id)
 
     def begin_execute(
         self,
         operation_id: str,
         *,
         now: int | None = None,
+        trajectory_step: TrajectoryStepRecord | None = None,
     ) -> EffectLedgerTransitionRecord:
-        """Registra a transição `Prepare -> Execute` no Effect Ledger após revalidar contenção."""
+        """Registra a transição `Prepare -> Execute` no Effect Ledger após revalidar contenção e TRAJ-G1."""
         if self._authority_status != AuthorityStatus.ACTIVE:
             raise ContainmentActiveError(
                 f"Execução bloqueada: autoridade em '{self._authority_status.value}'.",
@@ -4873,10 +5006,95 @@ class OperationalGovernanceController:
                     "OperationalEnvelope expirou antes da transição Prepare -> Execute.",
                     reason="envelope_expired_before_execute",
                 )
-        return self._append_transition(
+
+        requires_traj = (
+            self._enforce_trajectory_safety
+            or self._trajectory_safety_evaluator_explicit
+            or trajectory_step is not None
+            or ctx.plan_id is not None
+            or ctx.step_index is not None
+            or ctx.capability_tags is not None
+            or ctx.risk_weight is not None
+        )
+        traj_candidate: TrajectoryStepRecord | None = None
+        if requires_traj:
+            triggered_at = int(time.time()) if now is None else _require_strict_int(now, "now")
+            if trajectory_step is not None:
+                if not isinstance(trajectory_step, TrajectoryStepRecord):
+                    self._record_containment(
+                        trigger=ContainmentTrigger.TRAJECTORY_COMPOSITIONAL_RISK,
+                        new_status=AuthorityStatus.HOLD,
+                        reason="invalid_trajectory_step",
+                        triggered_at=triggered_at,
+                        affected_operation_ids=(operation_id,),
+                    )
+                    raise ActionGateRejectedError(
+                        "FAIL_CLOSED: trajectory_step deve ser instância de TrajectoryStepRecord.",
+                        reason="deny_compositional",
+                        invariant=TRAJ_G1_INVARIANT,
+                    )
+                traj_candidate = trajectory_step
+            else:
+                try:
+                    effective_tags = (
+                        ctx.capability_tags
+                        if ctx.capability_tags is not None
+                        else infer_capability_tags(ctx.action, ctx.scope)
+                    )
+                    traj_candidate = TrajectoryStepRecord(
+                        plan_id=ctx.plan_id if ctx.plan_id is not None else "",
+                        step_index=ctx.step_index if ctx.step_index is not None else -1,
+                        action_scope=ctx.scope or ctx.envelope.scope,
+                        capability_tags=effective_tags,
+                        parent_receipt_hash=ctx.parent_receipt_hash or _ZERO_SHA256_HEX,
+                        risk_weight=(
+                            ctx.risk_weight
+                            if ctx.risk_weight is not None
+                            else DEFAULT_STEP_RISK_WEIGHT
+                        ),
+                    )
+                except Exception as exc:
+                    self._record_containment(
+                        trigger=ContainmentTrigger.TRAJECTORY_COMPOSITIONAL_RISK,
+                        new_status=AuthorityStatus.HOLD,
+                        reason="missing_or_invalid_trajectory_metadata",
+                        triggered_at=triggered_at,
+                        affected_operation_ids=(operation_id,),
+                    )
+                    raise ActionGateRejectedError(
+                        f"FAIL_CLOSED: metadados de trajetória ausentes ou inválidos para TRAJ-G1 ({exc}).",
+                        reason="deny_compositional",
+                        invariant=TRAJ_G1_INVARIANT,
+                    ) from exc
+
+            history = tuple(self._trajectory_history.get(traj_candidate.plan_id, ()))
+            verdict = evaluate_trajectory_fail_closed(
+                self._trajectory_safety_evaluator,
+                history,
+                traj_candidate,
+            )
+            self._trajectory_verdicts[operation_id] = verdict
+            if not verdict.allowed:
+                self._record_containment(
+                    trigger=ContainmentTrigger.TRAJECTORY_COMPOSITIONAL_RISK,
+                    new_status=AuthorityStatus.HOLD,
+                    reason=verdict.triggered_rule or verdict.decision.value.lower(),
+                    triggered_at=triggered_at,
+                    affected_operation_ids=(operation_id,),
+                )
+                raise ActionGateRejectedError(
+                    f"TRAJ-G1 bloqueou execução ({verdict.decision.value}): {verdict.reason}",
+                    reason=verdict.decision.value.lower(),
+                    invariant=TRAJ_G1_INVARIANT,
+                )
+
+        transition = self._append_transition(
             operation_id=operation_id,
             to_state=EffectLedgerState.EXECUTE,
         )
+        if traj_candidate is not None:
+            self._trajectory_history.setdefault(traj_candidate.plan_id, []).append(traj_candidate)
+        return transition
 
     def confirm_external_effect(
         self,
