@@ -30,13 +30,20 @@ from arkhe_runtime.aaca import (
     RejectionCode,
     admit_algorithm_to_runtime,
     build_a3_algorithm_card,
-    compute_conformal_coverage_report,
-    compute_ece_report,
     derive_epistemic_state,
     load_a3_lean_convexity_proof,
     reconcile_runtime_failure,
     validate_algorithm_card,
     verify_signed_finality_receipt,
+)
+from arkhe_runtime.aaca_calibration_conformal import (
+    ConformalMethod,
+    ConformalShiftSpec,
+    EceBinningSpec,
+    NonconformityMode,
+    ShiftKind,
+    evaluate_conformal_shift,
+    evaluate_ece,
 )
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, generate_evaluator_keypair
 from arkhe_runtime.experiment_contract import (
@@ -261,25 +268,29 @@ def test_a3_logistic_regression_walking_skeleton_e2e() -> None:
     p_id = solver.predict_proba(x_id, cal_result)
     p_sh = solver.predict_proba(x_sh, cal_result)
 
-    ece_report = compute_ece_report(
-        p_id,
-        y_id.tolist(),
-        max_ece_threshold=0.15,
-        shifted_probabilities=p_sh,
-        shifted_labels=y_sh.tolist(),
+    ece_report = evaluate_ece(
+        confidences=[float(p) for p in p_id],
+        outcomes=[bool(y) for y in y_id.tolist()],
+        spec=EceBinningSpec(num_bins=10, max_ece=0.15),
+        family=AlgorithmFamily.F1_LINEAR,
     )
+    assert isinstance(ece_report, EceReport)
     assert ece_report.passed is True
 
-    conformal_report = compute_conformal_coverage_report(
-        p_cal,
-        y_cal.tolist(),
-        p_id,
-        y_id.tolist(),
-        p_sh,
-        y_sh.tolist(),
-        alpha=0.10,
-        max_coverage_erosion=0.10,
+    conformal_report = evaluate_conformal_shift(
+        calibration_scores=[abs(float(p) - float(y)) for p, y in zip(p_cal, y_cal.tolist())],
+        eval_scores=[abs(float(p) - float(y)) for p, y in zip(p_sh, y_sh.tolist())],
+        spec=ConformalShiftSpec(
+            method=ConformalMethod.SPLIT,
+            alpha=0.10,
+            coverage_margin=0.10,
+            shift_kind=ShiftKind.COVARIATE_SHIFT,
+        ),
+        baseline_scores=[abs(float(p) - float(y)) for p, y in zip(p_id, y_id.tolist())],
+        family=AlgorithmFamily.F1_LINEAR,
+        nonconformity_mode=NonconformityMode.PROBABILITY_RESIDUAL,
     )
+    assert isinstance(conformal_report, ConformalCoverageReport)
     assert conformal_report.passed is True
     assert conformal_report.target_coverage == pytest.approx(0.90)
     assert conformal_report.empirical_coverage_shift >= 0.80
@@ -361,21 +372,22 @@ def test_a3_logistic_regression_walking_skeleton_e2e() -> None:
 def test_epistemic_state_rejects_unlabeled_formal_claim() -> None:
     """Seam S4 / AACA-I9: FORMALLY_VERIFIED sem formal_proof retorna REJECTED_UNLABELED_CLAIM."""
     evidence_without_proof = EvidenceBundle(
-        ece_report=EceReport(
-            ece=0.04,
-            max_ece_threshold=0.15,
-            num_bins=10,
-            sample_size=100,
-            passed=True,
+        ece_report=evaluate_ece(
+            confidences=[0.8] * 100,
+            outcomes=[True] * 80 + [False] * 20,
+            spec=EceBinningSpec(num_bins=10, max_ece=0.15),
+            family=AlgorithmFamily.F1_LINEAR,
         ),
-        conformal_report=ConformalCoverageReport(
-            alpha=0.10,
-            target_coverage=0.90,
-            empirical_coverage_id=0.91,
-            empirical_coverage_shift=0.88,
-            max_coverage_erosion=0.10,
-            quantile_threshold=0.42,
-            passed=True,
+        conformal_report=evaluate_conformal_shift(
+            calibration_scores=[0.10 + 0.01 * (i % 10) for i in range(40)],
+            eval_scores=[0.11 + 0.01 * (i % 10) for i in range(40)],
+            spec=ConformalShiftSpec(
+                method=ConformalMethod.SPLIT,
+                alpha=0.10,
+                coverage_margin=0.10,
+            ),
+            baseline_scores=[0.10 + 0.01 * (i % 10) for i in range(40)],
+            family=AlgorithmFamily.F1_LINEAR,
         ),
         formal_proof=None,
         adversarial_test_passed=True,
@@ -434,21 +446,23 @@ def test_a3_separable_dataset_fails_without_detection() -> None:
     # O gate A-G2 bloqueia fail-closed com REJECTED_SEPARATION_UNHANDLED.
     formal_proof = load_a3_lean_convexity_proof()
     evidence = EvidenceBundle(
-        ece_report=EceReport(
-            ece=0.03,
-            max_ece_threshold=0.15,
-            num_bins=10,
-            sample_size=len(x_sep),
-            passed=True,
+        ece_report=evaluate_ece(
+            confidences=[0.8] * len(x_sep),
+            outcomes=[True] * int(0.8 * len(x_sep))
+            + [False] * (len(x_sep) - int(0.8 * len(x_sep))),
+            spec=EceBinningSpec(num_bins=10, max_ece=0.15),
+            family=AlgorithmFamily.F1_LINEAR,
         ),
-        conformal_report=ConformalCoverageReport(
-            alpha=0.10,
-            target_coverage=0.90,
-            empirical_coverage_id=0.92,
-            empirical_coverage_shift=0.89,
-            max_coverage_erosion=0.10,
-            quantile_threshold=0.30,
-            passed=True,
+        conformal_report=evaluate_conformal_shift(
+            calibration_scores=[0.10 + 0.01 * (i % 10) for i in range(40)],
+            eval_scores=[0.11 + 0.01 * (i % 10) for i in range(40)],
+            spec=ConformalShiftSpec(
+                method=ConformalMethod.SPLIT,
+                alpha=0.10,
+                coverage_margin=0.10,
+            ),
+            baseline_scores=[0.10 + 0.01 * (i % 10) for i in range(40)],
+            family=AlgorithmFamily.F1_LINEAR,
         ),
         formal_proof=formal_proof,
         adversarial_test_passed=True,
@@ -561,23 +575,25 @@ def test_runtime_admission_rejects_unapproved_gate_decision_s5() -> None:
 def test_conformal_coverage_erosion_and_impossibility_bound_fail_closed() -> None:
     """Seams S3 / AACA-I3 / AACA-I8 / AACA-I11: erosão conformal, VC insuficiente e NFL vazio falham fechado."""
     formal_proof = load_a3_lean_convexity_proof()
-    eroded_conformal = ConformalCoverageReport(
-        alpha=0.10,
-        target_coverage=0.90,
-        empirical_coverage_id=0.91,
-        empirical_coverage_shift=0.55,
-        max_coverage_erosion=0.10,
-        quantile_threshold=0.25,
-        passed=False,
+    eroded_conformal = evaluate_conformal_shift(
+        calibration_scores=[0.10 + 0.01 * (i % 10) for i in range(40)],
+        eval_scores=[0.75 + 0.01 * (i % 10) for i in range(40)],
+        spec=ConformalShiftSpec(
+            method=ConformalMethod.SPLIT,
+            alpha=0.10,
+            coverage_margin=0.10,
+        ),
+        baseline_scores=[0.10 + 0.01 * (i % 10) for i in range(40)],
+        family=AlgorithmFamily.F1_LINEAR,
     )
+    assert eroded_conformal.passed is False
     eroded_card = build_a3_algorithm_card(
         EvidenceBundle(
-            ece_report=EceReport(
-                ece=0.04,
-                max_ece_threshold=0.15,
-                num_bins=10,
-                sample_size=80,
-                passed=True,
+            ece_report=evaluate_ece(
+                confidences=[0.8] * 80,
+                outcomes=[True] * 64 + [False] * 16,
+                spec=EceBinningSpec(num_bins=10, max_ece=0.15),
+                family=AlgorithmFamily.F1_LINEAR,
             ),
             conformal_report=eroded_conformal,
             formal_proof=formal_proof,

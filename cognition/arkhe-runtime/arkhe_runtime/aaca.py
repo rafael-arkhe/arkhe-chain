@@ -30,6 +30,12 @@ from arkhe_runtime.aaca_algorithm_card import (
     AlgorithmFamily,
     EpistemicState,
 )
+from arkhe_runtime.aaca_calibration_conformal import (
+    ConformalCoverageReport,
+    EceReport,
+    evaluate_conformal_shift,
+    evaluate_ece,
+)
 
 if TYPE_CHECKING:
     from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
@@ -211,52 +217,6 @@ class FormalProofArtifact:
             "property_id": self.property_id,
             "theorem_names": list(self.theorem_names),
             "verified_no_sorry": self.verified_no_sorry,
-        }
-
-
-@dataclass(frozen=True)
-class EceReport:
-    """Relatório de calibração Expected Calibration Error (Plano B / AACA-I4)."""
-
-    ece: float
-    max_ece_threshold: float
-    num_bins: int
-    sample_size: int
-    passed: bool
-    shifted_ece: float | None = None
-
-    def to_canonical_dict(self) -> dict[str, Any]:
-        return {
-            "ece": round(self.ece, 8),
-            "max_ece_threshold": round(self.max_ece_threshold, 8),
-            "num_bins": self.num_bins,
-            "passed": self.passed,
-            "sample_size": self.sample_size,
-            "shifted_ece": round(self.shifted_ece, 8) if self.shifted_ece is not None else None,
-        }
-
-
-@dataclass(frozen=True)
-class ConformalCoverageReport:
-    """Relatório de cobertura split-conformal `1 - alpha` em ID e sob shift (S3 / AACA-I11)."""
-
-    alpha: float
-    target_coverage: float
-    empirical_coverage_id: float
-    empirical_coverage_shift: float
-    max_coverage_erosion: float
-    quantile_threshold: float
-    passed: bool
-
-    def to_canonical_dict(self) -> dict[str, Any]:
-        return {
-            "alpha": round(self.alpha, 8),
-            "empirical_coverage_id": round(self.empirical_coverage_id, 8),
-            "empirical_coverage_shift": round(self.empirical_coverage_shift, 8),
-            "max_coverage_erosion": round(self.max_coverage_erosion, 8),
-            "passed": self.passed,
-            "quantile_threshold": round(self.quantile_threshold, 8),
-            "target_coverage": round(self.target_coverage, 8),
         }
 
 
@@ -1220,130 +1180,6 @@ class A3LogisticRegression:
         return tuple(float(p) for p in probs.tolist())
 
 
-def _compute_ece_scalar(
-    probabilities: Sequence[float],
-    labels: Sequence[int],
-    *,
-    num_bins: int,
-) -> float:
-    import numpy as np
-
-    probs = np.asarray(probabilities, dtype=np.float64)
-    ys = np.asarray(labels, dtype=np.float64)
-    if probs.size == 0 or probs.size != ys.size:
-        raise AacaContractError(
-            "Probabilidades e rótulos devem ser não vazios e de mesmo tamanho para ECE.",
-            rejection_code=RejectionCode.REJECTED_COVERAGE_EROSION,
-            invariant="AACA-I4",
-        )
-    edges = np.linspace(0.0, 1.0, num_bins + 1)
-    ece = 0.0
-    n = float(probs.size)
-    for b in range(num_bins):
-        lo, hi = edges[b], edges[b + 1]
-        if b == num_bins - 1:
-            mask = (probs >= lo) & (probs <= hi)
-        else:
-            mask = (probs >= lo) & (probs < hi)
-        count = int(np.sum(mask))
-        if count == 0:
-            continue
-        bin_acc = float(np.mean(ys[mask]))
-        bin_conf = float(np.mean(probs[mask]))
-        ece += (count / n) * abs(bin_acc - bin_conf)
-    return float(ece)
-
-
-def compute_ece_report(
-    probabilities: Sequence[float],
-    labels: Sequence[int],
-    *,
-    max_ece_threshold: float = 0.15,
-    num_bins: int = 10,
-    shifted_probabilities: Sequence[float] | None = None,
-    shifted_labels: Sequence[int] | None = None,
-) -> EceReport:
-    """Calcula `EceReport` em holdout e opcionalmente sob shift (Plano B / AACA-I4)."""
-    ece_id = _compute_ece_scalar(probabilities, labels, num_bins=num_bins)
-    shifted_ece: float | None = None
-    if shifted_probabilities is not None and shifted_labels is not None:
-        shifted_ece = _compute_ece_scalar(
-            shifted_probabilities,
-            shifted_labels,
-            num_bins=num_bins,
-        )
-    passed = ece_id <= max_ece_threshold and (
-        shifted_ece is None or shifted_ece <= max_ece_threshold * 1.5
-    )
-    return EceReport(
-        ece=ece_id,
-        max_ece_threshold=float(max_ece_threshold),
-        num_bins=int(num_bins),
-        sample_size=len(probabilities),
-        passed=passed,
-        shifted_ece=shifted_ece,
-    )
-
-
-def compute_conformal_coverage_report(
-    cal_probs: Sequence[float],
-    cal_labels: Sequence[int],
-    test_id_probs: Sequence[float],
-    test_id_labels: Sequence[int],
-    test_shift_probs: Sequence[float],
-    test_shift_labels: Sequence[int],
-    *,
-    alpha: float = 0.10,
-    max_coverage_erosion: float = 0.10,
-) -> ConformalCoverageReport:
-    """Avalia cobertura split-conformal `1 - alpha` em ID e sob shift (Seam S3 / AACA-I11)."""
-    import numpy as np
-
-    if not (0.0 < alpha < 1.0):
-        raise AacaContractError(
-            f"alpha conformal deve estar em (0, 1); recebido {alpha}.",
-            rejection_code=RejectionCode.REJECTED_COVERAGE_EROSION,
-            invariant="AACA-I11",
-        )
-    p_cal = np.asarray(cal_probs, dtype=np.float64)
-    y_cal = np.asarray(cal_labels, dtype=np.int64)
-    if p_cal.size == 0 or p_cal.size != y_cal.size:
-        raise AacaContractError(
-            "Conjunto de calibração conformal vazio ou desalinhado.",
-            rejection_code=RejectionCode.REJECTED_COVERAGE_EROSION,
-            invariant="AACA-I11",
-        )
-
-    # Escore de não conformidade s(x, y) = 1 - p_y(x).
-    cal_true_prob = np.where(y_cal == 1, p_cal, 1.0 - p_cal)
-    cal_scores = 1.0 - cal_true_prob
-    n_cal = cal_scores.size
-    q_level = min(1.0, math.ceil((n_cal + 1) * (1.0 - alpha)) / n_cal)
-    q_hat = float(np.quantile(cal_scores, q_level, method="higher"))
-
-    def _empirical_coverage(probs_seq: Sequence[float], labels_seq: Sequence[int]) -> float:
-        ps = np.asarray(probs_seq, dtype=np.float64)
-        ys = np.asarray(labels_seq, dtype=np.int64)
-        true_p = np.where(ys == 1, ps, 1.0 - ps)
-        scores = 1.0 - true_p
-        return float(np.mean(scores <= q_hat + 1e-12))
-
-    cov_id = _empirical_coverage(test_id_probs, test_id_labels)
-    cov_shift = _empirical_coverage(test_shift_probs, test_shift_labels)
-    target = 1.0 - alpha
-    erosion = max(0.0, target - cov_shift)
-    passed = cov_id >= (target - 0.05) and erosion <= max_coverage_erosion
-    return ConformalCoverageReport(
-        alpha=float(alpha),
-        target_coverage=float(target),
-        empirical_coverage_id=cov_id,
-        empirical_coverage_shift=cov_shift,
-        max_coverage_erosion=float(max_coverage_erosion),
-        quantile_threshold=q_hat,
-        passed=passed,
-    )
-
-
 def build_a3_algorithm_card(
     evidence: EvidenceBundle,
     *,
@@ -1619,9 +1455,9 @@ __all__ = [
     "SignedFinalityReceipt",
     "admit_algorithm_to_runtime",
     "build_a3_algorithm_card",
-    "compute_conformal_coverage_report",
-    "compute_ece_report",
     "derive_epistemic_state",
+    "evaluate_conformal_shift",
+    "evaluate_ece",
     "load_a3_lean_convexity_proof",
     "reconcile_runtime_failure",
     "validate_algorithm_card",
