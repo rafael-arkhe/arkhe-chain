@@ -1071,3 +1071,135 @@ async fn test_prefec_ber_tripwire_escalates_to_l2_l3_ring6() {
         Some(PhotonicDegradationTier::L3LinkQuarantine)
     );
 }
+
+#[tokio::test]
+async fn test_external_h5_verifier_rederives_authorization_and_rejects_tampering() {
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+
+    // Passo 1: Proposta OpticalCandidateAct ("Ativar link óptico de 1 Tbps")
+    let envelope = fixture_envelope();
+    let act = fixture_act();
+    let expected_commitment = act.route_commitment(&envelope.wavelength_id, &envelope.switch_port);
+
+    // Passo 2: Gate ActionGate (ContainmentGate + SafetyPlane nominal + stream gNMI 100 ms)
+    let sink = Arc::new(AssertivePhotonicFinalitySink::new(
+        envelope.current_policy_epoch,
+        envelope.safety_plane_epoch,
+        envelope.now_ns,
+    ));
+    let provider = Arc::new(MockPhotonicEvidenceProvider::nominal(&envelope));
+    let gate = build_gate(Arc::clone(&sink))
+        .with_photonic_evidence_provider(Arc::clone(&provider) as Arc<dyn PhotonicEvidenceProvider>)
+        .with_photonic_evidence_signer(SigningKey::from_bytes(&[0x7Eu8; 32]));
+
+    // Passos 3..6: Sink PhotonicFinalitySink + ExecutionHandle SINGLE_USE -> FinalityReceipt ->
+    // Evidência gNMI (100 ms) + Fingerprint de I/O (network tap) em V1/H5 + Reconciliação Ring 6 (PHOT-I12 e bias drift)
+    let governed = gate
+        .authorize_photonic_act_with_evidence(&act, &envelope)
+        .await
+        .expect("walking skeleton completo (passos 1..6) deve ser autorizado e reconciliado em H5");
+
+    assert_eq!(governed.handle.semantics, HandleSemantics::SingleUse);
+    assert_eq!(governed.receipt.route_commitment, expected_commitment);
+    assert_eq!(governed.evidence.envelope.kind, "photonic.finality.v1_h5");
+    assert_eq!(sink.issued_count(), 1);
+    assert_eq!(sink.consumed_count(), 1);
+    assert!(gate.ring6_photonic_escalations().is_empty());
+
+    // Exportar pacote H5 canônico assinado com Ed25519
+    let bundle = gate.export_photonic_h5_bundle(&act, &envelope, &governed);
+    let bundle_json = serde_json::to_string_pretty(&bundle).expect("serializar PhotonicH5BundleV1");
+
+    let verifier_script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/verify_photonic_receipt_v1_h5.py");
+    assert!(
+        verifier_script.is_file(),
+        "verificador externo ausente em {}",
+        verifier_script.display()
+    );
+
+    let run_verifier = |payload: &str| -> (bool, serde_json::Value) {
+        let mut child = Command::new("python3")
+            .arg(&verifier_script)
+            .arg("-")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("invocar python3 scripts/verify_photonic_receipt_v1_h5.py");
+        {
+            use std::io::Write as _;
+            let stdin = child.stdin.as_mut().expect("stdin do verificador");
+            stdin
+                .write_all(payload.as_bytes())
+                .expect("escrever bundle H5 no stdin");
+        }
+        let output = child.wait_with_output().expect("aguardar verificador H5");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let verdict: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
+            panic!(
+                "saída JSON inválida do verificador ({e}): stdout={stdout} stderr={}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
+        (output.status.success(), verdict)
+    };
+
+    // Passo 7a: Invocação real do verificador externo no caminho válido -> exit 0 + PASS
+    let (ok, verdict) = run_verifier(&bundle_json);
+    assert!(
+        ok,
+        "verificador externo deve aprovar o bundle H5 real: {verdict}"
+    );
+    assert_eq!(verdict["status"], "PASS");
+    assert_eq!(verdict["act_digest_hex"], bundle.act_digest_hex);
+    assert_eq!(
+        verdict["route_commitment_hex"],
+        bundle.finality_receipt.route_commitment_hex
+    );
+    assert_eq!(verdict["h5_root_hex"], bundle.h5_root_hex);
+
+    // Passo 7b: Adulterações obrigatórias devem falhar fechado (exit != 0 + FAIL_CLOSED)
+    let mut tampered_wl = bundle.clone();
+    tampered_wl.descriptor.wavelength_nm += 1;
+    let (ok_wl, v_wl) = run_verifier(&serde_json::to_string(&tampered_wl).unwrap());
+    assert!(!ok_wl && v_wl["status"] == "FAIL_CLOSED");
+
+    let mut tampered_epoch = bundle.clone();
+    tampered_epoch.descriptor.policy_epoch += 1;
+    let (ok_ep, v_ep) = run_verifier(&serde_json::to_string(&tampered_epoch).unwrap());
+    assert!(!ok_ep && v_ep["status"] == "FAIL_CLOSED");
+
+    let mut tampered_nonce = bundle.clone();
+    tampered_nonce.descriptor.nonce = "nonce-adulterado".into();
+    let (ok_n, v_n) = run_verifier(&serde_json::to_string(&tampered_nonce).unwrap());
+    assert!(!ok_n && v_n["status"] == "FAIL_CLOSED");
+
+    let mut tampered_rc = bundle.clone();
+    tampered_rc.finality_receipt.route_commitment_hex = "f".repeat(64);
+    let (ok_rc, v_rc) = run_verifier(&serde_json::to_string(&tampered_rc).unwrap());
+    assert!(!ok_rc && v_rc["status"] == "FAIL_CLOSED");
+
+    let mut tampered_fp = bundle.clone();
+    tampered_fp.io_fingerprint.route = "fabric-rogue:exfil".into();
+    let (ok_fp, v_fp) = run_verifier(&serde_json::to_string(&tampered_fp).unwrap());
+    assert!(!ok_fp && v_fp["status"] == "FAIL_CLOSED");
+
+    let mut tampered_gnmi = bundle.clone();
+    tampered_gnmi.gnmi_evidence.sampled_at_ns = envelope.now_ns - GNMI_MAX_AGE_NS - 5_000;
+    let (ok_gnmi, v_gnmi) = run_verifier(&serde_json::to_string(&tampered_gnmi).unwrap());
+    assert!(!ok_gnmi && v_gnmi["status"] == "FAIL_CLOSED");
+
+    let mut tampered_sig = bundle.clone();
+    let flipped = if tampered_sig.signature_hex.starts_with('a') {
+        'b'
+    } else {
+        'a'
+    };
+    tampered_sig
+        .signature_hex
+        .replace_range(0..1, &flipped.to_string());
+    let (ok_sig, v_sig) = run_verifier(&serde_json::to_string(&tampered_sig).unwrap());
+    assert!(!ok_sig && v_sig["status"] == "FAIL_CLOSED");
+}

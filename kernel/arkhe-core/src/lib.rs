@@ -24,7 +24,9 @@ pub use photonic::{
     ExecutionHandle, FinalityReceipt, GnmiTelemetrySample, HandleSemantics, OpticalActType,
     OpticalCandidateAct, OpticalIoFingerprint, OpticalTelemetry, PhotonicDegradationTier,
     PhotonicEvidenceProvider, PhotonicEvidenceRecord, PhotonicExecutionOutcome,
-    PhotonicFinalityError, PhotonicFinalitySink, PhotonicGovernedOutcome, PhotonicPolicyEnvelope,
+    PhotonicFinalityError, PhotonicFinalitySink, PhotonicGovernedOutcome, PhotonicH5BundleV1,
+    PhotonicH5GnmiView, PhotonicH5IoFingerprintView, PhotonicH5ReceiptView,
+    PhotonicH5Ring6ChainView, PhotonicH5V1EnvelopeView, PhotonicPolicyEnvelope,
     PhotonicRejectionCode, RevocationState,
 };
 pub use workload_identity::{WorkloadAttestationKind, WorkloadIdentity, WorkloadIdentityError};

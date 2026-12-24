@@ -24,14 +24,17 @@ use arkhe_core::{
         ExecutionHandle, FinalityReceipt, GnmiTelemetrySample, OpticalCandidateAct,
         OpticalIoFingerprint, OpticalTelemetry, PhotonicDegradationTier, PhotonicEvidenceProvider,
         PhotonicEvidenceRecord, PhotonicExecutionOutcome, PhotonicFinalityError,
-        PhotonicFinalitySink, PhotonicGovernedOutcome, PhotonicPolicyEnvelope,
-        PhotonicRejectionCode, RevocationState, PHOTONIC_H5_ANCHOR_DOMAIN,
-        PHOTONIC_V1_H5_EVIDENCE_DOMAIN, PHOTONIC_V1_H5_RECONCILIATION_ROUTE,
-        RING6_PHOTONIC_ESCALATION_PATH, RING6_PHOTONIC_L2_L3_ESCALATION_PATH,
+        PhotonicFinalitySink, PhotonicGovernedOutcome, PhotonicH5BundleV1, PhotonicH5GnmiView,
+        PhotonicH5IoFingerprintView, PhotonicH5ReceiptView, PhotonicH5Ring6ChainView,
+        PhotonicH5V1EnvelopeView, PhotonicPolicyEnvelope, PhotonicRejectionCode, RevocationState,
+        PHOTONIC_H5_ANCHOR_DOMAIN, PHOTONIC_H5_BUNDLE_SCHEMA, PHOTONIC_H5_DEFAULT_PROFILE,
+        PHOTONIC_RING6_CHAIN_DOMAIN, PHOTONIC_V1_H5_EVIDENCE_DOMAIN,
+        PHOTONIC_V1_H5_RECONCILIATION_ROUTE, RING6_PHOTONIC_ESCALATION_PATH,
+        RING6_PHOTONIC_L2_L3_ESCALATION_PATH,
     },
     work::{WorkIntent, WorkIntentType},
     worker::WorkerExecutionRecord,
-    ArkheInvariant, Digest32, VerificationOutcome,
+    ArkheInvariant, CanonicalEncode, Digest32, VerificationOutcome,
 };
 pub use arkhe_gate::{Capability, Decision as GateDecision, DenyReason, Gate as CapabilityGate};
 use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
@@ -856,6 +859,134 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             io_fingerprint,
             evidence,
         })
+    }
+
+    /// Exporta um [`PhotonicH5BundleV1`] canônico e assinado com Ed25519 para verificação
+    /// independente pelo verificador externo standalone (`scripts/verify_photonic_receipt_v1_h5.py`).
+    pub fn export_photonic_h5_bundle(
+        &self,
+        act: &OpticalCandidateAct,
+        envelope: &PhotonicPolicyEnvelope,
+        governed: &PhotonicGovernedOutcome,
+    ) -> PhotonicH5BundleV1 {
+        use ed25519_dalek::Signer as _;
+
+        let act_digest_hex = act.digest().to_hex();
+        let receipt_digest_hex = governed.receipt.digest().to_hex();
+        let sample_digest_hex = governed.gnmi_sample.digest().to_hex();
+        let fingerprint_digest_hex = governed.io_fingerprint.digest().to_hex();
+
+        let finality_receipt = PhotonicH5ReceiptView {
+            act_id: governed.receipt.act_id.clone(),
+            handle_id: governed.receipt.handle_id.clone(),
+            policy_epoch: governed.receipt.policy_epoch,
+            safety_plane_epoch: governed.receipt.safety_plane_epoch,
+            route_commitment_hex: governed.receipt.route_commitment.to_hex(),
+            wavelength_id: governed.receipt.wavelength_id.clone(),
+            switch_port: governed.receipt.switch_port.clone(),
+            route: governed.receipt.route.clone(),
+            tenant: governed.receipt.tenant.clone(),
+            issued_at_ns: governed.receipt.issued_at_ns,
+        };
+
+        let gnmi_evidence = PhotonicH5GnmiView {
+            stream_id: governed.gnmi_sample.stream_id.clone(),
+            cadence_ms: governed.gnmi_sample.cadence_ms,
+            sampled_at_ns: governed.gnmi_sample.sampled_at_ns,
+            observed_at_now_ns: envelope.now_ns,
+            pre_fec_ber_e12: governed.gnmi_sample.pre_fec_ber_e12,
+            baseline_ber_e12: governed.gnmi_sample.baseline_ber_e12,
+            observation_window_secs: governed.gnmi_sample.observation_window_secs,
+            tfln_bias_drift_mv: governed.gnmi_sample.tfln_bias_drift_mv,
+            max_tfln_bias_drift_mv: envelope.max_tfln_bias_drift_mv,
+            measured_power_mw: governed.gnmi_sample.measured_power_mw,
+            measured_temp_c: governed.gnmi_sample.measured_temp_c,
+            hardware_fingerprint_hex: governed.gnmi_sample.hardware_fingerprint.to_hex(),
+            sample_digest_hex: sample_digest_hex.clone(),
+        };
+
+        let io_fingerprint = PhotonicH5IoFingerprintView {
+            tap_id: governed.io_fingerprint.tap_id.clone(),
+            route: governed.io_fingerprint.route.clone(),
+            tenant: governed.io_fingerprint.tenant.clone(),
+            wavelength_id: governed.io_fingerprint.wavelength_id.clone(),
+            switch_port: governed.io_fingerprint.switch_port.clone(),
+            egress_digest_hex: governed.io_fingerprint.egress_digest.to_hex(),
+            receipt_digest_hex: governed.io_fingerprint.receipt_digest.to_hex(),
+            captured_at_ns: governed.io_fingerprint.captured_at_ns,
+            fingerprint_digest_hex: fingerprint_digest_hex.clone(),
+        };
+
+        let ring6_chain_digest = Digest32::blake3(
+            PHOTONIC_RING6_CHAIN_DOMAIN,
+            &encode_value(&serde_json::json!({
+                "escalation_path": RING6_PHOTONIC_ESCALATION_PATH,
+                "reconciliation_route": PHOTONIC_V1_H5_RECONCILIATION_ROUTE,
+                "verdict": "admitted",
+                "prefec_ber_status": "NOMINAL",
+                "bias_drift_status": "NOMINAL",
+                "policy_epoch": envelope.current_policy_epoch,
+                "safety_plane_epoch": envelope.safety_plane_epoch,
+                "sample_digest_hex": sample_digest_hex,
+                "fingerprint_digest_hex": fingerprint_digest_hex,
+                "receipt_digest_hex": receipt_digest_hex,
+            })),
+        );
+
+        let ring6_chain = PhotonicH5Ring6ChainView {
+            escalation_path: RING6_PHOTONIC_ESCALATION_PATH.to_string(),
+            reconciliation_route: PHOTONIC_V1_H5_RECONCILIATION_ROUTE.to_string(),
+            verdict: "admitted".to_string(),
+            prefec_ber_status: "NOMINAL".to_string(),
+            bias_drift_status: "NOMINAL".to_string(),
+            policy_epoch: envelope.current_policy_epoch,
+            safety_plane_epoch: envelope.safety_plane_epoch,
+            chain_digest_hex: ring6_chain_digest.to_hex(),
+        };
+
+        let v1_envelope = PhotonicH5V1EnvelopeView {
+            record_hash_hex: governed.evidence.envelope.record_hash.to_hex(),
+            kind: governed.evidence.envelope.kind.clone(),
+            subject_hex: governed.evidence.envelope.subject.to_hex(),
+            payload_digest_hex: governed.evidence.envelope.payload_digest.to_hex(),
+            policy_digest_hex: governed
+                .evidence
+                .envelope
+                .policy_digest
+                .unwrap_or(Digest32::ZERO)
+                .to_hex(),
+            causal_parents_hex: governed
+                .evidence
+                .envelope
+                .causal_parents
+                .iter()
+                .map(Digest32::to_hex)
+                .collect(),
+        };
+
+        let mut bundle = PhotonicH5BundleV1 {
+            schema: PHOTONIC_H5_BUNDLE_SCHEMA.to_string(),
+            profile: PHOTONIC_H5_DEFAULT_PROFILE.to_string(),
+            descriptor: act.clone(),
+            finality_receipt,
+            gnmi_evidence,
+            io_fingerprint,
+            ring6_chain,
+            v1_envelope,
+            mmr_leaf_index: governed.evidence.mmr_leaf_index,
+            mmr_root_hex: governed.evidence.mmr_root.to_hex(),
+            h5_root_hex: governed.evidence.h5_root.to_hex(),
+            act_digest_hex,
+            receipt_digest_hex,
+            bundle_digest_hex: String::new(),
+            public_key_hex: self.photonic_verifying_key_hex(),
+            signature_hex: String::new(),
+        };
+        let canonical_bytes = bundle.canonical_bytes();
+        bundle.bundle_digest_hex = bundle.compute_bundle_digest().to_hex();
+        let sig = self.photonic_evidence_signer.sign(&canonical_bytes);
+        bundle.signature_hex = hex::encode(sig.to_bytes());
+        bundle
     }
 
     /// Avalia e efetiva um [`OpticalCandidateAct`] passando pelo `ActionGate` (`ContainmentGate`),

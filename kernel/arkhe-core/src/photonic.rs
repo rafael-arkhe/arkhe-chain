@@ -44,6 +44,18 @@ pub const PHOTONIC_V1_H5_EVIDENCE_DOMAIN: &[u8] = b"AKG:PHOTONIC:V1_H5_EVIDENCE:
 /// Domínio criptográfico canônico da âncora `H5` sobre o `MmrLog`.
 pub const PHOTONIC_H5_ANCHOR_DOMAIN: &[u8] = b"AKG:PHOTONIC:H5_ANCHOR:v1\0";
 
+/// Domínio criptográfico canônico do encadeamento Ring 6 no bundle `H5`.
+pub const PHOTONIC_RING6_CHAIN_DOMAIN: &[u8] = b"AKG:PHOTONIC:RING6_CHAIN:v1\0";
+
+/// Domínio criptográfico canônico do pacote exportado [`PhotonicH5BundleV1`].
+pub const PHOTONIC_H5_BUNDLE_DOMAIN: &[u8] = b"AKG:PHOTONIC:H5_BUNDLE:v1\0";
+
+/// Schema canônico do bundle externo `H5` de finalidade fotônica.
+pub const PHOTONIC_H5_BUNDLE_SCHEMA: &str = "arkhe-photonic-h5-bundle/v1";
+
+/// Perfil IETF canônico do bundle `H5` de finalidade fotônica.
+pub const PHOTONIC_H5_DEFAULT_PROFILE: &str = "IETF-204/205/Optical-Lane";
+
 /// Cadência máxima obrigatória de streaming gNMI (100 ms).
 pub const GNMI_TELEMETRY_CADENCE_MS: u64 = 100;
 
@@ -921,6 +933,135 @@ pub struct PhotonicGovernedOutcome {
     pub gnmi_sample: GnmiTelemetrySample,
     pub io_fingerprint: OpticalIoFingerprint,
     pub evidence: PhotonicEvidenceRecord,
+}
+
+/// Projeção hex-canônica do [`FinalityReceipt`] para exportação externa em [`PhotonicH5BundleV1`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhotonicH5ReceiptView {
+    pub act_id: String,
+    pub handle_id: String,
+    pub policy_epoch: u64,
+    pub safety_plane_epoch: u64,
+    pub route_commitment_hex: String,
+    pub wavelength_id: String,
+    pub switch_port: String,
+    pub route: String,
+    pub tenant: String,
+    pub issued_at_ns: u64,
+}
+
+/// Projeção hex-canônica da evidência gNMI (100 ms) para exportação externa em [`PhotonicH5BundleV1`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhotonicH5GnmiView {
+    pub stream_id: String,
+    pub cadence_ms: u64,
+    pub sampled_at_ns: u64,
+    pub observed_at_now_ns: u64,
+    pub pre_fec_ber_e12: u64,
+    pub baseline_ber_e12: u64,
+    pub observation_window_secs: u64,
+    pub tfln_bias_drift_mv: i32,
+    pub max_tfln_bias_drift_mv: u32,
+    pub measured_power_mw: u32,
+    pub measured_temp_c: i32,
+    pub hardware_fingerprint_hex: String,
+    pub sample_digest_hex: String,
+}
+
+/// Projeção hex-canônica do [`OpticalIoFingerprint`] (network tap) para exportação externa em [`PhotonicH5BundleV1`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhotonicH5IoFingerprintView {
+    pub tap_id: String,
+    pub route: String,
+    pub tenant: String,
+    pub wavelength_id: String,
+    pub switch_port: String,
+    pub egress_digest_hex: String,
+    pub receipt_digest_hex: String,
+    pub captured_at_ns: u64,
+    pub fingerprint_digest_hex: String,
+}
+
+/// Projeção canônica do encadeamento Ring 6 + reconciliação `V1`/`H5` em [`PhotonicH5BundleV1`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhotonicH5Ring6ChainView {
+    pub escalation_path: String,
+    pub reconciliation_route: String,
+    pub verdict: String,
+    pub prefec_ber_status: String,
+    pub bias_drift_status: String,
+    pub policy_epoch: u64,
+    pub safety_plane_epoch: u64,
+    pub chain_digest_hex: String,
+}
+
+/// Projeção hex-canônica do [`EvidenceEnvelope`] (`V1`) em [`PhotonicH5BundleV1`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhotonicH5V1EnvelopeView {
+    pub record_hash_hex: String,
+    pub kind: String,
+    pub subject_hex: String,
+    pub payload_digest_hex: String,
+    pub policy_digest_hex: String,
+    pub causal_parents_hex: Vec<String>,
+}
+
+/// Pacote JSON canônico `H5` de finalidade fotônica verificado pelo verificador externo standalone
+/// `scripts/verify_photonic_receipt_v1_h5.py` (sem importar `PhotonicFinalitySink` ou `arkhe-kernel`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhotonicH5BundleV1 {
+    pub schema: String,
+    pub profile: String,
+    pub descriptor: OpticalCandidateAct,
+    pub finality_receipt: PhotonicH5ReceiptView,
+    pub gnmi_evidence: PhotonicH5GnmiView,
+    pub io_fingerprint: PhotonicH5IoFingerprintView,
+    pub ring6_chain: PhotonicH5Ring6ChainView,
+    pub v1_envelope: PhotonicH5V1EnvelopeView,
+    pub mmr_leaf_index: u64,
+    pub mmr_root_hex: String,
+    pub h5_root_hex: String,
+    pub act_digest_hex: String,
+    pub receipt_digest_hex: String,
+    pub bundle_digest_hex: String,
+    pub public_key_hex: String,
+    pub signature_hex: String,
+}
+
+impl CanonicalEncode for PhotonicH5BundleV1 {
+    const DOMAIN_OBJECT: &'static [u8] = PHOTONIC_H5_BUNDLE_DOMAIN;
+
+    fn unsigned_projection(&self) -> Value {
+        json!({
+            "schema": self.schema,
+            "profile": self.profile,
+            "descriptor": self.descriptor.unsigned_projection(),
+            "finality_receipt": self.finality_receipt,
+            "gnmi_evidence": self.gnmi_evidence,
+            "io_fingerprint": self.io_fingerprint,
+            "ring6_chain": self.ring6_chain,
+            "v1_envelope": self.v1_envelope,
+            "mmr_leaf_index": self.mmr_leaf_index,
+            "mmr_root_hex": self.mmr_root_hex,
+            "h5_root_hex": self.h5_root_hex,
+            "act_digest_hex": self.act_digest_hex,
+            "receipt_digest_hex": self.receipt_digest_hex,
+            "public_key_hex": self.public_key_hex,
+        })
+    }
+}
+
+impl PhotonicH5BundleV1 {
+    /// Calcula o digest canônico do pacote `H5` (BLAKE3 sobre a projeção sem assinatura).
+    pub fn compute_bundle_digest(&self) -> Digest32 {
+        CanonicalEncode::object_digest(self)
+    }
 }
 
 /// Interface de sink de finalidade fotônica acoplada ao `ActionGate` (`ContainmentGate`) existente.
