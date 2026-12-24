@@ -33,6 +33,10 @@ from typing import Any
 PHOTONIC_H5_BUNDLE_SCHEMA = "arkhe-photonic-h5-bundle/v1"
 EXTERNAL_VERDICT_SCHEMA = "arkhe-photonic-h5-verification-verdict/v1"
 
+REJECTION_TRUSTED_PUBKEY_MISSING = "TRUSTED_PUBKEY_MISSING"
+REJECTION_UNTRUSTED_SIGNER_PUBKEY = "UNTRUSTED_SIGNER_PUBKEY"
+REJECTION_FRESHNESS_EXPIRED = "FRESHNESS_EXPIRED"
+
 ALLOWED_IETF_PROFILES = frozenset(
     {
         "IETF-204",
@@ -417,12 +421,14 @@ def _fail_verdict(
     checks_passed: list[str],
     bundle_schema: str | None = None,
     bundle_digest_hex: str | None = None,
+    rejection_codes: list[str] | None = None,
 ) -> dict[str, Any]:
     verdict: dict[str, Any] = {
         "schema": EXTERNAL_VERDICT_SCHEMA,
         "status": "FAIL_CLOSED",
         "checks_passed": checks_passed,
         "errors": errors,
+        "rejection_codes": rejection_codes or [],
     }
     if bundle_schema is not None:
         verdict["bundle_schema"] = bundle_schema
@@ -772,12 +778,13 @@ def _ed25519_sign_raw(seed: bytes, message: bytes) -> tuple[bytes, bytes]:
     return pubkey, r_bytes + s.to_bytes(32, "little")
 
 
-def verify_bundle_dict(
+def verify_photonic_bundle(
     bundle: Any,
     *,
-    expected_public_key_hex: str | None = None,
+    trusted_public_key_hex: str,
 ) -> dict[str, Any]:
     """Verifica de forma independente e fail-closed um pacote ``PhotonicH5BundleV1``."""
+    expected_public_key_hex: str | None = trusted_public_key_hex
     checks_passed: list[str] = []
     errors: list[str] = []
 
@@ -1121,7 +1128,17 @@ def verify_bundle_dict(
         "h5_root_hex": bundle["h5_root_hex"],
         "checks_passed": checks_passed,
         "errors": [],
+        "rejection_codes": [],
     }
+
+
+def verify_bundle_dict(
+    bundle: Any,
+    *,
+    trusted_public_key_hex: str,
+) -> dict[str, Any]:
+    """Alias compatível para ``verify_photonic_bundle`` exigindo âncora externa confiável."""
+    return verify_photonic_bundle(bundle, trusted_public_key_hex=trusted_public_key_hex)
 
 
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -1136,7 +1153,7 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 def verify_bundle_json_text(
     raw_json: str,
     *,
-    expected_public_key_hex: str | None = None,
+    trusted_public_key_hex: str,
 ) -> dict[str, Any]:
     """Analisa JSON estrito (rejeitando chaves duplicadas) e verifica o pacote ``H5``."""
     try:
@@ -1144,7 +1161,7 @@ def verify_bundle_json_text(
     except (json.JSONDecodeError, ValueError) as exc:
         detail = exc.msg if isinstance(exc, json.JSONDecodeError) else str(exc)
         return _fail_verdict([f"FAIL_CLOSED: JSON inválido na entrada do pacote H5: {detail}"], [])
-    return verify_bundle_dict(parsed, expected_public_key_hex=expected_public_key_hex)
+    return verify_photonic_bundle(parsed, trusted_public_key_hex=trusted_public_key_hex)
 
 
 def _build_valid_self_test_bundle() -> dict[str, Any]:
@@ -1368,15 +1385,16 @@ def main(argv: list[str] | None = None) -> int:
         default="-",
         help="Caminho para o JSON do pacote PhotonicH5BundleV1 ou '-' para stdin.",
     )
-    parser.add_argument(
-        "--public-key-hex",
+    trust_group = parser.add_mutually_exclusive_group(required=False)
+    trust_group.add_argument(
+        "--trusted-pubkey-hex",
         default=None,
-        help="Chave pública Ed25519 esperada em hex (64 caracteres) como âncora externa confiável.",
+        help="Chave pública Ed25519 confiável obrigatória em hex (64 caracteres) como âncora externa.",
     )
-    parser.add_argument(
-        "--public-key-file",
+    trust_group.add_argument(
+        "--trusted-pubkey-file",
         default=None,
-        help="Arquivo contendo a chave pública Ed25519 esperada em hex como âncora externa confiável.",
+        help="Arquivo contendo a chave pública Ed25519 confiável obrigatória em hex como âncora externa.",
     )
     parser.add_argument(
         "--self-test",
@@ -1390,32 +1408,45 @@ def main(argv: list[str] | None = None) -> int:
         result = unittest.TextTestRunner(verbosity=2).run(suite)
         return 0 if result.wasSuccessful() else 1
 
-    expected_public_key_hex: str | None = args.public_key_hex
-    if args.public_key_file is not None:
-        if expected_public_key_hex is not None:
-            verdict = _fail_verdict(
-                ["FAIL_CLOSED: informe apenas um entre --public-key-hex e --public-key-file"],
-                [],
-            )
-            print(json.dumps(verdict, ensure_ascii=False, sort_keys=True))
-            return 1
+    trusted_pubkey_hex: str | None = args.trusted_pubkey_hex
+    if args.trusted_pubkey_file is not None:
         try:
-            pk_path = Path(args.public_key_file)
+            pk_path = Path(args.trusted_pubkey_file)
             if not pk_path.is_file():
                 verdict = _fail_verdict(
-                    [f"FAIL_CLOSED: arquivo de chave pública não encontrado: {pk_path}"],
+                    [
+                        f"FAIL_CLOSED [{REJECTION_TRUSTED_PUBKEY_MISSING}]: "
+                        f"arquivo de chave pública confiável não encontrado: {pk_path}"
+                    ],
                     [],
+                    rejection_codes=[REJECTION_TRUSTED_PUBKEY_MISSING],
                 )
                 print(json.dumps(verdict, ensure_ascii=False, sort_keys=True))
                 return 1
-            expected_public_key_hex = pk_path.read_text(encoding="utf-8").strip()
+            trusted_pubkey_hex = pk_path.read_text(encoding="utf-8").strip()
         except (OSError, UnicodeDecodeError) as exc:
             verdict = _fail_verdict(
-                [f"FAIL_CLOSED: falha ao ler --public-key-file '{args.public_key_file}': {exc}"],
+                [
+                    f"FAIL_CLOSED [{REJECTION_TRUSTED_PUBKEY_MISSING}]: "
+                    f"falha ao ler --trusted-pubkey-file '{args.trusted_pubkey_file}': {exc}"
+                ],
                 [],
+                rejection_codes=[REJECTION_TRUSTED_PUBKEY_MISSING],
             )
             print(json.dumps(verdict, ensure_ascii=False, sort_keys=True))
             return 1
+
+    if trusted_pubkey_hex is None:
+        verdict = _fail_verdict(
+            [
+                f"FAIL_CLOSED [{REJECTION_TRUSTED_PUBKEY_MISSING}]: "
+                "âncora externa obrigatória ausente (--trusted-pubkey-hex ou --trusted-pubkey-file)"
+            ],
+            [],
+            rejection_codes=[REJECTION_TRUSTED_PUBKEY_MISSING],
+        )
+        print(json.dumps(verdict, ensure_ascii=False, sort_keys=True))
+        return 1
 
     try:
         if args.bundle_path == "-":
@@ -1438,7 +1469,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(verdict, ensure_ascii=False, sort_keys=True))
         return 1
 
-    verdict = verify_bundle_json_text(raw, expected_public_key_hex=expected_public_key_hex)
+    verdict = verify_bundle_json_text(raw, trusted_public_key_hex=trusted_pubkey_hex)
     print(json.dumps(verdict, ensure_ascii=False, sort_keys=True))
     return 0 if verdict["status"] == "PASS" else 1
 
