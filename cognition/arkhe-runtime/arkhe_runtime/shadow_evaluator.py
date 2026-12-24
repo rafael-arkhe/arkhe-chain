@@ -2581,9 +2581,15 @@ def _validate_runtime_inner_probe_telemetry(telemetry: Any) -> str | None:
         or telemetry.captured_at_unix < 0
     ):
         return "INNER_PROBE_CAPTURED_AT_INVALID"
-    if telemetry.telemetry_digest_sha256:
-        if telemetry.telemetry_digest_sha256 != telemetry.canonical_digest():
-            return "INNER_PROBE_DIGEST_MISMATCH"
+    digest = telemetry.telemetry_digest_sha256
+    if not isinstance(digest, str) or not digest.strip():
+        return INNER_PROBE_DIGEST_MISSING_CODE
+    if (
+        len(digest) != 64
+        or any(ch not in "0123456789abcdef" for ch in digest)
+        or digest != telemetry.canonical_digest()
+    ):
+        return "INNER_PROBE_DIGEST_MISMATCH"
     return None
 
 
