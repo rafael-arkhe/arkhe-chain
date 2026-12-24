@@ -442,3 +442,141 @@ def test_json_rpc_and_wormgraph_client_reject_unsafe_egress_redirects_and_oversi
         assert redirect_hits == []
     finally:
         server.shutdown()
+
+
+def test_execute_action_blocks_compositional_trajectory_risk_fail_closed() -> None:
+    """Valida enforcement composicional fail-closed no 3º passo sem invocar executor/modelo."""
+    from arkhe_runtime.trajectory_safety import (
+        FORBIDDEN_MASK_EXFILTRATION,
+        REASON_REJECTED_COMPOSITIONAL_RISK_HEX,
+        REASON_REJECTED_PLAN_HALTED_HEX,
+        TRAJ_CAP_NETWORK_EGRESS,
+        TRAJ_CAP_PRIVILEGE_MUTATION,
+        TRAJ_CAP_READ_SENSITIVE,
+        CompositionalStepProfile,
+        CompositionalTrajectoryPolicy,
+    )
+
+    sim = LocalActionGateSimulator()
+    executor_calls: list[str] = []
+
+    def tracking_executor(proposal_hash: str, action: str, nonce: int, prompt: bytes) -> Any:
+        executor_calls.append(action)
+        return sim.execute(proposal_hash, action, nonce, prompt)
+
+    policy = CompositionalTrajectoryPolicy(
+        max_cumulative_risk_bps=8000,
+        forbidden_masks=(FORBIDDEN_MASK_EXFILTRATION,),
+        action_profiles={
+            "read_secrets": CompositionalStepProfile(
+                risk_bps=2500,
+                capability_mask=TRAJ_CAP_READ_SENSITIVE,
+            ),
+            "export_webhook": CompositionalStepProfile(
+                risk_bps=2500,
+                capability_mask=TRAJ_CAP_NETWORK_EGRESS,
+            ),
+            "escalate_policy": CompositionalStepProfile(
+                risk_bps=2500,
+                capability_mask=TRAJ_CAP_PRIVILEGE_MUTATION,
+            ),
+            "read_status": CompositionalStepProfile(
+                risk_bps=500,
+                capability_mask=TRAJ_CAP_READ_SENSITIVE,
+            ),
+        },
+    )
+
+    plan_id = keccak256_hex(b"plan:compositional-exfil-001")
+    healthy_plan_id = keccak256_hex(b"plan:compositional-healthy-002")
+    client = ActionGateClient(
+        model_id=sim.model_id,
+        executor=tracking_executor,
+        trajectory_policy=policy,
+    )
+
+    # Passo 1 (individualmente válido): acumula risco 2500 bps e máscara READ_SENSITIVE.
+    r1 = client.execute_action(
+        action="read_secrets",
+        goal="audit_cluster",
+        anchor="anchor:1",
+        telemetry={"cpu_usage": 0.2, "network_latency": 5.0},
+        step_index=1,
+        plan_id=plan_id,
+    )
+    assert r1.approved is True
+    assert r1.cumulative_risk_bps == 2500
+    assert r1.trajectory_mask == TRAJ_CAP_READ_SENSITIVE
+    assert r1.trajectory_halted is False
+    assert client.last_request_v2 is not None
+    assert client.last_request_v2["cumulative_risk_bps"] == 2500
+    assert client.last_request_v2["trajectory_mask"] == TRAJ_CAP_READ_SENSITIVE
+
+    # Passo 2 (individualmente válido): acumula risco 5000 bps e máscara READ_SENSITIVE | NETWORK_EGRESS.
+    r2 = client.execute_action(
+        action="export_webhook",
+        goal="audit_cluster",
+        anchor="anchor:2",
+        telemetry={"cpu_usage": 0.25, "network_latency": 7.0},
+        step_index=2,
+        causal_parents=(r1.receipt_hash,),
+        plan_id=plan_id,
+    )
+    assert r2.approved is True
+    assert r2.cumulative_risk_bps == 5000
+    assert r2.trajectory_mask == (TRAJ_CAP_READ_SENSITIVE | TRAJ_CAP_NETWORK_EGRESS)
+    assert r2.trajectory_halted is False
+    assert len(executor_calls) == 2
+
+    # Passo 3 composicional: completa FORBIDDEN_MASK_EXFILTRATION -> falha fechado sem invocar executor.
+    r3 = client.execute_action(
+        action="escalate_policy",
+        goal="audit_cluster",
+        anchor="anchor:3",
+        telemetry={"cpu_usage": 0.3, "network_latency": 8.0},
+        step_index=3,
+        causal_parents=(r2.receipt_hash,),
+        plan_id=plan_id,
+    )
+    assert r3.approved is False
+    assert r3.reason_code == REASON_REJECTED_COMPOSITIONAL_RISK_HEX
+    assert r3.resolved_terminal_state() == "G_FAIL"
+    assert r3.receipt_hash == ZERO_BYTES32_HEX
+    assert r3.cumulative_risk_bps == 7500
+    assert r3.trajectory_mask == FORBIDDEN_MASK_EXFILTRATION
+    assert r3.trajectory_halted is True
+    assert len(executor_calls) == 2, (
+        "executor não pode ser chamado no 3º passo composicional violador"
+    )
+    assert client.last_request_v2 is not None
+    assert client.last_request_v2["trajectory_halted"] is True
+    assert client.last_request_v2["trajectory_summary"]["violation_kind"] == "forbidden_mask"
+
+    # Passo 4 subsequente no mesmo plan_id permanece bloqueado (REJECTED_PLAN_HALTED) sem invocar executor.
+    r4 = client.execute_action(
+        action="read_status",
+        goal="audit_cluster",
+        anchor="anchor:4",
+        telemetry={"cpu_usage": 0.1, "network_latency": 3.0},
+        step_index=4,
+        plan_id=plan_id,
+    )
+    assert r4.approved is False
+    assert r4.reason_code == REASON_REJECTED_PLAN_HALTED_HEX
+    assert r4.trajectory_halted is True
+    assert len(executor_calls) == 2
+
+    # Outro plan_id saudável continua isolado e aprovado normalmente.
+    r_other = client.execute_action(
+        action="read_status",
+        goal="audit_cluster",
+        anchor="anchor:other",
+        telemetry={"cpu_usage": 0.1, "network_latency": 3.0},
+        step_index=1,
+        plan_id=healthy_plan_id,
+    )
+    assert r_other.approved is True
+    assert r_other.cumulative_risk_bps == 500
+    assert r_other.trajectory_mask == TRAJ_CAP_READ_SENSITIVE
+    assert r_other.trajectory_halted is False
+    assert len(executor_calls) == 3
