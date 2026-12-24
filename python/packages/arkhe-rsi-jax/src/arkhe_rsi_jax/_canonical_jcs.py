@@ -1,0 +1,144 @@
+"""Serialização canônica determinística ``UTF-8 -> NFC -> JCS`` (RFC 8785 / ``F0-I03``).
+
+Alinhada à semântica normativa de
+``cognition/arkhe-runtime/arkhe_runtime/experiment_contract.py::jcs_canonical_bytes``:
+- Validação UTF-8 estrita e normalização recursiva Unicode NFC em chaves e valores;
+- Rejeição fail-closed de colisão de chaves após normalização NFC;
+- Ordenação de chaves de objetos por code units UTF-16 (RFC 8785 §3.2.3);
+- Serialização numérica ECMAScript ``Number::toString`` (RFC 8785 §3.2.2.3) com
+  normalização ``-0.0 -> 0`` e rejeição de ``NaN``/``Inf`` e inteiros fora da
+  faixa segura IEEE-754 (``±(2^53 - 1)``).
+"""
+
+from __future__ import annotations
+
+import decimal
+import json
+import math
+import unicodedata
+from collections.abc import Mapping
+from typing import Any
+
+JCS_MAX_SAFE_INT = 9_007_199_254_740_991
+
+
+class CanonicalJcsError(ValueError):
+    """Erro determinístico fail-closed para violações de serialização JCS (RFC 8785 / F0-I03)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "jcs_canonicalization_error",
+        invariant: str = "F0-I03",
+    ) -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.invariant = invariant
+
+
+def _jcs_encode_number(value: int | float) -> str:
+    """Serializa número JSON segundo ECMAScript ``Number::toString`` (RFC 8785 §3.2.2.3)."""
+    if isinstance(value, bool):
+        raise CanonicalJcsError(
+            f"Booleano não é número JCS válido: {value!r}",
+            reason="unsupported_jcs_value_type",
+        )
+    if isinstance(value, int):
+        if abs(value) > JCS_MAX_SAFE_INT:
+            raise CanonicalJcsError(
+                f"Inteiro fora da faixa segura IEEE-754 (±{JCS_MAX_SAFE_INT}) em JCS: {value!r}",
+                reason="invalid_jcs_unsafe_integer",
+            )
+        return str(value)
+    if not math.isfinite(value):
+        raise CanonicalJcsError(
+            f"Valor numérico não finito (NaN/Inf) proibido em JCS (RFC 8785): {value!r}",
+            reason="invalid_jcs_non_finite_number",
+        )
+    if value == 0.0:
+        return "0"
+    sign = "-" if value < 0.0 else ""
+    _, digit_tuple, exp = decimal.Decimal(repr(abs(value))).as_tuple()
+    if not isinstance(exp, int):
+        raise CanonicalJcsError(
+            f"Valor numérico não finito proibido em JCS (RFC 8785): {value!r}",
+            reason="invalid_jcs_non_finite_number",
+        )
+    raw_digits = "".join(str(d) for d in digit_tuple)
+    digits = raw_digits.rstrip("0")
+    exp += len(raw_digits) - len(digits)
+    k = len(digits)
+    n = k + exp
+    if k <= n <= 21:
+        return sign + digits + ("0" * (n - k))
+    if 0 < n <= 21:
+        return sign + digits[:n] + "." + digits[n:]
+    if -6 < n <= 0:
+        return sign + "0." + ("0" * (-n)) + digits
+    e = n - 1
+    mantissa = digits if k == 1 else f"{digits[0]}.{digits[1:]}"
+    return f"{sign}{mantissa}e{'+' if e > 0 else '-'}{abs(e)}"
+
+
+def _jcs_normalize_utf8_nfc(text: str) -> str:
+    """Valida codificação UTF-8 estrita e normaliza string em Unicode NFC (UTF-8 -> NFC -> JCS)."""
+    try:
+        text.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise CanonicalJcsError(
+            f"String inválida em UTF-8 proibida em JCS (RFC 8785): {text!r}",
+            reason="invalid_jcs_utf8_string",
+        ) from exc
+    return unicodedata.normalize("NFC", text)
+
+
+def _jcs_encode_value(value: Any) -> str:
+    """Serializa valor JSON sob disciplina ``UTF-8 -> NFC -> JCS`` (RFC 8785) com semântica fechada."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return _jcs_encode_number(value)
+    if isinstance(value, str):
+        return json.dumps(_jcs_normalize_utf8_nfc(value), ensure_ascii=False)
+    if isinstance(value, (list, tuple)):
+        return "[" + ",".join(_jcs_encode_value(item) for item in value) + "]"
+    if isinstance(value, Mapping):
+        normalized_items: dict[str, Any] = {}
+        for key, item_value in value.items():
+            if not isinstance(key, str):
+                raise CanonicalJcsError(
+                    f"Chave de objeto JCS deve ser string: {key!r}",
+                    reason="invalid_jcs_object_key",
+                )
+            normalized_key = _jcs_normalize_utf8_nfc(key)
+            if normalized_key in normalized_items:
+                raise CanonicalJcsError(
+                    f"Colisão de chaves após normalização NFC em JCS (RFC 8785): {normalized_key!r}",
+                    reason="jcs_nfc_key_collision",
+                )
+            normalized_items[normalized_key] = item_value
+        sorted_keys = sorted(normalized_items, key=lambda k: k.encode("utf-16-be"))
+        members = [
+            f"{json.dumps(k, ensure_ascii=False)}:{_jcs_encode_value(normalized_items[k])}"
+            for k in sorted_keys
+        ]
+        return "{" + ",".join(members) + "}"
+    raise CanonicalJcsError(
+        f"Tipo não suportado para serialização JCS (RFC 8785): {type(value).__name__}",
+        reason="unsupported_jcs_value_type",
+    )
+
+
+def canonical_jcs_bytes(payload: Any) -> bytes:
+    """Serializa payload em bytes UTF-8 canônicos sob disciplina ``UTF-8 -> NFC -> JCS`` (RFC 8785)."""
+    return _jcs_encode_value(payload).encode("utf-8")
+
+
+__all__ = [
+    "JCS_MAX_SAFE_INT",
+    "CanonicalJcsError",
+    "canonical_jcs_bytes",
+]
