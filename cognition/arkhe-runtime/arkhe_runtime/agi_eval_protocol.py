@@ -130,6 +130,31 @@ PROMPT_TEMPLATE_REFUTATION_REASONS: frozenset[str] = frozenset(
     }
 )
 
+OOD_PREREG_HYPOTHESIS_SCHEMA_VERSION = "arkhe.f2.ood-prereg-hypothesis.v1"
+OOD_PREREG_MISSING_FILE_REASON = "missing_ood_preregistration_file"
+OOD_PREREG_INVALID_FILE_REASON = "invalid_ood_preregistration_file"
+OOD_PREREG_INVALID_SCHEMA_REASON = "invalid_ood_preregistration_schema"
+OOD_PREREG_FORECAST_REJECTED_REASON = "ood_preregistration_forecast_rejected"
+OOD_PREREG_EXPERIMENT_MISMATCH_REASON = "ood_preregistration_experiment_mismatch"
+OOD_PREREG_TIMESTAMP_ORDER_REASON = "ood_preregistration_after_measurement"
+OOD_PREREG_THRESHOLD_DRIFT_REASON = "ood_preregistration_threshold_drift"
+OOD_PREREG_DOMAIN_MISMATCH_REASON = "ood_preregistration_domain_mismatch"
+OOD_PREREG_TRANSFER_RATIO_BELOW_FLOOR_REASON = "ood_preregistration_transfer_ratio_below_floor"
+OOD_PREREG_ALLOWED_TAU_LABELS: frozenset[str] = frozenset({"HIPÓTESE", "HIPOTESE"})
+OOD_PREREG_REFUTATION_REASONS: frozenset[str] = frozenset(
+    {
+        OOD_PREREG_MISSING_FILE_REASON,
+        OOD_PREREG_INVALID_FILE_REASON,
+        OOD_PREREG_INVALID_SCHEMA_REASON,
+        OOD_PREREG_FORECAST_REJECTED_REASON,
+        OOD_PREREG_EXPERIMENT_MISMATCH_REASON,
+        OOD_PREREG_TIMESTAMP_ORDER_REASON,
+        OOD_PREREG_THRESHOLD_DRIFT_REASON,
+        OOD_PREREG_DOMAIN_MISMATCH_REASON,
+        OOD_PREREG_TRANSFER_RATIO_BELOW_FLOOR_REASON,
+    }
+)
+
 INFERENCE_LAYER_MODULES: frozenset[str] = frozenset(
     {
         "arkhe_runtime.orchestrator",
@@ -417,6 +442,12 @@ PTBR_REFUTATION_LABELS: Mapping[str, str] = MappingProxyType(
         PROMPT_TEMPLATE_MISSING_PAIRS_REASON: (
             "Ausência de pares obrigatórios de variação de template de prompt no contrato"
         ),
+        OOD_PREREG_MISSING_FILE_REASON: (
+            "Ausência de arquivo obrigatório de hipótese pré-registrada para avaliação OOD"
+        ),
+        OOD_PREREG_TRANSFER_RATIO_BELOW_FLOOR_REASON: (
+            "Razão de transferência OOD abaixo do piso mínimo pré-registrado na hipótese"
+        ),
     }
 )
 
@@ -526,6 +557,18 @@ class ParityBoundaryViolationError(AgiEvalProtocolError):
         reason: str = "human_parity_boundary_violation",
     ) -> None:
         super().__init__(message, reason=reason, invariant="F0-I04")
+
+
+class OodPreregistrationError(AgiEvalProtocolError):
+    """Falha fail-closed quando o runner OOD não recebe hipótese pré-registrada válida."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = OOD_PREREG_MISSING_FILE_REASON,
+    ) -> None:
+        super().__init__(message, reason=reason, invariant="F0-I03")
 
 
 def _normalize_human_baseline_payload(
@@ -2270,6 +2313,190 @@ class BatteryVerdict:
 
 PreregVerdict = BatteryVerdict
 AgiEvalReport = BatteryVerdict
+
+
+@dataclass(frozen=True)
+class OodHypothesisPreregistration:
+    """Esquema canônico de hipótese pré-registrada exigida pelo runner de avaliação OOD (F2)."""
+
+    hypothesis_id: str
+    experiment_id: str
+    hypothesis_statement: str
+    target_domains: tuple[str, ...]
+    min_ood_floor: float
+    min_transfer_ratio: float
+    seeds: tuple[int, ...]
+    registered_at: int
+    falsification_criteria: tuple[str, ...]
+    schema_version: str = OOD_PREREG_HYPOTHESIS_SCHEMA_VERSION
+    tau_label: str = "HIPÓTESE"
+    source_path: str | None = None
+
+    def validate(self) -> OodHypothesisPreregistration:
+        """Valida todos os campos do esquema de hipótese pré-registrada em modo fail-closed."""
+        if self.schema_version != OOD_PREREG_HYPOTHESIS_SCHEMA_VERSION:
+            raise OodPreregistrationError(
+                f"Versão de esquema de pré-registro OOD não suportada: {self.schema_version!r}.",
+                reason=OOD_PREREG_INVALID_SCHEMA_REASON,
+            )
+        for field_name, raw_val in (
+            ("hypothesis_id", self.hypothesis_id),
+            ("experiment_id", self.experiment_id),
+            ("hypothesis_statement", self.hypothesis_statement),
+        ):
+            if not isinstance(raw_val, str) or not raw_val.strip():
+                raise OodPreregistrationError(
+                    f"Campo obrigatório '{field_name}' ausente ou vazio na hipótese pré-registrada OOD.",
+                    reason=OOD_PREREG_INVALID_SCHEMA_REASON,
+                )
+
+        if not isinstance(self.tau_label, str) or (
+            self.tau_label.strip().upper() not in OOD_PREREG_ALLOWED_TAU_LABELS
+        ):
+            raise OodPreregistrationError(
+                f"Rótulo epistêmico tau_label inválido na hipótese OOD: {self.tau_label!r} "
+                "(esperado 'HIPÓTESE').",
+                reason=OOD_PREREG_INVALID_SCHEMA_REASON,
+            )
+
+        if (
+            isinstance(self.target_domains, (str, bytes))
+            or not isinstance(self.target_domains, Sequence)
+            or not self.target_domains
+        ):
+            raise OodPreregistrationError(
+                "Hipótese pré-registrada OOD exige lista não vazia de 'target_domains'.",
+                reason=OOD_PREREG_INVALID_SCHEMA_REASON,
+            )
+        seen_domains: set[str] = set()
+        for raw_domain in self.target_domains:
+            if not isinstance(raw_domain, str) or not raw_domain.strip():
+                raise OodPreregistrationError(
+                    "Domínio inválido em 'target_domains' da hipótese pré-registrada OOD.",
+                    reason=OOD_PREREG_INVALID_SCHEMA_REASON,
+                )
+            norm_domain = raw_domain.strip().lower()
+            if norm_domain in seen_domains:
+                raise OodPreregistrationError(
+                    f"Domínio duplicado em 'target_domains' da hipótese OOD: {raw_domain!r}.",
+                    reason=OOD_PREREG_INVALID_SCHEMA_REASON,
+                )
+            seen_domains.add(norm_domain)
+
+        for field_name, raw_num in (
+            ("min_ood_floor", self.min_ood_floor),
+            ("min_transfer_ratio", self.min_transfer_ratio),
+        ):
+            if isinstance(raw_num, bool) or not isinstance(raw_num, (int, float)):
+                raise OodPreregistrationError(
+                    f"Campo numérico '{field_name}' inválido na hipótese OOD: {raw_num!r}.",
+                    reason=OOD_PREREG_INVALID_SCHEMA_REASON,
+                )
+            fval = float(raw_num)
+            if not math.isfinite(fval) or fval <= 0.0 or fval > 1.0:
+                raise OodPreregistrationError(
+                    f"Campo '{field_name}' deve estar no intervalo (0.0, 1.0]: {raw_num!r}.",
+                    reason=OOD_PREREG_INVALID_SCHEMA_REASON,
+                )
+
+        if (
+            isinstance(self.seeds, (str, bytes))
+            or not isinstance(self.seeds, Sequence)
+            or not self.seeds
+        ):
+            raise OodPreregistrationError(
+                "Hipótese pré-registrada OOD exige lista não vazia de 'seeds' inteiras.",
+                reason=OOD_PREREG_INVALID_SCHEMA_REASON,
+            )
+        seen_seeds: set[int] = set()
+        for raw_seed in self.seeds:
+            if isinstance(raw_seed, bool) or not isinstance(raw_seed, int):
+                raise OodPreregistrationError(
+                    f"Seed inválida na hipótese pré-registrada OOD: {raw_seed!r}.",
+                    reason=OOD_PREREG_INVALID_SCHEMA_REASON,
+                )
+            if raw_seed in seen_seeds:
+                raise OodPreregistrationError(
+                    f"Seed duplicada na hipótese pré-registrada OOD: {raw_seed}.",
+                    reason=OOD_PREREG_INVALID_SCHEMA_REASON,
+                )
+            seen_seeds.add(raw_seed)
+
+        if (
+            isinstance(self.registered_at, bool)
+            or not isinstance(self.registered_at, int)
+            or self.registered_at < 0
+        ):
+            raise OodPreregistrationError(
+                f"Timestamp 'registered_at' inválido na hipótese OOD: {self.registered_at!r}.",
+                reason=OOD_PREREG_INVALID_SCHEMA_REASON,
+            )
+
+        if (
+            isinstance(self.falsification_criteria, (str, bytes))
+            or not isinstance(self.falsification_criteria, Sequence)
+            or not self.falsification_criteria
+        ):
+            raise OodPreregistrationError(
+                "Hipótese pré-registrada OOD exige lista não vazia de 'falsification_criteria'.",
+                reason=OOD_PREREG_INVALID_SCHEMA_REASON,
+            )
+        for raw_crit in self.falsification_criteria:
+            if not isinstance(raw_crit, str) or not raw_crit.strip():
+                raise OodPreregistrationError(
+                    "Critério de falsificação vazio ou inválido na hipótese OOD.",
+                    reason=OOD_PREREG_INVALID_SCHEMA_REASON,
+                )
+
+        return self
+
+    def canonical_payload(self) -> dict[str, Any]:
+        """Retorna payload determinístico da hipótese pré-registrada para cálculo de digest."""
+        self.validate()
+        return {
+            "experiment_id": self.experiment_id.strip(),
+            "falsification_criteria": [c.strip() for c in self.falsification_criteria],
+            "hypothesis_id": self.hypothesis_id.strip(),
+            "hypothesis_statement": self.hypothesis_statement.strip(),
+            "min_ood_floor": round(float(self.min_ood_floor), 6),
+            "min_transfer_ratio": round(float(self.min_transfer_ratio), 6),
+            "registered_at": int(self.registered_at),
+            "schema_version": self.schema_version,
+            "seeds": [int(s) for s in sorted(self.seeds)],
+            "target_domains": sorted(d.strip() for d in self.target_domains),
+            "tau_label": self.tau_label.strip().upper(),
+        }
+
+    def canonical_digest(self) -> str:
+        """Calcula o digest SHA-256 canônico da hipótese pré-registrada OOD."""
+        return sha256_canonical(self.canonical_payload())
+
+
+@dataclass(frozen=True)
+class OodEvaluationRunResult:
+    """Resultado imutável do runner de avaliação OOD vinculado ao arquivo de pré-registro."""
+
+    verdict: BatteryVerdict
+    preregistration: OodHypothesisPreregistration
+    preregistration_path: str
+    preregistration_digest: str
+    hypothesis_satisfied: bool
+    preregistration_violations: tuple[str, ...] = ()
+
+
+@runtime_checkable
+class OodPreregistrationRunner(Protocol):
+    """Interface contratual do runner de avaliação OOD que exige arquivo de pré-registro."""
+
+    def run_ood_evaluation(
+        self,
+        evaluation_input: BatteryEvaluationInput,
+        *,
+        preregistration_path: str | Path,
+        measured_at: int,
+        expires_at: int,
+        now: int | None = None,
+    ) -> OodEvaluationRunResult: ...
 
 
 def _require_non_empty_str(value: Any, field_name: str) -> str:
@@ -5536,6 +5763,18 @@ __all__ = [
     "FORECAST_MARKER_KEYS",
     "FORECAST_MARKER_VALUES",
     "INFERENCE_LAYER_MODULES",
+    "OOD_PREREG_ALLOWED_TAU_LABELS",
+    "OOD_PREREG_DOMAIN_MISMATCH_REASON",
+    "OOD_PREREG_EXPERIMENT_MISMATCH_REASON",
+    "OOD_PREREG_FORECAST_REJECTED_REASON",
+    "OOD_PREREG_HYPOTHESIS_SCHEMA_VERSION",
+    "OOD_PREREG_INVALID_FILE_REASON",
+    "OOD_PREREG_INVALID_SCHEMA_REASON",
+    "OOD_PREREG_MISSING_FILE_REASON",
+    "OOD_PREREG_REFUTATION_REASONS",
+    "OOD_PREREG_THRESHOLD_DRIFT_REASON",
+    "OOD_PREREG_TIMESTAMP_ORDER_REASON",
+    "OOD_PREREG_TRANSFER_RATIO_BELOW_FLOOR_REASON",
     "PARITY_BOUNDARY_FORBIDDEN_PAYLOAD_KEYS",
     "PRETRAINING_ONLY_METRIC_KEYS",
     "PROMPT_TEMPLATE_FRAGILITY_REASON",
@@ -5584,6 +5823,10 @@ __all__ = [
     "IsolatedJaggedFrontierReport",
     "JaggedFrontierReport",
     "LongHorizonMetric",
+    "OodEvaluationRunResult",
+    "OodHypothesisPreregistration",
+    "OodPreregistrationError",
+    "OodPreregistrationRunner",
     "PairedComparisonSummary",
     "PairedPromptTemplateAuditResult",
     "PairedPromptTemplateCase",
