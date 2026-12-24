@@ -6,15 +6,36 @@ import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { createServer } from "node:http";
 import {
+  ARKHE_WORKER_TRUSTED_TYPES_POLICY_NAME,
+  CSP_REPORT_ACCEPTED_CONTENT_TYPES,
+  CSP_REPORT_COLLECTOR_CONTRACT,
+  CSP_VIOLATION_NOISE_CATEGORIES,
+  DEDUP_WINDOW_MS,
   FONT_STACKS,
+  MAX_CSP_REPORT_BYTES,
   OFFLINE_CSP,
+  REPORTING_ENDPOINT_GROUP,
+  REPORT_URI,
   buildCspMetaTag,
   buildOfflineCsp,
+  buildReportingEndpointsHeader,
+  buildTrustedTypesReportOnlyCsp,
   buildVercelSecurityHeaders,
+  canonicalizeCspField,
+  classifyCspViolation,
+  computeCspViolationFingerprint,
+  createCspReportHandler,
+  createTrustedWorkerScriptUrl,
+  extractCspViolations,
   parseCsp,
   verifyOfflinePolicy,
 } from "../dist/index.js";
+import {
+  DEFAULT_BLOB_REVOKE_DELAY_MS,
+  triggerBlobDownload,
+} from "../dist/blob-download.js";
 
 const PKG_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -205,4 +226,448 @@ test("CLI arkhe-offline-policy-check gera saída válida e código de saída esp
   ).trim();
   assert.match(metaOut, /^<meta http-equiv="Content-Security-Policy"/);
   assert.match(metaOut, /font-src 'self'/);
+});
+
+test("triggerBlobDownload revoga URL apenas após timer, remove <a> órfãos em chamadas repetidas e aplica guarda SSR", () => {
+  assert.equal(triggerBlobDownload("a,b", "text/csv", "ssr.csv", {}), false);
+
+  const attachedAnchors = new Set();
+  const revoked = [];
+  const scheduled = [];
+  let seq = 0;
+
+  const mockEnv = {
+    Blob: class MockBlob {
+      constructor(parts, opts) {
+        this.parts = parts;
+        this.type = opts?.type ?? "";
+      }
+    },
+    URL: {
+      createObjectURL(blob) {
+        seq += 1;
+        return `blob:shared-${seq}:${blob.type}`;
+      },
+      revokeObjectURL(url) {
+        revoked.push(url);
+      },
+    },
+    document: {
+      body: {
+        appendChild(node) {
+          attachedAnchors.add(node);
+          return node;
+        },
+        removeChild(node) {
+          attachedAnchors.delete(node);
+          return node;
+        },
+      },
+      createElement(tag) {
+        assert.equal(tag, "a");
+        const node = {
+          href: "",
+          download: "",
+          style: {},
+          clicked: false,
+          click() {
+            this.clicked = true;
+          },
+          remove() {
+            attachedAnchors.delete(node);
+          },
+        };
+        return node;
+      },
+    },
+    setTimeout(cb, delayMs) {
+      scheduled.push({ cb, delayMs });
+      return { unref() {} };
+    },
+  };
+
+  assert.equal(triggerBlobDownload("c1", "text/csv", "a.csv", mockEnv), true);
+  assert.equal(triggerBlobDownload("c2", "application/json", "b.json", mockEnv), true);
+
+  assert.equal(attachedAnchors.size, 0, "chamadas repetidas não devem vazar <a> órfãos");
+  assert.deepEqual(revoked, [], "URL.revokeObjectURL não deve ser chamado de forma síncrona");
+  assert.equal(scheduled.length, 2);
+  assert.equal(scheduled[0].delayMs, DEFAULT_BLOB_REVOKE_DELAY_MS);
+
+  for (const job of scheduled) {
+    job.cb();
+  }
+  assert.deepEqual(revoked, [
+    "blob:shared-1:text/csv",
+    "blob:shared-2:application/json",
+  ]);
+});
+
+test("buildTrustedTypesReportOnlyCsp gera política padrão sem allow-duplicates nem trusted-types-eval", () => {
+  const header = buildTrustedTypesReportOnlyCsp();
+  assert.equal(
+    header,
+    "require-trusted-types-for 'script'; trusted-types angular angular#bundler arkhe-worker",
+  );
+
+  const withReporting = buildTrustedTypesReportOnlyCsp({
+    policies: ["angular", "angular#bundler", "arkhe-worker"],
+    reportUri: "/api/csp-report",
+    reportTo: "csp-endpoint",
+  });
+  const directives = parseCsp(withReporting);
+  assert.deepEqual(directives.get("require-trusted-types-for"), ["'script'"]);
+  assert.deepEqual(directives.get("trusted-types"), [
+    "angular",
+    "angular#bundler",
+    "arkhe-worker",
+  ]);
+  assert.deepEqual(directives.get("report-uri"), ["/api/csp-report"]);
+  assert.deepEqual(directives.get("report-to"), ["csp-endpoint"]);
+
+  assert.throws(
+    () => buildTrustedTypesReportOnlyCsp({ policies: ["angular", "'allow-duplicates'"] }),
+    /allow-duplicates/i,
+  );
+  assert.throws(
+    () => buildTrustedTypesReportOnlyCsp({ policies: ["angular", "allow-duplicates"] }),
+    /allow-duplicates/i,
+  );
+  assert.throws(
+    () => buildTrustedTypesReportOnlyCsp({ policies: ["angular", "'trusted-types-eval'"] }),
+    /trusted-types-eval/i,
+  );
+  assert.throws(
+    () => buildTrustedTypesReportOnlyCsp({ policies: ["*"] }),
+    /inválid|proibid/i,
+  );
+  assert.throws(
+    () => buildTrustedTypesReportOnlyCsp({ policies: [] }),
+    /vazia|pelo menos/i,
+  );
+});
+
+test("createTrustedWorkerScriptUrl valida mesma origem e cria política singleton arkhe-worker uma única vez", () => {
+  let createPolicyCalls = 0;
+  let lastPolicyName = "";
+  const mockFactory = {
+    createPolicy(policyName, policyOptions) {
+      createPolicyCalls += 1;
+      lastPolicyName = policyName;
+      return {
+        name: policyName,
+        createScriptURL(input) {
+          const validated = policyOptions.createScriptURL
+            ? policyOptions.createScriptURL(input)
+            : input;
+          return {
+            __trustedScriptURL: true,
+            toString: () => validated,
+          };
+        },
+      };
+    },
+  };
+
+  const first = createTrustedWorkerScriptUrl("https://app.arkhe.local/worker-a.js", {
+    expectedOrigin: "https://app.arkhe.local",
+    trustedTypesFactory: mockFactory,
+  });
+  const second = createTrustedWorkerScriptUrl(
+    new URL("https://app.arkhe.local/worker-b.js"),
+    {
+      expectedOrigin: "https://app.arkhe.local",
+      trustedTypesFactory: mockFactory,
+    },
+  );
+
+  assert.equal(lastPolicyName, ARKHE_WORKER_TRUSTED_TYPES_POLICY_NAME);
+  assert.equal(createPolicyCalls, 1, "Política arkhe-worker deve ser singleton (sem allow-duplicates)");
+  assert.equal(first.toString(), "https://app.arkhe.local/worker-a.js");
+  assert.equal(second.toString(), "https://app.arkhe.local/worker-b.js");
+
+  assert.throws(
+    () =>
+      createTrustedWorkerScriptUrl("https://evil.example/worker.js", {
+        expectedOrigin: "https://app.arkhe.local",
+        trustedTypesFactory: mockFactory,
+      }),
+    /origem/i,
+  );
+
+  assert.throws(
+    () =>
+      createTrustedWorkerScriptUrl("javascript:alert(1)", {
+        expectedOrigin: "https://app.arkhe.local",
+        trustedTypesFactory: mockFactory,
+      }),
+    /esquema|origem|protocolo/i,
+  );
+
+  const fallbackUrl = createTrustedWorkerScriptUrl("https://app.arkhe.local/worker-c.js", {
+    expectedOrigin: "https://app.arkhe.local",
+    trustedTypesFactory: null,
+  });
+  assert.ok(fallbackUrl instanceof URL);
+  assert.equal(fallbackUrl.href, "https://app.arkhe.local/worker-c.js");
+});
+
+test("CSP_REPORT_COLLECTOR_CONTRACT expõe limites fechados, taxonomia sem placeholders e buildReportingEndpointsHeader", () => {
+  assert.equal(MAX_CSP_REPORT_BYTES, 65536);
+  assert.equal(DEDUP_WINDOW_MS, 600_000);
+  assert.equal(REPORTING_ENDPOINT_GROUP, "csp-endpoint");
+  assert.equal(REPORT_URI, "/api/csp-report");
+
+  assert.deepEqual(CSP_VIOLATION_NOISE_CATEGORIES, [
+    "legitimate",
+    "extension",
+    "browser_quirk",
+    "low_volume",
+  ]);
+  assert.deepEqual(CSP_REPORT_ACCEPTED_CONTENT_TYPES, [
+    "application/csp-report",
+    "application/reports+json",
+    "application/json",
+  ]);
+
+  assert.equal(CSP_REPORT_COLLECTOR_CONTRACT.maxReportBytes, 65536);
+  assert.equal(CSP_REPORT_COLLECTOR_CONTRACT.dedupWindowMs, 600_000);
+  assert.equal(CSP_REPORT_COLLECTOR_CONTRACT.reportingEndpointGroup, "csp-endpoint");
+  assert.equal(CSP_REPORT_COLLECTOR_CONTRACT.reportUri, "/api/csp-report");
+  assert.deepEqual(CSP_REPORT_COLLECTOR_CONTRACT.noiseCategories, [
+    "legitimate",
+    "extension",
+    "browser_quirk",
+    "low_volume",
+  ]);
+  assert.ok(Object.isFrozen(CSP_REPORT_COLLECTOR_CONTRACT));
+  assert.ok(Object.isFrozen(CSP_REPORT_COLLECTOR_CONTRACT.noiseCategories));
+
+  assert.equal(
+    buildReportingEndpointsHeader(),
+    'csp-endpoint="/api/csp-report"',
+  );
+  assert.equal(
+    buildReportingEndpointsHeader(REPORTING_ENDPOINT_GROUP, REPORT_URI),
+    'csp-endpoint="/api/csp-report"',
+  );
+});
+
+test("buildTrustedTypesReportOnlyCsp e buildReportingEndpointsHeader rejeitam injeção de CRLF em reportUri e reportTo", () => {
+  for (const maliciousUri of [
+    "/api/csp-report\r\nX-Injected: 1",
+    "/api/csp-report\r\n",
+    "/api/csp-report\nSet-Cookie: evil=1",
+    "//evil.example/csp",
+    '/api/csp-report"; evil="1',
+  ]) {
+    assert.throws(
+      () => buildTrustedTypesReportOnlyCsp({ reportUri: maliciousUri }),
+      /reportUri inválido/i,
+      `buildTrustedTypesReportOnlyCsp deveria rejeitar reportUri: ${JSON.stringify(maliciousUri)}`,
+    );
+    assert.throws(
+      () => buildReportingEndpointsHeader("csp-endpoint", maliciousUri),
+      /reportUri inválido/i,
+      `buildReportingEndpointsHeader deveria rejeitar uri: ${JSON.stringify(maliciousUri)}`,
+    );
+  }
+
+  for (const maliciousGroup of [
+    "csp-endpoint\r\nX-Injected: 1",
+    "csp-endpoint\r\n",
+    "csp-endpoint\n",
+    "csp endpoint",
+    'csp="evil"',
+  ]) {
+    assert.throws(
+      () => buildTrustedTypesReportOnlyCsp({ reportTo: maliciousGroup }),
+      /reportTo inválido/i,
+      `buildTrustedTypesReportOnlyCsp deveria rejeitar reportTo: ${JSON.stringify(maliciousGroup)}`,
+    );
+    assert.throws(
+      () => buildReportingEndpointsHeader(maliciousGroup, "/api/csp-report"),
+      /reportTo inválido/i,
+      `buildReportingEndpointsHeader deveria rejeitar group: ${JSON.stringify(maliciousGroup)}`,
+    );
+  }
+});
+
+test("csp-report-handler canonicaliza UTF-8/NFC, classifica taxonomia fechada e deduplica determinísticamente", () => {
+  const nfdUrl = "https://app.arkhe.local/cafe\u0301";
+  const nfcUrl = "https://app.arkhe.local/caf\u00e9";
+  assert.equal(canonicalizeCspField(nfdUrl), nfcUrl);
+
+  const [v1] = extractCspViolations({
+    "csp-report": {
+      "document-uri": nfdUrl,
+      "violated-directive": "require-trusted-types-for 'script'",
+      "blocked-uri": "trusted-types-sink",
+      "script-sample": "Element innerHTML",
+    },
+  });
+  const [v2] = extractCspViolations([
+    {
+      type: "csp-violation",
+      body: {
+        documentURL: nfcUrl,
+        violatedDirective: "require-trusted-types-for 'script'",
+        blockedURL: "trusted-types-sink",
+        sample: "Element innerHTML",
+      },
+    },
+  ]);
+
+  assert.ok(v1);
+  assert.ok(v2);
+  assert.equal(
+    computeCspViolationFingerprint("melodic-lab", v1),
+    computeCspViolationFingerprint("melodic-lab", v2),
+  );
+  assert.notEqual(
+    computeCspViolationFingerprint("melodic-lab", v1),
+    computeCspViolationFingerprint("preflight", v1),
+  );
+
+  assert.equal(classifyCspViolation(v1), "legitimate");
+  assert.equal(
+    classifyCspViolation({
+      documentUri: "http://127.0.0.1:3001/",
+      violatedDirective: "require-trusted-types-for",
+      blockedUri: "chrome-extension://abcdef/inject.js",
+      scriptSample: "",
+      sourceFile: "chrome-extension://abcdef/inject.js",
+      disposition: "report",
+    }),
+    "extension",
+  );
+  assert.equal(
+    classifyCspViolation({
+      documentUri: "http://127.0.0.1:3001/",
+      violatedDirective: "script-src",
+      blockedUri: "about:blank",
+      scriptSample: "",
+      sourceFile: "webkit-masked-url://hidden/",
+      disposition: "report",
+    }),
+    "browser_quirk",
+  );
+  assert.equal(
+    classifyCspViolation({
+      documentUri: "",
+      violatedDirective: "img-src",
+      blockedUri: "",
+      scriptSample: "",
+      sourceFile: "",
+      disposition: "report",
+    }),
+    "low_volume",
+  );
+});
+
+test("createCspReportHandler retorna 204, deduplica por 10min, rejeita >64KiB (413) e JSON malformado (fail-closed)", async () => {
+  let currentTime = 1_700_000_000_000;
+  const recorded = [];
+  const handler = createCspReportHandler({
+    appScope: "melodic-lab",
+    now: () => currentTime,
+    onReport: (record) => recorded.push(record),
+  });
+
+  const server = createServer((req, res) => {
+    void handler(req, res);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  const baseUrl = `http://127.0.0.1:${address.port}/api/csp-report`;
+
+  try {
+    const legacyPayload = JSON.stringify({
+      "csp-report": {
+        "document-uri": "http://127.0.0.1:3001/",
+        "violated-directive": "require-trusted-types-for",
+        "blocked-uri": "trusted-types-sink",
+        "script-sample": "div.innerHTML = x",
+      },
+    });
+
+    const r1 = await fetch(baseUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/csp-report" },
+      body: legacyPayload,
+    });
+    assert.equal(r1.status, 204);
+    assert.equal(recorded.length, 1);
+    assert.equal(recorded[0].appScope, "melodic-lab");
+    assert.equal(recorded[0].category, "legitimate");
+
+    // Mesma violação dentro de 10 minutos -> deduplicada
+    currentTime += DEDUP_WINDOW_MS - 1;
+    const r2 = await fetch(baseUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/csp-report" },
+      body: legacyPayload,
+    });
+    assert.equal(r2.status, 204);
+    assert.equal(recorded.length, 1);
+
+    // Após 10 minutos -> aceita novamente
+    currentTime += 1;
+    const r3 = await fetch(baseUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: legacyPayload,
+    });
+    assert.equal(r3.status, 204);
+    assert.equal(recorded.length, 2);
+
+    // Reporting API v1 (application/reports+json)
+    const r4 = await fetch(baseUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/reports+json; charset=utf-8" },
+      body: JSON.stringify([
+        {
+          type: "csp-violation",
+          url: "http://127.0.0.1:3001/",
+          body: {
+            documentURL: "http://127.0.0.1:3001/",
+            effectiveDirective: "trusted-types",
+            blockedURL: "moz-extension://xyz/content.js",
+            sample: "ext",
+          },
+        },
+      ]),
+    });
+    assert.equal(r4.status, 204);
+    assert.equal(recorded.length, 3);
+    assert.equal(recorded[2].category, "extension");
+
+    // Payload > 64 KiB -> 413 e nenhuma persistência
+    const oversized = JSON.stringify({
+      "csp-report": {
+        "document-uri": "http://127.0.0.1:3001/",
+        "violated-directive": "require-trusted-types-for",
+        "script-sample": "a".repeat(MAX_CSP_REPORT_BYTES + 128),
+      },
+    });
+    const rOversized = await fetch(baseUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/csp-report" },
+      body: oversized,
+    });
+    assert.equal(rOversized.status, 413);
+    assert.equal(recorded.length, 3);
+
+    // JSON malformado -> fail-closed sem crash nem persistência espúria
+    const rMalformed = await fetch(baseUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/csp-report" },
+      body: "{malformed json",
+    });
+    assert.equal(rMalformed.status, 400);
+    assert.equal(recorded.length, 3);
+  } finally {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
 });

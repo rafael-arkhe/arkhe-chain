@@ -1,11 +1,16 @@
 import copy
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-from runtime_source_snapshot import freeze, sha, verify
-from unified_containment_runner import RunJournal, collect, context, make_plan, orchestrate
+SCRIPTS_DIR = Path(__file__).resolve().parents[1]
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from runtime_source_snapshot import freeze, sha, verify  # noqa: E402
+from unified_containment_runner import RunJournal, collect, context, make_plan, orchestrate  # noqa: E402
 
 
 def plan():

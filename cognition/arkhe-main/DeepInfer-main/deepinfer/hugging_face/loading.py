@@ -9,10 +9,14 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import os
+import pickletools
 import re
+import struct
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import torch
 from safetensors import safe_open
@@ -29,10 +33,209 @@ _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _DIGEST_CHUNK_BYTES = 1024 * 1024
 
 MODEL_DIGEST_DOMAIN = b"DEEPINFER_MODEL_DIGEST_V1\0"
+_FORBIDDEN_PICKLE_SUFFIXES = frozenset({".pkl", ".pickle", ".dill", ".joblib", ".cloudpickle"})
 
 
 class ModelDigestError(ValueError):
     """Erro fail-closed para verificação estática de digest do modelo no boot."""
+
+
+FORBIDDEN_PICKLE_EXTENSIONS: frozenset[str] = frozenset({".pkl", ".pickle"})
+PICKLE_PROTO_VERSIONS: frozenset[int] = frozenset({2, 3, 4, 5})
+DEFAULT_HEAD_BYTES_LIMIT: int = 4096
+
+_STACK_CONSUMING_DANGEROUS_OPCODES: frozenset[str] = frozenset(
+    {"STACK_GLOBAL", "REDUCE", "OBJ", "NEWOBJ", "NEWOBJ_EX", "BUILD"}
+)
+_STRUCTURAL_PICKLE_OPCODES: frozenset[str] = frozenset(
+    {
+        "PUT",
+        "BINPUT",
+        "LONG_BINPUT",
+        "SETITEM",
+        "SETITEMS",
+        "APPENDS",
+        "EMPTY_DICT",
+        "EMPTY_LIST",
+        "EMPTY_TUPLE",
+        "DICT",
+        "LIST",
+    }
+)
+_MEMO_OPCODES: frozenset[str] = frozenset({"PUT", "BINPUT", "LONG_BINPUT"})
+_CONTAINER_OPCODES: frozenset[str] = frozenset(
+    {"EMPTY_DICT", "EMPTY_LIST", "DICT", "LIST", "SETITEM", "SETITEMS", "APPENDS"}
+)
+_GLOBAL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
+
+
+class UnsafePickleArtifactError(ValueError):
+    """Erro fail-closed ao detectar artefato pickle proibido por extensão ou magic bytes."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        artifact_path: str = "",
+        reason: str = "unsafe_pickle_artifact",
+    ) -> None:
+        super().__init__(message)
+        self.artifact_path = artifact_path
+        self.reason = reason
+
+
+def _normalize_path_for_extension_check(path: str | os.PathLike[str]) -> str:
+    raw = os.fspath(path).strip()
+    if "://" in raw:
+        return urlsplit(raw).path
+    without_fragment = raw.split("#", 1)[0]
+    return without_fragment.split("?", 1)[0]
+
+
+def _has_forbidden_pickle_extension(path: str | os.PathLike[str]) -> str | None:
+    clean_path = _normalize_path_for_extension_check(path)
+    if not clean_path:
+        return None
+    for suffix in (s.lower() for s in Path(clean_path).suffixes):
+        if suffix in FORBIDDEN_PICKLE_EXTENSIONS:
+            return suffix
+    return None
+
+
+def _looks_like_safetensors_header(head: bytes) -> bool:
+    if len(head) < 9:
+        return False
+    header_len = struct.unpack("<Q", head[:8])[0]
+    return 2 <= header_len <= 100_000_000 and head[8:9] == b"{"
+
+
+def _detect_pickle_magic_or_opcodes(head: bytes) -> str | None:
+    if not head:
+        return None
+
+    if len(head) >= 2 and head[0] == 0x80 and head[1] in PICKLE_PROTO_VERSIONS:
+        if head[2:8] == b"\x00\x00\x00\x00\x00\x00" and _looks_like_safetensors_header(head):
+            return None
+        return f"pickle_protocol_{head[1]}_magic_bytes"
+
+    seen: list[str] = []
+    reached_stop = False
+    try:
+        for opcode, arg, pos in pickletools.genops(head):
+            op_name = opcode.name
+            if op_name == "PROTO":
+                if isinstance(arg, int) and arg in PICKLE_PROTO_VERSIONS:
+                    return f"pickle_opcode_PROTO_{arg}"
+                return "pickle_opcode_PROTO"
+            if op_name in {"GLOBAL", "INST"}:
+                if isinstance(arg, str):
+                    parts = arg.split(" ", 1)
+                    if (
+                        len(parts) == 2
+                        and _GLOBAL_IDENT_RE.fullmatch(parts[0])
+                        and _GLOBAL_IDENT_RE.fullmatch(parts[1])
+                    ):
+                        return f"pickle_opcode_{op_name}"
+                continue
+            if op_name in _STACK_CONSUMING_DANGEROUS_OPCODES:
+                if pos is not None and pos > 0 and len(seen) >= 1:
+                    return f"pickle_opcode_{op_name}"
+                return None
+
+            seen.append(op_name)
+            if op_name == "STOP":
+                reached_stop = True
+                break
+            if len(seen) >= 64:
+                break
+    except ValueError:
+        pass
+
+    if reached_stop and len(seen) >= 3 and any(name in _STRUCTURAL_PICKLE_OPCODES for name in seen):
+        return "pickle_protocol_0_1_stream"
+    if (
+        len(seen) >= 4
+        and any(name in _MEMO_OPCODES for name in seen)
+        and any(name in _CONTAINER_OPCODES for name in seen)
+    ):
+        return "pickle_protocol_0_1_prefix"
+    return None
+
+
+def assert_not_pickle_artifact(
+    path: str | os.PathLike[str],
+    head_bytes: bytes | bytearray | memoryview = b"",
+) -> None:
+    """Valida em modo fail-closed que o artefato não é `.pkl`/`.pickle` nem payload pickle 0–5."""
+    path_str = os.fspath(path)
+    forbidden_ext = _has_forbidden_pickle_extension(path_str)
+    if forbidden_ext is not None:
+        raise UnsafePickleArtifactError(
+            f"FAIL_CLOSED: artefato com extensão pickle proibida ({forbidden_ext!r}) rejeitado: {path_str!r}",
+            artifact_path=path_str,
+            reason="forbidden_pickle_extension",
+        )
+
+    if not isinstance(head_bytes, (bytes, bytearray, memoryview)):
+        raise UnsafePickleArtifactError(
+            f"FAIL_CLOSED: head_bytes inválido para inspeção anti-pickle em {path_str!r}: "
+            f"esperado bytes, recebido {type(head_bytes).__name__}",
+            artifact_path=path_str,
+            reason="invalid_head_bytes_type",
+        )
+
+    raw_head = bytes(head_bytes)
+    detected = _detect_pickle_magic_or_opcodes(raw_head)
+    if detected is not None:
+        raise UnsafePickleArtifactError(
+            f"FAIL_CLOSED: payload pickle disfarçado detectado ({detected}) em {path_str!r}",
+            artifact_path=path_str,
+            reason=detected,
+        )
+
+
+def assert_not_pickle_file(
+    path: str | os.PathLike[str],
+    *,
+    max_head_bytes: int = DEFAULT_HEAD_BYTES_LIMIT,
+) -> None:
+    """Valida extensão e lê o cabeçalho de um arquivo local para rejeitar payloads pickle."""
+    path_str = os.fspath(path)
+    assert_not_pickle_artifact(path_str, b"")
+    file_path = Path(path_str)
+    if not file_path.is_file():
+        return
+    with file_path.open("rb") as handle:
+        head = handle.read(max_head_bytes)
+    assert_not_pickle_artifact(path_str, head)
+
+
+def _assert_not_pickle_checkpoint_file(path: Path, *, error_cls: type[Exception] = ModelDigestError) -> None:
+    """Rejeita em modo fail-closed artefatos `.pkl`/`.pickle` por extensão e magic bytes (protocolos 0–5)."""
+    try:
+        assert_not_pickle_file(path)
+    except UnsafePickleArtifactError as exc:
+        raise error_cls(f"FAIL_CLOSED: artefato pickle rejeitado ({exc.reason}): '{path}'") from exc
+
+    try:
+        from arkhe_runtime.artifact_security_validation import (
+            PickleDeserializationBlockedError,
+        )
+        from arkhe_runtime.artifact_security_validation import (
+            assert_not_pickle_artifact as _assert_not_pickle_security,
+        )
+
+        try:
+            _assert_not_pickle_security(path=path)
+            return
+        except PickleDeserializationBlockedError as exc:
+            raise error_cls(f"FAIL_CLOSED: artefato pickle rejeitado ({exc.reason}): '{path}'") from exc
+    except ImportError:
+        pass
+
+    for suffix in path.suffixes:
+        if suffix.lower() in _FORBIDDEN_PICKLE_SUFFIXES:
+            raise error_cls(f"FAIL_CLOSED: extensão pickle proibida ({suffix.lower()}) no checkpoint: '{path}'")
 
 
 def normalize_expected_model_digest(expected_digest: str) -> str:
@@ -96,6 +299,11 @@ def compute_hf_model_digest(hf_dir: Path) -> str:
         raise ModelDigestError(f"FAIL_CLOSED: caminho do modelo não é um diretório: '{hf_dir}'")
 
     entries: dict[str, Path] = {}
+    for item in sorted(base_dir.iterdir()):
+        if any(s.lower() in _FORBIDDEN_PICKLE_SUFFIXES for s in item.suffixes):
+            raise ModelDigestError(
+                f"FAIL_CLOSED: arquivo pickle proibido encontrado no diretório do modelo '{base_dir}': {item.name!r}"
+            )
     cfg_rel, cfg_path = _resolve_confined_file(base_dir, "config.json")
     entries[cfg_rel] = cfg_path
 
@@ -113,6 +321,7 @@ def compute_hf_model_digest(hf_dir: Path) -> str:
         shard_names = sorted(set(weight_map.values()))
         for shard in shard_names:
             shard_rel, shard_path = _resolve_confined_file(base_dir, shard)
+            _assert_not_pickle_checkpoint_file(shard_path, error_cls=ModelDigestError)
             entries[shard_rel] = shard_path
     else:
         direct_shards = sorted(p.name for p in base_dir.iterdir() if p.name.endswith(".safetensors"))
@@ -120,10 +329,12 @@ def compute_hf_model_digest(hf_dir: Path) -> str:
             raise ModelDigestError(f"FAIL_CLOSED: nenhum shard '.safetensors' nem '{INDEX_FILE}' encontrado em '{base_dir}'")
         for shard in direct_shards:
             shard_rel, shard_path = _resolve_confined_file(base_dir, shard)
+            _assert_not_pickle_checkpoint_file(shard_path, error_cls=ModelDigestError)
             entries[shard_rel] = shard_path
 
     outer = hashlib.sha256(MODEL_DIGEST_DOMAIN)
     for rel_path in sorted(entries):
+        _assert_not_pickle_checkpoint_file(entries[rel_path], error_cls=ModelDigestError)
         size, file_hex = _sha256_file(entries[rel_path])
         outer.update(f"{rel_path}\0{size}\0{file_hex}\n".encode())
     return outer.hexdigest()
@@ -163,6 +374,7 @@ def prepare_hf_coverage(gpt_cfg: Any, *, hf_dir: Path) -> HFCoverage:
     available: set[str] = set()
     for shard, indexed_names in _group_by_shard(index, list(index)).items():
         path = hf_dir / shard
+        _assert_not_pickle_checkpoint_file(path, error_cls=ValueError)
         try:
             with safe_open(str(path), framework="pt", device="cpu") as handle:
                 keys = set(handle.keys())

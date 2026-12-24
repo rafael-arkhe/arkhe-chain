@@ -15,6 +15,7 @@ use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -22,6 +23,134 @@ use tokio::task::JoinSet;
 
 /// Default maximum number of concurrent HTTP/HTTPS CDP CRL downloads per token.
 pub const DEFAULT_MAX_CONCURRENT_CRL_FETCHES: usize = 4;
+
+/// Timeout padrão de conexão TCP/TLS para downloads de CRL/OCSP.
+pub const DEFAULT_REVOCATION_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Tamanho máximo permitido (4 MiB) para corpo de resposta de CRL.
+pub const MAX_CRL_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Tamanho máximo permitido (256 KiB) para corpo de resposta OCSP.
+pub const MAX_OCSP_RESPONSE_BYTES: usize = 256 * 1024;
+
+/// Teto máximo de bytes lidos por resposta HTTP de CRL ou OCSP (4 MiB).
+pub const MAX_REVOCATION_RESPONSE_BYTES: usize = MAX_CRL_RESPONSE_BYTES;
+
+fn is_metadata_hostname(host_lower: &str) -> bool {
+    matches!(
+        host_lower,
+        "metadata"
+            | "metadata.google.internal"
+            | "metadata.goog"
+            | "instance-data"
+            | "metadata.aws.internal"
+            | "metadata.azure.internal"
+    )
+}
+
+fn validate_revocation_ip(ip: IpAddr, allow_loopback_for_tests: bool) -> Result<(), CustodyError> {
+    match ip {
+        IpAddr::V4(v4) => {
+            if v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast() {
+                return Err(CustodyError::Revocation(format!(
+                    "IP não roteável bloqueado por política SSRF de revogação: {v4}"
+                )));
+            }
+            if v4.is_link_local() {
+                return Err(CustodyError::Revocation(format!(
+                    "IP link-local/metadata bloqueado por política SSRF de revogação: {v4}"
+                )));
+            }
+            let octets = v4.octets();
+            let is_cgnat = octets[0] == 100 && (octets[1] & 0xc0) == 64;
+            let is_reserved = octets[0] >= 240;
+            if v4.is_private() || is_cgnat || is_reserved {
+                return Err(CustodyError::Revocation(format!(
+                    "IP privado/RFC1918 bloqueado por política SSRF de revogação: {v4}"
+                )));
+            }
+            if !allow_loopback_for_tests && v4.is_loopback() {
+                return Err(CustodyError::Revocation(format!(
+                    "IP loopback bloqueado em produção pela política SSRF de revogação: {v4}"
+                )));
+            }
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return validate_revocation_ip(IpAddr::V4(mapped), allow_loopback_for_tests);
+            }
+            if v6.is_unspecified() || v6.is_multicast() {
+                return Err(CustodyError::Revocation(format!(
+                    "IPv6 não roteável bloqueado por política SSRF de revogação: {v6}"
+                )));
+            }
+            let seg0 = v6.segments()[0];
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            let is_ula = (seg0 & 0xfe00) == 0xfc00;
+            let is_aws_ec2_metadata = v6.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+            if is_link_local || is_aws_ec2_metadata {
+                return Err(CustodyError::Revocation(format!(
+                    "IPv6 link-local/metadata bloqueado por política SSRF de revogação: {v6}"
+                )));
+            }
+            if is_ula {
+                return Err(CustodyError::Revocation(format!(
+                    "IPv6 privado (ULA) bloqueado por política SSRF de revogação: {v6}"
+                )));
+            }
+            if !allow_loopback_for_tests && v6.is_loopback() {
+                return Err(CustodyError::Revocation(format!(
+                    "IPv6 loopback bloqueado em produção pela política SSRF de revogação: {v6}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Valida uma URL CDP/OCSP contra SSRF antes de realizar egresso HTTP.
+///
+/// Em produção (`allow_loopback_for_tests == false`), bloqueia loopback,
+/// IPs privados/RFC1918, link-local, hosts de metadados e credenciais embutidas (`user:pass@`).
+pub fn validate_revocation_url(
+    raw: &str,
+    allow_loopback_for_tests: bool,
+) -> Result<reqwest::Url, CustodyError> {
+    let parsed = reqwest::Url::parse(raw.trim())
+        .map_err(|e| CustodyError::Revocation(format!("URL de revogação inválida: {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(CustodyError::Revocation(format!(
+            "esquema não suportado em URL de revogação: {}",
+            parsed.scheme()
+        )));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(CustodyError::Revocation(
+            "credenciais embutidas (user:pass@) são proibidas em URL de revogação".into(),
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| CustodyError::Revocation("URL de revogação sem host".into()))?;
+    let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if host_lower.is_empty() || is_metadata_hostname(&host_lower) {
+        return Err(CustodyError::Revocation(format!(
+            "host de metadata bloqueado em URL de revogação: {host_lower}"
+        )));
+    }
+    if !allow_loopback_for_tests
+        && (host_lower == "localhost" || host_lower.ends_with(".localhost"))
+    {
+        return Err(CustodyError::Revocation(format!(
+            "host loopback bloqueado em produção em URL de revogação: {host_lower}"
+        )));
+    }
+    let ip_candidate = host_lower.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = ip_candidate.parse::<IpAddr>() {
+        validate_revocation_ip(ip, allow_loopback_for_tests)?;
+    }
+    Ok(parsed)
+}
 
 /// Self-contained revocation collateral captured at seal time and persisted in custody bundles.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,11 +213,85 @@ pub struct HttpRevocationFetcher {
     trust_anchors_der: Vec<Vec<u8>>,
     /// Maximum number of concurrent HTTP/HTTPS CDP CRL downloads.
     max_concurrency: usize,
+    /// Allowlist explícita de hosts/domínios homologados para fetch dinâmico de CRL/OCSP.
+    allowed_revocation_hosts: BTreeSet<String>,
+    /// Permite loopback (`127.0.0.0/8`, `::1`, `localhost`) apenas em suítes de teste locais.
+    allow_loopback_for_tests: bool,
+}
+
+fn normalize_allowed_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&trimmed);
+    let normalized = unbracketed.trim_end_matches('.');
+    if normalized.is_empty()
+        || normalized.contains(char::is_whitespace)
+        || normalized.contains('/')
+        || normalized.contains('@')
+    {
+        return None;
+    }
+    if let Some(suffix) = normalized.strip_prefix("*.") {
+        if suffix.is_empty() || suffix.contains('*') || suffix.starts_with('.') {
+            return None;
+        }
+        return Some(format!("*.{suffix}"));
+    }
+    if normalized.contains('*') {
+        return None;
+    }
+    Some(normalized.to_string())
+}
+
+async fn read_revocation_body_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+    url: &str,
+) -> Result<Vec<u8>, CustodyError> {
+    if resp.status().is_redirection() {
+        return Err(CustodyError::Revocation(format!(
+            "{label} {url} rejected HTTP redirect {}",
+            resp.status()
+        )));
+    }
+    if !resp.status().is_success() {
+        return Err(CustodyError::Revocation(format!(
+            "{label} {url} returned HTTP {}",
+            resp.status()
+        )));
+    }
+    if let Some(content_len) = resp.content_length() {
+        if content_len > max_bytes as u64 {
+            return Err(CustodyError::Revocation(format!(
+                "{label} {url} Content-Length {content_len} exceeds limit of {max_bytes} bytes"
+            )));
+        }
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| CustodyError::Revocation(format!("{label} body read {url} failed: {e}")))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(CustodyError::Revocation(format!(
+                "{label} {url} response body exceeds limit of {max_bytes} bytes"
+            )));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 impl HttpRevocationFetcher {
     pub fn new(timeout: Duration, require_collateral: bool) -> Result<Self, CustodyError> {
+        let connect_timeout = DEFAULT_REVOCATION_CONNECT_TIMEOUT.min(timeout);
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(connect_timeout)
             .timeout(timeout)
             .build()
             .map_err(|e| CustodyError::Revocation(format!("failed to build HTTP client: {e}")))?;
@@ -97,7 +300,54 @@ impl HttpRevocationFetcher {
             require_collateral,
             trust_anchors_der: Vec::new(),
             max_concurrency: DEFAULT_MAX_CONCURRENT_CRL_FETCHES,
+            allowed_revocation_hosts: BTreeSet::new(),
+            allow_loopback_for_tests: false,
         })
+    }
+
+    /// Configura a allowlist explícita de domínios/hosts homologados para fetch dinâmico de CRL/OCSP.
+    pub fn with_allowed_revocation_hosts<I, S>(mut self, hosts: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.allowed_revocation_hosts = hosts
+            .into_iter()
+            .filter_map(|h| normalize_allowed_host(&h.into()))
+            .collect();
+        self
+    }
+
+    fn is_host_allowed(&self, host: &str) -> bool {
+        if self.allowed_revocation_hosts.is_empty() {
+            return false;
+        }
+        let Some(normalized) = normalize_allowed_host(host) else {
+            return false;
+        };
+        if self.allowed_revocation_hosts.contains(&normalized) {
+            return true;
+        }
+        self.allowed_revocation_hosts.iter().any(|pattern| {
+            pattern.strip_prefix("*.").is_some_and(|suffix| {
+                normalized.len() > suffix.len() + 1
+                    && normalized.ends_with(suffix)
+                    && normalized.as_bytes()[normalized.len() - suffix.len() - 1] == b'.'
+            })
+        })
+    }
+
+    fn validate_revocation_url(&self, raw: &str) -> Result<String, CustodyError> {
+        let parsed = validate_revocation_url(raw, self.allow_loopback_for_tests)?;
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| CustodyError::Revocation("URL de revogação sem host".into()))?;
+        if !self.is_host_allowed(host) {
+            return Err(CustodyError::Revocation(format!(
+                "revocation URL host '{host}' is not in allowed_revocation_hosts"
+            )));
+        }
+        Ok(parsed.to_string())
     }
 
     pub fn with_trust_anchors(mut self, trust_anchors_der: Vec<Vec<u8>>) -> Self {
@@ -114,6 +364,12 @@ impl HttpRevocationFetcher {
     /// Configura o limite máximo de downloads concorrentes de CRLs via CDP (mínimo 1).
     pub fn with_max_concurrent_fetches(self, max_concurrent_fetches: usize) -> Self {
         self.with_max_concurrency(max_concurrent_fetches)
+    }
+
+    /// Habilita explicitamente endereços de loopback para testes locais de integração.
+    pub fn with_allow_loopback_for_tests(mut self, allow: bool) -> Self {
+        self.allow_loopback_for_tests = allow;
+        self
     }
 }
 
@@ -135,14 +391,12 @@ impl RevocationFetcher for HttpRevocationFetcher {
         let mut ocsp_requests = BTreeSet::new();
         for cert_der in &certs {
             for url in extract_crl_distribution_points(cert_der) {
-                if url.starts_with("http://") || url.starts_with("https://") {
-                    cdp_urls.insert(url);
-                }
+                cdp_urls.insert(self.validate_revocation_url(&url)?);
             }
-            let cert_ocsp_urls: Vec<String> = extract_ocsp_urls(cert_der)
-                .into_iter()
-                .filter(|url| url.starts_with("http://") || url.starts_with("https://"))
-                .collect();
+            let mut cert_ocsp_urls = Vec::new();
+            for url in extract_ocsp_urls(cert_der) {
+                cert_ocsp_urls.push(self.validate_revocation_url(&url)?);
+            }
             if !cert_ocsp_urls.is_empty() {
                 let issuer_der =
                     find_issuer_cert_der(cert_der, &all_candidates).ok_or_else(|| {
@@ -189,15 +443,9 @@ impl RevocationFetcher for HttpRevocationFetcher {
                     client.get(&url).send().await.map_err(|e| {
                         CustodyError::Revocation(format!("CRL GET {url} failed: {e}"))
                     })?;
-                if !resp.status().is_success() {
-                    return Err(CustodyError::Revocation(format!(
-                        "CRL GET {url} returned HTTP {}",
-                        resp.status()
-                    )));
-                }
-                let bytes = resp.bytes().await.map_err(|e| {
-                    CustodyError::Revocation(format!("CRL body read {url} failed: {e}"))
-                })?;
+                let bytes =
+                    read_revocation_body_bounded(resp, MAX_CRL_RESPONSE_BYTES, "CRL GET", &url)
+                        .await?;
                 let der = normalize_crl_der(&bytes)?;
                 Ok::<_, CustodyError>(RevocationFetchItem::Crl {
                     idx,
@@ -223,15 +471,9 @@ impl RevocationFetcher for HttpRevocationFetcher {
                     .map_err(|e| {
                         CustodyError::Revocation(format!("OCSP POST {url} failed: {e}"))
                     })?;
-                if !resp.status().is_success() {
-                    return Err(CustodyError::Revocation(format!(
-                        "OCSP POST {url} returned HTTP {}",
-                        resp.status()
-                    )));
-                }
-                let bytes = resp.bytes().await.map_err(|e| {
-                    CustodyError::Revocation(format!("OCSP body read {url} failed: {e}"))
-                })?;
+                let bytes =
+                    read_revocation_body_bounded(resp, MAX_OCSP_RESPONSE_BYTES, "OCSP POST", &url)
+                        .await?;
                 if bytes.first() != Some(&0x30) {
                     return Err(CustodyError::Revocation(format!(
                         "OCSP POST {url} returned non-DER response body"
@@ -472,6 +714,8 @@ mod tests {
         // 3 bounded waves with max_concurrency=2 should finish well under 600ms.
         let fetcher = HttpRevocationFetcher::new(Duration::from_secs(5), true)
             .unwrap()
+            .with_allow_loopback_for_tests(true)
+            .with_allowed_revocation_hosts(["127.0.0.1"])
             .with_max_concurrency(2);
 
         let started = Instant::now();
@@ -584,7 +828,10 @@ mod tests {
         )
         .unwrap();
 
-        let fetcher = HttpRevocationFetcher::new(Duration::from_secs(5), true).unwrap();
+        let fetcher = HttpRevocationFetcher::new(Duration::from_secs(5), true)
+            .unwrap()
+            .with_allow_loopback_for_tests(true)
+            .with_allowed_revocation_hosts(["127.0.0.1"]);
         let err = fetcher
             .fetch_for_cms_token(&token_der)
             .await
@@ -670,6 +917,8 @@ mod tests {
 
         let fetcher = HttpRevocationFetcher::new(Duration::from_secs(5), true)
             .unwrap()
+            .with_allow_loopback_for_tests(true)
+            .with_allowed_revocation_hosts(["127.0.0.1"])
             .with_trust_anchors(vec![root_cert_der.clone()]);
         let collateral = fetcher.fetch_for_cms_token(&token_der).await.unwrap();
         assert!(collateral.crls_der_b64.is_empty());
@@ -684,7 +933,10 @@ mod tests {
             .expect("captured OCSP response must verify offline");
 
         // Without trust anchors and without issuer in CMS certs, AIA OCSP URL must fail closed.
-        let fetcher_no_issuer = HttpRevocationFetcher::new(Duration::from_secs(5), true).unwrap();
+        let fetcher_no_issuer = HttpRevocationFetcher::new(Duration::from_secs(5), true)
+            .unwrap()
+            .with_allow_loopback_for_tests(true)
+            .with_allowed_revocation_hosts(["127.0.0.1"]);
         let err = fetcher_no_issuer
             .fetch_for_cms_token(&token_der)
             .await
@@ -734,7 +986,10 @@ mod tests {
         )
         .unwrap();
 
-        let fetcher = HttpRevocationFetcher::new(Duration::from_secs(5), true).unwrap();
+        let fetcher = HttpRevocationFetcher::new(Duration::from_secs(5), true)
+            .unwrap()
+            .with_allow_loopback_for_tests(true)
+            .with_allowed_revocation_hosts(["127.0.0.1"]);
         let err = fetcher
             .fetch_for_cms_token(&token_der)
             .await
@@ -789,7 +1044,10 @@ mod tests {
         )
         .unwrap();
 
-        let fetcher = HttpRevocationFetcher::new(Duration::from_secs(5), true).unwrap();
+        let fetcher = HttpRevocationFetcher::new(Duration::from_secs(5), true)
+            .unwrap()
+            .with_allow_loopback_for_tests(true)
+            .with_allowed_revocation_hosts(["127.0.0.1"]);
         let err = fetcher
             .fetch_for_cms_token(&token_der)
             .await
@@ -800,5 +1058,257 @@ mod tests {
         );
 
         server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn rejects_crl_and_ocsp_when_allowlist_is_empty_or_host_not_allowed() {
+        let root_seed = [0x81u8; 32];
+        let leaf_seed = [0x82u8; 32];
+        let not_before = 1_760_000_000u64;
+        let not_after = 1_800_000_000u64;
+        let gen_time = 1_770_000_000u64;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_crl = Arc::clone(&hits);
+        let hits_ocsp = Arc::clone(&hits);
+        let router = Router::new()
+            .route(
+                "/blocked.crl",
+                get(move || {
+                    let c = Arc::clone(&hits_crl);
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        (StatusCode::OK, vec![0x30u8; 32])
+                    }
+                }),
+            )
+            .route(
+                "/blocked.ocsp",
+                post(move || {
+                    let c = Arc::clone(&hits_ocsp);
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        (StatusCode::OK, vec![0x30u8; 32])
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let crl_url = format!("http://127.0.0.1:{}/blocked.crl", addr.port());
+        let ocsp_url = format!("http://127.0.0.1:{}/blocked.ocsp", addr.port());
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let (root_cert_der, leaf_cert_der) = build_p256_tsa_chain_with_cdp_and_ocsp_from_seeds(
+            &root_seed,
+            &leaf_seed,
+            not_before,
+            not_after,
+            Some(&crl_url),
+            Some(&ocsp_url),
+        )
+        .unwrap();
+        let token_der = build_rfc3161_cms_token_from_seed(
+            &[0x94u8; 32],
+            104,
+            gen_time,
+            &leaf_seed,
+            &[leaf_cert_der, root_cert_der],
+        )
+        .unwrap();
+
+        // 1. Allowlist vazia deve falhar fechado sem disparar requisição HTTP.
+        let empty_fetcher = HttpRevocationFetcher::new(Duration::from_secs(5), true).unwrap();
+        let err = empty_fetcher
+            .fetch_for_cms_token(&token_der)
+            .await
+            .expect_err("allowlist vazia deve rejeitar fetch dinâmico de CRL/OCSP");
+        assert!(matches!(err, CustodyError::Revocation(_)));
+
+        // 2. Allowlist com outro domínio homologado deve rejeitar 127.0.0.1 sem disparar requisição.
+        let other_host_fetcher = HttpRevocationFetcher::new(Duration::from_secs(5), true)
+            .unwrap()
+            .with_allowed_revocation_hosts(["crl.icpbrasil.gov.br"]);
+        let err = other_host_fetcher
+            .fetch_for_cms_token(&token_der)
+            .await
+            .expect_err("host fora da allowlist deve ser rejeitado fail-closed");
+        assert!(matches!(err, CustodyError::Revocation(_)));
+
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "nenhuma requisição HTTP pode ser enviada para host fora da allowlist"
+        );
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn rejects_http_redirect_and_oversized_revocation_bodies() {
+        let root_seed = [0x83u8; 32];
+        let leaf_seed = [0x84u8; 32];
+        let not_before = 1_760_000_000u64;
+        let not_after = 1_800_000_000u64;
+        let gen_time = 1_770_000_000u64;
+
+        let (root_cert_der, _) = build_p256_tsa_chain_with_cdp_from_seeds(
+            &root_seed, &leaf_seed, not_before, not_after, None,
+        )
+        .unwrap();
+        let valid_crl = build_p256_crl_der(
+            &root_cert_der,
+            &root_seed,
+            gen_time - 60,
+            gen_time + 86_400,
+            &[],
+        )
+        .unwrap();
+
+        let redirect_target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_srv = Arc::clone(&redirect_target_hits);
+        let valid_crl_srv = valid_crl.clone();
+
+        let router = Router::new()
+            .route(
+                "/redirect.crl",
+                get(|| async {
+                    (
+                        StatusCode::FOUND,
+                        [(header::LOCATION, "/secret-target.crl")],
+                        "",
+                    )
+                }),
+            )
+            .route(
+                "/secret-target.crl",
+                get(move || {
+                    let hits = Arc::clone(&target_hits_srv);
+                    let bytes = valid_crl_srv.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        ([(header::CONTENT_TYPE, "application/pkix-crl")], bytes)
+                    }
+                }),
+            )
+            .route(
+                "/oversized.ocsp",
+                post(|| async {
+                    let mut body = vec![0x30u8; MAX_OCSP_RESPONSE_BYTES + 1];
+                    body[0] = 0x30;
+                    ([(header::CONTENT_TYPE, "application/ocsp-response")], body)
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let redirect_url = format!("http://127.0.0.1:{}/redirect.crl", addr.port());
+        let oversized_ocsp_url = format!("http://127.0.0.1:{}/oversized.ocsp", addr.port());
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let fetcher = HttpRevocationFetcher::new(Duration::from_secs(5), true)
+            .unwrap()
+            .with_allow_loopback_for_tests(true)
+            .with_allowed_revocation_hosts(["127.0.0.1"]);
+
+        // 1. Redirecionamento 302 deve ser rejeitado (Policy::none()) sem seguir para o destino.
+        let (root_r, leaf_r) = build_p256_tsa_chain_with_cdp_from_seeds(
+            &root_seed,
+            &[0x85u8; 32],
+            not_before,
+            not_after,
+            Some(&redirect_url),
+        )
+        .unwrap();
+        let token_redirect = build_rfc3161_cms_token_from_seed(
+            &[0x95u8; 32],
+            105,
+            gen_time,
+            &[0x85u8; 32],
+            &[leaf_r, root_r],
+        )
+        .unwrap();
+        let redirect_err = fetcher
+            .fetch_for_cms_token(&token_redirect)
+            .await
+            .expect_err("Policy::none() deve rejeitar redirecionamento HTTP 302 em CRL");
+        assert!(matches!(redirect_err, CustodyError::Revocation(_)));
+        assert_eq!(
+            redirect_target_hits.load(Ordering::SeqCst),
+            0,
+            "Policy::none() não pode seguir redirecionamento para /secret-target.crl"
+        );
+
+        // 2. Resposta OCSP acima de MAX_OCSP_RESPONSE_BYTES deve ser rejeitada por leitura limitada.
+        let (root_o, leaf_o) = build_p256_tsa_chain_with_cdp_and_ocsp_from_seeds(
+            &root_seed,
+            &[0x86u8; 32],
+            not_before,
+            not_after,
+            None,
+            Some(&oversized_ocsp_url),
+        )
+        .unwrap();
+        let token_oversized = build_rfc3161_cms_token_from_seed(
+            &[0x96u8; 32],
+            106,
+            gen_time,
+            &[0x86u8; 32],
+            &[leaf_o, root_o],
+        )
+        .unwrap();
+        let oversized_err = fetcher
+            .fetch_for_cms_token(&token_oversized)
+            .await
+            .expect_err("resposta OCSP acima de MAX_OCSP_RESPONSE_BYTES deve falhar fechado");
+        assert!(matches!(oversized_err, CustodyError::Revocation(_)));
+
+        server_handle.abort();
+    }
+
+    #[test]
+    fn validate_revocation_url_enforces_scheme_userinfo_metadata_and_wildcard_allowlist() {
+        let fetcher = HttpRevocationFetcher::new(Duration::from_secs(5), true)
+            .unwrap()
+            .with_allowed_revocation_hosts([
+                "crl.icpbrasil.gov.br",
+                "*.ca.example.com",
+                "169.254.169.254",
+                "*",
+            ]);
+
+        assert!(fetcher
+            .validate_revocation_url("http://crl.icpbrasil.gov.br/ca.crl")
+            .is_ok());
+        assert!(fetcher
+            .validate_revocation_url("https://ocsp.ca.example.com/status")
+            .is_ok());
+
+        // Subdomínio curinga não deve aceitar domínio raiz nem sufixo enganoso.
+        assert!(fetcher
+            .validate_revocation_url("https://ca.example.com/status")
+            .is_err());
+        assert!(fetcher
+            .validate_revocation_url("https://evilca.example.com/status")
+            .is_err());
+
+        // Esquema inválido, credenciais userinfo e IP de metadata devem falhar fechado.
+        assert!(fetcher
+            .validate_revocation_url("file:///etc/passwd")
+            .is_err());
+        assert!(fetcher
+            .validate_revocation_url("https://user:pass@crl.icpbrasil.gov.br/ca.crl")
+            .is_err());
+        assert!(fetcher
+            .validate_revocation_url("http://169.254.169.254/latest/meta-data/")
+            .is_err());
+        assert!(fetcher
+            .validate_revocation_url("http://[fe80::1]/ca.crl")
+            .is_err());
+        assert!(fetcher
+            .validate_revocation_url("http://attacker.invalid/ca.crl")
+            .is_err());
     }
 }

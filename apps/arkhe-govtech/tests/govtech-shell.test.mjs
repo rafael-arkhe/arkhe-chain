@@ -1,11 +1,23 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
+import { registerHooks } from 'node:module';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { triggerBlobDownload } from '@arkhe/offline-web-policy/blob-download';
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === './client' && context.parentURL?.endsWith('/use-clipboard-copy.ts')) {
+      return nextResolve('./client.ts', context);
+    }
+    return nextResolve(specifier, context);
+  },
+});
 import {
   DEFAULT_GOVTECH_FILTER_ALL,
   DEFAULT_GOVTECH_TAB,
+  DEFAULT_GOV_BLOB_REVOKE_DELAY_MS,
   GOV_MAX_BUNDLE_BYTES,
   GOV_MAX_PEM_BYTES,
   GOV_MAX_SOURCE_BYTES,
@@ -15,11 +27,13 @@ import {
   buildGovTechUrl,
   filterGovEvidenceEvents,
   formatGovEvidenceCsv,
+  hasGovCaseDraftContent,
   parseGovTechQueryState,
   parseGovTechTab,
   readGovSigningPem,
   readGovSourceDigest,
   readGovVerifyBundle,
+  triggerGovBlobDownload,
 } from '../lib/govtech-tabs.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -233,8 +247,9 @@ test('test_govtech_shell_restores_case_and_filters_from_url', () => {
   assert.match(appSrc, /router\.push\(nextUrl,\s*\{\s*scroll:\s*false\s*\}\)/);
   assert.match(appSrc, /missingCaseNotice/);
   assert.match(appSrc, /Copiar link do processo/);
-  assert.match(appSrc, /navigator\.clipboard\.writeText/);
-  assert.match(appSrc, /role="status" aria-live="polite" aria-atomic="true">\{linkStatus\}/);
+  assert.match(appSrc, /useClipboardCopy/);
+  assert.doesNotMatch(appSrc, /navigator\.clipboard\.writeText/);
+  assert.match(appSrc, /\{\.\.\.linkLiveRegionProps\}>\{linkStatus\}/);
 });
 
 test('exposes_aria_live_status_and_alert_regions_for_govtech_transitions', () => {
@@ -299,7 +314,8 @@ test('exposes_aria_live_status_and_alert_regions_for_govtech_transitions', () =>
   );
 });
 
-test('gov_copy_code_announces_clipboard_failure_and_resets_state', () => {
+test('gov_copy_code_announces_clipboard_failure_and_resets_state', async () => {
+  const { createClipboardCopyController } = await import('../../arkhe-intra/lib/use-clipboard-copy.ts');
   const operationsSrc = readFileSync(resolve(root, 'components/govtech-operations.tsx'), 'utf8');
   const start = operationsSrc.indexOf('export function GovCopyCode');
   const end = operationsSrc.indexOf('export function GovDialog');
@@ -307,30 +323,36 @@ test('gov_copy_code_announces_clipboard_failure_and_resets_state', () => {
 
   const govCopyCodeSrc = operationsSrc.slice(start, end);
 
+  // 1. Contrato no consumidor: GovCopyCode consome useClipboardCopy sem timers ou refs manuais
+  assert.match(
+    operationsSrc,
+    /import\s*\{[^}]*\buseClipboardCopy\b[^}]*\}\s*from\s*['"]@intra\/lib\/use-clipboard-copy['"]/,
+    'govtech-operations.tsx deve importar useClipboardCopy de @intra/lib/use-clipboard-copy',
+  );
+  assert.match(
+    govCopyCodeSrc,
+    /\buseClipboardCopy\s*\(/,
+    'GovCopyCode deve consumir useClipboardCopy',
+  );
   assert.doesNotMatch(
     govCopyCodeSrc,
-    /useState\(\s*false\s*\)/,
-    'GovCopyCode must replace boolean useState(false) with explicit tri-state status',
+    /useState\s*[<(]/,
+    'GovCopyCode não deve gerenciar estado manual via useState',
   );
   assert.doesNotMatch(
     govCopyCodeSrc,
-    /catch\s*\{\s*setCopied\(\s*false\s*\)\s*;?\s*\}/,
-    'GovCopyCode must not silently swallow clipboard errors with catch { setCopied(false); }',
+    /timerRef|mountedRef/,
+    'GovCopyCode não deve manter timerRef ou mountedRef manuais',
   );
-  assert.match(
+  assert.doesNotMatch(
     govCopyCodeSrc,
-    /useState<'idle'\s*\|\s*'copied'\s*\|\s*'error'>\(\s*'idle'\s*\)/,
-    'GovCopyCode must manage status as idle | copied | error',
+    /\bsetTimeout\s*\(|\bclearTimeout\s*\(/,
+    'GovCopyCode não deve agendar ou limpar timers manuais',
   );
-  assert.match(
+  assert.doesNotMatch(
     govCopyCodeSrc,
-    /navigator\.clipboard\?\.writeText/,
-    'GovCopyCode must guard against missing navigator.clipboard.writeText',
-  );
-  assert.match(
-    govCopyCodeSrc,
-    /catch[\s\S]*setStatus\(\s*'error'\s*\)/,
-    'GovCopyCode must transition to error status when clipboard copy fails',
+    /navigator\.clipboard/,
+    'GovCopyCode não deve chamar navigator.clipboard diretamente',
   );
   assert.match(
     govCopyCodeSrc,
@@ -347,21 +369,32 @@ test('gov_copy_code_announces_clipboard_failure_and_resets_state', () => {
     /<span aria-live="polite">[\s\S]*'Copiado'[\s\S]*'Falha ao copiar'[\s\S]*<\/span>/,
     'GovCopyCode live region must announce both Copiado and Falha ao copiar',
   );
-  assert.match(
-    govCopyCodeSrc,
-    /timerRef\s*=\s*useRef/,
-    'GovCopyCode must track the reset timer in timerRef',
-  );
-  assert.match(
-    govCopyCodeSrc,
-    /setTimeout\([\s\S]*setStatus\(\s*'idle'\s*\)[\s\S]*2000\s*\)/,
-    'GovCopyCode must schedule an automatic 2000ms reset to idle',
-  );
-  assert.match(
-    govCopyCodeSrc,
-    /useEffect\([\s\S]*return\s*\(\)\s*=>[\s\S]*clearTimeout\(\s*timerRef\.current\s*\)/,
-    'GovCopyCode must clear pending reset timers in useEffect unmount cleanup',
-  );
+  // 2. Comportamento via createClipboardCopyController: sucesso, falha e cleanup no dispose()
+  const okController = createClipboardCopyController({
+    getOptions: () => ({
+      resetDelayMs: 25,
+      copiedAnnouncement: 'Hash do evento copiado',
+      errorAnnouncement: 'Falha ao copiar Hash do evento',
+      clipboard: { writeText: async () => {} },
+    }),
+  });
+  assert.equal(await okController.copy('sha256:abc'), true);
+  assert.equal(okController.getState().status, 'copied');
+  await new Promise(resolve => setTimeout(resolve, 45));
+  assert.equal(okController.getState().status, 'idle');
+  okController.dispose();
+
+  const errController = createClipboardCopyController({
+    getOptions: () => ({
+      resetDelayMs: 25,
+      copiedAnnouncement: 'Hash do evento copiado',
+      errorAnnouncement: 'Falha ao copiar Hash do evento',
+      clipboard: undefined,
+    }),
+  });
+  assert.equal(await errController.copy('sha256:abc'), false);
+  assert.equal(errController.getState().status, 'error');
+  errController.dispose();
 });
 
 test('test_govtech_verify_file_input_resets_value_and_clears_stale_banners', () => {
@@ -958,6 +991,478 @@ test('test_govtech_forms_disable_fields_while_busy', () => {
     /<input[^>]*value=\{checkpoint\}[^>]*disabled=\{busy\}[^>]*onChange=/,
     'Aba verify deve aplicar disabled={busy} no <input value={checkpoint}>',
   );
+
+  // 4. GovPilotScreen modal em components/govtech-operations.tsx: 5 controles internos e rótulo de loading
+  const opsSrc = readFileSync(resolve(root, 'components/govtech-operations.tsx'), 'utf8');
+  const pilotStart = opsSrc.indexOf('export function GovPilotScreen');
+  const inspectStart = opsSrc.indexOf('export function GovInspect');
+  assert.ok(
+    pilotStart !== -1 && inspectStart > pilotStart,
+    'GovPilotScreen deve existir antes de GovInspect em components/govtech-operations.tsx',
+  );
+  const pilotScreenSrc = opsSrc.slice(pilotStart, inspectStart);
+
+  assert.match(
+    pilotScreenSrc,
+    /<input[^<]*value=\{draft\.owner\}[^<]*disabled=\{busy\}[^<]*\/>/,
+    'GovPilotScreen deve aplicar disabled={busy} no input draft.owner',
+  );
+  assert.match(
+    pilotScreenSrc,
+    /<input[^<]*type="date"[^<]*value=\{draft\.targetDate\}[^<]*disabled=\{busy\}[^<]*\/>/,
+    'GovPilotScreen deve aplicar disabled={busy} no input draft.targetDate',
+  );
+  assert.match(
+    pilotScreenSrc,
+    /<select[^<]*value=\{c\.state\}[^<]*disabled=\{busy\}[^<]*>/,
+    'GovPilotScreen deve aplicar disabled={busy} no select c.state',
+  );
+  assert.match(
+    pilotScreenSrc,
+    /<textarea[^<]*value=\{c\.evidence\}[^<]*disabled=\{busy\}[^<]*\/>/,
+    'GovPilotScreen deve aplicar disabled={busy} no textarea c.evidence',
+  );
+  assert.match(
+    pilotScreenSrc,
+    /<textarea[^<]*value=\{draft\.notes\}[^<]*disabled=\{busy\}[^<]*\/>/,
+    'GovPilotScreen deve aplicar disabled={busy} no textarea draft.notes',
+  );
+  assert.match(
+    pilotScreenSrc,
+    /<button[^<]*className="gov-primary"[^<]*disabled=\{busy\}[^<]*>\{busy \? 'Salvando…' : 'Salvar plano versionado'\}/,
+    'GovPilotScreen deve exibir rótulo de carregamento "Salvando…" no botão Salvar enquanto busy',
+  );
+
+  // 5. Handler save do GovPilotScreen em components/govtech-app.tsx deve limpar banners obsoletos de error/success
+  const pilotTabMatch = appSrc.match(/tab === 'pilot' && <GovPilotScreen[\s\S]*?\/>\}/);
+  assert.ok(pilotTabMatch, "Aba 'pilot' com GovPilotScreen deve existir em components/govtech-app.tsx");
+  assert.match(
+    pilotTabMatch[0],
+    /setBusy\(true\);\s*setError\(''\);\s*setSuccess\(''\);[\s\S]*?await api\('govtech\/pilot',\s*plan\)/,
+    'GovPilotScreen save deve limpar error e success antes de chamar api("govtech/pilot", plan)',
+  );
 });
 
+test('GovTech usa triggerBlobDownload compartilhado com revogação assíncrona e sem vazamento de <a> órfãos', () => {
+  const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
+  assert.match(
+    appSrc,
+    /from\s+['"]@arkhe\/offline-web-policy\/blob-download['"]/,
+    'components/govtech-app.tsx deve importar triggerBlobDownload do pacote compartilhado',
+  );
+  assert.doesNotMatch(
+    appSrc,
+    /URL\.createObjectURL\(/,
+    'components/govtech-app.tsx não deve manter blocos inline de URL.createObjectURL',
+  );
+  assert.doesNotMatch(
+    appSrc,
+    /URL\.revokeObjectURL\(/,
+    'components/govtech-app.tsx não deve revogar Object URL inline de forma síncrona',
+  );
+
+  const attachedAnchors = new Set();
+  const revoked = [];
+  const timers = [];
+  let seq = 0;
+
+  const mockEnv = {
+    Blob: class MockBlob {
+      constructor(parts, opts) {
+        this.parts = parts;
+        this.opts = opts;
+      }
+    },
+    URL: {
+      createObjectURL() {
+        seq += 1;
+        return `blob:govtech-${seq}`;
+      },
+      revokeObjectURL(url) {
+        revoked.push(url);
+      },
+    },
+    document: {
+      body: {
+        appendChild(node) {
+          attachedAnchors.add(node);
+          return node;
+        },
+        removeChild(node) {
+          attachedAnchors.delete(node);
+          return node;
+        },
+      },
+      createElement() {
+        const anchor = {
+          href: '',
+          download: '',
+          style: {},
+          click() {},
+          remove() {
+            attachedAnchors.delete(anchor);
+          },
+        };
+        return anchor;
+      },
+    },
+    setTimeout(callback, delayMs) {
+      timers.push({ callback, delayMs });
+      return { unref() {} };
+    },
+  };
+
+  assert.equal(triggerBlobDownload('{"id":"c1"}', 'application/json', 'arkhe-govtech-c1.json', mockEnv), true);
+  assert.equal(triggerBlobDownload('id,action\n1,create', 'text/csv;charset=utf-8', 'arkhe-govtech-evidencias.csv', mockEnv), true);
+  assert.equal(triggerBlobDownload('ssr', 'text/plain', 'ssr.txt', {}), false);
+
+  assert.equal(attachedAnchors.size, 0, 'chamadas repetidas não devem deixar elementos <a> órfãos');
+  assert.deepEqual(revoked, [], 'URL.revokeObjectURL só deve ocorrer após o timer de download');
+  assert.equal(timers.length, 2);
+  for (const timer of timers) {
+    assert.ok(timer.delayMs > 0);
+    timer.callback();
+  }
+  assert.deepEqual(revoked, ['blob:govtech-1', 'blob:govtech-2']);
+});
+
+test('govtech-app usa useClipboardCopy com transição idle -> error na falha e sem warnings pós-desmontagem', async () => {
+  const {
+    CLIPBOARD_COPY_LIVE_REGION_PROPS,
+    createClipboardCopyController,
+  } = await import('../../arkhe-intra/lib/use-clipboard-copy.ts');
+  const {
+    CLIPBOARD_UNAVAILABLE_ERROR,
+    CLIPBOARD_WRITE_ERROR,
+    copyTextToClipboard,
+  } = await import('../../arkhe-intra/lib/client.ts');
+
+  assert.deepEqual(CLIPBOARD_COPY_LIVE_REGION_PROPS, {
+    role: 'status',
+    'aria-live': 'polite',
+    'aria-atomic': 'true',
+  });
+
+  // 0. Helper canônico copyTextToClipboard trata navigator.clipboard = undefined e writeText rejeitado
+  const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  try {
+    Object.defineProperty(globalThis, 'navigator', {
+      value: { clipboard: undefined },
+      configurable: true,
+    });
+    assert.deepEqual(await copyTextToClipboard('/?tab=cases&case=case-1'), {
+      ok: false,
+      error: CLIPBOARD_UNAVAILABLE_ERROR,
+    });
+
+    Object.defineProperty(globalThis, 'navigator', {
+      value: {
+        clipboard: {
+          async writeText() {
+            throw new Error('NotAllowedError');
+          },
+        },
+      },
+      configurable: true,
+    });
+    assert.deepEqual(await copyTextToClipboard('/?tab=cases&case=case-1'), {
+      ok: false,
+      error: CLIPBOARD_WRITE_ERROR,
+    });
+  } finally {
+    if (originalNavigator) {
+      Object.defineProperty(globalThis, 'navigator', originalNavigator);
+    } else {
+      delete globalThis.navigator;
+    }
+  }
+
+  // 1. Transição idle -> error quando navigator.clipboard falha ao copiar link do processo
+  const controller = createClipboardCopyController({
+    getOptions: () => ({
+      resetDelayMs: 30,
+      copiedAnnouncement: 'Link do processo copiado.',
+      errorAnnouncement: 'Não foi possível copiar o link do processo.',
+      clipboard: {
+        writeText: async () => {
+          throw new Error('Clipboard bloqueado');
+        },
+      },
+    }),
+  });
+
+  assert.equal(controller.getState().status, 'idle');
+  assert.equal(await controller.copy('https://govtech.local/?tab=cases&case=case-1'), false);
+  assert.equal(controller.getState().status, 'error');
+  assert.equal(
+    controller.getState().announcement,
+    'Não foi possível copiar o link do processo.',
+  );
+
+  // reset({ clearAnnouncement: true }) limpa status e anúncio ao trocar de processo/aba
+  controller.reset({ clearAnnouncement: true });
+  assert.deepEqual(controller.getState(), { status: 'idle', announcement: '' });
+  controller.dispose();
+
+  // 2. Ausência de updates e warnings pós-desmontagem
+  const warnings = [];
+  const originalWarn = console.warn;
+  const originalError = console.error;
+  console.warn = (...args) => warnings.push(args.join(' '));
+  console.error = (...args) => warnings.push(args.join(' '));
+
+  try {
+    let rejectPending;
+    const pendingPromise = new Promise((_, reject) => {
+      rejectPending = reject;
+    });
+    let postUnmountUpdates = 0;
+    let disposed = false;
+
+    const unmountController = createClipboardCopyController({
+      getOptions: () => ({
+        resetDelayMs: 25,
+        copiedAnnouncement: 'Link do processo copiado.',
+        errorAnnouncement: 'Não foi possível copiar o link do processo.',
+        clipboard: {
+          writeText: () => pendingPromise,
+        },
+      }),
+      onStateChange: () => {
+        if (disposed) postUnmountUpdates += 1;
+      },
+    });
+
+    const copyTask = unmountController.copy('https://govtech.local/?tab=cases&case=case-2');
+    disposed = true;
+    unmountController.dispose();
+
+    rejectPending(new Error('Falha tardia'));
+    assert.equal(await copyTask, false);
+    await new Promise(resolve => setTimeout(resolve, 50));
+
+    assert.equal(postUnmountUpdates, 0, 'govtech-app não deve atualizar estado após desmontagem');
+    assert.deepEqual(warnings, [], 'Não deve emitir warnings após desmontagem');
+  } finally {
+    console.warn = originalWarn;
+    console.error = originalError;
+  }
+
+  // 3. Verificação no consumidor components/govtech-app.tsx
+  const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
+  assert.match(
+    appSrc,
+    /import\s*\{[^}]*\buseClipboardCopy\b[^}]*\}\s*from\s*['"]@intra\/lib\/use-clipboard-copy['"]/,
+    'govtech-app.tsx deve importar useClipboardCopy de @intra/lib/use-clipboard-copy',
+  );
+  assert.doesNotMatch(
+    appSrc,
+    /navigator\.clipboard/,
+    'govtech-app.tsx não deve chamar navigator.clipboard diretamente',
+  );
+  assert.doesNotMatch(
+    appSrc,
+    /\[\s*linkStatus\s*,\s*setLinkStatus\s*\]\s*=\s*useState/,
+    'govtech-app.tsx não deve manter estado manual [linkStatus, setLinkStatus]',
+  );
+  assert.match(
+    appSrc,
+    /Link do processo copiado\./,
+    'govtech-app.tsx deve configurar copiedAnnouncement para o link do processo',
+  );
+  assert.match(
+    appSrc,
+    /Não foi possível copiar o link do processo\./,
+    'govtech-app.tsx deve configurar errorAnnouncement para o link do processo',
+  );
+});
+
+test('triggerGovBlobDownload delegates to shared helper and revokes object URL asynchronously after revokeDelayMs', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const created = [];
+  const revoked = [];
+  let appended = false;
+  let clicked = false;
+  let removed = false;
+
+  const mockEnv = {
+    URL: {
+      createObjectURL(blob) {
+        created.push(blob);
+        return `blob:gov-${created.length}`;
+      },
+      revokeObjectURL(url) {
+        revoked.push(url);
+      },
+    },
+    document: {
+      body: {
+        appendChild() {
+          appended = true;
+        },
+      },
+      createElement() {
+        return {
+          style: {},
+          click() {
+            clicked = true;
+          },
+          remove() {
+            removed = true;
+          },
+        };
+      },
+    },
+  };
+
+  const blob = new Blob(['seq,at\n'], { type: 'text/csv;charset=utf-8' });
+  const ok = triggerGovBlobDownload(blob, 'arkhe-govtech-evidencias.csv', { env: mockEnv });
+  assert.equal(ok, true);
+  assert.equal(appended, true);
+  assert.equal(clicked, true);
+  assert.equal(removed, true);
+  assert.equal(created.length, 1);
+  assert.deepEqual(revoked, [], 'URL.revokeObjectURL não deve ser chamado sincronamente');
+
+  t.mock.timers.tick(DEFAULT_GOV_BLOB_REVOKE_DELAY_MS - 1);
+  assert.deepEqual(revoked, [], 'URL.revokeObjectURL não deve ser chamado antes do atraso configurado');
+
+  t.mock.timers.tick(1);
+  assert.deepEqual(revoked, ['blob:gov-1'], 'URL.revokeObjectURL deve ser chamado 1 vez após 1000ms');
+
+  const opsSrc = readFileSync(resolve(root, 'components/govtech-operations.tsx'), 'utf8');
+  assert.match(opsSrc, /triggerGovBlobDownload\(/, 'components/govtech-operations.tsx deve usar triggerGovBlobDownload');
+  assert.doesNotMatch(
+    opsSrc,
+    /URL\.revokeObjectURL\(/,
+    'components/govtech-operations.tsx não deve conter URL.revokeObjectURL síncrono inline',
+  );
+});
+
+test('test_govtech_new_case_guards_unsaved_navigation', () => {
+  // 1. Contrato comportamental de hasGovCaseDraftContent
+  assert.equal(hasGovCaseDraftContent(undefined), false);
+  assert.equal(hasGovCaseDraftContent(null), false);
+  assert.equal(hasGovCaseDraftContent({}), false);
+  assert.equal(
+    hasGovCaseDraftContent({
+      title: '   ',
+      reference: '\t',
+      body: '\n ',
+      source: ' ',
+      items: [{ label: '', amount: '  ' }],
+      agency: 'semed',
+      initialAgency: 'semed',
+      kind: 'despesa',
+      initialKind: 'despesa',
+    }),
+    false,
+  );
+
+  assert.equal(hasGovCaseDraftContent({ title: 'Aquisição de insumos' }), true);
+  assert.equal(hasGovCaseDraftContent({ reference: 'PROC-2026/001' }), true);
+  assert.equal(hasGovCaseDraftContent({ body: 'Justificativa detalhada' }), true);
+  assert.equal(hasGovCaseDraftContent({ source: 'a'.repeat(64) }), true);
+  assert.equal(hasGovCaseDraftContent({ sourceDigest: 'b'.repeat(64) }), true);
+  assert.equal(hasGovCaseDraftContent({ items: [{ label: 'Item 1', amount: '' }] }), true);
+  assert.equal(hasGovCaseDraftContent({ items: [{ label: '', amount: '10,00' }] }), true);
+  assert.equal(
+    hasGovCaseDraftContent({ items: [{ label: '', amount: '' }, { label: '', amount: '' }] }),
+    true,
+  );
+  assert.equal(
+    hasGovCaseDraftContent({ agency: 'sesau', initialAgency: 'semed' }),
+    true,
+  );
+  assert.equal(
+    hasGovCaseDraftContent({ kind: 'licitacao', initialKind: 'despesa' }),
+    true,
+  );
+
+  // 2. Verificação de consumidor em components/govtech-forms.tsx
+  const formsSrc = readFileSync(resolve(root, 'components/govtech-forms.tsx'), 'utf8');
+  const newCaseStart = formsSrc.indexOf('export function GovNewCase');
+  const policyStart = formsSrc.indexOf('export function GovPolicy');
+  assert.ok(
+    newCaseStart !== -1 && policyStart > newCaseStart,
+    'GovNewCase deve existir antes de GovPolicy em components/govtech-forms.tsx',
+  );
+  const govNewCaseSrc = formsSrc.slice(newCaseStart, policyStart);
+
+  assert.match(
+    formsSrc,
+    /import\s*\{[^}]*\bhasGovCaseDraftContent\b[^}]*\}\s*from\s*['"]\.\.\/lib\/govtech-tabs['"]/,
+    'govtech-forms.tsx deve importar hasGovCaseDraftContent de ../lib/govtech-tabs',
+  );
+  assert.match(
+    govNewCaseSrc,
+    /hasGovCaseDraftContent\(/,
+    'GovNewCase deve calcular dirty usando hasGovCaseDraftContent',
+  );
+  assert.match(
+    govNewCaseSrc,
+    /onDirtyChange\?\.\(\s*dirty\s*\)/,
+    'GovNewCase deve notificar o componente pai via onDirtyChange(dirty)',
+  );
+  assert.match(
+    govNewCaseSrc,
+    /window\.addEventListener\(\s*['"]beforeunload['"]/,
+    'GovNewCase deve registrar listener beforeunload quando dirty',
+  );
+  assert.match(
+    govNewCaseSrc,
+    /window\.removeEventListener\(\s*['"]beforeunload['"]/,
+    'GovNewCase deve remover listener beforeunload na limpeza do efeito',
+  );
+  assert.match(
+    govNewCaseSrc,
+    /event\.preventDefault\(\)/,
+    'Listener beforeunload de GovNewCase deve chamar event.preventDefault()',
+  );
+  assert.doesNotMatch(
+    govNewCaseSrc,
+    /localStorage/,
+    'GovNewCase não deve persistir rascunho em localStorage',
+  );
+
+  // 3. Verificação de consumidor em components/govtech-app.tsx
+  const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
+  assert.match(
+    appSrc,
+    /\[\s*draftDirty\s*,\s*setDraftDirty\s*\]\s*=\s*useState\(\s*false\s*\)/,
+    'GovtechApp deve rastrear estado draftDirty do formulário GovNewCase',
+  );
+  assert.match(
+    appSrc,
+    /const guardNewCaseDiscard = [\s\S]*?if\s*\(\s*creating && draftDirty\s*\)[\s\S]*?setConfirmation\(\{[\s\S]*?Descartar rascunho não salvo\?/,
+    'GovtechApp deve confirmar descarte via GovConfirm (setConfirmation) quando creating && draftDirty',
+  );
+  const changeTabMatch = appSrc.match(/const changeTab = \([^)]*\) => \{[\s\S]*?\};/);
+  assert.ok(changeTabMatch, 'changeTab deve existir em components/govtech-app.tsx');
+  assert.match(
+    changeTabMatch[0],
+    /guardNewCaseDiscard\(/,
+    'changeTab deve usar guardNewCaseDiscard em vez de setCreating(false) direto',
+  );
+  assert.doesNotMatch(
+    changeTabMatch[0],
+    /setCreating\(\s*false\s*\)/,
+    'changeTab não deve chamar setCreating(false) diretamente sem guarda',
+  );
+  assert.match(
+    appSrc,
+    /<GovNewCase[^>]*onDirtyChange=\{setDraftDirty\}[^>]*cancel=\{\(\)\s*=>\s*guardNewCaseDiscard\(\)\}/,
+    'GovNewCase em GovtechApp deve receber onDirtyChange={setDraftDirty} e cancel guardado por guardNewCaseDiscard()',
+  );
+  assert.doesNotMatch(
+    appSrc,
+    /cancel=\{\(\)\s*=>\s*setCreating\(\s*false\s*\)\}/,
+    'GovNewCase em GovtechApp não deve passar cancel={() => setCreating(false)} direto',
+  );
+  assert.doesNotMatch(
+    appSrc,
+    /localStorage/,
+    'GovtechApp não deve persistir rascunho em localStorage',
+  );
+});
 

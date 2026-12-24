@@ -1,5 +1,6 @@
 'use client';
 import { useMemo, useState } from 'react';
+import { triggerBlobDownload } from '@arkhe/offline-web-policy/blob-download';
 import { CopyButton } from './copy-button';
 import { Notice } from './ui';
 import {
@@ -105,16 +106,11 @@ export function PixVerifier({ enterprise = false }: { enterprise?: boolean }) {
 
   function downloadResultJson() {
     if (!result || !formattedResult) return;
-    const blob = new Blob([`${formattedResult}\n`], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    try {
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = buildPixVerificationExportFilename(result);
-      link.click();
-    } finally {
-      URL.revokeObjectURL(url);
-    }
+    triggerBlobDownload(
+      `${formattedResult}\n`,
+      'application/json',
+      buildPixVerificationExportFilename(result),
+    );
   }
 
   const outcome = result ? classifyPixOutcome(result) : null;

@@ -15,11 +15,11 @@
 use arkhe_core::Digest32;
 use arkhe_gate::SafetyPlaneSinkExt;
 use arkhe_kernel::authorized_action_executor::{
-    journal_path_for_db, kill_switch_shm_path_for_db, sign_authorization_token, ActionProposal,
-    ActuatorDispatcher, AuthenticatedOperator, AuthorizedActionExecutor, BlockedCode,
-    Ed25519AuthorizationStore, ExecutionDecision, LatencyTelemetrySample, LoopbackMcuTransport,
-    McuSafetyPlaneClient, SafeActuatorCommand, SafetyLimits, SafetyPlane, SafetyRejection,
-    WatchdogStage,
+    canonical_joint_actuator_id, journal_path_for_db, kill_switch_shm_path_for_db,
+    sign_authorization_token, ActionProposal, ActuatorDispatcher, AuthenticatedOperator,
+    AuthorizedActionExecutor, BlockedCode, Ed25519AuthorizationStore, ExecutionDecision,
+    LatencyTelemetrySample, LoopbackMcuTransport, McuSafetyPlaneClient, SafeActuatorCommand,
+    SafetyLimits, SafetyPlane, SafetyRejection, WatchdogStage,
 };
 use arkhe_kernel::motion_control::{
     CascadedLoopController, CascadedLoopInput, FeedforwardController, FeedforwardInput,
@@ -110,9 +110,15 @@ impl MotionHarness {
         let idx = self.nonce_counter;
         self.nonce_counter += 1;
         let state_hash = Digest32::blake3(b"MOTION-STATE\0", tag.as_bytes());
+        let joint_index = output.joint_command.joint_index;
+        let actuator_id = canonical_joint_actuator_id(joint_index)
+            .unwrap_or_else(|| {
+                panic!("primitiva {tag}: índice de junta fora da tabela canônica: {joint_index}")
+            })
+            .to_owned();
         let proposal = ActionProposal {
-            actuator_id: format!("joint_{}_{}", output.joint_command.joint_index, tag),
-            joint_index: output.joint_command.joint_index,
+            actuator_id,
+            joint_index,
             proposal_hash: Digest32::blake3(b"MOTION-PROP\0", &idx.to_le_bytes()),
             nonce: Digest32::blake3(b"MOTION-NONCE\0", &idx.to_le_bytes()),
             context_id: Digest32::blake3(b"MOTION-CTX\0", tag.as_bytes()),
@@ -199,7 +205,13 @@ impl MotionHarness {
         self.nonce_counter += 1;
         let state_hash = Digest32::blake3(b"MOTION-NAN-STATE\0", tag.as_bytes());
         let proposal = ActionProposal {
-            actuator_id: format!("nan_joint_{tag}"),
+            actuator_id: canonical_joint_actuator_id(joint_index)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "primitiva {tag}: índice de junta fora da tabela canônica: {joint_index}"
+                    )
+                })
+                .to_owned(),
             joint_index,
             proposal_hash: Digest32::blake3(b"MOTION-NAN-PROP\0", &idx.to_le_bytes()),
             nonce: Digest32::blake3(b"MOTION-NAN-NONCE\0", &idx.to_le_bytes()),

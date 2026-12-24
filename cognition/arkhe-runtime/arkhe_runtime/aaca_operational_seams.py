@@ -19,7 +19,6 @@ paralelo de `ActionGate`, contenção ou `Effect Ledger`).
 from __future__ import annotations
 
 import hashlib
-import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -27,12 +26,9 @@ from enum import Enum
 from types import MappingProxyType
 from typing import Any, Literal, Protocol, runtime_checkable
 
-from arkhe_runtime.aaca_gates import (
-    AacaEpistemicState as GateAacaEpistemicState,
-)
-from arkhe_runtime.aaca_gates import (
-    EpistemicStateDerivation,
-)
+from arkhe_runtime.aaca_algorithm_card import AacaEpistemicState, AlgorithmCardError
+from arkhe_runtime.aaca_gates import EpistemicStateDerivation
+from arkhe_runtime.experiment_contract import jcs_canonical_bytes
 
 AACA_OPERATIONAL_SEAMS_VERSION = "arkhe.aaca.operational-seams.v1"
 AACA_RECEIPT_REF_DOMAIN = b"ARKHE:AACA:COMPETENCE_RECEIPT_REF:v1\x00"
@@ -40,6 +36,8 @@ AACA_RECEIPT_REF_DOMAIN = b"ARKHE:AACA:COMPETENCE_RECEIPT_REF:v1\x00"
 REASON_REJECTED_NO_ADMISSION = "REJECTED_NO_ADMISSION"
 REASON_REJECTED_INSUFFICIENT_EPISTEMIC_STATE = "REJECTED_INSUFFICIENT_EPISTEMIC_STATE"
 REASON_REJECTED_ALGORITHM_MISMATCH = "REJECTED_ALGORITHM_MISMATCH"
+REASON_REJECTED_CONTAINMENT_L5_ABSORBING = "REJECTED_CONTAINMENT_L5_ABSORBING"
+REASON_REJECTED_MISSING_FINALITY_RECEIPT = "REJECTED_MISSING_FINALITY_RECEIPT"
 REASON_REJECTED_UNRECONCILED_FAILURE = "REJECTED_UNRECONCILED_FAILURE"
 
 ContainmentLevel = Literal["L0", "L1", "L2", "L3", "L4", "L5"]
@@ -82,66 +80,41 @@ class AacaOperationalSeamError(ValueError):
         self.invariant = invariant
 
 
-class AacaEpistemicState(str, Enum):
-    """Estado epistêmico derivado de artefato na Arquitetura AACA (invariante AACA-I9)."""
-
-    UNVERIFIED = "UNVERIFIED"
-    EMPIRICALLY_TESTED = "EMPIRICALLY_TESTED"
-    EMPIRICALLY_CALIBRATED = "EMPIRICALLY_CALIBRATED"
-    BOUNDED_VERIFIED = "BOUNDED_VERIFIED"
-    FORMALLY_VERIFIED = "FORMALLY_VERIFIED"
-
-    @property
-    def rank(self) -> int:
-        """Retorna a ordem estrita de força epistêmica (`0..4`)."""
-        return _EPISTEMIC_STATE_RANK[self]
-
-    @classmethod
-    def parse(cls, value: AacaEpistemicState | str) -> AacaEpistemicState:
-        """Normaliza `AacaEpistemicState` em modo estritamente fail-closed."""
-        if isinstance(value, cls):
-            return value
-        if isinstance(value, str):
-            normalized = value.strip().upper()
-            if normalized in _EPISTEMIC_STATE_BY_NAME:
-                return _EPISTEMIC_STATE_BY_NAME[normalized]
+def _parse_operational_epistemic_state(value: AacaEpistemicState | str) -> AacaEpistemicState:
+    """Normaliza `AacaEpistemicState` em modo fail-closed convertendo erros para Seam S5."""
+    try:
+        return AacaEpistemicState.parse(value)
+    except AlgorithmCardError as exc:
         raise AacaOperationalSeamError(
-            f"Estado epistêmico AACA inválido: {value!r}.",
+            str(exc),
             reason=REASON_REJECTED_NO_ADMISSION,
             invariant="AACA-I9",
-        )
+        ) from exc
 
 
-_EPISTEMIC_STATE_RANK: Mapping[AacaEpistemicState, int] = {
-    AacaEpistemicState.UNVERIFIED: 0,
-    AacaEpistemicState.EMPIRICALLY_TESTED: 1,
-    AacaEpistemicState.EMPIRICALLY_CALIBRATED: 2,
-    AacaEpistemicState.BOUNDED_VERIFIED: 3,
-    AacaEpistemicState.FORMALLY_VERIFIED: 4,
-}
-
-_EPISTEMIC_STATE_BY_NAME: Mapping[str, AacaEpistemicState] = {
-    state.value: state for state in AacaEpistemicState
-}
-
-GATE_TO_OPERATIONAL_EPISTEMIC_STATE: Mapping[GateAacaEpistemicState, AacaEpistemicState] = (
+GATE_TO_OPERATIONAL_EPISTEMIC_STATE: Mapping[AacaEpistemicState, AacaEpistemicState] = (
     MappingProxyType(
         {
-            GateAacaEpistemicState.HYPOTHESIS: AacaEpistemicState.UNVERIFIED,
-            GateAacaEpistemicState.EMPIRICALLY_TESTED: AacaEpistemicState.EMPIRICALLY_TESTED,
-            GateAacaEpistemicState.CALIBRATED_UNDER_SHIFT: (
-                AacaEpistemicState.EMPIRICALLY_CALIBRATED
-            ),
-            GateAacaEpistemicState.FORMALLY_VERIFIED: AacaEpistemicState.FORMALLY_VERIFIED,
-            GateAacaEpistemicState.PRODUCTION_CONTAINED: AacaEpistemicState.FORMALLY_VERIFIED,
+            AacaEpistemicState.UNVERIFIED: AacaEpistemicState.UNVERIFIED,
+            AacaEpistemicState.HYPOTHESIS: AacaEpistemicState.UNVERIFIED,
+            AacaEpistemicState.NOT_DEMONSTRATED: AacaEpistemicState.UNVERIFIED,
+            AacaEpistemicState.REJECTED: AacaEpistemicState.UNVERIFIED,
+            AacaEpistemicState.REJECTED_MISSING_VANILLA_GAP: AacaEpistemicState.UNVERIFIED,
+            AacaEpistemicState.REJECTED_INVALID_FORMAL_CERT: AacaEpistemicState.UNVERIFIED,
+            AacaEpistemicState.REJECTED_UNLABELED_CLAIM: AacaEpistemicState.UNVERIFIED,
+            AacaEpistemicState.EMPIRICALLY_TESTED: AacaEpistemicState.EMPIRICALLY_TESTED,
+            AacaEpistemicState.EMPIRICALLY_VALIDATED: AacaEpistemicState.EMPIRICALLY_TESTED,
+            AacaEpistemicState.EMPIRICALLY_MEASURED: AacaEpistemicState.EMPIRICALLY_TESTED,
+            AacaEpistemicState.CALIBRATED_UNDER_SHIFT: AacaEpistemicState.EMPIRICALLY_CALIBRATED,
+            AacaEpistemicState.EMPIRICALLY_CALIBRATED: AacaEpistemicState.EMPIRICALLY_CALIBRATED,
+            AacaEpistemicState.BOUNDED_VERIFIED: AacaEpistemicState.BOUNDED_VERIFIED,
+            AacaEpistemicState.EMPIRICALLY_BOUNDED: AacaEpistemicState.BOUNDED_VERIFIED,
+            AacaEpistemicState.PROBABILISTICALLY_VERIFIED: AacaEpistemicState.BOUNDED_VERIFIED,
+            AacaEpistemicState.FORMALLY_VERIFIED: AacaEpistemicState.FORMALLY_VERIFIED,
+            AacaEpistemicState.PRODUCTION_CONTAINED: AacaEpistemicState.FORMALLY_VERIFIED,
         }
     )
 )
-
-_GATE_EPISTEMIC_STATE_BY_NAME: Mapping[str, GateAacaEpistemicState] = MappingProxyType(
-    {state.value: state for state in GateAacaEpistemicState}
-)
-
 MIN_EPISTEMIC_STATE_BY_CONTAINMENT_LEVEL: Mapping[ContainmentLevel, AacaEpistemicState] = {
     "L0": AacaEpistemicState.EMPIRICALLY_TESTED,
     "L1": AacaEpistemicState.EMPIRICALLY_TESTED,
@@ -254,9 +227,15 @@ def epistemic_state_satisfies_containment(
     derived_epistemic_state: AacaEpistemicState | str,
     containment_level: ContainmentLevel,
 ) -> bool:
-    """Verifica se o `epistemic_state` derivado satisfaz o piso mínimo do nível `L0–L5`."""
-    state = AacaEpistemicState.parse(derived_epistemic_state)
+    """Verifica se o `epistemic_state` derivado satisfaz o piso mínimo do nível `L0–L5`.
+
+    `L5` é absorvente (paridade com `episodic_memory.py`): nenhum estado epistêmico
+    habilita execução autônoma sob `L5`.
+    """
+    state = _parse_operational_epistemic_state(derived_epistemic_state)
     level = validate_containment_level(containment_level)
+    if level == "L5":
+        return False
     minimum = MIN_EPISTEMIC_STATE_BY_CONTAINMENT_LEVEL[level]
     return state.rank >= minimum.rank
 
@@ -287,7 +266,7 @@ class AacaCompetenceReceiptRef:
             self.gate_verdicts_digest,
             field_name="gate_verdicts_digest",
         )
-        parsed_state = AacaEpistemicState.parse(self.derived_epistemic_state)
+        parsed_state = _parse_operational_epistemic_state(self.derived_epistemic_state)
         parsed_level = validate_containment_level(
             self.required_containment_level,
             field_name="required_containment_level",
@@ -335,13 +314,8 @@ class AacaCompetenceReceiptRef:
         return payload
 
     def receipt_ref_digest(self) -> str:
-        """Calcula o digest SHA-256 canônico desta referência de recibo AACA."""
-        encoded = json.dumps(
-            self.canonical_payload(),
-            sort_keys=True,
-            separators=(",", ":"),
-            allow_nan=False,
-        ).encode("utf-8")
+        """Calcula o digest SHA-256 canônico (RFC 8785 JCS) desta referência de recibo AACA."""
+        encoded = jcs_canonical_bytes(self.canonical_payload())
         return hashlib.sha256(AACA_RECEIPT_REF_DOMAIN + encoded).hexdigest()
 
     def satisfies_containment_level(self, requested_level: ContainmentLevel) -> bool:
@@ -402,6 +376,7 @@ class SeamS6ReconciliationStatus(str, Enum):
     DIGEST_DIVERGENCE = "DIGEST_DIVERGENCE"
     CARD_INVALIDATED = "CARD_INVALIDATED"
     MISSING_RECEIPT = "MISSING_RECEIPT"
+    MISSING_OBSERVED_DIGESTS = "MISSING_OBSERVED_DIGESTS"
 
 
 @dataclass(frozen=True)
@@ -431,9 +406,9 @@ class EpistemicStateBridgeProtocol(Protocol):
 
     def translate(
         self,
-        source_state: GateAacaEpistemicState | AacaEpistemicState | str,
+        source_state: AacaEpistemicState | str,
     ) -> AacaEpistemicState:
-        """Traduz `source_state` para `aaca_operational_seams.AacaEpistemicState` em modo fail-closed."""
+        """Traduz `source_state` para o vocabulário operacional de `AacaEpistemicState` em modo fail-closed."""
         ...
 
     def translate_derivation(
@@ -446,7 +421,7 @@ class EpistemicStateBridgeProtocol(Protocol):
 
 @runtime_checkable
 class SeamS5ActionGateBinder(Protocol):
-    """Protocolo do Seam S5 (`D -> E`) que vincula `AacaCompetenceReceiptRef` ao `ActionGate`."""
+    """Protocolo fail-closed do Seam S5 (`D -> E`) que vincula `AacaCompetenceReceiptRef` ao `ActionGate`."""
 
     def bind_action_gate(
         self,
@@ -454,14 +429,27 @@ class SeamS5ActionGateBinder(Protocol):
         *,
         requested_containment_level: ContainmentLevel,
         algorithm_id: str | None = None,
+        require_signed_finality_receipt: bool = False,
     ) -> SeamS5BindingVerdict:
-        """Valida em modo fail-closed se o recibo AACA autoriza execução sob o nível `L0–L5`."""
+        """Valida em modo fail-closed se o recibo AACA autoriza execução sob o nível `L0–L5`.
+
+        Contrato fail-closed:
+        - `L5` é absorvente: nunca admite execução autônoma, rejeitando com
+          `REASON_REJECTED_CONTAINMENT_L5_ABSORBING`.
+        - Quando `algorithm_id` é solicitado pelo chamador, exige correspondência exata
+          (`receipt_ref.algorithm_id == algorithm_id`), rejeitando com
+          `REASON_REJECTED_ALGORITHM_MISMATCH` inclusive quando `receipt_ref.algorithm_id is None`.
+        - Para contenção efetiva `>= L2`, `require_signed_finality_receipt=True` ou
+          `derived_epistemic_state` em `(BOUNDED_VERIFIED, FORMALLY_VERIFIED)`, exige
+          `signed_finality_receipt_digest` presente, válido em SHA-256 e não zerado
+          (rejeitando com `REASON_REJECTED_MISSING_FINALITY_RECEIPT`).
+        """
         ...
 
 
 @runtime_checkable
 class SeamS6EffectLedgerReconciler(Protocol):
-    """Protocolo do Seam S6 (`E -> B`) para reconciliação pós-efeito no `Effect Ledger v1`."""
+    """Protocolo fail-closed do Seam S6 (`E -> B`) para reconciliação pós-efeito no `Effect Ledger v1`."""
 
     def reconcile_effect(
         self,
@@ -474,7 +462,16 @@ class SeamS6EffectLedgerReconciler(Protocol):
         invalidated_card_digests: frozenset[str] = frozenset(),
         compensate_on_divergence: bool = False,
     ) -> SeamS6ReconciliationRecord:
-        """Detecta divergência de digests ou invalidação do cartão algorítmico pós-efeito."""
+        """Verifica divergência de digests, ausência de digests observados ou invalidação pós-efeito.
+
+        Contrato fail-closed:
+        - Exige ambos `observed_algorithm_card_digest` e `observed_gate_verdicts_digest`
+          fornecidos (não-`None`) e coincidentes para emitir `RECONCILED` / `Commit`.
+        - Quando qualquer digest observado está ausente (`None`), emite
+          `SeamS6ReconciliationStatus.MISSING_OBSERVED_DIGESTS` com `reconciled=False`,
+          `requires_hold=True` e `recommended_ledger_state` igual a `Compensate` ou
+          `RECONCILIATION_REQUIRED`.
+        """
         ...
 
 
@@ -488,35 +485,13 @@ class DefaultEpistemicStateBridge:
 
     def translate(
         self,
-        source_state: GateAacaEpistemicState | AacaEpistemicState | str,
+        source_state: AacaEpistemicState | str,
     ) -> AacaEpistemicState:
-        """Traduz `source_state` para `aaca_operational_seams.AacaEpistemicState` em modo fail-closed."""
-        if isinstance(source_state, GateAacaEpistemicState):
-            mapped = GATE_TO_OPERATIONAL_EPISTEMIC_STATE.get(source_state)
-            if mapped is not None:
-                return mapped
-            raise AacaOperationalSeamError(
-                f"Estado epistêmico de gate AACA não mapeado: {source_state!r}.",
-                reason=REASON_REJECTED_NO_ADMISSION,
-                invariant="AACA-I9",
-            )
-        if isinstance(source_state, AacaEpistemicState):
-            return source_state
-        if isinstance(source_state, Enum):
-            raise AacaOperationalSeamError(
-                "Enum epistêmico incompatível com a ponte S4 -> S5: "
-                f"{type(source_state).__name__}.{source_state.name}.",
-                reason=REASON_REJECTED_NO_ADMISSION,
-                invariant="AACA-I9",
-            )
-        if isinstance(source_state, str):
-            normalized = source_state.strip().upper()
-            if normalized in _GATE_EPISTEMIC_STATE_BY_NAME:
-                return GATE_TO_OPERATIONAL_EPISTEMIC_STATE[
-                    _GATE_EPISTEMIC_STATE_BY_NAME[normalized]
-                ]
-            if normalized in _EPISTEMIC_STATE_BY_NAME:
-                return _EPISTEMIC_STATE_BY_NAME[normalized]
+        """Traduz `source_state` para o vocabulário operacional de `AacaEpistemicState` em modo fail-closed."""
+        parsed = _parse_operational_epistemic_state(source_state)
+        mapped = GATE_TO_OPERATIONAL_EPISTEMIC_STATE.get(parsed)
+        if mapped is not None:
+            return mapped
         raise AacaOperationalSeamError(
             f"Estado epistêmico AACA inválido ou não mapeado na ponte S4 -> S5: {source_state!r}.",
             reason=REASON_REJECTED_NO_ADMISSION,
@@ -534,15 +509,15 @@ class DefaultEpistemicStateBridge:
                 reason=REASON_REJECTED_NO_ADMISSION,
                 invariant="AACA-I9",
             )
-        if not isinstance(derivation.epistemic_state, GateAacaEpistemicState):
+        if not isinstance(derivation.epistemic_state, AacaEpistemicState):
             raise AacaOperationalSeamError(
-                "derivation.epistemic_state deve ser instância de aaca_gates.AacaEpistemicState.",
+                "derivation.epistemic_state deve ser instância de AacaEpistemicState.",
                 reason=REASON_REJECTED_NO_ADMISSION,
                 invariant="AACA-I9",
             )
         if (
             derivation.transitively_invalidated
-            and derivation.epistemic_state is not GateAacaEpistemicState.HYPOTHESIS
+            and derivation.epistemic_state is not AacaEpistemicState.HYPOTHESIS
         ):
             raise AacaOperationalSeamError(
                 "Derivação S4 marcada como transitively_invalidated não pode manter estado "
@@ -568,11 +543,11 @@ def _resolve_epistemic_state_bridge(
 
 
 def bridge_gate_epistemic_state(
-    source_state: GateAacaEpistemicState | AacaEpistemicState | str,
+    source_state: AacaEpistemicState | str,
     *,
     bridge: EpistemicStateBridgeProtocol | None = None,
 ) -> AacaEpistemicState:
-    """Traduz `aaca_gates.AacaEpistemicState` para `aaca_operational_seams.AacaEpistemicState`."""
+    """Traduz `AacaEpistemicState` para o vocabulário operacional do Seam S5."""
     return _resolve_epistemic_state_bridge(bridge).translate(source_state)
 
 
@@ -585,6 +560,7 @@ class DefaultSeamS5ActionGateBinder:
         *,
         requested_containment_level: ContainmentLevel,
         algorithm_id: str | None = None,
+        require_signed_finality_receipt: bool = False,
     ) -> SeamS5BindingVerdict:
         """Valida recibo AACA e suficiência de `derived_epistemic_state` para `L0–L5`."""
         req_level = validate_containment_level(
@@ -601,7 +577,11 @@ class DefaultSeamS5ActionGateBinder:
         if not isinstance(receipt_ref, AacaCompetenceReceiptRef):
             return SeamS5BindingVerdict(
                 admitted=False,
-                reason_code=REASON_REJECTED_NO_ADMISSION,
+                reason_code=(
+                    REASON_REJECTED_CONTAINMENT_L5_ABSORBING
+                    if req_level == "L5"
+                    else REASON_REJECTED_NO_ADMISSION
+                ),
                 effective_containment_level=req_level,
                 minimum_required_epistemic_state=min_for_req,
                 derived_epistemic_state=None,
@@ -614,11 +594,19 @@ class DefaultSeamS5ActionGateBinder:
         min_required = MIN_EPISTEMIC_STATE_BY_CONTAINMENT_LEVEL[effective_level]
         ref_digest = receipt_ref.receipt_ref_digest()
 
-        if (
-            req_algo is not None
-            and receipt_ref.algorithm_id is not None
-            and receipt_ref.algorithm_id != req_algo
-        ):
+        # L5 é absorvente (semântica canônica de episodic_memory.py): nunca admite execução autônoma.
+        if effective_level == "L5":
+            return SeamS5BindingVerdict(
+                admitted=False,
+                reason_code=REASON_REJECTED_CONTAINMENT_L5_ABSORBING,
+                effective_containment_level=effective_level,
+                minimum_required_epistemic_state=min_required,
+                derived_epistemic_state=receipt_ref.derived_epistemic_state,
+                algorithm_card_digest=receipt_ref.algorithm_card_digest,
+                gate_verdicts_digest=receipt_ref.gate_verdicts_digest,
+                receipt_ref_digest=ref_digest,
+            )
+        if req_algo is not None and receipt_ref.algorithm_id != req_algo:
             return SeamS5BindingVerdict(
                 admitted=False,
                 reason_code=REASON_REJECTED_ALGORITHM_MISMATCH,
@@ -641,6 +629,46 @@ class DefaultSeamS5ActionGateBinder:
                 gate_verdicts_digest=receipt_ref.gate_verdicts_digest,
                 receipt_ref_digest=ref_digest,
             )
+
+        requires_finality = (
+            require_signed_finality_receipt
+            or CONTAINMENT_LEVEL_ORDER[effective_level] >= CONTAINMENT_LEVEL_ORDER["L2"]
+            or receipt_ref.derived_epistemic_state
+            in (
+                AacaEpistemicState.BOUNDED_VERIFIED,
+                AacaEpistemicState.FORMALLY_VERIFIED,
+            )
+        )
+        if requires_finality:
+            finality_digest = receipt_ref.signed_finality_receipt_digest
+            if finality_digest is None:
+                return SeamS5BindingVerdict(
+                    admitted=False,
+                    reason_code=REASON_REJECTED_MISSING_FINALITY_RECEIPT,
+                    effective_containment_level=effective_level,
+                    minimum_required_epistemic_state=min_required,
+                    derived_epistemic_state=receipt_ref.derived_epistemic_state,
+                    algorithm_card_digest=receipt_ref.algorithm_card_digest,
+                    gate_verdicts_digest=receipt_ref.gate_verdicts_digest,
+                    receipt_ref_digest=ref_digest,
+                )
+            try:
+                validate_aaca_digest_hex(
+                    finality_digest,
+                    field_name="signed_finality_receipt_digest",
+                    invariant="AACA-S5",
+                )
+            except AacaOperationalSeamError:
+                return SeamS5BindingVerdict(
+                    admitted=False,
+                    reason_code=REASON_REJECTED_MISSING_FINALITY_RECEIPT,
+                    effective_containment_level=effective_level,
+                    minimum_required_epistemic_state=min_required,
+                    derived_epistemic_state=receipt_ref.derived_epistemic_state,
+                    algorithm_card_digest=receipt_ref.algorithm_card_digest,
+                    gate_verdicts_digest=receipt_ref.gate_verdicts_digest,
+                    receipt_ref_digest=ref_digest,
+                )
 
         return SeamS5BindingVerdict(
             admitted=True,
@@ -705,13 +733,28 @@ class DefaultSeamS6EffectLedgerReconciler:
                 observed_gate_verdicts_digest=observed_gate_verdicts_digest,
             )
 
-        card_diverged = (
-            observed_algorithm_card_digest is not None
-            and observed_algorithm_card_digest.strip().lower() != expected_card
+        card_non_str = observed_algorithm_card_digest is not None and not isinstance(
+            observed_algorithm_card_digest, str
         )
-        verdicts_diverged = (
-            observed_gate_verdicts_digest is not None
-            and observed_gate_verdicts_digest.strip().lower() != expected_verdicts
+        verdicts_non_str = observed_gate_verdicts_digest is not None and not isinstance(
+            observed_gate_verdicts_digest, str
+        )
+        obs_card = (
+            observed_algorithm_card_digest.strip().lower()
+            if isinstance(observed_algorithm_card_digest, str)
+            and observed_algorithm_card_digest.strip()
+            else None
+        )
+        obs_verdicts = (
+            observed_gate_verdicts_digest.strip().lower()
+            if isinstance(observed_gate_verdicts_digest, str)
+            and observed_gate_verdicts_digest.strip()
+            else None
+        )
+
+        card_diverged = card_non_str or (obs_card is not None and obs_card != expected_card)
+        verdicts_diverged = verdicts_non_str or (
+            obs_verdicts is not None and obs_verdicts != expected_verdicts
         )
         if card_diverged or verdicts_diverged:
             parts: list[str] = []
@@ -728,8 +771,27 @@ class DefaultSeamS6EffectLedgerReconciler:
                 reason=f"{REASON_REJECTED_UNRECONCILED_FAILURE}:{','.join(parts)}",
                 algorithm_card_digest=expected_card,
                 gate_verdicts_digest=expected_verdicts,
-                observed_algorithm_card_digest=observed_algorithm_card_digest,
-                observed_gate_verdicts_digest=observed_gate_verdicts_digest,
+                observed_algorithm_card_digest=obs_card,
+                observed_gate_verdicts_digest=obs_verdicts,
+            )
+
+        if obs_card is None or obs_verdicts is None:
+            missing_parts: list[str] = []
+            if obs_card is None:
+                missing_parts.append("missing_observed_algorithm_card_digest")
+            if obs_verdicts is None:
+                missing_parts.append("missing_observed_gate_verdicts_digest")
+            return SeamS6ReconciliationRecord(
+                operation_id=operation_id,
+                status=SeamS6ReconciliationStatus.MISSING_OBSERVED_DIGESTS,
+                reconciled=False,
+                requires_hold=True,
+                recommended_ledger_state=fallback_state,
+                reason=f"{REASON_REJECTED_UNRECONCILED_FAILURE}:{','.join(missing_parts)}",
+                algorithm_card_digest=expected_card,
+                gate_verdicts_digest=expected_verdicts,
+                observed_algorithm_card_digest=obs_card,
+                observed_gate_verdicts_digest=obs_verdicts,
             )
 
         return SeamS6ReconciliationRecord(
@@ -741,6 +803,6 @@ class DefaultSeamS6EffectLedgerReconciler:
             reason="aaca_seam_s6_reconciled",
             algorithm_card_digest=expected_card,
             gate_verdicts_digest=expected_verdicts,
-            observed_algorithm_card_digest=observed_algorithm_card_digest or expected_card,
-            observed_gate_verdicts_digest=observed_gate_verdicts_digest or expected_verdicts,
+            observed_algorithm_card_digest=obs_card,
+            observed_gate_verdicts_digest=obs_verdicts,
         )

@@ -93,13 +93,24 @@ export type ApiResponseLike = {
   text(): Promise<string>;
 };
 
+export type ApiRequestOptions = {
+  signal?: AbortSignal;
+};
+
+export function isAbortError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  if (error instanceof ApiError) return false;
+  return (error as { name?: unknown }).name === 'AbortError';
+}
+
 export async function readApiResponseBody<T>(response: ApiResponseLike): Promise<T> {
   const contentType = response.headers?.get('content-type') ?? null;
   let rawText = '';
   if (response.status !== 204 && response.status !== 205) {
     try {
       rawText = await response.text();
-    } catch {
+    } catch (error) {
+      if (isAbortError(error)) throw error;
       throw new ApiError(response.status, formatApiStatusFallbackMessage(response.status));
     }
   }
@@ -121,10 +132,18 @@ export async function readApiResponseBody<T>(response: ApiResponseLike): Promise
   return parsed.value as T;
 }
 
-export async function api<T = any>(path: string, data?: unknown, method = 'POST', headers: Record<string, string> = {}): Promise<T> {
-  const init = data === undefined
+export async function api<T = any>(
+  path: string,
+  data?: unknown,
+  method = 'POST',
+  headers: Record<string, string> = {},
+  options: ApiRequestOptions = {},
+): Promise<T> {
+  const signal = options?.signal;
+  const baseInit: RequestInit = data === undefined
     ? (method === 'DELETE' ? { method: 'DELETE', cache: 'no-store' as const, headers } : { cache: 'no-store' as const })
     : { method, headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(data) };
+  const init: RequestInit = signal ? { ...baseInit, signal } : baseInit;
   const response = await fetch('/api/' + path, init);
   return readApiResponseBody<T>(response);
 }
@@ -598,18 +617,30 @@ export type ClipboardLike = {
   writeText?: (text: string) => Promise<void>;
 };
 
+export type ClipboardCopyResult =
+  | { ok: true }
+  | { ok: false; error: string };
+
 export const CLIPBOARD_UNAVAILABLE_ERROR =
   'A área de transferência não está disponível neste navegador.';
+
+export const CLIPBOARD_WRITE_ERROR =
+  'Não foi possível copiar para a área de transferência.';
 
 export async function copyTextToClipboard(
   text: string,
   clipboard: ClipboardLike | null | undefined = typeof navigator !== 'undefined'
     ? navigator.clipboard
     : undefined,
-): Promise<void> {
+): Promise<ClipboardCopyResult> {
   if (typeof clipboard?.writeText !== 'function') {
-    throw new Error(CLIPBOARD_UNAVAILABLE_ERROR);
+    return { ok: false, error: CLIPBOARD_UNAVAILABLE_ERROR };
   }
-  await clipboard.writeText(text);
+  try {
+    await clipboard.writeText(text);
+    return { ok: true };
+  } catch {
+    return { ok: false, error: CLIPBOARD_WRITE_ERROR };
+  }
 }
 

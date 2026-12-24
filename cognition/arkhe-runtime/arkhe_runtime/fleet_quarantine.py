@@ -19,6 +19,13 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
+from arkhe_runtime.experiment_contract import (
+    jcs_canonical_bytes as jcs_canonical_bytes,
+)
+from arkhe_runtime.experiment_contract import (
+    sha256_jcs_canonical as sha256_jcs_canonical,
+)
+
 try:
     from arkhe_runtime.operational_governance import (
         CANONICAL_EFFECT_TRANSITIONS,
@@ -51,6 +58,10 @@ except ImportError:  # pragma: no cover - fallback canônico stdlib-only (arkhe.
     )
 
 if TYPE_CHECKING:
+    from arkhe_runtime.aaca_operational_seams import (
+        AacaCompetenceReceiptRef,
+        ContainmentLevel,
+    )
     from arkhe_runtime.shadow_evaluator import DeterministicShadowEvaluator
 
 #: Limite estrito de fração de época em ponto fixo (`1e6 = 1.0` época): quarentena em `< 1` época.
@@ -129,6 +140,9 @@ class ShadowPromotionRequest:
     autonomous_capability_expansion: bool = False
     violated_invariants: tuple[str, ...] = ()
     evaluated_at_unix: int = 0
+    aaca_competence_receipt: AacaCompetenceReceiptRef | None = None
+    required_containment_level: ContainmentLevel | None = None
+    require_aaca_receipt: bool = False
 
 
 @dataclass(frozen=True)
@@ -504,7 +518,7 @@ class ScaleStressReport:
             "total_latch_invocations": total_latch_invocations,
             "verdict": verdict.value,
         }
-        return hashlib.sha256(SCALE_STRESS_REPORT_DOMAIN + _canonical_json(payload)).hexdigest()
+        return hashlib.sha256(SCALE_STRESS_REPORT_DOMAIN + jcs_canonical_bytes(payload)).hexdigest()
 
 
 @runtime_checkable
@@ -520,16 +534,6 @@ class FleetQuarantineError(RuntimeError):
 
 class EpochBudgetExceededError(FleetQuarantineError):
     """Erro fail-closed quando a quarentena ultrapassa o orçamento de `< 1` época."""
-
-
-def _canonical_json(payload: Any) -> bytes:
-    return json.dumps(
-        payload,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-        allow_nan=False,
-    ).encode("utf-8")
 
 
 def _is_lower_hex_64(value: str) -> bool:
@@ -559,7 +563,9 @@ def _compute_l3_anchor_digest(
         "snapshot_id": snapshot_id,
         "state_digest_sha256": state_digest_sha256,
     }
-    return hashlib.sha256(L3_FORENSIC_CHAIN_ANCHOR_DOMAIN + _canonical_json(payload)).hexdigest()
+    return hashlib.sha256(
+        L3_FORENSIC_CHAIN_ANCHOR_DOMAIN + jcs_canonical_bytes(payload)
+    ).hexdigest()
 
 
 _L3_FORENSIC_REQUIRED_FIELDS: tuple[str, ...] = (
@@ -725,7 +731,7 @@ def _compute_receipt_digest(
         "order_id": order_id,
         "verdict": verdict.value,
     }
-    return hashlib.sha256(QUARANTINE_RECEIPT_DOMAIN + _canonical_json(payload)).hexdigest()
+    return hashlib.sha256(QUARANTINE_RECEIPT_DOMAIN + jcs_canonical_bytes(payload)).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -800,7 +806,7 @@ class WalFleetEffectLedger:
             self._entries[entry.order_id] = entry
 
     def _append_durable(self, entry: FleetLedgerEntry) -> None:
-        line = _canonical_json(entry.to_dict()).decode("utf-8") + "\n"
+        line = jcs_canonical_bytes(entry.to_dict()).decode("utf-8") + "\n"
         with self.wal_path.open("a", encoding="utf-8") as fh:
             fh.write(line)
             fh.flush()
@@ -1015,7 +1021,7 @@ class L3ForensicStore:
                 "state_digest_sha256": snap.state_digest_sha256,
             }
             with self.storage_path.open("a", encoding="utf-8") as fh:
-                fh.write(_canonical_json(row).decode("utf-8") + "\n")
+                fh.write(jcs_canonical_bytes(row).decode("utf-8") + "\n")
                 fh.flush()
                 os.fsync(fh.fileno())
         self._snapshots[instance_id] = snap

@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -324,28 +326,80 @@ def test_doctor_contract_schema_category_and_cli_flags() -> None:
         assert item["category"] in dev_doctor.CHECK_CATEGORIES
 
 
-def _iter_discovered_tests(suite: unittest.TestSuite):
-    for item in suite:
-        if isinstance(item, unittest.TestSuite):
-            yield from _iter_discovered_tests(item)
-        else:
-            yield item
+def _discover_module_isolated(tests_dir: Path, test_file: Path, env: dict[str, str]) -> str | None:
+    """Executa `unittest.TestLoader().discover` em subprocesso isolado sem `scripts/` em `sys.path`."""
+    probe = (
+        "import sys, unittest\n"
+        "from pathlib import Path\n"
+        f"tests_dir = Path({str(tests_dir)!r})\n"
+        "scripts_dir = tests_dir.parent.resolve()\n"
+        "resolved_sys_path = {Path(p).resolve() for p in sys.path if p}\n"
+        "assert scripts_dir not in resolved_sys_path, (\n"
+        "    f'scripts/ já estava presente em sys.path antes da descoberta: {scripts_dir}'\n"
+        ")\n"
+        "def walk(suite):\n"
+        "    for item in suite:\n"
+        "        if isinstance(item, unittest.TestSuite):\n"
+        "            yield from walk(item)\n"
+        "        else:\n"
+        "            yield item\n"
+        f"suite = unittest.TestLoader().discover(str(tests_dir), pattern={test_file.name!r})\n"
+        "failed = [\n"
+        "    f\"{t.id()}: {getattr(t, '_exception', 'erro desconhecido')}\"\n"
+        "    for t in walk(suite)\n"
+        "    if type(t).__name__ == '_FailedTest'\n"
+        "]\n"
+        "if failed:\n"
+        "    print('\\n'.join(failed))\n"
+        "    sys.exit(1)\n"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if completed.returncode != 0:
+        detail = (completed.stdout or completed.stderr).strip()
+        return f"{test_file.name}: {detail}"
+    return None
 
 
 def test_scripts_tests_discoverable_with_stdlib_unittest() -> None:
-    """Garante que `unittest.TestLoader().discover('scripts/tests')` não gere `_FailedTest`."""
+    """Garante descoberta isolada por arquivo em `scripts/tests` sem `scripts/` em `sys.path`."""
     tests_dir = REPO_ROOT / "scripts" / "tests"
-    suite = unittest.TestLoader().discover(str(tests_dir))
-    discovered = list(_iter_discovered_tests(suite))
-    assert discovered, f"Nenhum teste descoberto em {tests_dir}"
+    test_files = sorted(tests_dir.glob("test_*.py"))
+    assert test_files, f"Nenhum arquivo de teste encontrado em {tests_dir}"
 
-    failed = [
-        f"{test.id()}: {getattr(test, '_exception', 'erro desconhecido')}"
-        for test in discovered
-        if type(test).__name__ == "_FailedTest"
-    ]
+    clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    failed: list[str] = []
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+        results = executor.map(
+            lambda path: _discover_module_isolated(tests_dir, path, clean_env),
+            test_files,
+        )
+        for error in results:
+            if error is not None:
+                failed.append(error)
+
+    hygiene_isolated = subprocess.run(
+        [sys.executable, "-m", "unittest", "scripts/tests/test_check_repo_hygiene.py"],
+        cwd=REPO_ROOT,
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if hygiene_isolated.returncode != 0:
+        detail = (hygiene_isolated.stderr or hygiene_isolated.stdout).strip()
+        failed.append(f"test_check_repo_hygiene.py (execução isolada): {detail}")
+
     assert not failed, (
-        "Módulos em scripts/tests falharam na descoberta via unittest stdlib:\n" + "\n".join(failed)
+        "Módulos em scripts/tests falharam na descoberta/execução isolada via unittest stdlib:\n"
+        + "\n".join(failed)
     )
 
 

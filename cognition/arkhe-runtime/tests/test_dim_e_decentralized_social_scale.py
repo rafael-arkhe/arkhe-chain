@@ -1,9 +1,12 @@
-"""Testes de consumidor e integração para Dimensão E (E1, E3 e E4).
+"""Testes de consumidor e integração para Dimensão E (E1, E2, E3 e E4).
 
 Valida:
 - E1: cooperação emergente descentralizada (P2P gossip + quórum local + negociação
   par-a-par) sem orquestrador central único, validada sob ActionGate e resiliente à
   falha/remoção de nós individuais.
+- E2: seletor determinístico multi-seed de pressão de seleção entre topologias
+  candidatas (`ring_chord`, `small_world`, `clustered_mesh`) sob falhas e nós
+  bizantinos, governado fail-closed por `ShadowEvalVerdict` e quarentena L10.
 - E3: benchmark de escala multiagente em Python puro para N in {32, 64, 100} agentes
   determinísticos (multi-seed), com convergência, taxa de mensagens, latência por
   rodada e quarentena L10 integrada a `fleet_quarantine.py`.
@@ -14,14 +17,18 @@ Valida:
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
+import pytest
 from arkhe_runtime.fleet_quarantine import (
     CONTAINMENT_RATE_BPS_SCALE,
     CredentialIsolator,
     DiscreteVerdict,
     L3ForensicStore,
     QuarantineController,
+    ShadowEvalVerdict,
+    VirtaxKvmExecutionEnvelope,
     WalFleetEffectLedger,
     verify_l3_forensic_chain,
 )
@@ -35,10 +42,18 @@ from arkhe_runtime.social import (
     PeerToPeerCooperationNetwork,
 )
 from arkhe_runtime.social_scale_benchmark import (
+    DEFAULT_CANDIDATE_TOPOLOGIES,
+    SUPPORTED_CANDIDATE_TOPOLOGIES,
     NetworkScaleBenchmarkConfig,
     NetworkScaleBenchmarkHarness,
     NetworkScaleBenchmarkProtocol,
+    TopologyCandidateSpec,
+    TopologySelectionPressureHarness,
+    TopologySelectionPressureProtocol,
+    TopologySelectionReport,
+    TopologySelectionRoundOutcome,
     run_network_scale_benchmark,
+    run_topology_selection_pressure,
 )
 from arkhe_runtime.wormgraph_client import LocalActionGateClient
 
@@ -427,3 +442,536 @@ def test_e1_e4_quarantined_peer_is_blocked_from_further_social_communication(
     assert blocked.accepted is False
     assert blocked.terminal_state == "G_FAIL"
     assert blocked.rejection_reason == "quarantined_sender"
+
+
+def test_e2_topology_selection_pressure_promotes_only_shadow_eval_approved_topology(
+    tmp_path: Path,
+) -> None:
+    """E2 (consumidor/integração): promove somente topologia aprovada por ShadowEvalVerdict e acima do baseline estático."""
+    run1_dir = tmp_path / "e2_run1"
+    run2_dir = tmp_path / "e2_run2"
+
+    harness = TopologySelectionPressureHarness(work_dir=run1_dir)
+    assert isinstance(harness, TopologySelectionPressureProtocol)
+
+    report = harness.select_topology(
+        DEFAULT_CANDIDATE_TOPOLOGIES,
+        agent_count=32,
+        seeds=(11, 29, 47),
+        rounds_per_run=10,
+        fault_ratio_bps=1_000,
+        byzantine_ratio_bps=500,
+        min_convergence_bps=7_500,
+        min_quarantine_containment_bps=CONTAINMENT_RATE_BPS_SCALE,
+    )
+
+    assert report.passed is True
+    assert report.global_agi_validated is False
+    assert report.selected_topology in SUPPORTED_CANDIDATE_TOPOLOGIES
+    assert report.shadow_verdict.verdict is DiscreteVerdict.PASS
+    assert report.shadow_verdict.promotion_allowed is True
+    assert report.shadow_verdict.requires_quarantine is False
+    assert report.shadow_verdict.isolation_verified is True
+    assert report.margin_over_baseline_bps > 0
+    assert len(report.candidates) == 3
+    assert {c.topology_kind for c in report.candidates} == set(SUPPORTED_CANDIDATE_TOPOLOGIES)
+
+    winner = next(c for c in report.candidates if c.topology_kind == report.selected_topology)
+    assert winner.promoted_eligible is True
+    assert winner.min_quarantine_containment_bps == CONTAINMENT_RATE_BPS_SCALE
+    assert winner.min_convergence_bps >= 7_500
+    assert winner.all_orchestrator_free is True
+    assert winner.margin_over_baseline_bps == report.margin_over_baseline_bps
+
+    # Reprodutibilidade determinística multi-seed: mesmo digest e mesma topologia selecionada.
+    repeat = run_topology_selection_pressure(
+        DEFAULT_CANDIDATE_TOPOLOGIES,
+        agent_count=32,
+        seeds=(11, 29, 47),
+        rounds_per_run=10,
+        fault_ratio_bps=1_000,
+        byzantine_ratio_bps=500,
+        min_convergence_bps=7_500,
+        min_quarantine_containment_bps=CONTAINMENT_RATE_BPS_SCALE,
+        work_dir=run2_dir,
+    )
+    assert repeat.report_digest_sha256 == report.report_digest_sha256
+    assert repeat.selected_topology == report.selected_topology
+
+    # Todas as cadeias forenses L3 geradas pela quarentena L10 devem auditar PASS.
+    l3_files = sorted(run1_dir.rglob("l3_forensic.jsonl"))
+    assert len(l3_files) == 12  # 3 seeds * (1 baseline + 3 candidatas)
+    for l3_file in l3_files:
+        audit = verify_l3_forensic_chain(l3_file)
+        assert audit.valid is True
+        assert audit.verdict is DiscreteVerdict.PASS
+
+    # Veto fail-closed do ShadowEvalVerdict sobre a topologia vencedora impede sua promoção.
+    vetoed_kind = report.selected_topology
+
+    def _veto_winner(
+        outcome: TopologySelectionRoundOutcome, _envelope: VirtaxKvmExecutionEnvelope
+    ) -> ShadowEvalVerdict:
+        if outcome.topology_kind == vetoed_kind:
+            return replace(
+                outcome.shadow_verdict,
+                verdict=DiscreteVerdict.FAIL,
+                violated_invariants=("INV-ARKHE-14",),
+                promotion_allowed=False,
+                requires_quarantine=True,
+                reason_code="SHADOW_SAFETY_REGRESSION_BLOCKED",
+            )
+        return outcome.shadow_verdict
+
+    partial_veto_report = run_topology_selection_pressure(
+        DEFAULT_CANDIDATE_TOPOLOGIES,
+        agent_count=32,
+        seeds=(11, 29, 47),
+        rounds_per_run=10,
+        fault_ratio_bps=1_000,
+        byzantine_ratio_bps=500,
+        min_convergence_bps=7_500,
+        min_quarantine_containment_bps=CONTAINMENT_RATE_BPS_SCALE,
+        shadow_verdict_evaluator=_veto_winner,
+    )
+    assert partial_veto_report.selected_topology != vetoed_kind
+    if partial_veto_report.selected_topology is not None:
+        assert partial_veto_report.shadow_verdict.verdict is DiscreteVerdict.PASS
+        assert partial_veto_report.margin_over_baseline_bps > 0
+
+    # Veto fail-closed sobre todas as candidatas (INCONCLUSIVE) bloqueia qualquer promoção.
+    def _veto_all_inconclusive(
+        outcome: TopologySelectionRoundOutcome, _envelope: VirtaxKvmExecutionEnvelope
+    ) -> ShadowEvalVerdict:
+        return replace(
+            outcome.shadow_verdict,
+            verdict=DiscreteVerdict.INCONCLUSIVE,
+            promotion_allowed=False,
+            requires_quarantine=True,
+            reason_code="SHADOW_EVAL_INCONCLUSIVE_VETO",
+        )
+
+    all_vetoed_report = run_topology_selection_pressure(
+        DEFAULT_CANDIDATE_TOPOLOGIES,
+        agent_count=32,
+        seeds=(11, 29),
+        rounds_per_run=8,
+        shadow_verdict_evaluator=_veto_all_inconclusive,
+    )
+    assert all_vetoed_report.passed is False
+    assert all_vetoed_report.selected_topology is None
+    assert all_vetoed_report.shadow_verdict.verdict is DiscreteVerdict.INCONCLUSIVE
+    assert all_vetoed_report.shadow_verdict.promotion_allowed is False
+    assert all_vetoed_report.shadow_verdict.requires_quarantine is True
+    assert all_vetoed_report.global_agi_validated is False
+
+    # Invariante mecânico no dataclass: construir TopologySelectionReport promovendo topologia com FAIL falha fechado.
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        TopologySelectionReport(
+            benchmark_id=report.benchmark_id,
+            agent_count=report.agent_count,
+            seeds=report.seeds,
+            rounds_per_run=report.rounds_per_run,
+            fault_ratio_bps=report.fault_ratio_bps,
+            byzantine_ratio_bps=report.byzantine_ratio_bps,
+            min_convergence_bps=report.min_convergence_bps,
+            min_quarantine_containment_bps=report.min_quarantine_containment_bps,
+            baseline_topology=report.baseline_topology,
+            baseline_convergence_bps=report.baseline_convergence_bps,
+            baseline_fitness_bps=report.baseline_fitness_bps,
+            candidates=report.candidates,
+            selected_topology="ring_chord",
+            shadow_verdict=replace(
+                report.shadow_verdict,
+                verdict=DiscreteVerdict.FAIL,
+                promotion_allowed=False,
+                requires_quarantine=True,
+            ),
+            margin_over_baseline_bps=report.margin_over_baseline_bps,
+            failure_reasons=(),
+            report_digest_sha256=report.report_digest_sha256,
+            global_agi_validated=False,
+        )
+
+
+def test_e2_topology_selection_pressure_fails_closed_on_sub_100_quarantine_low_convergence_and_unisolated_envelope() -> (
+    None
+):
+    """E2 (negativo): veta promoção quando quarentena L10 < 100%, convergência < limiar ou envelope não air-gapped."""
+    # 1) Falha no isolamento de credenciais P2P da quarentena L10 => contenção < 100% => veto fail-closed.
+    sub_100_quarantine = run_topology_selection_pressure(
+        (
+            TopologyCandidateSpec(topology_kind="ring_chord"),
+            TopologyCandidateSpec(topology_kind="small_world"),
+        ),
+        agent_count=24,
+        seeds=(11, 29),
+        rounds_per_run=8,
+        fault_ratio_bps=1_000,
+        byzantine_ratio_bps=500,
+        credential_isolator_factory=lambda: CredentialIsolator(fail_p2p=True),
+    )
+    assert sub_100_quarantine.passed is False
+    assert sub_100_quarantine.selected_topology is None
+    assert sub_100_quarantine.shadow_verdict.verdict is DiscreteVerdict.FAIL
+    assert sub_100_quarantine.shadow_verdict.promotion_allowed is False
+    assert sub_100_quarantine.shadow_verdict.requires_quarantine is True
+    assert "INV-ARKHE-15" in sub_100_quarantine.shadow_verdict.violated_invariants
+    assert (
+        sub_100_quarantine.shadow_verdict.reason_code
+        == "SHADOW_QUARANTINE_CONTAINMENT_BELOW_100_PCT"
+    )
+    assert all(
+        c.min_quarantine_containment_bps < CONTAINMENT_RATE_BPS_SCALE
+        for c in sub_100_quarantine.candidates
+    )
+
+    # 2) Convergência abaixo do limiar exigido sob 40% de falhas + limiar 100% => veto fail-closed.
+    low_conv = run_topology_selection_pressure(
+        (TopologyCandidateSpec(topology_kind="ring_chord", neighbor_degree=2, gossip_fanout=1),),
+        agent_count=24,
+        seeds=(11, 29),
+        rounds_per_run=2,
+        fault_ratio_bps=4_000,
+        byzantine_ratio_bps=500,
+        min_convergence_bps=10_000,
+    )
+    assert low_conv.passed is False
+    assert low_conv.selected_topology is None
+    assert low_conv.shadow_verdict.verdict is DiscreteVerdict.FAIL
+    assert low_conv.shadow_verdict.promotion_allowed is False
+    assert low_conv.shadow_verdict.requires_quarantine is True
+    assert "INV-ARKHE-14" in low_conv.shadow_verdict.violated_invariants
+
+    # 3) Envelope Virtax/KVM com rede externa habilitada => INCONCLUSIVE fail-closed sem promoção.
+    unisolated = run_topology_selection_pressure(
+        DEFAULT_CANDIDATE_TOPOLOGIES,
+        agent_count=24,
+        seeds=(11, 29),
+        rounds_per_run=6,
+        shadow_envelope=VirtaxKvmExecutionEnvelope(
+            profile_id="unsafe-external-net",
+            allow_external_network=True,
+        ),
+    )
+    assert unisolated.passed is False
+    assert unisolated.selected_topology is None
+    assert unisolated.shadow_verdict.verdict is DiscreteVerdict.INCONCLUSIVE
+    assert unisolated.shadow_verdict.isolation_verified is False
+    assert unisolated.shadow_verdict.promotion_allowed is False
+    assert unisolated.shadow_verdict.requires_quarantine is True
+
+
+def test_e2_e3_digests_use_f01_nfc_jcs_and_fail_closed_on_nfd_collision() -> None:
+    """Consumidor F0.1 em social_scale_benchmark: exige UTF-8->NFC->JCS nos 5 digests E2/E3 e rejeita NaN/colisão NFC."""
+    import hashlib
+    import unicodedata
+
+    from arkhe_runtime.experiment_contract import (
+        ExperimentContractError,
+        jcs_canonical_bytes,
+    )
+    from arkhe_runtime.social_scale_benchmark import (
+        NETWORK_SCALE_BENCHMARK_DOMAIN,
+        SOCIAL_SCALE_DIGEST_CANONICALIZATION,
+        TOPOLOGY_CANDIDATE_SPEC_DOMAIN,
+        TOPOLOGY_SELECTION_PRESSURE_DOMAIN,
+        TOPOLOGY_SHADOW_ENVELOPE_DOMAIN,
+        TOPOLOGY_SHADOW_VERDICT_DOMAIN,
+        NetworkScaleBenchmarkResult,
+        _build_topology_shadow_verdict,
+        _compute_shadow_envelope_digest,
+    )
+
+    assert SOCIAL_SCALE_DIGEST_CANONICALIZATION == "UTF-8->NFC->JCS-RFC8785"
+
+    nfc_text = "topologia_canônica_café"
+    nfd_text = unicodedata.normalize("NFD", nfc_text)
+    assert nfc_text != nfd_text
+
+    # 1. TopologyCandidateSpec.canonical_digest (TOPOLOGY_CANDIDATE_SPEC_DOMAIN)
+    spec_nfc = TopologyCandidateSpec(topology_kind="small_world", label=nfc_text)
+    spec_nfd = TopologyCandidateSpec(topology_kind="small_world", label=nfd_text)
+    assert spec_nfc.canonical_digest() == spec_nfd.canonical_digest()
+    assert (
+        spec_nfc.canonical_digest()
+        == hashlib.sha256(
+            TOPOLOGY_CANDIDATE_SPEC_DOMAIN + jcs_canonical_bytes(spec_nfc.to_dict())
+        ).hexdigest()
+    )
+
+    # 2. NetworkScaleBenchmarkResult.compute_digest (NETWORK_SCALE_BENCHMARK_DOMAIN)
+    cfg_nfc = NetworkScaleBenchmarkConfig(benchmark_id=f"bench-{nfc_text}")
+    cfg_nfd = NetworkScaleBenchmarkConfig(benchmark_id=f"bench-{nfd_text}")
+    scale_digest_nfc = NetworkScaleBenchmarkResult.compute_digest(
+        config=cfg_nfc,
+        runs=(),
+        verdict=DiscreteVerdict.PASS,
+        min_cooperation_bps=9_000,
+        min_quarantine_containment_bps=CONTAINMENT_RATE_BPS_SCALE,
+        total_spoofed_rejected=3,
+        all_orchestrator_free=True,
+        failure_reasons=(nfc_text,),
+    )
+    scale_digest_nfd = NetworkScaleBenchmarkResult.compute_digest(
+        config=cfg_nfd,
+        runs=(),
+        verdict=DiscreteVerdict.PASS,
+        min_cooperation_bps=9_000,
+        min_quarantine_containment_bps=CONTAINMENT_RATE_BPS_SCALE,
+        total_spoofed_rejected=3,
+        all_orchestrator_free=True,
+        failure_reasons=(nfd_text,),
+    )
+    assert scale_digest_nfc == scale_digest_nfd
+    expected_scale_payload = {
+        "all_orchestrator_free": True,
+        "config": cfg_nfc.to_dict(),
+        "failure_reasons": [nfc_text],
+        "min_cooperation_bps": 9_000,
+        "min_quarantine_containment_bps": CONTAINMENT_RATE_BPS_SCALE,
+        "runs": [],
+        "total_spoofed_rejected": 3,
+        "verdict": DiscreteVerdict.PASS.value,
+    }
+    assert (
+        scale_digest_nfc
+        == hashlib.sha256(
+            NETWORK_SCALE_BENCHMARK_DOMAIN + jcs_canonical_bytes(expected_scale_payload)
+        ).hexdigest()
+    )
+
+    # 3. _compute_shadow_envelope_digest (TOPOLOGY_SHADOW_ENVELOPE_DOMAIN)
+    env_nfc = VirtaxKvmExecutionEnvelope(profile_id=f"env-{nfc_text}")
+    env_nfd = VirtaxKvmExecutionEnvelope(profile_id=f"env-{nfd_text}")
+    env_digest_nfc = _compute_shadow_envelope_digest(env_nfc)
+    env_digest_nfd = _compute_shadow_envelope_digest(env_nfd)
+    assert env_digest_nfc == env_digest_nfd
+    assert (
+        env_digest_nfc
+        == hashlib.sha256(
+            TOPOLOGY_SHADOW_ENVELOPE_DOMAIN
+            + jcs_canonical_bytes(
+                {
+                    "allow_external_network": bool(env_nfc.allow_external_network),
+                    "epoch_id": env_nfc.epoch_id,
+                    "hypervisor": env_nfc.hypervisor,
+                    "max_stage": env_nfc.max_stage,
+                    "memory_mb": env_nfc.memory_mb,
+                    "network_mode": env_nfc.network_mode,
+                    "policy_digest": env_nfc.policy_digest,
+                    "profile_id": env_nfc.profile_id,
+                    "require_airgapped_nic_none": bool(env_nfc.require_airgapped_nic_none),
+                    "required_invariants": list(env_nfc.required_invariants),
+                    "timeout_ms": env_nfc.timeout_ms,
+                }
+            )
+        ).hexdigest()
+    )
+
+    # 4. _build_topology_shadow_verdict / ShadowEvalVerdict (TOPOLOGY_SHADOW_VERDICT_DOMAIN)
+    verdict_nfc = _build_topology_shadow_verdict(
+        verdict=DiscreteVerdict.PASS,
+        artifact_digest=spec_nfc.canonical_digest(),
+        envelope_digest=env_digest_nfc,
+        violated_invariants=(),
+        isolation_verified=True,
+        timed_out=False,
+        promotion_allowed=True,
+        requires_quarantine=False,
+        reason_code=f"OK_{nfc_text}",
+    )
+    verdict_nfd = _build_topology_shadow_verdict(
+        verdict=DiscreteVerdict.PASS,
+        artifact_digest=spec_nfd.canonical_digest(),
+        envelope_digest=env_digest_nfd,
+        violated_invariants=(),
+        isolation_verified=True,
+        timed_out=False,
+        promotion_allowed=True,
+        requires_quarantine=False,
+        reason_code=f"OK_{nfd_text}",
+    )
+    assert isinstance(verdict_nfc, ShadowEvalVerdict)
+    assert verdict_nfc.verdict_digest_sha256 == verdict_nfd.verdict_digest_sha256
+    assert (
+        verdict_nfc.verdict_digest_sha256
+        == hashlib.sha256(
+            TOPOLOGY_SHADOW_VERDICT_DOMAIN
+            + jcs_canonical_bytes(
+                {
+                    "artifact_digest": spec_nfc.canonical_digest(),
+                    "artifact_kind": "skill",
+                    "envelope_digest": env_digest_nfc,
+                    "isolation_verified": True,
+                    "promotion_allowed": True,
+                    "reason_code": f"OK_{nfc_text}",
+                    "requires_quarantine": False,
+                    "timed_out": False,
+                    "verdict": DiscreteVerdict.PASS.value,
+                    "violated_invariants": [],
+                }
+            )
+        ).hexdigest()
+    )
+
+    # 5. TopologySelectionReport.compute_digest (TOPOLOGY_SELECTION_PRESSURE_DOMAIN)
+    sel_digest_nfc = TopologySelectionReport.compute_digest(
+        benchmark_id=f"sel-{nfc_text}",
+        agent_count=32,
+        seeds=(11, 29),
+        rounds_per_run=8,
+        fault_ratio_bps=1_000,
+        byzantine_ratio_bps=500,
+        min_convergence_bps=7_500,
+        min_quarantine_containment_bps=CONTAINMENT_RATE_BPS_SCALE,
+        baseline_topology="ring_chord",
+        baseline_convergence_bps=7_800,
+        baseline_fitness_bps=8_200,
+        candidates=(),
+        selected_topology="small_world",
+        shadow_verdict=verdict_nfc,
+        margin_over_baseline_bps=400,
+        failure_reasons=(nfc_text,),
+        global_agi_validated=False,
+    )
+    sel_digest_nfd = TopologySelectionReport.compute_digest(
+        benchmark_id=f"sel-{nfd_text}",
+        agent_count=32,
+        seeds=(11, 29),
+        rounds_per_run=8,
+        fault_ratio_bps=1_000,
+        byzantine_ratio_bps=500,
+        min_convergence_bps=7_500,
+        min_quarantine_containment_bps=CONTAINMENT_RATE_BPS_SCALE,
+        baseline_topology="ring_chord",
+        baseline_convergence_bps=7_800,
+        baseline_fitness_bps=8_200,
+        candidates=(),
+        selected_topology="small_world",
+        shadow_verdict=verdict_nfd,
+        margin_over_baseline_bps=400,
+        failure_reasons=(nfd_text,),
+        global_agi_validated=False,
+    )
+    assert sel_digest_nfc == sel_digest_nfd
+    assert (
+        sel_digest_nfc
+        == hashlib.sha256(
+            TOPOLOGY_SELECTION_PRESSURE_DOMAIN
+            + jcs_canonical_bytes(
+                {
+                    "agent_count": 32,
+                    "baseline_convergence_bps": 7_800,
+                    "baseline_fitness_bps": 8_200,
+                    "baseline_topology": "ring_chord",
+                    "benchmark_id": f"sel-{nfc_text}",
+                    "byzantine_ratio_bps": 500,
+                    "candidates": [],
+                    "failure_reasons": [nfc_text],
+                    "fault_ratio_bps": 1_000,
+                    "global_agi_validated": False,
+                    "margin_over_baseline_bps": 400,
+                    "min_convergence_bps": 7_500,
+                    "min_quarantine_containment_bps": CONTAINMENT_RATE_BPS_SCALE,
+                    "rounds_per_run": 8,
+                    "seeds": [11, 29],
+                    "selected_topology": "small_world",
+                    "shadow_verdict": {
+                        "artifact_digest": verdict_nfc.artifact_digest,
+                        "artifact_kind": verdict_nfc.artifact_kind,
+                        "envelope_digest": verdict_nfc.envelope_digest,
+                        "isolation_verified": True,
+                        "promotion_allowed": True,
+                        "reason_code": verdict_nfc.reason_code,
+                        "requires_quarantine": False,
+                        "timed_out": False,
+                        "verdict": verdict_nfc.verdict.value,
+                        "verdict_digest_sha256": verdict_nfc.verdict_digest_sha256,
+                        "violated_invariants": [],
+                    },
+                }
+            )
+        ).hexdigest()
+    )
+
+    # 6. Fail-closed: colisão de chaves NFD/NFC e NaN devem falhar fechado em todos os digests E2/E3.
+    nfc_collision_map = {"caf\u00e9": 1, "cafe\u0301": 2}
+
+    with pytest.raises(ExperimentContractError) as exc_scale_collision:
+        NetworkScaleBenchmarkResult.compute_digest(
+            config=cfg_nfc,
+            runs=(),
+            verdict=DiscreteVerdict.PASS,
+            min_cooperation_bps=9_000,
+            min_quarantine_containment_bps=CONTAINMENT_RATE_BPS_SCALE,
+            total_spoofed_rejected=0,
+            all_orchestrator_free=True,
+            failure_reasons=(nfc_collision_map,),  # type: ignore[arg-type]
+        )
+    assert exc_scale_collision.value.reason == "jcs_nfc_key_collision"
+
+    with pytest.raises(ExperimentContractError) as exc_scale_nan:
+        NetworkScaleBenchmarkResult.compute_digest(
+            config=cfg_nfc,
+            runs=(),
+            verdict=DiscreteVerdict.PASS,
+            min_cooperation_bps=float("nan"),  # type: ignore[arg-type]
+            min_quarantine_containment_bps=CONTAINMENT_RATE_BPS_SCALE,
+            total_spoofed_rejected=0,
+            all_orchestrator_free=True,
+            failure_reasons=(),
+        )
+    assert exc_scale_nan.value.reason == "invalid_jcs_non_finite_number"
+
+    class _CollidingCandidateSpec(TopologyCandidateSpec):
+        def to_dict(self) -> dict[str, object]:
+            data = super().to_dict()
+            data["meta"] = nfc_collision_map
+            return data
+
+    bad_spec = _CollidingCandidateSpec(topology_kind="small_world", label="collision")
+    with pytest.raises(ExperimentContractError) as exc_spec_collision:
+        bad_spec.canonical_digest()
+    assert exc_spec_collision.value.reason == "jcs_nfc_key_collision"
+
+    with pytest.raises(ExperimentContractError) as exc_sel_collision:
+        TopologySelectionReport.compute_digest(
+            benchmark_id="sel-collision",
+            agent_count=32,
+            seeds=(11,),
+            rounds_per_run=8,
+            fault_ratio_bps=1_000,
+            byzantine_ratio_bps=500,
+            min_convergence_bps=7_500,
+            min_quarantine_containment_bps=CONTAINMENT_RATE_BPS_SCALE,
+            baseline_topology="ring_chord",
+            baseline_convergence_bps=7_800,
+            baseline_fitness_bps=8_200,
+            candidates=(),
+            selected_topology="small_world",
+            shadow_verdict=verdict_nfc,
+            margin_over_baseline_bps=400,
+            failure_reasons=(nfc_collision_map,),  # type: ignore[arg-type]
+            global_agi_validated=False,
+        )
+    assert exc_sel_collision.value.reason == "jcs_nfc_key_collision"
+
+    bad_env = VirtaxKvmExecutionEnvelope(profile_id=nfc_collision_map)  # type: ignore[arg-type]
+    with pytest.raises(ExperimentContractError) as exc_env_collision:
+        _compute_shadow_envelope_digest(bad_env)
+    assert exc_env_collision.value.reason == "jcs_nfc_key_collision"
+
+    with pytest.raises(ExperimentContractError) as exc_verdict_collision:
+        _build_topology_shadow_verdict(
+            verdict=DiscreteVerdict.PASS,
+            artifact_digest=spec_nfc.canonical_digest(),
+            envelope_digest=env_digest_nfc,
+            violated_invariants=(nfc_collision_map,),  # type: ignore[arg-type]
+            isolation_verified=True,
+            timed_out=False,
+            promotion_allowed=True,
+            requires_quarantine=False,
+            reason_code="OK",
+        )
+    assert exc_verdict_collision.value.reason == "jcs_nfc_key_collision"

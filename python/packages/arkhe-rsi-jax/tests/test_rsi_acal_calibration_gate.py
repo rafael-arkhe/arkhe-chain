@@ -547,3 +547,235 @@ def test_dream_rsi_reraises_non_calibration_schema_validation_errors(monkeypatch
             max_ece_regression_bps=10_000,
         )
     assert exc_info.value.reason == "invalid_provenance_tau"
+
+
+def test_dream_rsi_aborts_fail_closed_on_conformal_shift_undercoverage(monkeypatch, tmp_path):
+    """Bloqueia fail-closed (REJECTED_COVERAGE_EROSION) candidato com ECE válido mas cobertura sob T_shift erodida."""
+    baseline_cal = rsi_evidence.AcalCalibrationMetrics(
+        ece_bps=250,
+        brier_ppm=70_000,
+        ablation_delta_e6=45_000,
+        seed_count=1,
+        provenance="in_memory_simulation",
+        tau_status="DERIVADO",
+        conformal_shift=rsi_evidence.ConformalShiftMetrics(
+            nominal_coverage_bps=9_000,
+            empirical_coverage_bps=9_150,
+            shift_coverage_bps=9_050,
+            calibration_size=128,
+            max_coverage_erosion_bps=200,
+        ),
+    )
+    # Candidato com ece_bps dentro do limite (260 <= 250 + 500), mas cobertura sob T_shift
+    # em 8_100 bps < target_coverage_bps - max_coverage_erosion_bps (9_000 - 200 = 8_800).
+    eroded_candidate_cal = rsi_evidence.AcalCalibrationMetrics(
+        ece_bps=260,
+        brier_ppm=72_000,
+        ablation_delta_e6=45_000,
+        seed_count=1,
+        provenance="in_memory_simulation",
+        tau_status="DERIVADO",
+        conformal_shift=rsi_evidence.ConformalShiftMetrics(
+            nominal_coverage_bps=9_000,
+            empirical_coverage_bps=9_050,
+            shift_coverage_bps=8_100,
+            calibration_size=128,
+            max_coverage_erosion_bps=200,
+        ),
+    )
+
+    policy = rsi_evidence.AcalCalibrationGatePolicy(
+        max_ece_regression_bps=500,
+        max_ece_bps=5_000,
+        target_coverage_bps=9_000,
+        max_coverage_erosion_bps=200,
+        require_conformal_shift=True,
+    )
+    verdict = rsi_evidence.evaluate_acal_calibration_gate(
+        baseline_cal,
+        eroded_candidate_cal,
+        policy=policy,
+    )
+    assert verdict.accepted is False
+    assert verdict.aborted is True
+    assert verdict.reason == "REJECTED_COVERAGE_EROSION"
+    assert verdict.shift_coverage_bps == 8_100
+    assert verdict.target_coverage_bps == 9_000
+    assert verdict.max_coverage_erosion_bps == 200
+
+    # Integração Dream-RSI: ECE real dentro do limite, porém cobertura conformal sob T_shift degradada
+    orig_conformal_metrics = dream_rsi_eval._stage_conformal_shift_metrics
+    call_idx = 0
+
+    def _eroded_consolidated_conformal(
+        params,
+        benchmarks,
+        *,
+        nominal_coverage_bps=dream_rsi_eval.DEFAULT_NOMINAL_COVERAGE_BPS,
+        max_coverage_erosion_bps=dream_rsi_eval.DEFAULT_MAX_COVERAGE_EROSION_BPS,
+    ):
+        nonlocal call_idx
+        call_idx += 1
+        real_metrics = orig_conformal_metrics(
+            params,
+            benchmarks,
+            nominal_coverage_bps=nominal_coverage_bps,
+            max_coverage_erosion_bps=max_coverage_erosion_bps,
+        )
+        # Na 3a chamada (stage == "consolidated"), injeta erosão de cobertura sob T_shift
+        if call_idx == 3:
+            return rsi_evidence.ConformalShiftMetrics(
+                nominal_coverage_bps=real_metrics.nominal_coverage_bps,
+                empirical_coverage_bps=real_metrics.empirical_coverage_bps,
+                shift_coverage_bps=8_100,
+                calibration_size=real_metrics.calibration_size,
+                max_coverage_erosion_bps=real_metrics.max_coverage_erosion_bps,
+            )
+        return real_metrics
+
+    monkeypatch.setattr(
+        dream_rsi_eval,
+        "_stage_conformal_shift_metrics",
+        _eroded_consolidated_conformal,
+    )
+
+    res = dream_rsi_eval.run_dream_rsi_evaluation(
+        seed=42,
+        dim=12,
+        out_dim=3,
+        base_steps=10,
+        adapt_steps=8,
+        dream_steps=4,
+        nostr_private_key_hex=TEST_PRIVKEY_HEX,
+        created_at=1770000900,
+        max_ece_regression_bps=10_000,
+        target_coverage_bps=9_000,
+        max_coverage_erosion_bps=200,
+        require_conformal_shift=True,
+    )
+    assert res["aborted"] is True
+    assert res["abort_reason"] == "REJECTED_COVERAGE_EROSION"
+    assert res["report"]["aborted"] is True
+    assert res["report"]["abort_reason"] == "REJECTED_COVERAGE_EROSION"
+    assert res["acal_gate"]["accepted"] is False
+    assert res["acal_gate"]["aborted"] is True
+    assert res["acal_gate"]["reason"] == "REJECTED_COVERAGE_EROSION"
+    assert res["worker_record"] is None
+    assert (
+        res["report"]["handoff_refs"]["candidate_ref"]
+        == res["report"]["handoff_refs"]["baseline_ref"]
+    )
+    assert res["extensions"]["acal_calibration"]["conformal_shift"]["shift_coverage_bps"] == 8_100
+
+    # Validação fail-closed em validate_rsi_artifacts
+    art_verdict = validate_rsi_artifacts.validate_conformal_shift_coverage(
+        res["extensions"]["acal_calibration"],
+        policy=policy,
+    )
+    assert art_verdict.accepted is False
+    assert art_verdict.aborted is True
+    assert art_verdict.reason == "REJECTED_COVERAGE_EROSION"
+
+    artifact_dir = tmp_path / "conformal_eroded_artifacts"
+    ev_path = artifact_dir / "evidence" / "dream_rsi_eroded.json"
+    ext_path = rsi_evidence.default_extensions_path(ev_path)
+    rsi_evidence.write_evidence_bundle(ev_path, res["evidence_bundle"])
+    rsi_evidence.write_extensions_attachment(ext_path, res["extensions"])
+
+    with pytest.raises(
+        validate_rsi_artifacts.ArtifactValidationError,
+        match="REJECTED_COVERAGE_EROSION",
+    ):
+        validate_rsi_artifacts.validate_artifact_bundle(
+            artifact_dir,
+            require_checkpoints=False,
+            require_evidence=False,
+            require_ablation=False,
+            require_acal_calibration=True,
+            require_conformal_shift=True,
+            trusted_pubkeys=[TEST_PUBKEY_HEX],
+            replication_manifest={
+                "initial_model_sha256": "e" * 64,
+                "harness_sha256": "f" * 64,
+                "seeds": [42],
+                "compute_cost": {"estimated_flops": 1.0e6, "wall_clock_seconds": 0.5},
+            },
+        )
+
+
+def test_dream_rsi_populates_deterministic_conformal_shift_metrics_and_validates_artifacts(
+    tmp_path,
+):
+    """Avaliação nativa Dream-RSI preenche ConformalShiftMetrics determinístico e passa na auditoria."""
+    kwargs = dict(
+        seed=42,
+        dim=12,
+        out_dim=3,
+        base_steps=12,
+        adapt_steps=8,
+        dream_steps=4,
+        nostr_private_key_hex=TEST_PRIVKEY_HEX,
+        created_at=1770000950,
+        max_ece_regression_bps=10_000,
+    )
+    r1 = dream_rsi_eval.run_dream_rsi_evaluation(**kwargs)
+    r2 = dream_rsi_eval.run_dream_rsi_evaluation(**kwargs)
+
+    c1 = r1["acal_calibration"]["conformal_shift"]
+    c2 = r2["acal_calibration"]["conformal_shift"]
+    assert c1 == c2
+    assert r1["extensions"]["acal_calibration"]["conformal_shift"] == c1
+    assert c1["nominal_coverage_bps"] == rsi_evidence.DEFAULT_NOMINAL_COVERAGE_BPS
+    assert c1["max_coverage_erosion_bps"] == rsi_evidence.DEFAULT_MAX_COVERAGE_EROSION_BPS
+    assert c1["calibration_size"] >= 128
+    min_req = c1["nominal_coverage_bps"] - c1["max_coverage_erosion_bps"]
+    assert c1["empirical_coverage_bps"] >= min_req
+    assert c1["shift_coverage_bps"] >= min_req
+    assert r1["aborted"] is False
+    assert r1["abort_reason"] is None
+
+    art_verdict = validate_rsi_artifacts.validate_conformal_shift_coverage(
+        r1["extensions"]["acal_calibration"],
+        require_conformal_shift=True,
+    )
+    assert art_verdict.accepted is True
+    assert art_verdict.aborted is False
+    assert art_verdict.reason is None
+
+    artifact_dir = tmp_path / "conformal_valid_artifacts"
+    ev_path = artifact_dir / "evidence" / "dream_rsi_valid.json"
+    ext_path = rsi_evidence.default_extensions_path(ev_path)
+    rsi_evidence.write_evidence_bundle(ev_path, r1["evidence_bundle"])
+    rsi_evidence.write_extensions_attachment(ext_path, r1["extensions"])
+
+    summary = validate_rsi_artifacts.validate_artifact_bundle(
+        artifact_dir,
+        require_checkpoints=False,
+        require_evidence=False,
+        require_ablation=False,
+        require_acal_calibration=True,
+        require_conformal_shift=True,
+        trusted_pubkeys=[TEST_PUBKEY_HEX],
+        replication_manifest={
+            "initial_model_sha256": "1" * 64,
+            "harness_sha256": "2" * 64,
+            "seeds": [42],
+            "compute_cost": {"estimated_flops": 1.0e6, "wall_clock_seconds": 0.5},
+        },
+    )
+    assert summary["evidence_bundles"][0]["conformal_shift_gate"]["accepted"] is True
+    assert summary["evidence_bundles"][0]["conformal_shift_gate"]["aborted"] is False
+
+    # Ausência de conformal_shift quando require_conformal_shift=True deve falhar fechado
+    no_conformal = {
+        k: v for k, v in r1["extensions"]["acal_calibration"].items() if k != "conformal_shift"
+    }
+    missing_verdict = validate_rsi_artifacts.validate_conformal_shift_coverage(
+        no_conformal,
+        require_conformal_shift=True,
+    )
+    assert missing_verdict.accepted is False
+    assert missing_verdict.aborted is True
+    assert missing_verdict.reason == "REJECTED_COVERAGE_EROSION"
+
+

@@ -48,6 +48,23 @@ RETIRED_MANIFESTS = [
     "billing-networkpolicy.yaml",
 ]
 
+REQUIRED_DR_RLS_TABLES = (
+    "provenance_observations",
+    "billing_meter_events",
+    "stripe_webhook_events",
+    "tenant_billing_accounts",
+    "stripe_invoices",
+    "revoked_tokens",
+    "api_keys",
+)
+RETIRED_001_MIGRATION_RE = re.compile(r"(?<![0-9])001_cloud_billing_rls\.sql")
+REQUIRED_EGRESS_EXCEPT_CIDRS = (
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "169.254.0.0/16",
+)
+
 
 def check_container_rust_toolchain_parity(repo_root: Path = REPO_ROOT) -> list[str]:
     """Fail closed if any container Rust builder FROM tag diverges from rust-toolchain.toml."""
@@ -343,6 +360,491 @@ def check_postgres_ha_multi_az_parity(pg_ha_path: Path) -> list[str]:
     return errors
 
 
+def check_nats_jetstream_ha(nats_path: Path) -> list[str]:
+    """Validate 3-node NATS JetStream Raft HA, headless DNS, PDB, zonal spread, and NetworkPolicy."""
+    errors: list[str] = []
+    if not nats_path.is_file():
+        return [f"missing manifest: {nats_path.name}"]
+
+    raw_text = nats_path.read_text(encoding="utf-8")
+    if "arkhe-billing-api" in raw_text:
+        errors.append("nats-jetstream.yaml must not reference retired arkhe-billing-api")
+
+    try:
+        import yaml  # type: ignore[import-untyped]
+    except ImportError:
+        return errors
+
+    docs = [doc for doc in yaml.safe_load_all(raw_text) if isinstance(doc, dict)]
+    services = [doc for doc in docs if doc.get("kind") == "Service"]
+    statefulsets = [doc for doc in docs if doc.get("kind") == "StatefulSet"]
+    pdbs = [doc for doc in docs if doc.get("kind") == "PodDisruptionBudget"]
+    netpols = [doc for doc in docs if doc.get("kind") == "NetworkPolicy"]
+
+    sts = next(
+        (doc for doc in statefulsets if doc.get("metadata", {}).get("name") == "arkhe-nats"),
+        None,
+    )
+    if not isinstance(sts, dict):
+        errors.append("nats-jetstream.yaml missing StatefulSet/arkhe-nats")
+    else:
+        sts_spec = sts.get("spec", {})
+        replicas = sts_spec.get("replicas")
+        if isinstance(replicas, bool) or not isinstance(replicas, int) or replicas < 3:
+            errors.append(
+                f"nats-jetstream.yaml StatefulSet/arkhe-nats must declare spec.replicas >= 3 for Raft HA (got: {replicas!r})"
+            )
+
+        service_name = sts_spec.get("serviceName")
+        headless_svc = next(
+            (
+                svc
+                for svc in services
+                if svc.get("metadata", {}).get("name") == service_name
+                and svc.get("spec", {}).get("clusterIP") == "None"
+            ),
+            None,
+        )
+        if not isinstance(headless_svc, dict):
+            errors.append(
+                "nats-jetstream.yaml StatefulSet/arkhe-nats spec.serviceName must reference a headless Service (spec.clusterIP: None)"
+            )
+        else:
+            headless_spec = headless_svc.get("spec", {})
+            if headless_spec.get("publishNotReadyAddresses") is not True:
+                errors.append(
+                    f"nats-jetstream.yaml headless Service/{service_name} must set publishNotReadyAddresses: true"
+                )
+            headless_ports = {
+                p.get("port") for p in headless_spec.get("ports", []) if isinstance(p, dict)
+            }
+            if 6222 not in headless_ports:
+                errors.append(
+                    f"nats-jetstream.yaml headless Service/{service_name} must expose cluster port 6222"
+                )
+
+        pod_spec = sts_spec.get("template", {}).get("spec", {})
+        constraints = pod_spec.get("topologySpreadConstraints")
+        if not isinstance(constraints, list) or not constraints:
+            errors.append(
+                "nats-jetstream.yaml StatefulSet/arkhe-nats must configure topologySpreadConstraints"
+            )
+        else:
+            has_zone_spread = any(
+                isinstance(c, dict)
+                and c.get("topologyKey") == "topology.kubernetes.io/zone"
+                and c.get("whenUnsatisfiable") == "DoNotSchedule"
+                and c.get("maxSkew") == 1
+                and c.get("labelSelector", {}).get("matchLabels", {}).get("app") == "arkhe-nats"
+                for c in constraints
+            )
+            if not has_zone_spread:
+                errors.append(
+                    "nats-jetstream.yaml StatefulSet/arkhe-nats topologySpreadConstraints must spread by "
+                    "topology.kubernetes.io/zone with maxSkew: 1, whenUnsatisfiable: DoNotSchedule, "
+                    "and labelSelector.matchLabels.app == 'arkhe-nats'"
+                )
+
+        containers = pod_spec.get("containers", [])
+        nats_container = next(
+            (c for c in containers if isinstance(c, dict) and c.get("name") == "nats"),
+            None,
+        )
+        if not isinstance(nats_container, dict):
+            errors.append("nats-jetstream.yaml StatefulSet/arkhe-nats missing container 'nats'")
+        else:
+            container_ports = {
+                p.get("containerPort")
+                for p in nats_container.get("ports", [])
+                if isinstance(p, dict)
+            }
+            if 6222 not in container_ports:
+                errors.append(
+                    "nats-jetstream.yaml container 'nats' must expose cluster containerPort 6222"
+                )
+            args = [str(a) for a in nats_container.get("args", [])]
+            for required_arg in (
+                "--jetstream",
+                "--cluster_name=arkhe-nats",
+                "--cluster=nats://0.0.0.0:6222",
+            ):
+                if required_arg not in args:
+                    errors.append(
+                        f"nats-jetstream.yaml container 'nats' missing required cluster arg: {required_arg}"
+                    )
+            routes_arg = next((a for a in args if a.startswith("--routes=")), "")
+            if not routes_arg:
+                errors.append(
+                    "nats-jetstream.yaml container 'nats' missing --routes= argument for Raft peers"
+                )
+            elif isinstance(service_name, str) and service_name:
+                for ordinal in range(3):
+                    expected_peer = (
+                        f"nats://arkhe-nats-{ordinal}.{service_name}."
+                        "arkhe-verify-cloud.svc.cluster.local:6222"
+                    )
+                    if expected_peer not in routes_arg:
+                        errors.append(
+                            f"nats-jetstream.yaml container 'nats' --routes missing peer: {expected_peer}"
+                        )
+
+    nats_pdb = next(
+        (
+            pdb
+            for pdb in pdbs
+            if pdb.get("spec", {}).get("selector", {}).get("matchLabels", {}).get("app")
+            == "arkhe-nats"
+        ),
+        None,
+    )
+    if not isinstance(nats_pdb, dict):
+        errors.append("nats-jetstream.yaml missing PodDisruptionBudget for app: arkhe-nats")
+    else:
+        min_avail = nats_pdb.get("spec", {}).get("minAvailable")
+        if isinstance(min_avail, bool) or not isinstance(min_avail, int) or min_avail < 2:
+            errors.append(
+                f"nats-jetstream.yaml PodDisruptionBudget must set minAvailable >= 2 (got: {min_avail!r})"
+            )
+
+    netpol = next(
+        (doc for doc in netpols if doc.get("metadata", {}).get("name") == "arkhe-nats-netpol"),
+        None,
+    )
+    if not isinstance(netpol, dict):
+        errors.append("nats-jetstream.yaml missing NetworkPolicy/arkhe-nats-netpol")
+    else:
+        np_spec = netpol.get("spec", {})
+        has_cluster_ingress = False
+        has_verify_client_ingress = False
+        for rule in np_spec.get("ingress", []):
+            if not isinstance(rule, dict):
+                continue
+            ports = {p.get("port") for p in rule.get("ports", []) if isinstance(p, dict)}
+            for peer in rule.get("from", []):
+                if not isinstance(peer, dict):
+                    continue
+                labels = peer.get("podSelector", {}).get("matchLabels", {})
+                if labels.get("app") == "arkhe-nats" and 6222 in ports:
+                    has_cluster_ingress = True
+                if labels.get("app") == "arkhe-verify-api" and 4222 in ports:
+                    has_verify_client_ingress = True
+        if not has_verify_client_ingress:
+            errors.append(
+                "nats-jetstream.yaml NetworkPolicy/arkhe-nats-netpol must allow ingress TCP 4222 from app: arkhe-verify-api"
+            )
+        if not has_cluster_ingress:
+            errors.append(
+                "nats-jetstream.yaml NetworkPolicy/arkhe-nats-netpol must allow intra-NATS ingress TCP 6222 from app: arkhe-nats"
+            )
+
+        has_cluster_egress = False
+        for rule in np_spec.get("egress", []):
+            if not isinstance(rule, dict):
+                continue
+            ports = {p.get("port") for p in rule.get("ports", []) if isinstance(p, dict)}
+            for peer in rule.get("to", []):
+                if not isinstance(peer, dict):
+                    continue
+                labels = peer.get("podSelector", {}).get("matchLabels", {})
+                if labels.get("app") == "arkhe-nats" and 6222 in ports:
+                    has_cluster_egress = True
+        if not has_cluster_egress:
+            errors.append(
+                "nats-jetstream.yaml NetworkPolicy/arkhe-nats-netpol must allow intra-NATS egress TCP 6222 to app: arkhe-nats"
+            )
+
+    return errors
+
+
+def check_networkpolicy_egress(netpol_path: Path) -> list[str]:
+    """Fail closed if any NetworkPolicy egress rule omits 'to' or allows unrestricted 0.0.0.0/0 without RFC1918/IMDS exceptions."""
+    errors: list[str] = []
+    if not netpol_path.is_file():
+        return [f"missing manifest: {netpol_path.name}"]
+
+    raw_text = netpol_path.read_text(encoding="utf-8")
+
+    try:
+        import yaml  # type: ignore[import-untyped]
+    except ImportError:
+        if "ipBlock:" not in raw_text:
+            errors.append(
+                f"{netpol_path.name} TCP 443 egress must restrict destination with an explicit ipBlock"
+            )
+        for cidr in REQUIRED_EGRESS_EXCEPT_CIDRS:
+            if cidr not in raw_text:
+                errors.append(
+                    f"{netpol_path.name} egress ipBlock.except missing required CIDR: {cidr}"
+                )
+        return errors
+
+    docs = [doc for doc in yaml.safe_load_all(raw_text) if isinstance(doc, dict)]
+    netpols = [doc for doc in docs if doc.get("kind") == "NetworkPolicy"]
+    if not netpols:
+        return [f"{netpol_path.name} missing NetworkPolicy document"]
+
+    has_constrained_https_egress = False
+    for doc in netpols:
+        name = doc.get("metadata", {}).get("name", "<unnamed>")
+        spec = doc.get("spec", {})
+        egress_rules = spec.get("egress")
+        if not isinstance(egress_rules, list) or not egress_rules:
+            errors.append(
+                f"{netpol_path.name} NetworkPolicy/{name} must declare non-empty spec.egress"
+            )
+            continue
+
+        for idx, rule in enumerate(egress_rules):
+            if not isinstance(rule, dict):
+                errors.append(
+                    f"{netpol_path.name} NetworkPolicy/{name} egress rule #{idx} must be a mapping"
+                )
+                continue
+
+            to_peers = rule.get("to")
+            if not isinstance(to_peers, list) or not to_peers:
+                errors.append(
+                    f"{netpol_path.name} NetworkPolicy/{name} egress rule #{idx} must define a non-empty 'to' block (unrestricted egress is forbidden)"
+                )
+                continue
+
+            ports = {
+                (str(p.get("protocol", "TCP")).upper(), p.get("port"))
+                for p in rule.get("ports", [])
+                if isinstance(p, dict)
+            }
+            is_https_rule = ("TCP", 443) in ports
+
+            for peer_idx, peer in enumerate(to_peers):
+                if not isinstance(peer, dict) or not peer:
+                    errors.append(
+                        f"{netpol_path.name} NetworkPolicy/{name} egress rule #{idx} peer #{peer_idx} must be a non-empty selector or ipBlock"
+                    )
+                    continue
+
+                ip_block = peer.get("ipBlock")
+                if ip_block is None:
+                    continue
+                if not isinstance(ip_block, dict):
+                    errors.append(
+                        f"{netpol_path.name} NetworkPolicy/{name} egress rule #{idx} peer #{peer_idx} ipBlock must be a mapping"
+                    )
+                    continue
+
+                cidr = str(ip_block.get("cidr", "")).strip()
+                except_raw = ip_block.get("except")
+                except_cidrs = (
+                    {str(c).strip() for c in except_raw if isinstance(c, str)}
+                    if isinstance(except_raw, list)
+                    else set()
+                )
+                missing_except = [c for c in REQUIRED_EGRESS_EXCEPT_CIDRS if c not in except_cidrs]
+                if cidr == "0.0.0.0/0" or is_https_rule:
+                    if missing_except:
+                        errors.append(
+                            f"{netpol_path.name} NetworkPolicy/{name} egress rule #{idx} ipBlock "
+                            f"(cidr={cidr!r}) must exclude RFC1918 and IMDS CIDRs in 'except'; "
+                            f"missing: {', '.join(missing_except)}"
+                        )
+                    elif cidr == "0.0.0.0/0" and is_https_rule:
+                        has_constrained_https_egress = True
+
+    if not has_constrained_https_egress:
+        errors.append(
+            f"{netpol_path.name} must define a TCP 443 egress rule with ipBlock cidr 0.0.0.0/0 "
+            f"excluding {', '.join(REQUIRED_EGRESS_EXCEPT_CIDRS)}"
+        )
+
+    return errors
+
+
+def check_ingress_probe_routes(ingress_path: Path) -> list[str]:
+    """Validate Ingress routes: enforce /v1/verify, /v1/billing, /readyz and forbid external /health."""
+    errors: list[str] = []
+    if not ingress_path.is_file():
+        return [f"missing manifest: {ingress_path.name}"]
+
+    raw_text = ingress_path.read_text(encoding="utf-8")
+    routes: dict[str, tuple[str, str]] = {}
+
+    try:
+        import yaml  # type: ignore[import-untyped]
+    except ImportError:
+        routes = parse_ingress_routes(raw_text)
+    else:
+        docs = [doc for doc in yaml.safe_load_all(raw_text) if isinstance(doc, dict)]
+        ingresses = [doc for doc in docs if doc.get("kind") == "Ingress"]
+        if not ingresses:
+            return [f"{ingress_path.name} missing Ingress document"]
+        for doc in ingresses:
+            for rule in doc.get("spec", {}).get("rules", []) or []:
+                if not isinstance(rule, dict):
+                    continue
+                for entry in rule.get("http", {}).get("paths", []) or []:
+                    if not isinstance(entry, dict):
+                        continue
+                    path = entry.get("path")
+                    path_type = entry.get("pathType") or ""
+                    svc_name = entry.get("backend", {}).get("service", {}).get("name") or ""
+                    if isinstance(path, str):
+                        routes[path] = (str(path_type), str(svc_name))
+
+    if "/health" in routes:
+        errors.append(
+            f"{ingress_path.name} must not expose liveness route /health externally; use /readyz (Exact) instead"
+        )
+    if routes.get("/readyz") != ("Exact", "arkhe-verify-api"):
+        errors.append(
+            f"{ingress_path.name} must route /readyz (Exact) to arkhe-verify-api, got {routes.get('/readyz')}"
+        )
+    if routes.get("/v1/verify") != ("Exact", "arkhe-verify-api"):
+        errors.append(
+            f"{ingress_path.name} must route /v1/verify (Exact) to arkhe-verify-api, got {routes.get('/v1/verify')}"
+        )
+    if routes.get("/v1/billing") != ("Prefix", "arkhe-verify-api"):
+        errors.append(
+            f"{ingress_path.name} must route /v1/billing (Prefix) to arkhe-verify-api, got {routes.get('/v1/billing')}"
+        )
+
+    return errors
+
+
+def check_deployment_hpa_replicas_conflict(deploy_path: Path, hpa_path: Path) -> list[str]:
+    """Fail closed if a Deployment declares spec.replicas while an HPA targets the same Deployment."""
+    errors: list[str] = []
+    if not deploy_path.is_file():
+        return [f"missing manifest: {deploy_path.name}"]
+    if not hpa_path.is_file():
+        return [f"missing manifest: {hpa_path.name}"]
+
+    deploy_text = deploy_path.read_text(encoding="utf-8")
+    hpa_text = hpa_path.read_text(encoding="utf-8")
+
+    try:
+        import yaml  # type: ignore[import-untyped]
+    except ImportError:
+        if "kind: HorizontalPodAutoscaler" in hpa_text and re.search(
+            r"^\s*replicas\s*:", deploy_text, flags=re.MULTILINE
+        ):
+            errors.append(
+                f"{deploy_path.name} must not declare spec.replicas when {hpa_path.name} defines an HPA for the same Deployment"
+            )
+        return errors
+
+    deploy_docs = [doc for doc in yaml.safe_load_all(deploy_text) if isinstance(doc, dict)]
+    hpa_docs = [doc for doc in yaml.safe_load_all(hpa_text) if isinstance(doc, dict)]
+
+    hpa_targets: set[str] = set()
+    for doc in hpa_docs:
+        if doc.get("kind") != "HorizontalPodAutoscaler":
+            continue
+        target = doc.get("spec", {}).get("scaleTargetRef", {})
+        if target.get("kind") == "Deployment" and isinstance(target.get("name"), str):
+            hpa_targets.add(target["name"])
+
+    for doc in deploy_docs:
+        if doc.get("kind") != "Deployment":
+            continue
+        name = doc.get("metadata", {}).get("name")
+        if name in hpa_targets and "replicas" in doc.get("spec", {}):
+            errors.append(
+                f"{deploy_path.name} Deployment/{name} must omit spec.replicas because "
+                f"{hpa_path.name} manages replicas via HorizontalPodAutoscaler"
+            )
+
+    return errors
+
+
+def check_pg_dr_rehearsal_and_runbook(
+    rehearsal_path: Path | None = None,
+    runbook_path: Path | None = None,
+) -> list[str]:
+    """Fail closed if pg_dr_rehearsal.sh or RUNBOOK-SRE.md drifts from DR/RLS invariants."""
+    errors: list[str] = []
+    rehearsal = rehearsal_path or (CLOUD_DIR / "scripts" / "pg_dr_rehearsal.sh")
+    runbook = runbook_path or (CLOUD_DIR / "RUNBOOK-SRE.md")
+
+    if not rehearsal.is_file():
+        errors.append(f"missing DR rehearsal script: {rehearsal}")
+    else:
+        rehearsal_bytes = rehearsal.read_bytes()
+        if b"\r\n" in rehearsal_bytes:
+            errors.append(f"{rehearsal.name} must not contain CRLF line endings")
+        rehearsal_text = rehearsal_bytes.decode("utf-8")
+
+        if "pg_restore --list" in rehearsal_text:
+            errors.append(
+                f"{rehearsal.name} must not rely on superficial 'pg_restore --list'; "
+                "perform an isolated restore into a disposable database with pg_restore --exit-on-error"
+            )
+
+        if "migrations/*.sql" not in rehearsal_text and "*.sql" not in rehearsal_text:
+            errors.append(
+                f"{rehearsal.name} must apply all ordered SQL migrations via migrations/*.sql"
+            )
+
+        for required_token, reason in (
+            ("DO $$", "fail-closed PL/pgSQL DO $$ block for FORCE RLS verification"),
+            ("RAISE EXCEPTION", "fail-closed RAISE EXCEPTION when FORCE RLS is missing"),
+            ("relrowsecurity", "pg_class.relrowsecurity check"),
+            ("relforcerowsecurity", "pg_class.relforcerowsecurity check"),
+            ("pg_dump", "logical backup via pg_dump"),
+            ("--format=custom", "custom-format pg_dump archive"),
+            ("CREATE DATABASE", "disposable rehearsal database creation"),
+            ("DROP DATABASE IF EXISTS", "disposable rehearsal database cleanup"),
+            ("trap cleanup EXIT", "guaranteed cleanup trap on exit"),
+            ("pg_restore", "real logical restore via pg_restore"),
+            ("--no-owner", "pg_restore --no-owner flag"),
+            ("--exit-on-error", "pg_restore --exit-on-error fail-closed flag"),
+            ("arkhe-cloud-pg-dr-rehearsal/v1", "deterministic JSON evidence schema"),
+        ):
+            if required_token not in rehearsal_text:
+                errors.append(
+                    f"{rehearsal.name} missing required fail-closed DR control "
+                    f"({reason}): {required_token}"
+                )
+
+        for table in REQUIRED_DR_RLS_TABLES:
+            if f"'{table}'" not in rehearsal_text:
+                errors.append(
+                    f"{rehearsal.name} missing required multi-tenant table in FORCE RLS assertion: {table}"
+                )
+
+        if not re.search(
+            r"assert_force_rls[^\n]*REHEARSAL_URL|psql[^\n]*REHEARSAL_URL[^\n]*relforcerowsecurity",
+            rehearsal_text,
+        ):
+            errors.append(
+                f"{rehearsal.name} must verify FORCE RLS integrity on the restored rehearsal database"
+            )
+
+    if not runbook.is_file():
+        errors.append(f"missing SRE runbook: {runbook}")
+    else:
+        runbook_bytes = runbook.read_bytes()
+        if b"\r\n" in runbook_bytes:
+            errors.append(f"{runbook.name} must not contain CRLF line endings")
+        runbook_text = runbook_bytes.decode("utf-8")
+
+        if "arkhe-billing-api" in runbook_text:
+            errors.append(f"{runbook.name} must not reference retired arkhe-billing-api")
+        if RETIRED_001_MIGRATION_RE.search(runbook_text):
+            errors.append(f"{runbook.name} must not reference retired 001_cloud_billing_rls.sql")
+
+        for required_token in (
+            "arkhe-verify-api",
+            "migrations/",
+            "pg_dr_rehearsal.sh",
+            "arkhe-cloud-pg-dr-rehearsal/v1",
+        ):
+            if required_token not in runbook_text:
+                errors.append(
+                    f"{runbook.name} missing required operational reference: {required_token}"
+                )
+
+    return errors
+
+
 def main() -> int:
     errors = []
 
@@ -385,7 +887,15 @@ def main() -> int:
         if token not in deployment:
             errors.append(f"deployment.yaml missing required setting: {token}")
 
-    netpol = (CLOUD_DIR / "networkpolicy.yaml").read_text(encoding="utf-8")
+    errors.extend(
+        check_deployment_hpa_replicas_conflict(
+            CLOUD_DIR / "deployment.yaml",
+            CLOUD_DIR / "hpa-pdb.yaml",
+        )
+    )
+
+    netpol_path = CLOUD_DIR / "networkpolicy.yaml"
+    netpol = netpol_path.read_text(encoding="utf-8")
     for token in [
         "app: arkhe-verify-api",
         "cnpg.io/poolerName: arkhe-postgres-pooler-rw",
@@ -400,13 +910,31 @@ def main() -> int:
         errors.append(
             "networkpolicy.yaml must not allow direct egress to PostgreSQL port 5432; route via CNPG Pooler port 6432"
         )
+    errors.extend(check_networkpolicy_egress(netpol_path))
 
-    nats = (CLOUD_DIR / "nats-jetstream.yaml").read_text(encoding="utf-8")
-    for token in ["--jetstream", "port: 4222", "name: arkhe-nats", "readOnlyRootFilesystem: true"]:
+    nats_path = CLOUD_DIR / "nats-jetstream.yaml"
+    nats = nats_path.read_text(encoding="utf-8")
+    for token in [
+        "--jetstream",
+        "--cluster_name=arkhe-nats",
+        "--cluster=nats://0.0.0.0:6222",
+        "--routes=",
+        "port: 4222",
+        "port: 6222",
+        "clusterIP: None",
+        "kind: PodDisruptionBudget",
+        "minAvailable: 2",
+        "topology.kubernetes.io/zone",
+        "whenUnsatisfiable: DoNotSchedule",
+        "name: arkhe-nats",
+        "readOnlyRootFilesystem: true",
+    ]:
         if token not in nats:
             errors.append(f"nats-jetstream.yaml missing required setting: {token}")
+    errors.extend(check_nats_jetstream_ha(nats_path))
 
-    ingress = (CLOUD_DIR / "ingress-tls-waf.yaml").read_text(encoding="utf-8")
+    ingress_path = CLOUD_DIR / "ingress-tls-waf.yaml"
+    ingress = ingress_path.read_text(encoding="utf-8")
     for token in [
         "TLSv1.3",
         'enable-modsecurity: "true"',
@@ -417,19 +945,12 @@ def main() -> int:
         'nginx.ingress.kubernetes.io/proxy-next-upstream: "error timeout http_502 http_503"',
         "/v1/verify",
         "/v1/billing",
+        "/readyz",
     ]:
         if token not in ingress:
             errors.append(f"ingress-tls-waf.yaml missing required setting: {token}")
 
-    routes = parse_ingress_routes(ingress)
-    if routes.get("/v1/verify") != ("Exact", "arkhe-verify-api"):
-        errors.append(
-            f"ingress-tls-waf.yaml must route /v1/verify (Exact) to arkhe-verify-api, got {routes.get('/v1/verify')}"
-        )
-    if routes.get("/v1/billing") != ("Prefix", "arkhe-verify-api"):
-        errors.append(
-            f"ingress-tls-waf.yaml must route /v1/billing (Prefix) to arkhe-verify-api, got {routes.get('/v1/billing')}"
-        )
+    errors.extend(check_ingress_probe_routes(ingress_path))
 
     pg_ha_path = CLOUD_DIR / "postgres-ha.yaml"
     pg_ha = pg_ha_path.read_text(encoding="utf-8")
@@ -575,6 +1096,12 @@ def main() -> int:
 
     errors.extend(check_compose_initdb(CLOUD_DIR.parent / "compose.yaml"))
     errors.extend(check_container_rust_toolchain_parity(REPO_ROOT))
+    errors.extend(
+        check_pg_dr_rehearsal_and_runbook(
+            CLOUD_DIR / "scripts" / "pg_dr_rehearsal.sh",
+            CLOUD_DIR / "RUNBOOK-SRE.md",
+        )
+    )
 
     if errors:
         for err in errors:

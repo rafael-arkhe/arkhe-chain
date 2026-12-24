@@ -21,13 +21,16 @@ from arkhe_serving_gateway import (
     PROBLEM_JSON_CONTENT_TYPE,
     ArkheAskCitationVerifier,
     ArkheNativeCitationVerifier,
+    AsyncClosableProtocol,
     AsyncInferenceJobRequest,
     CanaryRegistry,
     CitationGateMode,
+    CitationProofContract,
     ContainmentLevel,
     DlpViolationReason,
     EgressDlpPolicy,
     EgressDlpScanner,
+    EvidenceChunk,
     ExecutionState,
     FinalitySinkState,
     GatewayConfig,
@@ -41,6 +44,7 @@ from arkhe_serving_gateway import (
     RedisJobQueue,
     ServingBackend,
     ServingStreamRequest,
+    StreamEvent,
     StreamEventType,
     SyntheticProvenanceTag,
     TranscriptChunk,
@@ -50,10 +54,15 @@ from arkhe_serving_gateway import (
     TtsAntiDeepfakeRejectedError,
     TtsAudioChunk,
     TtsVoicePolicy,
+    UpstreamInferenceProxy,
+    UpstreamServingError,
+    VisionExtractRequest,
     VoiceEventType,
     WhisperStreamingSttAdapter,
     create_serving_gateway_app,
+    derive_serving_epistemic_state,
 )
+from pydantic import ValidationError
 from starlette.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
@@ -3011,3 +3020,1282 @@ def test_serving_gateway_errors_return_rfc9457_and_match_openapi_snapshot() -> N
         await mock_client.aclose()
 
     asyncio.run(_run())
+
+
+def test_serving_gateway_derives_epistemic_state_from_verified_citation_and_card_artifacts() -> (
+    None
+):
+    """Teste consumidor AACA: deriva estado epistêmico exclusivamente de citações e digest verificados."""
+    card_digest = "a" * 64
+    evidence_payload = [
+        {
+            "id": "ev-aaca-1",
+            "text": "Recibos AFiR utilizam assinatura ML-DSA-65 e hash BLAKE3 com verificação fail-closed.",
+            "tenant_id": "tenant-aaca",
+        }
+    ]
+    supported_answer = "Recibos AFiR utilizam assinatura ML-DSA-65 e hash BLAKE3."
+    unsupported_answer = "Recibos AFiR utilizam assinatura RSA-2048 sem verificação."
+
+    async def _run() -> None:
+        # 1) Citação verificada SEM algorithm_card_digest -> EMPIRICALLY_VALIDATED
+        mock_supported = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(200, content=_vllm_sse_bytes([supported_answer]))
+            )
+        )
+        app_empirical = create_serving_gateway_app(
+            GatewayConfig(
+                vllm_base_url="http://vllm.local",
+                allow_insecure_unauthenticated=True,
+                citation_gate_mode=CitationGateMode.ARKHE_NATIVE,
+            ),
+            upstream_client=mock_supported,
+            job_queue=InMemoryJobQueue(),
+            run_background_worker=False,
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app_empirical), base_url="http://gateway.test"
+        ) as client:
+            resp = await client.post(
+                "/v1/serving/stream",
+                json={
+                    "tenant_id": "tenant-aaca",
+                    "model": "qwen2.5",
+                    "prompt": "Qual assinatura os recibos AFiR utilizam?",
+                    "evidence": evidence_payload,
+                },
+            )
+            assert resp.status_code == 200
+            events = _parse_sse_events(resp.text)
+            verified_ev = next(e for e in events if e["event"] == "citation_verified")
+            done_ev = next(e for e in events if e["event"] == "done")
+            assert verified_ev["derived_epistemic_state"] == "EMPIRICALLY_VALIDATED"
+            assert verified_ev.get("algorithm_card_digest") is None
+            assert (
+                verified_ev["citation_proof"]["derived_epistemic_state"] == "EMPIRICALLY_VALIDATED"
+            )
+            assert verified_ev["citation_proof"].get("algorithm_card_digest") is None
+            assert done_ev["derived_epistemic_state"] == "EMPIRICALLY_VALIDATED"
+
+            # Tentativa de auto-declarar rótulo epistêmico no payload HTTP -> 422 fail-closed.
+            resp_forged = await client.post(
+                "/v1/serving/stream",
+                json={
+                    "tenant_id": "tenant-aaca",
+                    "model": "qwen2.5",
+                    "prompt": "Qual assinatura os recibos AFiR utilizam?",
+                    "evidence": evidence_payload,
+                    "derived_epistemic_state": "CALIBRATED_UNDER_SHIFT",
+                },
+            )
+            assert resp_forged.status_code == 422
+
+        # 2) Citação verificada COM algorithm_card_digest verificado -> CALIBRATED_UNDER_SHIFT
+        app_calibrated = create_serving_gateway_app(
+            GatewayConfig(
+                vllm_base_url="http://vllm.local",
+                allow_insecure_unauthenticated=True,
+                citation_gate_mode=CitationGateMode.ARKHE_NATIVE,
+                algorithm_card_digest=card_digest,
+            ),
+            upstream_client=mock_supported,
+            job_queue=InMemoryJobQueue(),
+            run_background_worker=False,
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app_calibrated), base_url="http://gateway.test"
+        ) as client:
+            resp = await client.post(
+                "/v1/serving/stream",
+                json={
+                    "tenant_id": "tenant-aaca",
+                    "model": "qwen2.5",
+                    "prompt": "Qual assinatura os recibos AFiR utilizam?",
+                    "evidence": evidence_payload,
+                    "buffer_until_verified": True,
+                },
+            )
+            assert resp.status_code == 200
+            events = _parse_sse_events(resp.text)
+            verified_ev = next(e for e in events if e["event"] == "citation_verified")
+            done_ev = next(e for e in events if e["event"] == "done")
+            assert verified_ev["derived_epistemic_state"] == "CALIBRATED_UNDER_SHIFT"
+            assert verified_ev["algorithm_card_digest"] == card_digest
+            assert (
+                verified_ev["citation_proof"]["derived_epistemic_state"] == "CALIBRATED_UNDER_SHIFT"
+            )
+            assert verified_ev["citation_proof"]["algorithm_card_digest"] == card_digest
+            assert done_ev["derived_epistemic_state"] == "CALIBRATED_UNDER_SHIFT"
+            assert done_ev["algorithm_card_digest"] == card_digest
+
+        # 3) Citação rejeitada -> UNVERIFIED e sem algorithm_card_digest
+        mock_unsupported = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(200, content=_vllm_sse_bytes([unsupported_answer]))
+            )
+        )
+        app_rejected = create_serving_gateway_app(
+            GatewayConfig(
+                vllm_base_url="http://vllm.local",
+                allow_insecure_unauthenticated=True,
+                citation_gate_mode=CitationGateMode.ARKHE_NATIVE,
+                algorithm_card_digest=card_digest,
+            ),
+            upstream_client=mock_unsupported,
+            job_queue=InMemoryJobQueue(),
+            run_background_worker=False,
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app_rejected), base_url="http://gateway.test"
+        ) as client:
+            resp = await client.post(
+                "/v1/serving/stream",
+                json={
+                    "tenant_id": "tenant-aaca",
+                    "model": "qwen2.5",
+                    "prompt": "Qual assinatura os recibos AFiR utilizam?",
+                    "evidence": evidence_payload,
+                },
+            )
+            assert resp.status_code == 200
+            events = _parse_sse_events(resp.text)
+            rejected_ev = next(e for e in events if e["event"] == "citation_rejected")
+            assert rejected_ev["derived_epistemic_state"] == "UNVERIFIED"
+            assert rejected_ev.get("algorithm_card_digest") is None
+            assert rejected_ev.get("citation_proof") is None
+
+        # 4) Contratos Pydantic rejeitam rótulos epistêmicos auto-declarados sem artefatos verificados.
+        with pytest.raises(ValidationError):
+            CitationProofContract(
+                tenant_id="tenant-aaca",
+                evidence_ids=["ev-aaca-1"],
+                record_digest="b" * 64,
+                verifier_backend=CitationGateMode.ARKHE_NATIVE,
+                algorithm_card_digest=None,
+                derived_epistemic_state="CALIBRATED_UNDER_SHIFT",
+            )
+        with pytest.raises(ValidationError):
+            StreamEvent(
+                event=StreamEventType.CITATION_REJECTED,
+                sequence=1,
+                error_code="unsupported_claim",
+                detail="Rejeitado",
+                http_status=422,
+                derived_epistemic_state="EMPIRICALLY_VALIDATED",
+            )
+
+        # 5) ArkheAskCitationVerifier rejeita rótulo epistêmico auto-declarado pelo upstream.
+        mock_forged_ask = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(
+                    200,
+                    json={
+                        "citation_proof": {
+                            "tenant_id": "tenant-aaca",
+                            "evidence_ids": ["ev-aaca-1"],
+                            "record_digest": "c" * 64,
+                            "derived_epistemic_state": "CALIBRATED_UNDER_SHIFT",
+                        }
+                    },
+                )
+            )
+        )
+        ask_verifier = ArkheAskCitationVerifier(
+            "http://arkhe-ask.local",
+            client=mock_forged_ask,
+        )
+        with pytest.raises(UpstreamServingError) as exc_info:
+            await ask_verifier.verify(
+                tenant_id="tenant-aaca",
+                query="Qual assinatura?",
+                answer=supported_answer,
+                evidence=[
+                    EvidenceChunk(
+                        id="ev-aaca-1",
+                        text=evidence_payload[0]["text"],
+                        tenant_id="tenant-aaca",
+                    )
+                ],
+                claims=[],
+            )
+        assert exc_info.value.error_code == "self_declared_epistemic_state"
+
+        await mock_supported.aclose()
+        await mock_unsupported.aclose()
+        await mock_forged_ask.aclose()
+
+    asyncio.run(_run())
+
+
+def test_serving_gateway_rejects_all_zero_algorithm_card_digest_placeholder() -> None:
+    """Teste consumidor fail-closed: rejeita digest placeholder zerado ('0'*64) sem promover para CALIBRATED_UNDER_SHIFT."""
+    zero_digest = "0" * 64
+    prefixed_zero_digest = f"0x{zero_digest}"
+    evidence_payload = [
+        {
+            "id": "ev-zero-1",
+            "text": "Recibos AFiR utilizam assinatura ML-DSA-65 e hash BLAKE3 com verificação fail-closed.",
+            "tenant_id": "tenant-zero",
+        }
+    ]
+    supported_answer = "Recibos AFiR utilizam assinatura ML-DSA-65 e hash BLAKE3."
+
+    # 1) CitationProofContract rejeita algorithm_card_digest zerado (com ou sem prefixo 0x).
+    for candidate in (zero_digest, prefixed_zero_digest):
+        with pytest.raises(ValueError, match="não pode ser digest placeholder zerado"):
+            CitationProofContract(
+                tenant_id="tenant-zero",
+                evidence_ids=["ev-zero-1"],
+                record_digest="d" * 64,
+                verifier_backend=CitationGateMode.ARKHE_ASK,
+                algorithm_card_digest=candidate,
+                derived_epistemic_state="CALIBRATED_UNDER_SHIFT",
+            )
+
+    # 2) derive_serving_epistemic_state nunca promove digest zerado para CALIBRATED_UNDER_SHIFT.
+    for candidate in (zero_digest, prefixed_zero_digest, f"  0X{zero_digest}  "):
+        with pytest.raises(ValueError, match="não pode ser digest placeholder zerado"):
+            derive_serving_epistemic_state(
+                verified=True,
+                record_digest="d" * 64,
+                evidence_ids=["ev-zero-1"],
+                algorithm_card_digest=candidate,
+            )
+
+    # 3) GatewayConfig rejeita algorithm_card_digest zerado na inicialização.
+    with pytest.raises(ValueError, match="não pode ser digest placeholder zerado"):
+        GatewayConfig(
+            vllm_base_url="http://vllm.local",
+            allow_insecure_unauthenticated=True,
+            algorithm_card_digest=zero_digest,
+        )
+
+    async def _run() -> None:
+        # 4) ArkheAskCitationVerifier.verify rejeita fail-closed resposta upstream com algorithm_card_digest zerado.
+        for candidate in (zero_digest, prefixed_zero_digest):
+            mock_zero_ask = httpx.AsyncClient(
+                transport=httpx.MockTransport(
+                    lambda _req, digest=candidate: httpx.Response(
+                        200,
+                        json={
+                            "citation_proof": {
+                                "tenant_id": "tenant-zero",
+                                "evidence_ids": ["ev-zero-1"],
+                                "record_digest": "e" * 64,
+                                "algorithm_card_digest": digest,
+                            }
+                        },
+                    )
+                )
+            )
+            ask_verifier = ArkheAskCitationVerifier(
+                "http://arkhe-ask.local",
+                client=mock_zero_ask,
+            )
+            with pytest.raises(UpstreamServingError) as exc_info:
+                await ask_verifier.verify(
+                    tenant_id="tenant-zero",
+                    query="Qual assinatura?",
+                    answer=supported_answer,
+                    evidence=[
+                        EvidenceChunk(
+                            id="ev-zero-1",
+                            text=evidence_payload[0]["text"],
+                            tenant_id="tenant-zero",
+                        )
+                    ],
+                    claims=[],
+                )
+            assert exc_info.value.error_code == "invalid_verifier_response"
+            await mock_zero_ask.aclose()
+
+        # 5) Fluxo HTTP end-to-end /v1/serving/stream falha fechado (503) sem emitir CALIBRATED_UNDER_SHIFT.
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v1/chat/completions":
+                return httpx.Response(
+                    200,
+                    content=_vllm_sse_bytes([supported_answer]),
+                    headers={"content-type": "text/event-stream"},
+                )
+            if request.url.path == "/v1/ask":
+                return httpx.Response(
+                    200,
+                    json={
+                        "citation_proof": {
+                            "tenant_id": "tenant-zero",
+                            "evidence_ids": ["ev-zero-1"],
+                            "record_digest": "f" * 64,
+                            "algorithm_card_digest": zero_digest,
+                        }
+                    },
+                )
+            return httpx.Response(404)
+
+        mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        app = create_serving_gateway_app(
+            GatewayConfig(
+                vllm_base_url="http://vllm.local",
+                arkhe_ask_url="http://arkhe-ask.local",
+                citation_gate_mode=CitationGateMode.ARKHE_ASK,
+                allow_insecure_unauthenticated=True,
+            ),
+            upstream_client=mock_client,
+            verifier=ArkheAskCitationVerifier("http://arkhe-ask.local", client=mock_client),
+            job_queue=InMemoryJobQueue(),
+            run_background_worker=False,
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://gateway.test"
+        ) as client:
+            resp = await client.post(
+                "/v1/serving/stream",
+                json={
+                    "tenant_id": "tenant-zero",
+                    "model": "qwen2.5",
+                    "prompt": "Qual assinatura os recibos AFiR utilizam?",
+                    "evidence": evidence_payload,
+                    "buffer_until_verified": True,
+                },
+            )
+            assert resp.status_code == 503
+            body = resp.json()
+            assert body["fail_closed"] is True
+            assert body["error"] == "invalid_verifier_response"
+            assert "CALIBRATED_UNDER_SHIFT" not in resp.text
+
+        await mock_client.aclose()
+
+    asyncio.run(_run())
+
+
+def test_serving_gateway_http_caching_etag_304_and_cache_control() -> None:
+    """Teste consumidor: caching HTTP condicional (ETag forte, If-None-Match -> 304, Cache-Control, Vary)."""
+
+    async def _run() -> None:
+        mock_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(200, content=_vllm_sse_bytes(["Resposta ok."]))
+            )
+        )
+        queue = InMemoryJobQueue()
+        app = create_serving_gateway_app(
+            GatewayConfig(
+                vllm_base_url="http://vllm.local",
+                api_bearer_token="secret-http-cache-token",
+                rate_limit_requests=30,
+            ),
+            upstream_client=mock_client,
+            verifier=ArkheNativeCitationVerifier(),
+            job_queue=queue,
+            run_background_worker=False,
+        )
+
+        auth_headers = {
+            "Authorization": "Bearer secret-http-cache-token",
+            "X-Tenant-Id": "tenant-cache",
+        }
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://gateway.test"
+        ) as client:
+            # 1) /healthz e /metrics emitem Cache-Control: no-store.
+            health_resp = await client.get("/healthz")
+            assert health_resp.status_code == 200
+            assert health_resp.headers.get("cache-control") == "no-store"
+
+            metrics_resp = await client.get("/metrics")
+            assert metrics_resp.status_code == 200
+            assert metrics_resp.headers.get("cache-control") == "no-store"
+
+            # 2) Enfileira job (estado inicial: queued) e consulta status.
+            enqueue_resp = await client.post(
+                "/v1/serving/jobs",
+                headers={"Authorization": "Bearer secret-http-cache-token"},
+                json={
+                    "request": {
+                        "tenant_id": "tenant-cache",
+                        "model": "qwen2.5",
+                        "prompt": "Resumo do cache HTTP",
+                    }
+                },
+            )
+            assert enqueue_resp.status_code == 202
+            job_id = enqueue_resp.json()["job_id"]
+
+            resp_200 = await client.get(f"/v1/serving/jobs/{job_id}", headers=auth_headers)
+            assert resp_200.status_code == 200
+            etag_queued = resp_200.headers.get("etag")
+            assert etag_queued is not None
+            assert etag_queued.startswith('"') and etag_queued.endswith('"')
+            assert len(etag_queued) == 66  # "<64 hex chars>"
+
+            expected_canonical = json.dumps(
+                resp_200.json(),
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+            ).encode("utf-8")
+            expected_etag = f'"{hashlib.sha256(expected_canonical).hexdigest()}"'
+            assert etag_queued == expected_etag
+            assert resp_200.headers.get("cache-control") == "private, no-cache"
+            assert resp_200.headers.get("vary") == "Authorization, X-Tenant-Id"
+
+            # 3) If-None-Match exato -> 304 Not Modified com corpo vazio e cabeçalhos preservados.
+            resp_304 = await client.get(
+                f"/v1/serving/jobs/{job_id}",
+                headers={**auth_headers, "If-None-Match": etag_queued},
+            )
+            assert resp_304.status_code == 304
+            assert resp_304.content == b""
+            assert resp_304.headers.get("etag") == etag_queued
+            assert resp_304.headers.get("cache-control") == "private, no-cache"
+            assert resp_304.headers.get("vary") == "Authorization, X-Tenant-Id"
+
+            # 4) If-None-Match com formato fraco W/<etag> (RFC 9110 §13.1.2) -> 304 Not Modified.
+            resp_304_weak = await client.get(
+                f"/v1/serving/jobs/{job_id}",
+                headers={**auth_headers, "If-None-Match": f"W/{etag_queued}"},
+            )
+            assert resp_304_weak.status_code == 304
+            assert resp_304_weak.content == b""
+            assert resp_304_weak.headers.get("etag") == etag_queued
+            assert resp_304_weak.headers.get("cache-control") == "private, no-cache"
+            assert resp_304_weak.headers.get("vary") == "Authorization, X-Tenant-Id"
+
+            # 5) If-None-Match com lista de ETags contendo match fraco -> 304 Not Modified.
+            resp_304_list = await client.get(
+                f"/v1/serving/jobs/{job_id}",
+                headers={
+                    **auth_headers,
+                    "If-None-Match": f'"{"0" * 64}", W/{etag_queued}',
+                },
+            )
+            assert resp_304_list.status_code == 304
+            assert resp_304_list.content == b""
+
+            # 6) If-None-Match divergente -> 200 OK com mesmo ETag atual.
+            resp_mismatch = await client.get(
+                f"/v1/serving/jobs/{job_id}",
+                headers={**auth_headers, "If-None-Match": f'"{"f" * 64}"'},
+            )
+            assert resp_mismatch.status_code == 200
+            assert resp_mismatch.headers.get("etag") == etag_queued
+            assert resp_mismatch.json()["job_id"] == job_id
+
+            # 7) Mudança de estado para terminal (completed) gera novo ETag e Cache-Control imutável.
+            record = await queue.get(job_id)
+            assert record is not None
+            await queue.update(
+                record.model_copy(
+                    update={
+                        "status": JobStatus.COMPLETED,
+                        "answer": "Resposta final concluída.",
+                    }
+                )
+            )
+            resp_completed = await client.get(
+                f"/v1/serving/jobs/{job_id}",
+                headers={**auth_headers, "If-None-Match": etag_queued},
+            )
+            assert resp_completed.status_code == 200
+            etag_completed = resp_completed.headers.get("etag")
+            assert etag_completed is not None
+            assert etag_completed != etag_queued
+            assert resp_completed.headers.get("cache-control") == "private, max-age=60, immutable"
+            assert resp_completed.headers.get("vary") == "Authorization, X-Tenant-Id"
+
+            # 8) Revalidação com o novo ETag em estado terminal -> 304 Not Modified com cache imutável.
+            resp_completed_304 = await client.get(
+                f"/v1/serving/jobs/{job_id}",
+                headers={**auth_headers, "If-None-Match": etag_completed},
+            )
+            assert resp_completed_304.status_code == 304
+            assert resp_completed_304.content == b""
+            assert resp_completed_304.headers.get("etag") == etag_completed
+            assert (
+                resp_completed_304.headers.get("cache-control") == "private, max-age=60, immutable"
+            )
+            assert resp_completed_304.headers.get("vary") == "Authorization, X-Tenant-Id"
+
+            # 9) Estado terminal failed também usa Cache-Control imutável e invalida ETag anterior.
+            record_after = await queue.get(job_id)
+            assert record_after is not None
+            await queue.update(
+                record_after.model_copy(
+                    update={
+                        "status": JobStatus.FAILED,
+                        "error_code": "worker_error",
+                        "detail": "Falha simulada",
+                    }
+                )
+            )
+            resp_failed = await client.get(
+                f"/v1/serving/jobs/{job_id}",
+                headers={**auth_headers, "If-None-Match": etag_completed},
+            )
+            assert resp_failed.status_code == 200
+            etag_failed = resp_failed.headers.get("etag")
+            assert etag_failed is not None
+            assert etag_failed != etag_completed
+            assert resp_failed.headers.get("cache-control") == "private, max-age=60, immutable"
+            assert resp_failed.headers.get("vary") == "Authorization, X-Tenant-Id"
+
+        await mock_client.aclose()
+
+    asyncio.run(_run())
+
+
+def test_async_closable_protocol_and_gateway_config_pool_limits() -> None:
+    """Valida o contrato `AsyncClosableProtocol` e limites fail-closed de pool HTTP em `GatewayConfig`."""
+
+    class _ClosableResource:
+        def __init__(self) -> None:
+            self.closed = False
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    class _NonClosableResource:
+        pass
+
+    resource = _ClosableResource()
+    assert isinstance(resource, AsyncClosableProtocol)
+    assert not isinstance(_NonClosableResource(), AsyncClosableProtocol)
+    asyncio.run(resource.aclose())
+    assert resource.closed is True
+
+    cfg = GatewayConfig(
+        allow_insecure_unauthenticated=True,
+        upstream_max_connections=64,
+        upstream_max_keepalive_connections=16,
+        upstream_keepalive_expiry_seconds=45.0,
+    )
+    limits = cfg.to_httpx_limits()
+    assert limits.max_connections == 64
+    assert limits.max_keepalive_connections == 16
+    assert limits.keepalive_expiry == 45.0
+
+    with pytest.raises(ValueError, match="upstream_max_connections"):
+        GatewayConfig(allow_insecure_unauthenticated=True, upstream_max_connections=0)
+    with pytest.raises(ValueError, match="upstream_max_keepalive_connections"):
+        GatewayConfig(
+            allow_insecure_unauthenticated=True,
+            upstream_max_connections=8,
+            upstream_max_keepalive_connections=16,
+        )
+    with pytest.raises(ValueError, match="upstream_keepalive_expiry_seconds"):
+        GatewayConfig(
+            allow_insecure_unauthenticated=True,
+            upstream_keepalive_expiry_seconds=0.0,
+        )
+    with pytest.raises(ValueError, match="upstream_keepalive_expiry_seconds"):
+        GatewayConfig(
+            allow_insecure_unauthenticated=True,
+            upstream_keepalive_expiry_seconds=float("nan"),
+        )
+
+
+def test_upstream_proxy_and_citation_verifier_reuse_lazy_httpx_client_and_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Teste consumidor: reuso de httpx.AsyncClient lazy + httpx.Limits + aclose/__aexit__."""
+    created_clients: list[Any] = []
+    real_async_client = httpx.AsyncClient
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/chat/completions":
+            body = json.loads(request.content.decode("utf-8"))
+            if body.get("stream") is False:
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": json.dumps(
+                                        {
+                                            "regions": [
+                                                {
+                                                    "text": "ML-DSA-65",
+                                                    "bbox": [0.1, 0.1, 0.4, 0.3],
+                                                    "confidence": 0.99,
+                                                }
+                                            ]
+                                        }
+                                    )
+                                }
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(
+                200,
+                content=_vllm_sse_bytes(["Usa ", "ML-DSA-65."]),
+                headers={"content-type": "text/event-stream"},
+            )
+        if request.url.path == "/v1/ask":
+            return httpx.Response(
+                200,
+                json={
+                    "citation_proof": {
+                        "tenant_id": "tenant-pool",
+                        "evidence_ids": ["ev-1"],
+                        "record_digest": "ab" * 32,
+                    }
+                },
+            )
+        return httpx.Response(404)
+
+    class _TrackingAsyncClient(real_async_client):  # type: ignore[misc]
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self.recorded_limits = kwargs.get("limits")
+            self.aclose_calls = 0
+            kwargs.setdefault("transport", httpx.MockTransport(_handler))
+            super().__init__(*args, **kwargs)
+            created_clients.append(self)
+
+        async def aclose(self) -> None:
+            self.aclose_calls += 1
+            await super().aclose()
+
+    monkeypatch.setattr(httpx, "AsyncClient", _TrackingAsyncClient)
+
+    async def _run() -> None:
+        custom_limits = httpx.Limits(
+            max_connections=42,
+            max_keepalive_connections=12,
+            keepalive_expiry=15.0,
+        )
+        req = ServingStreamRequest(
+            tenant_id="tenant-pool",
+            model="qwen2.5-7b-instruct",
+            backend=ServingBackend.VLLM,
+            prompt="Qual algoritmo?",
+        )
+        vision_req = VisionExtractRequest(
+            tenant_id="tenant-pool",
+            model="qwen2.5-vl",
+            backend=ServingBackend.VLLM,
+            mime_type="image/png",
+            image_base64=base64.b64encode(b"fake-image-bytes").decode("ascii"),
+            prompt="Extrair texto",
+        )
+
+        # 1) UpstreamInferenceProxy reutiliza o mesmo cliente entre open_token_stream e extract_vision.
+        async with UpstreamInferenceProxy(
+            vllm_base_url="http://vllm.local",
+            ollama_base_url="http://ollama.local",
+            limits=custom_limits,
+        ) as proxy:
+            assert isinstance(proxy, AsyncClosableProtocol)
+            assert len(created_clients) == 0  # Lazy: nenhum cliente antes da 1a chamada.
+
+            async with proxy.open_token_stream(req) as stream_1:
+                tokens_1 = [tok async for tok in stream_1]
+            assert "".join(tokens_1) == "Usa ML-DSA-65."
+            assert len(created_clients) == 1
+            proxy_client = created_clients[0]
+            assert proxy_client.recorded_limits == custom_limits
+            assert proxy_client.aclose_calls == 0
+
+            async with proxy.open_token_stream(req) as stream_2:
+                tokens_2 = [tok async for tok in stream_2]
+            assert "".join(tokens_2) == "Usa ML-DSA-65."
+
+            extracted_text, regions = await proxy.extract_vision(
+                vision_req,
+                image_base64=vision_req.image_base64,
+                image_sha256="1" * 64,
+            )
+            assert extracted_text == "ML-DSA-65"
+            assert len(regions) == 1
+            assert len(created_clients) == 1  # Reutilizou o mesmo cliente nas 3 chamadas.
+            assert proxy_client.aclose_calls == 0
+
+        assert proxy_client.aclose_calls == 1
+        assert proxy_client.is_closed is True
+
+        # 2) ArkheAskCitationVerifier reutiliza o mesmo cliente em múltiplas chamadas e fecha no __aexit__.
+        evidence = [EvidenceChunk(id="ev-1", text="O protocolo usa ML-DSA-65.")]
+        async with ArkheAskCitationVerifier(
+            "http://arkhe-ask.local",
+            limits=custom_limits,
+        ) as verifier:
+            assert isinstance(verifier, AsyncClosableProtocol)
+            assert len(created_clients) == 1
+
+            r1 = await verifier.verify(
+                tenant_id="tenant-pool",
+                query="Qual algoritmo?",
+                answer="Usa ML-DSA-65.",
+                evidence=evidence,
+                claims=[],
+            )
+            r2 = await verifier.verify(
+                tenant_id="tenant-pool",
+                query="Qual algoritmo?",
+                answer="Usa ML-DSA-65.",
+                evidence=evidence,
+                claims=[],
+            )
+            assert r1.verified is True and r2.verified is True
+            assert len(created_clients) == 2
+            verifier_client = created_clients[1]
+            assert verifier_client.recorded_limits == custom_limits
+            assert verifier_client.aclose_calls == 0
+
+        assert verifier_client.aclose_calls == 1
+        assert verifier_client.is_closed is True
+
+        # 3) Cliente injetado externamente NÃO deve ser fechado pelo aclose() do proxy/verifier.
+        external_client = real_async_client(transport=httpx.MockTransport(_handler))
+        async with UpstreamInferenceProxy(
+            vllm_base_url="http://vllm.local",
+            ollama_base_url="http://ollama.local",
+            client=external_client,
+        ) as injected_proxy:
+            async with injected_proxy.open_token_stream(req) as stream_3:
+                _ = [tok async for tok in stream_3]
+        assert external_client.is_closed is False
+        await external_client.aclose()
+
+    asyncio.run(_run())
+
+
+def test_stt_tts_and_redis_queue_async_context_manager_reuse_and_aclose(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Valida reuso lazy e fechamento via __aexit__/aclose em STT, TTS e RedisJobQueue."""
+    created_clients: list[Any] = []
+    real_async_client = httpx.AsyncClient
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/audio/transcriptions":
+            return httpx.Response(200, json={"text": "olá"})
+        if request.url.path == "/v1/audio/speech":
+            return httpx.Response(200, content=b"\x01\x02\x03\x04")
+        return httpx.Response(404)
+
+    class _TrackingAsyncClient(real_async_client):  # type: ignore[misc]
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self.aclose_calls = 0
+            kwargs.setdefault("transport", httpx.MockTransport(_handler))
+            super().__init__(*args, **kwargs)
+            created_clients.append(self)
+
+        async def aclose(self) -> None:
+            self.aclose_calls += 1
+            await super().aclose()
+
+    class _FakeLazyRedis:
+        def __init__(self) -> None:
+            self.closed = False
+
+        async def ping(self) -> bool:
+            return True
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    created_redis: list[_FakeLazyRedis] = []
+
+    class _FakeRedisAsyncioModule:
+        @staticmethod
+        def from_url(_url: str, *, decode_responses: bool = True) -> _FakeLazyRedis:
+            assert decode_responses is True
+            inst = _FakeLazyRedis()
+            created_redis.append(inst)
+            return inst
+
+    import importlib as _importlib
+
+    real_import_module = _importlib.import_module
+
+    def _patched_import(name: str, package: str | None = None) -> Any:
+        if name == "redis.asyncio":
+            return _FakeRedisAsyncioModule
+        return real_import_module(name, package)
+
+    monkeypatch.setattr(httpx, "AsyncClient", _TrackingAsyncClient)
+    monkeypatch.setattr(_importlib, "import_module", _patched_import)
+
+    async def _audio_gen() -> AsyncIterator[bytes]:
+        yield b"pcm-chunk"
+
+    async def _text_gen() -> AsyncIterator[str]:
+        yield "Olá mundo"
+
+    async def _run() -> None:
+        async with WhisperStreamingSttAdapter(base_url="http://whisper.local") as stt:
+            assert isinstance(stt, AsyncClosableProtocol)
+            chunks_1 = [
+                c
+                async for c in stt.stream_transcribe(
+                    _audio_gen(),
+                    mime_type="audio/pcm",
+                    language="pt-BR",
+                    sample_rate_hz=16000,
+                )
+            ]
+            chunks_2 = [
+                c
+                async for c in stt.stream_transcribe(
+                    _audio_gen(),
+                    mime_type="audio/pcm",
+                    language="pt-BR",
+                    sample_rate_hz=16000,
+                )
+            ]
+            assert chunks_1[0].text == "olá" and chunks_2[0].text == "olá"
+            assert len(created_clients) == 1
+        assert created_clients[0].aclose_calls == 1
+        assert created_clients[0].is_closed is True
+
+        async with PiperStreamingTtsAdapter(base_url="http://piper.local") as tts:
+            assert isinstance(tts, AsyncClosableProtocol)
+            tts_1 = [
+                c
+                async for c in tts.stream_synthesize(
+                    _text_gen(),
+                    voice="pt_BR-faber-medium",
+                    language="pt-BR",
+                )
+            ]
+            tts_2 = [
+                c
+                async for c in tts.stream_synthesize(
+                    _text_gen(),
+                    voice="pt_BR-faber-medium",
+                    language="pt-BR",
+                )
+            ]
+            assert len(tts_1) == 1 and len(tts_2) == 1
+            assert len(created_clients) == 2
+        assert created_clients[1].aclose_calls == 1
+        assert created_clients[1].is_closed is True
+
+        async with RedisJobQueue("redis://127.0.0.1:6379/0") as redis_queue:
+            assert isinstance(redis_queue, AsyncClosableProtocol)
+            pong = await redis_queue.ping()
+            assert pong == {"backend": "redis", "ready": True}
+            assert len(created_redis) == 1
+            assert created_redis[0].closed is False
+        assert created_redis[0].closed is True
+
+        # Redis associado à fila também é encerrado ordenadamente no __aexit__/aclose.
+        external_redis = _FakeLazyRedis()
+        async with RedisJobQueue(
+            "redis://127.0.0.1:6379/0",
+            redis_client=external_redis,
+        ) as injected_queue:
+            assert (await injected_queue.ping())["ready"] is True
+        assert external_redis.closed is True
+
+    asyncio.run(_run())
+
+
+def test_serving_gateway_lifespan_closes_resources_drains_tasks_and_cleans_started_job_ids(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Teste consumidor: lifespan fecha clientes HTTP/Redis, drena tasks e limpa started_job_ids."""
+    created_http_clients: list[Any] = []
+    real_async_client = httpx.AsyncClient
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/chat/completions":
+            return httpx.Response(
+                200,
+                content=_vllm_sse_bytes(["Usa ML-DSA-65."]),
+                headers={"content-type": "text/event-stream"},
+            )
+        if request.url.path == "/v1/ask":
+            return httpx.Response(
+                200,
+                json={
+                    "citation_proof": {
+                        "tenant_id": "tenant-life",
+                        "evidence_ids": ["ev-1"],
+                        "record_digest": "cd" * 32,
+                    }
+                },
+            )
+        if request.url.path == "/v1/audio/transcriptions":
+            return httpx.Response(200, json={"text": "ok"})
+        if request.url.path == "/v1/audio/speech":
+            return httpx.Response(200, content=b"\x01\x02")
+        return httpx.Response(404)
+
+    class _TrackingAsyncClient(real_async_client):  # type: ignore[misc]
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self.aclose_calls = 0
+            kwargs.setdefault("transport", httpx.MockTransport(_handler))
+            super().__init__(*args, **kwargs)
+            created_http_clients.append(self)
+
+        async def aclose(self) -> None:
+            self.aclose_calls += 1
+            await super().aclose()
+
+    class _FakeLazyRedis:
+        def __init__(self) -> None:
+            self.closed = False
+
+        async def ping(self) -> bool:
+            return True
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    created_redis: list[_FakeLazyRedis] = []
+
+    class _FakeRedisAsyncioModule:
+        @staticmethod
+        def from_url(_url: str, *, decode_responses: bool = True) -> _FakeLazyRedis:
+            inst = _FakeLazyRedis()
+            created_redis.append(inst)
+            return inst
+
+    import importlib as _importlib
+
+    real_import_module = _importlib.import_module
+
+    def _patched_import(name: str, package: str | None = None) -> Any:
+        if name == "redis.asyncio":
+            return _FakeRedisAsyncioModule
+        return real_import_module(name, package)
+
+    monkeypatch.setattr(httpx, "AsyncClient", _TrackingAsyncClient)
+    monkeypatch.setattr(_importlib, "import_module", _patched_import)
+
+    async def _run_lifespan_shutdown() -> None:
+        cfg = GatewayConfig(
+            vllm_base_url="http://vllm.local",
+            arkhe_ask_url="http://arkhe-ask.local",
+            whisper_base_url="http://whisper.local",
+            piper_base_url="http://piper.local",
+            redis_url="redis://127.0.0.1:6379/0",
+            citation_gate_mode=CitationGateMode.ARKHE_ASK,
+            allow_insecure_unauthenticated=True,
+        )
+        app = create_serving_gateway_app(cfg)
+
+        async def _audio_gen() -> AsyncIterator[bytes]:
+            yield b"pcm"
+
+        async def _text_gen() -> AsyncIterator[str]:
+            yield "Olá"
+
+        async def _never_finishes() -> None:
+            await asyncio.sleep(3600)
+
+        async with app.router.lifespan_context(app):
+            req = ServingStreamRequest(
+                tenant_id="tenant-life",
+                model="qwen2.5",
+                backend=ServingBackend.VLLM,
+                prompt="Teste lifespan",
+            )
+            async with app.state.upstream_proxy.open_token_stream(req) as stream:
+                _ = [tok async for tok in stream]
+            await app.state.citation_verifier.verify(
+                tenant_id="tenant-life",
+                query="q",
+                answer="Usa ML-DSA-65.",
+                evidence=[EvidenceChunk(id="ev-1", text="Usa ML-DSA-65.")],
+                claims=[],
+            )
+            _ = [
+                c
+                async for c in app.state.stt_adapter.stream_transcribe(
+                    _audio_gen(),
+                    mime_type="audio/pcm",
+                    language="pt-BR",
+                    sample_rate_hz=16000,
+                )
+            ]
+            _ = [
+                c
+                async for c in app.state.tts_adapter.stream_synthesize(
+                    _text_gen(),
+                    voice="pt_BR-faber-medium",
+                    language="pt-BR",
+                )
+            ]
+            await app.state.job_queue.ping()
+
+            pending_task = asyncio.create_task(_never_finishes())
+            app.state.background_tasks.add(pending_task)
+            app.state.started_job_ids.add("job-stale-pending")
+            assert len(created_http_clients) == 1
+            assert app.state.shared_upstream_client is created_http_clients[0]
+            assert len(created_redis) == 1
+            assert all(not c.is_closed for c in created_http_clients)
+            assert created_redis[0].closed is False
+
+        # Ao sair do lifespan, todos os clientes HTTP/Redis, tasks e started_job_ids são limpos.
+        assert all(c.is_closed and c.aclose_calls == 1 for c in created_http_clients)
+        assert created_redis[0].closed is True
+        assert pending_task.cancelled() is True
+        assert len(app.state.background_tasks) == 0
+        assert len(app.state.started_job_ids) == 0
+
+    asyncio.run(_run_lifespan_shutdown())
+
+    # Valida também limpeza automática de started_job_ids ao concluir job em InMemoryJobQueue.
+    monkeypatch.setattr(httpx, "AsyncClient", real_async_client)
+
+    async def _run_job_cleanup() -> None:
+        upstream_calls = 0
+
+        def _counting_handler(request: httpx.Request) -> httpx.Response:
+            nonlocal upstream_calls
+            if request.url.path == "/v1/chat/completions":
+                upstream_calls += 1
+                return httpx.Response(
+                    200,
+                    content=_vllm_sse_bytes(["O protocolo usa ML-DSA-65."]),
+                    headers={"content-type": "text/event-stream"},
+                )
+            return httpx.Response(404)
+
+        mock_client = real_async_client(transport=httpx.MockTransport(_counting_handler))
+        app = create_serving_gateway_app(
+            GatewayConfig(
+                vllm_base_url="http://vllm.local",
+                citation_gate_mode=CitationGateMode.ARKHE_NATIVE,
+                allow_insecure_unauthenticated=True,
+                rate_limit_requests=100,
+            ),
+            upstream_client=mock_client,
+            verifier=ArkheNativeCitationVerifier(),
+            run_background_worker=True,
+        )
+        payload = {
+            "queue_name": "arkhe.serving.cleanup",
+            "idempotency_key": "idem-cleanup-1",
+            "request": {
+                "tenant_id": "tenant-clean",
+                "model": "qwen2.5",
+                "backend": "vllm",
+                "prompt": "Qual assinatura?",
+                "evidence": [{"id": "ev-1", "text": "O protocolo usa ML-DSA-65."}],
+            },
+        }
+        async with app.router.lifespan_context(app):
+            async with real_async_client(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://gateway.test",
+            ) as client:
+                enqueue_resp = await client.post("/v1/serving/jobs", json=payload)
+                assert enqueue_resp.status_code == 202
+                job_id = enqueue_resp.json()["job_id"]
+
+                for _ in range(50):
+                    poll = await client.get(
+                        f"/v1/serving/jobs/{job_id}",
+                        headers={"X-Tenant-Id": "tenant-clean"},
+                    )
+                    if poll.json()["status"] == JobStatus.COMPLETED.value:
+                        break
+                    await asyncio.sleep(0.02)
+                assert poll.json()["status"] == JobStatus.COMPLETED.value
+
+                # Após concluir o worker, started_job_ids deve descartar o job_id concluído.
+                assert job_id not in app.state.started_job_ids
+                assert len(app.state.started_job_ids) == 0
+
+                # Replay idempotente após conclusão não relança o worker.
+                replay_resp = await client.post("/v1/serving/jobs", json=payload)
+                assert replay_resp.status_code == 202
+                assert replay_resp.json()["job_id"] == job_id
+                await asyncio.sleep(0.05)
+                assert upstream_calls == 1
+                assert len(app.state.started_job_ids) == 0
+
+        await mock_client.aclose()
+
+    asyncio.run(_run_job_cleanup())
+
+
+def test_serving_gateway_reuses_shared_httpx_client_via_lifespan_and_closes_on_shutdown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Valida reuso de httpx.AsyncClient compartilhado via lifespan, limites, follow_redirects=False e fechamento."""
+    with pytest.raises(ValueError, match="upstream_max_connections"):
+        GatewayConfig(allow_insecure_unauthenticated=True, upstream_max_connections=0)
+    with pytest.raises(ValueError, match="upstream_max_keepalive_connections"):
+        GatewayConfig(allow_insecure_unauthenticated=True, upstream_max_keepalive_connections=0)
+    with pytest.raises(ValueError, match="upstream_keepalive_expiry_seconds"):
+        GatewayConfig(allow_insecure_unauthenticated=True, upstream_keepalive_expiry_seconds=0.0)
+
+    seen_clients: list[httpx.AsyncClient] = []
+
+    async def fake_send(
+        self: httpx.AsyncClient,
+        request: httpx.Request,
+        *args: Any,
+        **kwargs: Any,
+    ) -> httpx.Response:
+        del args, kwargs
+        seen_clients.append(self)
+        if request.url.path == "/v1/chat/completions":
+            return httpx.Response(
+                200,
+                content=_vllm_sse_bytes(["O protocolo ", "usa ML-DSA-65."]),
+                headers={"content-type": "text/event-stream"},
+                request=request,
+            )
+        if request.url.path == "/v1/ask":
+            return httpx.Response(
+                200,
+                json={
+                    "citation_proof": {
+                        "tenant_id": "tenant-pool",
+                        "evidence_ids": ["ev-pool-1"],
+                        "record_digest": "ab" * 32,
+                    }
+                },
+                request=request,
+            )
+        return httpx.Response(404, request=request)
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", fake_send)
+
+    config = GatewayConfig(
+        vllm_base_url="http://vllm.local",
+        arkhe_ask_url="http://arkhe-ask.local",
+        citation_gate_mode=CitationGateMode.ARKHE_ASK,
+        allow_insecure_unauthenticated=True,
+        upstream_max_connections=48,
+        upstream_max_keepalive_connections=12,
+        upstream_keepalive_expiry_seconds=15.0,
+    )
+    app = create_serving_gateway_app(config)
+
+    payload = {
+        "tenant_id": "tenant-pool",
+        "model": "qwen2.5-7b-instruct",
+        "backend": ServingBackend.VLLM.value,
+        "prompt": "Qual algoritmo pós-quântico o protocolo usa?",
+        "evidence": [{"id": "ev-pool-1", "text": "O protocolo usa ML-DSA-65."}],
+    }
+
+    with TestClient(app) as client:
+        shared_client = getattr(app.state, "shared_upstream_client", None)
+        assert isinstance(shared_client, httpx.AsyncClient)
+        assert shared_client.is_closed is False
+        assert shared_client.follow_redirects is False
+
+        pool = getattr(getattr(shared_client, "_transport", None), "_pool", None)
+        assert pool is not None
+        assert getattr(pool, "_max_connections", None) == 48
+        assert getattr(pool, "_max_keepalive_connections", None) == 12
+        assert getattr(pool, "_keepalive_expiry", None) == 15.0
+
+        for _ in range(2):
+            resp = client.post("/v1/serving/stream", json=payload)
+            assert resp.status_code == 200
+            events = _parse_sse_events(resp.text)
+            assert events[-1]["event"] == StreamEventType.DONE.value
+
+        assert len(seen_clients) == 4
+        assert all(used is shared_client for used in seen_clients)
+        assert shared_client.is_closed is False
+
+    assert shared_client.is_closed is True
+
+
+def test_serving_gateway_cleans_started_job_ids_and_closes_redis_on_shutdown() -> None:
+    """Valida limpeza de started_job_ids após _run_job_worker e chamada de RedisJobQueue.aclose() no shutdown."""
+    worker_invocations = 0
+
+    def vllm_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal worker_invocations
+        worker_invocations += 1
+        return httpx.Response(200, content=_vllm_sse_bytes(["Usa BLAKE3."]))
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(vllm_handler))
+    app_mem = create_serving_gateway_app(
+        GatewayConfig(
+            vllm_base_url="http://vllm.local",
+            citation_gate_mode=CitationGateMode.ARKHE_NATIVE,
+            allow_insecure_unauthenticated=True,
+        ),
+        upstream_client=mock_client,
+        verifier=ArkheNativeCitationVerifier(),
+        job_queue=InMemoryJobQueue(),
+        run_background_worker=True,
+    )
+
+    job_payload = {
+        "queue_name": "arkhe.serving.cleanup",
+        "priority": 5,
+        "idempotency_key": "idem-cleanup-1",
+        "request": {
+            "tenant_id": "tenant-cleanup",
+            "model": "qwen2.5",
+            "backend": "vllm",
+            "prompt": "Resumo",
+            "evidence": [{"id": "ev-c", "text": "O sistema usa BLAKE3."}],
+        },
+    }
+
+    with TestClient(app_mem) as client:
+        enqueue_resp = client.post("/v1/serving/jobs", json=job_payload)
+        assert enqueue_resp.status_code == 202
+        job_id = enqueue_resp.json()["job_id"]
+
+        final_status: dict[str, Any] | None = None
+        for _ in range(40):
+            poll = client.get(
+                f"/v1/serving/jobs/{job_id}",
+                headers={"X-Tenant-Id": "tenant-cleanup"},
+            )
+            assert poll.status_code == 200
+            final_status = poll.json()
+            if final_status["status"] == JobStatus.COMPLETED.value:
+                break
+        assert final_status is not None
+        assert final_status["status"] == JobStatus.COMPLETED.value
+
+        started_ids = getattr(app_mem.state, "started_job_ids", None)
+        assert started_ids == set()
+
+        # Reenvio idempotente de job já concluído não deve relançar o worker.
+        replay_resp = client.post("/v1/serving/jobs", json=job_payload)
+        assert replay_resp.status_code == 202
+        assert replay_resp.json()["job_id"] == job_id
+        assert worker_invocations == 1
+
+    asyncio.run(mock_client.aclose())
+
+    class FakeClosableRedis:
+        def __init__(self) -> None:
+            self.closed = False
+
+        async def ping(self) -> bool:
+            return True
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    fake_redis = FakeClosableRedis()
+    redis_queue = RedisJobQueue(
+        "redis://127.0.0.1:6379/0",
+        redis_client=fake_redis,
+    )
+    app_redis = create_serving_gateway_app(
+        GatewayConfig(
+            vllm_base_url="http://vllm.local",
+            allow_insecure_unauthenticated=True,
+        ),
+        job_queue=redis_queue,
+        run_background_worker=False,
+    )
+
+    with TestClient(app_redis) as client:
+        health = client.get("/healthz")
+        assert health.status_code == 200
+        assert fake_redis.closed is False
+
+    assert fake_redis.closed is True

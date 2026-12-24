@@ -19,6 +19,10 @@ use arkhe_core::{
     Digest32,
 };
 use arkhe_runtime_client::{
+    http_egress::{
+        build_hardened_http_client, read_http_body_bounded, validate_service_url,
+        MAX_HTTP_RESPONSE_BYTES,
+    },
     sign_delegated_runtime_token, DelegatedRuntimeTokenClaims, RUNTIME_TOKEN_AUDIENCE,
 };
 use arkhe_verify_core::{hash::sha256, payment};
@@ -1270,20 +1274,19 @@ pub struct HttpAp2RoleConnector {
 
 impl HttpAp2RoleConnector {
     pub fn new(base_url: impl Into<String>, delegation_key: Vec<u8>) -> Result<Self, String> {
-        let base_url = base_url.into().trim_end_matches('/').to_owned();
-        if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
-            return Err("AP2 role connector base_url must start with http:// or https://".into());
-        }
+        let base_url = base_url.into().trim().trim_end_matches('/').to_owned();
+        validate_service_url(&base_url)
+            .map_err(|e| format!("AP2 role connector base_url inválido: {e}"))?;
         if delegation_key.is_empty() || delegation_key.iter().all(|b| b.is_ascii_whitespace()) {
             return Err(
                 "FAIL_CLOSED: chave de delegação HMAC-SHA256 é obrigatória no HttpAp2RoleConnector"
                     .into(),
             );
         }
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(10))
-            .build()
-            .map_err(|e| format!("failed to build HTTP client: {e}"))?;
+        let client = build_hardened_http_client(
+            Some(std::time::Duration::from_secs(10)),
+            "AP2 role connector",
+        )?;
         Ok(Self {
             base_url,
             client,
@@ -1349,14 +1352,15 @@ impl HttpAp2RoleConnector {
             .await
             .map_err(|e| format!("AP2 role service challenge request failed: {e}"))?;
         let status = resp.status();
+        let body_bytes =
+            read_http_body_bounded(resp, MAX_HTTP_RESPONSE_BYTES, "AP2 role service").await?;
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
+            let body = String::from_utf8_lossy(&body_bytes);
             return Err(format!(
                 "AP2 role service rejected challenge ({status}): {body}"
             ));
         }
-        resp.json::<Ap2ChallengeResponse>()
-            .await
+        serde_json::from_slice::<Ap2ChallengeResponse>(&body_bytes)
             .map_err(|e| format!("invalid AP2 role challenge response: {e}"))
     }
 
@@ -1378,12 +1382,13 @@ impl HttpAp2RoleConnector {
             .await
             .map_err(|e| format!("AP2 role service request failed: {e}"))?;
         let status = resp.status();
+        let body_bytes =
+            read_http_body_bounded(resp, MAX_HTTP_RESPONSE_BYTES, "AP2 role service").await?;
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
+            let body = String::from_utf8_lossy(&body_bytes);
             return Err(format!("AP2 role service rejected ({status}): {body}"));
         }
-        resp.json::<Ap2AttestResponse>()
-            .await
+        serde_json::from_slice::<Ap2AttestResponse>(&body_bytes)
             .map_err(|e| format!("invalid AP2 role attestation response: {e}"))
     }
 }

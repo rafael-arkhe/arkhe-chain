@@ -1,15 +1,26 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  MAX_ICP_PEM_BYTES,
+  MAX_REPRESENTATION_CERT_PEM_BYTES,
+  MAX_REPRESENTATION_KEY_PEM_BYTES,
   PROFILE_PREFERENCE_STORAGE_KEY,
   describeEvidenceVerdict,
+  executeRepresentationFlow,
   filterEnterpriseProfiles,
   formatProfileStatusNote,
+  mergeIntermediateFiles,
+  mergeIntermediatePems,
   persistProfilePreference,
+  resolveEvidenceDialogViewState,
+  validateCertificatePemFile,
+  validatePemChainDraft,
+  validatePrivateKeyPemFile,
+  validateRepresentationPemInputs,
 } from '../lib/onboarding-draft.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -493,5 +504,790 @@ test('Arkhe Enterprise EvidenceDialog separates PASS, FAIL, and INCONCLUSIVE ver
     dialogSection.includes('Um resultado inconclusivo não comprova a validade da evidência.'),
     false,
     'EvidenceDialog must not hardcode inconclusive copy across FAIL and INCONCLUSIVE branches',
+  );
+});
+
+test('validatePemChainDraft valida contagem de blocos, ordem leaf -> intermediários e status de prontidão', () => {
+  const leafPem = '-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----';
+  const inter1Pem = '-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8B\n-----END CERTIFICATE-----';
+  const inter2Pem = '-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8C\n-----END CERTIFICATE-----';
+
+  // Estado vazio aguarda certificado titular (leaf) e bloqueia prontidão.
+  const empty = validatePemChainDraft({ leaf: null, intermediates: [] });
+  assert.equal(empty.ready, false);
+  assert.equal(empty.status, 'empty');
+  assert.equal(empty.blockCount, 0);
+  assert.equal(empty.leafBlockCount, 0);
+  assert.equal(empty.intermediateBlockCount, 0);
+  assert.equal(empty.certificatePem, null);
+  assert.deepEqual(empty.intermediatePems, []);
+  assert.match(empty.statusLabel, /Aguardando certificado ICP-Brasil/i);
+
+  // Intermediários sem titular (leaf) resultam em cadeia inválida.
+  const noLeaf = validatePemChainDraft({
+    leaf: null,
+    intermediates: [{ name: 'ac-inter1.pem', sizeBytes: inter1Pem.length, pem: inter1Pem }],
+  });
+  assert.equal(noLeaf.ready, false);
+  assert.equal(noLeaf.status, 'invalid');
+  assert.equal(noLeaf.blockCount, 1);
+  assert.match(noLeaf.orderSummary, /Titular \(leaf\): ausente → Intermediário 1: ac-inter1\.pem/);
+
+  // PEM malformado, truncado, chave privada ou acima de 64 KiB são rejeitados fail-closed.
+  const malformed = validatePemChainDraft({
+    leaf: { name: 'invalido.pem', sizeBytes: 42, pem: '-----BEGIN CERTIFICATE-----\nTRUNCADO' },
+    intermediates: [],
+  });
+  assert.equal(malformed.ready, false);
+  assert.equal(malformed.status, 'invalid');
+  assert.equal(malformed.blockCount, 0);
+  assert.equal(malformed.certificatePem, null);
+
+  const privateKeyAttempt = validatePemChainDraft({
+    leaf: {
+      name: 'chave.pem',
+      sizeBytes: 64,
+      pem: '-----BEGIN PRIVATE KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END PRIVATE KEY-----',
+    },
+    intermediates: [],
+  });
+  assert.equal(privateKeyAttempt.ready, false);
+  assert.equal(privateKeyAttempt.status, 'invalid');
+  assert.match(privateKeyAttempt.errors[0] ?? '', /chaves privadas/i);
+
+  const oversized = validatePemChainDraft({
+    leaf: { name: 'grande.pem', sizeBytes: MAX_ICP_PEM_BYTES + 1, pem: leafPem },
+    intermediates: [],
+  });
+  assert.equal(oversized.ready, false);
+  assert.equal(oversized.status, 'invalid');
+  assert.match(oversized.errors[0] ?? '', /64 KiB/);
+
+  // Titular (leaf) com múltiplos blocos exige separação no campo de intermediários.
+  const multiBlockLeaf = validatePemChainDraft({
+    leaf: { name: 'bundle.pem', sizeBytes: 200, pem: `${leafPem}\n${inter1Pem}` },
+    intermediates: [],
+  });
+  assert.equal(multiBlockLeaf.ready, false);
+  assert.equal(multiBlockLeaf.status, 'invalid');
+  assert.equal(multiBlockLeaf.leafBlockCount, 2);
+  assert.match(multiBlockLeaf.errors[0] ?? '', /exatamente 1 bloco PEM CERTIFICATE/i);
+
+  // Intermediário idêntico ao titular (leaf) é rejeitado.
+  const duplicateLeafAsInter = validatePemChainDraft({
+    leaf: { name: 'titular.pem', sizeBytes: leafPem.length, pem: leafPem },
+    intermediates: [{ name: 'copia.pem', sizeBytes: leafPem.length, pem: leafPem }],
+  });
+  assert.equal(duplicateLeafAsInter.ready, false);
+  assert.equal(duplicateLeafAsInter.status, 'invalid');
+  assert.match(duplicateLeafAsInter.errors[0] ?? '', /repete o certificado titular/i);
+
+  // Cadeia válida: leaf + 2 intermediários (um com 2 blocos) preserva ordem leaf -> intermediários.
+  const validChain = validatePemChainDraft({
+    leaf: { name: 'titular.pem', sizeBytes: leafPem.length, pem: leafPem },
+    intermediates: [
+      { name: 'ac-inter1.pem', sizeBytes: inter1Pem.length, pem: inter1Pem },
+      { name: 'ac-inter2.pem', sizeBytes: inter2Pem.length, pem: inter2Pem },
+    ],
+  });
+  assert.equal(validChain.ready, true);
+  assert.equal(validChain.status, 'ready');
+  assert.equal(validChain.blockCount, 3);
+  assert.equal(validChain.leafBlockCount, 1);
+  assert.equal(validChain.intermediateBlockCount, 2);
+  assert.deepEqual(
+    validChain.chainOrder.map(entry => ({ role: entry.role, name: entry.name, orderIndex: entry.orderIndex })),
+    [
+      { role: 'leaf', name: 'titular.pem', orderIndex: 0 },
+      { role: 'intermediate', name: 'ac-inter1.pem', orderIndex: 1 },
+      { role: 'intermediate', name: 'ac-inter2.pem', orderIndex: 2 },
+    ],
+  );
+  assert.equal(
+    validChain.orderSummary,
+    'Titular (leaf): titular.pem → Intermediário 1: ac-inter1.pem → Intermediário 2: ac-inter2.pem',
+  );
+  assert.equal(validChain.certificatePem, leafPem);
+  assert.deepEqual(validChain.intermediatePems, [inter1Pem, inter2Pem]);
+
+  // mergeIntermediateFiles preserva acúmulo entre seleções sucessivas e deduplica arquivo idêntico.
+  const f1 = { name: 'ac-inter1.pem', size: 100, lastModified: 1 };
+  const f2 = { name: 'ac-inter2.pem', size: 120, lastModified: 2 };
+  const afterFirst = mergeIntermediateFiles([], [f1]);
+  const afterSecond = mergeIntermediateFiles(afterFirst, [f1, f2]);
+  assert.deepEqual(
+    afterSecond.map(item => item.name),
+    ['ac-inter1.pem', 'ac-inter2.pem'],
+  );
+  const afterRemoveFirst = afterSecond.filter((_, idx) => idx !== 0);
+  assert.deepEqual(
+    afterRemoveFirst.map(item => item.name),
+    ['ac-inter2.pem'],
+  );
+});
+
+test('RepresentationDeclaration bloqueia assinatura até cadeia PEM válida, evita fetch em PEM inválido e acumula intermediários', () => {
+  const source = readFileSync(join(root, 'components/enterprise-representation.tsx'), 'utf8');
+
+  // Lógica legada inline substituída pelo contrato puro validatePemChainDraft.
+  assert.equal(
+    source.includes("includes('-----BEGIN CERTIFICATE-----')"),
+    false,
+    'enterprise-representation.tsx must delete legacy inline BEGIN CERTIFICATE check',
+  );
+  assert.equal(
+    source.includes('onSelect={selected => setIntermediateFiles(selected)}'),
+    false,
+    'enterprise-representation.tsx must not overwrite intermediateFiles on new selections',
+  );
+
+  // Acúmulo cumulativo de intermediários e card visual de pré-validação (blocos, ordem, prontidão).
+  assert.match(
+    source,
+    /setIntermediateFiles\(current => mergeIntermediatePems\(current, selected\)\)/,
+    'enterprise-representation.tsx must accumulate intermediates via mergeIntermediatePems',
+  );
+  assert.match(
+    source,
+    /const pemChain = validatePemChainDraft\(pemDraft\);/,
+    'enterprise-representation.tsx must derive pemChain via validatePemChainDraft',
+  );
+  assert.match(
+    source,
+    /Pré-validação da cadeia PEM/,
+    'enterprise-representation.tsx must render the PEM chain pre-validation card',
+  );
+  assert.match(
+    source,
+    /Blocos PEM detectados/,
+    'enterprise-representation.tsx must display PEM block count in the summary card',
+  );
+  assert.match(
+    source,
+    /Ordem \(leaf → intermediários\)/,
+    'enterprise-representation.tsx must display leaf -> intermediates order in the summary card',
+  );
+
+  // Gate pré-challenge: botão desabilitado até pemChain.ready e validação executada antes de challenge.
+  assert.match(
+    source,
+    /disabled=\{busy \|\| readingPem \|\| !pemChain\.ready\}/,
+    'Challenge submit button must stay disabled until pemChain.ready is true',
+  );
+  const validateIdx = source.indexOf('if (!pemChain.ready || !pemChain.certificatePem)');
+  const challengeIdx = source.indexOf("'enterprise/representation/challenge'");
+  assert.ok(validateIdx !== -1, 'record() must verify validated pemChain before challenge');
+  assert.ok(challengeIdx !== -1, 'record() must request enterprise/representation/challenge');
+  assert.ok(
+    validateIdx < challengeIdx,
+    'PEM chain validation must execute before calling enterprise/representation/challenge (zero fetch on invalid PEM)',
+  );
+
+  // Simulação de consumidor: zero chamadas fetch quando PEM é inválido e preservação cumulativa de intermediários.
+  let fetchCalls = 0;
+  const invokeChallengeIfReady = draft => {
+    const check = validatePemChainDraft(draft);
+    if (!check.ready) return { blocked: true, check };
+    fetchCalls += 1;
+    return { blocked: false, check };
+  };
+
+  const invalidOutcome = invokeChallengeIfReady({
+    leaf: { name: 'quebrado.pem', sizeBytes: 24, pem: 'NAO-E-UM-PEM' },
+    intermediates: [],
+  });
+  assert.equal(invalidOutcome.blocked, true);
+  assert.equal(fetchCalls, 0);
+
+  const leafPem = '-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----';
+  const inter1Pem = '-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8B\n-----END CERTIFICATE-----';
+  const inter2Pem = '-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8C\n-----END CERTIFICATE-----';
+
+  let accumulated = mergeIntermediateFiles([], [{ name: 'inter-1.pem', size: inter1Pem.length, pem: inter1Pem }]);
+  accumulated = mergeIntermediateFiles(accumulated, [{ name: 'inter-2.pem', size: inter2Pem.length, pem: inter2Pem }]);
+  assert.equal(accumulated.length, 2);
+
+  const validOutcome = invokeChallengeIfReady({
+    leaf: { name: 'leaf.pem', sizeBytes: leafPem.length, pem: leafPem },
+    intermediates: accumulated.map(item => ({ name: item.name, sizeBytes: item.size, pem: item.pem })),
+  });
+  assert.equal(validOutcome.blocked, false);
+  assert.equal(validOutcome.check.blockCount, 3);
+  assert.equal(fetchCalls, 1);
+});
+
+test('mergeIntermediatePems acumula e deduplica intermediários preservando ordem até remoção explícita', () => {
+  const interA = { name: 'ac-intermediaria-a.pem', size: 1420, lastModified: 1_700_000_000_001 };
+  const interB = { name: 'ac-intermediaria-b.pem', size: 1580, lastModified: 1_700_000_000_002 };
+  const interC = { name: 'ac-intermediaria-c.crt', size: 1610, lastModified: 1_700_000_000_003 };
+
+  // Primeira seleção: anexa intermediário A.
+  const step1 = mergeIntermediatePems([], [interA]);
+  assert.deepEqual(step1, [interA]);
+
+  // Segunda seleção: anexa intermediário B sem sobrescrever A.
+  const step2 = mergeIntermediatePems(step1, [interB]);
+  assert.deepEqual(step2, [interA, interB]);
+
+  // Reseleção de A junto com C deduplica A e preserva ordem [A, B, C].
+  const step3 = mergeIntermediatePems(step2, [{ ...interA }, interC, { ...interC }]);
+  assert.deepEqual(
+    step3.map(file => file.name),
+    ['ac-intermediaria-a.pem', 'ac-intermediaria-b.pem', 'ac-intermediaria-c.crt'],
+  );
+
+  // Remoção explícita por índice remove apenas o item escolhido.
+  const afterRemoveA = step3.filter((_, index) => index !== 0);
+  assert.deepEqual(
+    afterRemoveA.map(file => file.name),
+    ['ac-intermediaria-b.pem', 'ac-intermediaria-c.crt'],
+  );
+
+  // Não muta os arrays de entrada.
+  assert.equal(step1.length, 1);
+  assert.equal(step2.length, 2);
+});
+
+test('executeRepresentationFlow valida certificado, intermediários e chave PEM antes de chamar fetch(/challenge)', async () => {
+  const { readValidatedPemFile } = await import('../../arkhe-intra/lib/client.ts');
+
+  const validCertPem =
+    '-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA\n-----END CERTIFICATE-----';
+  const validInterPem =
+    '-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AINTERMEDIATE\n-----END CERTIFICATE-----';
+  const validKeyPem =
+    '-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIH8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n-----END PRIVATE KEY-----';
+
+  const makePemFile = (name, content, overrides = {}) => ({
+    name,
+    type: '',
+    size: content.length,
+    text: async () => content,
+    ...overrides,
+  });
+  const makeDocFile = content => ({
+    size: content.length,
+    arrayBuffer: async () => new TextEncoder().encode(content).buffer,
+  });
+
+  const baseFiles = {
+    constitution: makeDocFile('contrato-social-pdf'),
+    identity: makeDocFile('documento-identidade-pdf'),
+  };
+
+  // Instrumenta globalThis.fetch para comprovar que /challenge nunca é chamado em PEM inválido/vazio.
+  const originalFetch = globalThis.fetch;
+  const fetchCalls = [];
+  globalThis.fetch = async (url, init) => {
+    fetchCalls.push({ url: String(url), init });
+    if (String(url).endsWith('enterprise/representation/challenge')) {
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => 'application/json' },
+        text: async () => JSON.stringify({ id: 'chal-1', statement: 'declaro-teste' }),
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => 'application/json' },
+      text: async () => JSON.stringify({ id: 'rep-ok-1' }),
+    };
+  };
+
+  const requestChallengeViaFetch = async payload => {
+    const res = await fetch('/api/enterprise/representation/challenge', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return JSON.parse(await res.text());
+  };
+  const recordViaFetch = async payload => {
+    const res = await fetch('/api/enterprise/representation/record', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return JSON.parse(await res.text());
+  };
+
+  try {
+    // (a1) Chave PEM vazia -> falha antes de fetch e nunca chama /challenge.
+    await assert.rejects(
+      () =>
+        executeRepresentationFlow({
+          supported: true,
+          previewHash: 'hash-1',
+          kind: 'ECnpj',
+          capacity: 'administrator',
+          accepted: true,
+          required: ['constitution', 'identity'],
+          files: baseFiles,
+          certificateFile: makePemFile('icp.pem', validCertPem),
+          intermediateFiles: [],
+          keyFile: makePemFile('chave.pem', '', { size: 0 }),
+          readPem: readValidatedPemFile,
+          requestChallenge: requestChallengeViaFetch,
+          signStatement: async () => 'sig-never',
+          recordRepresentation: recordViaFetch,
+        }),
+      /vazio/i,
+    );
+    assert.equal(fetchCalls.length, 0, 'fetch não pode ser chamado para chave PEM vazia');
+
+    // (a2) Chave PEM sem marcadores PRIVATE KEY (ex.: texto arbitrário ou certificado) -> falha antes de fetch.
+    await assert.rejects(
+      () =>
+        executeRepresentationFlow({
+          supported: true,
+          previewHash: 'hash-1',
+          kind: 'ECnpj',
+          capacity: 'administrator',
+          accepted: true,
+          required: ['constitution', 'identity'],
+          files: baseFiles,
+          certificateFile: makePemFile('icp.pem', validCertPem),
+          intermediateFiles: [],
+          keyFile: makePemFile('chave.pem', validCertPem),
+          readPem: readValidatedPemFile,
+          requestChallenge: requestChallengeViaFetch,
+          signStatement: async () => 'sig-never',
+          recordRepresentation: recordViaFetch,
+        }),
+      /BEGIN PRIVATE KEY/,
+    );
+    assert.equal(fetchCalls.length, 0, 'fetch não pode ser chamado para chave PEM sem marcadores PKCS#8');
+
+    // (a3) Chave com extensão/MIME inválido (.pdf / application/pdf) -> falha antes de fetch.
+    await assert.rejects(
+      () =>
+        validatePrivateKeyPemFile(
+          makePemFile('chave.pdf', validKeyPem, { type: 'application/pdf' }),
+          { readPem: readValidatedPemFile },
+        ),
+      /\.pem válido/i,
+    );
+
+    // (a4) Chave excedendo 2 KiB -> rejeita via readValidatedPemFile sem chamar text().
+    let oversizedKeyRead = false;
+    await assert.rejects(
+      () =>
+        validatePrivateKeyPemFile(
+          makePemFile('grande.pem', validKeyPem, {
+            size: MAX_REPRESENTATION_KEY_PEM_BYTES + 1,
+            text: async () => {
+              oversizedKeyRead = true;
+              return validKeyPem;
+            },
+          }),
+          { readPem: readValidatedPemFile },
+        ),
+      /2 KiB/i,
+    );
+    assert.equal(oversizedKeyRead, false, 'chave > 2 KiB não deve chamar file.text()');
+
+    // (a5) Certificado sem -----END CERTIFICATE----- ou tipo inválido -> falha antes de fetch.
+    await assert.rejects(
+      () =>
+        executeRepresentationFlow({
+          supported: true,
+          previewHash: 'hash-1',
+          kind: 'ECnpj',
+          capacity: 'administrator',
+          accepted: true,
+          required: ['constitution', 'identity'],
+          files: baseFiles,
+          certificateFile: makePemFile('icp.pem', '-----BEGIN CERTIFICATE-----\nTRUNCADO'),
+          intermediateFiles: [],
+          keyFile: makePemFile('chave.pem', validKeyPem),
+          readPem: readValidatedPemFile,
+          requestChallenge: requestChallengeViaFetch,
+          signStatement: async () => 'sig-never',
+          recordRepresentation: recordViaFetch,
+        }),
+      /formato PEM válido/i,
+    );
+    assert.equal(fetchCalls.length, 0, 'fetch não pode ser chamado para certificado PEM truncado');
+
+    await assert.rejects(
+      () =>
+        validateCertificatePemFile(
+          makePemFile('cert.png', validCertPem, { type: 'image/png' }),
+          { readPem: readValidatedPemFile },
+        ),
+      /\.pem, \.crt ou \.cer/i,
+    );
+
+    await assert.rejects(
+      () =>
+        validateCertificatePemFile(
+          makePemFile('gigante.pem', validCertPem, {
+            size: MAX_REPRESENTATION_CERT_PEM_BYTES + 1,
+          }),
+          { readPem: readValidatedPemFile },
+        ),
+      /64 KiB/i,
+    );
+
+    // (a6) Certificado intermediário inválido -> falha antes de fetch.
+    await assert.rejects(
+      () =>
+        validateRepresentationPemInputs({
+          certificateFile: makePemFile('icp.pem', validCertPem),
+          intermediateFiles: [makePemFile('inter-bad.pem', 'NAO-E-PEM')],
+          keyFile: makePemFile('chave.pem', validKeyPem),
+          readPem: readValidatedPemFile,
+        }),
+      /intermediário/i,
+    );
+    assert.equal(fetchCalls.length, 0, 'fetch não pode ser chamado quando intermediário é inválido');
+
+    // (a7) Fluxo completo válido: lê chave uma única vez ANTES de /challenge e conclui /record.
+    let keyTextReads = 0;
+    const result = await executeRepresentationFlow({
+      supported: true,
+      previewHash: 'hash-1',
+      kind: 'ECnpj',
+      capacity: 'administrator',
+      accepted: true,
+      required: ['constitution', 'identity'],
+      files: baseFiles,
+      certificateFile: makePemFile('icp.pem', validCertPem),
+      intermediateFiles: [makePemFile('inter-a.pem', validInterPem)],
+      keyFile: makePemFile('chave.pem', validKeyPem, {
+        text: async () => {
+          keyTextReads += 1;
+          assert.equal(fetchCalls.length, 0, 'leitura da chave PEM deve ocorrer antes do challenge');
+          return validKeyPem;
+        },
+      }),
+      readPem: readValidatedPemFile,
+      requestChallenge: requestChallengeViaFetch,
+      signStatement: async (pem, statement) => {
+        assert.equal(pem, validKeyPem);
+        assert.equal(statement, 'declaro-teste');
+        return 'assinatura-ed25519-base64';
+      },
+      recordRepresentation: recordViaFetch,
+    });
+    assert.equal(result.id, 'rep-ok-1');
+    assert.equal(keyTextReads, 1, 'chave PEM deve ser lida uma única vez na pré-validação');
+    assert.deepEqual(
+      fetchCalls.map(call => call.url),
+      ['/api/enterprise/representation/challenge', '/api/enterprise/representation/record'],
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('RepresentationDeclaration conecta validação PEM pré-challenge via readValidatedPemFile e append deduplicado de intermediários', () => {
+  const source = readFileSync(join(root, 'components/enterprise-representation.tsx'), 'utf8');
+
+  assert.match(
+    source,
+    /import\s*\{[^}]*\breadValidatedPemFile\b[^}]*\}\s*from\s*['"]@intra\/lib\/client['"]/,
+    'enterprise-representation.tsx deve importar readValidatedPemFile de @intra/lib/client',
+  );
+  assert.match(
+    source,
+    /executeRepresentationFlow\s*\(\s*\{[\s\S]*?readPem:\s*readValidatedPemFile/,
+    'enterprise-representation.tsx deve delegar record() para executeRepresentationFlow com readPem: readValidatedPemFile',
+  );
+  assert.equal(
+    /\bawait\s+key\.text\s*\(\s*\)/.test(source),
+    false,
+    'enterprise-representation.tsx não pode manter leitura tardia inline await key.text()',
+  );
+  assert.equal(
+    source.includes('key.size > 16384'),
+    false,
+    'enterprise-representation.tsx não pode manter guarda tardia key.size > 16384 pós-challenge',
+  );
+  assert.equal(
+    /onSelect=\{\s*selected\s*=>\s*setIntermediateFiles\(\s*selected\s*\)\s*\}/.test(source),
+    false,
+    'enterprise-representation.tsx não pode sobrescrever intermediateFiles diretamente com setIntermediateFiles(selected)',
+  );
+  assert.match(
+    source,
+    /id="ent-cert-intermediates"[\s\S]*?multiple[\s\S]*?onSelect=\{\s*selected\s*=>\s*setIntermediateFiles\(\s*current\s*=>\s*mergeIntermediatePems\(\s*current,\s*selected\s*\)\s*\)\s*\}/,
+    'input de certificados intermediários deve acumular e deduplicar seleções via mergeIntermediatePems',
+  );
+  assert.match(
+    source,
+    /event\.target\.value\s*=\s*''/,
+    'AttachmentField deve limpar event.target.value para permitir reseleção',
+  );
+  assert.match(
+    source,
+    /role="alert"[\s\S]*?\{error\}/,
+    'RepresentationDeclaration deve exibir erros de pré-validação em alerta acessível role="alert"',
+  );
+});
+
+test('test_enterprise_onboarding_disables_inputs_while_busy', () => {
+  const onboardingSrc = readFileSync(join(root, 'components/enterprise-onboarding.tsx'), 'utf8');
+
+  const step1Start = onboardingSrc.indexOf('{step === 1 ?');
+  const step2Start = onboardingSrc.indexOf('{step === 2 || step === 5 ?');
+  const step3Start = onboardingSrc.indexOf('{step === 3 ?');
+  const step4Start = onboardingSrc.indexOf('{step === 4 ?');
+  assert.ok(
+    step1Start !== -1 && step2Start > step1Start && step3Start > step2Start && step4Start > step3Start,
+    'Etapas 1, 4 e 5 devem existir em components/enterprise-onboarding.tsx',
+  );
+
+  const step1Src = onboardingSrc.slice(step1Start, step2Start);
+  const step5Src = onboardingSrc.slice(step2Start, step3Start);
+  const step4Src = onboardingSrc.slice(step4Start);
+
+  // Etapa 1: botão de sugestão e radios de setor devem respeitar disabled={busy}
+  assert.match(
+    step1Src,
+    /<button[^<]*disabled=\{busy\}[^<]*>Usar sugestão:\s*\{suggestion\.name\}<\/button>/,
+    'Etapa 1 deve aplicar disabled={busy} no botão "Usar sugestão"',
+  );
+  assert.match(
+    step1Src,
+    /<input[^<]*type="radio"[^<]*name="sector"[^<]*disabled=\{busy\}[^<]*\/>/,
+    'Etapa 1 deve aplicar disabled={busy} nos inputs radio de setor',
+  );
+
+  // Etapa 4: checkboxes de integrações devem respeitar disabled={busy}
+  assert.match(
+    step4Src,
+    /<input[^<]*type="checkbox"[^<]*checked=\{integrations\.includes\(item\.id\)\}[^<]*disabled=\{busy\}[^<]*\/>/,
+    'Etapa 4 deve aplicar disabled={busy} nos checkboxes de integrações',
+  );
+
+  // Etapa 5: checkbox de confirmação final deve respeitar disabled={busy}
+  assert.match(
+    step5Src,
+    /<input[^<]*type="checkbox"[^<]*checked=\{confirmed\}[^<]*disabled=\{busy\}[^<]*\/>/,
+    'Etapa 5 deve aplicar disabled={busy} no checkbox de confirmação final',
+  );
+});
+
+test('validatePemChainDraft e bloco .ent-pem-* cumprem contrato anti-slop (sem travessão, font-size >= 13px e grade de 4px)', () => {
+  const invalidDraft = validatePemChainDraft({
+    leaf: { name: 'invalido.pem', sizeBytes: 12, pem: 'NAO-E-UM-PEM' },
+    intermediates: [],
+  });
+  assert.equal(invalidDraft.status, 'invalid');
+  assert.ok(
+    invalidDraft.statusLabel.includes('Cadeia PEM inválida'),
+    'statusLabel inválido deve preservar "Cadeia PEM inválida" para compatibilidade com E2E',
+  );
+  assert.equal(
+    invalidDraft.statusLabel.includes('\u2014'),
+    false,
+    'statusLabel inválido não pode conter travessão Unicode em_dash (SLOP-I26)',
+  );
+
+  const a11yCss = readFileSync(join(root, 'app/enterprise-a11y.css'), 'utf8');
+  const pemBlockMatches = [...a11yCss.matchAll(/\.ent-pem-[^{]*\{([^}]*)\}/g)];
+  assert.ok(pemBlockMatches.length > 0, 'enterprise-a11y.css deve definir regras .ent-pem-*');
+
+  for (const match of pemBlockMatches) {
+    const ruleText = match[0];
+    const body = match[1];
+
+    for (const fontMatch of body.matchAll(/font-size\s*:\s*(\d+(?:\.\d+)?)px\b/g)) {
+      const sizePx = Number(fontMatch[1]);
+      assert.ok(
+        sizePx >= 13,
+        `Regra ${ruleText.split('{')[0].trim()} usa micro-texto font-size: ${sizePx}px (< 13px)`,
+      );
+    }
+
+    for (const spacingMatch of body.matchAll(
+      /(?:padding(?:-(?:top|right|bottom|left))?|margin(?:-(?:top|right|bottom|left))?|(?:row-|column-)?gap)\s*:\s*([^;]+);/g,
+    )) {
+      const value = spacingMatch[1];
+      for (const pxMatch of value.matchAll(/(\d+(?:\.\d+)?)px\b/g)) {
+        const px = Number(pxMatch[1]);
+        assert.equal(
+          px % 4,
+          0,
+          `Regra ${ruleText.split('{')[0].trim()} usa espaçamento fora da grade de 4px: ${spacingMatch[0].trim()}`,
+        );
+      }
+    }
+  }
+});
+
+test('resolveEvidenceDialogViewState cobre transições loading, error, refetching e ready', () => {
+  // Carregamento inicial (pendente, buscando ou aguardando).
+  assert.equal(
+    resolveEvidenceDialogViewState({ isPending: true, isFetching: true, isError: false }),
+    'loading',
+  );
+  assert.equal(
+    resolveEvidenceDialogViewState({ isPending: true, isFetching: false, isError: false }),
+    'loading',
+  );
+
+  // Falha estabilizada (isError && !isFetching).
+  assert.equal(
+    resolveEvidenceDialogViewState({ isPending: false, isFetching: false, isError: true }),
+    'error',
+  );
+
+  // Nova tentativa (refetch) a partir de erro ou de dados carregados exibe loading.
+  assert.equal(
+    resolveEvidenceDialogViewState({ isPending: false, isFetching: true, isError: true }),
+    'loading',
+  );
+  assert.equal(
+    resolveEvidenceDialogViewState({ isPending: false, isFetching: true, isError: false }),
+    'loading',
+  );
+
+  // Dados prontos e sem revalidação em curso.
+  assert.equal(
+    resolveEvidenceDialogViewState({ isPending: false, isFetching: false, isError: false }),
+    'ready',
+  );
+});
+
+test('Arkhe Enterprise EvidenceDialog exposes inline retry action and loading state on refetch', () => {
+  const dashboardSource = readFileSync(join(root, 'components/enterprise-dashboard.tsx'), 'utf8');
+  assert.match(
+    dashboardSource,
+    /export\s*\{[\s\S]*resolveEvidenceDialogViewState[\s\S]*\}/,
+    'enterprise-dashboard.tsx must re-export resolveEvidenceDialogViewState',
+  );
+
+  const dialogSection = dashboardSource.slice(
+    dashboardSource.indexOf('function EvidenceDialog'),
+    dashboardSource.indexOf('export function EnterpriseDashboard'),
+  );
+
+  // Ternário legado deve ter sido removido (delete first, then add).
+  assert.equal(
+    dialogSection.includes('query.isPending ?'),
+    false,
+    'EvidenceDialog must remove legacy query.isPending ternary',
+  );
+  assert.equal(
+    dialogSection.includes('query.isError ?'),
+    false,
+    'EvidenceDialog must remove legacy query.isError ternary',
+  );
+
+  // Contrato puro de exibição conectado ao EvidenceDialog.
+  assert.match(
+    dialogSection,
+    /resolveEvidenceDialogViewState\(query\)/,
+    'EvidenceDialog must derive viewState via resolveEvidenceDialogViewState(query)',
+  );
+  assert.match(
+    dialogSection,
+    /viewState === 'loading'\s*\?\s*\(\s*<p role="status">Verificando evidências…<\/p>/,
+    'EvidenceDialog must render accessible loading status for both initial load and refetch',
+  );
+  assert.match(
+    dialogSection,
+    /viewState === 'error'\s*\?\s*\(\s*<div role="alert" className="ent-alert">/,
+    'EvidenceDialog must render an accessible role="alert" container in the error branch',
+  );
+  assert.match(
+    dialogSection,
+    /<button[\s\S]*?type="button"[\s\S]*?className="ent-button secondary"[\s\S]*?disabled=\{query\.isFetching\}[\s\S]*?onClick=\{\(\) => void query\.refetch\(\)\}[\s\S]*?>\s*Tentar novamente\s*<\/button>/,
+    'EvidenceDialog error branch must expose inline "Tentar novamente" button bound to query.refetch() and disabled={query.isFetching}',
+  );
+  assert.match(
+    dialogSection,
+    /onCancel=\{close\}/,
+    'EvidenceDialog must preserve onCancel={close} accessibility behavior',
+  );
+
+  // Simulação de consumidor: falha -> refetch (loading) -> sucesso (ready).
+  const states = [
+    { isPending: true, isFetching: true, isError: false },
+    { isPending: false, isFetching: false, isError: true },
+    { isPending: false, isFetching: true, isError: true },
+    { isPending: false, isFetching: false, isError: false },
+  ];
+  assert.deepEqual(
+    states.map(state => resolveEvidenceDialogViewState(state)),
+    ['loading', 'error', 'loading', 'ready'],
+  );
+});
+
+function collectSourceFiles(dir) {
+  const results = [];
+  if (!existsSync(dir)) return results;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const fullPath = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...collectSourceFiles(fullPath));
+    } else if (/\.(tsx|jsx|html)$/i.test(entry.name)) {
+      results.push(fullPath);
+    }
+  }
+  return results;
+}
+
+function findGenericElementsWithProhibitedAriaLabel(source) {
+  const violations = [];
+  const tagPattern = /<(div|span)(?=[\s>/])/g;
+  let match;
+  while ((match = tagPattern.exec(source)) !== null) {
+    const start = match.index;
+    let i = start + match[0].length;
+    let braceDepth = 0;
+    let quote = null;
+    while (i < source.length) {
+      const ch = source[i];
+      if (quote) {
+        if (ch === '\\') {
+          i += 2;
+          continue;
+        }
+        if (ch === quote) quote = null;
+      } else if (ch === '"' || ch === "'" || ch === '`') {
+        quote = ch;
+      } else if (ch === '{') {
+        braceDepth += 1;
+      } else if (ch === '}') {
+        braceDepth = Math.max(0, braceDepth - 1);
+      } else if (ch === '>' && braceDepth === 0) {
+        break;
+      }
+      i += 1;
+    }
+    const openTag = source.slice(start, i + 1);
+    const hasAriaName = /\baria-label(?:ledby)?\s*=/.test(openTag);
+    const hasExplicitRole = /\brole\s*=/.test(openTag);
+    if (hasAriaName && !hasExplicitRole) {
+      const line = source.slice(0, start).split('\n').length;
+      violations.push({ line, tag: match[1], openTag: openTag.replace(/\s+/g, ' ').trim() });
+    }
+  }
+  return violations;
+}
+
+test('no generic <div>/<span> with aria-label or aria-labelledby without explicit role', () => {
+  const files = [
+    ...collectSourceFiles(join(root, 'app')),
+    ...collectSourceFiles(join(root, 'components')),
+  ];
+  assert.ok(files.length > 0, 'Deve localizar arquivos TSX/JSX em app/ e components/');
+
+  const violations = [];
+  for (const filePath of files) {
+    const content = readFileSync(filePath, 'utf8');
+    const relPath = filePath.slice(root.length + 1);
+    for (const hit of findGenericElementsWithProhibitedAriaLabel(content)) {
+      violations.push(`${relPath}:${hit.line} — ${hit.openTag}`);
+    }
+  }
+
+  assert.deepEqual(
+    violations,
+    [],
+    `WCAG 2.2 SC 4.1.2 / WAI-ARIA 1.2 (#generic) aria-prohibited-attr: elementos <div>/<span> sem role explícito não podem usar aria-label/aria-labelledby:\n${violations.join('\n')}`,
   );
 });

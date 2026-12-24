@@ -1,7 +1,7 @@
 use arkhe_anchor_gateway::{
     build_health_registry, router_with_health, AnchorGateway, BitcoinRpcQuorum, GatewayAuth,
     HttpRfc3161TsaProvider, HttpWitnessSigner, RpcQuorumConfig, WitnessQuorumCollector,
-    WitnessSigner,
+    WitnessSignRequest, WitnessSigner, MAX_WITNESS_RESPONSE_BYTES,
 };
 use arkhe_verify_core::anchor_attestation::AnchorTrustPolicy;
 use axum::body::Body;
@@ -56,16 +56,14 @@ async fn anchor_gateway_healthz_and_readyz_reflect_upstreams_and_draining() {
         }),
         witness_collector: WitnessQuorumCollector {
             signers: vec![
-                Arc::new(HttpWitnessSigner {
-                    endpoint: format!("{w1_url}/sign"),
-                    bearer_token: "w-token".into(),
-                    timeout_ms: 1_000,
-                }) as Arc<dyn WitnessSigner>,
-                Arc::new(HttpWitnessSigner {
-                    endpoint: format!("{w2_url}/sign"),
-                    bearer_token: "w-token".into(),
-                    timeout_ms: 1_000,
-                }) as Arc<dyn WitnessSigner>,
+                Arc::new(
+                    HttpWitnessSigner::new(format!("{w1_url}/sign"), "w-token", 1_000)
+                        .expect("HttpWitnessSigner 1 válido"),
+                ) as Arc<dyn WitnessSigner>,
+                Arc::new(
+                    HttpWitnessSigner::new(format!("{w2_url}/sign"), "w-token", 1_000)
+                        .expect("HttpWitnessSigner 2 válido"),
+                ) as Arc<dyn WitnessSigner>,
             ],
         },
         trust_policy: AnchorTrustPolicy {
@@ -156,6 +154,155 @@ async fn anchor_gateway_healthz_and_readyz_reflect_upstreams_and_draining() {
 
     w1_handle.abort();
     btc1_handle.abort();
+
+    // 4. Casos negativos de segurança HTTP do HttpWitnessSigner:
+    //    URL inválida/metadados, bloqueio de HTTP 302 sem vazar Authorization e corpo > 2 MiB.
+    let sample_req = arkhe_anchor_gateway::WitnessSignRequest {
+        domain_hex: hex::encode(b"AKG:WORMGRAPH:WITNESS:v1\0"),
+        object_digest_hex: hex::encode([0xabu8; 32]),
+    };
+
+    for forbidden_endpoint in [
+        "not-a-url",
+        "http://169.254.169.254/latest/meta-data",
+        "https://169.254.169.254/sign",
+        "https://[fe80::1]/sign",
+        "https://metadata.google.internal/sign",
+        "https://user:pass@witness.example/sign",
+        "http://witness.example/sign",
+    ] {
+        assert!(
+            HttpWitnessSigner::new(forbidden_endpoint, "secret-witness-token", 1_000).is_err(),
+            "HttpWitnessSigner::new deve rejeitar endpoint proibido: {forbidden_endpoint}"
+        );
+    }
+
+    // Bloqueio de HTTP 302 sem vazar cabeçalho Authorization da testemunha.
+    let leaked_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let leaked_auth: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+    let (leak_url, leak_handle) = spawn_mock_server(
+        Router::new().route(
+            "/leak",
+            axum::routing::post({
+                let leaked_hits = Arc::clone(&leaked_hits);
+                let leaked_auth = Arc::clone(&leaked_auth);
+                move |headers: axum::http::HeaderMap| async move {
+                    leaked_hits.fetch_add(1, Ordering::SeqCst);
+                    if let Some(auth) = headers.get(axum::http::header::AUTHORIZATION) {
+                        *leaked_auth.lock().unwrap() = auth.to_str().ok().map(str::to_string);
+                    }
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        format!(
+                            "{{\"public_key_hex\":\"{}\",\"signature_hex\":\"{}\"}}",
+                            hex::encode([1u8; 32]),
+                            hex::encode([2u8; 64])
+                        ),
+                    )
+                }
+            })
+            .get({
+                let leaked_hits = Arc::clone(&leaked_hits);
+                let leaked_auth = Arc::clone(&leaked_auth);
+                move |headers: axum::http::HeaderMap| async move {
+                    leaked_hits.fetch_add(1, Ordering::SeqCst);
+                    if let Some(auth) = headers.get(axum::http::header::AUTHORIZATION) {
+                        *leaked_auth.lock().unwrap() = auth.to_str().ok().map(str::to_string);
+                    }
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        format!(
+                            "{{\"public_key_hex\":\"{}\",\"signature_hex\":\"{}\"}}",
+                            hex::encode([1u8; 32]),
+                            hex::encode([2u8; 64])
+                        ),
+                    )
+                }
+            })
+            .head({
+                let leaked_hits = Arc::clone(&leaked_hits);
+                let leaked_auth = Arc::clone(&leaked_auth);
+                move |headers: axum::http::HeaderMap| async move {
+                    leaked_hits.fetch_add(1, Ordering::SeqCst);
+                    if let Some(auth) = headers.get(axum::http::header::AUTHORIZATION) {
+                        *leaked_auth.lock().unwrap() = auth.to_str().ok().map(str::to_string);
+                    }
+                    StatusCode::OK
+                }
+            }),
+        ),
+    )
+    .await;
+
+    let redirect_target = format!("{leak_url}/leak");
+    let (redirect_url, redirect_handle) = spawn_mock_server(
+        Router::new().route(
+            "/sign",
+            axum::routing::post({
+                let target = redirect_target.clone();
+                move || async move { (StatusCode::FOUND, [(axum::http::header::LOCATION, target)]) }
+            })
+            .head({
+                let target = redirect_target.clone();
+                move || async move { (StatusCode::FOUND, [(axum::http::header::LOCATION, target)]) }
+            }),
+        ),
+    )
+    .await;
+
+    let redirect_signer = HttpWitnessSigner::new(
+        format!("{redirect_url}/sign"),
+        "secret-witness-token",
+        1_000,
+    )
+    .expect("HttpWitnessSigner redirect válido");
+    assert!(
+        redirect_signer.cosign(&sample_req).await.is_err(),
+        "HttpWitnessSigner::cosign deve rejeitar HTTP 302"
+    );
+    assert!(
+        !redirect_signer.health_check().await,
+        "HttpWitnessSigner::health_check deve rejeitar HTTP 302"
+    );
+    assert_eq!(
+        leaked_hits.load(Ordering::SeqCst),
+        0,
+        "HttpWitnessSigner não pode seguir redirecionamento HTTP 302"
+    );
+    assert!(
+        leaked_auth.lock().unwrap().is_none(),
+        "cabeçalho Authorization da testemunha não pode vazar via redirecionamento"
+    );
+
+    // Rejeição de resposta > 2 MiB em cosign.
+    let oversized_witness_json = format!(
+        "{{\"public_key_hex\":\"{}\",\"signature_hex\":\"{}\",\"pad\":\"{}\"}}",
+        hex::encode([1u8; 32]),
+        hex::encode([2u8; 64]),
+        "z".repeat(arkhe_anchor_gateway::witness::MAX_WITNESS_RESPONSE_BYTES + 1024)
+    );
+    let (huge_url, huge_handle) = spawn_mock_server(Router::new().route(
+        "/sign",
+        axum::routing::post(move || async move {
+            (
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                oversized_witness_json.clone(),
+            )
+        }),
+    ))
+    .await;
+
+    let huge_signer =
+        HttpWitnessSigner::new(format!("{huge_url}/sign"), "secret-witness-token", 1_000)
+            .expect("HttpWitnessSigner huge válido");
+    assert!(
+        huge_signer.cosign(&sample_req).await.is_err(),
+        "HttpWitnessSigner::cosign deve rejeitar resposta acima de 2 MiB"
+    );
+
+    redirect_handle.abort();
+    leak_handle.abort();
+    huge_handle.abort();
 }
 
 #[tokio::test]
@@ -274,4 +421,194 @@ async fn anchor_gateway_router_exposes_prometheus_metrics_and_accepts_w3c_tracep
     assert!(body.contains("path=\"/healthz\""));
 
     tsa_handle.abort();
+}
+
+#[test]
+fn http_witness_signer_rejects_ssrf_and_insecure_endpoints() {
+    let forbidden = [
+        "",
+        "   ",
+        "not-a-url",
+        "ftp://witness.arkhe.test/sign",
+        "http://witness.arkhe.test/sign",
+        "http://169.254.169.254/latest/meta-data",
+        "https://169.254.169.254/sign",
+        "https://[::ffff:169.254.169.254]/sign",
+        "https://[fe80::1]/sign",
+        "https://0.0.0.0/sign",
+        "https://[::]/sign",
+        "https://metadata.google.internal/sign",
+        "https://user:pass@witness.arkhe.test/sign",
+    ];
+
+    for raw in forbidden {
+        assert!(
+            HttpWitnessSigner::new(raw, "w-token", 1_000).is_err(),
+            "HttpWitnessSigner::new deve rejeitar endpoint inseguro/SSRF: {raw}"
+        );
+    }
+
+    for allowed in [
+        "https://witness-1.arkhe.test/sign",
+        "http://127.0.0.1:8443/sign",
+        "http://localhost:8443/sign",
+    ] {
+        let signer = HttpWitnessSigner::new(allowed, "w-token", 1_000)
+            .unwrap_or_else(|e| panic!("endpoint válido '{allowed}' deve ser aceito: {e}"));
+        assert_eq!(signer.endpoint(), allowed);
+    }
+}
+
+#[tokio::test]
+async fn http_witness_signer_blocks_http_redirects_with_policy_none() {
+    use axum::http::header::LOCATION;
+    use axum::routing::post;
+    use std::sync::atomic::AtomicUsize;
+
+    let secret_hits = Arc::new(AtomicUsize::new(0));
+    let hits_for_route = Arc::clone(&secret_hits);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let redirect_target = format!("http://{addr}/internal-secret");
+
+    let loc_post = redirect_target.clone();
+    let loc_head = redirect_target;
+    let router = Router::new()
+        .route(
+            "/sign",
+            post(move || {
+                let loc = loc_post.clone();
+                async move { (StatusCode::FOUND, [(LOCATION, loc)]) }
+            })
+            .head(move || {
+                let loc = loc_head.clone();
+                async move { (StatusCode::FOUND, [(LOCATION, loc)]) }
+            }),
+        )
+        .route(
+            "/internal-secret",
+            get(move || {
+                let hits = Arc::clone(&hits_for_route);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::OK
+                }
+            }),
+        );
+
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let signer = HttpWitnessSigner::new(format!("http://{addr}/sign"), "w-token", 1_000)
+        .expect("HttpWitnessSigner loopback válido");
+
+    let req = WitnessSignRequest {
+        domain_hex: "0102".into(),
+        object_digest_hex: "aa".repeat(32),
+    };
+    let err = signer
+        .cosign(&req)
+        .await
+        .expect_err("cosign não pode seguir redirect 302");
+    assert!(
+        err.to_string().contains("302"),
+        "erro esperado com HTTP 302 em cosign, obtido: {err}"
+    );
+    assert!(
+        !signer.health_check().await,
+        "health_check deve falhar fechado quando testemunha responde com redirect 302"
+    );
+    assert_eq!(
+        secret_hits.load(Ordering::SeqCst),
+        0,
+        "Policy::none() deve impedir qualquer acesso ao destino do redirect"
+    );
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn http_witness_signer_rejects_cosign_response_exceeding_2mib_cap() {
+    use axum::routing::post;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // 1. Resposta com Content-Length > 2 MiB
+    let oversized_json = format!(
+        "{{\"public_key_hex\":\"{}\",\"signature_hex\":\"{}\"}}",
+        "a".repeat(MAX_WITNESS_RESPONSE_BYTES + 1024),
+        "b".repeat(128)
+    );
+    let body_cl = oversized_json.clone();
+    let (cl_url, cl_handle) = spawn_mock_server(Router::new().route(
+        "/sign",
+        post(move || {
+            let body = body_cl.clone();
+            async move { (StatusCode::OK, body) }
+        }),
+    ))
+    .await;
+
+    let signer_cl = HttpWitnessSigner::new(format!("{cl_url}/sign"), "w-token", 2_000)
+        .expect("HttpWitnessSigner Content-Length válido");
+    let req = WitnessSignRequest {
+        domain_hex: "0102".into(),
+        object_digest_hex: "aa".repeat(32),
+    };
+    let err_cl = signer_cl
+        .cosign(&req)
+        .await
+        .expect_err("cosign deve rejeitar resposta com Content-Length > 2 MiB");
+    assert!(
+        err_cl.to_string().contains("2 MiB") || err_cl.to_string().contains("limite"),
+        "erro esperado de limite de 2 MiB (Content-Length), obtido: {err_cl}"
+    );
+    cl_handle.abort();
+
+    // 2. Resposta chunked (sem Content-Length) > 2 MiB
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let chunked_handle = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.read(&mut req_buf).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            let chunk = vec![b'A'; 64 * 1024];
+            let chunk_header = format!("{:x}\r\n", chunk.len());
+            // Envia 33 chunks de 64 KiB = 2 MiB + 64 KiB
+            for _ in 0..33 {
+                if stream.write_all(chunk_header.as_bytes()).await.is_err() {
+                    break;
+                }
+                if stream.write_all(&chunk).await.is_err() {
+                    break;
+                }
+                if stream.write_all(b"\r\n").await.is_err() {
+                    break;
+                }
+            }
+            let _ = stream.write_all(b"0\r\n\r\n").await;
+        }
+    });
+
+    let signer_chunked = HttpWitnessSigner::new(
+        format!("http://127.0.0.1:{}/sign", addr.port()),
+        "w-token",
+        2_000,
+    )
+    .expect("HttpWitnessSigner chunked válido");
+    let err_chunked = signer_chunked
+        .cosign(&req)
+        .await
+        .expect_err("cosign deve rejeitar resposta chunked > 2 MiB");
+    assert!(
+        err_chunked.to_string().contains("2 MiB") || err_chunked.to_string().contains("limite"),
+        "erro esperado de limite de 2 MiB (chunked), obtido: {err_chunked}"
+    );
+    chunked_handle.abort();
 }

@@ -1,3 +1,9 @@
+import {
+  DEFAULT_BLOB_REVOKE_DELAY_MS,
+  triggerBlobDownload,
+  type TriggerBlobDownloadOptions,
+} from '@arkhe/offline-web-policy/blob-download';
+
 export const GOVTECH_TABS = [
   'overview',
   'cases',
@@ -220,6 +226,31 @@ export const GOV_MAX_SOURCE_BYTES = 16777216;
 export const GOV_MAX_PEM_BYTES = 16384;
 export const GOV_MAX_BUNDLE_BYTES = 8 * 1024 * 1024;
 
+/**
+ * Contrato de estados, limites e acessibilidade do verificador offline
+ * (`public/govtech/offline.html`).
+ */
+export const OFFLINE_VERIFIER_STATES = [
+  'idle',
+  'verifying',
+  'verified',
+  'invalid_input',
+  'parse_error',
+] as const;
+
+export type OfflineVerifierState = (typeof OFFLINE_VERIFIER_STATES)[number];
+
+export const OFFLINE_VERIFIER_CONTRACT = {
+  states: OFFLINE_VERIFIER_STATES,
+  minFileBytes: 1,
+  maxFileBytes: GOV_MAX_BUNDLE_BYTES,
+  statusRole: 'status',
+  errorRole: 'alert',
+  statusLive: 'polite',
+  errorLive: 'assertive',
+  busyAttribute: 'aria-busy',
+} as const;
+
 export type GovSourceFileInput = {
   size: number;
   arrayBuffer: () => Promise<ArrayBuffer>;
@@ -357,4 +388,73 @@ export function formatGovEvidenceCsv(events: readonly GovEvidenceEventLike[]): s
       .join(','),
   );
   return [header, ...rows].join('\n');
+}
+
+export const DEFAULT_GOV_BLOB_REVOKE_DELAY_MS = DEFAULT_BLOB_REVOKE_DELAY_MS;
+
+export type GovBlobDownloadOptions = TriggerBlobDownloadOptions;
+
+export function triggerGovBlobDownload(
+  blob: Blob,
+  filename: string,
+  options?: GovBlobDownloadOptions,
+): boolean {
+  const hasOptions = options && ('env' in options || 'revokeDelayMs' in options);
+  return triggerBlobDownload(blob, blob.type, filename, hasOptions ? options : undefined);
+}
+
+export type GovCaseDraftItemInput = {
+  label?: string | null;
+  amount?: string | null;
+};
+
+export type GovCaseDraftInput = {
+  title?: string | null;
+  reference?: string | null;
+  body?: string | null;
+  source?: string | null;
+  sourceDigest?: string | null;
+  items?: readonly GovCaseDraftItemInput[] | null;
+  agency?: string | null;
+  initialAgency?: string | null;
+  kind?: string | null;
+  initialKind?: string | null;
+};
+
+function hasNonEmptyText(value: unknown): boolean {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+export function hasGovCaseDraftContent(draft?: GovCaseDraftInput | null): boolean {
+  if (!draft) return false;
+  if (
+    hasNonEmptyText(draft.title) ||
+    hasNonEmptyText(draft.reference) ||
+    hasNonEmptyText(draft.body) ||
+    hasNonEmptyText(draft.source) ||
+    hasNonEmptyText(draft.sourceDigest)
+  ) {
+    return true;
+  }
+  if (Array.isArray(draft.items)) {
+    if (draft.items.length > 1) return true;
+    if (draft.items.some(item => hasNonEmptyText(item?.label) || hasNonEmptyText(item?.amount))) {
+      return true;
+    }
+  }
+  if (
+    draft.initialAgency !== undefined &&
+    draft.agency !== undefined &&
+    (draft.agency ?? '') !== (draft.initialAgency ?? '')
+  ) {
+    return true;
+  }
+  if (
+    draft.initialKind !== undefined &&
+    draft.kind !== undefined &&
+    (draft.kind ?? '') !== (draft.initialKind ?? '')
+  ) {
+    return true;
+  }
+  return false;
 }
