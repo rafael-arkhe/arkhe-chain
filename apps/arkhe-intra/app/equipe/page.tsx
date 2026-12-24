@@ -27,6 +27,7 @@ import {
   api,
   buildInviteRegistrationLink,
   formatIssuedInvitesBulkCopy,
+  formatUiError,
   parseBulkInviteInput,
   signLocally,
   type BulkInviteRow,
@@ -426,7 +427,7 @@ function EquipeContent() {
       await task();
       await refreshAll();
     } catch (cause) {
-      const message = (cause as Error).message;
+      const message = formatUiError(cause, 'Não foi possível concluir a operação de equipe.');
       if (scope === 'member') {
         setMemberDrawerError(message);
       } else if (scope === 'batch') {
@@ -455,7 +456,7 @@ function EquipeContent() {
       setConfirmAction(null);
       await refreshAll();
     } catch (cause) {
-      setConfirmError((cause as Error).message);
+      setConfirmError(formatUiError(cause, 'Não foi possível concluir a ação selecionada.'));
     } finally {
       setBusy(false);
     }
@@ -605,8 +606,10 @@ function EquipeContent() {
       setSuccess(message);
       announce(message);
     } catch (cause) {
-      const message =
-        (cause as Error).message || 'Não foi possível exportar o diretório de membros em CSV.';
+      const message = formatUiError(
+        cause,
+        'Não foi possível exportar o diretório de membros em CSV.',
+      );
       setError(message);
       announce(message);
     } finally {

@@ -2,7 +2,7 @@
 import { useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Info, Search, ShieldAlert } from 'lucide-react';
-import { api, buildRecoveryLink, signLocally } from '@/lib/client';
+import { api, buildRecoveryLink, formatUiError, signLocally } from '@/lib/client';
 import { CopyButton, Empty, Notice } from './ui';
 import { SlideOverDialog } from './slide-over-dialog';
 import {
@@ -382,7 +382,12 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
                   }
                 });
               } catch (cause) {
-                setError((cause as Error).message);
+                setError(
+                  formatUiError(
+                    cause,
+                    'Não foi possível executar a ação de governança na conta.',
+                  ),
+                );
               } finally {
                 setBusy(false);
               }

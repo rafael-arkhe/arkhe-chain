@@ -2,7 +2,7 @@
 import { useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { CheckCircle2, Copy, Eye, EyeOff, Plus, X } from 'lucide-react';
-import { api } from '@/lib/client';
+import { api, formatUiError } from '@/lib/client';
 import { useClipboardCopy } from '@/lib/use-clipboard-copy';
 import {
   DEFAULT_API_KEY_FILTERS,
@@ -216,7 +216,7 @@ export function ApiKeysTab() {
       setShowCreate(false);
       await refresh();
     } catch (cause) {
-      setError((cause as Error).message);
+      setError(formatUiError(cause, 'Não foi possível criar a chave de API.'));
     } finally {
       setBusy(false);
     }
@@ -243,7 +243,7 @@ export function ApiKeysTab() {
       closeActionDialog();
       await refresh();
     } catch (cause) {
-      setActionError((cause as Error).message);
+      setActionError(formatUiError(cause, 'Não foi possível rotacionar a chave de API.'));
     } finally {
       setBusy(false);
     }
@@ -260,7 +260,7 @@ export function ApiKeysTab() {
       closeActionDialog();
       await refresh();
     } catch (cause) {
-      setActionError((cause as Error).message);
+      setActionError(formatUiError(cause, 'Não foi possível revogar a chave de API.'));
     } finally {
       setBusy(false);
       if (revoked) {
