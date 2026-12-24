@@ -786,8 +786,11 @@ async fn egress_resolver_blocks_private_dns_and_redirects() {
         true,
     )
     .unwrap();
+    let redirect_ce_res = tokio::task::spawn_blocking(move || redirect_ce.score(&ce_req))
+        .await
+        .expect("spawn_blocking do cross-encoder não deve entrar em pânico");
     assert!(
-        redirect_ce.score(&ce_req).is_err(),
+        redirect_ce_res.is_err(),
         "ReqwestCrossEncoderTransport não deve seguir redirect 302"
     );
 
