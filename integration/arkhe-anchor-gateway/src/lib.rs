@@ -34,7 +34,7 @@ pub use tls::{
 };
 pub use witness::{
     HttpWitnessSigner, LocalEd25519WitnessSigner, WitnessQuorumCollector, WitnessSignRequest,
-    WitnessSigner,
+    WitnessSigner, MAX_WITNESS_RESPONSE_BYTES,
 };
 
 /// Erro fail-closed do gateway de ancoragem.

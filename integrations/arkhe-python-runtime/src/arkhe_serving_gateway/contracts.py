@@ -20,12 +20,17 @@ _HEX_LOWER: frozenset[str] = frozenset("0123456789abcdef")
 
 
 def _validate_sha256_hex(value: str, field_name: str) -> str:
+    """Valida e normaliza digest SHA-256 em 64 hexadecimais, rejeitando o placeholder zerado (`"0" * 64`)."""
     cleaned = value.strip().lower()
     if cleaned.startswith("0x"):
         cleaned = cleaned[2:]
     if len(cleaned) != 64 or any(ch not in _HEX_LOWER for ch in cleaned):
         raise ValueError(
             f"Campo '{field_name}' deve conter exatamente 64 caracteres hexadecimais (SHA-256)."
+        )
+    if cleaned == "0" * 64:
+        raise ValueError(
+            f"FAIL_CLOSED: Campo '{field_name}' não pode ser digest placeholder zerado."
         )
     return cleaned
 
@@ -162,7 +167,12 @@ def derive_serving_epistemic_state(
     evidence_ids: list[str] | tuple[str, ...],
     algorithm_card_digest: str | None = None,
 ) -> DerivedEpistemicState:
-    """Deriva o estado epistêmico exclusivamente dos artefatos verificados de citação e card."""
+    """Deriva o estado epistêmico exclusivamente dos artefatos verificados de citação e card.
+
+    Invariante fail-closed: `algorithm_card_digest` deve ser um SHA-256 hexadecimal válido
+    e não zerado (rejeita o placeholder `"0" * 64`, com ou sem prefixo `0x`) para promover
+    `derived_epistemic_state` para `CALIBRATED_UNDER_SHIFT`.
+    """
     if not verified:
         return "UNVERIFIED"
     if not record_digest or not record_digest.strip():
@@ -176,7 +186,11 @@ def derive_serving_epistemic_state(
 
 
 class CitationProofContract(BaseModel):
-    """Prova determinística de citação compatível com o contrato `arkhe-ask`."""
+    """Prova determinística de citação compatível com o contrato `arkhe-ask`.
+
+    Invariante fail-closed: `algorithm_card_digest`, quando informado, exige digest SHA-256
+    hexadecimal válido e não zerado (rejeitando o placeholder `"0" * 64`).
+    """
 
     model_config = ConfigDict(extra="forbid")
 
@@ -790,6 +804,15 @@ class VisionExtractResponse(BaseModel):
     result: GroundedDocumentResult
     fail_closed: bool = Field(default=True)
     latency_ms: float = Field(ge=0.0)
+
+
+@runtime_checkable
+class AsyncClosableProtocol(Protocol):
+    """Contrato assíncrono para liberação determinística de clientes e pools no shutdown."""
+
+    async def aclose(self) -> None:
+        """Libera clientes HTTP/Redis e recursos internos criados pela instância."""
+        ...
 
 
 @runtime_checkable
