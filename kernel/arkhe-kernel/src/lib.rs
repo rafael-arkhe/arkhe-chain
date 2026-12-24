@@ -2546,64 +2546,63 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         } else {
             None
         };
-        let formal_digest = if let Some(spec) =
-            self.resolver.required_formal_predicate(intent, policy)
-        {
-            use arkhe_core::formal_proof::{FormalPredicate, ProofCarryingOutput};
-            let proof = match evidence.formal_proof(worker.digest()).await {
-                Ok(Some(p)) => p,
-                _ => return reject("required formal proof unavailable"),
-            };
-            let checked = match (&spec, &proof) {
-                (FormalPredicate::License(spec), ProofCarryingOutput::License(proof)) => {
-                    arkhe_verify_core::license::verify(
+        let formal_digest =
+            if let Some(spec) = self.resolver.required_formal_predicate(intent, policy) {
+                use arkhe_core::formal_proof::{FormalPredicate, ProofCarryingOutput};
+                let proof = match evidence.formal_proof(worker.digest()).await {
+                    Ok(Some(p)) => p,
+                    _ => return reject("required formal proof unavailable"),
+                };
+                let checked = match (&spec, &proof) {
+                    (FormalPredicate::License(spec), ProofCarryingOutput::License(proof)) => {
+                        arkhe_verify_core::license::verify(
+                            proof,
+                            spec,
+                            policy.policy_digest,
+                            intent,
+                            worker,
+                        )
+                    }
+                    (
+                        FormalPredicate::PaymentMandate(spec),
+                        ProofCarryingOutput::PaymentMandate(proof),
+                    ) => arkhe_verify_core::payment::verify(
                         proof,
                         spec,
                         policy.policy_digest,
                         intent,
                         worker,
-                    )
+                    ),
+                    (
+                        FormalPredicate::Lean4Refinement(spec),
+                        ProofCarryingOutput::Lean4Refinement(proof),
+                    ) => arkhe_verify_core::lean4_refinement::verify(
+                        proof,
+                        spec,
+                        policy.policy_digest,
+                        intent,
+                        worker,
+                    ),
+                    _ => Err("formal proof kind does not match required predicate"),
+                };
+                if let Err(reason) = checked {
+                    return reject(reason);
                 }
-                (
-                    FormalPredicate::PaymentMandate(spec),
-                    ProofCarryingOutput::PaymentMandate(proof),
-                ) => arkhe_verify_core::payment::verify(
-                    proof,
-                    spec,
-                    policy.policy_digest,
-                    intent,
-                    worker,
-                ),
-                (
-                    FormalPredicate::Lean4Refinement(spec),
-                    ProofCarryingOutput::Lean4Refinement(proof),
-                ) => arkhe_verify_core::lean4_refinement::verify(
-                    proof,
-                    spec,
-                    policy.policy_digest,
-                    intent,
-                    worker,
-                ),
-                _ => Err("formal proof kind does not match required predicate"),
+                let digest = proof.digest();
+                match evidence.get(digest).await {
+                    Ok(Some(e))
+                        if e.record_hash == digest
+                            && e.payload_digest == digest
+                            && e.kind == "FormalProof"
+                            && e.subject == worker.digest()
+                            && e.policy_digest == Some(policy.policy_digest)
+                            && e.causal_parents == vec![worker.digest(), worker.input_digest] => {}
+                    _ => return reject("formal proof not admitted with expected provenance"),
+                }
+                Some((spec.digest(), digest))
+            } else {
+                None
             };
-            if let Err(reason) = checked {
-                return reject(reason);
-            }
-            let digest = proof.digest();
-            match evidence.get(digest).await {
-                Ok(Some(e))
-                    if e.record_hash == digest
-                        && e.payload_digest == digest
-                        && e.kind == "FormalProof"
-                        && e.subject == worker.digest()
-                        && e.policy_digest == Some(policy.policy_digest)
-                        && e.causal_parents == vec![worker.digest(), worker.input_digest] => {}
-                _ => return reject("formal proof not admitted with expected provenance"),
-            }
-            Some((spec.digest(), digest))
-        } else {
-            None
-        };
         let result = self.authorize_checked_with_receipt(
             intent,
             Some(worker),
@@ -2910,6 +2909,8 @@ pub mod kill_switch_model;
 pub mod kill_switch_shm;
 #[cfg(feature = "sqlite-broker")]
 pub mod mcu_unix_transport;
+pub mod photonic_evidence;
+pub mod photonic_telemetry_collector;
 #[cfg(feature = "sqlite-broker")]
 pub mod rt_frame_shm;
 pub mod safety_client;
