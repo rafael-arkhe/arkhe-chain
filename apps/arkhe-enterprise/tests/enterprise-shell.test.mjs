@@ -673,9 +673,9 @@ test('RepresentationDeclaration bloqueia assinatura até cadeia PEM válida, evi
     /disabled=\{busy \|\| readingPem \|\| !pemChain\.ready\}/,
     'Challenge submit button must stay disabled until pemChain.ready is true',
   );
-  const validateIdx = source.indexOf('const validatedChain = validatePemChainDraft(');
+  const validateIdx = source.indexOf('if (!pemChain.ready || !pemChain.certificatePem)');
   const challengeIdx = source.indexOf("'enterprise/representation/challenge'");
-  assert.ok(validateIdx !== -1, 'record() must validate PEM chain via validatePemChainDraft');
+  assert.ok(validateIdx !== -1, 'record() must verify validated pemChain before challenge');
   assert.ok(challengeIdx !== -1, 'record() must request enterprise/representation/challenge');
   assert.ok(
     validateIdx < challengeIdx,

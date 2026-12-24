@@ -9,6 +9,7 @@ import { reportApi } from './report-api';
 import { analyzeApi, getCredentialStatus } from './analyze-api';
 import { createPrometheusMetrics } from './metrics';
 import { OFFLINE_CSP as CONTENT_SECURITY_POLICY, securityHeadersMiddleware } from './security-headers';
+import { REPORT_URI, createCspReportHandler } from '@arkhe/offline-web-policy';
 import { join } from 'node:path';
 import { readFileSync, existsSync } from 'node:fs';
 
@@ -20,6 +21,7 @@ const prometheusMetrics = createPrometheusMetrics('arkhe-melodic-lab', new Set([
   '/',
   '/metrics',
   '/api/health',
+  '/api/csp-report',
   '/api/credentials/status',
   '/api/script',
   '/api/reports',
@@ -40,6 +42,8 @@ app.use((req, res, next) => {
 app.use(securityHeadersMiddleware);
 app.use(prometheusMetrics.middleware);
 app.get('/metrics', prometheusMetrics.handler);
+
+app.post(REPORT_URI, createCspReportHandler({ appScope: 'melodic-lab' }));
 
 app.use('/api/analyze', analyzeApi());
 

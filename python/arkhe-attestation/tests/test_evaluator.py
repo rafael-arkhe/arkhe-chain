@@ -16,18 +16,20 @@ from arkhe_attestation import (
     generate_ed25519_keypair,
     generate_mldsa65_keypair,
 )
+from arkhe_attestation.contract import AACA_EPISTEMIC_STATE_PRODUCTION_CONTAINED
 
 VALID_ACAL_DIGEST = "blake3:" + ("ab" * 32)
 TAMPERED_ACAL_DIGEST = "blake3:" + ("cd" * 32)
 
 
 def _make_base_attestation(**overrides) -> Attestation:
+    artifact_hash = overrides.pop("artifact_hash", "a" * 64)
     base = Attestation(
         name="acal-e2e-gate",
         item_count=4,
         falsifier_count=4,
         status="verified",
-        artifact_hash="a" * 64,
+        artifact_hash=artifact_hash,
         tree_commit="b" * 40,
         counterexamples_executed=16,
         counterexamples_survived=0,
@@ -212,32 +214,97 @@ def test_rejects_tampered_acal_digest_in_signed_attestation(algorithm: str) -> N
         "aaca_formal_proof_digest",
         "aaca_formal_proof_property_id",
         "aaca_formal_proof_artifact_hash",
+        "artifact_hash",
     ),
     [
         # FORMALLY_VERIFIED sem prova formal
-        (AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED, None, "AACA-A3-CONVEXITY", "a" * 64),
-        (AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED, "", "AACA-A3-CONVEXITY", "a" * 64),
-        (AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED, "1234", "AACA-A3-CONVEXITY", "a" * 64),
-        (AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED, "00" * 32, "AACA-A3-CONVEXITY", "a" * 64),
+        (AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED, None, "AACA-A3-CONVEXITY", "a" * 64, "a" * 64),
+        (AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED, "", "AACA-A3-CONVEXITY", "a" * 64, "a" * 64),
+        (AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED, "1234", "AACA-A3-CONVEXITY", "a" * 64, "a" * 64),
+        (
+            AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED,
+            "00" * 32,
+            "AACA-A3-CONVEXITY",
+            "a" * 64,
+            "a" * 64,
+        ),
         (
             AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED,
             "blake3:" + ("00" * 32),
             "AACA-A3-CONVEXITY",
             "a" * 64,
+            "a" * 64,
         ),
-        (AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED, "zz" * 32, "AACA-A3-CONVEXITY", "a" * 64),
-        # FORMALLY_VERIFIED sem property_id
-        (AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED, "ef" * 32, None, "a" * 64),
-        (AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED, "ef" * 32, "", "a" * 64),
-        (AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED, "ef" * 32, "   ", "a" * 64),
-        # FORMALLY_VERIFIED sem artifact_hash ou vinculado a outro artefato
-        (AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED, "ef" * 32, "AACA-A3-CONVEXITY", None),
-        (AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED, "ef" * 32, "AACA-A3-CONVEXITY", ""),
-        (AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED, "ef" * 32, "AACA-A3-CONVEXITY", "c" * 64),
+        (
+            AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED,
+            "zz" * 32,
+            "AACA-A3-CONVEXITY",
+            "a" * 64,
+            "a" * 64,
+        ),
+        # FORMALLY_VERIFIED sem property_id ou com property_id não-NFC (NFD)
+        (AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED, "ef" * 32, None, "a" * 64, "a" * 64),
+        (AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED, "ef" * 32, "", "a" * 64, "a" * 64),
+        (AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED, "ef" * 32, "   ", "a" * 64, "a" * 64),
+        (
+            AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED,
+            "ef" * 32,
+            "AACA-I9-e\u0301",
+            "a" * 64,
+            "a" * 64,
+        ),
+        # FORMALLY_VERIFIED sem artifact_hash, zerado ou vinculado a outro artefato
+        (AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED, "ef" * 32, "AACA-A3-CONVEXITY", None, "a" * 64),
+        (AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED, "ef" * 32, "AACA-A3-CONVEXITY", "", "a" * 64),
+        (
+            AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED,
+            "ef" * 32,
+            "AACA-A3-CONVEXITY",
+            "c" * 64,
+            "a" * 64,
+        ),
+        (
+            AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED,
+            "ef" * 32,
+            "AACA-A3-CONVEXITY",
+            "0" * 64,
+            "0" * 64,
+        ),
+        # PRODUCTION_CONTAINED sem prova formal, sem property_id, NFD ou artifact_hash zerado
+        (AACA_EPISTEMIC_STATE_PRODUCTION_CONTAINED, None, None, None, "a" * 64),
+        (
+            AACA_EPISTEMIC_STATE_PRODUCTION_CONTAINED,
+            None,
+            "AACA-A3-CONVEXITY",
+            "a" * 64,
+            "a" * 64,
+        ),
+        (AACA_EPISTEMIC_STATE_PRODUCTION_CONTAINED, "ef" * 32, None, "a" * 64, "a" * 64),
+        (
+            AACA_EPISTEMIC_STATE_PRODUCTION_CONTAINED,
+            "ef" * 32,
+            "AACA-A3-CONVEXITY",
+            None,
+            "a" * 64,
+        ),
+        (
+            AACA_EPISTEMIC_STATE_PRODUCTION_CONTAINED,
+            "ef" * 32,
+            "AACA-I9-e\u0301",
+            "a" * 64,
+            "a" * 64,
+        ),
+        (
+            AACA_EPISTEMIC_STATE_PRODUCTION_CONTAINED,
+            "ef" * 32,
+            "AACA-A3-CONVEXITY",
+            "0" * 64,
+            "0" * 64,
+        ),
         # Estado epistêmico desconhecido
-        ("UNLISTED_STATE", "ef" * 32, "AACA-A3-CONVEXITY", "a" * 64),
+        ("UNLISTED_STATE", "ef" * 32, "AACA-A3-CONVEXITY", "a" * 64, "a" * 64),
         # artifact_hash divergente mesmo em estado não-formal
-        ("EMPIRICALLY_TESTED", "ef" * 32, "AACA-A3-CONVEXITY", "c" * 64),
+        ("EMPIRICALLY_TESTED", "ef" * 32, "AACA-A3-CONVEXITY", "c" * 64, "a" * 64),
     ],
 )
 def test_aaca_formally_verified_requires_matching_formal_proof_and_artifact_hash(
@@ -245,15 +312,18 @@ def test_aaca_formally_verified_requires_matching_formal_proof_and_artifact_hash
     aaca_formal_proof_digest: str | None,
     aaca_formal_proof_property_id: str | None,
     aaca_formal_proof_artifact_hash: str | None,
+    artifact_hash: str,
 ) -> None:
     """
-    Atestação AACA com `aaca_epistemic_state="FORMALLY_VERIFIED"` sem
-    `aaca_formal_proof_digest` 64-hex não-zero, sem `aaca_formal_proof_property_id`
-    ou com `aaca_formal_proof_artifact_hash != att.artifact_hash` deve falhar em
-    modo fail-closed tanto em `evaluate_signed` quanto em `evaluate`.
+    Atestação AACA com `aaca_epistemic_state` em `AACA_FORMAL_PROOF_REQUIRED_STATES`
+    (`FORMALLY_VERIFIED` ou `PRODUCTION_CONTAINED`) sem `aaca_formal_proof_digest`
+    64-hex não-zero, sem `aaca_formal_proof_property_id` normalizado em Unicode NFC
+    ou sem `aaca_formal_proof_artifact_hash` 64-hex não-zero igual a `att.artifact_hash`
+    deve falhar em modo fail-closed tanto em `evaluate_signed` quanto em `evaluate`.
     """
     pq_pk, pq_sk = generate_mldsa65_keypair()
     invalid_att = _make_base_attestation(
+        artifact_hash=artifact_hash,
         aaca_epistemic_state=aaca_epistemic_state,
         aaca_formal_proof_digest=aaca_formal_proof_digest,
         aaca_formal_proof_property_id=aaca_formal_proof_property_id,
@@ -269,7 +339,8 @@ def test_aaca_formally_verified_requires_matching_formal_proof_and_artifact_hash
     assert decision_eval.allowed is False
     assert "FAIL_CLOSED" in decision_eval.reason
 
-    # Caminho positivo: FORMALLY_VERIFIED com prova formal 64-hex não-zero vinculada ao mesmo artifact_hash.
+    # Caminho positivo: FORMALLY_VERIFIED e PRODUCTION_CONTAINED com prova formal 64-hex não-zero
+    # vinculada ao mesmo artifact_hash e property_id em Unicode NFC.
     valid_proof_digest = "ef" * 32
     valid_att = _make_base_attestation(
         aaca_epistemic_state=AACA_EPISTEMIC_STATE_FORMALLY_VERIFIED,
@@ -287,6 +358,16 @@ def test_aaca_formally_verified_requires_matching_formal_proof_and_artifact_hash
     signed_valid = SignedAttestation.sign(valid_att, SIG_ALG_MLDSA65, pq_pk, pq_sk)
     assert evaluate_signed(signed_valid, trusted_keys=[pq_pk]).allowed is True
     assert evaluate(signed_valid, trusted_keys=[pq_pk]).allowed is True
+
+    valid_prod_att = _make_base_attestation(
+        aaca_epistemic_state=AACA_EPISTEMIC_STATE_PRODUCTION_CONTAINED,
+        aaca_formal_proof_digest=valid_proof_digest,
+        aaca_formal_proof_property_id="AACA-I9-\u00e9",
+        aaca_formal_proof_artifact_hash="a" * 64,
+    )
+    signed_valid_prod = SignedAttestation.sign(valid_prod_att, SIG_ALG_MLDSA65, pq_pk, pq_sk)
+    assert evaluate_signed(signed_valid_prod, trusted_keys=[pq_pk]).allowed is True
+    assert evaluate(signed_valid_prod, trusted_keys=[pq_pk]).allowed is True
 
     # Round-trip CBOR canônico e JSON preservam os campos AACA e o digest.
     cbor_roundtrip = Attestation.from_canonical_cbor(valid_att.to_canonical_cbor())

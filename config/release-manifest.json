@@ -7,8 +7,8 @@
     "enabled": true,
     "algorithm": "sha256",
     "fail_closed": true,
-    "artifact_count": 32,
-    "manifest_content_sha256": "9ca8e8eb12465c5d6a81ee745b6cc9d86241c6a7fa030c0a2294975848c93b6a"
+    "artifact_count": 31,
+    "manifest_content_sha256": "a44feb13458add8edbb8a0169052b224c4af31e916064c054c50b04eed28754a"
   },
   "interfaces": [
     {
@@ -77,8 +77,7 @@
       "build_paths": [
         "packaging/windows/build.py",
         "packaging/windows/Arkhe.Launcher.csproj",
-        "packaging/windows/verify-artifacts.py",
-        "packaging/windows/verify-msi-image.py"
+        "packaging/windows/verify-artifacts.py"
       ],
       "artifacts": [
         {
@@ -99,15 +98,8 @@
           "id": "windows-artifact-verifier",
           "path": "packaging/windows/verify-artifacts.py",
           "kind": "verification-script",
-          "sha256": "94ae19d978c82677c0f901ea28edaef0d129dfa38255cca60c4231e8a96731c8",
-          "size_bytes": 1948
-        },
-        {
-          "id": "windows-msi-verifier",
-          "path": "packaging/windows/verify-msi-image.py",
-          "kind": "verification-script",
-          "sha256": "638ee9e940fd3eb663ac9b4f4f6985109939e855ce0025de89decb1c522128d4",
-          "size_bytes": 812
+          "sha256": "633d7a5010ff4327fb3ad7f621630ec06b09275ab93f3102402b71282ebb09f1",
+          "size_bytes": 4161
         }
       ],
       "smoke_test": {

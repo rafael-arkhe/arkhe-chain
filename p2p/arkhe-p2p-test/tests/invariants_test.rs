@@ -10,10 +10,7 @@ use arkhe_omninode_client::{
 };
 use arkhe_openclaw::{proposal::ProposalVerdict, SelfImprovementProposal};
 use arkhe_test::chaos::AdversarialMutator;
-use arkhe_test::{
-    FeatureFlagPolicyChecker, ReleasePolicyChecker, RollbackPolicyChecker, RollbackSimulator,
-    RollbackState,
-};
+use arkhe_test::{RollbackSimulator, RollbackState};
 use arkhe_test_utils::TestDeviceIdentity;
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -686,43 +683,42 @@ fn test_invariant_i10_disjoint_worker_validator_roles() {
     assert!(registry.register_worker("node_beta").is_err());
 }
 
-/// Validates all committed policy files under policies/ (flags.toml, release.toml, rollback.toml)
+/// Validates committed release/rollback policy files under policies/
 /// and verifies rollback execution honors policies/rollback.toml.
+/// (Política canônica de flags/grandfathering M-S19–M-S21 reside em `arkhe_platform::saas_governance`.)
 #[test]
 fn test_committed_policy_files_enforced() {
-    let flags_cfg =
-        FeatureFlagPolicyChecker::validate_toml_file(&fixture_path("policies/flags.toml"))
-            .expect("policies/flags.toml must pass I-T06 and M-S19–M-S21");
-    assert!(!flags_cfg.features.is_empty());
-    assert!(!flags_cfg.cohorts.is_empty());
-    assert!(!flags_cfg.grants.is_empty());
-    assert!(flags_cfg
-        .grants
-        .iter()
-        .all(|grant| grant.expires_at.is_some()));
-    assert!(flags_cfg
-        .features
-        .values()
-        .all(|flag| flag.owner.is_some() && flag.expiry.is_some()));
+    let release_raw =
+        fs::read_to_string(fixture_path("policies/release.toml")).expect("read release.toml");
+    let release_doc: toml::Value = toml::from_str(&release_raw).expect("parse release.toml");
+    let release = release_doc["release"]
+        .as_table()
+        .expect("release table present");
+    assert_eq!(release["hermetic_build"].as_bool(), Some(true));
+    assert_eq!(release["signed_provenance_required"].as_bool(), Some(true));
+    let version = release["version"].as_str().expect("release.version string");
 
-    let release_policy =
-        ReleasePolicyChecker::validate_toml_file(&fixture_path("policies/release.toml"))
-            .expect("policies/release.toml must satisfy release invariants");
-    assert!(release_policy.release.hermetic_build);
-    assert!(release_policy.release.signed_provenance_required);
+    let rollback_raw =
+        fs::read_to_string(fixture_path("policies/rollback.toml")).expect("read rollback.toml");
+    let rollback_doc: toml::Value = toml::from_str(&rollback_raw).expect("parse rollback.toml");
+    let rollback = rollback_doc["rollback"]
+        .as_table()
+        .expect("rollback table present");
+    let allow_mmr_rewrite = rollback["allow_mmr_rewrite"]
+        .as_bool()
+        .expect("rollback.allow_mmr_rewrite bool");
+    assert!(!allow_mmr_rewrite);
+    assert_eq!(rollback["allow_receipt_deletion"].as_bool(), Some(false));
+    assert_eq!(rollback["allow_checkpoint_pruning"].as_bool(), Some(false));
+    assert_eq!(
+        rollback["require_backward_compatibility"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(rollback["append_only_migration_only"].as_bool(), Some(true));
 
-    let rollback_policy =
-        RollbackPolicyChecker::validate_toml_file(&fixture_path("policies/rollback.toml"))
-            .expect("policies/rollback.toml must satisfy I-T05 rollback invariants");
-    assert!(!rollback_policy.rollback.allow_mmr_rewrite);
-
-    let state = RollbackState::new(&release_policy.release.version);
-    let rolled = RollbackSimulator::execute_rollback(
-        "0.0.9",
-        state,
-        rollback_policy.rollback.allow_mmr_rewrite,
-    )
-    .expect("rollback with committed allow_mmr_rewrite=false must succeed");
+    let state = RollbackState::new(version);
+    let rolled = RollbackSimulator::execute_rollback("0.0.9", state, allow_mmr_rewrite)
+        .expect("rollback with committed allow_mmr_rewrite=false must succeed");
     assert_eq!(rolled.version, "0.0.9");
 }
 

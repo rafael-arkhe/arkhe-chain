@@ -707,7 +707,7 @@ def test_ag5_ag7_canonical_digest_rejects_untyped_objects_fail_closed() -> None:
     assert _canonical_digest(nfc_payload) == sha256_jcs_canonical(nfc_payload)
     assert _canonical_digest(nfd_payload) == _canonical_digest(nfc_payload)
 
-    # 4. Colisão de chaves após NFC deve falhar fechado
+    # 4. Colisão de chaves após NFC e números não finitos devem falhar fechado
     with pytest.raises(ExperimentContractError) as exc_collision:
         _canonical_digest(
             {
@@ -716,6 +716,10 @@ def test_ag5_ag7_canonical_digest_rejects_untyped_objects_fail_closed() -> None:
             }
         )
     assert exc_collision.value.reason == "jcs_nfc_key_collision"
+
+    with pytest.raises(ExperimentContractError) as exc_nf:
+        _canonical_digest({"score": float("nan")})
+    assert exc_nf.value.reason == "invalid_jcs_non_finite_number"
 
     # 5. AACA-I2: `mechanism_removed` vazio falha deterministicamente no portão A-G5
     gate_ag5 = GateAG5TreeEnsembles()
