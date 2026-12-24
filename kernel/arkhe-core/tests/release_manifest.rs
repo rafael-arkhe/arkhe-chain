@@ -1,6 +1,10 @@
 use arkhe_core::{
     canonical::{decode_canonical, Cbor},
-    release::{ReleaseError, ReleaseManifest},
+    release::{Artifact, ReleaseError, ReleaseManifest},
+    release_index::{
+        CrossRepoManifestRef, CrossRepoReleaseIndex, InterfaceFamily, ReleaseIndexError,
+        ResolvedRepoManifest, CROSS_REPO_RELEASE_INDEX_VERSION, REQUIRED_INTERFACE_FAMILIES,
+    },
     CanonicalEncode, Digest32,
 };
 use serde_json::Value;
@@ -154,4 +158,302 @@ fn strict_decoder_rejects_out_of_subset_items() {
         ReleaseManifest::from_canonical_bytes(&[0xa0]),
         Err(ReleaseError::Schema(_))
     ));
+}
+
+fn repo_manifest(release_id: &str, artifact_paths: &[&str], seed: u8) -> ReleaseManifest {
+    let mut manifest = e02();
+    manifest.release_id = release_id.to_owned();
+    manifest.git.tag = Some(release_id.to_owned());
+    manifest.artifacts = artifact_paths
+        .iter()
+        .enumerate()
+        .map(|(idx, path)| Artifact {
+            path: (*path).to_owned(),
+            size: 1024 + idx as u64,
+            blake3: Digest32::blake3(b"AKG:TEST:ART:B3\0", &[seed, idx as u8]),
+            sha256: Digest32::blake3(b"AKG:TEST:ART:SHA\0", &[seed, idx as u8]),
+        })
+        .collect();
+    manifest.validate().unwrap();
+    manifest
+}
+
+struct CrossRepoFixture {
+    index: CrossRepoReleaseIndex,
+    arkhe_cbor: Vec<u8>,
+    arkhe_sig: Digest32,
+    chain_cbor: Vec<u8>,
+    chain_sig: Digest32,
+    quadratic_cbor: Vec<u8>,
+    quadratic_sig: Digest32,
+}
+
+impl CrossRepoFixture {
+    fn build() -> Self {
+        let arkhe = repo_manifest(
+            "arkhe@0.2.3",
+            &[
+                "dist/Arkhe_0.2.3_universal.apk",
+                "dist/Arkhe_0.2.3_x64_en-US.msi",
+            ],
+            1,
+        );
+        let chain = repo_manifest(
+            "arkhe-chain@0.2.3",
+            &["windows/Arkhe.exe", "windows/arkhe-cli.exe"],
+            2,
+        );
+        let quadratic = repo_manifest(
+            "quadratic-agi@0.2.3",
+            &["dist/agi_core-0.2.3-py3-none-any.whl"],
+            3,
+        );
+
+        let arkhe_sig = Digest32::blake3(b"AKG:RELEASE:SIG:v1\0", arkhe.object_digest().as_bytes());
+        let chain_sig = Digest32::blake3(b"AKG:RELEASE:SIG:v1\0", chain.object_digest().as_bytes());
+        let quadratic_sig = Digest32::blake3(
+            b"AKG:RELEASE:SIG:v1\0",
+            quadratic.object_digest().as_bytes(),
+        );
+
+        let index = CrossRepoReleaseIndex {
+            version: CROSS_REPO_RELEASE_INDEX_VERSION,
+            release_id: "arkhe-train@0.2.3".to_owned(),
+            prev_index_digest: None,
+            required_interface_families: REQUIRED_INTERFACE_FAMILIES.to_vec(),
+            manifests: vec![
+                CrossRepoManifestRef {
+                    repo: "arkhe".to_owned(),
+                    release_id: arkhe.release_id.clone(),
+                    manifest_digest: arkhe.object_digest(),
+                    signature_digest: arkhe_sig,
+                    interface_families: vec![InterfaceFamily::Desktop, InterfaceFamily::Mobile],
+                },
+                CrossRepoManifestRef {
+                    repo: "arkhe-chain".to_owned(),
+                    release_id: chain.release_id.clone(),
+                    manifest_digest: chain.object_digest(),
+                    signature_digest: chain_sig,
+                    interface_families: vec![InterfaceFamily::Cli, InterfaceFamily::Desktop],
+                },
+                CrossRepoManifestRef {
+                    repo: "quadratic-agi".to_owned(),
+                    release_id: quadratic.release_id.clone(),
+                    manifest_digest: quadratic.object_digest(),
+                    signature_digest: quadratic_sig,
+                    interface_families: vec![InterfaceFamily::Sdk],
+                },
+            ],
+            policy_digest: Digest32::blake3(b"AKG:POLICY:v1\0", b"cross-repo-release-v1"),
+        };
+
+        Self {
+            index,
+            arkhe_cbor: arkhe.canonical_bytes(),
+            arkhe_sig,
+            chain_cbor: chain.canonical_bytes(),
+            chain_sig,
+            quadratic_cbor: quadratic.canonical_bytes(),
+            quadratic_sig,
+        }
+    }
+
+    fn resolved(&self) -> [ResolvedRepoManifest<'_>; 3] {
+        [
+            ResolvedRepoManifest {
+                repo: "arkhe",
+                manifest_cbor: &self.arkhe_cbor,
+                signature_digest: self.arkhe_sig,
+            },
+            ResolvedRepoManifest {
+                repo: "arkhe-chain",
+                manifest_cbor: &self.chain_cbor,
+                signature_digest: self.chain_sig,
+            },
+            ResolvedRepoManifest {
+                repo: "quadratic-agi",
+                manifest_cbor: &self.quadratic_cbor,
+                signature_digest: self.quadratic_sig,
+            },
+        ]
+    }
+}
+
+#[test]
+fn release_manifest_rejects_missing_interface_family() {
+    let fixture = CrossRepoFixture::build();
+    let resolved = fixture.resolved();
+
+    // 1) Remover a família `mobile` das entradas declaradas deve falhar na validação e decodificação.
+    let mut missing_mobile = fixture.index.clone();
+    missing_mobile.manifests[0].interface_families = vec![InterfaceFamily::Desktop];
+    assert_eq!(
+        missing_mobile.validate(),
+        Err(ReleaseIndexError::MissingInterfaceFamily(
+            InterfaceFamily::Mobile
+        ))
+    );
+    let missing_mobile_cbor = missing_mobile.canonical_bytes();
+    assert_eq!(
+        CrossRepoReleaseIndex::from_canonical_bytes(&missing_mobile_cbor),
+        Err(ReleaseIndexError::MissingInterfaceFamily(
+            InterfaceFamily::Mobile
+        ))
+    );
+
+    // 2) Encolher `required_interface_families` no índice não confiável ainda deve falhar
+    //    contra a política obrigatória em `verify_cross_repo`.
+    let mut weakened = missing_mobile;
+    weakened.required_interface_families = vec![
+        InterfaceFamily::Cli,
+        InterfaceFamily::Desktop,
+        InterfaceFamily::Sdk,
+    ];
+    weakened.validate().unwrap();
+    let weakened_cbor = weakened.canonical_bytes();
+    let weakened_digest = weakened.object_digest();
+    assert_eq!(
+        CrossRepoReleaseIndex::verify_cross_repo(
+            &weakened_cbor,
+            weakened_digest,
+            &resolved,
+            &REQUIRED_INTERFACE_FAMILIES,
+        ),
+        Err(ReleaseIndexError::MissingInterfaceFamily(
+            InterfaceFamily::Mobile
+        ))
+    );
+
+    // 3) Remover `cli` ou `sdk` também deve ser rejeitado com a família exata ausente.
+    let mut missing_cli = fixture.index.clone();
+    missing_cli.manifests[1].interface_families = vec![InterfaceFamily::Desktop];
+    assert_eq!(
+        missing_cli.validate(),
+        Err(ReleaseIndexError::MissingInterfaceFamily(
+            InterfaceFamily::Cli
+        ))
+    );
+
+    let mut missing_sdk = fixture.index.clone();
+    missing_sdk.manifests[2].interface_families = vec![InterfaceFamily::Web];
+    assert_eq!(
+        missing_sdk.validate(),
+        Err(ReleaseIndexError::MissingInterfaceFamily(
+            InterfaceFamily::Sdk
+        ))
+    );
+}
+
+#[test]
+fn cross_repo_release_index_roundtrip_and_verification() {
+    let fixture = CrossRepoFixture::build();
+    let index_cbor = fixture.index.canonical_bytes();
+    let index_digest = fixture.index.object_digest();
+
+    assert_ne!(
+        ReleaseManifest::DOMAIN_OBJECT,
+        CrossRepoReleaseIndex::DOMAIN_OBJECT
+    );
+    assert!(CrossRepoReleaseIndex::from_canonical_bytes(&fixture.arkhe_cbor).is_err());
+
+    let decoded = CrossRepoReleaseIndex::verify_bytes(&index_cbor, index_digest).unwrap();
+    assert_eq!(decoded, fixture.index);
+    assert_eq!(decoded.canonical_bytes(), index_cbor);
+
+    let verified = CrossRepoReleaseIndex::verify_cross_repo(
+        &index_cbor,
+        index_digest,
+        &fixture.resolved(),
+        &REQUIRED_INTERFACE_FAMILIES,
+    )
+    .unwrap();
+    assert_eq!(verified.index, fixture.index);
+    assert_eq!(verified.index_digest, index_digest);
+    assert_eq!(verified.manifests.len(), 3);
+    assert_eq!(verified.manifests["arkhe"].release_id, "arkhe@0.2.3");
+    assert_eq!(
+        verified.manifests["arkhe-chain"].release_id,
+        "arkhe-chain@0.2.3"
+    );
+    assert_eq!(
+        verified.manifests["quadratic-agi"].release_id,
+        "quadratic-agi@0.2.3"
+    );
+
+    for position in 0..index_cbor.len() {
+        let mut altered = index_cbor.clone();
+        altered[position] ^= 0x01;
+        assert!(
+            CrossRepoReleaseIndex::verify_bytes(&altered, index_digest).is_err(),
+            "accepted index alteration at byte {position}"
+        );
+    }
+}
+
+#[test]
+fn cross_repo_release_index_rejects_missing_repo_and_tampered_manifest() {
+    let fixture = CrossRepoFixture::build();
+
+    // Repositório canônico ausente no índice.
+    let mut missing_repo = fixture.index.clone();
+    missing_repo.manifests.pop();
+    assert_eq!(
+        missing_repo.validate(),
+        Err(ReleaseIndexError::MissingRepository("quadratic-agi"))
+    );
+
+    // Manifesto não assinado (signature_digest zerado).
+    let mut unsigned = fixture.index.clone();
+    unsigned.manifests[0].signature_digest = Digest32::ZERO;
+    assert_eq!(
+        unsigned.validate(),
+        Err(ReleaseIndexError::UnsignedManifest("arkhe".to_owned()))
+    );
+
+    // Adulteração de 1 byte no CBOR de um manifesto referenciado.
+    let index_cbor = fixture.index.canonical_bytes();
+    let index_digest = fixture.index.object_digest();
+    let mut tampered_chain = fixture.chain_cbor.clone();
+    tampered_chain[0] ^= 0x01;
+    let resolved_tampered = [
+        ResolvedRepoManifest {
+            repo: "arkhe",
+            manifest_cbor: &fixture.arkhe_cbor,
+            signature_digest: fixture.arkhe_sig,
+        },
+        ResolvedRepoManifest {
+            repo: "arkhe-chain",
+            manifest_cbor: &tampered_chain,
+            signature_digest: fixture.chain_sig,
+        },
+        ResolvedRepoManifest {
+            repo: "quadratic-agi",
+            manifest_cbor: &fixture.quadratic_cbor,
+            signature_digest: fixture.quadratic_sig,
+        },
+    ];
+    assert!(matches!(
+        CrossRepoReleaseIndex::verify_cross_repo(
+            &index_cbor,
+            index_digest,
+            &resolved_tampered,
+            &REQUIRED_INTERFACE_FAMILIES,
+        ),
+        Err(ReleaseIndexError::Manifest { repo, .. }) if repo == "arkhe-chain"
+    ));
+
+    // Divergência de signature_digest na resolução.
+    let mut bad_sig = fixture.resolved();
+    bad_sig[2].signature_digest.0[0] ^= 0x01;
+    assert_eq!(
+        CrossRepoReleaseIndex::verify_cross_repo(
+            &index_cbor,
+            index_digest,
+            &bad_sig,
+            &REQUIRED_INTERFACE_FAMILIES,
+        ),
+        Err(ReleaseIndexError::SignatureDigestMismatch(
+            "quadratic-agi".to_owned()
+        ))
+    );
 }
