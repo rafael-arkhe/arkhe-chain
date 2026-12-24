@@ -46,6 +46,16 @@ export function submitRecovery(input) {
   return {id,status:'pending',message:'A recuperação exige aprovação assinada da governança.'};
  });
 }
+/**
+ * Submete uma solicitação de recuperação derivando a nova senha de forma assíncrona fora do event loop (libuv threadpool).
+ * Mantém o mesmo contrato de retorno e erros HTTP de `submitRecovery()`.
+ * @param {{ token: string, password: string, publicKey: string, signature: string }} input
+ * @returns {Promise<{ id: string, status: 'pending', message: string }>}
+ */
+export async function submitRecoveryAsync(input) {
+ void input;
+ throw Object.assign(new Error('submitRecoveryAsync ainda não implementado.'),{status:501});
+}
 function pending(id,account) {
  const row=db().prepare("SELECT * FROM account_recovery_requests WHERE id=? AND status='pending'").get(id);
  check(row&&row.target_id===account.id&&row.revision===account.revision,409,'Solicitação indisponível ou conta alterada.');

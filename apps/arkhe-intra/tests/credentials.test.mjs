@@ -240,6 +240,105 @@ test('credential registration: invitation, proof of possession and signed activa
   });
 });
 
+test('POST /api/registration derives password asynchronously without blocking the event loop and fails closed under concurrency', async t => {
+  const { requestCredentialAsync } = await import('../lib/credentials.mjs');
+  assert.equal(typeof requestCredentialAsync, 'function');
+
+  await login('owner');
+  db().prepare("DELETE FROM login_attempts WHERE subject='registration'").run();
+
+  await t.test('concurrent timer fires without event loop stall (> 30 ms) during POST /api/registration and preserves login parity', async () => {
+    const asyncInvite = await invite('async-reg@example.test', 'author');
+    const asyncPair = generateKeyPairSync('ed25519');
+    const asyncPayload = await submission(asyncInvite, asyncPair, 'Pessoa Assíncrona');
+
+    let finished = false;
+    const delayMs = 5;
+    const startedAt = performance.now();
+    const timerPromise = new Promise(resolve => {
+      setTimeout(() => {
+        resolve({
+          lagMs: Math.max(0, performance.now() - startedAt - delayMs),
+          finishedBeforeTimer: finished,
+        });
+      }, delayMs);
+    });
+
+    const requestPromise = request('registration', { method: 'POST', data: asyncPayload }).then(res => {
+      finished = true;
+      return res;
+    });
+
+    const [res, timer] = await Promise.all([requestPromise, timerPromise]);
+    assert.equal(res.status, 202);
+    assert.equal(res.data.status, 'pending');
+    assert.equal(res.data.email, asyncInvite.email);
+    assert.equal(res.data.role, 'author');
+    assert.ok(
+      timer.lagMs <= 30,
+      `expected event loop timer lag <= 30ms during POST /api/registration, got ${timer.lagMs.toFixed(2)}ms`,
+    );
+    assert.equal(
+      timer.finishedBeforeTimer,
+      false,
+      'expected concurrent timer to fire while scrypt password derivation is in flight',
+    );
+
+    const row = db().prepare('SELECT * FROM credential_requests WHERE id=?').get(res.data.id);
+    assert.match(row.password_hash, /^[0-9a-f]{128}$/);
+
+    // Approve and verify functional parity with login using the derived password hash.
+    const challenge = await request(`credentials/requests/${res.data.id}/challenge`, { user: 'owner' });
+    assert.equal(challenge.status, 200);
+    const ownerSig = sign(
+      null,
+      Buffer.from(challenge.data.statement),
+      readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, 'owner.private.pem')),
+    ).toString('base64');
+    const approved = await request(`credentials/requests/${res.data.id}/approve`, {
+      method: 'POST',
+      user: 'owner',
+      data: { signature: ownerSig },
+    });
+    assert.equal(approved.status, 200);
+
+    const loggedIn = await request('login', {
+      method: 'POST',
+      data: { email: asyncInvite.email, password },
+    });
+    assert.equal(loggedIn.status, 200);
+    assert.equal(loggedIn.data.email, asyncInvite.email);
+  });
+
+  await t.test('concurrent POST /api/registration with the same invitation fails closed for the second request', async () => {
+    const raceInvite = await invite('race-reg@example.test', 'reviewer');
+    const racePair = generateKeyPairSync('ed25519');
+    const racePayload = await submission(raceInvite, racePair, 'Pessoa Concorrente');
+
+    const [first, second] = await Promise.all([
+      request('registration', { method: 'POST', data: racePayload }),
+      request('registration', { method: 'POST', data: racePayload }),
+    ]);
+
+    const statuses = [first.status, second.status].sort((a, b) => a - b);
+    assert.deepEqual(statuses, [202, 400]);
+
+    const failed = first.status === 400 ? first : second;
+    assert.match(failed.data.error, /Convite inválido ou indisponível/i);
+
+    const persisted = db()
+      .prepare('SELECT COUNT(*) AS n FROM credential_requests WHERE invitation_id=?')
+      .get(raceInvite.id);
+    assert.equal(persisted.n, 1);
+
+    const inviteRow = db()
+      .prepare('SELECT status, consumed_at FROM credential_invitations WHERE id=?')
+      .get(raceInvite.id);
+    assert.equal(inviteRow.status, 'consumed');
+    assert.ok(inviteRow.consumed_at);
+  });
+});
+
 test('purgeExpiredIntraIdentityRecords removes expired invitations, rejected requests and recovery grants while preserving account_lifecycle', async () => {
   const { INTRA_IDENTITY_RETENTION_POLICIES, purgeExpiredIntraIdentityRecords } = await import('../lib/lgpd-retention.mjs');
   const connection = db();

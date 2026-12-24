@@ -84,6 +84,16 @@ export function requestCredential(input) {
     return { id, status: 'pending', email: row.email, role: row.role, fingerprint: keyFingerprint(publicKey) };
   });
 }
+/**
+ * Registra uma solicitação de credencial derivando a senha de forma assíncrona fora do event loop (libuv threadpool).
+ * Mantém o mesmo contrato de retorno e erros HTTP de `requestCredential()`.
+ * @param {{ token: string, name: string, password: string, publicKey: string, signature: string }} input
+ * @returns {Promise<{ id: string, status: 'pending', email: string, role: string, fingerprint: string }>}
+ */
+export async function requestCredentialAsync(input) {
+  void input;
+  throw Object.assign(new Error('requestCredentialAsync ainda não implementado.'), { status: 501 });
+}
 function publicRequest(row) {
   return { id: row.id, email: row.email, name: row.name, role: row.role, publicKey: row.public_key, fingerprint: keyFingerprint(row.public_key), createdAt: row.created_at, status: row.status, reviewedBy: row.reviewed_by, reviewedAt: row.reviewed_at };
 }
