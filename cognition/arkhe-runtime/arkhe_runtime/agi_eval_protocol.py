@@ -7110,6 +7110,53 @@ ASM_G2_SUITE_VERSION = "cognition-bench/v2"
 AEGIS_CLAIM_KIND_EVIDENCE_BUNDLE = "EVIDENCE_BUNDLE"
 AEGIS_CLAIM_KIND_EVIDENCE_BUNDLE_INDEX = 5
 ASM_TAU_STATUS_RUNTIME_OBSERVED = "RuntimeObservadoNaoAtestado"
+ASM_EPISTEMIC_CLASSIFICATION_CONJECTURE = "CONJECTURE"
+ASM_ALLOWED_EPISTEMIC_CLASSIFICATIONS: tuple[str, ...] = (
+    ASM_EPISTEMIC_CLASSIFICATION_CONJECTURE,
+)
+
+
+@dataclass(frozen=True)
+class AsmCandidateActReceipt:
+    """Recibo verificável de `Candidate Act` ASM-G3 (`ActionType.STATE_TRANSITION`) com digest JCS."""
+
+    transition_kind: str
+    target_keys: tuple[str, ...]
+    rationale_digest: str
+    action_scope: str
+    action_type: int
+    receipt_hash: str
+    asm_candidate_digest: str
+    candidate_act_receipt_digest: str
+    turn: int
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Serializa o recibo em dicionário canônico para digest JCS."""
+        return {
+            "action_scope": self.action_scope,
+            "action_type": self.action_type,
+            "asm_candidate_digest": self.asm_candidate_digest,
+            "candidate_act_receipt_digest": self.candidate_act_receipt_digest,
+            "rationale_digest": self.rationale_digest,
+            "receipt_hash": self.receipt_hash,
+            "target_keys": list(self.target_keys),
+            "transition_kind": self.transition_kind,
+            "turn": self.turn,
+        }
+
+
+@runtime_checkable
+class AsmStateTransitionMediator(Protocol):
+    """Protocolo de mediação fail-closed de transições ASM-G2 via `Candidate Act` (ASM-G3)."""
+
+    def propose_asm_state_transition(
+        self,
+        candidate_act: Any,
+        *,
+        goal: str = "asm:working_memory",
+        anchor: str = "state:asm",
+        telemetry: dict[str, Any] | None = None,
+    ) -> dict[str, Any]: ...
 
 
 class AsmBehaviorId(str, Enum):
@@ -7247,6 +7294,7 @@ class AsmWorkingMemoryItem:
     retired_archive_ref: str | None = None
     contradiction_reason: str | None = None
     cycle_action: str | None = None
+    candidate_act_receipt_digest: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.item_id, str) or not self.item_id.strip():
@@ -7332,6 +7380,7 @@ class AsmBehaviorCheckResult:
     evidence: Mapping[str, Any]
     working_memory_digest: str
     tau_marker: str = ASM_TAU_STATUS_RUNTIME_OBSERVED
+    candidate_act_receipt_digests: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.behavior_id, AsmBehaviorId):
@@ -7393,6 +7442,8 @@ class AsmEvidenceBundle:
     compressed_provenance_refs: tuple[str, ...] = ()
     schema_version: str = ASM_G2_SCHEMA_VERSION
     tau_status: str = ASM_TAU_STATUS_RUNTIME_OBSERVED
+    epistemic_classification: str = ASM_EPISTEMIC_CLASSIFICATION_CONJECTURE
+    candidate_act_receipt_digests: tuple[str, ...] = ()
     global_agi_validated: bool = False
 
     def __post_init__(self) -> None:
@@ -7477,6 +7528,7 @@ class AsmBenchmarkClaimRecord:
     evidence_bundle: AsmEvidenceBundle
     claim_kind: Literal["EVIDENCE_BUNDLE"] = AEGIS_CLAIM_KIND_EVIDENCE_BUNDLE
     claim_kind_index: int = AEGIS_CLAIM_KIND_EVIDENCE_BUNDLE_INDEX
+    epistemic_classification: str = ASM_EPISTEMIC_CLASSIFICATION_CONJECTURE
     global_agi_validated: bool = False
 
     def __post_init__(self) -> None:
@@ -7575,7 +7627,13 @@ class AsmWorkingMemoryEngine:
     - B7: estabilidade determinística (mesma sequência + mesma seed -> mesmo digest JCS).
     """
 
-    def __init__(self, *, budget_capacity: int = 4, seed: int = 0) -> None:
+    def __init__(
+        self,
+        *,
+        budget_capacity: int = 4,
+        seed: int = 0,
+        transition_mediator: AsmStateTransitionMediator | None = None,
+    ) -> None:
         if (
             isinstance(budget_capacity, bool)
             or not isinstance(budget_capacity, int)
@@ -7594,9 +7652,16 @@ class AsmWorkingMemoryEngine:
             )
         self.budget_capacity = budget_capacity
         self.seed = seed
+        self._transition_mediator: AsmStateTransitionMediator | None = transition_mediator
         self._active: dict[str, AsmWorkingMemoryItem] = {}
         self._retired_archive: dict[str, AsmWorkingMemoryItem] = {}
         self._transition_log: list[dict[str, Any]] = []
+        self._candidate_act_receipts: list[AsmCandidateActReceipt] = []
+
+    @property
+    def candidate_act_receipts(self) -> tuple[AsmCandidateActReceipt, ...]:
+        """Retorna os recibos `Candidate Act` (ASM-G3) emitidos nas transições de estado."""
+        return tuple(self._candidate_act_receipts)
 
     @property
     def active_items(self) -> dict[str, AsmWorkingMemoryItem]:
@@ -8483,6 +8548,8 @@ __all__ = [
     "AEGIS_CLAIM_KIND_EVIDENCE_BUNDLE_INDEX",
     "AGI_EVAL_PROTOCOL_VERSION",
     "ALLOWED_PREREG_DISCRIMINATORS",
+    "ASM_ALLOWED_EPISTEMIC_CLASSIFICATIONS",
+    "ASM_EPISTEMIC_CLASSIFICATION_CONJECTURE",
     "ASM_G2_SCHEMA_VERSION",
     "ASM_G2_SUITE_VERSION",
     "ASM_TAU_STATUS_RUNTIME_OBSERVED",
@@ -8560,10 +8627,12 @@ __all__ = [
     "AsmBehaviorCheckResult",
     "AsmBehaviorId",
     "AsmBenchmarkClaimRecord",
+    "AsmCandidateActReceipt",
     "AsmClaimRegistryAdapter",
     "AsmEvidenceBundle",
     "AsmItemStatus",
     "AsmRiskLevel",
+    "AsmStateTransitionMediator",
     "AsmWorkingMemoryEngine",
     "AsmWorkingMemoryItem",
     "AsmClaimExport",
