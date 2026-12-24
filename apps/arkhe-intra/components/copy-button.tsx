@@ -1,6 +1,7 @@
 'use client';
 import { useEffect, useRef, useState } from 'react';
 import { Check, Copy } from 'lucide-react';
+import { copyTextToClipboard } from '@/lib/client';
 
 export interface CopyButtonProps {
   readonly value: string;
@@ -43,11 +44,15 @@ export function CopyButton({
   const [status, setStatus] = useState<'idle' | 'copied' | 'failed'>('idle');
   const [announcement, setAnnouncement] = useState('');
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (timerRef.current) {
         clearTimeout(timerRef.current);
+        timerRef.current = null;
       }
     };
   }, []);
@@ -57,7 +62,9 @@ export function CopyButton({
       clearTimeout(timerRef.current);
     }
     timerRef.current = setTimeout(() => {
-      setStatus('idle');
+      if (mountedRef.current) {
+        setStatus('idle');
+      }
       timerRef.current = null;
     }, resetDelayMs);
   }
@@ -66,15 +73,18 @@ export function CopyButton({
     if (stopPropagation) {
       event.stopPropagation();
     }
-    try {
-      await navigator.clipboard.writeText(value);
+    const result = await copyTextToClipboard(value);
+    if (!mountedRef.current) {
+      return;
+    }
+    if (result.ok) {
       setStatus('copied');
       setAnnouncement(copiedAnnouncement);
       onCopySuccess?.();
       scheduleReset();
-    } catch {
+    } else {
       setStatus('failed');
-      setAnnouncement(failedAnnouncement);
+      setAnnouncement(failedAnnouncement || result.error);
       onCopyError?.();
       scheduleReset();
     }

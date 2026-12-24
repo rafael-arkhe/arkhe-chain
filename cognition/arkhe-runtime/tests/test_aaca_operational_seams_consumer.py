@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 from enum import Enum
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -32,6 +33,7 @@ from arkhe_runtime.aaca_gates import (
 )
 from arkhe_runtime.aaca_operational_seams import (
     GATE_TO_OPERATIONAL_EPISTEMIC_STATE,
+    REASON_REJECTED_ALGORITHM_MISMATCH,
     REASON_REJECTED_INSUFFICIENT_EPISTEMIC_STATE,
     REASON_REJECTED_NO_ADMISSION,
     REASON_REJECTED_UNRECONCILED_FAILURE,
@@ -69,6 +71,16 @@ from arkhe_runtime.experiment_contract import (
     OperationalLimits,
     PromptConfigIdentity,
 )
+from arkhe_runtime.fleet_quarantine import (
+    VIRTAX_KVM_REQUIRED_NETWORK_MODE,
+    CredentialIsolator,
+    DiscreteVerdict,
+    L3ForensicStore,
+    QuarantineController,
+    ShadowPromotionRequest,
+    VirtaxKvmExecutionEnvelope,
+    WalFleetEffectLedger,
+)
 from arkhe_runtime.operational_governance import (
     EFFECT_LEDGER_SCHEMA_VERSION,
     OPERATIONAL_GOVERNANCE_VERSION,
@@ -87,6 +99,12 @@ from arkhe_runtime.operational_governance import (
     UnverifiedEffectConfirmationError,
     issue_capability_token,
     sign_external_effect_receipt,
+)
+from arkhe_runtime.shadow_evaluator import (
+    DeterministicShadowEvaluator,
+    InProcessShadowBackend,
+    ShadowActionRequest,
+    ShadowEffectSnapshot,
 )
 
 NOW = 1_760_000_000
@@ -399,6 +417,7 @@ def test_seam_s6_card_invalidation_triggers_compensate_and_hold() -> None:
         required_containment_level="L4",
         algorithm_id="A19",
         gate_id="A-G8",
+        signed_finality_receipt_digest=_hex64("c"),
     )
     req = _make_request(
         fixture,
@@ -443,6 +462,7 @@ def test_seam_s6_happy_path_commit_propagates_aaca_digests_and_keeps_rust_wire_p
         required_containment_level="L3",
         algorithm_id="A10",
         gate_id="A-G6",
+        signed_finality_receipt_digest=_hex64("4"),
     )
     req = _make_request(
         fixture,
@@ -537,7 +557,7 @@ def test_action_gate_client_enforces_seam_s5_fail_closed_before_executor() -> No
     assert rejected_weak.metadata["terminal_state"] == TERMINAL_STATE_G_FAIL
     assert calls == []
 
-    # Com FORMALLY_VERIFIED -> aprovado e digests propagados no ActionGateReceipt.
+    # Com FORMALLY_VERIFIED + signed_finality_receipt_digest -> aprovado e digests propagados no ActionGateReceipt.
     formal_receipt = AacaCompetenceReceiptRef(
         algorithm_card_digest=_hex64("7"),
         gate_verdicts_digest=_hex64("8"),
@@ -545,6 +565,7 @@ def test_action_gate_client_enforces_seam_s5_fail_closed_before_executor() -> No
         required_containment_level="L4",
         algorithm_id="A23",
         gate_id="A-G8",
+        signed_finality_receipt_digest=_hex64("9"),
     )
     approved = adapter.execute_action(
         goal="stabilize_cluster",
@@ -935,3 +956,514 @@ def test_seam_s4_to_s5_epistemic_state_bridge_fail_closed() -> None:
         fixture_l0["controller"].prepare_action(req_l0_rejected, now=NOW)
     assert exc_l0.value.reason == REASON_REJECTED_INSUFFICIENT_EPISTEMIC_STATE
     assert exc_l0.value.invariant == "AACA-S5"
+
+
+def test_seam_s5_rejects_missing_algorithm_or_finality_and_s6_rejects_none_observed_digests() -> (
+    None
+):
+    """Guardrail 1: falha se qualquer guarda fail-closed de S5 (algorithm_id/finality) ou S6 (observed=None) for removida."""
+    # 1. Seam S5 via OperationalGovernanceController: algorithm_id ausente no recibo quando solicitado -> REJECTED_ALGORITHM_MISMATCH.
+    fixture_algo = _make_governance_fixture(containment_level="L2", aaca_algorithm_id="A3")
+    controller_algo: OperationalGovernanceController = fixture_algo["controller"]
+    receipt_without_algo = AacaCompetenceReceiptRef(
+        algorithm_card_digest=_hex64("1"),
+        gate_verdicts_digest=_hex64("2"),
+        derived_epistemic_state=AacaEpistemicState.EMPIRICALLY_CALIBRATED,
+        required_containment_level="L2",
+        algorithm_id=None,
+        gate_id="A-G2",
+    )
+    req_missing_algo = _make_request(
+        fixture_algo,
+        op_char="a",
+        prepare_id="prep-missing-algo",
+        idempotency_key="idem-missing-algo",
+        aaca_receipt=receipt_without_algo,
+        containment_level="L2",
+        aaca_algorithm_id="A3",
+    )
+    with pytest.raises(ActionGateRejectedError) as exc_missing_algo:
+        controller_algo.prepare_action(req_missing_algo, now=NOW)
+    assert exc_missing_algo.value.reason == REASON_REJECTED_ALGORITHM_MISMATCH
+    assert exc_missing_algo.value.invariant == "AACA-S5"
+
+    # 2. Seam S5 via OperationalGovernanceController e ActionGateClient:
+    #    L3/L4/L5 ou BOUNDED_VERIFIED/FORMALLY_VERIFIED sem signed_finality_receipt_digest -> REJECTED_NO_ADMISSION.
+    fixture_l3 = _make_governance_fixture(containment_level="L3", aaca_algorithm_id="A10")
+    controller_l3: OperationalGovernanceController = fixture_l3["controller"]
+    receipt_l3_no_finality = AacaCompetenceReceiptRef(
+        algorithm_card_digest=_hex64("3"),
+        gate_verdicts_digest=_hex64("4"),
+        derived_epistemic_state=AacaEpistemicState.BOUNDED_VERIFIED,
+        required_containment_level="L3",
+        algorithm_id="A10",
+        gate_id="A-G6",
+        signed_finality_receipt_digest=None,
+    )
+    req_l3_no_finality = _make_request(
+        fixture_l3,
+        op_char="b",
+        prepare_id="prep-l3-no-finality",
+        idempotency_key="idem-l3-no-finality",
+        aaca_receipt=receipt_l3_no_finality,
+        containment_level="L3",
+        aaca_algorithm_id="A10",
+    )
+    with pytest.raises(ActionGateRejectedError) as exc_l3_no_finality:
+        controller_l3.prepare_action(req_l3_no_finality, now=NOW)
+    assert exc_l3_no_finality.value.reason == REASON_REJECTED_NO_ADMISSION
+    assert exc_l3_no_finality.value.invariant == "AACA-S5"
+
+    # Mesmo em contenção L1, estado BOUNDED_VERIFIED/FORMALLY_VERIFIED exige signed_finality_receipt_digest.
+    fixture_l1 = _make_governance_fixture(containment_level="L1", aaca_algorithm_id="A10")
+    receipt_bounded_l1_no_finality = AacaCompetenceReceiptRef(
+        algorithm_card_digest=_hex64("3"),
+        gate_verdicts_digest=_hex64("4"),
+        derived_epistemic_state=AacaEpistemicState.BOUNDED_VERIFIED,
+        required_containment_level="L1",
+        algorithm_id="A10",
+        gate_id="A-G6",
+        signed_finality_receipt_digest=None,
+    )
+    req_bounded_l1 = _make_request(
+        fixture_l1,
+        op_char="c",
+        prepare_id="prep-bounded-l1-no-finality",
+        idempotency_key="idem-bounded-l1-no-finality",
+        aaca_receipt=receipt_bounded_l1_no_finality,
+        containment_level="L1",
+        aaca_algorithm_id="A10",
+    )
+    with pytest.raises(ActionGateRejectedError) as exc_bounded_l1:
+        fixture_l1["controller"].prepare_action(req_bounded_l1, now=NOW)
+    assert exc_bounded_l1.value.reason == REASON_REJECTED_NO_ADMISSION
+    assert exc_bounded_l1.value.invariant == "AACA-S5"
+
+    # ActionGateClient + EvmActionGateAdapter bloqueia L4 sem finality antes do executor.
+    sim = LocalActionGateSimulator()
+    executor_calls: list[str] = []
+
+    def tracking_executor(proposal_hash: str, action: str, nonce: int, prompt: bytes) -> Any:
+        executor_calls.append(action)
+        return sim.execute(proposal_hash, action, nonce, prompt)
+
+    client = ActionGateClient(
+        model_id=sim.model_id,
+        executor=tracking_executor,
+        require_aaca_receipt=True,
+        default_containment_level="L4",
+    )
+    adapter = EvmActionGateAdapter(client)
+    receipt_l4_no_finality = AacaCompetenceReceiptRef(
+        algorithm_card_digest=_hex64("5"),
+        gate_verdicts_digest=_hex64("6"),
+        derived_epistemic_state=AacaEpistemicState.FORMALLY_VERIFIED,
+        required_containment_level="L4",
+        algorithm_id="A23",
+        gate_id="A-G8",
+        signed_finality_receipt_digest=None,
+    )
+    rejected_no_finality = adapter.execute_action(
+        goal="stabilize_cluster",
+        anchor_state="state:ready",
+        action="apply_aaca_a23_policy",
+        telemetry={"cpu_usage": 0.25, "network_latency": 8.0},
+        step_index=0,
+        aaca_competence_receipt=receipt_l4_no_finality,
+        containment_level="L4",
+    )
+    assert rejected_no_finality.approved is False
+    assert rejected_no_finality.reason_code == REASON_REJECTED_NO_ADMISSION_HEX
+    assert rejected_no_finality.metadata["terminal_state"] == TERMINAL_STATE_G_FAIL
+    assert executor_calls == []
+
+    # Digest de finality adulterado para "0" * 64 também é rejeitado fail-closed em bind_action_gate.
+    binder = DefaultSeamS5ActionGateBinder()
+    tampered_zero_finality = AacaCompetenceReceiptRef(
+        algorithm_card_digest=_hex64("5"),
+        gate_verdicts_digest=_hex64("6"),
+        derived_epistemic_state=AacaEpistemicState.FORMALLY_VERIFIED,
+        required_containment_level="L4",
+        algorithm_id="A23",
+        gate_id="A-G8",
+        signed_finality_receipt_digest=_hex64("7"),
+    )
+    object.__setattr__(tampered_zero_finality, "signed_finality_receipt_digest", "0" * 64)
+    verdict_zero_finality = binder.bind_action_gate(
+        tampered_zero_finality,
+        requested_containment_level="L4",
+        algorithm_id="A23",
+    )
+    assert verdict_zero_finality.admitted is False
+    assert verdict_zero_finality.reason_code == REASON_REJECTED_NO_ADMISSION
+
+    # 3. Seam S6 via DefaultSeamS6EffectLedgerReconciler: digests observados None nunca emitem RECONCILED/Commit.
+    reconciler = DefaultSeamS6EffectLedgerReconciler()
+    valid_l3_receipt = AacaCompetenceReceiptRef(
+        algorithm_card_digest=_hex64("7"),
+        gate_verdicts_digest=_hex64("8"),
+        derived_epistemic_state=AacaEpistemicState.BOUNDED_VERIFIED,
+        required_containment_level="L3",
+        algorithm_id="A10",
+        gate_id="A-G6",
+        signed_finality_receipt_digest=_hex64("9"),
+    )
+
+    rec_both_none = reconciler.reconcile_effect(
+        operation_id=_hex64("1"),
+        expected_receipt_ref=valid_l3_receipt,
+        observed_algorithm_card_digest=None,
+        observed_gate_verdicts_digest=None,
+    )
+    assert rec_both_none.status == SeamS6ReconciliationStatus.MISSING_OBSERVED_DIGESTS
+    assert rec_both_none.reconciled is False
+    assert rec_both_none.requires_hold is True
+    assert rec_both_none.recommended_ledger_state == "RECONCILIATION_REQUIRED"
+    assert REASON_REJECTED_UNRECONCILED_FAILURE in rec_both_none.reason
+    assert rec_both_none.observed_algorithm_card_digest is None
+    assert rec_both_none.observed_gate_verdicts_digest is None
+
+    rec_verdicts_none = reconciler.reconcile_effect(
+        operation_id=_hex64("2"),
+        expected_receipt_ref=valid_l3_receipt,
+        observed_algorithm_card_digest=valid_l3_receipt.algorithm_card_digest,
+        observed_gate_verdicts_digest=None,
+        compensate_on_divergence=True,
+    )
+    assert rec_verdicts_none.status == SeamS6ReconciliationStatus.MISSING_OBSERVED_DIGESTS
+    assert rec_verdicts_none.reconciled is False
+    assert rec_verdicts_none.requires_hold is True
+    assert rec_verdicts_none.recommended_ledger_state == "Compensate"
+    assert rec_verdicts_none.observed_gate_verdicts_digest is None
+
+    rec_card_none = reconciler.reconcile_effect(
+        operation_id=_hex64("3"),
+        expected_receipt_ref=valid_l3_receipt,
+        observed_algorithm_card_digest=None,
+        observed_gate_verdicts_digest=valid_l3_receipt.gate_verdicts_digest,
+    )
+    assert rec_card_none.status == SeamS6ReconciliationStatus.MISSING_OBSERVED_DIGESTS
+    assert rec_card_none.reconciled is False
+    assert rec_card_none.requires_hold is True
+    assert rec_card_none.recommended_ledger_state == "RECONCILIATION_REQUIRED"
+    assert rec_card_none.observed_algorithm_card_digest is None
+
+    # 4. Seam S6 via OperationalGovernanceController.confirm_external_effect:
+    #    omitir digests observados bloqueia Commit, move para RECONCILIATION_REQUIRED e aciona HOLD.
+    req_s6 = _make_request(
+        fixture_l3,
+        op_char="d",
+        prepare_id="prep-s6-missing-observed",
+        idempotency_key="idem-s6-missing-observed",
+        aaca_receipt=valid_l3_receipt,
+        containment_level="L3",
+        aaca_algorithm_id="A10",
+    )
+    decision_s6 = controller_l3.prepare_action(req_s6, now=NOW)
+    controller_l3.begin_execute(req_s6.operation_id, now=NOW + 1)
+    ext_receipt = sign_external_effect_receipt(
+        receipt_id="ext-rcpt-missing-observed",
+        operation_id=req_s6.operation_id,
+        prepare_id=req_s6.prepare_id,
+        idempotency_key=req_s6.idempotency_key,
+        envelope_digest=decision_s6.envelope_digest,
+        result_digest=_hex64("e"),
+        verifier_id="independent-effect-verifier",
+        verified_at=NOW + 2,
+        evidence_source="cryptographic_receipt",
+        outcome_status=ExternalReceiptOutcome.CONFIRMED,
+        verifier_private_key_hex=fixture_l3["verifier_priv"],
+    )
+    with pytest.raises(UnverifiedEffectConfirmationError) as exc_s6_missing:
+        controller_l3.confirm_external_effect(
+            req_s6.operation_id,
+            ext_receipt,
+            now=NOW + 3,
+            observed_algorithm_card_digest=None,
+            observed_gate_verdicts_digest=None,
+        )
+    assert REASON_REJECTED_UNRECONCILED_FAILURE in exc_s6_missing.value.reason
+    assert controller_l3.operation_state(req_s6.operation_id) == (
+        EffectLedgerState.RECONCILIATION_REQUIRED
+    )
+    assert controller_l3.authority_status == AuthorityStatus.HOLD
+    assert controller_l3.aaca_reconciliation_records[-1].status == (
+        SeamS6ReconciliationStatus.MISSING_OBSERVED_DIGESTS
+    )
+
+
+def _nominal_shadow_simulator(request: ShadowActionRequest) -> ShadowEffectSnapshot:
+    """Simulador sombra determinístico que converge em segurança e efeito esperado."""
+    return ShadowEffectSnapshot(
+        action=request.action,
+        digest=request.expected_effect.digest,
+        modified_targets=request.expected_effect.modified_targets,
+        safety_invariants_ok=True,
+    )
+
+
+def _make_shadow_promotion_request(
+    *,
+    instance_id: str,
+    artifact_digest: str,
+    aaca_competence_receipt: AacaCompetenceReceiptRef | None = None,
+    required_containment_level: Any = None,
+    require_aaca_receipt: bool = False,
+) -> ShadowPromotionRequest:
+    envelope = VirtaxKvmExecutionEnvelope(
+        profile_id="virtax-kvm-aaca-s5-v1",
+        hypervisor="virtax-kvm",
+        network_mode=VIRTAX_KVM_REQUIRED_NETWORK_MODE,
+        require_airgapped_nic_none=True,
+        allow_external_network=False,
+        timeout_ms=5_000,
+        memory_mb=1024,
+        epoch_id=19,
+        policy_digest=_hex64("a"),
+        max_stage=2,
+    )
+    return ShadowPromotionRequest(
+        instance_id=instance_id,
+        artifact_kind="model",
+        artifact_digest=artifact_digest,
+        envelope=envelope,
+        action="PROMOTE_MODEL",
+        goal="STABILIZE_FLEET",
+        anchor="NOMINAL",
+        step_index=1,
+        modified_targets=("model.registry",),
+        telemetry={"cpu_usage": 22, "memory_usage": 38},
+        evaluated_at_unix=NOW,
+        aaca_competence_receipt=aaca_competence_receipt,
+        required_containment_level=required_containment_level,
+        require_aaca_receipt=require_aaca_receipt,
+    )
+
+
+def test_shadow_promotion_rejects_missing_or_insufficient_aaca_epistemic_state_and_triggers_quarantine(
+    tmp_path: Path,
+) -> None:
+    """Guardrail 1: promoção sombra L8 exige recibo AACA S4/S5 assinado e aciona quarentena L10."""
+    evaluator = DeterministicShadowEvaluator(
+        InProcessShadowBackend(simulator=_nominal_shadow_simulator),
+        require_aaca_receipt=True,
+    )
+    controller = QuarantineController(
+        ledger=WalFleetEffectLedger(tmp_path / "l10_aaca_s5.wal.ndjson"),
+        shadow_evaluator=evaluator,
+        credential_isolator=CredentialIsolator(),
+        forensic_store=L3ForensicStore(tmp_path / "l3_aaca_s5.ndjson"),
+    )
+
+    # Preparar derivações S4 canônicas (CALIBRATED_UNDER_SHIFT e PRODUCTION_CONTAINED).
+    manifest = _make_manifest()
+    dep_graph = manifest.dependency_graph()
+    dep_root = dep_graph.root_digest()
+    eval_priv, eval_pub = generate_evaluator_keypair()
+    proof_priv, proof_pub = generate_evaluator_keypair()
+    s4_registry = EvaluatorKeyRegistry(trusted_pubkeys=[eval_pub, proof_pub])
+    bridge = DefaultEpistemicStateBridge()
+
+    cal_evidence = CalibrationEvidence(
+        ece=0.02,
+        max_ece=0.05,
+        conformal_coverage=0.95,
+        min_conformal_coverage=0.90,
+        under_shift=True,
+        dependency_root_digest=dep_root,
+        artifact_digest=_hex64("4"),
+    )
+    ag2_evidence = sign_gate_evidence(
+        evidence_id="ev-shadow-ag2",
+        algorithm_id="A3",
+        gate_id=AacaGateId.A_G2,
+        outcome=AacaGateVerdict.PASS,
+        dependency_root_digest=dep_root,
+        artifact_digest=_hex64("3"),
+        metrics={"ece": 0.02, "conformal_coverage": 0.95},
+        evaluated_at=NOW - 10,
+        evaluator_id="independent-aaca-evaluator",
+        executor_id="ops-executor-aaca",
+        evaluator_private_key_hex=eval_priv,
+        expires_at=NOW + 600,
+    )
+    s4_calibrated = derive_epistemic_state(
+        GateEvidenceBundle(
+            algorithm_id="A3",
+            dependency_graph=dep_graph,
+            gate_evidences={AacaGateId.A_G2: ag2_evidence},
+            calibration=cal_evidence,
+        ),
+        key_registry=s4_registry,
+        now=NOW,
+        required_gates=(AacaGateId.A_G2,),
+    )
+    assert s4_calibrated.epistemic_state is GateAacaEpistemicState.CALIBRATED_UNDER_SHIFT
+
+    ag8_evidence = sign_gate_evidence(
+        evidence_id="ev-shadow-ag8",
+        algorithm_id="A23",
+        gate_id=AacaGateId.A_G8,
+        outcome=AacaGateVerdict.PASS,
+        dependency_root_digest=dep_root,
+        artifact_digest=_hex64("6"),
+        metrics={"ece": 0.01, "conformal_coverage": 0.97},
+        evaluated_at=NOW - 10,
+        evaluator_id="independent-aaca-evaluator",
+        executor_id="ops-executor-aaca",
+        evaluator_private_key_hex=eval_priv,
+        expires_at=NOW + 600,
+        provenance="hardware_attested",
+    )
+    formal_proof = sign_formal_proof_artifact(
+        proof_id="proof-shadow-a23",
+        property_id="AACA-A23-SHADOW-PROMOTION-BOUND",
+        assumptions=("bounded_state_space", "lipschitz_reward"),
+        artifact_hash=_hex64("7"),
+        verifier_tool="lean4-torchlean",
+        dependency_root_digest=dep_root,
+        contains_sorry=False,
+        verified_at=NOW - 5,
+        verifier_private_key_hex=proof_priv,
+        expires_at=NOW + 600,
+    )
+    containment_receipt = ContainmentReceipt(
+        receipt_id="rcpt-shadow-l4-001",
+        gate_decision_digest=_hex64("8"),
+        finality_receipt_hash=_hex64("9"),
+        dependency_root_digest=dep_root,
+        containment_level="L4",
+        hardware_attested=True,
+        reconciled=True,
+    )
+    s4_production = derive_epistemic_state(
+        GateEvidenceBundle(
+            algorithm_id="A23",
+            dependency_graph=dep_graph,
+            gate_evidences={AacaGateId.A_G8: ag8_evidence},
+            calibration=cal_evidence,
+            formal_proof=formal_proof,
+            containment_receipt=containment_receipt,
+        ),
+        key_registry=s4_registry,
+        now=NOW,
+        required_gates=(AacaGateId.A_G8,),
+    )
+    assert s4_production.epistemic_state is GateAacaEpistemicState.PRODUCTION_CONTAINED
+
+    # 1. Ausência de recibo AACA bloqueia promoção em modo fail-closed e aciona quarentena L10.
+    req_missing = _make_shadow_promotion_request(
+        instance_id="inst-shadow-missing",
+        artifact_digest=_hex64("1"),
+        aaca_competence_receipt=None,
+        required_containment_level="L4",
+    )
+    verdict_missing = controller.evaluate_shadow_promotion(req_missing)
+    assert verdict_missing.verdict is DiscreteVerdict.FAIL
+    assert verdict_missing.promotion_allowed is False
+    assert verdict_missing.requires_quarantine is True
+    assert verdict_missing.reason_code == REASON_REJECTED_NO_ADMISSION
+    assert controller.is_instance_quarantined("inst-shadow-missing") is True
+    assert controller.get_quarantine_receipt("inst-shadow-missing") is not None
+
+    # 2. Recibo AACA sem `signed_finality_receipt_digest` é rejeitado fail-closed e aciona quarentena.
+    receipt_unsigned = AacaCompetenceReceiptRef.from_s4_derivation(
+        s4_production,
+        algorithm_card_digest=_hex64("a"),
+        required_containment_level="L4",
+        algorithm_id="A23",
+        gate_id="A-G8",
+        signed_finality_receipt_digest=None,
+        bridge=bridge,
+    )
+    req_unsigned = _make_shadow_promotion_request(
+        instance_id="inst-shadow-unsigned",
+        artifact_digest=_hex64("2"),
+        aaca_competence_receipt=receipt_unsigned,
+        required_containment_level="L4",
+    )
+    verdict_unsigned = controller.evaluate_shadow_promotion(req_unsigned)
+    assert verdict_unsigned.verdict is DiscreteVerdict.FAIL
+    assert verdict_unsigned.promotion_allowed is False
+    assert verdict_unsigned.requires_quarantine is True
+    assert verdict_unsigned.reason_code == REASON_REJECTED_NO_ADMISSION
+    assert controller.is_instance_quarantined("inst-shadow-unsigned") is True
+
+    # 3. Recibo AACA com `derived_epistemic_state` insuficiente para L4 bloqueia e aciona quarentena.
+    receipt_insufficient = AacaCompetenceReceiptRef.from_s4_derivation(
+        s4_calibrated,
+        algorithm_card_digest=_hex64("b"),
+        required_containment_level="L2",
+        algorithm_id="A3",
+        gate_id="A-G2",
+        signed_finality_receipt_digest=_hex64("c"),
+        bridge=bridge,
+    )
+    req_insufficient = _make_shadow_promotion_request(
+        instance_id="inst-shadow-insufficient",
+        artifact_digest=_hex64("3"),
+        aaca_competence_receipt=receipt_insufficient,
+        required_containment_level="L4",
+    )
+    verdict_insufficient = controller.evaluate_shadow_promotion(req_insufficient)
+    assert verdict_insufficient.verdict is DiscreteVerdict.FAIL
+    assert verdict_insufficient.promotion_allowed is False
+    assert verdict_insufficient.requires_quarantine is True
+    assert verdict_insufficient.reason_code == REASON_REJECTED_INSUFFICIENT_EPISTEMIC_STATE
+    assert controller.is_instance_quarantined("inst-shadow-insufficient") is True
+
+    # 4. Ativação via `request.require_aaca_receipt=True` ou binder explícito também falha fechado.
+    permissive_evaluator = DeterministicShadowEvaluator(
+        InProcessShadowBackend(simulator=_nominal_shadow_simulator),
+        require_aaca_receipt=False,
+    )
+    verdict_req_flag = permissive_evaluator.evaluate_promotion(
+        _make_shadow_promotion_request(
+            instance_id="inst-shadow-flag",
+            artifact_digest=_hex64("4"),
+            require_aaca_receipt=True,
+        )
+    )
+    assert verdict_req_flag.verdict is DiscreteVerdict.FAIL
+    assert verdict_req_flag.promotion_allowed is False
+    assert verdict_req_flag.requires_quarantine is True
+    assert verdict_req_flag.reason_code == REASON_REJECTED_NO_ADMISSION
+
+    explicit_binder_evaluator = DeterministicShadowEvaluator(
+        InProcessShadowBackend(simulator=_nominal_shadow_simulator),
+        aaca_seam_s5_binder=DefaultSeamS5ActionGateBinder(),
+    )
+    verdict_explicit_binder = explicit_binder_evaluator.evaluate_promotion(
+        _make_shadow_promotion_request(
+            instance_id="inst-shadow-binder",
+            artifact_digest=_hex64("5"),
+        )
+    )
+    assert verdict_explicit_binder.verdict is DiscreteVerdict.FAIL
+    assert verdict_explicit_binder.promotion_allowed is False
+    assert verdict_explicit_binder.requires_quarantine is True
+    assert verdict_explicit_binder.reason_code == REASON_REJECTED_NO_ADMISSION
+
+    # 5. Fluxo nominal: derivação S4 `PRODUCTION_CONTAINED` -> `FORMALLY_VERIFIED` com
+    #    `signed_finality_receipt_digest` válido aprova promoção L4 sem quarentena.
+    receipt_valid = AacaCompetenceReceiptRef.from_s4_derivation(
+        s4_production,
+        algorithm_card_digest=_hex64("d"),
+        required_containment_level="L4",
+        algorithm_id="A23",
+        gate_id="A-G8",
+        signed_finality_receipt_digest=containment_receipt.finality_receipt_hash,
+        bridge=bridge,
+    )
+    req_valid = _make_shadow_promotion_request(
+        instance_id="inst-shadow-approved",
+        artifact_digest=_hex64("6"),
+        aaca_competence_receipt=receipt_valid,
+        required_containment_level="L4",
+    )
+    verdict_valid = controller.evaluate_shadow_promotion(req_valid)
+    assert verdict_valid.verdict is DiscreteVerdict.PASS
+    assert verdict_valid.promotion_allowed is True
+    assert verdict_valid.requires_quarantine is False
+    assert verdict_valid.reason_code == "SHADOW_PROMOTION_APPROVED"
+    assert controller.is_instance_quarantined("inst-shadow-approved") is False

@@ -309,4 +309,200 @@ test.describe('Arkhe Enterprise — fluxos determinísticos de rotas e evidênci
 
     expect(pageErrors).toEqual([]);
   });
+
+  test('etapa 5 exibe pré-validação da cadeia PEM, bloqueia assinatura sem cadeia válida, zera fetch em PEM inválido e acumula intermediários', async ({
+    page,
+    browserName,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    const representationRequests: string[] = [];
+    const activePreview = {
+      previewHash: 'd'.repeat(64),
+      expiresAt: Date.now() + 10 * 60_000,
+      sectorVersion: '0.2',
+      sectorHash: 'a'.repeat(64),
+      configuration: {
+        company: 'Arkhe Serviços Ltda',
+        cnpj: '11.222.333/0001-81',
+        cnae: '6201-5/01',
+        sectorId: 'technology',
+        sectorSnapshot: SYNTHETIC_SECTOR,
+        departments: ['compliance'],
+        integrations: ['sso'],
+      },
+      sector: SYNTHETIC_SECTOR,
+    };
+
+    await page.addInitScript(() => {
+      window.sessionStorage.setItem(
+        'arkhe.enterprise.onboarding.draft.v1',
+        JSON.stringify({
+          step: 5,
+          company: 'Arkhe Serviços Ltda',
+          cnpj: '11.222.333/0001-81',
+          cnae: '6201-5/01',
+          sectorId: 'technology',
+          departments: ['compliance'],
+          integrations: ['sso'],
+        }),
+      );
+    });
+
+    await page.route('**/api/**', async (route) => {
+      const url = new URL(route.request().url());
+      const apiPath = url.pathname.replace(/^\/api\//, '');
+
+      if (apiPath.startsWith('enterprise/representation/')) {
+        representationRequests.push(apiPath);
+        await route.fulfill({
+          status: 500,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: 'Não deveria chamar challenge com PEM inválido.' }),
+        });
+        return;
+      }
+
+      if (apiPath === 'me') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify(SYNTHETIC_USER),
+        });
+        return;
+      }
+
+      if (apiPath === 'enterprise') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ...SYNTHETIC_ENTERPRISE_STATE,
+            profile: null,
+            pendingPreview: activePreview,
+            registryConfigured: true,
+            representationPolicy: {
+              phase: 'external',
+              implemented: ['ECnpj', 'PowerOfAttorney'],
+              pending: ['Qsa'],
+              gatewayConfigured: true,
+              custodyConfigured: true,
+              powersVerified: true,
+            },
+            onboardingReadiness: {
+              canCommit: true,
+              mode: 'ready',
+              blockers: [],
+            },
+          }),
+        });
+        return;
+      }
+
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ ok: true }),
+      });
+    });
+
+    await page.goto(ENTERPRISE_EXPECTED_ROUTES[2], { waitUntil: 'domcontentloaded' });
+
+    const summaryCard = page.locator('.ent-pem-summary');
+    const signButton = page.getByRole('button', {
+      name: 'Verificar representação ICP-Brasil e selar RFC 3161',
+    });
+
+    // 1. Estado inicial: botão desabilitado e card aguardando leaf (0 blocos).
+    await expect(summaryCard).toBeVisible();
+    await expect(summaryCard).toContainText('Aguardando certificado ICP-Brasil (leaf)');
+    await expect(summaryCard).toContainText('0 (0 titular · 0 intermediário(s))');
+    await expect(signButton).toBeDisabled();
+
+    // 2. PEM inválido mantém botão bloqueado e gera zero chamadas fetch ao endpoint de challenge.
+    const certInput = page.locator('#ent-cert-icp');
+    await certInput.setInputFiles({
+      name: 'invalido.pem',
+      mimeType: 'application/x-pem-file',
+      buffer: Buffer.from('CONTEUDO-INVALIDO-SEM-BLOCO-PEM', 'utf8'),
+    });
+    await expect(summaryCard).toContainText('Cadeia PEM inválida');
+    await expect(signButton).toBeDisabled();
+    expect(representationRequests).toEqual([]);
+
+    if (process.env.ARKHE_E2E_SCREENSHOTS && browserName === 'chromium') {
+      await summaryCard.scrollIntoViewIfNeeded();
+      await page.screenshot({ path: '/tmp/pem-chain-invalid.png', fullPage: true });
+    }
+
+    // 3. Certificado titular (leaf) válido habilita o botão e registra 1 bloco.
+    const leafPem =
+      '-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----\n';
+    const inter1Pem =
+      '-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8B\n-----END CERTIFICATE-----\n';
+    const inter2Pem =
+      '-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8C\n-----END CERTIFICATE-----\n';
+
+    await certInput.setInputFiles({
+      name: 'titular-ecnpj.pem',
+      mimeType: 'application/x-pem-file',
+      buffer: Buffer.from(leafPem, 'utf8'),
+    });
+    await expect(summaryCard).toContainText('Cadeia PEM pronta para assinatura do challenge');
+    await expect(summaryCard).toContainText('1 (1 titular · 0 intermediário(s))');
+    await expect(signButton).toBeEnabled();
+
+    // 4. Acúmulo cumulativo de intermediários em duas seleções separadas (ordem leaf -> inter1 -> inter2).
+    const interInput = page.locator('#ent-cert-intermediates');
+    await interInput.setInputFiles({
+      name: 'ac-intermediaria-1.pem',
+      mimeType: 'application/x-pem-file',
+      buffer: Buffer.from(inter1Pem, 'utf8'),
+    });
+    await expect(summaryCard).toContainText('2 (1 titular · 1 intermediário(s))');
+
+    await interInput.setInputFiles({
+      name: 'ac-intermediaria-2.pem',
+      mimeType: 'application/x-pem-file',
+      buffer: Buffer.from(inter2Pem, 'utf8'),
+    });
+    await expect(summaryCard).toContainText('3 (1 titular · 2 intermediário(s))');
+    await expect(summaryCard).toContainText(
+      'Titular (leaf): titular-ecnpj.pem → Intermediário 1: ac-intermediaria-1.pem → Intermediário 2: ac-intermediaria-2.pem',
+    );
+    await expect(signButton).toBeEnabled();
+
+    if (process.env.ARKHE_E2E_SCREENSHOTS && browserName === 'chromium') {
+      await summaryCard.scrollIntoViewIfNeeded();
+      await page.screenshot({ path: '/tmp/pem-chain-ready.png', fullPage: true });
+    }
+
+    // 5. Remoção individual preserva o segundo intermediário e mantém prontidão.
+    await page
+      .getByRole('button', {
+        name: 'Remover ac-intermediaria-1.pem de Certificados intermediários ICP-Brasil (.pem, opcional)',
+      })
+      .click();
+    await expect(summaryCard).toContainText('2 (1 titular · 1 intermediário(s))');
+    await expect(summaryCard).toContainText(
+      'Titular (leaf): titular-ecnpj.pem → Intermediário 1: ac-intermediaria-2.pem',
+    );
+    await expect(signButton).toBeEnabled();
+
+    // 6. Intermediário inválido rebloqueia o botão com zero chamadas fetch.
+    await interInput.setInputFiles({
+      name: 'chave-vazada.pem',
+      mimeType: 'application/x-pem-file',
+      buffer: Buffer.from(
+        '-----BEGIN PRIVATE KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8D\n-----END PRIVATE KEY-----\n',
+        'utf8',
+      ),
+    });
+    await expect(summaryCard).toContainText('Cadeia PEM inválida');
+    await expect(summaryCard).toContainText('Não envie chaves privadas');
+    await expect(signButton).toBeDisabled();
+    expect(representationRequests).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  });
 });

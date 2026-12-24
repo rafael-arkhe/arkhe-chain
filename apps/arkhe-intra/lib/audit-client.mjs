@@ -405,24 +405,75 @@ export function buildAuditJson(rows = [], exportedAt = new Date().toISOString())
   return JSON.stringify(payload, null, 2);
 }
 
-export function triggerBlobDownload(content, mimeType, filename, env = globalThis) {
+export const DEFAULT_BLOB_REVOKE_DELAY_MS = 1000;
+
+function resolveBlobDownloadArgs(contentOrBlob, mimeTypeOrFilename, filenameOrOptions, envOrOptions) {
+  if (typeof filenameOrOptions === 'string') {
+    const isOptionsObject =
+      envOrOptions &&
+      typeof envOrOptions === 'object' &&
+      ('env' in envOrOptions || 'revokeDelayMs' in envOrOptions);
+    const env = isOptionsObject ? (envOrOptions.env ?? globalThis) : (envOrOptions ?? globalThis);
+    const revokeDelayMs = isOptionsObject ? envOrOptions.revokeDelayMs : DEFAULT_BLOB_REVOKE_DELAY_MS;
+    return {
+      blob: null,
+      content: contentOrBlob,
+      mimeType: mimeTypeOrFilename,
+      filename: filenameOrOptions,
+      env,
+      revokeDelayMs,
+    };
+  }
+  const options = filenameOrOptions && typeof filenameOrOptions === 'object' ? filenameOrOptions : {};
+  return {
+    blob: contentOrBlob,
+    content: null,
+    mimeType: null,
+    filename: mimeTypeOrFilename,
+    env: options.env ?? globalThis,
+    revokeDelayMs: options.revokeDelayMs ?? DEFAULT_BLOB_REVOKE_DELAY_MS,
+  };
+}
+
+export function triggerBlobDownload(contentOrBlob, mimeTypeOrFilename, filenameOrOptions, envOrOptions) {
+  const { blob: inputBlob, content, mimeType, filename, env, revokeDelayMs } = resolveBlobDownloadArgs(
+    contentOrBlob,
+    mimeTypeOrFilename,
+    filenameOrOptions,
+    envOrOptions,
+  );
   const UrlApi = env.URL;
   const BlobCtor = env.Blob;
   const doc = env.document;
-  if (!UrlApi || !BlobCtor || !doc) return false;
+  if (!UrlApi || !doc || (!inputBlob && !BlobCtor)) return false;
 
-  const blob = new BlobCtor([content], { type: mimeType });
+  const delayMs =
+    typeof revokeDelayMs === 'number' && Number.isFinite(revokeDelayMs) && revokeDelayMs >= 0
+      ? revokeDelayMs
+      : DEFAULT_BLOB_REVOKE_DELAY_MS;
+  const schedule =
+    typeof env.setTimeout === 'function'
+      ? (fn, ms) => env.setTimeout(fn, ms)
+      : (fn, ms) => globalThis.setTimeout(fn, ms);
+
+  const blob = inputBlob ?? new BlobCtor([content], { type: mimeType });
   const objectUrl = UrlApi.createObjectURL(blob);
+  const link = doc.createElement('a');
   try {
-    const link = doc.createElement('a');
     link.href = objectUrl;
     link.download = filename;
     link.style.display = 'none';
     doc.body?.appendChild(link);
     link.click();
-    link.remove?.();
     return true;
   } finally {
-    UrlApi.revokeObjectURL(objectUrl);
+    if (typeof link.remove === 'function') {
+      link.remove();
+    } else if (typeof doc.body?.removeChild === 'function') {
+      doc.body.removeChild(link);
+    }
+    schedule(() => {
+      UrlApi.revokeObjectURL(objectUrl);
+    }, delayMs);
   }
 }

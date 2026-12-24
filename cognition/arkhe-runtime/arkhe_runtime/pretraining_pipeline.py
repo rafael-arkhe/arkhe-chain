@@ -14,7 +14,6 @@ PyTorch no caminho padrão):
 
 from __future__ import annotations
 
-import hashlib
 import hmac
 import math
 import struct
@@ -25,12 +24,13 @@ from typing import Any
 
 import numpy as np
 
-from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, canonical_json_bytes
+from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
 from arkhe_runtime.experiment_contract import (
     ExperimentContractError,
     ExperimentManifest,
     FineTuningAdapterArtifact,
     FineTuningDatasetManifestF1,
+    sha256_jcs_canonical,
 )
 from arkhe_runtime.finetuning_pipeline import (
     DEFAULT_MIN_OOD_F6_SCORE,
@@ -586,7 +586,7 @@ def _export_qat_profile(
         "scheme": QAT_SCHEME_LABEL,
         "weight_bits": QAT_WEIGHT_BITS,
     }
-    export_digest = hashlib.sha256(canonical_json_bytes(export_payload)).hexdigest()
+    export_digest = sha256_jcs_canonical(export_payload)
     profile = QatProfileMetadata(
         scheme=QAT_SCHEME_LABEL,
         weight_bits=QAT_WEIGHT_BITS,
