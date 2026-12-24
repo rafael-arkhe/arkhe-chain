@@ -103,6 +103,21 @@ from .observability import (
 _ASK_PROOF_DOMAIN_V2 = b"AKG:ASK:PROOF:v2\0"
 _VISION_EXTRACT_DOMAIN_V1 = b"AKG:VISION:EXTRACT:v1\0"
 _VISION_SIGN_DOMAIN_V1 = b"AKG:VISION:SIGN:v1\0"
+_ALLOWED_ASK_PROOF_KEYS: frozenset[str] = frozenset(
+    {
+        "tenant_id",
+        "evidence_ids",
+        "record_digest",
+        "algorithm_card_digest",
+    }
+)
+
+
+def _jcs_canonical_bytes(payload: Any) -> bytes:
+    """Serializa payload em bytes UTF-8 canônicos sob disciplina `UTF-8 -> NFC -> JCS` (RFC 8785)."""
+    raise NotImplementedError("FAIL_CLOSED: _jcs_canonical_bytes ainda não implementado.")
+
+
 _NEGATION_TOKENS = frozenset(
     {
         "not",

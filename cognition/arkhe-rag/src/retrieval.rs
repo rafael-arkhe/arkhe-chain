@@ -1871,6 +1871,7 @@ pub enum RagEpistemicState {
 
 /// Relatório determinístico de avaliação RAG sobre um conjunto congelado de consultas.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RagEvalReport {
     pub recall_at_k: f64,
     pub mrr: f64,
@@ -1881,7 +1882,25 @@ pub struct RagEvalReport {
     pub derived_epistemic_state: RagEpistemicState,
 }
 
+/// Serializa um valor JSON em bytes UTF-8 canônicos sob disciplina `UTF-8 -> NFC -> JCS` (RFC 8785),
+/// rejeitando floats não finitos (`NaN`/`Inf`) e colisões de chaves após normalização NFC.
+pub fn canonical_jcs_bytes(_value: &serde_json::Value) -> Result<Vec<u8>, String> {
+    Err("FAIL_CLOSED: canonical_jcs_bytes ainda não implementado".into())
+}
+
+/// Calcula o digest SHA-256 hexadecimal (64 chars minúsculos) sobre `UTF-8 -> NFC -> JCS` (RFC 8785).
+pub fn sha256_jcs_canonical(value: &serde_json::Value) -> Result<String, String> {
+    let _bytes = canonical_jcs_bytes(value)?;
+    Err("FAIL_CLOSED: sha256_jcs_canonical ainda não implementado".into())
+}
+
 impl RagEvalReport {
+    /// Emite o digest SHA-256 canônico (`UTF-8 -> NFC -> JCS`, RFC 8785) do relatório de avaliação,
+    /// falhando fechado se qualquer métrica numérica for não finita (`NaN`/`Inf`).
+    pub fn canonical_jcs_digest(&self) -> Result<String, String> {
+        Err("FAIL_CLOSED: RagEvalReport::canonical_jcs_digest ainda não implementado".into())
+    }
+
     /// Verifica de forma fail-closed se todas as métricas são finitas e atendem
     /// aos limiares mínimos exigidos.
     pub fn meets_thresholds(&self, min_recall: f64, min_mrr: f64, min_faithfulness: f64) -> bool {

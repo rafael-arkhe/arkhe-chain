@@ -3222,3 +3222,186 @@ def test_serving_gateway_derives_epistemic_state_from_verified_citation_and_card
         await mock_forged_ask.aclose()
 
     asyncio.run(_run())
+
+
+def test_gateway_job_and_tts_digests_enforce_nfc_jcs_and_reject_nan() -> None:
+    """Valida disciplina UTF-8 -> NFC -> JCS e rejeição fail-closed de NaN/Inf nos 3 hashers do gateway."""
+    from arkhe_serving_gateway.contracts import (
+        AsyncInferenceJobRequest,
+        ReceiptEpochHeader,
+        ServingStreamRequest,
+        TtsVoicePolicy,
+    )
+    from arkhe_serving_gateway.gateway import (
+        TtsAntiDeepfakeGovernor,
+        _compute_job_payload_sha256,
+        _jcs_canonical_bytes,
+    )
+
+    nfc_text = "avalia\u00e7\u00e3o-caf\u00e9"
+    nfd_text = "avaliac\u0327a\u0303o-cafe\u0301"
+    assert nfc_text != nfd_text
+
+    # 1) _compute_job_payload_sha256: equivalência NFC/NFD e rejeição fail-closed de NaN/Infinity.
+    job_nfc = AsyncInferenceJobRequest(
+        request=ServingStreamRequest(
+            tenant_id=f"tenant-{nfc_text}",
+            model="qwen2.5:7b",
+            prompt=f"Explique {nfc_text}",
+            temperature=0.5,
+        ),
+        idempotency_key="idem-nfc-1",
+    )
+    job_nfd = AsyncInferenceJobRequest(
+        request=ServingStreamRequest(
+            tenant_id=f"tenant-{nfd_text}",
+            model="qwen2.5:7b",
+            prompt=f"Explique {nfd_text}",
+            temperature=0.5,
+        ),
+        idempotency_key="idem-nfd-2",
+    )
+    digest_job_nfc = _compute_job_payload_sha256(job_nfc)
+    digest_job_nfd = _compute_job_payload_sha256(job_nfd)
+    assert len(digest_job_nfc) == 64
+    assert digest_job_nfc == digest_job_nfd
+
+    for non_finite in (float("nan"), float("inf"), float("-inf")):
+        bad_stream_req = ServingStreamRequest.model_construct(
+            tenant_id="tenant-nan",
+            model="qwen2.5:7b",
+            prompt="teste",
+            messages=[],
+            evidence=[],
+            claims=[],
+            quantization=None,
+            max_context_tokens=4096,
+            max_tokens=512,
+            temperature=non_finite,
+            timeout_seconds=30.0,
+            buffer_until_verified=False,
+        )
+        bad_job = AsyncInferenceJobRequest.model_construct(
+            request=bad_stream_req,
+            queue_name="arkhe.serving.inference",
+            priority=5,
+            idempotency_key=None,
+        )
+        with pytest.raises(ValueError):
+            _compute_job_payload_sha256(bad_job)
+
+    # 2) TTS G0 (_candidate_digest): equivalência NFC/NFD e rejeição fail-closed de NaN/Infinity.
+    g0_nfc = TtsAntiDeepfakeGovernor._candidate_digest(
+        voice=f"voz-{nfc_text}",
+        language="pt-BR",
+        consent_scope=f"escopo-{nfc_text}",
+        tenant_id=f"tenant-{nfc_text}",
+        turn_id=f"turn-{nfc_text}",
+    )
+    g0_nfd = TtsAntiDeepfakeGovernor._candidate_digest(
+        voice=f"voz-{nfd_text}",
+        language="pt-BR",
+        consent_scope=f"escopo-{nfd_text}",
+        tenant_id=f"tenant-{nfd_text}",
+        turn_id=f"turn-{nfd_text}",
+    )
+    assert len(g0_nfc) == 64
+    assert g0_nfc == g0_nfd
+
+    # 3) TTS C2PA (tag_synthetic_audio): equivalência NFC/NFD e rejeição fail-closed de NaN/Infinity.
+    policy = TtsVoicePolicy(
+        allowed_tts_voices=(f"voz-{nfc_text}", f"voz-{nfd_text}"),
+        allowed_consent_scopes=(f"escopo-{nfc_text}", f"escopo-{nfd_text}"),
+    )
+    gov = TtsAntiDeepfakeGovernor(policy)
+    receipt = gov.evaluate_candidate_act(
+        voice=f"voz-{nfc_text}",
+        language="pt-BR",
+        consent_scope=f"escopo-{nfc_text}",
+        tenant_id="tenant-tts",
+        turn_id="turn-tts-1",
+    )
+    tag_nfc = TtsAntiDeepfakeGovernor.tag_synthetic_audio(
+        audio_bytes=b"pcm-audio-frame",
+        voice=f"voz-{nfc_text}",
+        consent_scope=f"escopo-{nfc_text}",
+        receipt_header=receipt,
+    )
+    tag_nfd = TtsAntiDeepfakeGovernor.tag_synthetic_audio(
+        audio_bytes=b"pcm-audio-frame",
+        voice=f"voz-{nfd_text}",
+        consent_scope=f"escopo-{nfd_text}",
+        receipt_header=receipt,
+    )
+    assert len(tag_nfc.c2pa_manifest_digest) == 64
+    assert tag_nfc.c2pa_manifest_digest == tag_nfd.c2pa_manifest_digest
+
+    bad_receipt = ReceiptEpochHeader.model_construct(
+        receipt_id=receipt.receipt_id,
+        policy_epoch=float("nan"),  # type: ignore[arg-type]
+        safety_plane_epoch=receipt.safety_plane_epoch,
+        gate_signatures=receipt.gate_signatures,
+        g3_independent_signature=receipt.g3_independent_signature,
+        h5_fs_state=receipt.h5_fs_state,
+        h4_dual_tee_attestation=receipt.h4_dual_tee_attestation,
+        v0_formal_anchor_digest=receipt.v0_formal_anchor_digest,
+        containment_level=receipt.containment_level,
+        receipt_digest=receipt.receipt_digest,
+    )
+    with pytest.raises(ValueError):
+        TtsAntiDeepfakeGovernor.tag_synthetic_audio(
+            audio_bytes=b"pcm-audio-frame",
+            voice=f"voz-{nfc_text}",
+            consent_scope=f"escopo-{nfc_text}",
+            receipt_header=bad_receipt,
+        )
+
+    for non_finite in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            _jcs_canonical_bytes({"stage": "G0", "metric": non_finite})
+        with pytest.raises(ValueError):
+            _jcs_canonical_bytes({"ring_stage": "C4", "metric": non_finite})
+
+
+def test_ask_citation_verifier_rejects_unknown_proof_keys() -> None:
+    """Rejeita fail-closed chaves desconhecidas ou placeholders em citation_proof de arkhe-ask."""
+
+    async def _run() -> None:
+        mock_unknown_key_ask = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(
+                    200,
+                    json={
+                        "citation_proof": {
+                            "tenant_id": "tenant-strict",
+                            "evidence_ids": ["ev-1"],
+                            "record_digest": "a" * 64,
+                            "placeholder_extra_key": "injected",
+                        }
+                    },
+                )
+            )
+        )
+        verifier = ArkheAskCitationVerifier(
+            "http://arkhe-ask.local",
+            client=mock_unknown_key_ask,
+        )
+        with pytest.raises(UpstreamServingError) as exc_info:
+            await verifier.verify(
+                tenant_id="tenant-strict",
+                query="Qual protocolo?",
+                answer="Resposta suportada",
+                evidence=[
+                    EvidenceChunk(
+                        id="ev-1",
+                        text="Resposta suportada",
+                        tenant_id="tenant-strict",
+                    )
+                ],
+                claims=[],
+            )
+        assert exc_info.value.error_code == "unknown_citation_proof_fields"
+        await mock_unknown_key_ask.aclose()
+
+    asyncio.run(_run())
+
