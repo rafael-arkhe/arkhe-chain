@@ -18,6 +18,11 @@ use arkhe_core::{
         AuthorityOrigin, ConstitutionalContext, ConstitutionalEnforcer, ConstitutionalSignals,
         ConstitutionalVerdict, EpistemicClass, OperationClass,
     },
+    photonic::{
+        ExecutionHandle, FinalityReceipt, OpticalCandidateAct, OpticalTelemetry,
+        PhotonicExecutionOutcome, PhotonicFinalityError, PhotonicFinalitySink,
+        PhotonicPolicyEnvelope, PhotonicRejectionCode,
+    },
     work::{WorkIntent, WorkIntentType},
     worker::WorkerExecutionRecord,
     ArkheInvariant, Digest32, VerificationOutcome,
@@ -69,7 +74,7 @@ pub use safety_lease::{
 use std::collections::BTreeMap;
 use std::{
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -362,6 +367,8 @@ pub struct ContainmentGate<R: PolicyResolver> {
     matrix_completeness: Result<(), MatrixCompletenessError>,
     attestation_verifying_key: Option<ed25519_dalek::VerifyingKey>,
     max_attestation_window_secs: i64,
+    photonic_finality_sink: Option<Arc<dyn PhotonicFinalitySink>>,
+    ring6_photonic_escalations: Arc<Mutex<Vec<OpticalCandidateAct>>>,
 }
 
 impl<R: PolicyResolver> ContainmentGate<R> {
@@ -421,6 +428,8 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             matrix_completeness,
             attestation_verifying_key: None,
             max_attestation_window_secs: attestation::DEFAULT_ATTESTATION_WINDOW_SECS,
+            photonic_finality_sink: None,
+            ring6_photonic_escalations: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -523,6 +532,55 @@ impl<R: PolicyResolver> ContainmentGate<R> {
     /// Read-only access to the attached canonical `SafetyPlaneClient`.
     pub fn safety_plane_client(&self) -> &Arc<dyn SafetyPlaneClient> {
         &self.safety_plane_client
+    }
+
+    /// Acopla o [`PhotonicFinalitySink`] ao `ActionGate` (`ContainmentGate`) existente,
+    /// sem criar motor de decisão paralelo.
+    pub fn with_photonic_finality_sink(mut self, sink: Arc<dyn PhotonicFinalitySink>) -> Self {
+        self.photonic_finality_sink = Some(sink);
+        self
+    }
+
+    /// Acesso somente leitura ao [`PhotonicFinalitySink`] acoplado ao `ActionGate`.
+    pub fn photonic_finality_sink(&self) -> Option<&Arc<dyn PhotonicFinalitySink>> {
+        self.photonic_finality_sink.as_ref()
+    }
+
+    /// Retorna os novos `Candidate Act` registrados em Ring 6 (ex.: desvio TFLN fora do envelope).
+    pub fn ring6_photonic_escalations(&self) -> Vec<OpticalCandidateAct> {
+        self.ring6_photonic_escalations
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    /// Avalia e efetiva um [`OpticalCandidateAct`] passando pelo `ActionGate` (`ContainmentGate`),
+    /// `SafetyPlane`, `Ring 6` e [`PhotonicFinalitySink`], emitindo [`ExecutionHandle`] `SINGLE_USE`
+    /// e [`FinalityReceipt`].
+    pub async fn authorize_photonic_act(
+        &self,
+        _act: &OpticalCandidateAct,
+        _envelope: &PhotonicPolicyEnvelope,
+        _telemetry: Option<&OpticalTelemetry>,
+    ) -> Result<PhotonicExecutionOutcome, PhotonicFinalityError> {
+        Err(PhotonicFinalityError::new(
+            PhotonicRejectionCode::RejectedInvalidReceipt,
+            "stub de contrato (Commit 1): implementação e wiring pendentes no Commit 2",
+        ))
+    }
+
+    /// Consome explicitamente um [`ExecutionHandle`] `SINGLE_USE` previamente emitido,
+    /// rejeitando qualquer tentativa de replay com `REJECTED_REPLAY`.
+    pub async fn commit_photonic_handle(
+        &self,
+        _act: &OpticalCandidateAct,
+        _handle: &ExecutionHandle,
+        _envelope: &PhotonicPolicyEnvelope,
+    ) -> Result<FinalityReceipt, PhotonicFinalityError> {
+        Err(PhotonicFinalityError::new(
+            PhotonicRejectionCode::RejectedInvalidReceipt,
+            "stub de contrato (Commit 1): implementação e wiring pendentes no Commit 2",
+        ))
     }
 
     /// Fail-closed pre-dispatch safety plane check (`fetch_status` + `pre_dispatch`) used to
@@ -677,6 +735,8 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             matrix_completeness,
             attestation_verifying_key: None,
             max_attestation_window_secs: attestation::DEFAULT_ATTESTATION_WINDOW_SECS,
+            photonic_finality_sink: None,
+            ring6_photonic_escalations: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -708,6 +768,8 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             matrix_completeness,
             attestation_verifying_key: None,
             max_attestation_window_secs: attestation::DEFAULT_ATTESTATION_WINDOW_SECS,
+            photonic_finality_sink: None,
+            ring6_photonic_escalations: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -2546,64 +2608,63 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         } else {
             None
         };
-        let formal_digest = if let Some(spec) =
-            self.resolver.required_formal_predicate(intent, policy)
-        {
-            use arkhe_core::formal_proof::{FormalPredicate, ProofCarryingOutput};
-            let proof = match evidence.formal_proof(worker.digest()).await {
-                Ok(Some(p)) => p,
-                _ => return reject("required formal proof unavailable"),
-            };
-            let checked = match (&spec, &proof) {
-                (FormalPredicate::License(spec), ProofCarryingOutput::License(proof)) => {
-                    arkhe_verify_core::license::verify(
+        let formal_digest =
+            if let Some(spec) = self.resolver.required_formal_predicate(intent, policy) {
+                use arkhe_core::formal_proof::{FormalPredicate, ProofCarryingOutput};
+                let proof = match evidence.formal_proof(worker.digest()).await {
+                    Ok(Some(p)) => p,
+                    _ => return reject("required formal proof unavailable"),
+                };
+                let checked = match (&spec, &proof) {
+                    (FormalPredicate::License(spec), ProofCarryingOutput::License(proof)) => {
+                        arkhe_verify_core::license::verify(
+                            proof,
+                            spec,
+                            policy.policy_digest,
+                            intent,
+                            worker,
+                        )
+                    }
+                    (
+                        FormalPredicate::PaymentMandate(spec),
+                        ProofCarryingOutput::PaymentMandate(proof),
+                    ) => arkhe_verify_core::payment::verify(
                         proof,
                         spec,
                         policy.policy_digest,
                         intent,
                         worker,
-                    )
+                    ),
+                    (
+                        FormalPredicate::Lean4Refinement(spec),
+                        ProofCarryingOutput::Lean4Refinement(proof),
+                    ) => arkhe_verify_core::lean4_refinement::verify(
+                        proof,
+                        spec,
+                        policy.policy_digest,
+                        intent,
+                        worker,
+                    ),
+                    _ => Err("formal proof kind does not match required predicate"),
+                };
+                if let Err(reason) = checked {
+                    return reject(reason);
                 }
-                (
-                    FormalPredicate::PaymentMandate(spec),
-                    ProofCarryingOutput::PaymentMandate(proof),
-                ) => arkhe_verify_core::payment::verify(
-                    proof,
-                    spec,
-                    policy.policy_digest,
-                    intent,
-                    worker,
-                ),
-                (
-                    FormalPredicate::Lean4Refinement(spec),
-                    ProofCarryingOutput::Lean4Refinement(proof),
-                ) => arkhe_verify_core::lean4_refinement::verify(
-                    proof,
-                    spec,
-                    policy.policy_digest,
-                    intent,
-                    worker,
-                ),
-                _ => Err("formal proof kind does not match required predicate"),
+                let digest = proof.digest();
+                match evidence.get(digest).await {
+                    Ok(Some(e))
+                        if e.record_hash == digest
+                            && e.payload_digest == digest
+                            && e.kind == "FormalProof"
+                            && e.subject == worker.digest()
+                            && e.policy_digest == Some(policy.policy_digest)
+                            && e.causal_parents == vec![worker.digest(), worker.input_digest] => {}
+                    _ => return reject("formal proof not admitted with expected provenance"),
+                }
+                Some((spec.digest(), digest))
+            } else {
+                None
             };
-            if let Err(reason) = checked {
-                return reject(reason);
-            }
-            let digest = proof.digest();
-            match evidence.get(digest).await {
-                Ok(Some(e))
-                    if e.record_hash == digest
-                        && e.payload_digest == digest
-                        && e.kind == "FormalProof"
-                        && e.subject == worker.digest()
-                        && e.policy_digest == Some(policy.policy_digest)
-                        && e.causal_parents == vec![worker.digest(), worker.input_digest] => {}
-                _ => return reject("formal proof not admitted with expected provenance"),
-            }
-            Some((spec.digest(), digest))
-        } else {
-            None
-        };
         let result = self.authorize_checked_with_receipt(
             intent,
             Some(worker),
