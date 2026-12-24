@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import {
   MAX_REPRESENTATION_CERT_PEM_BYTES,
   ONBOARDING_DRAFT_STORAGE_KEY,
+  REPRESENTATION_ERROR_FALLBACK,
   REPRESENTATION_UNKNOWN_ERROR,
   canJumpToOnboardingStep,
   clearOnboardingDraft,
@@ -558,7 +559,9 @@ test('readPemFileDraft rejeita arquivo vazio ou acima de 64 KiB sem invocar file
   const emptyChain = validatePemChainDraft({ leaf: emptyDraft, intermediates: [] });
   assert.equal(emptyChain.ready, false);
   assert.equal(emptyChain.status, 'invalid');
-  assert.match(emptyChain.errors[0] ?? '', /64 KiB/);
+  assert.ok(
+    emptyChain.errors.includes('O certificado ICP-Brasil PEM deve ter entre 1 byte e 64 KiB.'),
+  );
 
   // Arquivo acima de 64 KiB não pode invocar file.text().
   let oversizedTextCalled = false;
@@ -583,7 +586,9 @@ test('readPemFileDraft rejeita arquivo vazio ou acima de 64 KiB sem invocar file
   const oversizedChain = validatePemChainDraft({ leaf: oversizedDraft, intermediates: [] });
   assert.equal(oversizedChain.ready, false);
   assert.equal(oversizedChain.status, 'invalid');
-  assert.match(oversizedChain.errors[0] ?? '', /64 KiB/);
+  assert.ok(
+    oversizedChain.errors.includes('O certificado ICP-Brasil PEM deve ter entre 1 byte e 64 KiB.'),
+  );
 
   // Tamanho negativo ou não finito também bloqueia file.text().
   let nanTextCalled = false;
@@ -626,13 +631,14 @@ test('readPemFileDraft rejeita arquivo vazio ou acima de 64 KiB sem invocar file
   assert.deepEqual(failedReadDraft, { name: 'erro-leitura.pem', sizeBytes: 128, pem: '' });
 
   // formatRepresentationError trata Error, strings e valores não-Error sem acesso inseguro.
+  assert.equal(REPRESENTATION_UNKNOWN_ERROR, REPRESENTATION_ERROR_FALLBACK);
   assert.equal(formatRepresentationError(new Error('  Falha no servidor  ')), 'Falha no servidor');
-  assert.equal(formatRepresentationError(new Error('   ')), REPRESENTATION_UNKNOWN_ERROR);
+  assert.equal(formatRepresentationError(new Error('   ')), REPRESENTATION_ERROR_FALLBACK);
   assert.equal(formatRepresentationError('Erro textual'), 'Erro textual');
-  assert.equal(formatRepresentationError('   '), REPRESENTATION_UNKNOWN_ERROR);
-  assert.equal(formatRepresentationError(null), REPRESENTATION_UNKNOWN_ERROR);
-  assert.equal(formatRepresentationError(undefined), REPRESENTATION_UNKNOWN_ERROR);
-  assert.equal(formatRepresentationError({ code: 500 }), REPRESENTATION_UNKNOWN_ERROR);
+  assert.equal(formatRepresentationError('   '), REPRESENTATION_ERROR_FALLBACK);
+  assert.equal(formatRepresentationError(null), REPRESENTATION_ERROR_FALLBACK);
+  assert.equal(formatRepresentationError(undefined), REPRESENTATION_ERROR_FALLBACK);
+  assert.equal(formatRepresentationError({ code: 500 }), REPRESENTATION_ERROR_FALLBACK);
 
   // Verificação de consumidor em enterprise-representation.tsx.
   const representationSource = readFileSync(
@@ -663,6 +669,11 @@ test('readPemFileDraft rejeita arquivo vazio ou acima de 64 KiB sem invocar file
     representationSource,
     /setError\(formatRepresentationError\(failure\)\)/,
     'enterprise-representation.tsx deve formatar erros no catch via formatRepresentationError(failure)',
+  );
+  assert.doesNotMatch(
+    representationSource,
+    /intermediateFiles\.map\(readPemFileDraft\)/,
+    'intermediateFiles.map não deve passar o índice do array como maxBytes para readPemFileDraft',
   );
 
   const recordStart = representationSource.indexOf('async function record()');
