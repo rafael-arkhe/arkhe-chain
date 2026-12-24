@@ -147,14 +147,11 @@ export function parseCliArgs(argv = [], cwd = process.cwd()) {
   };
 }
 
-const APP_ROOT = path.resolve(__dirname, '..');
-const REPORT_PATH = path.join(APP_ROOT, 'xss_audit_report.yaml');
-const DEFAULT_E2E_EVIDENCE_PATH = path.join(APP_ROOT, 'test-results', 'trusted-types-evidence.json');
-const DEFAULT_TELEMETRY_PATH = path.join(APP_ROOT, 'test-results', 'trusted-types-telemetry-7d.json');
 const DEFAULT_EVIDENCE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
-function readRecentPlaywrightEvidence() {
-  const evidencePath = process.env.ARKHE_TT_EVIDENCE_PATH || DEFAULT_E2E_EVIDENCE_PATH;
+function readRecentPlaywrightEvidence(profile, appRoot) {
+  const defaultEvidencePath = path.join(appRoot, profile.evidenceRelPath);
+  const evidencePath = process.env.ARKHE_TT_EVIDENCE_PATH || defaultEvidencePath;
   const maxAgeMs = Number(process.env.ARKHE_TT_EVIDENCE_MAX_AGE_MS || DEFAULT_EVIDENCE_MAX_AGE_MS);
   if (!fs.existsSync(evidencePath)) {
     return {
@@ -164,12 +161,12 @@ function readRecentPlaywrightEvidence() {
       withoutTt: 0,
       hydrationViolations: null,
       reason: 'no_playwright_artifact',
-      path: rel(evidencePath),
+      path: rel(evidencePath, appRoot),
     };
   }
   try {
     const raw = JSON.parse(fs.readFileSync(evidencePath, 'utf8'));
-    if (raw?.schema !== 'arkhe-intra/trusted-types-e2e/v1') {
+    if (raw?.schema !== profile.e2eSchema) {
       return {
         present: true,
         fresh: false,
@@ -177,7 +174,18 @@ function readRecentPlaywrightEvidence() {
         withoutTt: 0,
         hydrationViolations: null,
         reason: 'invalid_schema',
-        path: rel(evidencePath),
+        path: rel(evidencePath, appRoot),
+      };
+    }
+    if (typeof raw?.app === 'string' && raw.app.trim() && raw.app.trim() !== profile.appScope) {
+      return {
+        present: true,
+        fresh: false,
+        mechanismPresent: false,
+        withoutTt: 0,
+        hydrationViolations: null,
+        reason: 'mismatched_app_scope',
+        path: rel(evidencePath, appRoot),
       };
     }
     const ts = Date.parse(String(raw.timestamp || ''));
@@ -201,7 +209,7 @@ function readRecentPlaywrightEvidence() {
       withoutTt: Number.isFinite(withoutTt) && withoutTt >= 0 ? withoutTt : 0,
       hydrationViolations: Number.isFinite(hydrationViolations) ? hydrationViolations : null,
       reason: probeOk ? 'verified_playwright_e2e' : (!fresh ? 'stale_playwright_artifact' : 'probe_failed'),
-      path: rel(evidencePath),
+      path: rel(evidencePath, appRoot),
     };
   } catch {
     return {
@@ -211,14 +219,28 @@ function readRecentPlaywrightEvidence() {
       withoutTt: 0,
       hydrationViolations: null,
       reason: 'unreadable_playwright_artifact',
-      path: rel(evidencePath),
+      path: rel(evidencePath, appRoot),
     };
   }
 }
 
-export function validateTelemetry7dPayload(raw) {
+export function validateTelemetry7dPayload(raw, options = {}) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return { valid: false, reason: 'telemetry_not_object' };
+  }
+  if (
+    options.expectedSchema &&
+    typeof raw.schema === 'string' &&
+    raw.schema.trim() !== options.expectedSchema
+  ) {
+    return { valid: false, reason: 'invalid_telemetry_schema' };
+  }
+  if (
+    options.expectedAppScope &&
+    typeof raw.app_scope === 'string' &&
+    raw.app_scope.trim() !== options.expectedAppScope
+  ) {
+    return { valid: false, reason: 'mismatched_app_scope' };
   }
   const windowDays = raw.window_days;
   const violationsLegitimate = raw.violations_legitimate;
@@ -263,6 +285,8 @@ export function validateTelemetry7dPayload(raw) {
  * Exporta a telemetria persistida de 7 dias particionada por appScope/originFilter.
  * @param {{
  *   dataDir?: string;
+ *   appDir?: string;
+ *   appRoot?: string;
  *   outputPath?: string;
  *   now?: number;
  *   windowDays?: number;
@@ -272,13 +296,14 @@ export function validateTelemetry7dPayload(raw) {
  * }} [options]
  */
 export function exportTelemetry7d(options = {}) {
+  const requestedScope = options.appScope === undefined ? DEFAULT_APP_SCOPE : options.appScope;
+  const profile = resolveAppProfile(requestedScope);
+  const appRoot = options.appDir ?? options.appRoot ?? profile.defaultAppDir;
+  const defaultTelemetryPath = path.join(appRoot, profile.telemetryRelPath);
   const dataDir = options.dataDir ?? process.env.ARKHE_INTRA_DATA_DIR;
   const outputPath =
-    options.outputPath ?? process.env.ARKHE_TT_TELEMETRY_PATH ?? DEFAULT_TELEMETRY_PATH;
-  const appScope =
-    typeof options.appScope === 'string' && options.appScope.trim()
-      ? options.appScope.trim()
-      : DEFAULT_APP_SCOPE;
+    options.outputPath ?? process.env.ARKHE_TT_TELEMETRY_PATH ?? defaultTelemetryPath;
+  const appScope = profile.appScope;
   const rawOrigin = options.originFilter ?? options.origin;
   const originFilter =
     typeof rawOrigin === 'string' && rawOrigin.trim() ? rawOrigin.trim() : undefined;
@@ -300,7 +325,7 @@ export function exportTelemetry7d(options = {}) {
       evaluation.observedDaysInWindow,
     );
     const payload = {
-      schema: 'arkhe-intra/trusted-types-telemetry-7d/v1',
+      schema: profile.telemetrySchema,
       source: 'csp-reports.sqlite',
       app_scope: evaluation.appScope,
       origin_filter: evaluation.originFilter,
@@ -316,7 +341,10 @@ export function exportTelemetry7d(options = {}) {
       counts: evaluation.counts,
     };
 
-    const validation = validateTelemetry7dPayload(payload);
+    const validation = validateTelemetry7dPayload(payload, {
+      expectedAppScope: profile.appScope,
+      expectedSchema: profile.telemetrySchema,
+    });
     if (!validation.valid) {
       throw new Error(`Exported telemetry failed schema validation: ${validation.reason}`);
     }
@@ -329,8 +357,9 @@ export function exportTelemetry7d(options = {}) {
   }
 }
 
-function readTelemetry7dEvidence() {
-  const telemetryPath = process.env.ARKHE_TT_TELEMETRY_PATH || DEFAULT_TELEMETRY_PATH;
+function readTelemetry7dEvidence(profile, appRoot) {
+  const defaultTelemetryPath = path.join(appRoot, profile.telemetryRelPath);
+  const telemetryPath = process.env.ARKHE_TT_TELEMETRY_PATH || defaultTelemetryPath;
   if (!fs.existsSync(telemetryPath)) {
     return {
       present: false,
@@ -341,12 +370,15 @@ function readTelemetry7dEvidence() {
       eligibleForEnforce: false,
       sourcesIndependent: [],
       reason: 'no_telemetry_artifact',
-      path: rel(telemetryPath),
+      path: rel(telemetryPath, appRoot),
     };
   }
   try {
     const raw = JSON.parse(fs.readFileSync(telemetryPath, 'utf8'));
-    const validation = validateTelemetry7dPayload(raw);
+    const validation = validateTelemetry7dPayload(raw, {
+      expectedAppScope: profile.appScope,
+      expectedSchema: profile.telemetrySchema,
+    });
     if (!validation.valid) {
       return {
         present: true,
@@ -357,7 +389,7 @@ function readTelemetry7dEvidence() {
         eligibleForEnforce: false,
         sourcesIndependent: [],
         reason: validation.reason,
-        path: rel(telemetryPath),
+        path: rel(telemetryPath, appRoot),
       };
     }
     const verified =
@@ -373,7 +405,7 @@ function readTelemetry7dEvidence() {
       eligibleForEnforce: validation.eligibleForEnforce,
       sourcesIndependent: validation.sourcesIndependent,
       reason: verified ? 'verified_telemetry_7d' : 'telemetry_not_eligible',
-      path: rel(telemetryPath),
+      path: rel(telemetryPath, appRoot),
     };
   } catch {
     return {
@@ -385,7 +417,7 @@ function readTelemetry7dEvidence() {
       eligibleForEnforce: false,
       sourcesIndependent: [],
       reason: 'unreadable_telemetry_artifact',
-      path: rel(telemetryPath),
+      path: rel(telemetryPath, appRoot),
     };
   }
 }
@@ -415,13 +447,13 @@ function walk(dir, exts, out = []) {
   return out;
 }
 
-function rel(file, baseRoot = APP_ROOT) {
+function rel(file, baseRoot = SUPPORTED_APP_PROFILES[DEFAULT_APP_SCOPE].defaultAppDir) {
   return path.relative(baseRoot, file).replace(/\\/g, '/');
 }
 
-function gitCommit() {
+function gitCommit(cwd = SUPPORTED_APP_PROFILES[DEFAULT_APP_SCOPE].defaultAppDir) {
   try {
-    return execSync('git rev-parse --short HEAD', { cwd: APP_ROOT, encoding: 'utf8' }).trim();
+    return execSync('git rev-parse --short HEAD', { cwd, encoding: 'utf8' }).trim();
   } catch {
     return 'unknown';
   }
@@ -570,18 +602,45 @@ export function scanSourceText(text, file = '<synthetic>') {
  * @param {string} nextConfig
  * @param {string} [file]
  * @param {string} [middlewareSrc]
+ * @param {{ requiredTrustedTypesPolicies?: readonly string[] }} [options]
  */
-export function auditSecurityHeaders(nextConfig, file = 'next.config.mjs', middlewareSrc = '') {
+export function auditSecurityHeaders(nextConfig, file = 'next.config.mjs', middlewareSrc = '', options = {}) {
   const violations = [];
+  const requiredPolicies =
+    options.requiredTrustedTypesPolicies ??
+    SUPPORTED_APP_PROFILES[DEFAULT_APP_SCOPE].requiredTrustedTypesPolicies;
   const extractHeaderValue = (name) => {
     const m = nextConfig.match(new RegExp(`key:\\s*['"]${name}['"][\\s\\S]*?value:\\s*(?:\`([^\`]+)\`|"([^"]+)"|'([^']+)')`));
     return m ? (m[1] ?? m[2] ?? m[3] ?? '') : '';
   };
 
+  let middlewareReportOnlyCsp = '';
+  let middlewareEnforceSrc = middlewareSrc;
+  if (middlewareSrc) {
+    const constRoMatch = middlewareSrc.match(
+      /\bTRUSTED_TYPES_REPORT_ONLY\s*=\s*(?:`([^`]+)`|"([^"]+)"|'([^']+)')/,
+    );
+    if (constRoMatch) {
+      middlewareReportOnlyCsp = constRoMatch[1] ?? constRoMatch[2] ?? constRoMatch[3] ?? '';
+      middlewareEnforceSrc = middlewareEnforceSrc.replace(constRoMatch[0], '');
+    }
+    const inlineRoMatch = middlewareSrc.match(
+      /headers\.set\s*\(\s*['"]Content-Security-Policy-Report-Only['"]\s*,\s*(?:`([^`]+)`|"([^"]+)"|'([^']+)')\s*\)/,
+    );
+    if (inlineRoMatch) {
+      const inlineVal = inlineRoMatch[1] ?? inlineRoMatch[2] ?? inlineRoMatch[3] ?? '';
+      middlewareReportOnlyCsp = [middlewareReportOnlyCsp, inlineVal].filter(Boolean).join('; ');
+      middlewareEnforceSrc = middlewareEnforceSrc.replace(inlineRoMatch[0], '');
+    }
+  }
+
   const nextConfigEnforceCsp = extractHeaderValue('Content-Security-Policy');
   const hasMiddlewareCsp = Boolean(middlewareSrc) && /headers\.set\s*\(\s*['"]Content-Security-Policy['"]/.test(middlewareSrc);
-  const enforceCsp = [nextConfigEnforceCsp, hasMiddlewareCsp ? middlewareSrc : ''].filter(Boolean).join('; ');
-  const reportOnlyCsp = extractHeaderValue('Content-Security-Policy-Report-Only');
+  const enforceCsp = [nextConfigEnforceCsp, hasMiddlewareCsp ? middlewareEnforceSrc : ''].filter(Boolean).join('; ');
+  const reportOnlyCsp = [
+    extractHeaderValue('Content-Security-Policy-Report-Only'),
+    middlewareReportOnlyCsp,
+  ].filter(Boolean).join('; ');
   const xContentTypeOptions = extractHeaderValue('X-Content-Type-Options');
   const allCsp = `${enforceCsp}; ${reportOnlyCsp}`;
 
@@ -601,9 +660,7 @@ export function auditSecurityHeaders(nextConfig, file = 'next.config.mjs', middl
   const sharedNonce = /script-src[^;]*'nonce-([^']+)'[\s\S]*?style-src[^;]*'nonce-\1'/i.test(enforceCsp);
   const ttMatch = allCsp.match(/trusted-types\s+([^;'"`]+)/i);
   const ttPolicies = ttMatch ? ttMatch[1].trim().split(/\s+/) : [];
-  const hasNextjsPolicy = ttPolicies.includes('nextjs');
-  const hasBundlerPolicy = ttPolicies.includes('nextjs#bundler');
-  const hasAppHtmlPolicy = ttPolicies.includes('app-html');
+  const hasAllRequiredPolicies = requiredPolicies.every((policy) => ttPolicies.includes(policy));
   const hasDefaultPolicy = ttPolicies.includes('default');
   const policiesCount = (enforceCsp ? 1 : 0) + (reportOnlyCsp ? 1 : 0);
 
@@ -644,7 +701,7 @@ export function auditSecurityHeaders(nextConfig, file = 'next.config.mjs', middl
   if (sharedNonce) {
     violations.push({ gate: 'G4', code: 'REJECTED_SHARED_NONCE_HIJACK', file, match: 'same nonce shared between script-src and style-src' });
   }
-  if (!hasNextjsPolicy || !hasBundlerPolicy || !hasAppHtmlPolicy) {
+  if (!hasAllRequiredPolicies) {
     violations.push({ gate: 'G2', code: 'REJECTED_MISSING_FRAMEWORK_POLICY', file, match: `policies=${ttPolicies.join(',')}` });
   }
   if (hasDefaultPolicy) {
@@ -677,6 +734,8 @@ export function auditSecurityHeaders(nextConfig, file = 'next.config.mjs', middl
 /**
  * Executa o portão XSS-Gate em modo fail-closed.
  * @param {{
+ *   appScope?: string;
+ *   appDir?: string;
  *   appRoot?: string;
  *   reportPath?: string;
  *   reportOnly?: boolean;
@@ -684,8 +743,10 @@ export function auditSecurityHeaders(nextConfig, file = 'next.config.mjs', middl
  * }} [options]
  */
 export function run(options = {}) {
-  const appRoot = options.appRoot ?? APP_ROOT;
-  const reportPath = options.reportPath ?? (options.appRoot ? path.join(appRoot, 'xss_audit_report.yaml') : REPORT_PATH);
+  const requestedScope = options.appScope === undefined ? DEFAULT_APP_SCOPE : options.appScope;
+  const profile = resolveAppProfile(requestedScope);
+  const appRoot = options.appDir ?? options.appRoot ?? profile.defaultAppDir;
+  const reportPath = options.reportPath ?? path.join(appRoot, profile.reportFile);
   const reportOnly = options.reportOnly ?? REPORT_ONLY;
   const exitOnFail = options.exitOnFail ?? true;
   const violations = [];
@@ -747,7 +808,9 @@ export function run(options = {}) {
   const middlewarePath = path.join(appRoot, 'middleware.ts');
   const middlewareSrc = fs.existsSync(middlewarePath) ? fs.readFileSync(middlewarePath, 'utf8') : '';
   const cspSourceText = `${nextConfig}\n${middlewareSrc}`;
-  const hdr = auditSecurityHeaders(nextConfig, 'next.config.mjs', middlewareSrc);
+  const hdr = auditSecurityHeaders(nextConfig, 'next.config.mjs', middlewareSrc, {
+    requiredTrustedTypesPolicies: profile.requiredTrustedTypesPolicies,
+  });
   violations.push(...hdr.violations);
 
   // G6: canary discipline + encoder contract self-test (no false live claim)
@@ -784,8 +847,8 @@ export function run(options = {}) {
   }
 
   // G15-G18: live Playwright E2E isolated-worlds & hydration evidence + 3-source promotion contract
-  const e2eEvidence = readRecentPlaywrightEvidence();
-  const telemetry7d = readTelemetry7dEvidence();
+  const e2eEvidence = readRecentPlaywrightEvidence(profile, appRoot);
+  const telemetry7d = readTelemetry7dEvidence(profile, appRoot);
   let hasG15Violation = false;
   if (e2eEvidence.present && e2eEvidence.fresh && e2eEvidence.withoutTt > 0) {
     hasG15Violation = true;
@@ -899,7 +962,8 @@ export function run(options = {}) {
 
   const yaml = [
     'xss_audit:',
-    `  commit: "${gitCommit()}"`,
+    `  app_scope: "${profile.appScope}"`,
+    `  commit: "${gitCommit(appRoot)}"`,
     '  gate_version: "1.0"',
     '  gate_mode: "ratchet"',
     '  framework:',
@@ -986,33 +1050,29 @@ export function run(options = {}) {
   return { verdict, violations, yaml, filesScanned: srcFiles.length };
 }
 
-function parseCliOption(argv, flag) {
-  const idx = argv.indexOf(flag);
-  if (idx === -1 || idx + 1 >= argv.length) return undefined;
-  return argv[idx + 1];
-}
-
 if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
-  if (flags.has('--export-telemetry')) {
-    const dataDir = parseCliOption(args, '--data-dir');
-    const outputPath = parseCliOption(args, '--out');
-    const appScope = parseCliOption(args, '--app-scope');
-    const origin = parseCliOption(args, '--origin');
-    const nowRaw = parseCliOption(args, '--now');
-    const now = nowRaw !== undefined ? Number(nowRaw) : undefined;
-    if (nowRaw !== undefined && !Number.isFinite(now)) {
-      console.error(`Invalid --now value: ${nowRaw}`);
-      process.exit(1);
-    }
+  let cli;
+  try {
+    cli = parseCliArgs(args, process.cwd());
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  }
+  if (cli.mode === 'export-telemetry') {
     const { payload } = exportTelemetry7d({
-      dataDir,
-      outputPath,
-      now,
-      appScope,
-      originFilter: origin,
+      dataDir: cli.dataDir,
+      appDir: cli.appDir,
+      outputPath: cli.outputPath,
+      now: cli.now,
+      appScope: cli.appScope,
+      originFilter: cli.origin,
     });
     console.log(JSON.stringify(payload, null, 2));
   } else {
-    run();
+    run({
+      appScope: cli.appScope,
+      appDir: cli.appDir,
+      reportOnly: cli.reportOnly,
+    });
   }
 }

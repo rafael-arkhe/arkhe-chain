@@ -64,14 +64,48 @@ jobs:
       lint_command: pnpm --filter @arkhe/preflight-ui lint && pnpm --filter @arkhe/preflight-ui test:api
 
   enterprise-typecheck:
-    name: TypeScript Typecheck (apps/arkhe-enterprise)
-    uses: rafael-arkhe/arkhe/.github/workflows/reusable-js-lint.yml@fff611cdf6c7f5e2965a68fd5ed4ed4322de4113 # main
-    with:
-      working_directory: .
-      package_manager: pnpm
-      node_version: "24"
-      install_command: pnpm install --frozen-lockfile --filter @arkhe/enterprise...
-      typecheck_command: pnpm --filter @arkhe/enterprise typecheck && pnpm --filter @arkhe/enterprise test
+    name: TypeScript Typecheck & XSS-Gate (apps/arkhe-enterprise)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 11.25.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: pnpm
+      - name: Install locked dependencies for @arkhe/enterprise
+        run: pnpm install --frozen-lockfile --filter @arkhe/enterprise... --filter @arkhe/intra...
+      - name: Run TypeScript typecheck and unit tests (@arkhe/enterprise)
+        run: pnpm --filter @arkhe/enterprise typecheck && pnpm --filter @arkhe/enterprise test
+      - name: Build workspace prerequisites and @arkhe/enterprise
+        run: |
+          pnpm --filter @arkhe/tokens build
+          pnpm --filter @arkhe/i18n-pt-br build
+          pnpm --filter @arkhe/enterprise build
+      - name: Install Playwright Chromium (@arkhe/enterprise)
+        run: pnpm --filter @arkhe/enterprise exec playwright install --with-deps chromium
+      - name: Run Trusted Types E2E evidence probe (Chromium)
+        run: pnpm --filter @arkhe/enterprise exec playwright test --project=chromium e2e/trusted-types.spec.ts
+      - name: Export persisted CSP 7d telemetry artifact (@arkhe/enterprise)
+        run: node apps/arkhe-intra/scripts/xss-gate.mjs --export-telemetry --app-scope arkhe-enterprise
+      - name: Run XSS-Gate v1.0 (fail-closed)
+        run: pnpm --filter @arkhe/enterprise run xss:gate
+      - name: Upload xss_audit_report.yaml (@arkhe/enterprise)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: arkhe-enterprise-xss-audit-report
+          path: |
+            apps/arkhe-enterprise/xss_audit_report.yaml
+            apps/arkhe-enterprise/test-results/trusted-types-evidence.json
+            apps/arkhe-enterprise/test-results/trusted-types-telemetry-7d.json
+          if-no-files-found: error
+          retention-days: 14
 
   enterprise-a11y:
     name: Accessibility Axe WCAG 2.2 AA (apps/arkhe-enterprise)
@@ -101,14 +135,48 @@ jobs:
         run: pnpm --filter @arkhe/enterprise run test:a11y
 
   govtech-typecheck:
-    name: TypeScript Typecheck (apps/arkhe-govtech)
-    uses: rafael-arkhe/arkhe/.github/workflows/reusable-js-lint.yml@fff611cdf6c7f5e2965a68fd5ed4ed4322de4113 # main
-    with:
-      working_directory: .
-      package_manager: pnpm
-      node_version: "24"
-      install_command: pnpm install --frozen-lockfile --filter @arkhe/govtech...
-      typecheck_command: pnpm --filter @arkhe/govtech typecheck && pnpm --filter @arkhe/govtech test
+    name: TypeScript Typecheck & XSS-Gate (apps/arkhe-govtech)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 11.25.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: pnpm
+      - name: Install locked dependencies for @arkhe/govtech
+        run: pnpm install --frozen-lockfile --filter @arkhe/govtech... --filter @arkhe/intra...
+      - name: Run TypeScript typecheck and unit tests (@arkhe/govtech)
+        run: pnpm --filter @arkhe/govtech typecheck && pnpm --filter @arkhe/govtech test
+      - name: Build workspace prerequisites and @arkhe/govtech
+        run: |
+          pnpm --filter @arkhe/tokens build
+          pnpm --filter @arkhe/i18n-pt-br build
+          pnpm --filter @arkhe/govtech build
+      - name: Install Playwright Chromium (@arkhe/govtech)
+        run: pnpm --filter @arkhe/govtech exec playwright install --with-deps chromium
+      - name: Run Trusted Types E2E evidence probe (Chromium)
+        run: pnpm --filter @arkhe/govtech exec playwright test --project=chromium e2e/trusted-types.spec.mjs
+      - name: Export persisted CSP 7d telemetry artifact (@arkhe/govtech)
+        run: node apps/arkhe-intra/scripts/xss-gate.mjs --export-telemetry --app-scope arkhe-govtech
+      - name: Run XSS-Gate v1.0 (fail-closed)
+        run: pnpm --filter @arkhe/govtech run xss:gate
+      - name: Upload xss_audit_report.yaml (@arkhe/govtech)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: arkhe-govtech-xss-audit-report
+          path: |
+            apps/arkhe-govtech/xss_audit_report.yaml
+            apps/arkhe-govtech/test-results/trusted-types-evidence.json
+            apps/arkhe-govtech/test-results/trusted-types-telemetry-7d.json
+          if-no-files-found: error
+          retention-days: 14
 
   intra-typecheck:
     name: TypeScript Typecheck & XSS-Gate (apps/arkhe-intra)
