@@ -1,7 +1,7 @@
 //! Clientes JSON-RPC com consenso de quórum de finalidade para Bitcoin, Ethereum e Solana.
 
 use crate::witness::{
-    build_hardened_http_client, read_response_body_bounded, validate_upstream_endpoint,
+    build_hardened_http_client, read_http_body_bounded, validate_egress_endpoint,
     MAX_WITNESS_RESPONSE_BYTES,
 };
 use crate::GatewayError;
@@ -31,23 +31,14 @@ impl RpcQuorumConfig {
             ));
         }
         for endpoint in &self.endpoints {
-            validate_upstream_endpoint(endpoint, "RPC", GatewayError::RpcQuorum)?;
+            validate_egress_endpoint(endpoint, "endpoint RPC").map_err(GatewayError::RpcQuorum)?;
         }
         Ok(())
     }
 
     fn http_client(&self) -> Result<reqwest::Client, GatewayError> {
-        build_hardened_http_client(
-            Duration::from_millis(self.timeout_ms.max(500)),
-            GatewayError::RpcQuorum,
-        )
-    }
-
-    fn health_http_client(&self) -> Result<reqwest::Client, GatewayError> {
-        build_hardened_http_client(
-            Duration::from_millis(self.timeout_ms.clamp(250, 1500)),
-            GatewayError::RpcQuorum,
-        )
+        build_hardened_http_client(Duration::from_millis(self.timeout_ms.max(500)))
+            .map_err(GatewayError::RpcQuorum)
     }
 
     /// Verifica em paralelo se pelo menos `min_agreement` endpoints RPC estão alcançáveis.
@@ -55,7 +46,9 @@ impl RpcQuorumConfig {
         if self.validate().is_err() {
             return false;
         }
-        let Ok(client) = self.health_http_client() else {
+        let Ok(client) =
+            build_hardened_http_client(Duration::from_millis(self.timeout_ms.clamp(250, 1500)))
+        else {
             return false;
         };
         let mut set = tokio::task::JoinSet::new();
@@ -83,7 +76,9 @@ impl RpcQuorumConfig {
         if self.validate().is_err() {
             return false;
         }
-        let Ok(client) = self.health_http_client() else {
+        let Ok(client) =
+            build_hardened_http_client(Duration::from_millis(self.timeout_ms.clamp(250, 1500)))
+        else {
             return false;
         };
         let mut set = tokio::task::JoinSet::new();
@@ -122,13 +117,15 @@ async fn json_rpc_call(
     method: &str,
     params: Value,
 ) -> Result<Value, GatewayError> {
+    let endpoint =
+        validate_egress_endpoint(endpoint, "endpoint RPC").map_err(GatewayError::RpcQuorum)?;
     let payload = json!({
         "jsonrpc": "2.0",
         "id": 1,
         "method": method,
         "params": params,
     });
-    let req = client.post(endpoint).json(&payload);
+    let req = client.post(&endpoint).json(&payload);
     let resp = arkhe_telemetry::apply_w3c_trace_headers(
         req,
         |_, _| false,
@@ -143,13 +140,9 @@ async fn json_rpc_call(
             resp.status()
         )));
     }
-    let raw = read_response_body_bounded(
-        resp,
-        MAX_WITNESS_RESPONSE_BYTES,
-        "RPC",
-        GatewayError::RpcQuorum,
-    )
-    .await?;
+    let raw = read_http_body_bounded(resp, MAX_WITNESS_RESPONSE_BYTES, "resposta RPC")
+        .await
+        .map_err(GatewayError::RpcQuorum)?;
     let body: Value = serde_json::from_slice(&raw)
         .map_err(|e| GatewayError::RpcQuorum(format!("JSON inválido em {endpoint}: {e}")))?;
     if let Some(err) = body.get("error").filter(|v| !v.is_null()) {

@@ -38,6 +38,10 @@ from arkhe_runtime.agi_eval_protocol import (
     load_asm_benchmark_suite,
 )
 from arkhe_runtime.embodiment import SimulatedBody
+from arkhe_runtime.experiment_contract import (
+    jcs_canonical_bytes,
+    sha256_jcs_canonical,
+)
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
 from arkhe_runtime.wormgraph_client import LocalActionGateClient
 
@@ -378,6 +382,79 @@ def test_asm_b7_budget_determinism() -> None:
         {"a": 1, "b": nfd_text}
     )
     assert asm_jcs_sha256_hex({"k": nfc_text}) == asm_jcs_sha256_hex({"k": nfd_text})
+
+
+def test_asm_jcs_canonical_bytes_matches_f01_experiment_contract() -> None:
+    """Valida paridade estrita F0.1/RFC 8785 entre `asm_jcs_*` e `experiment_contract`."""
+    # 1. Colisão NFC falha fechado (nunca sobrescreve silenciosamente).
+    nfc_collision_payload = {"\u00e9": 1, "e\u0301": 2}
+    with pytest.raises(AgiEvalProtocolError) as exc_info:
+        asm_jcs_canonical_bytes(nfc_collision_payload)
+    assert exc_info.value.reason == "jcs_nfc_key_collision"
+    assert exc_info.value.invariant == "F0-I03"
+
+    with pytest.raises(AgiEvalProtocolError) as sha_exc_info:
+        asm_jcs_sha256_hex(nfc_collision_payload)
+    assert sha_exc_info.value.reason == "jcs_nfc_key_collision"
+    assert sha_exc_info.value.invariant == "F0-I03"
+
+    # Consumidor real (`AsmEvidenceBundle.canonical_jcs_bytes`) também falha fechado em colisão NFC.
+    sample_check = AsmBehaviorCheckResult(
+        behavior_id=AsmBehaviorId.B7_BUDGET_DETERMINISM,
+        passed=True,
+        summary="Colisão NFC na evidência deve falhar fechado.",
+        evidence=nfc_collision_payload,
+        working_memory_digest="a" * 64,
+        candidate_act_receipt_digests=("b" * 64,),
+    )
+    bundle_with_collision = AsmEvidenceBundle(
+        benchmark_id="asm_b4_deterministic_budget",
+        suite_version="1.0.0",
+        seed=7,
+        budget_capacity=4,
+        behavior_results=(sample_check,),
+        working_memory_digest="a" * 64,
+        cycle_actions=("MAINTAIN_COURSE",),
+        candidate_act_receipt_digests=("b" * 64,),
+    )
+    with pytest.raises(AgiEvalProtocolError) as bundle_exc:
+        bundle_with_collision.canonical_jcs_bytes()
+    assert bundle_exc.value.reason == "jcs_nfc_key_collision"
+
+    # 2. Ordenação por unidades de código UTF-16-BE (RFC 8785 §3.2.3): U+1F600 (0xD83D) < U+E000.
+    utf16_payload = {"\ue000": 1, "\U0001f600": 2}
+    expected_utf16 = jcs_canonical_bytes(utf16_payload)
+    assert asm_jcs_canonical_bytes(utf16_payload) == expected_utf16
+    assert asm_jcs_sha256_hex(utf16_payload) == sha256_jcs_canonical(utf16_payload)
+
+    # 3. Normalização RFC 8785 de -0.0 para 0 sem truncamento arbitrário de precisão.
+    float_payload = {"z": -0.0, "p": 0.1234567}
+    expected_float = jcs_canonical_bytes(float_payload)
+    assert expected_float == b'{"p":0.1234567,"z":0}'
+    assert asm_jcs_canonical_bytes(float_payload) == expected_float
+    assert asm_jcs_sha256_hex(float_payload) == sha256_jcs_canonical(float_payload)
+
+    # 4. Adaptador de Enum preserva compatibilidade com `experiment_contract`.
+    enum_payload = {
+        "behavior": AsmBehaviorId.B1_UNCERTAINTY_RETENTION,
+        "status": AsmItemStatus.ACTIVE,
+        "risk": AsmRiskLevel.HIGH,
+    }
+    plain_enum_payload = {
+        "behavior": "B1_uncertainty_retention",
+        "status": "ACTIVE",
+        "risk": 2,
+    }
+    assert asm_jcs_canonical_bytes(enum_payload) == jcs_canonical_bytes(plain_enum_payload)
+    assert asm_jcs_sha256_hex(enum_payload) == sha256_jcs_canonical(plain_enum_payload)
+
+    # 5. Rejeição fail-closed preservando contrato de exceção `AgiEvalProtocolError`.
+    with pytest.raises(AgiEvalProtocolError):
+        asm_jcs_canonical_bytes({"bad_float": float("nan")})
+    with pytest.raises(AgiEvalProtocolError):
+        asm_jcs_canonical_bytes({1: "non_string_key"})
+    with pytest.raises(AgiEvalProtocolError):
+        asm_jcs_canonical_bytes({"unsupported": object()})
 
 
 def test_asm_suite_produces_valid_claim_registry_bundle() -> None:

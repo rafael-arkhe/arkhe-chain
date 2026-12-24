@@ -102,88 +102,77 @@ fn is_forbidden_witness_host(host: &str) -> bool {
     }
 }
 
-/// Valida o endpoint HTTP de um upstream contra SSRF: rejeita `userinfo`,
+/// Valida um endpoint HTTP de egresso contra SSRF: rejeita `userinfo`,
 /// endereços link-local (`169.254.0.0/16`, `fe80::/10`), endpoints de metadados
 /// (`metadata.google.internal`, `fd00:ec2::254`) e `http://` não-loopback.
-pub(crate) fn validate_upstream_endpoint(
-    raw: &str,
-    label: &str,
-    map_err: impl Fn(String) -> GatewayError,
-) -> Result<String, GatewayError> {
+pub(crate) fn validate_egress_endpoint(raw: &str, label: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(map_err(format!("endpoint de {label} vazio")));
+        return Err(format!("{label} vazio"));
     }
-    let parsed = reqwest::Url::parse(trimmed)
-        .map_err(|e| map_err(format!("endpoint de {label} inválido: {e}")))?;
+    let parsed = reqwest::Url::parse(trimmed).map_err(|e| format!("{label} inválido: {e}"))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(map_err(format!(
-            "endpoint de {label} não pode conter credenciais userinfo"
-        )));
+        return Err(format!("{label} não pode conter credenciais userinfo"));
     }
     let scheme = parsed.scheme();
     if scheme != "https" && scheme != "http" {
-        return Err(map_err(format!(
-            "endpoint de {label} deve usar esquema https ou http (loopback)"
-        )));
+        return Err(format!(
+            "{label} deve usar esquema https ou http (loopback)"
+        ));
     }
     let host = parsed
         .host_str()
-        .ok_or_else(|| map_err(format!("endpoint de {label} deve incluir host válido")))?;
+        .ok_or_else(|| format!("{label} deve incluir host válido"))?;
     if is_forbidden_witness_host(host) {
-        return Err(map_err(format!(
-            "endpoint de {label} bloqueado por proteção anti-SSRF (host proibido)"
-        )));
+        return Err(format!(
+            "{label} bloqueado por proteção anti-SSRF (host proibido)"
+        ));
     }
     if scheme == "http" && !is_loopback_host(host) {
-        return Err(map_err(format!(
-            "endpoint de {label} com http em texto claro só é permitido em loopback"
-        )));
+        return Err(format!(
+            "{label} com http em texto claro só é permitido em loopback"
+        ));
     }
     Ok(parsed.to_string())
 }
 
 /// Constrói um `reqwest::Client` endurecido com `Policy::none()`, `connect_timeout`
-/// explícito e `timeout` total.
-pub(crate) fn build_hardened_http_client(
-    timeout: Duration,
-    map_err: impl FnOnce(String) -> GatewayError,
-) -> Result<reqwest::Client, GatewayError> {
+/// limitado e `timeout` total explícito.
+pub(crate) fn build_hardened_http_client(timeout: Duration) -> Result<reqwest::Client, String> {
     let connect_timeout = DEFAULT_WITNESS_CONNECT_TIMEOUT.min(timeout);
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(connect_timeout)
         .timeout(timeout)
         .build()
-        .map_err(|e| map_err(format!("erro cliente HTTP: {e}")))
+        .map_err(|e| format!("erro cliente HTTP: {e}"))
 }
 
-/// Lê o corpo de uma resposta HTTP respeitando o teto `max_bytes` tanto via
-/// `Content-Length` quanto por streaming incremental de chunks.
-pub(crate) async fn read_response_body_bounded(
+/// Lê o corpo de uma resposta HTTP respeitando o teto máximo `max_bytes`
+/// tanto por `Content-Length` quanto por acumulação de chunks.
+pub(crate) async fn read_http_body_bounded(
     mut resp: reqwest::Response,
     max_bytes: usize,
     label: &str,
-    map_err: impl Fn(String) -> GatewayError,
-) -> Result<Vec<u8>, GatewayError> {
+) -> Result<Vec<u8>, String> {
     if let Some(len) = resp.content_length() {
         if len > max_bytes as u64 {
-            return Err(map_err(format!(
-                "resposta de {label} excedeu o limite de 2 MiB ({len} bytes > {max_bytes})"
-            )));
+            return Err(format!(
+                "{label} excedeu o limite de 2 MiB ({len} bytes > {max_bytes})"
+            ));
         }
     }
     let mut body = Vec::new();
     while let Some(chunk) = resp
         .chunk()
         .await
-        .map_err(|e| map_err(format!("erro ao ler corpo de {label}: {e}")))?
+        .map_err(|e| format!("erro ao ler corpo ({label}): {e}"))?
     {
         let next_len = body.len().saturating_add(chunk.len());
         if next_len > max_bytes {
-            return Err(map_err(format!(
-                "resposta de {label} excedeu o limite de 2 MiB ({next_len} bytes > {max_bytes})"
-            )));
+            return Err(format!(
+                "{label} excedeu o limite de 2 MiB ({next_len} bytes > {max_bytes})"
+            ));
         }
         body.extend_from_slice(&chunk);
     }
@@ -194,14 +183,16 @@ pub(crate) async fn read_response_body_bounded(
 /// endereços link-local (`169.254.0.0/16`, `fe80::/10`), endpoints de metadados
 /// (`metadata.google.internal`, `fd00:ec2::254`) e `http://` não-loopback.
 pub fn validate_witness_endpoint(raw: &str) -> Result<String, GatewayError> {
-    validate_upstream_endpoint(raw, "testemunha", GatewayError::WitnessQuorum)
+    validate_egress_endpoint(raw, "endpoint de testemunha").map_err(GatewayError::WitnessQuorum)
 }
 
 async fn read_witness_body_bounded(
     resp: reqwest::Response,
     max_bytes: usize,
 ) -> Result<Vec<u8>, GatewayError> {
-    read_response_body_bounded(resp, max_bytes, "testemunha", GatewayError::WitnessQuorum).await
+    read_http_body_bounded(resp, max_bytes, "resposta da testemunha")
+        .await
+        .map_err(GatewayError::WitnessQuorum)
 }
 
 /// Cliente HTTP autenticado para um serviço de testemunha em host separado.
@@ -227,7 +218,7 @@ impl HttpWitnessSigner {
         let validated_endpoint = validate_witness_endpoint(&raw_endpoint)?;
         let timeout = Duration::from_millis(timeout_ms.max(500));
         let health_timeout = Duration::from_millis(timeout_ms.clamp(250, 1_500));
-        let client = build_hardened_http_client(timeout, GatewayError::WitnessQuorum)?;
+        let client = build_hardened_http_client(timeout).map_err(GatewayError::WitnessQuorum)?;
         Ok(Self {
             endpoint: validated_endpoint,
             bearer_token: bearer_token.into(),

@@ -12,9 +12,10 @@ use sha3::{Digest, Keccak256};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Limite máximo de corpo de resposta JSON-RPC aceito de um nó EVM (2 MiB).
+/// Limite máximo de corpo de resposta JSON-RPC EVM aceito (2 MiB).
 pub const MAX_EVM_RPC_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
-const DEFAULT_EVM_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const DEFAULT_EVM_RPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const DEFAULT_EVM_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn is_loopback_host(host: &str) -> bool {
     let bare = host
@@ -82,67 +83,38 @@ fn is_forbidden_evm_host(host: &str) -> bool {
 /// Valida o endpoint JSON-RPC EVM contra SSRF: rejeita `userinfo`, endereços
 /// link-local (`169.254.0.0/16`, `fe80::/10`), endpoints de metadados
 /// (`metadata.google.internal`, `fd00:ec2::254`) e `http://` não-loopback.
-pub fn validate_evm_rpc_url(raw: &str) -> Result<String, AnchorError> {
+pub fn validate_evm_rpc_endpoint(raw: &str) -> Result<String, AnchorError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(AnchorError("EVM RPC URL cannot be empty".into()));
+        return Err(AnchorError("endpoint JSON-RPC EVM vazio".into()));
     }
     let parsed = reqwest::Url::parse(trimmed)
-        .map_err(|e| AnchorError(format!("invalid EVM RPC URL: {e}")))?;
+        .map_err(|e| AnchorError(format!("endpoint JSON-RPC EVM inválido: {e}")))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(AnchorError(
-            "EVM RPC URL must not contain userinfo credentials".into(),
+            "endpoint JSON-RPC EVM não pode conter credenciais userinfo".into(),
         ));
     }
     let scheme = parsed.scheme();
     if scheme != "https" && scheme != "http" {
         return Err(AnchorError(
-            "EVM RPC URL must use https or http (loopback)".into(),
+            "endpoint JSON-RPC EVM deve usar esquema https ou http (loopback)".into(),
         ));
     }
     let host = parsed
         .host_str()
-        .ok_or_else(|| AnchorError("EVM RPC URL must include a valid host".into()))?;
+        .ok_or_else(|| AnchorError("endpoint JSON-RPC EVM deve incluir host válido".into()))?;
     if is_forbidden_evm_host(host) {
         return Err(AnchorError(
-            "EVM RPC URL blocked by anti-SSRF protection (forbidden host)".into(),
+            "endpoint JSON-RPC EVM bloqueado por proteção anti-SSRF (host proibido)".into(),
         ));
     }
     if scheme == "http" && !is_loopback_host(host) {
         return Err(AnchorError(
-            "cleartext http EVM RPC URL is only allowed on loopback".into(),
+            "endpoint JSON-RPC EVM com http em texto claro só é permitido em loopback".into(),
         ));
     }
     Ok(parsed.to_string())
-}
-
-async fn read_evm_response_body_bounded(
-    mut resp: reqwest::Response,
-    max_bytes: usize,
-    method: &str,
-) -> Result<Vec<u8>, AnchorError> {
-    if let Some(len) = resp.content_length() {
-        if len > max_bytes as u64 {
-            return Err(AnchorError(format!(
-                "EVM JSON-RPC {method} response exceeded 2 MiB limit ({len} bytes > {max_bytes})"
-            )));
-        }
-    }
-    let mut body = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| AnchorError(format!("EVM JSON-RPC {method} read failed: {e}")))?
-    {
-        let next_len = body.len().saturating_add(chunk.len());
-        if next_len > max_bytes {
-            return Err(AnchorError(format!(
-                "EVM JSON-RPC {method} response exceeded 2 MiB limit ({next_len} bytes > {max_bytes})"
-            )));
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
 }
 
 /// Configuração do cliente JSON-RPC para `WormGraphCheckpointAnchor.sol`.
@@ -162,7 +134,7 @@ impl EvmAnchorConfig {
         contract_address_hex: &str,
     ) -> Result<Self, AnchorError> {
         let raw_rpc_url = rpc_url.into();
-        let validated_rpc_url = validate_evm_rpc_url(&raw_rpc_url)?;
+        let validated_rpc_url = validate_evm_rpc_endpoint(&raw_rpc_url)?;
         let contract_address = parse_evm_address(contract_address_hex)?;
         Ok(Self {
             rpc_url: validated_rpc_url,
@@ -231,13 +203,42 @@ pub struct JsonRpcEvmTransport {
     http: reqwest::Client,
 }
 
+async fn read_evm_rpc_body_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, AnchorError> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(AnchorError(format!(
+                "resposta JSON-RPC EVM excedeu o limite de 2 MiB ({len} bytes > {max_bytes})"
+            )));
+        }
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| AnchorError(format!("erro ao ler resposta JSON-RPC EVM: {e}")))?
+    {
+        let next_len = body.len().saturating_add(chunk.len());
+        if next_len > max_bytes {
+            return Err(AnchorError(format!(
+                "resposta JSON-RPC EVM excedeu o limite de 2 MiB ({next_len} bytes > {max_bytes})"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 impl JsonRpcEvmTransport {
     pub fn new(mut config: EvmAnchorConfig) -> Result<Self, AnchorError> {
-        config.rpc_url = validate_evm_rpc_url(&config.rpc_url)?;
+        config.rpc_url = validate_evm_rpc_endpoint(&config.rpc_url)?;
+        let connect_timeout = DEFAULT_EVM_RPC_CONNECT_TIMEOUT.min(DEFAULT_EVM_RPC_TIMEOUT);
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(DEFAULT_EVM_CONNECT_TIMEOUT)
-            .timeout(Duration::from_secs(15))
+            .connect_timeout(connect_timeout)
+            .timeout(DEFAULT_EVM_RPC_TIMEOUT)
             .build()
             .map_err(|e| AnchorError(format!("failed to build EVM HTTP client: {e}")))?;
         Ok(Self { config, http })
@@ -263,7 +264,7 @@ impl JsonRpcEvmTransport {
                 "EVM JSON-RPC {method} HTTP error {status}"
             )));
         }
-        let raw = read_evm_response_body_bounded(resp, MAX_EVM_RPC_RESPONSE_BYTES, method).await?;
+        let raw = read_evm_rpc_body_bounded(resp, MAX_EVM_RPC_RESPONSE_BYTES).await?;
         let payload: Value = serde_json::from_slice(&raw)
             .map_err(|e| AnchorError(format!("EVM JSON-RPC {method} decode failed: {e}")))?;
         if let Some(err) = payload.get("error").filter(|v| !v.is_null()) {
@@ -745,7 +746,7 @@ mod tests {
             .await
             .expect_err("resposta com Content-Length > 2 MiB deve ser rejeitada");
         assert!(
-            err_cl.0.contains("2 MiB") || err_cl.0.contains("limit"),
+            err_cl.0.contains("2 MiB") || err_cl.0.contains("limite"),
             "erro esperado de limite de 2 MiB (Content-Length), obtido: {err_cl:?}"
         );
         cl_handle.abort();
@@ -788,7 +789,7 @@ mod tests {
             .await
             .expect_err("resposta chunked > 2 MiB deve ser rejeitada");
         assert!(
-            err_chunked.0.contains("2 MiB") || err_chunked.0.contains("limit"),
+            err_chunked.0.contains("2 MiB") || err_chunked.0.contains("limite"),
             "erro esperado de limite de 2 MiB (chunked), obtido: {err_chunked:?}"
         );
         chunked_handle.abort();

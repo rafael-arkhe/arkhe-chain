@@ -1,7 +1,7 @@
 //! Provedores de prova de carimbo de tempo (RFC 3161 CMS TSA).
 
 use crate::witness::{
-    build_hardened_http_client, read_response_body_bounded, validate_upstream_endpoint,
+    build_hardened_http_client, read_http_body_bounded, validate_egress_endpoint,
     MAX_WITNESS_RESPONSE_BYTES,
 };
 use crate::GatewayError;
@@ -49,14 +49,12 @@ impl TimestampProvider for HttpRfc3161TsaProvider {
                 "certificados raiz X.509 da TSA não fixados".into(),
             ));
         }
-        let endpoint =
-            validate_upstream_endpoint(&self.endpoint, "TSA", GatewayError::TimestampProof)?;
+        let endpoint = validate_egress_endpoint(&self.endpoint, "endpoint TSA")
+            .map_err(GatewayError::TimestampProof)?;
         let req_der =
             build_timestamp_req_der(message_imprint, None).map_err(GatewayError::TimestampProof)?;
-        let client = build_hardened_http_client(
-            Duration::from_millis(self.timeout_ms.max(500)),
-            GatewayError::TimestampProof,
-        )?;
+        let client = build_hardened_http_client(Duration::from_millis(self.timeout_ms.max(500)))
+            .map_err(GatewayError::TimestampProof)?;
         let req = client
             .post(&endpoint)
             .header("content-type", "application/timestamp-query")
@@ -75,13 +73,9 @@ impl TimestampProvider for HttpRfc3161TsaProvider {
                 resp.status()
             )));
         }
-        let resp_der = read_response_body_bounded(
-            resp,
-            MAX_WITNESS_RESPONSE_BYTES,
-            "TSA",
-            GatewayError::TimestampProof,
-        )
-        .await?;
+        let resp_der = read_http_body_bounded(resp, MAX_WITNESS_RESPONSE_BYTES, "resposta TSA")
+            .await
+            .map_err(GatewayError::TimestampProof)?;
         let token_der =
             parse_timestamp_resp_der(&resp_der).map_err(GatewayError::TimestampProof)?;
         let verified =
@@ -99,15 +93,12 @@ impl TimestampProvider for HttpRfc3161TsaProvider {
         if self.pinned_root_certs_der.is_empty() {
             return false;
         }
-        let Ok(endpoint) =
-            validate_upstream_endpoint(&self.endpoint, "TSA", GatewayError::TimestampProof)
-        else {
+        let Ok(endpoint) = validate_egress_endpoint(&self.endpoint, "endpoint TSA") else {
             return false;
         };
-        let Ok(client) = build_hardened_http_client(
-            Duration::from_millis(self.timeout_ms.clamp(250, 1500)),
-            GatewayError::TimestampProof,
-        ) else {
+        let Ok(client) =
+            build_hardened_http_client(Duration::from_millis(self.timeout_ms.clamp(250, 1500)))
+        else {
             return false;
         };
         match client.head(&endpoint).send().await {
