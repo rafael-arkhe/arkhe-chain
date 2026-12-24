@@ -129,8 +129,9 @@ def test_prereg_jcs_nfc_canonicalization_and_closed_semantics_fail_closed() -> N
     """Garante disciplina canônica `UTF-8 -> NFC -> JCS` e semântica fechada (AACA-I2).
 
     Falha imediatamente se `unicodedata.normalize("NFC", ...)` for removido de
-    `jcs_canonical_bytes` (digest NFD diverge de NFC) ou se objetos não tipados /
-    placeholders passarem sem `ExperimentContractError`.
+    `jcs_canonical_bytes` (digest NFD diverge de NFC), se colisões de chave pós-NFC
+    ou surrogates UTF-16 forem aceitos, ou se objetos não tipados / placeholders
+    passarem sem `ExperimentContractError`.
     """
     doc = _load_golden_vectors()
     cross = doc["prereg_integer_utf16_cross_language"]
@@ -176,10 +177,14 @@ def test_prereg_jcs_nfc_canonicalization_and_closed_semantics_fail_closed() -> N
         ec.jcs_canonical_bytes({nfc_key: 1, nfd_key: 2})
     assert exc_collision.value.reason == "jcs_nfc_key_collision"
 
-    # 4. String inválida em UTF-8 (surrogate isolado) deve falhar fechado
+    # 4. String inválida em UTF-8 (surrogate isolado em valor ou chave) deve falhar fechado
     with pytest.raises(ExperimentContractError) as exc_utf8:
         ec.jcs_canonical_bytes({"texto": "\ud800"})
     assert exc_utf8.value.reason == "invalid_jcs_utf8_string"
+
+    with pytest.raises(ExperimentContractError) as exc_utf8_key:
+        ec.jcs_canonical_bytes({"\ud800": "valor"})
+    assert exc_utf8_key.value.reason == "invalid_jcs_utf8_string"
 
     # 5. Semântica fechada: objetos não tipados e placeholders devem falhar fechado
     class _UntypedPlaceholder:
