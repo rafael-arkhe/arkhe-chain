@@ -1325,13 +1325,21 @@ def test_patchwork_checklist_v2_enforces_executable_evidence_and_global_flag_fal
         exc_global_none.value.reason == "global_agi_validated_requires_level4_external_attestation"
     )
 
+    def _aaca_for_level(refs: tuple, level: int) -> tuple:
+        if not refs or level < 3:
+            return refs
+        target_state = "FORMALLY_VERIFIED" if level >= 4 else "CALIBRATED_UNDER_SHIFT"
+        return tuple(replace(ref, derived_epistemic_state=target_state) for ref in refs)
+
     # Apenas 2 dimensões em nível 4 (insuficiente: exige >= 3 dimensões em 4) falha mesmo com atestação nível 4 válida.
     two_level4_items = {
         item_id: PatchworkItemAssessment(
             item_id=item_id,
-            level=0 if item_id == "C2" else (4 if item_id[0] in ("A", "B") else 3),
+            level=(
+                target_level := 0 if item_id == "C2" else (4 if item_id[0] in ("A", "B") else 3)
+            ),
             evidence=(valid_ref,),
-            aaca_evidence=scorecard.items[item_id].aaca_evidence,
+            aaca_evidence=_aaca_for_level(scorecard.items[item_id].aaca_evidence, target_level),
         )
         for item_id in PATCHWORK_V2_ITEM_IDS
     }
@@ -1354,9 +1362,13 @@ def test_patchwork_checklist_v2_enforces_executable_evidence_and_global_flag_fal
     candidate_items = {
         item_id: PatchworkItemAssessment(
             item_id=item_id,
-            level=0 if item_id == "C2" else (4 if item_id[0] in ("A", "C", "G") else 3),
+            level=(
+                target_level := 0
+                if item_id == "C2"
+                else (4 if item_id[0] in ("A", "C", "G") else 3)
+            ),
             evidence=(valid_ref,),
-            aaca_evidence=scorecard.items[item_id].aaca_evidence,
+            aaca_evidence=_aaca_for_level(scorecard.items[item_id].aaca_evidence, target_level),
         )
         for item_id in PATCHWORK_V2_ITEM_IDS
     }
@@ -1608,9 +1620,23 @@ def test_patchwork_scorecard_rejects_forged_hex_level4_attestation_and_tracks_al
     candidate_items = {
         item_id: PatchworkItemAssessment(
             item_id=item_id,
-            level=0 if item_id == "C2" else (4 if item_id[0] in ("A", "C", "G") else 3),
+            level=(
+                target_level := 0
+                if item_id == "C2"
+                else (4 if item_id[0] in ("A", "C", "G") else 3)
+            ),
             evidence=(valid_ref,),
-            aaca_evidence=scorecard.items[item_id].aaca_evidence,
+            aaca_evidence=tuple(
+                replace(
+                    ref,
+                    derived_epistemic_state=(
+                        "FORMALLY_VERIFIED" if target_level >= 4 else "CALIBRATED_UNDER_SHIFT"
+                    ),
+                )
+                for ref in scorecard.items[item_id].aaca_evidence
+            )
+            if target_level >= 3
+            else scorecard.items[item_id].aaca_evidence,
         )
         for item_id in PATCHWORK_V2_ITEM_IDS
     }
