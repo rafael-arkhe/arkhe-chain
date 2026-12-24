@@ -38,6 +38,7 @@ from arkhe_runtime.experiment_contract import (  # noqa: E402
     ModelIdentity,
     OperationalLimits,
     PromptConfigIdentity,
+    sha256_jcs_canonical,
 )
 from arkhe_runtime.independent_assurance import (  # noqa: E402
     AssurancePreconditionError,
@@ -154,10 +155,7 @@ def _load_key_registry(
 
 
 def _sha256_canonical(payload: Any) -> str:
-    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode(
-        "utf-8"
-    )
-    return hashlib.sha256(raw).hexdigest()
+    return sha256_jcs_canonical(payload)
 
 
 def build_patchwork_experiment_manifest(

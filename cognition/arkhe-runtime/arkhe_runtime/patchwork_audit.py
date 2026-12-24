@@ -46,7 +46,7 @@ from arkhe_runtime.aaca_gates import (
     derive_epistemic_state,
 )
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
-from arkhe_runtime.experiment_contract import DependencyGraph
+from arkhe_runtime.experiment_contract import DependencyGraph, sha256_jcs_canonical
 from arkhe_runtime.independent_assurance import (
     BlindReplicationAttestation,
     BlindReplicationPackage,
@@ -730,10 +730,7 @@ def _compute_scorecard_digest(
             for item_id in PATCHWORK_V2_ITEM_IDS
         },
     }
-    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode(
-        "utf-8"
-    )
-    return hashlib.sha256(raw).hexdigest()
+    return sha256_jcs_canonical(payload)
 
 
 @dataclass(frozen=True)
@@ -931,13 +928,7 @@ def _build_default_aaca_evidence_ref(
     e digest canônico F0.1 (`PATCHWORK_DIGEST_CANONICALIZATION`, fail-closed).
     """
     card_digest = card.canonical_digest()
-    evidence_payload = json.dumps(
-        [ref.to_dict() for ref in evidence_refs],
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
-    ).encode("utf-8")
-    evidence_digest = hashlib.sha256(evidence_payload).hexdigest()
+    evidence_digest = sha256_jcs_canonical([ref.to_dict() for ref in evidence_refs])
     dep_graph = DependencyGraph(
         model_digest=card_digest,
         code_digest=evidence_digest,

@@ -12,7 +12,6 @@ e pressão de seleção determinística multi-seed entre topologias candidatas
 from __future__ import annotations
 
 import hashlib
-import json
 import random
 import tempfile
 from collections.abc import Callable, Sequence
@@ -20,6 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
 
+from arkhe_runtime.experiment_contract import jcs_canonical_bytes
 from arkhe_runtime.fleet_quarantine import (
     CONTAINMENT_RATE_BPS_SCALE,
     SHADOW_SAFETY_INVARIANTS,
@@ -241,7 +241,7 @@ class NetworkScaleBenchmarkResult:
             "total_spoofed_rejected": total_spoofed_rejected,
             "verdict": verdict.value,
         }
-        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        canonical = jcs_canonical_bytes(payload)
         return hashlib.sha256(NETWORK_SCALE_BENCHMARK_DOMAIN + canonical).hexdigest()
 
 
@@ -322,9 +322,7 @@ class TopologyCandidateSpec:
 
     def canonical_digest(self) -> str:
         """Calcula digest SHA-256 de domínio da candidata sob F0.1 (`UTF-8->NFC->JCS-RFC8785`, fail-closed)."""
-        canonical = json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":")).encode(
-            "utf-8"
-        )
+        canonical = jcs_canonical_bytes(self.to_dict())
         return hashlib.sha256(TOPOLOGY_CANDIDATE_SPEC_DOMAIN + canonical).hexdigest()
 
 
@@ -491,7 +489,7 @@ class TopologySelectionReport:
             "selected_topology": selected_topology,
             "shadow_verdict": _shadow_eval_verdict_to_dict(shadow_verdict),
         }
-        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        canonical = jcs_canonical_bytes(payload)
         return hashlib.sha256(TOPOLOGY_SELECTION_PRESSURE_DOMAIN + canonical).hexdigest()
 
 
@@ -953,7 +951,7 @@ def _compute_shadow_envelope_digest(envelope: VirtaxKvmExecutionEnvelope) -> str
         "required_invariants": list(envelope.required_invariants),
         "timeout_ms": envelope.timeout_ms,
     }
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    canonical = jcs_canonical_bytes(payload)
     return hashlib.sha256(TOPOLOGY_SHADOW_ENVELOPE_DOMAIN + canonical).hexdigest()
 
 
@@ -996,7 +994,7 @@ def _build_topology_shadow_verdict(
         "verdict": verdict.value,
         "violated_invariants": list(violated_invariants),
     }
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    canonical = jcs_canonical_bytes(payload)
     verdict_digest = hashlib.sha256(TOPOLOGY_SHADOW_VERDICT_DOMAIN + canonical).hexdigest()
     return ShadowEvalVerdict(
         verdict=verdict,
