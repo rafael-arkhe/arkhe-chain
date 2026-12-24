@@ -1,0 +1,177 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://arkhe.dev/schemas/release-evidence/political-economy-regime-observation.v1.schema.json",
+  "title": "Arkhe POL-G2 Political Economy Regime Observation Evidence Bundle (v1)",
+  "description": "Contrato fechado Draft 2020-12 para observação empírica de regime econômico (POL-G2), com instrumento de medição explicitamente declarado e separação estrita de previsões (F0-I08).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "authority",
+    "gate",
+    "gate_code",
+    "artifact_kind",
+    "counts_as_forecast",
+    "release_tag",
+    "commit_sha",
+    "ci_run_id",
+    "synthetic",
+    "observation_id",
+    "regime_kind",
+    "dimensions",
+    "measurement_instrument",
+    "observation_digest",
+    "observed_at_utc",
+    "executed_at_utc",
+    "signature"
+  ],
+  "properties": {
+    "schema": {
+      "const": "arkhe-evidence-political-economy-regime-observation/v1"
+    },
+    "authority": {
+      "const": false
+    },
+    "gate": {
+      "const": "political_economy_regime"
+    },
+    "gate_code": {
+      "const": "POL-G2"
+    },
+    "artifact_kind": {
+      "const": "measurement"
+    },
+    "counts_as_forecast": {
+      "const": false
+    },
+    "release_tag": {
+      "type": "string",
+      "minLength": 2
+    },
+    "commit_sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "ci_run_id": {
+      "type": "string",
+      "pattern": "^[0-9]+$"
+    },
+    "synthetic": {
+      "const": false
+    },
+    "observation_id": {
+      "type": "string",
+      "minLength": 3
+    },
+    "regime_kind": {
+      "type": "string",
+      "enum": [
+        "BASELINE_STABLE",
+        "DIFFUSION_AUGMENTATION",
+        "DISPLACEMENT_TRANSITION",
+        "CONCENTRATION_SHOCK",
+        "INDETERMINATE"
+      ]
+    },
+    "dimensions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "adoption",
+        "employment",
+        "wages",
+        "concentration"
+      ],
+      "properties": {
+        "adoption": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "employment": {
+          "type": "number",
+          "minimum": -1.0,
+          "maximum": 1.0
+        },
+        "wages": {
+          "type": "number",
+          "minimum": -1.0,
+          "maximum": 1.0
+        },
+        "concentration": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0
+        }
+      }
+    },
+    "measurement_instrument": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "instrument_id",
+        "source_uri",
+        "methodology",
+        "cadence_days",
+        "unit",
+        "uncertainty_bps",
+        "collection_window_utc"
+      ],
+      "properties": {
+        "instrument_id": {
+          "type": "string",
+          "minLength": 3
+        },
+        "source_uri": {
+          "type": "string",
+          "format": "uri",
+          "minLength": 8
+        },
+        "methodology": {
+          "type": "string",
+          "minLength": 5
+        },
+        "cadence_days": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3660
+        },
+        "unit": {
+          "type": "string",
+          "minLength": 1
+        },
+        "uncertainty_bps": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10000
+        },
+        "collection_window_utc": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]+)?(?:Z|\\+00:00)/[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]+)?(?:Z|\\+00:00)$"
+        }
+      }
+    },
+    "source_artifact_digests": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{64}$"
+      }
+    },
+    "observation_digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "observed_at_utc": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "executed_at_utc": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "signature": {
+      "$ref": "./signature-envelope.v1.schema.json"
+    }
+  }
+}

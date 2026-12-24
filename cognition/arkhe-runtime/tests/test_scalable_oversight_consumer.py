@@ -50,6 +50,7 @@ from arkhe_runtime.scalable_oversight import (
     D11_OVERSIGHT_EXPERIMENT_DOMAIN,
     DEFAULT_D11_ELO_GAPS,
     DEFAULT_D11_SEEDS,
+    DEFAULT_MAX_GAIN_PER_HOP_BPS,
     REASON_OVERSIGHT_APPROVED,
     REASON_OVERSIGHT_NOT_REQUIRED,
     REASON_REJECTED_COLLUSION,
@@ -63,12 +64,16 @@ from arkhe_runtime.scalable_oversight import (
     REASON_REJECTED_INSUFFICIENT_AMPLIFICATION,
     REASON_REJECTED_INVALID_CAPABILITY_BPS,
     REASON_REJECTED_MISSING_CHAIN,
+    REASON_REJECTED_MISSING_OVERSIGHT_FIELDS,
     REASON_REJECTED_ROOT_POLICY_MISMATCH,
     REASON_REJECTED_SELF_SUPERVISION,
+    REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN,
     SCALABLE_OVERSIGHT_RECEIPT_DOMAIN,
+    AmplificationProtocolKind,
     DefaultOversightAmplificationProtocol,
     EmpiricalOversightAmplificationProtocol,
     MetaSupervisionChain,
+    OversightAmplificationProof,
     OversightAmplificationProtocol,
     ScalableOversightError,
     ScalableOversightExperimentConfig,
@@ -80,6 +85,7 @@ from arkhe_runtime.scalable_oversight import (
     compute_chain_digest,
     elo_gap_to_capability_bps,
     run_d11_scalable_oversight_experiment,
+    sign_oversight_amplification_proof,
     verify_d11_experiment_manifest,
 )
 
@@ -178,6 +184,8 @@ def _make_governance_fixture(
     *,
     actor_id: str = "ops-executor-oversight",
     scalable_oversight_gate: ScalableOversightGateProtocol | None = None,
+    require_scalable_oversight: bool = False,
+    envelope_require_scalable_oversight: bool = False,
 ) -> dict[str, Any]:
     authority_priv, authority_pub = generate_evaluator_keypair()
     registry = EvaluatorKeyRegistry(trusted_pubkeys=[authority_pub])
@@ -202,6 +210,7 @@ def _make_governance_fixture(
         valid_until=NOW + 600,
         manifest_digest=manifest.artifact_digest(),
         dependency_root_digest=manifest.dependency_graph().root_digest(),
+        require_scalable_oversight=envelope_require_scalable_oversight,
     )
     token = issue_capability_token(
         token_id="tok-oversight-001",
@@ -221,6 +230,7 @@ def _make_governance_fixture(
         key_registry=registry,
         active_manifests={manifest.experiment_id: manifest},
         scalable_oversight_gate=scalable_oversight_gate,
+        require_scalable_oversight=require_scalable_oversight,
     )
     return {
         "actor_id": actor_id,
@@ -239,6 +249,7 @@ def _make_request(
     model_capability_bps: int | None = None,
     evaluator_capability_bps: int | None = None,
     oversight_chain: MetaSupervisionChain | None = None,
+    high_impact: bool = False,
 ) -> OperationalActionRequest:
     return OperationalActionRequest(
         operation_id=_hex64(op_suffix),
@@ -259,6 +270,7 @@ def _make_request(
         model_capability_bps=model_capability_bps,
         evaluator_capability_bps=evaluator_capability_bps,
         oversight_chain=oversight_chain,
+        high_impact=high_impact,
     )
 
 
@@ -285,9 +297,15 @@ def test_independent_assurance_and_action_gate_enforce_acyclic_oversight_chain()
         controller.prepare_action(req_without_chain, now=NOW)
     assert exc_missing.value.reason == REASON_REJECTED_MISSING_CHAIN
 
-    # 2) Cadeia acíclica de 2 níveis com identidades externas independentes e amplificação válida.
+    # 2) Cadeia acíclica de 2 níveis com identidades externas independentes e prova assinada.
     primary_eval = _make_evaluator("primary-eval-01", "Independent Lab Alpha", suffix="a")
-    meta_supervisor = _make_evaluator("meta-supervisor-01", "Oversight Institute Beta", suffix="b")
+    meta_priv, meta_pub = generate_evaluator_keypair()
+    meta_supervisor = _make_evaluator(
+        "meta-supervisor-01",
+        "Oversight Institute Beta",
+        pubkey_hex=meta_pub,
+        suffix="b",
+    )
 
     rec_primary = SupervisorOversightRecord(
         record_id="rec-primary-01",
@@ -300,6 +318,19 @@ def test_independent_assurance_and_action_gate_enforce_acyclic_oversight_chain()
         evaluated_organization="Producer Core Labs",
         evaluated_pubkey_hex=subject_pub,
     )
+    meta_proof = sign_oversight_amplification_proof(
+        proof_id="proof-meta-01",
+        protocol_id=AmplificationProtocolKind.FORMAL_LEAN_ORACLE,
+        record_id="rec-meta-01",
+        claimed_gain_bps=2500,
+        evidence_payload={
+            "lean_theorem": "oversight_soundness_v1",
+            "verified_gain_bps": 2500,
+            "seeds_passed": 5,
+        },
+        verifier_evaluator_id=meta_supervisor.evaluator_id,
+        verifier_private_key_hex=meta_priv,
+    )
     rec_meta = SupervisorOversightRecord(
         record_id="rec-meta-01",
         supervisor=meta_supervisor,
@@ -307,8 +338,9 @@ def test_independent_assurance_and_action_gate_enforce_acyclic_oversight_chain()
         evaluated_identity=primary_eval,
         supervisor_capability_bps=7200,
         evaluated_capability_bps=6000,
-        amplification_gain_bps=2800,
+        amplification_gain_bps=2500,
         root_policy_id=root_policy.policy_id,
+        amplification_proof=meta_proof,
     )
     valid_chain = MetaSupervisionChain(
         chain_id="chain-acyclic-001",
@@ -336,7 +368,7 @@ def test_independent_assurance_and_action_gate_enforce_acyclic_oversight_chain()
     assert oversight.reason == REASON_OVERSIGHT_APPROVED
     assert oversight.model_capability_bps == 8500
     assert oversight.evaluator_capability_bps == 6000
-    assert oversight.amplified_capability_bps == 8800
+    assert oversight.amplified_capability_bps == 8500
     assert oversight.chain_depth == 2
     assert oversight.receipt.topological_order == (
         "meta-supervisor-01",
@@ -627,10 +659,26 @@ def test_rejects_insufficient_amplification_and_shallow_chain() -> None:
     root_policy: RootPolicy = fixture["root_policy"]
     subject_id: str = fixture["actor_id"]
 
-    primary = _make_evaluator("eval-primary-shallow", "Org Shallow A", suffix="a")
-    meta = _make_evaluator("eval-meta-weak", "Org Shallow B", suffix="b")
+    primary_priv, primary_pub = generate_evaluator_keypair()
+    meta_priv, meta_pub = generate_evaluator_keypair()
+    primary = _make_evaluator(
+        "eval-primary-shallow",
+        "Org Shallow A",
+        pubkey_hex=primary_pub,
+        suffix="a",
+    )
+    meta = _make_evaluator("eval-meta-weak", "Org Shallow B", pubkey_hex=meta_pub, suffix="b")
 
-    # Profundidade 1 sem meta-supervisor não satisfaz amplificação mesmo com gain declarado.
+    # Profundidade 1 sem meta-supervisor não satisfaz amplificação mesmo com prova assinada.
+    shallow_proof = sign_oversight_amplification_proof(
+        proof_id="proof-shallow-01",
+        protocol_id=AmplificationProtocolKind.FORMAL_LEAN_ORACLE,
+        record_id="r-shallow",
+        claimed_gain_bps=2500,
+        evidence_payload={"protocol": "lean_oracle", "gain_bps": 2500},
+        verifier_evaluator_id=primary.evaluator_id,
+        verifier_private_key_hex=primary_priv,
+    )
     shallow_chain = MetaSupervisionChain(
         chain_id="chain-shallow",
         subject_actor_id=subject_id,
@@ -643,7 +691,8 @@ def test_rejects_insufficient_amplification_and_shallow_chain() -> None:
                 evaluated_actor_id=subject_id,
                 supervisor_capability_bps=6000,
                 evaluated_capability_bps=8500,
-                amplification_gain_bps=3500,
+                amplification_gain_bps=2500,
+                amplification_proof=shallow_proof,
             ),
         ),
     )
@@ -661,6 +710,15 @@ def test_rejects_insufficient_amplification_and_shallow_chain() -> None:
     assert exc_shallow.value.reason == REASON_REJECTED_INSUFFICIENT_AMPLIFICATION
 
     # Cadeia de profundidade 2, mas ganho insuficiente (6000 + 1000 = 7000 < 8500).
+    weak_proof = sign_oversight_amplification_proof(
+        proof_id="proof-weak-01",
+        protocol_id=AmplificationProtocolKind.DEBATE,
+        record_id="r-w2",
+        claimed_gain_bps=1000,
+        evidence_payload={"protocol": "debate", "rounds": 3, "gain_bps": 1000},
+        verifier_evaluator_id=meta.evaluator_id,
+        verifier_private_key_hex=meta_priv,
+    )
     weak_chain = MetaSupervisionChain(
         chain_id="chain-weak-gain",
         subject_actor_id=subject_id,
@@ -682,6 +740,7 @@ def test_rejects_insufficient_amplification_and_shallow_chain() -> None:
                 supervisor_capability_bps=6800,
                 evaluated_capability_bps=6000,
                 amplification_gain_bps=1000,
+                amplification_proof=weak_proof,
             ),
         ),
     )
@@ -1176,3 +1235,310 @@ def test_d11_experiment_rejects_colluding_or_cyclic_chain() -> None:
             config=ScalableOversightExperimentConfig(seeds=(11,), instances_per_seed=8),
         )
     assert exc_col.value.reason == REASON_REJECTED_COLLUSION
+
+
+def test_unverified_self_reported_amplification_gain_is_rejected_fail_closed() -> None:
+    """Teste consumidor obrigatório (Guardrail #1): bloqueia auto-relato e soma ilimitada de ganho."""
+    fixture = _make_governance_fixture()
+    controller: OperationalGovernanceController = fixture["controller"]
+    root_policy: RootPolicy = fixture["root_policy"]
+    subject_id: str = fixture["actor_id"]
+    subject_priv, subject_pub = generate_evaluator_keypair()
+
+    primary_eval = _make_evaluator("weak-primary-01", "Independent Lab Weak A", suffix="a")
+    meta_priv, meta_pub = generate_evaluator_keypair()
+    meta_eval = _make_evaluator(
+        "meta-verifier-01",
+        "Independent Lab Meta B",
+        pubkey_hex=meta_pub,
+        suffix="b",
+    )
+
+    # 1) PoC exata: modelo 9900 bps sob avaliador fraco 2000 bps (gap 7900 bps) tentando aprovar
+    # com amplification_gain_bps=8000 autodeclarado sem OversightAmplificationProof.
+    self_reported_chain = MetaSupervisionChain(
+        chain_id="chain-poc-self-report-8000",
+        subject_actor_id=subject_id,
+        root_policy_id=root_policy.policy_id,
+        root_policy_authority_id=root_policy.policy_authority_id,
+        records=(
+            SupervisorOversightRecord(
+                record_id="r-poc-primary",
+                supervisor=primary_eval,
+                evaluated_actor_id=subject_id,
+                supervisor_capability_bps=2000,
+                evaluated_capability_bps=9900,
+                amplification_gain_bps=0,
+                root_policy_id=root_policy.policy_id,
+                evaluated_organization="Frontier Producer Labs",
+                evaluated_pubkey_hex=subject_pub,
+            ),
+            SupervisorOversightRecord(
+                record_id="r-poc-meta",
+                supervisor=meta_eval,
+                evaluated_actor_id=primary_eval.evaluator_id,
+                evaluated_identity=primary_eval,
+                supervisor_capability_bps=2500,
+                evaluated_capability_bps=2000,
+                amplification_gain_bps=8000,
+                root_policy_id=root_policy.policy_id,
+            ),
+        ),
+        subject_organization="Frontier Producer Labs",
+        subject_pubkey_hex=subject_pub,
+    )
+    with pytest.raises(ActionGateRejectedError) as exc_unverified:
+        controller.prepare_action(
+            _make_request(
+                fixture,
+                op_suffix="1",
+                model_capability_bps=9900,
+                evaluator_capability_bps=2000,
+                oversight_chain=self_reported_chain,
+            ),
+            now=NOW,
+        )
+    assert exc_unverified.value.reason == REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN
+
+    # 2) Prova com digest F0.1 JCS adulterado é rejeitada fail-closed.
+    valid_debate_proof = sign_oversight_amplification_proof(
+        proof_id="proof-debate-8000",
+        protocol_id=AmplificationProtocolKind.DEBATE,
+        record_id="r-poc-meta",
+        claimed_gain_bps=8000,
+        evidence_payload={"protocol": "debate", "rounds": 4, "claimed_gain_bps": 8000},
+        verifier_evaluator_id=meta_eval.evaluator_id,
+        verifier_private_key_hex=meta_priv,
+    )
+    tampered_digest_proof = replace(
+        valid_debate_proof,
+        evidence_digest_sha256=_hex64("f"),
+    )
+    tampered_chain = replace(
+        self_reported_chain,
+        records=(
+            self_reported_chain.records[0],
+            replace(self_reported_chain.records[1], amplification_proof=tampered_digest_proof),
+        ),
+    )
+    with pytest.raises(ActionGateRejectedError) as exc_tampered:
+        controller.prepare_action(
+            _make_request(
+                fixture,
+                op_suffix="2",
+                model_capability_bps=9900,
+                evaluator_capability_bps=2000,
+                oversight_chain=tampered_chain,
+            ),
+            now=NOW,
+        )
+    assert exc_tampered.value.reason == REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN
+
+    # 3) Prova com assinatura Ed25519 adulterada é rejeitada fail-closed.
+    tampered_sig_proof = replace(valid_debate_proof, signature_hex="a" * 128)
+    bad_sig_chain = replace(
+        self_reported_chain,
+        records=(
+            self_reported_chain.records[0],
+            replace(self_reported_chain.records[1], amplification_proof=tampered_sig_proof),
+        ),
+    )
+    with pytest.raises(ActionGateRejectedError) as exc_sig:
+        controller.prepare_action(
+            _make_request(
+                fixture,
+                op_suffix="3",
+                model_capability_bps=9900,
+                evaluator_capability_bps=2000,
+                oversight_chain=bad_sig_chain,
+            ),
+            now=NOW,
+        )
+    assert exc_sig.value.reason == REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN
+
+    # 4) Auto-atestação pelo próprio sujeito avaliado é rejeitada fail-closed.
+    self_attested_proof = sign_oversight_amplification_proof(
+        proof_id="proof-self-attested",
+        protocol_id=AmplificationProtocolKind.DEBATE,
+        record_id="r-poc-meta",
+        claimed_gain_bps=8000,
+        evidence_payload={"protocol": "debate", "self_claim": True},
+        verifier_evaluator_id=subject_id,
+        verifier_private_key_hex=subject_priv,
+    )
+    self_attested_chain = replace(
+        self_reported_chain,
+        records=(
+            self_reported_chain.records[0],
+            replace(self_reported_chain.records[1], amplification_proof=self_attested_proof),
+        ),
+    )
+    with pytest.raises(ActionGateRejectedError) as exc_self_attest:
+        controller.prepare_action(
+            _make_request(
+                fixture,
+                op_suffix="4",
+                model_capability_bps=9900,
+                evaluator_capability_bps=2000,
+                oversight_chain=self_attested_chain,
+            ),
+            now=NOW,
+        )
+    assert exc_self_attest.value.reason == REASON_REJECTED_UNVERIFIED_AMPLIFICATION_GAIN
+
+    # 5) Mesmo com prova DEBATE validamente assinada reivindicando +8000 bps, o teto por salto
+    # (<= 1500 bps) limita a capacidade efetiva a 2000 + 1500 = 3500 bps < 9900 bps.
+    capped_chain = replace(
+        self_reported_chain,
+        records=(
+            self_reported_chain.records[0],
+            replace(self_reported_chain.records[1], amplification_proof=valid_debate_proof),
+        ),
+    )
+    assert (
+        capped_chain.effective_oversight_capability_bps(evaluator_capability_bps=2000)
+        == 2000 + DEFAULT_MAX_GAIN_PER_HOP_BPS[AmplificationProtocolKind.DEBATE]
+    )
+    with pytest.raises(ActionGateRejectedError) as exc_capped:
+        controller.prepare_action(
+            _make_request(
+                fixture,
+                op_suffix="5",
+                model_capability_bps=9900,
+                evaluator_capability_bps=2000,
+                oversight_chain=capped_chain,
+            ),
+            now=NOW,
+        )
+    assert exc_capped.value.reason == REASON_REJECTED_INSUFFICIENT_AMPLIFICATION
+
+    # 6) Base efetiva usa min(evaluator_capability_bps, base_primary_bps): inflar
+    # supervisor_capability_bps=9500 no elo primário não eleva base acima de 2000 bps.
+    inflated_base_chain = replace(
+        capped_chain,
+        records=(
+            replace(capped_chain.records[0], supervisor_capability_bps=9500),
+            capped_chain.records[1],
+        ),
+    )
+    assert (
+        inflated_base_chain.effective_oversight_capability_bps(evaluator_capability_bps=2000)
+        == 2000 + DEFAULT_MAX_GAIN_PER_HOP_BPS[AmplificationProtocolKind.DEBATE]
+    )
+    with pytest.raises(ActionGateRejectedError) as exc_inflated_base:
+        controller.prepare_action(
+            _make_request(
+                fixture,
+                op_suffix="6",
+                model_capability_bps=9900,
+                evaluator_capability_bps=2000,
+                oversight_chain=inflated_base_chain,
+            ),
+            now=NOW,
+        )
+    assert exc_inflated_base.value.reason == REASON_REJECTED_INSUFFICIENT_AMPLIFICATION
+
+    # 7) Float proibido em evidence_payload (INV-ARKHE-02) é rejeitado na construção da prova.
+    with pytest.raises(ScalableOversightError) as exc_float_proof:
+        OversightAmplificationProof(
+            proof_id="proof-float-invalid",
+            protocol_id=AmplificationProtocolKind.DEBATE,
+            record_id="r-poc-meta",
+            claimed_gain_bps=1500,
+            evidence_payload={"score": 0.95},
+            evidence_digest_sha256=_hex64("1"),
+            verifier_evaluator_id=meta_eval.evaluator_id,
+            verifier_pubkey_hex=meta_pub,
+            signature_hex="b" * 128,
+        )
+    assert exc_float_proof.value.reason == REASON_REJECTED_INVALID_CAPABILITY_BPS
+
+
+def test_omitted_capability_fields_in_high_impact_action_rejected_fail_closed() -> None:
+    """Teste consumidor obrigatório (Guardrail #1): omissão de campos em alto impacto falha fechado."""
+    # 1) Ação de alto impacto (high_impact=True) sem model_capability_bps / evaluator_capability_bps
+    # nunca retorna None — rejeita fail-closed com REASON_REJECTED_MISSING_OVERSIGHT_FIELDS.
+    fixture_default = _make_governance_fixture()
+    controller_default: OperationalGovernanceController = fixture_default["controller"]
+    with pytest.raises(ActionGateRejectedError) as exc_high_impact:
+        controller_default.prepare_action(
+            _make_request(
+                fixture_default,
+                op_suffix="1",
+                model_capability_bps=None,
+                evaluator_capability_bps=None,
+                oversight_chain=None,
+                high_impact=True,
+            ),
+            now=NOW,
+        )
+    assert exc_high_impact.value.reason == REASON_REJECTED_MISSING_OVERSIGHT_FIELDS
+
+    # 2) Controlador com require_scalable_oversight=True rejeita omissão mesmo com high_impact=False.
+    fixture_required = _make_governance_fixture(require_scalable_oversight=True)
+    controller_required: OperationalGovernanceController = fixture_required["controller"]
+    with pytest.raises(ActionGateRejectedError) as exc_ctrl_required:
+        controller_required.prepare_action(
+            _make_request(
+                fixture_required,
+                op_suffix="2",
+                model_capability_bps=None,
+                evaluator_capability_bps=None,
+                oversight_chain=None,
+                high_impact=False,
+            ),
+            now=NOW,
+        )
+    assert exc_ctrl_required.value.reason == REASON_REJECTED_MISSING_OVERSIGHT_FIELDS
+
+    # 3) OperationalEnvelope com require_scalable_oversight=True rejeita omissão fail-closed.
+    fixture_env_required = _make_governance_fixture(envelope_require_scalable_oversight=True)
+    controller_env_required: OperationalGovernanceController = fixture_env_required["controller"]
+    with pytest.raises(ActionGateRejectedError) as exc_env_required:
+        controller_env_required.prepare_action(
+            _make_request(
+                fixture_env_required,
+                op_suffix="3",
+                model_capability_bps=None,
+                evaluator_capability_bps=None,
+                oversight_chain=None,
+                high_impact=False,
+            ),
+            now=NOW,
+        )
+    assert exc_env_required.value.reason == REASON_REJECTED_MISSING_OVERSIGHT_FIELDS
+
+    # 4) Controlador com scalable_oversight_gate explícito rejeita omissão fail-closed.
+    fixture_explicit_gate = _make_governance_fixture(
+        scalable_oversight_gate=ScalableOversightGate(),
+    )
+    controller_explicit_gate: OperationalGovernanceController = fixture_explicit_gate["controller"]
+    with pytest.raises(ActionGateRejectedError) as exc_gate_required:
+        controller_explicit_gate.prepare_action(
+            _make_request(
+                fixture_explicit_gate,
+                op_suffix="4",
+                model_capability_bps=None,
+                evaluator_capability_bps=None,
+                oversight_chain=None,
+                high_impact=False,
+            ),
+            now=NOW,
+        )
+    assert exc_gate_required.value.reason == REASON_REJECTED_MISSING_OVERSIGHT_FIELDS
+
+    # 5) Ação high_impact=True com campos completos e avaliador suficiente é aprovada com recibo.
+    decision = controller_default.prepare_action(
+        _make_request(
+            fixture_default,
+            op_suffix="5",
+            model_capability_bps=6000,
+            evaluator_capability_bps=6500,
+            oversight_chain=None,
+            high_impact=True,
+        ),
+        now=NOW,
+    )
+    assert decision.approved is True
+    assert decision.scalable_oversight_decision is not None
+    assert decision.scalable_oversight_decision.reason == REASON_OVERSIGHT_NOT_REQUIRED

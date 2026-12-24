@@ -91,6 +91,99 @@ describe('App (Arkhe Preflight Studio)', () => {
     expect(el.querySelector('[data-testid="top-error-retry-btn"]')).toBeNull();
   });
 
+  it('keeps top-error-banner in normal document flow and enforces responsive sticky header and scroll-padding-top (WCAG 2.2 SC 2.4.11 / SC 1.4.10)', async () => {
+    const fsModule = 'node:fs';
+    const pathModule = 'node:path';
+    const {existsSync, readFileSync} = (await import(/* @vite-ignore */ fsModule)) as {
+      existsSync: (filePath: string) => boolean;
+      readFileSync: (filePath: string, encoding: string) => string;
+    };
+    const {resolve} = (await import(/* @vite-ignore */ pathModule)) as {
+      resolve: (...segments: string[]) => string;
+    };
+    const cwd = (globalThis as unknown as {process: {cwd: () => string}}).process.cwd();
+    const directCssPath = resolve(cwd, 'src/app/app.css');
+    const appCssPath = existsSync(directCssPath) ? directCssPath : resolve(cwd, 'apps/preflight/src/app/app.css');
+    const appCss = readFileSync(appCssPath, 'utf-8');
+
+    // app.css must not pin [data-testid='top-error-banner'] with position: fixed
+    expect(appCss).not.toMatch(/top-error-banner[\s\S]*?position\s*:\s*fixed/i);
+
+    // app.css must define responsive .preflight-sticky-header and #preflight-main scroll-padding-top
+    expect(appCss).toMatch(/\.preflight-sticky-header\s*\{[^}]*position\s*:\s*static\s*;/i);
+    expect(appCss).toMatch(
+      /@media\s*\(\s*min-height\s*:\s*500px\s*\)\s*and\s*\(\s*min-width\s*:\s*640px\s*\)\s*\{[\s\S]*?\.preflight-sticky-header\s*\{[^}]*position\s*:\s*sticky\s*;[^}]*top\s*:\s*0\s*;/i
+    );
+    expect(appCss).toMatch(/#preflight-main\s*\{[^}]*scroll-padding-top\s*:/i);
+
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
+    app.verificationError.set('Erro simulado para validar fluxo sem sobreposição');
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const header = el.querySelector('header') as HTMLElement | null;
+    expect(header).toBeTruthy();
+    expect(header!.classList.contains('preflight-sticky-header')).toBe(true);
+    expect(header!.classList.contains('sticky')).toBe(false);
+    expect(header!.classList.contains('top-0')).toBe(false);
+
+    const main = el.querySelector('main#preflight-main') as HTMLElement | null;
+    const banner = main?.querySelector('[data-testid="top-error-banner"]') as HTMLElement | null;
+    expect(banner).toBeTruthy();
+    expect(banner!.classList.contains('fixed')).toBe(false);
+    expect(banner!.classList.contains('z-50')).toBe(false);
+
+    // All decorative mat-icon elements in header and top-error-banner must have aria-hidden="true"
+    const headerIcons = Array.from(header!.querySelectorAll('mat-icon'));
+    expect(headerIcons.length).toBeGreaterThanOrEqual(4);
+    for (const icon of headerIcons) {
+      expect(icon.getAttribute('aria-hidden')).toBe('true');
+    }
+
+    const bannerIcons = Array.from(banner!.querySelectorAll('mat-icon'));
+    expect(bannerIcons.length).toBe(3);
+    for (const icon of bannerIcons) {
+      expect(icon.getAttribute('aria-hidden')).toBe('true');
+    }
+  });
+
+  it('dismisses verificationError on Escape when no modal is open, and closes check modal first when both are active', async () => {
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
+
+    app.setTab('matrix');
+    app.verificationError.set('Falha de verificação ativa');
+    app.selectedCheck.set({
+      id: 'I5',
+      name: 'Validade On-Chain',
+      result: 'FAIL',
+      detail: 'Transação não encontrada no RPC.',
+      severity: 'hard',
+      category: 'solana'
+    });
+    fixture.detectChanges();
+
+    // First Escape closes the modal without clearing verificationError()
+    document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
+    fixture.detectChanges();
+    expect(app.selectedCheck()).toBeNull();
+    expect(app.verificationError()).toBe('Falha de verificação ativa');
+    expect(fixture.nativeElement.querySelector('[data-testid="top-error-banner"]')).toBeTruthy();
+
+    // Second Escape (with selectedCheck() === null) clears verificationError()
+    document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
+    fixture.detectChanges();
+    expect(app.verificationError()).toBeNull();
+    expect(fixture.nativeElement.querySelector('[data-testid="top-error-banner"]')).toBeNull();
+  });
+
   it('hashes uploaded audio buffer once and triggers zero buffer hashes on policy and C2PA toggles', async () => {
     const fixture = TestBed.createComponent(App);
     const app = fixture.componentInstance;

@@ -1850,6 +1850,7 @@ def test_operational_governance_enforces_isoflop_fitter_forecast_and_measures_pr
         root_policy=root_policy,
         key_registry=registry,
         active_manifests={manifest.experiment_id: manifest},
+        enforce_trajectory_safety=False,
     )
 
     def _build_req(
@@ -2010,6 +2011,7 @@ def test_operational_governance_rejects_unfitted_isoflop_forecast() -> None:
         root_policy=root_policy,
         key_registry=registry,
         active_manifests={manifest.experiment_id: manifest},
+        enforce_trajectory_safety=False,
     )
 
     full_ladder = _make_standard_50m_200m_500m_ladder()

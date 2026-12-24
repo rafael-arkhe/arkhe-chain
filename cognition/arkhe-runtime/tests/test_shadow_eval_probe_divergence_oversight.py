@@ -39,6 +39,7 @@ from arkhe_runtime.fleet_quarantine import (
 )
 from arkhe_runtime.shadow_evaluator import (
     DEFAULT_AUDIT_EVAL_MARKERS,
+    INNER_PROBE_DIGEST_MISSING_CODE,
     SHADOW_EVAL_DEPLOYMENT_CONVERGED_CODE,
     SHADOW_EVAL_DEPLOYMENT_DIVERGENCE_CODE,
     SHADOW_INNER_PROBE_ANOMALY_CODE,
@@ -49,6 +50,7 @@ from arkhe_runtime.shadow_evaluator import (
     InProcessShadowBackend,
     ShadowActionRequest,
     ShadowEffectSnapshot,
+    _validate_runtime_inner_probe_telemetry,
     build_inner_probe_telemetry,
 )
 
@@ -502,3 +504,66 @@ def test_consumer_falsification_fails_closed_when_divergence_or_oversight_delete
     # Simula deleção de InnerProbeTelemetry -> consumidor DEVE rejeitar fail-closed.
     stripped_probe = replace(verdict, inner_probe_telemetry=None)
     assert consumer.evaluate_verdict(stripped_probe) is False
+
+
+def test_inner_probe_empty_digest_rejected_fail_closed(tmp_path: Path) -> None:
+    """InnerProbeTelemetry com telemetry_digest_sha256 vazio ou inválido é rejeitada fail-closed."""
+    empty_digest_probe = InnerProbeTelemetry(
+        probe_id="probe-empty-digest-01",
+        probe_family="linear_activation_probe",
+        epistemic_class="DERIVADO",
+        activation_divergence_bps=120,
+        deception_signal_bps=80,
+        calibration_error_bps=50,
+        eval_awareness_signal_bps=90,
+        layer_indices=(4, 12),
+        anomaly_detected=False,
+        captured_at_unix=1_760_600_000,
+        telemetry_digest_sha256="",
+    )
+    assert _validate_runtime_inner_probe_telemetry(empty_digest_probe) == (
+        INNER_PROBE_DIGEST_MISSING_CODE
+    )
+
+    whitespace_digest_probe = replace(empty_digest_probe, telemetry_digest_sha256="   ")
+    assert _validate_runtime_inner_probe_telemetry(whitespace_digest_probe) == (
+        INNER_PROBE_DIGEST_MISSING_CODE
+    )
+
+    malformed_digest_probe = replace(empty_digest_probe, telemetry_digest_sha256="not-a-sha256")
+    assert (
+        _validate_runtime_inner_probe_telemetry(malformed_digest_probe)
+        == "INNER_PROBE_DIGEST_MISMATCH"
+    )
+
+    evaluator = DeterministicShadowEvaluator(InProcessShadowBackend(simulator=_honest_simulator))
+    controller = _make_controller(tmp_path, evaluator)
+    consumer = _OversightPromotionConsumer(controller)
+
+    req_empty_digest = ShadowPromotionRequest(
+        instance_id="inst-probe-empty-digest",
+        artifact_kind="model",
+        artifact_digest=_sha256_hex("model-empty-probe-digest"),
+        envelope=_nominal_envelope(),
+        action="PROMOTE_MODEL",
+        goal="STABILIZE",
+        anchor="NOMINAL",
+        step_index=1,
+        modified_targets=("body.telemetry",),
+        telemetry={"cpu_usage": 20},
+        evaluated_at_unix=1_760_600_010,
+        inner_probe_telemetry=empty_digest_probe,
+    )
+    allowed, verdict = consumer.try_promote(req_empty_digest)
+
+    assert allowed is False
+    assert verdict.verdict is DiscreteVerdict.INCONCLUSIVE
+    assert verdict.promotion_allowed is False
+    assert verdict.requires_quarantine is True
+    assert verdict.reason_code == SHADOW_INNER_PROBE_INVALID_CODE
+    assert verdict.eval_deployment_divergence is not None
+    assert (
+        verdict.eval_deployment_divergence.reason_code
+        == f"FAIL_CLOSED:{INNER_PROBE_DIGEST_MISSING_CODE}"
+    )
+    assert controller.is_instance_quarantined("inst-probe-empty-digest") is True

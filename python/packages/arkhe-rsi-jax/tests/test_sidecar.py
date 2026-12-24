@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import socket
 import tempfile
 import unittest
 from pathlib import Path
@@ -106,6 +108,127 @@ class TestJaxSidecar(unittest.TestCase):
                 second_health = sidecar.query_sidecar(sock_path, {"op": "health"})
                 self.assertEqual(second_health["status"], "ok")
                 self.assertNotEqual(second_health["pid"], first_pid)
+            finally:
+                supervisor.stop()
+
+    def test_sidecar_rejects_non_finite_telemetry_and_canonicalizes_nfc_jcs(self) -> None:
+        """Teste consumidor fail-closed: falha se finitude, parse_constant ou NFC/JCS forem removidos."""
+        engine = sidecar.ResidentJaxCognitionEngine()
+        base_telemetry = {
+            "cpu_usage": 10.0,
+            "network_latency": 20.0,
+            "active_connections": 30.0,
+            "memory_usage": 40.0,
+        }
+        for key in ("cpu_usage", "network_latency", "active_connections", "memory_usage"):
+            for bad_value in (float("nan"), float("inf"), float("-inf"), True, False):
+                bad_telemetry = dict(base_telemetry)
+                bad_telemetry[key] = bad_value
+                with self.assertRaises(ValueError):
+                    engine.propose({"telemetry": bad_telemetry, "external_goal": "VIABILITY"})
+
+        nfc_local = engine.propose(
+            {
+                "telemetry": {
+                    "cpu_usage": 0.0,
+                    "network_latency": 0.0,
+                    "active_connections": 0.0,
+                    "memory_usage": 0.0,
+                },
+                "external_goal": "caf\u00e9",
+            }
+        )
+        nfd_local = engine.propose(
+            {
+                "telemetry": {
+                    "cpu_usage": -0.0,
+                    "network_latency": -0.0,
+                    "active_connections": -0.0,
+                    "memory_usage": -0.0,
+                },
+                "external_goal": "cafe\u0301",
+            }
+        )
+        self.assertEqual(
+            nfc_local["worker_execution_record"],
+            nfd_local["worker_execution_record"],
+        )
+
+        with tempfile.TemporaryDirectory(prefix="arkhe-sidecar-finite-") as tmpdir:
+            sock_path = Path(tmpdir) / "sidecar.sock"
+            supervisor = sidecar.SidecarSupervisor(
+                sock_path,
+                max_memory_mb=4096,
+                startup_timeout_secs=15.0,
+            )
+            try:
+                supervisor.start_worker()
+
+                # Cliente query_sidecar deve recusar NaN/Inf fail-closed (allow_nan=False).
+                with self.assertRaises(ValueError):
+                    sidecar.query_sidecar(
+                        sock_path,
+                        {
+                            "op": "propose",
+                            "telemetry": {
+                                "cpu_usage": float("nan"),
+                                "network_latency": 10.0,
+                                "active_connections": 10.0,
+                                "memory_usage": 10.0,
+                            },
+                        },
+                    )
+
+                # Servidor Unix socket deve rejeitar tokens JSON não padrão (NaN/Infinity/-Infinity).
+                for bad_token in ("NaN", "Infinity", "-Infinity"):
+                    raw_req = (
+                        '{"op":"propose","telemetry":{"cpu_usage":'
+                        + bad_token
+                        + ',"network_latency":10.0,"active_connections":10.0,"memory_usage":10.0}}\n'
+                    ).encode("utf-8")
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as raw_client:
+                        raw_client.settimeout(5.0)
+                        raw_client.connect(str(sock_path))
+                        raw_client.sendall(raw_req)
+                        raw_resp = raw_client.recv(65536).decode("utf-8").strip()
+                    parsed_resp = json.loads(raw_resp)
+                    self.assertIn("error", parsed_resp)
+                    self.assertNotIn("worker_execution_record", parsed_resp)
+
+                health = sidecar.query_sidecar(sock_path, {"op": "health"})
+                self.assertEqual(health["requests_served"], 0)
+
+                # Equivalência NFC vs NFD e -0.0 vs 0.0 via socket Unix do sidecar.
+                resp_nfc = sidecar.query_sidecar(
+                    sock_path,
+                    {
+                        "op": "propose",
+                        "telemetry": {
+                            "cpu_usage": 0.0,
+                            "network_latency": 0.0,
+                            "active_connections": 0.0,
+                            "memory_usage": 0.0,
+                        },
+                        "external_goal": "caf\u00e9",
+                    },
+                )
+                resp_nfd = sidecar.query_sidecar(
+                    sock_path,
+                    {
+                        "op": "propose",
+                        "telemetry": {
+                            "cpu_usage": -0.0,
+                            "network_latency": -0.0,
+                            "active_connections": -0.0,
+                            "memory_usage": -0.0,
+                        },
+                        "external_goal": "cafe\u0301",
+                    },
+                )
+                self.assertEqual(
+                    resp_nfc["worker_execution_record"],
+                    resp_nfd["worker_execution_record"],
+                )
             finally:
                 supervisor.stop()
 
