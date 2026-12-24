@@ -519,17 +519,22 @@ test('Verificador offline (offline.html + offline-verifier.js): contrato de esta
 
   // Caso 3: JSON truncado com verificação do estado intermediário (disabled + aria-busy="true") e restauração em finally
   let resolveTruncated;
+  let truncatedReads = 0;
   fileInput.files = [
     {
       size: 11,
-      text: () =>
-        new Promise(resolve => {
+      text: () => {
+        truncatedReads += 1;
+        return new Promise(resolve => {
           resolveTruncated = resolve;
-        }),
+        });
+      },
     },
   ];
   const pendingRun = onClick();
   assert.equal(verifyBtn.disabled, true, 'Botão #verify deve ficar disabled durante verificação');
+  assert.equal(fileInput.disabled, true, 'Input #file deve ficar disabled durante verificação');
+  assert.equal(checkpointInput.disabled, true, 'Input #checkpoint deve ficar disabled durante verificação');
   assert.equal(
     verifyBtn.getAttribute('aria-busy'),
     'true',
@@ -537,6 +542,10 @@ test('Verificador offline (offline.html + offline-verifier.js): contrato de esta
   );
   assert.equal(resultEl.getAttribute('role'), OFFLINE_VERIFIER_CONTRACT.statusRole);
   assert.equal(resultEl.getAttribute('data-state'), 'verifying');
+
+  // Clique concorrente enquanto verificação está pendente deve ser ignorado
+  await onClick();
+  assert.equal(truncatedReads, 1, 'Clique concorrente em #verify não deve reiniciar file.text()');
 
   resolveTruncated('{"format":');
   await pendingRun;
@@ -552,6 +561,12 @@ test('Verificador offline (offline.html + offline-verifier.js): contrato de esta
     'Mensagem de erro não pode vazar SyntaxError/Unexpected token bruto do motor JS',
   );
   assert.equal(verifyBtn.disabled, false, 'Botão deve ser reabilitado em finally após JSON truncado');
+  assert.equal(fileInput.disabled, false, 'Input #file deve ser reabilitado em finally após JSON truncado');
+  assert.equal(
+    checkpointInput.disabled,
+    false,
+    'Input #checkpoint deve ser reabilitado em finally após JSON truncado',
+  );
   assert.equal(
     verifyBtn.getAttribute('aria-busy'),
     'false',
