@@ -1,10 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync } from 'node:fs';
+import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === './client' && context.parentURL?.endsWith('/use-clipboard-copy.ts')) {
+      return nextResolve('./client.ts', context);
+    }
+    return nextResolve(specifier, context);
+  },
+});
 
 const cwd = fileURLToPath(new URL('..', import.meta.url));
 process.env.ARKHE_INTRA_DATA_DIR = mkdtempSync(join(tmpdir(), 'arkhe-api-keys-test-'));
@@ -485,57 +495,119 @@ test('scheduleResettableTimer cancels prior pending timers on re-click and clear
   assert.deepEqual(firedLabels, ['second']);
 });
 
-test('api_keys_tab_clears_error_on_copy_success_and_cleans_up_copy_timers', () => {
+test('api_keys_tab_clears_error_on_copy_success_and_cleans_up_copy_timers', async () => {
+  const { createClipboardCopyController } = await import('../lib/use-clipboard-copy.ts');
   const tabSource = readFileSync(join(cwd, 'components/api-keys-tab.tsx'), 'utf8');
-  const clientSource = readFileSync(join(cwd, 'lib/api-keys-client.mjs'), 'utf8');
 
-  // Helper uses real clearTimeout under the hood
-  assert.match(clientSource, /clearTimeout\(/);
+  // 1. Comportamento do controlador: limpa erro em sucesso, sinaliza erro em falha e cancela timers no dispose()
+  let staleError = 'Erro anterior';
+  const announcements = [];
+  const secretController = createClipboardCopyController({
+    getOptions: () => ({
+      resetDelayMs: 25,
+      copiedAnnouncement: 'Chave de API copiada para a área de transferência.',
+      errorAnnouncement: 'Não foi possível copiar a chave de API.',
+      clipboard: {
+        writeText: async () => {},
+      },
+      onSuccess: () => {
+        staleError = '';
+      },
+      onError: () => {
+        staleError = 'Não foi possível copiar a chave. Confira a permissão do navegador.';
+      },
+      onAnnounce: message => {
+        announcements.push(message);
+      },
+    }),
+  });
 
-  // No unmanaged setTimeout(...) calls remain in api-keys-tab.tsx
-  assert.equal(/\bsetTimeout\s*\(/.test(tabSource), false);
+  assert.equal(await secretController.copy('ark_live_secret'), true);
+  assert.equal(staleError, '', 'Cópia bem-sucedida deve limpar erro anterior');
+  assert.equal(secretController.getState().status, 'copied');
+  assert.equal(
+    announcements.at(-1),
+    'Chave de API copiada para a área de transferência.',
+  );
+  await new Promise(resolve => setTimeout(resolve, 45));
+  assert.equal(secretController.getState().status, 'idle');
+  secretController.dispose();
 
-  // Dedicated refs for both copy timers
+  let curlError = '';
+  let postDisposeUpdates = 0;
+  let disposed = false;
+  const failingController = createClipboardCopyController({
+    getOptions: () => ({
+      resetDelayMs: 25,
+      copiedAnnouncement: 'Comando curl copiado para a área de transferência.',
+      errorAnnouncement: 'Não foi possível copiar o comando curl.',
+      clipboard: {
+        writeText: async () => {
+          throw new Error('Clipboard negado');
+        },
+      },
+      onError: () => {
+        curlError = 'Não foi possível copiar o comando curl. Confira a permissão do navegador.';
+      },
+    }),
+    onStateChange: () => {
+      if (disposed) postDisposeUpdates += 1;
+    },
+  });
+
+  assert.equal(await failingController.copy('curl -X POST https://intra.arkhe.local/v1/verify'), false);
+  assert.equal(failingController.getState().status, 'error');
+  assert.equal(
+    curlError,
+    'Não foi possível copiar o comando curl. Confira a permissão do navegador.',
+  );
+  disposed = true;
+  failingController.dispose();
+  await new Promise(resolve => setTimeout(resolve, 45));
+  assert.equal(postDisposeUpdates, 0, 'dispose() deve cancelar timers pendentes sem updates pós-desmontagem');
+
+  // 2. Contrato no consumidor components/api-keys-tab.tsx: usa useClipboardCopy sem timers manuais
   assert.match(
     tabSource,
-    /const\s+secretCopyTimerRef\s*=\s*useRef<ReturnType<typeof setTimeout>\s*\|\s*null>\(null\)/,
+    /import\s*\{[^}]*\buseClipboardCopy\b[^}]*\}\s*from\s*['"]@\/lib\/use-clipboard-copy['"]/,
+    'api-keys-tab.tsx deve importar useClipboardCopy de @/lib/use-clipboard-copy',
   );
-  assert.match(
-    tabSource,
-    /const\s+curlCopyTimerRef\s*=\s*useRef<ReturnType<typeof setTimeout>\s*\|\s*null>\(null\)/,
-  );
-
-  // Unmount cleanup cancels both timers
-  assert.match(
-    tabSource,
-    /useEffect\(\(\)\s*=>\s*\{\s*return\s*\(\)\s*=>\s*\{[\s\S]*?clearResettableTimer\(secretCopyTimerRef\)[\s\S]*?clearResettableTimer\(curlCopyTimerRef\)[\s\S]*?\};\s*\},\s*\[\]\);/,
+  const hookCalls = tabSource.match(/\buseClipboardCopy\s*\(/g) ?? [];
+  assert.equal(
+    hookCalls.length,
+    2,
+    'api-keys-tab.tsx deve instanciar useClipboardCopy para os dois botões de cópia (chave e curl)',
   );
 
-  // handleCopySecret clears stale error on success and schedules resettable 2000ms timer
+  // Nenhum timer manual, ref de timer ou chamada direta a navigator.clipboard deve permanecer
+  assert.equal(/\bsetTimeout\s*\(/.test(tabSource), false, 'api-keys-tab.tsx não deve usar setTimeout manual');
+  assert.doesNotMatch(tabSource, /secretCopyTimerRef|curlCopyTimerRef/, 'api-keys-tab.tsx não deve manter refs manuais de timer');
+  assert.doesNotMatch(tabSource, /scheduleResettableTimer|clearResettableTimer/, 'api-keys-tab.tsx não deve gerenciar timers manuais de cópia');
+  assert.doesNotMatch(tabSource, /navigator\.clipboard/, 'api-keys-tab.tsx não deve chamar navigator.clipboard diretamente');
+
+  // Ambos os hooks limpam erro em onSuccess, registram erro em onError e anunciam via onAnnounce
+  assert.match(tabSource, /onSuccess:\s*\(\)\s*=>\s*\{\s*setError\(''\);\s*\}/);
+  assert.match(tabSource, /Não foi possível copiar a chave\. Confira a permissão do navegador\./);
+  assert.match(tabSource, /Não foi possível copiar o comando curl\. Confira a permissão do navegador\./);
+
+  // handleCopySecret e handleCopyCurl delegam ao hook useClipboardCopy
   const secretHandlerMatch = tabSource.match(
     /async function handleCopySecret\(\)\s*\{[\s\S]*?\n  \}/,
   );
   assert.ok(secretHandlerMatch, 'handleCopySecret deve existir em api-keys-tab.tsx');
   assert.match(
     secretHandlerMatch[0],
-    /await navigator\.clipboard\.writeText\(reveal\.secret\);[\s\S]*?setError\(''\);[\s\S]*?setCopied\(true\);[\s\S]*?scheduleResettableTimer\(secretCopyTimerRef,\s*\(\)\s*=>\s*setCopied\(false\),\s*2000\);/,
-  );
-  assert.match(
-    secretHandlerMatch[0],
-    /catch\s*\{[\s\S]*?clearResettableTimer\(secretCopyTimerRef\);[\s\S]*?setCopied\(false\);/,
+    /await\s+secretCopy\.copy\(reveal\.secret\);/,
+    'handleCopySecret deve delegar para secretCopy.copy(reveal.secret)',
   );
 
-  // handleCopyCurl clears stale error on success and schedules resettable 2000ms timer
   const curlHandlerMatch = tabSource.match(
     /async function handleCopyCurl\(\)\s*\{[\s\S]*?\n  \}/,
   );
   assert.ok(curlHandlerMatch, 'handleCopyCurl deve existir em api-keys-tab.tsx');
   assert.match(
     curlHandlerMatch[0],
-    /await navigator\.clipboard\.writeText\(buildVerifyCurlSnippet\(reveal\.secret,\s*reveal\.seat\)\);[\s\S]*?setError\(''\);[\s\S]*?setCopiedCurl\(true\);[\s\S]*?scheduleResettableTimer\(curlCopyTimerRef,\s*\(\)\s*=>\s*setCopiedCurl\(false\),\s*2000\);/,
-  );
-  assert.match(
-    curlHandlerMatch[0],
-    /catch\s*\{[\s\S]*?clearResettableTimer\(curlCopyTimerRef\);[\s\S]*?setCopiedCurl\(false\);/,
+    /await\s+curlCopy\.copy\(buildVerifyCurlSnippet\(reveal\.secret,\s*reveal\.seat\)\);/,
+    'handleCopyCurl deve delegar para curlCopy.copy(buildVerifyCurlSnippet(...))',
   );
 });
