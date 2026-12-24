@@ -19,9 +19,162 @@ export const PII_TOKENS = Object.freeze({
   phone: '[REDACTED_PHONE]',
 });
 
+/**
+ * Conjunto fechado de chaves aceitas por `createRetentionPolicy()` (disciplina F0.1/F0.2).
+ */
+export const ALLOWED_RETENTION_POLICY_KEYS = Object.freeze([
+  'id',
+  'scope',
+  'table',
+  'policyStatus',
+  'strategy',
+  'ttlMs',
+  'retentionDays',
+  'policyVersion',
+  'legalBasis',
+]);
+
+/**
+ * Conjunto fechado de chaves aceitas por `buildPurgeReceipt()` (disciplina F0.1/F0.2).
+ */
+export const ALLOWED_PURGE_RECEIPT_KEYS = Object.freeze([
+  'scope',
+  'policyStatus',
+  'policyVersion',
+  'nowMs',
+  'cutoffMs',
+  'cutoffDay',
+  'tables',
+]);
+
+/**
+ * Conjunto fechado de chaves aceitas em cada item de `tables` em `buildPurgeReceipt()`.
+ */
+export const ALLOWED_PURGE_TABLE_KEYS = Object.freeze([
+  'table',
+  'strategy',
+  'deleted',
+  'anonymized',
+  'shredded',
+]);
+
 const VALID_POLICY_STATUSES = new Set(['enforced', 'proposed-not-enforced']);
 const VALID_STRATEGIES = new Set(['delete', 'crypto-shred-anonymize']);
 const SAFE_IDENTIFIER = /^[a-z_][a-z0-9_]*$/i;
+
+function compareUtf16CodeUnits(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function isPlainObject(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+/**
+ * Valida fail-closed que um objeto plano contém apenas chaves pertencentes ao conjunto
+ * fechado `allowedKeys` e não apresenta colisões de chaves após normalização Unicode NFC.
+ *
+ * @param {Record<string, unknown>} obj
+ * @param {Iterable<string>} allowedKeys
+ * @param {string} [context]
+ * @returns {void}
+ */
+export function assertClosedKeys(obj, allowedKeys, context = 'objeto') {
+  if (!isPlainObject(obj)) {
+    throw new TypeError(`FAIL_CLOSED: entrada inválida para ${context}; esperado objeto plano.`);
+  }
+  if (!allowedKeys || typeof allowedKeys[Symbol.iterator] !== 'function') {
+    throw new TypeError(`FAIL_CLOSED: conjunto de chaves permitidas inválido para ${context}.`);
+  }
+  const allowedSet = new Set();
+  for (const key of allowedKeys) {
+    if (typeof key !== 'string') {
+      throw new TypeError(`FAIL_CLOSED: chave permitida não textual em ${context}.`);
+    }
+    allowedSet.add(key.normalize('NFC'));
+  }
+  const seenKeys = new Set();
+  for (const rawKey of Object.keys(obj)) {
+    const nfcKey = rawKey.normalize('NFC');
+    if (seenKeys.has(nfcKey)) {
+      throw new Error(`FAIL_CLOSED: colisão de chaves pós-NFC detectada em ${context}: "${nfcKey}".`);
+    }
+    seenKeys.add(nfcKey);
+    if (!allowedSet.has(nfcKey)) {
+      throw new TypeError(`FAIL_CLOSED: chave desconhecida não permitida em ${context}: "${rawKey}".`);
+    }
+  }
+}
+
+/**
+ * Canonicaliza recursivamente um valor segundo o pipeline `UTF-8 -> NFC -> JCS` (RFC 8785),
+ * rejeitando fail-closed números não finitos (`NaN`, `±Infinity`), tipos não-JSON
+ * (`undefined`, `bigint`, `symbol`, `function`), referências cíclicas e colisões de chaves pós-NFC.
+ *
+ * @param {unknown} value
+ * @param {WeakSet<object>} [seen]
+ * @returns {unknown}
+ */
+export function canonicalizeJcsValue(value, seen = new WeakSet()) {
+  if (value === null) return null;
+  const kind = typeof value;
+  if (kind === 'boolean') return value;
+  if (kind === 'string') return value.normalize('NFC');
+  if (kind === 'number') {
+    if (!Number.isFinite(value)) {
+      throw new RangeError('FAIL_CLOSED: número não finito (NaN/Infinity) rejeitado na canonicalização JCS.');
+    }
+    return Object.is(value, -0) ? 0 : value;
+  }
+  if (kind === 'undefined' || kind === 'bigint' || kind === 'symbol' || kind === 'function') {
+    throw new TypeError(`FAIL_CLOSED: tipo não suportado na canonicalização JCS: ${kind}.`);
+  }
+  if (Array.isArray(value)) {
+    if (seen.has(value)) {
+      throw new TypeError('FAIL_CLOSED: referência cíclica detectada na canonicalização JCS.');
+    }
+    seen.add(value);
+    const out = new Array(value.length);
+    try {
+      for (let i = 0; i < value.length; i += 1) {
+        if (!Object.hasOwn(value, i)) {
+          throw new TypeError('FAIL_CLOSED: array esparso (undefined implícito) rejeitado na canonicalização JCS.');
+        }
+        out[i] = canonicalizeJcsValue(value[i], seen);
+      }
+      return out;
+    } finally {
+      seen.delete(value);
+    }
+  }
+  if (!isPlainObject(value)) {
+    throw new TypeError('FAIL_CLOSED: objeto não plano rejeitado na canonicalização JCS.');
+  }
+  if (seen.has(value)) {
+    throw new TypeError('FAIL_CLOSED: referência cíclica detectada na canonicalização JCS.');
+  }
+  seen.add(value);
+  try {
+    const normalizedEntries = new Map();
+    for (const rawKey of Object.keys(value)) {
+      const nfcKey = rawKey.normalize('NFC');
+      if (normalizedEntries.has(nfcKey)) {
+        throw new Error(`FAIL_CLOSED: colisão de chaves pós-NFC detectada na canonicalização JCS: "${nfcKey}".`);
+      }
+      normalizedEntries.set(nfcKey, value[rawKey]);
+    }
+    const sortedKeys = [...normalizedEntries.keys()].sort(compareUtf16CodeUnits);
+    const out = {};
+    for (const key of sortedKeys) {
+      out[key] = canonicalizeJcsValue(normalizedEntries.get(key), seen);
+    }
+    return out;
+  } finally {
+    seen.delete(value);
+  }
+}
 
 const DEFAULT_SKIP_KEYS = new Set([
   'id',
@@ -92,21 +245,48 @@ const DEFAULT_SKIP_KEYS = new Set([
  * @property {{ cpf: number, cnpj: number, email: number, phone: number, total: number }} counts
  */
 
-function canonicalize(value) {
-  if (Array.isArray(value)) return value.map(canonicalize);
-  if (value && typeof value === 'object') {
-    const out = {};
-    for (const key of Object.keys(value).sort()) {
-      out[key] = canonicalize(value[key]);
-    }
-    return out;
+const PLACEHOLDER_VALUE_RE = /^(?:todo|tbd|fixme|placeholder|xxx|n\/a)$/i;
+
+function assertNonPlaceholderString(value, fieldName, context) {
+  if (typeof value !== 'string') {
+    throw new TypeError(`FAIL_CLOSED: campo textual obrigatório inválido (${fieldName}) em ${context}.`);
   }
-  return value;
+  const normalized = value.normalize('NFC').trim();
+  if (!normalized || PLACEHOLDER_VALUE_RE.test(normalized)) {
+    throw new RangeError(`FAIL_CLOSED: valor vazio ou placeholder rejeitado (${fieldName}) em ${context}.`);
+  }
+  return normalized;
+}
+
+function assertNonNegativeSafeInteger(entry, fieldName, context) {
+  if (!Object.hasOwn(entry, fieldName)) {
+    return 0;
+  }
+  const raw = entry[fieldName];
+  if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 0) {
+    throw new RangeError(
+      `FAIL_CLOSED: contador inválido (${fieldName}) em ${context}; esperado inteiro seguro não negativo.`,
+    );
+  }
+  return Object.is(raw, -0) ? 0 : raw;
+}
+
+function serializeJcs(canonicalValue) {
+  if (canonicalValue === null || typeof canonicalValue !== 'object') {
+    return JSON.stringify(canonicalValue);
+  }
+  if (Array.isArray(canonicalValue)) {
+    return `[${canonicalValue.map(serializeJcs).join(',')}]`;
+  }
+  const keys = Object.keys(canonicalValue).sort(compareUtf16CodeUnits);
+  const parts = keys.map((key) => `${JSON.stringify(key)}:${serializeJcs(canonicalValue[key])}`);
+  return `{${parts.join(',')}}`;
 }
 
 export function sha256Canonical(value) {
+  const canonical = canonicalizeJcsValue(value);
   return createHash('sha256')
-    .update(JSON.stringify(canonicalize(value)))
+    .update(serializeJcs(canonical), 'utf8')
     .digest('hex');
 }
 
@@ -151,9 +331,8 @@ export function normalizeNowMs(nowInput = Date.now()) {
  * @returns {Readonly<RetentionPolicy>}
  */
 export function createRetentionPolicy(spec) {
-  if (!spec || typeof spec !== 'object') {
-    throw new TypeError('Especificação de política de retenção obrigatória.');
-  }
+  assertClosedKeys(spec, ALLOWED_RETENTION_POLICY_KEYS, 'createRetentionPolicy');
+
   const {
     id,
     scope,
@@ -164,44 +343,61 @@ export function createRetentionPolicy(spec) {
     legalBasis = 'LGPD art. 15 e art. 16 (eliminação após término do tratamento)',
   } = spec;
 
-  if (typeof id !== 'string' || !id.trim()) {
-    throw new TypeError('Identificador da política de retenção inválido.');
-  }
-  if (typeof scope !== 'string' || !scope.trim()) {
-    throw new TypeError('Escopo da política de retenção inválido.');
-  }
-  if (typeof table !== 'string' || !SAFE_IDENTIFIER.test(table)) {
+  const normalizedId = assertNonPlaceholderString(id, 'id', 'createRetentionPolicy');
+  const normalizedScope = assertNonPlaceholderString(scope, 'scope', 'createRetentionPolicy');
+  if (typeof table !== 'string' || !SAFE_IDENTIFIER.test(table.normalize('NFC'))) {
     throw new TypeError('Nome de tabela inválido na política de retenção.');
   }
+  const normalizedTable = table.normalize('NFC');
   if (!VALID_POLICY_STATUSES.has(policyStatus)) {
     throw new RangeError(`policyStatus inválido: ${policyStatus}`);
   }
   if (!VALID_STRATEGIES.has(strategy)) {
     throw new RangeError(`strategy inválida: ${strategy}`);
   }
+  const normalizedPolicyVersion = assertNonPlaceholderString(
+    policyVersion,
+    'policyVersion',
+    'createRetentionPolicy',
+  );
+  const normalizedLegalBasis = assertNonPlaceholderString(
+    legalBasis,
+    'legalBasis',
+    'createRetentionPolicy',
+  );
+
+  const hasTtlMs = Object.hasOwn(spec, 'ttlMs') && spec.ttlMs !== undefined;
+  const hasRetentionDays = Object.hasOwn(spec, 'retentionDays') && spec.retentionDays !== undefined;
+  if (hasTtlMs && (typeof spec.ttlMs !== 'number' || !Number.isFinite(spec.ttlMs) || spec.ttlMs <= 0)) {
+    throw new RangeError('FAIL_CLOSED: ttlMs deve ser um número finito positivo na política de retenção.');
+  }
+  if (
+    hasRetentionDays &&
+    (typeof spec.retentionDays !== 'number' || !Number.isFinite(spec.retentionDays) || spec.retentionDays <= 0)
+  ) {
+    throw new RangeError('FAIL_CLOSED: retentionDays deve ser um número finito positivo na política de retenção.');
+  }
 
   let ttlMs = spec.ttlMs;
   let retentionDays = spec.retentionDays;
-  if (typeof ttlMs === 'number' && Number.isFinite(ttlMs) && ttlMs > 0) {
-    retentionDays = typeof retentionDays === 'number' && Number.isFinite(retentionDays) && retentionDays > 0
-      ? retentionDays
-      : ttlMs / DAY_MS;
-  } else if (typeof retentionDays === 'number' && Number.isFinite(retentionDays) && retentionDays > 0) {
+  if (hasTtlMs) {
+    retentionDays = hasRetentionDays ? retentionDays : ttlMs / DAY_MS;
+  } else if (hasRetentionDays) {
     ttlMs = Math.trunc(retentionDays * DAY_MS);
   } else {
     throw new RangeError('Informe ttlMs ou retentionDays positivo na política de retenção.');
   }
 
   return Object.freeze({
-    id: id.trim(),
-    scope: scope.trim(),
-    table,
+    id: normalizedId,
+    scope: normalizedScope,
+    table: normalizedTable,
     policyStatus,
     strategy,
     ttlMs: Math.trunc(ttlMs),
     retentionDays,
-    policyVersion,
-    legalBasis,
+    policyVersion: normalizedPolicyVersion,
+    legalBasis: normalizedLegalBasis,
   });
 }
 
@@ -220,31 +416,77 @@ export function createRetentionPolicy(spec) {
  * @returns {Readonly<RetentionPurgeReceipt>}
  */
 export function buildPurgeReceipt(input) {
+  assertClosedKeys(input, ALLOWED_PURGE_RECEIPT_KEYS, 'buildPurgeReceipt');
+
+  const scope = assertNonPlaceholderString(input.scope, 'scope', 'buildPurgeReceipt');
+  const policyStatus = Object.hasOwn(input, 'policyStatus') && input.policyStatus !== undefined
+    ? input.policyStatus
+    : 'enforced';
+  if (!VALID_POLICY_STATUSES.has(policyStatus)) {
+    throw new RangeError(`FAIL_CLOSED: policyStatus inválido em buildPurgeReceipt: ${String(policyStatus)}`);
+  }
+  const policyVersion = Object.hasOwn(input, 'policyVersion') && input.policyVersion !== undefined
+    ? assertNonPlaceholderString(input.policyVersion, 'policyVersion', 'buildPurgeReceipt')
+    : RETENTION_POLICY_VERSION;
+
   const executedAtMs = normalizeNowMs(input.nowMs);
   const executedAtIso = new Date(executedAtMs).toISOString();
-  const normalizedTables = (input.tables ?? [])
-    .map((entry) => ({
-      table: String(entry.table),
-      strategy: entry.strategy ?? 'delete',
-      deleted: Number(entry.deleted ?? 0),
-      anonymized: Number(entry.anonymized ?? 0),
-      shredded: Number(entry.shredded ?? 0),
-    }))
-    .sort((a, b) => a.table.localeCompare(b.table));
+
+  let cutoffMs = null;
+  if (Object.hasOwn(input, 'cutoffMs') && input.cutoffMs !== undefined && input.cutoffMs !== null) {
+    if (typeof input.cutoffMs !== 'number' || !Number.isFinite(input.cutoffMs)) {
+      throw new RangeError('FAIL_CLOSED: cutoffMs deve ser um número finito ou null em buildPurgeReceipt.');
+    }
+    cutoffMs = Object.is(input.cutoffMs, -0) ? 0 : input.cutoffMs;
+  }
+
+  let cutoffDay = null;
+  if (Object.hasOwn(input, 'cutoffDay') && input.cutoffDay !== undefined && input.cutoffDay !== null) {
+    cutoffDay = assertNonPlaceholderString(input.cutoffDay, 'cutoffDay', 'buildPurgeReceipt');
+  }
+
+  if (!Array.isArray(input.tables)) {
+    throw new TypeError('FAIL_CLOSED: tables deve ser um array em buildPurgeReceipt.');
+  }
+
+  const normalizedTables = input.tables
+    .map((entry) => {
+      assertClosedKeys(entry, ALLOWED_PURGE_TABLE_KEYS, 'buildPurgeReceipt.tables');
+      const table = assertNonPlaceholderString(entry.table, 'table', 'buildPurgeReceipt.tables');
+      const strategy = Object.hasOwn(entry, 'strategy') && entry.strategy !== undefined ? entry.strategy : 'delete';
+      if (!VALID_STRATEGIES.has(strategy)) {
+        throw new RangeError(`FAIL_CLOSED: strategy inválida em buildPurgeReceipt.tables: ${String(strategy)}`);
+      }
+      return {
+        table,
+        strategy,
+        deleted: assertNonNegativeSafeInteger(entry, 'deleted', 'buildPurgeReceipt.tables'),
+        anonymized: assertNonNegativeSafeInteger(entry, 'anonymized', 'buildPurgeReceipt.tables'),
+        shredded: assertNonNegativeSafeInteger(entry, 'shredded', 'buildPurgeReceipt.tables'),
+      };
+    })
+    .sort((a, b) => compareUtf16CodeUnits(a.table, b.table));
 
   const totalDeleted = normalizedTables.reduce((sum, t) => sum + t.deleted, 0);
   const totalAnonymized = normalizedTables.reduce((sum, t) => sum + t.anonymized, 0);
   const totalShredded = normalizedTables.reduce((sum, t) => sum + t.shredded, 0);
+  if (
+    !Number.isSafeInteger(totalDeleted) ||
+    !Number.isSafeInteger(totalAnonymized) ||
+    !Number.isSafeInteger(totalShredded)
+  ) {
+    throw new RangeError('FAIL_CLOSED: soma de contadores excede inteiro seguro em buildPurgeReceipt.');
+  }
 
   const payload = {
     domain: RETENTION_RECEIPT_DOMAIN,
-    scope: String(input.scope),
-    policyStatus: input.policyStatus ?? 'enforced',
-    policyVersion: input.policyVersion ?? RETENTION_POLICY_VERSION,
+    scope,
+    policyStatus,
+    policyVersion,
     executedAtMs,
     executedAtIso,
-    cutoffMs: input.cutoffMs ?? null,
-    cutoffDay: input.cutoffDay ?? null,
+    cutoffMs,
+    cutoffDay,
     tables: normalizedTables,
     totalDeleted,
     totalAnonymized,

@@ -22,6 +22,7 @@ import numpy as np
 from arkhe_validators import agi_validators
 
 from arkhe_rsi_jax import agi_params
+from arkhe_rsi_jax._canonical_jcs import canonical_jcs_bytes
 
 CERT_SCHEMA_VERSION = "arkhe.rsi.neural_abstraction_cert.v1"
 CERT_DOMAIN = "ARKHE:RSI:NEURAL_ABSTRACTION_CERT:v1"
@@ -55,13 +56,7 @@ class NeuralCertificateError(ValueError):
 
 
 def _canonical_json_bytes(obj: Any) -> bytes:
-    return json.dumps(
-        obj,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-        allow_nan=False,
-    ).encode("utf-8")
+    return canonical_jcs_bytes(obj)
 
 
 def _blake3_domain_hex(domain: str, payload: bytes) -> str:

@@ -21,6 +21,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -45,6 +46,8 @@ INFRA_DIR = ROOT / "ops/multicloud/infra"
 DEV_MAIN_TF = INFRA_DIR / "environments/dev/main.tf"
 AWS_EKS_MAIN_TF = INFRA_DIR / "modules/aws-eks/main.tf"
 AZURE_AKS_MAIN_TF = INFRA_DIR / "modules/azure-aks/main.tf"
+MULTICLOUD_POLICIES_DIR = ROOT / "ops/multicloud/policies"
+TERRAFORM_REGO = MULTICLOUD_POLICIES_DIR / "terraform.rego"
 ARGOCD_APP_PROJECT = ROOT / "ops/multicloud/gitops/projects/arkhe.yaml.example"
 ARGOCD_DATA_PLANE_APPSET = ROOT / "ops/multicloud/gitops/applicationsets/data-plane.yaml"
 ENTERPRISE_CADDYFILE = ROOT / "ops/enterprise/Caddyfile"
@@ -854,6 +857,14 @@ class NetworkZeroTrustMeshTests(unittest.TestCase):
         self.assertIn('resource "azurerm_network_security_group" "data_plane"', azure_tf)
         self.assertIn('resource "azurerm_network_watcher_flow_log" "workload_plane"', azure_tf)
         self.assertIn('resource "azurerm_network_watcher_flow_log" "data_plane"', azure_tf)
+        self.assertNotIn(
+            'var.flow_logs_storage_account_id != ""',
+            azure_tf,
+            "azure-aks/main.tf não pode manter guarda fail-open var.flow_logs_storage_account_id != '' no count.",
+        )
+        self.assertIn("precondition {", azure_tf)
+        self.assertIn("workload_flow_log_id", azure_tf)
+        self.assertIn("data_flow_log_id", azure_tf)
         self.assertIn("AllowWorkloadToDataPgBouncer", azure_tf)
         self.assertIn("DenyPublicToData", azure_tf)
         self.assertIn("DenyInternetOutbound", azure_tf)
@@ -914,6 +925,239 @@ class NetworkZeroTrustMeshTests(unittest.TestCase):
                 0,
                 f"terraform validate falhou:\n{val_res.stdout}\n{val_res.stderr}",
             )
+
+    def test_azure_aks_flow_logs_fail_closed_contract(self) -> None:
+        azure_tf = AZURE_AKS_MAIN_TF.read_text(encoding="utf-8")
+        dev_tf = DEV_MAIN_TF.read_text(encoding="utf-8")
+        tf_rego = TERRAFORM_REGO.read_text(encoding="utf-8")
+
+        # (a) Ausência da guarda fail-open no count e presença de count = var.enable_flow_logs ? 1 : 0
+        #     + (b) lifecycle.precondition obrigatória nos dois recursos azurerm_network_watcher_flow_log
+        self.assertNotIn(
+            'var.flow_logs_storage_account_id != ""',
+            azure_tf,
+            "azure-aks/main.tf não pode condicionar silenciosamente count a flow_logs_storage_account_id != ''.",
+        )
+        for resource_name in ("workload_plane", "data_plane"):
+            fl_match = re.search(
+                rf'resource\s+"azurerm_network_watcher_flow_log"\s+"{resource_name}"\s*\{{(?P<body>.*?)\n\}}',
+                azure_tf,
+                flags=re.DOTALL,
+            )
+            self.assertIsNotNone(
+                fl_match,
+                f"azure-aks/main.tf deve declarar azurerm_network_watcher_flow_log.{resource_name}.",
+            )
+            fl_body = fl_match.group("body")
+            self.assertRegex(
+                fl_body,
+                r"count\s*=\s*var\.enable_flow_logs\s*\?\s*1\s*:\s*0",
+                f"azurerm_network_watcher_flow_log.{resource_name} deve usar count = var.enable_flow_logs ? 1 : 0.",
+            )
+            self.assertNotRegex(
+                fl_body,
+                r"count\s*=[^\n]*flow_logs_storage_account_id",
+                f"azurerm_network_watcher_flow_log.{resource_name} não pode referenciar flow_logs_storage_account_id em count.",
+            )
+            self.assertRegex(
+                fl_body,
+                r"lifecycle\s*\{[^}]*precondition\s*\{[^}]*length\(trimspace\(var\.flow_logs_storage_account_id\)\)\s*>\s*0",
+                f"azurerm_network_watcher_flow_log.{resource_name} deve declarar lifecycle.precondition validando flow_logs_storage_account_id.",
+            )
+
+        # Validação de formato ARM fechado (sem placeholders) em azure-aks e environments/dev
+        arm_regex_token = (
+            r"^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/"
+            r"Microsoft\\.Storage/storageAccounts/[a-z0-9]{3,24}$"
+        )
+        aks_var_match = re.search(
+            r'variable\s+"flow_logs_storage_account_id"\s*\{(?P<body>.*?)\n\}',
+            azure_tf,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(aks_var_match)
+        self.assertIn("validation {", aks_var_match.group("body"))
+        self.assertIn(arm_regex_token, aks_var_match.group("body"))
+
+        dev_var_match = re.search(
+            r'variable\s+"azure_flow_logs_storage_account_id"\s*\{(?P<body>.*?)\n\}',
+            dev_tf,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(dev_var_match)
+        dev_var_body = dev_var_match.group("body")
+        self.assertNotRegex(
+            dev_var_body,
+            r'default\s*=\s*""',
+            "environments/dev/main.tf não pode manter default = '' silencioso em azure_flow_logs_storage_account_id.",
+        )
+        self.assertIn("validation {", dev_var_body)
+        self.assertIn("var.azure_enable_flow_logs", dev_var_body)
+        self.assertIn(arm_regex_token, dev_var_body)
+
+        # (c) output.enable_flow_logs e output.network_segmentation derivados dos recursos criados
+        #     e expondo workload_flow_log_id e data_flow_log_id
+        effective_expr = (
+            "length(azurerm_network_watcher_flow_log.workload_plane) == 1 && "
+            "length(azurerm_network_watcher_flow_log.data_plane) == 1"
+        )
+        enable_out_match = re.search(
+            r'output\s+"enable_flow_logs"\s*\{(?P<body>.*?)\n\}',
+            azure_tf,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(enable_out_match)
+        self.assertIn(
+            effective_expr,
+            enable_out_match.group("body"),
+            "output.enable_flow_logs deve derivar dos recursos azurerm_network_watcher_flow_log efetivamente criados.",
+        )
+        self.assertNotIn(
+            "var.enable_flow_logs",
+            enable_out_match.group("body"),
+            "output.enable_flow_logs não pode apenas espelhar var.enable_flow_logs.",
+        )
+
+        seg_out_match = re.search(
+            r'output\s+"network_segmentation"\s*\{(?P<body>.*?)\n\}',
+            azure_tf,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(seg_out_match)
+        seg_body = seg_out_match.group("body")
+        self.assertIn(effective_expr, seg_body)
+        self.assertNotIn("enable_flow_logs            = var.enable_flow_logs", seg_body)
+        self.assertRegex(
+            seg_body,
+            r"workload_flow_log_id\s*=\s*length\(azurerm_network_watcher_flow_log\.workload_plane\)\s*>\s*0",
+            "output.network_segmentation deve expor workload_flow_log_id derivado do recurso criado.",
+        )
+        self.assertRegex(
+            seg_body,
+            r"data_flow_log_id\s*=\s*length\(azurerm_network_watcher_flow_log\.data_plane\)\s*>\s*0",
+            "output.network_segmentation deve expor data_flow_log_id derivado do recurso criado.",
+        )
+
+        # (d) Regra OPA/Rego em terraform.rego bloqueando regressão fail-open e ausência de precondition
+        self.assertIn("input.resource.azurerm_network_watcher_flow_log", tf_rego)
+        self.assertIn("flow_logs_storage_account_id", tf_rego)
+        self.assertIn("flow_log_has_storage_precondition", tf_rego)
+
+        conftest_bin = shutil.which("conftest")
+        if not conftest_bin:
+            return
+
+        # Positivo: módulos reais devem passar no Conftest
+        pos_res = subprocess.run(
+            [
+                conftest_bin,
+                "test",
+                "-p",
+                str(MULTICLOUD_POLICIES_DIR),
+                "--namespace",
+                "terraform",
+                str(AZURE_AKS_MAIN_TF),
+                str(DEV_MAIN_TF),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            pos_res.returncode,
+            0,
+            f"conftest test rejeitou módulos válidos:\n{pos_res.stdout}\n{pos_res.stderr}",
+        )
+
+        # Negativos: módulo sintético com guarda fail-open no count e módulo sem precondition devem ser rejeitados
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+
+            fail_open_tf = tmp_path / "fail_open_flow_log.tf"
+            fail_open_tf.write_text(
+                "\n".join(
+                    [
+                        "locals {",
+                        "  finops_tags = {",
+                        '    cost_center = "arkhe-platform"',
+                        '    environment = "dev"',
+                        '    module      = "azure-aks"',
+                        "  }",
+                        "}",
+                        'resource "azurerm_network_watcher_flow_log" "workload_plane" {',
+                        '  count              = var.enable_flow_logs && var.flow_logs_storage_account_id != "" ? 1 : 0',
+                        "  storage_account_id = var.flow_logs_storage_account_id",
+                        "  tags               = local.finops_tags",
+                        "}",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+                newline="\n",
+            )
+            bad_fail_open = subprocess.run(
+                [
+                    conftest_bin,
+                    "test",
+                    "-p",
+                    str(MULTICLOUD_POLICIES_DIR),
+                    "--namespace",
+                    "terraform",
+                    str(fail_open_tf),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(
+                bad_fail_open.returncode,
+                0,
+                "conftest test aceitou indevidamente azurerm_network_watcher_flow_log com count fail-open.",
+            )
+            self.assertIn("azurerm_network_watcher_flow_log.workload_plane", bad_fail_open.stdout)
+
+            no_precond_tf = tmp_path / "no_precondition_flow_log.tf"
+            no_precond_tf.write_text(
+                "\n".join(
+                    [
+                        "locals {",
+                        "  finops_tags = {",
+                        '    cost_center = "arkhe-platform"',
+                        '    environment = "dev"',
+                        '    module      = "azure-aks"',
+                        "  }",
+                        "}",
+                        'resource "azurerm_network_watcher_flow_log" "data_plane" {',
+                        "  count              = var.enable_flow_logs ? 1 : 0",
+                        "  storage_account_id = var.flow_logs_storage_account_id",
+                        "  tags               = local.finops_tags",
+                        "}",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+                newline="\n",
+            )
+            bad_no_precond = subprocess.run(
+                [
+                    conftest_bin,
+                    "test",
+                    "-p",
+                    str(MULTICLOUD_POLICIES_DIR),
+                    "--namespace",
+                    "terraform",
+                    str(no_precond_tf),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(
+                bad_no_precond.returncode,
+                0,
+                "conftest test aceitou indevidamente azurerm_network_watcher_flow_log sem lifecycle.precondition.",
+            )
+            self.assertIn("azurerm_network_watcher_flow_log.data_plane", bad_no_precond.stdout)
 
     def test_staging_overlays_enable_cilium_mtls_and_l7(self) -> None:
         helm = shutil.which("helm")
