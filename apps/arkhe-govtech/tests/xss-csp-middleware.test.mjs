@@ -210,6 +210,11 @@ test('G4/G11: next.config.mjs remove CSP estático e CSP-Report-Only duplicado e
     false,
     `/govtech/offline.html CSP não pode usar script-src 'unsafe-inline': ${offlineCsp}`,
   );
+  assert.match(
+    offlineCsp,
+    /require-trusted-types-for\s+'script'/,
+    `/govtech/offline.html CSP em next.config.mjs deve exigir require-trusted-types-for 'script', obtido: ${offlineCsp}`,
+  );
 
   const metaCspMatch = offlineHtml.match(
     /<meta\s+http-equiv="Content-Security-Policy"\s+content="([^"]+)"/,
@@ -224,6 +229,11 @@ test('G4/G11: next.config.mjs remove CSP estático e CSP-Report-Only duplicado e
     /script-src[^;]*'unsafe-inline'/.test(metaCsp),
     false,
     `meta CSP de offline.html não pode usar script-src 'unsafe-inline': ${metaCsp}`,
+  );
+  assert.match(
+    metaCsp,
+    /require-trusted-types-for\s+'script'/,
+    `meta CSP de public/govtech/offline.html deve exigir require-trusted-types-for 'script', obtido: ${metaCsp}`,
   );
 });
 

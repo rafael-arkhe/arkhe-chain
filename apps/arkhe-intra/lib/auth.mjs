@@ -6,6 +6,11 @@ import { local } from './paths.mjs';
 import { cloneAccount, indexOwners, initialRoleHistory, replayAccountLifecycle } from './account-state.mjs';
 import { db } from './store.mjs';
 import { verifySignature } from './crypto.mjs';
+import {
+  recordAuthFailureAndDetect,
+  recordSuccessfulLoginAndDetect,
+  verifyAndConsumeAccountTotp,
+} from './auth-security.mjs';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 const scryptAsync = promisify(scrypt);
@@ -126,13 +131,23 @@ function prepareLoginAttempt(email) {
   return {
     connection,
     subject,
+    normalizedEmail,
     user,
     salt: user?.salt || 'invalid-account',
     expected: user ? Buffer.from(user.passwordHash, 'hex') : Buffer.alloc(64),
   };
 }
 
-function finalizeLoginAttempt({ connection, subject, user, expected }, actual) {
+function recordFailedAttempt(connection, subject, now) {
+  connection
+    .prepare(
+      'INSERT INTO login_attempts(subject, count, until_ms) VALUES(?, 1, ?) ON CONFLICT(subject) DO UPDATE SET count = CASE WHEN login_attempts.until_ms > ? THEN login_attempts.count + 1 ELSE 1 END, until_ms = excluded.until_ms',
+    )
+    .run(subject, now + 900000, now);
+  return connection.prepare('SELECT count FROM login_attempts WHERE subject=?').get(subject)?.count ?? 1;
+}
+
+function finalizeLoginAttempt({ connection, subject, normalizedEmail, user, expected }, actual, options = {}) {
   const now = Date.now();
   const currentUser = user ? loadAccountSnapshot().byId.get(user.id) : null;
   const matches =
@@ -141,17 +156,57 @@ function finalizeLoginAttempt({ connection, subject, user, expected }, actual) {
     currentUser.passwordHash === user.passwordHash &&
     timingSafeEqual(actual, expected);
   if (!matches) {
-    connection
-      .prepare(
-        'INSERT INTO login_attempts(subject, count, until_ms) VALUES(?, 1, ?) ON CONFLICT(subject) DO UPDATE SET count = CASE WHEN login_attempts.until_ms > ? THEN login_attempts.count + 1 ELSE 1 END, until_ms = excluded.until_ms',
-      )
-      .run(subject, now + 900000, now);
+    const attemptCount = recordFailedAttempt(connection, subject, now);
+    recordAuthFailureAndDetect({
+      email: normalizedEmail || null,
+      userId: currentUser?.id || null,
+      reason: 'invalid_credentials',
+      attemptCount,
+      context: options?.context,
+      policy: options?.policy,
+    });
     throw Object.assign(new Error('E-mail ou senha inválidos.'), { status: 401 });
   }
+
+  const totp = verifyAndConsumeAccountTotp(currentUser.id, options?.totpCode, {
+    nowMs: options?.context?.nowMs,
+  });
+  if (totp.required && !totp.valid) {
+    if (totp.reason === 'missing_code') {
+      throw Object.assign(
+        new Error('Autenticação em dois fatores (2FA) obrigatória. Informe o código TOTP do seu aplicativo autenticador.'),
+        { status: 401, code: 'TOTP_REQUIRED', totpRequired: true },
+      );
+    }
+    const attemptCount = recordFailedAttempt(connection, subject, now);
+    recordAuthFailureAndDetect({
+      email: currentUser.email,
+      userId: currentUser.id,
+      reason: totp.reason,
+      attemptCount,
+      context: options?.context,
+      policy: options?.policy,
+    });
+    const isReplayed = totp.reason === 'replayed';
+    const message = isReplayed
+      ? 'Código TOTP já utilizado neste intervalo. Aguarde o próximo código do aplicativo autenticador.'
+      : 'Código 2FA (TOTP) inválido. Verifique o aplicativo autenticador e tente novamente.';
+    throw Object.assign(new Error(message), {
+      status: 401,
+      code: isReplayed ? 'TOTP_REPLAYED' : 'TOTP_INVALID',
+      totpRequired: true,
+    });
+  }
+
   connection.prepare('DELETE FROM login_attempts WHERE subject=?').run(subject);
   maybeSweepExpiredAuthState(connection, now);
   const token = randomBytes(32).toString('hex');
   connection.prepare('INSERT INTO sessions VALUES(?,?,?)').run(hash(token), currentUser.id, now + 28800000);
+  recordSuccessfulLoginAndDetect({
+    user: currentUser,
+    context: options?.context,
+    policy: options?.policy,
+  });
   return { token, user: publicUser(currentUser) };
 }
 
@@ -159,20 +214,21 @@ export function accounts() {
   return [...loadAccountSnapshot().byId.values()].map(cloneAccount);
 }
 /**
- * Autentica uma conta por e-mail e senha de forma assíncrona fora do event loop (libuv threadpool).
+ * Autentica uma conta por e-mail, senha e (quando ativo) código 2FA TOTP de forma assíncrona fora do event loop.
  *
  * Contrato assíncrono: retorna uma `Promise` resolvida com `{ token, user }`
- * ou rejeitada com erro contendo `status` HTTP (`401` para credenciais
- * inválidas ou conta revogada, `429` para limite de tentativas excedido).
+ * ou rejeitada com erro contendo `status` HTTP (`401` para credenciais/TOTP
+ * inválidos, ausentes, reutilizados ou conta revogada, `429` para limite excedido).
  *
  * @param {string} email
  * @param {string} password
+ * @param {{ totpCode?: string, context?: { ip?: string | null, userAgent?: string | null, origin?: string | null, nowMs?: number }, policy?: object }} [options]
  * @returns {Promise<{ token: string, user: ReturnType<typeof publicUser> }>}
  */
-export async function login(email, password) {
+export async function login(email, password, options = {}) {
   const attempt = prepareLoginAttempt(email);
   const actual = await scryptAsync(typeof password === 'string' ? password : '', attempt.salt, 64);
-  return finalizeLoginAttempt(attempt, actual);
+  return finalizeLoginAttempt(attempt, actual, options);
 }
 export function publicUser(user) { return { id: user.id, name: user.name, email: user.email, role: user.role, publicKey: user.publicKey }; }
 export function session(token) {

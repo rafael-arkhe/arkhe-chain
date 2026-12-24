@@ -1,7 +1,5 @@
 use crate::replay_store::{PersistentReplayStore, ReplayError};
-use arkhe_governance_journal::{
-    SlhDsaContingencyEntry, SlhDsaContingencyTrustPolicy, SlhDsaEmergencyRotationParams,
-};
+use arkhe_governance_journal::{SlhDsaContingencyEntry, VerifiedSlhDsaContingencyEnvelope};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc};
 use std::time::{Duration, Instant};
@@ -60,22 +58,6 @@ pub struct RecordGatewayEventRequest {
     pub recorded_at: u64,
 }
 
-/// Parâmetros de comando para verificação FIPS 205 e persistência atômica de envelope de
-/// contingência `SLH-DSA-SHA2-128s` (e eventual rotação emergencial) no diário SQLite WAL.
-#[derive(Debug, Clone)]
-pub struct VerifyAndRecordSlhDsaContingencyRequest {
-    pub chain_id: String,
-    pub rotation_epoch: u64,
-    pub payload: Vec<u8>,
-    pub public_key: Vec<u8>,
-    pub signature: Vec<u8>,
-    pub fips205_context: Vec<u8>,
-    pub quorum_root_commitment: [u8; 32],
-    pub recorded_at: u64,
-    pub trust_policy: SlhDsaContingencyTrustPolicy,
-    pub emergency_rotation: Option<SlhDsaEmergencyRotationParams>,
-}
-
 /// Parâmetros de comando para registro atômico de rotação emergencial SLH-DSA (I-WG-06)
 /// no diário SQLite WAL.
 #[derive(Debug, Clone)]
@@ -97,10 +79,11 @@ pub enum ReplayJournalCommand {
         request: RecordGatewayEventRequest,
         reply: ReplySender<Result<usize, ReplayError>>,
     },
-    /// Verifica assinatura FIPS 205, política de confiança, payload canônico e monotonicidade,
-    /// persistindo atomicamente envelope de contingência e rotação emergencial em `BEGIN IMMEDIATE`.
-    VerifyAndRecordSlhDsaContingencyAtomic {
-        request: VerifyAndRecordSlhDsaContingencyRequest,
+    /// Persiste atomicamente um envelope de contingência `SLH-DSA-SHA2-128s` já verificado
+    /// off-chain (e eventual rotação emergencial) em `BEGIN IMMEDIATE` sem executar
+    /// criptografia FIPS 205 na thread do ator SQLite WAL.
+    RecordVerifiedSlhDsaContingencyAtomic {
+        envelope: VerifiedSlhDsaContingencyEnvelope,
         reply: ReplySender<Result<(SlhDsaContingencyEntry, bool), ReplayError>>,
     },
     /// Registra atomicamente rotação emergencial constitucional SLH-DSA (I-WG-06).
@@ -183,19 +166,10 @@ impl ReplayJournalActor {
                     }
                     reply.send(result);
                 }
-                ReplayJournalCommand::VerifyAndRecordSlhDsaContingencyAtomic { request, reply } => {
-                    let result = self.store.verify_and_record_slh_dsa_contingency_atomic(
-                        &request.chain_id,
-                        request.rotation_epoch,
-                        &request.payload,
-                        &request.public_key,
-                        &request.signature,
-                        &request.fips205_context,
-                        request.quorum_root_commitment,
-                        request.recorded_at,
-                        &request.trust_policy,
-                        request.emergency_rotation.as_ref(),
-                    );
+                ReplayJournalCommand::RecordVerifiedSlhDsaContingencyAtomic { envelope, reply } => {
+                    let result = self
+                        .store
+                        .record_verified_slh_dsa_contingency_atomic(envelope);
                     match &result {
                         Ok(_) => self.healthy.store(true, Ordering::Release),
                         Err(ReplayError::Persistence(_)) => {
@@ -291,19 +265,20 @@ impl ReplayJournalHandle {
         }
     }
 
-    /// Verifica off-chain (FIPS 205) e persiste atomicamente envelope de contingência e eventual
-    /// rotação emergencial `SLH-DSA-SHA2-128s` em uma única transação `BEGIN IMMEDIATE` (assíncrono).
-    pub async fn verify_and_record_slh_dsa_contingency_atomic(
+    /// Persiste atomicamente um [`VerifiedSlhDsaContingencyEnvelope`] já verificado off-chain
+    /// (e eventual rotação emergencial `SLH-DSA-SHA2-128s`) em uma única transação
+    /// `BEGIN IMMEDIATE` (assíncrono).
+    pub async fn record_verified_slh_dsa_contingency_atomic(
         &self,
-        request: VerifyAndRecordSlhDsaContingencyRequest,
+        envelope: VerifiedSlhDsaContingencyEnvelope,
     ) -> Result<(SlhDsaContingencyEntry, bool), JournalActorError> {
         let tx = self
             .tx
             .as_ref()
             .ok_or(JournalActorError::ActorUnavailable)?;
         let (reply_tx, reply_rx) = oneshot::channel();
-        let cmd = ReplayJournalCommand::VerifyAndRecordSlhDsaContingencyAtomic {
-            request,
+        let cmd = ReplayJournalCommand::RecordVerifiedSlhDsaContingencyAtomic {
+            envelope,
             reply: ReplySender::Async(reply_tx),
         };
         tx.send_timeout(cmd, self.backpressure_timeout)
@@ -383,14 +358,14 @@ impl ReplayJournalHandle {
         }
     }
 
-    /// Variante síncrona de [`Self::verify_and_record_slh_dsa_contingency_atomic`].
-    pub fn verify_and_record_slh_dsa_contingency_atomic_blocking(
+    /// Variante síncrona de [`Self::record_verified_slh_dsa_contingency_atomic`].
+    pub fn record_verified_slh_dsa_contingency_atomic_blocking(
         &self,
-        request: VerifyAndRecordSlhDsaContingencyRequest,
+        envelope: VerifiedSlhDsaContingencyEnvelope,
     ) -> Result<(SlhDsaContingencyEntry, bool), JournalActorError> {
         let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
-        let cmd = ReplayJournalCommand::VerifyAndRecordSlhDsaContingencyAtomic {
-            request,
+        let cmd = ReplayJournalCommand::RecordVerifiedSlhDsaContingencyAtomic {
+            envelope,
             reply: ReplySender::Sync(reply_tx),
         };
         self.send_with_deadline_blocking(cmd)?;

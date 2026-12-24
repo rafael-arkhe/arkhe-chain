@@ -35,7 +35,7 @@ pub trait WitnessSigner: Send + Sync {
     }
 }
 
-/// Limite máximo de corpo de resposta HTTP aceito de uma testemunha (2 MiB).
+/// Limite máximo de corpo de resposta HTTP aceito de upstreams do gateway (2 MiB).
 pub const MAX_WITNESS_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const DEFAULT_WITNESS_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 

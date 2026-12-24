@@ -802,13 +802,17 @@ impl GovernanceEngine {
             .evidence_accumulator_hash
             .clone()
             .unwrap_or_else(|| Digest32::ZERO.to_hex());
+        let policy_digest = self
+            .policy
+            .try_digest_hex()
+            .map_err(GovernanceError::InvalidPolicy)?;
         let ledger_entry = self.append_ledger(
             AuditEventType::EvidenceVerification,
             runtime_id,
             json!({
                 "checkpoint_digest": checkpoint_digest,
                 "evidence_hash": evidence_hash,
-                "policy_digest": self.policy.digest_hex(),
+                "policy_digest": policy_digest,
                 "allowed": decision.allowed,
                 "action": decision.action.as_str(),
                 "reason": decision.reason,
@@ -882,13 +886,17 @@ impl GovernanceEngine {
             .evidence_accumulator_hash
             .clone()
             .unwrap_or_else(|| Digest32::ZERO.to_hex());
+        let policy_digest = self
+            .policy
+            .try_digest_hex()
+            .map_err(GovernanceError::InvalidPolicy)?;
         let ledger_entry = self.append_ledger(
             AuditEventType::ConstitutionalVerification,
             runtime_id,
             json!({
                 "checkpoint_digest": checkpoint_digest,
                 "evidence_hash": evidence_hash,
-                "policy_digest": self.policy.digest_hex(),
+                "policy_digest": policy_digest,
                 "allowed": decision.allowed,
                 "action": decision.action.as_str(),
                 "reason": decision.reason,
@@ -1137,6 +1145,10 @@ impl GovernanceEngine {
         metrics: PromotionMetrics,
         now: u64,
     ) -> Result<(GateDecisionLease, PromotionMetrics), GovernanceError> {
+        let policy_digest = self
+            .policy
+            .try_digest_hex()
+            .map_err(GovernanceError::InvalidPolicy)?;
         let ledger_entry = self.append_ledger(
             AuditEventType::PromotionDecision,
             runtime_id,
@@ -1144,7 +1156,7 @@ impl GovernanceEngine {
                 "proposal_id": proposal_id,
                 "checkpoint_digest": checkpoint_digest,
                 "evidence_hash": evidence_hash,
-                "policy_digest": self.policy.digest_hex(),
+                "policy_digest": policy_digest,
                 "allowed": allowed,
                 "action": action.as_str(),
                 "status": metrics.status,
