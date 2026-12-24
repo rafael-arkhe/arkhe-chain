@@ -41,7 +41,15 @@ import type {
   TotpStatus,
   User,
 } from '@/lib/types';
-import { CopyButton, Digest, Empty, LoadingCards, Notice, PageTitle } from '@/components/ui';
+import {
+  CopyButton,
+  Digest,
+  Empty,
+  LoadingCards,
+  Notice,
+  PageTitle,
+  QueryPanelState,
+} from '@/components/ui';
 
 type RequestRow = {
   id: string;
@@ -368,11 +376,15 @@ function CredentialsContent() {
             Consulte sua identidade de assinatura e acompanhe como o acesso é concedido neste
             ambiente.
           </p>
-          {current.isPending ? (
-            <LoadingCards />
-          ) : current.error ? (
-            <Notice error>{current.error.message}</Notice>
-          ) : current.data ? (
+          <QueryPanelState
+            isPending={current.isPending}
+            isError={Boolean(current.error)}
+            error={current.error}
+            errorMessage="Não foi possível carregar sua credencial."
+            onRetry={() => void current.refetch()}
+            retryDisabled={current.isFetching}
+          >
+            {current.data ? (
             <section className="panel credential-profile">
               <span className="credential-avatar">
                 <Fingerprint size={30} />
@@ -398,7 +410,8 @@ function CredentialsContent() {
                 <Digest value={current.data.fingerprint} />
               </div>
             </section>
-          ) : null}
+            ) : null}
+          </QueryPanelState>
 
           {error ? <Notice error>{error}</Notice> : null}
           {success ? <Notice>{success}</Notice> : null}
@@ -613,13 +626,15 @@ function CredentialsContent() {
                     <span className="directory-count">{invitations.length}</span>
                   </div>
                 </div>
-                {overview.isPending ? (
-                  <div className="directory-state">
-                    <LoadingCards />
-                  </div>
-                ) : overview.error ? (
-                  <Notice error>{overview.error.message}</Notice>
-                ) : invitations.length ? (
+                <QueryPanelState
+                  isPending={overview.isPending}
+                  isError={Boolean(overview.error)}
+                  error={overview.error}
+                  errorMessage="Não foi possível carregar os convites emitidos."
+                  onRetry={() => void overview.refetch()}
+                  retryDisabled={overview.isFetching}
+                >
+                  {invitations.length ? (
                   <div className="table-wrap directory-table-wrap">
                     <table className="directory-table">
                       <thead>
@@ -710,7 +725,8 @@ function CredentialsContent() {
                       <p>Emita um convite abaixo para cadastrar pessoas de autoria ou revisão.</p>
                     </Empty>
                   </div>
-                )}
+                  )}
+                </QueryPanelState>
               </section>
 
               <div className="credential-admin-grid">
@@ -874,11 +890,15 @@ function CredentialsContent() {
                   </h2>
                   <span>{pending.length} pendentes</span>
                 </div>
-                {overview.isPending ? (
-                  <LoadingCards />
-                ) : overview.error ? (
-                  <Notice error>{overview.error.message}</Notice>
-                ) : pending.length ? (
+                <QueryPanelState
+                  isPending={overview.isPending}
+                  isError={Boolean(overview.error)}
+                  error={overview.error}
+                  errorMessage="Não foi possível carregar as solicitações de ativação."
+                  onRetry={() => void overview.refetch()}
+                  retryDisabled={overview.isFetching}
+                >
+                  {pending.length ? (
                   <div className="credential-review-grid">
                     <div className="credential-request-list">
                       {pending.map(row => (
@@ -1012,7 +1032,8 @@ function CredentialsContent() {
                       análise.
                     </p>
                   </Empty>
-                )}
+                  )}
+                </QueryPanelState>
                 {overview.data?.requests.some(row => row.status !== 'pending') ? (
                   <details className="panel credential-history">
                     <summary>Ver decisões anteriores</summary>

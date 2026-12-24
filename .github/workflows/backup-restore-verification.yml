@@ -1,0 +1,194 @@
+name: backup-restore-verification
+
+on:
+  schedule:
+    # Execução diária às 04:30 UTC para validar backup e restore real em PostgreSQL
+    - cron: "30 4 * * *"
+  workflow_dispatch:
+    inputs:
+      engine:
+        description: "Motor a verificar (all, postgres ou sqlite)"
+        type: choice
+        default: "all"
+        options:
+          - all
+          - postgres
+          - sqlite
+  pull_request:
+    paths:
+      - "scripts/backup_restore_verify.py"
+      - "scripts/tests/test_postgres_readiness.py"
+      - ".github/workflows/backup-restore-verification.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "scripts/backup_restore_verify.py"
+      - "scripts/tests/test_postgres_readiness.py"
+      - ".github/workflows/backup-restore-verification.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  backup-restore-self-test:
+    name: Auto-teste local e suíte fail-closed (SQLite + contrato)
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.engine == 'all' || inputs.engine == 'sqlite' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Configurar Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Executar auto-teste determinístico de backup e restore (fail-closed)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/backup-restore-evidence"
+          python3 scripts/backup_restore_verify.py \
+            --self-test \
+            --output-report "${RUNNER_TEMP}/backup-restore-evidence/self-test-report.json"
+
+      - name: Executar suíte unitária e testes consumidores fail-closed
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m unittest scripts/tests/test_postgres_readiness.py -v
+
+      - name: Publicar relatório do auto-teste local
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: backup-restore-self-test-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/backup-restore-evidence/self-test-report.json
+          if-no-files-found: error
+          retention-days: 30
+
+  postgres-backup-restore-e2e:
+    name: Backup e restore real em PostgreSQL 16 (pg_dump + pg_restore)
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.engine == 'all' || inputs.engine == 'postgres' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_DB: arkhe_backup_src
+          POSTGRES_PASSWORD: arkhe_backup_ci_ephemeral
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d arkhe_backup_src"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      ARKHE_PG_SOURCE_URL: postgresql://postgres:arkhe_backup_ci_ephemeral@127.0.0.1:5432/arkhe_backup_src
+      ARKHE_PG_ADMIN_URL: postgresql://postgres:arkhe_backup_ci_ephemeral@127.0.0.1:5432/postgres
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Configurar Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Garantir cliente PostgreSQL (pg_dump, pg_restore e psql)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v pg_dump >/dev/null 2>&1 || ! command -v pg_restore >/dev/null 2>&1 || ! command -v psql >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends postgresql-client
+          fi
+          pg_dump --version
+          pg_restore --version
+          psql --version
+
+      - name: Executar backup real, validação SHA-256 e restore isolado no PostgreSQL
+        shell: bash
+        run: |
+          set -euo pipefail
+          EVIDENCE_DIR="${RUNNER_TEMP}/pg-backup-restore-evidence"
+          mkdir -p "${EVIDENCE_DIR}"
+
+          python3 scripts/backup_restore_verify.py \
+            --engine postgres \
+            --mode verify \
+            --source-url "${ARKHE_PG_SOURCE_URL}" \
+            --admin-url "${ARKHE_PG_ADMIN_URL}" \
+            --seed-smoke \
+            --min-rows 5 \
+            --backup-file "${EVIDENCE_DIR}/arkhe-pg.dump" \
+            --manifest "${EVIDENCE_DIR}/arkhe-pg-manifest.json" \
+            --output-report "${EVIDENCE_DIR}/arkhe-pg-report.json"
+
+      - name: Validar rejeição fail-closed de dump PostgreSQL corrompido
+        shell: bash
+        run: |
+          set -euo pipefail
+          EVIDENCE_DIR="${RUNNER_TEMP}/pg-backup-restore-evidence"
+          CORRUPTED_DUMP="${EVIDENCE_DIR}/arkhe-pg-corrupted.dump"
+          cp "${EVIDENCE_DIR}/arkhe-pg.dump" "${CORRUPTED_DUMP}"
+
+          python3 - "${CORRUPTED_DUMP}" <<'PY'
+          import sys
+          from pathlib import Path
+
+          target = Path(sys.argv[1])
+          data = bytearray(target.read_bytes())
+          assert len(data) > 0, "Backup PostgreSQL inesperado de tamanho zero."
+          data[0] ^= 0xFF
+          target.write_bytes(bytes(data))
+          PY
+
+          set +e
+          python3 scripts/backup_restore_verify.py \
+            --engine postgres \
+            --mode restore-only \
+            --admin-url "${ARKHE_PG_ADMIN_URL}" \
+            --backup-file "${CORRUPTED_DUMP}" \
+            --manifest "${EVIDENCE_DIR}/arkhe-pg-manifest.json" \
+            > "${EVIDENCE_DIR}/corrupted-stdout.log" \
+            2> "${EVIDENCE_DIR}/corrupted-stderr.log"
+          RC=$?
+          set -e
+
+          if [[ "${RC}" -eq 0 ]]; then
+            echo "ERRO fail-closed: backup PostgreSQL corrompido foi aceito indevidamente." >&2
+            exit 1
+          fi
+          grep -q "FAIL_CLOSED: CHECKSUM_MISMATCH" "${EVIDENCE_DIR}/corrupted-stderr.log"
+          echo "OK: dump PostgreSQL corrompido rejeitado em modo fail-closed (rc=${RC})."
+          rm -f "${CORRUPTED_DUMP}" "${EVIDENCE_DIR}/arkhe-pg.dump"
+
+      - name: Publicar manifesto e relatório de verificação PostgreSQL
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: postgres-backup-restore-verification-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/pg-backup-restore-evidence/arkhe-pg-manifest.json
+            ${{ runner.temp }}/pg-backup-restore-evidence/arkhe-pg-report.json
+            ${{ runner.temp }}/pg-backup-restore-evidence/corrupted-stderr.log
+          if-no-files-found: error
+          retention-days: 30
