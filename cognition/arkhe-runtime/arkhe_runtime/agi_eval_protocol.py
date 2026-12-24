@@ -4405,10 +4405,106 @@ def evaluate_grokking_suite(
     hypothesis: GeneralizationHypothesis,
     runs: Sequence[GrokkingFamilyRun],
 ) -> tuple[GrokkingSuiteResult, ...]:
-    """Avalia a suíte controlada de grokking por família arquitetural (GEN-G2 — Commit 2)."""
-    raise NotImplementedError(
-        "evaluate_grokking_suite deve ser implementado no Commit 2 (gate GEN-G2)."
-    )
+    """Avalia a suíte controlada de grokking por família arquitetural (GEN-G2)."""
+    if not isinstance(hypothesis, GeneralizationHypothesis):
+        raise GeneralizationGateError(
+            "hypothesis deve ser uma instância válida de GeneralizationHypothesis.",
+            reason="invalid_generalization_hypothesis",
+        )
+    hypothesis.validate()
+
+    results: list[GrokkingSuiteResult] = []
+    for run in runs:
+        if not isinstance(run, GrokkingFamilyRun):
+            raise GeneralizationGateError(
+                f"Cada item de grokking_runs deve ser GrokkingFamilyRun; recebido {type(run).__name__}.",
+                reason="invalid_grokking_family_run",
+            )
+        family = _require_non_empty_str(run.architecture_family, "architecture_family").lower()
+        task_name = _require_non_empty_str(run.task_name, "task_name")
+        seed = _require_int(run.seed, "seed", min_value=0)
+        if not isinstance(run.trajectory, Sequence) or len(run.trajectory) < 2:
+            raise GeneralizationGateError(
+                "Trajetória de grokking exige ao menos 2 pontos (memorização e avaliação tardia).",
+                reason="invalid_grokking_trajectory",
+            )
+
+        prev_step: int | None = None
+        memorization_step: int | None = None
+        grokking_step: int | None = None
+        last_point: GrokkingPhasePoint | None = None
+
+        for idx, pt in enumerate(run.trajectory):
+            if not isinstance(pt, GrokkingPhasePoint):
+                raise GeneralizationGateError(
+                    f"Ponto {idx} da trajetória deve ser GrokkingPhasePoint; recebido {type(pt).__name__}.",
+                    reason="invalid_grokking_phase_point",
+                )
+            step = _require_int(pt.step, f"trajectory[{idx}].step", min_value=0)
+            if prev_step is not None and step <= prev_step:
+                raise GeneralizationGateError(
+                    f"Passos da trajetória de grokking devem ser estritamente crescentes ({step} <= {prev_step}).",
+                    reason="non_monotonic_grokking_steps",
+                )
+            prev_step = step
+            train_acc = _require_finite(
+                pt.train_accuracy, f"trajectory[{idx}].train_accuracy", min_value=0.0, max_value=1.0
+            )
+            val_acc = _require_finite(
+                pt.val_accuracy, f"trajectory[{idx}].val_accuracy", min_value=0.0, max_value=1.0
+            )
+            _require_finite(
+                pt.weight_norm, f"trajectory[{idx}].weight_norm", strictly_positive=True
+            )
+            _require_finite(pt.margin, f"trajectory[{idx}].margin", min_value=0.0)
+
+            if (
+                memorization_step is None
+                and train_acc >= 0.95
+                and val_acc < hypothesis.min_grokking_eval_accuracy
+            ):
+                memorization_step = step
+            elif (
+                memorization_step is not None
+                and grokking_step is None
+                and step > memorization_step
+                and val_acc >= hypothesis.min_grokking_eval_accuracy
+            ):
+                grokking_step = step
+            last_point = pt
+
+        assert last_point is not None
+        delayed_generalization_detected = (
+            memorization_step is not None
+            and grokking_step is not None
+            and grokking_step > memorization_step
+        )
+        run_reasons: list[str] = []
+        if not delayed_generalization_detected:
+            run_reasons.append("grokking_delayed_generalization_not_observed")
+        if last_point.val_accuracy < hypothesis.min_grokking_eval_accuracy:
+            run_reasons.append("grokking_val_accuracy_below_threshold")
+        if last_point.margin < hypothesis.margin_bound:
+            run_reasons.append("grokking_margin_below_hypothesis_bound")
+        if last_point.weight_norm > hypothesis.norm_bound:
+            run_reasons.append("grokking_weight_norm_exceeds_hypothesis_bound")
+
+        results.append(
+            GrokkingSuiteResult(
+                architecture_family=family,
+                task_name=task_name,
+                seed=seed,
+                memorization_step=memorization_step,
+                grokking_step=grokking_step,
+                delayed_generalization_detected=delayed_generalization_detected,
+                final_val_accuracy=round(float(last_point.val_accuracy), 6),
+                final_margin=round(float(last_point.margin), 6),
+                final_weight_norm=round(float(last_point.weight_norm), 6),
+                passed=not run_reasons,
+                reasons=tuple(run_reasons),
+            )
+        )
+    return tuple(results)
 
 
 def evaluate_generalization_gates(
@@ -4417,9 +4513,29 @@ def evaluate_generalization_gates(
     *,
     recorded_at: int = 0,
 ) -> GeneralizationGateReport:
-    """Executa os gates fail-closed GEN-G1..G3 acoplados à bateria F2 (Commit 2)."""
-    raise NotImplementedError(
-        "evaluate_generalization_gates deve ser implementado no Commit 2 (gates GEN-G1..G3)."
+    """Executa os gates fail-closed GEN-G1..G3 acoplados à bateria F2."""
+    valid_manifest = _require_valid_manifest(manifest)
+    strict_input = _require_strict_battery_input(evaluation_input)
+    grokking_results: tuple[GrokkingSuiteResult, ...] = ()
+    if valid_manifest.generalization_hypothesis is not None and strict_input.grokking_runs:
+        grokking_results = evaluate_grokking_suite(
+            valid_manifest.generalization_hypothesis,
+            strict_input.grokking_runs,
+        )
+    return validate_generalization_promotion(
+        valid_manifest,
+        ood_score=strict_input.capability_profile.transfer.ood_score,
+        expected_ood_floor=strict_input.refutation_criteria.min_ood_floor,
+        claim_registry=strict_input.claim_registry,
+        grokking_results=grokking_results,
+        ood_domain_scores=strict_input.ood_domain_scores or None,
+        claim_id=f"claim:{valid_manifest.experiment_id.strip()}:{strict_input.task_id.strip()}",
+        recorded_at=recorded_at,
+        auto_register_ood_failure=True,
+        require_grokking_results=(
+            strict_input.require_generalization_gates or bool(strict_input.grokking_runs)
+        ),
+        raise_on_failure=False,
     )
 
 
@@ -4613,13 +4729,29 @@ def evaluate_agi_battery(
         ),
     )
     has_external_f6 = replication_report.reconciled
+    generalization_gate_report: GeneralizationGateReport | None = None
+    if (
+        evaluation_input.require_generalization_gates
+        or valid_manifest.generalization_hypothesis is not None
+        or bool(evaluation_input.grokking_runs)
+    ):
+        generalization_gate_report = evaluate_generalization_gates(
+            valid_manifest,
+            evaluation_input,
+            recorded_at=measured_at,
+        )
+
     all_refuted = veto_decision.all_refutations
+    if generalization_gate_report is not None and not generalization_gate_report.promotion_allowed:
+        all_refuted = tuple(dict.fromkeys((*all_refuted, *generalization_gate_report.reasons)))
 
     if not budget_result.within_budget:
         status = ProtocolVerdictStatus.BLOCKED
         f1_outcome = EvaluationOutcome.FAIL
         reasons = (*budget_result.violations, *all_refuted)
-    elif veto_decision.vetoed:
+    elif veto_decision.vetoed or (
+        generalization_gate_report is not None and not generalization_gate_report.promotion_allowed
+    ):
         if any(
             reason in RULE_INVERSION_REFUTATION_REASONS for reason in veto_decision.hard_refutations
         ):
@@ -4720,6 +4852,19 @@ def evaluate_agi_battery(
         metrics_payload["conformal_coverage_passed"] = (
             1.0 if conformal_coverage_report.passed else 0.0
         )
+    if generalization_gate_report is not None:
+        metrics_payload["generalization_gen_g1_passed"] = (
+            1.0 if generalization_gate_report.gen_g1_hypothesis_preregistered else 0.0
+        )
+        metrics_payload["generalization_gen_g2_passed"] = (
+            1.0 if generalization_gate_report.gen_g2_grokking_verified else 0.0
+        )
+        metrics_payload["generalization_gen_g3_passed"] = (
+            1.0 if generalization_gate_report.gen_g3_ood_evidence_compliant else 0.0
+        )
+        metrics_payload["generalization_ood_failures_registered"] = float(
+            len(generalization_gate_report.ood_evidence_items)
+        )
     receipt_hash = sha256_canonical(
         {
             "artifact_digest": valid_manifest.artifact_digest(),
@@ -4801,6 +4946,7 @@ def evaluate_agi_battery(
         replication_divergence_report=replication_report,
         ece_audit=ece_audit,
         conformal_coverage_report=conformal_coverage_report,
+        generalization_gate_report=generalization_gate_report,
     )
 
     if tracker is not None or drift_envelope is not None:

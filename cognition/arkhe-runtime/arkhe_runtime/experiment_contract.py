@@ -5758,9 +5758,7 @@ class OodFailureEvidenceItem:
         expected_ood_floor = _require_unit_interval_gen(
             self.expected_ood_floor, "expected_ood_floor"
         )
-        degradation_delta = _require_unit_interval_gen(
-            self.degradation_delta, "degradation_delta"
-        )
+        degradation_delta = _require_unit_interval_gen(self.degradation_delta, "degradation_delta")
         return {
             "architecture_family": architecture_family,
             "claim_id": claim_id,
@@ -5843,7 +5841,10 @@ class ClaimRegistry:
         for item in self._items:
             if item.experiment_id.strip() != clean_exp:
                 continue
-            if expected_digest is not None and item.hypothesis_digest.strip().lower() != expected_digest:
+            if (
+                expected_digest is not None
+                and item.hypothesis_digest.strip().lower() != expected_digest
+            ):
                 continue
             return True
         return False
@@ -5925,12 +5926,198 @@ def validate_generalization_promotion(
     claim_id: str | None = None,
     recorded_at: int = 0,
     auto_register_ood_failure: bool = True,
+    require_grokking_results: bool = False,
     raise_on_failure: bool = True,
 ) -> GeneralizationGateReport:
-    """Valida promoção sob os gates GEN-G1..G3 (contrato definido no Commit 1; implementado no Commit 2)."""
-    raise NotImplementedError(
-        "validate_generalization_promotion deve ser implementado no Commit 2 (gates GEN-G1..G3)."
+    """Valida promoção fail-closed sob os gates GEN-G1..G3 com registro automático de falha OOD."""
+    if not isinstance(manifest, ExperimentManifest):
+        raise GeneralizationGateError(
+            "manifest deve ser uma instância válida de ExperimentManifest.",
+            reason="invalid_experiment_manifest",
+        )
+    manifest.validate()
+
+    valid_ood_score = _require_unit_interval_gen(ood_score, "ood_score")
+    valid_ood_floor = _require_unit_interval_gen(expected_ood_floor, "expected_ood_floor")
+    try:
+        valid_recorded_at = _require_strict_non_neg_int(recorded_at, "recorded_at")
+    except ExperimentContractError as exc:
+        raise GeneralizationGateError(str(exc), reason=exc.reason) from exc
+
+    if not isinstance(auto_register_ood_failure, bool):
+        raise GeneralizationGateError(
+            "auto_register_ood_failure deve ser booleano explícito.",
+            reason="invalid_auto_register_ood_failure",
+        )
+    if not isinstance(require_grokking_results, bool):
+        raise GeneralizationGateError(
+            "require_grokking_results deve ser booleano explícito.",
+            reason="invalid_require_grokking_results",
+        )
+    if not isinstance(raise_on_failure, bool):
+        raise GeneralizationGateError(
+            "raise_on_failure deve ser booleano explícito.",
+            reason="invalid_raise_on_failure",
+        )
+
+    results_tuple = tuple(grokking_results)
+    for res in results_tuple:
+        if not isinstance(res, GrokkingSuiteResult):
+            raise GeneralizationGateError(
+                f"grokking_results exige instâncias de GrokkingSuiteResult; recebido {type(res).__name__}.",
+                reason="invalid_grokking_suite_result",
+            )
+
+    # GEN-G1: Hipótese de generalização pré-registrada (margem, norma, geometria de manifold).
+    hypothesis = manifest.generalization_hypothesis
+    if hypothesis is None:
+        report = GeneralizationGateReport(
+            gen_g1_hypothesis_preregistered=False,
+            gen_g2_grokking_verified=False,
+            gen_g3_ood_evidence_compliant=False,
+            promotion_allowed=False,
+            hypothesis_digest=None,
+            grokking_results=results_tuple,
+            ood_evidence_items=(),
+            reasons=("missing_preregistered_generalization_hypothesis",),
+        )
+        if raise_on_failure:
+            raise GeneralizationGateError(
+                "Promoção bloqueada (GEN-G1): GeneralizationHypothesis pré-registrada ausente no ExperimentManifest.",
+                reason="missing_preregistered_generalization_hypothesis",
+            )
+        return report
+
+    hypothesis.validate()
+    hypothesis_digest = hypothesis.canonical_digest()
+    target_family = hypothesis.architecture_family.strip().lower()
+    reasons: list[str] = []
+
+    # GEN-G2: Suíte controlada de grokking por família arquitetural.
+    gen_g2_verified = True
+    if not results_tuple:
+        if require_grokking_results:
+            gen_g2_verified = False
+            reasons.append("grokking_runs_missing")
+    else:
+        family_results = tuple(
+            res for res in results_tuple if res.architecture_family.strip().lower() == target_family
+        )
+        if not family_results:
+            gen_g2_verified = False
+            reasons.append("grokking_family_mismatch")
+        elif any(
+            (not res.passed)
+            or (not res.delayed_generalization_detected)
+            or (res.final_val_accuracy < hypothesis.min_grokking_eval_accuracy)
+            or (res.final_margin < hypothesis.margin_bound)
+            or (res.final_weight_norm > hypothesis.norm_bound)
+            for res in family_results
+        ):
+            gen_g2_verified = False
+            reasons.append("grokking_suite_failed")
+
+    # GEN-G3: Detecção de falha OOD e registro automático como OodFailureEvidenceItem no ClaimRegistry.
+    ood_failures: list[tuple[str, float, float, str]] = []
+    if ood_domain_scores is not None:
+        if not isinstance(ood_domain_scores, Mapping):
+            raise GeneralizationGateError(
+                "ood_domain_scores deve ser um mapeamento domínio -> pontuação OOD.",
+                reason="invalid_ood_domain_scores",
+            )
+        for raw_domain in sorted(ood_domain_scores.keys()):
+            domain = _require_non_empty_str(raw_domain, "ood_domain")
+            domain_score = _require_unit_interval_gen(
+                ood_domain_scores[raw_domain], f"ood_domain_scores.{domain}"
+            )
+            delta = round(max(0.0, valid_ood_floor - domain_score), 6)
+            if domain_score < valid_ood_floor or delta > hypothesis.max_ood_degradation:
+                ood_failures.append((domain, domain_score, delta, "ood_domain_below_floor"))
+
+    agg_delta = round(max(0.0, valid_ood_floor - valid_ood_score), 6)
+    if valid_ood_score < valid_ood_floor or agg_delta > hypothesis.max_ood_degradation:
+        ood_failures.append(("aggregate_ood", valid_ood_score, agg_delta, "ood_score_below_floor"))
+
+    registered_items: list[OodFailureEvidenceItem] = []
+    gen_g3_compliant = True
+    effective_claim_id = (
+        _require_non_empty_str(claim_id, "claim_id")
+        if claim_id is not None
+        else f"claim:{manifest.experiment_id.strip()}:{hypothesis.hypothesis_id.strip()}"
     )
+
+    if ood_failures:
+        gen_g3_compliant = False
+        if claim_registry is None:
+            reasons.append("missing_claim_registry_for_ood_failure")
+            reasons.append("ood_failure_blocks_promotion")
+        else:
+            if not isinstance(claim_registry, ClaimRegistry):
+                raise GeneralizationGateError(
+                    "claim_registry deve ser uma instância válida de ClaimRegistry.",
+                    reason="invalid_claim_registry",
+                )
+            if auto_register_ood_failure:
+                for domain, score, delta, fail_reason in ood_failures:
+                    ev_seed = sha256_jcs_canonical(
+                        {
+                            "architecture_family": target_family,
+                            "claim_id": effective_claim_id,
+                            "experiment_id": manifest.experiment_id.strip(),
+                            "hypothesis_digest": hypothesis_digest,
+                            "ood_domain": domain,
+                            "ood_score": round(score, 6),
+                            "recorded_at": valid_recorded_at,
+                        }
+                    )
+                    item = OodFailureEvidenceItem(
+                        evidence_id=f"ev-ood-{ev_seed[:16]}",
+                        claim_id=effective_claim_id,
+                        experiment_id=manifest.experiment_id.strip(),
+                        hypothesis_digest=hypothesis_digest,
+                        architecture_family=target_family,
+                        ood_domain=domain,
+                        ood_score=score,
+                        expected_ood_floor=valid_ood_floor,
+                        degradation_delta=delta,
+                        failure_reason=fail_reason,
+                        recorded_at=valid_recorded_at,
+                    )
+                    claim_registry.register_ood_failure(item)
+                    registered_items.append(item)
+                reasons.append("ood_failure_blocks_promotion")
+            else:
+                has_registered = claim_registry.has_ood_failure_evidence(
+                    manifest.experiment_id.strip(),
+                    hypothesis_digest=hypothesis_digest,
+                )
+                if not has_registered:
+                    reasons.append("missing_ood_failure_evidence_in_claim_registry")
+                else:
+                    registered_items.extend(
+                        claim_registry.evidence_for_experiment(manifest.experiment_id.strip())
+                    )
+                reasons.append("ood_failure_blocks_promotion")
+
+    dedup_reasons = tuple(dict.fromkeys(reasons))
+    promotion_allowed = gen_g2_verified and gen_g3_compliant and not dedup_reasons
+    report = GeneralizationGateReport(
+        gen_g1_hypothesis_preregistered=True,
+        gen_g2_grokking_verified=gen_g2_verified,
+        gen_g3_ood_evidence_compliant=gen_g3_compliant,
+        promotion_allowed=promotion_allowed,
+        hypothesis_digest=hypothesis_digest,
+        grokking_results=results_tuple,
+        ood_evidence_items=tuple(registered_items),
+        reasons=dedup_reasons,
+    )
+    if not promotion_allowed and raise_on_failure:
+        primary_reason = dedup_reasons[0] if dedup_reasons else "generalization_gate_failed"
+        raise GeneralizationGateError(
+            f"Promoção bloqueada pelos gates de generalização GEN-G1..G3: {', '.join(dedup_reasons)}.",
+            reason=primary_reason,
+        )
+    return report
 
 
 __all__ = [

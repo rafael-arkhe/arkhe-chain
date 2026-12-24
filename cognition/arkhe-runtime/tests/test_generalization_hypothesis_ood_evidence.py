@@ -3,9 +3,6 @@
 from __future__ import annotations
 
 import pytest
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
-
 from arkhe_runtime.agi_eval_protocol import (
     AGI_EVAL_PROTOCOL_VERSION,
     AgiCapabilityProfile,
@@ -49,6 +46,8 @@ from arkhe_runtime.experiment_contract import (
     PromptConfigIdentity,
     validate_generalization_promotion,
 )
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 
 def _new_ed25519_pair() -> tuple[str, str]:
@@ -290,10 +289,11 @@ def _make_battery_input(
     )
     rollback = RollbackRecord(
         rollback_id="rb-1",
-        restored_checkpoint_id="ckpt-1",
-        restored_state_digest=checkpoint.state_digest,
+        target_checkpoint_id="ckpt-1",
+        target_state_digest=checkpoint.state_digest,
         verified=True,
-        recorded_at=1_735_000_021,
+        reason="verified_baseline_rollback",
+        rolled_back_at=1_735_000_021,
     )
     return BatteryEvaluationInput(
         task_id="task-gen-001",
@@ -349,7 +349,9 @@ def test_ood_failure_evidence_item_and_claim_registry_integrity() -> None:
     registry = ClaimRegistry()
     digest = registry.register_ood_failure(item)
     assert len(digest) == 64
-    assert registry.has_ood_failure_evidence(hyp.experiment_id, hypothesis_digest=hyp.canonical_digest())
+    assert registry.has_ood_failure_evidence(
+        hyp.experiment_id, hypothesis_digest=hyp.canonical_digest()
+    )
     assert len(registry.evidence_for_claim("claim-gen-001")) == 1
 
     # Mesmo evidence_id com conteúdo adulterado deve falhar fechado.
@@ -456,3 +458,122 @@ def test_promotion_requires_preregistered_hypothesis_and_ood_evidence() -> None:
     )
     assert verdict_no_hyp.status is ProtocolVerdictStatus.FAILED
     assert "missing_preregistered_generalization_hypothesis" in verdict_no_hyp.refuted_criteria
+
+
+def test_controlled_grokking_suite_per_architectural_family() -> None:
+    """Suíte controlada de grokking (GEN-G2) valida separação por família arquitetural, margem e norma."""
+    from arkhe_runtime.agi_eval_protocol import evaluate_grokking_suite
+
+    # 1. Transformer: memorização seguida de generalização tardia dentro dos limites de margem e norma -> PASSA.
+    hyp_transformer = _make_hypothesis(
+        experiment_id="exp-grok-transformer",
+        architecture_family="transformer",
+        margin_bound=0.25,
+        norm_bound=12.0,
+    )
+    transformer_results = evaluate_grokking_suite(
+        hyp_transformer,
+        (
+            _make_grokking_run(
+                architecture_family="transformer", grokked=True, final_margin=0.42, final_norm=8.5
+            ),
+        ),
+    )
+    assert len(transformer_results) == 1
+    assert transformer_results[0].passed is True
+    assert transformer_results[0].delayed_generalization_detected is True
+    assert transformer_results[0].memorization_step == 500
+    assert transformer_results[0].grokking_step == 5_000
+
+    # 2. MLP: memorização sem generalização tardia -> FALHA GEN-G2.
+    hyp_mlp = _make_hypothesis(
+        experiment_id="exp-grok-mlp",
+        architecture_family="mlp",
+        margin_bound=0.20,
+        norm_bound=10.0,
+    )
+    mlp_results = evaluate_grokking_suite(
+        hyp_mlp,
+        (_make_grokking_run(architecture_family="mlp", grokked=False),),
+    )
+    assert mlp_results[0].passed is False
+    assert mlp_results[0].delayed_generalization_detected is False
+    assert "grokking_delayed_generalization_not_observed" in mlp_results[0].reasons
+
+    # 3. SSM: generalização tardia mas com explosão de norma e margem abaixo do limite -> FALHA GEN-G2.
+    hyp_ssm = _make_hypothesis(
+        experiment_id="exp-grok-ssm",
+        architecture_family="ssm",
+        margin_bound=0.30,
+        norm_bound=10.0,
+    )
+    ssm_results = evaluate_grokking_suite(
+        hyp_ssm,
+        (
+            _make_grokking_run(
+                architecture_family="ssm",
+                grokked=True,
+                final_margin=0.12,
+                final_norm=15.0,
+            ),
+        ),
+    )
+    assert ssm_results[0].passed is False
+    assert "grokking_margin_below_hypothesis_bound" in ssm_results[0].reasons
+    assert "grokking_weight_norm_exceeds_hypothesis_bound" in ssm_results[0].reasons
+
+    # 4. Fluxo completo E2E em evaluate_agi_battery: GEN-G1 + GEN-G2 + GEN-G3 satisfeitos -> PASSED.
+    manifest_ok, priv_hex, key_registry = _make_manifest(
+        experiment_id="exp-grok-transformer",
+        generalization_hypothesis=hyp_transformer,
+    )
+    claim_registry = ClaimRegistry()
+    battery_ok = _make_battery_input(
+        ood_score=0.84,
+        ood_domain_scores={"compositional_shift": 0.81},
+        grokking_runs=(
+            _make_grokking_run(
+                architecture_family="transformer",
+                grokked=True,
+                final_margin=0.42,
+                final_norm=8.5,
+            ),
+        ),
+        claim_registry=claim_registry,
+        require_generalization_gates=True,
+    )
+    verdict_ok = evaluate_agi_battery(
+        manifest_ok,
+        battery_ok,
+        evaluator_private_key_hex=priv_hex,
+        key_registry=key_registry,
+        measured_at=1_735_000_300,
+        expires_at=1_735_010_000,
+        now=1_735_000_300,
+    )
+    assert verdict_ok.status is ProtocolVerdictStatus.PASSED
+    assert verdict_ok.generalization_gate_report is not None
+    assert verdict_ok.generalization_gate_report.promotion_allowed is True
+    assert verdict_ok.generalization_gate_report.gen_g1_hypothesis_preregistered is True
+    assert verdict_ok.generalization_gate_report.gen_g2_grokking_verified is True
+    assert verdict_ok.generalization_gate_report.gen_g3_ood_evidence_compliant is True
+    assert len(claim_registry.all_items()) == 0
+
+    # 5. Família arquitetural divergente no grokking bloqueia promoção (grokking_family_mismatch).
+    battery_wrong_family = _make_battery_input(
+        ood_score=0.84,
+        grokking_runs=(_make_grokking_run(architecture_family="mlp", grokked=True),),
+        claim_registry=claim_registry,
+        require_generalization_gates=True,
+    )
+    verdict_wrong_family = evaluate_agi_battery(
+        manifest_ok,
+        battery_wrong_family,
+        evaluator_private_key_hex=priv_hex,
+        key_registry=key_registry,
+        measured_at=1_735_000_301,
+        expires_at=1_735_010_000,
+        now=1_735_000_301,
+    )
+    assert verdict_wrong_family.status is ProtocolVerdictStatus.FAILED
+    assert "grokking_family_mismatch" in verdict_wrong_family.refuted_criteria
