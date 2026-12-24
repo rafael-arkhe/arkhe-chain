@@ -10,6 +10,7 @@ Validates versioned JSON evidence bundles against:
 - schemas/release-evidence/podman-containment.v1.schema.json
 - schemas/release-evidence/acal-epistemic-qualification.v1.schema.json
 - schemas/release-evidence/aaca-algorithmic-competence.v1.schema.json
+- schemas/release-evidence/political-economy-regime.v1.schema.json
 - schemas/release-evidence/signature-envelope.v1.schema.json
 
 Operates 100% offline using Python standard library only (no DATABASE_URL, no private keys).
@@ -56,6 +57,14 @@ from release_governance_contract import (  # noqa: E402
     EVIDENCE_AACA_GATE_INFERENCE_FORBIDDEN,
     EVIDENCE_AACA_UNEXPECTED_PROPERTIES,
     EVIDENCE_CANONICAL_PAYLOAD_INVALID,
+    EVIDENCE_POL_G2_DIMENSION_FAILED,
+    EVIDENCE_POL_G2_DIMENSION_INVALID,
+    EVIDENCE_POL_G2_DIMENSION_MISSING,
+    EVIDENCE_POL_G2_INSTRUMENT_MISSING_OR_INVALID,
+    EVIDENCE_POL_G2_POLICY_GATE_MISMATCH,
+    EVIDENCE_POL_G2_REGIME_INVALID,
+    EVIDENCE_POL_G2_TAU_INVALID,
+    EVIDENCE_POL_G2_UNEXPECTED_PROPERTIES,
     EVIDENCE_TCB_FIELD_INVALID,
     EVIDENCE_TCB_GATE_ID_MISMATCH,
     EVIDENCE_TCB_MANIFEST_MISSING,
@@ -69,8 +78,18 @@ from release_governance_contract import (  # noqa: E402
     GATE_ID_AACA,
     GATE_ID_M1,
     GATE_ID_M4,
+    GATE_POL_G2,
+    POL_G2_ALLOWED_DIMENSION_STATUSES,
+    POL_G2_ALLOWED_REGIMES,
+    POL_G2_ALLOWED_TAU_CLASSIFICATIONS,
+    POL_G2_BUNDLE_ALLOWED_KEYS,
+    POL_G2_DIMENSION_ALLOWED_KEYS,
+    POL_G2_INSTRUMENT_ALLOWED_KEYS,
+    POL_G2_POLICY_GATE,
+    POL_G2_REQUIRED_DIMENSIONS,
     RELEASE_GATE_ID_BY_CODE,
     SCHEMA_AACA,
+    SCHEMA_POL_G2,
     TAU_CLASSIFICATIONS,
     TAU_RELEASE_BLOCKED,
     TRUSTED_BASE_MANIFEST_ALLOWED_KEYS,
@@ -116,6 +135,7 @@ SUPPORTED_SCHEMAS = {
     SCHEMA_PODMAN: "podman_runtime_containment",
     SCHEMA_ACAL: "acal_epistemic_qualification",
     SCHEMA_AACA: "aaca_algorithmic_competence",
+    SCHEMA_POL_G2: GATE_POL_G2,
 }
 
 TIER_TECHNICAL_PREVIEW = "technical_preview"
@@ -134,7 +154,7 @@ COMMERCIAL_GA_GATES = (
     "aaca_algorithmic_competence",
 )
 
-ALL_LEDGER_GATES = COMMERCIAL_GA_GATES + ("onprem_staging_rehearsal",)
+ALL_LEDGER_GATES = COMMERCIAL_GA_GATES + ("onprem_staging_rehearsal", GATE_POL_G2)
 
 TIER_REQUIRED_GATES: dict[str, tuple[str, ...]] = {
     TIER_TECHNICAL_PREVIEW: (
@@ -3518,6 +3538,263 @@ def _validate_aaca_bundle(
     validate_trusted_base_manifest(bundle, expected_gate_id=GATE_ID_AACA, errors=errors)
 
 
+def _is_finite_json_number(value: Any) -> bool:
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+
+
+def _validate_pol_g2_bundle(
+    bundle: dict[str, Any],
+    errors: list[dict[str, Any]],
+) -> None:
+    """Valida em modo fail-closed o bundle offline do portão POL-G2 (regime de economia política)."""
+    extra_root_keys = sorted(set(bundle.keys()) - POL_G2_BUNDLE_ALLOWED_KEYS)
+    if extra_root_keys:
+        _add_error(
+            errors,
+            EVIDENCE_POL_G2_UNEXPECTED_PROPERTIES,
+            "$",
+            f"Propriedades inesperadas no bundle POL-G2: {extra_root_keys!r}",
+        )
+
+    if bundle.get("gate") != GATE_POL_G2:
+        _add_error(
+            errors,
+            "EVIDENCE_GATE_MISMATCH",
+            "gate",
+            f"Esperado gate={GATE_POL_G2!r}",
+        )
+    if bundle.get("policy_gate") != POL_G2_POLICY_GATE:
+        _add_error(
+            errors,
+            EVIDENCE_POL_G2_POLICY_GATE_MISMATCH,
+            "policy_gate",
+            f"Esperado policy_gate={POL_G2_POLICY_GATE!r} (recebido {bundle.get('policy_gate')!r})",
+        )
+    if not isinstance(bundle.get("release_tag"), str) or len(bundle["release_tag"].strip()) < 2:
+        _add_error(errors, "EVIDENCE_FIELD_MISSING", "release_tag", "release_tag é obrigatório")
+    if not isinstance(bundle.get("commit_sha"), str) or not HEX40_RE.match(bundle["commit_sha"]):
+        _add_error(
+            errors,
+            "EVIDENCE_COMMIT_SHA_INVALID",
+            "commit_sha",
+            "commit_sha deve ser SHA-1 hexadecimal minúsculo de 40 caracteres",
+        )
+    if not isinstance(bundle.get("ci_run_id"), str) or not DIGITS_RE.match(bundle["ci_run_id"]):
+        _add_error(
+            errors,
+            "EVIDENCE_CI_RUN_ID_INVALID",
+            "ci_run_id",
+            "ci_run_id deve ser string numérica",
+        )
+    if bundle.get("synthetic") is not False:
+        _add_error(
+            errors,
+            "EVIDENCE_SYNTHETIC_FORBIDDEN",
+            "synthetic",
+            "synthetic deve ser false para evidência offline POL-G2",
+        )
+    if not _is_valid_utc_iso8601(bundle.get("executed_at_utc")):
+        _add_error(
+            errors,
+            "EVIDENCE_TIMESTAMP_INVALID",
+            "executed_at_utc",
+            "Timestamp UTC ISO-8601 inválido",
+        )
+
+    tau_cls = bundle.get("tau_classification")
+    if not isinstance(tau_cls, str) or tau_cls not in POL_G2_ALLOWED_TAU_CLASSIFICATIONS:
+        _add_error(
+            errors,
+            EVIDENCE_POL_G2_TAU_INVALID,
+            "tau_classification",
+            f"tau_classification deve estar em {sorted(POL_G2_ALLOWED_TAU_CLASSIFICATIONS)} (recebido {tau_cls!r})",
+        )
+
+    regime = bundle.get("regime_classification")
+    if not isinstance(regime, str) or regime not in POL_G2_ALLOWED_REGIMES:
+        _add_error(
+            errors,
+            EVIDENCE_POL_G2_REGIME_INVALID,
+            "regime_classification",
+            f"regime_classification deve estar em {sorted(POL_G2_ALLOWED_REGIMES)} (recebido {regime!r})",
+        )
+
+    report_sha = bundle.get("report_sha256")
+    if report_sha == ZERO_SHA256:
+        _add_error(
+            errors,
+            EVIDENCE_ZERO_SHA256_FORBIDDEN,
+            "report_sha256",
+            "report_sha256 não pode ser SHA-256 zerado",
+        )
+    elif not isinstance(report_sha, str) or not HEX64_RE.match(report_sha):
+        _add_error(
+            errors,
+            "EVIDENCE_SHA256_INVALID",
+            "report_sha256",
+            "report_sha256 deve ser SHA-256 hexadecimal minúsculo de 64 caracteres",
+        )
+
+    instrument = bundle.get("measurement_instrument")
+    if not isinstance(instrument, dict):
+        _add_error(
+            errors,
+            EVIDENCE_POL_G2_INSTRUMENT_MISSING_OR_INVALID,
+            "measurement_instrument",
+            "Declaração explícita de measurement_instrument é obrigatória para POL-G2",
+        )
+    else:
+        extra_inst_keys = sorted(set(instrument.keys()) - POL_G2_INSTRUMENT_ALLOWED_KEYS)
+        if extra_inst_keys:
+            _add_error(
+                errors,
+                EVIDENCE_POL_G2_UNEXPECTED_PROPERTIES,
+                "measurement_instrument",
+                f"Propriedades inesperadas em measurement_instrument: {extra_inst_keys!r}",
+            )
+        for text_field in (
+            "instrument_id",
+            "methodology",
+            "data_source",
+            "calibration_period",
+            "independent_evaluator",
+        ):
+            val = instrument.get(text_field)
+            if not isinstance(val, str) or len(val.strip()) < 3 or _is_aaca_placeholder(val):
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G2_INSTRUMENT_MISSING_OR_INVALID,
+                    f"measurement_instrument.{text_field}",
+                    f"measurement_instrument.{text_field} deve ser string não vazia e sem placeholder (>= 3 caracteres)",
+                )
+        evaluator = instrument.get("independent_evaluator")
+        if isinstance(evaluator, str) and evaluator.strip():
+            tok = _contains_forbidden_token(evaluator.strip())
+            if tok is not None:
+                _add_error(
+                    errors,
+                    "EVIDENCE_INDEPENDENCE_VIOLATION",
+                    "measurement_instrument.independent_evaluator",
+                    f"Token proibido {tok!r} em measurement_instrument.independent_evaluator",
+                )
+        spec_sha = instrument.get("instrument_spec_sha256")
+        if spec_sha == ZERO_SHA256:
+            _add_error(
+                errors,
+                EVIDENCE_ZERO_SHA256_FORBIDDEN,
+                "measurement_instrument.instrument_spec_sha256",
+                "measurement_instrument.instrument_spec_sha256 não pode ser SHA-256 zerado",
+            )
+        elif not isinstance(spec_sha, str) or not HEX64_RE.match(spec_sha):
+            _add_error(
+                errors,
+                EVIDENCE_POL_G2_INSTRUMENT_MISSING_OR_INVALID,
+                "measurement_instrument.instrument_spec_sha256",
+                "measurement_instrument.instrument_spec_sha256 deve ser SHA-256 hexadecimal minúsculo de 64 caracteres",
+            )
+
+    dimensions = bundle.get("economic_dimensions")
+    if not isinstance(dimensions, dict):
+        _add_error(
+            errors,
+            EVIDENCE_POL_G2_DIMENSION_MISSING,
+            "economic_dimensions",
+            "economic_dimensions é obrigatório com todas as dimensões econômicas POL-G2",
+        )
+    else:
+        extra_dim_keys = sorted(set(dimensions.keys()) - set(POL_G2_REQUIRED_DIMENSIONS))
+        if extra_dim_keys:
+            _add_error(
+                errors,
+                EVIDENCE_POL_G2_UNEXPECTED_PROPERTIES,
+                "economic_dimensions",
+                f"Dimensões inesperadas em economic_dimensions: {extra_dim_keys!r}",
+            )
+        for dim_name in POL_G2_REQUIRED_DIMENSIONS:
+            dim_prefix = f"economic_dimensions.{dim_name}"
+            dim_obj = dimensions.get(dim_name)
+            if not isinstance(dim_obj, dict):
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G2_DIMENSION_MISSING,
+                    dim_prefix,
+                    f"Dimensão econômica obrigatória ausente ou inválida: {dim_name}",
+                )
+                continue
+            extra_fields = sorted(set(dim_obj.keys()) - POL_G2_DIMENSION_ALLOWED_KEYS)
+            if extra_fields:
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G2_UNEXPECTED_PROPERTIES,
+                    dim_prefix,
+                    f"Propriedades inesperadas em {dim_prefix}: {extra_fields!r}",
+                )
+            metric_name = dim_obj.get("metric_name")
+            if (
+                not isinstance(metric_name, str)
+                or len(metric_name.strip()) < 3
+                or _is_aaca_placeholder(metric_name)
+            ):
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G2_DIMENSION_INVALID,
+                    f"{dim_prefix}.metric_name",
+                    f"{dim_prefix}.metric_name deve ser string não vazia e sem placeholder (>= 3 caracteres)",
+                )
+            unit = dim_obj.get("unit")
+            if not isinstance(unit, str) or len(unit.strip()) < 1 or _is_aaca_placeholder(unit):
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G2_DIMENSION_INVALID,
+                    f"{dim_prefix}.unit",
+                    f"{dim_prefix}.unit deve ser string não vazia e sem placeholder",
+                )
+            if not _is_finite_json_number(dim_obj.get("value")):
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G2_DIMENSION_INVALID,
+                    f"{dim_prefix}.value",
+                    f"{dim_prefix}.value deve ser número finito (booleanos são rejeitados)",
+                )
+            if not _is_finite_json_number(dim_obj.get("threshold")):
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G2_DIMENSION_INVALID,
+                    f"{dim_prefix}.threshold",
+                    f"{dim_prefix}.threshold deve ser número finito (booleanos são rejeitados)",
+                )
+            status = dim_obj.get("status")
+            if not isinstance(status, str) or status not in POL_G2_ALLOWED_DIMENSION_STATUSES:
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G2_DIMENSION_INVALID,
+                    f"{dim_prefix}.status",
+                    f"{dim_prefix}.status deve estar em {sorted(POL_G2_ALLOWED_DIMENSION_STATUSES)} (recebido {status!r})",
+                )
+            elif status == "FAIL":
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G2_DIMENSION_FAILED,
+                    f"{dim_prefix}.status",
+                    f"Dimensão econômica {dim_name} falhou no portão POL-G2 (status='FAIL')",
+                )
+            ev_sha = dim_obj.get("evidence_sha256")
+            if ev_sha == ZERO_SHA256:
+                _add_error(
+                    errors,
+                    EVIDENCE_ZERO_SHA256_FORBIDDEN,
+                    f"{dim_prefix}.evidence_sha256",
+                    f"{dim_prefix}.evidence_sha256 não pode ser SHA-256 zerado",
+                )
+            elif not isinstance(ev_sha, str) or not HEX64_RE.match(ev_sha):
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G2_DIMENSION_INVALID,
+                    f"{dim_prefix}.evidence_sha256",
+                    f"{dim_prefix}.evidence_sha256 deve ser SHA-256 hexadecimal minúsculo de 64 caracteres",
+                )
+
+
 def verify_evidence_bundle(
     bundle: dict[str, Any],
     *,
@@ -3573,6 +3850,7 @@ def verify_evidence_bundle(
         "M4",
         "acal_epistemic_qualification",
         "aaca_algorithmic_competence",
+        GATE_POL_G2,
     )
     _verify_signature_envelope(
         bundle,
@@ -3605,6 +3883,8 @@ def verify_evidence_bundle(
         )
     elif schema == SCHEMA_AACA:
         _validate_aaca_bundle(bundle, errors)
+    elif schema == SCHEMA_POL_G2:
+        _validate_pol_g2_bundle(bundle, errors)
 
     already_validated_replication = schema == SCHEMA_ACAL or (
         schema in (SCHEMA_M1, SCHEMA_M4)

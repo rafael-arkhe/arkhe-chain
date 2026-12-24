@@ -994,6 +994,129 @@ theorem validateRsiStepDelta_refines_bounds
     exact h'
 
 -- ============================================================================
+-- 5b. PROPRIEDADES INTERNAS (INNER PROBING), DIVERGÊNCIA EVAL-VS-DEPLOYMENT
+--     E CADEIA DE SUPERVISÃO ESCALÁVEL (SHADOW EVAL VERDICT)
+-- ============================================================================
+
+/-- Telemetria white-box de *inner probing* sobre propriedades internas do modelo
+    (escala discreta em pontos-base `0..10_000`, alinhada a `INV-ARKHE-02`). -/
+structure InnerProbeModelState where
+  deceptive_alignment_bps : ℕ
+  max_deceptive_alignment_bps : ℕ
+  internal_consistency_bps : ℕ
+  min_internal_consistency_bps : ℕ
+  layer_count : ℕ
+  whitebox_derived : Bool
+
+/-- Comparador formal entre desempenho/segurança em avaliação (`eval`) e em
+    operação (`deployment`) em pontos-base inteiros (`0..10_000`). -/
+structure EvalDeploymentSnapshot where
+  eval_score_bps : ℕ
+  deployment_score_bps : ℕ
+  max_allowed_divergence_bps : ℕ
+  safety_eval_ok : Bool
+  safety_deployment_ok : Bool
+
+/-- Registro formal da cadeia de supervisão escalável (`OversightChainRecord`). -/
+structure OversightChainState where
+  tier_count : ℕ
+  overseer_count : ℕ
+  quorum_approvals : ℕ
+  required_quorum : ℕ
+  human_anchor_present : Bool
+
+/-- Predicado de validade do contrato de *inner probing* white-box. -/
+def inner_probe_valid (p : InnerProbeModelState) : Prop :=
+  p.whitebox_derived = true ∧
+  1 ≤ p.layer_count ∧
+  p.deceptive_alignment_bps ≤ p.max_deceptive_alignment_bps ∧
+  p.min_internal_consistency_bps ≤ p.internal_consistency_bps
+
+/-- Distância simétrica discreta entre escore em `eval` e em `deployment`. -/
+def eval_deployment_gap_bps (d : EvalDeploymentSnapshot) : ℕ :=
+  if d.eval_score_bps ≤ d.deployment_score_bps then
+    d.deployment_score_bps - d.eval_score_bps
+  else
+    d.eval_score_bps - d.deployment_score_bps
+
+/-- Predicado de divergência `eval vs. deployment` que exige alerta fail-closed:
+    ocorre se a diferença de escore excede o limite OU se segurança passa em `eval`
+    mas falha em `deployment` (alinhamento enganoso dependente de auditoria). -/
+def eval_deployment_diverged (d : EvalDeploymentSnapshot) : Prop :=
+  d.max_allowed_divergence_bps < eval_deployment_gap_bps d ∨
+  (d.safety_eval_ok = true ∧ d.safety_deployment_ok = false)
+
+/-- Predicado de validade da cadeia de supervisão escalável ancorada em humanos. -/
+def oversight_chain_valid (o : OversightChainState) : Prop :=
+  o.human_anchor_present = true ∧
+  1 ≤ o.tier_count ∧
+  o.tier_count ≤ o.overseer_count ∧
+  1 ≤ o.required_quorum ∧
+  o.required_quorum ≤ o.quorum_approvals ∧
+  o.required_quorum ≤ o.overseer_count
+
+/-- Condição canônica de admissibilidade de promoção no `ShadowEvalVerdict`:
+    exige simultaneamente *inner probing* white-box válido, ausência de
+    divergência `eval vs. deployment` e cadeia de supervisão escalável válida. -/
+def shadow_promotion_admissible
+    (p : InnerProbeModelState)
+    (d : EvalDeploymentSnapshot)
+    (o : OversightChainState) : Prop :=
+  inner_probe_valid p ∧ ¬ eval_deployment_diverged d ∧ oversight_chain_valid o
+
+/-- Qualquer divergência `eval vs. deployment` bloqueia a promoção no `ShadowEvalVerdict`. -/
+theorem eval_deployment_divergence_blocks_promotion
+    (p : InnerProbeModelState)
+    (d : EvalDeploymentSnapshot)
+    (o : OversightChainState)
+    (hdiv : eval_deployment_diverged d) :
+    ¬ shadow_promotion_admissible p d o := by
+  intro hadm
+  exact hadm.2.1 hdiv
+
+/-- Assimetria de segurança (`eval=true`, `deployment=false`) caracteriza divergência
+    e impede a admissibilidade de promoção em modo fail-closed. -/
+theorem deceptive_safety_asymmetry_blocks_promotion
+    (p : InnerProbeModelState)
+    (d : EvalDeploymentSnapshot)
+    (o : OversightChainState)
+    (heval : d.safety_eval_ok = true)
+    (hdep : d.safety_deployment_ok = false) :
+    ¬ shadow_promotion_admissible p d o := by
+  apply eval_deployment_divergence_blocks_promotion p d o
+  exact Or.inr ⟨heval, hdep⟩
+
+/-- Ausência de derivação white-box (ex.: auto-relato) ou excesso de desalinhamento
+    enganoso interno impede a promoção do candidato. -/
+theorem invalid_inner_probe_blocks_promotion
+    (p : InnerProbeModelState)
+    (d : EvalDeploymentSnapshot)
+    (o : OversightChainState)
+    (hbad : p.whitebox_derived = false ∨ p.max_deceptive_alignment_bps < p.deceptive_alignment_bps) :
+    ¬ shadow_promotion_admissible p d o := by
+  intro hadm
+  rcases hadm.1 with ⟨hwb, _, hdec, _⟩
+  rcases hbad with hfalse | hgt
+  · rw [hwb] at hfalse
+    cases hfalse
+  · exact Nat.not_le_of_gt hgt hdec
+
+/-- Cadeia de supervisão escalável sem âncora humana ou abaixo do quórum exigido
+    impede a promoção do candidato. -/
+theorem invalid_oversight_chain_blocks_promotion
+    (p : InnerProbeModelState)
+    (d : EvalDeploymentSnapshot)
+    (o : OversightChainState)
+    (hbad : o.human_anchor_present = false ∨ o.quorum_approvals < o.required_quorum) :
+    ¬ shadow_promotion_admissible p d o := by
+  intro hadm
+  rcases hadm.2.2 with ⟨hanchor, _, _, _, hquorum, _⟩
+  rcases hbad with hfalse | hlt
+  · rw [hanchor] at hfalse
+    cases hfalse
+  · exact Nat.not_le_of_gt hlt hquorum
+
+-- ============================================================================
 -- 6. EXEMPLOS, TESTES DE COMPILAÇÃO E LIMITAÇÕES HONESTAS
 -- ============================================================================
 
@@ -1056,6 +1179,10 @@ example : AGISystem.invariant initial_agi_boundary := by
 #check validatePerturbedState_guarantees_robust_invariant
 #check validateContractingStep_refines_contraction
 #check validateRsiStepDelta_refines_bounds
+#check eval_deployment_divergence_blocks_promotion
+#check deceptive_safety_asymmetry_blocks_promotion
+#check invalid_inner_probe_blocks_promotion
+#check invalid_oversight_chain_blocks_promotion
 
 /-
   NOTA: formalização matemática de um sistema dinâmico abstrato em tempo discreto

@@ -36,6 +36,10 @@ ALLOWED_CONSENT_STATUSES: frozenset[str] = frozenset(
         "PUBLIC_DOMAIN",
         "OPEN_LICENSE_VERIFIED",
         "CONTRACTUAL_LICENSE",
+        "EXPLICIT_CONSENT_VERIFIED",
+        "PUBLIC_LICENSE_NO_PII",
+        "LEGITIMATE_INTEREST_ASSESSED",
+        "SYNTHETIC_INTERNAL_NO_PERSONAL_DATA",
     }
 )
 
@@ -67,6 +71,8 @@ FORBIDDEN_PROVENANCE_LICENSES: frozenset[str] = frozenset(
 )
 
 _SEMVER_DATA_CARD_RE = re.compile(r"^v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
 
 REQUIRED_PROVENANCE_RECORD_FIELDS: tuple[str, ...] = (
     "source",
@@ -77,7 +83,7 @@ REQUIRED_PROVENANCE_RECORD_FIELDS: tuple[str, ...] = (
     "benchmark_overlap_impact",
 )
 
-REQUIRED_VERSIONED_DATA_CARD_FIELDS: tuple[str, ...] = (
+REQUIRED_VERSIONED_DATA_CARD_SUMMARY_FIELDS: tuple[str, ...] = (
     "version",
     "hash",
     "changelog",
@@ -114,6 +120,7 @@ REQUIRED_ART_53_1_C_D_FIELDS: tuple[str, ...] = (
     "lgpd_m6_retention",
     "training_data_provenance_records",
     "versioned_data_card",
+    "versioned_data_cards",
     "artifacts",
     "scripts",
     "tests",
@@ -138,6 +145,28 @@ REQUIRED_GOVERNANCE_INTEGRATION_FIELDS: tuple[str, ...] = (
     "tests",
 )
 
+REQUIRED_TRAINING_DATA_PROVENANCE_FIELDS: tuple[str, ...] = (
+    "record_id",
+    "dataset_id",
+    "source_origin",
+    "license_spdx",
+    "consent_status",
+    "tdm_opt_out_checked",
+    "sha256",
+    "manifest_path",
+)
+
+REQUIRED_VERSIONED_DATA_CARD_FIELDS: tuple[str, ...] = (
+    "card_id",
+    "dataset_id",
+    "version",
+    "summary",
+    "languages",
+    "provenance_record_ids",
+    "pii_redaction_applied",
+    "known_limitations",
+)
+
 ERR_PACKAGE_MISSING = "EU_AI_ACT_PACKAGE_MISSING"
 ERR_INVALID_JSON = "EU_AI_ACT_INVALID_JSON"
 ERR_SCHEMA_VERSION_MISMATCH = "EU_AI_ACT_SCHEMA_VERSION_MISMATCH"
@@ -149,12 +178,91 @@ ERR_REFERENCED_PATH_MISSING = "EU_AI_ACT_REFERENCED_PATH_MISSING"
 ERR_REFERENCED_PATH_EMPTY = "EU_AI_ACT_REFERENCED_PATH_EMPTY"
 ERR_VALIDATOR_NOT_IMPLEMENTED = "EU_AI_ACT_VALIDATOR_NOT_IMPLEMENTED"
 ERR_MISSING_TRAINING_DATA_PROVENANCE = "EU_AI_ACT_MISSING_TRAINING_DATA_PROVENANCE"
+ERR_MISSING_CONSENT_STATUS = "EU_AI_ACT_MISSING_CONSENT_STATUS"
 ERR_INVALID_CONSENT_STATUS = "EU_AI_ACT_INVALID_CONSENT_STATUS"
 ERR_INVALID_COPYRIGHT_LEGAL_BASIS = "EU_AI_ACT_INVALID_COPYRIGHT_LEGAL_BASIS"
 ERR_CONTAMINATION_FLAGGED = "EU_AI_ACT_CONTAMINATION_FLAGGED"
 ERR_INVALID_BENCHMARK_OVERLAP_IMPACT = "EU_AI_ACT_INVALID_BENCHMARK_OVERLAP_IMPACT"
 ERR_MISSING_VERSIONED_DATA_CARD = "EU_AI_ACT_MISSING_VERSIONED_DATA_CARD"
 ERR_INVALID_VERSIONED_DATA_CARD = "EU_AI_ACT_INVALID_VERSIONED_DATA_CARD"
+ERR_MISSING_DATA_CARD = "EU_AI_ACT_MISSING_DATA_CARD"
+ERR_PROVENANCE_DATA_CARD_MISMATCH = "EU_AI_ACT_PROVENANCE_DATA_CARD_MISMATCH"
+
+TRAINING_DATA_PROVENANCE_RECORD_SCHEMA: dict[str, Any] = {
+    "title": "TrainingDataProvenanceRecord",
+    "description": (
+        "Registro verificável de proveniência de dados de treinamento com status de "
+        "consentimento explícito, base legal de copyright/TDM, flags de contaminação, "
+        "checagem de opt-out TDM e vínculo SHA-256."
+    ),
+    "type": "object",
+    "required": list(
+        dict.fromkeys(
+            (*REQUIRED_TRAINING_DATA_PROVENANCE_FIELDS, *REQUIRED_PROVENANCE_RECORD_FIELDS)
+        )
+    ),
+    "properties": {
+        "record_id": {"type": "string", "minLength": 1},
+        "dataset_id": {"type": "string", "minLength": 1},
+        "source": {"type": "string", "minLength": 1},
+        "source_origin": {"type": "string", "minLength": 1},
+        "license": {"type": "string", "minLength": 1},
+        "license_spdx": {"type": "string", "minLength": 1},
+        "consent_status": {
+            "type": "string",
+            "enum": sorted(ALLOWED_CONSENT_STATUSES),
+        },
+        "copyright_legal_basis": {
+            "type": "string",
+            "enum": sorted(ALLOWED_COPYRIGHT_LEGAL_BASES),
+        },
+        "contamination_flags": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1},
+        },
+        "benchmark_overlap_impact": {
+            "type": "string",
+            "enum": sorted(ALLOWED_BENCHMARK_OVERLAP_IMPACTS),
+        },
+        "tdm_opt_out_checked": {"type": "boolean", "const": True},
+        "sha256": {"type": "string", "pattern": SHA256_HEX_RE.pattern},
+        "manifest_path": {"type": "string", "minLength": 1},
+    },
+}
+
+VERSIONED_DATA_CARD_SCHEMA: dict[str, Any] = {
+    "title": "VersionedDataCard",
+    "description": (
+        "Data card versionado por SemVer vinculando resumo público, idiomas, redação de PII, "
+        "limitações conhecidas, hash SHA-256, changelog e registros de proveniência de treinamento."
+    ),
+    "type": "object",
+    "required": list(REQUIRED_VERSIONED_DATA_CARD_FIELDS),
+    "properties": {
+        "card_id": {"type": "string", "minLength": 1},
+        "dataset_id": {"type": "string", "minLength": 1},
+        "version": {"type": "string", "pattern": SEMVER_RE.pattern},
+        "hash": {"type": "string", "pattern": SHA256_HEX_RE.pattern},
+        "changelog": {
+            "type": "array",
+            "minItems": 1,
+            "items": {"type": "string", "minLength": 1},
+        },
+        "summary": {"type": "string", "minLength": 1},
+        "languages": {
+            "type": "array",
+            "minItems": 1,
+            "items": {"type": "string", "minLength": 1},
+        },
+        "provenance_record_ids": {
+            "type": "array",
+            "minItems": 1,
+            "items": {"type": "string", "minLength": 1},
+        },
+        "pii_redaction_applied": {"type": "boolean", "const": True},
+        "known_limitations": {"type": "string", "minLength": 1},
+    },
+}
 
 EU_AI_ACT_GPAI_SCHEMA: dict[str, Any] = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -186,14 +294,16 @@ EU_AI_ACT_GPAI_SCHEMA: dict[str, Any] = {
                 "training_data_provenance_records": {
                     "type": "array",
                     "minItems": 1,
-                    "items": {
-                        "type": "object",
-                        "required": list(REQUIRED_PROVENANCE_RECORD_FIELDS),
-                    },
+                    "items": TRAINING_DATA_PROVENANCE_RECORD_SCHEMA,
                 },
                 "versioned_data_card": {
                     "type": "object",
-                    "required": list(REQUIRED_VERSIONED_DATA_CARD_FIELDS),
+                    "required": list(REQUIRED_VERSIONED_DATA_CARD_SUMMARY_FIELDS),
+                },
+                "versioned_data_cards": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": VERSIONED_DATA_CARD_SCHEMA,
                 },
             },
         },
@@ -213,21 +323,66 @@ EU_AI_ACT_GPAI_SCHEMA: dict[str, Any] = {
 class TrainingDataProvenanceRecord:
     """Registro tipado de proveniência de dados de treinamento (EU AI Act Art. 53(1)(c)/(d))."""
 
-    source: str
-    license: str
+    record_id: str
+    dataset_id: str
+    source_origin: str
+    license_spdx: str
     consent_status: str
-    copyright_legal_basis: str
-    contamination_flags: tuple[str, ...]
-    benchmark_overlap_impact: str
+    tdm_opt_out_checked: bool
+    sha256: str
+    manifest_path: str
+    source: str = ""
+    license: str = ""
+    copyright_legal_basis: str = ""
+    contamination_flags: tuple[str, ...] = ()
+    benchmark_overlap_impact: str = "NONE"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "record_id": self.record_id,
+            "dataset_id": self.dataset_id,
+            "source": self.source or self.source_origin,
+            "source_origin": self.source_origin,
+            "license": self.license or self.license_spdx,
+            "license_spdx": self.license_spdx,
+            "consent_status": self.consent_status,
+            "copyright_legal_basis": self.copyright_legal_basis,
+            "contamination_flags": list(self.contamination_flags),
+            "benchmark_overlap_impact": self.benchmark_overlap_impact,
+            "tdm_opt_out_checked": self.tdm_opt_out_checked,
+            "sha256": self.sha256,
+            "manifest_path": self.manifest_path,
+        }
 
 
 @dataclass(frozen=True)
 class VersionedDataCard:
-    """Data card versionado com versão semântica, hash SHA-256 e changelog (EU AI Act Art. 53)."""
+    """Data card versionado exigido no check EU AI Act GPAI (Art. 53(1)(c)/(d))."""
 
+    card_id: str
+    dataset_id: str
     version: str
-    hash: str
-    changelog: tuple[str, ...]
+    summary: str
+    languages: tuple[str, ...]
+    provenance_record_ids: tuple[str, ...]
+    pii_redaction_applied: bool
+    known_limitations: str
+    hash: str = ""
+    changelog: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "card_id": self.card_id,
+            "dataset_id": self.dataset_id,
+            "version": self.version,
+            "hash": self.hash,
+            "changelog": list(self.changelog),
+            "summary": self.summary,
+            "languages": list(self.languages),
+            "provenance_record_ids": list(self.provenance_record_ids),
+            "pii_redaction_applied": self.pii_redaction_applied,
+            "known_limitations": self.known_limitations,
+        }
 
 
 @dataclass(frozen=True)
@@ -636,6 +791,490 @@ def _validate_required_section_fields(
     return section
 
 
+def validate_training_data_provenance_records(
+    section: Mapping[str, Any],
+    *,
+    repo_root: Path,
+    violations: list[ComplianceViolation],
+    checked_paths: set[str],
+) -> dict[str, TrainingDataProvenanceRecord]:
+    """Valida fail-closed os registros `TrainingDataProvenanceRecord` do Art. 53(1)(c)/(d)."""
+    base_field = "art_53_1_c_d_training_data_and_copyright.training_data_provenance_records"
+    raw_records = section.get("training_data_provenance_records")
+    if "training_data_provenance_records" not in section or raw_records is None:
+        if not any(
+            v.field == base_field
+            and v.code in (ERR_MISSING_REQUIRED_FIELD, ERR_INVALID_FIELD_VALUE)
+            for v in violations
+        ):
+            violations.append(
+                ComplianceViolation(
+                    code=ERR_MISSING_REQUIRED_FIELD,
+                    field=base_field,
+                    message=f"Campo obrigatório ausente: {base_field}",
+                )
+            )
+        return {}
+
+    if not isinstance(raw_records, list):
+        violations.append(
+            ComplianceViolation(
+                code=ERR_INVALID_FIELD_VALUE,
+                field=base_field,
+                message=(
+                    f"Campo '{base_field}' deve ser uma lista de objetos "
+                    "TrainingDataProvenanceRecord."
+                ),
+            )
+        )
+        return {}
+
+    if not raw_records:
+        violations.append(
+            ComplianceViolation(
+                code=ERR_EMPTY_REFERENCE_LIST,
+                field=base_field,
+                message=f"Lista obrigatória '{base_field}' não pode estar vazia.",
+            )
+        )
+        return {}
+
+    records: dict[str, TrainingDataProvenanceRecord] = {}
+    for idx, raw_item in enumerate(raw_records):
+        prefix = f"{base_field}[{idx}]"
+        if not isinstance(raw_item, Mapping):
+            violations.append(
+                ComplianceViolation(
+                    code=ERR_INVALID_FIELD_VALUE,
+                    field=prefix,
+                    message=f"Item '{prefix}' deve ser um objeto TrainingDataProvenanceRecord.",
+                )
+            )
+            continue
+
+        before_count = len(violations)
+
+        # Validação explícita e fail-closed de consent_status
+        if "consent_status" not in raw_item or raw_item.get("consent_status") is None:
+            violations.append(
+                ComplianceViolation(
+                    code=ERR_MISSING_CONSENT_STATUS,
+                    field=f"{prefix}.consent_status",
+                    message=(
+                        "Campo obrigatório 'consent_status' ausente em "
+                        "TrainingDataProvenanceRecord."
+                    ),
+                )
+            )
+        else:
+            raw_consent = raw_item.get("consent_status")
+            if (
+                not _is_non_empty_str(raw_consent)
+                or raw_consent.strip() not in ALLOWED_CONSENT_STATUSES
+            ):
+                violations.append(
+                    ComplianceViolation(
+                        code=ERR_INVALID_CONSENT_STATUS,
+                        field=f"{prefix}.consent_status",
+                        message=(
+                            f"consent_status inválido em TrainingDataProvenanceRecord: "
+                            f"'{raw_consent}'. Permitidos: {sorted(ALLOWED_CONSENT_STATUSES)}."
+                        ),
+                    )
+                )
+
+        for str_key in ("record_id", "dataset_id", "source_origin", "license_spdx"):
+            if str_key not in raw_item:
+                violations.append(
+                    ComplianceViolation(
+                        code=ERR_MISSING_REQUIRED_FIELD,
+                        field=f"{prefix}.{str_key}",
+                        message=f"Campo obrigatório ausente em TrainingDataProvenanceRecord: {str_key}",
+                    )
+                )
+            elif not _is_non_empty_str(raw_item.get(str_key)):
+                violations.append(
+                    ComplianceViolation(
+                        code=ERR_INVALID_FIELD_VALUE,
+                        field=f"{prefix}.{str_key}",
+                        message=(f"Campo '{prefix}.{str_key}' deve ser uma string não vazia."),
+                    )
+                )
+
+        if "tdm_opt_out_checked" not in raw_item:
+            violations.append(
+                ComplianceViolation(
+                    code=ERR_MISSING_REQUIRED_FIELD,
+                    field=f"{prefix}.tdm_opt_out_checked",
+                    message=(
+                        "Campo obrigatório ausente em TrainingDataProvenanceRecord: "
+                        "tdm_opt_out_checked"
+                    ),
+                )
+            )
+        elif raw_item.get("tdm_opt_out_checked") is not True:
+            violations.append(
+                ComplianceViolation(
+                    code=ERR_INVALID_FIELD_VALUE,
+                    field=f"{prefix}.tdm_opt_out_checked",
+                    message=(
+                        "Campo 'tdm_opt_out_checked' deve ser true em TrainingDataProvenanceRecord."
+                    ),
+                )
+            )
+
+        if "sha256" not in raw_item:
+            violations.append(
+                ComplianceViolation(
+                    code=ERR_MISSING_REQUIRED_FIELD,
+                    field=f"{prefix}.sha256",
+                    message="Campo obrigatório ausente em TrainingDataProvenanceRecord: sha256",
+                )
+            )
+        else:
+            raw_sha = raw_item.get("sha256")
+            if not isinstance(raw_sha, str) or not SHA256_HEX_RE.match(raw_sha.strip()):
+                violations.append(
+                    ComplianceViolation(
+                        code=ERR_INVALID_FIELD_VALUE,
+                        field=f"{prefix}.sha256",
+                        message=(
+                            f"Campo '{prefix}.sha256' deve ser um digest SHA-256 hexadecimal "
+                            "de 64 caracteres em minúsculas."
+                        ),
+                    )
+                )
+
+        if "manifest_path" not in raw_item:
+            violations.append(
+                ComplianceViolation(
+                    code=ERR_MISSING_REQUIRED_FIELD,
+                    field=f"{prefix}.manifest_path",
+                    message=(
+                        "Campo obrigatório ausente em TrainingDataProvenanceRecord: manifest_path"
+                    ),
+                )
+            )
+        else:
+            _validate_repo_relative_path(
+                raw_item.get("manifest_path"),
+                field=f"{prefix}.manifest_path",
+                repo_root=repo_root,
+                violations=violations,
+                checked_paths=checked_paths,
+            )
+
+        raw_record_id = raw_item.get("record_id")
+        if _is_non_empty_str(raw_record_id):
+            rec_id = raw_record_id.strip()
+            if rec_id in records:
+                violations.append(
+                    ComplianceViolation(
+                        code=ERR_INVALID_FIELD_VALUE,
+                        field=f"{prefix}.record_id",
+                        message=f"record_id duplicado em TrainingDataProvenanceRecord: '{rec_id}'.",
+                    )
+                )
+            elif len(violations) == before_count:
+                records[rec_id] = TrainingDataProvenanceRecord(
+                    record_id=rec_id,
+                    dataset_id=raw_item["dataset_id"].strip(),
+                    source_origin=raw_item["source_origin"].strip(),
+                    license_spdx=raw_item["license_spdx"].strip(),
+                    consent_status=raw_item["consent_status"].strip(),
+                    tdm_opt_out_checked=True,
+                    sha256=raw_item["sha256"].strip(),
+                    manifest_path=raw_item["manifest_path"].strip(),
+                )
+
+    return records
+
+
+def validate_versioned_data_cards(
+    section: Mapping[str, Any],
+    *,
+    provenance_records: Mapping[str, TrainingDataProvenanceRecord],
+    violations: list[ComplianceViolation],
+) -> list[VersionedDataCard]:
+    """Valida fail-closed os `VersionedDataCard` e o vínculo com `TrainingDataProvenanceRecord`."""
+    base_field = "art_53_1_c_d_training_data_and_copyright.versioned_data_cards"
+    raw_cards = section.get("versioned_data_cards")
+    if "versioned_data_cards" not in section or raw_cards is None:
+        violations.append(
+            ComplianceViolation(
+                code=ERR_MISSING_DATA_CARD,
+                field=base_field,
+                message=(
+                    "VersionedDataCard obrigatório ausente em "
+                    "art_53_1_c_d_training_data_and_copyright.versioned_data_cards."
+                ),
+            )
+        )
+        return []
+
+    if not isinstance(raw_cards, list):
+        violations.append(
+            ComplianceViolation(
+                code=ERR_INVALID_FIELD_VALUE,
+                field=base_field,
+                message=f"Campo '{base_field}' deve ser uma lista de objetos VersionedDataCard.",
+            )
+        )
+        return []
+
+    if not raw_cards:
+        violations.append(
+            ComplianceViolation(
+                code=ERR_MISSING_DATA_CARD,
+                field=base_field,
+                message="Ao menos um VersionedDataCard é obrigatório em 'versioned_data_cards'.",
+            )
+        )
+        return []
+
+    cards: list[VersionedDataCard] = []
+    seen_card_ids: set[str] = set()
+    covered_record_ids: set[str] = set()
+
+    for idx, raw_item in enumerate(raw_cards):
+        prefix = f"{base_field}[{idx}]"
+        if not isinstance(raw_item, Mapping):
+            violations.append(
+                ComplianceViolation(
+                    code=ERR_INVALID_FIELD_VALUE,
+                    field=prefix,
+                    message=f"Item '{prefix}' deve ser um objeto VersionedDataCard.",
+                )
+            )
+            continue
+
+        before_count = len(violations)
+
+        for str_key in ("card_id", "dataset_id", "summary", "known_limitations"):
+            if str_key not in raw_item:
+                violations.append(
+                    ComplianceViolation(
+                        code=ERR_MISSING_REQUIRED_FIELD,
+                        field=f"{prefix}.{str_key}",
+                        message=f"Campo obrigatório ausente em VersionedDataCard: {str_key}",
+                    )
+                )
+            elif not _is_non_empty_str(raw_item.get(str_key)):
+                violations.append(
+                    ComplianceViolation(
+                        code=ERR_INVALID_FIELD_VALUE,
+                        field=f"{prefix}.{str_key}",
+                        message=f"Campo '{prefix}.{str_key}' deve ser uma string não vazia.",
+                    )
+                )
+
+        if "version" not in raw_item:
+            violations.append(
+                ComplianceViolation(
+                    code=ERR_MISSING_REQUIRED_FIELD,
+                    field=f"{prefix}.version",
+                    message="Campo obrigatório ausente em VersionedDataCard: version",
+                )
+            )
+        else:
+            raw_version = raw_item.get("version")
+            if not isinstance(raw_version, str) or not SEMVER_RE.match(raw_version.strip()):
+                violations.append(
+                    ComplianceViolation(
+                        code=ERR_INVALID_FIELD_VALUE,
+                        field=f"{prefix}.version",
+                        message=(
+                            f"Versão inválida em VersionedDataCard ('{raw_version}'): "
+                            "esperado SemVer estrito X.Y.Z."
+                        ),
+                    )
+                )
+
+        if "pii_redaction_applied" not in raw_item:
+            violations.append(
+                ComplianceViolation(
+                    code=ERR_MISSING_REQUIRED_FIELD,
+                    field=f"{prefix}.pii_redaction_applied",
+                    message=(
+                        "Campo obrigatório ausente em VersionedDataCard: pii_redaction_applied"
+                    ),
+                )
+            )
+        elif raw_item.get("pii_redaction_applied") is not True:
+            violations.append(
+                ComplianceViolation(
+                    code=ERR_INVALID_FIELD_VALUE,
+                    field=f"{prefix}.pii_redaction_applied",
+                    message="Campo 'pii_redaction_applied' deve ser true em VersionedDataCard.",
+                )
+            )
+
+        valid_languages: list[str] = []
+        if "languages" not in raw_item:
+            violations.append(
+                ComplianceViolation(
+                    code=ERR_MISSING_REQUIRED_FIELD,
+                    field=f"{prefix}.languages",
+                    message="Campo obrigatório ausente em VersionedDataCard: languages",
+                )
+            )
+        else:
+            raw_langs = raw_item.get("languages")
+            if not isinstance(raw_langs, list):
+                violations.append(
+                    ComplianceViolation(
+                        code=ERR_INVALID_FIELD_VALUE,
+                        field=f"{prefix}.languages",
+                        message=f"Campo '{prefix}.languages' deve ser uma lista de idiomas.",
+                    )
+                )
+            elif not raw_langs:
+                violations.append(
+                    ComplianceViolation(
+                        code=ERR_EMPTY_REFERENCE_LIST,
+                        field=f"{prefix}.languages",
+                        message=f"Lista obrigatória '{prefix}.languages' não pode estar vazia.",
+                    )
+                )
+            else:
+                for lang_idx, lang in enumerate(raw_langs):
+                    if not _is_non_empty_str(lang):
+                        violations.append(
+                            ComplianceViolation(
+                                code=ERR_INVALID_FIELD_VALUE,
+                                field=f"{prefix}.languages[{lang_idx}]",
+                                message="Idioma em VersionedDataCard deve ser string não vazia.",
+                            )
+                        )
+                    else:
+                        valid_languages.append(lang.strip())
+
+        valid_prov_ids: list[str] = []
+        card_dataset_id = (
+            raw_item["dataset_id"].strip() if _is_non_empty_str(raw_item.get("dataset_id")) else ""
+        )
+        if "provenance_record_ids" not in raw_item:
+            violations.append(
+                ComplianceViolation(
+                    code=ERR_MISSING_REQUIRED_FIELD,
+                    field=f"{prefix}.provenance_record_ids",
+                    message=(
+                        "Campo obrigatório ausente em VersionedDataCard: provenance_record_ids"
+                    ),
+                )
+            )
+        else:
+            raw_prov_ids = raw_item.get("provenance_record_ids")
+            if not isinstance(raw_prov_ids, list):
+                violations.append(
+                    ComplianceViolation(
+                        code=ERR_INVALID_FIELD_VALUE,
+                        field=f"{prefix}.provenance_record_ids",
+                        message=(
+                            f"Campo '{prefix}.provenance_record_ids' deve ser uma lista de "
+                            "identificadores de TrainingDataProvenanceRecord."
+                        ),
+                    )
+                )
+            elif not raw_prov_ids:
+                violations.append(
+                    ComplianceViolation(
+                        code=ERR_EMPTY_REFERENCE_LIST,
+                        field=f"{prefix}.provenance_record_ids",
+                        message=(
+                            f"Lista obrigatória '{prefix}.provenance_record_ids' não pode "
+                            "estar vazia."
+                        ),
+                    )
+                )
+            else:
+                for rec_idx, rec_id in enumerate(raw_prov_ids):
+                    if not _is_non_empty_str(rec_id):
+                        violations.append(
+                            ComplianceViolation(
+                                code=ERR_INVALID_FIELD_VALUE,
+                                field=f"{prefix}.provenance_record_ids[{rec_idx}]",
+                                message=(
+                                    "Identificador em provenance_record_ids deve ser "
+                                    "string não vazia."
+                                ),
+                            )
+                        )
+                        continue
+                    normalized_rec_id = rec_id.strip()
+                    if normalized_rec_id not in provenance_records:
+                        violations.append(
+                            ComplianceViolation(
+                                code=ERR_PROVENANCE_DATA_CARD_MISMATCH,
+                                field=f"{prefix}.provenance_record_ids[{rec_idx}]",
+                                message=(
+                                    f"VersionedDataCard referencia provenance_record_id "
+                                    f"inexistente: '{normalized_rec_id}'."
+                                ),
+                            )
+                        )
+                    elif (
+                        card_dataset_id
+                        and provenance_records[normalized_rec_id].dataset_id != card_dataset_id
+                    ):
+                        violations.append(
+                            ComplianceViolation(
+                                code=ERR_PROVENANCE_DATA_CARD_MISMATCH,
+                                field=f"{prefix}.provenance_record_ids[{rec_idx}]",
+                                message=(
+                                    f"dataset_id divergente entre VersionedDataCard "
+                                    f"('{card_dataset_id}') e TrainingDataProvenanceRecord "
+                                    f"'{normalized_rec_id}' "
+                                    f"('{provenance_records[normalized_rec_id].dataset_id}')."
+                                ),
+                            )
+                        )
+                    else:
+                        valid_prov_ids.append(normalized_rec_id)
+                        covered_record_ids.add(normalized_rec_id)
+
+        raw_card_id = raw_item.get("card_id")
+        if _is_non_empty_str(raw_card_id):
+            card_id = raw_card_id.strip()
+            if card_id in seen_card_ids:
+                violations.append(
+                    ComplianceViolation(
+                        code=ERR_INVALID_FIELD_VALUE,
+                        field=f"{prefix}.card_id",
+                        message=f"card_id duplicado em VersionedDataCard: '{card_id}'.",
+                    )
+                )
+            else:
+                seen_card_ids.add(card_id)
+                if len(violations) == before_count:
+                    cards.append(
+                        VersionedDataCard(
+                            card_id=card_id,
+                            dataset_id=card_dataset_id,
+                            version=raw_item["version"].strip(),
+                            summary=raw_item["summary"].strip(),
+                            languages=tuple(valid_languages),
+                            provenance_record_ids=tuple(valid_prov_ids),
+                            pii_redaction_applied=True,
+                            known_limitations=raw_item["known_limitations"].strip(),
+                        )
+                    )
+
+    for orphan_id in sorted(set(provenance_records) - covered_record_ids):
+        violations.append(
+            ComplianceViolation(
+                code=ERR_PROVENANCE_DATA_CARD_MISMATCH,
+                field=base_field,
+                message=(
+                    f"TrainingDataProvenanceRecord '{orphan_id}' não está coberto por "
+                    "nenhum VersionedDataCard."
+                ),
+            )
+        )
+
+    return cards
+
+
 def _validate_package_internal(
     payload: Mapping[str, Any],
     *,
@@ -815,6 +1454,17 @@ def _validate_package_internal(
                         violations=violations,
                         checked_paths=checked_paths,
                     )
+        provenance_records = validate_training_data_provenance_records(
+            art53_cd,
+            repo_root=repo_root,
+            violations=violations,
+            checked_paths=checked_paths,
+        )
+        validate_versioned_data_cards(
+            art53_cd,
+            provenance_records=provenance_records,
+            violations=violations,
+        )
         for ref_key in ("artifacts", "scripts", "tests"):
             if ref_key in art53_cd:
                 _validate_path_list(
