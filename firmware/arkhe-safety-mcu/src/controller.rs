@@ -241,10 +241,12 @@ pub fn compute_mcu_session_receipt_mac(
     receipt: &EtherCatMailboxReceipt,
 ) -> [u8; 64] {
     let msg = receipt.signing_message();
+    let mut buf = [0u8; 24 + 8 + 72];
+    buf[0..24].copy_from_slice(MCU_SESSION_RCPT_KEY_DOMAIN);
+    buf[24..32].copy_from_slice(&session_id.to_le_bytes());
+    buf[32..104].copy_from_slice(&msg);
     let mut hasher = blake3::Hasher::new_keyed(rcpt_key);
-    hasher.update(MCU_SESSION_RCPT_KEY_DOMAIN);
-    hasher.update(&session_id.to_le_bytes());
-    hasher.update(&msg);
+    hasher.update(&buf);
     let mut out = [0u8; 64];
     hasher.finalize_xof().fill(&mut out);
     out
