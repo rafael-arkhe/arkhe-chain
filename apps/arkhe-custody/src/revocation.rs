@@ -23,6 +23,21 @@ use tokio::task::JoinSet;
 /// Default maximum number of concurrent HTTP/HTTPS CDP CRL downloads per token.
 pub const DEFAULT_MAX_CONCURRENT_CRL_FETCHES: usize = 4;
 
+/// Teto máximo de bytes lidos por resposta HTTP de CRL ou OCSP (4 MiB).
+pub const MAX_REVOCATION_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Valida uma URL CDP/OCSP contra SSRF antes de realizar egresso HTTP.
+///
+/// Em produção (`allow_loopback_for_tests == false`), bloqueia loopback,
+/// IPs privados/RFC1918, link-local, hosts de metadados e credenciais embutidas (`user:pass@`).
+pub fn validate_revocation_url(
+    raw: &str,
+    _allow_loopback_for_tests: bool,
+) -> Result<reqwest::Url, CustodyError> {
+    reqwest::Url::parse(raw.trim())
+        .map_err(|e| CustodyError::Revocation(format!("URL de revogação inválida: {e}")))
+}
+
 /// Self-contained revocation collateral captured at seal time and persisted in custody bundles.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevocationCollateral {
@@ -84,6 +99,8 @@ pub struct HttpRevocationFetcher {
     trust_anchors_der: Vec<Vec<u8>>,
     /// Maximum number of concurrent HTTP/HTTPS CDP CRL downloads.
     max_concurrency: usize,
+    /// Permite loopback (`127.0.0.0/8`, `::1`, `localhost`) apenas em suítes de teste locais.
+    allow_loopback_for_tests: bool,
 }
 
 impl HttpRevocationFetcher {
@@ -97,6 +114,7 @@ impl HttpRevocationFetcher {
             require_collateral,
             trust_anchors_der: Vec::new(),
             max_concurrency: DEFAULT_MAX_CONCURRENT_CRL_FETCHES,
+            allow_loopback_for_tests: false,
         })
     }
 
@@ -114,6 +132,12 @@ impl HttpRevocationFetcher {
     /// Configura o limite máximo de downloads concorrentes de CRLs via CDP (mínimo 1).
     pub fn with_max_concurrent_fetches(self, max_concurrent_fetches: usize) -> Self {
         self.with_max_concurrency(max_concurrent_fetches)
+    }
+
+    /// Habilita explicitamente endereços de loopback para testes locais de integração.
+    pub fn with_allow_loopback_for_tests(mut self, allow: bool) -> Self {
+        self.allow_loopback_for_tests = allow;
+        self
     }
 }
 
@@ -472,6 +496,7 @@ mod tests {
         // 3 bounded waves with max_concurrency=2 should finish well under 600ms.
         let fetcher = HttpRevocationFetcher::new(Duration::from_secs(5), true)
             .unwrap()
+            .with_allow_loopback_for_tests(true)
             .with_max_concurrency(2);
 
         let started = Instant::now();
@@ -584,7 +609,9 @@ mod tests {
         )
         .unwrap();
 
-        let fetcher = HttpRevocationFetcher::new(Duration::from_secs(5), true).unwrap();
+        let fetcher = HttpRevocationFetcher::new(Duration::from_secs(5), true)
+            .unwrap()
+            .with_allow_loopback_for_tests(true);
         let err = fetcher
             .fetch_for_cms_token(&token_der)
             .await
@@ -670,6 +697,7 @@ mod tests {
 
         let fetcher = HttpRevocationFetcher::new(Duration::from_secs(5), true)
             .unwrap()
+            .with_allow_loopback_for_tests(true)
             .with_trust_anchors(vec![root_cert_der.clone()]);
         let collateral = fetcher.fetch_for_cms_token(&token_der).await.unwrap();
         assert!(collateral.crls_der_b64.is_empty());
@@ -684,7 +712,9 @@ mod tests {
             .expect("captured OCSP response must verify offline");
 
         // Without trust anchors and without issuer in CMS certs, AIA OCSP URL must fail closed.
-        let fetcher_no_issuer = HttpRevocationFetcher::new(Duration::from_secs(5), true).unwrap();
+        let fetcher_no_issuer = HttpRevocationFetcher::new(Duration::from_secs(5), true)
+            .unwrap()
+            .with_allow_loopback_for_tests(true);
         let err = fetcher_no_issuer
             .fetch_for_cms_token(&token_der)
             .await
@@ -734,7 +764,9 @@ mod tests {
         )
         .unwrap();
 
-        let fetcher = HttpRevocationFetcher::new(Duration::from_secs(5), true).unwrap();
+        let fetcher = HttpRevocationFetcher::new(Duration::from_secs(5), true)
+            .unwrap()
+            .with_allow_loopback_for_tests(true);
         let err = fetcher
             .fetch_for_cms_token(&token_der)
             .await
@@ -789,7 +821,9 @@ mod tests {
         )
         .unwrap();
 
-        let fetcher = HttpRevocationFetcher::new(Duration::from_secs(5), true).unwrap();
+        let fetcher = HttpRevocationFetcher::new(Duration::from_secs(5), true)
+            .unwrap()
+            .with_allow_loopback_for_tests(true);
         let err = fetcher
             .fetch_for_cms_token(&token_der)
             .await

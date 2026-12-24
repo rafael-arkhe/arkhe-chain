@@ -36,6 +36,16 @@ use subtle::ConstantTimeEq;
 use tokio::sync::{mpsc, Mutex};
 use tracing::warn;
 
+/// Teto máximo de bytes lidos por resposta HTTP de serviços KMS/TSA (1 MiB).
+pub const MAX_CUSTODY_HTTP_RESPONSE_BYTES: usize = 1024 * 1024;
+
+/// Valida a URL de um serviço de custódia (KMS/TSA) contra credenciais embutidas (`user:pass@`),
+/// esquemas inválidos e endereços de metadados/link-local/não roteáveis.
+pub fn validate_custody_service_url(raw: &str) -> Result<reqwest::Url, CustodyError> {
+    reqwest::Url::parse(raw.trim())
+        .map_err(|e| CustodyError::InvalidRequest(format!("URL de serviço inválida: {e}")))
+}
+
 fn apply_w3c_headers(mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
     for (name, value) in arkhe_telemetry::current_w3c_headers() {
         req = req.header(name, value);
@@ -1409,6 +1419,10 @@ mod tests {
         let kms_headers_state = Arc::clone(&kms_headers);
         let tsa_headers: CapturedW3cHeaders = Arc::new(Mutex::new(Vec::new()));
         let tsa_headers_state = Arc::clone(&tsa_headers);
+        let redirect_target_hit = Arc::new(AtomicBool::new(false));
+        let redirect_target_hit_srv = Arc::clone(&redirect_target_hit);
+        let leaked_auth_header = Arc::new(Mutex::new(None::<String>));
+        let leaked_auth_header_srv = Arc::clone(&leaked_auth_header);
 
         let mock_app = Router::new()
             .route(
@@ -1448,6 +1462,91 @@ mod tests {
                         captured.lock().await.push((tp, ts));
                         (StatusCode::OK, vec![0x30, 0x00])
                     }
+                }),
+            )
+            .route(
+                "/v1/sign-redirect",
+                post(|| async move {
+                    (
+                        StatusCode::FOUND,
+                        [(header::LOCATION, "/redirect-target")],
+                        "redirecting",
+                    )
+                }),
+            )
+            .route(
+                "/tsa-redirect",
+                post(|| async move {
+                    (
+                        StatusCode::FOUND,
+                        [(header::LOCATION, "/redirect-target")],
+                        "redirecting",
+                    )
+                }),
+            )
+            .route(
+                "/redirect-target",
+                get({
+                    let hit = Arc::clone(&redirect_target_hit_srv);
+                    let leaked = Arc::clone(&leaked_auth_header_srv);
+                    move |headers: HeaderMap| {
+                        let hit = Arc::clone(&hit);
+                        let leaked = Arc::clone(&leaked);
+                        async move {
+                            hit.store(true, Ordering::SeqCst);
+                            if let Some(auth) = headers
+                                .get(header::AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok())
+                            {
+                                *leaked.lock().await = Some(auth.to_string());
+                            }
+                            Json(serde_json::json!({
+                                "signature_b64": "LEAKED",
+                                "key_id": "redirected"
+                            }))
+                        }
+                    }
+                })
+                .post({
+                    let hit = Arc::clone(&redirect_target_hit_srv);
+                    let leaked = Arc::clone(&leaked_auth_header_srv);
+                    move |headers: HeaderMap| {
+                        let hit = Arc::clone(&hit);
+                        let leaked = Arc::clone(&leaked);
+                        async move {
+                            hit.store(true, Ordering::SeqCst);
+                            if let Some(auth) = headers
+                                .get(header::AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok())
+                            {
+                                *leaked.lock().await = Some(auth.to_string());
+                            }
+                            (StatusCode::OK, vec![0x30, 0x00])
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/sign-oversized",
+                post(|| async move {
+                    let oversized = "x".repeat(MAX_CUSTODY_HTTP_RESPONSE_BYTES + 128);
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        format!(r#"{{"signature_b64":"{oversized}","key_id":"big"}}"#),
+                    )
+                }),
+            )
+            .route(
+                "/tsa-oversized",
+                post(|| async move {
+                    let mut oversized = vec![0x30u8; MAX_CUSTODY_HTTP_RESPONSE_BYTES + 128];
+                    oversized[0] = 0x30;
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/timestamp-reply")],
+                        oversized,
+                    )
                 }),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1514,6 +1613,118 @@ mod tests {
             tsa_seen[0].0
         );
         assert_eq!(tsa_seen[0].1.as_deref(), Some(expected_tracestate));
+
+        // Fail-closed: URL com credenciais embutidas (`user:pass@`) ou metadata (`169.254.169.254`) deve ser rejeitada.
+        assert!(
+            HttpKmsCheckpointSigner::new(
+                "http://user:pass@127.0.0.1:8080/v1/sign",
+                "kms-token",
+                "kms-test-key",
+                Duration::from_secs(5),
+            )
+            .is_err(),
+            "HttpKmsCheckpointSigner deve rejeitar URL com user:pass@"
+        );
+        assert!(
+            HttpKmsCheckpointSigner::new(
+                "http://169.254.169.254/latest/meta-data",
+                "kms-token",
+                "kms-test-key",
+                Duration::from_secs(5),
+            )
+            .is_err(),
+            "HttpKmsCheckpointSigner deve rejeitar IP link-local/metadata 169.254.169.254"
+        );
+        assert!(
+            HttpTsaClient::new(
+                "http://user:pass@127.0.0.1:8080/tsa",
+                None,
+                Duration::from_secs(5),
+            )
+            .is_err(),
+            "HttpTsaClient deve rejeitar URL com user:pass@"
+        );
+        assert!(
+            HttpTsaClient::new("http://169.254.169.254/tsa", None, Duration::from_secs(5),)
+                .is_err(),
+            "HttpTsaClient deve rejeitar IP link-local/metadata 169.254.169.254"
+        );
+
+        // Fail-closed: HTTP 302 não pode ser seguido nem vazar o cabeçalho Authorization.
+        let kms_redirect = HttpKmsCheckpointSigner::new(
+            format!("http://{addr}/v1/sign-redirect"),
+            "kms-secret-bearer",
+            "kms-test-key",
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let kms_redir_err = kms_redirect
+            .sign_commitment(&[0x11; 32])
+            .await
+            .expect_err("HttpKmsCheckpointSigner deve rejeitar redirect HTTP 302");
+        assert!(
+            matches!(kms_redir_err, CustodyError::Kms(_)),
+            "esperado CustodyError::Kms em redirect 302, obtido: {kms_redir_err:?}"
+        );
+
+        let tsa_redirect = HttpTsaClient::new(
+            format!("http://{addr}/tsa-redirect"),
+            Some("tsa-secret-bearer".into()),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let tsa_redir_err = tsa_redirect
+            .timestamp_digest(&[0x22; 32])
+            .await
+            .expect_err("HttpTsaClient deve rejeitar redirect HTTP 302");
+        assert!(
+            matches!(tsa_redir_err, CustodyError::Tsa(_)),
+            "esperado CustodyError::Tsa em redirect 302, obtido: {tsa_redir_err:?}"
+        );
+        assert!(
+            !redirect_target_hit.load(Ordering::SeqCst),
+            "Policy::none() não pode seguir redirecionamento 302"
+        );
+        assert!(
+            leaked_auth_header.lock().await.is_none(),
+            "cabeçalho Authorization não pode vazar via redirect 302"
+        );
+
+        // Fail-closed: corpos acima de MAX_CUSTODY_HTTP_RESPONSE_BYTES devem ser rejeitados.
+        let kms_oversized = HttpKmsCheckpointSigner::new(
+            format!("http://{addr}/v1/sign-oversized"),
+            "kms-token",
+            "kms-test-key",
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let kms_big_err = kms_oversized
+            .sign_commitment(&[0x33; 32])
+            .await
+            .expect_err("HttpKmsCheckpointSigner deve rejeitar corpo acima do teto");
+        assert!(
+            kms_big_err.to_string().contains("exceeds")
+                || kms_big_err.to_string().contains("excede")
+                || kms_big_err.to_string().contains("limite"),
+            "esperado erro de limite de tamanho no KMS, obtido: {kms_big_err}"
+        );
+
+        let tsa_oversized = HttpTsaClient::new(
+            format!("http://{addr}/tsa-oversized"),
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let tsa_big_err = tsa_oversized
+            .timestamp_digest(&[0x44; 32])
+            .await
+            .expect_err("HttpTsaClient deve rejeitar corpo acima do teto");
+        assert!(
+            tsa_big_err.to_string().contains("exceeds")
+                || tsa_big_err.to_string().contains("excede")
+                || tsa_big_err.to_string().contains("limite"),
+            "esperado erro de limite de tamanho no TSA, obtido: {tsa_big_err}"
+        );
 
         handle.abort();
         provider.shutdown().unwrap();

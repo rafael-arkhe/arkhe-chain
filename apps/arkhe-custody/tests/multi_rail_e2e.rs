@@ -482,7 +482,11 @@ async fn full_multi_rail_custody_commit_and_offline_verification_without_network
             HttpTsaClient::new(format!("{tsa_base}/tsa"), None, Duration::from_secs(5)).unwrap(),
         ),
         vec![root_cert_der.clone()],
-        Arc::new(HttpRevocationFetcher::new(Duration::from_secs(5), true).unwrap()),
+        Arc::new(
+            HttpRevocationFetcher::new(Duration::from_secs(5), true)
+                .unwrap()
+                .with_allow_loopback_for_tests(true),
+        ),
         Some(Arc::new(LiveRekorRail::new(
             HttpRekorSubmitter::new(&rekor_base, rekor_origin)
                 .unwrap()
@@ -737,7 +741,11 @@ async fn revoked_tsa_leaf_in_crl_is_rejected_at_seal_and_offline() {
             HttpTsaClient::new(format!("{tsa_base}/tsa"), None, Duration::from_secs(5)).unwrap(),
         ),
         vec![root_cert_der],
-        Arc::new(HttpRevocationFetcher::new(Duration::from_secs(5), true).unwrap()),
+        Arc::new(
+            HttpRevocationFetcher::new(Duration::from_secs(5), true)
+                .unwrap()
+                .with_allow_loopback_for_tests(true),
+        ),
         None,
         None,
     );
@@ -1135,7 +1143,11 @@ async fn single_wave_parallel_commit_beats_staged_sum_and_anchor_existing_is_par
             calls: Arc::clone(&tsa_calls),
         }),
         vec![root_cert_der.clone()],
-        Arc::new(HttpRevocationFetcher::new(Duration::from_secs(5), true).unwrap()),
+        Arc::new(
+            HttpRevocationFetcher::new(Duration::from_secs(5), true)
+                .unwrap()
+                .with_allow_loopback_for_tests(true),
+        ),
         Some(Arc::new(DelayedRekor {
             delay: rekor_delay,
             calls: Arc::clone(&rekor_calls),
@@ -1184,7 +1196,11 @@ async fn single_wave_parallel_commit_beats_staged_sum_and_anchor_existing_is_par
             calls: Arc::new(AtomicUsize::new(0)),
         }),
         vec![root_cert_der.clone()],
-        Arc::new(HttpRevocationFetcher::new(Duration::from_secs(5), true).unwrap()),
+        Arc::new(
+            HttpRevocationFetcher::new(Duration::from_secs(5), true)
+                .unwrap()
+                .with_allow_loopback_for_tests(true),
+        ),
         Some(Arc::new(DelayedRekor {
             delay: rekor_delay,
             calls: Arc::new(AtomicUsize::new(0)),
@@ -1285,7 +1301,11 @@ async fn single_wave_parallel_commit_beats_staged_sum_and_anchor_existing_is_par
             calls: Arc::new(AtomicUsize::new(0)),
         }),
         vec![root_cert_der],
-        Arc::new(HttpRevocationFetcher::new(Duration::from_secs(5), true).unwrap()),
+        Arc::new(
+            HttpRevocationFetcher::new(Duration::from_secs(5), true)
+                .unwrap()
+                .with_allow_loopback_for_tests(true),
+        ),
         Some(Arc::new(DelayedRekor {
             delay: Duration::from_millis(15),
             calls: Arc::new(AtomicUsize::new(0)),
@@ -1429,6 +1449,7 @@ async fn ocsp_only_tsa_commits_and_verifies_offline() {
         Arc::new(
             HttpRevocationFetcher::new(Duration::from_secs(5), true)
                 .unwrap()
+                .with_allow_loopback_for_tests(true)
                 .with_trust_anchors(vec![root_cert_der.clone()]),
         ),
         None,
@@ -1579,7 +1600,11 @@ async fn revoked_tsa_leaf_in_ocsp_is_rejected_at_seal_and_offline() {
             HttpTsaClient::new(format!("{tsa_base}/tsa"), None, Duration::from_secs(5)).unwrap(),
         ),
         vec![root_cert_der.clone()],
-        Arc::new(HttpRevocationFetcher::new(Duration::from_secs(5), true).unwrap()),
+        Arc::new(
+            HttpRevocationFetcher::new(Duration::from_secs(5), true)
+                .unwrap()
+                .with_allow_loopback_for_tests(true),
+        ),
         None,
         None,
     );
@@ -1932,7 +1957,11 @@ async fn contract_openapi_parity() {
             HttpTsaClient::new(format!("{tsa_url}/tsa"), None, Duration::from_secs(5)).unwrap(),
         ),
         vec![root_cert_der],
-        Arc::new(HttpRevocationFetcher::new(Duration::from_secs(5), true).unwrap()),
+        Arc::new(
+            HttpRevocationFetcher::new(Duration::from_secs(5), true)
+                .unwrap()
+                .with_allow_loopback_for_tests(true),
+        ),
         None,
         None,
     ));
@@ -2153,4 +2182,195 @@ async fn contract_openapi_parity() {
     kms_handle.abort();
     crl_handle.abort();
     tsa_handle.abort();
+}
+
+#[tokio::test]
+async fn revocation_fetcher_blocks_ssrf_redirects_and_oversized_payloads_fail_closed() {
+    use arkhe_custody::revocation::{
+        validate_revocation_url, RevocationFetcher, MAX_REVOCATION_RESPONSE_BYTES,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let root_seed = [0xc1u8; 32];
+    let leaf_seed = [0xc2u8; 32];
+    let not_before = 1_760_000_000u64;
+    let not_after = 1_800_000_000u64;
+    let gen_time = 1_770_000_000u64;
+
+    // 1. Validação direta de URL bloqueia metadata, RFC1918, loopback em produção e user:pass@.
+    assert!(validate_revocation_url("http://169.254.169.254/latest/meta-data", false).is_err());
+    assert!(validate_revocation_url("http://10.0.0.1/ca.crl", false).is_err());
+    assert!(validate_revocation_url("http://10.0.0.1/ca.crl", true).is_err());
+    assert!(validate_revocation_url("http://127.0.0.1:8080/ca.crl", false).is_err());
+    assert!(validate_revocation_url("http://user:pass@crl.example.com/ca.crl", false).is_err());
+    assert!(validate_revocation_url("http://metadata.google.internal/ca.crl", false).is_err());
+
+    // 2. CDP apontando para 169.254.169.254 ou 10.0.0.1 falha fechado sem tentar egresso.
+    for blocked_url in [
+        "http://169.254.169.254/latest/meta-data/iam",
+        "http://10.0.0.1/internal.crl",
+    ] {
+        let (root_der, leaf_der) = build_p256_tsa_chain_with_cdp_from_seeds(
+            &root_seed,
+            &leaf_seed,
+            not_before,
+            not_after,
+            Some(blocked_url),
+        )
+        .unwrap();
+        let token_der = build_rfc3161_cms_token_from_seed(
+            &[0xd1; 32],
+            201,
+            gen_time,
+            &leaf_seed,
+            &[leaf_der, root_der],
+        )
+        .unwrap();
+
+        let fetcher = HttpRevocationFetcher::new(Duration::from_secs(2), true).unwrap();
+        let err = fetcher
+            .fetch_for_cms_token(&token_der)
+            .await
+            .expect_err("CDP SSRF deve falhar fechado");
+        assert!(
+            matches!(err, arkhe_custody::CustodyError::Revocation(_)),
+            "esperado CustodyError::Revocation para {blocked_url}, obtido: {err:?}"
+        );
+    }
+
+    // 3. OCSP apontando para 169.254.169.254 ou 10.0.0.1 falha fechado sem tentar egresso.
+    for blocked_url in ["http://169.254.169.254/ocsp", "http://10.0.0.1/ocsp"] {
+        let (root_der, leaf_der) = build_p256_tsa_chain_with_cdp_and_ocsp_from_seeds(
+            &root_seed,
+            &leaf_seed,
+            not_before,
+            not_after,
+            None,
+            Some(blocked_url),
+        )
+        .unwrap();
+        let token_der = build_rfc3161_cms_token_from_seed(
+            &[0xd2; 32],
+            202,
+            gen_time,
+            &leaf_seed,
+            &[leaf_der, root_der],
+        )
+        .unwrap();
+
+        let fetcher = HttpRevocationFetcher::new(Duration::from_secs(2), true).unwrap();
+        let err = fetcher
+            .fetch_for_cms_token(&token_der)
+            .await
+            .expect_err("OCSP SSRF deve falhar fechado");
+        assert!(
+            matches!(err, arkhe_custody::CustodyError::Revocation(_)),
+            "esperado CustodyError::Revocation para {blocked_url}, obtido: {err:?}"
+        );
+    }
+
+    // 4. Servidor local com redirect 302 e payload acima do teto MAX_REVOCATION_RESPONSE_BYTES.
+    let redirect_followed = Arc::new(AtomicBool::new(false));
+    let redirect_followed_srv = Arc::clone(&redirect_followed);
+    let router = Router::new()
+        .route(
+            "/redirect.crl",
+            get(|| async {
+                (
+                    StatusCode::FOUND,
+                    [(header::LOCATION, "/target.crl")],
+                    "redirect",
+                )
+            }),
+        )
+        .route(
+            "/target.crl",
+            get(move || {
+                let hit = Arc::clone(&redirect_followed_srv);
+                async move {
+                    hit.store(true, Ordering::SeqCst);
+                    (StatusCode::OK, vec![0x30u8; 32])
+                }
+            }),
+        )
+        .route(
+            "/oversized.crl",
+            get(|| async {
+                let mut payload = vec![0x30u8; MAX_REVOCATION_RESPONSE_BYTES + 1024];
+                payload[0] = 0x30;
+                ([(header::CONTENT_TYPE, "application/pkix-crl")], payload)
+            }),
+        );
+    let (base, handle) = spawn_axum(router).await;
+
+    // 4a. Por padrão (produção), HttpRevocationFetcher bloqueia loopback 127.0.0.1.
+    let (root_der, leaf_redirect) = build_p256_tsa_chain_with_cdp_from_seeds(
+        &root_seed,
+        &leaf_seed,
+        not_before,
+        not_after,
+        Some(&format!("{base}/redirect.crl")),
+    )
+    .unwrap();
+    let token_redirect = build_rfc3161_cms_token_from_seed(
+        &[0xd3; 32],
+        203,
+        gen_time,
+        &leaf_seed,
+        &[leaf_redirect, root_der.clone()],
+    )
+    .unwrap();
+    let prod_fetcher = HttpRevocationFetcher::new(Duration::from_secs(5), true).unwrap();
+    assert!(
+        prod_fetcher
+            .fetch_for_cms_token(&token_redirect)
+            .await
+            .is_err(),
+        "HttpRevocationFetcher padrão deve bloquear loopback 127.0.0.1 em produção"
+    );
+
+    // 4b. Com opt-in de loopback para testes, redirect 302 ainda deve ser rejeitado sem seguir.
+    let test_fetcher = HttpRevocationFetcher::new(Duration::from_secs(5), true)
+        .unwrap()
+        .with_allow_loopback_for_tests(true);
+    let redir_err = test_fetcher
+        .fetch_for_cms_token(&token_redirect)
+        .await
+        .expect_err("CDP com HTTP 302 deve ser rejeitado por Policy::none()");
+    assert!(matches!(
+        redir_err,
+        arkhe_custody::CustodyError::Revocation(_)
+    ));
+    assert!(
+        !redirect_followed.load(Ordering::SeqCst),
+        "HttpRevocationFetcher não pode seguir redirecionamento 302"
+    );
+
+    // 4c. Payload CRL acima de MAX_REVOCATION_RESPONSE_BYTES deve ser rejeitado.
+    let (_, leaf_oversized) = build_p256_tsa_chain_with_cdp_from_seeds(
+        &root_seed,
+        &leaf_seed,
+        not_before,
+        not_after,
+        Some(&format!("{base}/oversized.crl")),
+    )
+    .unwrap();
+    let token_oversized = build_rfc3161_cms_token_from_seed(
+        &[0xd4; 32],
+        204,
+        gen_time,
+        &leaf_seed,
+        &[leaf_oversized, root_der],
+    )
+    .unwrap();
+    let big_err = test_fetcher
+        .fetch_for_cms_token(&token_oversized)
+        .await
+        .expect_err("CRL acima de MAX_REVOCATION_RESPONSE_BYTES deve ser rejeitada");
+    assert!(
+        matches!(big_err, arkhe_custody::CustodyError::Revocation(_)),
+        "esperado CustodyError::Revocation para payload acima do teto, obtido: {big_err:?}"
+    );
+
+    handle.abort();
 }
