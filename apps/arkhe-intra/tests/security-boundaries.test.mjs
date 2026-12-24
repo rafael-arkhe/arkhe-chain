@@ -554,3 +554,104 @@ test('solana-swap rejects 3xx redirects and oversized upstream responses', async
   }
 });
 
+test('test_assistant_route_propagates_request_signal_to_ask_ollama_and_releases_busy_lock', async () => {
+  const { chmodSync, existsSync, writeFileSync } = await import('node:fs');
+  const { login } = await import('../lib/auth.mjs');
+  const { db } = await import('../lib/store.mjs');
+  const { handle } = await import('../lib/http.mjs');
+
+  // 1. Contrato estático: POST /api/assistant deve propagar { signal: request.signal } para askOllama
+  const httpSrc = readFileSync(fileURLToPath(new URL('../lib/http.mjs', import.meta.url)), 'utf8');
+  assert.match(
+    httpSrc,
+    /askOllama\([^)]*,\s*\{\s*signal:\s*request\.signal\s*\}\)/,
+    'lib/http.mjs deve encaminhar { signal: request.signal } para askOllama()',
+  );
+
+  // 2. Teste de integração com executável fake de longa duração
+  const credentials = await ensureTestCredentials();
+  db().exec('DELETE FROM login_attempts');
+  const authorCred = credentials.find(c => c.email === 'author@arkhe.local');
+  const authorSession = login(authorCred.email, authorCred.password);
+
+  const startedMarker = join(process.env.ARKHE_INTRA_DATA_DIR, 'fake-ollama-started.pid');
+  const fakeProviderPath = join(process.env.ARKHE_INTRA_DATA_DIR, 'fake-ollama-provider.sh');
+  const fakeScript = [
+    '#!/bin/sh',
+    `exec "${process.execPath}" -e '`,
+    'const fs = require("node:fs");',
+    'let input = "";',
+    'process.stdin.setEncoding("utf8");',
+    'process.stdin.on("data", c => { input += c; });',
+    'process.stdin.on("end", () => {',
+    '  if (input.includes("SLOW_ABORT_TEST")) {',
+    `    fs.writeFileSync(${JSON.stringify(startedMarker)}, String(process.pid));`,
+    '    setInterval(() => {}, 1000);',
+    '    return;',
+    '  }',
+    '  process.stdout.write("Resposta imediata apos cancelamento\\n");',
+    '  process.exit(0);',
+    '});',
+    "'",
+  ].join('\n');
+  writeFileSync(fakeProviderPath, fakeScript, 'utf8');
+  chmodSync(fakeProviderPath, 0o755);
+
+  const prevExecutable = process.env.ARKHE_OLLAMA_EXECUTABLE;
+  const intraOrigin = process.env.ARKHE_INTRA_ORIGIN || 'http://127.0.0.1:3003';
+  process.env.ARKHE_OLLAMA_EXECUTABLE = fakeProviderPath;
+
+  try {
+    const abortController = new AbortController();
+    const slowRequest = new Request(`${intraOrigin}/api/assistant`, {
+      method: 'POST',
+      signal: abortController.signal,
+      headers: {
+        Origin: intraOrigin,
+        'Content-Type': 'application/json',
+        Cookie: `arkhe_session=${authorSession.token}`,
+      },
+      body: JSON.stringify({ prompt: 'SLOW_ABORT_TEST' }),
+    });
+
+    const slowResponsePromise = handle(slowRequest, ['assistant']);
+
+    // Aguardar o processo filho iniciar e registrar seu PID
+    const deadline = Date.now() + 5000;
+    while (!existsSync(startedMarker) && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    assert.ok(existsSync(startedMarker), 'processo filho fake do Ollama deve ter iniciado');
+    const childPid = Number(readFileSync(startedMarker, 'utf8').trim());
+    assert.ok(Number.isInteger(childPid) && childPid > 0, 'PID do processo filho deve ser válido');
+
+    // Abortar requisição enquanto o processo está em execução
+    abortController.abort();
+    const abortedResponse = await slowResponsePromise;
+    assert.equal(abortedResponse.status, 499, 'POST /api/assistant abortado deve retornar 499 sem erro 503 ruidoso');
+    const abortedBody = await abortedResponse.json();
+    assert.equal(abortedBody.aborted, true);
+
+    // Confirmar que o processo filho foi encerrado
+    assert.throws(() => process.kill(childPid, 0), 'processo filho deve ter sido encerrado após abort');
+
+    // Próxima requisição imediata não deve receber HTTP 429 (busy lock liberado)
+    const nextRequest = new Request(`${intraOrigin}/api/assistant`, {
+      method: 'POST',
+      headers: {
+        Origin: intraOrigin,
+        'Content-Type': 'application/json',
+        Cookie: `arkhe_session=${authorSession.token}`,
+      },
+      body: JSON.stringify({ prompt: 'FAST_FOLLOWUP_TEST' }),
+    });
+    const nextResponse = await handle(nextRequest, ['assistant']);
+    assert.equal(nextResponse.status, 200, 'busy lock deve ser liberado imediatamente sem HTTP 429 subsequente');
+    const nextPayload = await nextResponse.json();
+    assert.equal(nextPayload.answer, 'Resposta imediata apos cancelamento');
+  } finally {
+    if (prevExecutable === undefined) delete process.env.ARKHE_OLLAMA_EXECUTABLE;
+    else process.env.ARKHE_OLLAMA_EXECUTABLE = prevExecutable;
+  }
+});
+

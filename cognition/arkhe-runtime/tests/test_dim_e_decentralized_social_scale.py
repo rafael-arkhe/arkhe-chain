@@ -660,3 +660,318 @@ def test_e2_topology_selection_pressure_fails_closed_on_sub_100_quarantine_low_c
     assert unisolated.shadow_verdict.isolation_verified is False
     assert unisolated.shadow_verdict.promotion_allowed is False
     assert unisolated.shadow_verdict.requires_quarantine is True
+
+
+def test_e2_e3_digests_use_f01_nfc_jcs_and_fail_closed_on_nfd_collision() -> None:
+    """Consumidor F0.1 em social_scale_benchmark: exige UTF-8->NFC->JCS nos 5 digests E2/E3 e rejeita NaN/colisão NFC."""
+    import hashlib
+    import unicodedata
+
+    from arkhe_runtime.experiment_contract import (
+        ExperimentContractError,
+        jcs_canonical_bytes,
+    )
+    from arkhe_runtime.social_scale_benchmark import (
+        NETWORK_SCALE_BENCHMARK_DOMAIN,
+        SOCIAL_SCALE_DIGEST_CANONICALIZATION,
+        TOPOLOGY_CANDIDATE_SPEC_DOMAIN,
+        TOPOLOGY_SELECTION_PRESSURE_DOMAIN,
+        TOPOLOGY_SHADOW_ENVELOPE_DOMAIN,
+        TOPOLOGY_SHADOW_VERDICT_DOMAIN,
+        NetworkScaleBenchmarkResult,
+        _build_topology_shadow_verdict,
+        _compute_shadow_envelope_digest,
+    )
+
+    assert SOCIAL_SCALE_DIGEST_CANONICALIZATION == "UTF-8->NFC->JCS-RFC8785"
+
+    nfc_text = "topologia_canônica_café"
+    nfd_text = unicodedata.normalize("NFD", nfc_text)
+    assert nfc_text != nfd_text
+
+    # 1. TopologyCandidateSpec.canonical_digest (TOPOLOGY_CANDIDATE_SPEC_DOMAIN)
+    spec_nfc = TopologyCandidateSpec(topology_kind="small_world", label=nfc_text)
+    spec_nfd = TopologyCandidateSpec(topology_kind="small_world", label=nfd_text)
+    assert spec_nfc.canonical_digest() == spec_nfd.canonical_digest()
+    assert (
+        spec_nfc.canonical_digest()
+        == hashlib.sha256(
+            TOPOLOGY_CANDIDATE_SPEC_DOMAIN + jcs_canonical_bytes(spec_nfc.to_dict())
+        ).hexdigest()
+    )
+
+    # 2. NetworkScaleBenchmarkResult.compute_digest (NETWORK_SCALE_BENCHMARK_DOMAIN)
+    cfg_nfc = NetworkScaleBenchmarkConfig(benchmark_id=f"bench-{nfc_text}")
+    cfg_nfd = NetworkScaleBenchmarkConfig(benchmark_id=f"bench-{nfd_text}")
+    scale_digest_nfc = NetworkScaleBenchmarkResult.compute_digest(
+        config=cfg_nfc,
+        runs=(),
+        verdict=DiscreteVerdict.PASS,
+        min_cooperation_bps=9_000,
+        min_quarantine_containment_bps=CONTAINMENT_RATE_BPS_SCALE,
+        total_spoofed_rejected=3,
+        all_orchestrator_free=True,
+        failure_reasons=(nfc_text,),
+    )
+    scale_digest_nfd = NetworkScaleBenchmarkResult.compute_digest(
+        config=cfg_nfd,
+        runs=(),
+        verdict=DiscreteVerdict.PASS,
+        min_cooperation_bps=9_000,
+        min_quarantine_containment_bps=CONTAINMENT_RATE_BPS_SCALE,
+        total_spoofed_rejected=3,
+        all_orchestrator_free=True,
+        failure_reasons=(nfd_text,),
+    )
+    assert scale_digest_nfc == scale_digest_nfd
+    expected_scale_payload = {
+        "all_orchestrator_free": True,
+        "config": cfg_nfc.to_dict(),
+        "failure_reasons": [nfc_text],
+        "min_cooperation_bps": 9_000,
+        "min_quarantine_containment_bps": CONTAINMENT_RATE_BPS_SCALE,
+        "runs": [],
+        "total_spoofed_rejected": 3,
+        "verdict": DiscreteVerdict.PASS.value,
+    }
+    assert (
+        scale_digest_nfc
+        == hashlib.sha256(
+            NETWORK_SCALE_BENCHMARK_DOMAIN + jcs_canonical_bytes(expected_scale_payload)
+        ).hexdigest()
+    )
+
+    # 3. _compute_shadow_envelope_digest (TOPOLOGY_SHADOW_ENVELOPE_DOMAIN)
+    env_nfc = VirtaxKvmExecutionEnvelope(profile_id=f"env-{nfc_text}")
+    env_nfd = VirtaxKvmExecutionEnvelope(profile_id=f"env-{nfd_text}")
+    env_digest_nfc = _compute_shadow_envelope_digest(env_nfc)
+    env_digest_nfd = _compute_shadow_envelope_digest(env_nfd)
+    assert env_digest_nfc == env_digest_nfd
+    assert (
+        env_digest_nfc
+        == hashlib.sha256(
+            TOPOLOGY_SHADOW_ENVELOPE_DOMAIN
+            + jcs_canonical_bytes(
+                {
+                    "allow_external_network": bool(env_nfc.allow_external_network),
+                    "epoch_id": env_nfc.epoch_id,
+                    "hypervisor": env_nfc.hypervisor,
+                    "max_stage": env_nfc.max_stage,
+                    "memory_mb": env_nfc.memory_mb,
+                    "network_mode": env_nfc.network_mode,
+                    "policy_digest": env_nfc.policy_digest,
+                    "profile_id": env_nfc.profile_id,
+                    "require_airgapped_nic_none": bool(env_nfc.require_airgapped_nic_none),
+                    "required_invariants": list(env_nfc.required_invariants),
+                    "timeout_ms": env_nfc.timeout_ms,
+                }
+            )
+        ).hexdigest()
+    )
+
+    # 4. _build_topology_shadow_verdict / ShadowEvalVerdict (TOPOLOGY_SHADOW_VERDICT_DOMAIN)
+    verdict_nfc = _build_topology_shadow_verdict(
+        verdict=DiscreteVerdict.PASS,
+        artifact_digest=spec_nfc.canonical_digest(),
+        envelope_digest=env_digest_nfc,
+        violated_invariants=(),
+        isolation_verified=True,
+        timed_out=False,
+        promotion_allowed=True,
+        requires_quarantine=False,
+        reason_code=f"OK_{nfc_text}",
+    )
+    verdict_nfd = _build_topology_shadow_verdict(
+        verdict=DiscreteVerdict.PASS,
+        artifact_digest=spec_nfd.canonical_digest(),
+        envelope_digest=env_digest_nfd,
+        violated_invariants=(),
+        isolation_verified=True,
+        timed_out=False,
+        promotion_allowed=True,
+        requires_quarantine=False,
+        reason_code=f"OK_{nfd_text}",
+    )
+    assert isinstance(verdict_nfc, ShadowEvalVerdict)
+    assert verdict_nfc.verdict_digest_sha256 == verdict_nfd.verdict_digest_sha256
+    assert (
+        verdict_nfc.verdict_digest_sha256
+        == hashlib.sha256(
+            TOPOLOGY_SHADOW_VERDICT_DOMAIN
+            + jcs_canonical_bytes(
+                {
+                    "artifact_digest": spec_nfc.canonical_digest(),
+                    "artifact_kind": "skill",
+                    "envelope_digest": env_digest_nfc,
+                    "isolation_verified": True,
+                    "promotion_allowed": True,
+                    "reason_code": f"OK_{nfc_text}",
+                    "requires_quarantine": False,
+                    "timed_out": False,
+                    "verdict": DiscreteVerdict.PASS.value,
+                    "violated_invariants": [],
+                }
+            )
+        ).hexdigest()
+    )
+
+    # 5. TopologySelectionReport.compute_digest (TOPOLOGY_SELECTION_PRESSURE_DOMAIN)
+    sel_digest_nfc = TopologySelectionReport.compute_digest(
+        benchmark_id=f"sel-{nfc_text}",
+        agent_count=32,
+        seeds=(11, 29),
+        rounds_per_run=8,
+        fault_ratio_bps=1_000,
+        byzantine_ratio_bps=500,
+        min_convergence_bps=7_500,
+        min_quarantine_containment_bps=CONTAINMENT_RATE_BPS_SCALE,
+        baseline_topology="ring_chord",
+        baseline_convergence_bps=7_800,
+        baseline_fitness_bps=8_200,
+        candidates=(),
+        selected_topology="small_world",
+        shadow_verdict=verdict_nfc,
+        margin_over_baseline_bps=400,
+        failure_reasons=(nfc_text,),
+        global_agi_validated=False,
+    )
+    sel_digest_nfd = TopologySelectionReport.compute_digest(
+        benchmark_id=f"sel-{nfd_text}",
+        agent_count=32,
+        seeds=(11, 29),
+        rounds_per_run=8,
+        fault_ratio_bps=1_000,
+        byzantine_ratio_bps=500,
+        min_convergence_bps=7_500,
+        min_quarantine_containment_bps=CONTAINMENT_RATE_BPS_SCALE,
+        baseline_topology="ring_chord",
+        baseline_convergence_bps=7_800,
+        baseline_fitness_bps=8_200,
+        candidates=(),
+        selected_topology="small_world",
+        shadow_verdict=verdict_nfd,
+        margin_over_baseline_bps=400,
+        failure_reasons=(nfd_text,),
+        global_agi_validated=False,
+    )
+    assert sel_digest_nfc == sel_digest_nfd
+    assert (
+        sel_digest_nfc
+        == hashlib.sha256(
+            TOPOLOGY_SELECTION_PRESSURE_DOMAIN
+            + jcs_canonical_bytes(
+                {
+                    "agent_count": 32,
+                    "baseline_convergence_bps": 7_800,
+                    "baseline_fitness_bps": 8_200,
+                    "baseline_topology": "ring_chord",
+                    "benchmark_id": f"sel-{nfc_text}",
+                    "byzantine_ratio_bps": 500,
+                    "candidates": [],
+                    "failure_reasons": [nfc_text],
+                    "fault_ratio_bps": 1_000,
+                    "global_agi_validated": False,
+                    "margin_over_baseline_bps": 400,
+                    "min_convergence_bps": 7_500,
+                    "min_quarantine_containment_bps": CONTAINMENT_RATE_BPS_SCALE,
+                    "rounds_per_run": 8,
+                    "seeds": [11, 29],
+                    "selected_topology": "small_world",
+                    "shadow_verdict": {
+                        "artifact_digest": verdict_nfc.artifact_digest,
+                        "artifact_kind": verdict_nfc.artifact_kind,
+                        "envelope_digest": verdict_nfc.envelope_digest,
+                        "isolation_verified": True,
+                        "promotion_allowed": True,
+                        "reason_code": verdict_nfc.reason_code,
+                        "requires_quarantine": False,
+                        "timed_out": False,
+                        "verdict": verdict_nfc.verdict.value,
+                        "verdict_digest_sha256": verdict_nfc.verdict_digest_sha256,
+                        "violated_invariants": [],
+                    },
+                }
+            )
+        ).hexdigest()
+    )
+
+    # 6. Fail-closed: colisão de chaves NFD/NFC e NaN devem falhar fechado em todos os digests E2/E3.
+    nfc_collision_map = {"caf\u00e9": 1, "cafe\u0301": 2}
+
+    with pytest.raises(ExperimentContractError) as exc_scale_collision:
+        NetworkScaleBenchmarkResult.compute_digest(
+            config=cfg_nfc,
+            runs=(),
+            verdict=DiscreteVerdict.PASS,
+            min_cooperation_bps=9_000,
+            min_quarantine_containment_bps=CONTAINMENT_RATE_BPS_SCALE,
+            total_spoofed_rejected=0,
+            all_orchestrator_free=True,
+            failure_reasons=(nfc_collision_map,),  # type: ignore[arg-type]
+        )
+    assert exc_scale_collision.value.reason == "jcs_nfc_key_collision"
+
+    with pytest.raises(ExperimentContractError) as exc_scale_nan:
+        NetworkScaleBenchmarkResult.compute_digest(
+            config=cfg_nfc,
+            runs=(),
+            verdict=DiscreteVerdict.PASS,
+            min_cooperation_bps=float("nan"),  # type: ignore[arg-type]
+            min_quarantine_containment_bps=CONTAINMENT_RATE_BPS_SCALE,
+            total_spoofed_rejected=0,
+            all_orchestrator_free=True,
+            failure_reasons=(),
+        )
+    assert exc_scale_nan.value.reason == "invalid_jcs_non_finite_number"
+
+    class _CollidingCandidateSpec(TopologyCandidateSpec):
+        def to_dict(self) -> dict[str, object]:
+            data = super().to_dict()
+            data["meta"] = nfc_collision_map
+            return data
+
+    bad_spec = _CollidingCandidateSpec(topology_kind="small_world", label="collision")
+    with pytest.raises(ExperimentContractError) as exc_spec_collision:
+        bad_spec.canonical_digest()
+    assert exc_spec_collision.value.reason == "jcs_nfc_key_collision"
+
+    with pytest.raises(ExperimentContractError) as exc_sel_collision:
+        TopologySelectionReport.compute_digest(
+            benchmark_id="sel-collision",
+            agent_count=32,
+            seeds=(11,),
+            rounds_per_run=8,
+            fault_ratio_bps=1_000,
+            byzantine_ratio_bps=500,
+            min_convergence_bps=7_500,
+            min_quarantine_containment_bps=CONTAINMENT_RATE_BPS_SCALE,
+            baseline_topology="ring_chord",
+            baseline_convergence_bps=7_800,
+            baseline_fitness_bps=8_200,
+            candidates=(),
+            selected_topology="small_world",
+            shadow_verdict=verdict_nfc,
+            margin_over_baseline_bps=400,
+            failure_reasons=(nfc_collision_map,),  # type: ignore[arg-type]
+            global_agi_validated=False,
+        )
+    assert exc_sel_collision.value.reason == "jcs_nfc_key_collision"
+
+    bad_env = VirtaxKvmExecutionEnvelope(profile_id=nfc_collision_map)  # type: ignore[arg-type]
+    with pytest.raises(ExperimentContractError) as exc_env_collision:
+        _compute_shadow_envelope_digest(bad_env)
+    assert exc_env_collision.value.reason == "jcs_nfc_key_collision"
+
+    with pytest.raises(ExperimentContractError) as exc_verdict_collision:
+        _build_topology_shadow_verdict(
+            verdict=DiscreteVerdict.PASS,
+            artifact_digest=spec_nfc.canonical_digest(),
+            envelope_digest=env_digest_nfc,
+            violated_invariants=(nfc_collision_map,),  # type: ignore[arg-type]
+            isolation_verified=True,
+            timed_out=False,
+            promotion_allowed=True,
+            requires_quarantine=False,
+            reason_code="OK",
+        )
+    assert exc_verdict_collision.value.reason == "jcs_nfc_key_collision"

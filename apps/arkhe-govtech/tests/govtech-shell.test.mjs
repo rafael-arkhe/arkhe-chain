@@ -4,6 +4,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { triggerBlobDownload } from '@arkhe/offline-web-policy/blob-download';
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -1028,7 +1029,7 @@ test('test_govtech_forms_disable_fields_while_busy', () => {
   );
   assert.match(
     pilotScreenSrc,
-    /<button[^>]*className="gov-primary"[^>]*disabled=\{busy\}[^>]*>\{busy \? 'Salvando…' : 'Salvar plano versionado'\}/,
+    /<button[^<]*className="gov-primary"[^<]*disabled=\{busy\}[^<]*>\{busy \? 'Salvando…' : 'Salvar plano versionado'\}/,
     'GovPilotScreen deve exibir rótulo de carregamento "Salvando…" no botão Salvar enquanto busy',
   );
 
@@ -1037,9 +1038,92 @@ test('test_govtech_forms_disable_fields_while_busy', () => {
   assert.ok(pilotTabMatch, "Aba 'pilot' com GovPilotScreen deve existir em components/govtech-app.tsx");
   assert.match(
     pilotTabMatch[0],
-    /setBusy\(true\);\s*setError\(''\);\s*setSuccess\(''\);/,
+    /setBusy\(true\);\s*setError\(''\);\s*setSuccess\(''\);[\s\S]*?await api\('govtech\/pilot',\s*plan\)/,
     'GovPilotScreen save deve limpar error e success antes de chamar api("govtech/pilot", plan)',
   );
+});
+
+test('GovTech usa triggerBlobDownload compartilhado com revogação assíncrona e sem vazamento de <a> órfãos', () => {
+  const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
+  assert.match(
+    appSrc,
+    /from\s+['"]@arkhe\/offline-web-policy\/blob-download['"]/,
+    'components/govtech-app.tsx deve importar triggerBlobDownload do pacote compartilhado',
+  );
+  assert.doesNotMatch(
+    appSrc,
+    /URL\.createObjectURL\(/,
+    'components/govtech-app.tsx não deve manter blocos inline de URL.createObjectURL',
+  );
+  assert.doesNotMatch(
+    appSrc,
+    /URL\.revokeObjectURL\(/,
+    'components/govtech-app.tsx não deve revogar Object URL inline de forma síncrona',
+  );
+
+  const attachedAnchors = new Set();
+  const revoked = [];
+  const timers = [];
+  let seq = 0;
+
+  const mockEnv = {
+    Blob: class MockBlob {
+      constructor(parts, opts) {
+        this.parts = parts;
+        this.opts = opts;
+      }
+    },
+    URL: {
+      createObjectURL() {
+        seq += 1;
+        return `blob:govtech-${seq}`;
+      },
+      revokeObjectURL(url) {
+        revoked.push(url);
+      },
+    },
+    document: {
+      body: {
+        appendChild(node) {
+          attachedAnchors.add(node);
+          return node;
+        },
+        removeChild(node) {
+          attachedAnchors.delete(node);
+          return node;
+        },
+      },
+      createElement() {
+        const anchor = {
+          href: '',
+          download: '',
+          style: {},
+          click() {},
+          remove() {
+            attachedAnchors.delete(anchor);
+          },
+        };
+        return anchor;
+      },
+    },
+    setTimeout(callback, delayMs) {
+      timers.push({ callback, delayMs });
+      return { unref() {} };
+    },
+  };
+
+  assert.equal(triggerBlobDownload('{"id":"c1"}', 'application/json', 'arkhe-govtech-c1.json', mockEnv), true);
+  assert.equal(triggerBlobDownload('id,action\n1,create', 'text/csv;charset=utf-8', 'arkhe-govtech-evidencias.csv', mockEnv), true);
+  assert.equal(triggerBlobDownload('ssr', 'text/plain', 'ssr.txt', {}), false);
+
+  assert.equal(attachedAnchors.size, 0, 'chamadas repetidas não devem deixar elementos <a> órfãos');
+  assert.deepEqual(revoked, [], 'URL.revokeObjectURL só deve ocorrer após o timer de download');
+  assert.equal(timers.length, 2);
+  for (const timer of timers) {
+    assert.ok(timer.delayMs > 0);
+    timer.callback();
+  }
+  assert.deepEqual(revoked, ['blob:govtech-1', 'blob:govtech-2']);
 });
 
 test('govtech-app usa useClipboardCopy com transição idle -> error na falha e sem warnings pós-desmontagem', async () => {
@@ -1193,7 +1277,7 @@ test('govtech-app usa useClipboardCopy com transição idle -> error na falha e 
   );
 });
 
-test('triggerGovBlobDownload revokes object URL asynchronously after revokeDelayMs (not synchronously)', (t) => {
+test('triggerGovBlobDownload delegates to shared helper and revokes object URL asynchronously after revokeDelayMs', (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const created = [];
   const revoked = [];
@@ -1246,15 +1330,13 @@ test('triggerGovBlobDownload revokes object URL asynchronously after revokeDelay
   t.mock.timers.tick(1);
   assert.deepEqual(revoked, ['blob:gov-1'], 'URL.revokeObjectURL deve ser chamado 1 vez após 1000ms');
 
-  for (const relPath of ['components/govtech-app.tsx', 'components/govtech-operations.tsx']) {
-    const src = readFileSync(resolve(root, relPath), 'utf8');
-    assert.match(src, /triggerGovBlobDownload\(/, `${relPath} deve usar triggerGovBlobDownload`);
-    assert.doesNotMatch(
-      src,
-      /URL\.revokeObjectURL\(/,
-      `${relPath} não deve conter URL.revokeObjectURL síncrono inline`,
-    );
-  }
+  const opsSrc = readFileSync(resolve(root, 'components/govtech-operations.tsx'), 'utf8');
+  assert.match(opsSrc, /triggerGovBlobDownload\(/, 'components/govtech-operations.tsx deve usar triggerGovBlobDownload');
+  assert.doesNotMatch(
+    opsSrc,
+    /URL\.revokeObjectURL\(/,
+    'components/govtech-operations.tsx não deve conter URL.revokeObjectURL síncrono inline',
+  );
 });
 
 test('test_govtech_new_case_guards_unsaved_navigation', () => {

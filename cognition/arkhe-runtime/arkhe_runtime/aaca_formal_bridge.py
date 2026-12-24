@@ -24,6 +24,7 @@ import hashlib
 import math
 import re
 from dataclasses import dataclass
+from decimal import Decimal
 from enum import Enum, IntEnum
 from typing import Any, Protocol, runtime_checkable
 
@@ -76,7 +77,6 @@ class AacaLeanVerdictCode(IntEnum):
     ERR_AACA_UNSCOPED_PROOF = 39
 
 
-# Alias explícito apontando para a fonte única canônica em `aaca_algorithm_card`.
 AacaEpistemicState = EpistemicState
 
 
@@ -230,7 +230,11 @@ class AacaFormalBridgeProtocol(Protocol):
 
 
 def _is_finite_number(value: Any) -> bool:
-    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float, Decimal))
+        and math.isfinite(float(value))
+    )
 
 
 def _to_fixed_u64(value: float) -> int | None:
@@ -513,7 +517,7 @@ class AacaFormalBridge:
 
         # Modelo robusto: VanillaGapReport + vanilla_gap são estritamente obrigatórios (AACA-I5).
         report = request.vanilla_gap_report
-        if report is None or report.vanilla_gap is None:
+        if report is None or report.vanilla_gap is None or not report.explicitly_reported:
             return _reject(
                 AacaPromotionStatus.REJECTED_MISSING_VANILLA_GAP,
                 AacaLeanVerdictCode.ERR_AACA_VANILLA_GAP_MISSING,

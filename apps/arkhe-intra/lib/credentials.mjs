@@ -1,13 +1,12 @@
-import { randomBytes, randomUUID, createHash, createPublicKey, scrypt, scryptSync } from 'node:crypto';
+import { randomBytes, randomUUID, createHash, createPublicKey, scrypt } from 'node:crypto';
 import { promisify } from 'node:util';
 import { trustAccounts, trustAccountsV2 } from './account-state.mjs';
 import { accounts, publicUser } from './auth.mjs';
 import { db, transaction, appendEvent } from './store.mjs';
 import { digest, verifySignature } from './crypto.mjs';
 
-const scryptAsync = promisify(scrypt);
-
 const sha256 = value => createHash('sha256').update(value).digest('hex');
+const scryptAsync = promisify(scrypt);
 const check = (condition, status, message) => { if (!condition) throw Object.assign(new Error(message), { status }); };
 const owner = user => check(user?.role === 'owner', 403, 'Esta ação exige o papel de governança.');
 const emailOf = value => {
@@ -91,22 +90,18 @@ function persistCredentialRequest({ token, signature, row, name, publicKey, salt
     return { id, status: 'pending', email: row.email, role: row.role, fingerprint };
   });
 }
-export function requestCredential(input) {
-  const prepared = prepareCredentialRequest(input);
-  const passwordHash = scryptSync(prepared.password, prepared.salt, 64).toString('hex');
-  return persistCredentialRequest(prepared, passwordHash);
-}
 /**
- * Registra uma solicitação de credencial derivando a senha de forma assíncrona fora do event loop (libuv threadpool).
- * Mantém o mesmo contrato de retorno e erros HTTP de `requestCredential()`.
+ * Registra uma solicitação pendente de credencial com derivação de senha assíncrona
+ * (scrypt fora do event loop, no threadpool da libuv) e validação de posse Ed25519.
  * @param {{ token: string, name: string, password: string, publicKey: string, signature: string }} input
  * @returns {Promise<{ id: string, status: 'pending', email: string, role: string, fingerprint: string }>}
  */
-export async function requestCredentialAsync(input) {
+export async function requestCredential(input) {
   const prepared = prepareCredentialRequest(input);
   const passwordHash = (await scryptAsync(prepared.password, prepared.salt, 64)).toString('hex');
   return persistCredentialRequest(prepared, passwordHash);
 }
+export const requestCredentialAsync = requestCredential;
 function publicRequest(row) {
   return { id: row.id, email: row.email, name: row.name, role: row.role, publicKey: row.public_key, fingerprint: keyFingerprint(row.public_key), createdAt: row.created_at, status: row.status, reviewedBy: row.reviewed_by, reviewedAt: row.reviewed_at };
 }

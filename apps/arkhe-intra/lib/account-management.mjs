@@ -1,4 +1,4 @@
-import {randomBytes,randomUUID,createPublicKey,scrypt,scryptSync} from 'node:crypto';
+import {randomBytes,randomUUID,createPublicKey,scrypt} from 'node:crypto';
 import {promisify} from 'node:util';
 import {accounts,publicUser} from './auth.mjs';
 import {stateHash} from './account-state.mjs';
@@ -54,22 +54,18 @@ function persistRecoverySubmission({token,signature,publicKey,row,salt},password
   return {id,status:'pending',message:'A recuperação exige aprovação assinada da governança.'};
  });
 }
-export function submitRecovery(input) {
- const prepared=prepareRecoverySubmission(input);
- const passwordHash=scryptSync(prepared.password,prepared.salt,64).toString('hex');
- return persistRecoverySubmission(prepared,passwordHash);
-}
 /**
- * Submete uma solicitação de recuperação derivando a nova senha de forma assíncrona fora do event loop (libuv threadpool).
- * Mantém o mesmo contrato de retorno e erros HTTP de `submitRecovery()`.
+ * Registra uma solicitação pendente de recuperação de conta com derivação de senha
+ * assíncrona (scrypt fora do event loop, no threadpool da libuv) e prova de posse Ed25519.
  * @param {{ token: string, password: string, publicKey: string, signature: string }} input
  * @returns {Promise<{ id: string, status: 'pending', message: string }>}
  */
-export async function submitRecoveryAsync(input) {
+export async function submitRecovery(input) {
  const prepared=prepareRecoverySubmission(input);
  const passwordHash=(await scryptAsync(prepared.password,prepared.salt,64)).toString('hex');
  return persistRecoverySubmission(prepared,passwordHash);
 }
+export const submitRecoveryAsync=submitRecovery;
 function pending(id,account) {
  const row=db().prepare("SELECT * FROM account_recovery_requests WHERE id=? AND status='pending'").get(id);
  check(row&&row.target_id===account.id&&row.revision===account.revision,409,'Solicitação indisponível ou conta alterada.');

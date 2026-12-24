@@ -24,13 +24,13 @@ from enum import Enum
 from typing import Protocol, runtime_checkable
 
 from arkhe_runtime.aaca_algorithm_card import (
+    AacaEpistemicState,
+    AacaGateId,
     AlgorithmCardError,
     AlgorithmCardV1,
-    EpistemicState,
     VanillaGapReport,
 )
 from arkhe_runtime.aaca_formal_bridge import (
-    AacaEpistemicState,
     AacaFormalBridge,
     AacaFormalBridgeError,
     AacaFormalCertificate,
@@ -42,7 +42,7 @@ from arkhe_runtime.aaca_formal_bridge import (
 from arkhe_runtime.experiment_contract import sha256_jcs_canonical
 
 AG8_SCHEMA_VERSION = "arkhe.aaca.ag8-neural-rl-gate.v1"
-AG8_GATE_ID = "A-G8"
+AG8_GATE_ID = AacaGateId.A_G8.value
 AG8_DECISION_DIGEST_DOMAIN = "ARKHE:AACA:A-G8:DECISION:v1"
 
 DEFAULT_VANILLA_GAP_TOLERANCE = Decimal("0.0001")
@@ -95,7 +95,7 @@ class RlVerificationMode(str, Enum):
 
 
 # Alias explícito apontando para a fonte única canônica em `aaca_algorithm_card`.
-Ag8EpistemicState = EpistemicState
+Ag8EpistemicState = AacaEpistemicState
 
 
 class Ag8GateStatus(str, Enum):
@@ -226,9 +226,62 @@ class NeuralVerificationArtifact:
             )
 
 
-# Alias explícito apontando para a fonte única canônica `VanillaGapReport`
-# em `arkhe_runtime.aaca_algorithm_card` (sem redefinição duplicada).
-RobustnessVanillaGapReport = VanillaGapReport
+def _validate_ag8_vanilla_gap_report(
+    report: VanillaGapReport,
+) -> tuple[Decimal, Decimal, Decimal | None]:
+    """Valida `VanillaGapReport` canônico com aritmética exata `Decimal` para o gate `A-G8`."""
+    if not isinstance(report, VanillaGapReport):
+        raise Ag8GateError(
+            "vanilla_gap_report deve ser uma instância de VanillaGapReport.",
+            reason="invalid_vanilla_gap_report",
+        )
+    v_clean = _coerce_decimal(report.clean_metric, field_name="clean_metric")
+    r_clean = _coerce_decimal(report.robust_metric, field_name="robust_metric")
+    v_gap = (
+        _coerce_decimal(report.vanilla_gap, field_name="vanilla_gap")
+        if report.vanilla_gap is not None
+        else None
+    )
+    metrics_to_check: list[tuple[str, Decimal]] = [
+        ("clean_metric", v_clean),
+        ("robust_metric", r_clean),
+    ]
+    if report.robust_adversarial_accuracy is not None:
+        r_adv = _coerce_decimal(
+            report.robust_adversarial_accuracy,
+            field_name="robust_adversarial_accuracy",
+        )
+        metrics_to_check.append(("robust_adversarial_accuracy", r_adv))
+    for metric_name, metric_val in metrics_to_check:
+        if metric_val < Decimal("0") or metric_val > Decimal("1"):
+            raise Ag8GateError(
+                f"Campo '{metric_name}' deve estar no intervalo [0, 1].",
+                reason=f"out_of_range_{metric_name}",
+            )
+    if report.perturbation_epsilon is not None:
+        eps = _coerce_decimal(report.perturbation_epsilon, field_name="perturbation_epsilon")
+        if eps <= Decimal("0"):
+            raise Ag8GateError(
+                "perturbation_epsilon deve ser estritamente positivo.",
+                reason="invalid_perturbation_epsilon",
+            )
+    if report.evaluated_samples is not None and (
+        isinstance(report.evaluated_samples, bool) or report.evaluated_samples <= 0
+    ):
+        raise Ag8GateError(
+            "evaluated_samples deve ser um inteiro estritamente positivo.",
+            reason="invalid_evaluated_samples",
+        )
+    if not isinstance(report.explicitly_reported, bool):
+        raise Ag8GateError(
+            "explicitly_reported deve ser booleano.",
+            reason="invalid_explicitly_reported",
+        )
+    if report.perturbation_norm is not None:
+        _require_non_empty_text(report.perturbation_norm, field_name="perturbation_norm")
+    if report.benchmark_name is not None:
+        _require_non_empty_text(report.benchmark_name, field_name="benchmark_name")
+    return v_clean, r_clean, v_gap
 
 
 @dataclass(frozen=True)
@@ -364,10 +417,10 @@ class Ag8ModelSubmission:
     is_robust_model: bool = False
     clean_accuracy: Decimal | None = None
     verification_artifact: NeuralVerificationArtifact | None = None
-    vanilla_gap_report: RobustnessVanillaGapReport | None = None
+    vanilla_gap_report: VanillaGapReport | None = None
     rnn_memory_report: RnnLongSequenceMemoryReport | None = None
     rl_verification: RlPolicyVerification | None = None
-    claimed_epistemic_state: Ag8EpistemicState | None = None
+    claimed_epistemic_state: AacaEpistemicState | None = None
     inferred_from_gate: str | None = None
     algorithm_card: AlgorithmCardV1 | None = None
     formal_certificate: AacaFormalCertificate | None = None
@@ -392,12 +445,14 @@ class Ag8ModelSubmission:
                     reason="out_of_range_clean_accuracy",
                 )
             object.__setattr__(self, "clean_accuracy", acc)
+        if self.vanilla_gap_report is not None:
+            _validate_ag8_vanilla_gap_report(self.vanilla_gap_report)
         if self.claimed_epistemic_state is not None and not isinstance(
             self.claimed_epistemic_state,
-            Ag8EpistemicState,
+            AacaEpistemicState,
         ):
             raise Ag8GateError(
-                "claimed_epistemic_state deve ser uma instância de Ag8EpistemicState.",
+                "claimed_epistemic_state deve ser uma instância de AacaEpistemicState.",
                 reason="invalid_claimed_epistemic_state",
             )
         if self.formal_certificate is not None and not isinstance(
@@ -675,8 +730,8 @@ class Ag8NeuralRlGate:
         if submission.vanilla_gap_report is not None:
             gap = submission.vanilla_gap_report
             bridge_gap_report = VanillaGapReport(
-                clean_metric=float(gap.vanilla_clean_accuracy),
-                robust_metric=float(gap.robust_clean_accuracy),
+                clean_metric=float(gap.clean_metric),
+                robust_metric=float(gap.robust_metric),
                 vanilla_gap=float(gap.vanilla_gap),
                 verified_formal_cert_digest=normalized_ref,
             )
@@ -1033,7 +1088,11 @@ class Ag8NeuralRlGate:
         # AACA-I5 (A20 CNN ou qualquer modelo robusto, incluindo A23 Deep RL): vanilla_gap obrigatório
         if submission.is_robust_model or submission.algorithm_id is Ag8AlgorithmId.A20_CNN:
             gap_report = submission.vanilla_gap_report
-            if gap_report is None or not gap_report.explicitly_reported:
+            if (
+                gap_report is None
+                or not gap_report.explicitly_reported
+                or gap_report.vanilla_gap is None
+            ):
                 reasons = ["REJECTED_HIDDEN_ROBUSTNESS_COST", "AACA-I5"]
                 if submission.clean_accuracy is not None and (
                     (
@@ -1051,29 +1110,31 @@ class Ag8NeuralRlGate:
                     admitted=False,
                     status=Ag8GateStatus.REJECTED_HIDDEN_ROBUSTNESS_COST,
                     invariants_checked=invariants_checked,
-                    derived_epistemic_state=Ag8EpistemicState.REJECTED,
+                    derived_epistemic_state=AacaEpistemicState.REJECTED,
                     reason_codes=tuple(reasons),
                     detail=(
                         "Modelo robusto ou A20 (CNN) rejeitado: relato explícito de "
                         "vanilla_gap é obrigatório (AACA-I5)."
                     ),
                 )
-            expected_gap = gap_report.robust_clean_accuracy - gap_report.vanilla_clean_accuracy
-            if abs(gap_report.vanilla_gap - expected_gap) > self.vanilla_gap_tolerance:
+            v_clean, r_clean, v_gap = _validate_ag8_vanilla_gap_report(gap_report)
+            assert v_gap is not None
+            expected_gap = r_clean - v_clean
+            if abs(v_gap - expected_gap) > self.vanilla_gap_tolerance:
                 return self._build_verdict(
                     submission,
                     admitted=False,
                     status=Ag8GateStatus.REJECTED_HIDDEN_ROBUSTNESS_COST,
                     invariants_checked=invariants_checked,
-                    derived_epistemic_state=Ag8EpistemicState.REJECTED,
+                    derived_epistemic_state=AacaEpistemicState.REJECTED,
                     reason_codes=(
                         "REJECTED_HIDDEN_ROBUSTNESS_COST",
                         "AACA-I5",
                         "vanilla_gap_arithmetic_mismatch",
                     ),
                     detail=(
-                        f"vanilla_gap reportado ({gap_report.vanilla_gap}) diverge de "
-                        f"robust_clean_accuracy - vanilla_clean_accuracy ({expected_gap})."
+                        f"vanilla_gap reportado ({v_gap}) diverge de "
+                        f"robust_metric - clean_metric ({expected_gap})."
                     ),
                 )
 
@@ -1215,6 +1276,8 @@ __all__ = [
     "DEFAULT_MIN_RNN_RETENTION_ACCURACY",
     "DEFAULT_MIN_RNN_SEQUENCE_LENGTH",
     "DEFAULT_VANILLA_GAP_TOLERANCE",
+    "AacaEpistemicState",
+    "AacaGateId",
     "Ag8AlgorithmFamily",
     "Ag8AlgorithmId",
     "Ag8EpistemicState",
@@ -1230,7 +1293,7 @@ __all__ = [
     "RlPolicyVerification",
     "RlVerificationMode",
     "RnnLongSequenceMemoryReport",
-    "RobustnessVanillaGapReport",
+    "VanillaGapReport",
     "_is_valid_sha256_hex",
     "compute_ag8_decision_digest",
 ]

@@ -658,7 +658,7 @@ def test_seam_s4_to_s5_epistemic_state_bridge_fail_closed() -> None:
 
     # Após unificação canônica, `aaca_gates.AacaEpistemicState` e `aaca_operational_seams.AacaEpistemicState`
     # compartilham o mesmo enum único `EpistemicState` (`aaca_algorithm_card.py`), mantendo fail-closed
-    # para entradas desconhecidas.
+    # para entradas desconhecidas e enums incompatíveis.
     assert GateAacaEpistemicState is AacaEpistemicState
     assert (
         AacaEpistemicState.parse(GateAacaEpistemicState.CALIBRATED_UNDER_SHIFT)
@@ -1008,7 +1008,7 @@ def test_aaca_e2e_s1_to_s6_single_algorithm_card_v1_without_conversion() -> None
         GateAG5TreeEnsembles,
     )
     from arkhe_runtime.aaca_gates_ag5_ag7 import (
-        AlgorithmCard as Ag5AlgorithmCard,
+        AlgorithmCardV1 as Ag5AlgorithmCard,
     )
     from arkhe_runtime.aaca_gates_ag5_ag7 import (
         EpistemicState as Ag5EpistemicState,
@@ -1026,7 +1026,9 @@ def test_aaca_e2e_s1_to_s6_single_algorithm_card_v1_without_conversion() -> None
         Ag8NeuralRlGate,
         NeuralVerificationArtifact,
         NeuralVerificationMethod,
-        RobustnessVanillaGapReport,
+    )
+    from arkhe_runtime.ag8_neural_rl_gate import (
+        VanillaGapReport as Ag8VanillaGapReport,
     )
 
     # 1. Identidade de classe única entre todos os módulos AACA (sem duplicação/conversão).
@@ -1039,7 +1041,7 @@ def test_aaca_e2e_s1_to_s6_single_algorithm_card_v1_without_conversion() -> None
     assert AacaGateId is AdmissionGateId
     assert Ag5GateId is AdmissionGateId
     assert FormalBridgeVanillaGapReport is VanillaGapReport
-    assert RobustnessVanillaGapReport is VanillaGapReport
+    assert Ag8VanillaGapReport is VanillaGapReport
 
     # 2. Instância única canônica de `AlgorithmCardV1` (Plano A / Seam S1).
     card = AlgorithmCardV1(
