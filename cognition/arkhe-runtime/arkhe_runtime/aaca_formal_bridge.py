@@ -26,6 +26,7 @@ import re
 from dataclasses import dataclass
 from decimal import Decimal
 from enum import Enum, IntEnum
+from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from arkhe_runtime.aaca_algorithm_card import (
@@ -40,6 +41,15 @@ HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 AACA_FORMAL_BRIDGE_SCHEMA_VERSION: str = "arkhe.aaca-formal-bridge.v1"
 AACA_FORMAL_CERT_DOMAIN: bytes = b"ARKHE:AACA:FORMAL-CERT:v1\x00"
 AACA_LEAN_MODULE_CANONICAL: str = "AacaFormalVerification"
+INTERNAL_ATTENTION_LEAN_MODULE_CANONICAL: str = "InternalAttentionInvariants"
+INTERNAL_ATTENTION_INVARIANT_ID: str = "INV-ARKHE-02"
+INTERNAL_ATTENTION_REQUIRED_THEOREMS: tuple[str, ...] = (
+    "softmax_weights_simplex",
+    "softmax_shift_invariant",
+    "causal_mask_zero_future",
+    "causal_attention_in_convex_envelope",
+    "rmsnorm_scale_invariance",
+)
 
 AACA_FIXED_POINT_SCALE: int = 1_000_000
 AACA_MAX_SAFE_FIXED_U64: int = 1_000_000_000_000
@@ -202,6 +212,42 @@ class RobustModelPromotionVerdict:
     rejection_status: AacaFormalBridgeRejectionStatus = AacaFormalBridgeRejectionStatus.NONE
 
 
+@dataclass(frozen=True)
+class InternalAttentionFixedVector:
+    """Vetor golden determinístico em ponto fixo (`1_000_000`) para `INV-ARKHE-02`."""
+
+    name: str
+    weights_sum_e6: int
+    future_mass_e6: int
+    val_lo_e6: int
+    val_hi_e6: int
+    out_e6: int
+    expected_code: AacaLeanVerdictCode
+
+
+@dataclass(frozen=True)
+class InternalAttentionTheoremManifest:
+    """Manifesto canônico dos teoremas internos de atenção e vetores determinísticos."""
+
+    invariant_id: str
+    lean_module: str
+    theorems: tuple[str, ...]
+    golden_vectors: tuple[InternalAttentionFixedVector, ...]
+
+
+@dataclass(frozen=True)
+class InternalAttentionManifestVerdict:
+    """Resultado determinístico fail-closed da validação do manifesto de atenção interna."""
+
+    valid: bool
+    invariant_id: str
+    lean_module: str
+    verdict_code: AacaLeanVerdictCode
+    checked_theorems: int
+    checked_vectors: int
+    failure_reasons: tuple[str, ...] = ()
+
+
 @runtime_checkable
 class AacaFormalBridgeProtocol(Protocol):
     """Protocolo de validação formal AACA e enforçamento fail-closed de `vanilla_gap`."""
@@ -226,6 +272,15 @@ class AacaFormalBridgeProtocol(Protocol):
         raise_on_reject: bool = False,
     ) -> RobustModelPromotionVerdict:
         """Avalia a promoção de modelo robusto em modo fail-closed."""
+        ...
+
+    def validate_internal_attention_manifest(
+        self,
+        manifest: InternalAttentionTheoremManifest,
+        *,
+        lean_source_path: Path | None = None,
+    ) -> InternalAttentionManifestVerdict:
+        """Valida o manifesto de teoremas internos e vetores golden em ponto fixo (`INV-ARKHE-02`)."""
         ...
 
 
