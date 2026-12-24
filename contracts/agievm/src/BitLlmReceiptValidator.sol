@@ -42,7 +42,9 @@ contract BitLlmReceiptValidator is IBitLlmReceiptValidator {
         uint64 completionTokens,
         uint64 accountedTokens,
         address clientSigner,
-        address serverSigner
+        address serverSigner,
+        bytes32 teeQuoteHash,
+        bytes32 microkernelPolicyHash
     ) public pure override returns (bytes32) {
         return keccak256(
             abi.encode(
@@ -55,7 +57,9 @@ contract BitLlmReceiptValidator is IBitLlmReceiptValidator {
                 completionTokens,
                 accountedTokens,
                 clientSigner,
-                serverSigner
+                serverSigner,
+                teeQuoteHash,
+                microkernelPolicyHash
             )
         );
     }
@@ -105,7 +109,9 @@ contract BitLlmReceiptValidator is IBitLlmReceiptValidator {
             receipt.completionTokens,
             receipt.accountedTokens,
             receipt.clientSigner,
-            receipt.serverSigner
+            receipt.serverSigner,
+            receipt.teeQuoteHash,
+            receipt.microkernelPolicyHash
         );
 
         if (!_verifyLowSEcdsa(digest, receipt.clientSig, receipt.clientSigner)) {

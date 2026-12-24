@@ -883,6 +883,8 @@ contract AgiN1GateFacadeTest is Test {
         address serverSigner = vm.addr(serverPk);
         bytes32 responseSha = sha256(responseBytes);
         uint64 accountedTokens = uint64((uint256(promptTokens) / 4) + uint256(completionTokens));
+        bytes32 teeQuoteHash = keccak256("bitllm-tee-quote-v1");
+        bytes32 microkernelPolicyHash = keccak256("bitllm-microkernel-policy-allow-v1");
         bytes32 digest = bitLlmValidator.computeReceiptDigest(
             proposalHash,
             targetModelId,
@@ -892,7 +894,9 @@ contract AgiN1GateFacadeTest is Test {
             completionTokens,
             accountedTokens,
             clientSigner,
-            serverSigner
+            serverSigner,
+            teeQuoteHash,
+            microkernelPolicyHash
         );
         (uint8 cv, bytes32 cr, bytes32 cs) = vm.sign(clientPk, digest);
         (uint8 sv, bytes32 sr, bytes32 ss) = vm.sign(serverPk, digest);
@@ -907,7 +911,9 @@ contract AgiN1GateFacadeTest is Test {
             clientSigner: clientSigner,
             serverSigner: serverSigner,
             clientSig: abi.encodePacked(cr, cs, cv),
-            serverSig: abi.encodePacked(sr, ss, sv)
+            serverSig: abi.encodePacked(sr, ss, sv),
+            teeQuoteHash: teeQuoteHash,
+            microkernelPolicyHash: microkernelPolicyHash
         });
     }
 

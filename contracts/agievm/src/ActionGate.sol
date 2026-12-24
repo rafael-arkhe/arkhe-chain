@@ -38,6 +38,16 @@ contract ActionGate {
     error NonProductionOpenACVerifier();
     error InvalidPreregManifestDigest(bytes32 expected, bytes32 actual);
     error HorizonOodHalted(bytes32 planId, uint256 stepIndex, bytes32 reasonCode);
+    error MissingAttestedEvidentiaryAnchor();
+
+    struct AttestedEvidentiaryAnchoring {
+        bytes32 receiptHash;
+        bytes32 modelWeightsHash;
+        bytes32 teeQuoteHash;
+        bytes32 microkernelPolicyHash;
+        uint64 anchoredSeq;
+        bytes32 mmrRoot;
+    }
 
     enum ActionType {
         CHAT,
@@ -196,6 +206,15 @@ contract ActionGate {
         bytes32 weightsClaim,
         uint64 accountedTokens
     );
+    event AttestedEvidentiaryAnchored(
+        bytes32 indexed receiptHash,
+        bytes32 indexed modelId,
+        bytes32 modelWeightsHash,
+        bytes32 teeQuoteHash,
+        bytes32 microkernelPolicyHash,
+        uint64 anchoredSeq,
+        bytes32 mmrRoot
+    );
     event DefaultActionScopeUpdated(bytes32 indexed previousScope, bytes32 indexed newScope);
     event HtnStepVerifierUpdated(address indexed previousVerifier, address indexed newVerifier);
     event PlanHorizonHalted(
@@ -281,6 +300,7 @@ contract ActionGate {
     address public trustAttestor;
     mapping(bytes32 => TrustAttestation) public agentTrust;
     IBitLlmReceiptValidator public bitLlmReceiptValidator;
+    mapping(bytes32 => AttestedEvidentiaryAnchoring) public receiptEvidentiaryAnchoring;
     mapping(bytes32 => bool) public planHalted;
     mapping(bytes32 => bytes32) public planHaltReason;
     mapping(bytes32 => uint256) public planHaltedAtStep;
@@ -897,6 +917,17 @@ contract ActionGate {
             true,
             bitLlmReceipt
         );
+    }
+
+    /// @notice Executa uma requisição tipada V2 (incluindo `ActionType.TOOL_CALL`) vinculada a um recibo BitLLM
+    ///         com atestação TEE e política de microkernel, ancorando `AttestedEvidentiaryAnchoring` no
+    ///         `WormGraphReceiptAnchor` em modo estritamente fail-closed.
+    function executeRequestV2WithBitLlmReceipt(
+        ActionRequestV2 calldata req,
+        IBitLlmReceiptValidator.BitLlmInferenceReceipt calldata bitLlmReceipt
+    ) external returns (GateResult memory result) {
+        IOpenACVerifier.IdentityProof memory emptyIdentity;
+        return _preflightAndExecute(req, true, false, emptyIdentity, true, bitLlmReceipt);
     }
 
     /// @dev Pipeline único e canônico de validação pré-voo e execução (G0 -> G1..G5) compartilhado entre todos os entrypoints.
