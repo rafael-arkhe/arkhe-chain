@@ -122,3 +122,121 @@ test('AccountManagement ignores drawer close while busy',()=>{
  idleHandler(false);
  assert.equal(closeCalls,1,'drawer close must proceed once busy is false');
 });
+
+test('POST /api/recovery/request derives password asynchronously without blocking the event loop and fails closed under concurrency', async t => {
+ const { handle } = await import('../lib/http.mjs');
+ const { submitRecoveryAsync } = await import('../lib/account-management.mjs');
+ assert.equal(typeof submitRecoveryAsync, 'function');
+
+ const origin = 'http://127.0.0.1:3003';
+ async function httpRequest(path, data) {
+  const response = await handle(
+   new Request(origin + '/api/' + path, {
+    method: 'POST',
+    headers: { Origin: origin, 'Content-Type': 'application/json' },
+    body: JSON.stringify(data ?? {}),
+   }),
+   path.split('/'),
+  );
+  return { response, status: response.status, data: await response.json() };
+ }
+
+ function buildRecoveryPayload(token, newPassword) {
+  const inspected = inspectRecovery({ token });
+  const pair = generateKeyPairSync('ed25519');
+  const publicKey = pair.publicKey.export({ type: 'spki', format: 'pem' });
+  const row = {
+   id: inspected.grantId,
+   target_id: inspected.targetId,
+   revision: inspected.revision,
+   challenge: inspected.challenge,
+  };
+  return {
+   inspected,
+   publicKey,
+   input: {
+    token,
+    password: newPassword,
+    publicKey,
+    signature: sign(null, Buffer.from(recoveryPossession(row, publicKey)), pair.privateKey).toString('base64'),
+   },
+  };
+ }
+
+ db().prepare("DELETE FROM login_attempts WHERE subject='account-recovery'").run();
+ // Warm up undici Request/Response and handle() so lazy module init does not skew timer lag.
+ const warm = await handle(new Request(origin + '/api/health'), ['health']);
+ assert.equal(warm.status, 200);
+
+ await t.test('concurrent timer fires without event loop stall (> 30 ms) during POST /api/recovery/request and preserves login parity', async () => {
+  const issued = action('author', 'issue-recovery').result;
+  const newPassword = 'Async recovery test password 2026!';
+  const { inspected, publicKey, input } = buildRecoveryPayload(issued.token, newPassword);
+
+  let finished = false;
+  const delayMs = 5;
+  const startedAt = performance.now();
+  const timerPromise = new Promise(resolve => {
+   setTimeout(() => {
+    resolve({
+     lagMs: Math.max(0, performance.now() - startedAt - delayMs),
+     finishedBeforeTimer: finished,
+    });
+   }, delayMs);
+  });
+
+  const requestPromise = httpRequest('recovery/request', input).then(res => {
+   finished = true;
+   return res;
+  });
+
+  const [res, timer] = await Promise.all([requestPromise, timerPromise]);
+  assert.equal(res.status, 202);
+  assert.equal(res.data.status, 'pending');
+  assert.ok(
+   timer.lagMs <= 30,
+   `expected event loop timer lag <= 30ms during POST /api/recovery/request, got ${timer.lagMs.toFixed(2)}ms`,
+  );
+  assert.equal(
+   timer.finishedBeforeTimer,
+   false,
+   'expected concurrent timer to fire while scrypt password derivation is in flight',
+  );
+
+  const reqRow = db().prepare('SELECT * FROM account_recovery_requests WHERE id=?').get(res.data.id);
+  assert.match(reqRow.password_hash, /^[0-9a-f]{128}$/);
+  assert.equal(reqRow.grant_id, inspected.grantId);
+
+  // Approve recovery and verify functional parity with login using the new password.
+  assert.equal(action('author', 'approve-recovery', { requestId: res.data.id }).result.status, 'active');
+  const recovered = login(credential('author').email, newPassword);
+  assert.equal(recovered.user.id, 'author');
+  assert.equal(recovered.user.publicKey, publicKey);
+ });
+
+ await t.test('concurrent POST /api/recovery/request with the same grant fails closed for the second request', async () => {
+  const issued = action('author', 'issue-recovery').result;
+  const { inspected, input } = buildRecoveryPayload(issued.token, 'Concurrent recovery password 2026!');
+
+  const [first, second] = await Promise.all([
+   httpRequest('recovery/request', input),
+   httpRequest('recovery/request', input),
+  ]);
+
+  const statuses = [first.status, second.status].sort((a, b) => a - b);
+  assert.deepEqual(statuses, [202, 400]);
+
+  const failed = first.status === 400 ? first : second;
+  assert.match(failed.data.error, /Recuperação inválida ou expirada/i);
+
+  const persisted = db()
+   .prepare('SELECT COUNT(*) AS n FROM account_recovery_requests WHERE grant_id=?')
+   .get(inspected.grantId);
+  assert.equal(persisted.n, 1);
+
+  const grantRow = db()
+   .prepare('SELECT consumed FROM account_recovery_grants WHERE id=?')
+   .get(inspected.grantId);
+  assert.equal(grantRow.consumed, 1);
+ });
+});
