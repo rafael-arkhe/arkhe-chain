@@ -636,4 +636,33 @@ test('readPemFileDraft rejeita arquivo vazio ou acima de 64 KiB sem invocar file
   assert.equal(formatRepresentationError(null), REPRESENTATION_ERROR_FALLBACK);
   assert.equal(formatRepresentationError(undefined), REPRESENTATION_ERROR_FALLBACK);
   assert.equal(formatRepresentationError({ message: 'nao-error' }), REPRESENTATION_ERROR_FALLBACK);
+
+  const representationSource = readFileSync(
+    join(root, 'components/enterprise-representation.tsx'),
+    'utf8',
+  );
+  assert.match(
+    representationSource,
+    /import\s*\{[\s\S]*\breadPemFileDraft\b[\s\S]*\}\s*from\s*['"]@\/lib\/onboarding-draft['"]/,
+  );
+  assert.match(
+    representationSource,
+    /import\s*\{[\s\S]*\bformatRepresentationError\b[\s\S]*\}\s*from\s*['"]@\/lib\/onboarding-draft['"]/,
+  );
+  assert.equal(
+    representationSource.includes('(failure as Error).message'),
+    false,
+    'enterprise-representation.tsx não deve usar cast inseguro (failure as Error).message',
+  );
+  assert.equal(
+    representationSource.includes('function readPemFileDraft'),
+    false,
+    'enterprise-representation.tsx deve reutilizar readPemFileDraft de @/lib/onboarding-draft',
+  );
+  assert.equal(
+    representationSource.includes('.map(readPemFileDraft)'),
+    false,
+    'enterprise-representation.tsx não deve passar readPemFileDraft diretamente a .map() para evitar passar o índice como maxBytes',
+  );
+  assert.match(representationSource, /setError\(formatRepresentationError\(failure\)\)/);
 });
