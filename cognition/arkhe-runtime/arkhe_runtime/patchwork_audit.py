@@ -57,6 +57,7 @@ from arkhe_runtime.independent_assurance import (
 PATCHWORK_CHECKLIST_VERSION = "arkhe.patchwork.agi.v2.0"
 CANONICAL_PATCHWORK_V2_SPEC_ID = "ARKHE-PATCHWORK-AGI-CHECKLIST-v2-2026-12-20"
 PATCHWORK_CHECKLIST_SPEC_ID = CANONICAL_PATCHWORK_V2_SPEC_ID
+PATCHWORK_DIGEST_CANONICALIZATION = "UTF-8->NFC->JCS-RFC8785"
 
 # Partição canônica das 8 dimensões A–H: 5 + 5 + 4 + 5 + 4 + 4 + 5 + 4 = 36 itens.
 PATCHWORK_V2_DIMENSION_WEIGHTS: Mapping[str, int] = MappingProxyType(
@@ -710,6 +711,14 @@ def _compute_scorecard_digest(
     schema_version: str,
     items: Mapping[str, PatchworkItemAssessment],
 ) -> str:
+    """Calcula digest SHA-256 canônico F0.1 (`UTF-8->NFC->JCS-RFC8785`) do scorecard.
+
+    Contrato normativo fail-closed (`PATCHWORK_DIGEST_CANONICALIZATION`):
+    - Toda string é validada em UTF-8 estrito e normalizada para Unicode NFC antes
+      da serialização JCS (RFC 8785);
+    - Valores não finitos (`NaN`/`Inf`), tipos não JSON e colisões de chaves após
+      normalização NFC devem falhar fechado (`ExperimentContractError`).
+    """
     payload = {
         "schema_version": schema_version,
         "items": {
@@ -918,7 +927,9 @@ def _build_default_aaca_evidence_ref(
     card: AlgorithmCardV1,
     evidence_refs: tuple[ExecutableEvidenceRef, ...],
 ) -> AacaPatchworkEvidenceRef:
-    """Constrói vínculo AACA determinístico via `AlgorithmCardV1` e `derive_epistemic_state()`."""
+    """Constrói vínculo AACA determinístico via `AlgorithmCardV1`, `derive_epistemic_state()`
+    e digest canônico F0.1 (`PATCHWORK_DIGEST_CANONICALIZATION`, fail-closed).
+    """
     card_digest = card.canonical_digest()
     evidence_payload = json.dumps(
         [ref.to_dict() for ref in evidence_refs],

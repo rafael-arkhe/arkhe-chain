@@ -3821,3 +3821,186 @@ def test_patchwork_aaca_binding_rejects_missing_mechanism_removed_and_manual_epi
     assert promoted.items["F3"].aaca_evidence == (valid_aaca_ref,)
     assert promoted.items["C2"].level == 0
     assert promoted.global_agi_validated is False
+
+
+def test_patchwork_scorecard_digest_enforces_f01_nfc_jcs_and_rejects_untyped_values(
+    tmp_path,
+):
+    """Consumidor F0.1 em patchwork_audit + blind_replication_cli: exige UTF-8->NFC->JCS e rejeita NaN/colisão NFC."""
+    import hashlib
+    import importlib.util
+    import json
+    import subprocess
+    import sys
+    import unicodedata
+    from pathlib import Path
+
+    from arkhe_runtime.aaca_algorithm_card import build_canonical_competence_graph
+    from arkhe_runtime.experiment_contract import (
+        ExperimentContractError,
+        sha256_jcs_canonical,
+    )
+    from arkhe_runtime.patchwork_audit import (
+        PATCHWORK_DIGEST_CANONICALIZATION,
+        PATCHWORK_V2_ITEM_IDS,
+        ExecutableEvidenceRef,
+        _build_default_aaca_evidence_ref,
+        _compute_scorecard_digest,
+        build_default_patchwork_scorecard_v2,
+    )
+
+    assert PATCHWORK_DIGEST_CANONICALIZATION == "UTF-8->NFC->JCS-RFC8785"
+
+    runtime_root = Path(__file__).resolve().parents[1]
+    repo_root = Path(__file__).resolve().parents[3]
+    cli_path = runtime_root / "scripts" / "blind_replication_cli.py"
+
+    # 1. Scorecard padrão + export-patchwork devem bater exatamente com sha256_jcs_canonical.
+    default_scorecard = build_default_patchwork_scorecard_v2(repo_root=repo_root)
+    expected_default_payload = {
+        "schema_version": default_scorecard.schema_version,
+        "items": {
+            item_id: {
+                "level": default_scorecard.items[item_id].level,
+                "evidence": [ref.to_dict() for ref in default_scorecard.items[item_id].evidence],
+                "aaca_evidence": [
+                    ref.to_dict() for ref in default_scorecard.items[item_id].aaca_evidence
+                ],
+            }
+            for item_id in PATCHWORK_V2_ITEM_IDS
+        },
+    }
+    assert default_scorecard.scorecard_digest == sha256_jcs_canonical(expected_default_payload)
+
+    pkg_file = Path(tmp_path) / "patchwork_f01_pkg.json"
+    exp_proc = subprocess.run(
+        [
+            sys.executable,
+            str(cli_path),
+            "export-patchwork",
+            "--repo-root",
+            str(repo_root),
+            "--output",
+            str(pkg_file),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert exp_proc.returncode == 0, exp_proc.stdout + exp_proc.stderr
+    exp_out = json.loads(exp_proc.stdout)
+    assert exp_out["scorecard_digest"] == default_scorecard.scorecard_digest
+    assert exp_out["bundle_digest"] == default_scorecard.scorecard_digest
+
+    # 2. Strings Unicode equivalentes em NFC vs NFD devem produzir o mesmo scorecard_digest,
+    #    o mesmo vínculo AACA e o mesmo BlindReplicationPackage via blind_replication_cli.
+    nfc_label = "avaliação_canônica_café"
+    nfd_label = unicodedata.normalize("NFD", nfc_label)
+    assert nfc_label != nfd_label
+
+    ref_nfc = ExecutableEvidenceRef(
+        test_path=f"cognition/arkhe-runtime/tests/test_{nfc_label}.py",
+        test_name="test_f01_canonical_digest",
+        passed=True,
+    )
+    ref_nfd = ExecutableEvidenceRef(
+        test_path=f"cognition/arkhe-runtime/tests/test_{nfd_label}.py",
+        test_name="test_f01_canonical_digest",
+        passed=True,
+    )
+
+    scorecard_nfc = default_scorecard.promote_item("A1", 2, evidence=(ref_nfc,))
+    scorecard_nfd = default_scorecard.promote_item("A1", 2, evidence=(ref_nfd,))
+    assert scorecard_nfc.scorecard_digest == scorecard_nfd.scorecard_digest
+
+    # Prova que não está usando json.dumps(..., ensure_ascii=True) legado (escapa \uXXXX vs UTF-8 literal JCS).
+    legacy_payload = {
+        "schema_version": scorecard_nfc.schema_version,
+        "items": {
+            item_id: {
+                "level": scorecard_nfc.items[item_id].level,
+                "evidence": [ref.to_dict() for ref in scorecard_nfc.items[item_id].evidence],
+                "aaca_evidence": [
+                    ref.to_dict() for ref in scorecard_nfc.items[item_id].aaca_evidence
+                ],
+            }
+            for item_id in PATCHWORK_V2_ITEM_IDS
+        },
+    }
+    legacy_digest = hashlib.sha256(
+        json.dumps(legacy_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode(
+            "utf-8"
+        )
+    ).hexdigest()
+    assert scorecard_nfc.scorecard_digest != legacy_digest
+    assert scorecard_nfc.scorecard_digest == sha256_jcs_canonical(legacy_payload)
+
+    # _build_default_aaca_evidence_ref também deve convergir em NFD vs NFC.
+    card_a3 = build_canonical_competence_graph().card_by_id("A3")
+    aaca_nfc = _build_default_aaca_evidence_ref(
+        item_id="F3",
+        card=card_a3,
+        evidence_refs=(ref_nfc,),
+    )
+    aaca_nfd = _build_default_aaca_evidence_ref(
+        item_id="F3",
+        card=card_a3,
+        evidence_refs=(ref_nfd,),
+    )
+    assert aaca_nfc.artifact_digest == aaca_nfd.artifact_digest
+
+    # Fluxo de empacotamento do blind_replication_cli deve produzir o mesmo package_digest em NFC vs NFD.
+    cli_spec = importlib.util.spec_from_file_location("blind_replication_cli_f01", cli_path)
+    assert cli_spec is not None and cli_spec.loader is not None
+    cli_mod = importlib.util.module_from_spec(cli_spec)
+    cli_spec.loader.exec_module(cli_mod)
+    pkg_nfc = cli_mod.build_patchwork_replication_package(scorecard_nfc)
+    pkg_nfd = cli_mod.build_patchwork_replication_package(scorecard_nfd)
+    assert pkg_nfc.bundle_digest == pkg_nfd.bundle_digest
+    assert pkg_nfc.manifest_digest == pkg_nfd.manifest_digest
+    assert pkg_nfc.package_digest == pkg_nfd.package_digest
+
+    # 3. Fail-closed: rejeita NaN, objeto não tipado e colisão de chaves após normalização NFC.
+    class _FakeEvidenceRef:
+        def __init__(self, payload: dict[str, object]) -> None:
+            self._payload = payload
+
+        def to_dict(self) -> dict[str, object]:
+            return self._payload
+
+    class _FakeAssessment:
+        def __init__(self, evidence_payload: dict[str, object]) -> None:
+            self.level = 1
+            self.evidence = (_FakeEvidenceRef(evidence_payload),)
+            self.aaca_evidence = ()
+
+    base_items = dict(default_scorecard.items)
+
+    nan_items = dict(base_items)
+    nan_items["A1"] = _FakeAssessment({"score": float("nan")})  # type: ignore[assignment]
+    with pytest.raises(ExperimentContractError) as exc_nan:
+        _compute_scorecard_digest(
+            schema_version=default_scorecard.schema_version,
+            items=nan_items,
+        )
+    assert exc_nan.value.reason == "invalid_jcs_non_finite_number"
+
+    untyped_items = dict(base_items)
+    untyped_items["A1"] = _FakeAssessment({"opaque": object()})  # type: ignore[assignment]
+    with pytest.raises(ExperimentContractError) as exc_untyped:
+        _compute_scorecard_digest(
+            schema_version=default_scorecard.schema_version,
+            items=untyped_items,
+        )
+    assert exc_untyped.value.reason == "unsupported_jcs_value_type"
+
+    collision_items = dict(base_items)
+    collision_items["A1"] = _FakeAssessment(  # type: ignore[assignment]
+        {"caf\u00e9": 1, "cafe\u0301": 2}
+    )
+    with pytest.raises(ExperimentContractError) as exc_collision:
+        _compute_scorecard_digest(
+            schema_version=default_scorecard.schema_version,
+            items=collision_items,
+        )
+    assert exc_collision.value.reason == "jcs_nfc_key_collision"
