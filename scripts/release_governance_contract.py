@@ -52,17 +52,22 @@ GATE_ID_M4 = "M4/Gate 1"
 GATE_ID_AACA = "aaca_algorithmic_competence"
 GATE_ID_POL_G1 = "POL-G1"
 POL_G1_GATE_CODE = "pol_g1_power_concentration"
+GATE_ID_POL_G3 = "POL-G3"
+GATE_POL_G3 = "POL-G3"
+POL_G3_GATE_CODE = GATE_POL_G3
 RELEASE_GATE_ID_BY_CODE: dict[str, str] = {
     "M1": GATE_ID_M1,
     "M4": GATE_ID_M4,
     "aaca_algorithmic_competence": GATE_ID_AACA,
     POL_G1_GATE_CODE: GATE_ID_POL_G1,
+    GATE_POL_G3: GATE_ID_POL_G3,
 }
 ALLOWED_TCB_GATE_IDS: tuple[str, ...] = (
     GATE_ID_M1,
     GATE_ID_M4,
     GATE_ID_AACA,
     GATE_ID_POL_G1,
+    GATE_ID_POL_G3,
 )
 
 SCHEMA_POL_G1 = "arkhe-evidence-political-economy-concentration/v1"
@@ -325,6 +330,86 @@ EVIDENCE_POL_G2_DIMENSION_INVALID = "EVIDENCE_POL_G2_DIMENSION_INVALID"
 EVIDENCE_POL_G2_DIMENSION_FAILED = "EVIDENCE_POL_G2_DIMENSION_FAILED"
 EVIDENCE_POL_G2_TAU_INVALID = "EVIDENCE_POL_G2_TAU_INVALID"
 
+SCHEMA_POL_G3 = "arkhe-evidence-political-economy-pol-g3/v1"
+POL_G3_EVIDENCE_SCHEMA_REL = "schemas/release-evidence/political-economy-pol-g3.v1.schema.json"
+POL_G3_MIN_COHORT_SIZE = 20
+POL_G3_RESIDUAL_CLAIMS_TOTAL_BPS = 10_000
+POL_G3_REQUIRED_ASSET_CLASSES: tuple[str, ...] = ("model", "compute", "data")
+POL_G3_ALLOWED_VERDICTS: frozenset[str] = frozenset({"PASS", "FAIL"})
+POL_G3_ALLOWED_REASON_CODES: frozenset[str] = frozenset(
+    {
+        "OK",
+        "ATROPHY_THRESHOLD_EXCEEDED",
+        "INSUFFICIENT_COHORT",
+        "MISSING_UNASSISTED_PROBE",
+        "INVALID_EXPOSURE_WINDOW",
+        "INVALID_CONFIDENCE_INTERVAL",
+        "INVALID_TASK_DOMAIN",
+    }
+)
+POL_G3_BUNDLE_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "schema",
+        "authority",
+        "gate",
+        "release_tag",
+        "commit_sha",
+        "ci_run_id",
+        "synthetic",
+        "human_skill_atrophy",
+        "residual_claims",
+        "executed_at_utc",
+        "trusted_base_manifest",
+        "signature",
+    }
+)
+POL_G3_ATROPHY_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "gate_id",
+        "task_domain",
+        "cohort_size",
+        "exposure_window_days",
+        "baseline_unassisted_score",
+        "post_exposure_unassisted_score",
+        "delta_bps",
+        "confidence_interval_bps",
+        "max_allowed_regression_bps",
+        "verdict",
+        "reason_code",
+        "audit_digest",
+    }
+)
+POL_G3_CI_ALLOWED_KEYS: frozenset[str] = frozenset({"lower_bps", "upper_bps", "confidence_level"})
+POL_G3_RESIDUAL_CLAIMS_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {"model", "compute", "data", "total_control_share_bps", "audit_digest"}
+)
+POL_G3_RESIDUAL_HOLDER_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {"holder_id", "jurisdiction", "legal_basis", "control_share_bps"}
+)
+EVIDENCE_POL_G3_UNEXPECTED_PROPERTIES = "EVIDENCE_POL_G3_UNEXPECTED_PROPERTIES"
+EVIDENCE_POL_G3_ATROPHY_MISSING = "EVIDENCE_POL_G3_ATROPHY_MISSING"
+EVIDENCE_POL_G3_ATROPHY_INVALID = "EVIDENCE_POL_G3_ATROPHY_INVALID"
+EVIDENCE_POL_G3_ATROPHY_FAILED = "EVIDENCE_POL_G3_ATROPHY_FAILED"
+EVIDENCE_POL_G3_COHORT_INSUFFICIENT = "EVIDENCE_POL_G3_COHORT_INSUFFICIENT"
+EVIDENCE_POL_G3_RESIDUAL_CLAIMS_MISSING = "EVIDENCE_POL_G3_RESIDUAL_CLAIMS_MISSING"
+EVIDENCE_POL_G3_RESIDUAL_CLAIMS_INVALID = "EVIDENCE_POL_G3_RESIDUAL_CLAIMS_INVALID"
+EVIDENCE_POL_G3_RESIDUAL_CLAIMS_SUM_MISMATCH = "EVIDENCE_POL_G3_RESIDUAL_CLAIMS_SUM_MISMATCH"
+
+ALL_LEDGER_GATES: tuple[str, ...] = (
+    "M1",
+    "M4",
+    "salesforce_crm_bridge",
+    "windows_signed_release",
+    "podman_runtime_containment",
+    "onprem_production_profile",
+    "acal_epistemic_qualification",
+    "aaca_algorithmic_competence",
+    "onprem_staging_rehearsal",
+    POL_G1_GATE_CODE,
+    GATE_POL_G2,
+    GATE_POL_G3,
+)
+
 TAU_CLASSIFICATIONS: tuple[str, ...] = (
     "CONFIRMADO",
     "DERIVADO",
@@ -565,6 +650,17 @@ def load_pol_g1_schema(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
     data = json.loads(schema_path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"Schema POL-G1 deve ser objeto JSON: {schema_path}")
+    return data
+
+
+def load_pol_g3_schema(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
+    """Carrega `schemas/release-evidence/political-economy-pol-g3.v1.schema.json`."""
+    schema_path = root / POL_G3_EVIDENCE_SCHEMA_REL
+    if not schema_path.is_file():
+        raise FileNotFoundError(f"Schema POL-G3 não encontrado: {schema_path}")
+    data = json.loads(schema_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"Schema POL-G3 deve ser objeto JSON: {schema_path}")
     return data
 
 
