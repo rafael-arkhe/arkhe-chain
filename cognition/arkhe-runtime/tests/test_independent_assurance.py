@@ -3821,3 +3821,226 @@ def test_patchwork_aaca_binding_rejects_missing_mechanism_removed_and_manual_epi
     assert promoted.items["F3"].aaca_evidence == (valid_aaca_ref,)
     assert promoted.items["C2"].level == 0
     assert promoted.global_agi_validated is False
+
+
+def test_patchwork_aaca_level3_rejects_hypothesis_epistemic_state():
+    """Consumidor Patchwork/AACA: Nível >= 3 rejeita fail-closed derived_epistemic_state == HYPOTHESIS."""
+    from pathlib import Path
+
+    from arkhe_runtime.aaca_algorithm_card import build_canonical_competence_graph
+    from arkhe_runtime.aaca_gates import (
+        AacaEpistemicState,
+        AacaGateId,
+        AacaGateVerdict,
+        CalibrationEvidence,
+        GateEvidenceBundle,
+        sign_gate_evidence,
+    )
+    from arkhe_runtime.experiment_contract import DependencyGraph
+    from arkhe_runtime.patchwork_audit import (
+        AACA_BOUND_PATCHWORK_ITEMS,
+        AACA_MIN_EPISTEMIC_STATE_BY_LEVEL,
+        REASON_AACA_EPISTEMIC_FLOOR_VIOLATION,
+        PatchworkAuditError,
+        PatchworkItemAssessment,
+        PatchworkScorecardV2,
+        _build_default_aaca_evidence_ref,
+        build_aaca_patchwork_evidence_ref,
+        build_default_patchwork_scorecard_v2,
+        verify_aaca_patchwork_evidence_ref,
+        verify_patchwork_scorecard_gate,
+    )
+
+    repo_root = Path(__file__).resolve().parents[3]
+    scorecard = build_default_patchwork_scorecard_v2(repo_root=repo_root)
+    assert REASON_AACA_EPISTEMIC_FLOOR_VIOLATION == "aaca_level3_requires_non_hypothesis_epistemic_state"
+    assert AacaEpistemicState.HYPOTHESIS.value not in AACA_MIN_EPISTEMIC_STATE_BY_LEVEL[3]
+    assert AacaEpistemicState.HYPOTHESIS.value not in AACA_MIN_EPISTEMIC_STATE_BY_LEVEL[4]
+    assert AacaEpistemicState.FORMALLY_VERIFIED.value in AACA_MIN_EPISTEMIC_STATE_BY_LEVEL[4]
+
+    # 1. Evidência AACA derivada em HYPOTHESIS (bundle vazio sem assinatura confiável).
+    graph = build_canonical_competence_graph()
+    card_a12 = graph.card_by_id("A12")
+    dep_graph = DependencyGraph(
+        model_digest=_hex64("a"),
+        code_digest=_hex64("b"),
+        prompt_config_digest=_hex64("c"),
+        dataset_seed_digest=_hex64("d"),
+        environment_digest=_hex64("e"),
+        evaluator_digest=_hex64("f"),
+    )
+    empty_bundle = GateEvidenceBundle(
+        algorithm_id="A12",
+        dependency_graph=dep_graph,
+    )
+    empty_registry = EvaluatorKeyRegistry(trusted_pubkeys=[])
+    hypothesis_ref = build_aaca_patchwork_evidence_ref(
+        card=card_a12,
+        evidence_bundle=empty_bundle,
+        key_registry=empty_registry,
+        now=NOW,
+        item_id="D4",
+    )
+    assert hypothesis_ref.derived_epistemic_state == AacaEpistemicState.HYPOTHESIS.value
+
+    # 2. Construir PatchworkItemAssessment(item_id="D4", level=3, ...) com HYPOTHESIS falha fechado.
+    with pytest.raises(PatchworkAuditError) as exc_direct_l3:
+        PatchworkItemAssessment(
+            item_id="D4",
+            level=3,
+            evidence=scorecard.items["D4"].evidence,
+            aaca_evidence=(hypothesis_ref,),
+        )
+    assert exc_direct_l3.value.reason == REASON_AACA_EPISTEMIC_FLOOR_VIOLATION
+    assert exc_direct_l3.value.item_id == "D4"
+
+    # 3. promote_item("D4", 3, ...) com HYPOTHESIS também falha fechado.
+    with pytest.raises(PatchworkAuditError) as exc_promote_l3:
+        scorecard.promote_item(
+            "D4",
+            3,
+            evidence=scorecard.items["D4"].evidence,
+            aaca_evidence=(hypothesis_ref,),
+            repo_root=repo_root,
+        )
+    assert exc_promote_l3.value.reason == REASON_AACA_EPISTEMIC_FLOOR_VIOLATION
+    assert exc_promote_l3.value.item_id == "D4"
+
+    # 4. verify_aaca_patchwork_evidence_ref(..., level=3) rejeita HYPOTHESIS fail-closed.
+    with pytest.raises(PatchworkAuditError) as exc_verify_ref:
+        verify_aaca_patchwork_evidence_ref(
+            hypothesis_ref,
+            card=card_a12,
+            evidence_bundle=empty_bundle,
+            key_registry=empty_registry,
+            now=NOW,
+            item_id="D4",
+            level=3,
+        )
+    assert exc_verify_ref.value.reason == REASON_AACA_EPISTEMIC_FLOOR_VIOLATION
+    assert exc_verify_ref.value.item_id == "D4"
+
+    # 5. verify_patchwork_scorecard_gate() rejeita fail-closed mesmo se __post_init__ for contornado.
+    bypassed_d4 = PatchworkItemAssessment(
+        item_id="D4",
+        level=2,
+        evidence=scorecard.items["D4"].evidence,
+        aaca_evidence=(hypothesis_ref,),
+    )
+    object.__setattr__(bypassed_d4, "level", 3)
+    tampered_items = dict(scorecard.items)
+    tampered_items["D4"] = bypassed_d4
+    tampered_scorecard = PatchworkScorecardV2(items=tampered_items, global_agi_validated=False)
+    with pytest.raises(PatchworkAuditError) as exc_gate_l3:
+        verify_patchwork_scorecard_gate(repo_root, scorecard=tampered_scorecard)
+    assert exc_gate_l3.value.reason == REASON_AACA_EPISTEMIC_FLOOR_VIOLATION
+    assert exc_gate_l3.value.item_id == "D4"
+
+    # 6. _build_default_aaca_evidence_ref(..., level=3) sem artefatos reais falha fechado.
+    with pytest.raises(PatchworkAuditError) as exc_default_l3:
+        _build_default_aaca_evidence_ref(
+            item_id="D4",
+            card=card_a12,
+            evidence_refs=scorecard.items["D4"].evidence,
+            level=3,
+        )
+    assert exc_default_l3.value.reason == REASON_AACA_EPISTEMIC_FLOOR_VIOLATION
+    assert exc_default_l3.value.item_id == "D4"
+
+    # 7. Artefatos reais assinados (CALIBRATED_UNDER_SHIFT) aprovam Nível 3, mas ainda não Nível 4.
+    eval_priv, eval_pub = generate_evaluator_keypair()
+    key_registry = EvaluatorKeyRegistry(trusted_pubkeys=[eval_pub])
+    dep_root = dep_graph.root_digest()
+    signed_ag5 = sign_gate_evidence(
+        evidence_id="ev-patchwork-d4-ag5",
+        algorithm_id="A12",
+        gate_id=AacaGateId.A_G5,
+        outcome=AacaGateVerdict.PASS,
+        dependency_root_digest=dep_root,
+        artifact_digest=_hex64("4"),
+        metrics={"ece": 0.03, "conformal_coverage": 0.94},
+        evaluated_at=NOW - 100,
+        expires_at=NOW + 3600,
+        evaluator_id="eval-aaca-d4",
+        executor_id="exec-aaca-d4",
+        evaluator_private_key_hex=eval_priv,
+    )
+    calibration = CalibrationEvidence(
+        ece=0.03,
+        max_ece=0.05,
+        conformal_coverage=0.94,
+        min_conformal_coverage=0.90,
+        under_shift=True,
+        dependency_root_digest=dep_root,
+        artifact_digest=_hex64("5"),
+    )
+    calibrated_bundle = GateEvidenceBundle(
+        algorithm_id="A12",
+        dependency_graph=dep_graph,
+        gate_evidences={AacaGateId.A_G5: signed_ag5},
+        calibration=calibration,
+    )
+    calibrated_ref = _build_default_aaca_evidence_ref(
+        item_id="D4",
+        card=card_a12,
+        evidence_refs=scorecard.items["D4"].evidence,
+        level=3,
+        evidence_bundle=calibrated_bundle,
+        key_registry=key_registry,
+        now=NOW,
+        required_gates=(AacaGateId.A_G5,),
+    )
+    assert calibrated_ref.derived_epistemic_state == AacaEpistemicState.CALIBRATED_UNDER_SHIFT.value
+
+    verified_l3 = verify_aaca_patchwork_evidence_ref(
+        calibrated_ref,
+        card=card_a12,
+        evidence_bundle=calibrated_bundle,
+        key_registry=key_registry,
+        now=NOW,
+        required_gates=(AacaGateId.A_G5,),
+        item_id="D4",
+        level=3,
+    )
+    assert verified_l3.epistemic_state is AacaEpistemicState.CALIBRATED_UNDER_SHIFT
+
+    promoted_d4 = scorecard.promote_item(
+        "D4",
+        3,
+        evidence=scorecard.items["D4"].evidence,
+        aaca_evidence=(calibrated_ref,),
+        notes="D4 promovido ao Nível 3 com calibração sob shift verificada.",
+        repo_root=repo_root,
+    )
+    verified_scorecard = verify_patchwork_scorecard_gate(repo_root, scorecard=promoted_d4)
+    assert verified_scorecard.items["D4"].level == 3
+    for bound_item in sorted(AACA_BOUND_PATCHWORK_ITEMS):
+        if verified_scorecard.items[bound_item].level >= 3:
+            assert all(
+                ref.derived_epistemic_state != AacaEpistemicState.HYPOTHESIS.value
+                for ref in verified_scorecard.items[bound_item].aaca_evidence
+            )
+
+    # Nível 4 exige FORMALLY_VERIFIED ou PRODUCTION_CONTAINED; CALIBRATED_UNDER_SHIFT falha fechado.
+    with pytest.raises(PatchworkAuditError) as exc_l4_floor:
+        PatchworkItemAssessment(
+            item_id="D4",
+            level=4,
+            evidence=scorecard.items["D4"].evidence,
+            aaca_evidence=(calibrated_ref,),
+        )
+    assert exc_l4_floor.value.reason == REASON_AACA_EPISTEMIC_FLOOR_VIOLATION
+    assert exc_l4_floor.value.item_id == "D4"
+
+    formally_verified_ref = replace(
+        calibrated_ref,
+        derived_epistemic_state=AacaEpistemicState.FORMALLY_VERIFIED.value,
+    )
+    l4_assessment = PatchworkItemAssessment(
+        item_id="D4",
+        level=4,
+        evidence=scorecard.items["D4"].evidence,
+        aaca_evidence=(formally_verified_ref,),
+    )
+    assert l4_assessment.level == 4
+

@@ -139,6 +139,27 @@ _DEFAULT_AACA_DERIVATION_TIMESTAMP: int = 1_766_188_800
 _VALID_AACA_EPISTEMIC_STATES: frozenset[str] = frozenset(
     state.value for state in AacaEpistemicState
 )
+REASON_AACA_EPISTEMIC_FLOOR_VIOLATION: str = (
+    "aaca_level3_requires_non_hypothesis_epistemic_state"
+)
+AACA_MIN_EPISTEMIC_STATE_BY_LEVEL: Mapping[int, frozenset[str]] = MappingProxyType(
+    {
+        3: frozenset(
+            {
+                AacaEpistemicState.EMPIRICALLY_TESTED.value,
+                AacaEpistemicState.CALIBRATED_UNDER_SHIFT.value,
+                AacaEpistemicState.FORMALLY_VERIFIED.value,
+                AacaEpistemicState.PRODUCTION_CONTAINED.value,
+            }
+        ),
+        4: frozenset(
+            {
+                AacaEpistemicState.FORMALLY_VERIFIED.value,
+                AacaEpistemicState.PRODUCTION_CONTAINED.value,
+            }
+        ),
+    }
+)
 SUPPORTED_EXECUTABLE_EVIDENCE_SUFFIXES: tuple[str, ...] = (".py", ".rs", ".t.sol")
 MAX_INTERNAL_EVIDENCE_LEVEL: int = 3
 _TEST_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
