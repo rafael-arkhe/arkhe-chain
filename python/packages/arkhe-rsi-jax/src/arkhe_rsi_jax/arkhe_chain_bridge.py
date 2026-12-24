@@ -258,6 +258,17 @@ def _maybe_hex64(value: Any) -> str | None:
     return None
 
 
+def _validate_finite_telemetry(
+    telemetry: Mapping[str, Any],
+) -> tuple[float, float, float, float]:
+    """Contrato fail-closed para validar finitude das 4 métricas canônicas de telemetria.
+
+    Deve rejeitar booleanos, valores não numéricos e não finitos (``NaN``/``Inf``/``-Inf``)
+    levantando ``ValueError`` antes de construir o payload canônico ou classificar ações.
+    """
+    raise NotImplementedError("contrato _validate_finite_telemetry pendente de implementação")
+
+
 def propose_from_telemetry(
     telemetry: Mapping[str, Any],
     *,

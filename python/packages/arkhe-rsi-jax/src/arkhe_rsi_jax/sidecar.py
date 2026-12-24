@@ -27,6 +27,7 @@ import socket
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -167,6 +168,22 @@ def current_rss_bytes() -> int:
 def _fallback_hex64(domain: bytes, payload: bytes) -> str:
     """Hash determinístico de 64 chars hex usado apenas quando o módulo ``blake3`` está ausente."""
     return hashlib.blake2b(domain + payload, digest_size=32).hexdigest()
+
+
+def _reject_json_constant(constant: str) -> Any:
+    """Contrato fail-closed para rejeitar constantes JSON não padrão (NaN/Infinity/-Infinity)."""
+    raise NotImplementedError("contrato _reject_json_constant pendente de implementação")
+
+
+def _validate_finite_telemetry(
+    telemetry: Mapping[str, Any],
+) -> tuple[float, float, float, float]:
+    """Contrato fail-closed para validar finitude das 4 métricas de telemetria do sidecar.
+
+    Deve rejeitar booleanos, valores não numéricos e não finitos (``NaN``/``Inf``/``-Inf``)
+    levantando ``ValueError`` antes de computar saturação ou serializar o cenário.
+    """
+    raise NotImplementedError("contrato _validate_finite_telemetry pendente de implementação")
 
 
 class ResidentJaxCognitionEngine:
