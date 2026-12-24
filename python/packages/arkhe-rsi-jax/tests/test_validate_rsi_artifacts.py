@@ -269,3 +269,90 @@ def test_required_meta_keys_replaced_by_rsi_replication_manifest() -> None:
     assert not hasattr(validator, "REQUIRED_META_KEYS")
     assert hasattr(validator, "RsiReplicationManifest")
     assert hasattr(validator, "validate_replication_manifest")
+
+
+@pytest.mark.fast
+def test_ci_stress_workflow_enforces_neural_stability_and_acal_implies_conformal_shift(
+    tmp_path: Path,
+) -> None:
+    """Falha imediatamente se o CI omitir --require-neural-stability ou se require_acal_calibration nao exigir conformal_shift."""
+    from arkhe_rsi_jax import dream_rsi_eval, rsi_evidence
+
+    repo_root = Path(__file__).resolve().parents[4]
+    workflow_path = repo_root / ".github" / "workflows" / "python-monorepo-ci.yml"
+    assert workflow_path.is_file(), f"Workflow ausente: {workflow_path}"
+
+    workflow_text = workflow_path.read_text(encoding="utf-8")
+    job_marker = "  rsi-jax-stress-artifacts:"
+    assert job_marker in workflow_text, "Job 'rsi-jax-stress-artifacts' ausente no workflow"
+    job_section = workflow_text.split(job_marker, maxsplit=1)[1]
+
+    step_marker = "- name: Validate ablation artifacts and generate SHA-256 manifest"
+    assert step_marker in job_section, (
+        "Step 'Validate ablation artifacts and generate SHA-256 manifest' ausente em rsi-jax-stress-artifacts"
+    )
+    step_section = job_section.split(step_marker, maxsplit=1)[1].split(
+        "\n      - name:", maxsplit=1
+    )[0]
+    assert "--require-neural-stability" in step_section, (
+        "Step de validacao em rsi-jax-stress-artifacts deve passar --require-neural-stability (fail-closed A19-A22)"
+    )
+
+    # Verifica acoplamento fail-closed: require_acal_calibration=True exige conformal_shift
+    privkey_hex = "44" * 32
+    pubkey_hex = rsi_evidence.bip340_pubkey_from_seckey(privkey_hex)
+    res = dream_rsi_eval.run_dream_rsi_evaluation(
+        seed=42,
+        dim=8,
+        out_dim=2,
+        base_steps=4,
+        adapt_steps=3,
+        dream_steps=2,
+        nostr_private_key_hex=privkey_hex,
+        created_at=1770000950,
+        max_ece_regression_bps=10_000,
+    )
+
+    ext_without_conformal = copy.deepcopy(res["extensions"])
+    assert "acal_calibration" in ext_without_conformal
+    ext_without_conformal["acal_calibration"].pop("conformal_shift", None)
+    assert "conformal_shift" not in ext_without_conformal["acal_calibration"]
+
+    new_ext_digest = rsi_evidence.compute_extensions_digest(ext_without_conformal)
+    bundle = copy.deepcopy(res["evidence_bundle"])
+    content = rsi_evidence.parse_nostr_content(bundle["nostr_event"])
+    tags = [t for t in bundle["nostr_event"]["tags"] if not (t and t[0] == "ext_digest")]
+    tags.append(["ext_digest", new_ext_digest])
+    bundle["nostr_event"] = rsi_evidence.sign_nostr_event(
+        content,
+        privkey_hex,
+        created_at=bundle["nostr_event"]["created_at"],
+        kind=bundle["nostr_event"]["kind"],
+        tags=tags,
+        aux_rand=b"\x07" * 32,
+    )
+
+    artifact_dir = tmp_path / "acal_without_conformal"
+    ev_path = artifact_dir / "evidence" / "dream_rsi.json"
+    ext_path = rsi_evidence.default_extensions_path(ev_path)
+    rsi_evidence.write_evidence_bundle(ev_path, bundle)
+    rsi_evidence.write_extensions_attachment(ext_path, ext_without_conformal)
+
+    with pytest.raises(
+        validator.ArtifactValidationError,
+        match="REJECTED_COVERAGE_EROSION",
+    ):
+        validator.validate_artifact_bundle(
+            artifact_dir,
+            require_checkpoints=False,
+            require_evidence=False,
+            require_ablation=False,
+            require_acal_calibration=True,
+            trusted_pubkeys=[pubkey_hex],
+            replication_manifest={
+                "initial_model_sha256": "1" * 64,
+                "harness_sha256": "2" * 64,
+                "seeds": [42],
+                "compute_cost": {"estimated_flops": 1.0e6, "wall_clock_seconds": 0.5},
+            },
+        )

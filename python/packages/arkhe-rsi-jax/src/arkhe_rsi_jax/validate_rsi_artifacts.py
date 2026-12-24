@@ -1506,7 +1506,12 @@ def validate_artifact_bundle(
     min_seeds: int = 10,
     replication_manifest: RsiReplicationManifest | Mapping[str, Any] | Path | None = None,
 ) -> dict[str, Any]:
-    """Valida todos os artefatos presentes em ``artifact_dir`` e retorna resumo estruturado."""
+    """Valida todos os artefatos presentes em ``artifact_dir`` e retorna resumo estruturado.
+
+    Contrato fail-closed: ``require_acal_calibration=True`` implica obrigatoriamente
+    ``require_conformal_shift=True``, rejeitando com ``REJECTED_COVERAGE_EROSION``
+    quando ``conformal_shift`` está ausente ou apresenta erosão de cobertura.
+    """
     if not artifact_dir.is_dir():
         raise ArtifactValidationError(f"Diretorio de artefatos inexistente: {artifact_dir}")
 
@@ -1974,7 +1979,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "Exige blocos acal_calibration e acal_ipc_calibration (acal-ipc/v2) "
-            "validados e consistentes em cada anexo rsi_extensions.v1."
+            "validados e consistentes em cada anexo rsi_extensions.v1; implica "
+            "obrigatoriamente validação fail-closed de conformal_shift "
+            "(REJECTED_COVERAGE_EROSION)."
         ),
     )
     parser.add_argument(
