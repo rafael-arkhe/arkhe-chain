@@ -73,12 +73,14 @@ pub fn validate_service_url_with_loopback(
     endpoint: &str,
     allow_loopback_http: bool,
 ) -> Result<(), String> {
-    let trimmed = endpoint.trim();
-    if trimmed.is_empty() {
-        return Err("external endpoint URL must not be empty".into());
+    if endpoint.is_empty()
+        || endpoint.trim() != endpoint
+        || endpoint.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err("external endpoint URL must not be empty or contain control chars".into());
     }
     let parsed =
-        reqwest::Url::parse(trimmed).map_err(|e| format!("invalid external endpoint URL: {e}"))?;
+        reqwest::Url::parse(endpoint).map_err(|e| format!("invalid external endpoint URL: {e}"))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("external endpoint URL must not embed credentials (userinfo)".into());
     }
@@ -89,6 +91,9 @@ pub fn validate_service_url_with_loopback(
     let host = parsed
         .host_str()
         .ok_or_else(|| "external endpoint URL missing host".to_string())?;
+    if host.trim_end_matches('.').is_empty() {
+        return Err("external endpoint URL missing host".into());
+    }
     if is_forbidden_link_local_or_metadata_host(host) {
         return Err("external endpoint URL targets forbidden link-local or metadata host".into());
     }
@@ -176,6 +181,10 @@ mod tests {
             "https://[::ffff:169.254.169.254]/api",
             "https://metadata.google.internal/computeMetadata/v1/",
             "https://user:pass@example.com/api",
+            "https://",
+            "https://./api",
+            "https://example.com/api\r\nX-Injected: 1",
+            " https://example.com/api",
         ] {
             assert!(
                 validate_service_url(forbidden).is_err(),

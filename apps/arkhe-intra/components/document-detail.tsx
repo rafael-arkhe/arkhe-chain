@@ -13,6 +13,7 @@ import {
   CreditCard,
   History,
   AlertTriangle,
+  RotateCcw,
 } from 'lucide-react';
 import { api, ApiError, readValidatedPemFile, resetFormFileInput, signLocally } from '@/lib/client';
 import {
@@ -135,7 +136,37 @@ export function DocumentDetail({ id, receipt = false }: { id: string; receipt?: 
   }
 
   if (doc.isPending) return <LoadingCards />;
-  if (!doc.data) return <Notice error>{doc.error?.message || 'Documento não encontrado.'}</Notice>;
+  if (!doc.data) {
+    return (
+      <Notice error>
+        <div
+          style={{
+            display: 'flex',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 12,
+          }}
+        >
+          <span>{doc.error?.message || 'Documento não encontrado.'}</span>
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+            <Link className="button secondary" href="/documentos">
+              Voltar para documentos
+            </Link>
+            <button
+              type="button"
+              className="button secondary"
+              disabled={doc.isFetching}
+              onClick={() => void doc.refetch()}
+            >
+              <RotateCcw size={16} aria-hidden="true" />
+              Tentar novamente
+            </button>
+          </div>
+        </div>
+      </Notice>
+    );
+  }
 
   const d = doc.data;
   const u = user.data;
