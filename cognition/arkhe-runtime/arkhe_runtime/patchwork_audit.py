@@ -46,6 +46,10 @@ from arkhe_runtime.aaca_gates import (
     GateEvidenceBundle,
     derive_epistemic_state,
 )
+from arkhe_runtime.cost_model import (
+    D02ExperimentManifest,
+    D02VerificationResult,
+)
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
 from arkhe_runtime.experiment_contract import DependencyGraph, sha256_jcs_canonical
 from arkhe_runtime.independent_assurance import (
@@ -2061,11 +2065,21 @@ def _validate_canonical_taxonomy() -> None:
                 )
 
 
+def verify_d02_thermodynamic_efficiency_evidence(
+    evidence: D02ExperimentManifest | Mapping[str, Any],
+) -> D02VerificationResult:
+    """Consumidor fail-closed de auditoria para evidência termodinâmica D02 (`AACA-D02-EXP-001`)."""
+    raise NotImplementedError(
+        "Consumidor D02 em patchwork_audit pendente de implementação no Commit 2"
+    )
+
+
 def verify_patchwork_scorecard_gate(
     repo_root: Path,
     *,
     scorecard: PatchworkScorecardV2 | None = None,
     execution_receipts: Sequence[ExecutionEvidenceReceipt] | None = None,
+    d02_evidence: D02ExperimentManifest | Mapping[str, Any] | None = None,
 ) -> PatchworkScorecardV2:
     """Portão fail-closed da taxonomia canônica, recibos de execução SHA-256 e scorecard Patchwork AGI v2.0."""
     _validate_canonical_taxonomy()
