@@ -11,6 +11,7 @@ import {
   type ApiKeyFilterState,
   type ApiKeyStatusFilter,
 } from '@/lib/api-keys-client.mjs';
+import type { ApiKeySecretSyncStatus, SecretProviderHealth } from '@/lib/types';
 import { Empty, LoadingCards, Notice, SearchFilterField } from '@/components/ui';
 import { SlideOverDialog } from '@/components/slide-over-dialog';
 
@@ -35,6 +36,7 @@ type RevealBanner = {
   name: string;
   seat: string;
   secret: string;
+  secretSync?: ApiKeySecretSyncStatus;
 };
 
 type PendingKeyAction = {
@@ -92,7 +94,7 @@ export function ApiKeysTab() {
   const client = useQueryClient();
   const keysQuery = useQuery({
     queryKey: ['api-keys'],
-    queryFn: () => api<{ keys: ApiKeyItem[] }>('credentials/api-keys'),
+    queryFn: () => api<{ keys: ApiKeyItem[]; secretProvider?: SecretProviderHealth }>('credentials/api-keys'),
   });
 
   const [showCreate, setShowCreate] = useState(false);
@@ -146,6 +148,7 @@ export function ApiKeysTab() {
   });
 
   const keys = keysQuery.data?.keys ?? [];
+  const secretProvider = keysQuery.data?.secretProvider;
   const filteredKeys = useMemo(() => filterApiKeys(keys, filters), [keys, filters]);
 
   function clearFilters() {
@@ -201,12 +204,13 @@ export function ApiKeysTab() {
       if (expiresInDays !== 'never') {
         payload.expiresInDays = Number(expiresInDays);
       }
-      const created = await api<{ key: ApiKeyItem; secret: string }>('credentials/api-keys', payload);
+      const created = await api<{ key: ApiKeyItem; secret: string; secretSync?: ApiKeySecretSyncStatus }>('credentials/api-keys', payload);
       setReveal({
         action: 'created',
         name: created.key.name,
         seat: created.key.seat,
         secret: created.secret,
+        secretSync: created.secretSync,
       });
       setSecretVisible(false);
       secretCopy.reset();
@@ -226,7 +230,7 @@ export function ApiKeysTab() {
     setBusy(true);
     setActionError('');
     try {
-      const rotated = await api<{ key: ApiKeyItem; secret: string }>(
+      const rotated = await api<{ key: ApiKeyItem; secret: string; secretSync?: ApiKeySecretSyncStatus }>(
         `credentials/api-keys/${item.id}/rotate`,
         { graceSeconds },
       );
@@ -235,6 +239,7 @@ export function ApiKeysTab() {
         name: rotated.key.name,
         seat: rotated.key.seat,
         secret: rotated.secret,
+        secretSync: rotated.secretSync,
       });
       setSecretVisible(false);
       secretCopy.reset();
@@ -314,7 +319,12 @@ export function ApiKeysTab() {
                 {reveal.action === 'created' ? 'Chave criada: ' : 'Chave rotacionada: '}
                 {reveal.name}
               </h2>
-              <p>Copie este segredo agora. Ele não será exibido novamente.</p>
+              <p>
+                Copie este segredo agora. Ele não será exibido novamente.
+                {reveal.secretSync?.synced
+                  ? ` Sincronizada no cofre Infisical (${reveal.secretSync.secretPath ?? '/arkhe/api-keys'}).`
+                  : ''}
+              </p>
             </div>
           </div>
           <div className="api-key-reveal-controls">
@@ -499,7 +509,18 @@ export function ApiKeysTab() {
 
       <section className="panel api-keys-card">
         <div className="api-keys-card-header">
-          <h2>Chaves de API do tenant</h2>
+          <div>
+            <h2>Chaves de API do tenant</h2>
+            {secretProvider ? (
+              <p className="api-key-col-muted" style={{ margin: '4px 0 0', fontSize: '12px' }}>
+                {secretProvider.provider === 'infisical' && secretProvider.enabled
+                  ? secretProvider.ready
+                    ? `Cofre Infisical ativo (${secretProvider.environment ?? 'produção'} · ${secretProvider.secretPath ?? '/arkhe/api-keys'})`
+                    : 'Cofre Infisical configurado em modo fail-closed (verifique as credenciais no servidor)'
+                  : 'Armazenamento local por hash SHA-256 (Infisical não habilitado)'}
+              </p>
+            ) : null}
+          </div>
           <button
             ref={newKeyButtonRef}
             type="button"

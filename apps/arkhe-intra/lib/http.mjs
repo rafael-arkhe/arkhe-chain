@@ -19,7 +19,13 @@ import { evaluationOverview, readEvaluation, createStudy, createCycle, replayBas
 import { roleplayOverview, roleplayMetricsReport, roleplayChainStatus, roleplayEligibilityCheck, roleplayManifestChallenge, registerSignedScenarioManifest, evaluateRoleplayN1, verifyRoleplayReceipt, MAX_ROLEPLAY_BODY_BYTES } from './roleplay-n1.mjs';
 import { createInvitation, revokeInvitation as revokeCredentialInvitation, inspectInvitation, requestCredential, credentialOverview, approvalChallenge, approveCredential, rejectCredential, exportTrust, keyFingerprint } from './credentials.mjs';
 import { listTeamMembers, listTeamInvitations, createBatchInvitations, revokeInvitation, roleChangeChallenge, executeRoleChange } from './team.mjs';
-import { listApiKeys, createApiKey, rotateApiKey, revokeApiKey } from './api-keys.mjs';
+import {
+  listApiKeys,
+  createApiKeyWithSecretSync,
+  rotateApiKeyWithSecretSync,
+  revokeApiKeyWithSecretSync,
+  getApiKeySecretProviderStatus,
+} from './api-keys.mjs';
 import { apiTokensConfig, listCallerTokens, mintApiToken, revokeApiToken } from './api-tokens.mjs';
 import { createAuditExportJob, listAuditExportJobs, getAuditExportJob, signAuditExportJob, retryAuditExportJob, readAuditExportDownload } from './audit-exports.mjs';
 export const origin = () => process.env.ARKHE_INTRA_ORIGIN || 'http://127.0.0.1:3003';
@@ -302,11 +308,19 @@ async function dispatch(request, segments = []) {
     if (path === 'credentials/tokens/revoke' && method === 'POST') return json(await revokeApiToken(user, await body(request)));
     if (segments[0] === 'credentials' && segments[1] === 'api-keys') {
       demand(user.role === 'owner', 403, 'Chaves de API exigem governança.');
-      if (segments.length === 2 && method === 'GET') return json({ keys: listApiKeys(user) });
-      if (segments.length === 2 && method === 'POST') return json(createApiKey(user, await body(request)), 201);
+      if (segments.length === 2 && method === 'GET') {
+        return json({ keys: listApiKeys(user), secretProvider: getApiKeySecretProviderStatus() });
+      }
+      if (segments.length === 2 && method === 'POST') {
+        return json(await createApiKeyWithSecretSync(user, await body(request)), 201);
+      }
       if (/^[a-f0-9-]{36}$/.test(segments[2] || '')) {
-        if (segments.length === 4 && segments[3] === 'rotate' && method === 'POST') return json(rotateApiKey(user, segments[2], request.headers.get('content-type')?.startsWith('application/json') ? await body(request) : {}));
-        if (segments.length === 3 && method === 'DELETE') return json(revokeApiKey(user, segments[2]));
+        if (segments.length === 4 && segments[3] === 'rotate' && method === 'POST') {
+          return json(await rotateApiKeyWithSecretSync(user, segments[2], request.headers.get('content-type')?.startsWith('application/json') ? await body(request) : {}));
+        }
+        if (segments.length === 3 && method === 'DELETE') {
+          return json(await revokeApiKeyWithSecretSync(user, segments[2]));
+        }
       }
     }
     if (path === 'team/members' && method === 'GET') return json(listTeamMembers(user, new URL(request.url).searchParams));
