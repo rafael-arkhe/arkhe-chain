@@ -160,11 +160,20 @@ impl HostPaymentExecutor {
         config: HostPaymentChannelConfig,
         receipt_signer: Arc<dyn WerSigner>,
     ) -> Result<Self, String> {
+        Self::new_with_signer_and_loopback(config, receipt_signer, false)
+    }
+
+    /// Construtor com controle explícito de `allow_loopback_http` utilizando o cliente HTTP interno.
+    pub fn new_with_signer_and_loopback(
+        config: HostPaymentChannelConfig,
+        receipt_signer: Arc<dyn WerSigner>,
+        allow_loopback_http: bool,
+    ) -> Result<Self, String> {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
             .build()
             .map_err(|e| format!("failed to build settlement rail HTTP client: {e}"))?;
-        Self::new_with_client_and_signer(config, receipt_signer, client, false)
+        Self::new_with_client_and_signer(config, receipt_signer, client, allow_loopback_http)
     }
 
     /// Constructor accepting a pre-configured `reqwest::Client`, a KMS/HSM

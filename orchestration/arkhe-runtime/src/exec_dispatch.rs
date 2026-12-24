@@ -1346,10 +1346,18 @@ impl HttpExternalProviderClient {
     /// Production constructor: enforces `https://`, non-empty provider IDs, and
     /// bearer tokens of at least 16 bytes.
     pub fn new(config: HttpExternalProviderConfig) -> Result<Self, String> {
+        Self::new_with_loopback(config, false)
+    }
+
+    /// Construtor com controle explícito de `allow_loopback_http` utilizando o cliente HTTP interno.
+    pub fn new_with_loopback(
+        config: HttpExternalProviderConfig,
+        allow_loopback_http: bool,
+    ) -> Result<Self, String> {
         let client = reqwest::Client::builder()
             .build()
             .map_err(|e| format!("failed to build external provider HTTP client: {e}"))?;
-        Self::new_with_client(config, client, false)
+        Self::new_with_client(config, client, allow_loopback_http)
     }
 
     /// Constructor accepting a custom `reqwest::Client` and explicit loopback HTTP
