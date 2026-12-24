@@ -670,6 +670,14 @@ export function auditSecurityHeaders(nextConfig, file = 'next.config.mjs', middl
   const requiredPolicies =
     options.requiredTrustedTypesPolicies ??
     SUPPORTED_APP_PROFILES[DEFAULT_APP_SCOPE].requiredTrustedTypesPolicies;
+  const trustedTypesPhase =
+    options.trustedTypesPhase ??
+    SUPPORTED_APP_PROFILES[DEFAULT_APP_SCOPE].trustedTypesPhase;
+  if (!TRUSTED_TYPES_PHASES.includes(trustedTypesPhase)) {
+    throw new Error(
+      `FAIL_CLOSED: trustedTypesPhase inválido "${String(trustedTypesPhase)}" (suportados: ${TRUSTED_TYPES_PHASES.join(', ')})`,
+    );
+  }
   const extractHeaderValue = (name) => {
     const m = nextConfig.match(new RegExp(`key:\\s*['"]${name}['"][\\s\\S]*?value:\\s*(?:\`([^\`]+)\`|"([^"]+)"|'([^']+)')`));
     return m ? (m[1] ?? m[2] ?? m[3] ?? '') : '';
@@ -715,7 +723,8 @@ export function auditSecurityHeaders(nextConfig, file = 'next.config.mjs', middl
   const hasStrictDynamic = /strict-dynamic/i.test(enforceCsp);
   const hasUnsafeInlineWithNonce = /script-src[^;]*'(?:nonce-|sha256-)[^;]*'unsafe-inline'|script-src[^;]*'unsafe-inline'[^;]*'(?:nonce-|sha256-)/i.test(enforceCsp);
   const hasTrustedTypesEval = /'trusted-types-eval'/i.test(allCsp);
-  const hasTrustedTypesEnforced = /require-trusted-types-for\s+'script'/i.test(enforceCsp);
+  const primaryEnforceCsp = hasMiddlewareCsp ? middlewareEnforceSrc : enforceCsp;
+  const hasTrustedTypesEnforced = /require-trusted-types-for\s+'script'/i.test(primaryEnforceCsp);
   const hasTrustedTypesReportOnly = !hasTrustedTypesEnforced && /require-trusted-types-for\s+'script'/i.test(reportOnlyCsp);
   const hasAllowDuplicates = /trusted-types[^;]*\ballow-duplicates\b/i.test(allCsp);
   const sharedNonce = /script-src[^;]*'nonce-([^']+)'[\s\S]*?style-src[^;]*'nonce-\1'/i.test(enforceCsp);
@@ -735,14 +744,16 @@ export function auditSecurityHeaders(nextConfig, file = 'next.config.mjs', middl
     violations.push({ gate: 'G2', code: 'REJECTED_ALLOW_DUPLICATES', file, match: 'allow-duplicates forbidden in trusted-types directive' });
   }
   if (!hasTrustedTypesEnforced) {
-    violations.push({
-      gate: hasTrustedTypesReportOnly ? 'G10' : 'G2',
-      code: hasTrustedTypesReportOnly ? 'REJECTED_REPORT_ONLY_ONLY' : 'REJECTED_TRUSTED_TYPES_DISABLED',
-      file,
-      match: hasTrustedTypesReportOnly
-        ? "require-trusted-types-for 'script' is Report-Only (not enforced)"
-        : "missing require-trusted-types-for 'script'",
-    });
+    if (!(hasTrustedTypesReportOnly && trustedTypesPhase === 'report-only')) {
+      violations.push({
+        gate: hasTrustedTypesReportOnly ? 'G10' : 'G2',
+        code: hasTrustedTypesReportOnly ? 'REJECTED_REPORT_ONLY_ONLY' : 'REJECTED_TRUSTED_TYPES_DISABLED',
+        file,
+        match: hasTrustedTypesReportOnly
+          ? "require-trusted-types-for 'script' is Report-Only (not enforced)"
+          : "missing require-trusted-types-for 'script'",
+      });
+    }
   }
   if (hasUnsafeInlineWithNonce) {
     violations.push({ gate: 'G4', code: 'REJECTED_CSP_DIRECTIVES', file, match: "'unsafe-inline' coexists with nonce/hash" });
@@ -785,6 +796,7 @@ export function auditSecurityHeaders(nextConfig, file = 'next.config.mjs', middl
     hasTrustedTypesEval,
     hasTrustedTypesEnforced,
     hasTrustedTypesReportOnly,
+    trustedTypesPhase,
     hasAllowDuplicates,
     sharedNonce,
     ttPolicies,
@@ -811,12 +823,9 @@ export function run(options = {}) {
   const reportOnly = options.reportOnly ?? REPORT_ONLY;
   const exitOnFail = options.exitOnFail ?? true;
   const violations = [];
-  const srcFiles = [
-    ...walk(path.join(appRoot, 'app'), ['.ts', '.tsx', '.js', '.mjs']),
-    ...walk(path.join(appRoot, 'components'), ['.ts', '.tsx', '.js', '.mjs']),
-    ...walk(path.join(appRoot, 'lib'), ['.ts', '.tsx', '.js', '.mjs']),
-    ...walk(path.join(appRoot, 'public', 'offline'), ['.ts', '.tsx', '.js', '.mjs']),
-  ].filter(f => !f.endsWith('.d.ts'));
+  const srcFiles = profile.scanDirs
+    .flatMap((dir) => walk(path.join(appRoot, ...dir.split('/')), ['.ts', '.tsx', '.js', '.mjs']))
+    .filter(f => !f.endsWith('.d.ts'));
 
   let sinksMapped = 0;
   let sinksUnknown = 0;
@@ -871,6 +880,7 @@ export function run(options = {}) {
   const cspSourceText = `${nextConfig}\n${middlewareSrc}`;
   const hdr = auditSecurityHeaders(nextConfig, 'next.config.mjs', middlewareSrc, {
     requiredTrustedTypesPolicies: profile.requiredTrustedTypesPolicies,
+    trustedTypesPhase: profile.trustedTypesPhase,
   });
   violations.push(...hdr.violations);
 
@@ -1038,6 +1048,7 @@ export function run(options = {}) {
     `  sinks_mapped: ${sinksMapped}`,
     `  sinks_unknown: ${sinksUnknown}`,
     '  trust_types:',
+    `    phase: "${profile.trustedTypesPhase}"`,
     `    enforced_header: ${hdr.hasTrustedTypesEnforced}`,
     `    report_only: ${hdr.hasTrustedTypesReportOnly}`,
     `    policies_named: ${JSON.stringify(hdr.ttPolicies)}`,
