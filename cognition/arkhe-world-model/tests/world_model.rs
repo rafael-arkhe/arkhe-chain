@@ -504,9 +504,7 @@ fn linear_scm_calibration_derives_empirical_confidence_or_fails_closed_insuffici
 
 #[test]
 fn backdoor_and_d_separation_reject_unblocked_confounder_and_collider_bias_fail_closed() {
-    use arkhe_world_model::{
-        is_d_separated, verify_backdoor_adjustment, AACA_CAUSAL_ALGORITHM_ID,
-    };
+    use arkhe_world_model::{is_d_separated, verify_backdoor_adjustment, AACA_CAUSAL_ALGORITHM_ID};
     use std::collections::BTreeSet;
 
     // 1. Confundidor clássico: confounder -> treatment, confounder -> outcome, treatment -> outcome.
@@ -714,8 +712,11 @@ fn epistemic_state_derives_from_calibration_and_proof_artifacts_only() {
     assert!(!uncal_forged.has_valid_formal_proof());
     assert!(!uncal_forged.is_calibrated());
 
-    let cal_no_proof =
-        DerivedEpistemicState::derive(HistoryStatus::DescriptiveMetricsAvailable, Some(8_500), None);
+    let cal_no_proof = DerivedEpistemicState::derive(
+        HistoryStatus::DescriptiveMetricsAvailable,
+        Some(8_500),
+        None,
+    );
     assert_eq!(cal_no_proof.tier(), EpistemicTier::EmpiricallyCalibrated);
     assert!(cal_no_proof.is_calibrated());
     assert!(!cal_no_proof.has_valid_formal_proof());

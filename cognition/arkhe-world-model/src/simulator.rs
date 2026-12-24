@@ -56,9 +56,22 @@ impl CausalAlgorithmCardMetadata {
     /// Valida em modo fail-closed que `algorithm_id == "A17"`, `problem_class` e
     /// `inductive_bias` estão preenchidos sem placeholders.
     pub fn validate(&self) -> Result<(), SimulationError> {
-        Err(SimulationError::MissingAlgorithmCardMetadata(
-            "contract-stub".into(),
-        ))
+        if self.algorithm_id.trim() != AACA_CAUSAL_ALGORITHM_ID {
+            return Err(SimulationError::MissingAlgorithmCardMetadata(
+                "algorithm_id".into(),
+            ));
+        }
+        if self.problem_class.trim().is_empty() {
+            return Err(SimulationError::MissingAlgorithmCardMetadata(
+                "problem_class".into(),
+            ));
+        }
+        if self.inductive_bias.trim().is_empty() {
+            return Err(SimulationError::MissingAlgorithmCardMetadata(
+                "inductive_bias".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -91,13 +104,24 @@ impl DerivedEpistemicState {
     #[must_use]
     pub fn derive(
         calibration_status: HistoryStatus,
-        _confidence_bps: Option<u16>,
-        _formal_proof: Option<&FormalInvariantProofRef>,
+        confidence_bps: Option<u16>,
+        formal_proof: Option<&FormalInvariantProofRef>,
     ) -> Self {
+        let calibrated = calibration_status == HistoryStatus::DescriptiveMetricsAvailable
+            && confidence_bps.is_some();
+        let formal_proof_params_digest = formal_proof
+            .filter(|proof| proof.validate_against_compiled_pins().is_ok())
+            .map(|proof| proof.params_digest);
+        let tier = match (calibrated, formal_proof_params_digest.is_some()) {
+            (true, true) => EpistemicTier::CalibratedAndFormallyVerified,
+            (false, true) => EpistemicTier::FormallyCheckedUncalibrated,
+            (true, false) => EpistemicTier::EmpiricallyCalibrated,
+            (false, false) => EpistemicTier::Unverified,
+        };
         Self {
-            tier: EpistemicTier::Unverified,
+            tier,
             calibration_status,
-            formal_proof_params_digest: None,
+            formal_proof_params_digest,
         }
     }
 
@@ -141,31 +165,309 @@ pub struct BackdoorCheckResult {
     pub algorithm_card: CausalAlgorithmCardMetadata,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum BayesBallDirection {
+    /// Chegou ao nó vindo de um filho (subindo contra a orientação das arestas).
+    Up,
+    /// Chegou ao nó vindo de um pai (descendo na orientação das arestas).
+    Down,
+}
+
+struct ValidatedDag {
+    nodes: BTreeSet<String>,
+    parents: BTreeMap<String, BTreeSet<String>>,
+    children: BTreeMap<String, BTreeSet<String>>,
+}
+
+fn validate_dag(graph: &CausalGraph) -> Result<ValidatedDag, SimulationError> {
+    if graph.nodes.is_empty() {
+        return Err(SimulationError::EmptyGraph);
+    }
+
+    let mut nodes = BTreeSet::new();
+    for node in &graph.nodes {
+        if !nodes.insert(node.clone()) {
+            return Err(SimulationError::DuplicateNode(node.clone()));
+        }
+    }
+
+    let mut indegree: BTreeMap<String, usize> = nodes.iter().map(|n| (n.clone(), 0usize)).collect();
+    let mut parents: BTreeMap<String, BTreeSet<String>> =
+        nodes.iter().map(|n| (n.clone(), BTreeSet::new())).collect();
+    let mut children: BTreeMap<String, BTreeSet<String>> =
+        nodes.iter().map(|n| (n.clone(), BTreeSet::new())).collect();
+
+    for edge in &graph.edges {
+        if !nodes.contains(&edge.from) {
+            return Err(SimulationError::UnknownVariable(edge.from.clone()));
+        }
+        if !nodes.contains(&edge.to) {
+            return Err(SimulationError::UnknownVariable(edge.to.clone()));
+        }
+        if edge.from == edge.to {
+            return Err(SimulationError::CycleDetected);
+        }
+        if children
+            .get_mut(&edge.from)
+            .expect("validated node")
+            .insert(edge.to.clone())
+        {
+            parents
+                .get_mut(&edge.to)
+                .expect("validated node")
+                .insert(edge.from.clone());
+            *indegree.get_mut(&edge.to).expect("validated node") += 1;
+        }
+    }
+
+    let mut ready: BTreeSet<String> = indegree
+        .iter()
+        .filter(|(_, &deg)| deg == 0)
+        .map(|(node, _)| node.clone())
+        .collect();
+    let mut visited_count = 0usize;
+
+    while let Some(node) = ready.pop_first() {
+        visited_count += 1;
+        if let Some(node_children) = children.get(&node) {
+            for child in node_children {
+                let deg = indegree.get_mut(child).expect("validated child");
+                *deg -= 1;
+                if *deg == 0 {
+                    ready.insert(child.clone());
+                }
+            }
+        }
+    }
+
+    if visited_count != nodes.len() {
+        return Err(SimulationError::CycleDetected);
+    }
+
+    Ok(ValidatedDag {
+        nodes,
+        parents,
+        children,
+    })
+}
+
+fn ancestors_inclusive(dag: &ValidatedDag, seeds: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut ancestors = BTreeSet::new();
+    let mut queue = seeds.clone();
+    while let Some(node) = queue.pop_first() {
+        if ancestors.insert(node.clone()) {
+            if let Some(node_parents) = dag.parents.get(&node) {
+                for parent in node_parents {
+                    if !ancestors.contains(parent) {
+                        queue.insert(parent.clone());
+                    }
+                }
+            }
+        }
+    }
+    ancestors
+}
+
+fn descendants_of(dag: &ValidatedDag, start: &str) -> BTreeSet<String> {
+    let mut descendants = BTreeSet::new();
+    let mut queue = BTreeSet::new();
+    if let Some(direct_children) = dag.children.get(start) {
+        for child in direct_children {
+            queue.insert(child.clone());
+        }
+    }
+    while let Some(node) = queue.pop_first() {
+        if descendants.insert(node.clone()) {
+            if let Some(node_children) = dag.children.get(&node) {
+                for child in node_children {
+                    if !descendants.contains(child) {
+                        queue.insert(child.clone());
+                    }
+                }
+            }
+        }
+    }
+    descendants
+}
+
+fn bayes_ball_is_d_separated(
+    dag: &ValidatedDag,
+    x: &str,
+    y: &str,
+    conditioning_set: &BTreeSet<String>,
+) -> bool {
+    if x == y {
+        return conditioning_set.contains(x);
+    }
+
+    let ancestors_of_z = ancestors_inclusive(dag, conditioning_set);
+    let mut visited: BTreeSet<(String, BayesBallDirection)> = BTreeSet::new();
+    let mut frontier: BTreeSet<(String, BayesBallDirection)> = BTreeSet::new();
+    frontier.insert((x.to_string(), BayesBallDirection::Up));
+
+    let mut reachable = BTreeSet::new();
+    while let Some((node, dir)) = frontier.pop_first() {
+        if !visited.insert((node.clone(), dir)) {
+            continue;
+        }
+        let observed = conditioning_set.contains(&node);
+        match dir {
+            BayesBallDirection::Up => {
+                if !observed {
+                    reachable.insert(node.clone());
+                    if let Some(node_parents) = dag.parents.get(&node) {
+                        for parent in node_parents {
+                            frontier.insert((parent.clone(), BayesBallDirection::Up));
+                        }
+                    }
+                    if let Some(node_children) = dag.children.get(&node) {
+                        for child in node_children {
+                            frontier.insert((child.clone(), BayesBallDirection::Down));
+                        }
+                    }
+                }
+            }
+            BayesBallDirection::Down => {
+                if !observed {
+                    reachable.insert(node.clone());
+                    if let Some(node_children) = dag.children.get(&node) {
+                        for child in node_children {
+                            frontier.insert((child.clone(), BayesBallDirection::Down));
+                        }
+                    }
+                }
+                if ancestors_of_z.contains(&node) {
+                    if let Some(node_parents) = dag.parents.get(&node) {
+                        for parent in node_parents {
+                            frontier.insert((parent.clone(), BayesBallDirection::Up));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    !reachable.contains(y)
+}
+
 /// Verifica deterministicamente se `x` e `y` são d-separados dado `conditioning_set`
 /// no DAG causal usando o algoritmo Bayes-Ball (`A17` / `A-G4`).
 pub fn is_d_separated(
-    _graph: &CausalGraph,
-    _x: &str,
-    _y: &str,
-    _conditioning_set: &BTreeSet<String>,
+    graph: &CausalGraph,
+    x: &str,
+    y: &str,
+    conditioning_set: &BTreeSet<String>,
 ) -> Result<bool, SimulationError> {
-    Err(SimulationError::BackdoorPathUnblocked {
-        treatment: _x.to_string(),
-        outcome: _y.to_string(),
-    })
+    let dag = validate_dag(graph)?;
+    if !dag.nodes.contains(x) {
+        return Err(SimulationError::UnknownVariable(x.to_string()));
+    }
+    if !dag.nodes.contains(y) {
+        return Err(SimulationError::UnknownVariable(y.to_string()));
+    }
+    for z in conditioning_set {
+        if !dag.nodes.contains(z) {
+            return Err(SimulationError::UnknownVariable(z.clone()));
+        }
+    }
+    Ok(bayes_ball_is_d_separated(&dag, x, y, conditioning_set))
 }
 
 /// Verifica em modo fail-closed se `adjustment_set` satisfaz o critério backdoor de Pearl
 /// para o par `(treatment, outcome)` no DAG causal (`A17` / `A-G4`).
 pub fn verify_backdoor_adjustment(
-    _graph: &CausalGraph,
+    graph: &CausalGraph,
     treatment: &str,
     outcome: &str,
-    _adjustment_set: &BTreeSet<String>,
+    adjustment_set: &BTreeSet<String>,
 ) -> Result<BackdoorCheckResult, SimulationError> {
-    Err(SimulationError::BackdoorPathUnblocked {
+    let dag = validate_dag(graph)?;
+    if !dag.nodes.contains(treatment) {
+        return Err(SimulationError::UnknownVariable(treatment.to_string()));
+    }
+    if !dag.nodes.contains(outcome) {
+        return Err(SimulationError::UnknownVariable(outcome.to_string()));
+    }
+    for z in adjustment_set {
+        if !dag.nodes.contains(z) {
+            return Err(SimulationError::UnknownVariable(z.clone()));
+        }
+    }
+    if treatment == outcome {
+        return Err(SimulationError::ColliderSelectionBias {
+            variable: treatment.to_string(),
+            reason: "treatment e outcome não podem ser a mesma variável".into(),
+        });
+    }
+
+    // Condição 1 de Pearl: nenhum nó de `adjustment_set` pode ser descendente de `treatment`
+    // (nem o próprio `treatment` ou `outcome`), evitando viés pós-tratamento/colisor.
+    let treatment_descendants = descendants_of(&dag, treatment);
+    for z in adjustment_set {
+        if z == treatment {
+            return Err(SimulationError::ColliderSelectionBias {
+                variable: z.clone(),
+                reason: "condicionamento na própria variável de tratamento".into(),
+            });
+        }
+        if z == outcome {
+            return Err(SimulationError::ColliderSelectionBias {
+                variable: z.clone(),
+                reason: "condicionamento na variável de desfecho (viés pós-tratamento)".into(),
+            });
+        }
+        if treatment_descendants.contains(z) {
+            return Err(SimulationError::ColliderSelectionBias {
+                variable: z.clone(),
+                reason: "condicionamento em descendente de treatment (viés de seleção/colisor)"
+                    .into(),
+            });
+        }
+    }
+
+    // Condição 2 de Pearl: `adjustment_set` deve d-separar `treatment` e `outcome` no grafo
+    // mutilado G_{\underline{X}} obtido removendo todas as arestas saindo de `treatment`.
+    let mutilated = CausalGraph {
+        nodes: graph.nodes.clone(),
+        edges: graph
+            .edges
+            .iter()
+            .filter(|edge| edge.from != treatment)
+            .cloned()
+            .collect(),
+    };
+    let mutilated_dag = validate_dag(&mutilated)?;
+
+    if !bayes_ball_is_d_separated(&mutilated_dag, treatment, outcome, adjustment_set) {
+        // Detecta se o condicionamento em algum colisor (ou descendente de colisor, ex. M-bias)
+        // em `adjustment_set` foi o responsável por abrir o caminho backdoor.
+        for z in adjustment_set {
+            let mut without_z = adjustment_set.clone();
+            without_z.remove(z);
+            if bayes_ball_is_d_separated(&mutilated_dag, treatment, outcome, &without_z) {
+                return Err(SimulationError::ColliderSelectionBias {
+                    variable: z.clone(),
+                    reason:
+                        "condicionamento em colisor ou descendente de colisor abriu caminho backdoor (viés M-bias)"
+                            .into(),
+                });
+            }
+        }
+        return Err(SimulationError::BackdoorPathUnblocked {
+            treatment: treatment.to_string(),
+            outcome: outcome.to_string(),
+        });
+    }
+
+    let algorithm_card = CausalAlgorithmCardMetadata::a17_linear_scm();
+    algorithm_card.validate()?;
+
+    Ok(BackdoorCheckResult {
         treatment: treatment.to_string(),
         outcome: outcome.to_string(),
+        adjustment_set: adjustment_set.clone(),
+        d_separated_in_mutilated_graph: true,
+        algorithm_card,
     })
 }
 
@@ -247,14 +549,8 @@ pub enum SimulationError {
     CausalInvariantRejected(u8),
     LeanGateRejected(AgiVerdictCode),
     LeanGateBridgeError(String),
-    BackdoorPathUnblocked {
-        treatment: String,
-        outcome: String,
-    },
-    ColliderSelectionBias {
-        variable: String,
-        reason: String,
-    },
+    BackdoorPathUnblocked { treatment: String, outcome: String },
+    ColliderSelectionBias { variable: String, reason: String },
     MissingAlgorithmCardMetadata(String),
 }
 
@@ -442,6 +738,8 @@ impl LinearScmBaselineSimulator {
         calibration: Option<CalibrationSnapshotContext<'_>>,
         verifier: &dyn AgiInvariantVerifier,
     ) -> Result<(SimulationOutcome, WorkerExecutionRecord), SimulationError> {
+        self.algorithm_card.validate()?;
+
         if scenario.graph.nodes.is_empty() {
             return Err(SimulationError::EmptyGraph);
         }
