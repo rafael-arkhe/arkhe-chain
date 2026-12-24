@@ -1125,7 +1125,7 @@ test('billingStore caches schema DDL and PRAGMA table_info per connection and ha
       'tenant_billing',
     ]);
 
-    // 4. Transação revertida (ROLLBACK) não envenena o cache WeakSet
+    // 4. Transação revertida (ROLLBACK) não envenena o cache de runSchemaInitOnce
     txConn.exec('BEGIN IMMEDIATE');
     assert.equal(txConn.isTransaction, true);
     billingStore(txConn);
