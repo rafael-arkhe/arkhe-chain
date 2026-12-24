@@ -2249,6 +2249,70 @@ test('test_desenvolvimento_and_avaliacoes_disable_pem_file_inputs_while_busy', (
   );
 });
 
+test('test_avaliacoes_and_desenvolvimento_disable_all_form_controls_while_busy', () => {
+  const avalSrc = readFileSync(join(root, 'app/avaliacoes/page.tsx'), 'utf8');
+  const devSrc = readFileSync(join(root, 'app/desenvolvimento/page.tsx'), 'utf8');
+
+  // /avaliacoes: deriva disabled = busy || overview.data?.busy e aplica disabled={disabled} nos 9 controles
+  assert.match(
+    avalSrc,
+    /const\s+disabled\s*=\s*busy\s*\|\|\s*overview\.data\?\.busy\s*;/,
+    'app/avaliacoes/page.tsx deve derivar const disabled = busy || overview.data?.busy',
+  );
+
+  const avalControls = [
+    ['input', 'evaluation-name'],
+    ['textarea', 'evaluation-objective'],
+    ['select', 'evaluation-candidate'],
+    ['select', 'evaluation-rollback'],
+    ['select', 'roleplay-n1-template'],
+    ['select', 'roleplay-n1-manifest'],
+    ['input', 'roleplay-n1-candidate'],
+    ['textarea', 'roleplay-n1-response'],
+    ['input', 'roleplay-n1-escalated'],
+  ];
+
+  for (const [tag, id] of avalControls) {
+    const tagMatch = avalSrc.match(
+      new RegExp(`<${tag}\\b(?:[^<>]|=>)*?\\bid="${id}"(?:[^<>]|=>)*?(?<!=)>`),
+    );
+    assert.ok(tagMatch, `app/avaliacoes/page.tsx deve renderizar <${tag} id="${id}">`);
+    assert.match(
+      tagMatch[0],
+      /\bdisabled=\{disabled\}/,
+      `app/avaliacoes/page.tsx deve aplicar disabled={disabled} em #${id}`,
+    );
+  }
+
+  // /desenvolvimento: deriva runFormBusy = busy || Boolean(overview.data?.busy) e desabilita #development-module, #development-objective e o botão de submissão
+  assert.match(
+    devSrc,
+    /const\s+runFormBusy\s*=\s*busy\s*\|\|\s*Boolean\(overview\.data\?\.busy\)\s*;/,
+    'app/desenvolvimento/page.tsx deve derivar const runFormBusy = busy || Boolean(overview.data?.busy)',
+  );
+
+  for (const [tag, id] of [
+    ['select', 'development-module'],
+    ['textarea', 'development-objective'],
+  ]) {
+    const tagMatch = devSrc.match(
+      new RegExp(`<${tag}\\b(?:[^<>]|=>)*?\\bid="${id}"(?:[^<>]|=>)*?(?<!=)>`),
+    );
+    assert.ok(tagMatch, `app/desenvolvimento/page.tsx deve renderizar <${tag} id="${id}">`);
+    assert.match(
+      tagMatch[0],
+      /\bdisabled=\{(?:runFormBusy|busy\s*\|\|\s*(?:Boolean\()?overview\.data\?\.busy\)?)\}/,
+      `app/desenvolvimento/page.tsx deve aplicar disabled={runFormBusy} em #${id}`,
+    );
+  }
+
+  assert.match(
+    devSrc,
+    /<button\b(?:[^<>]|=>)*?\bdisabled=\{\s*runFormBusy\s*\|\|[\s\S]*?(?<!=)>\s*Gerar e testar em sandbox\s*<\/button>/,
+    'app/desenvolvimento/page.tsx deve reaproveitar runFormBusy no botão "Gerar e testar em sandbox"',
+  );
+});
+
 test('Certificate: buildCertificateExportHref, download na .print-toolbar, CopyButton e retry no estado de erro', () => {
   // 1. Contrato executável do helper puro buildCertificateExportHref(id)
   assert.equal(
