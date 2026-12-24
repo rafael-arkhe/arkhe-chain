@@ -40,6 +40,12 @@ from arkhe_runtime.aaca_gates import (
     GateEvidenceBundle,
     derive_epistemic_state,
 )
+from arkhe_runtime.arch_expressivity_contract import (
+    ARCH_G1_INVARIANT,
+    ArchExpressivityContractError,
+    parse_expressivity_class,
+    validate_arch_expressivity_declaration,
+)
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
 from arkhe_runtime.experiment_contract import (
     ExperimentContractError,
@@ -1280,6 +1286,11 @@ class PretrainingModelRegistry:
                 effective_promotion_bundle = promotion_bundle.to_pretraining_promotion_bundle(
                     shard_report_digest=pinned_manifest.shard_report_digest,
                     mup_evidence_digest=pinned_manifest.mup_coordinate_digest,
+                    expressivity_class=(
+                        promotion_bundle.expressivity_class
+                        if promotion_bundle.expressivity_class is not None
+                        else pinned_manifest.architecture.expressivity_class
+                    ),
                 )
             except FineTuningPipelineError as exc:
                 raise ModelRegistryLifecycleError(
@@ -1424,11 +1435,27 @@ class PretrainingModelRegistry:
             now=effective_now,
         )
 
+        # Portão ARCH-G1: exige classe de expressividade explícita e bloqueia híbridos disfarçados.
+        try:
+            pinned_expr_decl = validate_arch_expressivity_declaration(
+                pinned_manifest.architecture.expressivity_declaration()
+            )
+            verified_expressivity_class = parse_expressivity_class(
+                pinned_expr_decl.expressivity_class
+            )
+        except ArchExpressivityContractError as exc:
+            raise ModelRegistryLifecycleError(
+                f"ARCH-G1: promote bloqueado na validação de expressividade do manifesto pinado — {exc}",
+                reason=exc.reason,
+                invariant=ARCH_G1_INVARIANT,
+            ) from exc
+
         for reserved_aaca in (
             "expected_algorithm_card_digest",
             "expected_algorithm_id",
             "expected_derived_epistemic_state",
             "expected_epistemic_derivation_digest",
+            "expected_expressivity_class",
         ):
             extra_kwargs.pop(reserved_aaca, None)
 
@@ -1440,6 +1467,7 @@ class PretrainingModelRegistry:
                 expected_algorithm_id=verified_algorithm_id,
                 expected_derived_epistemic_state=verified_epistemic_state,
                 expected_epistemic_derivation_digest=verified_derivation_digest,
+                expected_expressivity_class=verified_expressivity_class,
                 now=effective_now,
                 **extra_kwargs,
             )
@@ -1463,6 +1491,7 @@ class PretrainingModelRegistry:
             aibom_digest=verified_aibom_digest,
             algorithm_card_digest=verified_card_digest,
             derived_epistemic_state=verified_epistemic_state,
+            expressivity_class=verified_expressivity_class.value,
         )
         self._promotions[clean_model_id] = promotion_record
         self._active_model_id = clean_model_id

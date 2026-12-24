@@ -39,6 +39,12 @@ from arkhe_runtime.anti_pickle_guard import (
     assert_not_pickle_artifact,
     assert_not_pickle_file,
 )
+from arkhe_runtime.arch_expressivity_contract import (
+    ArchExpressivityContractError,
+    ArchExpressivityDeclaration,
+    ExpressivityClass,
+    validate_arch_expressivity_declaration,
+)
 from arkhe_runtime.artifact_security_validation import (
     PickleDeserializationBlockedError,
 )
@@ -389,7 +395,7 @@ def compute_weights_sha256(
 
 @dataclass(frozen=True)
 class PretrainingArchitectureMetadata:
-    """Metadados arquiteturais verificáveis do artefato de pré-treino (GQA + QK-Norm + RoPE)."""
+    """Metadados arquiteturais verificáveis do artefato de pré-treino (GQA + QK-Norm + RoPE + ARCH-G1)."""
 
     attention_type: str
     qk_norm: bool
@@ -405,9 +411,35 @@ class PretrainingArchitectureMetadata:
     total_params: int
     active_params: int
     mup_enabled: bool = True
+    expressivity_class: ExpressivityClass | str | None = ExpressivityClass.TC0
+    architecture_family: str = "dense_transformer"
+    uses_external_tools: bool = False
+    uses_external_memory: bool = False
+    uses_explicit_state_scratchpad: bool = False
+    external_capabilities: tuple[str, ...] = ()
+
+    def expressivity_declaration(self) -> ArchExpressivityDeclaration:
+        """Retorna a declaração ARCH-G1 associada aos metadados arquiteturais."""
+        return ArchExpressivityDeclaration(
+            expressivity_class=self.expressivity_class,
+            architecture_family=self.architecture_family,
+            uses_external_tools=self.uses_external_tools,
+            uses_external_memory=self.uses_external_memory,
+            uses_explicit_state_scratchpad=self.uses_explicit_state_scratchpad,
+            external_capabilities=self.external_capabilities,
+        )
 
     def to_canonical_dict(self) -> dict[str, Any]:
         """Valida em modo fail-closed e serializa os metadados arquiteturais."""
+        try:
+            expr_dict = validate_arch_expressivity_declaration(
+                self.expressivity_declaration()
+            ).to_canonical_dict()
+        except ArchExpressivityContractError as exc:
+            raise ModelArtifactManifestError(
+                str(exc),
+                reason=exc.reason,
+            ) from exc
         if (
             not isinstance(self.attention_type, str)
             or self.attention_type.strip() != REQUIRED_ATTENTION_TYPE
@@ -476,8 +508,11 @@ class PretrainingArchitectureMetadata:
             )
         return {
             "active_params": active_params,
+            "architecture_family": expr_dict["architecture_family"],
             "attention_type": REQUIRED_ATTENTION_TYPE,
             "d_model": d_model,
+            "expressivity_class": expr_dict["expressivity_class"],
+            "external_capabilities": expr_dict["external_capabilities"],
             "ffn_hidden_dim": ffn_hidden_dim,
             "max_seq_len": max_seq_len,
             "mup_enabled": mup_enabled,
@@ -488,6 +523,9 @@ class PretrainingArchitectureMetadata:
             "rope_enabled": rope_enabled,
             "rope_theta": round(rope_theta, 6),
             "total_params": total_params,
+            "uses_explicit_state_scratchpad": expr_dict["uses_explicit_state_scratchpad"],
+            "uses_external_memory": expr_dict["uses_external_memory"],
+            "uses_external_tools": expr_dict["uses_external_tools"],
             "vocab_size": vocab_size,
         }
 
@@ -1328,6 +1366,7 @@ class ModelPromotionRecord:
     aibom_digest: str | None = None
     algorithm_card_digest: str | None = None
     derived_epistemic_state: str | None = None
+    expressivity_class: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1416,7 +1455,9 @@ __all__ = [
     "RING6_REQUIRED_STAGES",
     "AiArtifactPin",
     "AibomDocument",
+    "ArchExpressivityDeclaration",
     "ArtifactProvenanceBlock",
+    "ExpressivityClass",
     "HarnessArtifactBlock",
     "ModelArtifactManifest",
     "ModelArtifactManifestError",
