@@ -268,3 +268,106 @@ fn test_power_thermal_bound_and_ietf_profile_policy_bundle_enforced() {
 
     assert!(sink.finalized_records().is_empty());
 }
+
+#[test]
+fn test_valid_photonic_receipt_admitted_and_replay_rejected() {
+    let rules = default_rules();
+    let mut sink = build_sink(&rules);
+    let r_signer = receipt_signer();
+
+    let receipt = build_signed_receipt(&r_signer);
+    let record = sink
+        .admit(&receipt, NOW)
+        .expect("recibo fotônico válido deve passar nos 8/8 gates");
+    assert_eq!(record.receipt_digest, receipt.digest());
+    assert_eq!(record.policy_epoch, 7);
+    assert_eq!(record.tenant, "tenant-optical-a");
+    assert_eq!(record.data_class, "photonic-inference");
+    assert_eq!(record.ietf_profile, PhotonicIetfProfile::Ietf204);
+    assert_eq!(sink.finalized_records().len(), 1);
+
+    // Replay do mesmo recibo deve ser rejeitado.
+    let err = sink
+        .admit(&receipt, NOW)
+        .expect_err("replay de recibo já finalizado deve ser rejeitado");
+    assert_eq!(
+        err,
+        PhotonicFinalityError::DuplicateReceipt(receipt.digest())
+    );
+}
+
+#[test]
+fn test_policy_bundle_rollback_expiry_epoch_tenant_and_data_class_rejected() {
+    let rules = default_rules();
+    let p_signer = policy_signer();
+    let r_signer = receipt_signer();
+
+    // Rollback: bundle com versão abaixo de min_version deve falhar em from_bundle.
+    let mut policy_trust = TrustStore::new();
+    policy_trust
+        .insert_signing("photonic-policy-key-v1", &p_signer)
+        .expect("inserir chave de política");
+    let bundle_v2 = build_signed_photonic_bundle(&p_signer, &rules, 2, 1, NOW - 60, NOW + 3600);
+    let err = PhotonicPolicyBundleView::from_bundle(bundle_v2, policy_trust, 3, NOW)
+        .expect_err("rollback de versão do bundle deve ser rejeitado");
+    assert!(
+        matches!(err, PhotonicFinalityError::PolicyBundleRejected(_)),
+        "esperado PolicyBundleRejected, obtido {err:?}"
+    );
+
+    let mut sink = build_sink(&rules);
+
+    // Bundle expirado no momento da admissão (`verify_at` em `NOW + 4000`).
+    let mut future_receipt = build_signed_receipt(&r_signer);
+    future_receipt.issued_at = NOW + 3990;
+    future_receipt.expires_at = NOW + 4100;
+    sign_photonic_receipt(&mut future_receipt, &r_signer);
+    let err = sink
+        .admit(&future_receipt, NOW + 4000)
+        .expect_err("bundle expirado no instante de admissão deve falhar fechado");
+    assert!(matches!(
+        err,
+        PhotonicFinalityError::PolicyBundleRejected(_)
+    ));
+
+    // Divergência de policy_epoch.
+    let mut wrong_epoch = build_signed_receipt(&r_signer);
+    wrong_epoch.policy_epoch = 6;
+    sign_photonic_receipt(&mut wrong_epoch, &r_signer);
+    let err = sink
+        .admit(&wrong_epoch, NOW)
+        .expect_err("policy_epoch divergente deve ser rejeitado");
+    assert_eq!(
+        err,
+        PhotonicFinalityError::PolicyEpochMismatch {
+            expected: 7,
+            actual: 6
+        }
+    );
+
+    // Tenant fora da allowlist.
+    let mut bad_tenant = build_signed_receipt(&r_signer);
+    bad_tenant.tenant = "tenant-untrusted".into();
+    sign_photonic_receipt(&mut bad_tenant, &r_signer);
+    let err = sink
+        .admit(&bad_tenant, NOW)
+        .expect_err("tenant não autorizado deve ser rejeitado");
+    assert_eq!(
+        err,
+        PhotonicFinalityError::TenantNotAllowed("tenant-untrusted".into())
+    );
+
+    // Data class fora da allowlist.
+    let mut bad_data_class = build_signed_receipt(&r_signer);
+    bad_data_class.data_class = "raw-secrets".into();
+    sign_photonic_receipt(&mut bad_data_class, &r_signer);
+    let err = sink
+        .admit(&bad_data_class, NOW)
+        .expect_err("data_class não autorizada deve ser rejeitada");
+    assert_eq!(
+        err,
+        PhotonicFinalityError::DataClassNotAllowed("raw-secrets".into())
+    );
+
+    assert!(sink.finalized_records().is_empty());
+}

@@ -6,14 +6,16 @@
 //! e aplicação dos 8/8 gates fotônicos antes da finalidade.
 
 use arkhe_core::{
-    photonic::{PhotonicExecutionReceipt, PhotonicIetfProfile, PhotonicPolicyRules},
+    photonic::{
+        PhotonicExecutionReceipt, PhotonicIetfProfile, PhotonicPolicyRules, PhotonicRevocationState,
+    },
     CanonicalEncode, Digest32,
 };
 use arkhe_governance::{
-    policy_bundle::{PolicyBundleError, SignedPolicyBundle, TrustStore},
+    policy_bundle::{PolicyBundleError, SignaturePolicy, SignedPolicyBundle, TrustStore},
     PolicyBinding,
 };
-use ed25519_dalek::{Signer, SigningKey};
+use ed25519_dalek::{Signature, Signer, SigningKey};
 use thiserror::Error;
 
 /// Erros determinísticos dos 8 gates de finalidade fotônica (fail-closed).
@@ -88,29 +90,27 @@ pub struct PhotonicFinalityRecord {
 #[derive(Debug, Clone)]
 pub struct PhotonicPolicyBundleView {
     bundle: SignedPolicyBundle,
-    #[allow(dead_code)]
     trust_store: TrustStore,
-    #[allow(dead_code)]
     min_version: u64,
     binding: PolicyBinding,
     rules: PhotonicPolicyRules,
 }
 
 impl PhotonicPolicyBundleView {
-    /// Constrói a visão de política fotônica a partir de um [`SignedPolicyBundle`].
+    /// Verifica `bundle` contra `trust_store` com `SignaturePolicy::Required`,
+    /// piso anti-rollback `min_version` e instante `now` (Unix em segundos), e faz o
+    /// parsing estrito de `arkhe.photonic.policy/1`.
     pub fn from_bundle(
         bundle: SignedPolicyBundle,
         trust_store: TrustStore,
         min_version: u64,
-        _now: i64,
+        now: i64,
     ) -> Result<Self, PhotonicFinalityError> {
+        let binding = bundle
+            .verify(&trust_store, min_version, SignaturePolicy::Required, now)
+            .map_err(PhotonicFinalityError::PolicyBundleRejected)?;
         let rules = PhotonicPolicyRules::from_value(bundle.payload.statements.clone())
             .map_err(PhotonicFinalityError::InvalidPolicyRules)?;
-        let binding = PolicyBinding {
-            policy_id: bundle.payload.policy_id.clone(),
-            version: bundle.version,
-            policy_digest: bundle.payload_digest(),
-        };
         Ok(Self {
             bundle,
             trust_store,
@@ -120,8 +120,21 @@ impl PhotonicPolicyBundleView {
         })
     }
 
-    /// Revalida o bundle assinado no instante `now` e retorna as regras ativas.
-    pub fn verify_at(&self, _now: i64) -> Result<&PhotonicPolicyRules, PhotonicFinalityError> {
+    /// Revalida o bundle assinado contra `trust_store` e `min_version` no instante `now`,
+    /// confirmando a correspondência exata do [`PolicyBinding`].
+    pub fn verify_at(&self, now: i64) -> Result<&PhotonicPolicyRules, PhotonicFinalityError> {
+        let verified = self
+            .bundle
+            .verify(
+                &self.trust_store,
+                self.min_version,
+                SignaturePolicy::Required,
+                now,
+            )
+            .map_err(PhotonicFinalityError::PolicyBundleRejected)?;
+        if verified != self.binding {
+            return Err(PhotonicFinalityError::PolicyBindingMismatch);
+        }
         Ok(&self.rules)
     }
 
@@ -143,10 +156,19 @@ impl PhotonicPolicyBundleView {
 }
 
 /// Sink de finalidade fotônica acoplado a um [`PhotonicPolicyBundleView`].
+///
+/// Enforça os 8/8 gates em modo fail-closed antes de admitir qualquer recibo:
+/// 1. Revalidação do `SignedPolicyBundle` (`SignaturePolicy::Required`) + `policy_epoch`.
+/// 2. Assinatura Ed25519 do recibo (`verify_strict` via `TrustStore` do runtime).
+/// 3. Janela de frescor (`issued_at`, `expires_at`, `max_freshness_secs`).
+/// 4. Estado de revogação (`Active` e dispositivo fora de `revoked_device_ids`).
+/// 5. Allowlist de `tenant`.
+/// 6. Allowlist de `data_class`.
+/// 7. Limites físicos `power_bound_mw` e `thermal_bound_c`.
+/// 8. Allowlist de perfis IETF (`Ietf204`, `Ietf205`, `OpticalLane`).
 #[derive(Debug, Clone)]
 pub struct PhotonicFinalitySink {
     policy_view: PhotonicPolicyBundleView,
-    #[allow(dead_code)]
     receipt_trust_store: TrustStore,
     finalized: Vec<PhotonicFinalityRecord>,
 }
@@ -160,16 +182,145 @@ impl PhotonicFinalitySink {
         }
     }
 
-    /// Avalia os 8/8 gates fotônicos e admite o recibo à finalidade quando todos passam.
+    /// Avalia os 8/8 gates fotônicos e admite o recibo à finalidade apenas quando todos passam.
     pub fn admit(
         &mut self,
         receipt: &PhotonicExecutionReceipt,
         now: i64,
     ) -> Result<PhotonicFinalityRecord, PhotonicFinalityError> {
+        // Gate 1: revalidação do SignedPolicyBundle (`SignaturePolicy::Required`) e `policy_epoch`.
+        let rules = self.policy_view.verify_at(now)?;
+        if receipt.policy_epoch != rules.policy_epoch {
+            return Err(PhotonicFinalityError::PolicyEpochMismatch {
+                expected: rules.policy_epoch,
+                actual: receipt.policy_epoch,
+            });
+        }
+
+        // Gate 2: verificação estrita da assinatura Ed25519 do recibo via TrustStore.
+        if self.receipt_trust_store.is_empty() {
+            return Err(PhotonicFinalityError::ReceiptTrustStoreInvalid(
+                "trust store de recibos fotônicos vazio".into(),
+            ));
+        }
+        if receipt.key_id.contains("NOT-FOR-PRODUCTION") {
+            return Err(PhotonicFinalityError::ReceiptTrustStoreInvalid(
+                "chave de desenvolvimento proibida em produção".into(),
+            ));
+        }
+        let sig_bytes = receipt
+            .signature
+            .ok_or(PhotonicFinalityError::MissingReceiptSignature)?;
+        let verifying_key = self
+            .receipt_trust_store
+            .get(&receipt.key_id)
+            .ok_or_else(|| PhotonicFinalityError::UnknownReceiptKey(receipt.key_id.clone()))?;
+        let signature = Signature::from_bytes(&sig_bytes);
+        let canonical = receipt.canonical_bytes();
+        verifying_key
+            .verify_strict(&canonical, &signature)
+            .map_err(|_| PhotonicFinalityError::InvalidReceiptSignature)?;
+
+        // Gate 3: janela temporal e frescor (`issued_at`, `expires_at`, `max_freshness_secs`).
+        if receipt.issued_at >= receipt.expires_at {
+            return Err(PhotonicFinalityError::FreshnessRejected(
+                "janela temporal malformada (issued_at >= expires_at)".into(),
+            ));
+        }
+        if now < receipt.issued_at {
+            return Err(PhotonicFinalityError::FreshnessRejected(
+                "recibo ainda não válido (now < issued_at)".into(),
+            ));
+        }
+        if now >= receipt.expires_at {
+            return Err(PhotonicFinalityError::FreshnessRejected(
+                "recibo expirado (now >= expires_at)".into(),
+            ));
+        }
+        let age = now.checked_sub(receipt.issued_at).ok_or_else(|| {
+            PhotonicFinalityError::FreshnessRejected("overflow no cálculo de frescor".into())
+        })?;
+        if age > rules.max_freshness_secs {
+            return Err(PhotonicFinalityError::FreshnessRejected(format!(
+                "frescor excedido: idade {age}s > limite {}s",
+                rules.max_freshness_secs
+            )));
+        }
+
+        // Gate 4: estado de revogação do recibo e lista de dispositivos revogados na política.
+        if receipt.revocation_state != PhotonicRevocationState::Active {
+            return Err(PhotonicFinalityError::RevocationRejected(format!(
+                "estado de revogação {:?} não permitido",
+                receipt.revocation_state
+            )));
+        }
+        if rules
+            .revoked_device_ids
+            .iter()
+            .any(|dev| dev == &receipt.device_id)
+        {
+            return Err(PhotonicFinalityError::RevocationRejected(format!(
+                "dispositivo {:?} revogado pela política fotônica",
+                receipt.device_id
+            )));
+        }
+
+        // Gate 5: allowlist de `tenant`.
+        if receipt.tenant.trim().is_empty()
+            || !rules.allowed_tenants.iter().any(|t| t == &receipt.tenant)
+        {
+            return Err(PhotonicFinalityError::TenantNotAllowed(
+                receipt.tenant.clone(),
+            ));
+        }
+
+        // Gate 6: allowlist de `data_class`.
+        if receipt.data_class.trim().is_empty()
+            || !rules
+                .allowed_data_classes
+                .iter()
+                .any(|d| d == &receipt.data_class)
+        {
+            return Err(PhotonicFinalityError::DataClassNotAllowed(
+                receipt.data_class.clone(),
+            ));
+        }
+
+        // Gate 7: limites físicos `power_bound_mw` e `thermal_bound_c`.
+        if receipt.power_mw == 0 || receipt.power_mw > rules.power_bound_mw {
+            return Err(PhotonicFinalityError::PowerBoundExceeded {
+                measured_mw: receipt.power_mw,
+                bound_mw: rules.power_bound_mw,
+            });
+        }
+        if receipt.thermal_c > rules.thermal_bound_c {
+            return Err(PhotonicFinalityError::ThermalBoundExceeded {
+                measured_c: receipt.thermal_c,
+                bound_c: rules.thermal_bound_c,
+            });
+        }
+
+        // Gate 8: allowlist de perfis IETF (`204`, `205`, `Optical-Lane`).
+        if !rules.allowed_ietf_profiles.contains(&receipt.ietf_profile) {
+            return Err(PhotonicFinalityError::IetfProfileNotAllowed(
+                receipt.ietf_profile,
+            ));
+        }
+
+        // Proteção contra replay de recibo já finalizado.
+        let receipt_digest = receipt.digest();
+        if self
+            .finalized
+            .iter()
+            .any(|entry| entry.receipt_digest == receipt_digest)
+        {
+            return Err(PhotonicFinalityError::DuplicateReceipt(receipt_digest));
+        }
+
         let record = PhotonicFinalityRecord {
-            receipt_digest: receipt.digest(),
+            receipt_digest,
             policy_binding: self.policy_view.policy_binding().clone(),
-            policy_epoch: self.policy_view.policy_epoch(),
+            policy_epoch: rules.policy_epoch,
             admitted_at: now,
             tenant: receipt.tenant.clone(),
             data_class: receipt.data_class.clone(),
