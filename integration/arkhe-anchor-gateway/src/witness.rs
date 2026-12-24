@@ -35,12 +35,51 @@ pub trait WitnessSigner: Send + Sync {
     }
 }
 
+/// Limite máximo de corpo de resposta HTTP aceito de uma testemunha (2 MiB).
+pub const MAX_WITNESS_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
 /// Cliente HTTP autenticado para um serviço de testemunha em host separado.
 #[derive(Debug, Clone)]
 pub struct HttpWitnessSigner {
-    pub endpoint: String,
-    pub bearer_token: String,
-    pub timeout_ms: u64,
+    endpoint: String,
+    bearer_token: String,
+    timeout: Duration,
+    health_timeout: Duration,
+    client: reqwest::Client,
+}
+
+impl HttpWitnessSigner {
+    /// Constrói um cliente HTTP validado para um serviço de testemunha em host separado.
+    pub fn new(
+        endpoint: impl Into<String>,
+        bearer_token: impl Into<String>,
+        timeout_ms: u64,
+    ) -> Result<Self, GatewayError> {
+        let raw_endpoint = endpoint.into();
+        let trimmed = raw_endpoint.trim();
+        if trimmed.is_empty() {
+            return Err(GatewayError::WitnessQuorum(
+                "endpoint de testemunha vazio".into(),
+            ));
+        }
+        let timeout = Duration::from_millis(timeout_ms.max(500));
+        let health_timeout = Duration::from_millis(timeout_ms.clamp(250, 1_500));
+        let client = reqwest::Client::builder()
+            .timeout(timeout)
+            .build()
+            .map_err(|e| GatewayError::WitnessQuorum(format!("erro cliente HTTP: {e}")))?;
+        Ok(Self {
+            endpoint: trimmed.to_string(),
+            bearer_token: bearer_token.into(),
+            timeout,
+            health_timeout,
+            client,
+        })
+    }
+
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
 }
 
 #[async_trait]
@@ -49,12 +88,10 @@ impl WitnessSigner for HttpWitnessSigner {
         &self,
         request: &WitnessSignRequest,
     ) -> Result<AnchorWitnessSignature, GatewayError> {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_millis(self.timeout_ms.max(500)))
-            .build()
-            .map_err(|e| GatewayError::WitnessQuorum(format!("erro cliente HTTP: {e}")))?;
-        let resp = client
+        let resp = self
+            .client
             .post(&self.endpoint)
+            .timeout(self.timeout)
             .bearer_auth(&self.bearer_token)
             .json(request)
             .send()
@@ -75,14 +112,10 @@ impl WitnessSigner for HttpWitnessSigner {
     }
 
     async fn health_check(&self) -> bool {
-        let Ok(client) = reqwest::Client::builder()
-            .timeout(Duration::from_millis(self.timeout_ms.clamp(250, 1500)))
-            .build()
-        else {
-            return false;
-        };
-        match client
+        match self
+            .client
             .head(&self.endpoint)
+            .timeout(self.health_timeout)
             .bearer_auth(&self.bearer_token)
             .send()
             .await
