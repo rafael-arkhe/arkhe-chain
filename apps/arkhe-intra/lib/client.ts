@@ -1,9 +1,17 @@
 export class ApiError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  code?: string;
+  totpRequired?: boolean;
+  constructor(
+    status: number,
+    message: string,
+    details?: { code?: string; totpRequired?: boolean },
+  ) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
+    if (details?.code) this.code = details.code;
+    if (details?.totpRequired) this.totpRequired = true;
   }
 }
 
@@ -29,6 +37,25 @@ const API_STATUS_MESSAGES: Readonly<Record<number, string>> = {
   504: 'Tempo limite esgotado ao aguardar o servidor (HTTP 504). Tente novamente em instantes.',
 };
 
+export const UI_ERROR_FALLBACK = 'Não foi possível concluir a operação.';
+
+export function formatUiError(
+  cause: unknown,
+  fallback: string = UI_ERROR_FALLBACK,
+): string {
+  const safeFallback =
+    typeof fallback === 'string' && fallback.trim()
+      ? fallback.trim()
+      : UI_ERROR_FALLBACK;
+  if (cause instanceof Error && cause.message.trim()) {
+    return cause.message.trim();
+  }
+  if (typeof cause === 'string' && cause.trim()) {
+    return cause.trim();
+  }
+  return safeFallback;
+}
+
 export function formatApiStatusFallbackMessage(status: number): string {
   const mapped = API_STATUS_MESSAGES[status];
   if (mapped) return mapped;
@@ -38,7 +65,7 @@ export function formatApiStatusFallbackMessage(status: number): string {
   if (status >= 400 && status <= 499) {
     return `Não foi possível concluir a operação (HTTP ${status}).`;
   }
-  return 'Não foi possível concluir a operação.';
+  return UI_ERROR_FALLBACK;
 }
 
 export function parseApiResponsePayload(
@@ -118,7 +145,18 @@ export async function readApiResponseBody<T>(response: ApiResponseLike): Promise
   const parsed = parseApiResponsePayload(rawText, contentType);
 
   if (!response.ok) {
-    throw new ApiError(response.status, resolveApiErrorMessage(response.status, parsed));
+    const details =
+      parsed.kind === 'json' && parsed.value !== null && typeof parsed.value === 'object'
+        ? {
+            code:
+              typeof (parsed.value as Record<string, unknown>).code === 'string'
+                ? ((parsed.value as Record<string, unknown>).code as string)
+                : undefined,
+            totpRequired:
+              (parsed.value as Record<string, unknown>).totpRequired === true,
+          }
+        : undefined;
+    throw new ApiError(response.status, resolveApiErrorMessage(response.status, parsed), details);
   }
 
   if (parsed.kind === 'empty') {

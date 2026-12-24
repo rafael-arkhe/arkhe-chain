@@ -231,7 +231,9 @@ impl TrlMaturityEntry {
                 trl_level: self.trl_level,
             });
         }
-        if self.threat_vector_summary.trim().is_empty() {
+        if self.threat_vector_summary.is_empty()
+            || self.threat_vector_summary.trim() != self.threat_vector_summary
+        {
             return Err(ComputeAttestationError::EmptyThreatVectorSummary {
                 mechanism_id: self.mechanism_id.clone(),
             });
@@ -278,7 +280,7 @@ impl ProofOfTrainingRecord {
         update_len_prefixed(&mut hasher, self.dataset_digest.as_bytes());
         update_len_prefixed(&mut hasher, self.hyperparameters_digest.as_bytes());
         hasher.update(self.declared_training_flops.to_le_bytes());
-        update_len_prefixed(&mut hasher, self.hardware_cluster_id.trim().as_bytes());
+        update_len_prefixed(&mut hasher, self.hardware_cluster_id.as_bytes());
         match self.tee_quote_digest {
             Some(tee_digest) => {
                 hasher.update([1u8]);
@@ -323,7 +325,9 @@ impl ProofOfTrainingRecord {
         if self.declared_training_flops == 0 {
             return Err(ComputeAttestationError::ZeroDeclaredTrainingFlops);
         }
-        if self.hardware_cluster_id.trim().is_empty() {
+        if self.hardware_cluster_id.is_empty()
+            || self.hardware_cluster_id.trim() != self.hardware_cluster_id
+        {
             return Err(ComputeAttestationError::EmptyHardwareClusterId);
         }
         match self.tee_quote_digest {
@@ -410,7 +414,7 @@ impl ComputeMeteringReceipt {
         for entry in &self.governance_mechanisms {
             update_len_prefixed(&mut hasher, entry.mechanism_id.trim().as_bytes());
             hasher.update([entry.trl_level, entry.vulnerability_tag()]);
-            update_len_prefixed(&mut hasher, entry.threat_vector_summary.trim().as_bytes());
+            update_len_prefixed(&mut hasher, entry.threat_vector_summary.as_bytes());
             hasher.update(entry.critical_rd_lag_months.to_le_bytes());
         }
         let out: [u8; 32] = hasher.finalize().into();

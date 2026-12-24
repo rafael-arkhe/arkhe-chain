@@ -101,5 +101,13 @@ python3 arkhe_melodic_pipeline.py \
 
 ## 6. Credenciais e Configuração
 
-- **AcoustID**: Configure a variável de ambiente `ACOUSTID_API_KEY` (placeholder `MY_ACOUSTID_API_KEY` em `arkhe_config.json` e `.env.example`).
-- **ACRCloud**: Configure `ACRCLOUD_TOKEN` (placeholder `MY_ACRCLOUD_TOKEN`) ou `ACRCLOUD_ACCESS_KEY`/`ACRCLOUD_ACCESS_SECRET` em variáveis de ambiente ou `arkhe_config.json`.
+- **AcoustID**: Configure via variável de ambiente `ACOUSTID_API_KEY` (consulte `.env.example`). Não versione chaves reais em `arkhe_config.json`, `arkhe_report.json` ou `README.md`.
+- **ACRCloud**: Configure via variáveis de ambiente `ACRCLOUD_TOKEN` (OpenAPI JWT Bearer Token) ou `ACRCLOUD_ACCESS_KEY` e `ACRCLOUD_ACCESS_SECRET` (HMAC), além de `ACRCLOUD_HOST` (consulte `.env.example`).
+
+### Rotação Obrigatória de Credenciais Expostas
+
+Credenciais previamente versionadas no histórico Git do repositório devem ser consideradas comprometidas:
+
+1. **AcoustID**: Revogue a chave de API anteriormente exposta no console do AcoustID, gere uma nova chave e injete-a exclusivamente via `ACOUSTID_API_KEY` no ambiente de execução ou cofre de segredos.
+2. **ACRCloud**: Revogue o OpenAPI JWT Bearer Token anteriormente exposto no console do ACRCloud, emita um novo token com escopo mínimo necessário (princípio do menor privilégio) e injete-o exclusivamente via `ACRCLOUD_TOKEN` (ou `ACRCLOUD_ACCESS_KEY`/`ACRCLOUD_ACCESS_SECRET`).
+3. **Verificação anti-regressão**: Execute `pytest -q apps/melodic-lab/tests/test_melodic_pipeline_governance.py` para garantir que nenhum segredo volte a ser versionado em `arkhe_config.json`, `arkhe_report.json` ou `README.md`.

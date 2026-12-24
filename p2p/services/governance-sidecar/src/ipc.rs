@@ -382,10 +382,17 @@ async fn dispatch_request_with_health(
         }
         IpcRequest::GetPolicyManifest => {
             let guard = engine.read().await;
-            IpcResponse::PolicyManifest {
-                sidecar_pubkey_hex: guard.sidecar_pubkey_hex(),
-                policy_digest: guard.policy_manifest().digest_hex(),
-                manifest: guard.policy_manifest().clone(),
+            match guard.policy_manifest().try_digest_hex() {
+                Ok(policy_digest) => IpcResponse::PolicyManifest {
+                    sidecar_pubkey_hex: guard.sidecar_pubkey_hex(),
+                    policy_digest,
+                    manifest: guard.policy_manifest().clone(),
+                },
+                Err(err) => IpcResponse::Error {
+                    message: format!(
+                        "Falha ao calcular digest canônico do manifesto de política: {err}"
+                    ),
+                },
             }
         }
         IpcRequest::GetWeightGateState { gate_id } => {

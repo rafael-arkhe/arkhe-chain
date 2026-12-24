@@ -187,7 +187,7 @@ fn select_store(
     {
         "default" => {}
         "hybrid-invariants" => {
-            use arkhe_ask::providers::invariant::{reranker_from_env, InvariantRetriever};
+            use arkhe_ask::providers::invariant::{async_reranker_from_env, InvariantRetriever};
             use std::io::Read;
             assert!(
                 !database_url.trim().is_empty(),
@@ -209,7 +209,7 @@ fn select_store(
             let corpus: Vec<StoredChunk> =
                 serde_json::from_slice(&bytes).expect("invariant snapshot JSON");
             let search_config = PgVectorSearchConfig::from_env()?;
-            let reranker = reranker_from_env()?;
+            let reranker = async_reranker_from_env()?;
             let store = InvariantRetriever::new(
                 PgVectorStore::lazy(database_url, embedder).with_search_config(search_config),
                 corpus,

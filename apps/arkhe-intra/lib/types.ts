@@ -511,11 +511,150 @@ export type EvaluationDecisionConfirmAction =
       readonly cycleId: string;
       readonly candidate: string;
     }
-  | {
+    | {
       readonly kind: 'rollback';
       readonly studyId: string;
       readonly studyName: string;
       readonly target: string;
       readonly targetLabel: string;
     };
+
+export type TotpAlgorithm = 'SHA1' | 'SHA256';
+
+export type TotpConfig = {
+  readonly algorithm: TotpAlgorithm;
+  readonly digits: 6 | 8;
+  readonly period: number;
+  readonly window: number;
+};
+
+export type TotpVerificationFailureReason =
+  | 'missing_code'
+  | 'invalid_format'
+  | 'invalid_secret'
+  | 'mismatch'
+  | 'replayed';
+
+export type TotpVerificationResult =
+  | {
+      readonly valid: true;
+      readonly step: number;
+      readonly drift: number;
+    }
+  | {
+      readonly valid: false;
+      readonly reason: TotpVerificationFailureReason;
+      readonly step: number | null;
+    };
+
+export type TotpSetupPayload = {
+  readonly secret: string;
+  readonly otpauthUri: string;
+  readonly issuer: string;
+  readonly accountName: string;
+  readonly algorithm: TotpAlgorithm;
+  readonly digits: 6 | 8;
+  readonly period: number;
+};
+
+export type TotpStatus = {
+  readonly enabled: boolean;
+  readonly pendingSetup: boolean;
+  readonly algorithm: TotpAlgorithm;
+  readonly digits: 6 | 8;
+  readonly period: number;
+  readonly enrolledAt: string | null;
+  readonly verifiedAt: string | null;
+};
+
+export interface TotpService {
+  generateSecret(byteLength?: number): string;
+  buildOtpauthUri(params: {
+    readonly secret: string;
+    readonly accountName: string;
+    readonly issuer?: string;
+    readonly algorithm?: TotpAlgorithm;
+    readonly digits?: 6 | 8;
+    readonly period?: number;
+  }): string;
+  generateCode(
+    secret: string,
+    options?: Partial<TotpConfig> & { readonly nowMs?: number },
+  ): string;
+  verifyCode(
+    secret: string,
+    code: string,
+    options?: Partial<TotpConfig> & {
+      readonly nowMs?: number;
+      readonly lastUsedStep?: number | null;
+    },
+  ): TotpVerificationResult;
+}
+
+export type LoginRequestContext = {
+  readonly ip?: string | null;
+  readonly userAgent?: string | null;
+  readonly origin?: string | null;
+  readonly nowMs?: number;
+};
+
+export type SuspiciousActivityKind =
+  | 'consecutive_auth_failures'
+  | 'totp_replay_attempt'
+  | 'new_ip_or_user_agent'
+  | 'anomalous_login_time'
+  | 'anomalous_origin';
+
+export type SuspiciousActivitySeverity = 'low' | 'medium' | 'high';
+
+export type SuspiciousActivityAlert = {
+  readonly id: string;
+  readonly kind: SuspiciousActivityKind;
+  readonly severity: SuspiciousActivitySeverity;
+  readonly userId: string | null;
+  readonly email: string | null;
+  readonly message: string;
+  readonly detectedAt: string;
+  readonly ip: string | null;
+  readonly userAgent: string | null;
+  readonly origin: string | null;
+  readonly metadata: Readonly<Record<string, string | number | boolean | null>>;
+};
+
+export interface SuspiciousActivityAlertSink {
+  emit(alert: SuspiciousActivityAlert): void | Promise<void>;
+}
+
+export type SuspiciousActivityPolicy = {
+  readonly failureAlertThreshold?: number;
+  readonly anomalousUtcStartHour?: number;
+  readonly anomalousUtcEndHour?: number;
+  readonly trustedOrigins?: readonly string[];
+};
+
+export type SecretProviderMode = 'local' | 'infisical';
+
+export type SecretProviderHealth = {
+  readonly provider: SecretProviderMode;
+  readonly enabled: boolean;
+  readonly ready: boolean;
+  readonly failClosed: boolean;
+  readonly environment: string | null;
+  readonly secretPath: string | null;
+};
+
+export type ApiKeySecretSyncStatus = {
+  readonly provider: SecretProviderMode;
+  readonly synced: boolean;
+  readonly secretName: string | null;
+  readonly secretPath: string | null;
+  readonly environment: string | null;
+};
+
+export type ApiKeyRotationContract = {
+  readonly rotatedKeyId: string;
+  readonly graceExpiresAt: string;
+  readonly secretSync?: ApiKeySecretSyncStatus;
+};
+
 

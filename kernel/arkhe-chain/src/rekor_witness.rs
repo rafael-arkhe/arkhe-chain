@@ -387,88 +387,13 @@ pub struct HttpRekorSubmitter {
 }
 
 fn build_rekor_http_client(timeout: Duration) -> Result<reqwest::Client, ChainError> {
-    let connect_timeout = DEFAULT_REKOR_CONNECT_TIMEOUT.min(timeout);
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(connect_timeout)
-        .timeout(timeout)
-        .build()
+    crate::ethereum::build_hardened_rpc_client(timeout, None)
         .map_err(|_| ChainError::ExternalAnchorRekor("http-client"))
 }
 
-fn is_forbidden_link_local_or_metadata_ip(host: &str) -> bool {
-    let bare = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
-    match bare.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(v4)) => v4.is_link_local(),
-        Ok(std::net::IpAddr::V6(v6)) => {
-            let segs = v6.segments();
-            if (segs[0] & 0xffc0) == 0xfe80 {
-                return true;
-            }
-            let is_v4_embedded = segs[0] == 0
-                && segs[1] == 0
-                && segs[2] == 0
-                && segs[3] == 0
-                && segs[4] == 0
-                && (segs[5] == 0xffff || segs[5] == 0);
-            is_v4_embedded && (segs[6] >> 8) == 169 && (segs[6] & 0xff) == 254
-        }
-        Err(_) => false,
-    }
-}
-
-fn is_loopback_host(host: &str) -> bool {
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    let bare = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
-    match bare.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
-        Ok(std::net::IpAddr::V6(v6)) => v6.is_loopback(),
-        Err(_) => false,
-    }
-}
-
 fn validate_rekor_base_url(raw: &str) -> Result<reqwest::Url, ChainError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(ChainError::ExternalAnchorRekor(
-            REKOR_ERR_INVALID_ENDPOINT_URL,
-        ));
-    }
-    let parsed = reqwest::Url::parse(trimmed)
-        .map_err(|_| ChainError::ExternalAnchorRekor(REKOR_ERR_INVALID_ENDPOINT_URL))?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(ChainError::ExternalAnchorRekor(
-            REKOR_ERR_INVALID_ENDPOINT_URL,
-        ));
-    }
-    let scheme = parsed.scheme();
-    if scheme != "https" && scheme != "http" {
-        return Err(ChainError::ExternalAnchorRekor(
-            REKOR_ERR_INVALID_ENDPOINT_URL,
-        ));
-    }
-    let host = parsed.host_str().ok_or(ChainError::ExternalAnchorRekor(
-        REKOR_ERR_INVALID_ENDPOINT_URL,
-    ))?;
-    if is_forbidden_link_local_or_metadata_ip(host) {
-        return Err(ChainError::ExternalAnchorRekor(
-            REKOR_ERR_INVALID_ENDPOINT_URL,
-        ));
-    }
-    if scheme == "http" && !is_loopback_host(host) {
-        return Err(ChainError::ExternalAnchorRekor(
-            REKOR_ERR_INVALID_ENDPOINT_URL,
-        ));
-    }
-    Ok(parsed)
+    crate::ethereum::validate_rpc_endpoint_url(raw)
+        .map_err(|_| ChainError::ExternalAnchorRekor(REKOR_ERR_INVALID_ENDPOINT_URL))
 }
 
 fn resolve_same_origin_conflict_location(

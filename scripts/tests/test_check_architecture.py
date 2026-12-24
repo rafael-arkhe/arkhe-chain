@@ -16,6 +16,7 @@ from check_architecture import (  # noqa: E402
     SLO_BUDGETS_REL_PATH,
     check_adr_catalog,
     check_connector_blueprints,
+    check_pure_verifier_dependencies,
     check_rust_members_against_registry,
     check_slo_budgets_parity,
     derive_rust_members,
@@ -251,6 +252,82 @@ class WorkspaceArchitectureRegistrationTests(unittest.TestCase):
                 ["kernel/arkhe-core", "kernel/arkhe-kernel"],
             )
 
+    def test_pure_verifier_rejects_target_cfg_forbidden_dependency(self):
+        """Pure verifier deve rejeitar dependências proibidas em target.<cfg>.dependencies e build-dependencies, permitindo apenas dev-dependencies."""
+        architecture = json.loads((ROOT / "config/architecture.json").read_text(encoding="utf-8"))
+        forbid = architecture["pure_verifier"]["forbid_dependencies"]
+        self.assertIn("rusqlite", forbid)
+
+        # 1. Dependência proibida sob [target.'cfg(not(target_arch = "wasm32"))'.dependencies] deve falhar fechado.
+        manifest_target_dep = tomllib.loads(
+            """
+[package]
+name = "arkhe-verify-core"
+version = "0.1.0"
+
+[dependencies]
+sha2 = "0.10"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rusqlite = { version = "0.43", features = ["bundled"], optional = true }
+"""
+        )
+        self.assertEqual(
+            check_pure_verifier_dependencies(manifest_target_dep, forbid),
+            ["rusqlite"],
+        )
+
+        # 2. Renomeação via `package = "rusqlite"` sob target.<cfg>.dependencies também deve falhar fechado.
+        manifest_target_renamed = tomllib.loads(
+            """
+[package]
+name = "arkhe-verify-core"
+version = "0.1.0"
+
+[target.'cfg(unix)'.dependencies]
+sqlite_alias = { package = "rusqlite", version = "0.43" }
+"""
+        )
+        self.assertEqual(
+            check_pure_verifier_dependencies(manifest_target_renamed, forbid),
+            ["rusqlite"],
+        )
+
+        # 3. Dependência proibida sob target.<cfg>.build-dependencies também deve falhar fechado.
+        manifest_target_build_dep = tomllib.loads(
+            """
+[package]
+name = "arkhe-verify-core"
+version = "0.1.0"
+
+[target.'cfg(not(target_arch = "wasm32"))'.build-dependencies]
+tokio = "1"
+"""
+        )
+        self.assertEqual(
+            check_pure_verifier_dependencies(manifest_target_build_dep, forbid),
+            ["tokio"],
+        )
+
+        # 4. Dependência em [dev-dependencies] ou [target.<cfg>.dev-dependencies] é permitida (escopo exclusivo de examples/tests).
+        manifest_dev_only = tomllib.loads(
+            """
+[package]
+name = "arkhe-verify-core"
+version = "0.1.0"
+
+[dependencies]
+sha2 = "0.10"
+
+[dev-dependencies]
+rusqlite = { version = "0.43", features = ["bundled"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tokio = "1"
+"""
+        )
+        self.assertEqual(check_pure_verifier_dependencies(manifest_dev_only, forbid), [])
+
 
 class SloBudgetsParityTests(unittest.TestCase):
     def test_slo_budgets_parity_passes_on_real_repo(self):
@@ -478,6 +555,12 @@ def test_rust_members_registry_contract_fails_closed_on_duplication_or_drift():
     WorkspaceArchitectureRegistrationTests(
         "test_rust_members_registry_contract_fails_closed_on_duplication_or_drift"
     ).test_rust_members_registry_contract_fails_closed_on_duplication_or_drift()
+
+
+def test_pure_verifier_rejects_target_cfg_forbidden_dependency():
+    WorkspaceArchitectureRegistrationTests(
+        "test_pure_verifier_rejects_target_cfg_forbidden_dependency"
+    ).test_pure_verifier_rejects_target_cfg_forbidden_dependency()
 
 
 def test_connector_blueprints_rejects_relaxed_timeouts_or_missing_witness_codes():

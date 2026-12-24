@@ -1,7 +1,7 @@
 {
-  "acoustid_api_key": "MY_ACOUSTID_API_KEY",
+  "acoustid_api_key": "",
   "acrcloud_host": "api.acrcloud.com",
-  "acrcloud_token": "MY_ACRCLOUD_TOKEN",
+  "acrcloud_token": "",
   "deezer_base": "https://api.deezer.com",
   "cache_db": "arkhe_cache.sqlite",
   "min_acoustid_score": 0.9,
