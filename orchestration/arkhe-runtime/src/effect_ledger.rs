@@ -200,14 +200,18 @@ fn validate_lower_hex_64(value: &str, field: &'static str) -> Result<(), EffectL
 /// Registro canônico de transição do Effect Ledger com serialização JSON determinística.
 ///
 /// IMPORTANTE: A ordem de declaração dos campos segue estritamente ordem lexicográfica
-/// (`fence`, `from_state`, `operation_id`, `reason`, `receipt_digest`, `schema_version`,
-/// `to_state`) para garantir bytes JSON idênticos ao `json.dumps(..., sort_keys=True,
-/// separators=(",", ":"))` do Python.
+/// (`fence`, `from_state`, `inner_probe_digest`, `operation_id`, `reason`, `receipt_digest`,
+/// `schema_version`, `to_state`) para garantir bytes JSON idênticos ao
+/// `json.dumps(..., sort_keys=True, separators=(",", ":"))` / JCS do Python.
+/// O campo `inner_probe_digest` (gate INT-G1) é omitido quando `None` para preservar
+/// compatibilidade retroativa com vetores canônicos sem sondagem interna.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EffectLedgerTransitionRecord {
     pub fence: u64,
     pub from_state: EffectLedgerState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inner_probe_digest: Option<String>,
     pub operation_id: String,
     pub reason: Option<String>,
     pub receipt_digest: Option<String>,
@@ -228,6 +232,7 @@ impl EffectLedgerTransitionRecord {
         let record = Self {
             fence,
             from_state,
+            inner_probe_digest: None,
             operation_id: operation_id.into(),
             reason,
             receipt_digest,
