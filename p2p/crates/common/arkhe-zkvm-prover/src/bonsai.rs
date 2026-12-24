@@ -2,11 +2,215 @@ use crate::{
     encode_canonical_risc0_seal, guest_image_id, sha256_bytes, verify_journal_header, ProofOutput,
     ProverError, RISC0_GROTH16_SELECTOR,
 };
-use reqwest::{Client, StatusCode};
-use serde::{Deserialize, Serialize};
+use reqwest::{Client, Response, StatusCode, Url};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
 const RISC0_VERSION_HEADER: &str = "3.1.0";
+
+/// Limite máximo de corpo de resposta JSON aceito do endpoint Bonsai (4 MiB).
+#[allow(dead_code)]
+pub(crate) const MAX_BONSAI_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+fn is_forbidden_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+    let is_benchmark = octets[0] == 198 && (octets[1] & 0xfe) == 18;
+    let is_this_network = octets[0] == 0;
+    let is_reserved = octets[0] >= 240;
+
+    ip.is_unspecified()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_multicast()
+        || is_cgnat
+        || is_benchmark
+        || is_this_network
+        || is_reserved
+}
+
+fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return !v4.is_loopback() && is_forbidden_ipv4(v4);
+    }
+
+    let segments = ip.segments();
+    let is_link_local = (segments[0] & 0xffc0) == 0xfe80;
+    let is_unique_local = (segments[0] & 0xfe00) == 0xfc00;
+    let is_site_local = (segments[0] & 0xffc0) == 0xfec0;
+    let is_documentation = segments[0] == 0x2001 && segments[1] == 0x0db8;
+    let is_ipv4_compat = segments[0..6] == [0, 0, 0, 0, 0, 0] && !ip.is_loopback();
+
+    ip.is_unspecified()
+        || ip.is_multicast()
+        || is_link_local
+        || is_unique_local
+        || is_site_local
+        || is_documentation
+        || is_ipv4_compat
+}
+
+fn parse_host_ip(host: &str) -> Option<IpAddr> {
+    let trimmed = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host);
+    trimmed.parse::<IpAddr>().ok()
+}
+
+#[allow(dead_code)]
+pub(crate) fn is_loopback_url(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if let Some(ip) = parse_host_ip(host) {
+        return match ip {
+            IpAddr::V4(v4) => v4.is_loopback(),
+            IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            }
+        };
+    }
+    let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+    normalized == "localhost" || normalized.ends_with(".localhost")
+}
+
+fn validate_bonsai_url_common(
+    raw: &str,
+    allow_query: bool,
+    map_err: impl Fn(String) -> ProverError,
+) -> Result<Url, ProverError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(map_err("URL Bonsai não pode estar vazia".into()));
+    }
+
+    let parsed = Url::parse(trimmed).map_err(|e| map_err(format!("URL Bonsai inválida: {e}")))?;
+
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(map_err(
+            "URL Bonsai não pode conter credenciais embutidas (user:pass@)".into(),
+        ));
+    }
+
+    if parsed.fragment().is_some() {
+        return Err(map_err("URL Bonsai não pode conter fragmento (#)".into()));
+    }
+
+    if !allow_query && parsed.query().is_some() {
+        return Err(map_err(
+            "BONSAI_API_URL não pode conter query string".into(),
+        ));
+    }
+
+    let allow_loopback = cfg!(any(test, debug_assertions));
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| map_err("URL Bonsai sem host válido".into()))?;
+
+    let is_loopback = if let Some(ip) = parse_host_ip(host) {
+        match ip {
+            IpAddr::V4(v4) if v4.is_loopback() => true,
+            IpAddr::V4(v4) if is_forbidden_ipv4(v4) => {
+                return Err(map_err(format!(
+                    "URL Bonsai bloqueada por política anti-SSRF (IPv4 não público: {v4})"
+                )));
+            }
+            IpAddr::V6(v6)
+                if v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()) =>
+            {
+                true
+            }
+            IpAddr::V6(v6) if is_forbidden_ipv6(v6) => {
+                return Err(map_err(format!(
+                    "URL Bonsai bloqueada por política anti-SSRF (IPv6 não público: {v6})"
+                )));
+            }
+            _ => false,
+        }
+    } else {
+        let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+        if normalized.is_empty() {
+            return Err(map_err("URL Bonsai com domínio vazio".into()));
+        }
+        if normalized == "localhost" || normalized.ends_with(".localhost") {
+            true
+        } else if normalized == "metadata.google.internal"
+            || normalized == "metadata"
+            || normalized == "instance-data"
+            || normalized.ends_with(".internal")
+            || normalized.ends_with(".local")
+        {
+            return Err(map_err(format!(
+                "URL Bonsai bloqueada por política anti-SSRF (host interno/metadados: {normalized})"
+            )));
+        } else {
+            false
+        }
+    };
+
+    if is_loopback && !allow_loopback {
+        return Err(map_err(
+            "URL Bonsai apontando para loopback não é permitida fora de ambiente de teste".into(),
+        ));
+    }
+
+    match parsed.scheme() {
+        "https" => Ok(parsed),
+        "http" if is_loopback && allow_loopback => Ok(parsed),
+        other => Err(map_err(format!(
+            "esquema '{other}' não permitido para URL Bonsai (exige https:// fora de loopback em teste)"
+        ))),
+    }
+}
+
+/// Valida fail-closed a URL base da API Bonsai (`BONSAI_API_URL`) contra SSRF.
+#[allow(dead_code)]
+pub(crate) fn validate_bonsai_endpoint_url(api_url: &str) -> Result<Url, ProverError> {
+    validate_bonsai_url_common(api_url, false, ProverError::InvalidConfig)
+}
+
+/// Valida fail-closed uma URL pré-assinada (`upload.url` / `input_upload.url`) retornada pelo Bonsai.
+#[allow(dead_code)]
+pub(crate) fn validate_bonsai_presigned_upload_url(upload_url: &str) -> Result<Url, ProverError> {
+    validate_bonsai_url_common(upload_url, true, ProverError::BonsaiHttp)
+}
+
+/// Lê e desserializa um corpo JSON de resposta HTTP Bonsai respeitando o teto `max_bytes`.
+#[allow(dead_code)]
+pub(crate) async fn read_bounded_json<T: DeserializeOwned>(
+    mut resp: Response,
+    max_bytes: usize,
+    context: &str,
+) -> Result<T, ProverError> {
+    if let Some(content_length) = resp.content_length() {
+        if content_length > max_bytes as u64 {
+            return Err(ProverError::BonsaiHttp(format!(
+                "{context}: corpo da resposta excede o limite de {max_bytes} bytes (Content-Length: {content_length})"
+            )));
+        }
+    }
+
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| ProverError::BonsaiHttp(format!("{context} leitura: {e}")))?
+    {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(ProverError::BonsaiHttp(format!(
+                "{context}: corpo da resposta excede o limite de {max_bytes} bytes"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+
+    serde_json::from_slice(&body)
+        .map_err(|e| ProverError::BonsaiHttp(format!("{context} json: {e}")))
+}
 
 #[derive(Deserialize)]
 struct UploadRes {
