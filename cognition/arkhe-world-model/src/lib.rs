@@ -4,8 +4,10 @@ use arkhe_cognition_sdk::Digest32;
 
 pub mod simulator;
 pub use simulator::{
-    CapabilityTier, CausalEdge, CausalGraph, CausalScenario, CausalSimulator, Intervention,
-    LinearScmBaselineSimulator, SimulationError, SimulationOutcome, DEFAULT_MINIMUM_SAMPLES,
+    is_d_separated, verify_backdoor_adjustment, BackdoorCheckResult, CapabilityTier,
+    CausalAlgorithmCardMetadata, CausalEdge, CausalGraph, CausalScenario, CausalSimulator,
+    DerivedEpistemicState, EpistemicTier, Intervention, LinearScmBaselineSimulator,
+    SimulationError, SimulationOutcome, AACA_CAUSAL_ALGORITHM_ID, DEFAULT_MINIMUM_SAMPLES,
 };
 
 #[derive(Debug)]

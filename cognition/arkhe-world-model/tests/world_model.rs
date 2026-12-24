@@ -501,3 +501,340 @@ fn linear_scm_calibration_derives_empirical_confidence_or_fails_closed_insuffici
     assert_eq!(cal_wer.confidence_bps, Some(8_000));
     assert!(cal_wer.evidence_refs.contains(&full_report.object_digest()));
 }
+
+#[test]
+fn backdoor_and_d_separation_reject_unblocked_confounder_and_collider_bias_fail_closed() {
+    use arkhe_world_model::{
+        is_d_separated, verify_backdoor_adjustment, AACA_CAUSAL_ALGORITHM_ID,
+    };
+    use std::collections::BTreeSet;
+
+    // 1. Confundidor clássico: confounder -> treatment, confounder -> outcome, treatment -> outcome.
+    let confounded = CausalGraph {
+        nodes: vec!["confounder".into(), "treatment".into(), "outcome".into()],
+        edges: vec![
+            CausalEdge {
+                from: "confounder".into(),
+                to: "treatment".into(),
+                weight_bps: 5_000,
+            },
+            CausalEdge {
+                from: "confounder".into(),
+                to: "outcome".into(),
+                weight_bps: 5_000,
+            },
+            CausalEdge {
+                from: "treatment".into(),
+                to: "outcome".into(),
+                weight_bps: 10_000,
+            },
+        ],
+    };
+
+    let empty_z = BTreeSet::new();
+    let confounder_z = BTreeSet::from(["confounder".to_string()]);
+
+    // No grafo completo, treatment -> outcome mantém ambos dependentes mesmo condicionando no confundidor.
+    assert!(!is_d_separated(&confounded, "treatment", "outcome", &empty_z).unwrap());
+    assert!(!is_d_separated(&confounded, "treatment", "outcome", &confounder_z).unwrap());
+
+    // Sem ajustar para `confounder`, existe caminho backdoor aberto -> rejeita fail-closed.
+    assert_eq!(
+        verify_backdoor_adjustment(&confounded, "treatment", "outcome", &empty_z).unwrap_err(),
+        SimulationError::BackdoorPathUnblocked {
+            treatment: "treatment".into(),
+            outcome: "outcome".into(),
+        }
+    );
+
+    // Ajustando para `confounder`, o critério backdoor é satisfeito com metadados A17.
+    let valid_backdoor =
+        verify_backdoor_adjustment(&confounded, "treatment", "outcome", &confounder_z).unwrap();
+    assert!(valid_backdoor.d_separated_in_mutilated_graph);
+    assert_eq!(valid_backdoor.adjustment_set, confounder_z);
+    assert_eq!(
+        valid_backdoor.algorithm_card.algorithm_id,
+        AACA_CAUSAL_ALGORITHM_ID
+    );
+    assert!(!valid_backdoor.algorithm_card.problem_class.is_empty());
+    assert!(!valid_backdoor.algorithm_card.inductive_bias.is_empty());
+
+    // 2. Estrutura de colisor (V-structure) e descendente de colisor:
+    // treatment -> collider <- outcome, collider -> collider_desc.
+    let collider_graph = CausalGraph {
+        nodes: vec![
+            "treatment".into(),
+            "outcome".into(),
+            "collider".into(),
+            "collider_desc".into(),
+        ],
+        edges: vec![
+            CausalEdge {
+                from: "treatment".into(),
+                to: "collider".into(),
+                weight_bps: 5_000,
+            },
+            CausalEdge {
+                from: "outcome".into(),
+                to: "collider".into(),
+                weight_bps: 5_000,
+            },
+            CausalEdge {
+                from: "collider".into(),
+                to: "collider_desc".into(),
+                weight_bps: 5_000,
+            },
+        ],
+    };
+
+    // Sem condicionar no colisor, treatment e outcome são d-separados.
+    assert!(is_d_separated(&collider_graph, "treatment", "outcome", &empty_z).unwrap());
+    // Condicionar no colisor ou em seu descendente abre o caminho (viés de seleção).
+    let collider_z = BTreeSet::from(["collider".to_string()]);
+    let collider_desc_z = BTreeSet::from(["collider_desc".to_string()]);
+    assert!(!is_d_separated(&collider_graph, "treatment", "outcome", &collider_z).unwrap());
+    assert!(!is_d_separated(&collider_graph, "treatment", "outcome", &collider_desc_z).unwrap());
+
+    // Condicionar em colisor descendente de treatment deve falhar fechado com ColliderSelectionBias.
+    assert!(matches!(
+        verify_backdoor_adjustment(&collider_graph, "treatment", "outcome", &collider_z),
+        Err(SimulationError::ColliderSelectionBias { ref variable, .. }) if variable == "collider"
+    ));
+    assert!(matches!(
+        verify_backdoor_adjustment(&collider_graph, "treatment", "outcome", &collider_desc_z),
+        Err(SimulationError::ColliderSelectionBias { ref variable, .. }) if variable == "collider_desc"
+    ));
+
+    // 3. M-bias (colisor NÃO descendente de treatment):
+    // u1 -> treatment, u1 -> m_collider, u2 -> m_collider, u2 -> outcome, treatment -> outcome.
+    let m_bias = CausalGraph {
+        nodes: vec![
+            "u1".into(),
+            "u2".into(),
+            "m_collider".into(),
+            "treatment".into(),
+            "outcome".into(),
+        ],
+        edges: vec![
+            CausalEdge {
+                from: "u1".into(),
+                to: "treatment".into(),
+                weight_bps: 5_000,
+            },
+            CausalEdge {
+                from: "u1".into(),
+                to: "m_collider".into(),
+                weight_bps: 5_000,
+            },
+            CausalEdge {
+                from: "u2".into(),
+                to: "m_collider".into(),
+                weight_bps: 5_000,
+            },
+            CausalEdge {
+                from: "u2".into(),
+                to: "outcome".into(),
+                weight_bps: 5_000,
+            },
+            CausalEdge {
+                from: "treatment".into(),
+                to: "outcome".into(),
+                weight_bps: 10_000,
+            },
+        ],
+    };
+
+    // Com conjunto vazio, o colisor m_collider bloqueia o caminho backdoor -> válido!
+    assert!(verify_backdoor_adjustment(&m_bias, "treatment", "outcome", &empty_z).is_ok());
+
+    // Condicionar em m_collider abre o caminho M-bias -> rejeita fail-closed como ColliderSelectionBias!
+    let m_z = BTreeSet::from(["m_collider".to_string()]);
+    assert!(matches!(
+        verify_backdoor_adjustment(&m_bias, "treatment", "outcome", &m_z),
+        Err(SimulationError::ColliderSelectionBias { ref variable, .. }) if variable == "m_collider"
+    ));
+
+    // Condicionar em {m_collider, u1} volta a bloquear o caminho aberto -> válido.
+    let m_and_u1_z = BTreeSet::from(["m_collider".to_string(), "u1".to_string()]);
+    assert!(verify_backdoor_adjustment(&m_bias, "treatment", "outcome", &m_and_u1_z).is_ok());
+}
+
+#[test]
+fn epistemic_state_derives_from_calibration_and_proof_artifacts_only() {
+    use arkhe_cognition_sdk::{
+        CanonicalEncode, EvidenceEnvelope, FormalInvariantProofRef, InvariantBackendId,
+    };
+    use arkhe_metacognition::{
+        self_model::{
+            calibrate_history, outcome_payload_digest, prediction_payload_digest, HistoryStatus,
+            ResolvedPrediction, CALIBRATION_REPORT_KIND, OUTCOME_KIND, PREDICTION_KIND,
+        },
+        CalibrationSnapshotContext,
+    };
+    use arkhe_world_model::{
+        CausalAlgorithmCardMetadata, DerivedEpistemicState, EpistemicTier,
+        AACA_CAUSAL_ALGORITHM_ID, DEFAULT_MINIMUM_SAMPLES,
+    };
+
+    // 1. Metadados AlgorithmCard (AACA-I8) rejeitam campos vazios ou algorithm_id inválido fail-closed.
+    let empty_bias = CausalAlgorithmCardMetadata {
+        algorithm_id: AACA_CAUSAL_ALGORITHM_ID.into(),
+        problem_class: "linear-scm-dag-backdoor-intervention".into(),
+        inductive_bias: "   ".into(),
+    };
+    assert!(matches!(
+        LinearScmBaselineSimulator::with_algorithm_card(empty_bias),
+        Err(SimulationError::MissingAlgorithmCardMetadata(_))
+    ));
+
+    let wrong_id = CausalAlgorithmCardMetadata {
+        algorithm_id: "A99".into(),
+        problem_class: "linear-scm-dag-backdoor-intervention".into(),
+        inductive_bias: "acyclic-linear-scm".into(),
+    };
+    assert!(matches!(
+        LinearScmBaselineSimulator::with_algorithm_card(wrong_id),
+        Err(SimulationError::MissingAlgorithmCardMetadata(_))
+    ));
+
+    // 2. Derivação epistêmica direta (AACA-I9): prova forjada/obsoleta nunca promove o estado.
+    let forged_proof = FormalInvariantProofRef {
+        params_digest: Digest32::ZERO,
+        abi_version: 0,
+        verdict_code: 0,
+        backend_id: InvariantBackendId::VerifyCore,
+        check_kind: "validate_causal_intervention".into(),
+    };
+    let uncal_forged = DerivedEpistemicState::derive(
+        HistoryStatus::InsufficientHistory,
+        None,
+        Some(&forged_proof),
+    );
+    assert_eq!(uncal_forged.tier(), EpistemicTier::Unverified);
+    assert!(!uncal_forged.has_valid_formal_proof());
+    assert!(!uncal_forged.is_calibrated());
+
+    let cal_no_proof =
+        DerivedEpistemicState::derive(HistoryStatus::DescriptiveMetricsAvailable, Some(8_500), None);
+    assert_eq!(cal_no_proof.tier(), EpistemicTier::EmpiricallyCalibrated);
+    assert!(cal_no_proof.is_calibrated());
+    assert!(!cal_no_proof.has_valid_formal_proof());
+
+    // Sem confidence_bps, mesmo com status DescriptiveMetricsAvailable, não promove para calibrado.
+    let missing_conf =
+        DerivedEpistemicState::derive(HistoryStatus::DescriptiveMetricsAvailable, None, None);
+    assert_eq!(missing_conf.tier(), EpistemicTier::Unverified);
+    assert!(!missing_conf.is_calibrated());
+
+    // 3. Integração real com LinearScmBaselineSimulator:
+    //    - sem calibração -> FormallyCheckedUncalibrated (tem prova formal real do VerifyCoreBackend)
+    //    - com calibração real (>= 20 amostras) -> CalibratedAndFormallyVerified
+    let sim = LinearScmBaselineSimulator::new();
+    let scenario = CausalScenario {
+        graph: CausalGraph {
+            nodes: vec!["x".into(), "y".into()],
+            edges: vec![CausalEdge {
+                from: "x".into(),
+                to: "y".into(),
+                weight_bps: 8_000,
+            }],
+        },
+        initial_values_bps: BTreeMap::from([("x".into(), 10_000)]),
+        interventions: vec![],
+        target_variable: "y".into(),
+        intervention_metrics: None,
+    };
+
+    let (uncal_out, uncal_wer) = sim.simulate_causal(&scenario).unwrap();
+    assert_eq!(
+        uncal_out.algorithm_card.algorithm_id,
+        AACA_CAUSAL_ALGORITHM_ID
+    );
+    assert_eq!(
+        uncal_out.epistemic_state.tier(),
+        EpistemicTier::FormallyCheckedUncalibrated
+    );
+    assert!(!uncal_out.epistemic_state.is_calibrated());
+    assert!(uncal_out.epistemic_state.has_valid_formal_proof());
+    assert_eq!(
+        uncal_out.epistemic_state.formal_proof_params_digest(),
+        uncal_wer
+            .formal_invariant_proof
+            .as_ref()
+            .map(|p| p.params_digest)
+    );
+
+    // Constrói coorte calibrada real com DEFAULT_MINIMUM_SAMPLES amostras.
+    let cohort = Digest32::blake3(b"TEST:WORLD:AACA:COHORT:v1\0", b"scm-aaca-cohort");
+    let mut pairs = Vec::new();
+    let mut envelopes = Vec::new();
+    for i in 0..DEFAULT_MINIMUM_SAMPLES {
+        let predicted_bps = 8_000u16;
+        let predicted_at = 1_700_000_000i64 + i64::from(i) * 10;
+        let resolved_at = predicted_at + 5;
+        let observed = i < 16;
+        let pred_ref = Digest32::blake3(b"TEST:WORLD:AACA:PRED:v1\0", format!("p-{i}").as_bytes());
+        let out_ref = Digest32::blake3(b"TEST:WORLD:AACA:OUT:v1\0", format!("o-{i}").as_bytes());
+        envelopes.push(EvidenceEnvelope {
+            record_hash: pred_ref,
+            kind: PREDICTION_KIND.into(),
+            subject: cohort,
+            payload_digest: prediction_payload_digest(cohort, predicted_bps, predicted_at).unwrap(),
+            policy_digest: None,
+            causal_parents: vec![],
+        });
+        envelopes.push(EvidenceEnvelope {
+            record_hash: out_ref,
+            kind: OUTCOME_KIND.into(),
+            subject: pred_ref,
+            payload_digest: outcome_payload_digest(pred_ref, observed, resolved_at).unwrap(),
+            policy_digest: None,
+            causal_parents: vec![pred_ref],
+        });
+        pairs.push(ResolvedPrediction {
+            prediction_ref: pred_ref,
+            outcome_ref: out_ref,
+            predicted_bps,
+            observed,
+            predicted_at,
+            resolved_at,
+        });
+    }
+    let reader_for_cal = EvidenceReader::from_snapshot(envelopes.clone()).unwrap();
+    let (report, _) =
+        calibrate_history(cohort, DEFAULT_MINIMUM_SAMPLES, &pairs, &reader_for_cal).unwrap();
+    let report_digest = report.object_digest();
+    envelopes.push(EvidenceEnvelope {
+        record_hash: report_digest,
+        kind: CALIBRATION_REPORT_KIND.into(),
+        subject: cohort,
+        payload_digest: report_digest,
+        policy_digest: None,
+        causal_parents: vec![],
+    });
+    let full_reader = EvidenceReader::from_snapshot(envelopes).unwrap();
+
+    let (cal_out, cal_wer) = sim
+        .simulate_causal_calibrated(
+            &scenario,
+            Some(CalibrationSnapshotContext {
+                report: Some(&report),
+                predicted_bps: 8_000,
+                evidence: &full_reader,
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        cal_out.epistemic_state.tier(),
+        EpistemicTier::CalibratedAndFormallyVerified
+    );
+    assert!(cal_out.epistemic_state.is_calibrated());
+    assert!(cal_out.epistemic_state.has_valid_formal_proof());
+    assert_eq!(
+        cal_out.epistemic_state.formal_proof_params_digest(),
+        cal_wer
+            .formal_invariant_proof
+            .as_ref()
+            .map(|p| p.params_digest)
+    );
+}

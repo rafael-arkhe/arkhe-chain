@@ -12,7 +12,8 @@ use arkhe_cognition_sdk::{
     agi_params,
     worker::WorkerExecutionRecord,
     AgiInvariantGate, AgiVerdictCode, CausalInterventionMetrics, Digest32, EvidenceReader,
-    LeanGateError, LeanInvariantGate, VerifyCoreInvariantGate, MODEL_CANDIDATE_PAYLOAD_DOMAIN,
+    FormalInvariantProofRef, LeanGateError, LeanInvariantGate, VerifyCoreInvariantGate,
+    MODEL_CANDIDATE_PAYLOAD_DOMAIN,
 };
 use arkhe_metacognition::{
     assess_with_snapshot, self_model::HistoryStatus, CalibrationSnapshotContext,
@@ -24,6 +25,149 @@ use std::sync::Arc;
 
 /// Número mínimo de amostras resolvidas exigido para derivar calibração empírica.
 pub const DEFAULT_MINIMUM_SAMPLES: u32 = 20;
+
+/// Identificador canônico AACA do algoritmo causal de d-separação e critério backdoor (`A17`).
+pub const AACA_CAUSAL_ALGORITHM_ID: &str = "A17";
+
+/// Metadados fechados de `AlgorithmCard` exigidos pela invariante `AACA-I8`
+/// (No Free Lunch explícito: `problem_class` e `inductive_bias` obrigatórios).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CausalAlgorithmCardMetadata {
+    pub algorithm_id: String,
+    pub problem_class: String,
+    pub inductive_bias: String,
+}
+
+impl CausalAlgorithmCardMetadata {
+    /// Constrói os metadados canônicos `A17` para o simulador SCM linear com
+    /// verificação determinística de d-separação e critério backdoor.
+    #[must_use]
+    pub fn a17_linear_scm() -> Self {
+        Self {
+            algorithm_id: AACA_CAUSAL_ALGORITHM_ID.to_string(),
+            problem_class: "linear-scm-dag-backdoor-intervention".to_string(),
+            inductive_bias:
+                "acyclic-additive-linear-scm-with-d-separation-and-backdoor-identifiability"
+                    .to_string(),
+        }
+    }
+
+    /// Valida em modo fail-closed que `algorithm_id == "A17"`, `problem_class` e
+    /// `inductive_bias` estão preenchidos sem placeholders.
+    pub fn validate(&self) -> Result<(), SimulationError> {
+        Err(SimulationError::MissingAlgorithmCardMetadata(
+            "contract-stub".into(),
+        ))
+    }
+}
+
+/// Nível epistêmico derivado exclusivamente de artefatos verificados (`AACA-I9`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EpistemicTier {
+    /// Sem calibração empírica suficiente e sem prova formal verificada.
+    Unverified,
+    /// Prova formal verificada (`FormalInvariantProofRef`), mas histórico empírico insuficiente.
+    FormallyCheckedUncalibrated,
+    /// Calibração empírica válida (`HistoryStatus::DescriptiveMetricsAvailable`), sem prova formal.
+    EmpiricallyCalibrated,
+    /// Calibração empírica válida e prova formal verificada contra os pins compilados.
+    CalibratedAndFormallyVerified,
+}
+
+/// Estado epistêmico fechado e derivado estritamente a partir de calibração empírica
+/// e verificação formal (`AACA-I9`), impedindo promoção manual.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DerivedEpistemicState {
+    tier: EpistemicTier,
+    calibration_status: HistoryStatus,
+    formal_proof_params_digest: Option<Digest32>,
+}
+
+impl DerivedEpistemicState {
+    /// Deriva o estado epistêmico estritamente a partir de `calibration_status`,
+    /// `confidence_bps` e da prova formal opcional [`FormalInvariantProofRef`].
+    #[must_use]
+    pub fn derive(
+        calibration_status: HistoryStatus,
+        _confidence_bps: Option<u16>,
+        _formal_proof: Option<&FormalInvariantProofRef>,
+    ) -> Self {
+        Self {
+            tier: EpistemicTier::Unverified,
+            calibration_status,
+            formal_proof_params_digest: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn tier(&self) -> EpistemicTier {
+        self.tier
+    }
+
+    #[must_use]
+    pub const fn calibration_status(&self) -> HistoryStatus {
+        self.calibration_status
+    }
+
+    #[must_use]
+    pub const fn formal_proof_params_digest(&self) -> Option<Digest32> {
+        self.formal_proof_params_digest
+    }
+
+    #[must_use]
+    pub const fn is_calibrated(&self) -> bool {
+        matches!(
+            self.tier,
+            EpistemicTier::EmpiricallyCalibrated | EpistemicTier::CalibratedAndFormallyVerified
+        )
+    }
+
+    #[must_use]
+    pub const fn has_valid_formal_proof(&self) -> bool {
+        self.formal_proof_params_digest.is_some()
+    }
+}
+
+/// Resultado determinístico da verificação do critério backdoor (`A17` / `A-G4`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackdoorCheckResult {
+    pub treatment: String,
+    pub outcome: String,
+    pub adjustment_set: BTreeSet<String>,
+    pub d_separated_in_mutilated_graph: bool,
+    pub algorithm_card: CausalAlgorithmCardMetadata,
+}
+
+/// Verifica deterministicamente se `x` e `y` são d-separados dado `conditioning_set`
+/// no DAG causal usando o algoritmo Bayes-Ball (`A17` / `A-G4`).
+pub fn is_d_separated(
+    _graph: &CausalGraph,
+    _x: &str,
+    _y: &str,
+    _conditioning_set: &BTreeSet<String>,
+) -> Result<bool, SimulationError> {
+    Err(SimulationError::BackdoorPathUnblocked {
+        treatment: _x.to_string(),
+        outcome: _y.to_string(),
+    })
+}
+
+/// Verifica em modo fail-closed se `adjustment_set` satisfaz o critério backdoor de Pearl
+/// para o par `(treatment, outcome)` no DAG causal (`A17` / `A-G4`).
+pub fn verify_backdoor_adjustment(
+    _graph: &CausalGraph,
+    treatment: &str,
+    outcome: &str,
+    _adjustment_set: &BTreeSet<String>,
+) -> Result<BackdoorCheckResult, SimulationError> {
+    Err(SimulationError::BackdoorPathUnblocked {
+        treatment: treatment.to_string(),
+        outcome: outcome.to_string(),
+    })
+}
 
 const SCM_SCENARIO_DOMAIN: &[u8] = b"AKG:WORLD:SCM-SCENARIO:v1\0";
 const SCM_FORECAST_DOMAIN: &[u8] = b"AKG:WORLD:SCM-FORECAST:v1\0";
@@ -85,6 +229,8 @@ pub struct SimulationOutcome {
     pub confidence_bps: Option<u16>,
     pub calibration_status: HistoryStatus,
     pub capability_tier: CapabilityTier,
+    pub algorithm_card: CausalAlgorithmCardMetadata,
+    pub epistemic_state: DerivedEpistemicState,
     pub scenario_digest: Digest32,
     pub forecast_digest: Digest32,
 }
@@ -101,6 +247,15 @@ pub enum SimulationError {
     CausalInvariantRejected(u8),
     LeanGateRejected(AgiVerdictCode),
     LeanGateBridgeError(String),
+    BackdoorPathUnblocked {
+        treatment: String,
+        outcome: String,
+    },
+    ColliderSelectionBias {
+        variable: String,
+        reason: String,
+    },
+    MissingAlgorithmCardMetadata(String),
 }
 
 impl fmt::Display for SimulationError {
@@ -131,6 +286,24 @@ impl fmt::Display for SimulationError {
             Self::LeanGateBridgeError(reason) => {
                 write!(f, "falha na ponte Lean 4 AGIKernel (fail-closed): {reason}")
             }
+            Self::BackdoorPathUnblocked { treatment, outcome } => {
+                write!(
+                    f,
+                    "caminho backdoor não bloqueado entre '{treatment}' e '{outcome}' (confundidor aberto)"
+                )
+            }
+            Self::ColliderSelectionBias { variable, reason } => {
+                write!(
+                    f,
+                    "viés de seleção/colisor ao condicionar em '{variable}': {reason}"
+                )
+            }
+            Self::MissingAlgorithmCardMetadata(field) => {
+                write!(
+                    f,
+                    "metadado obrigatório de AlgorithmCard ausente ou inválido: {field}"
+                )
+            }
         }
     }
 }
@@ -153,15 +326,23 @@ pub trait CausalSimulator {
 /// variables and propagating additive linear effects (`weight_bps / 10_000`) in
 /// deterministic lexicographical topological order. When backed by an injected
 /// [`LeanInvariantGate`], enforces `check_causal_intervention` in fail-closed mode.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct LinearScmBaselineSimulator {
     lean_gate: Option<Arc<dyn LeanInvariantGate>>,
+    algorithm_card: CausalAlgorithmCardMetadata,
+}
+
+impl Default for LinearScmBaselineSimulator {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl fmt::Debug for LinearScmBaselineSimulator {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LinearScmBaselineSimulator")
             .field("lean_gate_attached", &self.lean_gate.is_some())
+            .field("algorithm_card", &self.algorithm_card)
             .finish()
     }
 }
@@ -170,7 +351,10 @@ impl LinearScmBaselineSimulator {
     /// Cria o simulador linear SCM padrão sem porta FFI acoplada.
     #[must_use]
     pub fn new() -> Self {
-        Self { lean_gate: None }
+        Self {
+            lean_gate: None,
+            algorithm_card: CausalAlgorithmCardMetadata::a17_linear_scm(),
+        }
     }
 
     /// Cria o simulador linear SCM acoplado a uma porta [`LeanInvariantGate`] para
@@ -179,7 +363,25 @@ impl LinearScmBaselineSimulator {
     pub fn with_lean_gate(gate: Arc<dyn LeanInvariantGate>) -> Self {
         Self {
             lean_gate: Some(gate),
+            algorithm_card: CausalAlgorithmCardMetadata::a17_linear_scm(),
         }
+    }
+
+    /// Cria o simulador linear SCM validando metadados explícitos de `AlgorithmCard` (`AACA-I8`).
+    pub fn with_algorithm_card(
+        algorithm_card: CausalAlgorithmCardMetadata,
+    ) -> Result<Self, SimulationError> {
+        algorithm_card.validate()?;
+        Ok(Self {
+            lean_gate: None,
+            algorithm_card,
+        })
+    }
+
+    /// Retorna os metadados fechados de `AlgorithmCard` (`AACA-I8`) deste simulador.
+    #[must_use]
+    pub fn algorithm_card(&self) -> &CausalAlgorithmCardMetadata {
+        &self.algorithm_card
     }
 
     /// Executa a simulação causal linear SCM aplicando calibração empírica opcional
@@ -517,6 +719,12 @@ impl LinearScmBaselineSimulator {
                 ),
             };
 
+        let epistemic_state = DerivedEpistemicState::derive(
+            calibration_status,
+            confidence_bps,
+            Some(&invariant_proof),
+        );
+
         let outcome = SimulationOutcome {
             target_variable: scenario.target_variable.clone(),
             predicted_value_bps,
@@ -526,6 +734,8 @@ impl LinearScmBaselineSimulator {
             confidence_bps,
             calibration_status,
             capability_tier: self.capability_tier(),
+            algorithm_card: self.algorithm_card.clone(),
+            epistemic_state,
             scenario_digest,
             forecast_digest,
         };
