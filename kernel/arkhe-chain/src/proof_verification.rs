@@ -330,10 +330,10 @@ impl EvmStaticCallGroth16Verifier {
     }
 
     fn execute_eth_call(&self, calldata: &[u8]) -> Result<bool, ChainError> {
+        let parsed_url = crate::ethereum::validate_rpc_endpoint_url(&self.rpc_url)?;
         if let Some(auth) = &self.auth {
             auth.validate()?;
         }
-        let rpc_url = self.rpc_url.clone();
         let timeout = self.timeout;
         let auth = self.auth.clone();
         let to_hex = format!("0x{}", hex::encode(self.verifier_address));
@@ -357,11 +357,8 @@ impl EvmStaticCallGroth16Verifier {
                 .build()
                 .map_err(|_| ChainError::RpcUnavailable)?;
             rt.block_on(async move {
-                let client = reqwest::Client::builder()
-                    .timeout(timeout)
-                    .build()
-                    .map_err(|_| ChainError::RpcUnavailable)?;
-                let mut req = client.post(&rpc_url).json(&payload);
+                let client = crate::ethereum::build_hardened_rpc_client(timeout, None)?;
+                let mut req = client.post(parsed_url).json(&payload);
                 if let Some(auth) = &auth {
                     req = auth.apply_reqwest(req)?;
                 }
@@ -375,10 +372,12 @@ impl EvmStaticCallGroth16Verifier {
                 if !response.status().is_success() {
                     return Err(ChainError::RpcUnavailable);
                 }
-                response
-                    .json::<Value>()
-                    .await
-                    .map_err(|_| ChainError::RpcUnavailable)
+                crate::ethereum::read_bounded_json(
+                    response,
+                    crate::ethereum::MAX_RPC_RESPONSE_BYTES,
+                )
+                .await
+                .map_err(|_| ChainError::RpcUnavailable)
             })
         };
 

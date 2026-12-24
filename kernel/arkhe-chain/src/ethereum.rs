@@ -29,7 +29,6 @@ pub const MAX_SYNC_COMMITTEE_SIZE: usize = 1024;
 pub(crate) const DEFAULT_RPC_CONNECT_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(5);
 /// Timeout padrão de requisição completa para clientes RPC HTTP/HTTPS endurecidos.
-#[allow(dead_code)]
 pub(crate) const DEFAULT_RPC_REQUEST_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(5);
 /// Limite máximo de bytes aceitos no corpo de resposta HTTP de endpoints RPC (`2 MiB`).
@@ -121,7 +120,6 @@ pub(crate) fn build_hardened_rpc_client(
 }
 
 /// Lê o corpo de uma resposta HTTP impondo teto estrito de bytes (`max_bytes`).
-#[allow(dead_code)]
 pub(crate) async fn read_bounded_body(
     mut resp: reqwest::Response,
     max_bytes: usize,
@@ -148,7 +146,6 @@ pub(crate) async fn read_bounded_body(
 }
 
 /// Lê e desserializa um corpo JSON HTTP impondo teto estrito de bytes (`max_bytes`).
-#[allow(dead_code)]
 pub(crate) async fn read_bounded_json(
     resp: reqwest::Response,
     max_bytes: usize,
@@ -1062,35 +1059,32 @@ pub(crate) fn post_json_with_config(
     auth: Option<&RpcAuth>,
     custom_root_ca_pem: Option<&[u8]>,
 ) -> Result<String, ChainError> {
-    let (secure, rest) = if let Some(rest) = endpoint.strip_prefix("https://") {
-        (true, rest)
-    } else if let Some(rest) = endpoint.strip_prefix("http://") {
-        (false, rest)
-    } else {
-        return Err(ChainError::RpcUnavailable);
-    };
+    use std::net::ToSocketAddrs;
+
+    let parsed_url = validate_rpc_endpoint_url(endpoint)?;
+    let secure = parsed_url.scheme() == "https";
     let auth_header = match auth {
         Some(cfg) => cfg.format_header_line()?,
         None => String::new(),
     };
-    let (host_port, path) = rest.split_once('/').unwrap_or((rest, ""));
-    let (host, port) = host_port
-        .split_once(':')
-        .unwrap_or((host_port, if secure { "443" } else { "80" }));
-    let port: u16 = port.parse().map_err(|_| ChainError::RpcUnavailable)?;
-    let mut stream =
-        std::net::TcpStream::connect((host, port)).map_err(|_| ChainError::RpcUnavailable)?;
-    stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-        .map_err(|_| ChainError::RpcTimeout)?;
-    stream
-        .set_write_timeout(Some(std::time::Duration::from_secs(5)))
-        .map_err(|_| ChainError::RpcTimeout)?;
-    let request = format!(
-        "POST /{path} HTTP/1.1\r\nHost: {host_port}\r\n{auth_header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    let raw = if secure {
+    let host_raw = parsed_url.host_str().ok_or(ChainError::RpcUnavailable)?;
+    let bare_host = host_raw
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host_raw);
+    let port = parsed_url
+        .port_or_known_default()
+        .ok_or(ChainError::RpcUnavailable)?;
+    let host_header = match parsed_url.port() {
+        Some(explicit_port) => format!("{host_raw}:{explicit_port}"),
+        None => host_raw.to_string(),
+    };
+    let path_and_query = match parsed_url.query() {
+        Some(q) => format!("{}?{q}", parsed_url.path()),
+        None => parsed_url.path().to_string(),
+    };
+
+    let tls_connector = if secure {
         let mut builder = native_tls::TlsConnector::builder();
         if let Some(ca_bytes) = custom_root_ca_pem {
             let cert = native_tls::Certificate::from_pem(ca_bytes)
@@ -1098,9 +1092,49 @@ pub(crate) fn post_json_with_config(
                 .map_err(|_| ChainError::RpcAuth)?;
             builder.add_root_certificate(cert);
         }
-        let connector = builder.build().map_err(|_| ChainError::RpcUnavailable)?;
+        Some(builder.build().map_err(|_| ChainError::RpcUnavailable)?)
+    } else {
+        None
+    };
+
+    let addrs: Vec<std::net::SocketAddr> = (bare_host, port)
+        .to_socket_addrs()
+        .map_err(|_| ChainError::RpcUnavailable)?
+        .collect();
+    if addrs.is_empty() {
+        return Err(ChainError::RpcUnavailable);
+    }
+    let mut stream_opt = None;
+    let mut last_timed_out = false;
+    for addr in addrs {
+        match std::net::TcpStream::connect_timeout(&addr, DEFAULT_RPC_CONNECT_TIMEOUT) {
+            Ok(s) => {
+                stream_opt = Some(s);
+                break;
+            }
+            Err(err) => {
+                last_timed_out = err.kind() == std::io::ErrorKind::TimedOut;
+            }
+        }
+    }
+    let mut stream = stream_opt.ok_or(if last_timed_out {
+        ChainError::RpcTimeout
+    } else {
+        ChainError::RpcUnavailable
+    })?;
+    stream
+        .set_read_timeout(Some(DEFAULT_RPC_REQUEST_TIMEOUT))
+        .map_err(|_| ChainError::RpcTimeout)?;
+    stream
+        .set_write_timeout(Some(DEFAULT_RPC_REQUEST_TIMEOUT))
+        .map_err(|_| ChainError::RpcTimeout)?;
+    let request = format!(
+        "POST {path_and_query} HTTP/1.1\r\nHost: {host_header}\r\n{auth_header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let raw = if let Some(connector) = tls_connector {
         let mut tls = connector
-            .connect(host, stream)
+            .connect(bare_host, stream)
             .map_err(|_| ChainError::RpcUnavailable)?;
         read_response(&mut tls, &request)?
     } else {
@@ -1108,8 +1142,6 @@ pub(crate) fn post_json_with_config(
     };
     String::from_utf8(raw).map_err(|_| ChainError::RpcUnavailable)
 }
-
-const RPC_BODY_LIMIT: usize = 1024 * 1024;
 
 fn read_response<S: std::io::Read + std::io::Write>(
     stream: &mut S,
@@ -1127,7 +1159,7 @@ fn read_response<S: std::io::Read + std::io::Write>(
         if read == 0 {
             return take_body_at_end(&buf);
         }
-        if buf.len() + read > RPC_BODY_LIMIT {
+        if buf.len().saturating_add(read) > MAX_RPC_RESPONSE_BYTES + 16 * 1024 {
             return Err(ChainError::RpcUnavailable);
         }
         buf.extend_from_slice(&tmp[..read]);
@@ -1151,6 +1183,7 @@ fn check_http_status(head: &str) -> Result<(), ChainError> {
     }
     Ok(())
 }
+
 fn take_body(buf: &[u8]) -> Result<Option<Vec<u8>>, ChainError> {
     let Some(split) = header_end(buf) else {
         return Ok(None);
@@ -1162,9 +1195,16 @@ fn take_body(buf: &[u8]) -> Result<Option<Vec<u8>>, ChainError> {
         return decode_chunked(payload);
     }
     match content_length(head) {
+        Some(len) if len > MAX_RPC_RESPONSE_BYTES => Err(ChainError::RpcUnavailable),
         Some(len) if payload.len() >= len => Ok(Some(payload[..len].to_vec())),
         Some(_) => Ok(None),
-        None => Ok(None),
+        None => {
+            if payload.len() > MAX_RPC_RESPONSE_BYTES {
+                Err(ChainError::RpcUnavailable)
+            } else {
+                Ok(None)
+            }
+        }
     }
 }
 
@@ -1180,10 +1220,13 @@ fn take_body_at_end(buf: &[u8]) -> Result<Vec<u8>, ChainError> {
         };
     }
     if let Some(len) = content_length(head) {
-        if payload.len() < len {
+        if len > MAX_RPC_RESPONSE_BYTES || payload.len() < len {
             return Err(ChainError::RpcUnavailable);
         }
         return Ok(payload[..len].to_vec());
+    }
+    if payload.len() > MAX_RPC_RESPONSE_BYTES {
+        return Err(ChainError::RpcUnavailable);
     }
     Ok(payload.to_vec())
 }
@@ -1219,7 +1262,7 @@ fn decode_chunked(mut payload: &[u8]) -> Result<Option<Vec<u8>>, ChainError> {
             std::str::from_utf8(&payload[..line_end]).map_err(|_| ChainError::RpcUnavailable)?;
         let size_hex = line.split(';').next().unwrap_or(line).trim();
         let size = usize::from_str_radix(size_hex, 16).map_err(|_| ChainError::RpcUnavailable)?;
-        if size > RPC_BODY_LIMIT {
+        if size > MAX_RPC_RESPONSE_BYTES {
             return Err(ChainError::RpcUnavailable);
         }
         let data_at = line_end + 2;
@@ -1232,7 +1275,7 @@ fn decode_chunked(mut payload: &[u8]) -> Result<Option<Vec<u8>>, ChainError> {
         if &payload[data_at + size..data_at + size + 2] != b"\r\n" {
             return Err(ChainError::RpcUnavailable);
         }
-        if out.len() + size > RPC_BODY_LIMIT {
+        if out.len().saturating_add(size) > MAX_RPC_RESPONSE_BYTES {
             return Err(ChainError::RpcUnavailable);
         }
         out.extend_from_slice(&payload[data_at..data_at + size]);

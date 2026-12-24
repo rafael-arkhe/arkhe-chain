@@ -379,7 +379,8 @@ impl HttpSettlementRpc {
     }
 
     fn execute_settlement(&self, raw_tx: &[u8]) -> Result<RpcOutcome, ChainError> {
-        let rpc_url = self.config.rpc_url.clone();
+        let parsed_url = crate::ethereum::validate_rpc_endpoint_url(&self.config.rpc_url)?;
+        let rpc_url = parsed_url.to_string();
         let auth = self.config.auth.clone();
         let timeout = self.config.timeout;
         let poll_interval = self.config.poll_interval;
@@ -392,10 +393,7 @@ impl HttpSettlementRpc {
                 .build()
                 .map_err(|_| ChainError::RpcUnavailable)?;
             rt.block_on(async move {
-                let client = reqwest::Client::builder()
-                    .timeout(timeout)
-                    .build()
-                    .map_err(|_| ChainError::RpcUnavailable)?;
+                let client = crate::ethereum::build_hardened_rpc_client(timeout, None)?;
 
                 let send_payload = json!({
                     "jsonrpc": "2.0",
@@ -459,11 +457,7 @@ impl SettlementRpc for HttpSettlementRpc {
         if self.config.rpc_url.trim().is_empty() {
             return Err(ChainError::RpcAbsent);
         }
-        if !self.config.rpc_url.trim().starts_with("http://")
-            && !self.config.rpc_url.trim().starts_with("https://")
-        {
-            return Err(ChainError::RpcUnavailable);
-        }
+        crate::ethereum::validate_rpc_endpoint_url(&self.config.rpc_url)?;
         if let Some(auth) = &self.config.auth {
             auth.validate()?;
         }
@@ -517,13 +511,7 @@ async fn post_jsonrpc(
     if !response.status().is_success() {
         return Err(ChainError::RpcUnavailable);
     }
-    response.json::<Value>().await.map_err(|err| {
-        if err.is_timeout() {
-            ChainError::RpcTimeout
-        } else {
-            ChainError::RpcUnavailable
-        }
-    })
+    crate::ethereum::read_bounded_json(response, crate::ethereum::MAX_RPC_RESPONSE_BYTES).await
 }
 
 fn u64_to_abi_word(value: u64) -> [u8; 32] {
