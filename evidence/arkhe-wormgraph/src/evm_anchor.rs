@@ -12,6 +12,111 @@ use sha3::{Digest, Keccak256};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Limite máximo de corpo de resposta JSON-RPC EVM aceito (2 MiB).
+pub const MAX_EVM_RPC_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+#[allow(dead_code)]
+const DEFAULT_EVM_RPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
+fn is_loopback_host(host: &str) -> bool {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if bare.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(std::net::IpAddr::V6(v6)) => v6.is_loopback(),
+        Err(_) => false,
+    }
+}
+
+fn is_forbidden_evm_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    v4.is_link_local() || v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast()
+}
+
+fn is_forbidden_evm_host(host: &str) -> bool {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    let lower = bare.trim_end_matches('.').to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "metadata.google.internal" | "metadata.goog" | "metadata" | "instance-data"
+    ) {
+        return true;
+    }
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => is_forbidden_evm_ipv4(v4),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_forbidden_evm_ipv4(mapped);
+            }
+            let segs = v6.segments();
+            if segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254] {
+                return true;
+            }
+            let is_v4_compatible = segs[0] == 0
+                && segs[1] == 0
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0;
+            if is_v4_compatible && (segs[6] != 0 || segs[7] > 1) {
+                let v4 = std::net::Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    (segs[6] & 0xff) as u8,
+                    (segs[7] >> 8) as u8,
+                    (segs[7] & 0xff) as u8,
+                );
+                return is_forbidden_evm_ipv4(v4);
+            }
+            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+            v6.is_unspecified() || v6.is_multicast() || is_link_local
+        }
+        Err(_) => false,
+    }
+}
+
+/// Valida o endpoint JSON-RPC EVM contra SSRF: rejeita `userinfo`, endereços
+/// link-local (`169.254.0.0/16`, `fe80::/10`), endpoints de metadados
+/// (`metadata.google.internal`, `fd00:ec2::254`) e `http://` não-loopback.
+pub fn validate_evm_rpc_endpoint(raw: &str) -> Result<String, AnchorError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AnchorError("endpoint JSON-RPC EVM vazio".into()));
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| AnchorError(format!("endpoint JSON-RPC EVM inválido: {e}")))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(AnchorError(
+            "endpoint JSON-RPC EVM não pode conter credenciais userinfo".into(),
+        ));
+    }
+    let scheme = parsed.scheme();
+    if scheme != "https" && scheme != "http" {
+        return Err(AnchorError(
+            "endpoint JSON-RPC EVM deve usar esquema https ou http (loopback)".into(),
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| AnchorError("endpoint JSON-RPC EVM deve incluir host válido".into()))?;
+    if is_forbidden_evm_host(host) {
+        return Err(AnchorError(
+            "endpoint JSON-RPC EVM bloqueado por proteção anti-SSRF (host proibido)".into(),
+        ));
+    }
+    if scheme == "http" && !is_loopback_host(host) {
+        return Err(AnchorError(
+            "endpoint JSON-RPC EVM com http em texto claro só é permitido em loopback".into(),
+        ));
+    }
+    Ok(parsed.to_string())
+}
+
 /// Configuração do cliente JSON-RPC para `WormGraphCheckpointAnchor.sol`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvmAnchorConfig {
@@ -463,4 +568,165 @@ fn decode_hex_prefixed(hex_str: &str) -> Result<Vec<u8>, AnchorError> {
         .trim_start_matches("0x")
         .trim_start_matches("0X");
     hex::decode(trimmed).map_err(|e| AnchorError(format!("invalid hex string: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn json_rpc_evm_transport_rejects_ssrf_redirect_and_oversized_response() {
+        let contract = "0x1111111111111111111111111111111111111111";
+
+        // 1. Rejeição anti-SSRF, userinfo e http:// não-loopback.
+        for forbidden in [
+            "",
+            "not-a-url",
+            "http://169.254.169.254/latest/meta-data",
+            "https://169.254.169.254/rpc",
+            "https://[fe80::1]/rpc",
+            "https://metadata.google.internal/rpc",
+            "https://user:pass@evm.example/rpc",
+            "http://evm.example/rpc",
+        ] {
+            let cfg = EvmAnchorConfig::new(forbidden, contract).expect("endereço EVM válido");
+            assert!(
+                JsonRpcEvmTransport::new(cfg).is_err(),
+                "JsonRpcEvmTransport::new deve rejeitar endpoint proibido: {forbidden}"
+            );
+        }
+
+        // 2. Bloqueio de HTTP 302 sem contatar o destino do redirecionamento.
+        let redirect_hits = Arc::new(AtomicUsize::new(0));
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_port = target_listener.local_addr().unwrap().port();
+        let hits_clone = Arc::clone(&redirect_hits);
+        let target_handle = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = target_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+                let body = r#"{"jsonrpc":"2.0","id":1,"result":"0x"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_port = redirect_listener.local_addr().unwrap().port();
+        let redirect_handle = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = redirect_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let redirect_cfg =
+            EvmAnchorConfig::new(format!("http://127.0.0.1:{redirect_port}"), contract).unwrap();
+        let redirect_transport =
+            JsonRpcEvmTransport::new(redirect_cfg).expect("endpoint loopback válido");
+        let redirect_err = redirect_transport
+            .fetch_checkpoint("tenant-a", "stream-1", 1)
+            .await
+            .expect_err("JsonRpcEvmTransport deve rejeitar HTTP 302");
+        assert!(
+            redirect_err.0.contains("302"),
+            "erro HTTP 302 esperado, obtido: {}",
+            redirect_err.0
+        );
+        assert_eq!(
+            redirect_hits.load(Ordering::SeqCst),
+            0,
+            "Policy::none() deve impedir acesso ao destino do redirecionamento"
+        );
+        redirect_handle.abort();
+        target_handle.abort();
+
+        // 3. Rejeição de resposta JSON-RPC > 2 MiB (Content-Length e chunked).
+        let oversized_body = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"result":"0x","pad":"{}"}}"#,
+            "e".repeat(MAX_EVM_RPC_RESPONSE_BYTES + 1024)
+        );
+        let cl_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cl_port = cl_listener.local_addr().unwrap().port();
+        let cl_handle = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = cl_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    oversized_body.len()
+                );
+                let _ = stream.write_all(header.as_bytes()).await;
+                let _ = stream.write_all(oversized_body.as_bytes()).await;
+            }
+        });
+
+        let cl_cfg = EvmAnchorConfig::new(format!("http://127.0.0.1:{cl_port}"), contract).unwrap();
+        let cl_transport = JsonRpcEvmTransport::new(cl_cfg).expect("endpoint loopback válido");
+        let cl_err = cl_transport
+            .fetch_checkpoint("tenant-a", "stream-1", 1)
+            .await
+            .expect_err("JsonRpcEvmTransport deve rejeitar resposta > 2 MiB (Content-Length)");
+        assert!(
+            cl_err.0.contains("2 MiB") || cl_err.0.contains("limite"),
+            "erro de limite de 2 MiB esperado (Content-Length), obtido: {}",
+            cl_err.0
+        );
+        cl_handle.abort();
+
+        let chunked_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let chunked_port = chunked_listener.local_addr().unwrap().port();
+        let chunked_handle = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = chunked_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                let chunk = vec![b'A'; 64 * 1024];
+                let chunk_header = format!("{:x}\r\n", chunk.len());
+                for _ in 0..33 {
+                    if stream.write_all(chunk_header.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    if stream.write_all(&chunk).await.is_err() {
+                        break;
+                    }
+                    if stream.write_all(b"\r\n").await.is_err() {
+                        break;
+                    }
+                }
+                let _ = stream.write_all(b"0\r\n\r\n").await;
+            }
+        });
+
+        let chunked_cfg =
+            EvmAnchorConfig::new(format!("http://127.0.0.1:{chunked_port}"), contract).unwrap();
+        let chunked_transport =
+            JsonRpcEvmTransport::new(chunked_cfg).expect("endpoint loopback válido");
+        let chunked_err = chunked_transport
+            .fetch_checkpoint("tenant-a", "stream-1", 1)
+            .await
+            .expect_err("JsonRpcEvmTransport deve rejeitar resposta chunked > 2 MiB");
+        assert!(
+            chunked_err.0.contains("2 MiB") || chunked_err.0.contains("limite"),
+            "erro de limite de 2 MiB esperado (chunked), obtido: {}",
+            chunked_err.0
+        );
+        chunked_handle.abort();
+    }
 }
