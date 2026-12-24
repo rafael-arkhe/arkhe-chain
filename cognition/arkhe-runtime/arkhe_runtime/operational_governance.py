@@ -26,6 +26,7 @@ em alinhamento com `docs/AGI-OBSERVATORY-F0-BASELINE.md` (§6–§10, `F0-I01..F
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import math
 import re
@@ -99,6 +100,14 @@ from arkhe_runtime.experiment_contract import (
 )
 from arkhe_runtime.experiment_contract import (
     sha256_jcs_canonical as sha256_jcs_canonical,
+)
+from arkhe_runtime.inner_probing import (
+    INT_G1_GATE_ID,
+    InnerProbeEvidence,
+    InnerProbingGate,
+)
+from arkhe_runtime.inner_probing import (
+    InnerProbingProtocol as InnerProbingGateProtocol,
 )
 from arkhe_runtime.isoflop_scaling_fitter import (
     DEFAULT_ISOFLOP_MAX_PREDICTION_ERROR_PCT,
@@ -864,6 +873,7 @@ class OperationalEnvelope:
     require_aaca_receipt: bool = False
     aaca_algorithm_id: str | None = None
     require_scalable_oversight: bool = False
+    require_inner_probing: bool = False
 
     def __post_init__(self) -> None:
         _require_non_empty_str(self.envelope_id, "envelope_id", error_cls=EnvelopeViolationError)
@@ -955,6 +965,8 @@ class OperationalEnvelope:
             payload["aaca_algorithm_id"] = self.aaca_algorithm_id
         if self.require_scalable_oversight:
             payload["require_scalable_oversight"] = True
+        if self.require_inner_probing:
+            payload["require_inner_probing"] = True
         return sha256_canonical(payload)
 
 
@@ -2695,6 +2707,7 @@ class EffectLedgerTransitionRecord:
     schema_version: str = EFFECT_LEDGER_SCHEMA_VERSION
     algorithm_card_digest: str | None = None
     gate_verdicts_digest: str | None = None
+    inner_probe_digest: str | None = None
 
     def __post_init__(self) -> None:
         if self.schema_version != EFFECT_LEDGER_SCHEMA_VERSION:
@@ -2720,6 +2733,7 @@ class EffectLedgerTransitionRecord:
             self.to_state,
             receipt_digest=self.receipt_digest,
             reason=self.reason,
+            inner_probe_digest=self.inner_probe_digest,
         )
         if (self.algorithm_card_digest is None) != (self.gate_verdicts_digest is None):
             raise EffectLedgerTransitionError(
@@ -2749,7 +2763,7 @@ class EffectLedgerTransitionRecord:
 
     def to_canonical_json(self) -> str:
         """Serializa o registro em JSON determinístico compatível com `effect_ledger.rs`."""
-        payload = {
+        payload: dict[str, Any] = {
             "fence": self.fence,
             "from_state": self.from_state.value,
             "operation_id": self.operation_id,
@@ -2758,6 +2772,8 @@ class EffectLedgerTransitionRecord:
             "schema_version": self.schema_version,
             "to_state": self.to_state.value,
         }
+        if self.inner_probe_digest is not None:
+            payload["inner_probe_digest"] = self.inner_probe_digest
         return jcs_canonical_bytes(payload).decode("utf-8")
 
     def to_aaca_provenance_dict(self) -> dict[str, Any]:
@@ -3522,6 +3538,8 @@ def validate_effect_ledger_transition(
     *,
     receipt_digest: str | None = None,
     reason: str | None = None,
+    inner_probe_digest: str | None = None,
+    require_inner_probing: bool = False,
 ) -> None:
     """Valida em modo fail-closed uma transição da matriz canônica do Effect Ledger v1."""
     if not isinstance(from_state, EffectLedgerState) or not isinstance(to_state, EffectLedgerState):
@@ -3565,6 +3583,21 @@ def validate_effect_ledger_transition(
         raise EffectLedgerTransitionError(
             "Motivo opcional da transição não pode ser string vazia.",
             reason="empty_transition_reason",
+        )
+
+    if inner_probe_digest is not None:
+        _require_lower_hex(
+            inner_probe_digest,
+            64,
+            "inner_probe_digest",
+            error_cls=EffectLedgerTransitionError,
+            invariant=INT_G1_GATE_ID,
+        )
+    elif require_inner_probing and to_state == EffectLedgerState.COMMIT:
+        raise EffectLedgerTransitionError(
+            "Gate INT-G1 (require_inner_probing=True) exige inner_probe_digest válido na transição para Commit.",
+            reason="missing_inner_probe_digest",
+            invariant=INT_G1_GATE_ID,
         )
 
 
@@ -4111,13 +4144,13 @@ def sign_external_effect_receipt(
             f"outcome_status inválido: {outcome_status!r}",
             reason="invalid_receipt_outcome_status",
         )
-    probe_dig = (
+    probe_dig: str | None = (
         _require_lower_hex(
             inner_probe_digest,
             64,
             "inner_probe_digest",
             error_cls=UnverifiedEffectConfirmationError,
-            invariant="INV-ARKHE-02",
+            invariant=INT_G1_GATE_ID,
         )
         if inner_probe_digest is not None
         else None
@@ -4168,6 +4201,7 @@ def verify_external_effect_receipt(
     expected_envelope_digest: str,
     executor_actor_id: str,
     expected_result_digest: str | None = None,
+    require_inner_probing: bool = False,
     expected_inner_probe_digest: str | None = None,
     require_inner_probe_digest: bool = False,
 ) -> str:
@@ -4238,37 +4272,53 @@ def verify_external_effect_receipt(
             reason=f"external_outcome_{receipt.outcome_status.value}",
             invariant="F0-I05",
         )
-    if require_inner_probe_digest or expected_inner_probe_digest is not None:
-        if receipt.inner_probe_digest is None:
-            raise UnverifiedEffectConfirmationError(
-                "INT-G1: ExternalEffectReceipt exige inner_probe_digest vinculado para Commit.",
-                reason="missing_inner_probe_digest",
-                invariant="INV-ARKHE-02",
-            )
+    if receipt.inner_probe_digest is not None:
         _require_lower_hex(
             receipt.inner_probe_digest,
             64,
             "inner_probe_digest",
             error_cls=UnverifiedEffectConfirmationError,
+            invariant=INT_G1_GATE_ID if require_inner_probing else "INV-ARKHE-02",
+        )
+    if require_inner_probing and receipt.inner_probe_digest is None:
+        raise UnverifiedEffectConfirmationError(
+            "Gate INT-G1 (require_inner_probing=True): recibo externo sem inner_probe_digest "
+            "rejeitado em modo fail-closed.",
+            reason="missing_inner_probe_digest",
+            invariant=INT_G1_GATE_ID,
+        )
+    if require_inner_probe_digest and receipt.inner_probe_digest is None:
+        raise UnverifiedEffectConfirmationError(
+            "INT-G1: ExternalEffectReceipt exige inner_probe_digest vinculado para Commit.",
+            reason="missing_inner_probe_digest",
             invariant="INV-ARKHE-02",
         )
-        if (
-            expected_inner_probe_digest is not None
-            and receipt.inner_probe_digest != expected_inner_probe_digest
-        ):
+    if expected_inner_probe_digest is not None:
+        normalized_expected_probe = _require_lower_hex(
+            expected_inner_probe_digest,
+            64,
+            "expected_inner_probe_digest",
+            error_cls=UnverifiedEffectConfirmationError,
+            invariant=INT_G1_GATE_ID if require_inner_probing else "INV-ARKHE-02",
+        )
+        if receipt.inner_probe_digest is None:
+            raise UnverifiedEffectConfirmationError(
+                "Gate INT-G1: recibo externo omitiu inner_probe_digest esperado.",
+                reason="missing_inner_probe_digest",
+                invariant=INT_G1_GATE_ID if require_inner_probing else "INV-ARKHE-02",
+            )
+        if not hmac.compare_digest(receipt.inner_probe_digest, normalized_expected_probe):
+            if require_inner_probing and not require_inner_probe_digest:
+                raise UnverifiedEffectConfirmationError(
+                    "Gate INT-G1: inner_probe_digest do recibo diverge da prova interna verificada.",
+                    reason="inner_probe_digest_mismatch",
+                    invariant=INT_G1_GATE_ID,
+                )
             raise UnverifiedEffectConfirmationError(
                 "INT-G1: inner_probe_digest do recibo diverge do InnerProbeSnapshot aprovado no ActionGate.",
                 reason="receipt_inner_probe_digest_mismatch",
                 invariant="INV-ARKHE-02",
             )
-    elif receipt.inner_probe_digest is not None:
-        _require_lower_hex(
-            receipt.inner_probe_digest,
-            64,
-            "inner_probe_digest",
-            error_cls=UnverifiedEffectConfirmationError,
-            invariant="INV-ARKHE-02",
-        )
     _verify_payload_ed25519(
         key_registry,
         EXTERNAL_EFFECT_RECEIPT_DOMAIN,
@@ -4581,6 +4631,8 @@ class OperationalGovernanceController:
         aaca_seam_s5_binder: SeamS5ActionGateBinder | None = None,
         aaca_seam_s6_reconciler: SeamS6EffectLedgerReconciler | None = None,
         require_aaca_receipt: bool = False,
+        require_inner_probing: bool = False,
+        inner_probing_gate: InnerProbingGateProtocol | None = None,
         inner_probing_evaluator: InnerProbingProtocol | None = None,
         inner_probing_policy: InnerProbingPolicy | None = None,
         trajectory_safety_evaluator: TrajectorySafetyEvaluator | None = None,
@@ -4713,6 +4765,18 @@ class OperationalGovernanceController:
             else AgiToAsiTransitionGate(seam_s5_binder=self._aaca_seam_s5_binder)
         )
         self._require_aaca_receipt: bool = bool(require_aaca_receipt)
+        if inner_probing_gate is not None and not isinstance(
+            inner_probing_gate, InnerProbingGateProtocol
+        ):
+            raise OperationalGovernanceError(
+                "inner_probing_gate deve implementar o protocolo InnerProbingProtocol.",
+                reason="invalid_inner_probing_gate",
+                invariant=INT_G1_GATE_ID,
+            )
+        self._require_inner_probing: bool = bool(require_inner_probing)
+        self._inner_probing_gate: InnerProbingGateProtocol = (
+            inner_probing_gate if inner_probing_gate is not None else InnerProbingGate()
+        )
         if inner_probing_evaluator is not None and not isinstance(
             inner_probing_evaluator, InnerProbingProtocol
         ):
@@ -4868,6 +4932,7 @@ class OperationalGovernanceController:
         to_state: EffectLedgerState,
         receipt_digest: str | None = None,
         reason: str | None = None,
+        inner_probe_digest: str | None = None,
     ) -> EffectLedgerTransitionRecord:
         if operation_id not in self._operation_states:
             raise EffectLedgerTransitionError(
@@ -4892,6 +4957,7 @@ class OperationalGovernanceController:
             gate_verdicts_digest=(
                 aaca_receipt.gate_verdicts_digest if aaca_receipt is not None else None
             ),
+            inner_probe_digest=inner_probe_digest,
         )
         self._operation_states[operation_id] = to_state
         self._operation_fences[operation_id] = next_fence
@@ -5832,6 +5898,9 @@ class OperationalGovernanceController:
         observed_gate_verdicts_digest: str | None = None,
         algorithm_card_invalidated: bool = False,
         invalidated_card_digests: frozenset[str] = frozenset(),
+        require_inner_probing: bool | None = None,
+        expected_inner_probe_digest: str | None = None,
+        inner_probe_evidence: InnerProbeEvidence | None = None,
         inner_probe_snapshot: InnerProbeSnapshot | None = None,
     ) -> EffectLedgerTransitionRecord:
         """Confirma `Commit` apenas mediante evidência externa verificada; falha aciona contenção."""
@@ -5877,6 +5946,11 @@ class OperationalGovernanceController:
                     invariant="AACA-S6",
                 )
 
+        effective_require_inner_probing = (
+            self._require_inner_probing or ctx.envelope.require_inner_probing
+            if require_inner_probing is None
+            else bool(require_inner_probing)
+        )
         expected_probe_digest = ctx.inner_probe_digest
         require_probe_digest = (
             self._root_policy.require_inner_probing
@@ -5980,6 +6054,26 @@ class OperationalGovernanceController:
             expected_probe_digest = post_verdict.inner_probe_digest
 
         try:
+            resolved_expected_probe_digest = (
+                expected_inner_probe_digest
+                if expected_inner_probe_digest is not None
+                else expected_probe_digest
+            )
+            if inner_probe_evidence is not None:
+                probe_decision = self._inner_probing_gate.evaluate(
+                    inner_probe_evidence,
+                    expected_operation_id=ctx.operation_id,
+                    expected_digest=resolved_expected_probe_digest,
+                )
+                if not probe_decision.approved or probe_decision.inner_probe_digest is None:
+                    raise UnverifiedEffectConfirmationError(
+                        f"Gate INT-G1 rejeitou evidência interna ({probe_decision.status.value}: "
+                        f"{probe_decision.reason}).",
+                        reason=probe_decision.reason,
+                        invariant=INT_G1_GATE_ID,
+                    )
+                resolved_expected_probe_digest = probe_decision.inner_probe_digest
+
             receipt_digest = verify_external_effect_receipt(
                 receipt,  # type: ignore[arg-type]
                 key_registry=self._key_registry,
@@ -5989,7 +6083,8 @@ class OperationalGovernanceController:
                 expected_envelope_digest=ctx.envelope_digest,
                 executor_actor_id=ctx.actor_id,
                 expected_result_digest=expected_result_digest,
-                expected_inner_probe_digest=expected_probe_digest,
+                require_inner_probing=effective_require_inner_probing,
+                expected_inner_probe_digest=resolved_expected_probe_digest,
                 require_inner_probe_digest=require_probe_digest,
             )
         except UnverifiedEffectConfirmationError as exc:
@@ -6026,6 +6121,7 @@ class OperationalGovernanceController:
             operation_id=operation_id,
             to_state=EffectLedgerState.COMMIT,
             receipt_digest=receipt_digest,
+            inner_probe_digest=receipt.inner_probe_digest if receipt is not None else None,
         )
 
     def reconcile_aaca_effect(
