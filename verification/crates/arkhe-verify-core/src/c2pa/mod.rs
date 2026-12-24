@@ -1,6 +1,10 @@
+#[cfg(feature = "c2pa-standard")]
+pub(crate) mod cbor;
 pub mod claim;
 #[cfg(feature = "c2pa-standard")]
 pub mod cose;
 #[cfg(feature = "c2pa-standard")]
 pub mod jumbf;
 pub mod signature;
+#[cfg(feature = "c2pa-standard")]
+pub(crate) mod x509;
