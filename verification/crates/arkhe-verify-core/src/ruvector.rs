@@ -142,6 +142,221 @@ pub mod rvqs {
         /// Valida integralmente cabeçalho, tamanho exato e SHA-256 do payload `.rvqs`.
         fn verify(&self, bytes: &[u8]) -> Result<RvqsSeed, RvqsError>;
     }
+
+    impl QuantizationScheme {
+        /// Converte um código numérico `u16` para [`QuantizationScheme`] em modo *fail-closed*.
+        pub fn from_u16(code: u16) -> Result<Self, RvqsError> {
+            match code {
+                1 => Ok(Self::Ternary158Bit),
+                2 => Ok(Self::Int8Symmetric),
+                3 => Ok(Self::Int4Blockwise),
+                4 => Ok(Self::Binary1Bit),
+                scheme => Err(RvqsError::UnsupportedQuantizationScheme { scheme }),
+            }
+        }
+
+        /// Retorna o código binário canônico `u16` do esquema de quantização.
+        pub const fn as_u16(self) -> u16 {
+            self as u16
+        }
+    }
+
+    /// Implementação determinística padrão do codec e validador `.rvqs`.
+    #[derive(Debug, Clone, Copy, Default)]
+    pub struct DeterministicRvqsCodec;
+
+    impl RvqsCodec for DeterministicRvqsCodec {
+        fn encode(&self, seed: &RvqsSeed) -> Result<Vec<u8>, RvqsError> {
+            pack_rvqs_seed(seed)
+        }
+    }
+
+    impl RvqsValidator for DeterministicRvqsCodec {
+        fn parse_header(&self, bytes: &[u8]) -> Result<RvqsHeader, RvqsError> {
+            parse_rvqs_header(bytes)
+        }
+
+        fn verify(&self, bytes: &[u8]) -> Result<RvqsSeed, RvqsError> {
+            verify_rvqs(bytes)
+        }
+    }
+
+    fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+        let mut diff = 0u8;
+        for i in 0..32 {
+            diff |= a[i] ^ b[i];
+        }
+        diff == 0
+    }
+
+    fn validate_header_fields(header: &RvqsHeader) -> Result<(), RvqsError> {
+        if header.version != RVQS_FORMAT_VERSION {
+            return Err(RvqsError::UnsupportedVersion {
+                expected: RVQS_FORMAT_VERSION,
+                actual: header.version,
+            });
+        }
+        let unknown_bits = header.flags & !RVQS_KNOWN_FLAGS_MASK;
+        if unknown_bits != 0 {
+            return Err(RvqsError::UnknownFlags {
+                flags: header.flags,
+                unknown_bits,
+            });
+        }
+        if header.dimension == 0 {
+            return Err(RvqsError::ZeroDimension);
+        }
+        if header.payload_len == 0 {
+            return Err(RvqsError::EmptyPayload);
+        }
+        if header.payload_len > RVQS_MAX_PAYLOAD_BYTES {
+            return Err(RvqsError::PayloadTooLarge {
+                actual: header.payload_len,
+                max: RVQS_MAX_PAYLOAD_BYTES,
+            });
+        }
+        if header.payload_sha256 == [0u8; 32] {
+            return Err(RvqsError::ZeroPayloadDigest);
+        }
+        Ok(())
+    }
+
+    /// Empacota metadados e payload bruto em um artefato binário `.rvqs` com cabeçalho fixo de 64 bytes.
+    pub fn pack_rvqs(
+        quantization_scheme: QuantizationScheme,
+        flags: u32,
+        dimension: u32,
+        seed_epoch: u64,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, RvqsError> {
+        let payload_len = payload.len() as u64;
+        let payload_sha256 = crate::hash::sha256(payload);
+        let header = RvqsHeader {
+            version: RVQS_FORMAT_VERSION,
+            quantization_scheme,
+            flags,
+            dimension,
+            payload_len,
+            seed_epoch,
+            payload_sha256,
+        };
+        let seed = RvqsSeed {
+            header,
+            payload: payload.to_vec(),
+        };
+        pack_rvqs_seed(&seed)
+    }
+
+    /// Serializa um [`RvqsSeed`] validado no formato binário canônico `.rvqs`.
+    pub fn pack_rvqs_seed(seed: &RvqsSeed) -> Result<Vec<u8>, RvqsError> {
+        validate_header_fields(&seed.header)?;
+        let actual_len = seed.payload.len() as u64;
+        if actual_len < seed.header.payload_len {
+            return Err(RvqsError::TruncatedPayload {
+                expected: seed.header.payload_len,
+                actual: actual_len,
+            });
+        }
+        if actual_len > seed.header.payload_len {
+            return Err(RvqsError::TrailingBytes {
+                expected: seed.header.payload_len,
+                actual: actual_len,
+            });
+        }
+        let computed = crate::hash::sha256(&seed.payload);
+        if !ct_eq_32(&computed, &seed.header.payload_sha256) {
+            return Err(RvqsError::PayloadDigestMismatch {
+                expected: seed.header.payload_sha256,
+                actual: computed,
+            });
+        }
+
+        let total_len =
+            RVQS_HEADER_LEN
+                .checked_add(seed.payload.len())
+                .ok_or(RvqsError::PayloadTooLarge {
+                    actual: actual_len,
+                    max: RVQS_MAX_PAYLOAD_BYTES,
+                })?;
+        let mut out = Vec::with_capacity(total_len);
+        out.extend_from_slice(&RVQS_MAGIC);
+        out.extend_from_slice(&seed.header.version.to_le_bytes());
+        out.extend_from_slice(&seed.header.quantization_scheme.as_u16().to_le_bytes());
+        out.extend_from_slice(&seed.header.flags.to_le_bytes());
+        out.extend_from_slice(&seed.header.dimension.to_le_bytes());
+        out.extend_from_slice(&seed.header.payload_len.to_le_bytes());
+        out.extend_from_slice(&seed.header.seed_epoch.to_le_bytes());
+        out.extend_from_slice(&seed.header.payload_sha256);
+        debug_assert_eq!(out.len(), RVQS_HEADER_LEN);
+        out.extend_from_slice(&seed.payload);
+        Ok(out)
+    }
+
+    /// Analisa e valida o cabeçalho binário fixo de 64 bytes de uma semente `.rvqs`.
+    pub fn parse_rvqs_header(bytes: &[u8]) -> Result<RvqsHeader, RvqsError> {
+        if bytes.len() < RVQS_HEADER_LEN {
+            return Err(RvqsError::TruncatedHeader {
+                expected: RVQS_HEADER_LEN,
+                actual: bytes.len(),
+            });
+        }
+        let magic: [u8; 4] = bytes[0..4].try_into().expect("slice de 4 bytes");
+        if magic != RVQS_MAGIC {
+            return Err(RvqsError::InvalidMagic { actual: magic });
+        }
+        let version = u16::from_le_bytes(bytes[4..6].try_into().expect("slice de 2 bytes"));
+        let scheme_code = u16::from_le_bytes(bytes[6..8].try_into().expect("slice de 2 bytes"));
+        let quantization_scheme = QuantizationScheme::from_u16(scheme_code)?;
+        let flags = u32::from_le_bytes(bytes[8..12].try_into().expect("slice de 4 bytes"));
+        let dimension = u32::from_le_bytes(bytes[12..16].try_into().expect("slice de 4 bytes"));
+        let payload_len = u64::from_le_bytes(bytes[16..24].try_into().expect("slice de 8 bytes"));
+        let seed_epoch = u64::from_le_bytes(bytes[24..32].try_into().expect("slice de 8 bytes"));
+        let payload_sha256: [u8; 32] = bytes[32..64].try_into().expect("slice de 32 bytes");
+
+        let header = RvqsHeader {
+            version,
+            quantization_scheme,
+            flags,
+            dimension,
+            payload_len,
+            seed_epoch,
+            payload_sha256,
+        };
+        validate_header_fields(&header)?;
+        Ok(header)
+    }
+
+    /// Valida integralmente um artefato `.rvqs` em modo *fail-closed*:
+    /// cabeçalho fixo de 64 bytes, tamanho exato sem truncamento ou bytes excedentes
+    /// e verificação SHA-256 do payload.
+    pub fn verify_rvqs(bytes: &[u8]) -> Result<RvqsSeed, RvqsError> {
+        let header = parse_rvqs_header(bytes)?;
+        let payload_slice = &bytes[RVQS_HEADER_LEN..];
+        let actual_len = payload_slice.len() as u64;
+        if actual_len < header.payload_len {
+            return Err(RvqsError::TruncatedPayload {
+                expected: header.payload_len,
+                actual: actual_len,
+            });
+        }
+        if actual_len > header.payload_len {
+            return Err(RvqsError::TrailingBytes {
+                expected: header.payload_len,
+                actual: actual_len,
+            });
+        }
+        let computed = crate::hash::sha256(payload_slice);
+        if !ct_eq_32(&computed, &header.payload_sha256) {
+            return Err(RvqsError::PayloadDigestMismatch {
+                expected: header.payload_sha256,
+                actual: computed,
+            });
+        }
+        Ok(RvqsSeed {
+            header,
+            payload: payload_slice.to_vec(),
+        })
+    }
 }
 
 /// Contrato do container portátil `.rvf` (RuVector Format).
@@ -384,5 +599,557 @@ pub mod rvf {
             bytes: &[u8],
             options: &RvfValidationOptions,
         ) -> Result<RvfVerificationReport, RvfError>;
+    }
+
+    const FORBIDDEN_MUTABLE_MODEL_ALIASES: &[&str] = &[
+        "latest",
+        "current",
+        "stable",
+        "prod",
+        "production",
+        "default",
+        "canary",
+        "staging",
+        "head",
+        "main",
+    ];
+
+    /// Implementação determinística padrão do codec e validador `.rvf`.
+    #[derive(Debug, Clone, Copy, Default)]
+    pub struct DeterministicRvfCodec;
+
+    impl RvfCodec for DeterministicRvfCodec {
+        fn pack(&self, container: &RvfContainer) -> Result<Vec<u8>, RvfError> {
+            pack_rvf(container)
+        }
+    }
+
+    impl RvfValidator for DeterministicRvfCodec {
+        fn parse_header(&self, bytes: &[u8]) -> Result<RvfHeader, RvfError> {
+            parse_rvf_header(bytes)
+        }
+
+        fn verify(
+            &self,
+            bytes: &[u8],
+            options: &RvfValidationOptions,
+        ) -> Result<RvfVerificationReport, RvfError> {
+            verify_rvf(bytes, options)
+        }
+    }
+
+    fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+        let mut diff = 0u8;
+        for i in 0..32 {
+            diff |= a[i] ^ b[i];
+        }
+        diff == 0
+    }
+
+    fn parse_nonzero_sha256_hex(hex_str: &str, field: &str) -> Result<[u8; 32], RvfError> {
+        if hex_str.len() != 64
+            || !hex_str
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(RvfError::InvalidF1Manifest {
+                reason: format!("campo `{field}` deve ser hexadecimal minúsculo de 64 caracteres"),
+            });
+        }
+        let decoded = hex::decode(hex_str).map_err(|_| RvfError::InvalidF1Manifest {
+            reason: format!("falha ao decodificar hexadecimal do campo `{field}`"),
+        })?;
+        let arr: [u8; 32] = decoded
+            .try_into()
+            .map_err(|_| RvfError::InvalidF1Manifest {
+                reason: format!("campo `{field}` deve ter exatamente 32 bytes"),
+            })?;
+        if arr == [0u8; 32] {
+            return Err(RvfError::InvalidF1Manifest {
+                reason: format!("campo `{field}` não pode ser um digest SHA-256 nulo"),
+            });
+        }
+        Ok(arr)
+    }
+
+    fn validate_non_empty_text(value: &str, field: &str) -> Result<(), RvfError> {
+        if value.trim().is_empty() || value.chars().any(char::is_control) {
+            return Err(RvfError::InvalidF1Manifest {
+                reason: format!(
+                    "campo `{field}` não pode ser vazio nem conter caracteres de controle"
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    fn validate_f1_manifest(manifest: &F1ManifestSection) -> Result<[u8; 32], RvfError> {
+        if !manifest
+            .schema_version
+            .starts_with(F1_MANIFEST_SCHEMA_PREFIX)
+            || manifest.schema_version.len() <= F1_MANIFEST_SCHEMA_PREFIX.len()
+            || manifest.schema_version.chars().any(char::is_control)
+        {
+            return Err(RvfError::InvalidF1Manifest {
+                reason: format!(
+                    "schema_version deve iniciar com `{F1_MANIFEST_SCHEMA_PREFIX}`, recebido `{}`",
+                    manifest.schema_version
+                ),
+            });
+        }
+        validate_non_empty_text(&manifest.experiment_id, "experiment_id")?;
+        validate_non_empty_text(&manifest.model_id, "model_id")?;
+        if FORBIDDEN_MUTABLE_MODEL_ALIASES
+            .contains(&manifest.model_id.trim().to_ascii_lowercase().as_str())
+        {
+            return Err(RvfError::InvalidF1Manifest {
+                reason: format!(
+                    "model_id `{}` usa alias mutável proibido",
+                    manifest.model_id
+                ),
+            });
+        }
+        if manifest.seeds.is_empty() {
+            return Err(RvfError::InvalidF1Manifest {
+                reason: "lista de seeds do manifesto F1 não pode ser vazia".into(),
+            });
+        }
+        let _ =
+            parse_nonzero_sha256_hex(&manifest.artifact_digest_sha256, "artifact_digest_sha256")?;
+        let _ = parse_nonzero_sha256_hex(&manifest.dataset_digest_sha256, "dataset_digest_sha256")?;
+        let wasm_digest =
+            parse_nonzero_sha256_hex(&manifest.wasm_verifier_sha256, "wasm_verifier_sha256")?;
+        if let Some(ref mmr_root) = manifest.mmr_root_sha256 {
+            let _ = parse_nonzero_sha256_hex(mmr_root, "mmr_root_sha256")?;
+        }
+        if let Some(ref seed_sha) = manifest.rvqs_seed_sha256 {
+            let _ = parse_nonzero_sha256_hex(seed_sha, "rvqs_seed_sha256")?;
+        }
+        Ok(wasm_digest)
+    }
+
+    fn validate_wasm_verifier(
+        descriptor: &WasmVerifierDescriptor,
+        manifest_wasm_digest: &[u8; 32],
+        header_flags: u16,
+        wasm_bytes: &[u8],
+        require_embedded_wasm: bool,
+    ) -> Result<bool, RvfError> {
+        if descriptor.module_id.trim().is_empty()
+            || descriptor.module_id.chars().any(char::is_control)
+        {
+            return Err(RvfError::InvalidWasmVerifier {
+                reason: "module_id do verificador .wasm é vazio ou contém caracteres de controle"
+                    .into(),
+            });
+        }
+        if descriptor.abi_version == 0 {
+            return Err(RvfError::InvalidWasmVerifier {
+                reason: "abi_version do verificador .wasm deve ser maior que zero".into(),
+            });
+        }
+        let expected_digest =
+            parse_nonzero_sha256_hex(&descriptor.wasm_sha256, "wasm_verifier.wasm_sha256")
+                .map_err(|e| RvfError::InvalidWasmVerifier {
+                    reason: e.to_string(),
+                })?;
+        if !ct_eq_32(&expected_digest, manifest_wasm_digest) {
+            return Err(RvfError::InvalidWasmVerifier {
+                reason: "wasm_sha256 do descritor diverge do wasm_verifier_sha256 do manifesto F1"
+                    .into(),
+            });
+        }
+
+        let flag_embedded = (header_flags & RVF_FLAG_EMBEDDED_WASM) != 0;
+        match &descriptor.mode {
+            WasmVerifierMode::Embedded => {
+                if !flag_embedded {
+                    return Err(RvfError::InvalidWasmVerifier {
+                        reason: "flag RVF_FLAG_EMBEDDED_WASM ausente para verificador embarcado"
+                            .into(),
+                    });
+                }
+                if wasm_bytes.len() < 8 || wasm_bytes[0..4] != WASM_MAGIC {
+                    return Err(RvfError::InvalidWasmVerifier {
+                        reason: "payload .wasm embarcado ausente ou sem magic bytes \\0asm".into(),
+                    });
+                }
+                let actual = crate::hash::sha256(wasm_bytes);
+                if !ct_eq_32(&actual, &expected_digest) {
+                    return Err(RvfError::InvalidWasmVerifier {
+                        reason: format!(
+                            "SHA-256 do payload .wasm embarcado divergente: esperado {}, calculado {}",
+                            descriptor.wasm_sha256,
+                            hex::encode(actual)
+                        ),
+                    });
+                }
+                Ok(true)
+            }
+            WasmVerifierMode::Reference { uri } => {
+                if require_embedded_wasm {
+                    return Err(RvfError::InvalidWasmVerifier {
+                        reason: "política exige verificador .wasm embarcado; referência externa rejeitada"
+                            .into(),
+                    });
+                }
+                if flag_embedded {
+                    return Err(RvfError::InvalidWasmVerifier {
+                        reason:
+                            "flag RVF_FLAG_EMBEDDED_WASM definida para verificador por referência"
+                                .into(),
+                    });
+                }
+                if !wasm_bytes.is_empty() {
+                    return Err(RvfError::InvalidWasmVerifier {
+                        reason: "bytes .wasm inesperados para verificador em modo referência"
+                            .into(),
+                    });
+                }
+                if uri.trim().is_empty() || uri.chars().any(char::is_control) {
+                    return Err(RvfError::InvalidWasmVerifier {
+                        reason: "URI de referência do verificador .wasm vazia ou inválida".into(),
+                    });
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    fn write_section(
+        out: &mut Vec<u8>,
+        section: &'static str,
+        payload: &[u8],
+    ) -> Result<(), RvfError> {
+        let len =
+            u32::try_from(payload.len()).map_err(|_| RvfError::MalformedSection { section })?;
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(payload);
+        Ok(())
+    }
+
+    fn read_section<'a>(
+        body: &'a [u8],
+        offset: &mut usize,
+        section: &'static str,
+    ) -> Result<&'a [u8], RvfError> {
+        let len_end = offset
+            .checked_add(4)
+            .ok_or(RvfError::MalformedSection { section })?;
+        let len_bytes = body
+            .get(*offset..len_end)
+            .ok_or(RvfError::MalformedSection { section })?;
+        let len = u32::from_le_bytes(len_bytes.try_into().expect("slice de 4 bytes")) as usize;
+        *offset = len_end;
+
+        let data_end = offset
+            .checked_add(len)
+            .ok_or(RvfError::MalformedSection { section })?;
+        let data = body
+            .get(*offset..data_end)
+            .ok_or(RvfError::MalformedSection { section })?;
+        *offset = data_end;
+        Ok(data)
+    }
+
+    /// Empacota um [`RvfContainer`] em bytes determinísticos `.rvf` após validar
+    /// estruturalmente manifesto F1, presença de recibos AFiR/MMR, verificador `.wasm`
+    /// e semente `.rvqs` opcional.
+    pub fn pack_rvf(container: &RvfContainer) -> Result<Vec<u8>, RvfError> {
+        let manifest_wasm_digest = validate_f1_manifest(&container.manifest)?;
+        if container.evidence.afir_receipts.is_empty() && container.evidence.mmr_receipts.is_empty()
+        {
+            return Err(RvfError::MissingEvidenceReceipts);
+        }
+
+        let mut flags = 0u16;
+        if matches!(container.wasm_verifier.mode, WasmVerifierMode::Embedded) {
+            flags |= RVF_FLAG_EMBEDDED_WASM;
+        }
+        if container.rvqs_seed_bytes.is_some() {
+            flags |= RVF_FLAG_HAS_RVQS_SEED;
+        }
+
+        let _ = validate_wasm_verifier(
+            &container.wasm_verifier,
+            &manifest_wasm_digest,
+            flags,
+            &container.wasm_bytes,
+            false,
+        )?;
+
+        let rvqs_slice: &[u8] = match &container.rvqs_seed_bytes {
+            Some(seed_bytes) => {
+                let _ = super::rvqs::verify_rvqs(seed_bytes)?;
+                if let Some(ref expected_hex) = container.manifest.rvqs_seed_sha256 {
+                    let expected = parse_nonzero_sha256_hex(expected_hex, "rvqs_seed_sha256")?;
+                    let actual = crate::hash::sha256(seed_bytes);
+                    if !ct_eq_32(&actual, &expected) {
+                        return Err(RvfError::InvalidF1Manifest {
+                            reason: "SHA-256 da semente .rvqs embarcada diverge de rvqs_seed_sha256 no manifesto F1".into(),
+                        });
+                    }
+                }
+                seed_bytes.as_slice()
+            }
+            None => &[],
+        };
+
+        let manifest_json =
+            serde_json::to_vec(&container.manifest).map_err(|e| RvfError::InvalidSectionJson {
+                section: "manifest_f1",
+                detail: e.to_string(),
+            })?;
+        let evidence_json =
+            serde_json::to_vec(&container.evidence).map_err(|e| RvfError::InvalidSectionJson {
+                section: "evidence",
+                detail: e.to_string(),
+            })?;
+        let wasm_desc_json = serde_json::to_vec(&container.wasm_verifier).map_err(|e| {
+            RvfError::InvalidSectionJson {
+                section: "wasm_verifier",
+                detail: e.to_string(),
+            }
+        })?;
+
+        let mut body = Vec::new();
+        write_section(&mut body, "manifest_f1", &manifest_json)?;
+        write_section(&mut body, "evidence", &evidence_json)?;
+        write_section(&mut body, "wasm_verifier", &wasm_desc_json)?;
+        write_section(&mut body, "wasm_bytes", &container.wasm_bytes)?;
+        write_section(&mut body, "rvqs_seed", rvqs_slice)?;
+
+        let body_len = body.len() as u64;
+        if body_len > RVF_MAX_BODY_BYTES {
+            return Err(RvfError::BodyTooLarge {
+                actual: body_len,
+                max: RVF_MAX_BODY_BYTES,
+            });
+        }
+        let body_sha256 = crate::hash::sha256(&body);
+
+        let mut out = Vec::with_capacity(RVF_HEADER_LEN + body.len());
+        out.extend_from_slice(&RVF_MAGIC);
+        out.extend_from_slice(&RVF_FORMAT_VERSION.to_le_bytes());
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&body_len.to_le_bytes());
+        out.extend_from_slice(&body_sha256);
+        debug_assert_eq!(out.len(), RVF_HEADER_LEN);
+        out.extend_from_slice(&body);
+        Ok(out)
+    }
+
+    /// Analisa e valida o cabeçalho binário fixo de 48 bytes de um container `.rvf`.
+    pub fn parse_rvf_header(bytes: &[u8]) -> Result<RvfHeader, RvfError> {
+        if bytes.len() < RVF_HEADER_LEN {
+            return Err(RvfError::TruncatedHeader {
+                expected: RVF_HEADER_LEN,
+                actual: bytes.len(),
+            });
+        }
+        let magic: [u8; 4] = bytes[0..4].try_into().expect("slice de 4 bytes");
+        if magic != RVF_MAGIC {
+            return Err(RvfError::InvalidMagic { actual: magic });
+        }
+        let version = u16::from_le_bytes(bytes[4..6].try_into().expect("slice de 2 bytes"));
+        if version != RVF_FORMAT_VERSION {
+            return Err(RvfError::UnsupportedVersion {
+                expected: RVF_FORMAT_VERSION,
+                actual: version,
+            });
+        }
+        let flags = u16::from_le_bytes(bytes[6..8].try_into().expect("slice de 2 bytes"));
+        let unknown_bits = flags & !RVF_KNOWN_FLAGS_MASK;
+        if unknown_bits != 0 {
+            return Err(RvfError::UnknownFlags {
+                flags,
+                unknown_bits,
+            });
+        }
+        let body_len = u64::from_le_bytes(bytes[8..16].try_into().expect("slice de 8 bytes"));
+        if body_len > RVF_MAX_BODY_BYTES {
+            return Err(RvfError::BodyTooLarge {
+                actual: body_len,
+                max: RVF_MAX_BODY_BYTES,
+            });
+        }
+        let body_sha256: [u8; 32] = bytes[16..48].try_into().expect("slice de 32 bytes");
+        if body_sha256 == [0u8; 32] {
+            return Err(RvfError::ZeroBodyDigest);
+        }
+        Ok(RvfHeader {
+            version,
+            flags,
+            body_len,
+            body_sha256,
+        })
+    }
+
+    /// Valida integralmente um container `.rvf` em modo estritamente *fail-closed*:
+    /// cabeçalho, SHA-256 do corpo, enquadramento exato das seções, manifesto F1,
+    /// recibos criptográficos AFiR v2 e/ou provas de inclusão `AKG-MMR-v2`,
+    /// integridade do verificador offline `.wasm` e validação da semente `.rvqs` embarcada.
+    pub fn verify_rvf(
+        bytes: &[u8],
+        options: &RvfValidationOptions,
+    ) -> Result<RvfVerificationReport, RvfError> {
+        let header = parse_rvf_header(bytes)?;
+        let body = &bytes[RVF_HEADER_LEN..];
+        let actual_body_len = body.len() as u64;
+        if actual_body_len < header.body_len {
+            return Err(RvfError::TruncatedBody {
+                expected: header.body_len,
+                actual: actual_body_len,
+            });
+        }
+        if actual_body_len > header.body_len {
+            return Err(RvfError::TrailingBytes {
+                expected: header.body_len,
+                actual: actual_body_len,
+            });
+        }
+
+        let computed_body_sha256 = crate::hash::sha256(body);
+        if !ct_eq_32(&computed_body_sha256, &header.body_sha256) {
+            return Err(RvfError::BodyDigestMismatch {
+                expected: header.body_sha256,
+                actual: computed_body_sha256,
+            });
+        }
+
+        let mut offset = 0usize;
+        let manifest_bytes = read_section(body, &mut offset, "manifest_f1")?;
+        let evidence_bytes = read_section(body, &mut offset, "evidence")?;
+        let wasm_desc_bytes = read_section(body, &mut offset, "wasm_verifier")?;
+        let wasm_bytes = read_section(body, &mut offset, "wasm_bytes")?;
+        let rvqs_bytes = read_section(body, &mut offset, "rvqs_seed")?;
+
+        if offset != body.len() {
+            return Err(RvfError::TrailingBytes {
+                expected: offset as u64,
+                actual: body.len() as u64,
+            });
+        }
+
+        let manifest: F1ManifestSection =
+            serde_json::from_slice(manifest_bytes).map_err(|e| RvfError::InvalidSectionJson {
+                section: "manifest_f1",
+                detail: e.to_string(),
+            })?;
+        let manifest_wasm_digest = validate_f1_manifest(&manifest)?;
+
+        let evidence: EvidenceSection =
+            serde_json::from_slice(evidence_bytes).map_err(|e| RvfError::InvalidSectionJson {
+                section: "evidence",
+                detail: e.to_string(),
+            })?;
+
+        if evidence.afir_receipts.is_empty() && evidence.mmr_receipts.is_empty() {
+            return Err(RvfError::MissingEvidenceReceipts);
+        }
+        if options.require_afir && evidence.afir_receipts.is_empty() {
+            return Err(RvfError::MissingAfirReceipt);
+        }
+        if options.require_mmr && evidence.mmr_receipts.is_empty() {
+            return Err(RvfError::MissingMmrReceipt);
+        }
+
+        let trusted_slices: Vec<&[u8]> = options
+            .trusted_afir_public_keys
+            .iter()
+            .map(Vec::as_slice)
+            .collect();
+        for (index, receipt) in evidence.afir_receipts.iter().enumerate() {
+            crate::afir::verify(receipt, &trusted_slices)
+                .map_err(|source| RvfError::InvalidAfirReceipt { index, source })?;
+        }
+
+        for (index, entry) in evidence.mmr_receipts.iter().enumerate() {
+            let root =
+                parse_nonzero_sha256_hex(&entry.root_hex, "mmr_receipt.root_hex").map_err(|e| {
+                    RvfError::InvalidMmrReceipt {
+                        index,
+                        reason: e.to_string(),
+                    }
+                })?;
+            if let Some(ref manifest_mmr_root) = manifest.mmr_root_sha256 {
+                let expected_root = parse_nonzero_sha256_hex(manifest_mmr_root, "mmr_root_sha256")?;
+                if !ct_eq_32(&root, &expected_root) {
+                    return Err(RvfError::InvalidMmrReceipt {
+                        index,
+                        reason: "raiz MMR do recibo diverge de mmr_root_sha256 no manifesto F1"
+                            .into(),
+                    });
+                }
+            }
+            let leaf_bytes =
+                hex::decode(&entry.leaf_payload_hex).map_err(|_| RvfError::InvalidMmrReceipt {
+                    index,
+                    reason: "leaf_payload_hex inválido".into(),
+                })?;
+            if leaf_bytes.is_empty() {
+                return Err(RvfError::InvalidMmrReceipt {
+                    index,
+                    reason: "leaf_payload_hex não pode ser vazio".into(),
+                });
+            }
+            crate::mmr::verify_inclusion_proof_bytes_checked(&leaf_bytes, &entry.proof, &root)
+                .map_err(|e| RvfError::InvalidMmrReceipt {
+                    index,
+                    reason: e.to_string(),
+                })?;
+        }
+
+        let wasm_descriptor: WasmVerifierDescriptor = serde_json::from_slice(wasm_desc_bytes)
+            .map_err(|e| RvfError::InvalidSectionJson {
+                section: "wasm_verifier",
+                detail: e.to_string(),
+            })?;
+        let wasm_embedded = validate_wasm_verifier(
+            &wasm_descriptor,
+            &manifest_wasm_digest,
+            header.flags,
+            wasm_bytes,
+            options.require_embedded_wasm,
+        )?;
+
+        let has_rvqs_flag = (header.flags & RVF_FLAG_HAS_RVQS_SEED) != 0;
+        let rvqs_header = if has_rvqs_flag {
+            if rvqs_bytes.is_empty() {
+                return Err(RvfError::MalformedSection {
+                    section: "rvqs_seed",
+                });
+            }
+            let verified_seed = super::rvqs::verify_rvqs(rvqs_bytes)?;
+            if let Some(ref expected_hex) = manifest.rvqs_seed_sha256 {
+                let expected = parse_nonzero_sha256_hex(expected_hex, "rvqs_seed_sha256")?;
+                let actual = crate::hash::sha256(rvqs_bytes);
+                if !ct_eq_32(&actual, &expected) {
+                    return Err(RvfError::InvalidF1Manifest {
+                        reason: "SHA-256 da semente .rvqs embarcada diverge de rvqs_seed_sha256 no manifesto F1".into(),
+                    });
+                }
+            }
+            Some(verified_seed.header)
+        } else {
+            if !rvqs_bytes.is_empty() {
+                return Err(RvfError::MalformedSection {
+                    section: "rvqs_seed",
+                });
+            }
+            None
+        };
+
+        Ok(RvfVerificationReport {
+            format_version: header.version,
+            body_sha256_hex: hex::encode(computed_body_sha256),
+            experiment_id: manifest.experiment_id,
+            model_id: manifest.model_id,
+            afir_receipts_verified: evidence.afir_receipts.len(),
+            mmr_receipts_verified: evidence.mmr_receipts.len(),
+            wasm_verifier_sha256: wasm_descriptor.wasm_sha256,
+            wasm_embedded,
+            rvqs_header,
+        })
     }
 }
