@@ -281,6 +281,9 @@ export async function readGovSourceDigest(
   file: GovSourceFileInput,
   hashBytes: (bytes: ArrayBuffer) => Promise<string> = defaultSha256Hex,
 ): Promise<string> {
+  if (!Number.isFinite(file.size) || file.size <= 0) {
+    throw new Error(GOV_EMPTY_SOURCE_ERROR);
+  }
   if (file.size > GOV_MAX_SOURCE_BYTES) {
     throw new Error('Fonte maior que 16 MiB.');
   }
@@ -288,6 +291,9 @@ export async function readGovSourceDigest(
 }
 
 export async function readGovSigningPem(file: GovPemFileInput): Promise<string> {
+  if (!Number.isFinite(file.size) || file.size <= 0) {
+    throw new Error(GOV_EMPTY_PEM_ERROR);
+  }
   if (file.size > GOV_MAX_PEM_BYTES) {
     throw new Error('Arquivo de chave muito grande.');
   }
@@ -297,6 +303,9 @@ export async function readGovSigningPem(file: GovPemFileInput): Promise<string> 
 export async function readGovVerifyBundle(
   file: GovVerifyBundleFileInput,
 ): Promise<Record<string, unknown>> {
+  if (!Number.isFinite(file.size) || file.size <= 0) {
+    throw new Error(GOV_EMPTY_BUNDLE_ERROR);
+  }
   if (file.size > GOV_MAX_BUNDLE_BYTES) {
     throw new Error('Arquivo maior que 8 MiB.');
   }
