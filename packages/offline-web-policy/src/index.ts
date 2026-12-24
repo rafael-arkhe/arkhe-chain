@@ -31,6 +31,14 @@ export type {
 } from "./csp.js";
 
 export {
+  canonicalizeCspField,
+  classifyCspViolation,
+  computeCspViolationFingerprint,
+  createCspReportHandler,
+  extractCspViolations,
+} from "./csp-report-handler.js";
+
+export {
   ARKHE_WORKER_TRUSTED_TYPES_POLICY_NAME,
   createTrustedWorkerScriptUrl,
 } from "./trusted-types.js";

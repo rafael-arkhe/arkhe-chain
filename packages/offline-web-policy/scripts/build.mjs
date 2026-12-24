@@ -146,6 +146,16 @@ export declare function buildVercelSecurityHeaders(options?: CspOptions, source?
 export declare function parseCsp(header: string): Map<string, string[]>;
 `;
   }
+  if (file === "csp-report-handler.ts") {
+    return `import type { IncomingMessage, ServerResponse } from "node:http";
+import type { CanonicalCspViolation, CspReportHandlerOptions, CspViolationNoiseCategory } from "./csp.js";
+export declare function canonicalizeCspField(value: unknown, maxLength?: number): string;
+export declare function extractCspViolations(payload: unknown): CanonicalCspViolation[];
+export declare function classifyCspViolation(violation: CanonicalCspViolation): CspViolationNoiseCategory;
+export declare function computeCspViolationFingerprint(appScope: string, violation: CanonicalCspViolation): string;
+export declare function createCspReportHandler(options: CspReportHandlerOptions): (req: IncomingMessage & { body?: unknown }, res: ServerResponse) => Promise<void>;
+`;
+  }
   if (file === "trusted-types.ts") {
     return `export declare const ARKHE_WORKER_TRUSTED_TYPES_POLICY_NAME = "arkhe-worker";
 export interface TrustedScriptURLLike {
@@ -217,6 +227,7 @@ export declare function verifyOfflinePolicy(options: VerifyOfflinePolicyOptions)
   }
   return `export { CSP_REPORT_ACCEPTED_CONTENT_TYPES, CSP_REPORT_COLLECTOR_CONTRACT, CSP_VIOLATION_NOISE_CATEGORIES, DEDUP_WINDOW_MS, DEFAULT_TRUSTED_TYPES_POLICIES, FORBIDDEN_REMOTE_HOST_PATTERNS, MAX_CSP_REPORT_BYTES, OFFLINE_CSP, REPORTING_ENDPOINT_GROUP, REPORT_URI, buildCspMetaTag, buildOfflineCsp, buildReportingEndpointsHeader, buildTrustedTypesReportOnlyCsp, buildVercelSecurityHeaders, parseCsp } from "./csp.js";
 export type { CanonicalCspViolation, CspOptions, CspReportCollectorContract, CspReportContentType, CspReportHandlerOptions, CspReportRecord, CspTarget, CspViolationNoiseCategory, TrustedTypesReportOnlyOptions, VercelHeaderItem, VercelHeaderRule } from "./csp.js";
+export { canonicalizeCspField, classifyCspViolation, computeCspViolationFingerprint, createCspReportHandler, extractCspViolations } from "./csp-report-handler.js";
 export { ARKHE_WORKER_TRUSTED_TYPES_POLICY_NAME, createTrustedWorkerScriptUrl } from "./trusted-types.js";
 export type { TrustedScriptURLLike, TrustedTypePolicyFactoryLike, TrustedTypePolicyLike, TrustedWorkerScriptUrlOptions } from "./trusted-types.js";
 export { FONT_STACKS } from "./fonts.js";
