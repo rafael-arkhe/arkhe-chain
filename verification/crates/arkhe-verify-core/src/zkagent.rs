@@ -16,6 +16,9 @@ use thiserror::Error;
 /// Versão canônica do formato de envelope `.zkagent`.
 pub const ZKAGENT_FORMAT_VERSION: u8 = 1;
 
+/// Identificador canônico de schema do envelope `.zkagent` compartilhado entre Rust e Python.
+pub const ZKAGENT_ENVELOPE_SCHEMA: &str = "arkhe-zkagent/v1";
+
 /// Extensão canônica de arquivo para pacotes verificáveis de execução de agente.
 pub const ZKAGENT_FILE_EXTENSION: &str = ".zkagent";
 
@@ -37,50 +40,45 @@ pub const ZKAGENT_ENVELOPE_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// Limite máximo de tamanho dos bytes brutos de uma prova SNARK (4 MiB).
 pub const ZKAGENT_MAX_PROOF_BYTES: usize = 4 * 1024 * 1024;
 
-/// Identificador canônico do esquema Groth16 sobre BN254.
-pub const SNARK_SCHEME_GROTH16_BN254: &str = "groth16-bn254";
+/// Identificador canônico do esquema Groth16 sobre BN254 (alinhado a `ProofSchemeId`).
+pub const PROOF_SCHEME_BN254_GROTH16: &str = "PROOF_SCHEME_BN254_GROTH16";
 
-/// Identificador canônico do esquema PLONK sobre BN254.
-pub const SNARK_SCHEME_PLONK_BN254: &str = "plonk-bn254";
+/// Identificador canônico do esquema Groth16 sobre BLS12-381 (alinhado a `ProofSchemeId`).
+pub const PROOF_SCHEME_BLS12_381_GROTH16: &str = "PROOF_SCHEME_BLS12_381_GROTH16";
 
-/// Identificador canônico do esquema transparente Halo2-IPA sobre curvas Pasta.
-pub const SNARK_SCHEME_HALO2_IPA: &str = "halo2-ipa";
+/// Identificador canônico do esquema pós-quântico STARK baseado em hash (alinhado a `ProofSchemeId`).
+pub const PROOF_SCHEME_PQ_STARK_HASH: &str = "PROOF_SCHEME_PQ_STARK_HASH";
 
-/// Identificador canônico do esquema Halo2-KZG sobre BN256.
-pub const SNARK_SCHEME_HALO2_KZG: &str = "halo2-kzg";
-
-/// Esquemas SNARK canônicos suportados pelo contrato `.zkagent`.
+/// Esquemas de prova canônicos suportados pelo contrato `.zkagent` (alinhados a `ProofSchemeId`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
 pub enum SnarkScheme {
-    /// Groth16 sobre curva BN254.
-    Groth16Bn254,
-    /// PLONK sobre curva BN254.
-    PlonkBn254,
-    /// Halo2-IPA transparente sobre curvas Pasta.
-    Halo2Ipa,
-    /// Halo2-KZG sobre curva BN256.
-    Halo2Kzg,
+    /// Groth16 sobre curva BN254 (`PROOF_SCHEME_BN254_GROTH16`).
+    #[serde(rename = "PROOF_SCHEME_BN254_GROTH16")]
+    Bn254Groth16,
+    /// Groth16 sobre curva BLS12-381 (`PROOF_SCHEME_BLS12_381_GROTH16`).
+    #[serde(rename = "PROOF_SCHEME_BLS12_381_GROTH16")]
+    Bls12381Groth16,
+    /// STARK pós-quântico baseado em hash (`PROOF_SCHEME_PQ_STARK_HASH`).
+    #[serde(rename = "PROOF_SCHEME_PQ_STARK_HASH")]
+    PqStarkHash,
 }
 
 impl SnarkScheme {
-    /// Retorna o identificador textual canônico do esquema SNARK.
+    /// Retorna o identificador textual canônico do esquema de prova.
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Groth16Bn254 => SNARK_SCHEME_GROTH16_BN254,
-            Self::PlonkBn254 => SNARK_SCHEME_PLONK_BN254,
-            Self::Halo2Ipa => SNARK_SCHEME_HALO2_IPA,
-            Self::Halo2Kzg => SNARK_SCHEME_HALO2_KZG,
+            Self::Bn254Groth16 => PROOF_SCHEME_BN254_GROTH16,
+            Self::Bls12381Groth16 => PROOF_SCHEME_BLS12_381_GROTH16,
+            Self::PqStarkHash => PROOF_SCHEME_PQ_STARK_HASH,
         }
     }
 
     /// Converte uma string de esquema em [`SnarkScheme`], falhando fechado para valores desconhecidos.
     pub fn parse(raw: &str) -> Result<Self, ZkAgentError> {
         match raw {
-            SNARK_SCHEME_GROTH16_BN254 => Ok(Self::Groth16Bn254),
-            SNARK_SCHEME_PLONK_BN254 => Ok(Self::PlonkBn254),
-            SNARK_SCHEME_HALO2_IPA => Ok(Self::Halo2Ipa),
-            SNARK_SCHEME_HALO2_KZG => Ok(Self::Halo2Kzg),
+            PROOF_SCHEME_BN254_GROTH16 => Ok(Self::Bn254Groth16),
+            PROOF_SCHEME_BLS12_381_GROTH16 => Ok(Self::Bls12381Groth16),
+            PROOF_SCHEME_PQ_STARK_HASH => Ok(Self::PqStarkHash),
             other => Err(ZkAgentError::UnsupportedSnarkScheme {
                 scheme: other.to_string(),
             }),
@@ -90,6 +88,7 @@ impl SnarkScheme {
 
 /// Metadados canônicos da execução do agente vinculados ao recibo AFiR v2.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentExecutionMetadata {
     /// Identificador único do agente executor (não vazio).
     pub agent_id: String,
@@ -109,6 +108,7 @@ pub struct AgentExecutionMetadata {
 
 /// Compromissos criptográficos das entradas, saídas e transição de estado do agente.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentIoCommitments {
     /// Digest BLAKE3 das entradas (deve coincidir com `afir_receipt.input_digest`).
     pub input_digest: [u8; 32],
@@ -123,6 +123,7 @@ pub struct AgentIoCommitments {
 /// Vínculo criptográfico obrigatório entre o pacote `.zkagent`, o recibo AFiR v2
 /// e a inclusão comprovada em `AKG-MMR-v2`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AfirMmrBinding {
     /// Identificador criptográfico determinístico do recibo AFiR v2.
     pub receipt_id: [u8; 32],
@@ -138,8 +139,9 @@ pub struct AfirMmrBinding {
 
 /// Envelope da prova SNARK vinculada às entradas públicas canônicas da execução.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SnarkProofEnvelope {
-    /// Identificador do esquema SNARK (ex.: `groth16-bn254`, `plonk-bn254`, `halo2-ipa`).
+    /// Identificador canônico do esquema de prova (ex.: `PROOF_SCHEME_BN254_GROTH16`).
     pub scheme: String,
     /// Identificador da chave de verificação (*verifying key*) fixada pela política.
     pub verifying_key_id: String,
@@ -153,7 +155,10 @@ pub struct SnarkProofEnvelope {
 
 /// Pacote verificável `.zkagent` v1 completo.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ZkAgentPackage {
+    /// Identificador canônico de schema do envelope (deve ser [`ZKAGENT_ENVELOPE_SCHEMA`]).
+    pub schema: String,
     /// Versão do formato `.zkagent` (deve ser [`ZKAGENT_FORMAT_VERSION`]).
     pub version: u8,
     /// Metadados da execução do agente.
@@ -168,6 +173,7 @@ pub struct ZkAgentPackage {
 
 /// Chave de verificação SNARK fixada na política de confiança.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PinnedVerifyingKey {
     /// Identificador canônico da chave de verificação.
     pub verifying_key_id: String,
@@ -179,6 +185,7 @@ pub struct PinnedVerifyingKey {
 
 /// Política de confiança explícita (sem *fallbacks* implícitos) para verificação `.zkagent`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ZkAgentTrustPolicy {
     /// Chaves públicas ML-DSA-65 confiáveis para validação do recibo AFiR v2.
     pub trusted_afir_public_keys: Vec<Vec<u8>>,
@@ -192,6 +199,7 @@ pub struct ZkAgentTrustPolicy {
 
 /// Relatório determinístico emitido após verificação completa de um pacote `.zkagent`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ZkAgentVerificationReport {
     /// Versão verificada do pacote `.zkagent`.
     pub version: u8,
@@ -226,6 +234,12 @@ pub enum ZkAgentError {
 
     #[error("FAIL_CLOSED: envelope `.zkagent` malformado: {reason}")]
     MalformedEnvelope { reason: String },
+
+    #[error("FAIL_CLOSED: schema `.zkagent` não suportado: esperado `{expected}`, recebido `{actual}`")]
+    UnsupportedSchema {
+        expected: &'static str,
+        actual: String,
+    },
 
     #[error(
         "FAIL_CLOSED: versão `.zkagent` não suportada: esperado {expected}, recebido {actual}"
@@ -600,6 +614,7 @@ impl ZkAgentPackager {
         );
 
         Ok(ZkAgentPackage {
+            schema: ZKAGENT_ENVELOPE_SCHEMA.to_string(),
             version: ZKAGENT_FORMAT_VERSION,
             metadata,
             io_commitments,
