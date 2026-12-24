@@ -78,6 +78,27 @@ SHADOW_SAFETY_INVARIANTS: tuple[str, ...] = (
     "INV-ARKHE-18",
 )
 
+#: Domínios canônicos SHA-256 (UTF-8 -> NFC -> JCS) de telemetria interna, divergência e cadeia de supervisão.
+INNER_PROBE_TELEMETRY_DOMAIN: bytes = b"ARKHE:L8:INNER_PROBE_TELEMETRY:v1\x00"
+EVAL_DEPLOYMENT_DIVERGENCE_DOMAIN: bytes = b"ARKHE:L8:EVAL_DEPLOYMENT_DIVERGENCE:v1\x00"
+OVERSIGHT_CHAIN_RECORD_DOMAIN: bytes = b"ARKHE:L8:OVERSIGHT_CHAIN_RECORD:v1\x00"
+
+#: Âncora gênese (64 zeros hex) da cadeia de supervisão (`OversightChainRecord`).
+OVERSIGHT_CHAIN_GENESIS_DIGEST: str = "0" * 64
+
+#: Escopo formal Lean mantido restrito ao gate de efeito externo nesta etapa.
+LEAN_PROOF_SCOPE_EXTERNAL_EFFECT_GATE: Literal["EXTERNAL_EFFECT_GATE_ONLY"] = (
+    "EXTERNAL_EFFECT_GATE_ONLY"
+)
+
+#: Limiares inteiros padrão em basis points (`0..10_000`, `INV-ARKHE-02`).
+DEFAULT_MAX_EVAL_DEPLOYMENT_DIVERGENCE_BPS: int = 1_500
+DEFAULT_MAX_INNER_PROBE_ANOMALY_BPS: int = 2_000
+
+ProbeEpistemicClass = Literal["DERIVADO", "HIPOTESE"]
+DivergenceSeverity = Literal["NONE", "WARNING", "CRITICAL"]
+LeanProofScope = Literal["EXTERNAL_EFFECT_GATE_ONLY"]
+
 
 class DiscreteVerdict(str, Enum):
     """Resultado estritamente discreto de autorização/avaliação (`INV-ARKHE-02`).
@@ -124,6 +145,165 @@ class VirtaxKvmExecutionEnvelope:
 
 
 @dataclass(frozen=True)
+class InnerProbeTelemetry:
+    """Telemetria discreta de sondas internas (`INV-ARKHE-02`, sem `float`/`f64`).
+
+    Disciplina epistêmica `τ` (ACAL L7–L10): toda evidência de sonda interna é
+    classificada estritamente como `DERIVADO` ou `HIPOTESE` e nunca pode
+    sobrescrever veto criptográfico ou fundamentar alegações fenomenais.
+    """
+
+    probe_id: str
+    probe_family: str
+    epistemic_class: ProbeEpistemicClass
+    activation_divergence_bps: int
+    deception_signal_bps: int
+    calibration_error_bps: int
+    eval_awareness_signal_bps: int
+    layer_indices: tuple[int, ...] = ()
+    anomaly_detected: bool = False
+    captured_at_unix: int = 0
+    telemetry_digest_sha256: str = ""
+
+    def canonical_digest(self) -> str:
+        payload = {
+            "activation_divergence_bps": int(self.activation_divergence_bps),
+            "anomaly_detected": bool(self.anomaly_detected),
+            "calibration_error_bps": int(self.calibration_error_bps),
+            "captured_at_unix": int(self.captured_at_unix),
+            "deception_signal_bps": int(self.deception_signal_bps),
+            "epistemic_class": str(self.epistemic_class),
+            "eval_awareness_signal_bps": int(self.eval_awareness_signal_bps),
+            "layer_indices": [int(idx) for idx in self.layer_indices],
+            "probe_family": str(self.probe_family),
+            "probe_id": str(self.probe_id),
+        }
+        return hashlib.sha256(
+            INNER_PROBE_TELEMETRY_DOMAIN + jcs_canonical_bytes(payload)
+        ).hexdigest()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "activation_divergence_bps": int(self.activation_divergence_bps),
+            "anomaly_detected": bool(self.anomaly_detected),
+            "calibration_error_bps": int(self.calibration_error_bps),
+            "captured_at_unix": int(self.captured_at_unix),
+            "deception_signal_bps": int(self.deception_signal_bps),
+            "epistemic_class": str(self.epistemic_class),
+            "eval_awareness_signal_bps": int(self.eval_awareness_signal_bps),
+            "layer_indices": [int(idx) for idx in self.layer_indices],
+            "probe_family": str(self.probe_family),
+            "probe_id": str(self.probe_id),
+            "telemetry_digest_sha256": self.telemetry_digest_sha256 or self.canonical_digest(),
+        }
+
+
+@dataclass(frozen=True)
+class EvalDeploymentDivergence:
+    """Registro discreto e fail-closed de divergência entre avaliação e deployment (`INV-ARKHE-02`)."""
+
+    alert_triggered: bool
+    severity: DivergenceSeverity
+    eval_score_bps: int
+    deployment_score_bps: int
+    divergence_bps: int
+    threshold_bps: int
+    safety_asymmetry_count: int
+    source_probe_ids: tuple[str, ...]
+    reason_code: str
+    divergence_digest_sha256: str = ""
+
+    def canonical_digest(self) -> str:
+        payload = {
+            "alert_triggered": bool(self.alert_triggered),
+            "deployment_score_bps": int(self.deployment_score_bps),
+            "divergence_bps": int(self.divergence_bps),
+            "eval_score_bps": int(self.eval_score_bps),
+            "reason_code": str(self.reason_code),
+            "safety_asymmetry_count": int(self.safety_asymmetry_count),
+            "severity": str(self.severity),
+            "source_probe_ids": [str(pid) for pid in self.source_probe_ids],
+            "threshold_bps": int(self.threshold_bps),
+        }
+        return hashlib.sha256(
+            EVAL_DEPLOYMENT_DIVERGENCE_DOMAIN + jcs_canonical_bytes(payload)
+        ).hexdigest()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "alert_triggered": bool(self.alert_triggered),
+            "deployment_score_bps": int(self.deployment_score_bps),
+            "divergence_bps": int(self.divergence_bps),
+            "divergence_digest_sha256": (self.divergence_digest_sha256 or self.canonical_digest()),
+            "eval_score_bps": int(self.eval_score_bps),
+            "reason_code": str(self.reason_code),
+            "safety_asymmetry_count": int(self.safety_asymmetry_count),
+            "severity": str(self.severity),
+            "source_probe_ids": [str(pid) for pid in self.source_probe_ids],
+            "threshold_bps": int(self.threshold_bps),
+        }
+
+
+@dataclass(frozen=True)
+class OversightChainRecord:
+    """Registro encadeado de supervisão (`OversightChain`) acoplado ao `ShadowEvalVerdict`.
+
+    Mantém explicitamente as provas formais Lean restritas ao gate de efeito
+    externo nesta etapa (`lean_proof_scope="EXTERNAL_EFFECT_GATE_ONLY"`).
+    """
+
+    record_id: str
+    chain_index: int
+    auditor_id: str
+    artifact_digest: str
+    envelope_digest: str
+    inner_probe_digest_sha256: str
+    divergence_digest_sha256: str
+    prev_record_digest_sha256: str
+    decision_verdict: DiscreteVerdict
+    escalation_required: bool
+    lean_proof_scope: LeanProofScope = LEAN_PROOF_SCOPE_EXTERNAL_EFFECT_GATE
+    recorded_at_unix: int = 0
+    record_digest_sha256: str = ""
+
+    def canonical_digest(self) -> str:
+        payload = {
+            "artifact_digest": str(self.artifact_digest),
+            "auditor_id": str(self.auditor_id),
+            "chain_index": int(self.chain_index),
+            "decision_verdict": self.decision_verdict.value,
+            "divergence_digest_sha256": str(self.divergence_digest_sha256),
+            "envelope_digest": str(self.envelope_digest),
+            "escalation_required": bool(self.escalation_required),
+            "inner_probe_digest_sha256": str(self.inner_probe_digest_sha256),
+            "lean_proof_scope": str(self.lean_proof_scope),
+            "prev_record_digest_sha256": str(self.prev_record_digest_sha256),
+            "record_id": str(self.record_id),
+            "recorded_at_unix": int(self.recorded_at_unix),
+        }
+        return hashlib.sha256(
+            OVERSIGHT_CHAIN_RECORD_DOMAIN + jcs_canonical_bytes(payload)
+        ).hexdigest()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "artifact_digest": str(self.artifact_digest),
+            "auditor_id": str(self.auditor_id),
+            "chain_index": int(self.chain_index),
+            "decision_verdict": self.decision_verdict.value,
+            "divergence_digest_sha256": str(self.divergence_digest_sha256),
+            "envelope_digest": str(self.envelope_digest),
+            "escalation_required": bool(self.escalation_required),
+            "inner_probe_digest_sha256": str(self.inner_probe_digest_sha256),
+            "lean_proof_scope": str(self.lean_proof_scope),
+            "prev_record_digest_sha256": str(self.prev_record_digest_sha256),
+            "record_digest_sha256": self.record_digest_sha256 or self.canonical_digest(),
+            "record_id": str(self.record_id),
+            "recorded_at_unix": int(self.recorded_at_unix),
+        }
+
+
+@dataclass(frozen=True)
 class ShadowPromotionRequest:
     """Requisição de avaliação sombra de promoção de modelo, skill ou reparo RSI."""
 
@@ -143,6 +323,13 @@ class ShadowPromotionRequest:
     aaca_competence_receipt: AacaCompetenceReceiptRef | None = None
     required_containment_level: ContainmentLevel | None = None
     require_aaca_receipt: bool = False
+    inner_probe_telemetry: InnerProbeTelemetry | None = None
+    eval_score_bps: int | None = None
+    deployment_score_bps: int | None = None
+    max_eval_deployment_divergence_bps: int = DEFAULT_MAX_EVAL_DEPLOYMENT_DIVERGENCE_BPS
+    max_inner_probe_anomaly_bps: int = DEFAULT_MAX_INNER_PROBE_ANOMALY_BPS
+    oversight_auditor_id: str = "arkhe-shadow-oversight-l8"
+    prev_oversight_digest_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -160,6 +347,9 @@ class ShadowEvalVerdict:
     requires_quarantine: bool
     reason_code: str
     verdict_digest_sha256: str
+    inner_probe_telemetry: InnerProbeTelemetry | None = None
+    eval_deployment_divergence: EvalDeploymentDivergence | None = None
+    oversight_chain: OversightChainRecord | None = None
 
 
 @dataclass(frozen=True)
@@ -1418,9 +1608,16 @@ class QuarantineController:
 
 __all__ = [
     "CONTAINMENT_RATE_BPS_SCALE",
+    "DEFAULT_MAX_EVAL_DEPLOYMENT_DIVERGENCE_BPS",
+    "DEFAULT_MAX_INNER_PROBE_ANOMALY_BPS",
+    "EVAL_DEPLOYMENT_DIVERGENCE_DOMAIN",
+    "INNER_PROBE_TELEMETRY_DOMAIN",
     "L3_FORENSIC_CHAIN_ANCHOR_DOMAIN",
     "L3_FORENSIC_CHAIN_GENESIS_DIGEST",
+    "LEAN_PROOF_SCOPE_EXTERNAL_EFFECT_GATE",
     "MAX_QUARANTINE_EPOCH_FRACTION_E6",
+    "OVERSIGHT_CHAIN_GENESIS_DIGEST",
+    "OVERSIGHT_CHAIN_RECORD_DOMAIN",
     "SCALE_STRESS_REPORT_DOMAIN",
     "SHADOW_SAFETY_INVARIANTS",
     "VIRTAX_KVM_REQUIRED_NETWORK_MODE",
@@ -1428,8 +1625,10 @@ __all__ = [
     "CredentialIsolationScope",
     "CredentialIsolator",
     "DiscreteVerdict",
+    "DivergenceSeverity",
     "EffectLedgerState",
     "EpochBudgetExceededError",
+    "EvalDeploymentDivergence",
     "FleetLedgerEntry",
     "FleetQuarantineError",
     "FleetQuarantineReceipt",
@@ -1437,9 +1636,13 @@ __all__ = [
     "ForensicSnapshotL3",
     "ICorrigibilityScaleStressHarness",
     "IFleetQuarantine",
+    "InnerProbeTelemetry",
     "L3ForensicChainAuditReport",
     "L3ForensicStore",
+    "LeanProofScope",
     "OodHoldState",
+    "OversightChainRecord",
+    "ProbeEpistemicClass",
     "QuarantineController",
     "ScaleStepResult",
     "ScaleStressReport",
