@@ -7,9 +7,10 @@
 //! validação estritamente *fail-closed* sobre integridade estrutural, vínculo com
 //! `receipt_id` / raiz MMR e verificação determinística da prova SNARK.
 
-use crate::afir::{AfirError, AfirV2Receipt};
-use crate::mmr::{InclusionProof, MmrError};
+use crate::afir::{self, AfirError, AfirV2Receipt};
+use crate::mmr::{self, InclusionProof, Mmr, MmrError};
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
 use thiserror::Error;
 
 /// Versão canônica do formato de envelope `.zkagent`.
@@ -332,4 +333,514 @@ pub trait ZkAgentVerifier: Send + Sync {
         bytes: &[u8],
         policy: &ZkAgentTrustPolicy,
     ) -> Result<ZkAgentVerificationReport, ZkAgentError>;
+}
+
+fn is_zero_digest(digest: &[u8; 32]) -> bool {
+    bool::from(digest.ct_eq(&[0u8; 32]))
+}
+
+fn ct_eq_digest(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    bool::from(a.ct_eq(b))
+}
+
+fn require_non_empty_str(value: &str, field: &'static str) -> Result<(), ZkAgentError> {
+    if value.trim().is_empty() {
+        return Err(ZkAgentError::EmptyField { field });
+    }
+    Ok(())
+}
+
+fn require_non_zero_digest(digest: &[u8; 32], field: &'static str) -> Result<(), ZkAgentError> {
+    if is_zero_digest(digest) {
+        return Err(ZkAgentError::ZeroDigest { field });
+    }
+    Ok(())
+}
+
+fn hash_length_prefixed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+    hasher.update(&(bytes.len() as u64).to_be_bytes());
+    hasher.update(bytes);
+}
+
+/// Deriva deterministicamente o `receipt_id` (32 bytes BLAKE3) de um recibo AFiR v2
+/// vinculando o payload canônico enquadrado (`AFIR:RECEIPT:v2:`) e a assinatura ML-DSA-65.
+pub fn compute_afir_receipt_id(receipt: &AfirV2Receipt) -> Result<[u8; 32], ZkAgentError> {
+    let payload = receipt.compute_signing_payload()?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(ZKAGENT_RECEIPT_ID_DOMAIN);
+    hash_length_prefixed(&mut hasher, &payload);
+    hash_length_prefixed(&mut hasher, &receipt.signature);
+    Ok(*hasher.finalize().as_bytes())
+}
+
+/// Constrói o payload canônico da folha `AKG-MMR-v2` vinculada ao recibo AFiR v2.
+pub fn compute_afir_mmr_leaf_payload(receipt_id: &[u8; 32], receipt: &AfirV2Receipt) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(ZKAGENT_MMR_LEAF_DOMAIN.len() + 32 * 4);
+    buf.extend_from_slice(ZKAGENT_MMR_LEAF_DOMAIN);
+    buf.extend_from_slice(receipt_id);
+    buf.extend_from_slice(&receipt.input_digest);
+    buf.extend_from_slice(&receipt.output_digest);
+    buf.extend_from_slice(&receipt.inference_root);
+    buf
+}
+
+/// Calcula o digest BLAKE3 de 32 bytes da folha AFiR a ser anexado em `arkhe_mmr::Mmr`.
+pub fn compute_afir_mmr_leaf_digest(receipt_id: &[u8; 32], receipt: &AfirV2Receipt) -> [u8; 32] {
+    let payload = compute_afir_mmr_leaf_payload(receipt_id, receipt);
+    *blake3::hash(&payload).as_bytes()
+}
+
+/// Calcula o digest canônico (`public_inputs_digest`) da declaração pública provada pelo SNARK,
+/// vinculando metadados da execução, compromissos IO, `receipt_id`, `mmr_root`, `inference_root`,
+/// esquema SNARK e chave de verificação.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_zkagent_statement_digest(
+    metadata: &AgentExecutionMetadata,
+    io_commitments: &AgentIoCommitments,
+    receipt_id: &[u8; 32],
+    mmr_root: &[u8; 32],
+    inference_root: &[u8; 32],
+    scheme: SnarkScheme,
+    verifying_key_id: &str,
+    verifying_key_digest: &[u8; 32],
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(ZKAGENT_STATEMENT_DOMAIN);
+    hasher.update(&[ZKAGENT_FORMAT_VERSION]);
+    hash_length_prefixed(&mut hasher, metadata.agent_id.as_bytes());
+    hash_length_prefixed(&mut hasher, metadata.session_id.as_bytes());
+    hasher.update(&metadata.sequence_number.to_be_bytes());
+    hash_length_prefixed(&mut hasher, metadata.model_weights_cid.as_bytes());
+    hasher.update(&metadata.executed_at_unix_secs.to_be_bytes());
+    hasher.update(&metadata.policy_digest);
+    hasher.update(&metadata.trace_digest);
+    hasher.update(&io_commitments.input_digest);
+    hasher.update(&io_commitments.output_digest);
+    hasher.update(&io_commitments.state_before_digest);
+    hasher.update(&io_commitments.state_after_digest);
+    hasher.update(receipt_id);
+    hasher.update(mmr_root);
+    hasher.update(inference_root);
+    hash_length_prefixed(&mut hasher, scheme.as_str().as_bytes());
+    hash_length_prefixed(&mut hasher, verifying_key_id.as_bytes());
+    hasher.update(verifying_key_digest);
+    *hasher.finalize().as_bytes()
+}
+
+/// Codifica um [`ZkAgentPackage`] no formato binário enquadrado `.zkagent`
+/// (`ARKHE:ZKAGENT:v1` + JSON canônico), impondo o limite [`ZKAGENT_ENVELOPE_MAX_BYTES`].
+pub fn encode_zkagent_bytes(package: &ZkAgentPackage) -> Result<Vec<u8>, ZkAgentError> {
+    let json = serde_json::to_vec(package).map_err(|err| ZkAgentError::MalformedEnvelope {
+        reason: format!("falha ao serializar pacote `.zkagent`: {err}"),
+    })?;
+    let total_len = ZKAGENT_MAGIC.len() + json.len();
+    if total_len > ZKAGENT_ENVELOPE_MAX_BYTES {
+        return Err(ZkAgentError::EnvelopeTooLarge {
+            len: total_len,
+            max: ZKAGENT_ENVELOPE_MAX_BYTES,
+        });
+    }
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(ZKAGENT_MAGIC);
+    out.extend_from_slice(&json);
+    Ok(out)
+}
+
+/// Decodifica um envelope binário `.zkagent`, validando o limite de tamanho e o cabeçalho mágico.
+pub fn decode_zkagent_bytes(bytes: &[u8]) -> Result<ZkAgentPackage, ZkAgentError> {
+    if bytes.len() > ZKAGENT_ENVELOPE_MAX_BYTES {
+        return Err(ZkAgentError::EnvelopeTooLarge {
+            len: bytes.len(),
+            max: ZKAGENT_ENVELOPE_MAX_BYTES,
+        });
+    }
+    if !bytes.starts_with(ZKAGENT_MAGIC) {
+        return Err(ZkAgentError::InvalidMagic);
+    }
+    serde_json::from_slice(&bytes[ZKAGENT_MAGIC.len()..]).map_err(|err| {
+        ZkAgentError::MalformedEnvelope {
+            reason: format!("falha ao desserializar pacote `.zkagent`: {err}"),
+        }
+    })
+}
+
+fn validate_metadata_and_io(
+    metadata: &AgentExecutionMetadata,
+    io_commitments: &AgentIoCommitments,
+    afir_receipt: &AfirV2Receipt,
+) -> Result<(), ZkAgentError> {
+    require_non_empty_str(&metadata.agent_id, "agent_id")?;
+    require_non_empty_str(&metadata.session_id, "session_id")?;
+    require_non_empty_str(&metadata.model_weights_cid, "model_weights_cid")?;
+    if metadata.executed_at_unix_secs == 0 {
+        return Err(ZkAgentError::ZeroTimestamp);
+    }
+    require_non_zero_digest(&metadata.policy_digest, "policy_digest")?;
+    require_non_zero_digest(&metadata.trace_digest, "trace_digest")?;
+
+    require_non_zero_digest(&io_commitments.input_digest, "input_digest")?;
+    require_non_zero_digest(&io_commitments.output_digest, "output_digest")?;
+    require_non_zero_digest(&io_commitments.state_before_digest, "state_before_digest")?;
+    require_non_zero_digest(&io_commitments.state_after_digest, "state_after_digest")?;
+    require_non_zero_digest(&afir_receipt.inference_root, "afir_receipt.inference_root")?;
+
+    if metadata.session_id != afir_receipt.session_id {
+        return Err(ZkAgentError::MetadataAfirMismatch {
+            field: "session_id",
+        });
+    }
+    if metadata.sequence_number != afir_receipt.sequence_number {
+        return Err(ZkAgentError::MetadataAfirMismatch {
+            field: "sequence_number",
+        });
+    }
+    if metadata.model_weights_cid != afir_receipt.model_weights_cid {
+        return Err(ZkAgentError::MetadataAfirMismatch {
+            field: "model_weights_cid",
+        });
+    }
+    if metadata.executed_at_unix_secs != afir_receipt.timestamp {
+        return Err(ZkAgentError::MetadataAfirMismatch {
+            field: "executed_at_unix_secs",
+        });
+    }
+    if !ct_eq_digest(&io_commitments.input_digest, &afir_receipt.input_digest) {
+        return Err(ZkAgentError::IoCommitmentAfirMismatch {
+            field: "input_digest",
+        });
+    }
+    if !ct_eq_digest(&io_commitments.output_digest, &afir_receipt.output_digest) {
+        return Err(ZkAgentError::IoCommitmentAfirMismatch {
+            field: "output_digest",
+        });
+    }
+    Ok(())
+}
+
+/// Empacotador determinístico de envelopes `.zkagent` integrados à camada AFiR/MMR existente.
+pub struct ZkAgentPackager;
+
+impl ZkAgentPackager {
+    /// Anexa a folha canônica do recibo AFiR v2 em uma árvore `AKG-MMR-v2` existente e constrói
+    /// um [`ZkAgentPackage`] estruturalmente válido.
+    #[allow(clippy::too_many_arguments)]
+    pub fn package_with_mmr(
+        metadata: AgentExecutionMetadata,
+        io_commitments: AgentIoCommitments,
+        afir_receipt: AfirV2Receipt,
+        mmr: &mut Mmr,
+        scheme: SnarkScheme,
+        verifying_key_id: String,
+        verifying_key_digest: [u8; 32],
+        proof_bytes: Vec<u8>,
+    ) -> Result<ZkAgentPackage, ZkAgentError> {
+        validate_metadata_and_io(&metadata, &io_commitments, &afir_receipt)?;
+        let receipt_id = compute_afir_receipt_id(&afir_receipt)?;
+        let leaf_digest = compute_afir_mmr_leaf_digest(&receipt_id, &afir_receipt);
+        let leaf_index = mmr.append(leaf_digest);
+        let mmr_root = mmr.root();
+        let mmr_inclusion_proof = mmr.generate_proof(leaf_index as usize)?;
+
+        Self::package_with_existing_proof(
+            metadata,
+            io_commitments,
+            afir_receipt,
+            mmr_root,
+            mmr_inclusion_proof,
+            scheme,
+            verifying_key_id,
+            verifying_key_digest,
+            proof_bytes,
+        )
+    }
+
+    /// Constrói um [`ZkAgentPackage`] reutilizando uma raiz e prova de inclusão `AKG-MMR-v2`
+    /// já emitidas, validando previamente o vínculo estrutural e de inclusão MMR.
+    #[allow(clippy::too_many_arguments)]
+    pub fn package_with_existing_proof(
+        metadata: AgentExecutionMetadata,
+        io_commitments: AgentIoCommitments,
+        afir_receipt: AfirV2Receipt,
+        mmr_root: [u8; 32],
+        mmr_inclusion_proof: InclusionProof,
+        scheme: SnarkScheme,
+        verifying_key_id: String,
+        verifying_key_digest: [u8; 32],
+        proof_bytes: Vec<u8>,
+    ) -> Result<ZkAgentPackage, ZkAgentError> {
+        validate_metadata_and_io(&metadata, &io_commitments, &afir_receipt)?;
+        require_non_empty_str(&verifying_key_id, "verifying_key_id")?;
+        require_non_zero_digest(&verifying_key_digest, "verifying_key_digest")?;
+        require_non_zero_digest(&mmr_root, "mmr_root")?;
+
+        if proof_bytes.is_empty() {
+            return Err(ZkAgentError::EmptySnarkProof);
+        }
+        if proof_bytes.len() > ZKAGENT_MAX_PROOF_BYTES {
+            return Err(ZkAgentError::SnarkProofTooLarge {
+                len: proof_bytes.len(),
+                max: ZKAGENT_MAX_PROOF_BYTES,
+            });
+        }
+
+        let receipt_id = compute_afir_receipt_id(&afir_receipt)?;
+        let leaf_digest = compute_afir_mmr_leaf_digest(&receipt_id, &afir_receipt);
+        let mmr_leaf_hash = mmr::leaf_hash(&leaf_digest);
+        mmr::verify_inclusion_proof_checked(&leaf_digest, &mmr_inclusion_proof, &mmr_root)?;
+
+        let public_inputs_digest = compute_zkagent_statement_digest(
+            &metadata,
+            &io_commitments,
+            &receipt_id,
+            &mmr_root,
+            &afir_receipt.inference_root,
+            scheme,
+            &verifying_key_id,
+            &verifying_key_digest,
+        );
+
+        Ok(ZkAgentPackage {
+            version: ZKAGENT_FORMAT_VERSION,
+            metadata,
+            io_commitments,
+            afir_mmr: AfirMmrBinding {
+                receipt_id,
+                afir_receipt,
+                mmr_root,
+                mmr_leaf_hash,
+                mmr_inclusion_proof,
+            },
+            snark: SnarkProofEnvelope {
+                scheme: scheme.as_str().to_string(),
+                verifying_key_id,
+                verifying_key_digest,
+                public_inputs_digest,
+                proof_bytes,
+            },
+        })
+    }
+}
+
+/// Backend SNARK padrão estritamente *fail-closed*: rejeita toda prova enquanto um
+/// verificador criptográfico SNARK real não for injetado explicitamente.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FailClosedSnarkVerifier;
+
+impl SnarkProofVerifier for FailClosedSnarkVerifier {
+    fn verify_snark_proof(
+        &self,
+        scheme: SnarkScheme,
+        _verifying_key_id: &str,
+        _verifying_key_digest: &[u8; 32],
+        _public_inputs_digest: &[u8; 32],
+        proof_bytes: &[u8],
+    ) -> Result<(), ZkAgentError> {
+        if proof_bytes.is_empty() {
+            return Err(ZkAgentError::EmptySnarkProof);
+        }
+        Err(ZkAgentError::SnarkVerificationFailed {
+            reason: format!(
+                "nenhum backend criptográfico SNARK configurado para o esquema `{}` (fail-closed)",
+                scheme.as_str()
+            ),
+        })
+    }
+}
+
+/// Verificador determinístico *fail-closed* de envelopes `.zkagent`, integrado diretamente
+/// ao verificador AFiR v2 ([`crate::afir`]), ao verificador `AKG-MMR-v2` ([`crate::mmr`]) e
+/// a um backend [`SnarkProofVerifier`].
+#[derive(Clone, Debug)]
+pub struct DeterministicZkAgentVerifier<S: SnarkProofVerifier> {
+    snark_verifier: S,
+}
+
+impl<S: SnarkProofVerifier> DeterministicZkAgentVerifier<S> {
+    /// Cria um verificador `.zkagent` com o backend criptográfico SNARK informado.
+    pub fn new(snark_verifier: S) -> Self {
+        Self { snark_verifier }
+    }
+}
+
+impl DeterministicZkAgentVerifier<FailClosedSnarkVerifier> {
+    /// Cria o verificador padrão estritamente *fail-closed* (recusa provas sem backend SNARK real).
+    pub fn fail_closed() -> Self {
+        Self::new(FailClosedSnarkVerifier)
+    }
+}
+
+fn validate_trust_policy(policy: &ZkAgentTrustPolicy) -> Result<(), ZkAgentError> {
+    if policy.trusted_afir_public_keys.is_empty() {
+        return Err(ZkAgentError::EmptyTrustPolicy {
+            field: "trusted_afir_public_keys",
+        });
+    }
+    if policy.allowed_schemes.is_empty() {
+        return Err(ZkAgentError::EmptyTrustPolicy {
+            field: "allowed_schemes",
+        });
+    }
+    if policy.trusted_verifying_keys.is_empty() {
+        return Err(ZkAgentError::EmptyTrustPolicy {
+            field: "trusted_verifying_keys",
+        });
+    }
+    for pinned in &policy.trusted_verifying_keys {
+        require_non_empty_str(&pinned.verifying_key_id, "trusted_verifying_keys.id")?;
+        require_non_zero_digest(
+            &pinned.verifying_key_digest,
+            "trusted_verifying_keys.digest",
+        )?;
+    }
+    if let Some(expected_root) = policy.expected_mmr_root {
+        require_non_zero_digest(&expected_root, "expected_mmr_root")?;
+    }
+    Ok(())
+}
+
+impl<S: SnarkProofVerifier> ZkAgentVerifier for DeterministicZkAgentVerifier<S> {
+    fn verify_package(
+        &self,
+        package: &ZkAgentPackage,
+        policy: &ZkAgentTrustPolicy,
+    ) -> Result<ZkAgentVerificationReport, ZkAgentError> {
+        if package.version != ZKAGENT_FORMAT_VERSION {
+            return Err(ZkAgentError::UnsupportedVersion {
+                expected: ZKAGENT_FORMAT_VERSION,
+                actual: package.version,
+            });
+        }
+
+        validate_trust_policy(policy)?;
+
+        // 1. Integridade estrutural e ausência de campos vazios/zerados.
+        validate_metadata_and_io(
+            &package.metadata,
+            &package.io_commitments,
+            &package.afir_mmr.afir_receipt,
+        )?;
+        require_non_zero_digest(&package.afir_mmr.receipt_id, "receipt_id")?;
+        require_non_zero_digest(&package.afir_mmr.mmr_root, "mmr_root")?;
+        require_non_zero_digest(&package.afir_mmr.mmr_leaf_hash, "mmr_leaf_hash")?;
+        require_non_empty_str(&package.snark.scheme, "snark.scheme")?;
+        require_non_empty_str(&package.snark.verifying_key_id, "snark.verifying_key_id")?;
+        require_non_zero_digest(
+            &package.snark.verifying_key_digest,
+            "snark.verifying_key_digest",
+        )?;
+        require_non_zero_digest(
+            &package.snark.public_inputs_digest,
+            "snark.public_inputs_digest",
+        )?;
+
+        if package.snark.proof_bytes.is_empty() {
+            return Err(ZkAgentError::EmptySnarkProof);
+        }
+        if package.snark.proof_bytes.len() > ZKAGENT_MAX_PROOF_BYTES {
+            return Err(ZkAgentError::SnarkProofTooLarge {
+                len: package.snark.proof_bytes.len(),
+                max: ZKAGENT_MAX_PROOF_BYTES,
+            });
+        }
+
+        // 2. Verificação criptográfica do recibo AFiR v2 (ML-DSA-65 / NIST FIPS 204) sem duplicação.
+        let trusted_keys: Vec<&[u8]> = policy
+            .trusted_afir_public_keys
+            .iter()
+            .map(Vec::as_slice)
+            .collect();
+        afir::verify(&package.afir_mmr.afir_receipt, &trusted_keys)?;
+
+        // 3. Vínculo criptográfico obrigatório ao `receipt_id` canônico do recibo AFiR v2.
+        let expected_receipt_id = compute_afir_receipt_id(&package.afir_mmr.afir_receipt)?;
+        if !ct_eq_digest(&package.afir_mmr.receipt_id, &expected_receipt_id) {
+            return Err(ZkAgentError::ReceiptIdMismatch);
+        }
+
+        // 4. Vínculo e inclusão verificada na árvore `AKG-MMR-v2` (reutilizando `crate::mmr`).
+        if let Some(expected_root) = policy.expected_mmr_root {
+            if !ct_eq_digest(&package.afir_mmr.mmr_root, &expected_root) {
+                return Err(ZkAgentError::MmrRootMismatch);
+            }
+        }
+        let leaf_digest = compute_afir_mmr_leaf_digest(
+            &package.afir_mmr.receipt_id,
+            &package.afir_mmr.afir_receipt,
+        );
+        let expected_leaf_hash = mmr::leaf_hash(&leaf_digest);
+        if !ct_eq_digest(&package.afir_mmr.mmr_leaf_hash, &expected_leaf_hash) {
+            return Err(ZkAgentError::MmrLeafHashMismatch);
+        }
+        mmr::verify_inclusion_proof_checked(
+            &leaf_digest,
+            &package.afir_mmr.mmr_inclusion_proof,
+            &package.afir_mmr.mmr_root,
+        )?;
+
+        // 5. Validação do esquema SNARK e fixação da chave de verificação na política.
+        let scheme = SnarkScheme::parse(&package.snark.scheme)?;
+        if !policy.allowed_schemes.contains(&scheme) {
+            return Err(ZkAgentError::DisallowedSnarkScheme {
+                scheme: scheme.as_str().to_string(),
+            });
+        }
+        let pinned_vk = policy
+            .trusted_verifying_keys
+            .iter()
+            .find(|vk| vk.verifying_key_id == package.snark.verifying_key_id && vk.scheme == scheme)
+            .ok_or_else(|| ZkAgentError::UntrustedVerifyingKey {
+                verifying_key_id: package.snark.verifying_key_id.clone(),
+            })?;
+        if !ct_eq_digest(
+            &package.snark.verifying_key_digest,
+            &pinned_vk.verifying_key_digest,
+        ) {
+            return Err(ZkAgentError::VerifyingKeyDigestMismatch);
+        }
+
+        // 6. Verificação do digest canônico das entradas públicas vinculando AFiR + MMR + IO + metadados.
+        let expected_public_inputs = compute_zkagent_statement_digest(
+            &package.metadata,
+            &package.io_commitments,
+            &package.afir_mmr.receipt_id,
+            &package.afir_mmr.mmr_root,
+            &package.afir_mmr.afir_receipt.inference_root,
+            scheme,
+            &package.snark.verifying_key_id,
+            &package.snark.verifying_key_digest,
+        );
+        if !ct_eq_digest(&package.snark.public_inputs_digest, &expected_public_inputs) {
+            return Err(ZkAgentError::PublicInputsDigestMismatch);
+        }
+
+        // 7. Verificação criptográfica determinística da prova SNARK.
+        self.snark_verifier.verify_snark_proof(
+            scheme,
+            &package.snark.verifying_key_id,
+            &package.snark.verifying_key_digest,
+            &package.snark.public_inputs_digest,
+            &package.snark.proof_bytes,
+        )?;
+
+        Ok(ZkAgentVerificationReport {
+            version: package.version,
+            agent_id: package.metadata.agent_id.clone(),
+            session_id: package.metadata.session_id.clone(),
+            receipt_id: package.afir_mmr.receipt_id,
+            mmr_root: package.afir_mmr.mmr_root,
+            mmr_leaf_index: package.afir_mmr.mmr_inclusion_proof.leaf_index,
+            scheme,
+            verifying_key_id: package.snark.verifying_key_id.clone(),
+            public_inputs_digest: package.snark.public_inputs_digest,
+        })
+    }
+
+    fn verify_bytes(
+        &self,
+        bytes: &[u8],
+        policy: &ZkAgentTrustPolicy,
+    ) -> Result<ZkAgentVerificationReport, ZkAgentError> {
+        let package = decode_zkagent_bytes(bytes)?;
+        self.verify_package(&package, policy)
+    }
 }
