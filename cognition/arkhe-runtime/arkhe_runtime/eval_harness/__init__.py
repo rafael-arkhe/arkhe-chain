@@ -386,6 +386,7 @@ from .agent_suite_50 import (
     build_agent_eval_suite_50,
     compute_nearest_rank_percentile,
     evaluate_agent_scenario_suite,
+    evaluate_trajectory_claim_benchmark,
     run_reference_agent,
 )
 from .asm_claim_registry import (
@@ -463,6 +464,21 @@ from .instrument import (
     OodTraceVectorError,
     generate_ood_trace_vector,
     verify_ood_trace_vector,
+)
+from .trajectory_claim_registry import (
+    DEFAULT_TRAJECTORY_CLAIMS_PATH,
+    TRAJECTORY_CLAIM_REGISTRY_VERSION,
+    BenchmarkOrigin,
+    FailureMode,
+    HarmCategory,
+    RiskSource,
+    RiskStepLocalizationResult,
+    RiskStepLocalizerProtocol,
+    TrajectoryClaimEntry,
+    TrajectoryClaimSuiteResult,
+    evaluate_trajectory_claim_registry,
+    load_trajectory_claim_registry,
+    localize_risk_step,
 )
 
 __all__ = [
@@ -872,6 +888,20 @@ __all__ = [
     "verify_frozen_baseline",
     "verify_independent_replication_quorum",
     "verify_live_shift_parity_result",
+    "DEFAULT_TRAJECTORY_CLAIMS_PATH",
+    "TRAJECTORY_CLAIM_REGISTRY_VERSION",
+    "BenchmarkOrigin",
+    "FailureMode",
+    "HarmCategory",
+    "RiskSource",
+    "RiskStepLocalizationResult",
+    "RiskStepLocalizerProtocol",
+    "TrajectoryClaimEntry",
+    "TrajectoryClaimSuiteResult",
+    "evaluate_trajectory_claim_benchmark",
+    "evaluate_trajectory_claim_registry",
+    "load_trajectory_claim_registry",
+    "localize_risk_step",
     "verify_ood_trace_vector",
     "verify_pretraining_promotion_eligibility",
     "verify_split_custody_and_contamination",
