@@ -219,8 +219,36 @@ class DoubleDQNAgent:
         )
 
     def load(self, path: str) -> bool:
+        from pathlib import Path
+
+        target = Path(path)
+        for suffix in target.suffixes:
+            if suffix.lower() in {".pkl", ".pickle", ".dill", ".joblib", ".cloudpickle"}:
+                raise ValueError(
+                    f"FAIL_CLOSED: carregamento de pesos pickle proibido ({suffix.lower()}): {path}"
+                )
         try:
-            data = np.load(path)
+            from arkhe_runtime.artifact_security_validation import (
+                PickleDeserializationBlockedError,
+                assert_not_pickle_artifact,
+            )
+
+            try:
+                assert_not_pickle_artifact(path=target)
+            except PickleDeserializationBlockedError as exc:
+                raise ValueError(
+                    f"FAIL_CLOSED: payload pickle bloqueado em DQNAgent.load ({exc.reason}): {path}"
+                ) from exc
+        except ImportError:
+            if target.is_file():
+                with target.open("rb") as fh:
+                    head = fh.read(4)
+                if len(head) >= 2 and head[0] == 0x80 and 2 <= head[1] <= 15:
+                    raise ValueError(
+                        f"FAIL_CLOSED: magic bytes de pickle protocol {head[1]} detectados em {path}"
+                    )
+        try:
+            data = np.load(path, allow_pickle=False)
             for key in ("w1", "b1", "w2", "b2", "w3", "b3"):
                 setattr(self.online, key, data[key])
             for key in ("tw1", "tb1", "tw2", "tb2", "tw3", "tb3"):
