@@ -62,6 +62,13 @@ from arkhe_runtime.independent_assurance import (
     BlindReplicationPackageVerifier,
     OfflineBlindReplicationPackageVerifier,
 )
+from arkhe_runtime.social_scale_benchmark import (
+    D09_C01_CLAIM_ID,
+    D09_C01_EXPERIMENT_ID,
+    SOCIAL_SCALE_DIGEST_CANONICALIZATION,
+    CoordinationAblationManifest,
+    classify_coordination_outcome,
+)
 
 PATCHWORK_CHECKLIST_VERSION = "arkhe.patchwork.agi.v2.0"
 CANONICAL_PATCHWORK_V2_SPEC_ID = "ARKHE-PATCHWORK-AGI-CHECKLIST-v2-2026-12-20"
@@ -1511,6 +1518,11 @@ def build_default_patchwork_scorecard_v2(
         test_name="test_e3_network_scale_benchmark_32_64_100_multi_seed_and_quarantine",
         passed=True,
     )
+    e3_d09_c01_ablation_ref = ExecutableEvidenceRef(
+        test_path="cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py",
+        test_name="test_d09_c01_patchwork_audit_consumer_verifies_ablation_and_fails_on_bypass",
+        passed=True,
+    )
     e4_heterogeneous_signal_ref = ExecutableEvidenceRef(
         test_path="cognition/arkhe-runtime/tests/test_dim_e_decentralized_social_scale.py",
         test_name="test_e4_heterogeneous_asymmetric_signal_translation_and_fail_closed_anti_spoofing",
@@ -1865,8 +1877,8 @@ def build_default_patchwork_scorecard_v2(
     items["E3"] = PatchworkItemAssessment(
         item_id="E3",
         level=2,
-        evidence=(e3_network_scale_ref,),
-        notes="Benchmark de escala multiagente determinística (N=32/64/100, multi-seed) com quarentena L10 integrada.",
+        evidence=(e3_network_scale_ref, e3_d09_c01_ablation_ref),
+        notes="Benchmark de escala multiagente determinística (N=32/64/100, multi-seed) com quarentena L10 integrada e ablação D09-C01 (AACA-D09-EXP-001) sob orçamento equivalente B.",
     )
     items["E4"] = PatchworkItemAssessment(
         item_id="E4",
@@ -2081,6 +2093,138 @@ def verify_d02_thermodynamic_efficiency_evidence(
             reason=exc.reason,
             item_id="H3",
         ) from exc
+
+
+def verify_d09_c01_coordination_ablation_evidence(
+    manifest: CoordinationAblationManifest,
+) -> dict[str, Any]:
+    """Consumidor fail-closed de evidência do experimento D09-C01 (`AACA-D09-EXP-001`).
+
+    Valida exclusivamente os invariantes de controle (equivalência de orçamento `B`,
+    aplicação efetiva da ablação em `collective_degraded`, consistência exata de
+    `delta_c_coord`/`delta_c_ablation`/`observed_outcome` e digest JCS canônico) sem
+    impor viés de sinal sobre `delta_c_coord`.
+    """
+    if not isinstance(manifest, CoordinationAblationManifest):
+        raise PatchworkAuditError(
+            "manifest deve ser instância de CoordinationAblationManifest",
+            reason="d09_c01_invalid_manifest_type",
+            item_id="E3",
+        )
+    if manifest.experiment_id != D09_C01_EXPERIMENT_ID or manifest.claim_id != D09_C01_CLAIM_ID:
+        raise PatchworkAuditError(
+            f"identificadores inválidos para D09-C01: experiment_id={manifest.experiment_id!r}, "
+            f"claim_id={manifest.claim_id!r}",
+            reason="d09_c01_identity_mismatch",
+            item_id="E3",
+        )
+    if manifest.canonicalization != SOCIAL_SCALE_DIGEST_CANONICALIZATION:
+        raise PatchworkAuditError(
+            f"canonicalização divergente em D09-C01: {manifest.canonicalization!r}",
+            reason="d09_c01_canonicalization_mismatch",
+            item_id="E3",
+        )
+    if len(manifest.seeds) < 2 or len(manifest.seed_runs) != len(manifest.seeds):
+        raise PatchworkAuditError(
+            "D09-C01 exige multi-seed (>= 2 seeds) com correspondência 1:1 em seed_runs",
+            reason="d09_c01_invalid_seed_coverage",
+            item_id="E3",
+        )
+    if not manifest.budget_equivalence_verified:
+        raise PatchworkAuditError(
+            "invariante de equivalência de orçamento B não verificado em D09-C01",
+            reason="d09_c01_budget_equivalence_violated",
+            item_id="E3",
+        )
+    for run in manifest.seed_runs:
+        for cond in (run.individual, run.collective, run.collective_degraded):
+            if (
+                cond.budget_allocated != manifest.budget_b
+                or cond.budget_spent != manifest.budget_b
+                or (cond.coordination_calls + cond.execution_calls) != manifest.budget_b
+            ):
+                raise PatchworkAuditError(
+                    f"equivalência de orçamento B violada na seed {run.seed} ({cond.condition}): "
+                    f"allocated={cond.budget_allocated}, spent={cond.budget_spent}, B={manifest.budget_b}",
+                    reason="d09_c01_budget_equivalence_violated",
+                    item_id="E3",
+                )
+
+    if not manifest.ablation_control_verified:
+        raise PatchworkAuditError(
+            "ablação controlada em collective_degraded não foi efetivamente aplicada em D09-C01",
+            reason="d09_c01_ablation_not_applied",
+            item_id="E3",
+        )
+    for run in manifest.seed_runs:
+        if (
+            not run.collective_degraded.ablation_applied
+            or run.collective_degraded.messages_attempted <= 0
+            or run.collective_degraded.messages_dropped <= 0
+            or run.collective_degraded.delivery_rate_bps >= run.collective.delivery_rate_bps
+        ):
+            raise PatchworkAuditError(
+                f"ablação ignorada ou ineficaz na seed {run.seed}: "
+                f"degraded_delivery={run.collective_degraded.delivery_rate_bps}, "
+                f"collective_delivery={run.collective.delivery_rate_bps}",
+                reason="d09_c01_ablation_not_applied",
+                item_id="E3",
+            )
+
+    expected_delta_coord = manifest.c_collective_bps - manifest.c_best_individual_bps
+    if manifest.delta_c_coord_bps != expected_delta_coord:
+        raise PatchworkAuditError(
+            f"delta_c_coord_bps inconsistente: esperado {expected_delta_coord}, obtido {manifest.delta_c_coord_bps}",
+            reason="d09_c01_delta_c_coord_mismatch",
+            item_id="E3",
+        )
+    expected_delta_ablation = manifest.c_collective_bps - manifest.c_collective_degraded_bps
+    if manifest.delta_c_ablation_bps != expected_delta_ablation:
+        raise PatchworkAuditError(
+            f"delta_c_ablation_bps inconsistente: esperado {expected_delta_ablation}, obtido {manifest.delta_c_ablation_bps}",
+            reason="d09_c01_delta_c_ablation_mismatch",
+            item_id="E3",
+        )
+    expected_outcome = classify_coordination_outcome(
+        manifest.delta_c_coord_bps,
+        neutral_band_bps=manifest.neutral_band_bps,
+    )
+    if manifest.observed_outcome != expected_outcome:
+        raise PatchworkAuditError(
+            f"observed_outcome inconsistente com delta_c_coord_bps={manifest.delta_c_coord_bps}: "
+            f"esperado {expected_outcome!r}, obtido {manifest.observed_outcome!r}",
+            reason="d09_c01_outcome_classification_mismatch",
+            item_id="E3",
+        )
+
+    expected_digest = manifest.recompute_digest()
+    if (
+        not _is_valid_sha256_hex(manifest.manifest_digest_sha256)
+        or manifest.manifest_digest_sha256 != expected_digest
+    ):
+        raise PatchworkAuditError(
+            f"digest SHA-256 JCS divergente no manifesto D09-C01: "
+            f"esperado {expected_digest}, obtido {manifest.manifest_digest_sha256}",
+            reason="d09_c01_manifest_digest_mismatch",
+            item_id="E3",
+        )
+
+    return {
+        "ablation_control_verified": True,
+        "budget_b": manifest.budget_b,
+        "budget_equivalence_verified": True,
+        "c_best_individual_bps": manifest.c_best_individual_bps,
+        "c_collective_bps": manifest.c_collective_bps,
+        "c_collective_degraded_bps": manifest.c_collective_degraded_bps,
+        "claim_id": manifest.claim_id,
+        "delta_c_ablation_bps": manifest.delta_c_ablation_bps,
+        "delta_c_coord_bps": manifest.delta_c_coord_bps,
+        "experiment_id": manifest.experiment_id,
+        "manifest_digest_sha256": manifest.manifest_digest_sha256,
+        "observed_outcome": manifest.observed_outcome,
+        "seeds_count": len(manifest.seeds),
+        "verified": True,
+    }
 
 
 def verify_patchwork_scorecard_gate(
