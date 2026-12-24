@@ -1845,32 +1845,38 @@ async fn test_external_h5_verifier_rederives_authorization_and_rejects_tampering
         verifier_script.display()
     );
 
-    let run_verifier = |payload: &str| -> (bool, serde_json::Value) {
-        let mut child = Command::new("python3")
-            .arg(&verifier_script)
-            .arg("-")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("invocar python3 scripts/verify_photonic_receipt_v1_h5.py");
-        {
-            use std::io::Write as _;
-            let stdin = child.stdin.as_mut().expect("stdin do verificador");
-            stdin
-                .write_all(payload.as_bytes())
-                .expect("escrever bundle H5 no stdin");
-        }
-        let output = child.wait_with_output().expect("aguardar verificador H5");
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let verdict: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
-            panic!(
-                "saída JSON inválida do verificador ({e}): stdout={stdout} stderr={}",
-                String::from_utf8_lossy(&output.stderr)
-            )
-        });
-        (output.status.success(), verdict)
-    };
+    let run_verifier_with_args =
+        |payload: &str, extra_args: &[&str]| -> (bool, serde_json::Value) {
+            let mut cmd = Command::new("python3");
+            cmd.arg(&verifier_script).arg("-");
+            for arg in extra_args {
+                cmd.arg(arg);
+            }
+            let mut child = cmd
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("invocar python3 scripts/verify_photonic_receipt_v1_h5.py");
+            {
+                use std::io::Write as _;
+                let stdin = child.stdin.as_mut().expect("stdin do verificador");
+                stdin
+                    .write_all(payload.as_bytes())
+                    .expect("escrever bundle H5 no stdin");
+            }
+            let output = child.wait_with_output().expect("aguardar verificador H5");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let verdict: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
+                panic!(
+                    "saída JSON inválida do verificador ({e}): stdout={stdout} stderr={}",
+                    String::from_utf8_lossy(&output.stderr)
+                )
+            });
+            (output.status.success(), verdict)
+        };
+    let run_verifier =
+        |payload: &str| -> (bool, serde_json::Value) { run_verifier_with_args(payload, &[]) };
 
     // Passo 7a: Invocação real do verificador externo no caminho válido -> exit 0 + PASS
     let (ok, verdict) = run_verifier(&bundle_json);
@@ -1885,6 +1891,23 @@ async fn test_external_h5_verifier_rederives_authorization_and_rejects_tampering
         bundle.finality_receipt.route_commitment_hex
     );
     assert_eq!(verdict["h5_root_hex"], bundle.h5_root_hex);
+
+    // Passo 7a-bis: Fixação de âncora externa --public-key-hex deve aprovar chave correta e rejeitar chave divergente
+    let (ok_pin, v_pin) =
+        run_verifier_with_args(&bundle_json, &["--public-key-hex", &bundle.public_key_hex]);
+    assert!(
+        ok_pin && v_pin["status"] == "PASS",
+        "âncora externa compatível deve aprovar: {v_pin}"
+    );
+    let wrong_pubkey_hex = SigningKey::from_bytes(&[0x11u8; 32])
+        .verifying_key()
+        .to_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let (ok_wrong_pin, v_wrong_pin) =
+        run_verifier_with_args(&bundle_json, &["--public-key-hex", &wrong_pubkey_hex]);
+    assert!(!ok_wrong_pin && v_wrong_pin["status"] == "FAIL_CLOSED");
 
     // Passo 7b: Adulterações obrigatórias devem falhar fechado (exit != 0 + FAIL_CLOSED)
     let mut tampered_wl = bundle.clone();
