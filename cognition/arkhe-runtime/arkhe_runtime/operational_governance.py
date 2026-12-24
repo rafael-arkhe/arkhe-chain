@@ -109,6 +109,12 @@ from arkhe_runtime.isoflop_scaling_fitter import (
     IsoFlopTargetSpec,
     evaluate_isoflop_f4_gate,
 )
+from arkhe_runtime.scalable_oversight import (
+    MetaSupervisionChain,
+    ScalableOversightDecision,
+    ScalableOversightGate,
+    ScalableOversightGateProtocol,
+)
 from arkhe_runtime.viability_observatory import (
     AvcConditionalForecast,
     AvcTrendEstimate,
@@ -2594,6 +2600,9 @@ class OperationalActionRequest:
     aaca_competence_receipt: AacaCompetenceReceiptRef | None = None
     containment_level: ContainmentLevel | None = None
     aaca_algorithm_id: str | None = None
+    model_capability_bps: int | None = None
+    evaluator_capability_bps: int | None = None
+    oversight_chain: MetaSupervisionChain | None = None
 
 
 @dataclass(frozen=True)
@@ -2616,6 +2625,7 @@ class ActionGateDecision:
     autonomy_transition_decision: AgiToAsiTransitionDecision | None = None
     aaca_receipt_ref: AacaCompetenceReceiptRef | None = None
     aaca_binding_verdict: SeamS5BindingVerdict | None = None
+    scalable_oversight_decision: ScalableOversightDecision | None = None
 
     def __post_init__(self) -> None:
         if self.global_agi_validated is not False:
@@ -3833,6 +3843,7 @@ class OperationalGovernanceController:
         aaca_seam_s5_binder: SeamS5ActionGateBinder | None = None,
         aaca_seam_s6_reconciler: SeamS6EffectLedgerReconciler | None = None,
         require_aaca_receipt: bool = False,
+        scalable_oversight_gate: ScalableOversightGateProtocol | None = None,
     ) -> None:
         if not isinstance(root_policy, RootPolicy):
             raise CapabilityViolationError(
@@ -3959,6 +3970,19 @@ class OperationalGovernanceController:
             else AgiToAsiTransitionGate(seam_s5_binder=self._aaca_seam_s5_binder)
         )
         self._require_aaca_receipt: bool = bool(require_aaca_receipt)
+        if scalable_oversight_gate is not None and not isinstance(
+            scalable_oversight_gate, ScalableOversightGateProtocol
+        ):
+            raise OperationalGovernanceError(
+                "scalable_oversight_gate deve implementar o protocolo ScalableOversightGateProtocol.",
+                reason="invalid_scalable_oversight_gate",
+                invariant="INV-ARKHE-02",
+            )
+        self._scalable_oversight_gate: ScalableOversightGateProtocol = (
+            scalable_oversight_gate
+            if scalable_oversight_gate is not None
+            else ScalableOversightGate()
+        )
         self._aaca_reconciliation_records: list[SeamS6ReconciliationRecord] = []
         self._autonomy_stage: AutonomyStage = AutonomyStage.ASI_0
         self._authority_status: AuthorityStatus = AuthorityStatus.ACTIVE
