@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -122,3 +123,76 @@ def test_prereg_jcs_rejects_tampered_digest_and_invalid_values_fail_closed() -> 
     with pytest.raises(ExperimentContractError) as exc_key:
         ec.jcs_canonical_bytes({1: "invalid"})
     assert exc_key.value.reason == "invalid_jcs_object_key"
+
+
+def test_prereg_jcs_nfc_canonicalization_and_closed_semantics_fail_closed() -> None:
+    """Garante disciplina canônica `UTF-8 -> NFC -> JCS` e semântica fechada (AACA-I2).
+
+    Falha imediatamente se `unicodedata.normalize("NFC", ...)` for removido de
+    `jcs_canonical_bytes` (digest NFD diverge de NFC) ou se objetos não tipados /
+    placeholders passarem sem `ExperimentContractError`.
+    """
+    doc = _load_golden_vectors()
+    cross = doc["prereg_integer_utf16_cross_language"]
+
+    # 1. Equivalência NFC vs NFD em valores string e chaves de objeto contra vetor dourado
+    nfd_payload = {
+        "metric_names": [unicodedata.normalize("NFD", m) for m in cross["payload"]["metric_names"]],
+        "thresholds": {
+            unicodedata.normalize("NFD", k): v for k, v in cross["payload"]["thresholds"].items()
+        },
+    }
+    # Garante que o payload NFD difere byte-a-byte de NFC antes da normalização canônica
+    assert json.dumps(nfd_payload, ensure_ascii=False).encode("utf-8") != json.dumps(
+        cross["payload"], ensure_ascii=False
+    ).encode("utf-8")
+
+    assert ec.jcs_canonical_bytes(nfd_payload) == cross["canonical_jcs_utf8"].encode("utf-8")
+    assert ec.sha256_jcs_canonical(nfd_payload) == cross["sha256_hex"]
+    assert (
+        ec.verify_prereg_jcs_digest(
+            nfd_payload,
+            cross["sha256_hex"],
+            field_name="prereg_nfd_canonical_equivalence",
+        )
+        == cross["sha256_hex"]
+    )
+
+    # 2. Chaves equivalentes após NFC devem produzir exatamente os mesmos bytes e digest
+    nfc_key = unicodedata.normalize("NFC", "calibração_café")
+    nfd_key = unicodedata.normalize("NFD", "calibração_café")
+    nfc_val = unicodedata.normalize("NFC", "pré-registro_violações")
+    nfd_val = unicodedata.normalize("NFD", "pré-registro_violações")
+    assert nfc_key != nfd_key
+    assert nfc_val != nfd_val
+
+    assert ec.jcs_canonical_bytes({nfd_key: nfd_val}) == ec.jcs_canonical_bytes({nfc_key: nfc_val})
+    assert ec.sha256_jcs_canonical({nfd_key: nfd_val}) == ec.sha256_jcs_canonical(
+        {nfc_key: nfc_val}
+    )
+
+    # 3. Colisão de chaves após normalização NFC deve falhar fechado (anti-smuggling)
+    with pytest.raises(ExperimentContractError) as exc_collision:
+        ec.jcs_canonical_bytes({nfc_key: 1, nfd_key: 2})
+    assert exc_collision.value.reason == "jcs_nfc_key_collision"
+
+    # 4. String inválida em UTF-8 (surrogate isolado) deve falhar fechado
+    with pytest.raises(ExperimentContractError) as exc_utf8:
+        ec.jcs_canonical_bytes({"texto": "\ud800"})
+    assert exc_utf8.value.reason == "invalid_jcs_utf8_string"
+
+    # 5. Semântica fechada: objetos não tipados e placeholders devem falhar fechado
+    class _UntypedPlaceholder:
+        def __str__(self) -> str:
+            return "placeholder-nao-tipado"
+
+    for invalid_obj in (
+        object(),
+        _UntypedPlaceholder(),
+        {"placeholder"},
+        b"raw-bytes",
+        Path("/tmp/placeholder"),
+    ):
+        with pytest.raises(ExperimentContractError) as exc_untyped:
+            ec.jcs_canonical_bytes({"campo": invalid_obj})
+        assert exc_untyped.value.reason == "unsupported_jcs_value_type"

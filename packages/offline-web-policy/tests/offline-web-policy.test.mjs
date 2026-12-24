@@ -7,11 +7,14 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  ARKHE_WORKER_TRUSTED_TYPES_POLICY_NAME,
   FONT_STACKS,
   OFFLINE_CSP,
   buildCspMetaTag,
   buildOfflineCsp,
+  buildTrustedTypesReportOnlyCsp,
   buildVercelSecurityHeaders,
+  createTrustedWorkerScriptUrl,
   parseCsp,
   verifyOfflinePolicy,
 } from "../dist/index.js";
@@ -205,4 +208,113 @@ test("CLI arkhe-offline-policy-check gera saída válida e código de saída esp
   ).trim();
   assert.match(metaOut, /^<meta http-equiv="Content-Security-Policy"/);
   assert.match(metaOut, /font-src 'self'/);
+});
+
+test("buildTrustedTypesReportOnlyCsp gera política padrão sem allow-duplicates nem trusted-types-eval", () => {
+  const header = buildTrustedTypesReportOnlyCsp();
+  assert.equal(
+    header,
+    "require-trusted-types-for 'script'; trusted-types angular angular#bundler arkhe-worker",
+  );
+
+  const withReporting = buildTrustedTypesReportOnlyCsp({
+    policies: ["angular", "angular#bundler", "arkhe-worker"],
+    reportUri: "/api/csp-report",
+    reportTo: "csp-endpoint",
+  });
+  const directives = parseCsp(withReporting);
+  assert.deepEqual(directives.get("require-trusted-types-for"), ["'script'"]);
+  assert.deepEqual(directives.get("trusted-types"), [
+    "angular",
+    "angular#bundler",
+    "arkhe-worker",
+  ]);
+  assert.deepEqual(directives.get("report-uri"), ["/api/csp-report"]);
+  assert.deepEqual(directives.get("report-to"), ["csp-endpoint"]);
+
+  assert.throws(
+    () => buildTrustedTypesReportOnlyCsp({ policies: ["angular", "'allow-duplicates'"] }),
+    /allow-duplicates/i,
+  );
+  assert.throws(
+    () => buildTrustedTypesReportOnlyCsp({ policies: ["angular", "allow-duplicates"] }),
+    /allow-duplicates/i,
+  );
+  assert.throws(
+    () => buildTrustedTypesReportOnlyCsp({ policies: ["angular", "'trusted-types-eval'"] }),
+    /trusted-types-eval/i,
+  );
+  assert.throws(
+    () => buildTrustedTypesReportOnlyCsp({ policies: ["*"] }),
+    /inválid|proibid/i,
+  );
+  assert.throws(
+    () => buildTrustedTypesReportOnlyCsp({ policies: [] }),
+    /vazia|pelo menos/i,
+  );
+});
+
+test("createTrustedWorkerScriptUrl valida mesma origem e cria política singleton arkhe-worker uma única vez", () => {
+  let createPolicyCalls = 0;
+  let lastPolicyName = "";
+  const mockFactory = {
+    createPolicy(policyName, policyOptions) {
+      createPolicyCalls += 1;
+      lastPolicyName = policyName;
+      return {
+        name: policyName,
+        createScriptURL(input) {
+          const validated = policyOptions.createScriptURL
+            ? policyOptions.createScriptURL(input)
+            : input;
+          return {
+            __trustedScriptURL: true,
+            toString: () => validated,
+          };
+        },
+      };
+    },
+  };
+
+  const first = createTrustedWorkerScriptUrl("https://app.arkhe.local/worker-a.js", {
+    expectedOrigin: "https://app.arkhe.local",
+    trustedTypesFactory: mockFactory,
+  });
+  const second = createTrustedWorkerScriptUrl(
+    new URL("https://app.arkhe.local/worker-b.js"),
+    {
+      expectedOrigin: "https://app.arkhe.local",
+      trustedTypesFactory: mockFactory,
+    },
+  );
+
+  assert.equal(lastPolicyName, ARKHE_WORKER_TRUSTED_TYPES_POLICY_NAME);
+  assert.equal(createPolicyCalls, 1, "Política arkhe-worker deve ser singleton (sem allow-duplicates)");
+  assert.equal(first.toString(), "https://app.arkhe.local/worker-a.js");
+  assert.equal(second.toString(), "https://app.arkhe.local/worker-b.js");
+
+  assert.throws(
+    () =>
+      createTrustedWorkerScriptUrl("https://evil.example/worker.js", {
+        expectedOrigin: "https://app.arkhe.local",
+        trustedTypesFactory: mockFactory,
+      }),
+    /origem/i,
+  );
+
+  assert.throws(
+    () =>
+      createTrustedWorkerScriptUrl("javascript:alert(1)", {
+        expectedOrigin: "https://app.arkhe.local",
+        trustedTypesFactory: mockFactory,
+      }),
+    /esquema|origem|protocolo/i,
+  );
+
+  const fallbackUrl = createTrustedWorkerScriptUrl("https://app.arkhe.local/worker-c.js", {
+    expectedOrigin: "https://app.arkhe.local",
+    trustedTypesFactory: null,
+  });
+  assert.ok(fallbackUrl instanceof URL);
+  assert.equal(fallbackUrl.href, "https://app.arkhe.local/worker-c.js");
 });

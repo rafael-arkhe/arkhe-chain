@@ -246,3 +246,126 @@ fn rejects_tampered_acal_binding_in_afir_receipt() {
         Err(AcalReceiptError::InvalidProvenanceTau(_))
     ));
 }
+
+#[test]
+fn mldsa65_afir_receipt_enforces_aaca_s2_s4_binding_and_rejects_formally_verified_without_proof() {
+    use arkhe_afir::{
+        AacaEpistemicState, AacaEvidenceBinding, AacaFormalProofRef, AacaReceiptError,
+    };
+
+    let keypair = MlDsa65KeyPair::generate();
+    let trusted = vec![keypair.public.clone()];
+    let signer = AfirSigner::new(keypair);
+    let record = make_verified_worker_record();
+
+    let artifact_hash = [0xC3u8; 32];
+    let valid_proof = AacaFormalProofRef {
+        property_id: "A3.logistic_convexity".into(),
+        assumptions_digest: [0xD4u8; 32],
+        artifact_hash,
+        proof_digest: [0xE5u8; 32],
+        contains_sorry: false,
+    };
+    let valid_binding = AacaEvidenceBinding {
+        artifact_hash,
+        epistemic_state: AacaEpistemicState::FormallyVerified,
+        formal_proof: Some(valid_proof.clone()),
+    };
+
+    // 1. Controle positivo: FORMALLY_VERIFIED com prova formal limpa e mesmo artifact_hash passa.
+    let bound = signer
+        .issue_aaca_bound_receipt(
+            "sess-aaca-001",
+            1,
+            1_760_000_200,
+            [0x31; 16],
+            "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+            &record,
+            &valid_binding,
+        )
+        .expect("recibo AFiR ML-DSA-65 com vínculo AACA S2/S4 válido deve ser emitido");
+
+    AfirVerifier::verify_aaca_bound_receipt(&bound, &trusted)
+        .expect("verificação offline ML-DSA-65 + binding AACA deve passar");
+
+    // 2. FORMALLY_VERIFIED sem prova formal deve falhar fechado na emissão.
+    let missing_proof = AacaEvidenceBinding {
+        artifact_hash,
+        epistemic_state: AacaEpistemicState::FormallyVerified,
+        formal_proof: None,
+    };
+    assert!(matches!(
+        signer.issue_aaca_bound_receipt(
+            "sess-aaca-002",
+            2,
+            1_760_000_201,
+            [0x32; 16],
+            "cid",
+            &record,
+            &missing_proof,
+        ),
+        Err(AacaReceiptError::MissingFormalProofForFormallyVerified)
+    ));
+
+    // 3. Prova formal com artifact_hash divergente deve falhar fechado.
+    let mut mismatched_proof = valid_proof.clone();
+    mismatched_proof.artifact_hash = [0x99u8; 32];
+    let mismatched_binding = AacaEvidenceBinding {
+        artifact_hash,
+        epistemic_state: AacaEpistemicState::FormallyVerified,
+        formal_proof: Some(mismatched_proof),
+    };
+    assert!(matches!(
+        signer.issue_aaca_bound_receipt(
+            "sess-aaca-003",
+            3,
+            1_760_000_202,
+            [0x33; 16],
+            "cid",
+            &record,
+            &mismatched_binding,
+        ),
+        Err(AacaReceiptError::FormalProofArtifactHashMismatch { .. })
+    ));
+
+    // 4. Prova formal contaminada por sorry deve falhar fechado.
+    let mut sorry_proof = valid_proof;
+    sorry_proof.contains_sorry = true;
+    let sorry_binding = AacaEvidenceBinding {
+        artifact_hash,
+        epistemic_state: AacaEpistemicState::FormallyVerified,
+        formal_proof: Some(sorry_proof),
+    };
+    assert!(matches!(
+        signer.issue_aaca_bound_receipt(
+            "sess-aaca-004",
+            4,
+            1_760_000_203,
+            [0x34; 16],
+            "cid",
+            &record,
+            &sorry_binding,
+        ),
+        Err(AacaReceiptError::TaintedFormalProofSorry { .. })
+    ));
+
+    // 5. Adulteração pós-assinatura do epistemic_state ou proof_digest falha em BindingMismatch.
+    let mut tampered_state = bound.clone();
+    tampered_state.aaca_binding.epistemic_state = AacaEpistemicState::ProductionContained;
+    assert!(matches!(
+        AfirVerifier::verify_aaca_bound_receipt(&tampered_state, &trusted),
+        Err(AacaReceiptError::BindingMismatch)
+    ));
+
+    let mut tampered_proof = bound;
+    tampered_proof
+        .aaca_binding
+        .formal_proof
+        .as_mut()
+        .expect("formal_proof presente")
+        .proof_digest[0] ^= 0xFF;
+    assert!(matches!(
+        AfirVerifier::verify_aaca_bound_receipt(&tampered_proof, &trusted),
+        Err(AacaReceiptError::BindingMismatch)
+    ));
+}

@@ -4,8 +4,9 @@
 //! `--expected-model-digest`.
 
 use arkhe_attestation_daemon::{
-    parse_expected_model_digest, ModelAttestation, ModelAttestationError, ModelAttestationPolicy,
-    SignedModelAdapter, TeeDigest32,
+    parse_expected_model_digest, AacaEpistemicState, AacaFormalProofRef, AacaModelBinding,
+    ModelAttestation, ModelAttestationError, ModelAttestationPolicy, SignedModelAdapter,
+    TeeDigest32,
 };
 use ed25519_dalek::SigningKey;
 
@@ -28,6 +29,7 @@ fn valid_model_attestation(
         base_model_sha256,
         active_adapters: vec![adapter],
         memory_patch_guard_enabled: true,
+        aaca_binding: None,
     }
 }
 
@@ -100,6 +102,7 @@ fn contract_rejects_unsigned_and_forged_active_adapters_fail_closed() {
         base_model_sha256: expected,
         active_adapters: vec![cross_model_adapter],
         memory_patch_guard_enabled: true,
+        aaca_binding: None,
     };
     let err = cross_model_att
         .verify(&policy)
@@ -736,4 +739,166 @@ async fn daemon_binary_enforces_trusted_adapter_pubkey_cli_flag_fail_closed() {
         trusted_resp.error
     );
     assert!(trusted_resp.attestation.is_some());
+}
+
+#[tokio::test]
+async fn ipc_consumer_rejects_formally_verified_model_without_matching_formal_proof() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("model_aaca_ipc.sqlite");
+    let socket_path = tmp.path().join("model_aaca_ipc.sock");
+    let expected = digest_byte(0x8d);
+    let signer = SigningKey::from_bytes(&[0x65u8; 32]);
+    let service = build_service_with_expected_model(&db_path, expected);
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let sock_srv = socket_path.clone();
+    let svc_srv = Arc::clone(&service);
+    let server = tokio::spawn(async move {
+        serve_unix_socket_with_shutdown(
+            &sock_srv,
+            svc_srv,
+            async move {
+                let _ = shutdown_rx.await;
+            },
+            Duration::from_secs(5),
+        )
+        .await
+    });
+
+    wait_for_socket(&socket_path).await;
+
+    // 1. FORMALLY_VERIFIED sem formal_proof -> rejeitado fail-closed via IPC.
+    let mut missing_proof_att = valid_model_attestation(expected, &signer);
+    missing_proof_att.aaca_binding = Some(AacaModelBinding {
+        epistemic_state: AacaEpistemicState::FormallyVerified,
+        formal_proof: None,
+    });
+    let missing_req = build_request_with_model(
+        b"ipc-aaca-missing-proof",
+        1_000,
+        1_010,
+        Some(missing_proof_att),
+    );
+    let missing_header = build_valid_third_party_header(&missing_req);
+    let missing_policy = missing_req.policy.policy_digest;
+    let missing_resp = send_ipc_command(
+        &socket_path,
+        &AttestationIpcCommand::Attest {
+            request: Box::new(missing_req),
+            third_party_header: Some(missing_header),
+            policy_version_digest: missing_policy,
+        },
+    )
+    .await
+    .expect("resposta IPC para FORMALLY_VERIFIED sem formal_proof");
+    assert!(!missing_resp.ok);
+    assert!(missing_resp.attestation.is_none());
+    assert_eq!(
+        missing_resp.error_code,
+        Some(AttestationIpcErrorCode::ModelAttestationRejected)
+    );
+    assert!(missing_resp
+        .error
+        .as_deref()
+        .unwrap_or_default()
+        .contains("FAIL_CLOSED"));
+
+    // 2. FORMALLY_VERIFIED com formal_proof apontando para outro artifact_hash -> fail-closed.
+    let mut wrong_hash_att = valid_model_attestation(expected, &signer);
+    wrong_hash_att.aaca_binding = Some(AacaModelBinding {
+        epistemic_state: AacaEpistemicState::FormallyVerified,
+        formal_proof: Some(AacaFormalProofRef {
+            property_id: "A22.attention_abstract_bounds".into(),
+            assumptions_digest: digest_byte(0x12),
+            artifact_hash: digest_byte(0xfe),
+            proof_digest: digest_byte(0x34),
+            contains_sorry: false,
+        }),
+    });
+    let wrong_hash_req =
+        build_request_with_model(b"ipc-aaca-wrong-hash", 1_000, 1_011, Some(wrong_hash_att));
+    let wrong_hash_header = build_valid_third_party_header(&wrong_hash_req);
+    let wrong_hash_policy = wrong_hash_req.policy.policy_digest;
+    let wrong_hash_resp = send_ipc_command(
+        &socket_path,
+        &AttestationIpcCommand::Attest {
+            request: Box::new(wrong_hash_req),
+            third_party_header: Some(wrong_hash_header),
+            policy_version_digest: wrong_hash_policy,
+        },
+    )
+    .await
+    .expect("resposta IPC para artifact_hash divergente");
+    assert!(!wrong_hash_resp.ok);
+    assert_eq!(
+        wrong_hash_resp.error_code,
+        Some(AttestationIpcErrorCode::ModelAttestationRejected)
+    );
+
+    // 3. FORMALLY_VERIFIED com contains_sorry == true -> fail-closed.
+    let mut sorry_att = valid_model_attestation(expected, &signer);
+    sorry_att.aaca_binding = Some(AacaModelBinding {
+        epistemic_state: AacaEpistemicState::FormallyVerified,
+        formal_proof: Some(AacaFormalProofRef {
+            property_id: "A22.attention_abstract_bounds".into(),
+            assumptions_digest: digest_byte(0x12),
+            artifact_hash: expected,
+            proof_digest: digest_byte(0x34),
+            contains_sorry: true,
+        }),
+    });
+    let sorry_req = build_request_with_model(b"ipc-aaca-sorry", 1_000, 1_012, Some(sorry_att));
+    let sorry_header = build_valid_third_party_header(&sorry_req);
+    let sorry_policy = sorry_req.policy.policy_digest;
+    let sorry_resp = send_ipc_command(
+        &socket_path,
+        &AttestationIpcCommand::Attest {
+            request: Box::new(sorry_req),
+            third_party_header: Some(sorry_header),
+            policy_version_digest: sorry_policy,
+        },
+    )
+    .await
+    .expect("resposta IPC para prova com sorry");
+    assert!(!sorry_resp.ok);
+    assert_eq!(
+        sorry_resp.error_code,
+        Some(AttestationIpcErrorCode::ModelAttestationRejected)
+    );
+
+    // 4. Controle positivo: FORMALLY_VERIFIED com prova limpa e artifact_hash == base_model_sha256.
+    let mut valid_aaca_att = valid_model_attestation(expected, &signer);
+    valid_aaca_att.aaca_binding = Some(AacaModelBinding {
+        epistemic_state: AacaEpistemicState::FormallyVerified,
+        formal_proof: Some(AacaFormalProofRef {
+            property_id: "A22.attention_abstract_bounds".into(),
+            assumptions_digest: digest_byte(0x12),
+            artifact_hash: expected,
+            proof_digest: digest_byte(0x34),
+            contains_sorry: false,
+        }),
+    });
+    let ok_req = build_request_with_model(b"ipc-aaca-valid", 1_000, 1_015, Some(valid_aaca_att));
+    let ok_header = build_valid_third_party_header(&ok_req);
+    let ok_policy = ok_req.policy.policy_digest;
+    let ok_resp = send_ipc_command(
+        &socket_path,
+        &AttestationIpcCommand::Attest {
+            request: Box::new(ok_req),
+            third_party_header: Some(ok_header),
+            policy_version_digest: ok_policy,
+        },
+    )
+    .await
+    .expect("resposta IPC positiva para vínculo AACA válido");
+    assert!(ok_resp.ok, "erro inesperado: {:?}", ok_resp.error);
+    assert!(ok_resp.attestation.is_some());
+    assert!(ok_resp.persistence_proof.is_some());
+    assert!(ok_resp.error_code.is_none());
+
+    let _ = shutdown_tx.send(());
+    server
+        .await
+        .expect("task do servidor")
+        .expect("encerramento gracioso");
 }

@@ -96,6 +96,22 @@ Sempre que um pacote de evidência `M1` ([`schemas/release-evidence/m1-third-par
 
 ---
 
+## `aaca_algorithmic_competence`
+
+**Referências canônicas:**
+- Schema de evidência do ledger: [`schemas/release-evidence/aaca-algorithmic-competence.v1.schema.json`](../schemas/release-evidence/aaca-algorithmic-competence.v1.schema.json)
+- Contrato `AlgorithmCard v1` e grafo de competência (`A1–A23`, famílias `F1–F7`): [`cognition/arkhe-runtime/arkhe_runtime/aaca_algorithm_card.py`](../cognition/arkhe-runtime/arkhe_runtime/aaca_algorithm_card.py)
+- Máquina de gates `A-G0..A-G8` e derivação de `epistemic_state` (Seam S4): [`cognition/arkhe-runtime/arkhe_runtime/aaca_gates.py`](../cognition/arkhe-runtime/arkhe_runtime/aaca_gates.py)
+- Verificador offline do ledger de release: [`scripts/verify_release_evidence.py`](../scripts/verify_release_evidence.py)
+
+**Checklist de fechamento (`Commercial GA`):**
+- [ ] Pacote assinado (`arkhe-evidence-aaca-algorithmic-competence/v1`, com `authority: false`, `synthetic: false`, `trusted_base_manifest` válido e `signature` conforme `signature-envelope.v1.schema.json`) ingerido em `evidence/release-ledger/aaca/` e aprovado offline por `scripts/verify_release_evidence.py`.
+- [ ] Lista não vazia de `algorithm_cards` (`AlgorithmCard v1`) com `id` em `A1..A23`, `family` em `F1..F7`, `invariant_derivation`, `adversarial_test.mechanism_removed` (AACA-I2), `impossibility_bound` (`VC | PAC | IDENTIFIABILITY | NFL`, AACA-I3), `problem_class` e `inductive_bias` (AACA-I8).
+- [ ] Mapa explícito `gate_verdicts` cobrindo todos os nove gates `A-G0..A-G8` com `verdict: "PASS"` e `inferred_from_other_gate: false` — qualquer aprovação por inferência entre gates (`REJECTED_GATE_INFERENCE`) é rejeitada em modo *fail-closed* (`EVIDENCE_AACA_GATE_INFERENCE_FORBIDDEN`, AACA-I12).
+- [ ] `epistemic_state` derivado exclusivamente de artefatos verificados (`EMPIRICALLY_TESTED`, `CALIBRATED_UNDER_SHIFT`, `FORMALLY_VERIFIED` ou `PRODUCTION_CONTAINED`); `FORMALLY_VERIFIED` sem `formal_proof_sha256` hexadecimal não nulo é rejeitado em modo *fail-closed* (`EVIDENCE_AACA_EPISTEMIC_STATE_UNVERIFIED`, AACA-I9).
+
+---
+
 ## Verificação Automatizada de Manifesto e Drift
 
 Execute na raiz do repositório para emitir o manifesto determinístico, sincronizar o resumo automático em `docs/STATUS.md` e validar o alinhamento entre código, evidências externas, [`packaging/core/deploy/ONPREM-PRODUCTION-PROFILE.md`](../packaging/core/deploy/ONPREM-PRODUCTION-PROFILE.md) (6 aprovações operacionais), workflows Windows assinados/atestados e `docs/STATUS.md`:

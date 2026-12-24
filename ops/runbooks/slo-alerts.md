@@ -307,6 +307,36 @@ Este runbook versionado documenta os procedimentos operacionais de resposta para
 
 ---
 
+## ArkheAskStreamQueueSaturated
+
+- **Grupo:** `arkhe_ask_runtime_slo_rules`
+- **Severidade:** `warning` (`pager: oncall-sre`)
+- **Condição:** `increase(arkhe_ask_stream_rejected_total{reason="queue_saturated"}[5m]) > 0` sustentado por `2m`, indicando que o semáforo de concorrência do endpoint SSE `POST /v1/ask/stream` atingiu o limite e excedeu `stream_queue_timeout`, rejeitando requisições com HTTP `503` (`stream_queue_saturated`).
+- **Diagnóstico:**
+  1. Correlacione `arkhe_ask_stream_rejected_total{reason="queue_saturated"}` com `arkhe_ask_stream_ttft_ms_bucket`, taxa de requisições simultâneas em `POST /v1/ask/stream` e saturação dos provedores de inferência (`vLLM`/`Ollama`).
+  2. Verifique se há conexões SSE lentas ou retidas por alto tempo de resposta do provedor upstream, ou rajada de tráfego acima do limite de concorrência configurado por réplica do `arkhe-ask`.
+- **Mitigação:**
+  1. Preserve o *backpressure* *fail-closed* (HTTP `503` imediato evita exaustão de memória/sockets); escale horizontalmente réplicas do `arkhe-ask` ou do provedor de inferência conforme o gargalo identificado.
+  2. Ajuste limites de concorrência de streaming apenas após validar capacidade de GPU/PostgreSQL, confirmando ausência de novos incrementos em `arkhe_ask_stream_rejected_total{reason="queue_saturated"}` por pelo menos `5m`.
+- **Escalonamento:** Equipe `oncall-sre` e engenharia do `arkhe-ask`; promover para incidente prioritário se a rejeição `503` impactar o orçamento de disponibilidade (`ArkheServiceAvailabilityFastBurn`).
+
+---
+
+## ArkheAskOutboxWorkerRetriesHigh
+
+- **Grupo:** `arkhe_ask_runtime_slo_rules`
+- **Severidade:** `warning` (`pager: oncall-sre`)
+- **Condição:** `increase(arkhe_outbox_worker_retries_total[5m]) >= 10` sustentado por `5m`, indicando retentativas recorrentes no worker de relay do outbox PostgreSQL (`ask_verified_outbox`) para o Kafka no estágio `stage`.
+- **Diagnóstico:**
+  1. Inspecione o rótulo `stage` em `arkhe_outbox_worker_retries_total` e correlacione com `arkhe_outbox_pending_rows`, `arkhe_db_pool_connections` e logs estruturados do worker de outbox (`events_outbox`).
+  2. Verifique conectividade, autenticação/TLS e latência do broker Kafka, bem como contenção de locks, timeouts ou falhas transitórias no PostgreSQL.
+- **Mitigação:**
+  1. Restaure a saúde do cluster Kafka ou alivie saturação do PostgreSQL mantendo a entrega at-least-once e a política *fail-closed* do outbox (sem pular transições Saga nem descartar linhas pendentes).
+  2. Confirme normalização observando queda nas retentativas (`increase(arkhe_outbox_worker_retries_total[5m]) < 10`) e drenagem estável de `arkhe_outbox_pending_rows`.
+- **Escalonamento:** Equipe `oncall-sre` e engenharia de mensageria/`arkhe-ask`; escalar imediatamente se evoluir para `ArkheAskOutboxBacklogHigh` em severidade `critical`.
+
+---
+
 ## ArkheServingGatewayAvailabilityFastBurn
 
 - **Grupo:** `arkhe_serving_gateway_slo_rules`
@@ -477,6 +507,51 @@ Este runbook versionado documenta os procedimentos operacionais de resposta para
 - **Rollback:**
   1. Caso a falha de propagação tenha surgido após rotação de certificados mTLS, atualização de lista `ARKHE_QUARANTINE_MESH_PEERS`, mudança de chaves Ed25519 ou deploy do `arkhe-safety-gateway`, reverta para a configuração/digest anterior validado e confirme a verificação de assinatura de `QuarantineAck` em todos os hubs pares.
 - **Escalonamento:** Equipe `oncall-sre` e engenharia de federação/governança L10; imediato (P1) em severidade `critical` (`propagation_failed`), ou no plantão corrente em severidade `warning` (`partial_peer_failure`).
+
+---
+
+## ArkheSupervisorUncleanDrain
+
+- **Grupo:** `arkhe_runtime_saturation_slo_rules`
+- **Severidade:** `warning` (`pager: oncall-sre`)
+- **Condição:** `increase(arkhe_supervisor_drains_total{clean="false"}[15m]) > 0`, indicando que durante um ciclo de encerramento gracioso (*graceful shutdown*) do `arkhe-supervisor`, um ou mais workers excederam `drain_timeout` e precisaram ser abortados à força.
+- **Diagnóstico:**
+  1. Consulte os logs estruturados do serviço afetado procurando `"worker exceeded drain timeout; aborting"`, identificando o nome do `worker` e o valor de `timeout_ms`.
+  2. Verifique se o worker abortado ficou bloqueado aguardando I/O externo (PostgreSQL, Kafka, RPC) sem respeitar o token de cancelamento, ou se o `terminationGracePeriodSeconds` do pod/serviço está menor que o necessário para drenagem limpa.
+- **Mitigação:**
+  1. Confirme a integridade de estado pós-reinício (leases expirados, cursores Kafka, transações de outbox e reconciliador Saga) para garantir que o aborto não deixou trabalho órfão ou corrompido.
+  2. Corrija o tratamento de cancelamento cooperativo no worker identificado ou calibre `drain_timeout` e `terminationGracePeriodSeconds`, validando em seguida encerramentos limpos (`arkhe_supervisor_drains_total{clean="true"}`).
+- **Escalonamento:** Equipe `oncall-sre` e engenharia do serviço afetado; investigar prioritariamente se ocorrer de forma recorrente durante rollouts.
+
+---
+
+## ArkheFederationCognitionHedgeSpike
+
+- **Grupo:** `arkhe_runtime_saturation_slo_rules`
+- **Severidade:** `warning` (`pager: oncall-sre`)
+- **Condição:** `sum by (primary_hub) (increase(arkhe_federation_cognition_hedges_total[10m])) >= 5` sustentado por `5m`, indicando que o `arkhe-runtime` precisou disparar requisições especulativas (*hedged requests*) repetidamente para hubs regionais de backup devido à lentidão do hub primário `primary_hub`.
+- **Diagnóstico:**
+  1. Identifique o `primary_hub` no alerta e quebre `arkhe_federation_cognition_hedges_total` por `hedge_hub` para verificar qual hub de reserva está absorvendo a carga.
+  2. Inspecione os logs estruturados com `"hedging slow Layer 2 cognition RPC to backup regional hub"` (`hedge_delay_ms`), além de saúde de rede, handshakes mTLS, saturação de CPU/GPU e latência local no `primary_hub`.
+- **Mitigação:**
+  1. Investigue e alivie a degradação no `primary_hub` (escala horizontal, drenagem controlada ou remoção temporária do hub degradado do ranking saudável) para evitar amplificação de carga nos hubs de backup.
+  2. Confirme normalização observando `arkhe_federation_cognition_hedges_total` estabilizar sem novos picos por pelo menos `10m` e `arkhe_federation_work_total{hedged="true"}` retornar ao patamar nominal.
+- **Escalonamento:** Equipe `oncall-sre` e engenharia de federação/`arkhe-runtime`; escalar prioritariamente se acompanhado de `ArkheFederationLatencyHigh` ou indisponibilidade regional.
+
+---
+
+## ArkheFederationLatencyHigh
+
+- **Grupo:** `arkhe_runtime_saturation_slo_rules`
+- **Severidade:** `warning` (`pager: oncall-sre`)
+- **Condição:** `histogram_quantile(0.95, sum by (le) (rate(arkhe_federation_work_latency_ms_bucket[5m]))) > 2000` sustentado por `5m`, indicando que a latência `p95` da execução de trabalho federado no `arkhe-runtime` ultrapassou `2000ms`.
+- **Diagnóstico:**
+  1. Correlacione `arkhe_federation_work_latency_ms_bucket` com `arkhe_federation_cognition_hedges_total`, `arkhe_federation_work_total` e os logs estruturados `"federated work executed across warm mTLS channels"` (`cognition_hub`, `verification_quorum_hubs`, `anchor_quorum_hubs`, `mtls_handshakes`).
+  2. Verifique se o aumento de latência decorre de degradação de um hub de cognição, atraso na formação de quórum de verificação/ancoragem, renegociação excessiva de canais mTLS ou congestionamento inter-regional.
+- **Mitigação:**
+  1. Isole ou drene hubs regionais degradados que estejam atrasando o quórum, restaure a conectividade mTLS aquecida (*warm channels*) e ajuste capacidade dos hubs sob saturação mantendo os requisitos de quórum *fail-closed*.
+  2. Confirme recuperação observando o `p95` de `arkhe_federation_work_latency_ms_bucket` retornar abaixo de `2000ms` por pelo menos `5m`.
+- **Escalonamento:** Equipe `oncall-sre` e engenharia de federação/`arkhe-runtime`; promover para incidente P1 se a latência evoluir para violação de envelope SLO (`ArkheRuntimeSloEnvelopeBreach`) ou indisponibilidade.
 
 
 
