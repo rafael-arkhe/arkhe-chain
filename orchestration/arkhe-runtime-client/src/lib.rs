@@ -370,15 +370,11 @@ impl RuntimeCredentialProvider {
         exchange_url: impl Into<String>,
         scope: impl Into<String>,
     ) -> Result<Self, RuntimeClientError> {
-        let exchange_url = exchange_url.into().trim().trim_end_matches('/').to_owned();
-        if exchange_url.is_empty() {
-            return Err(RuntimeClientError::CredentialError(
-                "ARKHE_RUNTIME_TOKEN_EXCHANGE_URL não pode ser vazia".into(),
-            ));
-        }
+        let exchange_url = validate_runtime_url(&exchange_url.into())?;
         let http = reqwest::Client::builder()
             .connect_timeout(DEFAULT_CLIENT_TIMEOUT.min(Duration::from_secs(5)))
             .timeout(DEFAULT_CLIENT_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|source| RuntimeClientError::Transport {
                 url: exchange_url.clone(),
@@ -465,15 +461,14 @@ impl RuntimeCredentialProvider {
                     ));
                 }
                 if !status.is_success() {
-                    let body = resp.text().await.unwrap_or_default();
+                    let body = read_error_body_bounded(resp).await;
                     return Err(RuntimeClientError::HttpStatus {
                         status: status.as_u16(),
                         body,
                     });
                 }
-                let exchanged: TokenExchangeResponse = resp
-                    .json()
-                    .await
+                let bytes = read_response_bytes_bounded(resp, MAX_RUNTIME_RESPONSE_BYTES).await?;
+                let exchanged: TokenExchangeResponse = serde_json::from_slice(&bytes)
                     .map_err(|e| RuntimeClientError::InvalidResponse(e.to_string()))?;
                 if exchanged.access_token.trim().is_empty() {
                     return Err(RuntimeClientError::Unauthorized(
@@ -1268,12 +1263,9 @@ impl ArkheRuntimeClient {
         default_actor: impl Into<String>,
         http: reqwest::Client,
     ) -> Result<Self, RuntimeClientError> {
-        let trimmed = base_url.into().trim().trim_end_matches('/').to_string();
-        if trimmed.is_empty() {
-            return Err(RuntimeClientError::InvalidBaseUrl);
-        }
+        let base_url = validate_runtime_url(&base_url.into())?;
         Ok(Self {
-            base_url: trimmed,
+            base_url,
             credentials,
             default_actor: default_actor.into(),
             http,
@@ -1492,16 +1484,13 @@ impl ArkheRuntimeClient {
             })?;
         let status = resp.status();
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_error_body_bounded(resp).await;
             return Err(RuntimeClientError::HttpStatus {
                 status: status.as_u16(),
                 body,
             });
         }
-        resp.bytes()
-            .await
-            .map(|b| b.to_vec())
-            .map_err(|e| RuntimeClientError::InvalidResponse(e.to_string()))
+        read_response_bytes_bounded(resp, MAX_RUNTIME_RESPONSE_BYTES).await
     }
 
     /// Valida `kind` contra os 5 tipos CamelCase canônicos e retorna os bytes canônicos do objeto.
@@ -1596,6 +1585,7 @@ fn build_http_client(timeout: Duration) -> Result<reqwest::Client, RuntimeClient
     reqwest::Client::builder()
         .connect_timeout(timeout.min(Duration::from_secs(5)))
         .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|source| RuntimeClientError::Transport {
             url: "client-builder".into(),
@@ -1603,19 +1593,58 @@ fn build_http_client(timeout: Duration) -> Result<reqwest::Client, RuntimeClient
         })
 }
 
+async fn read_response_bytes_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, RuntimeClientError> {
+    if let Some(content_length) = resp.content_length() {
+        if content_length > max_bytes as u64 {
+            return Err(RuntimeClientError::InvalidResponse(format!(
+                "resposta HTTP excede o limite máximo permitido de {max_bytes} bytes (Content-Length: {content_length})"
+            )));
+        }
+    }
+    let initial_cap = resp
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map(|len| len.min(max_bytes).min(64 * 1024))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| RuntimeClientError::InvalidResponse(e.to_string()))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(RuntimeClientError::InvalidResponse(format!(
+                "resposta HTTP excede o limite máximo permitido de {max_bytes} bytes"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+async fn read_error_body_bounded(resp: reqwest::Response) -> String {
+    match read_response_bytes_bounded(resp, MAX_RUNTIME_RESPONSE_BYTES).await {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(err) => err.to_string(),
+    }
+}
+
 async fn parse_json_response<T: serde::de::DeserializeOwned>(
     resp: reqwest::Response,
 ) -> Result<T, RuntimeClientError> {
     let status = resp.status();
     if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
+        let body = read_error_body_bounded(resp).await;
         return Err(RuntimeClientError::HttpStatus {
             status: status.as_u16(),
             body,
         });
     }
-    resp.json::<T>()
-        .await
+    let bytes = read_response_bytes_bounded(resp, MAX_RUNTIME_RESPONSE_BYTES).await?;
+    serde_json::from_slice::<T>(&bytes)
         .map_err(|e| RuntimeClientError::InvalidResponse(e.to_string()))
 }
 
