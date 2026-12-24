@@ -367,6 +367,16 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         _bindModelAssuranceBundleHash(modelId, weightsHash, assuranceBundleHash);
     }
 
+    /// @notice Vincula de forma append-only e imutável a classe de expressividade (`ARCH-G1`)
+    ///         e o digest arquitetural (`ARCH-G1` + `ARCH-G2` / `OUT_OF_CLASS`) a um `modelId` registrado.
+    function bindModelExpressivity(bytes32 modelId, ExpressivityClass expressivityClass, bytes32 archExpressivityDigest)
+        external
+        onlyGovernance
+    {
+        if (_models[modelId] == address(0)) revert ModelNotRegistered(modelId);
+        _bindModelExpressivity(modelId, expressivityClass, archExpressivityDigest, false);
+    }
+
     /// @notice Retorna o hash canônico de pesos (`weightsHash`) registrado para `modelId` (ou `bytes32(0)` se ausente).
     function modelWeightsHash(bytes32 modelId) external view returns (bytes32) {
         return _modelWeightsHashes[modelId];
@@ -547,6 +557,12 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         emit RequireAssuranceBundleBeforePromoteUpdated(required);
     }
 
+    /// @notice Configura se a promoção exige `expressivityClass` (ARCH-G1) e `archExpressivityDigest` (ARCH-G1/G2) vinculados previamente.
+    function setRequireExpressivityBeforePromote(bool required) external onlyGovernance {
+        requireExpressivityBeforePromote = required;
+        emit RequireExpressivityBeforePromoteUpdated(required);
+    }
+
     /// @notice Vincula permanentemente o portão de governança autorizado (`MetacognitiveGate`).
     function setGateAdapter(address adapter) external onlyGovernance {
         if (adapter == address(0)) revert ZeroGateAdapter();
@@ -598,6 +614,23 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     /// @inheritdoc IModelVersionPromotionTarget
     function registerModel(bytes32 modelId, address model, bytes32 preregHash) external override onlyGateAdapter {
         _registerAppendOnly(modelId, model, bytes32(0), preregHash, true, true);
+    }
+
+    /// @notice Registra append-only um novo modelo vinculando classe de expressividade (`ARCH-G1`) e digest (`ARCH-G1/G2`).
+    /// @dev Rejeita fail-closed `ExpressivityClass.UNSPECIFIED` ou `archExpressivityDigest == bytes32(0)` e preserva `resolve()` histórico.
+    function registerModelWithExpressivity(
+        bytes32 modelId,
+        address model,
+        bytes32 preregHash,
+        ExpressivityClass expressivityClass,
+        bytes32 archExpressivityDigest
+    ) external onlyGateAdapter {
+        if (expressivityClass == ExpressivityClass.UNSPECIFIED) {
+            revert InvalidExpressivityClass();
+        }
+        if (archExpressivityDigest == bytes32(0)) revert InvalidArchExpressivityDigest();
+        _registerAppendOnly(modelId, model, bytes32(0), preregHash, true, true);
+        _bindModelExpressivity(modelId, expressivityClass, archExpressivityDigest, false);
     }
 
     /// @notice Registra uma nova versão de modelo append-only vinculada a um `proofSchemeId` ativo e `preregHash` imutável.
@@ -654,6 +687,47 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         if (requireAssuranceBundleBeforePromote && _modelAssuranceBundleHashes[modelId] == bytes32(0)) {
             revert InvalidAssuranceBundleHash();
         }
+        if (requireExpressivityBeforePromote) {
+            _requireModelExpressivityBound(modelId);
+        }
+
+        record.promoted = true;
+        _activeVersionByNameHash[keccak256(bytes(modelName))] = modelVersion;
+        bytes32 previous = activeModelId;
+        activeModelId = modelId;
+        emit ActiveModelUpdated(previous, modelId, _models[modelId]);
+        emit ModelVersionPromoted(modelId, modelName, modelVersion, _models[modelId]);
+    }
+
+    /// @notice Promove uma versão exata já registrada vinculando fail-closed `expressivityClass` (ARCH-G1)
+    ///         e `archExpressivityDigest` (ARCH-G1 + ARCH-G2 / `OUT_OF_CLASS`), preservando `resolve()` histórico.
+    function promoteWithExpressivity(
+        string calldata modelName,
+        string calldata modelVersion,
+        ExpressivityClass expressivityClass,
+        bytes32 archExpressivityDigest
+    ) external onlyGateAdapter {
+        if (bytes(modelName).length == 0) revert EmptyModelName();
+        if (isAlias(modelVersion)) revert InvalidModelVersion(modelVersion);
+        if (expressivityClass == ExpressivityClass.UNSPECIFIED) revert InvalidExpressivityClass();
+        if (archExpressivityDigest == bytes32(0)) revert InvalidArchExpressivityDigest();
+
+        bytes32 modelId = computeModelId(modelName, modelVersion);
+        if (_modelRefutationHashes[modelId] != bytes32(0)) {
+            revert ModelAlreadyRefuted(modelId);
+        }
+        VersionRecord storage record = _versionRecords[modelId];
+        if (!record.registered) {
+            revert ModelVersionNotRegistered(modelName, modelVersion);
+        }
+        if (requirePinBeforePromote && !record.pinned) {
+            revert ModelVersionNotPinned(modelName, modelVersion);
+        }
+        if (requireAssuranceBundleBeforePromote && _modelAssuranceBundleHashes[modelId] == bytes32(0)) {
+            revert InvalidAssuranceBundleHash();
+        }
+
+        _bindModelExpressivity(modelId, expressivityClass, archExpressivityDigest, true);
 
         record.promoted = true;
         _activeVersionByNameHash[keccak256(bytes(modelName))] = modelVersion;
@@ -699,6 +773,9 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         } else if (existingAssurance != assuranceBundleHash) {
             revert ModelAssuranceBundleHashAlreadyBound(modelId);
         }
+        if (requireExpressivityBeforePromote) {
+            _requireModelExpressivityBound(modelId);
+        }
 
         record.promoted = true;
         _activeVersionByNameHash[keccak256(bytes(modelName))] = modelVersion;
@@ -729,6 +806,47 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         } else {
             _bindModelPreregHash(modelId, preregHash);
         }
+
+        bytes32 nameHash = keccak256(bytes(modelName));
+        VersionRecord storage record = _versionRecords[modelId];
+        if (!record.registered) {
+            record.modelName = modelName;
+            record.modelVersion = modelVersion;
+            record.registered = true;
+            _versionHistoryByNameHash[nameHash].push(modelVersion);
+            emit ModelVersionRegistered(modelId, modelName, modelVersion, _models[modelId]);
+        }
+    }
+
+    /// @notice Registra uma versão exata `(modelName, modelVersion)` no bootstrap vinculando fail-closed
+    ///         `expressivityClass` (ARCH-G1) e `archExpressivityDigest` (ARCH-G1 + ARCH-G2 / `OUT_OF_CLASS`).
+    function registerModelVersionWithExpressivity(
+        string calldata modelName,
+        string calldata modelVersion,
+        address modelAddress,
+        bytes32 preregHash,
+        ExpressivityClass expressivityClass,
+        bytes32 archExpressivityDigest
+    ) external returns (bytes32 modelId) {
+        if (msg.sender != deployer || gateAdapter != address(0)) {
+            revert Unauthorized();
+        }
+        if (bytes(modelName).length == 0) revert EmptyModelName();
+        if (isAlias(modelVersion)) revert InvalidModelVersion(modelVersion);
+        if (modelAddress == address(0)) revert ZeroModelAddress();
+        if (preregHash == bytes32(0)) revert InvalidPreregCommitment();
+        if (expressivityClass == ExpressivityClass.UNSPECIFIED) revert InvalidExpressivityClass();
+        if (archExpressivityDigest == bytes32(0)) revert InvalidArchExpressivityDigest();
+
+        modelId = computeModelId(modelName, modelVersion);
+        if (_models[modelId] == address(0)) {
+            _registerAppendOnly(modelId, modelAddress, bytes32(0), preregHash, true, false);
+        } else if (_models[modelId] != modelAddress) {
+            revert ModelAddressMismatch(modelId, _models[modelId], modelAddress);
+        } else {
+            _bindModelPreregHash(modelId, preregHash);
+        }
+        _bindModelExpressivity(modelId, expressivityClass, archExpressivityDigest, true);
 
         bytes32 nameHash = keccak256(bytes(modelName));
         VersionRecord storage record = _versionRecords[modelId];
@@ -884,6 +1002,9 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         if (requireAssuranceBundleBeforePromote && _modelAssuranceBundleHashes[modelId] == bytes32(0)) {
             revert InvalidAssuranceBundleHash();
         }
+        if (requireExpressivityBeforePromote) {
+            _requireModelExpressivityBound(modelId);
+        }
 
         record.promoted = true;
         _activeVersionByNameHash[nameHash] = modelVersion;
@@ -897,6 +1018,40 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         _modelAssuranceBundleHashes[modelId] = assuranceBundleHash;
         _assuranceBundleByModelAndWeights[keccak256(abi.encode(modelId, weightsHash))] = assuranceBundleHash;
         emit ModelAssuranceBundleHashBound(modelId, weightsHash, assuranceBundleHash);
+    }
+
+    function _requireModelExpressivityBound(bytes32 modelId) private view {
+        if (_modelExpressivityClass[modelId] == ExpressivityClass.UNSPECIFIED) {
+            revert InvalidExpressivityClass();
+        }
+        if (_modelArchExpressivityDigest[modelId] == bytes32(0)) {
+            revert InvalidArchExpressivityDigest();
+        }
+    }
+
+    function _bindModelExpressivity(
+        bytes32 modelId,
+        ExpressivityClass expressivityClass,
+        bytes32 archExpressivityDigest,
+        bool allowIdempotent
+    ) private {
+        if (expressivityClass == ExpressivityClass.UNSPECIFIED) {
+            revert InvalidExpressivityClass();
+        }
+        if (archExpressivityDigest == bytes32(0)) revert InvalidArchExpressivityDigest();
+
+        ExpressivityClass existingClass = _modelExpressivityClass[modelId];
+        bytes32 existingDigest = _modelArchExpressivityDigest[modelId];
+        if (existingClass != ExpressivityClass.UNSPECIFIED || existingDigest != bytes32(0)) {
+            if (allowIdempotent && existingClass == expressivityClass && existingDigest == archExpressivityDigest) {
+                return;
+            }
+            revert ModelExpressivityAlreadyBound(modelId);
+        }
+
+        _modelExpressivityClass[modelId] = expressivityClass;
+        _modelArchExpressivityDigest[modelId] = archExpressivityDigest;
+        emit ModelExpressivityBound(modelId, expressivityClass, archExpressivityDigest);
     }
 
     function _bindModelPreregHash(bytes32 modelId, bytes32 preregHash) private {
