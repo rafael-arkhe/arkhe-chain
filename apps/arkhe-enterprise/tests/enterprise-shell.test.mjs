@@ -1069,6 +1069,21 @@ test('test_enterprise_onboarding_disables_inputs_while_busy', () => {
   );
 });
 
+test('perfis disables department fieldset while saving', () => {
+  const perfisSource = readFileSync(join(root, 'app/perfis/page.tsx'), 'utf8');
+
+  assert.equal(
+    perfisSource.includes('<fieldset className="ent-fieldset">'),
+    false,
+    'app/perfis/page.tsx não deve renderizar <fieldset className="ent-fieldset"> sem disabled={saving}',
+  );
+  assert.match(
+    perfisSource,
+    /<fieldset\b[^>]*\bclassName="ent-fieldset"[^>]*\bdisabled=\{saving\}[^>]*>/,
+    'app/perfis/page.tsx deve aplicar disabled={saving} em <fieldset className="ent-fieldset">',
+  );
+});
+
 test('validatePemChainDraft e bloco .ent-pem-* cumprem contrato anti-slop (sem travessão, font-size >= 13px e grade de 4px)', () => {
   const invalidDraft = validatePemChainDraft({
     leaf: { name: 'invalido.pem', sizeBytes: 12, pem: 'NAO-E-UM-PEM' },

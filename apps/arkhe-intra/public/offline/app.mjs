@@ -33,13 +33,13 @@ form.addEventListener('submit', async event => {
   const button = document.querySelector('#verify');
   if (button.disabled) return;
   result = null;
-  status.dataset.state = 'busy';
   button.disabled = true;
   button.setAttribute('aria-busy', 'true');
   form.setAttribute('aria-busy', 'true');
   if (evidenceInput) evidenceInput.disabled = true;
   if (trustInput) trustInput.disabled = true;
   if (clearTrustButton) clearTrustButton.disabled = true;
+  status.dataset.state = 'busy';
   document.querySelector('#result').hidden = true;
   status.textContent = 'Verificando localmente…';
   try {

@@ -519,12 +519,12 @@ test('Verificador offline (offline.html + offline-verifier.js): contrato de esta
 
   // Caso 3: JSON truncado com verificação do estado intermediário (disabled + aria-busy="true") e restauração em finally
   let resolveTruncated;
-  let truncatedTextCalls = 0;
+  let truncatedReads = 0;
   fileInput.files = [
     {
       size: 11,
       text: () => {
-        truncatedTextCalls += 1;
+        truncatedReads += 1;
         return new Promise(resolve => {
           resolveTruncated = resolve;
         });
@@ -543,9 +543,9 @@ test('Verificador offline (offline.html + offline-verifier.js): contrato de esta
   assert.equal(resultEl.getAttribute('role'), OFFLINE_VERIFIER_CONTRACT.statusRole);
   assert.equal(resultEl.getAttribute('data-state'), 'verifying');
 
-  // Reentrância: clique concorrente enquanto pendingRun está ativo não pode disparar nova leitura
+  // Clique concorrente enquanto verificação está pendente deve ser ignorado
   await onClick();
-  assert.equal(truncatedTextCalls, 1, 'Clique concorrente em #verify deve ser bloqueado enquanto verificação está em curso');
+  assert.equal(truncatedReads, 1, 'Clique concorrente em #verify não deve reiniciar file.text()');
 
   resolveTruncated('{"format":');
   await pendingRun;
@@ -562,7 +562,11 @@ test('Verificador offline (offline.html + offline-verifier.js): contrato de esta
   );
   assert.equal(verifyBtn.disabled, false, 'Botão deve ser reabilitado em finally após JSON truncado');
   assert.equal(fileInput.disabled, false, 'Input #file deve ser reabilitado em finally após JSON truncado');
-  assert.equal(checkpointInput.disabled, false, 'Input #checkpoint deve ser reabilitado em finally após JSON truncado');
+  assert.equal(
+    checkpointInput.disabled,
+    false,
+    'Input #checkpoint deve ser reabilitado em finally após JSON truncado',
+  );
   assert.equal(
     verifyBtn.getAttribute('aria-busy'),
     'false',
