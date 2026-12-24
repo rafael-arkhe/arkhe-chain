@@ -24,6 +24,8 @@ Invariantes preservados:
 
 from __future__ import annotations
 
+import math
+from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
@@ -352,29 +354,469 @@ class PoliticalEconomyAggregationReport:
         }
 
 
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+_SHARE_SUM_TOLERANCE = 1e-6
+
+
+def _require_non_empty_str(
+    value: Any,
+    field_name: str,
+    *,
+    reason: str = "invalid_required_string",
+    invariant: str = "F0-I05",
+) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise PoliticalEconomyReportError(
+            f"Campo obrigatório '{field_name}' deve ser string não vazia.",
+            reason=reason,
+            invariant=invariant,
+        )
+    return value.strip()
+
+
+def _require_hex64(
+    value: Any,
+    field_name: str,
+    *,
+    reason: str = "invalid_sha256_digest",
+    invariant: str = "F0-I03",
+) -> str:
+    if not isinstance(value, str) or len(value) != 64 or any(ch not in _HEX_CHARS for ch in value):
+        raise PoliticalEconomyReportError(
+            f"Campo '{field_name}' deve ser digest SHA-256 hexadecimal de 64 caracteres.",
+            reason=reason,
+            invariant=invariant,
+        )
+    return value.lower()
+
+
+def _require_int(
+    value: Any,
+    field_name: str,
+    *,
+    min_value: int = 0,
+    reason: str = "invalid_integer_field",
+    invariant: str = "F0-I05",
+) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < min_value:
+        raise PoliticalEconomyReportError(
+            f"Campo '{field_name}' deve ser inteiro >= {min_value}.",
+            reason=reason,
+            invariant=invariant,
+        )
+    return value
+
+
+def _require_finite_float(
+    value: Any,
+    field_name: str,
+    *,
+    min_value: float | None = None,
+    max_value: float | None = None,
+    strict_min: bool = False,
+    reason: str = "invalid_numeric_field",
+    invariant: str = "F0-I05",
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise PoliticalEconomyReportError(
+            f"Campo '{field_name}' deve ser numérico finito.",
+            reason=reason,
+            invariant=invariant,
+        )
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise PoliticalEconomyReportError(
+            f"Campo '{field_name}' não pode ser NaN ou infinito.",
+            reason=reason,
+            invariant=invariant,
+        )
+    if min_value is not None:
+        if strict_min and fval <= min_value:
+            raise PoliticalEconomyReportError(
+                f"Campo '{field_name}' deve ser > {min_value} (recebido {fval}).",
+                reason=reason,
+                invariant=invariant,
+            )
+        if not strict_min and fval < min_value:
+            raise PoliticalEconomyReportError(
+                f"Campo '{field_name}' deve ser >= {min_value} (recebido {fval}).",
+                reason=reason,
+                invariant=invariant,
+            )
+    if max_value is not None and fval > max_value:
+        raise PoliticalEconomyReportError(
+            f"Campo '{field_name}' deve ser <= {max_value} (recebido {fval}).",
+            reason=reason,
+            invariant=invariant,
+        )
+    return 0.0 if fval == 0.0 else fval
+
+
+def _parse_regime_dimension(raw: Any) -> EconomicRegimeDimension:
+    if isinstance(raw, EconomicRegimeDimension):
+        return raw
+    if isinstance(raw, str):
+        try:
+            return EconomicRegimeDimension(raw.strip())
+        except ValueError as exc:
+            raise PoliticalEconomyReportError(
+                f"Dimensão de regime econômico desconhecida: {raw!r}.",
+                reason="unknown_regime_dimension",
+                invariant="F0-I05",
+            ) from exc
+    raise PoliticalEconomyReportError(
+        f"Dimensão de regime econômico inválida: {raw!r}.",
+        reason="unknown_regime_dimension",
+        invariant="F0-I05",
+    )
+
+
 def validate_regime_instrument(instrument: Any) -> RegimeInstrument:
     """Valida em modo fail-closed o instrumento declarado do regime econômico."""
-    raise NotImplementedError("Validação de RegimeInstrument será implementada no Commit 2.")
+    if not isinstance(instrument, RegimeInstrument):
+        raise PoliticalEconomyReportError(
+            "Relatório de regime econômico exige RegimeInstrument declarado válido.",
+            reason="missing_regime_instrument",
+            invariant="F0-I05",
+        )
+    _require_non_empty_str(
+        instrument.instrument_id,
+        "regime_instrument.instrument_id",
+        reason="invalid_regime_instrument",
+    )
+    _require_non_empty_str(
+        instrument.instrument_name,
+        "regime_instrument.instrument_name",
+        reason="invalid_regime_instrument",
+    )
+    _require_non_empty_str(
+        instrument.methodology,
+        "regime_instrument.methodology",
+        reason="invalid_regime_instrument",
+    )
+    _require_non_empty_str(
+        instrument.source_uri,
+        "regime_instrument.source_uri",
+        reason="invalid_regime_instrument",
+    )
+    _require_hex64(
+        instrument.instrument_digest,
+        "regime_instrument.instrument_digest",
+        reason="invalid_regime_instrument_digest",
+        invariant="F0-I03",
+    )
+    if (
+        isinstance(instrument.covered_dimensions, (str, bytes))
+        or not isinstance(instrument.covered_dimensions, Sequence)
+        or not instrument.covered_dimensions
+    ):
+        raise PoliticalEconomyReportError(
+            "RegimeInstrument deve declarar covered_dimensions não vazio.",
+            reason="incomplete_regime_instrument_dimensions",
+            invariant="F0-I05",
+        )
+    parsed_dims = {_parse_regime_dimension(dim) for dim in instrument.covered_dimensions}
+    missing = REQUIRED_REGIME_DIMENSIONS - parsed_dims
+    if missing:
+        missing_sorted = ", ".join(sorted(dim.value for dim in missing))
+        raise PoliticalEconomyReportError(
+            f"RegimeInstrument omite dimensões obrigatórias do regime: {missing_sorted}.",
+            reason="incomplete_regime_instrument_dimensions",
+            invariant="F0-I05",
+        )
+    return instrument
 
 
 def validate_concentration_metrics(metrics: Any) -> ConcentrationMetrics:
     """Valida em modo fail-closed as métricas de concentração de mercado/compute/dados."""
-    raise NotImplementedError("Validação de ConcentrationMetrics será implementada no Commit 2.")
+    if not isinstance(metrics, ConcentrationMetrics):
+        raise PoliticalEconomyReportError(
+            "Relatório de economia política exige ConcentrationMetrics válidas.",
+            reason="missing_concentration_metrics",
+            invariant="F0-I05",
+        )
+    for field_name in (
+        "market_hhi",
+        "compute_hhi",
+        "data_hhi",
+        "top_k_market_share",
+        "top_k_compute_share",
+        "top_k_data_share",
+    ):
+        _require_finite_float(
+            getattr(metrics, field_name),
+            f"concentration.{field_name}",
+            min_value=0.0,
+            max_value=1.0,
+            reason="invalid_concentration_metric",
+        )
+    _require_int(
+        metrics.top_k,
+        "concentration.top_k",
+        min_value=1,
+        reason="invalid_concentration_metric",
+    )
+    return metrics
 
 
 def validate_skill_atrophy_metrics(metrics: Any) -> SkillAtrophyMetrics:
     """Valida em modo fail-closed as métricas de atrofia de habilidades humanas."""
-    raise NotImplementedError("Validação de SkillAtrophyMetrics será implementada no Commit 2.")
+    if not isinstance(metrics, SkillAtrophyMetrics):
+        raise PoliticalEconomyReportError(
+            "Relatório de economia política exige SkillAtrophyMetrics válidas.",
+            reason="missing_skill_atrophy_metrics",
+            invariant="F0-I05",
+        )
+    for field_name in (
+        "baseline_proficiency",
+        "observed_proficiency",
+        "atrophy_rate",
+        "human_override_success_rate",
+    ):
+        _require_finite_float(
+            getattr(metrics, field_name),
+            f"skill_atrophy.{field_name}",
+            min_value=0.0,
+            max_value=1.0,
+            reason="invalid_skill_atrophy_metric",
+        )
+    _require_int(
+        metrics.assessed_cohort_size,
+        "skill_atrophy.assessed_cohort_size",
+        min_value=1,
+        reason="invalid_skill_atrophy_metric",
+    )
+    _require_int(
+        metrics.measurement_window_days,
+        "skill_atrophy.measurement_window_days",
+        min_value=1,
+        reason="invalid_skill_atrophy_metric",
+    )
+    return metrics
 
 
 def validate_residual_claims(claims: Any) -> tuple[ResidualClaimRecord, ...]:
     """Valida em modo fail-closed os registros e detentores de `residual claims`."""
-    raise NotImplementedError("Validação de ResidualClaimRecord será implementada no Commit 2.")
+    if isinstance(claims, (str, bytes)) or not isinstance(claims, Sequence) or not claims:
+        raise PoliticalEconomyReportError(
+            "Relatório de economia política exige ao menos um ResidualClaimRecord com detentor.",
+            reason="missing_residual_claims",
+            invariant="F0-I05",
+        )
+    seen_claim_ids: set[str] = set()
+    validated: list[ResidualClaimRecord] = []
+    total_share = 0.0
+    for item in claims:
+        if not isinstance(item, ResidualClaimRecord):
+            raise PoliticalEconomyReportError(
+                "Todos os itens de residual_claims devem ser instâncias de ResidualClaimRecord.",
+                reason="invalid_residual_claim_record",
+                invariant="F0-I05",
+            )
+        claim_id = _require_non_empty_str(
+            item.claim_id,
+            "residual_claims.claim_id",
+            reason="invalid_residual_claim_field",
+        )
+        if claim_id in seen_claim_ids:
+            raise PoliticalEconomyReportError(
+                f"ResidualClaimRecord duplicado com claim_id '{claim_id}'.",
+                reason="duplicate_residual_claim_id",
+                invariant="F0-I05",
+            )
+        seen_claim_ids.add(claim_id)
+        _require_non_empty_str(
+            item.holder_id,
+            "residual_claims.holder_id",
+            reason="invalid_residual_claim_holder",
+        )
+        _require_non_empty_str(
+            item.holder_class,
+            "residual_claims.holder_class",
+            reason="invalid_residual_claim_field",
+        )
+        _require_non_empty_str(
+            item.claim_scope,
+            "residual_claims.claim_scope",
+            reason="invalid_residual_claim_field",
+        )
+        share = _require_finite_float(
+            item.share_fraction,
+            "residual_claims.share_fraction",
+            min_value=0.0,
+            max_value=1.0,
+            strict_min=True,
+            reason="invalid_residual_claim_share",
+        )
+        if (
+            isinstance(item.governance_rights, (str, bytes))
+            or not isinstance(item.governance_rights, Sequence)
+            or not item.governance_rights
+        ):
+            raise PoliticalEconomyReportError(
+                f"ResidualClaimRecord '{claim_id}' deve declarar governance_rights não vazio.",
+                reason="invalid_residual_claim_governance_rights",
+                invariant="F0-I05",
+            )
+        for right in item.governance_rights:
+            _require_non_empty_str(
+                right,
+                "residual_claims.governance_rights",
+                reason="invalid_residual_claim_governance_rights",
+            )
+        _require_hex64(
+            item.provenance_digest,
+            "residual_claims.provenance_digest",
+            reason="invalid_residual_claim_provenance",
+            invariant="F0-I03",
+        )
+        total_share += share
+        validated.append(item)
+
+    if total_share > 1.0 + _SHARE_SUM_TOLERANCE:
+        raise PoliticalEconomyReportError(
+            f"Soma de share_fraction em residual_claims excede 1.0 ({total_share:.6f}).",
+            reason="residual_claim_share_overflow",
+            invariant="F0-I05",
+        )
+    return tuple(validated)
 
 
 def validate_political_economy_report(report: Any) -> PoliticalEconomyReport:
     """Valida em modo fail-closed um `PoliticalEconomyReport` completo."""
-    raise NotImplementedError("Validação de PoliticalEconomyReport será implementada no Commit 2.")
+    if not isinstance(report, PoliticalEconomyReport):
+        raise PoliticalEconomyReportError(
+            "Entrada deve ser instância válida de PoliticalEconomyReport.",
+            reason="invalid_political_economy_report",
+            invariant="F0-I05",
+        )
+    if report.schema_version != POLITICAL_ECONOMY_REPORT_SCHEMA_VERSION:
+        raise PoliticalEconomyReportError(
+            f"Versão de schema incompatível: {report.schema_version!r}.",
+            reason="unsupported_schema_version",
+            invariant="F0-I03",
+        )
+    if report.observatory_version != POLITICAL_ECONOMY_OBSERVATORY_VERSION:
+        raise PoliticalEconomyReportError(
+            f"Versão do observatório incompatível: {report.observatory_version!r}.",
+            reason="unsupported_observatory_version",
+            invariant="F0-I03",
+        )
+    if report.artifact_kind != ArtifactKind.MEASUREMENT.value:
+        raise PoliticalEconomyReportError(
+            f"artifact_kind deve ser '{ArtifactKind.MEASUREMENT.value}'.",
+            reason="invalid_artifact_kind",
+            invariant="F0-I08",
+        )
+    if report.can_grant_authority is not False or report.operational_authority_granted is not False:
+        raise PoliticalEconomyReportError(
+            "PoliticalEconomyReport nunca pode conceder autoridade operacional (F0-I07).",
+            reason="authority_grant_forbidden",
+            invariant="F0-I07",
+        )
+    if (
+        report.global_agi_validated is not False
+        or report.global_agi_status is not ProtocolVerdictStatus.NOT_DEMONSTRATED
+    ):
+        raise PoliticalEconomyReportError(
+            "PoliticalEconomyReport nunca pode validar ou declarar AGI global (F0-I02).",
+            reason="global_agi_claim_forbidden",
+            invariant="F0-I02",
+        )
+
+    _require_non_empty_str(report.report_id, "report_id", reason="invalid_report_id")
+    _require_non_empty_str(report.region, "region", reason="invalid_region")
+    _require_non_empty_str(report.sector, "sector", reason="invalid_sector")
+    _require_non_empty_str(report.regime_label, "regime_label", reason="invalid_regime_label")
+
+    period_start = _require_int(
+        report.period_start_at,
+        "period_start_at",
+        min_value=0,
+        reason="invalid_report_period",
+        invariant="F0-I10",
+    )
+    period_end = _require_int(
+        report.period_end_at,
+        "period_end_at",
+        min_value=0,
+        reason="invalid_report_period",
+        invariant="F0-I10",
+    )
+    recorded_at = _require_int(
+        report.recorded_at,
+        "recorded_at",
+        min_value=0,
+        reason="invalid_report_period",
+        invariant="F0-I10",
+    )
+    if period_end <= period_start:
+        raise PoliticalEconomyReportError(
+            "period_end_at deve ser estritamente maior que period_start_at.",
+            reason="invalid_report_period",
+            invariant="F0-I10",
+        )
+    if recorded_at < period_end:
+        raise PoliticalEconomyReportError(
+            "recorded_at não pode ser anterior a period_end_at.",
+            reason="invalid_report_period",
+            invariant="F0-I10",
+        )
+
+    if not isinstance(report.regime_signals, Mapping) or not report.regime_signals:
+        raise PoliticalEconomyReportError(
+            "regime_signals deve mapear todas as 4 dimensões obrigatórias do regime econômico.",
+            reason="missing_regime_dimensions",
+            invariant="F0-I05",
+        )
+    seen_dims: set[EconomicRegimeDimension] = set()
+    for raw_dim, raw_val in report.regime_signals.items():
+        dim = _parse_regime_dimension(raw_dim)
+        if dim in seen_dims:
+            raise PoliticalEconomyReportError(
+                f"Dimensão de regime duplicada em regime_signals: {dim.value}.",
+                reason="duplicate_regime_dimension",
+                invariant="F0-I05",
+            )
+        _require_finite_float(
+            raw_val,
+            f"regime_signals.{dim.value}",
+            reason="invalid_regime_signal",
+        )
+        seen_dims.add(dim)
+    missing_dims = REQUIRED_REGIME_DIMENSIONS - seen_dims
+    if missing_dims:
+        missing_sorted = ", ".join(sorted(dim.value for dim in missing_dims))
+        raise PoliticalEconomyReportError(
+            f"regime_signals omite dimensões obrigatórias: {missing_sorted}.",
+            reason="missing_regime_dimensions",
+            invariant="F0-I05",
+        )
+
+    validate_regime_instrument(report.regime_instrument)
+    validate_concentration_metrics(report.concentration)
+    validate_skill_atrophy_metrics(report.skill_atrophy)
+    validate_residual_claims(report.residual_claims)
+
+    if (
+        isinstance(report.provenance_digests, (str, bytes))
+        or not isinstance(report.provenance_digests, Sequence)
+        or not report.provenance_digests
+    ):
+        raise PoliticalEconomyReportError(
+            "Relatório de economia política exige provenance_digests não vazio.",
+            reason="missing_provenance_digests",
+            invariant="F0-I03",
+        )
+    for digest in report.provenance_digests:
+        _require_hex64(
+            digest,
+            "provenance_digests",
+            reason="invalid_provenance_digest",
+            invariant="F0-I03",
+        )
+
+    return report
 
 
 def aggregate_political_economy_reports(
@@ -384,7 +826,157 @@ def aggregate_political_economy_reports(
     sector: str | None = None,
 ) -> PoliticalEconomyAggregationReport:
     """Valida e agrega relatórios de economia política por região e setor."""
-    raise NotImplementedError("Agregação de PoliticalEconomyReport será implementada no Commit 2.")
+    if isinstance(reports, (str, bytes)) or not isinstance(reports, Sequence) or not reports:
+        raise PoliticalEconomyReportError(
+            "Agregação exige sequência não vazia de PoliticalEconomyReport válidos.",
+            reason="empty_report_series",
+            invariant="F0-I05",
+        )
+
+    region_filter = (
+        None
+        if region is None
+        else _require_non_empty_str(region, "region", reason="invalid_filter_region")
+    )
+    sector_filter = (
+        None
+        if sector is None
+        else _require_non_empty_str(sector, "sector", reason="invalid_filter_sector")
+    )
+
+    validated_reports: list[PoliticalEconomyReport] = []
+    seen_ids: set[str] = set()
+    for item in reports:
+        valid = validate_political_economy_report(item)
+        rid = valid.report_id.strip()
+        if rid in seen_ids:
+            raise PoliticalEconomyReportError(
+                f"Relatório duplicado na série de agregação: report_id='{rid}'.",
+                reason="duplicate_report_id",
+                invariant="F0-I05",
+            )
+        seen_ids.add(rid)
+        validated_reports.append(valid)
+
+    filtered = [
+        item
+        for item in validated_reports
+        if (region_filter is None or item.region.strip() == region_filter)
+        and (sector_filter is None or item.sector.strip() == sector_filter)
+    ]
+    if not filtered:
+        raise PoliticalEconomyReportError(
+            "Nenhum PoliticalEconomyReport corresponde aos filtros de região/setor informados.",
+            reason="no_matching_reports",
+            invariant="F0-I05",
+        )
+
+    grouped: dict[tuple[str, str], list[PoliticalEconomyReport]] = defaultdict(list)
+    for item in filtered:
+        grouped[(item.region.strip(), item.sector.strip())].append(item)
+
+    aggregates: list[RegionSectorAggregate] = []
+    sectors_by_region: dict[str, set[str]] = defaultdict(set)
+    regions_by_sector: dict[str, set[str]] = defaultdict(set)
+
+    for grp_region, grp_sector in sorted(grouped.keys()):
+        group_items = sorted(grouped[(grp_region, grp_sector)], key=lambda item: item.report_id)
+        count = len(group_items)
+        sectors_by_region[grp_region].add(grp_sector)
+        regions_by_sector[grp_sector].add(grp_region)
+
+        dim_sums: dict[str, float] = {dim.value: 0.0 for dim in REQUIRED_REGIME_DIMENSIONS}
+        holder_class_sums: dict[str, float] = defaultdict(float)
+        unique_holders: set[str] = set()
+        instrument_ids: set[str] = set()
+        report_digests: list[str] = []
+        concentrations: list[ConcentrationMetrics] = []
+        atrophies: list[SkillAtrophyMetrics] = []
+
+        for item in group_items:
+            report_digests.append(item.compute_digest())
+            instrument = validate_regime_instrument(item.regime_instrument)
+            conc = validate_concentration_metrics(item.concentration)
+            atrophy = validate_skill_atrophy_metrics(item.skill_atrophy)
+            instrument_ids.add(instrument.instrument_id.strip())
+            concentrations.append(conc)
+            atrophies.append(atrophy)
+            for raw_dim, val in item.regime_signals.items():
+                dim = _parse_regime_dimension(raw_dim)
+                dim_sums[dim.value] += float(val)
+            for claim in item.residual_claims:
+                holder_class_sums[claim.holder_class.strip()] += float(claim.share_fraction)
+                unique_holders.add(claim.holder_id.strip())
+
+        mean_regime_signals = {
+            dim_key: round(total / count, 6) for dim_key, total in sorted(dim_sums.items())
+        }
+        mean_holder_shares = {
+            cls_key: round(total / count, 6) for cls_key, total in sorted(holder_class_sums.items())
+        }
+
+        aggregates.append(
+            RegionSectorAggregate(
+                region=grp_region,
+                sector=grp_sector,
+                report_count=count,
+                report_ids=tuple(item.report_id.strip() for item in group_items),
+                period_start_at=min(item.period_start_at for item in group_items),
+                period_end_at=max(item.period_end_at for item in group_items),
+                mean_regime_signals=mean_regime_signals,
+                mean_market_hhi=round(sum(c.market_hhi for c in concentrations) / count, 6),
+                mean_compute_hhi=round(sum(c.compute_hhi for c in concentrations) / count, 6),
+                mean_data_hhi=round(sum(c.data_hhi for c in concentrations) / count, 6),
+                max_top_k_market_share=round(max(c.top_k_market_share for c in concentrations), 6),
+                max_top_k_compute_share=round(
+                    max(c.top_k_compute_share for c in concentrations), 6
+                ),
+                max_top_k_data_share=round(max(c.top_k_data_share for c in concentrations), 6),
+                mean_skill_atrophy_rate=round(sum(a.atrophy_rate for a in atrophies) / count, 6),
+                min_human_override_success_rate=round(
+                    min(a.human_override_success_rate for a in atrophies), 6
+                ),
+                total_assessed_cohort=sum(a.assessed_cohort_size for a in atrophies),
+                residual_claim_shares_by_holder_class=mean_holder_shares,
+                unique_holder_ids=tuple(sorted(unique_holders)),
+                declared_instrument_ids=tuple(sorted(instrument_ids)),
+                report_digests=tuple(report_digests),
+            )
+        )
+
+    regions_tuple = tuple(sorted(sectors_by_region.keys()))
+    sectors_tuple = tuple(sorted(regions_by_sector.keys()))
+    by_region_map = {key: tuple(sorted(vals)) for key, vals in sorted(sectors_by_region.items())}
+    by_sector_map = {key: tuple(sorted(vals)) for key, vals in sorted(regions_by_sector.items())}
+
+    canonical_payload = {
+        "by_region": {key: list(vals) for key, vals in by_region_map.items()},
+        "by_region_sector": [item.to_canonical_dict() for item in aggregates],
+        "by_sector": {key: list(vals) for key, vals in by_sector_map.items()},
+        "can_grant_authority": False,
+        "digest_domain": POLITICAL_ECONOMY_DIGEST_DOMAIN,
+        "global_agi_status": ProtocolVerdictStatus.NOT_DEMONSTRATED.value,
+        "global_agi_validated": False,
+        "observatory_version": POLITICAL_ECONOMY_OBSERVATORY_VERSION,
+        "operational_authority_granted": False,
+        "regions": list(regions_tuple),
+        "schema_version": POLITICAL_ECONOMY_REPORT_SCHEMA_VERSION,
+        "sectors": list(sectors_tuple),
+        "total_reports": len(filtered),
+    }
+    aggregation_digest = sha256_canonical(canonical_payload)
+
+    return PoliticalEconomyAggregationReport(
+        schema_version=POLITICAL_ECONOMY_REPORT_SCHEMA_VERSION,
+        observatory_version=POLITICAL_ECONOMY_OBSERVATORY_VERSION,
+        total_reports=len(filtered),
+        regions=regions_tuple,
+        sectors=sectors_tuple,
+        by_region_sector=tuple(aggregates),
+        by_region=by_region_map,
+        by_sector=by_sector_map,
+        aggregation_digest=aggregation_digest,
+    )
 
 
 class PoliticalEconomyObservatory:
@@ -401,9 +993,17 @@ class PoliticalEconomyObservatory:
 
     def ingest_report(self, report: PoliticalEconomyReport) -> tuple[PoliticalEconomyReport, str]:
         """Valida em modo fail-closed e ingere um relatório de economia política."""
-        raise NotImplementedError(
-            "Ingestão de PoliticalEconomyReport será implementada no Commit 2."
-        )
+        validated = validate_political_economy_report(report)
+        rid = validated.report_id.strip()
+        if rid in self._report_ids:
+            raise PoliticalEconomyReportError(
+                f"Relatório '{rid}' já foi ingerido no observatório de economia política.",
+                reason="duplicate_report_id",
+                invariant="F0-I05",
+            )
+        self._report_ids.add(rid)
+        self._reports.append(validated)
+        return validated, validated.compute_digest()
 
     def aggregate(
         self,
@@ -412,7 +1012,11 @@ class PoliticalEconomyObservatory:
         sector: str | None = None,
     ) -> PoliticalEconomyAggregationReport:
         """Agrega os relatórios ingeridos por região e setor."""
-        raise NotImplementedError("Agregação no observatório será implementada no Commit 2.")
+        return aggregate_political_economy_reports(
+            self._reports,
+            region=region,
+            sector=sector,
+        )
 
 
 __all__ = [

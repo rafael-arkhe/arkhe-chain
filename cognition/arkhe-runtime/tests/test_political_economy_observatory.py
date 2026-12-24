@@ -253,10 +253,17 @@ def test_political_economy_report_enforces_regime_dimensions_atrophy_and_epistem
             replace(
                 valid_report,
                 global_agi_validated=True,  # type: ignore[arg-type]
-                global_agi_status=ProtocolVerdictStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+                global_agi_status=ProtocolVerdictStatus.PASSED,
             )
         )
     assert agi_err.value.invariant == "F0-I02"
+
+    # 6. Janela temporal inválida (period_end_at <= period_start_at) -> falha fail-closed.
+    with pytest.raises(PoliticalEconomyReportError) as period_err:
+        validate_political_economy_report(
+            replace(valid_report, period_end_at=valid_report.period_start_at)
+        )
+    assert period_err.value.reason == "invalid_report_period"
 
 
 def test_political_economy_observatory_aggregates_by_region_and_sector_deterministically() -> None:
