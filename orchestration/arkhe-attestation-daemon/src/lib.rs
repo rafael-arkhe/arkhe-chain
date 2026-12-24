@@ -9,9 +9,13 @@ pub mod ledger;
 pub mod verifier;
 
 pub use arkhe_tee::{
-    parse_expected_model_digest, AacaEpistemicState, AacaFormalProofRef, AacaModelBinding,
-    Digest32 as TeeDigest32, ModelAttestation, ModelAttestationError, ModelAttestationPolicy,
-    SignedModelAdapter, MODEL_ADAPTER_SIG_DOMAIN, MODEL_ATTESTATION_DOMAIN,
+    evaluate_window_closing_alert, parse_expected_model_digest, verify_model_promotion_receipt,
+    AacaEpistemicState, AacaFormalProofRef, AacaModelBinding, AdversarialVulnerabilityLevel,
+    ComputeAttestationError, ComputeAttestationPolicy, ComputeMeteringReceipt,
+    Digest32 as TeeDigest32, FabConcentrationSnapshot, ModelAttestation, ModelAttestationError,
+    ModelAttestationPolicy, ProofOfTrainingRecord, SignedModelAdapter, TrlMaturityEntry,
+    WindowClosingAlert, EVENT_WINDOW_CLOSING, MODEL_ADAPTER_SIG_DOMAIN, MODEL_ATTESTATION_DOMAIN,
+    MTACE_COMPUTE_RECEIPT_DOMAIN, MTACE_REQUIRED_TARGETS, PROOF_OF_TRAINING_DOMAIN,
 };
 pub use evidential::{
     preview_incremental_mmr_root, send_evidential_ipc_command_pinned,

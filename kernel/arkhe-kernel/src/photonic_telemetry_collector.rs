@@ -6,7 +6,7 @@
 //! leituras sem `Mutex`/`RwLock` no caminho crítico do [`crate::photonic_evidence::PhotonicFinalitySink`].
 
 use arkhe_core::photonic::{
-    PhotonicEvidenceError, PhotonicEvidenceProvider, PhotonicTelemetrySnapshot,
+    PhotonicEvidenceError, PhotonicSnapshotProvider, PhotonicTelemetrySnapshot,
     DEFAULT_GNMI_POLL_INTERVAL_MS,
 };
 use arkhe_core::Digest32;
@@ -257,7 +257,7 @@ impl LockFreePhotonicSnapshotBuffer {
     }
 }
 
-impl PhotonicEvidenceProvider for LockFreePhotonicSnapshotBuffer {
+impl PhotonicSnapshotProvider for LockFreePhotonicSnapshotBuffer {
     fn latest_snapshot(&self) -> Result<Option<PhotonicTelemetrySnapshot>, PhotonicEvidenceError> {
         self.read_latest()
     }
@@ -267,7 +267,7 @@ impl PhotonicEvidenceProvider for LockFreePhotonicSnapshotBuffer {
     }
 }
 
-/// Handle leve e clonável de leitura lock-free que implementa [`PhotonicEvidenceProvider`].
+/// Handle leve e clonável de leitura lock-free que implementa [`PhotonicSnapshotProvider`].
 #[derive(Clone)]
 pub struct PhotonicSnapshotReader {
     buffer: Arc<LockFreePhotonicSnapshotBuffer>,
@@ -285,7 +285,7 @@ impl PhotonicSnapshotReader {
     }
 }
 
-impl PhotonicEvidenceProvider for PhotonicSnapshotReader {
+impl PhotonicSnapshotProvider for PhotonicSnapshotReader {
     fn latest_snapshot(&self) -> Result<Option<PhotonicTelemetrySnapshot>, PhotonicEvidenceError> {
         self.buffer.read_latest()
     }

@@ -7,7 +7,7 @@
 
 use arkhe_core::evidence::EvidenceEnvelope;
 use arkhe_core::photonic::{
-    PhotonicEscalationLevel, PhotonicEvidenceError, PhotonicEvidenceProvider,
+    PhotonicEscalationLevel, PhotonicEvidenceError, PhotonicSnapshotProvider,
     PhotonicTelemetrySnapshot, PhotonicVerificationPolicy, PHOTONIC_EVIDENCE_ENVELOPE_KIND,
     PHOTONIC_TRIPWIRE_ENVELOPE_KIND,
 };
@@ -264,7 +264,7 @@ impl PhotonicFinalityMetrics {
 /// Consumidor fail-closed de telemetria gNMI e `network tap` que valida cada finalização
 /// contra o buffer lock-free e ancora evidências/escalonamentos no `MmrLog` (V1/H5).
 pub struct PhotonicFinalitySink {
-    provider: Arc<dyn PhotonicEvidenceProvider>,
+    provider: Arc<dyn PhotonicSnapshotProvider>,
     policy: PhotonicVerificationPolicy,
     metrics: Arc<PhotonicFinalityMetrics>,
 }
@@ -272,7 +272,7 @@ pub struct PhotonicFinalitySink {
 impl PhotonicFinalitySink {
     /// Constrói um [`PhotonicFinalitySink`] validando imediatamente a política configurada.
     pub fn new(
-        provider: Arc<dyn PhotonicEvidenceProvider>,
+        provider: Arc<dyn PhotonicSnapshotProvider>,
         policy: PhotonicVerificationPolicy,
     ) -> Result<Self, PhotonicEvidenceError> {
         policy.validate()?;
@@ -284,7 +284,7 @@ impl PhotonicFinalitySink {
     }
 
     /// Constrói um [`PhotonicFinalitySink`] com a política padrão (`250 ms`, limiares `PHOT-I12`).
-    pub fn with_default_policy(provider: Arc<dyn PhotonicEvidenceProvider>) -> Self {
+    pub fn with_default_policy(provider: Arc<dyn PhotonicSnapshotProvider>) -> Self {
         Self {
             provider,
             policy: PhotonicVerificationPolicy::default(),
