@@ -1,0 +1,417 @@
+"""Testes consumidores e negativos fail-closed para contratos e codecs `.rvf` e `.rvqs`."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+from arkhe_runtime.episodic_memory import ZERO_BYTES32_HEX, AnchoredReceipt, compute_mmr_root
+from arkhe_runtime.eval_receipt import canonical_json_bytes, sha256_canonical
+from arkhe_runtime.experiment_contract import (
+    AcceptanceCriteria,
+    ActorIdentity,
+    CodeIdentity,
+    DatasetIdentity,
+    EnvironmentIdentity,
+    ExperimentManifest,
+    ModelIdentity,
+    OperationalLimits,
+    PromptConfigIdentity,
+)
+from arkhe_runtime.rvf_rvqs_codec import (
+    RvfRvqsCodec,
+    build_rvf_container_from_artifacts,
+    decode_rvqs_header,
+    encode_rvqs_header,
+    pack_rvf,
+    pack_rvqs,
+    read_rvf,
+    read_rvqs,
+    unpack_rvf,
+    unpack_rvqs,
+    validate_rvf_container,
+    write_rvf,
+    write_rvqs,
+)
+from arkhe_runtime.rvf_rvqs_contract import (
+    DEFAULT_OFFLINE_WASM_MANIFEST_PATH,
+    DEFAULT_OFFLINE_WASM_PATH,
+    RVQS_HEADER_SIZE,
+    RVQS_MAGIC,
+    RVQS_REQUIRED_FLAGS_V1,
+    RVQS_VERSION_V1,
+    RvfAfirMmrReceiptEntry,
+    RvfContainerContract,
+    RvfRvqsCodecProtocol,
+    RvfRvqsContractError,
+    RvfRvqsErrorCode,
+    RvfWasmVerifierSection,
+    RvqsHeader,
+)
+
+HEX_A = "a" * 64
+HEX_B = "b" * 64
+HEX_C = "c" * 64
+HEX_D = "d" * 64
+HEX_E = "e" * 64
+HEX_F = "f" * 64
+COMMIT_SHA = "076c780db7a89c1234567890abcdef1234567890"
+
+
+def _build_f1_manifest() -> ExperimentManifest:
+    executor = ActorIdentity(
+        actor_id="executor-worker-rvf-01",
+        role="executor",
+        version="1.0.0",
+        credential_id=HEX_A,
+        process_id="sandbox-exec-rvf-01",
+    )
+    evaluator = ActorIdentity(
+        actor_id="isolated-evaluator-rvf-01",
+        role="evaluator",
+        version="1.0.0",
+        credential_id=HEX_B,
+        process_id="host-eval-rvf-99",
+    )
+    return ExperimentManifest(
+        experiment_id="exp-f1-rvf-rvqs-001",
+        model=ModelIdentity(
+            model_id="arkhe-model-f1-v1",
+            model_digest=HEX_C,
+            version="0.1.0",
+        ),
+        code=CodeIdentity(
+            repo="rafael-arkhe/arkhe-chain",
+            commit_sha=COMMIT_SHA,
+            code_digest=HEX_D,
+        ),
+        prompt_config=PromptConfigIdentity(
+            prompt_digest=HEX_E,
+            config_digest=HEX_F,
+            tools=("read", "verify"),
+            parameters={"temperature": 0.0, "max_tokens": 512},
+        ),
+        dataset=DatasetIdentity(
+            dataset_id="bench-f1-portable-v1",
+            dataset_digest=HEX_A,
+            split="heldout",
+            seeds=(20261212, 20261213),
+        ),
+        environment=EnvironmentIdentity(
+            runtime_digest=HEX_B,
+            hardware_spec="x86_64-linux-cpu-8c-16g",
+            hardware_digest=HEX_C,
+            limits=OperationalLimits(
+                max_budget_usd=5.0,
+                max_wall_time_secs=120.0,
+                checkpoint_policy="immutable-sha256",
+                rollback_policy="verified-baseline-only",
+                authorization_scope=("eval.read_only",),
+            ),
+        ),
+        executor=executor,
+        evaluator=evaluator,
+        criteria=AcceptanceCriteria(
+            protocol_id="arkhe-f1-rvf-rvqs-eval",
+            protocol_version="1.0.0",
+            approval_conditions=("heldout_score>=0.80", "zero_regression_on_retention"),
+            refutation_conditions=("heldout_score<0.80", "forgetting_estimate>0.15"),
+            declared_scope="bounded_technical_task",
+            allows_global_agi_claim=False,
+            grants_execution_authority=False,
+        ),
+        created_at=1_766_500_000,
+    )
+
+
+def _build_afir_mmr_receipts() -> list[AnchoredReceipt]:
+    r1_hash = "0x" + hashlib.sha256(b"afir-receipt-1").hexdigest()
+    r2_hash = "0x" + hashlib.sha256(b"afir-receipt-2").hexdigest()
+    mmr_1 = compute_mmr_root([r1_hash])
+    mmr_2 = compute_mmr_root([r1_hash, r2_hash])
+    return [
+        AnchoredReceipt(
+            receipt_hash=r1_hash,
+            parent_hash=ZERO_BYTES32_HEX,
+            model_id="0x" + HEX_C,
+            chat_seed="0x" + HEX_E,
+            sequence=1,
+            mmr_root=mmr_1,
+            outcome="APPROVED",
+        ),
+        AnchoredReceipt(
+            receipt_hash=r2_hash,
+            parent_hash=r1_hash,
+            model_id="0x" + HEX_C,
+            chat_seed="0x" + HEX_E,
+            sequence=2,
+            mmr_root=mmr_2,
+            outcome="APPROVED",
+        ),
+    ]
+
+
+def _flip_hex_char(digest_hex: str) -> str:
+    replacement = "0" if digest_hex[0] != "0" else "1"
+    return replacement + digest_hex[1:]
+
+
+def _repack_rvf_envelope_with_recomputed_container_digest(payload: dict[str, Any]) -> bytes:
+    body = {k: v for k, v in payload.items() if k != "container_digest"}
+    body["container_digest"] = sha256_canonical(body)
+    return canonical_json_bytes(body)
+
+
+def test_rvf_rvqs_portable_container_fail_closed_consumer() -> None:
+    """Teste consumidor fail-closed: bundle F1 + AFiR/MMR + .wasm real e adulteração de 1 byte."""
+    assert DEFAULT_OFFLINE_WASM_PATH.exists(), (
+        f"Artefato .wasm obrigatório ausente: {DEFAULT_OFFLINE_WASM_PATH}"
+    )
+    assert DEFAULT_OFFLINE_WASM_MANIFEST_PATH.exists(), (
+        f"Manifesto SHA-256 obrigatório ausente: {DEFAULT_OFFLINE_WASM_MANIFEST_PATH}"
+    )
+
+    pinned_wasm_sha256 = json.loads(DEFAULT_OFFLINE_WASM_MANIFEST_PATH.read_text(encoding="utf-8"))[
+        "sha256"
+    ]
+    real_wasm_bytes = DEFAULT_OFFLINE_WASM_PATH.read_bytes()
+    assert hashlib.sha256(real_wasm_bytes).hexdigest() == pinned_wasm_sha256
+
+    manifest = _build_f1_manifest()
+    receipts = _build_afir_mmr_receipts()
+
+    codec = RvfRvqsCodec()
+    assert isinstance(codec, RvfRvqsCodecProtocol)
+
+    contract = build_rvf_container_from_artifacts(
+        container_id="rvf-bundle-f1-real-001",
+        manifest=manifest,
+        receipts=receipts,
+        created_at=1_766_500_123,
+        wasm_path=DEFAULT_OFFLINE_WASM_PATH,
+        wasm_manifest_path=DEFAULT_OFFLINE_WASM_MANIFEST_PATH,
+        expected_wasm_sha256=pinned_wasm_sha256,
+        metadata={"profile": "portable-offline-verifier"},
+    )
+
+    # Determinismo estrito byte a byte em .rvf e .rvqs
+    rvf_bytes_a = codec.pack_rvf(contract)
+    rvf_bytes_b = codec.pack_rvf(contract)
+    assert rvf_bytes_a == rvf_bytes_b
+
+    rvqs_bytes_a = codec.pack_rvqs(contract)
+    rvqs_bytes_b = codec.pack_rvqs(contract)
+    assert rvqs_bytes_a == rvqs_bytes_b
+    assert len(rvqs_bytes_a) == RVQS_HEADER_SIZE + len(rvf_bytes_a)
+    assert rvqs_bytes_a[:6] == RVQS_MAGIC
+
+    # Round-trip positivo com validação de todas as seções obrigatórias
+    unpacked_rvf = codec.unpack_rvf(rvf_bytes_a, expected_wasm_sha256=pinned_wasm_sha256)
+    assert unpacked_rvf.container_id == contract.container_id
+    assert unpacked_rvf.f1_manifest_digest == manifest.artifact_digest()
+    assert unpacked_rvf.mmr_root == receipts[-1].mmr_root
+    assert len(unpacked_rvf.afir_mmr_receipts) == 2
+    assert unpacked_rvf.wasm_verifier.sha256 == pinned_wasm_sha256
+    assert unpacked_rvf.wasm_verifier.wasm_bytes == real_wasm_bytes
+
+    header, unpacked_from_rvqs = codec.unpack_rvqs(
+        rvqs_bytes_a,
+        expected_wasm_sha256=pinned_wasm_sha256,
+    )
+    assert header.magic == RVQS_MAGIC
+    assert header.version == RVQS_VERSION_V1
+    assert header.flags == RVQS_REQUIRED_FLAGS_V1
+    assert header.payload_length == len(rvf_bytes_a)
+    assert header.payload_sha256 == hashlib.sha256(rvf_bytes_a).digest()
+    assert unpacked_from_rvqs == unpacked_rvf
+
+    # Adulteração de 1 byte em CADA UM dos 64 bytes do cabeçalho RvqsHeader deve falhar fechado
+    for byte_offset in range(RVQS_HEADER_SIZE):
+        tampered = bytearray(rvqs_bytes_a)
+        tampered[byte_offset] ^= 0x01
+        with pytest.raises(RvfRvqsContractError) as exc_info:
+            codec.unpack_rvqs(bytes(tampered), expected_wasm_sha256=pinned_wasm_sha256)
+        assert exc_info.value.code in {
+            RvfRvqsErrorCode.INVALID_MAGIC,
+            RvfRvqsErrorCode.UNSUPPORTED_VERSION,
+            RvfRvqsErrorCode.UNKNOWN_FLAGS,
+            RvfRvqsErrorCode.INVALID_FLAGS,
+            RvfRvqsErrorCode.PAYLOAD_TRUNCATED,
+            RvfRvqsErrorCode.PAYLOAD_TRAILING_BYTES,
+            RvfRvqsErrorCode.PAYLOAD_SIZE_MISMATCH,
+            RvfRvqsErrorCode.NON_ZERO_RESERVED,
+            RvfRvqsErrorCode.PAYLOAD_SHA256_MISMATCH,
+        }
+
+    # Adulteração de 1 byte no digest do .wasm (no JSON .rvf com container_digest recomputado)
+    rvf_obj = json.loads(rvf_bytes_a.decode("utf-8"))
+    rvf_obj["wasm_verifier"]["sha256"] = _flip_hex_char(rvf_obj["wasm_verifier"]["sha256"])
+    tampered_rvf_digest = _repack_rvf_envelope_with_recomputed_container_digest(rvf_obj)
+    with pytest.raises(RvfRvqsContractError) as wasm_digest_exc:
+        codec.unpack_rvf(tampered_rvf_digest)
+    assert wasm_digest_exc.value.code is RvfRvqsErrorCode.WASM_DIGEST_MISMATCH
+
+    # Adulteração de 1 byte no payload binário .wasm com digest declarado original
+    tampered_wasm_bytes = bytearray(real_wasm_bytes)
+    tampered_wasm_bytes[-1] ^= 0x01
+    rvf_obj_bin = json.loads(rvf_bytes_a.decode("utf-8"))
+    rvf_obj_bin["wasm_verifier"]["wasm_base64"] = base64.b64encode(
+        bytes(tampered_wasm_bytes)
+    ).decode("ascii")
+    tampered_rvf_bin = _repack_rvf_envelope_with_recomputed_container_digest(rvf_obj_bin)
+    with pytest.raises(RvfRvqsContractError) as wasm_bin_exc:
+        codec.unpack_rvf(tampered_rvf_bin)
+    assert wasm_bin_exc.value.code is RvfRvqsErrorCode.WASM_DIGEST_MISMATCH
+
+    # Adulteração de 1 caractere no pin expected_wasm_sha256 rejeita mesmo contêiner íntegro
+    with pytest.raises(RvfRvqsContractError) as pin_exc:
+        codec.unpack_rvqs(rvqs_bytes_a, expected_wasm_sha256=_flip_hex_char(pinned_wasm_sha256))
+    assert pin_exc.value.code is RvfRvqsErrorCode.WASM_DIGEST_MISMATCH
+
+
+def test_rvqs_rejects_invalid_magic_and_unsupported_version() -> None:
+    contract = build_rvf_container_from_artifacts(
+        container_id="rvf-neg-header-001",
+        manifest=_build_f1_manifest(),
+        receipts=_build_afir_mmr_receipts(),
+        created_at=1_766_500_200,
+    )
+    rvqs_bytes = pack_rvqs(contract)
+
+    bad_magic = b"NOPE\x00\x01" + rvqs_bytes[6:]
+    with pytest.raises(RvfRvqsContractError) as magic_exc:
+        unpack_rvqs(bad_magic)
+    assert magic_exc.value.code is RvfRvqsErrorCode.INVALID_MAGIC
+
+    bad_version = bytearray(rvqs_bytes)
+    bad_version[6:8] = (2).to_bytes(2, "big")
+    with pytest.raises(RvfRvqsContractError) as version_exc:
+        unpack_rvqs(bytes(bad_version))
+    assert version_exc.value.code is RvfRvqsErrorCode.UNSUPPORTED_VERSION
+
+
+def test_rvqs_rejects_truncation_trailing_bytes_and_sha256_mismatch() -> None:
+    contract = build_rvf_container_from_artifacts(
+        container_id="rvf-neg-framing-001",
+        manifest=_build_f1_manifest(),
+        receipts=_build_afir_mmr_receipts(),
+        created_at=1_766_500_201,
+    )
+    rvqs_bytes = pack_rvqs(contract)
+
+    with pytest.raises(RvfRvqsContractError) as short_header_exc:
+        decode_rvqs_header(rvqs_bytes[:63])
+    assert short_header_exc.value.code is RvfRvqsErrorCode.INVALID_HEADER_SIZE
+
+    with pytest.raises(RvfRvqsContractError) as trunc_header_exc:
+        unpack_rvqs(rvqs_bytes[:32])
+    assert trunc_header_exc.value.code is RvfRvqsErrorCode.PAYLOAD_TRUNCATED
+
+    with pytest.raises(RvfRvqsContractError) as trunc_payload_exc:
+        unpack_rvqs(rvqs_bytes[:-1])
+    assert trunc_payload_exc.value.code is RvfRvqsErrorCode.PAYLOAD_TRUNCATED
+
+    with pytest.raises(RvfRvqsContractError) as trailing_exc:
+        unpack_rvqs(rvqs_bytes + b"\x00")
+    assert trailing_exc.value.code is RvfRvqsErrorCode.PAYLOAD_TRAILING_BYTES
+
+    tampered_payload = bytearray(rvqs_bytes)
+    tampered_payload[-1] ^= 0x01
+    with pytest.raises(RvfRvqsContractError) as sha_exc:
+        unpack_rvqs(bytes(tampered_payload))
+    assert sha_exc.value.code is RvfRvqsErrorCode.PAYLOAD_SHA256_MISMATCH
+
+    # Cabeçalho válido isolado deve ter exatamente 64 bytes
+    header = decode_rvqs_header(rvqs_bytes[:RVQS_HEADER_SIZE])
+    assert len(encode_rvqs_header(header)) == RVQS_HEADER_SIZE
+
+
+def test_rvf_rejects_missing_f1_manifest_afir_mmr_and_wasm_sections() -> None:
+    contract = build_rvf_container_from_artifacts(
+        container_id="rvf-neg-sections-001",
+        manifest=_build_f1_manifest(),
+        receipts=_build_afir_mmr_receipts(),
+        created_at=1_766_500_202,
+    )
+    rvf_bytes = pack_rvf(contract)
+    base_obj = json.loads(rvf_bytes.decode("utf-8"))
+
+    # Ausência de manifesto F1
+    no_f1 = dict(base_obj)
+    del no_f1["f1_manifest"]
+    with pytest.raises(RvfRvqsContractError) as no_f1_exc:
+        unpack_rvf(_repack_rvf_envelope_with_recomputed_container_digest(no_f1))
+    assert no_f1_exc.value.code is RvfRvqsErrorCode.MISSING_F1_MANIFEST
+
+    # Digest do manifesto F1 divergente
+    bad_f1_digest = dict(base_obj)
+    bad_f1_digest["f1_manifest_digest"] = _flip_hex_char(base_obj["f1_manifest_digest"])
+    with pytest.raises(RvfRvqsContractError) as bad_f1_exc:
+        unpack_rvf(_repack_rvf_envelope_with_recomputed_container_digest(bad_f1_digest))
+    assert bad_f1_exc.value.code is RvfRvqsErrorCode.F1_MANIFEST_DIGEST_MISMATCH
+
+    # Ausência de recibos AFiR/MMR
+    no_receipts = dict(base_obj)
+    no_receipts["afir_mmr_receipts"] = []
+    with pytest.raises(RvfRvqsContractError) as no_rec_exc:
+        unpack_rvf(_repack_rvf_envelope_with_recomputed_container_digest(no_receipts))
+    assert no_rec_exc.value.code is RvfRvqsErrorCode.MISSING_AFIR_MMR_RECEIPTS
+
+    # MMR root divergente
+    bad_mmr = dict(base_obj)
+    bad_mmr["mmr_root"] = "0x" + _flip_hex_char(base_obj["mmr_root"][2:])
+    with pytest.raises(RvfRvqsContractError) as bad_mmr_exc:
+        unpack_rvf(_repack_rvf_envelope_with_recomputed_container_digest(bad_mmr))
+    assert bad_mmr_exc.value.code is RvfRvqsErrorCode.MMR_ROOT_MISMATCH
+
+    # Ausência de seção .wasm
+    no_wasm = dict(base_obj)
+    del no_wasm["wasm_verifier"]
+    with pytest.raises(RvfRvqsContractError) as no_wasm_exc:
+        unpack_rvf(_repack_rvf_envelope_with_recomputed_container_digest(no_wasm))
+    assert no_wasm_exc.value.code is RvfRvqsErrorCode.MISSING_WASM_VERIFIER
+
+    # Binário .wasm sem magia WebAssembly \x00asm
+    with pytest.raises(RvfRvqsContractError) as bad_wasm_exc:
+        RvfWasmVerifierSection(
+            artifact_path="verification/artifacts/arkhe_verify_invariants.wasm",
+            sha256=hashlib.sha256(b"NOT_WASM_BINARY").hexdigest(),
+            wasm_bytes=b"NOT_WASM_BINARY",
+        )
+    assert bad_wasm_exc.value.code is RvfRvqsErrorCode.INVALID_WASM_BINARY
+
+
+def test_rvf_and_rvqs_disk_roundtrip_and_io_fail_closed(tmp_path: Path) -> None:
+    contract = build_rvf_container_from_artifacts(
+        container_id="rvf-disk-roundtrip-001",
+        manifest=_build_f1_manifest(),
+        receipts=_build_afir_mmr_receipts(),
+        created_at=1_766_500_203,
+    )
+    expected_digest = validate_rvf_container(contract)
+    assert len(expected_digest) == 64
+
+    rvf_file = tmp_path / "bundle.rvf"
+    rvqs_file = tmp_path / "bundle.rvqs"
+
+    write_rvf(rvf_file, contract)
+    write_rvqs(rvqs_file, contract)
+
+    assert read_rvf(rvf_file) == contract
+    header, loaded_contract = read_rvqs(rvqs_file)
+    assert isinstance(header, RvqsHeader)
+    assert isinstance(loaded_contract, RvfContainerContract)
+    assert isinstance(loaded_contract.afir_mmr_receipts[0], RvfAfirMmrReceiptEntry)
+    assert loaded_contract == contract
+
+    with pytest.raises(RvfRvqsContractError) as missing_rvf_exc:
+        read_rvf(tmp_path / "missing.rvf")
+    assert missing_rvf_exc.value.code is RvfRvqsErrorCode.IO_ERROR
+
+    with pytest.raises(RvfRvqsContractError) as missing_rvqs_exc:
+        read_rvqs(tmp_path / "missing.rvqs")
+    assert missing_rvqs_exc.value.code is RvfRvqsErrorCode.IO_ERROR
