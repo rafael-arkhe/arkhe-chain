@@ -8,7 +8,7 @@
     "algorithm": "sha256",
     "fail_closed": true,
     "artifact_count": 31,
-    "manifest_content_sha256": "a44feb13458add8edbb8a0169052b224c4af31e916064c054c50b04eed28754a"
+    "manifest_content_sha256": "13fcce09ccdf336d4ded7a4f4f97546f1f4f8f8f94012fa5706657884ed1e1ae"
   },
   "interfaces": [
     {
@@ -205,8 +205,8 @@
           "id": "federation-compose",
           "path": "deploy/federation/docker-compose.yml",
           "kind": "compose-recipe",
-          "sha256": "3484089480984a9ad7218377e2132f2ea95ce051ae3365ba86544815480da75c",
-          "size_bytes": 8056
+          "sha256": "f650f04f5ef7aa0843a00ddfc8cc8aa7036e839b0451fcaa5f451723b9d30bb5",
+          "size_bytes": 8575
         },
         {
           "id": "federation-runtime-dockerfile",
@@ -271,8 +271,8 @@
           "id": "python-runtime-openapi",
           "path": "integrations/arkhe-python-runtime/openapi.json",
           "kind": "openapi-spec",
-          "sha256": "1713959bad165d2132d24bbc8ca1f420a2f74fd578886449bfa7cf3b3f61e895",
-          "size_bytes": 35071
+          "sha256": "4743c584727bf3edc770c0833ebf4b6d33beae17b7be2b0e9f8270b806357ef3",
+          "size_bytes": 38123
         },
         {
           "id": "federation-grpc-proto",
