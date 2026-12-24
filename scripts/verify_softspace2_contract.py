@@ -245,12 +245,16 @@ def _collect_source_manifest(repo_root: Path, manifest_root: Path | None) -> dic
     )
 
     script_path = repo_root / "scripts" / "source_manifest.py"
-    target_root = repo_root if manifest_root is None else manifest_root.resolve()
-    manifest_file = target_root / "MANIFEST.sha256"
-
     cli_args = [sys.executable, str(script_path)]
     display_cmd = "python3 scripts/source_manifest.py"
-    if manifest_root is not None:
+    if manifest_root is None:
+        target_root = repo_root
+        manifest_file = repo_root / SOFTSPACE2_MANIFEST_REL_PATH
+        cli_args.extend(["--scope", SOFTSPACE2_MANIFEST_SCOPE])
+        display_cmd += f" --scope {SOFTSPACE2_MANIFEST_SCOPE}"
+    else:
+        target_root = manifest_root.resolve()
+        manifest_file = target_root / "MANIFEST.sha256"
         cli_args.extend(["--root", str(target_root)])
         display_cmd += f" --root {_rel_posix(target_root, repo_root)}"
     cli_args.append("--emit-metadata")
