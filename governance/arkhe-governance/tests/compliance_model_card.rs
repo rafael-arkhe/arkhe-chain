@@ -425,8 +425,8 @@ fn pol_g1_concentration_card_fails_closed_on_missing_dimension() {
 
     let valid_snapshot = ConcentrationSnapshot {
         snapshot_id: "pol-g1-2026-q4-br-ai".to_string(),
-        region: "br".to_string(),
-        sector: "ai_foundation".to_string(),
+        region: "BR".to_string(),
+        sector: "CNAE-6201".to_string(),
         observed_at_utc: "2026-12-24T12:00:00Z".to_string(),
         dimensions: full_dimensions.clone(),
     };
