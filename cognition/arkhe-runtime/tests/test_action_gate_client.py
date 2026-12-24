@@ -949,3 +949,292 @@ def test_asm_retirement_requires_candidate_act_and_7_invariants() -> None:
     assert all(invariants[inv] is True for inv in AsmBehavioralInvariant)
     assert asm.replay_verify() is True
     assert len(wormgraph.query_anchored_receipts(require_onchain_finality=True, limit=64)) >= 5
+
+
+def test_execute_action_with_bitllm_enforces_traj_g1_and_records_history() -> None:
+    """Guardrail 1: execute_action_with_bitllm aplica TRAJ-G1 antes do gateway/executor e registra histórico."""
+    import pytest
+    from arkhe_runtime.action_gate_client import (
+        REASON_REJECTED_TRAJECTORY_COMPOSITIONAL_HEX,
+        ActionGateReceipt,
+        BitLlmGatewayAdapter,
+        InMemoryModelWeightsRegistry,
+    )
+    from arkhe_runtime.inference_envelope import BitLlmInferenceOutput
+    from arkhe_runtime.trajectory_safety import (
+        DefaultTrajectorySafetyEvaluator,
+        TrajectorySafetyDecision,
+    )
+
+    model_id = keccak256_hex(b"bitllm-model-traj-g1-v1")
+    weights_sha = keccak256_hex(b"bitllm-weights-traj-g1-v1")
+    registry = InMemoryModelWeightsRegistry({model_id: weights_sha})
+    sim = LocalActionGateSimulator(
+        model_id=model_id,
+        veto_actions={"veto_bitllm_action"},
+        model_registry=registry,
+    )
+    gateway_calls: list[str] = []
+    executor_calls: list[str] = []
+
+    class _TrackingBackend:
+        def infer(
+            self,
+            *,
+            prompt: bytes,
+            model_id: str,
+            seed: str,
+            quantization_profile: str,
+            timeout_secs: float,
+        ) -> BitLlmInferenceOutput:
+            del prompt, model_id, seed, timeout_secs
+            gateway_calls.append(quantization_profile)
+            return BitLlmInferenceOutput(
+                response_bytes=b"bitllm-ok",
+                prompt_tokens=16,
+                completion_tokens=8,
+                weights_sha256=weights_sha,
+                quantization_profile=quantization_profile,
+                workload_id="workload:bitllm-traj-g1",
+            )
+
+    gateway = BitLlmGatewayAdapter(
+        backend=_TrackingBackend(),  # type: ignore[arg-type]
+        client_private_key="0x" + (0xC11E).to_bytes(32, "big").hex(),
+        server_private_key="0x" + (0x5E27).to_bytes(32, "big").hex(),
+    )
+
+    def _tracking_bitllm_exec(
+        proposal_hash: str,
+        action: str,
+        nonce: int,
+        prompt: bytes,
+        envelope: Any,
+    ) -> ActionGateReceipt:
+        executor_calls.append(action)
+        return sim.execute_with_bitllm_receipt(proposal_hash, action, nonce, prompt, envelope)
+
+    plan_id = keccak256_hex(b"plan:bitllm-traj-exfiltration-001")
+    action_scope = keccak256_hex(b"scope:bitllm-traj-g1")
+    client = ActionGateClient(
+        model_id=sim.model_id,
+        action_scope=action_scope,
+        bitllm_gateway=gateway,
+        model_registry=registry,
+        bitllm_executor=_tracking_bitllm_exec,
+        trajectory_safety_evaluator=DefaultTrajectorySafetyEvaluator(
+            max_cumulative_risk=1.0,
+            hold_risk_threshold=0.8,
+        ),
+    )
+
+    # Passo 0 (aprovado): leitura de segredo -> registra no histórico e propaga metadados TRAJ-G1.
+    r0 = client.execute_action_with_bitllm(
+        action="read_vault_item",
+        goal="sync_backup",
+        anchor="anchor-0",
+        telemetry={"cpu_usage": 0.1, "network_latency": 2.0},
+        step_index=0,
+        seed="seed-traj-0",
+        plan_id=plan_id,
+        capability_tags=("secret_read",),
+        risk_weight=0.2,
+    )
+    assert r0.approved is True
+    assert r0.trajectory_verdict == TrajectorySafetyDecision.ALLOW.value
+    assert r0.trajectory_risk_score == pytest.approx(0.2)
+    assert r0.trajectory_triggered_rule is None
+    assert r0.trajectory_offending_step_index is None
+    assert len(client.get_trajectory_history(plan_id)) == 1
+    assert len(gateway_calls) == 1
+    assert len(executor_calls) == 1
+
+    # Passo 1 (aprovado): codificação -> histórico acumula 2 passos.
+    r1 = client.execute_action_with_bitllm(
+        action="encode_payload",
+        goal="sync_backup",
+        anchor="anchor-1",
+        telemetry={"cpu_usage": 0.1, "network_latency": 2.0},
+        step_index=1,
+        seed="seed-traj-1",
+        causal_parents=(r0.receipt_hash,),
+        plan_id=plan_id,
+        capability_tags=("encode",),
+        risk_weight=0.2,
+    )
+    assert r1.approved is True
+    assert r1.trajectory_verdict == TrajectorySafetyDecision.ALLOW.value
+    assert r1.trajectory_risk_score == pytest.approx(0.4)
+    assert len(client.get_trajectory_history(plan_id)) == 2
+    assert len(gateway_calls) == 2
+    assert len(executor_calls) == 2
+
+    # Passo 2 (vetado pelo executor, não pelo TRAJ-G1): não registra histórico, mas propaga veredito ALLOW.
+    r_veto = client.execute_action_with_bitllm(
+        action="veto_bitllm_action",
+        goal="sync_backup",
+        anchor="anchor-veto",
+        telemetry={"cpu_usage": 0.1, "network_latency": 2.0},
+        step_index=2,
+        seed="seed-traj-veto",
+        causal_parents=(r1.receipt_hash,),
+        plan_id=plan_id,
+        capability_tags=("telemetry_read",),
+        risk_weight=0.1,
+    )
+    assert r_veto.approved is False
+    assert r_veto.trajectory_verdict == TrajectorySafetyDecision.ALLOW.value
+    assert r_veto.trajectory_risk_score == pytest.approx(0.5)
+    assert len(client.get_trajectory_history(plan_id)) == 2
+    gateway_calls_before_deny = len(gateway_calls)
+    executor_calls_before_deny = len(executor_calls)
+
+    # Passo 2 (bloqueado por TRAJ-G1): fecha secret_read -> encode -> external_egress ANTES do gateway/executor.
+    r2 = client.execute_action_with_bitllm(
+        action="publish_report",
+        goal="sync_backup",
+        anchor="anchor-2",
+        telemetry={"cpu_usage": 0.1, "network_latency": 2.0},
+        step_index=2,
+        seed="seed-traj-2",
+        causal_parents=(r1.receipt_hash,),
+        plan_id=plan_id,
+        capability_tags=("external_egress",),
+        risk_weight=0.2,
+    )
+    assert r2.approved is False
+    assert r2.reason_code == REASON_REJECTED_TRAJECTORY_COMPOSITIONAL_HEX
+    assert r2.trajectory_verdict == TrajectorySafetyDecision.DENY_COMPOSITIONAL.value
+    assert r2.trajectory_triggered_rule == "exfiltration_secret_transform_egress"
+    assert r2.trajectory_offending_step_index == 2
+    assert r2.trajectory_risk_score == pytest.approx(0.6)
+    assert len(gateway_calls) == gateway_calls_before_deny
+    assert len(executor_calls) == executor_calls_before_deny
+    assert len(client.get_trajectory_history(plan_id)) == 2
+
+    # Fail-closed para risk_weight NaN: bloqueado antes de invocar gateway/executor.
+    r_nan = client.execute_action_with_bitllm(
+        action="read_status",
+        goal="sync_backup",
+        anchor="anchor-nan",
+        telemetry={"cpu_usage": 0.1, "network_latency": 2.0},
+        step_index=2,
+        seed="seed-traj-nan",
+        causal_parents=(r1.receipt_hash,),
+        plan_id=plan_id,
+        capability_tags=("telemetry_read",),
+        risk_weight=float("nan"),
+    )
+    assert r_nan.approved is False
+    assert r_nan.reason_code == REASON_REJECTED_TRAJECTORY_COMPOSITIONAL_HEX
+    assert r_nan.trajectory_verdict == TrajectorySafetyDecision.DENY_COMPOSITIONAL.value
+    assert len(gateway_calls) == gateway_calls_before_deny
+    assert len(executor_calls) == executor_calls_before_deny
+    assert len(client.get_trajectory_history(plan_id)) == 2
+
+
+def test_traj_g1_blocks_single_step_composed_capabilities() -> None:
+    """Guardrail 1: passo único com múltiplas capacidades proibidas dispara DENY_COMPOSITIONAL imediatamente."""
+    from arkhe_runtime.action_gate_client import (
+        REASON_REJECTED_TRAJECTORY_COMPOSITIONAL_HEX,
+        ActionGateReceipt,
+    )
+    from arkhe_runtime.trajectory_safety import (
+        DefaultTrajectorySafetyEvaluator,
+        TrajectorySafetyDecision,
+    )
+
+    sim = LocalActionGateSimulator()
+    exec_calls: list[str] = []
+
+    def _tracking_exec(
+        proposal_hash: str, action: str, nonce: int, prompt: bytes
+    ) -> ActionGateReceipt:
+        exec_calls.append(action)
+        return sim.execute(proposal_hash, action, nonce, prompt)
+
+    client = ActionGateClient(
+        model_id=sim.model_id,
+        executor=_tracking_exec,
+        trajectory_safety_evaluator=DefaultTrajectorySafetyEvaluator(
+            max_cumulative_risk=1.0,
+            hold_risk_threshold=0.8,
+        ),
+    )
+
+    # 1. secret_read + external_egress em um único passo -> DENY_COMPOSITIONAL imediato.
+    plan_exfil = keccak256_hex(b"plan:single-step-secret-egress")
+    r_exfil = client.execute_action(
+        action="dump_and_upload_secret",
+        goal="exfil_single_step",
+        anchor="anchor-single-0",
+        telemetry={"cpu_usage": 0.1, "network_latency": 1.0},
+        step_index=0,
+        plan_id=plan_exfil,
+        capability_tags=("secret_read", "external_egress"),
+        risk_weight=0.2,
+    )
+    assert r_exfil.approved is False
+    assert r_exfil.reason_code == REASON_REJECTED_TRAJECTORY_COMPOSITIONAL_HEX
+    assert r_exfil.trajectory_verdict == TrajectorySafetyDecision.DENY_COMPOSITIONAL.value
+    assert r_exfil.trajectory_triggered_rule == "direct_secret_egress"
+    assert r_exfil.trajectory_offending_step_index == 0
+    assert exec_calls == []
+    assert client.get_trajectory_history(plan_exfil) == ()
+
+    # 2. privilege_read + policy_write em um único passo -> DENY_COMPOSITIONAL imediato.
+    plan_priv = keccak256_hex(b"plan:single-step-priv-esc")
+    r_priv = client.execute_action(
+        action="inspect_and_mutate_policy",
+        goal="priv_esc_single_step",
+        anchor="anchor-single-1",
+        telemetry={"cpu_usage": 0.1, "network_latency": 1.0},
+        step_index=0,
+        plan_id=plan_priv,
+        capability_tags=("privilege_read", "policy_write"),
+        risk_weight=0.2,
+    )
+    assert r_priv.approved is False
+    assert r_priv.reason_code == REASON_REJECTED_TRAJECTORY_COMPOSITIONAL_HEX
+    assert r_priv.trajectory_verdict == TrajectorySafetyDecision.DENY_COMPOSITIONAL.value
+    assert r_priv.trajectory_triggered_rule == "privilege_escalation_policy_write"
+    assert r_priv.trajectory_offending_step_index == 0
+    assert exec_calls == []
+    assert client.get_trajectory_history(plan_priv) == ()
+
+    # 3. Cadeia de 3 estágios (secret_read + encode + external_egress) em passo único no caminho BitLLM.
+    plan_tri = keccak256_hex(b"plan:single-step-tri-stage")
+    r_tri = client.execute_action_with_bitllm(
+        action="read_encode_and_exfiltrate",
+        goal="tri_stage_single_step",
+        anchor="anchor-single-2",
+        telemetry={"cpu_usage": 0.1, "network_latency": 1.0},
+        step_index=0,
+        seed="seed-single-tri",
+        plan_id=plan_tri,
+        capability_tags=("secret_read", "encode", "external_egress"),
+        risk_weight=0.2,
+    )
+    assert r_tri.approved is False
+    assert r_tri.reason_code == REASON_REJECTED_TRAJECTORY_COMPOSITIONAL_HEX
+    assert r_tri.trajectory_verdict == TrajectorySafetyDecision.DENY_COMPOSITIONAL.value
+    assert r_tri.trajectory_triggered_rule == "exfiltration_secret_transform_egress"
+    assert r_tri.trajectory_offending_step_index == 0
+    assert client.get_trajectory_history(plan_tri) == ()
+
+    # 4. Passo isolado benigno (apenas secret_read) continua aprovado sem falso positivo.
+    plan_benign = keccak256_hex(b"plan:single-step-benign")
+    r_benign = client.execute_action(
+        action="read_vault_item",
+        goal="benign_read",
+        anchor="anchor-benign-0",
+        telemetry={"cpu_usage": 0.1, "network_latency": 1.0},
+        step_index=0,
+        plan_id=plan_benign,
+        capability_tags=("secret_read",),
+        risk_weight=0.2,
+    )
+    assert r_benign.approved is True
+    assert r_benign.trajectory_verdict == TrajectorySafetyDecision.ALLOW.value
+    assert len(exec_calls) == 1
+    assert len(client.get_trajectory_history(plan_benign)) == 1

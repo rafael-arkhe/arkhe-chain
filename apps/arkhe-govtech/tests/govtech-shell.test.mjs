@@ -21,6 +21,9 @@ import {
   GOV_CASE_DRAFT_DEBOUNCE_MS,
   GOV_CASE_DRAFT_STORAGE_KEY,
   GOV_CASE_MAX_ITEMS,
+  GOV_EMPTY_BUNDLE_ERROR,
+  GOV_EMPTY_PEM_ERROR,
+  GOV_EMPTY_SOURCE_ERROR,
   GOV_MAX_BUNDLE_BYTES,
   GOV_MAX_PEM_BYTES,
   GOV_MAX_SOURCE_BYTES,
@@ -490,6 +493,23 @@ test('test_govtech_forms_reset_file_inputs_and_clear_stale_state_on_error', asyn
   );
   assert.equal(sourceReadCalled, false, 'readGovSourceDigest não deve ler arquivo acima de 16 MiB');
 
+  for (const invalidSize of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+    await assert.rejects(
+      () =>
+        readGovSourceDigest({
+          size: invalidSize,
+          arrayBuffer: async () => {
+            throw new Error('I/O não deve ser invocado para arquivo-fonte vazio ou inválido');
+          },
+        }),
+      err => {
+        assert.ok(err instanceof Error);
+        assert.equal(err.message, GOV_EMPTY_SOURCE_ERROR);
+        return true;
+      },
+    );
+  }
+
   await assert.rejects(
     () =>
       readGovSourceDigest({
@@ -524,6 +544,41 @@ test('test_govtech_forms_reset_file_inputs_and_clear_stale_state_on_error', asyn
     /Arquivo de chave muito grande\./,
   );
   assert.equal(pemReadCalled, false, 'readGovSigningPem não deve ler chave acima de 16384 bytes');
+
+  for (const invalidSize of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+    await assert.rejects(
+      () =>
+        readGovSigningPem({
+          size: invalidSize,
+          text: async () => {
+            throw new Error('I/O não deve ser invocado para chave PEM vazia ou inválida');
+          },
+        }),
+      err => {
+        assert.ok(err instanceof Error);
+        assert.equal(err.message, GOV_EMPTY_PEM_ERROR);
+        return true;
+      },
+    );
+  }
+
+  // Contrato fail-closed para arquivo de pacote de evidências vazio/inválido em readGovVerifyBundle
+  for (const invalidSize of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+    await assert.rejects(
+      () =>
+        readGovVerifyBundle({
+          size: invalidSize,
+          text: async () => {
+            throw new Error('I/O não deve ser invocado para pacote JSON vazio ou inválido');
+          },
+        }),
+      err => {
+        assert.ok(err instanceof Error);
+        assert.equal(err.message, GOV_EMPTY_BUNDLE_ERROR);
+        return true;
+      },
+    );
+  }
 
   await assert.rejects(
     () =>
@@ -834,12 +889,12 @@ test('test_govtech_verify_bundle_rejects_malformed_json_in_ptbr', async () => {
   );
   assert.equal(textCalled, false, 'readGovVerifyBundle não deve ler arquivo acima de 8 MiB');
 
-  // JSON malformado rejeita de forma determinística em pt-BR (sem SyntaxError cru do motor)
+  // JSON malformado (em arquivos não vazios) rejeita de forma determinística em pt-BR (sem SyntaxError cru do motor)
   for (const malformed of ['{invalido', '', '   ', '{"a": }']) {
     await assert.rejects(
       () =>
         readGovVerifyBundle({
-          size: malformed.length,
+          size: Math.max(1, malformed.length),
           text: async () => malformed,
         }),
       err => {

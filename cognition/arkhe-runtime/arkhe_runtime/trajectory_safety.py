@@ -305,9 +305,6 @@ def _matches_compositional_rule(
         step_tags = set(step.capability_tags)
         while stage_idx < len(stages) and bool(step_tags & stages[stage_idx]):
             stage_idx += 1
-            # Em cadeias multi-passo, avança no máximo um estágio por passo para exigir
-            # composição ordenada quando houver múltiplos estágios distintos.
-            break
         if stage_idx >= len(stages):
             return True
     return False

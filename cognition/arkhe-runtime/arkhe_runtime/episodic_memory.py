@@ -31,6 +31,11 @@ except ImportError:  # pragma: no cover - plataformas sem fcntl
 if TYPE_CHECKING:
     from arkhe_runtime.wormgraph_client import AnchoredEpisode
 
+from arkhe_runtime.experiment_contract import (
+    ExperimentContractError,
+    jcs_canonical_bytes,
+    sha256_jcs_canonical,
+)
 from arkhe_runtime.http_egress import fetch_bounded_json
 from arkhe_runtime.model_artifact_manifest import (
     RING6_CANONICAL_ESCALATION_PATH,
@@ -657,10 +662,11 @@ def _normalize_for_triage(value: str) -> str:
 
 
 def _canonical_sha256(payload: Mapping[str, Any]) -> str:
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode(
-        "utf-8"
-    )
-    return hashlib.sha256(encoded).hexdigest()
+    """Computa SHA-256 canônico sob disciplina `UTF-8 -> NFC -> RFC 8785 JCS` (`F0-I03`)."""
+    try:
+        return sha256_jcs_canonical(payload)
+    except ExperimentContractError as exc:
+        raise PersistenceContinuityError(f"FAIL_CLOSED:CANONICAL_JCS_REJECTED:{exc}") from exc
 
 
 def build_provenance_tag(
@@ -2238,11 +2244,12 @@ class EpisodicMemoryWormGraphAdapter:
         return "0x" + _canonical_sha256(canonical_fields)
 
     def _compute_replay_token_mac(self, token_fields: Mapping[str, Any]) -> str:
-        canonical = json.dumps(
-            {k: v for k, v in token_fields.items() if k != "token_mac"},
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8")
+        try:
+            canonical = jcs_canonical_bytes(
+                {k: v for k, v in token_fields.items() if k != "token_mac"}
+            )
+        except ExperimentContractError as exc:
+            raise PersistenceContinuityError(f"FAIL_CLOSED:CANONICAL_JCS_REJECTED:{exc}") from exc
         digest = hmac.new(
             self._replay_secret,
             b"ARKHE:SOFTSPACE2:REPLAY_TOKEN:v1:" + canonical,

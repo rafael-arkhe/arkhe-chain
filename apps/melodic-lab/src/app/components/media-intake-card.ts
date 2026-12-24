@@ -29,6 +29,7 @@ import {
   MediaIngestionStage,
 } from '../services/media-ingestion.service';
 import { MAX_MIDI_NOTES, ParsedMidiTrack } from '../services/midi-parser';
+import { createClipboardFeedbackController } from '../utils/clipboard-feedback';
 
 export type CliCopyState = 'idle' | 'copied' | 'error';
 
@@ -525,6 +526,7 @@ export class MediaIntakeCard {
   private readonly ingestion = inject(MediaIngestionService);
   private readonly destroyRef = inject(DestroyRef);
   private readonly injector = inject(Injector);
+  private readonly clipboardFeedback = createClipboardFeedbackController(inject(DestroyRef));
 
   readonly side = input.required<'A' | 'B'>();
   readonly accent = input<'amber' | 'rose'>('amber');
@@ -559,13 +561,9 @@ export class MediaIntakeCard {
 
   private activeController: AbortController | null = null;
   private lastAnnouncedStage: MediaIngestionStage | null = null;
-  private cliCopyResetTimer: ReturnType<typeof setTimeout> | null = null;
-  private destroyed = false;
 
   constructor() {
     this.destroyRef.onDestroy(() => {
-      this.destroyed = true;
-      this.clearCliCopyResetTimer();
       this.cancelIngestion();
     });
   }
@@ -884,10 +882,10 @@ export class MediaIntakeCard {
   }
 
   async copyCliCommand(): Promise<void> {
-    this.clearCliCopyResetTimer();
+    this.clipboardFeedback.cancel();
     this.cliCopyError.set('');
 
-    if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+    if (!this.clipboardFeedback.isClipboardAvailable()) {
       const errorMessage = `Área de transferência indisponível para copiar o comando CLI do Alvo ${this.side()}.`;
       this.cliCopyState.set('error');
       this.cliCopyError.set(errorMessage);
@@ -897,8 +895,8 @@ export class MediaIntakeCard {
 
     const cmd = this.buildCliCommand();
     try {
-      await navigator.clipboard.writeText(cmd);
-      if (this.destroyed) {
+      await this.clipboardFeedback.writeText(cmd);
+      if (this.clipboardFeedback.isDestroyed()) {
         return;
       }
       this.cliCopyState.set('copied');
@@ -907,14 +905,14 @@ export class MediaIntakeCard {
         `Comando CLI do Alvo ${this.side()} copiado para a área de transferência.`,
         true,
       );
-      this.cliCopyResetTimer = setTimeout(() => {
-        this.cliCopyResetTimer = null;
+      this.clipboardFeedback.schedule(() => {
         if (this.cliCopyState() === 'copied') {
           this.cliCopyState.set('idle');
         }
       }, CLI_COPY_RESET_MS);
     } catch {
-      if (this.destroyed) {
+      this.clipboardFeedback.cancel();
+      if (this.clipboardFeedback.isDestroyed()) {
         return;
       }
       const errorMessage = `Não foi possível copiar o comando CLI do Alvo ${this.side()}. Verifique as permissões da área de transferência.`;
@@ -924,15 +922,8 @@ export class MediaIntakeCard {
     }
   }
 
-  private clearCliCopyResetTimer(): void {
-    if (this.cliCopyResetTimer !== null) {
-      clearTimeout(this.cliCopyResetTimer);
-      this.cliCopyResetTimer = null;
-    }
-  }
-
   private resetCliCopyState(): void {
-    this.clearCliCopyResetTimer();
+    this.clipboardFeedback.cancel();
     this.cliCopyState.set('idle');
     this.cliCopyError.set('');
   }
