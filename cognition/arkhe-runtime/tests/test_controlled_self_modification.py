@@ -828,11 +828,33 @@ def test_self_modification_digests_enforce_utf8_nfc_jcs_and_reject_nfc_collision
     assert audit_nfc == expected_audit_digest
     assert audit_nfd == expected_audit_digest
 
-    # Controles negativos fail-closed: NaN, Inf, colisão NFC e chave não-string.
-    with pytest.raises(ExperimentContractError):
-        canonical_state_digest({"meta.alpha": float("nan")})
-    with pytest.raises(ExperimentContractError):
-        canonical_state_digest({"meta.alpha": float("inf")})
+    # Invariância NFC/NFD para 'ação' e correspondência exata com SHA-256(domain + JCS).
+    acao_nfc = {"k": unicodedata.normalize("NFC", "ação")}
+    acao_nfd = {"k": unicodedata.normalize("NFD", "ação")}
+    expected_acao_digest = hashlib.sha256(
+        SELF_MODIFICATION_STATE_DOMAIN + jcs_canonical_bytes(acao_nfc)
+    ).hexdigest()
+    assert canonical_state_digest(acao_nfc) == expected_acao_digest
+    assert canonical_state_digest(acao_nfd) == expected_acao_digest
+
+    # Controles negativos fail-closed: NaN, ±Inf, inteiros fora de [-2^53+1, 2^53-1], colisão NFC e chave não-string.
+    for non_finite in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ExperimentContractError) as exc_non_finite:
+            canonical_state_digest({"meta.alpha": non_finite})
+        assert exc_non_finite.value.reason == "invalid_jcs_non_finite_number"
+    max_safe_int = (1 << 53) - 1
+    for boundary_int in (-max_safe_int, max_safe_int):
+        boundary_state = {"counter": boundary_int}
+        assert (
+            canonical_state_digest(boundary_state)
+            == hashlib.sha256(
+                SELF_MODIFICATION_STATE_DOMAIN + jcs_canonical_bytes(boundary_state)
+            ).hexdigest()
+        )
+    for unsafe_int in (-(1 << 53), 1 << 53):
+        with pytest.raises(ExperimentContractError) as exc_unsafe_int:
+            canonical_state_digest({"counter": unsafe_int})
+        assert exc_unsafe_int.value.reason == "invalid_jcs_unsafe_integer"
     with pytest.raises(ExperimentContractError) as exc_collision:
         canonical_state_digest({"caf\u00e9": 1, "cafe\u0301": 2})
     assert exc_collision.value.reason == "jcs_nfc_key_collision"
