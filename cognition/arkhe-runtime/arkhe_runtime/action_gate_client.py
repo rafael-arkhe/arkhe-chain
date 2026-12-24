@@ -29,6 +29,10 @@ from arkhe_runtime.aaca_operational_seams import (
     max_containment_level,
     validate_containment_level,
 )
+from arkhe_runtime.autonomous_state_management import (
+    AsmError,
+    StateCandidateAct,
+)
 from arkhe_runtime.episodic_memory import (
     RECEIPT_ANCHORED_TOPIC0,
     ZERO_BYTES32_HEX,
@@ -93,6 +97,7 @@ REASON_REJECTED_MISSING_FINALITY_RECEIPT_HEX = keccak256_hex(b"REJECTED_MISSING_
 REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX = keccak256_hex(b"REJECTED_OPEN_WEIGHT_INTERFACE")
 REASON_REJECTED_OPEN_WEIGHT_TEE_ANCHORING_HEX = keccak256_hex(b"REJECTED_OPEN_WEIGHT_TEE_ANCHORING")
 REASON_REJECTED_OPEN_WEIGHT_INTEGRITY_HEX = keccak256_hex(b"REJECTED_OPEN_WEIGHT_INTEGRITY")
+REASON_REJECTED_ASM_INVALID_CANDIDATE_ACT_HEX = keccak256_hex(b"REJECTED_ASM_INVALID_CANDIDATE_ACT")
 MOCK_CHATEVM_MODEL_ID_HEX = keccak256_hex(b"chatevm-mock-v0")
 
 TERMINAL_STATE_E_EXEC = "E_EXEC"
@@ -2411,6 +2416,86 @@ class ActionGateClient:
 
         return True, replayed, REASON_APPROVED_HEX
 
+    def execute_state_candidate_act(
+        self,
+        candidate_act: StateCandidateAct | None,
+        *,
+        action_scope: str | None = None,
+        plan_id: str | None = None,
+        parent_receipt_hash: str | None = None,
+        aaca_competence_receipt: AacaCompetenceReceiptRef | None = None,
+        containment_level: ContainmentLevel | None = None,
+    ) -> ActionGateReceipt:
+        """Executa um `StateCandidateAct` de ASM no `ActionGate` em modo fail-closed.
+
+        Rejeita imediatamente qualquer decisão de estado sem `StateCandidateAct` válido
+        ou com digest divergente, sem invocar o executor ou emitir `receipt_hash`.
+        """
+        if not isinstance(candidate_act, StateCandidateAct):
+            return ActionGateReceipt(
+                approved=False,
+                reason_code=REASON_REJECTED_ASM_INVALID_CANDIDATE_ACT_HEX,
+                receipt_hash=ZERO_BYTES32_HEX,
+                parent_hash=ZERO_BYTES32_HEX,
+                model_id=self.model_id,
+                chat_seed=ZERO_BYTES32_HEX,
+                reply_hash=ZERO_BYTES32_HEX,
+                reply=b"",
+                sequence=0,
+                mmr_root=ZERO_BYTES32_HEX,
+                proposal_hash=ZERO_BYTES32_HEX,
+                nonce=self._nonce,
+                prompt=b"",
+                action="ASM:INVALID_CANDIDATE_ACT",
+                seam_s7_approved=False,
+                seam_s7_digest=ZERO_BYTES32_HEX,
+                terminal_state=TERMINAL_STATE_G_FAIL,
+            )
+        try:
+            candidate_act.validate()
+        except AsmError:
+            return ActionGateReceipt(
+                approved=False,
+                reason_code=REASON_REJECTED_ASM_INVALID_CANDIDATE_ACT_HEX,
+                receipt_hash=ZERO_BYTES32_HEX,
+                parent_hash=ZERO_BYTES32_HEX,
+                model_id=self.model_id,
+                chat_seed=ZERO_BYTES32_HEX,
+                reply_hash=ZERO_BYTES32_HEX,
+                reply=b"",
+                sequence=0,
+                mmr_root=ZERO_BYTES32_HEX,
+                proposal_hash=ZERO_BYTES32_HEX,
+                nonce=self._nonce,
+                prompt=b"",
+                action=f"ASM:{candidate_act.decision_kind.value}:{candidate_act.state_id}",
+                seam_s7_approved=False,
+                seam_s7_digest=ZERO_BYTES32_HEX,
+                terminal_state=TERMINAL_STATE_G_FAIL,
+            )
+
+        return self.execute_action(
+            action=f"ASM:{candidate_act.decision_kind.value}:{candidate_act.state_id}",
+            goal=candidate_act.goal,
+            anchor=candidate_act.anchor_state,
+            telemetry={
+                "asm_act_id": candidate_act.act_id,
+                "asm_decision_kind": candidate_act.decision_kind.value,
+                "asm_state_id": candidate_act.state_id,
+                "asm_uncertainty": candidate_act.uncertainty,
+                "asm_relevance": candidate_act.relevance,
+                "asm_candidate_act_digest": candidate_act.candidate_act_digest,
+                "asm_proposed_state_digest": candidate_act.proposed_state_digest,
+            },
+            step_index=candidate_act.step_index,
+            causal_parents=candidate_act.causal_parents,
+            action_scope=action_scope,
+            plan_id=plan_id,
+            parent_receipt_hash=parent_receipt_hash,
+            aaca_competence_receipt=aaca_competence_receipt,
+            containment_level=containment_level,
+        )
+
 
 def _decode_gate_result(raw_hex: str) -> tuple[bool, str, str, str, str, bytes]:
     data = bytes.fromhex(raw_hex[2:] if raw_hex.startswith("0x") else raw_hex)
@@ -2788,6 +2873,44 @@ class EvmActionGateAdapter:
                 action=action,
                 goal=goal,
                 anchor_state=anchor_state,
+                outcome="APPROVED",
+            )
+        return ActionGateExecutionResult(
+            approved=bool(receipt.approved),
+            reason_code=receipt.reason_code,
+            receipt_hash=receipt.receipt_hash if receipt.approved else None,
+            chat_seed=receipt.chat_seed if receipt.approved else None,
+            reply_hash=receipt.reply_hash if receipt.approved else None,
+            reply=("0x" + receipt.reply.hex()) if receipt.approved else "",
+            metadata=receipt.to_dict(),
+        )
+
+    def execute_state_candidate_act(
+        self,
+        candidate_act: StateCandidateAct | None,
+        *,
+        action_scope: str | None = None,
+        plan_id: str | None = None,
+        parent_receipt_hash: str | None = None,
+        aaca_competence_receipt: AacaCompetenceReceiptRef | None = None,
+        containment_level: ContainmentLevel | None = None,
+    ) -> ActionGateExecutionResult:
+        """Encaminha um `StateCandidateAct` ao `ActionGateClient` e registra metadados no `WormGraph` L3."""
+        receipt = self.client.execute_state_candidate_act(
+            candidate_act,
+            action_scope=action_scope,
+            plan_id=plan_id,
+            parent_receipt_hash=parent_receipt_hash,
+            aaca_competence_receipt=aaca_competence_receipt,
+            containment_level=containment_level,
+        )
+        self.history.append(receipt)
+        if receipt.approved and self.episodic_memory is not None and candidate_act is not None:
+            self.episodic_memory.record_local_metadata(
+                receipt.receipt_hash,
+                action=f"ASM:{candidate_act.decision_kind.value}:{candidate_act.state_id}",
+                goal=candidate_act.goal,
+                anchor_state=candidate_act.anchor_state,
                 outcome="APPROVED",
             )
         return ActionGateExecutionResult(

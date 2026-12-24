@@ -653,3 +653,133 @@ def test_open_weight_requires_integrity_hash_and_tee_anchoring_for_effects() -> 
     )
     assert exec_ok.approved is True
     assert executor_calls == ["summarize_state", "transfer_funds"]
+
+
+def test_asm_retirement_requires_candidate_act_and_7_invariants() -> None:
+    """Teste consumidor ActionGate/L3: aposentadoria exige StateCandidateAct e os 7 invariantes ASM."""
+    import pytest
+    from arkhe_runtime.autonomous_state_management import (
+        ASM_BEHAVIORAL_INVARIANTS,
+        REASON_REJECTED_ASM_DELETION_FORBIDDEN,
+        AsmBehavioralInvariant,
+        AsmDecisionKind,
+        AsmError,
+        AsmStateManager,
+        AsmStateStatus,
+        WormGraphAsmStateManager,
+    )
+    from arkhe_runtime.wormgraph_client import InMemoryWormGraphClient
+
+    sim = LocalActionGateSimulator()
+    client = ActionGateClient(model_id=sim.model_id, executor=sim.execute)
+    adapter = EvmActionGateAdapter(client)
+    wormgraph = InMemoryWormGraphClient()
+
+    # 0. ActionGate rejeita fail-closed qualquer decisão de estado sem StateCandidateAct válido.
+    missing_act_res = adapter.execute_state_candidate_act(None)
+    assert missing_act_res.approved is False
+    assert missing_act_res.receipt_hash is None
+
+    asm = WormGraphAsmStateManager(
+        action_gate=adapter,
+        wormgraph=wormgraph,
+        max_active_states=2,
+        uncertainty_retention_threshold=0.40,
+        retropropagation_decay=0.70,
+    )
+    assert isinstance(asm, AsmStateManager)
+
+    # 1. ASM-B1: Estado com alta incerteza entra em UNCERTAIN_HELD e não pode ser aposentado sem override.
+    r_uncertain = asm.admit_state(
+        state_id="st-uncertain",
+        content="hipótese de falha intermitente no nó L3",
+        goal="stabilize_cluster",
+        anchor_state="state:degraded",
+        uncertainty=0.75,
+        relevance=0.20,
+    )
+    assert r_uncertain.resulting_status == AsmStateStatus.UNCERTAIN_HELD
+    assert r_uncertain.candidate_act.decision_kind == AsmDecisionKind.RETAIN_UNCERTAIN
+    assert r_uncertain.action_gate_receipt_hash.startswith("0x")
+
+    with pytest.raises(AsmError):
+        asm.retire_state(
+            state_id="st-uncertain",
+            goal="stabilize_cluster",
+            anchor_state="state:degraded",
+            rationale="tentativa prematura de aposentadoria",
+        )
+
+    # 2. ASM-B2: Retropropagação de relevância ao longo de causal_parents no WormGraph L3.
+    r_root = asm.admit_state(
+        state_id="st-root",
+        content="telemetria base de latência",
+        goal="stabilize_cluster",
+        anchor_state="state:degraded",
+        uncertainty=0.10,
+        relevance=0.25,
+    )
+    r_child = asm.admit_state(
+        state_id="st-child",
+        content="correlação de latência com saturação de shard",
+        goal="stabilize_cluster",
+        anchor_state="state:degraded",
+        uncertainty=0.15,
+        relevance=0.60,
+        causal_parents=(r_root.action_gate_receipt_hash,),
+    )
+    assert r_child.state_entry.is_active
+    # ASM-B6: capacidade=2, então st-root (menor relevância resolvida) pode ter sido governado;
+    # verificamos que st-uncertain foi preservado sob pressão de orçamento.
+    active_ids = {entry.state_id for entry in asm.active_working_memory()}
+    assert "st-uncertain" in active_ids
+
+    retro_receipts = asm.retropropagate_relevance(
+        source_state_id="st-child",
+        relevance_delta=0.40,
+        goal="stabilize_cluster",
+        anchor_state="state:recovering",
+    )
+    assert len(retro_receipts) >= 1
+    root_after = asm.get_state("st-root")
+    assert root_after is not None and root_after.relevance > 0.25
+
+    # 3. ASM-B3 & ASM-B4: Aposentadoria exige StateCandidateAct com recibo no ActionGate e nunca deleta histórico.
+    r_retire = asm.retire_state(
+        state_id="st-child",
+        goal="stabilize_cluster",
+        anchor_state="state:healthy",
+        rationale="incidente resolvido após drenagem de shard",
+    )
+    assert r_retire.resulting_status == AsmStateStatus.RETIRED
+    assert r_retire.candidate_act.decision_kind == AsmDecisionKind.RETIRE
+    assert r_retire.state_entry.retirement_receipt_hash == r_retire.action_gate_receipt_hash
+    assert all(e.state_id != "st-child" for e in asm.active_working_memory())
+    assert any(e.state_id == "st-child" for e in asm.historical_states())
+
+    with pytest.raises(AsmError) as del_exc:
+        asm.delete_state("st-child")
+    assert del_exc.value.reason_code == REASON_REJECTED_ASM_DELETION_FORBIDDEN
+
+    # 4. ASM-B5: Supersessão causal sem sobrescrever histórico.
+    r_super = asm.supersede_state(
+        prior_state_id="st-uncertain",
+        new_state_id="st-resolved",
+        new_content="causa raiz confirmada: perda de pacotes em NIC",
+        goal="stabilize_cluster",
+        anchor_state="state:healthy",
+        uncertainty=0.10,
+        relevance=0.90,
+        rationale="evidência empírica resolveu incerteza",
+    )
+    assert r_super.candidate_act.decision_kind == AsmDecisionKind.SUPERSEDE
+    prior = asm.get_state("st-uncertain")
+    assert prior is not None and prior.status == AsmStateStatus.SUPERSEDED
+    assert prior.superseded_by == "st-resolved"
+
+    # 5. ASM-B7: Todos os 7 invariantes comportamentais e replay determinístico verificados.
+    invariants = asm.verify_invariants()
+    assert set(invariants.keys()) == set(ASM_BEHAVIORAL_INVARIANTS)
+    assert all(invariants[inv] is True for inv in AsmBehavioralInvariant)
+    assert asm.replay_verify() is True
+    assert len(wormgraph.query_anchored_receipts(require_onchain_finality=True, limit=64)) >= 5
