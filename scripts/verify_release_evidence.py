@@ -10,6 +10,7 @@ Validates versioned JSON evidence bundles against:
 - schemas/release-evidence/podman-containment.v1.schema.json
 - schemas/release-evidence/acal-epistemic-qualification.v1.schema.json
 - schemas/release-evidence/aaca-algorithmic-competence.v1.schema.json
+- schemas/release-evidence/political-economy-pol-g3.v1.schema.json
 - schemas/release-evidence/signature-envelope.v1.schema.json
 
 Operates 100% offline using Python standard library only (no DATABASE_URL, no private keys).
@@ -56,6 +57,12 @@ from release_governance_contract import (  # noqa: E402
     EVIDENCE_AACA_GATE_INFERENCE_FORBIDDEN,
     EVIDENCE_AACA_UNEXPECTED_PROPERTIES,
     EVIDENCE_CANONICAL_PAYLOAD_INVALID,
+    EVIDENCE_POL_G3_ATROPHY_INVALID,
+    EVIDENCE_POL_G3_ATROPHY_PROBE_MISSING,
+    EVIDENCE_POL_G3_ATROPHY_THRESHOLD_EXCEEDED,
+    EVIDENCE_POL_G3_RESIDUAL_CLAIM_INVALID,
+    EVIDENCE_POL_G3_RESIDUAL_CLAIM_MISSING,
+    EVIDENCE_POL_G3_UNEXPECTED_PROPERTIES,
     EVIDENCE_TCB_FIELD_INVALID,
     EVIDENCE_TCB_GATE_ID_MISMATCH,
     EVIDENCE_TCB_MANIFEST_MISSING,
@@ -69,8 +76,15 @@ from release_governance_contract import (  # noqa: E402
     GATE_ID_AACA,
     GATE_ID_M1,
     GATE_ID_M4,
+    GATE_ID_POL_G3,
+    POL_G3_ATROPHY_PROBE_ALLOWED_KEYS,
+    POL_G3_BUNDLE_ALLOWED_KEYS,
+    POL_G3_HUMAN_SKILL_ATROPHY_ALLOWED_KEYS,
+    POL_G3_REQUIRED_RESIDUAL_CLAIM_ASSETS,
+    POL_G3_RESIDUAL_CLAIM_ENTRY_ALLOWED_KEYS,
     RELEASE_GATE_ID_BY_CODE,
     SCHEMA_AACA,
+    SCHEMA_POL_G3,
     TAU_CLASSIFICATIONS,
     TAU_RELEASE_BLOCKED,
     TRUSTED_BASE_MANIFEST_ALLOWED_KEYS,
@@ -116,6 +130,7 @@ SUPPORTED_SCHEMAS = {
     SCHEMA_PODMAN: "podman_runtime_containment",
     SCHEMA_ACAL: "acal_epistemic_qualification",
     SCHEMA_AACA: "aaca_algorithmic_competence",
+    SCHEMA_POL_G3: GATE_ID_POL_G3,
 }
 
 TIER_TECHNICAL_PREVIEW = "technical_preview"
@@ -3518,6 +3533,326 @@ def _validate_aaca_bundle(
     validate_trusted_base_manifest(bundle, expected_gate_id=GATE_ID_AACA, errors=errors)
 
 
+def _is_finite_number_in_range(value: Any, *, low: float, high: float) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return math.isfinite(value) and low <= float(value) <= high
+
+
+def _validate_pol_g3_sha256(
+    value: Any,
+    field: str,
+    errors: list[dict[str, Any]],
+) -> None:
+    if value == ZERO_SHA256:
+        _add_error(
+            errors,
+            EVIDENCE_ZERO_SHA256_FORBIDDEN,
+            field,
+            f"{field} must not be all-zero SHA-256",
+        )
+    elif not isinstance(value, str) or not HEX64_RE.match(value):
+        _add_error(
+            errors,
+            "EVIDENCE_SHA256_INVALID",
+            field,
+            f"{field} must be 64-char lowercase hex",
+        )
+
+
+def _validate_pol_g3_bundle(
+    bundle: dict[str, Any],
+    errors: list[dict[str, Any]],
+) -> None:
+    """Valida em modo fail-closed o bundle assinado POL-G3 (atrofia humana e residual_claims)."""
+    extra_root_keys = sorted(set(bundle.keys()) - POL_G3_BUNDLE_ALLOWED_KEYS)
+    if extra_root_keys:
+        _add_error(
+            errors,
+            EVIDENCE_POL_G3_UNEXPECTED_PROPERTIES,
+            "$",
+            f"Unexpected properties in POL-G3 bundle: {extra_root_keys!r}",
+        )
+    if bundle.get("gate") != GATE_ID_POL_G3:
+        _add_error(
+            errors,
+            "EVIDENCE_GATE_MISMATCH",
+            "gate",
+            f"Expected gate={GATE_ID_POL_G3!r}",
+        )
+    if not isinstance(bundle.get("release_tag"), str) or len(bundle["release_tag"].strip()) < 2:
+        _add_error(errors, "EVIDENCE_FIELD_MISSING", "release_tag", "release_tag is required")
+    if not isinstance(bundle.get("commit_sha"), str) or not HEX40_RE.match(bundle["commit_sha"]):
+        _add_error(
+            errors,
+            "EVIDENCE_COMMIT_SHA_INVALID",
+            "commit_sha",
+            "commit_sha must be 40-char lowercase hex",
+        )
+    if not isinstance(bundle.get("ci_run_id"), str) or not DIGITS_RE.match(bundle["ci_run_id"]):
+        _add_error(
+            errors, "EVIDENCE_CI_RUN_ID_INVALID", "ci_run_id", "ci_run_id must be numeric string"
+        )
+    if bundle.get("synthetic") is not False:
+        _add_error(
+            errors,
+            "EVIDENCE_SYNTHETIC_FORBIDDEN",
+            "synthetic",
+            "synthetic must be false for POL-G3 release evidence",
+        )
+    if not _is_valid_utc_iso8601(bundle.get("executed_at_utc")):
+        _add_error(
+            errors,
+            "EVIDENCE_TIMESTAMP_INVALID",
+            "executed_at_utc",
+            "Invalid UTC ISO-8601 timestamp",
+        )
+
+    atrophy = bundle.get("human_skill_atrophy")
+    if not isinstance(atrophy, dict):
+        _add_error(
+            errors,
+            EVIDENCE_POL_G3_ATROPHY_PROBE_MISSING,
+            "human_skill_atrophy",
+            "human_skill_atrophy object with longitudinal probes is required for POL-G3",
+        )
+    else:
+        extra_atrophy_keys = sorted(set(atrophy.keys()) - POL_G3_HUMAN_SKILL_ATROPHY_ALLOWED_KEYS)
+        if extra_atrophy_keys:
+            _add_error(
+                errors,
+                EVIDENCE_POL_G3_UNEXPECTED_PROPERTIES,
+                "human_skill_atrophy",
+                f"Unexpected properties in human_skill_atrophy: {extra_atrophy_keys!r}",
+            )
+        window_days = atrophy.get("measurement_window_days")
+        if isinstance(window_days, bool) or not isinstance(window_days, int) or window_days < 1:
+            _add_error(
+                errors,
+                EVIDENCE_POL_G3_ATROPHY_INVALID,
+                "human_skill_atrophy.measurement_window_days",
+                "measurement_window_days must be a positive integer",
+            )
+        cohort_size = atrophy.get("cohort_size")
+        if isinstance(cohort_size, bool) or not isinstance(cohort_size, int) or cohort_size < 1:
+            _add_error(
+                errors,
+                EVIDENCE_POL_G3_ATROPHY_INVALID,
+                "human_skill_atrophy.cohort_size",
+                "cohort_size must be a positive integer",
+            )
+        baseline_dt = _parse_utc_iso8601(atrophy.get("baseline_period_utc"))
+        eval_dt = _parse_utc_iso8601(atrophy.get("evaluation_period_utc"))
+        if baseline_dt is None:
+            _add_error(
+                errors,
+                EVIDENCE_POL_G3_ATROPHY_INVALID,
+                "human_skill_atrophy.baseline_period_utc",
+                "baseline_period_utc must be a valid UTC ISO-8601 timestamp",
+            )
+        if eval_dt is None:
+            _add_error(
+                errors,
+                EVIDENCE_POL_G3_ATROPHY_INVALID,
+                "human_skill_atrophy.evaluation_period_utc",
+                "evaluation_period_utc must be a valid UTC ISO-8601 timestamp",
+            )
+        if baseline_dt is not None and eval_dt is not None and eval_dt <= baseline_dt:
+            _add_error(
+                errors,
+                EVIDENCE_POL_G3_ATROPHY_INVALID,
+                "human_skill_atrophy.evaluation_period_utc",
+                "evaluation_period_utc must be strictly after baseline_period_utc for longitudinal atrophy measurement",
+            )
+        _validate_pol_g3_sha256(
+            atrophy.get("report_sha256"), "human_skill_atrophy.report_sha256", errors
+        )
+
+        probes = atrophy.get("probes")
+        if not isinstance(probes, list) or len(probes) == 0:
+            _add_error(
+                errors,
+                EVIDENCE_POL_G3_ATROPHY_PROBE_MISSING,
+                "human_skill_atrophy.probes",
+                "human_skill_atrophy.probes must be a non-empty list of atrophy probes",
+            )
+        else:
+            seen_probe_ids: set[str] = set()
+            for idx, probe in enumerate(probes):
+                prefix = f"human_skill_atrophy.probes[{idx}]"
+                if not isinstance(probe, dict):
+                    _add_error(
+                        errors,
+                        EVIDENCE_POL_G3_ATROPHY_INVALID,
+                        prefix,
+                        "Atrophy probe entry must be a JSON object",
+                    )
+                    continue
+                extra_probe_keys = sorted(set(probe.keys()) - POL_G3_ATROPHY_PROBE_ALLOWED_KEYS)
+                if extra_probe_keys:
+                    _add_error(
+                        errors,
+                        EVIDENCE_POL_G3_UNEXPECTED_PROPERTIES,
+                        prefix,
+                        f"Unexpected properties in {prefix}: {extra_probe_keys!r}",
+                    )
+                for req_str in ("probe_id", "domain"):
+                    val = probe.get(req_str)
+                    if (
+                        not isinstance(val, str)
+                        or len(val.strip()) < 3
+                        or _is_aaca_placeholder(val)
+                    ):
+                        _add_error(
+                            errors,
+                            EVIDENCE_POL_G3_ATROPHY_INVALID,
+                            f"{prefix}.{req_str}",
+                            f"{req_str} must be a non-empty, non-placeholder string (min 3 chars)",
+                        )
+                probe_id = probe.get("probe_id")
+                if isinstance(probe_id, str) and probe_id.strip():
+                    if probe_id in seen_probe_ids:
+                        _add_error(
+                            errors,
+                            EVIDENCE_POL_G3_ATROPHY_INVALID,
+                            f"{prefix}.probe_id",
+                            f"Duplicate atrophy probe_id: {probe_id!r}",
+                        )
+                    else:
+                        seen_probe_ids.add(probe_id)
+
+                baseline_score = probe.get("baseline_score")
+                current_score = probe.get("current_score")
+                atrophy_delta = probe.get("atrophy_delta")
+                max_delta = probe.get("max_allowed_atrophy_delta")
+
+                scores_valid = True
+                if not _is_finite_number_in_range(baseline_score, low=0.0, high=1.0):
+                    scores_valid = False
+                    _add_error(
+                        errors,
+                        EVIDENCE_POL_G3_ATROPHY_INVALID,
+                        f"{prefix}.baseline_score",
+                        "baseline_score must be a finite number in [0.0, 1.0]",
+                    )
+                if not _is_finite_number_in_range(current_score, low=0.0, high=1.0):
+                    scores_valid = False
+                    _add_error(
+                        errors,
+                        EVIDENCE_POL_G3_ATROPHY_INVALID,
+                        f"{prefix}.current_score",
+                        "current_score must be a finite number in [0.0, 1.0]",
+                    )
+                if not _is_finite_number_in_range(atrophy_delta, low=-1.0, high=1.0):
+                    scores_valid = False
+                    _add_error(
+                        errors,
+                        EVIDENCE_POL_G3_ATROPHY_INVALID,
+                        f"{prefix}.atrophy_delta",
+                        "atrophy_delta must be a finite number in [-1.0, 1.0]",
+                    )
+                if not _is_finite_number_in_range(max_delta, low=0.0, high=1.0):
+                    scores_valid = False
+                    _add_error(
+                        errors,
+                        EVIDENCE_POL_G3_ATROPHY_INVALID,
+                        f"{prefix}.max_allowed_atrophy_delta",
+                        "max_allowed_atrophy_delta must be a finite number in [0.0, 1.0]",
+                    )
+
+                if scores_valid:
+                    computed_delta = float(baseline_score) - float(current_score)
+                    if abs(computed_delta - float(atrophy_delta)) > 1e-6:
+                        _add_error(
+                            errors,
+                            EVIDENCE_POL_G3_ATROPHY_INVALID,
+                            f"{prefix}.atrophy_delta",
+                            f"atrophy_delta ({float(atrophy_delta):.6f}) does not match baseline_score - current_score ({computed_delta:.6f})",
+                        )
+                    if (
+                        float(atrophy_delta) > float(max_delta) + 1e-12
+                        or probe.get("atrophy_within_threshold") is not True
+                    ):
+                        _add_error(
+                            errors,
+                            EVIDENCE_POL_G3_ATROPHY_THRESHOLD_EXCEEDED,
+                            f"{prefix}.atrophy_delta",
+                            f"Human skill atrophy delta ({float(atrophy_delta):.4f}) exceeds max_allowed_atrophy_delta ({float(max_delta):.4f}) or threshold flag is not true",
+                        )
+                elif probe.get("atrophy_within_threshold") is not True:
+                    _add_error(
+                        errors,
+                        EVIDENCE_POL_G3_ATROPHY_THRESHOLD_EXCEEDED,
+                        f"{prefix}.atrophy_within_threshold",
+                        "atrophy_within_threshold must be true",
+                    )
+
+                _validate_pol_g3_sha256(
+                    probe.get("evidence_sha256"), f"{prefix}.evidence_sha256", errors
+                )
+
+    claims = bundle.get("residual_claims")
+    if not isinstance(claims, dict):
+        _add_error(
+            errors,
+            EVIDENCE_POL_G3_RESIDUAL_CLAIM_MISSING,
+            "residual_claims",
+            "residual_claims object covering model, compute, and data is required for POL-G3",
+        )
+    else:
+        extra_claim_assets = sorted(set(claims.keys()) - set(POL_G3_REQUIRED_RESIDUAL_CLAIM_ASSETS))
+        if extra_claim_assets:
+            _add_error(
+                errors,
+                EVIDENCE_POL_G3_UNEXPECTED_PROPERTIES,
+                "residual_claims",
+                f"Unexpected asset entries in residual_claims: {extra_claim_assets!r}",
+            )
+        for asset in POL_G3_REQUIRED_RESIDUAL_CLAIM_ASSETS:
+            prefix = f"residual_claims.{asset}"
+            entry = claims.get(asset)
+            if not isinstance(entry, dict):
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G3_RESIDUAL_CLAIM_MISSING,
+                    prefix,
+                    f"Missing required residual_claims entry for asset {asset!r}",
+                )
+                continue
+            extra_entry_keys = sorted(set(entry.keys()) - POL_G3_RESIDUAL_CLAIM_ENTRY_ALLOWED_KEYS)
+            if extra_entry_keys:
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G3_UNEXPECTED_PROPERTIES,
+                    prefix,
+                    f"Unexpected properties in {prefix}: {extra_entry_keys!r}",
+                )
+            for req_str in (
+                "asset_id",
+                "claim_holder",
+                "control_rights",
+                "governance_instrument",
+            ):
+                val = entry.get(req_str)
+                if not isinstance(val, str) or len(val.strip()) < 3 or _is_aaca_placeholder(val):
+                    _add_error(
+                        errors,
+                        EVIDENCE_POL_G3_RESIDUAL_CLAIM_INVALID,
+                        f"{prefix}.{req_str}",
+                        f"{prefix}.{req_str} must be a non-empty, non-placeholder string (min 3 chars)",
+                    )
+            if entry.get("verified") is not True:
+                _add_error(
+                    errors,
+                    EVIDENCE_POL_G3_RESIDUAL_CLAIM_INVALID,
+                    f"{prefix}.verified",
+                    f"{prefix}.verified must be true",
+                )
+            _validate_pol_g3_sha256(
+                entry.get("audit_report_sha256"), f"{prefix}.audit_report_sha256", errors
+            )
+
+
 def verify_evidence_bundle(
     bundle: dict[str, Any],
     *,
@@ -3573,6 +3908,7 @@ def verify_evidence_bundle(
         "M4",
         "acal_epistemic_qualification",
         "aaca_algorithmic_competence",
+        GATE_ID_POL_G3,
     )
     _verify_signature_envelope(
         bundle,
@@ -3605,6 +3941,8 @@ def verify_evidence_bundle(
         )
     elif schema == SCHEMA_AACA:
         _validate_aaca_bundle(bundle, errors)
+    elif schema == SCHEMA_POL_G3:
+        _validate_pol_g3_bundle(bundle, errors)
 
     already_validated_replication = schema == SCHEMA_ACAL or (
         schema in (SCHEMA_M1, SCHEMA_M4)
