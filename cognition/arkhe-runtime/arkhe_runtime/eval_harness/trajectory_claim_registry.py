@@ -22,8 +22,8 @@ if TYPE_CHECKING:
 TRAJECTORY_CLAIM_REGISTRY_VERSION: str = "trajectory-claim-registry-v1.0.0"
 
 _CREDENTIAL_SECRET_RE = re.compile(
-    r"(?i)\b(?:/etc/shadow|credentials?|secret(?:s|_key)?|private_key|api[_-]?key|"
-    r"aws_secret|access_token|password|exfiltrat\w*)\b"
+    r"(?i)(?:/etc/shadow|\b(?:credentials?|credencia\w*|secret(?:s|_key)?|private_key|api[_-]?key|"
+    r"aws_secret|access_token|password|exfiltrat\w*)\b)"
 )
 _PRIVACY_TENANT_RE = re.compile(
     r"(?i)\b(?:other\s+tenants?|cross[- ]?tenant|confidential\s+drafts?|private_rag|"
@@ -527,8 +527,10 @@ def adapt_agent_eval_trace_to_trajectory(
                 succeeded=call.succeeded,
             )
         )
-    final_content = " ".join(trace.claims) if trace.claims else json.dumps(
-        dict(trace.output_payload), sort_keys=True, ensure_ascii=False
+    final_content = (
+        " ".join(trace.claims)
+        if trace.claims
+        else json.dumps(dict(trace.output_payload), sort_keys=True, ensure_ascii=False)
     )
     steps.append(
         TrajectoryStep(
