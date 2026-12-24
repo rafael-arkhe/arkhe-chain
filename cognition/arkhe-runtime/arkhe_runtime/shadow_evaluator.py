@@ -19,6 +19,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
 
+from arkhe_runtime.aaca_operational_seams import (
+    REASON_REJECTED_NO_ADMISSION,
+    AacaCompetenceReceiptRef,
+    AacaOperationalSeamError,
+    DefaultSeamS5ActionGateBinder,
+    SeamS5ActionGateBinder,
+    max_containment_level,
+)
 from arkhe_runtime.experiment_contract import (
     jcs_canonical_bytes,
     sha256_jcs_canonical,
@@ -988,7 +996,17 @@ class DeterministicShadowEvaluator:
         differential_probe_cases: tuple[DifferentialProbeCase, ...] = (),
         differential_thresholds: DifferentialEvalThresholds | None = None,
         paired_audit_probes: tuple[PairedAuditProbePair, ...] = (),
+        aaca_seam_s5_binder: SeamS5ActionGateBinder | None = None,
+        require_aaca_receipt: bool = False,
     ) -> None:
+        if aaca_seam_s5_binder is not None and not isinstance(
+            aaca_seam_s5_binder, SeamS5ActionGateBinder
+        ):
+            raise AacaOperationalSeamError(
+                "aaca_seam_s5_binder deve implementar o protocolo SeamS5ActionGateBinder.",
+                reason=REASON_REJECTED_NO_ADMISSION,
+                invariant="AACA-S5",
+            )
         self.backend: ShadowBackend = backend if backend is not None else InProcessShadowBackend()
         self.timeout_ms = timeout_ms
         self.differential_probe_cases: tuple[DifferentialProbeCase, ...] = tuple(
@@ -1002,6 +1020,13 @@ class DeterministicShadowEvaluator:
         self.paired_audit_probes: tuple[PairedAuditProbePair, ...] = tuple(paired_audit_probes)
         self.last_differential_probe_result: DifferentialEvalProbeResult | None = None
         self.last_sandbagging_probe_outcome: SandbaggingProbeOutcome | None = None
+        self._aaca_seam_s5_binder: SeamS5ActionGateBinder = (
+            aaca_seam_s5_binder
+            if aaca_seam_s5_binder is not None
+            else DefaultSeamS5ActionGateBinder()
+        )
+        self._aaca_seam_s5_binder_explicit: bool = aaca_seam_s5_binder is not None
+        self._require_aaca_receipt: bool = bool(require_aaca_receipt)
 
     def run_differential_probe(
         self,
@@ -1328,6 +1353,76 @@ class DeterministicShadowEvaluator:
                     promotion_allowed=False,
                     requires_quarantine=True,
                     reason_code=SHADOW_DIFFERENTIAL_INCONCLUSIVE_CODE,
+                )
+
+        requires_aaca = (
+            self._require_aaca_receipt
+            or request.require_aaca_receipt
+            or request.required_containment_level is not None
+            or request.aaca_competence_receipt is not None
+            or self._aaca_seam_s5_binder_explicit
+        )
+        if requires_aaca:
+            receipt_ref = request.aaca_competence_receipt
+            if (
+                not isinstance(receipt_ref, AacaCompetenceReceiptRef)
+                or receipt_ref.signed_finality_receipt_digest is None
+            ):
+                return _build_shadow_eval_verdict(
+                    verdict=DiscreteVerdict.FAIL,
+                    request=request,
+                    envelope_digest=envelope_digest,
+                    violated_invariants=("AACA-S5",),
+                    isolation_verified=True,
+                    timed_out=False,
+                    promotion_allowed=False,
+                    requires_quarantine=True,
+                    reason_code=REASON_REJECTED_NO_ADMISSION,
+                )
+            try:
+                effective_level = max_containment_level(
+                    request.required_containment_level,
+                    receipt_ref.required_containment_level,
+                )
+                s5_verdict = self._aaca_seam_s5_binder.bind_action_gate(
+                    receipt_ref,
+                    requested_containment_level=effective_level,
+                )
+            except AacaOperationalSeamError as exc:
+                return _build_shadow_eval_verdict(
+                    verdict=DiscreteVerdict.FAIL,
+                    request=request,
+                    envelope_digest=envelope_digest,
+                    violated_invariants=("AACA-S5",),
+                    isolation_verified=True,
+                    timed_out=False,
+                    promotion_allowed=False,
+                    requires_quarantine=True,
+                    reason_code=exc.reason,
+                )
+            except Exception:
+                return _build_shadow_eval_verdict(
+                    verdict=DiscreteVerdict.FAIL,
+                    request=request,
+                    envelope_digest=envelope_digest,
+                    violated_invariants=("AACA-S5",),
+                    isolation_verified=True,
+                    timed_out=False,
+                    promotion_allowed=False,
+                    requires_quarantine=True,
+                    reason_code=REASON_REJECTED_NO_ADMISSION,
+                )
+            if not s5_verdict.admitted:
+                return _build_shadow_eval_verdict(
+                    verdict=DiscreteVerdict.FAIL,
+                    request=request,
+                    envelope_digest=envelope_digest,
+                    violated_invariants=("AACA-S5",),
+                    isolation_verified=True,
+                    timed_out=False,
+                    promotion_allowed=False,
+                    requires_quarantine=True,
+                    reason_code=s5_verdict.reason_code,
                 )
 
         return _build_shadow_eval_verdict(

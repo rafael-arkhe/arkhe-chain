@@ -83,7 +83,6 @@ INTERFACE_SPECS: tuple[dict[str, Any], ...] = (
             "packaging/windows/build.py",
             "packaging/windows/Arkhe.Launcher.csproj",
             "packaging/windows/verify-artifacts.py",
-            "packaging/windows/verify-msi-image.py",
         ],
         "artifacts": [
             ("windows-build-recipe", "packaging/windows/build.py", "packaging-script"),
@@ -95,11 +94,6 @@ INTERFACE_SPECS: tuple[dict[str, Any], ...] = (
             (
                 "windows-artifact-verifier",
                 "packaging/windows/verify-artifacts.py",
-                "verification-script",
-            ),
-            (
-                "windows-msi-verifier",
-                "packaging/windows/verify-msi-image.py",
                 "verification-script",
             ),
         ],

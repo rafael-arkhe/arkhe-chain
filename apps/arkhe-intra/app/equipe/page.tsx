@@ -48,6 +48,7 @@ import {
   applyTeamHubFilterChange,
   formatTeamMembersCsv,
   parseTeamHubQuery,
+  readValidatedBulkCsvFile,
   serializeTeamHubQuery,
   type TeamHubQueryState,
   type TeamHubTab,
@@ -521,20 +522,16 @@ function EquipeContent() {
     const file = event.target.files?.[0];
     event.target.value = '';
     if (!file) return;
-    if (file.size === 0) {
-      setBatchDrawerError('O arquivo CSV selecionado está vazio.');
-      return;
-    }
-    if (file.size > 512 * 1024) {
-      setBatchDrawerError('O arquivo CSV selecionado excede o limite de 512 KB.');
-      return;
-    }
     try {
-      const content = await file.text();
+      const content = await readValidatedBulkCsvFile(file);
       setBulkInputText(content);
       applyBulkImport(content, bulkDefaultRole);
-    } catch {
-      setBatchDrawerError('Não foi possível ler o arquivo CSV selecionado.');
+    } catch (cause) {
+      setBatchDrawerError(
+        cause instanceof Error && cause.message
+          ? cause.message
+          : 'Não foi possível ler o arquivo CSV selecionado.',
+      );
     }
   }
 

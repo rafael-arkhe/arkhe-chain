@@ -169,13 +169,12 @@ export function RepresentationDeclaration({
     setError('');
     try {
       if (supported && certificateFile) {
-        const validatedChain = validatePemChainDraft({
-          leaf: await readPemFileDraft(certificateFile),
-          intermediates: await Promise.all(intermediateFiles.map(file => readPemFileDraft(file))),
-        });
-        if (!validatedChain.ready || !validatedChain.certificatePem) {
+        if (readingPem) {
+          throw new Error('Aguarde a leitura dos certificados PEM antes de continuar.');
+        }
+        if (!pemChain.ready || !pemChain.certificatePem) {
           throw new Error(
-            validatedChain.errors[0] || 'Cadeia PEM ICP-Brasil inválida antes do challenge.',
+            pemChain.errors[0] || 'Cadeia PEM ICP-Brasil inválida antes do challenge.',
           );
         }
       }
@@ -329,7 +328,7 @@ export function RepresentationDeclaration({
               resetFileInputs('intermediates');
             }}
           />
-          <div
+          <section
             className={`ent-pem-summary ${pemChain.status}`}
             aria-labelledby="ent-pem-summary-heading"
           >
@@ -387,7 +386,7 @@ export function RepresentationDeclaration({
                 ))}
               </ul>
             ) : null}
-          </div>
+          </section>
           <AttachmentField
             id="ent-account-key"
             label="Chave Ed25519 da sua conta (.pem)"

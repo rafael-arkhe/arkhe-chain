@@ -669,6 +669,7 @@ export const MAX_REPRESENTATION_KEY_PEM_BYTES = 2048;
 export const MAX_REPRESENTATION_DOCUMENT_BYTES = 20 * 1024 * 1024;
 export const REPRESENTATION_ERROR_FALLBACK =
   'Não foi possível concluir a verificação de representação ICP-Brasil.';
+export const REPRESENTATION_UNKNOWN_ERROR = REPRESENTATION_ERROR_FALLBACK;
 
 export async function readPemFileDraft(
   file: PemFileLike,
@@ -677,6 +678,7 @@ export async function readPemFileDraft(
   const name = typeof file.name === 'string' ? file.name : '';
   const sizeBytes = file.size;
   if (
+    typeof sizeBytes !== 'number' ||
     !Number.isFinite(sizeBytes) ||
     sizeBytes <= 0 ||
     !Number.isFinite(maxBytes) ||

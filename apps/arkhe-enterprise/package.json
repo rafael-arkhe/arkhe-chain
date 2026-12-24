@@ -10,7 +10,9 @@
     "typecheck": "tsc --noEmit",
     "test": "node --test tests/enterprise-shell.test.mjs tests/onboarding-draft.test.mjs tests/recovery-boundaries.test.mjs tests/xss-csp-middleware.test.mjs",
     "test:a11y": "node --test tests/enterprise-axe.a11y.test.mjs",
-    "test:e2e": "playwright test"
+    "test:e2e": "playwright test",
+    "xss:gate": "node ../arkhe-intra/scripts/xss-gate.mjs --app-dir . --app-scope arkhe-enterprise",
+    "xss:audit": "node ../arkhe-intra/scripts/xss-gate.mjs --app-dir . --app-scope arkhe-enterprise --report-only"
   },
   "dependencies": {
     "@arkhe/i18n-pt-br": "workspace:*",
