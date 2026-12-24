@@ -539,7 +539,7 @@ test('UI de onboarding e representação conecta stepper clicável e controles d
   assert.match(representationSource, /Remover/);
 });
 
-test('readPemFileDraft rejeita arquivo vazio ou acima de 64 KiB sem invocar file.text() e formatRepresentationError trata erros com segurança', async () => {
+test('readPemFileDraft rejeita arquivo vazio ou acima de 64 KiB sem invocar file.text() e enterprise-representation usa formatRepresentationError', async () => {
   const validPem =
     '-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----';
 
@@ -633,4 +633,60 @@ test('readPemFileDraft rejeita arquivo vazio ou acima de 64 KiB sem invocar file
   assert.equal(formatRepresentationError(null), REPRESENTATION_UNKNOWN_ERROR);
   assert.equal(formatRepresentationError(undefined), REPRESENTATION_UNKNOWN_ERROR);
   assert.equal(formatRepresentationError({ code: 500 }), REPRESENTATION_UNKNOWN_ERROR);
+
+  // Verificação de consumidor em enterprise-representation.tsx.
+  const representationSource = readFileSync(
+    join(root, 'components/enterprise-representation.tsx'),
+    'utf8',
+  );
+  assert.equal(
+    /function\s+readPemFileDraft\b/.test(representationSource),
+    false,
+    'enterprise-representation.tsx não deve manter cópia local de readPemFileDraft',
+  );
+  assert.equal(
+    representationSource.includes('(failure as Error).message'),
+    false,
+    'enterprise-representation.tsx não pode usar cast inseguro (failure as Error).message',
+  );
+  assert.match(
+    representationSource,
+    /import\s*\{[\s\S]*\breadPemFileDraft\b[\s\S]*\}\s*from\s*['"]@\/lib\/onboarding-draft['"]/,
+    'enterprise-representation.tsx deve importar readPemFileDraft de @/lib/onboarding-draft',
+  );
+  assert.match(
+    representationSource,
+    /import\s*\{[\s\S]*\bformatRepresentationError\b[\s\S]*\}\s*from\s*['"]@\/lib\/onboarding-draft['"]/,
+    'enterprise-representation.tsx deve importar formatRepresentationError de @/lib/onboarding-draft',
+  );
+  assert.match(
+    representationSource,
+    /setError\(formatRepresentationError\(failure\)\)/,
+    'enterprise-representation.tsx deve formatar erros no catch via formatRepresentationError(failure)',
+  );
+
+  const recordStart = representationSource.indexOf('async function record()');
+  const recordEnd = representationSource.indexOf('return (', recordStart);
+  assert.ok(recordStart !== -1 && recordEnd > recordStart, 'record() deve existir no componente');
+  const recordBody = representationSource.slice(recordStart, recordEnd);
+  assert.equal(
+    recordBody.includes('readPemFileDraft'),
+    false,
+    'record() não deve reler certificateFile/intermediateFiles via readPemFileDraft',
+  );
+  assert.match(
+    recordBody,
+    /if\s*\(\s*readingPem\s*\)/,
+    'record() deve bloquear execução enquanto readingPem estiver ativo',
+  );
+  assert.match(
+    recordBody,
+    /if\s*\(\s*!pemChain\.ready\s*\|\|\s*!pemChain\.certificatePem\s*\)/,
+    'record() deve reutilizar pemChain já validado antes de chamar executeRepresentationFlow',
+  );
+  assert.match(
+    representationSource,
+    /disabled=\{busy \|\| readingPem \|\| !pemChain\.ready\}/,
+    'botão de envio deve permanecer desabilitado enquanto busy ou readingPem estiver ativo',
+  );
 });
