@@ -12,6 +12,9 @@ use sha3::{Digest, Keccak256};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Limite máximo de corpo de resposta JSON-RPC aceito de um nó EVM (2 MiB).
+pub const MAX_EVM_RPC_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
 /// Configuração do cliente JSON-RPC para `WormGraphCheckpointAnchor.sol`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvmAnchorConfig {
@@ -463,4 +466,197 @@ fn decode_hex_prefixed(hex_str: &str) -> Result<Vec<u8>, AnchorError> {
         .trim_start_matches("0x")
         .trim_start_matches("0X");
     hex::decode(trimmed).map_err(|e| AnchorError(format!("invalid hex string: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    const SAMPLE_CONTRACT: &str = "0x1111111111111111111111111111111111111111";
+
+    #[test]
+    fn evm_anchor_rejects_ssrf_and_insecure_rpc_urls() {
+        let forbidden = [
+            "",
+            "   ",
+            "not-a-url",
+            "ftp://rpc.arkhe.test",
+            "http://rpc.arkhe.test",
+            "http://169.254.169.254/latest/meta-data",
+            "https://169.254.169.254/rpc",
+            "https://[::ffff:169.254.169.254]/rpc",
+            "https://[fe80::1]/rpc",
+            "https://[fd00:ec2::254]/rpc",
+            "https://0.0.0.0/rpc",
+            "https://[::]/rpc",
+            "https://metadata.google.internal/rpc",
+            "https://user:pass@rpc.arkhe.test",
+        ];
+
+        for raw in forbidden {
+            assert!(
+                EvmAnchorConfig::new(raw, SAMPLE_CONTRACT).is_err(),
+                "EvmAnchorConfig::new deve rejeitar rpc_url inseguro/SSRF: {raw}"
+            );
+            let bypassed = EvmAnchorConfig {
+                rpc_url: raw.to_string(),
+                contract_address: [0x11; 20],
+                submitter_address: None,
+                chain_id: None,
+                poll_interval_ms: 100,
+                max_receipt_polls: 1,
+            };
+            assert!(
+                JsonRpcEvmTransport::new(bypassed).is_err(),
+                "JsonRpcEvmTransport::new deve rejeitar rpc_url inseguro/SSRF: {raw}"
+            );
+        }
+
+        for allowed in [
+            "https://rpc.arkhe.test/",
+            "http://127.0.0.1:8545/",
+            "http://localhost:8545/",
+        ] {
+            let cfg = EvmAnchorConfig::new(allowed, SAMPLE_CONTRACT)
+                .unwrap_or_else(|e| panic!("rpc_url válido '{allowed}' deve ser aceito: {e:?}"));
+            assert!(JsonRpcEvmTransport::new(cfg).is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn evm_anchor_blocks_http_redirects_with_policy_none() {
+        let leak_hits = Arc::new(AtomicUsize::new(0));
+        let leak_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let leak_addr = leak_listener.local_addr().unwrap();
+        let leak_hits_srv = Arc::clone(&leak_hits);
+        let leak_handle = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = leak_listener.accept().await {
+                leak_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let body = r#"{"jsonrpc":"2.0","id":1,"result":"0x"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let redir_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir_addr = redir_listener.local_addr().unwrap();
+        let redir_handle = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = redir_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{leak_addr}/leak\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let cfg = EvmAnchorConfig::new(format!("http://{redir_addr}"), SAMPLE_CONTRACT)
+            .expect("config loopback válida");
+        let transport = JsonRpcEvmTransport::new(cfg).expect("transporte loopback válido");
+        let err = transport
+            .fetch_checkpoint("tenant-a", "stream-1", 1)
+            .await
+            .expect_err("JsonRpcEvmTransport não pode seguir redirecionamento HTTP 302");
+        assert!(
+            err.0.contains("302"),
+            "erro esperado com HTTP 302, obtido: {err:?}"
+        );
+        assert_eq!(
+            leak_hits.load(Ordering::SeqCst),
+            0,
+            "Policy::none() deve impedir qualquer acesso ao destino do redirecionamento"
+        );
+
+        redir_handle.abort();
+        leak_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn evm_anchor_rejects_rpc_response_exceeding_2mib_cap() {
+        // 1. Resposta com Content-Length > 2 MiB
+        let cl_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cl_addr = cl_listener.local_addr().unwrap();
+        let cl_handle = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = cl_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let oversized = format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x{}\"}}",
+                    "a".repeat(MAX_EVM_RPC_RESPONSE_BYTES + 1024)
+                );
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    oversized.len()
+                );
+                let _ = stream.write_all(header.as_bytes()).await;
+                let _ = stream.write_all(oversized.as_bytes()).await;
+            }
+        });
+
+        let cfg_cl = EvmAnchorConfig::new(format!("http://{cl_addr}"), SAMPLE_CONTRACT)
+            .expect("config loopback válida");
+        let transport_cl = JsonRpcEvmTransport::new(cfg_cl).expect("transporte loopback válido");
+        let err_cl = transport_cl
+            .fetch_checkpoint("tenant-a", "stream-1", 1)
+            .await
+            .expect_err("resposta com Content-Length > 2 MiB deve ser rejeitada");
+        assert!(
+            err_cl.0.contains("2 MiB") || err_cl.0.contains("limit"),
+            "erro esperado de limite de 2 MiB (Content-Length), obtido: {err_cl:?}"
+        );
+        cl_handle.abort();
+
+        // 2. Resposta chunked (sem Content-Length) > 2 MiB
+        let chunked_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let chunked_addr = chunked_listener.local_addr().unwrap();
+        let chunked_handle = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = chunked_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                let chunk = vec![b'A'; 64 * 1024];
+                let chunk_header = format!("{:x}\r\n", chunk.len());
+                for _ in 0..33 {
+                    if stream.write_all(chunk_header.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    if stream.write_all(&chunk).await.is_err() {
+                        break;
+                    }
+                    if stream.write_all(b"\r\n").await.is_err() {
+                        break;
+                    }
+                }
+                let _ = stream.write_all(b"0\r\n\r\n").await;
+            }
+        });
+
+        let cfg_chunked = EvmAnchorConfig::new(format!("http://{chunked_addr}"), SAMPLE_CONTRACT)
+            .expect("config loopback válida");
+        let transport_chunked =
+            JsonRpcEvmTransport::new(cfg_chunked).expect("transporte loopback válido");
+        let err_chunked = transport_chunked
+            .fetch_checkpoint("tenant-a", "stream-1", 1)
+            .await
+            .expect_err("resposta chunked > 2 MiB deve ser rejeitada");
+        assert!(
+            err_chunked.0.contains("2 MiB") || err_chunked.0.contains("limit"),
+            "erro esperado de limite de 2 MiB (chunked), obtido: {err_chunked:?}"
+        );
+        chunked_handle.abort();
+    }
 }
