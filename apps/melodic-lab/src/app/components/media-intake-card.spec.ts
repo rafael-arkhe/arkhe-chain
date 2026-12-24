@@ -613,5 +613,123 @@ describe('MediaIntakeCard', () => {
 
     fixture.destroy();
     expect(clearTimeoutSpy).toHaveBeenCalled();
+
+    // Advancing timers past CLI_COPY_RESET_MS after destroy must not fire a stale reset callback
+    vi.advanceTimersByTime(CLI_COPY_RESET_MS);
+    expect(fixture.componentInstance.cliCopyState()).toBe('copied');
+  });
+
+  it('ignores in-flight clipboard writeText resolution or rejection after component destruction', async () => {
+    vi.useFakeTimers();
+
+    let resolveWrite!: () => void;
+    let rejectWrite!: (reason?: unknown) => void;
+    const writeTextSpy = vi
+      .fn<() => Promise<void>>()
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveWrite = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((_resolve, reject) => {
+            rejectWrite = reject;
+          }),
+      );
+
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: writeTextSpy },
+      configurable: true,
+    });
+
+    const mockIngestion = {
+      ingestFile: vi.fn(),
+      estimateMidiDurationSeconds: vi.fn(() => 0),
+    };
+
+    await TestBed.configureTestingModule({
+      imports: [MediaIntakeCard],
+      providers: [
+        provideMelodicLabIcons(),
+        { provide: MediaIngestionService, useValue: mockIngestion },
+      ],
+    }).compileComponents();
+
+    // Case 1: destroy while writeText is pending, then resolve
+    const fixtureResolve = TestBed.createComponent(MediaIntakeCard);
+    fixtureResolve.componentRef.setInput('side', 'A');
+    fixtureResolve.componentRef.setInput('accent', 'amber');
+    fixtureResolve.detectChanges();
+    fixtureResolve.componentInstance.media.set(
+      makeAudioResult({ fileName: 'inflight_resolve.wav', voicedFrameRatio: 0.1 }),
+    );
+    fixtureResolve.detectChanges();
+
+    const pendingResolve = fixtureResolve.componentInstance.copyCliCommand();
+    fixtureResolve.destroy();
+    resolveWrite();
+    await pendingResolve;
+
+    expect(fixtureResolve.componentInstance.cliCopyState()).toBe('idle');
+    expect(fixtureResolve.componentInstance.cliCopied()).toBe(false);
+    expect(fixtureResolve.componentInstance.statusAnnouncement()).toBe('');
+
+    // Case 2: destroy while writeText is pending, then reject
+    const fixtureReject = TestBed.createComponent(MediaIntakeCard);
+    fixtureReject.componentRef.setInput('side', 'B');
+    fixtureReject.componentRef.setInput('accent', 'rose');
+    fixtureReject.detectChanges();
+    fixtureReject.componentInstance.media.set(
+      makeAudioResult({ fileName: 'inflight_reject.wav', voicedFrameRatio: 0.1 }),
+    );
+    fixtureReject.detectChanges();
+
+    const pendingReject = fixtureReject.componentInstance.copyCliCommand();
+    fixtureReject.destroy();
+    rejectWrite(new DOMException('Permission denied', 'NotAllowedError'));
+    await pendingReject;
+
+    expect(fixtureReject.componentInstance.cliCopyState()).toBe('idle');
+    expect(fixtureReject.componentInstance.cliCopyError()).toBe('');
+    expect(fixtureReject.componentInstance.statusAnnouncement()).toBe('');
+  });
+
+  it('distinguishes unavailable clipboard (missing writeText) from permission error', async () => {
+    Object.defineProperty(navigator, 'clipboard', {
+      value: {},
+      configurable: true,
+    });
+
+    const mockIngestion = {
+      ingestFile: vi.fn(),
+      estimateMidiDurationSeconds: vi.fn(() => 0),
+    };
+
+    await TestBed.configureTestingModule({
+      imports: [MediaIntakeCard],
+      providers: [
+        provideMelodicLabIcons(),
+        { provide: MediaIngestionService, useValue: mockIngestion },
+      ],
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(MediaIntakeCard);
+    fixture.componentRef.setInput('side', 'B');
+    fixture.componentRef.setInput('accent', 'rose');
+    fixture.detectChanges();
+
+    fixture.componentInstance.media.set(
+      makeAudioResult({ fileName: 'no_write_text.wav', voicedFrameRatio: 0.1 }),
+    );
+    fixture.detectChanges();
+
+    await fixture.componentInstance.copyCliCommand();
+    fixture.detectChanges();
+
+    expect(fixture.componentInstance.cliCopyState()).toBe('error');
+    expect(fixture.componentInstance.cliCopyError()).toMatch(/indisponível/i);
+    expect(fixture.componentInstance.cliCopyError()).not.toMatch(/permissões/i);
   });
 });

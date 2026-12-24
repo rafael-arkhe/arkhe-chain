@@ -3,6 +3,7 @@ use arkhe_ann_spec::{ConvergenceBounds, DEFAULT_MAX_GRAD_NORM_FP};
 use arkhe_core::hash_blake3;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use unicode_normalization::is_nfc;
 
 pub const DEFAULT_ALLOWED_SCOPES: &[&str] = &[
     "lifelong_projector.encoder",
@@ -31,6 +32,7 @@ pub fn is_forbidden_scope(scope: &str) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PolicyStepDeltaBounds {
     pub max_weight_norm_e6: u64,
     pub min_entropy_e6: u64,
@@ -63,6 +65,7 @@ impl From<PolicyStepDeltaBounds> for AuthorityStepDeltaBounds {
 
 /// Canonical Rust policy manifest governing all RSI promotion decisions across repositories.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuthorityPolicyManifest {
     pub trusted_telemetry_pubkeys: Vec<[u8; 32]>,
     #[serde(default)]
@@ -204,8 +207,155 @@ impl AuthorityPolicyManifest {
             .collect()
     }
 
-    pub fn digest_hex(&self) -> String {
-        let bytes = serde_json::to_vec(self).unwrap_or_default();
-        hash_blake3(&bytes).to_hex()
+    /// Calcula o digest BLAKE3 hexadecimal canônico (determinístico, fail-closed) do manifesto.
+    ///
+    /// Rejeita qualquer campo `f64` não-finito (`NaN`/`Infinity`), caminhos não-UTF-8 e qualquer
+    /// string ou chave JSON fora da forma canônica Unicode NFC antes de serializar em JCS (RFC 8785).
+    pub fn try_digest_hex(&self) -> Result<String, String> {
+        let float_fields = [
+            ("max_delta_norm", self.max_delta_norm),
+            ("max_budget_ratio", self.max_budget_ratio),
+            ("max_forgetting_tolerance", self.max_forgetting_tolerance),
+            ("max_cumulative_delta_norm", self.max_cumulative_delta_norm),
+            ("delta_tolerance", self.delta_tolerance),
+        ];
+        for (field, value) in float_fields {
+            if !value.is_finite() {
+                return Err(format!(
+                    "FAIL_CLOSED: campo numérico '{field}' não-finito ({value}) proibido no digest canônico do manifesto"
+                ));
+            }
+        }
+        if let Some(ref path) = self.agi_kernel_lib_path {
+            let path_str = path.to_str().ok_or_else(|| {
+                "FAIL_CLOSED: agi_kernel_lib_path não é UTF-8 válido para digest canônico"
+                    .to_string()
+            })?;
+            if !is_nfc(path_str) {
+                return Err(
+                    "FAIL_CLOSED: agi_kernel_lib_path fora da forma normal Unicode NFC".to_string(),
+                );
+            }
+        }
+
+        let value = serde_json::to_value(self).map_err(|err| {
+            format!("FAIL_CLOSED: falha ao serializar AuthorityPolicyManifest para JSON: {err}")
+        })?;
+        let mut canonical_bytes = Vec::new();
+        write_canonical_json_value(&value, &mut canonical_bytes)?;
+        Ok(hash_blake3(&canonical_bytes).to_hex())
+    }
+}
+
+fn write_canonical_json_string(s: &str, out: &mut Vec<u8>) -> Result<(), String> {
+    if !is_nfc(s) {
+        return Err(format!(
+            "FAIL_CLOSED: string fora da forma normal Unicode NFC proibida no digest canônico: {s:?}"
+        ));
+    }
+    out.push(b'"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.extend_from_slice(b"\\\""),
+            '\\' => out.extend_from_slice(b"\\\\"),
+            '\u{8}' => out.extend_from_slice(b"\\b"),
+            '\u{9}' => out.extend_from_slice(b"\\t"),
+            '\u{a}' => out.extend_from_slice(b"\\n"),
+            '\u{c}' => out.extend_from_slice(b"\\f"),
+            '\u{d}' => out.extend_from_slice(b"\\r"),
+            c if (c as u32) < 0x20 => {
+                out.extend_from_slice(format!("\\u{:04x}", c as u32).as_bytes());
+            }
+            c => {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+    }
+    out.push(b'"');
+    Ok(())
+}
+
+fn write_canonical_json_number(n: &serde_json::Number, out: &mut Vec<u8>) -> Result<(), String> {
+    if let Some(i) = n.as_i64() {
+        out.extend_from_slice(i.to_string().as_bytes());
+        return Ok(());
+    }
+    if let Some(u) = n.as_u64() {
+        out.extend_from_slice(u.to_string().as_bytes());
+        return Ok(());
+    }
+    let f = n
+        .as_f64()
+        .ok_or_else(|| format!("FAIL_CLOSED: número JSON inválido no digest canônico: {n}"))?;
+    if !f.is_finite() {
+        return Err(format!(
+            "FAIL_CLOSED: número não-finito ({f}) proibido no digest canônico"
+        ));
+    }
+    if f == 0.0 {
+        out.push(b'0');
+        return Ok(());
+    }
+    if f.fract() == 0.0 && f.abs() < 1e21 {
+        out.extend_from_slice(format!("{f:.0}").as_bytes());
+        return Ok(());
+    }
+    let formatted = serde_json::to_string(&f)
+        .map_err(|err| format!("FAIL_CLOSED: falha ao formatar float canônico: {err}"))?;
+    out.extend_from_slice(formatted.as_bytes());
+    Ok(())
+}
+
+fn write_canonical_json_value(value: &serde_json::Value, out: &mut Vec<u8>) -> Result<(), String> {
+    match value {
+        serde_json::Value::Null => {
+            out.extend_from_slice(b"null");
+            Ok(())
+        }
+        serde_json::Value::Bool(true) => {
+            out.extend_from_slice(b"true");
+            Ok(())
+        }
+        serde_json::Value::Bool(false) => {
+            out.extend_from_slice(b"false");
+            Ok(())
+        }
+        serde_json::Value::Number(n) => write_canonical_json_number(n, out),
+        serde_json::Value::String(s) => write_canonical_json_string(s, out),
+        serde_json::Value::Array(items) => {
+            out.push(b'[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                write_canonical_json_value(item, out)?;
+            }
+            out.push(b']');
+            Ok(())
+        }
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<(&str, &serde_json::Value)> = Vec::with_capacity(map.len());
+            for (key, val) in map {
+                if !is_nfc(key) {
+                    return Err(format!(
+                        "FAIL_CLOSED: chave JSON fora da forma normal Unicode NFC: {key:?}"
+                    ));
+                }
+                entries.push((key.as_str(), val));
+            }
+            entries.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
+            out.push(b'{');
+            for (idx, (key, val)) in entries.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                write_canonical_json_string(key, out)?;
+                out.push(b':');
+                write_canonical_json_value(val, out)?;
+            }
+            out.push(b'}');
+            Ok(())
+        }
     }
 }

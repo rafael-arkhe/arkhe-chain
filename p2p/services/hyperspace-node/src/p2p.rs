@@ -93,6 +93,7 @@ pub enum P2pError {
 
 /// Envelope de transporte autenticado assinado com a chave de identidade Ed25519 do remetente.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SignedP2pFrame {
     pub sender_id: String,
     pub sender_pubkey: [u8; 32],
@@ -598,6 +599,7 @@ pub enum AnchorPayload {
 
 /// Wire messages handled by [`crate::consensus::MysticetiConsensusEngine`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[allow(clippy::large_enum_variant)]
 pub enum HyperspaceMessage {
     SubmitAfirAnchor {

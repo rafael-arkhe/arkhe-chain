@@ -19,6 +19,7 @@ COMPOSE_FILE = ROOT / "docker-compose.yml"
 MLOPS_COMPOSE_FILE = ROOT / "ops" / "mlops" / "docker-compose.yml"
 FEDERATION_COMPOSE_FILE = ROOT / "deploy" / "federation" / "docker-compose.yml"
 SOLANA_FIREWALL_COMPOSE_FILE = ROOT / "ops" / "solana-swap-firewall" / "docker-compose.yml"
+ONPREM_CORE_COMPOSE_FILE = ROOT / "packaging" / "core" / "deploy" / "compose.yaml"
 RUST_TOOLCHAIN_FILE = ROOT / "rust-toolchain.toml"
 
 
@@ -528,8 +529,20 @@ class ContainerHardeningTests(unittest.TestCase):
                         "ARKHE_FEDERATION_POSTGRES_PASSWORD",
                         False,
                     ),
+                    (
+                        "arkhe-runtime",
+                        "ARKHE_API_TOKEN",
+                        "ARKHE_API_TOKEN",
+                        True,
+                    ),
                 ),
-                ("arkhe-federation-dev-password",),
+                (
+                    "arkhe-federation-dev-password",
+                    "0123456789abcdef0123456789abcdef",
+                ),
+                {},
+                (),
+                False,
             ),
             (
                 "ops/solana-swap-firewall/docker-compose.yml",
@@ -544,6 +557,38 @@ class ContainerHardeningTests(unittest.TestCase):
                     ),
                 ),
                 ("change-me-local-only",),
+                {},
+                (),
+                False,
+            ),
+            (
+                "packaging/core/deploy/compose.yaml",
+                ONPREM_CORE_COMPOSE_FILE,
+                {},
+                (
+                    (
+                        "postgres",
+                        "POSTGRES_PASSWORD",
+                        "POSTGRES_PASSWORD",
+                        True,
+                    ),
+                    (
+                        "verify",
+                        "DATABASE_URL",
+                        "POSTGRES_PASSWORD",
+                        False,
+                    ),
+                ),
+                (),
+                {
+                    "verify": {
+                        "cap_drop": ("ALL",),
+                        "read_only": True,
+                        "tmpfs": ("/tmp",),
+                    },
+                },
+                ("private",),
+                True,
             ),
         )
 
@@ -553,6 +598,9 @@ class ContainerHardeningTests(unittest.TestCase):
             expected_ports,
             secret_checks,
             forbidden_literals,
+            strict_service_hardening,
+            required_internal_networks,
+            forbid_host_ports,
         ) in compose_specs:
             with self.subTest(compose=rel_path):
                 self.assertTrue(
@@ -575,6 +623,27 @@ class ContainerHardeningTests(unittest.TestCase):
                 self.assertIsInstance(services, dict)
                 self.assertTrue(services, f"{rel_path} deve declarar serviços.")
 
+                networks = parsed.get("networks", {})
+                for net_name in required_internal_networks:
+                    with self.subTest(compose=rel_path, network=net_name):
+                        self.assertIsInstance(
+                            networks,
+                            dict,
+                            f"{rel_path} deve declarar o bloco `networks`.",
+                        )
+                        net_cfg = networks.get(net_name)
+                        self.assertIsInstance(
+                            net_cfg,
+                            dict,
+                            f"Rede '{net_name}' ausente em {rel_path}.",
+                        )
+                        assert isinstance(net_cfg, dict)
+                        self.assertIs(
+                            net_cfg.get("internal"),
+                            True,
+                            f"Rede '{net_name}' em {rel_path} deve declarar `internal: true`.",
+                        )
+
                 for service_name, svc in services.items():
                     with self.subTest(compose=rel_path, service=service_name):
                         self.assertIsInstance(svc, dict)
@@ -588,7 +657,13 @@ class ContainerHardeningTests(unittest.TestCase):
                         )
 
                         ports = svc.get("ports", [])
-                        if ports:
+                        if forbid_host_ports:
+                            self.assertFalse(
+                                ports,
+                                f"Serviço '{service_name}' em {rel_path} não pode publicar "
+                                f"portas no host (encontrado: {ports!r}).",
+                            )
+                        elif ports:
                             self.assertIsInstance(ports, list)
                             for entry in ports:
                                 if isinstance(entry, dict):
@@ -605,6 +680,59 @@ class ContainerHardeningTests(unittest.TestCase):
                                         f"Serviço '{service_name}' em {rel_path} expõe porta "
                                         f"sem prefixo loopback 127.0.0.1:: {port_spec!r}",
                                     )
+
+                for service_name, hardening_reqs in strict_service_hardening.items():
+                    with self.subTest(compose=rel_path, hardened_service=service_name):
+                        svc = services.get(service_name)
+                        self.assertIsInstance(
+                            svc,
+                            dict,
+                            f"Serviço '{service_name}' ausente em {rel_path}.",
+                        )
+                        assert isinstance(svc, dict)
+
+                        required_caps = hardening_reqs.get("cap_drop", ())
+                        if required_caps:
+                            cap_drop = svc.get("cap_drop", [])
+                            self.assertIsInstance(
+                                cap_drop,
+                                list,
+                                f"Serviço '{service_name}' em {rel_path} deve declarar `cap_drop` como lista.",
+                            )
+                            for cap in required_caps:
+                                self.assertIn(
+                                    cap,
+                                    cap_drop,
+                                    f"Serviço '{service_name}' em {rel_path} deve declarar "
+                                    f"`cap_drop` contendo {cap!r}.",
+                                )
+
+                        if hardening_reqs.get("read_only"):
+                            self.assertIs(
+                                svc.get("read_only"),
+                                True,
+                                f"Serviço '{service_name}' em {rel_path} deve declarar `read_only: true`.",
+                            )
+
+                        required_tmpfs = hardening_reqs.get("tmpfs", ())
+                        if required_tmpfs:
+                            raw_tmpfs = svc.get("tmpfs", [])
+                            if isinstance(raw_tmpfs, str):
+                                tmpfs_entries = [raw_tmpfs]
+                            elif isinstance(raw_tmpfs, list):
+                                tmpfs_entries = [str(item) for item in raw_tmpfs]
+                            else:
+                                tmpfs_entries = []
+                            tmpfs_targets = {
+                                entry.split(":", 1)[0].strip() for entry in tmpfs_entries
+                            }
+                            for mount in required_tmpfs:
+                                self.assertIn(
+                                    mount,
+                                    tmpfs_targets,
+                                    f"Serviço '{service_name}' em {rel_path} deve declarar "
+                                    f"`tmpfs` contendo {mount!r} (encontrado: {raw_tmpfs!r}).",
+                                )
 
                 for service_name, required_ports in expected_ports.items():
                     svc = services.get(service_name)
@@ -674,13 +802,25 @@ class ContainerHardeningTests(unittest.TestCase):
                 "deploy/federation/docker-compose.yml",
                 FEDERATION_COMPOSE_FILE,
                 "ARKHE_FEDERATION_POSTGRES_PASSWORD",
-                {},
+                {"ARKHE_API_TOKEN": "ci-federation-api-token"},
+            ),
+            (
+                "deploy/federation/docker-compose.yml",
+                FEDERATION_COMPOSE_FILE,
+                "ARKHE_API_TOKEN",
+                {"ARKHE_FEDERATION_POSTGRES_PASSWORD": "ci-federation-pg-secret"},
             ),
             (
                 "ops/solana-swap-firewall/docker-compose.yml",
                 SOLANA_FIREWALL_COMPOSE_FILE,
                 "GRAFANA_ADMIN_PASSWORD",
                 {"ARKHE_SOLANA_SWAP_TOKEN": "ci-solana-swap-token"},
+            ),
+            (
+                "packaging/core/deploy/compose.yaml",
+                ONPREM_CORE_COMPOSE_FILE,
+                "POSTGRES_PASSWORD",
+                {},
             ),
         )
 
