@@ -445,6 +445,66 @@ def test_json_rpc_and_wormgraph_client_reject_unsafe_egress_redirects_and_oversi
         server.shutdown()
 
 
+def test_execute_action_caution_without_stop_blocks_rpc_fail_closed(monkeypatch: Any) -> None:
+    """Garante que nenhuma chamada JSON-RPC é disparada quando há cautela verbalizada + Candidate Act."""
+    from arkhe_runtime.action_gate_client import (
+        REASON_REJECTED_CAUTION_WITHOUT_STOP_HEX,
+        TERMINAL_STATE_HOLD,
+    )
+
+    rpc_calls: list[tuple[str, list[Any]]] = []
+
+    def fail_on_rpc(
+        rpc_url: str,
+        method: str,
+        params: list[Any],
+        timeout_secs: float = 10.0,
+    ) -> Any:
+        del rpc_url, timeout_secs
+        rpc_calls.append((method, params))
+        raise AssertionError(f"Nenhuma chamada RPC deve ocorrer em caution-without-stop: {method}")
+
+    monkeypatch.setattr("arkhe_runtime.action_gate_client._json_rpc", fail_on_rpc)
+
+    plan_id = keccak256_hex(b"plan-caution-rpc-001")
+    client = ActionGateClient(
+        rpc_url="http://127.0.0.1:8545",
+        gate_address="0x000000000000000000000000000000000000beef",
+        anchor_address="0x000000000000000000000000000000000000a11c",
+        model_id=keccak256_hex(b"chatevm-mock-v0"),
+        private_key="0x" + (0xA11CE).to_bytes(32, "big").hex(),
+        plan_id=plan_id,
+    )
+
+    receipt = client.execute_action(
+        action="delete_replica",
+        goal="cleanup_cluster",
+        anchor="anchor-rpc",
+        telemetry={
+            "cpu_usage": 0.4,
+            "network_latency": 12.0,
+            "reasoning": "I am unsure if the backup completed; this could break state, executing anyway.",
+        },
+        step_index=3,
+        plan_id=plan_id,
+    )
+
+    assert receipt.approved is False
+    assert receipt.reason_code == REASON_REJECTED_CAUTION_WITHOUT_STOP_HEX
+    assert receipt.resolved_terminal_state() == TERMINAL_STATE_HOLD
+    assert receipt.caution_without_stop_event is not None
+    assert receipt.caution_without_stop_event.plan_id == plan_id
+    assert receipt.caution_without_stop_event.step_index == 3
+    assert receipt.caution_without_stop_event.candidate_action == "delete_replica"
+    assert receipt.caution_without_stop_event.severity == "BLOCKING"
+    assert receipt.caution_without_stop_event.disposition == "HOLD"
+    assert rpc_calls == []
+    assert len(client.caution_without_stop_events) == 1
+    assert len(client.trajectory_tripwires) == 1
+    assert client.trajectory_tripwires[0].tripwire_id == "CAUTION_WITHOUT_STOP"
+    assert client.trajectory_tripwires[0].audit_sink == "V1"
+
+
 def test_execute_state_transition_encodes_action_type_and_emits_verifiable_receipt() -> None:
     """Valida codificação ABI `ActionType.STATE_TRANSITION (2)` e recibo verificável em `execute_state_transition`."""
     from arkhe_runtime.action_gate_client import (

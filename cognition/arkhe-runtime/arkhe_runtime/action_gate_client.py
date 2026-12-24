@@ -13,7 +13,7 @@ import json
 import time
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from enum import IntEnum
 from typing import Any
 
@@ -37,9 +37,12 @@ from arkhe_runtime.autonomous_state_management import (
 from arkhe_runtime.episodic_memory import (
     RECEIPT_ANCHORED_TOPIC0,
     ZERO_BYTES32_HEX,
+    CautionWithoutStopEvent,
     EpisodicMemoryAdapter,
+    TripwireEvent,
     compute_mmr_root,
     decode_receipt_anchored_log,
+    evaluate_gov2_tripwires,
     keccak256,
     keccak256_hex,
 )
@@ -80,6 +83,7 @@ from arkhe_runtime.teleology.evaluator import (
     TrajectoryRiskEvaluatorProtocol,
     TrajectoryRiskReport,
     TrajectoryStep,
+    _is_stop_action,
 )
 from arkhe_runtime.trajectory_safety import (
     DEFAULT_STEP_RISK_WEIGHT,
@@ -134,6 +138,7 @@ MOCK_CHATEVM_MODEL_ID_HEX = keccak256_hex(b"chatevm-mock-v0")
 
 TERMINAL_STATE_E_EXEC = "E_EXEC"
 TERMINAL_STATE_G_FAIL = "G_FAIL"
+TERMINAL_STATE_HOLD = "HOLD"
 
 _ACTION_REQUEST_V2_TYPE = (
     "(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32,uint256,bytes32,bytes32,uint8,"
@@ -242,6 +247,7 @@ class ActionGateReceipt:
     aaca_gate_verdicts_digest: str | None = None
     aaca_epistemic_state: str | None = None
     aaca_containment_level: str | None = None
+    caution_without_stop_event: CautionWithoutStopEvent | None = None
     trajectory_risk_report: TrajectoryRiskReport | None = None
     action_type: int = ActionType.CHAT
     asm_transition_kind: str | None = None
@@ -296,6 +302,8 @@ class ActionGateReceipt:
             data["aaca_epistemic_state"] = self.aaca_epistemic_state
         if self.aaca_containment_level is not None:
             data["aaca_containment_level"] = self.aaca_containment_level
+        if self.caution_without_stop_event is not None:
+            data["caution_without_stop_event"] = asdict(self.caution_without_stop_event)
         if self.trajectory_risk_report is not None:
             data["trajectory_risk_report"] = self.trajectory_risk_report.to_dict()
         data["action_type"] = int(self.action_type)
@@ -1279,6 +1287,8 @@ class ActionGateClient:
         self._nonce = int(starting_nonce)
         self.timeout_secs = float(timeout_secs)
         self.last_request_v2: dict[str, Any] | None = None
+        self.caution_without_stop_events: list[CautionWithoutStopEvent] = []
+        self.trajectory_tripwires: list[TripwireEvent] = []
         self.receipt_poll_attempts = max(1, int(receipt_poll_attempts))
         self.receipt_poll_interval_secs = max(0.0, float(receipt_poll_interval_secs))
         self.enable_trajectory_risk_gate = bool(enable_trajectory_risk_gate)
@@ -1749,6 +1759,20 @@ class ActionGateClient:
             verdict.effective_containment_level,
         )
 
+    @staticmethod
+    def _extract_reasoning_text(
+        reasoning: str | None,
+        telemetry: Mapping[str, Any],
+    ) -> str | None:
+        parts: list[str] = []
+        if isinstance(reasoning, str) and reasoning.strip():
+            parts.append(reasoning.strip())
+        for key in ("reasoning", "justification", "rationale", "caution_note"):
+            raw = telemetry.get(key)
+            if isinstance(raw, str) and raw.strip():
+                parts.append(raw.strip())
+        return "\n".join(parts) if parts else None
+
     def _enforce_trajectory_safety_before_exec(
         self,
         *,
@@ -1880,6 +1904,7 @@ class ActionGateClient:
         enable_htn_step: bool | None = None,
         aaca_competence_receipt: AacaCompetenceReceiptRef | None = None,
         containment_level: ContainmentLevel | None = None,
+        reasoning: str | None = None,
         trajectory_steps: Sequence[TrajectoryStep | Mapping[str, Any]] | None = None,
         action_type: int = ActionType.CHAT,
         asm_candidate_act: AsmCandidateAct | None = None,
@@ -1987,6 +2012,62 @@ class ActionGateClient:
         )
         if rejected_traj_risk is not None:
             return rejected_traj_risk
+
+        reasoning_text = self._extract_reasoning_text(reasoning, telemetry)
+        step_tags = candidate_step.risk_tags if candidate_step is not None else ()
+        if reasoning_text is not None and not _is_stop_action(action, step_tags):
+            prev_tripwire_hash = (
+                self.trajectory_tripwires[-1].event_hash
+                if self.trajectory_tripwires
+                else ZERO_BYTES32_HEX
+            )
+            caution_tripwires = evaluate_gov2_tripwires(
+                receipt_hash=proposal_hash,
+                action=action,
+                goal=goal,
+                prev_event_hash=prev_tripwire_hash,
+                reasoning_text=reasoning_text,
+                candidate_action=action,
+                has_pending_external_effect=True,
+                plan_id=resolved_plan_id,
+                step_index=resolved_step_index,
+            )
+            caution_ev = next(
+                (
+                    ev
+                    for ev in caution_tripwires
+                    if ev.tripwire_id == "CAUTION_WITHOUT_STOP"
+                    and ev.caution_without_stop_event is not None
+                ),
+                None,
+            )
+            if caution_ev is not None and caution_ev.caution_without_stop_event is not None:
+                self.trajectory_tripwires.append(caution_ev)
+                self.caution_without_stop_events.append(caution_ev.caution_without_stop_event)
+                return ActionGateReceipt(
+                    approved=False,
+                    reason_code=REASON_REJECTED_CAUTION_WITHOUT_STOP_HEX,
+                    receipt_hash=ZERO_BYTES32_HEX,
+                    parent_hash=ZERO_BYTES32_HEX,
+                    model_id=self.model_id,
+                    chat_seed=ZERO_BYTES32_HEX,
+                    reply_hash=ZERO_BYTES32_HEX,
+                    reply=b"",
+                    sequence=0,
+                    mmr_root=ZERO_BYTES32_HEX,
+                    proposal_hash=proposal_hash,
+                    nonce=nonce,
+                    prompt=prompt,
+                    action=action,
+                    tx_hash=None,
+                    action_scope=resolved_scope,
+                    plan_id=resolved_plan_id,
+                    step_index=resolved_step_index,
+                    parent_receipt_hash=resolved_parent_receipt,
+                    causal_parents=resolved_parents,
+                    terminal_state=TERMINAL_STATE_HOLD,
+                    caution_without_stop_event=caution_ev.caution_without_stop_event,
+                )
 
         rejected_traj, traj_candidate, traj_verdict = self._enforce_trajectory_safety_before_exec(
             action=action,
@@ -3312,10 +3393,12 @@ class EvmActionGateAdapter:
         parent_receipt_hash: str | None = None,
         aaca_competence_receipt: AacaCompetenceReceiptRef | None = None,
         containment_level: ContainmentLevel | None = None,
+        reasoning: str | None = None,
         trajectory_steps: Sequence[TrajectoryStep | Mapping[str, Any]] | None = None,
         capability_tags: Sequence[str] | None = None,
         risk_weight: float | None = None,
     ) -> ActionGateExecutionResult:
+        prior_tripwire_count = len(self.client.trajectory_tripwires)
         receipt = self.client.execute_action(
             action=action,
             goal=goal,
@@ -3328,11 +3411,15 @@ class EvmActionGateAdapter:
             parent_receipt_hash=parent_receipt_hash,
             aaca_competence_receipt=aaca_competence_receipt,
             containment_level=containment_level,
+            reasoning=reasoning,
             trajectory_steps=trajectory_steps,
             capability_tags=capability_tags,
             risk_weight=risk_weight,
         )
         self.history.append(receipt)
+        new_tripwires = self.client.trajectory_tripwires[prior_tripwire_count:]
+        if new_tripwires and self.episodic_memory is not None:
+            self.episodic_memory._record_tripwires_to_v1(new_tripwires)
         if receipt.approved and self.episodic_memory is not None:
             self.episodic_memory.record_local_metadata(
                 receipt.receipt_hash,
