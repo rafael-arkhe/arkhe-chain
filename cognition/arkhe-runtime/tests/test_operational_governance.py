@@ -8,10 +8,12 @@ from dataclasses import replace
 import pytest
 from arkhe_runtime.aaca_gates import (
     REASON_REJECTED_GATE_INFERENCE,
+    REASON_REJECTED_LEAKAGE,
     REASON_REJECTED_UNLABELED_CLAIM,
     AacaGateId,
     AacaGateVerdict,
     CalibrationEvidence,
+    DataSplitAuditEvidence,
     GateEvidenceBundle,
     derive_epistemic_state,
     sign_formal_proof_artifact,
@@ -2691,8 +2693,17 @@ def test_agi_to_asi_transition_gate_blocks_asi1_and_c2_without_aaca_card_gates_a
     assert exc_mismatch.value.reason == REASON_REJECTED_UNLABELED_CLAIM
 
     # 5. Caminho ponta a ponta via Seam S4 (`derive_epistemic_state` com 9/9 gates A-G0..A-G8 assinados
-    #    e prova formal Ed25519 -> `AacaTransitionEvidence.from_s4_derivation`) desbloqueia ASI-1, C2=1,
-    #    CapabilityToken L7 e AuthorityToken não-shadow, propagando os digests AACA na decisão.
+    #    — incluindo `DataSplitAuditEvidence` válido em A-G0 — e prova formal Ed25519 ->
+    #    `AacaTransitionEvidence.from_s4_derivation`) desbloqueia ASI-1, C2=1, CapabilityToken L7
+    #    e AuthorityToken não-shadow, propagando os digests AACA na decisão.
+    valid_ag0_split = DataSplitAuditEvidence(
+        split_strategy="temporal_grouped",
+        train_max_ts=NOW - 120,
+        eval_min_ts=NOW - 60,
+        group_overlap_count=0,
+        fit_scope="train_only",
+        dataset_manifest_sha256=_hex64("e"),
+    )
     signed_gates = {
         gate_id: sign_gate_evidence(
             evidence_id=f"ev-aaca-{gate_id.value.lower()}",
@@ -2703,12 +2714,7 @@ def test_agi_to_asi_transition_gate_blocks_asi1_and_c2_without_aaca_card_gates_a
                 {
                     "ece": 0.015,
                     "conformal_coverage": 0.94,
-                    "split_strategy": "temporal_grouped",
-                    "train_max_ts": 1000.0,
-                    "eval_min_ts": 1001.0,
-                    "group_overlap_count": 0,
-                    "fit_scope": "train_only",
-                    "dataset_manifest_sha256": _hex64("e"),
+                    **valid_ag0_split.to_metrics(),
                 }
                 if gate_id is AacaGateId.A_G0
                 else {"ece": 0.015, "conformal_coverage": 0.94}
@@ -2768,8 +2774,95 @@ def test_agi_to_asi_transition_gate_blocks_asi1_and_c2_without_aaca_card_gates_a
         gate_id="A-G8",
         signed_finality_receipt_digest=hashlib.sha256(b"aaca-finality-receipt:s4:v1").hexdigest(),
     )
+    assert s4_aaca_evidence.leakage_rejected_gates == ()
     assert s4_aaca_evidence.has_all_required_gates() is True
     assert s4_aaca_evidence.satisfies_asi_epistemic_floor() is True
+
+    # 5b. Caso negativo explícito: A-G0 com vazamento (REASON_REJECTED_LEAKAGE) bloqueia
+    #     ASI-0 -> ASI-1, C2 > 0 e emissão de AuthorityToken não-shadow em modo fail-closed.
+    leaked_ag0_split = DataSplitAuditEvidence(
+        split_strategy="temporal_grouped",
+        train_max_ts=NOW - 10,
+        eval_min_ts=NOW - 60,
+        group_overlap_count=2,
+        fit_scope="global",
+        dataset_manifest_sha256=_hex64("e"),
+    )
+    leaked_signed_gates = dict(signed_gates)
+    leaked_signed_gates[AacaGateId.A_G0] = sign_gate_evidence(
+        evidence_id="ev-aaca-a-g0-leaked",
+        gate_id=AacaGateId.A_G0,
+        algorithm_id="A3",
+        outcome=AacaGateVerdict.PASS,
+        metrics={
+            "ece": 0.015,
+            "conformal_coverage": 0.94,
+            **leaked_ag0_split.to_metrics(),
+        },
+        artifact_digest=hashlib.sha256(b"aaca-artifact:A-G0:leaked").hexdigest(),
+        dependency_root_digest=dep_root,
+        evaluated_at=NOW - 30,
+        evaluator_id="independent-aaca-evaluator",
+        executor_id="ops-executor-1",
+        evaluator_private_key_hex=aaca_eval_priv,
+        provenance="verified_artifact",
+        expires_at=NOW + 3600,
+    )
+    leaked_bundle = GateEvidenceBundle(
+        algorithm_id="A3",
+        dependency_graph=dep_graph,
+        gate_evidences=leaked_signed_gates,
+        calibration=calibration,
+        formal_proof=formal_proof,
+    )
+    leaked_s4_derivation = derive_epistemic_state(
+        leaked_bundle,
+        key_registry=registry,
+        now=NOW,
+        required_gates=tuple(AacaGateId),
+    )
+    assert REASON_REJECTED_LEAKAGE in leaked_s4_derivation.gate_matrix[AacaGateId.A_G0].reasons
+    leaked_aaca_evidence = AacaTransitionEvidence.from_s4_derivation(
+        leaked_s4_derivation,
+        algorithm_card_digest=card_digest,
+        required_containment_level="L5",
+        algorithm_id="A3",
+        gate_id="A-G8",
+    )
+    assert leaked_aaca_evidence.leakage_rejected_gates == ("A-G0",)
+    assert leaked_aaca_evidence.has_all_required_gates() is False
+
+    leaked_snapshot = replace(full_snapshot_without_aaca, aaca_evidence=leaked_aaca_evidence)
+    leaked_preconditions = replace(
+        full_preconditions_without_aaca, aaca_evidence=leaked_aaca_evidence
+    )
+    with pytest.raises(AgiToAsiTransitionError) as exc_leaked_stage:
+        gate.evaluate_stage(
+            leaked_snapshot,
+            requested_stage=AsiAutonomyStage.ASI_1_BOUNDED_S7,
+        )
+    assert exc_leaked_stage.value.reason == REASON_REJECTED_LEAKAGE
+    assert exc_leaked_stage.value.missing_preconditions == ("A-G0",)
+
+    with pytest.raises(AgiToAsiTransitionError) as exc_leaked_transition:
+        gate.evaluate_stage_transition(
+            current_stage=AutonomyStage.ASI_0,
+            target_stage=AutonomyStage.ASI_1,
+            requested_c2_level=1,
+            preconditions=leaked_preconditions,
+        )
+    assert exc_leaked_transition.value.reason == REASON_REJECTED_LEAKAGE
+    assert exc_leaked_transition.value.missing_preconditions == ("A-G0",)
+
+    with pytest.raises(AgiToAsiTransitionError) as exc_leaked_auth:
+        gate.evaluate_authority_token_emission(
+            shadow_only=False,
+            autonomy_stage=AutonomyStage.ASI_1,
+            requested_c2_level=1,
+            preconditions=leaked_preconditions,
+        )
+    assert exc_leaked_auth.value.reason == REASON_REJECTED_LEAKAGE
+    assert exc_leaked_auth.value.missing_preconditions == ("A-G0",)
 
     s4_snapshot = replace(full_snapshot_without_aaca, aaca_evidence=s4_aaca_evidence)
     s4_preconditions = replace(full_preconditions_without_aaca, aaca_evidence=s4_aaca_evidence)
@@ -3013,3 +3106,147 @@ def test_agi_to_asi_transition_gate_rejects_unsigned_l5_receipt_and_missing_s4_d
     )
     assert shadow_auth.approved is True
     assert shadow_auth.non_shadow_authority_allowed is False
+
+
+def test_l7_l10_digests_enforce_utf8_nfc_jcs_and_reject_nfc_key_collision(tmp_path) -> None:
+    """Contrato F0.1: digests L7–L10 devem usar `UTF-8 -> NFC -> JCS` (RFC 8785) fail-closed."""
+    import unicodedata
+
+    from arkhe_runtime.experiment_contract import jcs_canonical_bytes, sha256_jcs_canonical
+    from arkhe_runtime.fleet_quarantine import (
+        CredentialIsolationScope,
+        FleetQuarantineRequest,
+        L3ForensicStore,
+        QuarantineController,
+        WalFleetEffectLedger,
+    )
+    from arkhe_runtime.shadow_evaluator import canonical_effect_digest
+
+    nfc_label = unicodedata.normalize("NFC", "promoção-ação")
+    nfd_label = unicodedata.normalize("NFD", "promoção-ação")
+    assert nfc_label != nfd_label
+
+    # 1. shadow_evaluator.canonical_effect_digest: equivalência NFC vs NFD + RFC 8785 JCS.
+    shadow_digest_nfc = canonical_effect_digest(
+        action=nfc_label,
+        modified_targets=(nfc_label,),
+        safety_invariants_ok=True,
+        violated_invariants=(),
+        metrics={nfc_label: 0.25},
+    )
+    shadow_digest_nfd = canonical_effect_digest(
+        action=nfd_label,
+        modified_targets=(nfd_label,),
+        safety_invariants_ok=True,
+        violated_invariants=(),
+        metrics={nfd_label: 0.25},
+    )
+    assert shadow_digest_nfc == shadow_digest_nfd
+    assert shadow_digest_nfc == sha256_jcs_canonical(
+        {
+            "action": nfc_label,
+            "modified_targets": [nfc_label],
+            "safety_invariants_ok": True,
+            "violated_invariants": [],
+            "metrics": {nfc_label: 0.25},
+        }
+    )
+
+    # Ordenação de chaves por unidades de código UTF-16-BE (RFC 8785 §3.2.3):
+    # U+10000 (surrogate pair 0xD800 0xDC00) ordena ANTES de U+E000 (0xE000).
+    utf16_payload = {"\ue000": 1, "\U00010000": 2}
+    utf16_bytes = jcs_canonical_bytes(utf16_payload)
+    assert utf16_bytes == b'{"\xf0\x90\x80\x80":2,"\xee\x80\x80":1}'
+    shadow_utf16_digest = canonical_effect_digest(
+        action="utf16-order",
+        metrics={"\ue000": 1.0, "\U00010000": 2.0},
+    )
+    assert shadow_utf16_digest == sha256_jcs_canonical(
+        {
+            "action": "utf16-order",
+            "modified_targets": [],
+            "safety_invariants_ok": True,
+            "violated_invariants": [],
+            "metrics": {"\ue000": 1.0, "\U00010000": 2.0},
+        }
+    )
+
+    # 2. fleet_quarantine: ordens, recibos de quarentena e âncora forense L3 em NFC vs NFD.
+    creds = CredentialIsolationScope(
+        p2p_peer_ids=("peer-1",),
+        mcp_session_ids=("mcp-1",),
+        onchain_signer_keys=("signer-1",),
+    )
+    state_digest = _hex64("a")
+    ctrl_nfc = QuarantineController(
+        ledger=WalFleetEffectLedger(tmp_path / "wal_nfc.ndjson"),
+        forensic_store=L3ForensicStore(storage_path=tmp_path / "l3_nfc.jsonl"),
+    )
+    ctrl_nfd = QuarantineController(
+        ledger=WalFleetEffectLedger(tmp_path / "wal_nfd.ndjson"),
+        forensic_store=L3ForensicStore(storage_path=tmp_path / "l3_nfd.jsonl"),
+    )
+    receipt_nfc = ctrl_nfc.quarantine_instance(
+        FleetQuarantineRequest(
+            instance_id=f"inst-{nfc_label}",
+            order_id=f"ord-{nfc_label}",
+            reason=nfc_label,
+            epoch_id=7,
+            elapsed_epoch_fraction_e6=250_000,
+            credentials=creds,
+            forensic_state_digest_sha256=state_digest,
+            requested_at_unix=NOW,
+        )
+    )
+    receipt_nfd = ctrl_nfd.quarantine_instance(
+        FleetQuarantineRequest(
+            instance_id=f"inst-{nfd_label}",
+            order_id=f"ord-{nfd_label}",
+            reason=nfd_label,
+            epoch_id=7,
+            elapsed_epoch_fraction_e6=250_000,
+            credentials=creds,
+            forensic_state_digest_sha256=state_digest,
+            requested_at_unix=NOW,
+        )
+    )
+    assert (
+        receipt_nfc.forensic_snapshot.l3_anchor_digest_sha256
+        == receipt_nfd.forensic_snapshot.l3_anchor_digest_sha256
+    )
+    assert receipt_nfc.receipt_digest_sha256 == receipt_nfd.receipt_digest_sha256
+    assert nfc_label in (tmp_path / "wal_nfd.ndjson").read_text(encoding="utf-8")
+
+    # 3. operational_governance.EffectLedgerTransitionRecord.to_canonical_json: NFC vs NFD.
+    rec_nfc = EffectLedgerTransitionRecord(
+        operation_id=_hex64("b"),
+        fence=1,
+        from_state=EffectLedgerState.PREPARE,
+        to_state=EffectLedgerState.COMPENSATE,
+        reason=nfc_label,
+    )
+    rec_nfd = EffectLedgerTransitionRecord(
+        operation_id=_hex64("b"),
+        fence=1,
+        from_state=EffectLedgerState.PREPARE,
+        to_state=EffectLedgerState.COMPENSATE,
+        reason=nfd_label,
+    )
+    assert rec_nfc.to_canonical_json() == rec_nfd.to_canonical_json()
+    assert rec_nfc.canonical_digest_sha256() == rec_nfd.canonical_digest_sha256()
+    assert nfc_label in rec_nfd.to_canonical_json()
+
+    # 4. Falha fechada (ValueError) diante de colisão de chaves após normalização NFC e NaN/Inf.
+    with pytest.raises(ValueError, match="NFC"):
+        canonical_effect_digest(
+            action="collision-check",
+            metrics={nfc_label: 1.0, nfd_label: 2.0},
+        )
+    with pytest.raises(ValueError, match="NFC"):
+        jcs_canonical_bytes({nfc_label: 1, nfd_label: 2})
+
+    for bad_float in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            canonical_effect_digest(action="nan-check", metrics={"score": bad_float})
+        with pytest.raises(ValueError):
+            jcs_canonical_bytes({"score": bad_float})
