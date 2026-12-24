@@ -21,7 +21,7 @@ const { handle } = await import('../lib/http.mjs');
 
 const credentials = JSON.parse(readFileSync(join(dataDir, 'credentials.json')));
 const ownerCred = credentials.find(c => c.email === 'owner@arkhe.local');
-const { user: owner, token } = login(ownerCred.email, ownerCred.password);
+const { user: owner, token } = await login(ownerCred.email, ownerCred.password);
 
 const DOC_COUNT = 500;
 const BODY_SIZE = 50_000;

@@ -1,6 +1,6 @@
 import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { randomBytes, scrypt, scryptSync, timingSafeEqual, createHash } from 'node:crypto';
+import { randomBytes, scrypt, timingSafeEqual, createHash } from 'node:crypto';
 import { promisify } from 'node:util';
 import { local } from './paths.mjs';
 import { cloneAccount, indexOwners, initialRoleHistory, replayAccountLifecycle } from './account-state.mjs';
@@ -158,19 +158,18 @@ function finalizeLoginAttempt({ connection, subject, user, expected }, actual) {
 export function accounts() {
   return [...loadAccountSnapshot().byId.values()].map(cloneAccount);
 }
-export function login(email, password) {
-  const attempt = prepareLoginAttempt(email);
-  const actual = scryptSync(typeof password === 'string' ? password : '', attempt.salt, 64);
-  return finalizeLoginAttempt(attempt, actual);
-}
 /**
- * Autentica credenciais de forma assíncrona fora do event loop (libuv threadpool).
- * Mantém o mesmo contrato de retorno `{ token, user }` e erros `{ status: 401 | 429 }` de `login()`.
+ * Autentica uma conta por e-mail e senha de forma assíncrona fora do event loop (libuv threadpool).
+ *
+ * Contrato assíncrono: retorna uma `Promise` resolvida com `{ token, user }`
+ * ou rejeitada com erro contendo `status` HTTP (`401` para credenciais
+ * inválidas ou conta revogada, `429` para limite de tentativas excedido).
+ *
  * @param {string} email
  * @param {string} password
  * @returns {Promise<{ token: string, user: ReturnType<typeof publicUser> }>}
  */
-export async function loginAsync(email, password) {
+export async function login(email, password) {
   const attempt = prepareLoginAttempt(email);
   const actual = await scryptAsync(typeof password === 'string' ? password : '', attempt.salt, 64);
   return finalizeLoginAttempt(attempt, actual);

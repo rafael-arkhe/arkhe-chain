@@ -230,14 +230,17 @@ fn is_strict_loopback_host(host: &str) -> bool {
 
 /// Valida a URL de egresso HTTP para serviços externos (KMS, TSA, provedores e webhooks governados),
 /// exigindo `https://` ou (quando `allow_loopback_http == true`) `http://` estritamente em loopback,
-/// rejeitando credenciais embutidas (userinfo), endereços link-local/não especificados e endpoints de metadados cloud.
+/// rejeitando credenciais embutidas (userinfo), caracteres de controle/espaços nas bordas,
+/// endereços link-local/não especificados e endpoints de metadados cloud.
 pub fn validate_service_url_with_policy(endpoint: &str, allow_loopback_http: bool) -> Result<()> {
-    let trimmed = endpoint.trim();
-    if trimmed.is_empty() {
-        return Err("external endpoint URL must not be empty".into());
+    if endpoint.is_empty()
+        || endpoint.trim() != endpoint
+        || endpoint.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err("external endpoint URL must not be empty or contain control chars".into());
     }
     let parsed =
-        reqwest::Url::parse(trimmed).map_err(|e| format!("invalid external endpoint URL: {e}"))?;
+        reqwest::Url::parse(endpoint).map_err(|e| format!("invalid external endpoint URL: {e}"))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("external endpoint URL must not embed credentials (userinfo)".into());
     }
@@ -248,6 +251,9 @@ pub fn validate_service_url_with_policy(endpoint: &str, allow_loopback_http: boo
     let host = parsed
         .host_str()
         .ok_or_else(|| "external endpoint URL missing host".to_string())?;
+    if host.trim_end_matches('.').is_empty() {
+        return Err("external endpoint URL missing host".into());
+    }
     if is_forbidden_link_local_or_metadata_host(host) {
         return Err("external endpoint URL targets forbidden link-local or metadata host".into());
     }

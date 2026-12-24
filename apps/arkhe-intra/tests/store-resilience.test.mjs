@@ -4,8 +4,9 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
+import { DatabaseSync } from 'node:sqlite';
 process.env.ARKHE_INTRA_DATA_DIR=mkdtempSync(join(tmpdir(),'arkhe-resilience-'));
-const {db,transaction,readiness}=await import('../lib/store.mjs');
+const {db,transaction,readiness,runSchemaInitOnce}=await import('../lib/store.mjs');
 test('SQLite FK enforcement, rollback, unique constraints and plans match real queries',()=>{
   assert.equal(readiness(),true); assert.equal(db().prepare('PRAGMA foreign_keys').get().foreign_keys,1);
   assert.throws(()=>db().prepare("INSERT INTO credential_requests(id,invitation_id,email,name,role,public_key,salt,password_hash,possession_statement,possession_signature,created_at,status) VALUES('x','missing','e','n','author','k','s','p','s','s','now','pending')").run(),/FOREIGN KEY/);
@@ -47,4 +48,79 @@ test('SQLite contention retries acquisition, executes callback once and fails wi
     await exited;
   }
   db().exec('PRAGMA busy_timeout=5000'); assert.equal(readiness(),true);
+});
+test('runSchemaInitOnce executes once per (connection, key), handles nested keys, errors and transaction rollback',()=>{
+  const connA = new DatabaseSync(':memory:');
+  const connB = new DatabaseSync(':memory:');
+  try {
+    assert.throws(()=>runSchemaInitOnce(null, 'k', ()=>{}), TypeError);
+    assert.throws(()=>runSchemaInitOnce(connA, '', ()=>{}), TypeError);
+    assert.throws(()=>runSchemaInitOnce(connA, 'k', null), TypeError);
+
+    // 1. Segurança sob rollback transacional: não marca quando isTransaction === true
+    let rollbackCalls = 0;
+    connA.exec('BEGIN IMMEDIATE');
+    assert.equal(connA.isTransaction, true);
+    assert.equal(runSchemaInitOnce(connA, 'tx-schema', c=>{
+      rollbackCalls++;
+      c.exec('CREATE TABLE IF NOT EXISTS tx_probe(id INTEGER PRIMARY KEY)');
+    }), true);
+    assert.equal(rollbackCalls, 1);
+    assert.ok(connA.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='tx_probe'").get());
+    connA.exec('ROLLBACK');
+    assert.equal(connA.isTransaction, false);
+    assert.equal(connA.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='tx_probe'").get(), undefined);
+
+    // Após o rollback, a próxima chamada fora de transação precisa reexecutar e então marcar
+    assert.equal(runSchemaInitOnce(connA, 'tx-schema', c=>{
+      rollbackCalls++;
+      c.exec('CREATE TABLE IF NOT EXISTS tx_probe(id INTEGER PRIMARY KEY)');
+    }), true);
+    assert.equal(rollbackCalls, 2);
+    assert.ok(connA.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='tx_probe'").get());
+
+    // Chamadas subsequentes para o mesmo (connA, 'tx-schema') são ignoradas, inclusive dentro de transação
+    assert.equal(runSchemaInitOnce(connA, 'tx-schema', ()=>{ rollbackCalls++; }), false);
+    connA.exec('BEGIN IMMEDIATE');
+    assert.equal(runSchemaInitOnce(connA, 'tx-schema', ()=>{ rollbackCalls++; }), false);
+    connA.exec('ROLLBACK');
+    assert.equal(rollbackCalls, 2);
+
+    // 2. Isolamento entre chaves distintas na mesma conexão e mesma chave em outra conexão
+    let otherKeyCalls = 0;
+    assert.equal(runSchemaInitOnce(connA, 'other-schema', ()=>{ otherKeyCalls++; }), true);
+    assert.equal(runSchemaInitOnce(connA, 'other-schema', ()=>{ otherKeyCalls++; }), false);
+    assert.equal(otherKeyCalls, 1);
+
+    let connBCalls = 0;
+    assert.equal(runSchemaInitOnce(connB, 'tx-schema', ()=>{ connBCalls++; }), true);
+    assert.equal(runSchemaInitOnce(connB, 'tx-schema', ()=>{ connBCalls++; }), false);
+    assert.equal(connBCalls, 1);
+
+    // 3. Falha durante fn não marca a chave, permitindo retentativa
+    let flakyCalls = 0;
+    assert.throws(()=>runSchemaInitOnce(connA, 'flaky-schema', ()=>{
+      flakyCalls++;
+      throw new Error('ddl-failure');
+    }), /ddl-failure/);
+    assert.equal(flakyCalls, 1);
+    assert.equal(runSchemaInitOnce(connA, 'flaky-schema', ()=>{ flakyCalls++; }), true);
+    assert.equal(runSchemaInitOnce(connA, 'flaky-schema', ()=>{ flakyCalls++; }), false);
+    assert.equal(flakyCalls, 2);
+
+    // 4. Chamadas aninhadas com chaves distintas preservam ambas as marcas
+    let outerCalls = 0;
+    let innerCalls = 0;
+    assert.equal(runSchemaInitOnce(connB, 'outer-schema', c=>{
+      outerCalls++;
+      assert.equal(runSchemaInitOnce(c, 'inner-schema', ()=>{ innerCalls++; }), true);
+    }), true);
+    assert.equal(runSchemaInitOnce(connB, 'outer-schema', ()=>{ outerCalls++; }), false);
+    assert.equal(runSchemaInitOnce(connB, 'inner-schema', ()=>{ innerCalls++; }), false);
+    assert.equal(outerCalls, 1);
+    assert.equal(innerCalls, 1);
+  } finally {
+    connA.close();
+    connB.close();
+  }
 });

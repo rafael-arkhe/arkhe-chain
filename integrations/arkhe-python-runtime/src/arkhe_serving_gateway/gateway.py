@@ -38,6 +38,7 @@ from .contracts import (
     METRIC_GATEWAY_TENANT_TOKENS_TOTAL,
     METRIC_SERVING_EGRESS_DLP_BLOCKS_TOTAL,
     PROBLEM_JSON_CONTENT_TYPE,
+    AsyncClosableProtocol,
     AsyncInferenceJobRequest,
     AsyncJobEnqueueResponse,
     AsyncJobQueueProtocol,
@@ -814,13 +815,21 @@ class GatewayConfig:
             raise ValueError("FAIL_CLOSED: max_async_jobs_per_tenant deve ser >= 1.")
         if self.upstream_max_connections < 1:
             raise ValueError("FAIL_CLOSED: upstream_max_connections deve ser >= 1.")
-        if self.upstream_max_keepalive_connections < 1:
-            raise ValueError("FAIL_CLOSED: upstream_max_keepalive_connections deve ser >= 1.")
+        if (
+            self.upstream_max_keepalive_connections < 1
+            or self.upstream_max_keepalive_connections > self.upstream_max_connections
+        ):
+            raise ValueError(
+                "FAIL_CLOSED: upstream_max_keepalive_connections deve estar entre 1 e "
+                "upstream_max_connections."
+            )
         if (
             not math.isfinite(self.upstream_keepalive_expiry_seconds)
-            or self.upstream_keepalive_expiry_seconds <= 0
+            or self.upstream_keepalive_expiry_seconds <= 0.0
         ):
-            raise ValueError("FAIL_CLOSED: upstream_keepalive_expiry_seconds deve ser > 0.")
+            raise ValueError(
+                "FAIL_CLOSED: upstream_keepalive_expiry_seconds deve ser finito e > 0."
+            )
         if not self.allow_insecure_unauthenticated and not (
             self.api_bearer_token and self.api_bearer_token.strip()
         ):
@@ -841,6 +850,23 @@ class GatewayConfig:
             max_async_jobs_per_tenant=self.max_async_jobs_per_tenant,
             v0_formal_anchor_verified=self.v0_formal_anchor_verified,
         )
+
+    def to_httpx_limits(self) -> httpx.Limits:
+        """Retorna limites de pool HTTP (keep-alive e conexões simultâneas) para clientes upstream."""
+        return httpx.Limits(
+            max_connections=self.upstream_max_connections,
+            max_keepalive_connections=self.upstream_max_keepalive_connections,
+            keepalive_expiry=self.upstream_keepalive_expiry_seconds,
+        )
+
+
+def _default_httpx_limits() -> httpx.Limits:
+    """Limites padrão de pool HTTP (keep-alive e conexões simultâneas) para clientes upstream."""
+    return httpx.Limits(
+        max_connections=100,
+        max_keepalive_connections=20,
+        keepalive_expiry=30.0,
+    )
 
 
 def _format_sse(event: StreamEvent) -> str:
@@ -1129,22 +1155,6 @@ def _seal_vision_result(
     return record_digest, record_digest, "blake3-domain-v1"
 
 
-def _acquire_upstream_http_client(
-    explicit_client: httpx.AsyncClient | None,
-    client_provider: Callable[[], httpx.AsyncClient | None] | None,
-    *,
-    timeout_seconds: float,
-) -> tuple[httpx.AsyncClient, bool]:
-    """Resolve o cliente HTTP compartilhado ou cria cliente efêmero apenas para uso unitário isolado."""
-    if explicit_client is not None:
-        return explicit_client, False
-    if client_provider is not None:
-        shared = client_provider()
-        if shared is not None and not shared.is_closed:
-            return shared, False
-    return httpx.AsyncClient(timeout=timeout_seconds, follow_redirects=False), True
-
-
 class ArkheAskCitationVerifier:
     """Verificador de citações fail-closed que delega ao serviço HTTP `arkhe-ask`."""
 
@@ -1156,16 +1166,51 @@ class ArkheAskCitationVerifier:
         client_provider: Callable[[], httpx.AsyncClient | None] | None = None,
         timeout_seconds: float = 10.0,
         algorithm_card_digest: str | None = None,
+        limits: httpx.Limits | None = None,
     ) -> None:
         self._base_url = validate_upstream_url(base_url, field_name="arkhe_ask_url")
         self._client = client
+        self._owns_client = client is None
         self._client_provider = client_provider
         self._timeout_seconds = timeout_seconds
+        self._limits = limits or _default_httpx_limits()
         self._algorithm_card_digest = (
             _validate_sha256_hex(algorithm_card_digest, "algorithm_card_digest")
             if algorithm_card_digest is not None
             else None
         )
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._client is not None:
+            return self._client
+        if self._client_provider is not None:
+            shared = self._client_provider()
+            if shared is not None and not shared.is_closed:
+                return shared
+        self._client = httpx.AsyncClient(
+            timeout=self._timeout_seconds,
+            limits=self._limits,
+            follow_redirects=False,
+        )
+        return self._client
+
+    async def aclose(self) -> None:
+        """Fecha o `httpx.AsyncClient` criado lazily por esta instância."""
+        if self._owns_client and self._client is not None:
+            client = self._client
+            self._client = None
+            await client.aclose()
+
+    async def __aenter__(self) -> ArkheAskCitationVerifier:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: Any,
+    ) -> None:
+        await self.aclose()
 
     async def verify(
         self,
@@ -1185,11 +1230,7 @@ class ArkheAskCitationVerifier:
         }
         headers = inject_current_traceparent_headers({"X-Tenant-Id": tenant_id})
 
-        client, close_client = _acquire_upstream_http_client(
-            self._client,
-            self._client_provider,
-            timeout_seconds=self._timeout_seconds,
-        )
+        client = self._get_client()
         try:
             response = await client.post(
                 url,
@@ -1202,9 +1243,6 @@ class ArkheAskCitationVerifier:
                 "arkhe_ask_unavailable",
                 "Falha ao consultar o gate de citações arkhe-ask.",
             ) from exc
-        finally:
-            if close_client:
-                await client.aclose()
 
         if response.status_code == 200:
             try:
@@ -1459,11 +1497,48 @@ class UpstreamInferenceProxy:
         ollama_base_url: str,
         client: httpx.AsyncClient | None = None,
         client_provider: Callable[[], httpx.AsyncClient | None] | None = None,
+        timeout_seconds: float = 30.0,
+        limits: httpx.Limits | None = None,
     ) -> None:
         self._vllm_base_url = validate_upstream_url(vllm_base_url, field_name="vllm_base_url")
         self._ollama_base_url = validate_upstream_url(ollama_base_url, field_name="ollama_base_url")
         self._client = client
+        self._owns_client = client is None
         self._client_provider = client_provider
+        self._timeout_seconds = timeout_seconds
+        self._limits = limits or _default_httpx_limits()
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._client is not None:
+            return self._client
+        if self._client_provider is not None:
+            shared = self._client_provider()
+            if shared is not None and not shared.is_closed:
+                return shared
+        self._client = httpx.AsyncClient(
+            timeout=self._timeout_seconds,
+            limits=self._limits,
+            follow_redirects=False,
+        )
+        return self._client
+
+    async def aclose(self) -> None:
+        """Fecha o `httpx.AsyncClient` criado lazily por esta instância."""
+        if self._owns_client and self._client is not None:
+            client = self._client
+            self._client = None
+            await client.aclose()
+
+    async def __aenter__(self) -> UpstreamInferenceProxy:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: Any,
+    ) -> None:
+        await self.aclose()
 
     @asynccontextmanager
     async def open_token_stream(
@@ -1471,16 +1546,9 @@ class UpstreamInferenceProxy:
         request: ServingStreamRequest,
     ) -> AsyncIterator[AsyncIterator[str]]:
         """Abre a conexão upstream antes do streaming para falhar com HTTP 503 imediatamente."""
-        client, close_client = _acquire_upstream_http_client(
-            self._client,
-            self._client_provider,
-            timeout_seconds=request.timeout_seconds,
-        )
+        client = self._get_client()
         stack = AsyncExitStack()
         try:
-            if close_client:
-                await stack.enter_async_context(client)
-
             if request.backend is ServingBackend.VLLM:
                 url = f"{self._vllm_base_url}/v1/chat/completions"
                 payload: dict[str, Any] = {
@@ -1595,85 +1663,77 @@ class UpstreamInferenceProxy:
         image_sha256: str,
     ) -> tuple[str, list[GroundedRegion]]:
         """Invoca backend VLM/OCR (vLLM ou Ollama vision) e ancora regiões ao `image_sha256`."""
-        client, close_client = _acquire_upstream_http_client(
-            self._client,
-            self._client_provider,
-            timeout_seconds=request.timeout_seconds,
-        )
-        try:
-            if request.backend is ServingBackend.VLLM:
-                url = f"{self._vllm_base_url}/v1/chat/completions"
-                payload: dict[str, Any] = {
-                    "model": request.model,
-                    "messages": [
-                        {
-                            "role": "user",
-                            "content": [
-                                {"type": "text", "text": request.prompt},
-                                {
-                                    "type": "image_url",
-                                    "image_url": {
-                                        "url": f"data:{request.mime_type};base64,{image_base64}"
-                                    },
+        client = self._get_client()
+        if request.backend is ServingBackend.VLLM:
+            url = f"{self._vllm_base_url}/v1/chat/completions"
+            payload: dict[str, Any] = {
+                "model": request.model,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": request.prompt},
+                            {
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": f"data:{request.mime_type};base64,{image_base64}"
                                 },
-                            ],
-                        }
-                    ],
-                    "stream": False,
-                    "max_tokens": request.max_tokens,
+                            },
+                        ],
+                    }
+                ],
+                "stream": False,
+                "max_tokens": request.max_tokens,
+                "temperature": request.temperature,
+            }
+        else:
+            url = f"{self._ollama_base_url}/api/chat"
+            payload = {
+                "model": request.model,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": request.prompt,
+                        "images": [image_base64],
+                    }
+                ],
+                "stream": False,
+                "options": {
+                    "num_predict": request.max_tokens,
                     "temperature": request.temperature,
-                }
-            else:
-                url = f"{self._ollama_base_url}/api/chat"
-                payload = {
-                    "model": request.model,
-                    "messages": [
-                        {
-                            "role": "user",
-                            "content": request.prompt,
-                            "images": [image_base64],
-                        }
-                    ],
-                    "stream": False,
-                    "options": {
-                        "num_predict": request.max_tokens,
-                        "temperature": request.temperature,
-                    },
-                }
+                },
+            }
 
-            upstream_headers = inject_current_traceparent_headers({})
-            try:
-                response = await client.post(
-                    url,
-                    json=payload,
-                    headers=upstream_headers or None,
-                    timeout=request.timeout_seconds,
-                )
-            except (httpx.HTTPError, TimeoutError) as exc:
-                raise UpstreamServingError(
-                    f"{request.backend.value}_vision_unavailable",
-                    f"Runtime VLM/OCR {request.backend.value} indisponível: {exc}",
-                ) from exc
+        upstream_headers = inject_current_traceparent_headers({})
+        try:
+            response = await client.post(
+                url,
+                json=payload,
+                headers=upstream_headers or None,
+                timeout=request.timeout_seconds,
+            )
+        except (httpx.HTTPError, TimeoutError) as exc:
+            raise UpstreamServingError(
+                f"{request.backend.value}_vision_unavailable",
+                f"Runtime VLM/OCR {request.backend.value} indisponível: {exc}",
+            ) from exc
 
-            if response.status_code != 200:
-                raise UpstreamServingError(
-                    f"{request.backend.value}_vision_upstream_error",
-                    f"Runtime VLM/OCR {request.backend.value} retornou HTTP {response.status_code}.",
-                )
+        if response.status_code != 200:
+            raise UpstreamServingError(
+                f"{request.backend.value}_vision_upstream_error",
+                f"Runtime VLM/OCR {request.backend.value} retornou HTTP {response.status_code}.",
+            )
 
-            try:
-                body = response.json()
-            except ValueError as exc:
-                raise UpstreamServingError(
-                    f"{request.backend.value}_vision_malformed_response",
-                    f"Resposta JSON malformada do backend VLM/OCR: {exc}",
-                ) from exc
+        try:
+            body = response.json()
+        except ValueError as exc:
+            raise UpstreamServingError(
+                f"{request.backend.value}_vision_malformed_response",
+                f"Resposta JSON malformada do backend VLM/OCR: {exc}",
+            ) from exc
 
-            content = self._extract_vision_message_content(request.backend, body)
-            return self._parse_grounded_regions(content, image_sha256=image_sha256)
-        finally:
-            if close_client:
-                await client.aclose()
+        content = self._extract_vision_message_content(request.backend, body)
+        return self._parse_grounded_regions(content, image_sha256=image_sha256)
 
     @staticmethod
     def _extract_vision_message_content(backend: ServingBackend, body: Any) -> str:
@@ -2063,6 +2123,17 @@ class RedisJobQueue:
             if inspect.isawaitable(result):
                 await result
 
+    async def __aenter__(self) -> RedisJobQueue:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: Any,
+    ) -> None:
+        await self.aclose()
+
 
 class WhisperStreamingSttAdapter:
     """Adaptador STT em streaming compatível com servidor Whisper HTTP local (fail-closed 503)."""
@@ -2075,14 +2146,49 @@ class WhisperStreamingSttAdapter:
         client_provider: Callable[[], httpx.AsyncClient | None] | None = None,
         timeout_seconds: float = 15.0,
         transcribe_fn: Callable[[bytes, str, str, int], str] | None = None,
+        limits: httpx.Limits | None = None,
     ) -> None:
         self._base_url = (
             validate_upstream_url(base_url, field_name="whisper_base_url") if base_url else None
         )
         self._client = client
+        self._owns_client = client is None
         self._client_provider = client_provider
         self._timeout_seconds = timeout_seconds
         self._transcribe_fn = transcribe_fn
+        self._limits = limits or _default_httpx_limits()
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._client is not None:
+            return self._client
+        if self._client_provider is not None:
+            shared = self._client_provider()
+            if shared is not None and not shared.is_closed:
+                return shared
+        self._client = httpx.AsyncClient(
+            timeout=self._timeout_seconds,
+            limits=self._limits,
+            follow_redirects=False,
+        )
+        return self._client
+
+    async def aclose(self) -> None:
+        """Fecha o `httpx.AsyncClient` criado lazily por esta instância."""
+        if self._owns_client and self._client is not None:
+            client = self._client
+            self._client = None
+            await client.aclose()
+
+    async def __aenter__(self) -> WhisperStreamingSttAdapter:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: Any,
+    ) -> None:
+        await self.aclose()
 
     async def stream_transcribe(
         self,
@@ -2099,61 +2205,54 @@ class WhisperStreamingSttAdapter:
             )
 
         emitted_any = False
-        if self._base_url is not None:
-            client, close_client = _acquire_upstream_http_client(
-                self._client,
-                self._client_provider,
-                timeout_seconds=self._timeout_seconds,
-            )
-        else:
-            client, close_client = None, False
-        try:
-            async for raw_chunk in audio_chunks:
-                if not raw_chunk:
-                    continue
-                if self._transcribe_fn is not None:
-                    text = self._transcribe_fn(raw_chunk, mime_type, language, sample_rate_hz)
-                else:
-                    assert client is not None and self._base_url is not None
-                    try:
-                        resp = await client.post(
-                            f"{self._base_url}/v1/audio/transcriptions",
-                            content=raw_chunk,
-                            headers=inject_current_traceparent_headers(
-                                {
-                                    "Content-Type": mime_type,
-                                    "X-Arkhe-Language": language,
-                                    "X-Arkhe-Sample-Rate": str(sample_rate_hz),
-                                }
-                            ),
-                            timeout=self._timeout_seconds,
-                        )
-                    except (httpx.HTTPError, TimeoutError) as exc:
-                        raise UpstreamServingError(
-                            "stt_unavailable",
-                            "Serviço STT Whisper indisponível.",
-                        ) from exc
-                    if resp.status_code != 200:
-                        raise UpstreamServingError(
-                            "stt_upstream_error",
-                            f"Serviço STT Whisper retornou HTTP {resp.status_code}.",
-                        )
-                    try:
-                        body = resp.json()
-                        text = str(body.get("text", ""))
-                    except ValueError as exc:
-                        raise UpstreamServingError(
-                            "stt_malformed_response",
-                            "Resposta malformada do serviço STT Whisper.",
-                        ) from exc
-                if text:
-                    emitted_any = True
-                    yield TranscriptChunk(text=text, is_final=False)
-            if emitted_any:
-                yield TranscriptChunk(text="", is_final=True)
-        finally:
-            if close_client and client is not None:
-                await client.aclose()
+        client = (
+            self._get_client()
+            if (self._transcribe_fn is None and self._base_url is not None)
+            else None
+        )
+        async for raw_chunk in audio_chunks:
+            if not raw_chunk:
+                continue
+            if self._transcribe_fn is not None:
+                text = self._transcribe_fn(raw_chunk, mime_type, language, sample_rate_hz)
+            else:
+                assert client is not None and self._base_url is not None
+                try:
+                    resp = await client.post(
+                        f"{self._base_url}/v1/audio/transcriptions",
+                        content=raw_chunk,
+                        headers=inject_current_traceparent_headers(
+                            {
+                                "Content-Type": mime_type,
+                                "X-Arkhe-Language": language,
+                                "X-Arkhe-Sample-Rate": str(sample_rate_hz),
+                            }
+                        ),
+                        timeout=self._timeout_seconds,
+                    )
+                except (httpx.HTTPError, TimeoutError) as exc:
+                    raise UpstreamServingError(
+                        "stt_unavailable",
+                        "Serviço STT Whisper indisponível.",
+                    ) from exc
+                if resp.status_code != 200:
+                    raise UpstreamServingError(
+                        "stt_upstream_error",
+                        f"Serviço STT Whisper retornou HTTP {resp.status_code}.",
+                    )
+                try:
+                    body = resp.json()
+                    text = str(body.get("text", ""))
+                except ValueError as exc:
+                    raise UpstreamServingError(
+                        "stt_malformed_response",
+                        "Resposta malformada do serviço STT Whisper.",
+                    ) from exc
+            if text:
+                emitted_any = True
+                yield TranscriptChunk(text=text, is_final=False)
+        if emitted_any:
+            yield TranscriptChunk(text="", is_final=True)
 
 
 class TtsAntiDeepfakeGate:
@@ -2589,16 +2688,51 @@ class PiperStreamingTtsAdapter:
         synthesize_fn: Callable[[str, str, str], bytes] | None = None,
         voice_policy: TtsVoicePolicy | None = None,
         tts_gate: TtsAntiDeepfakeGate | None = None,
+        limits: httpx.Limits | None = None,
     ) -> None:
         self._base_url = (
             validate_upstream_url(base_url, field_name="piper_base_url") if base_url else None
         )
         self._client = client
+        self._owns_client = client is None
         self._client_provider = client_provider
         self._timeout_seconds = timeout_seconds
         self._mime_type = mime_type
         self._synthesize_fn = synthesize_fn
         self._tts_gate = tts_gate or TtsAntiDeepfakeGate(voice_policy)
+        self._limits = limits or _default_httpx_limits()
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._client is not None:
+            return self._client
+        if self._client_provider is not None:
+            shared = self._client_provider()
+            if shared is not None and not shared.is_closed:
+                return shared
+        self._client = httpx.AsyncClient(
+            timeout=self._timeout_seconds,
+            limits=self._limits,
+            follow_redirects=False,
+        )
+        return self._client
+
+    async def aclose(self) -> None:
+        """Fecha o `httpx.AsyncClient` criado lazily por esta instância."""
+        if self._owns_client and self._client is not None:
+            client = self._client
+            self._client = None
+            await client.aclose()
+
+    async def __aenter__(self) -> PiperStreamingTtsAdapter:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: Any,
+    ) -> None:
+        await self.aclose()
 
     async def stream_synthesize(
         self,
@@ -2636,64 +2770,57 @@ class PiperStreamingTtsAdapter:
         )
 
         chunk_index = 0
-        if self._base_url is not None:
-            client, close_client = _acquire_upstream_http_client(
-                self._client,
-                self._client_provider,
-                timeout_seconds=self._timeout_seconds,
-            )
-        else:
-            client, close_client = None, False
-        try:
-            async for delta in text_deltas:
-                if not delta or not delta.strip():
-                    continue
-                if self._synthesize_fn is not None:
-                    audio_bytes = self._synthesize_fn(delta, voice, language)
-                else:
-                    assert client is not None and self._base_url is not None
-                    try:
-                        resp = await client.post(
-                            f"{self._base_url}/v1/audio/speech",
-                            json={
-                                "input": delta,
-                                "voice": voice,
-                                "language": language,
-                                "response_format": "pcm",
-                            },
-                            headers=inject_current_traceparent_headers({}) or None,
-                            timeout=self._timeout_seconds,
-                        )
-                    except (httpx.HTTPError, TimeoutError) as exc:
-                        raise UpstreamServingError(
-                            "tts_unavailable",
-                            "Serviço TTS Piper indisponível.",
-                        ) from exc
-                    if resp.status_code != 200:
-                        raise UpstreamServingError(
-                            "tts_upstream_error",
-                            f"Serviço TTS Piper retornou HTTP {resp.status_code}.",
-                        )
-                    audio_bytes = resp.content
-                if audio_bytes:
-                    provenance_tag = self._tts_gate.tag_synthetic_audio(
-                        audio_bytes=audio_bytes,
-                        voice=voice,
-                        consent_scope=consent_scope,
-                        receipt_header=consumed_receipt,
+        client = (
+            self._get_client()
+            if (self._synthesize_fn is None and self._base_url is not None)
+            else None
+        )
+        async for delta in text_deltas:
+            if not delta or not delta.strip():
+                continue
+            if self._synthesize_fn is not None:
+                audio_bytes = self._synthesize_fn(delta, voice, language)
+            else:
+                assert client is not None and self._base_url is not None
+                try:
+                    resp = await client.post(
+                        f"{self._base_url}/v1/audio/speech",
+                        json={
+                            "input": delta,
+                            "voice": voice,
+                            "language": language,
+                            "response_format": "pcm",
+                        },
+                        headers=inject_current_traceparent_headers({}) or None,
+                        timeout=self._timeout_seconds,
                     )
-                    yield TtsAudioChunk(
-                        audio_bytes=audio_bytes,
-                        mime_type=self._mime_type,
-                        chunk_index=chunk_index,
-                        is_final=False,
-                        synthetic_provenance=provenance_tag,
-                        receipt_header=consumed_receipt,
+                except (httpx.HTTPError, TimeoutError) as exc:
+                    raise UpstreamServingError(
+                        "tts_unavailable",
+                        "Serviço TTS Piper indisponível.",
+                    ) from exc
+                if resp.status_code != 200:
+                    raise UpstreamServingError(
+                        "tts_upstream_error",
+                        f"Serviço TTS Piper retornou HTTP {resp.status_code}.",
                     )
-                    chunk_index += 1
-        finally:
-            if close_client and client is not None:
-                await client.aclose()
+                audio_bytes = resp.content
+            if audio_bytes:
+                provenance_tag = self._tts_gate.tag_synthetic_audio(
+                    audio_bytes=audio_bytes,
+                    voice=voice,
+                    consent_scope=consent_scope,
+                    receipt_header=consumed_receipt,
+                )
+                yield TtsAudioChunk(
+                    audio_bytes=audio_bytes,
+                    mime_type=self._mime_type,
+                    chunk_index=chunk_index,
+                    is_final=False,
+                    synthetic_provenance=provenance_tag,
+                    receipt_header=consumed_receipt,
+                )
+                chunk_index += 1
 
 
 @dataclass
@@ -3557,6 +3684,7 @@ def create_serving_gateway_app(
 ) -> FastAPI:
     """Cria a aplicação FastAPI do gateway de serving com SSE, WebSocket e fila assíncrona."""
     cfg = config or GatewayConfig()
+    upstream_limits = cfg.to_httpx_limits()
     shared_client_ref: list[httpx.AsyncClient | None] = [upstream_client]
 
     def _get_shared_upstream_client() -> httpx.AsyncClient | None:
@@ -3567,6 +3695,8 @@ def create_serving_gateway_app(
         ollama_base_url=cfg.ollama_base_url,
         client=upstream_client,
         client_provider=_get_shared_upstream_client,
+        timeout_seconds=cfg.default_timeout_seconds,
+        limits=upstream_limits,
     )
     if verifier is not None:
         active_verifier: CitationVerifierProtocol = verifier
@@ -3581,6 +3711,7 @@ def create_serving_gateway_app(
             client_provider=_get_shared_upstream_client,
             timeout_seconds=cfg.default_timeout_seconds,
             algorithm_card_digest=cfg.algorithm_card_digest,
+            limits=upstream_limits,
         )
 
     def _derive_verified_proof(
@@ -3621,6 +3752,7 @@ def create_serving_gateway_app(
             client=upstream_client,
             client_provider=_get_shared_upstream_client,
             timeout_seconds=cfg.default_timeout_seconds,
+            limits=upstream_limits,
         )
     )
     tts_gate = TtsAntiDeepfakeGate(cfg.tts_voice_policy)
@@ -3633,6 +3765,7 @@ def create_serving_gateway_app(
             client_provider=_get_shared_upstream_client,
             timeout_seconds=cfg.default_timeout_seconds,
             tts_gate=tts_gate,
+            limits=upstream_limits,
         )
     )
 
@@ -3648,40 +3781,38 @@ def create_serving_gateway_app(
         if owns_http_client:
             active_http_client = httpx.AsyncClient(
                 timeout=cfg.default_timeout_seconds,
-                limits=httpx.Limits(
-                    max_connections=cfg.upstream_max_connections,
-                    max_keepalive_connections=cfg.upstream_max_keepalive_connections,
-                    keepalive_expiry=cfg.upstream_keepalive_expiry_seconds,
-                ),
+                limits=upstream_limits,
                 follow_redirects=False,
             )
         else:
             active_http_client = upstream_client
         shared_client_ref[0] = active_http_client
         fastapi_app.state.shared_upstream_client = active_http_client
-        try:
-            yield
-        finally:
-            pending_tasks = list(background_tasks)
-            for task in pending_tasks:
-                if not task.done():
-                    task.cancel()
-            if pending_tasks:
-                await asyncio.gather(*pending_tasks, return_exceptions=True)
-            background_tasks.clear()
-            started_job_ids.clear()
 
-            queue_aclose = getattr(active_queue, "aclose", None)
-            if callable(queue_aclose):
-                with suppress(Exception):
-                    close_result = queue_aclose()
-                    if inspect.isawaitable(close_result):
-                        await close_result
-
+        async def _close_shared_http_client() -> None:
             if owns_http_client and active_http_client is not None:
                 with suppress(Exception):
                     await active_http_client.aclose()
                 shared_client_ref[0] = None
+
+        async with AsyncExitStack() as stack:
+            stack.push_async_callback(_close_shared_http_client)
+            for resource in (proxy, active_verifier, active_queue, active_stt, active_tts):
+                if hasattr(resource, "__aenter__") and hasattr(resource, "__aexit__"):
+                    await stack.enter_async_context(resource)
+                elif isinstance(resource, AsyncClosableProtocol):
+                    stack.push_async_callback(resource.aclose)
+            try:
+                yield
+            finally:
+                pending_tasks = list(background_tasks)
+                for task in pending_tasks:
+                    if not task.done():
+                        task.cancel()
+                if pending_tasks:
+                    await asyncio.gather(*pending_tasks, return_exceptions=True)
+                background_tasks.clear()
+                started_job_ids.clear()
 
     app = FastAPI(
         title="Arkhe FastAPI Serving Gateway",
@@ -3697,8 +3828,13 @@ def create_serving_gateway_app(
     app.state.quota_guard = quota_guard
     app.state.tts_gate = tts_gate
     app.state.shared_upstream_client = upstream_client
-    app.state.started_job_ids = started_job_ids
+    app.state.upstream_proxy = proxy
+    app.state.citation_verifier = active_verifier
+    app.state.job_queue = active_queue
+    app.state.stt_adapter = active_stt
+    app.state.tts_adapter = active_tts
     app.state.background_tasks = background_tasks
+    app.state.started_job_ids = started_job_ids
     app.add_middleware(_ObservabilityMiddleware, metrics=metrics)
 
     _http_status_error_codes: dict[int, str] = {
@@ -3878,61 +4014,63 @@ def create_serving_gateway_app(
         req: ServingStreamRequest,
         reservation_id: str | None = None,
     ) -> None:
+        answer = ""
+        interrupted = False
+        refund_all = False
+        record: AsyncJobRecord | None = None
         try:
             record = await active_queue.get(job_id)
             if record is None:
-                quota_guard.settle(reservation_id, refund_all=True)
+                refund_all = True
                 return
             await active_queue.update(record.model_copy(update={"status": JobStatus.RUNNING}))
-            answer = ""
-            interrupted = False
-            try:
-                tokens: list[str] = []
-                collected_bytes = 0
-                async with proxy.open_token_stream(req) as stream:
-                    async for token in stream:
-                        token_bytes = len(token.encode("utf-8"))
-                        if collected_bytes + token_bytes > cfg.max_stream_bytes:
-                            raise ServingGatewayError(
-                                error_code="stream_size_limit_exceeded",
-                                detail="Volume acumulado do stream excede o limite configurado.",
-                                http_status=413,
-                            )
-                        collected_bytes += token_bytes
-                        tokens.append(token)
-                answer = "".join(tokens)
-                result = await active_verifier.verify(
-                    tenant_id=req.tenant_id,
-                    query=req.effective_query(),
-                    answer=answer,
-                    evidence=req.evidence,
-                    claims=req.claims,
+            tokens: list[str] = []
+            collected_bytes = 0
+            async with proxy.open_token_stream(req) as stream:
+                async for token in stream:
+                    token_bytes = len(token.encode("utf-8"))
+                    if collected_bytes + token_bytes > cfg.max_stream_bytes:
+                        raise ServingGatewayError(
+                            error_code="stream_size_limit_exceeded",
+                            detail="Volume acumulado do stream excede o limite configurado.",
+                            http_status=413,
+                        )
+                    collected_bytes += token_bytes
+                    tokens.append(token)
+            answer = "".join(tokens)
+            result = await active_verifier.verify(
+                tenant_id=req.tenant_id,
+                query=req.effective_query(),
+                answer=answer,
+                evidence=req.evidence,
+                claims=req.claims,
+            )
+            if result.verified and result.citation_proof is not None:
+                await active_queue.update(
+                    record.model_copy(
+                        update={
+                            "status": JobStatus.COMPLETED,
+                            "answer": answer,
+                            "citation_proof": result.citation_proof,
+                        }
+                    )
                 )
-                if result.verified and result.citation_proof is not None:
-                    await active_queue.update(
-                        record.model_copy(
-                            update={
-                                "status": JobStatus.COMPLETED,
-                                "answer": answer,
-                                "citation_proof": result.citation_proof,
-                            }
-                        )
+            else:
+                await active_queue.update(
+                    record.model_copy(
+                        update={
+                            "status": JobStatus.REJECTED,
+                            "error_code": result.error_code or "unsupported_claim",
+                            "detail": result.detail or "Recusado pelo gate de citações.",
+                        }
                     )
-                else:
-                    await active_queue.update(
-                        record.model_copy(
-                            update={
-                                "status": JobStatus.REJECTED,
-                                "error_code": result.error_code or "unsupported_claim",
-                                "detail": result.detail or "Recusado pelo gate de citações.",
-                            }
-                        )
-                    )
-            except asyncio.CancelledError:
-                interrupted = True
-                raise
-            except Exception as exc:
-                interrupted = True
+                )
+        except asyncio.CancelledError:
+            interrupted = True
+            raise
+        except Exception as exc:
+            interrupted = True
+            if record is not None:
                 error_detail = (
                     exc.detail
                     if isinstance(exc, ServingGatewayError)
@@ -3947,10 +4085,12 @@ def create_serving_gateway_app(
                         }
                     )
                 )
-            finally:
-                quota_guard.settle(reservation_id, answer, interrupted=interrupted)
         finally:
             started_job_ids.discard(job_id)
+            if refund_all:
+                quota_guard.settle(reservation_id, refund_all=True)
+            else:
+                quota_guard.settle(reservation_id, answer, interrupted=interrupted)
 
     @app.get("/metrics", response_class=PlainTextResponse)
     async def prometheus_metrics() -> PlainTextResponse:
@@ -5198,7 +5338,7 @@ def create_serving_gateway_app(
         )
 
         if run_background_worker and isinstance(active_queue, InMemoryJobQueue):
-            if record.job_id in started_job_ids or record.status is not JobStatus.QUEUED:
+            if record.status is not JobStatus.QUEUED or record.job_id in started_job_ids:
                 quota_guard.settle(reservation_id, refund_all=True)
             else:
                 started_job_ids.add(record.job_id)
