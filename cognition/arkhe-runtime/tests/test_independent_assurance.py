@@ -4797,8 +4797,10 @@ def test_pretraining_promotion_gate_blocks_s5_failure_without_out_of_class_and_m
     from arkhe_runtime.model_artifact_manifest import (
         AiArtifactPin,
         AibomDocument,
+        ExpressivityClass,
         ModelArtifactManifest,
         ModelRegistryLifecycleError,
+        NegativeBenchmarkReport,
         PretrainingArchitectureMetadata,
         PretrainingScaleTier,
         QatProfileMetadata,
@@ -5114,6 +5116,7 @@ def test_pretraining_promotion_gate_blocks_s5_failure_without_out_of_class_and_m
             shard_report_digest=_hex64("5"),
             arch_contract_digest=_hex64("4"),
             tokenizer_digest=_hex64("1"),
+            expressivity_class=ExpressivityClass.TC0.value,
             seed=42,
         ),
         private_key_hex=priv_hex,
@@ -5182,6 +5185,19 @@ def test_pretraining_promotion_gate_blocks_s5_failure_without_out_of_class_and_m
         epistemic_derivation_digest=epistemic_deriv.derivation_digest,
     )
 
+    neg_bench_report = NegativeBenchmarkReport(
+        benchmark_id="neg-bench-s5-arch-g2-v1",
+        expressivity_class=ExpressivityClass.TC0,
+        task_family="permutation_composition",
+        permutation_group_order=5,
+        sequence_length=32,
+        measured_accuracy=0.0083,
+        chance_baseline=0.0083,
+        claims_permutation_composition=False,
+        has_explicit_external_state=False,
+        unresolved_failure_modes=("s5_permutation_composition_out_of_tc0",),
+    )
+
     with pytest.raises(ModelRegistryLifecycleError) as exc_reg_nc1:
         registry.promote(
             stage_manifest.model_id,
@@ -5197,6 +5213,7 @@ def test_pretraining_promotion_gate_blocks_s5_failure_without_out_of_class_and_m
             gate_evidence_bundle=gate_evidence,
             permutation_composition_report=s5_fail_report,
             negative_boundary_report=neg_report,
+            negative_benchmark_report=neg_bench_report,
             gate_kwargs={
                 "f1_manifest": fx["manifest"],
                 "f2_verdict": fx["f2_verdict"],
@@ -5217,6 +5234,7 @@ def test_pretraining_promotion_gate_blocks_s5_failure_without_out_of_class_and_m
         gate_evidence_bundle=gate_evidence,
         permutation_composition_report=s5_fail_report,
         negative_boundary_report=neg_report,
+        negative_benchmark_report=neg_bench_report,
         gate_kwargs={
             "f1_manifest": fx["manifest"],
             "f2_verdict": fx["f2_verdict"],
