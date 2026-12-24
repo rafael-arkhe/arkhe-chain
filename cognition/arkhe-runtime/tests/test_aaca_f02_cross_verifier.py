@@ -17,6 +17,7 @@ Cobre integralmente e de forma fail-closed:
 
 from __future__ import annotations
 
+import subprocess
 from dataclasses import replace
 from pathlib import Path
 
@@ -46,32 +47,81 @@ from arkhe_runtime.aaca_f02_verifier import (
     serialize_matrix_canonical_bytes,
 )
 
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+def _require_rust_f02_cli_binary() -> Path:
+    """Localiza ou compila explicitamente o binário Rust `aaca_f02_verifier_cli` em modo fail-closed.
+
+    Nunca realiza fallback silencioso para Python-only: se o binário não existir, executa
+    `cargo build -p arkhe-verify-core --no-default-features --features f02-verifier --example aaca_f02_verifier_cli`
+    e falha fechado caso o build ou a descoberta falhem.
+    """
+    rust_bin = discover_rust_f02_cli_binary(_REPO_ROOT)
+    if rust_bin is not None:
+        return rust_bin
+
+    cmd = [
+        "cargo",
+        "build",
+        "-p",
+        "arkhe-verify-core",
+        "--no-default-features",
+        "--features",
+        "f02-verifier",
+        "--example",
+        "aaca_f02_verifier_cli",
+    ]
+    proc = subprocess.run(
+        cmd,
+        cwd=_REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=300,
+    )
+    if proc.returncode != 0:
+        raise AssertionError(
+            "Falha fail-closed ao compilar verificador independente Rust "
+            f"`aaca_f02_verifier_cli` ({' '.join(cmd)}): rc={proc.returncode}\n"
+            f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+        )
+
+    rust_bin = discover_rust_f02_cli_binary(_REPO_ROOT)
+    if rust_bin is None:
+        raise AssertionError(
+            "Falha fail-closed: binário Rust `aaca_f02_verifier_cli` não encontrado após build "
+            f"explícito em {_REPO_ROOT}."
+        )
+    return rust_bin
+
 
 def test_f02_protocols_are_runtime_checkable(tmp_path: Path) -> None:
     """Confirma que os protocolos de Commit 1 são satisfeitos pelas implementações concretas."""
     py_ref = PythonReferenceF02Verifier()
     cleanroom = IsolatedCleanRoomF02Verifier()
     harness = SqliteWalCrashInjectionHarness(tmp_path / "proto_check.sqlite3")
+    rust_verifier = RustIndependentF02Verifier(_require_rust_f02_cli_binary())
 
     assert isinstance(py_ref, F02VerifierProtocol)
     assert isinstance(cleanroom, F02VerifierProtocol)
+    assert isinstance(rust_verifier, F02VerifierProtocol)
     assert isinstance(harness, CrashInjectionHarnessProtocol)
-
-    rust_bin = discover_rust_f02_cli_binary()
-    if rust_bin is not None:
-        rust_verifier = RustIndependentF02Verifier(rust_bin)
-        assert isinstance(rust_verifier, F02VerifierProtocol)
+    assert py_ref.runtime_language == "python"
+    assert cleanroom.runtime_language == "python"
+    assert rust_verifier.runtime_language == "rust"
 
 
 def test_f02_two_independent_verifiers_match_byte_for_byte_tc157_to_tc210() -> None:
-    """Teste consumidor obrigatório AACA-F0.2: dois verificadores independentes devem coincidir
-    byte-a-byte em toda a matriz normativa `TC-157..TC-210` antes de emitir `INDEPENDENTLY_VERIFIED`.
+    """Teste consumidor obrigatório AACA-F0.2: dois verificadores de runtimes distintos
+    (Python <-> Rust) devem coincidir byte-a-byte em toda a matriz normativa `TC-157..TC-210`
+    antes de emitir `INDEPENDENTLY_VERIFIED`.
     """
     comparator = CrossVerifierComparator()
     verifier_py = PythonReferenceF02Verifier()
     verifier_cleanroom = IsolatedCleanRoomF02Verifier()
 
-    # 1. Comparação cruzada Python Reference vs Clean-Room isolado (sempre executada)
+    # 1. Comparação Python Reference vs Clean-Room (mesmo runtime -> apenas VERIFIED)
     report_clean = comparator.compare_verifiers(verifier_py, verifier_cleanroom)
     assert isinstance(report_clean, CrossVerificationReport)
     assert report_clean.total_cases == len(NORMATIVE_TC_IDS) == 54
@@ -80,42 +130,79 @@ def test_f02_two_independent_verifiers_match_byte_for_byte_tc157_to_tc210() -> N
     assert report_clean.missing_tc_ids == ()
     assert report_clean.byte_for_byte_equal is True
     assert report_clean.verifier_a_output_sha256 == report_clean.verifier_b_output_sha256
-    assert report_clean.epistemic_stage == EpistemicStage.INDEPENDENTLY_VERIFIED
+    assert report_clean.epistemic_stage == EpistemicStage.VERIFIED
+    assert report_clean.epistemic_stage != EpistemicStage.INDEPENDENTLY_VERIFIED
     assert report_clean.rejection_code is None
 
-    # 2. Comparação cruzada direta Python Reference vs Binário Rust Independente (zero código compartilhado)
-    rust_bin = discover_rust_f02_cli_binary()
-    if rust_bin is not None:
-        verifier_rust = RustIndependentF02Verifier(rust_bin)
-        res_py = verifier_py.execute_normative_matrix()
-        res_rust = verifier_rust.execute_normative_matrix()
-        assert serialize_matrix_canonical_bytes(res_py) == serialize_matrix_canonical_bytes(
-            res_rust
-        ), "Divergência byte-a-byte detectada entre verificador Python e verificador Rust!"
+    # 2. Comparação cruzada obrigatória (fail-closed) Python Reference vs Binário Rust Independente
+    rust_bin = _require_rust_f02_cli_binary()
+    verifier_rust = RustIndependentF02Verifier(rust_bin)
+    res_py = verifier_py.execute_normative_matrix()
+    res_rust = verifier_rust.execute_normative_matrix()
+    assert serialize_matrix_canonical_bytes(res_py) == serialize_matrix_canonical_bytes(res_rust), (
+        "Divergência byte-a-byte detectada entre verificador Python e verificador Rust!"
+    )
 
-        report_rust = comparator.compare_results(
-            verifier_a_id=verifier_py.verifier_id,
-            results_a=res_py,
-            verifier_b_id=verifier_rust.verifier_id,
-            results_b=res_rust,
-        )
-        assert report_rust.byte_for_byte_equal is True
-        assert report_rust.matched_cases == 54
-        assert report_rust.divergent_tc_ids == ()
-        assert report_rust.missing_tc_ids == ()
-        assert report_rust.verifier_a_output_sha256 == report_rust.verifier_b_output_sha256
-        assert report_rust.epistemic_stage == EpistemicStage.INDEPENDENTLY_VERIFIED
-        assert report_rust.rejection_code is None
+    report_rust = comparator.compare_results(
+        verifier_a_id=verifier_py.verifier_id,
+        results_a=res_py,
+        verifier_b_id=verifier_rust.verifier_id,
+        results_b=res_rust,
+        verifier_a_runtime=verifier_py.runtime_language,
+        verifier_b_runtime=verifier_rust.runtime_language,
+    )
+    assert report_rust.byte_for_byte_equal is True
+    assert report_rust.matched_cases == 54
+    assert report_rust.divergent_tc_ids == ()
+    assert report_rust.missing_tc_ids == ()
+    assert report_rust.verifier_a_output_sha256 == report_rust.verifier_b_output_sha256
+    assert report_rust.epistemic_stage == EpistemicStage.INDEPENDENTLY_VERIFIED
+    assert report_rust.rejection_code is None
+
+
+def test_f02_python_only_comparison_never_promotes_to_independently_verified() -> None:
+    """Teste negativo fail-closed: comparações Python <-> Python (ou runtimes desconhecidos)
+    devem permanecer em `VERIFIED` e jamais promover para `INDEPENDENTLY_VERIFIED`.
+    """
+    comparator = CrossVerifierComparator()
+    verifier_py = PythonReferenceF02Verifier()
+    verifier_cleanroom = IsolatedCleanRoomF02Verifier()
+
+    report_py_py = comparator.compare_verifiers(verifier_py, verifier_cleanroom)
+    assert report_py_py.byte_for_byte_equal is True
+    assert report_py_py.matched_cases == 54
+    assert report_py_py.rejection_code is None
+    assert report_py_py.epistemic_stage == EpistemicStage.VERIFIED
+    assert report_py_py.epistemic_stage != EpistemicStage.INDEPENDENTLY_VERIFIED
+
+    baseline = verifier_py.execute_normative_matrix()
+    report_same_runtime = comparator.compare_results(
+        verifier_a_id="python-ref-a",
+        results_a=baseline,
+        verifier_b_id="python-cleanroom-b",
+        results_b=baseline,
+    )
+    assert report_same_runtime.byte_for_byte_equal is True
+    assert report_same_runtime.epistemic_stage == EpistemicStage.VERIFIED
+    assert report_same_runtime.epistemic_stage != EpistemicStage.INDEPENDENTLY_VERIFIED
+
+    report_unknown_runtime = comparator.compare_results(
+        verifier_a_id="verifier-a",
+        results_a=baseline,
+        verifier_b_id="verifier-b",
+        results_b=baseline,
+    )
+    assert report_unknown_runtime.byte_for_byte_equal is True
+    assert report_unknown_runtime.epistemic_stage == EpistemicStage.VERIFIED
+    assert report_unknown_runtime.epistemic_stage != EpistemicStage.INDEPENDENTLY_VERIFIED
 
 
 def test_f02_canonicalization_b22_b27_parity_between_python_and_rust() -> None:
-    """Valida paridade estrita do pipeline B22/B27 (UTF-8 -> NFC -> F0.0 -> JCS -> SHA-256)."""
+    """Valida paridade estrita do pipeline B22/B27 (UTF-8 -> NFC -> F0.0 -> JCS -> SHA-256)
+    entre Python e o binário Rust independente (sem fallback Python-only).
+    """
     py_v = PythonReferenceF02Verifier()
-    other_v: F02VerifierProtocol = (
-        RustIndependentF02Verifier(discover_rust_f02_cli_binary())
-        if discover_rust_f02_cli_binary() is not None
-        else IsolatedCleanRoomF02Verifier()
-    )
+    rust_v = RustIndependentF02Verifier(_require_rust_f02_cli_binary())
 
     samples = [
         '{"｡_bmp":1,"𐀀_supp":2,"cafe\u0301":1.0,"zero":-0.0}'.encode("utf-8"),
@@ -128,8 +215,10 @@ def test_f02_canonicalization_b22_b27_parity_between_python_and_rust() -> None:
     ]
     for raw in samples:
         r_a = py_v.canonicalize_json_bytes(raw)
-        r_b = other_v.canonicalize_json_bytes(raw)
-        assert r_a == r_b, f"Divergência B22/B27 para entrada {raw!r}: {r_a} != {r_b}"
+        r_b = rust_v.canonicalize_json_bytes(raw)
+        assert r_a == r_b, (
+            f"Divergência B22/B27 Python <-> Rust para entrada {raw!r}: {r_a} != {r_b}"
+        )
 
 
 def test_f02_merkle_rfc9162_vectors_1_to_9_and_consistency() -> None:
@@ -311,10 +400,8 @@ def test_f02_validates_all_five_aaca_f0_v1_schema_contracts_with_parity() -> Non
     verifiers: list[F02VerifierProtocol] = [
         PythonReferenceF02Verifier(),
         IsolatedCleanRoomF02Verifier(),
+        RustIndependentF02Verifier(_require_rust_f02_cli_binary()),
     ]
-    rust_bin = discover_rust_f02_cli_binary()
-    if rust_bin is not None:
-        verifiers.append(RustIndependentF02Verifier(rust_bin))
 
     hex_a = "a" * 64
     hex_b = "b" * 64

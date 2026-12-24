@@ -21,6 +21,7 @@ export function db() {
     CREATE INDEX IF NOT EXISTS events_at ON events(json_extract(value, '$.at'));
     CREATE INDEX IF NOT EXISTS events_actor ON events(json_extract(value, '$.actor'));
     CREATE INDEX IF NOT EXISTS events_action ON events(json_extract(value, '$.action'));
+    CREATE INDEX IF NOT EXISTS events_document_id ON events(json_extract(value, '$.documentId'));
     CREATE TRIGGER IF NOT EXISTS no_event_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT,'append only'); END;
     CREATE TRIGGER IF NOT EXISTS no_event_delete BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT,'append only'); END;
     CREATE TABLE IF NOT EXISTS audit_export_jobs(
@@ -480,7 +481,9 @@ export function queryEvents(filters = {}, pagination = {}) {
     .all()
     .map(row => row.action);
 
-  const totalEvents = connection.prepare('SELECT COUNT(*) AS count FROM events').get().count;
+  const totalEvents = where === ''
+    ? total
+    : connection.prepare('SELECT COUNT(*) AS count FROM events').get().count;
   const distinctDocuments = connection
     .prepare(`SELECT COUNT(DISTINCT json_extract(value, '$.documentId')) AS count FROM events WHERE json_extract(value, '$.documentId') IS NOT NULL AND instr(json_extract(value, '$.documentId'), ':') = 0`)
     .get().count;

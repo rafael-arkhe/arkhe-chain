@@ -97,6 +97,14 @@ fn flatten_groth16_seal(seal: &Groth16SealJson) -> Result<Vec<u8>, ProverError> 
     Ok(out)
 }
 
+fn normalize_host(host: &str) -> String {
+    host.trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
 fn is_loopback_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_loopback(),
@@ -109,7 +117,11 @@ fn is_loopback_ip(ip: IpAddr) -> bool {
     }
 }
 
-fn is_metadata_hostname(host_lower: &str) -> bool {
+fn is_loopback_hostname(host_lower: &str) -> bool {
+    host_lower == "localhost" || host_lower.ends_with(".localhost")
+}
+
+fn is_forbidden_hostname(host_lower: &str) -> bool {
     matches!(
         host_lower,
         "" | "metadata"
@@ -117,19 +129,19 @@ fn is_metadata_hostname(host_lower: &str) -> bool {
             | "metadata.goog"
             | "metadata.azure.internal"
             | "instance-data"
-    )
+    ) || host_lower.ends_with(".internal")
+        || host_lower.ends_with(".local")
 }
 
-fn is_loopback_hostname(host_lower: &str) -> bool {
-    host_lower == "localhost" || host_lower.ends_with(".localhost")
-}
-
-fn normalize_host(host: &str) -> String {
-    host.trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim_end_matches('.')
-        .to_ascii_lowercase()
+fn is_loopback_url(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host_lower = normalize_host(host);
+    if let Ok(ip) = host_lower.parse::<IpAddr>() {
+        return is_loopback_ip(ip);
+    }
+    is_loopback_hostname(&host_lower)
 }
 
 fn validate_egress_ip(ip: IpAddr, allow_loopback: bool) -> Result<(), String> {
@@ -170,9 +182,11 @@ fn validate_egress_ip(ip: IpAddr, allow_loopback: bool) -> Result<(), String> {
             let segs = v6.segments();
             let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
             let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+            let is_site_local = (segs[0] & 0xffc0) == 0xfec0;
             let is_doc = segs[0] == 0x2001 && segs[1] == 0x0db8;
+            let is_ipv4_compat = segs[0..6] == [0, 0, 0, 0, 0, 0] && !v6.is_loopback();
 
-            if v6.is_unspecified() || v6.is_multicast() || is_doc {
+            if v6.is_unspecified() || v6.is_multicast() || is_doc || is_ipv4_compat {
                 return Err(format!("IPv6 não roteável bloqueado por anti-SSRF: {v6}"));
             }
             if is_link_local {
@@ -180,7 +194,7 @@ fn validate_egress_ip(ip: IpAddr, allow_loopback: bool) -> Result<(), String> {
                     "IPv6 link-local/metadata bloqueado por anti-SSRF: {v6}"
                 ));
             }
-            if is_ula {
+            if is_ula || is_site_local {
                 return Err(format!("IPv6 privado/ULA bloqueado por anti-SSRF: {v6}"));
             }
             if !allow_loopback && v6.is_loopback() {
@@ -191,68 +205,84 @@ fn validate_egress_ip(ip: IpAddr, allow_loopback: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_bonsai_url(
+fn validate_bonsai_url_common(
     raw: &str,
+    allow_query: bool,
     allow_loopback: bool,
     required_loopback_port: Option<u16>,
     context: &str,
+    map_err: impl Fn(String) -> ProverError,
 ) -> Result<(Url, bool), ProverError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(ProverError::BonsaiHttp(format!("{context}: URL vazia")));
+        return Err(map_err(format!(
+            "{context}: URL Bonsai não pode estar vazia"
+        )));
     }
     if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return Err(ProverError::BonsaiHttp(format!(
+        return Err(map_err(format!(
             "{context}: URL contém caracteres de controle inválidos"
         )));
     }
-    let parsed = Url::parse(trimmed)
-        .map_err(|e| ProverError::BonsaiHttp(format!("{context}: URL malformada: {e}")))?;
+    let parsed =
+        Url::parse(trimmed).map_err(|e| map_err(format!("{context}: URL malformada: {e}")))?;
 
     if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(ProverError::BonsaiHttp(format!(
+        return Err(map_err(format!(
             "{context}: esquema de URL não permitido: {}",
             parsed.scheme()
         )));
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(ProverError::BonsaiHttp(format!(
+        return Err(map_err(format!(
             "{context}: credenciais embutidas na URL não são permitidas"
         )));
     }
-    let Some(host_str) = parsed.host_str() else {
-        return Err(ProverError::BonsaiHttp(format!("{context}: URL sem host")));
-    };
-    let host_lower = normalize_host(host_str);
-    if is_metadata_hostname(&host_lower) {
-        return Err(ProverError::BonsaiHttp(format!(
-            "{context}: host de metadata bloqueado por anti-SSRF: {host_lower}"
+    if parsed.fragment().is_some() {
+        return Err(map_err(format!(
+            "{context}: URL Bonsai não pode conter fragmento (#)"
+        )));
+    }
+    if !allow_query && parsed.query().is_some() {
+        return Err(map_err(format!(
+            "{context}: URL Bonsai não pode conter query string"
         )));
     }
 
+    let Some(host_str) = parsed.host_str() else {
+        return Err(map_err(format!("{context}: URL sem host")));
+    };
+    let host_lower = normalize_host(host_str);
+    if is_forbidden_hostname(&host_lower) {
+        return Err(map_err(format!(
+            "{context}: host interno/metadata bloqueado por anti-SSRF: {host_lower}"
+        )));
+    }
+
+    let effective_allow_loopback = allow_loopback && cfg!(any(test, debug_assertions));
     let is_loopback_name = is_loopback_hostname(&host_lower);
-    if !allow_loopback && is_loopback_name {
-        return Err(ProverError::BonsaiHttp(format!(
+    if !effective_allow_loopback && is_loopback_name {
+        return Err(map_err(format!(
             "{context}: host loopback bloqueado por anti-SSRF: {host_lower}"
         )));
     }
 
     let parsed_ip = host_lower.parse::<IpAddr>().ok();
     if let Some(ip) = parsed_ip {
-        validate_egress_ip(ip, allow_loopback)
-            .map_err(|msg| ProverError::BonsaiHttp(format!("{context}: {msg}")))?;
+        validate_egress_ip(ip, effective_allow_loopback)
+            .map_err(|msg| map_err(format!("{context}: {msg}")))?;
     }
 
     let is_loopback = is_loopback_name || parsed_ip.is_some_and(is_loopback_ip);
     if parsed.scheme() == "http" && !is_loopback {
-        return Err(ProverError::BonsaiHttp(format!(
+        return Err(map_err(format!(
             "{context}: HTTP em texto claro não é permitido para host não-loopback: {host_lower}"
         )));
     }
     if is_loopback {
         if let Some(expected_port) = required_loopback_port {
             if parsed.port_or_known_default() != Some(expected_port) {
-                return Err(ProverError::BonsaiHttp(format!(
+                return Err(map_err(format!(
                     "{context}: porta loopback não autorizada por anti-SSRF"
                 )));
             }
@@ -260,6 +290,19 @@ fn validate_bonsai_url(
     }
 
     Ok((parsed, is_loopback))
+}
+
+/// Valida fail-closed a URL base da API Bonsai (`BONSAI_API_URL`) contra SSRF.
+pub(crate) fn validate_bonsai_endpoint_url(api_url: &str) -> Result<Url, ProverError> {
+    let (parsed, _) = validate_bonsai_url_common(
+        api_url,
+        false,
+        true,
+        None,
+        "BONSAI_API_URL",
+        ProverError::InvalidConfig,
+    )?;
+    Ok(parsed)
 }
 
 fn host_matches_allowlist_entry(host: &str, raw_pattern: &str) -> bool {
@@ -313,8 +356,14 @@ fn validate_presigned_upload_url(
     } else {
         base_loopback_port
     };
-    let (parsed, _) =
-        validate_bonsai_url(raw_url, allow_loopback, required_loopback_port, context)?;
+    let (parsed, _) = validate_bonsai_url_common(
+        raw_url,
+        true,
+        allow_loopback,
+        required_loopback_port,
+        context,
+        ProverError::BonsaiHttp,
+    )?;
 
     if let Some(allowlist) = presigned_host_allowlist {
         if allowlist.is_empty() {
@@ -356,10 +405,10 @@ impl reqwest::dns::Resolve for SafeBonsaiDnsResolver {
         let host = name.as_str().to_string();
         Box::pin(async move {
             let host_lower = normalize_host(&host);
-            if is_metadata_hostname(&host_lower) {
+            if is_forbidden_hostname(&host_lower) {
                 return Err(Box::new(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
-                    format!("host de metadata bloqueado na resolução DNS: {host_lower}"),
+                    format!("host interno/metadata bloqueado na resolução DNS: {host_lower}"),
                 ))
                     as Box<dyn std::error::Error + Send + Sync>);
             }
@@ -399,14 +448,16 @@ impl reqwest::dns::Resolve for SafeBonsaiDnsResolver {
     }
 }
 
-async fn read_json_bounded<T: DeserializeOwned>(
+/// Lê e desserializa um corpo JSON de resposta HTTP Bonsai respeitando o teto `max_bytes`.
+pub(crate) async fn read_bounded_json<T: DeserializeOwned>(
     mut resp: Response,
+    max_bytes: usize,
     context: &str,
 ) -> Result<T, ProverError> {
-    if let Some(len) = resp.content_length() {
-        if len > MAX_BONSAI_RESPONSE_BYTES as u64 {
+    if let Some(content_length) = resp.content_length() {
+        if content_length > max_bytes as u64 {
             return Err(ProverError::BonsaiHttp(format!(
-                "{context}: resposta excede o teto de {MAX_BONSAI_RESPONSE_BYTES} bytes ({len} bytes)"
+                "{context}: corpo da resposta excede o limite de {max_bytes} bytes (Content-Length: {content_length})"
             )));
         }
     }
@@ -417,9 +468,9 @@ async fn read_json_bounded<T: DeserializeOwned>(
         .await
         .map_err(|e| ProverError::BonsaiHttp(format!("{context} leitura: {e}")))?
     {
-        if body.len().saturating_add(chunk.len()) > MAX_BONSAI_RESPONSE_BYTES {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
             return Err(ProverError::BonsaiHttp(format!(
-                "{context}: corpo da resposta excede o teto de {MAX_BONSAI_RESPONSE_BYTES} bytes"
+                "{context}: corpo da resposta excede o limite de {max_bytes} bytes"
             )));
         }
         body.extend_from_slice(&chunk);
@@ -442,19 +493,19 @@ pub(crate) async fn prove_via_bonsai(
     expected_workload_id: [u8; 32],
     expected_public_values: Vec<u8>,
 ) -> Result<ProofOutput, ProverError> {
-    let base = api_url.trim().trim_end_matches('/');
-    if base.is_empty() || api_key.trim().is_empty() {
+    let validated_base_url = validate_bonsai_endpoint_url(api_url)?;
+    if api_key.trim().is_empty() {
         return Err(ProverError::InvalidConfig(
-            "BONSAI_API_URL e BONSAI_API_KEY não podem estar vazios".into(),
+            "BONSAI_API_KEY não pode estar vazia".into(),
         ));
     }
-
-    let (parsed_base, base_is_loopback) = validate_bonsai_url(base, true, None, "BONSAI_API_URL")?;
+    let base_is_loopback = is_loopback_url(&validated_base_url);
     let base_loopback_port = if base_is_loopback {
-        parsed_base.port_or_known_default()
+        validated_base_url.port_or_known_default()
     } else {
         None
     };
+    let base = validated_base_url.as_str().trim_end_matches('/');
 
     let overall_timeout = Duration::from_secs(timeout_secs.max(1));
     let request_timeout = BONSAI_REQUEST_TIMEOUT.min(overall_timeout);
@@ -465,7 +516,9 @@ pub(crate) async fn prove_via_bonsai(
         .timeout(request_timeout)
         .redirect(Policy::none());
     #[cfg(not(target_arch = "wasm32"))]
-    let builder = builder.dns_resolver(Arc::new(SafeBonsaiDnsResolver::new(base_is_loopback)));
+    let builder = builder.dns_resolver(Arc::new(SafeBonsaiDnsResolver::new(
+        base_is_loopback && cfg!(any(test, debug_assertions)),
+    )));
     let client = builder
         .build()
         .map_err(|e| ProverError::BonsaiHttp(e.to_string()))?;
@@ -487,7 +540,9 @@ pub(crate) async fn prove_via_bonsai(
     match img_upload_resp.status() {
         StatusCode::NO_CONTENT => {}
         StatusCode::OK => {
-            let upload: UploadRes = read_json_bounded(img_upload_resp, "images/upload").await?;
+            let upload: UploadRes =
+                read_bounded_json(img_upload_resp, MAX_BONSAI_RESPONSE_BYTES, "images/upload")
+                    .await?;
             let upload_url = validate_presigned_upload_url(
                 &upload.url,
                 base_is_loopback,
@@ -545,7 +600,12 @@ pub(crate) async fn prove_via_bonsai(
             input_upload_resp.status()
         )));
     }
-    let input_upload: UploadRes = read_json_bounded(input_upload_resp, "inputs/upload").await?;
+    let input_upload: UploadRes = read_bounded_json(
+        input_upload_resp,
+        MAX_BONSAI_RESPONSE_BYTES,
+        "inputs/upload",
+    )
+    .await?;
     let input_upload_url = validate_presigned_upload_url(
         &input_upload.url,
         base_is_loopback,
@@ -587,7 +647,8 @@ pub(crate) async fn prove_via_bonsai(
             session_resp.status()
         )));
     }
-    let session: CreateSessionRes = read_json_bounded(session_resp, "sessions/create").await?;
+    let session: CreateSessionRes =
+        read_bounded_json(session_resp, MAX_BONSAI_RESPONSE_BYTES, "sessions/create").await?;
 
     loop {
         if Instant::now() >= deadline {
@@ -608,7 +669,8 @@ pub(crate) async fn prove_via_bonsai(
                 status_resp.status()
             )));
         }
-        let status: SessionStatusRes = read_json_bounded(status_resp, "sessions/status").await?;
+        let status: SessionStatusRes =
+            read_bounded_json(status_resp, MAX_BONSAI_RESPONSE_BYTES, "sessions/status").await?;
         match status.status.as_str() {
             "RUNNING" => tokio::time::sleep(poll_interval).await,
             "SUCCEEDED" => break,
@@ -640,7 +702,7 @@ pub(crate) async fn prove_via_bonsai(
         )));
     }
     let snark_session: CreateSessionRes =
-        read_json_bounded(snark_create_resp, "snark/create").await?;
+        read_bounded_json(snark_create_resp, MAX_BONSAI_RESPONSE_BYTES, "snark/create").await?;
 
     let snark_payload = loop {
         if Instant::now() >= deadline {
@@ -661,7 +723,8 @@ pub(crate) async fn prove_via_bonsai(
                 status_resp.status()
             )));
         }
-        let status: SnarkStatusRes = read_json_bounded(status_resp, "snark/status").await?;
+        let status: SnarkStatusRes =
+            read_bounded_json(status_resp, MAX_BONSAI_RESPONSE_BYTES, "snark/status").await?;
         match status.status.as_str() {
             "RUNNING" => tokio::time::sleep(poll_interval).await,
             "SUCCEEDED" => {
@@ -731,5 +794,57 @@ mod tests {
         ));
         assert!(host_matches_allowlist_entry("127.0.0.1", "127.0.0.1"));
         assert!(host_matches_allowlist_entry("::1", "[::1]"));
+    }
+
+    #[test]
+    fn validates_allowed_and_blocks_ssrf_bonsai_urls() {
+        assert!(validate_bonsai_endpoint_url("https://api.bonsai.xyz").is_ok());
+        assert!(validate_bonsai_endpoint_url("http://127.0.0.1:8080").is_ok());
+        assert!(validate_presigned_upload_url(
+            "https://s3.us-west-2.amazonaws.com/bonsai-bucket/obj?X-Amz-Signature=deadbeef",
+            true,
+            None,
+            None,
+            "PUT presigned",
+        )
+        .is_ok());
+
+        for bad in [
+            "",
+            "http://api.bonsai.xyz",
+            "https://api.bonsai.xyz?foo=bar",
+            "https://api.bonsai.xyz#frag",
+            "https://user:pass@api.bonsai.xyz",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://[fe80::1]/",
+            "https://[fc00::1]/",
+            "https://[::ffff:169.254.169.254]/",
+            "https://10.0.0.1/",
+            "https://172.16.0.1/",
+            "https://192.168.1.1/",
+            "https://100.64.0.1/",
+            "https://metadata.google.internal/",
+            "https://service.local/",
+        ] {
+            assert!(
+                validate_bonsai_endpoint_url(bad).is_err(),
+                "endpoint '{bad}' deveria ser rejeitado"
+            );
+        }
+
+        for bad_presigned in [
+            "http://s3.amazonaws.com/bucket/key",
+            "https://user:pass@s3.amazonaws.com/bucket/key",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://[fe80::1]/upload",
+            "https://10.20.30.40/upload",
+            "https://s3.amazonaws.com/bucket/key#fragment",
+        ] {
+            assert!(
+                validate_presigned_upload_url(bad_presigned, true, None, None, "PUT presigned")
+                    .is_err(),
+                "URL pré-assinada '{bad_presigned}' deveria ser rejeitada"
+            );
+        }
     }
 }
