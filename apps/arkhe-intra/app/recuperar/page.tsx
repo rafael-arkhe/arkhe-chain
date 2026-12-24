@@ -71,8 +71,7 @@ export default function Recovery() {
               const file = event.target.files?.[0];
               if (!file) return;
               try {
-                const pem = await readValidatedPemFile(file);
-                setKey(await importRegistrationKey(pem));
+                setKey(await importRegistrationKey(await readValidatedPemFile(file)));
                 setSaved(true);
                 setError('');
               } catch (cause) {
