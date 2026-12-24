@@ -3853,7 +3853,10 @@ def test_patchwork_aaca_level3_rejects_hypothesis_epistemic_state():
 
     repo_root = Path(__file__).resolve().parents[3]
     scorecard = build_default_patchwork_scorecard_v2(repo_root=repo_root)
-    assert REASON_AACA_EPISTEMIC_FLOOR_VIOLATION == "aaca_level3_requires_non_hypothesis_epistemic_state"
+    assert (
+        REASON_AACA_EPISTEMIC_FLOOR_VIOLATION
+        == "aaca_level3_requires_non_hypothesis_epistemic_state"
+    )
     assert AacaEpistemicState.HYPOTHESIS.value not in AACA_MIN_EPISTEMIC_STATE_BY_LEVEL[3]
     assert AacaEpistemicState.HYPOTHESIS.value not in AACA_MIN_EPISTEMIC_STATE_BY_LEVEL[4]
     assert AacaEpistemicState.FORMALLY_VERIFIED.value in AACA_MIN_EPISTEMIC_STATE_BY_LEVEL[4]
@@ -4043,4 +4046,3 @@ def test_patchwork_aaca_level3_rejects_hypothesis_epistemic_state():
         aaca_evidence=(formally_verified_ref,),
     )
     assert l4_assessment.level == 4
-
