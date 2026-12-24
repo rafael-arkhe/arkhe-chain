@@ -13,12 +13,17 @@ para os quatro formatos suportados:
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import re
+import xml.etree.ElementTree as ET
+import xml.parsers.expat as xml_expat
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Protocol, runtime_checkable
+from xml.sax.saxutils import escape as xml_escape
+from xml.sax.saxutils import quoteattr as xml_quoteattr
 
 EVIDENCE_GRAPH_F04_SCHEMA_VERSION = "arkhe.f0_4.evidence-graph.v1"
 EVIDENCE_GRAPH_EXPORTERS_SCHEMA_VERSION = "arkhe.f0_4.evidence-graph-exporters.v1"
@@ -570,3 +575,1359 @@ class EvidenceGraphValidator(Protocol):
     ) -> EvidenceGraphValidationResult:
         """Valida o payload em modo fail-closed sem lançar exceções para entradas malformadas."""
         ...
+
+
+_XXE_DOCTYPE_RE = re.compile(r"<!\s*DOCTYPE\b", re.IGNORECASE)
+_XXE_ENTITY_RE = re.compile(r"<!\s*ENTITY\b", re.IGNORECASE)
+_DOT_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _check_payload_bounds(
+    payload: object,
+    fmt: EvidenceGraphFormat,
+) -> EvidenceGraphValidationResult | None:
+    """Valida tipo, não vacuidade e limite de tamanho do payload em modo fail-closed."""
+    if not isinstance(payload, str) or not payload.strip():
+        return EvidenceGraphValidationResult(
+            valid=False,
+            format=fmt,
+            rejection_code=EvidenceGraphRejectionCode.EMPTY_PAYLOAD,
+            message="Payload de exportação vazio ou inválido.",
+        )
+    if len(payload.encode("utf-8")) > MAX_EXPORT_PAYLOAD_BYTES:
+        return EvidenceGraphValidationResult(
+            valid=False,
+            format=fmt,
+            rejection_code=EvidenceGraphRejectionCode.PAYLOAD_TOO_LARGE,
+            message=f"Payload excede o limite de {MAX_EXPORT_PAYLOAD_BYTES} bytes.",
+        )
+    return None
+
+
+def _build_export_artifact(
+    fmt: EvidenceGraphFormat,
+    graph: EvidenceGraphF04,
+    payload: str,
+) -> EvidenceGraphExportArtifact:
+    """Empacota o artefato determinístico com digests do grafo e do payload."""
+    canonical = graph.canonicalized()
+    payload_bytes = payload.encode("utf-8")
+    return EvidenceGraphExportArtifact(
+        format=fmt,
+        graph_id=canonical.graph_id,
+        graph_digest=canonical.canonical_digest(),
+        payload=payload,
+        payload_sha256=hashlib.sha256(payload_bytes).hexdigest(),
+        node_count=len(canonical.nodes),
+        edge_count=len(canonical.edges),
+    )
+
+
+def _check_expected_digest(
+    actual_digest: str | None,
+    expected_graph_digest: str | None,
+    fmt: EvidenceGraphFormat,
+) -> EvidenceGraphValidationResult | None:
+    """Compara digest esperado em tempo constante quando fornecido."""
+    if expected_graph_digest is None:
+        return None
+    try:
+        normalized_expected = _validate_optional_sha256(
+            expected_graph_digest,
+            field_name="expected_graph_digest",
+        )
+    except EvidenceGraphExportError as exc:
+        return EvidenceGraphValidationResult(
+            valid=False,
+            format=fmt,
+            rejection_code=exc.code,
+            message=exc.details,
+        )
+    if (
+        actual_digest is None
+        or normalized_expected is None
+        or not hmac.compare_digest(actual_digest, normalized_expected)
+    ):
+        return EvidenceGraphValidationResult(
+            valid=False,
+            format=fmt,
+            rejection_code=EvidenceGraphRejectionCode.DIGEST_MISMATCH,
+            message="Digest do Evidence Graph diverge do digest esperado.",
+            graph_digest=actual_digest,
+        )
+    return None
+
+
+def _reject_json_constant(token: str) -> Any:
+    """Rejeita NaN, Infinity e -Infinity em JSON estrito."""
+    raise EvidenceGraphExportError(
+        f"Constante JSON não finita proibida: {token!r}.",
+        code=EvidenceGraphRejectionCode.MALFORMED_GAI_PAYLOAD,
+    )
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Rejeita chaves duplicadas em objetos JSON em modo fail-closed."""
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise EvidenceGraphExportError(
+                f"Chave JSON duplicada proibida: {key!r}.",
+                code=EvidenceGraphRejectionCode.MALFORMED_GAI_PAYLOAD,
+            )
+        result[key] = value
+    return result
+
+
+def _loads_strict_json(
+    raw: str,
+    *,
+    error_code: EvidenceGraphRejectionCode,
+) -> Any:
+    """Decodifica JSON rejeitando NaN/Infinity e chaves duplicadas."""
+    try:
+        return json.loads(
+            raw,
+            parse_constant=_reject_json_constant,
+            object_pairs_hook=_reject_duplicate_json_keys,
+        )
+    except EvidenceGraphExportError as exc:
+        raise EvidenceGraphExportError(exc.details, code=error_code) from exc
+    except (json.JSONDecodeError, TypeError, ValueError) as exc:
+        raise EvidenceGraphExportError(
+            f"JSON inválido: {exc}.",
+            code=error_code,
+        ) from exc
+
+
+def _dumps_canonical_json(obj: Any) -> str:
+    """Serializa objeto em JSON canônico compacto e determinístico."""
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+# ---------------------------------------------------------------------------
+# 1. Formato `.gai` — Round-trip completo vinculado ao Evidence Graph F0.4
+# ---------------------------------------------------------------------------
+
+
+class GaiEvidenceExporter:
+    """Exportador determinístico `.gai` com round-trip completo do Evidence Graph F0.4."""
+
+    @property
+    def format(self) -> EvidenceGraphFormat:
+        return EvidenceGraphFormat.GAI
+
+    def export(self, graph: EvidenceGraphF04) -> EvidenceGraphExportArtifact:
+        """Exporta o Evidence Graph F0.4 como envelope `.gai` JSON canônico."""
+        canonical = graph.canonicalized()
+        digest = canonical.canonical_digest()
+        envelope = {
+            "format": GAI_FORMAT_VERSION,
+            "graph": canonical.to_canonical_dict(),
+            "graph_digest": digest,
+            "schema_version": canonical.schema_version,
+        }
+        payload = _dumps_canonical_json(envelope) + "\n"
+        return _build_export_artifact(self.format, canonical, payload)
+
+
+class GaiEvidenceValidator:
+    """Validador fail-closed `.gai` com reconstrução lossless e verificação de digest."""
+
+    @property
+    def format(self) -> EvidenceGraphFormat:
+        return EvidenceGraphFormat.GAI
+
+    def validate(
+        self,
+        payload: str,
+        *,
+        expected_graph_digest: str | None = None,
+    ) -> EvidenceGraphValidationResult:
+        """Valida envelope `.gai`, integridade referencial e digest SHA-256."""
+        bounds_err = _check_payload_bounds(payload, self.format)
+        if bounds_err is not None:
+            return bounds_err
+
+        try:
+            decoded = _loads_strict_json(
+                payload,
+                error_code=EvidenceGraphRejectionCode.MALFORMED_GAI_PAYLOAD,
+            )
+            if not isinstance(decoded, dict):
+                raise EvidenceGraphExportError(
+                    "Envelope .gai deve ser um objeto JSON.",
+                    code=EvidenceGraphRejectionCode.MALFORMED_GAI_PAYLOAD,
+                )
+            if decoded.get("format") != GAI_FORMAT_VERSION:
+                raise EvidenceGraphExportError(
+                    f"Versão de formato .gai inválida: {decoded.get('format')!r}.",
+                    code=EvidenceGraphRejectionCode.MALFORMED_GAI_PAYLOAD,
+                )
+            if decoded.get("schema_version") != EVIDENCE_GRAPH_F04_SCHEMA_VERSION:
+                raise EvidenceGraphExportError(
+                    f"schema_version .gai inválido: {decoded.get('schema_version')!r}.",
+                    code=EvidenceGraphRejectionCode.INVALID_SCHEMA_VERSION,
+                )
+            declared_digest = _validate_optional_sha256(
+                decoded.get("graph_digest"),
+                field_name="graph_digest",
+            )
+            if declared_digest is None:
+                raise EvidenceGraphExportError(
+                    "Campo 'graph_digest' obrigatório ausente no envelope .gai.",
+                    code=EvidenceGraphRejectionCode.INVALID_DIGEST,
+                )
+            raw_graph = decoded.get("graph")
+            if not isinstance(raw_graph, Mapping):
+                raise EvidenceGraphExportError(
+                    "Campo 'graph' ausente ou inválido no envelope .gai.",
+                    code=EvidenceGraphRejectionCode.MALFORMED_GAI_PAYLOAD,
+                )
+            graph = EvidenceGraphF04.from_mapping(raw_graph)
+            recomputed_digest = graph.canonical_digest()
+            if not hmac.compare_digest(declared_digest, recomputed_digest):
+                return EvidenceGraphValidationResult(
+                    valid=False,
+                    format=self.format,
+                    rejection_code=EvidenceGraphRejectionCode.DIGEST_MISMATCH,
+                    message=(
+                        "Digest declarado no envelope .gai não confere com o digest "
+                        "canônico recalculado do Evidence Graph F0.4."
+                    ),
+                    graph_id=graph.graph_id,
+                    graph_digest=recomputed_digest,
+                    node_count=len(graph.nodes),
+                    edge_count=len(graph.edges),
+                )
+            expected_err = _check_expected_digest(
+                recomputed_digest,
+                expected_graph_digest,
+                self.format,
+            )
+            if expected_err is not None:
+                return expected_err
+            return EvidenceGraphValidationResult(
+                valid=True,
+                format=self.format,
+                message="Envelope .gai válido com integridade referencial e digest verificados.",
+                graph_id=graph.graph_id,
+                graph_digest=recomputed_digest,
+                node_count=len(graph.nodes),
+                edge_count=len(graph.edges),
+                parsed_graph=graph,
+            )
+        except EvidenceGraphExportError as exc:
+            return EvidenceGraphValidationResult(
+                valid=False,
+                format=self.format,
+                rejection_code=exc.code,
+                message=exc.details,
+            )
+
+
+# ---------------------------------------------------------------------------
+# 2. Formato `.og` — ObjectGraph sobre Markdown
+# ---------------------------------------------------------------------------
+
+
+class ObjectGraphMarkdownExporter:
+    """Exportador determinístico `.og` (ObjectGraph sobre Markdown) com round-trip completo."""
+
+    @property
+    def format(self) -> EvidenceGraphFormat:
+        return EvidenceGraphFormat.OG
+
+    def export(self, graph: EvidenceGraphF04) -> EvidenceGraphExportArtifact:
+        """Exporta o Evidence Graph F0.4 como documento Markdown ObjectGraph determinístico."""
+        canonical = graph.canonicalized()
+        digest = canonical.canonical_digest()
+
+        lines: list[str] = [
+            f"# ObjectGraph: {canonical.graph_id}",
+            "",
+            f"- format: {_dumps_canonical_json(OG_FORMAT_VERSION)}",
+            f"- schema_version: {_dumps_canonical_json(canonical.schema_version)}",
+            f"- graph_id: {_dumps_canonical_json(canonical.graph_id)}",
+            f"- graph_digest: {_dumps_canonical_json(digest)}",
+            f"- dependency_root_digest: {_dumps_canonical_json(canonical.dependency_root_digest)}",
+            "",
+            "## Metadata",
+        ]
+        if canonical.metadata:
+            for key, value in canonical.metadata:
+                lines.append(f"- {key}: {_dumps_canonical_json(value)}")
+        else:
+            lines.append("_none_")
+
+        lines.extend(["", "## Nodes"])
+        if canonical.nodes:
+            for node in canonical.nodes:
+                lines.extend(
+                    [
+                        f"### node:{node.node_id}",
+                        f"- kind: {_dumps_canonical_json(node.kind)}",
+                        f"- label: {_dumps_canonical_json(node.label)}",
+                        f"- digest_sha256: {_dumps_canonical_json(node.digest_sha256)}",
+                        f"- epistemic_state: {_dumps_canonical_json(node.epistemic_state)}",
+                        f"- attributes: {_dumps_canonical_json(dict(node.attributes))}",
+                    ]
+                )
+        else:
+            lines.append("_none_")
+
+        lines.extend(["", "## Edges"])
+        if canonical.edges:
+            for edge in canonical.edges:
+                lines.extend(
+                    [
+                        f"### edge:{edge.edge_id}",
+                        f"- source_id: {_dumps_canonical_json(edge.source_id)}",
+                        f"- target_id: {_dumps_canonical_json(edge.target_id)}",
+                        f"- relation: {_dumps_canonical_json(edge.relation)}",
+                        f"- attributes: {_dumps_canonical_json(dict(edge.attributes))}",
+                    ]
+                )
+        else:
+            lines.append("_none_")
+
+        payload = "\n".join(lines) + "\n"
+        return _build_export_artifact(self.format, canonical, payload)
+
+
+class ObjectGraphMarkdownValidator:
+    """Validador fail-closed `.og` com verificação de integridade referencial e round-trip."""
+
+    @property
+    def format(self) -> EvidenceGraphFormat:
+        return EvidenceGraphFormat.OG
+
+    def validate(
+        self,
+        payload: str,
+        *,
+        expected_graph_digest: str | None = None,
+    ) -> EvidenceGraphValidationResult:
+        """Valida documento `.og` Markdown, reconstruindo o grafo e checando integridade."""
+        bounds_err = _check_payload_bounds(payload, self.format)
+        if bounds_err is not None:
+            return bounds_err
+
+        try:
+            graph, declared_digest = _parse_og_markdown(payload)
+            recomputed_digest = graph.canonical_digest()
+            if not hmac.compare_digest(declared_digest, recomputed_digest):
+                return EvidenceGraphValidationResult(
+                    valid=False,
+                    format=self.format,
+                    rejection_code=EvidenceGraphRejectionCode.DIGEST_MISMATCH,
+                    message=(
+                        "Digest declarado no documento .og diverge do digest "
+                        "canônico recalculado do Evidence Graph F0.4."
+                    ),
+                    graph_id=graph.graph_id,
+                    graph_digest=recomputed_digest,
+                    node_count=len(graph.nodes),
+                    edge_count=len(graph.edges),
+                )
+            expected_err = _check_expected_digest(
+                recomputed_digest,
+                expected_graph_digest,
+                self.format,
+            )
+            if expected_err is not None:
+                return expected_err
+            return EvidenceGraphValidationResult(
+                valid=True,
+                format=self.format,
+                message="Documento .og válido com integridade referencial e digest verificados.",
+                graph_id=graph.graph_id,
+                graph_digest=recomputed_digest,
+                node_count=len(graph.nodes),
+                edge_count=len(graph.edges),
+                parsed_graph=graph,
+            )
+        except EvidenceGraphExportError as exc:
+            return EvidenceGraphValidationResult(
+                valid=False,
+                format=self.format,
+                rejection_code=exc.code,
+                message=exc.details,
+            )
+
+
+def _parse_og_kv_line(line: str) -> tuple[str, Any]:
+    """Extrai par `- key: <json>` de uma linha de lista Markdown `.og`."""
+    if not line.startswith("- ") or ":" not in line[2:]:
+        raise EvidenceGraphExportError(
+            f"Linha Markdown .og malformada: {line!r}.",
+            code=EvidenceGraphRejectionCode.MALFORMED_OG_MARKDOWN,
+        )
+    key_part, raw_val = line[2:].split(":", 1)
+    key = key_part.strip()
+    if not key:
+        raise EvidenceGraphExportError(
+            f"Chave vazia em linha Markdown .og: {line!r}.",
+            code=EvidenceGraphRejectionCode.MALFORMED_OG_MARKDOWN,
+        )
+    value = _loads_strict_json(
+        raw_val.strip(),
+        error_code=EvidenceGraphRejectionCode.MALFORMED_OG_MARKDOWN,
+    )
+    return key, value
+
+
+def _parse_og_markdown(payload: str) -> tuple[EvidenceGraphF04, str]:
+    """Analisa documento `.og` Markdown em modo estrito e retorna `(grafo, digest_declarado)`."""
+    lines = payload.splitlines()
+    if not lines or not lines[0].startswith("# ObjectGraph: "):
+        raise EvidenceGraphExportError(
+            "Cabeçalho '# ObjectGraph: <graph_id>' obrigatório ausente no documento .og.",
+            code=EvidenceGraphRejectionCode.MALFORMED_OG_MARKDOWN,
+        )
+    title_graph_id = lines[0][len("# ObjectGraph: ") :].strip()
+
+    section = "header"
+    header: dict[str, Any] = {}
+    metadata: dict[str, str] = {}
+    raw_nodes: list[dict[str, Any]] = []
+    raw_edges: list[dict[str, Any]] = []
+    current_item: dict[str, Any] | None = None
+    seen_sections: set[str] = set()
+
+    for line in lines[1:]:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped == "## Metadata":
+            section = "metadata"
+            seen_sections.add("metadata")
+            current_item = None
+            continue
+        if stripped == "## Nodes":
+            section = "nodes"
+            seen_sections.add("nodes")
+            current_item = None
+            continue
+        if stripped == "## Edges":
+            section = "edges"
+            seen_sections.add("edges")
+            current_item = None
+            continue
+        if stripped == "_none_":
+            if section not in {"metadata", "nodes", "edges"} or current_item is not None:
+                raise EvidenceGraphExportError(
+                    "Marcador '_none_' fora de seção vazia no documento .og.",
+                    code=EvidenceGraphRejectionCode.MALFORMED_OG_MARKDOWN,
+                )
+            continue
+
+        if section == "header":
+            key, val = _parse_og_kv_line(stripped)
+            if key in header:
+                raise EvidenceGraphExportError(
+                    f"Campo de cabeçalho duplicado no documento .og: '{key}'.",
+                    code=EvidenceGraphRejectionCode.MALFORMED_OG_MARKDOWN,
+                )
+            header[key] = val
+        elif section == "metadata":
+            key, val = _parse_og_kv_line(stripped)
+            if not isinstance(val, str):
+                raise EvidenceGraphExportError(
+                    f"Metadado '{key}' no documento .og deve ser string.",
+                    code=EvidenceGraphRejectionCode.METADATA_TYPE_INVALID,
+                )
+            if key in metadata:
+                raise EvidenceGraphExportError(
+                    f"Chave de metadado duplicada no documento .og: '{key}'.",
+                    code=EvidenceGraphRejectionCode.METADATA_TYPE_INVALID,
+                )
+            metadata[key] = val
+        elif section == "nodes":
+            if stripped.startswith("### node:"):
+                node_id = stripped[len("### node:") :].strip()
+                current_item = {"node_id": node_id}
+                raw_nodes.append(current_item)
+            elif current_item is not None:
+                key, val = _parse_og_kv_line(stripped)
+                if key in current_item:
+                    raise EvidenceGraphExportError(
+                        f"Campo duplicado '{key}' em nó .og.",
+                        code=EvidenceGraphRejectionCode.MALFORMED_OG_MARKDOWN,
+                    )
+                current_item[key] = val
+            else:
+                raise EvidenceGraphExportError(
+                    f"Conteúdo inesperado na seção Nodes do documento .og: {stripped!r}.",
+                    code=EvidenceGraphRejectionCode.MALFORMED_OG_MARKDOWN,
+                )
+        elif section == "edges":
+            if stripped.startswith("### edge:"):
+                edge_id = stripped[len("### edge:") :].strip()
+                current_item = {"edge_id": edge_id}
+                raw_edges.append(current_item)
+            elif current_item is not None:
+                key, val = _parse_og_kv_line(stripped)
+                if key in current_item:
+                    raise EvidenceGraphExportError(
+                        f"Campo duplicado '{key}' em aresta .og.",
+                        code=EvidenceGraphRejectionCode.MALFORMED_OG_MARKDOWN,
+                    )
+                current_item[key] = val
+            else:
+                raise EvidenceGraphExportError(
+                    f"Conteúdo inesperado na seção Edges do documento .og: {stripped!r}.",
+                    code=EvidenceGraphRejectionCode.MALFORMED_OG_MARKDOWN,
+                )
+
+    if seen_sections != {"metadata", "nodes", "edges"}:
+        raise EvidenceGraphExportError(
+            "Documento .og deve conter exatamente as seções Metadata, Nodes e Edges.",
+            code=EvidenceGraphRejectionCode.MALFORMED_OG_MARKDOWN,
+        )
+    if header.get("format") != OG_FORMAT_VERSION:
+        raise EvidenceGraphExportError(
+            f"Versão de formato .og inválida: {header.get('format')!r}.",
+            code=EvidenceGraphRejectionCode.MALFORMED_OG_MARKDOWN,
+        )
+    if header.get("graph_id") != title_graph_id:
+        raise EvidenceGraphExportError(
+            "graph_id do cabeçalho .og diverge do título '# ObjectGraph:'.",
+            code=EvidenceGraphRejectionCode.MALFORMED_OG_MARKDOWN,
+        )
+    declared_digest = _validate_optional_sha256(
+        header.get("graph_digest"),
+        field_name="graph_digest",
+    )
+    if declared_digest is None:
+        raise EvidenceGraphExportError(
+            "Campo 'graph_digest' obrigatório ausente no documento .og.",
+            code=EvidenceGraphRejectionCode.INVALID_DIGEST,
+        )
+
+    graph = EvidenceGraphF04.from_mapping(
+        {
+            "dependency_root_digest": header.get("dependency_root_digest"),
+            "edges": raw_edges,
+            "graph_id": header.get("graph_id"),
+            "metadata": metadata,
+            "nodes": raw_nodes,
+            "schema_version": header.get("schema_version"),
+        }
+    )
+    return graph, declared_digest
+
+
+# ---------------------------------------------------------------------------
+# 3. Formato `.graphml` — XML determinístico fail-closed anti-XXE
+# ---------------------------------------------------------------------------
+
+_GRAPHML_KEYS: tuple[tuple[str, str, str, str], ...] = (
+    ("g_schema_version", "graph", "schema_version", "string"),
+    ("g_graph_digest", "graph", "graph_digest", "string"),
+    ("g_dependency_root_digest", "graph", "dependency_root_digest", "string"),
+    ("g_metadata", "graph", "metadata_json", "string"),
+    ("n_kind", "node", "kind", "string"),
+    ("n_label", "node", "label", "string"),
+    ("n_digest_sha256", "node", "digest_sha256", "string"),
+    ("n_epistemic_state", "node", "epistemic_state", "string"),
+    ("n_attributes", "node", "attributes_json", "string"),
+    ("e_relation", "edge", "relation", "string"),
+    ("e_attributes", "edge", "attributes_json", "string"),
+)
+
+
+def _xml_data_line(indent: str, key: str, value: str) -> str:
+    return f"{indent}<data key={xml_quoteattr(key)}>{xml_escape(value)}</data>"
+
+
+class GraphMLExporter:
+    """Exportador determinístico `.graphml` com ordenação canônica por ID."""
+
+    @property
+    def format(self) -> EvidenceGraphFormat:
+        return EvidenceGraphFormat.GRAPHML
+
+    def export(self, graph: EvidenceGraphF04) -> EvidenceGraphExportArtifact:
+        """Exporta o Evidence Graph F0.4 em XML GraphML determinístico byte-a-byte."""
+        canonical = graph.canonicalized()
+        digest = canonical.canonical_digest()
+
+        lines: list[str] = [
+            '<?xml version="1.0" encoding="UTF-8"?>',
+            f"<graphml xmlns={xml_quoteattr(GRAPHML_NAMESPACE)}>",
+        ]
+        for key_id, scope, attr_name, attr_type in _GRAPHML_KEYS:
+            lines.append(
+                f"  <key id={xml_quoteattr(key_id)} for={xml_quoteattr(scope)} "
+                f"attr.name={xml_quoteattr(attr_name)} attr.type={xml_quoteattr(attr_type)}/>"
+            )
+
+        lines.append(f'  <graph id={xml_quoteattr(canonical.graph_id)} edgedefault="directed">')
+        lines.append(_xml_data_line("    ", "g_schema_version", canonical.schema_version))
+        lines.append(_xml_data_line("    ", "g_graph_digest", digest))
+        if canonical.dependency_root_digest is not None:
+            lines.append(
+                _xml_data_line(
+                    "    ",
+                    "g_dependency_root_digest",
+                    canonical.dependency_root_digest,
+                )
+            )
+        lines.append(
+            _xml_data_line("    ", "g_metadata", _dumps_canonical_json(dict(canonical.metadata)))
+        )
+
+        for node in canonical.nodes:
+            lines.append(f"    <node id={xml_quoteattr(node.node_id)}>")
+            lines.append(_xml_data_line("      ", "n_kind", node.kind))
+            lines.append(_xml_data_line("      ", "n_label", node.label))
+            if node.digest_sha256 is not None:
+                lines.append(_xml_data_line("      ", "n_digest_sha256", node.digest_sha256))
+            if node.epistemic_state is not None:
+                lines.append(_xml_data_line("      ", "n_epistemic_state", node.epistemic_state))
+            lines.append(
+                _xml_data_line(
+                    "      ",
+                    "n_attributes",
+                    _dumps_canonical_json(dict(node.attributes)),
+                )
+            )
+            lines.append("    </node>")
+
+        for edge in canonical.edges:
+            lines.append(
+                f"    <edge id={xml_quoteattr(edge.edge_id)} "
+                f"source={xml_quoteattr(edge.source_id)} "
+                f"target={xml_quoteattr(edge.target_id)}>"
+            )
+            lines.append(_xml_data_line("      ", "e_relation", edge.relation))
+            lines.append(
+                _xml_data_line(
+                    "      ",
+                    "e_attributes",
+                    _dumps_canonical_json(dict(edge.attributes)),
+                )
+            )
+            lines.append("    </edge>")
+
+        lines.extend(["  </graph>", "</graphml>"])
+        payload = "\n".join(lines) + "\n"
+        return _build_export_artifact(self.format, canonical, payload)
+
+
+def _strip_xml_ns(tag: str) -> str:
+    if "}" in tag:
+        return tag.split("}", 1)[1]
+    return tag
+
+
+def _parse_graphml_xml_fail_closed(payload: str) -> ET.Element:
+    """Executa parse XML estrito rejeitando explicitamente `<!DOCTYPE` e `<!ENTITY` (anti-XXE)."""
+    if "\x00" in payload:
+        raise EvidenceGraphExportError(
+            "Byte NUL proibido em payload .graphml.",
+            code=EvidenceGraphRejectionCode.MALFORMED_XML,
+        )
+    if _XXE_ENTITY_RE.search(payload):
+        raise EvidenceGraphExportError(
+            "Declaração <!ENTITY proibida em .graphml (proteção fail-closed anti-XXE).",
+            code=EvidenceGraphRejectionCode.XXE_ENTITY_FORBIDDEN,
+        )
+    if _XXE_DOCTYPE_RE.search(payload):
+        raise EvidenceGraphExportError(
+            "Declaração <!DOCTYPE proibida em .graphml (proteção fail-closed anti-XXE).",
+            code=EvidenceGraphRejectionCode.XXE_DOCTYPE_FORBIDDEN,
+        )
+
+    expat = xml_expat.ParserCreate()
+
+    def _forbid_doctype(*_args: Any) -> None:
+        raise EvidenceGraphExportError(
+            "Declaração DOCTYPE interceptada no parser XML (anti-XXE).",
+            code=EvidenceGraphRejectionCode.XXE_DOCTYPE_FORBIDDEN,
+        )
+
+    def _forbid_entity(*_args: Any) -> None:
+        raise EvidenceGraphExportError(
+            "Declaração ENTITY interceptada no parser XML (anti-XXE).",
+            code=EvidenceGraphRejectionCode.XXE_ENTITY_FORBIDDEN,
+        )
+
+    def _forbid_external_entity(*_args: Any) -> int:
+        raise EvidenceGraphExportError(
+            "Referência externa de entidade bloqueada no parser XML (anti-XXE).",
+            code=EvidenceGraphRejectionCode.XXE_ENTITY_FORBIDDEN,
+        )
+
+    expat.StartDoctypeDeclHandler = _forbid_doctype
+    expat.EntityDeclHandler = _forbid_entity
+    expat.UnparsedEntityDeclHandler = _forbid_entity
+    expat.ExternalEntityRefHandler = _forbid_external_entity
+
+    try:
+        expat.Parse(payload.encode("utf-8"), True)
+        return ET.fromstring(payload)
+    except EvidenceGraphExportError:
+        raise
+    except (xml_expat.ExpatError, ET.ParseError) as exc:
+        raise EvidenceGraphExportError(
+            f"XML .graphml malformado: {exc}.",
+            code=EvidenceGraphRejectionCode.MALFORMED_XML,
+        ) from exc
+
+
+class GraphMLValidator:
+    """Validador fail-closed `.graphml` com defesa anti-XXE e checagem referencial."""
+
+    @property
+    def format(self) -> EvidenceGraphFormat:
+        return EvidenceGraphFormat.GRAPHML
+
+    def validate(
+        self,
+        payload: str,
+        *,
+        expected_graph_digest: str | None = None,
+    ) -> EvidenceGraphValidationResult:
+        """Valida XML `.graphml`, bloqueia XXE e verifica integridade referencial e digest."""
+        bounds_err = _check_payload_bounds(payload, self.format)
+        if bounds_err is not None:
+            return bounds_err
+
+        try:
+            root = _parse_graphml_xml_fail_closed(payload)
+            if _strip_xml_ns(root.tag) != "graphml":
+                raise EvidenceGraphExportError(
+                    f"Elemento raiz .graphml inválido: {root.tag!r}.",
+                    code=EvidenceGraphRejectionCode.INVALID_GRAPHML_SCHEMA,
+                )
+
+            graph_elems = [child for child in root if _strip_xml_ns(child.tag) == "graph"]
+            if len(graph_elems) != 1:
+                raise EvidenceGraphExportError(
+                    "Documento .graphml deve conter exatamente um elemento <graph>.",
+                    code=EvidenceGraphRejectionCode.INVALID_GRAPHML_SCHEMA,
+                )
+            graph_el = graph_elems[0]
+            graph_id = _require_identifier(
+                graph_el.attrib.get("id", ""),
+                field_name="graph.id",
+                code=EvidenceGraphRejectionCode.EMPTY_GRAPH_ID,
+            )
+
+            graph_data: dict[str, str] = {}
+            raw_nodes: list[dict[str, Any]] = []
+            raw_edges: list[dict[str, Any]] = []
+            seen_node_ids: set[str] = set()
+            seen_edge_ids: set[str] = set()
+
+            for child in graph_el:
+                tag = _strip_xml_ns(child.tag)
+                if tag == "data":
+                    key = child.attrib.get("key", "")
+                    if key:
+                        graph_data[key] = child.text or ""
+                elif tag == "node":
+                    node_id = _require_identifier(
+                        child.attrib.get("id", ""),
+                        field_name="node.id",
+                        code=EvidenceGraphRejectionCode.INVALID_NODE_ID,
+                    )
+                    if node_id in seen_node_ids:
+                        raise EvidenceGraphExportError(
+                            f"node id duplicado em .graphml: '{node_id}'.",
+                            code=EvidenceGraphRejectionCode.DUPLICATE_NODE_ID,
+                        )
+                    seen_node_ids.add(node_id)
+                    node_data: dict[str, str] = {}
+                    for d in child:
+                        if _strip_xml_ns(d.tag) == "data":
+                            dkey = d.attrib.get("key", "")
+                            if dkey:
+                                node_data[dkey] = d.text or ""
+                    attrs_obj = _loads_strict_json(
+                        node_data.get("n_attributes", "{}"),
+                        error_code=EvidenceGraphRejectionCode.INVALID_GRAPHML_SCHEMA,
+                    )
+                    raw_nodes.append(
+                        {
+                            "attributes": attrs_obj,
+                            "digest_sha256": node_data.get("n_digest_sha256") or None,
+                            "epistemic_state": node_data.get("n_epistemic_state") or None,
+                            "kind": node_data.get("n_kind", ""),
+                            "label": node_data.get("n_label", ""),
+                            "node_id": node_id,
+                        }
+                    )
+                elif tag == "edge":
+                    edge_id = _require_identifier(
+                        child.attrib.get("id", ""),
+                        field_name="edge.id",
+                        code=EvidenceGraphRejectionCode.INVALID_EDGE_ID,
+                    )
+                    source_id = _require_identifier(
+                        child.attrib.get("source", ""),
+                        field_name="edge.source",
+                        code=EvidenceGraphRejectionCode.INVALID_NODE_ID,
+                    )
+                    target_id = _require_identifier(
+                        child.attrib.get("target", ""),
+                        field_name="edge.target",
+                        code=EvidenceGraphRejectionCode.INVALID_NODE_ID,
+                    )
+                    if edge_id in seen_edge_ids:
+                        raise EvidenceGraphExportError(
+                            f"edge id duplicado em .graphml: '{edge_id}'.",
+                            code=EvidenceGraphRejectionCode.DUPLICATE_EDGE_ID,
+                        )
+                    seen_edge_ids.add(edge_id)
+                    if source_id not in seen_node_ids or target_id not in seen_node_ids:
+                        raise EvidenceGraphExportError(
+                            f"Integridade referencial violada em aresta .graphml '{edge_id}': "
+                            f"source='{source_id}', target='{target_id}'.",
+                            code=EvidenceGraphRejectionCode.BROKEN_EDGE_REFERENCE,
+                        )
+                    edge_data: dict[str, str] = {}
+                    for d in child:
+                        if _strip_xml_ns(d.tag) == "data":
+                            dkey = d.attrib.get("key", "")
+                            if dkey:
+                                edge_data[dkey] = d.text or ""
+                    attrs_obj = _loads_strict_json(
+                        edge_data.get("e_attributes", "{}"),
+                        error_code=EvidenceGraphRejectionCode.INVALID_GRAPHML_SCHEMA,
+                    )
+                    raw_edges.append(
+                        {
+                            "attributes": attrs_obj,
+                            "edge_id": edge_id,
+                            "relation": edge_data.get("e_relation", ""),
+                            "source_id": source_id,
+                            "target_id": target_id,
+                        }
+                    )
+                else:
+                    raise EvidenceGraphExportError(
+                        f"Elemento inesperado em <graph> .graphml: {child.tag!r}.",
+                        code=EvidenceGraphRejectionCode.INVALID_GRAPHML_SCHEMA,
+                    )
+
+            metadata_obj = _loads_strict_json(
+                graph_data.get("g_metadata", "{}"),
+                error_code=EvidenceGraphRejectionCode.INVALID_GRAPHML_SCHEMA,
+            )
+            graph = EvidenceGraphF04.from_mapping(
+                {
+                    "dependency_root_digest": graph_data.get("g_dependency_root_digest") or None,
+                    "edges": raw_edges,
+                    "graph_id": graph_id,
+                    "metadata": metadata_obj,
+                    "nodes": raw_nodes,
+                    "schema_version": graph_data.get("g_schema_version", ""),
+                }
+            )
+            declared_digest = _validate_optional_sha256(
+                graph_data.get("g_graph_digest"),
+                field_name="g_graph_digest",
+            )
+            if declared_digest is None:
+                raise EvidenceGraphExportError(
+                    "Digest 'g_graph_digest' obrigatório ausente no documento .graphml.",
+                    code=EvidenceGraphRejectionCode.INVALID_DIGEST,
+                )
+            recomputed_digest = graph.canonical_digest()
+            if not hmac.compare_digest(declared_digest, recomputed_digest):
+                return EvidenceGraphValidationResult(
+                    valid=False,
+                    format=self.format,
+                    rejection_code=EvidenceGraphRejectionCode.DIGEST_MISMATCH,
+                    message="Digest declarado em .graphml diverge do digest canônico recalculado.",
+                    graph_id=graph.graph_id,
+                    graph_digest=recomputed_digest,
+                    node_count=len(graph.nodes),
+                    edge_count=len(graph.edges),
+                )
+            expected_err = _check_expected_digest(
+                recomputed_digest,
+                expected_graph_digest,
+                self.format,
+            )
+            if expected_err is not None:
+                return expected_err
+            return EvidenceGraphValidationResult(
+                valid=True,
+                format=self.format,
+                message="Documento .graphml válido (anti-XXE, integridade referencial e digest OK).",
+                graph_id=graph.graph_id,
+                graph_digest=recomputed_digest,
+                node_count=len(graph.nodes),
+                edge_count=len(graph.edges),
+                parsed_graph=graph,
+            )
+        except EvidenceGraphExportError as exc:
+            return EvidenceGraphValidationResult(
+                valid=False,
+                format=self.format,
+                rejection_code=exc.code,
+                message=exc.details,
+            )
+
+
+# ---------------------------------------------------------------------------
+# 4. Formato `.dot` — Graphviz determinístico com escape seguro
+# ---------------------------------------------------------------------------
+
+
+def _escape_dot_string(value: str) -> str:
+    """Escapa string estritamente para literal entre aspas duplas em Graphviz DOT."""
+    if "\x00" in value:
+        raise EvidenceGraphExportError(
+            "Byte NUL proibido em string Graphviz DOT.",
+            code=EvidenceGraphRejectionCode.UNSAFE_DOT_ESCAPE,
+        )
+    escaped = (
+        value.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+    )
+    return f'"{escaped}"'
+
+
+def _format_dot_attr_key(key: str) -> str:
+    """Formata chave de atributo DOT usando identificador seguro ou string escapada."""
+    if _DOT_IDENT_RE.match(key):
+        return key
+    return _escape_dot_string(key)
+
+
+def _format_dot_attr_list(attrs: dict[str, str]) -> str:
+    parts = [f"{_format_dot_attr_key(k)}={_escape_dot_string(attrs[k])}" for k in sorted(attrs)]
+    return "[" + ", ".join(parts) + "]"
+
+
+class DotGraphExporter:
+    """Exportador determinístico `.dot` (Graphviz) com escape estrito."""
+
+    @property
+    def format(self) -> EvidenceGraphFormat:
+        return EvidenceGraphFormat.DOT
+
+    def export(self, graph: EvidenceGraphF04) -> EvidenceGraphExportArtifact:
+        """Exporta o Evidence Graph F0.4 em formato Graphviz DOT determinístico byte-a-byte."""
+        canonical = graph.canonicalized()
+        digest = canonical.canonical_digest()
+
+        graph_attrs: dict[str, str] = {
+            "arkhe_digest": digest,
+            "arkhe_schema": canonical.schema_version,
+        }
+        if canonical.dependency_root_digest is not None:
+            graph_attrs["dependency_root_digest"] = canonical.dependency_root_digest
+        for key, value in canonical.metadata:
+            graph_attrs[f"meta_{key}"] = value
+
+        lines: list[str] = [
+            f"digraph {_escape_dot_string(canonical.graph_id)} {{",
+            f"  graph {_format_dot_attr_list(graph_attrs)};",
+        ]
+
+        for node in canonical.nodes:
+            node_attrs: dict[str, str] = {
+                "kind": node.kind,
+                "label": node.label,
+            }
+            if node.digest_sha256 is not None:
+                node_attrs["digest_sha256"] = node.digest_sha256
+            if node.epistemic_state is not None:
+                node_attrs["epistemic_state"] = node.epistemic_state
+            for key, value in node.attributes:
+                node_attrs[f"attr_{key}"] = value
+            lines.append(
+                f"  {_escape_dot_string(node.node_id)} {_format_dot_attr_list(node_attrs)};"
+            )
+
+        for edge in canonical.edges:
+            edge_attrs: dict[str, str] = {
+                "edge_id": edge.edge_id,
+                "relation": edge.relation,
+            }
+            for key, value in edge.attributes:
+                edge_attrs[f"attr_{key}"] = value
+            lines.append(
+                f"  {_escape_dot_string(edge.source_id)} -> {_escape_dot_string(edge.target_id)} "
+                f"{_format_dot_attr_list(edge_attrs)};"
+            )
+
+        lines.append("}")
+        payload = "\n".join(lines) + "\n"
+        return _build_export_artifact(self.format, canonical, payload)
+
+
+def _read_dot_quoted(text: str, start: int) -> tuple[str, int]:
+    """Lê string entre aspas duplas em DOT validando sequências de escape."""
+    if start >= len(text) or text[start] != '"':
+        raise EvidenceGraphExportError(
+            "Esperado literal DOT entre aspas duplas.",
+            code=EvidenceGraphRejectionCode.MALFORMED_DOT,
+        )
+    idx = start + 1
+    chars: list[str] = []
+    while idx < len(text):
+        ch = text[idx]
+        if ch == "\x00":
+            raise EvidenceGraphExportError(
+                "Byte NUL proibido em literal DOT.",
+                code=EvidenceGraphRejectionCode.UNSAFE_DOT_ESCAPE,
+            )
+        if ch == "\\":
+            if idx + 1 >= len(text):
+                raise EvidenceGraphExportError(
+                    "Escape truncado em literal DOT.",
+                    code=EvidenceGraphRejectionCode.UNSAFE_DOT_ESCAPE,
+                )
+            nxt = text[idx + 1]
+            if nxt == "\\":
+                chars.append("\\")
+            elif nxt == '"':
+                chars.append('"')
+            elif nxt == "n":
+                chars.append("\n")
+            elif nxt == "r":
+                chars.append("\r")
+            elif nxt == "t":
+                chars.append("\t")
+            else:
+                raise EvidenceGraphExportError(
+                    f"Sequência de escape DOT não permitida: '\\{nxt}'.",
+                    code=EvidenceGraphRejectionCode.UNSAFE_DOT_ESCAPE,
+                )
+            idx += 2
+            continue
+        if ch == '"':
+            return "".join(chars), idx + 1
+        if ch in ("\n", "\r"):
+            raise EvidenceGraphExportError(
+                "Quebra de linha não escapada em literal DOT.",
+                code=EvidenceGraphRejectionCode.UNSAFE_DOT_ESCAPE,
+            )
+        chars.append(ch)
+        idx += 1
+    raise EvidenceGraphExportError(
+        "Literal DOT sem fechamento de aspas duplas.",
+        code=EvidenceGraphRejectionCode.UNSAFE_DOT_ESCAPE,
+    )
+
+
+def _parse_dot_attr_block(text: str, start: int) -> tuple[dict[str, str], int]:
+    """Analisa bloco de atributos `[k="v", ...]` em modo estrito."""
+    idx = start
+    while idx < len(text) and text[idx] == " ":
+        idx += 1
+    if idx >= len(text) or text[idx] != "[":
+        raise EvidenceGraphExportError(
+            "Esperado bloco de atributos DOT '['.",
+            code=EvidenceGraphRejectionCode.MALFORMED_DOT,
+        )
+    idx += 1
+    attrs: dict[str, str] = {}
+    while idx < len(text):
+        while idx < len(text) and text[idx] == " ":
+            idx += 1
+        if idx < len(text) and text[idx] == "]":
+            return attrs, idx + 1
+        if idx < len(text) and text[idx] == '"':
+            key, idx = _read_dot_quoted(text, idx)
+        else:
+            key_start = idx
+            while idx < len(text) and (text[idx].isalnum() or text[idx] == "_"):
+                idx += 1
+            key = text[key_start:idx]
+            if not key or not _DOT_IDENT_RE.match(key):
+                raise EvidenceGraphExportError(
+                    f"Chave de atributo DOT inválida na posição {key_start}.",
+                    code=EvidenceGraphRejectionCode.MALFORMED_DOT,
+                )
+        while idx < len(text) and text[idx] == " ":
+            idx += 1
+        if idx >= len(text) or text[idx] != "=":
+            raise EvidenceGraphExportError(
+                f"Esperado '=' após chave de atributo DOT '{key}'.",
+                code=EvidenceGraphRejectionCode.MALFORMED_DOT,
+            )
+        idx += 1
+        while idx < len(text) and text[idx] == " ":
+            idx += 1
+        if idx < len(text) and text[idx] == "<":
+            raise EvidenceGraphExportError(
+                "Rótulo HTML-like '<...>' não escapado proibido em DOT.",
+                code=EvidenceGraphRejectionCode.UNSAFE_DOT_ESCAPE,
+            )
+        val, idx = _read_dot_quoted(text, idx)
+        if key in attrs:
+            raise EvidenceGraphExportError(
+                f"Atributo DOT duplicado: '{key}'.",
+                code=EvidenceGraphRejectionCode.MALFORMED_DOT,
+            )
+        attrs[key] = val
+        while idx < len(text) and text[idx] == " ":
+            idx += 1
+        if idx < len(text) and text[idx] == ",":
+            idx += 1
+            continue
+        if idx < len(text) and text[idx] == "]":
+            return attrs, idx + 1
+        raise EvidenceGraphExportError(
+            "Delimitador inválido em lista de atributos DOT.",
+            code=EvidenceGraphRejectionCode.MALFORMED_DOT,
+        )
+    raise EvidenceGraphExportError(
+        "Bloco de atributos DOT não fechado com ']'.",
+        code=EvidenceGraphRejectionCode.MALFORMED_DOT,
+    )
+
+
+class DotGraphValidator:
+    """Validador fail-closed `.dot` verificando escape seguro, estrutura e integridade."""
+
+    @property
+    def format(self) -> EvidenceGraphFormat:
+        return EvidenceGraphFormat.DOT
+
+    def validate(
+        self,
+        payload: str,
+        *,
+        expected_graph_digest: str | None = None,
+    ) -> EvidenceGraphValidationResult:
+        """Valida payload Graphviz `.dot` contra injeção de sintaxe e referências quebradas."""
+        bounds_err = _check_payload_bounds(payload, self.format)
+        if bounds_err is not None:
+            return bounds_err
+        if "\x00" in payload:
+            return EvidenceGraphValidationResult(
+                valid=False,
+                format=self.format,
+                rejection_code=EvidenceGraphRejectionCode.UNSAFE_DOT_ESCAPE,
+                message="Byte NUL proibido em payload .dot.",
+            )
+
+        try:
+            lines = [line.strip() for line in payload.splitlines() if line.strip()]
+            if len(lines) < 3:
+                raise EvidenceGraphExportError(
+                    "Documento .dot incompleto.",
+                    code=EvidenceGraphRejectionCode.MALFORMED_DOT,
+                )
+            header = lines[0]
+            if not header.startswith("digraph "):
+                raise EvidenceGraphExportError(
+                    "Documento .dot deve iniciar com 'digraph \"<graph_id>\" {'.",
+                    code=EvidenceGraphRejectionCode.MALFORMED_DOT,
+                )
+            graph_id, after_id = _read_dot_quoted(header, len("digraph "))
+            if header[after_id:].strip() != "{":
+                raise EvidenceGraphExportError(
+                    "Cabeçalho .dot malformado após identificador do grafo.",
+                    code=EvidenceGraphRejectionCode.MALFORMED_DOT,
+                )
+            graph_id = _require_identifier(
+                graph_id,
+                field_name="graph_id",
+                code=EvidenceGraphRejectionCode.EMPTY_GRAPH_ID,
+            )
+            if lines[-1] != "}":
+                raise EvidenceGraphExportError(
+                    "Documento .dot deve terminar com '}'.",
+                    code=EvidenceGraphRejectionCode.MALFORMED_DOT,
+                )
+
+            graph_attrs: dict[str, str] | None = None
+            node_ids: set[str] = set()
+            edge_ids: set[str] = set()
+            edge_endpoints: list[tuple[str, str, str]] = []
+
+            for stmt in lines[1:-1]:
+                if stmt.startswith("graph "):
+                    if graph_attrs is not None:
+                        raise EvidenceGraphExportError(
+                            "Declaração 'graph [...]' duplicada em .dot.",
+                            code=EvidenceGraphRejectionCode.MALFORMED_DOT,
+                        )
+                    attrs, end_idx = _parse_dot_attr_block(stmt, len("graph "))
+                    if stmt[end_idx:].strip() != ";":
+                        raise EvidenceGraphExportError(
+                            "Instrução 'graph' em .dot possui sufixo não permitido.",
+                            code=EvidenceGraphRejectionCode.UNSAFE_DOT_ESCAPE,
+                        )
+                    graph_attrs = attrs
+                elif stmt.startswith('"'):
+                    first_id, idx = _read_dot_quoted(stmt, 0)
+                    rest = stmt[idx:].lstrip(" ")
+                    if rest.startswith("->"):
+                        arrow_pos = stmt.find("->", idx)
+                        after_arrow = arrow_pos + 2
+                        while after_arrow < len(stmt) and stmt[after_arrow] == " ":
+                            after_arrow += 1
+                        second_id, idx2 = _read_dot_quoted(stmt, after_arrow)
+                        attrs, end_idx = _parse_dot_attr_block(stmt, idx2)
+                        if stmt[end_idx:].strip() != ";":
+                            raise EvidenceGraphExportError(
+                                "Instrução de aresta em .dot possui sufixo não permitido.",
+                                code=EvidenceGraphRejectionCode.UNSAFE_DOT_ESCAPE,
+                            )
+                        edge_id = _require_identifier(
+                            attrs.get("edge_id", ""),
+                            field_name="edge_id",
+                            code=EvidenceGraphRejectionCode.INVALID_EDGE_ID,
+                        )
+                        if edge_id in edge_ids:
+                            raise EvidenceGraphExportError(
+                                f"edge_id duplicado em .dot: '{edge_id}'.",
+                                code=EvidenceGraphRejectionCode.DUPLICATE_EDGE_ID,
+                            )
+                        edge_ids.add(edge_id)
+                        edge_endpoints.append((edge_id, first_id, second_id))
+                    else:
+                        attrs, end_idx = _parse_dot_attr_block(stmt, idx)
+                        if stmt[end_idx:].strip() != ";":
+                            raise EvidenceGraphExportError(
+                                "Instrução de nó em .dot possui sufixo não permitido.",
+                                code=EvidenceGraphRejectionCode.UNSAFE_DOT_ESCAPE,
+                            )
+                        nid = _require_identifier(
+                            first_id,
+                            field_name="node_id",
+                            code=EvidenceGraphRejectionCode.INVALID_NODE_ID,
+                        )
+                        if nid in node_ids:
+                            raise EvidenceGraphExportError(
+                                f"node_id duplicado em .dot: '{nid}'.",
+                                code=EvidenceGraphRejectionCode.DUPLICATE_NODE_ID,
+                            )
+                        node_ids.add(nid)
+                else:
+                    raise EvidenceGraphExportError(
+                        f"Instrução não permitida em .dot: {stmt!r}.",
+                        code=EvidenceGraphRejectionCode.UNSAFE_DOT_ESCAPE,
+                    )
+
+            if graph_attrs is None:
+                raise EvidenceGraphExportError(
+                    "Declaração obrigatória 'graph [...]' ausente em .dot.",
+                    code=EvidenceGraphRejectionCode.MALFORMED_DOT,
+                )
+            if graph_attrs.get("arkhe_schema") != EVIDENCE_GRAPH_F04_SCHEMA_VERSION:
+                raise EvidenceGraphExportError(
+                    f"arkhe_schema inválido em .dot: {graph_attrs.get('arkhe_schema')!r}.",
+                    code=EvidenceGraphRejectionCode.INVALID_SCHEMA_VERSION,
+                )
+            declared_digest = _validate_optional_sha256(
+                graph_attrs.get("arkhe_digest"),
+                field_name="arkhe_digest",
+            )
+            if declared_digest is None:
+                raise EvidenceGraphExportError(
+                    "Atributo obrigatório 'arkhe_digest' ausente em .dot.",
+                    code=EvidenceGraphRejectionCode.INVALID_DIGEST,
+                )
+
+            for edge_id, src, dst in edge_endpoints:
+                if src not in node_ids or dst not in node_ids:
+                    raise EvidenceGraphExportError(
+                        f"Integridade referencial violada na aresta .dot '{edge_id}': "
+                        f"source='{src}', target='{dst}'.",
+                        code=EvidenceGraphRejectionCode.BROKEN_EDGE_REFERENCE,
+                    )
+
+            expected_err = _check_expected_digest(
+                declared_digest,
+                expected_graph_digest,
+                self.format,
+            )
+            if expected_err is not None:
+                return expected_err
+
+            return EvidenceGraphValidationResult(
+                valid=True,
+                format=self.format,
+                message="Documento .dot válido com escape seguro e integridade referencial.",
+                graph_id=graph_id,
+                graph_digest=declared_digest,
+                node_count=len(node_ids),
+                edge_count=len(edge_ids),
+            )
+        except EvidenceGraphExportError as exc:
+            return EvidenceGraphValidationResult(
+                valid=False,
+                format=self.format,
+                rejection_code=exc.code,
+                message=exc.details,
+            )
+
+
+# ---------------------------------------------------------------------------
+# 5. Registro canônico e funções de fachada
+# ---------------------------------------------------------------------------
+
+_EXPORTERS: dict[EvidenceGraphFormat, EvidenceGraphExporter] = {
+    EvidenceGraphFormat.OG: ObjectGraphMarkdownExporter(),
+    EvidenceGraphFormat.GRAPHML: GraphMLExporter(),
+    EvidenceGraphFormat.DOT: DotGraphExporter(),
+    EvidenceGraphFormat.GAI: GaiEvidenceExporter(),
+}
+
+_VALIDATORS: dict[EvidenceGraphFormat, EvidenceGraphValidator] = {
+    EvidenceGraphFormat.OG: ObjectGraphMarkdownValidator(),
+    EvidenceGraphFormat.GRAPHML: GraphMLValidator(),
+    EvidenceGraphFormat.DOT: DotGraphValidator(),
+    EvidenceGraphFormat.GAI: GaiEvidenceValidator(),
+}
+
+
+def get_evidence_graph_exporter(fmt: EvidenceGraphFormat | str) -> EvidenceGraphExporter:
+    """Retorna o exportador determinístico canônico para o formato solicitado."""
+    resolved = EvidenceGraphFormat.coerce(fmt)
+    return _EXPORTERS[resolved]
+
+
+def get_evidence_graph_validator(fmt: EvidenceGraphFormat | str) -> EvidenceGraphValidator:
+    """Retorna o validador fail-closed canônico para o formato solicitado."""
+    resolved = EvidenceGraphFormat.coerce(fmt)
+    return _VALIDATORS[resolved]
+
+
+def export_evidence_graph(
+    graph: EvidenceGraphF04,
+    fmt: EvidenceGraphFormat | str,
+) -> EvidenceGraphExportArtifact:
+    """Exporta um `EvidenceGraphF04` no formato especificado."""
+    return get_evidence_graph_exporter(fmt).export(graph)
+
+
+def validate_evidence_graph_export(
+    payload: str,
+    fmt: EvidenceGraphFormat | str,
+    *,
+    expected_graph_digest: str | None = None,
+) -> EvidenceGraphValidationResult:
+    """Valida um artefato exportado do Evidence Graph F0.4 em modo fail-closed."""
+    try:
+        validator = get_evidence_graph_validator(fmt)
+    except EvidenceGraphExportError as exc:
+        return EvidenceGraphValidationResult(
+            valid=False,
+            format=EvidenceGraphFormat.GAI,
+            rejection_code=exc.code,
+            message=exc.details,
+        )
+    return validator.validate(payload, expected_graph_digest=expected_graph_digest)
+
+
+def export_all_evidence_graph_formats(
+    graph: EvidenceGraphF04,
+) -> dict[EvidenceGraphFormat, EvidenceGraphExportArtifact]:
+    """Exporta um `EvidenceGraphF04` para todos os quatro formatos canônicos."""
+    return {fmt: exporter.export(graph) for fmt, exporter in _EXPORTERS.items()}
