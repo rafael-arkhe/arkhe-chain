@@ -270,6 +270,30 @@ impl WormGraph {
             .insert(record_hash, anchor_ref);
         Ok(())
     }
+
+    /// Constrói um snapshot determinístico e verificado do Evidence Graph (F0.4).
+    pub async fn export_snapshot(
+        &self,
+    ) -> Result<export::EvidenceGraphSnapshot, export::GraphExportError> {
+        export::EvidenceGraphSnapshot::from_wormgraph(self).await
+    }
+
+    /// Exporta o Evidence Graph (F0.4) no formato solicitado (`.og`, `.graphml`, `.dot` ou `.gai`).
+    pub async fn export_graph(
+        &self,
+        format: export::GraphExportFormat,
+    ) -> Result<export::ExportArtifact, export::GraphExportError> {
+        let snapshot = self.export_snapshot().await?;
+        export::export_snapshot_as(&snapshot, format)
+    }
+
+    /// Valida em modo fail-closed um artefato exportado em `.og`, `.graphml`, `.dot` ou `.gai`.
+    pub fn validate_graph_export(
+        format: export::GraphExportFormat,
+        payload: &str,
+    ) -> Result<export::ValidationReport, export::GraphExportError> {
+        export::validate_export_payload(format, payload)
+    }
 }
 
 fn has_ancestor_of_kind(
