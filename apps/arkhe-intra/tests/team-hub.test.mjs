@@ -830,7 +830,7 @@ test('readValidatedBulkCsvFile rejects empty and oversized CSV files before read
   );
   assert.match(
     handlerMatch[0],
-    /setBatchDrawerError\([\s\S]*?cause instanceof Error && cause\.message \? cause\.message : 'Não foi possível ler o arquivo CSV selecionado\.'/,
+    /setBatchDrawerError\(\s*cause instanceof Error && cause\.message\s*\?\s*cause\.message\s*:\s*'Não foi possível ler o arquivo CSV selecionado\.'/,
     'handleBulkCsvFileChange must surface validation error messages in setBatchDrawerError',
   );
 });

@@ -225,6 +225,8 @@ export function formatTeamMembersCsv(
 }
 
 export const MAX_BULK_CSV_BYTES = 512 * 1024;
+const BULK_CSV_READ_ERROR = 'Não foi possível ler o arquivo CSV selecionado.';
+const BULK_CSV_EMPTY_ERROR = 'O arquivo CSV selecionado está vazio.';
 
 export interface BulkCsvFileLike {
   size: number;
@@ -232,9 +234,27 @@ export interface BulkCsvFileLike {
 }
 
 export async function readValidatedBulkCsvFile(
-  _file: BulkCsvFileLike | null | undefined,
-  _maxBytes: number = MAX_BULK_CSV_BYTES,
+  file: BulkCsvFileLike | null | undefined,
+  maxBytes: number = MAX_BULK_CSV_BYTES,
 ): Promise<string> {
-  throw new Error('readValidatedBulkCsvFile ainda não foi implementado.');
+  const effectiveMaxBytes =
+    Number.isFinite(maxBytes) && maxBytes > 0 ? maxBytes : MAX_BULK_CSV_BYTES;
+  if (!file || !Number.isFinite(file.size) || file.size < 0) {
+    throw new Error(BULK_CSV_READ_ERROR);
+  }
+  if (file.size === 0) {
+    throw new Error(BULK_CSV_EMPTY_ERROR);
+  }
+  if (file.size > effectiveMaxBytes) {
+    const limitKiB = Math.max(1, Math.floor(effectiveMaxBytes / 1024));
+    throw new Error(
+      `O arquivo CSV selecionado excede o limite máximo de ${limitKiB} KiB.`,
+    );
+  }
+  try {
+    return await file.text();
+  } catch {
+    throw new Error(BULK_CSV_READ_ERROR);
+  }
 }
 
