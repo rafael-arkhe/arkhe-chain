@@ -590,6 +590,55 @@ class HarnessArtifactBlock:
         """Calcula o digest SHA-256 canônico JCS (RFC 8785) do bloco `HarnessArtifactBlock`."""
         return sha256_jcs_canonical(self.to_canonical_dict())
 
+    @classmethod
+    def from_validated_prompt_artifacts(
+        cls,
+        artifact_paths: Iterable[str | Any],
+        *,
+        skills_digest_sha256: str,
+        tool_policy_sha256: str,
+        relative_to: str | Any | None = None,
+        policy: Any | None = None,
+    ) -> tuple[HarnessArtifactBlock, tuple[Any, ...]]:
+        """Constrói `HarnessArtifactBlock` após validar `.jinja`/`.j2`/`.prompt`/`.mdc` em modo fail-closed."""
+        from arkhe_runtime.jinja_ssti_guard import (
+            JinjaSstiGuardError,
+            compute_prompt_bundle_sha256,
+            validate_template_or_prompt_file,
+        )
+
+        paths = list(artifact_paths)
+        if not paths:
+            raise ModelArtifactManifestError(
+                "FAIL_CLOSED: from_validated_prompt_artifacts exige ao menos um artefato "
+                "`.jinja`, `.j2`, `.prompt` ou `.mdc`.",
+                reason="empty_prompt_bundle_artifacts",
+            )
+        try:
+            reports = tuple(
+                validate_template_or_prompt_file(
+                    item,
+                    policy=policy,
+                    relative_to=relative_to,
+                )
+                for item in paths
+            )
+            prompt_bundle_sha256 = compute_prompt_bundle_sha256(reports)
+        except JinjaSstiGuardError as exc:
+            raise ModelArtifactManifestError(
+                str(exc),
+                reason=exc.reason,
+                invariant=exc.invariant,
+            ) from exc
+
+        block = cls(
+            prompt_bundle_sha256=prompt_bundle_sha256,
+            skills_digest_sha256=skills_digest_sha256,
+            tool_policy_sha256=tool_policy_sha256,
+        )
+        block.to_canonical_dict()
+        return block, reports
+
 
 @dataclass(frozen=True)
 class ModelArtifactManifest:
