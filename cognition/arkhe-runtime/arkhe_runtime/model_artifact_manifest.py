@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import os
 import re
 import time
 import unicodedata
@@ -33,9 +34,16 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PublicKey,
 )
 
+from arkhe_runtime.anti_pickle_guard import (
+    UnsafePickleArtifactError,
+    assert_not_pickle_artifact,
+    assert_not_pickle_file,
+)
 from arkhe_runtime.artifact_security_validation import (
     PickleDeserializationBlockedError,
-    assert_not_pickle_artifact,
+)
+from arkhe_runtime.artifact_security_validation import (
+    assert_not_pickle_artifact as _assert_not_pickle_security,
 )
 from arkhe_runtime.eval_receipt import (
     EvaluatorKeyRegistry,
@@ -171,6 +179,21 @@ class ModelArtifactManifestError(ValueError):
         super().__init__(message)
         self.reason = reason
         self.invariant = invariant
+
+
+class _ManifestUnsafePickleError(ModelArtifactManifestError, UnsafePickleArtifactError):
+    """Erro fail-closed unificado para rejeição anti-pickle em `compute_weights_sha256`."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        artifact_path: str = "",
+        reason: str = "pickle_deserialization_forbidden",
+        invariant: str = MODEL_ARTIFACT_INVARIANT,
+    ) -> None:
+        ModelArtifactManifestError.__init__(self, message, reason=reason, invariant=invariant)
+        self.artifact_path = artifact_path
 
 
 class ModelRegistryLifecycleError(ValueError):
@@ -335,19 +358,30 @@ def _require_ed25519_signature_label(value: Any, field_name: str = "signature_la
     return parsed.value
 
 
-def compute_weights_sha256(weights_bytes: bytes) -> str:
-    """Calcula o digest SHA-256 hexadecimal minúsculo dos bytes serializados de pesos."""
+def compute_weights_sha256(
+    weights_bytes: bytes,
+    *,
+    artifact_path: str | os.PathLike[str] | None = None,
+) -> str:
+    """Calcula o digest SHA-256 hexadecimal minúsculo dos bytes serializados de pesos.
+
+    Rejeita em modo fail-closed artefatos `.pkl`/`.pickle` ou payloads pickle protocol 0–5.
+    """
     if not isinstance(weights_bytes, (bytes, bytearray, memoryview)) or len(weights_bytes) == 0:
         raise ModelArtifactManifestError(
             "weights_bytes deve ser sequência não vazia de bytes.",
             reason="empty_weights_bytes",
         )
     raw_bytes = bytes(weights_bytes)
+    artifact_path_str = os.fspath(artifact_path) if artifact_path is not None else None
+    artifact_label = artifact_path_str if artifact_path_str is not None else "<weights_bytes>"
     try:
-        assert_not_pickle_artifact(data=raw_bytes)
-    except PickleDeserializationBlockedError as exc:
-        raise ModelArtifactManifestError(
+        assert_not_pickle_artifact(artifact_label, raw_bytes[:4096])
+        _assert_not_pickle_security(path=artifact_path_str, data=raw_bytes)
+    except (UnsafePickleArtifactError, PickleDeserializationBlockedError) as exc:
+        raise _ManifestUnsafePickleError(
             f"FAIL_CLOSED: pesos em formato pickle bloqueados ({exc.reason}).",
+            artifact_path=artifact_label,
             reason="pickle_deserialization_forbidden",
         ) from exc
     return hashlib.sha256(raw_bytes).hexdigest()
@@ -1007,6 +1041,7 @@ class AiArtifactPin:
                     reason="invalid_artifact_uri",
                 )
             uri = _reject_placeholder_str(self.artifact_uri, "artifact_uri")
+            assert_not_pickle_artifact(uri, b"")
             uri_lower = uri.lower()
             if "/resolve/" in uri_lower:
                 if (
@@ -1393,6 +1428,9 @@ __all__ = [
     "PretrainingScaleTier",
     "QatProfileMetadata",
     "ResolvedModelArtifact",
+    "UnsafePickleArtifactError",
+    "assert_not_pickle_artifact",
+    "assert_not_pickle_file",
     "compute_weights_sha256",
     "is_mutable_model_alias",
     "sign_model_artifact_manifest",
