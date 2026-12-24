@@ -239,15 +239,20 @@ impl HostPaymentExecutor {
         idempotency_key: &str,
         payload: &SettlementRailRequest,
     ) -> Result<SettlementRailResponse, String> {
-        let resp = self
+        let req = self
             .client
             .post(url)
             .bearer_auth(credential_secret)
             .header("Idempotency-Key", idempotency_key)
-            .json(payload)
-            .send()
-            .await
-            .map_err(|e| format!("settlement rail transport error: {e}"))?;
+            .json(payload);
+        let resp = arkhe_telemetry::apply_w3c_trace_headers(
+            req,
+            |_, _| false,
+            |req, name, value| req.header(name, value),
+        )
+        .send()
+        .await
+        .map_err(|e| format!("settlement rail transport error: {e}"))?;
         let status = resp.status();
         if !status.is_success() {
             return Err(format!("settlement rail rejected payment: HTTP {status}"));

@@ -287,8 +287,9 @@ async fn http_witness_signer_propagates_w3c_traceparent_on_cosign_and_health_che
         })
         .await;
 
-    let observed: Arc<Mutex<Vec<(&'static str, Option<String>, Option<String>)>>> =
-        Arc::new(Mutex::new(Vec::new()));
+    type ObservedWitnessTraceHeaders =
+        Arc<Mutex<Vec<(&'static str, Option<String>, Option<String>)>>>;
+    let observed: ObservedWitnessTraceHeaders = Arc::new(Mutex::new(Vec::new()));
     let observed_head = Arc::clone(&observed);
     let observed_post = Arc::clone(&observed);
 

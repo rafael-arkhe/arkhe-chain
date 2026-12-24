@@ -1340,14 +1340,19 @@ impl HttpAp2RoleConnector {
         let url = format!("{}/v1/ap2/challenge", self.base_url);
         let token = self.mint_delegated_bearer(tenant_id)?;
         let epoch = self.next_fencing_epoch();
-        let resp = self
+        let req = self
             .client
             .post(&url)
             .bearer_auth(&token)
-            .header(crate::http_auth::HEADER_FENCING_EPOCH, epoch.to_string())
-            .send()
-            .await
-            .map_err(|e| format!("AP2 role service challenge request failed: {e}"))?;
+            .header(crate::http_auth::HEADER_FENCING_EPOCH, epoch.to_string());
+        let resp = arkhe_telemetry::apply_w3c_trace_headers(
+            req,
+            |_, _| false,
+            |req, name, value| req.header(name, value),
+        )
+        .send()
+        .await
+        .map_err(|e| format!("AP2 role service challenge request failed: {e}"))?;
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
@@ -1368,15 +1373,20 @@ impl HttpAp2RoleConnector {
         let url = format!("{}/v1/ap2/attest", self.base_url);
         let token = self.mint_delegated_bearer(tenant_id)?;
         let epoch = self.next_fencing_epoch();
-        let resp = self
+        let req = self
             .client
             .post(&url)
             .bearer_auth(&token)
             .header(crate::http_auth::HEADER_FENCING_EPOCH, epoch.to_string())
-            .json(request)
-            .send()
-            .await
-            .map_err(|e| format!("AP2 role service request failed: {e}"))?;
+            .json(request);
+        let resp = arkhe_telemetry::apply_w3c_trace_headers(
+            req,
+            |_, _| false,
+            |req, name, value| req.header(name, value),
+        )
+        .send()
+        .await
+        .map_err(|e| format!("AP2 role service request failed: {e}"))?;
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();

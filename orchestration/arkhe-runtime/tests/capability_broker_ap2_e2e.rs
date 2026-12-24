@@ -993,13 +993,31 @@ async fn ap2_autonomous_flow_and_authenticated_profile_combined_mandate_nonce_co
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ap2_role_connector_rejects_tampered_sd_jwt_replayed_unknown_and_expired_kb_nonces() {
+    static TELEMETRY_INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    TELEMETRY_INIT
+        .get_or_init(|| async {
+            let _ = arkhe_telemetry::init("arkhe-runtime-ap2-e2e-test", "info").await;
+        })
+        .await;
+
     let keys = TestKeys::deterministic();
-    let (role_url, role_task) = spawn_local_ap2_role_service(&keys).await;
+    let (role_url, role_task, role_trace_headers) =
+        spawn_local_ap2_role_service_with_trace_capture(&keys).await;
     let connector = HttpAp2RoleConnector::new(&role_url, TEST_AP2_DELEGATION_KEY.to_vec()).unwrap();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs() as i64;
+
+    let parent_trace_id = "0af7651916cd43dd8448eb211c80319c";
+    let mut incoming_trace = HashMap::new();
+    incoming_trace.insert(
+        "traceparent".to_string(),
+        format!("00-{parent_trace_id}-b7ad6b7169203331-01"),
+    );
+    incoming_trace.insert("tracestate".to_string(), "arkhe=ap2-role".to_string());
+    let ap2_span = tracing::info_span!("test.ap2_role_connector.negative_suite");
+    arkhe_telemetry::restore_parent(&ap2_span, &incoming_trace);
 
     let (intent, _worker, _policy, proof) = build_real_ap2_payment_bundle(
         &connector,
@@ -1011,7 +1029,36 @@ async fn ap2_role_connector_rejects_tampered_sd_jwt_replayed_unknown_and_expired
         None,
         now,
     )
+    .instrument(ap2_span)
     .await;
+
+    {
+        let observed = role_trace_headers.lock().unwrap();
+        for expected_path in ["/v1/ap2/challenge", "/v1/ap2/attest"] {
+            let matching: Vec<_> = observed
+                .iter()
+                .filter(|(path, _, _)| path == expected_path)
+                .collect();
+            assert!(
+                !matching.is_empty(),
+                "mock arkhe-ap2-role deve receber requisição em {expected_path}"
+            );
+            for (_, tp, ts) in matching {
+                let received_tp = tp.as_deref().unwrap_or_else(|| {
+                    panic!(
+                        "mock arkhe-ap2-role em {expected_path} deve receber cabeçalho W3C traceparent"
+                    )
+                });
+                let parts: Vec<&str> = received_tp.split('-').collect();
+                assert_eq!(parts.len(), 4, "traceparent inválido: {received_tp}");
+                assert_eq!(parts[0], "00");
+                assert_eq!(parts[1], parent_trace_id);
+                assert_eq!(parts[2].len(), 16);
+                assert_eq!(parts[3].len(), 2);
+                assert_eq!(ts.as_deref(), Some("arkhe=ap2-role"));
+            }
+        }
+    }
 
     let base_req = Ap2AttestRequest {
         flow: Ap2Flow::Direct,
