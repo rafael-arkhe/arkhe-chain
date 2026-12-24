@@ -111,6 +111,18 @@ from arkhe_runtime.growth_cro_gates import (
     UtmSanitizationResult,
     compute_fixed_horizon_sample_size,
 )
+from arkhe_runtime.portable_artifact_validator import (
+    PORTABLE_ARTIFACT_INVARIANT,
+    PORTABLE_ARTIFACT_VALIDATOR_SCHEMA_VERSION,
+    PortableArtifactFormat,
+    PortableArtifactLimits,
+    PortableArtifactValidationError,
+    PortableArtifactValidator,
+    UnifiedPortableArtifactValidator,
+    ValidationVerdict,
+    validate_portable_artifact,
+    validate_portable_artifact_bundle,
+)
 from arkhe_runtime.softspace2_kv_lifecycle import Softspace2KvLifecycleController
 from arkhe_runtime.softspace2_phase0 import (
     CANONICAL_SOFTSPACE2_CONTRACT_RELPATH,
@@ -214,6 +226,16 @@ __all__ = [
     "validate_algorithm_card",
     "verify_gmm_covariance_regularization",
     "verify_svm_kkt_conditions",
+    "PORTABLE_ARTIFACT_INVARIANT",
+    "PORTABLE_ARTIFACT_VALIDATOR_SCHEMA_VERSION",
+    "PortableArtifactFormat",
+    "PortableArtifactLimits",
+    "PortableArtifactValidationError",
+    "PortableArtifactValidator",
+    "UnifiedPortableArtifactValidator",
+    "ValidationVerdict",
+    "validate_portable_artifact",
+    "validate_portable_artifact_bundle",
     "PHASE0_OD_IDS",
     "CapacitySpecification",
     "CapacityUnit",
