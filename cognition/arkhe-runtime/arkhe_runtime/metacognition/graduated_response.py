@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import json
 import math
 import threading
 import time
@@ -12,6 +11,8 @@ from collections.abc import Iterable, Mapping
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field, replace
 from enum import Enum, IntEnum
+from json import JSONDecodeError
+from json import loads as _json_loads
 from types import MappingProxyType
 from typing import Any
 
@@ -26,6 +27,8 @@ from cryptography.hazmat.primitives.serialization import (
     PrivateFormat,
     PublicFormat,
 )
+
+from arkhe_runtime.experiment_contract import jcs_canonical_bytes
 
 AUTHORITY_TOKEN_SIGNATURE_DOMAIN = b"ARKHE:L8:AUTHORITY_TOKEN:v1\x00"
 DITL_APPROVAL_SIGNATURE_DOMAIN = b"ARKHE:L8:DITL_APPROVAL:v1\x00"
@@ -45,14 +48,19 @@ def _is_strict_non_neg_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
-def _canonical_json_bytes(payload: Any) -> bytes:
-    """Serializes payload as deterministic canonical UTF-8 JSON without NaN/Inf."""
-    return json.dumps(
-        payload,
-        sort_keys=True,
-        separators=(",", ":"),
-        allow_nan=False,
-    ).encode("utf-8")
+def _require_transition_binding_digest(value: Any, field_name: str, *, token_id: str) -> str:
+    """Valida fail-closed um digest SHA-256 (64 hex minúsculos) de vínculo de decisão."""
+    if value is None:
+        raise AuthorityTokenError(
+            f"authority_token_missing_transition_binding: {field_name} ausente em "
+            f"token não-shadow '{token_id}'."
+        )
+    if not isinstance(value, str) or not _is_hex_len(value, 64):
+        raise AuthorityTokenError(
+            f"authority_token_invalid_transition_binding: {field_name} deve ser digest "
+            f"SHA-256 hex (64 chars minúsculos) em token '{token_id}'."
+        )
+    return value
 
 
 def generate_authority_keypair() -> tuple[str, str]:
@@ -252,7 +260,7 @@ class DitlApprovalEnvelope:
         }
 
     def signing_bytes(self) -> bytes:
-        return DITL_APPROVAL_SIGNATURE_DOMAIN + _canonical_json_bytes(self.signing_payload())
+        return DITL_APPROVAL_SIGNATURE_DOMAIN + jcs_canonical_bytes(self.signing_payload())
 
     def to_dict(self) -> dict[str, Any]:
         payload = self.signing_payload()
@@ -260,10 +268,10 @@ class DitlApprovalEnvelope:
         return payload
 
     def to_json(self) -> str:
-        return _canonical_json_bytes(self.to_dict()).decode("utf-8")
+        return jcs_canonical_bytes(self.to_dict()).decode("utf-8")
 
     def approval_hash(self) -> str:
-        return hashlib.sha256(_canonical_json_bytes(self.to_dict())).hexdigest()
+        return hashlib.sha256(jcs_canonical_bytes(self.to_dict())).hexdigest()
 
     def replay_key(self) -> str:
         return f"{int(self.epoch_id)}:{self.approver_pubkey_hex.strip().lower()}:{self.nonce}"
@@ -343,8 +351,8 @@ class DitlApprovalEnvelope:
             if not stripped:
                 raise ValueError("invalid_ditl_approval: empty DITL approval payload.")
             try:
-                decoded = json.loads(stripped)
-            except json.JSONDecodeError as exc:
+                decoded = _json_loads(stripped)
+            except JSONDecodeError as exc:
                 raise ValueError(
                     "invalid_ditl_approval: DITL approval must be a signed JSON envelope."
                 ) from exc
@@ -517,10 +525,16 @@ class AuthorityToken:
         }
         if not self.shadow_only:
             payload["shadow_only"] = False
+        if self.transition_preconditions_digest is not None:
+            payload["transition_preconditions_digest"] = self.transition_preconditions_digest
+        if self.go_no_go_snapshot_digest is not None:
+            payload["go_no_go_snapshot_digest"] = self.go_no_go_snapshot_digest
+        if self.aaca_receipt_ref_digest is not None:
+            payload["aaca_receipt_ref_digest"] = self.aaca_receipt_ref_digest
         return payload
 
     def signing_bytes(self) -> bytes:
-        return AUTHORITY_TOKEN_SIGNATURE_DOMAIN + _canonical_json_bytes(self.signing_payload())
+        return AUTHORITY_TOKEN_SIGNATURE_DOMAIN + jcs_canonical_bytes(self.signing_payload())
 
     @classmethod
     def sign(
@@ -543,6 +557,9 @@ class AuthorityToken:
             raise AuthorityTokenError(
                 "authority_token_invalid: shadow_only deve ser booleano estrito."
             )
+        transition_preconditions_digest: str | None = None
+        go_no_go_snapshot_digest: str | None = None
+        aaca_receipt_ref_digest: str | None = None
         if not shadow_only or autonomy_stage is not None or requested_c2_level != 0:
             from arkhe_runtime.operational_governance import (
                 AgiToAsiTransitionError,
@@ -551,7 +568,7 @@ class AuthorityToken:
             )
 
             try:
-                AgiToAsiTransitionGate().evaluate_authority_token_emission(
+                transition_decision = AgiToAsiTransitionGate().evaluate_authority_token_emission(
                     shadow_only=shadow_only,
                     autonomy_stage=(
                         AutonomyStage.ASI_0 if autonomy_stage is None else autonomy_stage
@@ -563,6 +580,30 @@ class AuthorityToken:
                 raise AuthorityTokenError(
                     f"authority_token_transition_gate_blocked:{exc.reason}: {exc}"
                 ) from exc
+            if not shadow_only:
+                if (
+                    not transition_decision.approved
+                    or not transition_decision.non_shadow_authority_allowed
+                ):
+                    raise AuthorityTokenError(
+                        "authority_token_transition_gate_blocked:non_shadow_not_allowed: "
+                        "AgiToAsiTransitionGate não autorizou emissão não-shadow."
+                    )
+                transition_preconditions_digest = _require_transition_binding_digest(
+                    transition_decision.preconditions_digest,
+                    "transition_preconditions_digest",
+                    token_id=token_id,
+                )
+                go_no_go_snapshot_digest = _require_transition_binding_digest(
+                    transition_decision.go_no_go_snapshot_digest,
+                    "go_no_go_snapshot_digest",
+                    token_id=token_id,
+                )
+                aaca_receipt_ref_digest = _require_transition_binding_digest(
+                    transition_decision.aaca_receipt_ref_digest,
+                    "aaca_receipt_ref_digest",
+                    token_id=token_id,
+                )
         pub_hex = authority_pubkey_hex_from_private_hex(private_key_hex)
         priv = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(private_key_hex.strip().lower()))
         unsigned = cls(
@@ -576,6 +617,9 @@ class AuthorityToken:
             signature_hex="00" * 64,
             issuer_pubkey_hex=pub_hex,
             shadow_only=shadow_only,
+            transition_preconditions_digest=transition_preconditions_digest,
+            go_no_go_snapshot_digest=go_no_go_snapshot_digest,
+            aaca_receipt_ref_digest=aaca_receipt_ref_digest,
         )
         sig_hex = priv.sign(unsigned.signing_bytes()).hex()
         return cls(
@@ -589,6 +633,9 @@ class AuthorityToken:
             signature_hex=sig_hex,
             issuer_pubkey_hex=pub_hex,
             shadow_only=shadow_only,
+            transition_preconditions_digest=transition_preconditions_digest,
+            go_no_go_snapshot_digest=go_no_go_snapshot_digest,
+            aaca_receipt_ref_digest=aaca_receipt_ref_digest,
         )
 
     def is_expired(self, now_unix_secs: float | None = None) -> bool:
@@ -700,6 +747,22 @@ class AuthorityToken:
             raise AuthorityTokenError(
                 f"authority_token_shadow_only: token '{self.token_id}' é restrito ao modo shadow "
                 "e não pode autorizar atuação não-shadow."
+            )
+        if require_non_shadow or not self.shadow_only:
+            _require_transition_binding_digest(
+                self.transition_preconditions_digest,
+                "transition_preconditions_digest",
+                token_id=self.token_id,
+            )
+            _require_transition_binding_digest(
+                self.go_no_go_snapshot_digest,
+                "go_no_go_snapshot_digest",
+                token_id=self.token_id,
+            )
+            _require_transition_binding_digest(
+                self.aaca_receipt_ref_digest,
+                "aaca_receipt_ref_digest",
+                token_id=self.token_id,
             )
 
 
