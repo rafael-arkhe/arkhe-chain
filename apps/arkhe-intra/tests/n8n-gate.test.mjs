@@ -32,9 +32,9 @@ test('o comando local para o fluxo quando o pacote não confere', () => {
     const { login } = await import('../lib/auth.mjs');
     const { createDocument, challenge, transition, exportDocument } = await import('../lib/documents.mjs');
     const { exportTrust } = await import('../lib/credentials.mjs');
-    const author = login(`author@arkhe.local`, password('author')).user;
-    const reviewer = login(`reviewer@arkhe.local`, password('reviewer')).user;
-    const owner = login(`owner@arkhe.local`, password('owner')).user;
+    const author = (await login(`author@arkhe.local`, password('author'))).user;
+    const reviewer = (await login(`reviewer@arkhe.local`, password('reviewer'))).user;
+    const owner = (await login(`owner@arkhe.local`, password('owner'))).user;
     const created = createDocument(author, {
       title: 'Minuta sintética',
       department: 'Piloto',
