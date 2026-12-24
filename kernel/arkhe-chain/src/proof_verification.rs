@@ -252,31 +252,103 @@ pub struct EvmStaticCallGroth16Verifier {
     auth: Option<RpcAuth>,
 }
 
+fn is_forbidden_link_local_or_metadata_ip(host: &str) -> bool {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_link_local(),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            let segs = v6.segments();
+            if (segs[0] & 0xffc0) == 0xfe80 {
+                return true;
+            }
+            let is_v4_embedded = segs[0] == 0
+                && segs[1] == 0
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && (segs[5] == 0xffff || segs[5] == 0);
+            is_v4_embedded && (segs[6] >> 8) == 169 && (segs[6] & 0xff) == 254
+        }
+        Err(_) => false,
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(std::net::IpAddr::V6(v6)) => v6.is_loopback(),
+        Err(_) => false,
+    }
+}
+
 fn validate_evm_verifier_rpc_url(raw: &str) -> Result<String, ChainError> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty()
+        || trimmed.contains('\r')
+        || trimmed.contains('\n')
+        || trimmed.contains('\0')
+    {
         return Err(ChainError::RpcUnavailable);
     }
-    Ok(trimmed.to_string())
+    let parsed = reqwest::Url::parse(trimmed).map_err(|_| ChainError::RpcUnavailable)?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ChainError::RpcUnavailable);
+    }
+    let scheme = parsed.scheme();
+    if scheme != "https" && scheme != "http" {
+        return Err(ChainError::RpcUnavailable);
+    }
+    let host = parsed.host_str().ok_or(ChainError::RpcUnavailable)?;
+    if is_forbidden_link_local_or_metadata_ip(host) {
+        return Err(ChainError::RpcUnavailable);
+    }
+    if scheme == "http" && !is_loopback_host(host) {
+        return Err(ChainError::RpcUnavailable);
+    }
+    Ok(parsed.to_string())
 }
 
 fn build_evm_verifier_http_client(timeout: Duration) -> Result<reqwest::Client, ChainError> {
-    let _ = DEFAULT_EVM_VERIFIER_CONNECT_TIMEOUT;
+    let connect_timeout = DEFAULT_EVM_VERIFIER_CONNECT_TIMEOUT.min(timeout);
     reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(connect_timeout)
         .timeout(timeout)
         .build()
         .map_err(|_| ChainError::RpcUnavailable)
 }
 
 async fn read_evm_verifier_body_bounded(
-    response: reqwest::Response,
-    _max_bytes: usize,
+    mut response: reqwest::Response,
+    max_bytes: usize,
 ) -> Result<Vec<u8>, ChainError> {
-    response
-        .bytes()
+    if let Some(len) = response.content_length() {
+        if len > max_bytes as u64 {
+            return Err(ChainError::RpcUnavailable);
+        }
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .map(|b| b.to_vec())
-        .map_err(|_| ChainError::RpcUnavailable)
+        .map_err(|_| ChainError::RpcUnavailable)?
+    {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(ChainError::RpcUnavailable);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 impl EvmStaticCallGroth16Verifier {
@@ -399,6 +471,9 @@ impl EvmStaticCallGroth16Verifier {
                     reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
                 ) {
                     return Err(ChainError::RpcAuth);
+                }
+                if response.status().is_redirection() {
+                    return Err(ChainError::RpcUnavailable);
                 }
                 if !response.status().is_success() {
                     return Err(ChainError::RpcUnavailable);

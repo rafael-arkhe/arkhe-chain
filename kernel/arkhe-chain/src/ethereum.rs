@@ -935,27 +935,93 @@ struct ParsedEthEndpoint {
     path_and_query: String,
 }
 
+fn is_forbidden_link_local_or_metadata_ip(host: &str) -> bool {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_link_local(),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            let segs = v6.segments();
+            if (segs[0] & 0xffc0) == 0xfe80 {
+                return true;
+            }
+            let is_v4_embedded = segs[0] == 0
+                && segs[1] == 0
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && (segs[5] == 0xffff || segs[5] == 0);
+            is_v4_embedded && (segs[6] >> 8) == 169 && (segs[6] & 0xff) == 254
+        }
+        Err(_) => false,
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(std::net::IpAddr::V6(v6)) => v6.is_loopback(),
+        Err(_) => false,
+    }
+}
+
 fn parse_and_validate_eth_endpoint(endpoint: &str) -> Result<ParsedEthEndpoint, ChainError> {
-    let _ = DEFAULT_ETH_RPC_CONNECT_TIMEOUT;
-    let (secure, rest) = if let Some(rest) = endpoint.strip_prefix("https://") {
-        (true, rest)
-    } else if let Some(rest) = endpoint.strip_prefix("http://") {
-        (false, rest)
-    } else {
+    let trimmed = endpoint.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\r')
+        || trimmed.contains('\n')
+        || trimmed.contains('\0')
+    {
         return Err(ChainError::RpcUnavailable);
+    }
+    let parsed = reqwest::Url::parse(trimmed).map_err(|_| ChainError::RpcUnavailable)?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ChainError::RpcUnavailable);
+    }
+    let scheme = parsed.scheme();
+    let secure = match scheme {
+        "https" => true,
+        "http" => false,
+        _ => return Err(ChainError::RpcUnavailable),
     };
-    let (host_port, path) = rest.split_once('/').unwrap_or((rest, ""));
-    let (host, port) = host_port
-        .split_once(':')
-        .unwrap_or((host_port, if secure { "443" } else { "80" }));
-    let port: u16 = port.parse().map_err(|_| ChainError::RpcUnavailable)?;
+    let host_str = parsed.host_str().ok_or(ChainError::RpcUnavailable)?;
+    if is_forbidden_link_local_or_metadata_ip(host_str) {
+        return Err(ChainError::RpcUnavailable);
+    }
+    if !secure && !is_loopback_host(host_str) {
+        return Err(ChainError::RpcUnavailable);
+    }
+    let port = parsed
+        .port_or_known_default()
+        .ok_or(ChainError::RpcUnavailable)?;
+    let bare_host = host_str
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host_str);
+    let host_header = match parsed.port() {
+        Some(explicit_port) => format!("{host_str}:{explicit_port}"),
+        None => host_str.to_string(),
+    };
+    let path_and_query = match parsed.query() {
+        Some(query) => format!("{}?{query}", parsed.path()),
+        None => parsed.path().to_string(),
+    };
     Ok(ParsedEthEndpoint {
         secure,
-        connect_host: host.to_string(),
-        tls_domain: host.to_string(),
-        host_header: host_port.to_string(),
+        connect_host: bare_host.to_string(),
+        tls_domain: bare_host.to_string(),
+        host_header,
         port,
-        path_and_query: format!("/{path}"),
+        path_and_query,
     })
 }
 
@@ -970,8 +1036,35 @@ pub(crate) fn post_json_with_config(
         Some(cfg) => cfg.format_header_line()?,
         None => String::new(),
     };
-    let mut stream = std::net::TcpStream::connect((parsed.connect_host.as_str(), parsed.port))
-        .map_err(|_| ChainError::RpcUnavailable)?;
+    let addrs: Vec<std::net::SocketAddr> =
+        std::net::ToSocketAddrs::to_socket_addrs(&(parsed.connect_host.as_str(), parsed.port))
+            .map_err(|_| ChainError::RpcUnavailable)?
+            .collect();
+    if addrs.is_empty() {
+        return Err(ChainError::RpcUnavailable);
+    }
+    let mut connected = None;
+    let mut saw_timeout = false;
+    for addr in addrs {
+        if is_forbidden_link_local_or_metadata_ip(&addr.ip().to_string()) {
+            return Err(ChainError::RpcUnavailable);
+        }
+        match std::net::TcpStream::connect_timeout(&addr, DEFAULT_ETH_RPC_CONNECT_TIMEOUT) {
+            Ok(stream) => {
+                connected = Some(stream);
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
+                saw_timeout = true;
+            }
+            Err(_) => {}
+        }
+    }
+    let mut stream = connected.ok_or(if saw_timeout {
+        ChainError::RpcTimeout
+    } else {
+        ChainError::RpcUnavailable
+    })?;
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(5)))
         .map_err(|_| ChainError::RpcTimeout)?;
@@ -1056,6 +1149,7 @@ fn take_body(buf: &[u8]) -> Result<Option<Vec<u8>>, ChainError> {
         return decode_chunked(payload);
     }
     match content_length(head) {
+        Some(len) if len > RPC_BODY_LIMIT => Err(ChainError::RpcUnavailable),
         Some(len) if payload.len() >= len => Ok(Some(payload[..len].to_vec())),
         Some(_) => Ok(None),
         None => Ok(None),
