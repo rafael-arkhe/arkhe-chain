@@ -1,6 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {readdirSync, readFileSync, statSync} from 'node:fs';
+import {mkdtempSync, readdirSync, readFileSync, rmSync, statSync} from 'node:fs';
+import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {OFFLINE_CSP} from '../src/security-headers.ts';
 
@@ -209,8 +210,13 @@ test('POST /api/csp-report retorna 204, deduplica em 10min e rejeita payload > 6
   );
   assert.match(
     serverTs,
-    /app\.post\(\s*(?:REPORT_URI|['"]\/api\/csp-report['"])\s*,\s*createCspReportHandler\(\s*\{\s*appScope:\s*['"]preflight['"]\s*\}\s*\)\s*\)/,
-    'server.ts deve montar POST /api/csp-report com createCspReportHandler({ appScope: "preflight" })',
+    /ARKHE_CSP_REPORT_DB_PATH/,
+    'server.ts deve ler ARKHE_CSP_REPORT_DB_PATH para persistência SQLite de relatórios CSP',
+  );
+  assert.match(
+    serverTs,
+    /app\.post\(\s*(?:REPORT_URI|['"]\/api\/csp-report['"])\s*,\s*createCspReportHandler\(\s*\{[\s\S]*?appScope:\s*['"]preflight['"][\s\S]*?storePath:\s*cspReportDbPath[\s\S]*?\}\s*\)\s*,?\s*\)/,
+    'server.ts deve montar POST /api/csp-report com createCspReportHandler({ appScope: "preflight", storePath })',
   );
   const cspPostIdx = serverTs.indexOf('createCspReportHandler');
   const expressJsonIdx = serverTs.indexOf('express.json(');
@@ -348,6 +354,137 @@ test('POST /api/csp-report retorna 204, deduplica em 10min e rejeita payload > 6
   } finally {
     server.closeAllConnections();
     await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+  }
+});
+
+test('POST /api/csp-report persiste em SQLite 7d entre reinícios, exporta telemetria JCS e bloqueia cross-app scope spoofing', async () => {
+  const {default: express} = await import('express');
+  const {
+    DEDUP_WINDOW_MS,
+    REPORT_URI,
+    canonicalizeJcs,
+    createCspReportHandler,
+    exportCspTelemetry7d,
+  } = await import('@arkhe/offline-web-policy');
+
+  const tempDir = mkdtempSync(join(tmpdir(), 'arkhe-preflight-csp-7d-'));
+  const dbPath = join(tempDir, 'preflight-csp-reports.sqlite');
+  let currentTime = Date.UTC(2026, 11, 1, 12, 0, 0);
+
+  const legitimateBody = JSON.stringify({
+    'csp-report': {
+      'document-uri': 'http://127.0.0.1:3000/',
+      'violated-directive': "require-trusted-types-for 'script'",
+      'blocked-uri': 'trusted-types-sink',
+      'script-sample': 'el.innerHTML = payload',
+    },
+  });
+  const extensionBody = JSON.stringify([
+    {
+      type: 'csp-violation',
+      url: 'http://127.0.0.1:3000/',
+      body: {
+        documentURL: 'http://127.0.0.1:3000/',
+        effectiveDirective: 'trusted-types',
+        blockedURL: 'chrome-extension://ext-id/content.js',
+        sample: 'ext-hook',
+      },
+    },
+  ]);
+
+  try {
+    // 1) Primeira instância: envia 1 legítima + 1 de extensão + 1 spoofed cross-app (melodic-lab)
+    const handler1 = createCspReportHandler({
+      appScope: 'preflight',
+      storePath: dbPath,
+      now: () => currentTime,
+    });
+    const app1 = express();
+    app1.post(REPORT_URI, handler1);
+    const server1 = app1.listen(0, '127.0.0.1');
+    await new Promise<void>((resolveListen) => server1.once('listening', resolveListen));
+    const endpoint1 = `http://127.0.0.1:${(server1.address() as {port: number}).port}${REPORT_URI}`;
+
+    try {
+      const rLegit = await fetch(endpoint1, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/csp-report'},
+        body: legitimateBody,
+      });
+      assert.equal(rLegit.status, 204);
+
+      const rExt = await fetch(endpoint1, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/reports+json'},
+        body: extensionBody,
+      });
+      assert.equal(rExt.status, 204);
+
+      const rSpoof = await fetch(endpoint1, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/csp-report'},
+        body: JSON.stringify({
+          app_scope: 'melodic-lab',
+          'csp-report': {
+            'document-uri': 'http://127.0.0.1:3001/',
+            'violated-directive': "require-trusted-types-for 'script'",
+            'blocked-uri': 'trusted-types-sink',
+            'script-sample': 'spoofed',
+          },
+        }),
+      });
+      assert.equal(rSpoof.status, 403);
+    } finally {
+      server1.closeAllConnections();
+      await new Promise<void>((resolveClose) => server1.close(() => resolveClose()));
+      handler1.close();
+    }
+
+    // 2) Segunda instância (reinício com mesmo SQLite): reenvia legítima na janela de 10min -> deduplicada
+    currentTime += DEDUP_WINDOW_MS - 1_000;
+    const afterRestart: Array<{appScope: string}> = [];
+    const handler2 = createCspReportHandler({
+      appScope: 'preflight',
+      storePath: dbPath,
+      now: () => currentTime,
+      onReport: (record) => afterRestart.push(record),
+    });
+    const app2 = express();
+    app2.post(REPORT_URI, handler2);
+    const server2 = app2.listen(0, '127.0.0.1');
+    await new Promise<void>((resolveListen) => server2.once('listening', resolveListen));
+    const endpoint2 = `http://127.0.0.1:${(server2.address() as {port: number}).port}${REPORT_URI}`;
+
+    try {
+      const rDup = await fetch(endpoint2, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/csp-report'},
+        body: legitimateBody,
+      });
+      assert.equal(rDup.status, 204);
+      assert.equal(afterRestart.length, 0, 'Deduplicação deve persistir após reinício');
+    } finally {
+      server2.closeAllConnections();
+      await new Promise<void>((resolveClose) => server2.close(() => resolveClose()));
+      handler2.close();
+    }
+
+    const telemetry = exportCspTelemetry7d({
+      appScope: 'preflight',
+      storePath: dbPath,
+      now: currentTime,
+    });
+    assert.equal(telemetry.schema, 'preflight/trusted-types-telemetry-7d/v1');
+    assert.equal(telemetry.app_scope, 'preflight');
+    assert.equal(telemetry.violations_legitimate, 1);
+    assert.equal(telemetry.eligible_for_enforce, false);
+    assert.deepEqual(telemetry.sources_independent, ['csp_report_sqlite']);
+    assert.equal(
+      canonicalizeJcs(telemetry),
+      '{"app_scope":"preflight","eligible_for_enforce":false,"schema":"preflight/trusted-types-telemetry-7d/v1","sources_independent":["csp_report_sqlite"],"violations_legitimate":1,"window_days":0}',
+    );
+  } finally {
+    rmSync(tempDir, {recursive: true, force: true});
   }
 });
 

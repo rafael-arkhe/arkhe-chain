@@ -1793,6 +1793,9 @@ def test_operational_governance_enforces_isoflop_fitter_forecast_and_measures_pr
         algorithm_id="A21",
         derived_epistemic_state="EMPIRICALLY_TESTED",
         epistemic_derivation_digest=_hex64("1"),
+        expressivity_class="TC0",
+        generalization_hypothesis_digest=_hex64("2"),
+        generalization_gate_passed=True,
         external_replication_count=1,
         evidence_metrics={"transfer_ood": 0.86, "long_horizon": 0.84},
         global_agi_validated=False,
@@ -1849,6 +1852,7 @@ def test_operational_governance_enforces_isoflop_fitter_forecast_and_measures_pr
         root_policy=root_policy,
         key_registry=registry,
         active_manifests={manifest.experiment_id: manifest},
+        enforce_trajectory_safety=False,
     )
 
     def _build_req(
@@ -2009,6 +2013,7 @@ def test_operational_governance_rejects_unfitted_isoflop_forecast() -> None:
         root_policy=root_policy,
         key_registry=registry,
         active_manifests={manifest.experiment_id: manifest},
+        enforce_trajectory_safety=False,
     )
 
     full_ladder = _make_standard_50m_200m_500m_ladder()

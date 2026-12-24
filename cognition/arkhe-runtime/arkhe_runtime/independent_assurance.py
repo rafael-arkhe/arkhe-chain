@@ -56,6 +56,25 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 )
 
 from arkhe_runtime.agi_eval_protocol import BatteryVerdict, BudgetUsage, ProtocolVerdictStatus
+from arkhe_runtime.arch_expressivity_contract import (
+    REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS as REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS,
+)
+from arkhe_runtime.arch_expressivity_contract import (
+    REASON_EXPRESSIVITY_CLASS_MISMATCH as REASON_EXPRESSIVITY_CLASS_MISMATCH,
+)
+from arkhe_runtime.arch_expressivity_contract import (
+    REASON_INVALID_EXPRESSIVITY_CLASS as REASON_INVALID_EXPRESSIVITY_CLASS,
+)
+from arkhe_runtime.arch_expressivity_contract import (
+    REASON_MISSING_EXPRESSIVITY_CLASS as REASON_MISSING_EXPRESSIVITY_CLASS,
+)
+from arkhe_runtime.arch_expressivity_contract import (
+    ArchExpressivityDeclaration as ArchExpressivityDeclaration,
+)
+from arkhe_runtime.arch_expressivity_contract import (
+    ExpressivityClass,
+    validate_expressivity_fields_for_promotion,
+)
 from arkhe_runtime.cognitive_candidate_pipeline import (
     AtomicRollbackReceipt,
     CandidateCycleResult,
@@ -139,6 +158,7 @@ from arkhe_runtime.experiment_contract import (
     FineTuningDatasetManifestF1,
     FineTuningMethod,
     ForecastRecord,
+    GeneralizationGateReport,
     MeasurementRecord,
     ShardVerificationReport,
     verify_measurement,
@@ -201,6 +221,11 @@ REASON_MISSING_ALGORITHM_CARD_V1 = "missing_algorithm_card_v1"
 REASON_INVALID_NEURAL_ALGORITHM_ID = "invalid_neural_algorithm_id"
 REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE = "unverified_or_self_declared_epistemic_state"
 REASON_ALGORITHM_CARD_DIGEST_MISMATCH = "algorithm_card_digest_mismatch"
+REASON_MISSING_GENERALIZATION_HYPOTHESIS_FOR_PROMOTION = (
+    "missing_generalization_hypothesis_for_promotion"
+)
+REASON_GENERALIZATION_GATE_REJECTED = "generalization_gate_rejected"
+REASON_GENERALIZATION_HYPOTHESIS_DIGEST_MISMATCH = "generalization_hypothesis_digest_mismatch"
 
 DEFAULT_MIN_INDEPENDENT_EVALUATORS = 2
 DEFAULT_MIN_BLIND_REPLICATIONS = 1
@@ -5959,6 +5984,14 @@ class PretrainingPromotionBundle:
     algorithm_id: str | None = None
     derived_epistemic_state: str | None = None
     epistemic_derivation_digest: str | None = None
+    expressivity_class: ExpressivityClass | str | None = None
+    architecture_family: str | None = None
+    uses_external_tools: bool = False
+    uses_external_memory: bool = False
+    uses_explicit_state_scratchpad: bool = False
+    external_capabilities: tuple[str, ...] = ()
+    generalization_hypothesis_digest: str | None = None
+    generalization_gate_passed: bool = False
     global_agi_validated: bool = False
     promotion_gate_version: str = PRETRAINING_PROMOTION_GATE_VERSION
 
@@ -6009,6 +6042,30 @@ class PretrainingPromotionBundle:
             payload["epistemic_derivation_digest"] = (
                 str(self.epistemic_derivation_digest).strip().lower()
             )
+        if self.expressivity_class is not None:
+            payload["expressivity_class"] = (
+                self.expressivity_class.value
+                if isinstance(self.expressivity_class, ExpressivityClass)
+                else str(self.expressivity_class).strip().upper()
+            )
+        if self.architecture_family is not None:
+            payload["architecture_family"] = str(self.architecture_family).strip().lower()
+        if self.uses_external_tools:
+            payload["uses_external_tools"] = True
+        if self.uses_external_memory:
+            payload["uses_external_memory"] = True
+        if self.uses_explicit_state_scratchpad:
+            payload["uses_explicit_state_scratchpad"] = True
+        if self.external_capabilities:
+            payload["external_capabilities"] = [
+                str(cap).strip().lower() for cap in self.external_capabilities
+            ]
+        if self.generalization_hypothesis_digest is not None:
+            payload["generalization_hypothesis_digest"] = (
+                str(self.generalization_hypothesis_digest).strip().lower()
+            )
+        if self.generalization_gate_passed:
+            payload["generalization_gate_passed"] = True
         return payload
 
     def compute_digest(self) -> str:
@@ -6144,6 +6201,9 @@ def verify_pretraining_promotion_eligibility(
     expected_algorithm_id: str | None = None,
     expected_derived_epistemic_state: str | None = None,
     expected_epistemic_derivation_digest: str | None = None,
+    expected_expressivity_class: ExpressivityClass | str | None = None,
+    expected_generalization_hypothesis_digest: str | None = None,
+    generalization_gate_report: GeneralizationGateReport | None = None,
     now: int | None = None,
 ) -> PretrainingPromotionDecision:
     """Verifica em modo fail-closed a elegibilidade de promoção F1/F2/F4/F6 -> `ModelRegistry`.
@@ -6280,6 +6340,58 @@ def verify_pretraining_promotion_eligibility(
         )
     )
 
+    # Validação ARCH-G1: classe de expressividade obrigatória + bloqueio anti-disfarce de híbridos.
+    reasons.extend(
+        validate_expressivity_fields_for_promotion(
+            expressivity_class=bundle.expressivity_class,
+            architecture_family=bundle.architecture_family,
+            uses_external_tools=bundle.uses_external_tools,
+            uses_external_memory=bundle.uses_external_memory,
+            uses_explicit_state_scratchpad=bundle.uses_explicit_state_scratchpad,
+            external_capabilities=bundle.external_capabilities,
+            expected_expressivity_class=expected_expressivity_class,
+        )
+    )
+
+    # Validação GEN-G1..G3: hipótese de generalização pré-registrada e aprovação do gate.
+    gen_hyp_digest = _normalize_sha256_hex(bundle.generalization_hypothesis_digest)
+    if gen_hyp_digest is None:
+        reasons.append(REASON_MISSING_GENERALIZATION_HYPOTHESIS_FOR_PROMOTION)
+    elif expected_generalization_hypothesis_digest is not None:
+        expected_gen_digest = _normalize_sha256_hex(expected_generalization_hypothesis_digest)
+        if expected_gen_digest is None or not hmac.compare_digest(
+            gen_hyp_digest, expected_gen_digest
+        ):
+            reasons.append(REASON_GENERALIZATION_HYPOTHESIS_DIGEST_MISMATCH)
+    if bundle.generalization_gate_passed is not True:
+        reasons.append(REASON_GENERALIZATION_GATE_REJECTED)
+    if generalization_gate_report is not None:
+        if not isinstance(generalization_gate_report, GeneralizationGateReport):
+            reasons.append(REASON_GENERALIZATION_GATE_REJECTED)
+        else:
+            if (
+                not generalization_gate_report.gen_g1_hypothesis_preregistered
+                or generalization_gate_report.hypothesis_digest is None
+            ):
+                reasons.append(REASON_MISSING_GENERALIZATION_HYPOTHESIS_FOR_PROMOTION)
+            else:
+                report_gen_digest = _normalize_sha256_hex(
+                    generalization_gate_report.hypothesis_digest
+                )
+                if report_gen_digest is None:
+                    reasons.append(REASON_MISSING_GENERALIZATION_HYPOTHESIS_FOR_PROMOTION)
+                elif gen_hyp_digest is not None and not hmac.compare_digest(
+                    report_gen_digest, gen_hyp_digest
+                ):
+                    reasons.append(REASON_GENERALIZATION_HYPOTHESIS_DIGEST_MISMATCH)
+            if (
+                not generalization_gate_report.promotion_allowed
+                or not generalization_gate_report.gen_g2_grokking_verified
+                or not generalization_gate_report.gen_g3_ood_evidence_compliant
+            ):
+                reasons.append(REASON_GENERALIZATION_GATE_REJECTED)
+                reasons.extend(generalization_gate_report.reasons)
+
     if (
         shard_report is not None
         and shard_verification_report is not None
@@ -6415,6 +6527,33 @@ def verify_pretraining_promotion_eligibility(
                         and not hmac.compare_digest(mup_digest, manifest_mup_digest)
                     ):
                         reasons.append("mup_evidence_digest_mismatch")
+                if f1_manifest.pretraining_arch_contract is not None:
+                    f1_arch = f1_manifest.pretraining_arch_contract.architecture
+                    reasons.extend(
+                        validate_expressivity_fields_for_promotion(
+                            expressivity_class=bundle.expressivity_class,
+                            architecture_family=(
+                                bundle.architecture_family or f1_arch.architecture_family
+                            ),
+                            uses_external_tools=(
+                                bool(bundle.uses_external_tools)
+                                or bool(f1_arch.uses_external_tools)
+                            ),
+                            uses_external_memory=(
+                                bool(bundle.uses_external_memory)
+                                or bool(f1_arch.uses_external_memory)
+                            ),
+                            uses_explicit_state_scratchpad=(
+                                bool(bundle.uses_explicit_state_scratchpad)
+                                or bool(f1_arch.uses_explicit_state_scratchpad)
+                            ),
+                            external_capabilities=(
+                                tuple(bundle.external_capabilities)
+                                + tuple(f1_arch.external_capabilities)
+                            ),
+                            expected_expressivity_class=f1_arch.expressivity_class,
+                        )
+                    )
                 if (
                     tokenizer_digest is not None
                     and f1_manifest.pretraining_data_contract is not None
@@ -6430,6 +6569,18 @@ def verify_pretraining_promotion_eligibility(
                         tokenizer_digest, manifest_tokenizer_digest
                     ):
                         reasons.append("tokenizer_digest_mismatch")
+                if f1_manifest.generalization_hypothesis is not None:
+                    manifest_gen_digest = _normalize_sha256_hex(
+                        f1_manifest.generalization_hypothesis.canonical_digest()
+                    )
+                    if (
+                        manifest_gen_digest is not None
+                        and gen_hyp_digest is not None
+                        and not hmac.compare_digest(gen_hyp_digest, manifest_gen_digest)
+                    ):
+                        reasons.append(REASON_GENERALIZATION_HYPOTHESIS_DIGEST_MISMATCH)
+                elif f1_manifest.is_pretraining:
+                    reasons.append(REASON_MISSING_GENERALIZATION_HYPOTHESIS_FOR_PROMOTION)
 
     # Verificação cruzada F1 (ShardVerificationReport em disco).
     if effective_shard_report is not None:
@@ -6550,6 +6701,24 @@ def verify_pretraining_promotion_eligibility(
                 field_name="f2_independent_eval_digest",
             ).passed:
                 reasons.append("f2_independent_eval_digest_mismatch")
+            if f2_verdict.generalization_gate_report is not None:
+                f2_gen_report = f2_verdict.generalization_gate_report
+                if (
+                    not f2_gen_report.gen_g1_hypothesis_preregistered
+                    or f2_gen_report.hypothesis_digest is None
+                ):
+                    reasons.append(REASON_MISSING_GENERALIZATION_HYPOTHESIS_FOR_PROMOTION)
+                else:
+                    f2_gen_digest = _normalize_sha256_hex(f2_gen_report.hypothesis_digest)
+                    if (
+                        f2_gen_digest is not None
+                        and gen_hyp_digest is not None
+                        and not hmac.compare_digest(f2_gen_digest, gen_hyp_digest)
+                    ):
+                        reasons.append(REASON_GENERALIZATION_HYPOTHESIS_DIGEST_MISMATCH)
+                if not f2_gen_report.promotion_allowed:
+                    reasons.append(REASON_GENERALIZATION_GATE_REJECTED)
+                    reasons.extend(f2_gen_report.reasons)
 
     # Verificação cruzada F6 (ValidationGateDecision).
     if f6_decision is not None:
@@ -6658,6 +6827,9 @@ class PretrainingPromotionGate:
         expected_algorithm_id: str | None = None,
         expected_derived_epistemic_state: str | None = None,
         expected_epistemic_derivation_digest: str | None = None,
+        expected_expressivity_class: ExpressivityClass | str | None = None,
+        expected_generalization_hypothesis_digest: str | None = None,
+        generalization_gate_report: GeneralizationGateReport | None = None,
         now: int | None = None,
     ) -> PretrainingPromotionDecision:
         return verify_pretraining_promotion_eligibility(
@@ -6680,6 +6852,9 @@ class PretrainingPromotionGate:
             expected_algorithm_id=expected_algorithm_id,
             expected_derived_epistemic_state=expected_derived_epistemic_state,
             expected_epistemic_derivation_digest=expected_epistemic_derivation_digest,
+            expected_expressivity_class=expected_expressivity_class,
+            expected_generalization_hypothesis_digest=expected_generalization_hypothesis_digest,
+            generalization_gate_report=generalization_gate_report,
             now=now,
         )
 
@@ -6702,6 +6877,9 @@ class PretrainingPromotionGate:
         expected_algorithm_id: str | None = None,
         expected_derived_epistemic_state: str | None = None,
         expected_epistemic_derivation_digest: str | None = None,
+        expected_expressivity_class: ExpressivityClass | str | None = None,
+        expected_generalization_hypothesis_digest: str | None = None,
+        generalization_gate_report: GeneralizationGateReport | None = None,
         now: int | None = None,
     ) -> PretrainingPromotionDecision:
         decision = self.evaluate(
@@ -6721,6 +6899,9 @@ class PretrainingPromotionGate:
             expected_algorithm_id=expected_algorithm_id,
             expected_derived_epistemic_state=expected_derived_epistemic_state,
             expected_epistemic_derivation_digest=expected_epistemic_derivation_digest,
+            expected_expressivity_class=expected_expressivity_class,
+            expected_generalization_hypothesis_digest=expected_generalization_hypothesis_digest,
+            generalization_gate_report=generalization_gate_report,
             now=now,
         )
         if not decision.eligible:
@@ -6754,6 +6935,9 @@ class PretrainingPromotionGate:
         expected_algorithm_id: str | None = None,
         expected_derived_epistemic_state: str | None = None,
         expected_epistemic_derivation_digest: str | None = None,
+        expected_expressivity_class: ExpressivityClass | str | None = None,
+        expected_generalization_hypothesis_digest: str | None = None,
+        generalization_gate_report: GeneralizationGateReport | None = None,
         now: int | None = None,
     ) -> PretrainingPromotionDecision:
         """Executa o portão fail-closed levantando `PretrainingPromotionError` em caso de rejeição."""
@@ -6774,6 +6958,9 @@ class PretrainingPromotionGate:
             expected_algorithm_id=expected_algorithm_id,
             expected_derived_epistemic_state=expected_derived_epistemic_state,
             expected_epistemic_derivation_digest=expected_epistemic_derivation_digest,
+            expected_expressivity_class=expected_expressivity_class,
+            expected_generalization_hypothesis_digest=expected_generalization_hypothesis_digest,
+            generalization_gate_report=generalization_gate_report,
             now=now,
         )
 
@@ -6894,6 +7081,9 @@ class FineTuningPromotionBundle:
     algorithm_id: str | None = None
     derived_epistemic_state: str | None = None
     epistemic_derivation_digest: str | None = None
+    expressivity_class: ExpressivityClass | str | None = None
+    generalization_hypothesis_digest: str | None = None
+    generalization_gate_passed: bool = False
     signature_hex: str | None = None
     signer_public_key_hex: str | None = None
     bundle_digest: str | None = None
@@ -6950,6 +7140,12 @@ class FineTuningPromotionBundle:
             payload["epistemic_derivation_digest"] = (
                 str(self.epistemic_derivation_digest).strip().lower()
             )
+        if self.expressivity_class is not None:
+            payload["expressivity_class"] = (
+                self.expressivity_class.value
+                if isinstance(self.expressivity_class, ExpressivityClass)
+                else str(self.expressivity_class).strip().upper()
+            )
         if self.eval_loss is not None:
             payload["eval_loss"] = (
                 normalize_canonical_float(round(float(self.eval_loss), 6), field_name="eval_loss")
@@ -6960,6 +7156,12 @@ class FineTuningPromotionBundle:
             )
         if self.f1_experiment_hash is not None:
             payload["f1_experiment_hash"] = str(self.f1_experiment_hash).strip().lower()
+        if self.generalization_hypothesis_digest is not None:
+            payload["generalization_hypothesis_digest"] = (
+                str(self.generalization_hypothesis_digest).strip().lower()
+            )
+        if self.generalization_gate_passed:
+            payload["generalization_gate_passed"] = True
         if self.job_id is not None:
             payload["job_id"] = str(self.job_id).strip()
         if self.mlflow_record_digest is not None:
@@ -7004,10 +7206,26 @@ class FineTuningPromotionBundle:
         shard_report_digest: str,
         mup_evidence_digest: str,
         isoflop_forecast_id: str | None = None,
+        expressivity_class: ExpressivityClass | str | None = None,
+        generalization_hypothesis_digest: str | None = None,
+        generalization_gate_passed: bool | None = None,
     ) -> PretrainingPromotionBundle:
         """Converte o bundle canônico de fine-tuning para `PretrainingPromotionBundle` preservando `tokenizer_digest` real."""
         canonical = self.canonical_payload()
         forecast_suffix = canonical.get("job_id") or canonical["base_model_id"]
+        resolved_expressivity = (
+            expressivity_class if expressivity_class is not None else self.expressivity_class
+        )
+        resolved_gen_digest = (
+            generalization_hypothesis_digest
+            if generalization_hypothesis_digest is not None
+            else self.generalization_hypothesis_digest
+        )
+        resolved_gen_passed = (
+            bool(generalization_gate_passed)
+            if generalization_gate_passed is not None
+            else bool(self.generalization_gate_passed)
+        )
         return PretrainingPromotionBundle(
             f1_experiment_hash=str(canonical.get("f1_experiment_hash", "")),
             isoflop_forecast_id=isoflop_forecast_id or f"finetune-{forecast_suffix}",
@@ -7024,6 +7242,9 @@ class FineTuningPromotionBundle:
             algorithm_id=canonical.get("algorithm_id"),
             derived_epistemic_state=canonical.get("derived_epistemic_state"),
             epistemic_derivation_digest=canonical.get("epistemic_derivation_digest"),
+            expressivity_class=resolved_expressivity,
+            generalization_hypothesis_digest=resolved_gen_digest,
+            generalization_gate_passed=resolved_gen_passed,
             global_agi_validated=bool(self.global_agi_validated),
         )
 

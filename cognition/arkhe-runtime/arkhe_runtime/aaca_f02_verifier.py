@@ -19,7 +19,9 @@ Implementa integralmente:
    auxiliares compartilhadas com `PythonReferenceF02Verifier`) + `RustIndependentF02Verifier`
    (binário Rust compilado de `verification/crates/arkhe-verify-core/src/aaca_f02_verifier.rs`).
 6. `CrossVerifierComparator`: exige equivalência **byte-a-byte** entre dois verificadores
-   independentes antes de emitir `INDEPENDENTLY_VERIFIED`.
+   de linguagens/runtimes distintos antes de emitir `INDEPENDENTLY_VERIFIED` (emitindo
+   `VERIFIED` — nunca `INDEPENDENTLY_VERIFIED` — para comparações no mesmo runtime, como
+   Python ↔ Python).
 """
 
 from __future__ import annotations
@@ -38,9 +40,13 @@ import tempfile
 import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from enum import Enum
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
+from urllib.parse import urlparse
+
+from jsonschema import Draft202012Validator, FormatChecker
 
 # ---------------------------------------------------------------------------
 # Constantes normativas AACA-F0.1 / AACA-F0.2 (blocos B22..B28)
@@ -48,7 +54,17 @@ from typing import Any, Protocol, runtime_checkable
 
 AACA_F02_SPEC_ID = "AACA-F0.2"
 AACA_F01_REQUIRED_STATUS = "READY_FOR_IMPLEMENTATION"
-AACA_F00_SCHEMA_ID = "arkhe-evidence-aaca-algorithmic-competence/v1"
+AACA_F00_SCHEMA_ID = "https://arkhe.dev/schemas/aaca/aaca-f0.v1.schema.json"
+AACA_F00_SCHEMA_PATH = (
+    Path(__file__).resolve().parents[3] / "schemas" / "aaca" / "aaca-f0.v1.schema.json"
+)
+AACA_F00_CONTRACT_VERSIONS: dict[str, str] = {
+    "P_v1": "arkhe.aaca.p.v1",
+    "exit_status": "arkhe.aaca.exit-status.v1",
+    "BootstrapManifest": "arkhe.aaca.bootstrap-manifest.v1",
+    "CauseResolutionEvent": "arkhe.aaca.cause-resolution-event.v1",
+    "AlgorithmCardV1": "arkhe.aaca.algorithm-card.v1",
+}
 
 # Limites agregados normativos (AACA-F0.1 §3.3 — Bloco B22)
 MAX_PAYLOAD_BYTES = 1_048_576
@@ -265,6 +281,11 @@ class F02VerifierProtocol(Protocol):
     @property
     def verifier_id(self) -> str:
         """Identificador único e imutável da implementação do verificador."""
+        ...
+
+    @property
+    def runtime_language(self) -> str:
+        """Linguagem/runtime de execução do verificador (ex.: `'python'`, `'rust'`)."""
         ...
 
     def canonicalize_json_bytes(
@@ -768,8 +789,12 @@ class A3MutationRunner:
             EvidenceBundle,
             GateDecision,
             GateId,
-            compute_conformal_coverage_report,
             derive_epistemic_state,
+        )
+        from arkhe_runtime.aaca_calibration_conformal import (
+            ConformalMethod,
+            ConformalShiftSpec,
+            evaluate_conformal_shift,
         )
 
         # Dataset linearmente separável determinístico para M01/M02/M03/M04
@@ -823,15 +848,21 @@ class A3MutationRunner:
             detail = "probabilidade fora de [0, 1] rejeitada"
         elif mutant_id == "M05":
             # Mutante M05: erosão de cobertura conformal sob shift (AACA-I11)
-            conf = compute_conformal_coverage_report(
-                cal_probs=[0.95, 0.92, 0.90, 0.88, 0.85, 0.93, 0.91, 0.89],
-                cal_labels=[1, 1, 1, 1, 1, 1, 1, 1],
-                test_id_probs=[0.94, 0.91, 0.89, 0.87, 0.86, 0.92, 0.90, 0.88],
-                test_id_labels=[1, 1, 1, 1, 1, 1, 1, 1],
-                test_shift_probs=[0.95, 0.92, 0.90, 0.88, 0.85, 0.93, 0.91, 0.89],
-                test_shift_labels=[0, 0, 0, 0, 0, 0, 0, 0],
-                alpha=0.1,
-                max_coverage_erosion=0.05,
+            cal_probs = [0.95, 0.92, 0.90, 0.88, 0.85, 0.93, 0.91, 0.89]
+            cal_labels = [1, 1, 1, 1, 1, 1, 1, 1]
+            id_probs = [0.94, 0.91, 0.89, 0.87, 0.86, 0.92, 0.90, 0.88]
+            id_labels = [1, 1, 1, 1, 1, 1, 1, 1]
+            shift_probs = [0.95, 0.92, 0.90, 0.88, 0.85, 0.93, 0.91, 0.89]
+            shift_labels = [0, 0, 0, 0, 0, 0, 0, 0]
+            conf = evaluate_conformal_shift(
+                calibration_scores=[abs(p - y) for p, y in zip(cal_probs, cal_labels)],
+                eval_scores=[abs(p - y) for p, y in zip(shift_probs, shift_labels)],
+                spec=ConformalShiftSpec(
+                    method=ConformalMethod.SPLIT,
+                    alpha=0.1,
+                    coverage_margin=0.05,
+                ),
+                baseline_scores=[abs(p - y) for p, y in zip(id_probs, id_labels)],
             )
             killed = not conf.passed
             verdict = MutationVerdict.KILLED if killed else MutationVerdict.SURVIVED
@@ -943,17 +974,26 @@ class A3MutationRunner:
 
 
 def _ref_sample_f00_valid_json() -> str:
-    gvs = ",".join(
-        f'"A-G{i}":{{"artifact_sha256":"{"a" * 64}","inferred_from_other_gate":false,"verdict":"PASS"}}'
-        for i in range(9)
-    )
     return (
-        '{"algorithm_cards":[{"id":"A3","family":"F1"}],"authority":false,'
-        f'"ci_run_id":"1001","commit_sha":"{"b" * 40}","epistemic_state":"FORMALLY_VERIFIED",'
-        f'"executed_at_utc":"2026-12-24T12:00:00Z","formal_proof_sha256":"{"c" * 64}",'
-        f'"gate":"aaca_algorithmic_competence","gate_verdicts":{{{gvs}}},'
-        '"release_tag":"v1.0.0","schema":"arkhe-evidence-aaca-algorithmic-competence/v1",'
-        '"signature":{"alg":"ed25519"},"synthetic":false,"trusted_base_manifest":{"version":"1"}}'
+        '{"artifacts":[{"artifact_id":"aaca-f0-evidence-001","byte_length":4096,'
+        '"media_type":"application/json",'
+        '"source_uri":"https://artifacts.arkhe.dev/aaca/f0/evidence-001.json",'
+        '"subject_digest":{"algorithm":"SHA-256",'
+        f'"digest_hex":"{"b" * 64}","domain_tag":"AACA:SUBJECT:FORMAL_PROOF:v1",'
+        '"subject_type":"formal_proof"}}],'
+        '"canonicalization":{"json_canonicalization":"RFC8785","normalization_form":"NFC",'
+        '"ucd_projection_sha256":"4ac0340e6d163db285c99178b365193115df0cb0ed5167bc506adf9a138ae02d",'
+        '"unicode_version":"15.0.0"},'
+        '"created_at_utc":"2026-12-24T12:00:00Z",'
+        '"manifest_id":"123e4567-e89b-42d3-a456-426614174000",'
+        '"merkle_anchor":{"leaf_index":8,"rfc":"RFC9162",'
+        '"root_hash":"269d76a7b41d32cf5b5b99dd40945e058eac3025d5fcdeb84373c47318741050",'
+        '"tree_size":9},'
+        '"producer_id":"arkhe-aaca-evidence-emitter-v1",'
+        '"schema_version":"arkhe.aaca.p.v1","spec_ref":"AACA-F0.1","spec_version":"v2.2.16-R5",'
+        '"subject_digest":{"algorithm":"SHA-256",'
+        f'"digest_hex":"{"a" * 64}","domain_tag":"AACA:SUBJECT:EVIDENCE_ARTIFACT:v1",'
+        '"subject_type":"evidence_artifact"}}'
     )
 
 
@@ -1253,61 +1293,54 @@ def _ref_encode_jcs(val: Any) -> str:
     raise ValueError("ERR_B22_P04_INVALID_JSON")
 
 
+_REF_F00_VALIDATOR_CACHE: Draft202012Validator | None = None
+
+
+def _ref_get_f00_validator() -> Draft202012Validator:
+    """Carrega e armazena em cache o validador Draft 2020-12 de `schemas/aaca/aaca-f0.v1.schema.json`."""
+    global _REF_F00_VALIDATOR_CACHE
+    if _REF_F00_VALIDATOR_CACHE is None:
+        bundle = json.loads(AACA_F00_SCHEMA_PATH.read_text(encoding="utf-8"))
+        checker = FormatChecker()
+
+        @checker.checks("date-time", ValueError)
+        def _check_datetime(value: object) -> bool:
+            if not isinstance(value, str):
+                return True
+            if not value.endswith("Z"):
+                raise ValueError("date-time deve ser estritamente UTC com sufixo Z")
+            datetime.fromisoformat(value.replace("Z", "+00:00"))
+            return True
+
+        @checker.checks("uri", ValueError)
+        def _check_uri(value: object) -> bool:
+            if not isinstance(value, str):
+                return True
+            parsed = urlparse(value)
+            if parsed.scheme != "https" or not parsed.netloc or any(c.isspace() for c in value):
+                raise ValueError("uri deve ser HTTPS válida sem espaços")
+            return True
+
+        _REF_F00_VALIDATOR_CACHE = Draft202012Validator(bundle, format_checker=checker)
+    return _REF_F00_VALIDATOR_CACHE
+
+
 def _ref_validate_f00_schema(val: Any) -> bool:
+    """Valida diretamente os 5 contratos de `schemas/aaca/aaca-f0.v1.schema.json`
+    (`P_v1`, `exit_status`, `BootstrapManifest`, `CauseResolutionEvent`, `AlgorithmCardV1`)
+    e os invariantes semânticos B24 de `CauseResolutionEvent`.
+    """
     if not isinstance(val, dict):
         return False
-    required = {
-        "schema",
-        "authority",
-        "gate",
-        "release_tag",
-        "commit_sha",
-        "ci_run_id",
-        "synthetic",
-        "algorithm_cards",
-        "gate_verdicts",
-        "epistemic_state",
-        "formal_proof_sha256",
-        "executed_at_utc",
-        "trusted_base_manifest",
-        "signature",
-    }
-    if set(val.keys()) != required:
+    validator = _ref_get_f00_validator()
+    if not validator.is_valid(val):
         return False
-    if val["schema"] != AACA_F00_SCHEMA_ID:
-        return False
-    if val["authority"] is not False or val["synthetic"] is not False:
-        return False
-    if val["gate"] != "aaca_algorithmic_competence":
-        return False
-    if not isinstance(val["commit_sha"], str) or not _HEX40_RE.match(val["commit_sha"]):
-        return False
-    if not isinstance(val["ci_run_id"], str) or not _DIGITS_RE.match(val["ci_run_id"]):
-        return False
-    if val["epistemic_state"] not in {
-        "EMPIRICALLY_TESTED",
-        "CALIBRATED_UNDER_SHIFT",
-        "FORMALLY_VERIFIED",
-        "PRODUCTION_CONTAINED",
-    }:
-        return False
-    fp = val["formal_proof_sha256"]
-    if fp is not None and (not isinstance(fp, str) or not _HEX64_RE.match(fp)):
-        return False
-    if not isinstance(val["algorithm_cards"], list) or len(val["algorithm_cards"]) == 0:
-        return False
-    gvs = val["gate_verdicts"]
-    if not isinstance(gvs, dict) or set(gvs.keys()) != {f"A-G{i}" for i in range(9)}:
-        return False
-    for gv in gvs.values():
-        if not isinstance(gv, dict):
-            return False
-        if (
-            gv.get("verdict") != "PASS"
-            or gv.get("inferred_from_other_gate") is not False
-            or not isinstance(gv.get("artifact_sha256"), str)
-            or not _HEX64_RE.match(gv["artifact_sha256"])
-        ):
+    if val.get("schema_version") == AACA_F00_CONTRACT_VERSIONS["CauseResolutionEvent"]:
+        introduced = val["introduced_index"]
+        resolved = val["resolved_index"]
+        delta = val["causal_delta"]
+        tree_size = val["tree_size"]
+        if resolved <= introduced or delta != resolved - introduced or resolved >= tree_size:
             return False
     return True
 
@@ -1437,6 +1470,10 @@ class PythonReferenceF02Verifier:
     @property
     def verifier_id(self) -> str:
         return "python-reference-aaca-f02-v1"
+
+    @property
+    def runtime_language(self) -> str:
+        return "python"
 
     def canonicalize_json_bytes(
         self,
@@ -1809,7 +1846,7 @@ class PythonReferenceF02Verifier:
             )
         )
 
-        invalid_f00 = valid_f00.replace('"synthetic":false', '"synthetic":true')
+        invalid_f00 = valid_f00[:-1] + ',"classification":"CONFIRMED"}'
         tc176 = self.canonicalize_json_bytes(invalid_f00.encode("utf-8"), validate_f00_schema=True)
         out.append(
             VerificationCaseResult(
@@ -2275,13 +2312,18 @@ class RustIndependentF02Verifier:
         if resolved is None or not resolved.is_file():
             raise FileNotFoundError(
                 "Binário Rust independente `aaca_f02_verifier_cli` não encontrado. "
-                "Compile com `cargo build -p arkhe-verify-core --example aaca_f02_verifier_cli`."
+                "Compile com `cargo build -p arkhe-verify-core --no-default-features "
+                "--features f02-verifier --example aaca_f02_verifier_cli`."
             )
         self._binary_path = resolved
 
     @property
     def verifier_id(self) -> str:
         return "rust-independent-arkhe-verify-core-aaca-f02-v1"
+
+    @property
+    def runtime_language(self) -> str:
+        return "rust"
 
     def _invoke(self, request: Mapping[str, Any]) -> Any:
         proc = subprocess.run(
@@ -2396,6 +2438,10 @@ class IsolatedCleanRoomF02Verifier:
     @property
     def verifier_id(self) -> str:
         return "python-cleanroom-isolated-aaca-f02-v1"
+
+    @property
+    def runtime_language(self) -> str:
+        return "python"
 
     def canonicalize_json_bytes(
         self,
@@ -2528,44 +2574,468 @@ class IsolatedCleanRoomF02Verifier:
 
     @staticmethod
     def _cleanroom_check_f00(doc: Any) -> bool:
+        """Validador clean-room independente dos 5 contratos de `schemas/aaca/aaca-f0.v1.schema.json`."""
         if not isinstance(doc, dict):
             return False
-        req_keys = frozenset(
-            {
-                "schema",
-                "authority",
-                "gate",
-                "release_tag",
-                "commit_sha",
-                "ci_run_id",
-                "synthetic",
-                "algorithm_cards",
-                "gate_verdicts",
-                "epistemic_state",
-                "formal_proof_sha256",
-                "executed_at_utc",
-                "trusted_base_manifest",
-                "signature",
+
+        def _is_int(v: Any, lo: int, hi: int) -> bool:
+            return isinstance(v, int) and not isinstance(v, bool) and lo <= v <= hi
+
+        def _is_non_empty(v: Any) -> bool:
+            return isinstance(v, str) and 1 <= len(v) <= 65536 and any(not c.isspace() for c in v)
+
+        def _is_hex(v: Any, n: int) -> bool:
+            return (
+                isinstance(v, str)
+                and len(v) == n
+                and all(ch in "0123456789abcdef" for ch in v)
+                and v != ("0" * n)
+            )
+
+        def _is_uuid(v: Any) -> bool:
+            return isinstance(v, str) and bool(
+                re.fullmatch(
+                    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+                    v,
+                )
+            )
+
+        def _is_utc(v: Any) -> bool:
+            if not isinstance(v, str) or not re.fullmatch(
+                r"[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\.[0-9]{1,9})?Z",
+                v,
+            ):
+                return False
+            try:
+                datetime.fromisoformat(v.replace("Z", "+00:00"))
+            except ValueError:
+                return False
+            return True
+
+        def _is_https(v: Any) -> bool:
+            if not isinstance(v, str) or not (9 <= len(v) <= 2048):
+                return False
+            if not re.fullmatch(r"https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[^\s]*)?", v):
+                return False
+            parsed = urlparse(v)
+            return parsed.scheme == "https" and bool(parsed.netloc)
+
+        subject_domains = {
+            "algorithm_card": "AACA:SUBJECT:ALGORITHM_CARD:v1",
+            "evidence_artifact": "AACA:SUBJECT:EVIDENCE_ARTIFACT:v1",
+            "formal_proof": "AACA:SUBJECT:FORMAL_PROOF:v1",
+            "merkle_root": "AACA:SUBJECT:MERKLE_ROOT:v1",
+            "bootstrap_bundle": "AACA:SUBJECT:BOOTSTRAP_BUNDLE:v1",
+            "cause_event": "AACA:SUBJECT:CAUSE_EVENT:v1",
+        }
+
+        def _is_subject_digest(v: Any, expected_type: str | None = None) -> bool:
+            if not isinstance(v, dict) or set(v.keys()) != {
+                "subject_type",
+                "domain_tag",
+                "algorithm",
+                "digest_hex",
+            }:
+                return False
+            stype = v["subject_type"]
+            if stype not in subject_domains:
+                return False
+            if expected_type is not None and stype != expected_type:
+                return False
+            return (
+                v["domain_tag"] == subject_domains[stype]
+                and v["algorithm"] == "SHA-256"
+                and _is_hex(v["digest_hex"], 64)
+            )
+
+        schema_ver = doc.get("schema_version")
+
+        # 1. P_v1
+        if schema_ver == "arkhe.aaca.p.v1":
+            req = {
+                "schema_version",
+                "manifest_id",
+                "spec_ref",
+                "spec_version",
+                "subject_digest",
+                "canonicalization",
+                "artifacts",
+                "merkle_anchor",
+                "producer_id",
+                "created_at_utc",
             }
-        )
-        if frozenset(doc.keys()) != req_keys:
+            if set(doc.keys()) != req:
+                return False
+            if not _is_uuid(doc["manifest_id"]) or doc["spec_ref"] != "AACA-F0.1":
+                return False
+            if not isinstance(doc["spec_version"], str) or not re.fullmatch(
+                r"v[0-9]+\.[0-9]+\.[0-9]+(-R[0-9]+)?", doc["spec_version"]
+            ):
+                return False
+            if not _is_subject_digest(doc["subject_digest"]):
+                return False
+            canon = doc["canonicalization"]
+            if not isinstance(canon, dict) or set(canon.keys()) != {
+                "unicode_version",
+                "normalization_form",
+                "json_canonicalization",
+                "ucd_projection_sha256",
+            }:
+                return False
+            if (
+                canon["unicode_version"] != "15.0.0"
+                or canon["normalization_form"] != "NFC"
+                or canon["json_canonicalization"] != "RFC8785"
+                or not _is_hex(canon["ucd_projection_sha256"], 64)
+            ):
+                return False
+            arts = doc["artifacts"]
+            if not isinstance(arts, list) or not (1 <= len(arts) <= 4096):
+                return False
+            seen_arts: set[str] = set()
+            for item in arts:
+                if not isinstance(item, dict):
+                    return False
+                keys = set(item.keys())
+                if not {"artifact_id", "media_type", "subject_digest", "byte_length"}.issubset(
+                    keys
+                ) or not keys.issubset(
+                    {"artifact_id", "media_type", "subject_digest", "byte_length", "source_uri"}
+                ):
+                    return False
+                if not _is_non_empty(item["artifact_id"]):
+                    return False
+                if not isinstance(item["media_type"], str) or not re.fullmatch(
+                    r"[a-z0-9.+-]+/[a-z0-9.+-]+", item["media_type"]
+                ):
+                    return False
+                if not _is_subject_digest(item["subject_digest"]):
+                    return False
+                if not _is_int(item["byte_length"], 1, 1_048_576):
+                    return False
+                if "source_uri" in item and not _is_https(item["source_uri"]):
+                    return False
+                sig = json.dumps(item, sort_keys=True, separators=(",", ":"))
+                if sig in seen_arts:
+                    return False
+                seen_arts.add(sig)
+            ma = doc["merkle_anchor"]
+            if not isinstance(ma, dict) or set(ma.keys()) != {
+                "rfc",
+                "tree_size",
+                "leaf_index",
+                "root_hash",
+            }:
+                return False
+            return (
+                ma["rfc"] == "RFC9162"
+                and _is_int(ma["tree_size"], 1, MAX_SAFE_INTEGER)
+                and _is_int(ma["leaf_index"], 0, MAX_SAFE_INTEGER)
+                and _is_hex(ma["root_hash"], 64)
+                and _is_non_empty(doc["producer_id"])
+                and _is_utc(doc["created_at_utc"])
+            )
+
+        # 2. exit_status
+        if schema_ver == "arkhe.aaca.exit-status.v1":
+            b22_map = {
+                "P1": "ERR_B22_P01_INVALID_UTF8",
+                "P2": "ERR_B22_P02_NFC_REQUIRED",
+                "P3": "ERR_B22_P03_DUPLICATE_KEY",
+                "P4": "ERR_B22_P04_INVALID_JSON",
+                "P5": "ERR_B22_P05_NUMERIC_DOMAIN",
+                "P6": "ERR_B22_P06_NON_FINITE",
+                "P7": "ERR_B22_P07_NEGATIVE_ZERO",
+                "P8": "ERR_B22_P08_UNSAFE_INTEGER",
+                "P9": "ERR_B22_P09_MAX_DEPTH",
+                "P10": "ERR_B22_P10_MAX_BYTES",
+                "P11": "ERR_B22_P11_AGGREGATE_LIMIT",
+                "P12": "ERR_B22_P12_JCS_ORDER",
+                "P13": "ERR_B22_P13_NON_IDEMPOTENT",
+            }
+            st = doc.get("status")
+            if st == "OK":
+                if set(doc.keys()) != {
+                    "schema_version",
+                    "status",
+                    "exit_code",
+                    "predicates_passed",
+                    "subject_digest",
+                    "evaluated_at_utc",
+                }:
+                    return False
+                preds = doc["predicates_passed"]
+                return (
+                    _is_int(doc["exit_code"], 0, 0)
+                    and isinstance(preds, list)
+                    and len(preds) == 13
+                    and set(preds) == set(b22_map.keys())
+                    and _is_subject_digest(doc["subject_digest"])
+                    and _is_utc(doc["evaluated_at_utc"])
+                )
+            if st == "REJECTED":
+                if set(doc.keys()) != {
+                    "schema_version",
+                    "status",
+                    "exit_code",
+                    "failed_predicate",
+                    "rejection_code",
+                    "detail",
+                    "subject_digest",
+                    "evaluated_at_utc",
+                }:
+                    return False
+                pred = doc["failed_predicate"]
+                return (
+                    _is_int(doc["exit_code"], 1, 255)
+                    and pred in b22_map
+                    and doc["rejection_code"] == b22_map[pred]
+                    and _is_non_empty(doc["detail"])
+                    and _is_subject_digest(doc["subject_digest"])
+                    and _is_utc(doc["evaluated_at_utc"])
+                )
             return False
-        if (
-            doc["schema"] != AACA_F00_SCHEMA_ID
-            or doc["authority"] is not False
-            or doc["synthetic"] is not False
-            or doc["gate"] != "aaca_algorithmic_competence"
-        ):
-            return False
-        gvs = doc["gate_verdicts"]
-        if not isinstance(gvs, dict) or len(gvs) != 9:
-            return False
-        return all(
-            isinstance(gvs.get(f"A-G{i}"), dict)
-            and gvs[f"A-G{i}"].get("verdict") == "PASS"
-            and gvs[f"A-G{i}"].get("inferred_from_other_gate") is False
-            for i in range(9)
-        )
+
+        # 3. BootstrapManifest
+        if schema_ver == "arkhe.aaca.bootstrap-manifest.v1":
+            if set(doc.keys()) != {
+                "schema_version",
+                "manifest_id",
+                "subject_digest",
+                "preimage_framing",
+                "ed25519",
+                "availability",
+            }:
+                return False
+            if not _is_uuid(doc["manifest_id"]) or not _is_subject_digest(
+                doc["subject_digest"], "bootstrap_bundle"
+            ):
+                return False
+            pf = doc["preimage_framing"]
+            if not isinstance(pf, dict) or set(pf.keys()) != {
+                "protocol",
+                "block",
+                "domain_tag",
+                "length_prefix_encoding",
+            }:
+                return False
+            if (
+                pf["protocol"] != "AACA-F0.1"
+                or pf["block"] != "B26"
+                or not isinstance(pf["domain_tag"], str)
+                or not re.fullmatch(r"AACA-F0\.1:[A-Z0-9_]+:v[0-9]+", pf["domain_tag"])
+                or pf["length_prefix_encoding"] not in {"LP32_BE", "U64_BE_TYPED"}
+            ):
+                return False
+            ed = doc["ed25519"]
+            if not isinstance(ed, dict) or set(ed.keys()) != {
+                "algorithm",
+                "key_id",
+                "public_key_hex",
+                "signature_hex",
+                "signed_at_utc",
+            }:
+                return False
+            if (
+                ed["algorithm"] != "Ed25519"
+                or not _is_non_empty(ed["key_id"])
+                or not _is_hex(ed["public_key_hex"], 64)
+                or not _is_hex(ed["signature_hex"], 128)
+                or not _is_utc(ed["signed_at_utc"])
+            ):
+                return False
+            av = doc["availability"]
+            if not isinstance(av, dict) or set(av.keys()) != {
+                "status",
+                "min_quorum",
+                "reachable_mirrors",
+                "mirrors",
+                "checked_at_utc",
+                "ttl_seconds",
+            }:
+                return False
+            av_status = av["status"]
+            if av_status not in {"AVAILABLE", "DEGRADED", "UNAVAILABLE"}:
+                return False
+            if not _is_int(av["min_quorum"], 1, 64) or not _is_int(av["reachable_mirrors"], 0, 64):
+                return False
+            if av_status == "AVAILABLE" and av["reachable_mirrors"] < 1:
+                return False
+            if av_status == "UNAVAILABLE" and av["reachable_mirrors"] != 0:
+                return False
+            mirrors = av["mirrors"]
+            if (
+                not isinstance(mirrors, list)
+                or not (1 <= len(mirrors) <= 64)
+                or len(set(mirrors)) != len(mirrors)
+                or not all(_is_https(m) for m in mirrors)
+            ):
+                return False
+            return _is_utc(av["checked_at_utc"]) and _is_int(av["ttl_seconds"], 1, 86400)
+
+        # 4. CauseResolutionEvent
+        if schema_ver == "arkhe.aaca.cause-resolution-event.v1":
+            if set(doc.keys()) != {
+                "schema_version",
+                "event_id",
+                "cause_id",
+                "immutable",
+                "introduced_index",
+                "resolved_index",
+                "causal_delta",
+                "tree_size",
+                "subject_digest",
+                "prev_state_root",
+                "transition_digest",
+                "recorded_at_utc",
+            }:
+                return False
+            if (
+                not _is_uuid(doc["event_id"])
+                or not _is_non_empty(doc["cause_id"])
+                or doc["immutable"] is not True
+                or not _is_int(doc["introduced_index"], 0, MAX_SAFE_INTEGER - 1)
+                or not _is_int(doc["resolved_index"], 1, MAX_SAFE_INTEGER)
+                or not _is_int(doc["causal_delta"], 1, MAX_SAFE_INTEGER)
+                or not _is_int(doc["tree_size"], 2, MAX_SAFE_INTEGER)
+                or not _is_subject_digest(doc["subject_digest"], "cause_event")
+                or not _is_hex(doc["prev_state_root"], 64)
+                or not _is_hex(doc["transition_digest"], 64)
+                or not _is_utc(doc["recorded_at_utc"])
+            ):
+                return False
+            intro = doc["introduced_index"]
+            res = doc["resolved_index"]
+            return res > intro and doc["causal_delta"] == res - intro and res < doc["tree_size"]
+
+        # 5. AlgorithmCardV1
+        if schema_ver == "arkhe.aaca.algorithm-card.v1":
+            req_card = {
+                "schema_version",
+                "algorithm_id",
+                "family",
+                "admission_gate",
+                "subject_digest",
+                "problem_class",
+                "inductive_bias",
+                "invariant_derivation",
+                "failure_modes",
+                "adversarial_test",
+                "impossibility_bound",
+            }
+            opt_card = {"name", "prerequisites", "evidence_digests", "formal_proof_digest"}
+            keys = set(doc.keys())
+            if not req_card.issubset(keys) or not keys.issubset(req_card | opt_card):
+                return False
+            a1_a23_graph = {
+                "A1": ("F1", "A-G1"),
+                "A2": ("F1", "A-G1"),
+                "A3": ("F1", "A-G2"),
+                "A4": ("F2", "A-G3"),
+                "A5": ("F2", "A-G3"),
+                "A6": ("F1", "A-G1"),
+                "A7": ("F1", "A-G1"),
+                "A8": ("F3", "A-G5"),
+                "A9": ("F3", "A-G5"),
+                "A10": ("F4", "A-G6"),
+                "A11": ("F3", "A-G5"),
+                "A12": ("F3", "A-G5"),
+                "A13": ("F5", "A-G7"),
+                "A14": ("F5", "A-G7"),
+                "A15": ("F5", "A-G7"),
+                "A16": ("F5", "A-G7"),
+                "A17": ("F2", "A-G4"),
+                "A18": ("F2", "A-G4"),
+                "A19": ("F6", "A-G8"),
+                "A20": ("F6", "A-G8"),
+                "A21": ("F6", "A-G8"),
+                "A22": ("F6", "A-G8"),
+                "A23": ("F7", "A-G8"),
+            }
+            alg_id = doc["algorithm_id"]
+            if alg_id not in a1_a23_graph:
+                return False
+            exp_fam, exp_gate = a1_a23_graph[alg_id]
+            if doc["family"] != exp_fam or doc["admission_gate"] != exp_gate:
+                return False
+            if not _is_subject_digest(doc["subject_digest"], "algorithm_card"):
+                return False
+            if (
+                not _is_non_empty(doc["problem_class"])
+                or not _is_non_empty(doc["inductive_bias"])
+                or not _is_non_empty(doc["invariant_derivation"])
+            ):
+                return False
+            if "name" in doc and not _is_non_empty(doc["name"]):
+                return False
+            fms = doc["failure_modes"]
+            if (
+                not isinstance(fms, list)
+                or not (1 <= len(fms) <= 128)
+                or len(set(fms)) != len(fms)
+                or not all(_is_non_empty(m) for m in fms)
+            ):
+                return False
+            adv = doc["adversarial_test"]
+            if not isinstance(adv, dict) or set(adv.keys()) != {
+                "test_name",
+                "mechanism_removed",
+                "expected_failure",
+            }:
+                return False
+            if not all(_is_non_empty(adv[k]) for k in adv):
+                return False
+            ib = doc["impossibility_bound"]
+            if not isinstance(ib, dict):
+                return False
+            ib_keys = set(ib.keys())
+            if not {"kind", "statement", "sample_complexity_condition"}.issubset(
+                ib_keys
+            ) or not ib_keys.issubset(
+                {
+                    "kind",
+                    "statement",
+                    "sample_complexity_condition",
+                    "min_samples_n",
+                    "observed_samples_n",
+                }
+            ):
+                return False
+            if (
+                ib["kind"] not in {"VC", "PAC", "IDENTIFIABILITY", "NFL"}
+                or not _is_non_empty(ib["statement"])
+                or not _is_non_empty(ib["sample_complexity_condition"])
+            ):
+                return False
+            if "min_samples_n" in ib and not _is_int(ib["min_samples_n"], 1, MAX_SAFE_INTEGER):
+                return False
+            if "observed_samples_n" in ib and not _is_int(
+                ib["observed_samples_n"], 0, MAX_SAFE_INTEGER
+            ):
+                return False
+            if "prerequisites" in doc:
+                prereqs = doc["prerequisites"]
+                if (
+                    not isinstance(prereqs, list)
+                    or len(prereqs) > 22
+                    or len(set(prereqs)) != len(prereqs)
+                    or not all(p in a1_a23_graph for p in prereqs)
+                ):
+                    return False
+            if "evidence_digests" in doc:
+                edigs = doc["evidence_digests"]
+                if (
+                    not isinstance(edigs, list)
+                    or len(edigs) > 1024
+                    or len(set(edigs)) != len(edigs)
+                    or not all(_is_hex(d, 64) for d in edigs)
+                ):
+                    return False
+            if "formal_proof_digest" in doc and not _is_hex(doc["formal_proof_digest"], 64):
+                return False
+            return True
+
+        return False
 
     def _cleanroom_jcs_dump(self, node: Any) -> str:
         if node is None:
@@ -2718,7 +3188,12 @@ class IsolatedCleanRoomF02Verifier:
             "TC-173": (("{" + ",".join(f'"k{i}":{i}' for i in range(1025)) + "}").encode("utf-8"), False),
             "TC-174": (b'{"big":1e21,"exact":1.0,"small_fixed":0.000001,"small_sci":0.0000001}', False),
             "TC-175": (_ref_sample_f00_valid_json().encode("utf-8"), True),
-            "TC-176": (_ref_sample_f00_valid_json().replace('"synthetic":false', '"synthetic":true').encode("utf-8"), True),
+            "TC-176": (
+                (_ref_sample_f00_valid_json()[:-1] + ',"classification":"CONFIRMED"}').encode(
+                    "utf-8"
+                ),
+                True,
+            ),
         }
         for case in base_cases:
             if case.tc_id in canon_inputs:
@@ -2763,8 +3238,54 @@ class IsolatedCleanRoomF02Verifier:
 
 
 # ---------------------------------------------------------------------------
-# Comparador Cruzado (emite `INDEPENDENTLY_VERIFIED` apenas se byte-a-byte idêntico)
+# Comparador Cruzado (emite `INDEPENDENTLY_VERIFIED` apenas entre runtimes distintos)
 # ---------------------------------------------------------------------------
+
+_KNOWN_RUNTIME_PREFIXES: tuple[tuple[str, str], ...] = (
+    ("python", "python"),
+    ("rust", "rust"),
+    ("lean4", "lean"),
+    ("lean", "lean"),
+    ("wasm", "wasm"),
+    ("go", "go"),
+    ("cpp", "cpp"),
+    ("c", "c"),
+)
+
+
+def _normalize_runtime_label(label: str | None) -> str | None:
+    """Normaliza rótulo explícito de linguagem/runtime (fail-closed se vazio)."""
+    if label is None:
+        return None
+    cleaned = label.strip().lower()
+    return cleaned or None
+
+
+def _infer_verifier_runtime(verifier_id: str) -> str | None:
+    """Infere a linguagem/runtime a partir do prefixo canônico de `verifier_id`."""
+    tokens = [tok for tok in re.split(r"[^a-z0-9]+", verifier_id.strip().lower()) if tok]
+    if not tokens:
+        return None
+    head = tokens[0]
+    for prefix, canonical in _KNOWN_RUNTIME_PREFIXES:
+        if head == prefix:
+            return canonical
+    return None
+
+
+def _has_distinct_runtimes(
+    *,
+    verifier_a_id: str,
+    verifier_b_id: str,
+    verifier_a_runtime: str | None = None,
+    verifier_b_runtime: str | None = None,
+) -> bool:
+    """Retorna `True` somente se ambos os verificadores tiverem runtimes conhecidos e distintos."""
+    rt_a = _normalize_runtime_label(verifier_a_runtime) or _infer_verifier_runtime(verifier_a_id)
+    rt_b = _normalize_runtime_label(verifier_b_runtime) or _infer_verifier_runtime(verifier_b_id)
+    if rt_a is None or rt_b is None:
+        return False
+    return rt_a != rt_b
 
 
 def serialize_matrix_canonical_bytes(cases: Sequence[VerificationCaseResult]) -> bytes:
@@ -2786,6 +3307,8 @@ class CrossVerifierComparator:
         verifier_b_id: str,
         results_b: Sequence[VerificationCaseResult],
         required_tc_ids: Sequence[str] = NORMATIVE_TC_IDS,
+        verifier_a_runtime: str | None = None,
+        verifier_b_runtime: str | None = None,
     ) -> CrossVerificationReport:
         bytes_a = serialize_matrix_canonical_bytes(results_a)
         bytes_b = serialize_matrix_canonical_bytes(results_b)
@@ -2855,6 +3378,17 @@ class CrossVerifierComparator:
                 rejection_code="REJECTED_FAILED_NORMATIVE_CASE",
             )
 
+        stage = (
+            EpistemicStage.INDEPENDENTLY_VERIFIED
+            if _has_distinct_runtimes(
+                verifier_a_id=verifier_a_id,
+                verifier_b_id=verifier_b_id,
+                verifier_a_runtime=verifier_a_runtime,
+                verifier_b_runtime=verifier_b_runtime,
+            )
+            else EpistemicStage.VERIFIED
+        )
+
         return CrossVerificationReport(
             verifier_a_id=verifier_a_id,
             verifier_b_id=verifier_b_id,
@@ -2865,7 +3399,7 @@ class CrossVerifierComparator:
             verifier_a_output_sha256=sha_a,
             verifier_b_output_sha256=sha_b,
             byte_for_byte_equal=True,
-            epistemic_stage=EpistemicStage.INDEPENDENTLY_VERIFIED,
+            epistemic_stage=stage,
             rejection_code=None,
         )
 
@@ -2886,4 +3420,6 @@ class CrossVerifierComparator:
             verifier_b_id=verifier_b.verifier_id,
             results_b=results_b,
             required_tc_ids=required_tc_ids,
+            verifier_a_runtime=getattr(verifier_a, "runtime_language", None),
+            verifier_b_runtime=getattr(verifier_b, "runtime_language", None),
         )

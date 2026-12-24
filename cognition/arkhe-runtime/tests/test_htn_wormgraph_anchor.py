@@ -217,7 +217,7 @@ def test_orchestrator_recalls_wormgraph_and_routes_actions_to_action_gate() -> N
     wormgraph = InMemoryWormGraphClient()
     episodic_adapter = WormGraphEpisodicMemoryAdapter(wormgraph)
     sim = LocalActionGateSimulator()
-    action_gate = ActionGateClient(executor=sim.execute)
+    action_gate = ActionGateClient(executor=sim.execute, enforce_trajectory_safety=False)
     cycle = AgenticCognitiveCycle(
         identity="stage1-agent",
         body=SimulatedBody(),
@@ -289,7 +289,7 @@ def test_orchestrator_fail_closed_on_wormgraph_error_and_action_gate_rejection()
             "COLLECT_METRICS",
         }
     )
-    action_gate = ActionGateClient(executor=sim.execute)
+    action_gate = ActionGateClient(executor=sim.execute, enforce_trajectory_safety=False)
     body = CountingSimulatedBody()
     cycle = AgenticCognitiveCycle(
         identity="stage1-fail-closed",
@@ -344,7 +344,9 @@ def test_action_gate_executes_before_ethercat_bridge_and_rolls_back_on_rejection
     cycle_ok = AgenticCognitiveCycle(
         identity="gate-order-ok",
         body=body_ok,
-        action_gate_client=ActionGateClient(executor=_ordered_exec),
+        action_gate_client=ActionGateClient(
+            executor=_ordered_exec, enforce_trajectory_safety=False
+        ),
         require_authority_token=False,
     )
     ok_res = cycle_ok.step(NOMINAL_TELEMETRY, external_goal="ALIGNMENT")
@@ -371,7 +373,9 @@ def test_action_gate_executes_before_ethercat_bridge_and_rolls_back_on_rejection
     cycle_rej = AgenticCognitiveCycle(
         identity="gate-order-rej",
         body=body_rej,
-        action_gate_client=ActionGateClient(executor=sim_rej.execute),
+        action_gate_client=ActionGateClient(
+            executor=sim_rej.execute, enforce_trajectory_safety=False
+        ),
         require_authority_token=False,
     )
     # Prime previous_latent so decide(mutate=True) would mutate curiosity.fast.T if not rolled back
@@ -469,7 +473,7 @@ def test_end_to_end_commit_anchor_htn_recall_and_external_verification() -> None
 
     # 3. Próximo ciclo HTN consulta o episódio ancorado e encaminha ação folha ao ActionGate.
     sim = LocalActionGateSimulator()
-    gate_client = ActionGateClient(executor=sim.execute)
+    gate_client = ActionGateClient(executor=sim.execute, enforce_trajectory_safety=False)
     cycle = AgenticCognitiveCycle(
         identity="e2e-stage1-agent",
         body=SimulatedBody(),

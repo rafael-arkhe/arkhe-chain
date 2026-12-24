@@ -53,6 +53,75 @@ pub const ACAL_OOD_DISTANCE_METRIC: &str = "arkhe_acal_ood_distance";
 /// Canonical Prometheus/OTLP counter name for fail-closed ACAL transitions into `HOLD` on OOD shift.
 pub const ACAL_OOD_HOLD_TOTAL_METRIC: &str = "arkhe_acal_ood_hold_total";
 
+/// Nome canônico do gauge Prometheus/OTLP para índice HHI `POL-G1` em inteiros `bps` (`0..=10_000`).
+pub const POL_G1_HHI_BPS_METRIC: &str = "arkhe_pol_g1_hhi_bps";
+
+/// Nome canônico do gauge Prometheus/OTLP para participação do maior ator `POL-G1` em `bps` (`0..=10_000`).
+pub const POL_G1_TOP_SHARE_BPS_METRIC: &str = "arkhe_pol_g1_top_share_bps";
+
+/// Nome canônico do contador Prometheus/OTLP para rejeições fail-closed de snapshots `POL-G1`.
+pub const POL_G1_SNAPSHOT_REJECTIONS_TOTAL_METRIC: &str = "arkhe_pol_g1_snapshot_rejections_total";
+
+/// Nome canônico do `Meter` OpenTelemetry usado para exportar as séries `arkhe_pol_g1_*`.
+pub const POL_G1_OTLP_METER_NAME: &str = "arkhe-pol-g1";
+
+/// Atributo OTLP/Prometheus de região (allowlist estrita `POL_G1_ALLOWED_REGIONS`).
+pub const POL_G1_REGION_ATTR: &str = "region";
+
+/// Atributo OTLP/Prometheus de setor (allowlist estrita `POL_G1_ALLOWED_SECTORS`).
+pub const POL_G1_SECTOR_ATTR: &str = "sector";
+
+/// Atributo OTLP/Prometheus de dimensão de poder (`market`, `compute`, `data`, `bargaining_power`).
+pub const POL_G1_DIMENSION_ATTR: &str = "dimension";
+
+/// Limite máximo em pontos-base inteiros (`10_000 bps = 100,00%`).
+pub const POL_G1_BPS_MAX: u32 = 10_000;
+
+/// Códigos não segmentados explicitamente proibidos em rótulos `POL-G1`.
+pub const POL_G1_FORBIDDEN_UNSEGMENTED_CODES: &[&str] = &[
+    "",
+    "001",
+    "ALL",
+    "ANY",
+    "GLOBAL",
+    "WORLD",
+    "UNSEGMENTED",
+    "UNKNOWN",
+    "GENERAL",
+    "N/A",
+    "NA",
+    "NONE",
+    "TBD",
+    "TODO",
+    "PLACEHOLDER",
+];
+
+/// Allowlist estrita de regiões segmentadas (ISO-3166 alpha-2/subdivisão e UN M49,
+/// proibindo `"global"`, `"na"` e `"001"`) alinhada a `scripts/release_governance_contract.py`.
+pub const POL_G1_ALLOWED_REGIONS: &[&str] = &[
+    "142", "150", "419", "AU", "BR", "BR-SP", "CA", "DE", "EU", "FR", "GB", "IN", "JP", "MX", "SG",
+    "US",
+];
+
+/// Allowlist estrita de setores padronizados (`CNAE-*`/`ISIC-*`, proibindo slugs livres)
+/// alinhada a `scripts/release_governance_contract.py`.
+pub const POL_G1_ALLOWED_SECTORS: &[&str] = &[
+    "CNAE-3511",
+    "CNAE-6110",
+    "CNAE-6201",
+    "CNAE-6311",
+    "CNAE-6421",
+    "CNAE-8411",
+    "CNAE-8610",
+    "ISIC-D35",
+    "ISIC-J61",
+    "ISIC-J62",
+    "ISIC-J63",
+    "ISIC-K64",
+    "ISIC-O84",
+    "ISIC-Q86",
+];
+
 /// Nome canônico do `Meter` OpenTelemetry usado para exportar as séries `arkhe_acal_*`.
 pub const ACAL_OTLP_METER_NAME: &str = "arkhe-acal";
 
@@ -399,6 +468,365 @@ pub struct AcalMetricSnapshot {
     pub tau_status: Option<AcalTauDecisionStatus>,
 }
 
+/// Dimensões de poder de baixa cardinalidade exportadas nas séries `arkhe_pol_g1_*`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PolG1PowerDimension {
+    Market,
+    Compute,
+    Data,
+    BargainingPower,
+}
+
+impl PolG1PowerDimension {
+    /// Todas as dimensões `POL-G1` em ordem determinística.
+    pub const ALL: [Self; 4] = [
+        Self::Market,
+        Self::Compute,
+        Self::Data,
+        Self::BargainingPower,
+    ];
+
+    /// Retorna o rótulo canônico de baixa cardinalidade para Prometheus/OTLP.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Market => "market",
+            Self::Compute => "compute",
+            Self::Data => "data",
+            Self::BargainingPower => "bargaining_power",
+        }
+    }
+}
+
+/// Erros fail-closed de validação de snapshots `POL-G1` em `arkhe-observability`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolG1ValidationError {
+    /// Região fora da allowlist estrita [`POL_G1_ALLOWED_REGIONS`].
+    UnlistedRegion { region: String },
+    /// Setor fora da allowlist estrita [`POL_G1_ALLOWED_SECTORS`].
+    UnlistedSector { sector: String },
+    /// Valor em `bps` fora do intervalo fechado `[0, 10_000]`.
+    OutOfRangeBps { field: &'static str, value: u32 },
+    /// Soma das participações individuais em `bps` difere de `10_000`.
+    InvalidSharesSum { expected: u32, actual: u64 },
+    /// Vetor de participações vazio ao calcular HHI.
+    EmptyShares,
+}
+
+impl PolG1ValidationError {
+    /// Retorna um rótulo limitado de baixa cardinalidade para o contador de rejeições,
+    /// sem jamais expor valores arbitrários de `region` ou `sector`.
+    pub const fn reason_label(&self) -> &'static str {
+        match self {
+            Self::UnlistedRegion { .. } => "unlisted_region",
+            Self::UnlistedSector { .. } => "unlisted_sector",
+            Self::OutOfRangeBps { .. } => "out_of_range_bps",
+            Self::InvalidSharesSum { .. } => "invalid_shares_sum",
+            Self::EmptyShares => "empty_shares",
+        }
+    }
+}
+
+impl std::fmt::Display for PolG1ValidationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnlistedRegion { region } => {
+                write!(f, "região fora da allowlist POL-G1: {region}")
+            }
+            Self::UnlistedSector { sector } => {
+                write!(f, "setor fora da allowlist POL-G1: {sector}")
+            }
+            Self::OutOfRangeBps { field, value } => {
+                write!(
+                    f,
+                    "valor em bps fora do intervalo [0, {POL_G1_BPS_MAX}] em {field}: {value}"
+                )
+            }
+            Self::InvalidSharesSum { expected, actual } => {
+                write!(
+                    f,
+                    "soma das participações em bps inválida: esperado {expected}, obtido {actual}"
+                )
+            }
+            Self::EmptyShares => {
+                write!(f, "lista de participações em bps não pode ser vazia")
+            }
+        }
+    }
+}
+
+impl std::error::Error for PolG1ValidationError {}
+
+/// Snapshot observacional `POL-G1` (paralelo a [`AcalMetricSnapshot`]) exportado em
+/// Prometheus e OpenTelemetry com allowlist estrita de `region` e `sector` e valores em `bps`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolG1MetricSnapshot {
+    /// Região canônica pertencente a [`POL_G1_ALLOWED_REGIONS`].
+    pub region: String,
+    /// Setor canônico pertencente a [`POL_G1_ALLOWED_SECTORS`].
+    pub sector: String,
+    /// Índice HHI de mercado em inteiros `bps` (`0..=10_000`).
+    pub market_hhi_bps: u32,
+    /// Índice HHI de compute em inteiros `bps` (`0..=10_000`).
+    pub compute_hhi_bps: u32,
+    /// Índice HHI de dados em inteiros `bps` (`0..=10_000`).
+    pub data_hhi_bps: u32,
+    /// Índice HHI de poder de barganha em inteiros `bps` (`0..=10_000`).
+    pub bargaining_power_hhi_bps: u32,
+    /// Participação do maior ator em mercado em inteiros `bps` (`0..=10_000`).
+    pub market_top_share_bps: u32,
+    /// Participação do maior ator em compute em inteiros `bps` (`0..=10_000`).
+    pub compute_top_share_bps: u32,
+    /// Participação do maior ator em dados em inteiros `bps` (`0..=10_000`).
+    pub data_top_share_bps: u32,
+    /// Participação do maior ator em poder de barganha em inteiros `bps` (`0..=10_000`).
+    pub bargaining_power_top_share_bps: u32,
+}
+
+impl PolG1MetricSnapshot {
+    /// Valida de forma fail-closed allowlists de `region`/`sector` e limites `0..=10_000` em `bps`.
+    pub fn validate(&self) -> Result<(&'static str, &'static str), PolG1ValidationError> {
+        let region = validate_pol_g1_region(&self.region)?;
+        let sector = validate_pol_g1_sector(&self.sector)?;
+
+        for (field, value) in [
+            ("market_hhi_bps", self.market_hhi_bps),
+            ("compute_hhi_bps", self.compute_hhi_bps),
+            ("data_hhi_bps", self.data_hhi_bps),
+            ("bargaining_power_hhi_bps", self.bargaining_power_hhi_bps),
+            ("market_top_share_bps", self.market_top_share_bps),
+            ("compute_top_share_bps", self.compute_top_share_bps),
+            ("data_top_share_bps", self.data_top_share_bps),
+            (
+                "bargaining_power_top_share_bps",
+                self.bargaining_power_top_share_bps,
+            ),
+        ] {
+            if value > POL_G1_BPS_MAX {
+                return Err(PolG1ValidationError::OutOfRangeBps { field, value });
+            }
+        }
+
+        Ok((region, sector))
+    }
+
+    /// Retorna o HHI em `bps` para a dimensão solicitada.
+    pub const fn hhi_for(&self, dimension: PolG1PowerDimension) -> u32 {
+        match dimension {
+            PolG1PowerDimension::Market => self.market_hhi_bps,
+            PolG1PowerDimension::Compute => self.compute_hhi_bps,
+            PolG1PowerDimension::Data => self.data_hhi_bps,
+            PolG1PowerDimension::BargainingPower => self.bargaining_power_hhi_bps,
+        }
+    }
+
+    /// Retorna a participação do maior ator em `bps` para a dimensão solicitada.
+    pub const fn top_share_for(&self, dimension: PolG1PowerDimension) -> u32 {
+        match dimension {
+            PolG1PowerDimension::Market => self.market_top_share_bps,
+            PolG1PowerDimension::Compute => self.compute_top_share_bps,
+            PolG1PowerDimension::Data => self.data_top_share_bps,
+            PolG1PowerDimension::BargainingPower => self.bargaining_power_top_share_bps,
+        }
+    }
+}
+
+/// Instrumentos OpenTelemetry (`opentelemetry::metrics`) para as séries canônicas `arkhe_pol_g1_*`.
+#[derive(Debug, Clone)]
+pub struct PolG1OtlpInstruments {
+    hhi_bps: Gauge<u64>,
+    top_share_bps: Gauge<u64>,
+    snapshot_rejections_total: Counter<u64>,
+}
+
+impl PolG1OtlpInstruments {
+    /// Instancia os instrumentos `arkhe_pol_g1_*` a partir de um [`Meter`] explícito.
+    pub fn from_meter(meter: &Meter) -> Self {
+        Self {
+            hhi_bps: meter
+                .u64_gauge(POL_G1_HHI_BPS_METRIC)
+                .with_description(
+                    "Índice HHI POL-G1 em inteiros bps [0, 10000], rotulado por service, region, sector e dimension.",
+                )
+                .build(),
+            top_share_bps: meter
+                .u64_gauge(POL_G1_TOP_SHARE_BPS_METRIC)
+                .with_description(
+                    "Participação do maior ator POL-G1 em inteiros bps [0, 10000], rotulada por service, region, sector e dimension.",
+                )
+                .build(),
+            snapshot_rejections_total: meter
+                .u64_counter(POL_G1_SNAPSHOT_REJECTIONS_TOTAL_METRIC)
+                .with_description(
+                    "Total de rejeições fail-closed de snapshots POL-G1, rotulado por service e reason limitado.",
+                )
+                .build(),
+        }
+    }
+
+    /// Instancia os instrumentos `arkhe_pol_g1_*` a partir do `Meter` global `arkhe-pol-g1`.
+    pub fn global() -> Self {
+        let meter = global::meter(POL_G1_OTLP_METER_NAME);
+        Self::from_meter(&meter)
+    }
+
+    /// Registra gauges de HHI e participação máxima para uma dimensão `POL-G1`.
+    pub fn record_dimension(
+        &self,
+        service: &'static str,
+        region: &'static str,
+        sector: &'static str,
+        dimension: PolG1PowerDimension,
+        hhi_bps: u32,
+        top_share_bps: u32,
+    ) {
+        let attrs = [
+            KeyValue::new(ACAL_SERVICE_ATTR, service),
+            KeyValue::new(POL_G1_REGION_ATTR, region),
+            KeyValue::new(POL_G1_SECTOR_ATTR, sector),
+            KeyValue::new(POL_G1_DIMENSION_ATTR, dimension.as_str()),
+        ];
+        self.hhi_bps.record(u64::from(hhi_bps), &attrs);
+        self.top_share_bps.record(u64::from(top_share_bps), &attrs);
+    }
+
+    /// Incrementa o contador de rejeições fail-closed de snapshots `POL-G1`.
+    pub fn record_rejection(&self, service: &'static str, reason: &'static str) {
+        self.snapshot_rejections_total.add(
+            1,
+            &[
+                KeyValue::new(ACAL_SERVICE_ATTR, service),
+                KeyValue::new(ACAL_REASON_ATTR, reason),
+            ],
+        );
+    }
+}
+
+/// Valida `region` contra [`POL_G1_ALLOWED_REGIONS`] retornando a referência estática canônica
+/// e rejeitando explicitamente códigos não segmentados (`"global"`, `"na"`, `"001"`, etc.).
+pub fn validate_pol_g1_region(region: &str) -> Result<&'static str, PolG1ValidationError> {
+    let upper = region.trim().to_ascii_uppercase();
+    if POL_G1_FORBIDDEN_UNSEGMENTED_CODES.contains(&upper.as_str()) {
+        return Err(PolG1ValidationError::UnlistedRegion {
+            region: region.to_string(),
+        });
+    }
+    POL_G1_ALLOWED_REGIONS
+        .iter()
+        .copied()
+        .find(|allowed| *allowed == region)
+        .ok_or_else(|| PolG1ValidationError::UnlistedRegion {
+            region: region.to_string(),
+        })
+}
+
+/// Valida `sector` contra [`POL_G1_ALLOWED_SECTORS`] retornando a referência estática canônica
+/// e rejeitando códigos não segmentados ou slugs fora de `CNAE-*`/`ISIC-*`.
+pub fn validate_pol_g1_sector(sector: &str) -> Result<&'static str, PolG1ValidationError> {
+    let upper = sector.trim().to_ascii_uppercase();
+    if POL_G1_FORBIDDEN_UNSEGMENTED_CODES.contains(&upper.as_str()) {
+        return Err(PolG1ValidationError::UnlistedSector {
+            sector: sector.to_string(),
+        });
+    }
+    POL_G1_ALLOWED_SECTORS
+        .iter()
+        .copied()
+        .find(|allowed| *allowed == sector)
+        .ok_or_else(|| PolG1ValidationError::UnlistedSector {
+            sector: sector.to_string(),
+        })
+}
+
+/// Calcula o índice HHI em inteiros `bps` (`0..=10_000`) a partir de participações em `bps`.
+pub fn compute_pol_g1_hhi_bps(shares_bps: &[u32]) -> Result<u32, PolG1ValidationError> {
+    if shares_bps.is_empty() {
+        return Err(PolG1ValidationError::EmptyShares);
+    }
+
+    let mut total: u64 = 0;
+    let mut sum_sq: u128 = 0;
+    for &share in shares_bps {
+        if share > POL_G1_BPS_MAX {
+            return Err(PolG1ValidationError::OutOfRangeBps {
+                field: "shares_bps",
+                value: share,
+            });
+        }
+        total += u64::from(share);
+        let s = u128::from(share);
+        sum_sq += s * s;
+    }
+
+    if total != u64::from(POL_G1_BPS_MAX) {
+        return Err(PolG1ValidationError::InvalidSharesSum {
+            expected: POL_G1_BPS_MAX,
+            actual: total,
+        });
+    }
+
+    let scale = u128::from(POL_G1_BPS_MAX);
+    let rounded = (sum_sq + (scale / 2)) / scale;
+    let hhi_bps = u32::try_from(rounded)
+        .unwrap_or(POL_G1_BPS_MAX)
+        .min(POL_G1_BPS_MAX);
+    Ok(hhi_bps)
+}
+
+/// Registra um [`PolG1MetricSnapshot`] validado de forma fail-closed no Prometheus e no OTLP.
+///
+/// Quando a validação falha, apenas o contador de rejeições com motivo limitado (`reason`) é
+/// incrementado, impedindo vazamento de valores fora da allowlist para rótulos de séries temporais.
+pub fn record_pol_g1_snapshot(
+    service: &'static str,
+    snapshot: &PolG1MetricSnapshot,
+) -> Result<(), PolG1ValidationError> {
+    let _ = prometheus_handle();
+    let otlp = PolG1OtlpInstruments::global();
+
+    let (region, sector) = match snapshot.validate() {
+        Ok(pair) => pair,
+        Err(err) => {
+            let reason = err.reason_label();
+            metrics::counter!(
+                POL_G1_SNAPSHOT_REJECTIONS_TOTAL_METRIC,
+                "service" => service,
+                "reason" => reason,
+            )
+            .increment(1);
+            otlp.record_rejection(service, reason);
+            return Err(err);
+        }
+    };
+
+    for dimension in PolG1PowerDimension::ALL {
+        let hhi_bps = snapshot.hhi_for(dimension);
+        let top_share_bps = snapshot.top_share_for(dimension);
+        let dim_label = dimension.as_str();
+
+        metrics::gauge!(
+            POL_G1_HHI_BPS_METRIC,
+            "service" => service,
+            "region" => region,
+            "sector" => sector,
+            "dimension" => dim_label,
+        )
+        .set(f64::from(hhi_bps));
+
+        metrics::gauge!(
+            POL_G1_TOP_SHARE_BPS_METRIC,
+            "service" => service,
+            "region" => region,
+            "sector" => sector,
+            "dimension" => dim_label,
+        )
+        .set(f64::from(top_share_bps));
+
+        otlp.record_dimension(service, region, sector, dimension, hhi_bps, top_share_bps);
+    }
+
+    Ok(())
+}
+
 fn sanitize_unit_interval(value: f64) -> f64 {
     if value.is_finite() {
         value.clamp(0.0, 1.0)
@@ -498,6 +926,18 @@ pub fn prometheus_handle() -> &'static PrometheusHandle {
         metrics::describe_counter!(
             ACAL_OOD_HOLD_TOTAL_METRIC,
             "Total fail-closed ACAL transitions into HOLD due to OOD regime shift, labeled by service."
+        );
+        metrics::describe_gauge!(
+            POL_G1_HHI_BPS_METRIC,
+            "Índice HHI POL-G1 em inteiros bps [0, 10000], rotulado por service, region, sector e dimension."
+        );
+        metrics::describe_gauge!(
+            POL_G1_TOP_SHARE_BPS_METRIC,
+            "Participação do maior ator POL-G1 em inteiros bps [0, 10000], rotulada por service, region, sector e dimension."
+        );
+        metrics::describe_counter!(
+            POL_G1_SNAPSHOT_REJECTIONS_TOTAL_METRIC,
+            "Total de rejeições fail-closed de snapshots POL-G1, rotulado por service e reason limitado."
         );
         handle
     })
@@ -1467,5 +1907,58 @@ mod tests {
         assert!(body.contains(ACAL_OOD_HOLD_TOTAL_METRIC));
         assert!(body.contains("service=\"test-ood-svc\""));
         assert!(body.contains("status=\"HOLD\""));
+    }
+
+    #[test]
+    fn exports_pol_g1_metrics_via_otlp_meter() {
+        use opentelemetry_sdk::metrics::{InMemoryMetricExporter, SdkMeterProvider};
+
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_periodic_exporter(exporter.clone())
+            .build();
+        let meter = opentelemetry::metrics::MeterProvider::meter(&provider, POL_G1_OTLP_METER_NAME);
+        let instruments = PolG1OtlpInstruments::from_meter(&meter);
+
+        instruments.record_dimension(
+            "test-pol-g1-otlp-svc",
+            "BR",
+            "CNAE-6201",
+            PolG1PowerDimension::Market,
+            3_800,
+            5_000,
+        );
+        instruments.record_rejection("test-pol-g1-otlp-svc", "unlisted_region");
+
+        provider
+            .force_flush()
+            .expect("force_flush OTLP POL-G1 deve concluir");
+        let finished = exporter
+            .get_finished_metrics()
+            .expect("exporter em memória deve retornar métricas POL-G1");
+
+        let mut exported_names = std::collections::BTreeSet::new();
+        for rm in &finished {
+            for sm in rm.scope_metrics() {
+                if sm.scope().name() == POL_G1_OTLP_METER_NAME {
+                    for metric in sm.metrics() {
+                        exported_names.insert(metric.name().to_string());
+                    }
+                }
+            }
+        }
+
+        for expected in [
+            POL_G1_HHI_BPS_METRIC,
+            POL_G1_TOP_SHARE_BPS_METRIC,
+            POL_G1_SNAPSHOT_REJECTIONS_TOTAL_METRIC,
+        ] {
+            assert!(
+                exported_names.contains(expected),
+                "esperava métrica OTLP `{expected}` no meter `{POL_G1_OTLP_METER_NAME}`; obtido: {exported_names:?}"
+            );
+        }
+
+        let _ = provider.shutdown();
     }
 }

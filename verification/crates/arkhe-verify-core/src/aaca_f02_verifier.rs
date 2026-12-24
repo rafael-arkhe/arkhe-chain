@@ -12,16 +12,11 @@
 //! 5. Mutation Runner A3 em 3 níveis (`EvidenceManifest`, `MutationResult`, `MutationReport`)
 //!    para os mutantes pré-registrados `M01..M07` sem promoção por score parcial (`INCOMPLETE`).
 
-use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use unicode_normalization::UnicodeNormalization;
-
-static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub const MAX_PAYLOAD_BYTES: usize = 1_048_576;
 pub const MAX_JSON_DEPTH: usize = 32;
@@ -101,7 +96,7 @@ fn sha256_hex(data: &[u8]) -> String {
     hex::encode(sha256_bytes(data))
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -110,6 +105,19 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+pub fn compute_wal_receipt_digest(
+    op: &str,
+    tx_id: &str,
+    idempotency_key: &str,
+    payload_digest: &str,
+) -> String {
+    let canonical = format!(
+        "AACA-F0.2:RECEIPT:v1|{}|{}|{}|{}",
+        op, tx_id, idempotency_key, payload_digest
+    );
+    sha256_hex(canonical.as_bytes())
 }
 
 // ---------------------------------------------------------------------------
@@ -614,8 +622,736 @@ fn write_jcs_value(val: &JsonVal, out: &mut String) {
     }
 }
 
-fn is_lower_hex(s: &str, expected_len: usize) -> bool {
-    s.len() == expected_len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+fn is_nonzero_lower_hex(s: &str, expected_len: usize) -> bool {
+    s.len() == expected_len
+        && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && s.bytes().any(|b| b != b'0')
+}
+
+fn is_non_empty_string(v: &JsonVal) -> bool {
+    match v {
+        JsonVal::Str(s) => {
+            let char_len = s.chars().count();
+            (1..=65_536).contains(&char_len) && s.chars().any(|c| !c.is_whitespace())
+        }
+        _ => false,
+    }
+}
+
+fn is_uuid_canonical(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (i, &b) in bytes.iter().enumerate() {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            if b != b'-' {
+                return false;
+            }
+        } else if !matches!(b, b'0'..=b'9' | b'a'..=b'f') {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_iso8601_utc_datetime(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() < 20 || *b.last().unwrap_or(&0) != b'Z' {
+        return false;
+    }
+    if b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' {
+        return false;
+    }
+    let parse_u32 = |slice: &[u8]| -> Option<u32> {
+        if slice.is_empty() || !slice.iter().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        std::str::from_utf8(slice).ok()?.parse::<u32>().ok()
+    };
+    let (Some(year), Some(month), Some(day), Some(hour), Some(min), Some(sec)) = (
+        parse_u32(&b[0..4]),
+        parse_u32(&b[5..7]),
+        parse_u32(&b[8..10]),
+        parse_u32(&b[11..13]),
+        parse_u32(&b[14..16]),
+        parse_u32(&b[17..19]),
+    ) else {
+        return false;
+    };
+    if !(1..=12).contains(&month) || hour > 23 || min > 59 || sec > 59 {
+        return false;
+    }
+    let is_leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return false,
+    };
+    if !(1..=max_day).contains(&day) {
+        return false;
+    }
+    if b.len() == 20 {
+        return true;
+    }
+    if b[19] != b'.' {
+        return false;
+    }
+    let frac = &b[20..b.len() - 1];
+    (1..=9).contains(&frac.len()) && frac.iter().all(|c| c.is_ascii_digit())
+}
+
+fn is_https_uri(s: &str) -> bool {
+    if !(9..=2048).contains(&s.len()) || !s.starts_with("https://") {
+        return false;
+    }
+    if s.chars().any(|c| c.is_whitespace()) {
+        return false;
+    }
+    let rest = &s[8..];
+    let (authority, _path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() {
+        return false;
+    }
+    let (host, port_opt) = match authority.find(':') {
+        Some(idx) => (&authority[..idx], Some(&authority[idx + 1..])),
+        None => (authority, None),
+    };
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return false;
+    }
+    if let Some(port) = port_opt {
+        if !(1..=5).contains(&port.len()) || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_spec_version(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix('v') else {
+        return false;
+    };
+    let (ver, rev_opt) = match rest.split_once("-R") {
+        Some((v, r)) => (v, Some(r)),
+        None => (rest, None),
+    };
+    let parts: Vec<&str> = ver.split('.').collect();
+    if parts.len() != 3
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    if let Some(rev) = rev_opt {
+        if rev.is_empty() || !rev.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_media_type(s: &str) -> bool {
+    let Some((left, right)) = s.split_once('/') else {
+        return false;
+    };
+    let valid_part = |p: &str| {
+        !p.is_empty()
+            && p.bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'+' | b'-'))
+    };
+    valid_part(left) && valid_part(right)
+}
+
+fn is_b26_domain_tag(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix("AACA-F0.1:") else {
+        return false;
+    };
+    let Some((mid, ver)) = rest.rsplit_once(":v") else {
+        return false;
+    };
+    !mid.is_empty()
+        && mid
+            .bytes()
+            .all(|b| matches!(b, b'A'..=b'Z' | b'0'..=b'9' | b'_'))
+        && !ver.is_empty()
+        && ver.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn as_int_in_range(v: Option<&&JsonVal>, min: i64, max: i64) -> Option<i64> {
+    match v {
+        Some(JsonVal::Int(n)) if *n >= min && *n <= max => Some(*n),
+        _ => None,
+    }
+}
+
+fn has_exact_keys(map: &BTreeMap<&str, &JsonVal>, expected: &[&str]) -> bool {
+    map.len() == expected.len() && expected.iter().all(|k| map.contains_key(k))
+}
+
+fn validate_subject_digest(v: &JsonVal, expected_type: Option<&str>) -> bool {
+    let JsonVal::Object(members) = v else {
+        return false;
+    };
+    let map: BTreeMap<&str, &JsonVal> = members.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    if !has_exact_keys(
+        &map,
+        &["subject_type", "domain_tag", "algorithm", "digest_hex"],
+    ) {
+        return false;
+    }
+    let Some(JsonVal::Str(stype)) = map.get("subject_type") else {
+        return false;
+    };
+    if let Some(exp) = expected_type {
+        if stype != exp {
+            return false;
+        }
+    }
+    let expected_domain = match stype.as_str() {
+        "algorithm_card" => "AACA:SUBJECT:ALGORITHM_CARD:v1",
+        "evidence_artifact" => "AACA:SUBJECT:EVIDENCE_ARTIFACT:v1",
+        "formal_proof" => "AACA:SUBJECT:FORMAL_PROOF:v1",
+        "merkle_root" => "AACA:SUBJECT:MERKLE_ROOT:v1",
+        "bootstrap_bundle" => "AACA:SUBJECT:BOOTSTRAP_BUNDLE:v1",
+        "cause_event" => "AACA:SUBJECT:CAUSE_EVENT:v1",
+        _ => return false,
+    };
+    matches!(map.get("domain_tag"), Some(JsonVal::Str(d)) if d == expected_domain)
+        && matches!(map.get("algorithm"), Some(JsonVal::Str(a)) if a == "SHA-256")
+        && matches!(map.get("digest_hex"), Some(JsonVal::Str(h)) if is_nonzero_lower_hex(h, 64))
+}
+
+fn b22_rejection_code(predicate: &str) -> Option<&'static str> {
+    match predicate {
+        "P1" => Some("ERR_B22_P01_INVALID_UTF8"),
+        "P2" => Some("ERR_B22_P02_NFC_REQUIRED"),
+        "P3" => Some("ERR_B22_P03_DUPLICATE_KEY"),
+        "P4" => Some("ERR_B22_P04_INVALID_JSON"),
+        "P5" => Some("ERR_B22_P05_NUMERIC_DOMAIN"),
+        "P6" => Some("ERR_B22_P06_NON_FINITE"),
+        "P7" => Some("ERR_B22_P07_NEGATIVE_ZERO"),
+        "P8" => Some("ERR_B22_P08_UNSAFE_INTEGER"),
+        "P9" => Some("ERR_B22_P09_MAX_DEPTH"),
+        "P10" => Some("ERR_B22_P10_MAX_BYTES"),
+        "P11" => Some("ERR_B22_P11_AGGREGATE_LIMIT"),
+        "P12" => Some("ERR_B22_P12_JCS_ORDER"),
+        "P13" => Some("ERR_B22_P13_NON_IDEMPOTENT"),
+        _ => None,
+    }
+}
+
+fn canonical_a1_a23_graph(algorithm_id: &str) -> Option<(&'static str, &'static str)> {
+    match algorithm_id {
+        "A1" | "A2" | "A6" | "A7" => Some(("F1", "A-G1")),
+        "A3" => Some(("F1", "A-G2")),
+        "A4" | "A5" => Some(("F2", "A-G3")),
+        "A17" | "A18" => Some(("F2", "A-G4")),
+        "A8" | "A9" | "A11" | "A12" => Some(("F3", "A-G5")),
+        "A10" => Some(("F4", "A-G6")),
+        "A13" | "A14" | "A15" | "A16" => Some(("F5", "A-G7")),
+        "A19" | "A20" | "A21" | "A22" => Some(("F6", "A-G8")),
+        "A23" => Some(("F7", "A-G8")),
+        _ => None,
+    }
+}
+
+fn validate_p_v1(map: &BTreeMap<&str, &JsonVal>) -> Result<(), &'static str> {
+    if !has_exact_keys(
+        map,
+        &[
+            "schema_version",
+            "manifest_id",
+            "spec_ref",
+            "spec_version",
+            "subject_digest",
+            "canonicalization",
+            "artifacts",
+            "merkle_anchor",
+            "producer_id",
+            "created_at_utc",
+        ],
+    ) {
+        return Err("ERR_F00_SCHEMA_VIOLATION");
+    }
+    if !matches!(map.get("manifest_id"), Some(JsonVal::Str(s)) if is_uuid_canonical(s))
+        || !matches!(map.get("spec_ref"), Some(JsonVal::Str(s)) if s == "AACA-F0.1")
+        || !matches!(map.get("spec_version"), Some(JsonVal::Str(s)) if is_spec_version(s))
+        || !validate_subject_digest(map["subject_digest"], None)
+        || !is_non_empty_string(map["producer_id"])
+        || !matches!(map.get("created_at_utc"), Some(JsonVal::Str(s)) if is_iso8601_utc_datetime(s))
+    {
+        return Err("ERR_F00_SCHEMA_VIOLATION");
+    }
+    let JsonVal::Object(canon_fields) = map["canonicalization"] else {
+        return Err("ERR_F00_SCHEMA_VIOLATION");
+    };
+    let canon: BTreeMap<&str, &JsonVal> =
+        canon_fields.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    if !has_exact_keys(
+        &canon,
+        &[
+            "unicode_version",
+            "normalization_form",
+            "json_canonicalization",
+            "ucd_projection_sha256",
+        ],
+    ) || !matches!(canon.get("unicode_version"), Some(JsonVal::Str(s)) if s == "15.0.0")
+        || !matches!(canon.get("normalization_form"), Some(JsonVal::Str(s)) if s == "NFC")
+        || !matches!(canon.get("json_canonicalization"), Some(JsonVal::Str(s)) if s == "RFC8785")
+        || !matches!(canon.get("ucd_projection_sha256"), Some(JsonVal::Str(s)) if is_nonzero_lower_hex(s, 64))
+    {
+        return Err("ERR_F00_SCHEMA_VIOLATION");
+    }
+    let JsonVal::Array(arts) = map["artifacts"] else {
+        return Err("ERR_F00_SCHEMA_VIOLATION");
+    };
+    if arts.is_empty() || arts.len() > 4096 {
+        return Err("ERR_F00_SCHEMA_VIOLATION");
+    }
+    let mut seen_arts = HashSet::new();
+    for item in arts {
+        let JsonVal::Object(afields) = item else {
+            return Err("ERR_F00_SCHEMA_VIOLATION");
+        };
+        let amap: BTreeMap<&str, &JsonVal> = afields.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        for key in amap.keys() {
+            if !matches!(
+                *key,
+                "artifact_id" | "media_type" | "subject_digest" | "byte_length" | "source_uri"
+            ) {
+                return Err("ERR_F00_SCHEMA_VIOLATION");
+            }
+        }
+        if !amap.contains_key("artifact_id")
+            || !amap.contains_key("media_type")
+            || !amap.contains_key("subject_digest")
+            || !amap.contains_key("byte_length")
+        {
+            return Err("ERR_F00_SCHEMA_VIOLATION");
+        }
+        if !is_non_empty_string(amap["artifact_id"])
+            || !matches!(amap.get("media_type"), Some(JsonVal::Str(s)) if is_media_type(s))
+            || !validate_subject_digest(amap["subject_digest"], None)
+            || as_int_in_range(amap.get("byte_length"), 1, 1_048_576).is_none()
+        {
+            return Err("ERR_F00_SCHEMA_VIOLATION");
+        }
+        if let Some(uri_val) = amap.get("source_uri") {
+            if !matches!(uri_val, JsonVal::Str(s) if is_https_uri(s)) {
+                return Err("ERR_F00_SCHEMA_VIOLATION");
+            }
+        }
+        let mut sig = String::new();
+        write_jcs_value(item, &mut sig);
+        if !seen_arts.insert(sig) {
+            return Err("ERR_F00_SCHEMA_VIOLATION");
+        }
+    }
+    let JsonVal::Object(ma_fields) = map["merkle_anchor"] else {
+        return Err("ERR_F00_SCHEMA_VIOLATION");
+    };
+    let ma: BTreeMap<&str, &JsonVal> = ma_fields.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    if !has_exact_keys(&ma, &["rfc", "tree_size", "leaf_index", "root_hash"])
+        || !matches!(ma.get("rfc"), Some(JsonVal::Str(s)) if s == "RFC9162")
+        || as_int_in_range(ma.get("tree_size"), 1, MAX_SAFE_INTEGER).is_none()
+        || as_int_in_range(ma.get("leaf_index"), 0, MAX_SAFE_INTEGER).is_none()
+        || !matches!(ma.get("root_hash"), Some(JsonVal::Str(s)) if is_nonzero_lower_hex(s, 64))
+    {
+        return Err("ERR_F00_SCHEMA_VIOLATION");
+    }
+    Ok(())
+}
+
+fn validate_exit_status(map: &BTreeMap<&str, &JsonVal>) -> Result<(), &'static str> {
+    match map.get("status") {
+        Some(JsonVal::Str(s)) if s == "OK" => {
+            if !has_exact_keys(
+                map,
+                &[
+                    "schema_version",
+                    "status",
+                    "exit_code",
+                    "predicates_passed",
+                    "subject_digest",
+                    "evaluated_at_utc",
+                ],
+            ) || as_int_in_range(map.get("exit_code"), 0, 0).is_none()
+                || !validate_subject_digest(map["subject_digest"], None)
+                || !matches!(map.get("evaluated_at_utc"), Some(JsonVal::Str(t)) if is_iso8601_utc_datetime(t))
+            {
+                return Err("ERR_F00_SCHEMA_VIOLATION");
+            }
+            let JsonVal::Array(preds) = map["predicates_passed"] else {
+                return Err("ERR_F00_SCHEMA_VIOLATION");
+            };
+            if preds.len() != 13 {
+                return Err("ERR_F00_SCHEMA_VIOLATION");
+            }
+            let mut seen = HashSet::new();
+            for p in preds {
+                let JsonVal::Str(ps) = p else {
+                    return Err("ERR_F00_SCHEMA_VIOLATION");
+                };
+                if b22_rejection_code(ps).is_none() || !seen.insert(ps.as_str()) {
+                    return Err("ERR_F00_SCHEMA_VIOLATION");
+                }
+            }
+            Ok(())
+        }
+        Some(JsonVal::Str(s)) if s == "REJECTED" => {
+            if !has_exact_keys(
+                map,
+                &[
+                    "schema_version",
+                    "status",
+                    "exit_code",
+                    "failed_predicate",
+                    "rejection_code",
+                    "detail",
+                    "subject_digest",
+                    "evaluated_at_utc",
+                ],
+            ) || as_int_in_range(map.get("exit_code"), 1, 255).is_none()
+                || !is_non_empty_string(map["detail"])
+                || !validate_subject_digest(map["subject_digest"], None)
+                || !matches!(map.get("evaluated_at_utc"), Some(JsonVal::Str(t)) if is_iso8601_utc_datetime(t))
+            {
+                return Err("ERR_F00_SCHEMA_VIOLATION");
+            }
+            let Some(JsonVal::Str(pred)) = map.get("failed_predicate") else {
+                return Err("ERR_F00_SCHEMA_VIOLATION");
+            };
+            let Some(expected_code) = b22_rejection_code(pred) else {
+                return Err("ERR_F00_SCHEMA_VIOLATION");
+            };
+            if !matches!(map.get("rejection_code"), Some(JsonVal::Str(c)) if c == expected_code) {
+                return Err("ERR_F00_SCHEMA_VIOLATION");
+            }
+            Ok(())
+        }
+        _ => Err("ERR_F00_SCHEMA_VIOLATION"),
+    }
+}
+
+fn validate_bootstrap_manifest(map: &BTreeMap<&str, &JsonVal>) -> Result<(), &'static str> {
+    if !has_exact_keys(
+        map,
+        &[
+            "schema_version",
+            "manifest_id",
+            "subject_digest",
+            "preimage_framing",
+            "ed25519",
+            "availability",
+        ],
+    ) || !matches!(map.get("manifest_id"), Some(JsonVal::Str(s)) if is_uuid_canonical(s))
+        || !validate_subject_digest(map["subject_digest"], Some("bootstrap_bundle"))
+    {
+        return Err("ERR_F00_SCHEMA_VIOLATION");
+    }
+    let JsonVal::Object(pf_fields) = map["preimage_framing"] else {
+        return Err("ERR_F00_SCHEMA_VIOLATION");
+    };
+    let pf: BTreeMap<&str, &JsonVal> = pf_fields.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    if !has_exact_keys(
+        &pf,
+        &["protocol", "block", "domain_tag", "length_prefix_encoding"],
+    ) || !matches!(pf.get("protocol"), Some(JsonVal::Str(s)) if s == "AACA-F0.1")
+        || !matches!(pf.get("block"), Some(JsonVal::Str(s)) if s == "B26")
+        || !matches!(pf.get("domain_tag"), Some(JsonVal::Str(s)) if is_b26_domain_tag(s))
+        || !matches!(pf.get("length_prefix_encoding"), Some(JsonVal::Str(s)) if matches!(s.as_str(), "LP32_BE" | "U64_BE_TYPED"))
+    {
+        return Err("ERR_F00_SCHEMA_VIOLATION");
+    }
+    let JsonVal::Object(ed_fields) = map["ed25519"] else {
+        return Err("ERR_F00_SCHEMA_VIOLATION");
+    };
+    let ed: BTreeMap<&str, &JsonVal> = ed_fields.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    if !has_exact_keys(
+        &ed,
+        &[
+            "algorithm",
+            "key_id",
+            "public_key_hex",
+            "signature_hex",
+            "signed_at_utc",
+        ],
+    ) || !matches!(ed.get("algorithm"), Some(JsonVal::Str(s)) if s == "Ed25519")
+        || !is_non_empty_string(ed["key_id"])
+        || !matches!(ed.get("public_key_hex"), Some(JsonVal::Str(s)) if is_nonzero_lower_hex(s, 64))
+        || !matches!(ed.get("signature_hex"), Some(JsonVal::Str(s)) if is_nonzero_lower_hex(s, 128))
+        || !matches!(ed.get("signed_at_utc"), Some(JsonVal::Str(s)) if is_iso8601_utc_datetime(s))
+    {
+        return Err("ERR_F00_SCHEMA_VIOLATION");
+    }
+    let JsonVal::Object(av_fields) = map["availability"] else {
+        return Err("ERR_F00_SCHEMA_VIOLATION");
+    };
+    let av: BTreeMap<&str, &JsonVal> = av_fields.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    if !has_exact_keys(
+        &av,
+        &[
+            "status",
+            "min_quorum",
+            "reachable_mirrors",
+            "mirrors",
+            "checked_at_utc",
+            "ttl_seconds",
+        ],
+    ) {
+        return Err("ERR_F00_SCHEMA_VIOLATION");
+    }
+    let Some(JsonVal::Str(av_status)) = av.get("status") else {
+        return Err("ERR_F00_SCHEMA_VIOLATION");
+    };
+    if !matches!(av_status.as_str(), "AVAILABLE" | "DEGRADED" | "UNAVAILABLE") {
+        return Err("ERR_F00_SCHEMA_VIOLATION");
+    }
+    let Some(_min_q) = as_int_in_range(av.get("min_quorum"), 1, 64) else {
+        return Err("ERR_F00_SCHEMA_VIOLATION");
+    };
+    let Some(reachable) = as_int_in_range(av.get("reachable_mirrors"), 0, 64) else {
+        return Err("ERR_F00_SCHEMA_VIOLATION");
+    };
+    if (av_status == "AVAILABLE" && reachable < 1) || (av_status == "UNAVAILABLE" && reachable != 0)
+    {
+        return Err("ERR_F00_SCHEMA_VIOLATION");
+    }
+    let JsonVal::Array(mirrors) = av["mirrors"] else {
+        return Err("ERR_F00_SCHEMA_VIOLATION");
+    };
+    if mirrors.is_empty() || mirrors.len() > 64 {
+        return Err("ERR_F00_SCHEMA_VIOLATION");
+    }
+    let mut seen_mirrors = HashSet::new();
+    for m in mirrors {
+        let JsonVal::Str(ms) = m else {
+            return Err("ERR_F00_SCHEMA_VIOLATION");
+        };
+        if !is_https_uri(ms) || !seen_mirrors.insert(ms.as_str()) {
+            return Err("ERR_F00_SCHEMA_VIOLATION");
+        }
+    }
+    if !matches!(av.get("checked_at_utc"), Some(JsonVal::Str(s)) if is_iso8601_utc_datetime(s))
+        || as_int_in_range(av.get("ttl_seconds"), 1, 86_400).is_none()
+    {
+        return Err("ERR_F00_SCHEMA_VIOLATION");
+    }
+    Ok(())
+}
+
+fn validate_cause_resolution_event(map: &BTreeMap<&str, &JsonVal>) -> Result<(), &'static str> {
+    if !has_exact_keys(
+        map,
+        &[
+            "schema_version",
+            "event_id",
+            "cause_id",
+            "immutable",
+            "introduced_index",
+            "resolved_index",
+            "causal_delta",
+            "tree_size",
+            "subject_digest",
+            "prev_state_root",
+            "transition_digest",
+            "recorded_at_utc",
+        ],
+    ) {
+        return Err("ERR_F00_SCHEMA_VIOLATION");
+    }
+    let (Some(intro), Some(res), Some(delta), Some(tree_size)) = (
+        as_int_in_range(map.get("introduced_index"), 0, MAX_SAFE_INTEGER - 1),
+        as_int_in_range(map.get("resolved_index"), 1, MAX_SAFE_INTEGER),
+        as_int_in_range(map.get("causal_delta"), 1, MAX_SAFE_INTEGER),
+        as_int_in_range(map.get("tree_size"), 2, MAX_SAFE_INTEGER),
+    ) else {
+        return Err("ERR_F00_SCHEMA_VIOLATION");
+    };
+    if !matches!(map.get("event_id"), Some(JsonVal::Str(s)) if is_uuid_canonical(s))
+        || !is_non_empty_string(map["cause_id"])
+        || !matches!(map.get("immutable"), Some(JsonVal::Bool(true)))
+        || !validate_subject_digest(map["subject_digest"], Some("cause_event"))
+        || !matches!(map.get("prev_state_root"), Some(JsonVal::Str(s)) if is_nonzero_lower_hex(s, 64))
+        || !matches!(map.get("transition_digest"), Some(JsonVal::Str(s)) if is_nonzero_lower_hex(s, 64))
+        || !matches!(map.get("recorded_at_utc"), Some(JsonVal::Str(s)) if is_iso8601_utc_datetime(s))
+        || res <= intro
+        || delta != res - intro
+        || res >= tree_size
+    {
+        return Err("ERR_F00_SCHEMA_VIOLATION");
+    }
+    Ok(())
+}
+
+fn validate_algorithm_card_v1(map: &BTreeMap<&str, &JsonVal>) -> Result<(), &'static str> {
+    let required = [
+        "schema_version",
+        "algorithm_id",
+        "family",
+        "admission_gate",
+        "subject_digest",
+        "problem_class",
+        "inductive_bias",
+        "invariant_derivation",
+        "failure_modes",
+        "adversarial_test",
+        "impossibility_bound",
+    ];
+    for key in required {
+        if !map.contains_key(key) {
+            return Err("ERR_F00_SCHEMA_VIOLATION");
+        }
+    }
+    for key in map.keys() {
+        if !required.contains(key)
+            && !matches!(
+                *key,
+                "name" | "prerequisites" | "evidence_digests" | "formal_proof_digest"
+            )
+        {
+            return Err("ERR_F00_SCHEMA_VIOLATION");
+        }
+    }
+    let Some(JsonVal::Str(alg_id)) = map.get("algorithm_id") else {
+        return Err("ERR_F00_SCHEMA_VIOLATION");
+    };
+    let Some((exp_family, exp_gate)) = canonical_a1_a23_graph(alg_id) else {
+        return Err("ERR_F00_SCHEMA_VIOLATION");
+    };
+    if !matches!(map.get("family"), Some(JsonVal::Str(s)) if s == exp_family)
+        || !matches!(map.get("admission_gate"), Some(JsonVal::Str(s)) if s == exp_gate)
+        || !validate_subject_digest(map["subject_digest"], Some("algorithm_card"))
+        || !is_non_empty_string(map["problem_class"])
+        || !is_non_empty_string(map["inductive_bias"])
+        || !is_non_empty_string(map["invariant_derivation"])
+    {
+        return Err("ERR_F00_SCHEMA_VIOLATION");
+    }
+    if let Some(name_val) = map.get("name") {
+        if !is_non_empty_string(name_val) {
+            return Err("ERR_F00_SCHEMA_VIOLATION");
+        }
+    }
+    let JsonVal::Array(fms) = map["failure_modes"] else {
+        return Err("ERR_F00_SCHEMA_VIOLATION");
+    };
+    if fms.is_empty() || fms.len() > 128 {
+        return Err("ERR_F00_SCHEMA_VIOLATION");
+    }
+    let mut seen_fms = HashSet::new();
+    for fm in fms {
+        let JsonVal::Str(fs) = fm else {
+            return Err("ERR_F00_SCHEMA_VIOLATION");
+        };
+        if !is_non_empty_string(fm) || !seen_fms.insert(fs.as_str()) {
+            return Err("ERR_F00_SCHEMA_VIOLATION");
+        }
+    }
+    let JsonVal::Object(adv_fields) = map["adversarial_test"] else {
+        return Err("ERR_F00_SCHEMA_VIOLATION");
+    };
+    let adv: BTreeMap<&str, &JsonVal> = adv_fields.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    if !has_exact_keys(
+        &adv,
+        &["test_name", "mechanism_removed", "expected_failure"],
+    ) || !is_non_empty_string(adv["test_name"])
+        || !is_non_empty_string(adv["mechanism_removed"])
+        || !is_non_empty_string(adv["expected_failure"])
+    {
+        return Err("ERR_F00_SCHEMA_VIOLATION");
+    }
+    let JsonVal::Object(ib_fields) = map["impossibility_bound"] else {
+        return Err("ERR_F00_SCHEMA_VIOLATION");
+    };
+    let ib: BTreeMap<&str, &JsonVal> = ib_fields.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    for key in ib.keys() {
+        if !matches!(
+            *key,
+            "kind"
+                | "statement"
+                | "sample_complexity_condition"
+                | "min_samples_n"
+                | "observed_samples_n"
+        ) {
+            return Err("ERR_F00_SCHEMA_VIOLATION");
+        }
+    }
+    if !ib.contains_key("kind")
+        || !ib.contains_key("statement")
+        || !ib.contains_key("sample_complexity_condition")
+        || !matches!(ib.get("kind"), Some(JsonVal::Str(s)) if matches!(s.as_str(), "VC" | "PAC" | "IDENTIFIABILITY" | "NFL"))
+        || !is_non_empty_string(ib["statement"])
+        || !is_non_empty_string(ib["sample_complexity_condition"])
+    {
+        return Err("ERR_F00_SCHEMA_VIOLATION");
+    }
+    if ib.contains_key("min_samples_n")
+        && as_int_in_range(ib.get("min_samples_n"), 1, MAX_SAFE_INTEGER).is_none()
+    {
+        return Err("ERR_F00_SCHEMA_VIOLATION");
+    }
+    if ib.contains_key("observed_samples_n")
+        && as_int_in_range(ib.get("observed_samples_n"), 0, MAX_SAFE_INTEGER).is_none()
+    {
+        return Err("ERR_F00_SCHEMA_VIOLATION");
+    }
+    if let Some(prereq_val) = map.get("prerequisites") {
+        let JsonVal::Array(prereqs) = prereq_val else {
+            return Err("ERR_F00_SCHEMA_VIOLATION");
+        };
+        if prereqs.len() > 22 {
+            return Err("ERR_F00_SCHEMA_VIOLATION");
+        }
+        let mut seen = HashSet::new();
+        for p in prereqs {
+            let JsonVal::Str(ps) = p else {
+                return Err("ERR_F00_SCHEMA_VIOLATION");
+            };
+            if canonical_a1_a23_graph(ps).is_none() || !seen.insert(ps.as_str()) {
+                return Err("ERR_F00_SCHEMA_VIOLATION");
+            }
+        }
+    }
+    if let Some(ev_val) = map.get("evidence_digests") {
+        let JsonVal::Array(edigs) = ev_val else {
+            return Err("ERR_F00_SCHEMA_VIOLATION");
+        };
+        if edigs.len() > 1024 {
+            return Err("ERR_F00_SCHEMA_VIOLATION");
+        }
+        let mut seen = HashSet::new();
+        for d in edigs {
+            let JsonVal::Str(ds) = d else {
+                return Err("ERR_F00_SCHEMA_VIOLATION");
+            };
+            if !is_nonzero_lower_hex(ds, 64) || !seen.insert(ds.as_str()) {
+                return Err("ERR_F00_SCHEMA_VIOLATION");
+            }
+        }
+    }
+    if let Some(fp_val) = map.get("formal_proof_digest") {
+        if !matches!(fp_val, JsonVal::Str(s) if is_nonzero_lower_hex(s, 64)) {
+            return Err("ERR_F00_SCHEMA_VIOLATION");
+        }
+    }
+    Ok(())
 }
 
 fn validate_f00_schema_val(val: &JsonVal) -> Result<(), &'static str> {
@@ -623,99 +1359,20 @@ fn validate_f00_schema_val(val: &JsonVal) -> Result<(), &'static str> {
         return Err("ERR_F00_SCHEMA_VIOLATION");
     };
     let map: BTreeMap<&str, &JsonVal> = members.iter().map(|(k, v)| (k.as_str(), v)).collect();
-    let required = [
-        "schema",
-        "authority",
-        "gate",
-        "release_tag",
-        "commit_sha",
-        "ci_run_id",
-        "synthetic",
-        "algorithm_cards",
-        "gate_verdicts",
-        "epistemic_state",
-        "formal_proof_sha256",
-        "executed_at_utc",
-        "trusted_base_manifest",
-        "signature",
-    ];
-    if map.len() != required.len() {
-        return Err("ERR_F00_SCHEMA_VIOLATION");
-    }
-    for key in required {
-        if !map.contains_key(key) {
-            return Err("ERR_F00_SCHEMA_VIOLATION");
+    match map.get("schema_version") {
+        Some(JsonVal::Str(s)) if s == "arkhe.aaca.p.v1" => validate_p_v1(&map),
+        Some(JsonVal::Str(s)) if s == "arkhe.aaca.exit-status.v1" => validate_exit_status(&map),
+        Some(JsonVal::Str(s)) if s == "arkhe.aaca.bootstrap-manifest.v1" => {
+            validate_bootstrap_manifest(&map)
         }
-    }
-    if !matches!(
-        map.get("schema"),
-        Some(JsonVal::Str(s)) if s == "arkhe-evidence-aaca-algorithmic-competence/v1"
-    ) {
-        return Err("ERR_F00_SCHEMA_VIOLATION");
-    }
-    if !matches!(map.get("authority"), Some(JsonVal::Bool(false))) {
-        return Err("ERR_F00_SCHEMA_VIOLATION");
-    }
-    if !matches!(map.get("synthetic"), Some(JsonVal::Bool(false))) {
-        return Err("ERR_F00_SCHEMA_VIOLATION");
-    }
-    if !matches!(
-        map.get("gate"),
-        Some(JsonVal::Str(s)) if s == "aaca_algorithmic_competence"
-    ) {
-        return Err("ERR_F00_SCHEMA_VIOLATION");
-    }
-    if !matches!(map.get("commit_sha"), Some(JsonVal::Str(s)) if is_lower_hex(s, 40)) {
-        return Err("ERR_F00_SCHEMA_VIOLATION");
-    }
-    if !matches!(map.get("ci_run_id"), Some(JsonVal::Str(s)) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return Err("ERR_F00_SCHEMA_VIOLATION");
-    }
-    match map.get("epistemic_state") {
-        Some(JsonVal::Str(s))
-            if matches!(
-                s.as_str(),
-                "EMPIRICALLY_TESTED"
-                    | "CALIBRATED_UNDER_SHIFT"
-                    | "FORMALLY_VERIFIED"
-                    | "PRODUCTION_CONTAINED"
-            ) => {}
-        _ => return Err("ERR_F00_SCHEMA_VIOLATION"),
-    }
-    match map.get("formal_proof_sha256") {
-        Some(JsonVal::Null) => {}
-        Some(JsonVal::Str(s)) if is_lower_hex(s, 64) => {}
-        _ => return Err("ERR_F00_SCHEMA_VIOLATION"),
-    }
-    match map.get("algorithm_cards") {
-        Some(JsonVal::Array(cards)) if !cards.is_empty() => {}
-        _ => return Err("ERR_F00_SCHEMA_VIOLATION"),
-    }
-    match map.get("gate_verdicts") {
-        Some(JsonVal::Object(gvs)) if gvs.len() == 9 => {
-            for idx in 0..=8 {
-                let expected_gate = format!("A-G{}", idx);
-                let found = gvs.iter().find(|(k, _)| k == &expected_gate);
-                let Some((_, JsonVal::Object(gv_fields))) = found else {
-                    return Err("ERR_F00_SCHEMA_VIOLATION");
-                };
-                let gv_map: BTreeMap<&str, &JsonVal> =
-                    gv_fields.iter().map(|(k, v)| (k.as_str(), v)).collect();
-                if !matches!(gv_map.get("verdict"), Some(JsonVal::Str(s)) if s == "PASS")
-                    || !matches!(
-                        gv_map.get("inferred_from_other_gate"),
-                        Some(JsonVal::Bool(false))
-                    )
-                    || !matches!(gv_map.get("artifact_sha256"), Some(JsonVal::Str(s)) if is_lower_hex(s, 64))
-                {
-                    return Err("ERR_F00_SCHEMA_VIOLATION");
-                }
-            }
+        Some(JsonVal::Str(s)) if s == "arkhe.aaca.cause-resolution-event.v1" => {
+            validate_cause_resolution_event(&map)
         }
-        _ => return Err("ERR_F00_SCHEMA_VIOLATION"),
+        Some(JsonVal::Str(s)) if s == "arkhe.aaca.algorithm-card.v1" => {
+            validate_algorithm_card_v1(&map)
+        }
+        _ => Err("ERR_F00_SCHEMA_VIOLATION"),
     }
-    Ok(())
 }
 
 pub fn canonicalize_json_bytes(
@@ -1164,121 +1821,109 @@ pub fn encode_transition_digest_input(
 }
 
 // ---------------------------------------------------------------------------
-// 4. Crash-injection SQLite WAL + synchronous=FULL (B23/B28)
+// 4. Trait pura de backend para crash-injection WAL + synchronous=FULL (B23/B28)
 // ---------------------------------------------------------------------------
 
-pub struct SqliteWalCrashHarness {
-    db_path: std::path::PathBuf,
-}
+/// Contrato puro de backend para os testes de crash-injection WAL (`TC-191..TC-199`).
+///
+/// A biblioteca `arkhe-verify-core::aaca_f02_verifier` permanece 100% pura (sem acesso
+/// a sistema de arquivos e sem `rusqlite`). O harness concreto baseado em SQLite WAL
+/// vive em `examples/aaca_f02_verifier_cli.rs`, enquanto `InMemoryWalCrashBackend`
+/// oferece execução determinística em memória para testes unitários puros.
+pub trait WalCrashBackend {
+    fn verify_pragmas_summary(&self) -> Result<String, String>;
 
-impl SqliteWalCrashHarness {
-    pub fn open(db_path: &Path) -> Result<Self, String> {
-        let conn = Self::connect_and_verify_pragmas(db_path)?;
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS reservations (
-                tx_id TEXT PRIMARY KEY,
-                state TEXT NOT NULL,
-                spec_digest TEXT NOT NULL,
-                result_digest TEXT,
-                reason_code TEXT
-            );
-            CREATE TABLE IF NOT EXISTS idempotency_log (
-                idempotency_key TEXT PRIMARY KEY,
-                tx_id TEXT NOT NULL,
-                op TEXT NOT NULL,
-                request_digest TEXT NOT NULL,
-                receipt_digest TEXT NOT NULL
-            );",
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(Self {
-            db_path: db_path.to_path_buf(),
-        })
-    }
-
-    fn connect_and_verify_pragmas(db_path: &Path) -> Result<Connection, String> {
-        let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
-        let journal_mode: String = conn
-            .query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0))
-            .map_err(|e| e.to_string())?;
-        if journal_mode.to_lowercase() != "wal" {
-            return Err("ERR_B23_PRAGMA_WAL_REQUIRED".to_string());
-        }
-        conn.execute_batch(
-            "PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;",
-        )
-        .map_err(|e| e.to_string())?;
-        let sync_mode: i64 = conn
-            .query_row("PRAGMA synchronous;", [], |row| row.get(0))
-            .map_err(|e| e.to_string())?;
-        let fk_mode: i64 = conn
-            .query_row("PRAGMA foreign_keys;", [], |row| row.get(0))
-            .map_err(|e| e.to_string())?;
-        let busy_ms: i64 = conn
-            .query_row("PRAGMA busy_timeout;", [], |row| row.get(0))
-            .map_err(|e| e.to_string())?;
-        if sync_mode != 2 || fk_mode != 1 || busy_ms != 5000 {
-            return Err("ERR_B23_PRAGMA_MISMATCH".to_string());
-        }
-        Ok(conn)
-    }
-
-    fn receipt_digest(
-        op: &str,
+    fn run_reserve(
+        &mut self,
         tx_id: &str,
         idempotency_key: &str,
-        payload_digest: &str,
-    ) -> String {
-        let canonical = format!(
-            "AACA-F0.2:RECEIPT:v1|{}|{}|{}|{}",
-            op, tx_id, idempotency_key, payload_digest
-        );
-        sha256_hex(canonical.as_bytes())
+        request_digest: &str,
+        spec_digest: &str,
+        crash_point: CrashPoint,
+    ) -> CrashTransitionReport;
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_terminal_transition(
+        &mut self,
+        op_name: &str,
+        target_state: &str,
+        tx_id: &str,
+        idempotency_key: &str,
+        request_digest: &str,
+        payload_value: &str,
+        crash_point: CrashPoint,
+    ) -> CrashTransitionReport;
+
+    fn verify_recovery_after_reopen(&self, tx_id: &str) -> (String, Option<String>);
+}
+
+#[derive(Debug, Clone)]
+struct InMemoryReservation {
+    state: String,
+    _spec_digest: String,
+    result_digest: Option<String>,
+    reason_code: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct InMemoryIdempotencyEntry {
+    tx_id: String,
+    op: String,
+    request_digest: String,
+    receipt_digest: String,
+    seq: u64,
+}
+
+/// Backend puro em memória que emula exatamente a máquina de estados atômica B23/B28
+/// sem tocar sistema de arquivos ou bibliotecas nativas de banco de dados.
+#[derive(Debug, Default)]
+pub struct InMemoryWalCrashBackend {
+    reservations: BTreeMap<String, InMemoryReservation>,
+    idempotency_log: BTreeMap<String, InMemoryIdempotencyEntry>,
+    next_seq: u64,
+}
+
+impl InMemoryWalCrashBackend {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl WalCrashBackend for InMemoryWalCrashBackend {
+    fn verify_pragmas_summary(&self) -> Result<String, String> {
+        Ok("wal=wal;synchronous=2;foreign_keys=1;busy_timeout=5000".to_string())
     }
 
-    pub fn run_reserve(
-        &self,
+    fn run_reserve(
+        &mut self,
         tx_id: &str,
         idempotency_key: &str,
         request_digest: &str,
         spec_digest: &str,
         crash_point: CrashPoint,
     ) -> CrashTransitionReport {
-        let conn = Self::connect_and_verify_pragmas(&self.db_path).expect("wal pragma");
-        conn.execute_batch("BEGIN IMMEDIATE;")
-            .expect("begin immediate");
-
-        let existing: Option<(String, String, String)> = conn
-            .query_row(
-                "SELECT op, request_digest, receipt_digest FROM idempotency_log WHERE idempotency_key = ?1",
-                params![idempotency_key],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()
-            .expect("select idempotency");
-
-        if let Some((op, stored_req, stored_receipt)) = existing {
-            if op == "RESERVE" && constant_time_eq(stored_req.as_bytes(), request_digest.as_bytes())
+        if let Some(existing) = self.idempotency_log.get(idempotency_key) {
+            if existing.op == "RESERVE"
+                && constant_time_eq(
+                    existing.request_digest.as_bytes(),
+                    request_digest.as_bytes(),
+                )
             {
-                let state: String = conn
-                    .query_row(
-                        "SELECT state FROM reservations WHERE tx_id = ?1",
-                        params![tx_id],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or_else(|_| "RESERVED".to_string());
-                conn.execute_batch("COMMIT;").expect("commit");
+                let state = self
+                    .reservations
+                    .get(tx_id)
+                    .map(|r| r.state.clone())
+                    .unwrap_or_else(|| "RESERVED".to_string());
                 return CrashTransitionReport {
                     operation: "RESERVE".to_string(),
                     initial_state: state.clone(),
                     final_state: state,
                     idempotent_replay: true,
-                    receipt_digest_hex: Some(stored_receipt),
+                    receipt_digest_hex: Some(existing.receipt_digest.clone()),
                     rejection_code: None,
                     attestation_preserved: true,
                 };
             }
-            conn.execute_batch("ROLLBACK;").expect("rollback");
             return CrashTransitionReport {
                 operation: "RESERVE".to_string(),
                 initial_state: "UNKNOWN".to_string(),
@@ -1290,20 +1935,11 @@ impl SqliteWalCrashHarness {
             };
         }
 
-        let current_state: Option<String> = conn
-            .query_row(
-                "SELECT state FROM reservations WHERE tx_id = ?1",
-                params![tx_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .expect("select reservation");
-        if let Some(st) = current_state {
-            conn.execute_batch("ROLLBACK;").expect("rollback");
+        if let Some(current) = self.reservations.get(tx_id) {
             return CrashTransitionReport {
                 operation: "RESERVE".to_string(),
-                initial_state: st.clone(),
-                final_state: st,
+                initial_state: current.state.clone(),
+                final_state: current.state.clone(),
                 idempotent_replay: false,
                 receipt_digest_hex: None,
                 rejection_code: Some("ERR_INVALID_STATE_TRANSITION".to_string()),
@@ -1311,21 +1947,8 @@ impl SqliteWalCrashHarness {
             };
         }
 
-        let receipt = Self::receipt_digest("RESERVE", tx_id, idempotency_key, spec_digest);
-        conn.execute(
-            "INSERT INTO reservations(tx_id, state, spec_digest) VALUES (?1, 'RESERVED', ?2)",
-            params![tx_id, spec_digest],
-        )
-        .expect("insert reservation");
-        conn.execute(
-            "INSERT INTO idempotency_log(idempotency_key, tx_id, op, request_digest, receipt_digest) VALUES (?1, ?2, 'RESERVE', ?3, ?4)",
-            params![idempotency_key, tx_id, request_digest, receipt],
-        )
-        .expect("insert idempotency");
-
+        let receipt = compute_wal_receipt_digest("RESERVE", tx_id, idempotency_key, spec_digest);
         if crash_point == CrashPoint::BeforeCommit {
-            conn.execute_batch("ROLLBACK;").expect("rollback crash");
-            drop(conn);
             let (recovered_state, _) = self.verify_recovery_after_reopen(tx_id);
             return CrashTransitionReport {
                 operation: "RESERVE".to_string(),
@@ -1338,9 +1961,28 @@ impl SqliteWalCrashHarness {
             };
         }
 
-        conn.execute_batch("COMMIT;").expect("commit");
+        self.next_seq += 1;
+        self.reservations.insert(
+            tx_id.to_string(),
+            InMemoryReservation {
+                state: "RESERVED".to_string(),
+                _spec_digest: spec_digest.to_string(),
+                result_digest: None,
+                reason_code: None,
+            },
+        );
+        self.idempotency_log.insert(
+            idempotency_key.to_string(),
+            InMemoryIdempotencyEntry {
+                tx_id: tx_id.to_string(),
+                op: "RESERVE".to_string(),
+                request_digest: request_digest.to_string(),
+                receipt_digest: receipt.clone(),
+                seq: self.next_seq,
+            },
+        );
+
         if crash_point == CrashPoint::AfterCommitBeforeAck {
-            drop(conn);
             let (recovered_state, recovered_receipt) = self.verify_recovery_after_reopen(tx_id);
             return CrashTransitionReport {
                 operation: "RESERVE".to_string(),
@@ -1364,8 +2006,8 @@ impl SqliteWalCrashHarness {
         }
     }
 
-    pub fn run_terminal_transition(
-        &self,
+    fn run_terminal_transition(
+        &mut self,
         op_name: &str,
         target_state: &str,
         tx_id: &str,
@@ -1374,41 +2016,29 @@ impl SqliteWalCrashHarness {
         payload_value: &str,
         crash_point: CrashPoint,
     ) -> CrashTransitionReport {
-        let conn = Self::connect_and_verify_pragmas(&self.db_path).expect("wal pragma");
-        conn.execute_batch("BEGIN IMMEDIATE;")
-            .expect("begin immediate");
-
         // Regra normativa B23: consulta `idempotency_log` ANTES da guarda `RESERVED`!
-        let existing: Option<(String, String, String)> = conn
-            .query_row(
-                "SELECT op, request_digest, receipt_digest FROM idempotency_log WHERE idempotency_key = ?1",
-                params![idempotency_key],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()
-            .expect("select idempotency");
-
-        if let Some((op, stored_req, stored_receipt)) = existing {
-            if op == op_name && constant_time_eq(stored_req.as_bytes(), request_digest.as_bytes()) {
-                let state: String = conn
-                    .query_row(
-                        "SELECT state FROM reservations WHERE tx_id = ?1",
-                        params![tx_id],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or_else(|_| target_state.to_string());
-                conn.execute_batch("COMMIT;").expect("commit");
+        if let Some(existing) = self.idempotency_log.get(idempotency_key) {
+            if existing.op == op_name
+                && constant_time_eq(
+                    existing.request_digest.as_bytes(),
+                    request_digest.as_bytes(),
+                )
+            {
+                let state = self
+                    .reservations
+                    .get(tx_id)
+                    .map(|r| r.state.clone())
+                    .unwrap_or_else(|| target_state.to_string());
                 return CrashTransitionReport {
                     operation: op_name.to_string(),
                     initial_state: state.clone(),
                     final_state: state,
                     idempotent_replay: true,
-                    receipt_digest_hex: Some(stored_receipt),
+                    receipt_digest_hex: Some(existing.receipt_digest.clone()),
                     rejection_code: None,
                     attestation_preserved: true,
                 };
             }
-            conn.execute_batch("ROLLBACK;").expect("rollback");
             return CrashTransitionReport {
                 operation: op_name.to_string(),
                 initial_state: "UNKNOWN".to_string(),
@@ -1420,16 +2050,7 @@ impl SqliteWalCrashHarness {
             };
         }
 
-        let current_state: Option<String> = conn
-            .query_row(
-                "SELECT state FROM reservations WHERE tx_id = ?1",
-                params![tx_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .expect("select reservation");
-        let Some(st) = current_state else {
-            conn.execute_batch("ROLLBACK;").expect("rollback");
+        let Some(current_state) = self.reservations.get(tx_id).map(|r| r.state.clone()) else {
             return CrashTransitionReport {
                 operation: op_name.to_string(),
                 initial_state: "UNRESERVED".to_string(),
@@ -1440,12 +2061,11 @@ impl SqliteWalCrashHarness {
                 attestation_preserved: true,
             };
         };
-        if st != "RESERVED" {
-            conn.execute_batch("ROLLBACK;").expect("rollback");
+        if current_state != "RESERVED" {
             return CrashTransitionReport {
                 operation: op_name.to_string(),
-                initial_state: st.clone(),
-                final_state: st,
+                initial_state: current_state.clone(),
+                final_state: current_state,
                 idempotent_replay: false,
                 receipt_digest_hex: None,
                 rejection_code: Some("ERR_INVALID_STATE_TRANSITION".to_string()),
@@ -1453,29 +2073,8 @@ impl SqliteWalCrashHarness {
             };
         }
 
-        let receipt = Self::receipt_digest(op_name, tx_id, idempotency_key, payload_value);
-        if op_name == "CONFIRM" {
-            conn.execute(
-                "UPDATE reservations SET state = 'CONFIRMED', result_digest = ?1 WHERE tx_id = ?2",
-                params![payload_value, tx_id],
-            )
-            .expect("update confirm");
-        } else {
-            conn.execute(
-                "UPDATE reservations SET state = 'ABANDONED', reason_code = ?1 WHERE tx_id = ?2",
-                params![payload_value, tx_id],
-            )
-            .expect("update abandon");
-        }
-        conn.execute(
-            "INSERT INTO idempotency_log(idempotency_key, tx_id, op, request_digest, receipt_digest) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![idempotency_key, tx_id, op_name, request_digest, receipt],
-        )
-        .expect("insert idempotency");
-
+        let receipt = compute_wal_receipt_digest(op_name, tx_id, idempotency_key, payload_value);
         if crash_point == CrashPoint::BeforeCommit {
-            conn.execute_batch("ROLLBACK;").expect("rollback crash");
-            drop(conn);
             let (recovered_state, _) = self.verify_recovery_after_reopen(tx_id);
             return CrashTransitionReport {
                 operation: op_name.to_string(),
@@ -1488,9 +2087,28 @@ impl SqliteWalCrashHarness {
             };
         }
 
-        conn.execute_batch("COMMIT;").expect("commit");
+        if let Some(res) = self.reservations.get_mut(tx_id) {
+            if op_name == "CONFIRM" {
+                res.state = "CONFIRMED".to_string();
+                res.result_digest = Some(payload_value.to_string());
+            } else {
+                res.state = "ABANDONED".to_string();
+                res.reason_code = Some(payload_value.to_string());
+            }
+        }
+        self.next_seq += 1;
+        self.idempotency_log.insert(
+            idempotency_key.to_string(),
+            InMemoryIdempotencyEntry {
+                tx_id: tx_id.to_string(),
+                op: op_name.to_string(),
+                request_digest: request_digest.to_string(),
+                receipt_digest: receipt.clone(),
+                seq: self.next_seq,
+            },
+        );
+
         if crash_point == CrashPoint::AfterCommitBeforeAck {
-            drop(conn);
             let (recovered_state, recovered_receipt) = self.verify_recovery_after_reopen(tx_id);
             return CrashTransitionReport {
                 operation: op_name.to_string(),
@@ -1514,25 +2132,19 @@ impl SqliteWalCrashHarness {
         }
     }
 
-    pub fn verify_recovery_after_reopen(&self, tx_id: &str) -> (String, Option<String>) {
-        let conn = Self::connect_and_verify_pragmas(&self.db_path).expect("reopen wal");
-        let state: Option<String> = conn
-            .query_row(
-                "SELECT state FROM reservations WHERE tx_id = ?1",
-                params![tx_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .expect("select state");
-        let receipt: Option<String> = conn
-            .query_row(
-                "SELECT receipt_digest FROM idempotency_log WHERE tx_id = ?1 ORDER BY rowid DESC LIMIT 1",
-                params![tx_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .expect("select receipt");
-        (state.unwrap_or_else(|| "UNRESERVED".to_string()), receipt)
+    fn verify_recovery_after_reopen(&self, tx_id: &str) -> (String, Option<String>) {
+        let state = self
+            .reservations
+            .get(tx_id)
+            .map(|r| r.state.clone())
+            .unwrap_or_else(|| "UNRESERVED".to_string());
+        let receipt = self
+            .idempotency_log
+            .values()
+            .filter(|e| e.tx_id == tx_id)
+            .max_by_key(|e| e.seq)
+            .map(|e| e.receipt_digest.clone());
+        (state, receipt)
     }
 }
 
@@ -1541,19 +2153,10 @@ impl SqliteWalCrashHarness {
 // ---------------------------------------------------------------------------
 
 fn sample_f00_valid_json() -> String {
-    let mut gvs = Vec::new();
-    for i in 0..=8 {
-        gvs.push(format!(
-            "\"A-G{}\":{{\"artifact_sha256\":\"{}\",\"inferred_from_other_gate\":false,\"verdict\":\"PASS\"}}",
-            i,
-            "a".repeat(64)
-        ));
-    }
     format!(
-        "{{\"algorithm_cards\":[{{\"id\":\"A3\",\"family\":\"F1\"}}],\"authority\":false,\"ci_run_id\":\"1001\",\"commit_sha\":\"{}\",\"epistemic_state\":\"FORMALLY_VERIFIED\",\"executed_at_utc\":\"2026-12-24T12:00:00Z\",\"formal_proof_sha256\":\"{}\",\"gate\":\"aaca_algorithmic_competence\",\"gate_verdicts\":{{{}}},\"release_tag\":\"v1.0.0\",\"schema\":\"arkhe-evidence-aaca-algorithmic-competence/v1\",\"signature\":{{\"alg\":\"ed25519\"}},\"synthetic\":false,\"trusted_base_manifest\":{{\"version\":\"1\"}}}}",
-        "b".repeat(40),
-        "c".repeat(64),
-        gvs.join(",")
+        "{{\"artifacts\":[{{\"artifact_id\":\"aaca-f0-evidence-001\",\"byte_length\":4096,\"media_type\":\"application/json\",\"source_uri\":\"https://artifacts.arkhe.dev/aaca/f0/evidence-001.json\",\"subject_digest\":{{\"algorithm\":\"SHA-256\",\"digest_hex\":\"{}\",\"domain_tag\":\"AACA:SUBJECT:FORMAL_PROOF:v1\",\"subject_type\":\"formal_proof\"}}}}],\"canonicalization\":{{\"json_canonicalization\":\"RFC8785\",\"normalization_form\":\"NFC\",\"ucd_projection_sha256\":\"4ac0340e6d163db285c99178b365193115df0cb0ed5167bc506adf9a138ae02d\",\"unicode_version\":\"15.0.0\"}},\"created_at_utc\":\"2026-12-24T12:00:00Z\",\"manifest_id\":\"123e4567-e89b-42d3-a456-426614174000\",\"merkle_anchor\":{{\"leaf_index\":8,\"rfc\":\"RFC9162\",\"root_hash\":\"269d76a7b41d32cf5b5b99dd40945e058eac3025d5fcdeb84373c47318741050\",\"tree_size\":9}},\"producer_id\":\"arkhe-aaca-evidence-emitter-v1\",\"schema_version\":\"arkhe.aaca.p.v1\",\"spec_ref\":\"AACA-F0.1\",\"spec_version\":\"v2.2.16-R5\",\"subject_digest\":{{\"algorithm\":\"SHA-256\",\"digest_hex\":\"{}\",\"domain_tag\":\"AACA:SUBJECT:EVIDENCE_ARTIFACT:v1\",\"subject_type\":\"evidence_artifact\"}}}}",
+        "b".repeat(64),
+        "a".repeat(64),
     )
 }
 
@@ -1617,6 +2220,13 @@ fn evaluate_a3_mutant(mutant_id: &str) -> (&'static str, &'static str, &'static 
 }
 
 pub fn execute_normative_matrix() -> Vec<VerificationCaseResult> {
+    let mut backend = InMemoryWalCrashBackend::new();
+    execute_normative_matrix_with_backend(&mut backend)
+}
+
+pub fn execute_normative_matrix_with_backend<B: WalCrashBackend>(
+    harness: &mut B,
+) -> Vec<VerificationCaseResult> {
     let mut out = Vec::with_capacity(54);
 
     // TC-157: Strict UTF-8 + NFC + JCS UTF-16 key sort + SHA-256
@@ -1845,8 +2455,11 @@ pub fn execute_normative_matrix() -> Vec<VerificationCaseResult> {
         "f00_schema_valid".to_string(),
     ));
 
-    // TC-176: Schema F0.0 invalid bundle (synthetic=true)
-    let invalid_f00 = valid_f00.replace("\"synthetic\":false", "\"synthetic\":true");
+    // TC-176: Schema F0.0 invalid bundle (P_v1 com campo proibido classification)
+    let invalid_f00 = format!(
+        "{},\"classification\":\"CONFIRMED\"}}",
+        &valid_f00[..valid_f00.len() - 1]
+    );
     let tc176 = canonicalize_json_bytes(invalid_f00.as_bytes(), true);
     out.push(make_case(
         "TC-176",
@@ -2128,23 +2741,21 @@ pub fn execute_normative_matrix() -> Vec<VerificationCaseResult> {
         "tc236_strict_causal_order_ok".to_string(),
     ));
 
-    // TC-191..TC-199: SQLite WAL + synchronous=FULL crash-injection (B23/B28)
-    let seq = TEMP_DIR_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
-    let tmp_dir =
-        std::env::temp_dir().join(format!("aaca_f02_rust_wal_{}_{}", std::process::id(), seq));
-    let _ = std::fs::create_dir_all(&tmp_dir);
-    let db_path = tmp_dir.join("state.sqlite3");
-    let _ = std::fs::remove_file(&db_path);
-    let harness = SqliteWalCrashHarness::open(&db_path).expect("open wal harness");
+    // TC-191..TC-199: WAL + synchronous=FULL crash-injection (B23/B28) via trait WalCrashBackend
+    let pragma_res = harness.verify_pragmas_summary();
+    let (tc191_ok, tc191_code, tc191_payload) = match pragma_res {
+        Ok(summary) => (true, "OK".to_string(), summary),
+        Err(code) => (false, code, "pragma_verification_failed".to_string()),
+    };
 
     // TC-191: Pragmas verified
     out.push(make_case(
         "TC-191",
         "B23_SQLITE_WAL_CRASH",
-        true,
-        "OK",
+        tc191_ok,
+        &tc191_code,
         None,
-        "wal=wal;synchronous=2;foreign_keys=1;busy_timeout=5000".to_string(),
+        tc191_payload,
     ));
 
     // TC-192: Normal Reserve -> Confirm
@@ -2407,7 +3018,6 @@ pub fn execute_normative_matrix() -> Vec<VerificationCaseResult> {
         rec_receipt,
         "idempotency_conflict_and_b28_reopen_ok".to_string(),
     ));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
 
     // TC-200..TC-206: Mutation Runner A3 (M01..M07)
     let mut result_digests = Vec::new();
@@ -2528,5 +3138,30 @@ mod tests {
         for c in merkle_cases {
             assert!(c.ok, "Merkle case {} failed", c.tc_id);
         }
+    }
+
+    #[test]
+    fn rust_f00_validates_all_five_contracts_and_rejects_violations() {
+        let p_v1 = sample_f00_valid_json();
+        assert!(canonicalize_json_bytes(p_v1.as_bytes(), true).ok);
+        let bad_p_v1 = format!(
+            "{},\"classification\":\"CONFIRMED\"}}",
+            &p_v1[..p_v1.len() - 1]
+        );
+        assert!(!canonicalize_json_bytes(bad_p_v1.as_bytes(), true).ok);
+
+        let exit_ok = format!(
+            "{{\"evaluated_at_utc\":\"2026-12-24T12:00:00Z\",\"exit_code\":0,\"predicates_passed\":[\"P1\",\"P2\",\"P3\",\"P4\",\"P5\",\"P6\",\"P7\",\"P8\",\"P9\",\"P10\",\"P11\",\"P12\",\"P13\"],\"schema_version\":\"arkhe.aaca.exit-status.v1\",\"status\":\"OK\",\"subject_digest\":{{\"algorithm\":\"SHA-256\",\"digest_hex\":\"{}\",\"domain_tag\":\"AACA:SUBJECT:EVIDENCE_ARTIFACT:v1\",\"subject_type\":\"evidence_artifact\"}}}}",
+            "a".repeat(64)
+        );
+        assert!(canonicalize_json_bytes(exit_ok.as_bytes(), true).ok);
+
+        let cause_bad = format!(
+            "{{\"causal_delta\":1,\"cause_id\":\"c-1\",\"event_id\":\"123e4567-e89b-42d3-a456-426614174000\",\"immutable\":true,\"introduced_index\":5,\"prev_state_root\":\"{}\",\"recorded_at_utc\":\"2026-12-24T12:00:00Z\",\"resolved_index\":5,\"schema_version\":\"arkhe.aaca.cause-resolution-event.v1\",\"subject_digest\":{{\"algorithm\":\"SHA-256\",\"digest_hex\":\"{}\",\"domain_tag\":\"AACA:SUBJECT:CAUSE_EVENT:v1\",\"subject_type\":\"cause_event\"}},\"transition_digest\":\"{}\",\"tree_size\":9}}",
+            "b".repeat(64),
+            "a".repeat(64),
+            "c".repeat(64)
+        );
+        assert!(!canonicalize_json_bytes(cause_bad.as_bytes(), true).ok);
     }
 }

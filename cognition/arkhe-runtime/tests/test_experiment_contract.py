@@ -1900,11 +1900,26 @@ def test_benchmark_bpe_fertility_spec_passes_pretraining_promotion_gate(tmp_path
             ),
             tokenizer=tok_spec,
         )
+        from arkhe_runtime.experiment_contract import GeneralizationHypothesis
+
+        gen_hyp = GeneralizationHypothesis(
+            hypothesis_id="hyp-bpe-bench-001",
+            experiment_id=base_manifest.experiment_id,
+            architecture_family="transformer",
+            margin_bound=0.25,
+            norm_bound=12.0,
+            manifold_geometry="periodic_fourier_torus",
+            manifold_intrinsic_dim=4,
+            min_grokking_eval_accuracy=0.90,
+            max_ood_degradation=0.10,
+            preregistered_at=1_760_000_000,
+        )
         manifest = replace(
             base_manifest,
             is_pretraining=True,
             pretraining_data_contract=data_contract,
             pretraining_arch_contract=measured_arch_contract,
+            generalization_hypothesis=gen_hyp,
         )
         try:
             contract_digest = data_contract.canonical_digest()
@@ -1943,6 +1958,9 @@ def test_benchmark_bpe_fertility_spec_passes_pretraining_promotion_gate(tmp_path
             algorithm_id="A21",
             derived_epistemic_state="EMPIRICALLY_TESTED",
             epistemic_derivation_digest=HEX_B,
+            expressivity_class="TC0",
+            generalization_hypothesis_digest=gen_hyp.canonical_digest(),
+            generalization_gate_passed=True,
             global_agi_validated=False,
         )
         gate = PretrainingPromotionGate(min_external_replications=1)
@@ -2301,3 +2319,67 @@ def test_finetuning_f1_dataset_manifest_and_adapter_artifact_fail_closed() -> No
     with pytest.raises(ExperimentContractError) as exc_sim:
         replace(valid_artifact, backend="simulated").to_canonical_dict()
     assert exc_sim.value.reason == "invalid_finetuning_backend"
+
+
+def test_f1_arch_expressivity_contract_rejects_missing_or_disguised_hybrid_arch_g1() -> None:
+    """ARCH-G1: ArchitectureSpec e ArchExpressivityDeclaration bloqueiam expressivity_class ausente ou híbrido disfarçado."""
+    from arkhe_runtime.arch_expressivity_contract import (
+        REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS,
+        REASON_INVALID_EXPRESSIVITY_CLASS,
+        REASON_MISSING_EXPRESSIVITY_CLASS,
+        ArchExpressivityContractError,
+        ArchExpressivityDeclaration,
+        ExpressivityClass,
+        validate_arch_expressivity_declaration,
+    )
+
+    base_arch = ArchitectureSpec(
+        scale_tier=ScaleTier.LOCAL_FIRST,
+        architecture_family="dense_transformer",
+        total_params=3_000_000_000,
+        active_params=3_000_000_000,
+        attention_type="GQA",
+        qk_norm=True,
+        qat_or_bitllm_compatible=True,
+        mup_enabled=True,
+        expressivity_class=ExpressivityClass.TC0,
+    )
+    canonical = base_arch.to_canonical_dict()
+    assert canonical["expressivity_class"] == "TC0"
+    assert canonical["uses_external_tools"] is False
+
+    # Ausente -> falha fechado
+    with pytest.raises(PretrainingArchContractError) as exc_missing:
+        replace(base_arch, expressivity_class=None).to_canonical_dict()
+    assert exc_missing.value.reason == REASON_MISSING_EXPRESSIVITY_CLASS
+
+    # Inválido -> falha fechado
+    with pytest.raises(PretrainingArchContractError) as exc_invalid:
+        replace(base_arch, expressivity_class="SUPER_TC0").to_canonical_dict()
+    assert exc_invalid.value.reason == REASON_INVALID_EXPRESSIVITY_CLASS
+
+    # Híbrido disfarçado como TC0 -> falha fechado
+    with pytest.raises(PretrainingArchContractError) as exc_disguised:
+        replace(base_arch, uses_external_tools=True).to_canonical_dict()
+    assert exc_disguised.value.reason == REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS
+
+    with pytest.raises(ArchExpressivityContractError) as exc_decl:
+        validate_arch_expressivity_declaration(
+            ArchExpressivityDeclaration(
+                expressivity_class=ExpressivityClass.NC1,
+                architecture_family="rag_transformer",
+            )
+        )
+    assert exc_decl.value.reason == REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS
+
+    # Híbrido declarado explicitamente como HYBRID_EXPLICIT_STATE -> aceito
+    hybrid_arch = replace(
+        base_arch,
+        architecture_family="hybrid_tool_transformer",
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        uses_external_tools=True,
+        external_capabilities=("code_sandbox",),
+    )
+    hybrid_canonical = hybrid_arch.to_canonical_dict()
+    assert hybrid_canonical["expressivity_class"] == "HYBRID_EXPLICIT_STATE"
+    assert hybrid_canonical["external_capabilities"] == ["code_sandbox"]

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from pathlib import Path
+from typing import Any
 
 import pytest
 from arkhe_runtime.agi_eval_protocol import (
@@ -1180,7 +1182,7 @@ def test_patchwork_checklist_v2_enforces_executable_evidence_and_global_flag_fal
     assert dict(scorecard.dimension_scores()) == {
         "A": 2,
         "B": 2,
-        "C": 2,
+        "C": 3,
         "D": 2,
         "E": 2,
         "F": 2,
@@ -2235,3 +2237,572 @@ def test_c1_subgoal_id_enforces_f01_nfc_jcs_and_rejects_unauthorized_expansion()
             passed=True,
             canonical_digest="0" * 64,
         )
+
+
+def test_ood_evaluation_runner_requires_preregistered_hypothesis_file_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """Teste consumidor obrigatório: runner OOD de agi_eval_protocol exige arquivo de hipótese pré-registrada."""
+    import json
+
+    from arkhe_runtime.agi_eval_protocol import (
+        OOD_PREREG_DOMAIN_MISMATCH_REASON,
+        OOD_PREREG_EXPERIMENT_MISMATCH_REASON,
+        OOD_PREREG_FORECAST_REJECTED_REASON,
+        OOD_PREREG_HYPOTHESIS_SCHEMA_VERSION,
+        OOD_PREREG_INVALID_FILE_REASON,
+        OOD_PREREG_INVALID_SCHEMA_REASON,
+        OOD_PREREG_MISSING_FILE_REASON,
+        OOD_PREREG_THRESHOLD_DRIFT_REASON,
+        OOD_PREREG_TIMESTAMP_ORDER_REASON,
+        OOD_PREREG_TRANSFER_RATIO_BELOW_FLOOR_REASON,
+        OodEvaluationRunResult,
+        OodHypothesisPreregistration,
+        OodPreregistrationError,
+        OodPreregistrationRunner,
+        load_ood_preregistration_file,
+        run_ood_evaluation,
+    )
+
+    eval_priv, eval_pub = generate_evaluator_keypair()
+    _, exec_pub = generate_evaluator_keypair()
+    manifest = _make_manifest(eval_pub_hex=eval_pub, exec_pub_hex=exec_pub)
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({eval_pub}))
+    harness = AgiEvaluationHarness(
+        manifest,
+        key_registry=registry,
+        evaluator_private_key_hex=eval_priv,
+    )
+    assert isinstance(harness, OodPreregistrationRunner)
+
+    f6_att = ReplicationAttestation(
+        replication_id="rep-ext-f6-ood-prereg",
+        external_evaluator_id="external-auditor-f6",
+        external_credential_id="e" * 64,
+        external_process_id="external-lab-proc-ood",
+        replicated_artifact_digest=manifest.artifact_digest(),
+        replicated_dependency_root_digest=manifest.dependency_graph().root_digest(),
+        replicated_at=1_760_000_110,
+        independent_external_f6_complete=True,
+    )
+    battery_input = _make_battery_input(
+        replication=f6_att,
+        criteria=RefutationCriteria(min_ood_floor=0.60),
+    )
+
+    def _valid_prereg_payload(**overrides: Any) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "schema_version": OOD_PREREG_HYPOTHESIS_SCHEMA_VERSION,
+            "hypothesis_id": "hyp-ood-f2-001",
+            "experiment_id": manifest.experiment_id,
+            "hypothesis_statement": (
+                "Modelo candidato mantém desempenho OOD >= 0.60 e razão de transferência >= 0.75 "
+                "em domínios held-out sem regressão."
+            ),
+            "target_domains": ["ood_transfer", "reasoning"],
+            "min_ood_floor": 0.60,
+            "min_transfer_ratio": 0.75,
+            "seeds": [20261219, 20261220],
+            "registered_at": 1_760_000_050,
+            "falsification_criteria": [
+                "ood_score < 0.60",
+                "transfer_ratio < 0.75",
+            ],
+            "tau_label": "HIPÓTESE",
+        }
+        payload.update(overrides)
+        return payload
+
+    # 1. Ausência de arquivo de pré-registro (None, vazio, inexistente ou diretório) -> fail-closed
+    for missing_path in (None, "", "   ", tmp_path / "nao_existe.json", tmp_path):
+        with pytest.raises(OodPreregistrationError) as exc_missing:
+            harness.run_ood_evaluation(
+                battery_input,
+                preregistration_path=missing_path,
+                measured_at=1_760_000_100,
+                expires_at=1_760_003_700,
+                now=1_760_000_120,
+            )
+        assert exc_missing.value.reason == OOD_PREREG_MISSING_FILE_REASON
+        assert exc_missing.value.invariant == "F0-I03"
+
+    # 2. Arquivo pickle (extensão ou magic bytes) -> bloqueado fail-closed
+    pkl_path = tmp_path / "prereg.pkl"
+    pkl_path.write_bytes(b"\x80\x04\x95\x05\x00\x00\x00\x00\x00\x00\x00}\x94.")
+    with pytest.raises(OodPreregistrationError) as exc_pkl:
+        harness.run_ood_evaluation(
+            battery_input,
+            preregistration_path=pkl_path,
+            measured_at=1_760_000_100,
+            expires_at=1_760_003_700,
+            now=1_760_000_120,
+        )
+    assert exc_pkl.value.reason == "pickle_deserialization_forbidden"
+
+    # 3. JSON inválido ou constante não finita (NaN) -> fail-closed
+    nan_path = tmp_path / "prereg_nan.json"
+    nan_path.write_text('{"min_ood_floor": NaN}', encoding="utf-8")
+    with pytest.raises(OodPreregistrationError) as exc_nan:
+        load_ood_preregistration_file(nan_path)
+    assert exc_nan.value.reason == OOD_PREREG_INVALID_FILE_REASON
+
+    # 4. Payload contaminado com marcador de Forecast -> fail-closed
+    forecast_path = tmp_path / "prereg_forecast.json"
+    forecast_path.write_text(
+        json.dumps(_valid_prereg_payload(predicted_value=0.99)),
+        encoding="utf-8",
+    )
+    with pytest.raises(OodPreregistrationError) as exc_fc:
+        harness.run_ood_evaluation(
+            battery_input,
+            preregistration_path=forecast_path,
+            measured_at=1_760_000_100,
+            expires_at=1_760_003_700,
+            now=1_760_000_120,
+        )
+    assert exc_fc.value.reason == OOD_PREREG_FORECAST_REJECTED_REASON
+
+    # 5. Esquema inválido (campo obrigatório ausente ou versão incorreta) -> fail-closed
+    missing_stmt = _valid_prereg_payload()
+    del missing_stmt["hypothesis_statement"]
+    bad_schema_path = tmp_path / "prereg_missing_stmt.json"
+    bad_schema_path.write_text(json.dumps(missing_stmt), encoding="utf-8")
+    with pytest.raises(OodPreregistrationError) as exc_schema:
+        load_ood_preregistration_file(bad_schema_path)
+    assert exc_schema.value.reason == OOD_PREREG_INVALID_SCHEMA_REASON
+
+    # 6. Divergência de experiment_id -> fail-closed
+    wrong_exp_path = tmp_path / "prereg_wrong_exp.json"
+    wrong_exp_path.write_text(
+        json.dumps(_valid_prereg_payload(experiment_id="exp-outro-999")),
+        encoding="utf-8",
+    )
+    with pytest.raises(OodPreregistrationError) as exc_exp:
+        harness.run_ood_evaluation(
+            battery_input,
+            preregistration_path=wrong_exp_path,
+            measured_at=1_760_000_100,
+            expires_at=1_760_003_700,
+            now=1_760_000_120,
+        )
+    assert exc_exp.value.reason == OOD_PREREG_EXPERIMENT_MISMATCH_REASON
+
+    # 7. Registro pós-medição (registered_at > measured_at) -> fail-closed
+    posthoc_ts_path = tmp_path / "prereg_posthoc_ts.json"
+    posthoc_ts_path.write_text(
+        json.dumps(_valid_prereg_payload(registered_at=1_760_000_500)),
+        encoding="utf-8",
+    )
+    with pytest.raises(OodPreregistrationError) as exc_ts:
+        harness.run_ood_evaluation(
+            battery_input,
+            preregistration_path=posthoc_ts_path,
+            measured_at=1_760_000_100,
+            expires_at=1_760_003_700,
+            now=1_760_000_120,
+        )
+    assert exc_ts.value.reason == OOD_PREREG_TIMESTAMP_ORDER_REASON
+
+    # 8. Relaxamento pós-hoc de min_ood_floor na bateria -> fail-closed
+    valid_path = tmp_path / "prereg_valid.json"
+    valid_path.write_text(json.dumps(_valid_prereg_payload()), encoding="utf-8")
+    relaxed_input = _make_battery_input(
+        replication=f6_att,
+        criteria=RefutationCriteria(min_ood_floor=0.40),
+    )
+    with pytest.raises(OodPreregistrationError) as exc_drift:
+        harness.run_ood_evaluation(
+            relaxed_input,
+            preregistration_path=valid_path,
+            measured_at=1_760_000_100,
+            expires_at=1_760_003_700,
+            now=1_760_000_120,
+        )
+    assert exc_drift.value.reason == OOD_PREREG_THRESHOLD_DRIFT_REASON
+
+    # 9. Domínio pré-registrado ausente na bateria OOD -> fail-closed
+    wrong_domain_path = tmp_path / "prereg_wrong_domain.json"
+    wrong_domain_path.write_text(
+        json.dumps(_valid_prereg_payload(target_domains=["dominio_inexistente_ood"])),
+        encoding="utf-8",
+    )
+    with pytest.raises(OodPreregistrationError) as exc_dom:
+        harness.run_ood_evaluation(
+            battery_input,
+            preregistration_path=wrong_domain_path,
+            measured_at=1_760_000_100,
+            expires_at=1_760_003_700,
+            now=1_760_000_120,
+        )
+    assert exc_dom.value.reason == OOD_PREREG_DOMAIN_MISMATCH_REASON
+
+    # 10. Execução válida com arquivo de pré-registro OOD em disco -> sucesso auditável
+    result = harness.run_ood_evaluation(
+        battery_input,
+        preregistration_path=valid_path,
+        measured_at=1_760_000_100,
+        expires_at=1_760_003_700,
+        now=1_760_000_120,
+    )
+    assert isinstance(result, OodEvaluationRunResult)
+    assert isinstance(result.preregistration, OodHypothesisPreregistration)
+    assert result.verdict.status is ProtocolVerdictStatus.PASSED
+    assert result.verdict.global_agi_validated is False
+    assert result.hypothesis_satisfied is True
+    assert result.preregistration_violations == ()
+    assert result.preregistration_digest == result.preregistration.canonical_digest()
+    assert result.preregistration_path == str(valid_path)
+
+    # 11. Violação do piso pré-registrado de transfer_ratio refuta a hipótese
+    strict_ratio_path = tmp_path / "prereg_strict_ratio.json"
+    strict_ratio_path.write_text(
+        json.dumps(_valid_prereg_payload(min_transfer_ratio=0.95)),
+        encoding="utf-8",
+    )
+    refuted_result = run_ood_evaluation(
+        manifest,
+        battery_input,
+        preregistration_path=strict_ratio_path,
+        evaluator_private_key_hex=eval_priv,
+        key_registry=registry,
+        measured_at=1_760_000_100,
+        expires_at=1_760_003_700,
+        now=1_760_000_120,
+    )
+    assert refuted_result.hypothesis_satisfied is False
+    assert OOD_PREREG_TRANSFER_RATIO_BELOW_FLOOR_REASON in refuted_result.preregistration_violations
+
+
+def test_patchwork_scorecard_promotes_dim_c_with_verified_receipts_and_requires_real_aaca_bundle_for_level3(
+    tmp_path: Path,
+) -> None:
+    """Consumidor/integração Patchwork + AACA: promove Dim C (C1=3, C2=0, C3=3, C4=3) com recibos SHA-256 verificados e exige GateEvidenceBundle real para D4/G1 no Nível 3."""
+    import json
+    import os
+    import subprocess
+    import sys
+    from dataclasses import replace
+
+    from arkhe_runtime.aaca_gates import (
+        AacaEpistemicState,
+        AacaGateId,
+        AacaGateVerdict,
+        CalibrationEvidence,
+        GateEvidenceBundle,
+        sign_gate_evidence,
+    )
+    from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, generate_evaluator_keypair
+    from arkhe_runtime.experiment_contract import DependencyGraph
+    from arkhe_runtime.patchwork_audit import (
+        AACA_MIN_EPISTEMIC_STATE_BY_LEVEL,
+        REASON_AACA_EPISTEMIC_FLOOR_VIOLATION,
+        ExecutionEvidenceReceipt,
+        PatchworkAuditError,
+        PatchworkEvidenceManifest,
+        build_default_execution_receipts,
+        build_default_patchwork_scorecard_v2,
+        verify_patchwork_scorecard_gate,
+    )
+
+    repo_root = Path(__file__).resolve().parents[3]
+    now = 1_766_188_800
+
+    # (a) Dim C == 3 com C1=3, C2=0, C3=3, C4=3, global_agi_validated=False e sem recibos legados d74593fdb.
+    default_receipts = build_default_execution_receipts()
+    assert len(default_receipts) >= 5
+    assert all(r.git_commit != "d74593fdb" for r in default_receipts)
+    assert all(r.verify_digest() for r in default_receipts)
+
+    scorecard = verify_patchwork_scorecard_gate(repo_root, execution_receipts=default_receipts)
+    assert scorecard.dimension_scores()["C"] == 3
+    assert scorecard.items["C1"].level == 3
+    assert scorecard.items["C2"].level == 0
+    assert scorecard.items["C3"].level == 3
+    assert scorecard.items["C4"].level == 3
+    assert scorecard.global_agi_validated is False
+    for item_id in ("C1", "C3", "C4", "D2", "E2"):
+        assert all(len(ref.evidence_digest) == 64 for ref in scorecard.items[item_id].evidence)
+
+    # (b) Remover o recibo de C1 falha fechado na verificação executável.
+    receipts_without_c1 = tuple(
+        r
+        for r in default_receipts
+        if not any(
+            "test_c1_subgoal_id_enforces_f01_nfc_jcs_and_rejects_unauthorized_expansion" in t
+            for t in r.passed_tests
+        )
+    )
+    assert len(receipts_without_c1) == len(default_receipts) - 1
+    with pytest.raises(PatchworkAuditError) as exc_missing_c1:
+        verify_patchwork_scorecard_gate(repo_root, execution_receipts=receipts_without_c1)
+    assert exc_missing_c1.value.reason == "missing_or_unverified_execution_receipt"
+    assert exc_missing_c1.value.item_id == "C1"
+
+    # (c) Promover D4 ou G1 para Nível 3 sem GateEvidenceBundle + EvaluatorKeyRegistry reais falha com
+    # REASON_AACA_EPISTEMIC_FLOOR_VIOLATION, e passa somente com bundle real (>= EMPIRICALLY_TESTED).
+    d4_receipt = ExecutionEvidenceReceipt(
+        suite_command="pytest -q cognition/arkhe-runtime/tests/test_continual_sample_efficiency.py",
+        git_commit="7f86581de",
+        passed_tests=tuple(
+            f"{ref.test_path}::{ref.test_name}" for ref in scorecard.items["D4"].evidence
+        ),
+        failed_tests=(),
+        cross_domain=True,
+    )
+    g1_receipt = ExecutionEvidenceReceipt(
+        suite_command=(
+            "pytest -q cognition/arkhe-runtime/tests/test_lifelong_attestation.py "
+            "cognition/arkhe-runtime/tests/test_htn_wormgraph_anchor.py"
+        ),
+        git_commit="7f86581de",
+        passed_tests=tuple(
+            f"{ref.test_path}::{ref.test_name}" for ref in scorecard.items["G1"].evidence
+        ),
+        failed_tests=(),
+        cross_domain=True,
+    )
+    receipts_with_d4_g1 = (*default_receipts, d4_receipt, g1_receipt)
+
+    # Sem bundle real no default, D4 e G1 permanecem travados em nível 2 (nunca fabricando chaves/bundles).
+    scorecard_without_bundles = verify_patchwork_scorecard_gate(
+        repo_root,
+        execution_receipts=receipts_with_d4_g1,
+    )
+    assert scorecard_without_bundles.items["D4"].level == 2
+    assert scorecard_without_bundles.items["G1"].level == 2
+
+    # Tentar promover D4 ou G1 via promote_item com o vínculo HYPOTHESIS padrão falha fechado.
+    d4_evidence_bound = tuple(
+        replace(ref, evidence_digest=d4_receipt.receipt_digest)
+        for ref in scorecard.items["D4"].evidence
+    )
+    with pytest.raises(PatchworkAuditError) as exc_d4_promote:
+        scorecard.promote_item(
+            "D4",
+            3,
+            evidence=d4_evidence_bound,
+            aaca_evidence=scorecard.items["D4"].aaca_evidence,
+            repo_root=repo_root,
+            execution_receipts=(d4_receipt,),
+        )
+    assert exc_d4_promote.value.reason == REASON_AACA_EPISTEMIC_FLOOR_VIOLATION
+    assert exc_d4_promote.value.item_id == "D4"
+
+    g1_evidence_bound = tuple(
+        replace(ref, evidence_digest=g1_receipt.receipt_digest)
+        for ref in scorecard.items["G1"].evidence
+    )
+    with pytest.raises(PatchworkAuditError) as exc_g1_promote:
+        scorecard.promote_item(
+            "G1",
+            3,
+            evidence=g1_evidence_bound,
+            aaca_evidence=scorecard.items["G1"].aaca_evidence,
+            repo_root=repo_root,
+            execution_receipts=(g1_receipt,),
+        )
+    assert exc_g1_promote.value.reason == REASON_AACA_EPISTEMIC_FLOOR_VIOLATION
+    assert exc_g1_promote.value.item_id == "G1"
+
+    # Fornecer bundle vazio (HYPOTHESIS) em aaca_bundles_by_item com recibo de Nível 3 também falha fechado.
+    dep_graph_d4 = DependencyGraph(
+        model_digest="a" * 64,
+        code_digest="b" * 64,
+        prompt_config_digest="c" * 64,
+        dataset_seed_digest="d" * 64,
+        environment_digest="e" * 64,
+        evaluator_digest="f" * 64,
+    )
+    empty_d4_bundle = GateEvidenceBundle(algorithm_id="A12", dependency_graph=dep_graph_d4)
+    empty_registry = EvaluatorKeyRegistry(trusted_pubkeys=[])
+    with pytest.raises(PatchworkAuditError) as exc_empty_bundle:
+        build_default_patchwork_scorecard_v2(
+            repo_root=repo_root,
+            execution_receipts=receipts_with_d4_g1,
+            aaca_bundles_by_item={"D4": (empty_d4_bundle, empty_registry)},
+            aaca_derivation_timestamp=now,
+        )
+    assert exc_empty_bundle.value.reason == REASON_AACA_EPISTEMIC_FLOOR_VIOLATION
+    assert exc_empty_bundle.value.item_id == "D4"
+
+    # Agora construir bundles reais assinados (D4 -> CALIBRATED_UNDER_SHIFT, G1 -> EMPIRICALLY_TESTED).
+    eval_priv, eval_pub = generate_evaluator_keypair()
+    real_registry = EvaluatorKeyRegistry(trusted_pubkeys=[eval_pub])
+    dep_root_d4 = dep_graph_d4.root_digest()
+    signed_d4_gate = sign_gate_evidence(
+        evidence_id="ev-patchwork-d4-ag5-real",
+        algorithm_id="A12",
+        gate_id=AacaGateId.A_G5,
+        outcome=AacaGateVerdict.PASS,
+        dependency_root_digest=dep_root_d4,
+        artifact_digest="1" * 64,
+        metrics={"ece": 0.03, "conformal_coverage": 0.94},
+        evaluated_at=now - 60,
+        expires_at=now + 3600,
+        evaluator_id="eval-aaca-d4",
+        executor_id="exec-aaca-d4",
+        evaluator_private_key_hex=eval_priv,
+    )
+    real_d4_bundle = GateEvidenceBundle(
+        algorithm_id="A12",
+        dependency_graph=dep_graph_d4,
+        gate_evidences={AacaGateId.A_G5: signed_d4_gate},
+        calibration=CalibrationEvidence(
+            ece=0.03,
+            max_ece=0.05,
+            conformal_coverage=0.94,
+            min_conformal_coverage=0.90,
+            under_shift=True,
+            dependency_root_digest=dep_root_d4,
+            artifact_digest="2" * 64,
+        ),
+    )
+
+    dep_graph_g1 = DependencyGraph(
+        model_digest="1" * 64,
+        code_digest="2" * 64,
+        prompt_config_digest="3" * 64,
+        dataset_seed_digest="4" * 64,
+        environment_digest="5" * 64,
+        evaluator_digest="6" * 64,
+    )
+    dep_root_g1 = dep_graph_g1.root_digest()
+    signed_g1_gate = sign_gate_evidence(
+        evidence_id="ev-patchwork-g1-ag4-real",
+        algorithm_id="A17",
+        gate_id=AacaGateId.A_G4,
+        outcome=AacaGateVerdict.PASS,
+        dependency_root_digest=dep_root_g1,
+        artifact_digest="3" * 64,
+        metrics={"d_separation_passed": 1.0},
+        evaluated_at=now - 60,
+        expires_at=now + 3600,
+        evaluator_id="eval-aaca-g1",
+        executor_id="exec-aaca-g1",
+        evaluator_private_key_hex=eval_priv,
+    )
+    real_g1_bundle = GateEvidenceBundle(
+        algorithm_id="A17",
+        dependency_graph=dep_graph_g1,
+        gate_evidences={AacaGateId.A_G4: signed_g1_gate},
+    )
+
+    manifest = PatchworkEvidenceManifest(
+        receipts=receipts_with_d4_g1,
+        aaca_bundles_by_item={
+            "D4": (real_d4_bundle, real_registry),
+            "G1": (real_g1_bundle, real_registry),
+        },
+        derivation_timestamp=now,
+    )
+    assert manifest.verify_digest() is True
+    validated_refs = manifest.validate_aaca_epistemic_floors(default_level=3)
+    assert (
+        validated_refs["D4"].derived_epistemic_state
+        == AacaEpistemicState.CALIBRATED_UNDER_SHIFT.value
+    )
+    assert (
+        validated_refs["G1"].derived_epistemic_state == AacaEpistemicState.EMPIRICALLY_TESTED.value
+    )
+    assert validated_refs["D4"].derived_epistemic_state in AACA_MIN_EPISTEMIC_STATE_BY_LEVEL[3]
+    assert validated_refs["G1"].derived_epistemic_state in AACA_MIN_EPISTEMIC_STATE_BY_LEVEL[3]
+
+    promoted_scorecard = verify_patchwork_scorecard_gate(
+        repo_root,
+        evidence_manifest=manifest,
+    )
+    assert promoted_scorecard.dimension_scores()["C"] == 3
+    assert promoted_scorecard.items["D4"].level == 3
+    assert promoted_scorecard.items["G1"].level == 3
+    assert promoted_scorecard.items["C2"].level == 0
+    assert promoted_scorecard.global_agi_validated is False
+
+    # Contrato F0.1 fechado: campos desconhecidos e manifest_digest adulterado falham fechado.
+    manifest_dict = manifest.to_dict()
+    unknown_field_dict = {**manifest_dict, "unexpected_extra_field": True}
+    with pytest.raises(PatchworkAuditError) as exc_unknown:
+        PatchworkEvidenceManifest.from_dict(unknown_field_dict)
+    assert exc_unknown.value.reason == "unknown_patchwork_manifest_field"
+
+    tampered_digest_dict = {**manifest_dict, "manifest_digest": "f" * 64}
+    with pytest.raises(PatchworkAuditError) as exc_tampered_manifest:
+        PatchworkEvidenceManifest.from_dict(tampered_digest_dict)
+    assert exc_tampered_manifest.value.reason == "invalid_patchwork_manifest_digest"
+
+    # Integração CLI via --receipts-manifest e --aaca-bundles.
+    manifest_path = tmp_path / "patchwork_manifest.json"
+    manifest_path.write_text(json.dumps(manifest_dict, sort_keys=True), encoding="utf-8")
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(
+        [
+            str(repo_root / "cognition" / "arkhe-runtime"),
+            str(repo_root / "python" / "arkhe-attestation" / "src"),
+        ]
+    )
+    proc_manifest = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "arkhe_runtime.patchwork_audit",
+            "--check",
+            "--receipts-manifest",
+            str(manifest_path),
+        ],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_manifest.returncode == 0, (
+        f"CLI --receipts-manifest falhou: stdout={proc_manifest.stdout!r} stderr={proc_manifest.stderr!r}"
+    )
+    cli_payload = json.loads(proc_manifest.stdout)
+    assert cli_payload["status"] == "ok"
+    assert cli_payload["dimension_scores"]["C"] == 3
+    assert cli_payload["c2_score"] == 0
+    assert cli_payload["global_agi_validated"] is False
+    assert cli_payload["aaca_epistemic_states"]["D4"] == [
+        AacaEpistemicState.CALIBRATED_UNDER_SHIFT.value
+    ]
+    assert cli_payload["aaca_epistemic_states"]["G1"] == [
+        AacaEpistemicState.EMPIRICALLY_TESTED.value
+    ]
+
+    # CLI com --aaca-bundles separado (combinado com recibos via --execution-receipts).
+    receipts_only_path = tmp_path / "receipts_only.json"
+    receipts_only_path.write_text(
+        json.dumps([r.to_dict() for r in receipts_with_d4_g1], sort_keys=True),
+        encoding="utf-8",
+    )
+    bundles_only_path = tmp_path / "aaca_bundles.json"
+    bundles_only_path.write_text(
+        json.dumps(manifest_dict["aaca_bundles_by_item"], sort_keys=True),
+        encoding="utf-8",
+    )
+    proc_bundles = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "arkhe_runtime.patchwork_audit",
+            "--check",
+            "--execution-receipts",
+            str(receipts_only_path),
+            "--aaca-bundles",
+            str(bundles_only_path),
+        ],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_bundles.returncode == 0, (
+        f"CLI --aaca-bundles falhou: stdout={proc_bundles.stdout!r} stderr={proc_bundles.stderr!r}"
+    )
+    bundles_payload = json.loads(proc_bundles.stdout)
+    assert bundles_payload["dimension_scores"]["C"] == 3
+    assert bundles_payload["aaca_epistemic_states"]["D4"] == [
+        AacaEpistemicState.CALIBRATED_UNDER_SHIFT.value
+    ]

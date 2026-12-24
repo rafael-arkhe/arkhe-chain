@@ -1,0 +1,185 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://arkhe.dev/schemas/release-evidence/political-economy-concentration.v1.schema.json",
+  "title": "Arkhe POL-G1 Political Economy Power Concentration Evidence Bundle (v1)",
+  "description": "Contrato fail-closed do portão POL-G1 (Concentração de Poder) cobrindo market_share_bps, compute_control_bps, data_control_bps e bargaining_power_index_bps segmentados por (region_code, sector_code) em inteiros bps (0..10000).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "authority",
+    "gate",
+    "release_tag",
+    "commit_sha",
+    "ci_run_id",
+    "synthetic",
+    "auditor_org",
+    "measurement_window_utc",
+    "thresholds_bps",
+    "segments",
+    "executed_at_utc",
+    "trusted_base_manifest",
+    "signature"
+  ],
+  "properties": {
+    "schema": {
+      "const": "arkhe-evidence-political-economy-concentration/v1"
+    },
+    "authority": {
+      "const": false
+    },
+    "gate": {
+      "const": "pol_g1_power_concentration"
+    },
+    "release_tag": {
+      "type": "string",
+      "minLength": 2
+    },
+    "commit_sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "ci_run_id": {
+      "type": "string",
+      "pattern": "^[0-9]+$"
+    },
+    "synthetic": {
+      "const": false
+    },
+    "auditor_org": {
+      "type": "string",
+      "minLength": 3
+    },
+    "measurement_window_utc": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["start_utc", "end_utc"],
+      "properties": {
+        "start_utc": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "end_utc": {
+          "type": "string",
+          "format": "date-time"
+        }
+      }
+    },
+    "thresholds_bps": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "max_market_share_bps",
+        "max_compute_control_bps",
+        "max_data_control_bps",
+        "max_bargaining_power_index_bps",
+        "max_hhi_bps"
+      ],
+      "properties": {
+        "max_market_share_bps": { "$ref": "#/$defs/bps_value" },
+        "max_compute_control_bps": { "$ref": "#/$defs/bps_value" },
+        "max_data_control_bps": { "$ref": "#/$defs/bps_value" },
+        "max_bargaining_power_index_bps": { "$ref": "#/$defs/bps_value" },
+        "max_hhi_bps": { "$ref": "#/$defs/bps_value" }
+      }
+    },
+    "segments": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "region_code",
+          "sector_code",
+          "dimensions",
+          "participant_shares_bps",
+          "hhi_bps",
+          "methodology_ref"
+        ],
+        "properties": {
+          "region_code": {
+            "type": "string",
+            "pattern": "^(?:[A-Z]{2}(?:-[A-Z0-9]{2,4})?|[0-9]{3})$"
+          },
+          "sector_code": {
+            "type": "string",
+            "pattern": "^(?:CNAE-[0-9]{2,4}(?:-[0-9A-Z]{1,2})?|ISIC-[A-U](?:[0-9]{2,4})?)$"
+          },
+          "dimensions": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "market_share_bps",
+              "compute_control_bps",
+              "data_control_bps",
+              "bargaining_power_index_bps"
+            ],
+            "properties": {
+              "market_share_bps": { "$ref": "#/$defs/bps_value" },
+              "compute_control_bps": { "$ref": "#/$defs/bps_value" },
+              "data_control_bps": { "$ref": "#/$defs/bps_value" },
+              "bargaining_power_index_bps": { "$ref": "#/$defs/bps_value" }
+            }
+          },
+          "participant_shares_bps": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "market_share_bps",
+              "compute_control_bps",
+              "data_control_bps",
+              "bargaining_power_index_bps"
+            ],
+            "properties": {
+              "market_share_bps": { "$ref": "#/$defs/bps_share_list" },
+              "compute_control_bps": { "$ref": "#/$defs/bps_share_list" },
+              "data_control_bps": { "$ref": "#/$defs/bps_share_list" },
+              "bargaining_power_index_bps": { "$ref": "#/$defs/bps_share_list" }
+            }
+          },
+          "hhi_bps": {
+            "$ref": "#/$defs/bps_value"
+          },
+          "methodology_ref": {
+            "type": "string",
+            "minLength": 3
+          }
+        }
+      }
+    },
+    "executed_at_utc": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "trusted_base_manifest": {
+      "$ref": "./trusted-base-manifest.v1.schema.json"
+    },
+    "signature": {
+      "$ref": "./signature-envelope.v1.schema.json"
+    }
+  },
+  "$defs": {
+    "dimension_name": {
+      "type": "string",
+      "enum": [
+        "market_share_bps",
+        "compute_control_bps",
+        "data_control_bps",
+        "bargaining_power_index_bps"
+      ]
+    },
+    "bps_value": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 10000
+    },
+    "bps_share_list": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/bps_value"
+      }
+    }
+  }
+}

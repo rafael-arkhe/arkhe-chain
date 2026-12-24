@@ -82,6 +82,10 @@ class DriftVerdictStatus(str, Enum):
     REJECTED_INVALID_RECORD = "REJECTED_INVALID_RECORD"
 
 
+def _reject_non_finite_json_constant(token: str) -> Any:
+    raise ValueError(f"Constante JSON não finita proibida: {token!r}.")
+
+
 def _require_non_empty_str(value: Any, field_name: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise MlopsTrackingError(
@@ -1067,8 +1071,8 @@ class MlflowOrLocalTracker:
             if not stripped:
                 continue
             try:
-                entry = json.loads(stripped)
-            except json.JSONDecodeError as exc:
+                entry = json.loads(stripped, parse_constant=_reject_non_finite_json_constant)
+            except (json.JSONDecodeError, ValueError) as exc:
                 raise MlopsTrackingError(
                     f"Linha {line_number} do ledger local contém JSON inválido: {exc}",
                     reason="invalid_ledger_entry",
@@ -1472,7 +1476,16 @@ class MlflowHttpTracker:
         if query:
             url = f"{url}?{urllib.parse.urlencode(query)}"
 
-        body = json.dumps(payload).encode("utf-8") if payload is not None else None
+        try:
+            body = (
+                json.dumps(payload, allow_nan=False).encode("utf-8")
+                if payload is not None
+                else None
+            )
+        except ValueError as exc:
+            raise MlflowTrackingError(
+                f"Payload JSON inválido para MLflow em {method} {path}: {exc}"
+            ) from exc
         headers = {"Accept": "application/json"}
         if body is not None:
             headers["Content-Type"] = "application/json"
@@ -1481,7 +1494,11 @@ class MlflowHttpTracker:
         try:
             status, raw_bytes = fetch_bounded_bytes(req, timeout_secs=self.timeout_seconds)
             raw = raw_bytes.decode("utf-8")
-            data = json.loads(raw) if raw.strip() else {}
+            data = (
+                json.loads(raw, parse_constant=_reject_non_finite_json_constant)
+                if raw.strip()
+                else {}
+            )
             return status, data
         except urllib.error.HTTPError as exc:
             try:
@@ -1492,9 +1509,16 @@ class MlflowHttpTracker:
                 ) from egress_exc
             if exc.code == 404:
                 try:
-                    return 404, json.loads(err_body)
+                    return 404, json.loads(
+                        err_body,
+                        parse_constant=_reject_non_finite_json_constant,
+                    )
                 except json.JSONDecodeError:
                     return 404, {"error_code": "RESOURCE_DOES_NOT_EXIST", "message": err_body}
+                except ValueError as val_exc:
+                    raise MlflowTrackingError(
+                        f"Resposta HTTP 404 do MLflow contém constante JSON não finita em {method} {path}: {val_exc}"
+                    ) from val_exc
             raise MlflowTrackingError(
                 f"Servidor MLflow retornou HTTP {exc.code} em {method} {path}: {err_body}"
             ) from exc
@@ -1503,6 +1527,7 @@ class MlflowHttpTracker:
             TimeoutError,
             OSError,
             json.JSONDecodeError,
+            ValueError,
             HttpEgressError,
         ) as exc:
             raise MlflowTrackingError(

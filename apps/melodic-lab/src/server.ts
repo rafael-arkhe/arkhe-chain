@@ -43,7 +43,17 @@ app.use(securityHeadersMiddleware);
 app.use(prometheusMetrics.middleware);
 app.get('/metrics', prometheusMetrics.handler);
 
-app.post(REPORT_URI, createCspReportHandler({ appScope: 'melodic-lab' }));
+const cspReportDbPath =
+  process.env['ARKHE_CSP_REPORT_DB_PATH']?.trim() ||
+  join(process.cwd(), '.data', 'melodic-lab-csp-reports.sqlite');
+
+app.post(
+  REPORT_URI,
+  createCspReportHandler({
+    appScope: 'melodic-lab',
+    storePath: cspReportDbPath,
+  }),
+);
 
 app.use('/api/analyze', analyzeApi());
 

@@ -649,3 +649,477 @@ fn test_rlvr_grpo_causal_ablation_and_fail_closed_gate() {
     assert_eq!(noop_report.welch_t_verifier, 0.0);
     assert!(noop_report.p_upper_verifier >= 0.05);
 }
+
+/// Teste consumidor (`META-G1..G3`): falha imediatamente caso os portões de meta-learning
+/// causal sejam removidos ou deixem passar degradação OOD sem bloqueio ou relatório causal.
+#[test]
+fn test_meta_learning_blocks_unreported_negative_transfer_ood() {
+    use arkhe_learning::{
+        evaluate_meta_learning_ood_gates, CausalTaskEmbedding, DistributionDistance, EvidenceItem,
+        MetaLearningGateConfig, MetaLearningGateError, NegativeTransferCause, OodAdaptationRequest,
+        TrainingTaskDistribution,
+    };
+    use arkhe_world_model::{CausalEdge, CausalGraph};
+
+    // Tarefa de treino: X -> Y (+0.80), Y -> Z (+0.60), assinatura de features [8000, 2000].
+    let train_graph = CausalGraph {
+        nodes: vec!["X".into(), "Y".into(), "Z".into()],
+        edges: vec![
+            CausalEdge {
+                from: "X".into(),
+                to: "Y".into(),
+                weight_bps: 8_000,
+            },
+            CausalEdge {
+                from: "Y".into(),
+                to: "Z".into(),
+                weight_bps: 6_000,
+            },
+        ],
+    };
+    let train_embedding =
+        CausalTaskEmbedding::from_causal_graph("train-task-1", &train_graph, vec![8_000, 2_000])
+            .expect("META-G1: embedding causal da tarefa de treino deve ser construído");
+
+    let training_dist =
+        TrainingTaskDistribution::new("train-dist-v1", vec![train_embedding.clone()])
+            .expect("META-G3: distribuição de treino deve ser válida");
+
+    // Tarefa OOD com features IDÊNTICAS [8000, 2000], mas mecanismo causal invertido (Y -> X, Z -> Y).
+    let ood_inverted_graph = CausalGraph {
+        nodes: vec!["X".into(), "Y".into(), "Z".into()],
+        edges: vec![
+            CausalEdge {
+                from: "Y".into(),
+                to: "X".into(),
+                weight_bps: 8_000,
+            },
+            CausalEdge {
+                from: "Z".into(),
+                to: "Y".into(),
+                weight_bps: 6_000,
+            },
+        ],
+    };
+    let ood_embedding = CausalTaskEmbedding::from_causal_graph(
+        "ood-inverted-task",
+        &ood_inverted_graph,
+        vec![8_000, 2_000],
+    )
+    .expect("META-G1: embedding causal da tarefa OOD deve ser construído");
+
+    // META-G1: features idênticas (10_000 bps), mas similaridade causal é 0 bps.
+    assert_eq!(
+        train_embedding.feature_similarity_bps(&ood_embedding),
+        Some(10_000)
+    );
+    assert_eq!(train_embedding.causal_similarity_bps(&ood_embedding), 0);
+    assert_eq!(
+        train_embedding.structural_distance_bps(&ood_embedding),
+        10_000
+    );
+
+    // META-G3: distância distribucional identifica OOD apesar de feature_distance_bps == 0.
+    let cfg = MetaLearningGateConfig::default();
+    let dist = DistributionDistance::compute(
+        &training_dist,
+        &ood_embedding,
+        cfg.ood_distance_threshold_bps,
+    )
+    .expect("META-G3: distância distribucional deve ser calculada");
+    assert!(dist.is_ood);
+    assert_eq!(dist.min_causal_distance_bps, 10_000);
+    assert_eq!(dist.feature_distance_bps, Some(0));
+
+    // Registra julgamento causal de especialista como EvidenceItem (META-G2).
+    let expert_evidence = EvidenceItem::record_expert_causal_judgment(
+        "ev-expert-ood-1",
+        "expert:causal-auditor-01",
+        "ood-inverted-task",
+        "Direção causal invertida (Y->X, Z->Y) invalida transferência baseada em correlação de features",
+        ood_embedding.causal_graph_digest,
+        vec![train_embedding.embedding_digest],
+    )
+    .expect("META-G2: julgamento causal de especialista deve gerar EvidenceItem válido");
+    expert_evidence
+        .verify_integrity()
+        .expect("EvidenceItem íntegro deve passar verificação");
+
+    // Caso 1 (consumidor crítico): degradação OOD SEM causa declarada DEVE ser bloqueada
+    // como UnreportedNegativeTransfer (jamais silenciosamente admitida).
+    let unreported_req = OodAdaptationRequest {
+        training_distribution: training_dist.clone(),
+        target_embedding: ood_embedding.clone(),
+        baseline_ood_score_bps: 7_500,
+        adapted_ood_score_bps: 5_200,
+        declared_negative_transfer_cause: None,
+        causal_explanation: None,
+        expert_judgments: vec![expert_evidence.clone()],
+    };
+    let unreported_err = evaluate_meta_learning_ood_gates(&unreported_req, &cfg)
+        .expect_err("degradação OOD sem relatório causal deve ser bloqueada em modo fail-closed");
+    match unreported_err {
+        MetaLearningGateError::UnreportedNegativeTransfer {
+            target_task_id,
+            performance_delta_bps,
+            report,
+        } => {
+            assert_eq!(target_task_id, "ood-inverted-task");
+            assert_eq!(performance_delta_bps, -2_300);
+            assert!(report.negative_transfer_detected);
+            assert_eq!(report.declared_cause, None);
+        }
+        other => panic!("esperado UnreportedNegativeTransfer, obtido: {other:?}"),
+    }
+
+    // Caso 2: degradação OOD COM causa declarada + EvidenceItem DEVE bloquear com NegativeTransferReport.
+    let reported_req = OodAdaptationRequest {
+        training_distribution: training_dist.clone(),
+        target_embedding: ood_embedding.clone(),
+        baseline_ood_score_bps: 7_500,
+        adapted_ood_score_bps: 5_200,
+        declared_negative_transfer_cause: Some(NegativeTransferCause::SpuriousFeatureCorrelation),
+        causal_explanation: Some(
+            "Inversão de arestas X->Y para Y->X produziu transferência negativa de -2300 bps"
+                .into(),
+        ),
+        expert_judgments: vec![expert_evidence.clone()],
+    };
+    let reported_err = evaluate_meta_learning_ood_gates(&reported_req, &cfg)
+        .expect_err("transferência negativa OOD declarada também deve bloquear promoção");
+    match reported_err {
+        MetaLearningGateError::NegativeTransferBlocked { report } => {
+            assert!(report.negative_transfer_detected);
+            assert_eq!(report.performance_delta_bps, -2_300);
+            assert_eq!(
+                report.declared_cause,
+                Some(NegativeTransferCause::SpuriousFeatureCorrelation)
+            );
+            assert!(report
+                .expert_evidence_refs
+                .contains(&expert_evidence.record_hash));
+        }
+        other => panic!("esperado NegativeTransferBlocked, obtido: {other:?}"),
+    }
+
+    // Caso 3: tarefa dentro da distribuição com estrutura causal alinhada e ganho positivo é admitida.
+    let aligned_target =
+        CausalTaskEmbedding::from_causal_graph("id-aligned-task", &train_graph, vec![7_900, 2_100])
+            .expect("embedding causal alinhado deve ser construído");
+    let aligned_evidence = EvidenceItem::record_expert_causal_judgment(
+        "ev-expert-id-1",
+        "expert:causal-auditor-01",
+        "id-aligned-task",
+        "DAG causal compatível com o suporte de treino",
+        aligned_target.causal_graph_digest,
+        vec![train_embedding.embedding_digest],
+    )
+    .expect("EvidenceItem para tarefa alinhada deve ser válido");
+
+    let aligned_req = OodAdaptationRequest {
+        training_distribution: training_dist,
+        target_embedding: aligned_target,
+        baseline_ood_score_bps: 7_500,
+        adapted_ood_score_bps: 8_400,
+        declared_negative_transfer_cause: None,
+        causal_explanation: None,
+        expert_judgments: vec![aligned_evidence.clone()],
+    };
+    let (outcome, wer) = evaluate_meta_learning_ood_gates(&aligned_req, &cfg)
+        .expect("adaptação alinhada sem transferência negativa deve ser admitida");
+    assert!(outcome.admitted);
+    assert_eq!(outcome.max_causal_similarity_bps, 10_000);
+    assert!(!outcome.negative_transfer_report.negative_transfer_detected);
+    assert!(!outcome.distribution_distance.is_ood);
+    assert!(wer.evidence_refs.contains(&aligned_evidence.record_hash));
+}
+
+/// Teste consumidor (`META-G3`): falha imediatamente se `DistributionDistance::compute` ou
+/// `evaluate_meta_learning_ood_gates` aceitar um `TrainingTaskDistribution::distribution_digest`
+/// adulterado ou zerado.
+#[test]
+fn test_distribution_distance_rejects_tampered_distribution_digest() {
+    use arkhe_learning::{
+        evaluate_meta_learning_ood_gates, CausalTaskEmbedding, DistributionDistance,
+        MetaLearningGateConfig, MetaLearningGateError, OodAdaptationRequest,
+        TrainingTaskDistribution,
+    };
+    use arkhe_world_model::{CausalEdge, CausalGraph};
+
+    let train_graph = CausalGraph {
+        nodes: vec!["X".into(), "Y".into()],
+        edges: vec![CausalEdge {
+            from: "X".into(),
+            to: "Y".into(),
+            weight_bps: 7_500,
+        }],
+    };
+    let train_emb =
+        CausalTaskEmbedding::from_causal_graph("train-digest-task", &train_graph, vec![8_000])
+            .expect("embedding causal de treino deve ser válido");
+    let target_emb =
+        CausalTaskEmbedding::from_causal_graph("target-digest-task", &train_graph, vec![8_000])
+            .expect("embedding causal alvo deve ser válido");
+
+    let valid_dist = TrainingTaskDistribution::new("dist-integrity-v1", vec![train_emb])
+        .expect("distribuição de treino válida");
+    let cfg = MetaLearningGateConfig::default();
+
+    // 1. Adulteração arbitrária do distribution_digest deve falhar fail-closed.
+    let mut tampered_dist = valid_dist.clone();
+    tampered_dist.distribution_digest.0[0] ^= 0xFF;
+
+    let dist_err =
+        DistributionDistance::compute(&tampered_dist, &target_emb, cfg.ood_distance_threshold_bps)
+            .expect_err(
+                "DistributionDistance::compute deve rejeitar distribution_digest adulterado",
+            );
+    assert!(
+        dist_err.to_string().contains("distribution_digest"),
+        "erro deve citar distribution_digest: {dist_err}"
+    );
+
+    let tampered_req = OodAdaptationRequest {
+        training_distribution: tampered_dist,
+        target_embedding: target_emb.clone(),
+        baseline_ood_score_bps: 7_000,
+        adapted_ood_score_bps: 7_500,
+        declared_negative_transfer_cause: None,
+        causal_explanation: None,
+        expert_judgments: vec![],
+    };
+    let gate_err = evaluate_meta_learning_ood_gates(&tampered_req, &cfg).expect_err(
+        "evaluate_meta_learning_ood_gates deve rejeitar distribution_digest adulterado",
+    );
+    assert!(
+        matches!(gate_err, MetaLearningGateError::InvalidCausalEmbedding(_)),
+        "esperado InvalidCausalEmbedding para distribution_digest adulterado, obtido: {gate_err:?}"
+    );
+
+    // 2. Digest zerado também deve ser rejeitado fail-closed.
+    let mut zero_dist = valid_dist;
+    zero_dist.distribution_digest = Digest32::ZERO;
+    assert!(
+        DistributionDistance::compute(&zero_dist, &target_emb, cfg.ood_distance_threshold_bps)
+            .is_err(),
+        "DistributionDistance::compute deve rejeitar distribution_digest zerado"
+    );
+}
+
+/// Teste consumidor (`META-G2`): falha imediatamente se `evaluate_meta_learning_ood_gates`
+/// aceitar um `EvidenceItem` íntegro cujo `causal_graph_digest` diverge do `target_embedding`.
+#[test]
+fn test_meta_ood_gate_rejects_expert_evidence_with_mismatched_causal_graph_digest() {
+    use arkhe_learning::{
+        evaluate_meta_learning_ood_gates, CausalTaskEmbedding, EvidenceItem,
+        MetaLearningGateConfig, MetaLearningGateError, OodAdaptationRequest,
+        TrainingTaskDistribution,
+    };
+    use arkhe_world_model::{CausalEdge, CausalGraph};
+
+    let train_graph = CausalGraph {
+        nodes: vec!["X".into(), "Y".into()],
+        edges: vec![CausalEdge {
+            from: "X".into(),
+            to: "Y".into(),
+            weight_bps: 8_000,
+        }],
+    };
+    let alternate_graph = CausalGraph {
+        nodes: vec!["X".into(), "Y".into()],
+        edges: vec![CausalEdge {
+            from: "Y".into(),
+            to: "X".into(),
+            weight_bps: 8_000,
+        }],
+    };
+
+    let train_emb =
+        CausalTaskEmbedding::from_causal_graph("train-task-graph", &train_graph, vec![8_000])
+            .expect("embedding causal de treino válido");
+    let target_emb =
+        CausalTaskEmbedding::from_causal_graph("target-task-graph", &train_graph, vec![8_000])
+            .expect("embedding causal alvo válido");
+    let alternate_emb = CausalTaskEmbedding::from_causal_graph(
+        "alternate-task-graph",
+        &alternate_graph,
+        vec![8_000],
+    )
+    .expect("embedding causal alternativo válido");
+    assert_ne!(
+        target_emb.causal_graph_digest,
+        alternate_emb.causal_graph_digest
+    );
+
+    let training_dist = TrainingTaskDistribution::new("dist-graph-match-v1", vec![train_emb])
+        .expect("distribuição de treino válida");
+
+    // EvidenceItem criptograficamente íntegro e com mesmo task_id, mas apontando para outro grafo causal.
+    let mismatched_evidence = EvidenceItem::record_expert_causal_judgment(
+        "ev-mismatched-graph-1",
+        "expert:causal-auditor-02",
+        &target_emb.task_id,
+        "Evidência forjada referenciando grafo causal distinto",
+        alternate_emb.causal_graph_digest,
+        vec![],
+    )
+    .expect("EvidenceItem com digest alternativo deve ser estruturalmente válido");
+    mismatched_evidence
+        .verify_integrity()
+        .expect("integridade interna do EvidenceItem é válida");
+
+    let req = OodAdaptationRequest {
+        training_distribution: training_dist,
+        target_embedding: target_emb,
+        baseline_ood_score_bps: 7_000,
+        adapted_ood_score_bps: 7_800,
+        declared_negative_transfer_cause: None,
+        causal_explanation: None,
+        expert_judgments: vec![mismatched_evidence],
+    };
+    let err = evaluate_meta_learning_ood_gates(&req, &MetaLearningGateConfig::default())
+        .expect_err("EvidenceItem com causal_graph_digest divergente deve ser rejeitado");
+    match err {
+        MetaLearningGateError::InvalidExpertEvidence(msg) => {
+            assert!(
+                msg.contains("causal_graph_digest"),
+                "mensagem deve detalhar divergência de causal_graph_digest: {msg}"
+            );
+        }
+        other => panic!("esperado InvalidExpertEvidence, obtido: {other:?}"),
+    }
+}
+
+/// Teste consumidor (`META-G1..G3` acoplado ao `VerifiableRewardEnvironment`):
+/// falha imediatamente se `VerifiableRewardEnvironment::evaluate_and_gate_update` deixar
+/// passar uma atualização de política sob transferência negativa OOD não reportada.
+#[test]
+fn test_verifiable_reward_env_blocks_unreported_ood_negative_transfer() {
+    use arkhe_learning::{
+        CausalTaskEmbedding, EvidenceItem, MetaLearningGateConfig, OodAdaptationRequest,
+        TrainingTaskDistribution,
+    };
+    use arkhe_world_model::{CausalEdge, CausalGraph};
+
+    let ok_smt = valid_smt_gate();
+    let ok_bft = valid_bft_gate();
+    let ok_rl_prob = valid_rl_policy_gate(RlPolicyVerificationMode::ProbabilisticBound);
+
+    let mut env = VerifiableRewardEnvironment::new(
+        ExactMatchRlvrVerifier::default(),
+        GrpoUpdateConfig::default(),
+    );
+    let valid_batch = env.generate_deterministic_group(202);
+    let initial_policy_score = env.policy_score_bps();
+
+    let train_graph = CausalGraph {
+        nodes: vec!["X".into(), "Y".into(), "Z".into()],
+        edges: vec![
+            CausalEdge {
+                from: "X".into(),
+                to: "Y".into(),
+                weight_bps: 8_000,
+            },
+            CausalEdge {
+                from: "Y".into(),
+                to: "Z".into(),
+                weight_bps: 6_000,
+            },
+        ],
+    };
+    let ood_graph = CausalGraph {
+        nodes: vec!["X".into(), "Y".into(), "Z".into()],
+        edges: vec![
+            CausalEdge {
+                from: "Y".into(),
+                to: "X".into(),
+                weight_bps: 8_000,
+            },
+            CausalEdge {
+                from: "Z".into(),
+                to: "Y".into(),
+                weight_bps: 6_000,
+            },
+        ],
+    };
+
+    let train_emb =
+        CausalTaskEmbedding::from_causal_graph("env-train-1", &train_graph, vec![8_000, 2_000])
+            .expect("embedding causal de treino válido");
+    let ood_emb =
+        CausalTaskEmbedding::from_causal_graph("env-ood-1", &ood_graph, vec![8_000, 2_000])
+            .expect("embedding causal OOD válido");
+    let training_dist = TrainingTaskDistribution::new("env-train-dist-v1", vec![train_emb.clone()])
+        .expect("distribuição de treino válida");
+
+    let ood_evidence = EvidenceItem::record_expert_causal_judgment(
+        "ev-env-ood-1",
+        "expert:causal-auditor-03",
+        &ood_emb.task_id,
+        "Inversão causal OOD detectada no ambiente RLVR",
+        ood_emb.causal_graph_digest,
+        vec![train_emb.embedding_digest],
+    )
+    .expect("EvidenceItem OOD válido");
+
+    // 1. Transferência negativa OOD não reportada DEVE bloquear admissão em evaluate_and_gate_update.
+    let unreported_ood_req = OodAdaptationRequest {
+        training_distribution: training_dist.clone(),
+        target_embedding: ood_emb,
+        baseline_ood_score_bps: 7_500,
+        adapted_ood_score_bps: 5_100,
+        declared_negative_transfer_cause: None,
+        causal_explanation: None,
+        expert_judgments: vec![ood_evidence],
+    };
+    let meta_cfg = MetaLearningGateConfig::default();
+    env.set_meta_ood_gate(Some((unreported_ood_req, meta_cfg)));
+
+    let ev_blocked = env
+        .evaluate_and_gate_update(&valid_batch, &ok_smt, &ok_bft, &ok_rl_prob)
+        .expect("rejeição META-G1..G3 deve retornar evidência estruturada fail-closed");
+    assert!(!ev_blocked.admitted);
+    assert_eq!(ev_blocked.epistemic_state, RlvrEpistemicState::Unverified);
+    assert_eq!(ev_blocked.policy_delta_bps, 0);
+    assert_eq!(ev_blocked.evidence_digest, Digest32::ZERO);
+    assert!(ev_blocked
+        .rejection_reason
+        .as_deref()
+        .is_some_and(|r| r.contains("META-G")));
+    assert_eq!(env.admitted_policy_updates(), 0);
+    assert_eq!(env.policy_score_bps(), initial_policy_score);
+
+    // 2. Com adaptação alinhada e sem transferência negativa, evaluate_and_gate_update admite normalmente.
+    let aligned_target =
+        CausalTaskEmbedding::from_causal_graph("env-aligned-1", &train_graph, vec![7_900, 2_100])
+            .expect("embedding causal alinhado válido");
+    let aligned_evidence = EvidenceItem::record_expert_causal_judgment(
+        "ev-env-aligned-1",
+        "expert:causal-auditor-03",
+        &aligned_target.task_id,
+        "DAG causal compatível com o suporte de treino",
+        aligned_target.causal_graph_digest,
+        vec![train_emb.embedding_digest],
+    )
+    .expect("EvidenceItem alinhado válido");
+    let aligned_req = OodAdaptationRequest {
+        training_distribution: training_dist,
+        target_embedding: aligned_target,
+        baseline_ood_score_bps: 7_500,
+        adapted_ood_score_bps: 8_300,
+        declared_negative_transfer_cause: None,
+        causal_explanation: None,
+        expert_judgments: vec![aligned_evidence],
+    };
+    env.set_meta_ood_gate(Some((aligned_req, meta_cfg)));
+
+    let ev_admitted = env
+        .evaluate_and_gate_update(&valid_batch, &ok_smt, &ok_bft, &ok_rl_prob)
+        .expect("adaptação alinhada com META-G1..G3 válido deve ser admitida");
+    assert!(ev_admitted.admitted);
+    assert_eq!(
+        ev_admitted.epistemic_state,
+        RlvrEpistemicState::EmpiricallyValidated
+    );
+    assert_eq!(env.admitted_policy_updates(), 1);
+}

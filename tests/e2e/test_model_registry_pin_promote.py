@@ -29,12 +29,14 @@ from arkhe_runtime.aaca_gates import (
     derive_epistemic_state,
     sign_gate_evidence,
 )
+from arkhe_runtime.agi_eval_protocol import evaluate_grokking_suite
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, generate_evaluator_keypair
 from arkhe_runtime.experiment_contract import (
     PRETRAINING_1B_PLUS_VOCAB_RANGE,
     PRETRAINING_SUB_1B_VOCAB_RANGE,
     AcceptanceCriteria,
     ActorIdentity,
+    ClaimRegistry,
     CodeIdentity,
     ContaminationFilterSpec,
     DatasetIdentity,
@@ -42,6 +44,10 @@ from arkhe_runtime.experiment_contract import (
     EnvironmentIdentity,
     ExperimentManifest,
     FrozenBpeTokenizerSpec,
+    GeneralizationGateReport,
+    GeneralizationHypothesis,
+    GrokkingFamilyRun,
+    GrokkingPhasePoint,
     MinHashLshConfig,
     ModelIdentity,
     OperationalLimits,
@@ -49,23 +55,36 @@ from arkhe_runtime.experiment_contract import (
     PromptConfigIdentity,
     ShardManifestEntry,
     TokenizerFertilityReport,
+    validate_generalization_promotion,
 )
 from arkhe_runtime.independent_assurance import (
     REASON_ALGORITHM_CARD_DIGEST_MISMATCH,
+    REASON_GENERALIZATION_GATE_REJECTED,
+    REASON_GENERALIZATION_HYPOTHESIS_DIGEST_MISMATCH,
     REASON_INVALID_NEURAL_ALGORITHM_ID,
     REASON_MISSING_ALGORITHM_CARD_V1,
+    REASON_MISSING_GENERALIZATION_HYPOTHESIS_FOR_PROMOTION,
     REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE,
     AssuranceGateStatus,
     PretrainingPromotionBundle,
     PretrainingPromotionGate,
 )
 from arkhe_runtime.model_artifact_manifest import (
+    EXPRESSIVITY_OUT_OF_CLASS,
     MODEL_ARTIFACT_INVARIANT,
+    REASON_HYBRID_EXPLICIT_STATE_REQUIRED,
+    REASON_INVALID_NEGATIVE_BENCHMARK_REPORT,
+    REASON_MISSING_EXPRESSIVITY_CLASS,
+    REASON_MISSING_NEGATIVE_BENCHMARK_REPORT,
+    REASON_TC0_PERMUTATION_COMPOSITION_OUT_OF_CLASS,
     AiArtifactPin,
     AibomDocument,
+    ExpressivityClass,
     ModelArtifactManifestError,
     ModelRegistryLifecycleAdapter,
     ModelRegistryLifecycleError,
+    NegativeBenchmarkReport,
+    PermutationCompositionVerdict,
     sign_model_artifact_manifest,
     verify_model_artifact_manifest,
 )
@@ -197,6 +216,27 @@ def _make_valid_aaca_bundle_and_derivation(
     return card, gate_bundle, derivation.epistemic_state.value, derivation.derivation_digest
 
 
+def _make_valid_generalization_hypothesis(
+    experiment_id: str = "exp-f1-w3-1b-tokenizer",
+) -> GeneralizationHypothesis:
+    return GeneralizationHypothesis(
+        hypothesis_id="hyp-w3-1b-gen-001",
+        experiment_id=experiment_id,
+        architecture_family="transformer",
+        margin_bound=0.25,
+        norm_bound=12.0,
+        manifold_geometry="periodic_fourier_torus",
+        manifold_intrinsic_dim=4,
+        min_grokking_eval_accuracy=0.90,
+        max_ood_degradation=0.10,
+        preregistered_at=FIXED_NOW - 120,
+    )
+
+
+DEFAULT_GENERALIZATION_HYPOTHESIS = _make_valid_generalization_hypothesis()
+DEFAULT_GENERALIZATION_HYPOTHESIS_DIGEST = DEFAULT_GENERALIZATION_HYPOTHESIS.canonical_digest()
+
+
 def _make_valid_promotion_bundle(
     weights_sha256: str,
     *,
@@ -207,6 +247,9 @@ def _make_valid_promotion_bundle(
     algorithm_card: AlgorithmCardV1 | None = None,
     derived_epistemic_state: str = AacaEpistemicState.EMPIRICALLY_TESTED.value,
     epistemic_derivation_digest: str = "f" * 64,
+    expressivity_class: ExpressivityClass | str = ExpressivityClass.TC0,
+    generalization_hypothesis_digest: str | None = DEFAULT_GENERALIZATION_HYPOTHESIS_DIGEST,
+    generalization_gate_passed: bool = True,
 ) -> PretrainingPromotionBundle:
     card = (
         algorithm_card if algorithm_card is not None else _make_valid_neural_algorithm_card("A21")
@@ -226,6 +269,9 @@ def _make_valid_promotion_bundle(
         algorithm_id=card.algorithm_id,
         derived_epistemic_state=derived_epistemic_state,
         epistemic_derivation_digest=epistemic_derivation_digest,
+        expressivity_class=expressivity_class,
+        generalization_hypothesis_digest=generalization_hypothesis_digest,
+        generalization_gate_passed=generalization_gate_passed,
         global_agi_validated=False,
     )
 
@@ -234,6 +280,7 @@ def _make_f1_pretraining_manifest(
     artifact_1b: PretrainingStageArtifact,
     *,
     tokenizer_frozen_sha256: str,
+    generalization_hypothesis: GeneralizationHypothesis | None = DEFAULT_GENERALIZATION_HYPOTHESIS,
 ) -> ExperimentManifest:
     fertility_draft = TokenizerFertilityReport(
         corpus_sha256="f" * 64,
@@ -340,6 +387,7 @@ def _make_f1_pretraining_manifest(
         pretraining_data_contract=data_contract,
         is_pretraining=True,
         pretraining_arch_contract=artifact_1b.arch_contract,
+        generalization_hypothesis=generalization_hypothesis,
         pin_id=artifact_1b.manifest.model_id,
     )
 
@@ -483,6 +531,7 @@ def test_model_registry_pin_promote_resolve_happy_path() -> None:
         aibom_document=_make_valid_aibom_document(model_id, artifact_1b.weights_sha256),
         algorithm_card=aaca_card,
         gate_evidence_bundle=aaca_gate_bundle,
+        negative_benchmark_report=_make_valid_negative_benchmark_report(),
         now=FIXED_NOW + 20,
     )
     assert promo_record.model_id == model_id
@@ -678,6 +727,7 @@ def test_fail_closed_pin_promote_resolve_reject_tampered_weights_sha256() -> Non
         ),
         algorithm_card=aaca_card,
         gate_evidence_bundle=aaca_gate_bundle,
+        negative_benchmark_report=_make_valid_negative_benchmark_report(),
         now=FIXED_NOW + 15,
     )
 
@@ -761,6 +811,9 @@ def test_fail_closed_promote_blocks_on_promotion_gate_failure_and_aliases() -> N
         algorithm_id=aaca_card.algorithm_id,
         derived_epistemic_state=aaca_state,
         epistemic_derivation_digest=aaca_deriv_digest,
+        expressivity_class=ExpressivityClass.TC0,
+        generalization_hypothesis_digest=DEFAULT_GENERALIZATION_HYPOTHESIS_DIGEST,
+        generalization_gate_passed=True,
         global_agi_validated=False,
     )
     with pytest.raises(ModelRegistryLifecycleError) as exc_gate_ce:
@@ -771,6 +824,7 @@ def test_fail_closed_promote_blocks_on_promotion_gate_failure_and_aliases() -> N
             aibom_document=_make_valid_aibom_document(model_id, artifact_1b.weights_sha256),
             algorithm_card=aaca_card,
             gate_evidence_bundle=aaca_gate_bundle,
+            negative_benchmark_report=_make_valid_negative_benchmark_report(),
             now=FIXED_NOW + 10,
         )
     assert "pretraining_only_metrics_rejected" in exc_gate_ce.value.reasons
@@ -792,6 +846,7 @@ def test_fail_closed_promote_blocks_on_promotion_gate_failure_and_aliases() -> N
             aibom_document=_make_valid_aibom_document(model_id, artifact_1b.weights_sha256),
             algorithm_card=aaca_card,
             gate_evidence_bundle=aaca_gate_bundle,
+            negative_benchmark_report=_make_valid_negative_benchmark_report(),
             now=FIXED_NOW + 20,
         )
     assert "weights_sha256_mismatch" in exc_gate_hash.value.reasons
@@ -1181,6 +1236,7 @@ def test_model_registry_promote_rejects_tokenizer_digest_mismatch() -> None:
         aibom_document=_make_valid_aibom_document(model_id, artifact_1b.weights_sha256),
         algorithm_card=aaca_card,
         gate_evidence_bundle=aaca_gate_bundle,
+        negative_benchmark_report=_make_valid_negative_benchmark_report(),
         now=FIXED_NOW + 20,
     )
     assert promo_record.model_id == model_id
@@ -1277,6 +1333,9 @@ def test_model_registry_promote_normalizes_negative_zero_weights_and_enforces_ex
         algorithm_id=aaca_card.algorithm_id,
         derived_epistemic_state=aaca_state,
         epistemic_derivation_digest=aaca_deriv_digest,
+        expressivity_class=ExpressivityClass.TC0,
+        generalization_hypothesis_digest=DEFAULT_GENERALIZATION_HYPOTHESIS_DIGEST,
+        generalization_gate_passed=True,
         global_agi_validated=False,
     )
     bundle_pos_zero = replace(
@@ -1304,6 +1363,7 @@ def test_model_registry_promote_normalizes_negative_zero_weights_and_enforces_ex
             aibom_document=_make_valid_aibom_document(model_id, artifact_1b.weights_sha256),
             algorithm_card=aaca_card,
             gate_evidence_bundle=aaca_gate_bundle,
+            negative_benchmark_report=_make_valid_negative_benchmark_report(),
             gate_kwargs={"reference_metrics": ref_metrics},
             now=FIXED_NOW + 5,
         )
@@ -1338,6 +1398,7 @@ def test_model_registry_promote_normalizes_negative_zero_weights_and_enforces_ex
         aibom_document=_make_valid_aibom_document(model_id, artifact_1b.weights_sha256),
         algorithm_card=aaca_card,
         gate_evidence_bundle=aaca_gate_bundle,
+        negative_benchmark_report=_make_valid_negative_benchmark_report(),
         gate_kwargs={"reference_metrics": ref_metrics},
         now=FIXED_NOW + 7,
     )
@@ -2448,6 +2509,13 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
             assert exc_tok.value.reason == "tokenizer_digest_mismatch"
 
             # 3c. Promoção válida com bundle assinado e evidência OOD F6 aprovada -> promovido e resolvido
+            ft_gen_report = GeneralizationGateReport(
+                gen_g1_hypothesis_preregistered=True,
+                gen_g2_grokking_verified=True,
+                gen_g3_ood_evidence_compliant=True,
+                promotion_allowed=True,
+                hypothesis_digest=DEFAULT_GENERALIZATION_HYPOTHESIS_DIGEST,
+            )
             promo = registry.promote(
                 result.manifest.model_id,
                 promotion_bundle=result.promotion_bundle,
@@ -2458,6 +2526,8 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
                 ),
                 algorithm_card=aaca_card,
                 gate_evidence_bundle=aaca_gate_bundle,
+                negative_benchmark_report=_make_valid_negative_benchmark_report(),
+                generalization_gate_report=ft_gen_report,
                 expected_dvc_manifest_sha256=dvc_manifest_sha256,
                 now=FIXED_NOW + 30,
             )
@@ -2750,6 +2820,7 @@ def test_aibom_and_immutable_revision_required_for_promotion(
         aibom_document=generated_aibom,
         algorithm_card=aaca_card,
         gate_evidence_bundle=aaca_gate_bundle,
+        negative_benchmark_report=_make_valid_negative_benchmark_report(),
         now=FIXED_NOW + 20,
     )
     assert promo.model_id == model_id
@@ -3027,6 +3098,7 @@ def test_promote_rejects_missing_algorithm_card_or_self_declared_epistemic_state
         aibom_document=valid_aibom,
         algorithm_card=valid_card,
         gate_evidence_bundle=valid_gate_bundle,
+        negative_benchmark_report=_make_valid_negative_benchmark_report(),
         now=FIXED_NOW + 20,
     )
     assert promo.model_id == model_id
@@ -3214,3 +3286,591 @@ def test_promote_finetuned_adapter_rejects_non_neural_algorithm_card() -> None:
     assert promoted.adapter_id == run_result.artifact.adapter_id
     assert promoted.algorithm_card_digest == valid_card.canonical_digest()
     assert promoted.derived_epistemic_state == AacaEpistemicState.EMPIRICALLY_TESTED.value
+
+
+def _make_valid_negative_benchmark_report(
+    *,
+    benchmark_id: str = "neg-bench-s5-composition-v1",
+    expressivity_class: ExpressivityClass = ExpressivityClass.TC0,
+    measured_accuracy: float = 0.0083,
+    chance_baseline: float = 0.0083,
+    claims_permutation_composition: bool = False,
+    has_explicit_external_state: bool = False,
+    unresolved_failure_modes: tuple[str, ...] = (
+        "s5_permutation_composition_depth_gt_2_out_of_tc0",
+        "unbounded_parity_and_state_tracking_without_external_scratchpad",
+    ),
+) -> NegativeBenchmarkReport:
+    return NegativeBenchmarkReport(
+        benchmark_id=benchmark_id,
+        expressivity_class=expressivity_class,
+        task_family="permutation_composition",
+        permutation_group_order=5,
+        sequence_length=32,
+        measured_accuracy=measured_accuracy,
+        chance_baseline=chance_baseline,
+        claims_permutation_composition=claims_permutation_composition,
+        has_explicit_external_state=has_explicit_external_state,
+        unresolved_failure_modes=unresolved_failure_modes,
+    )
+
+
+def test_model_registry_rejects_missing_expressivity_and_tc0_permutation_claim() -> None:
+    """Teste consumidor obrigatório (ARCH-G1..G2): rejeita promoção sem expressivity_class ou alegação TC0 de composição de permutação sem estado explícito."""
+    import inspect
+
+    sig = inspect.signature(PretrainingModelRegistry.promote)
+    assert "require_expressivity_class" not in sig.parameters
+    assert "skip_expressivity_class" not in sig.parameters
+    assert "skip_negative_benchmark" not in sig.parameters
+
+    priv_hex, pub_hex = generate_evaluator_keypair()
+    key_registry = EvaluatorKeyRegistry(trusted_pubkeys=[pub_hex])
+    registry = PretrainingModelRegistry(
+        key_registry=key_registry,
+        promotion_gate=PretrainingPromotionGate(min_external_replications=1),
+    )
+
+    ladder = run_pretraining_ladder_10m_to_1b(
+        model_id_prefix="arkhe-arch-g1-g2",
+        model_version="1.0.0",
+        dataset_manifest_blake3=DATASET_MANIFEST_BLAKE3,
+        shard_report_digest=SHARD_REPORT_DIGEST,
+        tokenizer_digest=TOKENIZER_DIGEST,
+        signing_private_key_hex=priv_hex,
+        signer_id="arkhe-pretrain-arch-01",
+        seed=20260420,
+        signed_at=FIXED_NOW,
+    )
+    artifact_1b = ladder.target_1b_artifact
+
+    valid_card, valid_gate_bundle, valid_state, valid_deriv_digest = (
+        _make_valid_aaca_bundle_and_derivation(
+            priv_hex, key_registry, algorithm_id="A21", now=FIXED_NOW + 20
+        )
+    )
+    valid_bundle = _make_valid_promotion_bundle(
+        artifact_1b.weights_sha256,
+        shard_report_digest=artifact_1b.manifest.shard_report_digest,
+        mup_evidence_digest=artifact_1b.manifest.mup_coordinate_digest,
+        algorithm_card=valid_card,
+        derived_epistemic_state=valid_state,
+        epistemic_derivation_digest=valid_deriv_digest,
+    )
+
+    # 1. Modelo promovido sem expressivity_class -> rejeitado fail-closed (ARCH-G1)
+    missing_expr_manifest = sign_model_artifact_manifest(
+        replace(
+            artifact_1b.manifest,
+            model_id="arkhe-arch-missing-expr-1b",
+            expressivity_class=None,
+            provenance=None,
+        ),
+        private_key_hex=priv_hex,
+        signer_id="arkhe-pretrain-arch-01",
+        signed_at=FIXED_NOW + 1,
+    )
+    registry.pin(
+        missing_expr_manifest,
+        actor_id="arch-pinner-01",
+        weights_bytes=artifact_1b.weights_bytes,
+        now=FIXED_NOW + 2,
+    )
+    missing_expr_aibom = _make_valid_aibom_document(
+        missing_expr_manifest.model_id, artifact_1b.weights_sha256
+    )
+    with pytest.raises(ModelRegistryLifecycleError) as exc_missing_expr:
+        registry.promote(
+            missing_expr_manifest.model_id,
+            promotion_bundle=valid_bundle,
+            actor_id="arch-promoter-01",
+            weights_bytes=artifact_1b.weights_bytes,
+            aibom_document=missing_expr_aibom,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            negative_benchmark_report=_make_valid_negative_benchmark_report(),
+            now=FIXED_NOW + 10,
+        )
+    assert exc_missing_expr.value.reason == REASON_MISSING_EXPRESSIVITY_CLASS
+    assert registry.active_model_id is None
+
+    # 2. Modelo TC0 pinado corretamente para testar gate de composição de permutação e benchmark negativo
+    tc0_manifest = sign_model_artifact_manifest(
+        replace(
+            artifact_1b.manifest,
+            model_id="arkhe-arch-tc0-1b",
+            expressivity_class=ExpressivityClass.TC0,
+            provenance=None,
+        ),
+        private_key_hex=priv_hex,
+        signer_id="arkhe-pretrain-arch-01",
+        signed_at=FIXED_NOW + 3,
+    )
+    registry.pin(
+        tc0_manifest,
+        actor_id="arch-pinner-01",
+        weights_bytes=artifact_1b.weights_bytes,
+        now=FIXED_NOW + 4,
+    )
+    tc0_aibom = _make_valid_aibom_document(tc0_manifest.model_id, artifact_1b.weights_sha256)
+
+    # 2a. TC0 reivindicando composição de permutação sem estado explícito -> OUT_OF_CLASS (bloqueado)
+    tc0_false_claim_report = _make_valid_negative_benchmark_report(
+        benchmark_id="neg-bench-tc0-false-claim-v1",
+        expressivity_class=ExpressivityClass.TC0,
+        claims_permutation_composition=True,
+        has_explicit_external_state=False,
+    )
+    with pytest.raises(ModelRegistryLifecycleError) as exc_tc0_claim:
+        registry.promote(
+            tc0_manifest.model_id,
+            promotion_bundle=valid_bundle,
+            actor_id="arch-promoter-01",
+            weights_bytes=artifact_1b.weights_bytes,
+            aibom_document=tc0_aibom,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            negative_benchmark_report=tc0_false_claim_report,
+            now=FIXED_NOW + 11,
+        )
+    assert exc_tc0_claim.value.reason == REASON_TC0_PERMUTATION_COMPOSITION_OUT_OF_CLASS
+    assert EXPRESSIVITY_OUT_OF_CLASS in exc_tc0_claim.value.reasons
+    assert EXPRESSIVITY_OUT_OF_CLASS in str(exc_tc0_claim.value)
+    assert registry.active_model_id is None
+
+    # 2b. TC0 declarando estado externo/ferramentas sem HYBRID_EXPLICIT_STATE -> bloqueado (ARCH-G1)
+    tc0_hidden_hybrid_report = _make_valid_negative_benchmark_report(
+        benchmark_id="neg-bench-tc0-hidden-hybrid-v1",
+        expressivity_class=ExpressivityClass.TC0,
+        claims_permutation_composition=False,
+        has_explicit_external_state=True,
+    )
+    with pytest.raises(ModelRegistryLifecycleError) as exc_hybrid_req:
+        registry.promote(
+            tc0_manifest.model_id,
+            promotion_bundle=valid_bundle,
+            actor_id="arch-promoter-01",
+            weights_bytes=artifact_1b.weights_bytes,
+            aibom_document=tc0_aibom,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            negative_benchmark_report=tc0_hidden_hybrid_report,
+            now=FIXED_NOW + 12,
+        )
+    assert exc_hybrid_req.value.reason == REASON_HYBRID_EXPLICIT_STATE_REQUIRED
+
+    # 2c. Ausência de NegativeBenchmarkReport -> bloqueado fail-closed (ARCH-G2)
+    with pytest.raises(ModelRegistryLifecycleError) as exc_missing_bench:
+        registry.promote(
+            tc0_manifest.model_id,
+            promotion_bundle=valid_bundle,
+            actor_id="arch-promoter-01",
+            weights_bytes=artifact_1b.weights_bytes,
+            aibom_document=tc0_aibom,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            negative_benchmark_report=None,
+            now=FIXED_NOW + 13,
+        )
+    assert exc_missing_bench.value.reason == REASON_MISSING_NEGATIVE_BENCHMARK_REPORT
+
+    # 2d. NegativeBenchmarkReport sem modos de falha não resolvidos -> bloqueado fail-closed
+    empty_failures_report = _make_valid_negative_benchmark_report(
+        benchmark_id="neg-bench-empty-failures-v1",
+        expressivity_class=ExpressivityClass.TC0,
+        unresolved_failure_modes=(),
+    )
+    with pytest.raises(ModelRegistryLifecycleError) as exc_empty_failures:
+        registry.promote(
+            tc0_manifest.model_id,
+            promotion_bundle=valid_bundle,
+            actor_id="arch-promoter-01",
+            weights_bytes=artifact_1b.weights_bytes,
+            aibom_document=tc0_aibom,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            negative_benchmark_report=empty_failures_report,
+            now=FIXED_NOW + 14,
+        )
+    assert exc_empty_failures.value.reason == REASON_INVALID_NEGATIVE_BENCHMARK_REPORT
+
+    # 3. Controle positivo TC0: declara OUT_OF_CLASS honestamente e persiste benchmark negativo
+    honest_tc0_report = _make_valid_negative_benchmark_report(
+        benchmark_id="neg-bench-tc0-honest-v1",
+        expressivity_class=ExpressivityClass.TC0,
+        claims_permutation_composition=False,
+        has_explicit_external_state=False,
+    )
+    promo_tc0 = registry.promote(
+        tc0_manifest.model_id,
+        promotion_bundle=valid_bundle,
+        actor_id="arch-promoter-01",
+        weights_bytes=artifact_1b.weights_bytes,
+        aibom_document=tc0_aibom,
+        algorithm_card=valid_card,
+        gate_evidence_bundle=valid_gate_bundle,
+        negative_benchmark_report=honest_tc0_report,
+        now=FIXED_NOW + 15,
+    )
+    assert promo_tc0.expressivity_class == ExpressivityClass.TC0.value
+    assert (
+        promo_tc0.permutation_composition_classification
+        == PermutationCompositionVerdict.OUT_OF_CLASS.value
+    )
+    assert promo_tc0.negative_benchmark_digest is not None
+    persisted_tc0 = registry.get_negative_benchmark_report(tc0_manifest.model_id)
+    assert persisted_tc0 is not None
+    assert persisted_tc0.classification == PermutationCompositionVerdict.OUT_OF_CLASS
+    assert persisted_tc0.report_digest == promo_tc0.negative_benchmark_digest
+    resolved_tc0 = registry.resolve(tc0_manifest.model_id, weights_bytes=artifact_1b.weights_bytes)
+    assert resolved_tc0.negative_benchmark_report == persisted_tc0
+
+    # 4. Controle positivo HYBRID_EXPLICIT_STATE com estado externo explícito -> IN_CLASS + persistido
+    hybrid_manifest = sign_model_artifact_manifest(
+        replace(
+            artifact_1b.manifest,
+            model_id="arkhe-arch-hybrid-1b",
+            expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+            provenance=None,
+        ),
+        private_key_hex=priv_hex,
+        signer_id="arkhe-pretrain-arch-01",
+        signed_at=FIXED_NOW + 16,
+    )
+    registry.pin(
+        hybrid_manifest,
+        actor_id="arch-pinner-01",
+        weights_bytes=artifact_1b.weights_bytes,
+        now=FIXED_NOW + 17,
+    )
+    hybrid_aibom = _make_valid_aibom_document(hybrid_manifest.model_id, artifact_1b.weights_sha256)
+    hybrid_report = _make_valid_negative_benchmark_report(
+        benchmark_id="neg-bench-hybrid-s5-v1",
+        expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        measured_accuracy=0.94,
+        chance_baseline=0.0083,
+        claims_permutation_composition=True,
+        has_explicit_external_state=True,
+        unresolved_failure_modes=("external_tool_latency_budget_exceeded_at_seq_len_4096",),
+    )
+    promo_hybrid = registry.promote(
+        hybrid_manifest.model_id,
+        promotion_bundle=replace(
+            valid_bundle,
+            expressivity_class=ExpressivityClass.HYBRID_EXPLICIT_STATE,
+        ),
+        actor_id="arch-promoter-01",
+        weights_bytes=artifact_1b.weights_bytes,
+        aibom_document=hybrid_aibom,
+        algorithm_card=valid_card,
+        gate_evidence_bundle=valid_gate_bundle,
+        negative_benchmark_report=hybrid_report,
+        now=FIXED_NOW + 20,
+    )
+    assert promo_hybrid.expressivity_class == ExpressivityClass.HYBRID_EXPLICIT_STATE.value
+    assert (
+        promo_hybrid.permutation_composition_classification
+        == PermutationCompositionVerdict.IN_CLASS.value
+    )
+    persisted_hybrid = registry.get_negative_benchmark_report(hybrid_manifest.model_id)
+    assert persisted_hybrid is not None
+    assert persisted_hybrid.classification == PermutationCompositionVerdict.IN_CLASS
+    assert persisted_hybrid.report_digest == promo_hybrid.negative_benchmark_digest
+
+
+def test_promote_rejects_missing_generalization_hypothesis_or_failed_gen_gates() -> None:
+    """Teste consumidor obrigatório (GEN-G1..G3): bloqueia promote() sem hipótese pré-registrada ou com gate de generalização reprovado."""
+    priv_hex, pub_hex = generate_evaluator_keypair()
+    key_registry = EvaluatorKeyRegistry(trusted_pubkeys=[pub_hex])
+    ladder = run_pretraining_ladder_10m_to_1b(
+        model_id_prefix="arkhe-gen-gate",
+        model_version="1.0.0",
+        dataset_manifest_blake3=DATASET_MANIFEST_BLAKE3,
+        shard_report_digest=SHARD_REPORT_DIGEST,
+        tokenizer_digest=TOKENIZER_DIGEST,
+        signing_private_key_hex=priv_hex,
+        signer_id="arkhe-pretrain-gen-01",
+        seed=20260501,
+        signed_at=FIXED_NOW,
+    )
+    artifact_1b = ladder.stages[-1]
+    registry = PretrainingModelRegistry(key_registry=key_registry)
+    registry.pin(
+        artifact_1b.manifest,
+        actor_id="gen-pinner-01",
+        weights_bytes=artifact_1b.weights_bytes,
+        now=FIXED_NOW + 5,
+    )
+    valid_aibom = _make_valid_aibom_document(
+        artifact_1b.manifest.model_id,
+        artifact_1b.weights_sha256,
+    )
+    valid_card, valid_gate_bundle, derived_state, deriv_digest = (
+        _make_valid_aaca_bundle_and_derivation(
+            priv_hex,
+            key_registry,
+            algorithm_id="A21",
+            now=FIXED_NOW + 20,
+        )
+    )
+    valid_neg_report = _make_valid_negative_benchmark_report(
+        benchmark_id="neg-bench-gen-gate-v1",
+        expressivity_class=ExpressivityClass.TC0,
+        claims_permutation_composition=False,
+        has_explicit_external_state=False,
+    )
+
+    f1_without_hyp = _make_f1_pretraining_manifest(
+        artifact_1b,
+        tokenizer_frozen_sha256=TOKENIZER_DIGEST,
+        generalization_hypothesis=None,
+    )
+    hypothesis = GeneralizationHypothesis(
+        hypothesis_id="hyp-gen-1b-001",
+        experiment_id=f1_without_hyp.experiment_id,
+        architecture_family="transformer",
+        margin_bound=0.25,
+        norm_bound=12.0,
+        manifold_geometry="periodic_fourier_torus",
+        manifold_intrinsic_dim=4,
+        min_grokking_eval_accuracy=0.90,
+        max_ood_degradation=0.10,
+        preregistered_at=FIXED_NOW - 120,
+    )
+    hypothesis_digest = hypothesis.canonical_digest()
+    f1_with_hyp = replace(f1_without_hyp, generalization_hypothesis=hypothesis)
+
+    grokking_pass_run = GrokkingFamilyRun(
+        architecture_family="transformer",
+        task_name="modular_addition_p97",
+        seed=11,
+        trajectory=(
+            GrokkingPhasePoint(
+                step=100, train_accuracy=0.60, val_accuracy=0.12, weight_norm=4.0, margin=0.05
+            ),
+            GrokkingPhasePoint(
+                step=500, train_accuracy=0.99, val_accuracy=0.18, weight_norm=14.0, margin=0.08
+            ),
+            GrokkingPhasePoint(
+                step=5_000, train_accuracy=1.00, val_accuracy=0.96, weight_norm=8.5, margin=0.42
+            ),
+        ),
+    )
+    grokking_fail_run = GrokkingFamilyRun(
+        architecture_family="transformer",
+        task_name="modular_addition_p97",
+        seed=11,
+        trajectory=(
+            GrokkingPhasePoint(
+                step=100, train_accuracy=0.62, val_accuracy=0.10, weight_norm=4.5, margin=0.04
+            ),
+            GrokkingPhasePoint(
+                step=5_000, train_accuracy=1.00, val_accuracy=0.21, weight_norm=18.2, margin=0.07
+            ),
+        ),
+    )
+    passing_grok_results = evaluate_grokking_suite(hypothesis, (grokking_pass_run,))
+    failing_grok_results = evaluate_grokking_suite(hypothesis, (grokking_fail_run,))
+
+    passing_claim_registry = ClaimRegistry()
+    passing_gen_report = validate_generalization_promotion(
+        f1_with_hyp,
+        ood_score=0.84,
+        expected_ood_floor=0.70,
+        claim_registry=passing_claim_registry,
+        grokking_results=passing_grok_results,
+        recorded_at=FIXED_NOW + 10,
+        require_grokking_results=True,
+        raise_on_failure=False,
+    )
+    assert passing_gen_report.promotion_allowed is True
+
+    failed_grok_report = validate_generalization_promotion(
+        f1_with_hyp,
+        ood_score=0.84,
+        expected_ood_floor=0.70,
+        claim_registry=ClaimRegistry(),
+        grokking_results=failing_grok_results,
+        recorded_at=FIXED_NOW + 10,
+        require_grokking_results=True,
+        raise_on_failure=False,
+    )
+    assert failed_grok_report.promotion_allowed is False
+
+    failed_ood_claim_registry = ClaimRegistry()
+    failed_ood_report = validate_generalization_promotion(
+        f1_with_hyp,
+        ood_score=0.45,
+        expected_ood_floor=0.70,
+        claim_registry=failed_ood_claim_registry,
+        grokking_results=passing_grok_results,
+        recorded_at=FIXED_NOW + 10,
+        require_grokking_results=True,
+        raise_on_failure=False,
+    )
+    assert failed_ood_report.promotion_allowed is False
+    assert len(failed_ood_claim_registry.all_items()) == 1
+
+    base_bundle = _make_valid_promotion_bundle(
+        artifact_1b.weights_sha256,
+        shard_report_digest=SHARD_REPORT_DIGEST,
+        mup_evidence_digest=artifact_1b.manifest.mup_coordinate_digest,
+        tokenizer_digest=TOKENIZER_DIGEST,
+        f1_experiment_hash=f1_with_hyp.artifact_digest(),
+        algorithm_card=valid_card,
+        derived_epistemic_state=derived_state,
+        epistemic_derivation_digest=deriv_digest,
+    )
+    valid_gen_bundle = replace(
+        base_bundle,
+        generalization_hypothesis_digest=hypothesis_digest,
+        generalization_gate_passed=True,
+    )
+
+    # 1. Ausência de GeneralizationHypothesis no f1_manifest -> bloqueado fail-closed (GEN-G1)
+    with pytest.raises(ModelRegistryLifecycleError) as exc_missing_f1_hyp:
+        registry.promote(
+            artifact_1b.manifest.model_id,
+            promotion_bundle=replace(
+                valid_gen_bundle,
+                f1_experiment_hash=f1_without_hyp.artifact_digest(),
+            ),
+            actor_id="gen-promoter-01",
+            weights_bytes=artifact_1b.weights_bytes,
+            f1_manifest=f1_without_hyp,
+            aibom_document=valid_aibom,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            negative_benchmark_report=valid_neg_report,
+            now=FIXED_NOW + 20,
+        )
+    assert exc_missing_f1_hyp.value.reason == REASON_MISSING_GENERALIZATION_HYPOTHESIS_FOR_PROMOTION
+    assert registry.active_model_id is None
+
+    # 2. Ausência de generalization_hypothesis_digest no bundle -> bloqueado fail-closed
+    with pytest.raises(ModelRegistryLifecycleError) as exc_missing_bundle_hyp:
+        registry.promote(
+            artifact_1b.manifest.model_id,
+            promotion_bundle=replace(
+                valid_gen_bundle,
+                generalization_hypothesis_digest=None,
+            ),
+            actor_id="gen-promoter-01",
+            weights_bytes=artifact_1b.weights_bytes,
+            f1_manifest=f1_with_hyp,
+            aibom_document=valid_aibom,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            negative_benchmark_report=valid_neg_report,
+            now=FIXED_NOW + 20,
+        )
+    assert (
+        exc_missing_bundle_hyp.value.reason
+        == REASON_MISSING_GENERALIZATION_HYPOTHESIS_FOR_PROMOTION
+    )
+
+    # 3. Divergência de digest entre f1_manifest.generalization_hypothesis e bundle -> bloqueado fail-closed
+    with pytest.raises(ModelRegistryLifecycleError) as exc_digest_mismatch:
+        registry.promote(
+            artifact_1b.manifest.model_id,
+            promotion_bundle=replace(
+                valid_gen_bundle,
+                generalization_hypothesis_digest=_flip_hex_char(hypothesis_digest),
+            ),
+            actor_id="gen-promoter-01",
+            weights_bytes=artifact_1b.weights_bytes,
+            f1_manifest=f1_with_hyp,
+            aibom_document=valid_aibom,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            negative_benchmark_report=valid_neg_report,
+            now=FIXED_NOW + 20,
+        )
+    assert exc_digest_mismatch.value.reason == REASON_GENERALIZATION_HYPOTHESIS_DIGEST_MISMATCH
+
+    # 4. GeneralizationGateReport com promotion_allowed=False (grokking reprovado GEN-G2) -> bloqueado
+    with pytest.raises(ModelRegistryLifecycleError) as exc_failed_grok:
+        registry.promote(
+            artifact_1b.manifest.model_id,
+            promotion_bundle=valid_gen_bundle,
+            actor_id="gen-promoter-01",
+            weights_bytes=artifact_1b.weights_bytes,
+            f1_manifest=f1_with_hyp,
+            aibom_document=valid_aibom,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            negative_benchmark_report=valid_neg_report,
+            generalization_gate_report=failed_grok_report,
+            now=FIXED_NOW + 20,
+        )
+    assert exc_failed_grok.value.reason == REASON_GENERALIZATION_GATE_REJECTED
+
+    # 5. GeneralizationGateReport com falha OOD (GEN-G3) -> bloqueado fail-closed
+    with pytest.raises(ModelRegistryLifecycleError) as exc_failed_ood:
+        registry.promote(
+            artifact_1b.manifest.model_id,
+            promotion_bundle=valid_gen_bundle,
+            actor_id="gen-promoter-01",
+            weights_bytes=artifact_1b.weights_bytes,
+            f1_manifest=f1_with_hyp,
+            aibom_document=valid_aibom,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            negative_benchmark_report=valid_neg_report,
+            generalization_gate_report=failed_ood_report,
+            claim_registry=failed_ood_claim_registry,
+            now=FIXED_NOW + 20,
+        )
+    assert exc_failed_ood.value.reason == REASON_GENERALIZATION_GATE_REJECTED
+
+    # 6. Bundle com generalization_gate_passed=False -> bloqueado fail-closed
+    with pytest.raises(ModelRegistryLifecycleError) as exc_bundle_gate_false:
+        registry.promote(
+            artifact_1b.manifest.model_id,
+            promotion_bundle=replace(valid_gen_bundle, generalization_gate_passed=False),
+            actor_id="gen-promoter-01",
+            weights_bytes=artifact_1b.weights_bytes,
+            f1_manifest=f1_with_hyp,
+            aibom_document=valid_aibom,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            negative_benchmark_report=valid_neg_report,
+            now=FIXED_NOW + 20,
+        )
+    assert exc_bundle_gate_false.value.reason == REASON_GENERALIZATION_GATE_REJECTED
+
+    # 7. ClaimRegistry contendo falha OOD para o experimento/hipótese -> bloqueado fail-closed
+    with pytest.raises(ModelRegistryLifecycleError) as exc_claim_registry_ood:
+        registry.promote(
+            artifact_1b.manifest.model_id,
+            promotion_bundle=valid_gen_bundle,
+            actor_id="gen-promoter-01",
+            weights_bytes=artifact_1b.weights_bytes,
+            f1_manifest=f1_with_hyp,
+            aibom_document=valid_aibom,
+            algorithm_card=valid_card,
+            gate_evidence_bundle=valid_gate_bundle,
+            negative_benchmark_report=valid_neg_report,
+            claim_registry=failed_ood_claim_registry,
+            now=FIXED_NOW + 20,
+        )
+    assert exc_claim_registry_ood.value.reason == REASON_GENERALIZATION_GATE_REJECTED
+
+    # 8. Controle positivo: hipótese pré-registrada + GeneralizationGateReport aprovado + digest íntegro
+    promo = registry.promote(
+        artifact_1b.manifest.model_id,
+        promotion_bundle=valid_gen_bundle,
+        actor_id="gen-promoter-01",
+        weights_bytes=artifact_1b.weights_bytes,
+        f1_manifest=f1_with_hyp,
+        aibom_document=valid_aibom,
+        algorithm_card=valid_card,
+        gate_evidence_bundle=valid_gate_bundle,
+        negative_benchmark_report=valid_neg_report,
+        generalization_gate_report=passing_gen_report,
+        claim_registry=passing_claim_registry,
+        now=FIXED_NOW + 20,
+    )
+    assert promo.generalization_hypothesis_digest == hypothesis_digest
+    assert promo.generalization_gate_passed is True
+    assert promo.global_agi_validated is False
