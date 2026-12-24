@@ -500,6 +500,7 @@ async fn bounded_parallel_crl_fetching_respects_semaphore_and_preserves_btreeset
     let fetcher = HttpRevocationFetcher::new(Duration::from_secs(5), true)
         .unwrap()
         .with_allow_loopback_for_tests(true)
+        .with_allowed_revocation_hosts(["127.0.0.1"])
         .with_max_concurrent_fetches(2);
 
     let started = Instant::now();
@@ -1380,6 +1381,7 @@ async fn parallel_revocation_fetcher_rejects_ssrf_redirect_and_oversized_body() 
     let fetcher = HttpRevocationFetcher::new(Duration::from_secs(5), true)
         .unwrap()
         .with_allow_loopback_for_tests(true)
+        .with_allowed_revocation_hosts(["127.0.0.1"])
         .with_max_concurrent_fetches(2);
     assert!(
         fetcher.fetch_for_cms_token(&token_302).await.is_err(),
