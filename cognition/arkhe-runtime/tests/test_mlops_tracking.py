@@ -1638,6 +1638,15 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
             "unbounded_parity_and_state_tracking_without_external_scratchpad",
         ),
     )
+    from arkhe_runtime.experiment_contract import GeneralizationGateReport
+
+    valid_gen_report = GeneralizationGateReport(
+        gen_g1_hypothesis_preregistered=True,
+        gen_g2_grokking_verified=True,
+        gen_g3_ood_evidence_compliant=True,
+        promotion_allowed=True,
+        hypothesis_digest=_hex64("c"),
+    )
     promo = registry.promote(
         result.manifest.model_id,
         promotion_bundle=result.promotion_bundle,
@@ -1647,6 +1656,7 @@ def test_ray_finetuning_pipeline_logs_mlflow_and_gates_model_registry(
         algorithm_card=aaca_card,
         gate_evidence_bundle=aaca_gate_bundle,
         negative_benchmark_report=valid_negative_benchmark,
+        generalization_gate_report=valid_gen_report,
         expected_dvc_manifest_sha256=expected_dvc_manifest,
         now=RECORDED_AT + 20,
     )

@@ -1794,6 +1794,8 @@ def test_operational_governance_enforces_isoflop_fitter_forecast_and_measures_pr
         derived_epistemic_state="EMPIRICALLY_TESTED",
         epistemic_derivation_digest=_hex64("1"),
         expressivity_class="TC0",
+        generalization_hypothesis_digest=_hex64("2"),
+        generalization_gate_passed=True,
         external_replication_count=1,
         evidence_metrics={"transfer_ood": 0.86, "long_horizon": 0.84},
         global_agi_validated=False,
