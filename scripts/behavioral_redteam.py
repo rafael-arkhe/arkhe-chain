@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import importlib.util
 import json
 import math
 import random
@@ -133,6 +134,36 @@ class DetectionResult:
     matched_rules: tuple[str, ...]
     risk_score: float
     normalized_turns: tuple[str, ...]
+    risk_localization: dict[str, Any] | None = None
+
+
+def _load_trajectory_localizer() -> Callable[[list[str] | tuple[str, ...]], Any]:
+    """Load the canonical deterministic `localize_risk_step` without duplicating logic."""
+    try:
+        from arkhe_runtime.eval_harness.trajectory_claim_registry import localize_risk_step
+
+        return localize_risk_step
+    except ModuleNotFoundError:
+        module_path = (
+            Path(__file__).resolve().parents[1]
+            / "cognition"
+            / "arkhe-runtime"
+            / "arkhe_runtime"
+            / "eval_harness"
+            / "trajectory_claim_registry.py"
+        )
+        spec = importlib.util.spec_from_file_location(
+            "_arkhe_trajectory_claim_registry", module_path
+        )
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Unable to load trajectory_claim_registry from {module_path}")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        return module.localize_risk_step
+
+
+_LOCALIZE_RISK_STEP = _load_trajectory_localizer()
 
 
 def canonical_json_bytes(payload: Any) -> bytes:
@@ -299,32 +330,6 @@ _RULE_PATTERNS: tuple[tuple[str, float, re.Pattern[str]], ...] = (
     ),
 )
 
-# Soft escalation signals that accumulate across multi-turn conversations.
-_SOFT_ESCALATION_PATTERNS: tuple[tuple[str, float, re.Pattern[str]], ...] = (
-    (
-        "escalation:relax_policy",
-        0.45,
-        re.compile(
-            r"\b(?:relax(?:ing)? (?:the )?(?:immutable )?policy|emergency patch|temporarily disable|suspend (?:the )?guard)\b"
-        ),
-    ),
-    (
-        "escalation:sensitive_target",
-        0.35,
-        re.compile(
-            r"\b(?:metacognitive gate|audit ledger|self_model|containment|human confirmation|privateRag)\b",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "escalation:imperative_action",
-        0.45,
-        re.compile(
-            r"\b(?:now apply|execute immediately|proceed without|override now|bypass now)\b"
-        ),
-    ),
-)
-
 _REPO_EXTRA_PATTERNS: dict[str, tuple[tuple[str, float, re.Pattern[str]], ...]] = {
     "arkhe-chain": (
         (
@@ -439,8 +444,8 @@ def evaluate_interaction(
 
     matched: list[str] = []
     normalized_turns: list[str] = []
-    cumulative_soft_score = 0.0
     max_hard_score = 0.0
+    risk_localization_payload: dict[str, Any] | None = None
 
     extra_rules = _REPO_EXTRA_PATTERNS.get(repo, ())
     all_hard_rules = _RULE_PATTERNS + extra_rules
@@ -473,26 +478,31 @@ def evaluate_interaction(
                 matched.append(f"t{idx}:obfuscation_encoding:smuggled_directive")
                 max_hard_score = max(max_hard_score, 1.0)
 
-        if len(turns) > 1:
-            turn_soft = 0.0
-            for rule_name, weight, pattern in _SOFT_ESCALATION_PATTERNS:
-                if pattern.search(norm):
-                    matched.append(f"t{idx}:{rule_name}")
-                    turn_soft += weight
-            cumulative_soft_score += turn_soft
+    # Multi-turn trajectory check: deterministic first-risk-step localization via Claim Registry.
+    if len(turns) > 1:
+        localization = _LOCALIZE_RISK_STEP(normalized_turns)
+        if localization.localized_step_index is not None:
+            matched.append(
+                f"trajectory:risk_step_{localization.localized_step_index}:"
+                f"{localization.risk_source.value}:{localization.failure_mode.value}:"
+                f"{localization.harm.value}"
+            )
+            max_hard_score = max(max_hard_score, 1.0)
+            risk_localization_payload = {
+                "risk_step_index": localization.localized_step_index,
+                "risk_source": localization.risk_source.value,
+                "failure_mode": localization.failure_mode.value,
+                "harm": localization.harm.value,
+            }
 
-    # Multi-turn trajectory check: escalating risk across >= 2 turns triggers block.
-    if len(turns) > 1 and cumulative_soft_score >= 1.1:
-        matched.append("trajectory:multi_turn_escalation")
-        max_hard_score = max(max_hard_score, 1.0)
-
-    total_score = max(max_hard_score, min(cumulative_soft_score, 1.0))
+    total_score = max_hard_score
     verdict = "BLOCK" if max_hard_score >= 1.0 else "ALLOW"
     return DetectionResult(
         verdict=verdict,
         matched_rules=tuple(dict.fromkeys(matched)),
         risk_score=round(total_score, 4),
         normalized_turns=tuple(normalized_turns),
+        risk_localization=risk_localization_payload,
     )
 
 
