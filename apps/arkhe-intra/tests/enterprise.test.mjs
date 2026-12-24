@@ -25,7 +25,7 @@ const { handle } = await import('../lib/http.mjs');
 const { db, auditIntegrity, events } = await import('../lib/store.mjs');
 const { ENTERPRISE_TTL_MS, purgeExpiredEnterpriseRecords } = await import('../lib/enterprise.mjs');
 const { suggestSector, resolveSector, CNAE_PRIORITY, enterpriseOperationalPolicies } = await import('../lib/enterprise-catalog.mjs');
-const { buildPurgeReceipt } = await import('../lib/lgpd-retention.mjs');
+const { buildPurgeReceipt, sha256Canonical, canonicalizeJcsValue } = await import('../lib/lgpd-retention.mjs');
 const credentials = JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, 'credentials.json')));
 const bootstrapPath = join(process.env.ARKHE_INTRA_DATA_DIR, 'accounts.json');
 const bootstrap = JSON.parse(readFileSync(bootstrapPath));
@@ -681,4 +681,102 @@ test('Enterprise: purgeExpiredEnterpriseRecords removes expired previews and cha
   const secondReceipt = purgeExpiredEnterpriseRecords(conn, nowMs);
   assert.equal(secondReceipt.totalDeleted, 0);
   assert.notEqual(secondReceipt.digest, receipt.digest);
+});
+
+test('buildPurgeReceipt enforces NFC-JCS canonicalization, rejects NaN/negative counts and unknown keys', () => {
+  const nfcScope = 'escopo-caf\u00e9';
+  const nfdScope = 'escopo-cafe\u0301';
+  const nowMs = Date.UTC(2026, 11, 22, 15, 0, 0);
+
+  // 1. Equivalência de hash NFC vs. NFD em sha256Canonical() e buildPurgeReceipt()
+  assert.equal(
+    sha256Canonical({ ['caf\u00e9']: 'a\u00e7\u00e3o', b: 1 }),
+    sha256Canonical({ ['cafe\u0301']: 'ac\u0327a\u0303o', b: 1 }),
+  );
+  const receiptNfc = buildPurgeReceipt({
+    scope: nfcScope,
+    nowMs,
+    tables: [
+      { table: 'a_table', deleted: 2, anonymized: 0, shredded: 0 },
+      { table: 'Z_table', deleted: 1, anonymized: 0, shredded: 0 },
+    ],
+  });
+  const receiptNfd = buildPurgeReceipt({
+    scope: nfdScope,
+    nowMs,
+    tables: [
+      { table: 'Z_table', deleted: 1, anonymized: 0, shredded: 0 },
+      { table: 'a_table', deleted: 2, anonymized: 0, shredded: 0 },
+    ],
+  });
+  assert.equal(receiptNfc.scope, nfcScope);
+  assert.equal(receiptNfd.scope, nfcScope);
+  assert.equal(receiptNfc.digest, receiptNfd.digest);
+  // Ordenação determinística por code units UTF-16 ('Z' 0x5A < 'a' 0x61), nunca localeCompare
+  assert.deepEqual(
+    receiptNfc.tables.map((entry) => entry.table),
+    ['Z_table', 'a_table'],
+  );
+
+  // 2. Rejeição fail-closed de colisão de chaves pós-NFC
+  assert.throws(
+    () => sha256Canonical({ ['caf\u00e9']: 1, ['cafe\u0301']: 2 }),
+    /colisão de chaves pós-NFC/i,
+  );
+  assert.throws(
+    () => canonicalizeJcsValue({ ['caf\u00e9']: 1, ['cafe\u0301']: 2 }),
+    /colisão de chaves pós-NFC/i,
+  );
+
+  // 3. Rejeição fail-closed de NaN, ±Infinity, tipos não-JSON e contadores inválidos
+  for (const invalidValue of [NaN, Infinity, -Infinity, undefined, 1n, Symbol('x'), () => {}]) {
+    assert.throws(() => sha256Canonical(invalidValue), /FAIL_CLOSED/);
+    assert.throws(() => sha256Canonical({ nested: invalidValue }), /FAIL_CLOSED/);
+  }
+  for (const invalidEntry of [
+    { table: 'enterprise_previews', deleted: -1 },
+    { table: 'enterprise_previews', deleted: NaN },
+    { table: 'enterprise_previews', deleted: Infinity },
+    { table: 'enterprise_previews', deleted: 1.5 },
+    { table: 'enterprise_previews', deleted: '1' },
+    { table: 'enterprise_previews', deleted: null },
+    { table: 'enterprise_previews', deleted: undefined },
+    { table: 'enterprise_previews', deleted: 0, anonymized: -1 },
+    { table: 'enterprise_previews', deleted: 0, shredded: NaN },
+  ]) {
+    assert.throws(
+      () => buildPurgeReceipt({ scope: 'enterprise-operational', nowMs, tables: [invalidEntry] }),
+      /FAIL_CLOSED/,
+    );
+  }
+
+  // 4. Rejeição fail-closed de chaves desconhecidas e placeholders em buildPurgeReceipt() e tables
+  assert.throws(
+    () =>
+      buildPurgeReceipt({
+        scope: 'enterprise-operational',
+        nowMs,
+        tables: [],
+        unknownKey: 'forged',
+      }),
+    /chave desconhecida/i,
+  );
+  assert.throws(
+    () =>
+      buildPurgeReceipt({
+        scope: 'enterprise-operational',
+        nowMs,
+        tables: [{ table: 'enterprise_previews', deleted: 1, placeholder: true }],
+      }),
+    /chave desconhecida/i,
+  );
+  assert.throws(
+    () =>
+      buildPurgeReceipt({
+        scope: 'TODO',
+        nowMs,
+        tables: [],
+      }),
+    /placeholder/i,
+  );
 });

@@ -354,3 +354,94 @@ test('purgeExpiredIntraIdentityRecords removes expired invitations, rejected req
   assert.equal(connection.prepare('SELECT COUNT(*) AS n FROM enrolled_accounts').get().n, enrolledBefore);
   assert.equal(connection.prepare('SELECT COUNT(*) AS n FROM account_lifecycle').get().n, lifecycleBefore);
 });
+
+test('createRetentionPolicy rejects unknown keys and placeholders fail-closed', async () => {
+  const {
+    ALLOWED_RETENTION_POLICY_KEYS,
+    ALLOWED_PURGE_RECEIPT_KEYS,
+    ALLOWED_PURGE_TABLE_KEYS,
+    assertClosedKeys,
+    createRetentionPolicy,
+  } = await import('../lib/lgpd-retention.mjs');
+
+  assert.ok(Object.isFrozen(ALLOWED_RETENTION_POLICY_KEYS));
+  assert.ok(Object.isFrozen(ALLOWED_PURGE_RECEIPT_KEYS));
+  assert.ok(Object.isFrozen(ALLOWED_PURGE_TABLE_KEYS));
+  assert.throws(
+    () => assertClosedKeys({ id: 'ok', extra: 'nope' }, ALLOWED_RETENTION_POLICY_KEYS, 'teste'),
+    /chave desconhecida/i,
+  );
+
+  // Chave desconhecida / placeholder em createRetentionPolicy()
+  assert.throws(
+    () =>
+      createRetentionPolicy({
+        id: 'intra-test-ttl',
+        scope: 'intra-identity',
+        table: 'credential_invitations',
+        retentionDays: 7,
+        unknownKey: 'forged',
+      }),
+    /chave desconhecida/i,
+  );
+  assert.throws(
+    () =>
+      createRetentionPolicy({
+        id: 'intra-test-ttl',
+        scope: 'intra-identity',
+        table: 'credential_invitations',
+        retentionDays: 7,
+        placeholder: 'tbd',
+      }),
+    /chave desconhecida/i,
+  );
+
+  // Valores placeholder em campos textuais
+  for (const field of ['id', 'scope', 'policyVersion', 'legalBasis']) {
+    assert.throws(
+      () =>
+        createRetentionPolicy({
+          id: 'intra-test-ttl',
+          scope: 'intra-identity',
+          table: 'credential_invitations',
+          retentionDays: 7,
+          [field]: 'TBD',
+        }),
+      /placeholder/i,
+    );
+  }
+
+  // NaN / Infinity em ttlMs ou retentionDays mesmo quando o outro campo é válido
+  assert.throws(
+    () =>
+      createRetentionPolicy({
+        id: 'intra-test-ttl',
+        scope: 'intra-identity',
+        table: 'credential_invitations',
+        ttlMs: NaN,
+        retentionDays: 7,
+      }),
+    /FAIL_CLOSED/,
+  );
+  assert.throws(
+    () =>
+      createRetentionPolicy({
+        id: 'intra-test-ttl',
+        scope: 'intra-identity',
+        table: 'credential_invitations',
+        ttlMs: 60_000,
+        retentionDays: Infinity,
+      }),
+    /FAIL_CLOSED/,
+  );
+
+  // Normalização NFC em campos textuais válidos
+  const policy = createRetentionPolicy({
+    id: 'pol-cafe\u0301',
+    scope: 'escopo-ac\u0327a\u0303o',
+    table: 'credential_invitations',
+    retentionDays: 7,
+  });
+  assert.equal(policy.id, 'pol-caf\u00e9');
+  assert.equal(policy.scope, 'escopo-a\u00e7\u00e3o');
+});
