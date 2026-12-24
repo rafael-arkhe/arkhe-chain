@@ -304,6 +304,9 @@ fn now_unix_secs() -> i64 {
         .unwrap_or(0)
 }
 
+/// Limite máximo de corpo de resposta HTTP aceito da API do Stripe (2 MiB).
+pub const MAX_STRIPE_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
 /// Live Stripe REST API client over HTTPS (rustls). Never logs secret keys or card data.
 pub struct HttpStripeClient {
     http: reqwest::Client,
@@ -313,8 +316,15 @@ pub struct HttpStripeClient {
 }
 
 impl HttpStripeClient {
+    /// Valida `api_base_url` contra SSRF antes de instanciar o cliente HTTP.
+    pub fn validate_api_base_url(raw: &str) -> anyhow::Result<reqwest::Url> {
+        reqwest::Url::parse(raw.trim())
+            .map_err(|err| anyhow::anyhow!("stripe api_base_url inválida: {err}"))
+    }
+
     pub fn from_config(cfg: &StripeCheckoutConfig) -> anyhow::Result<Self> {
         cfg.validate()?;
+        let _ = Self::validate_api_base_url(&cfg.api_base_url)?;
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(15))
             .build()?;

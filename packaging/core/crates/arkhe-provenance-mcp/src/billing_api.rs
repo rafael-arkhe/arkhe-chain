@@ -43,7 +43,7 @@ pub use crate::billing_stripe::{
     CachedSummaryResult, CreateCheckoutParams, HttpStripeClient, MeterEventSummaryBucket,
     MeterEventSummaryRequest, MeterEventSummaryResponse, StripeApiClient, StripeApiError,
     StripeCheckoutSession, StripeCustomer, StripeInvoiceRecord, StripePortalSession,
-    StripeSummaryCache,
+    StripeSummaryCache, MAX_STRIPE_RESPONSE_BYTES,
 };
 pub use arkhe_platform::LedgerMeterEvent;
 
@@ -1634,5 +1634,200 @@ mod tests {
                 call.endpoint
             );
         }
+    }
+
+    #[test]
+    fn http_stripe_client_rejects_ssrf_and_insecure_api_base_urls() {
+        use arkhe_platform::StripeCheckoutConfig;
+
+        let make_cfg = |api_base_url: &str| StripeCheckoutConfig {
+            api_base_url: api_base_url.to_string(),
+            secret_key: "sk_test_hardening".to_string(),
+            allowed_redirect_origins: vec!["https://app.arkhe.test".to_string()],
+            starter_price_id: "price_1ArkheStarterHard01".to_string(),
+            pro_price_id: "price_1ArkheProHard0001".to_string(),
+            enterprise_price_id: "price_1ArkheEntHard0001".to_string(),
+        };
+
+        let forbidden = [
+            "http://api.stripe.com",
+            "http://169.254.169.254/latest/meta-data",
+            "https://169.254.169.254",
+            "https://[::ffff:169.254.169.254]",
+            "https://[fe80::1]",
+            "https://10.0.0.1",
+            "https://172.16.0.1",
+            "https://192.168.1.10",
+            "https://100.64.0.1",
+            "https://0.0.0.0",
+            "https://[::]",
+            "https://metadata.google.internal",
+            "https://user:pass@api.stripe.com",
+            "https://api.stripe.com?foo=bar",
+            "ftp://api.stripe.com",
+        ];
+
+        for raw in forbidden {
+            assert!(
+                HttpStripeClient::from_config(&make_cfg(raw)).is_err(),
+                "HttpStripeClient::from_config deve rejeitar api_base_url insegura/SSRF: {raw}"
+            );
+        }
+
+        for allowed in ["https://api.stripe.com", "http://127.0.0.1:8080"] {
+            assert!(
+                HttpStripeClient::from_config(&make_cfg(allowed)).is_ok(),
+                "HttpStripeClient::from_config deve aceitar api_base_url válida: {allowed}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn http_stripe_client_blocks_http_redirects_with_policy_none() {
+        use arkhe_platform::StripeCheckoutConfig;
+        use axum::http::header::LOCATION;
+        use axum::routing::{get, post};
+        use axum::Router;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let secret_hits = Arc::new(AtomicUsize::new(0));
+        let hits_for_route = Arc::clone(&secret_hits);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let redirect_target = format!("http://{addr}/internal-secret");
+
+        let target_post = redirect_target.clone();
+        let target_get = redirect_target.clone();
+        let app = Router::new()
+            .route(
+                "/v1/customers",
+                post(move || {
+                    let loc = target_post.clone();
+                    async move { (StatusCode::FOUND, [(LOCATION, loc)]) }
+                }),
+            )
+            .route(
+                "/v1/invoices",
+                get(move || {
+                    let loc = target_get.clone();
+                    async move { (StatusCode::FOUND, [(LOCATION, loc)]) }
+                }),
+            )
+            .route(
+                "/internal-secret",
+                get(move || {
+                    let hits = Arc::clone(&hits_for_route);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({ "id": "cus_redirected", "data": [] }))
+                    }
+                }),
+            );
+
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let cfg = StripeCheckoutConfig {
+            api_base_url: format!("http://{addr}"),
+            secret_key: "sk_test_redirect".to_string(),
+            allowed_redirect_origins: vec!["https://app.arkhe.test".to_string()],
+            starter_price_id: "price_1ArkheStarterRed01".to_string(),
+            pro_price_id: "price_1ArkheProRed00001".to_string(),
+            enterprise_price_id: "price_1ArkheEntRed00001".to_string(),
+        };
+        let client = HttpStripeClient::from_config(&cfg).expect("build HttpStripeClient");
+
+        let post_err = client
+            .create_customer("tenant-redirect")
+            .await
+            .expect_err("POST /v1/customers não pode seguir redirect 302");
+        assert!(
+            post_err.to_string().contains("302"),
+            "erro esperado com status 302 em create_customer, obtido: {post_err}"
+        );
+
+        let get_err = client
+            .list_customer_invoices("cus_test", 10)
+            .await
+            .expect_err("GET /v1/invoices não pode seguir redirect 302");
+        assert_eq!(get_err.status_code, Some(302));
+        assert_eq!(
+            secret_hits.load(Ordering::SeqCst),
+            0,
+            "Policy::none() deve impedir qualquer requisição ao destino do redirect"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_stripe_client_rejects_responses_exceeding_2mib_cap() {
+        use arkhe_platform::StripeCheckoutConfig;
+        use axum::body::Body;
+        use axum::routing::{get, post};
+        use axum::Router;
+
+        let oversized_payload = format!(
+            "{{\"id\":\"cus_big\",\"pad\":\"{}\"}}",
+            "A".repeat(MAX_STRIPE_RESPONSE_BYTES + 1024)
+        );
+        let payload_post = oversized_payload.clone();
+        let payload_get = oversized_payload;
+
+        let app = Router::new()
+            .route(
+                "/v1/customers",
+                post(move || {
+                    let body = payload_post.clone();
+                    async move { (StatusCode::OK, body) }
+                }),
+            )
+            .route(
+                "/v1/invoices",
+                get(move || {
+                    let body = payload_get.clone();
+                    async move {
+                        let stream = futures_util::stream::iter(vec![
+                            Ok::<_, std::io::Error>(axum::body::Bytes::from(body)),
+                        ]);
+                        (StatusCode::OK, Body::from_stream(stream))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let cfg = StripeCheckoutConfig {
+            api_base_url: format!("http://{addr}"),
+            secret_key: "sk_test_oversized".to_string(),
+            allowed_redirect_origins: vec!["https://app.arkhe.test".to_string()],
+            starter_price_id: "price_1ArkheStarterBig01".to_string(),
+            pro_price_id: "price_1ArkheProBig00001".to_string(),
+            enterprise_price_id: "price_1ArkheEntBig00001".to_string(),
+        };
+        let client = HttpStripeClient::from_config(&cfg).expect("build HttpStripeClient");
+
+        let post_err = client
+            .create_customer("tenant-big")
+            .await
+            .expect_err("create_customer deve rejeitar resposta acima de 2 MiB");
+        assert!(
+            post_err.to_string().contains("2 MiB") || post_err.to_string().contains("limite"),
+            "erro esperado de limite de 2 MiB em create_customer, obtido: {post_err}"
+        );
+
+        let get_err = client
+            .list_customer_invoices("cus_big", 10)
+            .await
+            .expect_err("list_customer_invoices deve rejeitar resposta em stream acima de 2 MiB");
+        assert!(
+            get_err.message.contains("2 MiB") || get_err.message.contains("limite"),
+            "erro esperado de limite de 2 MiB em list_customer_invoices, obtido: {get_err}"
+        );
     }
 }
