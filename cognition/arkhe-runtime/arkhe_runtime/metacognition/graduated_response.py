@@ -476,7 +476,19 @@ class GraduatedResponse:
 
 @dataclass(frozen=True)
 class AuthorityToken:
-    """Per-capability authority token bound to epoch, TTL, scope, stage ceiling, and Ed25519 issuer."""
+    """Token de autoridade por capacidade vinculado a época, TTL, escopo, teto de estágio e emissor Ed25519.
+
+    Contrato normativo F0.1 (`UTF-8 -> NFC -> JCS`, RFC 8785):
+    - Os bytes assinados (`signing_bytes()`) devem ser serializados sob disciplina
+      canônica `UTF-8 -> NFC -> JCS` via `arkhe_runtime.experiment_contract.jcs_canonical_bytes()`,
+      garantindo invariância `NFC == NFD` em chaves e strings do payload;
+    - Tokens não-shadow (`shadow_only=False`) devem vincular criptograficamente no
+      payload assinado os digests SHA-256 canônicos da decisão aprovada do
+      `AgiToAsiTransitionGate` e da evidência `AACA` (Seam S4/S5):
+      `transition_preconditions_digest`, `go_no_go_snapshot_digest` e
+      `aaca_receipt_ref_digest`, verificados em modo fail-closed por
+      `verify(require_non_shadow=True)`.
+    """
 
     token_id: str
     subject_did: str
@@ -488,6 +500,9 @@ class AuthorityToken:
     signature_hex: str = ""
     issuer_pubkey_hex: str = ""
     shadow_only: bool = True
+    transition_preconditions_digest: str | None = None
+    go_no_go_snapshot_digest: str | None = None
+    aaca_receipt_ref_digest: str | None = None
 
     def signing_payload(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
