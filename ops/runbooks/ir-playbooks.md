@@ -317,7 +317,7 @@ Em Kubernetes, políticas de permissão (`NetworkPolicy`, `CiliumNetworkPolicy` 
 - **3. Coleta Forense:**
   1. Preserve contadores `/metrics`, logs de auditoria do `arkhe-ask`/`arkhe-rag` e trilha imutável `FS -> H5 + V1`, gerando bundle verificado via `ir_quarantine_forensics.py --verify-bundle`.
 - **4. Erradicação / Recuperação:**
-  1. Corrija papéis/claims mal configurados ou revogue credenciais comprometidas, confirme integridade dos filtros row-level e execute downgrade explícito `L3 -> L2 -> L0`.
+  1. Corrija papéis/claims mal configurados ou revogue credenciais comprometidas, confirme integridade dos filtros row-level e execute downgrade explícito `L3 -> L2 -> L1 -> L0`.
 - **5. Pós-Incidente:**
   1. Registre MTTD/MTTR na revisão *blameless* e valide regressões em `apps/arkhe-ask/tests/telemetry.rs` e `cognition/arkhe-rag/tests/adversarial.rs`.
 

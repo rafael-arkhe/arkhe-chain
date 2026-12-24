@@ -60,6 +60,19 @@ L5_TRACE_LEVEL_INVALID_CODE = "L5_TRACE_LEVEL_INVALID"
 L5_AUDIT_ANCHOR_MISSING_CODE = "L5_AUDIT_ANCHOR_MISSING"
 V1_H5_INTEGRITY_REQUIRED_CODE = "V1_H5_INTEGRITY_REQUIRED"
 V1_H5_INTEGRITY_CHECK_INVALID_CODE = "V1_H5_INTEGRITY_CHECK_INVALID"
+FORENSIC_NON_FINITE_NUMBER_CODE = "FORENSIC_NON_FINITE_NUMBER"
+FORENSIC_DUPLICATE_JSON_KEY_CODE = "FORENSIC_DUPLICATE_JSON_KEY"
+CANONICAL_JSON_PROFILE = "F0.1:UTF-8->NFC->RFC8785-JCS"
+
+
+class _NonFiniteJsonNumberError(ValueError):
+    """Erro fail-closed ao detectar constante numérica não finita (NaN/Infinity) em JSON."""
+
+
+class _DuplicateJsonKeyError(ValueError):
+    """Erro fail-closed ao detectar chave JSON duplicada em qualquer nível de objeto."""
+
+
 VALID_TRACE_LEVELS: frozenset[str] = frozenset({"L2", "L3", "L4", "L5"})
 TENANT_NON_L5_TRACE_LEVELS: frozenset[str] = frozenset({"L2", "L3"})
 V1_H5_INTEGRITY_TARGETS: tuple[str, ...] = ("V1", "H5")
