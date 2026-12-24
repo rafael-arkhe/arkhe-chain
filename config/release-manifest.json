@@ -8,7 +8,7 @@
     "algorithm": "sha256",
     "fail_closed": true,
     "artifact_count": 31,
-    "manifest_content_sha256": "13fcce09ccdf336d4ded7a4f4f97546f1f4f8f8f94012fa5706657884ed1e1ae"
+    "manifest_content_sha256": "782ac76761e95c5f7cc41184760e7c60fb83d89800bd45e9c02c00fd98b6bece"
   },
   "interfaces": [
     {
@@ -191,8 +191,8 @@
           "id": "core-onprem-compose",
           "path": "packaging/core/deploy/compose.yaml",
           "kind": "compose-recipe",
-          "sha256": "795f499950ee3e9372cefb2dc64981924993a6d28ff1feac12b5dc71f3605d9c",
-          "size_bytes": 1612
+          "sha256": "1bf937b3df1eb936a1915da83106d586845a720ff833997ec07994182a49f432",
+          "size_bytes": 1764
         },
         {
           "id": "core-onprem-dockerfile",
@@ -205,8 +205,8 @@
           "id": "federation-compose",
           "path": "deploy/federation/docker-compose.yml",
           "kind": "compose-recipe",
-          "sha256": "f650f04f5ef7aa0843a00ddfc8cc8aa7036e839b0451fcaa5f451723b9d30bb5",
-          "size_bytes": 8575
+          "sha256": "dcaf39ee2a9efd29f1726c2f8f19dacd0d524b4f1a96b56739f9182448493994",
+          "size_bytes": 8603
         },
         {
           "id": "federation-runtime-dockerfile",
