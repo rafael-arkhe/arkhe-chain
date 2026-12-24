@@ -12,7 +12,7 @@ execFileSync(process.execPath, [fileURLToPath(new URL('../scripts/setup.mjs', im
   stdio: 'pipe',
 });
 
-const { db, auditIntegrity } = await import('../lib/store.mjs');
+const { db, auditIntegrity, queryEvents } = await import('../lib/store.mjs');
 const { login } = await import('../lib/auth.mjs');
 const { handle } = await import('../lib/http.mjs');
 const { csvCell, sanitizeFilename } = await import('../lib/audit.mjs');
@@ -113,6 +113,7 @@ test('GET /api/audit supports filtering, facets, sorting, pagination, and nullab
   const actionRes = await apiCall('audit?action=request_changes', 'owner');
   const actionData = await actionRes.json();
   assert.equal(actionData.total, 2);
+  assert.equal(actionData.summary.totalEvents, 5);
   assert.equal(actionData.events.every(row => row.event.action === 'request_changes'), true);
 
   // Filter by actor
@@ -236,6 +237,31 @@ test('AUDIT_ACTION_LABELS covers request_changes and every static action emitted
       AUDIT_ACTION_LABELS[action],
       `Missing Portuguese label in AUDIT_ACTION_LABELS for emitted action: ${action}`,
     );
+  }
+});
+
+test('queryEvents skips duplicate SELECT COUNT(*) FROM events when unfiltered', () => {
+  const conn = db();
+  const originalPrepare = conn.prepare.bind(conn);
+  const countQueries = [];
+  conn.prepare = sql => {
+    if (/^\s*SELECT\s+COUNT\(\*\)\s+AS\s+count\s+FROM\s+events\b/i.test(sql)) {
+      countQueries.push(sql.trim());
+    }
+    return originalPrepare(sql);
+  };
+  try {
+    const unfiltered = queryEvents({}, { page: 1, pageSize: 2 });
+    assert.equal(unfiltered.summary.totalEvents, unfiltered.total);
+    assert.equal(countQueries.length, 1);
+
+    countQueries.length = 0;
+    const filtered = queryEvents({ action: 'request_changes' }, { page: 1, pageSize: 2 });
+    assert.equal(filtered.total, 2);
+    assert.equal(filtered.summary.totalEvents, unfiltered.total);
+    assert.equal(countQueries.length, 2);
+  } finally {
+    conn.prepare = originalPrepare;
   }
 });
 

@@ -481,7 +481,9 @@ export function queryEvents(filters = {}, pagination = {}) {
     .all()
     .map(row => row.action);
 
-  const totalEvents = connection.prepare('SELECT COUNT(*) AS count FROM events').get().count;
+  const totalEvents = where === ''
+    ? total
+    : connection.prepare('SELECT COUNT(*) AS count FROM events').get().count;
   const distinctDocuments = connection
     .prepare(`SELECT COUNT(DISTINCT json_extract(value, '$.documentId')) AS count FROM events WHERE json_extract(value, '$.documentId') IS NOT NULL AND instr(json_extract(value, '$.documentId'), ':') = 0`)
     .get().count;
