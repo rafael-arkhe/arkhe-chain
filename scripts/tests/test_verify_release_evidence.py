@@ -1945,6 +1945,7 @@ class TestVerifyReleaseEvidence(unittest.TestCase):
 
     def test_pol_g1_rejects_missing_dimension_or_unsegmented_concentration(self) -> None:
         import copy
+
         import release_governance_contract as rgc
 
         # 0. O JSON Schema Draft 2020-12 fechado deve existir e bloquear propriedades extras.
@@ -2090,18 +2091,18 @@ class TestVerifyReleaseEvidence(unittest.TestCase):
     def test_pol_g1_accepts_signed_regional_sector_concentration_bundle(self) -> None:
         import copy
         import unicodedata
+
         import release_governance_contract as rgc
 
         payload = self._make_pol_g1_payload()
         signed, pubkey_hex = self._sign_pol_g1_ed25519(payload)
 
-        res = ev.verify_evidence_bundle(
-            signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex}
-        )
+        res = ev.verify_evidence_bundle(signed, trusted_pubkeys={"acme-kms-key-01": pubkey_hex})
         self.assertTrue(res["ok"], msg=res["errors"])
         self.assertEqual(res["gate"], rgc.POL_G1_GATE_CODE)
+        self.assertEqual(res["gate_id"], rgc.GATE_ID_POL_G1)
         self.assertEqual(res["schema"], rgc.SCHEMA_POL_G1)
-        self.assertTrue(res["tcb_verified"])
+        self.assertTrue(res["trusted_base_manifest_verified"])
 
         # Canonicalização determinística UTF-8 -> NFC -> JCS preserva assinatura Ed25519 entre NFC e NFD.
         nfc_org = unicodedata.normalize("NFC", "Instituto de Concorrência e Regulação")
