@@ -18,10 +18,12 @@ from arkhe_rf.elt_contract import (
     REASON_REJECTED_LEAKAGE,
     ColumnContract,
     ELTContractError,
+    ParquetFeatureManifest,
     QualityInvariant,
     SplitContract,
     TabularFeatureExtractor,
     TabularFeatureSpec,
+    canonical_jcs_bytes,
     compute_file_sha256,
 )
 from arkhe_rf.elt_duckdb import DuckDBTabularFeatureExtractor
@@ -843,3 +845,75 @@ def test_quantum_pipeline_respects_group_and_temporal_split(
             groups=leaky_groups[perm],
             timestamps=ts_shuf,
         )
+
+
+def test_parquet_manifest_rejects_nan_and_normalizes_nfc_jcs() -> None:
+    """Falha se allow_nan=False, validação de stats ou NFC/JCS forem removidos de ParquetFeatureManifest."""
+    base_kwargs: dict[str, Any] = {
+        "schema_version": ELT_MANIFEST_SCHEMA_VERSION,
+        "backend": "duckdb",
+        "input_path": "/tmp/in.parquet",
+        "output_path": "/tmp/out.parquet",
+        "input_sha256": "a" * 64,
+        "output_sha256": "b" * 64,
+        "features_sha256": "c" * 64,
+        "row_count": 4,
+        "feature_columns": ("snr_db",),
+        "normalized_columns": ("norm_snr_db",),
+        "normalization": "zscore",
+    }
+
+    # 1) Valores não finitos (NaN, +Inf, -Inf) em stats devem falhar fechado na construção.
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ELTContractError, match="não finito"):
+            ParquetFeatureManifest(**base_kwargs, stats={"snr_db": {"mean": bad_val}})
+
+    # 2) Mutação pós-construção em stats com NaN também deve falhar fechado na serialização JCS.
+    mutated = ParquetFeatureManifest(**base_kwargs, stats={"snr_db": {"mean": 1.0}})
+    mutated.stats["snr_db"]["mean"] = float("nan")
+    with pytest.raises(ELTContractError, match="não finito"):
+        mutated.to_json()
+    with pytest.raises(ELTContractError, match="não finito"):
+        mutated.manifest_sha256()
+
+    # 3) Equivalência NFC vs NFD produz o mesmo JSON canônico (ensure_ascii=False) e manifest_sha256.
+    nfc_col = "sinal_\u00e9"
+    nfd_col = "sinal_e\u0301"
+    assert nfc_col != nfd_col
+
+    manifest_nfc = ParquetFeatureManifest(
+        **{
+            **base_kwargs,
+            "input_path": "/dados/caf\u00e9.parquet",
+            "parent_manifest_sha256": "d" * 64,
+            "upstream_stage": "est\u00e1gio_1",
+        },
+        stats={nfc_col: {"m\u00e9dia": 12.0}},
+    )
+    manifest_nfd = ParquetFeatureManifest(
+        **{
+            **base_kwargs,
+            "input_path": "/dados/cafe\u0301.parquet",
+            "parent_manifest_sha256": "d" * 64,
+            "upstream_stage": "esta\u0301gio_1",
+        },
+        stats={nfd_col: {"me\u0301dia": 12.0}},
+    )
+    assert manifest_nfc.to_json() == manifest_nfd.to_json()
+    assert manifest_nfc.manifest_sha256() == manifest_nfd.manifest_sha256()
+    assert "caf\u00e9" in manifest_nfc.to_json()
+    assert "\\u00e9" not in manifest_nfc.to_json()
+
+    # 4) Colisão de chaves após normalização NFC deve falhar fechado (chaves externas e internas).
+    with pytest.raises(ELTContractError, match="Colisão de chaves"):
+        ParquetFeatureManifest(
+            **base_kwargs,
+            stats={nfc_col: {"mean": 1.0}, nfd_col: {"mean": 2.0}},
+        )
+    with pytest.raises(ELTContractError, match="Colisão de chaves"):
+        ParquetFeatureManifest(
+            **base_kwargs,
+            stats={"snr_db": {"m\u00e9dia": 1.0, "me\u0301dia": 2.0}},
+        )
+    with pytest.raises(ELTContractError, match="Colisão de chaves"):
+        canonical_jcs_bytes({nfc_col: 1, nfd_col: 2})

@@ -11,14 +11,18 @@ import pytest
 
 from arkhe_rf.etl_contract import (
     ETL_MANIFEST_SCHEMA_VERSION,
+    ELTContractError,
     FeatureDatasetManifest,
     FeaturePipelineStage,
+    canonical_jcs_bytes,
 )
 from arkhe_rf.etl_pipeline import (
     DeterministicFeatureETLPipeline,
     FeatureValidationStage,
     SpectralFeatureExtractStage,
     build_default_rf_etl_pipeline,
+    canonical_json_bytes,
+    compute_canonical_sha256,
     verify_feature_manifest,
 )
 
@@ -145,3 +149,47 @@ def test_etl_manifest_sha256_links_upstream_to_elt_contract(tmp_path: Path) -> N
             feature_columns=("snr_db",),
             upstream_stage=FeatureValidationStage.name,
         )
+
+
+def test_etl_manifest_nfc_jcs_determinism_and_key_collision() -> None:
+    """Falha se _canonicalize_value ou FeatureDatasetManifest perderem NFC/JCS ou aceitarem colisão."""
+    nfc_stage = "extra\u00e7\u00e3o_espectral"
+    nfd_stage = "extrac\u0327a\u0303o_espectral"
+    assert nfc_stage != nfd_stage
+
+    manifest_nfc = FeatureDatasetManifest(
+        input_sha256="1" * 64,
+        output_sha256="2" * 64,
+        schema_version="vers\u00e3o-1.0",
+        row_count=3,
+        stage_names=(nfc_stage,),
+        parent_manifest_sha256="3" * 64,
+        upstream_stage="est\u00e1gio_pai",
+    )
+    manifest_nfd = FeatureDatasetManifest(
+        input_sha256="1" * 64,
+        output_sha256="2" * 64,
+        schema_version="versa\u0303o-1.0",
+        row_count=3,
+        stage_names=(nfd_stage,),
+        parent_manifest_sha256="3" * 64,
+        upstream_stage="esta\u0301gio_pai",
+    )
+    assert manifest_nfc.manifest_sha256() == manifest_nfd.manifest_sha256()
+
+    # _canonicalize_value / canonical_json_bytes deve normalizar chaves e valores para NFC antes de JCS.
+    payload_nfc = {"caf\u00e9": "a\u00e7\u00e3o", "valor": 1.5}
+    payload_nfd = {"cafe\u0301": "ac\u0327a\u0303o", "valor": 1.5}
+    assert canonical_json_bytes(payload_nfc) == canonical_json_bytes(payload_nfd)
+    assert compute_canonical_sha256(payload_nfc) == compute_canonical_sha256(payload_nfd)
+    assert canonical_json_bytes(payload_nfc) == canonical_jcs_bytes(payload_nfc)
+
+    # Colisão de chaves pós-NFC deve ser rejeitada fail-closed.
+    with pytest.raises(ELTContractError, match="Colisão de chaves"):
+        canonical_json_bytes({"caf\u00e9": 1, "cafe\u0301": 2})
+
+    # Valores não finitos (NaN / Inf) devem ser rejeitados fail-closed.
+    with pytest.raises(ELTContractError, match="não finito"):
+        canonical_jcs_bytes({"x": float("nan")})
+    with pytest.raises(ValueError, match="não finito"):
+        canonical_json_bytes({"x": float("inf")})

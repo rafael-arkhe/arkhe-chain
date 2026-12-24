@@ -19,7 +19,7 @@ import re
 import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, ClassVar
+from typing import Any, ClassVar, TypeGuard
 
 LINEAGE_SCHEMA_VERSION = "corvo-arkhe.lineage.v1"
 JCS_MAX_SAFE_INT = (1 << 53) - 1
@@ -162,7 +162,7 @@ def _reject_unknown_keys(
         )
 
 
-def _is_strict_int(value: Any) -> bool:
+def _is_strict_int(value: Any) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
@@ -261,6 +261,7 @@ class NormalizedLineRecord:
     def from_dict(cls, data: Any) -> NormalizedLineRecord:
         if not isinstance(data, Mapping):
             raise SchemaValidationError("registro normalized deve ser objeto JSON")
+        _reject_unknown_keys(data, cls.ALLOWED_KEYS, record_name="NormalizedLineRecord")
         ln = data.get("ln")
         if not _is_strict_int(ln) or ln < 1:
             raise SchemaValidationError("campo 'ln' deve ser inteiro >= 1")
@@ -355,6 +356,7 @@ class AtomRecord:
     def from_dict(cls, data: Any) -> AtomRecord:
         if not isinstance(data, Mapping):
             raise SchemaValidationError("registro atom deve ser objeto JSON")
+        _reject_unknown_keys(data, cls.ALLOWED_KEYS, record_name="AtomRecord")
         atom_id = _require_non_empty_str(data, "atom_id")
         kind = _require_non_empty_str(data, "kind")
         claim = _require_non_empty_str(data, "claim")
@@ -453,6 +455,7 @@ class StageLineageEntry:
     def from_dict(cls, data: Any) -> StageLineageEntry:
         if not isinstance(data, Mapping):
             raise SchemaValidationError("entrada de linhagem deve ser objeto JSON")
+        _reject_unknown_keys(data, cls.ALLOWED_KEYS, record_name="StageLineageEntry")
         stage = _require_non_empty_str(data, "stage")
         input_sha256 = _require_sha256(data.get("input_sha256"), "input_sha256")
         output_sha256 = _require_sha256(data.get("output_sha256"), "output_sha256")
@@ -462,7 +465,11 @@ class StageLineageEntry:
         if parent is not None:
             parent = _require_sha256(parent, "parent_stage_sha256")
         row_count = data.get("row_count")
+        if not _is_strict_int(row_count) or row_count < 0:
+            raise SchemaValidationError("campo 'row_count' deve ser inteiro >= 0")
         pii_redacted_count = data.get("pii_redacted_count")
+        if not _is_strict_int(pii_redacted_count) or pii_redacted_count < 0:
+            raise SchemaValidationError("campo 'pii_redacted_count' deve ser inteiro >= 0")
         return cls(
             stage=stage,
             input_sha256=input_sha256,
@@ -522,6 +529,7 @@ class PipelineLineageManifest:
     def from_dict(cls, data: Any) -> PipelineLineageManifest:
         if not isinstance(data, Mapping):
             raise SchemaValidationError("manifesto de linhagem deve ser objeto JSON")
+        _reject_unknown_keys(data, cls.ALLOWED_KEYS, record_name="PipelineLineageManifest")
         schema_version = _require_non_empty_str(data, "schema_version")
         raw_stages = data.get("stages")
         if not isinstance(raw_stages, list) or not raw_stages:

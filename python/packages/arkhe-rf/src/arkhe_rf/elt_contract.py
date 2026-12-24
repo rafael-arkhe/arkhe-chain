@@ -317,6 +317,7 @@ class ParquetFeatureManifest:
                     "`fit_row_count` deve ser um inteiro entre 1 e `row_count`; "
                     f"recebido: {self.fit_row_count!r} (row_count={self.row_count})."
                 )
+        _validate_manifest_stats(self.stats)
 
     def to_dict(self) -> dict[str, Any]:
         """Converte o manifesto para dicionário serializável em JSON."""
@@ -340,12 +341,12 @@ class ParquetFeatureManifest:
         }
 
     def to_json(self) -> str:
-        """Serializa o manifesto em JSON canônico (chaves ordenadas)."""
-        return json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":"))
+        """Serializa o manifesto em JSON canônico `UTF-8 -> NFC -> JCS` (RFC 8785)."""
+        return canonical_jcs_bytes(self.to_dict()).decode("utf-8")
 
     def manifest_sha256(self) -> str:
-        """Calcula o digest SHA-256 canônico deste manifesto Parquet."""
-        return hashlib.sha256(self.to_json().encode("utf-8")).hexdigest()
+        """Calcula o digest SHA-256 canônico (`UTF-8 -> NFC -> JCS`) deste manifesto Parquet."""
+        return hashlib.sha256(canonical_jcs_bytes(self.to_dict())).hexdigest()
 
 
 @runtime_checkable

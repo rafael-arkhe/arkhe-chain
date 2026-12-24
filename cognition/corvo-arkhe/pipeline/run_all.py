@@ -11,7 +11,6 @@ Tudo e deterministico: mesma entrada, mesmos hashes.
 
 from __future__ import annotations
 
-import json
 import os
 import sys
 import time
@@ -184,8 +183,9 @@ def run_pipeline(corpus_path: str, out_dir: str) -> C.PipelineLineageManifest:
 
     manifest = C.PipelineLineageManifest(stages=tuple(entries))
     manifest_path = os.path.join(out_dir, "lineage_manifest.json")
+    manifest_sha256 = manifest.manifest_sha256()
     with open(manifest_path, "w", encoding="utf-8") as fh:
-        json.dump(manifest.to_dict(), fh, ensure_ascii=False, indent=2)
+        fh.write(manifest.to_canonical_json())
 
     ident = results["attest"]
     print("=" * 66)
@@ -197,6 +197,7 @@ def run_pipeline(corpus_path: str, out_dir: str) -> C.PipelineLineageManifest:
     )
     print(f"verificacao    : {'OK' if ident['verification']['ok'] else 'FALHOU'}")
     print(f"linhagem       : {manifest_path} ({len(manifest.stages)} estagios)")
+    print(f"manifest_sha256: {manifest_sha256}")
     print(f"total          : {time.time() - t_all:.1f}s")
     print("=" * 66)
     return manifest

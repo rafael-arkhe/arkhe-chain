@@ -58,9 +58,7 @@ def _jcs_normalize_utf8_nfc(text: str) -> str:
     try:
         text.encode("utf-8", errors="strict")
     except UnicodeEncodeError as exc:
-        raise ELTContractError(
-            f"String inválida em UTF-8 proibida em JCS (RFC 8785): {text!r}"
-        ) from exc
+        raise ELTContractError(f"String inválida em UTF-8 proibida em JCS (RFC 8785): {text!r}") from exc
     return unicodedata.normalize("NFC", text)
 
 
@@ -75,17 +73,13 @@ def _jcs_encode_number(value: int | float) -> str:
             )
         return str(value)
     if not math.isfinite(value):
-        raise ELTContractError(
-            f"Valor numérico não finito (NaN/Inf) proibido em JCS (RFC 8785): {value!r}"
-        )
+        raise ELTContractError(f"Valor numérico não finito (NaN/Inf) proibido em JCS (RFC 8785): {value!r}")
     if value == 0.0:
         return "0"
     sign = "-" if value < 0.0 else ""
     _, digit_tuple, exp = decimal.Decimal(repr(abs(value))).as_tuple()
     if not isinstance(exp, int):
-        raise ELTContractError(
-            f"Valor numérico não finito proibido em JCS (RFC 8785): {value!r}"
-        )
+        raise ELTContractError(f"Valor numérico não finito proibido em JCS (RFC 8785): {value!r}")
     raw_digits = "".join(str(d) for d in digit_tuple)
     digits = raw_digits.rstrip("0")
     exp += len(raw_digits) - len(digits)
@@ -138,9 +132,7 @@ def _jcs_encode_value(value: Any) -> str:
             for k in sorted_keys
         ]
         return "{" + ",".join(members) + "}"
-    raise ELTContractError(
-        f"Tipo não suportado para serialização JCS (RFC 8785): {type(value).__name__}"
-    )
+    raise ELTContractError(f"Tipo não suportado para serialização JCS (RFC 8785): {type(value).__name__}")
 
 
 def canonical_jcs_bytes(payload: Any) -> bytes:
@@ -316,15 +308,8 @@ class FeatureDatasetManifest:
         return payload
 
     def manifest_sha256(self) -> str:
-        """Calcula o digest SHA-256 canônico deste manifesto para encadeamento downstream."""
-        encoded = json.dumps(
-            self.to_dict(),
-            sort_keys=True,
-            separators=(",", ":"),
-            ensure_ascii=False,
-            allow_nan=False,
-        ).encode("utf-8")
-        return hashlib.sha256(encoded).hexdigest()
+        """Calcula o digest SHA-256 canônico (`UTF-8 -> NFC -> JCS`) deste manifesto para encadeamento downstream."""
+        return hashlib.sha256(canonical_jcs_bytes(self.to_dict())).hexdigest()
 
 
 @runtime_checkable
