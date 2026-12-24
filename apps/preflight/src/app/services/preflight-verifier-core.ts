@@ -244,16 +244,79 @@ export function computeEnvelopeHash(
 
 // --- Duplicate Key JSON Parser (P0-4) ---
 
-export function validateJsonByteLength(_byteLength: number): string | null {
-  return null;
+const JSON_TEXT_ENCODER = new TextEncoder();
+
+export function validateJsonByteLength(byteLength: number): string | null {
+  if (!Number.isFinite(byteLength) || byteLength <= MAX_LEDGER_JSON_BYTES) {
+    return null;
+  }
+  const sizeMb = (byteLength / (1024 * 1024)).toFixed(1);
+  const maxMb = (MAX_LEDGER_JSON_BYTES / (1024 * 1024)).toFixed(0);
+  return `Arquivo JSON (${sizeMb} MB) excede o limite máximo de ${maxMb} MB.`;
 }
 
-export function validateJsonSize(_rawJson: string): string | null {
-  return null;
+export function validateJsonSize(rawJson: string): string | null {
+  if (rawJson.length * 3 <= MAX_LEDGER_JSON_BYTES) {
+    return null;
+  }
+  return validateJsonByteLength(JSON_TEXT_ENCODER.encode(rawJson).byteLength);
+}
+
+function extractJsonErrorLocation(rawMessage: string): string {
+  const lineColMatch = /line\s+(\d+)\s+column\s+(\d+)/i.exec(rawMessage);
+  if (lineColMatch) {
+    return ` (linha ${lineColMatch[1]}, coluna ${lineColMatch[2]})`;
+  }
+  const posMatch = /at position\s+(\d+)/i.exec(rawMessage);
+  if (posMatch) {
+    return ` (posição ${posMatch[1]})`;
+  }
+  return '';
 }
 
 export function formatJsonError(error: unknown, fallback = 'JSON inválido.'): string {
-  return error instanceof Error ? error.message : fallback;
+  const isSyntaxError = error instanceof SyntaxError;
+  const rawMessage =
+    error instanceof Error
+      ? error.message.trim()
+      : typeof error === 'string'
+        ? error.trim()
+        : '';
+
+  if (!rawMessage) {
+    return fallback;
+  }
+
+  const normalizedRaw = rawMessage.replace(/^SyntaxError:\s*/i, '').trim();
+  const looksLikeJsonSyntaxError =
+    isSyntaxError ||
+    /^SyntaxError:/i.test(rawMessage) ||
+    /unexpected end of json input|unterminated string|expected property name|expected double-quoted property name|unexpected token|is not valid json|unexpected non-whitespace|bad control character|expected ',' or '[}\]]'/i.test(
+      normalizedRaw,
+    );
+
+  if (!looksLikeJsonSyntaxError) {
+    return rawMessage;
+  }
+
+  const location = extractJsonErrorLocation(normalizedRaw);
+
+  if (/unexpected end of json input/i.test(normalizedRaw)) {
+    return `JSON inválido: fim inesperado do conteúdo${location}.`;
+  }
+  if (/unterminated string/i.test(normalizedRaw)) {
+    return `JSON inválido: string não terminada${location}.`;
+  }
+  if (/expected property name|expected double-quoted property name/i.test(normalizedRaw)) {
+    return `JSON inválido: nome de propriedade esperado entre aspas duplas${location}.`;
+  }
+  if (/bad control character/i.test(normalizedRaw)) {
+    return `JSON inválido: caractere de controle inválido em string${location}.`;
+  }
+  if (/expected ',' or '[}\]]'/i.test(normalizedRaw)) {
+    return `JSON inválido: separador ou fechamento esperado${location}.`;
+  }
+  return `JSON inválido: erro de sintaxe${location}.`;
 }
 
 export function parseJsonRejectingDuplicates(rawJson: string): {parsed: unknown; error: string | null} {
@@ -308,7 +371,7 @@ export function parseJsonRejectingDuplicates(rawJson: string): {parsed: unknown;
     const parsed = JSON.parse(rawJson);
     return {parsed, error: null};
   } catch (e: unknown) {
-    return {parsed: null, error: String(e)};
+    return {parsed: null, error: formatJsonError(e)};
   }
 }
 

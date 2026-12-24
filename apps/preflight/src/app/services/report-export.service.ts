@@ -371,11 +371,12 @@ export class ReportExportService {
   }
 
   downloadJson(
-    _content: string,
-    _fileName: string,
-    _options: BlobDownloadOptions = {},
+    content: string,
+    fileName: string,
+    options: BlobDownloadOptions = {},
   ): void {
-    // Contract signature — implemented in Commit 2
+    const blob = new Blob([content], {type: 'application/json;charset=utf-8'});
+    this.downloadBlob(blob, fileName, options);
   }
 
   downloadBlob(blob: Blob, fileName: string, options: BlobDownloadOptions = {}): void {

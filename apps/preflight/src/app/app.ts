@@ -964,7 +964,17 @@ export class App {
   async importLedgerJsonFile(file: File): Promise<boolean> {
     this.clearJsonVerifyTimer();
     try {
+      if (typeof file.size === 'number') {
+        const sizeError = this.verifier.validateJsonByteLength(file.size);
+        if (sizeError) {
+          throw new Error(sizeError);
+        }
+      }
       const rawText = await file.text();
+      const textSizeError = this.verifier.validateJsonSize(rawText);
+      if (textSizeError) {
+        throw new Error(textSizeError);
+      }
       const ledger = this.verifier.parseAndValidateLedgerJson(rawText);
       this.currentLedger.set(ledger);
       this.rawJsonString.set(JSON.stringify(ledger, null, 2));
@@ -973,7 +983,7 @@ export class App {
       this.notifications.success(`Ledger JSON importado: ${file.name}`);
       return true;
     } catch (e: unknown) {
-      const msg = e instanceof Error ? e.message : 'Falha ao ler arquivo JSON.';
+      const msg = this.verifier.formatJsonError(e, 'Falha ao ler arquivo JSON.');
       this.jsonError.set(`Erro ao importar ${file.name}: ${msg}`);
       this.notifications.error(`Ledger JSON rejeitado (${file.name}): ${msg}`);
       return false;
@@ -1079,6 +1089,11 @@ export class App {
     this.rawJsonString.set(val);
     this.clearJsonVerifyTimer();
     try {
+      const sizeError = this.verifier.validateJsonSize(val);
+      if (sizeError) {
+        this.jsonError.set(sizeError);
+        return;
+      }
       const parsed = this.verifier.parseAndValidateLedgerJson(val);
       this.currentLedger.set(parsed);
       this.jsonError.set(null);
@@ -1087,17 +1102,27 @@ export class App {
         void this.executeVerification();
       }, 250);
     } catch (e: unknown) {
-      this.jsonError.set(e instanceof Error ? e.message : 'JSON inválido');
+      this.jsonError.set(this.verifier.formatJsonError(e));
     }
   }
 
   formatJson() {
     try {
-      const parsed = JSON.parse(this.rawJsonString());
+      const raw = this.rawJsonString();
+      const sizeError = this.verifier.validateJsonSize(raw);
+      if (sizeError) {
+        this.jsonError.set(sizeError);
+        return;
+      }
+      const {parsed, error} = this.verifier.parseJsonRejectingDuplicates(raw);
+      if (error) {
+        this.jsonError.set(error);
+        return;
+      }
       this.rawJsonString.set(JSON.stringify(parsed, null, 2));
       this.jsonError.set(null);
     } catch (e: unknown) {
-      this.jsonError.set((e as Error)?.message || 'JSON inválido');
+      this.jsonError.set(this.verifier.formatJsonError(e));
     }
   }
 
@@ -1128,7 +1153,7 @@ export class App {
       this.executeVerification();
       this.notifications.success(`Hashes canônicos RFC 8785 recalculados com sucesso!`);
     } catch (e: unknown) {
-      this.jsonError.set(e instanceof Error ? e.message : 'Falha ao recalcular hashes');
+      this.jsonError.set(this.verifier.formatJsonError(e, 'Falha ao recalcular hashes.'));
     }
   }
 
@@ -1212,13 +1237,8 @@ export class App {
   }
 
   downloadLedgerJson() {
-    const dataStr = 'data:text/json;charset=utf-8,' + encodeURIComponent(this.rawJsonString());
-    const downloadAnchor = document.createElement('a');
-    downloadAnchor.setAttribute('href', dataStr);
-    downloadAnchor.setAttribute('download', `arkhe_ledger_${this.currentLedger().target_a.title.slice(0, 10).toLowerCase().replace(/[^a-z0-9]/g, '_')}_v${this.appVersion()}.json`);
-    document.body.appendChild(downloadAnchor);
-    downloadAnchor.click();
-    downloadAnchor.remove();
+    const fileName = `arkhe_ledger_${this.currentLedger().target_a.title.slice(0, 10).toLowerCase().replace(/[^a-z0-9]/g, '_')}_v${this.appVersion()}.json`;
+    this.reportExporter.downloadJson(this.rawJsonString(), fileName);
   }
 
   exportVerificationReport(format: ReportExportFormat) {
