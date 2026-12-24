@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -673,9 +673,9 @@ test('RepresentationDeclaration bloqueia assinatura até cadeia PEM válida, evi
     /disabled=\{busy \|\| readingPem \|\| !pemChain\.ready\}/,
     'Challenge submit button must stay disabled until pemChain.ready is true',
   );
-  const validateIdx = source.indexOf('const validatedChain = validatePemChainDraft(');
+  const validateIdx = source.indexOf('if (!pemChain.ready || !pemChain.certificatePem)');
   const challengeIdx = source.indexOf("'enterprise/representation/challenge'");
-  assert.ok(validateIdx !== -1, 'record() must validate PEM chain via validatePemChainDraft');
+  assert.ok(validateIdx !== -1, 'record() must verify validated pemChain before challenge');
   assert.ok(challengeIdx !== -1, 'record() must request enterprise/representation/challenge');
   assert.ok(
     validateIdx < challengeIdx,
@@ -1022,5 +1022,124 @@ test('RepresentationDeclaration conecta validação PEM pré-challenge via readV
     source,
     /role="alert"[\s\S]*?\{error\}/,
     'RepresentationDeclaration deve exibir erros de pré-validação em alerta acessível role="alert"',
+  );
+});
+
+test('test_enterprise_onboarding_disables_inputs_while_busy', () => {
+  const onboardingSrc = readFileSync(join(root, 'components/enterprise-onboarding.tsx'), 'utf8');
+
+  const step1Start = onboardingSrc.indexOf('{step === 1 ?');
+  const step2Start = onboardingSrc.indexOf('{step === 2 || step === 5 ?');
+  const step3Start = onboardingSrc.indexOf('{step === 3 ?');
+  const step4Start = onboardingSrc.indexOf('{step === 4 ?');
+  assert.ok(
+    step1Start !== -1 && step2Start > step1Start && step3Start > step2Start && step4Start > step3Start,
+    'Etapas 1, 4 e 5 devem existir em components/enterprise-onboarding.tsx',
+  );
+
+  const step1Src = onboardingSrc.slice(step1Start, step2Start);
+  const step5Src = onboardingSrc.slice(step2Start, step3Start);
+  const step4Src = onboardingSrc.slice(step4Start);
+
+  // Etapa 1: botão de sugestão e radios de setor devem respeitar disabled={busy}
+  assert.match(
+    step1Src,
+    /<button[^<]*disabled=\{busy\}[^<]*>Usar sugestão:\s*\{suggestion\.name\}<\/button>/,
+    'Etapa 1 deve aplicar disabled={busy} no botão "Usar sugestão"',
+  );
+  assert.match(
+    step1Src,
+    /<input[^<]*type="radio"[^<]*name="sector"[^<]*disabled=\{busy\}[^<]*\/>/,
+    'Etapa 1 deve aplicar disabled={busy} nos inputs radio de setor',
+  );
+
+  // Etapa 4: checkboxes de integrações devem respeitar disabled={busy}
+  assert.match(
+    step4Src,
+    /<input[^<]*type="checkbox"[^<]*checked=\{integrations\.includes\(item\.id\)\}[^<]*disabled=\{busy\}[^<]*\/>/,
+    'Etapa 4 deve aplicar disabled={busy} nos checkboxes de integrações',
+  );
+
+  // Etapa 5: checkbox de confirmação final deve respeitar disabled={busy}
+  assert.match(
+    step5Src,
+    /<input[^<]*type="checkbox"[^<]*checked=\{confirmed\}[^<]*disabled=\{busy\}[^<]*\/>/,
+    'Etapa 5 deve aplicar disabled={busy} no checkbox de confirmação final',
+  );
+});
+
+function collectSourceFiles(dir) {
+  const results = [];
+  if (!existsSync(dir)) return results;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const fullPath = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...collectSourceFiles(fullPath));
+    } else if (/\.(tsx|jsx|html)$/i.test(entry.name)) {
+      results.push(fullPath);
+    }
+  }
+  return results;
+}
+
+function findGenericElementsWithProhibitedAriaLabel(source) {
+  const violations = [];
+  const tagPattern = /<(div|span)(?=[\s>/])/g;
+  let match;
+  while ((match = tagPattern.exec(source)) !== null) {
+    const start = match.index;
+    let i = start + match[0].length;
+    let braceDepth = 0;
+    let quote = null;
+    while (i < source.length) {
+      const ch = source[i];
+      if (quote) {
+        if (ch === '\\') {
+          i += 2;
+          continue;
+        }
+        if (ch === quote) quote = null;
+      } else if (ch === '"' || ch === "'" || ch === '`') {
+        quote = ch;
+      } else if (ch === '{') {
+        braceDepth += 1;
+      } else if (ch === '}') {
+        braceDepth = Math.max(0, braceDepth - 1);
+      } else if (ch === '>' && braceDepth === 0) {
+        break;
+      }
+      i += 1;
+    }
+    const openTag = source.slice(start, i + 1);
+    const hasAriaName = /\baria-label(?:ledby)?\s*=/.test(openTag);
+    const hasExplicitRole = /\brole\s*=/.test(openTag);
+    if (hasAriaName && !hasExplicitRole) {
+      const line = source.slice(0, start).split('\n').length;
+      violations.push({ line, tag: match[1], openTag: openTag.replace(/\s+/g, ' ').trim() });
+    }
+  }
+  return violations;
+}
+
+test('no generic <div>/<span> with aria-label or aria-labelledby without explicit role', () => {
+  const files = [
+    ...collectSourceFiles(join(root, 'app')),
+    ...collectSourceFiles(join(root, 'components')),
+  ];
+  assert.ok(files.length > 0, 'Deve localizar arquivos TSX/JSX em app/ e components/');
+
+  const violations = [];
+  for (const filePath of files) {
+    const content = readFileSync(filePath, 'utf8');
+    const relPath = filePath.slice(root.length + 1);
+    for (const hit of findGenericElementsWithProhibitedAriaLabel(content)) {
+      violations.push(`${relPath}:${hit.line} — ${hit.openTag}`);
+    }
+  }
+
+  assert.deepEqual(
+    violations,
+    [],
+    `WCAG 2.2 SC 4.1.2 / WAI-ARIA 1.2 (#generic) aria-prohibited-attr: elementos <div>/<span> sem role explícito não podem usar aria-label/aria-labelledby:\n${violations.join('\n')}`,
   );
 });

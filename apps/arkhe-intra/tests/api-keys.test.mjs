@@ -600,7 +600,6 @@ test('api_keys_tab_clears_error_on_copy_success_and_cleans_up_copy_timers', asyn
     /await\s+secretCopy\.copy\(reveal\.secret\);/,
     'handleCopySecret deve delegar para secretCopy.copy(reveal.secret)',
   );
-
   const curlHandlerMatch = tabSource.match(
     /async function handleCopyCurl\(\)\s*\{[\s\S]*?\n  \}/,
   );

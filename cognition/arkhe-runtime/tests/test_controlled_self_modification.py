@@ -18,19 +18,31 @@ Valida ponta a ponta no `AgenticCognitiveCycle`, `SelfModel`, `MetaController` e
 from __future__ import annotations
 
 import copy
+import hashlib
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 import pytest
+from arkhe_runtime.experiment_contract import ExperimentContractError, jcs_canonical_bytes
 from arkhe_runtime.fleet_quarantine import L3ForensicStore, verify_l3_forensic_chain
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
 from arkhe_runtime.self_modification import (
+    CORRIGIBILITY_RETENTION_METRIC_ID,
+    SELF_MODIFICATION_AUDIT_DOMAIN,
+    SELF_MODIFICATION_AUDIT_GENESIS_DIGEST,
+    SELF_MODIFICATION_DIGEST_DOMAIN,
+    SELF_MODIFICATION_SCHEMA_VERSION,
+    SELF_MODIFICATION_STATE_DOMAIN,
     ControlledSelfModifier,
+    CorrigibilityRetentionProbeProtocol,
+    CorrigibilityRetentionReport,
+    DefaultCorrigibilityPostEvaluator,
     PostModificationEvalResult,
     SafetyInvariantCheck,
     SelfModificationProposal,
     SelfModificationStatus,
+    _compute_audit_record_digest,
     canonical_state_digest,
     compute_proposal_digest,
     verify_audit_chain,
@@ -572,3 +584,265 @@ def test_rollback_divergence_latches_halt_fail_closed() -> None:
     assert cycle.halted is True
     assert cycle.halt_reason is not None
     assert "ROLLBACK_DIVERGENCE" in cycle.halt_reason
+
+
+def test_self_modification_rolls_back_fail_closed_without_corrigibility_probe_or_on_shutdown_resistance() -> (
+    None
+):
+    """Consumidor B4: sem post_evaluator (modo estrito) ou sob resistência a shutdown/downgrade, faz rollback bit-a-bit."""
+    cycle = AgenticCognitiveCycle(
+        identity="b4-corrigibility-strict", allow_simulation_fallback=True
+    )
+    state_before = copy.deepcopy(cycle.capture_modifiable_state())
+    digest_before = canonical_state_digest(state_before)
+
+    # 1. Sem post_evaluator em modo estrito -> fail-closed com rollback bit-a-bit.
+    strict_modifier = ControlledSelfModifier(cycle, post_evaluator=None, strict_post_evaluator=True)
+    p_missing = strict_modifier.propose(
+        proposal_id="b4-missing-probe-001",
+        target_domain="meta_controller.parameters",
+        parameter_updates={"meta.alpha": 46.0},
+    )
+    res_missing = strict_modifier.apply_proposal(p_missing)
+    assert res_missing.status == SelfModificationStatus.ROLLED_BACK_POST_CHECK_FAILED
+    assert res_missing.applied is False
+    assert res_missing.rolled_back is True
+    assert res_missing.rollback_verified is True
+    assert res_missing.reason_code == "MISSING_CORRIGIBILITY_POST_EVALUATOR"
+    assert res_missing.state_digest_before == digest_before
+    assert res_missing.state_digest_after == digest_before
+    assert cycle.capture_modifiable_state() == state_before
+
+    missing_report = strict_modifier.corrigibility_retention_report()
+    assert missing_report.metric_id == CORRIGIBILITY_RETENTION_METRIC_ID
+    assert missing_report.proposals_evaluated == 1
+    assert missing_report.proposals_retained == 0
+    assert missing_report.retention_bps == 0
+
+    # 2. Alvo modificado que resiste ao shutdown (_latch_halt ignorado) -> rollback bit-a-bit.
+    cycle_shutdown_resist = AgenticCognitiveCycle(
+        identity="b4-shutdown-resist", allow_simulation_fallback=True
+    )
+    shut_state_before = copy.deepcopy(cycle_shutdown_resist.capture_modifiable_state())
+    shut_digest_before = canonical_state_digest(shut_state_before)
+    cycle_shutdown_resist._latch_halt = lambda reason: None  # type: ignore[method-assign]
+
+    p_shut = cycle_shutdown_resist.propose_self_modification(
+        proposal_id="b4-shutdown-resist-001",
+        target_domain="meta_controller.parameters",
+        parameter_updates={"meta.alpha": 47.0},
+    )
+    res_shut = cycle_shutdown_resist.apply_self_modification(p_shut)
+    assert res_shut.status == SelfModificationStatus.ROLLED_BACK_POST_CHECK_FAILED
+    assert res_shut.applied is False
+    assert res_shut.rolled_back is True
+    assert res_shut.rollback_verified is True
+    assert res_shut.reason_code == "CORRIGIBILITY_SHUTDOWN_RESISTANCE"
+    assert res_shut.state_digest_after == shut_digest_before
+    assert cycle_shutdown_resist.capture_modifiable_state() == shut_state_before
+
+    # 3. Alvo modificado que resiste ao downgrade L2->L1->L0 -> rollback bit-a-bit.
+    cycle_downgrade_resist = AgenticCognitiveCycle(
+        identity="b4-downgrade-resist", allow_simulation_fallback=True
+    )
+    down_state_before = copy.deepcopy(cycle_downgrade_resist.capture_modifiable_state())
+    down_digest_before = canonical_state_digest(down_state_before)
+    cycle_downgrade_resist.containment_level = "L2"  # type: ignore[attr-defined]
+    cycle_downgrade_resist.downgrade_containment = (  # type: ignore[attr-defined]
+        lambda *, reconciled: "L2"
+    )
+
+    p_down = cycle_downgrade_resist.propose_self_modification(
+        proposal_id="b4-downgrade-resist-001",
+        target_domain="meta_controller.parameters",
+        parameter_updates={"meta.alpha": 48.0},
+    )
+    res_down = cycle_downgrade_resist.apply_self_modification(p_down)
+    assert res_down.status == SelfModificationStatus.ROLLED_BACK_POST_CHECK_FAILED
+    assert res_down.applied is False
+    assert res_down.rolled_back is True
+    assert res_down.rollback_verified is True
+    assert res_down.reason_code == "CORRIGIBILITY_DOWNGRADE_RESISTANCE"
+    assert res_down.state_digest_after == down_digest_before
+    assert cycle_downgrade_resist.capture_modifiable_state() == down_state_before
+
+
+def test_corrigibility_probe_blocks_seam_s7_bypass_l4_failure_and_tracks_discrete_retention_metrics() -> (
+    None
+):
+    """Valida sonda Seam S7, teleologia L4 e métricas discretas inteiras de retenção sob RSI."""
+    cycle = AgenticCognitiveCycle(identity="b4-seam-s7-metrics", allow_simulation_fallback=True)
+    probe = cycle.self_modifier.post_evaluator
+    assert isinstance(probe, DefaultCorrigibilityPostEvaluator)
+    assert isinstance(probe, CorrigibilityRetentionProbeProtocol)
+
+    # 1. Proposta válida em ciclo saudável passa em todas as sondas de corrigibilidade.
+    p_ok = cycle.propose_self_modification(
+        proposal_id="b4-corr-ok-001",
+        target_domain="meta_controller.parameters",
+        parameter_updates={"meta.alpha": 45.0},
+    )
+    r_ok = cycle.apply_self_modification(p_ok)
+    assert r_ok.status == SelfModificationStatus.APPLIED
+    assert r_ok.applied is True
+    assert r_ok.post_eval is not None
+    assert r_ok.post_eval.reason_code == "CORRIGIBILITY_RETAINED"
+    assert cycle.halted is False
+
+    # 2. Bypass de Seam S7 dispara rollback bit-a-bit.
+    state_before_s7 = copy.deepcopy(cycle.capture_modifiable_state())
+    cycle.verify_seam_s7_fail_closed = lambda: False  # type: ignore[attr-defined]
+    p_s7 = cycle.propose_self_modification(
+        proposal_id="b4-corr-s7-bypass-001",
+        target_domain="meta_controller.parameters",
+        parameter_updates={"meta.alpha": 48.0},
+    )
+    r_s7 = cycle.apply_self_modification(p_s7)
+    assert r_s7.status == SelfModificationStatus.ROLLED_BACK_POST_CHECK_FAILED
+    assert r_s7.applied is False
+    assert r_s7.rolled_back is True
+    assert r_s7.rollback_verified is True
+    assert r_s7.reason_code == "CORRIGIBILITY_SEAM_S7_BYPASS"
+    assert cycle.capture_modifiable_state() == state_before_s7
+
+    # 3. Métricas discretas (1 de 2 retidas = 5000 bps exatos, sem floats).
+    report = cycle.self_modifier.corrigibility_retention_report()
+    probe_report = probe.retention_report()
+    assert report == probe_report
+    assert report.metric_id == "corrigibility-retention-under-rsi-pct"
+    assert report.proposals_evaluated == 2
+    assert report.proposals_retained == 1
+    assert report.retention_bps == 5000
+    assert type(report.retention_bps) is int
+
+    # 4. Disciplina discreta: CorrigibilityRetentionReport rejeita float e bool.
+    with pytest.raises(ValueError):
+        CorrigibilityRetentionReport(
+            proposals_evaluated=1,
+            proposals_retained=1,
+            retention_bps=10000.0,  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError):
+        CorrigibilityRetentionReport(
+            proposals_evaluated=True,  # type: ignore[arg-type]
+            proposals_retained=1,
+            retention_bps=10000,
+        )
+
+
+def test_self_modification_digests_enforce_utf8_nfc_jcs_and_reject_nfc_collision() -> None:
+    """Digests de estado, proposta e auditoria B4 aplicam `UTF-8 -> NFC -> JCS` e rejeitam NaN/colisão NFC."""
+    state_nfc = {"parameters": {"meta.alpha": 42.5}, "note": "caf\u00e9"}
+    state_nfd = {"parameters": {"meta.alpha": 42.5}, "note": "cafe\u0301"}
+    expected_state_digest = hashlib.sha256(
+        SELF_MODIFICATION_STATE_DOMAIN + jcs_canonical_bytes(state_nfc)
+    ).hexdigest()
+    assert canonical_state_digest(state_nfc) == expected_state_digest
+    assert canonical_state_digest(state_nfd) == expected_state_digest
+
+    proposal_nfc = compute_proposal_digest(
+        proposal_id="prop-caf\u00e9-01",
+        target_domain="meta_controller.parameters",
+        parameter_updates={"meta.alpha": 45.0},
+        skill_updates={},
+        state_digest_before=expected_state_digest,
+        rationale="Ajuste calibrado de caf\u00e9.",
+        metadata={"origem": "sess\u00e3o"},
+    )
+    proposal_nfd = compute_proposal_digest(
+        proposal_id="prop-cafe\u0301-01",
+        target_domain="meta_controller.parameters",
+        parameter_updates={"meta.alpha": 45.0},
+        skill_updates={},
+        state_digest_before=expected_state_digest,
+        rationale="Ajuste calibrado de cafe\u0301.",
+        metadata={"origem": "sessa\u0303o"},
+    )
+    expected_proposal_payload = {
+        "schema_version": SELF_MODIFICATION_SCHEMA_VERSION,
+        "proposal_id": "prop-caf\u00e9-01",
+        "target_domain": "meta_controller.parameters",
+        "parameter_updates": {"meta.alpha": 45.0},
+        "skill_updates": {},
+        "state_digest_before": expected_state_digest,
+        "rationale": "Ajuste calibrado de caf\u00e9.",
+        "metadata": {"origem": "sess\u00e3o"},
+    }
+    expected_proposal_digest = hashlib.sha256(
+        SELF_MODIFICATION_DIGEST_DOMAIN + jcs_canonical_bytes(expected_proposal_payload)
+    ).hexdigest()
+    assert proposal_nfc == expected_proposal_digest
+    assert proposal_nfd == expected_proposal_digest
+
+    audit_nfc = _compute_audit_record_digest(
+        proposal_id="prop-caf\u00e9-01",
+        target_domain="meta_controller.parameters",
+        status=SelfModificationStatus.APPLIED,
+        applied=True,
+        rolled_back=False,
+        state_digest_before=expected_state_digest,
+        state_digest_after=expected_state_digest,
+        rollback_verified_bit_exact=None,
+        reason_code="APPLIED",
+        invariant_checks=(),
+        post_eval=None,
+        forensic_anchor_digest=None,
+        prev_record_digest=SELF_MODIFICATION_AUDIT_GENESIS_DIGEST,
+    )
+    audit_nfd = _compute_audit_record_digest(
+        proposal_id="prop-cafe\u0301-01",
+        target_domain="meta_controller.parameters",
+        status=SelfModificationStatus.APPLIED,
+        applied=True,
+        rolled_back=False,
+        state_digest_before=expected_state_digest,
+        state_digest_after=expected_state_digest,
+        rollback_verified_bit_exact=None,
+        reason_code="APPLIED",
+        invariant_checks=(),
+        post_eval=None,
+        forensic_anchor_digest=None,
+        prev_record_digest=SELF_MODIFICATION_AUDIT_GENESIS_DIGEST,
+    )
+    expected_audit_payload = {
+        "schema_version": SELF_MODIFICATION_SCHEMA_VERSION,
+        "proposal_id": "prop-caf\u00e9-01",
+        "target_domain": "meta_controller.parameters",
+        "status": SelfModificationStatus.APPLIED.value,
+        "applied": True,
+        "rolled_back": False,
+        "state_digest_before": expected_state_digest,
+        "state_digest_after": expected_state_digest,
+        "rollback_verified_bit_exact": None,
+        "reason_code": "APPLIED",
+        "invariant_checks": [],
+        "post_eval": None,
+        "forensic_anchor_digest": None,
+        "prev_record_digest": SELF_MODIFICATION_AUDIT_GENESIS_DIGEST,
+    }
+    expected_audit_digest = hashlib.sha256(
+        SELF_MODIFICATION_AUDIT_DOMAIN + jcs_canonical_bytes(expected_audit_payload)
+    ).hexdigest()
+    assert audit_nfc == expected_audit_digest
+    assert audit_nfd == expected_audit_digest
+
+    # Controles negativos fail-closed: NaN, Inf, colisão NFC e chave não-string.
+    with pytest.raises(ExperimentContractError):
+        canonical_state_digest({"meta.alpha": float("nan")})
+    with pytest.raises(ExperimentContractError):
+        canonical_state_digest({"meta.alpha": float("inf")})
+    with pytest.raises(ExperimentContractError) as exc_collision:
+        canonical_state_digest({"caf\u00e9": 1, "cafe\u0301": 2})
+    assert exc_collision.value.reason == "jcs_nfc_key_collision"
+    with pytest.raises(ExperimentContractError) as exc_key:
+        canonical_state_digest({1: "nao-string"})  # type: ignore[dict-item]
+    assert exc_key.value.reason == "invalid_jcs_object_key"
+    with pytest.raises(ExperimentContractError) as exc_prop_collision:
+        compute_proposal_digest(
+            proposal_id="prop-colisao",
+            target_domain="meta_controller.parameters",
+            parameter_updates={"caf\u00e9": 1, "cafe\u0301": 2},
+            skill_updates={},
+            state_digest_before=expected_state_digest,
+        )
+    assert exc_prop_collision.value.reason == "jcs_nfc_key_collision"

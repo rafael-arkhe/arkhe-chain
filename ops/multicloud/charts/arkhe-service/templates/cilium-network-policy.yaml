@@ -1,6 +1,15 @@
 {{- $cilium := .Values.ciliumL7 | default dict -}}
 {{- if $cilium.enabled -}}
 {{- $name := .Release.Name -}}
+{{- $sm := .Values.serviceMesh | default dict -}}
+{{- $smEnabled := false -}}
+{{- if hasKey $sm "enabled" -}}
+  {{- $smEnabled = $sm.enabled -}}
+{{- end -}}
+{{- $smProvider := default "istio" $sm.provider -}}
+{{- $smMtlsMode := default "STRICT" $sm.mtlsMode -}}
+{{- $smPrincipals := $sm.allowedPrincipals | default list -}}
+{{- $ciliumMeshActive := and $smEnabled (eq $smProvider "cilium") -}}
 {{- $np := .Values.networkPolicy | default dict -}}
 {{- $npEnabled := true -}}
 {{- if hasKey $np "enabled" -}}
@@ -60,6 +69,10 @@ metadata:
     app.kubernetes.io/name: {{ $name }}
     security.arkhe.io/policy: cilium-l7
     security.arkhe.io/encryption: {{ $encryptionMode | quote }}
+    {{- if $ciliumMeshActive }}
+    security.arkhe.io/mesh-provider: cilium
+    security.arkhe.io/mtls-mode: {{ $smMtlsMode | lower }}
+    {{- end }}
 spec:
   description: {{ printf "Política zero-trust Cilium eBPF L3-L7 para %s (%s transparente, sem sidecars)" $name $encryptionMode | quote }}
   endpointSelector:
@@ -70,6 +83,43 @@ spec:
         operator: NotIn
         values:
           - "true"
+  {{- if $ciliumMeshActive }}
+  {{- if eq (len $smPrincipals) 0 }}
+  ingress: []
+  {{- else }}
+  ingress:
+    {{- range $principal := $smPrincipals }}
+    {{- $trimmed := trimPrefix "spiffe://" $principal }}
+    {{- $parts := splitList "/" $trimmed }}
+    {{- $ns := index $parts 2 }}
+    {{- $sa := index $parts 4 }}
+    - fromEndpoints:
+        - matchLabels:
+            io.kubernetes.pod.namespace: {{ $ns | quote }}
+            io.cilium.k8s.policy.serviceaccount: {{ $sa | quote }}
+      {{- if eq $smMtlsMode "STRICT" }}
+      authentication:
+        mode: required
+      {{- end }}
+      toPorts:
+        - ports:
+            - port: {{ printf "%d" (int $.Values.port) | quote }}
+              protocol: TCP
+          rules:
+            http:
+              {{- range $rule := $httpRules }}
+              - method: {{ $rule.method | quote }}
+                path: {{ $rule.path | quote }}
+                {{- if $rule.headers }}
+                headers:
+                  {{- range $hdr := $rule.headers }}
+                  - {{ $hdr | quote }}
+                  {{- end }}
+                {{- end }}
+              {{- end }}
+    {{- end }}
+  {{- end }}
+  {{- else }}
   ingress:
     - fromEndpoints:
         - matchLabels:
@@ -90,6 +140,7 @@ spec:
                   {{- end }}
                 {{- end }}
               {{- end }}
+  {{- end }}
   egress:
     {{- if $allowDns }}
     - toEndpoints:

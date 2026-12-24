@@ -1,4 +1,5 @@
 import { Injectable } from '@angular/core';
+import { createTrustedWorkerScriptUrl } from '@arkhe/offline-web-policy/trusted-types';
 import { MelodicNote } from '../models/pipeline.model';
 import { AudioPitchAnalysisResult, extractMelodicNotesFromPcm } from './audio-pitch-tracker';
 import type { AudioPitchWorkerMessage } from './audio-pitch.worker';
@@ -294,7 +295,10 @@ export class MediaIngestionService {
       return null;
     }
     try {
-      return new Worker(new URL('./audio-pitch.worker', import.meta.url), {
+      const workerScriptUrl = createTrustedWorkerScriptUrl(
+        new URL('./audio-pitch.worker', import.meta.url),
+      );
+      return new Worker(workerScriptUrl as unknown as URL, {
         type: 'module',
       });
     } catch {

@@ -30,6 +30,10 @@ pub const CO_ATTESTATION_DOMAIN_V2: &[u8] = b"ARKHE-TEE-COATTEST-V2";
 /// Prefixo canônico de separação de domínio V2 padrão em Rust/CosmWasm/EVM.
 pub const CO_ATTESTATION_DOMAIN: &[u8] = CO_ATTESTATION_DOMAIN_V2;
 
+/// Prefixo dedicado de separação de domínio V2 (SHA-256) para derivação de
+/// `report_data` com vínculo simultâneo de `workload_id` e [`TrustedBaseManifest`].
+pub const CO_ATTESTATION_MANIFEST_DOMAIN: &[u8] = b"ARKHE-TEE-COATTEST-MANIFEST-V2";
+
 /// Prefixo de separação de domínio para provas PQ STARK baseadas em hash.
 pub const PQ_STARK_DOMAIN: &[u8] = b"ARKHE-PQ-STARK-HASH-V1";
 
@@ -169,6 +173,7 @@ impl FromStr for ProofSchemeStatus {
 
 /// Política de governança de um esquema de prova (espelho de `ModelRegistry.ProofSchemePolicy`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProofSchemePolicy {
     /// Identificador do esquema de prova.
     pub scheme_id: ProofSchemeId,
@@ -221,6 +226,7 @@ pub fn proof_digest_blake3(proof_bytes: &[u8]) -> [u8; 32] {
 
 /// Envelope de prova ZK/PQ rotulado por esquema emitido por provers off-chain.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SchemeProofEnvelope {
     /// Identificador canônico do esquema de prova.
     pub proof_scheme_id: ProofSchemeId,
@@ -242,6 +248,7 @@ impl SchemeProofEnvelope {
 /// Manifesto explícito da base confiável (*Trusted Base*) embutido em cada
 /// [`TeeCoAttestationBundle`] para verificação independente offline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TrustedBaseManifest {
     /// Resumo criptográfico do código-fonte utilizado no build do enclave.
     pub source_hash: String,
@@ -256,14 +263,33 @@ pub struct TrustedBaseManifest {
 }
 
 impl TrustedBaseManifest {
+    fn is_valid_field(value: &str) -> bool {
+        let trimmed = value.trim();
+        if trimmed.is_empty() || value != trimmed {
+            return false;
+        }
+        if matches!(
+            trimmed.to_ascii_uppercase().as_str(),
+            "TODO" | "TBD" | "N/A" | "UNKNOWN" | "PLACEHOLDER"
+        ) {
+            return false;
+        }
+        let hex_body = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+            .unwrap_or(trimmed);
+        !hex_body.is_empty() && !hex_body.bytes().all(|b| b == b'0')
+    }
+
     /// Retorna `true` somente quando todos os campos obrigatórios do manifesto
-    /// estão preenchidos (não vazios e não compostos apenas por espaços).
+    /// estão preenchidos sem espaços nas bordas, sem placeholders
+    /// (`TODO`/`TBD`/`N/A`/`UNKNOWN`/`PLACEHOLDER`) e sem hashes hexadecimais all-zero.
     pub fn is_complete(&self) -> bool {
-        !self.source_hash.trim().is_empty()
-            && !self.binary_hash.trim().is_empty()
-            && !self.compiler_version.trim().is_empty()
-            && !self.axioms_manifest_hash.trim().is_empty()
-            && !self.enclave_measurement_hex.trim().is_empty()
+        Self::is_valid_field(&self.source_hash)
+            && Self::is_valid_field(&self.binary_hash)
+            && Self::is_valid_field(&self.compiler_version)
+            && Self::is_valid_field(&self.axioms_manifest_hash)
+            && Self::is_valid_field(&self.enclave_measurement_hex)
     }
 
     /// Calcula o resumo determinístico SHA-256 (32 bytes) separado por domínio
@@ -287,14 +313,18 @@ impl TrustedBaseManifest {
 }
 
 /// Pacote de duplo fator combinando um envelope de prova rotulado por esquema
-/// com o compromisso `report_data` TEE WAVS/SGX/TDX vinculado por domínio e
-/// o manifesto obrigatório da base confiável ([`TrustedBaseManifest`]).
+/// com o compromisso `report_data` TEE WAVS/SGX/TDX vinculado por domínio,
+/// a identidade de carga (`workload_id`) e o manifesto obrigatório da base
+/// confiável ([`TrustedBaseManifest`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TeeCoAttestationBundle {
     /// Envelope de prova ZK ou pós-quântico rotulado por esquema.
     pub envelope: SchemeProofEnvelope,
     /// Resumo da ação ou liquidação vinculado à atestação TEE.
     pub action_digest: Digest32,
+    /// Identificador criptográfico obrigatório da carga de trabalho (`workload_id`).
+    pub workload_id: Digest32,
     /// Compromisso `report_data` TEE derivado de 64 bytes.
     pub report_data: ReportData64,
     /// Manifesto explícito e obrigatório da base confiável do enclave.
@@ -430,20 +460,24 @@ pub fn derive_co_attestation_report_data_v1(
 }
 
 /// Deriva o `report_data` canônico V2 de 64 bytes vinculando `scheme_tag`,
-/// `action_digest`, `proof_digest` e `manifest_digest` ([`TrustedBaseManifest::digest`]):
-/// `SHA-256("ARKHE-TEE-COATTEST-V2" || scheme_tag || action_digest || proof_digest || manifest_digest)`
+/// `action_digest`, `proof_digest`, `workload_id` e `manifest_digest`
+/// ([`TrustedBaseManifest::digest`]) sob o domínio dedicado
+/// [`CO_ATTESTATION_MANIFEST_DOMAIN`]:
+/// `SHA-256("ARKHE-TEE-COATTEST-MANIFEST-V2" || scheme_tag || action_digest || proof_digest || workload_id || manifest_digest)`
 /// nos primeiros 32 bytes, preenchido com zeros nos 32 bytes finais.
 pub fn derive_co_attestation_report_data_with_manifest(
     scheme: ProofSchemeId,
     action_digest: &Digest32,
     proof_digest: &Digest32,
+    workload_id: &Digest32,
     manifest_digest: &Digest32,
 ) -> [u8; REPORT_DATA_LEN] {
     let mut hasher = Sha256::new();
-    hasher.update(CO_ATTESTATION_DOMAIN);
+    hasher.update(CO_ATTESTATION_MANIFEST_DOMAIN);
     hasher.update(scheme.as_tag().as_bytes());
     hasher.update(action_digest.as_bytes());
     hasher.update(proof_digest.as_bytes());
+    hasher.update(workload_id.as_bytes());
     hasher.update(manifest_digest.as_bytes());
     let digest = hasher.finalize();
 
@@ -453,10 +487,11 @@ pub fn derive_co_attestation_report_data_with_manifest(
 }
 
 /// Constrói um [`TeeCoAttestationBundle`] com `report_data` vinculado por domínio
-/// ao envelope de prova, à ação e ao resumo de [`TrustedBaseManifest`].
+/// ao envelope de prova, à ação, ao `workload_id` e ao resumo de [`TrustedBaseManifest`].
 pub fn build_co_attestation_bundle(
     envelope: SchemeProofEnvelope,
     action_digest: Digest32,
+    workload_id: Digest32,
     trusted_base_manifest: TrustedBaseManifest,
     issued_at_secs: u64,
 ) -> TeeCoAttestationBundle {
@@ -466,11 +501,13 @@ pub fn build_co_attestation_bundle(
         envelope.proof_scheme_id,
         &action_digest,
         &proof_digest,
+        &workload_id,
         &manifest_digest,
     );
     TeeCoAttestationBundle {
         envelope,
         action_digest,
+        workload_id,
         report_data: ReportData64::from(rd),
         trusted_base_manifest,
         issued_at_secs,
@@ -478,11 +515,13 @@ pub fn build_co_attestation_bundle(
 }
 
 /// Verifica se o `report_data` de um [`TeeCoAttestationBundle`] corresponde a
-/// `proof_scheme_id`, `action_digest`, `envelope.proof_bytes` e ao resumo de um
-/// [`TrustedBaseManifest`] completo.
+/// `proof_scheme_id`, `action_digest`, `workload_id`, `envelope.proof_bytes` e
+/// ao resumo de um [`TrustedBaseManifest`] completo.
 pub fn verify_co_attestation_binding(bundle: &TeeCoAttestationBundle) -> bool {
     if bundle.envelope.proof_bytes.is_empty()
         || bundle.envelope.image_id == Digest32::from([0u8; 32])
+        || bundle.action_digest == Digest32::from([0u8; 32])
+        || bundle.workload_id == Digest32::from([0u8; 32])
         || !bundle.trusted_base_manifest.is_complete()
         || bundle.issued_at_secs == 0
     {
@@ -493,6 +532,7 @@ pub fn verify_co_attestation_binding(bundle: &TeeCoAttestationBundle) -> bool {
         bundle.envelope.proof_scheme_id,
         &bundle.action_digest,
         &bundle.envelope.proof_digest(),
+        &bundle.workload_id,
         &manifest_digest,
     );
     bundle.report_data.as_bytes() == &expected
@@ -589,8 +629,13 @@ mod tests {
             axioms_manifest_hash: "33".repeat(32),
             enclave_measurement_hex: "aa".repeat(48),
         };
-        let bundle =
-            build_co_attestation_bundle(env, Digest32::from([0x55u8; 32]), manifest, 1_800_000_000);
+        let bundle = build_co_attestation_bundle(
+            env,
+            Digest32::from([0x55u8; 32]),
+            Digest32::from([0x33u8; 32]),
+            manifest,
+            1_800_000_000,
+        );
         assert!(verify_co_attestation_binding(&bundle));
 
         let mut tampered_scheme = bundle.clone();
@@ -608,6 +653,49 @@ mod tests {
         let mut tampered_compiler = bundle.clone();
         tampered_compiler.trusted_base_manifest.compiler_version = "rustc 1.86.0".to_string();
         assert!(!verify_co_attestation_binding(&tampered_compiler));
+
+        let mut tampered_workload = bundle.clone();
+        tampered_workload.workload_id = Digest32::from([0x99u8; 32]);
+        assert!(!verify_co_attestation_binding(&tampered_workload));
+
+        let mut tampered_action = bundle.clone();
+        tampered_action.action_digest = Digest32::from([0x88u8; 32]);
+        assert!(!verify_co_attestation_binding(&tampered_action));
+    }
+
+    #[test]
+    fn manifest_domain_is_separated_from_workload_domain() {
+        let action = Digest32::from([0x55u8; 32]);
+        let proof = Digest32::from([0x77u8; 32]);
+        let workload = Digest32::from([0x33u8; 32]);
+
+        let with_workload = derive_co_attestation_report_data_with_workload(
+            ProofSchemeId::Bn254Groth16,
+            &action,
+            &proof,
+            &workload,
+        );
+        let with_manifest = derive_co_attestation_report_data_with_manifest(
+            ProofSchemeId::Bn254Groth16,
+            &action,
+            &proof,
+            &workload,
+            &workload,
+        );
+
+        assert_ne!(CO_ATTESTATION_MANIFEST_DOMAIN, CO_ATTESTATION_DOMAIN);
+        assert_ne!(with_workload, with_manifest);
+        assert_eq!(&with_manifest[32..], &[0u8; 32]);
+
+        let mut expected = Sha256::new();
+        expected.update(b"ARKHE-TEE-COATTEST-MANIFEST-V2");
+        expected.update(b"PROOF_SCHEME_BN254_GROTH16");
+        expected.update([0x55u8; 32]);
+        expected.update([0x77u8; 32]);
+        expected.update([0x33u8; 32]);
+        expected.update([0x33u8; 32]);
+        let expected_digest = expected.finalize();
+        assert_eq!(&with_manifest[..32], expected_digest.as_slice());
     }
 
     #[test]

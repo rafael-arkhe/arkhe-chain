@@ -1,16 +1,21 @@
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from containment_mounts import evaluate_cases
-from native_candidate_assessors import baseline, evaluate, inventory_matches
-from native_unified_adapter import NativeAdapter, NativeTrial
-from run_native_unified import claim_plan
-from run_resource_trial import LIMITS
-from unified_containment_runner import VECTORS, make_plan
+SCRIPTS_DIR = Path(__file__).resolve().parents[1]
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from containment_mounts import evaluate_cases  # noqa: E402
+from native_candidate_assessors import baseline, evaluate, inventory_matches  # noqa: E402
+from native_unified_adapter import NativeAdapter, NativeTrial  # noqa: E402
+from run_native_unified import claim_plan  # noqa: E402
+from run_resource_trial import LIMITS  # noqa: E402
+from unified_containment_runner import VECTORS, make_plan  # noqa: E402
 
 
 def oracle():

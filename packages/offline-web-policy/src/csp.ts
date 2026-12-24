@@ -197,6 +197,219 @@ export function buildVercelSecurityHeaders(
   };
 }
 
+export interface TrustedTypesReportOnlyOptions {
+  /** Lista explícita de nomes de políticas Trusted Types permitidas. Padrão: ["angular", "angular#bundler", "arkhe-worker"]. */
+  readonly policies?: readonly string[];
+  /** URI opcional para envio de relatórios de violação (`report-uri`). */
+  readonly reportUri?: string;
+  /** Nome opcional do grupo de relatório (`report-to`). */
+  readonly reportTo?: string;
+}
+
+export const DEFAULT_TRUSTED_TYPES_POLICIES: readonly string[] = [
+  "angular",
+  "angular#bundler",
+  "arkhe-worker",
+];
+
+const TRUSTED_TYPES_POLICY_NAME_PATTERN = /^[a-zA-Z0-9#=_/@.%-]+$/;
+const FORBIDDEN_TRUSTED_TYPES_TOKENS = new Set([
+  "allow-duplicates",
+  "'allow-duplicates'",
+  "trusted-types-eval",
+  "'trusted-types-eval'",
+  "*",
+  "'none'",
+  "none",
+]);
+
+function assertAllowedTrustedTypesPolicy(policy: string): string {
+  const trimmed = policy.trim();
+  if (!trimmed) {
+    throw new Error("Nome de política Trusted Types vazio não é permitido.");
+  }
+  const normalized = trimmed.toLowerCase();
+  if (FORBIDDEN_TRUSTED_TYPES_TOKENS.has(normalized)) {
+    throw new Error(
+      `Token Trusted Types proibido na diretiva trusted-types: "${trimmed}".`,
+    );
+  }
+  if (!TRUSTED_TYPES_POLICY_NAME_PATTERN.test(trimmed)) {
+    throw new Error(
+      `Nome de política Trusted Types inválido: "${trimmed}".`,
+    );
+  }
+  return trimmed;
+}
+
+const CONTROL_CHAR_PATTERN = /[\r\n\0-\x1f\x7f]/;
+const REPORTING_ENDPOINT_GROUP_PATTERN = /^[a-zA-Z0-9._-]+$/;
+
+export const CSP_VIOLATION_NOISE_CATEGORIES = [
+  "legitimate",
+  "extension",
+  "browser_quirk",
+  "low_volume",
+] as const;
+
+export type CspViolationNoiseCategory =
+  (typeof CSP_VIOLATION_NOISE_CATEGORIES)[number];
+
+export const CSP_REPORT_ACCEPTED_CONTENT_TYPES = [
+  "application/csp-report",
+  "application/reports+json",
+  "application/json",
+] as const;
+
+export type CspReportContentType =
+  (typeof CSP_REPORT_ACCEPTED_CONTENT_TYPES)[number];
+
+export const MAX_CSP_REPORT_BYTES = 65536 as const;
+export const DEDUP_WINDOW_MS = 600_000 as const;
+export const REPORTING_ENDPOINT_GROUP = "csp-endpoint" as const;
+export const REPORT_URI = "/api/csp-report" as const;
+
+export interface CspReportCollectorContract {
+  readonly maxReportBytes: typeof MAX_CSP_REPORT_BYTES;
+  readonly dedupWindowMs: typeof DEDUP_WINDOW_MS;
+  readonly reportingEndpointGroup: typeof REPORTING_ENDPOINT_GROUP;
+  readonly reportUri: typeof REPORT_URI;
+  readonly noiseCategories: readonly CspViolationNoiseCategory[];
+  readonly acceptedContentTypes: readonly CspReportContentType[];
+}
+
+export const CSP_REPORT_COLLECTOR_CONTRACT: CspReportCollectorContract =
+  Object.freeze({
+    maxReportBytes: MAX_CSP_REPORT_BYTES,
+    dedupWindowMs: DEDUP_WINDOW_MS,
+    reportingEndpointGroup: REPORTING_ENDPOINT_GROUP,
+    reportUri: REPORT_URI,
+    noiseCategories: Object.freeze([...CSP_VIOLATION_NOISE_CATEGORIES]),
+    acceptedContentTypes: Object.freeze([...CSP_REPORT_ACCEPTED_CONTENT_TYPES]),
+  });
+
+export interface CanonicalCspViolation {
+  readonly documentUri: string;
+  readonly violatedDirective: string;
+  readonly blockedUri: string;
+  readonly scriptSample: string;
+  readonly sourceFile: string;
+  readonly disposition: string;
+}
+
+export interface CspReportRecord {
+  readonly appScope: string;
+  readonly fingerprint: string;
+  readonly category: CspViolationNoiseCategory;
+  readonly receivedAt: string;
+  readonly violation: CanonicalCspViolation;
+}
+
+export interface CspReportHandlerOptions {
+  readonly appScope: string;
+  readonly maxBytes?: number;
+  readonly dedupWindowMs?: number;
+  readonly maxDedupEntries?: number;
+  readonly now?: () => number;
+  readonly onReport?: (record: CspReportRecord) => void;
+}
+
+function assertValidReportUri(uri: string, callerName: string): string {
+  if (CONTROL_CHAR_PATTERN.test(uri)) {
+    throw new Error(
+      `reportUri inválido (caracteres de controle/CRLF proibidos) em ${callerName}: "${uri}".`,
+    );
+  }
+  const trimmedUri = uri.trim();
+  if (
+    !trimmedUri ||
+    /[\s;"\\]/.test(trimmedUri) ||
+    trimmedUri.startsWith("//")
+  ) {
+    throw new Error(`reportUri inválido em ${callerName}: "${uri}".`);
+  }
+  if (!trimmedUri.startsWith("/")) {
+    assertAllowedOrigin(trimmedUri, "reportUri");
+  }
+  return trimmedUri;
+}
+
+function assertValidReportToGroup(group: string, callerName: string): string {
+  if (CONTROL_CHAR_PATTERN.test(group)) {
+    throw new Error(
+      `reportTo inválido (caracteres de controle/CRLF proibidos) em ${callerName}: "${group}".`,
+    );
+  }
+  const trimmedGroup = group.trim();
+  if (!REPORTING_ENDPOINT_GROUP_PATTERN.test(trimmedGroup)) {
+    throw new Error(`reportTo inválido em ${callerName}: "${group}".`);
+  }
+  return trimmedGroup;
+}
+
+/**
+ * Gera o valor do cabeçalho HTTP `Reporting-Endpoints` no formato estruturado
+ * `group="uri"` (W3C Reporting API), com validação fail-closed contra injeção de CRLF.
+ */
+export function buildReportingEndpointsHeader(
+  group: string = REPORTING_ENDPOINT_GROUP,
+  uri: string = REPORT_URI,
+): string {
+  const validGroup = assertValidReportToGroup(
+    group,
+    "buildReportingEndpointsHeader",
+  );
+  const validUri = assertValidReportUri(uri, "buildReportingEndpointsHeader");
+  return `${validGroup}="${validUri}"`;
+}
+
+/**
+ * Gera o valor de cabeçalho `Content-Security-Policy-Report-Only` para Trusted Types.
+ * Proíbe explicitamente `'allow-duplicates'`, `'trusted-types-eval'` e curingas (`*`).
+ */
+export function buildTrustedTypesReportOnlyCsp(
+  options: TrustedTypesReportOnlyOptions = {},
+): string {
+  const {
+    policies = DEFAULT_TRUSTED_TYPES_POLICIES,
+    reportUri,
+    reportTo,
+  } = options;
+
+  if (policies.length === 0) {
+    throw new Error(
+      "A diretiva trusted-types exige pelo menos uma política nomeada.",
+    );
+  }
+
+  const validatedPolicies = dedupe(
+    policies.map((policy) => assertAllowedTrustedTypesPolicy(policy)),
+  );
+
+  const directives = [
+    "require-trusted-types-for 'script'",
+    `trusted-types ${validatedPolicies.join(" ")}`,
+  ];
+
+  if (reportUri !== undefined) {
+    const validUri = assertValidReportUri(
+      reportUri,
+      "buildTrustedTypesReportOnlyCsp",
+    );
+    directives.push(`report-uri ${validUri}`);
+  }
+
+  if (reportTo !== undefined) {
+    const validGroup = assertValidReportToGroup(
+      reportTo,
+      "buildTrustedTypesReportOnlyCsp",
+    );
+    directives.push(`report-to ${validGroup}`);
+  }
+
+  return directives.join("; ");
+}
+
 /**
  * Faz o parse de uma string CSP em mapa normalizado de diretiva -> lista de tokens.
  */

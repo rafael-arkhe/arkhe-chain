@@ -77,6 +77,12 @@ def test_soc_rules_cover_l10_quarantine_and_safety_sidecar() -> None:
         assert annotations.get("mttd_slo") and annotations.get("mttr_slo")
         assert annotations.get("mttd_target") and annotations.get("mttr_target")
 
+    assert (rules_by_name["ArkheSocL10QuarantineActive"].get("labels") or {}).get(
+        "mitre_atlas_tactic"
+    ) == "impact", (
+        "Alerta `ArkheSocL10QuarantineActive` deve declarar `labels.mitre_atlas_tactic: impact`."
+    )
+
     # Teste negativo fail-closed: deletar alertas L10/Safety Sidecar deve falhar auditoria
     runbooks = ROOT / "ops/runbooks"
     for dropped_alert in expected_specs:
@@ -100,6 +106,30 @@ def test_soc_rules_cover_l10_quarantine_and_safety_sidecar() -> None:
                 f"Remover `{dropped_alert}` deveria falhar com PROM_SOC_L10_SIDECAR_ALERT_MISSING, "
                 f"obtido: {findings}"
             )
+
+    # Teste negativo fail-closed: remover mitre_atlas_tactic: impact de ArkheSocL10QuarantineActive
+    with tempfile.TemporaryDirectory() as tmp:
+        ops_tmp = Path(tmp) / "ops"
+        prom_copy = _copy_tree(PROMETHEUS, ops_tmp / "prometheus")
+        runbooks_copy = _copy_tree(runbooks, ops_tmp / "runbooks")
+        mut_path = prom_copy / "soc-security-rules.yml"
+        mut_doc = yaml.safe_load(mut_path.read_text(encoding="utf-8"))
+        for grp in mut_doc.get("groups", []):
+            for rule in grp.get("rules", []):
+                if rule.get("alert") == "ArkheSocL10QuarantineActive":
+                    (rule.get("labels") or {}).pop("mitre_atlas_tactic", None)
+        mut_path.write_text(yaml.safe_dump(mut_doc), encoding="utf-8")
+
+        findings = soc.audit_falco_and_prometheus_soc(
+            prom_copy,
+            base=Path(tmp),
+            runbooks_dir=runbooks_copy,
+        )
+        codes = {f.code for f in findings}
+        assert soc.SOC_MITRE_ATLAS_TACTIC_MISSING in codes, (
+            "Remover `mitre_atlas_tactic: impact` de `ArkheSocL10QuarantineActive` deveria falhar "
+            f"com {soc.SOC_MITRE_ATLAS_TACTIC_MISSING}, obtido: {findings}"
+        )
 
 
 def test_pb_ir_05_loopback_scrape_and_blindspot_alerts_enforced() -> None:
@@ -224,6 +254,14 @@ def test_pb_ir_05_loopback_scrape_and_blindspot_alerts_enforced() -> None:
 
 def test_soc_rules_cover_ai_cost_harvesting_dos_and_rag_chaff() -> None:
     """Garante cobertura SOC para Cost Harvesting, DoS de IA e RAG Chaff com falha fail-closed."""
+    assert soc.REQUIRED_MITRE_ATLAS_TACTICS == (
+        "collection",
+        "discovery",
+        "defense_evasion",
+        "exfiltration",
+        "impact",
+    )
+
     soc_rules_path = PROMETHEUS / "soc-security-rules.yml"
     soc_doc = yaml.safe_load(soc_rules_path.read_text(encoding="utf-8"))
     groups = {g["name"]: g for g in soc_doc.get("groups", []) if isinstance(g, dict)}
@@ -270,6 +308,9 @@ def test_soc_rules_cover_ai_cost_harvesting_dos_and_rag_chaff() -> None:
         assert labels.get("severity") == expected_severity
         assert str(labels.get("soc")).lower() == "true"
         assert labels.get("mitre_atlas"), f"Alerta `{alert_name}` deve declarar label mitre_atlas."
+        assert labels.get("mitre_atlas_tactic") == "impact", (
+            f"Alerta `{alert_name}` deve declarar `labels.mitre_atlas_tactic: impact`."
+        )
         annotations = rule.get("annotations") or {}
         assert annotations.get("runbook_url") == expected_runbook
         assert annotations.get("mttd_target") and annotations.get("mttr_target")
@@ -312,6 +353,57 @@ def test_soc_rules_cover_ai_cost_harvesting_dos_and_rag_chaff() -> None:
             assert "PROM_SOC_AI_SECURITY_ALERT_MISSING" in codes, (
                 f"Remover `{dropped_alert}` deveria falhar com PROM_SOC_AI_SECURITY_ALERT_MISSING, "
                 f"obtido: {findings}"
+            )
+
+    # Teste negativo fail-closed: remover mitre_atlas_tactic: impact de cada um dos 3 alertas
+    for mutated_alert in expected_specs:
+        with tempfile.TemporaryDirectory() as tmp:
+            ops_tmp = Path(tmp) / "ops"
+            prom_copy = _copy_tree(PROMETHEUS, ops_tmp / "prometheus")
+            runbooks_copy = _copy_tree(runbooks, ops_tmp / "runbooks")
+            mut_path = prom_copy / "soc-security-rules.yml"
+            mut_doc = yaml.safe_load(mut_path.read_text(encoding="utf-8"))
+            for grp in mut_doc.get("groups", []):
+                for rule in grp.get("rules", []):
+                    if rule.get("alert") == mutated_alert:
+                        (rule.get("labels") or {}).pop("mitre_atlas_tactic", None)
+            mut_path.write_text(yaml.safe_dump(mut_doc), encoding="utf-8")
+
+            findings = soc.audit_falco_and_prometheus_soc(
+                prom_copy,
+                base=Path(tmp),
+                runbooks_dir=runbooks_copy,
+            )
+            codes = {f.code for f in findings}
+            assert soc.SOC_MITRE_ATLAS_TACTIC_MISSING in codes, (
+                f"Remover `mitre_atlas_tactic: impact` de `{mutated_alert}` deveria falhar com "
+                f"{soc.SOC_MITRE_ATLAS_TACTIC_MISSING}, obtido: {findings}"
+            )
+
+    # Teste negativo fail-closed: omitir qualquer uma das 5 táticas obrigatórias MITRE ATLAS
+    for dropped_tactic in soc.REQUIRED_MITRE_ATLAS_TACTICS:
+        with tempfile.TemporaryDirectory() as tmp:
+            ops_tmp = Path(tmp) / "ops"
+            prom_copy = _copy_tree(PROMETHEUS, ops_tmp / "prometheus")
+            runbooks_copy = _copy_tree(runbooks, ops_tmp / "runbooks")
+            mut_path = prom_copy / "soc-security-rules.yml"
+            mut_doc = yaml.safe_load(mut_path.read_text(encoding="utf-8"))
+            for grp in mut_doc.get("groups", []):
+                for rule in grp.get("rules", []):
+                    labels = rule.get("labels") or {}
+                    if labels.get("mitre_atlas_tactic") == dropped_tactic:
+                        labels.pop("mitre_atlas_tactic", None)
+            mut_path.write_text(yaml.safe_dump(mut_doc), encoding="utf-8")
+
+            findings = soc.audit_falco_and_prometheus_soc(
+                prom_copy,
+                base=Path(tmp),
+                runbooks_dir=runbooks_copy,
+            )
+            codes = {f.code for f in findings}
+            assert soc.SOC_MITRE_ATLAS_TACTIC_MISSING in codes, (
+                f"Omitir a tática `{dropped_tactic}` de `soc-security-rules.yml` deveria falhar "
+                f"com {soc.SOC_MITRE_ATLAS_TACTIC_MISSING}, obtido: {findings}"
             )
 
 

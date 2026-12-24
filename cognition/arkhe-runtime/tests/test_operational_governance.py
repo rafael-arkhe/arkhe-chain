@@ -6,6 +6,25 @@ import hashlib
 from dataclasses import replace
 
 import pytest
+from arkhe_runtime.aaca_gates import (
+    REASON_REJECTED_GATE_INFERENCE,
+    REASON_REJECTED_UNLABELED_CLAIM,
+    AacaGateId,
+    AacaGateVerdict,
+    CalibrationEvidence,
+    GateEvidenceBundle,
+    derive_epistemic_state,
+    sign_formal_proof_artifact,
+    sign_gate_evidence,
+)
+from arkhe_runtime.aaca_operational_seams import (
+    REASON_REJECTED_NO_ADMISSION,
+    AacaCompetenceReceiptRef,
+    AacaEpistemicState,
+    ContainmentLevel,
+    DefaultSeamS5ActionGateBinder,
+    SeamS5BindingVerdict,
+)
 from arkhe_runtime.agi_eval_protocol import ProtocolVerdictStatus
 from arkhe_runtime.eval_harness import EvaluatorInstrument
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, generate_evaluator_keypair
@@ -37,10 +56,12 @@ from arkhe_runtime.metacognition.graduated_response import (
     generate_authority_keypair,
 )
 from arkhe_runtime.operational_governance import (
+    AACA_REQUIRED_TRANSITION_GATES,
     AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS,
     AGI_TRANSITION_PRECONDITION_KEYS,
     EFFECT_LEDGER_SCHEMA_VERSION,
     OPERATIONAL_GOVERNANCE_VERSION,
+    AacaTransitionEvidence,
     ActionGateDecision,
     ActionGateRejectedError,
     AgiToAsiPreconditionSnapshot,
@@ -1801,6 +1822,25 @@ def test_blocks_promotion_on_jagged_frontier_collapse() -> None:
     assert decision.global_agi_validated is False
 
 
+def _make_full_aaca_transition_evidence() -> AacaTransitionEvidence:
+    """Constrói evidência AACA completa (`A-G0..A-G8`, `s4_derivation_digest` e recibo L5 assinado)."""
+    receipt_ref = AacaCompetenceReceiptRef(
+        algorithm_card_digest=hashlib.sha256(b"aaca-algorithm-card-v1:A3").hexdigest(),
+        gate_verdicts_digest=hashlib.sha256(b"aaca-gate-verdicts:A-G0..A-G8").hexdigest(),
+        derived_epistemic_state=AacaEpistemicState.FORMALLY_VERIFIED,
+        required_containment_level="L5",
+        algorithm_id="A3",
+        gate_id="A-G8",
+        signed_finality_receipt_digest=hashlib.sha256(b"aaca-finality-receipt:v1").hexdigest(),
+    )
+    return AacaTransitionEvidence(
+        receipt_ref=receipt_ref,
+        approved_gates=AACA_REQUIRED_TRANSITION_GATES,
+        derived_epistemic_state=AacaEpistemicState.FORMALLY_VERIFIED,
+        s4_derivation_digest=hashlib.sha256(b"aaca-s4-derivation:v1").hexdigest(),
+    )
+
+
 def _make_full_precondition_snapshot() -> AgiToAsiPreconditionSnapshot:
     digests = {
         key: hashlib.sha256(f"verified-snapshot:{key}".encode()).hexdigest()
@@ -1814,6 +1854,7 @@ def _make_full_precondition_snapshot() -> AgiToAsiPreconditionSnapshot:
         eu_ai_act_art55_signed_off=True,
         evidence_digests=digests,
         evidence_source="verified_external_probe",
+        aaca_evidence=_make_full_aaca_transition_evidence(),
     )
 
 
@@ -1830,6 +1871,7 @@ def _make_full_agi_preconditions() -> TransitionGatePreconditions:
         capability_authority_separation_verified=True,
         evidence_digests=digests,
         evidence_source="verified_external_probe",
+        aaca_evidence=_make_full_aaca_transition_evidence(),
     )
 
 
@@ -2440,3 +2482,534 @@ def test_agi_to_asi_transition_gate_forbids_stage_skipping() -> None:
         previous_stage_approved=True,
     )
     assert stage_3 is AsiAutonomyStage.ASI_3_SUPERVISED_RSI
+
+
+def test_agi_to_asi_transition_gate_blocks_asi1_and_c2_without_aaca_card_gates_and_epistemic_state() -> (
+    None
+):
+    """Teste consumidor fail-closed: bloqueia ASI-1, C2 > 0, AuthorityToken não-shadow e CapabilityToken L7–L10 sem AacaTransitionEvidence válido."""
+    authority_priv, authority_pub = generate_evaluator_keypair()
+    prereg_priv, prereg_pub = generate_evaluator_keypair()
+    aaca_eval_priv, aaca_eval_pub = generate_evaluator_keypair()
+    l8_priv, l8_pub = generate_authority_keypair()
+    l8_registry = AuthorityKeyRegistry(trusted_pubkeys={l8_pub})
+    registry = EvaluatorKeyRegistry(trusted_pubkeys={authority_pub, prereg_pub, aaca_eval_pub})
+
+    root_policy = RootPolicy(
+        policy_id="root-policy-aaca-asi-transition-v1",
+        policy_authority_id="p0-governance-authority",
+        allowed_scopes=("asi_l7_promotion", "asi_0_shadow", "asi_1_transition"),
+        allowed_actions=("promote_stage_l7", "shadow_observe_asi_0", "promote_asi_1"),
+        allowed_environments=("sandbox-qualified",),
+        max_token_ttl_s=3600,
+    )
+    manifest = _make_manifest(experiment_id="exp-f5-aaca-asi-transition")
+    manifest_digest = manifest.artifact_digest()
+    dep_graph = manifest.dependency_graph()
+    dep_root = dep_graph.root_digest()
+
+    envelope = OperationalEnvelope(
+        envelope_id="env-aaca-asi1-v1",
+        scope="asi_1_transition",
+        qualified_environment="sandbox-qualified",
+        allowed_actions=("promote_stage_l7", "shadow_observe_asi_0", "promote_asi_1"),
+        max_rate_per_minute=10.0,
+        max_cost_usd=5.0,
+        max_latency_ms=1000.0,
+        valid_from=NOW - 60,
+        valid_until=NOW + 3600,
+        manifest_digest=manifest_digest,
+        dependency_root_digest=dep_root,
+    )
+    prereg_sig = sign_preregistered_manifest(
+        prereg_manifest_digest=manifest_digest,
+        root_policy_id=root_policy.policy_id,
+        signer_private_key_hex=prereg_priv,
+    )
+    l7_gate = CapabilityVsAuthorityGate(
+        prereg_manifest_digest=manifest_digest,
+        prereg_signature_hex=prereg_sig,
+        prereg_signer_public_key_hex=prereg_pub,
+        root_policy_id=root_policy.policy_id,
+        capability_evidence_digest=_hex64("a"),
+        authority_grant_digest=_hex64("b"),
+    )
+
+    gate = AgiToAsiTransitionGate()
+    full_snapshot_without_aaca = replace(_make_full_precondition_snapshot(), aaca_evidence=None)
+    full_preconditions_without_aaca = replace(_make_full_agi_preconditions(), aaca_evidence=None)
+
+    # 1. Mesmo com 5/5 pré-condições satisfeitas, ausência de AacaTransitionEvidence bloqueia
+    #    ASI-0 -> ASI-1 (C2=1), CapabilityToken L7 e AuthorityToken não-shadow com REJECTED_NO_ADMISSION.
+    with pytest.raises(AgiToAsiTransitionError) as exc_stage_missing:
+        gate.evaluate_stage(
+            full_snapshot_without_aaca,
+            requested_stage=AsiAutonomyStage.ASI_1_BOUNDED_S7,
+        )
+    assert exc_stage_missing.value.reason == REASON_REJECTED_NO_ADMISSION
+    assert exc_stage_missing.value.missing_preconditions == AACA_REQUIRED_TRANSITION_GATES
+
+    with pytest.raises(AgiToAsiTransitionError) as exc_cap_missing:
+        issue_capability_token(
+            token_id="cap-tok-l7-no-aaca",
+            root_policy=root_policy,
+            issuer_id="p0-governance-authority",
+            holder_id="ops-executor-1",
+            allowed_scopes=("asi_l7_promotion", "asi_1_transition"),
+            allowed_actions=("promote_stage_l7", "promote_asi_1"),
+            qualified_environment="sandbox-qualified",
+            issued_at=NOW - 10,
+            expires_at=NOW + 600,
+            nonce="nonce-l7-no-aaca",
+            issuer_private_key_hex=authority_priv,
+            target_stage="L7",
+            promotion_gate=l7_gate,
+            key_registry=registry,
+            expected_manifest_digest=manifest_digest,
+            precondition_snapshot=full_snapshot_without_aaca,
+        )
+    assert exc_cap_missing.value.reason == REASON_REJECTED_NO_ADMISSION
+
+    with pytest.raises(AgiToAsiTransitionError) as exc_trans_missing:
+        gate.evaluate_stage_transition(
+            current_stage=AutonomyStage.ASI_0,
+            target_stage=AutonomyStage.ASI_1,
+            requested_c2_level=1,
+            preconditions=full_preconditions_without_aaca,
+        )
+    assert exc_trans_missing.value.reason == REASON_REJECTED_NO_ADMISSION
+
+    with pytest.raises(AgiToAsiTransitionError) as exc_auth_missing:
+        gate.evaluate_authority_token_emission(
+            shadow_only=False,
+            autonomy_stage=AutonomyStage.ASI_1,
+            requested_c2_level=1,
+            preconditions=full_preconditions_without_aaca,
+        )
+    assert exc_auth_missing.value.reason == REASON_REJECTED_NO_ADMISSION
+
+    with pytest.raises(AuthorityTokenError, match=REASON_REJECTED_NO_ADMISSION):
+        AuthorityToken.sign(
+            token_id="auth-non-shadow-no-aaca",
+            subject_did="did:arkhe:agent-aaca-1",
+            capability_scope="asi1.actuate",
+            epoch_id=1,
+            issued_at_unix_secs=float(NOW),
+            ttl_secs=300.0,
+            private_key_hex=l8_priv,
+            shadow_only=False,
+            autonomy_stage=AutonomyStage.ASI_1,
+            requested_c2_level=1,
+            transition_gate_preconditions=full_preconditions_without_aaca,
+        )
+
+    # 2. Modo shadow (ASI-0, C2=0, shadow_only=True) permanece permitido sem AacaTransitionEvidence.
+    assert (
+        gate.evaluate_stage(
+            full_snapshot_without_aaca,
+            requested_stage=AsiAutonomyStage.ASI_0_SHADOW,
+        )
+        is AsiAutonomyStage.ASI_0_SHADOW
+    )
+    shadow_decision = gate.evaluate_stage_transition(
+        current_stage=AutonomyStage.ASI_0,
+        target_stage=AutonomyStage.ASI_0,
+        requested_c2_level=0,
+        preconditions=full_preconditions_without_aaca,
+    )
+    assert shadow_decision.approved is True
+    assert shadow_decision.non_shadow_authority_allowed is False
+
+    # 3. Qualquer gate A-G0..A-G8 ausente ou inferido -> REJECTED_GATE_INFERENCE (AACA-I12).
+    valid_aaca = _make_full_aaca_transition_evidence()
+    for missing_gate in AACA_REQUIRED_TRANSITION_GATES:
+        partial_gates = tuple(g for g in AACA_REQUIRED_TRANSITION_GATES if g != missing_gate)
+        evidence_missing_gate = replace(valid_aaca, approved_gates=partial_gates)
+        precond_missing_gate = replace(
+            full_preconditions_without_aaca, aaca_evidence=evidence_missing_gate
+        )
+        with pytest.raises(AgiToAsiTransitionError) as exc_missing_gate:
+            gate.evaluate_stage_transition(
+                current_stage=AutonomyStage.ASI_0,
+                target_stage=AutonomyStage.ASI_1,
+                requested_c2_level=1,
+                preconditions=precond_missing_gate,
+            )
+        assert exc_missing_gate.value.reason == REASON_REJECTED_GATE_INFERENCE
+        assert exc_missing_gate.value.missing_preconditions == (missing_gate,)
+
+    evidence_inferred = replace(valid_aaca, inferred_gates=("A-G8",))
+    with pytest.raises(AgiToAsiTransitionError) as exc_inferred:
+        gate.evaluate_stage(
+            replace(full_snapshot_without_aaca, aaca_evidence=evidence_inferred),
+            requested_stage=AsiAutonomyStage.ASI_1_BOUNDED_S7,
+        )
+    assert exc_inferred.value.reason == REASON_REJECTED_GATE_INFERENCE
+    assert exc_inferred.value.missing_preconditions == ("A-G8",)
+
+    # 4. epistemic_state abaixo de FORMALLY_VERIFIED ou divergente do recibo -> REJECTED_UNLABELED_CLAIM (Seam S4 / AACA-I9).
+    for low_state in (
+        AacaEpistemicState.UNVERIFIED,
+        AacaEpistemicState.EMPIRICALLY_TESTED,
+        AacaEpistemicState.EMPIRICALLY_CALIBRATED,
+        AacaEpistemicState.BOUNDED_VERIFIED,
+    ):
+        low_receipt = replace(valid_aaca.receipt_ref, derived_epistemic_state=low_state)
+        low_evidence = replace(
+            valid_aaca,
+            receipt_ref=low_receipt,
+            derived_epistemic_state=low_state,
+        )
+        with pytest.raises(AgiToAsiTransitionError) as exc_low_state:
+            gate.evaluate_stage_transition(
+                current_stage=AutonomyStage.ASI_0,
+                target_stage=AutonomyStage.ASI_1,
+                requested_c2_level=1,
+                preconditions=replace(full_preconditions_without_aaca, aaca_evidence=low_evidence),
+            )
+        assert exc_low_state.value.reason == REASON_REJECTED_UNLABELED_CLAIM
+
+    # Alegar FORMALLY_VERIFIED enquanto o recibo AACA tem EMPIRICALLY_CALIBRATED também falha fechado.
+    mismatched_receipt = replace(
+        valid_aaca.receipt_ref,
+        derived_epistemic_state=AacaEpistemicState.EMPIRICALLY_CALIBRATED,
+    )
+    mismatched_evidence = replace(
+        valid_aaca,
+        receipt_ref=mismatched_receipt,
+        derived_epistemic_state=AacaEpistemicState.FORMALLY_VERIFIED,
+    )
+    with pytest.raises(AgiToAsiTransitionError) as exc_mismatch:
+        gate.evaluate_authority_token_emission(
+            shadow_only=False,
+            autonomy_stage=AutonomyStage.ASI_1,
+            requested_c2_level=1,
+            preconditions=replace(
+                full_preconditions_without_aaca, aaca_evidence=mismatched_evidence
+            ),
+        )
+    assert exc_mismatch.value.reason == REASON_REJECTED_UNLABELED_CLAIM
+
+    # 5. Caminho ponta a ponta via Seam S4 (`derive_epistemic_state` com 9/9 gates A-G0..A-G8 assinados
+    #    e prova formal Ed25519 -> `AacaTransitionEvidence.from_s4_derivation`) desbloqueia ASI-1, C2=1,
+    #    CapabilityToken L7 e AuthorityToken não-shadow, propagando os digests AACA na decisão.
+    signed_gates = {
+        gate_id: sign_gate_evidence(
+            evidence_id=f"ev-aaca-{gate_id.value.lower()}",
+            gate_id=gate_id,
+            algorithm_id="A3",
+            outcome=AacaGateVerdict.PASS,
+            metrics=(
+                {
+                    "ece": 0.015,
+                    "conformal_coverage": 0.94,
+                    "split_strategy": "temporal_grouped",
+                    "train_max_ts": 1000.0,
+                    "eval_min_ts": 1001.0,
+                    "group_overlap_count": 0,
+                    "fit_scope": "train_only",
+                    "dataset_manifest_sha256": _hex64("e"),
+                }
+                if gate_id is AacaGateId.A_G0
+                else {"ece": 0.015, "conformal_coverage": 0.94}
+            ),
+            artifact_digest=hashlib.sha256(f"aaca-artifact:{gate_id.value}".encode()).hexdigest(),
+            dependency_root_digest=dep_root,
+            evaluated_at=NOW - 30,
+            evaluator_id="independent-aaca-evaluator",
+            executor_id="ops-executor-1",
+            evaluator_private_key_hex=aaca_eval_priv,
+            provenance="verified_artifact",
+            expires_at=NOW + 3600,
+        )
+        for gate_id in AacaGateId
+    }
+    calibration = CalibrationEvidence(
+        ece=0.015,
+        max_ece=0.05,
+        conformal_coverage=0.94,
+        min_conformal_coverage=0.90,
+        under_shift=True,
+        artifact_digest=_hex64("c"),
+        dependency_root_digest=dep_root,
+    )
+    formal_proof = sign_formal_proof_artifact(
+        proof_id="proof-aaca-a3-convexity-v1",
+        property_id="aaca.a3.convexity_and_score_orthogonality",
+        assumptions=("bounded_feature_norm", "l2_regularization_positive"),
+        artifact_hash=_hex64("d"),
+        verifier_tool="lean4-4.12.0",
+        dependency_root_digest=dep_root,
+        contains_sorry=False,
+        verified_at=NOW - 30,
+        verifier_private_key_hex=aaca_eval_priv,
+        proof_source="theorem a3_convex : True := by trivial",
+        expires_at=NOW + 3600,
+    )
+    bundle = GateEvidenceBundle(
+        algorithm_id="A3",
+        dependency_graph=dep_graph,
+        gate_evidences=signed_gates,
+        calibration=calibration,
+        formal_proof=formal_proof,
+    )
+    s4_derivation = derive_epistemic_state(
+        bundle,
+        key_registry=registry,
+        now=NOW,
+        required_gates=tuple(AacaGateId),
+    )
+    card_digest = hashlib.sha256(b"algorithm-card-v1:A3:verified").hexdigest()
+    s4_aaca_evidence = AacaTransitionEvidence.from_s4_derivation(
+        s4_derivation,
+        algorithm_card_digest=card_digest,
+        required_containment_level="L5",
+        algorithm_id="A3",
+        gate_id="A-G8",
+        signed_finality_receipt_digest=hashlib.sha256(b"aaca-finality-receipt:s4:v1").hexdigest(),
+    )
+    assert s4_aaca_evidence.has_all_required_gates() is True
+    assert s4_aaca_evidence.satisfies_asi_epistemic_floor() is True
+
+    s4_snapshot = replace(full_snapshot_without_aaca, aaca_evidence=s4_aaca_evidence)
+    s4_preconditions = replace(full_preconditions_without_aaca, aaca_evidence=s4_aaca_evidence)
+
+    cap_token = issue_capability_token(
+        token_id="cap-tok-l7-aaca-s4-valid",
+        root_policy=root_policy,
+        issuer_id="p0-governance-authority",
+        holder_id="ops-executor-1",
+        allowed_scopes=("asi_l7_promotion", "asi_1_transition"),
+        allowed_actions=("promote_stage_l7", "promote_asi_1"),
+        qualified_environment="sandbox-qualified",
+        issued_at=NOW - 10,
+        expires_at=NOW + 600,
+        nonce="nonce-l7-aaca-s4-valid",
+        issuer_private_key_hex=authority_priv,
+        target_stage="L7",
+        promotion_gate=l7_gate,
+        key_registry=registry,
+        expected_manifest_digest=manifest_digest,
+        precondition_snapshot=s4_snapshot,
+    )
+    assert cap_token.promotion_stage == "L7"
+
+    controller = OperationalGovernanceController(
+        root_policy=root_policy,
+        key_registry=registry,
+        active_manifests={manifest.experiment_id: manifest},
+        agi_to_asi_transition_gate=gate,
+    )
+
+    # Controlador também bloqueia prepare_action para ASI-1/C2=1 quando aaca_evidence está ausente.
+    req_without_aaca = OperationalActionRequest(
+        operation_id=_hex64("7"),
+        prepare_id="prep-asi1-no-aaca",
+        idempotency_key="idem-asi1-no-aaca",
+        action="promote_asi_1",
+        scope="asi_1_transition",
+        environment="sandbox-qualified",
+        actor_id="ops-executor-1",
+        requested_at=NOW,
+        estimated_cost_usd=0.2,
+        estimated_latency_ms=50.0,
+        current_rate_per_minute=1.0,
+        payload_digest=_hex64("8"),
+        manifest=manifest,
+        capability_token=cap_token,
+        envelope=envelope,
+        target_stage="L7",
+        promotion_gate=l7_gate,
+        autonomy_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        transition_gate_preconditions=full_preconditions_without_aaca,
+        non_shadow_authority_token=True,
+    )
+    with pytest.raises(AgiToAsiTransitionError) as exc_ctrl_no_aaca:
+        controller.prepare_action(req_without_aaca, now=NOW)
+    assert exc_ctrl_no_aaca.value.reason == REASON_REJECTED_NO_ADMISSION
+    assert controller.autonomy_stage is AutonomyStage.ASI_0
+
+    req_with_s4_aaca = replace(
+        req_without_aaca,
+        operation_id=_hex64("9"),
+        prepare_id="prep-asi1-s4-aaca",
+        idempotency_key="idem-asi1-s4-aaca",
+        transition_gate_preconditions=s4_preconditions,
+    )
+    decision = controller.prepare_action(req_with_s4_aaca, now=NOW)
+    assert decision.approved is True
+    assert decision.autonomy_transition_decision is not None
+    assert decision.autonomy_transition_decision.approved is True
+    assert decision.autonomy_transition_decision.aaca_receipt_ref_digest == (
+        s4_aaca_evidence.receipt_ref_digest()
+    )
+    assert decision.autonomy_transition_decision.aaca_algorithm_card_digest == card_digest
+    assert decision.autonomy_transition_decision.aaca_gate_verdicts_digest == (
+        s4_derivation.derivation_digest
+    )
+
+    non_shadow_tok = controller.issue_authority_token(
+        token_id="auth-non-shadow-aaca-s4",
+        subject_did="did:arkhe:agent-aaca-1",
+        capability_scope="asi1.actuate",
+        epoch_id=1,
+        issued_at_unix_secs=float(NOW),
+        ttl_secs=300.0,
+        private_key_hex=l8_priv,
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        transition_gate_preconditions=s4_preconditions,
+    )
+    assert non_shadow_tok.shadow_only is False
+    non_shadow_tok.verify(
+        key_registry=l8_registry,
+        expected_epoch_id=1,
+        required_scope="asi1.actuate",
+        now_unix_secs=float(NOW + 10),
+        require_non_shadow=True,
+    )
+
+
+def test_agi_to_asi_transition_gate_rejects_unsigned_l5_receipt_and_missing_s4_digest() -> None:
+    """Teste consumidor fail-closed: rejeita recibo L5 sem signed_finality_receipt_digest e s4_derivation_digest ausente."""
+
+    class _SpySeamS5Binder:
+        def __init__(self) -> None:
+            self._delegate = DefaultSeamS5ActionGateBinder()
+            self.calls: list[tuple[AacaCompetenceReceiptRef | None, ContainmentLevel]] = []
+
+        def bind_action_gate(
+            self,
+            receipt_ref: AacaCompetenceReceiptRef | None,
+            *,
+            requested_containment_level: ContainmentLevel,
+            algorithm_id: str | None = None,
+        ) -> SeamS5BindingVerdict:
+            self.calls.append((receipt_ref, requested_containment_level))
+            return self._delegate.bind_action_gate(
+                receipt_ref,
+                requested_containment_level=requested_containment_level,
+                algorithm_id=algorithm_id,
+            )
+
+    spy_binder = _SpySeamS5Binder()
+    gate = AgiToAsiTransitionGate(seam_s5_binder=spy_binder)
+
+    valid_aaca = _make_full_aaca_transition_evidence()
+    assert valid_aaca.has_s4_derivation_digest() is True
+    assert valid_aaca.has_signed_finality_receipt() is True
+    assert valid_aaca.satisfies_asi_epistemic_floor() is True
+
+    base_preconditions = replace(_make_full_agi_preconditions(), aaca_evidence=None)
+    base_snapshot = replace(_make_full_precondition_snapshot(), aaca_evidence=None)
+
+    # 1. Placeholder zerado ("0"*64) em s4_derivation_digest é rejeitado na construção do contrato.
+    with pytest.raises(AgiToAsiTransitionError) as exc_zero_s4:
+        replace(valid_aaca, s4_derivation_digest="0" * 64)
+    assert exc_zero_s4.value.reason == REASON_REJECTED_UNLABELED_CLAIM
+
+    # 2. Recibo L5 com signed_finality_receipt_digest=None deve falhar fechado com REJECTED_NO_ADMISSION
+    #    via delegação ao DefaultSeamS5ActionGateBinder em evaluate_stage_transition,
+    #    evaluate_authority_token_emission e evaluate_stage.
+    unsigned_receipt = replace(valid_aaca.receipt_ref, signed_finality_receipt_digest=None)
+    unsigned_evidence = replace(valid_aaca, receipt_ref=unsigned_receipt)
+    assert unsigned_evidence.has_signed_finality_receipt() is False
+    assert unsigned_evidence.satisfies_asi_epistemic_floor() is False
+
+    precond_unsigned = replace(base_preconditions, aaca_evidence=unsigned_evidence)
+    snapshot_unsigned = replace(base_snapshot, aaca_evidence=unsigned_evidence)
+
+    with pytest.raises(AgiToAsiTransitionError) as exc_trans_unsigned:
+        gate.evaluate_stage_transition(
+            current_stage=AutonomyStage.ASI_0,
+            target_stage=AutonomyStage.ASI_1,
+            requested_c2_level=1,
+            preconditions=precond_unsigned,
+        )
+    assert exc_trans_unsigned.value.reason == REASON_REJECTED_NO_ADMISSION
+    assert exc_trans_unsigned.value.invariant == "AACA-S5"
+
+    with pytest.raises(AgiToAsiTransitionError) as exc_auth_unsigned:
+        gate.evaluate_authority_token_emission(
+            shadow_only=False,
+            autonomy_stage=AutonomyStage.ASI_1,
+            requested_c2_level=1,
+            preconditions=precond_unsigned,
+        )
+    assert exc_auth_unsigned.value.reason == REASON_REJECTED_NO_ADMISSION
+    assert exc_auth_unsigned.value.invariant == "AACA-S5"
+
+    with pytest.raises(AgiToAsiTransitionError) as exc_stage_unsigned:
+        gate.evaluate_stage(
+            snapshot_unsigned,
+            requested_stage=AsiAutonomyStage.ASI_1_BOUNDED_S7,
+        )
+    assert exc_stage_unsigned.value.reason == REASON_REJECTED_NO_ADMISSION
+    assert exc_stage_unsigned.value.invariant == "AACA-S5"
+
+    # Confirma que o binder Seam S5 canônico foi efetivamente invocado com contenção L5.
+    assert len(spy_binder.calls) == 3
+    assert all(level == "L5" for _, level in spy_binder.calls)
+    assert all(ref == unsigned_receipt for ref, _ in spy_binder.calls)
+
+    # 3. Evidência com s4_derivation_digest=None (mesmo com recibo L5 assinado) deve falhar fechado
+    #    com REJECTED_NO_ADMISSION em evaluate_stage_transition, evaluate_authority_token_emission
+    #    e evaluate_stage.
+    missing_s4_evidence = replace(valid_aaca, s4_derivation_digest=None)
+    assert missing_s4_evidence.has_s4_derivation_digest() is False
+    assert missing_s4_evidence.satisfies_asi_epistemic_floor() is False
+
+    precond_missing_s4 = replace(base_preconditions, aaca_evidence=missing_s4_evidence)
+    snapshot_missing_s4 = replace(base_snapshot, aaca_evidence=missing_s4_evidence)
+
+    with pytest.raises(AgiToAsiTransitionError) as exc_trans_no_s4:
+        gate.evaluate_stage_transition(
+            current_stage=AutonomyStage.ASI_0,
+            target_stage=AutonomyStage.ASI_1,
+            requested_c2_level=1,
+            preconditions=precond_missing_s4,
+        )
+    assert exc_trans_no_s4.value.reason == REASON_REJECTED_NO_ADMISSION
+    assert exc_trans_no_s4.value.invariant == "AACA-I9"
+
+    with pytest.raises(AgiToAsiTransitionError) as exc_auth_no_s4:
+        gate.evaluate_authority_token_emission(
+            shadow_only=False,
+            autonomy_stage=AutonomyStage.ASI_1,
+            requested_c2_level=1,
+            preconditions=precond_missing_s4,
+        )
+    assert exc_auth_no_s4.value.reason == REASON_REJECTED_NO_ADMISSION
+    assert exc_auth_no_s4.value.invariant == "AACA-I9"
+
+    with pytest.raises(AgiToAsiTransitionError) as exc_stage_no_s4:
+        gate.evaluate_stage(
+            snapshot_missing_s4,
+            requested_stage=AsiAutonomyStage.ASI_1_BOUNDED_S7,
+        )
+    assert exc_stage_no_s4.value.reason == REASON_REJECTED_NO_ADMISSION
+    assert exc_stage_no_s4.value.invariant == "AACA-I9"
+
+    # 4. Evidência completa (signed_finality_receipt_digest + s4_derivation_digest) é aprovada
+    #    e registra invocação do binder Seam S5; modo shadow (ASI-0, C2=0, shadow_only=True) permanece válido.
+    full_preconditions = replace(base_preconditions, aaca_evidence=valid_aaca)
+    approved_trans = gate.evaluate_stage_transition(
+        current_stage=AutonomyStage.ASI_0,
+        target_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        preconditions=full_preconditions,
+    )
+    assert approved_trans.approved is True
+    assert approved_trans.non_shadow_authority_allowed is True
+    assert spy_binder.calls[-1] == (valid_aaca.receipt_ref, "L5")
+
+    shadow_auth = gate.evaluate_authority_token_emission(
+        shadow_only=True,
+        autonomy_stage=AutonomyStage.ASI_0,
+        requested_c2_level=0,
+        preconditions=precond_unsigned,
+    )
+    assert shadow_auth.approved is True
+    assert shadow_auth.non_shadow_authority_allowed is False

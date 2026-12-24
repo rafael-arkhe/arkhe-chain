@@ -11,6 +11,7 @@ pub mod match_summary;
 pub mod measurement;
 pub mod output_proof;
 pub mod release;
+pub mod release_index;
 pub mod review;
 pub mod work;
 pub mod worker;
