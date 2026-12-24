@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -27,6 +28,59 @@ ALLOWED_EPISTEMIC_STATUSES: frozenset[str] = frozenset(
         "TECHNICAL_EVIDENCE_ONLY",
         "PENDING_LEGAL_REVIEW",
     }
+)
+
+ALLOWED_CONSENT_STATUSES: frozenset[str] = frozenset(
+    {
+        "EXPLICIT_OPT_IN",
+        "PUBLIC_DOMAIN",
+        "OPEN_LICENSE_VERIFIED",
+        "CONTRACTUAL_LICENSE",
+    }
+)
+
+ALLOWED_COPYRIGHT_LEGAL_BASES: frozenset[str] = frozenset(
+    {
+        "EU_CDSM_ART_4_TDM_NO_OPTOUT",
+        "EXPLICIT_LICENSE_GRANT",
+        "PUBLIC_DOMAIN",
+        "STATUTORY_RESEARCH_EXCEPTION",
+    }
+)
+
+ALLOWED_BENCHMARK_OVERLAP_IMPACTS: frozenset[str] = frozenset(
+    {
+        "NONE",
+        "MITIGATED_ZERO_OVERLAP",
+        "DECONTAMINATED_VERIFIED",
+    }
+)
+
+FORBIDDEN_PROVENANCE_LICENSES: frozenset[str] = frozenset(
+    {
+        "UNKNOWN",
+        "UNLICENSED",
+        "PROPRIETARY_UNLICENSED",
+        "NONE",
+        "N/A",
+    }
+)
+
+_SEMVER_DATA_CARD_RE = re.compile(r"^v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
+
+REQUIRED_PROVENANCE_RECORD_FIELDS: tuple[str, ...] = (
+    "source",
+    "license",
+    "consent_status",
+    "copyright_legal_basis",
+    "contamination_flags",
+    "benchmark_overlap_impact",
+)
+
+REQUIRED_VERSIONED_DATA_CARD_FIELDS: tuple[str, ...] = (
+    "version",
+    "hash",
+    "changelog",
 )
 
 REQUIRED_TOP_LEVEL_FIELDS: tuple[str, ...] = (
@@ -58,6 +112,8 @@ REQUIRED_ART_53_1_C_D_FIELDS: tuple[str, ...] = (
     "tdm_opt_out_policy",
     "f1_sha256_manifests",
     "lgpd_m6_retention",
+    "training_data_provenance_records",
+    "versioned_data_card",
     "artifacts",
     "scripts",
     "tests",
@@ -92,6 +148,13 @@ ERR_PATH_TRAVERSAL = "EU_AI_ACT_PATH_TRAVERSAL"
 ERR_REFERENCED_PATH_MISSING = "EU_AI_ACT_REFERENCED_PATH_MISSING"
 ERR_REFERENCED_PATH_EMPTY = "EU_AI_ACT_REFERENCED_PATH_EMPTY"
 ERR_VALIDATOR_NOT_IMPLEMENTED = "EU_AI_ACT_VALIDATOR_NOT_IMPLEMENTED"
+ERR_MISSING_TRAINING_DATA_PROVENANCE = "EU_AI_ACT_MISSING_TRAINING_DATA_PROVENANCE"
+ERR_INVALID_CONSENT_STATUS = "EU_AI_ACT_INVALID_CONSENT_STATUS"
+ERR_INVALID_COPYRIGHT_LEGAL_BASIS = "EU_AI_ACT_INVALID_COPYRIGHT_LEGAL_BASIS"
+ERR_CONTAMINATION_FLAGGED = "EU_AI_ACT_CONTAMINATION_FLAGGED"
+ERR_INVALID_BENCHMARK_OVERLAP_IMPACT = "EU_AI_ACT_INVALID_BENCHMARK_OVERLAP_IMPACT"
+ERR_MISSING_VERSIONED_DATA_CARD = "EU_AI_ACT_MISSING_VERSIONED_DATA_CARD"
+ERR_INVALID_VERSIONED_DATA_CARD = "EU_AI_ACT_INVALID_VERSIONED_DATA_CARD"
 
 EU_AI_ACT_GPAI_SCHEMA: dict[str, Any] = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -119,6 +182,20 @@ EU_AI_ACT_GPAI_SCHEMA: dict[str, Any] = {
         "art_53_1_c_d_training_data_and_copyright": {
             "type": "object",
             "required": list(REQUIRED_ART_53_1_C_D_FIELDS),
+            "properties": {
+                "training_data_provenance_records": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "type": "object",
+                        "required": list(REQUIRED_PROVENANCE_RECORD_FIELDS),
+                    },
+                },
+                "versioned_data_card": {
+                    "type": "object",
+                    "required": list(REQUIRED_VERSIONED_DATA_CARD_FIELDS),
+                },
+            },
         },
         "art_55_systemic_risk_mitigation": {
             "type": "object",
@@ -130,6 +207,27 @@ EU_AI_ACT_GPAI_SCHEMA: dict[str, Any] = {
         },
     },
 }
+
+
+@dataclass(frozen=True)
+class TrainingDataProvenanceRecord:
+    """Registro tipado de proveniência de dados de treinamento (EU AI Act Art. 53(1)(c)/(d))."""
+
+    source: str
+    license: str
+    consent_status: str
+    copyright_legal_basis: str
+    contamination_flags: tuple[str, ...]
+    benchmark_overlap_impact: str
+
+
+@dataclass(frozen=True)
+class VersionedDataCard:
+    """Data card versionado com versão semântica, hash SHA-256 e changelog (EU AI Act Art. 53)."""
+
+    version: str
+    hash: str
+    changelog: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -457,7 +555,11 @@ def _validate_package_internal(
     art53_cd = _validate_required_section_fields(
         payload.get("art_53_1_c_d_training_data_and_copyright"),
         section_name="art_53_1_c_d_training_data_and_copyright",
-        required_fields=REQUIRED_ART_53_1_C_D_FIELDS,
+        required_fields=tuple(
+            f
+            for f in REQUIRED_ART_53_1_C_D_FIELDS
+            if f not in {"training_data_provenance_records", "versioned_data_card"}
+        ),
         violations=violations,
     )
     if art53_cd is not None:

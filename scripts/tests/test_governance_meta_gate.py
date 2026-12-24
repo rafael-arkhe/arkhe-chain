@@ -355,6 +355,117 @@ class EuAiActGpaiComplianceTests(unittest.TestCase):
             v_bad_json, _ = ceag.validate_package_file(bad_json, repo_root=ROOT)
             self.assertEqual([v.code for v in v_bad_json], [ceag.ERR_INVALID_JSON])
 
+    def test_gpai_promotion_rejects_missing_consent_legal_basis_or_datacard(self) -> None:
+        """Teste consumidor fail-closed: checker EU AI Act GPAI exige proveniência completa e VersionedDataCard."""
+        self.assertIn("training_data_provenance_records", ceag.REQUIRED_ART_53_1_C_D_FIELDS)
+        self.assertIn("versioned_data_card", ceag.REQUIRED_ART_53_1_C_D_FIELDS)
+        self.assertTrue(hasattr(ceag, "TrainingDataProvenanceRecord"))
+        self.assertTrue(hasattr(ceag, "VersionedDataCard"))
+
+        package_path = ROOT / ceag.DEFAULT_PACKAGE_REL
+        base_payload = json.loads(package_path.read_text(encoding="utf-8"))
+
+        # 1. Remoção de training_data_provenance_records -> falha fechado
+        no_prov = json.loads(json.dumps(base_payload))
+        no_prov["art_53_1_c_d_training_data_and_copyright"].pop(
+            "training_data_provenance_records", None
+        )
+        v_no_prov = ceag.validate_package_structure(no_prov, repo_root=ROOT)
+        self.assertTrue(
+            any(
+                v.code
+                in {ceag.ERR_MISSING_REQUIRED_FIELD, ceag.ERR_MISSING_TRAINING_DATA_PROVENANCE}
+                and "training_data_provenance_records" in v.field
+                for v in v_no_prov
+            ),
+            msg=v_no_prov,
+        )
+
+        # 2. consent_status ausente ou revogado -> falha fechado
+        bad_consent = json.loads(json.dumps(base_payload))
+        bad_consent["art_53_1_c_d_training_data_and_copyright"][
+            "training_data_provenance_records"
+        ] = [
+            {
+                "source": "arkhe-curated/pt-br-tech-code-v1",
+                "license": "Apache-2.0",
+                "consent_status": "OPT_OUT",
+                "copyright_legal_basis": "EXPLICIT_LICENSE_GRANT",
+                "contamination_flags": [],
+                "benchmark_overlap_impact": "NONE",
+            }
+        ]
+        v_consent = ceag.validate_package_structure(bad_consent, repo_root=ROOT)
+        self.assertTrue(
+            any(v.code == ceag.ERR_INVALID_CONSENT_STATUS for v in v_consent),
+            msg=v_consent,
+        )
+
+        # 3. copyright_legal_basis ausente ou inválida -> falha fechado
+        bad_basis = json.loads(json.dumps(base_payload))
+        bad_basis["art_53_1_c_d_training_data_and_copyright"][
+            "training_data_provenance_records"
+        ] = [
+            {
+                "source": "arkhe-curated/pt-br-tech-code-v1",
+                "license": "Apache-2.0",
+                "consent_status": "OPEN_LICENSE_VERIFIED",
+                "copyright_legal_basis": "",
+                "contamination_flags": [],
+                "benchmark_overlap_impact": "NONE",
+            }
+        ]
+        v_basis = ceag.validate_package_structure(bad_basis, repo_root=ROOT)
+        self.assertTrue(
+            any(v.code == ceag.ERR_INVALID_COPYRIGHT_LEGAL_BASIS for v in v_basis),
+            msg=v_basis,
+        )
+
+        # 4. contamination_flags preenchida -> falha fechado
+        contaminated = json.loads(json.dumps(base_payload))
+        contaminated["art_53_1_c_d_training_data_and_copyright"][
+            "training_data_provenance_records"
+        ] = [
+            {
+                "source": "arkhe-curated/pt-br-tech-code-v1",
+                "license": "Apache-2.0",
+                "consent_status": "OPEN_LICENSE_VERIFIED",
+                "copyright_legal_basis": "EXPLICIT_LICENSE_GRANT",
+                "contamination_flags": ["f2_overlap_flag"],
+                "benchmark_overlap_impact": "NONE",
+            }
+        ]
+        v_contam = ceag.validate_package_structure(contaminated, repo_root=ROOT)
+        self.assertTrue(
+            any(v.code == ceag.ERR_CONTAMINATION_FLAGGED for v in v_contam),
+            msg=v_contam,
+        )
+
+        # 5. Remoção de versioned_data_card ou hash nulo -> falha fechado
+        no_card = json.loads(json.dumps(base_payload))
+        no_card["art_53_1_c_d_training_data_and_copyright"].pop("versioned_data_card", None)
+        v_no_card = ceag.validate_package_structure(no_card, repo_root=ROOT)
+        self.assertTrue(
+            any(
+                v.code in {ceag.ERR_MISSING_REQUIRED_FIELD, ceag.ERR_MISSING_VERSIONED_DATA_CARD}
+                and "versioned_data_card" in v.field
+                for v in v_no_card
+            ),
+            msg=v_no_card,
+        )
+
+        bad_card = json.loads(json.dumps(base_payload))
+        bad_card["art_53_1_c_d_training_data_and_copyright"]["versioned_data_card"] = {
+            "version": "1.0.0",
+            "hash": "0" * 64,
+            "changelog": [],
+        }
+        v_bad_card = ceag.validate_package_structure(bad_card, repo_root=ROOT)
+        self.assertTrue(
+            any(v.code == ceag.ERR_INVALID_VERSIONED_DATA_CARD for v in v_bad_card),
+            msg=v_bad_card,
+        )
+
 
 class NistAiRmfMatrixTests(unittest.TestCase):
     """Testes de contrato e consumidor fail-closed para NIST AI RMF 1.0 e AI 600-1."""

@@ -187,6 +187,41 @@ DEFAULT_PTBR_FERTILITY_CORPUS_SHA256: str = (
 REQUIRED_FERTILITY_CORPUS_DOMAINS: frozenset[str] = frozenset({"pt-br", "code", "digits"})
 REQUIRED_CONTAMINATION_EVAL_FAMILIES: tuple[str, ...] = ("f2", "f6")
 UNPINNED_MODEL_PIN_ID = "unpinned"
+TRAINING_DATA_PROVENANCE_SCHEMA_VERSION = "arkhe.f1.training-data-provenance.v1"
+VERSIONED_DATA_CARD_SCHEMA_VERSION = "arkhe.f1.versioned-data-card.v1"
+ALLOWED_CONSENT_STATUSES: frozenset[str] = frozenset(
+    {
+        "EXPLICIT_OPT_IN",
+        "PUBLIC_DOMAIN",
+        "OPEN_LICENSE_VERIFIED",
+        "CONTRACTUAL_LICENSE",
+    }
+)
+ALLOWED_COPYRIGHT_LEGAL_BASES: frozenset[str] = frozenset(
+    {
+        "EU_CDSM_ART_4_TDM_NO_OPTOUT",
+        "EXPLICIT_LICENSE_GRANT",
+        "PUBLIC_DOMAIN",
+        "STATUTORY_RESEARCH_EXCEPTION",
+    }
+)
+ALLOWED_BENCHMARK_OVERLAP_IMPACTS: frozenset[str] = frozenset(
+    {
+        "NONE",
+        "MITIGATED_ZERO_OVERLAP",
+        "DECONTAMINATED_VERIFIED",
+    }
+)
+FORBIDDEN_PROVENANCE_LICENSES: frozenset[str] = frozenset(
+    {
+        "UNKNOWN",
+        "UNLICENSED",
+        "PROPRIETARY_UNLICENSED",
+        "NONE",
+        "N/A",
+    }
+)
+_SEMVER_DATA_CARD_RE = re.compile(r"^v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
 
 FORBIDDEN_AUTO_GRANT_AUTHORITIES: frozenset[str] = frozenset(
     {
@@ -2444,6 +2479,76 @@ class TokenizerFertilityBenchmarkReport:
 
 
 @dataclass(frozen=True)
+class TrainingDataProvenanceRecord:
+    """Registro tipado de proveniência de dados de treinamento para conformidade GPAI (F1 / Art. 53)."""
+
+    source: str
+    license: str
+    consent_status: str
+    copyright_legal_basis: str
+    contamination_flags: tuple[str, ...] = ()
+    benchmark_overlap_impact: str = "NONE"
+    schema_version: str = TRAINING_DATA_PROVENANCE_SCHEMA_VERSION
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        return {
+            "benchmark_overlap_impact": self.benchmark_overlap_impact,
+            "consent_status": self.consent_status,
+            "contamination_flags": list(self.contamination_flags)
+            if isinstance(self.contamination_flags, Sequence)
+            and not isinstance(self.contamination_flags, (str, bytes))
+            else [],
+            "copyright_legal_basis": self.copyright_legal_basis,
+            "license": self.license,
+            "schema_version": self.schema_version,
+            "source": self.source,
+        }
+
+    def canonical_digest(self) -> str:
+        return sha256_canonical(self.to_canonical_dict())
+
+
+@dataclass(frozen=True)
+class VersionedDataCard:
+    """Data card versionado e imutável de conjunto de treinamento para promoção GPAI (F1 / Art. 53)."""
+
+    version: str
+    hash: str
+    changelog: tuple[str, ...]
+    schema_version: str = VERSIONED_DATA_CARD_SCHEMA_VERSION
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        return {
+            "changelog": list(self.changelog)
+            if isinstance(self.changelog, Sequence) and not isinstance(self.changelog, (str, bytes))
+            else [],
+            "hash": self.hash,
+            "schema_version": self.schema_version,
+            "version": self.version,
+        }
+
+    def canonical_digest(self) -> str:
+        return sha256_canonical(self.to_canonical_dict())
+
+
+def validate_gpai_training_data_provenance(
+    provenance_records: Sequence[TrainingDataProvenanceRecord] | None,
+    data_card: VersionedDataCard | None,
+) -> dict[str, Any]:
+    """Interface do validador fail-closed de proveniência GPAI e VersionedDataCard (F1)."""
+    return {
+        "data_card": data_card.to_canonical_dict()
+        if isinstance(data_card, VersionedDataCard)
+        else None,
+        "training_data_provenance": [
+            record.to_canonical_dict()
+            for record in (provenance_records or ())
+            if isinstance(record, TrainingDataProvenanceRecord)
+        ],
+    }
+
+
+@dataclass(frozen=True)
 class PretrainingDataTokenizerContract:
     """Subcontrato fail-closed F1 de dados de pré-treino, deduplicação, anti-contaminação e tokenizer."""
 
@@ -2452,6 +2557,8 @@ class PretrainingDataTokenizerContract:
     minhash_lsh: MinHashLshConfig
     contamination_filter: ContaminationFilterSpec
     tokenizer: FrozenBpeTokenizerSpec
+    training_data_provenance: tuple[TrainingDataProvenanceRecord, ...] = ()
+    data_card: VersionedDataCard | None = None
 
     def to_canonical_dict(self) -> dict[str, Any]:
         model_scale = _require_finite_number(
@@ -2756,6 +2863,7 @@ def validate_pretraining_data_contract(
     *,
     pretraining_texts: Sequence[str] = (),
     eval_texts_by_suite: Mapping[str, Sequence[str]] | None = None,
+    require_gpai_provenance: bool = False,
 ) -> None:
     """Valida fail-closed o subcontrato de dados de pré-treino e tokenizer BPE congelado."""
     if not isinstance(contract, PretrainingDataTokenizerContract):
@@ -3488,12 +3596,16 @@ class ExperimentManifest:
     humanoid_envelope_prereg: HumanoidEnvelopePrereg | None = None
     harness_attribution: HarnessAttributionSummary | None = None
     algorithm_card: AlgorithmCardV1 | None = None
+    is_gpai_promotion: bool = False
+    training_data_provenance: tuple[TrainingDataProvenanceRecord, ...] = ()
+    versioned_data_card: VersionedDataCard | None = None
 
     def validate(
         self,
         *,
         require_measured_mup_evidence: bool = True,
         require_measured_tokenizer_fertility: bool = False,
+        require_gpai_data_provenance: bool = False,
     ) -> None:
         if self.schema_version != EXPERIMENT_CONTRACT_SCHEMA_VERSION:
             raise ExperimentContractError(
@@ -5540,6 +5652,9 @@ class FineTuningAdapterArtifact:
 
 
 __all__ = [
+    "ALLOWED_BENCHMARK_OVERLAP_IMPACTS",
+    "ALLOWED_CONSENT_STATUSES",
+    "ALLOWED_COPYRIGHT_LEGAL_BASES",
     "ALLOWED_FINETUNING_BACKENDS",
     "ALLOWED_FINETUNING_METHODS",
     "ALLOWED_FINETUNING_QUANTIZATION_BITS",
@@ -5560,6 +5675,7 @@ __all__ = [
     "FINETUNING_ADAPTER_ARTIFACT_SCHEMA_VERSION",
     "FINETUNING_DATASET_MANIFEST_SCHEMA_VERSION",
     "FORBIDDEN_AUTO_GRANT_AUTHORITIES",
+    "FORBIDDEN_PROVENANCE_LICENSES",
     "GLOBAL_AGI_CLAIM_SCOPE",
     "HARNESS_ATTRIBUTION_SCHEMA_VERSION",
     "HARNESS_EVOLUTION_CONTRACT_SCHEMA_VERSION",
@@ -5583,7 +5699,9 @@ __all__ = [
     "REQUIRED_TOKENIZER_KIND",
     "SHARD_VERIFICATION_REPORT_DOMAIN",
     "TOKENIZER_FERTILITY_REPORT_SCHEMA_VERSION",
+    "TRAINING_DATA_PROVENANCE_SCHEMA_VERSION",
     "UNPINNED_MODEL_PIN_ID",
+    "VERSIONED_DATA_CARD_SCHEMA_VERSION",
     "AcceptanceCriteria",
     "ActorIdentity",
     "AdversarialPreregProbe",
@@ -5641,8 +5759,10 @@ __all__ = [
     "TokenizerFertilityBenchmarkReport",
     "TokenizerFertilityEntry",
     "TokenizerFertilityReport",
+    "TrainingDataProvenanceRecord",
     "UNMEASURED_TOKENIZER_FERTILITY_REASON",
     "VerdictRecord",
+    "VersionedDataCard",
     "assert_independent_evaluator",
     "assert_prereg_metrics_and_thresholds_unchanged",
     "evaluate_harness_selection_round",
@@ -5657,6 +5777,7 @@ __all__ = [
     "transition_task_state",
     "validate_criteria_integrity",
     "validate_finetuning_dataset_contamination",
+    "validate_gpai_training_data_provenance",
     "validate_pretraining_data_contract",
     "validate_seed_completeness",
     "verify_cognitive_prereg_contract",
