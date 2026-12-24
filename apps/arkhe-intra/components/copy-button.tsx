@@ -1,7 +1,6 @@
 'use client';
-import { useEffect, useRef, useState } from 'react';
 import { Check, Copy } from 'lucide-react';
-import { copyTextToClipboard } from '@/lib/client';
+import { useClipboardCopy } from '@/lib/use-clipboard-copy';
 
 export interface CopyButtonProps {
   readonly value: string;
@@ -41,60 +40,26 @@ export function CopyButton({
   onCopySuccess,
   onCopyError,
 }: CopyButtonProps) {
-  const [status, setStatus] = useState<'idle' | 'copied' | 'failed'>('idle');
-  const [announcement, setAnnouncement] = useState('');
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const mountedRef = useRef(true);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      if (timerRef.current) {
-        clearTimeout(timerRef.current);
-        timerRef.current = null;
-      }
-    };
-  }, []);
-
-  function scheduleReset() {
-    if (timerRef.current) {
-      clearTimeout(timerRef.current);
-    }
-    timerRef.current = setTimeout(() => {
-      if (mountedRef.current) {
-        setStatus('idle');
-      }
-      timerRef.current = null;
-    }, resetDelayMs);
-  }
+  const { status, announcement, copy, reset, liveRegionProps } = useClipboardCopy({
+    resetDelayMs,
+    copiedAnnouncement,
+    errorAnnouncement: failedAnnouncement,
+    onSuccess: onCopySuccess,
+    onError: onCopyError,
+  });
 
   async function handleClick(event: React.MouseEvent<HTMLButtonElement>) {
     if (stopPropagation) {
       event.stopPropagation();
     }
-    const result = await copyTextToClipboard(value);
-    if (!mountedRef.current) {
-      return;
-    }
-    if (result.ok) {
-      setStatus('copied');
-      setAnnouncement(copiedAnnouncement);
-      onCopySuccess?.();
-      scheduleReset();
-    } else {
-      setStatus('failed');
-      setAnnouncement(failedAnnouncement || result.error);
-      onCopyError?.();
-      scheduleReset();
-    }
+    await copy(value);
   }
 
   const visibleText =
     label !== undefined
       ? status === 'copied'
         ? copiedLabel
-        : status === 'failed'
+        : status === 'error'
           ? failedLabel
           : label
       : null;
@@ -103,7 +68,7 @@ export function CopyButton({
     ariaLabel !== undefined
       ? status === 'copied'
         ? copiedAnnouncement
-        : status === 'failed'
+        : status === 'error'
           ? failedAnnouncement
           : ariaLabel
       : undefined;
@@ -117,7 +82,7 @@ export function CopyButton({
         aria-label={computedAriaLabel}
         onBlur={() => {
           if (status !== 'idle') {
-            setStatus('idle');
+            reset();
           }
         }}
         onClick={event => void handleClick(event)}
@@ -129,12 +94,7 @@ export function CopyButton({
         )}
         {visibleText}
       </button>
-      <span
-        className="sr-only"
-        role="status"
-        aria-live="polite"
-        aria-atomic="true"
-      >
+      <span className="sr-only" {...liveRegionProps}>
         {announcement}
       </span>
     </>

@@ -267,7 +267,28 @@ function DocumentListContent({ legal = false }: { legal?: boolean }) {
       {dashboard.isPending ? (
         <LoadingCards />
       ) : dashboard.error ? (
-        <Notice error>{dashboard.error.message}</Notice>
+        <Notice error>
+          <div
+            style={{
+              display: 'flex',
+              flexWrap: 'wrap',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 12,
+            }}
+          >
+            <span>{dashboard.error.message}</span>
+            <button
+              type="button"
+              className="button secondary"
+              disabled={dashboard.isFetching}
+              onClick={() => void dashboard.refetch()}
+            >
+              <RotateCcw size={16} aria-hidden="true" />
+              Tentar novamente
+            </button>
+          </div>
+        </Notice>
       ) : docs.length ? (
         <div className="document-grid">
           {docs.map(document => (

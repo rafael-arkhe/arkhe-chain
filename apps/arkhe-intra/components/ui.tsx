@@ -103,6 +103,17 @@ export { LiveStatus, resolveNextLiveMessage } from './live-status';
 export type { LiveMessageResolution, LiveStatusProps } from './live-status';
 export { CopyButton } from './copy-button';
 export type { CopyButtonProps } from './copy-button';
+export {
+  CLIPBOARD_COPY_LIVE_REGION_PROPS,
+  useClipboardCopy,
+} from '../lib/use-clipboard-copy';
+export type {
+  ClipboardCopyLiveRegionProps,
+  ClipboardCopyResetOptions,
+  ClipboardCopyStatus,
+  UseClipboardCopyOptions,
+  UseClipboardCopyResult,
+} from '../lib/use-clipboard-copy';
 export { PasswordField } from './password-field';
 export type { PasswordFieldProps } from './password-field';
 export { SearchFilterField } from './search-filter-field';

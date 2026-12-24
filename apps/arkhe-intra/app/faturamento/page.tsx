@@ -11,6 +11,7 @@ import {
   ExternalLink,
   Plus,
   RefreshCw,
+  RotateCcw,
   ShieldAlert,
   Trash2,
 } from 'lucide-react';
@@ -973,9 +974,30 @@ function FaturamentoPageContent() {
         <LoadingCards />
       ) : plansQuery.isError ? (
         <Notice error>
-          {plansQuery.error instanceof Error
-            ? plansQuery.error.message
-            : 'Não foi possível carregar o catálogo de planos comerciais.'}
+          <div
+            style={{
+              display: 'flex',
+              flexWrap: 'wrap',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 12,
+            }}
+          >
+            <span>
+              {plansQuery.error instanceof Error
+                ? plansQuery.error.message
+                : 'Não foi possível carregar o catálogo de planos comerciais.'}
+            </span>
+            <button
+              type="button"
+              className="button secondary"
+              disabled={plansQuery.isFetching}
+              onClick={() => void plansQuery.refetch()}
+            >
+              <RotateCcw size={16} aria-hidden="true" />
+              Tentar novamente
+            </button>
+          </div>
         </Notice>
       ) : plansData?.mode === 'offline-bypass' && plans.length === 0 ? (
         <Notice>
