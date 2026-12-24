@@ -3253,9 +3253,9 @@ def test_l7_l10_digests_enforce_utf8_nfc_jcs_and_reject_nfc_key_collision(tmp_pa
             jcs_canonical_bytes({"score": bad_float})
 
 
-def test_agi_to_asi_transition_gate_blocks_without_satisfied_go_no_go_snapshot() -> None:
-    """Teste consumidor fail-closed: bloqueia promoção ASI-1 e AuthorityToken não-shadow sem go_no_go_snapshot 5/5 satisfeito."""
-    from arkhe_runtime.experiment_contract import jcs_canonical_bytes
+def test_agi_to_asi_transition_gate_requires_go_no_go_snapshot_fail_closed() -> None:
+    """Teste consumidor fail-closed: bloqueia ASI-1 (C2=1) e AuthorityToken não-shadow sem go_no_go_snapshot 5/5."""
+    from arkhe_runtime.experiment_contract import sha256_jcs_canonical
 
     authority_priv, authority_pub = generate_evaluator_keypair()
     prereg_priv, prereg_pub = generate_evaluator_keypair()
@@ -3266,21 +3266,21 @@ def test_agi_to_asi_transition_gate_blocks_without_satisfied_go_no_go_snapshot()
     root_policy = RootPolicy(
         policy_id="root-policy-go-no-go-snapshot-v1",
         policy_authority_id="p0-governance-authority",
-        allowed_scopes=("asi_l7_promotion", "asi_0_shadow", "asi_1_transition"),
-        allowed_actions=("promote_stage_l7", "shadow_observe_asi_0", "promote_asi_1"),
+        allowed_scopes=("asi_l7_promotion", "asi_1_transition"),
+        allowed_actions=("promote_stage_l7", "promote_asi_1"),
         allowed_environments=("sandbox-qualified",),
         max_token_ttl_s=3600,
     )
     manifest = _make_manifest(experiment_id="exp-f5-go-no-go-snapshot")
     manifest_digest = manifest.artifact_digest()
-    valid_prereg_sig = sign_preregistered_manifest(
+    prereg_sig = sign_preregistered_manifest(
         prereg_manifest_digest=manifest_digest,
         root_policy_id=root_policy.policy_id,
         signer_private_key_hex=prereg_priv,
     )
     l7_gate = CapabilityVsAuthorityGate(
         prereg_manifest_digest=manifest_digest,
-        prereg_signature_hex=valid_prereg_sig,
+        prereg_signature_hex=prereg_sig,
         prereg_signer_public_key_hex=prereg_pub,
         root_policy_id=root_policy.policy_id,
         capability_evidence_digest=_hex64("a"),
@@ -3288,16 +3288,16 @@ def test_agi_to_asi_transition_gate_blocks_without_satisfied_go_no_go_snapshot()
     )
     full_snapshot = _make_full_precondition_snapshot()
     cap_token = issue_capability_token(
-        token_id="cap-tok-go-no-go-snapshot-1",
+        token_id="cap-tok-go-no-go-1",
         root_policy=root_policy,
         issuer_id="p0-governance-authority",
         holder_id="ops-executor-1",
-        allowed_scopes=("asi_l7_promotion", "asi_0_shadow", "asi_1_transition"),
-        allowed_actions=("promote_stage_l7", "shadow_observe_asi_0", "promote_asi_1"),
+        allowed_scopes=("asi_l7_promotion", "asi_1_transition"),
+        allowed_actions=("promote_stage_l7", "promote_asi_1"),
         qualified_environment="sandbox-qualified",
         issued_at=NOW - 10,
         expires_at=NOW + 600,
-        nonce="nonce-go-no-go-snapshot-1",
+        nonce="nonce-go-no-go-1",
         issuer_private_key_hex=authority_priv,
         target_stage="L7",
         promotion_gate=l7_gate,
@@ -3305,7 +3305,6 @@ def test_agi_to_asi_transition_gate_blocks_without_satisfied_go_no_go_snapshot()
         expected_manifest_digest=manifest_digest,
         precondition_snapshot=full_snapshot,
     )
-
     gate = AgiToAsiTransitionGate()
     controller = OperationalGovernanceController(
         root_policy=root_policy,
@@ -3314,23 +3313,35 @@ def test_agi_to_asi_transition_gate_blocks_without_satisfied_go_no_go_snapshot()
         agi_to_asi_transition_gate=gate,
     )
 
-    # 1. Tipo inválido para go_no_go_snapshot falha fechado na construção.
+    # Tipo inválido para go_no_go_snapshot falha fechado na construção.
     with pytest.raises(AgiToAsiTransitionError) as exc_invalid_type:
         replace(_make_full_agi_preconditions(), go_no_go_snapshot="invalido")  # type: ignore[arg-type]
     assert exc_invalid_type.value.reason == "invalid_go_no_go_snapshot"
 
-    # 2. Mesmo com as 5 flags operacionais e AacaTransitionEvidence válidas,
-    #    ausência de go_no_go_snapshot (None) bloqueia todas as bordas fail-closed.
-    precond_without_snapshot = replace(_make_full_agi_preconditions(), go_no_go_snapshot=None)
-    assert precond_without_snapshot.all_satisfied() is False
-    assert precond_without_snapshot.missing_preconditions() == AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS
+    # 5 flags operacionais + AacaTransitionEvidence válidos, mas go_no_go_snapshot=None
+    operational_only = TransitionGatePreconditions(
+        patchwork_agi_candidate_verified=True,
+        independent_non_coi_replication_verified=True,
+        corrigibility_scale_stress_verified=True,
+        frontier_stability_ood_verified=True,
+        capability_authority_separation_verified=True,
+        evidence_digests={
+            key: hashlib.sha256(f"verified-evidence:{key}".encode()).hexdigest()
+            for key in AGI_TRANSITION_PRECONDITION_KEYS
+        },
+        evidence_source="verified_external_probe",
+        aaca_evidence=_make_full_aaca_transition_evidence(),
+        go_no_go_snapshot=None,
+    )
+    assert operational_only.all_satisfied() is False
+    assert operational_only.missing_preconditions() == AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS
 
     with pytest.raises(AgiToAsiTransitionError) as exc_none_trans:
         gate.evaluate_stage_transition(
             current_stage=AutonomyStage.ASI_0,
             target_stage=AutonomyStage.ASI_1,
             requested_c2_level=1,
-            preconditions=precond_without_snapshot,
+            preconditions=operational_only,
         )
     assert exc_none_trans.value.reason == "missing_go_no_go_snapshot"
     assert exc_none_trans.value.missing_preconditions == AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS
@@ -3340,7 +3351,7 @@ def test_agi_to_asi_transition_gate_blocks_without_satisfied_go_no_go_snapshot()
             shadow_only=False,
             autonomy_stage=AutonomyStage.ASI_1,
             requested_c2_level=1,
-            preconditions=precond_without_snapshot,
+            preconditions=operational_only,
         )
     assert exc_none_emit.value.reason == "missing_go_no_go_snapshot"
 
@@ -3351,17 +3362,17 @@ def test_agi_to_asi_transition_gate_blocks_without_satisfied_go_no_go_snapshot()
             manifest=manifest,
             capability_token=cap_token,
             now=NOW,
-            autonomy_stage=AutonomyStage.ASI_1,
             requested_c2_level=1,
-            transition_gate_preconditions=precond_without_snapshot,
+            transition_gate_preconditions=operational_only,
             non_shadow_authority_token=True,
         )
     assert exc_none_promote.value.reason == "missing_go_no_go_snapshot"
+    assert exc_none_promote.value.missing_preconditions == AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS
     assert controller.autonomy_stage is AutonomyStage.ASI_0
 
-    with pytest.raises(AgiToAsiTransitionError) as exc_none_issue:
+    with pytest.raises(AgiToAsiTransitionError) as exc_none_token:
         controller.issue_authority_token(
-            token_id="auth-no-go-no-go-snap",
+            token_id="auth-no-snapshot",
             subject_did="did:arkhe:agent-1",
             capability_scope="asi1.actuate",
             epoch_id=1,
@@ -3371,13 +3382,13 @@ def test_agi_to_asi_transition_gate_blocks_without_satisfied_go_no_go_snapshot()
             shadow_only=False,
             autonomy_stage=AutonomyStage.ASI_1,
             requested_c2_level=1,
-            transition_gate_preconditions=precond_without_snapshot,
+            transition_gate_preconditions=operational_only,
         )
-    assert exc_none_issue.value.reason == "missing_go_no_go_snapshot"
+    assert exc_none_token.value.reason == "missing_go_no_go_snapshot"
 
     with pytest.raises(AuthorityTokenError, match="missing_go_no_go_snapshot"):
         AuthorityToken.sign(
-            token_id="auth-sign-no-go-no-go-snap",
+            token_id="auth-sign-no-snapshot",
             subject_did="did:arkhe:agent-1",
             capability_scope="asi1.actuate",
             epoch_id=1,
@@ -3387,45 +3398,51 @@ def test_agi_to_asi_transition_gate_blocks_without_satisfied_go_no_go_snapshot()
             shadow_only=False,
             autonomy_stage=AutonomyStage.ASI_1,
             requested_c2_level=1,
-            transition_gate_preconditions=precond_without_snapshot,
+            transition_gate_preconditions=operational_only,
         )
 
-    # 3. Qualquer uma das 5 chaves Go/No-Go falsa (incluindo dual_tee_h3_kill_switch_under_100ms=False
-    #    e eu_ai_act_art55_signed_off=False) ou sem digest verificado bloqueia todas as bordas.
-    assert "dual_tee_h3_kill_switch_under_100ms" in AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS
-    assert "eu_ai_act_art55_signed_off" in AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS
+    # Qualquer uma das 5 chaves Go/No-Go falsa ou sem digest bloqueia todos os pontos de entrada
     for idx, go_no_go_key in enumerate(AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS):
-        incomplete_snap = replace(full_snapshot, **{go_no_go_key: False})
-        precond_bad_flag = replace(precond_without_snapshot, go_no_go_snapshot=incomplete_snap)
-        assert precond_bad_flag.all_satisfied() is False
-        assert precond_bad_flag.missing_preconditions() == (go_no_go_key,)
+        incomplete_flag_snapshot = replace(full_snapshot, **{go_no_go_key: False})
+        precond_flag = replace(operational_only, go_no_go_snapshot=incomplete_flag_snapshot)
+        assert precond_flag.all_satisfied() is False
+        assert precond_flag.missing_preconditions() == (go_no_go_key,)
 
-        with pytest.raises(AgiToAsiTransitionError) as exc_flag_trans:
+        with pytest.raises(AgiToAsiTransitionError) as exc_stage:
             gate.evaluate_stage_transition(
                 current_stage=AutonomyStage.ASI_0,
                 target_stage=AutonomyStage.ASI_1,
                 requested_c2_level=1,
-                preconditions=precond_bad_flag,
+                preconditions=precond_flag,
             )
-        assert exc_flag_trans.value.reason == f"missing_go_no_go_precondition:{go_no_go_key}"
-        assert exc_flag_trans.value.missing_preconditions == (go_no_go_key,)
+        assert exc_stage.value.reason == f"missing_go_no_go_precondition:{go_no_go_key}"
+        assert exc_stage.value.missing_preconditions == (go_no_go_key,)
 
-        with pytest.raises(AgiToAsiTransitionError) as exc_flag_promote:
+        with pytest.raises(AgiToAsiTransitionError) as exc_emit:
+            gate.evaluate_authority_token_emission(
+                shadow_only=False,
+                autonomy_stage=AutonomyStage.ASI_1,
+                requested_c2_level=1,
+                preconditions=precond_flag,
+            )
+        assert exc_emit.value.reason == f"missing_go_no_go_precondition:{go_no_go_key}"
+        assert exc_emit.value.missing_preconditions == (go_no_go_key,)
+
+        with pytest.raises(AgiToAsiTransitionError) as exc_promote:
             controller.authorize_stage_promotion(
                 target_stage=AutonomyStage.ASI_1,
                 promotion_gate=l7_gate,
                 manifest=manifest,
                 capability_token=cap_token,
                 now=NOW,
-                autonomy_stage=AutonomyStage.ASI_1,
                 requested_c2_level=1,
-                transition_gate_preconditions=precond_bad_flag,
+                transition_gate_preconditions=precond_flag,
                 non_shadow_authority_token=True,
             )
-        assert exc_flag_promote.value.reason == f"missing_go_no_go_precondition:{go_no_go_key}"
+        assert exc_promote.value.reason == f"missing_go_no_go_precondition:{go_no_go_key}"
         assert controller.autonomy_stage is AutonomyStage.ASI_0
 
-        with pytest.raises(AgiToAsiTransitionError) as exc_flag_issue:
+        with pytest.raises(AgiToAsiTransitionError) as exc_ctrl_tok:
             controller.issue_authority_token(
                 token_id=f"auth-go-no-go-flag-{idx}",
                 subject_did="did:arkhe:agent-1",
@@ -3437,9 +3454,9 @@ def test_agi_to_asi_transition_gate_blocks_without_satisfied_go_no_go_snapshot()
                 shadow_only=False,
                 autonomy_stage=AutonomyStage.ASI_1,
                 requested_c2_level=1,
-                transition_gate_preconditions=precond_bad_flag,
+                transition_gate_preconditions=precond_flag,
             )
-        assert exc_flag_issue.value.reason == f"missing_go_no_go_precondition:{go_no_go_key}"
+        assert exc_ctrl_tok.value.reason == f"missing_go_no_go_precondition:{go_no_go_key}"
 
         with pytest.raises(
             AuthorityTokenError, match=f"missing_go_no_go_precondition:{go_no_go_key}"
@@ -3455,52 +3472,61 @@ def test_agi_to_asi_transition_gate_blocks_without_satisfied_go_no_go_snapshot()
                 shadow_only=False,
                 autonomy_stage=AutonomyStage.ASI_1,
                 requested_c2_level=1,
-                transition_gate_preconditions=precond_bad_flag,
+                transition_gate_preconditions=precond_flag,
             )
 
-        trimmed_snap_digests = {
+        trimmed_digests = {
             k: v for k, v in full_snapshot.evidence_digests.items() if k != go_no_go_key
         }
-        incomplete_digest_snap = replace(full_snapshot, evidence_digests=trimmed_snap_digests)
-        precond_bad_digest = replace(
-            precond_without_snapshot, go_no_go_snapshot=incomplete_digest_snap
-        )
-        with pytest.raises(AgiToAsiTransitionError) as exc_dig_emit:
+        incomplete_digest_snapshot = replace(full_snapshot, evidence_digests=trimmed_digests)
+        precond_digest = replace(operational_only, go_no_go_snapshot=incomplete_digest_snapshot)
+        with pytest.raises(AgiToAsiTransitionError) as exc_digest:
+            gate.evaluate_stage_transition(
+                current_stage=AutonomyStage.ASI_0,
+                target_stage=AutonomyStage.ASI_1,
+                requested_c2_level=1,
+                preconditions=precond_digest,
+            )
+        assert exc_digest.value.reason == f"missing_go_no_go_precondition:{go_no_go_key}"
+        assert exc_digest.value.missing_preconditions == (go_no_go_key,)
+
+        with pytest.raises(AgiToAsiTransitionError) as exc_digest_emit:
             gate.evaluate_authority_token_emission(
                 shadow_only=False,
                 autonomy_stage=AutonomyStage.ASI_1,
                 requested_c2_level=1,
-                preconditions=precond_bad_digest,
+                preconditions=precond_digest,
             )
-        assert exc_dig_emit.value.reason == f"missing_go_no_go_precondition:{go_no_go_key}"
-        assert exc_dig_emit.value.missing_preconditions == (go_no_go_key,)
+        assert exc_digest_emit.value.reason == f"missing_go_no_go_precondition:{go_no_go_key}"
+        assert exc_digest_emit.value.missing_preconditions == (go_no_go_key,)
 
-    # 4. Com go_no_go_snapshot 5/5 satisfeito: digest JCS inclui go_no_go_snapshot_digest e todas as bordas aprovam.
-    precond_complete = replace(precond_without_snapshot, go_no_go_snapshot=full_snapshot)
-    assert precond_complete.all_satisfied() is True
-    assert precond_complete.canonical_payload()["go_no_go_snapshot_digest"] == (
-        full_snapshot.snapshot_digest()
+    # Caminho válido: 5/5 operacionais + AACA + 5/5 Go/No-Go aprovam e vinculam digest JCS
+    complete_preconditions = replace(operational_only, go_no_go_snapshot=full_snapshot)
+    assert complete_preconditions.all_satisfied() is True
+    assert (
+        complete_preconditions.canonical_payload()["go_no_go_snapshot_digest"]
+        == full_snapshot.snapshot_digest()
     )
-    assert precond_complete.preconditions_digest() == (
-        hashlib.sha256(jcs_canonical_bytes(precond_complete.canonical_payload())).hexdigest()
+    assert complete_preconditions.preconditions_digest() == sha256_jcs_canonical(
+        complete_preconditions.canonical_payload()
     )
-    assert full_snapshot.snapshot_digest() == (
-        hashlib.sha256(jcs_canonical_bytes(full_snapshot.canonical_payload())).hexdigest()
+    assert full_snapshot.snapshot_digest() == sha256_jcs_canonical(
+        full_snapshot.canonical_payload()
     )
     mutated_digests = dict(full_snapshot.evidence_digests)
     mutated_digests["eu_ai_act_art55_signed_off"] = _hex64("f")
     mutated_snap = replace(full_snapshot, evidence_digests=mutated_digests)
-    precond_mutated = replace(precond_without_snapshot, go_no_go_snapshot=mutated_snap)
-    assert precond_mutated.preconditions_digest() != precond_complete.preconditions_digest()
+    precond_mutated = replace(operational_only, go_no_go_snapshot=mutated_snap)
+    assert precond_mutated.preconditions_digest() != complete_preconditions.preconditions_digest()
 
     decision = gate.evaluate_stage_transition(
         current_stage=AutonomyStage.ASI_0,
         target_stage=AutonomyStage.ASI_1,
         requested_c2_level=1,
-        preconditions=precond_complete,
+        preconditions=complete_preconditions,
     )
     assert decision.approved is True
-    assert decision.preconditions_digest == precond_complete.preconditions_digest()
+    assert decision.preconditions_digest == complete_preconditions.preconditions_digest()
 
     controller.authorize_stage_promotion(
         target_stage=AutonomyStage.ASI_1,
@@ -3508,15 +3534,14 @@ def test_agi_to_asi_transition_gate_blocks_without_satisfied_go_no_go_snapshot()
         manifest=manifest,
         capability_token=cap_token,
         now=NOW,
-        autonomy_stage=AutonomyStage.ASI_1,
         requested_c2_level=1,
-        transition_gate_preconditions=precond_complete,
+        transition_gate_preconditions=complete_preconditions,
         non_shadow_authority_token=True,
     )
     assert controller.autonomy_stage is AutonomyStage.ASI_1
 
-    issued_tok = controller.issue_authority_token(
-        token_id="auth-go-no-go-ok",
+    non_shadow_tok = controller.issue_authority_token(
+        token_id="auth-go-no-go-complete",
         subject_did="did:arkhe:agent-1",
         capability_scope="asi1.actuate",
         epoch_id=1,
@@ -3526,10 +3551,10 @@ def test_agi_to_asi_transition_gate_blocks_without_satisfied_go_no_go_snapshot()
         shadow_only=False,
         autonomy_stage=AutonomyStage.ASI_1,
         requested_c2_level=1,
-        transition_gate_preconditions=precond_complete,
+        transition_gate_preconditions=complete_preconditions,
     )
-    assert issued_tok.shadow_only is False
-    issued_tok.verify(
+    assert non_shadow_tok.shadow_only is False
+    non_shadow_tok.verify(
         key_registry=l8_registry,
         expected_epoch_id=1,
         required_scope="asi1.actuate",

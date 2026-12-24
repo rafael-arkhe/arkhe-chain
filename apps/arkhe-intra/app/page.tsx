@@ -9,7 +9,6 @@ import {
   FileCheck2,
   Fingerprint,
   ListTodo,
-  RotateCcw,
   Scale,
   ScanLine,
   ShieldCheck,
@@ -20,7 +19,7 @@ import {
 import { api } from '@/lib/client';
 import type { Dashboard, User } from '@/lib/types';
 import { canAccessRoute, stateNames } from '@/lib/types';
-import { Badge, Empty, LoadingCards, Notice } from '@/components/ui';
+import { Badge, Empty, LoadingCards, QueryPanelState } from '@/components/ui';
 import { DocumentCard } from '@/components/document-list';
 
 export default function Home() {
@@ -124,30 +123,14 @@ export default function Home() {
         </div>
       </div>
 
-      {dashboard.error ? (
-        <Notice error>
-          <div
-            style={{
-              display: 'flex',
-              flexWrap: 'wrap',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 12,
-            }}
-          >
-            <span>{dashboard.error.message}</span>
-            <button
-              type="button"
-              className="button secondary"
-              disabled={dashboard.isFetching}
-              onClick={() => void dashboard.refetch()}
-            >
-              <RotateCcw size={16} aria-hidden="true" />
-              Tentar novamente
-            </button>
-          </div>
-        </Notice>
-      ) : null}
+      <QueryPanelState
+        isPending={false}
+        isError={Boolean(dashboard.error)}
+        error={dashboard.error}
+        errorMessage="Não foi possível carregar o resumo do ambiente."
+        onRetry={() => void dashboard.refetch()}
+        retryDisabled={dashboard.isFetching}
+      />
 
       {showOnboarding ? (
         <section className="panel onboarding-panel" aria-labelledby="owner-onboarding-heading">

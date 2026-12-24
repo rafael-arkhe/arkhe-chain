@@ -1302,18 +1302,18 @@ class TransitionGatePreconditions:
         for key in AGI_TRANSITION_PRECONDITION_KEYS:
             if not getattr(self, key) or key not in self.evidence_digests:
                 missing.append(key)
-        if not isinstance(self.go_no_go_snapshot, AgiToAsiPreconditionSnapshot):
+        if self.go_no_go_snapshot is None:
             missing.extend(AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS)
         else:
             missing.extend(self.go_no_go_snapshot.missing_preconditions())
         return tuple(missing)
 
     def all_satisfied(self) -> bool:
-        """Retorna `True` apenas quando todas as 5 pré-condições AGI e o snapshot Go/No-Go 5/5 possuem evidência verificada."""
+        """Retorna `True` apenas quando todas as 5 pré-condições AGI e as 5 Go/No-Go possuem evidência verificada."""
         return len(self.missing_preconditions()) == 0
 
     def canonical_payload(self) -> dict[str, Any]:
-        """Serializa as 5 pré-condições, o digest do snapshot Go/No-Go e seus digests em representação canônica determinística."""
+        """Serializa as pré-condições, seus digests e o digest do `go_no_go_snapshot` em representação canônica."""
         payload: dict[str, Any] = {
             "evidence_digests": {
                 key: self.evidence_digests[key] for key in sorted(self.evidence_digests.keys())
@@ -1328,8 +1328,8 @@ class TransitionGatePreconditions:
         return payload
 
     def preconditions_digest(self) -> str:
-        """Retorna o digest SHA-256 canônico (`UTF-8 -> NFC -> JCS`) do conjunto de pré-condições AGI."""
-        return hashlib.sha256(jcs_canonical_bytes(self.canonical_payload())).hexdigest()
+        """Retorna o digest SHA-256 canônico (`UTF-8 -> NFC -> JCS`) do conjunto de pré-condições AGI e Go/No-Go."""
+        return sha256_jcs_canonical(self.canonical_payload())
 
 
 @dataclass(frozen=True)
@@ -1453,7 +1453,7 @@ class AgiToAsiPreconditionSnapshot:
 
     def snapshot_digest(self) -> str:
         """Retorna o digest SHA-256 canônico (`UTF-8 -> NFC -> JCS`) deste snapshot de pré-condições AGI -> ASI."""
-        return hashlib.sha256(jcs_canonical_bytes(self.canonical_payload())).hexdigest()
+        return sha256_jcs_canonical(self.canonical_payload())
 
 
 @runtime_checkable
@@ -1847,7 +1847,7 @@ class AgiToAsiTransitionGate:
         if not isinstance(preconditions, TransitionGatePreconditions):
             raise AgiToAsiTransitionError(
                 f"AgiToAsiTransitionGate bloqueou {context}: TransitionGatePreconditions com "
-                "todos os 5 pré-requisitos AGI e go_no_go_snapshot 5/5 verificados é obrigatório.",
+                "todos os 5 pré-requisitos AGI verificados e go_no_go_snapshot completo é obrigatório.",
                 reason="missing_transition_gate_preconditions",
                 invariant="F0-I07",
                 missing_preconditions=AGI_TRANSITION_PRECONDITION_KEYS,
@@ -1869,7 +1869,7 @@ class AgiToAsiTransitionGate:
         if not isinstance(snapshot, AgiToAsiPreconditionSnapshot):
             raise AgiToAsiTransitionError(
                 f"AgiToAsiTransitionGate bloqueou {context}: go_no_go_snapshot "
-                "(AgiToAsiPreconditionSnapshot) com todas as 5 pré-condições Go/No-Go verificadas é obrigatório.",
+                "(AgiToAsiPreconditionSnapshot) com 5/5 pré-condições Go/No-Go verificadas é obrigatório.",
                 reason="missing_go_no_go_snapshot",
                 invariant="F0-I07",
                 missing_preconditions=AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS,

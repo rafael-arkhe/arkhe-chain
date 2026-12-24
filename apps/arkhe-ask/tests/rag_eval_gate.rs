@@ -10,8 +10,8 @@ use arkhe_ask::providers::EchoProvider;
 use arkhe_rag::ncm_harness::ClaimData;
 use arkhe_rag::retrieval::{
     compute_conformal_coverage_under_shift, compute_ece, compute_ndcg_at_k, compute_recall_at_k,
-    compute_reciprocal_rank, derive_rag_epistemic_state, Bm25Index, CalibratedScoreReranker,
-    Document, HybridRetriever, RagEpistemicState, RagEvalReport, Reranker,
+    compute_reciprocal_rank, derive_rag_epistemic_state, sha256_jcs_canonical, Bm25Index,
+    CalibratedScoreReranker, Document, HybridRetriever, RagEpistemicState, RagEvalReport, Reranker,
 };
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -460,5 +460,96 @@ async fn rag_eval_meets_recall_mrr_faithfulness_ece_and_conformal_shift_threshol
             min_conformal_coverage,
         ),
         "métrica NaN deve falhar fechado em meets_calibration_thresholds"
+    );
+}
+
+#[test]
+fn rag_eval_report_rejects_unknown_fields_and_emits_nfc_jcs_digest() {
+    // 1. Fail-closed: chave desconhecida/placeholder em RagEvalReport deve ser rejeitada.
+    let unknown_key_json = r#"{
+        "recall_at_k": 0.95,
+        "mrr": 0.90,
+        "ndcg": 0.92,
+        "faithfulness_rate": 1.0,
+        "ece": 0.04,
+        "conformal_coverage_under_shift": 0.91,
+        "derived_epistemic_state": "CALIBRATED_UNDER_SHIFT",
+        "placeholder_extra_field": "forged"
+    }"#;
+    let err = serde_json::from_str::<RagEvalReport>(unknown_key_json)
+        .expect_err("RagEvalReport deve rejeitar chave desconhecida fail-closed");
+    assert!(
+        err.to_string().contains("unknown field"),
+        "erro de desserialização deve indicar unknown field: {err}"
+    );
+
+    // 2. Digest canônico JCS determinístico independente da ordem das chaves no JSON de entrada.
+    let json_order_a = r#"{
+        "recall_at_k": 0.95,
+        "mrr": 0.9,
+        "ndcg": 0.92,
+        "faithfulness_rate": 1.0,
+        "ece": 0.04,
+        "conformal_coverage_under_shift": 0.91,
+        "derived_epistemic_state": "CALIBRATED_UNDER_SHIFT"
+    }"#;
+    let json_order_b = r#"{
+        "derived_epistemic_state": "CALIBRATED_UNDER_SHIFT",
+        "conformal_coverage_under_shift": 0.91,
+        "ece": 0.04,
+        "faithfulness_rate": 1.0,
+        "ndcg": 0.92,
+        "mrr": 0.90,
+        "recall_at_k": 0.95
+    }"#;
+    let report_a: RagEvalReport =
+        serde_json::from_str(json_order_a).expect("RagEvalReport válido (ordem A)");
+    let report_b: RagEvalReport =
+        serde_json::from_str(json_order_b).expect("RagEvalReport válido (ordem B)");
+
+    let digest_a = report_a
+        .canonical_jcs_digest()
+        .expect("canonical_jcs_digest deve gerar SHA-256 canônico");
+    let digest_b = report_b
+        .canonical_jcs_digest()
+        .expect("canonical_jcs_digest deve gerar SHA-256 canônico");
+    assert_eq!(digest_a.len(), 64, "digest SHA-256 deve ter 64 hex chars");
+    assert_eq!(
+        digest_a, digest_b,
+        "canonical_jcs_digest deve ser idêntico independente da ordem das chaves"
+    );
+
+    // 3. Rejeição fail-closed de NaN e Infinity em canonical_jcs_digest().
+    for non_finite in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let bad_report = RagEvalReport {
+            ece: non_finite,
+            ..report_a.clone()
+        };
+        assert!(
+            bad_report.canonical_jcs_digest().is_err(),
+            "canonical_jcs_digest deve rejeitar métrica não finita ({non_finite})"
+        );
+    }
+
+    // 4. Disciplina UTF-8 -> NFC -> JCS: strings NFD e NFC produzem SHA-256 idêntico.
+    let nfc_label = "avalia\u{00e7}\u{00e3}o-caf\u{00e9}";
+    let nfd_label = "avaliac\u{0327}a\u{0303}o-cafe\u{0301}";
+    assert_ne!(nfc_label, nfd_label);
+
+    let report_value = serde_json::to_value(&report_a).expect("serialização de RagEvalReport");
+    let val_nfc = serde_json::json!({
+        "relat\u{00f3}rio": report_value,
+        "r\u{00f3}tulo": nfc_label,
+    });
+    let val_nfd = serde_json::json!({
+        "r\u{006f}\u{0301}tulo": nfd_label,
+        "relato\u{0301}rio": serde_json::to_value(&report_b).expect("serialização de RagEvalReport"),
+    });
+    let sha_nfc = sha256_jcs_canonical(&val_nfc).expect("sha256_jcs_canonical NFC");
+    let sha_nfd = sha256_jcs_canonical(&val_nfd).expect("sha256_jcs_canonical NFD");
+    assert_eq!(sha_nfc.len(), 64);
+    assert_eq!(
+        sha_nfc, sha_nfd,
+        "UTF-8 -> NFC -> JCS deve produzir SHA-256 idêntico para strings NFD e NFC"
     );
 }
