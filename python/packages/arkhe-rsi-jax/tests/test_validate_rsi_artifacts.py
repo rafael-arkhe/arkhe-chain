@@ -269,3 +269,170 @@ def test_required_meta_keys_replaced_by_rsi_replication_manifest() -> None:
     assert not hasattr(validator, "REQUIRED_META_KEYS")
     assert hasattr(validator, "RsiReplicationManifest")
     assert hasattr(validator, "validate_replication_manifest")
+
+
+def _write_ablation_bundle(
+    artifact_dir: Path,
+    *,
+    neural_stability_summary: dict[str, Any],
+) -> Path:
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    (artifact_dir / "stress_results.txt").write_text("99.38% Bonf CI\n", encoding="utf-8")
+    (artifact_dir / "order_trend.txt").write_text("98.33% Bonf CI\n", encoding="utf-8")
+
+    def _paired(n_tests: int) -> dict[str, Any]:
+        alpha = 0.05
+        alpha_adj = alpha / n_tests
+        return {
+            "n_seeds": 10,
+            "alpha": alpha,
+            "alpha_adjusted": alpha_adj,
+            "n_comparisons": n_tests,
+            "n_tests": n_tests,
+            "family_scope": "per_suite",
+            "ci_95_low": 0.01,
+            "ci_95_high": 0.04,
+            "ci_adjusted_low": 0.005,
+            "ci_adjusted_high": 0.045,
+            "ci_adjusted_level": 1.0 - alpha_adj,
+        }
+
+    payload = {
+        "status": "ok",
+        "non_finite_count": 0,
+        "seeds": list(range(10)),
+        "suites": {
+            "stress": [
+                {
+                    "id": f"R{idx}",
+                    "task": "mul" if idx % 2 == 0 else "add",
+                    "paired": _paired(8),
+                }
+                for idx in range(8)
+            ],
+            "order-trend": [
+                {"id": f"{k}-way", "task": "mul", "paired": _paired(3)} for k in (2, 3, 4)
+            ],
+        },
+        "neural_stability_summary": neural_stability_summary,
+    }
+    json_path = artifact_dir / "ablation_all.json"
+    json_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return json_path
+
+
+@pytest.mark.fast
+def test_validate_ablation_outputs_enforces_f01_nfc_jcs_and_closed_neural_stability_schema(
+    tmp_path: Path,
+) -> None:
+    """Teste consumidor fail-closed (F0.1 / F0-I03): NFC/JCS, -0.0->0, chaves fechadas e placeholders."""
+    from arkhe_rsi_jax import rsi_provenance
+
+    diag = rsi_provenance.TransformerStabilityDiagnostics.from_metrics(
+        max_raw_grad_norm=0.0,
+        max_clipped_grad_norm=0.0,
+        non_finite_count=0,
+        min_attention_entropy=1.2,
+        max_abs_pre_softmax_logit=3.0,
+        max_attn_vjp_norm=1.5,
+        max_membrane_vjp_norm=1.2,
+        max_vjp_attn_to_membrane_ratio=1.25,
+        seq_len=10,
+    )
+    nfc_summary = rsi_provenance.build_neural_stability_summary(
+        diag,
+        property_id="arkhe.rsi.estabilidade.caf\u00e9.v1",
+        assumptions=("avalia\u00e7\u00e3o_deterministica_jax",),
+    )
+
+    # 1. NFD equivalente e -0.0 devem preservar o mesmo digest JCS (UTF-8 -> NFC -> JCS)
+    nfd_summary = copy.deepcopy(nfc_summary)
+    nfd_summary["property_id"] = "arkhe.rsi.estabilidade.cafe\u0301.v1"
+    nfd_summary["assumptions"] = ["avaliac\u0327a\u0303o_deterministica_jax"]
+    nfd_summary["metrics"]["max_raw_grad_norm"] = -0.0
+    nfd_dir = tmp_path / "nfd_neg_zero"
+    _write_ablation_bundle(nfd_dir, neural_stability_summary=nfd_summary)
+    validated = validator.validate_ablation_outputs(
+        nfd_dir,
+        min_seeds=10,
+        require_neural_stability=True,
+    )
+    assert validated["neural_stability_verified"] is True
+    assert validated["neural_stability_summary"]["artifact_hash"] == nfc_summary["artifact_hash"]
+
+    # 2. Chave extra não tipada no topo de neural_stability_summary deve falhar fechado
+    extra_top = copy.deepcopy(nfc_summary)
+    extra_top["untyped_extra_placeholder"] = "TBD"
+    extra_top_dir = tmp_path / "extra_top_key"
+    _write_ablation_bundle(extra_top_dir, neural_stability_summary=extra_top)
+    with pytest.raises(validator.ArtifactValidationError, match="untyped_extra_placeholder"):
+        validator.validate_ablation_outputs(
+            extra_top_dir,
+            min_seeds=10,
+            require_neural_stability=True,
+        )
+
+    # 3. Chave extra não tipada em metrics deve falhar fechado (mesmo com hash recalculado)
+    extra_metric = copy.deepcopy(nfc_summary)
+    extra_metric["metrics"]["untyped_metric"] = 123
+    extra_metric["artifact_hash"] = rsi_provenance.compute_neural_stability_artifact_hash(
+        property_id=extra_metric["property_id"],
+        assumptions=extra_metric["assumptions"],
+        verifier_version=extra_metric["verifier_version"],
+        metrics=extra_metric["metrics"],
+        thresholds=extra_metric["thresholds"],
+    )
+    extra_metric_dir = tmp_path / "extra_metric_key"
+    _write_ablation_bundle(extra_metric_dir, neural_stability_summary=extra_metric)
+    with pytest.raises(validator.ArtifactValidationError, match="untyped_metric"):
+        validator.validate_ablation_outputs(
+            extra_metric_dir,
+            min_seeds=10,
+            require_neural_stability=True,
+        )
+
+    # 4. Chave extra não tipada em thresholds deve falhar fechado
+    extra_threshold = copy.deepcopy(nfc_summary)
+    extra_threshold["thresholds"]["untyped_threshold"] = 999.0
+    extra_threshold["artifact_hash"] = rsi_provenance.compute_neural_stability_artifact_hash(
+        property_id=extra_threshold["property_id"],
+        assumptions=extra_threshold["assumptions"],
+        verifier_version=extra_threshold["verifier_version"],
+        metrics=extra_threshold["metrics"],
+        thresholds=extra_threshold["thresholds"],
+    )
+    extra_threshold_dir = tmp_path / "extra_threshold_key"
+    _write_ablation_bundle(extra_threshold_dir, neural_stability_summary=extra_threshold)
+    with pytest.raises(validator.ArtifactValidationError, match="untyped_threshold"):
+        validator.validate_ablation_outputs(
+            extra_threshold_dir,
+            min_seeds=10,
+            require_neural_stability=True,
+        )
+
+    # 5. Valores placeholder em campos de texto (property_id / assumptions / verifier_version) devem falhar fechado
+    for bad_field, bad_val in (
+        ("property_id", "TBD"),
+        ("assumptions", ["TODO"]),
+        ("verifier_version", "N/A"),
+        ("property_id", "arkhe.rsi.placeholder.v1"),
+    ):
+        placeholder_summary = copy.deepcopy(nfc_summary)
+        placeholder_summary[bad_field] = bad_val
+        placeholder_summary["artifact_hash"] = (
+            rsi_provenance.compute_neural_stability_artifact_hash(
+                property_id=placeholder_summary["property_id"],
+                assumptions=placeholder_summary["assumptions"],
+                verifier_version=placeholder_summary["verifier_version"],
+                metrics=placeholder_summary["metrics"],
+                thresholds=placeholder_summary["thresholds"],
+            )
+        )
+        p_dir = tmp_path / f"placeholder_{bad_field}_{str(bad_val).replace('/', '_')}"
+        _write_ablation_bundle(p_dir, neural_stability_summary=placeholder_summary)
+        with pytest.raises(validator.ArtifactValidationError, match="placeholder"):
+            validator.validate_ablation_outputs(
+                p_dir,
+                min_seeds=10,
+                require_neural_stability=True,
+            )

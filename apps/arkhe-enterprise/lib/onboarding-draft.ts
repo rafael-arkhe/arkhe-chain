@@ -667,6 +667,42 @@ export function mergeIntermediateFiles<T extends IntermediateFileLike>(
 export const MAX_REPRESENTATION_CERT_PEM_BYTES = 65536;
 export const MAX_REPRESENTATION_KEY_PEM_BYTES = 2048;
 export const MAX_REPRESENTATION_DOCUMENT_BYTES = 20 * 1024 * 1024;
+export const REPRESENTATION_ERROR_FALLBACK =
+  'Não foi possível concluir a verificação de representação ICP-Brasil.';
+
+export async function readPemFileDraft(
+  file: PemFileLike,
+  maxBytes: number = MAX_REPRESENTATION_CERT_PEM_BYTES,
+): Promise<PemChainFileDraft> {
+  const name = typeof file?.name === 'string' ? file.name : '';
+  const sizeBytes = typeof file?.size === 'number' ? file.size : Number.NaN;
+  if (
+    !file ||
+    !Number.isFinite(sizeBytes) ||
+    sizeBytes <= 0 ||
+    !Number.isFinite(maxBytes) ||
+    maxBytes <= 0 ||
+    sizeBytes > maxBytes
+  ) {
+    return { name, sizeBytes, pem: '' };
+  }
+  try {
+    const pem = await file.text();
+    return { name, sizeBytes, pem };
+  } catch {
+    return { name, sizeBytes, pem: '' };
+  }
+}
+
+export function formatRepresentationError(failure: unknown): string {
+  if (failure instanceof Error && failure.message.trim()) {
+    return failure.message.trim();
+  }
+  if (typeof failure === 'string' && failure.trim()) {
+    return failure.trim();
+  }
+  return REPRESENTATION_ERROR_FALLBACK;
+}
 
 export const REPRESENTATION_KEY_EMPTY_ERROR =
   'O arquivo de chave PEM está vazio. Selecione uma chave válida de até 2 KiB.';
@@ -805,37 +841,6 @@ async function defaultReadValidatedPemFile(
   } catch {
     throw new Error(REPRESENTATION_KEY_MAX_BYTES_ERROR);
   }
-}
-
-export const REPRESENTATION_ERROR_FALLBACK =
-  'Não foi possível concluir a verificação da representação ICP-Brasil.';
-
-export async function readPemFileDraft(
-  file: PemFileLike,
-  maxBytes = MAX_REPRESENTATION_CERT_PEM_BYTES,
-): Promise<PemChainFileDraft> {
-  const name = typeof file?.name === 'string' ? file.name : '';
-  const sizeBytes = typeof file?.size === 'number' ? file.size : Number.NaN;
-  if (!file || !Number.isFinite(sizeBytes) || sizeBytes <= 0 || sizeBytes > maxBytes) {
-    return { name, sizeBytes, pem: '' };
-  }
-  try {
-    const pem = await file.text();
-    return { name, sizeBytes, pem };
-  } catch {
-    return { name, sizeBytes, pem: '' };
-  }
-}
-
-export function formatRepresentationError(failure: unknown): string {
-  if (failure instanceof Error) {
-    const message = failure.message.trim();
-    if (message) return message;
-  } else if (typeof failure === 'string') {
-    const message = failure.trim();
-    if (message) return message;
-  }
-  return REPRESENTATION_ERROR_FALLBACK;
 }
 
 function intermediateFileKey(file: IntermediatePemFileLike): string {
