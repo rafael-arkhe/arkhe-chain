@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://preflight.arkhe.chain/sitemap.xml

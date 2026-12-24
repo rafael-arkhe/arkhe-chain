@@ -3,7 +3,7 @@
  * Runner hermético de Lighthouse CI (`check:lhci`) para o workspace `arkhe-chain`.
  *
  * Para cada alvo selecionado (`site`, `arkhe-intra`, `arkhe-enterprise`,
- * `arkhe-govtech`, `melodic-lab`), o script:
+ * `arkhe-govtech`, `melodic-lab`, `preflight`), o script:
  *   1. Garante que o artefato de produção exista (compilando sob demanda quando ausente).
  *   2. Sobe o servidor local correspondente em processo isolado (127.0.0.1) e aguarda prontidão HTTP.
  *   3. Executa `@lhci/cli` local (`node_modules/.bin/lhci autorun`) aplicando
@@ -76,6 +76,15 @@ export const TARGETS = Object.freeze({
     serverCmd: ['node', ['dist/app/server/server.mjs']],
     cwd: path.join(ROOT_DIR, 'apps', 'melodic-lab'),
     env: { PORT: '3001' },
+  }),
+  preflight: Object.freeze({
+    name: 'preflight',
+    url: 'http://127.0.0.1:3000/',
+    buildMarker: path.join(ROOT_DIR, 'apps', 'preflight', 'dist', 'app', 'server', 'server.mjs'),
+    buildCmd: ['pnpm', ['--filter', '@arkhe/preflight-ui...', 'build']],
+    serverCmd: ['node', ['dist/app/server/server.mjs']],
+    cwd: path.join(ROOT_DIR, 'apps', 'preflight'),
+    env: { PORT: '3000' },
   }),
 });
 
