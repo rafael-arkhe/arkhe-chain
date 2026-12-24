@@ -1715,3 +1715,95 @@ fn test_mtace_rejects_missing_flops_and_proof_of_training() {
         "ComputeMeteringReceipt deve rejeitar campos desconhecidos"
     );
 }
+
+#[test]
+fn test_mtace_rejects_untrimmed_cluster_and_threat_summary() {
+    use arkhe_tee::compute_attestation::{
+        verify_model_promotion_receipt, AdversarialVulnerabilityLevel, ComputeAttestationError,
+        ComputeAttestationPolicy, ComputeMeteringReceipt, ProofOfTrainingRecord, TrlMaturityEntry,
+    };
+
+    let model_digest = Digest32::from([0x61u8; 32]);
+    let mut base_receipt = ComputeMeteringReceipt {
+        receipt_id: "mtace-trim-0001".to_string(),
+        mtace_targets: ("H4".to_string(), "FS".to_string()),
+        model_digest,
+        flops_consumed: Some(1_000_000_000_000u128),
+        chip_counter_attestation_digest: Digest32::from([0x62u8; 32]),
+        metering_window_start_epoch: 1_800_000_000,
+        metering_window_end_epoch: 1_800_000_600,
+        proof_of_training: Some(ProofOfTrainingRecord {
+            model_digest,
+            dataset_digest: Digest32::from([0x63u8; 32]),
+            hyperparameters_digest: Digest32::from([0x64u8; 32]),
+            declared_training_flops: 5_000_000_000_000u128,
+            hardware_cluster_id: "h100-cluster-br-01".to_string(),
+            tee_quote_digest: Some(Digest32::from([0x65u8; 32])),
+        }),
+        governance_mechanisms: vec![TrlMaturityEntry {
+            mechanism_id: "on_chip_metering".to_string(),
+            trl_level: 6,
+            adversarial_vulnerability: AdversarialVulnerabilityLevel::Medium,
+            threat_vector_summary: "risco de adulteração de firmware fora do enclave".to_string(),
+            critical_rd_lag_months: 6,
+        }],
+        report_data: None,
+    };
+    base_receipt.report_data = Some(base_receipt.derive_report_data());
+
+    let policy = ComputeAttestationPolicy::default();
+    verify_model_promotion_receipt(&base_receipt, &policy, None)
+        .expect("recibo MTACE com strings sem espaços nas bordas deve ser aceito");
+
+    // 1. Espaços nas bordas em hardware_cluster_id devem falhar fechado (EmptyHardwareClusterId)
+    //    e alterar o digest canônico (sem normalização silenciosa por .trim()).
+    for untrimmed_cluster in [
+        " h100-cluster-br-01",
+        "h100-cluster-br-01 ",
+        "\th100-cluster-br-01\n",
+    ] {
+        let mut bad_cluster = base_receipt.clone();
+        bad_cluster
+            .proof_of_training
+            .as_mut()
+            .unwrap()
+            .hardware_cluster_id = untrimmed_cluster.to_string();
+        assert_ne!(
+            bad_cluster.digest(),
+            base_receipt.digest(),
+            "digest não pode normalizar silenciosamente espaços nas bordas de hardware_cluster_id"
+        );
+        bad_cluster.report_data = Some(bad_cluster.derive_report_data());
+        assert!(
+            matches!(
+                verify_model_promotion_receipt(&bad_cluster, &policy, None),
+                Err(ComputeAttestationError::EmptyHardwareClusterId)
+            ),
+            "hardware_cluster_id com espaços nas bordas ({untrimmed_cluster:?}) deve falhar fechado"
+        );
+    }
+
+    // 2. Espaços nas bordas em threat_vector_summary devem falhar fechado (EmptyThreatVectorSummary)
+    //    e alterar o digest canônico (sem normalização silenciosa por .trim()).
+    for untrimmed_summary in [
+        " risco de adulteração de firmware fora do enclave",
+        "risco de adulteração de firmware fora do enclave ",
+        "\trisco de adulteração de firmware fora do enclave\n",
+    ] {
+        let mut bad_summary = base_receipt.clone();
+        bad_summary.governance_mechanisms[0].threat_vector_summary = untrimmed_summary.to_string();
+        assert_ne!(
+            bad_summary.digest(),
+            base_receipt.digest(),
+            "digest não pode normalizar silenciosamente espaços nas bordas de threat_vector_summary"
+        );
+        bad_summary.report_data = Some(bad_summary.derive_report_data());
+        assert!(
+            matches!(
+                verify_model_promotion_receipt(&bad_summary, &policy, None),
+                Err(ComputeAttestationError::EmptyThreatVectorSummary { .. })
+            ),
+            "threat_vector_summary com espaços nas bordas ({untrimmed_summary:?}) deve falhar fechado"
+        );
+    }
+}
