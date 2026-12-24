@@ -2587,3 +2587,141 @@ test('credentials.css, offline details e /credenciais respeitam SC 1.4.11 (>= 3:
   );
 });
 
+test('test_registration_and_recovery_delegate_pem_validation_to_readValidatedPemFile', async () => {
+  // 1. Contrato puro de readValidatedPemFile: rejeita 0 bytes e > 2 KiB sem chamar file.text()
+  let emptyTextCalled = false;
+  await assert.rejects(
+    () =>
+      readValidatedPemFile({
+        size: 0,
+        text: async () => {
+          emptyTextCalled = true;
+          return '';
+        },
+      }),
+    (err) => err instanceof Error && err.message === PEM_KEY_EMPTY_ERROR,
+    'readValidatedPemFile deve rejeitar arquivo .pem vazio (0 bytes) com PEM_KEY_EMPTY_ERROR',
+  );
+  assert.equal(emptyTextCalled, false, 'readValidatedPemFile não deve ler file.text() para arquivo vazio');
+
+  let oversizedTextCalled = false;
+  await assert.rejects(
+    () =>
+      readValidatedPemFile({
+        size: MAX_GOVERNANCE_PEM_BYTES + 1,
+        text: async () => {
+          oversizedTextCalled = true;
+          return '-----BEGIN PRIVATE KEY-----\nX\n-----END PRIVATE KEY-----\n';
+        },
+      }),
+    (err) => err instanceof Error && err.message === PEM_KEY_MAX_BYTES_ERROR,
+    'readValidatedPemFile deve rejeitar arquivo .pem acima de 2 KiB com PEM_KEY_MAX_BYTES_ERROR',
+  );
+  assert.equal(oversizedTextCalled, false, 'readValidatedPemFile não deve ler file.text() acima de 2 KiB');
+
+  // 2. Hook compartilhado useLocalSigningKey encapsula geração, importação via readValidatedPemFile e erros pt-BR
+  const hookPath = join(root, 'lib/use-local-signing-key.ts');
+  assert.equal(existsSync(hookPath), true, 'apps/arkhe-intra/lib/use-local-signing-key.ts deve existir');
+  const hookSrc = readFileSync(hookPath, 'utf8');
+
+  assert.match(
+    hookSrc,
+    /export\s+type\s+UseLocalSigningKeyResult\s*=\s*\{[\s\S]*?\bkey:\s*CryptoKey\s*\|\s*null;[\s\S]*?\bpublicKey:\s*string;[\s\S]*?\bprivatePem:\s*string;[\s\S]*?\bbusy:\s*boolean;[\s\S]*?\berror:\s*string;[\s\S]*?\bgenerate:\s*\(\)\s*=>[\s\S]*?\bimportFile:\s*\([\s\S]*?\breset:\s*\(\)\s*=>\s*void;/,
+    'use-local-signing-key.ts deve exportar o contrato completo UseLocalSigningKeyResult',
+  );
+  assert.ok(
+    hookSrc.includes('export function useLocalSigningKey('),
+    'use-local-signing-key.ts deve exportar useLocalSigningKey',
+  );
+  assert.match(
+    hookSrc,
+    /import\s*\{[^}]*\breadValidatedPemFile\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
+    'use-local-signing-key.ts deve importar readValidatedPemFile de @/lib/client',
+  );
+  assert.match(
+    hookSrc,
+    /import\s*\{[^}]*\bgenerateRegistrationKey\b[^}]*\bimportRegistrationKey\b[^}]*\}\s*from\s*['"]@\/lib\/credential-keys['"]/,
+    'use-local-signing-key.ts deve importar generateRegistrationKey e importRegistrationKey de @/lib/credential-keys',
+  );
+
+  const readIdx = hookSrc.indexOf('await readValidatedPemFile(');
+  const importIdx = hookSrc.indexOf('await importRegistrationKey(');
+  assert.ok(readIdx !== -1, 'useLocalSigningKey deve validar/ler .pem com await readValidatedPemFile(...)');
+  assert.ok(importIdx !== -1, 'useLocalSigningKey deve importar a chave com await importRegistrationKey(...)');
+  assert.ok(
+    readIdx < importIdx,
+    'useLocalSigningKey deve executar await readValidatedPemFile(...) antes de await importRegistrationKey(...)',
+  );
+
+  // Contrato executável de normalizeLocalSigningKeyError: preserva erros pt-BR conhecidos e normaliza falhas WebCrypto
+  const normalizeMatch = hookSrc.match(
+    /export\s+function\s+normalizeLocalSigningKeyError\s*\([^)]*\)\s*:\s*string\s*\{([\s\S]*?)\n\}/,
+  );
+  assert.ok(normalizeMatch, 'use-local-signing-key.ts deve implementar normalizeLocalSigningKeyError');
+  const fallbackMatch = hookSrc.match(
+    /export\s+const\s+LOCAL_SIGNING_KEY_FALLBACK_ERROR\s*=\s*(['"])([\s\S]*?)\1/,
+  );
+  assert.ok(fallbackMatch, 'use-local-signing-key.ts deve exportar LOCAL_SIGNING_KEY_FALLBACK_ERROR');
+  const normalizeError = new Function(
+    'PEM_KEY_MAX_BYTES_ERROR',
+    'PEM_KEY_EMPTY_ERROR',
+    'LOCAL_SIGNING_KEY_FALLBACK_ERROR',
+    'cause',
+    normalizeMatch[1],
+  ).bind(null, PEM_KEY_MAX_BYTES_ERROR, PEM_KEY_EMPTY_ERROR, fallbackMatch[2]);
+
+  assert.equal(
+    normalizeError(new Error(PEM_KEY_EMPTY_ERROR)),
+    PEM_KEY_EMPTY_ERROR,
+    'normalizeLocalSigningKeyError deve preservar PEM_KEY_EMPTY_ERROR em pt-BR',
+  );
+  assert.equal(
+    normalizeError(new Error(PEM_KEY_MAX_BYTES_ERROR)),
+    PEM_KEY_MAX_BYTES_ERROR,
+    'normalizeLocalSigningKeyError deve preservar PEM_KEY_MAX_BYTES_ERROR em pt-BR',
+  );
+  assert.equal(
+    normalizeError(new Error('Selecione uma chave Ed25519 PKCS#8 PEM válida.')),
+    'Selecione uma chave Ed25519 PKCS#8 PEM válida.',
+    'normalizeLocalSigningKeyError deve preservar erro pt-BR de formato PKCS#8 inválido',
+  );
+  assert.equal(
+    normalizeError(new Error('DataError: invalid key data')),
+    fallbackMatch[2],
+    'normalizeLocalSigningKeyError deve normalizar erros WebCrypto em inglês para mensagem pt-BR',
+  );
+
+  // 3. Consumidores /registro e /recuperar delegam para useLocalSigningKey sem lógica duplicada
+  for (const relPath of ['app/registro/page.tsx', 'app/recuperar/page.tsx']) {
+    const src = readFileSync(join(root, relPath), 'utf8');
+    assert.match(
+      src,
+      /import\s*\{[^}]*\buseLocalSigningKey\b[^}]*\}\s*from\s*['"]@\/lib\/use-local-signing-key['"]/,
+      `${relPath} deve importar useLocalSigningKey de @/lib/use-local-signing-key`,
+    );
+    assert.ok(src.includes('useLocalSigningKey('), `${relPath} deve consumir useLocalSigningKey()`);
+    assert.ok(src.includes('.generate('), `${relPath} deve delegar geração para o hook useLocalSigningKey`);
+    assert.ok(src.includes('.importFile('), `${relPath} deve delegar importação .pem para o hook useLocalSigningKey`);
+    assert.equal(
+      /\bfunction\s+prepareKey\b/.test(src),
+      false,
+      `${relPath} não deve manter helper duplicado prepareKey`,
+    );
+    assert.equal(
+      /file\.size\s*>\s*2048/.test(src),
+      false,
+      `${relPath} não deve validar file.size > 2048 inline; delegue a readValidatedPemFile via useLocalSigningKey`,
+    );
+    assert.equal(
+      /importRegistrationKey\s*\(\s*await\s+file\.text\(\)/.test(src),
+      false,
+      `${relPath} não deve ler file.text() inline para importRegistrationKey`,
+    );
+    assert.equal(
+      /\b(?:generateRegistrationKey|importRegistrationKey)\b/.test(src),
+      false,
+      `${relPath} não deve importar nem invocar generateRegistrationKey/importRegistrationKey diretamente`,
+    );
+  }
+});
+
