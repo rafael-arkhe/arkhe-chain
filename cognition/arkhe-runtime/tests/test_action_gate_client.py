@@ -442,3 +442,60 @@ def test_json_rpc_and_wormgraph_client_reject_unsafe_egress_redirects_and_oversi
         assert redirect_hits == []
     finally:
         server.shutdown()
+
+
+def test_execute_state_transition_encodes_action_type_and_emits_verifiable_receipt() -> None:
+    """Valida codificação ABI `ActionType.STATE_TRANSITION (2)` e recibo verificável em `execute_state_transition`."""
+    from arkhe_runtime.action_gate_client import (
+        CAP_TYPED_ACTION,
+        ActionType,
+        AsmCandidateAct,
+        AsmTransitionKind,
+    )
+
+    candidate = AsmCandidateAct(
+        transition_kind=AsmTransitionKind.ASM_RETIRE,
+        target_keys=("wm:entry:42",),
+        rationale_digest=keccak256_hex(b"rationale:retire-stale-42"),
+        action_scope=keccak256_hex(b"scope:asm:working-memory:v1"),
+        causal_parents=(keccak256_hex(b"parent-receipt-asm-0"),),
+    )
+    assert candidate.action_type_code == int(ActionType.STATE_TRANSITION) == 2
+
+    # Verifica que o word ABI de actionType (posição 10 no struct ActionRequestV2) é exatamente 2.
+    calldata = encode_compute_request_v2_message_hash_calldata(
+        proposal_hash=keccak256_hex(b"prop-asm-retire"),
+        model_id=keccak256_hex(b"chatevm-mock-v0"),
+        nonce=1,
+        prompt=b"asm-retire",
+        capability_flags=CAP_TYPED_ACTION,
+        action_type=ActionType.STATE_TRANSITION,
+        dapp_name="asm.working_memory",
+        action_scope=candidate.action_scope,
+    )
+    raw = bytes.fromhex(calldata[2:])
+    # 4 bytes selector + 32 bytes outer tuple offset + 10 * 32 bytes até o campo actionType
+    action_type_word = int.from_bytes(raw[4 + 32 + 10 * 32 : 4 + 32 + 11 * 32], "big")
+    assert action_type_word == 2
+
+    sim = LocalActionGateSimulator()
+    client = ActionGateClient(
+        model_id=sim.model_id,
+        executor=sim.execute,
+        action_scope=candidate.action_scope,
+    )
+    receipt = client.execute_state_transition(candidate, step_index=2)
+    assert receipt.approved is True
+    assert receipt.action_type == int(ActionType.STATE_TRANSITION)
+    assert receipt.asm_transition_kind == "ASM_RETIRE"
+    assert receipt.asm_target_keys == ("wm:entry:42",)
+    assert receipt.asm_candidate_digest == candidate.digest()
+    assert client.last_request_v2 is not None
+    assert client.last_request_v2["action_type"] == int(ActionType.STATE_TRANSITION)
+    assert (client.last_request_v2["capability_flags"] & CAP_TYPED_ACTION) != 0
+    payload = receipt.to_dict()
+    assert payload["action_type"] == 2
+    assert payload["asm_transition_kind"] == "ASM_RETIRE"
+    assert payload["asm_target_keys"] == ["wm:entry:42"]
+    assert payload["asm_candidate_digest"] == candidate.digest()
+

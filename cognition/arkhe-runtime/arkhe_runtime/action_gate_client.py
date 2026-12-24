@@ -65,7 +65,9 @@ from arkhe_runtime.inference_envelope import (
 from arkhe_runtime.operational_governance import (
     ACTION_TYPE_STATE_TRANSITION,
     AsmCandidateAct,
-    AsmTransitionKind,
+)
+from arkhe_runtime.operational_governance import (
+    AsmTransitionKind as AsmTransitionKind,
 )
 from arkhe_runtime.wormgraph_client import ActionGateExecutionResult
 
@@ -475,6 +477,10 @@ def encode_compute_request_v2_message_hash_calldata(
     pubkey: bytes = b"",
     signature_scheme: str = SCHEME_ECDSA_SECP256K1_HEX,
     capability_flags: int = 0,
+    skill_id: str = ZERO_BYTES32_HEX,
+    skill_hash: str = ZERO_BYTES32_HEX,
+    action_type: int = ActionType.CHAT,
+    dapp_name: str = "",
     action_scope: str = ZERO_BYTES32_HEX,
     plan_id: str = ZERO_BYTES32_HEX,
     step_index: int = 0,
@@ -491,6 +497,10 @@ def encode_compute_request_v2_message_hash_calldata(
         pubkey=pubkey,
         signature_scheme=signature_scheme,
         capability_flags=capability_flags,
+        skill_id=skill_id,
+        skill_hash=skill_hash,
+        action_type=int(action_type),
+        dapp_name=dapp_name,
         action_scope=action_scope,
         plan_id=plan_id,
         step_index=step_index,
@@ -510,6 +520,10 @@ def encode_execute_request_v2_calldata(
     pubkey: bytes,
     signature_scheme: str = SCHEME_ECDSA_SECP256K1_HEX,
     capability_flags: int = 0,
+    skill_id: str = ZERO_BYTES32_HEX,
+    skill_hash: str = ZERO_BYTES32_HEX,
+    action_type: int = ActionType.CHAT,
+    dapp_name: str = "",
     action_scope: str = ZERO_BYTES32_HEX,
     plan_id: str = ZERO_BYTES32_HEX,
     step_index: int = 0,
@@ -526,6 +540,10 @@ def encode_execute_request_v2_calldata(
         pubkey=pubkey,
         signature_scheme=signature_scheme,
         capability_flags=capability_flags,
+        skill_id=skill_id,
+        skill_hash=skill_hash,
+        action_type=int(action_type),
+        dapp_name=dapp_name,
         action_scope=action_scope,
         plan_id=plan_id,
         step_index=step_index,
@@ -1547,14 +1565,35 @@ class ActionGateClient:
         enable_htn_step: bool | None = None,
         aaca_competence_receipt: AacaCompetenceReceiptRef | None = None,
         containment_level: ContainmentLevel | None = None,
+        action_type: int = ActionType.CHAT,
+        asm_candidate_act: AsmCandidateAct | None = None,
+        dapp_name: str = "",
+        skill_id: str = ZERO_BYTES32_HEX,
+        skill_hash: str = ZERO_BYTES32_HEX,
     ) -> ActionGateReceipt:
         """Executa a ação primitiva selecionada via `ActionGate.executeRequestV2` e retorna o recibo ancorado."""
         self._nonce += 1
         nonce = self._nonce
         resolved_step_index = int(step_index)
-        resolved_parents = tuple(str(parent) for parent in causal_parents)
+        resolved_action_type = int(action_type)
+        if asm_candidate_act is not None:
+            resolved_action_type = int(ActionType.STATE_TRANSITION)
+        resolved_parents = tuple(
+            str(parent)
+            for parent in (
+                asm_candidate_act.causal_parents
+                if asm_candidate_act is not None and not causal_parents
+                else causal_parents
+            )
+        )
         resolved_scope = (
-            _normalize_bytes32_or_hash(action_scope) if action_scope else self.action_scope
+            _normalize_bytes32_or_hash(action_scope)
+            if action_scope
+            else (
+                _normalize_bytes32_or_hash(asm_candidate_act.action_scope)
+                if asm_candidate_act is not None
+                else self.action_scope
+            )
         )
         resolved_plan_id = (
             _normalize_bytes32_or_hash(plan_id)
@@ -1566,6 +1605,17 @@ class ActionGateClient:
         )
         use_htn_cap = self.enable_htn_step if enable_htn_step is None else bool(enable_htn_step)
         capability_flags = CAP_HTN_STEP if use_htn_cap else 0
+        if resolved_action_type == int(ActionType.STATE_TRANSITION):
+            capability_flags |= CAP_TYPED_ACTION
+            if not dapp_name:
+                dapp_name = "asm.working_memory"
+        asm_transition_kind = (
+            asm_candidate_act.transition_kind.value if asm_candidate_act is not None else None
+        )
+        asm_target_keys = asm_candidate_act.target_keys if asm_candidate_act is not None else ()
+        asm_candidate_digest = (
+            asm_candidate_act.digest() if asm_candidate_act is not None else None
+        )
 
         prompt = self.build_prompt(
             action=action,
@@ -1605,12 +1655,20 @@ class ActionGateClient:
             "model_id": self.model_id,
             "nonce": nonce,
             "capability_flags": capability_flags,
+            "action_type": resolved_action_type,
+            "dapp_name": dapp_name,
+            "skill_id": skill_id,
+            "skill_hash": skill_hash,
             "action_scope": resolved_scope,
             "plan_id": resolved_plan_id,
             "step_index": resolved_step_index,
             "parent_receipt_hash": resolved_parent_receipt,
             "causal_parents": resolved_parents,
         }
+        if asm_candidate_act is not None:
+            self.last_request_v2["asm_transition_kind"] = asm_transition_kind
+            self.last_request_v2["asm_target_keys"] = list(asm_target_keys)
+            self.last_request_v2["asm_candidate_digest"] = asm_candidate_digest
         if aaca_card_digest is not None:
             self.last_request_v2["aaca_algorithm_card_digest"] = aaca_card_digest
             self.last_request_v2["aaca_gate_verdicts_digest"] = aaca_verdicts_digest
@@ -1630,6 +1688,10 @@ class ActionGateClient:
                 aaca_gate_verdicts_digest=aaca_verdicts_digest,
                 aaca_epistemic_state=aaca_epistemic_state,
                 aaca_containment_level=aaca_containment_level,
+                action_type=resolved_action_type,
+                asm_transition_kind=asm_transition_kind,
+                asm_target_keys=asm_target_keys,
+                asm_candidate_digest=asm_candidate_digest,
             )
 
         if not self.rpc_url or not self.gate_address or not self.private_key:
@@ -1668,6 +1730,10 @@ class ActionGateClient:
             prompt=prompt,
             signature_scheme=SCHEME_ECDSA_SECP256K1_HEX,
             capability_flags=capability_flags,
+            skill_id=skill_id,
+            skill_hash=skill_hash,
+            action_type=resolved_action_type,
+            dapp_name=dapp_name,
             action_scope=resolved_scope,
             plan_id=resolved_plan_id,
             step_index=resolved_step_index,
@@ -1690,6 +1756,10 @@ class ActionGateClient:
             pubkey=pubkey,
             signature_scheme=SCHEME_ECDSA_SECP256K1_HEX,
             capability_flags=capability_flags,
+            skill_id=skill_id,
+            skill_hash=skill_hash,
+            action_type=resolved_action_type,
+            dapp_name=dapp_name,
             action_scope=resolved_scope,
             plan_id=resolved_plan_id,
             step_index=resolved_step_index,
@@ -1836,6 +1906,53 @@ class ActionGateClient:
             aaca_gate_verdicts_digest=aaca_verdicts_digest,
             aaca_epistemic_state=aaca_epistemic_state,
             aaca_containment_level=aaca_containment_level,
+            action_type=resolved_action_type,
+            asm_transition_kind=asm_transition_kind,
+            asm_target_keys=asm_target_keys,
+            asm_candidate_digest=asm_candidate_digest,
+        )
+
+    def execute_state_transition(
+        self,
+        candidate_act: AsmCandidateAct,
+        *,
+        goal: str = "asm:working_memory",
+        anchor: str = "state:asm",
+        telemetry: Mapping[str, Any] | None = None,
+        step_index: int = 0,
+        dapp_name: str = "asm.working_memory",
+        skill_id: str = ZERO_BYTES32_HEX,
+        skill_hash: str = ZERO_BYTES32_HEX,
+        plan_id: str | None = None,
+        parent_receipt_hash: str | None = None,
+        enable_htn_step: bool | None = None,
+        aaca_competence_receipt: AacaCompetenceReceiptRef | None = None,
+        containment_level: ContainmentLevel | None = None,
+    ) -> ActionGateReceipt:
+        """Executa um `AsmCandidateAct` via `ActionGate.ActionType.STATE_TRANSITION` (ASM-G3)."""
+        if not isinstance(candidate_act, AsmCandidateAct):
+            raise TypeError("candidate_act deve ser uma instância válida de AsmCandidateAct")
+        merged_telemetry: dict[str, Any] = dict(telemetry) if telemetry is not None else {}
+        merged_telemetry["asm_candidate_act"] = candidate_act.canonical_payload()
+        merged_telemetry["asm_candidate_digest"] = candidate_act.digest()
+        return self.execute_action(
+            action=candidate_act.transition_kind.value,
+            goal=goal,
+            anchor=anchor,
+            telemetry=merged_telemetry,
+            step_index=step_index,
+            causal_parents=candidate_act.causal_parents,
+            action_scope=candidate_act.action_scope,
+            plan_id=plan_id,
+            parent_receipt_hash=parent_receipt_hash,
+            enable_htn_step=enable_htn_step,
+            aaca_competence_receipt=aaca_competence_receipt,
+            containment_level=containment_level,
+            action_type=ActionType.STATE_TRANSITION,
+            asm_candidate_act=candidate_act,
+            dapp_name=dapp_name,
+            skill_id=skill_id,
+            skill_hash=skill_hash,
         )
 
     def _rejected_bitllm_receipt(

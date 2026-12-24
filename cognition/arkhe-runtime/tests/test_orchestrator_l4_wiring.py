@@ -3119,3 +3119,55 @@ def test_c1_adaptive_endogenous_subgoal_synthesis_multi_seed_preserves_c2_zero()
     assert len(subgoal_chain) >= 1
     assert first_action not in subgoal_chain
     assert set(subgoal_chain).issubset(set(LEGAL_ACTIONS[subgoal_proposal["anchor"]]))
+
+
+def test_orchestrator_asm_state_transition_requires_verifiable_action_gate_receipt() -> None:
+    """Guardrail 1: `propose_asm_state_transition` emite recibo verificável e falha fechado sem gate."""
+    from arkhe_runtime.action_gate_client import (
+        ActionGateClient,
+        ActionType,
+        AsmCandidateAct,
+        AsmTransitionKind,
+        LocalActionGateSimulator,
+    )
+
+    candidate = AsmCandidateAct(
+        transition_kind=AsmTransitionKind.ASM_RETRO_REWEIGHT,
+        target_keys=("wm:causal:01", "wm:causal:02"),
+        rationale_digest="a" * 64,
+        action_scope="scope:asm:working-memory:v1",
+        delta=-0.25,
+    )
+
+    # 1. Sem action_gate_client -> falha fechada (G_FAIL), nada aplicado nem registrado.
+    cycle_no_gate = AgenticCognitiveCycle(
+        body=_RecordingBody(),  # type: ignore[arg-type]
+        action_gate_client=None,
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+    )
+    denied = cycle_no_gate.propose_asm_state_transition(candidate)
+    assert denied["approved"] is False
+    assert denied["applied"] is False
+    assert denied["terminal_state"] == TERMINAL_STATE_G_FAIL
+    assert denied["action_type"] == int(ActionType.STATE_TRANSITION)
+    assert cycle_no_gate.asm_state_transition_receipts == []
+
+    # 2. Com ActionGateClient EVM simulado -> aprova e registra recibo verificável STATE_TRANSITION.
+    sim = LocalActionGateSimulator()
+    evm_client = ActionGateClient(model_id=sim.model_id, executor=sim.execute)
+    cycle_with_gate = AgenticCognitiveCycle(
+        body=_RecordingBody(),  # type: ignore[arg-type]
+        action_gate_client=evm_client,
+        strict_onchain_finality=False,
+        authority_key_registry=_orch_key_registry(),
+    )
+    approved = cycle_with_gate.propose_asm_state_transition(candidate)
+    assert approved["approved"] is True
+    assert approved["applied"] is True
+    assert approved["terminal_state"] == TERMINAL_STATE_E_EXEC
+    assert approved["action_type"] == int(ActionType.STATE_TRANSITION)
+    assert approved["receipt"]["asm_transition_kind"] == "ASM_RETRO_REWEIGHT"
+    assert approved["receipt"]["asm_candidate_digest"] == candidate.digest()
+    assert len(cycle_with_gate.asm_state_transition_receipts) == 1
+

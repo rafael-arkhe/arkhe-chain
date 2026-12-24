@@ -26,6 +26,7 @@ em alinhamento com `docs/AGI-OBSERVATORY-F0-BASELINE.md` (§6–§10, `F0-I01..F
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import re
 import time
@@ -4528,6 +4529,29 @@ class OperationalGovernanceController:
         self._validate_manifest(request.manifest, request.envelope)
         aaca_receipt_ref, aaca_binding_verdict = self._enforce_aaca_seam_s5(request)
 
+        asm_actions = {kind.value for kind in AsmTransitionKind}
+        if request.action in asm_actions or request.asm_candidate_act is not None:
+            if not isinstance(request.asm_candidate_act, AsmCandidateAct):
+                raise ActionGateRejectedError(
+                    f"Transição ASM '{request.action}' exige AsmCandidateAct verificável.",
+                    reason="missing_asm_candidate_act",
+                    invariant="ASM-G3",
+                )
+            if request.asm_candidate_act.transition_kind.value != request.action:
+                raise ActionGateRejectedError(
+                    f"AsmCandidateAct.transition_kind '{request.asm_candidate_act.transition_kind.value}' "
+                    f"diverge de request.action '{request.action}'.",
+                    reason="asm_transition_kind_mismatch",
+                    invariant="ASM-G3",
+                )
+            if request.asm_candidate_act.action_scope != request.scope:
+                raise ActionGateRejectedError(
+                    f"AsmCandidateAct.action_scope '{request.asm_candidate_act.action_scope}' "
+                    f"diverge de request.scope '{request.scope}'.",
+                    reason="asm_action_scope_mismatch",
+                    invariant="ASM-G3",
+                )
+
         effective_isoflop_forecast = (
             request.isoflop_forecast
             if request.isoflop_forecast is not None
@@ -4809,6 +4833,7 @@ class OperationalGovernanceController:
             autonomy_transition_decision=autonomy_transition_decision,
             aaca_receipt_ref=aaca_receipt_ref,
             aaca_binding_verdict=aaca_binding_verdict,
+            asm_candidate_act=request.asm_candidate_act,
         )
 
     def begin_execute(

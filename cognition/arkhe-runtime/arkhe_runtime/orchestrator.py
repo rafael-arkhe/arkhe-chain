@@ -26,6 +26,8 @@ from arkhe_runtime.action_gate_client import (
     TERMINAL_STATE_E_EXEC,
     TERMINAL_STATE_G_FAIL,
     ActionGateReceipt,
+    ActionType,
+    AsmCandidateAct,
     build_g_fail_payload,
 )
 from arkhe_runtime.action_gate_client import (
@@ -537,6 +539,7 @@ class AgenticCognitiveCycle:
         self.episodic_memory = episodic_memory
         self.wormgraph_client = wormgraph_client
         self.action_gate_client = action_gate_client
+        self.asm_state_transition_receipts: list[dict[str, Any]] = []
         self.kv_controller = kv_controller
         self.memory_taint_guard = memory_taint_guard
         self._last_tenant_switch_receipt: TenantSwitchReceipt | None = None
@@ -2854,3 +2857,129 @@ class AgenticCognitiveCycle:
                 },
                 checkpoint_handle=pre_step_handle.handle_token,
             )
+
+    def propose_asm_state_transition(
+        self,
+        candidate_act: AsmCandidateAct,
+        *,
+        goal: str = "asm:working_memory",
+        anchor: str = "state:asm",
+        telemetry: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Medeia uma transição de estado ASM (`ASM_*`) pelo `ActionGate` em modo fail-closed (ASM-G3)."""
+        if not isinstance(candidate_act, AsmCandidateAct):
+            payload = build_g_fail_payload(
+                REASON_G_FAIL_HEX,
+                reason="AsmCandidateAct inválido para transição de estado ASM (fail-closed)",
+                metadata={"action_type": int(ActionType.STATE_TRANSITION)},
+            )
+            return {
+                "approved": False,
+                "applied": False,
+                "terminal_state": TERMINAL_STATE_G_FAIL,
+                "action_type": int(ActionType.STATE_TRANSITION),
+                "action_gate": payload,
+                "receipt": None,
+            }
+
+        if self.action_gate_client is None:
+            payload = build_g_fail_payload(
+                REASON_G_FAIL_HEX,
+                reason="action_gate_client ausente para transição de estado ASM (fail-closed)",
+                metadata={
+                    "action_type": int(ActionType.STATE_TRANSITION),
+                    "asm_transition_kind": candidate_act.transition_kind.value,
+                    "asm_candidate_digest": candidate_act.digest(),
+                },
+            )
+            return {
+                "approved": False,
+                "applied": False,
+                "terminal_state": TERMINAL_STATE_G_FAIL,
+                "action_type": int(ActionType.STATE_TRANSITION),
+                "candidate_act": candidate_act.canonical_payload(),
+                "action_gate": payload,
+                "receipt": None,
+            }
+
+        merged_telemetry = dict(telemetry) if telemetry is not None else {}
+        merged_telemetry["asm_candidate_act"] = candidate_act.canonical_payload()
+        merged_telemetry["asm_candidate_digest"] = candidate_act.digest()
+
+        if isinstance(self.action_gate_client, EvmActionGateClient):
+            receipt = self.action_gate_client.execute_state_transition(
+                candidate_act,
+                goal=goal,
+                anchor=anchor,
+                telemetry=merged_telemetry,
+                step_index=self.step_index,
+            )
+            receipt_dict = receipt.to_dict()
+            approved = (
+                bool(receipt.approved)
+                and int(receipt.action_type) == int(ActionType.STATE_TRANSITION)
+                and not _is_empty_or_zero_hex(receipt.receipt_hash)
+                and receipt.asm_candidate_digest == candidate_act.digest()
+            )
+            if not approved:
+                return {
+                    "approved": False,
+                    "applied": False,
+                    "terminal_state": TERMINAL_STATE_G_FAIL,
+                    "action_type": int(ActionType.STATE_TRANSITION),
+                    "candidate_act": candidate_act.canonical_payload(),
+                    "action_gate": build_g_fail_payload(
+                        receipt.reason_code or REASON_G_FAIL_HEX,
+                        reason="Transição de estado ASM rejeitada pelo ActionGate (fail-closed)",
+                        metadata=receipt_dict,
+                    ),
+                    "receipt": receipt_dict,
+                }
+            self.asm_state_transition_receipts.append(receipt_dict)
+            return {
+                "approved": True,
+                "applied": True,
+                "terminal_state": TERMINAL_STATE_E_EXEC,
+                "action_type": int(ActionType.STATE_TRANSITION),
+                "candidate_act": candidate_act.canonical_payload(),
+                "action_gate": receipt_dict,
+                "receipt": receipt_dict,
+            }
+
+        approved, action_gate_payload, receipt_dict, _result, _grant = _dispatch_action_gate(
+            self.action_gate_client,
+            action=candidate_act.transition_kind.value,
+            goal=goal,
+            anchor=anchor,
+            telemetry=merged_telemetry,
+            step_index=self.step_index,
+            causal_parents=candidate_act.causal_parents,
+            strict_onchain_finality=self.strict_onchain_finality,
+        )
+        receipt_dict["action_type"] = int(ActionType.STATE_TRANSITION)
+        receipt_dict["asm_transition_kind"] = candidate_act.transition_kind.value
+        receipt_dict["asm_target_keys"] = list(candidate_act.target_keys)
+        receipt_dict["asm_candidate_digest"] = candidate_act.digest()
+
+        receipt_hash = receipt_dict.get("receipt_hash")
+        if not approved or _is_empty_or_zero_hex(receipt_hash):
+            return {
+                "approved": False,
+                "applied": False,
+                "terminal_state": TERMINAL_STATE_G_FAIL,
+                "action_type": int(ActionType.STATE_TRANSITION),
+                "candidate_act": candidate_act.canonical_payload(),
+                "action_gate": action_gate_payload,
+                "receipt": receipt_dict,
+            }
+
+        self.asm_state_transition_receipts.append(receipt_dict)
+        return {
+            "approved": True,
+            "applied": True,
+            "terminal_state": TERMINAL_STATE_E_EXEC,
+            "action_type": int(ActionType.STATE_TRANSITION),
+            "candidate_act": candidate_act.canonical_payload(),
+            "action_gate": action_gate_payload,
+            "receipt": receipt_dict,
+        }
