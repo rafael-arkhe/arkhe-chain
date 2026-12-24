@@ -97,6 +97,7 @@ pub(crate) async fn prove_via_bonsai(
     api_key: &str,
     poll_interval_ms: u64,
     timeout_secs: u64,
+    _presigned_host_allowlist: Option<&[String]>,
     input_frame: Vec<u8>,
     expected_workload_id: [u8; 32],
     expected_public_values: Vec<u8>,
