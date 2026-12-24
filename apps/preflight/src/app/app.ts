@@ -24,7 +24,7 @@ import {
   MmrNodeVisual,
   MmrSvgVisual
 } from './models/tab-views.types';
-import {ArkheVerifierService} from './services/arkhe-verifier.service';
+import {ArkheVerifierService, MAX_LEDGER_JSON_BYTES} from './services/arkhe-verifier.service';
 import {deriveEpistemicTauSnapshot} from './services/preflight-verifier-core';
 import {AudioMetricsDspResult} from './services/preflight-worker.protocol';
 import {
@@ -68,8 +68,7 @@ export type NavTab =
   | 'selftest' 
   | 'editor';
 
-export const MAX_LEDGER_JSON_BYTES = 5 * 1024 * 1024;
-export {MAX_LOCAL_AUDIO_BYTES};
+export {MAX_LEDGER_JSON_BYTES, MAX_LOCAL_AUDIO_BYTES};
 @Component({
   changeDetection: ChangeDetectionStrategy.OnPush,
   selector: 'app-root',
@@ -970,15 +969,18 @@ export class App {
       this.notifications.error(`Ledger JSON rejeitado (${file.name}): ${msg}`);
       return false;
     }
-    if (typeof file.size === 'number' && file.size > MAX_LEDGER_JSON_BYTES) {
-      const maxMb = (MAX_LEDGER_JSON_BYTES / (1024 * 1024)).toFixed(0);
-      const msg = `Arquivo excede o limite máximo de ${maxMb} MB para importação local.`;
-      this.jsonError.set(`Erro ao importar ${file.name}: ${msg}`);
-      this.notifications.error(`Ledger JSON rejeitado (${file.name}): ${msg}`);
-      return false;
-    }
     try {
+      if (typeof file.size === 'number') {
+        const sizeError = this.verifier.validateJsonByteLength(file.size);
+        if (sizeError) {
+          throw new Error(sizeError);
+        }
+      }
       const rawText = await file.text();
+      const textSizeError = this.verifier.validateJsonSize(rawText);
+      if (textSizeError) {
+        throw new Error(textSizeError);
+      }
       const ledger = this.verifier.parseAndValidateLedgerJson(rawText);
       this.currentLedger.set(ledger);
       this.rawJsonString.set(JSON.stringify(ledger, null, 2));
@@ -987,7 +989,7 @@ export class App {
       this.notifications.success(`Ledger JSON importado: ${file.name}`);
       return true;
     } catch (e: unknown) {
-      const msg = e instanceof Error ? e.message : 'Falha ao ler arquivo JSON.';
+      const msg = this.verifier.formatJsonError(e, 'Falha ao ler arquivo JSON.');
       this.jsonError.set(`Erro ao importar ${file.name}: ${msg}`);
       this.notifications.error(`Ledger JSON rejeitado (${file.name}): ${msg}`);
       return false;
@@ -1093,6 +1095,11 @@ export class App {
     this.rawJsonString.set(val);
     this.clearJsonVerifyTimer();
     try {
+      const sizeError = this.verifier.validateJsonSize(val);
+      if (sizeError) {
+        this.jsonError.set(sizeError);
+        return;
+      }
       const parsed = this.verifier.parseAndValidateLedgerJson(val);
       this.currentLedger.set(parsed);
       this.jsonError.set(null);
@@ -1101,19 +1108,27 @@ export class App {
         void this.executeVerification();
       }, 250);
     } catch (e: unknown) {
-      this.jsonError.set(e instanceof Error ? e.message : 'JSON inválido');
+      this.jsonError.set(this.verifier.formatJsonError(e));
     }
   }
 
   formatJson() {
     try {
-      const parsed = JSON.parse(this.rawJsonString());
+      const raw = this.rawJsonString();
+      const sizeError = this.verifier.validateJsonSize(raw);
+      if (sizeError) {
+        this.jsonError.set(sizeError);
+        return;
+      }
+      const {parsed, error} = this.verifier.parseJsonRejectingDuplicates(raw);
+      if (error) {
+        this.jsonError.set(error);
+        return;
+      }
       this.rawJsonString.set(JSON.stringify(parsed, null, 2));
       this.jsonError.set(null);
-    } catch {
-      this.jsonError.set(
-        'JSON inválido: verifique vírgulas, aspas ou chaves ausentes antes de formatar.',
-      );
+    } catch (e: unknown) {
+      this.jsonError.set(this.verifier.formatJsonError(e));
     }
   }
 
@@ -1144,7 +1159,7 @@ export class App {
       this.executeVerification();
       this.notifications.success(`Hashes canônicos RFC 8785 recalculados com sucesso!`);
     } catch (e: unknown) {
-      this.jsonError.set(e instanceof Error ? e.message : 'Falha ao recalcular hashes');
+      this.jsonError.set(this.verifier.formatJsonError(e, 'Falha ao recalcular hashes.'));
     }
   }
 

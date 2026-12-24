@@ -185,13 +185,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let signers: Vec<Arc<dyn WitnessSigner>> = witness_endpoints
         .into_iter()
         .map(|endpoint| {
-            Arc::new(HttpWitnessSigner {
-                endpoint,
-                bearer_token: witness_token.clone(),
-                timeout_ms: 5_000,
-            }) as Arc<dyn WitnessSigner>
+            HttpWitnessSigner::new(endpoint, witness_token.clone(), 5_000)
+                .map(|signer| Arc::new(signer) as Arc<dyn WitnessSigner>)
         })
-        .collect();
+        .collect::<Result<Vec<_>, _>>()?;
 
     let btc_endpoints = split_csv("ARKHE_ANCHOR_BTC_RPCS");
     let eth_endpoints = split_csv("ARKHE_ANCHOR_ETH_RPCS");
