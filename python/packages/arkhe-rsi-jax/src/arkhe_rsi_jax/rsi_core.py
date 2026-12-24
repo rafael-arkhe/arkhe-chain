@@ -8,7 +8,6 @@ reexportações de módulo e trajetórias numéricas de ambos os scripts.
 import datetime
 import hashlib
 import hmac
-import json
 import math
 import os
 import re
@@ -25,6 +24,7 @@ import numpy as np
 from jax import jit, random, value_and_grad, vmap
 
 from arkhe_rsi_jax import agi_params, rsi_evidence, rsi_provenance
+from arkhe_rsi_jax._canonical_jcs import canonical_jcs_bytes
 
 # ==============================================================================
 # CONFIGURAÇÃO COMPARTILHADA
@@ -773,14 +773,7 @@ def _is_finite_real(value: Any) -> bool:
 
 
 def _canonical_prereg_bytes(payload: dict[str, Any]) -> bytes:
-    encoded = json.dumps(
-        payload,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-        allow_nan=False,
-    ).encode("utf-8")
-    return PREREG_PROTOCOL_DOMAIN + encoded
+    return PREREG_PROTOCOL_DOMAIN + canonical_jcs_bytes(payload)
 
 
 @dataclass(frozen=True)
