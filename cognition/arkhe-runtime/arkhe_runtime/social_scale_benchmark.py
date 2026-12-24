@@ -14,7 +14,10 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import random
+import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -2222,6 +2225,441 @@ class DeterministicCoordinationChannelAblator(CoordinationChannelAblatorProtocol
         return (True, None)
 
 
+def _sha256_file(path: Path) -> str:
+    """Calcula digest SHA-256 real em hexadecimal de um arquivo em disco."""
+    hasher = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(65_536), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def _is_sha256_hex(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and value != "0" * 64
+        and all(ch in "0123456789abcdef" for ch in value)
+    )
+
+
+def _extract_sanitizers_from_flags(compile_flags: Sequence[str]) -> tuple[str, ...]:
+    """Extrai nomes de sanitizers habilitados a partir de flags `-fsanitize=...`."""
+    found: list[str] = []
+    for flag in compile_flags:
+        if isinstance(flag, str) and flag.startswith("-fsanitize="):
+            for tok in flag.split("=", 1)[1].split(","):
+                name = tok.strip()
+                if name and name not in found:
+                    found.append(name)
+    return tuple(found)
+
+
+def _validate_execution_id(execution_id: str) -> bytes:
+    """Valida `execution_id` ASCII imprimível sem espaços e dentro do limite da ABI C (`PX-I03`)."""
+    if not isinstance(execution_id, str):
+        raise ValueError("FAIL_CLOSED (PX-I03): execution_id deve ser string")
+    raw = execution_id.encode("utf-8")
+    if len(raw) < PX_C_ABI_MIN_EXECUTION_ID_LEN or len(raw) > PX_C_ABI_MAX_EXECUTION_ID_LEN:
+        raise ValueError(
+            f"FAIL_CLOSED (PX-I03): comprimento de execution_id fora de "
+            f"[{PX_C_ABI_MIN_EXECUTION_ID_LEN}, {PX_C_ABI_MAX_EXECUTION_ID_LEN}] (recebido {len(raw)})"
+        )
+    if any(b < 0x21 or b > 0x7E for b in raw):
+        raise ValueError(
+            "FAIL_CLOSED (PX-I03): execution_id deve conter apenas ASCII imprimível sem espaços"
+        )
+    return raw
+
+
+def encode_px_c_abi_request(request: PxCAbiBoundaryRequest) -> bytes:
+    """Codifica `PxCAbiBoundaryRequest` no frame binário big-endian da ABI C (`APX1`)."""
+    exec_bytes = _validate_execution_id(request.execution_id)
+    cond_code = PX_C_CONDITION_CODES.get(request.condition)
+    if cond_code is None:
+        raise ValueError(f"FAIL_CLOSED (PX-I05): condição inválida: {request.condition!r}")
+    fields = (
+        _require_strict_int("seed", request.seed),
+        _require_strict_int("budget_b", request.budget_b),
+        _require_strict_int("budget_allocated", request.budget_allocated),
+        _require_strict_int("budget_spent", request.budget_spent),
+        _require_strict_int("coordination_calls", request.coordination_calls),
+        _require_strict_int("execution_calls", request.execution_calls),
+        _require_strict_int("score_bps", request.score_bps),
+        _require_strict_int("messages_attempted", request.messages_attempted),
+        _require_strict_int("messages_delivered", request.messages_delivered),
+        _require_strict_int("messages_dropped", request.messages_dropped),
+        _require_strict_int("delivery_rate_bps", request.delivery_rate_bps),
+    )
+    for idx, val in enumerate(fields):
+        if val < 0 or val > 0xFFFFFFFF:
+            raise ValueError(
+                f"FAIL_CLOSED (PX-I05): campo inteiro[{idx}] fora de uint32 (recebido {val})"
+            )
+    payload_len = PX_C_ABI_REQ_METRICS_BYTES + len(exec_bytes)
+    header = struct.pack(
+        "!4sHHHHI",
+        PX_C_ABI_MAGIC,
+        PX_C_ABI_WIRE_VERSION,
+        cond_code,
+        len(exec_bytes),
+        0,
+        payload_len,
+    )
+    body = struct.pack("!11I", *fields) + exec_bytes
+    return header + body
+
+
+def decode_px_c_abi_response(raw: bytes) -> tuple[int, int, str, str]:
+    """Decodifica frame binário de resposta do airlock C ABI em modo fail-closed."""
+    if not isinstance(raw, (bytes, bytearray)) or len(raw) < PX_C_ABI_RESP_HEADER_BYTES:
+        raise ValueError(
+            f"FAIL_CLOSED (PX-I06): frame de resposta C ABI truncado ({len(raw) if isinstance(raw, (bytes, bytearray)) else 'invalid'} bytes)"
+        )
+    magic, abi_ver, status_code, exec_len, reserved, tag = struct.unpack(
+        "!4sHHHHQ", raw[:PX_C_ABI_RESP_HEADER_BYTES]
+    )
+    if magic != PX_C_ABI_MAGIC:
+        raise ValueError(f"FAIL_CLOSED (PX-I05): magic inválido na resposta C ABI: {magic!r}")
+    if abi_ver != PX_C_ABI_WIRE_VERSION:
+        raise ValueError(f"FAIL_CLOSED (PX-I05): versão ABI inválida na resposta: {abi_ver}")
+    if reserved != 0:
+        raise ValueError(f"FAIL_CLOSED (PX-I05): campo reserved não nulo na resposta: {reserved}")
+    expected_len = PX_C_ABI_RESP_HEADER_BYTES + exec_len
+    if len(raw) != expected_len:
+        raise ValueError(
+            f"FAIL_CLOSED (PX-I06): tamanho divergente na resposta C ABI: esperado {expected_len}, obtido {len(raw)}"
+        )
+    exec_bytes = bytes(raw[PX_C_ABI_RESP_HEADER_BYTES:])
+    try:
+        response_exec_id = exec_bytes.decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise ValueError("FAIL_CLOSED (PX-I03): execution_id não ASCII na resposta C ABI") from exc
+    return abi_ver, status_code, f"{tag:016x}", response_exec_id
+
+
+def validate_language_substrate_card(
+    card: LanguageSubstrateCard,
+    *,
+    verify_binary_on_disk: bool = True,
+) -> None:
+    """Valida proveniência real e integridade de `LanguageSubstrateCard` (`PX-I04`, fail-closed)."""
+    if not isinstance(card, LanguageSubstrateCard):
+        raise ValueError("FAIL_CLOSED (PX-I04): card deve ser instância de LanguageSubstrateCard")
+    if card.interop_id != PX_INTEROP_ID:
+        raise ValueError(
+            f"FAIL_CLOSED (PX-I04): interop_id divergente: esperado {PX_INTEROP_ID!r}, obtido {card.interop_id!r}"
+        )
+    if card.substrate_id != PX_C_SUBSTRATE_ID:
+        raise ValueError(
+            f"FAIL_CLOSED (PX-I04): substrate_id divergente: esperado {PX_C_SUBSTRATE_ID!r}, obtido {card.substrate_id!r}"
+        )
+    if card.language != "c":
+        raise ValueError(f"FAIL_CLOSED (PX-I04): language inválido: {card.language!r}")
+    if card.abi_contract_version != PX_C_ABI_CONTRACT_VERSION:
+        raise ValueError(
+            f"FAIL_CLOSED (PX-I04): abi_contract_version divergente: {card.abi_contract_version!r}"
+        )
+    if card.epistemic_role != PX_C_EPISTEMIC_ROLE:
+        raise ValueError(
+            f"FAIL_CLOSED (PX-I04): separação epistêmica violada em epistemic_role={card.epistemic_role!r}"
+        )
+    if not isinstance(card.compiler_name, str) or not card.compiler_name.strip():
+        raise ValueError("FAIL_CLOSED (PX-I04): compiler_name vazio")
+    if not isinstance(card.compiler_version, str) or not card.compiler_version.strip():
+        raise ValueError("FAIL_CLOSED (PX-I04): compiler_version vazio")
+    if not isinstance(card.target_path, str) or not card.target_path.strip():
+        raise ValueError("FAIL_CLOSED (PX-I04): target_path vazio")
+
+    flag_sanitizers = _extract_sanitizers_from_flags(card.compile_flags)
+    for req_san in PX_C_REQUIRED_SANITIZERS:
+        if req_san not in flag_sanitizers or req_san not in card.sanitizers_enabled:
+            raise ValueError(
+                f"FAIL_CLOSED (PX-I04): sanitizer obrigatório ausente em LanguageSubstrateCard: {req_san!r}"
+            )
+
+    for field_name, digest_val in (
+        ("binary_sha256", card.binary_sha256),
+        ("source_header_sha256", card.source_header_sha256),
+        ("source_impl_sha256", card.source_impl_sha256),
+        ("card_digest_sha256", card.card_digest_sha256),
+    ):
+        if not _is_sha256_hex(digest_val):
+            raise ValueError(f"FAIL_CLOSED (PX-I04): {field_name} inválido: {digest_val!r}")
+
+    expected_card_digest = card.recompute_digest()
+    if card.card_digest_sha256 != expected_card_digest:
+        raise ValueError(
+            f"FAIL_CLOSED (PX-I04): card_digest_sha256 adulterado: esperado {expected_card_digest}, "
+            f"obtido {card.card_digest_sha256}"
+        )
+
+    if verify_binary_on_disk:
+        target = Path(card.target_path)
+        if not target.is_file():
+            raise ValueError(
+                f"FAIL_CLOSED (PX-I04): binário nativo ausente no caminho declarado: {card.target_path!r}"
+            )
+        actual_sha = _sha256_file(target)
+        if actual_sha != card.binary_sha256:
+            raise ValueError(
+                f"FAIL_CLOSED (PX-I04): adulteração detectada no binário C ABI: "
+                f"esperado {card.binary_sha256}, obtido {actual_sha}"
+            )
+
+
+class PxCAbiAirlock(PxCAbiAirlockProtocol):
+    """Airlock nativo Runtime Python <-> C ABI compilado com ASan/UBSan (`PX-INTEROP-001` / `PX-C-001`)."""
+
+    DEFAULT_COMPILE_FLAGS: tuple[str, ...] = (
+        "-std=c11",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-O1",
+        "-g",
+        "-fno-omit-frame-pointer",
+        "-fsanitize=address,undefined",
+    )
+
+    def __init__(self, card: LanguageSubstrateCard) -> None:
+        validate_language_substrate_card(card, verify_binary_on_disk=True)
+        self._card = card
+
+    @property
+    def substrate_card(self) -> LanguageSubstrateCard:
+        return self._card
+
+    @classmethod
+    def compile_and_create(
+        cls,
+        *,
+        work_dir: Path | None = None,
+        compiler: str | None = None,
+    ) -> PxCAbiAirlock:
+        """Compila `px_c_abi_airlock.c` sob ASan/UBSan e emite `LanguageSubstrateCard` verificado."""
+        module_dir = Path(__file__).resolve().parent
+        header_path = module_dir / "px_c_abi_airlock.h"
+        source_path = module_dir / "px_c_abi_airlock.c"
+        if not header_path.is_file() or not source_path.is_file():
+            raise ValueError(
+                "FAIL_CLOSED (PX-I04): fontes C ABI (px_c_abi_airlock.h/.c) não encontradas"
+            )
+
+        selected_compiler: str | None = None
+        if compiler is not None:
+            selected_compiler = shutil.which(compiler) or (
+                compiler if Path(compiler).is_file() else None
+            )
+        else:
+            for candidate in ("gcc", "clang"):
+                found = shutil.which(candidate)
+                if found is not None:
+                    selected_compiler = found
+                    break
+        if selected_compiler is None:
+            raise ValueError(
+                "FAIL_CLOSED (PX-I04): nenhum compilador C (gcc/clang) disponível para PX-C-001"
+            )
+
+        ver_proc = subprocess.run(
+            [selected_compiler, "--version"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+        compiler_version = next(
+            (line.strip() for line in ver_proc.stdout.splitlines() if line.strip()),
+            "",
+        )
+        if ver_proc.returncode != 0 or not compiler_version:
+            raise ValueError(
+                f"FAIL_CLOSED (PX-I04): falha ao consultar versão do compilador {selected_compiler!r}"
+            )
+
+        out_dir = (
+            Path(work_dir)
+            if work_dir is not None
+            else Path(tempfile.mkdtemp(prefix="arkhe_px_c_abi_"))
+        )
+        out_dir.mkdir(parents=True, exist_ok=True)
+        target_bin = out_dir / "px_c_abi_airlock_bin"
+
+        compile_cmd = [
+            selected_compiler,
+            *cls.DEFAULT_COMPILE_FLAGS,
+            f"-I{module_dir}",
+            str(source_path),
+            "-o",
+            str(target_bin),
+        ]
+        build_proc = subprocess.run(
+            compile_cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        if build_proc.returncode != 0 or not target_bin.is_file():
+            raise ValueError(
+                f"FAIL_CLOSED (PX-I04): falha na compilação ASan/UBSan de PX-C-001: "
+                f"rc={build_proc.returncode}, stderr={build_proc.stderr.strip()!r}"
+            )
+
+        draft_card = LanguageSubstrateCard(
+            interop_id=PX_INTEROP_ID,
+            substrate_id=PX_C_SUBSTRATE_ID,
+            language="c",
+            abi_contract_version=PX_C_ABI_CONTRACT_VERSION,
+            compiler_name=Path(selected_compiler).name,
+            compiler_version=compiler_version,
+            compile_flags=cls.DEFAULT_COMPILE_FLAGS,
+            sanitizers_enabled=_extract_sanitizers_from_flags(cls.DEFAULT_COMPILE_FLAGS),
+            target_path=str(target_bin.resolve()),
+            binary_sha256=_sha256_file(target_bin),
+            source_header_sha256=_sha256_file(header_path),
+            source_impl_sha256=_sha256_file(source_path),
+            epistemic_role=PX_C_EPISTEMIC_ROLE,
+            canonicalization=SOCIAL_SCALE_DIGEST_CANONICALIZATION,
+            card_digest_sha256="",
+        )
+        card = LanguageSubstrateCard(
+            interop_id=draft_card.interop_id,
+            substrate_id=draft_card.substrate_id,
+            language=draft_card.language,
+            abi_contract_version=draft_card.abi_contract_version,
+            compiler_name=draft_card.compiler_name,
+            compiler_version=draft_card.compiler_version,
+            compile_flags=draft_card.compile_flags,
+            sanitizers_enabled=draft_card.sanitizers_enabled,
+            target_path=draft_card.target_path,
+            binary_sha256=draft_card.binary_sha256,
+            source_header_sha256=draft_card.source_header_sha256,
+            source_impl_sha256=draft_card.source_impl_sha256,
+            epistemic_role=draft_card.epistemic_role,
+            canonicalization=draft_card.canonicalization,
+            card_digest_sha256=draft_card.recompute_digest(),
+        )
+        return cls(card)
+
+    def _sanitizer_env(self) -> dict[str, str]:
+        env = os.environ.copy()
+        env["ASAN_OPTIONS"] = "detect_leaks=0:halt_on_error=1"
+        env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
+        return env
+
+    @staticmethod
+    def _assert_no_sanitizer_error(stderr_text: str) -> None:
+        markers = (
+            "AddressSanitizer",
+            "UndefinedBehaviorSanitizer",
+            "runtime error:",
+            "ERROR: LeakSanitizer",
+        )
+        for marker in markers:
+            if marker in stderr_text:
+                raise RuntimeError(
+                    f"FAIL_CLOSED (ASan/UBSan): violação de memória/UB detectada na fronteira C ABI: "
+                    f"{stderr_text.strip()!r}"
+                )
+
+    def verify_substrate_card(self) -> None:
+        validate_language_substrate_card(self._card, verify_binary_on_disk=True)
+
+    def invoke_raw(self, raw_frame: bytes) -> tuple[int, bytes, str]:
+        """Envia bytes brutos ao binário C ABI sob ASan/UBSan após validar proveniência."""
+        self.verify_substrate_card()
+        proc = subprocess.run(
+            [self._card.target_path],
+            input=raw_frame,
+            capture_output=True,
+            env=self._sanitizer_env(),
+            check=False,
+            timeout=10,
+        )
+        stderr_text = proc.stderr.decode("utf-8", errors="replace")
+        self._assert_no_sanitizer_error(stderr_text)
+        return proc.returncode, proc.stdout, stderr_text
+
+    def verify_d09_condition(self, request: PxCAbiBoundaryRequest) -> PxCAbiBoundaryResult:
+        """Executa travessia binária verificada da fronteira C ABI preservando `execution_id` (`PX-I03`)."""
+        raw_req = encode_px_c_abi_request(request)
+        rc, raw_resp, _stderr = self.invoke_raw(raw_req)
+        abi_ver, status_code, boundary_tag_hex, resp_exec_id = decode_px_c_abi_response(raw_resp)
+        status_name = PX_C_STATUS_NAMES.get(status_code, f"PX_C_ERR_UNKNOWN_{status_code}")
+        if rc != 0 or status_code != PX_C_STATUS_OK:
+            raise ValueError(
+                f"FAIL_CLOSED (PX-I05/PX-I06): airlock C ABI rejeitou requisição "
+                f"(rc={rc}, status={status_name})"
+            )
+        if resp_exec_id != request.execution_id:
+            raise ValueError(
+                f"FAIL_CLOSED (PX-I03): execution_id divergiu na fronteira C ABI: "
+                f"enviado={request.execution_id!r}, recebido={resp_exec_id!r}"
+            )
+        return PxCAbiBoundaryResult(
+            request_execution_id=request.execution_id,
+            response_execution_id=resp_exec_id,
+            execution_id_preserved=True,
+            abi_wire_version=abi_ver,
+            status_code=status_code,
+            status_name=status_name,
+            boundary_tag_hex=boundary_tag_hex,
+            condition=request.condition,
+            seed=request.seed,
+        )
+
+    def probe_malformed_rejection(self) -> bool:
+        """Executa sondas reais de payloads truncados/malformados na fronteira C ABI (`PX-I05`/`PX-I06`)."""
+        probes: tuple[tuple[str, bytes, int], ...] = (
+            ("truncated_header", b"APX1\x00\x01", PX_C_ERR_TRUNCATED_PAYLOAD),
+            ("invalid_magic", b"BAD!\x00\x01" + b"\x00" * 60, PX_C_ERR_INVALID_MAGIC),
+            (
+                "invalid_abi_version",
+                struct.pack("!4sHHHHI", PX_C_ABI_MAGIC, 99, 1, 4, 0, 48) + b"\x00" * 44 + b"ab01",
+                PX_C_ERR_INVALID_ABI_VERSION,
+            ),
+            (
+                "trailing_bytes",
+                struct.pack("!4sHHHHI", PX_C_ABI_MAGIC, 1, 1, 4, 0, 48)
+                + b"\x00" * 44
+                + b"ab01"
+                + b"\xff",
+                PX_C_ERR_LENGTH_MISMATCH,
+            ),
+        )
+        for label, payload, expected_status in probes:
+            rc, raw_resp, _stderr = self.invoke_raw(payload)
+            _ver, status_code, _tag, resp_exec = decode_px_c_abi_response(raw_resp)
+            if rc != expected_status or status_code != expected_status or resp_exec != "":
+                raise ValueError(
+                    f"FAIL_CLOSED (PX-I05/PX-I06): sonda malformada {label!r} não falhou fechado "
+                    f"(esperado status={expected_status}, obtido rc={rc}, status={status_code})"
+                )
+        return True
+
+    def run_abi_guard_selftest(self) -> bool:
+        """Executa auto-teste nativo sob ASan/UBSan de ponteiros nulos e buffer insuficiente (`PX-I05`)."""
+        self.verify_substrate_card()
+        proc = subprocess.run(
+            [self._card.target_path, "--selftest-abi-guards"],
+            capture_output=True,
+            env=self._sanitizer_env(),
+            check=False,
+            timeout=10,
+        )
+        stderr_text = proc.stderr.decode("utf-8", errors="replace")
+        self._assert_no_sanitizer_error(stderr_text)
+        stdout_text = proc.stdout.decode("utf-8", errors="replace")
+        if proc.returncode != 0 or "PX_C_ABI_SELFTEST_OK" not in stdout_text:
+            raise ValueError(
+                f"FAIL_CLOSED (PX-I05): selftest de ponteiros nulos/bounds falhou "
+                f"(rc={proc.returncode}, stdout={stdout_text!r})"
+            )
+        return True
+
+
 class CoordinationAblationHarness(CoordinationAblationHarnessProtocol):
     """Harness executável multi-seed de ablação de coordenação sob orçamento equivalente `B` (D09-C01)."""
 
@@ -2229,10 +2667,12 @@ class CoordinationAblationHarness(CoordinationAblationHarnessProtocol):
         self,
         *,
         ablator: CoordinationChannelAblatorProtocol | None = None,
+        c_abi_airlock: PxCAbiAirlockProtocol | None = None,
     ) -> None:
         self._ablator: CoordinationChannelAblatorProtocol = (
             ablator if ablator is not None else DeterministicCoordinationChannelAblator()
         )
+        self._c_abi_airlock: PxCAbiAirlockProtocol | None = c_abi_airlock
 
     @staticmethod
     def _build_tasks(*, seed: int, budget_b: int, agent_count: int) -> tuple[_D09TaskItem, ...]:
@@ -2563,6 +3003,72 @@ class CoordinationAblationHarness(CoordinationAblationHarnessProtocol):
             },
         }
 
+        px_c_abi_attestation: PxCAbiBoundaryAttestation | None = None
+        if self._c_abi_airlock is not None:
+            self._c_abi_airlock.verify_substrate_card()
+            abi_guard_ok = self._c_abi_airlock.run_abi_guard_selftest()
+            malformed_ok = self._c_abi_airlock.probe_malformed_rejection()
+            if not abi_guard_ok or not malformed_ok:
+                raise ValueError(
+                    "FAIL_CLOSED (PX-I05/PX-I06): sondas de integridade da fronteira C ABI falharam"
+                )
+            envelopes: list[PxCAbiBoundaryResult] = []
+            for run in runs_tuple:
+                for cond in (run.individual, run.collective, run.collective_degraded):
+                    exec_id = f"px-c-001:{config.experiment_id}:s{run.seed}:{cond.condition}"
+                    req = PxCAbiBoundaryRequest(
+                        execution_id=exec_id,
+                        condition=cond.condition,
+                        seed=run.seed,
+                        budget_b=config.budget_b,
+                        budget_allocated=cond.budget_allocated,
+                        budget_spent=cond.budget_spent,
+                        coordination_calls=cond.coordination_calls,
+                        execution_calls=cond.execution_calls,
+                        score_bps=cond.score_bps,
+                        messages_attempted=cond.messages_attempted,
+                        messages_delivered=cond.messages_delivered,
+                        messages_dropped=cond.messages_dropped,
+                        delivery_rate_bps=cond.delivery_rate_bps,
+                    )
+                    res = self._c_abi_airlock.verify_d09_condition(req)
+                    if (
+                        res.status_code != PX_C_STATUS_OK
+                        or not res.execution_id_preserved
+                        or res.response_execution_id != exec_id
+                    ):
+                        raise ValueError(
+                            f"FAIL_CLOSED (PX-I03): preservação de execution_id violada para {exec_id!r}"
+                        )
+                    envelopes.append(res)
+            envelopes_tuple = tuple(envelopes)
+            draft_att = PxCAbiBoundaryAttestation(
+                interop_id=PX_INTEROP_ID,
+                substrate_id=PX_C_SUBSTRATE_ID,
+                substrate_card=self._c_abi_airlock.substrate_card,
+                verified_envelopes=envelopes_tuple,
+                execution_ids_preserved=all(
+                    env.execution_id_preserved
+                    and env.request_execution_id == env.response_execution_id
+                    for env in envelopes_tuple
+                ),
+                malformed_probe_rejected=malformed_ok,
+                abi_guard_selftest_passed=abi_guard_ok,
+                epistemic_separation_preserved=True,
+                attestation_digest_sha256="",
+            )
+            px_c_abi_attestation = PxCAbiBoundaryAttestation(
+                interop_id=draft_att.interop_id,
+                substrate_id=draft_att.substrate_id,
+                substrate_card=draft_att.substrate_card,
+                verified_envelopes=draft_att.verified_envelopes,
+                execution_ids_preserved=draft_att.execution_ids_preserved,
+                malformed_probe_rejected=draft_att.malformed_probe_rejected,
+                abi_guard_selftest_passed=draft_att.abi_guard_selftest_passed,
+                epistemic_separation_preserved=True,
+                attestation_digest_sha256=draft_att.recompute_digest(),
+            )
+
         draft = CoordinationAblationManifest(
             experiment_id=config.experiment_id,
             claim_id=config.claim_id,
@@ -2586,6 +3092,7 @@ class CoordinationAblationHarness(CoordinationAblationHarnessProtocol):
             conditions=conditions_summary,
             seed_runs=runs_tuple,
             manifest_digest_sha256="",
+            px_c_abi_attestation=px_c_abi_attestation,
         )
         digest = draft.recompute_digest()
         return CoordinationAblationManifest(
@@ -2611,6 +3118,7 @@ class CoordinationAblationHarness(CoordinationAblationHarnessProtocol):
             conditions=draft.conditions,
             seed_runs=draft.seed_runs,
             manifest_digest_sha256=digest,
+            px_c_abi_attestation=draft.px_c_abi_attestation,
         )
 
 
@@ -2618,9 +3126,10 @@ def run_coordination_ablation_experiment(
     config: CoordinationAblationConfig | None = None,
     *,
     ablator: CoordinationChannelAblatorProtocol | None = None,
+    c_abi_airlock: PxCAbiAirlockProtocol | None = None,
 ) -> CoordinationAblationManifest:
     """Atalho funcional para executar o experimento D09-C01 (`AACA-D09-EXP-001`)."""
-    harness = CoordinationAblationHarness(ablator=ablator)
+    harness = CoordinationAblationHarness(ablator=ablator, c_abi_airlock=c_abi_airlock)
     effective_config = (
         config
         if config is not None
@@ -2681,6 +3190,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Emite JSON compacto canônico UTF-8->NFC->JCS-RFC8785.",
     )
+    parser.add_argument(
+        "--with-c-abi-airlock",
+        action="store_true",
+        help="Acopla airlock C ABI compilado sob ASan/UBSan (PX-INTEROP-001 / PX-C-001) ao experimento D09-C01.",
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
     try:
         seeds = tuple(int(tok.strip()) for tok in args.seeds.split(",") if tok.strip())
@@ -2692,8 +3206,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             ablation_mode=args.ablation_mode,
             ablation_drop_rate_bps=args.drop_rate_bps,
         )
-        manifest = run_coordination_ablation_experiment(cfg)
-    except (TypeError, ValueError) as exc:
+        airlock: PxCAbiAirlockProtocol | None = (
+            PxCAbiAirlock.compile_and_create() if args.with_c_abi_airlock else None
+        )
+        manifest = run_coordination_ablation_experiment(cfg, c_abi_airlock=airlock)
+    except (RuntimeError, TypeError, ValueError) as exc:
         print(f"FAIL_CLOSED (d09-c01): {exc}", file=sys.stderr)
         return 1
 
@@ -2771,6 +3288,7 @@ __all__ = [
     "NetworkScaleBenchmarkProtocol",
     "NetworkScaleBenchmarkResult",
     "NetworkScaleRunMetrics",
+    "PxCAbiAirlock",
     "PxCAbiAirlockProtocol",
     "PxCAbiBoundaryAttestation",
     "PxCAbiBoundaryRequest",
@@ -2783,10 +3301,13 @@ __all__ = [
     "TopologySelectionReport",
     "TopologySelectionRoundOutcome",
     "classify_coordination_outcome",
+    "decode_px_c_abi_response",
+    "encode_px_c_abi_request",
     "main",
     "run_coordination_ablation_experiment",
     "run_network_scale_benchmark",
     "run_topology_selection_pressure",
+    "validate_language_substrate_card",
 ]
 
 
