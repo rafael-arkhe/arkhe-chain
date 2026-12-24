@@ -41,7 +41,8 @@ contract ActionGate {
 
     enum ActionType {
         CHAT,
-        TOOL_CALL
+        TOOL_CALL,
+        STATE_TRANSITION
     }
 
     /// @notice Fronteira de agência entre chamadas puramente epistêmicas e ações infraestruturais executáveis.
@@ -978,15 +979,20 @@ contract ActionGate {
             return _shortCircuitGFail(ReasonCodes.REJECTED_REPLAY_NONCE, req.proposalHash);
         }
 
-        // 5. Validação de capacidades V2 (skill pin / ação tipada; TOOL_CALL exige verificação fail-closed obrigatória)
+        // 5. Validação de capacidades V2 (skill pin / ação tipada; TOOL_CALL e STATE_TRANSITION exigem verificação fail-closed obrigatória)
         if (isV2) {
             if ((req.capabilityFlags & ~CAP_KNOWN_MASK) != 0) {
                 return _shortCircuitGFail(ReasonCodes.REJECTED_POLICY_VIOLATION, req.proposalHash);
             }
             bool hasSkillPin = (req.capabilityFlags & CAP_SKILL_PIN) != 0;
             bool hasTypedAction = (req.capabilityFlags & CAP_TYPED_ACTION) != 0;
-            if (req.actionType == ActionType.TOOL_CALL && !hasSkillPin && !hasTypedAction) {
+            bool requiresPinnedAuthorization =
+                req.actionType == ActionType.TOOL_CALL || req.actionType == ActionType.STATE_TRANSITION;
+            if (requiresPinnedAuthorization && !hasSkillPin && !hasTypedAction) {
                 return _shortCircuitGFail(ReasonCodes.REJECTED_UNPINNED_SKILL, req.proposalHash);
+            }
+            if (req.actionType == ActionType.STATE_TRANSITION && req.actionScope == bytes32(0)) {
+                return _shortCircuitGFail(ReasonCodes.REJECTED_POLICY_SCOPE_MISMATCH, req.proposalHash);
             }
             if (hasSkillPin) {
                 (bool skillAllowed, bytes32 skillReason) = _verifyAegisSkill(req.skillId, req.skillHash);
@@ -1233,12 +1239,12 @@ contract ActionGate {
         }
     }
 
-    /// @notice Classifica `ActionType` na fronteira de agência (`AgencyThreshold`).
+    /// @notice Classifica `ActionType` na fronteira de agência (`AgencyThreshold`) em modo fail-closed.
     function classifyAgencyThreshold(ActionType actionType) public pure returns (AgencyThreshold) {
-        if (actionType == ActionType.TOOL_CALL) {
-            return AgencyThreshold.INFRASTRUCTURAL_EXECUTABLE;
+        if (actionType == ActionType.CHAT) {
+            return AgencyThreshold.EPISTEMIC_ADVISORY;
         }
-        return AgencyThreshold.EPISTEMIC_ADVISORY;
+        return AgencyThreshold.INFRASTRUCTURAL_EXECUTABLE;
     }
 
     /// @dev Enforcement fail-closed da fronteira `AgencyThreshold` para modelos open-weight.
@@ -1435,13 +1441,14 @@ contract ActionGate {
         return (true, ReasonCodes.APPROVED);
     }
 
-    /// @dev Verifica em modo fail-closed o pin de skill para ações `ActionType.TOOL_CALL` no `AegisPolicyRegistry`.
+    /// @dev Verifica em modo fail-closed o pin de skill para ações `ActionType.TOOL_CALL` e
+    ///      `ActionType.STATE_TRANSITION` no `AegisPolicyRegistry`.
     function _verifySkillPin(ActionType actionType, string memory dappName, bytes32 skillHash)
         internal
         view
         returns (bool valid, bytes32 reasonCode)
     {
-        if (actionType != ActionType.TOOL_CALL) {
+        if (actionType != ActionType.TOOL_CALL && actionType != ActionType.STATE_TRANSITION) {
             return (true, ReasonCodes.APPROVED);
         }
         if (bytes(dappName).length == 0) {

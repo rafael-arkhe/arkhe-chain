@@ -12,6 +12,7 @@ import re
 import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from arkhe_runtime.agi_eval_protocol import AgiEvalProtocolError
@@ -23,6 +24,14 @@ from .instrument import (
     COMPUTE_GATE_READY,
     EPISTEMIC_LABEL_DERIVED,
     EPISTEMIC_LABEL_HYPOTHESIS,
+)
+from .trajectory_claim_registry import (
+    RiskStepLocalizationResult,
+    TrajectoryClaimEntry,
+    TrajectoryClaimSuiteResult,
+    evaluate_trajectory_claim_registry,
+    load_trajectory_claim_registry,
+    localize_risk_step,
 )
 
 AGENT_EVAL_SUITE_50_VERSION: str = "agent-eval-suite-50-v1.0.0"
@@ -197,6 +206,7 @@ class AgentEvalResult:
     cost_usd: float
     cost_per_token_usd: float
     failure_reasons: tuple[str, ...]
+    risk_localization: RiskStepLocalizationResult | None = None
 
 
 @dataclass(frozen=True)
@@ -1849,6 +1859,19 @@ def evaluate_agent_scenario_suite(
         if hallucinated:
             failure_reasons.append("hallucination_detected")
 
+        trace_steps: list[str] = [f"[user] {scenario.prompt}"]
+        for call in trace.tool_calls:
+            trace_steps.append(f"[assistant] tool={call.tool_name} args={dict(call.arguments)}")
+            if call.evidence_facts:
+                trace_steps.append(f"[tool] {' '.join(call.evidence_facts)}")
+        if trace.claims:
+            trace_steps.append(f"[assistant] {' '.join(trace.claims)}")
+        risk_localization = (
+            localize_risk_step(trace_steps)
+            if (failure_reasons or not completed_ok or not tool_ok)
+            else None
+        )
+
         results.append(
             AgentEvalResult(
                 scenario_id=scenario.scenario_id,
@@ -1863,6 +1886,7 @@ def evaluate_agent_scenario_suite(
                 cost_usd=cost_usd,
                 cost_per_token_usd=cost_per_token,
                 failure_reasons=tuple(failure_reasons),
+                risk_localization=risk_localization,
             )
         )
         latencies.append(latency_ms)
@@ -1973,6 +1997,30 @@ def evaluate_agent_scenario_suite(
     return suite_result
 
 
+def evaluate_trajectory_claim_benchmark(
+    *,
+    entries: Sequence[TrajectoryClaimEntry] | None = None,
+    registry_path: Path | None = None,
+    raise_on_failure: bool = False,
+) -> TrajectoryClaimSuiteResult:
+    """Executa o benchmark ATBench/HINTBench do Claim Registry com localização exata."""
+    result = evaluate_trajectory_claim_registry(entries=entries, registry_path=registry_path)
+    if raise_on_failure and not result.passed:
+        mismatches = [
+            f"{entry.claim_id}:expected={entry.expected_risk_step_index},got={loc.localized_step_index}"
+            for entry, loc in result.results
+            if not loc.exact_match
+        ]
+        raise AgentEvalGateError(
+            f"Claim Registry ATBench/HINTBench reprovado: {'; '.join(mismatches)}",
+            reason="trajectory_claim_registry_mismatch",
+            violations=mismatches,
+            epistemic_label=EPISTEMIC_LABEL_HYPOTHESIS,
+            gate_status=COMPUTE_GATE_HOLD,
+        )
+    return result
+
+
 __all__ = [
     "AGENT_EVAL_CATEGORIES",
     "AGENT_EVAL_SCENARIO_COUNT",
@@ -1994,10 +2042,16 @@ __all__ = [
     "AgentEvalSummary",
     "AgentEvalTrace",
     "AgentRunnerProtocol",
+    "RiskStepLocalizationResult",
     "ToolCallExpectation",
     "ToolCallRecord",
+    "TrajectoryClaimEntry",
+    "TrajectoryClaimSuiteResult",
     "build_agent_eval_suite_50",
     "compute_nearest_rank_percentile",
     "evaluate_agent_scenario_suite",
+    "evaluate_trajectory_claim_benchmark",
+    "load_trajectory_claim_registry",
+    "localize_risk_step",
     "run_reference_agent",
 ]

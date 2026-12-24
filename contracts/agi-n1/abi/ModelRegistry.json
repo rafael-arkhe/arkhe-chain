@@ -102,6 +102,24 @@
         },
         {
           "internalType": "bytes32",
+          "name": "archExpressivityDigest",
+          "type": "bytes32"
+        }
+      ],
+      "name": "bindModelArchExpressivityDigest",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
           "name": "weightsHash",
           "type": "bytes32"
         },
@@ -438,6 +456,25 @@
           "type": "bytes32"
         }
       ],
+      "name": "modelArchExpressivityDigest",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        }
+      ],
       "name": "modelAssuranceBundleHash",
       "outputs": [
         {
@@ -552,6 +589,42 @@
           "internalType": "bytes32",
           "name": "",
           "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        }
+      ],
+      "name": "openWeightSpec",
+      "outputs": [
+        {
+          "components": [
+            {
+              "internalType": "bool",
+              "name": "isOpenWeight",
+              "type": "bool"
+            },
+            {
+              "internalType": "enum ModelRegistry.AllowedInterface",
+              "name": "allowedInterface",
+              "type": "uint8"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "weightsHash",
+              "type": "bytes32"
+            }
+          ],
+          "internalType": "struct ModelRegistry.OpenWeightSpec",
+          "name": "",
+          "type": "tuple"
         }
       ],
       "stateMutability": "view",
@@ -988,6 +1061,19 @@
     },
     {
       "inputs": [],
+      "name": "requireArchExpressivityDigestBeforePromote",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "requireAssuranceBundleBeforePromote",
       "outputs": [
         {
@@ -1196,6 +1282,34 @@
       "inputs": [
         {
           "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bool",
+          "name": "isOpenWeight",
+          "type": "bool"
+        },
+        {
+          "internalType": "enum ModelRegistry.AllowedInterface",
+          "name": "allowedInterface",
+          "type": "uint8"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "weightsHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "setOpenWeightSpec",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
           "name": "proofSchemeId",
           "type": "bytes32"
         },
@@ -1216,6 +1330,19 @@
         }
       ],
       "name": "setProofSchemePolicy",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bool",
+          "name": "required",
+          "type": "bool"
+        }
+      ],
+      "name": "setRequireArchExpressivityDigestBeforePromote",
       "outputs": [],
       "stateMutability": "nonpayable",
       "type": "function"
@@ -1409,6 +1536,25 @@
         }
       ],
       "name": "MetacognitiveGateBound",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "archExpressivityDigest",
+          "type": "bytes32"
+        }
+      ],
+      "name": "ModelArchExpressivityDigestBound",
       "type": "event"
     },
     {
@@ -1649,6 +1795,37 @@
         {
           "indexed": true,
           "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bool",
+          "name": "isOpenWeight",
+          "type": "bool"
+        },
+        {
+          "indexed": false,
+          "internalType": "enum ModelRegistry.AllowedInterface",
+          "name": "allowedInterface",
+          "type": "uint8"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "weightsHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "OpenWeightSpecBound",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
           "name": "proofSchemeId",
           "type": "bytes32"
         }
@@ -1754,6 +1931,19 @@
           "type": "bool"
         }
       ],
+      "name": "RequireArchExpressivityDigestBeforePromoteUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": false,
+          "internalType": "bool",
+          "name": "required",
+          "type": "bool"
+        }
+      ],
       "name": "RequireAssuranceBundleBeforePromoteUpdated",
       "type": "event"
     },
@@ -1807,6 +1997,11 @@
     {
       "inputs": [],
       "name": "GateAlreadySet",
+      "type": "error"
+    },
+    {
+      "inputs": [],
+      "name": "InvalidArchExpressivityDigest",
       "type": "error"
     },
     {
@@ -1912,6 +2107,17 @@
         }
       ],
       "name": "ModelAlreadyRegistered",
+      "type": "error"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        }
+      ],
+      "name": "ModelArchExpressivityDigestAlreadyBound",
       "type": "error"
     },
     {
@@ -2086,7 +2292,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "83277a6ac73600ccde66087c5ebf029cd8efc3b297b45b0f54418a34d0c0b78c",
+  "abi_sha256": "d9036d7ce46006c1e16bc0f10aacbc57206fca8c5ec992a86f52656ea74aec5f",
   "contract": "ModelRegistry",
   "evm_version": "cancun",
   "schema_version": "agi-n1-abi-v1",
