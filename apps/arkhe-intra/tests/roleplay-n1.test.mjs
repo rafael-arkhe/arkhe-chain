@@ -5,6 +5,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { scryptSync, randomBytes } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 
 process.env.ARKHE_INTRA_DATA_DIR = mkdtempSync(join(tmpdir(), 'arkhe-roleplay-n1-'));
 
@@ -22,6 +23,7 @@ const {
   verifyReceiptChain,
   evaluateQueueN1Eligibility,
   getRoleplayMetrics,
+  roleplayTables,
   assertCapabilityEvaluatorContract,
   createDeterministicRoleplayN1Evaluator,
   scoreRoleplayTranscript,
@@ -1433,5 +1435,129 @@ test('test_blocks_homoglyph_zwsp_and_semantic_negation_bypass_with_independent_v
     }).valid,
     true,
   );
+});
+
+test('test_roleplay_tables_caches_schema_per_connection_consolidates_pragmas_and_handles_rollback', () => {
+  const instrument = (conn) => {
+    const counts = { ddl: 0, pragmaTableInfo: 0 };
+    const origExec = conn.exec.bind(conn);
+    const origPrepare = conn.prepare.bind(conn);
+    conn.exec = (sql, ...args) => {
+      if (/\b(?:CREATE\s+(?:TABLE|TRIGGER|INDEX)|ALTER\s+TABLE)\b/i.test(sql)) counts.ddl += 1;
+      return origExec(sql, ...args);
+    };
+    conn.prepare = (sql, ...args) => {
+      if (/PRAGMA\s+table_info/i.test(sql)) counts.pragmaTableInfo += 1;
+      return origPrepare(sql, ...args);
+    };
+    return { counts, reset: () => { counts.ddl = 0; counts.pragmaTableInfo = 0; } };
+  };
+
+  const conn = new DatabaseSync(':memory:');
+  const conn2 = new DatabaseSync(':memory:');
+  const txConn = new DatabaseSync(':memory:');
+  const legacyConn = new DatabaseSync(':memory:');
+  try {
+    // 1. Primeira inicialização usa no máximo 2 PRAGMA table_info agrupados; repetições na mesma conexão são no-op
+    const spy = instrument(conn);
+    roleplayTables(conn);
+    assert.ok(spy.counts.ddl > 0, 'primeira inicialização deve executar DDL');
+    assert.equal(spy.counts.pragmaTableInfo, 2, 'roleplayTables deve consolidar PRAGMA table_info em 2 consultas agrupadas');
+
+    spy.reset();
+    roleplayTables(conn);
+    roleplayTables(conn);
+    assert.equal(spy.counts.ddl, 0, 'chamadas repetidas na mesma conexão não devem reexecutar DDL');
+    assert.equal(spy.counts.pragmaTableInfo, 0, 'chamadas repetidas na mesma conexão não devem reexecutar PRAGMA table_info');
+
+    // 2. Conexão singleton db() já aquecida não reexecuta DDL/PRAGMA em leituras subsequentes
+    roleplayTables();
+    const singleton = db();
+    const origSingletonExec = singleton.exec;
+    const origSingletonPrepare = singleton.prepare;
+    const singletonSpy = instrument(singleton);
+    try {
+      getRoleplayMetrics();
+      getRoleplayMetrics();
+      assert.equal(singletonSpy.counts.ddl, 0, 'getRoleplayMetrics não deve reexecutar DDL em conexão já inicializada');
+      assert.equal(singletonSpy.counts.pragmaTableInfo, 0, 'getRoleplayMetrics não deve reexecutar PRAGMA table_info em conexão já inicializada');
+    } finally {
+      singleton.exec = origSingletonExec;
+      singleton.prepare = origSingletonPrepare;
+    }
+
+    // 3. Nova conexão independente ainda inicializa o schema normalmente
+    const spy2 = instrument(conn2);
+    roleplayTables(conn2);
+    assert.ok(spy2.counts.ddl > 0, 'nova conexão independente deve inicializar o schema');
+    assert.equal(spy2.counts.pragmaTableInfo, 2);
+    const tables2 = conn2
+      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'roleplay_n1_%' ORDER BY name")
+      .all()
+      .map((r) => r.name);
+    assert.deepEqual(tables2, [
+      'roleplay_n1_manifests',
+      'roleplay_n1_receipts',
+      'roleplay_n1_verification_events',
+    ]);
+
+    // 4. Transação revertida (ROLLBACK) não envenena o cache WeakSet
+    txConn.exec('BEGIN IMMEDIATE');
+    assert.equal(txConn.isTransaction, true);
+    roleplayTables(txConn);
+    txConn.exec('ROLLBACK');
+    assert.equal(txConn.isTransaction, false);
+    const afterRollback = txConn
+      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'roleplay_n1_%'")
+      .all();
+    assert.equal(afterRollback.length, 0, 'ROLLBACK deve desfazer DDL criada dentro da transação');
+
+    const txSpy = instrument(txConn);
+    roleplayTables(txConn);
+    assert.ok(txSpy.counts.ddl > 0, 'após ROLLBACK, próxima chamada fora da transação deve reinicializar o schema');
+    const afterReinit = txConn
+      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'roleplay_n1_%' ORDER BY name")
+      .all()
+      .map((r) => r.name);
+    assert.deepEqual(afterReinit, [
+      'roleplay_n1_manifests',
+      'roleplay_n1_receipts',
+      'roleplay_n1_verification_events',
+    ]);
+    txSpy.reset();
+    roleplayTables(txConn);
+    assert.equal(txSpy.counts.ddl, 0);
+    assert.equal(txSpy.counts.pragmaTableInfo, 0);
+
+    // 5. Migração legada adiciona todas as 11 colunas ausentes com apenas 2 PRAGMA table_info
+    legacyConn.exec(`
+      CREATE TABLE roleplay_n1_manifests(id TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE roleplay_n1_receipts(id TEXT PRIMARY KEY, manifest_id TEXT NOT NULL, value TEXT NOT NULL);
+    `);
+    const legacySpy = instrument(legacyConn);
+    roleplayTables(legacyConn);
+    assert.equal(legacySpy.counts.pragmaTableInfo, 2);
+    const manifestCols = new Set(legacyConn.prepare('PRAGMA table_info(roleplay_n1_manifests)').all().map((c) => c.name));
+    const receiptCols = new Set(legacyConn.prepare('PRAGMA table_info(roleplay_n1_receipts)').all().map((c) => c.name));
+    for (const col of ['scenario_id', 'created_at']) assert.ok(manifestCols.has(col), `coluna ausente em manifests: ${col}`);
+    for (const col of [
+      'chain_seq',
+      'prev_receipt_digest',
+      'receipt_digest',
+      'chain_hash',
+      'candidate_id',
+      'verdict',
+      'safety_veto',
+      'queue_eligible',
+      'issued_at',
+    ]) {
+      assert.ok(receiptCols.has(col), `coluna ausente em receipts: ${col}`);
+    }
+  } finally {
+    conn.close();
+    conn2.close();
+    txConn.close();
+    legacyConn.close();
+  }
 });
 
