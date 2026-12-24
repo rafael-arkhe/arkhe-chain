@@ -9,9 +9,10 @@
 //! - Códigos fechados `REJECTED_*` ([`PhotonicRejectionCode`]);
 //! - Interface [`PhotonicFinalitySink`] para acoplamento ao `ActionGate` (`ContainmentGate`),
 //!   `SafetyPlane` e escalonamento `Ring 6` sem motor de decisão paralelo;
-//! - Perfis IETF (`204`, `205` e `Optical-Lane`), estado de revogação ([`PhotonicRevocationState`]),
-//!   regras declarativas de política ([`PhotonicPolicyRules`]) e recibo canônico assinado
-//!   ([`PhotonicExecutionReceipt`]) para validação fail-closed via `SignedPolicyBundle`.
+//! - Perfis IETF (`Ietf204WavelengthRetune`, `Ietf205OpticalTensorEgress` e
+//!   `OpticalLaneActivation`), estado de revogação unificado ([`RevocationState`]) e
+//!   regras declarativas de política ([`PhotonicPolicyRules`]) para validação fail-closed
+//!   via `SignedPolicyBundle` acoplado ao `ContainmentGate`.
 
 use crate::canonical::encode_value;
 use crate::evidence::EvidenceEnvelope;
@@ -24,30 +25,29 @@ use thiserror::Error;
 /// Identificador de schema dedicado para políticas fotônicas assinadas.
 pub const PHOTONIC_POLICY_SCHEMA: &str = "arkhe.photonic.policy/1";
 
-/// Perfis criptográficos e de enlace óptico suportados para execução fotônica.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// Perfis IETF suportados para execução fotônica governada.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum PhotonicIetfProfile {
-    /// Perfil IETF 204 (ML-DSA / FIPS 204).
-    #[serde(rename = "ietf-204")]
-    Ietf204,
-    /// Perfil IETF 205 (SLH-DSA / FIPS 205).
-    #[serde(rename = "ietf-205")]
-    Ietf205,
-    /// Perfil IETF Optical-Lane.
-    #[serde(rename = "optical-lane")]
-    OpticalLane,
+    /// Perfil IETF 204: resintonização de comprimento de onda (*wavelength retune*).
+    #[serde(rename = "IETF-204", alias = "ietf-204")]
+    Ietf204WavelengthRetune,
+    /// Perfil IETF 205: egresso tensorial óptico (*optical tensor egress*).
+    #[serde(rename = "IETF-205", alias = "ietf-205")]
+    Ietf205OpticalTensorEgress,
+    /// Perfil Optical-Lane Activation: ativação de lane óptica com limites térmicos e de potência.
+    #[serde(rename = "Optical-Lane-Activation", alias = "optical-lane")]
+    OpticalLaneActivation,
 }
 
-/// Estado de revogação reportado para um dispositivo ou sessão fotônica.
-///
-/// Semântica fail-closed: apenas [`PhotonicRevocationState::Active`] é aceito
-/// para finalidade no kernel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PhotonicRevocationState {
-    Active,
-    Revoked,
-    Unknown,
+impl PhotonicIetfProfile {
+    /// Retorna o identificador textual canônico do perfil IETF para recibos e bundles `H5`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ietf204WavelengthRetune => "IETF-204",
+            Self::Ietf205OpticalTensorEgress => "IETF-205",
+            Self::OpticalLaneActivation => "Optical-Lane-Activation",
+        }
+    }
 }
 
 /// Domínio criptográfico canônico do [`OpticalCandidateAct`].
@@ -86,9 +86,6 @@ pub const PHOTONIC_H5_BUNDLE_DOMAIN: &[u8] = b"AKG:PHOTONIC:H5_BUNDLE:v1\0";
 /// Schema canônico do bundle externo `H5` de finalidade fotônica.
 pub const PHOTONIC_H5_BUNDLE_SCHEMA: &str = "arkhe-photonic-h5-bundle/v1";
 
-/// Perfil IETF canônico do bundle `H5` de finalidade fotônica.
-pub const PHOTONIC_H5_DEFAULT_PROFILE: &str = "IETF-204/205/Optical-Lane";
-
 /// Cadência máxima obrigatória de streaming gNMI (100 ms).
 pub const GNMI_TELEMETRY_CADENCE_MS: u64 = 100;
 
@@ -122,6 +119,8 @@ pub const REJECTED_POWER_BOUND: &str = "REJECTED_POWER_BOUND";
 pub const REJECTED_LINK_DEGRADATION: &str = "REJECTED_LINK_DEGRADATION";
 pub const REJECTED_TELEMETRY_MISSING: &str = "REJECTED_TELEMETRY_MISSING";
 pub const REJECTED_FINGERPRINT_MISMATCH: &str = "REJECTED_FINGERPRINT_MISMATCH";
+pub const REJECTED_DATA_CLASS_NOT_ALLOWED: &str = "REJECTED_DATA_CLASS_NOT_ALLOWED";
+pub const REJECTED_IETF_PROFILE_NOT_ALLOWED: &str = "REJECTED_IETF_PROFILE_NOT_ALLOWED";
 
 /// Conjunto fechado de códigos de rejeição fail-closed da governança fotônica.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -138,6 +137,8 @@ pub enum PhotonicRejectionCode {
     RejectedLinkDegradation,
     RejectedTelemetryMissing,
     RejectedFingerprintMismatch,
+    RejectedDataClassNotAllowed,
+    RejectedIetfProfileNotAllowed,
 }
 
 impl PhotonicRejectionCode {
@@ -155,6 +156,8 @@ impl PhotonicRejectionCode {
             Self::RejectedLinkDegradation => REJECTED_LINK_DEGRADATION,
             Self::RejectedTelemetryMissing => REJECTED_TELEMETRY_MISSING,
             Self::RejectedFingerprintMismatch => REJECTED_FINGERPRINT_MISMATCH,
+            Self::RejectedDataClassNotAllowed => REJECTED_DATA_CLASS_NOT_ALLOWED,
+            Self::RejectedIetfProfileNotAllowed => REJECTED_IETF_PROFILE_NOT_ALLOWED,
         }
     }
 }
@@ -293,120 +296,6 @@ impl PhotonicPolicyRules {
     }
 }
 
-/// Recibo canônico de execução fotônica apresentado ao `PhotonicFinalitySink`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PhotonicExecutionReceipt {
-    /// Identificador único do recibo/operação fotônica.
-    pub receipt_id: String,
-    /// Identificador do dispositivo fotônico emissor.
-    pub device_id: String,
-    /// Identificador da chave de verificação no `TrustStore` do runtime.
-    pub key_id: String,
-    /// Época de política fotônica vinculada à execução.
-    pub policy_epoch: u64,
-    /// Tenant solicitante.
-    pub tenant: String,
-    /// Classe de dados manipulada na execução.
-    pub data_class: String,
-    /// Potência medida durante a execução em miliwatts.
-    pub power_mw: u32,
-    /// Temperatura medida durante a execução em graus Celsius.
-    pub thermal_c: i32,
-    /// Perfil IETF negociado para a execução.
-    pub ietf_profile: PhotonicIetfProfile,
-    /// Estado de revogação do dispositivo/sessão no momento da emissão.
-    pub revocation_state: PhotonicRevocationState,
-    /// Timestamp Unix (segundos) de emissão (inclusivo).
-    pub issued_at: i64,
-    /// Timestamp Unix (segundos) de expiração (exclusivo).
-    pub expires_at: i64,
-    /// Digest criptográfico da carga útil executada.
-    pub payload_digest: Digest32,
-    /// Assinatura Ed25519 sobre a projeção canônica sem assinatura (`AKG-CBOR-v1`).
-    #[serde(default, with = "opt_sig64")]
-    pub signature: Option<[u8; 64]>,
-}
-
-impl CanonicalEncode for PhotonicExecutionReceipt {
-    const DOMAIN_OBJECT: &'static [u8] = b"AKG:PHOTONIC:RECEIPT:v1\0";
-
-    fn unsigned_projection(&self) -> Value {
-        serde_json::json!({
-            "receipt_id": self.receipt_id,
-            "device_id": self.device_id,
-            "key_id": self.key_id,
-            "policy_epoch": self.policy_epoch,
-            "tenant": self.tenant,
-            "data_class": self.data_class,
-            "power_mw": self.power_mw,
-            "thermal_c": self.thermal_c,
-            "ietf_profile": self.ietf_profile,
-            "revocation_state": self.revocation_state,
-            "issued_at": self.issued_at,
-            "expires_at": self.expires_at,
-            "payload_digest": self.payload_digest,
-        })
-    }
-}
-
-impl PhotonicExecutionReceipt {
-    /// Digest canônico do recibo (excluindo a assinatura).
-    pub fn digest(&self) -> Digest32 {
-        CanonicalEncode::object_digest(self)
-    }
-}
-
-mod opt_sig64 {
-    use serde::{de::Error, Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(v: &Option<[u8; 64]>, s: S) -> Result<S::Ok, S::Error> {
-        match v {
-            None => s.serialize_none(),
-            Some(bytes) => {
-                let mut encoded = String::with_capacity(128);
-                for b in bytes {
-                    encoded.push_str(&format!("{b:02x}"));
-                }
-                s.serialize_some(&encoded)
-            }
-        }
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<[u8; 64]>, D::Error> {
-        let opt = Option::<String>::deserialize(d)?;
-        match opt {
-            None => Ok(None),
-            Some(hex_str) => {
-                if hex_str.len() != 128 {
-                    return Err(D::Error::custom(format!(
-                        "assinatura Ed25519 inválida: esperado 128 caracteres hex, recebido {}",
-                        hex_str.len()
-                    )));
-                }
-                let mut out = [0u8; 64];
-                for (i, slot) in out.iter_mut().enumerate() {
-                    let hi = hex_nibble(hex_str.as_bytes()[2 * i])
-                        .ok_or_else(|| D::Error::custom("dígito hex inválido na assinatura"))?;
-                    let lo = hex_nibble(hex_str.as_bytes()[2 * i + 1])
-                        .ok_or_else(|| D::Error::custom("dígito hex inválido na assinatura"))?;
-                    *slot = (hi << 4) | lo;
-                }
-                Ok(Some(out))
-            }
-        }
-    }
-
-    fn hex_nibble(b: u8) -> Option<u8> {
-        match b {
-            b'0'..=b'9' => Some(b - b'0'),
-            b'a'..=b'f' => Some(b - b'a' + 10),
-            b'A'..=b'F' => Some(b - b'A' + 10),
-            _ => None,
-        }
-    }
-}
-
 /// Semântica fechada de uso do [`ExecutionHandle`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -423,12 +312,13 @@ impl HandleSemantics {
     }
 }
 
-/// Schema fechado `OpticalCandidateAct` com todos os 15 campos obrigatórios.
+/// Schema fechado `OpticalCandidateAct` com todos os 16 campos obrigatórios (incluindo `ietf_profile`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpticalCandidateAct {
     pub act_id: String,
     pub act_type: OpticalActType,
+    pub ietf_profile: PhotonicIetfProfile,
     pub package_id: String,
     pub chiplet_id: String,
     pub lane_id: String,
@@ -451,6 +341,7 @@ impl CanonicalEncode for OpticalCandidateAct {
         json!({
             "act_id": self.act_id,
             "act_type": self.act_type.as_str(),
+            "ietf_profile": self.ietf_profile.as_str(),
             "package_id": self.package_id,
             "chiplet_id": self.chiplet_id,
             "lane_id": self.lane_id,
@@ -552,6 +443,7 @@ impl OpticalCandidateAct {
         OpticalCandidateAct {
             act_id: format!("ring6-bias-drift:{}:{observed_drift_mv}mv", self.act_id),
             act_type: OpticalActType::Ring6BiasDriftEscalation,
+            ietf_profile: self.ietf_profile,
             package_id: self.package_id.clone(),
             chiplet_id: self.chiplet_id.clone(),
             lane_id: self.lane_id.clone(),
@@ -585,6 +477,7 @@ impl OpticalCandidateAct {
                 baseline_ber_e12
             ),
             act_type: OpticalActType::Ring6LinkDegradationEscalation,
+            ietf_profile: self.ietf_profile,
             package_id: self.package_id.clone(),
             chiplet_id: self.chiplet_id.clone(),
             lane_id: self.lane_id.clone(),
@@ -783,6 +676,8 @@ pub struct PhotonicPolicyEnvelope {
     pub max_freshness_window_ns: u64,
     pub allowed_routes: BTreeSet<String>,
     pub allowed_tenants: BTreeSet<String>,
+    pub allowed_data_classes: Vec<String>,
+    pub allowed_ietf_profiles: Vec<PhotonicIetfProfile>,
     pub max_power_bound_mw: u32,
     pub max_thermal_bound_c: i32,
     pub max_tfln_bias_drift_mv: u32,
@@ -1680,8 +1575,8 @@ mod tests {
         assert_eq!(
             parsed.allowed_ietf_profiles,
             vec![
-                PhotonicIetfProfile::Ietf204,
-                PhotonicIetfProfile::OpticalLane
+                PhotonicIetfProfile::Ietf204WavelengthRetune,
+                PhotonicIetfProfile::OpticalLaneActivation,
             ]
         );
 
@@ -1703,6 +1598,7 @@ mod tests {
         OpticalCandidateAct {
             act_id: "act-1tbps-001".into(),
             act_type: OpticalActType::ActivateOpticalLink,
+            ietf_profile: PhotonicIetfProfile::OpticalLaneActivation,
             package_id: "pkg-cpo-01".into(),
             chiplet_id: "chiplet-tfln-01".into(),
             lane_id: "lane-1tbps-0".into(),
@@ -1724,6 +1620,7 @@ mod tests {
         let raw_with_unknown = json!({
             "act_id": "act-1",
             "act_type": "ACTIVATE_OPTICAL_LINK",
+            "ietf_profile": "Optical-Lane-Activation",
             "package_id": "pkg-1",
             "chiplet_id": "chip-1",
             "lane_id": "lane-1",

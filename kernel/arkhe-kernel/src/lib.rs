@@ -27,10 +27,9 @@ use arkhe_core::{
         PhotonicFinalitySink, PhotonicGovernedOutcome, PhotonicH5BundleV1, PhotonicH5GnmiView,
         PhotonicH5IoFingerprintView, PhotonicH5ReceiptView, PhotonicH5Ring6ChainView,
         PhotonicH5V1EnvelopeView, PhotonicPolicyEnvelope, PhotonicRejectionCode, RevocationState,
-        PHOTONIC_H5_ANCHOR_DOMAIN, PHOTONIC_H5_BUNDLE_SCHEMA, PHOTONIC_H5_DEFAULT_PROFILE,
-        PHOTONIC_RING6_CHAIN_DOMAIN, PHOTONIC_V1_H5_EVIDENCE_DOMAIN,
-        PHOTONIC_V1_H5_RECONCILIATION_ROUTE, RING6_PHOTONIC_ESCALATION_PATH,
-        RING6_PHOTONIC_L2_L3_ESCALATION_PATH,
+        PHOTONIC_H5_ANCHOR_DOMAIN, PHOTONIC_H5_BUNDLE_SCHEMA, PHOTONIC_RING6_CHAIN_DOMAIN,
+        PHOTONIC_V1_H5_EVIDENCE_DOMAIN, PHOTONIC_V1_H5_RECONCILIATION_ROUTE,
+        RING6_PHOTONIC_ESCALATION_PATH, RING6_PHOTONIC_L2_L3_ESCALATION_PATH,
     },
     work::{WorkIntent, WorkIntentType},
     worker::WorkerExecutionRecord,
@@ -377,6 +376,7 @@ pub struct ContainmentGate<R: PolicyResolver> {
     attestation_verifying_key: Option<ed25519_dalek::VerifyingKey>,
     max_attestation_window_secs: i64,
     photonic_finality_sink: Option<Arc<dyn PhotonicFinalitySink>>,
+    photonic_policy_bundle: Option<photonic_policy::PhotonicPolicyBundleView>,
     photonic_evidence_provider: Option<Arc<dyn PhotonicEvidenceProvider>>,
     photonic_evidence_signer: Arc<ed25519_dalek::SigningKey>,
     photonic_mmr_frontier: Arc<Mutex<arkhe_verify_core::rbb::mmr::Frontier>>,
@@ -444,6 +444,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             attestation_verifying_key: None,
             max_attestation_window_secs: attestation::DEFAULT_ATTESTATION_WINDOW_SECS,
             photonic_finality_sink: None,
+            photonic_policy_bundle: None,
             photonic_evidence_provider: None,
             photonic_evidence_signer: Arc::new(ed25519_dalek::SigningKey::from_bytes(
                 &[0x3Cu8; 32],
@@ -569,6 +570,30 @@ impl<R: PolicyResolver> ContainmentGate<R> {
     /// Acesso somente leitura ao [`PhotonicFinalitySink`] acoplado ao `ActionGate`.
     pub fn photonic_finality_sink(&self) -> Option<&Arc<dyn PhotonicFinalitySink>> {
         self.photonic_finality_sink.as_ref()
+    }
+
+    /// Acopla e valida criptograficamente um [`arkhe_governance::policy_bundle::SignedPolicyBundle`]
+    /// (`arkhe.photonic.policy/1`) com `SignaturePolicy::Required` diretamente ao `ContainmentGate`.
+    pub fn with_photonic_policy_bundle(
+        &mut self,
+        bundle: &arkhe_governance::policy_bundle::SignedPolicyBundle,
+        trust_store: arkhe_governance::policy_bundle::TrustStore,
+        min_version: u64,
+        now_secs: i64,
+    ) -> Result<&mut Self, PhotonicFinalityError> {
+        let view = photonic_policy::PhotonicPolicyBundleView::from_bundle(
+            bundle.clone(),
+            trust_store,
+            min_version,
+            now_secs,
+        )?;
+        self.photonic_policy_bundle = Some(view);
+        Ok(self)
+    }
+
+    /// Acesso somente leitura ao [`photonic_policy::PhotonicPolicyBundleView`] acoplado ao `ContainmentGate`.
+    pub fn photonic_policy_bundle(&self) -> Option<&photonic_policy::PhotonicPolicyBundleView> {
+        self.photonic_policy_bundle.as_ref()
     }
 
     /// Acopla o [`PhotonicEvidenceProvider`] (stream gNMI 100 ms + network tap de I/O) ao `ContainmentGate`.
@@ -966,7 +991,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
 
         let mut bundle = PhotonicH5BundleV1 {
             schema: PHOTONIC_H5_BUNDLE_SCHEMA.to_string(),
-            profile: PHOTONIC_H5_DEFAULT_PROFILE.to_string(),
+            profile: act.ietf_profile.as_str().to_string(),
             descriptor: act.clone(),
             finality_receipt,
             gnmi_evidence,
@@ -1545,6 +1570,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             attestation_verifying_key: None,
             max_attestation_window_secs: attestation::DEFAULT_ATTESTATION_WINDOW_SECS,
             photonic_finality_sink: None,
+            photonic_policy_bundle: None,
             photonic_evidence_provider: None,
             photonic_evidence_signer: Arc::new(ed25519_dalek::SigningKey::from_bytes(
                 &[0x3Cu8; 32],
@@ -1588,6 +1614,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             attestation_verifying_key: None,
             max_attestation_window_secs: attestation::DEFAULT_ATTESTATION_WINDOW_SECS,
             photonic_finality_sink: None,
+            photonic_policy_bundle: None,
             photonic_evidence_provider: None,
             photonic_evidence_signer: Arc::new(ed25519_dalek::SigningKey::from_bytes(
                 &[0x3Cu8; 32],
