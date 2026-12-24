@@ -77,8 +77,37 @@ async fn send_cross_encoder_request(
         .map_err(|e| format!("JSON inválido retornado pelo cross-encoder HTTP: {e}"))
 }
 
+/// Erro explícito retornado quando [`ReqwestCrossEncoderTransport`] exige um
+/// handle Tokio ativo (por exemplo, dentro de `tokio::task::spawn_blocking`)
+/// e é invocado fora de um runtime Tokio.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CrossEncoderRuntimeError {
+    /// Nenhum handle de runtime Tokio ativo foi encontrado na thread atual.
+    MissingTokioHandle,
+}
+
+impl std::fmt::Display for CrossEncoderRuntimeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingTokioHandle => write!(
+                f,
+                "ReqwestCrossEncoderTransport::score exige execução sob um handle Tokio ativo (ex.: tokio::task::spawn_blocking)"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CrossEncoderRuntimeError {}
+
 /// Transporte HTTP/HTTPS com cliente `reqwest::Client` assíncrono/pooled compartilhado,
 /// endurecido contra SSRF (`SafeEgressResolver` + `Policy::none()`).
+///
+/// # Contrato de Execução
+///
+/// A implementação síncrona de [`CrossEncoderTransport::score`] exige execução sob um
+/// handle Tokio ativo (tipicamente dentro de `tokio::task::spawn_blocking`), reutilizando
+/// o runtime existente sem criar um runtime secundário dedicado. Invocações fora de um
+/// runtime Tokio falham fechado com [`CrossEncoderRuntimeError::MissingTokioHandle`].
 pub struct ReqwestCrossEncoderTransport {
     endpoint: String,
     timeout: Duration,
@@ -88,6 +117,14 @@ pub struct ReqwestCrossEncoderTransport {
 }
 
 impl ReqwestCrossEncoderTransport {
+    /// Obtém o handle do runtime Tokio ativo exigido por [`CrossEncoderTransport::score`],
+    /// falhando fechado com [`CrossEncoderRuntimeError::MissingTokioHandle`] caso a thread
+    /// atual não esteja associada a um runtime Tokio.
+    pub fn current_runtime_handle() -> Result<tokio::runtime::Handle, CrossEncoderRuntimeError> {
+        tokio::runtime::Handle::try_current()
+            .map_err(|_| CrossEncoderRuntimeError::MissingTokioHandle)
+    }
+
     pub fn new(
         endpoint: impl Into<String>,
         timeout: Duration,
