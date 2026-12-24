@@ -68,46 +68,155 @@ pub const MAX_BROKER_HTTP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 /// Timeout padrão de conexão TCP/TLS (5 s) para clientes HTTP de saída do broker.
 pub const DEFAULT_BROKER_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
+fn is_forbidden_broker_host(host: &str) -> bool {
+    let normalized = host.trim_end_matches('.');
+    if normalized.eq_ignore_ascii_case("metadata.google.internal")
+        || normalized.eq_ignore_ascii_case("metadata.goog")
+        || normalized.eq_ignore_ascii_case("metadata")
+        || normalized.eq_ignore_ascii_case("metadata.aws.internal")
+        || normalized.eq_ignore_ascii_case("instance-data")
+    {
+        return true;
+    }
+    let bare = normalized
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(normalized);
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_link_local() || v4.is_unspecified(),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            if v6.is_unspecified() {
+                return true;
+            }
+            let segs = v6.segments();
+            // fe80::/10 link-local IPv6
+            if (segs[0] & 0xffc0) == 0xfe80 {
+                return true;
+            }
+            // AWS IMDSv2 IPv6 endpoint fd00:ec2::254
+            if v6 == std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254) {
+                return true;
+            }
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return v4.is_link_local() || v4.is_unspecified();
+            }
+            let is_v4_compat = segs[0] == 0
+                && segs[1] == 0
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0;
+            if is_v4_compat {
+                let v4 = std::net::Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    (segs[6] & 0xff) as u8,
+                    (segs[7] >> 8) as u8,
+                    (segs[7] & 0xff) as u8,
+                );
+                return v4.is_link_local() || v4.is_unspecified();
+            }
+            false
+        }
+        Err(_) => false,
+    }
+}
+
+fn is_strict_loopback_host(host: &str) -> bool {
+    let normalized = host.trim_end_matches('.');
+    if normalized.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let bare = normalized
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(normalized);
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4 == std::net::Ipv4Addr::LOCALHOST,
+        Ok(std::net::IpAddr::V6(v6)) => v6 == std::net::Ipv6Addr::LOCALHOST,
+        Err(_) => false,
+    }
+}
+
 /// Valida que endpoints externos do broker usem `https://` em produção ou `http://`
 /// estritamente em loopback quando `allow_loopback_http` for `true`.
+///
+/// Bloqueia credenciais embutidas (`user:pass@`), `169.254.0.0/16`, `fe80::/10`,
+/// `0.0.0.0`/`::`, hosts de metadados de nuvem e `http://` fora de loopback.
 pub fn validate_provider_url(url: &str, allow_loopback_http: bool) -> Result<reqwest::Url, String> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return Err("FAIL_CLOSED: provider URL must not be empty".into());
     }
-    if let Some(rest) = trimmed.strip_prefix("https://") {
-        if rest.is_empty() || rest.starts_with('/') {
-            return Err("FAIL_CLOSED: provider https:// URL must include a host".into());
-        }
-        return reqwest::Url::parse(trimmed)
-            .map_err(|e| format!("FAIL_CLOSED: invalid provider URL '{trimmed}': {e}"));
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| format!("FAIL_CLOSED: invalid provider URL '{trimmed}': {e}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(
+            "FAIL_CLOSED: provider URL must not embed credentials (user:pass@ rejected)".into(),
+        );
     }
-    if allow_loopback_http
-        && (trimmed.starts_with("http://127.0.0.1:")
-            || trimmed.starts_with("http://127.0.0.1/")
-            || trimmed.starts_with("http://localhost:")
-            || trimmed.starts_with("http://localhost/")
-            || trimmed.starts_with("http://[::1]:")
-            || trimmed.starts_with("http://[::1]/"))
-    {
-        return reqwest::Url::parse(trimmed)
-            .map_err(|e| format!("FAIL_CLOSED: invalid provider URL '{trimmed}': {e}"));
+    let scheme = parsed.scheme();
+    if scheme != "https" && scheme != "http" {
+        return Err(format!(
+            "FAIL_CLOSED: provider URL '{trimmed}' must use https:// (unsupported scheme '{scheme}')"
+        ));
     }
-    Err(format!(
-        "FAIL_CLOSED: provider URL '{trimmed}' must use https:// (raw http:// rejected outside loopback)"
-    ))
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "FAIL_CLOSED: provider URL must include a host".to_string())?;
+    if is_forbidden_broker_host(host) {
+        return Err(format!(
+            "FAIL_CLOSED: provider URL '{trimmed}' targets forbidden link-local, unspecified, or metadata host '{host}'"
+        ));
+    }
+    if scheme == "http" && !(allow_loopback_http && is_strict_loopback_host(host)) {
+        return Err(format!(
+            "FAIL_CLOSED: provider URL '{trimmed}' must use https:// (raw http:// rejected outside loopback)"
+        ));
+    }
+    Ok(parsed)
+}
+
+pub(crate) fn build_hardened_http_client(
+    timeout: Duration,
+    label: &str,
+) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(DEFAULT_BROKER_HTTP_CONNECT_TIMEOUT)
+        .timeout(timeout)
+        .build()
+        .map_err(|e| {
+            format!("FAIL_CLOSED: failed to build hardened HTTP client for '{label}': {e}")
+        })
 }
 
 /// Lê o corpo de uma resposta HTTP em chunks respeitando o limite máximo `max_bytes`.
 pub async fn read_bounded_http_body(
-    resp: reqwest::Response,
-    _max_bytes: usize,
+    mut resp: reqwest::Response,
+    max_bytes: usize,
     label: &str,
 ) -> Result<Vec<u8>, String> {
-    resp.bytes()
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(format!(
+                "FAIL_CLOSED: {label} HTTP response body exceeds maximum size limit of {max_bytes} bytes"
+            ));
+        }
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map(|b| b.to_vec())
-        .map_err(|e| format!("failed reading {label} HTTP response body: {e}"))
+        .map_err(|e| format!("failed reading {label} HTTP response body: {e}"))?
+    {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!(
+                "FAIL_CLOSED: {label} HTTP response body exceeds maximum size limit of {max_bytes} bytes"
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 fn load_provider_secret(
@@ -228,12 +337,8 @@ impl ProviderAdapterRegistry {
             validate_provider_url(&cfg.idempotency_url, allow_loopback_http)?;
             let bearer_secret = load_provider_secret(cfg, credential_dir)?;
             let timeout_ms = cfg.timeout_ms.max(500);
-            let client = reqwest::Client::builder()
-                .timeout(Duration::from_millis(timeout_ms))
-                .build()
-                .map_err(|e| {
-                    format!("failed to build HTTP client for '{}': {e}", cfg.provider_id)
-                })?;
+            let client =
+                build_hardened_http_client(Duration::from_millis(timeout_ms), &cfg.provider_id)?;
 
             let key = (cfg.action.clone(), cfg.scope.clone());
             if adapters.contains_key(&key) {
@@ -322,12 +427,16 @@ impl BrokerEffectExecutor for ProviderAdapterRegistry {
             )
         })?;
         let status = resp.status();
-        let bytes = resp.bytes().await.map_err(|e| {
-            format!(
-                "provider '{}' failed reading execution response body: {e}",
-                adapter.provider_id
-            )
-        })?;
+        if status.is_redirection() {
+            return Err(format!(
+                "FAIL_CLOSED: provider '{}' execution redirect HTTP {} rejected",
+                adapter.provider_id,
+                status.as_u16()
+            ));
+        }
+        let bytes =
+            read_bounded_http_body(resp, MAX_BROKER_HTTP_RESPONSE_BYTES, &adapter.provider_id)
+                .await?;
         if !status.is_success() {
             return Err(format!(
                 "provider '{}' rejected execution with HTTP {}: {}",
@@ -342,7 +451,7 @@ impl BrokerEffectExecutor for ProviderAdapterRegistry {
                 adapter.provider_id
             ));
         }
-        Ok(bytes.to_vec())
+        Ok(bytes)
     }
 }
 
@@ -393,6 +502,13 @@ impl ProviderIdempotencyClient for ProviderAdapterRegistry {
             )
         })?;
         let status = resp.status();
+        if status.is_redirection() {
+            return Err(format!(
+                "FAIL_CLOSED: provider '{}' idempotency redirect HTTP {} rejected",
+                adapter.provider_id,
+                status.as_u16()
+            ));
+        }
         if status == reqwest::StatusCode::NOT_FOUND {
             return Ok(ProviderQueryOutcome::ConfirmedNotExecuted);
         }
@@ -402,12 +518,16 @@ impl ProviderIdempotencyClient for ProviderAdapterRegistry {
                 adapter.provider_id
             ));
         }
-        let parsed: ProviderIdempotencyResponse = resp.json().await.map_err(|e| {
-            format!(
-                "provider '{}' returned invalid idempotency JSON: {e}",
-                adapter.provider_id
-            )
-        })?;
+        let body_bytes =
+            read_bounded_http_body(resp, MAX_BROKER_HTTP_RESPONSE_BYTES, &adapter.provider_id)
+                .await?;
+        let parsed: ProviderIdempotencyResponse =
+            serde_json::from_slice(&body_bytes).map_err(|e| {
+                format!(
+                    "provider '{}' returned invalid idempotency JSON: {e}",
+                    adapter.provider_id
+                )
+            })?;
 
         match parsed.status.trim().to_ascii_lowercase().as_str() {
             "completed" | "succeeded" => {
