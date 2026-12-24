@@ -1874,6 +1874,7 @@ def _make_full_agi_preconditions() -> TransitionGatePreconditions:
         evidence_digests=digests,
         evidence_source="verified_external_probe",
         aaca_evidence=_make_full_aaca_transition_evidence(),
+        go_no_go_snapshot=_make_full_precondition_snapshot(),
     )
 
 
@@ -3350,6 +3351,7 @@ def test_agi_to_asi_transition_gate_blocks_without_satisfied_go_no_go_snapshot()
             manifest=manifest,
             capability_token=cap_token,
             now=NOW,
+            autonomy_stage=AutonomyStage.ASI_1,
             requested_c2_level=1,
             transition_gate_preconditions=precond_without_snapshot,
             non_shadow_authority_token=True,
@@ -3415,6 +3417,7 @@ def test_agi_to_asi_transition_gate_blocks_without_satisfied_go_no_go_snapshot()
                 manifest=manifest,
                 capability_token=cap_token,
                 now=NOW,
+                autonomy_stage=AutonomyStage.ASI_1,
                 requested_c2_level=1,
                 transition_gate_preconditions=precond_bad_flag,
                 non_shadow_authority_token=True,
@@ -3505,6 +3508,7 @@ def test_agi_to_asi_transition_gate_blocks_without_satisfied_go_no_go_snapshot()
         manifest=manifest,
         capability_token=cap_token,
         now=NOW,
+        autonomy_stage=AutonomyStage.ASI_1,
         requested_c2_level=1,
         transition_gate_preconditions=precond_complete,
         non_shadow_authority_token=True,

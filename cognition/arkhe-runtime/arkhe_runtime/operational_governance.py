@@ -1297,15 +1297,19 @@ class TransitionGatePreconditions:
         object.__setattr__(self, "evidence_digests", MappingProxyType(normalized_digests))
 
     def missing_preconditions(self) -> tuple[str, ...]:
-        """Retorna em ordem canônica as pré-condições AGI ausentes ou sem digest verificado."""
+        """Retorna em ordem canônica as pré-condições AGI e Go/No-Go ausentes ou sem digest verificado."""
         missing: list[str] = []
         for key in AGI_TRANSITION_PRECONDITION_KEYS:
             if not getattr(self, key) or key not in self.evidence_digests:
                 missing.append(key)
+        if not isinstance(self.go_no_go_snapshot, AgiToAsiPreconditionSnapshot):
+            missing.extend(AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS)
+        else:
+            missing.extend(self.go_no_go_snapshot.missing_preconditions())
         return tuple(missing)
 
     def all_satisfied(self) -> bool:
-        """Retorna `True` apenas quando todas as 5 pré-condições AGI possuem evidência verificada."""
+        """Retorna `True` apenas quando todas as 5 pré-condições AGI e o snapshot Go/No-Go 5/5 possuem evidência verificada."""
         return len(self.missing_preconditions()) == 0
 
     def canonical_payload(self) -> dict[str, Any]:
@@ -1843,19 +1847,41 @@ class AgiToAsiTransitionGate:
         if not isinstance(preconditions, TransitionGatePreconditions):
             raise AgiToAsiTransitionError(
                 f"AgiToAsiTransitionGate bloqueou {context}: TransitionGatePreconditions com "
-                "todos os 5 pré-requisitos AGI verificados é obrigatório.",
+                "todos os 5 pré-requisitos AGI e go_no_go_snapshot 5/5 verificados é obrigatório.",
                 reason="missing_transition_gate_preconditions",
                 invariant="F0-I07",
                 missing_preconditions=AGI_TRANSITION_PRECONDITION_KEYS,
             )
-        missing = preconditions.missing_preconditions()
-        if missing:
+        missing_operational = tuple(
+            key
+            for key in AGI_TRANSITION_PRECONDITION_KEYS
+            if not getattr(preconditions, key) or key not in preconditions.evidence_digests
+        )
+        if missing_operational:
             raise AgiToAsiTransitionError(
                 f"AgiToAsiTransitionGate bloqueou {context}: pré-requisitos AGI ausentes "
-                f"ou sem digest verificado: {', '.join(missing)}.",
-                reason=f"missing_agi_precondition:{missing[0]}",
+                f"ou sem digest verificado: {', '.join(missing_operational)}.",
+                reason=f"missing_agi_precondition:{missing_operational[0]}",
                 invariant="F0-I07",
-                missing_preconditions=missing,
+                missing_preconditions=missing_operational,
+            )
+        snapshot = preconditions.go_no_go_snapshot
+        if not isinstance(snapshot, AgiToAsiPreconditionSnapshot):
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: go_no_go_snapshot "
+                "(AgiToAsiPreconditionSnapshot) com todas as 5 pré-condições Go/No-Go verificadas é obrigatório.",
+                reason="missing_go_no_go_snapshot",
+                invariant="F0-I07",
+                missing_preconditions=AGI_TO_ASI_SNAPSHOT_PRECONDITION_KEYS,
+            )
+        if not snapshot.all_satisfied():
+            missing_snapshot = snapshot.missing_preconditions()
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: pré-condições Go/No-Go ausentes "
+                f"ou sem digest verificado: {', '.join(missing_snapshot)}.",
+                reason=f"missing_go_no_go_precondition:{missing_snapshot[0]}",
+                invariant="F0-I07",
+                missing_preconditions=missing_snapshot,
             )
         return preconditions
 
