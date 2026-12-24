@@ -19,6 +19,7 @@ pub mod broker;
 pub mod charge_skeleton;
 pub mod cloud_auth;
 pub mod customer_sla;
+pub mod ring6_reconciliation;
 pub mod saas_governance;
 pub mod telemetry;
 
@@ -57,6 +58,12 @@ pub use cloud_auth::{
 };
 pub use customer_sla::{
     CustomerSlaReport, CustomerSlaSpec, CUSTOMER_SLA_REPORT_SCHEMA, CUSTOMER_SLA_SPEC_SCHEMA,
+};
+pub use ring6_reconciliation::{
+    CandidateActDecision, ChurnReason, ChurnSplitSummary, DunningState, FinalizedMultiSinkSplit,
+    GateReentryTarget, MultiSinkSplitPolicy, PixReconciliationEvent, PixReconciliationOutcome,
+    Ring6Error, Ring6Reconciler, SinkAllocation, StripeAttemptRecord, StripeRetryDecision,
+    BRT_UTC_OFFSET_SECS, PIX_AUTOMATICO_CUTOFF_HOUR_BRT, STRIPE_IDEMPOTENCY_WINDOW_SECS,
 };
 pub use saas_governance::{
     evaluate_pricing_gate, resolve_effective_entitlements, validate_pricing_boot_config,

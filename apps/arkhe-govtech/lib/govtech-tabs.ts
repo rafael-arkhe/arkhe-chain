@@ -432,3 +432,59 @@ export function triggerGovBlobDownload(
     }, delayMs);
   }
 }
+
+export type GovCaseDraftItemInput = {
+  label?: string | null;
+  amount?: string | null;
+};
+
+export type GovCaseDraftInput = {
+  title?: string | null;
+  reference?: string | null;
+  body?: string | null;
+  source?: string | null;
+  sourceDigest?: string | null;
+  items?: readonly GovCaseDraftItemInput[] | null;
+  agency?: string | null;
+  initialAgency?: string | null;
+  kind?: string | null;
+  initialKind?: string | null;
+};
+
+function hasNonEmptyText(value: unknown): boolean {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+export function hasGovCaseDraftContent(draft?: GovCaseDraftInput | null): boolean {
+  if (!draft) return false;
+  if (
+    hasNonEmptyText(draft.title) ||
+    hasNonEmptyText(draft.reference) ||
+    hasNonEmptyText(draft.body) ||
+    hasNonEmptyText(draft.source) ||
+    hasNonEmptyText(draft.sourceDigest)
+  ) {
+    return true;
+  }
+  if (Array.isArray(draft.items)) {
+    if (draft.items.length > 1) return true;
+    if (draft.items.some(item => hasNonEmptyText(item?.label) || hasNonEmptyText(item?.amount))) {
+      return true;
+    }
+  }
+  if (
+    draft.initialAgency !== undefined &&
+    draft.agency !== undefined &&
+    (draft.agency ?? '') !== (draft.initialAgency ?? '')
+  ) {
+    return true;
+  }
+  if (
+    draft.initialKind !== undefined &&
+    draft.kind !== undefined &&
+    (draft.kind ?? '') !== (draft.initialKind ?? '')
+  ) {
+    return true;
+  }
+  return false;
+}
