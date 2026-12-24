@@ -15,7 +15,10 @@ use crate::{
     pg_broker::{
         PgDispatchJournal, PgGlobalKillSwitchState, PgInitialKillSwitchMode, PgKillSwitchAuditEntry,
     },
-    portable_wer::{InMemoryEd25519Signer, WerSigner},
+    portable_wer::{
+        build_hardened_http_client, read_http_body_bounded, validate_service_url_with_loopback,
+        InMemoryEd25519Signer, WerSigner, MAX_HTTP_RESPONSE_BYTES,
+    },
     sqlite_actor::{SqliteWriterActor, WriterActorError},
 };
 use arkhe_core::{
@@ -94,30 +97,6 @@ pub struct SettlementRailResponse {
     pub status: Option<String>,
 }
 
-/// Validate that a settlement rail URL uses `https://` in production and rejects
-/// raw `http://` outside explicit local test loopback.
-pub fn validate_settlement_rail_url(url: &str, allow_loopback_http: bool) -> Result<(), String> {
-    let trimmed = url.trim();
-    if trimmed.is_empty() {
-        return Err("settlement_rail URL is required".into());
-    }
-    if let Some(rest) = trimmed.strip_prefix("https://") {
-        if rest.is_empty() || rest.starts_with('/') {
-            return Err("settlement_rail https:// URL must include a host".into());
-        }
-        return Ok(());
-    }
-    if allow_loopback_http
-        && (trimmed.starts_with("http://127.0.0.1:")
-            || trimmed.starts_with("http://127.0.0.1/")
-            || trimmed.starts_with("http://[::1]:")
-            || trimmed.starts_with("http://[::1]/"))
-    {
-        return Ok(());
-    }
-    Err("settlement_rail must use https:// (raw http:// rejected outside explicit local test loopback)".into())
-}
-
 /// Durable receipt returned by `HostPaymentExecutor`, derived strictly from
 /// the gate-verified `PaymentExecution` fields and the external settlement rail
 /// response.
@@ -163,16 +142,13 @@ impl HostPaymentExecutor {
         Self::new_with_signer_and_loopback(config, receipt_signer, false)
     }
 
-    /// Construtor com controle explícito de `allow_loopback_http` utilizando o cliente HTTP interno.
+    /// Construtor com controle explícito de `allow_loopback_http` utilizando o cliente HTTP endurecido.
     pub fn new_with_signer_and_loopback(
         config: HostPaymentChannelConfig,
         receipt_signer: Arc<dyn WerSigner>,
         allow_loopback_http: bool,
     ) -> Result<Self, String> {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .build()
-            .map_err(|e| format!("failed to build settlement rail HTTP client: {e}"))?;
+        let client = build_hardened_http_client(Some(Duration::from_secs(15)), "settlement rail")?;
         Self::new_with_client_and_signer(config, receipt_signer, client, allow_loopback_http)
     }
 
@@ -198,7 +174,7 @@ impl HostPaymentExecutor {
                     "invalid host payment channel configuration for network '{network}'"
                 ));
             }
-            validate_settlement_rail_url(&channel.settlement_rail, allow_loopback_http)
+            validate_service_url_with_loopback(&channel.settlement_rail, allow_loopback_http)
                 .map_err(|e| format!("invalid settlement_rail for network '{network}': {e}"))?;
             if channel.credential_secret.trim().len() < 16 {
                 return Err(format!(
@@ -261,9 +237,9 @@ impl HostPaymentExecutor {
         if !status.is_success() {
             return Err(format!("settlement rail rejected payment: HTTP {status}"));
         }
-        let parsed = resp
-            .json::<SettlementRailResponse>()
-            .await
+        let body_bytes =
+            read_http_body_bounded(resp, MAX_HTTP_RESPONSE_BYTES, "settlement rail").await?;
+        let parsed = serde_json::from_slice::<SettlementRailResponse>(&body_bytes)
             .map_err(|e| format!("invalid settlement rail response JSON: {e}"))?;
         if parsed.rail_receipt_id.trim().is_empty() {
             return Err("settlement rail returned empty rail_receipt_id".into());
