@@ -294,7 +294,7 @@ Em Kubernetes, políticas de permissão (`NetworkPolicy`, `CiliumNetworkPolicy` 
   2. Gere e valide o pacote forense com cadeia de custódia SHA-256 via `ops/multicloud/scripts/ir_quarantine_forensics.py --verify-bundle`.
 - **4. Erradicação / Rotação:**
   1. Rotacione imediatamente quaisquer credenciais, tokens canário disparados e chaves de sessão potencialmente alvo de exfiltração.
-  2. Revise a allowlist `GOV1` (`gov1_allowed_markdown_hosts`) e políticas DLP antes de autorizar reentrada controlada (`R8` fresh + `R9` valid) com downgrade explícito `L5 -> L3 -> L2 -> L0`.
+  2. Revise a allowlist `GOV1` (`gov1_allowed_markdown_hosts`) e políticas DLP antes de autorizar reentrada controlada (`R8` fresh + `R9` valid) — L5 é estado absorvente (Ring 3/6 v5): downgrade controlado aplica-se exclusivamente a L2 -> L1 -> L0; a saída de L5 exige auditoria forense V1/H5 e reentrada/reprovisionamento completo via Ring 6 (R1–R9).
 - **5. Pós-Incidente:**
   1. Conduza revisão *blameless* em até 48h úteis, incorpore novos padrões de evasão/canários à suíte `test_serving_gateway.py` e valide a cadeia SOC com `python3 ops/multicloud/scripts/check_cloud_security_soc.py`.
 

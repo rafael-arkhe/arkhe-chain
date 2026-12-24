@@ -535,6 +535,8 @@ def _verify_quarantine_plan(
             )
         )
 
+    requires_l5 = _requires_l5_alert_meta(alert_meta)
+
     if target_scope == AlertTargetScope.TENANT.value:
         if mode == "kubernetes":
             findings.append(
@@ -564,7 +566,6 @@ def _verify_quarantine_plan(
         if (
             not isinstance(tenant_containment, dict)
             or tenant_containment.get("fail_closed") is not True
-            or tenant_containment.get("trace_level") not in {"L2", "L3"}
             or (validated_tenant and tenant_containment.get("tenant_id") != validated_tenant)
         ):
             findings.append(
@@ -573,10 +574,53 @@ def _verify_quarantine_plan(
                     path=rel,
                     message=(
                         "Plano em escopo 'tenant' deve registrar tenant_containment fail-closed "
-                        "com tenant_id e trace_level TRACE L2/L3."
+                        "com tenant_id válido."
                     ),
                 )
             )
+        else:
+            tc_trace = tenant_containment.get("trace_level")
+            if requires_l5:
+                if tc_trace != "L5":
+                    findings.append(
+                        VerificationFinding(
+                            code=L5_TRACE_LEVEL_INVALID_CODE,
+                            path=rel,
+                            message=(
+                                f"tenant_containment.trace_level inválido ({tc_trace!r}); "
+                                "esperado 'L5' para contenção obrigatória TRACE L5."
+                            ),
+                        )
+                    )
+                if tenant_containment.get("audit_anchor") != AUDIT_ANCHOR_FS_H5_V1:
+                    findings.append(
+                        VerificationFinding(
+                            code=L5_AUDIT_ANCHOR_MISSING_CODE,
+                            path=rel,
+                            message=(
+                                f"tenant_containment.audit_anchor deve ser '{AUDIT_ANCHOR_FS_H5_V1}' "
+                                f"(obtido: {tenant_containment.get('audit_anchor')!r})."
+                            ),
+                        )
+                    )
+                _verify_v1_h5_integrity_check(
+                    tenant_containment.get("v1_h5_integrity_check"),
+                    require_mandatory=True,
+                    path=rel,
+                    context_label="tenant_containment",
+                    findings=findings,
+                )
+            elif tc_trace not in TENANT_NON_L5_TRACE_LEVELS:
+                findings.append(
+                    VerificationFinding(
+                        code="TENANT_CONTAINMENT_MISSING",
+                        path=rel,
+                        message=(
+                            "Plano em escopo 'tenant' deve registrar tenant_containment fail-closed "
+                            "com tenant_id e trace_level TRACE L2/L3."
+                        ),
+                    )
+                )
         containment_actions = plan.get("containment_actions")
         action_names = {
             item.get("action") for item in (containment_actions or []) if isinstance(item, dict)
@@ -596,9 +640,7 @@ def _verify_quarantine_plan(
                     ),
                 )
             )
-        return
-
-    if target_scope == AlertTargetScope.RUNTIME_INSTANCE.value:
+    elif target_scope == AlertTargetScope.RUNTIME_INSTANCE.value:
         if mode == "kubernetes":
             findings.append(
                 VerificationFinding(
@@ -722,8 +764,9 @@ def _verify_quarantine_plan(
                     )
                 )
 
-    requires_l5 = _requires_l5_alert_meta(alert_meta)
-    if mode == "runtime" or target_scope == AlertTargetScope.RUNTIME_INSTANCE.value:
+    if target_scope != AlertTargetScope.TENANT.value and (
+        mode == "runtime" or target_scope == AlertTargetScope.RUNTIME_INSTANCE.value
+    ):
         runtime_halt = plan.get("runtime_halt")
         if not isinstance(runtime_halt, dict) or runtime_halt.get("emergency_halt") is not True:
             findings.append(
@@ -1403,7 +1446,9 @@ def _execute_runtime_containment(
 
 
 def _tenant_trace_level(alert: AlertContext) -> str:
-    """Determina nível TRACE (L2 ou L3) para contenção fail-closed orientada a tenant."""
+    """Determina nível TRACE (L5 obrigatório, ou L3/L2) para contenção fail-closed orientada a tenant."""
+    if _requires_l5_containment(alert):
+        return "L5"
     return "L3" if alert.severity_level == "SEV-1" else "L2"
 
 
@@ -1412,15 +1457,18 @@ def _execute_tenant_containment(
     runtime_state_dir: Path,
     contained_at_iso: str,
 ) -> dict[str, Any]:
-    """Aplica contenção fail-closed TRACE L2/L3 para tenant (throttling + revogação de sessões)."""
+    """Aplica contenção fail-closed TRACE L2/L3/L5 para tenant (throttling + revogação de sessões)."""
     runtime_state_dir.mkdir(parents=True, exist_ok=True)
     trace_level = _tenant_trace_level(alert)
+    v1_h5_integrity_check = _build_v1_h5_integrity_check(alert)
     containment_file = runtime_state_dir / "tenant-containment.json"
     containment_payload = {
         "schema_version": SCHEMA_VERSION,
         "fail_closed": True,
         "tenant_id": alert.tenant_id,
         "trace_level": trace_level,
+        "audit_anchor": AUDIT_ANCHOR_FS_H5_V1,
+        "v1_h5_integrity_check": v1_h5_integrity_check,
         "alertname": alert.alertname,
         "severity": alert.severity,
         "category": alert.category,
@@ -1429,7 +1477,6 @@ def _execute_tenant_containment(
             "enforce_tenant_trace_throttle_l2",
             "revoke_tenant_credentials_l3",
         ],
-        "audit_anchor": "FS -> H5 + V1",
         "contained_at": contained_at_iso,
     }
     containment_file.write_text(
@@ -1443,6 +1490,8 @@ def _execute_tenant_containment(
         "fail_closed": True,
         "action": "revoke_tenant_active_sessions",
         "trace_level": trace_level,
+        "audit_anchor": AUDIT_ANCHOR_FS_H5_V1,
+        "v1_h5_integrity_check": v1_h5_integrity_check,
         "alertname": alert.alertname,
         "severity": alert.severity,
         "category": alert.category,
@@ -1460,6 +1509,8 @@ def _execute_tenant_containment(
         "planned_only": False,
         "tenant_id": alert.tenant_id,
         "trace_level": trace_level,
+        "audit_anchor": AUDIT_ANCHOR_FS_H5_V1,
+        "v1_h5_integrity_check": v1_h5_integrity_check,
         "containment_file": str(containment_file),
         "session_revocation_file": str(revocation_file),
         "actions": [
@@ -1806,6 +1857,8 @@ def execute_incident_response(
                 "planned_only": True,
                 "tenant_id": alert.tenant_id,
                 "trace_level": _tenant_trace_level(alert),
+                "audit_anchor": AUDIT_ANCHOR_FS_H5_V1,
+                "v1_h5_integrity_check": _build_v1_h5_integrity_check(alert),
                 "actions": [
                     "enforce_tenant_trace_throttle_l2",
                     "revoke_tenant_credentials_l3",
@@ -1902,7 +1955,7 @@ def execute_incident_response(
         "runtime_halt": runtime_halt,
         "tenant_containment": tenant_containment,
     }
-    if not is_tenant_scope and (mode == "runtime" or _requires_l5_containment(alert)):
+    if _requires_l5_containment(alert) or (not is_tenant_scope and mode == "runtime"):
         plan_doc_raw["trace_level"] = _runtime_trace_level(alert)
         plan_doc_raw["audit_anchor"] = AUDIT_ANCHOR_FS_H5_V1
         plan_doc_raw["v1_h5_integrity_check"] = _build_v1_h5_integrity_check(alert)

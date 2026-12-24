@@ -1294,9 +1294,9 @@ def test_pb_ir_07_ai_exfiltration_tenant_scope_enforces_l5_and_v1_h5_fail_closed
             "--output-dir",
             str(bundle_dir),
             "--detected-at",
-            "2026-12-23T15:05:00Z",
+            "2026-12-23T15:00:00Z",
             "--contained-at",
-            "2026-12-23T15:05:25Z",
+            "2026-12-23T15:00:25Z",
             "--json",
         )
         assert proc.returncode == 0, (
