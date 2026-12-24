@@ -38,6 +38,16 @@ contract ActionGate {
     error NonProductionOpenACVerifier();
     error InvalidPreregManifestDigest(bytes32 expected, bytes32 actual);
     error HorizonOodHalted(bytes32 planId, uint256 stepIndex, bytes32 reasonCode);
+    error MissingAttestedEvidentiaryAnchor();
+
+    struct AttestedEvidentiaryAnchoring {
+        bytes32 receiptHash;
+        bytes32 modelWeightsHash;
+        bytes32 teeQuoteHash;
+        bytes32 microkernelPolicyHash;
+        uint64 anchoredSeq;
+        bytes32 mmrRoot;
+    }
 
     enum ActionType {
         CHAT,
@@ -197,6 +207,15 @@ contract ActionGate {
         bytes32 weightsClaim,
         uint64 accountedTokens
     );
+    event AttestedEvidentiaryAnchored(
+        bytes32 indexed receiptHash,
+        bytes32 indexed modelId,
+        bytes32 modelWeightsHash,
+        bytes32 teeQuoteHash,
+        bytes32 microkernelPolicyHash,
+        uint64 anchoredSeq,
+        bytes32 mmrRoot
+    );
     event DefaultActionScopeUpdated(bytes32 indexed previousScope, bytes32 indexed newScope);
     event HtnStepVerifierUpdated(address indexed previousVerifier, address indexed newVerifier);
     event PlanHorizonHalted(
@@ -282,6 +301,7 @@ contract ActionGate {
     address public trustAttestor;
     mapping(bytes32 => TrustAttestation) public agentTrust;
     IBitLlmReceiptValidator public bitLlmReceiptValidator;
+    mapping(bytes32 => AttestedEvidentiaryAnchoring) public receiptEvidentiaryAnchoring;
     mapping(bytes32 => bool) public planHalted;
     mapping(bytes32 => bytes32) public planHaltReason;
     mapping(bytes32 => uint256) public planHaltedAtStep;
@@ -900,6 +920,17 @@ contract ActionGate {
         );
     }
 
+    /// @notice Executa uma requisição tipada V2 (incluindo `ActionType.TOOL_CALL`) vinculada a um recibo BitLLM
+    ///         com atestação TEE e política de microkernel, ancorando `AttestedEvidentiaryAnchoring` no
+    ///         `WormGraphReceiptAnchor` em modo estritamente fail-closed.
+    function executeRequestV2WithBitLlmReceipt(
+        ActionRequestV2 calldata req,
+        IBitLlmReceiptValidator.BitLlmInferenceReceipt calldata bitLlmReceipt
+    ) external returns (GateResult memory result) {
+        IOpenACVerifier.IdentityProof memory emptyIdentity;
+        return _preflightAndExecute(req, true, false, emptyIdentity, true, bitLlmReceipt);
+    }
+
     /// @dev Pipeline único e canônico de validação pré-voo e execução (G0 -> G1..G5) compartilhado entre todos os entrypoints.
     function _preflightAndExecute(
         ActionRequestV2 memory req,
@@ -1036,6 +1067,14 @@ contract ActionGate {
         digests.hasProofEnvelope = isV2 && ((req.capabilityFlags & CAP_PROOF_ENVELOPE) != 0);
         digests.hasDualFactor = isV2 && ((req.capabilityFlags & CAP_DUAL_FACTOR_BN254_TEE) != 0);
         {
+            (bool agencyOk, bytes32 agencyReason) = _checkAgencyThreshold(
+                req.modelId, req.actionType, isV2, digests.hasProofEnvelope, digests.hasDualFactor, hasBitLlmReceipt
+            );
+            if (!agencyOk) {
+                return _shortCircuitGFail(agencyReason, req.proposalHash);
+            }
+        }
+        {
             (bool schemeOk, bytes32 schemeReason) =
                 _checkModelProofScheme(req.modelId, digests.hasProofEnvelope || digests.hasDualFactor);
             if (!schemeOk) {
@@ -1053,7 +1092,13 @@ contract ActionGate {
             }
         }
 
-        // 6a. G4: Validação fail-closed do recibo de inferência BitLLM (incluindo `weights` como claim, not a proof)
+        // 6a. G4: Validação fail-closed do recibo de inferência BitLLM e exigência de ancoragem probatória atestada
+        bool hasV2ProofAttestation = digests.hasProofEnvelope || digests.hasDualFactor;
+        bool requiresAttestedAnchoring = req.actionType == ActionType.TOOL_CALL
+            && (hasBitLlmReceipt || (_isOpenWeightModel(req.modelId) && !hasV2ProofAttestation));
+        if (requiresAttestedAnchoring && (!hasBitLlmReceipt || address(receiptAnchor) == address(0))) {
+            revert MissingAttestedEvidentiaryAnchor();
+        }
         if (hasBitLlmReceipt) {
             bool bitLlmOk;
             bytes32 bitLlmReason;
@@ -1147,7 +1192,35 @@ contract ActionGate {
 
         receiptSeamS7Digest[receiptHash] = digests.seamS7Digest;
 
-        if (address(receiptAnchor) != address(0)) {
+        if (requiresAttestedAnchoring) {
+            if (
+                address(receiptAnchor) == address(0) || !hasBitLlmReceipt
+                    || bitLlmReceipt.teeQuoteHash == bytes32(0) || bitLlmReceipt.microkernelPolicyHash == bytes32(0)
+            ) {
+                revert MissingAttestedEvidentiaryAnchor();
+            }
+            (uint64 anchoredSeq, bytes32 parentHash, bytes32 newMmrRoot) =
+                receiptAnchor.anchorReceipt(receiptHash, req.modelId, digests.chatSeed);
+            assert(anchoredSeq > 0 && newMmrRoot != bytes32(0) && (anchoredSeq == 1 || parentHash != bytes32(0)));
+            receiptEvidentiaryAnchoring[receiptHash] = AttestedEvidentiaryAnchoring({
+                receiptHash: receiptHash,
+                modelWeightsHash: bitLlmReceipt.weights,
+                teeQuoteHash: bitLlmReceipt.teeQuoteHash,
+                microkernelPolicyHash: bitLlmReceipt.microkernelPolicyHash,
+                anchoredSeq: anchoredSeq,
+                mmrRoot: newMmrRoot
+            });
+            // forge-lint: disable-next-line(reentrancy-events)
+            emit AttestedEvidentiaryAnchored(
+                receiptHash,
+                req.modelId,
+                bitLlmReceipt.weights,
+                bitLlmReceipt.teeQuoteHash,
+                bitLlmReceipt.microkernelPolicyHash,
+                anchoredSeq,
+                newMmrRoot
+            );
+        } else if (address(receiptAnchor) != address(0)) {
             (uint64 anchoredSeq, bytes32 parentHash, bytes32 newMmrRoot) =
                 receiptAnchor.anchorReceipt(receiptHash, req.modelId, digests.chatSeed);
             assert(anchoredSeq > 0 && newMmrRoot != bytes32(0) && (anchoredSeq == 1 || parentHash != bytes32(0)));
@@ -1165,6 +1238,15 @@ contract ActionGate {
             replyHash: digests.replyHash,
             reply: digests.replyBytes
         });
+    }
+
+    /// @dev Indica se `modelId` possui hash de pesos open-weight registrado no `ModelRegistry`.
+    function _isOpenWeightModel(bytes32 modelId) internal view returns (bool) {
+        try modelRegistry.modelWeightsHash(modelId) returns (bytes32 weightsHash) {
+            return weightsHash != bytes32(0);
+        } catch {
+            return false;
+        }
     }
 
     /// @dev Valida o recibo BitLLM na camada G4 em modo estritamente fail-closed.
@@ -1543,6 +1625,41 @@ contract ActionGate {
             return (false, ReasonCodes.REJECTED_INVALID_SIGNATURE);
         }
 
+        return (true, ReasonCodes.APPROVED);
+    }
+
+    /// @dev Enforça o `AgencyThreshold` em modo fail-closed: modelos registrados como open-weight
+    ///      (`modelRegistry.modelWeightsHash(modelId) != bytes32(0)`) em `ActionType.TOOL_CALL`
+    ///      exigem obrigatoriamente `CAP_PROOF_ENVELOPE` ou `CAP_DUAL_FACTOR_BN254_TEE`.
+    function _checkAgencyThreshold(
+        bytes32 modelId,
+        ActionType actionType,
+        bool isV2,
+        bool hasProofEnvelope,
+        bool hasDualFactor,
+        bool hasBitLlmReceipt
+    ) internal view returns (bool ok, bytes32 reasonCode) {
+        if (!isV2 || actionType != ActionType.TOOL_CALL || hasBitLlmReceipt) {
+            return (true, ReasonCodes.APPROVED);
+        }
+        bytes32 weightsHash;
+        try modelRegistry.modelWeightsHash(modelId) returns (bytes32 w) {
+            weightsHash = w;
+        } catch {
+            if (!hasProofEnvelope && !hasDualFactor) {
+                return (false, ReasonCodes.REASON_AGENCY_THRESHOLD_DENIED);
+            }
+            return (true, ReasonCodes.APPROVED);
+        }
+        if (weightsHash == bytes32(0)) {
+            return (true, ReasonCodes.APPROVED);
+        }
+        if (!hasProofEnvelope && !hasDualFactor) {
+            if (address(receiptAnchor) != address(0) && address(bitLlmReceiptValidator) != address(0)) {
+                revert MissingAttestedEvidentiaryAnchor();
+            }
+            return (false, ReasonCodes.REASON_AGENCY_THRESHOLD_DENIED);
+        }
         return (true, ReasonCodes.APPROVED);
     }
 

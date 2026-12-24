@@ -7,7 +7,7 @@ import { resolveSurfaceUrls } from '@arkhe/ui';
 import { ApiError, api } from '@intra/lib/client';
 import type { Preview } from '@intra/lib/enterprise-types';
 import { suggestSector } from '@intra/lib/enterprise-catalog.mjs';
-import { canJumpToOnboardingStep, clearOnboardingDraft, isPreviewExpired, loadOnboardingDraft, resolveRestoredStep, saveOnboardingDraft } from '@/lib/onboarding-draft';
+import { canJumpToOnboardingStep, clearOnboardingDraft, formatEnterpriseError, isPreviewExpired, loadOnboardingDraft, resolveRestoredStep, saveOnboardingDraft } from '@/lib/onboarding-draft';
 import { useEnterprise } from './enterprise-context';
 import { RepresentationDeclaration } from './enterprise-representation';
 
@@ -68,7 +68,7 @@ export function EnterpriseOnboarding() {
     const payload = JSON.stringify(input);
     if (previewRequest.current?.payload !== payload) previewRequest.current = { payload, key: crypto.randomUUID() };
     try { const value = await api<Preview>('enterprise/preview', input, 'POST', { 'Idempotency-Key': previewRequest.current.key }); previewRequest.current = null; setPreview(value); setNow(Date.now()); setRepresentationId(''); setConfirmed(false); setCommitConflict(false); go(next); }
-    catch (failure) { setError((failure as Error).message); }
+    catch (failure) { setError(formatEnterpriseError(failure, 'Não foi possível gerar a pré-visualização da organização.')); }
     finally { setBusy(false); }
   }
   async function commit() {
@@ -78,9 +78,9 @@ export function EnterpriseOnboarding() {
     catch (failure) {
       if (failure instanceof ApiError && failure.status === 409) {
         setCommitConflict(true);
-        setError(`${failure.message} Clique em "Atualizar preview" para gerar um novo preview sem perder os dados preenchidos.`);
+        setError(`${formatEnterpriseError(failure, 'Conflito ao confirmar o perfil da organização.')} Clique em "Atualizar preview" para gerar um novo preview sem perder os dados preenchidos.`);
       } else {
-        setError((failure as Error).message);
+        setError(formatEnterpriseError(failure, 'Não foi possível confirmar o perfil da organização.'));
       }
     }
     finally { setBusy(false); }

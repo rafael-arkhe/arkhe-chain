@@ -1,7 +1,12 @@
 'use client';
 import Link from 'next/link';
 import { useEffect, useState } from 'react';
-import { api, extractInviteTokenFromHash, validateRecoveryPasswordPair } from '@/lib/client';
+import {
+  api,
+  extractInviteTokenFromHash,
+  formatUiError,
+  validateRecoveryPasswordPair,
+} from '@/lib/client';
 import { downloadPrivateKey, signPossession } from '@/lib/credential-keys';
 import { useLocalSigningKey } from '@/lib/use-local-signing-key';
 import { Notice, PasswordField, PublicMain } from '@/components/ui';
@@ -133,7 +138,12 @@ export default function Recovery() {
                 'Solicitação enviada. Aguarde a governança conferir sua identidade e aprovar a recuperação.',
               );
             } catch (cause) {
-              setError((cause as Error).message);
+              setError(
+                formatUiError(
+                  cause,
+                  'Não foi possível enviar a solicitação de recuperação. Tente novamente.',
+                ),
+              );
             } finally {
               setBusy(false);
             }
