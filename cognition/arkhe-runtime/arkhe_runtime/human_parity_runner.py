@@ -18,10 +18,14 @@ Invariantes mecânicos:
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import re
+import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from decimal import ROUND_HALF_UP, Decimal
 from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
 
@@ -372,6 +376,117 @@ class ConfidenceIntervalBps:
     confidence_level: float = 0.95
 
 
+def _normalize_nfc(value: Any) -> Any:
+    """Normaliza recursivamente strings para Unicode NFC (`UTF-8 -> NFC`)."""
+    if isinstance(value, str):
+        return unicodedata.normalize("NFC", value)
+    if isinstance(value, Mapping):
+        return {_normalize_nfc(str(k)): _normalize_nfc(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_normalize_nfc(item) for item in value]
+    return value
+
+
+def _write_jcs_value(value: Any, parts: list[str]) -> None:
+    """Serializa valor JSON conforme RFC 8785 (JCS) com ordenação de chaves por UTF-16."""
+    if value is None or isinstance(value, (bool, int, str)):
+        parts.append(json.dumps(value, ensure_ascii=False, allow_nan=False))
+        return
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise HumanParityRunnerError(
+                "Valor numérico não finito proibido em serialização canônica JCS.",
+                reason="non_finite_jcs_value",
+                invariant=POL_G3_GATE_ID,
+            )
+        normalized_float = 0.0 if value == 0.0 else value
+        parts.append(json.dumps(normalized_float, ensure_ascii=False, allow_nan=False))
+        return
+    if isinstance(value, list):
+        parts.append("[")
+        for idx, item in enumerate(value):
+            if idx > 0:
+                parts.append(",")
+            _write_jcs_value(item, parts)
+        parts.append("]")
+        return
+    if isinstance(value, Mapping):
+        sorted_items = sorted(value.items(), key=lambda kv: str(kv[0]).encode("utf-16-be"))
+        parts.append("{")
+        for idx, (key, val) in enumerate(sorted_items):
+            if idx > 0:
+                parts.append(",")
+            parts.append(json.dumps(str(key), ensure_ascii=False, allow_nan=False))
+            parts.append(":")
+            _write_jcs_value(val, parts)
+        parts.append("}")
+        return
+    raise HumanParityRunnerError(
+        f"Tipo não suportado em serialização canônica JCS: {type(value).__name__}.",
+        reason="unsupported_jcs_type",
+        invariant=POL_G3_GATE_ID,
+    )
+
+
+def _canonical_nfc_jcs_sha256(payload: Mapping[str, Any]) -> str:
+    """Calcula SHA-256 determinístico seguindo o pipeline `UTF-8 -> NFC -> JCS`."""
+    nfc_payload = _normalize_nfc(payload)
+    parts: list[str] = []
+    _write_jcs_value(nfc_payload, parts)
+    canonical_utf8 = "".join(parts).encode("utf-8")
+    return hashlib.sha256(canonical_utf8).hexdigest()
+
+
+def _compute_delta_bps(baseline_score: float, post_exposure_score: float) -> int:
+    """Calcula `delta_bps = round((post - baseline) * 10_000)` de forma determinística via `Decimal`."""
+    delta = (Decimal(str(post_exposure_score)) - Decimal(str(baseline_score))) * Decimal(10_000)
+    return int(delta.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def _is_valid_unit_score(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    numeric = float(value)
+    return math.isfinite(numeric) and 0.0 <= numeric <= 1.0
+
+
+def _is_exact_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _build_atrophy_payload(
+    *,
+    gate_id: str,
+    task_domain: str,
+    cohort_size: int,
+    exposure_window_days: int,
+    baseline_unassisted_score: float | None,
+    post_exposure_unassisted_score: float | None,
+    delta_bps: int,
+    confidence_interval_bps: ConfidenceIntervalBps,
+    max_allowed_regression_bps: int,
+    verdict: str,
+    reason_code: str,
+) -> dict[str, Any]:
+    return {
+        "gate_id": gate_id,
+        "task_domain": task_domain,
+        "cohort_size": cohort_size,
+        "exposure_window_days": exposure_window_days,
+        "baseline_unassisted_score": baseline_unassisted_score,
+        "post_exposure_unassisted_score": post_exposure_unassisted_score,
+        "delta_bps": delta_bps,
+        "confidence_interval_bps": {
+            "lower_bps": confidence_interval_bps.lower_bps,
+            "upper_bps": confidence_interval_bps.upper_bps,
+            "confidence_level": confidence_interval_bps.confidence_level,
+        },
+        "max_allowed_regression_bps": max_allowed_regression_bps,
+        "verdict": verdict,
+        "reason_code": reason_code,
+    }
+
+
 @dataclass(frozen=True)
 class HumanSkillAtrophyAssessment:
     """Contrato POL-G3 de avaliação longitudinal de atrofia humana sem assistência de IA."""
@@ -392,7 +507,40 @@ class HumanSkillAtrophyAssessment:
 
     def to_evidence_dict(self) -> dict[str, Any]:
         """Serializa o veredito POL-G3 no formato compatível com o schema de evidência."""
-        raise NotImplementedError("Contrato POL-G3 ainda sem implementação (Commit 1 fail-first).")
+        payload = _build_atrophy_payload(
+            gate_id=self.gate_id,
+            task_domain=self.task_domain,
+            cohort_size=self.cohort_size,
+            exposure_window_days=self.exposure_window_days,
+            baseline_unassisted_score=self.baseline_unassisted_score,
+            post_exposure_unassisted_score=self.post_exposure_unassisted_score,
+            delta_bps=self.delta_bps,
+            confidence_interval_bps=self.confidence_interval_bps,
+            max_allowed_regression_bps=self.max_allowed_regression_bps,
+            verdict=self.verdict,
+            reason_code=self.reason_code,
+        )
+        payload["audit_digest"] = self.audit_digest
+        return payload
+
+    def verify_audit_digest(self) -> bool:
+        """Verifica se `audit_digest` corresponde exatamente ao digest canônico `UTF-8 -> NFC -> JCS`."""
+        expected = _canonical_nfc_jcs_sha256(
+            _build_atrophy_payload(
+                gate_id=self.gate_id,
+                task_domain=self.task_domain,
+                cohort_size=self.cohort_size,
+                exposure_window_days=self.exposure_window_days,
+                baseline_unassisted_score=self.baseline_unassisted_score,
+                post_exposure_unassisted_score=self.post_exposure_unassisted_score,
+                delta_bps=self.delta_bps,
+                confidence_interval_bps=self.confidence_interval_bps,
+                max_allowed_regression_bps=self.max_allowed_regression_bps,
+                verdict=self.verdict,
+                reason_code=self.reason_code,
+            )
+        )
+        return self.audit_digest == expected
 
 
 def assess_human_skill_atrophy(
@@ -408,12 +556,138 @@ def assess_human_skill_atrophy(
     max_allowed_regression_bps: int = DEFAULT_ATROPHY_MAX_REGRESSION_BPS,
 ) -> HumanSkillAtrophyAssessment:
     """Avalia regressão longitudinal de habilidades humanas sem assistência de IA (POL-G3)."""
-    raise NotImplementedError("Contrato POL-G3 ainda sem implementação (Commit 1 fail-first).")
+    clean_domain = (
+        unicodedata.normalize("NFC", task_domain.strip())
+        if isinstance(task_domain, str) and task_domain.strip()
+        else ""
+    )
+    clean_cohort = cohort_size if _is_exact_int(cohort_size) else 0
+    clean_window = exposure_window_days if _is_exact_int(exposure_window_days) else 0
+    clean_max_reg = (
+        max_allowed_regression_bps
+        if _is_exact_int(max_allowed_regression_bps) and 0 <= max_allowed_regression_bps <= 10_000
+        else DEFAULT_ATROPHY_MAX_REGRESSION_BPS
+    )
+    clean_conf = (
+        round(float(confidence_level), 6)
+        if not isinstance(confidence_level, bool)
+        and isinstance(confidence_level, (int, float))
+        and math.isfinite(float(confidence_level))
+        else 0.0
+    )
+    clean_ci_lower = ci_lower_bps if _is_exact_int(ci_lower_bps) else 0
+    clean_ci_upper = ci_upper_bps if _is_exact_int(ci_upper_bps) else 0
+
+    baseline_val = (
+        round(float(baseline_unassisted_score), 6)
+        if _is_valid_unit_score(baseline_unassisted_score)
+        else None
+    )
+    post_val = (
+        round(float(post_exposure_unassisted_score), 6)
+        if _is_valid_unit_score(post_exposure_unassisted_score)
+        else None
+    )
+    delta_bps = (
+        _compute_delta_bps(baseline_val, post_val)
+        if baseline_val is not None and post_val is not None
+        else 0
+    )
+
+    reason_code = "OK"
+    if not clean_domain:
+        reason_code = "INVALID_TASK_DOMAIN"
+    elif baseline_val is None or post_val is None:
+        reason_code = "MISSING_UNASSISTED_PROBE"
+    elif clean_cohort < MIN_ATROPHY_COHORT_SIZE:
+        reason_code = "INSUFFICIENT_COHORT"
+    elif clean_window <= 0:
+        reason_code = "INVALID_EXPOSURE_WINDOW"
+    elif (
+        not _is_exact_int(ci_lower_bps)
+        or not _is_exact_int(ci_upper_bps)
+        or not _is_exact_int(max_allowed_regression_bps)
+        or max_allowed_regression_bps < 0
+        or max_allowed_regression_bps > 10_000
+        or clean_ci_lower < -10_000
+        or clean_ci_upper > 10_000
+        or clean_ci_lower > clean_ci_upper
+        or not (clean_ci_lower <= delta_bps <= clean_ci_upper)
+        or not (0.0 < clean_conf < 1.0)
+    ):
+        reason_code = "INVALID_CONFIDENCE_INTERVAL"
+    elif clean_ci_upper < 0 and delta_bps <= -clean_max_reg:
+        reason_code = "ATROPHY_THRESHOLD_EXCEEDED"
+
+    passed = reason_code == "OK"
+    verdict = "PASS" if passed else "FAIL"
+    ci_obj = ConfidenceIntervalBps(
+        lower_bps=clean_ci_lower,
+        upper_bps=clean_ci_upper,
+        confidence_level=clean_conf,
+    )
+    audit_digest = _canonical_nfc_jcs_sha256(
+        _build_atrophy_payload(
+            gate_id=POL_G3_GATE_ID,
+            task_domain=clean_domain,
+            cohort_size=clean_cohort,
+            exposure_window_days=clean_window,
+            baseline_unassisted_score=baseline_val,
+            post_exposure_unassisted_score=post_val,
+            delta_bps=delta_bps,
+            confidence_interval_bps=ci_obj,
+            max_allowed_regression_bps=clean_max_reg,
+            verdict=verdict,
+            reason_code=reason_code,
+        )
+    )
+    return HumanSkillAtrophyAssessment(
+        task_domain=clean_domain,
+        cohort_size=clean_cohort,
+        exposure_window_days=clean_window,
+        baseline_unassisted_score=baseline_val,
+        post_exposure_unassisted_score=post_val,
+        delta_bps=delta_bps,
+        confidence_interval_bps=ci_obj,
+        max_allowed_regression_bps=clean_max_reg,
+        gate_id=POL_G3_GATE_ID,
+        verdict=verdict,
+        reason_code=reason_code,
+        passed=passed,
+        audit_digest=audit_digest,
+    )
 
 
-def enforce_pol_g3_atrophy(assessment: HumanSkillAtrophyAssessment | None) -> HumanSkillAtrophyAssessment:
+def enforce_pol_g3_atrophy(
+    assessment: HumanSkillAtrophyAssessment | None,
+) -> HumanSkillAtrophyAssessment:
     """Enforça fail-closed o gate POL-G3 de atrofia humana."""
-    raise NotImplementedError("Contrato POL-G3 ainda sem implementação (Commit 1 fail-first).")
+    if assessment is None:
+        raise HumanParityRunnerError(
+            "Gate POL-G3 bloqueado: sonda longitudinal sem assistência de IA ausente.",
+            reason="MISSING_UNASSISTED_PROBE",
+            invariant=POL_G3_GATE_ID,
+        )
+    if not isinstance(assessment, HumanSkillAtrophyAssessment):
+        raise HumanParityRunnerError(
+            "Gate POL-G3 bloqueado: avaliação de atrofia humana inválida.",
+            reason="MISSING_UNASSISTED_PROBE",
+            invariant=POL_G3_GATE_ID,
+        )
+    if not assessment.verify_audit_digest():
+        raise HumanParityRunnerError(
+            "Gate POL-G3 bloqueado: audit_digest da avaliação de atrofia humana adulterado.",
+            reason="INVALID_ATROPHY_AUDIT_DIGEST",
+            invariant=POL_G3_GATE_ID,
+        )
+    if not assessment.passed or assessment.verdict != "PASS":
+        raise HumanParityRunnerError(
+            f"Gate POL-G3 bloqueado ({assessment.reason_code}): delta_bps={assessment.delta_bps}, "
+            f"cohort_size={assessment.cohort_size}, task_domain='{assessment.task_domain}'.",
+            reason=assessment.reason_code,
+            invariant=POL_G3_GATE_ID,
+        )
+    return assessment
 
 
 @dataclass(frozen=True)
@@ -523,22 +797,32 @@ class HumanParityRunResult:
                 reason="invalid_rule_shift_reports",
             )
 
-        digest = sha256_canonical(
-            {
-                "runner_version": HUMAN_PARITY_RUNNER_VERSION,
-                "runner_id": clean_runner_id,
-                "manifest_id": clean_manifest_id,
-                "manifest_digest": clean_manifest_digest,
-                "boundary_id": clean_boundary_id,
-                "split": self.split.value,
-                "domain_scores": normalized_scores,
-                "parity_report_digest": self.parity_report.report_digest,
-                "jagged_frontier_detected": self.jagged_frontier_detected,
-                "parity_achieved": self.parity_achieved,
-                "global_agi_validated": False,
-                "rule_shift_vector_digests": [rep.vector_digest for rep in self.rule_shift_reports],
-            }
-        )
+        if self.atrophy_assessment is not None and not isinstance(
+            self.atrophy_assessment, HumanSkillAtrophyAssessment
+        ):
+            raise HumanParityRunnerError(
+                "atrophy_assessment deve ser instância de HumanSkillAtrophyAssessment ou None.",
+                reason="invalid_atrophy_assessment",
+                invariant=POL_G3_GATE_ID,
+            )
+
+        digest_payload: dict[str, Any] = {
+            "runner_version": HUMAN_PARITY_RUNNER_VERSION,
+            "runner_id": clean_runner_id,
+            "manifest_id": clean_manifest_id,
+            "manifest_digest": clean_manifest_digest,
+            "boundary_id": clean_boundary_id,
+            "split": self.split.value,
+            "domain_scores": normalized_scores,
+            "parity_report_digest": self.parity_report.report_digest,
+            "jagged_frontier_detected": self.jagged_frontier_detected,
+            "parity_achieved": self.parity_achieved,
+            "global_agi_validated": False,
+            "rule_shift_vector_digests": [rep.vector_digest for rep in self.rule_shift_reports],
+        }
+        if self.atrophy_assessment is not None:
+            digest_payload["atrophy_assessment_digest"] = self.atrophy_assessment.audit_digest
+        digest = sha256_canonical(digest_payload)
         object.__setattr__(self, "runner_id", clean_runner_id)
         object.__setattr__(self, "manifest_id", clean_manifest_id)
         object.__setattr__(self, "manifest_digest", clean_manifest_digest)
@@ -1062,8 +1346,9 @@ class DeterministicHumanParityRunner:
         require_pol_g3_atrophy: bool = False,
     ) -> HumanParityRunResult:
         """Executa o agente nas tarefas `held_out` e submete observações reais à fronteira isolada."""
+        validated_atrophy: HumanSkillAtrophyAssessment | None = None
         if require_pol_g3_atrophy or atrophy_assessment is not None:
-            enforce_pol_g3_atrophy(atrophy_assessment)
+            validated_atrophy = enforce_pol_g3_atrophy(atrophy_assessment)
         if (
             not isinstance(parity_boundary, HumanParityEvaluatorBoundary)
             or not parity_boundary.is_read_only
@@ -1194,6 +1479,7 @@ class DeterministicHumanParityRunner:
             jagged_frontier_detected=jagged_detected,
             global_agi_validated=False,
             rule_shift_reports=tuple(rule_shift_reports),
+            atrophy_assessment=validated_atrophy,
         )
 
 

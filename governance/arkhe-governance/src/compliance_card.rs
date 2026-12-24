@@ -76,27 +76,41 @@ pub struct ResidualClaimsRegistry {
 impl ResidualClaimsRegistry {
     /// Constrói e valida fail-closed o registro de direitos residuais para `model`, `compute` e `data`.
     pub fn new(
-        _model: Vec<ResidualClaimHolder>,
-        _compute: Vec<ResidualClaimHolder>,
-        _data: Vec<ResidualClaimHolder>,
+        model: Vec<ResidualClaimHolder>,
+        compute: Vec<ResidualClaimHolder>,
+        data: Vec<ResidualClaimHolder>,
     ) -> Result<Self, ComplianceCardError> {
-        Err(ComplianceCardError::InvalidEvidence {
-            field: "residual_claims".to_string(),
-            reason: "contrato POL-G3 ainda não implementado (Commit 1 fail-first)".to_string(),
+        let model = normalize_and_validate_asset_claims("model", model)?;
+        let compute = normalize_and_validate_asset_claims("compute", compute)?;
+        let data = normalize_and_validate_asset_claims("data", data)?;
+        let audit_digest = compute_residual_claims_digest(&model, &compute, &data)?;
+        Ok(Self {
+            model,
+            compute,
+            data,
+            audit_digest,
         })
     }
 
     /// Revalida fail-closed um registro de direitos residuais e seu `audit_digest`.
     pub fn validate(&self) -> Result<Self, ComplianceCardError> {
-        Err(ComplianceCardError::InvalidEvidence {
-            field: "residual_claims".to_string(),
-            reason: "contrato POL-G3 ainda não implementado (Commit 1 fail-first)".to_string(),
-        })
+        let canonical = Self::new(self.model.clone(), self.compute.clone(), self.data.clone())?;
+        let provided_digest = self.audit_digest.trim();
+        if !provided_digest.is_empty() && provided_digest != canonical.audit_digest {
+            return Err(ComplianceCardError::InvalidEvidence {
+                field: "residual_claims.audit_digest".to_string(),
+                reason: "audit_digest diverge do digest canônico UTF-8 -> NFC -> JCS".to_string(),
+            });
+        }
+        Ok(canonical)
     }
 
     /// Verifica se `audit_digest` corresponde exatamente ao digest canônico `UTF-8 -> NFC -> JCS`.
     pub fn verify_audit_digest(&self) -> bool {
-        false
+        match self.validate() {
+            Ok(canonical) => canonical.audit_digest == self.audit_digest,
+            Err(_) => false,
+        }
     }
 }
 
@@ -276,6 +290,14 @@ impl ComplianceModelCard {
                         .to_string()
                 },
             },
+            RegulatoryControlStatus {
+                framework: POL_G3_GATE_ID.to_string(),
+                control_id: "POL-G3-RESIDUAL-CLAIMS".to_string(),
+                status: "attested".to_string(),
+                evidence_ref: format!("sha256:{}", residual_claims.audit_digest),
+                notes: "Direitos residuais validados em 10.000 bps para model, compute e data."
+                    .to_string(),
+            },
         ];
 
         for extra in &input.additional_controls {
@@ -330,6 +352,7 @@ impl ComplianceModelCard {
             "lgpd_scope": lgpd_scope,
             "model_version": model_version,
             "red_team_evaluation": red_team_evaluation,
+            "residual_claims": residual_claims,
             "schema_version": schema_version,
             "workload_id": workload_id,
         });
@@ -346,6 +369,7 @@ impl ComplianceModelCard {
             &sha256_digest,
             &frameworks,
             &controls,
+            &residual_claims,
         );
 
         Ok(Self {
@@ -371,6 +395,206 @@ impl ComplianceModelCard {
         ));
         computed == self.sha256_digest
     }
+}
+
+fn normalize_and_validate_asset_claims(
+    asset_class: &str,
+    holders: Vec<ResidualClaimHolder>,
+) -> Result<Vec<ResidualClaimHolder>, ComplianceCardError> {
+    if holders.is_empty() {
+        return Err(ComplianceCardError::MissingMandatoryEvidence {
+            field: format!("residual_claims.{asset_class}"),
+        });
+    }
+
+    let mut normalized = Vec::with_capacity(holders.len());
+    let mut seen_holders = BTreeSet::new();
+    let mut total_bps: u64 = 0;
+
+    for holder in holders {
+        let holder_id = normalize_nfc_non_empty(
+            &holder.holder_id,
+            &format!("residual_claims.{asset_class}.holder_id"),
+        )?;
+        let jurisdiction = normalize_nfc_non_empty(
+            &holder.jurisdiction,
+            &format!("residual_claims.{asset_class}.jurisdiction"),
+        )?;
+        let legal_basis = normalize_nfc_non_empty(
+            &holder.legal_basis,
+            &format!("residual_claims.{asset_class}.legal_basis"),
+        )?;
+
+        if holder.control_share_bps == 0
+            || holder.control_share_bps > POL_G3_TOTAL_CONTROL_SHARE_BPS
+        {
+            return Err(ComplianceCardError::InvalidEvidence {
+                field: format!("residual_claims.{asset_class}.control_share_bps"),
+                reason: format!(
+                    "control_share_bps deve estar em 1..={} (recebido {})",
+                    POL_G3_TOTAL_CONTROL_SHARE_BPS, holder.control_share_bps
+                ),
+            });
+        }
+
+        if !seen_holders.insert(holder_id.clone()) {
+            return Err(ComplianceCardError::InvalidEvidence {
+                field: format!("residual_claims.{asset_class}.holder_id"),
+                reason: format!("holder_id duplicado no ativo '{asset_class}': {holder_id}"),
+            });
+        }
+
+        total_bps = total_bps
+            .checked_add(u64::from(holder.control_share_bps))
+            .ok_or_else(|| ComplianceCardError::InvalidEvidence {
+                field: format!("residual_claims.{asset_class}.control_share_bps"),
+                reason: "estouro aritmético ao somar control_share_bps".to_string(),
+            })?;
+
+        normalized.push(ResidualClaimHolder {
+            holder_id,
+            jurisdiction,
+            legal_basis,
+            control_share_bps: holder.control_share_bps,
+        });
+    }
+
+    if total_bps != u64::from(POL_G3_TOTAL_CONTROL_SHARE_BPS) {
+        return Err(ComplianceCardError::InvalidEvidence {
+            field: format!("residual_claims.{asset_class}.control_share_bps"),
+            reason: format!(
+                "soma de control_share_bps em '{asset_class}' deve ser {} bps (encontrado {} bps)",
+                POL_G3_TOTAL_CONTROL_SHARE_BPS, total_bps
+            ),
+        });
+    }
+
+    normalized.sort();
+    Ok(normalized)
+}
+
+fn normalize_nfc_non_empty(value: &str, field: &str) -> Result<String, ComplianceCardError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(ComplianceCardError::InvalidEvidence {
+            field: field.to_string(),
+            reason: "campo obrigatório não pode ser vazio".to_string(),
+        });
+    }
+    normalize_nfc(trimmed, field)
+}
+
+fn normalize_nfc(input: &str, field: &str) -> Result<String, ComplianceCardError> {
+    let mut out: Vec<char> = Vec::with_capacity(input.len());
+    for ch in input.chars() {
+        if ('\u{0300}'..='\u{036F}').contains(&ch) {
+            let Some(&base) = out.last() else {
+                return Err(ComplianceCardError::InvalidEvidence {
+                    field: field.to_string(),
+                    reason: "marca combinante Unicode sem caractere base não é NFC válido"
+                        .to_string(),
+                });
+            };
+            if let Some(composed) = compose_latin_nfc(base, ch) {
+                if let Some(last) = out.last_mut() {
+                    *last = composed;
+                }
+            } else {
+                return Err(ComplianceCardError::InvalidEvidence {
+                    field: field.to_string(),
+                    reason: format!(
+                        "sequência combinante Unicode não suportada para normalização NFC: U+{:04X} + U+{:04X}",
+                        base as u32, ch as u32
+                    ),
+                });
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Ok(out.into_iter().collect())
+}
+
+fn compose_latin_nfc(base: char, combining: char) -> Option<char> {
+    match (base, combining) {
+        // Grave (\u{0300})
+        ('A', '\u{0300}') => Some('\u{00C0}'),
+        ('E', '\u{0300}') => Some('\u{00C8}'),
+        ('I', '\u{0300}') => Some('\u{00CC}'),
+        ('O', '\u{0300}') => Some('\u{00D2}'),
+        ('U', '\u{0300}') => Some('\u{00D9}'),
+        ('a', '\u{0300}') => Some('\u{00E0}'),
+        ('e', '\u{0300}') => Some('\u{00E8}'),
+        ('i', '\u{0300}') => Some('\u{00EC}'),
+        ('o', '\u{0300}') => Some('\u{00F2}'),
+        ('u', '\u{0300}') => Some('\u{00F9}'),
+        // Acute (\u{0301})
+        ('A', '\u{0301}') => Some('\u{00C1}'),
+        ('E', '\u{0301}') => Some('\u{00C9}'),
+        ('I', '\u{0301}') => Some('\u{00CD}'),
+        ('O', '\u{0301}') => Some('\u{00D3}'),
+        ('U', '\u{0301}') => Some('\u{00DA}'),
+        ('Y', '\u{0301}') => Some('\u{00DD}'),
+        ('a', '\u{0301}') => Some('\u{00E1}'),
+        ('e', '\u{0301}') => Some('\u{00E9}'),
+        ('i', '\u{0301}') => Some('\u{00ED}'),
+        ('o', '\u{0301}') => Some('\u{00F3}'),
+        ('u', '\u{0301}') => Some('\u{00FA}'),
+        ('y', '\u{0301}') => Some('\u{00FD}'),
+        // Circumflex (\u{0302})
+        ('A', '\u{0302}') => Some('\u{00C2}'),
+        ('E', '\u{0302}') => Some('\u{00CA}'),
+        ('I', '\u{0302}') => Some('\u{00CE}'),
+        ('O', '\u{0302}') => Some('\u{00D4}'),
+        ('U', '\u{0302}') => Some('\u{00DB}'),
+        ('a', '\u{0302}') => Some('\u{00E2}'),
+        ('e', '\u{0302}') => Some('\u{00EA}'),
+        ('i', '\u{0302}') => Some('\u{00EE}'),
+        ('o', '\u{0302}') => Some('\u{00F4}'),
+        ('u', '\u{0302}') => Some('\u{00FB}'),
+        // Tilde (\u{0303})
+        ('A', '\u{0303}') => Some('\u{00C3}'),
+        ('N', '\u{0303}') => Some('\u{00D1}'),
+        ('O', '\u{0303}') => Some('\u{00D5}'),
+        ('a', '\u{0303}') => Some('\u{00E3}'),
+        ('n', '\u{0303}') => Some('\u{00F1}'),
+        ('o', '\u{0303}') => Some('\u{00F5}'),
+        // Diaeresis (\u{0308})
+        ('A', '\u{0308}') => Some('\u{00C4}'),
+        ('E', '\u{0308}') => Some('\u{00CB}'),
+        ('I', '\u{0308}') => Some('\u{00CF}'),
+        ('O', '\u{0308}') => Some('\u{00D6}'),
+        ('U', '\u{0308}') => Some('\u{00DC}'),
+        ('a', '\u{0308}') => Some('\u{00E4}'),
+        ('e', '\u{0308}') => Some('\u{00EB}'),
+        ('i', '\u{0308}') => Some('\u{00EF}'),
+        ('o', '\u{0308}') => Some('\u{00F6}'),
+        ('u', '\u{0308}') => Some('\u{00FC}'),
+        ('y', '\u{0308}') => Some('\u{00FF}'),
+        // Ring above (\u{030A})
+        ('A', '\u{030A}') => Some('\u{00C5}'),
+        ('a', '\u{030A}') => Some('\u{00E5}'),
+        // Cedilla (\u{0327})
+        ('C', '\u{0327}') => Some('\u{00C7}'),
+        ('c', '\u{0327}') => Some('\u{00E7}'),
+        _ => None,
+    }
+}
+
+fn compute_residual_claims_digest(
+    model: &[ResidualClaimHolder],
+    compute: &[ResidualClaimHolder],
+    data: &[ResidualClaimHolder],
+) -> Result<String, ComplianceCardError> {
+    let payload = serde_json::json!({
+        "compute": compute,
+        "data": data,
+        "model": model,
+    });
+    let canonical_jcs = to_canonical_json(&payload)?;
+    Ok(hex::encode(arkhe_verify_core::hash::sha256(
+        canonical_jcs.as_bytes(),
+    )))
 }
 
 fn require_non_empty(value: Option<&str>, field: &str) -> Result<String, ComplianceCardError> {
@@ -414,7 +638,7 @@ fn write_canonical_json(value: &Value, out: &mut String) -> Result<(), Complianc
         }
         Value::Object(map) => {
             let mut entries: Vec<(&String, &Value)> = map.iter().collect();
-            entries.sort_by_key(|(a, _)| *a);
+            entries.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
             out.push('{');
             for (idx, (key, val)) in entries.into_iter().enumerate() {
                 if idx > 0 {
@@ -443,6 +667,7 @@ fn render_markdown(
     sha256_digest: &str,
     frameworks: &[String],
     controls: &[RegulatoryControlStatus],
+    residual_claims: &ResidualClaimsRegistry,
 ) -> String {
     let mut md = String::new();
     md.push_str("# Cartão de Modelo de Conformidade (ComplianceModelCard)\n\n");
@@ -473,6 +698,30 @@ fn render_markdown(
             escape_md_cell(&control.evidence_ref),
             escape_md_cell(&control.notes),
         ));
+    }
+
+    md.push_str("\n## Direitos Residuais (POL-G3)\n\n");
+    md.push_str(&format!(
+        "- **Digest de auditoria (`UTF-8 -> NFC -> JCS`):** `{}`\n\n",
+        residual_claims.audit_digest
+    ));
+    md.push_str("| Ativo Crítico | Detentor (`holder_id`) | Jurisdição | Base Legal | Participação (`bps`) |\n");
+    md.push_str("| --- | --- | --- | --- | ---: |\n");
+    for (asset, holders) in [
+        ("model", &residual_claims.model),
+        ("compute", &residual_claims.compute),
+        ("data", &residual_claims.data),
+    ] {
+        for holder in holders {
+            md.push_str(&format!(
+                "| `{}` | `{}` | `{}` | `{}` | {} |\n",
+                asset,
+                escape_md_cell(&holder.holder_id),
+                escape_md_cell(&holder.jurisdiction),
+                escape_md_cell(&holder.legal_basis),
+                holder.control_share_bps,
+            ));
+        }
     }
 
     md.push_str(
