@@ -11,6 +11,7 @@ use l4_governance_gateway::{
     IngestRsiResponse, IsolatedGatewayKeystore, L4GatewayService, PersistentReplayStore,
     ReplayError, SlhDsaContingencyCanonicalPayload, SlhDsaContingencyRequest,
     SlhDsaContingencyResponse, SlhDsaContingencyTrustPolicy, WeightArtifactManifest,
+    MAX_SLH_DSA_PAYLOAD_HEX_LEN, RSI_INGEST_BODY_LIMIT_BYTES, SLH_DSA_CONTINGENCY_BODY_LIMIT_BYTES,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1699,6 +1700,320 @@ fn test_gateway_blocks_slh_dsa_contingency_replay_across_restarts() {
     assert!(resp_ep2.emergency_rotation_recorded);
     assert_ne!(resp_ep2.entry.envelope_hash, first_hash);
 
+    let _ = std::fs::remove_file(&store_path);
+    let _ = std::fs::remove_file(store_path.with_extension("sqlite-wal"));
+    let _ = std::fs::remove_file(store_path.with_extension("sqlite-shm"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_slh_dsa_verification_offload_preserves_readyz_and_rejects_oversized_or_unknown_fields(
+) {
+    use tokio::net::TcpListener;
+
+    let store_path = temp_store_path("slh_dsa_offload_hardening").with_extension("sqlite");
+    let _ = std::fs::remove_file(&store_path);
+
+    let kp =
+        arkhe_crypto::SlhDsa128sKeyPair::from_seed(&[0x77u8; arkhe_crypto::SLH_DSA_128S_SEED_LEN])
+            .expect("derivação determinística SLH-DSA-128s");
+    let ctx = arkhe_crypto::FIPS205_CTX_L4_CONTINGENCY_V1;
+    let commitment = hash_blake3(b"slh-dsa-offload-quorum-root-1");
+    let valset = hash_blake3(b"slh-dsa-offload-valset-1").to_hex();
+    let payload = SlhDsaContingencyCanonicalPayload {
+        chain_id: "arkhe-mainnet".to_string(),
+        rotation_epoch: 1,
+        quorum_root_commitment: *commitment.as_bytes(),
+        new_validator_set_hash: Some(valset.clone()),
+    }
+    .to_canonical_bytes()
+    .unwrap();
+    let sig = kp
+        .sign_deterministic_with_context(&payload, ctx)
+        .expect("assinatura SLH-DSA-128s válida");
+
+    let trust_policy = SlhDsaContingencyTrustPolicy::with_trusted_signers_and_roots(
+        [hex::encode(&kp.public.key_bytes)],
+        [commitment.to_hex()],
+    );
+    let policy =
+        RsiVerificationPolicy::with_training_defaults(vec![TRUSTED_PUBKEY_HEX.to_string()]);
+    let service = Arc::new(
+        L4GatewayService::new(
+            IsolatedGatewayKeystore::generate("gw-slh-offload"),
+            policy,
+            &store_path,
+        )
+        .unwrap()
+        .with_slh_dsa_trust_policy(trust_policy),
+    );
+    let token = "slh-offload-token".to_string();
+    let app = build_router(HttpGatewayState::with_concurrency(
+        Arc::clone(&service),
+        token.clone(),
+        8,
+    ));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let valid_slh_req = SlhDsaContingencyRequest {
+        chain_id: "arkhe-mainnet".to_string(),
+        rotation_epoch: 1,
+        payload_hex: hex::encode(&payload),
+        public_key_hex: hex::encode(&kp.public.key_bytes),
+        signature_hex: hex::encode(&sig.sig_bytes),
+        fips205_context: std::str::from_utf8(ctx).unwrap().to_string(),
+        quorum_root_commitment_hex: commitment.to_hex(),
+        new_validator_set_hash: Some(valset),
+        issuer: Some("constitutional-quorum-offload".to_string()),
+    };
+    let valid_slh_body = serde_json::to_string(&valid_slh_req).unwrap();
+
+    // 1. Dispara rajada concorrente de requisições SLH-DSA (1 válida + 4 com assinatura adulterada)
+    //    enquanto mede /readyz e executa POST /v2/rsi/ingest no mesmo ator SQLite WAL.
+    let mut burst_handles = Vec::new();
+    for idx in 0..4usize {
+        let mut tampered_sig = sig.sig_bytes.clone();
+        tampered_sig[idx] ^= 0xff;
+        let mut req = valid_slh_req.clone();
+        req.signature_hex = hex::encode(&tampered_sig);
+        let body = serde_json::to_string(&req).unwrap();
+        let tok = token.clone();
+        burst_handles.push(tokio::spawn(async move {
+            send_raw_http_post(
+                addr,
+                "/v2/governance/slh-dsa/contingency",
+                Some(&tok),
+                &body,
+            )
+            .await
+        }));
+    }
+    let valid_handle = {
+        let body = valid_slh_body.clone();
+        let tok = token.clone();
+        tokio::spawn(async move {
+            send_raw_http_post(
+                addr,
+                "/v2/governance/slh-dsa/contingency",
+                Some(&tok),
+                &body,
+            )
+            .await
+        })
+    };
+
+    // Enquanto a rajada SLH-DSA roda em spawn_blocking, /readyz deve responder sem bloqueio.
+    for _ in 0..3 {
+        let (ready_status, ready_body) = tokio::time::timeout(
+            Duration::from_millis(500),
+            send_raw_http_get(addr, "/readyz"),
+        )
+        .await
+        .expect("/readyz não pode bloquear no ator SQLite WAL durante rajada SLH-DSA");
+        assert_eq!(
+            ready_status,
+            StatusCode::OK.as_u16(),
+            "/readyz deve retornar 200 OK durante rajada SLH-DSA: {ready_body}"
+        );
+    }
+
+    // POST /v2/rsi/ingest concorrente deve concluir com 200 OK sem ser bloqueado pelo ator WAL.
+    let bundle = load_fixture();
+    let ingest_body = serde_json::to_string(&IngestRsiRequest {
+        bundle: bundle.clone(),
+        proposer_id: "trainer-concurrent-offload".into(),
+        description: "ingestão concorrente durante rajada SLH-DSA".into(),
+        new_weights_cid: "bafk2-blake3-concurrent-offload".into(),
+        scope: ProposalScope::ProtectedWeights,
+        artifact_manifest: None,
+    })
+    .unwrap();
+    let (ingest_status, ingest_resp) =
+        send_raw_http_post(addr, "/v2/rsi/ingest", Some(&token), &ingest_body).await;
+    assert_eq!(
+        ingest_status,
+        StatusCode::OK.as_u16(),
+        "POST /v2/rsi/ingest concorrente deve retornar 200 OK: {ingest_resp}"
+    );
+
+    let (valid_status, valid_resp) = valid_handle.await.unwrap();
+    assert_eq!(
+        valid_status,
+        StatusCode::OK.as_u16(),
+        "envelope SLH-DSA válido na rajada deve retornar 200 OK: {valid_resp}"
+    );
+    for handle in burst_handles {
+        let (status, body) = handle.await.unwrap();
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY.as_u16(),
+            "envelope SLH-DSA com assinatura adulterada deve retornar 422: {body}"
+        );
+    }
+
+    // 2. Payloads acima do DefaultBodyLimit explícito por rota devem retornar 413 Payload Too Large.
+    let oversized_slh_body = format!(
+        "{{\"padding\":\"{}\"}}",
+        "a".repeat(SLH_DSA_CONTINGENCY_BODY_LIMIT_BYTES + 1024)
+    );
+    let (status, _) = send_raw_http_post(
+        addr,
+        "/v2/governance/slh-dsa/contingency",
+        Some(&token),
+        &oversized_slh_body,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::PAYLOAD_TOO_LARGE.as_u16(),
+        "payload acima de SLH_DSA_CONTINGENCY_BODY_LIMIT_BYTES deve retornar 413"
+    );
+
+    let oversized_ingest_body = format!(
+        "{{\"padding\":\"{}\"}}",
+        "b".repeat(RSI_INGEST_BODY_LIMIT_BYTES + 1024)
+    );
+    let (status, _) =
+        send_raw_http_post(addr, "/v2/rsi/ingest", Some(&token), &oversized_ingest_body).await;
+    assert_eq!(
+        status,
+        StatusCode::PAYLOAD_TOO_LARGE.as_u16(),
+        "payload acima de RSI_INGEST_BODY_LIMIT_BYTES deve retornar 413"
+    );
+
+    // 3. public_key_hex / signature_hex fora de 32 / 7856 bytes e payload_hex acima do teto
+    //    devem ser rejeitados ANTES de hex::decode com 400 Bad Request.
+    let mut bad_pk_len_req = valid_slh_req.clone();
+    bad_pk_len_req.public_key_hex = "zzzz".to_string(); // não-hex e tamanho != 64
+    let (status, body) = send_raw_http_post(
+        addr,
+        "/v2/governance/slh-dsa/contingency",
+        Some(&token),
+        &serde_json::to_string(&bad_pk_len_req).unwrap(),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST.as_u16(),
+        "public_key_hex fora de 32 bytes deve retornar 400: {body}"
+    );
+    assert!(
+        body.contains("64 caracteres"),
+        "validação de comprimento de public_key_hex deve ocorrer antes do hex::decode: {body}"
+    );
+
+    let mut bad_sig_len_req = valid_slh_req.clone();
+    bad_sig_len_req.signature_hex = "zz".repeat(16); // não-hex e tamanho != 15712
+    let (status, body) = send_raw_http_post(
+        addr,
+        "/v2/governance/slh-dsa/contingency",
+        Some(&token),
+        &serde_json::to_string(&bad_sig_len_req).unwrap(),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST.as_u16(),
+        "signature_hex fora de 7856 bytes deve retornar 400: {body}"
+    );
+    assert!(
+        body.contains("15712 caracteres"),
+        "validação de comprimento de signature_hex deve ocorrer antes do hex::decode: {body}"
+    );
+
+    let mut oversized_payload_hex_req = valid_slh_req.clone();
+    oversized_payload_hex_req.payload_hex = "aa".repeat(MAX_SLH_DSA_PAYLOAD_HEX_LEN / 2 + 1);
+    let (status, body) = send_raw_http_post(
+        addr,
+        "/v2/governance/slh-dsa/contingency",
+        Some(&token),
+        &serde_json::to_string(&oversized_payload_hex_req).unwrap(),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST.as_u16(),
+        "payload_hex acima de MAX_SLH_DSA_PAYLOAD_HEX_LEN deve retornar 400: {body}"
+    );
+
+    // 4. Campos JSON extras devem ser rejeitados com 422/400 via #[serde(deny_unknown_fields)].
+    let mut slh_with_unknown: serde_json::Value = serde_json::to_value(&valid_slh_req).unwrap();
+    slh_with_unknown["unexpected_field"] = serde_json::json!("injected");
+    let (status, body) = send_raw_http_post(
+        addr,
+        "/v2/governance/slh-dsa/contingency",
+        Some(&token),
+        &slh_with_unknown.to_string(),
+    )
+    .await;
+    assert!(
+        status == StatusCode::UNPROCESSABLE_ENTITY.as_u16()
+            || status == StatusCode::BAD_REQUEST.as_u16(),
+        "campo extra em SlhDsaContingencyRequest deve ser rejeitado com 422/400, obtido {status}: {body}"
+    );
+
+    let mut ingest_with_unknown: serde_json::Value = serde_json::to_value(IngestRsiRequest {
+        bundle: bundle.clone(),
+        proposer_id: "trainer-unknown".into(),
+        description: "campo extra".into(),
+        new_weights_cid: "bafk2-blake3-unknown".into(),
+        scope: ProposalScope::ProtectedWeights,
+        artifact_manifest: None,
+    })
+    .unwrap();
+    ingest_with_unknown["unexpected_top_field"] = serde_json::json!(42);
+    let (status, body) = send_raw_http_post(
+        addr,
+        "/v2/rsi/ingest",
+        Some(&token),
+        &ingest_with_unknown.to_string(),
+    )
+    .await;
+    assert!(
+        status == StatusCode::UNPROCESSABLE_ENTITY.as_u16()
+            || status == StatusCode::BAD_REQUEST.as_u16(),
+        "campo extra em IngestRsiRequest deve ser rejeitado com 422/400, obtido {status}: {body}"
+    );
+
+    let mut ingest_with_unknown_manifest: serde_json::Value =
+        serde_json::to_value(IngestRsiRequest {
+            bundle,
+            proposer_id: "trainer-unknown-manifest".into(),
+            description: "campo extra no manifesto".into(),
+            new_weights_cid: "bafk2-blake3-unknown-manifest".into(),
+            scope: ProposalScope::ProtectedWeights,
+            artifact_manifest: Some(WeightArtifactManifest {
+                weights_cid: "bafk2-blake3-unknown-manifest".into(),
+                target_layers: vec!["protected_weights".into()],
+                modifies_protected_weights: true,
+                modifies_constitution: false,
+                parameter_delta_count: 1,
+                artifact_payload_digest: None,
+                nostr_event_id: None,
+                publisher_signature: None,
+            }),
+        })
+        .unwrap();
+    ingest_with_unknown_manifest["artifact_manifest"]["unexpected_manifest_field"] =
+        serde_json::json!("forged");
+    let (status, body) = send_raw_http_post(
+        addr,
+        "/v2/rsi/ingest",
+        Some(&token),
+        &ingest_with_unknown_manifest.to_string(),
+    )
+    .await;
+    assert!(
+        status == StatusCode::UNPROCESSABLE_ENTITY.as_u16()
+            || status == StatusCode::BAD_REQUEST.as_u16(),
+        "campo extra em WeightArtifactManifest deve ser rejeitado com 422/400, obtido {status}: {body}"
+    );
+
+    server_task.abort();
     let _ = std::fs::remove_file(&store_path);
     let _ = std::fs::remove_file(store_path.with_extension("sqlite-wal"));
     let _ = std::fs::remove_file(store_path.with_extension("sqlite-shm"));

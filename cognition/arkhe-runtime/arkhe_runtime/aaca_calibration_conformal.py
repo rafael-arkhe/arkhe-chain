@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Protocol, runtime_checkable
 
-from arkhe_runtime.aaca_algorithm_card import AacaEpistemicState
+from arkhe_runtime.aaca_algorithm_card import AacaEpistemicState, AlgorithmFamily
 from arkhe_runtime.eval_receipt import sha256_canonical
 from arkhe_runtime.mlops_tracking import DriftEnvelope, MlopsTrackingError
 
@@ -63,6 +63,27 @@ class ShiftKind(str, Enum):
     COVARIATE_SHIFT = "covariate_shift"
     LABEL_SHIFT = "label_shift"
     OOD_SHIFT = "ood_shift"
+
+
+class NonconformityMode(str, Enum):
+    """Modo de escore de não-conformidade suportado pelo motor conformal canônico (F1..F7)."""
+
+    PROBABILITY_RESIDUAL = "probability_residual"
+    STANDARDIZED_RESIDUAL = "standardized_residual"
+    LATENT_OOD_SCORE = "latent_ood_score"
+    NEURAL_SOFTMAX_MARGIN = "neural_softmax_margin"
+    RL_POLICY_SAFETY_MARGIN = "rl_policy_safety_margin"
+
+
+_DEFAULT_NONCONFORMITY_MODE_BY_FAMILY: dict[AlgorithmFamily, NonconformityMode] = {
+    AlgorithmFamily.F1: NonconformityMode.PROBABILITY_RESIDUAL,
+    AlgorithmFamily.F2: NonconformityMode.PROBABILITY_RESIDUAL,
+    AlgorithmFamily.F3: NonconformityMode.PROBABILITY_RESIDUAL,
+    AlgorithmFamily.F4: NonconformityMode.PROBABILITY_RESIDUAL,
+    AlgorithmFamily.F5: NonconformityMode.LATENT_OOD_SCORE,
+    AlgorithmFamily.F6: NonconformityMode.NEURAL_SOFTMAX_MARGIN,
+    AlgorithmFamily.F7: NonconformityMode.RL_POLICY_SAFETY_MARGIN,
+}
 
 
 class CalibrationAuditStatus(str, Enum):
@@ -113,11 +134,13 @@ class EceBinningSpec:
     max_ece: float = DEFAULT_ECE_MAX_THRESHOLD
     self_report_tolerance: float = DEFAULT_ECE_SELF_REPORT_TOLERANCE
     min_samples: int = DEFAULT_MIN_CALIBRATION_SAMPLES
+    family: AlgorithmFamily | None = None
+    nonconformity_mode: NonconformityMode | None = None
 
 
 @dataclass(frozen=True)
-class EceAuditResult:
-    """Resultado determinístico da auditoria de ECE com verificação de auto-relato."""
+class EceReport:
+    """Relatório canônico determinístico da auditoria de ECE com verificação de auto-relato."""
 
     schema_version: str
     status: CalibrationAuditStatus
@@ -135,6 +158,66 @@ class EceAuditResult:
     bins: tuple[EceBinSummary, ...]
     reasons: tuple[str, ...]
     audit_digest: str
+    family: AlgorithmFamily | None = None
+    shifted_ece: float | None = None
+    nonconformity_mode: NonconformityMode | None = None
+
+    @property
+    def ece(self) -> float:
+        return self.computed_ece
+
+    @property
+    def max_ece_threshold(self) -> float:
+        return self.max_ece
+
+    @property
+    def max_allowed_ece(self) -> float:
+        return self.max_ece
+
+    @property
+    def num_bins(self) -> int:
+        return len(self.bins)
+
+    @property
+    def sample_size(self) -> int:
+        return self.sample_count
+
+    @property
+    def calibrated(self) -> bool:
+        return self.passed
+
+    @property
+    def bin_gaps(self) -> tuple[float, ...]:
+        return tuple(item.abs_gap for item in self.bins)
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        return {
+            "audit_digest": self.audit_digest,
+            "binning_strategy": self.binning_strategy.value,
+            "brier_score": round(self.brier_score, 6),
+            "computed_ece": round(self.computed_ece, 6),
+            "ece": round(self.computed_ece, 6),
+            "family": self.family.value if self.family is not None else None,
+            "max_ece": round(self.max_ece, 6),
+            "non_empty_bins": self.non_empty_bins,
+            "nonconformity_mode": (
+                self.nonconformity_mode.value if self.nonconformity_mode is not None else None
+            ),
+            "num_bins": len(self.bins),
+            "passed": self.passed,
+            "reasons": list(self.reasons),
+            "reported_ece": self.reported_ece,
+            "sample_count": self.sample_count,
+            "schema_version": self.schema_version,
+            "self_report_divergence": self.self_report_divergence,
+            "self_report_rejected": self.self_report_rejected,
+            "shifted_ece": round(self.shifted_ece, 6) if self.shifted_ece is not None else None,
+            "status": self.status.value,
+        }
+
+
+# Alias explícito de compatibilidade apontando para o contrato único `EceReport`.
+EceAuditResult = EceReport
 
 
 @dataclass(frozen=True)
@@ -151,6 +234,8 @@ class ConformalShiftSpec:
     max_weight_ratio: float = DEFAULT_MAX_LIKELIHOOD_WEIGHT_RATIO
     require_comparable_baseline: bool = True
     drift_envelope: DriftEnvelope | None = None
+    family: AlgorithmFamily | None = None
+    nonconformity_mode: NonconformityMode | None = None
 
 
 @dataclass(frozen=True)
@@ -176,11 +261,78 @@ class ConformalCoverageReport:
     eval_count: int
     reasons: tuple[str, ...]
     report_digest: str
+    family: AlgorithmFamily | None = None
+    nonconformity_mode: NonconformityMode = NonconformityMode.PROBABILITY_RESIDUAL
+
+    @property
+    def empirical_coverage_id(self) -> float:
+        return (
+            self.baseline_coverage
+            if self.baseline_coverage is not None
+            else self.empirical_coverage
+        )
+
+    @property
+    def empirical_coverage_shift(self) -> float:
+        return self.empirical_coverage
+
+    @property
+    def max_coverage_erosion(self) -> float:
+        return self.coverage_margin
+
+    @property
+    def coverage_preserved(self) -> bool:
+        return self.passed
+
+    @property
+    def tolerance(self) -> float:
+        return self.coverage_margin
+
+    @property
+    def quantile_hat(self) -> float:
+        return self.quantile_threshold
+
+    @property
+    def calibration_n(self) -> int:
+        return self.calibration_count
+
+    @property
+    def test_n(self) -> int:
+        return self.eval_count
+
+    @property
+    def under_shift(self) -> bool:
+        return self.shift_kind is not ShiftKind.NONE
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        return {
+            "alpha": round(self.alpha, 6),
+            "baseline_coverage": self.baseline_coverage,
+            "calibration_count": self.calibration_count,
+            "coverage_gap": round(self.coverage_gap, 6),
+            "coverage_margin": round(self.coverage_margin, 6),
+            "effective_sample_size": round(self.effective_sample_size, 6),
+            "empirical_coverage": round(self.empirical_coverage, 6),
+            "eval_count": self.eval_count,
+            "family": self.family.value if self.family is not None else None,
+            "method": self.method.value,
+            "min_required_coverage": round(self.min_required_coverage, 6),
+            "nonconformity_mode": self.nonconformity_mode.value,
+            "passed": self.passed,
+            "quantile_threshold": round(self.quantile_threshold, 6),
+            "reasons": list(self.reasons),
+            "report_digest": self.report_digest,
+            "schema_version": self.schema_version,
+            "shift_kind": self.shift_kind.value,
+            "split_name": self.split_name,
+            "status": self.status.value,
+            "target_coverage": round(self.target_coverage, 6),
+        }
 
 
 @dataclass(frozen=True)
 class CalibrationShiftEvidence:
-    """Evidências brutas de calibração ECE e escores conformais para auditoria F2/F4."""
+    """Evidências brutas de calibração ECE e escores conformais para auditoria F1..F7."""
 
     confidences: tuple[float, ...]
     outcomes: tuple[bool, ...]
@@ -193,6 +345,8 @@ class CalibrationShiftEvidence:
     baseline_nonconformity_scores: tuple[float, ...] | None = None
     conformal_spec: ConformalShiftSpec = field(default_factory=ConformalShiftSpec)
     observed_drift_psi: float | None = None
+    family: AlgorithmFamily | None = None
+    nonconformity_mode: NonconformityMode | None = None
 
 
 @runtime_checkable
@@ -207,8 +361,26 @@ class CalibrationShiftEvaluator(Protocol):
         abstained: Sequence[bool] | None = None,
         reported_ece: float | None = None,
         spec: EceBinningSpec | None = None,
-    ) -> EceAuditResult:
+        family: AlgorithmFamily | None = None,
+        nonconformity_mode: NonconformityMode | None = None,
+    ) -> EceReport:
         """Calcula ECE determinístico e rejeita auto-relato divergente acima da tolerância."""
+        ...
+
+    def evaluate_ece(
+        self,
+        confidences: Sequence[float],
+        outcomes: Sequence[bool],
+        *,
+        abstained: Sequence[bool] | None = None,
+        reported_ece: float | None = None,
+        spec: EceBinningSpec | None = None,
+        family: AlgorithmFamily | None = None,
+        nonconformity_mode: NonconformityMode | None = None,
+        shifted_confidences: Sequence[float] | None = None,
+        shifted_outcomes: Sequence[bool] | None = None,
+    ) -> EceReport:
+        """Avalia ECE determinístico com metadados de família F1..F7 e modo de não-conformidade."""
         ...
 
     def evaluate_conformal_shift(
@@ -221,6 +393,8 @@ class CalibrationShiftEvaluator(Protocol):
         eval_weights: Sequence[float] | None = None,
         baseline_scores: Sequence[float] | None = None,
         observed_drift_psi: float | None = None,
+        family: AlgorithmFamily | None = None,
+        nonconformity_mode: NonconformityMode | None = None,
     ) -> ConformalCoverageReport:
         """Avalia garantia de cobertura conformal (`1 - alpha`) sob shift em modo fail-closed."""
         ...
@@ -278,6 +452,57 @@ def _require_finite_float(
     return fval
 
 
+def _resolve_family(
+    explicit: AlgorithmFamily | None,
+    spec_family: AlgorithmFamily | None,
+    *,
+    invariant: str,
+) -> AlgorithmFamily | None:
+    for candidate in (explicit, spec_family):
+        if candidate is not None and not isinstance(candidate, AlgorithmFamily):
+            raise CalibrationConformalError(
+                f"Família algorítmica inválida (esperado AlgorithmFamily F1..F7): {candidate!r}.",
+                reason="invalid_algorithm_family",
+                invariant=invariant,
+            )
+    if explicit is not None and spec_family is not None and explicit is not spec_family:
+        raise CalibrationConformalError(
+            f"Conflito de família algorítmica: argumento={explicit.value}, spec={spec_family.value}.",
+            reason="conflicting_algorithm_family",
+            invariant=invariant,
+        )
+    return explicit if explicit is not None else spec_family
+
+
+def _resolve_nonconformity_mode(
+    explicit: NonconformityMode | None,
+    spec_mode: NonconformityMode | None,
+    *,
+    family: AlgorithmFamily | None,
+    default_if_unset: NonconformityMode | None,
+    invariant: str,
+) -> NonconformityMode | None:
+    for candidate in (explicit, spec_mode):
+        if candidate is not None and not isinstance(candidate, NonconformityMode):
+            raise CalibrationConformalError(
+                f"Modo de não-conformidade inválido: {candidate!r}.",
+                reason="invalid_nonconformity_mode",
+                invariant=invariant,
+            )
+    if explicit is not None and spec_mode is not None and explicit is not spec_mode:
+        raise CalibrationConformalError(
+            f"Conflito de modo de não-conformidade: argumento={explicit.value}, spec={spec_mode.value}.",
+            reason="conflicting_nonconformity_mode",
+            invariant=invariant,
+        )
+    resolved = explicit if explicit is not None else spec_mode
+    if resolved is not None:
+        return resolved
+    if family is not None:
+        return _DEFAULT_NONCONFORMITY_MODE_BY_FAMILY[family]
+    return default_if_unset
+
+
 def _validate_ece_spec(spec: EceBinningSpec | None) -> EceBinningSpec:
     active = EceBinningSpec() if spec is None else spec
     if not isinstance(active, EceBinningSpec):
@@ -301,6 +526,14 @@ def _validate_ece_spec(spec: EceBinningSpec | None) -> EceBinningSpec:
         max_value=1.0,
     )
     _require_pos_int(active.min_samples, "min_samples", min_value=1)
+    _resolve_family(None, active.family, invariant="AACA-I4")
+    _resolve_nonconformity_mode(
+        None,
+        active.nonconformity_mode,
+        family=active.family,
+        default_if_unset=None,
+        invariant="AACA-I4",
+    )
     return active
 
 
@@ -386,6 +619,14 @@ def _validate_conformal_spec(spec: ConformalShiftSpec | None) -> ConformalShiftS
                 reason="invalid_drift_envelope",
                 invariant="AACA-I11",
             ) from exc
+    _resolve_family(None, active.family, invariant="AACA-I11")
+    _resolve_nonconformity_mode(
+        None,
+        active.nonconformity_mode,
+        family=active.family,
+        default_if_unset=NonconformityMode.PROBABILITY_RESIDUAL,
+        invariant="AACA-I11",
+    )
     return active
 
 
@@ -462,16 +703,35 @@ def _partition_ece_bins(
     return tuple(summaries), ece
 
 
-def audit_ece(
+def evaluate_ece(
     confidences: Sequence[float],
     outcomes: Sequence[bool],
     *,
     abstained: Sequence[bool] | None = None,
     reported_ece: float | None = None,
     spec: EceBinningSpec | None = None,
-) -> EceAuditResult:
-    """Calcula ECE determinístico e audita divergência frente a `CalibrationMetric.ece`."""
+    family: AlgorithmFamily | None = None,
+    nonconformity_mode: NonconformityMode | None = None,
+    shifted_confidences: Sequence[float] | None = None,
+    shifted_outcomes: Sequence[bool] | None = None,
+    max_shifted_ece: float | None = None,
+) -> EceReport:
+    """Calcula `EceReport` determinístico (F1..F7), auditando auto-relato e shift opcional."""
     active_spec = _validate_ece_spec(spec)
+    resolved_family = _resolve_family(family, active_spec.family, invariant="AACA-I4")
+    resolved_mode = _resolve_nonconformity_mode(
+        nonconformity_mode,
+        active_spec.nonconformity_mode,
+        family=resolved_family,
+        default_if_unset=None,
+        invariant="AACA-I4",
+    )
+    if (shifted_confidences is None) != (shifted_outcomes is None):
+        raise CalibrationConformalError(
+            "shifted_confidences e shifted_outcomes devem ser fornecidos em conjunto.",
+            reason="invalid_shifted_ece_inputs",
+            invariant="AACA-I4",
+        )
     if not confidences or len(confidences) != len(outcomes):
         raise CalibrationConformalError(
             "confidences e outcomes devem ser sequências não vazias de mesmo comprimento.",
@@ -527,6 +787,44 @@ def audit_ece(
     brier_rounded = round(brier, 6)
     non_empty = sum(1 for b in bins_summary if b.count > 0)
 
+    shifted_ece: float | None = None
+    if shifted_confidences is not None and shifted_outcomes is not None:
+        if not shifted_confidences or len(shifted_confidences) != len(shifted_outcomes):
+            raise CalibrationConformalError(
+                "shifted_confidences e shifted_outcomes devem ser não vazios e alinhados.",
+                reason="invalid_shifted_ece_inputs",
+                invariant="AACA-I4",
+            )
+        shifted_answered: list[tuple[float, float]] = []
+        for conf, out in zip(shifted_confidences, shifted_outcomes, strict=True):
+            c = _require_finite_float(conf, "shifted_confidence", min_value=0.0, max_value=1.0)
+            if not isinstance(out, bool):
+                raise CalibrationConformalError(
+                    f"Resultado sob shift deve ser booleano estrito, recebido {out!r}.",
+                    reason="invalid_calibration_outcome",
+                    invariant="AACA-I4",
+                )
+            shifted_answered.append((c, 1.0 if out else 0.0))
+        if len(shifted_answered) < active_spec.min_samples:
+            raise CalibrationConformalError(
+                f"Amostra sob shift insuficiente para auditoria ECE: {len(shifted_answered)} < "
+                f"{active_spec.min_samples}.",
+                reason="insufficient_shifted_ece_samples",
+                invariant="AACA-I4",
+            )
+        _, raw_shifted_ece = _partition_ece_bins(
+            shifted_answered,
+            num_bins=active_spec.num_bins,
+            strategy=active_spec.strategy,
+        )
+        shifted_ece = round(raw_shifted_ece, 6)
+
+    effective_shifted_limit = (
+        _require_finite_float(max_shifted_ece, "max_shifted_ece", min_value=0.0, max_value=1.0)
+        if max_shifted_ece is not None
+        else active_spec.max_ece
+    )
+
     reasons: list[str] = []
     self_report_divergence: float | None = None
     self_report_rejected = False
@@ -539,30 +837,37 @@ def audit_ece(
             reasons.append(ECE_SELF_REPORT_DIVERGENCE_REASON)
             status = CalibrationAuditStatus.REJECTED_SELF_REPORT_DIVERGENCE
 
-    if computed_ece > active_spec.max_ece + 1e-12:
+    if computed_ece > active_spec.max_ece + 1e-12 or (
+        shifted_ece is not None and shifted_ece > effective_shifted_limit + 1e-12
+    ):
         reasons.append(ECE_THRESHOLD_EXCEEDED_REASON)
         if status is CalibrationAuditStatus.PASS:
             status = CalibrationAuditStatus.REJECTED_UNCALIBRATED_ECE
 
     passed = status is CalibrationAuditStatus.PASS
-    audit_digest = sha256_canonical(
-        {
-            "binning_strategy": active_spec.strategy.value,
-            "brier_score": brier_rounded,
-            "computed_ece": computed_ece,
-            "max_ece": round(active_spec.max_ece, 6),
-            "non_empty_bins": non_empty,
-            "passed": passed,
-            "reasons": reasons,
-            "reported_ece": validated_reported,
-            "sample_count": n_ans,
-            "schema_version": AACA_CALIBRATION_CONFORMAL_VERSION,
-            "self_report_divergence": self_report_divergence,
-            "self_report_rejected": self_report_rejected,
-            "status": status.value,
-        }
-    )
-    return EceAuditResult(
+    digest_payload: dict[str, Any] = {
+        "binning_strategy": active_spec.strategy.value,
+        "brier_score": brier_rounded,
+        "computed_ece": computed_ece,
+        "max_ece": round(active_spec.max_ece, 6),
+        "non_empty_bins": non_empty,
+        "passed": passed,
+        "reasons": reasons,
+        "reported_ece": validated_reported,
+        "sample_count": n_ans,
+        "schema_version": AACA_CALIBRATION_CONFORMAL_VERSION,
+        "self_report_divergence": self_report_divergence,
+        "self_report_rejected": self_report_rejected,
+        "status": status.value,
+    }
+    if resolved_family is not None:
+        digest_payload["family"] = resolved_family.value
+    if resolved_mode is not None:
+        digest_payload["nonconformity_mode"] = resolved_mode.value
+    if shifted_ece is not None:
+        digest_payload["shifted_ece"] = shifted_ece
+    audit_digest = sha256_canonical(digest_payload)
+    return EceReport(
         schema_version=AACA_CALIBRATION_CONFORMAL_VERSION,
         status=status,
         passed=passed,
@@ -579,6 +884,31 @@ def audit_ece(
         bins=bins_summary,
         reasons=tuple(reasons),
         audit_digest=audit_digest,
+        family=resolved_family,
+        shifted_ece=shifted_ece,
+        nonconformity_mode=resolved_mode,
+    )
+
+
+def audit_ece(
+    confidences: Sequence[float],
+    outcomes: Sequence[bool],
+    *,
+    abstained: Sequence[bool] | None = None,
+    reported_ece: float | None = None,
+    spec: EceBinningSpec | None = None,
+    family: AlgorithmFamily | None = None,
+    nonconformity_mode: NonconformityMode | None = None,
+) -> EceReport:
+    """Calcula ECE determinístico e audita divergência frente a `CalibrationMetric.ece`."""
+    return evaluate_ece(
+        confidences,
+        outcomes,
+        abstained=abstained,
+        reported_ece=reported_ece,
+        spec=spec,
+        family=family,
+        nonconformity_mode=nonconformity_mode,
     )
 
 
@@ -666,9 +996,20 @@ def evaluate_conformal_shift(
     eval_weights: Sequence[float] | None = None,
     baseline_scores: Sequence[float] | None = None,
     observed_drift_psi: float | None = None,
+    family: AlgorithmFamily | None = None,
+    nonconformity_mode: NonconformityMode | None = None,
 ) -> ConformalCoverageReport:
-    """Executa split conformal ou weighted conformal (Tibshirani et al.) em modo fail-closed."""
+    """Executa split conformal ou weighted conformal (Tibshirani et al.) em modo fail-closed (F1..F7)."""
     active_spec = _validate_conformal_spec(spec)
+    resolved_family = _resolve_family(family, active_spec.family, invariant="AACA-I11")
+    resolved_mode = _resolve_nonconformity_mode(
+        nonconformity_mode,
+        active_spec.nonconformity_mode,
+        family=resolved_family,
+        default_if_unset=NonconformityMode.PROBABILITY_RESIDUAL,
+        invariant="AACA-I11",
+    )
+    assert resolved_mode is not None
     cal = _validate_scores(
         calibration_scores,
         "calibration_scores",
@@ -804,28 +1145,31 @@ def evaluate_conformal_shift(
 
     coverage_gap = round(target_coverage - empirical_coverage, 6)
     passed = status is CalibrationAuditStatus.PASS
-    report_digest = sha256_canonical(
-        {
-            "alpha": round(active_spec.alpha, 6),
-            "baseline_coverage": baseline_coverage,
-            "calibration_count": len(cal),
-            "coverage_gap": coverage_gap,
-            "coverage_margin": round(active_spec.coverage_margin, 6),
-            "effective_sample_size": round(ess, 6),
-            "empirical_coverage": empirical_coverage,
-            "eval_count": len(ev),
-            "method": active_spec.method.value,
-            "min_required_coverage": min_required_coverage,
-            "passed": passed,
-            "quantile_threshold": round(q_hat, 6),
-            "reasons": reasons,
-            "schema_version": AACA_CALIBRATION_CONFORMAL_VERSION,
-            "shift_kind": active_spec.shift_kind.value,
-            "split_name": active_spec.split_name.strip(),
-            "status": status.value,
-            "target_coverage": target_coverage,
-        }
-    )
+    report_payload: dict[str, Any] = {
+        "alpha": round(active_spec.alpha, 6),
+        "baseline_coverage": baseline_coverage,
+        "calibration_count": len(cal),
+        "coverage_gap": coverage_gap,
+        "coverage_margin": round(active_spec.coverage_margin, 6),
+        "effective_sample_size": round(ess, 6),
+        "empirical_coverage": empirical_coverage,
+        "eval_count": len(ev),
+        "method": active_spec.method.value,
+        "min_required_coverage": min_required_coverage,
+        "passed": passed,
+        "quantile_threshold": round(q_hat, 6),
+        "reasons": reasons,
+        "schema_version": AACA_CALIBRATION_CONFORMAL_VERSION,
+        "shift_kind": active_spec.shift_kind.value,
+        "split_name": active_spec.split_name.strip(),
+        "status": status.value,
+        "target_coverage": target_coverage,
+    }
+    if resolved_family is not None:
+        report_payload["family"] = resolved_family.value
+    if resolved_mode is not NonconformityMode.PROBABILITY_RESIDUAL:
+        report_payload["nonconformity_mode"] = resolved_mode.value
+    report_digest = sha256_canonical(report_payload)
     return ConformalCoverageReport(
         schema_version=AACA_CALIBRATION_CONFORMAL_VERSION,
         status=status,
@@ -846,6 +1190,8 @@ def evaluate_conformal_shift(
         eval_count=len(ev),
         reasons=tuple(reasons),
         report_digest=report_digest,
+        family=resolved_family,
+        nonconformity_mode=resolved_mode,
     )
 
 
@@ -860,7 +1206,9 @@ class DeterministicCalibrationShiftEvaluator:
         abstained: Sequence[bool] | None = None,
         reported_ece: float | None = None,
         spec: EceBinningSpec | None = None,
-    ) -> EceAuditResult:
+        family: AlgorithmFamily | None = None,
+        nonconformity_mode: NonconformityMode | None = None,
+    ) -> EceReport:
         """Executa auditoria determinística de ECE com rejeição de auto-relato divergente."""
         return audit_ece(
             confidences,
@@ -868,6 +1216,36 @@ class DeterministicCalibrationShiftEvaluator:
             abstained=abstained,
             reported_ece=reported_ece,
             spec=spec,
+            family=family,
+            nonconformity_mode=nonconformity_mode,
+        )
+
+    def evaluate_ece(
+        self,
+        confidences: Sequence[float],
+        outcomes: Sequence[bool],
+        *,
+        abstained: Sequence[bool] | None = None,
+        reported_ece: float | None = None,
+        spec: EceBinningSpec | None = None,
+        family: AlgorithmFamily | None = None,
+        nonconformity_mode: NonconformityMode | None = None,
+        shifted_confidences: Sequence[float] | None = None,
+        shifted_outcomes: Sequence[bool] | None = None,
+        max_shifted_ece: float | None = None,
+    ) -> EceReport:
+        """Executa avaliação determinística de ECE (F1..F7) com suporte opcional a shift."""
+        return evaluate_ece(
+            confidences,
+            outcomes,
+            abstained=abstained,
+            reported_ece=reported_ece,
+            spec=spec,
+            family=family,
+            nonconformity_mode=nonconformity_mode,
+            shifted_confidences=shifted_confidences,
+            shifted_outcomes=shifted_outcomes,
+            max_shifted_ece=max_shifted_ece,
         )
 
     def evaluate_conformal_shift(
@@ -880,6 +1258,8 @@ class DeterministicCalibrationShiftEvaluator:
         eval_weights: Sequence[float] | None = None,
         baseline_scores: Sequence[float] | None = None,
         observed_drift_psi: float | None = None,
+        family: AlgorithmFamily | None = None,
+        nonconformity_mode: NonconformityMode | None = None,
     ) -> ConformalCoverageReport:
         """Executa avaliação determinística de cobertura conformal sob shift."""
         return evaluate_conformal_shift(
@@ -890,4 +1270,44 @@ class DeterministicCalibrationShiftEvaluator:
             eval_weights=eval_weights,
             baseline_scores=baseline_scores,
             observed_drift_psi=observed_drift_psi,
+            family=family,
+            nonconformity_mode=nonconformity_mode,
         )
+
+
+__all__ = [
+    "AACA_CALIBRATION_CONFORMAL_VERSION",
+    "CONFORMAL_INVALID_SHIFT_WEIGHTS_REASON",
+    "CONFORMAL_MISSING_BASELINE_REASON",
+    "CONFORMAL_SHIFT_DRIFT_BREACH_REASON",
+    "CONFORMAL_UNDERCOVERAGE_REASON",
+    "DEFAULT_CONFORMAL_ALPHA",
+    "DEFAULT_CONFORMAL_COVERAGE_MARGIN",
+    "DEFAULT_ECE_MAX_THRESHOLD",
+    "DEFAULT_ECE_NUM_BINS",
+    "DEFAULT_ECE_SELF_REPORT_TOLERANCE",
+    "DEFAULT_MAX_LIKELIHOOD_WEIGHT_RATIO",
+    "DEFAULT_MIN_CALIBRATION_SAMPLES",
+    "DEFAULT_MIN_EVAL_SAMPLES",
+    "ECE_SELF_REPORT_DIVERGENCE_REASON",
+    "ECE_THRESHOLD_EXCEEDED_REASON",
+    "AlgorithmFamily",
+    "BinningStrategy",
+    "CalibrationAuditStatus",
+    "CalibrationConformalError",
+    "CalibrationShiftEvaluator",
+    "CalibrationShiftEvidence",
+    "ConformalCoverageReport",
+    "ConformalMethod",
+    "ConformalShiftSpec",
+    "DeterministicCalibrationShiftEvaluator",
+    "EceAuditResult",
+    "EceBinSummary",
+    "EceBinningSpec",
+    "EceReport",
+    "NonconformityMode",
+    "ShiftKind",
+    "audit_ece",
+    "evaluate_conformal_shift",
+    "evaluate_ece",
+]
