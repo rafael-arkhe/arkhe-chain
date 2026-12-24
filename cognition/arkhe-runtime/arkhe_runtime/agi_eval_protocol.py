@@ -51,13 +51,22 @@ from arkhe_runtime.eval_receipt import (
     sha256_canonical,
 )
 from arkhe_runtime.experiment_contract import (
+    GENERALIZATION_GATE_REASONS,
     ArtifactKind,
+    ClaimRegistry,
     EpistemicTypeViolationError,
     EvaluationOutcome,
     ExperimentContractError,
     ExperimentManifest,
     ForecastRecord,
+    GeneralizationGateError,
+    GeneralizationGateReport,
+    GeneralizationHypothesis,
+    GrokkingFamilyRun,
+    GrokkingPhasePoint,
+    GrokkingSuiteResult,
     MeasurementRecord,
+    OodFailureEvidenceItem,
     TaskRecord,
     TaskState,
     VerdictRecord,
@@ -66,6 +75,7 @@ from arkhe_runtime.experiment_contract import (
     invalidate_on_dependency_change,
     sign_measurement,
     transition_task_state,
+    validate_generalization_promotion,
 )
 from arkhe_runtime.mlops_tracking import (
     DriftEnvelope,
@@ -257,6 +267,7 @@ _FLAT_SCALAR_DATACLASS_FIELDS: frozenset[str] = frozenset(
         "executor_context_payload",
         "human_baseline_scores",
         "metrics",
+        "ood_domain_scores",
         "parameters",
         "replicated_fields",
         "scores",
@@ -2234,6 +2245,10 @@ class BatteryEvaluationInput:
     prompt_template_contract: PairedPromptTemplateContract | None = None
     calibration_shift_evidence: CalibrationShiftEvidence | None = None
     calibration_shift_evaluator: CalibrationShiftEvaluator | None = None
+    grokking_runs: tuple[GrokkingFamilyRun, ...] = ()
+    claim_registry: ClaimRegistry | None = None
+    require_generalization_gates: bool = False
+    ood_domain_scores: Mapping[str, float] = field(default_factory=dict)
     artifact_kind: Literal["prereg_verdict"] = PreregArtifactKind.PREREG_VERDICT.value
 
 
@@ -2264,6 +2279,7 @@ class BatteryVerdict:
     replication_divergence_report: ReplicationDivergenceReport | None = None
     ece_audit: EceAuditResult | None = None
     conformal_coverage_report: ConformalCoverageReport | None = None
+    generalization_gate_report: GeneralizationGateReport | None = None
     artifact_kind: Literal["prereg_verdict"] = PreregArtifactKind.PREREG_VERDICT.value
     kind: Literal["verdict"] = ArtifactKind.VERDICT.value
 
@@ -2602,6 +2618,15 @@ def validate_prereg_epistemic_structure(
                     f"recebido {payload.kind!r} em '{path}' (F0-I08).",
                     reason="invalid_verdict_kind",
                 )
+
+        if isinstance(payload, ClaimRegistry):
+            for idx, item in enumerate(payload.all_items()):
+                validate_prereg_epistemic_structure(
+                    item,
+                    path=f"{path}.items[{idx}]",
+                    _visited=visited,
+                )
+            return
 
         if is_dataclass(payload) and not isinstance(payload, type):
             for field_info in fields(payload):
@@ -4376,6 +4401,28 @@ def reconcile_independent_replication(
     )
 
 
+def evaluate_grokking_suite(
+    hypothesis: GeneralizationHypothesis,
+    runs: Sequence[GrokkingFamilyRun],
+) -> tuple[GrokkingSuiteResult, ...]:
+    """Avalia a suíte controlada de grokking por família arquitetural (GEN-G2 — Commit 2)."""
+    raise NotImplementedError(
+        "evaluate_grokking_suite deve ser implementado no Commit 2 (gate GEN-G2)."
+    )
+
+
+def evaluate_generalization_gates(
+    manifest: ExperimentManifest,
+    evaluation_input: BatteryEvaluationInput,
+    *,
+    recorded_at: int = 0,
+) -> GeneralizationGateReport:
+    """Executa os gates fail-closed GEN-G1..G3 acoplados à bateria F2 (Commit 2)."""
+    raise NotImplementedError(
+        "evaluate_generalization_gates deve ser implementado no Commit 2 (gates GEN-G1..G3)."
+    )
+
+
 def _require_strict_battery_input(evaluation_input: Any) -> BatteryEvaluationInput:
     validate_prereg_epistemic_structure(evaluation_input, path="evaluation_input")
     if not isinstance(evaluation_input, BatteryEvaluationInput):
@@ -5535,6 +5582,7 @@ __all__ = [
     "FORBIDDEN_EXECUTOR_PAYLOAD_KEYS",
     "FORECAST_MARKER_KEYS",
     "FORECAST_MARKER_VALUES",
+    "GENERALIZATION_GATE_REASONS",
     "INFERENCE_LAYER_MODULES",
     "PARITY_BOUNDARY_FORBIDDEN_PAYLOAD_KEYS",
     "PRETRAINING_ONLY_METRIC_KEYS",
@@ -5564,6 +5612,7 @@ __all__ = [
     "CalibrationMetric",
     "CanonicalPairedPromptTemplateEvaluator",
     "CheckpointRecord",
+    "ClaimRegistry",
     "CompositionalGeneralizationAuditResult",
     "CompositionalGeneralizationMetric",
     "ComputeCostDivergence",
@@ -5573,7 +5622,13 @@ __all__ = [
     "ExecutorTaskEnvelope",
     "FieldDivergence",
     "Forecast",
+    "GeneralizationGateError",
+    "GeneralizationGateReport",
+    "GeneralizationHypothesis",
     "GeneralityMetric",
+    "GrokkingFamilyRun",
+    "GrokkingPhasePoint",
+    "GrokkingSuiteResult",
     "HeldOutContaminationError",
     "HeldOutCustodyManifest",
     "HumanParityEvaluatorBoundary",
@@ -5584,6 +5639,7 @@ __all__ = [
     "IsolatedJaggedFrontierReport",
     "JaggedFrontierReport",
     "LongHorizonMetric",
+    "OodFailureEvidenceItem",
     "PairedComparisonSummary",
     "PairedPromptTemplateAuditResult",
     "PairedPromptTemplateCase",
@@ -5619,6 +5675,8 @@ __all__ = [
     "enforce_execution_budget",
     "evaluate_agi_battery",
     "evaluate_compositional_generalization",
+    "evaluate_generalization_gates",
+    "evaluate_grokking_suite",
     "evaluate_jagged_frontier",
     "evaluate_paired_prompt_cases",
     "evaluate_paired_prompt_observations",
