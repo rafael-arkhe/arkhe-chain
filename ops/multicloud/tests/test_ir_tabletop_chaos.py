@@ -1153,6 +1153,182 @@ def test_tabletop_ai_exfiltration_triggers_containment() -> None:
         assert rag_meta["alert"]["category"] == "rag-collection-violation"
 
 
+def test_pb_ir_07_ai_exfiltration_tenant_scope_enforces_l5_and_v1_h5_fail_closed() -> None:
+    """PB-IR-07 em escopo tenant impõe TRACE L5 + V1/H5 obrigatório e falha fechado sob adulteração."""
+    soc_rules = _load_soc_alert_rules(SOC_RULES_PATH)
+    assert "ArkheSocAiEgressDlpExfiltrationDetected" in soc_rules
+    exfil_rule = soc_rules["ArkheSocAiEgressDlpExfiltrationDetected"]
+    tenant_id = "tenant-exfil-01"
+    expected_v1_h5 = {
+        "required": True,
+        "targets": ["V1", "H5"],
+        "preserve_before_termination": True,
+    }
+    exfil_tenant_webhook = _build_tenant_alertmanager_webhook(
+        exfil_rule,
+        tenant_id=tenant_id,
+        starts_at="2026-12-23T15:00:10Z",
+        siem="arkhe-serving-gateway",
+        mitre_atlas="AML.T0024",
+        reason="canary_token_detected",
+    )
+
+    # 1. Modo runtime: valida topo do quarantine-plan, tenant_containment, tenant-containment.json e session-revocations.json
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-pb07-tenant-runtime-") as tmp:
+        tmp_path = Path(tmp)
+        alert_file = tmp_path / "alert-pb07-tenant.json"
+        bundle_dir = tmp_path / "bundle-runtime"
+        state_dir = tmp_path / "tenant-state"
+        alert_file.write_text(json.dumps(exfil_tenant_webhook, indent=2), encoding="utf-8")
+
+        proc = _run_ir_cli(
+            "--alert-file",
+            str(alert_file),
+            "--mode",
+            "runtime",
+            "--output-dir",
+            str(bundle_dir),
+            "--runtime-state-dir",
+            str(state_dir),
+            "--detected-at",
+            "2026-12-23T15:00:00Z",
+            "--contained-at",
+            "2026-12-23T15:00:25Z",
+            "--json",
+        )
+        assert proc.returncode == 0, (
+            f"CLI runtime falhou para PB-IR-07 escopo tenant: {proc.stderr}\n{proc.stdout}"
+        )
+
+        plan = json.loads((bundle_dir / "quarantine-plan.json").read_text(encoding="utf-8"))
+        assert plan["target_scope"] == ir.AlertTargetScope.TENANT.value
+        assert plan["target"]["tenant_id"] == tenant_id
+        assert plan["trace_level"] == "L5"
+        assert plan["audit_anchor"] == ir.AUDIT_ANCHOR_FS_H5_V1
+        assert plan["v1_h5_integrity_check"] == expected_v1_h5
+
+        tc = plan["tenant_containment"]
+        assert tc["fail_closed"] is True
+        assert tc["tenant_id"] == tenant_id
+        assert tc["trace_level"] == "L5"
+        assert tc["audit_anchor"] == ir.AUDIT_ANCHOR_FS_H5_V1
+        assert tc["v1_h5_integrity_check"] == expected_v1_h5
+
+        containment_state = json.loads(
+            (state_dir / "tenant-containment.json").read_text(encoding="utf-8")
+        )
+        assert containment_state["trace_level"] == "L5"
+        assert containment_state["audit_anchor"] == ir.AUDIT_ANCHOR_FS_H5_V1
+        assert containment_state["v1_h5_integrity_check"] == expected_v1_h5
+
+        revocations = json.loads(
+            (state_dir / "session-revocations.json").read_text(encoding="utf-8")
+        )
+        assert revocations["tenant_id"] == tenant_id
+        assert revocations["trace_level"] == "L5"
+        assert revocations["audit_anchor"] == ir.AUDIT_ANCHOR_FS_H5_V1
+        assert revocations["v1_h5_integrity_check"] == expected_v1_h5
+
+        verify_ok = _run_ir_cli("--verify-bundle", str(bundle_dir), "--json")
+        assert verify_ok.returncode == 0, verify_ok.stderr
+        assert json.loads(verify_ok.stdout)["ok"] is True
+
+        # 1a. Negativo fail-closed: adulterar trace_level para L3 e v1_h5_integrity_check.required para False no topo e em tenant_containment
+        tampered_plan = json.loads(json.dumps(plan))
+        tampered_plan["trace_level"] = "L3"
+        tampered_plan["v1_h5_integrity_check"]["required"] = False
+        tampered_plan["tenant_containment"]["trace_level"] = "L3"
+        tampered_plan["tenant_containment"]["v1_h5_integrity_check"]["required"] = False
+        (bundle_dir / "quarantine-plan.json").write_text(
+            json.dumps(tampered_plan, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        recomputed = ir.build_sha256sums_manifest(bundle_dir)
+        (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+            json.dumps(recomputed, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        verify_tampered = _run_ir_cli("--verify-bundle", str(bundle_dir), "--json")
+        assert verify_tampered.returncode != 0, (
+            "--verify-bundle deveria rejeitar bundle L5 tenant adulterado para L3 / required=False."
+        )
+        tampered_codes = {item["code"] for item in json.loads(verify_tampered.stdout)["findings"]}
+        assert ir.L5_TRACE_LEVEL_INVALID_CODE in tampered_codes
+        assert ir.V1_H5_INTEGRITY_REQUIRED_CODE in tampered_codes
+
+        # 1b. Negativo fail-closed: adulterar apenas tenant_containment (mantendo topo L5) também deve falhar
+        tampered_tc_only = json.loads(json.dumps(plan))
+        tampered_tc_only["tenant_containment"]["trace_level"] = "L3"
+        tampered_tc_only["tenant_containment"]["v1_h5_integrity_check"]["required"] = False
+        (bundle_dir / "quarantine-plan.json").write_text(
+            json.dumps(tampered_tc_only, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        recomputed_tc = ir.build_sha256sums_manifest(bundle_dir)
+        (bundle_dir / ir.SHA256SUMS_FILENAME).write_text(
+            json.dumps(recomputed_tc, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        verify_tampered_tc = _run_ir_cli("--verify-bundle", str(bundle_dir), "--json")
+        assert verify_tampered_tc.returncode != 0, (
+            "--verify-bundle deveria rejeitar tenant_containment adulterado para L3 / required=False."
+        )
+        tampered_tc_codes = {
+            item["code"] for item in json.loads(verify_tampered_tc.stdout)["findings"]
+        }
+        assert ir.L5_TRACE_LEVEL_INVALID_CODE in tampered_tc_codes
+        assert ir.V1_H5_INTEGRITY_REQUIRED_CODE in tampered_tc_codes
+
+    # 2. Modo dry-run: valida imposição de TRACE L5 + V1/H5 também sem aplicar estado
+    with tempfile.TemporaryDirectory(prefix="arkhe-ir-pb07-tenant-dryrun-") as tmp:
+        tmp_path = Path(tmp)
+        alert_file = tmp_path / "alert-pb07-tenant-dryrun.json"
+        bundle_dir = tmp_path / "bundle-dryrun"
+        alert_file.write_text(json.dumps(exfil_tenant_webhook, indent=2), encoding="utf-8")
+
+        proc = _run_ir_cli(
+            "--alert-file",
+            str(alert_file),
+            "--mode",
+            "dry-run",
+            "--output-dir",
+            str(bundle_dir),
+            "--detected-at",
+            "2026-12-23T15:05:00Z",
+            "--contained-at",
+            "2026-12-23T15:05:25Z",
+            "--json",
+        )
+        assert proc.returncode == 0, (
+            f"CLI dry-run falhou para PB-IR-07 escopo tenant: {proc.stderr}\n{proc.stdout}"
+        )
+
+        dry_plan = json.loads((bundle_dir / "quarantine-plan.json").read_text(encoding="utf-8"))
+        assert dry_plan["target_scope"] == ir.AlertTargetScope.TENANT.value
+        assert dry_plan["trace_level"] == "L5"
+        assert dry_plan["audit_anchor"] == ir.AUDIT_ANCHOR_FS_H5_V1
+        assert dry_plan["v1_h5_integrity_check"] == expected_v1_h5
+        assert dry_plan["tenant_containment"]["trace_level"] == "L5"
+        assert dry_plan["tenant_containment"]["audit_anchor"] == ir.AUDIT_ANCHOR_FS_H5_V1
+        assert dry_plan["tenant_containment"]["v1_h5_integrity_check"] == expected_v1_h5
+
+        verify_dry = _run_ir_cli("--verify-bundle", str(bundle_dir), "--json")
+        assert verify_dry.returncode == 0, verify_dry.stderr
+        assert json.loads(verify_dry.stdout)["ok"] is True
+
+
+def test_ir_playbooks_pb_ir_07_enforces_absorbing_l5_invariant() -> None:
+    """Invariante de runbook: PB-IR-07 trata L5 como estado absorvente (downgrade exclusivo L2 -> L1 -> L0)."""
+    playbook_text = ir.DEFAULT_IR_PLAYBOOK_PATH.read_text(encoding="utf-8")
+    assert "L5 ->" not in playbook_text, (
+        "ops/runbooks/ir-playbooks.md não pode documentar downgrade direto a partir de L5 (estado absorvente)."
+    )
+    assert (
+        "L5 é estado absorvente (Ring 3/6 v5): downgrade controlado aplica-se exclusivamente a L2 -> L1 -> L0; "
+        "a saída de L5 exige auditoria forense V1/H5 e reentrada/reprovisionamento completo via Ring 6 (R1–R9)"
+    ) in playbook_text
+
+
 def _load_soc_alert_rules(path: Path) -> dict[str, dict[str, str]]:
     """Extrai regras de alerta de ``soc-security-rules.yml`` usando apenas stdlib."""
     text = path.read_text(encoding="utf-8")
@@ -1617,6 +1793,14 @@ class IncidentResponseTabletopChaosTests(unittest.TestCase):
     def test_tabletop_ai_exfiltration_triggers_containment(self) -> None:
         """Cenário tabletop PB-IR-07 (Exfiltração DLP e Collection RAG) aciona contenção."""
         test_tabletop_ai_exfiltration_triggers_containment()
+
+    def test_pb_ir_07_ai_exfiltration_tenant_scope_enforces_l5_and_v1_h5_fail_closed(self) -> None:
+        """PB-IR-07 em escopo tenant impõe TRACE L5 + V1/H5 fail-closed (runtime e dry-run)."""
+        test_pb_ir_07_ai_exfiltration_tenant_scope_enforces_l5_and_v1_h5_fail_closed()
+
+    def test_ir_playbooks_pb_ir_07_enforces_absorbing_l5_invariant(self) -> None:
+        """Invariante de runbook: L5 é estado absorvente em ops/runbooks/ir-playbooks.md."""
+        test_ir_playbooks_pb_ir_07_enforces_absorbing_l5_invariant()
 
     def test_containment_ceiling_contract_aligned_with_ir_playbooks(self) -> None:
         """PLAYBOOK_CONTAINMENT_CEILING_SECONDS bate com ir-playbooks.md e preserva alias legado."""
