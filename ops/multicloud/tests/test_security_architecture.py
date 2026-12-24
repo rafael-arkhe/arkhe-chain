@@ -449,6 +449,117 @@ def test_stride_auditor_enforces_ring0_6_and_agentic_surfaces() -> None:
                 assert stride.main(["--root", str(repo)]) == 1
 
 
+def test_stride_anchors_cover_post_1954_cilium_s7_offline_verifier_and_quadratic_agi() -> None:
+    """Regressão fail-closed: garante âncoras pós-#1954 (Cilium unificado, Seam S7 SLA, verificador offline, corrigibilidade e quadratic-agi)."""
+    expected_local_by_doc: dict[str, tuple[str, ...]] = {
+        "docs/security/THREAT-MODEL-API-RAG-HTTP.md": (
+            "ops/multicloud/charts/arkhe-service/templates/cilium-network-policy.yaml",
+            "ops/multicloud/charts/arkhe-service/templates/service-mesh-mtls.yaml",
+            "scripts/verify_charge_receipt_v1_h5.py::verify_receipt_dict",
+            "cognition/arkhe-runtime/arkhe_runtime/self_modification.py::DefaultCorrigibilityPostEvaluator",
+        ),
+        "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md": (
+            "orchestration/arkhe-runtime/src/federation.rs::cascade_revoke_seam_s7_authorities",
+            "orchestration/arkhe-runtime/src/federation.rs::SeamS7RevocationSlaExceeded",
+        ),
+    }
+    for rel_doc, anchors in expected_local_by_doc.items():
+        registered = set(stride.REQUIRED_SURFACE_ANCHORS.get(rel_doc, ()))
+        missing = set(anchors) - registered
+        assert not missing, (
+            f"REQUIRED_SURFACE_ANCHORS[{rel_doc!r}] omitiu âncoras obrigatórias pós-#1954: {missing}"
+        )
+
+    expected_external_by_doc: dict[str, tuple[str, ...]] = {
+        "docs/security/THREAT-MODEL-API-RAG-HTTP.md": (
+            "quadratic-agi/packages/agi-core/src/agi_core/copilot/propose.py::ActionGateCopilotClient",
+            "quadratic-agi/packages/agi-core/src/agi_core/copilot/effect_ledger.py::SqliteProposalEffectLedger",
+        ),
+        "docs/security/THREAT-MODEL-P2P-ONCHAIN-SIGNER.md": (
+            "quadratic-agi/packages/arkhe-juno-relayer/src/arkhe_juno_relayer/juno_skill_mcp.py::HttpMcpTransport",
+            "quadratic-agi/packages/arkhe-juno-relayer/src/arkhe_juno_relayer/uni7_client.py::UrllibUni7HttpTransport",
+        ),
+    }
+    for rel_doc, anchors in expected_external_by_doc.items():
+        registered = set(stride.REQUIRED_EXTERNAL_SURFACE_ANCHORS.get(rel_doc, ()))
+        missing = set(anchors) - registered
+        assert not missing, (
+            f"REQUIRED_EXTERNAL_SURFACE_ANCHORS[{rel_doc!r}] omitiu âncoras cross-repo obrigatórias: {missing}"
+        )
+
+    # 1. Repositório real deve passar integralmente na auditoria STRIDE.
+    real_findings = stride.audit_stride_threat_models(ROOT)
+    assert real_findings == [], (
+        f"Auditoria STRIDE no repositório real falhou para âncoras pós-#1954: {real_findings}"
+    )
+
+    # 2. Teste negativo fail-closed: remover ou mutar cada nova âncora local deve falhar a auditoria.
+    for rel_doc, anchors in expected_local_by_doc.items():
+        for anchor in anchors:
+            with tempfile.TemporaryDirectory() as tmp:
+                repo = _stage_real_repo_copy(Path(tmp))
+                target_doc = repo / rel_doc
+                text = target_doc.read_text(encoding="utf-8")
+                match = stride.STRIDE_FENCE_RE.search(text)
+                assert match is not None
+                payload = json.loads(match.group(1))
+                for threat in payload["threats"]:
+                    refs = threat.get("mitigation_ref")
+                    if isinstance(refs, list):
+                        remaining = [r for r in refs if r != anchor]
+                        threat["mitigation_ref"] = (
+                            remaining
+                            if remaining
+                            else ["ops/multicloud/scripts/check_stride_threat_models.py"]
+                        )
+                    elif refs == anchor:
+                        threat["mitigation_ref"] = [
+                            "ops/multicloud/scripts/check_stride_threat_models.py"
+                        ]
+                target_doc.write_text(
+                    text[: match.start(1)]
+                    + json.dumps(payload, ensure_ascii=False, indent=2)
+                    + text[match.end(1) :],
+                    encoding="utf-8",
+                )
+
+                findings = stride.audit_stride_threat_models(repo)
+                codes = {f.code for f in findings}
+                assert stride.STRIDE_REQUIRED_SURFACE_MISSING in codes, (
+                    f"Remover `{anchor}` de `{rel_doc}` deveria emitir "
+                    f"{stride.STRIDE_REQUIRED_SURFACE_MISSING}, obtido: {findings}"
+                )
+                assert stride.main(["--root", str(repo)]) == 1
+
+    # 3. Teste negativo fail-closed: remover cada nova âncora externa de `quadratic-agi` deve falhar.
+    for rel_doc, anchors in expected_external_by_doc.items():
+        for anchor in anchors:
+            with tempfile.TemporaryDirectory() as tmp:
+                repo = _stage_real_repo_copy(Path(tmp))
+                target_doc = repo / rel_doc
+                text = target_doc.read_text(encoding="utf-8")
+                match = stride.STRIDE_FENCE_RE.search(text)
+                assert match is not None
+                payload = json.loads(match.group(1))
+                payload["external_refs"] = [
+                    r for r in payload.get("external_refs", []) if r != anchor
+                ]
+                target_doc.write_text(
+                    text[: match.start(1)]
+                    + json.dumps(payload, ensure_ascii=False, indent=2)
+                    + text[match.end(1) :],
+                    encoding="utf-8",
+                )
+
+                findings = stride.audit_stride_threat_models(repo)
+                codes = {f.code for f in findings}
+                assert stride.STRIDE_REQUIRED_EXTERNAL_SURFACE_MISSING in codes, (
+                    f"Remover `{anchor}` de `external_refs` em `{rel_doc}` deveria emitir "
+                    f"{stride.STRIDE_REQUIRED_EXTERNAL_SURFACE_MISSING}, obtido: {findings}"
+                )
+                assert stride.main(["--root", str(repo)]) == 1
+
+
 def test_pr_template_and_matrix_link_ir_playbooks() -> None:
     """Garante que PULL_REQUEST_TEMPLATE.md e ZERO-TRUST-PKI-PQC-MATRIX.md apontam IR para ir-playbooks.md."""
     pr_tpl_text = (ROOT / soc.PR_TEMPLATE_REL_PATH).read_text(encoding="utf-8")
@@ -631,6 +742,11 @@ class SecurityArchitectureTests(unittest.TestCase):
 
     def test_stride_auditor_enforces_ring0_6_and_agentic_surfaces(self) -> None:
         test_stride_auditor_enforces_ring0_6_and_agentic_surfaces()
+
+    def test_stride_anchors_cover_post_1954_cilium_s7_offline_verifier_and_quadratic_agi(
+        self,
+    ) -> None:
+        test_stride_anchors_cover_post_1954_cilium_s7_offline_verifier_and_quadratic_agi()
 
     def test_missing_mitigation_or_verification_path_fails_audit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
