@@ -101,5 +101,5 @@ python3 arkhe_melodic_pipeline.py \
 
 ## 6. Credenciais e Configuração
 
-- **AcoustID**: Chave `pYONOrhqIC` configurada em `arkhe_config.json` e `.env.example`.
-- **ACRCloud**: OpenAPI JWT Bearer Token (Subject `368757`) configurado em `acrcloud/recognizer.py` e `arkhe_config.json`.
+- **AcoustID**: Configure a variável de ambiente `ACOUSTID_API_KEY` (placeholder `MY_ACOUSTID_API_KEY` em `arkhe_config.json` e `.env.example`).
+- **ACRCloud**: Configure `ACRCLOUD_TOKEN` (placeholder `MY_ACRCLOUD_TOKEN`) ou `ACRCLOUD_ACCESS_KEY`/`ACRCLOUD_ACCESS_SECRET` em variáveis de ambiente ou `arkhe_config.json`.

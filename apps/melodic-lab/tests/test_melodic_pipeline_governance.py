@@ -214,8 +214,12 @@ def test_no_committed_secrets_in_melodic_lab_artifacts() -> None:
     for artifact in artifacts:
         content = artifact.read_text(encoding="utf-8")
         assert not jwt_pattern.search(content), f"JWT literal encontrado em {artifact.name}"
-        assert leaked_acoustid not in content, f"Chave AcoustID literal encontrada em {artifact.name}"
-        assert leaked_acr_sub not in content, f"Subject ACRCloud literal encontrado em {artifact.name}"
+        assert leaked_acoustid not in content, (
+            f"Chave AcoustID literal encontrada em {artifact.name}"
+        )
+        assert leaked_acr_sub not in content, (
+            f"Subject ACRCloud literal encontrado em {artifact.name}"
+        )
 
     config = json.loads((MELODIC_LAB_DIR / "arkhe_config.json").read_text(encoding="utf-8"))
     assert config.get("acoustid_api_key") in ("", "MY_ACOUSTID_API_KEY")
@@ -414,4 +418,3 @@ def test_acrcloud_recognizer_blocks_ssrf_redirects_and_oversized_response(
     )
     oversize_fb = pipeline.acrcloud_identify(sample_wav, cache=None)
     assert oversize_fb.status == "error"
-

@@ -52,9 +52,62 @@ except ImportError:
     musicbrainzngs = None
 
 try:
-    from acrcloud.recognizer import ACRCloudRecognizer
+    from acrcloud.recognizer import (
+        MAX_ACRCLOUD_RESPONSE_BYTES,
+        ACRCloudRecognizer,
+        _validate_acrcloud_host,
+    )
 except ImportError:
     ACRCloudRecognizer = None
+    MAX_ACRCLOUD_RESPONSE_BYTES = 2 * 1024 * 1024
+
+    def _validate_acrcloud_host(host: str) -> str:
+        import ipaddress
+        import urllib.parse
+
+        if not isinstance(host, str):
+            raise ValueError("Host ACRCloud inválido: esperado texto")
+        raw = host.strip()
+        if not raw or any(ch.isspace() or ord(ch) < 0x20 for ch in raw):
+            raise ValueError("Host ACRCloud inválido: vazio ou contém caracteres de controle")
+        candidate = raw if "://" in raw else f"https://{raw}"
+        parsed = urllib.parse.urlsplit(candidate)
+        if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+            raise ValueError("Host ACRCloud inválido: credenciais embutidas bloqueadas")
+        if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+            raise ValueError("Host ACRCloud inválido: path, query ou fragmento não permitidos")
+        hostname = (parsed.hostname or "").strip().lower()
+        if not hostname or "%" in hostname:
+            raise ValueError("Host ACRCloud inválido: hostname ausente")
+        _ = parsed.port
+        is_loopback = hostname == "localhost"
+        if not is_loopback:
+            try:
+                ip = ipaddress.ip_address(hostname)
+            except ValueError:
+                if (
+                    ".." in hostname
+                    or hostname.endswith(".local")
+                    or hostname.endswith(".internal")
+                ):
+                    raise ValueError(f"Host ACRCloud bloqueado: {hostname}")
+            else:
+                mapped = getattr(ip, "ipv4_mapped", None)
+                effective_ip = mapped if mapped is not None else ip
+                is_loopback = effective_ip.is_loopback
+                if not is_loopback and (
+                    effective_ip.is_link_local
+                    or effective_ip.is_private
+                    or effective_ip.is_unspecified
+                    or effective_ip.is_multicast
+                    or effective_ip.is_reserved
+                ):
+                    raise ValueError(f"IP bloqueado por política anti-SSRF: {effective_ip}")
+        scheme = parsed.scheme.lower()
+        if scheme != "https" and not (scheme == "http" and is_loopback):
+            raise ValueError(f"Esquema '{scheme}' bloqueado para host ACRCloud")
+        return f"{scheme}://{parsed.netloc}"
+
 
 try:
     from clapback_embed import PIPELINE_VERSION as CLAP_PIPELINE_VERSION
@@ -549,6 +602,47 @@ def acrcloud_identify(
             log.warning("ACRCloudRecognizer falhou: %s", e)
             return ACRCloudResult(status="error", error=str(e))
 
+    def _post_acrcloud_json(
+        *,
+        headers: dict[str, str] | None = None,
+        files: list | None = None,
+        data: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        base_url = _validate_acrcloud_host(CONFIG["acrcloud_host"])
+        resp = LIMITER.retry(
+            lambda: requests.post(
+                f"{base_url}/v1/identify",
+                headers=headers,
+                files=files,
+                data=data,
+                timeout=CONFIG["http_timeout"],
+                allow_redirects=False,
+                stream=True,
+            ),
+            "acrcloud",
+        )
+        try:
+            status_code = getattr(resp, "status_code", 200)
+            if 300 <= status_code < 400:
+                raise ValueError(
+                    f"Redirecionamento HTTP {status_code} bloqueado por política anti-SSRF"
+                )
+            chunks: list[bytes] = []
+            total = 0
+            for chunk in resp.iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > MAX_ACRCLOUD_RESPONSE_BYTES:
+                    raise ValueError(
+                        f"Resposta ACRCloud excedeu o limite de {MAX_ACRCLOUD_RESPONSE_BYTES} bytes"
+                    )
+                chunks.append(chunk)
+            return json.loads(b"".join(chunks).decode("utf-8"))
+        finally:
+            if hasattr(resp, "close"):
+                resp.close()
+
     # Autenticação via OpenAPI Bearer Token (JWT) quando SDK não está disponível
     if CONFIG.get("acrcloud_token") and not CONFIG.get("acrcloud_access_key"):
         if requests is None:
@@ -558,16 +652,7 @@ def acrcloud_identify(
                 sample = f.read(1_000_000)
             headers = {"Authorization": f"Bearer {CONFIG['acrcloud_token']}"}
             files = [("sample", (audio_path.name, sample, "audio/wav"))]
-            resp = LIMITER.retry(
-                lambda: requests.post(
-                    f"https://{CONFIG['acrcloud_host']}/v1/identify",
-                    headers=headers,
-                    files=files,
-                    timeout=CONFIG["http_timeout"],
-                ),
-                "acrcloud",
-            )
-            result = resp.json()
+            result = _post_acrcloud_json(headers=headers, files=files)
             status = result.get("status", {})
             if status.get("code", -1) != 0:
                 return ACRCloudResult(
@@ -633,16 +718,7 @@ def acrcloud_identify(
     }
 
     try:
-        resp = LIMITER.retry(
-            lambda: requests.post(
-                f"https://{CONFIG['acrcloud_host']}{http_uri}",
-                files=files,
-                data=data,
-                timeout=CONFIG["http_timeout"],
-            ),
-            "acrcloud",
-        )
-        result = resp.json()
+        result = _post_acrcloud_json(files=files, data=data)
     except Exception as e:
         return ACRCloudResult(status="error", error=str(e))
 
