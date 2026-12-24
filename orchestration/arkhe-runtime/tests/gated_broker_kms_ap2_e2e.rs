@@ -218,7 +218,7 @@ async fn host_payment_executor_signs_receipt_via_kms_hsm_signer() {
     );
     let executor = HostPaymentExecutor::new_with_client_and_signer(
         HostPaymentChannelConfig { channels },
-        signer,
+        signer.clone(),
         reqwest::Client::new(),
         true,
     )
@@ -266,6 +266,126 @@ async fn host_payment_executor_signs_receipt_via_kms_hsm_signer() {
         .unwrap()
         .verify_strict(&commit_digest.0, &sig)
         .expect("KMS receipt signature must verify strictly");
+
+    // Fail-closed URL validation: reject SSRF metadata/link-local, userinfo, and loopback HTTP when disallowed.
+    let mk_channel_cfg = |url: &str| {
+        let mut chs = BTreeMap::new();
+        chs.insert(
+            "pix".into(),
+            HostPaymentChannel {
+                channel_id: "ch-pix-1".into(),
+                settlement_rail: url.into(),
+                credential_secret: "host-only-secret-0123456789".into(),
+                allowed_currencies: vec!["BRL".into()],
+                max_amount_minor: 100_000,
+            },
+        );
+        HostPaymentChannelConfig { channels: chs }
+    };
+    for forbidden_url in [
+        "https://169.254.169.254/latest/meta-data/",
+        "https://user:pass@rail.example/settle",
+        "http://127.0.0.1:9999/settle",
+    ] {
+        assert!(
+            HostPaymentExecutor::new_with_signer(mk_channel_cfg(forbidden_url), signer.clone())
+                .is_err(),
+            "HostPaymentExecutor::new_with_signer must reject {forbidden_url}"
+        );
+    }
+
+    // Fail-closed HTTP 302 redirect blocking (no Authorization leak) and >2 MiB response body rejection.
+    let redirect_hits = Arc::new(AtomicUsize::new(0));
+    let redirect_leaked_auth = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hits_clone = Arc::clone(&redirect_hits);
+    let leaked_clone = Arc::clone(&redirect_leaked_auth);
+    let hostile_app = Router::new()
+        .route(
+            "/redirect-302",
+            post(|| async {
+                (
+                    StatusCode::FOUND,
+                    [(axum::http::header::LOCATION, "/redirect-target")],
+                    "redirecting",
+                )
+            }),
+        )
+        .route(
+            "/redirect-target",
+            axum::routing::any(move |headers: axum::http::HeaderMap| {
+                let hits = Arc::clone(&hits_clone);
+                let leaked = Arc::clone(&leaked_clone);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    if headers.contains_key(axum::http::header::AUTHORIZATION) {
+                        leaked.store(true, Ordering::SeqCst);
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({ "rail_receipt_id": "leaked-rcpt", "status": "settled" })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/oversized",
+            post(|| async {
+                let pad = "a".repeat(arkhe_runtime::portable_wer::MAX_HTTP_RESPONSE_BYTES + 1024);
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "rail_receipt_id": "rail-oversized",
+                        "status": pad
+                    })),
+                )
+            }),
+        );
+    let hostile_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hostile_addr = hostile_listener.local_addr().unwrap();
+    let hostile_task = tokio::spawn(async move {
+        let _ = axum::serve(hostile_listener, hostile_app).await;
+    });
+
+    let redirect_exec = HostPaymentExecutor::new_with_signer_and_loopback(
+        mk_channel_cfg(&format!("http://{hostile_addr}/redirect-302")),
+        signer.clone(),
+        true,
+    )
+    .expect("loopback redirect test rail should construct");
+    let redirect_err = redirect_exec
+        .execute_payment_async(&intent, &execution)
+        .await
+        .expect_err("HTTP 302 redirect must be rejected fail-closed");
+    assert!(
+        redirect_err.contains("302"),
+        "expected HTTP 302 rejection error, got: {redirect_err}"
+    );
+    assert_eq!(
+        redirect_hits.load(Ordering::SeqCst),
+        0,
+        "redirect target must never be contacted"
+    );
+    assert!(
+        !redirect_leaked_auth.load(Ordering::SeqCst),
+        "Authorization header must never leak across HTTP 302 redirect"
+    );
+
+    let oversized_exec = HostPaymentExecutor::new_with_signer_and_loopback(
+        mk_channel_cfg(&format!("http://{hostile_addr}/oversized")),
+        signer,
+        true,
+    )
+    .expect("loopback oversized test rail should construct");
+    let oversized_err = oversized_exec
+        .execute_payment_async(&intent, &execution)
+        .await
+        .expect_err("response body > 2 MiB must be rejected");
+    assert!(
+        oversized_err.contains("maximum size limit"),
+        "expected bounded-body size limit error, got: {oversized_err}"
+    );
+
+    hostile_task.abort();
 }
 
 #[tokio::test]

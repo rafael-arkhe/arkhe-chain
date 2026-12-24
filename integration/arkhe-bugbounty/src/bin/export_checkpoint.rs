@@ -1,13 +1,16 @@
 //! Export a persisted tenant snapshot and MMR proof for offline anchoring.
 use arkhe_core::{canonical::encode_value, Digest32};
-use arkhe_verify_core::mmr::{
-    build_append_root_and_proof_from_peaks,
-    profile::{mmr_size, PROFILE_DIGEST_HEX},
-};
+use arkhe_verify_core::mmr::{build_append_root_and_proof_from_peaks, profile::PROFILE_DIGEST_HEX};
 use arkhe_wormgraph::regenerate::{advance_peaks, DEFAULT_STREAM_ID};
 use sqlx::Row;
 
 const MAX_LEGACY_CATCHUP_LEAVES: i64 = 1_000_000;
+
+fn mmr_size(leaf_count: u64) -> u64 {
+    leaf_count
+        .saturating_mul(2)
+        .saturating_sub(leaf_count.count_ones() as u64)
+}
 
 fn parse_peaks(raw: &[Vec<u8>]) -> Result<Vec<[u8; 32]>, Box<dyn std::error::Error>> {
     raw.iter()

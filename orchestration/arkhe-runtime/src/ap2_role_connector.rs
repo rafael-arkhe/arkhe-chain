@@ -19,6 +19,10 @@ use arkhe_core::{
     Digest32,
 };
 use arkhe_runtime_client::{
+    http_egress::{
+        build_hardened_http_client, read_http_body_bounded, validate_service_url,
+        MAX_HTTP_RESPONSE_BYTES,
+    },
     sign_delegated_runtime_token, DelegatedRuntimeTokenClaims, RUNTIME_TOKEN_AUDIENCE,
 };
 use arkhe_verify_core::{hash::sha256, payment};
@@ -1271,7 +1275,7 @@ pub struct HttpAp2RoleConnector {
 impl HttpAp2RoleConnector {
     pub fn new(base_url: impl Into<String>, delegation_key: Vec<u8>) -> Result<Self, String> {
         let base_url = base_url.into().trim().trim_end_matches('/').to_owned();
-        arkhe_runtime_client::http_egress::validate_service_url(&base_url)
+        validate_service_url(&base_url)
             .map_err(|e| format!("AP2 role connector base_url inválido: {e}"))?;
         if delegation_key.is_empty() || delegation_key.iter().all(|b| b.is_ascii_whitespace()) {
             return Err(
@@ -1279,7 +1283,7 @@ impl HttpAp2RoleConnector {
                     .into(),
             );
         }
-        let client = arkhe_runtime_client::http_egress::build_hardened_http_client(
+        let client = build_hardened_http_client(
             Some(std::time::Duration::from_secs(10)),
             "AP2 role connector",
         )?;
@@ -1348,26 +1352,15 @@ impl HttpAp2RoleConnector {
             .await
             .map_err(|e| format!("AP2 role service challenge request failed: {e}"))?;
         let status = resp.status();
+        let body_bytes =
+            read_http_body_bounded(resp, MAX_HTTP_RESPONSE_BYTES, "AP2 role service").await?;
         if !status.is_success() {
-            let body = arkhe_runtime_client::http_egress::read_http_body_bounded(
-                resp,
-                arkhe_runtime_client::http_egress::MAX_HTTP_RESPONSE_BYTES,
-                "AP2 role service",
-            )
-            .await
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-            .unwrap_or_default();
+            let body = String::from_utf8_lossy(&body_bytes);
             return Err(format!(
                 "AP2 role service rejected challenge ({status}): {body}"
             ));
         }
-        let body = arkhe_runtime_client::http_egress::read_http_body_bounded(
-            resp,
-            arkhe_runtime_client::http_egress::MAX_HTTP_RESPONSE_BYTES,
-            "AP2 role service",
-        )
-        .await?;
-        serde_json::from_slice::<Ap2ChallengeResponse>(&body)
+        serde_json::from_slice::<Ap2ChallengeResponse>(&body_bytes)
             .map_err(|e| format!("invalid AP2 role challenge response: {e}"))
     }
 
@@ -1389,24 +1382,13 @@ impl HttpAp2RoleConnector {
             .await
             .map_err(|e| format!("AP2 role service request failed: {e}"))?;
         let status = resp.status();
+        let body_bytes =
+            read_http_body_bounded(resp, MAX_HTTP_RESPONSE_BYTES, "AP2 role service").await?;
         if !status.is_success() {
-            let body = arkhe_runtime_client::http_egress::read_http_body_bounded(
-                resp,
-                arkhe_runtime_client::http_egress::MAX_HTTP_RESPONSE_BYTES,
-                "AP2 role service",
-            )
-            .await
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-            .unwrap_or_default();
+            let body = String::from_utf8_lossy(&body_bytes);
             return Err(format!("AP2 role service rejected ({status}): {body}"));
         }
-        let body = arkhe_runtime_client::http_egress::read_http_body_bounded(
-            resp,
-            arkhe_runtime_client::http_egress::MAX_HTTP_RESPONSE_BYTES,
-            "AP2 role service",
-        )
-        .await?;
-        serde_json::from_slice::<Ap2AttestResponse>(&body)
+        serde_json::from_slice::<Ap2AttestResponse>(&body_bytes)
             .map_err(|e| format!("invalid AP2 role attestation response: {e}"))
     }
 }

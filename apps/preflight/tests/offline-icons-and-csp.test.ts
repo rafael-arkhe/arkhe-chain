@@ -183,6 +183,172 @@ test('security-headers.ts emite Content-Security-Policy-Report-Only com Trusted 
     !trustedTypes.includes("'trusted-types-eval'") && !trustedTypes.includes('trusted-types-eval'),
     'trusted-types não pode conter trusted-types-eval',
   );
+  assert.deepEqual(
+    directives.get('report-uri'),
+    ['/api/csp-report'],
+    'Content-Security-Policy-Report-Only deve declarar report-uri /api/csp-report',
+  );
+  assert.deepEqual(
+    directives.get('report-to'),
+    ['csp-endpoint'],
+    'Content-Security-Policy-Report-Only deve declarar report-to csp-endpoint',
+  );
+  assert.equal(
+    headers.get('reporting-endpoints'),
+    'csp-endpoint="/api/csp-report"',
+    'Cabeçalho Reporting-Endpoints obrigatório apontando para /api/csp-report',
+  );
+});
+
+test('POST /api/csp-report retorna 204, deduplica em 10min e rejeita payload > 64KiB', async () => {
+  const serverTs = readFileSync(join(srcRoot, 'server.ts'), 'utf-8');
+  assert.match(
+    serverTs,
+    /['"]\/api\/csp-report['"]/,
+    'server.ts deve registrar /api/csp-report no conjunto de rotas de createPrometheusMetrics',
+  );
+  assert.match(
+    serverTs,
+    /app\.post\(\s*(?:REPORT_URI|['"]\/api\/csp-report['"])\s*,\s*createCspReportHandler\(\s*\{\s*appScope:\s*['"]preflight['"]\s*\}\s*\)\s*\)/,
+    'server.ts deve montar POST /api/csp-report com createCspReportHandler({ appScope: "preflight" })',
+  );
+  const cspPostIdx = serverTs.indexOf('createCspReportHandler');
+  const expressJsonIdx = serverTs.indexOf('express.json(');
+  assert.ok(
+    cspPostIdx !== -1 && expressJsonIdx !== -1 && cspPostIdx < expressJsonIdx,
+    'POST /api/csp-report deve ser registrado antes de express.json para enforçar o teto de 64 KiB',
+  );
+
+  const {default: express} = await import('express');
+  const {
+    DEDUP_WINDOW_MS,
+    MAX_CSP_REPORT_BYTES,
+    REPORT_URI,
+    createCspReportHandler,
+  } = await import('@arkhe/offline-web-policy');
+  const {securityHeadersMiddleware} = await import('../src/security-headers.ts');
+  const {createPrometheusMetrics} = await import('../src/metrics.ts');
+
+  let currentTime = 1_700_000_000_000;
+  const recorded: Array<{appScope: string; category: string; fingerprint: string}> = [];
+  const metrics = createPrometheusMetrics('arkhe-preflight', new Set(['/metrics', '/api/csp-report']));
+  const app = express();
+  app.use(securityHeadersMiddleware);
+  app.use(metrics.middleware);
+  app.get('/metrics', metrics.handler);
+  app.post(
+    REPORT_URI,
+    createCspReportHandler({
+      appScope: 'preflight',
+      now: () => currentTime,
+      onReport: (record) => recorded.push(record),
+    }),
+  );
+  app.use(express.json({limit: '25mb'}));
+
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolveListen) => server.once('listening', resolveListen));
+  const port = (server.address() as {port: number}).port;
+  const endpoint = `http://127.0.0.1:${port}${REPORT_URI}`;
+
+  try {
+    const reportBody = JSON.stringify({
+      'csp-report': {
+        'document-uri': 'http://127.0.0.1:3000/',
+        'violated-directive': "require-trusted-types-for 'script'",
+        'blocked-uri': 'trusted-types-sink',
+        'script-sample': 'el.innerHTML = payload',
+      },
+    });
+
+    const firstRes = await fetch(endpoint, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/csp-report'},
+      body: reportBody,
+    });
+    assert.equal(firstRes.status, 204);
+    assert.equal(
+      firstRes.headers.get('reporting-endpoints'),
+      'csp-endpoint="/api/csp-report"',
+    );
+    assert.equal(recorded.length, 1);
+    assert.equal(recorded[0].appScope, 'preflight');
+    assert.equal(recorded[0].category, 'legitimate');
+
+    // Repetição dentro de 10 minutos: 204 fire-and-forget, deduplicado
+    currentTime += DEDUP_WINDOW_MS - 1;
+    const dedupRes = await fetch(endpoint, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/csp-report'},
+      body: reportBody,
+    });
+    assert.equal(dedupRes.status, 204);
+    assert.equal(recorded.length, 1);
+
+    // Após 10 minutos: aceita novamente via application/json
+    currentTime += 1;
+    const afterWindowRes = await fetch(endpoint, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: reportBody,
+    });
+    assert.equal(afterWindowRes.status, 204);
+    assert.equal(recorded.length, 2);
+
+    // Reporting API v1 (application/reports+json) com ruído de extensão
+    const reportingApiRes = await fetch(endpoint, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/reports+json'},
+      body: JSON.stringify([
+        {
+          type: 'csp-violation',
+          url: 'http://127.0.0.1:3000/',
+          body: {
+            documentURL: 'http://127.0.0.1:3000/',
+            effectiveDirective: 'trusted-types',
+            blockedURL: 'chrome-extension://ext-id/content.js',
+            sample: 'ext-hook',
+          },
+        },
+      ]),
+    });
+    assert.equal(reportingApiRes.status, 204);
+    assert.equal(recorded.length, 3);
+    assert.equal(recorded[2].category, 'extension');
+
+    // Payload > 64 KiB -> 413 e nenhuma persistência
+    const oversizedPayload = JSON.stringify({
+      'csp-report': {
+        'document-uri': 'http://127.0.0.1:3000/',
+        'violated-directive': 'require-trusted-types-for',
+        'script-sample': 'x'.repeat(MAX_CSP_REPORT_BYTES + 64),
+      },
+    });
+    const oversizedRes = await fetch(endpoint, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/csp-report'},
+      body: oversizedPayload,
+    });
+    assert.equal(oversizedRes.status, 413);
+    assert.equal(recorded.length, 3);
+
+    // JSON malformado -> fail-closed sem crash nem persistência espúria
+    const malformedRes = await fetch(endpoint, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/csp-report'},
+      body: '{invalid-json',
+    });
+    assert.equal(malformedRes.status, 400);
+    assert.equal(recorded.length, 3);
+
+    const metricsRes = await fetch(`http://127.0.0.1:${port}/metrics`);
+    const metricsText = await metricsRes.text();
+    assert.match(metricsText, /path="\/api\/csp-report",status="204"/);
+    assert.match(metricsText, /path="\/api\/csp-report",status="413"/);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+  }
 });
 
 test('Web Workers em Preflight encapsulam URL com política TrustedScriptURL arkhe-worker (sem new Worker(new URL(...)) direto)', () => {
