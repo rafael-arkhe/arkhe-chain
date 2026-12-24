@@ -54,6 +54,49 @@ TOPOLOGY_CANDIDATE_SPEC_DOMAIN = b"ARKHE:DIM_E:TOPOLOGY_CANDIDATE_SPEC:v1\x00"
 TOPOLOGY_SHADOW_VERDICT_DOMAIN = b"ARKHE:DIM_E:TOPOLOGY_SHADOW_VERDICT:v1\x00"
 TOPOLOGY_SHADOW_ENVELOPE_DOMAIN = b"ARKHE:DIM_E:TOPOLOGY_SHADOW_ENVELOPE:v1\x00"
 COORDINATION_ABLATION_D09_DOMAIN = b"ARKHE:AACA:D09_C01:COORDINATION_ABLATION:v1\x00"
+LANGUAGE_SUBSTRATE_CARD_DOMAIN = b"ARKHE:AACA:PX_C_001:LANGUAGE_SUBSTRATE_CARD:v1\x00"
+PX_C_ABI_ATTESTATION_DOMAIN = b"ARKHE:AACA:PX_C_001:BOUNDARY_ATTESTATION:v1\x00"
+PX_INTEROP_ID = "PX-INTEROP-001"
+PX_C_SUBSTRATE_ID = "PX-C-001"
+PX_C_ABI_CONTRACT_VERSION = "arkhe.px.c.abi.v1"
+PX_C_ABI_MAGIC = b"APX1"
+PX_C_ABI_WIRE_VERSION = 1
+PX_C_ABI_REQ_HEADER_BYTES = 16
+PX_C_ABI_REQ_METRICS_BYTES = 44
+PX_C_ABI_RESP_HEADER_BYTES = 20
+PX_C_ABI_MIN_EXECUTION_ID_LEN = 1
+PX_C_ABI_MAX_EXECUTION_ID_LEN = 64
+PX_C_EPISTEMIC_ROLE = "substrate_airlock_only"
+PX_C_REQUIRED_SANITIZERS: tuple[str, ...] = ("address", "undefined")
+PX_C_STATUS_OK = 0
+PX_C_ERR_NULL_POINTER = 1
+PX_C_ERR_TRUNCATED_PAYLOAD = 2
+PX_C_ERR_INVALID_MAGIC = 3
+PX_C_ERR_INVALID_ABI_VERSION = 4
+PX_C_ERR_INVALID_RESERVED = 5
+PX_C_ERR_LENGTH_MISMATCH = 6
+PX_C_ERR_INVALID_EXECUTION_ID = 7
+PX_C_ERR_FIELD_OUT_OF_RANGE = 8
+PX_C_ERR_BUDGET_INVARIANT = 9
+PX_C_ERR_OUTPUT_TOO_SMALL = 10
+PX_C_STATUS_NAMES: dict[int, str] = {
+    PX_C_STATUS_OK: "PX_C_STATUS_OK",
+    PX_C_ERR_NULL_POINTER: "PX_C_ERR_NULL_POINTER",
+    PX_C_ERR_TRUNCATED_PAYLOAD: "PX_C_ERR_TRUNCATED_PAYLOAD",
+    PX_C_ERR_INVALID_MAGIC: "PX_C_ERR_INVALID_MAGIC",
+    PX_C_ERR_INVALID_ABI_VERSION: "PX_C_ERR_INVALID_ABI_VERSION",
+    PX_C_ERR_INVALID_RESERVED: "PX_C_ERR_INVALID_RESERVED",
+    PX_C_ERR_LENGTH_MISMATCH: "PX_C_ERR_LENGTH_MISMATCH",
+    PX_C_ERR_INVALID_EXECUTION_ID: "PX_C_ERR_INVALID_EXECUTION_ID",
+    PX_C_ERR_FIELD_OUT_OF_RANGE: "PX_C_ERR_FIELD_OUT_OF_RANGE",
+    PX_C_ERR_BUDGET_INVARIANT: "PX_C_ERR_BUDGET_INVARIANT",
+    PX_C_ERR_OUTPUT_TOO_SMALL: "PX_C_ERR_OUTPUT_TOO_SMALL",
+}
+PX_C_CONDITION_CODES: dict[str, int] = {
+    "individual": 1,
+    "collective": 2,
+    "collective_degraded": 3,
+}
 D09_C01_EXPERIMENT_ID = "AACA-D09-EXP-001"
 D09_C01_CLAIM_ID = "D09-C01"
 D09_C01_MANIFEST_SCHEMA_VERSION = "arkhe.aaca.d09-c01.coordination-ablation.v1"
@@ -694,6 +737,166 @@ class CoordinationAblationSeedResult:
 
 
 @dataclass(frozen=True)
+class LanguageSubstrateCard:
+    """Cartão de proveniência verificável de substrato nativo (`PX-I04` / `PX-C-001`).
+
+    Separação epistêmica obrigatória (`Competência != Substrato != Evidência`):
+    registra compilador real, flags de compilação (incluindo ASan/UBSan), versão
+    do contrato ABI, caminho do alvo e digest SHA-256 real do binário compilado.
+    """
+
+    interop_id: str
+    substrate_id: str
+    language: str
+    abi_contract_version: str
+    compiler_name: str
+    compiler_version: str
+    compile_flags: tuple[str, ...]
+    sanitizers_enabled: tuple[str, ...]
+    target_path: str
+    binary_sha256: str
+    source_header_sha256: str
+    source_impl_sha256: str
+    epistemic_role: str = PX_C_EPISTEMIC_ROLE
+    canonicalization: str = SOCIAL_SCALE_DIGEST_CANONICALIZATION
+    card_digest_sha256: str = ""
+
+    def canonical_payload(self) -> dict[str, Any]:
+        return {
+            "abi_contract_version": self.abi_contract_version,
+            "binary_sha256": self.binary_sha256,
+            "canonicalization": self.canonicalization,
+            "compile_flags": list(self.compile_flags),
+            "compiler_name": self.compiler_name,
+            "compiler_version": self.compiler_version,
+            "epistemic_role": self.epistemic_role,
+            "interop_id": self.interop_id,
+            "language": self.language,
+            "sanitizers_enabled": list(self.sanitizers_enabled),
+            "source_header_sha256": self.source_header_sha256,
+            "source_impl_sha256": self.source_impl_sha256,
+            "substrate_id": self.substrate_id,
+            "target_path": self.target_path,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = self.canonical_payload()
+        payload["card_digest_sha256"] = self.card_digest_sha256
+        return payload
+
+    @staticmethod
+    def compute_digest(payload: dict[str, Any]) -> str:
+        canonical = jcs_canonical_bytes(payload)
+        return hashlib.sha256(LANGUAGE_SUBSTRATE_CARD_DOMAIN + canonical).hexdigest()
+
+    def recompute_digest(self) -> str:
+        return self.compute_digest(self.canonical_payload())
+
+
+@dataclass(frozen=True)
+class PxCAbiBoundaryRequest:
+    """Requisição tipada para travessia da fronteira Runtime Python <-> C ABI (`PX-I03`)."""
+
+    execution_id: str
+    condition: CoordinationConditionKind
+    seed: int
+    budget_b: int
+    budget_allocated: int
+    budget_spent: int
+    coordination_calls: int
+    execution_calls: int
+    score_bps: int
+    messages_attempted: int
+    messages_delivered: int
+    messages_dropped: int
+    delivery_rate_bps: int
+
+
+@dataclass(frozen=True)
+class PxCAbiBoundaryResult:
+    """Resposta verificada do airlock C ABI com preservação explícita de `execution_id` (`PX-I03`)."""
+
+    request_execution_id: str
+    response_execution_id: str
+    execution_id_preserved: bool
+    abi_wire_version: int
+    status_code: int
+    status_name: str
+    boundary_tag_hex: str
+    condition: CoordinationConditionKind
+    seed: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "abi_wire_version": self.abi_wire_version,
+            "boundary_tag_hex": self.boundary_tag_hex,
+            "condition": self.condition,
+            "execution_id_preserved": bool(self.execution_id_preserved),
+            "request_execution_id": self.request_execution_id,
+            "response_execution_id": self.response_execution_id,
+            "seed": self.seed,
+            "status_code": self.status_code,
+            "status_name": self.status_name,
+        }
+
+
+@dataclass(frozen=True)
+class PxCAbiBoundaryAttestation:
+    """Atestação canônica da travessia C ABI acoplada ao experimento D09-C01."""
+
+    interop_id: str
+    substrate_id: str
+    substrate_card: LanguageSubstrateCard
+    verified_envelopes: tuple[PxCAbiBoundaryResult, ...]
+    execution_ids_preserved: bool
+    malformed_probe_rejected: bool
+    abi_guard_selftest_passed: bool
+    epistemic_separation_preserved: Literal[True] = True
+    attestation_digest_sha256: str = ""
+
+    def canonical_payload(self) -> dict[str, Any]:
+        return {
+            "abi_guard_selftest_passed": bool(self.abi_guard_selftest_passed),
+            "epistemic_separation_preserved": bool(self.epistemic_separation_preserved),
+            "execution_ids_preserved": bool(self.execution_ids_preserved),
+            "interop_id": self.interop_id,
+            "malformed_probe_rejected": bool(self.malformed_probe_rejected),
+            "substrate_card": self.substrate_card.to_dict(),
+            "substrate_id": self.substrate_id,
+            "verified_envelopes": [env.to_dict() for env in self.verified_envelopes],
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = self.canonical_payload()
+        payload["attestation_digest_sha256"] = self.attestation_digest_sha256
+        return payload
+
+    @staticmethod
+    def compute_digest(payload: dict[str, Any]) -> str:
+        canonical = jcs_canonical_bytes(payload)
+        return hashlib.sha256(PX_C_ABI_ATTESTATION_DOMAIN + canonical).hexdigest()
+
+    def recompute_digest(self) -> str:
+        return self.compute_digest(self.canonical_payload())
+
+
+@runtime_checkable
+class PxCAbiAirlockProtocol(Protocol):
+    """Protocolo público da fronteira Runtime Python <-> C ABI (`PX-INTEROP-001` / `PX-C-001`)."""
+
+    @property
+    def substrate_card(self) -> LanguageSubstrateCard: ...
+
+    def verify_substrate_card(self) -> None: ...
+
+    def verify_d09_condition(self, request: PxCAbiBoundaryRequest) -> PxCAbiBoundaryResult: ...
+
+    def probe_malformed_rejection(self) -> bool: ...
+
+    def run_abi_guard_selftest(self) -> bool: ...
+
+
+@dataclass(frozen=True)
 class CoordinationAblationManifest:
     """Manifesto JSON canônico (`UTF-8->NFC->JCS-RFC8785`) do experimento D09-C01 (`AACA-D09-EXP-001`)."""
 
@@ -719,10 +922,11 @@ class CoordinationAblationManifest:
     conditions: dict[str, dict[str, Any]]
     seed_runs: tuple[CoordinationAblationSeedResult, ...]
     manifest_digest_sha256: str
+    px_c_abi_attestation: PxCAbiBoundaryAttestation | None = None
 
     def canonical_payload(self) -> dict[str, Any]:
         """Payload canônico determinístico sem o campo `manifest_digest_sha256`."""
-        return {
+        payload: dict[str, Any] = {
             "ablation_control_verified": bool(self.ablation_control_verified),
             "ablation_drop_rate_bps": self.ablation_drop_rate_bps,
             "ablation_mode": self.ablation_mode,
@@ -745,6 +949,9 @@ class CoordinationAblationManifest:
             "seed_runs": [run.to_dict() for run in self.seed_runs],
             "seeds": list(self.seeds),
         }
+        if self.px_c_abi_attestation is not None:
+            payload["px_c_abi_attestation"] = self.px_c_abi_attestation.to_dict()
+        return payload
 
     def to_dict(self) -> dict[str, Any]:
         payload = self.canonical_payload()
@@ -2510,7 +2717,34 @@ __all__ = [
     "DEFAULT_SCALE_AGENT_COUNTS",
     "DEFAULT_SCALE_SEEDS",
     "DEFAULT_SELECTION_SEEDS",
+    "LANGUAGE_SUBSTRATE_CARD_DOMAIN",
     "NETWORK_SCALE_BENCHMARK_DOMAIN",
+    "PX_C_ABI_ATTESTATION_DOMAIN",
+    "PX_C_ABI_CONTRACT_VERSION",
+    "PX_C_ABI_MAGIC",
+    "PX_C_ABI_MAX_EXECUTION_ID_LEN",
+    "PX_C_ABI_MIN_EXECUTION_ID_LEN",
+    "PX_C_ABI_REQ_HEADER_BYTES",
+    "PX_C_ABI_REQ_METRICS_BYTES",
+    "PX_C_ABI_RESP_HEADER_BYTES",
+    "PX_C_ABI_WIRE_VERSION",
+    "PX_C_CONDITION_CODES",
+    "PX_C_EPISTEMIC_ROLE",
+    "PX_C_ERR_BUDGET_INVARIANT",
+    "PX_C_ERR_FIELD_OUT_OF_RANGE",
+    "PX_C_ERR_INVALID_ABI_VERSION",
+    "PX_C_ERR_INVALID_EXECUTION_ID",
+    "PX_C_ERR_INVALID_MAGIC",
+    "PX_C_ERR_INVALID_RESERVED",
+    "PX_C_ERR_LENGTH_MISMATCH",
+    "PX_C_ERR_NULL_POINTER",
+    "PX_C_ERR_OUTPUT_TOO_SMALL",
+    "PX_C_ERR_TRUNCATED_PAYLOAD",
+    "PX_C_REQUIRED_SANITIZERS",
+    "PX_C_STATUS_NAMES",
+    "PX_C_STATUS_OK",
+    "PX_C_SUBSTRATE_ID",
+    "PX_INTEROP_ID",
     "SHADOW_SAFETY_INVARIANTS",
     "SOCIAL_SCALE_DIGEST_CANONICALIZATION",
     "SUPPORTED_ABLATION_MODES",
@@ -2531,11 +2765,16 @@ __all__ = [
     "CoordinationConditionMetrics",
     "CoordinationOutcomeClass",
     "DeterministicCoordinationChannelAblator",
+    "LanguageSubstrateCard",
     "NetworkScaleBenchmarkConfig",
     "NetworkScaleBenchmarkHarness",
     "NetworkScaleBenchmarkProtocol",
     "NetworkScaleBenchmarkResult",
     "NetworkScaleRunMetrics",
+    "PxCAbiAirlockProtocol",
+    "PxCAbiBoundaryAttestation",
+    "PxCAbiBoundaryRequest",
+    "PxCAbiBoundaryResult",
     "ShadowVerdictEvaluator",
     "TopologyCandidateSpec",
     "TopologyKind",
