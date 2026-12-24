@@ -56,6 +56,51 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 )
 
 from arkhe_runtime.agi_eval_protocol import BatteryVerdict, BudgetUsage, ProtocolVerdictStatus
+from arkhe_runtime.arch_expressivity_bench import (
+    ALLOWED_EXPRESSIVITY_CLASSES as ALLOWED_EXPRESSIVITY_CLASSES,
+)
+from arkhe_runtime.arch_expressivity_bench import (
+    ALLOWED_PERMUTATION_DECLARED_STATUSES as ALLOWED_PERMUTATION_DECLARED_STATUSES,
+)
+from arkhe_runtime.arch_expressivity_bench import (
+    EXPRESSIVITY_CLASS_HYBRID_EXPLICIT_STATE as EXPRESSIVITY_CLASS_HYBRID_EXPLICIT_STATE,
+)
+from arkhe_runtime.arch_expressivity_bench import (
+    EXPRESSIVITY_CLASS_NC1 as EXPRESSIVITY_CLASS_NC1,
+)
+from arkhe_runtime.arch_expressivity_bench import (
+    EXPRESSIVITY_CLASS_TC0 as EXPRESSIVITY_CLASS_TC0,
+)
+from arkhe_runtime.arch_expressivity_bench import (
+    PERMUTATION_STATUS_IN_CLASS as PERMUTATION_STATUS_IN_CLASS,
+)
+from arkhe_runtime.arch_expressivity_bench import (
+    PERMUTATION_STATUS_OUT_OF_CLASS as PERMUTATION_STATUS_OUT_OF_CLASS,
+)
+from arkhe_runtime.arch_expressivity_bench import (
+    REASON_ARCH_G2_DIGEST_MISMATCH as REASON_ARCH_G2_DIGEST_MISMATCH,
+)
+from arkhe_runtime.arch_expressivity_bench import (
+    REASON_ARCH_G2_EMPTY_NEGATIVE_BOUNDARY as REASON_ARCH_G2_EMPTY_NEGATIVE_BOUNDARY,
+)
+from arkhe_runtime.arch_expressivity_bench import (
+    REASON_ARCH_G2_INVALID_REPORT as REASON_ARCH_G2_INVALID_REPORT,
+)
+from arkhe_runtime.arch_expressivity_bench import (
+    REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE as REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE,
+)
+from arkhe_runtime.arch_expressivity_bench import (
+    REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS as REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS,
+)
+from arkhe_runtime.arch_expressivity_bench import (
+    NegativeBoundaryBenchmarkReport as NegativeBoundaryBenchmarkReport,
+)
+from arkhe_runtime.arch_expressivity_bench import (
+    NegativeBoundaryCase as NegativeBoundaryCase,
+)
+from arkhe_runtime.arch_expressivity_bench import (
+    PermutationCompositionReport as PermutationCompositionReport,
+)
 from arkhe_runtime.cognitive_candidate_pipeline import (
     AtomicRollbackReceipt,
     CandidateCycleResult,
@@ -5747,6 +5792,10 @@ class PretrainingPromotionBundle:
     algorithm_id: str | None = None
     derived_epistemic_state: str | None = None
     epistemic_derivation_digest: str | None = None
+    expressivity_class: str | None = None
+    permutation_composition_status: str | None = None
+    permutation_composition_digest: str | None = None
+    negative_boundary_digest: str | None = None
     global_agi_validated: bool = False
     promotion_gate_version: str = PRETRAINING_PROMOTION_GATE_VERSION
 
@@ -5797,6 +5846,18 @@ class PretrainingPromotionBundle:
             payload["epistemic_derivation_digest"] = (
                 str(self.epistemic_derivation_digest).strip().lower()
             )
+        if self.expressivity_class is not None:
+            payload["expressivity_class"] = str(self.expressivity_class).strip().upper()
+        if self.permutation_composition_status is not None:
+            payload["permutation_composition_status"] = (
+                str(self.permutation_composition_status).strip().upper()
+            )
+        if self.permutation_composition_digest is not None:
+            payload["permutation_composition_digest"] = (
+                str(self.permutation_composition_digest).strip().lower()
+            )
+        if self.negative_boundary_digest is not None:
+            payload["negative_boundary_digest"] = str(self.negative_boundary_digest).strip().lower()
         return payload
 
     def compute_digest(self) -> str:
