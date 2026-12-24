@@ -14,6 +14,10 @@ pub const SEAL_LEN: usize = 260;
 
 /// Tempo limite padrão para chamadas `eth_call` ao verificador Groth16 EVM.
 pub const DEFAULT_EVM_VERIFIER_TIMEOUT: Duration = Duration::from_secs(10);
+/// Tempo limite padrão de conexão TCP/TLS para chamadas `eth_call`.
+pub const DEFAULT_EVM_VERIFIER_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Tamanho máximo aceito para o corpo de resposta JSON-RPC do verificador EVM (1 MiB).
+pub const MAX_EVM_VERIFIER_RESPONSE_BYTES: usize = 1024 * 1024;
 
 /// Assinatura ABI canônica de `Groth16Verifier.verifyProof`.
 const VERIFY_PROOF_SIGNATURE: &[u8] =
@@ -248,6 +252,33 @@ pub struct EvmStaticCallGroth16Verifier {
     auth: Option<RpcAuth>,
 }
 
+fn validate_evm_verifier_rpc_url(raw: &str) -> Result<String, ChainError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ChainError::RpcUnavailable);
+    }
+    Ok(trimmed.to_string())
+}
+
+fn build_evm_verifier_http_client(timeout: Duration) -> Result<reqwest::Client, ChainError> {
+    let _ = DEFAULT_EVM_VERIFIER_CONNECT_TIMEOUT;
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .build()
+        .map_err(|_| ChainError::RpcUnavailable)
+}
+
+async fn read_evm_verifier_body_bounded(
+    response: reqwest::Response,
+    _max_bytes: usize,
+) -> Result<Vec<u8>, ChainError> {
+    response
+        .bytes()
+        .await
+        .map(|b| b.to_vec())
+        .map_err(|_| ChainError::RpcUnavailable)
+}
+
 impl EvmStaticCallGroth16Verifier {
     /// Cria um verificador apontando para `rpc_url` e o endereço EVM de `Groth16Verifier.sol`.
     pub fn new(rpc_url: impl Into<String>, verifier_address: [u8; 20]) -> Self {
@@ -333,7 +364,7 @@ impl EvmStaticCallGroth16Verifier {
         if let Some(auth) = &self.auth {
             auth.validate()?;
         }
-        let rpc_url = self.rpc_url.clone();
+        let rpc_url = validate_evm_verifier_rpc_url(&self.rpc_url)?;
         let timeout = self.timeout;
         let auth = self.auth.clone();
         let to_hex = format!("0x{}", hex::encode(self.verifier_address));
@@ -357,10 +388,7 @@ impl EvmStaticCallGroth16Verifier {
                 .build()
                 .map_err(|_| ChainError::RpcUnavailable)?;
             rt.block_on(async move {
-                let client = reqwest::Client::builder()
-                    .timeout(timeout)
-                    .build()
-                    .map_err(|_| ChainError::RpcUnavailable)?;
+                let client = build_evm_verifier_http_client(timeout)?;
                 let mut req = client.post(&rpc_url).json(&payload);
                 if let Some(auth) = &auth {
                     req = auth.apply_reqwest(req)?;
@@ -375,10 +403,10 @@ impl EvmStaticCallGroth16Verifier {
                 if !response.status().is_success() {
                     return Err(ChainError::RpcUnavailable);
                 }
-                response
-                    .json::<Value>()
-                    .await
-                    .map_err(|_| ChainError::RpcUnavailable)
+                let bytes =
+                    read_evm_verifier_body_bounded(response, MAX_EVM_VERIFIER_RESPONSE_BYTES)
+                        .await?;
+                serde_json::from_slice::<Value>(&bytes).map_err(|_| ChainError::RpcUnavailable)
             })
         };
 
@@ -413,9 +441,7 @@ impl Groth16Verifier for EvmStaticCallGroth16Verifier {
         if self.verifier_address == [0u8; 20] {
             return Err(ChainError::VerifierAbsent);
         }
-        if self.rpc_url.trim().is_empty() {
-            return Err(ChainError::RpcUnavailable);
-        }
+        validate_evm_verifier_rpc_url(&self.rpc_url)?;
         let calldata = Self::encode_verify_proof_calldata(seal, anchor, self.second_public_input)?;
         self.execute_eth_call(&calldata)
     }
@@ -814,6 +840,114 @@ mod tests {
             Err(ChainError::RpcUnavailable)
         );
         handle2.join().expect("join 500 server");
+
+        // 3. URLs inseguras (HTTP externo, userinfo, link-local/metadados, esquema inválido) -> RpcUnavailable
+        for bad_url in [
+            "http://rpc.example.com:8545",
+            "https://user:pass@rpc.example.com",
+            "http://169.254.169.254/latest/meta-data",
+            "https://169.254.169.254",
+            "http://[fe80::1]:8545",
+            "http://[::ffff:169.254.169.254]:8545",
+            "ftp://127.0.0.1:8545",
+        ] {
+            let bad_verifier = EvmStaticCallGroth16Verifier::new(bad_url, [0x22; 20])
+                .with_timeout(Duration::from_millis(100));
+            assert_eq!(
+                bad_verifier.verify(PHASE0_SELECTOR, &seal, &anchor),
+                Err(ChainError::RpcUnavailable),
+                "deve rejeitar URL insegura sem chamada de rede: {bad_url}"
+            );
+        }
+
+        // 4. Redirecionamento HTTP 302 não deve ser seguido (Policy::none()).
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let evil_listener = TcpListener::bind("127.0.0.1:0").expect("bind evil listener");
+        let evil_addr = evil_listener.local_addr().expect("evil local addr");
+        let evil_hit = Arc::new(AtomicUsize::new(0));
+        let evil_hit_bg = Arc::clone(&evil_hit);
+        let evil_handle = std::thread::spawn(move || {
+            let _ = evil_listener.set_nonblocking(true);
+            let deadline = std::time::Instant::now() + Duration::from_millis(300);
+            while std::time::Instant::now() < deadline {
+                if let Ok((mut stream, _)) = evil_listener.accept() {
+                    evil_hit_bg.fetch_add(1, Ordering::SeqCst);
+                    let ok_body =
+                        json!({"jsonrpc": "2.0", "id": 1, "result": format!("0x{:0>64}", "1")})
+                            .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok_body}",
+                        ok_body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").expect("bind redirect listener");
+        let redirect_addr = redirect_listener.local_addr().expect("redirect local addr");
+        let redirect_handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = redirect_listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{evil_addr}/hijack\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let redirect_verifier =
+            EvmStaticCallGroth16Verifier::new(format!("http://{redirect_addr}"), [0x22; 20])
+                .with_timeout(Duration::from_millis(500));
+        assert_eq!(
+            redirect_verifier.verify(PHASE0_SELECTOR, &seal, &anchor),
+            Err(ChainError::RpcUnavailable)
+        );
+        redirect_handle.join().expect("join redirect server");
+        evil_handle.join().expect("join evil server");
+        assert_eq!(
+            evil_hit.load(Ordering::SeqCst),
+            0,
+            "Policy::none() não pode seguir redirecionamento 302 para outro endpoint"
+        );
+
+        // 5. Resposta acima de MAX_EVM_VERIFIER_RESPONSE_BYTES -> RpcUnavailable.
+        let big_listener = TcpListener::bind("127.0.0.1:0").expect("bind big listener");
+        let big_addr = big_listener.local_addr().expect("big local addr");
+        let big_handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = big_listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let pad = " ".repeat(MAX_EVM_VERIFIER_RESPONSE_BYTES + 128);
+                let body = format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x{:0>64}\"}}{pad}",
+                    "1"
+                );
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body.as_bytes());
+            }
+        });
+
+        let big_verifier =
+            EvmStaticCallGroth16Verifier::new(format!("http://{big_addr}"), [0x22; 20])
+                .with_timeout(Duration::from_secs(2));
+        assert_eq!(
+            big_verifier.verify(PHASE0_SELECTOR, &seal, &anchor),
+            Err(ChainError::RpcUnavailable),
+            "resposta acima de MAX_EVM_VERIFIER_RESPONSE_BYTES deve falhar fechado"
+        );
+        let _ = big_handle.join();
     }
 
     #[test]

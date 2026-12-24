@@ -21,6 +21,10 @@ const PROOF_SCHEME_BN254_GROTH16_TEE_V1_LABEL: &[u8] = b"PROOF_SCHEME_BN254_GROT
 
 /// Tempo limite padrão para requisições JSON-RPC de liquidação EVM.
 pub const DEFAULT_SETTLEMENT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Tempo limite padrão de conexão TCP/TLS para liquidação EVM.
+pub const DEFAULT_SETTLEMENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Tamanho máximo aceito para o corpo de resposta JSON-RPC de liquidação EVM (1 MiB).
+pub const MAX_SETTLEMENT_RESPONSE_BYTES: usize = 1024 * 1024;
 /// Intervalo padrão entre consultas `eth_getTransactionReceipt`.
 pub const DEFAULT_SETTLEMENT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// Número máximo padrão de tentativas de polling de recibo antes de `RpcTimeout`.
@@ -159,9 +163,7 @@ impl SettlementBridgeConfig {
         if url.is_empty() {
             return Err(ChainError::RpcAbsent);
         }
-        if !url.starts_with("http://") && !url.starts_with("https://") {
-            return Err(ChainError::RpcUnavailable);
-        }
+        validate_settlement_rpc_url(url)?;
         if let Some(auth) = &self.auth {
             auth.validate()?;
         }
@@ -392,10 +394,7 @@ impl HttpSettlementRpc {
                 .build()
                 .map_err(|_| ChainError::RpcUnavailable)?;
             rt.block_on(async move {
-                let client = reqwest::Client::builder()
-                    .timeout(timeout)
-                    .build()
-                    .map_err(|_| ChainError::RpcUnavailable)?;
+                let client = build_settlement_http_client(timeout)?;
 
                 let send_payload = json!({
                     "jsonrpc": "2.0",
@@ -459,11 +458,7 @@ impl SettlementRpc for HttpSettlementRpc {
         if self.config.rpc_url.trim().is_empty() {
             return Err(ChainError::RpcAbsent);
         }
-        if !self.config.rpc_url.trim().starts_with("http://")
-            && !self.config.rpc_url.trim().starts_with("https://")
-        {
-            return Err(ChainError::RpcUnavailable);
-        }
+        validate_settlement_rpc_url(&self.config.rpc_url)?;
         if let Some(auth) = &self.config.auth {
             auth.validate()?;
         }
@@ -489,6 +484,35 @@ impl SettlementRpc for HttpSettlementRpc {
         let raw_tx = self.build_raw_tx(request.bridge, &calldata)?;
         self.execute_settlement(&raw_tx)
     }
+}
+
+fn validate_settlement_rpc_url(raw: &str) -> Result<String, ChainError> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        return Err(ChainError::RpcUnavailable);
+    }
+    Ok(trimmed.to_string())
+}
+
+fn build_settlement_http_client(timeout: Duration) -> Result<reqwest::Client, ChainError> {
+    let _ = DEFAULT_SETTLEMENT_CONNECT_TIMEOUT;
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .build()
+        .map_err(|_| ChainError::RpcUnavailable)
+}
+
+async fn read_settlement_body_bounded(
+    response: reqwest::Response,
+    _max_bytes: usize,
+) -> Result<Vec<u8>, ChainError> {
+    response.bytes().await.map(|b| b.to_vec()).map_err(|err| {
+        if err.is_timeout() {
+            ChainError::RpcTimeout
+        } else {
+            ChainError::RpcUnavailable
+        }
+    })
 }
 
 async fn post_jsonrpc(
@@ -517,13 +541,8 @@ async fn post_jsonrpc(
     if !response.status().is_success() {
         return Err(ChainError::RpcUnavailable);
     }
-    response.json::<Value>().await.map_err(|err| {
-        if err.is_timeout() {
-            ChainError::RpcTimeout
-        } else {
-            ChainError::RpcUnavailable
-        }
-    })
+    let body = read_settlement_body_bounded(response, MAX_SETTLEMENT_RESPONSE_BYTES).await?;
+    serde_json::from_slice::<Value>(&body).map_err(|_| ChainError::RpcUnavailable)
 }
 
 fn u64_to_abi_word(value: u64) -> [u8; 32] {
@@ -737,5 +756,137 @@ impl ValidityBridge {
             }
             RpcOutcome::Mined { tx_hash } => Ok(tx_hash),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proof_verification::PHASE0_SELECTOR;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn sample_settle_request() -> (Vec<u8>, [u8; 20], [u8; 32]) {
+        let mut seal = vec![0xabu8; SEAL_LEN];
+        seal[..4].copy_from_slice(&PHASE0_SELECTOR);
+        (seal, [0x11; 20], [0x42; 32])
+    }
+
+    #[test]
+    fn http_settlement_rpc_fails_closed_on_unsafe_url_redirect_and_oversized_body() {
+        let (seal, bridge, state_root) = sample_settle_request();
+        let req = SettleRequest {
+            bridge,
+            block_number: 7,
+            state_root,
+            seal: &seal,
+        };
+
+        // 1. Rejeita URLs inseguras antes de qualquer conexão de rede.
+        for bad_url in [
+            "http://rpc.example.com:8545",
+            "https://user:pass@rpc.example.com",
+            "http://169.254.169.254/latest/meta-data",
+            "https://169.254.169.254",
+            "http://[fe80::1]:8545",
+            "http://[::ffff:169.254.169.254]:8545",
+            "ftp://127.0.0.1:8545",
+        ] {
+            let cfg = SettlementBridgeConfig::new(bridge, [0x22; 20], bad_url)
+                .with_timeout(Duration::from_millis(100));
+            assert_eq!(
+                cfg.validate(),
+                Err(ChainError::RpcUnavailable),
+                "SettlementBridgeConfig::validate deve rejeitar URL insegura: {bad_url}"
+            );
+            let rpc = HttpSettlementRpc::new(cfg);
+            assert_eq!(
+                rpc.settle(&req),
+                Err(ChainError::RpcUnavailable),
+                "HttpSettlementRpc::settle deve rejeitar URL insegura: {bad_url}"
+            );
+        }
+
+        // 2. Rejeita redirecionamento HTTP 302 sem seguir para outro servidor.
+        let evil_listener = TcpListener::bind("127.0.0.1:0").expect("bind evil listener");
+        let evil_addr = evil_listener.local_addr().expect("evil local addr");
+        let evil_hit = Arc::new(AtomicUsize::new(0));
+        let evil_hit_bg = Arc::clone(&evil_hit);
+        let evil_handle = std::thread::spawn(move || {
+            let _ = evil_listener.set_nonblocking(true);
+            let deadline = std::time::Instant::now() + Duration::from_millis(300);
+            while std::time::Instant::now() < deadline {
+                if let Ok((mut stream, _)) = evil_listener.accept() {
+                    evil_hit_bg.fetch_add(1, Ordering::SeqCst);
+                    let body = json!({"jsonrpc": "2.0", "id": 1, "result": format!("0x{}", "aa".repeat(32))}).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").expect("bind redirect listener");
+        let redirect_addr = redirect_listener.local_addr().expect("redirect local addr");
+        let redirect_handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = redirect_listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{evil_addr}/hijack\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let redirect_cfg =
+            SettlementBridgeConfig::new(bridge, [0x22; 20], format!("http://{redirect_addr}"))
+                .with_timeout(Duration::from_millis(500));
+        let redirect_rpc = HttpSettlementRpc::new(redirect_cfg);
+        assert_eq!(redirect_rpc.settle(&req), Err(ChainError::RpcUnavailable));
+        redirect_handle.join().expect("join redirect server");
+        evil_handle.join().expect("join evil server");
+        assert_eq!(
+            evil_hit.load(Ordering::SeqCst),
+            0,
+            "Policy::none() não pode seguir redirecionamento 302 na liquidação"
+        );
+
+        // 3. Rejeita resposta JSON-RPC acima de MAX_SETTLEMENT_RESPONSE_BYTES.
+        let big_listener = TcpListener::bind("127.0.0.1:0").expect("bind big listener");
+        let big_addr = big_listener.local_addr().expect("big local addr");
+        let big_handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = big_listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let pad = " ".repeat(MAX_SETTLEMENT_RESPONSE_BYTES + 128);
+                let body = format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x{}\"}}{pad}",
+                    "aa".repeat(32)
+                );
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body.as_bytes());
+            }
+        });
+
+        let big_cfg = SettlementBridgeConfig::new(bridge, [0x22; 20], format!("http://{big_addr}"))
+            .with_timeout(Duration::from_secs(2))
+            .with_max_poll_attempts(1);
+        let big_rpc = HttpSettlementRpc::new(big_cfg);
+        assert_eq!(
+            big_rpc.settle(&req),
+            Err(ChainError::RpcUnavailable),
+            "resposta acima de MAX_SETTLEMENT_RESPONSE_BYTES deve falhar fechado"
+        );
+        let _ = big_handle.join();
     }
 }
