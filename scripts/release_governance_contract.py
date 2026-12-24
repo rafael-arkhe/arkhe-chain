@@ -48,11 +48,52 @@ TRUSTED_KEY_REQUIRED_FIELDS: tuple[str, ...] = ("key_id", "algorithm", "public_k
 
 GATE_ID_M1 = "M1/Gate 0"
 GATE_ID_M4 = "M4/Gate 1"
+GATE_ID_AACA = "aaca_algorithmic_competence"
 RELEASE_GATE_ID_BY_CODE: dict[str, str] = {
     "M1": GATE_ID_M1,
     "M4": GATE_ID_M4,
+    "aaca_algorithmic_competence": GATE_ID_AACA,
 }
-ALLOWED_TCB_GATE_IDS: tuple[str, ...] = (GATE_ID_M1, GATE_ID_M4)
+ALLOWED_TCB_GATE_IDS: tuple[str, ...] = (GATE_ID_M1, GATE_ID_M4, GATE_ID_AACA)
+
+SCHEMA_AACA = "arkhe-evidence-aaca-algorithmic-competence/v1"
+AACA_EVIDENCE_SCHEMA_REL = "schemas/release-evidence/aaca-algorithmic-competence.v1.schema.json"
+AACA_REQUIRED_RUNTIME_MODULES: tuple[str, ...] = (
+    "cognition/arkhe-runtime/arkhe_runtime/aaca_algorithm_card.py",
+    "cognition/arkhe-runtime/arkhe_runtime/aaca_gates.py",
+    "cognition/arkhe-runtime/arkhe_runtime/aaca_calibration_conformal.py",
+    "cognition/arkhe-runtime/arkhe_runtime/aaca_formal_bridge.py",
+    "cognition/arkhe-runtime/arkhe_runtime/aaca_gates_ag5_ag7.py",
+    "cognition/arkhe-runtime/arkhe_runtime/aaca_operational_seams.py",
+    "cognition/arkhe-runtime/arkhe_runtime/ag8_neural_rl_gate.py",
+)
+AACA_ALLOWED_ALGORITHM_IDS: frozenset[str] = frozenset(f"A{idx}" for idx in range(1, 24))
+AACA_ALLOWED_FAMILIES: frozenset[str] = frozenset(f"F{idx}" for idx in range(1, 8))
+AACA_ALLOWED_IMPOSSIBILITY_KINDS: frozenset[str] = frozenset(
+    {"VC", "PAC", "IDENTIFIABILITY", "NFL"}
+)
+AACA_REQUIRED_GATES: tuple[str, ...] = (
+    "A-G0",
+    "A-G1",
+    "A-G2",
+    "A-G3",
+    "A-G4",
+    "A-G5",
+    "A-G6",
+    "A-G7",
+    "A-G8",
+)
+AACA_ALLOWED_EPISTEMIC_STATES: frozenset[str] = frozenset(
+    {
+        "EMPIRICALLY_TESTED",
+        "CALIBRATED_UNDER_SHIFT",
+        "FORMALLY_VERIFIED",
+        "PRODUCTION_CONTAINED",
+    }
+)
+EVIDENCE_AACA_GATE_INFERENCE_FORBIDDEN = "EVIDENCE_AACA_GATE_INFERENCE_FORBIDDEN"
+EVIDENCE_AACA_EPISTEMIC_STATE_UNVERIFIED = "EVIDENCE_AACA_EPISTEMIC_STATE_UNVERIFIED"
+EVIDENCE_AACA_CARD_INVALID = "EVIDENCE_AACA_CARD_INVALID"
 
 TAU_CLASSIFICATIONS: tuple[str, ...] = (
     "CONFIRMADO",

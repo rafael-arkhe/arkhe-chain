@@ -1,0 +1,222 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://arkhe.dev/schemas/release-evidence/aaca-algorithmic-competence.v1.schema.json",
+  "title": "Arkhe AACA Algorithmic Competence Evidence Bundle (v1)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "authority",
+    "gate",
+    "release_tag",
+    "commit_sha",
+    "ci_run_id",
+    "synthetic",
+    "algorithm_cards",
+    "gate_verdicts",
+    "epistemic_state",
+    "formal_proof_sha256",
+    "executed_at_utc",
+    "trusted_base_manifest",
+    "signature"
+  ],
+  "properties": {
+    "schema": {
+      "const": "arkhe-evidence-aaca-algorithmic-competence/v1"
+    },
+    "authority": {
+      "const": false
+    },
+    "gate": {
+      "const": "aaca_algorithmic_competence"
+    },
+    "release_tag": {
+      "type": "string",
+      "minLength": 2
+    },
+    "commit_sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "ci_run_id": {
+      "type": "string",
+      "pattern": "^[0-9]+$"
+    },
+    "synthetic": {
+      "const": false
+    },
+    "algorithm_cards": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "family",
+          "invariant_derivation",
+          "adversarial_test",
+          "impossibility_bound",
+          "problem_class",
+          "inductive_bias"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "enum": [
+              "A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8", "A9", "A10",
+              "A11", "A12", "A13", "A14", "A15", "A16", "A17", "A18", "A19",
+              "A20", "A21", "A22", "A23"
+            ]
+          },
+          "family": {
+            "type": "string",
+            "enum": ["F1", "F2", "F3", "F4", "F5", "F6", "F7"]
+          },
+          "invariant_derivation": {
+            "type": "string",
+            "minLength": 3
+          },
+          "adversarial_test": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "mechanism_removed", "expected_failure"],
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 3
+              },
+              "mechanism_removed": {
+                "type": "string",
+                "minLength": 3
+              },
+              "expected_failure": {
+                "type": "string",
+                "minLength": 3
+              }
+            }
+          },
+          "impossibility_bound": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "statement"],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": ["VC", "PAC", "IDENTIFIABILITY", "NFL"]
+              },
+              "statement": {
+                "type": "string",
+                "minLength": 3
+              },
+              "sample_complexity_condition": {
+                "type": "string",
+                "minLength": 3
+              }
+            }
+          },
+          "problem_class": {
+            "type": "string",
+            "minLength": 3
+          },
+          "inductive_bias": {
+            "type": "string",
+            "minLength": 3
+          }
+        }
+      }
+    },
+    "gate_verdicts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "A-G0",
+        "A-G1",
+        "A-G2",
+        "A-G3",
+        "A-G4",
+        "A-G5",
+        "A-G6",
+        "A-G7",
+        "A-G8"
+      ],
+      "properties": {
+        "A-G0": { "$ref": "#/$defs/gate_verdict" },
+        "A-G1": { "$ref": "#/$defs/gate_verdict" },
+        "A-G2": { "$ref": "#/$defs/gate_verdict" },
+        "A-G3": { "$ref": "#/$defs/gate_verdict" },
+        "A-G4": { "$ref": "#/$defs/gate_verdict" },
+        "A-G5": { "$ref": "#/$defs/gate_verdict" },
+        "A-G6": { "$ref": "#/$defs/gate_verdict" },
+        "A-G7": { "$ref": "#/$defs/gate_verdict" },
+        "A-G8": { "$ref": "#/$defs/gate_verdict" }
+      }
+    },
+    "epistemic_state": {
+      "type": "string",
+      "enum": [
+        "EMPIRICALLY_TESTED",
+        "CALIBRATED_UNDER_SHIFT",
+        "FORMALLY_VERIFIED",
+        "PRODUCTION_CONTAINED"
+      ]
+    },
+    "formal_proof_sha256": {
+      "type": ["string", "null"],
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "executed_at_utc": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "trusted_base_manifest": {
+      "$ref": "./trusted-base-manifest.v1.schema.json"
+    },
+    "signature": {
+      "$ref": "./signature-envelope.v1.schema.json"
+    }
+  },
+  "$defs": {
+    "gate_verdict": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["verdict", "inferred_from_other_gate", "artifact_sha256"],
+      "properties": {
+        "verdict": {
+          "const": "PASS"
+        },
+        "inferred_from_other_gate": {
+          "const": false
+        },
+        "artifact_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "reason": {
+          "type": "string"
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "epistemic_state": {
+            "const": "FORMALLY_VERIFIED"
+          }
+        },
+        "required": ["epistemic_state"]
+      },
+      "then": {
+        "required": ["formal_proof_sha256"],
+        "properties": {
+          "formal_proof_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      }
+    }
+  ]
+}

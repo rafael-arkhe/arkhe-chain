@@ -28,6 +28,10 @@
       "types": "./dist/csp.d.ts",
       "import": "./dist/csp.js"
     },
+    "./trusted-types": {
+      "types": "./dist/trusted-types.d.ts",
+      "import": "./dist/trusted-types.js"
+    },
     "./verify": {
       "types": "./dist/verify.d.ts",
       "import": "./dist/verify.js"

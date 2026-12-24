@@ -18,11 +18,13 @@ import duckdb
 
 from .elt_contract import (
     ELT_MANIFEST_SCHEMA_VERSION,
+    REASON_REJECTED_LEAKAGE,
     ColumnContract,
     ColumnDType,
     ELTContractError,
     FeatureDatasetManifest,
     ParquetFeatureManifest,
+    SplitContract,
     TabularFeatureExtractor,
     TabularFeatureSpec,
     compute_canonical_features_sha256,
@@ -92,6 +94,11 @@ def _quote_ident(name: str) -> str:
 def _escape_sql_path(path: Path) -> str:
     """Escapa caminho de arquivo para literal string em SQL DuckDB."""
     return str(path.resolve()).replace("'", "''")
+
+
+def _escape_sql_literal(value: str) -> str:
+    """Escapa literal string para uso seguro em consultas SQL DuckDB."""
+    return value.replace("'", "''")
 
 
 def _iter_cursor_rows(
@@ -194,12 +201,20 @@ def _validate_quality_invariant(
         )
 
     if not invariant.allow_extra_columns:
+        split_cols: set[str] = set()
+        if spec.split_contract is not None:
+            split_cols.add(spec.split_contract.split_column)
+            if spec.split_contract.time_column is not None:
+                split_cols.add(spec.split_contract.time_column)
+            if spec.split_contract.group_column is not None:
+                split_cols.add(spec.split_contract.group_column)
         allowed_columns = (
             {contract.name for contract in spec.column_contracts}
             | set(spec.feature_columns)
             | set(spec.order_by)
             | set(invariant.primary_key)
             | set(invariant.unique_columns)
+            | split_cols
         )
         extra_columns = sorted(set(available_types) - allowed_columns)
         if extra_columns:
@@ -249,6 +264,126 @@ def _validate_quality_invariant(
             raise ELTContractError(
                 f"Violação de unicidade na coluna {unique_col!r}: {dup_count} valor(es) duplicado(s)."
             )
+
+
+def _validate_split_contract(
+    conn: duckdb.DuckDBPyConnection,
+    src_sql: str,
+    available_types: dict[str, str],
+    split_contract: SplitContract,
+) -> int:
+    """Valida contrato de partição em DuckDB (fail-closed) e retorna a contagem de linhas de treino."""
+    split_col = split_contract.split_column
+    if split_col not in available_types:
+        raise ELTContractError(f"Coluna de partição {split_col!r} ausente no Parquet de entrada.")
+    if not _duckdb_type_matches(available_types[split_col], "string"):
+        raise ELTContractError(
+            f"Schema drift de tipo na coluna de partição {split_col!r}: "
+            f"esperado string, encontrado {available_types[split_col]!r}."
+        )
+
+    qsplit = _quote_ident(split_col)
+    train_sql = _escape_sql_literal(split_contract.train_label)
+
+    counts_row = conn.execute(
+        f"SELECT "
+        f"COUNT(*) FILTER (WHERE {qsplit} IS NULL), "
+        f"COUNT(*) FILTER (WHERE {qsplit} = '{train_sql}'), "
+        f"COUNT(*) FILTER (WHERE {qsplit} IS NOT NULL AND {qsplit} <> '{train_sql}') "
+        f"FROM read_parquet('{src_sql}')"
+    ).fetchone()
+    assert counts_row is not None
+    null_splits = int(counts_row[0])
+    fit_row_count = int(counts_row[1])
+    eval_row_count = int(counts_row[2])
+
+    if null_splits > 0:
+        raise ELTContractError(
+            f"{REASON_REJECTED_LEAKAGE}: coluna de partição {split_col!r} contém "
+            f"{null_splits} valor(es) NULL."
+        )
+    if fit_row_count <= 0:
+        raise ELTContractError(
+            f"{REASON_REJECTED_LEAKAGE}: nenhuma linha encontrada com "
+            f"{split_col}={split_contract.train_label!r} para ajuste de estatísticas."
+        )
+
+    if split_contract.group_column is not None:
+        group_col = split_contract.group_column
+        if group_col not in available_types:
+            raise ELTContractError(f"Coluna de grupo {group_col!r} ausente no Parquet de entrada.")
+        qgroup = _quote_ident(group_col)
+        null_group_row = conn.execute(
+            f"SELECT COUNT(*) FILTER (WHERE {qgroup} IS NULL) FROM read_parquet('{src_sql}')"
+        ).fetchone()
+        null_groups = int(null_group_row[0]) if null_group_row is not None else 0
+        if null_groups > 0:
+            raise ELTContractError(
+                f"{REASON_REJECTED_LEAKAGE}: coluna de grupo {group_col!r} contém "
+                f"{null_groups} valor(es) NULL."
+            )
+        if eval_row_count > 0:
+            overlap_row = conn.execute(
+                f"SELECT COUNT(*) FROM ("
+                f"SELECT DISTINCT {qgroup} FROM read_parquet('{src_sql}') "
+                f"WHERE {qsplit} = '{train_sql}' "
+                f"INTERSECT "
+                f"SELECT DISTINCT {qgroup} FROM read_parquet('{src_sql}') "
+                f"WHERE {qsplit} <> '{train_sql}'"
+                f")"
+            ).fetchone()
+            overlap_count = int(overlap_row[0]) if overlap_row is not None else 0
+            if overlap_count > 0:
+                raise ELTContractError(
+                    f"{REASON_REJECTED_LEAKAGE}: sobreposição de grupo detectada na coluna "
+                    f"{group_col!r} ({overlap_count} chave(s) compartilhada(s) entre "
+                    f"{split_contract.train_label!r} e avaliação)."
+                )
+
+    if split_contract.time_column is not None:
+        time_col = split_contract.time_column
+        if time_col not in available_types:
+            raise ELTContractError(f"Coluna temporal {time_col!r} ausente no Parquet de entrada.")
+        qtime = _quote_ident(time_col)
+        null_time_row = conn.execute(
+            f"SELECT COUNT(*) FILTER (WHERE {qtime} IS NULL) FROM read_parquet('{src_sql}')"
+        ).fetchone()
+        null_times = int(null_time_row[0]) if null_time_row is not None else 0
+        if null_times > 0:
+            raise ELTContractError(
+                f"{REASON_REJECTED_LEAKAGE}: coluna temporal {time_col!r} contém {null_times} valor(es) NULL."
+            )
+        if _duckdb_type_matches(available_types[time_col], "float"):
+            nonfinite_time_row = conn.execute(
+                f"SELECT COUNT(*) FILTER ("
+                f"WHERE isnan(CAST({qtime} AS DOUBLE)) OR isinf(CAST({qtime} AS DOUBLE))) "
+                f"FROM read_parquet('{src_sql}')"
+            ).fetchone()
+            nonfinite_times = int(nonfinite_time_row[0]) if nonfinite_time_row is not None else 0
+            if nonfinite_times > 0:
+                raise ELTContractError(
+                    f"{REASON_REJECTED_LEAKAGE}: coluna temporal {time_col!r} contém "
+                    f"{nonfinite_times} valor(es) NaN/Inf."
+                )
+        if eval_row_count > 0:
+            temporal_row = conn.execute(
+                f"SELECT "
+                f"MAX({qtime}) FILTER (WHERE {qsplit} = '{train_sql}'), "
+                f"MIN({qtime}) FILTER (WHERE {qsplit} <> '{train_sql}'), "
+                f"(MAX({qtime}) FILTER (WHERE {qsplit} = '{train_sql}') "
+                f"> MIN({qtime}) FILTER (WHERE {qsplit} <> '{train_sql}')) "
+                f"FROM read_parquet('{src_sql}')"
+            ).fetchone()
+            assert temporal_row is not None
+            max_train_time, min_eval_time, temporal_violation = temporal_row
+            if bool(temporal_violation):
+                raise ELTContractError(
+                    f"{REASON_REJECTED_LEAKAGE}: violação temporal detectada na coluna "
+                    f"{time_col!r}: MAX({split_contract.train_label!r})={max_train_time!r} > "
+                    f"MIN(avaliação)={min_eval_time!r}."
+                )
+
+    return fit_row_count
 
 
 def _resolve_lineage(
@@ -381,6 +516,14 @@ class DuckDBTabularFeatureExtractor:
                         "extração ELT abortada em modo fail-closed."
                     )
 
+            fit_where_clause = ""
+            fit_row_count = row_count
+            if spec.split_contract is not None:
+                fit_row_count = _validate_split_contract(conn, src_sql, available_types, spec.split_contract)
+                qsplit = _quote_ident(spec.split_contract.split_column)
+                train_sql = _escape_sql_literal(spec.split_contract.train_label)
+                fit_where_clause = f" WHERE {qsplit} = '{train_sql}'"
+
             stats: dict[str, dict[str, float]] = {}
             norm_exprs: list[str] = []
 
@@ -391,7 +534,7 @@ class DuckDBTabularFeatureExtractor:
                     agg_parts.append(f"AVG(CAST({qcol} AS DOUBLE))")
                     agg_parts.append(f"STDDEV_POP(CAST({qcol} AS DOUBLE))")
                 agg_row = conn.execute(
-                    f"SELECT {', '.join(agg_parts)} FROM read_parquet('{src_sql}')"
+                    f"SELECT {', '.join(agg_parts)} FROM read_parquet('{src_sql}'){fit_where_clause}"
                 ).fetchone()
                 assert agg_row is not None
 
@@ -417,7 +560,7 @@ class DuckDBTabularFeatureExtractor:
                     agg_parts.append(f"MIN(CAST({qcol} AS DOUBLE))")
                     agg_parts.append(f"MAX(CAST({qcol} AS DOUBLE))")
                 agg_row = conn.execute(
-                    f"SELECT {', '.join(agg_parts)} FROM read_parquet('{src_sql}')"
+                    f"SELECT {', '.join(agg_parts)} FROM read_parquet('{src_sql}'){fit_where_clause}"
                 ).fetchone()
                 assert agg_row is not None
 
@@ -475,6 +618,8 @@ class DuckDBTabularFeatureExtractor:
                 stats=stats,
                 parent_manifest_sha256=parent_manifest_sha256,
                 upstream_stage=upstream_stage,
+                split_contract=spec.split_contract,
+                fit_row_count=fit_row_count,
             )
         finally:
             conn.close()
