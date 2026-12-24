@@ -1578,6 +1578,9 @@ def validate_artifact_bundle(
         ext_digest = rsi_evidence.extract_ext_digest_tag(bundle.get("nostr_event", {}))
         ext_path = rsi_evidence.default_extensions_path(ev_path)
         extensions_data: dict[str, Any] | None = None
+        effective_require_conformal_shift = bool(
+            require_conformal_shift or require_acal_calibration
+        )
         if ext_digest is not None:
             if not ext_path.is_file():
                 raise ArtifactValidationError(
@@ -1600,7 +1603,7 @@ def validate_artifact_bundle(
             raise ArtifactValidationError(
                 f"{rel_ev_path}: anexo {ext_path} encontrado sem tag ext_digest em nostr_event.tags"
             )
-        elif require_acal_calibration or require_conformal_shift:
+        elif require_acal_calibration or effective_require_conformal_shift:
             raise ArtifactValidationError(
                 f"{rel_ev_path}: acal_calibration/conformal_shift obrigatório ausente "
                 f"(sem tag ext_digest; {rsi_evidence.REJECTED_COVERAGE_EROSION_REASON})"
@@ -1611,13 +1614,13 @@ def validate_artifact_bundle(
             extensions_data.get("acal_calibration") if isinstance(extensions_data, dict) else None
         )
         if isinstance(raw_acal_cal, Mapping) and (
-            require_conformal_shift or "conformal_shift" in raw_acal_cal
+            effective_require_conformal_shift or "conformal_shift" in raw_acal_cal
         ):
             conformal_verdict = validate_conformal_shift_coverage(
                 raw_acal_cal,
                 target_coverage_bps=target_coverage_bps,
                 max_coverage_erosion_bps=max_coverage_erosion_bps,
-                require_conformal_shift=require_conformal_shift,
+                require_conformal_shift=effective_require_conformal_shift,
             )
             conformal_verdict_dict = conformal_verdict.to_dict()
             if conformal_verdict.aborted:
@@ -1629,7 +1632,7 @@ def validate_artifact_bundle(
                     f"target_coverage_bps={conformal_verdict.target_coverage_bps}, "
                     f"max_coverage_erosion_bps={conformal_verdict.max_coverage_erosion_bps}"
                 )
-        elif require_conformal_shift:
+        elif effective_require_conformal_shift:
             raise ArtifactValidationError(
                 f"{rel_ev_path}: conformal_shift obrigatório ausente em acal_calibration "
                 f"({rsi_evidence.REJECTED_COVERAGE_EROSION_REASON})"
