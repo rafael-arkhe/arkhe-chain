@@ -10,6 +10,7 @@ da Arquitetura de Competência Algorítmica AGI-Grade (AACA) para as famílias
 
 from __future__ import annotations
 
+import hashlib
 import heapq
 from collections.abc import Mapping
 from dataclasses import InitVar, dataclass
@@ -570,7 +571,7 @@ class AlgorithmCardV1:
     failure_modes: tuple[str, ...] = ()
     adversarial_test: AdversarialMechanismTest | Any | None = None
     impossibility_bound: ImpossibilityBound | Any | None = None
-    admission_gate: AdmissionGateId = AdmissionGateId.A_G0
+    admission_gate: AdmissionGateId | None = None
     name: str = ""
     evidence_digests: tuple[str, ...] = ()
     formal_proof_digest: str | None = None
@@ -584,12 +585,14 @@ class AlgorithmCardV1:
     family_id: InitVar[AlgorithmFamily | None] = None
     gate_id: InitVar[AdmissionGateId | None] = None
     gate: InitVar[AdmissionGateId | None] = None
+    epistemic_state: InitVar[EpistemicState | None] = None
 
     def __post_init__(
         self,
         family_id: AlgorithmFamily | None,
         gate_id: AdmissionGateId | None,
         gate: AdmissionGateId | None,
+        epistemic_state: EpistemicState | None,
     ) -> None:
         if family_id is not None and self.family is None:
             resolved_family = (
@@ -598,16 +601,31 @@ class AlgorithmCardV1:
                 else AlgorithmFamily(family_id.value if isinstance(family_id, Enum) else family_id)
             )
             object.__setattr__(self, "family", resolved_family)
-        effective_gate = gate_id if gate_id is not None else gate
-        if effective_gate is not None:
-            resolved_gate = (
-                effective_gate
-                if isinstance(effective_gate, AdmissionGateId)
-                else AdmissionGateId(
-                    effective_gate.value if isinstance(effective_gate, Enum) else effective_gate
+        if self.admission_gate is None:
+            effective_gate = gate_id if gate_id is not None else gate
+            if effective_gate is not None:
+                resolved_gate = (
+                    effective_gate
+                    if isinstance(effective_gate, AdmissionGateId)
+                    else AdmissionGateId(
+                        effective_gate.value if isinstance(effective_gate, Enum) else effective_gate
+                    )
                 )
+                object.__setattr__(self, "admission_gate", resolved_gate)
+            else:
+                object.__setattr__(self, "admission_gate", AdmissionGateId.A_G0)
+        if (
+            epistemic_state is not None
+            and epistemic_state is not EpistemicState.UNVERIFIED
+            and self.claimed_epistemic_state is None
+            and self.formal_proof_digest is None
+            and not self.evidence_digests
+        ):
+            object.__setattr__(
+                self,
+                "claimed_epistemic_state",
+                EpistemicState.parse(epistemic_state),
             )
-            object.__setattr__(self, "admission_gate", resolved_gate)
         if self.invariant is not None:
             if not self.invariant_statement and isinstance(
                 getattr(self.invariant, "statement", None), str
@@ -618,8 +636,7 @@ class AlgorithmCardV1:
             ):
                 object.__setattr__(self, "invariant_derivation", self.invariant.derivation)
 
-    @property
-    def epistemic_state(self) -> EpistemicState:
+    def _resolve_epistemic_state(self) -> EpistemicState:
         """Deriva `epistemic_state` exclusivamente dos artefatos de evidência."""
         if self.evidence is not None and hasattr(self.evidence, "empirical_passed"):
             formal_proof = getattr(self.evidence, "formal_proof", None)
@@ -636,6 +653,8 @@ class AlgorithmCardV1:
             if getattr(self.evidence, "empirical_passed", False):
                 return EpistemicState.EMPIRICALLY_VALIDATED
             return EpistemicState.UNVERIFIED
+        if self.claimed_epistemic_state is not None:
+            return self.claimed_epistemic_state
         return self.derived_epistemic_state()
 
     def derived_epistemic_state(self) -> EpistemicState:
@@ -683,6 +702,65 @@ class AlgorithmCardV1:
     def jcs_digest(self) -> str:
         """Retorna o digest SHA-256 JCS (RFC 8785) via `sha256_jcs_canonical`."""
         return sha256_jcs_canonical(self.to_canonical_dict())
+
+    def card_digest_sha256(self) -> str:
+        """Calcula o digest SHA-256 canônico (64 hex minúsculos) do `AlgorithmCardV1`."""
+        algo_val = (
+            self.algorithm_id.value if isinstance(self.algorithm_id, Enum) else self.algorithm_id
+        )
+        family_val = self.family.value if isinstance(self.family, Enum) else self.family
+        gate_val = (
+            self.admission_gate.value
+            if isinstance(self.admission_gate, Enum)
+            else self.admission_gate
+        )
+        adv_val = (
+            self.adversarial_test.to_canonical_dict()
+            if hasattr(self.adversarial_test, "to_canonical_dict")
+            else self.adversarial_test
+        )
+        imp_val = (
+            self.impossibility_bound.to_canonical_dict()
+            if hasattr(self.impossibility_bound, "to_canonical_dict")
+            else self.impossibility_bound
+        )
+        inv_val = (
+            self.invariant.to_canonical_dict()
+            if hasattr(self.invariant, "to_canonical_dict")
+            else (
+                {
+                    "derivation": self.invariant_derivation,
+                    "statement": self.invariant_statement,
+                }
+                if self.invariant is None
+                else self.invariant
+            )
+        )
+        ev_val = (
+            self.evidence.to_canonical_dict()
+            if hasattr(self.evidence, "to_canonical_dict")
+            else None
+        )
+        payload = {
+            "adversarial_test": adv_val,
+            "algorithm_id": algo_val,
+            "epistemic_state": self.epistemic_state.value,
+            "evidence": ev_val,
+            "failure_modes": list(self.failure_modes),
+            "family": family_val,
+            "gate": gate_val,
+            "impossibility_bound": imp_val,
+            "inductive_bias": self.inductive_bias,
+            "invariant": inv_val,
+            "problem_class": self.problem_class,
+            "schema_version": self.schema_version,
+        }
+        raw = b"ARKHE:AACA:ALGORITHM_CARD:v1\x00" + canonical_json_bytes(payload)
+        return hashlib.sha256(raw).hexdigest()
+
+
+AlgorithmCardV1.gate = property(lambda self: self.admission_gate)  # type: ignore[assignment]
+AlgorithmCardV1.epistemic_state = property(AlgorithmCardV1._resolve_epistemic_state)  # type: ignore[assignment]
 
 
 @dataclass(frozen=True)

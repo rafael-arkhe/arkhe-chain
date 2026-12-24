@@ -1,8 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { registerHooks } from 'node:module';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === './client' && context.parentURL?.endsWith('/use-clipboard-copy.ts')) {
+      return nextResolve('./client.ts', context);
+    }
+    return nextResolve(specifier, context);
+  },
+});
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 
@@ -104,9 +114,17 @@ test('ArkheDrawer, LiveStatus e CopyButton são exportados pelo barrel component
   assert.ok(liveStatusSrc.includes('aria-atomic="true"'), 'LiveStatus deve definir aria-atomic="true"');
 
   const copyButtonSrc = readFileSync(join(root, 'components/copy-button.tsx'), 'utf8');
-  assert.ok(copyButtonSrc.includes('role="status"'), 'CopyButton deve manter região role="status" persistente');
-  assert.ok(copyButtonSrc.includes('aria-live="polite"'), 'CopyButton deve anunciar educadamente');
-  assert.ok(copyButtonSrc.includes('copyTextToClipboard'), 'CopyButton deve usar o helper canônico copyTextToClipboard');
+  assert.ok(copyButtonSrc.includes('useClipboardCopy'), 'CopyButton deve delegar cópia para useClipboardCopy');
+  assert.ok(
+    copyButtonSrc.includes('liveRegionProps') ||
+      (copyButtonSrc.includes('role="status"') && copyButtonSrc.includes('aria-live="polite"')),
+    'CopyButton deve manter região role="status" com aria-live="polite"',
+  );
+  assert.equal(
+    copyButtonSrc.includes('navigator.clipboard.writeText'),
+    false,
+    'CopyButton não deve chamar navigator.clipboard.writeText diretamente',
+  );
 });
 
 test('equipe/page.tsx adota SlideOverDialog, botão nativo de membro, labels visíveis, estados ARIA e CopyButton', () => {
@@ -278,22 +296,34 @@ test('auditoria/page.tsx passa busy ao ArkheDrawer e desabilita fechar, inputs P
   );
 });
 
-test('test_copy_button_standardizes_clipboard_failure_and_timer_cleanup', async () => {
+test('useClipboardCopy transita idle -> error na falha de navigator.clipboard e não emite updates nem warnings pós-desmontagem (CopyButton e /auditoria)', async () => {
+  const {
+    CLIPBOARD_COPY_LIVE_REGION_PROPS,
+    createClipboardCopyController,
+  } = await import('../lib/use-clipboard-copy.ts');
   const {
     CLIPBOARD_UNAVAILABLE_ERROR,
     CLIPBOARD_WRITE_ERROR,
     copyTextToClipboard,
   } = await import('../lib/client.ts');
 
-  // 1. Simula navigator.clipboard = undefined e writeText rejeitado sem rejeição não tratada
+  assert.deepEqual(CLIPBOARD_COPY_LIVE_REGION_PROPS, {
+    role: 'status',
+    'aria-live': 'polite',
+    'aria-atomic': 'true',
+  });
+
+  // 0. Helper canônico copyTextToClipboard trata navigator.clipboard = undefined e rejeição sem unhandled rejection
   const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
   try {
     Object.defineProperty(globalThis, 'navigator', {
       value: { clipboard: undefined },
       configurable: true,
     });
-    const unavailable = await copyTextToClipboard('valor-teste');
-    assert.deepEqual(unavailable, { ok: false, error: CLIPBOARD_UNAVAILABLE_ERROR });
+    assert.deepEqual(await copyTextToClipboard('valor-teste'), {
+      ok: false,
+      error: CLIPBOARD_UNAVAILABLE_ERROR,
+    });
 
     Object.defineProperty(globalThis, 'navigator', {
       value: {
@@ -305,8 +335,10 @@ test('test_copy_button_standardizes_clipboard_failure_and_timer_cleanup', async 
       },
       configurable: true,
     });
-    const rejected = await copyTextToClipboard('valor-teste');
-    assert.deepEqual(rejected, { ok: false, error: CLIPBOARD_WRITE_ERROR });
+    assert.deepEqual(await copyTextToClipboard('valor-teste'), {
+      ok: false,
+      error: CLIPBOARD_WRITE_ERROR,
+    });
   } finally {
     if (originalNavigator) {
       Object.defineProperty(globalThis, 'navigator', originalNavigator);
@@ -315,36 +347,172 @@ test('test_copy_button_standardizes_clipboard_failure_and_timer_cleanup', async 
     }
   }
 
-  // 2. Contrato consumidor em components/copy-button.tsx
+  // 1. Transição idle -> error quando navigator.clipboard.writeText falha ou está indisponível
+  const states = [];
+  let errorCalls = 0;
+  const announced = [];
+  const failController = createClipboardCopyController({
+    getOptions: () => ({
+      resetDelayMs: 30,
+      copiedAnnouncement: 'Copiado para a área de transferência.',
+      errorAnnouncement: 'Não foi possível copiar para a área de transferência.',
+      clipboard: {
+        writeText: async () => {
+          throw new Error('Permissão negada');
+        },
+      },
+      onError: () => {
+        errorCalls += 1;
+      },
+      onAnnounce: message => {
+        announced.push(message);
+      },
+    }),
+    onStateChange: state => {
+      states.push(state);
+    },
+  });
+
+  assert.equal(failController.getState().status, 'idle');
+  const failedOk = await failController.copy('arkhe-digest-01');
+  assert.equal(failedOk, false);
+  assert.equal(failController.getState().status, 'error');
+  assert.equal(
+    failController.getState().announcement,
+    'Não foi possível copiar para a área de transferência.',
+  );
+  assert.equal(errorCalls, 1);
+  assert.deepEqual(announced, ['Não foi possível copiar para a área de transferência.']);
+  assert.equal(states[0]?.status, 'error');
+
+  // Reset automático volta para idle após resetDelayMs
+  await new Promise(resolve => setTimeout(resolve, 60));
+  assert.equal(failController.getState().status, 'idle');
+  failController.dispose();
+
+  // Clipboard indisponível também transita idle -> error via copyTextToClipboard
+  const unavailableController = createClipboardCopyController({
+    getOptions: () => ({
+      resetDelayMs: 0,
+      clipboard: null,
+    }),
+  });
+  assert.equal(await unavailableController.copy('sem-clipboard'), false);
+  assert.equal(unavailableController.getState().status, 'error');
+  assert.equal(unavailableController.getState().announcement, CLIPBOARD_UNAVAILABLE_ERROR);
+  unavailableController.dispose();
+
+  // 2. Ausência de updates e warnings pós-desmontagem (promessa pendente + timer pendente)
+  const warnings = [];
+  const originalWarn = console.warn;
+  const originalError = console.error;
+  console.warn = (...args) => warnings.push(args.join(' '));
+  console.error = (...args) => warnings.push(args.join(' '));
+
+  try {
+    let rejectPending;
+    const pendingPromise = new Promise((_, reject) => {
+      rejectPending = reject;
+    });
+    let updatesAfterUnmount = 0;
+    let disposed = false;
+
+    const unmountController = createClipboardCopyController({
+      getOptions: () => ({
+        resetDelayMs: 25,
+        clipboard: {
+          writeText: () => pendingPromise,
+        },
+        onError: () => {
+          if (disposed) updatesAfterUnmount += 1;
+        },
+      }),
+      onStateChange: () => {
+        if (disposed) updatesAfterUnmount += 1;
+      },
+    });
+
+    const copyPromise = unmountController.copy('valor-pendente');
+    disposed = true;
+    unmountController.dispose();
+
+    rejectPending(new Error('Falha após desmontagem'));
+    assert.equal(await copyPromise, false);
+    await new Promise(resolve => setTimeout(resolve, 50));
+
+    assert.equal(
+      updatesAfterUnmount,
+      0,
+      'useClipboardCopy não pode disparar setState ou callbacks após desmontagem',
+    );
+    assert.deepEqual(
+      warnings,
+      [],
+      'Não deve haver warnings de console pós-desmontagem',
+    );
+
+    // Timer de reset pendente deve ser cancelado na desmontagem
+    let timerUpdatesAfterUnmount = 0;
+    let timerDisposed = false;
+    const timerController = createClipboardCopyController({
+      getOptions: () => ({
+        resetDelayMs: 25,
+        clipboard: {
+          writeText: async () => {},
+        },
+      }),
+      onStateChange: () => {
+        if (timerDisposed) timerUpdatesAfterUnmount += 1;
+      },
+    });
+    assert.equal(await timerController.copy('ok'), true);
+    assert.equal(timerController.getState().status, 'copied');
+    timerDisposed = true;
+    timerController.dispose();
+    await new Promise(resolve => setTimeout(resolve, 50));
+    assert.equal(
+      timerUpdatesAfterUnmount,
+      0,
+      'Cleanup de timeout deve cancelar reset agendado ao desmontar',
+    );
+  } finally {
+    console.warn = originalWarn;
+    console.error = originalError;
+  }
+
+  // 3. Verificação nos consumidores CopyButton e /auditoria
   const copyButtonSrc = readFileSync(join(root, 'components/copy-button.tsx'), 'utf8');
   assert.match(
     copyButtonSrc,
-    /import\s*\{[^}]*\bcopyTextToClipboard\b[^}]*\}\s*from\s*['"]@\/lib\/client['"]/,
-    'CopyButton deve importar copyTextToClipboard de @/lib/client',
+    /import\s*\{[^}]*\buseClipboardCopy\b[^}]*\}\s*from\s*['"]@\/lib\/use-clipboard-copy['"]/,
+    'CopyButton deve importar useClipboardCopy de @/lib/use-clipboard-copy',
   );
+  assert.match(copyButtonSrc, /status === 'error'/, 'CopyButton deve tratar status === "error"');
   assert.equal(
     copyButtonSrc.includes('navigator.clipboard'),
     false,
-    'CopyButton não deve acessar navigator.clipboard diretamente',
+    'CopyButton não deve manter handler duplicado com navigator.clipboard',
   );
-  assert.match(
-    copyButtonSrc,
-    /const\s+result\s*=\s*await\s+copyTextToClipboard\(\s*value\s*\);/,
-    'CopyButton deve delegar cópia para copyTextToClipboard(value)',
+  assert.equal(
+    copyButtonSrc.includes('setTimeout'),
+    false,
+    'CopyButton não deve manter timer duplicado após migração para useClipboardCopy',
   );
+
+  const auditoriaSrc = readFileSync(join(root, 'app/auditoria/page.tsx'), 'utf8');
   assert.match(
-    copyButtonSrc,
-    /if\s*\(\s*result\.ok\s*\)[\s\S]*?setStatus\(\s*'copied'\s*\)[\s\S]*?else\s*\{[\s\S]*?setStatus\(\s*'failed'\s*\)[\s\S]*?setAnnouncement\(/,
-    'CopyButton deve resetar status para failed e anunciar erro amigável em pt-BR quando result.ok for false',
+    auditoriaSrc,
+    /import\s*\{[^}]*\buseClipboardCopy\b[^}]*\}\s*from\s*['"]@\/lib\/use-clipboard-copy['"]/,
+    '/auditoria deve importar useClipboardCopy de @/lib/use-clipboard-copy',
   );
-  assert.match(
-    copyButtonSrc,
-    /mountedRef\s*=\s*useRef\(\s*true\s*\)/,
-    'CopyButton deve rastrear mountedRef para evitar atualização/timer após desmontagem',
+  assert.equal(
+    auditoriaSrc.includes('navigator.clipboard'),
+    false,
+    '/auditoria não deve manter handler duplicado com navigator.clipboard',
   );
-  assert.match(
-    copyButtonSrc,
-    /useEffect\(\(\)\s*=>\s*\{[\s\S]*?return\s*\(\)\s*=>\s*\{[\s\S]*?mountedRef\.current\s*=\s*false;[\s\S]*?clearTimeout\(\s*timerRef\.current\s*\)/,
-    'CopyButton deve limpar timerRef.current e marcar mountedRef = false no useEffect de desmontagem',
+  assert.equal(
+    auditoriaSrc.includes('copyLinkTimerRef'),
+    false,
+    '/auditoria não deve manter copyLinkTimerRef duplicado',
   );
 });

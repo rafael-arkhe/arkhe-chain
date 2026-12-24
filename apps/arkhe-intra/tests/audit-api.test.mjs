@@ -20,10 +20,12 @@ const { AUDIT_ACTION_LABELS } = await import('../lib/audit-labels.mjs');
 
 const credentials = JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, 'credentials.json'), 'utf8'));
 const tokens = Object.fromEntries(
-  credentials.map(cred => {
-    const result = login(cred.email, cred.password);
-    return [result.user.role, result.token];
-  }),
+  await Promise.all(
+    credentials.map(async cred => {
+      const result = await login(cred.email, cred.password);
+      return [result.user.role, result.token];
+    }),
+  ),
 );
 
 async function apiCall(pathWithQuery, role, method = 'GET') {
