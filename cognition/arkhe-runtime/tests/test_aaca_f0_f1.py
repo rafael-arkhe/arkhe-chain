@@ -1,0 +1,610 @@
+"""Testes consumidores e fail-closed da AACA — Fase F0 e Fase F1 (Walking Skeleton A3)."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+import numpy as np
+import pytest
+from arkhe_runtime.aaca import (
+    A3LogisticRegression,
+    A3LogisticRegressionProtocol,
+    AacaContractError,
+    AacaGateEvaluator,
+    AacaGateEvaluatorProtocol,
+    AdversarialTestSpec,
+    AlgorithmCardV1,
+    AlgorithmFamily,
+    AlgorithmId,
+    ConformalCoverageReport,
+    EceReport,
+    EpistemicState,
+    EvidenceBundle,
+    FormalProofArtifact,
+    GateId,
+    ImpossibilityBound,
+    ImpossibilityBoundKind,
+    InvariantSpec,
+    InvariantType,
+    ReconciliationRecord,
+    RejectionCode,
+    admit_algorithm_to_runtime,
+    build_a3_algorithm_card,
+    compute_conformal_coverage_report,
+    compute_ece_report,
+    derive_epistemic_state,
+    load_a3_lean_convexity_proof,
+    reconcile_runtime_failure,
+    validate_algorithm_card,
+    verify_signed_finality_receipt,
+)
+from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, generate_evaluator_keypair
+from arkhe_runtime.experiment_contract import (
+    AcceptanceCriteria,
+    ActorIdentity,
+    CodeIdentity,
+    DatasetIdentity,
+    EnvironmentIdentity,
+    ExperimentManifest,
+    ModelIdentity,
+    OperationalLimits,
+    PromptConfigIdentity,
+)
+from arkhe_runtime.operational_governance import (
+    OPERATIONAL_GOVERNANCE_VERSION,
+    EffectLedgerState,
+    OperationalActionRequest,
+    OperationalEnvelope,
+    OperationalGovernanceController,
+    RootPolicy,
+    issue_capability_token,
+)
+
+NOW = 1_760_000_000
+
+
+def _hex64(char: str) -> str:
+    return char * 64
+
+
+def _make_separable_dataset() -> tuple[np.ndarray, np.ndarray]:
+    """Gera dataset linearmente separável determinístico para testar A-G2 (separação perfeita)."""
+    rng = np.random.default_rng(42)
+    n_half = 40
+    x_neg = rng.normal(loc=[-3.0, -3.0], scale=0.35, size=(n_half, 2))
+    x_pos = rng.normal(loc=[3.0, 3.0], scale=0.35, size=(n_half, 2))
+    x = np.vstack([x_neg, x_pos])
+    y = np.concatenate([np.zeros(n_half, dtype=np.int64), np.ones(n_half, dtype=np.int64)])
+    return x, y
+
+
+def _make_calibrated_datasets() -> tuple[
+    tuple[np.ndarray, np.ndarray],
+    tuple[np.ndarray, np.ndarray],
+    tuple[np.ndarray, np.ndarray],
+    tuple[np.ndarray, np.ndarray],
+]:
+    """Gera splits determinísticos treino/calibração/teste-ID/teste-shift sob modelo logístico."""
+    rng = np.random.default_rng(2026)
+    true_w = np.array([1.2, -0.9], dtype=np.float64)
+    true_b = 0.1
+
+    def _sample(n: int, shift: float = 0.0) -> tuple[np.ndarray, np.ndarray]:
+        x = rng.normal(loc=shift, scale=1.0, size=(n, 2))
+        logits = x @ true_w + true_b
+        probs = 1.0 / (1.0 + np.exp(-logits))
+        y = (rng.uniform(0.0, 1.0, size=n) < probs).astype(np.int64)
+        return x, y
+
+    return _sample(240, 0.0), _sample(120, 0.0), _sample(120, 0.0), _sample(120, 0.25)
+
+
+def _make_runtime_governance_fixture() -> dict[str, object]:
+    authority_priv, authority_pub = generate_evaluator_keypair()
+    verifier_priv, verifier_pub = generate_evaluator_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=[authority_pub, verifier_pub])
+    root_policy = RootPolicy(
+        policy_id="root-policy-aaca-v1",
+        policy_authority_id="p0-aaca-authority",
+        allowed_scopes=("bounded_algorithm_admission",),
+        allowed_environments=("sandbox-qualified",),
+        allowed_actions=("admit_algorithm_a3",),
+        max_token_ttl_s=3600,
+    )
+    manifest = ExperimentManifest(
+        experiment_id="exp-aaca-a3-f1",
+        model=ModelIdentity(model_id="aaca-a3-logistic", model_digest=_hex64("a"), version="1.0"),
+        code=CodeIdentity(
+            repo="rafael-arkhe/arkhe-chain",
+            commit_sha="b" * 40,
+            code_digest=_hex64("b"),
+        ),
+        prompt_config=PromptConfigIdentity(
+            prompt_digest=_hex64("c"),
+            config_digest=_hex64("d"),
+            tools=("action_gate", "effect_ledger"),
+            parameters={"algorithm": "A3"},
+        ),
+        dataset=DatasetIdentity(
+            dataset_id="aaca-a3-walking-skeleton-v1",
+            dataset_digest=_hex64("e"),
+            split="train_cal_test_shift",
+            seeds=(42, 2026),
+        ),
+        environment=EnvironmentIdentity(
+            runtime_digest=_hex64("1"),
+            hardware_spec="cpu-x86_64-sandbox-qualified",
+            hardware_digest=_hex64("2"),
+            limits=OperationalLimits(
+                max_budget_usd=2.0,
+                max_wall_time_secs=120.0,
+                checkpoint_policy="mandatory_pre_promotion",
+                rollback_policy="atomic_verifiable_to_frozen_baseline",
+                authorization_scope=("sandbox-qualified",),
+            ),
+        ),
+        executor=ActorIdentity(
+            actor_id="aaca-runtime-executor",
+            role="executor",
+            version="1.0",
+            credential_id="cred-aaca-exec",
+            process_id="proc-aaca-exec",
+        ),
+        evaluator=ActorIdentity(
+            actor_id="aaca-independent-verifier",
+            role="evaluator",
+            version="1.0",
+            credential_id="cred-aaca-verif",
+            process_id="proc-aaca-verif",
+        ),
+        criteria=AcceptanceCriteria(
+            protocol_id=OPERATIONAL_GOVERNANCE_VERSION,
+            protocol_version="1.0",
+            approval_conditions=("a_g2_passed", "lean4_convexity_verified", "conformal_shift_ok"),
+            refutation_conditions=("separation_unhandled", "coverage_erosion", "unlabeled_claim"),
+            declared_scope="bounded_algorithm_admission",
+            allows_global_agi_claim=False,
+            grants_execution_authority=False,
+        ),
+        created_at=NOW - 100,
+    )
+    envelope = OperationalEnvelope(
+        envelope_id="env-aaca-a3-v1",
+        scope="bounded_algorithm_admission",
+        qualified_environment="sandbox-qualified",
+        allowed_actions=("admit_algorithm_a3",),
+        max_rate_per_minute=10.0,
+        max_cost_usd=1.5,
+        max_latency_ms=250.0,
+        valid_from=NOW - 60,
+        valid_until=NOW + 1800,
+        manifest_digest=manifest.artifact_digest(),
+        dependency_root_digest=manifest.dependency_graph().root_digest(),
+    )
+    token = issue_capability_token(
+        token_id="cap-aaca-a3-001",
+        root_policy=root_policy,
+        issuer_id="p0-aaca-authority",
+        holder_id="aaca-runtime-executor",
+        allowed_scopes=("bounded_algorithm_admission",),
+        allowed_actions=("admit_algorithm_a3",),
+        qualified_environment="sandbox-qualified",
+        issued_at=NOW - 30,
+        expires_at=NOW + 900,
+        nonce="nonce-aaca-001",
+        issuer_private_key_hex=authority_priv,
+    )
+    controller = OperationalGovernanceController(
+        root_policy=root_policy,
+        key_registry=registry,
+        active_manifests={manifest.experiment_id: manifest},
+    )
+    return {
+        "registry": registry,
+        "manifest": manifest,
+        "envelope": envelope,
+        "token": token,
+        "controller": controller,
+        "verifier_priv": verifier_priv,
+    }
+
+
+def _make_action_request(
+    fx: dict[str, object],
+    *,
+    op_char: str = "3",
+    idem_key: str = "aaca-a3-idem-001",
+) -> OperationalActionRequest:
+    return OperationalActionRequest(
+        operation_id=_hex64(op_char),
+        prepare_id=f"prep-{idem_key}",
+        idempotency_key=idem_key,
+        action="admit_algorithm_a3",
+        scope="bounded_algorithm_admission",
+        environment="sandbox-qualified",
+        actor_id="aaca-runtime-executor",
+        requested_at=NOW,
+        estimated_cost_usd=0.25,
+        estimated_latency_ms=40.0,
+        current_rate_per_minute=1.0,
+        payload_digest=_hex64("7"),
+        manifest=fx["manifest"],  # type: ignore[arg-type]
+        capability_token=fx["token"],  # type: ignore[arg-type]
+        envelope=fx["envelope"],  # type: ignore[arg-type]
+        claims_global_agi=False,
+    )
+
+
+def test_a3_logistic_regression_walking_skeleton_e2e() -> None:
+    """Teste consumidor E2E do Walking Skeleton A3 ponta a ponta (Planos A→B→C→D→E)."""
+    solver = A3LogisticRegression(auto_l2_lambda=1.0)
+    evaluator = AacaGateEvaluator()
+    assert isinstance(solver, A3LogisticRegressionProtocol)
+    assert isinstance(evaluator, AacaGateEvaluatorProtocol)
+
+    # 1) Separação perfeita controlada em A-G2 (mecanismo ativo -> L2 automático + convergência).
+    x_sep, y_sep = _make_separable_dataset()
+    sep_result = solver.fit(x_sep, y_sep, detect_separation=True, l2_lambda=0.0)
+    assert sep_result.converged is True
+    assert sep_result.separation_diagnostic.separable_detected is True
+    assert sep_result.separation_diagnostic.l2_regularization_applied is True
+    assert sep_result.separation_diagnostic.l2_lambda == pytest.approx(1.0)
+    assert sep_result.score_residual_inf < 1e-6
+
+    # 2) Calibração ECE + cobertura split-conformal 1-alpha sob shift (Plano B / S3).
+    (x_tr, y_tr), (x_cal, y_cal), (x_id, y_id), (x_sh, y_sh) = _make_calibrated_datasets()
+    cal_result = solver.fit(x_tr, y_tr, detect_separation=True, l2_lambda=0.5)
+    assert cal_result.converged is True
+    assert cal_result.score_residual_inf < 1e-6
+
+    p_cal = solver.predict_proba(x_cal, cal_result)
+    p_id = solver.predict_proba(x_id, cal_result)
+    p_sh = solver.predict_proba(x_sh, cal_result)
+
+    ece_report = compute_ece_report(
+        p_id,
+        y_id.tolist(),
+        max_ece_threshold=0.15,
+        shifted_probabilities=p_sh,
+        shifted_labels=y_sh.tolist(),
+    )
+    assert ece_report.passed is True
+
+    conformal_report = compute_conformal_coverage_report(
+        p_cal,
+        y_cal.tolist(),
+        p_id,
+        y_id.tolist(),
+        p_sh,
+        y_sh.tolist(),
+        alpha=0.10,
+        max_coverage_erosion=0.10,
+    )
+    assert conformal_report.passed is True
+    assert conformal_report.target_coverage == pytest.approx(0.90)
+    assert conformal_report.empirical_coverage_shift >= 0.80
+
+    # 3) Prova de convexidade em Lean 4 vinculada por SHA-256 (Plano C / S2).
+    formal_proof = load_a3_lean_convexity_proof()
+    assert formal_proof.verified_no_sorry is True
+    assert "logisticLoss_strictConvexOn" in formal_proof.theorem_names
+    assert len(formal_proof.artifact_hash) == 64
+
+    # 4) AlgorithmCardV1 + derivação de epistemic_state + avaliação do Gate A-G2 (Planos A & D).
+    evidence = EvidenceBundle(
+        ece_report=ece_report,
+        conformal_report=conformal_report,
+        formal_proof=formal_proof,
+        adversarial_test_passed=True,
+        separation_diagnostic=sep_result.separation_diagnostic,
+        score_equation_residual=sep_result.score_residual_inf,
+        observed_sample_size=len(x_tr),
+    )
+    card = build_a3_algorithm_card(evidence, feature_dim=x_tr.shape[1])
+    assert card.epistemic_state is EpistemicState.FORMALLY_VERIFIED
+
+    decision = evaluator.evaluate_gate(card, target_gate=GateId.A_G2, now=NOW)
+    assert decision.approved is True
+    assert decision.rejection_code is None
+    assert decision.epistemic_state is EpistemicState.FORMALLY_VERIFIED
+
+    # 5) Admissão via ActionGate + Effect Ledger -> signed_finality_receipt (Plano E / S5).
+    fx = _make_runtime_governance_fixture()
+    controller: OperationalGovernanceController = fx["controller"]  # type: ignore[assignment]
+    registry: EvaluatorKeyRegistry = fx["registry"]  # type: ignore[assignment]
+    verifier_priv: str = fx["verifier_priv"]  # type: ignore[assignment]
+
+    action_req = _make_action_request(fx, op_char="3", idem_key="aaca-a3-idem-001")
+    action_decision, commit_transition, finality_receipt = admit_algorithm_to_runtime(
+        card=card,
+        gate_decision=decision,
+        controller=controller,
+        action_request=action_req,
+        verifier_id="aaca-independent-verifier",
+        verifier_private_key_hex=verifier_priv,
+        now=NOW,
+    )
+    assert action_decision.approved is True
+    assert commit_transition.to_state is EffectLedgerState.COMMIT
+    assert finality_receipt.effect_ledger_state == EffectLedgerState.COMMIT.value
+    assert finality_receipt.epistemic_state is EpistemicState.FORMALLY_VERIFIED
+    verified_digest = verify_signed_finality_receipt(finality_receipt, key_registry=registry)
+    assert verified_digest == finality_receipt.receipt_digest_sha256()
+
+    # 6) Falha em runtime -> ReconciliationRecord + bloqueio de re-admissão sem re-auditoria (S6).
+    recon = reconcile_runtime_failure(
+        finality_receipt=finality_receipt,
+        controller=controller,
+        failure_reason="post_deploy_shift_ece_breach",
+        now=NOW + 10,
+    )
+    assert isinstance(recon, ReconciliationRecord)
+    assert recon.reaudit_required is True
+    assert recon.reconciled is False
+    assert recon.rejection_code is RejectionCode.REJECTED_UNRECONCILED_FAILURE
+
+    second_req = _make_action_request(fx, op_char="4", idem_key="aaca-a3-idem-002")
+    with pytest.raises(AacaContractError) as exc_info:
+        admit_algorithm_to_runtime(
+            card=card,
+            gate_decision=decision,
+            controller=controller,
+            action_request=second_req,
+            verifier_id="aaca-independent-verifier",
+            verifier_private_key_hex=verifier_priv,
+            pending_reconciliations=(recon,),
+            now=NOW + 20,
+        )
+    assert exc_info.value.rejection_code is RejectionCode.REJECTED_UNRECONCILED_FAILURE
+
+
+def test_epistemic_state_rejects_unlabeled_formal_claim() -> None:
+    """Seam S4 / AACA-I9: FORMALLY_VERIFIED sem formal_proof retorna REJECTED_UNLABELED_CLAIM."""
+    evidence_without_proof = EvidenceBundle(
+        ece_report=EceReport(
+            ece=0.04,
+            max_ece_threshold=0.15,
+            num_bins=10,
+            sample_size=100,
+            passed=True,
+        ),
+        conformal_report=ConformalCoverageReport(
+            alpha=0.10,
+            target_coverage=0.90,
+            empirical_coverage_id=0.91,
+            empirical_coverage_shift=0.88,
+            max_coverage_erosion=0.10,
+            quantile_threshold=0.42,
+            passed=True,
+        ),
+        formal_proof=None,
+        adversarial_test_passed=True,
+        observed_sample_size=100,
+    )
+
+    with pytest.raises(AacaContractError) as exc_info:
+        derive_epistemic_state(
+            evidence_without_proof,
+            claimed_state=EpistemicState.FORMALLY_VERIFIED,
+        )
+    assert exc_info.value.rejection_code is RejectionCode.REJECTED_UNLABELED_CLAIM
+
+    # Também rejeita via AacaGateEvaluator quando o AlgorithmCardV1 afirma FORMALLY_VERIFIED sem prova.
+    card_unlabeled = AlgorithmCardV1(
+        algorithm_id=AlgorithmId.A3,
+        family=AlgorithmFamily.F1_LINEAR,
+        gate=GateId.A_G2,
+        invariant=InvariantSpec(
+            statement="Xᵀ(y - p) = 0",
+            derivation="Derivada primeira da log-verossimilhança negativa.",
+            invariant_type=InvariantType.OPTIMIZATION,
+        ),
+        failure_modes=("perfect_linear_separation",),
+        adversarial_test=AdversarialTestSpec(
+            name="test_a3_separable_dataset_fails_without_detection",
+            mechanism_removed="perfect_separation_detection_and_l2_regularization",
+            expected_failure="MLE diverge em dados separáveis.",
+        ),
+        impossibility_bound=ImpossibilityBound(
+            kind=ImpossibilityBoundKind.VC,
+            expression="d_VC = d + 1",
+            vc_dimension=3,
+            min_samples_required=15,
+        ),
+        problem_class="classificacao_binaria_linear",
+        inductive_bias="log_odds_linear",
+        evidence=evidence_without_proof,
+        epistemic_state=EpistemicState.FORMALLY_VERIFIED,
+    )
+    decision = AacaGateEvaluator().evaluate_gate(card_unlabeled, target_gate=GateId.A_G2, now=NOW)
+    assert decision.approved is False
+    assert decision.rejection_code is RejectionCode.REJECTED_UNLABELED_CLAIM
+
+
+def test_a3_separable_dataset_fails_without_detection() -> None:
+    """Teste adversarial S1/AACA-I2: remover detecção de separação perfeita falha em dados separáveis."""
+    x_sep, y_sep = _make_separable_dataset()
+    solver = A3LogisticRegression(auto_l2_lambda=1.0)
+
+    # Com mecanismo removido (`detect_separation=False`, `l2_lambda=0.0`): ajuste falha/diverge.
+    unprotected = solver.fit(x_sep, y_sep, detect_separation=False, l2_lambda=0.0)
+    assert unprotected.converged is False
+    assert unprotected.separation_diagnostic.l2_regularization_applied is False
+
+    # O gate A-G2 bloqueia fail-closed com REJECTED_SEPARATION_UNHANDLED.
+    formal_proof = load_a3_lean_convexity_proof()
+    evidence = EvidenceBundle(
+        ece_report=EceReport(
+            ece=0.03,
+            max_ece_threshold=0.15,
+            num_bins=10,
+            sample_size=len(x_sep),
+            passed=True,
+        ),
+        conformal_report=ConformalCoverageReport(
+            alpha=0.10,
+            target_coverage=0.90,
+            empirical_coverage_id=0.92,
+            empirical_coverage_shift=0.89,
+            max_coverage_erosion=0.10,
+            quantile_threshold=0.30,
+            passed=True,
+        ),
+        formal_proof=formal_proof,
+        adversarial_test_passed=True,
+        separation_diagnostic=unprotected.separation_diagnostic,
+        score_equation_residual=unprotected.score_residual_inf,
+        observed_sample_size=len(x_sep),
+    )
+    card = build_a3_algorithm_card(evidence, feature_dim=x_sep.shape[1])
+    decision = AacaGateEvaluator().evaluate_gate(card, target_gate=GateId.A_G2, now=NOW)
+    assert decision.approved is False
+    assert decision.rejection_code is RejectionCode.REJECTED_SEPARATION_UNHANDLED
+
+
+def test_gate_evaluator_rejects_cross_gate_inference_aaca_i12() -> None:
+    """AACA-I12: aprovação por inferência a partir de outro gate retorna REJECTED_GATE_INFERENCE."""
+    formal_proof = load_a3_lean_convexity_proof()
+    card = build_a3_algorithm_card(
+        EvidenceBundle(
+            formal_proof=formal_proof,
+            adversarial_test_passed=True,
+            observed_sample_size=60,
+        ),
+        feature_dim=2,
+    )
+    evaluator = AacaGateEvaluator()
+
+    inferred_decision = evaluator.evaluate_gate(
+        card,
+        target_gate=GateId.A_G2,
+        inferred_from_gate=GateId.A_G1,
+        now=NOW,
+    )
+    assert inferred_decision.approved is False
+    assert inferred_decision.rejection_code is RejectionCode.REJECTED_GATE_INFERENCE
+    assert inferred_decision.inferred_from_gate is GateId.A_G1
+
+    mismatched_gate = evaluator.evaluate_gate(card, target_gate=GateId.A_G1, now=NOW)
+    assert mismatched_gate.approved is False
+    assert mismatched_gate.rejection_code is RejectionCode.REJECTED_GATE_INFERENCE
+
+
+def test_card_rejects_missing_mechanism_removed_and_unscoped_proof() -> None:
+    """Seams S1 e S2: rejeita ausência de mechanism_removed e prova formal sem escopo/hash."""
+    formal_proof = load_a3_lean_convexity_proof()
+    valid_card = build_a3_algorithm_card(
+        EvidenceBundle(formal_proof=formal_proof, observed_sample_size=50),
+        feature_dim=2,
+    )
+    validate_algorithm_card(valid_card)
+
+    # S1: mechanism_removed vazio -> REJECTED_UNTESTED_MECHANISM.
+    bad_s1_card = replace(
+        valid_card,
+        adversarial_test=AdversarialTestSpec(
+            name="sem_mecanismo",
+            mechanism_removed="   ",
+            expected_failure="alguma falha",
+        ),
+    )
+    with pytest.raises(AacaContractError) as exc_s1:
+        validate_algorithm_card(bad_s1_card)
+    assert exc_s1.value.rejection_code is RejectionCode.REJECTED_UNTESTED_MECHANISM
+
+    # S2: formal_proof sem hash SHA-256 válido -> REJECTED_UNSCOPED_PROOF.
+    bad_proof = FormalProofArtifact(
+        property_id="AACA-A3",
+        assumptions=("real_valued",),
+        artifact_hash="not-a-sha256",
+        lean_module="AacaA3LogisticConvexity",
+        theorem_names=("logisticLoss_strictConvexOn",),
+        verified_no_sorry=True,
+    )
+    with pytest.raises(AacaContractError) as exc_s2:
+        derive_epistemic_state(EvidenceBundle(formal_proof=bad_proof))
+    assert exc_s2.value.rejection_code is RejectionCode.REJECTED_UNSCOPED_PROOF
+
+
+def test_runtime_admission_rejects_unapproved_gate_decision_s5() -> None:
+    """Seam S5: nenhum algoritmo entra em runtime sem GateDecision aprovado."""
+    formal_proof = load_a3_lean_convexity_proof()
+    card = build_a3_algorithm_card(
+        EvidenceBundle(formal_proof=formal_proof, observed_sample_size=50),
+        feature_dim=2,
+    )
+    rejected_decision = AacaGateEvaluator().evaluate_gate(
+        card,
+        target_gate=GateId.A_G2,
+        now=NOW,
+    )
+    assert rejected_decision.approved is False
+
+    fx = _make_runtime_governance_fixture()
+    controller: OperationalGovernanceController = fx["controller"]  # type: ignore[assignment]
+    verifier_priv: str = fx["verifier_priv"]  # type: ignore[assignment]
+    req = _make_action_request(fx, op_char="5", idem_key="aaca-a3-unapproved")
+
+    with pytest.raises(AacaContractError) as exc_info:
+        admit_algorithm_to_runtime(
+            card=card,
+            gate_decision=rejected_decision,
+            controller=controller,
+            action_request=req,
+            verifier_id="aaca-independent-verifier",
+            verifier_private_key_hex=verifier_priv,
+            now=NOW,
+        )
+    assert exc_info.value.rejection_code is RejectionCode.REJECTED_NO_ADMISSION
+
+
+def test_conformal_coverage_erosion_and_impossibility_bound_fail_closed() -> None:
+    """Seams S3 / AACA-I3 / AACA-I8 / AACA-I11: erosão conformal, VC insuficiente e NFL vazio falham fechado."""
+    formal_proof = load_a3_lean_convexity_proof()
+    eroded_conformal = ConformalCoverageReport(
+        alpha=0.10,
+        target_coverage=0.90,
+        empirical_coverage_id=0.91,
+        empirical_coverage_shift=0.55,
+        max_coverage_erosion=0.10,
+        quantile_threshold=0.25,
+        passed=False,
+    )
+    eroded_card = build_a3_algorithm_card(
+        EvidenceBundle(
+            ece_report=EceReport(
+                ece=0.04,
+                max_ece_threshold=0.15,
+                num_bins=10,
+                sample_size=80,
+                passed=True,
+            ),
+            conformal_report=eroded_conformal,
+            formal_proof=formal_proof,
+            adversarial_test_passed=True,
+            observed_sample_size=80,
+        ),
+        feature_dim=2,
+    )
+    eroded_decision = AacaGateEvaluator().evaluate_gate(
+        eroded_card,
+        target_gate=GateId.A_G2,
+        now=NOW,
+    )
+    assert eroded_decision.approved is False
+    assert eroded_decision.rejection_code is RejectionCode.REJECTED_COVERAGE_EROSION
+
+    # AACA-I3: n observado abaixo do limite VC (d_VC * 5 = 15).
+    undersampled_card = build_a3_algorithm_card(
+        EvidenceBundle(formal_proof=formal_proof, observed_sample_size=4),
+        feature_dim=2,
+    )
+    with pytest.raises(AacaContractError) as exc_vc:
+        validate_algorithm_card(undersampled_card)
+    assert exc_vc.value.rejection_code is RejectionCode.REJECTED_IMPOSSIBILITY_BOUND
+
+    # AACA-I8: problem_class ou inductive_bias vazio falha fechado.
+    missing_nfl_card = replace(eroded_card, inductive_bias="   ")
+    with pytest.raises(AacaContractError) as exc_nfl:
+        validate_algorithm_card(missing_nfl_card)
+    assert exc_nfl.value.rejection_code is RejectionCode.REJECTED_INVALID_CARD
