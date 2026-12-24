@@ -7,6 +7,9 @@ import {
   DEFAULT_GOVTECH_FILTER_ALL,
   DEFAULT_GOVTECH_TAB,
   DEFAULT_GOV_BLOB_REVOKE_DELAY_MS,
+  GOV_CASE_DRAFT_DEBOUNCE_MS,
+  GOV_CASE_DRAFT_STORAGE_KEY,
+  GOV_CASE_MAX_ITEMS,
   GOV_MAX_BUNDLE_BYTES,
   GOV_MAX_PEM_BYTES,
   GOV_MAX_SOURCE_BYTES,
@@ -14,14 +17,20 @@ import {
   GOVTECH_TABS,
   buildGovTechQueryUrl,
   buildGovTechUrl,
+  clearGovCaseDraft,
   filterGovEvidenceEvents,
+  formatGovDraftSavedTime,
   formatGovEvidenceCsv,
+  hasGovCaseDraftContent,
+  isGovSaveShortcut,
   parseGovTechQueryState,
   parseGovTechTab,
+  readGovCaseDraft,
   readGovSigningPem,
   readGovSourceDigest,
   readGovVerifyBundle,
   triggerGovBlobDownload,
+  writeGovCaseDraft,
 } from '../lib/govtech-tabs.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -1157,6 +1166,173 @@ test('test_govtech_app_copy_case_link_handles_clipboard_failure_and_cleans_timer
     /useEffect\(\(\)\s*=>\s*\{[\s\S]*?return\s*\(\)\s*=>\s*\{[\s\S]*?clearTimeout\(\s*linkTimerRef\.current\s*\)/,
     'govtech-app.tsx deve limpar linkTimerRef.current no useEffect de desmontagem',
   );
+});
+
+test('test_govtech_new_case_persists_draft_guards_unload_and_supports_save_shortcut', () => {
+  assert.equal(GOV_CASE_DRAFT_STORAGE_KEY, 'arkhe-govtech:draft:new-case:v1');
+  assert.equal(GOV_CASE_DRAFT_DEBOUNCE_MS, 500);
+  assert.equal(GOV_CASE_MAX_ITEMS, 256);
+
+  // 1. Round-trip determinístico de writeGovCaseDraft / readGovCaseDraft / clearGovCaseDraft
+  const store = new Map();
+  const memoryStorage = {
+    getItem: key => (store.has(key) ? store.get(key) : null),
+    setItem: (key, value) => {
+      store.set(key, value);
+    },
+    removeItem: key => {
+      store.delete(key);
+    },
+  };
+
+  const fixedNow = () => new Date('2026-04-10T14:35:00.000Z');
+  const sampleDraft = {
+    title: 'Liquidação de equipamentos do laboratório',
+    reference: 'PROC-2026/042',
+    agency: 'secti',
+    kind: 'despesa',
+    body: 'Aquisição de espectrômetro com revisão independente.',
+    source: 'a'.repeat(64),
+    items: [
+      { label: 'Espectrômetro óptico', amount: '12500,00' },
+      { label: 'Calibração inicial', amount: '1500,00' },
+    ],
+  };
+
+  const written = writeGovCaseDraft(sampleDraft, memoryStorage, fixedNow);
+  assert.deepEqual(written, {
+    ...sampleDraft,
+    updatedAt: '2026-04-10T14:35:00.000Z',
+  });
+  assert.ok(store.has(GOV_CASE_DRAFT_STORAGE_KEY));
+
+  const restored = readGovCaseDraft(memoryStorage, {
+    validAgencies: ['secti', 'semed'],
+    validKinds: ['despesa', 'licitacao'],
+    defaultAgency: 'semed',
+    defaultKind: 'licitacao',
+  });
+  assert.deepEqual(restored, written);
+
+  // Sanitização de agency/kind inválidos na leitura
+  const sanitized = readGovCaseDraft(memoryStorage, {
+    validAgencies: ['semed', 'sesau'],
+    validKinds: ['licitacao', 'atendimento'],
+    defaultAgency: 'sesau',
+    defaultKind: 'atendimento',
+  });
+  assert.equal(sanitized?.agency, 'sesau');
+  assert.equal(sanitized?.kind, 'atendimento');
+
+  // Limite de itens <= 256 na escrita e na leitura
+  const manyItems = Array.from({ length: 300 }, (_, idx) => ({
+    label: `Item ${idx + 1}`,
+    amount: '10,00',
+  }));
+  const writtenCapped = writeGovCaseDraft({ ...sampleDraft, items: manyItems }, memoryStorage, fixedNow);
+  assert.equal(writtenCapped?.items.length, GOV_CASE_MAX_ITEMS);
+
+  store.set(
+    GOV_CASE_DRAFT_STORAGE_KEY,
+    JSON.stringify({ ...sampleDraft, items: manyItems, updatedAt: '2026-04-10T14:35:00.000Z' }),
+  );
+  const readCapped = readGovCaseDraft(memoryStorage);
+  assert.equal(readCapped?.items.length, GOV_CASE_MAX_ITEMS);
+
+  // Lista vazia de itens normaliza para [1..256]
+  store.set(
+    GOV_CASE_DRAFT_STORAGE_KEY,
+    JSON.stringify({ ...sampleDraft, items: [], updatedAt: '2026-04-10T14:35:00.000Z' }),
+  );
+  const readEmptyItems = readGovCaseDraft(memoryStorage);
+  assert.deepEqual(readEmptyItems?.items, [{ label: '', amount: '' }]);
+
+  // Fallback seguro para JSON corrompido e payloads não-objeto (limpa sem lançar exceção)
+  for (const corrupted of ['{invalido', 'null', '[]', '"texto"', '42', '{}', '{"title":"ok","items":"bad"}', '{"title":"ok","items":[null,42]}']) {
+    store.set(GOV_CASE_DRAFT_STORAGE_KEY, corrupted);
+    assert.equal(readGovCaseDraft(memoryStorage), null);
+    assert.equal(store.has(GOV_CASE_DRAFT_STORAGE_KEY), false);
+  }
+
+  // Coerção de campos não-string para string sem lançar exceção
+  store.set(
+    GOV_CASE_DRAFT_STORAGE_KEY,
+    JSON.stringify({
+      title: 'Processo válido',
+      reference: 123,
+      agency: null,
+      kind: 'despesa',
+      body: undefined,
+      source: false,
+      items: [{ label: 99, amount: '50,00' }],
+      updatedAt: '2026-04-10T14:35:00.000Z',
+    }),
+  );
+  const coerced = readGovCaseDraft(memoryStorage);
+  assert.equal(coerced?.title, 'Processo válido');
+  assert.equal(coerced?.reference, '');
+  assert.equal(coerced?.agency, '');
+  assert.equal(coerced?.body, '');
+  assert.equal(coerced?.source, '');
+  assert.deepEqual(coerced?.items, [{ label: '', amount: '50,00' }]);
+
+  // clearGovCaseDraft remove a chave
+  clearGovCaseDraft(memoryStorage);
+  assert.equal(store.has(GOV_CASE_DRAFT_STORAGE_KEY), false);
+  assert.equal(readGovCaseDraft(memoryStorage), null);
+
+  // Storage indisponível ou com QuotaExceededError falha fechado sem lançar exceção
+  assert.equal(writeGovCaseDraft(sampleDraft, null, fixedNow), null);
+  assert.equal(readGovCaseDraft(null), null);
+  assert.doesNotThrow(() => clearGovCaseDraft(null));
+
+  const quotaStorage = {
+    getItem() {
+      throw new Error('SecurityError');
+    },
+    setItem() {
+      throw new Error('QuotaExceededError');
+    },
+    removeItem() {
+      throw new Error('SecurityError');
+    },
+  };
+  assert.equal(writeGovCaseDraft(sampleDraft, quotaStorage, fixedNow), null);
+  assert.equal(readGovCaseDraft(quotaStorage), null);
+  assert.doesNotThrow(() => clearGovCaseDraft(quotaStorage));
+
+  // 2. hasGovCaseDraftContent
+  assert.equal(hasGovCaseDraftContent(null), false);
+  assert.equal(hasGovCaseDraftContent(undefined), false);
+  assert.equal(
+    hasGovCaseDraftContent({
+      title: '   ',
+      reference: '',
+      agency: 'secti',
+      kind: 'despesa',
+      body: '  ',
+      source: '',
+      items: [{ label: ' ', amount: '' }],
+    }),
+    false,
+  );
+  assert.equal(hasGovCaseDraftContent({ title: 'Título' }), true);
+  assert.equal(hasGovCaseDraftContent({ reference: 'PROC-1' }), true);
+  assert.equal(hasGovCaseDraftContent({ body: 'Justificativa' }), true);
+  assert.equal(hasGovCaseDraftContent({ source: 'a'.repeat(64) }), true);
+  assert.equal(hasGovCaseDraftContent({ items: [{ label: 'Item', amount: '' }] }), true);
+  assert.equal(hasGovCaseDraftContent({ items: [{ label: '', amount: '10,00' }] }), true);
+
+  // 3. isGovSaveShortcut e formatGovDraftSavedTime
+  assert.equal(isGovSaveShortcut({ key: 's', ctrlKey: true }), true);
+  assert.equal(isGovSaveShortcut({ key: 'S', metaKey: true }), true);
+  assert.equal(isGovSaveShortcut({ key: 's', ctrlKey: true, altKey: true }), false);
+  assert.equal(isGovSaveShortcut({ key: 's', ctrlKey: true, shiftKey: true }), false);
+  assert.equal(isGovSaveShortcut({ key: 's' }), false);
+  assert.equal(isGovSaveShortcut({ key: 'k', ctrlKey: true }), false);
+
+  assert.match(formatGovDraftSavedTime('2026-04-10T14:35:00.000Z'), /^\d{2}:\d{2}$/);
+  assert.equal(formatGovDraftSavedTime('data-invalida'), '');
 });
 
 

@@ -432,3 +432,249 @@ export function triggerGovBlobDownload(
     }, delayMs);
   }
 }
+
+export const GOV_CASE_DRAFT_STORAGE_KEY = 'arkhe-govtech:draft:new-case:v1';
+export const GOV_CASE_DRAFT_DEBOUNCE_MS = 500;
+export const GOV_CASE_MAX_ITEMS = 256;
+
+export type GovCaseDraftItem = {
+  label: string;
+  amount: string;
+};
+
+export type GovCaseDraft = {
+  title: string;
+  reference: string;
+  agency: string;
+  kind: string;
+  body: string;
+  source: string;
+  items: GovCaseDraftItem[];
+  updatedAt: string;
+};
+
+export type GovCaseDraftInput = Omit<GovCaseDraft, 'updatedAt'>;
+
+export interface GovCaseDraftStorageLike {
+  getItem: (key: string) => string | null;
+  setItem: (key: string, value: string) => void;
+  removeItem: (key: string) => void;
+}
+
+export type GovCaseDraftReadOptions = {
+  validAgencies?: readonly string[];
+  validKinds?: readonly string[];
+  defaultAgency?: string;
+  defaultKind?: string;
+};
+
+export interface GovSaveShortcutEventLike {
+  readonly key: string;
+  readonly ctrlKey?: boolean;
+  readonly metaKey?: boolean;
+  readonly shiftKey?: boolean;
+  readonly altKey?: boolean;
+}
+
+function resolveGovCaseDraftStorage(
+  storage?: GovCaseDraftStorageLike | null,
+): GovCaseDraftStorageLike | null {
+  if (storage !== undefined) return storage;
+  if (typeof window === 'undefined') return null;
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
+function createEmptyGovCaseDraftItem(): GovCaseDraftItem {
+  return { label: '', amount: '' };
+}
+
+function normalizeGovCaseDraftItemsForWrite(items: readonly GovCaseDraftItem[] | unknown): GovCaseDraftItem[] {
+  if (!Array.isArray(items) || items.length === 0) {
+    return [createEmptyGovCaseDraftItem()];
+  }
+  const normalized = items.slice(0, GOV_CASE_MAX_ITEMS).map(item => {
+    const record = item && typeof item === 'object' ? (item as Partial<GovCaseDraftItem>) : {};
+    return {
+      label: typeof record.label === 'string' ? record.label : String(record.label ?? ''),
+      amount: typeof record.amount === 'string' ? record.amount : String(record.amount ?? ''),
+    };
+  });
+  return normalized.length > 0 ? normalized : [createEmptyGovCaseDraftItem()];
+}
+
+export function clearGovCaseDraft(storage?: GovCaseDraftStorageLike | null): void {
+  const target = resolveGovCaseDraftStorage(storage);
+  if (!target) return;
+  try {
+    target.removeItem(GOV_CASE_DRAFT_STORAGE_KEY);
+  } catch {
+    // Ignore storage removal errors in restricted browsing contexts.
+  }
+}
+
+export function readGovCaseDraft(
+  storage?: GovCaseDraftStorageLike | null,
+  options?: GovCaseDraftReadOptions,
+): GovCaseDraft | null {
+  const target = resolveGovCaseDraftStorage(storage);
+  if (!target) return null;
+
+  let raw: string | null = null;
+  try {
+    raw = target.getItem(GOV_CASE_DRAFT_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+  if (!raw) return null;
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    clearGovCaseDraft(target);
+    return null;
+  }
+
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    clearGovCaseDraft(target);
+    return null;
+  }
+
+  const record = parsed as Record<string, unknown>;
+  if (!Array.isArray(record.items)) {
+    clearGovCaseDraft(target);
+    return null;
+  }
+
+  const hasRecognizedField =
+    typeof record.title === 'string' ||
+    typeof record.reference === 'string' ||
+    typeof record.agency === 'string' ||
+    typeof record.kind === 'string' ||
+    typeof record.body === 'string' ||
+    typeof record.source === 'string';
+  if (!hasRecognizedField) {
+    clearGovCaseDraft(target);
+    return null;
+  }
+
+  if (record.updatedAt !== undefined && typeof record.updatedAt !== 'string') {
+    clearGovCaseDraft(target);
+    return null;
+  }
+
+  const rawItems = record.items.slice(0, GOV_CASE_MAX_ITEMS);
+  const parsedItems: GovCaseDraftItem[] = [];
+  for (const entry of rawItems) {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+      continue;
+    }
+    const itemRecord = entry as Record<string, unknown>;
+    parsedItems.push({
+      label: typeof itemRecord.label === 'string' ? itemRecord.label : '',
+      amount: typeof itemRecord.amount === 'string' ? itemRecord.amount : '',
+    });
+  }
+
+  if (rawItems.length > 0 && parsedItems.length === 0) {
+    clearGovCaseDraft(target);
+    return null;
+  }
+
+  const items = parsedItems.length > 0 ? parsedItems : [createEmptyGovCaseDraftItem()];
+
+  const rawAgency = typeof record.agency === 'string' ? record.agency : '';
+  const agency =
+    options?.validAgencies && options.validAgencies.length > 0
+      ? options.validAgencies.includes(rawAgency)
+        ? rawAgency
+        : (options.defaultAgency ?? options.validAgencies[0])
+      : rawAgency;
+
+  const rawKind = typeof record.kind === 'string' ? record.kind : '';
+  const kind =
+    options?.validKinds && options.validKinds.length > 0
+      ? options.validKinds.includes(rawKind)
+        ? rawKind
+        : (options.defaultKind ?? options.validKinds[0])
+      : rawKind;
+
+  return {
+    title: typeof record.title === 'string' ? record.title : '',
+    reference: typeof record.reference === 'string' ? record.reference : '',
+    agency,
+    kind,
+    body: typeof record.body === 'string' ? record.body : '',
+    source: typeof record.source === 'string' ? record.source : '',
+    items,
+    updatedAt: typeof record.updatedAt === 'string' ? record.updatedAt : '',
+  };
+}
+
+export function writeGovCaseDraft(
+  draft: GovCaseDraftInput,
+  storage?: GovCaseDraftStorageLike | null,
+  now: () => Date = () => new Date(),
+): GovCaseDraft | null {
+  const target = resolveGovCaseDraftStorage(storage);
+  if (!target) return null;
+
+  const payload: GovCaseDraft = {
+    title: typeof draft.title === 'string' ? draft.title : String(draft.title ?? ''),
+    reference: typeof draft.reference === 'string' ? draft.reference : String(draft.reference ?? ''),
+    agency: typeof draft.agency === 'string' ? draft.agency : String(draft.agency ?? ''),
+    kind: typeof draft.kind === 'string' ? draft.kind : String(draft.kind ?? ''),
+    body: typeof draft.body === 'string' ? draft.body : String(draft.body ?? ''),
+    source: typeof draft.source === 'string' ? draft.source : String(draft.source ?? ''),
+    items: normalizeGovCaseDraftItemsForWrite(draft.items),
+    updatedAt: now().toISOString(),
+  };
+
+  try {
+    target.setItem(GOV_CASE_DRAFT_STORAGE_KEY, JSON.stringify(payload));
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
+export function hasGovCaseDraftContent(
+  draft: Partial<GovCaseDraftInput> | null | undefined,
+): boolean {
+  if (!draft) return false;
+  if (
+    Boolean(draft.title?.trim()) ||
+    Boolean(draft.reference?.trim()) ||
+    Boolean(draft.body?.trim()) ||
+    Boolean(draft.source?.trim())
+  ) {
+    return true;
+  }
+  if (Array.isArray(draft.items)) {
+    return draft.items.some(
+      item => Boolean(item?.label?.trim()) || Boolean(item?.amount?.trim()),
+    );
+  }
+  return false;
+}
+
+export function isGovSaveShortcut(event: GovSaveShortcutEventLike): boolean {
+  return Boolean(
+    (event.ctrlKey || event.metaKey) &&
+      !event.altKey &&
+      !event.shiftKey &&
+      typeof event.key === 'string' &&
+      event.key.toLowerCase() === 's',
+  );
+}
+
+export function formatGovDraftSavedTime(updatedAt: string): string {
+  const parsed = new Date(updatedAt);
+  if (Number.isNaN(parsed.getTime())) return '';
+  return parsed.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+}
+
