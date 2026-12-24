@@ -26,8 +26,8 @@ pub use photonic::{
     PhotonicEvidenceProvider, PhotonicEvidenceRecord, PhotonicExecutionOutcome,
     PhotonicFinalityError, PhotonicFinalitySink, PhotonicGovernedOutcome, PhotonicH5BundleV1,
     PhotonicH5GnmiView, PhotonicH5IoFingerprintView, PhotonicH5ReceiptView,
-    PhotonicH5Ring6ChainView, PhotonicH5V1EnvelopeView, PhotonicPolicyEnvelope,
-    PhotonicRejectionCode, RevocationState,
+    PhotonicH5Ring6ChainView, PhotonicH5V1EnvelopeView, PhotonicIetfProfile,
+    PhotonicPolicyEnvelope, PhotonicPolicyRules, PhotonicRejectionCode, RevocationState,
 };
 pub use workload_identity::{WorkloadAttestationKind, WorkloadIdentity, WorkloadIdentityError};
 

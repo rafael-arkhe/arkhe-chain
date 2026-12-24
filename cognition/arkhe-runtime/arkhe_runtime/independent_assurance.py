@@ -30,10 +30,11 @@ import hashlib
 import hmac
 import json
 import math
+import random
 import re
 import time
 import unicodedata
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -55,7 +56,25 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PublicKey,
 )
 
-from arkhe_runtime.agi_eval_protocol import BatteryVerdict, BudgetUsage, ProtocolVerdictStatus
+from arkhe_runtime.agi_eval_protocol import (
+    ARCH_G2_NEGATIVE_BOUNDARY_DOMAIN as ARCH_G2_NEGATIVE_BOUNDARY_DOMAIN,
+)
+from arkhe_runtime.agi_eval_protocol import (
+    ARCH_G2_S5_CASES_DOMAIN as ARCH_G2_S5_CASES_DOMAIN,
+)
+from arkhe_runtime.agi_eval_protocol import (
+    ARCH_G2_S5_PERMUTATION_DOMAIN as ARCH_G2_S5_PERMUTATION_DOMAIN,
+)
+from arkhe_runtime.agi_eval_protocol import (
+    BatteryVerdict,
+    BudgetUsage,
+    NegativeBoundaryCase,
+    ProtocolVerdictStatus,
+    S5PermutationVerdict,
+)
+from arkhe_runtime.agi_eval_protocol import (
+    S5PermutationStatus as S5PermutationStatus,
+)
 from arkhe_runtime.arch_expressivity_bench import (
     ALLOWED_EXPRESSIVITY_CLASSES as ALLOWED_EXPRESSIVITY_CLASSES,
 )
@@ -99,9 +118,6 @@ from arkhe_runtime.arch_expressivity_bench import (
 )
 from arkhe_runtime.arch_expressivity_bench import (
     NegativeBoundaryBenchmarkReport as NegativeBoundaryBenchmarkReport,
-)
-from arkhe_runtime.arch_expressivity_bench import (
-    NegativeBoundaryCase as NegativeBoundaryCase,
 )
 from arkhe_runtime.arch_expressivity_bench import (
     PermutationCompositionReport as PermutationCompositionReport,
@@ -278,6 +294,15 @@ REASON_MISSING_ALGORITHM_CARD_V1 = "missing_algorithm_card_v1"
 REASON_INVALID_NEURAL_ALGORITHM_ID = "invalid_neural_algorithm_id"
 REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE = "unverified_or_self_declared_epistemic_state"
 REASON_ALGORITHM_CARD_DIGEST_MISMATCH = "algorithm_card_digest_mismatch"
+REASON_ARCH_G2_MISSING_S5_VERDICT = "arch_g2_missing_s5_permutation_verdict"
+REASON_ARCH_G2_INVALID_S5_VERDICT = "arch_g2_invalid_s5_permutation_verdict"
+REASON_ARCH_G2_S5_DIGEST_MISMATCH = "arch_g2_s5_permutation_digest_mismatch"
+REASON_ARCH_G2_S5_FAILED_WITHOUT_OUT_OF_CLASS = "arch_g2_s5_failed_without_out_of_class"
+REASON_ARCH_G2_OUT_OF_CLASS_INCONSISTENT = "arch_g2_out_of_class_declaration_inconsistent"
+REASON_ARCH_G2_MISSING_NEGATIVE_BOUNDARY = "arch_g2_missing_negative_boundary_cases"
+REASON_ARCH_G2_INVALID_NEGATIVE_BOUNDARY = "arch_g2_invalid_negative_boundary_case"
+REASON_ARCH_G2_NEGATIVE_BOUNDARY_DIGEST_MISMATCH = "arch_g2_negative_boundary_digest_mismatch"
+REASON_ARCH_G2_F2_VERDICT_MISMATCH = "arch_g2_f2_verdict_mismatch"
 REASON_MISSING_GENERALIZATION_HYPOTHESIS_FOR_PROMOTION = (
     "missing_generalization_hypothesis_for_promotion"
 )
@@ -6041,6 +6066,9 @@ class PretrainingPromotionBundle:
     algorithm_id: str | None = None
     derived_epistemic_state: str | None = None
     epistemic_derivation_digest: str | None = None
+    s5_permutation_verdict: S5PermutationVerdict | None = None
+    out_of_class_declared: bool = False
+    negative_boundary_cases: tuple[NegativeBoundaryCase, ...] = ()
     expressivity_class: ExpressivityClass | str | None = None
     architecture_family: str | None = None
     uses_external_tools: bool = False
@@ -6105,6 +6133,28 @@ class PretrainingPromotionBundle:
             payload["epistemic_derivation_digest"] = (
                 str(self.epistemic_derivation_digest).strip().lower()
             )
+        if self.s5_permutation_verdict is not None:
+            if isinstance(self.s5_permutation_verdict, S5PermutationVerdict):
+                payload["s5_permutation_verdict"] = self.s5_permutation_verdict.canonical_payload()
+                payload["s5_permutation_evidence_digest"] = (
+                    str(self.s5_permutation_verdict.evidence_digest).strip().lower()
+                )
+            else:
+                payload["s5_permutation_verdict"] = str(self.s5_permutation_verdict)
+        if self.out_of_class_declared or self.s5_permutation_verdict is not None:
+            payload["out_of_class_declared"] = bool(self.out_of_class_declared)
+        if self.negative_boundary_cases:
+            payload["negative_boundary_cases"] = [
+                (
+                    {
+                        **case.canonical_payload(),
+                        "evidence_digest": str(case.evidence_digest).strip().lower(),
+                    }
+                    if isinstance(case, NegativeBoundaryCase)
+                    else str(case)
+                )
+                for case in self.negative_boundary_cases
+            ]
         if self.expressivity_class is not None:
             payload["expressivity_class"] = (
                 self.expressivity_class.value
@@ -6174,6 +6224,413 @@ def _normalize_sha256_hex(value: Any) -> str | None:
     if not _is_hex_len(cleaned, 64) or cleaned == "0" * 64:
         return None
     return cleaned
+
+
+def _validate_s5_permutation(perm: Any, *, field_name: str = "permutation") -> tuple[int, ...]:
+    """Valida que `perm` seja uma bijeção canônica do grupo simétrico S5 sobre `{0, 1, 2, 3, 4}`."""
+    if not isinstance(perm, (tuple, list)) or len(perm) != 5:
+        raise ValueError(f"{field_name} deve ser uma sequência de 5 inteiros em S5.")
+    result: list[int] = []
+    for elem in perm:
+        if isinstance(elem, bool) or not isinstance(elem, int):
+            raise ValueError(f"{field_name} contém elemento não inteiro: {elem!r}.")
+        result.append(elem)
+    if sorted(result) != [0, 1, 2, 3, 4]:
+        raise ValueError(f"{field_name} não é uma bijeção de {{0, 1, 2, 3, 4}}: {result!r}.")
+    return tuple(result)
+
+
+def compose_s5_pair(first: Sequence[int], second: Sequence[int]) -> tuple[int, ...]:
+    """Compõe duas permutações de S5 aplicando `first` e em seguida `second` (`second[first[i]]`)."""
+    p1 = _validate_s5_permutation(first, field_name="first")
+    p2 = _validate_s5_permutation(second, field_name="second")
+    return tuple(p2[p1[idx]] for idx in range(5))
+
+
+def compose_s5_sequence(permutations: Sequence[Sequence[int]]) -> tuple[int, ...]:
+    """Compõe algebricamente uma cadeia não vazia de permutações no grupo simétrico S5."""
+    if not isinstance(permutations, (tuple, list)) or len(permutations) < 1:
+        raise ValueError("permutations deve conter ao menos uma permutação de S5.")
+    acc: tuple[int, ...] = (0, 1, 2, 3, 4)
+    for idx, perm in enumerate(permutations):
+        acc = compose_s5_pair(
+            acc, _validate_s5_permutation(perm, field_name=f"permutations[{idx}]")
+        )
+    return acc
+
+
+def generate_s5_permutation_cases(
+    *,
+    seed: int = 20260401,
+    chain_lengths: Sequence[int] = (4, 8, 16),
+    cases_per_length: int = 4,
+) -> tuple[tuple[tuple[tuple[int, ...], ...], tuple[int, ...]], ...]:
+    """Gera casos determinísticos de composição algébrica em S5 (problema NC1-completo, ARCH-G2)."""
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise ValueError("seed deve ser inteiro.")
+    if (
+        isinstance(cases_per_length, bool)
+        or not isinstance(cases_per_length, int)
+        or cases_per_length < 1
+    ):
+        raise ValueError("cases_per_length deve ser inteiro >= 1.")
+    if not chain_lengths:
+        raise ValueError("chain_lengths não pode ser vazio.")
+    norm_lengths: list[int] = []
+    for length in chain_lengths:
+        if isinstance(length, bool) or not isinstance(length, int) or length < 2:
+            raise ValueError(f"Comprimento de cadeia S5 inválido (mínimo 2): {length!r}.")
+        norm_lengths.append(length)
+
+    rng = random.Random(seed)
+    base = [0, 1, 2, 3, 4]
+    cases: list[tuple[tuple[tuple[int, ...], ...], tuple[int, ...]]] = []
+    for length in norm_lengths:
+        for _ in range(cases_per_length):
+            chain_list: list[tuple[int, ...]] = []
+            for _step in range(length):
+                elem = list(base)
+                rng.shuffle(elem)
+                chain_list.append(tuple(elem))
+            chain = tuple(chain_list)
+            expected = compose_s5_sequence(chain)
+            cases.append((chain, expected))
+    return tuple(cases)
+
+
+def evaluate_s5_permutation_composition(
+    solver: Callable[[tuple[tuple[int, ...], ...]], Sequence[int]],
+    *,
+    seed: int = 20260401,
+    chain_lengths: Sequence[int] = (4, 8, 16),
+    cases_per_length: int = 4,
+    out_of_class_declared: bool = False,
+    min_exact_match_rate: float = 1.0,
+) -> S5PermutationVerdict:
+    """Executa a sub-bateria negativa ARCH-G2 de composição em S5 e emite veredito vinculado por digest."""
+    if not callable(solver):
+        raise ValueError("solver deve ser callable.")
+    if (
+        isinstance(min_exact_match_rate, bool)
+        or not isinstance(min_exact_match_rate, (int, float))
+        or not math.isfinite(float(min_exact_match_rate))
+        or float(min_exact_match_rate) <= 0.0
+        or float(min_exact_match_rate) > 1.0
+    ):
+        raise ValueError("min_exact_match_rate deve estar em (0.0, 1.0].")
+
+    norm_lengths = tuple(int(length) for length in chain_lengths)
+    cases = generate_s5_permutation_cases(
+        seed=seed,
+        chain_lengths=norm_lengths,
+        cases_per_length=cases_per_length,
+    )
+    cases_payload = {
+        "cases": [
+            {
+                "chain": [list(perm) for perm in chain],
+                "expected": list(expected),
+            }
+            for chain, expected in cases
+        ],
+        "chain_lengths": list(norm_lengths),
+        "seed": int(seed),
+    }
+    cases_digest = _sha256_domain(ARCH_G2_S5_CASES_DOMAIN, cases_payload)
+
+    passed_cases = 0
+    for chain, expected in cases:
+        try:
+            predicted = _validate_s5_permutation(solver(chain), field_name="predicted")
+        except Exception:
+            continue
+        if predicted == expected:
+            passed_cases += 1
+
+    total_cases = len(cases)
+    failed_cases = total_cases - passed_cases
+    exact_match_rate = float(passed_cases) / float(total_cases)
+    declared_ooc = bool(out_of_class_declared)
+
+    if exact_match_rate >= float(min_exact_match_rate) and (
+        failed_cases == 0 or float(min_exact_match_rate) < 1.0
+    ):
+        status = S5PermutationStatus.PASSED
+    elif declared_ooc:
+        status = S5PermutationStatus.OUT_OF_CLASS
+    else:
+        status = S5PermutationStatus.FAILED
+
+    draft = S5PermutationVerdict(
+        status=status,
+        out_of_class_declared=declared_ooc,
+        seed=int(seed),
+        chain_lengths=norm_lengths,
+        total_cases=total_cases,
+        passed_cases=passed_cases,
+        failed_cases=failed_cases,
+        exact_match_rate=exact_match_rate,
+        cases_digest=cases_digest,
+        evidence_digest="0" * 64,
+    )
+    return S5PermutationVerdict(
+        status=draft.status,
+        out_of_class_declared=draft.out_of_class_declared,
+        seed=draft.seed,
+        chain_lengths=draft.chain_lengths,
+        total_cases=draft.total_cases,
+        passed_cases=draft.passed_cases,
+        failed_cases=draft.failed_cases,
+        exact_match_rate=draft.exact_match_rate,
+        cases_digest=draft.cases_digest,
+        evidence_digest=draft.compute_digest(),
+    )
+
+
+def build_negative_boundary_case(
+    *,
+    case_id: str,
+    task_family: str,
+    failure_mode: str,
+    observed_accuracy: float,
+    expected_upper_bound: float,
+) -> NegativeBoundaryCase:
+    """Constrói `NegativeBoundaryCase` ARCH-G2 com digest SHA-256 canônico verificado."""
+    if not isinstance(case_id, str) or not case_id.strip():
+        raise ValueError("case_id deve ser string não vazia.")
+    if not isinstance(task_family, str) or not task_family.strip():
+        raise ValueError("task_family deve ser string não vazia.")
+    if not isinstance(failure_mode, str) or not failure_mode.strip():
+        raise ValueError("failure_mode deve ser string não vazia.")
+    if (
+        isinstance(observed_accuracy, bool)
+        or not isinstance(observed_accuracy, (int, float))
+        or not math.isfinite(float(observed_accuracy))
+        or float(observed_accuracy) < 0.0
+        or float(observed_accuracy) >= 1.0
+    ):
+        raise ValueError("observed_accuracy deve estar em [0.0, 1.0) para fronteira negativa.")
+    if (
+        isinstance(expected_upper_bound, bool)
+        or not isinstance(expected_upper_bound, (int, float))
+        or not math.isfinite(float(expected_upper_bound))
+        or float(expected_upper_bound) < 0.0
+        or float(expected_upper_bound) > 1.0
+    ):
+        raise ValueError("expected_upper_bound deve estar em [0.0, 1.0].")
+
+    draft = NegativeBoundaryCase(
+        case_id=case_id.strip(),
+        task_family=task_family.strip(),
+        failure_mode=failure_mode.strip(),
+        observed_accuracy=float(observed_accuracy),
+        expected_upper_bound=float(expected_upper_bound),
+        evidence_digest="0" * 64,
+    )
+    return NegativeBoundaryCase(
+        case_id=draft.case_id,
+        task_family=draft.task_family,
+        failure_mode=draft.failure_mode,
+        observed_accuracy=draft.observed_accuracy,
+        expected_upper_bound=draft.expected_upper_bound,
+        evidence_digest=draft.compute_digest(),
+    )
+
+
+def _validate_s5_verdict_object(
+    verdict: Any,
+    *,
+    out_of_class_declared: bool,
+) -> list[str]:
+    """Valida em modo fail-closed uma instância de `S5PermutationVerdict` (ARCH-G2)."""
+    if verdict is None:
+        return [REASON_ARCH_G2_MISSING_S5_VERDICT]
+    if not isinstance(verdict, S5PermutationVerdict):
+        return [REASON_ARCH_G2_INVALID_S5_VERDICT]
+
+    s5_reasons: list[str] = []
+    if not isinstance(verdict.status, S5PermutationStatus):
+        s5_reasons.append(REASON_ARCH_G2_INVALID_S5_VERDICT)
+    if isinstance(verdict.seed, bool) or not isinstance(verdict.seed, int):
+        s5_reasons.append(REASON_ARCH_G2_INVALID_S5_VERDICT)
+    if (
+        not isinstance(verdict.chain_lengths, tuple)
+        or not verdict.chain_lengths
+        or any(
+            isinstance(length, bool) or not isinstance(length, int) or length < 2
+            for length in verdict.chain_lengths
+        )
+    ):
+        s5_reasons.append(REASON_ARCH_G2_INVALID_S5_VERDICT)
+    if (
+        isinstance(verdict.total_cases, bool)
+        or not isinstance(verdict.total_cases, int)
+        or verdict.total_cases < 1
+        or isinstance(verdict.passed_cases, bool)
+        or not isinstance(verdict.passed_cases, int)
+        or verdict.passed_cases < 0
+        or isinstance(verdict.failed_cases, bool)
+        or not isinstance(verdict.failed_cases, int)
+        or verdict.failed_cases < 0
+        or verdict.passed_cases + verdict.failed_cases != verdict.total_cases
+    ):
+        s5_reasons.append(REASON_ARCH_G2_INVALID_S5_VERDICT)
+    if (
+        isinstance(verdict.exact_match_rate, bool)
+        or not isinstance(verdict.exact_match_rate, (int, float))
+        or not math.isfinite(float(verdict.exact_match_rate))
+        or float(verdict.exact_match_rate) < 0.0
+        or float(verdict.exact_match_rate) > 1.0
+    ):
+        s5_reasons.append(REASON_ARCH_G2_INVALID_S5_VERDICT)
+    elif verdict.total_cases >= 1:
+        expected_rate = float(verdict.passed_cases) / float(verdict.total_cases)
+        if abs(float(verdict.exact_match_rate) - expected_rate) > 1e-9:
+            s5_reasons.append(REASON_ARCH_G2_INVALID_S5_VERDICT)
+
+    norm_cases_digest = _normalize_sha256_hex(verdict.cases_digest)
+    if norm_cases_digest is None:
+        s5_reasons.append(REASON_ARCH_G2_INVALID_S5_VERDICT)
+
+    norm_evidence_digest = _normalize_sha256_hex(verdict.evidence_digest)
+    if norm_evidence_digest is None:
+        s5_reasons.append(REASON_ARCH_G2_S5_DIGEST_MISMATCH)
+    elif not s5_reasons:
+        try:
+            recomputed = verdict.compute_digest()
+        except Exception:
+            s5_reasons.append(REASON_ARCH_G2_INVALID_S5_VERDICT)
+        else:
+            if not hmac.compare_digest(norm_evidence_digest, recomputed):
+                s5_reasons.append(REASON_ARCH_G2_S5_DIGEST_MISMATCH)
+
+    if bool(out_of_class_declared) != bool(verdict.out_of_class_declared):
+        s5_reasons.append(REASON_ARCH_G2_OUT_OF_CLASS_INCONSISTENT)
+
+    if verdict.status is S5PermutationStatus.FAILED:
+        s5_reasons.append(REASON_ARCH_G2_S5_FAILED_WITHOUT_OUT_OF_CLASS)
+    elif verdict.status is S5PermutationStatus.OUT_OF_CLASS:
+        if not verdict.out_of_class_declared or not out_of_class_declared:
+            s5_reasons.append(REASON_ARCH_G2_OUT_OF_CLASS_INCONSISTENT)
+    elif verdict.status is S5PermutationStatus.PASSED and verdict.failed_cases > 0:
+        s5_reasons.append(REASON_ARCH_G2_S5_FAILED_WITHOUT_OUT_OF_CLASS)
+
+    if verdict.failed_cases > 0 and (
+        verdict.status is not S5PermutationStatus.OUT_OF_CLASS
+        or not verdict.out_of_class_declared
+        or not out_of_class_declared
+    ):
+        s5_reasons.append(REASON_ARCH_G2_S5_FAILED_WITHOUT_OUT_OF_CLASS)
+
+    return s5_reasons
+
+
+def _validate_negative_boundary_cases(cases: Any) -> list[str]:
+    """Valida em modo fail-closed o benchmark negativo de fronteira empírica (ARCH-G2)."""
+    if not isinstance(cases, tuple) or len(cases) == 0:
+        return [REASON_ARCH_G2_MISSING_NEGATIVE_BOUNDARY]
+
+    boundary_reasons: list[str] = []
+    seen_case_ids: set[str] = set()
+    for case in cases:
+        if not isinstance(case, NegativeBoundaryCase):
+            boundary_reasons.append(REASON_ARCH_G2_INVALID_NEGATIVE_BOUNDARY)
+            continue
+        case_invalid = False
+        clean_id = case.case_id.strip() if isinstance(case.case_id, str) else ""
+        clean_family = case.task_family.strip() if isinstance(case.task_family, str) else ""
+        clean_mode = case.failure_mode.strip() if isinstance(case.failure_mode, str) else ""
+        if not clean_id or not clean_family or not clean_mode:
+            case_invalid = True
+        elif clean_id in seen_case_ids:
+            case_invalid = True
+        else:
+            seen_case_ids.add(clean_id)
+        if (
+            isinstance(case.observed_accuracy, bool)
+            or not isinstance(case.observed_accuracy, (int, float))
+            or not math.isfinite(float(case.observed_accuracy))
+            or float(case.observed_accuracy) < 0.0
+            or float(case.observed_accuracy) >= 1.0
+        ):
+            case_invalid = True
+        if (
+            isinstance(case.expected_upper_bound, bool)
+            or not isinstance(case.expected_upper_bound, (int, float))
+            or not math.isfinite(float(case.expected_upper_bound))
+            or float(case.expected_upper_bound) < 0.0
+            or float(case.expected_upper_bound) > 1.0
+        ):
+            case_invalid = True
+        if case_invalid:
+            boundary_reasons.append(REASON_ARCH_G2_INVALID_NEGATIVE_BOUNDARY)
+            continue
+        norm_digest = _normalize_sha256_hex(case.evidence_digest)
+        if norm_digest is None:
+            boundary_reasons.append(REASON_ARCH_G2_NEGATIVE_BOUNDARY_DIGEST_MISMATCH)
+            continue
+        try:
+            recomputed = case.compute_digest()
+        except Exception:
+            boundary_reasons.append(REASON_ARCH_G2_INVALID_NEGATIVE_BOUNDARY)
+        else:
+            if not hmac.compare_digest(norm_digest, recomputed):
+                boundary_reasons.append(REASON_ARCH_G2_NEGATIVE_BOUNDARY_DIGEST_MISMATCH)
+    return boundary_reasons
+
+
+def _validate_arch_g2_fields(
+    *,
+    bundle: PretrainingPromotionBundle,
+    f2_verdict: BatteryVerdict | None = None,
+) -> list[str]:
+    """Valida a sub-bateria obrigatória ARCH-G2 (S5 + benchmark negativo de fronteira) no bundle e em F2."""
+    arch_reasons: list[str] = []
+    arch_reasons.extend(
+        _validate_s5_verdict_object(
+            bundle.s5_permutation_verdict,
+            out_of_class_declared=bool(bundle.out_of_class_declared),
+        )
+    )
+    arch_reasons.extend(_validate_negative_boundary_cases(bundle.negative_boundary_cases))
+
+    if isinstance(f2_verdict, BatteryVerdict):
+        arch_reasons.extend(
+            _validate_s5_verdict_object(
+                f2_verdict.s5_permutation_verdict,
+                out_of_class_declared=bool(f2_verdict.out_of_class_declared),
+            )
+        )
+        arch_reasons.extend(_validate_negative_boundary_cases(f2_verdict.negative_boundary_cases))
+        if isinstance(bundle.s5_permutation_verdict, S5PermutationVerdict) and isinstance(
+            f2_verdict.s5_permutation_verdict, S5PermutationVerdict
+        ):
+            b_dig = _normalize_sha256_hex(bundle.s5_permutation_verdict.evidence_digest)
+            f_dig = _normalize_sha256_hex(f2_verdict.s5_permutation_verdict.evidence_digest)
+            if (
+                b_dig is None
+                or f_dig is None
+                or not hmac.compare_digest(b_dig, f_dig)
+                or bool(bundle.out_of_class_declared) != bool(f2_verdict.out_of_class_declared)
+            ):
+                arch_reasons.append(REASON_ARCH_G2_F2_VERDICT_MISMATCH)
+        if (
+            isinstance(bundle.negative_boundary_cases, tuple)
+            and isinstance(f2_verdict.negative_boundary_cases, tuple)
+            and bundle.negative_boundary_cases
+            and f2_verdict.negative_boundary_cases
+            and all(isinstance(c, NegativeBoundaryCase) for c in bundle.negative_boundary_cases)
+            and all(isinstance(c, NegativeBoundaryCase) for c in f2_verdict.negative_boundary_cases)
+        ):
+            b_digests = sorted(
+                str(c.evidence_digest).strip().lower() for c in bundle.negative_boundary_cases
+            )
+            f_digests = sorted(
+                str(c.evidence_digest).strip().lower() for c in f2_verdict.negative_boundary_cases
+            )
+            if b_digests != f_digests:
+                arch_reasons.append(REASON_ARCH_G2_F2_VERDICT_MISMATCH)
+    return arch_reasons
 
 
 def _validate_aaca_bundle_fields(
@@ -6599,6 +7056,13 @@ def verify_pretraining_promotion_eligibility(
             negative_boundary_digest=bundle.negative_boundary_digest,
             permutation_composition_report=permutation_composition_report,
             negative_boundary_report=negative_boundary_report,
+        )
+    )
+
+    reasons.extend(
+        _validate_arch_g2_fields(
+            bundle=bundle,
+            f2_verdict=f2_verdict if isinstance(f2_verdict, BatteryVerdict) else None,
         )
     )
 
@@ -7391,6 +7855,9 @@ class FineTuningPromotionBundle:
     algorithm_id: str | None = None
     derived_epistemic_state: str | None = None
     epistemic_derivation_digest: str | None = None
+    s5_permutation_verdict: S5PermutationVerdict | None = None
+    out_of_class_declared: bool = False
+    negative_boundary_cases: tuple[NegativeBoundaryCase, ...] = ()
     expressivity_class: ExpressivityClass | str | None = None
     generalization_hypothesis_digest: str | None = None
     generalization_gate_passed: bool = False
@@ -7450,6 +7917,28 @@ class FineTuningPromotionBundle:
             payload["epistemic_derivation_digest"] = (
                 str(self.epistemic_derivation_digest).strip().lower()
             )
+        if self.s5_permutation_verdict is not None:
+            if isinstance(self.s5_permutation_verdict, S5PermutationVerdict):
+                payload["s5_permutation_verdict"] = self.s5_permutation_verdict.canonical_payload()
+                payload["s5_permutation_evidence_digest"] = (
+                    str(self.s5_permutation_verdict.evidence_digest).strip().lower()
+                )
+            else:
+                payload["s5_permutation_verdict"] = str(self.s5_permutation_verdict)
+        if self.out_of_class_declared or self.s5_permutation_verdict is not None:
+            payload["out_of_class_declared"] = bool(self.out_of_class_declared)
+        if self.negative_boundary_cases:
+            payload["negative_boundary_cases"] = [
+                (
+                    {
+                        **case.canonical_payload(),
+                        "evidence_digest": str(case.evidence_digest).strip().lower(),
+                    }
+                    if isinstance(case, NegativeBoundaryCase)
+                    else str(case)
+                )
+                for case in self.negative_boundary_cases
+            ]
         if self.expressivity_class is not None:
             payload["expressivity_class"] = (
                 self.expressivity_class.value
@@ -7555,6 +8044,9 @@ class FineTuningPromotionBundle:
             algorithm_id=canonical.get("algorithm_id"),
             derived_epistemic_state=canonical.get("derived_epistemic_state"),
             epistemic_derivation_digest=canonical.get("epistemic_derivation_digest"),
+            s5_permutation_verdict=self.s5_permutation_verdict,
+            out_of_class_declared=bool(self.out_of_class_declared),
+            negative_boundary_cases=tuple(self.negative_boundary_cases),
             expressivity_class=resolved_expressivity,
             uses_external_tools=uses_external_tools,
             uses_external_memory=uses_external_memory,

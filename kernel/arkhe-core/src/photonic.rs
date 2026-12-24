@@ -1,6 +1,7 @@
 //! Contrato fechado da Arquitetura de Governança Fotônica (AGF / IETF Execution Finality),
 //! tipos canônicos de política e recibos de execução fotônica (`arkhe.photonic.policy/1`)
-//! e camada de evidência fotônica fail-closed (V1/H5 + Ring 6, `PHOT-I12`).
+//! e esquemas canônicos `PhotonicH5BundleV1` / `PhotonicReceiptH5BundleV1` para auditoria `H5` + `Ring 6`,
+//! além da camada de evidência fotônica fail-closed (V1/H5 + Ring 6, `PHOT-I12`).
 //!
 //! Define:
 //! - Schema fechado [`OpticalCandidateAct`] com todos os 15 campos obrigatórios;
@@ -10,9 +11,13 @@
 //! - Códigos fechados `REJECTED_*` ([`PhotonicRejectionCode`]);
 //! - Interface [`PhotonicFinalitySink`] para acoplamento ao `ActionGate` (`ContainmentGate`),
 //!   `SafetyPlane` e escalonamento `Ring 6` sem motor de decisão paralelo;
-//! - Perfis IETF (`204`, `205` e `Optical-Lane`), estado de revogação ([`PhotonicRevocationState`]),
-//!   regras declarativas de política ([`PhotonicPolicyRules`]) e recibo canônico assinado
-//!   ([`PhotonicExecutionReceipt`]) para validação fail-closed via `SignedPolicyBundle`;
+//! - Perfis IETF (`Ietf204WavelengthRetune`, `Ietf205OpticalTensorEgress` e
+//!   `OpticalLaneActivation`), estado de revogação unificado ([`RevocationState`]) e
+//!   regras declarativas de política ([`PhotonicPolicyRules`]) para validação fail-closed
+//!   via `SignedPolicyBundle` acoplado ao `ContainmentGate`;
+//! - Contratos de exportação [`PhotonicH5BundleV1`] e [`PhotonicReceiptH5BundleV1`]
+//!   (Perfis IETF 204, IETF 205 e OpticalLane), domínios criptográficos e serialização
+//!   determinística para auditoria por verificadores externos independentes;
 //! - Camada assíncrona de evidência fotônica ([`evidence_layer`]) para amostragem gNMI (`<= 100 ms`),
 //!   reconciliação de fingerprint de E/S óptico via network tap, tripwire de degradação
 //!   `pre-FEC BER` (`> 1 década/dia` -> escalonamento `L2`/`L3` em Ring 6) e geração
@@ -22,38 +27,37 @@ use crate::canonical::encode_value;
 use crate::evidence::EvidenceEnvelope;
 use crate::{CanonicalEncode, Digest32};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use thiserror::Error;
 
 /// Identificador de schema dedicado para políticas fotônicas assinadas.
 pub const PHOTONIC_POLICY_SCHEMA: &str = "arkhe.photonic.policy/1";
 
-/// Perfis criptográficos e de enlace óptico suportados para execução fotônica.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// Perfis IETF suportados para execução fotônica governada.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum PhotonicIetfProfile {
-    /// Perfil IETF 204 (ML-DSA / FIPS 204).
-    #[serde(rename = "ietf-204")]
-    Ietf204,
-    /// Perfil IETF 205 (SLH-DSA / FIPS 205).
-    #[serde(rename = "ietf-205")]
-    Ietf205,
-    /// Perfil IETF Optical-Lane.
-    #[serde(rename = "optical-lane")]
-    OpticalLane,
+    /// Perfil IETF 204: resintonização de comprimento de onda (*wavelength retune*).
+    #[serde(rename = "IETF-204", alias = "ietf-204")]
+    Ietf204WavelengthRetune,
+    /// Perfil IETF 205: egresso tensorial óptico (*optical tensor egress*).
+    #[serde(rename = "IETF-205", alias = "ietf-205")]
+    Ietf205OpticalTensorEgress,
+    /// Perfil Optical-Lane Activation: ativação de lane óptica com limites térmicos e de potência.
+    #[serde(rename = "Optical-Lane-Activation", alias = "optical-lane")]
+    OpticalLaneActivation,
 }
 
-/// Estado de revogação reportado para um dispositivo ou sessão fotônica.
-///
-/// Semântica fail-closed: apenas [`PhotonicRevocationState::Active`] é aceito
-/// para finalidade no kernel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PhotonicRevocationState {
-    Active,
-    Revoked,
-    Unknown,
+impl PhotonicIetfProfile {
+    /// Retorna o identificador textual canônico do perfil IETF para recibos e bundles `H5`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ietf204WavelengthRetune => "IETF-204",
+            Self::Ietf205OpticalTensorEgress => "IETF-205",
+            Self::OpticalLaneActivation => "Optical-Lane-Activation",
+        }
+    }
 }
 
 /// Domínio criptográfico canônico do [`OpticalCandidateAct`].
@@ -92,9 +96,6 @@ pub const PHOTONIC_H5_BUNDLE_DOMAIN: &[u8] = b"AKG:PHOTONIC:H5_BUNDLE:v1\0";
 /// Schema canônico do bundle externo `H5` de finalidade fotônica.
 pub const PHOTONIC_H5_BUNDLE_SCHEMA: &str = "arkhe-photonic-h5-bundle/v1";
 
-/// Perfil IETF canônico do bundle `H5` de finalidade fotônica.
-pub const PHOTONIC_H5_DEFAULT_PROFILE: &str = "IETF-204/205/Optical-Lane";
-
 /// Cadência máxima obrigatória de streaming gNMI (100 ms).
 pub const GNMI_TELEMETRY_CADENCE_MS: u64 = 100;
 
@@ -128,6 +129,8 @@ pub const REJECTED_POWER_BOUND: &str = "REJECTED_POWER_BOUND";
 pub const REJECTED_LINK_DEGRADATION: &str = "REJECTED_LINK_DEGRADATION";
 pub const REJECTED_TELEMETRY_MISSING: &str = "REJECTED_TELEMETRY_MISSING";
 pub const REJECTED_FINGERPRINT_MISMATCH: &str = "REJECTED_FINGERPRINT_MISMATCH";
+pub const REJECTED_DATA_CLASS_NOT_ALLOWED: &str = "REJECTED_DATA_CLASS_NOT_ALLOWED";
+pub const REJECTED_IETF_PROFILE_NOT_ALLOWED: &str = "REJECTED_IETF_PROFILE_NOT_ALLOWED";
 
 /// Janela máxima permitida (em milissegundos) para amostragem de telemetria gNMI.
 pub const MAX_GNMI_WINDOW_MS: u64 = 100;
@@ -166,6 +169,8 @@ pub enum PhotonicRejectionCode {
     RejectedLinkDegradation,
     RejectedTelemetryMissing,
     RejectedFingerprintMismatch,
+    RejectedDataClassNotAllowed,
+    RejectedIetfProfileNotAllowed,
 }
 
 impl PhotonicRejectionCode {
@@ -183,6 +188,8 @@ impl PhotonicRejectionCode {
             Self::RejectedLinkDegradation => REJECTED_LINK_DEGRADATION,
             Self::RejectedTelemetryMissing => REJECTED_TELEMETRY_MISSING,
             Self::RejectedFingerprintMismatch => REJECTED_FINGERPRINT_MISMATCH,
+            Self::RejectedDataClassNotAllowed => REJECTED_DATA_CLASS_NOT_ALLOWED,
+            Self::RejectedIetfProfileNotAllowed => REJECTED_IETF_PROFILE_NOT_ALLOWED,
         }
     }
 }
@@ -321,120 +328,6 @@ impl PhotonicPolicyRules {
     }
 }
 
-/// Recibo canônico de execução fotônica apresentado ao `PhotonicFinalitySink`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PhotonicExecutionReceipt {
-    /// Identificador único do recibo/operação fotônica.
-    pub receipt_id: String,
-    /// Identificador do dispositivo fotônico emissor.
-    pub device_id: String,
-    /// Identificador da chave de verificação no `TrustStore` do runtime.
-    pub key_id: String,
-    /// Época de política fotônica vinculada à execução.
-    pub policy_epoch: u64,
-    /// Tenant solicitante.
-    pub tenant: String,
-    /// Classe de dados manipulada na execução.
-    pub data_class: String,
-    /// Potência medida durante a execução em miliwatts.
-    pub power_mw: u32,
-    /// Temperatura medida durante a execução em graus Celsius.
-    pub thermal_c: i32,
-    /// Perfil IETF negociado para a execução.
-    pub ietf_profile: PhotonicIetfProfile,
-    /// Estado de revogação do dispositivo/sessão no momento da emissão.
-    pub revocation_state: PhotonicRevocationState,
-    /// Timestamp Unix (segundos) de emissão (inclusivo).
-    pub issued_at: i64,
-    /// Timestamp Unix (segundos) de expiração (exclusivo).
-    pub expires_at: i64,
-    /// Digest criptográfico da carga útil executada.
-    pub payload_digest: Digest32,
-    /// Assinatura Ed25519 sobre a projeção canônica sem assinatura (`AKG-CBOR-v1`).
-    #[serde(default, with = "opt_sig64")]
-    pub signature: Option<[u8; 64]>,
-}
-
-impl CanonicalEncode for PhotonicExecutionReceipt {
-    const DOMAIN_OBJECT: &'static [u8] = b"AKG:PHOTONIC:RECEIPT:v1\0";
-
-    fn unsigned_projection(&self) -> Value {
-        serde_json::json!({
-            "receipt_id": self.receipt_id,
-            "device_id": self.device_id,
-            "key_id": self.key_id,
-            "policy_epoch": self.policy_epoch,
-            "tenant": self.tenant,
-            "data_class": self.data_class,
-            "power_mw": self.power_mw,
-            "thermal_c": self.thermal_c,
-            "ietf_profile": self.ietf_profile,
-            "revocation_state": self.revocation_state,
-            "issued_at": self.issued_at,
-            "expires_at": self.expires_at,
-            "payload_digest": self.payload_digest,
-        })
-    }
-}
-
-impl PhotonicExecutionReceipt {
-    /// Digest canônico do recibo (excluindo a assinatura).
-    pub fn digest(&self) -> Digest32 {
-        CanonicalEncode::object_digest(self)
-    }
-}
-
-mod opt_sig64 {
-    use serde::{de::Error, Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(v: &Option<[u8; 64]>, s: S) -> Result<S::Ok, S::Error> {
-        match v {
-            None => s.serialize_none(),
-            Some(bytes) => {
-                let mut encoded = String::with_capacity(128);
-                for b in bytes {
-                    encoded.push_str(&format!("{b:02x}"));
-                }
-                s.serialize_some(&encoded)
-            }
-        }
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<[u8; 64]>, D::Error> {
-        let opt = Option::<String>::deserialize(d)?;
-        match opt {
-            None => Ok(None),
-            Some(hex_str) => {
-                if hex_str.len() != 128 {
-                    return Err(D::Error::custom(format!(
-                        "assinatura Ed25519 inválida: esperado 128 caracteres hex, recebido {}",
-                        hex_str.len()
-                    )));
-                }
-                let mut out = [0u8; 64];
-                for (i, slot) in out.iter_mut().enumerate() {
-                    let hi = hex_nibble(hex_str.as_bytes()[2 * i])
-                        .ok_or_else(|| D::Error::custom("dígito hex inválido na assinatura"))?;
-                    let lo = hex_nibble(hex_str.as_bytes()[2 * i + 1])
-                        .ok_or_else(|| D::Error::custom("dígito hex inválido na assinatura"))?;
-                    *slot = (hi << 4) | lo;
-                }
-                Ok(Some(out))
-            }
-        }
-    }
-
-    fn hex_nibble(b: u8) -> Option<u8> {
-        match b {
-            b'0'..=b'9' => Some(b - b'0'),
-            b'a'..=b'f' => Some(b - b'a' + 10),
-            b'A'..=b'F' => Some(b - b'A' + 10),
-            _ => None,
-        }
-    }
-}
-
 /// Semântica fechada de uso do [`ExecutionHandle`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -451,12 +344,13 @@ impl HandleSemantics {
     }
 }
 
-/// Schema fechado `OpticalCandidateAct` com todos os 15 campos obrigatórios.
+/// Schema fechado `OpticalCandidateAct` com todos os 16 campos obrigatórios (incluindo `ietf_profile`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpticalCandidateAct {
     pub act_id: String,
     pub act_type: OpticalActType,
+    pub ietf_profile: PhotonicIetfProfile,
     pub package_id: String,
     pub chiplet_id: String,
     pub lane_id: String,
@@ -479,6 +373,7 @@ impl CanonicalEncode for OpticalCandidateAct {
         json!({
             "act_id": self.act_id,
             "act_type": self.act_type.as_str(),
+            "ietf_profile": self.ietf_profile.as_str(),
             "package_id": self.package_id,
             "chiplet_id": self.chiplet_id,
             "lane_id": self.lane_id,
@@ -580,6 +475,7 @@ impl OpticalCandidateAct {
         OpticalCandidateAct {
             act_id: format!("ring6-bias-drift:{}:{observed_drift_mv}mv", self.act_id),
             act_type: OpticalActType::Ring6BiasDriftEscalation,
+            ietf_profile: self.ietf_profile,
             package_id: self.package_id.clone(),
             chiplet_id: self.chiplet_id.clone(),
             lane_id: self.lane_id.clone(),
@@ -613,6 +509,7 @@ impl OpticalCandidateAct {
                 baseline_ber_e12
             ),
             act_type: OpticalActType::Ring6LinkDegradationEscalation,
+            ietf_profile: self.ietf_profile,
             package_id: self.package_id.clone(),
             chiplet_id: self.chiplet_id.clone(),
             lane_id: self.lane_id.clone(),
@@ -811,6 +708,8 @@ pub struct PhotonicPolicyEnvelope {
     pub max_freshness_window_ns: u64,
     pub allowed_routes: BTreeSet<String>,
     pub allowed_tenants: BTreeSet<String>,
+    pub allowed_data_classes: Vec<String>,
+    pub allowed_ietf_profiles: Vec<PhotonicIetfProfile>,
     pub max_power_bound_mw: u32,
     pub max_thermal_bound_c: i32,
     pub max_tfln_bias_drift_mv: u32,
@@ -1332,6 +1231,61 @@ pub trait PhotonicFinalitySink: Send + Sync {
     ) -> Result<FinalityReceipt, PhotonicFinalityError>;
 }
 
+// ---------------------------------------------------------------------------
+// Esquema canônico PhotonicReceiptH5BundleV1 para verificação externa offline H5/Ring 6
+// ---------------------------------------------------------------------------
+
+/// Identificador canônico de esquema do bundle fotônico de recibo offline V1/H5.
+pub const PHOTONIC_RECEIPT_H5_BUNDLE_SCHEMA: &str = "arkhe-photonic-receipt-v1-h5/v1";
+
+/// Domínio BLAKE3 para o digest do descritor candidato óptico.
+pub const DOMAIN_OPTICAL_ACT: &[u8] = b"ARKHE:PHOTONIC:OPTICAL_ACT:v1\0";
+/// Domínio BLAKE3 para o digest da evidência gNMI óptica.
+pub const DOMAIN_GNMI_EVIDENCE: &[u8] = b"ARKHE:PHOTONIC:GNMI_EVIDENCE:v1\0";
+/// Domínio BLAKE3 para a reconciliação de fingerprint de I/O.
+pub const DOMAIN_IO_FINGERPRINT: &[u8] = b"ARKHE:PHOTONIC:IO_FINGERPRINT:v1\0";
+/// Domínio BLAKE3 para o hash gênese não-zero da cadeia Ring 6.
+pub const DOMAIN_RING6_GENESIS: &[u8] = b"ARKHE:PHOTONIC:RING6_GENESIS:v1\0";
+/// Domínio BLAKE3 para cada elo encadeado da cadeia Ring 6.
+pub const DOMAIN_RING6_LINK: &[u8] = b"ARKHE:PHOTONIC:RING6_LINK:v1\0";
+/// Domínio SHA-256 para o digest canônico do recibo de finalidade fotônica.
+pub const DOMAIN_FINALITY_RECEIPT: &[u8] = b"ARKHE:PHOTONIC:FINALITY_RECEIPT:v1\0";
+/// Domínio para o payload assinado em Ed25519 do recibo de finalidade fotônica.
+pub const DOMAIN_FINALITY_SIG: &[u8] = b"ARKHE:PHOTONIC:FINALITY_SIG:v1\0";
+/// Domínio SHA-256 para a raiz consolidada `h5_root`.
+pub const DOMAIN_H5_ROOT: &[u8] = b"ARKHE:PHOTONIC:H5_ROOT:v1\0";
+
+/// Limite inferior e superior de comprimento de onda suportado (bandas O/E/S/C/L/U em nm).
+pub const MIN_WAVELENGTH_NM: u64 = 1260;
+pub const MAX_WAVELENGTH_NM: u64 = 1675;
+
+/// Limite absoluto aceito de desvio de bias óptico (em picômetros).
+pub const MAX_ABS_BIAS_DRIFT_PM: i64 = 500;
+
+/// OSNR mínimo aceito para admissão fotônica (em mili-dB, equivalente a 10.000 dB).
+pub const MIN_OSNR_MDBM: u64 = 10_000;
+
+/// Perfil de finalidade fotônica conforme IETF 204, IETF 205 e OpticalLane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PhotonicProfile {
+    #[serde(rename = "ietf_204")]
+    Ietf204,
+    #[serde(rename = "ietf_205")]
+    Ietf205,
+    #[serde(rename = "optical_lane")]
+    OpticalLane,
+}
+
+impl PhotonicProfile {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ietf204 => "ietf_204",
+            Self::Ietf205 => "ietf_205",
+            Self::OpticalLane => "optical_lane",
+        }
+    }
+}
+
 /// Camada assíncrona de evidência fotônica fail-closed sobre `EvidenceEnvelope` / `EvidenceCommitter`
 /// (telemetria gNMI `<= 100 ms`, fingerprint óptico de E/S via network tap e tripwire `pre-FEC BER`
 /// com escalonamento `L2`/`L3` em Ring 6).
@@ -1665,7 +1619,6 @@ pub use evidence_layer::{
     build_photonic_finality_envelope, build_ring6_escalation_envelope, PhotonicRejection,
     Ring6EscalationEvent, Ring6EscalationLevel,
 };
-
 // ============================================================================
 // Telemetria fotônica gNMI (100 ms), network tap e tripwire pre-FEC BER
 // ============================================================================
@@ -1749,6 +1702,388 @@ impl Default for PhotonicVerificationPolicy {
             prefec_ber_l3_ring6_threshold_e12: DEFAULT_PREFEC_BER_L3_RING6_THRESHOLD_E12,
         }
     }
+}
+
+/// Descritor canônico do ato candidato óptico (`OpticalCandidateAct`) no bundle H5.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpticalCandidateDescriptor {
+    pub act_id: String,
+    pub channel_id: String,
+    pub wavelength_nm: u64,
+    pub modulation_format: String,
+    pub tx_power_mdbm: i64,
+    pub policy_epoch: u64,
+    pub nonce: String,
+    pub candidate_act_digest_blake3: String,
+}
+
+impl OpticalCandidateDescriptor {
+    /// Calcula o digest BLAKE3 canônico sobre os campos não-derivados do descritor.
+    pub fn compute_digest_blake3(&self) -> String {
+        let mut map = BTreeMap::new();
+        map.insert("act_id", Value::String(self.act_id.clone()));
+        map.insert("channel_id", Value::String(self.channel_id.clone()));
+        map.insert(
+            "modulation_format",
+            Value::String(self.modulation_format.clone()),
+        );
+        map.insert("nonce", Value::String(self.nonce.clone()));
+        map.insert("policy_epoch", Value::from(self.policy_epoch));
+        map.insert("tx_power_mdbm", Value::from(self.tx_power_mdbm));
+        map.insert("wavelength_nm", Value::from(self.wavelength_nm));
+        blake3_domain_json_hex(DOMAIN_OPTICAL_ACT, &btreemap_to_value(map))
+    }
+}
+
+/// Recibo de finalidade fotônica emitido pelo sink de execução para exportação H5.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhotonicFinalityReceipt {
+    pub receipt_id: String,
+    pub candidate_act_digest_blake3: String,
+    pub nonce: String,
+    pub policy_epoch: u64,
+    pub fs_state: String,
+    pub decision: String,
+    pub issued_at_unix: u64,
+    pub receipt_digest_sha256: String,
+    pub signature_hex: String,
+}
+
+impl PhotonicFinalityReceipt {
+    /// Calcula o digest SHA-256 canônico do corpo do recibo.
+    pub fn compute_receipt_digest_sha256(&self, profile: PhotonicProfile) -> String {
+        let mut map = BTreeMap::new();
+        map.insert(
+            "candidate_act_digest_blake3",
+            Value::String(self.candidate_act_digest_blake3.clone()),
+        );
+        map.insert("decision", Value::String(self.decision.clone()));
+        map.insert("fs_state", Value::String(self.fs_state.clone()));
+        map.insert("issued_at_unix", Value::from(self.issued_at_unix));
+        map.insert("nonce", Value::String(self.nonce.clone()));
+        map.insert("policy_epoch", Value::from(self.policy_epoch));
+        map.insert("profile", Value::String(profile.as_str().to_string()));
+        sha256_domain_json_hex(DOMAIN_FINALITY_RECEIPT, &btreemap_to_value(map))
+    }
+}
+
+/// Evidência de telemetria óptica gNMI coletada no plano óptico.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GnmiOpticalEvidence {
+    pub target_node: String,
+    pub path: String,
+    pub observed_wavelength_nm: u64,
+    pub osnr_mdbm: u64,
+    pub bias_drift_pm: i64,
+    pub observed_at_unix: u64,
+    pub telemetry_digest_blake3: String,
+}
+
+impl GnmiOpticalEvidence {
+    /// Calcula o digest BLAKE3 canônico sobre a evidência gNMI.
+    pub fn compute_telemetry_digest_blake3(&self) -> String {
+        let mut map = BTreeMap::new();
+        map.insert("bias_drift_pm", Value::from(self.bias_drift_pm));
+        map.insert("observed_at_unix", Value::from(self.observed_at_unix));
+        map.insert(
+            "observed_wavelength_nm",
+            Value::from(self.observed_wavelength_nm),
+        );
+        map.insert("osnr_mdbm", Value::from(self.osnr_mdbm));
+        map.insert("path", Value::String(self.path.clone()));
+        map.insert("target_node", Value::String(self.target_node.clone()));
+        blake3_domain_json_hex(DOMAIN_GNMI_EVIDENCE, &btreemap_to_value(map))
+    }
+}
+
+/// Reconciliação de fingerprint de I/O entre descritor de entrada e evidência gNMI de saída.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IoFingerprintReconciliation {
+    pub input_digest_blake3: String,
+    pub output_digest_blake3: String,
+    pub reconciled_digest_blake3: String,
+    pub reconciliation_status: String,
+}
+
+impl IoFingerprintReconciliation {
+    /// Re-deriva o digest BLAKE3 de reconciliação de fingerprint de I/O.
+    pub fn compute_reconciled_digest_blake3(
+        profile: PhotonicProfile,
+        policy_epoch: u64,
+        nonce: &str,
+        input_digest_blake3: &str,
+        output_digest_blake3: &str,
+    ) -> String {
+        let mut map = BTreeMap::new();
+        map.insert(
+            "input_digest_blake3",
+            Value::String(input_digest_blake3.to_string()),
+        );
+        map.insert("nonce", Value::String(nonce.to_string()));
+        map.insert(
+            "output_digest_blake3",
+            Value::String(output_digest_blake3.to_string()),
+        );
+        map.insert("policy_epoch", Value::from(policy_epoch));
+        map.insert("profile", Value::String(profile.as_str().to_string()));
+        blake3_domain_json_hex(DOMAIN_IO_FINGERPRINT, &btreemap_to_value(map))
+    }
+}
+
+/// Elo individual da cadeia hash-chained `Ring 6` (incluindo rastreamento de bias drift).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ring6ChainLink {
+    pub seq: u64,
+    pub stage: String,
+    pub prev_hash_blake3: String,
+    pub policy_epoch: u64,
+    pub safety_plane_epoch: u64,
+    pub bias_drift_pm: i64,
+    pub payload_digest_blake3: String,
+    pub verdict: String,
+    pub link_hash_blake3: String,
+}
+
+impl Ring6ChainLink {
+    /// Hash gênese determinístico e não-zero da cadeia Ring 6.
+    pub fn genesis_prev_hash_blake3() -> String {
+        Digest32::blake3(DOMAIN_RING6_GENESIS, b"genesis").to_hex()
+    }
+
+    /// Calcula o hash BLAKE3 canônico deste elo da cadeia Ring 6.
+    pub fn compute_link_hash_blake3(&self) -> String {
+        let mut map = BTreeMap::new();
+        map.insert("bias_drift_pm", Value::from(self.bias_drift_pm));
+        map.insert(
+            "payload_digest_blake3",
+            Value::String(self.payload_digest_blake3.clone()),
+        );
+        map.insert("policy_epoch", Value::from(self.policy_epoch));
+        map.insert(
+            "prev_hash_blake3",
+            Value::String(self.prev_hash_blake3.clone()),
+        );
+        map.insert("safety_plane_epoch", Value::from(self.safety_plane_epoch));
+        map.insert("seq", Value::from(self.seq));
+        map.insert("stage", Value::String(self.stage.clone()));
+        map.insert("verdict", Value::String(self.verdict.clone()));
+        blake3_domain_json_hex(DOMAIN_RING6_LINK, &btreemap_to_value(map))
+    }
+}
+
+/// Bundle JSON canônico `PhotonicReceiptH5BundleV1` exportado para verificação externa offline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhotonicReceiptH5BundleV1 {
+    pub schema: String,
+    pub profile: PhotonicProfile,
+    pub descriptor: OpticalCandidateDescriptor,
+    pub finality_receipt: PhotonicFinalityReceipt,
+    pub gnmi_evidence: GnmiOpticalEvidence,
+    pub io_fingerprint: IoFingerprintReconciliation,
+    pub ring6_chain: Vec<Ring6ChainLink>,
+    pub h5_root: String,
+    pub public_key_hex: String,
+}
+
+impl PhotonicReceiptH5BundleV1 {
+    /// Calcula a raiz `h5_root` (SHA-256 separado por domínio) consolidando todos
+    /// os compromissos criptográficos do bundle.
+    pub fn compute_h5_root_sha256(&self) -> Option<String> {
+        let ring6_tip = self.ring6_chain.last()?.link_hash_blake3.clone();
+        let mut map = BTreeMap::new();
+        map.insert(
+            "candidate_act_digest_blake3",
+            Value::String(self.descriptor.candidate_act_digest_blake3.clone()),
+        );
+        map.insert(
+            "io_fingerprint_digest_blake3",
+            Value::String(self.io_fingerprint.reconciled_digest_blake3.clone()),
+        );
+        map.insert("nonce", Value::String(self.descriptor.nonce.clone()));
+        map.insert("policy_epoch", Value::from(self.descriptor.policy_epoch));
+        map.insert("profile", Value::String(self.profile.as_str().to_string()));
+        map.insert("public_key_hex", Value::String(self.public_key_hex.clone()));
+        map.insert(
+            "receipt_digest_sha256",
+            Value::String(self.finality_receipt.receipt_digest_sha256.clone()),
+        );
+        map.insert("ring6_tip_hash_blake3", Value::String(ring6_tip));
+        Some(sha256_domain_json_hex(
+            DOMAIN_H5_ROOT,
+            &btreemap_to_value(map),
+        ))
+    }
+
+    /// Constrói os bytes canônicos assinados em Ed25519 para `finality_receipt.signature_hex`.
+    pub fn signing_payload_bytes(&self) -> Vec<u8> {
+        let mut map = BTreeMap::new();
+        map.insert(
+            "candidate_act_digest_blake3",
+            Value::String(self.descriptor.candidate_act_digest_blake3.clone()),
+        );
+        map.insert("h5_root", Value::String(self.h5_root.clone()));
+        map.insert(
+            "io_fingerprint_digest_blake3",
+            Value::String(self.io_fingerprint.reconciled_digest_blake3.clone()),
+        );
+        map.insert("nonce", Value::String(self.descriptor.nonce.clone()));
+        map.insert("policy_epoch", Value::from(self.descriptor.policy_epoch));
+        map.insert("profile", Value::String(self.profile.as_str().to_string()));
+        map.insert(
+            "receipt_digest_sha256",
+            Value::String(self.finality_receipt.receipt_digest_sha256.clone()),
+        );
+        map.insert("schema", Value::String(self.schema.clone()));
+
+        let mut payload = Vec::with_capacity(DOMAIN_FINALITY_SIG.len() + 512);
+        payload.extend_from_slice(DOMAIN_FINALITY_SIG);
+        payload.extend_from_slice(&canonical_json_bytes(&btreemap_to_value(map)));
+        payload
+    }
+}
+
+/// Serializa um [`serde_json::Value`] em JSON UTF-8 compacto com chaves ordenadas
+/// lexicograficamente, garantindo paridade bit-a-bit com Python
+/// `json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)`.
+pub fn canonical_json_bytes(value: &Value) -> Vec<u8> {
+    let normalized = sort_json_value(value);
+    serde_json::to_vec(&normalized).expect("canonical JSON serialization cannot fail")
+}
+
+fn sort_json_value(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by_key(|(a, _)| *a);
+            let mut sorted = Map::with_capacity(entries.len());
+            for (k, v) in entries {
+                sorted.insert(k.clone(), sort_json_value(v));
+            }
+            Value::Object(sorted)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(sort_json_value).collect()),
+        other => other.clone(),
+    }
+}
+
+fn btreemap_to_value(map: BTreeMap<&str, Value>) -> Value {
+    let mut obj = Map::with_capacity(map.len());
+    for (k, v) in map {
+        obj.insert(k.to_string(), v);
+    }
+    Value::Object(obj)
+}
+
+/// Calcula BLAKE3 separado por domínio sobre o JSON canônico e retorna 64 hex minúsculos.
+pub fn blake3_domain_json_hex(domain: &[u8], value: &Value) -> String {
+    let payload = canonical_json_bytes(value);
+    Digest32::blake3(domain, &payload).to_hex()
+}
+
+/// Calcula SHA-256 (FIPS 180-4) separado por domínio sobre o JSON canônico e retorna 64 hex minúsculos.
+pub fn sha256_domain_json_hex(domain: &[u8], value: &Value) -> String {
+    let payload = canonical_json_bytes(value);
+    let mut bytes = Vec::with_capacity(domain.len() + payload.len());
+    bytes.extend_from_slice(domain);
+    bytes.extend_from_slice(&payload);
+    let digest = sha256_bytes(&bytes);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Implementação pura FIPS 180-4 SHA-256 em Rust seguro para manter `arkhe-core`
+/// livre de dependências adicionais no manifesto.
+pub fn sha256_bytes(input: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut padded = input.to_vec();
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0x00);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    let (chunks, _) = padded.as_chunks::<64>();
+    for chunk in chunks {
+        let mut w = [0u32; 64];
+        for (i, word) in w.iter_mut().take(16).enumerate() {
+            let offset = i * 4;
+            *word = u32::from_be_bytes([
+                chunk[offset],
+                chunk[offset + 1],
+                chunk[offset + 2],
+                chunk[offset + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
 }
 
 impl PhotonicVerificationPolicy {
@@ -2042,8 +2377,8 @@ mod tests {
         assert_eq!(
             parsed.allowed_ietf_profiles,
             vec![
-                PhotonicIetfProfile::Ietf204,
-                PhotonicIetfProfile::OpticalLane
+                PhotonicIetfProfile::Ietf204WavelengthRetune,
+                PhotonicIetfProfile::OpticalLaneActivation,
             ]
         );
 
@@ -2065,6 +2400,7 @@ mod tests {
         OpticalCandidateAct {
             act_id: "act-1tbps-001".into(),
             act_type: OpticalActType::ActivateOpticalLink,
+            ietf_profile: PhotonicIetfProfile::OpticalLaneActivation,
             package_id: "pkg-cpo-01".into(),
             chiplet_id: "chiplet-tfln-01".into(),
             lane_id: "lane-1tbps-0".into(),
@@ -2086,6 +2422,7 @@ mod tests {
         let raw_with_unknown = json!({
             "act_id": "act-1",
             "act_type": "ACTIVATE_OPTICAL_LINK",
+            "ietf_profile": "Optical-Lane-Activation",
             "package_id": "pkg-1",
             "chiplet_id": "chip-1",
             "lane_id": "lane-1",
@@ -2238,6 +2575,27 @@ mod tests {
     }
 
     #[test]
+    fn sha256_matches_nist_fips_180_4_vectors() {
+        let empty_hex: String = sha256_bytes(b"")
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(
+            empty_hex,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+
+        let abc_hex: String = sha256_bytes(b"abc")
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(
+            abc_hex,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
     fn gnmi_window_and_freshness_enforce_100ms_fail_closed() {
         let now_ns = 1_000_000_000u64;
         let valid = evidence_layer::GnmiTelemetrySample {
@@ -2285,6 +2643,36 @@ mod tests {
         assert_eq!(
             future.validate_freshness(now_ns).unwrap_err().code,
             REJECTED_TELEMETRY_MISSING
+        );
+    }
+
+    #[test]
+    fn ring6_genesis_hash_is_non_zero_and_deterministic() {
+        let g1 = Ring6ChainLink::genesis_prev_hash_blake3();
+        let g2 = Ring6ChainLink::genesis_prev_hash_blake3();
+        assert_eq!(g1, g2);
+        assert_eq!(g1.len(), 64);
+        assert_ne!(g1, "0".repeat(64));
+    }
+
+    #[test]
+    fn photonic_profile_serde_matches_canonical_str() {
+        for profile in [
+            PhotonicProfile::Ietf204,
+            PhotonicProfile::Ietf205,
+            PhotonicProfile::OpticalLane,
+        ] {
+            let serialized = serde_json::to_string(&profile).expect("serialize profile");
+            assert_eq!(serialized, format!("\"{}\"", profile.as_str()));
+        }
+    }
+
+    #[test]
+    fn blake3_multi_chunk_vector_matches_python_verifier() {
+        let multi_chunk: Vec<u8> = (0..2049).map(|i| (i % 251) as u8).collect();
+        assert_eq!(
+            blake3::hash(&multi_chunk).to_hex().as_str(),
+            "5f4d72f40d7a5f82b15ca2b2e44b1de3c2ef86c426c95c1af0b6879522563030"
         );
     }
 

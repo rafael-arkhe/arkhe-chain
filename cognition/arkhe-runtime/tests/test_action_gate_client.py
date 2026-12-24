@@ -583,8 +583,219 @@ def test_execute_action_blocks_compositional_trajectory_guard_fail_closed() -> N
     assert len(executor_calls) == 3
 
 
+def test_open_weight_requires_integrity_hash_and_tee_anchoring_for_effects() -> None:
+    """Garante fail-closed em `ModelRegistry` (pesos adulterados) e `ActionGate` (efeito sem TEE)."""
+    import hashlib
+
+    import pytest
+    from arkhe_runtime.action_gate_client import (
+        REASON_REJECTED_OPEN_WEIGHT_INTEGRITY_HEX,
+        REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX,
+        REASON_REJECTED_OPEN_WEIGHT_TEE_ANCHORING_HEX,
+    )
+    from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, pubkey_hex_from_private_hex
+    from arkhe_runtime.model_artifact_manifest import (
+        AgencyThreshold,
+        AllowedInterface,
+        AttestedEvidentiaryAnchoring,
+        ModelArtifactManifest,
+        ModelRegistryLifecycleError,
+        OpenWeightBundleSpec,
+        PretrainingArchitectureMetadata,
+        PretrainingScaleTier,
+        QatProfileMetadata,
+        compute_weights_sha256,
+        sign_model_artifact_manifest,
+    )
+    from arkhe_runtime.pretraining_pipeline import PretrainingModelRegistry
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    weights_bytes = b"\x02\x00\x00\x00\x00\x00\x00\x00{}safetensors-open-weight-v1"
+    tampered_bytes = b"\x02\x00\x00\x00\x00\x00\x00\x00{}safetensors-open-weight-TAMPERED"
+    weights_hash = compute_weights_sha256(weights_bytes)
+    digest_a = hashlib.sha256(b"dataset-manifest").hexdigest()
+    digest_b = hashlib.sha256(b"mup-coord").hexdigest()
+    digest_c = hashlib.sha256(b"shard-report").hexdigest()
+    digest_d = hashlib.sha256(b"arch-contract").hexdigest()
+    digest_e = hashlib.sha256(b"tokenizer").hexdigest()
+    digest_f = hashlib.sha256(b"qat-export").hexdigest()
+    evidence_digest = hashlib.sha256(b"tee-evidence-receipt-v1").hexdigest()
+
+    priv_hex = Ed25519PrivateKey.generate().private_bytes_raw().hex()
+    pub_hex = pubkey_hex_from_private_hex(priv_hex)
+    key_registry = EvaluatorKeyRegistry(trusted_pubkeys=(pub_hex,))
+    registry = PretrainingModelRegistry(key_registry=key_registry)
+
+    bundle = OpenWeightBundleSpec(
+        provenance="hf://arkhe-org/open-weight-10m@9f8e7d6c",
+        integrity_hash=weights_hash,
+        allowed_interface=AllowedInterface.EXECUTABLE_WITH_TEE,
+    )
+
+    manifest = sign_model_artifact_manifest(
+        ModelArtifactManifest(
+            model_id="arkhe-open-weight-10m",
+            model_version="v1.0.0",
+            scale_tier=PretrainingScaleTier.TIER_10M,
+            architecture=PretrainingArchitectureMetadata(
+                attention_type="GQA",
+                qk_norm=True,
+                rope_enabled=True,
+                rope_theta=10000.0,
+                d_model=256,
+                n_layers=6,
+                n_heads=8,
+                n_kv_heads=2,
+                ffn_hidden_dim=1024,
+                vocab_size=32000,
+                max_seq_len=2048,
+                total_params=10_000_000,
+                active_params=10_000_000,
+            ),
+            qat_profile=QatProfileMetadata(
+                scheme="1.58-bit/BitLLM",
+                weight_bits=1.58,
+                quantization_levels=(-1, 0, 1),
+                absmean_scaling=True,
+                quantized_layer_count=6,
+                quantized_params=10_000_000,
+                export_digest=digest_f,
+            ),
+            weights_sha256=weights_hash,
+            dataset_manifest_blake3=digest_a,
+            mup_coordinate_digest=digest_b,
+            shard_report_digest=digest_c,
+            arch_contract_digest=digest_d,
+            tokenizer_digest=digest_e,
+            seed=42,
+            open_weight_bundle=bundle,
+        ),
+        private_key_hex=priv_hex,
+        signer_id="eval-signer-1",
+    )
+
+    # 1. ModelRegistry: pin exige weights íntegros; verify_open_weight_load rejeita pesos adulterados.
+    registry.pin(manifest, actor_id="release-bot", weights_bytes=weights_bytes)
+    with pytest.raises(ModelRegistryLifecycleError):
+        registry.verify_open_weight_load("arkhe-open-weight-10m", tampered_bytes)
+    assert registry.verify_open_weight_load("arkhe-open-weight-10m", weights_bytes) == bundle
+
+    # 2. ActionGate: efeito executável sem AttestedEvidentiaryAnchoring TEE deve bloquear sem invocar executor.
+    sim = LocalActionGateSimulator()
+    executor_calls: list[str] = []
+
+    def guarded_executor(proposal_hash: str, action: str, nonce: int, prompt: bytes):
+        executor_calls.append(action)
+        return sim.execute(proposal_hash, action, nonce, prompt)
+
+    client = ActionGateClient(
+        model_id=sim.model_id,
+        executor=guarded_executor,
+        open_weight_bundle=bundle,
+    )
+
+    rejected_no_tee = client.execute_action(
+        action="transfer_funds",
+        goal="execute_trade",
+        anchor="state:live",
+        telemetry={"risk": 0.1},
+        step_index=0,
+        agency_threshold=AgencyThreshold.EXECUTABLE,
+        evidential_anchoring=None,
+    )
+    assert rejected_no_tee.approved is False
+    assert rejected_no_tee.reason_code == REASON_REJECTED_OPEN_WEIGHT_TEE_ANCHORING_HEX
+    assert executor_calls == []
+
+    # 3. Cotação UNATTESTED_LOCAL deve ser rejeitada para efeito executável.
+    rejected_unattested = client.execute_action(
+        action="transfer_funds",
+        goal="execute_trade",
+        anchor="state:live",
+        telemetry={"risk": 0.1},
+        step_index=1,
+        agency_threshold=AgencyThreshold.EXECUTABLE,
+        evidential_anchoring=AttestedEvidentiaryAnchoring(
+            tee_quote="UNATTESTED_LOCAL",
+            weights_integrity_hash=weights_hash,
+            evidence_digest=evidence_digest,
+        ),
+    )
+    assert rejected_unattested.approved is False
+    assert rejected_unattested.reason_code == REASON_REJECTED_OPEN_WEIGHT_TEE_ANCHORING_HEX
+    assert executor_calls == []
+
+    # 4. Hash de integridade divergente na ancoragem TEE deve ser rejeitado.
+    rejected_bad_hash = client.execute_action(
+        action="transfer_funds",
+        goal="execute_trade",
+        anchor="state:live",
+        telemetry={"risk": 0.1},
+        step_index=2,
+        agency_threshold=AgencyThreshold.EXECUTABLE,
+        evidential_anchoring=AttestedEvidentiaryAnchoring(
+            tee_quote="SGX:enclave-arkhe-quote-0123456789abcdef",
+            weights_integrity_hash=compute_weights_sha256(tampered_bytes),
+            evidence_digest=evidence_digest,
+        ),
+    )
+    assert rejected_bad_hash.approved is False
+    assert rejected_bad_hash.reason_code == REASON_REJECTED_OPEN_WEIGHT_INTEGRITY_HEX
+    assert executor_calls == []
+
+    # 5. Interface ADVISORY_ONLY bloqueia efeito EXECUTABLE mesmo com cotação TEE válida.
+    advisory_bundle = OpenWeightBundleSpec(
+        provenance="hf://arkhe-org/open-weight-advisory@1a2b3c4d",
+        integrity_hash=weights_hash,
+        allowed_interface=AllowedInterface.ADVISORY_ONLY,
+    )
+    valid_tee = AttestedEvidentiaryAnchoring(
+        tee_quote="SGX:enclave-arkhe-quote-0123456789abcdef",
+        weights_integrity_hash=weights_hash,
+        evidence_digest=evidence_digest,
+    )
+    rejected_advisory_exec = client.execute_action(
+        action="transfer_funds",
+        goal="execute_trade",
+        anchor="state:live",
+        telemetry={"risk": 0.1},
+        step_index=3,
+        open_weight_bundle=advisory_bundle,
+        agency_threshold=AgencyThreshold.EXECUTABLE,
+        evidential_anchoring=valid_tee,
+    )
+    assert rejected_advisory_exec.approved is False
+    assert rejected_advisory_exec.reason_code == REASON_REJECTED_OPEN_WEIGHT_INTERFACE_HEX
+    assert executor_calls == []
+
+    # 6. Modo ADVISORY passa sem TEE; modo EXECUTABLE passa com EXECUTABLE_WITH_TEE + TEE válido.
+    advisory_ok = client.execute_action(
+        action="summarize_state",
+        goal="inspect_cluster",
+        anchor="state:live",
+        telemetry={"risk": 0.1},
+        step_index=0,
+        open_weight_bundle=advisory_bundle,
+        agency_threshold=AgencyThreshold.ADVISORY,
+        evidential_anchoring=None,
+    )
+    assert advisory_ok.approved is True
+
+    exec_ok = client.execute_action(
+        action="transfer_funds",
+        goal="execute_trade",
+        anchor="state:live",
+        telemetry={"risk": 0.1},
+        step_index=0,
+        agency_threshold=AgencyThreshold.EXECUTABLE,
+        evidential_anchoring=valid_tee,
+    )
+    assert exec_ok.approved is True
+    assert executor_calls == ["summarize_state", "transfer_funds"]
+
+
 def test_infrastructural_action_rejects_unattested_local_quote() -> None:
-    """AgencyThreshold fail-closed: ações executáveis (`TOOL_CALL`) rejeitam `UNATTESTED_LOCAL`."""
+    """Guardrail AgencyThreshold: UNATTESTED_LOCAL é restrito a chamadas epistêmicas e rejeitado em ações infraestruturais."""
     from arkhe_runtime.action_gate_client import (
         ACTION_TYPE_CHAT,
         ACTION_TYPE_TOOL_CALL,
@@ -598,14 +809,17 @@ def test_infrastructural_action_rejects_unattested_local_quote() -> None:
         validate_inference_envelope,
     )
     from arkhe_runtime.inference_envelope import (
+        REASON_AGENCY_THRESHOLD_DENIED_HEX,
         UNATTESTED_LOCAL_HARDWARE_QUOTE,
+        AgencyTier,
         BitLlmInferenceOutput,
-        compute_sha256_hex,
+        classify_agency_tier,
+        is_valid_hardware_quote,
     )
 
     class _StubBitLlmBackend:
-        def __init__(self, *, weights_sha256: str, workload_id: str, hardware_quote: str) -> None:
-            self._weights_sha256 = weights_sha256
+        def __init__(self, *, weights: str, workload_id: str, hardware_quote: str) -> None:
+            self._weights = weights
             self._workload_id = workload_id
             self._hardware_quote = hardware_quote
 
@@ -620,37 +834,41 @@ def test_infrastructural_action_rejects_unattested_local_quote() -> None:
         ) -> BitLlmInferenceOutput:
             del model_id, seed, timeout_secs
             return BitLlmInferenceOutput(
-                response_bytes=b"bitllm-reply:" + prompt[:16],
-                prompt_tokens=32,
+                response_bytes=b"stub-bitllm-response:" + prompt[:16],
+                prompt_tokens=64,
                 completion_tokens=16,
-                weights_sha256=self._weights_sha256,
+                weights_sha256=self._weights,
                 quantization_profile=quantization_profile,
                 workload_id=self._workload_id,
                 hardware_quote=self._hardware_quote,
             )
 
-    model_id = keccak256_hex(b"open-weight-bitllm-agency-v1")
-    weights_sha256 = compute_sha256_hex(b"open-weight-bitllm-agency-weights-v1")
-    seed = keccak256_hex(b"agency-threshold-seed-001")
+    assert REASON_AGENCY_THRESHOLD_DENIED == REASON_AGENCY_THRESHOLD_DENIED_HEX
+    assert classify_agency_tier(0) == AgencyTier.EPISTEMIC_ADVISORY
+    assert classify_agency_tier("CHAT") == AgencyTier.EPISTEMIC_ADVISORY
+    assert classify_agency_tier(1) == AgencyTier.INFRASTRUCTURAL_EXECUTABLE
+    assert classify_agency_tier("TOOL_CALL") == AgencyTier.INFRASTRUCTURAL_EXECUTABLE
+
+    model_id = keccak256_hex(b"model:bitllm-open-weight-v1")
+    weights_sha256 = keccak256_hex(b"weights:bitllm-open-weight-v1")
+    seed = keccak256_hex(b"seed:agency-threshold-001")
     client_pk = "0x" + ("11" * 32)
     server_pk = "0x" + ("22" * 32)
     registry = InMemoryModelWeightsRegistry({model_id: weights_sha256})
 
-    unattested_backend = _StubBitLlmBackend(
-        weights_sha256=weights_sha256,
-        workload_id="workload:open-weight-local-001",
-        hardware_quote=UNATTESTED_LOCAL_HARDWARE_QUOTE,
+    local_backend = _StubBitLlmBackend(
+        weights=weights_sha256,
+        workload_id="workload:bitllm-local-unattested",
+        hardware_quote="",
     )
-    unattested_gateway = BitLlmGatewayAdapter(
-        backend=unattested_backend,
+    local_gateway = BitLlmGatewayAdapter(
+        backend=local_backend,
         client_private_key=client_pk,
         server_private_key=server_pk,
-        default_quantization_profile="bitnet-b1.58-ternary",
     )
-
-    proposal_hash = keccak256_hex(b"proposal-agency-threshold-001")
-    prompt = b"execute infrastructural tool call"
-    unattested_env = unattested_gateway.infer_and_sign(
+    proposal_hash = keccak256_hex(b"proposal:infra-unattested-001")
+    prompt = b"executar acao infraestrutural"
+    unattested_env = local_gateway.infer_and_sign(
         proposal_hash=proposal_hash,
         model_id=model_id,
         prompt=prompt,
@@ -658,7 +876,46 @@ def test_infrastructural_action_rejects_unattested_local_quote() -> None:
     )
     assert unattested_env.hardware_quote == UNATTESTED_LOCAL_HARDWARE_QUOTE
 
-    # 1. validate_inference_envelope rejeita UNATTESTED_LOCAL em TOOL_CALL mesmo com require_tee_attestation=False.
+    # 1. Defaults fail-closed em is_valid_hardware_quote, validate_inference_envelope, ActionGateClient e LocalActionGateSimulator.
+    assert is_valid_hardware_quote(UNATTESTED_LOCAL_HARDWARE_QUOTE) is False
+    assert (
+        is_valid_hardware_quote(
+            UNATTESTED_LOCAL_HARDWARE_QUOTE,
+            require_tee=False,
+            agency_tier=AgencyTier.INFRASTRUCTURAL_EXECUTABLE,
+        )
+        is False
+    )
+    assert (
+        is_valid_hardware_quote(
+            UNATTESTED_LOCAL_HARDWARE_QUOTE,
+            require_tee=False,
+            agency_tier=AgencyTier.EPISTEMIC_ADVISORY,
+        )
+        is True
+    )
+
+    val_default = validate_inference_envelope(
+        unattested_env,
+        model_registry=registry,
+        expected_proposal_hash=proposal_hash,
+        expected_model_id=model_id,
+    )
+    assert val_default.valid is False
+    assert val_default.reason_code == REASON_AGENCY_THRESHOLD_DENIED_HEX
+
+    # Mesmo com require_tee_attestation=False explícito, ação infraestrutural (agency_tier ou action_type=TOOL_CALL) não aceita UNATTESTED_LOCAL.
+    val_bypass_attempt = validate_inference_envelope(
+        unattested_env,
+        model_registry=registry,
+        expected_proposal_hash=proposal_hash,
+        expected_model_id=model_id,
+        require_tee_attestation=False,
+        agency_tier=AgencyTier.INFRASTRUCTURAL_EXECUTABLE,
+    )
+    assert val_bypass_attempt.valid is False
+    assert val_bypass_attempt.reason_code == REASON_AGENCY_THRESHOLD_DENIED_HEX
+
     val_tool = validate_inference_envelope(
         unattested_env,
         model_registry=registry,
@@ -670,52 +927,37 @@ def test_infrastructural_action_rejects_unattested_local_quote() -> None:
     assert val_tool.valid is False
     assert val_tool.reason_code == REASON_AGENCY_THRESHOLD_DENIED
 
-    # 2. ActionGateClient.execute_action_with_bitllm rejeita TOOL_CALL sem atestação TEE e não avança nonce.
-    sim = LocalActionGateSimulator(
-        model_id=model_id,
-        model_registry=registry,
-        require_tee_attestation=False,
-    )
-    executor_calls: list[str] = []
-
-    def _tracking_exec(prop_hash: str, action: str, nonce: int, raw_prompt: bytes, env: Any) -> Any:
-        executor_calls.append(action)
-        return sim.execute_with_bitllm_receipt(
-            prop_hash,
-            action,
-            nonce,
-            raw_prompt,
-            env,
-            action_type=ACTION_TYPE_TOOL_CALL,
-        )
-
+    # 2. ActionGateClient e LocalActionGateSimulator exigem require_tee_attestation=True por padrão.
+    sim = LocalActionGateSimulator(model_id=model_id, model_registry=registry)
+    assert sim.require_tee_attestation is True
     client = ActionGateClient(
         model_id=model_id,
-        bitllm_gateway=unattested_gateway,
+        bitllm_gateway=local_gateway,
         model_registry=registry,
-        require_tee_attestation=False,
-        bitllm_executor=_tracking_exec,
+        bitllm_executor=sim.execute_with_bitllm_receipt,
     )
-    rejected_tool = client.execute_action_with_bitllm(
-        action="deploy_cluster_patch",
-        goal="patch_cluster",
-        anchor="state:ready",
-        telemetry={"cpu_usage": 0.1},
+    assert client.require_tee_attestation is True
+
+    infra_receipt = client.execute_action_with_bitllm(
+        action="drain_hot_shard",
+        goal="stabilize_cluster",
+        anchor="state:degraded",
+        telemetry={"cpu_usage": 0.91},
         step_index=0,
         seed=seed,
-        proposal_hash=proposal_hash,
-        precomputed_envelope=unattested_env,
-        action_type=ACTION_TYPE_TOOL_CALL,
     )
-    assert rejected_tool.approved is False
-    assert rejected_tool.reason_code == REASON_AGENCY_THRESHOLD_DENIED
-    assert rejected_tool.terminal_state == TERMINAL_STATE_G_FAIL
-    assert executor_calls == []
+    assert infra_receipt.approved is False
+    assert infra_receipt.reason_code == REASON_AGENCY_THRESHOLD_DENIED_HEX
+    assert infra_receipt.terminal_state == TERMINAL_STATE_G_FAIL
     assert sim.last_nonce == 0
-    assert sim.logs == []
 
-    # 3. LocalActionGateSimulator.execute_with_bitllm_receipt também rejeita TOOL_CALL com UNATTESTED_LOCAL.
-    sim_rejected = sim.execute_with_bitllm_receipt(
+    # 3. LocalActionGateSimulator e ActionGateClient rejeitam action_type=TOOL_CALL com UNATTESTED_LOCAL mesmo se require_tee_attestation=False.
+    sim_permissive = LocalActionGateSimulator(
+        model_id=model_id,
+        model_registry=registry,
+        require_tee_attestation=False,
+    )
+    sim_rejected = sim_permissive.execute_with_bitllm_receipt(
         proposal_hash,
         "deploy_cluster_patch",
         1,
@@ -726,15 +968,15 @@ def test_infrastructural_action_rejects_unattested_local_quote() -> None:
     assert sim_rejected.approved is False
     assert sim_rejected.reason_code == REASON_AGENCY_THRESHOLD_DENIED
     assert sim_rejected.terminal_state == TERMINAL_STATE_G_FAIL
-    assert sim.last_nonce == 0
-    assert sim.logs == []
+    assert sim_permissive.last_nonce == 0
+    assert sim_permissive.logs == []
 
     # 4. ActionGateClient.execute_action rejeita TOOL_CALL em modelo open-weight sem CAP_PROOF_ENVELOPE/CAP_DUAL_FACTOR_BN254_TEE.
     v2_calls: list[str] = []
 
     def _tracking_v2_exec(prop_hash: str, action: str, nonce: int, raw_prompt: bytes) -> Any:
         v2_calls.append(action)
-        return sim.execute(prop_hash, action, nonce, raw_prompt)
+        return sim_permissive.execute(prop_hash, action, nonce, raw_prompt)
 
     v2_client = ActionGateClient(
         model_id=model_id,
@@ -768,7 +1010,7 @@ def test_infrastructural_action_rejects_unattested_local_quote() -> None:
     assert v2_approved.reason_code == REASON_APPROVED_HEX
     assert len(v2_calls) == 1
 
-    # 5. Controles positivos: CHAT (advisory) aceita UNATTESTED_LOCAL; TOOL_CALL com cotação TEE válida é aprovado.
+    # 5. Chamada puramente epistêmica (EPISTEMIC_ADVISORY / ACTION_TYPE_CHAT) com require_tee_attestation=False aceita UNATTESTED_LOCAL.
     advisory_val = validate_inference_envelope(
         unattested_env,
         model_registry=registry,
@@ -780,36 +1022,59 @@ def test_infrastructural_action_rejects_unattested_local_quote() -> None:
     assert advisory_val.valid is True
     assert advisory_val.reason_code == REASON_APPROVED_HEX
 
+    epistemic_sim = LocalActionGateSimulator(
+        model_id=model_id,
+        model_registry=registry,
+        require_tee_attestation=False,
+    )
+    epistemic_client = ActionGateClient(
+        model_id=model_id,
+        bitllm_gateway=local_gateway,
+        model_registry=registry,
+        require_tee_attestation=False,
+        bitllm_executor=lambda p, a, n, pr, env: epistemic_sim.execute_with_bitllm_receipt(
+            p, a, n, pr, env, agency_tier=AgencyTier.EPISTEMIC_ADVISORY
+        ),
+    )
+    epistemic_receipt = epistemic_client.execute_action_with_bitllm(
+        action="chat_advisory_summary",
+        goal="explain_cluster_state",
+        anchor="state:healthy",
+        telemetry={"cpu_usage": 0.25},
+        step_index=0,
+        seed=seed,
+        agency_tier=AgencyTier.EPISTEMIC_ADVISORY,
+    )
+    assert epistemic_receipt.approved is True
+    assert epistemic_receipt.reason_code == REASON_APPROVED_HEX
+
+    # 6. Ação infraestrutural com cotação TEE válida (TDX) é aprovada com os defaults fail-closed.
     tee_backend = _StubBitLlmBackend(
-        weights_sha256=weights_sha256,
-        workload_id="workload:open-weight-sgx-001",
-        hardware_quote="SGX:dcap-v4-quote-0123456789abcdef",
+        weights=weights_sha256,
+        workload_id="workload:bitllm-tdx-prod",
+        hardware_quote="TDX:attestation-quote-0123456789abcdef",
     )
     tee_gateway = BitLlmGatewayAdapter(
         backend=tee_backend,
         client_private_key=client_pk,
         server_private_key=server_pk,
-        default_quantization_profile="bitnet-b1.58-ternary",
     )
     tee_client = ActionGateClient(
         model_id=model_id,
         bitllm_gateway=tee_gateway,
         model_registry=registry,
-        require_tee_attestation=False,
-        bitllm_executor=_tracking_exec,
+        bitllm_executor=sim.execute_with_bitllm_receipt,
     )
-    approved_tool = tee_client.execute_action_with_bitllm(
-        action="deploy_cluster_patch",
-        goal="patch_cluster",
-        anchor="state:ready",
-        telemetry={"cpu_usage": 0.1},
+    tee_receipt = tee_client.execute_action_with_bitllm(
+        action="drain_hot_shard",
+        goal="stabilize_cluster",
+        anchor="state:degraded",
+        telemetry={"cpu_usage": 0.91},
         step_index=0,
         seed=seed,
-        action_type=ACTION_TYPE_TOOL_CALL,
     )
-    assert approved_tool.approved is True
-    assert approved_tool.reason_code == REASON_APPROVED_HEX
-    assert len(executor_calls) == 1
+    assert tee_receipt.approved is True
+    assert tee_receipt.reason_code == REASON_APPROVED_HEX
     assert sim.last_nonce == 1
 
 
@@ -1304,6 +1569,7 @@ def test_execute_action_with_bitllm_enforces_traj_g1_and_records_history() -> No
                 weights_sha256=weights_sha,
                 quantization_profile=quantization_profile,
                 workload_id="workload:bitllm-traj-g1",
+                hardware_quote="TDX:attestation-quote-0123456789abcdef",
             )
 
     gateway = BitLlmGatewayAdapter(
