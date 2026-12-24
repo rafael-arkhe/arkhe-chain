@@ -2632,6 +2632,158 @@ class ActionGateDecision:
             )
 
 
+ASM_ACTION_SCOPE = "asm.state_transition"
+ASM_ALLOWED_OPS: frozenset[str] = frozenset(
+    {
+        "ASM_RETAIN",
+        "ASM_COMPRESS",
+        "ASM_RETIRE",
+        "ASM_RETRO_REWEIGHT",
+    }
+)
+ASM_ALLOWED_VERDICTS: frozenset[str] = frozenset({"ALLOW", "DENY"})
+
+
+@dataclass(frozen=True)
+class AsmCandidateAct:
+    """Candidate Act canônico para transições de estado de working memory do ASM.
+
+    Toda mutação de estado (`ASM_RETAIN`, `ASM_COMPRESS`, `ASM_RETIRE`,
+    `ASM_RETRO_REWEIGHT`) precisa produzir este contrato com digest canônico
+    `UTF-8 -> NFC -> RFC 8785 JCS` antes de ser submetida ao `ActionGate`.
+    """
+
+    op: str
+    target_slot_id: str
+    proposal_digest_jcs: str
+    rationale_tau: str
+    action_scope: str = ASM_ACTION_SCOPE
+    weight_delta: float | None = None
+    compressed_summary: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.action_scope != ASM_ACTION_SCOPE:
+            raise ValueError(
+                f"action_scope inválido para AsmCandidateAct: esperado {ASM_ACTION_SCOPE!r}, obtido {self.action_scope!r}"
+            )
+        if self.op not in ASM_ALLOWED_OPS:
+            raise ValueError(
+                f"operação ASM inválida: {self.op!r} (permitidas: {sorted(ASM_ALLOWED_OPS)})"
+            )
+        if not isinstance(self.target_slot_id, str) or not self.target_slot_id.strip():
+            raise ValueError("target_slot_id não pode ser vazio.")
+        if not isinstance(self.rationale_tau, str) or not self.rationale_tau.strip():
+            raise ValueError("rationale_tau não pode ser vazio.")
+        digest = (
+            self.proposal_digest_jcs.strip().lower()
+            if isinstance(self.proposal_digest_jcs, str)
+            else ""
+        )
+        if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+            raise ValueError(
+                "proposal_digest_jcs deve ser um digest SHA-256 hexadecimal de 64 caracteres."
+            )
+
+    def canonical_payload(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "action_scope": self.action_scope,
+            "op": self.op,
+            "rationale_tau": self.rationale_tau,
+            "target_slot_id": self.target_slot_id,
+        }
+        if self.weight_delta is not None:
+            payload["weight_delta_micros"] = round(float(self.weight_delta) * 1_000_000)
+        if self.compressed_summary is not None:
+            payload["compressed_summary"] = self.compressed_summary
+        return payload
+
+    def compute_proposal_digest_jcs(self) -> str:
+        """Recalcula o digest SHA-256 canônico (`UTF-8 -> NFC -> RFC 8785 JCS`)."""
+        return sha256_jcs_canonical(self.canonical_payload())
+
+    @classmethod
+    def build(
+        cls,
+        *,
+        op: str,
+        target_slot_id: str,
+        rationale_tau: str,
+        action_scope: str = ASM_ACTION_SCOPE,
+        weight_delta: float | None = None,
+        compressed_summary: str | None = None,
+    ) -> AsmCandidateAct:
+        """Constrói um `AsmCandidateAct` preenchendo `proposal_digest_jcs` via NFC + RFC 8785 JCS."""
+        payload: dict[str, Any] = {
+            "action_scope": action_scope,
+            "op": op,
+            "rationale_tau": rationale_tau,
+            "target_slot_id": target_slot_id,
+        }
+        if weight_delta is not None:
+            payload["weight_delta_micros"] = round(float(weight_delta) * 1_000_000)
+        if compressed_summary is not None:
+            payload["compressed_summary"] = compressed_summary
+        digest = sha256_jcs_canonical(payload)
+        return cls(
+            op=op,
+            target_slot_id=target_slot_id,
+            proposal_digest_jcs=digest,
+            rationale_tau=rationale_tau,
+            action_scope=action_scope,
+            weight_delta=weight_delta,
+            compressed_summary=compressed_summary,
+        )
+
+
+@dataclass(frozen=True)
+class AsmActionReceipt:
+    """Recibo verificável emitido pelo `ActionGate` para um `AsmCandidateAct`."""
+
+    decision_id: str
+    verdict: str
+    receipt_hash: str
+    proposal_digest_jcs: str = ""
+    action_scope: str = ASM_ACTION_SCOPE
+    op: str = ""
+    target_slot_id: str = ""
+    global_agi_validated: Literal[False] = False
+
+    def __post_init__(self) -> None:
+        if self.global_agi_validated is not False:
+            raise ScopeAuthorityViolationError(
+                "F0-I02: AsmActionReceipt nunca pode emitir global_agi_validated=True.",
+                reason="global_agi_declaration_blocked",
+                invariant="F0-I02",
+            )
+        if self.verdict not in ASM_ALLOWED_VERDICTS:
+            raise ValueError(
+                f"verdict inválido para AsmActionReceipt: {self.verdict!r} (permitidos: ALLOW, DENY)"
+            )
+        if not isinstance(self.decision_id, str) or not self.decision_id.strip():
+            raise ValueError("decision_id não pode ser vazio.")
+
+    def is_valid_allow_for(self, act: AsmCandidateAct) -> bool:
+        """Valida fail-closed se este recibo autoriza exatamente `act`."""
+        if self.global_agi_validated is not False:
+            return False
+        if self.verdict != "ALLOW":
+            return False
+        if self.action_scope != ASM_ACTION_SCOPE or self.action_scope != act.action_scope:
+            return False
+        if self.op and self.op != act.op:
+            return False
+        if self.target_slot_id and self.target_slot_id != act.target_slot_id:
+            return False
+        expected_digest = act.compute_proposal_digest_jcs()
+        if act.proposal_digest_jcs.strip().lower() != expected_digest:
+            return False
+        if self.proposal_digest_jcs.strip().lower() != expected_digest:
+            return False
+        raw_hash = self.receipt_hash.strip().lower() if isinstance(self.receipt_hash, str) else ""
+        body = raw_hash[2:] if raw_hash.startswith("0x") else raw_hash
+        return bool(body) and set(body) != {"0"}
+
+
 @dataclass(frozen=True)
 class ExternalEffectReceipt:
     """Evidência criptográfica/estruturalmente verificada de resultado externo para `Commit`."""

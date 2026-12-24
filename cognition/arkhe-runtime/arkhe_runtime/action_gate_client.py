@@ -14,7 +14,10 @@ import time
 import urllib.request
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from arkhe_runtime.operational_governance import AsmCandidateAct
 
 from arkhe_runtime.aaca_operational_seams import (
     REASON_REJECTED_ALGORITHM_MISMATCH,
@@ -87,6 +90,8 @@ MOCK_CHATEVM_MODEL_ID_HEX = keccak256_hex(b"chatevm-mock-v0")
 
 TERMINAL_STATE_E_EXEC = "E_EXEC"
 TERMINAL_STATE_G_FAIL = "G_FAIL"
+ACTION_TYPE_CHAT = 0
+ACTION_TYPE_TOOL_CALL = 1
 
 _ACTION_REQUEST_V2_TYPE = (
     "(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32,uint256,bytes32,bytes32,uint8,"
@@ -448,6 +453,7 @@ def encode_compute_request_v2_message_hash_calldata(
     pubkey: bytes = b"",
     signature_scheme: str = SCHEME_ECDSA_SECP256K1_HEX,
     capability_flags: int = 0,
+    action_type: int = ACTION_TYPE_CHAT,
     action_scope: str = ZERO_BYTES32_HEX,
     plan_id: str = ZERO_BYTES32_HEX,
     step_index: int = 0,
@@ -464,6 +470,7 @@ def encode_compute_request_v2_message_hash_calldata(
         pubkey=pubkey,
         signature_scheme=signature_scheme,
         capability_flags=capability_flags,
+        action_type=action_type,
         action_scope=action_scope,
         plan_id=plan_id,
         step_index=step_index,
@@ -483,6 +490,7 @@ def encode_execute_request_v2_calldata(
     pubkey: bytes,
     signature_scheme: str = SCHEME_ECDSA_SECP256K1_HEX,
     capability_flags: int = 0,
+    action_type: int = ACTION_TYPE_CHAT,
     action_scope: str = ZERO_BYTES32_HEX,
     plan_id: str = ZERO_BYTES32_HEX,
     step_index: int = 0,
@@ -499,6 +507,7 @@ def encode_execute_request_v2_calldata(
         pubkey=pubkey,
         signature_scheme=signature_scheme,
         capability_flags=capability_flags,
+        action_type=action_type,
         action_scope=action_scope,
         plan_id=plan_id,
         step_index=step_index,
@@ -1520,8 +1529,10 @@ class ActionGateClient:
         enable_htn_step: bool | None = None,
         aaca_competence_receipt: AacaCompetenceReceiptRef | None = None,
         containment_level: ContainmentLevel | None = None,
+        action_type: int = ACTION_TYPE_CHAT,
     ) -> ActionGateReceipt:
         """Executa a ação primitiva selecionada via `ActionGate.executeRequestV2` e retorna o recibo ancorado."""
+        resolved_action_type = int(action_type)
         self._nonce += 1
         nonce = self._nonce
         resolved_step_index = int(step_index)
@@ -1578,6 +1589,7 @@ class ActionGateClient:
             "model_id": self.model_id,
             "nonce": nonce,
             "capability_flags": capability_flags,
+            "action_type": resolved_action_type,
             "action_scope": resolved_scope,
             "plan_id": resolved_plan_id,
             "step_index": resolved_step_index,
@@ -1641,6 +1653,7 @@ class ActionGateClient:
             prompt=prompt,
             signature_scheme=SCHEME_ECDSA_SECP256K1_HEX,
             capability_flags=capability_flags,
+            action_type=resolved_action_type,
             action_scope=resolved_scope,
             plan_id=resolved_plan_id,
             step_index=resolved_step_index,
@@ -1663,6 +1676,7 @@ class ActionGateClient:
             pubkey=pubkey,
             signature_scheme=SCHEME_ECDSA_SECP256K1_HEX,
             capability_flags=capability_flags,
+            action_type=resolved_action_type,
             action_scope=resolved_scope,
             plan_id=resolved_plan_id,
             step_index=resolved_step_index,
@@ -1852,6 +1866,46 @@ class ActionGateClient:
             seam_s7_digest=ZERO_BYTES32_HEX,
             terminal_state=TERMINAL_STATE_G_FAIL,
             inference_envelope=inference_envelope,
+        )
+
+    def submit_asm_candidate_act(
+        self,
+        act: AsmCandidateAct,
+        *,
+        step_index: int = 0,
+        causal_parents: tuple[str, ...] = (),
+        plan_id: str | None = None,
+        parent_receipt_hash: str | None = None,
+    ) -> ActionGateReceipt:
+        """Submete um `AsmCandidateAct` ao `ActionGate` mapeado ao envelope `TOOL_CALL` assinado."""
+        expected_digest = act.compute_proposal_digest_jcs()
+        if act.proposal_digest_jcs.strip().lower() != expected_digest:
+            raise ValueError(
+                "proposal_digest_jcs divergente do digest canônico NFC+JCS do AsmCandidateAct."
+            )
+        telemetry: dict[str, Any] = {
+            "action_scope": act.action_scope,
+            "op": act.op,
+            "target_slot_id": act.target_slot_id,
+            "proposal_digest_jcs": expected_digest,
+            "rationale_tau": act.rationale_tau,
+            "action_type": "TOOL_CALL",
+        }
+        if act.weight_delta is not None:
+            telemetry["weight_delta_micros"] = round(float(act.weight_delta) * 1_000_000)
+        if act.compressed_summary is not None:
+            telemetry["compressed_summary"] = act.compressed_summary
+        return self.execute_action(
+            action=f"asm:{act.op}",
+            goal="ASM_STATE_TRANSITION",
+            anchor=act.target_slot_id,
+            telemetry=telemetry,
+            step_index=step_index,
+            causal_parents=causal_parents,
+            action_scope=act.action_scope,
+            plan_id=plan_id,
+            parent_receipt_hash=parent_receipt_hash,
+            action_type=ACTION_TYPE_TOOL_CALL,
         )
 
     def execute_action_with_bitllm(
@@ -2597,6 +2651,26 @@ class EvmActionGateAdapter:
         self.client = client
         self.episodic_memory = episodic_memory
         self.history: list[ActionGateReceipt] = []
+
+    def submit_asm_candidate_act(
+        self,
+        act: AsmCandidateAct,
+        *,
+        step_index: int = 0,
+        causal_parents: tuple[str, ...] = (),
+        plan_id: str | None = None,
+        parent_receipt_hash: str | None = None,
+    ) -> ActionGateReceipt:
+        """Encaminha `AsmCandidateAct` ao `ActionGateClient` subjacente sob envelope `TOOL_CALL`."""
+        receipt = self.client.submit_asm_candidate_act(
+            act,
+            step_index=step_index,
+            causal_parents=causal_parents,
+            plan_id=plan_id,
+            parent_receipt_hash=parent_receipt_hash,
+        )
+        self.history.append(receipt)
+        return receipt
 
     def execute_action(
         self,
