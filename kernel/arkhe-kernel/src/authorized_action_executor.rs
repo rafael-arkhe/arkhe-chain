@@ -646,6 +646,25 @@ pub trait McuTransport: Send + Sync {
     > {
         Ok(None)
     }
+    /// Executa ciclo rápido nominal de junta única (`ADR-001` integral sem cópia de arrays de 33 DOF;
+    /// `Ok(None)` usa fallback completo).
+    #[allow(clippy::too_many_arguments)]
+    fn execute_fast_single_joint_nominal_cycle(
+        &self,
+        _session_id: u64,
+        _seq: u64,
+        _intent_digest: [u8; 32],
+        _request_mac: &[u8; 32],
+        _joint_idx: usize,
+        _requested_joint: &JointActuationCommand,
+        _sample_now_us: u64,
+        _now_ns: i64,
+    ) -> Result<
+        Option<(CycleOutcome, ClampedJointCommand, DualChannelAdmitReceipt)>,
+        McuTransportError,
+    > {
+        Ok(None)
+    }
     /// Executa ciclo completo de 33 DOF exigindo verificação dual-channel `ADR-001` e retornando `DualChannelAdmitReceipt`.
     fn execute_actuation_cycle(
         &self,
@@ -661,6 +680,119 @@ pub trait McuTransport: Send + Sync {
         ),
         McuTransportError,
     >;
+}
+
+/// Alinha um valor em linha de cache de 64 bytes para eliminar false sharing MESI entre
+/// contadores atômicos gravados sob alta concorrência e flags somente-leitura (`AAE-6`).
+#[allow(dead_code)]
+#[repr(align(64))]
+pub(crate) struct CachePadded<T>(pub(crate) T);
+
+impl<T> std::ops::Deref for CachePadded<T> {
+    type Target = T;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// Contrato de serialização em palavras `u64` fixas para publicação lock-free sem `unsafe`
+/// e sem operações RMW em leitores (`SessionFastSlot`).
+pub(crate) trait LockFreeSlotCodec<const WORDS: usize>: Sized {
+    fn encode_slot_words(&self) -> [u64; WORDS];
+    fn decode_slot_words(words: [u64; WORDS]) -> Self;
+}
+
+/// Slot de publicação de snapshot imutável lock-free sem operações RMW em leitores e sem `unsafe`.
+///
+/// Leitores executam exclusivamente cargas atômicas (`Acquire`/`Relaxed`) sob protocolo seqlock
+/// com geração par e barreira `Acquire`, eliminando o write-bouncing MESI causado por
+/// `std::sync::RwLock::read()` em 16 threads (`AAE-6`). Escritores são serializados por
+/// `write_lock` no caminho frio de estabelecimento/invalidação de sessão.
+#[allow(dead_code)]
+#[repr(align(64))]
+pub(crate) struct SessionFastSlot<const WORDS: usize> {
+    seq: AtomicU64,
+    present: AtomicBool,
+    words: [AtomicU64; WORDS],
+    write_lock: Mutex<()>,
+}
+
+#[allow(dead_code)]
+impl<const WORDS: usize> SessionFastSlot<WORDS> {
+    pub(crate) fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            present: AtomicBool::new(false),
+            words: std::array::from_fn(|_| AtomicU64::new(0)),
+            write_lock: Mutex::new(()),
+        }
+    }
+
+    /// Publica um novo snapshot de forma atômica para todos os leitores concorrentes.
+    pub(crate) fn publish<T: LockFreeSlotCodec<WORDS>>(&self, value: &T) {
+        let encoded = value.encode_slot_words();
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let odd = self.seq.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        for (dst, &src) in self.words.iter().zip(encoded.iter()) {
+            dst.store(src, Ordering::Relaxed);
+        }
+        self.present.store(true, Ordering::Relaxed);
+        self.seq.store(odd.wrapping_add(1), Ordering::Release);
+    }
+
+    /// Invalida o snapshot publicado sem bloquear leitores já em voo.
+    pub(crate) fn clear(&self) {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let odd = self.seq.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        self.present.store(false, Ordering::Relaxed);
+        self.seq.store(odd.wrapping_add(1), Ordering::Release);
+    }
+
+    /// Lê um snapshot consistente sem qualquer operação RMW atômica (apenas loads compartilhados).
+    /// Retorna `None` quando o slot está vazio ou sob contenção transitória de escrita.
+    #[inline]
+    pub(crate) fn load<T: LockFreeSlotCodec<WORDS>>(&self) -> Option<T> {
+        for _ in 0..4 {
+            let seq1 = self.seq.load(Ordering::Acquire);
+            if (seq1 & 1) != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            if !self.present.load(Ordering::Relaxed) {
+                std::sync::atomic::fence(Ordering::Acquire);
+                if self.seq.load(Ordering::Relaxed) == seq1 {
+                    return None;
+                }
+                continue;
+            }
+            let mut raw = [0u64; WORDS];
+            for (dst, src) in raw.iter_mut().zip(self.words.iter()) {
+                *dst = src.load(Ordering::Relaxed);
+            }
+            std::sync::atomic::fence(Ordering::Acquire);
+            if self.seq.load(Ordering::Relaxed) == seq1 {
+                return Some(T::decode_slot_words(raw));
+            }
+        }
+        None
+    }
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl LockFreeSlotCodec<10> for FastSessionSnapshot {
+    #[inline]
+    fn encode_slot_words(&self) -> [u64; 10] {
+        self.encode_words()
+    }
+
+    #[inline]
+    fn decode_slot_words(words: [u64; 10]) -> Self {
+        Self::decode_words(words)
+    }
 }
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -1254,13 +1386,49 @@ impl McuTransport for LoopbackMcuTransport {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct ClientAuthSession {
     session_id: u64,
     mac_state: McuSessionMacState,
     expires_at_ms: u64,
     established_uptime_ms: u64,
     established_now_ns: i64,
+}
+
+impl LockFreeSlotCodec<12> for ClientAuthSession {
+    #[inline]
+    fn encode_slot_words(&self) -> [u64; 12] {
+        let mac = self.mac_state.encode_words();
+        [
+            self.session_id,
+            self.expires_at_ms,
+            self.established_uptime_ms,
+            self.established_now_ns as u64,
+            mac[1],
+            mac[2],
+            mac[3],
+            mac[4],
+            mac[5],
+            mac[6],
+            mac[7],
+            mac[8],
+        ]
+    }
+
+    #[inline]
+    fn decode_slot_words(words: [u64; 12]) -> Self {
+        let mac_state = McuSessionMacState::decode_words([
+            words[0], words[4], words[5], words[6], words[7], words[8], words[9], words[10],
+            words[11],
+        ]);
+        Self {
+            session_id: words[0],
+            mac_state,
+            expires_at_ms: words[1],
+            established_uptime_ms: words[2],
+            established_now_ns: words[3] as i64,
+        }
+    }
 }
 
 impl ClientAuthSession {
@@ -5268,6 +5436,16 @@ impl<
         self.toggle_kill_switch(false, operator, reason, now_ns)
     }
 
+    /// Atualiza `kill_switch_state` apenas quando o estado observado diverge do valor em cache,
+    /// eliminando write-bouncing MESI no Gate 0 sob alta concorrência (`AAE-6`).
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn sync_kill_switch_state_if_changed(&self, next_state: u8) {
+        if self.kill_switch_state.load(Ordering::Relaxed) != next_state {
+            self.kill_switch_state.store(next_state, Ordering::Release);
+        }
+    }
+
     /// Atualiza monotonicamente o maior `epoch` observado localmente em memória.
     /// Retorna `Err(max_epoch)` se `observed_epoch < max_epoch` (regressão fail-closed).
     fn observe_kill_switch_epoch(&self, observed_epoch: u64) -> Result<u64, u64> {
@@ -7247,5 +7425,62 @@ mod tests {
         executor.shutdown().unwrap();
         drop(executor);
         cleanup_aae_files(&db_path);
+    }
+
+    #[test]
+    fn session_fast_slot_contract_preserves_consistency_under_concurrent_reads_and_updates() {
+        let slot = Arc::new(SessionFastSlot::<4>::new());
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        struct TestPayload([u64; 4]);
+
+        impl LockFreeSlotCodec<4> for TestPayload {
+            fn encode_slot_words(&self) -> [u64; 4] {
+                self.0
+            }
+
+            fn decode_slot_words(words: [u64; 4]) -> Self {
+                Self(words)
+            }
+        }
+
+        assert_eq!(slot.load::<TestPayload>(), None);
+        slot.publish(&TestPayload([10, 10, 10, 10]));
+        assert_eq!(
+            slot.load::<TestPayload>(),
+            Some(TestPayload([10, 10, 10, 10]))
+        );
+
+        let done = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let s = Arc::clone(&slot);
+            let d = Arc::clone(&done);
+            readers.push(std::thread::spawn(move || {
+                while !d.load(Ordering::Relaxed) {
+                    if let Some(TestPayload(w)) = s.load::<TestPayload>() {
+                        assert_eq!(w[0], w[1], "leitura rasgada detectada no seqlock");
+                        assert_eq!(w[1], w[2], "leitura rasgada detectada no seqlock");
+                        assert_eq!(w[2], w[3], "leitura rasgada detectada no seqlock");
+                    }
+                }
+            }));
+        }
+
+        for gen in 1u64..=2_000 {
+            if gen % 100 == 0 {
+                slot.clear();
+            } else {
+                slot.publish(&TestPayload([gen, gen, gen, gen]));
+            }
+        }
+        done.store(true, Ordering::Release);
+        for h in readers {
+            h.join().unwrap();
+        }
+        slot.clear();
+        assert_eq!(slot.load::<TestPayload>(), None);
+        let padded = CachePadded(AtomicU64::new(42));
+        assert_eq!(padded.load(Ordering::Relaxed), 42);
     }
 }

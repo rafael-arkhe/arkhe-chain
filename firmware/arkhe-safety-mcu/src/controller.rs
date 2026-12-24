@@ -265,7 +265,7 @@ fn ct_eq_32_bytes(a: &[u8; 32], b: &[u8; 32]) -> bool {
 /// autenticação de requisição (32B) e recibo (64B XOF) em passagem única com saída
 /// bit-a-bit idêntica a [`compute_mcu_session_request_mac`] e
 /// [`compute_mcu_session_receipt_mac`].
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub struct McuSessionMacState {
     session_id: u64,
     req_key: [u8; 32],
@@ -309,18 +309,167 @@ impl McuSessionMacState {
         )
     }
 
+    /// Calcula o MAC `BLAKE3` keyed de requisição de 33 DOF para um único comando de junta
+    /// ativo (`joint_idx`) com as demais 32 juntas em estado zero canônico, produzindo saída
+    /// bit-a-bit idêntica a [`Self::compute_request_mac`] sem inicializar `[JointActuationCommand; 33]`.
+    #[inline]
+    pub fn compute_request_mac_single_joint(
+        &self,
+        seq: u64,
+        intent_digest: &[u8; 32],
+        joint_idx: usize,
+        joint: &JointActuationCommand,
+    ) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new_keyed(&self.req_key);
+        let mut buf = [0u8; 23 + 8 + 8 + 32 + 1 + 26];
+        buf[0..23].copy_from_slice(MCU_SESSION_REQ_KEY_DOMAIN);
+        buf[23..31].copy_from_slice(&self.session_id.to_le_bytes());
+        buf[31..39].copy_from_slice(&seq.to_le_bytes());
+        buf[39..71].copy_from_slice(intent_digest);
+
+        let torque_bits = joint.torque_nm.to_bits();
+        let vel_bits = joint.velocity_radps.to_bits();
+        let pos_bits = joint.position_rad.to_bits();
+        let total_len = if joint_idx < DOF_COUNT
+            && (joint.joint_index != 0 || torque_bits != 0 || vel_bits != 0 || pos_bits != 0)
+        {
+            buf[71] = 1;
+            buf[72] = joint_idx as u8;
+            buf[73] = joint.joint_index;
+            buf[74..82].copy_from_slice(&torque_bits.to_le_bytes());
+            buf[82..90].copy_from_slice(&vel_bits.to_le_bytes());
+            buf[90..98].copy_from_slice(&pos_bits.to_le_bytes());
+            98
+        } else {
+            buf[71] = 0;
+            72
+        };
+        hasher.update(&buf[..total_len]);
+        *hasher.finalize().as_bytes()
+    }
+
     /// Calcula o autenticador `BLAKE3` keyed XOF de 64 bytes do `EtherCatMailboxReceipt`
     /// em passagem única.
     #[inline]
     pub fn compute_receipt_mac(&self, receipt: &EtherCatMailboxReceipt) -> [u8; 64] {
         compute_mcu_session_receipt_mac(&self.rcpt_key, self.session_id, receipt)
     }
+
+    /// Serializa o estado compacto em 9 palavras `u64` para publicação lock-free sem `unsafe`.
+    #[doc(hidden)]
+    #[inline]
+    pub fn encode_words(&self) -> [u64; 9] {
+        [
+            self.session_id,
+            u64::from_le_bytes([
+                self.req_key[0],
+                self.req_key[1],
+                self.req_key[2],
+                self.req_key[3],
+                self.req_key[4],
+                self.req_key[5],
+                self.req_key[6],
+                self.req_key[7],
+            ]),
+            u64::from_le_bytes([
+                self.req_key[8],
+                self.req_key[9],
+                self.req_key[10],
+                self.req_key[11],
+                self.req_key[12],
+                self.req_key[13],
+                self.req_key[14],
+                self.req_key[15],
+            ]),
+            u64::from_le_bytes([
+                self.req_key[16],
+                self.req_key[17],
+                self.req_key[18],
+                self.req_key[19],
+                self.req_key[20],
+                self.req_key[21],
+                self.req_key[22],
+                self.req_key[23],
+            ]),
+            u64::from_le_bytes([
+                self.req_key[24],
+                self.req_key[25],
+                self.req_key[26],
+                self.req_key[27],
+                self.req_key[28],
+                self.req_key[29],
+                self.req_key[30],
+                self.req_key[31],
+            ]),
+            u64::from_le_bytes([
+                self.rcpt_key[0],
+                self.rcpt_key[1],
+                self.rcpt_key[2],
+                self.rcpt_key[3],
+                self.rcpt_key[4],
+                self.rcpt_key[5],
+                self.rcpt_key[6],
+                self.rcpt_key[7],
+            ]),
+            u64::from_le_bytes([
+                self.rcpt_key[8],
+                self.rcpt_key[9],
+                self.rcpt_key[10],
+                self.rcpt_key[11],
+                self.rcpt_key[12],
+                self.rcpt_key[13],
+                self.rcpt_key[14],
+                self.rcpt_key[15],
+            ]),
+            u64::from_le_bytes([
+                self.rcpt_key[16],
+                self.rcpt_key[17],
+                self.rcpt_key[18],
+                self.rcpt_key[19],
+                self.rcpt_key[20],
+                self.rcpt_key[21],
+                self.rcpt_key[22],
+                self.rcpt_key[23],
+            ]),
+            u64::from_le_bytes([
+                self.rcpt_key[24],
+                self.rcpt_key[25],
+                self.rcpt_key[26],
+                self.rcpt_key[27],
+                self.rcpt_key[28],
+                self.rcpt_key[29],
+                self.rcpt_key[30],
+                self.rcpt_key[31],
+            ]),
+        ]
+    }
+
+    /// Reconstrói o estado compacto a partir das 9 palavras `u64` lidas de um slot lock-free.
+    #[doc(hidden)]
+    #[inline]
+    pub fn decode_words(words: [u64; 9]) -> Self {
+        let mut req_key = [0u8; 32];
+        let mut rcpt_key = [0u8; 32];
+        req_key[0..8].copy_from_slice(&words[1].to_le_bytes());
+        req_key[8..16].copy_from_slice(&words[2].to_le_bytes());
+        req_key[16..24].copy_from_slice(&words[3].to_le_bytes());
+        req_key[24..32].copy_from_slice(&words[4].to_le_bytes());
+        rcpt_key[0..8].copy_from_slice(&words[5].to_le_bytes());
+        rcpt_key[8..16].copy_from_slice(&words[6].to_le_bytes());
+        rcpt_key[16..24].copy_from_slice(&words[7].to_le_bytes());
+        rcpt_key[24..32].copy_from_slice(&words[8].to_le_bytes());
+        Self {
+            session_id: words[0],
+            req_key,
+            rcpt_key,
+        }
+    }
 }
 
 /// Instantâneo imutável de sessão ativa para pré-validação criptográfica paralela (`ADR-001`)
 /// sem contenção de `RwLock` sobre o estado mutável da MCU.
 #[doc(hidden)]
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub struct FastSessionSnapshot {
     session_id: u64,
     expires_at_ms: u64,
@@ -381,7 +530,73 @@ impl FastSessionSnapshot {
         })
     }
 
-    /// Assina o `EtherCatMailboxReceipt` in-place usando o estado HMAC-SHA256 pré-chaveado
+    /// Executa pré-verificação criptográfica `ADR-001` nominal (sem cópia de `[DualChannelTorqueSample; 33]`)
+    /// e validação do MAC BLAKE3 keyed v3 para comando de junta única no caminho rápido RT.
+    #[allow(clippy::too_many_arguments)]
+    pub fn precompute_fast_single_joint_nominal_cycle(
+        &self,
+        safety_layer: &SafetyLayer,
+        sample_now_us: u64,
+        session_id: u64,
+        seq: u64,
+        intent_digest: [u8; 32],
+        request_mac: &[u8; 32],
+        joint_idx: usize,
+        joint: &JointActuationCommand,
+    ) -> Option<PrecomputedFastCycle> {
+        if self.session_id != session_id {
+            return None;
+        }
+        let admit_receipt = safety_layer
+            .verify_dual_channel_nominal(sample_now_us)
+            .ok()?;
+        let expected_mac =
+            self.mac_state
+                .compute_request_mac_single_joint(seq, &intent_digest, joint_idx, joint);
+        if !ct_eq_32_bytes(&expected_mac, request_mac) {
+            return None;
+        }
+        Some(PrecomputedFastCycle {
+            session_id,
+            seq,
+            intent_digest,
+            admit_receipt,
+        })
+    }
+
+    /// Serializa o snapshot em 10 palavras `u64` para publicação lock-free sem `unsafe`.
+    #[inline]
+    pub fn encode_words(&self) -> [u64; 10] {
+        let mac_words = self.mac_state.encode_words();
+        [
+            self.session_id,
+            self.expires_at_ms,
+            mac_words[1],
+            mac_words[2],
+            mac_words[3],
+            mac_words[4],
+            mac_words[5],
+            mac_words[6],
+            mac_words[7],
+            mac_words[8],
+        ]
+    }
+
+    /// Reconstrói o snapshot a partir de 10 palavras `u64` lidas de um slot lock-free.
+    #[inline]
+    pub fn decode_words(words: [u64; 10]) -> Self {
+        let mac_state = McuSessionMacState::decode_words([
+            words[0], words[2], words[3], words[4], words[5], words[6], words[7], words[8],
+            words[9],
+        ]);
+        Self {
+            session_id: words[0],
+            expires_at_ms: words[1],
+            mac_state,
+        }
+    }
+
+    /// Assina o `EtherCatMailboxReceipt` in-place usando o estado BLAKE3 keyed pré-chaveado
     /// do snapshot sem clonar `McuSessionMacState` dentro do lock exclusivo da MCU.
     #[inline]
     pub fn sign_receipt_in_place(&self, receipt: &mut EtherCatMailboxReceipt) {
@@ -938,7 +1153,7 @@ impl<
         Some(FastSessionSnapshot {
             session_id: session.session_id,
             expires_at_ms: session.expires_at_ms,
-            mac_state: session.mac_state.clone(),
+            mac_state: session.mac_state,
         })
     }
 
@@ -1354,7 +1569,7 @@ impl<
             session
                 .mac_state
                 .compute_request_mac(seq, &intent_digest, requested_joints);
-        let session_mac_state = session.mac_state.clone();
+        let session_mac_state = session.mac_state;
         if !ct_eq_32_bytes(&expected_mac, request_mac) || !self.nonce_guard.check_and_record(seq) {
             zero_clamped_outputs(clamped_out, stage);
             return Err(McuCommandError::InvalidProceedToken);
@@ -2091,5 +2306,39 @@ mod tests {
             compute_mcu_session_receipt_mac(&keys.rcpt_key, session_id, &receipt);
         assert_eq!(rcpt_mac_state, rcpt_mac_standalone);
         assert_ne!(&rcpt_mac_state[..32], &rcpt_mac_state[32..]);
+    }
+
+    #[test]
+    fn single_joint_request_mac_and_word_codec_preserve_exact_parity() {
+        let keys = McuSessionKeys {
+            req_key: [0x33; 32],
+            rcpt_key: [0x44; 32],
+        };
+        let state = McuSessionMacState::new(77, &keys);
+        let decoded = McuSessionMacState::decode_words(state.encode_words());
+        let intent_digest = [0xCD; 32];
+
+        for joint_idx in 0..DOF_COUNT {
+            let cmd = JointActuationCommand {
+                joint_index: joint_idx as u8,
+                torque_nm: if joint_idx == 0 { -0.0 } else { 42.5 },
+                velocity_radps: 1.25,
+                position_rad: -0.5,
+            };
+            let mut full = [JointActuationCommand::default(); DOF_COUNT];
+            full[joint_idx] = cmd;
+            let expected = state.compute_request_mac(9, &intent_digest, &full);
+            let single =
+                decoded.compute_request_mac_single_joint(9, &intent_digest, joint_idx, &cmd);
+            assert_eq!(single, expected);
+        }
+
+        // Caso totalmente zerado na junta 0.
+        let zero_cmd = JointActuationCommand::default();
+        let zero_full = [JointActuationCommand::default(); DOF_COUNT];
+        assert_eq!(
+            decoded.compute_request_mac_single_joint(10, &intent_digest, 0, &zero_cmd),
+            state.compute_request_mac(10, &intent_digest, &zero_full)
+        );
     }
 }
