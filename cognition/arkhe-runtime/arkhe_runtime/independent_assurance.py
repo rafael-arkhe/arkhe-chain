@@ -151,6 +151,7 @@ from arkhe_runtime.operational_governance import (
     canonical_effect_ledger_schema_digest,
 )
 from arkhe_runtime.pretraining_arch_contract import (
+    ExpressivityClass,
     PretrainingArchContractError,
     validate_arch_optimizer_contract,
 )
@@ -5747,6 +5748,10 @@ class PretrainingPromotionBundle:
     algorithm_id: str | None = None
     derived_epistemic_state: str | None = None
     epistemic_derivation_digest: str | None = None
+    expressivity_class: ExpressivityClass | str | None = None
+    uses_external_tools: bool = False
+    uses_external_memory: bool = False
+    arch_g1_digest: str | None = None
     global_agi_validated: bool = False
     promotion_gate_version: str = PRETRAINING_PROMOTION_GATE_VERSION
 
@@ -5785,6 +5790,8 @@ class PretrainingPromotionBundle:
                 if isinstance(self.tokenizer_digest, str)
                 else ""
             ),
+            "uses_external_memory": bool(self.uses_external_memory),
+            "uses_external_tools": bool(self.uses_external_tools),
             "weights_sha256": str(self.weights_sha256).strip().lower(),
         }
         if self.algorithm_card_digest is not None:
@@ -5797,6 +5804,14 @@ class PretrainingPromotionBundle:
             payload["epistemic_derivation_digest"] = (
                 str(self.epistemic_derivation_digest).strip().lower()
             )
+        if self.expressivity_class is not None:
+            payload["expressivity_class"] = (
+                self.expressivity_class.value
+                if isinstance(self.expressivity_class, ExpressivityClass)
+                else str(self.expressivity_class).strip()
+            )
+        if self.arch_g1_digest is not None:
+            payload["arch_g1_digest"] = str(self.arch_g1_digest).strip().lower()
         return payload
 
     def compute_digest(self) -> str:
@@ -5932,6 +5947,8 @@ def verify_pretraining_promotion_eligibility(
     expected_algorithm_id: str | None = None,
     expected_derived_epistemic_state: str | None = None,
     expected_epistemic_derivation_digest: str | None = None,
+    expected_expressivity_class: ExpressivityClass | str | None = None,
+    expected_arch_g1_digest: str | None = None,
     now: int | None = None,
 ) -> PretrainingPromotionDecision:
     """Verifica em modo fail-closed a elegibilidade de promoção F1/F2/F4/F6 -> `ModelRegistry`.
@@ -6446,6 +6463,8 @@ class PretrainingPromotionGate:
         expected_algorithm_id: str | None = None,
         expected_derived_epistemic_state: str | None = None,
         expected_epistemic_derivation_digest: str | None = None,
+        expected_expressivity_class: ExpressivityClass | str | None = None,
+        expected_arch_g1_digest: str | None = None,
         now: int | None = None,
     ) -> PretrainingPromotionDecision:
         return verify_pretraining_promotion_eligibility(
@@ -6468,6 +6487,8 @@ class PretrainingPromotionGate:
             expected_algorithm_id=expected_algorithm_id,
             expected_derived_epistemic_state=expected_derived_epistemic_state,
             expected_epistemic_derivation_digest=expected_epistemic_derivation_digest,
+            expected_expressivity_class=expected_expressivity_class,
+            expected_arch_g1_digest=expected_arch_g1_digest,
             now=now,
         )
 
@@ -6490,6 +6511,8 @@ class PretrainingPromotionGate:
         expected_algorithm_id: str | None = None,
         expected_derived_epistemic_state: str | None = None,
         expected_epistemic_derivation_digest: str | None = None,
+        expected_expressivity_class: ExpressivityClass | str | None = None,
+        expected_arch_g1_digest: str | None = None,
         now: int | None = None,
     ) -> PretrainingPromotionDecision:
         decision = self.evaluate(
@@ -6509,6 +6532,8 @@ class PretrainingPromotionGate:
             expected_algorithm_id=expected_algorithm_id,
             expected_derived_epistemic_state=expected_derived_epistemic_state,
             expected_epistemic_derivation_digest=expected_epistemic_derivation_digest,
+            expected_expressivity_class=expected_expressivity_class,
+            expected_arch_g1_digest=expected_arch_g1_digest,
             now=now,
         )
         if not decision.eligible:
@@ -6542,6 +6567,8 @@ class PretrainingPromotionGate:
         expected_algorithm_id: str | None = None,
         expected_derived_epistemic_state: str | None = None,
         expected_epistemic_derivation_digest: str | None = None,
+        expected_expressivity_class: ExpressivityClass | str | None = None,
+        expected_arch_g1_digest: str | None = None,
         now: int | None = None,
     ) -> PretrainingPromotionDecision:
         """Executa o portão fail-closed levantando `PretrainingPromotionError` em caso de rejeição."""
@@ -6562,6 +6589,8 @@ class PretrainingPromotionGate:
             expected_algorithm_id=expected_algorithm_id,
             expected_derived_epistemic_state=expected_derived_epistemic_state,
             expected_epistemic_derivation_digest=expected_epistemic_derivation_digest,
+            expected_expressivity_class=expected_expressivity_class,
+            expected_arch_g1_digest=expected_arch_g1_digest,
             now=now,
         )
 
@@ -6792,6 +6821,10 @@ class FineTuningPromotionBundle:
         shard_report_digest: str,
         mup_evidence_digest: str,
         isoflop_forecast_id: str | None = None,
+        expressivity_class: ExpressivityClass | str | None = None,
+        uses_external_tools: bool = False,
+        uses_external_memory: bool = False,
+        arch_g1_digest: str | None = None,
     ) -> PretrainingPromotionBundle:
         """Converte o bundle canônico de fine-tuning para `PretrainingPromotionBundle` preservando `tokenizer_digest` real."""
         canonical = self.canonical_payload()
@@ -6812,6 +6845,10 @@ class FineTuningPromotionBundle:
             algorithm_id=canonical.get("algorithm_id"),
             derived_epistemic_state=canonical.get("derived_epistemic_state"),
             epistemic_derivation_digest=canonical.get("epistemic_derivation_digest"),
+            expressivity_class=expressivity_class,
+            uses_external_tools=uses_external_tools,
+            uses_external_memory=uses_external_memory,
+            arch_g1_digest=arch_g1_digest,
             global_agi_validated=bool(self.global_agi_validated),
         )
 

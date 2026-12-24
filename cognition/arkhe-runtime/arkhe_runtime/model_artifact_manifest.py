@@ -389,7 +389,7 @@ def compute_weights_sha256(
 
 @dataclass(frozen=True)
 class PretrainingArchitectureMetadata:
-    """Metadados arquiteturais verificáveis do artefato de pré-treino (GQA + QK-Norm + RoPE)."""
+    """Metadados arquiteturais verificáveis do artefato de pré-treino (GQA + QK-Norm + RoPE + ARCH-G1)."""
 
     attention_type: str
     qk_norm: bool
@@ -405,9 +405,34 @@ class PretrainingArchitectureMetadata:
     total_params: int
     active_params: int
     mup_enabled: bool = True
+    expressivity_class: str = "TC0"
+    uses_external_tools: bool = False
+    uses_external_memory: bool = False
+
+    def arch_g1_digest(self) -> str:
+        """Calcula o digest SHA-256 canônico ARCH-G1 dos metadados arquiteturais."""
+        from arkhe_runtime.pretraining_arch_contract import (
+            PretrainingArchContractError,
+            compute_arch_g1_digest,
+        )
+
+        try:
+            return compute_arch_g1_digest(
+                expressivity_class=self.expressivity_class,
+                uses_external_tools=self.uses_external_tools,
+                uses_external_memory=self.uses_external_memory,
+            )
+        except PretrainingArchContractError as exc:
+            raise ModelArtifactManifestError(str(exc), reason=exc.reason) from exc
 
     def to_canonical_dict(self) -> dict[str, Any]:
         """Valida em modo fail-closed e serializa os metadados arquiteturais."""
+        from arkhe_runtime.pretraining_arch_contract import (
+            PretrainingArchContractError,
+            compute_arch_g1_digest,
+            validate_expressivity_class_arch_g1,
+        )
+
         if (
             not isinstance(self.attention_type, str)
             or self.attention_type.strip() != REQUIRED_ATTENTION_TYPE
@@ -435,6 +460,21 @@ class PretrainingArchitectureMetadata:
                 "Arquitetura de pré-treino exige parametrização μP habilitada (`mup_enabled=True`).",
                 reason="mup_required",
             )
+        uses_external_tools = _require_bool(self.uses_external_tools, "uses_external_tools")
+        uses_external_memory = _require_bool(self.uses_external_memory, "uses_external_memory")
+        try:
+            resolved_expressivity = validate_expressivity_class_arch_g1(
+                expressivity_class=self.expressivity_class,
+                uses_external_tools=uses_external_tools,
+                uses_external_memory=uses_external_memory,
+            )
+            arch_g1_digest = compute_arch_g1_digest(
+                expressivity_class=resolved_expressivity,
+                uses_external_tools=uses_external_tools,
+                uses_external_memory=uses_external_memory,
+            )
+        except PretrainingArchContractError as exc:
+            raise ModelArtifactManifestError(str(exc), reason=exc.reason) from exc
         rope_theta = _require_finite_pos_float(self.rope_theta, "rope_theta")
         d_model = _require_strict_pos_int(self.d_model, "d_model")
         n_layers = _require_strict_pos_int(self.n_layers, "n_layers")
@@ -476,8 +516,10 @@ class PretrainingArchitectureMetadata:
             )
         return {
             "active_params": active_params,
+            "arch_g1_digest": arch_g1_digest,
             "attention_type": REQUIRED_ATTENTION_TYPE,
             "d_model": d_model,
+            "expressivity_class": resolved_expressivity.value,
             "ffn_hidden_dim": ffn_hidden_dim,
             "max_seq_len": max_seq_len,
             "mup_enabled": mup_enabled,
@@ -488,6 +530,8 @@ class PretrainingArchitectureMetadata:
             "rope_enabled": rope_enabled,
             "rope_theta": round(rope_theta, 6),
             "total_params": total_params,
+            "uses_external_memory": uses_external_memory,
+            "uses_external_tools": uses_external_tools,
             "vocab_size": vocab_size,
         }
 

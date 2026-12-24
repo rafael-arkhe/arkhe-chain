@@ -63,6 +63,76 @@ FORBIDDEN_MUON_GROUP_TOKENS: tuple[str, ...] = (
     "rmsnorm",
 )
 
+REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE = "ARCH_G1_HYBRID_DISGUISED_AS_PURE"
+REASON_ARCH_G1_MISSING_EXPRESSIVITY_CLASS = "ARCH_G1_MISSING_EXPRESSIVITY_CLASS"
+REASON_ARCH_G1_INVALID_EXPRESSIVITY_CLASS = "ARCH_G1_INVALID_EXPRESSIVITY_CLASS"
+REASON_ARCH_G1_OUT_OF_CLASS_REJECTED = "ARCH_G1_OUT_OF_CLASS_REJECTED"
+REASON_ARCH_G1_DIGEST_MISMATCH = "ARCH_G1_DIGEST_MISMATCH"
+
+HYBRID_EXPLICIT_STATE_FAMILY_TOKENS: frozenset[str] = frozenset(
+    {
+        "tool",
+        "tools",
+        "rag",
+        "memory",
+        "scratchpad",
+        "retrieval",
+        "external_state",
+        "explicit_state",
+        "agentic",
+    }
+)
+HYBRID_EXTERNAL_QUALIFIER_TOKENS: frozenset[str] = frozenset(
+    {
+        "tool",
+        "tools",
+        "rag",
+        "memory",
+        "mem",
+        "scratchpad",
+        "index",
+        "retrieval",
+        "external",
+        "explicit",
+    }
+)
+DISGUISED_PURE_EXPRESSIVITY_MARKERS: tuple[str, ...] = (
+    "ssm melhorado",
+    "improved ssm",
+    "enhanced ssm",
+    "super ssm",
+)
+
+
+class ExpressivityClass(str, Enum):
+    """Classe teórica de expressividade arquitetural exigida pelo portão ARCH-G1/ARCH-G2."""
+
+    TC0 = "TC0"
+    TC0_SSM_LINEAR = "TC0_SSM_LINEAR"
+    NC1 = "NC1"
+    HYBRID_EXPLICIT_STATE = "HYBRID_EXPLICIT_STATE"
+    OUT_OF_CLASS = "OUT_OF_CLASS"
+
+
+ALLOWED_EXPRESSIVITY_CLASS_VALUES: frozenset[str] = frozenset(
+    item.value for item in ExpressivityClass
+)
+PURE_NEURAL_EXPRESSIVITY_CLASSES: frozenset[ExpressivityClass] = frozenset(
+    {
+        ExpressivityClass.TC0,
+        ExpressivityClass.TC0_SSM_LINEAR,
+        ExpressivityClass.NC1,
+    }
+)
+PROMOTABLE_EXPRESSIVITY_CLASSES: frozenset[ExpressivityClass] = frozenset(
+    {
+        ExpressivityClass.TC0,
+        ExpressivityClass.TC0_SSM_LINEAR,
+        ExpressivityClass.NC1,
+        ExpressivityClass.HYBRID_EXPLICIT_STATE,
+    }
+)
+
 
 class ScaleTier(str, Enum):
     """Faixas de escala suportadas pelo contrato de pré-treinamento."""
@@ -264,9 +334,133 @@ def _validate_width_metric_pairs(
     return tuple(cleaned)
 
 
+def parse_expressivity_class(
+    value: Any,
+    *,
+    field_name: str = "expressivity_class",
+) -> ExpressivityClass:
+    """Valida e converte `expressivity_class` para o enum `ExpressivityClass` em modo fail-closed."""
+    if isinstance(value, ExpressivityClass):
+        return value
+    if value is None or (isinstance(value, str) and not value.strip()):
+        raise PretrainingArchContractError(
+            f"Campo obrigatório '{field_name}' ausente ou vazio (ARCH-G1 fail-closed).",
+            reason=REASON_ARCH_G1_MISSING_EXPRESSIVITY_CLASS,
+        )
+    if not isinstance(value, str):
+        raise PretrainingArchContractError(
+            f"Campo '{field_name}' deve ser instância de ExpressivityClass ou string canônica; "
+            f"recebido {value!r}.",
+            reason=REASON_ARCH_G1_INVALID_EXPRESSIVITY_CLASS,
+        )
+    cleaned = unicodedata.normalize("NFC", value).strip()
+    lowered = cleaned.lower()
+    normalized_spaces = re.sub(r"[\s_\-]+", " ", lowered).strip()
+    if any(marker in normalized_spaces for marker in DISGUISED_PURE_EXPRESSIVITY_MARKERS):
+        raise PretrainingArchContractError(
+            f"Rótulo não-canônico/disfarçado em '{field_name}': {cleaned!r}. "
+            "Declare classe teórica canônica em ExpressivityClass (ARCH-G1).",
+            reason=REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE,
+        )
+    if cleaned in ALLOWED_EXPRESSIVITY_CLASS_VALUES:
+        return ExpressivityClass(cleaned)
+    raise PretrainingArchContractError(
+        f"expressivity_class inválido: {cleaned!r}. "
+        f"Permitidos: {sorted(ALLOWED_EXPRESSIVITY_CLASS_VALUES)}.",
+        reason=REASON_ARCH_G1_INVALID_EXPRESSIVITY_CLASS,
+    )
+
+
+def family_declares_external_state(architecture_family: str) -> bool:
+    """Detecta se `architecture_family` declara arquitetura híbrida com ferramentas ou memória externa."""
+    if not isinstance(architecture_family, str) or not architecture_family.strip():
+        return False
+    lowered = unicodedata.normalize("NFC", architecture_family).strip().lower()
+    normalized_spaces = re.sub(r"[\s_\-]+", " ", lowered).strip()
+    if any(marker in normalized_spaces for marker in DISGUISED_PURE_EXPRESSIVITY_MARKERS):
+        return True
+    if any(
+        phrase in lowered
+        for phrase in (
+            "external_memory",
+            "external_tools",
+            "explicit_state",
+            "tool_use",
+            "with_tools",
+            "with_memory",
+            "with_rag",
+            "hybrid_explicit",
+        )
+    ):
+        return True
+    tokens = [tok for tok in re.split(r"[\s:_\-/+.]+", lowered) if tok]
+    token_set = set(tokens)
+    if token_set & HYBRID_EXPLICIT_STATE_FAMILY_TOKENS:
+        return True
+    return bool("hybrid" in token_set and (token_set & HYBRID_EXTERNAL_QUALIFIER_TOKENS))
+
+
+def validate_expressivity_class_arch_g1(
+    *,
+    expressivity_class: Any,
+    uses_external_tools: bool = False,
+    uses_external_memory: bool = False,
+    architecture_family: str | None = None,
+) -> ExpressivityClass:
+    """Enforça a regra anti-disfarce ARCH-G1 em modo fail-closed.
+
+    Se `uses_external_tools=True`, `uses_external_memory=True` ou `architecture_family`
+    declarar híbrido com ferramenta/memória externa, `expressivity_class` DEVE ser
+    `ExpressivityClass.HYBRID_EXPLICIT_STATE`, rejeitando fail-closed com
+    `ARCH_G1_HYBRID_DISGUISED_AS_PURE` caso contrário.
+    """
+    ext_tools = _require_bool(uses_external_tools, "uses_external_tools")
+    ext_memory = _require_bool(uses_external_memory, "uses_external_memory")
+    parsed = parse_expressivity_class(expressivity_class, field_name="expressivity_class")
+    requires_hybrid = (
+        ext_tools
+        or ext_memory
+        or (architecture_family is not None and family_declares_external_state(architecture_family))
+    )
+    if requires_hybrid and parsed is not ExpressivityClass.HYBRID_EXPLICIT_STATE:
+        raise PretrainingArchContractError(
+            "ARCH-G1 fail-closed: arquitetura com ferramentas/memória externa "
+            f"(uses_external_tools={ext_tools}, uses_external_memory={ext_memory}, "
+            f"architecture_family={architecture_family!r}) DEVE declarar "
+            f"expressivity_class='{ExpressivityClass.HYBRID_EXPLICIT_STATE.value}'; "
+            f"recebido {parsed.value!r}.",
+            reason=REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE,
+        )
+    return parsed
+
+
+def compute_arch_g1_digest(
+    *,
+    expressivity_class: ExpressivityClass | str,
+    uses_external_tools: bool = False,
+    uses_external_memory: bool = False,
+    architecture_family: str | None = None,
+) -> str:
+    """Calcula o digest SHA-256 canônico JCS (RFC 8785) da classificação ARCH-G1."""
+    parsed = validate_expressivity_class_arch_g1(
+        expressivity_class=expressivity_class,
+        uses_external_tools=uses_external_tools,
+        uses_external_memory=uses_external_memory,
+        architecture_family=architecture_family,
+    )
+    return sha256_jcs_canonical(
+        {
+            "expressivity_class": parsed.value,
+            "gate": "ARCH-G1",
+            "uses_external_memory": bool(uses_external_memory),
+            "uses_external_tools": bool(uses_external_tools),
+        }
+    )
+
+
 @dataclass(frozen=True)
 class ArchitectureSpec:
-    """Especificação imutável de arquitetura por faixa de escala."""
+    """Especificação imutável de arquitetura por faixa de escala com classificação ARCH-G1."""
 
     scale_tier: ScaleTier
     architecture_family: str
@@ -277,6 +471,33 @@ class ArchitectureSpec:
     qat_or_bitllm_compatible: bool
     mup_enabled: bool = True
     router_z_loss_coeff: float = 0.0
+    expressivity_class: ExpressivityClass = ExpressivityClass.TC0
+    uses_external_tools: bool = False
+    uses_external_memory: bool = False
+
+    def __post_init__(self) -> None:
+        resolved_class = self.validate()
+        object.__setattr__(self, "expressivity_class", resolved_class)
+
+    def validate(self) -> ExpressivityClass:
+        """Valida em modo fail-closed o contrato ARCH-G1 de expressividade e anti-disfarce."""
+        family = _require_non_empty_str(self.architecture_family, "architecture_family").lower()
+        return validate_expressivity_class_arch_g1(
+            expressivity_class=self.expressivity_class,
+            uses_external_tools=self.uses_external_tools,
+            uses_external_memory=self.uses_external_memory,
+            architecture_family=family,
+        )
+
+    def arch_g1_digest(self) -> str:
+        """Calcula o digest SHA-256 canônico ARCH-G1 desta especificação arquitetural."""
+        family = _require_non_empty_str(self.architecture_family, "architecture_family").lower()
+        return compute_arch_g1_digest(
+            expressivity_class=self.expressivity_class,
+            uses_external_tools=self.uses_external_tools,
+            uses_external_memory=self.uses_external_memory,
+            architecture_family=family,
+        )
 
     def to_canonical_dict(self) -> dict[str, Any]:
         """Serializa a especificação arquitetural em formato canônico determinístico."""
@@ -286,6 +507,7 @@ class ArchitectureSpec:
                 reason="invalid_scale_tier",
             )
         family = _require_non_empty_str(self.architecture_family, "architecture_family").lower()
+        resolved_class = self.validate()
         total_params = _require_positive_int(self.total_params, "total_params")
         active_params = _require_positive_int(self.active_params, "active_params")
         if active_params > total_params:
@@ -302,14 +524,18 @@ class ArchitectureSpec:
         )
         return {
             "active_params": active_params,
+            "arch_g1_digest": self.arch_g1_digest(),
             "architecture_family": family,
             "attention_type": attention,
+            "expressivity_class": resolved_class.value,
             "mup_enabled": mup_enabled,
             "qat_or_bitllm_compatible": qat_compatible,
             "qk_norm": qk_norm,
             "router_z_loss_coeff": round(router_z_loss, 9),
             "scale_tier": self.scale_tier.value,
             "total_params": total_params,
+            "uses_external_memory": bool(self.uses_external_memory),
+            "uses_external_tools": bool(self.uses_external_tools),
         }
 
 
@@ -927,23 +1153,35 @@ PretrainingArchContract = PretrainingArchitectureOptimizerContract
 
 __all__ = [
     "ALLOWED_COMPUTE_DTYPES",
+    "ALLOWED_EXPRESSIVITY_CLASS_VALUES",
     "ALLOWED_FRONTIER_MOE_FAMILIES",
     "ALLOWED_PARAMETERIZATION_MODES",
     "DEBUG_MUP_MAX_PARAMS",
     "DEBUG_MUP_MIN_PARAMS",
+    "DISGUISED_PURE_EXPRESSIVITY_MARKERS",
     "FORBIDDEN_MUON_GROUP_TOKENS",
     "FRONTIER_MOE_MIN_PARAMS",
+    "HYBRID_EXPLICIT_STATE_FAMILY_TOKENS",
+    "HYBRID_EXTERNAL_QUALIFIER_TOKENS",
     "LOCAL_FIRST_MAX_PARAMS",
     "LOCAL_FIRST_MIN_PARAMS",
     "MUP_COORDINATE_CHECK_MAX_ACT_NORM_RATIO",
     "MUP_COORDINATE_CHECK_MAX_DRIFT",
     "PRETRAINING_ARCH_CONTRACT_SCHEMA_VERSION",
+    "PROMOTABLE_EXPRESSIVITY_CLASSES",
+    "PURE_NEURAL_EXPRESSIVITY_CLASSES",
+    "REASON_ARCH_G1_DIGEST_MISMATCH",
+    "REASON_ARCH_G1_HYBRID_DISGUISED_AS_PURE",
+    "REASON_ARCH_G1_INVALID_EXPRESSIVITY_CLASS",
+    "REASON_ARCH_G1_MISSING_EXPRESSIVITY_CLASS",
+    "REASON_ARCH_G1_OUT_OF_CLASS_REJECTED",
     "REQUIRED_LOCAL_FIRST_ATTENTION",
     "REQUIRED_LOCAL_FIRST_TRANSFER_LADDER_M",
     "REQUIRED_LR_SCHEDULE",
     "REQUIRED_MASTER_ACCUMULATOR_DTYPE",
     "ArchitectureSpec",
     "CoordinateCheckEvidence",
+    "ExpressivityClass",
     "MuPCoordinateCheckSpec",
     "NumericPrecisionSpec",
     "OptimizerPartitionSpec",
@@ -951,5 +1189,9 @@ __all__ = [
     "PretrainingArchContractError",
     "PretrainingArchitectureOptimizerContract",
     "ScaleTier",
+    "compute_arch_g1_digest",
+    "family_declares_external_state",
+    "parse_expressivity_class",
     "validate_arch_optimizer_contract",
+    "validate_expressivity_class_arch_g1",
 ]
