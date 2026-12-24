@@ -16,7 +16,6 @@ Regras epistêmicas inegociáveis:
 from __future__ import annotations
 
 import hashlib
-import json
 import math
 import statistics
 from collections.abc import Callable, Sequence
@@ -26,6 +25,7 @@ from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
 
+from arkhe_runtime.experiment_contract import jcs_canonical_bytes
 from arkhe_runtime.self_model import SelfModel
 
 ACAL_ABLATION_SCHEMA_VERSION: str = "arkhe.acal-ablation-verdict.v1"
@@ -142,10 +142,7 @@ def _require_finite_float(
 
 
 def _canonical_digest(payload: dict[str, Any]) -> str:
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
-        "utf-8"
-    )
-    return hashlib.sha256(ACAL_ABLATION_DOMAIN + encoded).hexdigest()
+    return hashlib.sha256(ACAL_ABLATION_DOMAIN + jcs_canonical_bytes(payload)).hexdigest()
 
 
 @dataclass(frozen=True)

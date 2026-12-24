@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import copy
 import hashlib
-import json
 import math
 import re
 import time
@@ -28,6 +27,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
+
+from arkhe_runtime.experiment_contract import jcs_canonical_bytes
 
 try:
     from cryptography.hazmat.primitives.asymmetric.ed25519 import (
@@ -231,41 +232,11 @@ DEFAULT_PARAMETER_BOUNDS: Mapping[str, ParameterBound] = MappingProxyType(
 )
 
 
-def _normalize_for_canonical_json(value: Any) -> Any:
-    """Normaliza estruturas para JSON canônico determinístico, rejeitando NaN/Infinity."""
-    if value is None or isinstance(value, (bool, int, str)):
-        return value
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            raise ValueError(f"Valor float não finito proibido em estado canônico: {value!r}")
-        return 0.0 if value == 0.0 else float(value)
-    if isinstance(value, Mapping):
-        return {
-            str(k): _normalize_for_canonical_json(v)
-            for k, v in sorted(value.items(), key=lambda item: str(item[0]))
-        }
-    if isinstance(value, (list, tuple)):
-        return [_normalize_for_canonical_json(item) for item in value]
-    raise TypeError(f"Tipo não serializável em estado canônico: {type(value).__name__}")
-
-
-def _canonical_json_bytes(payload: Any) -> bytes:
-    """Serializa payload em JSON canônico rejeitando NaN/Infinity em modo fail-closed."""
-    normalized = _normalize_for_canonical_json(payload)
-    return json.dumps(
-        normalized,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
-        allow_nan=False,
-    ).encode("utf-8")
-
-
 def canonical_state_digest(state: Mapping[str, Any]) -> str:
     """Calcula digest SHA-256 determinístico (64 hex minúsculos) do estado modificável."""
     if not isinstance(state, Mapping):
         raise ValueError("state deve ser um mapeamento para cálculo de digest canônico")
-    return hashlib.sha256(SELF_MODIFICATION_STATE_DOMAIN + _canonical_json_bytes(state)).hexdigest()
+    return hashlib.sha256(SELF_MODIFICATION_STATE_DOMAIN + jcs_canonical_bytes(state)).hexdigest()
 
 
 def is_forbidden_target_identifier(identifier: str) -> bool:
@@ -298,14 +269,14 @@ def compute_proposal_digest(
         "schema_version": SELF_MODIFICATION_SCHEMA_VERSION,
         "proposal_id": proposal_id,
         "target_domain": target_domain,
-        "parameter_updates": {str(k): v for k, v in sorted(parameter_updates.items())},
-        "skill_updates": {str(k): v for k, v in sorted(skill_updates.items())},
+        "parameter_updates": dict(parameter_updates),
+        "skill_updates": dict(skill_updates),
         "state_digest_before": state_digest_before,
         "rationale": rationale,
-        "metadata": {str(k): v for k, v in sorted((metadata or {}).items())},
+        "metadata": dict(metadata or {}),
     }
     return hashlib.sha256(
-        SELF_MODIFICATION_DIGEST_DOMAIN + _canonical_json_bytes(payload)
+        SELF_MODIFICATION_DIGEST_DOMAIN + jcs_canonical_bytes(payload)
     ).hexdigest()
 
 
@@ -690,9 +661,7 @@ def _compute_audit_record_digest(
         "forensic_anchor_digest": forensic_anchor_digest,
         "prev_record_digest": prev_record_digest,
     }
-    return hashlib.sha256(
-        SELF_MODIFICATION_AUDIT_DOMAIN + _canonical_json_bytes(payload)
-    ).hexdigest()
+    return hashlib.sha256(SELF_MODIFICATION_AUDIT_DOMAIN + jcs_canonical_bytes(payload)).hexdigest()
 
 
 def verify_audit_chain(records: Sequence[SelfModificationAuditRecord]) -> bool:
