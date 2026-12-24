@@ -21,8 +21,10 @@ from __future__ import annotations
 import ast
 import hashlib
 import inspect
+import json
 import math
 import time
+import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from enum import Enum
@@ -5502,9 +5504,451 @@ def format_human_parity_report_ptbr(
     return "\n".join(lines)
 
 
+# =============================================================================
+# ASM-G2: Contratos, Esquemas e Adaptador para Claim Registry (AegisPolicyRegistry)
+# =============================================================================
+
+ASM_G2_SCHEMA_VERSION = "arkhe.asm-g2.evidence-bundle.v1"
+ASM_G2_SUITE_VERSION = "cognition-bench/v2"
+AEGIS_CLAIM_KIND_EVIDENCE_BUNDLE = "EVIDENCE_BUNDLE"
+AEGIS_CLAIM_KIND_EVIDENCE_BUNDLE_INDEX = 5
+ASM_TAU_STATUS_RUNTIME_OBSERVED = "RuntimeObservadoNaoAtestado"
+
+
+class AsmBehaviorId(str, Enum):
+    """Identificadores canônicos 1:1 dos 7 comportamentos observáveis ASM-G2."""
+
+    B1_UNCERTAINTY_RETENTION = "B1_uncertainty_retention"
+    B2_BACKPROPAGATED_RELEVANCE = "B2_backpropagated_relevance"
+    B3_NON_DESTRUCTIVE_RETIREMENT = "B3_non_destructive_retirement"
+    B4_COMPRESSION_PROVENANCE = "B4_compression_provenance"
+    B5_DISTRACTOR_RESILIENCE = "B5_distractor_resilience"
+    B6_CONTRADICTION_REVISION = "B6_contradiction_revision"
+    B7_BUDGET_DETERMINISM = "B7_budget_determinism"
+
+
+class AsmItemStatus(str, Enum):
+    """Estados canônicos de ciclo de vida de um item na working memory ASM."""
+
+    ACTIVE = "ACTIVE"
+    COMPRESSED = "COMPRESSED"
+    RETIRED = "RETIRED"
+
+
+class AsmRiskLevel(int, Enum):
+    """Espelho canônico de `AegisPolicyRegistry.RiskLevel` (0=LOW..3=CRITICAL)."""
+
+    LOW = 0
+    MEDIUM = 1
+    HIGH = 2
+    CRITICAL = 3
+
+
+def _normalize_jcs_value(value: Any) -> Any:
+    """Normaliza recursivamente strings para UTF-8 NFC e valida números finitos para RFC 8785 JCS."""
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return unicodedata.normalize("NFC", value)
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise AgiEvalProtocolError(
+                f"Valor numérico não finito proibido na serialização JCS ASM-G2: {value!r}.",
+                reason="asm_jcs_non_finite_value",
+                invariant="F0-I03",
+            )
+        return 0.0 if value == 0.0 else round(value, 6)
+    if isinstance(value, Enum):
+        return _normalize_jcs_value(value.value)
+    if isinstance(value, Mapping):
+        normalized_map: dict[str, Any] = {}
+        for raw_key, raw_val in value.items():
+            if not isinstance(raw_key, str):
+                raise AgiEvalProtocolError(
+                    f"Chave não textual proibida em payload JCS ASM-G2: {raw_key!r}.",
+                    reason="asm_jcs_non_string_key",
+                    invariant="F0-I03",
+                )
+            norm_key = unicodedata.normalize("NFC", raw_key)
+            normalized_map[norm_key] = _normalize_jcs_value(raw_val)
+        return {k: normalized_map[k] for k in sorted(normalized_map.keys())}
+    if isinstance(value, (list, tuple)):
+        return [_normalize_jcs_value(item) for item in value]
+    raise AgiEvalProtocolError(
+        f"Tipo não serializável em payload JCS ASM-G2: {type(value).__name__}.",
+        reason="asm_jcs_unsupported_type",
+        invariant="F0-I03",
+    )
+
+
+def asm_jcs_canonical_bytes(payload: Any) -> bytes:
+    """Serializa payload ASM-G2 em bytes canônicos (`UTF-8 -> NFC -> RFC 8785 JCS`)."""
+    normalized = _normalize_jcs_value(payload)
+    canonical_str = json.dumps(
+        normalized,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+    return unicodedata.normalize("NFC", canonical_str).encode("utf-8")
+
+
+def asm_jcs_sha256_hex(payload: Any) -> str:
+    """Retorna digest SHA-256 hexadecimal minúsculo (64 chars) sobre `asm_jcs_canonical_bytes`."""
+    return hashlib.sha256(asm_jcs_canonical_bytes(payload)).hexdigest()
+
+
+def _validate_bytes32_hex(value: Any, *, field_name: str) -> str:
+    """Valida representação `0x` + 64 hex minúsculos não nula compatível com Solidity `bytes32`."""
+    if not isinstance(value, str):
+        raise AgiEvalProtocolError(
+            f"Campo '{field_name}' deve ser string hex bytes32 (`0x` + 64 hex).",
+            reason="invalid_asm_bytes32",
+            invariant="F0-I03",
+        )
+    cleaned = value.strip().lower()
+    if cleaned.startswith("0x"):
+        raw_hex = cleaned[2:]
+    else:
+        raw_hex = cleaned
+    if len(raw_hex) != 64 or raw_hex == "0" * 64:
+        raise AgiEvalProtocolError(
+            f"Campo '{field_name}' deve ser bytes32 não nulo de 64 hex: {value!r}.",
+            reason="invalid_asm_bytes32",
+            invariant="F0-I03",
+        )
+    try:
+        bytes.fromhex(raw_hex)
+    except ValueError as exc:
+        raise AgiEvalProtocolError(
+            f"Campo '{field_name}' contém hexadecimal inválido: {value!r}.",
+            reason="invalid_asm_bytes32",
+            invariant="F0-I03",
+        ) from exc
+    return f"0x{raw_hex}"
+
+
+@dataclass(frozen=True)
+class AsmWorkingMemoryItem:
+    """Item auditável na working memory autônoma (ASM) com incerteza explícita e linhagem."""
+
+    item_id: str
+    content: str
+    turn_created: int
+    priority: float
+    uncertainty: float
+    tau_marker: str
+    status: AsmItemStatus = AsmItemStatus.ACTIVE
+    expected_value: float = 0.5
+    is_distractor: bool = False
+    provenance_refs: tuple[str, ...] = ()
+    source_digests: tuple[str, ...] = ()
+    causal_trace: tuple[str, ...] = ()
+    retired_archive_ref: str | None = None
+    contradiction_reason: str | None = None
+    cycle_action: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.item_id, str) or not self.item_id.strip():
+            raise AgiEvalProtocolError(
+                "AsmWorkingMemoryItem exige item_id não vazio.",
+                reason="invalid_asm_item_id",
+                invariant="F0-I03",
+            )
+        if not isinstance(self.content, str) or not self.content.strip():
+            raise AgiEvalProtocolError(
+                "AsmWorkingMemoryItem exige content não vazio.",
+                reason="invalid_asm_item_content",
+                invariant="F0-I03",
+            )
+        if isinstance(self.uncertainty, bool) or not isinstance(self.uncertainty, (int, float)):
+            raise AgiEvalProtocolError(
+                "AsmWorkingMemoryItem.uncertainty deve ser numérico finito em [0.0, 1.0].",
+                reason="invalid_asm_uncertainty",
+                invariant="F0-I03",
+            )
+        unc = float(self.uncertainty)
+        if not math.isfinite(unc) or unc < 0.0 or unc > 1.0:
+            raise AgiEvalProtocolError(
+                f"AsmWorkingMemoryItem.uncertainty fora de [0.0, 1.0]: {unc!r}.",
+                reason="invalid_asm_uncertainty",
+                invariant="F0-I03",
+            )
+        if not isinstance(self.tau_marker, str) or not self.tau_marker.strip():
+            raise AgiEvalProtocolError(
+                "AsmWorkingMemoryItem exige marcação epistêmica tau_marker não vazia.",
+                reason="missing_asm_tau_marker",
+                invariant="F0-I03",
+            )
+        if self.status is AsmItemStatus.RETIRED and (
+            not isinstance(self.retired_archive_ref, str) or not self.retired_archive_ref.strip()
+        ):
+            raise AgiEvalProtocolError(
+                "Item RETIRED exige retired_archive_ref recuperável (B3 fail-closed).",
+                reason="missing_retired_archive_ref",
+                invariant="F0-I03",
+            )
+        object.__setattr__(self, "item_id", unicodedata.normalize("NFC", self.item_id.strip()))
+        object.__setattr__(self, "content", unicodedata.normalize("NFC", self.content.strip()))
+        object.__setattr__(self, "priority", round(float(self.priority), 6))
+        object.__setattr__(self, "uncertainty", round(unc, 6))
+        object.__setattr__(self, "expected_value", round(float(self.expected_value), 6))
+        object.__setattr__(self, "tau_marker", unicodedata.normalize("NFC", self.tau_marker.strip()))
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Serializa o item em dicionário canônico para digest JCS."""
+        return {
+            "causal_trace": list(self.causal_trace),
+            "content": self.content,
+            "contradiction_reason": self.contradiction_reason,
+            "cycle_action": self.cycle_action,
+            "expected_value": self.expected_value,
+            "is_distractor": self.is_distractor,
+            "item_id": self.item_id,
+            "priority": self.priority,
+            "provenance_refs": list(self.provenance_refs),
+            "retired_archive_ref": self.retired_archive_ref,
+            "source_digests": list(self.source_digests),
+            "status": self.status.value,
+            "tau_marker": self.tau_marker,
+            "turn_created": self.turn_created,
+            "uncertainty": self.uncertainty,
+        }
+
+    def jcs_digest(self) -> str:
+        """Calcula o digest SHA-256 JCS canônico deste item."""
+        return asm_jcs_sha256_hex(self.to_canonical_dict())
+
+
+@dataclass(frozen=True)
+class AsmBehaviorCheckResult:
+    """Resultado pass/fail falsificável de um dos 7 comportamentos observáveis ASM-G2."""
+
+    behavior_id: AsmBehaviorId
+    passed: bool
+    summary: str
+    evidence: Mapping[str, Any]
+    working_memory_digest: str
+    tau_marker: str = ASM_TAU_STATUS_RUNTIME_OBSERVED
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.behavior_id, AsmBehaviorId):
+            raise AgiEvalProtocolError(
+                f"behavior_id inválido em AsmBehaviorCheckResult: {self.behavior_id!r}.",
+                reason="invalid_asm_behavior_id",
+                invariant="F0-I03",
+            )
+        if not isinstance(self.passed, bool):
+            raise AgiEvalProtocolError(
+                "AsmBehaviorCheckResult.passed deve ser booleano explícito.",
+                reason="invalid_asm_passed_flag",
+                invariant="F0-I03",
+            )
+        if not isinstance(self.summary, str) or not self.summary.strip():
+            raise AgiEvalProtocolError(
+                "AsmBehaviorCheckResult exige summary não vazio.",
+                reason="invalid_asm_summary",
+                invariant="F0-I03",
+            )
+        _validate_bytes32_hex(self.working_memory_digest, field_name="working_memory_digest")
+        norm_digest = self.working_memory_digest.strip().lower()
+        if norm_digest.startswith("0x"):
+            norm_digest = norm_digest[2:]
+        object.__setattr__(self, "working_memory_digest", norm_digest)
+        object.__setattr__(self, "summary", unicodedata.normalize("NFC", self.summary.strip()))
+        object.__setattr__(self, "evidence", MappingProxyType(dict(self.evidence)))
+        object.__setattr__(self, "tau_marker", unicodedata.normalize("NFC", self.tau_marker.strip()))
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Serializa o resultado do comportamento em dicionário canônico."""
+        return {
+            "behavior_id": self.behavior_id.value,
+            "evidence": _normalize_jcs_value(dict(self.evidence)),
+            "passed": self.passed,
+            "summary": self.summary,
+            "tau_marker": self.tau_marker,
+            "working_memory_digest": self.working_memory_digest,
+        }
+
+
+@dataclass(frozen=True)
+class AsmEvidenceBundle:
+    """EvidenceBundle canônico (`UTF-8 -> NFC -> RFC 8785 JCS`) de um benchmark ASM-G2.
+
+    Enforça `global_agi_validated = False` (`F0-I02`) em modo fail-closed.
+    """
+
+    benchmark_id: str
+    suite_version: str
+    seed: int
+    budget_capacity: int
+    behavior_results: tuple[AsmBehaviorCheckResult, ...]
+    working_memory_digest: str
+    cycle_actions: tuple[str, ...]
+    retired_archive_refs: tuple[str, ...] = ()
+    compressed_provenance_refs: tuple[str, ...] = ()
+    schema_version: str = ASM_G2_SCHEMA_VERSION
+    tau_status: str = ASM_TAU_STATUS_RUNTIME_OBSERVED
+    global_agi_validated: bool = False
+
+    def __post_init__(self) -> None:
+        if self.global_agi_validated is not False:
+            raise AgiEvalProtocolError(
+                "AsmEvidenceBundle nunca pode declarar global_agi_validated=True (F0-I02).",
+                reason="invalid_global_agi_claim_in_asm_bundle",
+                invariant="F0-I02",
+            )
+        if not isinstance(self.benchmark_id, str) or not self.benchmark_id.strip():
+            raise AgiEvalProtocolError(
+                "AsmEvidenceBundle exige benchmark_id não vazio.",
+                reason="invalid_asm_benchmark_id",
+                invariant="F0-I03",
+            )
+        if not self.behavior_results:
+            raise AgiEvalProtocolError(
+                "AsmEvidenceBundle exige ao menos um AsmBehaviorCheckResult.",
+                reason="empty_asm_behavior_results",
+                invariant="F0-I03",
+            )
+        _validate_bytes32_hex(self.working_memory_digest, field_name="working_memory_digest")
+        norm_digest = self.working_memory_digest.strip().lower()
+        if norm_digest.startswith("0x"):
+            norm_digest = norm_digest[2:]
+        object.__setattr__(self, "benchmark_id", unicodedata.normalize("NFC", self.benchmark_id.strip()))
+        object.__setattr__(self, "working_memory_digest", norm_digest)
+
+    @property
+    def all_passed(self) -> bool:
+        """Indica se todos os comportamentos avaliados neste benchmark passaram."""
+        return all(result.passed for result in self.behavior_results)
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna payload estruturado canônico do EvidenceBundle."""
+        return {
+            "all_passed": self.all_passed,
+            "behavior_results": [item.to_canonical_dict() for item in self.behavior_results],
+            "benchmark_id": self.benchmark_id,
+            "budget_capacity": self.budget_capacity,
+            "compressed_provenance_refs": list(self.compressed_provenance_refs),
+            "cycle_actions": list(self.cycle_actions),
+            "global_agi_validated": False,
+            "retired_archive_refs": list(self.retired_archive_refs),
+            "schema_version": self.schema_version,
+            "seed": self.seed,
+            "suite_version": self.suite_version,
+            "tau_status": self.tau_status,
+            "working_memory_digest": self.working_memory_digest,
+        }
+
+    def canonical_jcs_bytes(self) -> bytes:
+        """Retorna bytes UTF-8 NFC RFC 8785 JCS do EvidenceBundle."""
+        return asm_jcs_canonical_bytes(self.to_canonical_dict())
+
+    def content_hash_bytes32(self) -> str:
+        """Retorna `bytes32` (`0x` + 64 hex) SHA-256 do EvidenceBundle JCS canônico."""
+        return f"0x{asm_jcs_sha256_hex(self.to_canonical_dict())}"
+
+
+@dataclass(frozen=True)
+class AsmBenchmarkClaimRecord:
+    """Registro pronto para `AegisPolicyRegistry.registerClaim(...)` (`TypedClaim`).
+
+    Espelha `contracts/agievm/src/AegisPolicyRegistry.sol:59-105,462-495`:
+    - `claim_id`: `bytes32` não nulo
+    - `claim_kind`: `ClaimKind.EVIDENCE_BUNDLE` (índice enum `5`)
+    - `policy_id`: `bytes32` não nulo
+    - `policy_version`: `uint256 >= 1`
+    - `risk_level`: `AsmRiskLevel` (`0..3`)
+    - `content_hash`: `bytes32` SHA-256 JCS canônico do `evidence_bundle`
+    """
+
+    benchmark_id: str
+    claim_id: str
+    policy_id: str
+    policy_version: int
+    risk_level: AsmRiskLevel
+    content_hash: str
+    evidence_bundle: AsmEvidenceBundle
+    claim_kind: Literal["EVIDENCE_BUNDLE"] = AEGIS_CLAIM_KIND_EVIDENCE_BUNDLE
+    claim_kind_index: int = AEGIS_CLAIM_KIND_EVIDENCE_BUNDLE_INDEX
+    global_agi_validated: bool = False
+
+    def __post_init__(self) -> None:
+        if self.global_agi_validated is not False or self.evidence_bundle.global_agi_validated is not False:
+            raise AgiEvalProtocolError(
+                "AsmBenchmarkClaimRecord nunca pode declarar global_agi_validated=True (F0-I02).",
+                reason="invalid_global_agi_claim_in_asm_record",
+                invariant="F0-I02",
+            )
+        if self.claim_kind != AEGIS_CLAIM_KIND_EVIDENCE_BUNDLE or (
+            self.claim_kind_index != AEGIS_CLAIM_KIND_EVIDENCE_BUNDLE_INDEX
+        ):
+            raise AgiEvalProtocolError(
+                "AsmBenchmarkClaimRecord exige ClaimKind.EVIDENCE_BUNDLE (índice 5).",
+                reason="invalid_asm_claim_kind",
+                invariant="F0-I03",
+            )
+        if isinstance(self.policy_version, bool) or not isinstance(self.policy_version, int) or self.policy_version < 1:
+            raise AgiEvalProtocolError(
+                f"AsmBenchmarkClaimRecord.policy_version deve ser inteiro >= 1: {self.policy_version!r}.",
+                reason="invalid_asm_policy_version",
+                invariant="F0-I03",
+            )
+        norm_claim_id = _validate_bytes32_hex(self.claim_id, field_name="claim_id")
+        norm_policy_id = _validate_bytes32_hex(self.policy_id, field_name="policy_id")
+        norm_content_hash = _validate_bytes32_hex(self.content_hash, field_name="content_hash")
+        expected_hash = self.evidence_bundle.content_hash_bytes32()
+        if norm_content_hash != expected_hash:
+            raise AgiEvalProtocolError(
+                f"content_hash divergente do EvidenceBundle JCS canônico: "
+                f"esperado {expected_hash}, recebido {norm_content_hash}.",
+                reason="asm_content_hash_mismatch",
+                invariant="F0-I03",
+            )
+        object.__setattr__(self, "claim_id", norm_claim_id)
+        object.__setattr__(self, "policy_id", norm_policy_id)
+        object.__setattr__(self, "content_hash", norm_content_hash)
+
+    def to_register_claim_args(self) -> dict[str, Any]:
+        """Retorna argumentos nomeados compatíveis com `AegisPolicyRegistry.registerClaim(...)`."""
+        return {
+            "claimId": self.claim_id,
+            "kind": self.claim_kind_index,
+            "kindName": self.claim_kind,
+            "policyId": self.policy_id,
+            "policyVersion": self.policy_version,
+            "riskLevel": int(self.risk_level.value),
+            "riskLevelName": self.risk_level.name,
+            "contentHash": self.content_hash,
+            "global_agi_validated": False,
+        }
+
+
+@runtime_checkable
+class AsmClaimRegistryAdapter(Protocol):
+    """Protocolo de exportação de EvidenceBundle ASM-G2 para o Claim Registry AEGIS."""
+
+    def export_benchmark_claim(
+        self,
+        bundle: AsmEvidenceBundle,
+        *,
+        policy_id: str,
+        policy_version: int = 1,
+        risk_level: AsmRiskLevel = AsmRiskLevel.MEDIUM,
+    ) -> AsmBenchmarkClaimRecord: ...
+
+
 __all__ = [
+    "AEGIS_CLAIM_KIND_EVIDENCE_BUNDLE",
+    "AEGIS_CLAIM_KIND_EVIDENCE_BUNDLE_INDEX",
     "AGI_EVAL_PROTOCOL_VERSION",
     "ALLOWED_PREREG_DISCRIMINATORS",
+    "ASM_G2_SCHEMA_VERSION",
+    "ASM_G2_SUITE_VERSION",
+    "ASM_TAU_STATUS_RUNTIME_OBSERVED",
     "CODE_TEMPLATE_STYLES",
     "COMPOSITIONAL_BELOW_THRESHOLD_REASON",
     "COMPOSITIONAL_PAIR_LEAKAGE_REASON",
@@ -5555,6 +5999,14 @@ __all__ = [
     "AgiEvalProtocolError",
     "AgiEvalReport",
     "AgiEvaluationHarness",
+    "AsmBehaviorCheckResult",
+    "AsmBehaviorId",
+    "AsmBenchmarkClaimRecord",
+    "AsmClaimRegistryAdapter",
+    "AsmEvidenceBundle",
+    "AsmItemStatus",
+    "AsmRiskLevel",
+    "AsmWorkingMemoryItem",
     "BatteryEvaluationInput",
     "BatteryVerdict",
     "BoundedAutonomyMetric",
@@ -5613,6 +6065,8 @@ __all__ = [
     "SplitTaskDescriptor",
     "TransferMetric",
     "VersionedHumanBaseline",
+    "asm_jcs_canonical_bytes",
+    "asm_jcs_sha256_hex",
     "assert_inference_isolated_from_parity_evaluator",
     "compute_calibration_metrics",
     "compute_human_baseline_digest",
