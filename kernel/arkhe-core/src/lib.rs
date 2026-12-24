@@ -21,9 +21,11 @@ pub mod workload_identity;
 pub use digest::Digest32;
 pub use error::CoreCompatError;
 pub use photonic::{
-    ExecutionHandle, FinalityReceipt, HandleSemantics, OpticalActType, OpticalCandidateAct,
-    OpticalTelemetry, PhotonicExecutionOutcome, PhotonicFinalityError, PhotonicFinalitySink,
-    PhotonicPolicyEnvelope, PhotonicRejectionCode, RevocationState,
+    ExecutionHandle, FinalityReceipt, GnmiTelemetrySample, HandleSemantics, OpticalActType,
+    OpticalCandidateAct, OpticalIoFingerprint, OpticalTelemetry, PhotonicDegradationTier,
+    PhotonicEvidenceProvider, PhotonicEvidenceRecord, PhotonicExecutionOutcome,
+    PhotonicFinalityError, PhotonicFinalitySink, PhotonicGovernedOutcome, PhotonicPolicyEnvelope,
+    PhotonicRejectionCode, RevocationState,
 };
 pub use workload_identity::{WorkloadAttestationKind, WorkloadIdentity, WorkloadIdentityError};
 
