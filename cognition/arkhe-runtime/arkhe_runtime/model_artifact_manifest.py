@@ -97,17 +97,24 @@ REASON_OPEN_WEIGHT_REQUIRES_ADVISORY_ONLY = "open_weight_requires_advisory_only"
 
 
 class AgencyThreshold(str, Enum):
-    """Limiar de agência permitido para um artefato de modelo no `ModelRegistry` e `ActionGate`.
+    """Limiar de agência que distingue saídas consultivas de efeitos executáveis.
 
-    Modelos *open-weight* são travados exclusivamente em `ADVISORY_ONLY`,
-    sem mediação executável via TEE.
+    Inclui os valores canônicos `ADVISORY` / `EXECUTABLE` e as travas
+    `ADVISORY_ONLY` / `GATED_EXECUTION` do `ModelRegistry` e `ActionGate`.
     """
 
+    ADVISORY = "advisory"
+    EXECUTABLE = "executable"
     ADVISORY_ONLY = "ADVISORY_ONLY"
     GATED_EXECUTION = "GATED_EXECUTION"
 
 
-ALLOWED_AGENCY_THRESHOLDS: frozenset[str] = frozenset(member.value for member in AgencyThreshold)
+ALLOWED_AGENCY_THRESHOLDS: frozenset[str] = frozenset(
+    {
+        AgencyThreshold.ADVISORY_ONLY.value,
+        AgencyThreshold.GATED_EXECUTION.value,
+    }
+)
 
 AIBOM_SCHEMA_VERSION = "arkhe.aibom.v1"
 AIBOM_BOM_FORMAT = "CycloneDX"
@@ -159,6 +166,157 @@ FORBIDDEN_PLACEHOLDER_TOKENS: frozenset[str] = frozenset(
 REASON_UNKNOWN_ARTIFACT_PIN_KEYS = "unknown_artifact_pin_keys"
 REASON_UNKNOWN_AIBOM_KEYS = "unknown_aibom_keys"
 REASON_FORBIDDEN_PLACEHOLDER_VALUE = "forbidden_placeholder_value"
+REASON_INVALID_OPEN_WEIGHT_BUNDLE = "invalid_open_weight_bundle"
+REASON_OPEN_WEIGHT_INTEGRITY_MISMATCH = "open_weight_integrity_mismatch"
+REASON_OPEN_WEIGHT_INTERFACE_FORBIDDEN = "open_weight_interface_forbidden"
+REASON_OPEN_WEIGHT_TEE_ANCHORING_REQUIRED = "open_weight_tee_anchoring_required"
+
+
+class AllowedInterface(str, Enum):
+    """Interface máxima permitida para um bundle de modelo *open-weight*."""
+
+    ADVISORY_ONLY = "advisory_only"
+    READ_ONLY_QUERY = "read_only_query"
+    EXECUTABLE_WITH_TEE = "executable_with_tee"
+
+    def permits(self, threshold: AgencyThreshold) -> bool:
+        """Indica se esta interface autoriza o limiar de agência solicitado."""
+        if threshold in (AgencyThreshold.ADVISORY, AgencyThreshold.ADVISORY_ONLY):
+            return True
+        return self == AllowedInterface.EXECUTABLE_WITH_TEE
+
+
+@dataclass(frozen=True)
+class OpenWeightBundleSpec:
+    """Especificação de contenção de interface e integridade para bundles *open-weight*."""
+
+    provenance: str
+    integrity_hash: str
+    allowed_interface: AllowedInterface | str
+
+    def resolved_allowed_interface(self) -> AllowedInterface:
+        """Resolve e valida `allowed_interface` contra o enum `AllowedInterface`."""
+        if isinstance(self.allowed_interface, AllowedInterface):
+            return self.allowed_interface
+        if isinstance(self.allowed_interface, str):
+            raw = self.allowed_interface.strip()
+            try:
+                return AllowedInterface(raw)
+            except ValueError as exc:
+                raise ModelArtifactManifestError(
+                    f"allowed_interface inválido para bundle open-weight: {self.allowed_interface!r}.",
+                    reason=REASON_OPEN_WEIGHT_INTERFACE_FORBIDDEN,
+                ) from exc
+        raise ModelArtifactManifestError(
+            f"allowed_interface deve ser AllowedInterface válido; recebido {type(self.allowed_interface).__name__}.",
+            reason=REASON_OPEN_WEIGHT_INTERFACE_FORBIDDEN,
+        )
+
+    def validate(self) -> None:
+        """Valida `provenance`, `integrity_hash` e `allowed_interface` em modo fail-closed."""
+        if not isinstance(self.provenance, str) or not self.provenance.strip():
+            raise ModelArtifactManifestError(
+                "provenance obrigatório no OpenWeightBundleSpec.",
+                reason=REASON_INVALID_OPEN_WEIGHT_BUNDLE,
+            )
+        clean_prov = self.provenance.strip()
+        if clean_prov.lower() in FORBIDDEN_PLACEHOLDER_TOKENS:
+            raise ModelArtifactManifestError(
+                f"provenance contém placeholder proibido: {clean_prov!r}.",
+                reason=REASON_FORBIDDEN_PLACEHOLDER_VALUE,
+            )
+        _require_non_zero_hex(self.integrity_hash, "integrity_hash", length=64)
+        self.resolved_allowed_interface()
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Serializa o contrato de forma determinística para assinatura e auditoria."""
+        self.validate()
+        return {
+            "allowed_interface": self.resolved_allowed_interface().value,
+            "integrity_hash": self.integrity_hash.strip().lower(),
+            "provenance": self.provenance.strip(),
+        }
+
+    def verify_weights_bytes(self, weights_bytes: bytes) -> str:
+        """Verifica se SHA-256(`weights_bytes`) corresponde ao `integrity_hash` declarado."""
+        self.validate()
+        expected = self.integrity_hash.strip().lower()
+        actual = compute_weights_sha256(weights_bytes)
+        if actual != expected:
+            raise ModelArtifactManifestError(
+                f"Divergência de integrity_hash do bundle open-weight: esperado {expected}, calculado {actual}.",
+                reason=REASON_OPEN_WEIGHT_INTEGRITY_MISMATCH,
+            )
+        return actual
+
+
+@dataclass(frozen=True)
+class AttestedEvidentiaryAnchoring:
+    """Ancoragem evidencial atestada em TEE exigida para efeitos executáveis *open-weight*."""
+
+    tee_quote: str
+    weights_integrity_hash: str
+    evidence_digest: str
+    workload_id: str = "tee-enclave-default"
+
+    def validate_for_bundle(self, spec: OpenWeightBundleSpec) -> None:
+        """Valida cotação TEE e vinculação criptográfica com `OpenWeightBundleSpec`."""
+        from arkhe_runtime.inference_envelope import is_valid_hardware_quote
+
+        if not isinstance(spec, OpenWeightBundleSpec):
+            raise ModelArtifactManifestError(
+                "spec deve ser instância válida de OpenWeightBundleSpec.",
+                reason=REASON_INVALID_OPEN_WEIGHT_BUNDLE,
+            )
+        spec.validate()
+        if not is_valid_hardware_quote(self.tee_quote, require_tee=True):
+            raise ModelArtifactManifestError(
+                "Efeito executável open-weight exige cotação TEE atestada (SGX/TDX/WAVS); "
+                "UNATTESTED_LOCAL ou cotação inválida são bloqueados.",
+                reason=REASON_OPEN_WEIGHT_TEE_ANCHORING_REQUIRED,
+            )
+        if (
+            not isinstance(self.workload_id, str)
+            or not self.workload_id.strip()
+            or self.workload_id.strip().lower() in FORBIDDEN_PLACEHOLDER_TOKENS
+        ):
+            raise ModelArtifactManifestError(
+                "workload_id válido é obrigatório na ancoragem evidencial TEE.",
+                reason=REASON_OPEN_WEIGHT_TEE_ANCHORING_REQUIRED,
+            )
+        try:
+            _require_non_zero_hex(self.evidence_digest, "evidence_digest", length=64)
+        except ModelArtifactManifestError as exc:
+            raise ModelArtifactManifestError(
+                str(exc),
+                reason=REASON_OPEN_WEIGHT_TEE_ANCHORING_REQUIRED,
+            ) from exc
+        try:
+            normalized_weights = _require_non_zero_hex(
+                self.weights_integrity_hash, "weights_integrity_hash", length=64
+            )
+        except ModelArtifactManifestError as exc:
+            raise ModelArtifactManifestError(
+                str(exc),
+                reason=REASON_OPEN_WEIGHT_INTEGRITY_MISMATCH,
+            ) from exc
+        expected_hash = spec.integrity_hash.strip().lower()
+        if normalized_weights != expected_hash:
+            raise ModelArtifactManifestError(
+                f"weights_integrity_hash da ancoragem TEE ({normalized_weights}) diverge do "
+                f"integrity_hash do bundle ({expected_hash}).",
+                reason=REASON_OPEN_WEIGHT_INTEGRITY_MISMATCH,
+            )
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Serializa a ancoragem evidencial TEE em dicionário canônico."""
+        return {
+            "evidence_digest": str(self.evidence_digest).strip().lower(),
+            "tee_quote": str(self.tee_quote).strip(),
+            "weights_integrity_hash": str(self.weights_integrity_hash).strip().lower(),
+            "workload_id": str(self.workload_id).strip(),
+        }
+
 
 EXPRESSIVITY_OUT_OF_CLASS = "OUT_OF_CLASS"
 REASON_TC0_PERMUTATION_COMPOSITION_OUT_OF_CLASS = "tc0_permutation_composition_out_of_class"
@@ -1160,6 +1318,7 @@ class ModelArtifactManifest:
     harness: HarnessArtifactBlock | None = None
     is_open_weight: bool = False
     allowed_interface: AgencyThreshold | str | None = None
+    open_weight_bundle: OpenWeightBundleSpec | None = None
     expressivity_class: ExpressivityClass | str | None = None
     schema_version: str = MODEL_ARTIFACT_MANIFEST_SCHEMA_VERSION
     signature_label: str | CryptoSignatureLabel = MODEL_ARTIFACT_SIGNATURE_LABEL
@@ -1276,6 +1435,20 @@ class ModelArtifactManifest:
                     reason="invalid_allowed_interface",
                 )
             payload["allowed_interface"] = resolved_iface
+        if self.open_weight_bundle is not None:
+            if not isinstance(self.open_weight_bundle, OpenWeightBundleSpec):
+                raise ModelArtifactManifestError(
+                    "open_weight_bundle deve ser instância válida de OpenWeightBundleSpec.",
+                    reason=REASON_INVALID_OPEN_WEIGHT_BUNDLE,
+                )
+            bundle_dict = self.open_weight_bundle.to_canonical_dict()
+            if bundle_dict["integrity_hash"] != weights_sha256:
+                raise ModelArtifactManifestError(
+                    f"integrity_hash do open_weight_bundle ({bundle_dict['integrity_hash']}) "
+                    f"diverge de weights_sha256 ({weights_sha256}).",
+                    reason=REASON_OPEN_WEIGHT_INTEGRITY_MISMATCH,
+                )
+            payload["open_weight_bundle"] = bundle_dict
         if self.expressivity_class is not None:
             parsed_expr = parse_expressivity_class(self.expressivity_class, required=True)
             assert parsed_expr is not None
@@ -1936,8 +2109,12 @@ __all__ = [
     "REASON_HYBRID_EXPLICIT_STATE_REQUIRED",
     "REASON_INVALID_EXPRESSIVITY_CLASS",
     "REASON_INVALID_NEGATIVE_BENCHMARK_REPORT",
+    "REASON_INVALID_OPEN_WEIGHT_BUNDLE",
     "REASON_MISSING_EXPRESSIVITY_CLASS",
     "REASON_MISSING_NEGATIVE_BENCHMARK_REPORT",
+    "REASON_OPEN_WEIGHT_INTEGRITY_MISMATCH",
+    "REASON_OPEN_WEIGHT_INTERFACE_FORBIDDEN",
+    "REASON_OPEN_WEIGHT_TEE_ANCHORING_REQUIRED",
     "REASON_PERMUTATION_COMPOSITION_BENCHMARK_FAILED",
     "REASON_TC0_PERMUTATION_COMPOSITION_OUT_OF_CLASS",
     "REASON_UNKNOWN_AIBOM_KEYS",
@@ -1949,10 +2126,13 @@ __all__ = [
     "RING0_MTACE_TARGETS",
     "RING6_CANONICAL_ESCALATION_PATH",
     "RING6_REQUIRED_STAGES",
+    "AgencyThreshold",
     "AiArtifactPin",
     "AibomDocument",
+    "AllowedInterface",
     "ArchExpressivityDeclaration",
     "ArtifactProvenanceBlock",
+    "AttestedEvidentiaryAnchoring",
     "ExpressivityClass",
     "HarnessArtifactBlock",
     "ModelArtifactManifest",
@@ -1962,6 +2142,7 @@ __all__ = [
     "ModelRegistryLifecycleAdapter",
     "ModelRegistryLifecycleError",
     "NegativeBenchmarkReport",
+    "OpenWeightBundleSpec",
     "PermutationCompositionGateResult",
     "PermutationCompositionVerdict",
     "PretrainingArchitectureMetadata",

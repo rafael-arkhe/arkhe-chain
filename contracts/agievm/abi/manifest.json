@@ -1,9 +1,9 @@
 {
   "contracts": {
     "ActionGate": {
-      "abi_sha256": "ff021363aac85389eeb6fb2f727d886a4e3f62a459171b8af06277b2c09da222",
+      "abi_sha256": "99a5538049936beb133917d7a99caed80060d17d7a7b7e0a74af2b5da7e08877",
       "file": "ActionGate.json",
-      "file_sha256": "93a18a4e3b5f68fa0a1a1a1fc6c4155d2314f823301522bb618f18cfd1083140"
+      "file_sha256": "5f8882e15a879c2939678a28aade6f53f97a26143023c21ce8a8185b6a04f784"
     },
     "AegisPolicyRegistry": {
       "abi_sha256": "d7691853af2c78a2b8d7e2868e2c3d2015257015ac6e072e53eff868326dda58",
@@ -61,9 +61,9 @@
       "file_sha256": "967eb134f3c4aa1bbcc5eb39dabeb579fbc2bc15ae03cd4271044f3c984dea51"
     },
     "ModelRegistry": {
-      "abi_sha256": "b67cde1cbff8fb3bb1cace5ec7a23b111007ab6e5662ed86e0e4388468582600",
+      "abi_sha256": "42b9dc3995388c33ab88d170980d14dd1ed3c90e5dd31fde7f59f40ad8d40a23",
       "file": "ModelRegistry.json",
-      "file_sha256": "a4f05f33a77c34155919bd6f0379c7ce518f6828e1f3b2e8044ea5cb561900e3"
+      "file_sha256": "b6b28258cd9b6a09eeb9cc45265709f794b964201d3d77b0e9e3e8c50c2d3349"
     },
     "PqStarkVerifierAdapter": {
       "abi_sha256": "1cf87a6cdf6705d213797492aed0b74c7374b2f07776075b53d35dd68a0525d7",
@@ -220,11 +220,11 @@
       "action_budget_window"
     ],
     "schema_version": "agievm-seams-v1",
-    "seams_sha256": "704b31f66043e3e71b4e823d019f005d875d357be74f9bebc80c674635ffbf56",
+    "seams_sha256": "8513fddba1c9b64207b87eac5c3e7318d498f9b0d95f89541f06e860fb3dc246",
     "sources": {
       "ActionGate.sol": {
         "path": "contracts/agievm/src/ActionGate.sol",
-        "sha256": "a109e6dcb2bdc78a263503b6828253bfd4957cb3cd5a9f1c6d0c1bfccd8ce144"
+        "sha256": "f2273ed754d27f4f18f0fa6bb238910c0985d2c30f3cb00d1eedaf14cba329f3"
       },
       "IChatModel.sol": {
         "path": "contracts/agievm/src/IChatModel.sol",
@@ -232,7 +232,7 @@
       },
       "ReasonCodes.sol": {
         "path": "contracts/agievm/src/ReasonCodes.sol",
-        "sha256": "97c71fa687f6ea26dab791aa4f5abfa2469b901c006e79dc2ee1673fcc06b33d"
+        "sha256": "97e1b9fb4f65d6905e8bd8eed7850e9300516d1fa49d34a8b7f45925a9dc8b72"
       },
       "SafetyPlane.sol": {
         "path": "contracts/agievm/src/SafetyPlane.sol",

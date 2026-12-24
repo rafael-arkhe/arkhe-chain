@@ -566,6 +566,28 @@ impl FastSessionSnapshot {
         })
     }
 
+    /// Valida o MAC BLAKE3 keyed v3 de um ciclo rápido de junta única em tempo constante
+    /// quando o recibo nominal `ADR-001` para `sample_now_us` já foi verificado contra a
+    /// `SafetyLayer` imutável.
+    #[inline]
+    pub fn verify_fast_single_joint_request_mac(
+        &self,
+        session_id: u64,
+        seq: u64,
+        intent_digest: [u8; 32],
+        request_mac: &[u8; 32],
+        joint_idx: usize,
+        joint: &JointActuationCommand,
+    ) -> bool {
+        if self.session_id != session_id {
+            return false;
+        }
+        let expected_mac =
+            self.mac_state
+                .compute_request_mac_single_joint(seq, &intent_digest, joint_idx, joint);
+        ct_eq_32_bytes(&expected_mac, request_mac)
+    }
+
     /// Serializa o snapshot em 10 palavras `u64` para publicação lock-free sem `unsafe`.
     #[inline]
     pub fn encode_words(&self) -> [u64; 10] {

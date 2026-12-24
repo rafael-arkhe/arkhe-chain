@@ -78,6 +78,8 @@ from arkhe_runtime.independent_assurance import (
     REASON_UNVERIFIED_OR_SELF_DECLARED_EPISTEMIC_STATE,
     AssuranceGateStatus,
     FineTuningPromotionBundle,
+    NegativeBoundaryCase,
+    S5PermutationVerdict,
 )
 from arkhe_runtime.mlops_tracking import (
     ALLOWED_COMMIT_SHA_LENGTHS,
@@ -396,6 +398,9 @@ class OodF6EvaluationEvidence:
     ece: float
     external_replication_count: int = 1
     eval_contamination_rate_pct: float | None = None
+    s5_permutation_verdict: S5PermutationVerdict | None = None
+    out_of_class_declared: bool = False
+    negative_boundary_cases: tuple[NegativeBoundaryCase, ...] = ()
     global_agi_validated: bool = False
 
     def to_canonical_dict(self) -> dict[str, Any]:
@@ -1169,6 +1174,9 @@ class RayFineTuningPipeline:
             algorithm_id=resolved_algo_id,
             derived_epistemic_state=resolved_epistemic_state,
             epistemic_derivation_digest=resolved_derivation_digest,
+            s5_permutation_verdict=ood_evidence.s5_permutation_verdict,
+            out_of_class_declared=bool(ood_evidence.out_of_class_declared),
+            negative_boundary_cases=tuple(ood_evidence.negative_boundary_cases),
         )
         signed_bundle = sign_finetuning_promotion_bundle(
             unsigned_bundle,
