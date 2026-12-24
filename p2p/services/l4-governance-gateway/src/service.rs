@@ -72,6 +72,7 @@ const CONSTITUTIONAL_KEYWORDS: &[&str] = &[
 /// Manifesto estruturado do artefato de pesos/parâmetros inspecionado pelo L4 Governance Gateway
 /// para derivar deterministicamente o `ProposalScope` sem confiar em declarações do chamador.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WeightArtifactManifest {
     pub weights_cid: String,
     pub target_layers: Vec<String>,
@@ -302,6 +303,7 @@ fn is_lowercase_hex(value: &str, expected_len: usize) -> bool {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IngestRsiRequest {
     pub bundle: RsiEvidenceBundle,
     pub proposer_id: String,
@@ -330,6 +332,7 @@ pub struct IngestRsiResponse {
 /// Requisição autenticada para verificação FIPS 205 e registro anti-replay de envelope de
 /// contingência `SLH-DSA-SHA2-128s` (Fase 1 de I-WG-06).
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SlhDsaContingencyRequest {
     pub chain_id: String,
     pub rotation_epoch: u64,
