@@ -3528,6 +3528,24 @@ def test_agi_to_asi_transition_gate_requires_go_no_go_snapshot_fail_closed() -> 
     assert decision.approved is True
     assert decision.preconditions_digest == complete_preconditions.preconditions_digest()
 
+    stage_decision = gate.evaluate_stage_transition(
+        current_stage=AutonomyStage.ASI_0,
+        target_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        preconditions=complete_preconditions,
+    )
+    assert stage_decision.approved is True
+    assert stage_decision.go_no_go_snapshot_digest == full_snapshot.snapshot_digest()
+
+    token_decision = gate.evaluate_authority_token_emission(
+        shadow_only=False,
+        autonomy_stage=AutonomyStage.ASI_1,
+        requested_c2_level=1,
+        preconditions=complete_preconditions,
+    )
+    assert token_decision.approved is True
+    assert token_decision.go_no_go_snapshot_digest == full_snapshot.snapshot_digest()
+
     controller.authorize_stage_promotion(
         target_stage=AutonomyStage.ASI_1,
         promotion_gate=l7_gate,
