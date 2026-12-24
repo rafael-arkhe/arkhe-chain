@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError, version
@@ -146,12 +147,74 @@ CONFIG = {
 # Incrementar quando extract_skyline/smith_waterman mudarem: invalida o cache "sw:".
 MELODIC_ALGO_VERSION = "2"
 
+ALLOWED_CALIBRATION_PAIR_KEYS = frozenset(
+    {"label", "midi_a", "midi_b", "audio_a", "audio_b", "name_a", "name_b"}
+)
+REQUIRED_CALIBRATION_LABELS = frozenset({"positive", "negative"})
+
 log = logging.getLogger("arkhe")
 
 
-def canonical(obj) -> str:
-    """Serialização canónica (RFC 8785 simplificado)."""
-    return json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+def _normalize_utf8_nfc_str(value: str) -> str:
+    """Valida UTF-8 estrito (rejeita surrogates isolados) e normaliza em Unicode NFC."""
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"String inválida para UTF-8 estrito: {exc}") from exc
+    return unicodedata.normalize("NFC", value)
+
+
+def normalize_nfc_structure(obj: Any) -> Any:
+    """Normaliza recursivamente estruturas JSON segundo o contrato UTF-8 -> NFC -> JCS.
+
+    Contrato normativo (F0.1/F0.2):
+    - Validação UTF-8 estrita e normalização Unicode NFC em chaves e strings;
+    - Rejeição fail-closed de colisão de chaves após normalização NFC;
+    - Rejeição fail-closed de floats não finitos (NaN, +Inf, -Inf).
+    """
+    if obj is None or isinstance(obj, bool):
+        return obj
+    if isinstance(obj, int):
+        return obj
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            raise ValueError(
+                f"Valor numérico não finito proibido em serialização canônica: {obj!r}"
+            )
+        return 0.0 if obj == 0.0 else obj
+    if isinstance(obj, str):
+        return _normalize_utf8_nfc_str(obj)
+    if isinstance(obj, (list, tuple)):
+        return [normalize_nfc_structure(item) for item in obj]
+    if isinstance(obj, dict):
+        normalized: dict[str, Any] = {}
+        for raw_key, raw_val in obj.items():
+            if not isinstance(raw_key, str):
+                raise ValueError(
+                    f"Chave JSON deve ser string UTF-8, recebido: {type(raw_key).__name__}"
+                )
+            norm_key = _normalize_utf8_nfc_str(raw_key)
+            if norm_key in normalized:
+                raise ValueError(f"Colisão de chave após normalização NFC: {norm_key!r}")
+            normalized[norm_key] = normalize_nfc_structure(raw_val)
+        return normalized
+    raise TypeError(f"Tipo não suportado em serialização canônica JSON: {type(obj).__name__}")
+
+
+def canonical(obj: Any) -> str:
+    """Serialização canônica (UTF-8 -> NFC -> JCS / RFC 8785, allow_nan=False).
+
+    Rejeita valores não finitos (NaN/Infinity), strings UTF-8 inválidas e
+    colisões de chaves após normalização Unicode NFC.
+    """
+    normalized = normalize_nfc_structure(obj)
+    return json.dumps(
+        normalized,
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
 
 
 def sha256_file(path: Path) -> str:
@@ -182,9 +245,10 @@ class ContentCache:
         if (
             isinstance(resolved_ttl, bool)
             or not isinstance(resolved_ttl, (int, float))
+            or not math.isfinite(resolved_ttl)
             or resolved_ttl < 0
         ):
-            raise ValueError("ttl_seconds deve ser um número não negativo")
+            raise ValueError("ttl_seconds deve ser um número finito e não negativo")
         self.db_path = db_path
         self.ttl_seconds = float(resolved_ttl)
         self.conn = sqlite3.connect(db_path)
@@ -1125,41 +1189,71 @@ def melodic_similarity(
 
 
 def validate_calibration_pairs(raw: Any) -> list[dict]:
-    """Valida o schema de calibration_pairs.json em modo fail-closed."""
+    """Valida o schema fechado de calibration_pairs.json em modo fail-closed (UTF-8 -> NFC)."""
     if not isinstance(raw, list) or not raw:
         raise ValueError("calibration_pairs inválido: esperado uma lista JSON não vazia de pares")
 
-    valid_labels = {"positive", "negative"}
     validated: list[dict] = []
 
     for idx, item in enumerate(raw):
         if not isinstance(item, dict):
             raise ValueError(f"calibration_pairs[{idx}] inválido: esperado objeto JSON (dict)")
 
-        label = item.get("label")
-        if not isinstance(label, str) or label not in valid_labels:
+        normalized_item: dict[str, Any] = {}
+        for raw_key, raw_val in item.items():
+            if not isinstance(raw_key, str):
+                raise ValueError(
+                    f"calibration_pairs[{idx}] inválido: chaves devem ser strings UTF-8"
+                )
+            norm_key = _normalize_utf8_nfc_str(raw_key)
+            if norm_key in normalized_item:
+                raise ValueError(
+                    f"calibration_pairs[{idx}] inválido: colisão de chave pós-NFC {norm_key!r}"
+                )
+            normalized_item[norm_key] = raw_val
+
+        unknown_keys = sorted(set(normalized_item) - ALLOWED_CALIBRATION_PAIR_KEYS)
+        if unknown_keys:
+            raise ValueError(
+                f"calibration_pairs[{idx}] inválido: chaves desconhecidas {unknown_keys!r}"
+            )
+
+        label = normalized_item.get("label")
+        if not isinstance(label, str):
             raise ValueError(
                 f"calibration_pairs[{idx}] inválido: 'label' deve ser 'positive' ou 'negative'"
             )
+        norm_label = _normalize_utf8_nfc_str(label)
+        if norm_label not in REQUIRED_CALIBRATION_LABELS:
+            raise ValueError(
+                f"calibration_pairs[{idx}] inválido: 'label' deve ser 'positive' ou 'negative'"
+            )
+        normalized_item["label"] = norm_label
 
         for side_primary, side_compat in (("midi_a", "audio_a"), ("midi_b", "audio_b")):
-            if side_primary in item:
-                path_val = item[side_primary]
-                key_name = side_primary
-            elif side_compat in item:
-                path_val = item[side_compat]
-                key_name = side_compat
-            else:
+            present_keys = [k for k in (side_primary, side_compat) if k in normalized_item]
+            if not present_keys:
                 raise ValueError(
                     f"calibration_pairs[{idx}] inválido: chave obrigatória '{side_primary}' ausente"
                 )
+            for key_name in present_keys:
+                path_val = normalized_item[key_name]
+                if not isinstance(path_val, str) or not path_val.strip():
+                    raise ValueError(
+                        f"calibration_pairs[{idx}] inválido: '{key_name}' deve ser um caminho não vazio"
+                    )
+                normalized_item[key_name] = _normalize_utf8_nfc_str(path_val)
 
-            if not isinstance(path_val, str) or not path_val.strip():
-                raise ValueError(
-                    f"calibration_pairs[{idx}] inválido: '{key_name}' deve ser um caminho não vazio"
-                )
+        for opt_name_key in ("name_a", "name_b"):
+            if opt_name_key in normalized_item:
+                name_val = normalized_item[opt_name_key]
+                if not isinstance(name_val, str) or not name_val.strip():
+                    raise ValueError(
+                        f"calibration_pairs[{idx}] inválido: '{opt_name_key}' deve ser uma string não vazia"
+                    )
+                normalized_item[opt_name_key] = _normalize_utf8_nfc_str(name_val)
 
-        validated.append(dict(item))
+        validated.append(normalized_item)
 
     return validated
 
@@ -1170,6 +1264,11 @@ def _pair_paths(pair: dict) -> tuple[Path, Path]:
         Path(pair.get("midi_a") or pair["audio_a"]),
         Path(pair.get("midi_b") or pair["audio_b"]),
     )
+
+
+def _canonical_work_id(path: Path | str) -> str:
+    """Identificador canônico de obra (UTF-8 -> NFC + os.path.normpath) para Gate A-G0."""
+    return os.path.normpath(_normalize_utf8_nfc_str(str(path)))
 
 
 def calibrate_threshold(
@@ -1211,7 +1310,10 @@ def calibrate_threshold(
     if len(negatives) < 2:
         return invalid("um único negativo: impossível separar calibração e validação")
 
-    negatives = sorted(negatives, key=lambda p: (str(_pair_paths(p)[0]), str(_pair_paths(p)[1])))
+    negatives = sorted(
+        negatives,
+        key=lambda p: tuple(_canonical_work_id(w) for w in _pair_paths(p)),
+    )
 
     # Particionamento por componentes conexos das obras (midi_a/midi_b) para evitar
     # vazamento de grupo entre calibração e validação.
@@ -1238,12 +1340,12 @@ def calibrate_threshold(
                 parent[root_a] = root_b
 
     for pair in negatives:
-        work_a, work_b = (str(p) for p in _pair_paths(pair))
+        work_a, work_b = (_canonical_work_id(p) for p in _pair_paths(pair))
         union(work_a, work_b)
 
     groups_by_root: dict[str, list[dict]] = {}
     for pair in negatives:
-        root = find(str(_pair_paths(pair)[0]))
+        root = find(_canonical_work_id(_pair_paths(pair)[0]))
         groups_by_root.setdefault(root, []).append(pair)
 
     components = [groups_by_root[root] for root in sorted(groups_by_root)]
@@ -1267,8 +1369,8 @@ def calibrate_threshold(
         else:
             val_neg.extend(comp)
 
-    cal_works = {str(w) for p in cal_neg for w in _pair_paths(p)}
-    val_works = {str(w) for p in val_neg for w in _pair_paths(p)}
+    cal_works = {_canonical_work_id(w) for p in cal_neg for w in _pair_paths(p)}
+    val_works = {_canonical_work_id(w) for p in val_neg for w in _pair_paths(p)}
     if not cal_neg or not val_neg or (cal_works & val_works):
         return invalid("REJECTED_LEAKAGE: obras compartilhadas impedem split disjunto")
 
@@ -1870,13 +1972,14 @@ def main():
 
         report["report_hash"] = ContentCache.hash_text(canonical(report))
 
-        args.out.write_text(json.dumps(report, indent=2, ensure_ascii=False))
+        args.out.write_text(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False))
         if args.notes_out is not None:
             args.notes_out.write_text(
                 json.dumps(
                     {"notes_a": extracted_notes_a, "notes_b": extracted_notes_b},
                     indent=2,
                     ensure_ascii=False,
+                    allow_nan=False,
                 )
             )
         log.info("Relatório gravado: %s", args.out)

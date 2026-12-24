@@ -7,6 +7,7 @@ import json
 import re
 import sys
 import threading
+import unicodedata
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -418,3 +419,144 @@ def test_acrcloud_recognizer_blocks_ssrf_redirects_and_oversized_response(
     )
     oversize_fb = pipeline.acrcloud_identify(sample_wav, cache=None)
     assert oversize_fb.status == "error"
+
+
+def test_canonical_enforces_utf8_nfc_jcs_rejects_nan_and_nfc_key_collisions() -> None:
+    """Falha se canonical() emitir NaN/Infinity, divergir NFC vs NFD ou aceitar colisão pós-NFC."""
+    pipeline = _load_pipeline_module()
+
+    nfc_title = unicodedata.normalize("NFC", "extração_café")
+    nfd_title = unicodedata.normalize("NFD", "extração_café")
+    assert nfc_title != nfd_title
+
+    nfc_key = unicodedata.normalize("NFC", "título")
+    nfd_key = unicodedata.normalize("NFD", "título")
+    assert nfc_key != nfd_key
+
+    # 1. Equivalência estrita UTF-8 -> NFC -> JCS entre NFC e NFD (chaves, valores e listas).
+    payload_nfc = {nfc_key: nfc_title, "nested": [{"obra": nfc_title}]}
+    payload_nfd = {nfd_key: nfd_title, "nested": [{"obra": nfd_title}]}
+    canon_nfc = pipeline.canonical(payload_nfc)
+    canon_nfd = pipeline.canonical(payload_nfd)
+    assert canon_nfc == canon_nfd
+    assert pipeline.sha256_text(canon_nfc) == pipeline.sha256_text(canon_nfd)
+
+    # 2. Rejeição fail-closed de valores não finitos (NaN, +Inf, -Inf) — inclusive aninhados.
+    for bad_payload in (
+        {"score": float("nan")},
+        {"score": float("inf")},
+        {"score": float("-inf")},
+        {"nested": [1.0, float("nan")]},
+    ):
+        with pytest.raises(ValueError):
+            pipeline.canonical(bad_payload)
+
+    # 3. Rejeição fail-closed de colisão de chaves após normalização NFC.
+    with pytest.raises(ValueError):
+        pipeline.canonical({nfc_key: 1, nfd_key: 2})
+
+    # 4. Rejeição fail-closed de string UTF-8 inválida (surrogate isolado).
+    with pytest.raises(ValueError):
+        pipeline.canonical({"bad": "\ud800"})
+
+
+def test_content_cache_rejects_non_finite_ttl_and_enforces_purge_expired(tmp_path: Path) -> None:
+    """Falha se ContentCache aceitar NaN/+Inf/-Inf como TTL, evitando bypass de purge_expired."""
+    pipeline = _load_pipeline_module()
+
+    db_path = tmp_path / "cache_non_finite.sqlite"
+    for invalid_ttl in (float("nan"), float("inf"), float("-inf"), -1, -0.5, True, False, "60"):
+        with pytest.raises(ValueError):
+            pipeline.ContentCache(str(db_path), ttl_seconds=invalid_ttl)
+
+    # Garante que TTL finito válido continua aplicando expiração e purge_expired.
+    cache = pipeline.ContentCache(str(db_path), ttl_seconds=30.0)
+    try:
+        now = datetime(2026, 10, 10, 12, 0, 0, tzinfo=UTC)
+        cache.conn.execute(
+            "INSERT OR REPLACE INTO cache (key, value, created_at) VALUES (?, ?, ?)",
+            ("old_entry", json.dumps({"score": 0.5}), "2000-01-01T00:00:00+00:00"),
+        )
+        cache.conn.commit()
+        assert cache._is_expired("2000-01-01T00:00:00+00:00", now) is True
+        assert cache.purge_expired(now_utc=now) == 1
+    finally:
+        cache.close()
+
+
+def test_calibrate_threshold_rejects_nfc_nfd_work_group_leakage_and_unknown_keys() -> None:
+    """Falha se calibrate_threshold vazar obras NFC/NFD ou schema aceitar chaves fora da allowlist."""
+    pipeline = _load_pipeline_module()
+
+    assert pipeline.ALLOWED_CALIBRATION_PAIR_KEYS == frozenset(
+        {"label", "midi_a", "midi_b", "audio_a", "audio_b", "name_a", "name_b"}
+    )
+    assert pipeline.REQUIRED_CALIBRATION_LABELS == frozenset({"positive", "negative"})
+
+    # 1. Rejeição de chaves desconhecidas, placeholders e name_a/name_b vazios em validate_calibration_pairs.
+    invalid_schema_payloads = [
+        [
+            {
+                "label": "negative",
+                "midi_a": "a.mid",
+                "midi_b": "b.mid",
+                "rogue_untyped": "TODO",
+            }
+        ],
+        [
+            {
+                "label": "positive",
+                "midi_a": "a.mid",
+                "midi_b": "b.mid",
+                "name_a": "   ",
+            }
+        ],
+        [
+            {
+                "label": "positive",
+                "midi_a": "a.mid",
+                "midi_b": "b.mid",
+                "name_b": 123,
+            }
+        ],
+        [
+            {
+                "label": "negative",
+                "midi_a": "a.mid",
+                "midi_b": "b.mid",
+                unicodedata.normalize("NFC", "café"): "x",
+                unicodedata.normalize("NFD", "café"): "y",
+            }
+        ],
+    ]
+    for payload in invalid_schema_payloads:
+        with pytest.raises(ValueError):
+            pipeline.validate_calibration_pairs(payload)
+
+    # 2. Normalização NFC em validate_calibration_pairs preserva equivalência.
+    work_nfc = unicodedata.normalize("NFC", "canção_1.mid")
+    work_nfd = unicodedata.normalize("NFD", "canção_1.mid")
+    assert work_nfc != work_nfd
+
+    validated_nfd = pipeline.validate_calibration_pairs(
+        [
+            {
+                "label": "negative",
+                "midi_a": work_nfd,
+                "midi_b": "obra_2.mid",
+                "name_a": unicodedata.normalize("NFD", "Canção 1"),
+            }
+        ]
+    )
+    assert validated_nfd[0]["midi_a"] == work_nfc
+    assert validated_nfd[0]["name_a"] == unicodedata.normalize("NFC", "Canção 1")
+
+    # 3. Fail-closed em calibrate_threshold() mesmo recebendo pares brutos NFC vs NFD.
+    raw_nfc_nfd_pairs = [
+        {"label": "positive", "midi_a": "pos_a.mid", "midi_b": "pos_b.mid"},
+        {"label": "negative", "midi_a": work_nfc, "midi_b": "obra_2.mid"},
+        {"label": "negative", "midi_a": work_nfd, "midi_b": "obra_3.mid"},
+    ]
+    rejected = pipeline.calibrate_threshold(raw_nfc_nfd_pairs, cache=None, alpha=0.05, seed=0)
+    assert rejected["calibration_valid"] is False
+    assert rejected["reason"] == "REJECTED_LEAKAGE: obras compartilhadas impedem split disjunto"
