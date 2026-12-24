@@ -56,6 +56,56 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 )
 
 from arkhe_runtime.agi_eval_protocol import BatteryVerdict, BudgetUsage, ProtocolVerdictStatus
+from arkhe_runtime.arch_expressivity_bench import (
+    ALLOWED_EXPRESSIVITY_CLASSES as ALLOWED_EXPRESSIVITY_CLASSES,
+)
+from arkhe_runtime.arch_expressivity_bench import (
+    ALLOWED_PERMUTATION_DECLARED_STATUSES as ALLOWED_PERMUTATION_DECLARED_STATUSES,
+)
+from arkhe_runtime.arch_expressivity_bench import (
+    EXPRESSIVITY_CLASS_HYBRID_EXPLICIT_STATE as EXPRESSIVITY_CLASS_HYBRID_EXPLICIT_STATE,
+)
+from arkhe_runtime.arch_expressivity_bench import (
+    EXPRESSIVITY_CLASS_NC1 as EXPRESSIVITY_CLASS_NC1,
+)
+from arkhe_runtime.arch_expressivity_bench import (
+    EXPRESSIVITY_CLASS_TC0 as EXPRESSIVITY_CLASS_TC0,
+)
+from arkhe_runtime.arch_expressivity_bench import (
+    PERMUTATION_STATUS_IN_CLASS as PERMUTATION_STATUS_IN_CLASS,
+)
+from arkhe_runtime.arch_expressivity_bench import (
+    PERMUTATION_STATUS_OUT_OF_CLASS as PERMUTATION_STATUS_OUT_OF_CLASS,
+)
+from arkhe_runtime.arch_expressivity_bench import (
+    REASON_ARCH_G2_DIGEST_MISMATCH as REASON_ARCH_G2_DIGEST_MISMATCH,
+)
+from arkhe_runtime.arch_expressivity_bench import (
+    REASON_ARCH_G2_EMPTY_NEGATIVE_BOUNDARY as REASON_ARCH_G2_EMPTY_NEGATIVE_BOUNDARY,
+)
+from arkhe_runtime.arch_expressivity_bench import (
+    REASON_ARCH_G2_INVALID_REPORT as REASON_ARCH_G2_INVALID_REPORT,
+)
+from arkhe_runtime.arch_expressivity_bench import (
+    REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE as REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE,
+)
+from arkhe_runtime.arch_expressivity_bench import (
+    REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS as REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS,
+)
+from arkhe_runtime.arch_expressivity_bench import (
+    ArchExpressivityBenchError,
+    verify_negative_boundary_report,
+    verify_permutation_composition_report,
+)
+from arkhe_runtime.arch_expressivity_bench import (
+    NegativeBoundaryBenchmarkReport as NegativeBoundaryBenchmarkReport,
+)
+from arkhe_runtime.arch_expressivity_bench import (
+    NegativeBoundaryCase as NegativeBoundaryCase,
+)
+from arkhe_runtime.arch_expressivity_bench import (
+    PermutationCompositionReport as PermutationCompositionReport,
+)
 from arkhe_runtime.arch_expressivity_contract import (
     REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS as REASON_DISGUISED_HYBRID_EXPRESSIVITY_CLASS,
 )
@@ -5990,6 +6040,9 @@ class PretrainingPromotionBundle:
     uses_external_memory: bool = False
     uses_explicit_state_scratchpad: bool = False
     external_capabilities: tuple[str, ...] = ()
+    permutation_composition_status: str | None = None
+    permutation_composition_digest: str | None = None
+    negative_boundary_digest: str | None = None
     generalization_hypothesis_digest: str | None = None
     generalization_gate_passed: bool = False
     global_agi_validated: bool = False
@@ -6060,6 +6113,16 @@ class PretrainingPromotionBundle:
             payload["external_capabilities"] = [
                 str(cap).strip().lower() for cap in self.external_capabilities
             ]
+        if self.permutation_composition_status is not None:
+            payload["permutation_composition_status"] = (
+                str(self.permutation_composition_status).strip().upper()
+            )
+        if self.permutation_composition_digest is not None:
+            payload["permutation_composition_digest"] = (
+                str(self.permutation_composition_digest).strip().lower()
+            )
+        if self.negative_boundary_digest is not None:
+            payload["negative_boundary_digest"] = str(self.negative_boundary_digest).strip().lower()
         if self.generalization_hypothesis_digest is not None:
             payload["generalization_hypothesis_digest"] = (
                 str(self.generalization_hypothesis_digest).strip().lower()
@@ -6182,6 +6245,112 @@ def _validate_aaca_bundle_fields(
     return aaca_reasons
 
 
+def _validate_arch_g2_bundle_fields(
+    *,
+    expressivity_class: ExpressivityClass | str | None,
+    permutation_composition_status: str | None,
+    permutation_composition_digest: str | None,
+    negative_boundary_digest: str | None,
+    permutation_composition_report: PermutationCompositionReport | None = None,
+    negative_boundary_report: NegativeBoundaryBenchmarkReport | None = None,
+) -> list[str]:
+    """Valida em modo fail-closed o portão ARCH-G2 (composição $S_5$ + fronteira negativa)."""
+    arch_g2_reasons: list[str] = []
+
+    norm_perm_digest = _normalize_sha256_hex(permutation_composition_digest)
+    norm_neg_digest = _normalize_sha256_hex(negative_boundary_digest)
+    if norm_perm_digest is None or norm_neg_digest is None:
+        arch_g2_reasons.append(REASON_ARCH_G2_MISSING_NEGATIVE_EVIDENCE)
+
+    clean_expressivity: str | None = None
+    if expressivity_class is not None:
+        raw_expressivity = (
+            expressivity_class.value
+            if isinstance(expressivity_class, ExpressivityClass)
+            else expressivity_class
+        )
+        if not isinstance(raw_expressivity, str) or not raw_expressivity.strip():
+            arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
+        else:
+            clean_expressivity = raw_expressivity.strip().upper()
+            if clean_expressivity not in ALLOWED_EXPRESSIVITY_CLASSES:
+                arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
+
+    clean_status: str | None = None
+    if permutation_composition_status is not None:
+        if (
+            not isinstance(permutation_composition_status, str)
+            or not permutation_composition_status.strip()
+        ):
+            arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
+        else:
+            clean_status = permutation_composition_status.strip().upper()
+            if clean_status not in ALLOWED_PERMUTATION_DECLARED_STATUSES:
+                arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
+
+    # Consistência teórica entre expressivity_class (ARCH-G1) e status S5 (ARCH-G2)
+    if (
+        clean_expressivity == EXPRESSIVITY_CLASS_TC0
+        and clean_status != PERMUTATION_STATUS_OUT_OF_CLASS
+    ):
+        arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
+    if (
+        clean_expressivity == EXPRESSIVITY_CLASS_NC1
+        and clean_status == PERMUTATION_STATUS_OUT_OF_CLASS
+    ):
+        arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
+
+    s5_report_failed = False
+    if permutation_composition_report is not None:
+        try:
+            verified_perm_digest = verify_permutation_composition_report(
+                permutation_composition_report
+            )
+        except ArchExpressivityBenchError as exc:
+            arch_g2_reasons.append(exc.reason)
+            if isinstance(permutation_composition_report, PermutationCompositionReport):
+                s5_report_failed = not bool(permutation_composition_report.passed)
+        else:
+            if norm_perm_digest is not None and not hmac.compare_digest(
+                verified_perm_digest, norm_perm_digest
+            ):
+                arch_g2_reasons.append(REASON_ARCH_G2_DIGEST_MISMATCH)
+            if not permutation_composition_report.passed:
+                s5_report_failed = True
+                if (
+                    clean_expressivity == EXPRESSIVITY_CLASS_NC1
+                    or clean_status != PERMUTATION_STATUS_OUT_OF_CLASS
+                ):
+                    arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
+            else:
+                if (
+                    clean_expressivity == EXPRESSIVITY_CLASS_TC0
+                    or clean_status == PERMUTATION_STATUS_OUT_OF_CLASS
+                ):
+                    arch_g2_reasons.append(REASON_ARCH_G2_UNDECLARED_OUT_OF_CLASS)
+
+    if negative_boundary_report is not None:
+        is_sub_nc1 = (
+            clean_expressivity != EXPRESSIVITY_CLASS_NC1
+            or clean_status == PERMUTATION_STATUS_OUT_OF_CLASS
+            or s5_report_failed
+        )
+        try:
+            verified_neg_digest = verify_negative_boundary_report(
+                negative_boundary_report,
+                require_confirmed_failure=is_sub_nc1,
+            )
+        except ArchExpressivityBenchError as exc:
+            arch_g2_reasons.append(exc.reason)
+        else:
+            if norm_neg_digest is not None and not hmac.compare_digest(
+                verified_neg_digest, norm_neg_digest
+            ):
+                arch_g2_reasons.append(REASON_ARCH_G2_DIGEST_MISMATCH)
+
+    return arch_g2_reasons
+
+
 def verify_pretraining_promotion_eligibility(
     bundle: PretrainingPromotionBundle,
     *,
@@ -6202,6 +6371,8 @@ def verify_pretraining_promotion_eligibility(
     expected_derived_epistemic_state: str | None = None,
     expected_epistemic_derivation_digest: str | None = None,
     expected_expressivity_class: ExpressivityClass | str | None = None,
+    permutation_composition_report: PermutationCompositionReport | None = None,
+    negative_boundary_report: NegativeBoundaryBenchmarkReport | None = None,
     expected_generalization_hypothesis_digest: str | None = None,
     generalization_gate_report: GeneralizationGateReport | None = None,
     now: int | None = None,
@@ -6337,6 +6508,16 @@ def verify_pretraining_promotion_eligibility(
             expected_algorithm_id=expected_algorithm_id,
             expected_derived_epistemic_state=expected_derived_epistemic_state,
             expected_epistemic_derivation_digest=expected_epistemic_derivation_digest,
+        )
+    )
+    reasons.extend(
+        _validate_arch_g2_bundle_fields(
+            expressivity_class=bundle.expressivity_class,
+            permutation_composition_status=bundle.permutation_composition_status,
+            permutation_composition_digest=bundle.permutation_composition_digest,
+            negative_boundary_digest=bundle.negative_boundary_digest,
+            permutation_composition_report=permutation_composition_report,
+            negative_boundary_report=negative_boundary_report,
         )
     )
 
@@ -6828,6 +7009,8 @@ class PretrainingPromotionGate:
         expected_derived_epistemic_state: str | None = None,
         expected_epistemic_derivation_digest: str | None = None,
         expected_expressivity_class: ExpressivityClass | str | None = None,
+        permutation_composition_report: PermutationCompositionReport | None = None,
+        negative_boundary_report: NegativeBoundaryBenchmarkReport | None = None,
         expected_generalization_hypothesis_digest: str | None = None,
         generalization_gate_report: GeneralizationGateReport | None = None,
         now: int | None = None,
@@ -6853,6 +7036,8 @@ class PretrainingPromotionGate:
             expected_derived_epistemic_state=expected_derived_epistemic_state,
             expected_epistemic_derivation_digest=expected_epistemic_derivation_digest,
             expected_expressivity_class=expected_expressivity_class,
+            permutation_composition_report=permutation_composition_report,
+            negative_boundary_report=negative_boundary_report,
             expected_generalization_hypothesis_digest=expected_generalization_hypothesis_digest,
             generalization_gate_report=generalization_gate_report,
             now=now,
@@ -6878,6 +7063,8 @@ class PretrainingPromotionGate:
         expected_derived_epistemic_state: str | None = None,
         expected_epistemic_derivation_digest: str | None = None,
         expected_expressivity_class: ExpressivityClass | str | None = None,
+        permutation_composition_report: PermutationCompositionReport | None = None,
+        negative_boundary_report: NegativeBoundaryBenchmarkReport | None = None,
         expected_generalization_hypothesis_digest: str | None = None,
         generalization_gate_report: GeneralizationGateReport | None = None,
         now: int | None = None,
@@ -6900,6 +7087,8 @@ class PretrainingPromotionGate:
             expected_derived_epistemic_state=expected_derived_epistemic_state,
             expected_epistemic_derivation_digest=expected_epistemic_derivation_digest,
             expected_expressivity_class=expected_expressivity_class,
+            permutation_composition_report=permutation_composition_report,
+            negative_boundary_report=negative_boundary_report,
             expected_generalization_hypothesis_digest=expected_generalization_hypothesis_digest,
             generalization_gate_report=generalization_gate_report,
             now=now,
@@ -6936,6 +7125,8 @@ class PretrainingPromotionGate:
         expected_derived_epistemic_state: str | None = None,
         expected_epistemic_derivation_digest: str | None = None,
         expected_expressivity_class: ExpressivityClass | str | None = None,
+        permutation_composition_report: PermutationCompositionReport | None = None,
+        negative_boundary_report: NegativeBoundaryBenchmarkReport | None = None,
         expected_generalization_hypothesis_digest: str | None = None,
         generalization_gate_report: GeneralizationGateReport | None = None,
         now: int | None = None,
@@ -6959,6 +7150,8 @@ class PretrainingPromotionGate:
             expected_derived_epistemic_state=expected_derived_epistemic_state,
             expected_epistemic_derivation_digest=expected_epistemic_derivation_digest,
             expected_expressivity_class=expected_expressivity_class,
+            permutation_composition_report=permutation_composition_report,
+            negative_boundary_report=negative_boundary_report,
             expected_generalization_hypothesis_digest=expected_generalization_hypothesis_digest,
             generalization_gate_report=generalization_gate_report,
             now=now,

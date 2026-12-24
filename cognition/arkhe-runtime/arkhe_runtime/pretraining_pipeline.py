@@ -19,7 +19,7 @@ import math
 import struct
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
@@ -39,6 +39,10 @@ from arkhe_runtime.aaca_gates import (
     AacaGateId,
     GateEvidenceBundle,
     derive_epistemic_state,
+)
+from arkhe_runtime.arch_expressivity_bench import (
+    NegativeBoundaryBenchmarkReport,
+    PermutationCompositionReport,
 )
 from arkhe_runtime.arch_expressivity_contract import (
     ARCH_G1_INVARIANT,
@@ -1412,6 +1416,8 @@ class PretrainingModelRegistry:
         aibom_document: AibomDocument | None = None,
         algorithm_card: AlgorithmCardV1 | None = None,
         gate_evidence_bundle: GateEvidenceBundle | None = None,
+        permutation_composition_report: PermutationCompositionReport | None = None,
+        negative_boundary_report: NegativeBoundaryBenchmarkReport | None = None,
         negative_benchmark_report: NegativeBenchmarkReport | None = None,
         generalization_gate_report: GeneralizationGateReport | None = None,
         claim_registry: ClaimRegistry | None = None,
@@ -1566,6 +1572,38 @@ class PretrainingModelRegistry:
         if effective_f1_manifest is not None:
             extra_kwargs["f1_manifest"] = effective_f1_manifest
 
+        gate_perm_report = extra_kwargs.pop("permutation_composition_report", None)
+        if (
+            permutation_composition_report is not None
+            and gate_perm_report is not None
+            and permutation_composition_report != gate_perm_report
+        ):
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09: permutation_composition_report conflitante entre argumento direto e gate_kwargs.",
+                reason="conflicting_permutation_composition_report_arguments",
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            )
+        effective_perm_report = (
+            permutation_composition_report
+            if permutation_composition_report is not None
+            else gate_perm_report
+        )
+
+        gate_neg_report = extra_kwargs.pop("negative_boundary_report", None)
+        if (
+            negative_boundary_report is not None
+            and gate_neg_report is not None
+            and negative_boundary_report != gate_neg_report
+        ):
+            raise ModelRegistryLifecycleError(
+                "INV-ARKHE-09: negative_boundary_report conflitante entre argumento direto e gate_kwargs.",
+                reason="conflicting_negative_boundary_report_arguments",
+                invariant=MODEL_ARTIFACT_INVARIANT,
+            )
+        effective_neg_report = (
+            negative_boundary_report if negative_boundary_report is not None else gate_neg_report
+        )
+
         gate_gen_report = extra_kwargs.pop("generalization_gate_report", None)
         if (
             generalization_gate_report is not None
@@ -1712,6 +1750,28 @@ class PretrainingModelRegistry:
         )
         verified_expressivity_class = expressivity_gate.expressivity_class
 
+        if isinstance(promotion_bundle, FineTuningPromotionBundle):
+            neg_bench_digest = expressivity_gate.negative_benchmark_report.compute_report_digest()
+            effective_promotion_bundle = replace(
+                effective_promotion_bundle,
+                expressivity_class=expressivity_gate.expressivity_class.value,
+                permutation_composition_status=(
+                    effective_perm_report.declared_status
+                    if effective_perm_report is not None
+                    else expressivity_gate.classification.value
+                ),
+                permutation_composition_digest=(
+                    effective_perm_report.report_digest
+                    if effective_perm_report is not None
+                    else neg_bench_digest
+                ),
+                negative_boundary_digest=(
+                    effective_neg_report.report_digest
+                    if effective_neg_report is not None
+                    else neg_bench_digest
+                ),
+            )
+
         verified_gen_hyp_digest, effective_gen_report = (
             self._validate_generalization_gates_for_promotion(
                 promotion_bundle=effective_promotion_bundle,
@@ -1741,6 +1801,8 @@ class PretrainingModelRegistry:
                 expected_derived_epistemic_state=verified_epistemic_state,
                 expected_epistemic_derivation_digest=verified_derivation_digest,
                 expected_expressivity_class=verified_expressivity_class,
+                permutation_composition_report=effective_perm_report,
+                negative_boundary_report=effective_neg_report,
                 expected_generalization_hypothesis_digest=verified_gen_hyp_digest,
                 generalization_gate_report=effective_gen_report,
                 now=effective_now,
