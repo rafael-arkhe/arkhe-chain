@@ -16,6 +16,7 @@ import {
   mergeIntermediateFiles,
   mergeIntermediatePems,
   persistProfilePreference,
+  resolveEvidenceDialogViewState,
   validateCertificatePemFile,
   validatePemChainDraft,
   validatePrivateKeyPemFile,
@@ -1065,6 +1066,168 @@ test('test_enterprise_onboarding_disables_inputs_while_busy', () => {
     step5Src,
     /<input[^<]*type="checkbox"[^<]*checked=\{confirmed\}[^<]*disabled=\{busy\}[^<]*\/>/,
     'Etapa 5 deve aplicar disabled={busy} no checkbox de confirmação final',
+  );
+});
+
+test('perfis disables department fieldset while saving', () => {
+  const perfisSource = readFileSync(join(root, 'app/perfis/page.tsx'), 'utf8');
+
+  assert.equal(
+    perfisSource.includes('<fieldset className="ent-fieldset">'),
+    false,
+    'app/perfis/page.tsx não deve renderizar <fieldset className="ent-fieldset"> sem disabled={saving}',
+  );
+  assert.match(
+    perfisSource,
+    /<fieldset\b[^>]*\bclassName="ent-fieldset"[^>]*\bdisabled=\{saving\}[^>]*>/,
+    'app/perfis/page.tsx deve aplicar disabled={saving} em <fieldset className="ent-fieldset">',
+  );
+});
+
+test('validatePemChainDraft e bloco .ent-pem-* cumprem contrato anti-slop (sem travessão, font-size >= 13px e grade de 4px)', () => {
+  const invalidDraft = validatePemChainDraft({
+    leaf: { name: 'invalido.pem', sizeBytes: 12, pem: 'NAO-E-UM-PEM' },
+    intermediates: [],
+  });
+  assert.equal(invalidDraft.status, 'invalid');
+  assert.ok(
+    invalidDraft.statusLabel.includes('Cadeia PEM inválida'),
+    'statusLabel inválido deve preservar "Cadeia PEM inválida" para compatibilidade com E2E',
+  );
+  assert.equal(
+    invalidDraft.statusLabel.includes('\u2014'),
+    false,
+    'statusLabel inválido não pode conter travessão Unicode em_dash (SLOP-I26)',
+  );
+
+  const a11yCss = readFileSync(join(root, 'app/enterprise-a11y.css'), 'utf8');
+  const pemBlockMatches = [...a11yCss.matchAll(/\.ent-pem-[^{]*\{([^}]*)\}/g)];
+  assert.ok(pemBlockMatches.length > 0, 'enterprise-a11y.css deve definir regras .ent-pem-*');
+
+  for (const match of pemBlockMatches) {
+    const ruleText = match[0];
+    const body = match[1];
+
+    for (const fontMatch of body.matchAll(/font-size\s*:\s*(\d+(?:\.\d+)?)px\b/g)) {
+      const sizePx = Number(fontMatch[1]);
+      assert.ok(
+        sizePx >= 13,
+        `Regra ${ruleText.split('{')[0].trim()} usa micro-texto font-size: ${sizePx}px (< 13px)`,
+      );
+    }
+
+    for (const spacingMatch of body.matchAll(
+      /(?:padding(?:-(?:top|right|bottom|left))?|margin(?:-(?:top|right|bottom|left))?|(?:row-|column-)?gap)\s*:\s*([^;]+);/g,
+    )) {
+      const value = spacingMatch[1];
+      for (const pxMatch of value.matchAll(/(\d+(?:\.\d+)?)px\b/g)) {
+        const px = Number(pxMatch[1]);
+        assert.equal(
+          px % 4,
+          0,
+          `Regra ${ruleText.split('{')[0].trim()} usa espaçamento fora da grade de 4px: ${spacingMatch[0].trim()}`,
+        );
+      }
+    }
+  }
+});
+
+test('resolveEvidenceDialogViewState cobre transições loading, error, refetching e ready', () => {
+  // Carregamento inicial (pendente, buscando ou aguardando).
+  assert.equal(
+    resolveEvidenceDialogViewState({ isPending: true, isFetching: true, isError: false }),
+    'loading',
+  );
+  assert.equal(
+    resolveEvidenceDialogViewState({ isPending: true, isFetching: false, isError: false }),
+    'loading',
+  );
+
+  // Falha estabilizada (isError && !isFetching).
+  assert.equal(
+    resolveEvidenceDialogViewState({ isPending: false, isFetching: false, isError: true }),
+    'error',
+  );
+
+  // Nova tentativa (refetch) a partir de erro ou de dados carregados exibe loading.
+  assert.equal(
+    resolveEvidenceDialogViewState({ isPending: false, isFetching: true, isError: true }),
+    'loading',
+  );
+  assert.equal(
+    resolveEvidenceDialogViewState({ isPending: false, isFetching: true, isError: false }),
+    'loading',
+  );
+
+  // Dados prontos e sem revalidação em curso.
+  assert.equal(
+    resolveEvidenceDialogViewState({ isPending: false, isFetching: false, isError: false }),
+    'ready',
+  );
+});
+
+test('Arkhe Enterprise EvidenceDialog exposes inline retry action and loading state on refetch', () => {
+  const dashboardSource = readFileSync(join(root, 'components/enterprise-dashboard.tsx'), 'utf8');
+  assert.match(
+    dashboardSource,
+    /export\s*\{[\s\S]*resolveEvidenceDialogViewState[\s\S]*\}/,
+    'enterprise-dashboard.tsx must re-export resolveEvidenceDialogViewState',
+  );
+
+  const dialogSection = dashboardSource.slice(
+    dashboardSource.indexOf('function EvidenceDialog'),
+    dashboardSource.indexOf('export function EnterpriseDashboard'),
+  );
+
+  // Ternário legado deve ter sido removido (delete first, then add).
+  assert.equal(
+    dialogSection.includes('query.isPending ?'),
+    false,
+    'EvidenceDialog must remove legacy query.isPending ternary',
+  );
+  assert.equal(
+    dialogSection.includes('query.isError ?'),
+    false,
+    'EvidenceDialog must remove legacy query.isError ternary',
+  );
+
+  // Contrato puro de exibição conectado ao EvidenceDialog.
+  assert.match(
+    dialogSection,
+    /resolveEvidenceDialogViewState\(query\)/,
+    'EvidenceDialog must derive viewState via resolveEvidenceDialogViewState(query)',
+  );
+  assert.match(
+    dialogSection,
+    /viewState === 'loading'\s*\?\s*\(\s*<p role="status">Verificando evidências…<\/p>/,
+    'EvidenceDialog must render accessible loading status for both initial load and refetch',
+  );
+  assert.match(
+    dialogSection,
+    /viewState === 'error'\s*\?\s*\(\s*<div role="alert" className="ent-alert">/,
+    'EvidenceDialog must render an accessible role="alert" container in the error branch',
+  );
+  assert.match(
+    dialogSection,
+    /<button[\s\S]*?type="button"[\s\S]*?className="ent-button secondary"[\s\S]*?disabled=\{query\.isFetching\}[\s\S]*?onClick=\{\(\) => void query\.refetch\(\)\}[\s\S]*?>\s*Tentar novamente\s*<\/button>/,
+    'EvidenceDialog error branch must expose inline "Tentar novamente" button bound to query.refetch() and disabled={query.isFetching}',
+  );
+  assert.match(
+    dialogSection,
+    /onCancel=\{close\}/,
+    'EvidenceDialog must preserve onCancel={close} accessibility behavior',
+  );
+
+  // Simulação de consumidor: falha -> refetch (loading) -> sucesso (ready).
+  const states = [
+    { isPending: true, isFetching: true, isError: false },
+    { isPending: false, isFetching: false, isError: true },
+    { isPending: false, isFetching: true, isError: true },
+    { isPending: false, isFetching: false, isError: false },
+  ];
+  assert.deepEqual(
+    states.map(state => resolveEvidenceDialogViewState(state)),
+    ['loading', 'error', 'loading', 'ready'],
   );
 });
 

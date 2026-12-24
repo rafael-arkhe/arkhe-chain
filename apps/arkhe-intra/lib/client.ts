@@ -99,6 +99,7 @@ export type ApiRequestOptions = {
 
 export function isAbortError(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false;
+  if (error instanceof ApiError) return false;
   return (error as { name?: unknown }).name === 'AbortError';
 }
 
@@ -138,10 +139,11 @@ export async function api<T = any>(
   headers: Record<string, string> = {},
   options: ApiRequestOptions = {},
 ): Promise<T> {
+  const signal = options?.signal;
   const baseInit: RequestInit = data === undefined
     ? (method === 'DELETE' ? { method: 'DELETE', cache: 'no-store' as const, headers } : { cache: 'no-store' as const })
     : { method, headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(data) };
-  const init: RequestInit = options.signal ? { ...baseInit, signal: options.signal } : baseInit;
+  const init: RequestInit = signal ? { ...baseInit, signal } : baseInit;
   const response = await fetch('/api/' + path, init);
   return readApiResponseBody<T>(response);
 }

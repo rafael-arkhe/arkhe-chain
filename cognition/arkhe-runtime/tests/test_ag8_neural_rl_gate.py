@@ -28,7 +28,7 @@ from arkhe_runtime import (
     RlPolicyVerification,
     RlVerificationMode,
     RnnLongSequenceMemoryReport,
-    RobustnessVanillaGapReport,
+    VanillaGapReport,
 )
 from arkhe_runtime.aaca_formal_bridge import (
     AACA_LEAN_MODULE_CANONICAL,
@@ -89,10 +89,10 @@ def _valid_formal_certificate() -> AacaFormalCertificate:
     )
 
 
-def _valid_vanilla_gap_report() -> RobustnessVanillaGapReport:
-    return RobustnessVanillaGapReport(
-        vanilla_clean_accuracy=Decimal("0.935"),
-        robust_clean_accuracy=Decimal("0.842"),
+def _valid_vanilla_gap_report() -> VanillaGapReport:
+    return VanillaGapReport(
+        clean_metric=Decimal("0.935"),
+        robust_metric=Decimal("0.842"),
         robust_adversarial_accuracy=Decimal("0.541"),
         vanilla_gap=Decimal("-0.093"),
         perturbation_norm="L_inf",
@@ -176,9 +176,9 @@ def test_ag8_rejects_robust_model_without_vanilla_gap() -> None:
         model_id="cnn-resnet18-at-v1",
         is_robust_model=True,
         verification_artifact=_valid_crown_artifact(),
-        vanilla_gap_report=RobustnessVanillaGapReport(
-            vanilla_clean_accuracy=Decimal("0.935"),
-            robust_clean_accuracy=Decimal("0.842"),
+        vanilla_gap_report=VanillaGapReport(
+            clean_metric=Decimal("0.935"),
+            robust_metric=Decimal("0.842"),
             robust_adversarial_accuracy=Decimal("0.541"),
             vanilla_gap=Decimal("-0.093"),
             perturbation_norm="L_inf",
@@ -198,9 +198,9 @@ def test_ag8_rejects_robust_model_without_vanilla_gap() -> None:
         model_id="cnn-resnet18-at-v1",
         is_robust_model=True,
         verification_artifact=_valid_crown_artifact(),
-        vanilla_gap_report=RobustnessVanillaGapReport(
-            vanilla_clean_accuracy=Decimal("0.935"),
-            robust_clean_accuracy=Decimal("0.842"),
+        vanilla_gap_report=VanillaGapReport(
+            clean_metric=Decimal("0.935"),
+            robust_metric=Decimal("0.842"),
             robust_adversarial_accuracy=Decimal("0.541"),
             vanilla_gap=Decimal("0.000"),
             perturbation_norm="L_inf",
@@ -221,9 +221,9 @@ def test_ag8_rejects_robust_model_without_vanilla_gap() -> None:
         model_id="cnn-resnet18-at-v1",
         is_robust_model=True,
         verification_artifact=_valid_crown_artifact(),
-        vanilla_gap_report=RobustnessVanillaGapReport(
-            vanilla_clean_accuracy=Decimal("0.935"),
-            robust_clean_accuracy=Decimal("0.842"),
+        vanilla_gap_report=VanillaGapReport(
+            clean_metric=Decimal("0.935"),
+            robust_metric=Decimal("0.842"),
             robust_adversarial_accuracy=Decimal("0.541"),
             vanilla_gap=Decimal("-0.093"),
             perturbation_norm="L_inf",
@@ -583,17 +583,23 @@ def test_ag8_enforces_seam_s2_proof_scope_and_deterministic_digest() -> None:
     assert v1.decision_digest_sha256 == v2.decision_digest_sha256
     assert len(v1.decision_digest_sha256) == 64
 
-    # Float proibido nos contratos exatos
+    # Float proibido nos contratos exatos do gate A-G8
     with pytest.raises(Ag8GateError):
-        RobustnessVanillaGapReport(
-            vanilla_clean_accuracy=0.93,  # type: ignore[arg-type]
-            robust_clean_accuracy=Decimal("0.84"),
-            robust_adversarial_accuracy=Decimal("0.54"),
-            vanilla_gap=Decimal("-0.09"),
-            perturbation_norm="L_inf",
-            perturbation_epsilon=Decimal("0.03137"),
-            benchmark_name="cifar10",
-            evaluated_samples=1000,
+        Ag8ModelSubmission(
+            algorithm_id=Ag8AlgorithmId.A20_CNN,
+            model_id="cnn-float-rejected-v1",
+            is_robust_model=True,
+            verification_artifact=_valid_crown_artifact(),
+            vanilla_gap_report=VanillaGapReport(
+                clean_metric=0.93,
+                robust_metric=Decimal("0.84"),
+                robust_adversarial_accuracy=Decimal("0.54"),
+                vanilla_gap=Decimal("-0.09"),
+                perturbation_norm="L_inf",
+                perturbation_epsilon=Decimal("0.03137"),
+                benchmark_name="cifar10",
+                evaluated_samples=1000,
+            ),
         )
 
 
@@ -650,9 +656,9 @@ def test_ag8_rejects_a20_cnn_and_robust_a23_rl_without_vanilla_gap_and_forged_pr
         algorithm_id=Ag8AlgorithmId.A23_DEEP_RL,
         model_id="ppo-robust-tampered-gap-v1",
         is_robust_model=True,
-        vanilla_gap_report=RobustnessVanillaGapReport(
-            vanilla_clean_accuracy=Decimal("0.935"),
-            robust_clean_accuracy=Decimal("0.842"),
+        vanilla_gap_report=VanillaGapReport(
+            clean_metric=Decimal("0.935"),
+            robust_metric=Decimal("0.842"),
             robust_adversarial_accuracy=Decimal("0.541"),
             vanilla_gap=Decimal("0.000"),
             perturbation_norm="L_inf",

@@ -12,16 +12,17 @@ use crate::{
         HttpAuthConfig, JtiReplayCache,
     },
     http_error::{resolve_locale, HttpApiError},
-    portable_wer::{
-        build_hardened_http_client, read_http_body_bounded, validate_service_url,
-        InMemoryEd25519Signer, WerSigner, MAX_HTTP_RESPONSE_BYTES,
-    },
+    portable_wer::{InMemoryEd25519Signer, WerSigner},
 };
 use arkhe_core::{
     formal_proof::{Ap2Flow, Ap2RoleAttestation, PaymentExecution},
     Digest32,
 };
 use arkhe_runtime_client::{
+    http_egress::{
+        build_hardened_http_client, read_http_body_bounded, validate_service_url,
+        MAX_HTTP_RESPONSE_BYTES,
+    },
     sign_delegated_runtime_token, DelegatedRuntimeTokenClaims, RUNTIME_TOKEN_AUDIENCE,
 };
 use arkhe_verify_core::{hash::sha256, payment};
@@ -1274,7 +1275,8 @@ pub struct HttpAp2RoleConnector {
 impl HttpAp2RoleConnector {
     pub fn new(base_url: impl Into<String>, delegation_key: Vec<u8>) -> Result<Self, String> {
         let base_url = base_url.into().trim().trim_end_matches('/').to_owned();
-        validate_service_url(&base_url)?;
+        validate_service_url(&base_url)
+            .map_err(|e| format!("AP2 role connector base_url inválido: {e}"))?;
         if delegation_key.is_empty() || delegation_key.iter().all(|b| b.is_ascii_whitespace()) {
             return Err(
                 "FAIL_CLOSED: chave de delegação HMAC-SHA256 é obrigatória no HttpAp2RoleConnector"
@@ -1283,7 +1285,7 @@ impl HttpAp2RoleConnector {
         }
         let client = build_hardened_http_client(
             Some(std::time::Duration::from_secs(10)),
-            "AP2 role service",
+            "AP2 role connector",
         )?;
         Ok(Self {
             base_url,

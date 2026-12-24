@@ -539,14 +539,18 @@ test('POST /api/login does not block concurrent /api/health timer ticks on the e
   // Verify expiration sweeps are throttled to at most once per AUTH_SWEEP_INTERVAL_MS per connection.
   const conn = db();
   const expiredSubject = sha256('login:expired-sweep-probe@example.test');
+  const ownerSubject = sha256(`login:${ownerCred.email}`);
   const expiredToken = 'a'.repeat(64);
   const expiredHash = sha256(expiredToken);
   conn.prepare('INSERT OR REPLACE INTO login_attempts(subject, count, until_ms) VALUES(?,?,?)').run(expiredSubject, 3, Date.now() - 10_000);
+  conn.prepare('INSERT OR REPLACE INTO login_attempts(subject, count, until_ms) VALUES(?,?,?)').run(ownerSubject, 2, Date.now() + 60_000);
   conn.prepare('INSERT OR REPLACE INTO sessions(hash, user_id, expires) VALUES(?,?,?)').run(expiredHash, 'owner', Date.now() - 10_000);
 
-  // Within the 60s window since the previous sweep, login must not execute opportunistic expiry DELETEs.
+  // Within the 60s window since the previous sweep, login must not execute opportunistic expiry DELETEs,
+  // while still unconditionally clearing the authenticated subject's own login_attempts row.
   const authResult = await login(ownerCred.email, ownerCred.password);
   assert.equal(authResult.user.id, 'owner');
+  assert.equal(conn.prepare('SELECT subject FROM login_attempts WHERE subject=?').get(ownerSubject), undefined, 'successful login must unconditionally clear subject login_attempts');
   assert.ok(conn.prepare('SELECT subject FROM login_attempts WHERE subject=?').get(expiredSubject), 'expired login_attempts row should be retained within sweep throttle window');
   assert.ok(conn.prepare('SELECT hash FROM sessions WHERE hash=?').get(expiredHash), 'expired sessions row should be retained within sweep throttle window');
   // Expired session must still fail closed on lookup.

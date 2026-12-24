@@ -15,10 +15,7 @@ use crate::{
     pg_broker::{
         PgDispatchJournal, PgGlobalKillSwitchState, PgInitialKillSwitchMode, PgKillSwitchAuditEntry,
     },
-    portable_wer::{
-        build_hardened_http_client, read_http_body_bounded, validate_service_url_with_loopback,
-        InMemoryEd25519Signer, WerSigner, MAX_HTTP_RESPONSE_BYTES,
-    },
+    portable_wer::{InMemoryEd25519Signer, WerSigner},
     sqlite_actor::{SqliteWriterActor, WriterActorError},
 };
 use arkhe_core::{
@@ -96,6 +93,11 @@ pub struct SettlementRailResponse {
     #[serde(default)]
     pub status: Option<String>,
 }
+
+use arkhe_runtime_client::http_egress::{
+    build_hardened_http_client, read_http_body_bounded, validate_service_url_with_loopback,
+    MAX_HTTP_RESPONSE_BYTES,
+};
 
 /// Durable receipt returned by `HostPaymentExecutor`, derived strictly from
 /// the gate-verified `PaymentExecution` fields and the external settlement rail
@@ -242,9 +244,8 @@ impl HostPaymentExecutor {
         if !status.is_success() {
             return Err(format!("settlement rail rejected payment: HTTP {status}"));
         }
-        let body_bytes =
-            read_http_body_bounded(resp, MAX_HTTP_RESPONSE_BYTES, "settlement rail").await?;
-        let parsed = serde_json::from_slice::<SettlementRailResponse>(&body_bytes)
+        let body = read_http_body_bounded(resp, MAX_HTTP_RESPONSE_BYTES, "settlement rail").await?;
+        let parsed = serde_json::from_slice::<SettlementRailResponse>(&body)
             .map_err(|e| format!("invalid settlement rail response JSON: {e}"))?;
         if parsed.rail_receipt_id.trim().is_empty() {
             return Err("settlement rail returned empty rail_receipt_id".into());
@@ -386,9 +387,9 @@ impl HostPaymentExecutor {
             if !status.is_success() {
                 return Err(format!("settlement rail rejected payment: HTTP {status}"));
             }
-            let parsed = resp
-                .json::<SettlementRailResponse>()
-                .await
+            let body =
+                read_http_body_bounded(resp, MAX_HTTP_RESPONSE_BYTES, "settlement rail").await?;
+            let parsed = serde_json::from_slice::<SettlementRailResponse>(&body)
                 .map_err(|e| format!("invalid settlement rail response JSON: {e}"))?;
             if parsed.rail_receipt_id.trim().is_empty() {
                 return Err("settlement rail returned empty rail_receipt_id".into());
