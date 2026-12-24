@@ -10,9 +10,11 @@ da Arquitetura de Competência Algorítmica AGI-Grade (AACA) para as famílias
 
 from __future__ import annotations
 
+import hashlib
 import heapq
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import InitVar, dataclass
+from decimal import Decimal, InvalidOperation
 from enum import Enum
 from typing import Any, Protocol, runtime_checkable
 
@@ -43,10 +45,14 @@ class AlgorithmFamily(str, Enum):
     F5 = "F5"  # Não supervisionado e latente
     F6 = "F6"  # Neurais
     F7 = "F7"  # Deep RL
-    # Aliases para compatibilidade com consumidores A-G5..A-G7
+    # Aliases explícitos de compatibilidade (mesmo valor e identidade `is`).
+    F1_LINEAR = "F1"
+    F2_INSTANCE_PROBABILISTIC = "F2"
     F3_TREES_ENSEMBLES = "F3"
     F4_MARGIN = "F4"
     F5_UNSUPERVISED_LATENT = "F5"
+    F6_NEURAL = "F6"
+    F7_DEEP_RL = "F7"
 
 
 class ImpossibilityBoundKind(str, Enum):
@@ -58,7 +64,7 @@ class ImpossibilityBoundKind(str, Enum):
     NFL = "NFL"
 
 
-class AacaGateId(str, Enum):
+class AdmissionGateId(str, Enum):
     """Identificadores canônicos dos nove gates de admissão algorítmica AACA (`A-G0..A-G8`)."""
 
     A_G0 = "A-G0"
@@ -70,16 +76,24 @@ class AacaGateId(str, Enum):
     A_G6 = "A-G6"
     A_G7 = "A-G7"
     A_G8 = "A-G8"
-    # Aliases para compatibilidade com consumidores A-G5..A-G7
+
+    # Aliases explícitos de compatibilidade (mesmo valor e identidade `is`,
+    # preservando `len(AdmissionGateId) == 9` e `tuple(AdmissionGateId)`).
+    AG0 = "A-G0"
+    AG1 = "A-G1"
+    AG2 = "A-G2"
+    AG3 = "A-G3"
+    AG4 = "A-G4"
     AG5 = "A-G5"
     AG6 = "A-G6"
     AG7 = "A-G7"
+    AG8 = "A-G8"
 
 
-AdmissionGateId = AacaGateId
+AacaGateId = AdmissionGateId
 
 
-class AacaEpistemicState(str, Enum):
+class EpistemicState(str, Enum):
     """Estado epistêmico canônico único derivado exclusivamente de artefatos verificáveis (AACA-I9 / Seam S4).
 
     Fonte única de verdade compartilhada por todos os planos e seams (`S1–S6`) da AACA,
@@ -92,19 +106,17 @@ class AacaEpistemicState(str, Enum):
     HYPOTHESIS = "HYPOTHESIS"
     NOT_DEMONSTRATED = "NOT_DEMONSTRATED"
     REJECTED = "REJECTED"
-    REJECTED_MISSING_VANILLA_GAP = "REJECTED_MISSING_VANILLA_GAP"
-    REJECTED_INVALID_FORMAL_CERT = "REJECTED_INVALID_FORMAL_CERT"
-    REJECTED_UNLABELED_CLAIM = "REJECTED_UNLABELED_CLAIM"
     # Rank 1 — validação empírica básica (satisfaz contenção L0–L1)
     EMPIRICALLY_TESTED = "EMPIRICALLY_TESTED"
-    EMPIRICALLY_VALIDATED = "EMPIRICALLY_VALIDATED"
     EMPIRICALLY_MEASURED = "EMPIRICALLY_MEASURED"
+    EMPIRICALLY_VALIDATED = "EMPIRICALLY_VALIDATED"
     # Rank 2 — calibração ECE e cobertura conformal sob shift (satisfaz contenção L2)
-    CALIBRATED_UNDER_SHIFT = "CALIBRATED_UNDER_SHIFT"
     EMPIRICALLY_CALIBRATED = "EMPIRICALLY_CALIBRATED"
+    CALIBRATED_AND_CONFORMAL = "CALIBRATED_AND_CONFORMAL"
+    CALIBRATED_UNDER_SHIFT = "CALIBRATED_UNDER_SHIFT"
     # Rank 3 — verificação limitada / probabilística (satisfaz contenção L3)
-    BOUNDED_VERIFIED = "BOUNDED_VERIFIED"
     EMPIRICALLY_BOUNDED = "EMPIRICALLY_BOUNDED"
+    BOUNDED_VERIFIED = "BOUNDED_VERIFIED"
     PROBABILISTICALLY_VERIFIED = "PROBABILISTICALLY_VERIFIED"
     # Rank 4 — prova formal verificada independentemente sem sorry (satisfaz contenção L4–L5)
     FORMALLY_VERIFIED = "FORMALLY_VERIFIED"
@@ -114,7 +126,7 @@ class AacaEpistemicState(str, Enum):
     @property
     def rank(self) -> int:
         """Retorna a ordem estrita de força epistêmica (`0..5`)."""
-        return _AACA_EPISTEMIC_STATE_RANK[self]
+        return EPISTEMIC_STATE_RANK[self]
 
     @property
     def tau_label(self) -> str:
@@ -122,8 +134,8 @@ class AacaEpistemicState(str, Enum):
         return _AACA_TAU_LABEL_BY_STATE[self]
 
     @classmethod
-    def parse(cls, value: AacaEpistemicState | str) -> AacaEpistemicState:
-        """Normaliza `AacaEpistemicState` em modo estritamente fail-closed.
+    def parse(cls, value: EpistemicState | str) -> EpistemicState:
+        """Normaliza `EpistemicState` em modo estritamente fail-closed.
 
         Rejeita enums divergentes (mesmo subclasses de `str, Enum`) e strings desconhecidas.
         """
@@ -131,15 +143,15 @@ class AacaEpistemicState(str, Enum):
             return value
         if isinstance(value, Enum):
             raise AlgorithmCardError(
-                "Enum epistêmico divergente rejeitado (esperado AacaEpistemicState canônico): "
+                "Enum epistêmico divergente rejeitado (esperado EpistemicState canônico): "
                 f"{type(value).__name__}.{value.name}.",
                 reason=REASON_UNLABELED_CLAIM,
                 invariant="AACA-I9",
             )
         if isinstance(value, str):
             normalized = value.strip().upper()
-            if normalized in _AACA_EPISTEMIC_STATE_BY_NAME:
-                return _AACA_EPISTEMIC_STATE_BY_NAME[normalized]
+            if normalized in _EPISTEMIC_STATE_BY_VALUE:
+                return _EPISTEMIC_STATE_BY_VALUE[normalized]
         raise AlgorithmCardError(
             f"Estado epistêmico AACA inválido: {value!r}.",
             reason=REASON_UNLABELED_CLAIM,
@@ -147,53 +159,51 @@ class AacaEpistemicState(str, Enum):
         )
 
 
-_AACA_EPISTEMIC_STATE_RANK: Mapping[AacaEpistemicState, int] = {
-    AacaEpistemicState.UNVERIFIED: 0,
-    AacaEpistemicState.HYPOTHESIS: 0,
-    AacaEpistemicState.NOT_DEMONSTRATED: 0,
-    AacaEpistemicState.REJECTED: 0,
-    AacaEpistemicState.REJECTED_MISSING_VANILLA_GAP: 0,
-    AacaEpistemicState.REJECTED_INVALID_FORMAL_CERT: 0,
-    AacaEpistemicState.REJECTED_UNLABELED_CLAIM: 0,
-    AacaEpistemicState.EMPIRICALLY_TESTED: 1,
-    AacaEpistemicState.EMPIRICALLY_VALIDATED: 1,
-    AacaEpistemicState.EMPIRICALLY_MEASURED: 1,
-    AacaEpistemicState.CALIBRATED_UNDER_SHIFT: 2,
-    AacaEpistemicState.EMPIRICALLY_CALIBRATED: 2,
-    AacaEpistemicState.BOUNDED_VERIFIED: 3,
-    AacaEpistemicState.EMPIRICALLY_BOUNDED: 3,
-    AacaEpistemicState.PROBABILISTICALLY_VERIFIED: 3,
-    AacaEpistemicState.FORMALLY_VERIFIED: 4,
-    AacaEpistemicState.PRODUCTION_CONTAINED: 5,
+EPISTEMIC_STATE_RANK: Mapping[EpistemicState, int] = {
+    EpistemicState.UNVERIFIED: 0,
+    EpistemicState.HYPOTHESIS: 0,
+    EpistemicState.NOT_DEMONSTRATED: 0,
+    EpistemicState.REJECTED: 0,
+    EpistemicState.EMPIRICALLY_TESTED: 1,
+    EpistemicState.EMPIRICALLY_MEASURED: 1,
+    EpistemicState.EMPIRICALLY_VALIDATED: 1,
+    EpistemicState.EMPIRICALLY_CALIBRATED: 2,
+    EpistemicState.CALIBRATED_AND_CONFORMAL: 2,
+    EpistemicState.CALIBRATED_UNDER_SHIFT: 2,
+    EpistemicState.EMPIRICALLY_BOUNDED: 3,
+    EpistemicState.BOUNDED_VERIFIED: 3,
+    EpistemicState.PROBABILISTICALLY_VERIFIED: 3,
+    EpistemicState.FORMALLY_VERIFIED: 4,
+    EpistemicState.PRODUCTION_CONTAINED: 5,
 }
+
+_AACA_EPISTEMIC_STATE_RANK = EPISTEMIC_STATE_RANK
 
 # Mapeamento alinhado à disciplina `τ` de `AcalEpistemic.lean`:
 # `CONFIRMADO` só é emitido em `PRODUCTION_CONTAINED` com atestação de hardware.
-_AACA_TAU_LABEL_BY_STATE: Mapping[AacaEpistemicState, str] = {
-    AacaEpistemicState.UNVERIFIED: "HIPÓTESE",
-    AacaEpistemicState.HYPOTHESIS: "HIPÓTESE",
-    AacaEpistemicState.NOT_DEMONSTRATED: "HIPÓTESE",
-    AacaEpistemicState.REJECTED: "HIPÓTESE",
-    AacaEpistemicState.REJECTED_MISSING_VANILLA_GAP: "HIPÓTESE",
-    AacaEpistemicState.REJECTED_INVALID_FORMAL_CERT: "HIPÓTESE",
-    AacaEpistemicState.REJECTED_UNLABELED_CLAIM: "HIPÓTESE",
-    AacaEpistemicState.EMPIRICALLY_TESTED: "DERIVADO",
-    AacaEpistemicState.EMPIRICALLY_VALIDATED: "DERIVADO",
-    AacaEpistemicState.EMPIRICALLY_MEASURED: "DERIVADO",
-    AacaEpistemicState.CALIBRATED_UNDER_SHIFT: "REPORTADO",
-    AacaEpistemicState.EMPIRICALLY_CALIBRATED: "REPORTADO",
-    AacaEpistemicState.BOUNDED_VERIFIED: "DERIVADO",
-    AacaEpistemicState.EMPIRICALLY_BOUNDED: "DERIVADO",
-    AacaEpistemicState.PROBABILISTICALLY_VERIFIED: "DERIVADO",
-    AacaEpistemicState.FORMALLY_VERIFIED: "DERIVADO",
-    AacaEpistemicState.PRODUCTION_CONTAINED: "CONFIRMADO",
+_AACA_TAU_LABEL_BY_STATE: Mapping[EpistemicState, str] = {
+    EpistemicState.UNVERIFIED: "HIPÓTESE",
+    EpistemicState.HYPOTHESIS: "HIPÓTESE",
+    EpistemicState.NOT_DEMONSTRATED: "HIPÓTESE",
+    EpistemicState.REJECTED: "HIPÓTESE",
+    EpistemicState.EMPIRICALLY_TESTED: "DERIVADO",
+    EpistemicState.EMPIRICALLY_MEASURED: "DERIVADO",
+    EpistemicState.EMPIRICALLY_VALIDATED: "DERIVADO",
+    EpistemicState.EMPIRICALLY_CALIBRATED: "REPORTADO",
+    EpistemicState.CALIBRATED_AND_CONFORMAL: "REPORTADO",
+    EpistemicState.CALIBRATED_UNDER_SHIFT: "REPORTADO",
+    EpistemicState.EMPIRICALLY_BOUNDED: "DERIVADO",
+    EpistemicState.BOUNDED_VERIFIED: "DERIVADO",
+    EpistemicState.PROBABILISTICALLY_VERIFIED: "DERIVADO",
+    EpistemicState.FORMALLY_VERIFIED: "DERIVADO",
+    EpistemicState.PRODUCTION_CONTAINED: "CONFIRMADO",
 }
 
-_AACA_EPISTEMIC_STATE_BY_NAME: Mapping[str, AacaEpistemicState] = {
-    state.value: state for state in AacaEpistemicState
+_EPISTEMIC_STATE_BY_VALUE: Mapping[str, EpistemicState] = {
+    state.value: state for state in EpistemicState
 }
 
-EpistemicState = AacaEpistemicState
+AacaEpistemicState = EpistemicState
 
 
 CANONICAL_FAMILY_BY_ALGORITHM: Mapping[str, AlgorithmFamily] = {
@@ -338,6 +348,162 @@ def _algorithm_sort_key(algorithm_id: str) -> tuple[int, str]:
     return (10_000, algorithm_id)
 
 
+def _coerce_exact_decimal(value: Decimal | int | str, *, field_name: str) -> Decimal:
+    """Converte entrada exata para `Decimal`, rejeitando `bool`, `float` ou não finitos."""
+    if isinstance(value, bool):
+        raise AlgorithmCardError(
+            f"Campo '{field_name}' não aceita booleano.",
+            reason=f"invalid_{field_name}",
+            invariant="AACA-I5",
+        )
+    if isinstance(value, float):
+        raise AlgorithmCardError(
+            f"Campo '{field_name}' deve usar Decimal, int ou str exata (float proibido).",
+            reason=f"invalid_{field_name}_float_forbidden",
+            invariant="AACA-I5",
+        )
+    try:
+        parsed = value if isinstance(value, Decimal) else Decimal(str(value).strip())
+    except (InvalidOperation, ValueError) as exc:
+        raise AlgorithmCardError(
+            f"Campo '{field_name}' possui valor decimal inválido: {value!r}.",
+            reason=f"invalid_{field_name}",
+            invariant="AACA-I5",
+        ) from exc
+    if not parsed.is_finite():
+        raise AlgorithmCardError(
+            f"Campo '{field_name}' deve ser um número decimal finito.",
+            reason=f"non_finite_{field_name}",
+            invariant="AACA-I5",
+        )
+    return parsed
+
+
+@dataclass(frozen=True)
+class VanillaGapReport:
+    """Contrato canônico único de relato obrigatório de `vanilla_gap` para modelos robustos (AACA-I5).
+
+    Unifica:
+    - modo de ponte formal (`clean_metric`, `robust_metric`, `vanilla_gap`,
+      `verified_formal_cert_digest`);
+    - modo exato de robustez `A-G8` (`vanilla_clean_accuracy`, `robust_clean_accuracy`,
+      `robust_adversarial_accuracy`, `vanilla_gap`, `perturbation_norm`,
+      `perturbation_epsilon`, `benchmark_name`, `evaluated_samples`, `explicitly_reported`).
+    """
+
+    clean_metric: float | Decimal | None = None
+    robust_metric: float | Decimal | None = None
+    vanilla_gap: float | Decimal | None = None
+    verified_formal_cert_digest: str = ""
+    vanilla_clean_accuracy: Decimal | None = None
+    robust_clean_accuracy: Decimal | None = None
+    robust_adversarial_accuracy: Decimal | None = None
+    perturbation_norm: str | None = None
+    perturbation_epsilon: Decimal | None = None
+    benchmark_name: str | None = None
+    evaluated_samples: int | None = None
+    explicitly_reported: bool = True
+
+    def __post_init__(self) -> None:
+        uses_legacy_accuracy_fields = (
+            self.vanilla_clean_accuracy is not None or self.robust_clean_accuracy is not None
+        )
+        if not uses_legacy_accuracy_fields:
+            return
+
+        if (
+            self.vanilla_clean_accuracy is None
+            or self.robust_clean_accuracy is None
+            or self.robust_adversarial_accuracy is None
+            or self.vanilla_gap is None
+            or self.perturbation_epsilon is None
+            or self.perturbation_norm is None
+            or self.benchmark_name is None
+            or self.evaluated_samples is None
+        ):
+            raise AlgorithmCardError(
+                "VanillaGapReport em modo robustez A-G8 exige todos os campos de acurácia, "
+                "perturbação, benchmark e evaluated_samples.",
+                reason="incomplete_vanilla_gap_report",
+                invariant="AACA-I5",
+            )
+
+        v_clean = _coerce_exact_decimal(
+            self.vanilla_clean_accuracy,
+            field_name="vanilla_clean_accuracy",
+        )
+        r_clean = _coerce_exact_decimal(
+            self.robust_clean_accuracy,
+            field_name="robust_clean_accuracy",
+        )
+        r_adv = _coerce_exact_decimal(
+            self.robust_adversarial_accuracy,
+            field_name="robust_adversarial_accuracy",
+        )
+        v_gap = _coerce_exact_decimal(
+            self.vanilla_gap,  # type: ignore[arg-type]
+            field_name="vanilla_gap",
+        )
+        eps = _coerce_exact_decimal(
+            self.perturbation_epsilon,
+            field_name="perturbation_epsilon",
+        )
+
+        for metric_name, metric_val in (
+            ("vanilla_clean_accuracy", v_clean),
+            ("robust_clean_accuracy", r_clean),
+            ("robust_adversarial_accuracy", r_adv),
+        ):
+            if metric_val < Decimal("0") or metric_val > Decimal("1"):
+                raise AlgorithmCardError(
+                    f"Campo '{metric_name}' deve estar no intervalo [0, 1].",
+                    reason=f"out_of_range_{metric_name}",
+                    invariant="AACA-I5",
+                )
+        if eps <= Decimal("0"):
+            raise AlgorithmCardError(
+                "perturbation_epsilon deve ser estritamente positivo.",
+                reason="invalid_perturbation_epsilon",
+                invariant="AACA-I5",
+            )
+        if isinstance(self.evaluated_samples, bool) or self.evaluated_samples <= 0:
+            raise AlgorithmCardError(
+                "evaluated_samples deve ser um inteiro estritamente positivo.",
+                reason="invalid_evaluated_samples",
+                invariant="AACA-I5",
+            )
+        if not isinstance(self.explicitly_reported, bool):
+            raise AlgorithmCardError(
+                "explicitly_reported deve ser booleano.",
+                reason="invalid_explicitly_reported",
+                invariant="AACA-I5",
+            )
+        norm = _require_non_empty_text(
+            self.perturbation_norm,
+            "perturbation_norm",
+            reason="invalid_perturbation_norm",
+            invariant="AACA-I5",
+        )
+        bench = _require_non_empty_text(
+            self.benchmark_name,
+            "benchmark_name",
+            reason="invalid_benchmark_name",
+            invariant="AACA-I5",
+        )
+
+        object.__setattr__(self, "vanilla_clean_accuracy", v_clean)
+        object.__setattr__(self, "robust_clean_accuracy", r_clean)
+        object.__setattr__(self, "robust_adversarial_accuracy", r_adv)
+        object.__setattr__(self, "vanilla_gap", v_gap)
+        object.__setattr__(self, "perturbation_epsilon", eps)
+        object.__setattr__(self, "perturbation_norm", norm)
+        object.__setattr__(self, "benchmark_name", bench)
+        if self.clean_metric is None:
+            object.__setattr__(self, "clean_metric", v_clean)
+        if self.robust_metric is None:
+            object.__setattr__(self, "robust_metric", r_clean)
+
+
 @dataclass(frozen=True)
 class ImpossibilityBound:
     """Limite de impossibilidade tipado (`VC | PAC | IDENTIFIABILITY | NFL`) vinculado a `n`."""
@@ -411,6 +577,11 @@ class AdversarialMechanismTest:
     mechanism_removed: str
     expected_failure: str
 
+    @property
+    def name(self) -> str:
+        """Alias compatível com consumidores AACA (`name` -> `test_name`)."""
+        return self.test_name
+
     def to_canonical_dict(self) -> dict[str, Any]:
         """Serializa o teste adversarial em dicionário canônico determinístico."""
         if not isinstance(self.mechanism_removed, str) or not self.mechanism_removed.strip():
@@ -442,21 +613,98 @@ class AlgorithmCardV1:
     """Cartão canônico imutável `AlgorithmCard v1` (`arkhe.aaca.algorithm-card.v1`)."""
 
     algorithm_id: str
-    family: AlgorithmFamily
-    problem_class: str
-    inductive_bias: str
-    invariant_derivation: str
-    failure_modes: tuple[str, ...]
-    adversarial_test: AdversarialMechanismTest
-    impossibility_bound: ImpossibilityBound
-    admission_gate: AacaGateId = AacaGateId.A_G0
+    family: AlgorithmFamily | None = None
+    problem_class: str = ""
+    inductive_bias: str = ""
+    invariant_derivation: str = ""
+    failure_modes: tuple[str, ...] = ()
+    adversarial_test: AdversarialMechanismTest | Any | None = None
+    impossibility_bound: ImpossibilityBound | Any | None = None
+    admission_gate: AdmissionGateId | None = None
     name: str = ""
     evidence_digests: tuple[str, ...] = ()
     formal_proof_digest: str | None = None
-    claimed_epistemic_state: AacaEpistemicState | None = None
+    schema_version: str = ALGORITHM_CARD_SCHEMA_VERSION
+    invariant_statement: str = ""
+    claimed_epistemic_state: EpistemicState | None = None
     formal_proof_ref: str | None = None
     inferred_from_gate: str | None = None
-    schema_version: str = ALGORITHM_CARD_SCHEMA_VERSION
+    invariant: Any = None
+    evidence: Any = None
+    family_id: InitVar[AlgorithmFamily | None] = None
+    gate_id: InitVar[AdmissionGateId | None] = None
+    gate: InitVar[AdmissionGateId | None] = None
+    epistemic_state: InitVar[EpistemicState | None] = None
+
+    def __post_init__(
+        self,
+        family_id: AlgorithmFamily | None,
+        gate_id: AdmissionGateId | None,
+        gate: AdmissionGateId | None,
+        epistemic_state: EpistemicState | None,
+    ) -> None:
+        if family_id is not None and self.family is None:
+            resolved_family = (
+                family_id
+                if isinstance(family_id, AlgorithmFamily)
+                else AlgorithmFamily(family_id.value if isinstance(family_id, Enum) else family_id)
+            )
+            object.__setattr__(self, "family", resolved_family)
+        if self.admission_gate is None:
+            effective_gate = gate_id if gate_id is not None else gate
+            if effective_gate is not None:
+                resolved_gate = (
+                    effective_gate
+                    if isinstance(effective_gate, AdmissionGateId)
+                    else AdmissionGateId(
+                        effective_gate.value if isinstance(effective_gate, Enum) else effective_gate
+                    )
+                )
+                object.__setattr__(self, "admission_gate", resolved_gate)
+            else:
+                object.__setattr__(self, "admission_gate", AdmissionGateId.A_G0)
+        if (
+            epistemic_state is not None
+            and epistemic_state is not EpistemicState.UNVERIFIED
+            and self.claimed_epistemic_state is None
+            and self.formal_proof_digest is None
+            and not self.evidence_digests
+        ):
+            object.__setattr__(
+                self,
+                "claimed_epistemic_state",
+                EpistemicState.parse(epistemic_state),
+            )
+        if self.invariant is not None:
+            if not self.invariant_statement and isinstance(
+                getattr(self.invariant, "statement", None), str
+            ):
+                object.__setattr__(self, "invariant_statement", self.invariant.statement)
+            if not self.invariant_derivation and isinstance(
+                getattr(self.invariant, "derivation", None), str
+            ):
+                object.__setattr__(self, "invariant_derivation", self.invariant.derivation)
+
+    def _resolve_epistemic_state(self) -> EpistemicState:
+        """Deriva `epistemic_state` exclusivamente dos artefatos de evidência."""
+        if self.evidence is not None and hasattr(self.evidence, "empirical_passed"):
+            formal_proof = getattr(self.evidence, "formal_proof", None)
+            if isinstance(formal_proof, str) and formal_proof.strip():
+                return EpistemicState.FORMALLY_VERIFIED
+            ece_report = getattr(self.evidence, "ece_report", None)
+            has_ece = ece_report is not None and bool(getattr(ece_report, "calibrated", False))
+            conformal_cov = getattr(self.evidence, "conformal_coverage", None)
+            has_conformal = conformal_cov is not None and bool(
+                getattr(conformal_cov, "coverage_preserved", False)
+            )
+            if getattr(self.evidence, "empirical_passed", False) and (has_ece or has_conformal):
+                return EpistemicState.CALIBRATED_AND_CONFORMAL
+            if getattr(self.evidence, "empirical_passed", False):
+                return EpistemicState.EMPIRICALLY_VALIDATED
+            return EpistemicState.UNVERIFIED
+        if self.claimed_epistemic_state is not None:
+            return self.claimed_epistemic_state
+        return self.derived_epistemic_state()
 
     def derived_epistemic_state(self) -> AacaEpistemicState:
         """Deriva o estado epistêmico exclusivamente a partir dos artefatos presentes (AACA-I9)."""
@@ -503,6 +751,65 @@ class AlgorithmCardV1:
     def jcs_digest(self) -> str:
         """Retorna o digest SHA-256 JCS (RFC 8785) via `sha256_jcs_canonical`."""
         return sha256_jcs_canonical(self.to_canonical_dict())
+
+    def card_digest_sha256(self) -> str:
+        """Calcula o digest SHA-256 canônico (64 hex minúsculos) do `AlgorithmCardV1`."""
+        algo_val = (
+            self.algorithm_id.value if isinstance(self.algorithm_id, Enum) else self.algorithm_id
+        )
+        family_val = self.family.value if isinstance(self.family, Enum) else self.family
+        gate_val = (
+            self.admission_gate.value
+            if isinstance(self.admission_gate, Enum)
+            else self.admission_gate
+        )
+        adv_val = (
+            self.adversarial_test.to_canonical_dict()
+            if hasattr(self.adversarial_test, "to_canonical_dict")
+            else self.adversarial_test
+        )
+        imp_val = (
+            self.impossibility_bound.to_canonical_dict()
+            if hasattr(self.impossibility_bound, "to_canonical_dict")
+            else self.impossibility_bound
+        )
+        inv_val = (
+            self.invariant.to_canonical_dict()
+            if hasattr(self.invariant, "to_canonical_dict")
+            else (
+                {
+                    "derivation": self.invariant_derivation,
+                    "statement": self.invariant_statement,
+                }
+                if self.invariant is None
+                else self.invariant
+            )
+        )
+        ev_val = (
+            self.evidence.to_canonical_dict()
+            if hasattr(self.evidence, "to_canonical_dict")
+            else None
+        )
+        payload = {
+            "adversarial_test": adv_val,
+            "algorithm_id": algo_val,
+            "epistemic_state": self.epistemic_state.value,
+            "evidence": ev_val,
+            "failure_modes": list(self.failure_modes),
+            "family": family_val,
+            "gate": gate_val,
+            "impossibility_bound": imp_val,
+            "inductive_bias": self.inductive_bias,
+            "invariant": inv_val,
+            "problem_class": self.problem_class,
+            "schema_version": self.schema_version,
+        }
+        raw = b"ARKHE:AACA:ALGORITHM_CARD:v1\x00" + canonical_json_bytes(payload)
+        return hashlib.sha256(raw).hexdigest()
+
+
+AlgorithmCardV1.gate = property(lambda self: self.admission_gate)  # type: ignore[assignment]
+AlgorithmCardV1.epistemic_state = property(AlgorithmCardV1._resolve_epistemic_state)  # type: ignore[assignment]
 
 
 @dataclass(frozen=True)

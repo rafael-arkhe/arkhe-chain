@@ -23,7 +23,13 @@ from decimal import Decimal, InvalidOperation
 from enum import Enum
 from typing import Protocol, runtime_checkable
 
-from arkhe_runtime.aaca_algorithm_card import AacaEpistemicState, AacaGateId
+from arkhe_runtime.aaca_algorithm_card import (
+    AacaEpistemicState,
+    AacaGateId,
+    AlgorithmCardError,
+    AlgorithmCardV1,
+    VanillaGapReport,
+)
 from arkhe_runtime.aaca_formal_bridge import (
     AacaFormalBridge,
     AacaFormalBridgeError,
@@ -32,7 +38,6 @@ from arkhe_runtime.aaca_formal_bridge import (
     AacaPromotionStatus,
     RobustModelPromotionRequest,
     RobustModelPromotionVerdict,
-    VanillaGapReport,
 )
 from arkhe_runtime.experiment_contract import sha256_jcs_canonical
 
@@ -48,12 +53,9 @@ DEFAULT_MIN_RL_PROBABILISTIC_SAFETY = Decimal("0.95")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
-class Ag8GateError(ValueError):
-    """Erro fail-closed em contratos ou validação de entrada do gate `A-G8`."""
-
-    def __init__(self, message: str, *, reason: str = "invalid_ag8_contract") -> None:
-        super().__init__(message)
-        self.reason = reason
+# Alias explícito para `AlgorithmCardError` garantindo compatibilidade fail-closed
+# com validações da fonte única canônica (`VanillaGapReport` em `aaca_algorithm_card`).
+Ag8GateError = AlgorithmCardError
 
 
 class Ag8AlgorithmId(str, Enum):
@@ -92,6 +94,7 @@ class RlVerificationMode(str, Enum):
     PROBABILISTIC_MULTI_STEP = "PROBABILISTIC_MULTI_STEP"
 
 
+# Alias explícito apontando para a fonte única canônica em `aaca_algorithm_card`.
 Ag8EpistemicState = AacaEpistemicState
 
 
@@ -419,6 +422,7 @@ class Ag8ModelSubmission:
     rl_verification: RlPolicyVerification | None = None
     claimed_epistemic_state: AacaEpistemicState | None = None
     inferred_from_gate: str | None = None
+    algorithm_card: AlgorithmCardV1 | None = None
     formal_certificate: AacaFormalCertificate | None = None
 
     def __post_init__(self) -> None:

@@ -23,6 +23,14 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
+from arkhe_runtime.aaca_algorithm_card import (
+    ALGORITHM_CARD_SCHEMA_VERSION,
+    AdmissionGateId,
+    AlgorithmCardV1,
+    AlgorithmFamily,
+    EpistemicState,
+)
+
 if TYPE_CHECKING:
     from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
     from arkhe_runtime.operational_governance import (
@@ -46,18 +54,6 @@ def _canonical_json_bytes(payload: Mapping[str, Any]) -> bytes:
         separators=(",", ":"),
         ensure_ascii=True,
     ).encode("utf-8")
-
-
-class AlgorithmFamily(str, Enum):
-    """Famílias algorítmicas F1–F7 da AACA."""
-
-    F1_LINEAR = "F1"
-    F2_INSTANCE_PROBABILISTIC = "F2"
-    F3_TREES_ENSEMBLES = "F3"
-    F4_MARGIN = "F4"
-    F5_UNSUPERVISED_LATENT = "F5"
-    F6_NEURAL = "F6"
-    F7_DEEP_RL = "F7"
 
 
 class AlgorithmId(str, Enum):
@@ -88,18 +84,7 @@ class AlgorithmId(str, Enum):
     A23 = "A23"
 
 
-class GateId(str, Enum):
-    """Gates de admissão algorítmica A-G0..A-G8 da AACA."""
-
-    A_G0 = "A-G0"
-    A_G1 = "A-G1"
-    A_G2 = "A-G2"
-    A_G3 = "A-G3"
-    A_G4 = "A-G4"
-    A_G5 = "A-G5"
-    A_G6 = "A-G6"
-    A_G7 = "A-G7"
-    A_G8 = "A-G8"
+GateId = AdmissionGateId
 
 
 class InvariantType(str, Enum):
@@ -121,15 +106,6 @@ class ImpossibilityBoundKind(str, Enum):
     PAC = "PAC"
     IDENTIFICATION = "identification"
     NFL = "NFL"
-
-
-class EpistemicState(str, Enum):
-    """Estado epistêmico derivado exclusivamente de artefatos verificados (S4 / AACA-I9)."""
-
-    FORMALLY_VERIFIED = "FORMALLY_VERIFIED"
-    EMPIRICALLY_CALIBRATED = "EMPIRICALLY_CALIBRATED"
-    EMPIRICALLY_VALIDATED = "EMPIRICALLY_VALIDATED"
-    UNVERIFIED = "UNVERIFIED"
 
 
 class RejectionCode(str, Enum):
@@ -360,45 +336,6 @@ class EvidenceBundle:
                 else None
             ),
         }
-
-
-@dataclass(frozen=True)
-class AlgorithmCardV1:
-    """Contrato canônico `AlgorithmCard` v1 (Plano A / AACA-I1, I2, I3, I8, I9)."""
-
-    algorithm_id: AlgorithmId
-    family: AlgorithmFamily
-    gate: GateId
-    invariant: InvariantSpec
-    failure_modes: tuple[str, ...]
-    adversarial_test: AdversarialTestSpec
-    impossibility_bound: ImpossibilityBound
-    problem_class: str
-    inductive_bias: str
-    evidence: EvidenceBundle | None = None
-    epistemic_state: EpistemicState = EpistemicState.UNVERIFIED
-    schema_version: str = AACA_SCHEMA_VERSION
-
-    def to_canonical_dict(self) -> dict[str, Any]:
-        return {
-            "adversarial_test": self.adversarial_test.to_canonical_dict(),
-            "algorithm_id": self.algorithm_id.value,
-            "epistemic_state": self.epistemic_state.value,
-            "evidence": self.evidence.to_canonical_dict() if self.evidence is not None else None,
-            "failure_modes": list(self.failure_modes),
-            "family": self.family.value,
-            "gate": self.gate.value,
-            "impossibility_bound": self.impossibility_bound.to_canonical_dict(),
-            "inductive_bias": self.inductive_bias,
-            "invariant": self.invariant.to_canonical_dict(),
-            "problem_class": self.problem_class,
-            "schema_version": self.schema_version,
-        }
-
-    def card_digest_sha256(self) -> str:
-        """Calcula o digest SHA-256 canônico (64 hex minúsculos) do `AlgorithmCardV1`."""
-        raw = AACA_CARD_DIGEST_DOMAIN + _canonical_json_bytes(self.to_canonical_dict())
-        return hashlib.sha256(raw).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -710,7 +647,7 @@ def validate_algorithm_card(card: AlgorithmCardV1) -> None:
             rejection_code=RejectionCode.REJECTED_INVALID_CARD,
             invariant="AACA-I1",
         )
-    if card.schema_version != AACA_SCHEMA_VERSION:
+    if card.schema_version not in (AACA_SCHEMA_VERSION, ALGORITHM_CARD_SCHEMA_VERSION):
         raise AacaContractError(
             f"schema_version inválido: esperado '{AACA_SCHEMA_VERSION}', recebido '{card.schema_version}'.",
             rejection_code=RejectionCode.REJECTED_INVALID_CARD,
@@ -898,7 +835,7 @@ def derive_epistemic_state(
     else:
         derived = EpistemicState.UNVERIFIED
 
-    if claimed_state is not None and _EPISTEMIC_RANK[claimed_state] > _EPISTEMIC_RANK[derived]:
+    if claimed_state is not None and claimed_state.rank > derived.rank:
         raise AacaContractError(
             f"S4/AACA-I9: estado epistêmico reivindicado '{claimed_state.value}' excede "
             f"o estado derivado de artefato '{derived.value}'.",

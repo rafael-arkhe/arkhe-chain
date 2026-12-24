@@ -29,7 +29,11 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 )
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
-from arkhe_runtime.aaca_algorithm_card import AacaEpistemicState, AacaGateId
+from arkhe_runtime.aaca_algorithm_card import (
+    AacaEpistemicState,
+    AacaGateId,
+    AlgorithmCardV1,
+)
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
 from arkhe_runtime.experiment_contract import (
     DependencyGraph,
@@ -508,6 +512,7 @@ class GateEvidenceBundle:
     containment_receipt: ContainmentReceipt | None = None
     invalidation_tasks: tuple[TaskRecord, ...] = ()
     raw_payload: Mapping[str, Any] = field(default_factory=dict)
+    algorithm_card: AlgorithmCardV1 | None = None
 
 
 @dataclass(frozen=True)

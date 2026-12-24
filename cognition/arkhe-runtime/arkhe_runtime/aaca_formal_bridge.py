@@ -28,7 +28,11 @@ from decimal import Decimal
 from enum import Enum, IntEnum
 from typing import Any, Protocol, runtime_checkable
 
-from arkhe_runtime.aaca_algorithm_card import AacaEpistemicState
+from arkhe_runtime.aaca_algorithm_card import (
+    AlgorithmCardV1,
+    EpistemicState,
+    VanillaGapReport,
+)
 from arkhe_runtime.experiment_contract import jcs_canonical_bytes
 
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -71,6 +75,18 @@ class AacaLeanVerdictCode(IntEnum):
     ERR_AACA_RL_SAFETY_FLOOR = 37
     ERR_AACA_VANILLA_GAP_MISSING = 38
     ERR_AACA_UNSCOPED_PROOF = 39
+
+
+AacaEpistemicState = EpistemicState
+
+
+class AacaFormalBridgeRejectionStatus(str, Enum):
+    """Códigos de rejeição da ponte formal AACA (separados do enum `EpistemicState`)."""
+
+    NONE = "NONE"
+    REJECTED_MISSING_VANILLA_GAP = "REJECTED_MISSING_VANILLA_GAP"
+    REJECTED_INVALID_FORMAL_CERT = "REJECTED_INVALID_FORMAL_CERT"
+    REJECTED_UNLABELED_CLAIM = "REJECTED_UNLABELED_CLAIM"
 
 
 class AacaPromotionStatus(str, Enum):
@@ -160,34 +176,6 @@ class AacaFormalCertificate:
 
 
 @dataclass(frozen=True)
-class VanillaGapReport:
-    """Relato obrigatório de `vanilla_gap` para todo modelo robusto (AACA-I5).
-
-    Campos obrigatórios:
-    - `clean_metric`: métrica de desempenho em distribuição limpa (vanilla);
-    - `robust_metric`: métrica de desempenho sob perturbação/avaliação robusta;
-    - `vanilla_gap`: diferença explícita `robust_metric - clean_metric`;
-    - `verified_formal_cert_digest`: digest SHA-256 hexadecimal (64 chars) do
-      certificado formal Lean 4 verificado (obrigatório no bridge formal).
-
-    Campos opcionais para auditoria estendida de robustez no gate `A-G8` (`A20`):
-    `robust_adversarial_accuracy`, `perturbation_norm`, `perturbation_epsilon`,
-    `benchmark_name`, `evaluated_samples` e `explicitly_reported`.
-    """
-
-    clean_metric: float | Decimal
-    robust_metric: float | Decimal
-    vanilla_gap: float | Decimal | None
-    verified_formal_cert_digest: str = ""
-    robust_adversarial_accuracy: float | Decimal | None = None
-    perturbation_norm: str | None = None
-    perturbation_epsilon: float | Decimal | None = None
-    benchmark_name: str | None = None
-    evaluated_samples: int | None = None
-    explicitly_reported: bool = True
-
-
-@dataclass(frozen=True)
 class RobustModelPromotionRequest:
     """Solicitação de promoção de modelo no gate formal AACA."""
 
@@ -195,7 +183,8 @@ class RobustModelPromotionRequest:
     is_robust_model: bool
     vanilla_gap_report: VanillaGapReport | None
     formal_certificate: AacaFormalCertificate | None
-    claimed_epistemic_state: AacaEpistemicState | None = None
+    claimed_epistemic_state: EpistemicState | None = None
+    algorithm_card: AlgorithmCardV1 | None = None
 
 
 @dataclass(frozen=True)
@@ -206,10 +195,11 @@ class RobustModelPromotionVerdict:
     approved: bool
     status: AacaPromotionStatus
     lean_verdict_code: AacaLeanVerdictCode
-    epistemic_state: AacaEpistemicState
+    epistemic_state: EpistemicState
     verified_formal_cert_digest: str | None
     vanilla_gap: float | None
     failure_reasons: tuple[str, ...] = ()
+    rejection_status: AacaFormalBridgeRejectionStatus = AacaFormalBridgeRejectionStatus.NONE
 
 
 @runtime_checkable
@@ -444,7 +434,7 @@ class AacaFormalBridge:
         def _reject(
             status: AacaPromotionStatus,
             code: AacaLeanVerdictCode,
-            epistemic: AacaEpistemicState,
+            rejection_status: AacaFormalBridgeRejectionStatus,
             reasons: tuple[str, ...],
             *,
             digest: str | None = None,
@@ -461,29 +451,30 @@ class AacaFormalBridge:
                 approved=False,
                 status=status,
                 lean_verdict_code=code,
-                epistemic_state=epistemic,
+                epistemic_state=EpistemicState.UNVERIFIED,
                 verified_formal_cert_digest=digest,
                 vanilla_gap=gap,
                 failure_reasons=reasons,
+                rejection_status=rejection_status,
             )
 
         if not isinstance(request.model_id, str) or not request.model_id.strip():
             return _reject(
                 AacaPromotionStatus.REJECTED_INVALID_FORMAL_CERT,
                 AacaLeanVerdictCode.ERR_AACA_OVERFLOW,
-                AacaEpistemicState.REJECTED_INVALID_FORMAL_CERT,
+                AacaFormalBridgeRejectionStatus.REJECTED_INVALID_FORMAL_CERT,
                 ("model_id deve ser string não vazia",),
             )
 
         if not request.is_robust_model:
             if (
-                request.claimed_epistemic_state is AacaEpistemicState.FORMALLY_VERIFIED
+                request.claimed_epistemic_state is EpistemicState.FORMALLY_VERIFIED
                 and request.formal_certificate is None
             ):
                 return _reject(
                     AacaPromotionStatus.REJECTED_UNLABELED_CLAIM,
                     AacaLeanVerdictCode.ERR_AACA_OVERFLOW,
-                    AacaEpistemicState.REJECTED_UNLABELED_CLAIM,
+                    AacaFormalBridgeRejectionStatus.REJECTED_UNLABELED_CLAIM,
                     ("FORMALLY_VERIFIED exige certificado formal Lean válido (Seam S4)",),
                 )
             if request.formal_certificate is not None:
@@ -500,7 +491,7 @@ class AacaFormalBridge:
                     return _reject(
                         rejection_status,
                         code,
-                        AacaEpistemicState.REJECTED_INVALID_FORMAL_CERT,
+                        AacaFormalBridgeRejectionStatus.REJECTED_INVALID_FORMAL_CERT,
                         (f"certificado formal Lean rejeitado: {code.name}",),
                     )
                 return RobustModelPromotionVerdict(
@@ -508,7 +499,7 @@ class AacaFormalBridge:
                     approved=True,
                     status=AacaPromotionStatus.APPROVED,
                     lean_verdict_code=AacaLeanVerdictCode.OK,
-                    epistemic_state=AacaEpistemicState.FORMALLY_VERIFIED,
+                    epistemic_state=EpistemicState.FORMALLY_VERIFIED,
                     verified_formal_cert_digest=self.compute_formal_cert_digest(
                         request.formal_certificate
                     ),
@@ -519,7 +510,7 @@ class AacaFormalBridge:
                 approved=True,
                 status=AacaPromotionStatus.APPROVED,
                 lean_verdict_code=AacaLeanVerdictCode.OK,
-                epistemic_state=AacaEpistemicState.EMPIRICALLY_MEASURED,
+                epistemic_state=EpistemicState.EMPIRICALLY_MEASURED,
                 verified_formal_cert_digest=None,
                 vanilla_gap=None,
             )
@@ -530,49 +521,55 @@ class AacaFormalBridge:
             return _reject(
                 AacaPromotionStatus.REJECTED_MISSING_VANILLA_GAP,
                 AacaLeanVerdictCode.ERR_AACA_VANILLA_GAP_MISSING,
-                AacaEpistemicState.REJECTED_MISSING_VANILLA_GAP,
+                AacaFormalBridgeRejectionStatus.REJECTED_MISSING_VANILLA_GAP,
                 ("modelo robusto omitiu VanillaGapReport ou campo obrigatório vanilla_gap",),
             )
 
+        clean_val = float(report.clean_metric) if report.clean_metric is not None else None
+        robust_val = float(report.robust_metric) if report.robust_metric is not None else None
+        gap_val = float(report.vanilla_gap) if report.vanilla_gap is not None else None
+
         if (
-            not _is_finite_number(report.clean_metric)
-            or not _is_finite_number(report.robust_metric)
-            or not _is_finite_number(report.vanilla_gap)
+            clean_val is None
+            or robust_val is None
+            or gap_val is None
+            or not _is_finite_number(clean_val)
+            or not _is_finite_number(robust_val)
+            or not _is_finite_number(gap_val)
         ):
             return _reject(
                 AacaPromotionStatus.REJECTED_INVALID_VANILLA_GAP,
                 AacaLeanVerdictCode.ERR_AACA_OVERFLOW,
-                AacaEpistemicState.REJECTED_MISSING_VANILLA_GAP,
+                AacaFormalBridgeRejectionStatus.REJECTED_MISSING_VANILLA_GAP,
                 ("métricas clean_metric, robust_metric e vanilla_gap devem ser finitas",),
             )
 
-        reported_gap = float(report.vanilla_gap)
-        expected_gap = float(report.robust_metric) - float(report.clean_metric)
-        if abs(reported_gap - expected_gap) > AACA_VANILLA_GAP_TOLERANCE:
+        expected_gap = robust_val - clean_val
+        if abs(gap_val - expected_gap) > AACA_VANILLA_GAP_TOLERANCE:
             return _reject(
                 AacaPromotionStatus.REJECTED_INVALID_VANILLA_GAP,
                 AacaLeanVerdictCode.ERR_AACA_VANILLA_GAP_MISSING,
-                AacaEpistemicState.REJECTED_MISSING_VANILLA_GAP,
-                (f"vanilla_gap inconsistente: reportado={reported_gap}, esperado={expected_gap}",),
-                gap=reported_gap,
+                AacaFormalBridgeRejectionStatus.REJECTED_MISSING_VANILLA_GAP,
+                (f"vanilla_gap inconsistente: reportado={gap_val}, esperado={expected_gap}",),
+                gap=gap_val,
             )
 
         if not _is_valid_hex64(report.verified_formal_cert_digest):
             return _reject(
                 AacaPromotionStatus.REJECTED_INVALID_FORMAL_CERT,
                 AacaLeanVerdictCode.ERR_AACA_OVERFLOW,
-                AacaEpistemicState.REJECTED_INVALID_FORMAL_CERT,
+                AacaFormalBridgeRejectionStatus.REJECTED_INVALID_FORMAL_CERT,
                 ("verified_formal_cert_digest deve ser SHA-256 hexadecimal de 64 caracteres",),
-                gap=reported_gap,
+                gap=gap_val,
             )
 
         if request.formal_certificate is None:
             return _reject(
                 AacaPromotionStatus.REJECTED_INVALID_FORMAL_CERT,
                 AacaLeanVerdictCode.ERR_AACA_OVERFLOW,
-                AacaEpistemicState.REJECTED_INVALID_FORMAL_CERT,
+                AacaFormalBridgeRejectionStatus.REJECTED_INVALID_FORMAL_CERT,
                 ("modelo robusto exige certificado formal Lean 4 válido",),
-                gap=reported_gap,
+                gap=gap_val,
             )
 
         lean_code = self.validate_formal_certificate(
@@ -588,9 +585,9 @@ class AacaFormalBridge:
             return _reject(
                 rejection_status,
                 lean_code,
-                AacaEpistemicState.REJECTED_INVALID_FORMAL_CERT,
+                AacaFormalBridgeRejectionStatus.REJECTED_INVALID_FORMAL_CERT,
                 (f"certificado formal Lean falhou na validação: {lean_code.name}",),
-                gap=reported_gap,
+                gap=gap_val,
             )
 
         computed_digest = self.compute_formal_cert_digest(request.formal_certificate)
@@ -598,10 +595,10 @@ class AacaFormalBridge:
             return _reject(
                 AacaPromotionStatus.REJECTED_CERT_DIGEST_MISMATCH,
                 AacaLeanVerdictCode.ERR_AACA_OVERFLOW,
-                AacaEpistemicState.REJECTED_INVALID_FORMAL_CERT,
+                AacaFormalBridgeRejectionStatus.REJECTED_INVALID_FORMAL_CERT,
                 ("verified_formal_cert_digest não corresponde ao certificado formal validado",),
                 digest=computed_digest,
-                gap=reported_gap,
+                gap=gap_val,
             )
 
         return RobustModelPromotionVerdict(
@@ -609,9 +606,9 @@ class AacaFormalBridge:
             approved=True,
             status=AacaPromotionStatus.APPROVED,
             lean_verdict_code=AacaLeanVerdictCode.OK,
-            epistemic_state=AacaEpistemicState.FORMALLY_VERIFIED,
+            epistemic_state=EpistemicState.FORMALLY_VERIFIED,
             verified_formal_cert_digest=computed_digest,
-            vanilla_gap=reported_gap,
+            vanilla_gap=gap_val,
             failure_reasons=(),
         )
 

@@ -26,7 +26,12 @@ from enum import Enum
 from types import MappingProxyType
 from typing import Any, Literal, Protocol, runtime_checkable
 
-from arkhe_runtime.aaca_algorithm_card import AacaEpistemicState, AlgorithmCardError
+from arkhe_runtime.aaca_algorithm_card import (
+    AacaEpistemicState,
+    AlgorithmCardError,
+    AlgorithmCardV1,
+    EpistemicState,
+)
 from arkhe_runtime.aaca_gates import EpistemicStateDerivation
 from arkhe_runtime.experiment_contract import jcs_canonical_bytes
 
@@ -99,13 +104,11 @@ GATE_TO_OPERATIONAL_EPISTEMIC_STATE: Mapping[AacaEpistemicState, AacaEpistemicSt
             AacaEpistemicState.HYPOTHESIS: AacaEpistemicState.UNVERIFIED,
             AacaEpistemicState.NOT_DEMONSTRATED: AacaEpistemicState.UNVERIFIED,
             AacaEpistemicState.REJECTED: AacaEpistemicState.UNVERIFIED,
-            AacaEpistemicState.REJECTED_MISSING_VANILLA_GAP: AacaEpistemicState.UNVERIFIED,
-            AacaEpistemicState.REJECTED_INVALID_FORMAL_CERT: AacaEpistemicState.UNVERIFIED,
-            AacaEpistemicState.REJECTED_UNLABELED_CLAIM: AacaEpistemicState.UNVERIFIED,
             AacaEpistemicState.EMPIRICALLY_TESTED: AacaEpistemicState.EMPIRICALLY_TESTED,
             AacaEpistemicState.EMPIRICALLY_VALIDATED: AacaEpistemicState.EMPIRICALLY_TESTED,
             AacaEpistemicState.EMPIRICALLY_MEASURED: AacaEpistemicState.EMPIRICALLY_TESTED,
             AacaEpistemicState.CALIBRATED_UNDER_SHIFT: AacaEpistemicState.EMPIRICALLY_CALIBRATED,
+            AacaEpistemicState.CALIBRATED_AND_CONFORMAL: AacaEpistemicState.EMPIRICALLY_CALIBRATED,
             AacaEpistemicState.EMPIRICALLY_CALIBRATED: AacaEpistemicState.EMPIRICALLY_CALIBRATED,
             AacaEpistemicState.BOUNDED_VERIFIED: AacaEpistemicState.BOUNDED_VERIFIED,
             AacaEpistemicState.EMPIRICALLY_BOUNDED: AacaEpistemicState.BOUNDED_VERIFIED,
@@ -224,7 +227,7 @@ def max_containment_level(*levels: ContainmentLevel | None) -> ContainmentLevel:
 
 
 def epistemic_state_satisfies_containment(
-    derived_epistemic_state: AacaEpistemicState | str,
+    derived_epistemic_state: EpistemicState | str,
     containment_level: ContainmentLevel,
 ) -> bool:
     """Verifica se o `epistemic_state` derivado satisfaz o piso mínimo do nível `L0–L5`.
@@ -328,29 +331,49 @@ class AacaCompetenceReceiptRef:
         cls,
         derivation: EpistemicStateDerivation,
         *,
-        algorithm_card_digest: str,
+        algorithm_card_digest: str | None = None,
         required_containment_level: ContainmentLevel,
         gate_verdicts_digest: str | None = None,
         algorithm_id: str | None = None,
         gate_id: str | None = None,
         signed_finality_receipt_digest: str | None = None,
         bridge: EpistemicStateBridgeProtocol | None = None,
+        algorithm_card: AlgorithmCardV1 | None = None,
     ) -> AacaCompetenceReceiptRef:
         """Constrói `AacaCompetenceReceiptRef` a partir de `EpistemicStateDerivation` (Seam S4 -> S5)."""
         active_bridge = _resolve_epistemic_state_bridge(bridge)
         translated_state = active_bridge.translate_derivation(derivation)
+        resolved_card_digest = (
+            algorithm_card_digest
+            if algorithm_card_digest is not None
+            else (algorithm_card.canonical_digest() if algorithm_card is not None else "")
+        )
+        resolved_algo_id = (
+            algorithm_id
+            if algorithm_id is not None
+            else (
+                algorithm_card.algorithm_id.value
+                if algorithm_card is not None and isinstance(algorithm_card.algorithm_id, Enum)
+                else (algorithm_card.algorithm_id if algorithm_card is not None else None)
+            )
+        )
+        resolved_gate_id = (
+            gate_id
+            if gate_id is not None
+            else (algorithm_card.admission_gate.value if algorithm_card is not None else None)
+        )
         verdicts_digest = (
             gate_verdicts_digest
             if gate_verdicts_digest is not None
             else derivation.derivation_digest
         )
         return cls(
-            algorithm_card_digest=algorithm_card_digest,
+            algorithm_card_digest=resolved_card_digest,
             gate_verdicts_digest=verdicts_digest,
             derived_epistemic_state=translated_state,
             required_containment_level=required_containment_level,
-            algorithm_id=algorithm_id,
-            gate_id=gate_id,
+            algorithm_id=resolved_algo_id,
+            gate_id=resolved_gate_id,
             signed_finality_receipt_digest=signed_finality_receipt_digest,
         )
 

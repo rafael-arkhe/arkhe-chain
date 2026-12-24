@@ -27,13 +27,14 @@ import numpy as np
 
 from arkhe_runtime.aaca_algorithm_card import (
     AacaEpistemicState,
+    AacaGateId,
     AdversarialMechanismTest,
     AlgorithmCardV1,
     AlgorithmFamily,
+    EpistemicState,
     ImpossibilityBound,
     ImpossibilityBoundKind,
 )
-from arkhe_runtime.aaca_gates import AacaGateId
 from arkhe_runtime.experiment_contract import sha256_jcs_canonical
 
 AACA_GATES_AG5_AG7_SCHEMA_VERSION = "arkhe.aaca-gates-ag5-ag7.v1"
@@ -76,8 +77,9 @@ class AacaGateError(ValueError):
         self.invariant = invariant
 
 
+# Aliases explícitos apontando para a fonte única canônica em
+# `arkhe_runtime.aaca_algorithm_card` (sem redefinição duplicada).
 AacaFamilyId = AlgorithmFamily
-EpistemicState = AacaEpistemicState
 
 
 class AacaAlgorithmId(str, Enum):
@@ -324,11 +326,12 @@ def _build_verdict(
     frozen_metrics = MappingProxyType(dict(metrics))
     frozen_invariants = tuple(invariants_checked)
     frozen_reasons = tuple(reasons)
+    algo_value = algorithm_id.value if isinstance(algorithm_id, Enum) else str(algorithm_id)
     digest = _canonical_digest(
         {
             "schema_version": AACA_GATES_AG5_AG7_SCHEMA_VERSION,
             "gate_id": gate_id.value,
-            "algorithm_id": algorithm_id.value,
+            "algorithm_id": algo_value,
             "approved": approved,
             "status": status.value,
             "epistemic_state": epistemic_state.value,
@@ -1386,6 +1389,7 @@ class GateAG6MarginSvm:
                 reasons=card_reasons,
             )
 
+        alg = _resolve_algorithm_id(card.algorithm_id)
         metrics: dict[str, Any] = {
             "kkt_max_violation": evidence.kkt_max_violation,
             "kkt_dual_feasibility_ok": evidence.kkt_dual_feasibility_ok,

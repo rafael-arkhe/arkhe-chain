@@ -23,6 +23,15 @@ except ImportError:  # pragma: no cover - allows stdlib-only gate/perception imp
     M7GovernanceGate = None  # type: ignore[assignment,misc]
     RetrievedMemoryTaintGuard = None  # type: ignore[assignment,misc]
 
+from arkhe_runtime.aaca_algorithm_card import (
+    AdmissionGateId,
+    AlgorithmCardError,
+    AlgorithmCardV1,
+    AlgorithmFamily,
+    EpistemicState,
+    VanillaGapReport,
+)
+
 try:
     from arkhe_runtime.aaca import (
         AACA_SCHEMA_VERSION as AACA_F0_SCHEMA_VERSION,
@@ -35,7 +44,6 @@ try:
         AacaContractError,
         AacaGateEvaluator,
         AacaGateEvaluatorProtocol,
-        AlgorithmCardV1,
         EvidenceBundle,
         FormalProofArtifact,
         GateDecision,
@@ -104,7 +112,6 @@ try:
         AlgorithmCardV1,
         AlgorithmFamily,
         EceConformalShiftReport,
-        EpistemicState,
         GateAG5Protocol,
         GateAG5TreeEnsembles,
         GateAG6MarginSvm,
@@ -140,7 +147,6 @@ from arkhe_runtime.ag1_ag3_ag4_gates import (
     Ag3InstanceProbabilisticGateProtocol,
     Ag4StructureUncertaintyGate,
     Ag4StructureUncertaintyGateProtocol,
-    AlgorithmFamily,
     AlgorithmId,
     BayesianNetworkQueryInput,
     CollinearityRankInput,
@@ -181,7 +187,6 @@ from arkhe_runtime.ag8_neural_rl_gate import (
     RlPolicyVerification,
     RlVerificationMode,
     RnnLongSequenceMemoryReport,
-    VanillaGapReport,
     compute_ag8_decision_digest,
 )
 from arkhe_runtime.artifact_security_validation import (
@@ -445,6 +450,7 @@ __all__ = [
     "AbExperimentSpec",
     "AbGateStatus",
     "AbGateVerdict",
+    "AdmissionGateId",
     "AdversarialMechanismTest",
     "Ag1LinearGate",
     "Ag1LinearGateProtocol",
@@ -465,6 +471,7 @@ __all__ = [
     "Ag8NeuralRlGate",
     "Ag8NeuralRlGateProtocol",
     "AgenticCognitiveCycle",
+    "AlgorithmCardError",
     "AlgorithmCardV1",
     "AlgorithmFamily",
     "AlgorithmId",
