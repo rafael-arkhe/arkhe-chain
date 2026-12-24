@@ -27,7 +27,7 @@ import httpx
 from fastapi import FastAPI, Header, Request, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.utils import get_openapi
-from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
 from pydantic import ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -103,6 +103,46 @@ from .observability import (
 _ASK_PROOF_DOMAIN_V2 = b"AKG:ASK:PROOF:v2\0"
 _VISION_EXTRACT_DOMAIN_V1 = b"AKG:VISION:EXTRACT:v1\0"
 _VISION_SIGN_DOMAIN_V1 = b"AKG:VISION:SIGN:v1\0"
+_CACHE_CONTROL_NO_STORE = "no-store"
+_CACHE_CONTROL_JOB_ACTIVE = "private, no-cache"
+_CACHE_CONTROL_JOB_TERMINAL = "private, max-age=60, immutable"
+_VARY_JOB_STATUS = "Authorization, X-Tenant-Id"
+_TERMINAL_JOB_STATUSES = frozenset({JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.REJECTED})
+
+
+def _canonical_json_bytes(payload: Any) -> bytes:
+    """Serializa payload JSON de forma canônica e determinística para cálculo de ETag."""
+    return json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+
+
+def _compute_strong_etag(payload_bytes: bytes) -> str:
+    """Calcula um ETag forte entre aspas (`\"<sha256_hex>\"`) a partir dos bytes da representação."""
+    return f'"{hashlib.sha256(payload_bytes).hexdigest()}"'
+
+
+def _if_none_match_matches(header_value: str | None, etag: str) -> bool:
+    """Avalia `If-None-Match` seguindo a comparação fraca definida na RFC 9110 §13.1.2."""
+    target = etag.strip()
+    if not header_value or not target:
+        return False
+    target_normalized = target[2:].strip() if target.startswith("W/") else target
+    for candidate in header_value.split(","):
+        trimmed = candidate.strip()
+        if not trimmed:
+            continue
+        if trimmed == "*":
+            return True
+        normalized = trimmed[2:].strip() if trimmed.startswith("W/") else trimmed
+        if hmac.compare_digest(normalized, target_normalized):
+            return True
+    return False
+
+
 _NEGATION_TOKENS = frozenset(
     {
         "not",
@@ -3834,7 +3874,20 @@ def create_serving_gateway_app(
         finally:
             quota_guard.settle(reservation_id, answer, interrupted=interrupted)
 
-    @app.get("/metrics", response_class=PlainTextResponse)
+    @app.get(
+        "/metrics",
+        response_class=PlainTextResponse,
+        responses={
+            200: {
+                "headers": {
+                    "Cache-Control": {
+                        "description": "Diretiva de cache HTTP para métricas operacionais sem armazenamento intermediário",
+                        "schema": {"type": "string", "const": _CACHE_CONTROL_NO_STORE},
+                    }
+                }
+            }
+        },
+    )
     async def prometheus_metrics() -> PlainTextResponse:
         parts = [
             part.rstrip("\n")
@@ -3849,11 +3902,22 @@ def create_serving_gateway_app(
         return PlainTextResponse(
             content=content,
             media_type=PROMETHEUS_CONTENT_TYPE,
+            headers={"Cache-Control": _CACHE_CONTROL_NO_STORE},
         )
 
     @app.get(
         "/healthz",
-        responses={503: _problem_openapi_response("Dependência ou fila indisponível")},
+        responses={
+            200: {
+                "headers": {
+                    "Cache-Control": {
+                        "description": "Diretiva de cache HTTP para diagnóstico de saúde sem armazenamento intermediário",
+                        "schema": {"type": "string", "const": _CACHE_CONTROL_NO_STORE},
+                    }
+                }
+            },
+            503: _problem_openapi_response("Dependência ou fila indisponível"),
+        },
     )
     async def healthz() -> JSONResponse:
         try:
@@ -3865,6 +3929,7 @@ def create_serving_gateway_app(
                 detail=exc.detail,
                 instance="/healthz",
                 health_status="degraded",
+                headers={"Cache-Control": _CACHE_CONTROL_NO_STORE},
             )
         return JSONResponse(
             status_code=200,
@@ -3875,6 +3940,7 @@ def create_serving_gateway_app(
                 "default_max_context_tokens": cfg.default_max_context_tokens,
                 "queue": queue_status,
             },
+            headers={"Cache-Control": _CACHE_CONTROL_NO_STORE},
         )
 
     @app.post(
@@ -5097,10 +5163,30 @@ def create_serving_gateway_app(
             celery_task_id=record.celery_task_id,
         )
 
+    _job_cache_openapi_headers: dict[str, Any] = {
+        "Cache-Control": {
+            "description": "Política de cache HTTP (`private, no-cache` enquanto ativo; `private, max-age=60, immutable` em estado terminal)",
+            "schema": {"type": "string"},
+        },
+        "ETag": {
+            "description": "ETag forte entre aspas baseado no SHA-256 da serialização canônica do AsyncJobRecord",
+            "schema": {"type": "string"},
+        },
+        "Vary": {
+            "description": "Cabeçalhos de autenticação e isolamento de tenant que variam a representação (`Authorization, X-Tenant-Id`)",
+            "schema": {"type": "string", "const": _VARY_JOB_STATUS},
+        },
+    }
+
     @app.get(
         "/v1/serving/jobs/{job_id}",
         response_model=AsyncJobRecord,
         responses={
+            200: {"headers": _job_cache_openapi_headers},
+            304: {
+                "description": "Not Modified",
+                "headers": _job_cache_openapi_headers,
+            },
             401: _problem_openapi_response("Não autorizado"),
             403: _problem_openapi_response("Cabeçalho X-Tenant-Id obrigatório ausente"),
             404: _problem_openapi_response("Job não encontrado"),
@@ -5114,6 +5200,7 @@ def create_serving_gateway_app(
         request: Request,
         authorization: str | None = Header(default=None),
         x_tenant_id: str | None = Header(default=None, alias="X-Tenant-Id"),
+        if_none_match: str | None = Header(default=None, alias="If-None-Match"),
     ) -> Any:
         _enforce_auth(authorization)
         tenant_id = (x_tenant_id or "").strip()
@@ -5150,7 +5237,29 @@ def create_serving_gateway_app(
                 detail="Job não encontrado.",
                 http_status=404,
             )
-        return record
+        payload_bytes = _canonical_json_bytes(record.model_dump(mode="json"))
+        etag = _compute_strong_etag(payload_bytes)
+        cache_control = (
+            _CACHE_CONTROL_JOB_TERMINAL
+            if record.status in _TERMINAL_JOB_STATUSES
+            else _CACHE_CONTROL_JOB_ACTIVE
+        )
+        cache_headers = {
+            "ETag": etag,
+            "Cache-Control": cache_control,
+            "Vary": _VARY_JOB_STATUS,
+        }
+        raw_if_none_match_values = request.headers.getlist("if-none-match")
+        effective_if_none_match = (
+            ", ".join(raw_if_none_match_values) if raw_if_none_match_values else if_none_match
+        )
+        if _if_none_match_matches(effective_if_none_match, etag):
+            return Response(status_code=304, headers=cache_headers)
+        return JSONResponse(
+            status_code=200,
+            content=json.loads(payload_bytes),
+            headers=cache_headers,
+        )
 
     @app.post(
         "/v1/serving/vision/extract",
