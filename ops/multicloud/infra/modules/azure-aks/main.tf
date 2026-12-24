@@ -114,8 +114,19 @@ variable "network_watcher_name" {
 
 variable "flow_logs_storage_account_id" {
   type        = string
-  description = "Resource ID da conta de armazenamento destino para retenção de Flow Logs."
+  description = "Resource ID ARM da conta de armazenamento destino para retenção de Flow Logs."
   default     = ""
+
+  validation {
+    condition = (
+      var.flow_logs_storage_account_id == "" ||
+      (
+        can(regex("^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft\\.Storage/storageAccounts/[a-z0-9]{3,24}$", var.flow_logs_storage_account_id)) &&
+        !can(regex("(?i)(placeholder|changeme|example|replace-me|todo|<|>)", var.flow_logs_storage_account_id))
+      )
+    )
+    error_message = "flow_logs_storage_account_id deve ser vazio (quando desabilitado) ou um ARM Resource ID válido de Microsoft.Storage/storageAccounts sem placeholders."
+  }
 }
 
 variable "cilium_encryption_mode" {
@@ -434,7 +445,9 @@ output "cluster_id" { value = azurerm_kubernetes_cluster.this.id }
 output "oidc_issuer_url" { value = azurerm_kubernetes_cluster.this.oidc_issuer_url }
 output "private_subnet_cidrs" { value = var.private_subnet_cidrs }
 output "data_subnet_cidrs" { value = var.data_subnet_cidrs }
-output "enable_flow_logs" { value = var.enable_flow_logs }
+output "enable_flow_logs" {
+  value = length(azurerm_network_watcher_flow_log.workload_plane) == 1 && length(azurerm_network_watcher_flow_log.data_plane) == 1
+}
 output "workload_nsg_id" { value = azurerm_network_security_group.workload_plane.id }
 output "data_nsg_id" { value = azurerm_network_security_group.data_plane.id }
 output "workload_flow_log_id" { value = length(azurerm_network_watcher_flow_log.workload_plane) > 0 ? azurerm_network_watcher_flow_log.workload_plane[0].id : null }
@@ -444,11 +457,13 @@ output "network_segmentation" {
     public_subnet_cidrs         = var.public_subnet_cidrs
     private_subnet_cidrs        = var.private_subnet_cidrs
     data_subnet_cidrs           = var.data_subnet_cidrs
-    enable_flow_logs            = var.enable_flow_logs
+    enable_flow_logs            = length(azurerm_network_watcher_flow_log.workload_plane) == 1 && length(azurerm_network_watcher_flow_log.data_plane) == 1
     workload_nsg_id             = azurerm_network_security_group.workload_plane.id
     data_nsg_id                 = azurerm_network_security_group.data_plane.id
     workload_nsg_association_id = azurerm_subnet_network_security_group_association.workload_plane.id
     data_nsg_association_id     = azurerm_subnet_network_security_group_association.data_plane.id
+    workload_flow_log_id        = length(azurerm_network_watcher_flow_log.workload_plane) > 0 ? azurerm_network_watcher_flow_log.workload_plane[0].id : null
+    data_flow_log_id            = length(azurerm_network_watcher_flow_log.data_plane) > 0 ? azurerm_network_watcher_flow_log.data_plane[0].id : null
   }
 }
 output "network_layer" {
