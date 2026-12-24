@@ -2247,6 +2247,7 @@ class ActionGateClient:
         resolved_parents: tuple[str, ...],
         tx_hash: str | None = None,
         inference_envelope: InferenceEnvelope | None = None,
+        traj_verdict: TrajectorySafetyVerdict | None = None,
     ) -> ActionGateReceipt:
         return ActionGateReceipt(
             approved=False,
@@ -2273,6 +2274,14 @@ class ActionGateClient:
             seam_s7_digest=ZERO_BYTES32_HEX,
             terminal_state=TERMINAL_STATE_G_FAIL,
             inference_envelope=inference_envelope,
+            trajectory_verdict=(traj_verdict.decision.value if traj_verdict is not None else None),
+            trajectory_risk_score=(traj_verdict.risk_score if traj_verdict is not None else None),
+            trajectory_triggered_rule=(
+                traj_verdict.triggered_rule if traj_verdict is not None else None
+            ),
+            trajectory_offending_step_index=(
+                traj_verdict.offending_step_index if traj_verdict is not None else None
+            ),
         )
 
     def execute_action_with_bitllm(
@@ -2297,6 +2306,8 @@ class ActionGateClient:
         aaca_competence_receipt: AacaCompetenceReceiptRef | None = None,
         containment_level: ContainmentLevel | None = None,
         action_type: int = ACTION_TYPE_CHAT,
+        capability_tags: Sequence[str] | None = None,
+        risk_weight: float | None = None,
     ) -> ActionGateReceipt:
         """Conecta o gateway BitLLM ao `ActionGate` G4 (`executeActionWithBitLlmReceipt`) em modo fail-closed.
 
@@ -2359,6 +2370,22 @@ class ActionGateClient:
         if rejected_aaca is not None:
             return rejected_aaca
 
+        rejected_traj, traj_candidate, traj_verdict = self._enforce_trajectory_safety_before_exec(
+            action=action,
+            resolved_scope=resolved_scope,
+            resolved_plan_id=resolved_plan_id,
+            resolved_step_index=resolved_step_index,
+            resolved_parent_receipt=resolved_parent_receipt,
+            resolved_parents=resolved_parents,
+            proposal_hash=resolved_proposal,
+            nonce=candidate_nonce,
+            prompt=prompt,
+            capability_tags=capability_tags,
+            risk_weight=risk_weight,
+        )
+        if rejected_traj is not None:
+            return rejected_traj
+
         # Falha fechada: nunca usar fallback silencioso de modelo mock/não registrado no caminho G4.
         if not self._model_id_explicit or self.model_id in ("", ZERO_BYTES32_HEX):
             return self._rejected_bitllm_receipt(
@@ -2372,6 +2399,7 @@ class ActionGateClient:
                 resolved_step_index=resolved_step_index,
                 resolved_parent_receipt=resolved_parent_receipt,
                 resolved_parents=resolved_parents,
+                traj_verdict=traj_verdict,
             )
 
         active_registry = model_registry if model_registry is not None else self.model_registry
@@ -2391,6 +2419,7 @@ class ActionGateClient:
                     resolved_step_index=resolved_step_index,
                     resolved_parent_receipt=resolved_parent_receipt,
                     resolved_parents=resolved_parents,
+                    traj_verdict=traj_verdict,
                 )
             try:
                 envelope = active_gateway.infer_and_sign(
@@ -2417,6 +2446,7 @@ class ActionGateClient:
                     resolved_step_index=resolved_step_index,
                     resolved_parent_receipt=resolved_parent_receipt,
                     resolved_parents=resolved_parents,
+                    traj_verdict=traj_verdict,
                 )
 
         validation = validate_inference_envelope(
@@ -2440,6 +2470,7 @@ class ActionGateClient:
                 resolved_parent_receipt=resolved_parent_receipt,
                 resolved_parents=resolved_parents,
                 inference_envelope=envelope,
+                traj_verdict=traj_verdict,
             )
 
         if self._bitllm_executor is not None:
@@ -2448,6 +2479,8 @@ class ActionGateClient:
             )
             if receipt.approved:
                 self._nonce = candidate_nonce
+                if traj_candidate is not None:
+                    self._trajectory_history.setdefault(resolved_plan_id, []).append(traj_candidate)
             return replace(
                 receipt,
                 action_scope=resolved_scope,
@@ -2460,6 +2493,18 @@ class ActionGateClient:
                 aaca_gate_verdicts_digest=aaca_verdicts_digest,
                 aaca_epistemic_state=aaca_epistemic_state,
                 aaca_containment_level=aaca_containment_level,
+                trajectory_verdict=(
+                    traj_verdict.decision.value if traj_verdict is not None else None
+                ),
+                trajectory_risk_score=(
+                    traj_verdict.risk_score if traj_verdict is not None else None
+                ),
+                trajectory_triggered_rule=(
+                    traj_verdict.triggered_rule if traj_verdict is not None else None
+                ),
+                trajectory_offending_step_index=(
+                    traj_verdict.offending_step_index if traj_verdict is not None else None
+                ),
             )
 
         if not self.rpc_url or not self.gate_address or not self.private_key:
@@ -2475,6 +2520,7 @@ class ActionGateClient:
                 resolved_parent_receipt=resolved_parent_receipt,
                 resolved_parents=resolved_parents,
                 inference_envelope=envelope,
+                traj_verdict=traj_verdict,
             )
 
         if self._resolve_anchor_address() is None:
@@ -2490,6 +2536,7 @@ class ActionGateClient:
                 resolved_parent_receipt=resolved_parent_receipt,
                 resolved_parents=resolved_parents,
                 inference_envelope=envelope,
+                traj_verdict=traj_verdict,
             )
 
         msg_hash_calldata = encode_compute_message_hash_calldata(
@@ -2540,6 +2587,7 @@ class ActionGateClient:
                 resolved_parent_receipt=resolved_parent_receipt,
                 resolved_parents=resolved_parents,
                 inference_envelope=envelope,
+                traj_verdict=traj_verdict,
             )
 
         tx_hash = _json_rpc(
@@ -2562,6 +2610,7 @@ class ActionGateClient:
                 resolved_parent_receipt=resolved_parent_receipt,
                 resolved_parents=resolved_parents,
                 inference_envelope=envelope,
+                traj_verdict=traj_verdict,
             )
 
         (
@@ -2593,9 +2642,12 @@ class ActionGateClient:
                 resolved_parents=resolved_parents,
                 tx_hash=tx_hash_str,
                 inference_envelope=envelope,
+                traj_verdict=traj_verdict,
             )
 
         self._nonce = candidate_nonce
+        if traj_candidate is not None:
+            self._trajectory_history.setdefault(resolved_plan_id, []).append(traj_candidate)
         return ActionGateReceipt(
             approved=True,
             reason_code=reason_code,
@@ -2629,6 +2681,14 @@ class ActionGateClient:
             aaca_gate_verdicts_digest=aaca_verdicts_digest,
             aaca_epistemic_state=aaca_epistemic_state,
             aaca_containment_level=aaca_containment_level,
+            trajectory_verdict=(traj_verdict.decision.value if traj_verdict is not None else None),
+            trajectory_risk_score=(traj_verdict.risk_score if traj_verdict is not None else None),
+            trajectory_triggered_rule=(
+                traj_verdict.triggered_rule if traj_verdict is not None else None
+            ),
+            trajectory_offending_step_index=(
+                traj_verdict.offending_step_index if traj_verdict is not None else None
+            ),
         )
 
     def replay_bitllm_receipt(
