@@ -50,7 +50,9 @@ from arkhe_runtime.aaca_gates import (
     EpistemicStateDerivation,
 )
 from arkhe_runtime.aaca_operational_seams import (
+    REASON_REJECTED_CONTAINMENT_L5_ABSORBING,
     REASON_REJECTED_INSUFFICIENT_EPISTEMIC_STATE,
+    REASON_REJECTED_MISSING_FINALITY_RECEIPT,
     REASON_REJECTED_NO_ADMISSION,
     AacaCompetenceReceiptRef,
     AacaEpistemicState,
@@ -63,6 +65,7 @@ from arkhe_runtime.aaca_operational_seams import (
     SeamS5BindingVerdict,
     SeamS6EffectLedgerReconciler,
     SeamS6ReconciliationRecord,
+    SeamS6ReconciliationStatus,
     bridge_gate_epistemic_state,
     max_containment_level,
     validate_aaca_algorithm_id,
@@ -1774,13 +1777,35 @@ class AgiToAsiTransitionGate:
             evidence.receipt_ref,
             requested_containment_level="L5",
         )
-        if not isinstance(verdict, SeamS5BindingVerdict) or verdict.admitted is not True:
-            reason_code = (
-                verdict.reason_code
-                if isinstance(verdict, SeamS5BindingVerdict)
-                else REASON_REJECTED_NO_ADMISSION
+        if not isinstance(verdict, SeamS5BindingVerdict):
+            raise AgiToAsiTransitionError(
+                f"AgiToAsiTransitionGate bloqueou {context}: vinculação Seam S5 recusada pelo "
+                f"binder canônico ({REASON_REJECTED_NO_ADMISSION}; recibo L5 exige signed_finality_receipt_digest não nulo).",
+                reason=REASON_REJECTED_NO_ADMISSION,
+                invariant="AACA-S5",
             )
-            if reason_code == REASON_REJECTED_INSUFFICIENT_EPISTEMIC_STATE:
+        if verdict.admitted is not True:
+            reason_code = verdict.reason_code
+            if reason_code == REASON_REJECTED_CONTAINMENT_L5_ABSORBING:
+                # Seam S5 rejeita execução autônoma sob L5 (absorvente); no portão de transição
+                # AGI->ASI validamos explicitamente o piso epistêmico FORMALLY_VERIFIED e a
+                # presença do recibo de finalidade assinado exigidos por AACA-I9 / AACA-S5.
+                if evidence.derived_epistemic_state.rank < AACA_MIN_ASI_EPISTEMIC_STATE.rank:
+                    raise AgiToAsiTransitionError(
+                        f"AgiToAsiTransitionGate bloqueou {context}: derived_epistemic_state "
+                        f"'{evidence.derived_epistemic_state.value}' abaixo do piso exigido "
+                        f"'{AACA_MIN_ASI_EPISTEMIC_STATE.value}' para promoção ASI-1..3 (Seam S4 / AACA-I9).",
+                        reason=REASON_REJECTED_UNLABELED_CLAIM,
+                        invariant="AACA-I9",
+                    )
+                if not evidence.has_signed_finality_receipt():
+                    raise AgiToAsiTransitionError(
+                        f"AgiToAsiTransitionGate bloqueou {context}: vinculação Seam S5 recusada pelo "
+                        f"binder canônico ({REASON_REJECTED_MISSING_FINALITY_RECEIPT}; recibo L5 exige signed_finality_receipt_digest não nulo).",
+                        reason=REASON_REJECTED_NO_ADMISSION,
+                        invariant="AACA-S5",
+                    )
+            elif reason_code == REASON_REJECTED_INSUFFICIENT_EPISTEMIC_STATE:
                 raise AgiToAsiTransitionError(
                     f"AgiToAsiTransitionGate bloqueou {context}: derived_epistemic_state "
                     f"'{evidence.derived_epistemic_state.value}' abaixo do piso exigido "
@@ -1788,12 +1813,13 @@ class AgiToAsiTransitionGate:
                     reason=REASON_REJECTED_UNLABELED_CLAIM,
                     invariant="AACA-I9",
                 )
-            raise AgiToAsiTransitionError(
-                f"AgiToAsiTransitionGate bloqueou {context}: vinculação Seam S5 recusada pelo "
-                f"binder canônico ({reason_code}; recibo L5 exige signed_finality_receipt_digest não nulo).",
-                reason=REASON_REJECTED_NO_ADMISSION,
-                invariant="AACA-S5",
-            )
+            else:
+                raise AgiToAsiTransitionError(
+                    f"AgiToAsiTransitionGate bloqueou {context}: vinculação Seam S5 recusada pelo "
+                    f"binder canônico ({reason_code}; recibo L5 exige signed_finality_receipt_digest não nulo).",
+                    reason=REASON_REJECTED_NO_ADMISSION,
+                    invariant="AACA-S5",
+                )
         return evidence
 
     @staticmethod
@@ -4847,8 +4873,17 @@ class OperationalGovernanceController:
                     reason=record.reason,
                 )
             if record.requires_hold:
+                trigger = (
+                    ContainmentTrigger.UNVERIFIED_EFFECT
+                    if record.status
+                    in (
+                        SeamS6ReconciliationStatus.MISSING_RECEIPT,
+                        SeamS6ReconciliationStatus.MISSING_OBSERVED_DIGESTS,
+                    )
+                    else ContainmentTrigger.DIGEST_MISMATCH
+                )
                 self._record_containment(
-                    trigger=ContainmentTrigger.DIGEST_MISMATCH,
+                    trigger=trigger,
                     new_status=AuthorityStatus.HOLD,
                     reason=record.reason,
                     triggered_at=observed_at,
