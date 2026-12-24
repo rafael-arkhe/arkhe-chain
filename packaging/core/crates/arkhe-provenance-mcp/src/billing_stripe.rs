@@ -310,13 +310,13 @@ const STRIPE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const STRIPE_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn is_loopback_host(host: &str) -> bool {
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
     let bare = host
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(host);
+    if bare.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
     match bare.parse::<std::net::IpAddr>() {
         Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
         Ok(std::net::IpAddr::V6(v6)) => v6.is_loopback(),
@@ -344,17 +344,17 @@ fn is_forbidden_stripe_ipv4(v4: std::net::Ipv4Addr) -> bool {
 }
 
 fn is_forbidden_stripe_host(host: &str) -> bool {
-    let lower = host.trim_end_matches('.').to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "metadata.google.internal" | "metadata.goog" | "metadata"
-    ) {
-        return true;
-    }
     let bare = host
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(host);
+    let lower = bare.trim_end_matches('.').to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "metadata.google.internal" | "metadata.goog" | "metadata" | "instance-data"
+    ) {
+        return true;
+    }
     match bare.parse::<std::net::IpAddr>() {
         Ok(std::net::IpAddr::V4(v4)) => is_forbidden_stripe_ipv4(v4),
         Ok(std::net::IpAddr::V6(v6)) => {
@@ -412,7 +412,6 @@ async fn read_response_body_bounded(
     }
     Ok(body)
 }
-
 /// Live Stripe REST API client over HTTPS (rustls). Never logs secret keys or card data.
 pub struct HttpStripeClient {
     http: reqwest::Client,

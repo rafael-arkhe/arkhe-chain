@@ -193,6 +193,70 @@ class RepoHygieneGuardTests(unittest.TestCase):
                 f"esperava erro de arkhe-telemetry ausente, obtido: {tel_errors}",
             )
 
+    def test_ast_guard_blocks_unsafe_pickle_calls(self) -> None:
+        unsafe_cases = [
+            ("pickle_load", "import pickle\npickle.load(open('x.pkl', 'rb'))\n", "pickle.load"),
+            ("pickle_loads", "import pickle\npickle.loads(b'data')\n", "pickle.loads"),
+            (
+                "pickle_alias",
+                "import pickle as pkl\npkl.load(open('x.pkl', 'rb'))\n",
+                "pickle.load",
+            ),
+            (
+                "from_pickle_import",
+                "from pickle import loads as ploads\nploads(b'data')\n",
+                "pickle.loads",
+            ),
+            ("joblib_load", "import joblib\njoblib.load('model.joblib')\n", "joblib.load"),
+            (
+                "allow_pickle_true",
+                "import numpy as np\nnp.load('weights.npy', allow_pickle=True)\n",
+                "allow_pickle=True",
+            ),
+            ("torch_load", "import torch\ntorch.load('model.pt')\n", "torch.load"),
+            (
+                "torch_load_weights_only",
+                "import torch\ntorch.load('model.pt', map_location='cpu', weights_only=True)\n",
+                "torch.load",
+            ),
+        ]
+        for case_name, source, expected_rule in unsafe_cases:
+            with self.subTest(case=case_name), tempfile.TemporaryDirectory() as td:
+                repo = Path(td)
+                rel = f"src/{case_name}.py"
+                _init_temp_git_repo(repo, {rel: source})
+
+                violations = crh.find_unsafe_pickle_calls(repo, [rel])
+                self.assertTrue(
+                    any(v[0] == rel and v[2] == expected_rule for v in violations),
+                    f"esperava violação {expected_rule} para {case_name}, obtido {violations}",
+                )
+                self.assertEqual(crh.main(["--root", str(repo)]), 1)
+
+                allowlist = repo / ".github" / "repo-hygiene-allowlist.txt"
+                allowlist.parent.mkdir(parents=True, exist_ok=True)
+                allowlist.write_text(f"unsafe-pickle:{rel}\n", encoding="utf-8")
+                self.assertEqual(crh.main(["--root", str(repo)]), 0)
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            safe_rel = "src/safe_loader.py"
+            _init_temp_git_repo(
+                repo,
+                {
+                    safe_rel: (
+                        "import json\n"
+                        "import numpy as np\n"
+                        "DOC = 'pickle.load and torch.load are forbidden outside allowlist'\n"
+                        "def load_safe(path: str):\n"
+                        "    _ = json.loads('{}')\n"
+                        "    return np.load(path, allow_pickle=False)\n"
+                    )
+                },
+            )
+            self.assertEqual(crh.find_unsafe_pickle_calls(repo, [safe_rel]), [])
+            self.assertEqual(crh.main(["--root", str(repo)]), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

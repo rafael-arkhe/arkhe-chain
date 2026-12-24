@@ -40,13 +40,13 @@ pub const MAX_WITNESS_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const DEFAULT_WITNESS_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
 fn is_loopback_host(host: &str) -> bool {
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
     let bare = host
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(host);
+    if bare.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
     match bare.parse::<std::net::IpAddr>() {
         Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
         Ok(std::net::IpAddr::V6(v6)) => v6.is_loopback(),
@@ -59,17 +59,17 @@ fn is_forbidden_witness_ipv4(v4: std::net::Ipv4Addr) -> bool {
 }
 
 fn is_forbidden_witness_host(host: &str) -> bool {
-    let lower = host.trim_end_matches('.').to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "metadata.google.internal" | "metadata.goog" | "metadata"
-    ) {
-        return true;
-    }
     let bare = host
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(host);
+    let lower = bare.trim_end_matches('.').to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "metadata.google.internal" | "metadata.goog" | "metadata" | "instance-data"
+    ) {
+        return true;
+    }
     match bare.parse::<std::net::IpAddr>() {
         Ok(std::net::IpAddr::V4(v4)) => is_forbidden_witness_ipv4(v4),
         Ok(std::net::IpAddr::V6(v6)) => {
@@ -77,6 +77,9 @@ fn is_forbidden_witness_host(host: &str) -> bool {
                 return is_forbidden_witness_ipv4(mapped);
             }
             let segs = v6.segments();
+            if segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254] {
+                return true;
+            }
             let is_v4_compatible = segs[0] == 0
                 && segs[1] == 0
                 && segs[2] == 0
@@ -99,7 +102,10 @@ fn is_forbidden_witness_host(host: &str) -> bool {
     }
 }
 
-fn validate_witness_endpoint(raw: &str) -> Result<reqwest::Url, GatewayError> {
+/// Valida o endpoint HTTP de uma testemunha contra SSRF: rejeita `userinfo`,
+/// endereços link-local (`169.254.0.0/16`, `fe80::/10`), endpoints de metadados
+/// (`metadata.google.internal`, `fd00:ec2::254`) e `http://` não-loopback.
+pub fn validate_witness_endpoint(raw: &str) -> Result<String, GatewayError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(GatewayError::WitnessQuorum(
@@ -133,7 +139,7 @@ fn validate_witness_endpoint(raw: &str) -> Result<reqwest::Url, GatewayError> {
             "endpoint de testemunha com http em texto claro só é permitido em loopback".into(),
         ));
     }
-    Ok(parsed)
+    Ok(parsed.to_string())
 }
 
 async fn read_witness_body_bounded(
@@ -184,7 +190,7 @@ impl HttpWitnessSigner {
         timeout_ms: u64,
     ) -> Result<Self, GatewayError> {
         let raw_endpoint = endpoint.into();
-        let parsed = validate_witness_endpoint(&raw_endpoint)?;
+        let validated_endpoint = validate_witness_endpoint(&raw_endpoint)?;
         let timeout = Duration::from_millis(timeout_ms.max(500));
         let health_timeout = Duration::from_millis(timeout_ms.clamp(250, 1_500));
         let connect_timeout = DEFAULT_WITNESS_CONNECT_TIMEOUT.min(timeout);
@@ -195,7 +201,7 @@ impl HttpWitnessSigner {
             .build()
             .map_err(|e| GatewayError::WitnessQuorum(format!("erro cliente HTTP: {e}")))?;
         Ok(Self {
-            endpoint: parsed.to_string(),
+            endpoint: validated_endpoint,
             bearer_token: bearer_token.into(),
             timeout,
             health_timeout,

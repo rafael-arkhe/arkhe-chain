@@ -14,7 +14,10 @@ Integra-se à camada canônica de `experiment_contract.py` (Fase F1) e
 - `SS-I19` / `SS-I20`: máquina de estados estrita da escada de evidência
   (`SPECIFIED` -> `SOURCE_CHECKED` -> `IMPLEMENTED` -> `TESTED` -> `VERIFIED`
   -> `INDEPENDENTLY_REPRODUCED`) com rebaixamento automático para qualquer
-  alegação que pule estágios ou careça de artefato reproduzível.
+  alegação que pule estágios ou careça de artefato reproduzível;
+- `F0-I03`: recibos de decisão M7 são canonicalizados exclusivamente sob
+  `UTF-8 -> NFC -> RFC 8785 JCS` via `arkhe_runtime.experiment_contract.jcs_canonical_bytes`,
+  falhando fechado para `NaN`/`Inf` e colisões de chave após normalização NFC.
 """
 
 from __future__ import annotations
@@ -26,10 +29,11 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-from arkhe_runtime.eval_receipt import canonical_json_bytes, verify_exact_digest
+from arkhe_runtime.eval_receipt import verify_exact_digest
 from arkhe_runtime.experiment_contract import (
     ArtifactKind,
     ExperimentContractError,
+    jcs_canonical_bytes,
 )
 from arkhe_runtime.independent_assurance import AssuranceGateStatus
 
@@ -242,7 +246,8 @@ def _normalize_algorithm(raw: Any) -> str:
 
 
 def _compute_m7_receipt_digest(payload: Mapping[str, Any]) -> str:
-    return hashlib.sha256(M7_EVIDENCE_RECEIPT_DOMAIN + canonical_json_bytes(payload)).hexdigest()
+    """Computa digest SHA-256 de recibo M7 sob `UTF-8 -> NFC -> RFC 8785 JCS` (`F0-I03`)."""
+    return hashlib.sha256(M7_EVIDENCE_RECEIPT_DOMAIN + jcs_canonical_bytes(payload)).hexdigest()
 
 
 @dataclass(frozen=True)
