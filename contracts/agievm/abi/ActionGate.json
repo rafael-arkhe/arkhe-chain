@@ -229,6 +229,25 @@
     {
       "inputs": [
         {
+          "internalType": "enum ActionGate.ActionType",
+          "name": "actionType",
+          "type": "uint8"
+        }
+      ],
+      "name": "classifyAgencyThreshold",
+      "outputs": [
+        {
+          "internalType": "enum ActionGate.AgencyThreshold",
+          "name": "",
+          "type": "uint8"
+        }
+      ],
+      "stateMutability": "pure",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
           "internalType": "uint256",
           "name": "trustScore",
           "type": "uint256"
@@ -3253,7 +3272,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "9af4ae25e03b0d28308b3520f44e3a001af2980bbd063d6c42425b280749e48f",
+  "abi_sha256": "3da83e7724d12a4825545e6fb832393f608059222413f4da2c274a8814b16263",
   "contract": "ActionGate",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

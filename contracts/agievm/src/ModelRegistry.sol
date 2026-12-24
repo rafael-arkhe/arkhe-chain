@@ -234,9 +234,8 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         bytes32 weightsHash
     ) external onlyGovernance {
         if (_models[modelId] == address(0)) revert ModelNotRegistered(modelId);
-        _openWeightSpecs[modelId] = OpenWeightSpec({
-            isOpenWeight: isOpenWeight, allowedInterface: allowedInterface, weightsHash: weightsHash
-        });
+        _openWeightSpecs[modelId] =
+            OpenWeightSpec({isOpenWeight: isOpenWeight, allowedInterface: allowedInterface, weightsHash: weightsHash});
         emit OpenWeightSpecBound(modelId, isOpenWeight, allowedInterface, weightsHash);
     }
 

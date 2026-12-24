@@ -667,7 +667,7 @@ def validate_inference_envelope(
     model_registry: ModelWeightsRegistryProtocol | None,
     expected_proposal_hash: str | None = None,
     expected_model_id: str | None = None,
-    require_tee_attestation: bool = False,
+    require_tee_attestation: bool = True,
     agency_tier: AgencyTier = AgencyTier.INFRASTRUCTURAL_EXECUTABLE,
 ) -> EnvelopeValidationResult:
     """Valida em modo estritamente fail-closed (`INV-ARKHE-09`) um `InferenceEnvelope` para G4.
@@ -728,10 +728,30 @@ def validate_inference_envelope(
             detail="workload_id ausente no InferenceEnvelope",
         )
 
+    resolved_tier = classify_agency_tier(agency_tier)
+    effective_require_tee = (
+        True
+        if resolved_tier == AgencyTier.INFRASTRUCTURAL_EXECUTABLE
+        else bool(require_tee_attestation)
+    )
+    if (
+        isinstance(envelope.hardware_quote, str)
+        and envelope.hardware_quote.strip() == UNATTESTED_LOCAL_HARDWARE_QUOTE
+        and resolved_tier == AgencyTier.INFRASTRUCTURAL_EXECUTABLE
+    ):
+        return EnvelopeValidationResult(
+            valid=False,
+            reason_code=REASON_AGENCY_THRESHOLD_DENIED_HEX,
+            detail=(
+                "FAIL_CLOSED: UNATTESTED_LOCAL restrito exclusivamente a chamadas epistêmicas "
+                "(AgencyTier.EPISTEMIC_ADVISORY)"
+            ),
+        )
+
     if not is_valid_hardware_quote(
         envelope.hardware_quote,
-        require_tee=require_tee_attestation,
-        agency_tier=agency_tier,
+        require_tee=effective_require_tee,
+        agency_tier=resolved_tier,
     ):
         return EnvelopeValidationResult(
             valid=False,
@@ -1152,7 +1172,7 @@ class ActionGateClient:
         receipt_poll_interval_secs: float = 0.2,
         bitllm_gateway: BitLlmGatewayProtocol | None = None,
         model_registry: ModelWeightsRegistryProtocol | None = None,
-        require_tee_attestation: bool = False,
+        require_tee_attestation: bool = True,
         bitllm_executor: Callable[[str, str, int, bytes, InferenceEnvelope], ActionGateReceipt]
         | None = None,
         require_aaca_receipt: bool = False,
@@ -2301,7 +2321,7 @@ class LocalActionGateSimulator:
         veto_actions: set[str] | None = None,
         seam_s7_enabled: bool = True,
         model_registry: ModelWeightsRegistryProtocol | None = None,
-        require_tee_attestation: bool = False,
+        require_tee_attestation: bool = True,
         gate_version: bytes = b"agievm-stage0",
         policy_id: bytes = b"policy:default",
     ) -> None:

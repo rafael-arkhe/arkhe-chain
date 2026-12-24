@@ -2482,10 +2482,12 @@ contract ActionGateTest is Test {
             epistemicToolReq.signature = abi.encodePacked(r, s, v);
         }
 
-        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
+        // Das 4 chamadas executeRequestV2 abaixo (2 rejeitadas + 2 aprovadas), IChatModel.chat deve ser chamado exatamente 2 vezes.
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 2);
         ActionGate.GateResult memory resEpistemic = gate.executeRequestV2(epistemicToolReq);
         assertFalse(resEpistemic.approved, "EPISTEMIC_ONLY open-weight nao pode executar TOOL_CALL");
         assertEq(resEpistemic.reasonCode, ReasonCodes.REASON_AGENCY_THRESHOLD_DENIED);
+        assertEq(resEpistemic.reply.length, 0);
         assertEq(gate.lastNonce(signerKey), 0);
 
         // 2. Open-weight INFRASTRUCTURAL_WITH_TEE tentando TOOL_CALL sem TEE e sem CAP_PROOF_ENVELOPE (bypass opt-in).
@@ -2501,10 +2503,10 @@ contract ActionGateTest is Test {
             infraNoTeeReq.signature = abi.encodePacked(r, s, v);
         }
 
-        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
         ActionGate.GateResult memory resNoTee = gate.executeRequestV2(infraNoTeeReq);
         assertFalse(resNoTee.approved, "Open-weight TOOL_CALL sem TEE deve falhar fechado mesmo sem opt-in");
         assertEq(resNoTee.reasonCode, ReasonCodes.REASON_AGENCY_THRESHOLD_DENIED);
+        assertEq(resNoTee.reply.length, 0);
         assertEq(gate.lastNonce(signerKey), 0);
 
         // 3. Open-weight EPISTEMIC_ONLY executando CHAT (epistêmico) continua permitido.

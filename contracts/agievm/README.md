@@ -111,7 +111,7 @@ Os hashes abaixo correspondem aos 20 contratos exportados em `contracts/agievm/a
 <!-- BEGIN:AGIEVM_ABI_HASHES -->
 | Contrato / Interface | Arquivo ABI | `abi_sha256` | `file_sha256` |
 | --- | --- | --- | --- |
-| `ActionGate` | `ActionGate.json` | `9af4ae25e03b0d28308b3520f44e3a001af2980bbd063d6c42425b280749e48f` | `3a6c83d969d0e2305d740ffcadc09bdf4e443d143bba26c69b82865657ff7119` |
+| `ActionGate` | `ActionGate.json` | `3da83e7724d12a4825545e6fb832393f608059222413f4da2c274a8814b16263` | `d95f8dc126f6104dc7fa42df3f03b1ce0b73d489fb751ec1326c4e73ba71235d` |
 | `AegisPolicyRegistry` | `AegisPolicyRegistry.json` | `d7691853af2c78a2b8d7e2868e2c3d2015257015ac6e072e53eff868326dda58` | `4a3caa5fcb9c489022f53ed9378c5e504f89309cbe086b63fea996dfcff9d2e0` |
 | `AgiN1GateFacade` | `AgiN1GateFacade.json` | `e183bd9e6b0726cf07a5f5f74dee14089bbf69f37fcae9eb5686774f07f15ea6` | `e055b8adcc1083b9beeabfe1645a0b6273b9b77ab63611b3a8d77d99e053c315` |
 | `AutomataDcapQuoteAdapter` | `AutomataDcapQuoteAdapter.json` | `054544b6d3c0b0235be75591ec4ca12bd541da74df45a833119b5021234784ba` | `36faff83a2f832c0bdfd086952f2719d5c0b260f167202f28a7a5e573b0be20c` |
@@ -123,7 +123,7 @@ Os hashes abaixo correspondem aos 20 contratos exportados em `contracts/agievm/a
 | `ISeamS7` | `ISeamS7.json` | `054ab5375709858b829d7a49c8bef40d1cfe36de25330e1d596cae8e31f0fb83` | `5cec8c3a149c0a87796d9b0c9b4db915777f983541174d2219541ef8a37c4d1c` |
 | `LeanIMTPlus` | `LeanIMTPlus.json` | `624f82fd3368bd46d685b9710bc9f4ef75fd1c7d6d6be6c7dea973b0139544ad` | `8512d792731e9a938cc2d7900a1133bc5c9f26ae807837d77871d530370f90fd` |
 | `MetacognitiveGate` | `MetacognitiveGate.json` | `59609736a7573e81a81c999f65fca75552b6e6c77c15183ed6105a9be2b20711` | `967eb134f3c4aa1bbcc5eb39dabeb579fbc2bc15ae03cd4271044f3c984dea51` |
-| `ModelRegistry` | `ModelRegistry.json` | `83277a6ac73600ccde66087c5ebf029cd8efc3b297b45b0f54418a34d0c0b78c` | `323d9bce654d1f36bd3117979e1c59af6421e0ccf629d12f0d054de4d993ccd7` |
+| `ModelRegistry` | `ModelRegistry.json` | `29ca37dbdd5ac8d5eee806b578720ca21ce97eb9e7954a89b742f607fd6b8b25` | `2d2bb4cf155b23c3cb370f7670a6d686165b285a2d3531ca104789e64ceca9e8` |
 | `PqStarkVerifierAdapter` | `PqStarkVerifierAdapter.json` | `1cf87a6cdf6705d213797492aed0b74c7374b2f07776075b53d35dd68a0525d7` | `a077f81e998b5cfba3c1c4f1b311b77ef65047f21daf6ae338d8264eff005610` |
 | `ProofSchemeRouter` | `ProofSchemeRouter.json` | `d3133ee5a48dc1d126e62daf13161d71c0978119fd836834cb1ac7fef3030cb5` | `dcfc6f960c27d0061d35ee0647da28551a322207d360a949d901701a7b6f6c96` |
 | `SafetyPlane` | `SafetyPlane.json` | `1e365d16ada5ece286fc3617f064341c1d2da5c9aa3951673b0d5adff9031012` | `a085197f908c798409be77ddb15fecad625535a29724d887bd126c1085638f8b` |

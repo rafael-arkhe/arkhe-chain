@@ -63,6 +63,7 @@ def classify_agency_tier(action_type: int | str | AgencyTier) -> AgencyTier:
         return AgencyTier.EPISTEMIC_ADVISORY
     return AgencyTier.INFRASTRUCTURAL_EXECUTABLE
 
+
 # Constantes da curva secp256k1 para checagem explícita de low-s (EIP-2).
 SECP256K1_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
 SECP256K1_HALF_N = 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0
@@ -194,23 +195,25 @@ def compute_inference_envelope_digest(
 def is_valid_hardware_quote(
     hardware_quote: str | None,
     *,
-    require_tee: bool = False,
+    require_tee: bool = True,
     agency_tier: AgencyTier = AgencyTier.INFRASTRUCTURAL_EXECUTABLE,
 ) -> bool:
     """Valida o formato da cotação de hardware em modo fail-closed.
 
-    - Quando `require_tee=False`: aceita o marcador explícito `UNATTESTED_LOCAL` ou uma
-      cotação TEE não vazia com prefixo canônico (`SGX:`, `TDX:`, `WAVS:`) ou hex `0x` >= 32 bytes.
-    - Quando `require_tee=True`: rejeita `UNATTESTED_LOCAL` e exige cotação TEE estruturada.
+    - `UNATTESTED_LOCAL` é aceito EXCLUSIVAMENTE quando `agency_tier == AgencyTier.EPISTEMIC_ADVISORY`
+      e `require_tee=False`.
+    - Para qualquer ação infraestrutural (`AgencyTier.INFRASTRUCTURAL_EXECUTABLE`) ou quando
+      `require_tee=True`, rejeita `UNATTESTED_LOCAL` e exige cotação TEE estruturada
+      (`SGX:`, `TDX:`, `WAVS:` ou hex `0x` >= 32 bytes).
     """
-    del agency_tier
     if not isinstance(hardware_quote, str):
         return False
     quote = hardware_quote.strip()
     if not quote:
         return False
+    resolved_tier = classify_agency_tier(agency_tier)
     if quote == UNATTESTED_LOCAL_HARDWARE_QUOTE:
-        return not require_tee
+        return (not require_tee) and (resolved_tier == AgencyTier.EPISTEMIC_ADVISORY)
     for prefix in TEE_HARDWARE_QUOTE_PREFIXES:
         if quote.startswith(prefix) and len(quote[len(prefix) :].strip()) >= 8:
             return True
