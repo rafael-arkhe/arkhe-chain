@@ -1199,6 +1199,92 @@ test('test_govtech_new_case_guards_unsaved_navigation', () => {
     hasGovCaseDraftContent({ kind: 'licitacao', initialKind: 'despesa' }),
     true,
   );
+
+  // 2. Verificação de consumidor em components/govtech-forms.tsx
+  const formsSrc = readFileSync(resolve(root, 'components/govtech-forms.tsx'), 'utf8');
+  const newCaseStart = formsSrc.indexOf('export function GovNewCase');
+  const policyStart = formsSrc.indexOf('export function GovPolicy');
+  assert.ok(
+    newCaseStart !== -1 && policyStart > newCaseStart,
+    'GovNewCase deve existir antes de GovPolicy em components/govtech-forms.tsx',
+  );
+  const govNewCaseSrc = formsSrc.slice(newCaseStart, policyStart);
+
+  assert.match(
+    formsSrc,
+    /import\s*\{[^}]*\bhasGovCaseDraftContent\b[^}]*\}\s*from\s*['"]\.\.\/lib\/govtech-tabs['"]/,
+    'govtech-forms.tsx deve importar hasGovCaseDraftContent de ../lib/govtech-tabs',
+  );
+  assert.match(
+    govNewCaseSrc,
+    /hasGovCaseDraftContent\(/,
+    'GovNewCase deve calcular dirty usando hasGovCaseDraftContent',
+  );
+  assert.match(
+    govNewCaseSrc,
+    /onDirtyChange\?\.\(\s*dirty\s*\)/,
+    'GovNewCase deve notificar o componente pai via onDirtyChange(dirty)',
+  );
+  assert.match(
+    govNewCaseSrc,
+    /window\.addEventListener\(\s*['"]beforeunload['"]/,
+    'GovNewCase deve registrar listener beforeunload quando dirty',
+  );
+  assert.match(
+    govNewCaseSrc,
+    /window\.removeEventListener\(\s*['"]beforeunload['"]/,
+    'GovNewCase deve remover listener beforeunload na limpeza do efeito',
+  );
+  assert.match(
+    govNewCaseSrc,
+    /event\.preventDefault\(\)/,
+    'Listener beforeunload de GovNewCase deve chamar event.preventDefault()',
+  );
+  assert.doesNotMatch(
+    govNewCaseSrc,
+    /localStorage/,
+    'GovNewCase não deve persistir rascunho em localStorage',
+  );
+
+  // 3. Verificação de consumidor em components/govtech-app.tsx
+  const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
+  assert.match(
+    appSrc,
+    /\[\s*draftDirty\s*,\s*setDraftDirty\s*\]\s*=\s*useState\(\s*false\s*\)/,
+    'GovtechApp deve rastrear estado draftDirty do formulário GovNewCase',
+  );
+  assert.match(
+    appSrc,
+    /const guardNewCaseDiscard = [\s\S]*?if\s*\(\s*creating && draftDirty\s*\)[\s\S]*?setConfirmation\(\{[\s\S]*?Descartar rascunho não salvo\?/,
+    'GovtechApp deve confirmar descarte via GovConfirm (setConfirmation) quando creating && draftDirty',
+  );
+  const changeTabMatch = appSrc.match(/const changeTab = \([^)]*\) => \{[\s\S]*?\};/);
+  assert.ok(changeTabMatch, 'changeTab deve existir em components/govtech-app.tsx');
+  assert.match(
+    changeTabMatch[0],
+    /guardNewCaseDiscard\(/,
+    'changeTab deve usar guardNewCaseDiscard em vez de setCreating(false) direto',
+  );
+  assert.doesNotMatch(
+    changeTabMatch[0],
+    /setCreating\(\s*false\s*\)/,
+    'changeTab não deve chamar setCreating(false) diretamente sem guarda',
+  );
+  assert.match(
+    appSrc,
+    /<GovNewCase[^>]*onDirtyChange=\{setDraftDirty\}[^>]*cancel=\{\(\)\s*=>\s*guardNewCaseDiscard\(\)\}/,
+    'GovNewCase em GovtechApp deve receber onDirtyChange={setDraftDirty} e cancel guardado por guardNewCaseDiscard()',
+  );
+  assert.doesNotMatch(
+    appSrc,
+    /cancel=\{\(\)\s*=>\s*setCreating\(\s*false\s*\)\}/,
+    'GovNewCase em GovtechApp não deve passar cancel={() => setCreating(false)} direto',
+  );
+  assert.doesNotMatch(
+    appSrc,
+    /localStorage/,
+    'GovtechApp não deve persistir rascunho em localStorage',
+  );
 });
 
 
